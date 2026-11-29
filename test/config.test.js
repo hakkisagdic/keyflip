@@ -48,13 +48,18 @@ test('describe returns a safe COPY — mutating it never touches the live schema
   assert.strictEqual(d['autoswitch.threshold'].type, 'int');
   assert.strictEqual(d['autoswitch.threshold'].min, 0);
   assert.strictEqual(d['autoswitch.threshold'].max, 100);
-  assert.deepStrictEqual(d['autoswitch.strategy'].values, ['best', 'next-available']);
+  assert.deepStrictEqual(d['autoswitch.strategy'].values, ['best', 'next-available', 'soonest-reset']);
   // tamper with the returned copy...
   d['autoswitch.threshold'].default = 999;
   d['autoswitch.strategy'].values.push('bogus');
   const fresh = config.describe();
   assert.strictEqual(fresh['autoswitch.threshold'].default, 95, 'live default untouched');
-  assert.deepStrictEqual(fresh['autoswitch.strategy'].values, ['best', 'next-available'], 'live enum values untouched');
+  assert.deepStrictEqual(
+    fresh['autoswitch.strategy'].values,
+    ['best', 'next-available', 'soonest-reset'],
+    'live enum values untouched',
+  );
+  assert.deepStrictEqual(config.STRATEGIES, ['best', 'next-available', 'soonest-reset'], 'the shared list too');
 });
 
 // ---- set: coercion of CLI strings ------------------------------------------
@@ -422,7 +427,14 @@ test('desktop agent, autoswitch, and agent.* keys have expected schemas and defa
   const ctx = makeCtx();
   try {
     const d = config.describe();
-    assert.deepStrictEqual(d['autoswitch.strategy'].values, ['best', 'next-available']);
+    assert.deepStrictEqual(d['autoswitch.strategy'].values, ['best', 'next-available', 'soonest-reset']);
+    assert.strictEqual(config.get(ctx, 'autoswitch.strategy'), 'best', 'the default stays best');
+    config.set(ctx, 'autoswitch.strategy', 'soonest-reset');
+    assert.strictEqual(config.get(ctx, 'autoswitch.strategy'), 'soonest-reset');
+    config.unset(ctx, 'autoswitch.strategy');
+
+    assert.strictEqual(d['autoswitch.resetSeed'].type, 'string');
+    assert.strictEqual(config.get(ctx, 'autoswitch.resetSeed'), '');
 
     assert.strictEqual(d['desktop.agent'].type, 'bool');
     assert.strictEqual(config.get(ctx, 'desktop.agent'), false);

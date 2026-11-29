@@ -10,6 +10,8 @@ import * as _session from '../src/session.js';
 import * as _groups from '../src/groups.js';
 import * as history from '../src/history.js';
 import { cmdAutoswitch } from '../src/cli.js';
+import * as resetread from '../src/resetread.js';
+import * as _desktoprestart from '../src/desktoprestart.js';
 
 function login(ctx, email, uid, tok) {
   writeClaude(ctx, { oauthAccount: { emailAddress: email }, userID: uid });
@@ -550,4 +552,205 @@ test('run --share-history shares projects/ into the session (opt-in)', function 
   assert.ok(!fs.existsSync(path.join(plain, 'projects')), 'projects NOT shared by default');
   const withHist = session.prepareSession(ctx, 'a', { share: true, shareHistory: true });
   assert.ok(fs.lstatSync(path.join(withHist, 'projects')).isSymbolicLink(), 'projects shared with --share-history');
+});
+
+// ---- soonest-reset: early switch to the account whose weekly window resets first ----
+const NOW = Date.parse('2026-12-01T12:00:00Z');
+const FRI = '2026-12-04T10:00:00Z';
+const SUN = '2026-12-06T10:00:00Z';
+// tok -> { pct, resetsAt? } (resetsAt omitted = the reading carries no weekly reset)
+function weeklyFetch(byToken) {
+  return async function (url, opts) {
+    const tok = opts.headers.Authorization.replace('Bearer ', '');
+    const v = byToken[tok];
+    if (!v) return { ok: false, status: 401 };
+    const seven = { utilization: v.pct };
+    if (v.resetsAt) seven.resets_at = v.resetsAt;
+    return {
+      ok: true,
+      status: 200,
+      json: async function () {
+        return { five_hour: { utilization: v.pct }, seven_day: seven };
+      },
+    };
+  };
+}
+function pairEarly(ctxOpts) {
+  const ctx = makeCtx(ctxOpts);
+  login(ctx, 'fri@example.test', 'u1', 'TF');
+  core.addCurrent(ctx); // 'fri'
+  login(ctx, 'sun@example.test', 'u2', 'TS');
+  core.addCurrent(ctx); // 'sun' (active)
+  return ctx;
+}
+function earlyOpts(extra) {
+  return Object.assign(
+    {
+      threshold: 95,
+      strategy: 'soonest-reset',
+      soonestMarginHours: 6,
+      nowMs: NOW,
+      cacheTtlMs: 0,
+      resetRead: { web: false, seed: '' },
+      limitSignal: false,
+    },
+    extra || {},
+  );
+}
+
+test('K2: soonest-reset switches early to a candidate resetting 6+ h before the active one', async function () {
+  const ctx = pairEarly();
+  const r = await autosw.tick(
+    ctx,
+    earlyOpts({ fetch: weeklyFetch({ TS: { pct: 10, resetsAt: SUN }, TF: { pct: 40, resetsAt: FRI } }) }),
+  );
+  assert.strictEqual(r.state, 'switched');
+  assert.strictEqual(r.early, true);
+  assert.strictEqual(r.switchedTo.name, 'fri');
+  assert.strictEqual(core.currentEmail(ctx), 'fri@example.test', 'CLI credential swapped');
+  const ev = history.readEvents(ctx).filter(function (e) {
+    return e.kind === 'autoswitch-early';
+  });
+  assert.strictEqual(ev.length, 1);
+  assert.deepStrictEqual([ev[0].from, ev[0].to], ['sun', 'fri']);
+  assert.match(ev[0].reason, /soonest-reset: fri's weekly window resets .* 48 h before sun's/);
+  assert.strictEqual(autosw.readState(ctx), null, 'no switch-back state: nothing to return to');
+  // next tick: on 'fri', whose reset is the soonest -> stays
+  const r2 = await autosw.tick(
+    ctx,
+    earlyOpts({ fetch: weeklyFetch({ TS: { pct: 10, resetsAt: SUN }, TF: { pct: 40, resetsAt: FRI } }) }),
+  );
+  assert.strictEqual(r2.state, 'below');
+});
+
+test('K2: no early switch with margin 0, a reset gap within the margin, or an unknown/estimated reset', async function () {
+  const fetchBoth = weeklyFetch({ TS: { pct: 10, resetsAt: SUN }, TF: { pct: 40, resetsAt: FRI } });
+  // margin 0 = off
+  let ctx = pairEarly();
+  let r = await autosw.tick(ctx, earlyOpts({ fetch: fetchBoth, soonestMarginHours: 0 }));
+  assert.strictEqual(r.state, 'below');
+  assert.strictEqual(core.currentEmail(ctx), 'sun@example.test');
+  // gap of 5 h with margin 6
+  ctx = pairEarly();
+  r = await autosw.tick(
+    ctx,
+    earlyOpts({
+      fetch: weeklyFetch({ TS: { pct: 10, resetsAt: '2026-12-04T15:00:00Z' }, TF: { pct: 40, resetsAt: FRI } }),
+    }),
+  );
+  assert.strictEqual(r.state, 'below');
+  // candidate reset unknown (no reading, no cache, no seed)
+  ctx = pairEarly();
+  r = await autosw.tick(ctx, earlyOpts({ fetch: weeklyFetch({ TS: { pct: 10, resetsAt: SUN }, TF: { pct: 40 } }) }));
+  assert.strictEqual(r.state, 'below');
+  // active reset unknown: never switch away from it
+  ctx = pairEarly();
+  r = await autosw.tick(ctx, earlyOpts({ fetch: weeklyFetch({ TS: { pct: 10 }, TF: { pct: 40, resetsAt: FRI } }) }));
+  assert.strictEqual(r.state, 'below');
+  // candidate reset only estimated (an old cache value rolled +7 d) or seeded: ordering only, never an early switch
+  ctx = pairEarly();
+  resetread.remember(ctx, 'fri', '2026-11-27T10:00:00Z', 'live', NOW - 5 * 24 * 3600 * 1000);
+  r = await autosw.tick(ctx, earlyOpts({ fetch: weeklyFetch({ TS: { pct: 10, resetsAt: SUN }, TF: { pct: 40 } }) }));
+  assert.strictEqual(r.state, 'below');
+  ctx = pairEarly();
+  r = await autosw.tick(
+    ctx,
+    earlyOpts({
+      fetch: weeklyFetch({ TS: { pct: 10, resetsAt: SUN }, TF: { pct: 40 } }),
+      resetRead: { web: false, seed: 'fri=' + FRI },
+    }),
+  );
+  assert.strictEqual(r.state, 'below');
+  // strategy best never switches early (unchanged behaviour)
+  ctx = pairEarly();
+  r = await autosw.tick(ctx, earlyOpts({ fetch: fetchBoth, strategy: 'best' }));
+  assert.strictEqual(r.state, 'below');
+  assert.strictEqual(core.currentEmail(ctx), 'sun@example.test');
+});
+
+test('K2: an early switch only writes a Claude Desktop request record, never restarts it', async function () {
+  const ctx = pairEarly({ appDataDir: true });
+  fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
+  fs.writeFileSync(path.join(ctx.configDir, 'app', 'fri.json'), '{}');
+  const calls = [];
+  const run = function (cmd, args) {
+    calls.push(cmd + ' ' + (args || []).join(' '));
+    return { code: 0, stdout: '' };
+  };
+  const r = await autosw.tick(
+    ctx,
+    earlyOpts({
+      fetch: weeklyFetch({ TS: { pct: 10, resetsAt: SUN }, TF: { pct: 40, resetsAt: FRI } }),
+      run: run,
+      isDesktopRunning: function () {
+        return true;
+      },
+      listProcesses: function () {
+        return [];
+      },
+    }),
+  );
+  assert.strictEqual(r.state, 'switched');
+  assert.strictEqual(r.desktopRequested, true);
+  const pend = _desktoprestart.readPending(ctx);
+  assert.ok(pend, 'a pending request record');
+  assert.deepStrictEqual(
+    pend.actions.map(function (a) {
+      return [a.kind, a.target, a.reason];
+    }),
+    [['account', 'fri', 'autoswitch-early']],
+  );
+  assert.ok(
+    !calls.some(function (c) {
+      return /osascript|^open |quit|kill/.test(c);
+    }),
+    'no quit/open/kill: ' + calls.join(' | '),
+  );
+});
+
+test('soonest-reset over the threshold: a candidate without a live reset is ordered by the reader (cache)', async function () {
+  const ctx = makeCtx();
+  login(ctx, 'sun@example.test', 'u1', 'TS');
+  core.addCurrent(ctx);
+  login(ctx, 'fri@example.test', 'u2', 'TF');
+  core.addCurrent(ctx);
+  login(ctx, 'act@example.test', 'u3', 'TA');
+  core.addCurrent(ctx); // 'act' active, rotation order: sun, fri
+  resetread.remember(ctx, 'fri', FRI, 'live', NOW - 3600 * 1000);
+  const r = await autosw.tick(
+    ctx,
+    earlyOpts({
+      fetch: weeklyFetch({ TA: { pct: 99, resetsAt: SUN }, TS: { pct: 10, resetsAt: SUN }, TF: { pct: 50 } }),
+    }),
+  );
+  assert.strictEqual(r.state, 'switched');
+  assert.ok(!r.early);
+  assert.strictEqual(r.switchedTo.name, 'fri', 'Friday (from the cache) before Sunday');
+});
+
+test('an optional surfacesteps module is called after a switch; absent it is a no-op', async function () {
+  const seen = [];
+  const ctx = pairEarly();
+  const r = await autosw.tick(
+    ctx,
+    earlyOpts({
+      fetch: weeklyFetch({ TS: { pct: 10, resetsAt: SUN }, TF: { pct: 40, resetsAt: FRI } }),
+      surfaceSteps: {
+        afterSwitch: async function (c, ev) {
+          seen.push(ev);
+          return { antigravity: 'skipped' };
+        },
+      },
+    }),
+  );
+  assert.strictEqual(r.state, 'switched');
+  assert.deepStrictEqual([seen[0].from, seen[0].to, seen[0].early], ['sun', 'fri', true]);
+  assert.deepStrictEqual(r.surfaces, { antigravity: 'skipped' });
+  const ctx2 = pairEarly();
+  const r2 = await autosw.tick(
+    ctx2,
+    earlyOpts({ fetch: weeklyFetch({ TS: { pct: 10, resetsAt: SUN }, TF: { pct: 40, resetsAt: FRI } }) }),
+  );
+  assert.strictEqual(r2.state, 'switched');
+  assert.strictEqual(r2.surfaces, undefined);
 });

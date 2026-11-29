@@ -105,6 +105,23 @@ test('next with fewer than 2 accounts fails cleanly', function () {
   assert.notStrictEqual(r.status, 0);
 });
 
+test('soonest-reset is a known strategy for config and `next`; an unknown one is still refused', function () {
+  const home = setupHome();
+  const set = run(home, ['config', 'set', 'autoswitch.strategy', 'soonest-reset']);
+  assert.strictEqual(set.status, 0, set.stderr);
+  assert.match(run(home, ['config', 'get', 'autoswitch.strategy']).stdout, /soonest-reset/);
+  run(home, ['add']); // alice
+  loginAs(home, 'bob@example.test', 'u2', 'TOKEN-2');
+  run(home, ['add']); // bob (active); the fixture logins carry no access token, so nothing is fetched
+  const r = run(home, ['next', '--strategy', 'soonest-reset', '--force']);
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stderr + r.stdout, /unknown strategy/);
+  assert.match(run(home, ['status']).stdout, /Claude Code: alice@/);
+  const bad = run(home, ['next', '--strategy', 'soonest', '--force']);
+  assert.notStrictEqual(bad.status, 0);
+  assert.match(bad.stderr + bad.stdout, /unknown strategy 'soonest'.*soonest-reset/);
+});
+
 test('a read-only run creates no log dir; a mutation writes the action log', function () {
   const home = setupHome();
   run(home, ['list']);

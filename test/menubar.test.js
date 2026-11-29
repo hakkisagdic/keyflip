@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import * as menubar from '../src/menubar.js';
+import * as selfbin from '../src/selfbin.js';
 
 const EXEC = { exec: 'keyflip', pre: [] }; // predictable action lines (no `which` lookup)
 function render(state) {
@@ -98,7 +99,7 @@ test('resolveExec: a .js checkout runs via node; an installed binary runs direct
       return { code: 1, stdout: '' };
     },
   }); // no `which` hit
-  assert.strictEqual(asJs.exec, process.execPath);
+  assert.strictEqual(asJs.exec, selfbin.nodePath(), 'run by node (a stable link when one exists)');
   assert.ok(asJs.pre.length === 1 && asJs.pre[0].slice(-3) === '.js');
   const asBin = menubar.resolveExec({
     run: function () {

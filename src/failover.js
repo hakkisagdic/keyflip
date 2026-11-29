@@ -31,6 +31,7 @@ import * as _desktoprestart from './desktoprestart.js';
 import * as _fosurface from './fosurface.js';
 import * as _sessions from './sessions.js';
 import * as _log from './log.js';
+import * as _selfbin from './selfbin.js';
 import { redact, registerSecret } from './redact.js';
 import { writeLiveSince } from './livesince.js';
 
@@ -77,7 +78,7 @@ function keysmithCommand(opts) {
   if (w && w.code === 0 && String(w.stdout || '').trim())
     return { exec: String(w.stdout).trim().split('\n')[0], args: [] };
   const dir = opts.keysmithDir || process.env.KEYSMITH_DIR || path.join(os.homedir(), 'Projects', 'keysmith');
-  return { exec: process.execPath, args: [path.join(dir, 'src', 'cli.js')] };
+  return { exec: _selfbin.nodePath(), args: [path.join(dir, 'src', 'cli.js')] };
 }
 function keysmithConfigPath(opts) {
   opts = opts || {};
@@ -1546,7 +1547,14 @@ async function verify(ctx, opts) {
   legOrder.forEach(function (legId) {
     const hit = lastByLeg.get(legId);
     if (!hit) {
-      legDetails.push({ leg: legId, adapter: legId.split('/')[0], state: 'idle', class: null, at: null, resetAt: null });
+      legDetails.push({
+        leg: legId,
+        adapter: legId.split('/')[0],
+        state: 'idle',
+        class: null,
+        at: null,
+        resetAt: null,
+      });
       return;
     }
     const adapter =
@@ -1715,14 +1723,7 @@ async function verify(ctx, opts) {
       checks.push({
         id: 'probe',
         state: 'ok',
-        reason:
-          'passed (' +
-          ranLabels.join(', ') +
-          ', ' +
-          pRes.ms +
-          'ms, metered +$' +
-          formatMoney(spentUsd) +
-          ')',
+        reason: 'passed (' + ranLabels.join(', ') + ', ' + pRes.ms + 'ms, metered +$' + formatMoney(spentUsd) + ')',
         detail: {
           models: pRes.models || [],
           deepChecks: pRes.deepChecks || [],

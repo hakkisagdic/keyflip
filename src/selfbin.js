@@ -10,6 +10,7 @@
 // symlinks, and neither may live in an ephemeral shell directory. A real native binary (no node
 // shebang) is still executed directly. Runner and fs are injectable so tests never shell out.
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { run } from './exec.js';
 import { fileURLToPath } from 'url';
@@ -54,12 +55,46 @@ function isNodeScript(p, fsx) {
   }
 }
 
-// The node that will run the job: this process's node, resolved through symlinks. fnm and nvm put a
-// per-shell symlink first on PATH; process.execPath is already resolved on macOS/Linux, but resolve
-// again so an ephemeral shim can never be written into a plist.
+// The node that will run the job. A job outlives the shell that wrote it, and a version manager
+// removes old versions: a job written with fnm's resolved `…/node-versions/<v>/installation/bin/node`
+// pointed at nothing once that version was uninstalled, and the service read BROKEN. So a STABLE link
+// is preferred, kept unresolved so it follows the manager's current node: Homebrew's, /usr/local's,
+// then fnm's default alias (FNM_DIR, else its default homes). Each must exist, be executable and not
+// live in a per-shell directory. Only when none does: this process's node, resolved through symlinks
+// (process.execPath is already resolved on macOS/Linux; resolving again keeps an ephemeral shim out).
+// opts: { fs, execPath, env, home, platform } — all injectable for tests.
+function stableNodeLinks(opts) {
+  const env = opts.env || process.env;
+  const home = opts.home || os.homedir();
+  const fnmDirs = [];
+  if (env.FNM_DIR) fnmDirs.push(env.FNM_DIR);
+  fnmDirs.push(
+    path.join(home, '.local', 'share', 'fnm'),
+    path.join(home, 'Library', 'Application Support', 'fnm'),
+    path.join(home, '.fnm'),
+  );
+  return ['/opt/homebrew/bin/node', '/usr/local/bin/node'].concat(
+    fnmDirs.map(function (d) {
+      return path.join(d, 'aliases', 'default', 'bin', 'node');
+    }),
+  );
+}
 function nodePath(opts) {
   opts = opts || {};
   const fsx = opts.fs || fs;
+  if ((opts.platform || process.platform) !== 'win32') {
+    const links = stableNodeLinks(opts);
+    for (let i = 0; i < links.length; i++) {
+      const p = links[i];
+      if (!path.isAbsolute(p) || isEphemeral(p)) continue;
+      try {
+        fsx.accessSync(p, fs.constants.X_OK);
+        return p;
+      } catch (e) {
+        /* not there: next */
+      }
+    }
+  }
   return realpathOr(opts.execPath || process.execPath, fsx);
 }
 
@@ -180,4 +215,15 @@ function problems(c, opts) {
   return out;
 }
 
-export { resolveSelf, argvFor, nodePath, jobPath, problems, isEphemeral, isNodeScript, packageOf, REPO_SCRIPT };
+export {
+  resolveSelf,
+  argvFor,
+  nodePath,
+  stableNodeLinks,
+  jobPath,
+  problems,
+  isEphemeral,
+  isNodeScript,
+  packageOf,
+  REPO_SCRIPT,
+};

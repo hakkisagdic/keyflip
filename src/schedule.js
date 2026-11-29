@@ -69,8 +69,9 @@ function refreshCommand(opts) {
 // Background refresh daemon: runs continuously as a KeepAlive process, checking expiry every 5 min
 function daemonCommand(opts) {
   const bin = path.join(__dirname, '..', 'bin', 'keyflip-refresh.js');
-  // The daemon binary must be run by node regardless of installation state
-  return { exec: process.execPath, args: [bin] };
+  // The daemon binary must be run by node regardless of installation state — a stable node link, so
+  // the KeepAlive job survives a version manager removing the version it was installed from.
+  return { exec: selfbin.nodePath(), args: [bin] };
 }
 
 // The conversation index, refreshed on an interval so `keyflip conv search` never returns a
