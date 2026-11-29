@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Split the bundled `keyflip` skill into a short body plus one-level topic references and ship `skills/` in the npm package.** `skills/keyflip/SKILL.md` shrinks from 1,018 lines (83 KB) to under 200 lines / 8 KB (keeping frontmatter, ground rules, consent rules, core status/switch/rate-limit flows, and a routing table) while moving detailed sections verbatim into `skills/keyflip/references/*.md`. Added `"skills/"` to `package.json` `files` so npm installs include the bundled skill.
 
+- `.nvmrc` pins Node 22, the version CI runs.
+
 ### Added
 
 - **The switch gate: every keyflip switch that quits an app waits for that tool's critical jobs, records what it cuts and wakes the owners afterwards (`src/switchgate.js`, config `desktop.criticalWaitSeconds`, default 1800).** Gated: the Claude Desktop agent flow (journal step `gate`), `--restart` and instance-target switches, the follow-the-CLI desktop restart, the menu, and `keyflip instance launch|kill` (Kiro, ChatGPT, Cursor, Claude clones; the MCP tools refuse at once instead of waiting). Ledger: `switch.wait` (job and lock), `switch.quit` with the at-risk list (full list in `runner/cut/`), `switch.verify` per woken owner (resume path or `runner/notices/<owner>.json`); a timeout is `switch.fail` with nothing changed. `keyflip state` shows `gates.waiting` ("waiting for <job> (<lock>) since <t>, up to <limit>") and `gates.failed`; `keyflip <account> --only app --dry-run` prints the gate decision. CLI-only credential swaps are not gated.
