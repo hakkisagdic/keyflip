@@ -773,13 +773,7 @@ test('T44: doctor keyflip-on-path: fake shells (-l hit, -i miss) -> warn with fi
   assert.match(c1.fix || '', /\/opt\/homebrew\/bin/);
   assert.match(c1.fix || '', /\.zshrc/);
   assert.strictEqual(envCalls.length, 2, 'ran both -lc and -ic under env -i');
-  assert.deepStrictEqual(envCalls[0].slice(0, 5), [
-    '-i',
-    'HOME=' + ctx.home,
-    'USER=tester',
-    'TERM=dumb',
-    '/bin/zsh',
-  ]);
+  assert.deepStrictEqual(envCalls[0].slice(0, 5), ['-i', 'HOME=' + ctx.home, 'USER=tester', 'TERM=dumb', '/bin/zsh']);
   assert.deepStrictEqual(envCalls[0].slice(5), ['-lc', 'command -v keyflip']);
   assert.deepStrictEqual(envCalls[1].slice(5), ['-ic', 'command -v keyflip']);
 
@@ -851,4 +845,39 @@ test('doctor failover-leftovers: warns on settings/launcher/3p/pending gateway l
   await failover.release(ctx, { by: 'test', reason: 'cleanup' });
   c = find((await doctor.diagnose(ctx)).checks, 'failover-leftovers');
   assert.strictEqual(c.ok, true, 'clean after failover release');
+});
+
+test('K7: doctor reports missing agent-desktop only as informational when desktop.agent is on', async function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  try {
+    fs.mkdirSync(ctx.claudeDir, { recursive: true });
+    ctx.store.setLive('{}');
+    // desktop.agent=false -> omitted
+    const offRes = await doctor.diagnose(ctx, { which: () => null });
+    assert.strictEqual(find(offRes.checks, 'desktop agent ui'), undefined);
+    assert.strictEqual(offRes.ok, true);
+
+    // desktop.agent=true + missing binary -> info, does not fail doctor, accessibility unknown
+    config.set(ctx, 'desktop.agent', true);
+    const missRes = await doctor.diagnose(ctx, { which: () => null });
+    const missCheck = find(missRes.checks, 'desktop agent ui');
+    assert.ok(missCheck);
+    assert.strictEqual(missCheck.ok, 'info');
+    assert.strictEqual(missRes.ok, true);
+    assert.match(missCheck.detail, /agent-desktop not found/i);
+    assert.match(missCheck.detail, /accessibility permission: unknown/i);
+
+    // desktop.agent=true + binary present -> ok: true, accessibility still unknown, no /Users path
+    const hitRes = await doctor.diagnose(ctx, {
+      which: (n) => (n === 'agent-desktop' ? '/opt/homebrew/bin/agent-desktop' : null),
+    });
+    const hitCheck = find(hitRes.checks, 'desktop agent ui');
+    assert.ok(hitCheck);
+    assert.strictEqual(hitCheck.ok, true);
+    assert.match(hitCheck.detail, /agent-desktop found/i);
+    assert.match(hitCheck.detail, /accessibility permission: unknown/i);
+    assert.strictEqual(hitCheck.detail.indexOf('/Users/'), -1);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
 });

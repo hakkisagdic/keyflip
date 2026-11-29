@@ -26,6 +26,7 @@ import * as _profiles from './profiles.js';
 import { redact } from './redact.js';
 import * as _desktopflow from './kfagent/desktopflow.js';
 import * as _journal from './kfagent/journal.js';
+import * as _ui from './kfagent/ui.js';
 
 const PENDING_FILE = '.desktop-restart.json';
 const DEFAULT_QUIET_MS = 60 * 1000;
@@ -540,7 +541,10 @@ async function processPendingAgent(ctx, deps) {
       if (!rec.notified) {
         await notify(
           'desktop-restart',
-          _journal.sanitizeText('Claude Desktop needs a restart to ' + what + ' (auto-restart is off).', ctx && ctx.home),
+          _journal.sanitizeText(
+            'Claude Desktop needs a restart to ' + what + ' (auto-restart is off).',
+            ctx && ctx.home,
+          ),
         );
         writePending(ctx, Object.assign({}, rec, { notified: true }));
       }
@@ -565,6 +569,20 @@ async function processPendingAgent(ctx, deps) {
   const target = (openFlows[0] && openFlows[0].target) || (acctAction && acctAction.target) || '';
   if (!target) return { state: 'none' };
 
+  let ui = deps.ui;
+  if (ui === undefined) {
+    const candidate = _ui.createDesktopUi(ctx, {
+      run: deps.uiRun || deps.run,
+      which: deps.which,
+      bin: deps.uiBin,
+      target: target,
+      decide: deps.decide,
+    });
+    if (candidate && candidate.available) {
+      ui = candidate;
+    }
+  }
+
   let appliedFakeTarget = null;
   const flowOpts = {
     target: target,
@@ -577,7 +595,7 @@ async function processPendingAgent(ctx, deps) {
     notify: notify,
     waitMs: deps.waitMs,
     pollMs: deps.pollMs,
-    ui: deps.ui,
+    ui: ui,
     notice: deps.notice,
     resume: deps.resume,
     decide: deps.decide,

@@ -1,0 +1,13 @@
+{
+  "_schemaNote": "Assumed agent-desktop JSON schema based on upstream README; verify against a live snapshot during rehearsal (item 4).",
+  "ok": true,
+  "data": {
+    "app": "Claude",
+    "window": "Update Available",
+    "tree": [
+      { "ref": "@e1", "role": "AXStaticText", "name": "A new version of Claude is ready." },
+      { "ref": "@e2", "role": "AXButton", "name": "Remind Me Later" },
+      { "ref": "@e3", "role": "AXButton", "name": "Install Update" }
+    ]
+  }
+}

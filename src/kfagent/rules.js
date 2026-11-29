@@ -196,4 +196,4 @@ async function decide(point, state, opts) {
   };
 }
 
-export { decide, ruleFor, SAFE_QUIT_BUTTONS, FORBIDDEN_BUTTONS };
+export { decide, ruleFor, SAFE_QUIT_BUTTONS, FORBIDDEN_BUTTONS, hasHardBoundary, isForbiddenButton, isSafeQuitButton };
