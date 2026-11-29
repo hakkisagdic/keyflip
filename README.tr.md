@@ -350,12 +350,14 @@ keyflip provider catalog        # 19 preset: Z.AI/GLM, Zhipu, Kimi, DeepSeek, Mi
 keyflip provider add zai --key-file -          # bir preset yalnızca anahtar ister (URL katalogdan gelir)
 keyflip provider add benim-gw --from deepseek --key-file -   # preseti kendi adınla kaydet
 keyflip provider add openrouter --base-url https://openrouter.ai/api/v1 --key-file -   # herhangi bir endpoint
+keyflip provider fork zai zai-test              # bir provider yapılandırmasını çoğalt (anahtarı kopyalar; --no-key atlar)
 keyflip use zai                 # Claude Code'u ona yönlendir
 keyflip provider off            # aboneliğine geri dön (OAuth)
 keyflip provider list           # kayıtlı / aktif olan
 keyflip provider models zai     # endpoint gerçekte ne sunuyor? (GET /v1/models)
 keyflip speedtest openrouter    # endpoint'leri ölç, en hızlısını kullan
 keyflip test openrouter         # tek gerçek istek: auth çalışıyor mu?
+keyflip test --all              # kayıtlı tüm provider'ları paralel test et (en fazla 4; biri bile başarısızsa çıkış kodu ≠ 0)
 keyflip doctor                  # sağlık kontrolü: git-e-sır + orphan + versiyonlama + config + giriş + endpointler + masaüstü oturumu + otomatik güncelleme durumu + her arka plan servisi (kurulu / tutuluyor / son çıktı)
 ```
 

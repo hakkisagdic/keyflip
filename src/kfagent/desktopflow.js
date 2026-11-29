@@ -1,0 +1,573 @@
+// Nine-step journaled Claude Desktop switch state machine:
+// prepare -> notice -> turn_edge -> quit -> swap -> open -> verify -> resume -> close.
+// Every side effect is injectable; optional ui/resume hooks record "skipped" when absent.
+import fs from 'fs';
+import path from 'path';
+import * as _appauth from '../appauth.js';
+import * as _sessionage from '../sessionage.js';
+import * as _appsessions from '../appsessions.js';
+import * as _config from '../config.js';
+import * as _journal from './journal.js';
+import * as _rules from './rules.js';
+
+const STEPS = ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify', 'resume', 'close'];
+
+function cfg(ctx, key, dflt) {
+  try {
+    const v = _config.get(ctx, key);
+    return v === undefined || v === null ? dflt : v;
+  } catch {
+    return dflt;
+  }
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === 'EPERM');
+  }
+}
+
+function sleep(ms) {
+  return new Promise(function (resolve) {
+    setTimeout(resolve, ms);
+  });
+}
+
+function readDefaultSessions(ctx, aliveFn) {
+  const alive = aliveFn || pidAlive;
+  const dir = path.join(ctx.home, '.claude', 'sessions');
+  let files;
+  try {
+    files = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  files.forEach(function (f) {
+    if (!/^[0-9]+\.json$/.test(f)) return;
+    let j;
+    try {
+      j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+    } catch {
+      return;
+    }
+    if (!j || j.entrypoint !== 'claude-desktop' || !j.pid || !alive(j.pid)) return;
+    out.push(j);
+  });
+  return out;
+}
+
+function defaultDetect(ctx) {
+  const org = _appauth.detectActiveOrg(ctx);
+  if (!org) return null;
+  const profile = _sessionage.profileForOrg(ctx.configDir, org);
+  return { org: org, profile: profile || null };
+}
+
+function normalizeDetect(raw, ctx, profileForOrgFn) {
+  if (!raw) return { org: null, profile: null };
+  if (typeof raw === 'string') {
+    return { org: null, profile: raw };
+  }
+  const org = raw.org || null;
+  let profile = raw.profile || null;
+  if (!profile && org && ctx && ctx.configDir) {
+    const mapped = (profileForOrgFn || _sessionage.profileForOrg)(ctx.configDir, org);
+    profile = mapped || null;
+  }
+  return { org: org, profile: profile };
+}
+
+function stepDone(rec, name) {
+  const st = rec && rec.steps && rec.steps[name];
+  return !!(st && (st.status === 'done' || st.status === 'skipped'));
+}
+
+function checkCooldown(ctx, target, nowMs, minHours) {
+  const minMs = Math.max(0, minHours) * 3600 * 1000;
+  if (!minMs) return null;
+  const all = _journal.listAll(ctx);
+  for (let i = all.length - 1; i >= 0; i--) {
+    const j = all[i];
+    if (j.status !== 'closed' || typeof j.closedAt !== 'number') continue;
+    if (nowMs - j.closedAt >= minMs) continue;
+    if (j.result === 'stopped' && j.target === target) {
+      return 'cooldown active after stopped switch for ' + target;
+    }
+    if (j.result === 'completed') {
+      return 'minimum switch interval active';
+    }
+  }
+  return null;
+}
+
+async function pollUntil(pred, waitMs, pollMs) {
+  let waited = 0;
+  while (!pred() && waited < waitMs) {
+    await sleep(pollMs);
+    waited += pollMs;
+  }
+  return pred();
+}
+
+async function runTick(ctx, opts) {
+  opts = opts || {};
+  const now =
+    typeof opts.now === 'function'
+      ? opts.now
+      : function () {
+          return Date.now();
+        };
+  const isRunning =
+    typeof opts.isRunning === 'function'
+      ? opts.isRunning
+      : function () {
+          return false;
+        };
+  const quit = typeof opts.quit === 'function' ? opts.quit : function () {};
+  const open = typeof opts.open === 'function' ? opts.open : function () {};
+  const apply =
+    typeof opts.apply === 'function'
+      ? opts.apply
+      : function (c, target) {
+          return _appauth.applyFromProfile(c, target);
+        };
+  const hasProfile =
+    typeof opts.hasProfile === 'function'
+      ? opts.hasProfile
+      : function (c, target) {
+          return _appauth.hasProfile(c, target);
+        };
+  const consolidate =
+    typeof opts.consolidate === 'function'
+      ? opts.consolidate
+      : function (c, o) {
+          return _appsessions.consolidate(c, o);
+        };
+  const detectRaw =
+    typeof opts.detect === 'function'
+      ? opts.detect
+      : function (c) {
+          return defaultDetect(c);
+        };
+  const sessionsFn =
+    typeof opts.sessions === 'function'
+      ? opts.sessions
+      : function (c) {
+          return readDefaultSessions(c);
+        };
+  const notifyRaw = typeof opts.notify === 'function' ? opts.notify : async function () {};
+  const sendNotice = async function (msg) {
+    await notifyRaw('desktop-restart', _journal.sanitizeText(msg, ctx && ctx.home));
+  };
+  const decideFn =
+    typeof opts.decide === 'function'
+      ? async function (point, state) {
+          const r = await opts.decide(point, state);
+          if (typeof r === 'string') return { point: point, choice: r, rule: r, model: null, shadow: true, source: 'injected' };
+          return r;
+        }
+      : function (point, state) {
+          return _rules.decide(point, state, { ctx: ctx });
+        };
+  const waitMs = opts.waitMs !== undefined ? opts.waitMs : 20000;
+  const openWaitMs = opts.openWaitMs !== undefined ? opts.openWaitMs : 15000;
+  const pollMs = opts.pollMs !== undefined ? opts.pollMs : 500;
+  const turnWaitSeconds =
+    opts.turnWaitSeconds !== undefined ? opts.turnWaitSeconds : cfg(ctx, 'desktop.turnWaitSeconds', 600);
+  const minSwitchIntervalHours =
+    opts.minSwitchIntervalHours !== undefined
+      ? opts.minSwitchIntervalHours
+      : cfg(ctx, 'desktop.minSwitchIntervalHours', 12);
+
+  let rec = _journal.listOpen(ctx)[0] || null;
+  if (!rec) {
+    if (!opts.target) {
+      return { result: 'none', step: null, reason: 'no target' };
+    }
+    const cdReason = checkCooldown(ctx, opts.target, now(), minSwitchIntervalHours);
+    if (cdReason) {
+      return { result: 'deferred', step: 'prepare', reason: cdReason };
+    }
+    rec = _journal.open(ctx, { target: opts.target, nowMs: now() });
+  }
+
+  async function hook(stepName) {
+    if (typeof opts.afterStep === 'function') {
+      await opts.afterStep(stepName, rec);
+    }
+  }
+
+  async function closeFlow(result, reason, notifyMsg) {
+    const cleanReason = reason ? _journal.sanitizeText(reason, ctx && ctx.home) : null;
+    if (notifyMsg) await sendNotice(notifyMsg);
+    rec = _journal.close(ctx, rec.id, result, { nowMs: now(), reason: cleanReason });
+    return { result: result, step: rec.step, target: rec.target, reason: cleanReason, journal: rec };
+  }
+
+  // 1. prepare
+  if (!stepDone(rec, 'prepare')) {
+    if (!hasProfile(ctx, rec.target)) {
+      return closeFlow('apply-failed', 'no saved desktop login for ' + rec.target);
+    }
+    const pre = normalizeDetect(await detectRaw(ctx), ctx, opts.profileForOrg);
+    if (pre.profile && pre.profile === rec.target) {
+      return closeFlow('completed', 'already on ' + rec.target);
+    }
+    let sessList;
+    try {
+      const rawSess = await sessionsFn(ctx);
+      sessList = Array.isArray(rawSess)
+        ? rawSess.filter(function (s) {
+            return s && s.entrypoint === 'claude-desktop' && (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid));
+          })
+        : [];
+    } catch {
+      sessList = [];
+    }
+    try {
+      await consolidate(ctx, { target: rec.target });
+    } catch {
+      /* consolidating session pointers is best effort */
+    }
+    rec = _journal.advance(ctx, rec.id, 'prepare', {
+      status: 'done',
+      nextStep: 'notice',
+      nowMs: now(),
+      previous: pre.profile,
+      previousOrg: pre.org,
+      sessions: sessList,
+    });
+    await hook('prepare');
+  }
+
+  // 2. notice
+  if (!stepDone(rec, 'notice')) {
+    const noticeFn =
+      typeof opts.notice === 'function'
+        ? opts.notice
+        : opts.ui && typeof opts.ui.notice === 'function'
+          ? opts.ui.notice
+          : null;
+    if (noticeFn) {
+      await noticeFn(ctx, {
+        target: rec.target,
+        turnWaitSeconds: turnWaitSeconds,
+        sessions: rec.sessions || [],
+      });
+      rec = _journal.advance(ctx, rec.id, 'notice', {
+        status: 'done',
+        nextStep: 'turn_edge',
+        nowMs: now(),
+      });
+    } else {
+      rec = _journal.advance(ctx, rec.id, 'notice', {
+        status: 'skipped',
+        nextStep: 'turn_edge',
+        nowMs: now(),
+      });
+    }
+    await hook('notice');
+  }
+
+  // 3. turn_edge
+  if (!stepDone(rec, 'turn_edge')) {
+    let currentSessions;
+    try {
+      const raw = await sessionsFn(ctx);
+      currentSessions = Array.isArray(raw)
+        ? raw.filter(function (s) {
+            return s && s.entrypoint === 'claude-desktop' && (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid));
+          })
+        : [];
+    } catch {
+      currentSessions = [];
+    }
+    const busyCount = currentSessions.filter(function (s) {
+      return s.status === 'busy';
+    }).length;
+    const tNow = now();
+    const waitStart = typeof rec.turnWaitStartedAt === 'number' ? rec.turnWaitStartedAt : tNow;
+    const elapsedMs = Math.max(0, tNow - waitStart);
+    const turnWaitMs = Math.max(0, turnWaitSeconds) * 1000;
+    const k2 = await decideFn('K2', {
+      busyCount: busyCount,
+      elapsedMs: elapsedMs,
+      turnWaitMs: turnWaitMs,
+      target: rec.target,
+    });
+    if (k2.choice === 'wait') {
+      const waitReason = 'waiting at turn edge (' + busyCount + ' busy session(s))';
+      rec = _journal.advance(ctx, rec.id, 'turn_edge', {
+        status: 'waiting',
+        nextStep: 'turn_edge',
+        nowMs: tNow,
+        turnWaitStartedAt: waitStart,
+        decisions: { K2: k2 },
+        reason: waitReason,
+      });
+      return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: waitReason, journal: rec };
+    }
+    rec = _journal.advance(ctx, rec.id, 'turn_edge', {
+      status: 'done',
+      nextStep: 'quit',
+      nowMs: tNow,
+      turnWaitStartedAt: waitStart,
+      decisions: { K2: k2 },
+    });
+    await hook('turn_edge');
+  }
+
+  // 4. quit
+  if (!stepDone(rec, 'quit')) {
+    if (isRunning()) {
+      await quit();
+      let closed = await pollUntil(
+        function () {
+          return !isRunning();
+        },
+        waitMs,
+        pollMs,
+      );
+      if (!closed && opts.ui && typeof opts.ui.inspectDialog === 'function') {
+        const dialog = await opts.ui.inspectDialog(ctx);
+        if (dialog) {
+          const k4 = await decideFn('K4', Object.assign({ context: 'quit' }, dialog));
+          rec = _journal.advance(ctx, rec.id, 'quit', {
+            status: 'waiting',
+            nextStep: 'quit',
+            nowMs: now(),
+            decisions: { K4_quit: k4 },
+          });
+          if (k4.choice === 'safe-confirm' && typeof opts.ui.clickButton === 'function') {
+            await opts.ui.clickButton(ctx, dialog.safeButton || 'Quit');
+            closed = await pollUntil(
+              function () {
+                return !isRunning();
+              },
+              waitMs,
+              pollMs,
+            );
+          }
+        }
+      }
+      if (!closed) {
+        const qReason = 'Claude Desktop did not quit';
+        rec = _journal.advance(ctx, rec.id, 'quit', {
+          status: 'failed',
+          nextStep: 'quit',
+          nowMs: now(),
+          reason: qReason,
+        });
+        return { result: 'quit-failed', step: 'quit', target: rec.target, reason: qReason, journal: rec };
+      }
+    }
+    rec = _journal.advance(ctx, rec.id, 'quit', {
+      status: 'done',
+      nextStep: 'swap',
+      nowMs: now(),
+    });
+    await hook('quit');
+  }
+
+  // 5. swap (never apply while Desktop is running)
+  if (!stepDone(rec, 'swap')) {
+    if (isRunning()) {
+      await quit();
+      const closedNow = await pollUntil(
+        function () {
+          return !isRunning();
+        },
+        waitMs,
+        pollMs,
+      );
+      if (!closedNow) {
+        return { result: 'quit-failed', step: 'quit', target: rec.target, reason: 'Desktop running before swap', journal: rec };
+      }
+    }
+    let applyRes;
+    try {
+      applyRes = await apply(ctx, rec.target);
+    } catch (e) {
+      applyRes = { ok: false, reason: (e && e.message) || String(e) };
+    }
+    if (applyRes && applyRes.ok === false) {
+      await open();
+      const failReason = applyRes.reason || 'apply failed';
+      return closeFlow(
+        'apply-failed',
+        failReason,
+        'Desktop switch to ' + rec.target + ' failed: ' + failReason,
+      );
+    }
+    rec = _journal.advance(ctx, rec.id, 'swap', {
+      status: 'done',
+      nextStep: 'open',
+      nowMs: now(),
+    });
+    await hook('swap');
+  }
+
+  // 6. open
+  if (!stepDone(rec, 'open')) {
+    await open();
+    await pollUntil(
+      function () {
+        return !!isRunning();
+      },
+      openWaitMs,
+      pollMs,
+    );
+    rec = _journal.advance(ctx, rec.id, 'open', {
+      status: 'done',
+      nextStep: 'verify',
+      nowMs: now(),
+    });
+    await hook('open');
+  }
+
+  // 7. verify (and rollback on mismatch)
+  if (!stepDone(rec, 'verify')) {
+    const det = normalizeDetect(await detectRaw(ctx), ctx, opts.profileForOrg);
+    if (!det.org && !det.profile) {
+      return closeFlow(
+        'unverified',
+        'could not verify Desktop account after open',
+        'Desktop restarted for ' + rec.target + ', but active account could not be verified.',
+      );
+    }
+    const staleOrg = !!(rec.previousOrg && rec.previous && rec.previous !== rec.target && det.org === rec.previousOrg);
+    const verified = det.profile === rec.target && !staleOrg;
+
+    if (!verified) {
+      // Wrong org: roll back (quit -> apply previous while closed -> open)
+      const prev = rec.previous;
+      if (!prev) {
+        return closeFlow(
+          'stopped',
+          'wrong account after open and no previous profile to restore',
+          'Desktop switch to ' + rec.target + ' landed on wrong account; rollback impossible (stopped).',
+        );
+      }
+      if (isRunning()) {
+        await quit();
+        const rbClosed = await pollUntil(
+          function () {
+            return !isRunning();
+          },
+          waitMs,
+          pollMs,
+        );
+        if (!rbClosed) {
+          return closeFlow(
+            'stopped',
+            'rollback failed: Desktop did not quit',
+            'Desktop switch to ' + rec.target + ' failed verification and rollback could not quit Desktop (stopped).',
+          );
+        }
+      }
+      let rbApply;
+      try {
+        rbApply = await apply(ctx, prev);
+      } catch (e) {
+        rbApply = { ok: false, reason: (e && e.message) || String(e) };
+      }
+      await open();
+      await pollUntil(
+        function () {
+          return !!isRunning();
+        },
+        openWaitMs,
+        pollMs,
+      );
+      if (rbApply && rbApply.ok === false) {
+        const rbErr = rbApply.reason || 'rollback apply failed';
+        return closeFlow(
+          'stopped',
+          rbErr,
+          'Desktop switch to ' + rec.target + ' failed verification and rollback failed: ' + rbErr,
+        );
+      }
+      const rbDet = normalizeDetect(await detectRaw(ctx), ctx, opts.profileForOrg);
+      const rbOk =
+        (rbDet.profile && rbDet.profile === prev) || (rec.previousOrg && rbDet.org === rec.previousOrg);
+      if (!rbOk) {
+        return closeFlow(
+          'stopped',
+          'rollback verification failed',
+          'Desktop switch to ' + rec.target + ' failed verification; rollback account unconfirmed (stopped).',
+        );
+      }
+      return closeFlow(
+        'rolled-back',
+        'verified wrong account after open; rolled back to ' + prev,
+        'Desktop switch to ' + rec.target + ' landed on wrong account; rolled back to ' + prev + '.',
+      );
+    }
+
+    if (opts.ui && typeof opts.ui.checkLoginScreen === 'function') {
+      const loginState = await opts.ui.checkLoginScreen(ctx);
+      if (loginState && (loginState.isLoginScreen || loginState.hasSecureField || loginState.isChallenge)) {
+        const k4Login = await decideFn('K4', loginState);
+        rec = _journal.advance(ctx, rec.id, 'verify', {
+          status: 'waiting',
+          nextStep: 'verify',
+          nowMs: now(),
+          decisions: { K4_verify: k4Login },
+        });
+        if (k4Login.choice === 'needs-person') {
+          return closeFlow(
+            'stopped',
+            'login verification requires human action',
+            'Desktop switch to ' + rec.target + ' paused at sign-in challenge (human needed).',
+          );
+        }
+      }
+    }
+
+    rec = _journal.advance(ctx, rec.id, 'verify', {
+      status: 'done',
+      nextStep: 'resume',
+      nowMs: now(),
+    });
+    await hook('verify');
+  }
+
+  // 8. resume
+  if (!stepDone(rec, 'resume')) {
+    if (typeof opts.resume === 'function') {
+      const res = await opts.resume(ctx, rec.sessions || []);
+      if (res && Array.isArray(res.failed) && res.failed.length) {
+        await sendNotice('Desktop switched to ' + rec.target + '; failed to resume ' + res.failed.length + ' session(s).');
+      }
+      rec = _journal.advance(ctx, rec.id, 'resume', {
+        status: 'done',
+        nextStep: 'close',
+        nowMs: now(),
+      });
+    } else {
+      rec = _journal.advance(ctx, rec.id, 'resume', {
+        status: 'skipped',
+        nextStep: 'close',
+        nowMs: now(),
+      });
+    }
+    await hook('resume');
+  }
+
+  // 9. close
+  if (!stepDone(rec, 'close')) {
+    rec = _journal.advance(ctx, rec.id, 'close', {
+      status: 'done',
+      nextStep: 'close',
+      nowMs: now(),
+    });
+    await hook('close');
+  }
+  return closeFlow('completed', 'switched to ' + rec.target);
+}
+
+export { STEPS, runTick, readDefaultSessions, defaultDetect };

@@ -367,12 +367,14 @@ keyflip provider catalog        # 19 presets: Z.AI/GLM, Zhipu, Kimi, DeepSeek, M
 keyflip provider add zai --key-file -          # a preset needs nothing but the key (catalog picks the URL)
 keyflip provider add my-gw --from deepseek --key-file -   # preset under your own name
 keyflip provider add openrouter --base-url https://openrouter.ai/api/v1 --key-file -   # any endpoint
+keyflip provider fork zai zai-test              # duplicate a provider config (copies key; --no-key skips it)
 keyflip use zai                 # route Claude Code to it
 keyflip provider off            # back to your subscription (OAuth)
 keyflip provider list           # what's saved / active
 keyflip provider models zai     # what does the endpoint actually serve? (GET /v1/models)
 keyflip speedtest openrouter    # time the endpoints, use the fastest
 keyflip test openrouter         # one real request: is auth working?
+keyflip test --all              # test every saved provider in parallel (4 at a time; non-zero exit if any fail)
 keyflip doctor                  # health check: secrets-in-git + orphans + versioning + config + login + endpoints + desktop app session + is the desktop app really signed in + auto-update state + every background service (installed / loaded / last output)
 ```
 

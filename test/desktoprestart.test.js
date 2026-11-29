@@ -432,3 +432,32 @@ test('MCP keyflip_switch records the Desktop follow-up for an account with a sav
     ['a'],
   );
 });
+
+test('K6: desktop.agent=true routes processPending through desktopflow and returns known states', async function () {
+  const config = await import('../src/config.js');
+  const ctx = makeCtx();
+  try {
+    config.set(ctx, 'desktop.agent', true);
+    const a = app();
+    dr.request(ctx, { kind: 'account', target: 'gmail', email: 'me@' + 'example.test' });
+    const r = await dr.processPending(ctx, a.deps);
+    assert.strictEqual(r.state, 'restarted');
+    assert.ok(a.log.includes('quit'));
+    assert.ok(a.log.includes('apply:account:gmail:closed'));
+    assert.ok(a.log.includes('open'));
+    assert.strictEqual(dr.readPending(ctx), null);
+
+    const jDir = path.join(ctx.configDir, 'agent', 'desktop');
+    const files = fs.readdirSync(jDir).filter((f) => f.endsWith('.json'));
+    assert.strictEqual(files.length, 1);
+    const j = JSON.parse(fs.readFileSync(path.join(jDir, files[0]), 'utf8'));
+    assert.strictEqual(j.status, 'closed');
+    assert.strictEqual(j.result, 'completed');
+
+    // Empty deps shape used by cli.js followDesktop
+    const noneRes = await dr.processPending(ctx, {});
+    assert.strictEqual(noneRes.state, 'none');
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});

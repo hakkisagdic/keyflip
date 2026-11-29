@@ -267,6 +267,8 @@ function usage() {
   print('                                 openrouter, ollama…) needs only the key — bare add = picker');
   print('  keyflip provider catalog       the preset endpoints (id, URL, models, docs)');
   print('  keyflip provider models <id>   ask the endpoint what models it serves (GET /v1/models)');
+  print('  keyflip provider fork <src> <new> [--no-key]');
+  print('                                 duplicate a provider config (copies its stored key unless --no-key)');
   print('  keyflip use <name>             route Claude Code to that provider (no restart);');
   print('                                 keyflip provider off = back to your subscription');
   print("  keyflip speedtest [name]       time a provider's endpoints, pick the fastest");
@@ -274,7 +276,7 @@ function usage() {
   print('                                 (--history also scans every blob keyflip ever committed)');
   print('  keyflip freshness [--json]     how old every saved login is: CLI token + claude.ai sign-ins (28-day,');
   print('                                 human-only) and any "Sign in again" refusal (alias: age)');
-  print("  keyflip test <provider>        fire one real request to check a provider's auth");
+  print("  keyflip test <provider> | --all   fire one real request to check one or all providers' auth");
   print(
     '  keyflip chains [account] [--tighten [--apply]]   what each login is made of, who can renew each part, and what is stale/shared/world-readable',
   );
@@ -4363,6 +4365,39 @@ async function cmdProviderUse(ctx, name) {
   jsonOut({ provider: name, baseUrl: r.baseUrl });
 }
 
+function cmdProviderFork(ctx, rest) {
+  const noKey = rest.indexOf('--no-key') !== -1;
+  const unknownFlags = rest.filter(function (a) {
+    return a.indexOf('-') === 0 && a !== '--no-key';
+  });
+  if (unknownFlags.length) {
+    return fail('unknown flag: ' + unknownFlags[0] + ' (usage: keyflip provider fork <src> <new> [--no-key])');
+  }
+  const pos = rest.filter(function (a) {
+    return a.indexOf('-') !== 0;
+  });
+  const src = pos[0];
+  const dest = pos[1];
+  if (!src || !dest || pos.length > 2) {
+    return fail('usage: keyflip provider fork <src> <new> [--no-key]');
+  }
+  let r;
+  try {
+    r = provider.fork(ctx, src, dest, { noKey: noKey });
+  } catch (e) {
+    return fail(e && e.message ? e.message : String(e));
+  }
+  const keyNote = r.keyCopied ? 'key copied' : 'no key copied';
+  logmod.log('provider fork ' + src + ' -> ' + dest + ' (' + keyNote + ')');
+  print(style.ok('✅') + ' forked provider ' + src + ' -> ' + dest + ' (' + keyNote + ')');
+  jsonOut({
+    from: src,
+    to: dest,
+    baseUrl: r.meta.baseUrl,
+    keyCopied: r.keyCopied,
+  });
+}
+
 async function cmdProvider(ctx, rest) {
   const sub = rest[0];
   const args = rest.slice(1);
@@ -4372,6 +4407,14 @@ async function cmdProvider(ctx, rest) {
         ctx,
         function () {
           return cmdProviderAdd(ctx, args);
+        },
+        'provider',
+      );
+    case 'fork':
+      return withLock(
+        ctx,
+        function () {
+          return cmdProviderFork(ctx, args);
         },
         'provider',
       );
@@ -4426,7 +4469,7 @@ async function cmdProvider(ctx, rest) {
         'provider',
       );
     default:
-      return fail('unknown: keyflip provider ' + sub + ' (use: add | list | use | off | remove)');
+      return fail('unknown: keyflip provider ' + sub + ' (use: add | list | use | off | remove | fork)');
   }
 }
 
@@ -13615,29 +13658,63 @@ function printHistoryLeaks(hist, cls) {
     );
 }
 
+function formatTestLine(name, r) {
+  if (r && r.ok === true) return style.ok('✓') + ' ' + name + ': ok (' + r.ms + 'ms, http ' + r.httpStatus + ')';
+  const res = r || { category: 'error' };
+  return (
+    style.err('✗') +
+    ' ' +
+    name +
+    ': ' +
+    res.category +
+    (res.httpStatus ? ' (http ' + res.httpStatus + ')' : '') +
+    (res.reason ? ' — ' + redact(String(res.reason)) : '')
+  );
+}
+
 async function cmdTest(ctx, rest) {
+  const all = rest.indexOf('--all') !== -1;
   const name = rest.filter(function (a) {
     return a.indexOf('-') !== 0;
   })[0];
-  if (!name)
-    return fail('usage: keyflip test <provider>   (fires one minimal real request to check auth + reachability)');
+  if ((all && name) || (!all && !name))
+    return fail(
+      'usage: keyflip test <provider> | --all   (fires one minimal real request to check auth + reachability)',
+    );
+  if (all) {
+    const names = provider.list(ctx);
+    if (!names.length) return fail('no providers to test (add one: keyflip provider add …)');
+    const results = await doctor.runAll(
+      names,
+      function (n) {
+        return doctor.testProvider(ctx, n);
+      },
+      4,
+    );
+    let ok = 0;
+    let failed = 0;
+    results.forEach(function (entry) {
+      if (entry.result && entry.result.ok === true) ok++;
+      else failed++;
+    });
+    if (failed > 0) process.exitCode = 1;
+    if (JSON_MODE) {
+      jsonOut({ results: results, ok: ok, failed: failed });
+      return;
+    }
+    results.forEach(function (entry) {
+      print(formatTestLine(entry.provider, entry.result));
+    });
+    print(ok + ' ok, ' + failed + ' failed');
+    return;
+  }
   if (!provider.exists(ctx, name)) return fail("no such provider: '" + name + "'");
   const r = await doctor.testProvider(ctx, name);
   if (JSON_MODE) {
     jsonOut({ provider: name, result: r });
     return;
   }
-  if (r.ok) print(style.ok('✓') + ' ' + name + ': ok (' + r.ms + 'ms, http ' + r.httpStatus + ')');
-  else
-    print(
-      style.err('✗') +
-        ' ' +
-        name +
-        ': ' +
-        r.category +
-        (r.httpStatus ? ' (http ' + r.httpStatus + ')' : '') +
-        (r.reason ? ' — ' + r.reason : ''),
-    );
+  print(formatTestLine(name, r));
 }
 
 // Parallel session: run Claude Code as <name> in THIS terminal only.
