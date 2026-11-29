@@ -99,6 +99,9 @@ import * as _failover from './failover.js';
 import * as _fosurface from './fosurface.js';
 import * as _limitsignal from './limitsignal.js';
 import * as _desktoprestart from './desktoprestart.js';
+import * as _desktopnotice from './desktopnotice.js';
+import * as _kfjournal from './kfagent/journal.js';
+import * as _kfrehearse from './kfagent/rehearse.js';
 import { redact } from './redact.js';
 import * as _groups from './groups.js';
 import * as _budget from './budget.js';
@@ -534,6 +537,12 @@ function usage() {
     '                                 (needs KEYFLIP_BRAIN=1 + GEMINI_API_KEY; only PROPOSES — never runs anything on its own)',
   );
   print('  keyflip license <status|activate <file>>   offline license (open-core; paid tiers)');
+  print(
+    '  keyflip agent <status [--json]|rehearse [--to <acct>] [--dry-run]|abort>   Desktop switch agent control & rehearsal',
+  );
+  print(
+    '  keyflip hook <desktop-notice|install --desktop-notice|uninstall --desktop-notice>   Claude Code pre-restart warning hook',
+  );
   print('  keyflip run <name> [-- args]  PARALLEL session: run Claude as that account in THIS');
   print('                                 terminal only (asks first; --no-share = bare profile)');
   print('  keyflip add <name> --token <file|->   headless import of a raw credential (asks first;');
@@ -8325,6 +8334,207 @@ function statuslineInstall(ctx, on) {
     jsonOut({ statusline: 'uninstalled' });
   }
 }
+function readHookStdinPayload() {
+  if (process.stdin.isTTY) return Promise.resolve(null);
+  return new Promise(function (resolve) {
+    let raw = '';
+    let done = false;
+    function finish() {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      process.stdin.removeListener('data', onData);
+      process.stdin.removeListener('end', onEnd);
+      process.stdin.removeListener('error', onEnd);
+      try {
+        process.stdin.pause();
+      } catch {
+        /* ignore */
+      }
+      if (!raw.trim()) return resolve(null);
+      try {
+        const parsed = JSON.parse(raw);
+        resolve(parsed && typeof parsed === 'object' ? parsed : null);
+      } catch {
+        resolve(null);
+      }
+    }
+    function onData(chunk) {
+      raw += String(chunk);
+      if (raw.length > 65536) finish();
+    }
+    function onEnd() {
+      finish();
+    }
+    const timer = setTimeout(finish, 50);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', onData);
+    process.stdin.on('end', onEnd);
+    process.stdin.on('error', onEnd);
+    process.stdin.resume();
+  });
+}
+
+async function cmdHookDesktopNotice(ctx, args) {
+  if (!_kfjournal.listOpen(ctx).length) return;
+  let sessionId = null;
+  let eventName = null;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--session-id' && args[i + 1]) sessionId = args[++i];
+    else if (args[i] === '--event' && args[i + 1]) eventName = args[++i];
+  }
+  const stdinPayload = sessionId ? null : await readHookStdinPayload();
+  const res = _desktopnotice.emitNotice(ctx, {
+    sessionId: sessionId,
+    eventName: eventName,
+    stdinPayload: stdinPayload,
+  });
+  if (res.emitted && res.output) {
+    process.stdout.write(JSON.stringify(res.output) + '\n');
+  }
+}
+
+async function cmdHook(ctx, rest) {
+  const sub = rest[0];
+  if (sub === 'desktop-notice') {
+    return cmdHookDesktopNotice(ctx, rest.slice(1));
+  }
+  if (sub === 'install') {
+    if (rest.indexOf('--desktop-notice') === -1) {
+      return fail('usage: keyflip hook install --desktop-notice');
+    }
+    try {
+      const res = _desktopnotice.installHook(ctx);
+      if (JSON_MODE) {
+        jsonOut(res);
+        return;
+      }
+      print(style.ok('✅') + ' installed keyflip desktop-notice hook in ~/.claude/settings.json.');
+      if (res.backup) print('  backup: ' + res.backup);
+      return;
+    } catch (e) {
+      return fail(e && e.message ? e.message : String(e));
+    }
+  }
+  if (sub === 'uninstall' || sub === 'remove') {
+    if (rest.indexOf('--desktop-notice') === -1) {
+      return fail('usage: keyflip hook ' + sub + ' --desktop-notice');
+    }
+    try {
+      const res = _desktopnotice.uninstallHook(ctx);
+      if (JSON_MODE) {
+        jsonOut(res);
+        return;
+      }
+      if (res.removed > 0) {
+        print(style.ok('✅') + ' removed keyflip desktop-notice hook from ~/.claude/settings.json.');
+      } else {
+        print('The keyflip desktop-notice hook is not installed.');
+      }
+      return;
+    } catch (e) {
+      return fail(e && e.message ? e.message : String(e));
+    }
+  }
+  if (sub === 'help' || sub === '--help' || sub === '-h') {
+    print('Usage:');
+    print('  keyflip hook desktop-notice              Emit once-per-session restart warning when a flow is open');
+    print('  keyflip hook install --desktop-notice    Wire desktop-notice into ~/.claude/settings.json');
+    print('  keyflip hook uninstall --desktop-notice  Remove only desktop-notice from ~/.claude/settings.json');
+    return;
+  }
+  return fail('usage: keyflip hook <desktop-notice | install --desktop-notice | uninstall --desktop-notice>');
+}
+
+async function cmdAgent(ctx, rest) {
+  const sub = rest[0];
+  if (sub === 'status') {
+    const st = _kfrehearse.status(ctx);
+    if (JSON_MODE) {
+      jsonOut(st);
+      return;
+    }
+    if (!st.open) {
+      print('Desktop agent: idle (no open flow).');
+      return;
+    }
+    print(
+      'Desktop agent: open flow ' +
+        st.id +
+        ' · step ' +
+        st.step +
+        ' · target ' +
+        (st.target || '?') +
+        ' · age ' +
+        st.ageSeconds +
+        's',
+    );
+    return;
+  }
+  if (sub === 'rehearse') {
+    const dryRun = rest.indexOf('--dry-run') !== -1;
+    let target = null;
+    for (let i = 1; i < rest.length; i++) {
+      if (rest[i] === '--to' && rest[i + 1]) {
+        target = rest[++i];
+      } else if (rest[i].indexOf('--to=') === 0) {
+        target = rest[i].slice('--to='.length);
+      } else if (rest[i][0] !== '-' && !target) {
+        target = rest[i];
+      }
+    }
+    if (!dryRun && !target) {
+      return fail('usage: keyflip agent rehearse --to <account> [--dry-run]');
+    }
+    const res = await _kfrehearse.rehearse(ctx, { target: target, dryRun: dryRun });
+    if (JSON_MODE) {
+      jsonOut(res);
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (res.dryRun) {
+      print(res.text);
+      return;
+    }
+    if (!res.ok) {
+      return fail(res.reason || 'rehearsal failed (' + (res.flowResult || 'unknown') + ')');
+    }
+    print(
+      style.ok('✅') + ' rehearsal completed for ' + res.target + ' (' + Math.round(res.totalDurationMs / 1000) + 's)',
+    );
+    if (res.reportPath) print('  report: ' + res.reportPath);
+    return;
+  }
+  if (sub === 'abort') {
+    const res = await _kfrehearse.abort(ctx);
+    if (JSON_MODE) {
+      jsonOut(res);
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (!res.open) {
+      print('No open desktop agent flow.');
+      return;
+    }
+    if (!res.ok) {
+      return fail(res.reason || 'could not abort open desktop agent flow');
+    }
+    print(
+      style.ok('✅') + ' aborted desktop agent flow' + (res.restored ? ' (restored ' + res.restored + ')' : '') + '.',
+    );
+    return;
+  }
+  if (sub === 'help' || sub === '--help' || sub === '-h') {
+    print('Usage:');
+    print('  keyflip agent status [--json]                  Show open Desktop agent flow state');
+    print('  keyflip agent rehearse --to <acct> [--dry-run] Run (or plan) end-to-end Desktop switch rehearsal');
+    print('  keyflip agent abort                            Roll back (if swapped) and close open Desktop agent flow');
+    return;
+  }
+  return fail('usage: keyflip agent <status [--json] | rehearse [--to <account>] [--dry-run] | abort>');
+}
+
 function cmdStatusline(ctx, rest) {
   if (rest[0] === 'install') return statuslineInstall(ctx, true);
   if (rest[0] === 'uninstall' || rest[0] === 'remove') return statuslineInstall(ctx, false);
@@ -18451,6 +18661,14 @@ async function main(argv, injectedCtx) {
   const cmd = argv[0];
   const rest = argv.slice(1);
   const ctx = injectedCtx || createContext();
+  if (cmd === 'hook' && rest[0] === 'desktop-notice') {
+    try {
+      await cmdHookDesktopNotice(ctx, rest.slice(1));
+    } catch {
+      /* hook fast-path never throws */
+    }
+    return;
+  }
   // Honor config ui.color=false (hard-disable color, like NO_COLOR). Re-made here because ctx —
   // and thus config — isn't available when the module-level `style` is first created. Only disables.
   try {
@@ -18507,6 +18725,8 @@ async function main(argv, injectedCtx) {
     'swarm',
     'ui',
     'kiro',
+    'hook',
+    'agent',
   ];
   const skipNotice = JSON_MODE || cmd === undefined || NO_NOTICE.indexOf(cmd) !== -1;
   if (!skipNotice) {
@@ -18963,6 +19183,26 @@ async function dispatch(ctx, cmd, rest) {
       case 'tier':
       case 'tiers':
         return cmdTier(ctx, rest);
+      case 'hook':
+        return rest[0] === 'install' || rest[0] === 'uninstall' || rest[0] === 'remove'
+          ? withLock(
+              ctx,
+              function () {
+                return cmdHook(ctx, rest);
+              },
+              'claude-settings',
+            )
+          : cmdHook(ctx, rest);
+      case 'agent':
+        return (rest[0] === 'rehearse' && rest.indexOf('--dry-run') === -1) || rest[0] === 'abort'
+          ? withLock(
+              ctx,
+              function () {
+                return cmdAgent(ctx, rest);
+              },
+              'claude-desktop',
+            )
+          : cmdAgent(ctx, rest);
       case '__proxy-serve': // hidden: the detached background server process
         return proxyServe(ctx, rest);
       case 'mcp':
