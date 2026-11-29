@@ -1934,9 +1934,7 @@ async function cmdAutoswitch(ctx, rest) {
             (r.active.email || r.active.name) +
             ' → ' +
             (r.switchedTo.email || r.switchedTo.name) +
-            ' (usage crossed ' +
-            threshold +
-            '%)',
+            (r.basis === 'active-token-expired' ? ' (active login expired)' : ' (usage crossed ' + threshold + '%)'),
         );
       }
       logmod.log('autoswitch: ' + r.active.name + ' -> ' + r.switchedTo.name);
@@ -1993,7 +1991,11 @@ async function cmdAutoswitch(ctx, rest) {
           '[' +
             at +
             '] ' +
-            style.warn('threshold crossed but no other account is available') +
+            style.warn(
+              r.basis === 'active-token-expired'
+                ? 'active login expired, no candidate'
+                : 'threshold crossed but no other account is available',
+            ) +
             (r.failoverError ? style.dim(' — API failover not available: ' + r.failoverError) : ''),
         );
       }
@@ -2015,7 +2017,11 @@ async function cmdAutoswitch(ctx, rest) {
               (r.retryAt ? ', next check after ' + new Date(r.retryAt).toTimeString().slice(0, 8) : '')
             : r.usageStatus === 'pending'
               ? 'another keyflip is reading usage right now'
-              : 'endpoint offline or unreadable') +
+              : r.usageStatus === 'expired'
+                ? r.refreshAttempted || (typeof r.activeBlind === 'number' && r.activeBlind < 2)
+                  ? 'active login expired, refreshing'
+                  : 'active login expired, no candidate'
+                : 'endpoint offline or unreadable') +
           ') — waiting',
       );
     } else if (r.state === 'no-active') {
@@ -2031,6 +2037,7 @@ async function cmdAutoswitch(ctx, rest) {
         strategy: strategy,
         group: group || undefined,
         fetch: ctx.fetch,
+        run: ctx.run,
         nowMs: ctx.nowMs,
         timeZone: ctx.timeZone,
         performSwitch: function (name) {

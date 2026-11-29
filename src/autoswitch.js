@@ -22,11 +22,16 @@ import * as _desktoprestart from './desktoprestart.js';
 import * as _appauth from './appauth.js';
 import * as _resetread from './resetread.js';
 import * as _log from './log.js';
+import * as _exec from './exec.js';
+import * as _spawnguard from './spawnguard.js';
 
 const STATE_FILE = '.autoswitch-state.json';
 const DEFAULT_THRESHOLD = 95;
 // The early (soonest-reset) check reads every candidate on each tick; a reading this recent is enough.
 const EARLY_CACHE_TTL_MS = 15 * 60 * 1000;
+const REFRESH_COOLDOWN_MS = 10 * 60 * 1000;
+const REFRESH_TIMEOUT_MS = 15 * 1000;
+const ACTIVE_BLIND_THRESHOLD = 2;
 
 // A module a later part of keyflip adds (surfacesteps.js: the other surfaces that follow a switch).
 // Absent -> null, and the caller does nothing.
@@ -55,7 +60,11 @@ function statePath(ctx) {
 function readState(ctx) {
   try {
     const raw = JSON.parse(fs.readFileSync(statePath(ctx), 'utf8'));
-    return raw && typeof raw === 'object' && typeof raw.primary === 'string' ? raw : null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const hasPrimary = typeof raw.primary === 'string' && raw.primary.length > 0;
+    const hasBlind = typeof raw.activeBlind === 'number' && raw.activeBlind > 0;
+    const hasRefresh = typeof raw.lastRefreshAt === 'number' && isFinite(raw.lastRefreshAt);
+    return hasPrimary || hasBlind || hasRefresh ? raw : null;
   } catch (e) {
     return null;
   }
@@ -69,14 +78,73 @@ function writeState(ctx, state) {
   }
 }
 
+function persistState(ctx, state, nowMs) {
+  const clean = {};
+  if (state && typeof state.primary === 'string' && state.primary.length > 0) {
+    clean.primary = state.primary;
+    if (typeof state.switchedTo === 'string') clean.switchedTo = state.switchedTo;
+    if (typeof state.at === 'number' && isFinite(state.at)) clean.at = state.at;
+  }
+  if (state && typeof state.activeBlind === 'number' && state.activeBlind > 0) {
+    clean.activeBlind = state.activeBlind;
+    if (typeof state.activeBlindAccount === 'string') clean.activeBlindAccount = state.activeBlindAccount;
+  }
+  if (state && typeof state.lastRefreshAt === 'number' && isFinite(state.lastRefreshAt)) {
+    const expired =
+      nowMs !== undefined && nowMs >= state.lastRefreshAt && nowMs - state.lastRefreshAt >= REFRESH_COOLDOWN_MS;
+    if (!expired) {
+      clean.lastRefreshAt = state.lastRefreshAt;
+      if (typeof state.lastRefreshAccount === 'string') clean.lastRefreshAccount = state.lastRefreshAccount;
+    }
+  }
+  if (!Object.keys(clean).length) {
+    clearState(ctx);
+    return null;
+  }
+  writeState(ctx, clean);
+  return clean;
+}
+
+function readLiveBlob(ctx) {
+  try {
+    return ctx.store.getLive();
+  } catch {
+    return null;
+  }
+}
+
 // The live access token has simply aged past its expiry (Claude Code renews it on its next request),
 // as opposed to a login the server rejects outright.
 function liveTokenAged(ctx, nowMs) {
   try {
-    const o = JSON.parse(ctx.store.getLive()).claudeAiOauth;
+    const o = JSON.parse(readLiveBlob(ctx)).claudeAiOauth;
     return !!(o && typeof o.expiresAt === 'number' && o.expiresAt <= nowMs);
-  } catch (e) {
+  } catch {
     return false;
+  }
+}
+
+// Trigger one cheap headless Claude Code call (`claude -p`) so the CLI renews its own live OAuth token
+// without rotating the live refresh token behind Claude Code's back.
+async function triggerLiveRefresh(ctx, opts) {
+  const runner =
+    typeof opts.refreshRunner === 'function'
+      ? opts.refreshRunner
+      : typeof opts.run === 'function'
+        ? opts.run
+        : ctx && typeof ctx.run === 'function'
+          ? ctx.run
+          : null;
+  if (!runner && (process.env.KEYFLIP_TEST_OFFLINE === '1' || _spawnguard.active())) {
+    return { attempted: false, ok: false, reason: 'offline' };
+  }
+  const timeoutMs =
+    typeof opts.refreshTimeoutMs === 'number' && opts.refreshTimeoutMs > 0 ? opts.refreshTimeoutMs : REFRESH_TIMEOUT_MS;
+  try {
+    const r = await Promise.resolve((runner || _exec.run)('claude', ['-p', 'ok'], '', { timeoutMs: timeoutMs }));
+    return { attempted: true, ok: !!(r && r.code === 0), result: r || null };
+  } catch (e) {
+    return { attempted: true, ok: false, reason: (e && e.message) || String(e) };
   }
 }
 
@@ -238,16 +306,24 @@ async function tickInner(ctx, opts, out) {
   const active = list[activeIdx];
   const bopts = { nowMs: opts.nowMs };
   const margin = 100 - threshold;
+  const nowMs = opts.nowMs !== undefined ? opts.nowMs : Date.now();
 
-  const st = readState(ctx);
+  let st = readState(ctx);
   if (st && st.primary === active.name) {
-    clearState(ctx);
+    const nextSt = Object.assign({}, st);
+    delete nextSt.primary;
+    delete nextSt.switchedTo;
+    delete nextSt.at;
+    st = persistState(ctx, nextSt, nowMs);
   }
 
-  const infos = await usage.usageForProfiles(ctx, [active.name], {
+  const fo = opts.failover ? opts.failover.state() : null;
+
+  let infos = await usage.usageForProfiles(ctx, [active.name], {
     fetch: opts.fetch,
     nowMs: opts.nowMs,
     cacheTtlMs: opts.cacheTtlMs,
+    lockTimeoutMs: opts.lockTimeoutMs,
     liveFor: active.name,
     recordHistory: true,
   });
@@ -260,29 +336,96 @@ async function tickInner(ctx, opts, out) {
       maxStaleMs = 900 * 1000;
     }
   }
-  const nowMs = opts.nowMs !== undefined ? opts.nowMs : Date.now();
-  const eff = usage.effectiveHeadroom(infos[active.name], nowMs, maxStaleMs);
-  const activeInfo = infos[active.name] || null;
-  const activeStatus = (activeInfo && activeInfo.status) || null;
+  let eff = usage.effectiveHeadroom(infos[active.name], nowMs, maxStaleMs);
+  let activeInfo = infos[active.name] || null;
+  let activeStatus = (activeInfo && activeInfo.status) || null;
   let h = eff.headroom;
   let basis = eff.basis;
-  // A live login the usage endpoint REJECTS (401/403) — and not merely an access token past its expiry,
-  // which Claude Code renews on its next request — cannot serve Claude Code either. It counts as
-  // exhausted, so a working account (or the failover) takes over instead of waiting on it forever.
+  let retryAt = (activeInfo && activeInfo.retryAt) || null;
+
+  // When the active account's access token has aged past expiry and no quiet window is active,
+  // run one cheap `claude -p` call (at most once per 10 min) so Claude Code refreshes its own token,
+  // then re-read usage once.
+  let refreshAttempted = false;
+  if (
+    typeof h !== 'number' &&
+    activeStatus === 'expired' &&
+    liveTokenAged(ctx, nowMs) &&
+    !fo &&
+    !(retryAt && nowMs < retryAt)
+  ) {
+    const lastAt =
+      st && st.lastRefreshAccount === active.name && typeof st.lastRefreshAt === 'number' ? st.lastRefreshAt : null;
+    const cooledDown = lastAt === null || nowMs < lastAt || nowMs - lastAt >= REFRESH_COOLDOWN_MS;
+    if (cooledDown) {
+      const blobBefore = readLiveBlob(ctx);
+      const ref = await triggerLiveRefresh(ctx, opts);
+      if (ref.attempted) {
+        refreshAttempted = true;
+        st = persistState(
+          ctx,
+          Object.assign({}, st || {}, { lastRefreshAt: nowMs, lastRefreshAccount: active.name }),
+          nowMs,
+        );
+        const blobAfter = readLiveBlob(ctx);
+        if (ref.ok || (blobAfter && blobAfter !== blobBefore)) {
+          infos = await usage.usageForProfiles(ctx, [active.name], {
+            fetch: opts.fetch,
+            nowMs: opts.nowMs,
+            cacheTtlMs: 0,
+            lockTimeoutMs: opts.lockTimeoutMs,
+            liveFor: active.name,
+            recordHistory: true,
+          });
+          eff = usage.effectiveHeadroom(infos[active.name], nowMs, maxStaleMs);
+          activeInfo = infos[active.name] || null;
+          activeStatus = (activeInfo && activeInfo.status) || null;
+          h = eff.headroom;
+          basis = eff.basis;
+          retryAt = (activeInfo && activeInfo.retryAt) || null;
+        }
+      }
+    }
+  }
+
+  // Track consecutive ticks where the active account stays unreadable (not throttled/pending).
+  // A non-aged 401/403 is immediately dead (`rejected`); an aged or otherwise blind active account
+  // falls over after ACTIVE_BLIND_THRESHOLD consecutive blind ticks (`active-token-expired`).
+  const rawHeadroom = h;
   let activeDead = false;
-  if (typeof h !== 'number' && activeStatus === 'expired' && !liveTokenAged(ctx, nowMs)) {
+  let activeBlind = 0;
+  if (typeof h === 'number') {
+    if (st && (st.activeBlind || st.activeBlindAccount)) {
+      const nextSt = Object.assign({}, st);
+      delete nextSt.activeBlind;
+      delete nextSt.activeBlindAccount;
+      st = persistState(ctx, nextSt, nowMs);
+    }
+  } else if (activeStatus === 'expired' && !liveTokenAged(ctx, nowMs)) {
     h = 0;
     basis = 'rejected';
     activeDead = true;
+  } else if (activeStatus !== 'throttled' && activeStatus !== 'pending') {
+    const prevBlind =
+      st && st.activeBlindAccount === active.name && typeof st.activeBlind === 'number' ? st.activeBlind : 0;
+    activeBlind = prevBlind + 1;
+    st = persistState(
+      ctx,
+      Object.assign({}, st || {}, { activeBlind: activeBlind, activeBlindAccount: active.name }),
+      nowMs,
+    );
+    if (activeBlind >= ACTIVE_BLIND_THRESHOLD) {
+      h = 0;
+      basis = 'active-token-expired';
+      activeDead = true;
+    }
   }
-  const retryAt = (activeInfo && activeInfo.retryAt) || null;
   // Hysteresis: once away (on another account, or on the API failover), come back only at >= this.
   const recoveryFloor = Math.min(95, margin + 10);
 
   // P4: the API failover (keysmith) — engaged when every account is KNOWN to be over the threshold,
   // released as soon as a Claude account has recovered (or the gateway stops answering).
   // opts.failover = { state, engage, release, check?, markLost?, clearLost? }.
-  const fo = opts.failover ? opts.failover.state() : null;
   let limitHit = null;
   if (!fo && !activeDead && opts.limitSignal !== false) {
     const sigFn = typeof opts.limitSignal === 'function' ? opts.limitSignal : _limitsignal.recentLimitHit;
@@ -339,7 +482,11 @@ async function tickInner(ctx, opts, out) {
         reason: limitHit
           ? _limitsignal.formatLimitHitReason(limitHit, { timeZone: opts.timeZone })
           : activeDead
-            ? 'the live login of ' + active.name + ' is rejected and no other account has headroom'
+            ? basis === 'active-token-expired'
+              ? 'the live login of ' +
+                active.name +
+                ' expired and could not be refreshed, and no other account has headroom'
+              : 'the live login of ' + active.name + ' is rejected and no other account has headroom'
             : 'usage ' + Math.round(100 - h) + '% >= ' + threshold + '% and no other account below it',
         recoverAt: limitHit
           ? limitHit.resetsAt
@@ -472,7 +619,7 @@ async function tickInner(ctx, opts, out) {
   }
   // The window that put the account over has reset: it has headroom now even if its usage cannot be
   // read (on the failover nothing renews the live token, so the read may keep failing).
-  if (fo && typeof h !== 'number' && fo.recoverAt && Date.parse(fo.recoverAt) <= nowMs) {
+  if (fo && typeof rawHeadroom !== 'number' && fo.recoverAt && Date.parse(fo.recoverAt) <= nowMs) {
     await releaseFailover(active.name, active.name + "'s usage window reset at " + fo.recoverAt);
     return { state: 'failback', active: active, headroom: null, switchedTo: null, basis: 'window-reset' };
   }
@@ -710,14 +857,18 @@ async function tickInner(ctx, opts, out) {
     );
   }
 
-  const unknownActive = {
-    state: 'unknown',
-    active: active,
-    headroom: null,
-    switchedTo: null,
-    usageStatus: activeStatus,
-    retryAt: retryAt,
-  };
+  const unknownActive = Object.assign(
+    {
+      state: 'unknown',
+      active: active,
+      headroom: null,
+      switchedTo: null,
+      usageStatus: activeStatus,
+      retryAt: retryAt,
+    },
+    refreshAttempted ? { refreshAttempted: true } : {},
+    activeBlind > 0 ? { activeBlind: activeBlind } : {},
+  );
   if (typeof h !== 'number') {
     // Not on the failover: never act on a reading we do not have.
     if (!fo) return unknownActive;
@@ -740,7 +891,7 @@ async function tickInner(ctx, opts, out) {
   const extraOut = g.extraOut;
   if (!candidates.length) {
     if (typeof h !== 'number') return Object.assign(unknownActive, { state: 'failover', failover: fo }, extraOut);
-    return noCandidate(extraOut);
+    return noCandidate(Object.assign(basis ? { basis: basis } : {}, extraOut));
   }
 
   // Leaving the failover takes a RECOVERED account (hysteresis), not one just under the threshold.
@@ -786,7 +937,7 @@ async function tickInner(ctx, opts, out) {
         extraOut,
       );
     }
-    return noCandidate(Object.assign({ basis: basis }, extraOut));
+    return noCandidate(Object.assign(basis ? { basis: basis } : {}, extraOut));
   }
   if (strategy === 'soonest-reset')
     await attachResets(
@@ -796,7 +947,7 @@ async function tickInner(ctx, opts, out) {
       effInfos,
     );
   const picked = usage.pickByStrategy(pool, effInfos, strategy, { model: opts.model }) || pool[0];
-  if (!picked) return noCandidate(extraOut);
+  if (!picked) return noCandidate(Object.assign(basis ? { basis: basis } : {}, extraOut));
 
   const doSwitch =
     opts.performSwitch ||
@@ -806,12 +957,16 @@ async function tickInner(ctx, opts, out) {
   const did = await doSwitch(picked.name);
   // If nothing actually swapped (no CLI credential), report it rather than
   // claiming a switch — prevents the caller from looping on a phantom success.
-  if (did && did.cli === false) return noCandidate();
-  writeState(ctx, {
-    primary: st && st.primary ? st.primary : active.name,
-    switchedTo: picked.name,
-    at: opts.nowMs !== undefined ? opts.nowMs : Date.now(),
-  });
+  if (did && did.cli === false) return noCandidate(basis ? { basis: basis } : undefined);
+  persistState(
+    ctx,
+    {
+      primary: st && st.primary ? st.primary : active.name,
+      switchedTo: picked.name,
+      at: nowMs,
+    },
+    nowMs,
+  );
   history.recordEvent(ctx, {
     kind: 'autoswitch',
     from: active.name,
@@ -819,7 +974,9 @@ async function tickInner(ctx, opts, out) {
     reason: limitHit
       ? _limitsignal.formatLimitHitHeadline(limitHit, { timeZone: opts.timeZone })
       : activeDead
-        ? 'the live login of ' + active.name + ' is rejected by Anthropic (401/403)'
+        ? basis === 'active-token-expired'
+          ? 'active-token-expired'
+          : 'the live login of ' + active.name + ' is rejected by Anthropic (401/403)'
         : typeof h !== 'number'
           ? 'failing back from the API failover: ' + picked.name + ' has headroom'
           : 'usage ' +
