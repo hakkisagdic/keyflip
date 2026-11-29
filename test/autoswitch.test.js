@@ -171,6 +171,34 @@ test('autoswitch reports no-candidate when the alternative is app-only (no CLI c
   assert.strictEqual(core.currentEmail(ctx), 'b@x.com');
 });
 
+// ---- directory links ----
+test('link set/lookup resolves through ancestors; remove unlinks', function () {
+  const ctx = makeCtx();
+  const repo = path.join(tmpdir(), 'repo');
+  const deep = path.join(repo, 'src', 'lib');
+  fs.mkdirSync(deep, { recursive: true });
+  links.set(ctx, repo, 'work');
+  assert.strictEqual(links.lookup(ctx, deep).name, 'work'); // ancestor walk
+  assert.strictEqual(links.lookup(ctx, repo).name, 'work');
+  assert.strictEqual(links.lookup(ctx, tmpdir()), null);
+  assert.strictEqual(links.remove(ctx, repo), true);
+  assert.strictEqual(links.lookup(ctx, deep), null);
+  assert.strictEqual(links.remove(ctx, repo), false);
+});
+
+test('run --share-history shares projects/ into the session (opt-in)', function (t) {
+  if (process.platform === 'win32') return t.skip('symlink semantics differ on Windows');
+  const session = _session;
+  const ctx = makeCtx();
+  login(ctx, 'a@x.com', 'u1', 'TA');
+  core.addCurrent(ctx);
+  fs.mkdirSync(path.join(ctx.home, '.claude', 'projects'), { recursive: true });
+  const plain = session.prepareSession(ctx, 'a', { share: true });
+  assert.ok(!fs.existsSync(path.join(plain, 'projects')), 'projects NOT shared by default');
+  const withHist = session.prepareSession(ctx, 'a', { share: true, shareHistory: true });
+  assert.ok(fs.lstatSync(path.join(withHist, 'projects')).isSymbolicLink(), 'projects shared with --share-history');
+});
+
 // ---- soonest-reset: early switch to the account whose weekly window resets first ----
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const FRI = '2026-12-04T10:00:00Z';
@@ -370,32 +398,4 @@ test('an optional surfacesteps module is called after a switch; absent it is a n
   );
   assert.strictEqual(r2.state, 'switched');
   assert.strictEqual(r2.surfaces, undefined);
-});
-
-// ---- directory links ----
-test('link set/lookup resolves through ancestors; remove unlinks', function () {
-  const ctx = makeCtx();
-  const repo = path.join(tmpdir(), 'repo');
-  const deep = path.join(repo, 'src', 'lib');
-  fs.mkdirSync(deep, { recursive: true });
-  links.set(ctx, repo, 'work');
-  assert.strictEqual(links.lookup(ctx, deep).name, 'work'); // ancestor walk
-  assert.strictEqual(links.lookup(ctx, repo).name, 'work');
-  assert.strictEqual(links.lookup(ctx, tmpdir()), null);
-  assert.strictEqual(links.remove(ctx, repo), true);
-  assert.strictEqual(links.lookup(ctx, deep), null);
-  assert.strictEqual(links.remove(ctx, repo), false);
-});
-
-test('run --share-history shares projects/ into the session (opt-in)', function (t) {
-  if (process.platform === 'win32') return t.skip('symlink semantics differ on Windows');
-  const session = _session;
-  const ctx = makeCtx();
-  login(ctx, 'a@x.com', 'u1', 'TA');
-  core.addCurrent(ctx);
-  fs.mkdirSync(path.join(ctx.home, '.claude', 'projects'), { recursive: true });
-  const plain = session.prepareSession(ctx, 'a', { share: true });
-  assert.ok(!fs.existsSync(path.join(plain, 'projects')), 'projects NOT shared by default');
-  const withHist = session.prepareSession(ctx, 'a', { share: true, shareHistory: true });
-  assert.ok(fs.lstatSync(path.join(withHist, 'projects')).isSymbolicLink(), 'projects shared with --share-history');
 });
