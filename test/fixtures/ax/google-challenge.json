@@ -1,0 +1,15 @@
+{
+  "_schemaNote": "Assumed agent-desktop JSON schema based on upstream README; verify against a live snapshot during rehearsal (item 4).",
+  "ok": true,
+  "data": {
+    "app": "Google Chrome",
+    "window": "2-Step Verification",
+    "url": "https://accounts.google.com/v3/signin/challenge/totp",
+    "tree": [
+      { "ref": "@e1", "role": "AXStaticText", "name": "Verify it’s you" },
+      { "ref": "@e2", "role": "AXStaticText", "name": "2-Step Verification: enter the 6-digit code from your authenticator app" },
+      { "ref": "@e3", "role": "AXTextField", "name": "Enter code" },
+      { "ref": "@e4", "role": "AXButton", "name": "Next" }
+    ]
+  }
+}

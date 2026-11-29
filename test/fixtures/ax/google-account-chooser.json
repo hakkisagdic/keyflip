@@ -1,0 +1,15 @@
+{
+  "_schemaNote": "Assumed agent-desktop JSON schema based on upstream README; verify against a live snapshot during rehearsal (item 4).",
+  "ok": true,
+  "data": {
+    "app": "Google Chrome",
+    "window": "Sign in - Google Accounts",
+    "url": "https://accounts.google.com/v3/signin/accountchooser?flowName=GlifWebSignIn",
+    "tree": [
+      { "ref": "@e1", "role": "AXStaticText", "name": "Choose an account" },
+      { "ref": "@e2", "role": "AXLink", "name": "Primary User user@example.test" },
+      { "ref": "@e3", "role": "AXLink", "name": "Other User other@example.test" },
+      { "ref": "@e4", "role": "AXButton", "name": "Use another account" }
+    ]
+  }
+}
