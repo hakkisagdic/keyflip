@@ -20,6 +20,8 @@ const CTRL = /[\u0000-\u001f\u007f]/; // control chars (incl. ANSI ESC / newline
 // collide with an inherited prototype property during a `key in SCHEMA` lookup.
 // Each entry: { type:'int'|'float'|'bool'|'string'|'enum', default, min?, max?, values?, help }.
 const SCHEMA = Object.create(null);
+// How autoswitch and `keyflip next --strategy` may choose the next account (usage.pickByStrategy).
+const STRATEGIES = ['best', 'next-available', 'soonest-reset'];
 SCHEMA['autoswitch.threshold'] = {
   type: 'int',
   default: 95,
@@ -29,9 +31,16 @@ SCHEMA['autoswitch.threshold'] = {
 };
 SCHEMA['autoswitch.strategy'] = {
   type: 'enum',
-  values: ['best', 'next-available'],
+  values: STRATEGIES.slice(),
   default: 'best',
-  help: 'How autoswitch chooses the next account (most headroom vs. first available).',
+  help: 'How autoswitch chooses the next account (most headroom, first available, or the one whose weekly window resets first).',
+};
+SCHEMA['autoswitch.resetSeed'] = {
+  type: 'string',
+  default: '',
+  help:
+    'Weekly reset time used only for an account that has never had a reading: an ISO date for every account, ' +
+    'or name=ISO pairs separated by commas (empty = none).',
 };
 SCHEMA['autoswitch.maxStaleSeconds'] = {
   type: 'int',
@@ -587,4 +596,4 @@ function describe() {
   return out;
 }
 
-export { NAME, configPath, hasKey, coerce, get, getAll, set, unset, describe, readAll };
+export { NAME, STRATEGIES, configPath, hasKey, coerce, get, getAll, set, unset, describe, readAll };

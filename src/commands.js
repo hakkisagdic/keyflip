@@ -97,7 +97,7 @@ const CATALOG = [
     name: 'next',
     group: 'accounts',
     safe: false,
-    usage: 'keyflip next [--strategy best|next-available] [--group <g>]',
+    usage: 'keyflip next [--strategy best|next-available|soonest-reset] [--group <g>]',
     desc: 'Rotate to the next account — or pick by remaining quota.',
   },
   {
