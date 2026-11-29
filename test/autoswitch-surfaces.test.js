@@ -12,6 +12,7 @@ import { makeCtx, writeClaude } from './helpers.js';
 import * as _mcp from '../src/mcp.js';
 import * as core from '../src/core.js';
 import * as svc from '../src/autoswitchservice.js';
+import * as selfbin from '../src/selfbin.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
@@ -68,7 +69,7 @@ test('MCP keyflip_autoswitch_service: status, confirm gate, install writes an ab
   const r = await t.run(ctx, { action: 'install', confirm: true, threshold: 95 });
   assert.strictEqual(r.installed.ok, true);
   const argv = svc.plistArgs(fs.readFileSync(svc.plistPath(ctx.home), 'utf8'));
-  assert.strictEqual(argv[0], fs.realpathSync(process.execPath), 'node is the program');
+  assert.strictEqual(argv[0], selfbin.nodePath(), 'node is the program (a stable link when one exists)');
   assert.strictEqual(argv[1], state.which, 'the script is argv[1]');
   assert.ok(argv.indexOf('95') !== -1);
   state.launchctl = '-\t127\tcom.keyflip.autoswitch\n';
