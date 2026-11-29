@@ -167,7 +167,8 @@ async function runTick(ctx, opts) {
     typeof opts.decide === 'function'
       ? async function (point, state) {
           const r = await opts.decide(point, state);
-          if (typeof r === 'string') return { point: point, choice: r, rule: r, model: null, shadow: true, source: 'injected' };
+          if (typeof r === 'string')
+            return { point: point, choice: r, rule: r, model: null, shadow: true, source: 'injected' };
           return r;
         }
       : function (point, state) {
@@ -253,21 +254,32 @@ async function runTick(ctx, opts) {
           ? opts.ui.notice
           : null;
     if (noticeFn) {
-      await noticeFn(ctx, {
+      const noticeRes = await noticeFn(ctx, {
         target: rec.target,
         turnWaitSeconds: turnWaitSeconds,
         sessions: rec.sessions || [],
       });
-      rec = _journal.advance(ctx, rec.id, 'notice', {
-        status: 'done',
-        nextStep: 'turn_edge',
-        nowMs: now(),
-      });
+      if (noticeRes && (noticeRes.skipped === true || noticeRes.status === 'skipped')) {
+        rec = _journal.advance(ctx, rec.id, 'notice', {
+          status: 'skipped',
+          nextStep: 'turn_edge',
+          nowMs: now(),
+          detail: noticeRes.detail || 'skipped: ' + (noticeRes.reason || 'hook not installed'),
+        });
+      } else {
+        rec = _journal.advance(ctx, rec.id, 'notice', {
+          status: 'done',
+          nextStep: 'turn_edge',
+          nowMs: now(),
+          detail: noticeRes && noticeRes.detail ? noticeRes.detail : undefined,
+        });
+      }
     } else {
       rec = _journal.advance(ctx, rec.id, 'notice', {
         status: 'skipped',
         nextStep: 'turn_edge',
         nowMs: now(),
+        detail: 'skipped: hook not installed',
       });
     }
     await hook('notice');
@@ -385,7 +397,13 @@ async function runTick(ctx, opts) {
         pollMs,
       );
       if (!closedNow) {
-        return { result: 'quit-failed', step: 'quit', target: rec.target, reason: 'Desktop running before swap', journal: rec };
+        return {
+          result: 'quit-failed',
+          step: 'quit',
+          target: rec.target,
+          reason: 'Desktop running before swap',
+          journal: rec,
+        };
       }
     }
     let applyRes;
@@ -397,11 +415,7 @@ async function runTick(ctx, opts) {
     if (applyRes && applyRes.ok === false) {
       await open();
       const failReason = applyRes.reason || 'apply failed';
-      return closeFlow(
-        'apply-failed',
-        failReason,
-        'Desktop switch to ' + rec.target + ' failed: ' + failReason,
-      );
+      return closeFlow('apply-failed', failReason, 'Desktop switch to ' + rec.target + ' failed: ' + failReason);
     }
     rec = _journal.advance(ctx, rec.id, 'swap', {
       status: 'done',
@@ -444,57 +458,39 @@ async function runTick(ctx, opts) {
 
     if (!verified) {
       // Wrong org: roll back (quit -> apply previous while closed -> open)
-      const prev = rec.previous;
-      if (!prev) {
-        return closeFlow(
-          'stopped',
-          'wrong account after open and no previous profile to restore',
-          'Desktop switch to ' + rec.target + ' landed on wrong account; rollback impossible (stopped).',
-        );
-      }
-      if (isRunning()) {
-        await quit();
-        const rbClosed = await pollUntil(
-          function () {
-            return !isRunning();
-          },
-          waitMs,
-          pollMs,
-        );
-        if (!rbClosed) {
+      const rb = await rollbackToPrevious(ctx, rec, {
+        isRunning: isRunning,
+        quit: quit,
+        open: open,
+        apply: apply,
+        detect: detectRaw,
+        profileForOrg: opts.profileForOrg,
+        waitMs: waitMs,
+        openWaitMs: openWaitMs,
+        pollMs: pollMs,
+      });
+      if (!rb.ok) {
+        if (rb.code === 'no-previous') {
+          return closeFlow(
+            'stopped',
+            'wrong account after open and no previous profile to restore',
+            'Desktop switch to ' + rec.target + ' landed on wrong account; rollback impossible (stopped).',
+          );
+        }
+        if (rb.code === 'quit-failed') {
           return closeFlow(
             'stopped',
             'rollback failed: Desktop did not quit',
             'Desktop switch to ' + rec.target + ' failed verification and rollback could not quit Desktop (stopped).',
           );
         }
-      }
-      let rbApply;
-      try {
-        rbApply = await apply(ctx, prev);
-      } catch (e) {
-        rbApply = { ok: false, reason: (e && e.message) || String(e) };
-      }
-      await open();
-      await pollUntil(
-        function () {
-          return !!isRunning();
-        },
-        openWaitMs,
-        pollMs,
-      );
-      if (rbApply && rbApply.ok === false) {
-        const rbErr = rbApply.reason || 'rollback apply failed';
-        return closeFlow(
-          'stopped',
-          rbErr,
-          'Desktop switch to ' + rec.target + ' failed verification and rollback failed: ' + rbErr,
-        );
-      }
-      const rbDet = normalizeDetect(await detectRaw(ctx), ctx, opts.profileForOrg);
-      const rbOk =
-        (rbDet.profile && rbDet.profile === prev) || (rec.previousOrg && rbDet.org === rec.previousOrg);
-      if (!rbOk) {
+        if (rb.code === 'apply-failed') {
+          return closeFlow(
+            'stopped',
+            rb.reason,
+            'Desktop switch to ' + rec.target + ' failed verification and rollback failed: ' + rb.reason,
+          );
+        }
         return closeFlow(
           'stopped',
           'rollback verification failed',
@@ -503,8 +499,8 @@ async function runTick(ctx, opts) {
       }
       return closeFlow(
         'rolled-back',
-        'verified wrong account after open; rolled back to ' + prev,
-        'Desktop switch to ' + rec.target + ' landed on wrong account; rolled back to ' + prev + '.',
+        'verified wrong account after open; rolled back to ' + rb.restored,
+        'Desktop switch to ' + rec.target + ' landed on wrong account; rolled back to ' + rb.restored + '.',
       );
     }
 
@@ -540,8 +536,22 @@ async function runTick(ctx, opts) {
   if (!stepDone(rec, 'resume')) {
     if (typeof opts.resume === 'function') {
       const res = await opts.resume(ctx, rec.sessions || []);
-      if (res && Array.isArray(res.failed) && res.failed.length) {
-        await sendNotice('Desktop switched to ' + rec.target + '; failed to resume ' + res.failed.length + ' session(s).');
+      if (res && Array.isArray(res.failed) && res.failed.length && !res.notified) {
+        const msg =
+          typeof res.noticeMessage === 'string' && res.noticeMessage
+            ? res.noticeMessage
+            : 'Desktop switched to ' +
+              rec.target +
+              '; failed to resume ' +
+              res.failed.length +
+              ' session(s): ' +
+              res.failed
+                .map(function (f) {
+                  return (f && (f.title || f.sessionId)) || 'untitled';
+                })
+                .join(', ') +
+              '.';
+        await sendNotice(msg);
       }
       rec = _journal.advance(ctx, rec.id, 'resume', {
         status: 'done',
@@ -570,4 +580,130 @@ async function runTick(ctx, opts) {
   return closeFlow('completed', 'switched to ' + rec.target);
 }
 
-export { STEPS, runTick, readDefaultSessions, defaultDetect };
+/**
+ * Restore the previous Desktop login stored in a flow journal: quit if running,
+ * apply previous profile while closed, reopen, and verify the restored login.
+ */
+async function rollbackToPrevious(ctx, rec, opts) {
+  opts = opts || {};
+  const prev = rec && rec.previous;
+  if (!prev) {
+    return { ok: false, code: 'no-previous', reason: 'no previous profile to restore' };
+  }
+  const isRunning =
+    typeof opts.isRunning === 'function'
+      ? opts.isRunning
+      : function () {
+          return false;
+        };
+  const quit = typeof opts.quit === 'function' ? opts.quit : function () {};
+  const open = typeof opts.open === 'function' ? opts.open : function () {};
+  const apply =
+    typeof opts.apply === 'function'
+      ? opts.apply
+      : function (c, target) {
+          return _appauth.applyFromProfile(c, target);
+        };
+  const detectRaw =
+    typeof opts.detect === 'function'
+      ? opts.detect
+      : function (c) {
+          return defaultDetect(c);
+        };
+  const waitMs = opts.waitMs !== undefined ? opts.waitMs : 20000;
+  const openWaitMs = opts.openWaitMs !== undefined ? opts.openWaitMs : 15000;
+  const pollMs = opts.pollMs !== undefined ? opts.pollMs : 500;
+
+  if (isRunning()) {
+    await quit();
+    const rbClosed = await pollUntil(
+      function () {
+        return !isRunning();
+      },
+      waitMs,
+      pollMs,
+    );
+    if (!rbClosed) {
+      return { ok: false, code: 'quit-failed', reason: 'rollback failed: Desktop did not quit' };
+    }
+  }
+
+  let rbApply;
+  try {
+    rbApply = await apply(ctx, prev);
+  } catch (e) {
+    rbApply = { ok: false, reason: (e && e.message) || String(e) };
+  }
+  await open();
+  await pollUntil(
+    function () {
+      return !!isRunning();
+    },
+    openWaitMs,
+    pollMs,
+  );
+  if (rbApply && rbApply.ok === false) {
+    return { ok: false, code: 'apply-failed', reason: rbApply.reason || 'rollback apply failed' };
+  }
+  const rbDet = normalizeDetect(await detectRaw(ctx), ctx, opts.profileForOrg);
+  const rbOk = (rbDet.profile && rbDet.profile === prev) || (rec.previousOrg && rbDet.org === rec.previousOrg);
+  if (!rbOk) {
+    return { ok: false, code: 'verify-failed', reason: 'rollback verification failed' };
+  }
+  return { ok: true, restored: prev, detected: rbDet };
+}
+
+/**
+ * Abort any open desktop agent flow: if the credential swap has begun or finished,
+ * restore the previous login via rollbackToPrevious before closing the journal as aborted.
+ */
+async function abortFlow(ctx, opts) {
+  opts = opts || {};
+  const now =
+    typeof opts.now === 'function'
+      ? opts.now
+      : function () {
+          return Date.now();
+        };
+  const openList = _journal.listOpen(ctx);
+  if (!openList.length) {
+    return {
+      ok: true,
+      open: false,
+      aborted: false,
+      restored: null,
+      journal: null,
+      reason: 'no open desktop agent flow',
+    };
+  }
+  const rec = openList[0];
+  const postSwapSteps = ['open', 'verify', 'resume', 'close'];
+  const needsRestore = Boolean(
+    rec.previous && (rec.step === 'swap' || stepDone(rec, 'swap') || postSwapSteps.indexOf(rec.step) !== -1),
+  );
+  if (needsRestore) {
+    const rb = await rollbackToPrevious(ctx, rec, opts);
+    if (!rb.ok) {
+      return {
+        ok: false,
+        open: true,
+        aborted: false,
+        restored: null,
+        journal: rec,
+        reason: rb.reason,
+      };
+    }
+  }
+  const reason = needsRestore ? 'aborted; restored ' + rec.previous : 'aborted before swap';
+  const closed = _journal.close(ctx, rec.id, 'aborted', { nowMs: now(), reason: reason });
+  return {
+    ok: true,
+    open: true,
+    aborted: true,
+    restored: needsRestore ? rec.previous : null,
+    journal: closed,
+    reason: reason,
+  };
+}
+
+export { STEPS, runTick, readDefaultSessions, defaultDetect, rollbackToPrevious, abortFlow };

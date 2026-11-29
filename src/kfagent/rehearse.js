@@ -1,0 +1,341 @@
+// End-to-end Desktop agent rehearsal, status, and abort helpers
+// (`keyflip agent rehearse|abort|status`).
+import path from 'path';
+import { atomicWrite } from '../fsutil.js';
+import * as _identity from '../identity.js';
+import * as _appctl from '../platform.js';
+import * as _desktoprestart from '../desktoprestart.js';
+import * as _desktopnotice from '../desktopnotice.js';
+import * as _desktopresume from '../desktopresume.js';
+import * as _ui from './ui.js';
+import * as _desktopflow from './desktopflow.js';
+import * as _journal from './journal.js';
+
+const DEFAULT_PROBE_OFFSETS_MIN = [5, 30];
+
+function defaultWait(ms) {
+  return new Promise(function (resolve) {
+    setTimeout(resolve, ms);
+  });
+}
+
+function defaultReadCliIdentity(ctx) {
+  try {
+    const id = _identity.liveSync(ctx);
+    if (!id) return { profile: null, source: null, mismatch: false };
+    return {
+      profile: id.name || id.labelName || null,
+      source: id.source || null,
+      mismatch: Boolean(id.mismatch),
+    };
+  } catch {
+    return { profile: null, source: null, mismatch: false };
+  }
+}
+
+function computeStepDurations(rec, fallbackEndMs) {
+  if (!rec || typeof rec !== 'object') {
+    return { steps: [], totalDurationMs: 0 };
+  }
+  const stepsMap = rec.steps && typeof rec.steps === 'object' ? rec.steps : {};
+  let prevAt = typeof rec.createdAt === 'number' ? rec.createdAt : fallbackEndMs || 0;
+  const rows = [];
+  _desktopflow.STEPS.forEach(function (name) {
+    const entry = stepsMap[name];
+    if (!entry) {
+      rows.push({ step: name, status: 'not-run', at: null, durationMs: null });
+      return;
+    }
+    const at = typeof entry.at === 'number' ? entry.at : prevAt;
+    const durationMs = Math.max(0, at - prevAt);
+    prevAt = at;
+    rows.push({ step: name, status: entry.status || 'done', at: at, durationMs: durationMs });
+  });
+  const endMs =
+    typeof rec.closedAt === 'number'
+      ? rec.closedAt
+      : typeof rec.updatedAt === 'number'
+        ? rec.updatedAt
+        : fallbackEndMs || prevAt;
+  const startMs = typeof rec.createdAt === 'number' ? rec.createdAt : endMs;
+  return {
+    steps: rows,
+    totalDurationMs: Math.max(0, endMs - startMs),
+  };
+}
+
+function buildRehearsalPlan(opts) {
+  opts = opts || {};
+  const offsets =
+    Array.isArray(opts.probeOffsetsMin) && opts.probeOffsetsMin.length
+      ? opts.probeOffsetsMin.slice()
+      : DEFAULT_PROBE_OFFSETS_MIN.slice();
+  return {
+    target: opts.target || '(unspecified)',
+    steps: _desktopflow.STEPS.slice(),
+    checks: {
+      rehearsalA: 'CLI + Desktop switch flow across all 9 steps with duration measurement',
+      rehearsalB: 'Turn-edge notice and session resume / unopenable notification check',
+      rehearsalC: 'Guard boundary & abort rollback readiness check',
+      hypothesis2: offsets.map(function (m) {
+        return '+' + m + ' min CLI identity check';
+      }),
+    },
+    probeOffsetsMin: offsets,
+  };
+}
+
+function formatRehearsalPlan(plan) {
+  const lines = [
+    'Desktop Agent Rehearsal Plan (dry-run — zero writes, zero app/keychain/network calls)',
+    '  Target account : ' + plan.target,
+    '  Flow steps     : ' + plan.steps.join(' -> '),
+    '  Rehearsal A    : ' + plan.checks.rehearsalA,
+    '  Rehearsal B    : ' + plan.checks.rehearsalB,
+    '  Rehearsal C    : ' + plan.checks.rehearsalC,
+    '  Hypothesis 2   : ' + plan.checks.hypothesis2.join(', '),
+    '  Guard boundary : AXSecureTextField, challenge URLs/text, and signup buttons refused',
+  ];
+  return lines.join('\n');
+}
+
+function formatDateStamp(nowMs) {
+  const iso = new Date(nowMs).toISOString();
+  return iso.slice(0, 10);
+}
+
+function resolveDefaultUi(ctx, opts) {
+  if (opts.ui !== undefined) return opts.ui;
+  const candidate = _ui.createDesktopUi(ctx, {
+    run: opts.uiRun || opts.run,
+    which: opts.which,
+    bin: opts.uiBin,
+    target: opts.target,
+    decide: opts.decide,
+  });
+  return candidate && candidate.available ? candidate : null;
+}
+
+/**
+ * Run (or dry-run) an end-to-end Desktop switch rehearsal:
+ * records per-step durations from journal timestamps, checks CLI identity at
+ * +5 and +30 min (Hypothesis 2), and writes `<configDir>/agent/rehearsal-<date>.json`.
+ */
+async function rehearse(ctx, opts) {
+  opts = opts || {};
+  if (opts.dryRun) {
+    const plan = buildRehearsalPlan(opts);
+    return {
+      ok: true,
+      dryRun: true,
+      target: opts.target || null,
+      plan: plan,
+      text: formatRehearsalPlan(plan),
+      reportPath: null,
+      written: false,
+    };
+  }
+
+  if (!opts.target) {
+    return { ok: false, dryRun: false, reason: 'target account is required (--to <account>)' };
+  }
+
+  const now =
+    typeof opts.now === 'function'
+      ? opts.now
+      : function () {
+          return Date.now();
+        };
+  const wait = typeof opts.wait === 'function' ? opts.wait : defaultWait;
+  const readCli = typeof opts.readCliIdentity === 'function' ? opts.readCliIdentity : defaultReadCliIdentity;
+  const writeFn = typeof opts.writeFile === 'function' ? opts.writeFile : atomicWrite;
+  const runFlow = typeof opts.runFlow === 'function' ? opts.runFlow : _desktopflow.runTick;
+
+  const startedAt = now();
+  const baselineCli = await readCli(ctx);
+  const ui = resolveDefaultUi(ctx, opts);
+
+  const flowOpts = Object.assign({}, opts, {
+    isRunning:
+      typeof opts.isRunning === 'function'
+        ? opts.isRunning
+        : function () {
+            return _desktoprestart.isMainAppRunning(ctx, opts.run);
+          },
+    quit:
+      typeof opts.quit === 'function'
+        ? opts.quit
+        : function () {
+            return _appctl.quitClaude(ctx.platform);
+          },
+    open:
+      typeof opts.open === 'function'
+        ? opts.open
+        : function () {
+            return _appctl.openClaude(ctx.platform);
+          },
+    notify:
+      typeof opts.notify === 'function'
+        ? opts.notify
+        : function (event, message) {
+            return _desktoprestart.notifyLoud(ctx, event, message, { run: opts.run });
+          },
+    ui: ui || undefined,
+    notice: opts.notice !== undefined ? opts.notice : _desktopnotice.createNoticeSeam(),
+    resume:
+      opts.resume !== undefined
+        ? opts.resume
+        : ui
+          ? _desktopresume.createResumeSeam({ ui: ui, notify: opts.notify, target: opts.target })
+          : undefined,
+  });
+  const flowOut = await runFlow(ctx, flowOpts);
+  const finishedAt = now();
+  const durations = computeStepDurations(flowOut && flowOut.journal, finishedAt);
+
+  const offsets =
+    Array.isArray(opts.probeOffsetsMin) && opts.probeOffsetsMin.length
+      ? opts.probeOffsetsMin
+      : DEFAULT_PROBE_OFFSETS_MIN;
+  const identityChecks = [];
+  let lastOffsetMin = 0;
+  for (let i = 0; i < offsets.length; i++) {
+    const offsetMin = offsets[i];
+    const deltaMs = Math.max(0, (offsetMin - lastOffsetMin) * 60 * 1000);
+    if (deltaMs > 0) await wait(deltaMs);
+    lastOffsetMin = offsetMin;
+    const probeNow = now();
+    const curCli = await readCli(ctx);
+    identityChecks.push({
+      offsetMin: offsetMin,
+      at: probeNow,
+      profile: curCli ? curCli.profile : null,
+      source: curCli ? curCli.source : null,
+      mismatch: Boolean(curCli && curCli.mismatch),
+      unchanged: Boolean(baselineCli && curCli && curCli.profile === baselineCli.profile),
+    });
+  }
+
+  const allUnchanged = identityChecks.every(function (c) {
+    return c.unchanged;
+  });
+  const report = {
+    version: 1,
+    target: _journal.sanitizeText(opts.target, ctx && ctx.home),
+    startedAt: startedAt,
+    finishedAt: finishedAt,
+    flowResult: flowOut ? flowOut.result : 'unknown',
+    flowStep: flowOut ? flowOut.step : null,
+    flowReason: flowOut && flowOut.reason ? _journal.sanitizeText(flowOut.reason, ctx && ctx.home) : null,
+    journalId: flowOut && flowOut.journal ? flowOut.journal.id : null,
+    totalDurationMs: durations.totalDurationMs,
+    stepDurations: durations.steps,
+    baselineCli: baselineCli,
+    identityChecks: identityChecks,
+    hypothesis2: {
+      cliUnchanged: allUnchanged,
+    },
+  };
+
+  const reportPath = path.join(ctx.configDir, 'agent', 'rehearsal-' + formatDateStamp(startedAt) + '.json');
+  writeFn(reportPath, JSON.stringify(report, null, 2) + '\n', 0o600);
+
+  return {
+    ok: !!(flowOut && flowOut.result === 'completed'),
+    dryRun: false,
+    target: opts.target,
+    flowResult: report.flowResult,
+    stepDurations: durations.steps,
+    totalDurationMs: durations.totalDurationMs,
+    identityChecks: identityChecks,
+    reportPath: reportPath,
+    written: true,
+    report: report,
+  };
+}
+
+/**
+ * Inspect the currently open Desktop agent flow journal (if any).
+ */
+function status(ctx, opts) {
+  opts = opts || {};
+  const now =
+    typeof opts.now === 'function'
+      ? opts.now
+      : function () {
+          return Date.now();
+        };
+  const openList = _journal.listOpen(ctx);
+  if (!openList.length) {
+    return {
+      open: false,
+      status: 'idle',
+      id: null,
+      step: null,
+      target: null,
+      previous: null,
+      ageMs: null,
+      ageSeconds: null,
+      sessions: 0,
+    };
+  }
+  const rec = openList[0];
+  const ageMs = typeof rec.createdAt === 'number' ? Math.max(0, now() - rec.createdAt) : 0;
+  return {
+    open: true,
+    status: rec.status,
+    id: rec.id,
+    step: rec.step,
+    target: rec.target || null,
+    previous: rec.previous || null,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+    ageMs: ageMs,
+    ageSeconds: Math.floor(ageMs / 1000),
+    sessions: Array.isArray(rec.sessions) ? rec.sessions.length : 0,
+  };
+}
+
+/**
+ * Abort any open Desktop agent flow, restoring the previous login through the
+ * orchestrator's rollback path when a swap has started/completed.
+ */
+async function abort(ctx, opts) {
+  opts = opts || {};
+  const flowOpts = Object.assign({}, opts);
+  if (typeof flowOpts.isRunning !== 'function') {
+    flowOpts.isRunning = function () {
+      return _desktoprestart.isMainAppRunning(ctx, opts.run);
+    };
+  }
+  if (typeof flowOpts.quit !== 'function') {
+    flowOpts.quit = function () {
+      return _appctl.quitClaude(ctx.platform);
+    };
+  }
+  if (typeof flowOpts.open !== 'function') {
+    flowOpts.open = function () {
+      return _appctl.openClaude(ctx.platform);
+    };
+  }
+  const res = await _desktopflow.abortFlow(ctx, flowOpts);
+  if (res && res.aborted) {
+    try {
+      _desktoprestart.clearPending(ctx);
+    } catch {
+      /* best effort */
+    }
+  }
+  return res;
+}
+
+export {
+  DEFAULT_PROBE_OFFSETS_MIN,
+  defaultReadCliIdentity,
+  computeStepDurations,
+  buildRehearsalPlan,
+  formatRehearsalPlan,
+  rehearse,
+  status,
+  abort,
+};

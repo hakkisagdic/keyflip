@@ -27,6 +27,8 @@ import { redact } from './redact.js';
 import * as _desktopflow from './kfagent/desktopflow.js';
 import * as _journal from './kfagent/journal.js';
 import * as _ui from './kfagent/ui.js';
+import * as _desktopnotice from './desktopnotice.js';
+import * as _desktopresume from './desktopresume.js';
 
 const PENDING_FILE = '.desktop-restart.json';
 const DEFAULT_QUIET_MS = 60 * 1000;
@@ -596,8 +598,13 @@ async function processPendingAgent(ctx, deps) {
     waitMs: deps.waitMs,
     pollMs: deps.pollMs,
     ui: ui,
-    notice: deps.notice,
-    resume: deps.resume,
+    notice: deps.notice !== undefined ? deps.notice : _desktopnotice.createNoticeSeam(),
+    resume:
+      deps.resume !== undefined
+        ? deps.resume
+        : ui
+          ? _desktopresume.createResumeSeam({ ui: ui, notify: notify, target: target })
+          : undefined,
     decide: deps.decide,
     hasProfile: function (c, t) {
       if (typeof deps.hasDesktopLogin === 'function') return deps.hasDesktopLogin(c, t);

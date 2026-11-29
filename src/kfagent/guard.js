@@ -9,6 +9,7 @@ const FIXED_TEXTS = Object.freeze(
     claude_usage_url: 'https://claude.ai/settings/usage',
     claude_login_url: 'https://claude.ai/login',
     confirm_quit: 'Quit',
+    resume_prompt: 'Continue where you left off.',
   }),
 );
 
