@@ -17,6 +17,7 @@ import path from 'path';
 import os from 'os';
 import { run } from './exec.js';
 import * as selfbin from './selfbin.js';
+import * as _config from './config.js';
 
 const LABEL = 'com.keyflip.autoswitch';
 const CRON_MARK = '# keyflip-autoswitch (managed by keyflip)';
@@ -48,7 +49,7 @@ function autoswitchCommand(opts) {
   const args = ['autoswitch', '--once', '-y'];
   const th = parseInt(opts.threshold, 10);
   if (!isNaN(th)) args.push('--threshold', String(Math.min(100, Math.max(50, th))));
-  if (opts.strategy === 'best' || opts.strategy === 'next-available') args.push('--strategy', opts.strategy);
+  if (_config.STRATEGIES.indexOf(opts.strategy) !== -1) args.push('--strategy', opts.strategy);
   if (opts.group && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(opts.group)) args.push('--group', opts.group);
   const c = selfbin.argvFor(self, args);
   if (self.pathCopy) c.pathCopy = self.pathCopy; // the PATH's `keyflip` is another (older) copy

@@ -13,6 +13,7 @@ import { atomicWrite, writeJsonStable } from './fsutil.js';
 import * as claude from './claude.js';
 import * as profiles from './profiles.js';
 import * as _wsl from './wsl.js';
+import * as _selfbin from './selfbin.js';
 
 function regFile(ctx) {
   return path.join(ctx.configDir, 'mcp-registry.json');
@@ -365,7 +366,8 @@ function fromOpencode(raw) {
 // The entry for keyflip's OWN MCP server, in absolute paths. A bare `keyflip` command only works for
 // launchers whose $PATH happens to include it — a GUI app (Claude Desktop/Code) inherits launchd's
 // minimal PATH and reports "Executable not found in $PATH", and an fnm node switch silently drops a
-// global install. The node binary running THIS process plus the script it is running always exist.
+// global install. A stable node link (selfbin.nodePath; else the node running THIS process) plus the
+// script it is running always exist — and the link survives the version manager removing a version.
 function selfEntry() {
   let bin = process.argv[1] || '';
   try {
@@ -373,7 +375,7 @@ function selfEntry() {
   } catch (e) {
     /* keep the raw path */
   }
-  return { command: process.execPath, args: [bin, 'mcp'], env: {} };
+  return { command: _selfbin.nodePath(), args: [bin, 'mcp'], env: {} };
 }
 
 export {

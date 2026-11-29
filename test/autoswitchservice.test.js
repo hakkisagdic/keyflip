@@ -6,6 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as svc from '../src/autoswitchservice.js';
+import * as selfbin from '../src/selfbin.js';
 
 function tmpHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kf-autosvc-'));
@@ -57,6 +58,32 @@ test('autoswitchCommand whitelists strategy/group + clamps threshold (no shell m
   assert.ok(/--threshold 100/.test(line), 'threshold clamped to <=100');
   assert.ok(line.indexOf('rm -rf') === -1, 'a hostile strategy is dropped, not passed');
   assert.ok(line.indexOf('work; rm') === -1, 'a hostile group is dropped');
+  const soon = svc.autoswitchCommand({ strategy: 'soonest-reset', run: fakeRunner() });
+  assert.deepStrictEqual(soon.args.slice(-2), ['--strategy', 'soonest-reset'], 'soonest-reset is whitelisted');
+});
+
+test('K5: the plist runs a stable node link, not the versioned fnm node that may be removed', function () {
+  // Fake fs: the real fs, except which node binaries exist. The versioned fnm node is gone; Homebrew's
+  // link exists. The job must carry the link (unresolved), and status must not call it broken.
+  const versioned = '/home/tester/.local/share/fnm/node-versions/v24.1.0/installation/bin/node';
+  const fake = Object.assign({}, fs, {
+    accessSync: function (p, mode) {
+      if (/\/bin\/node$/.test(p)) {
+        if (p === '/opt/homebrew/bin/node') return;
+        throw Object.assign(new Error('ENOENT: ' + p), { code: 'ENOENT' });
+      }
+      return fs.accessSync(p, mode);
+    },
+  });
+  const home = tmpHome();
+  const plist = svc.buildPlist({ home: home, run: fakeRunner(), fs: fake, execPath: versioned });
+  const argv = svc.plistArgs(plist);
+  assert.strictEqual(argv[0], '/opt/homebrew/bin/node');
+  assert.strictEqual(argv[1], installedScript());
+  assert.ok(plist.indexOf(versioned) === -1, 'the versioned directory is nowhere in the job');
+  assert.deepStrictEqual(selfbin.problems({ exec: argv[0], args: argv.slice(1) }, { fs: fake }), []);
+  const m = /<key>PATH<\/key><string>([^<]*)<\/string>/.exec(plist);
+  assert.strictEqual(m[1].split(':')[0], '/opt/homebrew/bin');
 });
 
 test('cronLine uses */N minutes and carries the managed marker', function () {
@@ -133,7 +160,7 @@ test('P0: an fnm per-shell shim is never the program — the job is <absolute no
 test("P0: a non-.js `#!/usr/bin/env node` file on PATH is run by node, not exec'd bare", function () {
   const script = installedScript();
   const c = svc.autoswitchCommand({ run: fakeRunner({ which: script }) });
-  assert.strictEqual(c.exec, fs.realpathSync(process.execPath));
+  assert.strictEqual(c.exec, selfbin.nodePath(), 'run by node (a stable link when one exists)');
   assert.strictEqual(c.args[0], script);
 });
 
@@ -142,7 +169,7 @@ test('P0: the plist carries a PATH with node first and logs stdout+stderr', func
   const plist = svc.buildPlist({ home: home, run: fakeRunner() });
   const m = /<key>PATH<\/key><string>([^<]*)<\/string>/.exec(plist);
   assert.ok(m, 'EnvironmentVariables PATH present');
-  assert.strictEqual(m[1].split(':')[0], path.dirname(fs.realpathSync(process.execPath)), 'node dir first');
+  assert.strictEqual(m[1].split(':')[0], path.dirname(selfbin.nodePath()), 'node dir first');
   assert.ok(m[1].split(':').indexOf('/usr/bin') !== -1);
   assert.ok(plist.indexOf('<key>StandardErrorPath</key><string>' + svc.logPath(home) + '</string>') !== -1);
   assert.ok(plist.indexOf('<key>StandardOutPath</key>') !== -1);
@@ -220,7 +247,7 @@ test('P0: status flags an OLD plist whose program is an fnm shim even before it 
 
 test('P0: the cron line is absolute node + script and appends to a log', function () {
   const line = svc.cronLine({ interval: 300, run: fakeRunner(), home: '/home/u' });
-  const node = fs.realpathSync(process.execPath);
+  const node = selfbin.nodePath();
   assert.ok(line.indexOf(node + ' ' + installedScript() + ' autoswitch --once -y') !== -1, line);
   assert.ok(/>>\/home\/u\/\.cache\/keyflip\/autoswitch\.log 2>&1/.test(line), line);
 });

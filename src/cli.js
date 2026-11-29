@@ -93,6 +93,7 @@ import * as _codex from './codex.js';
 import * as _cfg from './config.js';
 import * as _svc from './autoswitchservice.js';
 import * as _selfbin from './selfbin.js';
+import * as _resetread from './resetread.js';
 import * as _identity from './identity.js';
 import * as _failover from './failover.js';
 import * as _fosurface from './fosurface.js';
@@ -260,7 +261,7 @@ function usage() {
   print('                                 clone instead of the base app, --dry-run = show the plan and');
   print('                                 touch NOTHING; the switch then reads itself back (--no-verify');
   print('                                 skips that, and --rollback-on-fail puts the previous account back)');
-  print('  keyflip next [--strategy best|next-available]');
+  print('  keyflip next [--strategy best|next-available|soonest-reset]');
   print('                                 rotate to the next account — or pick by remaining quota');
   print('  keyflip provider add <id|name> [--base-url <url>] [--key-file <f|->]');
   print('                                 save a 3rd-party endpoint; a catalog id (zai, kimi, deepseek,');
@@ -1338,8 +1339,8 @@ async function cmdNext(ctx, rest) {
   const strategy = si !== -1 ? rest[si + 1] : null;
   let target = candidates[0];
   if (strategy) {
-    if (strategy !== 'best' && strategy !== 'next-available') {
-      return fail("unknown strategy '" + strategy + "' — use: best | next-available");
+    if (_cfg.STRATEGIES.indexOf(strategy) === -1) {
+      return fail("unknown strategy '" + strategy + "' — use: " + _cfg.STRATEGIES.join(' | '));
     }
     const infos = await usagemod.usageForProfiles(
       ctx,
@@ -1348,6 +1349,17 @@ async function cmdNext(ctx, rest) {
       }),
       {},
     );
+    // soonest-reset: a reading without its weekly reset gets one from the reset reader (cache, page, seed).
+    if (strategy === 'soonest-reset') {
+      for (const c of candidates) {
+        const info = infos[c.name];
+        if (!info) continue;
+        const r = await _resetread.readReset(ctx, c.name, { info: info }).catch(function () {
+          return null;
+        });
+        if (r) info.reset = r;
+      }
+    }
     const picked = usagemod.pickByStrategy(candidates, infos, strategy);
     if (!picked) return fail("no account matches strategy '" + strategy + "' (usage unknown or all rate-limited)");
     target = picked;
@@ -1871,8 +1883,7 @@ async function cmdAutoswitch(ctx, rest) {
   const interval = Math.max(30, numFlag('--interval', 60));
   const si = rest.indexOf('--strategy');
   const strategy = si !== -1 ? rest[si + 1] : cfg.get(ctx, 'autoswitch.strategy') || 'next-available';
-  if (strategy !== 'best' && strategy !== 'next-available')
-    return fail('unknown strategy — use: best | next-available');
+  if (_cfg.STRATEGIES.indexOf(strategy) === -1) return fail('unknown strategy — use: ' + _cfg.STRATEGIES.join(' | '));
   const gi = rest.indexOf('--group');
   const group = gi !== -1 && rest[gi + 1] ? rest[gi + 1] : cfg.get(ctx, 'autoswitch.group') || '';
 
@@ -1901,6 +1912,19 @@ async function cmdAutoswitch(ctx, rest) {
     if (r.state === 'switched') {
       if (r.limitHit) {
         print(formatAutoswitchTickLine(r, { at: at, threshold: threshold, timeZone: ctx.timeZone }));
+      } else if (r.early) {
+        print(
+          '[' +
+            at +
+            '] ' +
+            style.ok('⇄ switched early: ') +
+            (r.active.email || r.active.name) +
+            ' → ' +
+            (r.switchedTo.email || r.switchedTo.name) +
+            ' (' +
+            r.reason +
+            ')',
+        );
       } else {
         print(
           '[' +
@@ -1917,7 +1941,12 @@ async function cmdAutoswitch(ctx, rest) {
       }
       logmod.log('autoswitch: ' + r.active.name + ' -> ' + r.switchedTo.name);
       _notify
-        .send(ctx, 'switch', { from: r.active.name, to: r.switchedTo.name, reason: 'autoswitch', threshold: threshold })
+        .send(ctx, 'switch', {
+          from: r.active.name,
+          to: r.switchedTo.name,
+          reason: r.early ? 'autoswitch-early' : 'autoswitch',
+          threshold: threshold,
+        })
         .catch(function () {});
     } else if (r.state === 'below') {
       print('[' + at + '] ' + (r.active.email || r.active.name) + ': ' + Math.round(100 - r.headroom) + '% used — ok');
@@ -2026,7 +2055,13 @@ async function cmdAutoswitch(ctx, rest) {
   async function followDesktop(r) {
     if (!ctx.appDataDir) return null;
     const to = r && r.switchedTo;
-    if ((r.state === 'switched' || r.state === 'switched-back') && to && appauth.hasProfile(ctx, to.name))
+    // An early (soonest-reset) switch already wrote its own request inside the tick.
+    if (
+      (r.state === 'switched' || r.state === 'switched-back') &&
+      to &&
+      !r.desktopRequested &&
+      appauth.hasProfile(ctx, to.name)
+    )
       _desktoprestart.request(ctx, { kind: 'account', target: to.name, email: to.email || null, reason: 'autoswitch' });
     let d = null;
     try {
@@ -2098,7 +2133,7 @@ async function cmdAutoswitch(ctx, rest) {
       if (!st.installed)
         print(
           style.dim(
-            '  Install: keyflip autoswitch install [--interval 300] [--threshold N] [--strategy best|next-available] [--group G]',
+            '  Install: keyflip autoswitch install [--interval 300] [--threshold N] [--strategy best|next-available|soonest-reset] [--group G]',
           ),
         );
       if (st.installed && !st.healthy) process.exitCode = 1;

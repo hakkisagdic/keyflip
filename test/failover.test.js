@@ -16,6 +16,7 @@ import * as core from '../src/core.js';
 import * as history from '../src/history.js';
 import * as notify from '../src/notify.js';
 import * as desktoprestart from '../src/desktoprestart.js';
+import * as selfbin from '../src/selfbin.js';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 
@@ -92,7 +93,7 @@ test('setup: checks keysmith alias + cap (never edits them), mints a scoped key,
   const ks = state.calls.filter((c) => c[0] !== 'which');
   assert.strictEqual(ks.length, 1);
   assert.deepStrictEqual(ks[0].slice(0, 5), [
-    process.execPath,
+    selfbin.nodePath(),
     '/opt/keysmith/src/cli.js',
     'key',
     'add',
@@ -478,7 +479,10 @@ function okProbeSpawn() {
     child.stderr = new EventEmitter();
     child.kill = () => {};
     setImmediate(() => {
-      child.stdout.emit('data', JSON.stringify({ type: 'result', is_error: false, result: 'OK', total_cost_usd: 0.01 }));
+      child.stdout.emit(
+        'data',
+        JSON.stringify({ type: 'result', is_error: false, result: 'OK', total_cost_usd: 0.01 }),
+      );
       child.emit('close', 0);
     });
     return child;

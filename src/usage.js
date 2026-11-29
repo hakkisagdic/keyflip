@@ -790,6 +790,9 @@ function effectiveHeadroom(info, nowMs, maxStaleMs) {
 // Rotation strategies over the non-active candidates (in rotation order):
 //  - 'best'           -> most headroom among accounts with known usage
 //  - 'next-available' -> first with headroom > 0 (unknown counts as available)
+//  - 'soonest-reset'  -> among accounts with headroom > 0, the one whose weekly window resets first
+//                        (tie: more headroom; an estimated reset after a live one on the same minute;
+//                        unknown reset after every known one; unknown headroom after every known one)
 // Supports optional `opts.model` to evaluate model-scoped headroom (`headroomForModel`).
 // Returns the chosen candidate or null.
 function pickByStrategy(candidates, infos, strategy, opts) {
@@ -821,7 +824,49 @@ function pickByStrategy(candidates, infos, strategy, opts) {
     }
     return null;
   }
+  if (strategy === 'soonest-reset') {
+    const ranked = [];
+    candidates.forEach(function (c, i) {
+      const info = infos[c.name];
+      const h = effectiveHeadroom(info);
+      if (typeof h === 'number' && h <= 0) return; // spent: never a target
+      const r = weeklyResetOf(info);
+      ranked.push({ c: c, i: i, known: typeof h === 'number', h: typeof h === 'number' ? h : -1, r: r });
+    });
+    ranked.sort(function (a, b) {
+      if (a.known !== b.known) return a.known ? -1 : 1;
+      const am = a.r ? a.r.minute : Infinity;
+      const bm = b.r ? b.r.minute : Infinity;
+      if (am !== bm) return am < bm ? -1 : 1;
+      const ae = a.r && a.r.estimated ? 1 : 0;
+      const be = b.r && b.r.estimated ? 1 : 0;
+      if (ae !== be) return ae - be;
+      if (a.h !== b.h) return b.h - a.h;
+      return a.i - b.i;
+    });
+    return ranked.length ? ranked[0].c : null;
+  }
   return null;
+}
+
+// When an account's weekly window resets, for ordering: the reading's own `sevenDay.resetsAt`, else
+// the reset reader's answer attached as `info.reset` (resetread.js: cache, web page, seed). Compared
+// per minute so the sub-second jitter of two readings of the same hour never decides.
+// -> { ms, minute, estimated, source } | null
+function weeklyResetOf(info) {
+  if (!info) return null;
+  const sd = info.usage && info.usage.sevenDay;
+  let iso = sd && sd.resetsAt ? sd.resetsAt : null;
+  let estimated = false;
+  let source = 'live';
+  if (!iso && info.reset && info.reset.resetsAt) {
+    iso = info.reset.resetsAt;
+    estimated = info.reset.estimated === true;
+    source = info.reset.source || null;
+  }
+  const ms = iso ? Date.parse(iso) : NaN;
+  if (!isFinite(ms)) return null;
+  return { ms: ms, minute: Math.floor(ms / 60000), estimated: estimated, source: source };
 }
 
 export {
@@ -838,6 +883,7 @@ export {
   fmt,
   usageForProfiles,
   pickByStrategy,
+  weeklyResetOf,
   accessTokenOf,
   parseRetryAfter,
   throttleWindowMs,

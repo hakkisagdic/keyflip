@@ -9,6 +9,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import * as schedule from '../src/schedule.js';
 import * as config from '../src/config.js';
+import * as selfbin from '../src/selfbin.js';
 
 function fakeRunner(recorder, cronState) {
   return function (cmd, args, input) {
@@ -313,14 +314,14 @@ test('ProgramArguments are the full command: a .js bin is run as `node <script> 
     return { code: 0, stdout: '' };
   };
   const r = plistArgs(schedule.buildPlist({ job: 'refresh', run: noKeyflip }));
-  assert.strictEqual(r[0], process.execPath, 'run by node');
+  assert.strictEqual(r[0], selfbin.nodePath(), 'run by node (a stable link when one exists)');
   assert.strictEqual(r[1], repoBin, 'the keyflip script is argv[1] — without it this job cannot run');
   assert.deepStrictEqual(r.slice(2), ['refresh', '--all', '--due']);
   const dm = plistArgs(schedule.buildPlist({ job: 'dream', run: noKeyflip }));
   assert.strictEqual(dm[1], repoBin, 'the dream fallback carries the script too');
   // 3) The Linux line is the same command, shell-joined.
   const cl = schedule.cronLine({ job: 'refresh', run: noKeyflip });
-  assert.ok(cl.indexOf(process.execPath + ' ' + repoBin + ' refresh --all --due') !== -1, cl);
+  assert.ok(cl.indexOf(selfbin.nodePath() + ' ' + repoBin + ' refresh --all --due') !== -1, cl);
 });
 
 // The conversation index is refreshed on an INTERVAL, not at a wall-clock time: search must find

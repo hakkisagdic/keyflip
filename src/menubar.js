@@ -6,6 +6,7 @@
 import path from 'path';
 import * as _panel from './panel.js';
 import * as _exec from './exec.js';
+import * as _selfbin from './selfbin.js';
 import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,7 +25,7 @@ function resolveExec(opts) {
     /* ignore */
   }
   if (!bin) bin = path.join(__dirname, '..', 'bin', 'keyflip.js');
-  return bin.slice(-3) === '.js' ? { exec: process.execPath, pre: [bin] } : { exec: bin, pre: [] };
+  return bin.slice(-3) === '.js' ? { exec: _selfbin.nodePath(), pre: [bin] } : { exec: bin, pre: [] };
 }
 
 // An xbar/SwiftBar clickable action: `bash=<exec> param1=.. param2=.. terminal=false`.

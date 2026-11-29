@@ -19,10 +19,34 @@ import * as _limitsignal from './limitsignal.js';
 import * as _fosurface from './fosurface.js';
 import * as _desktopgw from './desktopgw.js';
 import * as _desktoprestart from './desktoprestart.js';
+import * as _appauth from './appauth.js';
+import * as _resetread from './resetread.js';
 import * as _log from './log.js';
 
 const STATE_FILE = '.autoswitch-state.json';
 const DEFAULT_THRESHOLD = 95;
+// The early (soonest-reset) check reads every candidate on each tick; a reading this recent is enough.
+const EARLY_CACHE_TTL_MS = 15 * 60 * 1000;
+
+// A module a later part of keyflip adds (surfacesteps.js: the other surfaces that follow a switch).
+// Absent -> null, and the caller does nothing.
+async function importOptional(spec) {
+  try {
+    return await import(spec);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function runSurfaceSteps(ctx, ev, opts) {
+  const mod = opts.surfaceSteps !== undefined ? opts.surfaceSteps : await importOptional('./surfacesteps.js');
+  if (!mod || typeof mod.afterSwitch !== 'function') return null;
+  try {
+    return (await mod.afterSwitch(ctx, ev)) || null;
+  } catch (e) {
+    return null;
+  }
+}
 
 function statePath(ctx) {
   return path.join(ctx.configDir, STATE_FILE);
@@ -499,6 +523,193 @@ async function tickInner(ctx, opts, out) {
     }
   }
 
+  // Candidates in rotation order with their usage. Only enabled accounts with a captured CLI
+  // credential are candidates: switching to an app-only or disabled profile wouldn't change the live
+  // login or would violate user pause. A profile whose stored token the profile endpoint named as
+  // ANOTHER account's (P2 damage) is skipped: switching "to" it would put that other account live.
+  async function gatherCandidates(cacheTtlMs) {
+    let candidates = [];
+    const skipped = [];
+    for (let k = 1; k <= list.length; k++) {
+      const e = list[(activeIdx + k) % list.length];
+      if (e.active) continue;
+      if (e.enabled === false) continue;
+      let hasCli = false;
+      try {
+        hasCli = !!ctx.store.getProfile(e.name);
+      } catch (err) {
+        hasCli = false;
+      }
+      if (!hasCli) continue;
+      let wrong = null;
+      try {
+        wrong = _identity.wrongOwnerOf(ctx, e.name);
+      } catch (err) {
+        wrong = null;
+      }
+      if (wrong) {
+        skipped.push({
+          name: e.name,
+          reason: 'its saved login is ' + wrong + "'s token (keyflip login " + e.name + ')',
+        });
+        continue;
+      }
+      candidates.push(e);
+    }
+    const extraOut = skipped.length ? { skippedCandidates: skipped } : {};
+    // Optional group scoping (config autoswitch.group / --group): rotate only within a tagged pool.
+    // Applied BEFORE the usage fetch so out-of-group accounts aren't queried. Preserves rotation order.
+    if (opts.group) candidates = _groups.filterProfiles(ctx, candidates, opts.group);
+    const effInfos = {};
+    if (!candidates.length) return { candidates: candidates, extraOut: extraOut, effInfos: effInfos };
+    const cinfos = await usage.usageForProfiles(
+      ctx,
+      candidates.map(function (e) {
+        return e.name;
+      }),
+      {
+        fetch: opts.fetch,
+        nowMs: opts.nowMs,
+        cacheTtlMs: cacheTtlMs,
+      },
+    );
+    // Feed the circuit breaker: an expired token is a real failure signal; a
+    // healthy read is a success. (Only definitive signals — throttled/unknown
+    // never move breaker state.)
+    candidates.forEach(function (c) {
+      const cst = cinfos[c.name] && cinfos[c.name].status;
+      if (cst === 'expired') breaker.recordFailure(ctx, c.name, bopts);
+      else if (cst === 'ok') breaker.recordSuccess(ctx, c.name, bopts);
+    });
+    // A throttled candidate with a recent last-good reading is judged on that reading, like the active one.
+    candidates.forEach(function (c) {
+      const info = cinfos[c.name];
+      const e = usage.effectiveHeadroom(info, nowMs, maxStaleMs);
+      effInfos[c.name] = info ? Object.assign({}, info, { headroom: e.headroom, usage: info.usage || e.usage }) : info;
+    });
+    return { candidates: candidates, extraOut: extraOut, effInfos: effInfos };
+  }
+  function poolOf(candidates, effInfos, need) {
+    // Only rotate to an account we KNOW is below the threshold AND whose breaker is
+    // not open (recently-failing accounts are skipped until their recovery window).
+    return candidates.filter(function (c) {
+      const info = effInfos[c.name];
+      return (
+        info && typeof info.headroom === 'number' && info.headroom > need && breaker.isAvailable(ctx, c.name, bopts)
+      );
+    });
+  }
+  // soonest-reset: an info without its own weekly reset gets the reset reader's answer (cache, web
+  // page, seed) as `info.reset`, which usage.pickByStrategy orders by.
+  async function attachResets(names, infos) {
+    const reader = opts.readReset || _resetread.readReset;
+    for (let i = 0; i < names.length; i++) {
+      const info = infos[names[i]];
+      if (!info) continue;
+      try {
+        const r = await reader(ctx, names[i], Object.assign({ info: info, nowMs: nowMs }, opts.resetRead || {}));
+        if (r) info.reset = r;
+      } catch (e) {
+        /* a reset we cannot read stays unknown */
+      }
+    }
+  }
+
+  // Early switch (strategy soonest-reset): the active account still has headroom, but a candidate's
+  // weekly window resets more than autoswitch.soonestMarginHours earlier — spend that one first so its
+  // quota is not lost at its reset. Only on READ reset times: an estimated (rolled) or seeded value, or
+  // an unknown one on either side, never moves anyone. The CLI switches now; Claude Desktop only gets
+  // a pending request, which the journaled desktop flow takes (desktop.minSwitchIntervalHours, idle).
+  async function earlySwitch(below) {
+    let marginH = opts.soonestMarginHours;
+    if (marginH === undefined) {
+      try {
+        marginH = _config.get(ctx, 'autoswitch.soonestMarginHours');
+      } catch (e) {
+        marginH = 0;
+      }
+    }
+    if (!(typeof marginH === 'number' && marginH > 0)) return null;
+    const activeView = { headroom: h, usage: eff.usage || null };
+    const activeInfos = {};
+    activeInfos[active.name] = Object.assign({}, activeInfo || {}, activeView);
+    await attachResets([active.name], activeInfos);
+    const activeReset = usage.weeklyResetOf(activeInfos[active.name]);
+    if (!activeReset || activeReset.estimated || activeReset.source === 'seed') return null;
+    const g = await gatherCandidates(opts.cacheTtlMs !== undefined ? opts.cacheTtlMs : EARLY_CACHE_TTL_MS);
+    const pool = poolOf(g.candidates, g.effInfos, margin);
+    if (!pool.length) return null;
+    await attachResets(
+      pool.map(function (c) {
+        return c.name;
+      }),
+      g.effInfos,
+    );
+    const marginMs = marginH * 3600 * 1000;
+    const eligible = pool.filter(function (c) {
+      const r = usage.weeklyResetOf(g.effInfos[c.name]);
+      return !!r && !r.estimated && r.source !== 'seed' && r.ms > nowMs && activeReset.ms - r.ms > marginMs;
+    });
+    if (!eligible.length) return null;
+    const picked = usage.pickByStrategy(eligible, g.effInfos, 'soonest-reset', { model: opts.model });
+    if (!picked) return null;
+    const pickedReset = usage.weeklyResetOf(g.effInfos[picked.name]);
+    const doSwitch =
+      opts.performSwitch ||
+      function (name) {
+        return core.performSwitch(ctx, name);
+      };
+    const did = await doSwitch(picked.name);
+    if (did && did.cli === false) return null;
+    // Not a "switched away while exhausted" move: nothing to return to, so no switch-back state.
+    clearState(ctx);
+    const hoursEarlier = Math.round((activeReset.ms - pickedReset.ms) / 3600000);
+    const reason =
+      'soonest-reset: ' +
+      picked.name +
+      "'s weekly window resets " +
+      new Date(pickedReset.ms).toISOString() +
+      ', ' +
+      hoursEarlier +
+      ' h before ' +
+      active.name +
+      "'s (" +
+      new Date(activeReset.ms).toISOString() +
+      '); margin ' +
+      marginH +
+      ' h';
+    history.recordEvent(ctx, { kind: 'autoswitch-early', from: active.name, to: picked.name, reason: reason });
+    let desktopRequested = false;
+    try {
+      const requestDesktop =
+        opts.requestDesktop ||
+        function (to) {
+          if (!ctx.appDataDir || !_appauth.hasProfile(ctx, to.name)) return false;
+          _desktoprestart.request(
+            ctx,
+            { kind: 'account', target: to.name, email: to.email || null, reason: 'autoswitch-early' },
+            { nowMs: nowMs },
+          );
+          return true;
+        };
+      desktopRequested = !!(await requestDesktop(picked));
+    } catch (e) {
+      desktopRequested = false;
+    }
+    const surfaces = await runSurfaceSteps(
+      ctx,
+      { from: active.name, to: picked.name, reason: reason, early: true },
+      opts,
+    );
+    return Object.assign(
+      {},
+      below,
+      { state: 'switched', early: true, switchedTo: picked, reason: reason, desktopRequested: desktopRequested },
+      surfaces ? { surfaces: surfaces } : {},
+      g.extraOut,
+    );
+  }
+
   const unknownActive = {
     state: 'unknown',
     active: active,
@@ -515,82 +726,26 @@ async function tickInner(ctx, opts, out) {
     // On the failover and recovering, but not past the hysteresis band yet: stay there (no flapping).
     if (fo && h > margin)
       return { state: 'failover', active: active, headroom: h, switchedTo: null, basis: basis, failover: fo };
-    if (h > margin) return { state: 'below', active: active, headroom: h, switchedTo: null, basis: basis };
+    if (h > margin) {
+      const below = { state: 'below', active: active, headroom: h, switchedTo: null, basis: basis };
+      if (strategy !== 'soonest-reset') return below;
+      return (await earlySwitch(below)) || below;
+    }
   }
 
-  // Threshold crossed (or failing back) — pick a target in rotation order. Only enabled accounts
-  // with a captured CLI credential are candidates: switching to an app-only or disabled profile
-  // wouldn't change the live login or would violate user pause. A profile whose stored token the
-  // profile endpoint named as ANOTHER account's (P2 damage) is skipped: switching "to" it would put
-  // that other account live.
-  let candidates = [];
-  const skipped = [];
-  for (let k = 1; k <= list.length; k++) {
-    const e = list[(activeIdx + k) % list.length];
-    if (e.active) continue;
-    if (e.enabled === false) continue;
-    let hasCli = false;
-    try {
-      hasCli = !!ctx.store.getProfile(e.name);
-    } catch (err) {
-      hasCli = false;
-    }
-    if (!hasCli) continue;
-    let wrong = null;
-    try {
-      wrong = _identity.wrongOwnerOf(ctx, e.name);
-    } catch (err) {
-      wrong = null;
-    }
-    if (wrong) {
-      skipped.push({ name: e.name, reason: 'its saved login is ' + wrong + "'s token (keyflip login " + e.name + ')' });
-      continue;
-    }
-    candidates.push(e);
-  }
-  const extraOut = skipped.length ? { skippedCandidates: skipped } : {};
-  // Optional group scoping (config autoswitch.group / --group): rotate only within a tagged pool.
-  // Applied BEFORE the usage fetch so out-of-group accounts aren't queried. Preserves rotation order.
-  if (opts.group) candidates = _groups.filterProfiles(ctx, candidates, opts.group);
+  // Threshold crossed (or failing back) — pick a target in rotation order.
+  const g = await gatherCandidates(opts.cacheTtlMs);
+  const candidates = g.candidates;
+  const effInfos = g.effInfos;
+  const extraOut = g.extraOut;
   if (!candidates.length) {
     if (typeof h !== 'number') return Object.assign(unknownActive, { state: 'failover', failover: fo }, extraOut);
     return noCandidate(extraOut);
   }
 
-  const cinfos = await usage.usageForProfiles(
-    ctx,
-    candidates.map(function (e) {
-      return e.name;
-    }),
-    {
-      fetch: opts.fetch,
-      nowMs: opts.nowMs,
-      cacheTtlMs: opts.cacheTtlMs,
-    },
-  );
-  // Feed the circuit breaker: an expired token is a real failure signal; a
-  // healthy read is a success. (Only definitive signals — throttled/unknown
-  // never move breaker state.)
-  candidates.forEach(function (c) {
-    const st = cinfos[c.name] && cinfos[c.name].status;
-    if (st === 'expired') breaker.recordFailure(ctx, c.name, bopts);
-    else if (st === 'ok') breaker.recordSuccess(ctx, c.name, bopts);
-  });
-  // Only rotate to an account we KNOW is below the threshold AND whose breaker is
-  // not open (recently-failing accounts are skipped until their recovery window).
-  // A throttled candidate with a recent last-good reading is judged on that reading, like the active one.
-  const effInfos = {};
-  candidates.forEach(function (c) {
-    const info = cinfos[c.name];
-    const e = usage.effectiveHeadroom(info, nowMs, maxStaleMs);
-    effInfos[c.name] = info ? Object.assign({}, info, { headroom: e.headroom, usage: info.usage || e.usage }) : info;
-  });
   // Leaving the failover takes a RECOVERED account (hysteresis), not one just under the threshold.
   const need = fo ? recoveryFloor - 0.0001 : margin;
-  const pool = candidates.filter(function (c) {
-    const info = effInfos[c.name];
-    return info && typeof info.headroom === 'number' && info.headroom > need && breaker.isAvailable(ctx, c.name, bopts);
-  });
+  const pool = poolOf(candidates, effInfos, need);
   if (!pool.length) {
     if (typeof h !== 'number') return Object.assign(unknownActive, { state: 'failover', failover: fo }, extraOut);
     // "No account has headroom" must be KNOWN, not assumed: an account whose usage cannot be read
@@ -633,6 +788,13 @@ async function tickInner(ctx, opts, out) {
     }
     return noCandidate(Object.assign({ basis: basis }, extraOut));
   }
+  if (strategy === 'soonest-reset')
+    await attachResets(
+      pool.map(function (c) {
+        return c.name;
+      }),
+      effInfos,
+    );
   const picked = usage.pickByStrategy(pool, effInfos, strategy, { model: opts.model }) || pool[0];
   if (!picked) return noCandidate(extraOut);
 
