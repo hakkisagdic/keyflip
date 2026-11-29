@@ -22,7 +22,8 @@
   },
   "files": [
     "bin/",
-    "src/"
+    "src/",
+    "skills/"
   ],
   "keywords": [
     "claude",
