@@ -24,6 +24,8 @@ import * as _log from './log.js';
 import * as _core from './core.js';
 import * as _profiles from './profiles.js';
 import { redact } from './redact.js';
+import * as _desktopflow from './kfagent/desktopflow.js';
+import * as _journal from './kfagent/journal.js';
 
 const PENDING_FILE = '.desktop-restart.json';
 const DEFAULT_QUIET_MS = 60 * 1000;
@@ -461,8 +463,168 @@ function revalidate(ctx, rec, deps, now) {
   return next;
 }
 
+function mapAgentOutcome(out, rec) {
+  if (!out || out.result === 'none') return { state: 'none' };
+  if (out.result === 'completed') return { state: 'restarted' };
+  if (out.result === 'unverified') return { state: 'restarted', reason: out.reason };
+  if (out.result === 'deferred') return { state: 'deferred', reason: out.reason, pending: rec || undefined };
+  if (out.result === 'quit-failed') return { state: 'quit-failed', reason: out.reason, pending: rec || undefined };
+  return { state: 'apply-failed', reason: out.reason || out.result };
+}
+
+async function processPendingAgent(ctx, deps) {
+  deps = deps || {};
+  const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
+  migratePendingGateway(ctx, { isRunning: deps.isRunning || deps.isDesktopRunning, run: deps.run });
+  const openFlows = _journal.listOpen(ctx);
+  let rec = readPending(ctx);
+  let dropped = false;
+  if (rec) {
+    rec = revalidate(ctx, rec, deps, now);
+    if (!rec) dropped = true;
+  }
+  if (!openFlows.length && !rec) return dropped ? { state: 'none', dropped: true } : { state: 'none' };
+
+  const enabled = deps.enabled !== undefined ? deps.enabled : cfg(ctx, 'desktop.autoRestart', true);
+  const procs = function () {
+    if (deps.isRunning || testMode()) return null;
+    return desktopProcesses(ctx, deps.run);
+  };
+  const isRunning =
+    deps.isRunning ||
+    function () {
+      if (testMode() || ctx.platform !== 'darwin') return _appctl.isDesktopAppRunning(ctx.platform);
+      const p = desktopProcesses(ctx, deps.run);
+      return p ? p.main.length > 0 : true;
+    };
+  const quit =
+    deps.quit ||
+    function () {
+      return _appctl.quitClaude(ctx.platform);
+    };
+  const open =
+    deps.open ||
+    function () {
+      return _appctl.openClaude(ctx.platform);
+    };
+  const notify =
+    deps.notify ||
+    function (event, message) {
+      return defaultNotify(ctx, event, message, { run: deps.run });
+    };
+  const kinds = deps.kinds || KINDS;
+  const customKinds = Boolean(deps.kinds && deps.kinds !== KINDS);
+
+  if (!openFlows.length && rec) {
+    const what = describe(rec);
+    if (!isRunning()) {
+      for (let i = 0; i < rec.actions.length; i++) {
+        const a = rec.actions[i];
+        const fn = kinds[a.kind];
+        let r;
+        try {
+          r = fn ? await fn(ctx, a.target) : { ok: false, reason: 'unknown restart action ' + a.kind };
+        } catch (e) {
+          r = { ok: false, reason: (e && e.message) || String(e) };
+        }
+        if (r && r.ok === false) {
+          clearPending(ctx);
+          return { state: 'apply-failed', reason: describeAction(a) + ': ' + (r.reason || 'failed') };
+        }
+      }
+      clearPending(ctx);
+      _log.log('desktop: ' + what + ' (app was closed, no restart needed)');
+      return { state: 'applied' };
+    }
+    if (!enabled) {
+      if (!rec.notified) {
+        await notify('desktop-restart', 'Claude Desktop needs a restart to ' + what + ' (auto-restart is off).');
+        writePending(ctx, Object.assign({}, rec, { notified: true }));
+      }
+      return { state: 'disabled', pending: rec };
+    }
+    const pv = procs();
+    if (pv && pv.instances.length) {
+      return {
+        state: 'deferred',
+        reason: 'a keyflip Claude instance is running (pid ' + pv.instances.join(', ') + ')',
+        pending: rec,
+      };
+    }
+  }
+
+  const acctAction =
+    rec && Array.isArray(rec.actions)
+      ? rec.actions.find(function (a) {
+          return a.kind === 'account';
+        })
+      : null;
+  const target = (openFlows[0] && openFlows[0].target) || (acctAction && acctAction.target) || '';
+  if (!target) return { state: 'none' };
+
+  let appliedFakeTarget = null;
+  const flowOpts = {
+    target: target,
+    now: function () {
+      return now;
+    },
+    isRunning: isRunning,
+    quit: quit,
+    open: open,
+    notify: notify,
+    waitMs: deps.waitMs,
+    pollMs: deps.pollMs,
+    ui: deps.ui,
+    notice: deps.notice,
+    resume: deps.resume,
+    hasProfile: function (c, t) {
+      if (typeof deps.hasDesktopLogin === 'function') return deps.hasDesktopLogin(c, t);
+      if (customKinds) return true;
+      return _appauth.hasProfile(c, t);
+    },
+    apply: async function (c, t) {
+      const fn = kinds.account;
+      if (!fn) return { ok: false, reason: 'unknown restart action account' };
+      const res = await fn(c, t);
+      if (!res || res.ok !== false) appliedFakeTarget = t;
+      return res;
+    },
+  };
+
+  if (typeof deps.detect === 'function') {
+    flowOpts.detect = deps.detect;
+  } else if (typeof deps.desktopAccount === 'function') {
+    flowOpts.detect = function (c) {
+      const p = deps.desktopAccount(c);
+      return p ? { org: null, profile: p } : null;
+    };
+  } else if (customKinds) {
+    flowOpts.detect = function () {
+      return appliedFakeTarget ? { org: null, profile: appliedFakeTarget } : null;
+    };
+  }
+
+  if (typeof deps.sessions === 'function') {
+    flowOpts.sessions = deps.sessions;
+  } else if (deps.detector && typeof deps.detector.check === 'function') {
+    flowOpts.sessions = function (c) {
+      const d = deps.detector.check(c);
+      return d && d.busy ? [{ entrypoint: 'claude-desktop', status: 'busy', pid: process.pid }] : [];
+    };
+  }
+
+  const out = await _desktopflow.runTick(ctx, flowOpts);
+  if (out && out.journal && out.journal.status === 'closed') {
+    clearPending(ctx);
+  }
+  return mapAgentOutcome(out, rec);
+}
+
 async function processPending(ctx, deps) {
   deps = deps || {};
+  if (cfg(ctx, 'desktop.agent', false)) {
+    return processPendingAgent(ctx, deps);
+  }
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
   migratePendingGateway(ctx, { isRunning: deps.isRunning || deps.isDesktopRunning, run: deps.run });
   let rec = readPending(ctx);
