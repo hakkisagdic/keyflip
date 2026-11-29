@@ -25,6 +25,8 @@ import * as _codex from './codex.js';
 import * as _oauth from './oauth.js';
 import * as _selfbin from './selfbin.js';
 import * as _failover from './failover.js';
+import * as _config from './config.js';
+import * as _agentUi from './kfagent/ui.js';
 import { redact } from './redact.js';
 
 async function probe(url, opts) {
@@ -97,6 +99,7 @@ async function diagnose(ctx, opts) {
   autoswitchService(ctx, add, opts);
   keyflipOnPath(ctx, add, opts);
   failoverLeftovers(ctx, add);
+  desktopAgentUi(ctx, add, opts);
   settingsJson(ctx, add);
 
   const active = provider.readActive(ctx);
@@ -1165,6 +1168,40 @@ function failoverLeftovers(ctx, add) {
     return add('failover-leftovers', 'warn', lo.items.join('; '), 'keyflip failover off', { items: lo.items });
   }
   add('failover-leftovers', true, 'none', undefined, { items: [] });
+}
+
+function desktopAgentUi(ctx, add, opts) {
+  opts = opts || {};
+  let enabled;
+  try {
+    enabled = !!_config.get(ctx, 'desktop.agent');
+  } catch {
+    enabled = false;
+  }
+  if (!enabled) return;
+  const bin = _agentUi.findBinary({
+    which: opts.which,
+    bin: opts.agentDesktopBin,
+    run: opts.run,
+    platform: ctx.platform,
+  });
+  if (!bin) {
+    add(
+      'desktop agent ui',
+      'info',
+      'agent-desktop not found on PATH (UI automation skipped; accessibility permission: unknown)',
+      'install agent-desktop to enable desktop quit/SSO UI steps',
+      { available: false, accessibility: 'unknown' },
+    );
+    return;
+  }
+  add(
+    'desktop agent ui',
+    true,
+    'agent-desktop found (' + path.basename(bin) + '); accessibility permission: unknown',
+    undefined,
+    { available: true, accessibility: 'unknown' },
+  );
 }
 
 function settingsJson(ctx, add) {
