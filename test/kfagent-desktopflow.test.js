@@ -530,3 +530,23 @@ test('no secrets, emails, or home paths leak into journal or notifications', asy
     });
   });
 });
+
+test('injectable decide seam is called for K2 during runTick', async function () {
+  await withTempCtx(async function (ctx) {
+    const seenPoints = [];
+    const fake = makeFakeApp({
+      sessions: [{ sessionId: 's1', cliSessionId: 'c1', pid: 7777, entrypoint: 'claude-desktop', status: 'busy' }],
+    });
+    const r = await desktopflow.runTick(
+      ctx,
+      Object.assign({}, fake.deps, {
+        decide: async function (point, state) {
+          seenPoints.push({ point: point, busyCount: state.busyCount });
+          return { point: point, choice: 'now', rule: 'wait', model: 'now', shadow: false, source: 'injected' };
+        },
+      }),
+    );
+    assert.strictEqual(r.result, 'completed');
+    assert.deepStrictEqual(seenPoints, [{ point: 'K2', busyCount: 1 }]);
+  });
+});

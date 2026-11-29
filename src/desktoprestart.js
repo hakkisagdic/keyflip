@@ -538,7 +538,10 @@ async function processPendingAgent(ctx, deps) {
     }
     if (!enabled) {
       if (!rec.notified) {
-        await notify('desktop-restart', 'Claude Desktop needs a restart to ' + what + ' (auto-restart is off).');
+        await notify(
+          'desktop-restart',
+          _journal.sanitizeText('Claude Desktop needs a restart to ' + what + ' (auto-restart is off).', ctx && ctx.home),
+        );
         writePending(ctx, Object.assign({}, rec, { notified: true }));
       }
       return { state: 'disabled', pending: rec };
@@ -577,6 +580,7 @@ async function processPendingAgent(ctx, deps) {
     ui: deps.ui,
     notice: deps.notice,
     resume: deps.resume,
+    decide: deps.decide,
     hasProfile: function (c, t) {
       if (typeof deps.hasDesktopLogin === 'function') return deps.hasDesktopLogin(c, t);
       if (customKinds) return true;

@@ -163,6 +163,16 @@ async function runTick(ctx, opts) {
   const sendNotice = async function (msg) {
     await notifyRaw('desktop-restart', _journal.sanitizeText(msg, ctx && ctx.home));
   };
+  const decideFn =
+    typeof opts.decide === 'function'
+      ? async function (point, state) {
+          const r = await opts.decide(point, state);
+          if (typeof r === 'string') return { point: point, choice: r, rule: r, model: null, shadow: true, source: 'injected' };
+          return r;
+        }
+      : function (point, state) {
+          return _rules.decide(point, state, { ctx: ctx });
+        };
   const waitMs = opts.waitMs !== undefined ? opts.waitMs : 20000;
   const openWaitMs = opts.openWaitMs !== undefined ? opts.openWaitMs : 15000;
   const pollMs = opts.pollMs !== undefined ? opts.pollMs : 500;
@@ -283,11 +293,12 @@ async function runTick(ctx, opts) {
     const waitStart = typeof rec.turnWaitStartedAt === 'number' ? rec.turnWaitStartedAt : tNow;
     const elapsedMs = Math.max(0, tNow - waitStart);
     const turnWaitMs = Math.max(0, turnWaitSeconds) * 1000;
-    const k2 = await _rules.decide(
-      'K2',
-      { busyCount: busyCount, elapsedMs: elapsedMs, turnWaitMs: turnWaitMs, target: rec.target },
-      { ctx: ctx },
-    );
+    const k2 = await decideFn('K2', {
+      busyCount: busyCount,
+      elapsedMs: elapsedMs,
+      turnWaitMs: turnWaitMs,
+      target: rec.target,
+    });
     if (k2.choice === 'wait') {
       const waitReason = 'waiting at turn edge (' + busyCount + ' busy session(s))';
       rec = _journal.advance(ctx, rec.id, 'turn_edge', {
@@ -324,7 +335,7 @@ async function runTick(ctx, opts) {
       if (!closed && opts.ui && typeof opts.ui.inspectDialog === 'function') {
         const dialog = await opts.ui.inspectDialog(ctx);
         if (dialog) {
-          const k4 = await _rules.decide('K4', Object.assign({ context: 'quit' }, dialog), { ctx: ctx });
+          const k4 = await decideFn('K4', Object.assign({ context: 'quit' }, dialog));
           rec = _journal.advance(ctx, rec.id, 'quit', {
             status: 'waiting',
             nextStep: 'quit',
@@ -500,7 +511,7 @@ async function runTick(ctx, opts) {
     if (opts.ui && typeof opts.ui.checkLoginScreen === 'function') {
       const loginState = await opts.ui.checkLoginScreen(ctx);
       if (loginState && (loginState.isLoginScreen || loginState.hasSecureField || loginState.isChallenge)) {
-        const k4Login = await _rules.decide('K4', loginState, { ctx: ctx });
+        const k4Login = await decideFn('K4', loginState);
         rec = _journal.advance(ctx, rec.id, 'verify', {
           status: 'waiting',
           nextStep: 'verify',
