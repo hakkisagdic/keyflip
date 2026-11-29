@@ -11,6 +11,8 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
 import * as config from '../src/config.js';
 import { makeCtx } from './helpers.js';
 
@@ -412,4 +414,96 @@ test('conv.profanityThreshold is a bounded float (0..1, default 0.8)', function 
   );
   assert.strictEqual(config.get(ctx, 'conv.profanityThreshold'), 0.8);
   assert.strictEqual(config.get(ctx, 'conv.profanityModel'), 'Horizon-Labs/multilingual-toxicity-small');
+});
+
+// ---- desktop agent & multi-surface keys (K8) -------------------------------
+
+test('desktop agent, autoswitch, and agent.* keys have expected schemas and defaults', function () {
+  const ctx = makeCtx();
+  try {
+    const d = config.describe();
+    assert.deepStrictEqual(d['autoswitch.strategy'].values, ['best', 'next-available']);
+
+    assert.strictEqual(d['desktop.agent'].type, 'bool');
+    assert.strictEqual(config.get(ctx, 'desktop.agent'), false);
+
+    assert.strictEqual(d['desktop.turnWaitSeconds'].type, 'int');
+    assert.strictEqual(d['desktop.turnWaitSeconds'].min, 0);
+    assert.strictEqual(d['desktop.turnWaitSeconds'].max, 86400);
+    assert.strictEqual(config.get(ctx, 'desktop.turnWaitSeconds'), 600);
+
+    assert.strictEqual(d['desktop.minSwitchIntervalHours'].type, 'int');
+    assert.strictEqual(d['desktop.minSwitchIntervalHours'].min, 0);
+    assert.strictEqual(d['desktop.minSwitchIntervalHours'].max, 168);
+    assert.strictEqual(config.get(ctx, 'desktop.minSwitchIntervalHours'), 12);
+
+    assert.strictEqual(d['autoswitch.soonestMarginHours'].type, 'int');
+    assert.strictEqual(d['autoswitch.soonestMarginHours'].min, 0);
+    assert.strictEqual(d['autoswitch.soonestMarginHours'].max, 168);
+    assert.strictEqual(config.get(ctx, 'autoswitch.soonestMarginHours'), 6);
+
+    assert.strictEqual(d['autoswitch.surfaces'].type, 'string');
+    assert.strictEqual(config.get(ctx, 'autoswitch.surfaces'), 'claude');
+
+    assert.strictEqual(d['autoswitch.antigravity.pool'].type, 'string');
+    assert.strictEqual(config.get(ctx, 'autoswitch.antigravity.pool'), 'gemini');
+
+    assert.strictEqual(d['agent.endpoint'].type, 'string');
+    assert.strictEqual(config.get(ctx, 'agent.endpoint'), 'http://127.0.0.1:8787');
+
+    assert.strictEqual(d['agent.decisionModel'].type, 'string');
+    assert.strictEqual(config.get(ctx, 'agent.decisionModel'), '');
+
+    assert.strictEqual(d['agent.decisionTimeoutMs'].type, 'int');
+    assert.strictEqual(d['agent.decisionTimeoutMs'].min, 100);
+    assert.strictEqual(d['agent.decisionTimeoutMs'].max, 30000);
+    assert.strictEqual(config.get(ctx, 'agent.decisionTimeoutMs'), 2000);
+
+    assert.strictEqual(d['agent.shadow'].type, 'bool');
+    assert.strictEqual(config.get(ctx, 'agent.shadow'), true);
+
+    assert.throws(function () {
+      config.set(ctx, 'desktop.turnWaitSeconds', '-1');
+    }, /must be >= 0/);
+    assert.throws(function () {
+      config.set(ctx, 'desktop.minSwitchIntervalHours', '-1');
+    }, /must be >= 0/);
+    assert.throws(function () {
+      config.set(ctx, 'agent.decisionTimeoutMs', '50');
+    }, /must be >= 100/);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('K8 CLI: keyflip config set desktop.agent true -> get returns true; negative turnWaitSeconds refused', function () {
+  const ctx = makeCtx();
+  try {
+    const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
+    const env = Object.assign({}, process.env, {
+      HOME: ctx.home,
+      XDG_CONFIG_HOME: path.join(ctx.home, '.config'),
+      KEYFLIP_CONFIG_DIR: ctx.configDir,
+      KEYFLIP_TEST_OFFLINE: '1',
+    });
+    const setRes = spawnSync(process.execPath, [BIN, 'config', 'set', 'desktop.agent', 'true'], {
+      encoding: 'utf8',
+      env: env,
+    });
+    assert.strictEqual(setRes.status, 0, setRes.stderr);
+    const getRes = spawnSync(process.execPath, [BIN, 'config', 'get', 'desktop.agent'], {
+      encoding: 'utf8',
+      env: env,
+    });
+    assert.strictEqual(getRes.status, 0, getRes.stderr);
+    assert.ok(/\btrue\b/.test(getRes.stdout), getRes.stdout);
+
+    const badRes = spawnSync(process.execPath, [BIN, 'config', 'set', 'desktop.turnWaitSeconds', '-1'], {
+      encoding: 'utf8',
+      env: env,
+    });
+    assert.notStrictEqual(badRes.status, 0, 'negative turnWaitSeconds must be refused');
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
 });

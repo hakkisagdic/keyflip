@@ -1,0 +1,198 @@
+// Journaled state store for embedded desktop switch flows (<configDir>/agent/desktop/<id>.json).
+// Stores step names, timestamps, sanitized session pointers, decisions, and outcomes — never
+// tokens, cookies, UI trees, emails, or home-directory paths.
+import fs from 'fs';
+import path from 'path';
+import { atomicWrite } from '../fsutil.js';
+import { redact } from '../redact.js';
+
+const ID_RE = /^[A-Za-z0-9._-]+$/;
+let idSeq = 0;
+
+function journalDir(ctx) {
+  return path.join(ctx.configDir, 'agent', 'desktop');
+}
+
+function journalPath(ctx, id) {
+  if (typeof id !== 'string' || !ID_RE.test(id)) {
+    throw new Error('invalid desktop agent journal id');
+  }
+  return path.join(journalDir(ctx), id + '.json');
+}
+
+function sanitizeText(input, home) {
+  if (input === null || input === undefined) return '';
+  let s = redact(String(input));
+  s = s.replace(/\b(?:ghp|gho|github_pat|xox[baprs]|tok)_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]');
+  s = s.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[EMAIL]');
+  if (home) {
+    const prefixes = [String(home)];
+    try {
+      const rp = fs.realpathSync(home);
+      if (rp && rp !== home) prefixes.push(rp);
+    } catch {
+      /* ignore */
+    }
+    prefixes.sort(function (a, b) {
+      return b.length - a.length;
+    });
+    prefixes.forEach(function (p) {
+      if (p && s.indexOf(p) !== -1) s = s.split(p).join('~');
+    });
+  }
+  s = s.replace(/\/Users\/[^/\s"',;}\]]+/g, '[HOME]');
+  s = s.replace(/\/home\/[^/\s"',;}\]]+/g, '[HOME]');
+  s = s.replace(/[A-Za-z]:\\Users\\[^\\\s"',;}\]]+/g, '[HOME]');
+  return s;
+}
+
+function sanitizeSession(sess, home) {
+  if (!sess || typeof sess !== 'object') return null;
+  const out = {};
+  if (sess.sessionId !== undefined && sess.sessionId !== null) {
+    out.sessionId = sanitizeText(sess.sessionId, home);
+  }
+  if (sess.cliSessionId !== undefined && sess.cliSessionId !== null) {
+    out.cliSessionId = sanitizeText(sess.cliSessionId, home);
+  }
+  if (sess.title !== undefined && sess.title !== null) {
+    out.title = sanitizeText(sess.title, home);
+  }
+  if (sess.cwd !== undefined && sess.cwd !== null) {
+    out.cwd = sanitizeText(sess.cwd, home);
+  }
+  return out;
+}
+
+function readFileSafe(filePath) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (typeof parsed.id !== 'string' || !ID_RE.test(parsed.id)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function read(ctx, id) {
+  return readFileSafe(journalPath(ctx, id));
+}
+
+function listAll(ctx) {
+  const dir = journalDir(ctx);
+  let files;
+  try {
+    files = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  files.forEach(function (f) {
+    if (!f.endsWith('.json')) return;
+    const rec = readFileSafe(path.join(dir, f));
+    if (rec) out.push(rec);
+  });
+  out.sort(function (a, b) {
+    return (a.createdAt || 0) - (b.createdAt || 0);
+  });
+  return out;
+}
+
+function listOpen(ctx) {
+  return listAll(ctx).filter(function (rec) {
+    return rec.status === 'open';
+  });
+}
+
+function writeRecord(ctx, rec) {
+  atomicWrite(journalPath(ctx, rec.id), JSON.stringify(rec, null, 2) + '\n', 0o600);
+  return rec;
+}
+
+function open(ctx, opts) {
+  opts = opts || {};
+  if (!opts.force && listOpen(ctx).length > 0) {
+    throw new Error('an agent desktop flow is already open');
+  }
+  const now = opts.nowMs !== undefined ? opts.nowMs : Date.now();
+  const id = opts.id || String(now) + '-' + process.pid + '-' + idSeq++;
+  const rec = {
+    version: 1,
+    id: id,
+    status: 'open',
+    step: opts.step || 'prepare',
+    target: opts.target || '',
+    previous: opts.previous || null,
+    previousOrg: opts.previousOrg || null,
+    createdAt: now,
+    updatedAt: now,
+    closedAt: null,
+    turnWaitStartedAt: null,
+    notified: false,
+    sessions: [],
+    steps: {},
+    decisions: {},
+    result: null,
+    reason: null,
+  };
+  return writeRecord(ctx, rec);
+}
+
+function advance(ctx, id, step, update) {
+  update = update || {};
+  const rec = read(ctx, id);
+  if (!rec) throw new Error('journal not found: ' + id);
+  const now = update.nowMs !== undefined ? update.nowMs : Date.now();
+  const home = ctx && ctx.home;
+  const entry = {
+    status: update.status || 'done',
+    at: now,
+  };
+  if (update.detail !== undefined && update.detail !== null) {
+    entry.detail = sanitizeText(update.detail, home);
+  }
+  rec.steps = rec.steps || {};
+  rec.steps[step] = entry;
+  rec.step = update.nextStep || step;
+  if (update.previous !== undefined) rec.previous = update.previous;
+  if (update.previousOrg !== undefined) rec.previousOrg = update.previousOrg;
+  if (update.turnWaitStartedAt !== undefined) rec.turnWaitStartedAt = update.turnWaitStartedAt;
+  if (update.notified !== undefined) rec.notified = !!update.notified;
+  if (update.reason !== undefined) {
+    rec.reason = update.reason === null ? null : sanitizeText(update.reason, home);
+  }
+  if (Array.isArray(update.sessions)) {
+    rec.sessions = update.sessions
+      .map(function (s) {
+        return sanitizeSession(s, home);
+      })
+      .filter(Boolean);
+  }
+  if (update.decisions && typeof update.decisions === 'object') {
+    rec.decisions = Object.assign({}, rec.decisions || {}, update.decisions);
+  }
+  rec.updatedAt = now;
+  return writeRecord(ctx, rec);
+}
+
+function close(ctx, id, result, opts) {
+  opts = opts || {};
+  const rec = read(ctx, id);
+  if (!rec) throw new Error('journal not found: ' + id);
+  const now = opts.nowMs !== undefined ? opts.nowMs : Date.now();
+  const home = ctx && ctx.home;
+  rec.status = 'closed';
+  rec.step = 'close';
+  rec.result = result;
+  rec.closedAt = now;
+  rec.updatedAt = now;
+  if (opts.reason !== undefined) {
+    rec.reason = opts.reason === null ? null : sanitizeText(opts.reason, home);
+  }
+  rec.steps = rec.steps || {};
+  rec.steps.close = { status: 'done', at: now, detail: sanitizeText(result, home) };
+  return writeRecord(ctx, rec);
+}
+
+export { journalDir, open, read, advance, close, listOpen, listAll, sanitizeText, sanitizeSession };

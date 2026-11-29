@@ -40,11 +40,47 @@ SCHEMA['autoswitch.maxStaleSeconds'] = {
   max: 21600,
   help: 'While the usage endpoint is throttled, act on the last good reading if it is at most this old (0 = never).',
 };
+SCHEMA['autoswitch.soonestMarginHours'] = {
+  type: 'int',
+  default: 6,
+  min: 0,
+  max: 168,
+  help: 'Preemptively switch to an available account whose weekly window resets within this many hours (0 = off).',
+};
+SCHEMA['autoswitch.surfaces'] = {
+  type: 'string',
+  default: 'claude',
+  help: 'Comma-separated surfaces managed by autoswitch.',
+};
+SCHEMA['autoswitch.antigravity.pool'] = {
+  type: 'string',
+  default: 'gemini',
+  help: 'Antigravity quota pool that triggers an account switch when exhausted.',
+};
 // P5: Claude Desktop restarts to pick up a new account/gateway — only while it is idle.
 SCHEMA['desktop.autoRestart'] = {
   type: 'bool',
   default: true,
   help: 'Restart Claude Desktop (when idle, with a notification) so it follows an autoswitch or the API failover.',
+};
+SCHEMA['desktop.agent'] = {
+  type: 'bool',
+  default: false,
+  help: 'Use the journaled embedded desktop agent orchestrator with bounded waiting instead of infinite idle deferral.',
+};
+SCHEMA['desktop.turnWaitSeconds'] = {
+  type: 'int',
+  default: 600,
+  min: 0,
+  max: 86400,
+  help: 'Maximum seconds the desktop agent waits at a busy turn edge before proceeding to quit.',
+};
+SCHEMA['desktop.minSwitchIntervalHours'] = {
+  type: 'int',
+  default: 12,
+  min: 0,
+  max: 168,
+  help: 'Minimum hours between desktop agent switches (and cooldown after a stopped rollback for the same target).',
 };
 SCHEMA['desktop.idleQuietSeconds'] = {
   type: 'int',
@@ -66,6 +102,28 @@ SCHEMA['desktop.cpuBusyPercent'] = {
   min: 1,
   max: 800,
   help: 'Claude Desktop above this much CPU counts as busy (a reply is probably streaming).',
+};
+SCHEMA['agent.endpoint'] = {
+  type: 'string',
+  default: 'http://127.0.0.1:8787',
+  help: 'Local gateway endpoint used by the embedded agent when calling a decision model.',
+};
+SCHEMA['agent.decisionModel'] = {
+  type: 'string',
+  default: '',
+  help: 'Optional decision model identifier for K1-K4 agent judgment calls (empty = rules only).',
+};
+SCHEMA['agent.decisionTimeoutMs'] = {
+  type: 'int',
+  default: 2000,
+  min: 100,
+  max: 30000,
+  help: 'Timeout in milliseconds for embedded agent model decision calls before falling back to rules.',
+};
+SCHEMA['agent.shadow'] = {
+  type: 'bool',
+  default: true,
+  help: 'Run the agent decision model in shadow mode (record only; rules still decide).',
 };
 SCHEMA['refresh.leadMinutes'] = {
   type: 'int',
