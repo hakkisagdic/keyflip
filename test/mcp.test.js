@@ -1873,3 +1873,68 @@ test('K5: keyflip_quota and keyflip_exceptions are read-only and mutate no file 
   const afterStdio = snapshotTree(cfgDir).filter((s) => !s.startsWith('logs/') && s !== 'logs');
   assert.deepStrictEqual(afterStdio, beforeStdio, 'stdio MCP session must not alter configDir');
 });
+
+test('MCP keyflip_memory_check_dir: read-only, detects findings, leaks no file content', async function (t) {
+  const tool = toolByName('keyflip_memory_check_dir');
+  assert.ok(tool, 'missing MCP tool keyflip_memory_check_dir');
+  assert.strictEqual(tool.annotations.readOnlyHint, true);
+  assert.strictEqual(tool.annotations.destructiveHint, false);
+  assert.deepStrictEqual(tool.inputSchema.required, ['dir']);
+  assert.strictEqual(tool.inputSchema.required.indexOf('confirm'), -1);
+
+  const ctx = makeCtx();
+  const memDir = path.join(ctx.home, '.claude', 'memory');
+  fs.mkdirSync(memDir, { recursive: true });
+  t.after(function () {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  });
+
+  const sentinel = 'SENTINEL_MCP_MEMDIR_PROSE_441199';
+  fs.writeFileSync(path.join(memDir, 'MEMORY.md'), '- [One](one.md)\n- [Ghost](ghost.md)\n', 'utf8');
+  fs.writeFileSync(
+    path.join(memDir, 'one.md'),
+    [
+      '---',
+      'name: one',
+      'description: Synthetic MCP desc',
+      'type: project',
+      '---',
+      '',
+      sentinel + ' [[broken-target]] `/nonexistent-mcp-memdir/file.txt`',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  fs.writeFileSync(path.join(memDir, 'extra.md'), 'Unindexed body ' + sentinel + '\n', 'utf8');
+
+  const beforeStat = {
+    mem: fs.statSync(path.join(memDir, 'MEMORY.md')).mtimeMs,
+    one: fs.statSync(path.join(memDir, 'one.md')).mtimeMs,
+    extra: fs.statSync(path.join(memDir, 'extra.md')).mtimeMs,
+  };
+
+  const res = await _mcp.handle(ctx, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'keyflip_memory_check_dir', arguments: { dir: memDir } },
+  });
+  assert.strictEqual(res.result.isError, false, JSON.stringify(res));
+  const sc = res.result.structuredContent;
+  assert.strictEqual(sc.dir, '~/.claude/memory');
+  assert.deepStrictEqual(sc.index.missing_files, ['ghost.md']);
+  assert.deepStrictEqual(sc.index.unindexed, ['extra.md']);
+  assert.deepStrictEqual(sc.broken_links, [{ file: 'one.md', target: 'broken-target' }]);
+  assert.deepStrictEqual(sc.missing_paths, [{ file: 'one.md', path: '/nonexistent-mcp-memdir/file.txt' }]);
+  assert.deepStrictEqual(sc.missing_description, ['extra.md']);
+  assert.strictEqual(JSON.stringify(res).indexOf(sentinel), -1, 'MCP output must not leak file prose');
+
+  assert.deepStrictEqual(
+    {
+      mem: fs.statSync(path.join(memDir, 'MEMORY.md')).mtimeMs,
+      one: fs.statSync(path.join(memDir, 'one.md')).mtimeMs,
+      extra: fs.statSync(path.join(memDir, 'extra.md')).mtimeMs,
+    },
+    beforeStat,
+  );
+});

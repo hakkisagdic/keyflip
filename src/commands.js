@@ -316,8 +316,8 @@ const CATALOG = [
     name: 'memory',
     group: 'context',
     safe: true,
-    usage: 'keyflip memory [show <key>|audit [--apply|--drop-copies]]',
-    desc: "Browse keyflip's distilled keepsakes; `audit` scans them for secrets (MCP: keyflip_memory_audit/_redact).",
+    usage: 'keyflip memory [show <key>|audit [--apply|--drop-copies]|check-dir <dir> [--near 0.5]]',
+    desc: "Browse keyflip's distilled keepsakes, scan them for secrets, or audit a memory directory read-only (MCP: keyflip_memory_audit/_redact/_check_dir).",
   },
 
   // ---- transfer ----

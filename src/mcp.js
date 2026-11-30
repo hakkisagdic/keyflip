@@ -42,6 +42,7 @@ import * as sync from './sync.js';
 import * as archive from './archive.js';
 import * as vcs from './vcs.js';
 import * as memorymod from './memory.js';
+import * as _memdir from './memdir.js';
 import * as llm from './llm.js';
 import * as auditview from './auditview.js';
 import fs from 'fs';
@@ -6733,6 +6734,31 @@ const TOOLS = [
             ? 'keyflip memory audit --drop-copies, once the user has confirmed the redaction lost nothing'
             : 'keepsakes are clean',
       };
+    },
+  },
+  {
+    name: 'keyflip_memory_check_dir',
+    title: 'Audit a Claude memory directory (read-only)',
+    description:
+      'Audit a Claude auto-memory directory (MEMORY.md and topic *.md files) strictly read-only. Checks index consistency (missing files, unindexed files), broken [[wikilinks]], missing backticked local paths (skipping wildcards), byte/line sizes (largest 10), exact and near duplicates, and frontmatter type counts / missing descriptions. Never returns file content and shortens home paths with ~. CLI twin: keyflip memory check-dir.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dir: { type: 'string', description: 'Path to the memory directory to audit (may start with ~/).' },
+        near: {
+          type: 'number',
+          minimum: 0,
+          maximum: 1,
+          description: 'Word-trigram Jaccard threshold in [0, 1] for near-duplicate detection (default 0.5).',
+        },
+      },
+      required: ['dir'],
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      const a = args || {};
+      return _memdir.checkDir(a.dir, { home: ctx && ctx.home, near: a.near });
     },
   },
   {
