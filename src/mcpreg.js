@@ -173,14 +173,100 @@ function list(ctx) {
     });
 }
 
-// Add/update a server definition. def: { command, args, env }.
+// Extract the basename of the first token in a command string so public views never expose local paths.
+function commandBasename(cmd) {
+  const first =
+    String(cmd || '')
+      .trim()
+      .split(/\s+/)[0] || '';
+  if (!first) return '';
+  return path.posix.basename(first.replace(/\\/g, '/'));
+}
+
+// Validate and normalize an optional surface allow-list:
+//   undefined -> caller did not specify (preserve existing on update)
+//   null / [] / ['all'] -> clear restriction (unrestricted)
+//   array of target ids -> deduplicated array of valid surface ids
+function normalizeSurfaces(raw) {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!Array.isArray(raw)) throw new Error('surfaces must be an array of surface ids');
+  if (raw.length === 0 || (raw.length === 1 && raw[0] === 'all')) return null;
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    const id = typeof raw[i] === 'string' ? raw[i].trim() : '';
+    if (!id || !targetById(id)) {
+      const err = new Error(
+        "unknown MCP surface: '" + String(raw[i]) + "' (known: " + TARGET_IDS.join(', ') + ', or all)',
+      );
+      err.code = 'E_UNKNOWN_SURFACE';
+      throw err;
+    }
+    if (out.indexOf(id) === -1) out.push(id);
+  }
+  return out;
+}
+
+function surfaceRestrictedError(name, surface, allowed) {
+  const err = new Error(
+    "MCP server '" +
+      name +
+      "' is restricted to surfaces [" +
+      allowed.join(', ') +
+      "]; cannot enable on '" +
+      surface +
+      "'",
+  );
+  err.code = 'E_SURFACE_RESTRICTED';
+  err.surface = surface;
+  err.allowedSurfaces = allowed.slice();
+  return err;
+}
+
+// Add/update a server definition. def: { command, args, env, surfaces? }.
 function add(ctx, name, def) {
   if (!profiles.isValidName(name)) throw new Error("invalid MCP server name: '" + name + "'");
   if (!def || !def.command) throw new Error('an MCP server needs a command');
   const reg = readReg(ctx);
-  reg[name] = { command: def.command, args: def.args || [], env: def.env || {} };
+  const prev = reg[name];
+  const next = { command: def.command, args: def.args || [], env: def.env || {} };
+  const surf = normalizeSurfaces(def.surfaces);
+  if (surf === undefined) {
+    if (prev && Array.isArray(prev.surfaces) && prev.surfaces.length > 0) {
+      next.surfaces = prev.surfaces.slice();
+    }
+  } else if (surf !== null) {
+    next.surfaces = surf;
+  }
+  reg[name] = next;
   writeReg(ctx, reg);
   return reg[name];
+}
+
+// Redacted machine-readable list for CLI --json and MCP tools: omits args, full command paths, and env values.
+function listPublic(ctx, surfaceRows) {
+  const reg = readReg(ctx);
+  const rows = surfaceRows || surfaces(ctx);
+  return Object.keys(reg)
+    .sort()
+    .map(function (name) {
+      const def = reg[name] || {};
+      const enabledOn = rows
+        .filter(function (r) {
+          return r.state === 'ready' && Array.isArray(r.servers) && r.servers.indexOf(name) !== -1;
+        })
+        .map(function (r) {
+          return r.id;
+        });
+      const envNames = def.env && typeof def.env === 'object' ? Object.keys(def.env).sort() : [];
+      return {
+        name: name,
+        command: commandBasename(def.command),
+        surfaces: Array.isArray(def.surfaces) && def.surfaces.length ? def.surfaces.slice() : null,
+        enabledOn: enabledOn,
+        envNames: envNames,
+      };
+    });
 }
 
 function remove(ctx, name) {
@@ -266,6 +352,9 @@ function setEnabled(ctx, name, surface, enabled) {
   const reg = readReg(ctx);
   const def = reg[name];
   if (enabled && !def) throw new Error("no such MCP server: '" + name + "'");
+  if (enabled && Array.isArray(def.surfaces) && def.surfaces.length > 0 && def.surfaces.indexOf(t.id) === -1) {
+    throw surfaceRestrictedError(name, t.id, def.surfaces);
+  }
   if (t.id === 'claude-code') {
     const cfg = claude.loadForWrite(ctx.claudeConfigPath); // {} if missing, throws if corrupt
     cfg.mcpServers = cfg.mcpServers || {};
@@ -329,6 +418,7 @@ function resolvePathForDisplay(ctx, t) {
 }
 
 // Import servers already configured in the live files into the registry.
+// Only reads target files and updates the registry; add() preserves any existing entry's `surfaces` allow-list.
 function importLive(ctx) {
   const imported = [];
   TARGETS.forEach(function (t) {
@@ -380,6 +470,7 @@ function selfEntry() {
 
 export {
   list,
+  listPublic,
   add,
   remove,
   setEnabled,
@@ -389,6 +480,8 @@ export {
   desktopConfigPath,
   selfEntry,
   surfaces,
+  targetById,
+  commandBasename,
   TARGET_IDS,
   NOT_PROJECTED,
 };

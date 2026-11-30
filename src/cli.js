@@ -148,6 +148,7 @@ import * as _leakscan from './leakscan.js';
 import * as _secretpolicy from './secretpolicy.js';
 import * as _chains from './chains.js';
 import * as _memory from './memory.js';
+import * as _memdir from './memdir.js';
 import * as _foreign from './foreign.js';
 import * as _transcript from './transcript.js';
 import * as _ctxsync from './ctxsync.js';
@@ -159,6 +160,7 @@ import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
+import * as _convscrub from './convscrub.js';
 import * as _profanity from './profanity.js';
 import * as _profanityModel from './profanity-model.js';
 import * as _profanityModelInstall from './profanity-model-install.js';
@@ -226,6 +228,10 @@ function fail(msg) {
   if (JSON_MODE) jsonOut({ error: { message: safe } });
   process.stderr.write(style.err('❌ ') + safe + '\n');
   process.exitCode = 1;
+}
+function failUsage(msg) {
+  fail(msg);
+  process.exitCode = 2;
 }
 
 // True/false when readable; null when the keychain is locked/unavailable.
@@ -310,7 +316,7 @@ function usage() {
   );
   print('  keyflip share <name> [--no-secrets]   make a keyflip:// link; import with `keyflip import`');
   print(
-    '  keyflip mcpreg [add|list|surfaces|enable|disable|import]   one MCP registry, projected into every agent keyflip can write',
+    '  keyflip mcpreg [add [--surfaces <ids|all>]|list [--json]|surfaces|enable|disable|import]   one MCP registry, projected into every agent keyflip can write',
   );
   print('  keyflip gateway use <provider> | off   route the Claude DESKTOP app through a provider gateway');
   print('  keyflip sync [push|pull|test] --url <webdav> --passphrase-file <f> [--allow-partial]');
@@ -377,7 +383,7 @@ function usage() {
     '  keyflip sessions compact <id> [--apply]   shrink a transcript (elide bulky tool output; dry-run by default)',
   );
   print(
-    "  keyflip memory [show <key>|audit [--apply|--drop-copies]]    browse keyflip's distilled keepsakes (audit = secret scan of them)",
+    "  keyflip memory [show <key>|audit [--apply|--drop-copies]|check-dir <dir> [--near 0.5]]    browse keyflip's distilled keepsakes or audit a memory directory",
   );
   print(
     '  keyflip recall "<query>" [--semantic] [--answer]   search your chats (BM25; --semantic = embeddings; --answer = `claude -p` synthesis)',
@@ -4930,6 +4936,7 @@ function skipReason(r) {
     'skipped-no-config': 'no config file yet',
     'skipped-not-installed': 'agent not installed',
     'skipped-jsonc': 'opencode.jsonc has comments keyflip will not drop',
+    'skipped-restricted': 'restricted',
   };
   return map[r] || String(r).replace(/^skipped-/, '');
 }
@@ -4945,19 +4952,93 @@ function surfaceLine(ctx, r) {
   return style.dim('○ ' + name + skipReason('skipped-' + r.state) + '  ' + shortHome(ctx, r.path));
 }
 
+function parseMcpregAddArgs(args) {
+  const sep = args.indexOf('--');
+  if (sep === -1) return { usageError: true };
+  const head = args.slice(0, sep);
+  const cmdArr = args.slice(sep + 1);
+  if (!cmdArr.length || !cmdArr[0]) return { usageError: true };
+  const pos = [];
+  let hasSurfaces = false;
+  const rawSurfaces = [];
+  for (let i = 0; i < head.length; i++) {
+    const a = head[i];
+    if (a === '--surfaces') {
+      const v = head[++i];
+      if (!v || v.indexOf('-') === 0) return { usageError: true };
+      hasSurfaces = true;
+      rawSurfaces.push(v);
+    } else if (a.indexOf('--surfaces=') === 0) {
+      const v = a.slice('--surfaces='.length);
+      if (!v) return { usageError: true };
+      hasSurfaces = true;
+      rawSurfaces.push(v);
+    } else if (a.indexOf('-') === 0) {
+      return { usageError: true };
+    } else {
+      pos.push(a);
+    }
+  }
+  const name = pos[0];
+  if (!name) return { usageError: true };
+  let surfacesOpt;
+  if (hasSurfaces) {
+    const parts = rawSurfaces
+      .join(',')
+      .split(',')
+      .map(function (s) {
+        return s.trim();
+      })
+      .filter(Boolean);
+    if (!parts.length) return { usageError: true };
+    if (parts.length === 1 && parts[0] === 'all') {
+      surfacesOpt = null;
+    } else {
+      for (let i = 0; i < parts.length; i++) {
+        if (!mcpreg.targetById(parts[i])) {
+          return {
+            surfaceError:
+              "unknown MCP surface: '" + parts[i] + "' (known: " + mcpreg.TARGET_IDS.join(', ') + ', or all)',
+          };
+        }
+      }
+      surfacesOpt = parts;
+    }
+  }
+  return { name: name, command: cmdArr[0], args: cmdArr.slice(1), surfaces: surfacesOpt };
+}
+
 function cmdMcpreg(ctx, rest) {
   const sub = rest[0];
   const args = rest.slice(1);
   if (sub === 'add') {
-    const name = args.filter(function (a) {
-      return a.indexOf('-') !== 0;
-    })[0];
-    const sep = args.indexOf('--');
-    if (!name || sep === -1) return fail('usage: keyflip mcpreg add <name> -- <command> [args…]');
-    const cmdArr = args.slice(sep + 1);
-    mcpreg.add(ctx, name, { command: cmdArr[0], args: cmdArr.slice(1) });
+    const addUsage = 'usage: keyflip mcpreg add <name> [--surfaces <id[,id...]|all>] -- <command> [args…]';
+    const parsed = parseMcpregAddArgs(args);
+    if (parsed.usageError) {
+      fail(addUsage);
+      process.exitCode = 2;
+      return;
+    }
+    if (parsed.surfaceError) {
+      fail(parsed.surfaceError);
+      process.exitCode = 2;
+      return;
+    }
+    const entry = mcpreg.add(ctx, parsed.name, {
+      command: parsed.command,
+      args: parsed.args,
+      surfaces: parsed.surfaces,
+    });
+    const surfSuffix = entry.surfaces && entry.surfaces.length ? ' [surfaces: ' + entry.surfaces.join(', ') + ']' : '';
     print(
-      style.ok('✅') + " registered MCP server '" + name + "'  (enable it: keyflip mcpreg enable " + name + ' --all)',
+      style.ok('✅') +
+        " registered MCP server '" +
+        parsed.name +
+        "'" +
+        surfSuffix +
+        '  (enable it: keyflip mcpreg enable ' +
+        parsed.name +
+        ' --all)',
     );
     return;
   }
@@ -4965,14 +5046,18 @@ function cmdMcpreg(ctx, rest) {
     const items = mcpreg.list(ctx);
     const rows = mcpreg.surfaces(ctx);
     if (JSON_MODE) {
-      jsonOut({ servers: items, surfaces: rows });
+      jsonOut({ servers: mcpreg.listPublic(ctx, rows), surfaces: rows });
       return;
     }
     if (!items.length) {
       print('No MCP servers registered (add one: keyflip mcpreg add …).');
     } else {
       items.forEach(function (s) {
-        print('  ' + s.name + '   ' + s.command + ' ' + (s.args || []).join(' '));
+        const surfTag =
+          Array.isArray(s.surfaces) && s.surfaces.length
+            ? '  ' + style.dim('[surfaces: ' + s.surfaces.join(', ') + ']')
+            : '';
+        print('  ' + s.name + '   ' + s.command + ' ' + (s.args || []).join(' ') + surfTag);
       });
     }
     print('');
@@ -4994,30 +5079,101 @@ function cmdMcpreg(ctx, rest) {
     return;
   }
   if (sub === 'enable' || sub === 'disable') {
-    const name = args.filter(function (a) {
-      return a.indexOf('-') !== 0;
-    })[0];
-    if (!name) return fail('usage: keyflip mcpreg ' + sub + ' <name> [--surface <id>|--code|--desktop|--all]');
+    const toggleUsage = 'usage: keyflip mcpreg ' + sub + ' <name> [--surface <id>|--code|--desktop|--all]';
     const surfaces = [];
+    const pos = [];
+    let explicit = false;
     for (let i = 0; i < args.length; i++) {
-      if (args[i] === '--surface' && args[i + 1]) surfaces.push(args[i + 1]);
-      if (args[i] === '--code') surfaces.push('claude-code');
-      if (args[i] === '--desktop') surfaces.push('claude-desktop');
+      const a = args[i];
+      if (a === '--surface') {
+        if (!args[i + 1] || args[i + 1].indexOf('-') === 0) {
+          fail(toggleUsage);
+          process.exitCode = 2;
+          return;
+        }
+        explicit = true;
+        surfaces.push(args[++i]);
+      } else if (a.indexOf('--surface=') === 0) {
+        const val = a.slice('--surface='.length).trim();
+        if (!val) {
+          fail(toggleUsage);
+          process.exitCode = 2;
+          return;
+        }
+        explicit = true;
+        surfaces.push(val);
+      } else if (a === '--code') {
+        explicit = true;
+        surfaces.push('claude-code');
+      } else if (a === '--desktop') {
+        explicit = true;
+        surfaces.push('claude-desktop');
+      } else if (a === '--all') {
+        // keeps explicit false unless a specific surface was also named
+      } else if (a.indexOf('-') === 0) {
+        fail(toggleUsage);
+        process.exitCode = 2;
+        return;
+      } else {
+        pos.push(a);
+      }
+    }
+    const name = pos[0];
+    if (!name) {
+      fail(toggleUsage);
+      process.exitCode = 2;
+      return;
     }
     // No surface named = every surface this machine has. Writing only Claude's two left the
     // same server unconfigured in the other agents on the same machine — the whole point of a
     // registry is that you say it once.
-    const ids = surfaces.length ? surfaces : mcpreg.TARGET_IDS;
-    ids.forEach(function (s) {
-      const r = mcpreg.setEnabled(ctx, name, s, sub === 'enable');
+    const ids = explicit ? surfaces : mcpreg.TARGET_IDS;
+    if (sub === 'enable' && explicit) {
+      const def = mcpreg.readReg(ctx)[name];
+      if (def && Array.isArray(def.surfaces) && def.surfaces.length > 0) {
+        for (let i = 0; i < ids.length; i++) {
+          if (mcpreg.targetById(ids[i]) && def.surfaces.indexOf(ids[i]) === -1) {
+            fail(
+              "MCP server '" +
+                name +
+                "' is restricted to surfaces [" +
+                def.surfaces.join(', ') +
+                "]; cannot enable on '" +
+                ids[i] +
+                "'",
+            );
+            process.exitCode = 3;
+            return;
+          }
+        }
+      }
+    }
+    for (let i = 0; i < ids.length; i++) {
+      const s = ids[i];
+      let r;
+      try {
+        r = mcpreg.setEnabled(ctx, name, s, sub === 'enable');
+      } catch (e) {
+        if (e && e.code === 'E_SURFACE_RESTRICTED') {
+          if (!explicit) {
+            r = 'skipped-restricted';
+          } else {
+            fail(e.message);
+            process.exitCode = 3;
+            return;
+          }
+        } else {
+          throw e;
+        }
+      }
       print(
         '  ' +
           s +
           ': ' +
           (r === 'applied' ? (sub === 'enable' ? 'enabled' : 'disabled') : 'skipped (' + skipReason(r) + ')'),
       );
-    });
-    if (surfaces.length === 0) {
+    }
+    if (!explicit) {
       const gaps = mcpreg.surfaces(ctx).filter(function (r) {
         return r.supported === false;
       });
@@ -8923,6 +9079,7 @@ const CONV_USAGE = [
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
+  '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
   '       keyflip conv forget <id> [--confirm]   remove one conversation from the index (without --confirm it only shows what it would remove)',
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
@@ -8963,6 +9120,10 @@ const CONV_VALUE_FLAGS = [
   '--search',
   '--interval',
   '--account',
+  '--include-cwd',
+  '--exclude-cwd',
+  '--cwd-list',
+  '--dedupe-chunks',
 ];
 
 function convClip(s, n) {
@@ -9952,7 +10113,99 @@ async function cmdConv(ctx, rest) {
     const all = args.indexOf('--all') !== -1;
     const obsidian = args.indexOf('--obsidian') !== -1;
     const out = flagVal(args, '--out');
-    const format = flagVal(args, '--format') || 'md';
+    const formatRaw = flagVal(args, '--format');
+    const scrubOpts = _convscrub.parseScrubArgs(args);
+    const scrubFail = (msg, code) => {
+      fail(msg);
+      process.exitCode = code;
+    };
+    if (!scrubOpts.scrub) {
+      if (scrubOpts.hasScrubFlags || scrubOpts.error) {
+        return scrubFail(
+          scrubOpts.error ||
+            '--include-cwd, --exclude-cwd, --cwd-list, --require-cwd and --dedupe-chunks require --scrub',
+          2,
+        );
+      }
+    } else {
+      if (scrubOpts.error) return scrubFail(scrubOpts.error, 2);
+      if (args.indexOf('--no-redact') !== -1) return scrubFail('--scrub cannot be combined with --no-redact', 2);
+      if (obsidian) return scrubFail('--scrub cannot be combined with --obsidian', 2);
+      if (!all || ref) return scrubFail('--scrub requires --all', 2);
+      if (formatRaw != null && String(formatRaw).toLowerCase() !== 'json') {
+        return scrubFail('--scrub only supports --format json', 2);
+      }
+      let includeCwd = scrubOpts.includeCwd.slice();
+      let excludeCwd = scrubOpts.excludeCwd.slice();
+      if (scrubOpts.cwdList) {
+        try {
+          const list = _convscrub.loadCwdList(scrubOpts.cwdList);
+          includeCwd = includeCwd.concat(list.include);
+          excludeCwd = excludeCwd.concat(list.exclude);
+        } catch (e) {
+          return scrubFail('cannot read --cwd-list: ' + ((e && e.message) || String(e)), 2);
+        }
+      }
+      const cat = _convindex.catalog(ctx, f);
+      if (scrubOpts.dedupeChunks != null && !cat.indexed) {
+        return scrubFail('--dedupe-chunks requires a conversation index (run: keyflip conv index --no-embed)', 2);
+      }
+      const srcs = _conversations.discover(ctx, {});
+      const byKey = Object.create(null);
+      srcs.forEach(function (s) {
+        byKey[_conversations.sourceKey(s)] = s;
+        const rp = path.resolve(s.path);
+        if (!byKey[rp]) byKey[rp] = s;
+      });
+      const loadConv = function (row) {
+        const src = row.path ? byKey[_conversations.sourceKey(row)] || byKey[path.resolve(row.path)] : null;
+        return src ? _conversations.load(ctx, src, {}) : _convindex.loadFromIndex(ctx, row.id);
+      };
+      let res;
+      try {
+        res = _convscrub.scrubExport(ctx, cat.conversations, loadConv, {
+          out: out || path.join(process.cwd(), 'keyflip-conversations'),
+          includeCwd: includeCwd,
+          excludeCwd: excludeCwd,
+          requireCwd: scrubOpts.requireCwd,
+          dedupeChunks: scrubOpts.dedupeChunks,
+          toolVersion: VERSION,
+          now: ctx.now ? ctx.now() : undefined,
+        });
+      } catch (e) {
+        return scrubFail((e && e.message) || String(e), 2);
+      }
+      if (JSON_MODE) {
+        jsonOut({
+          dir: res.dir,
+          jsonl: res.jsonl,
+          manifestPath: res.manifestPath,
+          manifest: res.manifest,
+        });
+      } else {
+        print(
+          style.ok('✅') +
+            ' scrubbed export: ' +
+            res.manifest.exported +
+            ' conversation(s) -> ' +
+            res.jsonl +
+            ' (manifest: ' +
+            res.manifestPath +
+            ')',
+        );
+        if (res.manifest.skipped.residual > 0) {
+          process.stderr.write(
+            style.warn('·') +
+              ' skipped ' +
+              res.manifest.skipped.residual +
+              ' conversation(s) due to residual secret/PII findings\n',
+          );
+        }
+      }
+      if (res.exitCode) process.exitCode = res.exitCode;
+      return;
+    }
+    const format = formatRaw || 'md';
     if (['md', 'html', 'json'].indexOf(format) === -1) return fail("unknown --format '" + format + "' (md|html|json)");
     if (obsidian) {
       if (!out)
@@ -10083,6 +10336,56 @@ async function cmdConv(ctx, rest) {
 function cmdMemory(ctx, rest) {
   const memory = _memory;
   const sub = rest[0];
+  if (sub === 'check-dir') {
+    const args = rest.slice(1);
+    let dirArg = null;
+    let near;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--near') {
+        const raw = args[++i];
+        if (raw === undefined || !String(raw).trim()) {
+          return failUsage('--near requires a number between 0 and 1');
+        }
+        near = Number(raw);
+        if (!Number.isFinite(near) || near < 0 || near > 1) {
+          return failUsage('--near must be a number between 0 and 1');
+        }
+      } else if (a.startsWith('--near=')) {
+        const raw = a.slice('--near='.length);
+        if (!raw.trim()) {
+          return failUsage('--near must be a number between 0 and 1');
+        }
+        near = Number(raw);
+        if (!Number.isFinite(near) || near < 0 || near > 1) {
+          return failUsage('--near must be a number between 0 and 1');
+        }
+      } else if (a.startsWith('-')) {
+        return failUsage('unknown flag: ' + a);
+      } else if (dirArg === null) {
+        dirArg = a;
+      } else {
+        return failUsage('usage: keyflip memory check-dir <dir> [--near 0.5] [--json]');
+      }
+    }
+    if (!dirArg) return failUsage('usage: keyflip memory check-dir <dir> [--near 0.5] [--json]');
+    let report;
+    try {
+      report = _memdir.checkDir(dirArg, { near: near, home: ctx && ctx.home });
+    } catch (e) {
+      if (e && e.code === 'USAGE') return failUsage(e.message);
+      throw e;
+    }
+    if (_memdir.hasFindings(report)) process.exitCode = 3;
+    if (JSON_MODE) {
+      jsonOut(report);
+      return;
+    }
+    for (const line of _memdir.formatReport(report, style, fmtBytes)) {
+      print(line);
+    }
+    return;
+  }
   if (sub === 'show' || sub === 'get' || sub === 'cat') {
     const txt = memory.read(ctx, rest[1] || '');
     if (txt == null) return fail("no keepsake '" + (rest[1] || '') + "' (see: keyflip memory).");
