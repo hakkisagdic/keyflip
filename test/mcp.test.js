@@ -166,6 +166,8 @@ test('MCP lifecycle: initialize negotiates a supported protocol version and decl
     'keyflip_conv_status',
     'keyflip_conv_index',
     'keyflip_conv_export',
+    'keyflip_quota',
+    'keyflip_exceptions',
   ].forEach(function (n) {
     assert.ok(names.indexOf(n) !== -1, 'missing MCP tool: ' + n);
   });
@@ -1729,4 +1731,145 @@ test('MCP keyflip_browser_sync: described as a restart, and without confirm it t
   // No saved accounts in the temp HOME: either a refusal or a plan, never a performed sync.
   const text = JSON.stringify(got[3]);
   assert.ok(!/"synced":\["/.test(text.replace(/\\"/g, '"')), 'nothing was synced');
+});
+
+function snapshotTree(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const out = [];
+  const walk = function (cur) {
+    const ents = fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (let i = 0; i < ents.length; i++) {
+      const full = path.join(cur, ents[i].name);
+      const st = fs.lstatSync(full);
+      out.push(path.relative(dir, full) + ':' + (ents[i].isDirectory() ? 'd' : 'f') + ':' + st.size + ':' + st.mtimeMs);
+      if (ents[i].isDirectory()) walk(full);
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+test('K5: keyflip_quota and keyflip_exceptions are read-only and mutate no file under configDir', async function (t) {
+  // 1. Direct MCP handler check on a clean configDir (proves tools themselves never write anything)
+  const ctx = makeCtx();
+  t.after(function () {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(ctx.configDir, 'agent'), { recursive: true });
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'acct-a.json'),
+    JSON.stringify({ schemaVersion: 1, name: 'acct-a', email: 'acct-a@example.com', userID: 'u1' }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.usage-cache.json'),
+    JSON.stringify({
+      'acct-a': {
+        at: Date.now() - 30000,
+        status: 'ok',
+        usage: { windows: [{ name: '5h', pct: 12, resetsAt: '2026-12-05T10:00:00.000Z', limiting: true }] },
+      },
+    }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'agent', 'exceptions.jsonl'),
+    JSON.stringify({
+      type: 'all-exhausted',
+      target: 'claude',
+      detail: 'exhausted',
+      firstSeen: '2026-12-01T10:00:00.000Z',
+      lastSeen: '2026-12-01T10:05:00.000Z',
+      closed: false,
+      closedAt: null,
+      notified: true,
+    }) + '\n',
+    { mode: 0o600 },
+  );
+
+  const beforeDirect = snapshotTree(ctx.configDir);
+  const listRes = await _mcp.handle(ctx, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const quotaTool = listRes.result.tools.find((x) => x.name === 'keyflip_quota');
+  const exTool = listRes.result.tools.find((x) => x.name === 'keyflip_exceptions');
+  assert.ok(quotaTool && exTool);
+  assert.strictEqual(quotaTool.annotations.readOnlyHint, true);
+  assert.strictEqual(exTool.annotations.readOnlyHint, true);
+  assert.ok(!quotaTool.inputSchema.required || quotaTool.inputSchema.required.length === 0);
+  assert.ok(!exTool.inputSchema.required || exTool.inputSchema.required.length === 0);
+
+  const qCall = await _mcp.handle(ctx, {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'keyflip_quota', arguments: {} },
+  });
+  const eCall = await _mcp.handle(ctx, {
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'keyflip_exceptions', arguments: { open: true } },
+  });
+  assert.strictEqual(qCall.result.isError, false);
+  assert.ok(Array.isArray(qCall.result.structuredContent.rows));
+  assert.strictEqual(qCall.result.structuredContent.rows.length >= 1, true);
+  assert.strictEqual(JSON.stringify(qCall).indexOf('acct-a@example.com'), -1, 'no email in quota MCP output');
+  assert.strictEqual(eCall.result.isError, false);
+  assert.strictEqual(eCall.result.structuredContent.exceptions.length, 1);
+  assert.strictEqual(eCall.result.structuredContent.exceptions[0].type, 'all-exhausted');
+  assert.deepStrictEqual(
+    snapshotTree(ctx.configDir),
+    beforeDirect,
+    'MCP tools must not alter any file under configDir',
+  );
+
+  // 2. Full stdio JSON-RPC session check (initialize -> tools/list -> tools/call)
+  const home = mkhome();
+  t.after(function () {
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  cliRun(home, ['add', 'acct-a']);
+  const cfgDir = path.join(home, '.config', 'keyflip');
+  fs.writeFileSync(
+    path.join(cfgDir, '.usage-cache.json'),
+    JSON.stringify({
+      'acct-a': {
+        at: Date.now() - 30000,
+        status: 'ok',
+        usage: { windows: [{ name: '5h', pct: 22, resetsAt: '2026-12-05T10:00:00.000Z', limiting: true }] },
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const beforeStdio = snapshotTree(cfgDir).filter((s) => !s.startsWith('logs/') && s !== 'logs');
+
+  const got = await mcpSession(
+    home,
+    [
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } },
+      },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'keyflip_quota', arguments: {} } },
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'keyflip_exceptions', arguments: { open: true } },
+      },
+    ],
+    [1, 2, 3, 4],
+  );
+  assert.strictEqual(got[3].result.isError, false);
+  assert.strictEqual(
+    got[3].result.structuredContent.rows.some((r) => r.account === 'acct-a' && r.used === 22),
+    true,
+  );
+  assert.strictEqual(got[4].result.isError, false);
+  assert.deepStrictEqual(got[4].result.structuredContent.exceptions, []);
+  const afterStdio = snapshotTree(cfgDir).filter((s) => !s.startsWith('logs/') && s !== 'logs');
+  assert.deepStrictEqual(afterStdio, beforeStdio, 'stdio MCP session must not alter configDir');
 });

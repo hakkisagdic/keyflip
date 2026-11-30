@@ -158,7 +158,8 @@ keyflip <name> --no-verify    # ...skip the read-back every switch does by defau
 keyflip <name> --rollback-on-fail  # ...and if that read-back says the switch didn't land a usable
                               # account, put the previous one back (opt-in: it re-writes credentials)
 keyflip next                  # rotate to the next saved account
-keyflip next --strategy best  # ...or pick by remaining quota (also: next-available)
+keyflip next --strategy best  # ...or pick by remaining quota (also: next-available, soonest-reset)
+keyflip antigravity [status|list|capture|switch]   # capture/switch Antigravity CLI accounts (Keychain gemini/antigravity) and inspect pools
 keyflip provider catalog      # built-in presets (Z.AI, Kimi, DeepSeek, MiniMax, OpenRouter, Ollama…)
 keyflip provider add <id> --key-file -                    # ...a preset needs only a key
 keyflip provider add <name> --base-url <url> --key-file - # ...or save any 3rd-party endpoint
@@ -169,6 +170,10 @@ keyflip doctor                # health check: secrets-in-git, orphaned sessions,
 keyflip backup now|list|restore <n>   # snapshot keyflip metadata (no secrets)
 keyflip usage --history       # per-account usage trend + failover events
 keyflip usage --providers     # usage/limits across OTHER AI tools on this machine (Codex/Gemini/Cursor/Copilot/OpenRouter + Claude) — the CodexBar-style monitor
+keyflip quota [--json]        # unified quota table across Claude, Antigravity pools, API credits (whole numbers), and local providers (used shown first)
+keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   # record a UI or manual quota reading
+keyflip exceptions [--open] [--json]   # exception log for agents (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
+keyflip agent [status|rehearse|abort|ab]   # inspect/rehearse/abort the journaled Desktop agent switch flow and run shadow decision A/B replay
 keyflip api status            # the monthly Claude API credit a Max/Team plan grants its linked Console org
                               #   (Admin key reads usage; the balance shown is an estimate)
 keyflip status                # which account each surface is on (CLI + desktop app)
@@ -1378,7 +1383,12 @@ a background service (launchd `StartInterval` on macOS, cron `*/N` on Linux) tha
 runs a single `keyflip autoswitch --once` check on an interval. `keyflip autoswitch
 status` shows whether it's active; `keyflip autoswitch uninstall` stops it.
 Defaults (threshold/strategy/group/interval) come from `keyflip config` if flags
-aren't given. MCP: `keyflip_autoswitch_service` (`action=status|install|remove`).
+aren't given. `--strategy soonest-reset` (with `autoswitch.soonestMarginHours`) rotates
+early to an account whose weekly window resets sooner; `keyflip antigravity switch` swaps
+the Antigravity CLI login; `keyflip agent status|rehearse|abort|ab` manages the opt-in
+journaled Desktop switch flow and shadow decision replay.
+MCP: `keyflip_autoswitch_service` (`action=status|install|remove`), plus read-only
+`keyflip_quota` and `keyflip_exceptions` (`open=true`).
 
 **Local limit signal & API failover (`keyflip failover`).** Even when the OAuth usage
 endpoint is throttled (`429`), autoswitch scans recent Claude Code transcripts

@@ -1,0 +1,1060 @@
+// Unified quota table across Claude, Antigravity, API credits, and local providers,
+// plus manual/UI recorded readings (<configDir>/quota-records.json, mode 0600).
+// Read-only by default: reads caches/local files only (never triggers web/keychain/network).
+import fs from 'fs';
+import path from 'path';
+import * as _fsutil from './fsutil.js';
+import * as _profiles from './profiles.js';
+import * as _usage from './usage.js';
+import * as _resetread from './resetread.js';
+import * as _config from './config.js';
+import * as _antigravity from './antigravity.js';
+import * as _agyusage from './agyusage.js';
+import * as _apicredits from './apicredits.js';
+import * as _provusage from './provusage.js';
+import * as _journal from './kfagent/journal.js';
+import * as _exceptions from './exceptions.js';
+
+const RECORDS_FILE = 'quota-records.json';
+const KNOWN_TOOLS = ['claude', 'antigravity', 'api', 'codex', 'gemini', 'opencode', 'openrouter', 'cursor', 'copilot'];
+const VALID_SOURCES = ['live', 'last-known', 'estimated', 'web', 'ui', 'manual', 'seed'];
+const RECORD_SOURCES = ['ui', 'manual'];
+const DEFAULT_CACHE_TTL_MS = 60 * 1000;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+
+function recordsPath(ctx) {
+  return path.join(ctx.configDir, RECORDS_FILE);
+}
+
+function resolveNowMs(ctx, deps) {
+  const tryVal = function (v) {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string') {
+      const ms = Date.parse(v);
+      if (Number.isFinite(ms)) return ms;
+    }
+    return null;
+  };
+  if (deps && deps.nowMs !== undefined) {
+    const ms = tryVal(deps.nowMs);
+    if (ms !== null) return ms;
+  }
+  if (deps && deps.now !== undefined) {
+    const v = typeof deps.now === 'function' ? deps.now() : deps.now;
+    const ms = tryVal(v);
+    if (ms !== null) return ms;
+  }
+  if (ctx && ctx.nowMs !== undefined) {
+    const ms = tryVal(ctx.nowMs);
+    if (ms !== null) return ms;
+  }
+  if (ctx && typeof ctx.now === 'function') {
+    const ms = tryVal(ctx.now());
+    if (ms !== null) return ms;
+  }
+  return Date.now();
+}
+
+function sanitizeAccount(name, ctx) {
+  const raw = _journal.sanitizeText(String(name == null ? 'default' : name), ctx && ctx.home).trim();
+  if (!raw) return 'default';
+  if (EMAIL_RE.test(raw)) return _profiles.sanitizeName(raw);
+  return raw;
+}
+
+function sanitizeReason(msg, ctx) {
+  return _journal.sanitizeText(String(msg == null ? 'unavailable' : msg), ctx && ctx.home).trim() || 'unavailable';
+}
+
+function isoOrNull(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const ms = typeof v === 'number' ? v : Date.parse(String(v));
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function ageSecondsOf(at, nowMs) {
+  if (at === null || at === undefined) return null;
+  const ms = typeof at === 'number' ? at : Date.parse(String(at));
+  if (!Number.isFinite(ms)) return null;
+  return Math.max(0, Math.round((nowMs - ms) / 1000));
+}
+
+function normalizeTool(tool) {
+  const t = String(tool == null ? '' : tool)
+    .trim()
+    .toLowerCase();
+  if (t === 'agy') return 'antigravity';
+  return t;
+}
+
+function isKnownPool(tool, pool) {
+  if (typeof pool !== 'string' || !pool) return false;
+  if (tool === 'claude') {
+    return pool === '5h' || pool === 'weekly' || /^weekly:[a-z0-9-]+$/.test(pool);
+  }
+  if (tool === 'antigravity') {
+    return pool === 'gemini' || pool === 'claude_gpt' || pool === 'credits';
+  }
+  if (tool === 'api') {
+    return pool === 'credits';
+  }
+  return ['1h', '5h', 'daily', 'weekly', 'monthly', 'credits'].indexOf(pool) !== -1;
+}
+
+function knownAccountsForTool(ctx, tool, opts) {
+  if (opts && Array.isArray(opts.knownAccounts)) return opts.knownAccounts;
+  if (!ctx || !ctx.configDir) return [];
+  if (tool === 'claude') {
+    return _profiles.list(ctx.configDir);
+  }
+  if (tool === 'antigravity') {
+    const list = _antigravity.listCaptures(ctx).map((c) => c.slug);
+    const active = _antigravity.activeSlug(ctx);
+    if (active && list.indexOf(active) === -1) list.push(active);
+    return list;
+  }
+  if (tool === 'api') {
+    let apiIds = [];
+    try {
+      apiIds = (_apicredits.readConfig(ctx).accounts || []).map((a) => a.id).filter(Boolean);
+    } catch {
+      apiIds = [];
+    }
+    const profs = _profiles.list(ctx.configDir);
+    profs.forEach(function (p) {
+      if (apiIds.indexOf(p) === -1) apiIds.push(p);
+    });
+    return apiIds;
+  }
+  return [];
+}
+
+function recordKey(tool, account, pool) {
+  return tool + '\0' + account + '\0' + pool;
+}
+
+// Pure read-only reader for <configDir>/quota-records.json.
+function readRecords(ctx) {
+  const out = Object.create(null);
+  if (!ctx || !ctx.configDir) return out;
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(recordsPath(ctx), 'utf8'));
+  } catch {
+    return out;
+  }
+  const list = parsed && Array.isArray(parsed.records) ? parsed.records : null;
+  if (!list) return out;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
+    const tool = normalizeTool(r.tool);
+    if (KNOWN_TOOLS.indexOf(tool) === -1) continue;
+    if (typeof r.account !== 'string' || !r.account || EMAIL_RE.test(r.account)) continue;
+    if (!isKnownPool(tool, r.pool)) continue;
+    if (RECORD_SOURCES.indexOf(r.source) === -1) continue;
+    if (typeof r.used !== 'number' || !Number.isFinite(r.used) || r.used < 0) continue;
+    const unit = r.unit === 'credits' || r.pool === 'credits' ? 'credits' : 'pct';
+    if (unit === 'pct' && r.used > 100) continue;
+    const left =
+      typeof r.left === 'number' && Number.isFinite(r.left) && r.left >= 0
+        ? unit === 'credits'
+          ? Math.round(r.left)
+          : r.left
+        : null;
+    const resetsAt = isoOrNull(r.resetsAt);
+    const recordedAt = isoOrNull(r.recordedAt);
+    out[recordKey(tool, r.account, r.pool)] = {
+      tool: tool,
+      account: r.account,
+      pool: r.pool,
+      used: unit === 'credits' ? Math.round(r.used) : r.used,
+      left: left,
+      unit: unit,
+      resetsAt: resetsAt,
+      source: r.source,
+      recordedAt: recordedAt,
+    };
+  }
+  return out;
+}
+
+function isActiveRecord(rec, nowMs) {
+  if (!rec) return false;
+  if (rec.resetsAt) {
+    const rMs = Date.parse(rec.resetsAt);
+    if (Number.isFinite(rMs) && rMs <= nowMs) return false;
+  }
+  return true;
+}
+
+function parseFiniteNum(val, label) {
+  if (val === undefined || val === null || val === '') {
+    throw new Error(label + ' must be a finite number');
+  }
+  const n = typeof val === 'number' ? val : Number(String(val).trim());
+  if (!Number.isFinite(n)) {
+    throw new Error(label + ' must be a finite number');
+  }
+  return n;
+}
+
+async function recordQuota(ctx, input, opts) {
+  opts = opts || {};
+  input = input || {};
+  const tool = normalizeTool(input.tool);
+  if (KNOWN_TOOLS.indexOf(tool) === -1) {
+    throw new Error('unknown tool: ' + String(input.tool) + ' (expected: ' + KNOWN_TOOLS.join(', ') + ')');
+  }
+
+  const rawAccount = String(input.account == null ? '' : input.account).trim();
+  if (!rawAccount || !_profiles.NAME_RE.test(rawAccount) || EMAIL_RE.test(rawAccount)) {
+    throw new Error("invalid account name: '" + rawAccount + "'");
+  }
+  if (tool === 'claude' || tool === 'antigravity' || tool === 'api') {
+    const known = knownAccountsForTool(ctx, tool, opts);
+    if (known.indexOf(rawAccount) === -1) {
+      throw new Error('unknown ' + tool + " account: '" + rawAccount + "'");
+    }
+  }
+
+  const pool = String(input.pool == null ? '' : input.pool)
+    .trim()
+    .toLowerCase();
+  if (!isKnownPool(tool, pool)) {
+    throw new Error("invalid pool '" + pool + "' for tool '" + tool + "'");
+  }
+
+  const source = String(input.source == null ? '' : input.source)
+    .trim()
+    .toLowerCase();
+  if (RECORD_SOURCES.indexOf(source) === -1) {
+    throw new Error("invalid source '" + source + "' (expected ui or manual)");
+  }
+
+  const unit = pool === 'credits' ? 'credits' : 'pct';
+  let used = parseFiniteNum(input.used, '--used');
+  if (used < 0) throw new Error('--used must be >= 0');
+  if (unit === 'pct' && used > 100) throw new Error('--used must be <= 100 for percentage pools');
+  if (unit === 'credits') used = Math.round(used);
+  else used = Number(used.toFixed(2));
+
+  let left = null;
+  if (input.left !== undefined && input.left !== null && input.left !== '') {
+    left = parseFiniteNum(input.left, '--left');
+    if (left < 0) throw new Error('--left must be >= 0');
+    if (unit === 'pct' && left > 100) throw new Error('--left must be <= 100 for percentage pools');
+    if (unit === 'credits') left = Math.round(left);
+    else left = Number(left.toFixed(2));
+  } else if (unit === 'pct') {
+    left = Number(Math.max(0, 100 - used).toFixed(2));
+  }
+
+  let resetsAt = null;
+  if (input.resetsAt !== undefined && input.resetsAt !== null && input.resetsAt !== '') {
+    resetsAt = isoOrNull(input.resetsAt);
+    if (!resetsAt) throw new Error("invalid --resets ISO timestamp: '" + input.resetsAt + "'");
+  }
+
+  const nowMs = resolveNowMs(ctx, opts);
+  const nowIso = new Date(nowMs).toISOString();
+
+  const existing = readRecords(ctx);
+  const entry = {
+    tool: tool,
+    account: rawAccount,
+    pool: pool,
+    used: used,
+    left: left,
+    unit: unit,
+    resetsAt: resetsAt,
+    source: source,
+    recordedAt: nowIso,
+  };
+  existing[recordKey(tool, rawAccount, pool)] = entry;
+
+  const recordsList = Object.keys(existing)
+    .sort()
+    .map((k) => existing[k]);
+  _fsutil.atomicWrite(recordsPath(ctx), JSON.stringify({ version: 1, records: recordsList }, null, 2) + '\n', 0o600);
+
+  if (source === 'ui') {
+    try {
+      await _exceptions.record(
+        ctx,
+        {
+          type: 'ui-only-quota',
+          target: rawAccount,
+          detail: tool + ' ' + pool + ' recorded from ui',
+        },
+        { nowMs: nowMs, notify: opts.notify },
+      );
+    } catch {
+      /* exception logging never breaks quota record */
+    }
+  }
+
+  return Object.assign({}, entry);
+}
+
+function makeRow(fields) {
+  const unit = fields.unit === 'credits' ? 'credits' : 'pct';
+  const source = VALID_SOURCES.indexOf(fields.source) !== -1 ? fields.source : 'last-known';
+  let used = typeof fields.used === 'number' && Number.isFinite(fields.used) ? fields.used : null;
+  let left = typeof fields.left === 'number' && Number.isFinite(fields.left) ? fields.left : null;
+  if (unit === 'credits') {
+    if (used !== null) used = Math.round(used);
+    if (left !== null) left = Math.round(left);
+  }
+  const row = {
+    tool: String(fields.tool),
+    account: String(fields.account),
+    pool: String(fields.pool),
+    used: used,
+    left: left,
+    unit: unit,
+    resetsAt: isoOrNull(fields.resetsAt),
+    source: source,
+    ageSeconds:
+      typeof fields.ageSeconds === 'number' && Number.isFinite(fields.ageSeconds)
+        ? Math.max(0, Math.round(fields.ageSeconds))
+        : null,
+  };
+  if (used === null && fields.reason) {
+    row.reason = String(fields.reason);
+  }
+  return row;
+}
+
+function readUsageCacheSafe(ctx) {
+  if (!ctx || !ctx.configDir) return Object.create(null);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(ctx.configDir, '.usage-cache.json'), 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return Object.create(null);
+    const out = Object.create(null);
+    Object.keys(parsed).forEach(function (k) {
+      if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') out[k] = parsed[k];
+    });
+    return out;
+  } catch {
+    return Object.create(null);
+  }
+}
+
+function cacheTtlOf(ctx, deps) {
+  if (deps && typeof deps.cacheTtlMs === 'number' && Number.isFinite(deps.cacheTtlMs)) return deps.cacheTtlMs;
+  try {
+    const s = _config.get(ctx, 'usage.cacheTtlSeconds');
+    if (typeof s === 'number' && Number.isFinite(s) && s >= 0) return s * 1000;
+  } catch {
+    /* ignore */
+  }
+  return DEFAULT_CACHE_TTL_MS;
+}
+
+function seedForAccount(ctx, name) {
+  try {
+    const raw = String(_config.get(ctx, 'autoswitch.resetSeed') || '').trim();
+    if (!raw) return null;
+    if (raw.indexOf('=') === -1) return isoOrNull(raw);
+    const parts = raw.split(',');
+    for (let i = 0; i < parts.length; i++) {
+      const eq = parts[i].indexOf('=');
+      if (eq !== -1 && parts[i].slice(0, eq).trim() === name) return isoOrNull(parts[i].slice(eq + 1).trim());
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function cachedResetFor(ctx, name, resetMap, nowMs) {
+  const c = resetMap && resetMap[name];
+  if (c && c.resetsAt) {
+    const ms = Date.parse(c.resetsAt);
+    if (Number.isFinite(ms)) {
+      const rolled = _resetread.rollForward(ms, nowMs);
+      const estimated = rolled !== ms;
+      let src = 'last-known';
+      if (estimated) src = 'estimated';
+      else if (c.source === 'web' || c.source === 'chrome') src = 'web';
+      else if (c.source === 'live') src = 'live';
+      return {
+        resetsAt: new Date(rolled).toISOString(),
+        source: src,
+        readAt: c.readAt || null,
+      };
+    }
+  }
+  const seed = seedForAccount(ctx, name);
+  if (seed) {
+    const rolled = _resetread.rollForward(Date.parse(seed), nowMs);
+    return {
+      resetsAt: new Date(rolled).toISOString(),
+      source: 'seed',
+      readAt: null,
+    };
+  }
+  return null;
+}
+
+function pickNewerRecord(rec, cachedAtMs, nowMs) {
+  if (!isActiveRecord(rec, nowMs)) return null;
+  if (cachedAtMs === null || cachedAtMs === undefined) return rec;
+  const recMs = rec.recordedAt ? Date.parse(rec.recordedAt) : null;
+  if (recMs !== null && Number.isFinite(recMs) && recMs >= cachedAtMs) return rec;
+  return null;
+}
+
+function rowFromRecord(rec, nowMs, ctx) {
+  return makeRow({
+    tool: rec.tool,
+    account: sanitizeAccount(rec.account, ctx),
+    pool: rec.pool,
+    used: rec.used,
+    left: rec.left,
+    unit: rec.unit,
+    resetsAt: rec.resetsAt,
+    source: rec.source,
+    ageSeconds: ageSecondsOf(rec.recordedAt, nowMs),
+  });
+}
+
+async function buildRows(ctx, deps) {
+  deps = deps || {};
+  const nowMs = resolveNowMs(ctx, deps);
+  const ttlMs = cacheTtlOf(ctx, deps);
+  const rows = [];
+
+  const recordsMap = deps.records !== undefined ? deps.records : readRecords(ctx);
+  const consumedRecords = Object.create(null);
+  const consumeRecord = function (tool, account, pool) {
+    const k = recordKey(tool, account, pool);
+    consumedRecords[k] = true;
+    return recordsMap[k] || null;
+  };
+
+  // ---- 1. Claude accounts ----
+  const claudeAccounts = Array.isArray(deps.claudeAccounts)
+    ? deps.claudeAccounts
+    : ctx && ctx.configDir
+      ? _profiles.list(ctx.configDir)
+      : [];
+
+  let resetMap = Object.create(null);
+  try {
+    resetMap =
+      typeof deps.readResetCache === 'function'
+        ? (await deps.readResetCache(ctx)) || Object.create(null)
+        : ctx && ctx.configDir
+          ? _resetread.readCache(ctx)
+          : Object.create(null);
+  } catch {
+    resetMap = Object.create(null);
+  }
+
+  let claudeCache = null;
+  let claudeErr = null;
+  if (claudeAccounts.length > 0 || typeof deps.readClaudeUsage === 'function') {
+    if (typeof deps.readClaudeUsage === 'function') {
+      try {
+        claudeCache = (await deps.readClaudeUsage(ctx, claudeAccounts)) || {};
+      } catch (e) {
+        claudeErr = sanitizeReason((e && e.message) || e, ctx);
+      }
+    } else {
+      claudeCache = readUsageCacheSafe(ctx);
+    }
+  }
+
+  if (claudeErr) {
+    const acctName = claudeAccounts.length ? sanitizeAccount(claudeAccounts[0], ctx) : 'default';
+    rows.push(
+      makeRow({
+        tool: 'claude',
+        account: acctName,
+        pool: '5h',
+        used: null,
+        left: null,
+        unit: 'pct',
+        resetsAt: null,
+        source: 'last-known',
+        ageSeconds: null,
+        reason: claudeErr,
+      }),
+    );
+  } else {
+    claudeAccounts.forEach(function (rawName) {
+      const account = sanitizeAccount(rawName, ctx);
+      const entry = claudeCache && claudeCache[rawName];
+      const resetFallback = cachedResetFor(ctx, rawName, resetMap, nowMs);
+      const hasLiveUsage = !!(entry && entry.status === 'ok' && entry.usage);
+      const usageObj = entry ? entry.usage || entry.lastGood || null : null;
+      const atMs = entry
+        ? hasLiveUsage && typeof entry.at === 'number'
+          ? entry.at
+          : typeof entry.lastGoodAt === 'number'
+            ? entry.lastGoodAt
+            : typeof entry.at === 'number'
+              ? entry.at
+              : null
+        : null;
+      const isFresh = !!(hasLiveUsage && atMs !== null && nowMs - atMs <= ttlMs && nowMs >= atMs);
+      const defaultSrc = isFresh ? 'live' : 'last-known';
+      const wins = usageObj ? _usage.windowsOf(usageObj) : [];
+
+      if (wins.length) {
+        wins.forEach(function (w) {
+          const rec = pickNewerRecord(consumeRecord('claude', rawName, w.name), atMs, nowMs);
+          if (rec) {
+            rows.push(rowFromRecord(rec, nowMs, ctx));
+            return;
+          }
+          const used = Number(w.pct.toFixed(2));
+          const left = Number(Math.max(0, 100 - used).toFixed(2));
+          let resetsAt = isoOrNull(w.resetsAt);
+          let src = defaultSrc;
+          if (!resetsAt && w.name === 'weekly' && resetFallback) {
+            resetsAt = resetFallback.resetsAt;
+            if (!isFresh) src = resetFallback.source;
+          }
+          rows.push(
+            makeRow({
+              tool: 'claude',
+              account: account,
+              pool: w.name,
+              used: used,
+              left: left,
+              unit: 'pct',
+              resetsAt: resetsAt,
+              source: src,
+              ageSeconds: ageSecondsOf(atMs, nowMs),
+            }),
+          );
+        });
+        // Also surface any active recorded pools for this account not present in wins (e.g. weekly recorded when only 5h cached)
+        Object.keys(recordsMap).forEach(function (k) {
+          if (consumedRecords[k]) return;
+          const rec = recordsMap[k];
+          if (rec.tool === 'claude' && rec.account === rawName && isActiveRecord(rec, nowMs)) {
+            consumedRecords[k] = true;
+            rows.push(rowFromRecord(rec, nowMs, ctx));
+          }
+        });
+      } else {
+        let hadRecord = false;
+        Object.keys(recordsMap).forEach(function (k) {
+          const rec = recordsMap[k];
+          if (rec.tool === 'claude' && rec.account === rawName && isActiveRecord(rec, nowMs)) {
+            consumedRecords[k] = true;
+            hadRecord = true;
+            rows.push(rowFromRecord(rec, nowMs, ctx));
+          }
+        });
+        if (!hadRecord) {
+          const reason =
+            (entry && entry.reason && (entry.reason.message || entry.reason.type)) ||
+            (entry && entry.note) ||
+            (entry && entry.status) ||
+            'no cached reading';
+          rows.push(
+            makeRow({
+              tool: 'claude',
+              account: account,
+              pool: '5h',
+              used: null,
+              left: null,
+              unit: 'pct',
+              resetsAt: resetFallback ? resetFallback.resetsAt : null,
+              source: resetFallback ? resetFallback.source : 'last-known',
+              ageSeconds: ageSecondsOf(atMs, nowMs),
+              reason: sanitizeReason(reason, ctx),
+            }),
+          );
+        }
+      }
+    });
+  }
+
+  // ---- 2. Antigravity (`antigravity`) ----
+  let agyEntries = null;
+  let agyErr = null;
+  if (typeof deps.readAgy === 'function') {
+    try {
+      const res = await deps.readAgy(ctx);
+      if (Array.isArray(res)) agyEntries = res;
+      else if (res && typeof res === 'object') agyEntries = [res];
+      else agyEntries = [];
+    } catch (e) {
+      agyErr = sanitizeReason((e && e.message) || e, ctx);
+    }
+  } else if (ctx && ctx.configDir) {
+    agyEntries = _antigravity.listCaptures(ctx).map(function (c) {
+      return {
+        account: c.slug,
+        usage: c.lastUsage || null,
+        readAt: c.lastUsage && c.lastUsage.readAt ? c.lastUsage.readAt : null,
+        credits: c.lastUsage && c.lastUsage.credits !== undefined ? c.lastUsage.credits : null,
+      };
+    });
+  } else {
+    agyEntries = [];
+  }
+
+  if (agyErr) {
+    rows.push(
+      makeRow({
+        tool: 'antigravity',
+        account: 'default',
+        pool: 'gemini',
+        used: null,
+        left: null,
+        unit: 'pct',
+        resetsAt: null,
+        source: 'last-known',
+        ageSeconds: null,
+        reason: agyErr,
+      }),
+    );
+  } else {
+    agyEntries.forEach(function (item) {
+      if (!item || typeof item !== 'object') return;
+      const rawAcct = item.account || item.slug || 'default';
+      const account = sanitizeAccount(rawAcct, ctx);
+      const usageObj = item.usage || (item.groups ? { groups: item.groups } : null);
+      const readAt = item.readAt || (usageObj && usageObj.readAt) || null;
+      const atMs = readAt ? Date.parse(String(readAt)) : null;
+      const src = item.source && VALID_SOURCES.indexOf(item.source) !== -1 ? item.source : 'last-known';
+      const age = ageSecondsOf(readAt, nowMs);
+
+      let emittedPool = false;
+      ['gemini', 'claude_gpt'].forEach(function (poolKey) {
+        const stats = usageObj ? _agyusage.poolStats(usageObj, poolKey) : { used: null, left: null, resetsAt: null };
+        const rec = pickNewerRecord(consumeRecord('antigravity', rawAcct, poolKey), atMs, nowMs);
+        if (rec) {
+          emittedPool = true;
+          rows.push(rowFromRecord(rec, nowMs, ctx));
+          return;
+        }
+        if (stats && stats.used !== null) {
+          emittedPool = true;
+          rows.push(
+            makeRow({
+              tool: 'antigravity',
+              account: account,
+              pool: poolKey,
+              used: stats.used,
+              left: stats.left,
+              unit: 'pct',
+              resetsAt: stats.resetsAt,
+              source: src,
+              ageSeconds: age,
+            }),
+          );
+        }
+      });
+
+      const credits =
+        item.credits !== undefined && item.credits !== null
+          ? item.credits
+          : usageObj && usageObj.credits !== undefined
+            ? usageObj.credits
+            : null;
+      const credRec = pickNewerRecord(consumeRecord('antigravity', rawAcct, 'credits'), atMs, nowMs);
+      if (credRec) {
+        emittedPool = true;
+        rows.push(rowFromRecord(credRec, nowMs, ctx));
+      } else if (typeof credits === 'number' && Number.isFinite(credits)) {
+        emittedPool = true;
+        rows.push(
+          makeRow({
+            tool: 'antigravity',
+            account: account,
+            pool: 'credits',
+            used: null,
+            left: Math.round(credits),
+            unit: 'credits',
+            resetsAt: null,
+            source: src,
+            ageSeconds: age,
+            reason: 'remaining balance only',
+          }),
+        );
+      }
+
+      if (!emittedPool) {
+        rows.push(
+          makeRow({
+            tool: 'antigravity',
+            account: account,
+            pool: 'gemini',
+            used: null,
+            left: null,
+            unit: 'pct',
+            resetsAt: null,
+            source: src,
+            ageSeconds: age,
+            reason: sanitizeReason(item.error || item.status || 'no cached reading', ctx),
+          }),
+        );
+      }
+    });
+  }
+
+  // ---- 3. API Credits (`api`) ----
+  let apiEntries = null;
+  let apiErr = null;
+  if (typeof deps.readApiCredits === 'function') {
+    try {
+      const res = await deps.readApiCredits(ctx);
+      apiEntries = Array.isArray(res) ? res : [];
+    } catch (e) {
+      apiErr = sanitizeReason((e && e.message) || e, ctx);
+    }
+  } else if (ctx && ctx.configDir) {
+    try {
+      const cfg = _apicredits.readConfig(ctx);
+      apiEntries = (cfg.accounts || []).map(function (acct) {
+        const bounds = _apicredits.cycleBounds(acct, nowMs);
+        const out = {
+          id: acct.id,
+          resetsISO: bounds.resetsISO,
+          status: 'unknown',
+          used: null,
+          remaining: null,
+          lastEntryISO: null,
+        };
+        _apicredits.manualStatus(acct, out);
+        return out;
+      });
+    } catch (e) {
+      apiErr = sanitizeReason((e && e.message) || e, ctx);
+    }
+  } else {
+    apiEntries = [];
+  }
+
+  if (apiErr) {
+    rows.push(
+      makeRow({
+        tool: 'api',
+        account: 'default',
+        pool: 'credits',
+        used: null,
+        left: null,
+        unit: 'credits',
+        resetsAt: null,
+        source: 'estimated',
+        ageSeconds: null,
+        reason: apiErr,
+      }),
+    );
+  } else {
+    apiEntries.forEach(function (a) {
+      if (!a || typeof a !== 'object') return;
+      const rawId = a.id || a.account || 'default';
+      const account = sanitizeAccount(rawId, ctx);
+      const readAt = a.lastEntryISO || a.readAt || null;
+      const atMs = readAt ? Date.parse(String(readAt)) : null;
+      const rec = pickNewerRecord(consumeRecord('api', rawId, 'credits'), atMs, nowMs);
+      if (rec) {
+        rows.push(rowFromRecord(rec, nowMs, ctx));
+        return;
+      }
+      const isManual = a.status === 'manual';
+      const src = isManual ? 'manual' : 'estimated';
+      const hasNums = typeof a.used === 'number' && Number.isFinite(a.used);
+      const used = hasNums ? Math.round(a.used) : null;
+      const left = typeof a.remaining === 'number' && Number.isFinite(a.remaining) ? Math.round(a.remaining) : null;
+      rows.push(
+        makeRow({
+          tool: 'api',
+          account: account,
+          pool: 'credits',
+          used: used,
+          left: left,
+          unit: 'credits',
+          resetsAt: a.resetsISO || a.resetsAt || null,
+          source: src,
+          ageSeconds: ageSecondsOf(readAt, nowMs),
+          reason: used === null ? sanitizeReason(a.error || a.status || 'no cached reading', ctx) : undefined,
+        }),
+      );
+    });
+  }
+
+  // ---- 4. Other local providers (`provusage`) ----
+  let provList = null;
+  let provErr = null;
+  if (typeof deps.readProviders === 'function') {
+    try {
+      const res = await deps.readProviders(ctx);
+      provList = Array.isArray(res) ? res : [];
+    } catch (e) {
+      provErr = sanitizeReason((e && e.message) || e, ctx);
+    }
+  } else if (ctx && ctx.home) {
+    // Only read pure local-file providers in default read-only mode (no subprocesses, no network).
+    provList = [];
+    const localIds = ['codex', 'opencode'];
+    for (let i = 0; i < localIds.length; i++) {
+      try {
+        const res = await _provusage.readOne(ctx, localIds[i], {
+          fetch: null,
+          now: function () {
+            return nowMs;
+          },
+        });
+        if (res && res.present) provList.push(res);
+      } catch {
+        /* ignore */
+      }
+    }
+  } else {
+    provList = [];
+  }
+
+  if (provErr) {
+    rows.push(
+      makeRow({
+        tool: 'providers',
+        account: 'default',
+        pool: 'default',
+        used: null,
+        left: null,
+        unit: 'pct',
+        resetsAt: null,
+        source: 'last-known',
+        ageSeconds: null,
+        reason: provErr,
+      }),
+    );
+  } else {
+    provList.forEach(function (p) {
+      if (!p || typeof p !== 'object') return;
+      const toolId = normalizeTool(p.id);
+      if (!toolId || toolId === 'claude' || toolId === 'antigravity') return;
+      const account = sanitizeAccount(p.account || 'default', ctx);
+      const wins = Array.isArray(p.windows) ? p.windows : [];
+      if (wins.length) {
+        wins.forEach(function (w) {
+          if (!w || typeof w !== 'object') return;
+          const pool = String(w.name || 'window');
+          const rec = pickNewerRecord(consumeRecord(toolId, p.account || 'default', pool), null, nowMs);
+          if (rec) {
+            rows.push(rowFromRecord(rec, nowMs, ctx));
+            return;
+          }
+          const isCred = pool === 'credits';
+          const used =
+            typeof w.usedPct === 'number' && Number.isFinite(w.usedPct)
+              ? isCred
+                ? Math.round(w.usedPct)
+                : Number(w.usedPct.toFixed(2))
+              : null;
+          const left = used !== null && !isCred ? Number(Math.max(0, 100 - used).toFixed(2)) : null;
+          rows.push(
+            makeRow({
+              tool: toolId,
+              account: account,
+              pool: pool,
+              used: used,
+              left: left,
+              unit: isCred ? 'credits' : 'pct',
+              resetsAt: w.resetsAt || null,
+              source: 'last-known',
+              ageSeconds: null,
+              reason: used === null ? sanitizeReason(p.status || 'unavailable', ctx) : undefined,
+            }),
+          );
+        });
+      } else {
+        rows.push(
+          makeRow({
+            tool: toolId,
+            account: account,
+            pool: 'default',
+            used: null,
+            left: null,
+            unit: 'pct',
+            resetsAt: null,
+            source: 'last-known',
+            ageSeconds: null,
+            reason: sanitizeReason(p.error || p.status || 'unavailable', ctx),
+          }),
+        );
+      }
+    });
+  }
+
+  // ---- 5. Any remaining active manual/UI recorded readings ----
+  Object.keys(recordsMap)
+    .sort()
+    .forEach(function (k) {
+      if (consumedRecords[k]) return;
+      const rec = recordsMap[k];
+      if (!isActiveRecord(rec, nowMs)) return;
+      rows.push(rowFromRecord(rec, nowMs, ctx));
+    });
+
+  return rows;
+}
+
+function fmtNum(v) {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '?';
+  const r = Math.round(v * 100) / 100;
+  return String(r);
+}
+
+function fmtResetUtc(iso) {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  const day = d.getUTCDate();
+  const mon = MONTHS[d.getUTCMonth()];
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return day + ' ' + mon + ' ' + hh + ':' + mm;
+}
+
+function fmtAge(ageSeconds) {
+  if (typeof ageSeconds !== 'number' || !Number.isFinite(ageSeconds)) return null;
+  if (ageSeconds < 60) return ageSeconds + 's';
+  const mins = Math.round(ageSeconds / 60);
+  if (mins < 60) return mins + 'm';
+  const hours = Math.round(mins / 60);
+  if (hours < 48) return hours + 'h';
+  return Math.round(hours / 24) + 'd';
+}
+
+function renderText(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return 'No quota readings available.';
+  return list
+    .map(function (r) {
+      const head = r.tool + '  ' + r.account + '  ' + r.pool + '  ';
+      let usagePart;
+      if (r.unit === 'credits') {
+        const uStr = r.used !== null ? String(Math.round(r.used)) : '?';
+        const lStr = r.left !== null ? String(Math.round(r.left)) : '?';
+        usagePart = uStr + ' credits used, ' + lStr + ' credits left';
+      } else if (r.used !== null) {
+        const uStr = fmtNum(r.used) + '%';
+        const lStr = r.left !== null ? fmtNum(r.left) + '%' : '?%';
+        usagePart = uStr + ' used, ' + lStr + ' left';
+      } else {
+        usagePart = '? used, ? left';
+      }
+
+      const resetStr = fmtResetUtc(r.resetsAt);
+      const resetPart = resetStr ? ', resets ' + resetStr : '';
+      const ageStr = fmtAge(r.ageSeconds);
+      const metaParts = [r.source];
+      if (ageStr) metaParts.push(ageStr);
+      if (r.used === null && r.reason) metaParts.push(r.reason);
+      return head + usagePart + resetPart + ' (' + metaParts.join(', ') + ')';
+    })
+    .join('\n');
+}
+
+function parseRecordArgs(args) {
+  const pos = [];
+  const opts = {};
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--used' && i + 1 < args.length) {
+      opts.used = args[++i];
+    } else if (a.indexOf('--used=') === 0) {
+      opts.used = a.slice('--used='.length);
+    } else if (a === '--left' && i + 1 < args.length) {
+      opts.left = args[++i];
+    } else if (a.indexOf('--left=') === 0) {
+      opts.left = a.slice('--left='.length);
+    } else if (a === '--resets' && i + 1 < args.length) {
+      opts.resetsAt = args[++i];
+    } else if (a.indexOf('--resets=') === 0) {
+      opts.resetsAt = a.slice('--resets='.length);
+    } else if (a === '--source' && i + 1 < args.length) {
+      opts.source = args[++i];
+    } else if (a.indexOf('--source=') === 0) {
+      opts.source = a.slice('--source='.length);
+    } else if (a && a[0] === '-') {
+      throw new Error('unknown option: ' + a);
+    } else {
+      pos.push(a);
+    }
+  }
+  if (pos.length < 3 || opts.used === undefined || opts.source === undefined) {
+    throw new Error(
+      'usage: keyflip quota record <tool> <account> <pool> --used N [--left N] [--resets ISO] --source ui|manual',
+    );
+  }
+  return {
+    tool: pos[0],
+    account: pos[1],
+    pool: pos[2],
+    used: opts.used,
+    left: opts.left,
+    resetsAt: opts.resetsAt,
+    source: opts.source,
+  };
+}
+
+async function runCli(ctx, rest, io) {
+  rest = Array.isArray(rest) ? rest : [];
+  if (rest[0] === 'record') {
+    let parsed;
+    try {
+      parsed = parseRecordArgs(rest.slice(1));
+    } catch (e) {
+      if (io && typeof io.fail === 'function') return io.fail(e.message);
+      throw e;
+    }
+    try {
+      const recorded = await recordQuota(ctx, parsed);
+      if (io && io.JSON_MODE) {
+        io.jsonOut({ recorded: recorded });
+        return;
+      }
+      const line =
+        'Recorded ' +
+        recorded.tool +
+        ' ' +
+        recorded.account +
+        ' ' +
+        recorded.pool +
+        ': ' +
+        renderText([recorded]).split('  ').slice(3).join('  ');
+      if (io && typeof io.print === 'function') io.print(line);
+      else process.stdout.write(line + '\n');
+      return;
+    } catch (e) {
+      if (io && typeof io.fail === 'function') return io.fail(e.message);
+      throw e;
+    }
+  }
+
+  const rows = await buildRows(ctx);
+  if (io && io.JSON_MODE) {
+    io.jsonOut({ rows: rows });
+    return;
+  }
+  const text = renderText(rows);
+  if (io && typeof io.print === 'function') io.print(text);
+  else process.stdout.write(text + '\n');
+}
+
+export {
+  RECORDS_FILE,
+  KNOWN_TOOLS,
+  VALID_SOURCES,
+  RECORD_SOURCES,
+  recordsPath,
+  readRecords,
+  recordQuota,
+  buildRows,
+  renderText,
+  runCli,
+};

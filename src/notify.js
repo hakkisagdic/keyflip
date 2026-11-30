@@ -22,7 +22,7 @@ try {
 }
 
 // The events keyflip knows how to emit; a user may enable arbitrary extra names.
-const KNOWN_EVENTS = ['quota', 'switch', 'fleet-reply', 'token-refresh'];
+const KNOWN_EVENTS = ['quota', 'switch', 'fleet-reply', 'token-refresh', 'exception'];
 // A sane event token: alnum start, then [a-z0-9._-], bounded. Keeps the list tidy
 // and render-safe (an event name can reach an osascript string / a JSON body).
 const EVENT_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;

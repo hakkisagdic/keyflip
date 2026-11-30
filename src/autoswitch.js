@@ -24,6 +24,7 @@ import * as _resetread from './resetread.js';
 import * as _log from './log.js';
 import * as _exec from './exec.js';
 import * as _spawnguard from './spawnguard.js';
+import * as _exceptions from './exceptions.js';
 
 const STATE_FILE = '.autoswitch-state.json';
 const DEFAULT_THRESHOLD = 95;
@@ -1023,6 +1024,57 @@ async function tick(ctx, opts) {
   if (!r.surfaces) {
     const st = await runSurfaceTick(ctx, opts || {});
     if (st) r.surfaces = st;
+  }
+  try {
+    const exMod = (opts && opts.exceptions) || _exceptions;
+    const exOpts = { nowMs: opts && opts.nowMs };
+    if (
+      r &&
+      r.active &&
+      (r.basis === 'rejected' ||
+        r.basis === 'active-token-expired' ||
+        (r.state === 'unknown' && r.usageStatus === 'expired'))
+    ) {
+      await exMod.record(
+        ctx,
+        { type: 'needs-relogin', target: r.active.name, detail: 'autoswitch: ' + (r.basis || r.usageStatus) },
+        exOpts,
+      );
+    } else if (
+      r &&
+      r.active &&
+      typeof r.headroom === 'number' &&
+      r.basis !== 'rejected' &&
+      r.basis !== 'active-token-expired'
+    ) {
+      exMod.close(ctx, 'needs-relogin', r.active.name, exOpts);
+    }
+    if (r && (r.state === 'switched' || r.state === 'switched-back') && r.switchedTo && r.switchedTo.name) {
+      exMod.close(ctx, 'needs-relogin', r.switchedTo.name, exOpts);
+    }
+    if (
+      r &&
+      ((r.state === 'no-candidate' && !(Array.isArray(r.unknownCandidates) && r.unknownCandidates.length > 0)) ||
+        r.state === 'failover-engaged')
+    ) {
+      await exMod.record(
+        ctx,
+        {
+          type: 'all-exhausted',
+          target: 'claude',
+          detail: 'autoswitch: no candidate with headroom (' + (r.basis || r.state) + ')',
+        },
+        exOpts,
+      );
+    } else if (
+      r &&
+      (r.state === 'below' || r.state === 'switched' || r.state === 'switched-back' || r.state === 'failback')
+    ) {
+      exMod.close(ctx, 'all-exhausted', 'claude', exOpts);
+    }
+    await exMod.sweepDesktopPending(ctx, exOpts);
+  } catch {
+    /* failure to record exceptions must never alter autoswitch */
   }
   return r;
 }

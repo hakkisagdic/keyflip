@@ -156,7 +156,8 @@ keyflip <ad> --no-verify      # ...geçişin sonunda yaptığı geri-okumayı at
 keyflip <ad> --rollback-on-fail  # ...geri-okuma geçişin tutmadığını söylerse önceki hesabı geri koyar
                               # (bilerek açılır: kimlik bilgilerini yeniden yazar)
 keyflip next                  # sıradaki kayıtlı hesaba dön
-keyflip next --strategy best  # ...veya kalan kotaya göre seç (ayrıca: next-available)
+keyflip next --strategy best  # ...veya kalan kotaya göre seç (ayrıca: next-available, soonest-reset)
+keyflip antigravity [status|list|capture|switch]   # Antigravity CLI hesaplarını yakala/değiştir (Keychain gemini/antigravity) ve havuzları gör
 keyflip provider catalog      # hazır presetler (Z.AI, Kimi, DeepSeek, MiniMax, OpenRouter, Ollama…)
 keyflip provider add <id> --key-file -                    # ...bir preset için yalnızca anahtar gerekir
 keyflip provider add <ad> --base-url <url> --key-file -   # ...veya herhangi bir 3. taraf endpoint kaydet
@@ -167,6 +168,10 @@ keyflip doctor                # sağlık kontrolü: git-e-sır, orphan oturumlar
 keyflip backup now|list|restore <n>   # keyflip metadata anlık görüntüsü (sırsız)
 keyflip usage --history       # hesap-başına kullanım eğilimi + failover olayları
 keyflip usage --providers     # bu makinedeki DİĞER AI araçlarında kullanım/limit (Codex/Gemini/Cursor/Copilot/OpenRouter + Claude) — CodexBar tarzı monitör
+keyflip quota [--json]        # Claude, Antigravity havuzları, API kredileri (tam sayı) ve yerel sağlayıcılar için birleşik kota tablosu (önce kullanılan gösterilir)
+keyflip quota record <araç> <hesap> <havuz> --used N [--left N] [--resets ISO] --source ui|manual   # arayüzden veya elle okunan kota değerini kaydet
+keyflip exceptions [--open] [--json]   # ajanlar için istisna günlüğü (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
+keyflip agent [status|rehearse|abort|ab]   # günlüklenmiş Masaüstü ajan geçiş akışını incele/prova et/iptal et ve gölge karar A/B tekrarı çalıştır
 keyflip api status            # Max/Team planının bağlı Console org'una verdiği aylık Claude API kredisi
                               #   (Admin anahtarı kullanımı okur; gösterilen bakiye bir tahmindir)
 keyflip status                # her yüzey hangi hesapta (CLI + masaüstü uygulaması)
@@ -1452,7 +1457,12 @@ servisi kaydeder (macOS'ta launchd `StartInterval`, Linux'ta cron `*/N`) ve
 aralıkla tek bir `keyflip autoswitch --once` kontrolü çalıştırır. `keyflip
 autoswitch status` aktif mi gösterir; `keyflip autoswitch uninstall` durdurur.
 Varsayılanlar (threshold/strategy/group/interval), flag verilmezse `keyflip
-config`'ten gelir. MCP: `keyflip_autoswitch_service` (`action=status|install|remove`).
+config`'ten gelir. `--strategy soonest-reset` (`autoswitch.soonestMarginHours` ile)
+haftalık penceresi daha erken sıfırlanan hesaba erken geçiş yapar; `keyflip antigravity switch`
+Antigravity CLI oturumunu değiştirir; `keyflip agent status|rehearse|abort|ab` ise isteğe bağlı
+günlüklenmiş Masaüstü geçiş akışını ve gölge karar tekrarını yönetir.
+MCP: `keyflip_autoswitch_service` (`action=status|install|remove`), ayrıca salt-okunur
+`keyflip_quota` ve `keyflip_exceptions` (`open=true`).
 
 ### Tek MCP sunucu kaydı, her ajan
 

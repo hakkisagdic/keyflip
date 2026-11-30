@@ -55,6 +55,7 @@ const RESERVED_FILES = [
   'expired-captures',
   'refresh-state',
   'profanity',
+  'quota-records',
 ];
 
 const TOMBSTONES_FILE = '.tombstones.json';
