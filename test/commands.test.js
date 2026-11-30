@@ -107,6 +107,8 @@ test('safe is true for read-only commands and false for mutating ones', function
   assert.strictEqual(get('status').safe, true);
   assert.strictEqual(get('list').safe, true);
   assert.strictEqual(get('usage').safe, true);
+  assert.strictEqual(get('quota').safe, true);
+  assert.strictEqual(get('exceptions').safe, true);
   assert.strictEqual(get('doctor').safe, true);
   assert.strictEqual(get('surfaces').safe, true);
   assert.strictEqual(get('ui').safe, true);

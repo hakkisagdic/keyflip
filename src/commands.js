@@ -478,6 +478,14 @@ const CATALOG = [
     desc: 'Per-account usage; --history adds trend + autoswitch/failover events.',
   },
   {
+    name: 'quota',
+    group: 'cost',
+    safe: true,
+    usage:
+      'keyflip quota [--json] | record <tool> <account> <pool> --used N [--left N] [--resets ISO] --source ui|manual',
+    desc: 'Unified quota table across Claude, Antigravity pools, API credits, and providers (used first).',
+  },
+  {
     name: 'cost',
     group: 'cost',
     safe: true,
@@ -640,6 +648,13 @@ const CATALOG = [
     safe: false,
     usage: 'keyflip install-skill [--check]',
     desc: 'Install the keyflip skill into every agent on this machine.',
+  },
+  {
+    name: 'exceptions',
+    group: 'agents',
+    safe: true,
+    usage: 'keyflip exceptions [--open] [--json]',
+    desc: 'List recorded agent exceptions (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …).',
   },
 
   // ---- maintenance ----

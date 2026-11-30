@@ -115,6 +115,8 @@ import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
+import * as _quotatable from './quotatable.js';
+import * as _exceptions from './exceptions.js';
 
 // Mutating tools all gate on confirm:true — the agent must ask the user first.
 function needConfirm(args) {
@@ -6926,6 +6928,34 @@ const TOOLS = [
         rules_total: cls ? cls.rules.length : 0,
         fix: 'keyflip secrets list shows the findings and the rule that covers each one',
       };
+    },
+  },
+  {
+    name: 'keyflip_quota',
+    title: 'Unified quota table',
+    description:
+      'Read-only unified quota table across Claude, Antigravity pools, API credits (whole numbers), and local providers (used shown first, with source and age). Cache-only; never writes files or calls external networks.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: RO,
+    run: async function (ctx) {
+      return { rows: await _quotatable.buildRows(ctx) };
+    },
+  },
+  {
+    name: 'keyflip_exceptions',
+    title: 'Agent exception log',
+    description:
+      'Read-only list of recorded agent exceptions (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, lane-move, cli-writeback). Pass open=true to return only open exceptions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        open: { type: 'boolean', description: 'Return only currently open exceptions.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      return { exceptions: _exceptions.list(ctx, { open: !!(args && args.open === true) }) };
     },
   },
 ];

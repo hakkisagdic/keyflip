@@ -168,6 +168,8 @@ import * as _vcs from './vcs.js';
 import * as _fsutil from './fsutil.js';
 import _readline from 'readline';
 import * as _provusage from './provusage.js';
+import * as _quotatable from './quotatable.js';
+import * as _exceptions from './exceptions.js';
 import * as _sessionedit from './sessionedit.js';
 import _child_process from 'child_process';
 import * as _migrations from './migrations.js';
@@ -289,6 +291,11 @@ function usage() {
   print(
     '  keyflip usage --providers      usage/limits across OTHER AI tools (Codex/Gemini/Cursor/Copilot/OpenRouter…) — the multi-provider monitor',
   );
+  print('  keyflip quota [--json]         unified quota table across tools & pools (used first)');
+  print(
+    '  keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   record a manual/UI quota reading',
+  );
+  print('  keyflip exceptions [--open] [--json]   list recorded agent exceptions');
   print(
     '  keyflip api <add|set|orgs|status|remove|test>   the monthly Claude Console API credit a Max/Team plan grants its linked org (Admin key reads usage; individual orgs track the balance by hand: `api set`)',
   );
@@ -18817,6 +18824,8 @@ async function main(argv, injectedCtx) {
     'kiro',
     'hook',
     'agent',
+    'quota',
+    'exceptions',
   ];
   const skipNotice = JSON_MODE || cmd === undefined || NO_NOTICE.indexOf(cmd) !== -1;
   if (!skipNotice) {
@@ -18963,6 +18972,23 @@ async function dispatch(ctx, cmd, rest) {
         return cmdTest(ctx, rest);
       case 'usage':
         return cmdUsage(ctx, rest);
+      case 'quota':
+        return rest[0] === 'record'
+          ? withLock(
+              ctx,
+              function () {
+                return _quotatable.runCli(ctx, rest, {
+                  JSON_MODE: JSON_MODE,
+                  jsonOut: jsonOut,
+                  print: print,
+                  fail: fail,
+                });
+              },
+              'quota-records',
+            )
+          : _quotatable.runCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
+      case 'exceptions':
+        return _exceptions.runCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
       case 'backup':
         return withLock(ctx, function () {
           return cmdBackup(ctx, rest);

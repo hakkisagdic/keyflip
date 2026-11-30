@@ -1,0 +1,380 @@
+// Tests for src/quotatable.js (K1-K3, K6, K7).
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
+import * as quotatable from '../src/quotatable.js';
+import * as exceptions from '../src/exceptions.js';
+import * as profiles from '../src/profiles.js';
+import * as apicredits from '../src/apicredits.js';
+import { makeCtx, assertPrivateMode } from './helpers.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
+
+function cleanupAfter(t, ctx) {
+  t.after(function () {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  });
+}
+
+function runCli(ctx, args) {
+  return spawnSync(process.execPath, [BIN].concat(args), {
+    encoding: 'utf8',
+    env: Object.assign({}, process.env, {
+      HOME: ctx.home,
+      USERPROFILE: ctx.home,
+      XDG_CONFIG_HOME: path.join(ctx.home, '.config'),
+      KEYFLIP_CONFIG_DIR: ctx.configDir,
+      APPDATA: path.join(ctx.home, 'AppData', 'Roaming'),
+      KEYFLIP_VCS: 'off',
+      KEYFLIP_TEST_CLAUDE: 'stopped',
+    }),
+  });
+}
+
+function seedClaudeAccounts(ctx, names) {
+  names.forEach(function (name, i) {
+    profiles.write(ctx.configDir, {
+      name: name,
+      email: 'user-' + i + '@example.com',
+      userID: 'u-' + i,
+      oauthAccount: { emailAddress: 'user-' + i + '@example.com', accountUuid: 'uuid-' + i },
+      savedAt: '2026-12-01T00:00:00.000Z',
+    });
+  });
+}
+
+function seedAgyAccount(ctx, slug, groups, credits, readAt) {
+  const dir = path.join(ctx.configDir, 'surfaces', 'antigravity', slug);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, 'meta.json'),
+    JSON.stringify({
+      tool: 'antigravity',
+      slug: slug,
+      email: slug + '@example.com',
+      lastUsage: {
+        readAt: readAt,
+        credits: credits,
+        groups: groups,
+      },
+    }),
+    { mode: 0o600 },
+  );
+}
+
+test('K1: 3 Claude accounts + 2 agy pools print used before left on every row and forbid empty/full/boş/dolu', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+
+  const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+  seedClaudeAccounts(ctx, ['acct-a', 'acct-b', 'acct-c']);
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.usage-cache.json'),
+    JSON.stringify({
+      'acct-a': {
+        at: nowMs - 120000,
+        status: 'ok',
+        usage: {
+          windows: [
+            { name: '5h', pct: 3, resetsAt: '2026-12-04T13:00:00.000Z', limiting: true },
+            { name: 'weekly', pct: 25, resetsAt: '2026-12-09T10:00:00.000Z', limiting: true },
+          ],
+        },
+      },
+      'acct-b': {
+        at: nowMs - 300000,
+        status: 'ok',
+        usage: {
+          windows: [
+            { name: '5h', pct: 0, resetsAt: '2026-12-04T17:00:00.000Z', limiting: true },
+            { name: 'weekly', pct: 100, resetsAt: '2026-12-10T00:00:00.000Z', limiting: true },
+          ],
+        },
+      },
+      'acct-c': {
+        at: nowMs - 60000,
+        status: 'ok',
+        usage: {
+          windows: [{ name: '5h', pct: 50, resetsAt: '2026-12-04T16:00:00.000Z', limiting: true }],
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+
+  seedAgyAccount(
+    ctx,
+    'agy-main',
+    {
+      gemini: {
+        name: 'Gemini Models',
+        windows: {
+          '5h': { used: 12, left: 88, resetsAt: '2026-12-04T15:00:00.000Z', disabled: false },
+        },
+      },
+      claude_gpt: {
+        name: 'Claude and GPT models',
+        windows: {
+          weekly: { used: 60, left: 40, resetsAt: '2026-12-08T09:00:00.000Z', disabled: false },
+        },
+      },
+    },
+    null,
+    '2026-12-04T11:55:00.000Z',
+  );
+
+  const rows = await quotatable.buildRows(ctx, { nowMs: nowMs });
+  assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-a' && r.pool === '5h' && r.used === 3));
+  assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-b' && r.pool === 'weekly' && r.used === 100));
+  assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-c' && r.pool === '5h' && r.used === 50));
+  assert.ok(rows.some((r) => r.tool === 'antigravity' && r.pool === 'gemini' && r.used === 12 && r.left === 88));
+  assert.ok(rows.some((r) => r.tool === 'antigravity' && r.pool === 'claude_gpt' && r.used === 60 && r.left === 40));
+
+  const text = quotatable.renderText(rows);
+  const lines = text.split('\n').filter(Boolean);
+  assert.ok(lines.length >= 7);
+  lines.forEach(function (line) {
+    const usedIdx = line.indexOf('used');
+    const leftIdx = line.indexOf('left');
+    assert.ok(usedIdx !== -1 && leftIdx !== -1 && usedIdx < leftIdx, 'used must precede left: ' + line);
+  });
+  assert.strictEqual(/(empty|full|boş|dolu)/i.test(text), false, 'forbidden words must not appear: ' + text);
+
+  // Also check CLI execution on the same fixture
+  const cliRes = runCli(ctx, ['quota']);
+  assert.strictEqual(cliRes.status, 0, cliRes.stderr);
+  assert.strictEqual(/(empty|full|boş|dolu)/i.test(cliRes.stdout), false);
+  const cliLines = cliRes.stdout.trim().split('\n').filter(Boolean);
+  cliLines.forEach(function (line) {
+    const u = line.indexOf('used');
+    const l = line.indexOf('left');
+    assert.ok(u !== -1 && l !== -1 && u < l, 'CLI line used before left: ' + line);
+  });
+});
+
+test('K2: API credit rows print integers with no decimal point and label estimated vs manual', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+
+  const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+  const rows = await quotatable.buildRows(ctx, {
+    nowMs: nowMs,
+    claudeAccounts: [],
+    readApiCredits: async function () {
+      return [
+        {
+          id: 'acct-est',
+          status: 'ok',
+          used: 37.6,
+          remaining: 62.4,
+          resetsISO: '2027-01-01T00:00:00.000Z',
+          readAt: nowMs - 300000,
+        },
+        {
+          id: 'acct-man',
+          status: 'manual',
+          used: 19.2,
+          remaining: 80.8,
+          resetsISO: '2027-01-01T00:00:00.000Z',
+          lastEntryISO: '2026-12-04T11:50:00.000Z',
+        },
+      ];
+    },
+  });
+
+  const est = rows.find((r) => r.tool === 'api' && r.account === 'acct-est');
+  const man = rows.find((r) => r.tool === 'api' && r.account === 'acct-man');
+  assert.ok(est && man);
+  assert.strictEqual(est.unit, 'credits');
+  assert.strictEqual(est.source, 'estimated');
+  assert.strictEqual(Number.isInteger(est.used), true);
+  assert.strictEqual(Number.isInteger(est.left), true);
+  assert.strictEqual(est.used, 38);
+  assert.strictEqual(est.left, 62);
+
+  assert.strictEqual(man.unit, 'credits');
+  assert.strictEqual(man.source, 'manual');
+  assert.strictEqual(Number.isInteger(man.used), true);
+  assert.strictEqual(Number.isInteger(man.left), true);
+  assert.strictEqual(man.used, 19);
+  assert.strictEqual(man.left, 81);
+
+  const text = quotatable.renderText(rows);
+  assert.match(text, /\b38 credits used, 62 credits left\b/);
+  assert.match(text, /\b19 credits used, 81 credits left\b/);
+  assert.strictEqual(/\d+\.\d+ credits/.test(text), false, 'credits must have no decimal point');
+});
+
+test('K3: keyflip quota --json returns valid JSON with full schema and zero emails even when accounts carry emails', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+
+  // Fixture accounts carry email-like identities in metadata and even an email-shaped profile name.
+  profiles.write(ctx.configDir, {
+    name: 'acct-a',
+    email: 'alice@example.com',
+    userID: 'u1',
+    oauthAccount: { emailAddress: 'alice@example.com' },
+  });
+  apicredits.writeConfig(ctx, {
+    schemaVersion: 1,
+    accounts: [
+      {
+        id: 'acct-api',
+        email: 'billing@example.com',
+        plan: 'max5x',
+        grant: 100,
+        cycleDay: 1,
+        entries: [{ at: '2026-12-04T10:00:00.000Z', usd: 42.75 }],
+      },
+    ],
+  });
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.usage-cache.json'),
+    JSON.stringify({
+      'acct-a': {
+        at: Date.now() - 60000,
+        status: 'ok',
+        usage: { windows: [{ name: '5h', pct: 15, resetsAt: '2026-12-04T15:00:00.000Z', limiting: true }] },
+      },
+    }),
+    { mode: 0o600 },
+  );
+
+  const res = runCli(ctx, ['quota', '--json']);
+  assert.strictEqual(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.ok(Array.isArray(parsed.rows));
+  assert.ok(parsed.rows.length >= 2);
+
+  const requiredFields = ['tool', 'account', 'pool', 'used', 'left', 'unit', 'resetsAt', 'source', 'ageSeconds'];
+  const validSources = ['live', 'last-known', 'estimated', 'web', 'ui', 'manual', 'seed'];
+  parsed.rows.forEach(function (row) {
+    requiredFields.forEach(function (k) {
+      assert.ok(Object.prototype.hasOwnProperty.call(row, k), 'missing field ' + k);
+    });
+    assert.ok(['pct', 'credits'].indexOf(row.unit) !== -1);
+    assert.ok(validSources.indexOf(row.source) !== -1, 'invalid source ' + row.source);
+  });
+
+  const emailRe = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+  assert.strictEqual(emailRe.test(res.stdout), false, 'no email may appear in quota JSON: ' + res.stdout);
+});
+
+test('K6: quota record writes 0600, updates quota --json, records ui-only-quota on --source ui, ignores expired records, rejects invalid input', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+
+  seedClaudeAccounts(ctx, ['acct-a']);
+
+  // Valid manual record via CLI
+  const rec = runCli(ctx, ['quota', 'record', 'claude', 'acct-a', 'weekly', '--used', '40', '--source', 'manual']);
+  assert.strictEqual(rec.status, 0, rec.stderr);
+  assertPrivateMode(quotatable.recordsPath(ctx));
+  // Ensure quota-records.json is never mistaken for a profile
+  assert.deepStrictEqual(profiles.list(ctx.configDir), ['acct-a']);
+
+  const qRes = runCli(ctx, ['quota', '--json']);
+  assert.strictEqual(qRes.status, 0, qRes.stderr);
+  const qJson = JSON.parse(qRes.stdout);
+  const weeklyRow = qJson.rows.find((r) => r.tool === 'claude' && r.account === 'acct-a' && r.pool === 'weekly');
+  assert.ok(weeklyRow);
+  assert.strictEqual(weeklyRow.used, 40);
+  assert.strictEqual(weeklyRow.left, 60);
+  assert.strictEqual(weeklyRow.source, 'manual');
+
+  // --source ui also records ui-only-quota exception
+  const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+  await quotatable.recordQuota(
+    ctx,
+    {
+      tool: 'claude',
+      account: 'acct-a',
+      pool: '5h',
+      used: 55,
+      resetsAt: '2026-12-04T15:00:00.000Z',
+      source: 'ui',
+    },
+    { nowMs: nowMs, notify: false },
+  );
+  const openEx = exceptions.list(ctx, { open: true });
+  assert.strictEqual(
+    openEx.some((e) => e.type === 'ui-only-quota' && e.target === 'acct-a'),
+    true,
+  );
+
+  // Recorded value older than its reset time is ignored
+  const afterReset = await quotatable.buildRows(ctx, { nowMs: Date.parse('2026-12-04T16:00:00.000Z') });
+  const staleRow = afterReset.find((r) => r.tool === 'claude' && r.account === 'acct-a' && r.pool === '5h');
+  assert.ok(!staleRow || staleRow.source !== 'ui', 'expired ui record must be ignored');
+
+  // Invalid inputs exit non-zero and write nothing new
+  const beforeFile = fs.readFileSync(quotatable.recordsPath(ctx), 'utf8');
+  const badCases = [
+    ['quota', 'record', 'claude', 'acct-a', 'bad-pool', '--used', '10', '--source', 'manual'],
+    ['quota', 'record', 'claude', 'acct-a', 'weekly', '--used', 'abc', '--source', 'manual'],
+    ['quota', 'record', 'claude', 'unknown-acct', 'weekly', '--used', '10', '--source', 'manual'],
+    ['quota', 'record', 'claude', 'acct-a', 'weekly', '--used', '150', '--source', 'manual'],
+    ['quota', 'record', 'claude', 'acct-a', 'weekly', '--used', '10', '--source', 'bogus'],
+    ['quota', 'record', 'claude', 'acct-a', 'weekly', '--used', '10', '--resets', 'not-a-date', '--source', 'manual'],
+  ];
+  badCases.forEach(function (args) {
+    const r = runCli(ctx, args);
+    assert.notStrictEqual(r.status, 0, 'expected non-zero for: ' + args.join(' '));
+  });
+  assert.strictEqual(fs.readFileSync(quotatable.recordsPath(ctx), 'utf8'), beforeFile);
+});
+
+test('K7: failed/throwing readers yield rows with used:null and a sanitized reason; buildRows never throws', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+
+  const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+  seedClaudeAccounts(ctx, ['acct-a']);
+
+  const rows = await quotatable.buildRows(ctx, {
+    nowMs: nowMs,
+    readClaudeUsage: async function () {
+      throw new Error('timeout for alice@example.com in ' + ctx.home + '/cache');
+    },
+    readAgy: async function () {
+      throw new Error('agy timed out');
+    },
+    readApiCredits: async function () {
+      throw new Error('api reader failed');
+    },
+    readProviders: async function () {
+      throw new Error('prov reader failed');
+    },
+  });
+
+  const claudeFail = rows.find((r) => r.tool === 'claude');
+  const agyFail = rows.find((r) => r.tool === 'antigravity');
+  const apiFail = rows.find((r) => r.tool === 'api');
+  assert.ok(claudeFail && agyFail && apiFail);
+  assert.strictEqual(claudeFail.used, null);
+  assert.strictEqual(claudeFail.left, null);
+  assert.ok(typeof claudeFail.reason === 'string' && claudeFail.reason.length > 0);
+  assert.strictEqual(claudeFail.reason.indexOf('alice@example.com'), -1, 'email stripped from reason');
+  assert.strictEqual(claudeFail.reason.indexOf(ctx.home), -1, 'home path stripped from reason');
+  assert.strictEqual(agyFail.used, null);
+  assert.match(agyFail.reason, /agy timed out/);
+  assert.strictEqual(apiFail.used, null);
+  assert.strictEqual(apiFail.unit, 'credits');
+  assert.match(apiFail.reason, /api reader failed/);
+
+  const text = quotatable.renderText(rows);
+  assert.match(text, /\? used, \? left/);
+  assert.strictEqual(/(empty|full|boş|dolu)/i.test(text), false);
+
+  // Corrupt cache files on disk still exit 0 via CLI
+  fs.writeFileSync(path.join(ctx.configDir, '.usage-cache.json'), '{broken');
+  const res = runCli(ctx, ['quota', '--json']);
+  assert.strictEqual(res.status, 0, res.stderr);
+  assert.ok(Array.isArray(JSON.parse(res.stdout).rows));
+});
