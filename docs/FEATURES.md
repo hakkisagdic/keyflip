@@ -133,6 +133,8 @@ and commit `keyflip: setup` / `keyflip: onboard` to the config repo), and `refre
 | cli | `keyflip handoff` | Continue-prompt for another tool. | handoff (15) | `partly-tested` |
 | cli | `keyflip memory [...]` | Keepsakes; secret audit. | memory (4), leakscan (11) | `partly-tested` |
 
+`keyflip conv export --all --scrub --format json --out <dir>` exports a secret- and PII-scrubbed JSONL corpus (`conversations.jsonl`, `keyflip-conversation` v1) alongside a counts-only `manifest.json`, both written with mode `0600`. Each conversation runs through `secretscan.redactLines` and `pii.scrub` (default categories plus `pii-patterns.json`), followed by a residual scan that skips any conversation with remaining matches and exits `3` (usage errors exit `2`). Directory filtering supports `--include-cwd`, `--exclude-cwd`, `--cwd-list` (`!` lines exclude), `--require-cwd`, `--app`, `--since`, and `--dedupe-chunks <n>` using indexed `chunkHashes`.
+
 ## Sync, fleet and maintenance (CLI)
 
 | Surface | Feature | What | Tests | Status |
