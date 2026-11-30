@@ -148,6 +148,7 @@ import * as _leakscan from './leakscan.js';
 import * as _secretpolicy from './secretpolicy.js';
 import * as _chains from './chains.js';
 import * as _memory from './memory.js';
+import * as _memdir from './memdir.js';
 import * as _foreign from './foreign.js';
 import * as _transcript from './transcript.js';
 import * as _ctxsync from './ctxsync.js';
@@ -226,6 +227,10 @@ function fail(msg) {
   if (JSON_MODE) jsonOut({ error: { message: safe } });
   process.stderr.write(style.err('❌ ') + safe + '\n');
   process.exitCode = 1;
+}
+function failUsage(msg) {
+  fail(msg);
+  process.exitCode = 2;
 }
 
 // True/false when readable; null when the keychain is locked/unavailable.
@@ -377,7 +382,7 @@ function usage() {
     '  keyflip sessions compact <id> [--apply]   shrink a transcript (elide bulky tool output; dry-run by default)',
   );
   print(
-    "  keyflip memory [show <key>|audit [--apply|--drop-copies]]    browse keyflip's distilled keepsakes (audit = secret scan of them)",
+    "  keyflip memory [show <key>|audit [--apply|--drop-copies]|check-dir <dir> [--near 0.5]]    browse keyflip's distilled keepsakes or audit a memory directory",
   );
   print(
     '  keyflip recall "<query>" [--semantic] [--answer]   search your chats (BM25; --semantic = embeddings; --answer = `claude -p` synthesis)',
@@ -10083,6 +10088,56 @@ async function cmdConv(ctx, rest) {
 function cmdMemory(ctx, rest) {
   const memory = _memory;
   const sub = rest[0];
+  if (sub === 'check-dir') {
+    const args = rest.slice(1);
+    let dirArg = null;
+    let near;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--near') {
+        const raw = args[++i];
+        if (raw === undefined || !String(raw).trim()) {
+          return failUsage('--near requires a number between 0 and 1');
+        }
+        near = Number(raw);
+        if (!Number.isFinite(near) || near < 0 || near > 1) {
+          return failUsage('--near must be a number between 0 and 1');
+        }
+      } else if (a.startsWith('--near=')) {
+        const raw = a.slice('--near='.length);
+        if (!raw.trim()) {
+          return failUsage('--near must be a number between 0 and 1');
+        }
+        near = Number(raw);
+        if (!Number.isFinite(near) || near < 0 || near > 1) {
+          return failUsage('--near must be a number between 0 and 1');
+        }
+      } else if (a.startsWith('-')) {
+        return failUsage('unknown flag: ' + a);
+      } else if (dirArg === null) {
+        dirArg = a;
+      } else {
+        return failUsage('usage: keyflip memory check-dir <dir> [--near 0.5] [--json]');
+      }
+    }
+    if (!dirArg) return failUsage('usage: keyflip memory check-dir <dir> [--near 0.5] [--json]');
+    let report;
+    try {
+      report = _memdir.checkDir(dirArg, { near: near, home: ctx && ctx.home });
+    } catch (e) {
+      if (e && e.code === 'USAGE') return failUsage(e.message);
+      throw e;
+    }
+    if (_memdir.hasFindings(report)) process.exitCode = 3;
+    if (JSON_MODE) {
+      jsonOut(report);
+      return;
+    }
+    for (const line of _memdir.formatReport(report, style, fmtBytes)) {
+      print(line);
+    }
+    return;
+  }
   if (sub === 'show' || sub === 'get' || sub === 'cat') {
     const txt = memory.read(ctx, rest[1] || '');
     if (txt == null) return fail("no keepsake '" + (rest[1] || '') + "' (see: keyflip memory).");
