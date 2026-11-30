@@ -460,6 +460,11 @@ test('desktop agent, autoswitch, and agent.* keys have expected schemas and defa
     assert.strictEqual(d['autoswitch.antigravity.pool'].type, 'string');
     assert.strictEqual(config.get(ctx, 'autoswitch.antigravity.pool'), 'gemini');
 
+    assert.strictEqual(d['autoswitch.antigravity.threshold'].type, 'int');
+    assert.strictEqual(d['autoswitch.antigravity.threshold'].min, 0);
+    assert.strictEqual(d['autoswitch.antigravity.threshold'].max, 100);
+    assert.strictEqual(config.get(ctx, 'autoswitch.antigravity.threshold'), 95);
+
     assert.strictEqual(d['agent.endpoint'].type, 'string');
     assert.strictEqual(config.get(ctx, 'agent.endpoint'), 'http://127.0.0.1:8787');
 

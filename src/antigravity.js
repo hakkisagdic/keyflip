@@ -13,7 +13,6 @@ import fs from 'fs';
 import path from 'path';
 import { run as defaultRun } from './exec.js';
 import { atomicWrite, writeJsonStable } from './fsutil.js';
-import * as profiles from './profiles.js';
 
 const KEYCHAIN_SERVICE = 'gemini';
 const KEYCHAIN_ACCOUNT = 'antigravity';
@@ -73,15 +72,76 @@ async function deleteKeychainToken() {
   }
 }
 
+// Resolve keychain adapter: allows tests to inject an in-memory fake without touching macOS Keychain.
+function keychainOf(opts) {
+  const kc = (opts && opts.keychain) || {};
+  return {
+    read: typeof kc.read === 'function' ? kc.read : readKeychainToken,
+    write: typeof kc.write === 'function' ? kc.write : writeKeychainToken,
+    remove: typeof kc.remove === 'function' ? kc.remove : deleteKeychainToken,
+  };
+}
+
+function surfaceDir(ctx) {
+  return path.join(ctx.configDir, 'surfaces', 'antigravity');
+}
+
+function activePath(ctx) {
+  return path.join(surfaceDir(ctx), 'active.json');
+}
+
+function writeActive(ctx, slug, atIso) {
+  writeJsonStable(
+    activePath(ctx),
+    {
+      activeSlug: slug,
+      activeAt: atIso || new Date().toISOString(),
+    },
+    0o600,
+  );
+}
+
+// Read the currently active Antigravity capture slug (secret-free), or null if unset/unreadable.
+function activeSlug(ctx) {
+  if (!ctx || !ctx.configDir) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(activePath(ctx), 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.activeSlug === 'string') {
+      const s = raw.activeSlug.trim();
+      return s || null;
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Persist normalized last usage stats (never raw output or secrets) on a capture's meta.json.
+function writeLastUsage(ctx, slug, lastUsage) {
+  if (!ctx || !ctx.configDir || !slug) return false;
+  const metaPath = path.join(surfaceDir(ctx), slug, 'meta.json');
+  try {
+    if (!fs.existsSync(metaPath)) return false;
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false;
+    meta.lastUsage = lastUsage;
+    writeJsonStable(metaPath, meta);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 // Capture the current Antigravity login into a slug directory.
 // Writes meta.json (public) and token.json (secret, 0600).
 async function capture(ctx, slug, opts) {
   opts = opts || {};
-  const dir = path.join(ctx.configDir, 'surfaces', 'antigravity', slug);
+  const kc = keychainOf(opts);
+  const dir = path.join(surfaceDir(ctx), slug);
   fs.mkdirSync(dir, { recursive: true });
 
-  const tokenResult = await readKeychainToken();
-  if (!tokenResult.found) {
+  const tokenResult = await kc.read();
+  if (!tokenResult || !tokenResult.found) {
     throw new Error(
       'no Antigravity login found in keychain (service: ' + KEYCHAIN_SERVICE + ', account: ' + KEYCHAIN_ACCOUNT + ')',
     );
@@ -96,10 +156,11 @@ async function capture(ctx, slug, opts) {
     tokenData = { raw: tokenResult.token };
   }
 
+  const nowIso = new Date().toISOString();
   const meta = {
     tool: 'antigravity',
     slug: slug,
-    capturedAt: new Date().toISOString(),
+    capturedAt: nowIso,
     email: tokenData.email || tokenData.account || 'unknown',
     surfaces: ['cli'],
   };
@@ -109,6 +170,9 @@ async function capture(ctx, slug, opts) {
 
   // Write secret token (0600)
   atomicWrite(path.join(dir, 'token.json'), tokenResult.token, 0o600);
+
+  // Record active capture (secret-free)
+  writeActive(ctx, slug, nowIso);
 
   return {
     slug: slug,
@@ -122,7 +186,8 @@ async function capture(ctx, slug, opts) {
 // Reads the stored token and writes it to the keychain.
 async function switchTo(ctx, slug, opts) {
   opts = opts || {};
-  const dir = path.join(ctx.configDir, 'surfaces', 'antigravity', slug);
+  const kc = keychainOf(opts);
+  const dir = path.join(surfaceDir(ctx), slug);
   const tokenPath = path.join(dir, 'token.json');
 
   if (!fs.existsSync(tokenPath)) {
@@ -136,27 +201,34 @@ async function switchTo(ctx, slug, opts) {
 
   // Optionally logout first (clear existing keychain entry)
   if (!opts.skipLogout) {
-    await deleteKeychainToken();
+    await kc.remove();
   }
 
   // Write new token
-  await writeKeychainToken(token);
+  await kc.write(token);
+
+  const nowIso = new Date().toISOString();
+  writeActive(ctx, slug, nowIso);
 
   return {
     slug: slug,
-    switchedAt: new Date().toISOString(),
+    switchedAt: nowIso,
     surfaces: ['cli'],
   };
 }
 
 // List all captured Antigravity accounts.
 function listCaptures(ctx) {
-  const base = path.join(ctx.configDir, 'surfaces', 'antigravity');
+  const base = surfaceDir(ctx);
   if (!fs.existsSync(base)) return [];
 
-  const slugs = fs.readdirSync(base);
-  return slugs
-    .map(function (slug) {
+  const entries = fs.readdirSync(base, { withFileTypes: true });
+  return entries
+    .filter(function (ent) {
+      return ent.isDirectory() && ent.name !== '.backups';
+    })
+    .map(function (ent) {
+      const slug = ent.name;
       const metaPath = path.join(base, slug, 'meta.json');
       if (!fs.existsSync(metaPath)) return null;
       try {
@@ -167,6 +239,7 @@ function listCaptures(ctx) {
           email: meta.email || 'unknown',
           capturedAt: meta.capturedAt,
           surfaces: meta.surfaces || ['cli'],
+          lastUsage: meta.lastUsage || null,
         };
       } catch (e) {
         return null;
@@ -176,19 +249,20 @@ function listCaptures(ctx) {
 }
 
 // Check if Antigravity is currently logged in.
-async function status(ctx) {
-  const result = await readKeychainToken();
+async function status(ctx, opts) {
+  const kc = keychainOf(opts);
+  const result = await kc.read();
   return {
     tool: 'antigravity',
-    signedIn: result.found,
+    signedIn: !!(result && result.found),
     surfaces: ['cli'],
-    error: result.error,
+    error: result && result.error,
   };
 }
 
 // Remove a captured account (does NOT touch keychain).
 function removeCapture(ctx, slug) {
-  const dir = path.join(ctx.configDir, 'surfaces', 'antigravity', slug);
+  const dir = path.join(surfaceDir(ctx), slug);
   if (!fs.existsSync(dir)) {
     throw new Error('no capture for antigravity/' + slug);
   }
@@ -202,6 +276,8 @@ export {
   listCaptures,
   status,
   removeCapture,
+  activeSlug,
+  writeLastUsage,
   readKeychainToken,
   writeKeychainToken,
   deleteKeychainToken,

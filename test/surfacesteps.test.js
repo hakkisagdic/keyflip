@@ -1,0 +1,297 @@
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import * as surfacesteps from '../src/surfacesteps.js';
+import * as antigravity from '../src/antigravity.js';
+import * as config from '../src/config.js';
+import { makeCtx } from './helpers.js';
+
+const NOW_MS = Date.UTC(2026, 0, 1, 12, 0, 0);
+
+function fakeKeychain(initialToken) {
+  const state = { current: initialToken || null, writes: [] };
+  return {
+    state: state,
+    adapter: {
+      read: async function () {
+        if (!state.current) return { found: false };
+        return { found: true, token: state.current };
+      },
+      write: async function (tok) {
+        state.writes.push(tok);
+        state.current = tok;
+        return true;
+      },
+      remove: async function () {
+        state.current = null;
+        return true;
+      },
+    },
+  };
+}
+
+function usagePayload(geminiLeftFrac, cgLeftFrac, resetIso) {
+  return JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              {
+                id: 'gemini-weekly',
+                window: 'weekly',
+                remaining_fraction: geminiLeftFrac,
+                reset_time: resetIso || '2026-01-03T00:00:00Z',
+              },
+              {
+                id: 'gemini-5h',
+                window: '5h',
+                remaining_fraction: geminiLeftFrac,
+                reset_time: '2026-01-01T16:00:00Z',
+              },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              {
+                id: '3p-weekly',
+                window: 'weekly',
+                remaining_fraction: cgLeftFrac,
+                reset_time: '2026-01-02T12:00:00Z',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+}
+
+async function setupTwoAccounts(ctx, kc) {
+  const tokA = JSON.stringify({ email: 'a@example.com', access_token: 'tok-' + 'a' });
+  const tokB = JSON.stringify({ email: 'b@example.com', access_token: 'tok-' + 'b' });
+  kc.state.current = tokB;
+  await antigravity.capture(ctx, 'acct-b', { keychain: kc.adapter });
+  kc.state.current = tokA;
+  await antigravity.capture(ctx, 'acct-a', { keychain: kc.adapter }); // active = acct-a
+  return { tokA: tokA, tokB: tokB };
+}
+
+test('K8: onTick and afterSwitch are no-ops when autoswitch.surfaces lacks antigravity', async function () {
+  const ctx = makeCtx();
+  const kc = fakeKeychain();
+  await setupTwoAccounts(ctx, kc);
+  let calls = 0;
+  const runner = async function () {
+    calls += 1;
+    return { code: 1, stdout: '' };
+  };
+
+  assert.strictEqual(await surfacesteps.onTick(ctx, { runner: runner, keychain: kc.adapter }), null);
+  assert.strictEqual(
+    await surfacesteps.afterSwitch(ctx, { from: 'c1', to: 'c2' }, { runner: runner, keychain: kc.adapter }),
+    null,
+  );
+  assert.strictEqual(calls, 0);
+  assert.strictEqual(kc.state.writes.length, 0);
+});
+
+test('K2: Gemini pool >= threshold, no agy process, candidate available -> switches and verifies /usage', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'autoswitch.surfaces', 'claude,antigravity');
+  const kc = fakeKeychain();
+  const toks = await setupTwoAccounts(ctx, kc);
+
+  // acct-b has fresh headroom (20% used)
+  antigravity.writeLastUsage(ctx, 'acct-b', {
+    readAt: new Date(NOW_MS - 5 * 60 * 1000).toISOString(),
+    credits: 10,
+    groups: {
+      gemini: { windows: { weekly: { used: 20, left: 80, resetsAt: '2026-01-03T00:00:00Z', disabled: false } } },
+    },
+  });
+
+  const pgrepArgs = [];
+  const runner = async function (cmd, args) {
+    if (cmd === 'pgrep') {
+      pgrepArgs.push(args);
+      return { code: 1, stdout: '', stderr: '' };
+    }
+    if (cmd === 'agy' && args.indexOf('/usage') !== -1) {
+      // acct-a is at 96% used; after switch acct-b is at 20% used
+      const isB = kc.state.current === toks.tokB;
+      return { code: 0, stdout: usagePayload(isB ? 0.8 : 0.04, 0.9), stderr: '' };
+    }
+    if (cmd === 'agy' && args.indexOf('/credits') !== -1) {
+      return { code: 0, stdout: JSON.stringify({ status: 'SUCCESS', command: { data: { remaining_credits: 10 } } }) };
+    }
+    return { code: 1, stdout: '', stderr: '' };
+  };
+
+  const res = await surfacesteps.onTick(ctx, { runner: runner, keychain: kc.adapter, nowMs: NOW_MS });
+  assert.strictEqual(res.event, 'agy-switched');
+  assert.strictEqual(res.antigravity.from, 'acct-a');
+  assert.strictEqual(res.antigravity.to, 'acct-b');
+  assert.strictEqual(res.antigravity.verified, true);
+  assert.deepStrictEqual(pgrepArgs, [['-x', 'agy']]);
+  assert.strictEqual(antigravity.activeSlug(ctx), 'acct-b');
+  assert.strictEqual(kc.state.current, toks.tokB);
+});
+
+test('K2: running agy process defers switch to pending.json and retries on next tick', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'autoswitch.surfaces', 'antigravity');
+  const kc = fakeKeychain();
+  const toks = await setupTwoAccounts(ctx, kc);
+
+  antigravity.writeLastUsage(ctx, 'acct-b', {
+    readAt: new Date(NOW_MS - 2 * 60 * 1000).toISOString(),
+    credits: 5,
+    groups: {
+      gemini: { windows: { weekly: { used: 10, left: 90, resetsAt: '2026-01-03T00:00:00Z', disabled: false } } },
+    },
+  });
+
+  let agyRunning = true;
+  const runner = async function (cmd, args) {
+    if (cmd === 'pgrep') {
+      return agyRunning ? { code: 0, stdout: '12345\n', stderr: '' } : { code: 1, stdout: '', stderr: '' };
+    }
+    if (cmd === 'agy' && args.indexOf('/usage') !== -1) {
+      const isB = kc.state.current === toks.tokB;
+      return { code: 0, stdout: usagePayload(isB ? 0.9 : 0.02, 0.9), stderr: '' };
+    }
+    if (cmd === 'agy' && args.indexOf('/credits') !== -1) {
+      return { code: 0, stdout: '5' };
+    }
+    return { code: 1, stdout: '', stderr: '' };
+  };
+
+  const first = await surfacesteps.onTick(ctx, { runner: runner, keychain: kc.adapter, nowMs: NOW_MS });
+  assert.strictEqual(first.event, 'agy-switch-pending');
+  assert.strictEqual(antigravity.activeSlug(ctx), 'acct-a');
+  assert.strictEqual(kc.state.current, toks.tokA);
+  const pending = surfacesteps.readPending(ctx);
+  assert.ok(pending);
+  assert.strictEqual(pending.to, 'acct-b');
+
+  // Next tick: agy has exited -> pending switch executes
+  agyRunning = false;
+  const second = await surfacesteps.onTick(ctx, { runner: runner, keychain: kc.adapter, nowMs: NOW_MS + 60000 });
+  assert.strictEqual(second.event, 'agy-switched');
+  assert.strictEqual(antigravity.activeSlug(ctx), 'acct-b');
+  assert.strictEqual(kc.state.current, toks.tokB);
+  assert.strictEqual(surfacesteps.readPending(ctx), null);
+});
+
+test('pickCandidate ranks stale candidates with past resetsAt ahead of future resetsAt', function () {
+  const captures = [
+    {
+      slug: 'active-a',
+      lastUsage: { readAt: new Date(NOW_MS).toISOString(), groups: { gemini: { windows: { weekly: { used: 99 } } } } },
+    },
+    {
+      slug: 'stale-future',
+      lastUsage: {
+        readAt: new Date(NOW_MS - 60 * 60 * 1000).toISOString(),
+        groups: {
+          gemini: {
+            windows: {
+              weekly: { used: 80, left: 20, resetsAt: new Date(NOW_MS + 3600 * 1000).toISOString(), disabled: false },
+            },
+          },
+        },
+      },
+    },
+    {
+      slug: 'stale-past',
+      lastUsage: {
+        readAt: new Date(NOW_MS - 60 * 60 * 1000).toISOString(),
+        groups: {
+          gemini: {
+            windows: {
+              weekly: { used: 98, left: 2, resetsAt: new Date(NOW_MS - 60 * 1000).toISOString(), disabled: false },
+            },
+          },
+        },
+      },
+    },
+  ];
+  const picked = surfacesteps.pickCandidate(captures, 'active-a', 'gemini', 95, NOW_MS);
+  assert.ok(picked);
+  assert.strictEqual(picked.slug, 'stale-past');
+});
+
+test('K3: Claude and GPT pool exhaustion does not switch accounts and returns lane-move', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'autoswitch.surfaces', 'claude,antigravity');
+  const kc = fakeKeychain();
+  const toks = await setupTwoAccounts(ctx, kc);
+
+  const recorded = [];
+  const runner = async function (cmd, args) {
+    if (cmd === 'agy' && args.indexOf('/usage') !== -1) {
+      // Gemini has plenty of headroom (40% used), Claude+GPT is at 100% used
+      return { code: 0, stdout: usagePayload(0.6, 0), stderr: '' };
+    }
+    if (cmd === 'agy' && args.indexOf('/credits') !== -1) return { code: 0, stdout: '0' };
+    return { code: 1, stdout: '', stderr: '' };
+  };
+
+  const res = await surfacesteps.onTick(ctx, {
+    runner: runner,
+    keychain: kc.adapter,
+    nowMs: NOW_MS,
+    exceptions: {
+      record: async function (_c, ev) {
+        recorded.push(ev);
+      },
+    },
+  });
+  assert.strictEqual(res.event, 'lane-move');
+  assert.strictEqual(res.antigravity.switched, false);
+  assert.strictEqual(antigravity.activeSlug(ctx), 'acct-a');
+  assert.strictEqual(kc.state.current, toks.tokA);
+  assert.strictEqual(kc.state.writes.length, 0);
+  assert.strictEqual(recorded.length, 1);
+  assert.strictEqual(recorded[0].event, 'lane-move');
+});
+
+test('K7: failed /usage re-read after switch rolls back to previous capture', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'autoswitch.surfaces', 'antigravity');
+  const kc = fakeKeychain();
+  const toks = await setupTwoAccounts(ctx, kc);
+
+  antigravity.writeLastUsage(ctx, 'acct-b', {
+    readAt: new Date(NOW_MS - 5 * 60 * 1000).toISOString(),
+    credits: 0,
+    groups: {
+      gemini: { windows: { weekly: { used: 10, left: 90, resetsAt: '2026-01-03T00:00:00Z', disabled: false } } },
+    },
+  });
+
+  const runner = async function (cmd, args) {
+    if (cmd === 'pgrep') return { code: 1, stdout: '', stderr: '' };
+    if (cmd === 'agy' && args.indexOf('/usage') !== -1) {
+      if (kc.state.current === toks.tokB) {
+        return { code: 1, stdout: 'broken', stderr: 'err' };
+      }
+      return { code: 0, stdout: usagePayload(0.01, 0.8), stderr: '' };
+    }
+    if (cmd === 'agy' && args.indexOf('/credits') !== -1) return { code: 0, stdout: '0' };
+    return { code: 1, stdout: '', stderr: '' };
+  };
+
+  const res = await surfacesteps.onTick(ctx, { runner: runner, keychain: kc.adapter, nowMs: NOW_MS });
+  assert.strictEqual(res.event, 'agy-switch-failed');
+  assert.strictEqual(res.antigravity.rolledBack, true);
+  assert.strictEqual(antigravity.activeSlug(ctx), 'acct-a');
+  assert.strictEqual(kc.state.current, toks.tokA);
+  assert.strictEqual(fs.existsSync(path.join(ctx.configDir, 'surfaces', 'antigravity', 'pending.json')), false);
+});

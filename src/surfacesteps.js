@@ -1,0 +1,377 @@
+// Multi-surface autoswitch steps (Antigravity).
+// Dynamically loaded by autoswitch.js (`afterSwitch` and `onTick`).
+// Switches Antigravity captures only when `autoswitch.surfaces` lists `antigravity`,
+// the configured pool (default `gemini`) crosses `autoswitch.antigravity.threshold`,
+// and no `agy` process is running (`pgrep -x agy`, list-only). When Claude/GPT models
+// hit the limit, never switches account; returns `{ event: 'lane-move' }` and records
+// the exception when `exceptions.js` is present.
+import fs from 'fs';
+import path from 'path';
+import { run as execRun } from './exec.js';
+import * as config from './config.js';
+import * as antigravity from './antigravity.js';
+import * as agyusage from './agyusage.js';
+import { writeJsonStable } from './fsutil.js';
+
+const STALE_MS = 30 * 60 * 1000;
+
+function defaultRunner(cmd, args, opts) {
+  const timeoutMs = (opts && opts.timeoutMs) || 5000;
+  return execRun(cmd, args || [], undefined, { timeoutMs: timeoutMs });
+}
+
+function runnerOf(ctx, opts) {
+  if (opts && typeof opts.runner === 'function') return opts.runner;
+  if (ctx && typeof ctx.runner === 'function') return ctx.runner;
+  return defaultRunner;
+}
+
+function nowMsOf(opts) {
+  if (opts && typeof opts.now === 'function') return opts.now();
+  if (opts && typeof opts.nowMs === 'number') return opts.nowMs;
+  return Date.now();
+}
+
+function hasSurface(ctx, name) {
+  const raw = config.get(ctx, 'autoswitch.surfaces');
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  const target = String(name || '').toLowerCase();
+  return (
+    raw
+      .split(',')
+      .map(function (s) {
+        return s.trim().toLowerCase();
+      })
+      .filter(Boolean)
+      .indexOf(target) !== -1
+  );
+}
+
+function pendingPath(ctx) {
+  return path.join(ctx.configDir, 'surfaces', 'antigravity', 'pending.json');
+}
+
+function readPending(ctx) {
+  if (!ctx || !ctx.configDir) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(pendingPath(ctx), 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (typeof raw.to !== 'string' || !raw.to.trim()) return null;
+    return raw;
+  } catch (e) {
+    return null;
+  }
+}
+
+function writePending(ctx, req) {
+  if (!ctx || !ctx.configDir) return;
+  writeJsonStable(pendingPath(ctx), req, 0o600);
+}
+
+function clearPending(ctx) {
+  if (!ctx || !ctx.configDir) return;
+  try {
+    fs.rmSync(pendingPath(ctx), { force: true });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+// List-only check for an active `agy` process (`pgrep -x agy`). Never kills.
+// Returns false only on explicit exit code 1 (no matching process); fail-safe true otherwise.
+async function isAgyRunning(runner) {
+  try {
+    const r = await runner('pgrep', ['-x', 'agy'], { timeoutMs: 5000 });
+    if (r && r.code === 1) return false;
+    return true;
+  } catch (e) {
+    return true;
+  }
+}
+
+// Choose the best alternative capture for `poolKey`:
+//   Tier 1: fresh reading (<= 30m) with used < threshold (lowest used first)
+//   Tier 2: stale reading (> 30m) whose resetsAt is already in the past (earliest reset first)
+//   Tier 3: stale reading (> 30m) not past reset with used < threshold (lowest used first)
+function pickCandidate(captures, active, poolKey, threshold, nowMs) {
+  if (!Array.isArray(captures)) return null;
+  const ranked = [];
+
+  for (let i = 0; i < captures.length; i++) {
+    const c = captures[i];
+    if (!c || c.slug === active || !c.lastUsage) continue;
+    const stats = agyusage.poolStats(c.lastUsage, poolKey);
+    if (stats.used === null) continue;
+
+    const readAtMs = typeof c.lastUsage.readAt === 'string' ? Date.parse(c.lastUsage.readAt) : NaN;
+    const stale = !Number.isFinite(readAtMs) || nowMs - readAtMs > STALE_MS;
+    const resetsAtMs = typeof stats.resetsAt === 'string' ? Date.parse(stats.resetsAt) : NaN;
+    const resetPast = Number.isFinite(resetsAtMs) && resetsAtMs <= nowMs;
+
+    if (stats.used >= threshold && !(stale && resetPast)) continue;
+
+    const tier = !stale ? 0 : resetPast ? 1 : 2;
+    ranked.push({
+      capture: c,
+      tier: tier,
+      used: stats.used,
+      resetsAtMs: Number.isFinite(resetsAtMs) ? resetsAtMs : Number.MAX_SAFE_INTEGER,
+    });
+  }
+
+  if (!ranked.length) return null;
+  ranked.sort(function (a, b) {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.tier === 1 && a.resetsAtMs !== b.resetsAtMs) return a.resetsAtMs - b.resetsAtMs;
+    if (a.used !== b.used) return a.used - b.used;
+    return String(a.capture.slug).localeCompare(String(b.capture.slug));
+  });
+  return ranked[0].capture;
+}
+
+async function recordLaneMove(ctx, ev, opts) {
+  let mod = opts && opts.exceptions !== undefined ? opts.exceptions : null;
+  if (mod === null) {
+    try {
+      mod = await import('./exceptions.js');
+    } catch (e) {
+      return false;
+    }
+  }
+  if (!mod) return false;
+  const fn =
+    typeof mod.record === 'function'
+      ? mod.record
+      : typeof mod.append === 'function'
+        ? mod.append
+        : typeof mod.write === 'function'
+          ? mod.write
+          : null;
+  if (!fn) return false;
+  try {
+    await fn(ctx, ev);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
+  const runner = runnerOf(ctx, opts);
+  const nowMs = nowMsOf(opts);
+
+  if (await isAgyRunning(runner)) {
+    writePending(ctx, {
+      from: fromSlug,
+      to: toSlug,
+      pool: pool,
+      reason: (opts && opts.reason) || 'threshold',
+      requestedAt: new Date(nowMs).toISOString(),
+    });
+    return {
+      surface: 'antigravity',
+      event: 'agy-switch-pending',
+      from: fromSlug,
+      to: toSlug,
+      pool: pool,
+      pending: true,
+    };
+  }
+
+  try {
+    await antigravity.switchTo(ctx, toSlug, {
+      keychain: opts && opts.keychain,
+      skipLogout: opts && opts.skipLogout,
+    });
+  } catch (e) {
+    clearPending(ctx);
+    return {
+      surface: 'antigravity',
+      event: 'agy-switch-failed',
+      from: fromSlug,
+      to: toSlug,
+      pool: pool,
+      verified: false,
+      rolledBack: false,
+    };
+  }
+
+  const verify = await agyusage.readUsage(ctx, {
+    runner: runner,
+    now: function () {
+      return nowMs;
+    },
+    slug: toSlug,
+    timeoutMs: opts && opts.timeoutMs,
+  });
+
+  if (verify && verify.status === 'ok') {
+    clearPending(ctx);
+    return {
+      surface: 'antigravity',
+      event: 'agy-switched',
+      from: fromSlug,
+      to: toSlug,
+      pool: pool,
+      verified: true,
+    };
+  }
+
+  let rolledBack = false;
+  if (fromSlug) {
+    try {
+      await antigravity.switchTo(ctx, fromSlug, {
+        keychain: opts && opts.keychain,
+        skipLogout: opts && opts.skipLogout,
+      });
+      rolledBack = true;
+    } catch (e) {
+      rolledBack = false;
+    }
+  }
+  clearPending(ctx);
+  return {
+    surface: 'antigravity',
+    event: 'agy-switch-failed',
+    from: fromSlug,
+    to: toSlug,
+    pool: pool,
+    verified: false,
+    rolledBack: rolledBack,
+  };
+}
+
+async function onTick(ctx, opts) {
+  opts = opts || {};
+  if (!hasSurface(ctx, 'antigravity')) return null;
+
+  const captures = antigravity.listCaptures(ctx);
+  if (!captures.length) {
+    return { antigravity: { surface: 'antigravity', event: 'noop', reason: 'no-captures' }, event: 'noop' };
+  }
+
+  const active = antigravity.activeSlug(ctx);
+  const pool = agyusage.normalizePoolName(config.get(ctx, 'autoswitch.antigravity.pool'));
+  const threshold = config.get(ctx, 'autoswitch.antigravity.threshold');
+  const nowMs = nowMsOf(opts);
+  const runner = runnerOf(ctx, opts);
+
+  const pending = readPending(ctx);
+  if (pending) {
+    const targetExists = captures.some(function (c) {
+      return c.slug === pending.to;
+    });
+    if (targetExists && pending.to !== active) {
+      const fromSlug =
+        active ||
+        (pending.from &&
+        captures.some(function (c) {
+          return c.slug === pending.from;
+        })
+          ? pending.from
+          : null);
+      const step = await executeSwitch(ctx, fromSlug, pending.to, pending.pool || pool, opts);
+      return { antigravity: step, event: step.event };
+    }
+    clearPending(ctx);
+  }
+
+  if (!active) {
+    return { antigravity: { surface: 'antigravity', event: 'noop', reason: 'no-active-capture' }, event: 'noop' };
+  }
+
+  const usageRes = await agyusage.readUsage(ctx, {
+    runner: runner,
+    now: function () {
+      return nowMs;
+    },
+    slug: active,
+    timeoutMs: opts.timeoutMs,
+  });
+  if (!usageRes || usageRes.status !== 'ok') {
+    return { antigravity: { surface: 'antigravity', event: 'unknown', account: active }, event: 'unknown' };
+  }
+
+  const gem = agyusage.poolStats(usageRes, 'gemini');
+  const cg = agyusage.poolStats(usageRes, 'claude_gpt');
+
+  if (pool === 'claude_gpt') {
+    if (cg.used !== null && cg.used >= threshold) {
+      const ev = {
+        event: 'lane-move',
+        surface: 'antigravity',
+        pool: 'claude_gpt',
+        account: active,
+        used: cg.used,
+        threshold: threshold,
+        at: new Date(nowMs).toISOString(),
+      };
+      await recordLaneMove(ctx, ev, opts);
+      return {
+        antigravity: {
+          surface: 'antigravity',
+          event: 'lane-move',
+          pool: 'claude_gpt',
+          account: active,
+          used: cg.used,
+          threshold: threshold,
+          switched: false,
+        },
+        event: 'lane-move',
+      };
+    }
+    return {
+      antigravity: { surface: 'antigravity', event: 'below', pool: pool, account: active, used: cg.used },
+      event: 'below',
+    };
+  }
+
+  if (gem.used !== null && gem.used >= threshold) {
+    const cand = pickCandidate(captures, active, pool, threshold, nowMs);
+    if (!cand) {
+      return {
+        antigravity: { surface: 'antigravity', event: 'no-candidate', pool: pool, account: active, used: gem.used },
+        event: 'no-candidate',
+      };
+    }
+    const step = await executeSwitch(ctx, active, cand.slug, pool, opts);
+    return { antigravity: step, event: step.event };
+  }
+
+  if (cg.used !== null && cg.used >= threshold) {
+    const ev = {
+      event: 'lane-move',
+      surface: 'antigravity',
+      pool: 'claude_gpt',
+      account: active,
+      used: cg.used,
+      threshold: threshold,
+      at: new Date(nowMs).toISOString(),
+    };
+    await recordLaneMove(ctx, ev, opts);
+    return {
+      antigravity: {
+        surface: 'antigravity',
+        event: 'lane-move',
+        pool: 'claude_gpt',
+        account: active,
+        used: cg.used,
+        threshold: threshold,
+        switched: false,
+      },
+      event: 'lane-move',
+    };
+  }
+
+  return {
+    antigravity: { surface: 'antigravity', event: 'below', pool: pool, account: active, used: gem.used },
+    event: 'below',
+  };
+}
+
+async function afterSwitch(ctx, _ev, opts) {
+  if (!hasSurface(ctx, 'antigravity')) return null;
+  return onTick(ctx, opts);
+}
+
+export { STALE_MS, onTick, afterSwitch, pickCandidate, isAgyRunning, readPending, clearPending };

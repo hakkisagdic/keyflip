@@ -79,6 +79,8 @@ const SPECS = [
     presence: ['.gemini', '.gemini/settings.json', '.gemini/google_accounts.json', '.gemini/oauth_creds.json'],
     store: { kind: 'file', secret: true, path: '.gemini/oauth_creds.json' },
     readIdentity: geminiIdentity,
+    switchVia: 'keyflip antigravity',
+    captureDir: 'antigravity',
   },
   {
     id: 'codex',
@@ -88,6 +90,8 @@ const SPECS = [
     // identity is inside the 0600 auth.json (a JWT id_token / OPENAI_API_KEY) — a secret; never read.
     store: { kind: 'file', secret: true, path: '.codex/auth.json' },
     readIdentity: null,
+    switchVia: 'keyflip chatgpt',
+    captureDir: 'codex',
   },
   {
     id: 'copilot',
@@ -140,6 +144,7 @@ const SPECS = [
     readIdentity: null,
     switchable: true,
     switchHint: 'keyflip commandcode status | switch <name>',
+    captureDir: 'command-code',
   },
   {
     id: 'grok',
@@ -150,6 +155,7 @@ const SPECS = [
     readIdentity: null,
     switchable: true,
     switchHint: 'keyflip grok status | switch <name>',
+    captureDir: 'grok',
   },
   {
     id: 'qwen',
@@ -160,6 +166,7 @@ const SPECS = [
     readIdentity: null,
     switchable: true,
     switchHint: 'keyflip qwen status | switch <name>',
+    captureDir: 'qwen',
   },
   {
     id: 'kimi',
@@ -170,6 +177,7 @@ const SPECS = [
     readIdentity: null,
     switchable: true,
     switchHint: 'keyflip kimi status | switch <name>',
+    captureDir: 'kimi',
   },
   {
     id: 'hermes',
@@ -180,6 +188,7 @@ const SPECS = [
     readIdentity: null,
     switchable: true,
     switchHint: 'keyflip hermes status | switch <name>',
+    captureDir: 'hermes',
   },
   {
     id: 'droid',
@@ -221,7 +230,22 @@ function resolveStore(ctx, spec) {
   return out;
 }
 
-// Detect one surface -> { id, label, kind, present, activeAccount|null, accounts, switchable, store, note }.
+function countCaptures(ctx, captureDir) {
+  if (!captureDir || !ctx || !ctx.configDir) return 0;
+  const base = path.join(ctx.configDir, 'surfaces', captureDir);
+  return safe(function () {
+    const ents = fs.readdirSync(base, { withFileTypes: true });
+    let count = 0;
+    for (let i = 0; i < ents.length; i++) {
+      const e = ents[i];
+      if (!e.isDirectory() || e.name === '.backups') continue;
+      if (fs.existsSync(path.join(base, e.name, 'meta.json'))) count += 1;
+    }
+    return count;
+  }, 0);
+}
+
+// Detect one surface -> { id, label, kind, present, activeAccount|null, accounts, switchable, switchVia, captures, store, note }.
 function detectSpec(ctx, spec, opts) {
   const present = spec.presence.some(function (rel) {
     return pathExists(ctx, rel);
@@ -238,9 +262,12 @@ function detectSpec(ctx, spec, opts) {
     }
   }
   const switchable = !!spec.switchable;
+  const switchVia = spec.switchVia || null;
+  const captures = countCaptures(ctx, spec.captureDir);
   let note;
   if (!present) note = 'not detected';
   else if (switchable) note = 'switchable' + (spec.switchHint ? ': ' + spec.switchHint : '');
+  else if (switchVia) note = 'switch with: ' + switchVia + ' switch <name>';
   else if (activeAccount) note = 'active account detected (switch not supported yet)';
   else note = 'present; account is in an opaque/secret store — switch not supported yet';
   return {
@@ -252,6 +279,8 @@ function detectSpec(ctx, spec, opts) {
     accounts: accounts,
     switchable: switchable,
     switchHint: switchable ? spec.switchHint || null : null,
+    switchVia: switchVia,
+    captures: captures,
     store: resolveStore(ctx, spec),
     note: note,
   };
@@ -265,6 +294,7 @@ function makeSurface(spec) {
     store: spec.store,
     switchable: !!spec.switchable,
     switchHint: spec.switchHint || null,
+    switchVia: spec.switchVia || null,
     detect: function (ctx, opts) {
       return detectSpec(ctx, spec, opts);
     },

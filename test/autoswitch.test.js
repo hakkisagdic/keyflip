@@ -754,3 +754,32 @@ test('an optional surfacesteps module is called after a switch; absent it is a n
   assert.strictEqual(r2.state, 'switched');
   assert.strictEqual(r2.surfaces, undefined);
 });
+
+test('tick runs surfacesteps.onTick even when Claude stays below threshold, and skips when antigravity is absent', async function () {
+  const ctx = pairEarly();
+  const calls = [];
+  const r1 = await autosw.tick(
+    ctx,
+    earlyOpts({
+      fetch: weeklyFetch({ TS: { pct: 10, resetsAt: SUN }, TF: { pct: 40, resetsAt: SUN } }),
+      surfaceSteps: {
+        onTick: async function () {
+          calls.push('tick');
+          return { antigravity: { event: 'agy-switched' }, event: 'agy-switched' };
+        },
+      },
+    }),
+  );
+  assert.strictEqual(r1.state, 'below');
+  assert.deepStrictEqual(calls, ['tick']);
+  assert.strictEqual(r1.surfaces.event, 'agy-switched');
+
+  // With default config (autoswitch.surfaces = 'claude'), real surfacesteps.onTick is a no-op
+  const ctx2 = pairEarly();
+  const r2 = await autosw.tick(
+    ctx2,
+    earlyOpts({ fetch: weeklyFetch({ TS: { pct: 10, resetsAt: SUN }, TF: { pct: 40, resetsAt: SUN } }) }),
+  );
+  assert.strictEqual(r2.state, 'below');
+  assert.strictEqual(r2.surfaces, undefined);
+});
