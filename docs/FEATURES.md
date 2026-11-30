@@ -131,7 +131,7 @@ and commit `keyflip: setup` / `keyflip: onboard` to the config repo), and `refre
 | cli | `keyflip rules` | Normalise and re-emit AI rule files. | rulesmodel (11) | `partly-tested` |
 | cli | `keyflip checkpoint` | Session-boundary snapshots tied to git. | checkpoint (13), context-cli | `tested` |
 | cli | `keyflip handoff` | Continue-prompt for another tool. | handoff (15) | `partly-tested` |
-| cli | `keyflip memory [...]` | Keepsakes; secret audit. | memory (4), leakscan (11) | `partly-tested` |
+| cli | `keyflip memory [...]` | Keepsakes, secret audit, and read-only `check-dir` audit of a memory directory. | memory (4), leakscan (11), memdir (6) | `partly-tested` |
 
 ## Sync, fleet and maintenance (CLI)
 
@@ -236,7 +236,7 @@ the `confirm` gate or its preview. Every mutating tool requires `confirm: true`.
 | mcp | `keyflip_fanout` | Same prompt across accounts. | orchestrator (gate) | `partly-tested` |
 | mcp | `keyflip_policy_list` / `keyflip_policy_check` | Policy read. | policy | `tested` |
 | mcp | `keyflip_policy_add` / `keyflip_policy_remove` | Policy write. | policy (gate) | `partly-tested` |
-| mcp | `keyflip_history_audit` / `keyflip_memory_audit` / `keyflip_history_scrub` / `keyflip_memory_redact` / `keyflip_secrets_policy` / `keyflip_secrets_tolerate` / `keyflip_chains` | Secret audit and scrub; credential map. | mcp, leakscan, secretpolicy, chains | `tested` |
+| mcp | `keyflip_history_audit` / `keyflip_memory_audit` / `keyflip_memory_check_dir` / `keyflip_history_scrub` / `keyflip_memory_redact` / `keyflip_secrets_policy` / `keyflip_secrets_tolerate` / `keyflip_chains` | Secret audit and scrub; read-only memory dir audit; credential map. | mcp, memdir, leakscan, secretpolicy, chains | `tested` |
 | mcp | `keyflip_chains_tighten` / `keyflip_audit_log` | chmod secret files; action log. | chains (gate), auditview | `partly-tested` |
 | mcp | `keyflip_doctor`, `keyflip_backups` / `_backup_create` / `_backup_restore`, `keyflip_config_list` / `_set` / `_unset`, `keyflip_settings` (write path), `keyflip_notify_status` / `_set` / `_test`, `keyflip_history` / `keyflip_undo` / `keyflip_restore`, `keyflip_shell_init`, `keyflip_refresh_schedule` | Maintenance. | module tests; some listed or gate | `partly-tested` |
 | mcp | `keyflip_config_get` | Read one setting. | none | `untested` |
