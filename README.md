@@ -1448,6 +1448,21 @@ skipped — agents keyflip cannot write safely are listed **with the reason**: C
 servers in TOML (`[mcp_servers]`), Continue uses an array under `experimental.mcpServers`,
 and Copilot's file is repo-scoped.
 
+To keep write-capable servers scoped to a single agent while sharing read-only servers across every surface, pass `--surfaces <id[,id...]|all>` when registering (`--surfaces all` clears a previous restriction; `mcpreg import` and plain re-adds preserve existing restrictions). Enabling a restricted entry on an unlisted surface exits `3` when requested explicitly (`--surface <id>`), and skips unlisted surfaces when enabling all surfaces. `keyflip mcpreg list --json` prints machine-readable entries (`name`, command basename, `surfaces`, `enabledOn`, `envNames`) without ever printing environment variable values:
+
+```bash
+# Read-only entry: project to every detected surface
+keyflip mcpreg add my-server -- npx -y @example/my-server
+keyflip mcpreg enable my-server
+
+# Write-capable entry: restrict to a single surface (explicit enable elsewhere exits 3)
+keyflip mcpreg add my-server-write --surfaces claude-code -- npx -y @example/my-server --write
+keyflip mcpreg enable my-server-write --surface claude-code
+
+# Machine-readable summary (env values redacted)
+keyflip mcpreg list --json
+```
+
 ### For agents: MCP server & skill
 
 Agents shouldn't have to guess the CLI — keyflip speaks **MCP**:

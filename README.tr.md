@@ -1484,6 +1484,21 @@ taşıdığı sunucuları ve atlanma gerekçesini yazar; keyflip'in güvenle yaz
 **gerekçesiyle** listelenir: Codex sunucuları TOML'de (`[mcp_servers]`) tutar, Continue
 `experimental.mcpServers` altında dizi kullanır, Copilot'ın dosyası depo kapsamlıdır.
 
+Salt-okuma sunucuları tüm yüzeylere yayarken yazma yetkili bir sunucuyu tek bir ajanla sınırlamak için kayıt sırasında `--surfaces <id[,id...]|all>` kullanın (`--surfaces all` önceki sınırı kaldırır; `mcpreg import` ve `--surfaces` verilmeyen yeniden eklemeler mevcut sınırı korur). Sınırlı bir girişi izin verilmeyen bir yüzeyde açıkça (`--surface <id>`) etkinleştirmeye çalışmak `3` çıkış koduyla reddedilir; yüzeysiz tüm yüzeyleri etkinleştirme ise liste dışı yüzeyleri atlar. `keyflip mcpreg list --json` ortam değişkeni değerlerini asla yazdırmadan makine okunur özet (`name`, komut temel adı, `surfaces`, `enabledOn`, `envNames`) üretir:
+
+```bash
+# Salt-okuma girişi: algılanan her yüzeye yansıtılır
+keyflip mcpreg add my-server -- npx -y @example/my-server
+keyflip mcpreg enable my-server
+
+# Yazma yetkili giriş: tek yüzeye sınırlanır (başka yüzeyde açık enable çıkış 3 ile reddedilir)
+keyflip mcpreg add my-server-write --surfaces claude-code -- npx -y @example/my-server --write
+keyflip mcpreg enable my-server-write --surface claude-code
+
+# Makine okunur özet (ortam değişkeni değerleri gizlenir)
+keyflip mcpreg list --json
+```
+
 ### Agent'lar için: MCP sunucusu ve skill
 
 Agent'lar CLI'ı tahmin etmek zorunda kalmasın — keyflip **MCP** konuşur:
