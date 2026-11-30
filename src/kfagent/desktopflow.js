@@ -171,8 +171,35 @@ async function runTick(ctx, opts) {
             return { point: point, choice: r, rule: r, model: null, shadow: true, source: 'injected' };
           return r;
         }
-      : function (point, state) {
-          return _rules.decide(point, state, { ctx: ctx });
+      : async function (point, state) {
+          const modelId = cfg(ctx, 'agent.decisionModel', '');
+          const decideOpts = { ctx: ctx };
+          const fetchFn = opts.fetch || (ctx && ctx.fetch);
+          if (typeof fetchFn === 'function') decideOpts.fetch = fetchFn;
+          if (!modelId) {
+            return _rules.decide(point, state, decideOpts);
+          }
+          const t0 = Date.now();
+          const res = await _rules.decide(point, state, decideOpts);
+          const ms = Math.max(0, Date.now() - t0);
+          try {
+            const judgeMod = await import('./judge.js');
+            if (typeof judgeMod.recordShadow === 'function') {
+              judgeMod.recordShadow(ctx, {
+                point: point,
+                rule: res.rule,
+                modelId: modelId,
+                choice: res.model,
+                applied: res.choice,
+                source: res.source,
+                shadow: res.shadow,
+                ms: ms,
+              });
+            }
+          } catch {
+            /* shadow logging is best effort */
+          }
+          return res;
         };
   const waitMs = opts.waitMs !== undefined ? opts.waitMs : 20000;
   const openWaitMs = opts.openWaitMs !== undefined ? opts.openWaitMs : 15000;

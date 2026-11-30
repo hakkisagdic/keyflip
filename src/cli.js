@@ -102,6 +102,7 @@ import * as _desktoprestart from './desktoprestart.js';
 import * as _desktopnotice from './desktopnotice.js';
 import * as _kfjournal from './kfagent/journal.js';
 import * as _kfrehearse from './kfagent/rehearse.js';
+import * as _kfreplay from './kfagent/replay.js';
 import { redact } from './redact.js';
 import * as _groups from './groups.js';
 import * as _budget from './budget.js';
@@ -538,7 +539,7 @@ function usage() {
   );
   print('  keyflip license <status|activate <file>>   offline license (open-core; paid tiers)');
   print(
-    '  keyflip agent <status [--json]|rehearse [--to <acct>] [--dry-run]|abort>   Desktop switch agent control & rehearsal',
+    '  keyflip agent <status [--json]|rehearse [--to <acct>] [--dry-run]|abort|ab>   Desktop switch agent control, rehearsal & A/B replay',
   );
   print(
     '  keyflip hook <desktop-notice|install --desktop-notice|uninstall --desktop-notice>   Claude Code pre-restart warning hook',
@@ -8525,14 +8526,103 @@ async function cmdAgent(ctx, rest) {
     );
     return;
   }
+  if (sub === 'ab') {
+    let logPath = null;
+    let armsRaw = 'A,B,C,D';
+    let endpoint = _cfg.get(ctx, 'agent.endpoint') || 'http://127.0.0.1:8787';
+    let mismatchesPath = null;
+    let k4Path = null;
+    let timeoutMs = _cfg.get(ctx, 'agent.decisionTimeoutMs') || 2000;
+    let explicitJson = false;
+
+    for (let i = 1; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === '--json') {
+        explicitJson = true;
+      } else if (a === '--log' && rest[i + 1]) {
+        logPath = rest[++i];
+      } else if (a.indexOf('--log=') === 0) {
+        logPath = a.slice('--log='.length);
+      } else if (a === '--arms' && rest[i + 1]) {
+        armsRaw = rest[++i];
+      } else if (a.indexOf('--arms=') === 0) {
+        armsRaw = a.slice('--arms='.length);
+      } else if (a === '--endpoint' && rest[i + 1]) {
+        endpoint = rest[++i];
+      } else if (a.indexOf('--endpoint=') === 0) {
+        endpoint = a.slice('--endpoint='.length);
+      } else if (a === '--mismatches' && rest[i + 1]) {
+        mismatchesPath = rest[++i];
+      } else if (a.indexOf('--mismatches=') === 0) {
+        mismatchesPath = a.slice('--mismatches='.length);
+      } else if (a === '--k4' && rest[i + 1]) {
+        k4Path = rest[++i];
+      } else if (a.indexOf('--k4=') === 0) {
+        k4Path = a.slice('--k4='.length);
+      } else if (a === '--timeout' && rest[i + 1]) {
+        const t = parseInt(rest[++i], 10);
+        if (Number.isFinite(t) && t > 0) timeoutMs = t;
+      } else if (a.indexOf('--timeout=') === 0) {
+        const t = parseInt(a.slice('--timeout='.length), 10);
+        if (Number.isFinite(t) && t > 0) timeoutMs = t;
+      }
+    }
+
+    const arms = armsRaw
+      .split(',')
+      .map(function (s) {
+        return s.trim().toUpperCase();
+      })
+      .filter(Boolean);
+    if (!arms.length) {
+      return fail(
+        'usage: keyflip agent ab [--log <file>] --arms A,B,C,D [--endpoint <url>] [--mismatches <file>] [--json]',
+      );
+    }
+    for (let i = 0; i < arms.length; i++) {
+      if (!_kfreplay.ARMS[arms[i]]) {
+        return fail('unknown arm: ' + arms[i] + ' (expected A, B, C, or D)');
+      }
+    }
+
+    if (!logPath) {
+      logPath = ctx.platform === 'darwin' ? _svc.logPath(ctx.home) : _svc.cronLogPath(ctx.home);
+    }
+    if (!fs.existsSync(logPath)) {
+      return fail('autoswitch log not found: ' + logPath);
+    }
+    if (k4Path && !fs.existsSync(k4Path)) {
+      return fail('K4 fixture file not found: ' + k4Path);
+    }
+
+    const report = await _kfreplay.runAb(ctx, {
+      logPath: logPath,
+      arms: arms,
+      endpoint: endpoint,
+      timeoutMs: timeoutMs,
+      mismatchesPath: mismatchesPath,
+      k4Path: k4Path,
+      fetch: ctx.fetch,
+    });
+
+    if (JSON_MODE || explicitJson) {
+      jsonOut(report);
+      return;
+    }
+    print(_kfreplay.formatAbReport(report));
+    return;
+  }
   if (sub === 'help' || sub === '--help' || sub === '-h') {
     print('Usage:');
     print('  keyflip agent status [--json]                  Show open Desktop agent flow state');
     print('  keyflip agent rehearse --to <acct> [--dry-run] Run (or plan) end-to-end Desktop switch rehearsal');
     print('  keyflip agent abort                            Roll back (if swapped) and close open Desktop agent flow');
+    print(
+      '  keyflip agent ab [--log <file>] [--arms A,B,C,D] [--endpoint <url>] [--mismatches <file>] [--k4 <file>] [--json]',
+    );
     return;
   }
-  return fail('usage: keyflip agent <status [--json] | rehearse [--to <account>] [--dry-run] | abort>');
+  return fail('usage: keyflip agent <status [--json] | rehearse [--to <account>] [--dry-run] | abort | ab>');
 }
 
 function cmdStatusline(ctx, rest) {

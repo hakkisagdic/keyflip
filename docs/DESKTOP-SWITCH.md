@@ -76,6 +76,10 @@ Before any UI click or text entry, `guard.checkScreen` and `guard.checkAction` e
 - `ui.typeFixed` accepts only keys from `guard.FIXED_TEXTS` and writes via `--stdin` (arbitrary strings and prototype keys are rejected).
 - Shadow/optional decision models (`agent.decisionModel`) can never override a `K4` hard boundary.
 
+### Shadow Decision Model & A/B Replay (`keyflip agent ab`)
+
+When `agent.decisionModel` is set, `src/kfagent/judge.js` routes `K1`–`K4` judgment calls through the local gateway (`agent.endpoint`, timeout `agent.decisionTimeoutMs` defaulting to `2000` ms): non-ollaya models (such as `qwen2.5:0.5b`) use `/v1/chat/completions` with a strict JSON-schema enum, while `laya*` and `clef*` models use `/v1/systemone`. Only masked counts, percentages, enum flags, and account aliases are sent, any timeout/error/off-enum response falls back cleanly to the deterministic rule, and `desktopflow.runTick` records each call to mode `0600` `<configDir>/agent/shadow.jsonl` while `agent.shadow` (`true` default) keeps the rule authoritative. To compare rule (`A`), `qwen2.5:0.5b` (`B`), `laya:multilingual` (`C`), and `clef` (`D`) offline or against a local gateway, run `keyflip agent ab --log <file> --arms A,B,C,D [--json]` (`src/kfagent/replay.js`), which masks account labels to `acct-N`, injects 20 synthetic `K3` anomalies, logs mismatches for owner labelling under `<configDir>/agent/ab-mismatches.jsonl` (skipping `K4` unless `--k4 <file>` is supplied), and enforces that no arm leaves shadow automatically without owner labels favouring it alongside `>= 95%` agreement and `<= 2000 ms` p95 latency (ties go to `B`).
+
 ## Rehearsal Plan (`keyflip agent rehearse`)
 
 Preview the rehearsal plan without writing files or touching Desktop, Keychain, or the network:
