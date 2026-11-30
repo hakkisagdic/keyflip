@@ -28,6 +28,8 @@ import path from 'path';
 import os from 'os';
 import child_process from 'child_process';
 import * as _usage from './usage.js';
+import * as _agyusage from './agyusage.js';
+import * as _antigravity from './antigravity.js';
 
 // ---------------------------------------------------------------------------
 // Injectable dependency defaults. Tests override any of these.
@@ -635,12 +637,51 @@ const claudeProvider = {
   },
 };
 
+// ===========================================================================
+// PROVIDER: antigravity (`agy` CLI) — CLI (injected runner, 60s timeout).
+// ===========================================================================
+const antigravityProvider = {
+  id: 'antigravity',
+  label: 'Antigravity',
+  kind: 'cli',
+  detect: function (ctx) {
+    return {
+      present:
+        _antigravity.listCaptures(ctx).length > 0 ||
+        !!_antigravity.activeSlug(ctx) ||
+        existsHome(ctx, path.join('.gemini', 'antigravity-cli')),
+    };
+  },
+  read: async function (ctx, deps) {
+    const res = await _agyusage.readUsage(ctx, {
+      runner: deps.runner,
+      now: deps.now,
+      timeoutMs: _agyusage.AGY_TIMEOUT_MS,
+    });
+    if (!res || res.status !== 'ok') return { status: 'unknown', windows: [] };
+    const enabled = res.windows.filter(function (w) {
+      return !w.disabled;
+    });
+    const list = enabled.length ? enabled : res.windows;
+    const windows = list.map(function (w) {
+      return makeWindow(w.name, w.usedPct, w.resetsAt ? { iso: w.resetsAt } : null, deps);
+    });
+    if (!windows.length) return { status: 'unknown', windows: [] };
+    return {
+      status: 'ok',
+      windows: windows,
+      raw: { groups: res.groups, credits: res.credits, readAt: res.readAt },
+    };
+  },
+};
+
 // ---------------------------------------------------------------------------
 // REGISTRY
 // ---------------------------------------------------------------------------
 const PROVIDERS = [
   codexProvider,
   geminiProvider,
+  antigravityProvider,
   opencodeProvider,
   openrouterProvider,
   cursorProvider,

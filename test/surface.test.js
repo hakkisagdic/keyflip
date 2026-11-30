@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
 import * as surface from '../src/surface.js';
 import * as clisurfaces from '../src/clisurfaces.js';
 import { makeCtx } from './helpers.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
 
 function write(ctx, rel, data) {
   const abs = path.join(ctx.home, rel);
@@ -106,7 +111,9 @@ test('gemini: reads active account + old accounts from google_accounts.json', fu
   assert.strictEqual(s.activeAccount, 'me@gmail.com');
   assert.deepStrictEqual(s.accounts, ['me@gmail.com', 'old1@gmail.com', 'old2@gmail.com']);
   assert.strictEqual(s.switchable, false);
-  assert.match(s.note, /switch not supported/);
+  assert.strictEqual(s.switchVia, 'keyflip antigravity');
+  assert.strictEqual(s.captures, 0);
+  assert.strictEqual(s.note, 'switch with: keyflip antigravity switch <name>');
   // surface.list() mirrors detect().accounts
   assert.deepStrictEqual(surface.get('gemini').list(ctx), ['me@gmail.com', 'old1@gmail.com', 'old2@gmail.com']);
   // store reports the SECRET creds path (existence probed, contents never read)
@@ -129,13 +136,14 @@ test('gemini: never reads or leaks the secret oauth_creds.json', function () {
   assert.doesNotMatch(JSON.stringify(s), /SECRET-TOKEN|SECRET-REFRESH/); // …but its contents never appear
 });
 
-test('gemini present but identity unreadable -> present, null account, switch-not-supported note', function () {
+test('gemini present but identity unreadable -> present, null account, switchVia note', function () {
   const ctx = makeCtx();
   write(ctx, '.gemini/settings.json', '{}'); // installed, but no google_accounts.json
   const s = surface.detectOne(ctx, 'gemini');
   assert.strictEqual(s.present, true);
   assert.strictEqual(s.activeAccount, null);
-  assert.match(s.note, /opaque\/secret store|switch not supported/);
+  assert.strictEqual(s.switchVia, 'keyflip antigravity');
+  assert.strictEqual(s.note, 'switch with: keyflip antigravity switch <name>');
 });
 
 // ---- gemini hostile inputs: corrupt / wrong-typed / prototype-poisoning must never throw or leak ----
@@ -194,7 +202,9 @@ test('codex: present via secret auth.json -> present, no active account, secret 
   assert.strictEqual(s.kind, 'file');
   assert.strictEqual(s.activeAccount, null); // identity is inside a secret file — never read
   assert.strictEqual(s.store.secret, true);
-  assert.match(s.note, /switch not supported/);
+  assert.strictEqual(s.switchVia, 'keyflip chatgpt');
+  assert.strictEqual(s.captures, 0);
+  assert.strictEqual(s.note, 'switch with: keyflip chatgpt switch <name>');
   assert.doesNotMatch(JSON.stringify(s), /sk-SECRET|JWT-SECRET/);
 });
 
@@ -295,4 +305,56 @@ test('clisurfaces: capture, switchTo, backups, restore, remove across grok/qwen/
 
   const rem = clisurfaces.removeAccount(ctx, 'grok', 'alice', { force: true });
   assert.strictEqual(rem.removed, 'alice');
+});
+
+test('K4: gemini and codex expose switchVia, numeric capture counts, and surfaces --json includes them', function () {
+  const ctx = makeCtx();
+  write(ctx, '.gemini/settings.json', '{}');
+  write(ctx, '.codex/auth.json', JSON.stringify({ OPENAI_API_KEY: 'sk-' + 'SECRET' }));
+
+  // Antigravity captures: two valid dirs with meta.json, one empty dir, one active.json
+  const agyBase = path.join(ctx.configDir, 'surfaces', 'antigravity');
+  fs.mkdirSync(path.join(agyBase, 'a'), { recursive: true });
+  fs.writeFileSync(path.join(agyBase, 'a', 'meta.json'), '{"slug":"a"}');
+  fs.mkdirSync(path.join(agyBase, 'b'), { recursive: true });
+  fs.writeFileSync(path.join(agyBase, 'b', 'meta.json'), '{"slug":"b"}');
+  fs.mkdirSync(path.join(agyBase, 'no-meta'), { recursive: true });
+  fs.writeFileSync(path.join(agyBase, 'active.json'), '{"activeSlug":"a"}');
+
+  // Codex captures: one valid dir + .backups dir (excluded)
+  const codexBase = path.join(ctx.configDir, 'surfaces', 'codex');
+  fs.mkdirSync(path.join(codexBase, 'work'), { recursive: true });
+  fs.writeFileSync(path.join(codexBase, 'work', 'meta.json'), '{"slug":"work"}');
+  fs.mkdirSync(path.join(codexBase, '.backups', 'b1'), { recursive: true });
+  fs.writeFileSync(path.join(codexBase, '.backups', 'meta.json'), '{}');
+
+  const g = surface.detectOne(ctx, 'gemini');
+  const c = surface.detectOne(ctx, 'codex');
+  assert.strictEqual(g.switchVia, 'keyflip antigravity');
+  assert.strictEqual(g.captures, 2);
+  assert.strictEqual(c.switchVia, 'keyflip chatgpt');
+  assert.strictEqual(c.captures, 1);
+
+  const cliRes = spawnSync(process.execPath, [BIN, 'surfaces', '--json'], {
+    encoding: 'utf8',
+    env: Object.assign({}, process.env, {
+      HOME: ctx.home,
+      USERPROFILE: ctx.home,
+      XDG_CONFIG_HOME: path.join(ctx.home, '.config'),
+      KEYFLIP_CONFIG_DIR: ctx.configDir,
+      APPDATA: path.join(ctx.home, 'AppData', 'Roaming'),
+    }),
+  });
+  assert.strictEqual(cliRes.status, 0, cliRes.stderr);
+  const parsed = JSON.parse(cliRes.stdout);
+  const cliGemini = parsed.surfaces.find(function (s) {
+    return s.id === 'gemini';
+  });
+  const cliCodex = parsed.surfaces.find(function (s) {
+    return s.id === 'codex';
+  });
+  assert.strictEqual(cliGemini.switchVia, 'keyflip antigravity');
+  assert.strictEqual(cliGemini.captures, 2);
+  assert.strictEqual(cliCodex.switchVia, 'keyflip chatgpt');
+  assert.strictEqual(cliCodex.captures, 1);
 });

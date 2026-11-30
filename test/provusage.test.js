@@ -231,6 +231,78 @@ test('gemini: present but CLI missing -> status unknown, never throws', function
 });
 
 // ---------------------------------------------------------------------------
+// antigravity (`agy` CLI) — injected fake runner + 60s timeout
+// ---------------------------------------------------------------------------
+test('antigravity: registered provider reads normalized windows with 60s timeout', async function () {
+  assert.ok(prov.get('antigravity'));
+  const ctx = makeCtx();
+  fs.mkdirSync(path.join(ctx.home, '.gemini', 'antigravity-cli'), { recursive: true });
+
+  const timeouts = [];
+  const d = deps({
+    runner: function (cmd, args, opts) {
+      timeouts.push(opts && opts.timeoutMs);
+      const key = [cmd].concat(args || []).join(' ');
+      if (key === 'agy -p /usage --output-format json') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              data: {
+                groups: [
+                  {
+                    name: 'Gemini Models',
+                    buckets: [
+                      {
+                        id: 'gemini-weekly',
+                        window: 'weekly',
+                        remaining_fraction: 0.25,
+                        reset_time: '2026-01-03T00:00:00Z',
+                      },
+                      {
+                        id: 'gemini-5h',
+                        window: '5h',
+                        remaining_fraction: 0.9,
+                        reset_time: '2026-01-01T05:00:00Z',
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (key === 'agy -p /credits --output-format json') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ status: 'SUCCESS', command: { data: { remaining_credits: 12 } } }),
+          stderr: '',
+        };
+      }
+      return { code: 1, stdout: '', stderr: 'unexpected' };
+    },
+  });
+
+  const r = await prov.readOne(makeReadyCtx(ctx), 'antigravity', d);
+  assert.strictEqual(r.present, true);
+  assert.strictEqual(r.status, 'ok');
+  assertNormalizedRead(r);
+  assert.strictEqual(r.windows.length, 2);
+  assert.strictEqual(r.windows[0].name, 'gemini:weekly');
+  assert.strictEqual(r.windows[0].usedPct, 75);
+  assert.strictEqual(r.raw.credits, 12);
+  assert.deepStrictEqual(timeouts, [60000, 60000]);
+
+  const bad = await prov.readOne(makeReadyCtx(ctx), 'antigravity', deps({ runner: fakeRunner({}) }));
+  assert.strictEqual(bad.present, true);
+  assert.strictEqual(bad.status, 'unknown');
+  assertNormalizedRead(bad);
+});
+
+// ---------------------------------------------------------------------------
 // opencode (file)
 // ---------------------------------------------------------------------------
 test('opencode: local usage file parses; absent usage -> unknown but present', function () {

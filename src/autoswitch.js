@@ -47,7 +47,17 @@ async function runSurfaceSteps(ctx, ev, opts) {
   const mod = opts.surfaceSteps !== undefined ? opts.surfaceSteps : await importOptional('./surfacesteps.js');
   if (!mod || typeof mod.afterSwitch !== 'function') return null;
   try {
-    return (await mod.afterSwitch(ctx, ev)) || null;
+    return (await mod.afterSwitch(ctx, ev, opts)) || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function runSurfaceTick(ctx, opts) {
+  const mod = opts.surfaceSteps !== undefined ? opts.surfaceSteps : await importOptional('./surfacesteps.js');
+  if (!mod || typeof mod.onTick !== 'function') return null;
+  try {
+    return (await mod.onTick(ctx, opts)) || null;
   } catch (e) {
     return null;
   }
@@ -1010,6 +1020,10 @@ async function tick(ctx, opts) {
   if (side.migratedGateway) r.migratedGateway = side.migratedGateway;
   if (side.desktopLeak) r.desktopLeak = side.desktopLeak;
   if (side.failoverRetry) r.failoverRetry = true;
+  if (!r.surfaces) {
+    const st = await runSurfaceTick(ctx, opts || {});
+    if (st) r.surfaces = st;
+  }
   return r;
 }
 

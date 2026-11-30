@@ -66,6 +66,13 @@ SCHEMA['autoswitch.antigravity.pool'] = {
   default: 'gemini',
   help: 'Antigravity quota pool that triggers an account switch when exhausted.',
 };
+SCHEMA['autoswitch.antigravity.threshold'] = {
+  type: 'int',
+  default: 95,
+  min: 0,
+  max: 100,
+  help: 'Antigravity pool utilization % at/above which autoswitch switches to another Antigravity capture.',
+};
 // P5: Claude Desktop restarts to pick up a new account/gateway — only while it is idle.
 SCHEMA['desktop.autoRestart'] = {
   type: 'bool',
