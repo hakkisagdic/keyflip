@@ -136,7 +136,9 @@ function isExcludedProject(rules, info) {
       if (projectKey && (projectKey === rule || projectKey.toLowerCase().includes(low))) return true;
       for (const candidate of [cwd, targetPath]) {
         if (!candidate || candidate === UNRESOLVED_PATH) continue;
-        const segs = String(candidate).split(/[/\\]+/).filter(Boolean);
+        const segs = String(candidate)
+          .split(/[/\\]+/)
+          .filter(Boolean);
         if (segs.some((s) => s === rule || s.toLowerCase() === low)) return true;
       }
     }
@@ -206,7 +208,8 @@ function reclaimLockFile(file, expectedRaw) {
 
 function withWriteLock(ctx, opts, fn) {
   const file = lockPath(ctx);
-  const waitMs = opts && typeof opts.lockTimeoutMs === 'number' && opts.lockTimeoutMs >= 0 ? opts.lockTimeoutMs : LOCK_WAIT_MS;
+  const waitMs =
+    opts && typeof opts.lockTimeoutMs === 'number' && opts.lockTimeoutMs >= 0 ? opts.lockTimeoutMs : LOCK_WAIT_MS;
   const deadline = Date.now() + waitMs;
   const token = process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex');
   fs.mkdirSync(dirOf(ctx), { recursive: true });
@@ -216,7 +219,11 @@ function withWriteLock(ctx, opts, fn) {
       const fd = fs.openSync(file, 'wx', 0o600);
       try {
         const now = Date.now();
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: now, updatedAt: now, token: token }) + '\n', 'utf8');
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, at: now, updatedAt: now, token: token }) + '\n',
+          'utf8',
+        );
       } finally {
         fs.closeSync(fd);
       }
@@ -266,7 +273,10 @@ function withWriteLock(ctx, opts, fn) {
 // ---- secret masking, line counting & 64 KiB capping ----------------------------------------
 
 function sha256Hex(text) {
-  return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
+  return crypto
+    .createHash('sha256')
+    .update(String(text || ''), 'utf8')
+    .digest('hex');
 }
 
 function countBufferLines(buf) {
@@ -305,16 +315,13 @@ function maskSegment(raw) {
     .join('\n');
 
   // Catch inline JSON `"credential_key": "value"` fields inside single-line configs.
-  const jsonMasked = exported.replace(
-    /"([A-Za-z0-9_.-]+)"(\s*:\s*)"([^"\r\n]*)"/g,
-    function (full, key, sep, val) {
-      if (secretscan.isCredentialKey(key) && !secretscan.isEnvRefOrEmpty(val)) {
-        count++;
-        return '"' + key + '"' + sep + '"' + secretscan.REDACTED + '"';
-      }
-      return full;
-    },
-  );
+  const jsonMasked = exported.replace(/"([A-Za-z0-9_.-]+)"(\s*:\s*)"([^"\r\n]*)"/g, function (full, key, sep, val) {
+    if (secretscan.isCredentialKey(key) && !secretscan.isEnvRefOrEmpty(val)) {
+      count++;
+      return '"' + key + '"' + sep + '"' + secretscan.REDACTED + '"';
+    }
+    return full;
+  });
 
   const keyHits = count;
   const shaped = secretscan.redactShapes(jsonMasked);
@@ -666,7 +673,9 @@ function quoteDelta(line, state) {
 }
 
 function extractHeredocs(command) {
-  const lines = String(command || '').replace(/\r\n/g, '\n').split('\n');
+  const lines = String(command || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n');
   const heredocs = [];
   const outLines = [];
   const quoteState = { stack: [] };
@@ -1114,7 +1123,8 @@ function extractNodeWrites(code) {
     out.push({ rawTarget: rawTarget, dynamic: dynamic });
   }
 
-  const arg1Re = /\b(?:(?:writeFile|appendFile)(?:Sync)?|createWriteStream|Deno\.write(?:Text)?File(?:Sync)?|Bun\.write)\s*\(/g;
+  const arg1Re =
+    /\b(?:(?:writeFile|appendFile)(?:Sync)?|createWriteStream|Deno\.write(?:Text)?File(?:Sync)?|Bun\.write)\s*\(/g;
   let m;
   while ((m = arg1Re.exec(code)) !== null) {
     const parsed = splitCallArgs(code, m.index + m[0].length - 1);
@@ -1277,10 +1287,9 @@ function classifyBash(command, initialCwd, homeDir) {
       }
 
       // 1. Output redirects (>, >>, >|, 1>, 1>>, &>, &>>)
-      const pureLocalHeredoc = isPureHeredocProducer(cmdWords, stageHeredocs)
-        ? heredocs[stageHeredocs[0]]
-        : null;
-      const upstreamHeredoc = pureLocalHeredoc || (cmdWords.length === 0 && stageInputHeredoc ? stageInputHeredoc : null);
+      const pureLocalHeredoc = isPureHeredocProducer(cmdWords, stageHeredocs) ? heredocs[stageHeredocs[0]] : null;
+      const upstreamHeredoc =
+        pureLocalHeredoc || (cmdWords.length === 0 && stageInputHeredoc ? stageInputHeredoc : null);
 
       for (const redir of redirects) {
         if (redir.op.startsWith('2>')) continue; // stderr redirection is log/suppression, not a file write
@@ -1701,7 +1710,8 @@ function build(ctx, opts) {
 
   const lockRes = withWriteLock(ctx, opts, function () {
     const prevState = readJsonSafe(statePath(ctx));
-    const prevSources = prevState && prevState.sources && typeof prevState.sources === 'object' ? prevState.sources : {};
+    const prevSources =
+      prevState && prevState.sources && typeof prevState.sources === 'object' ? prevState.sources : {};
     const pathsDoc = readJsonSafe(pathsFile(ctx));
     const pathsMap =
       pathsDoc && pathsDoc.paths && typeof pathsDoc.paths === 'object' ? pathsDoc.paths : Object.create(null);
@@ -1731,7 +1741,12 @@ function build(ctx, opts) {
 
       const prevLen = prev && typeof prev.headHashLen === 'number' ? prev.headHashLen : 0;
       const prefixHead =
-        !opts.force && prev && typeof prev.offset === 'number' && prev.offset > 0 && src.size >= prev.offset && prevLen > 0
+        !opts.force &&
+        prev &&
+        typeof prev.offset === 'number' &&
+        prev.offset > 0 &&
+        src.size >= prev.offset &&
+        prevLen > 0
           ? computeHeadHash(src.path, prevLen)
           : null;
       const canResume = Boolean(

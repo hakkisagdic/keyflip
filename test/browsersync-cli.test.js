@@ -170,33 +170,41 @@ test(
   },
 );
 
-test('K4: CLI on alpha, desktop on beta: status names both, warns, --for picks the target', { skip: DARWIN_SKIP }, function () {
-  const h = mkHome({ cli: 'alpha', desktop: 'beta' });
-  addBrowser(h, path.join('BraveSoftware', 'Brave-Browser'), false);
-  const r = kf(h, ['browser', 'status']);
-  assert.match(r.stdout, /CLI account:.*alpha@example\.com/);
-  assert.match(r.stdout, /Desktop account:.*beta@example\.com/);
-  assert.match(r.stdout, /DIFFERENT/);
-  const t = function (f) {
-    const x = kf(h, ['--json', 'browser', 'status', '--for', f]);
-    return JSON.parse(x.stdout.trim().split('\n').pop());
-  };
-  assert.strictEqual(t('desktop').target, 'beta');
-  assert.strictEqual(t('cli').target, 'alpha');
-  assert.strictEqual(t('beta').target, 'beta');
-  noSecret(r);
-});
+test(
+  'K4: CLI on alpha, desktop on beta: status names both, warns, --for picks the target',
+  { skip: DARWIN_SKIP },
+  function () {
+    const h = mkHome({ cli: 'alpha', desktop: 'beta' });
+    addBrowser(h, path.join('BraveSoftware', 'Brave-Browser'), false);
+    const r = kf(h, ['browser', 'status']);
+    assert.match(r.stdout, /CLI account:.*alpha@example\.com/);
+    assert.match(r.stdout, /Desktop account:.*beta@example\.com/);
+    assert.match(r.stdout, /DIFFERENT/);
+    const t = function (f) {
+      const x = kf(h, ['--json', 'browser', 'status', '--for', f]);
+      return JSON.parse(x.stdout.trim().split('\n').pop());
+    };
+    assert.strictEqual(t('desktop').target, 'beta');
+    assert.strictEqual(t('cli').target, 'alpha');
+    assert.strictEqual(t('beta').target, 'beta');
+    noSecret(r);
+  },
+);
 
-test('K4b: sync with differing surfaces and no --for does not guess and exits != 0', { skip: DARWIN_SKIP }, function () {
-  const h = mkHome({ cli: 'alpha', desktop: 'beta' });
-  addBrowser(h, path.join('BraveSoftware', 'Brave-Browser'), true);
-  saveSnap(h, 'alpha', 'brave');
-  saveSnap(h, 'beta', 'brave');
-  const r = kf(h, ['browser', 'sync', '--yes']);
-  assert.notStrictEqual(r.status, 0);
-  assert.match(r.stdout, /--for/);
-  assert.ok(!/restored for/.test(r.stdout));
-});
+test(
+  'K4b: sync with differing surfaces and no --for does not guess and exits != 0',
+  { skip: DARWIN_SKIP },
+  function () {
+    const h = mkHome({ cli: 'alpha', desktop: 'beta' });
+    addBrowser(h, path.join('BraveSoftware', 'Brave-Browser'), true);
+    saveSnap(h, 'alpha', 'brave');
+    saveSnap(h, 'beta', 'brave');
+    const r = kf(h, ['browser', 'sync', '--yes']);
+    assert.notStrictEqual(r.status, 0);
+    assert.match(r.stdout, /--for/);
+    assert.ok(!/restored for/.test(r.stdout));
+  },
+);
 
 test(
   'K5c: sync with an unknown positional account fails and leaves the cookie DB untouched',

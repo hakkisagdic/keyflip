@@ -42,7 +42,9 @@ test('K1: the guard refuses a bare-keychain security call by absolute path and l
     fs.writeFileSync(log, '');
     const r = execRun(
       { KEYFLIP_TEST_OFFLINE: '1', KEYFLIP_SPAWN_LOG: log },
-      "import {run} from '" + EXEC + "'; const x = run('/usr/bin/security', ['list-keychains']); console.log(JSON.stringify(x));",
+      "import {run} from '" +
+        EXEC +
+        "'; const x = run('/usr/bin/security', ['list-keychains']); console.log(JSON.stringify(x));",
     );
     assert.equal(r.status, 0, r.stderr);
     const out = JSON.parse(r.stdout.trim());
@@ -67,7 +69,11 @@ test('review: KEYFLIP_KEYCHAIN_FILE from outside the temp dir is not honoured in
     const evil = '/var/attacker/evil.keychain-db';
     const r = execRun(
       { KEYFLIP_KEYCHAIN_FILE: evil },
-      "import {run} from '" + EXEC + "'; const x = run('" + sec + "', ['find-generic-password','-s','svc']); console.log(x.stdout);",
+      "import {run} from '" +
+        EXEC +
+        "'; const x = run('" +
+        sec +
+        "', ['find-generic-password','-s','svc']); console.log(x.stdout);",
     );
     assert.equal(r.status, 0, r.stderr);
     assert.ok(!r.stdout.includes(evil), 'attacker keychain file was appended to a real call: ' + r.stdout.trim());
@@ -78,57 +84,86 @@ test('review: KEYFLIP_KEYCHAIN_FILE from outside the temp dir is not honoured in
 
 test('K7: the cleanup script names only a1,a2,a9,h and never queries kiro-api:* or kiro-api-hold:*', function () {
   const src = fs.readFileSync(path.join(ROOT, 'scripts', 'cleanup-old-test-keychain-items.sh'), 'utf8');
-  const code = src.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  const code = src
+    .split('\n')
+    .filter((l) => !/^\s*#/.test(l))
+    .join('\n');
   assert.match(code, /for name in a1 a2 a9 h; do/);
   assert.match(code, /svc="keyflip:kiro-apikey:\$name"/);
-  assert.doesNotMatch(code, /kiro-api:|kiro-api-hold|dump-keychain|list-keychains|find-generic-password[^\n]*(-w|-g)\b/);
+  assert.doesNotMatch(
+    code,
+    /kiro-api:|kiro-api-hold|dump-keychain|list-keychains|find-generic-password[^\n]*(-w|-g)\b/,
+  );
   // every security call uses "$svc" only
   const calls = code.match(/"\$SEC" [a-z-]+ [^\n]*/g) || [];
   assert.ok(calls.length >= 2);
   calls.forEach((c) => assert.match(c, /-s "\$svc"/));
 });
 
-test('K7 run: --dry-run with a stand-in security touches only the four names', { skip: process.platform === 'win32' }, function () {
-  const d = tmp();
-  try {
-    const log = path.join(d, 'calls.log');
-    const sec = path.join(d, 'security');
-    fs.writeFileSync(sec, '#!/bin/sh\necho "$*" >> "' + log + '"\nexit 1\n', { mode: 0o755 });
-    const script = fs.readFileSync(path.join(ROOT, 'scripts', 'cleanup-old-test-keychain-items.sh'), 'utf8').replace('SEC=/usr/bin/security', 'SEC=' + sec);
-    const copy = path.join(d, 'c.sh');
-    fs.writeFileSync(copy, script);
-    const r = spawnSync('sh', [copy, '--dry-run'], { encoding: 'utf8' });
-    assert.equal(r.status, 0, r.stderr);
-    const calls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
-    assert.deepEqual(calls, ['a1', 'a2', 'a9', 'h'].map((n) => 'find-generic-password -a kiro-apikey -s keyflip:kiro-apikey:' + n));
-  } finally {
-    fs.rmSync(d, { recursive: true, force: true });
-  }
-});
+test(
+  'K7 run: --dry-run with a stand-in security touches only the four names',
+  { skip: process.platform === 'win32' },
+  function () {
+    const d = tmp();
+    try {
+      const log = path.join(d, 'calls.log');
+      const sec = path.join(d, 'security');
+      fs.writeFileSync(sec, '#!/bin/sh\necho "$*" >> "' + log + '"\nexit 1\n', { mode: 0o755 });
+      const script = fs
+        .readFileSync(path.join(ROOT, 'scripts', 'cleanup-old-test-keychain-items.sh'), 'utf8')
+        .replace('SEC=/usr/bin/security', 'SEC=' + sec);
+      const copy = path.join(d, 'c.sh');
+      fs.writeFileSync(copy, script);
+      const r = spawnSync('sh', [copy, '--dry-run'], { encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      const calls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
+      assert.deepEqual(
+        calls,
+        ['a1', 'a2', 'a9', 'h'].map((n) => 'find-generic-password -a kiro-apikey -s keyflip:kiro-apikey:' + n),
+      );
+    } finally {
+      fs.rmSync(d, { recursive: true, force: true });
+    }
+  },
+);
 
-test('K4: the fixed-path helper is not rebuilt for the same source and is rebuilt once when the source changes', { skip: !darwin }, function () {
-  const d = tmp();
-  try {
-    const kc = path.join(d, 'k.keychain-db');
-    spawnSync('/usr/bin/security', ['create-keychain', '-p', 'x', kc]);
-    const env = { KEYFLIP_CONFIG_DIR: path.join(d, 'cfg'), KEYFLIP_VCS: 'off', KEYFLIP_KEYCHAIN_FILE: kc, KEYFLIP_HELPER_DIR: path.join(d, 'h') };
-    const add = (n) => spawnSync(process.execPath, [path.join(ROOT, 'bin', 'keyflip.js'), 'kiro', 'apikey', 'add', n, '--key-file', '-', '--no-length'], { encoding: 'utf8', input: 'tk_x\n', env: Object.assign({}, process.env, env) });
-    let r = add('t1');
-    assert.equal(r.status, 0, r.stderr);
-    const bin = path.join(d, 'h', 'kfkc');
-    const m1 = fs.statSync(bin).mtimeMs;
-    r = add('t2');
-    assert.equal(r.status, 0, r.stderr);
-    assert.equal(fs.statSync(bin).mtimeMs, m1, 'rebuilt for the same source');
-    fs.appendFileSync(path.join(d, 'h', 'kfkc.c'), '\n// changed\n');
-    r = add('t3');
-    assert.equal(r.status, 0, r.stderr);
-    const m2 = fs.statSync(bin).mtimeMs;
-    assert.ok(m2 > m1, 'not rebuilt after the source changed');
-    r = add('t4');
-    assert.equal(fs.statSync(bin).mtimeMs, m2, 'rebuilt a second time');
-    spawnSync('/usr/bin/security', ['delete-keychain', kc]);
-  } finally {
-    fs.rmSync(d, { recursive: true, force: true });
-  }
-});
+test(
+  'K4: the fixed-path helper is not rebuilt for the same source and is rebuilt once when the source changes',
+  { skip: !darwin },
+  function () {
+    const d = tmp();
+    try {
+      const kc = path.join(d, 'k.keychain-db');
+      spawnSync('/usr/bin/security', ['create-keychain', '-p', 'x', kc]);
+      const env = {
+        KEYFLIP_CONFIG_DIR: path.join(d, 'cfg'),
+        KEYFLIP_VCS: 'off',
+        KEYFLIP_KEYCHAIN_FILE: kc,
+        KEYFLIP_HELPER_DIR: path.join(d, 'h'),
+      };
+      const add = (n) =>
+        spawnSync(
+          process.execPath,
+          [path.join(ROOT, 'bin', 'keyflip.js'), 'kiro', 'apikey', 'add', n, '--key-file', '-', '--no-length'],
+          { encoding: 'utf8', input: 'tk_x\n', env: Object.assign({}, process.env, env) },
+        );
+      let r = add('t1');
+      assert.equal(r.status, 0, r.stderr);
+      const bin = path.join(d, 'h', 'kfkc');
+      const m1 = fs.statSync(bin).mtimeMs;
+      r = add('t2');
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(fs.statSync(bin).mtimeMs, m1, 'rebuilt for the same source');
+      fs.appendFileSync(path.join(d, 'h', 'kfkc.c'), '\n// changed\n');
+      r = add('t3');
+      assert.equal(r.status, 0, r.stderr);
+      const m2 = fs.statSync(bin).mtimeMs;
+      assert.ok(m2 > m1, 'not rebuilt after the source changed');
+      r = add('t4');
+      assert.equal(fs.statSync(bin).mtimeMs, m2, 'rebuilt a second time');
+      spawnSync('/usr/bin/security', ['delete-keychain', kc]);
+    } finally {
+      fs.rmSync(d, { recursive: true, force: true });
+    }
+  },
+);

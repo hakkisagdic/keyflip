@@ -96,7 +96,10 @@ test('K2: a memory limit stops the run cleanly with the reason, and the next run
   assert.strictEqual(r1.stopped.reason, 'memory');
   assert.strictEqual(r1.stopped.phase, 'scan');
   assert.ok(r1.stopped.done >= 5 && r1.stopped.done < 12);
-  assert.ok(lines.some((l) => /memory guard/.test(l) && /resumes/.test(l)), 'the reason is logged');
+  assert.ok(
+    lines.some((l) => /memory guard/.test(l) && /resumes/.test(l)),
+    'the reason is logged',
+  );
   const rows1 = Object.keys(readManifest(ctx).sources).length;
   assert.ok(rows1 >= 4 && rows1 < 12, 'the finished conversations were saved: ' + rows1);
   assert.strictEqual(rows1, r1.indexed);
@@ -352,7 +355,13 @@ test('meta.json is written row by row but byte-identical to a one-shot JSON.stri
   sources['b'] = { id: 'b', chunkHashes: [] };
   sources['gone'] = undefined;
   const samples = [
-    { schemaVersion: 1, builtAt: null, embedding: null, stats: { sources: 2, byApp: { claude: { sources: 2 } } }, sources },
+    {
+      schemaVersion: 1,
+      builtAt: null,
+      embedding: null,
+      stats: { sources: 2, byApp: { claude: { sources: 2 } } },
+      sources,
+    },
     { schemaVersion: 1, sources: Object.create(null) },
     { schemaVersion: 1, only: 'sources are not first', sources: { x: { id: 'x' } }, tail: [1, 2, { a: [] }] },
     {},
@@ -365,7 +374,10 @@ test('meta.json is written row by row but byte-identical to a one-shot JSON.stri
 test('a built manifest on disk parses and equals what the build returned', async function () {
   const ctx = ctxFor();
   seedMany(ctx, 5);
-  const r = await convindex.build(ctx, { embed: true, post: async (_u, body) => ({ model: body.model, embeddings: body.input.map(() => Array(8).fill(0.5)) }) });
+  const r = await convindex.build(ctx, {
+    embed: true,
+    post: async (_u, body) => ({ model: body.model, embeddings: body.input.map(() => Array(8).fill(0.5)) }),
+  });
   const m = readManifest(ctx);
   assert.strictEqual(Object.keys(m.sources).length, 5);
   assert.strictEqual(m.stats.sources, r.stats.sources);

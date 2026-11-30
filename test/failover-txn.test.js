@@ -1149,7 +1149,10 @@ test('T14: failover verify --no-spend makes zero inference calls; --deep issues 
       }),
     ].join('\n') + '\n',
   );
-  fs.writeFileSync(path.join(ctx.configDir, '.keyflip-gateway.json'), JSON.stringify({ provider: 'keysmith-failover' }));
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.keyflip-gateway.json'),
+    JSON.stringify({ provider: 'keysmith-failover' }),
+  );
 
   const verifyCtxWarn = Object.assign({}, verifyCtxA, {
     listProcesses: () => [
@@ -1394,7 +1397,10 @@ test(
     fs.mkdirSync(ctx.appDataDir, { recursive: true });
     const deskCfg = path.join(ctx.appDataDir, 'claude_desktop_config.json');
     fs.writeFileSync(deskCfg, JSON.stringify({ deploymentMode: '3p' }));
-    fs.writeFileSync(path.join(ctx.configDir, '.keyflip-gateway.json'), JSON.stringify({ provider: 'keysmith-failover' }));
+    fs.writeFileSync(
+      path.join(ctx.configDir, '.keyflip-gateway.json'),
+      JSON.stringify({ provider: 'keysmith-failover' }),
+    );
 
     fs.chmodSync(ctx.claudeSettingsPath, 0o444);
     let rel;
@@ -1412,9 +1418,21 @@ test(
     // Every other step still ran and cleaned its target!
     assert.strictEqual(fs.existsSync(fosurface.envPath(ctx)), false, '.failover-env.json still cleaned');
     assert.strictEqual(fs.existsSync(fosurface.txnPath(ctx)), false, '.failover-txn.json still cleaned');
-    assert.strictEqual(fs.existsSync(path.join(ctx.configDir, failover.STATE_FILE)), false, '.failover-state.json still cleaned');
-    assert.strictEqual(fs.existsSync(path.join(ctx.configDir, '.keyflip-gateway.json')), false, '.keyflip-gateway.json still cleaned');
-    assert.strictEqual('deploymentMode' in JSON.parse(fs.readFileSync(deskCfg, 'utf8')), false, 'Desktop 3p still cleaned');
+    assert.strictEqual(
+      fs.existsSync(path.join(ctx.configDir, failover.STATE_FILE)),
+      false,
+      '.failover-state.json still cleaned',
+    );
+    assert.strictEqual(
+      fs.existsSync(path.join(ctx.configDir, '.keyflip-gateway.json')),
+      false,
+      '.keyflip-gateway.json still cleaned',
+    );
+    assert.strictEqual(
+      'deploymentMode' in JSON.parse(fs.readFileSync(deskCfg, 'utf8')),
+      false,
+      'Desktop 3p still cleaned',
+    );
     assert.ok(rel.cleaned.includes('.failover-state.json'));
   },
 );
@@ -1505,7 +1523,11 @@ test('T20: old 12 h expiry can no longer drop a gateway action without restore (
   });
   assert.strictEqual(r.state, 'none');
   assert.strictEqual(dr.readPending(ctx), null);
-  assert.strictEqual('deploymentMode' in JSON.parse(fs.readFileSync(mainCfg, 'utf8')), false, '3p restored despite >12h age');
+  assert.strictEqual(
+    'deploymentMode' in JSON.parse(fs.readFileSync(mainCfg, 'utf8')),
+    false,
+    '3p restored despite >12h age',
+  );
 });
 
 test('T30: end-to-end (engage -> tick -> verify -> off) with fake key ks_FAKE_GATEWAY_KEY_FOR_TESTS and fake OAuth/session tokens: grep stdout, stderr, logs/keyflip.log, events.jsonl, history, notifications, --json outputs, txn/state files -> zero hits', async function () {
@@ -1601,7 +1623,13 @@ test('T30: end-to-end (engage -> tick -> verify -> off) with fake key ks_FAKE_GA
   const badEng = await failover.engage(
     ctx,
     { from: 'alice' },
-    { fetch: gwFetch, keysmithConfig: ksPath, spawn: failSp.spawn, notify: noteFn, nowMs: 1700000080000 - 31 * 60 * 1000 },
+    {
+      fetch: gwFetch,
+      keysmithConfig: ksPath,
+      spawn: failSp.spawn,
+      notify: noteFn,
+      nowMs: 1700000080000 - 31 * 60 * 1000,
+    },
   );
   assert.strictEqual(badEng.ok, false);
 
@@ -1824,7 +1852,11 @@ test('A2: recoverCrashedTxn respects live pid & limit, missing backup does not d
   fs.unlinkSync(txnC.wrote[0].backup);
   const currentSettingsBytes = fs.readFileSync(ctxC.claudeSettingsPath, 'utf8');
   fosurface.rollbackTxn(ctxC, txnC, { at: t0 + 2000, ok: false, ms: 0, models: [], reason: 'test', costUsd: null });
-  assert.strictEqual(fs.existsSync(ctxC.claudeSettingsPath), true, 'settings.json must NOT be unlinked when backup is missing');
+  assert.strictEqual(
+    fs.existsSync(ctxC.claudeSettingsPath),
+    true,
+    'settings.json must NOT be unlinked when backup is missing',
+  );
   assert.strictEqual(fs.readFileSync(ctxC.claudeSettingsPath, 'utf8'), currentSettingsBytes);
 
   // (d) engage with a probe stub that, mid-probe, runs recoverCrashedTxn-with-force or deletes the txn file:
@@ -1841,7 +1873,10 @@ test('A2: recoverCrashedTxn respects live pid & limit, missing backup does not d
         }
       }
       setImmediate(function () {
-        rec.child.stdout.emit('data', JSON.stringify({ type: 'result', is_error: false, result: 'OK', total_cost_usd: 0.001 }));
+        rec.child.stdout.emit(
+          'data',
+          JSON.stringify({ type: 'result', is_error: false, result: 'OK', total_cost_usd: 0.001 }),
+        );
         rec.child.emit('close', 0);
       });
     });
@@ -2303,7 +2338,10 @@ test('B1: failover.release step 3 defers desktopgw.restore into deferred[] when 
   const prof = path.join(ctx.appDataDir, 'configLibrary', desktopgw.KEYFLIP_PROFILE_ID + '.json');
   const gwMeta = path.join(ctx.configDir, '.keyflip-gateway.json');
   fs.mkdirSync(path.dirname(prof), { recursive: true });
-  const runningBytes = '{\n  "deploymentMode": "3p",\n  "enterpriseConfig": { "activeConfigId": "' + desktopgw.KEYFLIP_PROFILE_ID + '" },\n  "preferences": { "sidebar": true }\n}\n';
+  const runningBytes =
+    '{\n  "deploymentMode": "3p",\n  "enterpriseConfig": { "activeConfigId": "' +
+    desktopgw.KEYFLIP_PROFILE_ID +
+    '" },\n  "preferences": { "sidebar": true }\n}\n';
   fs.writeFileSync(mainCfg, runningBytes);
   fs.writeFileSync(prof, JSON.stringify({ id: desktopgw.KEYFLIP_PROFILE_ID }));
   fs.writeFileSync(gwMeta, JSON.stringify({ provider: 'keysmith-failover', previousDeploymentMode: '1p' }));

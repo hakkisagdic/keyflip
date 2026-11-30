@@ -204,10 +204,7 @@ test('rules: K1-K4 rule answers, fallback when judge.js absent/throws, and shado
     assert.strictEqual(rules.ruleFor('K3', { pct: 45, prevPct: 40, resetOccurred: false }), 'normal');
 
     // K4: hard boundaries & safe quit confirm
-    assert.strictEqual(
-      rules.ruleFor('K4', { context: 'quit', buttons: ['Cancel', 'Quit Anyway'] }),
-      'safe-confirm',
-    );
+    assert.strictEqual(rules.ruleFor('K4', { context: 'quit', buttons: ['Cancel', 'Quit Anyway'] }), 'safe-confirm');
     assert.strictEqual(rules.ruleFor('K4', { hasSecureField: true, buttons: ['Quit'] }), 'needs-person');
     assert.strictEqual(rules.ruleFor('K4', { title: 'Verify it’s you', isChallenge: true }), 'needs-person');
     assert.strictEqual(rules.ruleFor('K4', { isLoginScreen: true, hasSsoOption: true }), 'sso');
@@ -311,7 +308,17 @@ test('turn wait is bounded', async function () {
 
 test('resume at each step', async function () {
   const steps = desktopflow.STEPS;
-  assert.deepStrictEqual(steps, ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify', 'resume', 'close']);
+  assert.deepStrictEqual(steps, [
+    'prepare',
+    'notice',
+    'turn_edge',
+    'quit',
+    'swap',
+    'open',
+    'verify',
+    'resume',
+    'close',
+  ]);
 
   for (let i = 0; i < steps.length; i++) {
     const killStep = steps[i];

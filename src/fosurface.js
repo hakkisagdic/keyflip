@@ -127,9 +127,7 @@ function chooseSurface(ctx, gatewayModelIds) {
     };
   }
   const served = Array.isArray(gatewayModelIds) ? gatewayModelIds : [];
-  const required = parseCsv(
-    cfg(ctx, 'failover.modelIds', 'claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5'),
-  );
+  const required = parseCsv(cfg(ctx, 'failover.modelIds', 'claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5'));
   if (!required.length) {
     return {
       surface: 'cli-launcher',
@@ -424,8 +422,7 @@ function recoverCrashedTxn(ctx, opts) {
   if (!ctx || !ctx.configDir) return { rolledBack: false };
   const txnRec = readTxn(ctx);
   if (!txnRec || txnRec.phase !== 'probing') return { rolledBack: false };
-  const nowMs =
-    opts.nowMs !== undefined ? opts.nowMs : ctx && ctx.nowMs !== undefined ? ctx.nowMs : Date.now();
+  const nowMs = opts.nowMs !== undefined ? opts.nowMs : ctx && ctx.nowMs !== undefined ? ctx.nowMs : Date.now();
   const pidAliveFn =
     typeof opts.pidAlive === 'function'
       ? opts.pidAlive
@@ -537,7 +534,12 @@ function supportsNoSessionPersistence(ctx, claudeBin, deps) {
   let binKey = claudeBin;
   try {
     const w = runFn('which', [claudeBin], undefined, { timeoutMs: 3000 });
-    const resolved = w && w.code === 0 ? String(w.stdout || '').trim().split('\n')[0] : '';
+    const resolved =
+      w && w.code === 0
+        ? String(w.stdout || '')
+            .trim()
+            .split('\n')[0]
+        : '';
     if (resolved) {
       const st = fs.statSync(resolved);
       binKey = resolved + ':' + Math.floor(st.mtimeMs);
@@ -578,9 +580,7 @@ function trashProbeTranscript(ctx, sessionId) {
 }
 
 function parseQuotaResetAt(text, nowMs) {
-  const m = /resets in\s+(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i.exec(
-    String(text || ''),
-  );
+  const m = /resets in\s+(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i.exec(String(text || ''));
   if (!m) return null;
   const d = m[1] ? parseInt(m[1], 10) : 0;
   const h = m[2] ? parseInt(m[2], 10) : 0;
@@ -633,8 +633,11 @@ function classifyProbeFailure(res, opts) {
     })
     .join(' ');
   const resetAt = parseQuotaResetAt(combined, opts.nowMs);
-  // eslint-disable-next-line no-control-regex
-  const safeText = redact(combined).replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const safeText = redact(combined)
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 
   let cls = 'other';
   if (/at most 128\b|too many tools/i.test(combined)) {
@@ -643,7 +646,9 @@ function classifyProbeFailure(res, opts) {
     cls = 'quota';
   } else if (/model_not_found|model not found|\b404\b/i.test(combined)) {
     cls = 'model-not-found';
-  } else if (/\b(401|403)\b|unauthorized|invalid[ _-]?api[ _-]?key|authentication[ _-]?error|forbidden/i.test(combined)) {
+  } else if (
+    /\b(401|403)\b|unauthorized|invalid[ _-]?api[ _-]?key|authentication[ _-]?error|forbidden/i.test(combined)
+  ) {
     cls = 'auth';
   }
 
@@ -780,8 +785,7 @@ async function probe(ctx, surface, deps) {
   const claudeBin = deps.claudeBin || 'claude';
   const noPersist = supportsNoSessionPersistence(ctx, claudeBin, deps);
   const timeoutSec = cfg(ctx, 'failover.probeTimeoutSeconds', 90);
-  const timeoutMs =
-    deps.timeoutMs !== undefined ? deps.timeoutMs : Math.max(1, Number(timeoutSec) || 90) * 1000;
+  const timeoutMs = deps.timeoutMs !== undefined ? deps.timeoutMs : Math.max(1, Number(timeoutSec) || 90) * 1000;
   const mcpCfg = String(cfg(ctx, 'failover.mcpConfig', '') || '').trim();
   const extraModels = parseCsv(cfg(ctx, 'failover.probeModels', 'sonnet'));
   const modelPlan = [null].concat(extraModels);
@@ -814,8 +818,7 @@ async function probe(ctx, surface, deps) {
     }
 
     const parsed = !res.timedOut && res.code === 0 ? parseClaudeJsonOutput(res.stdout) : null;
-    const resultText =
-      parsed && typeof parsed === 'object' && parsed.result !== undefined ? String(parsed.result) : '';
+    const resultText = parsed && typeof parsed === 'object' && parsed.result !== undefined ? String(parsed.result) : '';
     const isErr = !!(parsed && parsed.is_error);
     const passed = !res.timedOut && res.code === 0 && parsed && !isErr && /\bOK\b/.test(resultText);
 
@@ -1017,11 +1020,7 @@ async function checkDesktopLeak(ctx, deps) {
   if (!onCliSettings) return { leaked: false, pids: [] };
 
   const startedAfter =
-    txnRec && typeof txnRec.startedAt === 'number'
-      ? txnRec.startedAt
-      : st && typeof st.at === 'number'
-        ? st.at
-        : 0;
+    txnRec && typeof txnRec.startedAt === 'number' ? txnRec.startedAt : st && typeof st.at === 'number' ? st.at : 0;
   const alias = (st && st.alias) || cfg(ctx, 'failover.alias', 'claude-failover');
   const providerName = (st && st.provider) || cfg(ctx, 'failover.provider', 'keysmith-failover');
   const gwKeyHash = gatewayKeyHashOf(ctx, providerName);
@@ -1208,10 +1207,7 @@ async function scanGatewayProcesses(ctx, opts) {
     const env = proc.env;
     const matched = [];
 
-    if (
-      typeof env.ANTHROPIC_BASE_URL === 'string' &&
-      env.ANTHROPIC_BASE_URL.replace(/\/+$/, '') === gatewayUrl
-    ) {
+    if (typeof env.ANTHROPIC_BASE_URL === 'string' && env.ANTHROPIC_BASE_URL.replace(/\/+$/, '') === gatewayUrl) {
       matched.push('ANTHROPIC_BASE_URL');
     }
     const envKeys = Object.keys(env);

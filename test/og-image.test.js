@@ -25,8 +25,7 @@ const probePath = path.join(root, 'website', 'public', '_byteprobe.bin');
 if (fs.existsSync(probePath)) fs.unlinkSync(probePath);
 
 const rendered = renderOgImage();
-const png =
-  fs.existsSync(pngPath) && fs.readFileSync(pngPath).equals(rendered) ? rendered : writeOgImage(pngPath);
+const png = fs.existsSync(pngPath) && fs.readFileSync(pngPath).equals(rendered) ? rendered : writeOgImage(pngPath);
 const W = 1200;
 const H = 630;
 

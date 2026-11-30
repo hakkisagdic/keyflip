@@ -535,7 +535,7 @@ function sessionLivePid(ctx, row, opts) {
         const pr = procs[i];
         if (!pr || !pr.pid) continue;
         if (flagRe.test(String(pr.command || ''))) {
-          if ((opts.pidAlive || (ctx && ctx.pidAlive) ? alive(pr.pid) : true)) return pr.pid;
+          if (opts.pidAlive || (ctx && ctx.pidAlive) ? alive(pr.pid) : true) return pr.pid;
         }
       }
     }

@@ -227,13 +227,7 @@ function status(ctx, opts) {
     const org = (ck && ck.org) || null;
     const acct = isSigned && org ? orgOwner(ctx.configDir, org) || null : null;
     const email = acct ? profiles.email(ctx.configDir, acct) || null : null;
-    const label = acct
-      ? email || acct
-      : isSigned
-        ? org
-          ? org.slice(0, 8) + '…'
-          : 'signed in'
-        : 'not signed in';
+    const label = acct ? email || acct : isSigned ? (org ? org.slice(0, 8) + '…' : 'signed in') : 'not signed in';
     return {
       id: b.id,
       name: b.name,
