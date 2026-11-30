@@ -64,6 +64,33 @@ test('isValidName rejects reserved, traversal, and flag-like names', function ()
   });
 });
 
+test('isValidName matches reserved names and files case-insensitively', function () {
+  [
+    'Config',
+    'FLEET',
+    'Vault',
+    'Constructor',
+    '__PROTO__',
+    '__Proto__',
+    'Prototype',
+    'PROTOTYPE',
+    'CONSTRUCTOR',
+  ].forEach(function (n) {
+    assert.strictEqual(profiles.isValidName(n), false, n);
+  });
+  ['config', 'vault'].forEach(function (n) {
+    assert.strictEqual(profiles.isValidName(n), false, n);
+  });
+  ['alice', 'Bob2', 'a.b_c-1'].forEach(function (n) {
+    assert.strictEqual(profiles.isValidName(n), true, n);
+  });
+  profiles.RESERVED_FILES.forEach(function (n) {
+    assert.strictEqual(profiles.isValidName(n.toUpperCase()), false, n.toUpperCase());
+    const mixed = n[0].toUpperCase() + n.slice(1);
+    assert.strictEqual(profiles.isValidName(mixed), false, mixed);
+  });
+});
+
 // The phantom-account bug. `list()` decides "is this an account?" by looking at every top-level
 // <configDir>/*.json and subtracting RESERVED_FILES — so any NEW state file written straight into
 // configDir is an account until someone remembers to add its name here. Found live: `refresh-schedule`

@@ -269,12 +269,10 @@ function findTombstone(dir, emailAddr, accountUuid) {
 function isValidName(name) {
   // Reject RESERVED_FILES too: an inbound/imported account named e.g. 'fleet' would otherwise
   // overwrite keyflip's own <configDir>/fleet.json state (a hostile fleet save-account vector).
-  return (
-    typeof name === 'string' &&
-    NAME_RE.test(name) &&
-    RESERVED_NAMES.indexOf(name) === -1 &&
-    RESERVED_FILES.indexOf(name) === -1
-  );
+  // Match lowercased so case-insensitive macOS/Windows volumes cannot collide with state files.
+  if (typeof name !== 'string' || !NAME_RE.test(name)) return false;
+  const lower = name.toLowerCase();
+  return RESERVED_NAMES.indexOf(lower) === -1 && RESERVED_FILES.indexOf(lower) === -1;
 }
 
 /**
