@@ -310,7 +310,7 @@ function usage() {
   );
   print('  keyflip share <name> [--no-secrets]   make a keyflip:// link; import with `keyflip import`');
   print(
-    '  keyflip mcpreg [add|list|surfaces|enable|disable|import]   one MCP registry, projected into every agent keyflip can write',
+    '  keyflip mcpreg [add [--surfaces <ids|all>]|list [--json]|surfaces|enable|disable|import]   one MCP registry, projected into every agent keyflip can write',
   );
   print('  keyflip gateway use <provider> | off   route the Claude DESKTOP app through a provider gateway');
   print('  keyflip sync [push|pull|test] --url <webdav> --passphrase-file <f> [--allow-partial]');
@@ -4930,6 +4930,7 @@ function skipReason(r) {
     'skipped-no-config': 'no config file yet',
     'skipped-not-installed': 'agent not installed',
     'skipped-jsonc': 'opencode.jsonc has comments keyflip will not drop',
+    'skipped-restricted': 'restricted',
   };
   return map[r] || String(r).replace(/^skipped-/, '');
 }
@@ -4945,19 +4946,93 @@ function surfaceLine(ctx, r) {
   return style.dim('○ ' + name + skipReason('skipped-' + r.state) + '  ' + shortHome(ctx, r.path));
 }
 
+function parseMcpregAddArgs(args) {
+  const sep = args.indexOf('--');
+  if (sep === -1) return { usageError: true };
+  const head = args.slice(0, sep);
+  const cmdArr = args.slice(sep + 1);
+  if (!cmdArr.length || !cmdArr[0]) return { usageError: true };
+  const pos = [];
+  let hasSurfaces = false;
+  const rawSurfaces = [];
+  for (let i = 0; i < head.length; i++) {
+    const a = head[i];
+    if (a === '--surfaces') {
+      const v = head[++i];
+      if (!v || v.indexOf('-') === 0) return { usageError: true };
+      hasSurfaces = true;
+      rawSurfaces.push(v);
+    } else if (a.indexOf('--surfaces=') === 0) {
+      const v = a.slice('--surfaces='.length);
+      if (!v) return { usageError: true };
+      hasSurfaces = true;
+      rawSurfaces.push(v);
+    } else if (a.indexOf('-') === 0) {
+      return { usageError: true };
+    } else {
+      pos.push(a);
+    }
+  }
+  const name = pos[0];
+  if (!name) return { usageError: true };
+  let surfacesOpt;
+  if (hasSurfaces) {
+    const parts = rawSurfaces
+      .join(',')
+      .split(',')
+      .map(function (s) {
+        return s.trim();
+      })
+      .filter(Boolean);
+    if (!parts.length) return { usageError: true };
+    if (parts.length === 1 && parts[0] === 'all') {
+      surfacesOpt = null;
+    } else {
+      for (let i = 0; i < parts.length; i++) {
+        if (!mcpreg.targetById(parts[i])) {
+          return {
+            surfaceError:
+              "unknown MCP surface: '" + parts[i] + "' (known: " + mcpreg.TARGET_IDS.join(', ') + ', or all)',
+          };
+        }
+      }
+      surfacesOpt = parts;
+    }
+  }
+  return { name: name, command: cmdArr[0], args: cmdArr.slice(1), surfaces: surfacesOpt };
+}
+
 function cmdMcpreg(ctx, rest) {
   const sub = rest[0];
   const args = rest.slice(1);
   if (sub === 'add') {
-    const name = args.filter(function (a) {
-      return a.indexOf('-') !== 0;
-    })[0];
-    const sep = args.indexOf('--');
-    if (!name || sep === -1) return fail('usage: keyflip mcpreg add <name> -- <command> [args…]');
-    const cmdArr = args.slice(sep + 1);
-    mcpreg.add(ctx, name, { command: cmdArr[0], args: cmdArr.slice(1) });
+    const addUsage = 'usage: keyflip mcpreg add <name> [--surfaces <id[,id...]|all>] -- <command> [args…]';
+    const parsed = parseMcpregAddArgs(args);
+    if (parsed.usageError) {
+      fail(addUsage);
+      process.exitCode = 2;
+      return;
+    }
+    if (parsed.surfaceError) {
+      fail(parsed.surfaceError);
+      process.exitCode = 2;
+      return;
+    }
+    const entry = mcpreg.add(ctx, parsed.name, {
+      command: parsed.command,
+      args: parsed.args,
+      surfaces: parsed.surfaces,
+    });
+    const surfSuffix = entry.surfaces && entry.surfaces.length ? ' [surfaces: ' + entry.surfaces.join(', ') + ']' : '';
     print(
-      style.ok('✅') + " registered MCP server '" + name + "'  (enable it: keyflip mcpreg enable " + name + ' --all)',
+      style.ok('✅') +
+        " registered MCP server '" +
+        parsed.name +
+        "'" +
+        surfSuffix +
+        '  (enable it: keyflip mcpreg enable ' +
+        parsed.name +
+        ' --all)',
     );
     return;
   }
@@ -4965,14 +5040,18 @@ function cmdMcpreg(ctx, rest) {
     const items = mcpreg.list(ctx);
     const rows = mcpreg.surfaces(ctx);
     if (JSON_MODE) {
-      jsonOut({ servers: items, surfaces: rows });
+      jsonOut({ servers: mcpreg.listPublic(ctx, rows), surfaces: rows });
       return;
     }
     if (!items.length) {
       print('No MCP servers registered (add one: keyflip mcpreg add …).');
     } else {
       items.forEach(function (s) {
-        print('  ' + s.name + '   ' + s.command + ' ' + (s.args || []).join(' '));
+        const surfTag =
+          Array.isArray(s.surfaces) && s.surfaces.length
+            ? '  ' + style.dim('[surfaces: ' + s.surfaces.join(', ') + ']')
+            : '';
+        print('  ' + s.name + '   ' + s.command + ' ' + (s.args || []).join(' ') + surfTag);
       });
     }
     print('');
@@ -4994,30 +5073,101 @@ function cmdMcpreg(ctx, rest) {
     return;
   }
   if (sub === 'enable' || sub === 'disable') {
-    const name = args.filter(function (a) {
-      return a.indexOf('-') !== 0;
-    })[0];
-    if (!name) return fail('usage: keyflip mcpreg ' + sub + ' <name> [--surface <id>|--code|--desktop|--all]');
+    const toggleUsage = 'usage: keyflip mcpreg ' + sub + ' <name> [--surface <id>|--code|--desktop|--all]';
     const surfaces = [];
+    const pos = [];
+    let explicit = false;
     for (let i = 0; i < args.length; i++) {
-      if (args[i] === '--surface' && args[i + 1]) surfaces.push(args[i + 1]);
-      if (args[i] === '--code') surfaces.push('claude-code');
-      if (args[i] === '--desktop') surfaces.push('claude-desktop');
+      const a = args[i];
+      if (a === '--surface') {
+        if (!args[i + 1] || args[i + 1].indexOf('-') === 0) {
+          fail(toggleUsage);
+          process.exitCode = 2;
+          return;
+        }
+        explicit = true;
+        surfaces.push(args[++i]);
+      } else if (a.indexOf('--surface=') === 0) {
+        const val = a.slice('--surface='.length).trim();
+        if (!val) {
+          fail(toggleUsage);
+          process.exitCode = 2;
+          return;
+        }
+        explicit = true;
+        surfaces.push(val);
+      } else if (a === '--code') {
+        explicit = true;
+        surfaces.push('claude-code');
+      } else if (a === '--desktop') {
+        explicit = true;
+        surfaces.push('claude-desktop');
+      } else if (a === '--all') {
+        // keeps explicit false unless a specific surface was also named
+      } else if (a.indexOf('-') === 0) {
+        fail(toggleUsage);
+        process.exitCode = 2;
+        return;
+      } else {
+        pos.push(a);
+      }
+    }
+    const name = pos[0];
+    if (!name) {
+      fail(toggleUsage);
+      process.exitCode = 2;
+      return;
     }
     // No surface named = every surface this machine has. Writing only Claude's two left the
     // same server unconfigured in the other agents on the same machine — the whole point of a
     // registry is that you say it once.
-    const ids = surfaces.length ? surfaces : mcpreg.TARGET_IDS;
-    ids.forEach(function (s) {
-      const r = mcpreg.setEnabled(ctx, name, s, sub === 'enable');
+    const ids = explicit ? surfaces : mcpreg.TARGET_IDS;
+    if (sub === 'enable' && explicit) {
+      const def = mcpreg.readReg(ctx)[name];
+      if (def && Array.isArray(def.surfaces) && def.surfaces.length > 0) {
+        for (let i = 0; i < ids.length; i++) {
+          if (mcpreg.targetById(ids[i]) && def.surfaces.indexOf(ids[i]) === -1) {
+            fail(
+              "MCP server '" +
+                name +
+                "' is restricted to surfaces [" +
+                def.surfaces.join(', ') +
+                "]; cannot enable on '" +
+                ids[i] +
+                "'",
+            );
+            process.exitCode = 3;
+            return;
+          }
+        }
+      }
+    }
+    for (let i = 0; i < ids.length; i++) {
+      const s = ids[i];
+      let r;
+      try {
+        r = mcpreg.setEnabled(ctx, name, s, sub === 'enable');
+      } catch (e) {
+        if (e && e.code === 'E_SURFACE_RESTRICTED') {
+          if (!explicit) {
+            r = 'skipped-restricted';
+          } else {
+            fail(e.message);
+            process.exitCode = 3;
+            return;
+          }
+        } else {
+          throw e;
+        }
+      }
       print(
         '  ' +
           s +
           ': ' +
           (r === 'applied' ? (sub === 'enable' ? 'enabled' : 'disabled') : 'skipped (' + skipReason(r) + ')'),
       );
-    });
-    if (surfaces.length === 0) {
+    }
+    if (!explicit) {
       const gaps = mcpreg.surfaces(ctx).filter(function (r) {
         return r.supported === false;
       });

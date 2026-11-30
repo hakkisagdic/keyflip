@@ -3458,22 +3458,23 @@ const TOOLS = [
     name: 'keyflip_mcpreg_list',
     title: 'List registered MCP servers and the surfaces keyflip can write',
     description:
-      'List the MCP servers keyflip has registered, plus every surface it knows how to project them into: ' +
-      'claude-code, claude-desktop, cursor, kiro, gemini, devin (Devin Desktop / Windsurf) and opencode — each with ' +
+      'List the MCP servers keyflip has registered (redacted: command basename, surfaces allow-list, enabledOn, and envNames; env values are never returned), plus every surface it knows how to project them into: ' +
+      'claude-code, claude-desktop, cursor, kiro, gemini, command-code, devin (Devin Desktop / Windsurf) and opencode — each with ' +
       'its config path, state (ready / no-config / not-installed / jsonc / unreadable) and the servers it currently ' +
       'carries. Agents keyflip cannot write safely (codex TOML, the Continue array shape, copilot repo scope) are ' +
       'returned as supported:false WITH the reason — never silently omitted. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
-      return { servers: _mcpreg.list(ctx), surfaces: _mcpreg.surfaces(ctx) };
+      const rows = _mcpreg.surfaces(ctx);
+      return { servers: _mcpreg.listPublic(ctx, rows), surfaces: rows };
     },
   },
   {
     name: 'keyflip_mcpreg_set',
     title: 'Register/update a third-party MCP server',
     description:
-      "Register (or update) a named MCP server definition (command + args + env) in keyflip's registry so it can be enabled on Claude Code / Desktop. Mutating — ask the user, then confirm=true.",
+      "Register (or update) a named MCP server definition (command + args + env + optional surfaces allow-list) in keyflip's registry so it can be enabled on allowed surfaces. Mutating — ask the user, then confirm=true.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -3481,6 +3482,11 @@ const TOOLS = [
         command: { type: 'string' },
         args: { type: 'array', items: { type: 'string' } },
         env: { type: 'object', additionalProperties: { type: 'string' } },
+        surfaces: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional allow-list of surface ids (pass [] to clear; omit to keep existing).',
+        },
         confirm: confirmProp.confirm,
       },
       required: ['name', 'command', 'confirm'],
@@ -3496,11 +3502,19 @@ const TOOLS = [
           command: String(args.command),
           args: args.args || [],
           env: args.env || {},
+          surfaces: args.surfaces,
         });
       } finally {
         l.release();
       }
-      return { registered: String(args.name), entry: e };
+      return {
+        registered: String(args.name),
+        entry: {
+          command: _mcpreg.commandBasename(e.command),
+          surfaces: Array.isArray(e.surfaces) && e.surfaces.length ? e.surfaces.slice() : null,
+          envNames: Object.keys(e.env || {}).sort(),
+        },
+      };
     },
   },
   {
@@ -3508,8 +3522,9 @@ const TOOLS = [
     title: 'Enable/disable a registered MCP server on one surface or all',
     description:
       'Enable or disable a registered MCP server on a surface. Surfaces: claude-code, claude-desktop, cursor, kiro, ' +
-      'gemini, devin, opencode — or "all" for every surface this machine has (a surface whose agent is absent reports ' +
-      'skipped, it is not an error). Each surface keeps its own shape: opencode gets {type:local, command:[argv], ' +
+      'gemini, command-code, devin, opencode — or "all" for every surface this machine has (an absent agent or surface ' +
+      'outside the entry allow-list reports skipped when surface="all"; an explicit disallowed surface is refused). ' +
+      'Each surface keeps its own shape: opencode gets {type:local, command:[argv], ' +
       'environment}, the rest get {command, args, env}; only the named entry is touched and a corrupt config aborts ' +
       'instead of being overwritten. Mutating (writes the target app config) — ask the user, then confirm=true.',
     inputSchema: {
@@ -3518,7 +3533,7 @@ const TOOLS = [
         name: { type: 'string' },
         surface: {
           type: 'string',
-          description: 'claude-code | claude-desktop | cursor | kiro | gemini | devin | opencode | all',
+          description: 'claude-code | claude-desktop | cursor | kiro | gemini | command-code | devin | opencode | all',
         },
         enabled: { type: 'boolean' },
         confirm: confirmProp.confirm,
@@ -3530,12 +3545,21 @@ const TOOLS = [
     run: async function (ctx, args) {
       needConfirm(args);
       const surface = String(args.surface);
-      const ids = surface === 'all' ? _mcpreg.TARGET_IDS : [surface];
+      const isAll = surface === 'all';
+      const ids = isAll ? _mcpreg.TARGET_IDS : [surface];
       const l = await lock.acquire(ctx.configDir);
       const results = {};
       try {
         ids.forEach(function (id) {
-          results[id] = _mcpreg.setEnabled(ctx, String(args.name), id, !!args.enabled);
+          try {
+            results[id] = _mcpreg.setEnabled(ctx, String(args.name), id, !!args.enabled);
+          } catch (e) {
+            if (isAll && e && e.code === 'E_SURFACE_RESTRICTED') {
+              results[id] = 'skipped-restricted';
+            } else {
+              throw e;
+            }
+          }
         });
       } finally {
         l.release();
