@@ -416,3 +416,23 @@ test('run: r triggers a refresh via the injected onRefresh', async function () {
   assert.strictEqual(refreshed, 1);
   assert.ok(out.data.indexOf('refreshed') !== -1);
 });
+
+test('render: the usage view shows an EVREN row with bar and reset text', function () {
+  const st = baseState({
+    view: 'usage',
+    providerUsage: [
+      {
+        id: 'evren',
+        label: 'EVREN (keysmith)',
+        present: true,
+        status: 'ok',
+        windows: [
+          { name: 'requests', usedPct: 75, human: 'resets in 6m' },
+          { name: 'tokens', usedPct: 50, human: 'resets in 8h' },
+        ],
+      },
+    ],
+  });
+  const f = tui.render(st, { width: 100, height: 20 });
+  assert.ok(/EVREN/.test(f) && /75%/.test(f) && /requests/.test(f) && /resets in 6m/.test(f), 'EVREN row rendered');
+});

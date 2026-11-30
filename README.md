@@ -169,7 +169,7 @@ keyflip doctor                # health check: secrets-in-git, orphaned sessions,
                               #   add --history to also scan every blob keyflip ever committed for a reachable secret
 keyflip backup now|list|restore <n>   # snapshot keyflip metadata (no secrets)
 keyflip usage --history       # per-account usage trend + failover events
-keyflip usage --providers     # usage/limits across OTHER AI tools on this machine (Codex/Gemini/Cursor/Copilot/OpenRouter + Claude) — the CodexBar-style monitor
+keyflip usage --providers     # usage/limits across OTHER AI tools on this machine (Codex/Gemini/Cursor/Copilot/OpenRouter + Claude, and EVREN and other OpenAI-compatible sources from the x-ratelimit-* headers keysmith records) — the CodexBar-style monitor
 keyflip quota [--json]        # unified quota table across Claude, Antigravity pools, API credits (whole numbers), and local providers (used shown first)
 keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   # record a UI or manual quota reading
 keyflip exceptions [--open] [--json]   # exception log for agents (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)

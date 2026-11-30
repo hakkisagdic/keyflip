@@ -570,3 +570,132 @@ test('registry: get() is null-prototype safe and unknown id -> null', function (
 function makeReadyCtx(ctx) {
   return ctx;
 }
+
+// ---------------------------------------------------------------------------
+// evren + keysmith-limits (x-ratelimit-* file written by keysmith; no network)
+// ---------------------------------------------------------------------------
+const RL_REL = path.join('.polyctl', 'keysmith', 'ratelimits.json');
+function rlEntry(over) {
+  return Object.assign(
+    {
+      source: 'evren',
+      captured_at: new Date(NOW_MS).toISOString(),
+      limit_requests: 100,
+      remaining_requests: 25,
+      reset_requests: '6m0s',
+      limit_tokens: 1000,
+      remaining_tokens: 500,
+      reset_tokens: '32216s',
+      raw_headers: { 'x-ratelimit-limit-requests': '100', authorization: 'SHOULD-NOT-LEAK' },
+    },
+    over || {},
+  );
+}
+function noNan(v) {
+  assert.ok(!/NaN|undefined/.test(JSON.stringify(v)), 'no NaN/undefined in output');
+}
+
+test('evren: fresh file -> requests 75% (reset 6m) then tokens 50%, headers filtered', async function () {
+  const ctx = makeCtx();
+  write(ctx, RL_REL, { evren: rlEntry() });
+  const r = await prov.readOne(ctx, 'evren', deps());
+  assertNormalizedRead(r);
+  assert.strictEqual(r.status, 'ok');
+  assert.deepStrictEqual(
+    r.windows.map(function (w) {
+      return [w.name, w.usedPct];
+    }),
+    [
+      ['requests', 75],
+      ['tokens', 50],
+    ],
+  );
+  assert.strictEqual(r.windows[0].human, 'resets in 6m');
+  assert.deepStrictEqual(Object.keys(r.raw.headers), ['x-ratelimit-limit-requests']);
+  noNan(r);
+});
+
+test('evren: array layout is accepted too', async function () {
+  const ctx = makeCtx();
+  write(ctx, RL_REL, [rlEntry()]);
+  const r = await prov.readOne(ctx, 'evren', deps());
+  assert.strictEqual(r.windows[0].usedPct, 75);
+});
+
+test('evren: stale over 24h -> unknown with raw.ageSeconds and no windows', async function () {
+  const ctx = makeCtx();
+  write(ctx, RL_REL, { evren: rlEntry({ captured_at: new Date(NOW_MS - 25 * 3600 * 1000).toISOString() }) });
+  const r = await prov.readOne(ctx, 'evren', deps());
+  assert.strictEqual(r.status, 'unknown');
+  assert.deepStrictEqual(r.windows, []);
+  assert.strictEqual(r.raw.ageSeconds, 25 * 3600);
+});
+
+test('evren: file missing -> absent from readAll, others unaffected', async function () {
+  const ctx = makeCtx();
+  const all = await prov.readAll(ctx, deps());
+  assert.ok(!all.some((p) => p.id === 'evren' || p.id === 'keysmith-limits'));
+});
+
+test('evren: malformed files never throw and never print NaN', async function () {
+  const bad = [
+    'not json{',
+    '[]',
+    '[1,2]',
+    '"x"',
+    { evren: rlEntry({ limit_requests: 'abc', remaining_requests: 'x', limit_tokens: '9', remaining_tokens: [] }) },
+    { evren: rlEntry({ limit_requests: 0, limit_tokens: -5 }) },
+    { evren: rlEntry({ captured_at: 'garbage' }) },
+    { evren: 'str' },
+  ];
+  for (const b of bad) {
+    const ctx = makeCtx();
+    write(ctx, RL_REL, b);
+    const all = await prov.readAll(ctx, deps());
+    all
+      .filter((p) => p.id === 'evren' || p.id === 'keysmith-limits')
+      .forEach(function (p) {
+        assertNormalizedRead(p);
+        assert.strictEqual(p.status, 'unknown');
+        noNan(p);
+      });
+  }
+});
+
+test('evren: fresh 429 state (remaining 0) -> usedPct 100, throttled', async function () {
+  const ctx = makeCtx();
+  write(ctx, RL_REL, { evren: rlEntry({ remaining_requests: 0, reset_requests: '30s' }) });
+  const r = await prov.readOne(ctx, 'evren', deps());
+  assert.strictEqual(r.status, 'throttled');
+  assert.strictEqual(r.windows[0].usedPct, 100);
+  assert.strictEqual(r.windows[0].human, 'resets in <1m');
+});
+
+test('keysmith-limits: lists other sources only, evren keeps its own row', async function () {
+  const ctx = makeCtx();
+  write(ctx, RL_REL, { evren: rlEntry(), other: rlEntry({ source: 'other', remaining_requests: 10 }) });
+  const all = await prov.readAll(ctx, deps());
+  const ids = all.map((p) => p.id);
+  assert.ok(ids.includes('evren') && ids.includes('keysmith-limits'));
+  const k = all.find((p) => p.id === 'keysmith-limits');
+  assert.strictEqual(k.windows[0].usedPct, 90);
+  assert.deepStrictEqual(
+    k.raw.sources.map((s) => s.source),
+    ['other'],
+  );
+});
+
+test('parseResetDuration: Go durations, plain seconds, garbage', function () {
+  const p = prov.parseResetDuration;
+  assert.strictEqual(p('6m0s'), 360000);
+  assert.strictEqual(p('32216s'), 32216000);
+  assert.strictEqual(p('1h2m3s'), 3723000);
+  assert.strictEqual(p('250ms'), 250);
+  assert.strictEqual(p('90'), 90000);
+  assert.strictEqual(p(90), 90000);
+  assert.strictEqual(p(''), null);
+  assert.strictEqual(p('soon'), null);
+  assert.strictEqual(p('5x'), null);
+  assert.strictEqual(p(null), null);
+  assert.strictEqual(p(-3), null);
+});
