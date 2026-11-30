@@ -675,6 +675,188 @@ const antigravityProvider = {
   },
 };
 
+// ===========================================================================
+// PROVIDERS: evren + keysmith-limits — FILE (no network, no key read).
+// ---------------------------------------------------------------------------
+// keysmith records the x-ratelimit-* response headers of every upstream call to
+//   ~/.polyctl/keysmith/ratelimits.json
+// one object per source id: { source, model?, captured_at, limit_requests,
+// remaining_requests, reset_requests, limit_tokens, remaining_tokens,
+// reset_tokens, raw_headers }. The reader accepts BOTH a map keyed by source id
+// ({ "<source>": {...} }) and an array of objects carrying `source`, so the file
+// layout may differ without breaking us. Only the numeric fields and the
+// x-ratelimit-* names inside raw_headers ever reach `raw`.
+// ===========================================================================
+const RATELIMITS_REL = path.join('.polyctl', 'keysmith', 'ratelimits.json');
+const RATELIMITS_STALE_SECONDS = 24 * 3600;
+
+// Parse a Go-style duration ("6m0s", "1h2m3s", "250ms", "32216s") or plain
+// seconds ("90", 90) into milliseconds. null on empty / garbage / negative.
+function parseResetDuration(v) {
+  if (typeof v === 'number') return isFinite(v) && v >= 0 ? v * 1000 : null;
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  if (!s) return null;
+  if (/^\d+(\.\d+)?$/.test(s)) return parseFloat(s) * 1000;
+  const re = /(\d+(?:\.\d+)?)(ms|h|m|s)/g;
+  const mult = { h: 3600000, m: 60000, s: 1000, ms: 1 };
+  let total = 0;
+  let pos = 0;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    if (m.index !== pos) return null;
+    total += parseFloat(m[1]) * mult[m[2]];
+    pos = re.lastIndex;
+  }
+  if (pos !== s.length || pos === 0) return null;
+  return total;
+}
+
+function ratelimitEntries(ctx) {
+  const abs = homePath(ctx, RATELIMITS_REL);
+  if (!existsAbs(abs)) return { exists: false, entries: null };
+  const data = readJson(abs);
+  const out = [];
+  if (Array.isArray(data)) {
+    data.forEach(function (e) {
+      if (isObj(e) && typeof e.source === 'string' && e.source) out.push(e);
+    });
+  } else if (isObj(data)) {
+    Object.keys(data).forEach(function (k) {
+      const e = data[k];
+      if (!isObj(e)) return;
+      out.push(Object.assign({}, e, { source: typeof e.source === 'string' && e.source ? e.source : k }));
+    });
+  } else {
+    return { exists: true, entries: null };
+  }
+  return { exists: true, entries: out };
+}
+
+function ratelimitWindow(name, limit, remaining, reset, capturedMs, deps) {
+  const lim = num(limit);
+  const rem = num(remaining);
+  if (lim === null || lim <= 0 || rem === null || rem < 0) return null;
+  const used = 100 - (Math.min(rem, lim) / lim) * 100;
+  const dur = parseResetDuration(reset);
+  return makeWindow(name, used, dur === null ? null : { ms: capturedMs + dur }, deps);
+}
+
+function ratelimitRead(entry, deps) {
+  const nowMs = deps.now();
+  const capturedMs = typeof entry.captured_at === 'string' ? Date.parse(entry.captured_at) : NaN;
+  if (isNaN(capturedMs))
+    return { status: 'unknown', windows: [], raw: { source: entry.source, reason: 'bad captured_at' } };
+  const ageSeconds = Math.max(0, Math.round((nowMs - capturedMs) / 1000));
+  const raw = { source: entry.source, capturedAt: new Date(capturedMs).toISOString(), ageSeconds: ageSeconds };
+  if (typeof entry.model === 'string') raw.model = entry.model;
+  if (isObj(entry.raw_headers)) {
+    const h = {};
+    Object.keys(entry.raw_headers).forEach(function (k) {
+      const v = entry.raw_headers[k];
+      if (/^x-ratelimit-/i.test(k) && (typeof v === 'string' || typeof v === 'number')) h[k.toLowerCase()] = v;
+    });
+    raw.headers = h;
+  }
+  if (ageSeconds > RATELIMITS_STALE_SECONDS) return { status: 'unknown', windows: [], raw: raw };
+  const windows = [];
+  const rq = ratelimitWindow(
+    'requests',
+    entry.limit_requests,
+    entry.remaining_requests,
+    entry.reset_requests,
+    capturedMs,
+    deps,
+  );
+  const tk = ratelimitWindow(
+    'tokens',
+    entry.limit_tokens,
+    entry.remaining_tokens,
+    entry.reset_tokens,
+    capturedMs,
+    deps,
+  );
+  if (rq) windows.push(rq);
+  if (tk) windows.push(tk);
+  if (!windows.length) return { status: 'unknown', windows: [], raw: raw };
+  const throttled = windows.some(function (w) {
+    return w.usedPct === 100;
+  });
+  return { status: throttled ? 'throttled' : 'ok', windows: windows, raw: raw };
+}
+
+const evrenProvider = {
+  id: 'evren',
+  label: 'EVREN (keysmith)',
+  kind: 'file',
+  detect: function (ctx) {
+    const r = ratelimitEntries(ctx);
+    if (!r.exists) return { present: false };
+    if (!r.entries) return { present: true }; // malformed file: show as unknown
+    return {
+      present: r.entries.some(function (e) {
+        return e.source === 'evren';
+      }),
+    };
+  },
+  read: async function (ctx, deps) {
+    const r = ratelimitEntries(ctx);
+    if (!r.entries) return { status: 'unknown', windows: [] };
+    const e = r.entries.find(function (x) {
+      return x.source === 'evren';
+    });
+    return e ? ratelimitRead(e, deps) : { status: 'unknown', windows: [] };
+  },
+};
+
+// Every OTHER source in the file (evren has its own row).
+const keysmithLimitsProvider = {
+  id: 'keysmith-limits',
+  label: 'Keysmith limits',
+  kind: 'file',
+  detect: function (ctx) {
+    const r = ratelimitEntries(ctx);
+    return {
+      present:
+        !!r.entries &&
+        r.entries.some(function (e) {
+          return e.source !== 'evren';
+        }),
+    };
+  },
+  read: async function (ctx, deps) {
+    const r = ratelimitEntries(ctx);
+    const list = (r.entries || []).filter(function (e) {
+      return e.source !== 'evren';
+    });
+    if (!list.length) return { status: 'unknown', windows: [] };
+    // One row per provider id: report the most constrained source, list all in raw.
+    const reads = list.map(function (e) {
+      return ratelimitRead(e, deps);
+    });
+    const live = reads.filter(function (x) {
+      return x.windows.length;
+    });
+    const best = live.length
+      ? live.reduce(function (a, b) {
+          return Math.max.apply(null, b.windows.map(wp)) > Math.max.apply(null, a.windows.map(wp)) ? b : a;
+        })
+      : reads[0];
+    return {
+      status: best.status,
+      windows: best.windows,
+      raw: {
+        sources: reads.map(function (x) {
+          return x.raw;
+        }),
+      },
+    };
+    function wp(w) {
+      return w.usedPct === null ? -1 : w.usedPct;
+    }
+  },
+};
+
 // ---------------------------------------------------------------------------
 // REGISTRY
 // ---------------------------------------------------------------------------
@@ -687,6 +869,8 @@ const PROVIDERS = [
   cursorProvider,
   copilotProvider,
   claudeProvider,
+  evrenProvider,
+  keysmithLimitsProvider,
 ];
 
 const BY_ID = Object.create(null);
@@ -793,6 +977,7 @@ export {
   humanizeUntil,
   makeWindow,
   normalizeRead,
+  parseResetDuration,
   codexParseSnapshot,
   geminiParse,
 };

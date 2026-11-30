@@ -1938,3 +1938,41 @@ test('MCP keyflip_memory_check_dir: read-only, detects findings, leaks no file c
     beforeStat,
   );
 });
+
+test('keyflip_provider_usage lists the evren entry from the keysmith ratelimits file (no network)', async function () {
+  const ctx = makeCtx();
+  const abs = path.join(ctx.home, '.polyctl', 'keysmith', 'ratelimits.json');
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(
+    abs,
+    JSON.stringify({
+      evren: {
+        source: 'evren',
+        captured_at: new Date().toISOString(),
+        limit_requests: 100,
+        remaining_requests: 25,
+        reset_requests: '6m0s',
+        limit_tokens: 1000,
+        remaining_tokens: 500,
+        reset_tokens: '6m0s',
+      },
+    }),
+  );
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = function () {
+    throw new Error('network call attempted');
+  };
+  try {
+    const t = _mcp.TOOLS.find((x) => x.name === 'keyflip_provider_usage');
+    const r = await t.run(ctx, {});
+    const e = r.providers.find((p) => p.id === 'evren');
+    assert.ok(e, 'evren entry present');
+    assert.deepStrictEqual(
+      e.windows.map((w) => w.name),
+      ['requests', 'tokens'],
+    );
+    assert.strictEqual(e.windows[0].usedPct, 75);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
