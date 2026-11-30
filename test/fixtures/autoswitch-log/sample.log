@@ -1,0 +1,12 @@
+[09:00:00] demo-a: 42% used - ok
+[09:05:00] demo-b: 18% used — ok
+[09:10:00] demo-a: 68% used - ok
+[09:15:00] usage unknown (usage endpoint throttled, next check after 09:20:00) - waiting
+[09:21:00] demo-a: 95% used - ok
+[09:21:05] desktop: deferred - Desktop Claude Code session(s) working: task-one, task-two
+[09:26:00] desktop: deferred - Desktop Claude Code session(s) working: task-one
+[09:31:00] switched: demo-a -> demo-b (usage crossed 95%)
+[09:36:00] demo-b: 54% used - ok
+[09:41:00] demo-c: 22% used - ok
+[09:46:00] threshold crossed but no other account is available
+[09:51:00] Claude Code hit the weekly limit (resets Dec 10 09:00) - no account with headroom
