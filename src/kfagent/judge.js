@@ -214,7 +214,6 @@ async function readJsonWithTimeout(res, timeoutMs) {
       err.name = 'TimeoutError';
       reject(err);
     }, timeoutMs);
-    if (timer && typeof timer.unref === 'function') timer.unref();
   });
   try {
     const rawText = await Promise.race([
@@ -361,7 +360,6 @@ async function judgeDetailed(point, state, opts) {
       err.name = 'TimeoutError';
       reject(err);
     }, timeoutMs);
-    if (timer && typeof timer.unref === 'function') timer.unref();
   });
 
   let res;
