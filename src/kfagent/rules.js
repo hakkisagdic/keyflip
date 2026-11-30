@@ -161,11 +161,16 @@ async function decide(point, state, opts) {
 
   let rawAnswer;
   try {
-    rawAnswer = await mod.judge(point, state, {
+    const judgeOpts = {
       model: modelId,
       endpoint: endpoint,
       timeoutMs: timeoutMs,
-    });
+    };
+    const fetchFn = opts.fetch || (opts.ctx && opts.ctx.fetch);
+    if (typeof fetchFn === 'function') judgeOpts.fetch = fetchFn;
+    if (opts.arm) judgeOpts.arm = opts.arm;
+    if (opts.apiKey) judgeOpts.apiKey = opts.apiKey;
+    rawAnswer = await mod.judge(point, state, judgeOpts);
   } catch {
     return base;
   }
