@@ -159,6 +159,7 @@ import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
+import * as _convscrub from './convscrub.js';
 import * as _profanity from './profanity.js';
 import * as _profanityModel from './profanity-model.js';
 import * as _profanityModelInstall from './profanity-model-install.js';
@@ -8916,6 +8917,7 @@ const CONV_USAGE = [
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
+  '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
   '       keyflip conv forget <id> [--confirm]   remove one conversation from the index (without --confirm it only shows what it would remove)',
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
@@ -8956,6 +8958,10 @@ const CONV_VALUE_FLAGS = [
   '--search',
   '--interval',
   '--account',
+  '--include-cwd',
+  '--exclude-cwd',
+  '--cwd-list',
+  '--dedupe-chunks',
 ];
 
 function convClip(s, n) {
@@ -9945,7 +9951,99 @@ async function cmdConv(ctx, rest) {
     const all = args.indexOf('--all') !== -1;
     const obsidian = args.indexOf('--obsidian') !== -1;
     const out = flagVal(args, '--out');
-    const format = flagVal(args, '--format') || 'md';
+    const formatRaw = flagVal(args, '--format');
+    const scrubOpts = _convscrub.parseScrubArgs(args);
+    const scrubFail = (msg, code) => {
+      fail(msg);
+      process.exitCode = code;
+    };
+    if (!scrubOpts.scrub) {
+      if (scrubOpts.hasScrubFlags || scrubOpts.error) {
+        return scrubFail(
+          scrubOpts.error ||
+            '--include-cwd, --exclude-cwd, --cwd-list, --require-cwd and --dedupe-chunks require --scrub',
+          2,
+        );
+      }
+    } else {
+      if (scrubOpts.error) return scrubFail(scrubOpts.error, 2);
+      if (args.indexOf('--no-redact') !== -1) return scrubFail('--scrub cannot be combined with --no-redact', 2);
+      if (obsidian) return scrubFail('--scrub cannot be combined with --obsidian', 2);
+      if (!all || ref) return scrubFail('--scrub requires --all', 2);
+      if (formatRaw != null && String(formatRaw).toLowerCase() !== 'json') {
+        return scrubFail('--scrub only supports --format json', 2);
+      }
+      let includeCwd = scrubOpts.includeCwd.slice();
+      let excludeCwd = scrubOpts.excludeCwd.slice();
+      if (scrubOpts.cwdList) {
+        try {
+          const list = _convscrub.loadCwdList(scrubOpts.cwdList);
+          includeCwd = includeCwd.concat(list.include);
+          excludeCwd = excludeCwd.concat(list.exclude);
+        } catch (e) {
+          return scrubFail('cannot read --cwd-list: ' + ((e && e.message) || String(e)), 2);
+        }
+      }
+      const cat = _convindex.catalog(ctx, f);
+      if (scrubOpts.dedupeChunks != null && !cat.indexed) {
+        return scrubFail('--dedupe-chunks requires a conversation index (run: keyflip conv index --no-embed)', 2);
+      }
+      const srcs = _conversations.discover(ctx, {});
+      const byKey = Object.create(null);
+      srcs.forEach(function (s) {
+        byKey[_conversations.sourceKey(s)] = s;
+        const rp = path.resolve(s.path);
+        if (!byKey[rp]) byKey[rp] = s;
+      });
+      const loadConv = function (row) {
+        const src = row.path ? byKey[_conversations.sourceKey(row)] || byKey[path.resolve(row.path)] : null;
+        return src ? _conversations.load(ctx, src, {}) : _convindex.loadFromIndex(ctx, row.id);
+      };
+      let res;
+      try {
+        res = _convscrub.scrubExport(ctx, cat.conversations, loadConv, {
+          out: out || path.join(process.cwd(), 'keyflip-conversations'),
+          includeCwd: includeCwd,
+          excludeCwd: excludeCwd,
+          requireCwd: scrubOpts.requireCwd,
+          dedupeChunks: scrubOpts.dedupeChunks,
+          toolVersion: VERSION,
+          now: ctx.now ? ctx.now() : undefined,
+        });
+      } catch (e) {
+        return scrubFail((e && e.message) || String(e), 2);
+      }
+      if (JSON_MODE) {
+        jsonOut({
+          dir: res.dir,
+          jsonl: res.jsonl,
+          manifestPath: res.manifestPath,
+          manifest: res.manifest,
+        });
+      } else {
+        print(
+          style.ok('✅') +
+            ' scrubbed export: ' +
+            res.manifest.exported +
+            ' conversation(s) -> ' +
+            res.jsonl +
+            ' (manifest: ' +
+            res.manifestPath +
+            ')',
+        );
+        if (res.manifest.skipped.residual > 0) {
+          process.stderr.write(
+            style.warn('·') +
+              ' skipped ' +
+              res.manifest.skipped.residual +
+              ' conversation(s) due to residual secret/PII findings\n',
+          );
+        }
+      }
+      if (res.exitCode) process.exitCode = res.exitCode;
+      return;
+    }
+    const format = formatRaw || 'md';
     if (['md', 'html', 'json'].indexOf(format) === -1) return fail("unknown --format '" + format + "' (md|html|json)");
     if (obsidian) {
       if (!out)
