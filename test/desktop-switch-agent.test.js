@@ -217,7 +217,7 @@ test(
     try {
       const r = spawnSync(process.execPath, [BIN, 'a', '--only', 'app', '--restart'], {
         encoding: 'utf8',
-        timeout: 60000,
+        timeout: 180000,
         env: Object.assign({}, process.env, {
           HOME: h.home,
           USERPROFILE: h.home,

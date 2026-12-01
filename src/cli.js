@@ -911,6 +911,11 @@ async function cmdSwitch(ctx, rest) {
     if (out.state === 'restarted' || out.state === 'applied') {
       if (out.state === 'restarted') appReopened = Date.now();
       if (out.reason) print('  ' + style.warn('⚠') + ' ' + out.reason);
+      print(
+        '  ↳ switched the Claude desktop-app login' +
+          (out.state === 'restarted' ? ' (agent: quit, swap, reopen, verify)' : '') +
+          '.',
+      );
       print(style.ok('✅') + ' Switched to: ' + (em || name));
       await emitSwitched({ cli: false }, { ok: true }, null);
       return;
