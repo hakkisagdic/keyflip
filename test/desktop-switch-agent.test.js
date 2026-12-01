@@ -145,6 +145,74 @@ test('Claude stays open (accessibility missing): the reason is the exact message
   assert.match(r.reason, /System Settings > Privacy & Security > Accessibility/);
   assert.ok(!a.log.some((l) => l.startsWith('apply')), 'the desktop login was not touched');
   assert.ok(!a.log.includes('open'));
+  // The person was told it failed: the request is dropped, not carried out later behind their back,
+  // and no flow is left open to resume straight into another quit.
+  assert.strictEqual(dr.readPending(ctx), null, 'the failed manual request is not left pending');
+  const journal = await import('../src/kfagent/journal.js');
+  assert.strictEqual(journal.listOpen(ctx).length, 0, 'the failed flow is closed');
+  assert.strictEqual(journal.listAll(ctx).pop().result, 'quit-failed');
+});
+
+test('an automatic switch whose quit failed starts over later: back-off, then a fresh turn-edge check', async function () {
+  const ctx = twoAccounts();
+  const journal = await import('../src/kfagent/journal.js');
+  const flow = await import('../src/kfagent/desktopflow.js');
+  dr.request(
+    ctx,
+    { kind: 'account', target: 'a', reason: 'autoswitch', source: dr.DESKTOP_QUOTA_SOURCE },
+    { nowMs: 1 },
+  );
+  const T = 10 * 3600 * 1000;
+  const stuck = fakeApp({ quitResult: { result: 'timeout', message: 'Claude Desktop did not close within 20 s' } });
+  const r1 = await dr.processPending(ctx, Object.assign({}, stuck.deps, { nowMs: T, turnWaitSeconds: 0 }));
+  assert.strictEqual(r1.state, 'quit-failed');
+  assert.strictEqual(journal.listOpen(ctx).length, 0, 'the flow is closed, not left open at quit');
+  assert.strictEqual(dr.readPending(ctx).actions[0].target, 'a', 'the automatic request stays pending');
+
+  // Within the back-off: no new quit.
+  const r2 = await dr.processPending(ctx, Object.assign({}, stuck.deps, { nowMs: T + 60 * 1000, turnWaitSeconds: 0 }));
+  assert.strictEqual(r2.state, 'deferred');
+  assert.match(r2.reason, /did not quit last time/);
+  assert.strictEqual(stuck.log.filter((l) => l === 'quit').length, 1, 'one quit, not one per tick');
+
+  // After the back-off a session has become busy: the new flow waits at the turn edge, it does not quit.
+  const busy = fakeApp({ busy: 'a session is working' });
+  const later = T + flow.QUIT_RETRY_MS + 1000;
+  const r3 = await dr.processPending(ctx, Object.assign({}, busy.deps, { nowMs: later, turnWaitSeconds: 600 }));
+  assert.strictEqual(r3.state, 'deferred');
+  assert.deepStrictEqual(busy.log, [], 'no quit while the fresh turn-edge check sees a busy session');
+});
+
+test('a flow left open at a failed quit (older keyflip) is closed, never resumed straight into a quit', async function () {
+  const ctx = twoAccounts();
+  const journal = await import('../src/kfagent/journal.js');
+  let rec = journal.open(ctx, { target: 'a', nowMs: 1000 });
+  ['prepare', 'notice', 'turn_edge'].forEach((s, i) => {
+    rec = journal.advance(ctx, rec.id, s, {
+      status: 'done',
+      nextStep: ['notice', 'turn_edge', 'quit'][i],
+      nowMs: 1000,
+    });
+  });
+  journal.advance(ctx, rec.id, 'quit', { status: 'failed', nextStep: 'quit', nowMs: 1000, reason: 'did not quit' });
+  const busy = fakeApp({ busy: 'a session is working' });
+  const out = await dr.processPending(ctx, Object.assign({}, busy.deps, { nowMs: 5000, turnWaitSeconds: 600 }));
+  assert.notStrictEqual(out.state, 'restarted');
+  assert.deepStrictEqual(busy.log, [], 'the stale flow did not press on with a quit');
+  assert.strictEqual(journal.read(ctx, rec.id).result, 'quit-failed');
+});
+
+test('a manual switch never runs under another open flow: it is refused and nothing is quit', async function () {
+  const ctx = twoAccounts();
+  const journal = await import('../src/kfagent/journal.js');
+  journal.open(ctx, { target: 'b', nowMs: Date.now() });
+  const a = fakeApp();
+  const r = await dr.switchViaAgent(ctx, 'a', a.deps);
+  assert.strictEqual(r.state, 'busy');
+  assert.match(r.reason, /another desktop switch \(to b\)/);
+  assert.match(r.reason, /keyflip agent abort/);
+  assert.deepStrictEqual(a.log, []);
+  assert.strictEqual(dr.readPending(ctx), null, 'no request was recorded in its name');
 });
 
 // ---- MCP keyflip_switch, per surface ------------------------------------------------------------
@@ -245,6 +313,41 @@ test(
         .join('\n');
       assert.match(logText, /desktop agent: .*prepare/);
       assert.match(logText, /desktop agent: .*quit/);
+    } finally {
+      fs.rmSync(h.home, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  '`keyflip a --restart` (both surfaces): a failed quit stops before the CLI moves, no success line',
+  { skip: process.platform !== 'darwin' },
+  function () {
+    const h = cliHome();
+    try {
+      const before = fs.readFileSync(path.join(h.home, '.claude.json'), 'utf8');
+      const r = spawnSync(process.execPath, [BIN, 'a', '--restart'], {
+        encoding: 'utf8',
+        timeout: 180000,
+        env: Object.assign({}, process.env, {
+          HOME: h.home,
+          USERPROFILE: h.home,
+          XDG_CONFIG_HOME: path.join(h.home, '.config'),
+          KEYFLIP_CONFIG_DIR: h.cfg,
+          KEYFLIP_TEST_CLAUDE: 'running',
+          KEYFLIP_TEST_CLAUDE_QUIT: 'needs-accessibility',
+          KEYFLIP_TEST_OFFLINE: '1',
+        }),
+      });
+      const out = r.stdout + r.stderr;
+      assert.notStrictEqual(r.status, 0, out);
+      assert.match(out, /did not close, so nothing was changed/);
+      assert.ok(!/Switched to/.test(out), out);
+      assert.strictEqual(
+        fs.readFileSync(path.join(h.home, '.claude.json'), 'utf8'),
+        before,
+        'the CLI login is unchanged',
+      );
     } finally {
       fs.rmSync(h.home, { recursive: true, force: true });
     }

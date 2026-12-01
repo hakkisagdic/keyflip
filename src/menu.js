@@ -130,6 +130,8 @@ async function switchInteractive(ctx, name, p, rl) {
     for (let i = 0; i < 40 && appctl.isClaudeRunning(ctx.platform); i++) {
       await delay(500);
     }
+    // The desktop app is still up after a failed quit: switch nothing (the message above said so).
+    if (quit && quit.result && quit.result !== 'closed' && appctl.isDesktopAppRunning(ctx.platform)) return false;
   }
   const done = await withLock(ctx, p, async function () {
     const did = core.performSwitch(ctx, name);
@@ -662,6 +664,8 @@ function runMenuKeys(ctx, io) {
         for (let i = 0; i < 40 && appctl.isClaudeRunning(ctx.platform); i++) {
           await delay(500);
         }
+        // The desktop app is still up after a failed quit: switch nothing (the message above said so).
+        if (quit && quit.result && quit.result !== 'closed' && appctl.isDesktopAppRunning(ctx.platform)) return false;
       }
       const done = await withLock(
         ctx,

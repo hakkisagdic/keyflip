@@ -2,7 +2,8 @@
 // CLI/menu (never by core), so the core stays hermetically testable.
 //
 // Test hook: set KEYFLIP_TEST_CLAUDE=running|stopped to control detection and make
-// quit/open no-ops (so tests never touch a real app). quit flips state to stopped.
+// quit/open no-ops (so tests never touch a real app). quit flips state to stopped, unless
+// KEYFLIP_TEST_CLAUDE_QUIT names a failure result (then the app stays "running").
 import { run } from './exec.js';
 import _fs from 'fs';
 import _path from 'path';
@@ -218,8 +219,8 @@ function permissionProblem(r) {
   return null;
 }
 
-// Parse the inspect script's output into rows. A row is Claude's own when the process name matches and
-// the bundle id (when the OS gave one) is Claude's.
+// Parse the inspect script's output into rows. A row is Claude's own only when the process name AND the
+// bundle id are Claude's (an unreadable bundle id is not Claude's: nothing is pressed then).
 function parseDialogRows(stdout) {
   const rows = [];
   String(stdout || '')
@@ -238,7 +239,7 @@ function parseDialogRows(stdout) {
         kind: f[4] === 'sheet' ? 'sheet' : 'dialog',
         textFields: parseInt(f[5], 10) || 0,
         buttons: f[6] ? f[6].split('||') : [],
-        own: proc === CLAUDE_PROCESS_NAME && (!bundle || bundle === CLAUDE_BUNDLE_ID),
+        own: proc === CLAUDE_PROCESS_NAME && bundle === CLAUDE_BUNDLE_ID,
       });
     });
   return rows;
@@ -269,6 +270,9 @@ async function quitClaude(p, opts) {
   opts = opts || {};
   const injected = typeof opts.run === 'function';
   if (testMode() && !injected) {
+    // KEYFLIP_TEST_CLAUDE_QUIT=timeout|needs-accessibility|foreign-dialog: the app refuses to close.
+    const refuse = process.env.KEYFLIP_TEST_CLAUDE_QUIT;
+    if (refuse && refuse !== 'closed') return { result: refuse, message: 'Claude Desktop did not close (test).' };
     _testStopped = true;
     return { result: 'closed', message: 'Claude closed.' };
   }

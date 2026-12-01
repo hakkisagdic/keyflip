@@ -678,9 +678,18 @@ async function processPendingAgent(ctx, deps) {
 
   const out = await _desktopflow.runTick(ctx, flowOpts);
   if (out && out.journal && out.journal.status === 'closed') {
-    clearPending(ctx);
+    // A quit that failed changed nothing. An automatic request stays pending and is tried again after the
+    // back-off (desktopflow.QUIT_RETRY_MS) with a fresh notice and turn-edge wait; a manual one was answered
+    // as failed to the person who asked, so it is dropped rather than carried out later behind their back.
+    const keep =
+      out.result === 'quit-failed' &&
+      !(acctAction && acctAction.source === DESKTOP_MANUAL_SOURCE) &&
+      out.journal.target === (acctAction && acctAction.target);
+    if (!keep) clearPending(ctx);
   }
-  return mapAgentOutcome(out, rec);
+  const mapped = mapAgentOutcome(out, rec);
+  if (out && out.target && mapped.state !== 'none') mapped.flowTarget = out.target;
+  return mapped;
 }
 
 async function processPending(ctx, deps) {
@@ -893,6 +902,20 @@ async function switchViaAgent(ctx, target, deps) {
   const deadline = started + (Math.max(0, turnWait) + Math.max(0, slack)) * 1000;
   const tickMs = deps.tickMs !== undefined ? deps.tickMs : 2000;
   const wait = typeof deps.sleep === 'function' ? deps.sleep : sleep;
+  // Another desktop switch is already under way: never let it run in this one's name.
+  const busy = _journal.listOpen(ctx)[0];
+  if (busy && busy.target !== target) {
+    return {
+      state: 'busy',
+      reason:
+        'another desktop switch (to ' +
+        busy.target +
+        ') is in progress at step ' +
+        busy.step +
+        '; let it finish (keyflip agent status) or stop it with: keyflip agent abort',
+      waitedMs: 0,
+    };
+  }
   const email = _profiles.email(ctx.configDir, target) || null;
   request(ctx, { kind: 'account', target: target, email: email, reason: 'manual', source: DESKTOP_MANUAL_SOURCE });
   _log.log('desktop: switch to ' + target + ' requested (manual, through the agent)');
@@ -902,8 +925,18 @@ async function switchViaAgent(ctx, target, deps) {
   for (;;) {
     out = await processPending(ctx, tickDeps);
     if (!out || out.state !== 'deferred') break;
+    // A keyflip clone (handover) blocks the quit until it is closed; waiting the turn bound does not help.
+    if (/keyflip Claude instance is running/.test(String(out.reason || ''))) break;
     if (nowFn() >= deadline) break;
     await wait(tickMs);
+  }
+  // The flow that ran must be this one's (the open-flow check above makes that so; say it if not).
+  if (out && out.flowTarget && out.flowTarget !== target) {
+    return {
+      state: 'busy',
+      reason: 'the desktop agent ran a switch to ' + out.flowTarget,
+      waitedMs: nowFn() - started,
+    };
   }
   return Object.assign({}, out, { waitedMs: nowFn() - started });
 }

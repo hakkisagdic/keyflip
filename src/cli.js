@@ -1348,8 +1348,13 @@ async function cmdSwitch(ctx, rest) {
       }
     }
     print('Quitting Claude...');
-    await quitClaudeApp(ctx);
+    const quitRes = await quitClaudeApp(ctx);
     await waitForQuit(ctx);
+    // The quit said it failed and the desktop app is still up: its login is locked, and moving the CLI
+    // alone would contradict the "nothing was changed" just printed. Stop before touching anything.
+    if (quitRes && quitRes.result && quitRes.result !== 'closed' && appctl.isDesktopAppRunning(ctx.platform)) {
+      return fail('Claude Desktop did not close, so nothing was changed — quit it with Cmd+Q and re-run.');
+    }
     await refreshIfNeeded();
     const did = core.performSwitch(ctx, name);
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — switched the desktop app only.");
