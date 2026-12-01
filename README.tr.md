@@ -185,8 +185,9 @@ keyflip health [--json]       # her sağlayıcının her girişi (Claude CLI/uyg
 keyflip state [--json]        # daemon'un son sağlık görüntüsü + açık "sana ihtiyaç var" bildirimleri (giriş başına günde 1)
 keyflip renew --long-lived <hesap>  # bir tıkla bir yıllık CLI token: o hesap artık giriş istemez
 keyflip restore-capture <hesap> --surface app|cli|browser [--from <tarih>] | --list
-                              # kayıtlı girişi geri koyar; giriş yapamayan bir yakalama iyi olanın yerine
-                              # asla yazılmaz, her üzerine yazmada eskisi saklanır (hesap+yüzey başına son 5)
+                              # kayıtlı Claude girişini geri koyar; giriş yapamayan bir yakalama iyi olanın
+                              # yerine asla yazılmaz, yeniden yakalamada (add, geçiş, browser capture) eskisi
+                              # önce saklanır (hesap+yüzey başına son 5)
 keyflip refresh [hesap|--all] # saklı OAuth tokenları yeniler; bir Claude çalışırken yenilemeyi REDDEDER
                               # (canlı oturumun altında rotasyon bir yüzeyi logout eder)
 keyflip refresh --schedule [--at 04:30] | --unschedule | --schedule-status

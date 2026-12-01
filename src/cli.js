@@ -14324,10 +14324,7 @@ function targetAppSignIn(ctx, name) {
 // Comparison ignores case. A blank address matches nothing, so two profiles
 // that never recorded an email are not treated as the same person.
 function sameAccountEmail(a, b) {
-  const left = String(a || '');
-  const right = String(b || '');
-  if (!left || !right) return false;
-  return left.toLowerCase() === right.toLowerCase();
+  return appauth.sameAccountEmail(a, b);
 }
 
 // The saved profile the desktop app's OWN login currently matches.
@@ -14340,28 +14337,7 @@ function sameAccountEmail(a, b) {
 // tie). Callers that write must treat null and '' as "leave the files alone".
 // null from appActiveProfile still also means "can't tell" (no app login).
 function profileForOrg(ctx, org, email) {
-  const hits = [];
-  profiles.list(ctx.configDir).forEach(function (n) {
-    const m = profiles.read(ctx.configDir, n);
-    if (m && m.oauthAccount && m.oauthAccount.organizationUuid === org) {
-      hits.push({ n: n, email: m.email || '' });
-    }
-  });
-  if (!hits.length) return '';
-  if (email) {
-    const same = hits.filter(function (h) {
-      return sameAccountEmail(h.email, email);
-    });
-    // One saved profile owns this mailbox. Several, or a different email on
-    // the org's profile, is not a person we may refresh.
-    if (same.length === 1) return same[0].n;
-    return null;
-  }
-  // Email not detectable. A single profile on the org cannot be a different
-  // saved person, so keep the historical refresh (including when that profile
-  // already has an email the desktop did not repeat). Several are a guess.
-  if (hits.length === 1) return hits[0].n;
-  return null;
+  return appauth.profileForOrg(ctx, org, email);
 }
 
 function appActiveProfile(ctx) {
@@ -17598,6 +17574,7 @@ async function cmdRestoreCapture(ctx, rest) {
       r.stamp +
       ' (the one it replaced is backed up).',
   );
+  if (r.warning) print(style.warn('  ⚠ ' + r.warning));
   print(style.dim('  It is the saved copy; switch to ' + name + ' to use it.'));
 }
 

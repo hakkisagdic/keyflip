@@ -271,35 +271,46 @@ function restore(ctx, account, surface, opts) {
         account +
         ' --list)',
     };
-  // Keep what is there now: a restore is itself an overwrite.
+  // The chosen backup is read into memory FIRST: backing up the current capture below can prune the
+  // oldest backup folder, and that may be the very one being restored.
+  function readMaybe(p) {
+    try {
+      return fs.readFileSync(p);
+    } catch (e) {
+      return null;
+    }
+  }
+  function writePrivate(dest, buf) {
+    mkdirPrivate(path.dirname(dest));
+    fs.writeFileSync(dest, buf, { mode: 0o600 });
+    fs.chmodSync(dest, 0o600);
+  }
   if (surface === 'app') {
     const f = appFiles(ctx, account);
-    const src = path.join(b.dir, 'cookies');
-    if (fs.existsSync(src) && !fileHasSessionCookie(src))
+    const cfgBuf = readMaybe(path.join(b.dir, 'app.json'));
+    const ckBuf = readMaybe(path.join(b.dir, 'cookies'));
+    if (ckBuf && !hasSessionCookie(ckBuf))
       return { ok: false, reason: 'backup ' + b.stamp + ' has no sessionKey cookie; not restoring it' };
+    if (!cfgBuf && !ckBuf) return { ok: false, reason: 'backup is empty' };
+    // Keep what is there now: a restore is itself an overwrite.
     backupApp(ctx, account);
-    mkdirPrivate(path.dirname(f['app.json']));
     let n = 0;
-    if (fs.existsSync(path.join(b.dir, 'app.json'))) {
-      fs.copyFileSync(path.join(b.dir, 'app.json'), f['app.json']);
-      fs.chmodSync(f['app.json'], 0o600);
+    if (cfgBuf) {
+      writePrivate(f['app.json'], cfgBuf);
       n++;
     }
-    if (fs.existsSync(src)) {
-      fs.copyFileSync(src, f.cookies);
-      fs.chmodSync(f.cookies, 0o600);
+    if (ckBuf) {
+      writePrivate(f.cookies, ckBuf);
       n++;
     }
-    return n ? { ok: true, surface: surface, stamp: b.stamp, files: n } : { ok: false, reason: 'backup is empty' };
+    return { ok: true, surface: surface, stamp: b.stamp, files: n };
   }
   if (surface === 'cli') {
-    let blob;
-    try {
-      blob = fs.readFileSync(path.join(b.dir, 'cli.json'), 'utf8');
-    } catch (e) {
-      return { ok: false, reason: 'backup ' + b.stamp + ' has no CLI credential' };
-    }
-    if (!parseOauth(blob)) return { ok: false, reason: 'backup ' + b.stamp + ' is not a Claude credential' };
+    const raw = readMaybe(path.join(b.dir, 'cli.json'));
+    if (!raw) return { ok: false, reason: 'backup ' + b.stamp + ' has no CLI credential' };
+    const blob = raw.toString('utf8');
+    const o = parseOauth(blob);
+    if (!o) return { ok: false, reason: 'backup ' + b.stamp + ' is not a Claude credential' };
     let cur = null;
     try {
       cur = ctx.store.getProfile(account);
@@ -308,33 +319,44 @@ function restore(ctx, account, surface, opts) {
     }
     if (cur && cur !== blob) backupCli(ctx, account, cur);
     ctx.store.setProfile(account, blob);
-    return { ok: true, surface: surface, stamp: b.stamp, files: 1 };
+    // Claude rotates refresh tokens: an older backup may hold one the server already replaced.
+    const nowMs = Date.parse(nowIso(ctx));
+    const expired = typeof o.expiresAt === 'number' && o.expiresAt <= nowMs;
+    return {
+      ok: true,
+      surface: surface,
+      stamp: b.stamp,
+      files: 1,
+      warning: expired
+        ? 'its access token has expired and its refresh token may have been rotated since; check: keyflip verify ' +
+          account
+        : null,
+    };
   }
   // browser: one .sql per browser id in the set
-  let n = 0;
+  const picked = [];
   const skipped = [];
   b.files.forEach(function (name) {
     if (!/\.sql$/.test(name)) return;
     const id = name.replace(/\.sql$/, '');
     if (opts.browser && opts.browser !== id) return;
-    const src = path.join(b.dir, name);
-    if (!fileHasSessionCookie(src)) {
+    const buf = readMaybe(path.join(b.dir, name));
+    if (!buf || !hasSessionCookie(buf)) {
       skipped.push(id);
       return;
     }
-    backupBrowser(ctx, account, id);
-    const dest = browserFile(ctx, account, id);
-    mkdirPrivate(path.dirname(dest));
-    fs.copyFileSync(src, dest);
-    fs.chmodSync(dest, 0o600);
-    n++;
+    picked.push({ id: id, buf: buf });
   });
-  if (!n)
+  if (!picked.length)
     return {
       ok: false,
       reason: skipped.length ? 'backup has no sessionKey cookie for ' + skipped.join(', ') : 'backup is empty',
     };
-  return { ok: true, surface: surface, stamp: b.stamp, files: n };
+  picked.forEach(function (p) {
+    backupBrowser(ctx, account, p.id);
+    writePrivate(browserFile(ctx, account, p.id), p.buf);
+  });
+  return { ok: true, surface: surface, stamp: b.stamp, files: picked.length };
 }
 
 export {

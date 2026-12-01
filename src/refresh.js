@@ -103,8 +103,9 @@ function updateMetrics(ctx, tool, slug, event, details) {
 
   metrics.totals.lastTick = new Date().toISOString();
   saveMetrics(ctx, metrics);
-  // The ledger: one event per renewal attempt, with its result (never a token).
-  if (event === 'refresh' || event === 'failure') {
+  // The ledger: one event per renewal, with its result (never a token). A failure is written once
+  // per streak, not every 5 minutes while it keeps failing.
+  if (event === 'refresh' || (event === 'failure' && toolMetrics.consecutiveFailures === 1)) {
     try {
       history.recordEvent(ctx && typeof ctx.now === 'function' ? ctx : Object.assign({}, ctx, { now: nowIso }), {
         kind: 'login-renewal',

@@ -304,7 +304,7 @@ test('health shows long-lived CLI tokens as renewal-free, and flags accounts wit
   assert.strictEqual(y.status, 'ok');
   assert.strictEqual(y.needsHumanWithin72h, false);
   const p = h.rows.find((x) => x.provider === 'claude-cli' && x.account === 'plain');
-  assert.strictEqual(p.status, 'ok');
+  assert.strictEqual(p.status, 'unknown'); // renews itself, but its sign-in end is not stored
   assert.strictEqual(p.renewal, 'automatic');
   assert.ok(p.flags.indexOf('no-long-lived-token') !== -1);
   assert.strictEqual(p.next, 'keyflip renew --long-lived plain');
@@ -494,4 +494,100 @@ test('CLI: keyflip health --json lists every provider', function () {
   const seen = new Set(j.rows.map((r) => r.provider));
   loginhealth.PROVIDERS.forEach((p) => assert.ok(seen.has(p.id), p.id));
   j.rows.forEach((r) => assert.ok(r.status !== 'unknown' || r.reason));
+});
+
+// ---- review round 1 regressions ------------------------------------------------------------------
+
+test('restoring the OLDEST backup while 5 are kept does not prune it away first', function () {
+  const ctx = clockCtx();
+  for (let i = 0; i < 6; i++) {
+    appLogin(ctx, 'T' + i, 'sessionKey C' + i);
+    appauth.snapshotToProfile(ctx, 'acct');
+  }
+  const all = capturekeep.list(ctx, 'acct', 'app');
+  assert.strictEqual(all.length, 5);
+  const oldest = all[all.length - 1];
+  const want = fs.readFileSync(path.join(oldest.dir, 'cookies'), 'utf8');
+  const r = capturekeep.restore(ctx, 'acct', 'app', { from: oldest.stamp });
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.strictEqual(fs.readFileSync(appauth.profileCookiesPath(ctx, 'acct'), 'utf8'), want);
+});
+
+test('a refreshable CLI login whose sign-in end is not stored is unknown, never ok', async function () {
+  const ctx = clockCtx({ appDataDir: undefined });
+  profiles.write(ctx.configDir, { name: 'acct', email: 'a@example.com', oauthAccount: {} });
+  ctx.store.setProfile('acct', oauthBlob({ refreshToken: 'rt', expiresAt: NOW + 3600000 }));
+  const h = await loginhealth.collect(ctx, quietProbes());
+  const r = h.rows.find((x) => x.provider === 'claude-cli');
+  assert.strictEqual(r.status, 'unknown');
+  assert.match(r.reason, /not stored/);
+  assert.strictEqual(r.next, 'keyflip renew --long-lived acct');
+});
+
+test('the app re-capture never writes a login into another profile of the same org', async function () {
+  const ctx = clockCtx();
+  profiles.write(ctx.configDir, { name: 'a', email: 'a@example.com', oauthAccount: { organizationUuid: 'team' } });
+  profiles.write(ctx.configDir, { name: 'b', email: 'b@example.com', oauthAccount: { organizationUuid: 'team' } });
+  appLogin(ctx, 'C', 'sessionKey C');
+  const fake = Object.assign({}, appauth, {
+    detectAppAccount: () => ({ org: 'team', email: 'c@example.com', reason: null }),
+  });
+  const r = await loginhealth.recaptureApp(ctx, { appauth: fake, isAppRunning: () => false, now: NOW });
+  assert.strictEqual(r.result, 'skipped');
+  assert.strictEqual(fs.existsSync(appauth.profileCookiesPath(ctx, 'a')), false);
+  assert.strictEqual(fs.existsSync(appauth.profileCookiesPath(ctx, 'b')), false);
+});
+
+test('the daemon asks the Keychain at most once per changed jar, and backs off a day after a refusal', async function () {
+  const ctx = clockCtx({ platform: 'darwin' });
+  profiles.write(ctx.configDir, { name: 'a', email: 'a@example.com', oauthAccount: { organizationUuid: 'o' } });
+  appLogin(ctx, 'A', 'sessionKey A');
+  let asks = 0;
+  const deps = {
+    isAppRunning: () => false,
+    now: NOW,
+    readSafeStorage: async function () {
+      asks++;
+      return null; // denied / timed out
+    },
+  };
+  assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain-locked');
+  assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain refused earlier');
+  assert.strictEqual(asks, 1);
+  // a day later, granted: identified once; the same jar is not looked at again
+  const ok = Object.assign({}, deps, {
+    now: NOW + 2 * DAY,
+    readSafeStorage: async function () {
+      asks++;
+      return 'pw';
+    },
+    appauth: Object.assign({}, appauth, {
+      detectAppAccount: (c) => ({
+        org: 'o',
+        email: 'a@example.com',
+        reason: c.safeStoragePassword === 'pw' ? null : 'x',
+      }),
+    }),
+  });
+  assert.strictEqual((await loginhealth.recaptureApp(ctx, ok)).result, 'refreshed');
+  assert.strictEqual((await loginhealth.recaptureApp(ctx, ok)).result, 'unchanged');
+  assert.strictEqual(asks, 2);
+});
+
+test('the renewal pass builds its table without asking the Keychain for the app key', async function () {
+  const ctx = clockCtx({ appDataDir: undefined });
+  let seen;
+  await loginhealth.renewTick(ctx, {
+    now: NOW,
+    app: false,
+    notify: null,
+    refreshDue: async () => ({ results: [] }),
+    collect: quietProbes({
+      sessionReport: function (c) {
+        seen = c.safeStoragePassword;
+        return { accounts: [], stale: null };
+      },
+    }),
+  });
+  assert.strictEqual(seen, null);
 });

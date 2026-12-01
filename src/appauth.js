@@ -316,6 +316,27 @@ function cookiesLookLoggedIn(file) {
   }
 }
 
+// Does this cookie DB hold a claude.ai session cookie row? Asked with a real query, like
+// liveAppSession: a byte scan can be fooled by a freed page still holding a deleted row's name. Falls
+// back to the scan only when sqlite3 cannot read the file at all (also keeps text fixtures working).
+// Never reads a cookie value.
+function jarHasSession(file, runner) {
+  if (!file || !fs.existsSync(file)) return false;
+  let r = null;
+  try {
+    r = (runner || run)('sqlite3', [
+      'file:' + file + '?mode=ro',
+      "SELECT count(*) FROM cookies WHERE host_key LIKE '%claude.ai' AND name IN ('" +
+        SESSION_COOKIE_NAMES.join("','") +
+        "');",
+    ]);
+  } catch (e) {
+    r = null;
+  }
+  if (r && r.code === 0 && /^\s*\d+\s*$/.test(String(r.stdout || ''))) return parseInt(r.stdout, 10) > 0;
+  return cookiesLookLoggedIn(file);
+}
+
 // Copy the live Cookies DB as consistently as possible: prefer sqlite3's online
 // .backup (safe while the app writes), fall back to a plain copy.
 function copyCookieDb(src, dest, runner) {
@@ -486,7 +507,7 @@ function snapshotToProfile(ctx, name, opts) {
     if (ck && fs.existsSync(ck)) {
       staged = dest + '.new-' + process.pid;
       copyCookieDb(ck, staged, opts.run);
-      cookies = cookiesLookLoggedIn(staged) ? 'ok' : 'incomplete';
+      cookies = jarHasSession(staged, opts.run) ? 'ok' : 'incomplete';
     }
   } catch (e) {
     /* cookies snapshot is best-effort */
@@ -496,16 +517,18 @@ function snapshotToProfile(ctx, name, opts) {
   }
   // Never lose a good login: a copy without the sessionKey cookie (the app had not flushed it, or
   // is signed out) never replaces a saved capture that has one. Both halves stay as they were.
-  if (cookies !== 'ok' && fs.existsSync(dest) && cookiesLookLoggedIn(dest)) {
+  if (cookies !== 'ok' && fs.existsSync(dest) && jarHasSession(dest, opts.run)) {
     dropFile(staged);
     return {
       ok: false,
       refused: true,
       cookies: 'kept',
       reason:
-        "the desktop app's current login has no sessionKey cookie, so it cannot sign in; kept the saved capture of '" +
+        "the desktop app's current login has no sessionKey cookie on disk, so it cannot sign in; kept the saved capture of '" +
         name +
-        "'",
+        "'. If you just signed in, quit Claude fully (Chromium writes the cookie on quit), then: keyflip add " +
+        name +
+        ' --app',
     };
   }
   // Keep the previous capture in a dated backup before replacing it (skipped when nothing changed).
@@ -713,6 +736,41 @@ function signOutApp(ctx) {
   return { ok: true };
 }
 
+function sameAccountEmail(a, b) {
+  const left = String(a || '');
+  const right = String(b || '');
+  if (!left || !right) return false;
+  return left.toLowerCase() === right.toLowerCase();
+}
+
+// The saved profile a desktop login (org uuid + the email the app shows) belongs to. A confirmed
+// email decides (case-insensitive); several profiles on one org (a Team plan), or a different email
+// on the org's profile, is not a person we may write to: null. '' = no profile on that org.
+function profileForOrg(ctx, org, email) {
+  const hits = [];
+  profiles.list(ctx.configDir).forEach(function (n) {
+    const m = profiles.read(ctx.configDir, n);
+    if (m && m.oauthAccount && m.oauthAccount.organizationUuid === org) {
+      hits.push({ n: n, email: m.email || '' });
+    }
+  });
+  if (!hits.length) return '';
+  if (email) {
+    const same = hits.filter(function (h) {
+      return sameAccountEmail(h.email, email);
+    });
+    // One saved profile owns this mailbox. Several, or a different email on
+    // the org's profile, is not a person we may refresh.
+    if (same.length === 1) return same[0].n;
+    return null;
+  }
+  // Email not detectable. A single profile on the org cannot be a different
+  // saved person, so keep the historical refresh (including when that profile
+  // already has an email the desktop did not repeat). Several are a guess.
+  if (hits.length === 1) return hits[0].n;
+  return null;
+}
+
 // Which saved profile is the desktop app CURRENTLY signed into? Identified by the
 // org uuid inside its (rotating) token — stable per account, unlike token/cookie
 // values. Returns the profile name, or null. (Decrypts the token cache; may prompt
@@ -729,6 +787,8 @@ function activeProfileName(ctx) {
 }
 
 export {
+  sameAccountEmail,
+  profileForOrg,
   snapshotToProfile,
   applyFromProfile,
   signOutApp,
@@ -737,6 +797,7 @@ export {
   detectActiveOrg,
   detectAppAccount,
   cookiesLookLoggedIn,
+  jarHasSession,
   liveAppSession,
   appInstallInfo,
   appBundlePath,

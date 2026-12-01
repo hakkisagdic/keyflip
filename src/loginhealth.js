@@ -227,19 +227,20 @@ function claudeCliRows(ctx, deps, nowMs, names) {
       });
     }
     if (hasRefresh) {
-      // The access token renews itself; the sign-in behind it ends at refreshTokenExpiresAt when the
-      // server told us, otherwise that end is not foreseeable (and the CLI warns on its own).
+      // The access token renews itself; the sign-in behind it ends at refreshTokenExpiresAt (Claude
+      // Code stores it). Without it, when a human is needed is not known: unknown, never ok.
+      const known = typeof o.refreshTokenExpiresAt === 'number';
       return row('claude-cli', name, 'cli', {
         kind: 'oauth',
         expiresAt: iso(o.expiresAt),
         renewal: 'automatic',
-        humanBy: iso(o.refreshTokenExpiresAt),
+        humanBy: known ? iso(o.refreshTokenExpiresAt) : null,
+        status: known ? null : 'unknown',
         lastRefresh: lastRefresh,
         flags: flags,
-        reason:
-          typeof o.refreshTokenExpiresAt === 'number'
-            ? 'the sign-in ends ' + iso(o.refreshTokenExpiresAt)
-            : 'renews itself; when the sign-in behind it ends is not known',
+        reason: known
+          ? 'the sign-in behind it ends ' + iso(o.refreshTokenExpiresAt)
+          : 'the access token renews itself, but when the sign-in behind it ends is not stored',
         next: fix,
       });
     }
@@ -994,6 +995,7 @@ const CLI_LEDGER = { refreshed: 1, dead: 1, transient: 1, 'persist-failed': 1, '
 // locked), only when the live jar changed since the saved copy, only on a confirmed identity, and
 // through snapshotToProfile — which refuses a copy without sessionKey and backs up the old one.
 async function recaptureApp(ctx, deps) {
+  deps = deps || {};
   const appauth = deps.appauth || (await import('./appauth.js'));
   const running = deps.isAppRunning || (await import('./platform.js')).isDesktopAppRunning;
   if (!ctx.appDataDir) return { result: 'skipped', reason: 'no desktop app data' };
@@ -1002,46 +1004,79 @@ async function recaptureApp(ctx, deps) {
   if (running(ctx.platform)) return { result: 'skipped', reason: 'app running' };
   const st = readJson(healthPath(ctx)) || {};
   const nowMs = nowMsOf(ctx, deps);
+  // Only a jar that changed since the last pass is worth a look: nothing (no Keychain read, no copy,
+  // no ledger line) happens again for the same jar.
+  let jarMtime = 0;
+  try {
+    jarMtime = fs.statSync(live).mtimeMs;
+  } catch (e) {
+    return { result: 'skipped', reason: 'no live cookie jar' };
+  }
+  if (st.appJarSeenMtime && st.appJarSeenMtime >= jarMtime) return { result: 'unchanged' };
   if (st.appRecaptureBlockedUntil && Date.parse(st.appRecaptureBlockedUntil) > nowMs)
     return { result: 'skipped', reason: 'keychain refused earlier' };
+  function saveState(patch) {
+    const cur = readJson(healthPath(ctx)) || {};
+    try {
+      writeJson(healthPath(ctx), Object.assign(cur, patch));
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  // The app key is read ONCE here with a timeout (an unanswered Keychain dialog must not freeze the
+  // daemon), and a refusal or timeout stops further tries for a day.
+  let probeCtx = ctx;
+  if (ctx.platform === 'darwin' && !Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')) {
+    const readKey =
+      deps.readSafeStorage ||
+      async function () {
+        const ex = await import('./exec.js');
+        const r = ex.run(
+          '/usr/bin/security',
+          ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'],
+          undefined,
+          { timeoutMs: 10000 },
+        );
+        return r && r.code === 0 ? String(r.stdout || '').replace(/\r?\n$/, '') : null;
+      };
+    let pw = null;
+    try {
+      pw = await readKey();
+    } catch (e) {
+      pw = null;
+    }
+    if (!pw) {
+      saveState({ appRecaptureBlockedUntil: new Date(nowMs + DAY).toISOString() });
+      return { result: 'skipped', reason: 'keychain-locked' };
+    }
+    probeCtx = Object.assign({}, ctx, { safeStoragePassword: pw });
+  }
   let det;
   try {
-    det = appauth.detectAppAccount(ctx);
+    det = appauth.detectAppAccount(probeCtx);
   } catch (e) {
     return { result: 'skipped', reason: errText(e) };
   }
   if (det && det.reason === 'keychain-locked') {
-    // Do not ask the Keychain again every 15 minutes: one try a day.
-    st.appRecaptureBlockedUntil = new Date(nowMs + DAY).toISOString();
-    try {
-      writeJson(healthPath(ctx), st);
-    } catch (e) {
-      /* ignore */
-    }
+    saveState({ appRecaptureBlockedUntil: new Date(nowMs + DAY).toISOString() });
     return { result: 'skipped', reason: 'keychain-locked' };
   }
+  saveState({ appJarSeenMtime: jarMtime });
   if (!det || det.reason || !det.org) return { result: 'skipped', reason: (det && det.reason) || 'unidentified' };
-  const name = (deps.profileForOrg || defaultProfileForOrg)(ctx, det.org);
-  if (!name) return { result: 'skipped', reason: 'no saved profile for this login' };
+  // The same rule a switch uses: a confirmed email decides; several profiles on one org (a Team
+  // plan) or another email on it is not a person whose capture may be written.
+  const name = appauth.profileForOrg(ctx, det.org, det.email);
+  if (!name)
+    return { result: 'skipped', reason: name === '' ? 'no saved profile for this login' : 'ambiguous profile' };
   const cap = appauth.profileCookiesPath(ctx, name);
   try {
-    if (fs.existsSync(cap) && fs.statSync(cap).mtimeMs >= fs.statSync(live).mtimeMs)
-      return { result: 'unchanged', account: name };
+    if (fs.existsSync(cap) && fs.statSync(cap).mtimeMs >= jarMtime) return { result: 'unchanged', account: name };
   } catch (e) {
     /* fall through to a capture */
   }
   const r = appauth.snapshotToProfile(ctx, name);
   if (r && r.ok) return { result: r.cookies === 'ok' ? 'refreshed' : 'incomplete', account: name };
   return { result: r && r.refused ? 'refused' : 'failed', account: name, reason: (r && r.reason) || null };
-}
-
-function defaultProfileForOrg(ctx, org) {
-  const names = profiles.list(ctx.configDir);
-  for (let i = 0; i < names.length; i++) {
-    const m = profiles.read(ctx.configDir, names[i]);
-    if (m && m.oauthAccount && m.oauthAccount.organizationUuid === org) return names[i];
-  }
-  return null;
 }
 
 // One renewal pass. Every renewal (success or failure) is one ledger event; a failure deletes
@@ -1111,7 +1146,12 @@ async function renewTick(ctx, opts) {
   }
   // 3. The table, and once-a-day notices for what needs a human.
   try {
-    const health = await collect(ctx, opts.collect || {});
+    // In the background the table never asks the Keychain for the desktop app's key (no dialog
+    // every 15 minutes): the session report then names the live app by its config only.
+    const quietCtx = Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')
+      ? ctx
+      : Object.assign({}, ctx, { safeStoragePassword: null });
+    const health = await collect(quietCtx, opts.collect || {});
     let notify = opts.notify;
     if (notify === undefined) {
       const nm = await import('./notify.js');
