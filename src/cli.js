@@ -171,6 +171,8 @@ import * as _fsutil from './fsutil.js';
 import _readline from 'readline';
 import * as _provusage from './provusage.js';
 import * as _quotatable from './quotatable.js';
+import * as _commands from './commands.js';
+import * as _desktopsurface from './desktopsurface.js';
 import * as _exceptions from './exceptions.js';
 import * as _sessionedit from './sessionedit.js';
 import _child_process from 'child_process';
@@ -2084,6 +2086,13 @@ async function cmdAutoswitch(ctx, rest) {
   // every tick — taken only while Desktop is idle, always with a notification.
   async function followDesktop(r) {
     if (!ctx.appDataDir) return null;
+    // The desktop app's own account: what the tick found, and (agent off) that nothing quits Desktop yet.
+    const dk = r && r.desktop;
+    if (dk && dk.line && dk.state !== 'below') {
+      const dkAt = new Date().toTimeString().slice(0, 8);
+      print('[' + dkAt + '] ' + (dk.state === 'no-target' || dk.state === 'cooldown' ? style.warn(dk.line) : dk.line));
+      logmod.log('autoswitch: ' + dk.line);
+    }
     const to = r && r.switchedTo;
     // An early (soonest-reset) switch already wrote its own request inside the tick.
     if (
@@ -13991,6 +14000,15 @@ async function cmdStatus(ctx, rest) {
     }
   }
   const tokInfo = oauth.tokenStatusForAccount(ctx, (id && id.name) || null, { isLive: true });
+  // Headroom of the app's own account vs. the threshold autoswitch moves it at (the detection above is reused).
+  let desktopSurface = null;
+  if (ctx.appDataDir) {
+    try {
+      desktopSurface = _desktopsurface.read(ctx, { desktopAccount: () => appName });
+    } catch {
+      desktopSurface = null;
+    }
+  }
   let browserSt = null;
   try {
     browserSt = _browserswitch.status(ctx, { run: ctx.run });
@@ -14044,6 +14062,7 @@ async function cmdStatus(ctx, rest) {
           }
         : undefined,
     provider: activeProvider ? activeProvider.name : null,
+    desktopApp: desktopSurface || undefined,
   });
   if (!JSON_MODE) {
     print(
@@ -14127,6 +14146,7 @@ async function cmdStatus(ctx, rest) {
           "'s token. Sign that account in again: " +
           style.bold('keyflip login ' + id.wrongCredentialIn[0]),
       );
+    if (desktopSurface && desktopSurface.account) print('  ' + _desktopsurface.line(desktopSurface));
     if (browserSt && browserSt.chrome) {
       print('  ' + browserSt.chrome.name + ': ' + browserSt.chrome.label + style.dim(' (not rotated)'));
     }
@@ -18370,6 +18390,62 @@ function cmdLaunchCmd(ctx, rest) {
   }
 }
 
+// `<command> --help` / `-h` must only ever print help. Commands below answer it themselves (richer help),
+// or hand their remaining arguments to another program, where `-h` belongs to that program:
+// for those only a help flag in FIRST position counts, and nothing after `--` ever does.
+const OWN_HELP_COMMANDS = [
+  'hook',
+  'agent',
+  'conv',
+  'conversations',
+  'handoff',
+  'refresh',
+  'instance',
+  'inst',
+  'claude-profiles',
+  'clp',
+];
+const PASSTHROUGH_COMMANDS = ['run', 'failover', 'swarm', 'launch-cmd', 'launch-command'];
+const HELP_FLAGS = ['--help', '-h'];
+
+// Arguments up to a bare `--`: what keyflip itself is being asked, as opposed to what it forwards.
+function ownArgs(rest) {
+  const dd = rest.indexOf('--');
+  return dd === -1 ? rest : rest.slice(0, dd);
+}
+
+// True when the catalog answers: keyflip prints help and does nothing else.
+function helpRequested(cmd, rest) {
+  if (typeof cmd !== 'string' || OWN_HELP_COMMANDS.indexOf(cmd) !== -1) return false;
+  const args = ownArgs(rest);
+  if (PASSTHROUGH_COMMANDS.indexOf(cmd) !== -1) return args.length > 0 && HELP_FLAGS.indexOf(args[0]) !== -1;
+  return args.some(function (a) {
+    return HELP_FLAGS.indexOf(a) !== -1;
+  });
+}
+
+// A command that prints its own help: let it, but skip the startup writes (migrations, update check).
+function ownHelpRequested(cmd, rest) {
+  return (
+    OWN_HELP_COMMANDS.indexOf(cmd) !== -1 &&
+    ownArgs(rest).some(function (a) {
+      return HELP_FLAGS.indexOf(a) !== -1;
+    })
+  );
+}
+
+// One command's usage line and description from the catalog; the full reference for anything else
+// (an unknown word may be an account name — asking it for help must never switch to it).
+function printCommandHelp(cmd) {
+  const entry = _commands.get(cmd);
+  if (!entry) return usage();
+  print(entry.usage);
+  print('');
+  print(entry.desc);
+  print('');
+  print('Full reference: keyflip help');
+}
+
 async function main(argv, injectedCtx) {
   // Global flags, valid anywhere before `--`.
   const ddIdx = argv.indexOf('--');
@@ -18385,6 +18461,11 @@ async function main(argv, injectedCtx) {
 
   const cmd = argv[0];
   const rest = argv.slice(1);
+  // Before anything is created, opened, logged or migrated: asking for help changes nothing.
+  if (helpRequested(cmd, rest)) {
+    printCommandHelp(cmd);
+    return;
+  }
   const ctx = injectedCtx || createContext();
   if (cmd === 'hook' && rest[0] === 'desktop-notice') {
     try {
@@ -18413,10 +18494,13 @@ async function main(argv, injectedCtx) {
           .slice(0, 2),
       )
       .join(' ') || 'update';
-  try {
-    _migrations.runMigrations(ctx);
-  } catch (e) {
-    /* never blocks startup */
+  const helpOnly = ownHelpRequested(cmd, rest);
+  if (!helpOnly) {
+    try {
+      _migrations.runMigrations(ctx);
+    } catch (e) {
+      /* never blocks startup */
+    }
   }
   try {
     await dispatch(ctx, cmd, rest);
@@ -18455,7 +18539,7 @@ async function main(argv, injectedCtx) {
     'quota',
     'exceptions',
   ];
-  const skipNotice = JSON_MODE || cmd === undefined || NO_NOTICE.indexOf(cmd) !== -1;
+  const skipNotice = JSON_MODE || helpOnly || cmd === undefined || NO_NOTICE.indexOf(cmd) !== -1;
   if (!skipNotice) {
     try {
       await update.maybeNotify(ctx, VERSION);
@@ -19345,6 +19429,7 @@ async function cmdClaudeProfilesCompat(ctx, rest) {
 
 export {
   main,
+  helpRequested,
   usage,
   positionals,
   onboardProvider,

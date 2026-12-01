@@ -217,3 +217,34 @@ test('desktopflow notice seam records skipped when hook is absent and done when 
     assert.strictEqual(r2.journal.steps.notice.status, 'done');
   });
 });
+
+test('a flow autoswitch started names the from/to profiles, the reason and its own turn-edge bound', async function () {
+  await withTempCtx(async function (ctx) {
+    config.set(ctx, 'desktop.turnWaitSeconds', 600);
+    const t0 = 1800000000000;
+    const rec = journal.open(ctx, { target: 'beta', nowMs: t0, trigger: 'app quota', turnWaitSeconds: 1200 });
+    journal.advance(ctx, rec.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: t0, previous: 'alpha' });
+    const e = desktopnotice.emitNotice(ctx, { sessionId: 'sess-q', nowMs: t0 + 1000 });
+    assert.strictEqual(e.minutes, 20, 'the 1200 s bound of the flow, not desktop.turnWaitSeconds');
+    assert.strictEqual(
+      e.output.additionalContext,
+      'Desktop will restart in 20 min to switch from alpha to beta (app quota); commit and push your work branch.',
+    );
+  });
+});
+
+test('the switch labels never carry an e-mail address', async function () {
+  await withTempCtx(async function (ctx) {
+    const t0 = 1800000000000;
+    const rec = journal.open(ctx, { target: 'beta', nowMs: t0, trigger: 'app quota', turnWaitSeconds: 600 });
+    journal.advance(ctx, rec.id, 'prepare', {
+      status: 'done',
+      nextStep: 'notice',
+      nowMs: t0,
+      previous: 'someone@' + 'example.test',
+    });
+    const e = desktopnotice.emitNotice(ctx, { sessionId: 'sess-m', nowMs: t0 });
+    assert.ok(!/@/.test(e.message), e.message);
+    assert.match(e.message, /from \[EMAIL\] to beta \(app quota\)/);
+  });
+});

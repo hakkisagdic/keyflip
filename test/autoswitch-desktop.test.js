@@ -1,0 +1,214 @@
+// Autoswitch watches the Claude desktop app's own account and, at its threshold, records a pending
+// desktop switch for the journaled agent flow. Fakes only: no real account, no app, no network.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import * as autosw from '../src/autoswitch.js';
+import * as core from '../src/core.js';
+import * as config from '../src/config.js';
+import * as journal from '../src/kfagent/journal.js';
+import * as dr from '../src/desktoprestart.js';
+import { makeCtx, writeClaude } from './helpers.js';
+
+function login(ctx, email, uid, tok) {
+  writeClaude(ctx, { oauthAccount: { emailAddress: email }, userID: uid });
+  ctx.store.setLive(JSON.stringify({ claudeAiOauth: { accessToken: tok } }));
+}
+// a, b, c saved; the CLI ends on `cliOn`. Every listed profile also has a saved desktop login.
+function accounts(t, cliOn, desktopLogins) {
+  const ctx = makeCtx({ appDataDir: true });
+  t.after(function () {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  });
+  const order = ['a', 'b', 'c'];
+  const toks = { a: 'TA', b: 'TB', c: 'TC' };
+  order.forEach(function (n, i) {
+    login(ctx, n + '@x.com', 'u' + (i + 1), toks[n]);
+    core.addCurrent(ctx);
+  });
+  login(ctx, cliOn + '@x.com', 'u' + (order.indexOf(cliOn) + 1), toks[cliOn]);
+  fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
+  (desktopLogins || order).forEach(function (n) {
+    fs.writeFileSync(path.join(ctx.configDir, 'app', n + '.json'), '{}');
+  });
+  return ctx;
+}
+// pct = utilization per access token
+function usageFetch(pctByToken) {
+  return async function (url, o) {
+    const tok = o.headers.Authorization.replace('Bearer ', '');
+    const pct = pctByToken[tok];
+    if (pct === undefined) return { ok: false, status: 401 };
+    return {
+      ok: true,
+      status: 200,
+      json: async function () {
+        return { five_hour: { utilization: pct } };
+      },
+    };
+  };
+}
+function opts(over) {
+  return Object.assign(
+    {
+      threshold: 95,
+      strategy: 'best',
+      nowMs: 1,
+      cacheTtlMs: 0,
+      desktopAccount: () => 'b',
+      resolveIdentity: false,
+      limitSignal: false,
+      performSwitch: function () {
+        throw new Error('the CLI must not be switched');
+      },
+    },
+    over,
+  );
+}
+
+test('app account at 100%, CLI at 5%: a pending desktop switch to the best other profile, CLI untouched', async function (t) {
+  const ctx = accounts(t, 'a'); // CLI on a (5%), app on b (100%)
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r.state, 'below', 'the CLI result keeps its own state');
+  assert.strictEqual(r.desktop.state, 'requested');
+  assert.strictEqual(r.desktop.account, 'b');
+  assert.strictEqual(r.desktop.target, 'a', 'best strategy: a has the most headroom');
+  const pend = dr.readPending(ctx);
+  assert.strictEqual(pend.actions.length, 1);
+  assert.strictEqual(pend.actions[0].target, 'a');
+  assert.strictEqual(pend.actions[0].source, 'desktop-quota');
+  assert.strictEqual(pend.actions[0].reason, 'app quota');
+  assert.strictEqual(core.currentEmail(ctx), 'a@x.com', 'the CLI active profile is unchanged');
+});
+
+test('next-available picks the next profile in rotation order after the app account', async function (t) {
+  const ctx = accounts(t, 'a');
+  const r = await autosw.tick(ctx, opts({ strategy: 'next-available', fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r.desktop.state, 'requested');
+  assert.strictEqual(r.desktop.target, 'c');
+});
+
+test('the status line says the agent is off and does not flip the flag', async function (t) {
+  const ctx = accounts(t, 'a');
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r.desktop.agent, false);
+  assert.match(r.desktop.line, /desktop\.agent is off/);
+  assert.strictEqual(config.get(ctx, 'desktop.agent'), false, 'the flag is never switched on silently');
+  config.set(ctx, 'desktop.agent', 'true');
+  dr.clearPending(ctx);
+  const r2 = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r2.desktop.agent, true);
+  assert.match(r2.desktop.line, /turn edge, waiting up to 20 min/);
+});
+
+test('CLI at 100%, app below its threshold: the CLI result is what it was, with no desktop request', async function (t) {
+  const fetch = usageFetch({ TA: 100, TB: 10, TC: 30 });
+  const calls = [];
+  const sw = (ctx) =>
+    function (name) {
+      calls.push(name);
+      return core.performSwitch(ctx, name);
+    };
+  // baseline: the desktop evaluation switched off
+  const c1 = accounts(t, 'a');
+  const base = await autosw.tick(
+    c1,
+    opts({ fetch: fetch, performSwitch: sw(c1), desktop: false, desktopAccount: () => 'c' }),
+  );
+  // same scenario with it on (the app sits on c, which has headroom)
+  const c2 = accounts(t, 'a');
+  const on = await autosw.tick(c2, opts({ fetch: fetch, performSwitch: sw(c2), desktopAccount: () => 'c' }));
+  assert.strictEqual(base.state, 'switched');
+  assert.deepStrictEqual(on, base, 'byte-identical CLI result');
+  assert.strictEqual(on.desktop, undefined);
+  assert.strictEqual(dr.readPending(c2), null, 'autoswitch itself writes no desktop request after a CLI switch');
+  assert.strictEqual(calls.length, 2);
+});
+
+test('CLI below and app below: desktop reports below and writes nothing', async function (t) {
+  const ctx = accounts(t, 'a');
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 40, TC: 20 }) }));
+  assert.strictEqual(r.desktop.state, 'below');
+  assert.strictEqual(r.desktop.headroom, 60);
+  assert.strictEqual(dr.readPending(ctx), null);
+});
+
+test('no other profile with headroom and a desktop login: no-target, nothing written', async function (t) {
+  const ctx = accounts(t, 'a');
+  // everyone is over the line
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 97, TB: 100, TC: 99 }) }));
+  assert.strictEqual(r.desktop.state, 'no-target');
+  assert.match(r.desktop.line, /no other account with a desktop login has headroom/);
+  assert.strictEqual(dr.readPending(ctx), null);
+  // headroom exists, but only on profiles that have no desktop login
+  const ctx2 = accounts(t, 'a', ['b']);
+  const r2 = await autosw.tick(ctx2, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r2.desktop.state, 'no-target');
+  assert.strictEqual(dr.readPending(ctx2), null);
+  assert.strictEqual(core.currentEmail(ctx2), 'a@x.com');
+});
+
+test('an unknown app account, or an unreadable reading, never switches anything', async function (t) {
+  const ctx = accounts(t, 'a');
+  const none = await autosw.tick(ctx, opts({ desktopAccount: () => null, fetch: usageFetch({ TA: 5, TB: 100 }) }));
+  assert.strictEqual(none.desktop.state, 'unknown');
+  const blind = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TC: 20 }) })); // b answers 401
+  assert.strictEqual(blind.desktop.state, 'unknown');
+  assert.strictEqual(dr.readPending(ctx), null);
+});
+
+test('autoswitch.desktopThreshold: its own value when stored, the CLI threshold when unset', async function (t) {
+  const ctx = accounts(t, 'a');
+  const fetch = usageFetch({ TA: 5, TB: 96, TC: 20 }); // app at 96% used
+  const follow = await autosw.tick(ctx, opts({ fetch: fetch }));
+  assert.strictEqual(follow.desktop.threshold, 95, 'unset: follows autoswitch.threshold');
+  assert.strictEqual(follow.desktop.state, 'requested');
+  dr.clearPending(ctx);
+  config.set(ctx, 'autoswitch.desktopThreshold', '100');
+  const own = await autosw.tick(ctx, opts({ fetch: fetch }));
+  assert.strictEqual(own.desktop.threshold, 100);
+  assert.strictEqual(own.desktop.state, 'below');
+  assert.strictEqual(dr.readPending(ctx), null);
+});
+
+test('a waiting request is kept, not re-chosen every tick; a recent completed flow blocks a new one', async function (t) {
+  const ctx = accounts(t, 'a');
+  const first = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(first.desktop.target, 'a');
+  const since = dr.readPending(ctx).since;
+  // c is now the better target, but the request already waiting for a valid one is not rewritten
+  const again = await autosw.tick(ctx, opts({ nowMs: 2, fetch: usageFetch({ TA: 60, TB: 100, TC: 1 }) }));
+  assert.strictEqual(again.desktop.state, 'requested');
+  assert.strictEqual(again.desktop.target, 'a');
+  assert.strictEqual(dr.readPending(ctx).since, since);
+
+  // cooldown after a completed flow (desktop.minSwitchIntervalHours)
+  const ctx2 = accounts(t, 'a');
+  const j = journal.open(ctx2, { target: 'a', nowMs: 1 });
+  journal.close(ctx2, j.id, 'completed', { nowMs: 1 });
+  const cd = await autosw.tick(ctx2, opts({ nowMs: 2, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(cd.desktop.state, 'cooldown');
+  assert.strictEqual(dr.readPending(ctx2), null);
+});
+
+test('the injected request seam receives the action with its desktop-quota marker', async function (t) {
+  const ctx = accounts(t, 'a');
+  const seen = [];
+  const r = await autosw.tick(
+    ctx,
+    opts({
+      fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }),
+      requestDesktop: function (to, action) {
+        seen.push({ to: to.name, action: action });
+        return true;
+      },
+    }),
+  );
+  assert.strictEqual(r.desktop.state, 'requested');
+  assert.strictEqual(seen.length, 1);
+  assert.strictEqual(seen[0].to, 'a');
+  assert.strictEqual(seen[0].action.source, 'desktop-quota');
+  assert.strictEqual(seen[0].action.email, null, 'names only, never an e-mail');
+  assert.strictEqual(dr.readPending(ctx), null, 'the seam replaces the default writer');
+});

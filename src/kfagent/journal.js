@@ -136,6 +136,14 @@ function open(ctx, opts) {
     result: null,
     reason: null,
   };
+  // A flow autoswitch started says why, and the turn-edge bound it was given, so the notice a session
+  // reads (desktopnotice.js) can name both. Manual flows keep the record exactly as before.
+  if (typeof opts.trigger === 'string' && opts.trigger) {
+    rec.trigger = sanitizeText(opts.trigger, ctx && ctx.home).slice(0, 60);
+    if (typeof opts.turnWaitSeconds === 'number' && isFinite(opts.turnWaitSeconds)) {
+      rec.turnWaitSeconds = opts.turnWaitSeconds;
+    }
+  }
   return writeRecord(ctx, rec);
 }
 

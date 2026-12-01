@@ -220,7 +220,12 @@ async function runTick(ctx, opts) {
     if (cdReason) {
       return { result: 'deferred', step: 'prepare', reason: cdReason };
     }
-    rec = _journal.open(ctx, { target: opts.target, nowMs: now() });
+    rec = _journal.open(ctx, {
+      target: opts.target,
+      nowMs: now(),
+      trigger: opts.trigger,
+      turnWaitSeconds: turnWaitSeconds,
+    });
   }
 
   async function hook(stepName) {
@@ -733,4 +738,4 @@ async function abortFlow(ctx, opts) {
   };
 }
 
-export { STEPS, runTick, readDefaultSessions, defaultDetect, rollbackToPrevious, abortFlow };
+export { STEPS, runTick, checkCooldown, readDefaultSessions, defaultDetect, rollbackToPrevious, abortFlow };
