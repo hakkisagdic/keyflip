@@ -51,12 +51,12 @@ Each switch creates a mode `0600` journal under `<configDir>/agent/desktop/<id>.
 
 `tell application "Claude" to quit` is only a request. With Code sessions running, Claude asks for confirmation (a sheet on its window, or a small dialog) and nothing closes until someone answers. `platform.quitClaude` therefore:
 
-1. sends the quit, and returns `closed` if the app goes away by itself (no permission is needed in that case);
+1. sends the quit without waiting for Claude's reply (`ignoring application responses`: while the confirmation is up the quit event is not answered, and waiting for it would block keyflip for the whole Apple-event timeout), and returns `closed` if the app goes away by itself (no permission is needed in that case);
 2. after a short grace period, reads the on-screen dialogs through System Events (the Accessibility API, read-only);
 3. presses a button **only** when the dialog belongs to Claude's own process (process name `Claude` **and** bundle id `com.anthropic.claudefordesktop`), is a sheet or a dialog, has no text field, and offers a button whose whole title is in the list below (case-insensitive);
 4. waits up to 20 s in total, then gives up with a clear result and no state change.
 
-Result (an object, never a boolean): `closed`, `needs-accessibility`, `foreign-dialog`, `timeout` (or `unsupported` on Linux). Titles pressed: Quit, Quit Anyway, Quit Claude, Çık, Yine de Çık, Claude'dan Çık, Kapat, Yine de Kapat, Beenden, Trotzdem beenden, Quitter, Quitter quand même, Salir, Salir de todos modos, Esci, Esci comunque, Sair, Sair mesmo assim, Afsluiten, Toch afsluiten, Выйти, Всё равно выйти, 終了, 強制終了, 종료, 退出, 仍然退出, 結束, 仍要結束. `Cancel`, `Delete…` and anything not on the list are never pressed.
+Result (an object, never a boolean): `closed`, `needs-accessibility`, `foreign-dialog`, `timeout` (or `unsupported` on Linux). Titles pressed: Quit, Quit Anyway, Quit Claude, Çık, Yine de Çık, Claude'dan Çık, Kapat, Yine de Kapat, Beenden, Trotzdem beenden, Quitter, Quitter quand même, Salir, Salir de todos modos, Esci, Esci comunque, Sair, Sair mesmo assim, Afsluiten, Toch afsluiten, Выйти, Всё равно выйти, 終了, 強制終了, 종료, 退出, 仍然退出, 結束, 仍要結束. `Cancel`, `Wait for Claude`, `Delete…` and anything not on the list are never pressed. The sheet Claude shows while Code sessions run ("Claude is still working … Quit anyway / Wait for Claude / Cancel") is answered with `Quit anyway`: the running Code sessions and their background commands are stopped, which is the point of the switch.
 
 Limits, stated plainly:
 
