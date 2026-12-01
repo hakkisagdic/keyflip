@@ -125,7 +125,8 @@ async function switchInteractive(ctx, name, p, rl) {
       return false;
     }
     p('  Quitting Claude...');
-    appctl.quitClaude(ctx.platform);
+    const quit = await appctl.quitClaude(ctx.platform);
+    if (quit && quit.result !== 'closed') p('  ' + quit.message);
     for (let i = 0; i < 40 && appctl.isClaudeRunning(ctx.platform); i++) {
       await delay(500);
     }
@@ -656,7 +657,8 @@ function runMenuKeys(ctx, io) {
           return false;
         }
         write('  Quitting Claude...\n');
-        appctl.quitClaude(ctx.platform);
+        const quit = await appctl.quitClaude(ctx.platform);
+        if (quit && quit.result !== 'closed') write('  ' + quit.message + '\n');
         for (let i = 0; i < 40 && appctl.isClaudeRunning(ctx.platform); i++) {
           await delay(500);
         }

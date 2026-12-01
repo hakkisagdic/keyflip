@@ -53,21 +53,321 @@ function isDesktopAppRunning(p) {
   return (parseInt((r.stdout || '0').trim(), 10) || 0) > 0;
 }
 
-function quitClaude(p) {
-  if (testMode()) {
+// ---- Quitting the Claude desktop app (macOS) -------------------------------------------------------
+//
+// `tell application "Claude" to quit` is only a request. While Code sessions run, Claude asks for a
+// confirmation (a sheet on its window or a small dialog), and nothing closes until someone presses the
+// button. quitClaude sends the request, waits a bounded time, and — only if the app is still up —
+// reads the on-screen dialogs through System Events (the Accessibility API) and presses the quit
+// confirmation of Claude's OWN window. It never presses anything in another process.
+//
+// Result (a structured object, never a boolean):
+//   { result: 'closed' | 'needs-accessibility' | 'foreign-dialog' | 'timeout' | 'unsupported',
+//     message, pressed? }
+// Only 'closed' means the app is gone. Every other result changed nothing on disk.
+
+// The Claude desktop app, as System Events names it. A dialog belongs to Claude only when the PROCESS
+// matches (name and, when readable, bundle id); the text of a dialog is never used to find its owner.
+const CLAUDE_PROCESS_NAME = 'Claude';
+const CLAUDE_BUNDLE_ID = 'com.anthropic.claudefordesktop';
+
+// Button titles that confirm a quit in Claude's own confirmation, one per macOS UI language keyflip
+// users run (Quit / Quit Anyway, Turkish, German, French, Spanish, Italian, Portuguese, Dutch, Russian,
+// Japanese, Korean, Simplified and Traditional Chinese). Matched case-insensitively against the WHOLE
+// title, so "Quit and discard" or "Cancel" never match. Cancel-like titles are deliberately absent.
+const QUIT_BUTTON_TITLES = Object.freeze([
+  'Quit',
+  'Quit Anyway',
+  'Quit Claude',
+  'Çık',
+  'Yine de Çık',
+  'Claude’dan Çık',
+  "Claude'dan Çık",
+  'Kapat',
+  'Yine de Kapat',
+  'Beenden',
+  'Trotzdem beenden',
+  'Quitter',
+  'Quitter quand même',
+  'Salir',
+  'Salir de todos modos',
+  'Esci',
+  'Esci comunque',
+  'Sair',
+  'Sair mesmo assim',
+  'Afsluiten',
+  'Toch afsluiten',
+  'Выйти',
+  'Всё равно выйти',
+  '終了',
+  '強制終了',
+  '종료',
+  '退出',
+  '仍然退出',
+  '結束',
+  '仍要結束',
+]);
+
+const ACCESSIBILITY_MESSAGE =
+  'Claude is still open and keyflip cannot see its quit confirmation: macOS has not given the app that runs ' +
+  'keyflip (your terminal or node) the Accessibility permission. Open System Settings > Privacy & Security > ' +
+  'Accessibility, switch that app on, and run the command again. Nothing was changed.';
+const AUTOMATION_MESSAGE =
+  'macOS refused to let keyflip control Claude (Apple events were not authorized). Open System Settings > ' +
+  'Privacy & Security > Automation (and Accessibility), allow the app that runs keyflip to control Claude and ' +
+  'System Events, then run the command again. Nothing was changed.';
+
+// One row per dialog or sheet of every visible app: process, bundle id, window index, kind, how many
+// text fields it holds (a secure field is one of them) and its button titles. Read-only.
+const INSPECT_SCRIPT = [
+  'on rowFor(pn, bid, i, kind, el)',
+  '  set tf to 0',
+  '  set bn to {}',
+  '  tell application "System Events"',
+  '    try',
+  '      set tf to count of text fields of el',
+  '    end try',
+  '    try',
+  '      set bn to name of buttons of el',
+  '    end try',
+  '  end tell',
+  '  set AppleScript\'s text item delimiters to "||"',
+  '  set joined to ""',
+  '  try',
+  '    set joined to (bn as text)',
+  '  end try',
+  '  set AppleScript\'s text item delimiters to ""',
+  '  return pn & tab & bid & tab & (i as text) & tab & kind & tab & (tf as text) & tab & joined & linefeed',
+  'end rowFor',
+  'set out to ""',
+  'tell application "System Events"',
+  '  set procs to application processes whose background only is false',
+  '  repeat with p in procs',
+  '    set pn to name of p',
+  '    set bid to ""',
+  '    try',
+  '      set bid to bundle identifier of p',
+  '    end try',
+  '    try',
+  '      repeat with i from 1 to (count of windows of p)',
+  '        set w to window i of p',
+  '        set sr to ""',
+  '        try',
+  '          set sr to subrole of w',
+  '        end try',
+  '        if sr is "AXDialog" or sr is "AXSystemDialog" then set out to out & my rowFor(pn, bid, i, "dialog", w)',
+  '        try',
+  '          if (count of sheets of w) > 0 then set out to out & my rowFor(pn, bid, i, "sheet", sheet 1 of w)',
+  '        end try',
+  '      end repeat',
+  '    end try',
+  '  end repeat',
+  'end tell',
+  'return out',
+];
+
+// Presses one named button of one window of Claude's process (window index, kind and title come from
+// the row that was just read and matched; they travel as argv, never inside the script text).
+const PRESS_SCRIPT = [
+  'on run argv',
+  '  set wi to (item 1 of argv) as integer',
+  '  set kind to item 2 of argv',
+  '  set btn to item 3 of argv',
+  '  tell application "System Events"',
+  '    tell (first application process whose name is "' + CLAUDE_PROCESS_NAME + '")',
+  '      if kind is "sheet" then',
+  '        click button btn of sheet 1 of window wi',
+  '      else',
+  '        click button btn of window wi',
+  '      end if',
+  '    end tell',
+  '  end tell',
+  '  return "pressed"',
+  'end run',
+];
+
+function osaArgs(lines, extra) {
+  const args = [];
+  lines.forEach(function (l) {
+    args.push('-e', l);
+  });
+  return args.concat(extra || []);
+}
+
+// macOS reports a missing permission through these codes/phrases in osascript's stderr.
+function permissionProblem(r) {
+  const text = String((r && (r.stderr || '')) || '') + String((r && r.error && r.error.message) || '');
+  if (/-1743|not authorized to send apple events/i.test(text)) return 'automation';
+  if (/-25211|-1719|-25204|-10004|privilege violation|assistive access|not allowed assistive|accessibility/i.test(text))
+    return 'accessibility';
+  return null;
+}
+
+// Parse the inspect script's output into rows. A row is Claude's own when the process name matches and
+// the bundle id (when the OS gave one) is Claude's.
+function parseDialogRows(stdout) {
+  const rows = [];
+  String(stdout || '')
+    .split(/\r?\n/)
+    .forEach(function (line) {
+      if (!line.trim()) return;
+      const f = line.split('\t');
+      if (f.length < 6) return;
+      const proc = f[0];
+      const bundle = f[1];
+      rows.push({
+        process: proc,
+        bundle: bundle,
+        window: parseInt(f[2], 10) || 0,
+        kind: f[3] === 'sheet' ? 'sheet' : 'dialog',
+        textFields: parseInt(f[4], 10) || 0,
+        buttons: f[5] ? f[5].split('||') : [],
+        own: proc === CLAUDE_PROCESS_NAME && (!bundle || bundle === CLAUDE_BUNDLE_ID),
+      });
+    });
+  return rows;
+}
+
+function matchQuitButton(buttons) {
+  const wanted = QUIT_BUTTON_TITLES.map(function (t) {
+    return t.toLowerCase();
+  });
+  for (let i = 0; i < buttons.length; i++) {
+    if (wanted.indexOf(String(buttons[i]).trim().toLowerCase()) !== -1) return String(buttons[i]);
+  }
+  return null;
+}
+
+function sleepMs(ms) {
+  return new Promise(function (r) {
+    setTimeout(r, ms);
+  });
+}
+
+// opts (every one injectable; tests use them so no real app is ever touched):
+//   run(cmd, args) -> { code, stdout, stderr }   the osascript runner
+//   isRunning()                                   is the Claude DESKTOP app still up
+//   sleep(ms), waitMs (total wait, default 20000), pollMs (500), graceMs (before the first look, 1500)
+async function quitClaude(p, opts) {
+  opts = opts || {};
+  const injected = typeof opts.run === 'function';
+  if (testMode() && !injected) {
     _testStopped = true;
-    return true;
+    return { result: 'closed', message: 'Claude closed.' };
   }
   p = plat(p);
-  if (p === 'darwin') {
-    run('osascript', ['-e', 'tell application "Claude" to quit']);
-    return true;
-  }
+  const runner = injected ? opts.run : run;
   if (p === 'win32') {
-    run('taskkill', ['/IM', 'Claude.exe', '/F']);
-    return true;
+    runner('taskkill', ['/IM', 'Claude.exe', '/F']);
+    return { result: 'closed', message: 'Claude closed.' };
   }
-  return false; // no managed desktop app elsewhere
+  if (p !== 'darwin') return { result: 'unsupported', message: 'There is no managed Claude desktop app on this OS.' };
+
+  const up =
+    typeof opts.isRunning === 'function'
+      ? opts.isRunning
+      : function () {
+          return isDesktopAppRunning(p);
+        };
+  const sleep = typeof opts.sleep === 'function' ? opts.sleep : sleepMs;
+  const waitMs = opts.waitMs !== undefined ? opts.waitMs : 20000;
+  const pollMs = Math.max(1, opts.pollMs !== undefined ? opts.pollMs : 500);
+  const graceMs = opts.graceMs !== undefined ? opts.graceMs : 1500;
+
+  if (!up()) return { result: 'closed', message: 'Claude was not running.' };
+  const asked = runner('osascript', ['-e', 'tell application "Claude" to quit']);
+  if (asked && asked.code !== 0 && permissionProblem(asked) === 'automation') {
+    return { result: 'needs-accessibility', permission: 'automation', message: AUTOMATION_MESSAGE };
+  }
+
+  let waited = 0;
+  let pressed = null;
+  let presses = 0;
+  let foreign = [];
+  let unmatched = [];
+  while (waited < waitMs) {
+    if (!up()) return { result: 'closed', message: 'Claude closed.', pressed: pressed || undefined };
+    if (waited >= graceMs) {
+      const r = runner('osascript', osaArgs(INSPECT_SCRIPT));
+      const problem = r && r.code !== 0 ? permissionProblem(r) : null;
+      if (problem) {
+        return {
+          result: 'needs-accessibility',
+          permission: problem,
+          message: problem === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
+        };
+      }
+      const rows = parseDialogRows(r && r.stdout);
+      const own = rows.filter(function (x) {
+        return x.own;
+      });
+      foreign = rows.filter(function (x) {
+        return !x.own;
+      });
+      unmatched = [];
+      let target = null;
+      for (let i = 0; i < own.length && !target; i++) {
+        const title = own[i].textFields === 0 ? matchQuitButton(own[i].buttons) : null;
+        if (title) target = { row: own[i], title: title };
+        else unmatched.push(own[i]);
+      }
+      if (target && presses < 3) {
+        const pressArgs = [String(target.row.window), target.row.kind, target.title];
+        const pr = runner('osascript', osaArgs(PRESS_SCRIPT, pressArgs));
+        const pp = pr && pr.code !== 0 ? permissionProblem(pr) : null;
+        if (pp) {
+          return {
+            result: 'needs-accessibility',
+            permission: pp,
+            message: pp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
+          };
+        }
+        presses++;
+        if (!pr || pr.code === 0) pressed = target.title;
+      }
+    }
+    await sleep(pollMs);
+    waited += pollMs;
+  }
+  if (!up()) return { result: 'closed', message: 'Claude closed.', pressed: pressed || undefined };
+
+  if (foreign.length && !pressed && !unmatched.length) {
+    const names = foreign
+      .map(function (x) {
+        return x.process;
+      })
+      .filter(function (v, i, a) {
+        return a.indexOf(v) === i;
+      })
+      .join(', ');
+    return {
+      result: 'foreign-dialog',
+      message:
+        'Claude is still open and a dialog of another app (' +
+        names +
+        ') is on screen. keyflip never presses buttons of other apps. Answer that dialog, then run the command ' +
+        'again. Nothing was changed.',
+      foreign: names,
+    };
+  }
+  const why = unmatched.length
+    ? ' Claude shows a dialog whose buttons (' +
+      unmatched
+        .map(function (x) {
+          return x.buttons.join(' / ') || 'no buttons';
+        })
+        .join('; ') +
+      ') keyflip does not treat as a quit confirmation; answer it yourself.'
+    : '';
+  return {
+    result: 'timeout',
+    message:
+      'Claude Desktop did not close within ' +
+      Math.round(waitMs / 1000) +
+      ' s, so nothing was changed. Quit it with Cmd+Q and run the command again.' +
+      why,
+    pressed: pressed || undefined,
+  };
 }
 
 function openClaude(p) {
@@ -131,4 +431,15 @@ function canManageApp(p) {
   return p === 'darwin';
 }
 
-export { isClaudeRunning, isDesktopAppRunning, quitClaude, openClaude, canManageApp, claudeInstances };
+export {
+  isClaudeRunning,
+  isDesktopAppRunning,
+  quitClaude,
+  openClaude,
+  canManageApp,
+  claudeInstances,
+  parseDialogRows,
+  matchQuitButton,
+  QUIT_BUTTON_TITLES,
+  ACCESSIBILITY_MESSAGE,
+};

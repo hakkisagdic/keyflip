@@ -741,7 +741,7 @@ async function rollbackToPrevious(ctx, scope, targetName) {
     let quitForThis = false;
     if (appctl.isClaudeRunning(ctx.platform) && appctl.canManageApp(ctx.platform)) {
       print('Quitting Claude to restore its login...');
-      appctl.quitClaude(ctx.platform);
+      await quitClaudeApp(ctx);
       await waitForQuit(ctx);
       quitForThis = true;
     }
@@ -884,9 +884,53 @@ async function cmdSwitch(ctx, rest) {
   // stale-sign-in watch reads only log lines written after it.
   let appReopened = 0;
 
+  async function switchAppViaAgent() {
+    const appRunning = appctl.isDesktopAppRunning(ctx.platform);
+    if (appRunning) {
+      if (!appctl.canManageApp(ctx.platform))
+        return fail('Claude is open — close it first (it cannot be auto-closed on this OS), or --force.');
+      if (!autoYes) {
+        if (!process.stdin.isTTY)
+          return fail('Claude is open. Re-run with --restart to close & reopen it, or quit it yourself first.');
+        const ok = await confirm('Claude is open and will be closed to switch its login. Continue? [y/N] ');
+        if (!ok) {
+          print('Cancelled — nothing was changed.');
+          return;
+        }
+      }
+      print('Switching the desktop app through the agent (waits for a quiet moment, then quits Claude)...');
+    }
+    const out = await _desktoprestart.switchViaAgent(ctx, name, {});
+    if (out.state === 'restarted' || out.state === 'applied') {
+      if (out.state === 'restarted') appReopened = Date.now();
+      if (out.reason) print('  ' + style.warn('⚠') + ' ' + out.reason);
+      print(style.ok('✅') + ' Switched to: ' + (em || name));
+      await emitSwitched({ cli: false }, { ok: true }, null);
+      return;
+    }
+    const why = out.reason || out.state;
+    if (out.state === 'deferred')
+      return fail(
+        'The desktop switch is still waiting (' +
+          why +
+          '). It stays recorded as pending; see: keyflip agent status. Nothing was changed.',
+      );
+    return fail(
+      'The desktop app was not switched (' +
+        out.state +
+        (out.reason ? ': ' + why : '') +
+        ').' +
+        (out.state === 'quit-failed' ? ' Nothing was changed.' : ''),
+    );
+  }
+
   // The desktop-app-only move (the CLI is left where it is). Used when the CLI is already on the
   // target, and for `--only app`.
   async function switchAppOnly() {
+    // The main app goes through the journaled desktop agent (notice -> turn edge -> quit -> swap -> open ->
+    // verify -> resume), whose quit answers Claude's own confirmation. A clone (`--instance`) is a separate
+    // app with its own files and keeps the direct path below.
+    if (!instanceUserDataDir) return await switchAppViaAgent();
     const appRunning = appctl.isClaudeRunning(ctx.platform);
     if (appRunning) {
       if (!appctl.canManageApp(ctx.platform))
@@ -901,7 +945,7 @@ async function cmdSwitch(ctx, rest) {
         }
       }
       print('Quitting Claude...');
-      appctl.quitClaude(ctx.platform);
+      await quitClaudeApp(ctx);
       await waitForQuit(ctx);
       // isClaudeRunning() also counts Claude *Code* CLI processes, so a busy terminal can
       // make the wait time out while the desktop app is still up. Ask the right question:
@@ -1292,7 +1336,7 @@ async function cmdSwitch(ctx, rest) {
       }
     }
     print('Quitting Claude...');
-    appctl.quitClaude(ctx.platform);
+    await quitClaudeApp(ctx);
     await waitForQuit(ctx);
     await refreshIfNeeded();
     const did = core.performSwitch(ctx, name);
@@ -7164,7 +7208,7 @@ async function cmdChat(ctx, rest) {
         if (!ok) throw e;
       }
       print('Quitting Claude (so it writes its cookies out)...');
-      appctl.quitClaude(ctx.platform);
+      await quitClaudeApp(ctx);
       await waitForQuit(ctx);
       if (appctl.isDesktopAppRunning(ctx.platform)) {
         return fail('Claude did not close, so nothing was changed — quit it with Cmd+Q and retry.');
@@ -14422,7 +14466,7 @@ async function repairCookieCapture(ctx, name) {
   );
   if (!ok) return 'incomplete';
   print('Quitting Claude...');
-  appctl.quitClaude(ctx.platform);
+  await quitClaudeApp(ctx);
   await waitForQuit(ctx);
   let status = 'incomplete';
   if (!appctl.isClaudeRunning(ctx.platform)) {
@@ -17531,7 +17575,7 @@ async function cmdConsolidate(ctx, rest) {
       }
     }
     print('Quitting Claude...');
-    appctl.quitClaude(ctx.platform);
+    await quitClaudeApp(ctx);
     await waitForQuit(ctx);
     const c = await syncLocked();
     print(style.ok('✅') + ' synced ' + (c.merged || 0) + ' session pointer(s) across accounts.');
@@ -17561,6 +17605,14 @@ function sleep(ms) {
     setTimeout(r, ms);
   });
 }
+// Quit the Claude desktop app and say why when it stays open (see platform.js quitClaude: it presses
+// only Claude's own quit confirmation and reports a missing Accessibility permission exactly).
+async function quitClaudeApp(ctx) {
+  const r = await appctl.quitClaude(ctx.platform);
+  if (r && r.result && r.result !== 'closed') print(style.warn('⚠️') + ' ' + r.message);
+  return r;
+}
+
 async function waitForQuit(ctx, timeoutMs) {
   const deadline = timeoutMs || 20000;
   let waited = 0;
@@ -17664,7 +17716,7 @@ async function logoutSurfaces(ctx, opts) {
   if (opts.desktop && ctx.appDataDir) {
     const wasRunning = appctl.isClaudeRunning(ctx.platform);
     if (wasRunning && appctl.canManageApp(ctx.platform)) {
-      appctl.quitClaude(ctx.platform);
+      await quitClaudeApp(ctx);
       await waitForQuit(ctx);
     }
     if (!appctl.isClaudeRunning(ctx.platform)) {

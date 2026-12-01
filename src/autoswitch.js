@@ -255,28 +255,16 @@ async function attachResetsFor(ctx, opts, nowMs, names, infos) {
 // never sees that account, so this one reads it, and when it is at/over its threshold it records a
 // pending desktop switch to the best other account that has a saved desktop login. The CLI credential
 // is never touched here; the restart itself is the journaled desktop flow's job (desktoprestart.js),
-// taken at a turn edge when `desktop.agent` is on.
+// taken at a turn edge (an app-surface request always runs through the agent, whatever `desktop.agent` says).
 const DESKTOP_SOURCE = 'desktop-quota';
 
-// The threshold for the app: its own key when one is stored, else whatever the CLI is using.
-function desktopThresholdFor(ctx, opts, threshold) {
-  if (typeof opts.desktopThreshold === 'number') return opts.desktopThreshold;
+// The threshold for the app: autoswitch.appThreshold (default 95), evaluated apart from the CLI's.
+function desktopThresholdFor(ctx, opts) {
+  if (typeof opts.appThreshold === 'number') return opts.appThreshold;
   try {
-    const stored = _config.readAll(ctx);
-    if (Object.prototype.hasOwnProperty.call(stored, 'autoswitch.desktopThreshold')) {
-      return stored['autoswitch.desktopThreshold'];
-    }
+    return _config.get(ctx, 'autoswitch.appThreshold');
   } catch (e) {
-    /* unreadable config: follow the CLI threshold */
-  }
-  return threshold;
-}
-
-function desktopAgentOn(ctx) {
-  try {
-    return _config.get(ctx, 'desktop.agent') === true;
-  } catch (e) {
-    return false;
+    return 95;
   }
 }
 
@@ -297,11 +285,10 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
   if (cliResult && (cliResult.state === 'switched' || cliResult.state === 'switched-back')) return null;
 
   const nowMs = opts.nowMs !== undefined ? opts.nowMs : Date.now();
-  const threshold = opts.threshold !== undefined ? opts.threshold : DEFAULT_THRESHOLD;
-  const dThreshold = desktopThresholdFor(ctx, opts, threshold);
+  const dThreshold = desktopThresholdFor(ctx, opts);
   const margin = 100 - dThreshold;
   const strategy = opts.strategy || 'next-available';
-  const base = { account: null, headroom: null, threshold: dThreshold, agent: desktopAgentOn(ctx) };
+  const base = { account: null, headroom: null, threshold: dThreshold };
   function result(state, extra, line) {
     return Object.assign({ state: state }, base, extra || {}, { line: 'desktop app: ' + line });
   }
@@ -407,9 +394,10 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
       return c.name === name;
     });
   };
-  const agentNote = base.agent
-    ? 'at a turn edge, waiting up to ' + Math.round(desktopTurnWaitSeconds(ctx, opts) / 60) + ' min for a busy session'
-    : 'desktop.agent is off, so it waits for an idle moment (keyflip config set desktop.agent true to switch at a turn edge)';
+  const agentNote =
+    'the desktop agent switches it at a turn edge, waiting up to ' +
+    Math.round(desktopTurnWaitSeconds(ctx, opts) / 60) +
+    ' min for a busy session';
   const flow = _journal.listOpen(ctx)[0];
   if (flow && inPool(flow.target)) {
     return result(

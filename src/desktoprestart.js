@@ -34,6 +34,13 @@ const PENDING_FILE = '.desktop-restart.json';
 // `source` on an account action: the desktop app's own quota raised it (autoswitch.js), so `revalidate`
 // must not retarget it to the CLI account.
 const DESKTOP_QUOTA_SOURCE = 'desktop-quota';
+// A person (or an agent through MCP) asked for the desktop app alone to move (`keyflip <acct> --only app`,
+// keyflip_switch with surface=app). Same rule as above: it is a promise to move the APP, never to follow
+// the CLI, and it always runs through the journaled desktop agent.
+const DESKTOP_MANUAL_SOURCE = 'desktop-manual';
+function isAppSource(source) {
+  return source === DESKTOP_QUOTA_SOURCE || source === DESKTOP_MANUAL_SOURCE;
+}
 const DEFAULT_QUIET_MS = 60 * 1000;
 const DEFAULT_CPU_BUSY_PCT = 20;
 // A Desktop that refused to quit (an unsaved-changes dialog, a hung renderer) is not asked again
@@ -391,7 +398,7 @@ function request(ctx, action, opts) {
     return !isGatewayAction(a) && groupOf(a.kind) !== groupOf(action.kind);
   });
   const entry = Object.assign({}, action);
-  if (entry.source !== undefined && entry.source !== DESKTOP_QUOTA_SOURCE) delete entry.source;
+  if (entry.source !== undefined && !isAppSource(entry.source)) delete entry.source;
   actions.push(entry);
   actions.sort(function (a, b) {
     return (ORDER[groupOf(a.kind)] || 9) - (ORDER[groupOf(b.kind)] || 9);
@@ -452,8 +459,8 @@ function revalidate(ctx, rec, deps, now) {
   let changed = false;
   const actions = [];
   rec.actions.forEach(function (a) {
-    // A request the desktop app's own quota raised is a promise to move the APP, not to follow the CLI.
-    if (a.kind !== 'account' || !cli || cli === a.target || a.source === DESKTOP_QUOTA_SOURCE) {
+    // A request for the APP alone (its own quota, or a manual --only app) is not a promise to follow the CLI.
+    if (a.kind !== 'account' || !cli || cli === a.target || isAppSource(a.source)) {
       actions.push(a);
       return;
     }
@@ -608,6 +615,7 @@ async function processPendingAgent(ctx, deps) {
   const flowOpts = {
     target: target,
     trigger: trigger || undefined,
+    minSwitchIntervalHours: deps.minSwitchIntervalHours,
     turnWaitSeconds:
       deps.turnWaitSeconds !== undefined
         ? deps.turnWaitSeconds
@@ -677,7 +685,18 @@ async function processPendingAgent(ctx, deps) {
 
 async function processPending(ctx, deps) {
   deps = deps || {};
-  if (cfg(ctx, 'desktop.agent', false)) {
+  // A switch of the desktop app itself (its own quota, `--only app`, keyflip_switch surface=app) always
+  // goes through the journaled agent: bounded turn wait, a quit that answers Claude's own confirmation,
+  // verify and rollback. Only a restart that follows the CLI still honours desktop.agent.
+  const pend = readPending(ctx);
+  const appRequest = !!(
+    pend &&
+    Array.isArray(pend.actions) &&
+    pend.actions.some(function (a) {
+      return isAppSource(a.source);
+    })
+  );
+  if (cfg(ctx, 'desktop.agent', false) || appRequest || _journal.listOpen(ctx).length) {
     return processPendingAgent(ctx, deps);
   }
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
@@ -796,7 +815,7 @@ async function processPending(ctx, deps) {
   }
   const what2 = describe(rec);
   await notify('desktop-restart', 'Restarting Claude Desktop to ' + what2 + '.');
-  quit();
+  await quit();
   const waitMs = deps.waitMs !== undefined ? deps.waitMs : 20000;
   const pollMs = deps.pollMs !== undefined ? deps.pollMs : 500;
   let waited = 0;
@@ -836,6 +855,55 @@ async function processPending(ctx, deps) {
   return { state: 'restarted' };
 }
 
+// Which saved profile the desktop app is signed into, and whether `target` has a saved desktop login.
+// deps.desktopAccount(ctx) is the test seam. current === null means "cannot tell".
+function appSurface(ctx, target, deps) {
+  deps = deps || {};
+  let hasLogin = false;
+  try {
+    hasLogin = !!(ctx && ctx.appDataDir && _appauth.hasProfile(ctx, target));
+  } catch {
+    hasLogin = false;
+  }
+  let current = null;
+  try {
+    current = typeof deps.desktopAccount === 'function' ? deps.desktopAccount(ctx) || null : desktopAccountNow(ctx);
+  } catch {
+    current = null;
+  }
+  return { hasLogin: hasLogin, current: current, on: current === target };
+}
+
+// Move the desktop app (alone) to `target` through the agent and wait for the outcome, bounded by
+// desktop.turnWaitSeconds plus a short slack. The CLI credential is never touched. The request is
+// recorded first, so a crash or a quit that never succeeds leaves a visible pending switch and an open
+// journal, not a half-done silent state.
+// deps: everything processPendingAgent takes, plus tickMs (pause between ticks), sleep, slackSeconds.
+// -> the last { state, reason?, pending? } from processPending, plus { waitedMs }.
+async function switchViaAgent(ctx, target, deps) {
+  deps = deps || {};
+  const nowFn = typeof deps.nowFn === 'function' ? deps.nowFn : Date.now;
+  const started = nowFn();
+  const turnWait = deps.turnWaitSeconds !== undefined ? deps.turnWaitSeconds : cfg(ctx, 'desktop.turnWaitSeconds', 600);
+  const slack = deps.slackSeconds !== undefined ? deps.slackSeconds : 120;
+  const deadline = started + (Math.max(0, turnWait) + Math.max(0, slack)) * 1000;
+  const tickMs = deps.tickMs !== undefined ? deps.tickMs : 2000;
+  const wait = typeof deps.sleep === 'function' ? deps.sleep : sleep;
+  const email = _profiles.email(ctx.configDir, target) || null;
+  request(ctx, { kind: 'account', target: target, email: email, reason: 'manual', source: DESKTOP_MANUAL_SOURCE });
+  _log.log('desktop: switch to ' + target + ' requested (manual, through the agent)');
+  const tickDeps = Object.assign({ minSwitchIntervalHours: 0, enabled: true }, deps);
+  delete tickDeps.nowFn;
+  let out;
+  for (;;) {
+    out = await processPending(ctx, tickDeps);
+    if (!out || out.state !== 'deferred') break;
+    if (nowFn() >= deadline) break;
+    await wait(tickMs);
+  }
+  return Object.assign({}, out, { waitedMs: nowFn() - started });
+}
+
 export {
   sessionsDetector,
   activityDetector,
@@ -855,5 +923,8 @@ export {
   KINDS,
   PENDING_FILE,
   DESKTOP_QUOTA_SOURCE,
+  DESKTOP_MANUAL_SOURCE,
+  appSurface,
+  switchViaAgent,
   defaultNotify as notifyLoud,
 };

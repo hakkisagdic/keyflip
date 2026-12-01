@@ -73,14 +73,14 @@ SCHEMA['autoswitch.antigravity.threshold'] = {
   max: 100,
   help: 'Antigravity pool utilization % at/above which autoswitch switches to another Antigravity capture.',
 };
-SCHEMA['autoswitch.desktopThreshold'] = {
+SCHEMA['autoswitch.appThreshold'] = {
   type: 'int',
   default: 95,
   min: 0,
   max: 100,
   help:
-    'Utilization % at/above which autoswitch moves the Claude desktop app to another account ' +
-    '(unset = follow autoswitch.threshold).',
+    'Utilization % at/above which autoswitch moves the Claude desktop app to another account. ' +
+    'Independent of autoswitch.threshold, which only governs the CLI account.',
 };
 SCHEMA['autoswitch.desktopTurnWaitSeconds'] = {
   type: 'int',

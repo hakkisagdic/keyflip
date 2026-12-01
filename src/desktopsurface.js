@@ -11,14 +11,11 @@ import * as _usage from './usage.js';
 
 const SURFACE = 'claude-desktop-app';
 
-// The threshold autoswitch applies to the app: its own key when stored, else the CLI threshold.
+// The threshold autoswitch applies to the app: autoswitch.appThreshold (default 95), independent of the
+// CLI's autoswitch.threshold.
 function thresholdOf(ctx) {
   try {
-    const stored = _config.readAll(ctx);
-    if (Object.prototype.hasOwnProperty.call(stored, 'autoswitch.desktopThreshold')) {
-      return stored['autoswitch.desktopThreshold'];
-    }
-    return _config.get(ctx, 'autoswitch.threshold');
+    return _config.get(ctx, 'autoswitch.appThreshold');
   } catch {
     return 95;
   }
@@ -54,7 +51,14 @@ function read(ctx, deps) {
   if (!seamed && !(ctx && ctx.appDataDir)) return null;
   const threshold = thresholdOf(ctx);
   const account = accountOf(ctx, deps);
-  const out = { surface: SURFACE, account: account, headroom: null, used: null, threshold: threshold, state: 'unknown' };
+  const out = {
+    surface: SURFACE,
+    account: account,
+    headroom: null,
+    used: null,
+    threshold: threshold,
+    state: 'unknown',
+  };
   if (!account) return out;
   const entry = (deps.usageCache || readCache(ctx))[account];
   const u = entry && (entry.usage || entry.lastGood);

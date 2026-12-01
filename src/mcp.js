@@ -710,6 +710,12 @@ const TOOLS = [
       type: 'object',
       properties: {
         name: { type: 'string', description: 'Account name (from keyflip_list).' },
+        surface: {
+          type: 'string',
+          enum: ['all', 'cli', 'app'],
+          description:
+            'Which login moves: cli (the Claude Code credential), app (the Claude Desktop app, recorded as a pending switch the desktop agent performs), or all (default: both). "Already active" is decided per surface: the CLI being on the account does not mean the desktop app is.',
+        },
         confirm: {
           type: 'boolean',
           description: 'Must be true — set it only after the user has agreed to the switch.',
@@ -719,30 +725,53 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       if (args.confirm !== true) {
         throw new Error(
           'confirmation required: ask the user first, then call again with confirm=true (keyflip_switch_plan answers without switching)',
         );
       }
+      const surface = args.surface === undefined ? 'all' : String(args.surface);
+      if (surface !== 'all' && surface !== 'cli' && surface !== 'app')
+        throw new Error("surface must be 'all', 'cli' or 'app', not '" + surface + "'");
       const name = core.resolveProfile(ctx, String(args.name));
       if (!name) throw new Error("no such account: '" + args.name + "' (use keyflip_list)");
       const em = profiles.email(ctx.configDir, name);
       await core.prepareSwitch(ctx); // P2: whose login is live, by its token, before preserving it
-      if (core.isActive(ctx, name)) return { alreadyActive: { name: name, email: em } };
+      // "Already active" is per surface. The desktop app keeps its own login, so the CLI being on the
+      // account says nothing about the app (the 11:59 outage: the CLI answered alreadyActive while the
+      // app sat at 94 %).
+      const cliOn = core.isActive(ctx, name);
+      const appState = surface === 'cli' ? null : _desktoprestart.appSurface(ctx, name, deps);
+      if (surface === 'app' && !(appState && appState.hasLogin))
+        throw new Error(
+          "no saved desktop-app login for '" +
+            name +
+            "' — sign in once in Claude, then run: keyflip add " +
+            name +
+            ' --app',
+        );
+      const wantApp = !!(appState && appState.hasLogin);
+      // `all` keeps its old reading of "cannot tell which account the app is on": nothing to move.
+      const appOn = !wantApp || (surface === 'all' ? appState.current === null || appState.on : appState.on);
+      const cliDone = surface === 'app' || cliOn;
+      if (cliDone && appOn) return { alreadyActive: { name: name, email: em, surface: surface } };
       _policy.enforce(ctx, { cwd: process.cwd(), account: name }); // org policy: agents can't dodge it
-      const l = await lock.acquire(ctx.configDir);
-      let did;
-      try {
-        did = core.performSwitch(ctx, name);
-        logmod.log('mcp switch -> ' + name);
-      } finally {
-        l.release();
+      let did = { cli: false };
+      if (!cliDone) {
+        const l = await lock.acquire(ctx.configDir);
+        try {
+          did = core.performSwitch(ctx, name);
+          logmod.log('mcp switch -> ' + name);
+        } finally {
+          l.release();
+        }
       }
       // Read it back instead of trusting the write: what is now on disk, and which identity the CLI
       // actually holds. Structural only — verify.js never returns a credential value.
       let verified = null;
       try {
+        if (cliDone) throw new Error('the CLI credential was not touched');
         const r = await verifymod.verifyAccount(ctx, name, {
           liveAccount: name,
           currentEmail: function (c) {
@@ -764,10 +793,16 @@ const TOOLS = [
       // autoswitch service takes it when Desktop is idle (never from here — this call may be
       // running inside Desktop).
       let desktopRestart = null;
-      if (ctx.appDataDir && appauth.hasProfile(ctx, name)) {
+      if (wantApp && (!appOn || !cliDone)) {
         try {
-          _desktoprestart.request(ctx, { kind: 'account', target: name, email: em || null, reason: 'keyflip_switch' });
-          desktopRestart = 'pending: Claude Desktop restarts onto this account when it is idle (autoswitch service)';
+          // surface=app is a promise to move the APP, so it must not be retargeted to the CLI account.
+          const action = { kind: 'account', target: name, email: em || null, reason: 'keyflip_switch' };
+          if (surface === 'app') action.source = _desktoprestart.DESKTOP_MANUAL_SOURCE;
+          _desktoprestart.request(ctx, action);
+          desktopRestart =
+            'pending: Claude Desktop is switched to this account by the desktop agent (autoswitch service, or `keyflip ' +
+            name +
+            ' --only app`), at a turn edge, never from inside this call';
         } catch (e) {
           desktopRestart = null;
         }
@@ -880,6 +915,7 @@ const TOOLS = [
       return {
         switched: { name: name, email: em || null },
         cliSwitched: did.cli,
+        surface: surface,
         verified: verified,
         cliEmailAfterSwitch: cliEmail,
         note: 'Desktop apps not touched; running AI tools apply the new account on their next request.',

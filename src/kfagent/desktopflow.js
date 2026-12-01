@@ -368,14 +368,19 @@ async function runTick(ctx, opts) {
   // 4. quit
   if (!stepDone(rec, 'quit')) {
     if (isRunning()) {
-      await quit();
-      let closed = await pollUntil(
-        function () {
-          return !isRunning();
-        },
-        waitMs,
-        pollMs,
-      );
+      const quitRes = await quit();
+      // quit() may be the real macOS quit (platform.js): it already waited, pressed Claude's own
+      // confirmation and named why it failed. Only a plain quit (no result) needs the poll here.
+      const quitSaid = quitRes && typeof quitRes === 'object' && typeof quitRes.result === 'string';
+      let closed = quitSaid
+        ? !isRunning()
+        : await pollUntil(
+            function () {
+              return !isRunning();
+            },
+            waitMs,
+            pollMs,
+          );
       if (!closed && opts.ui && typeof opts.ui.inspectDialog === 'function') {
         const dialog = await opts.ui.inspectDialog(ctx);
         if (dialog) {
@@ -399,7 +404,10 @@ async function runTick(ctx, opts) {
         }
       }
       if (!closed) {
-        const qReason = 'Claude Desktop did not quit';
+        const qReason =
+          quitSaid && quitRes.message
+            ? 'Claude Desktop did not quit: ' + quitRes.message
+            : 'Claude Desktop did not quit';
         rec = _journal.advance(ctx, rec.id, 'quit', {
           status: 'failed',
           nextStep: 'quit',

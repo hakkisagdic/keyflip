@@ -427,7 +427,7 @@ test('quota: the desktop app surface shows account label, headroom and threshold
 
   // its own threshold, and the plain-text line
   const cfg = await import('../src/config.js');
-  cfg.set(ctx, 'autoswitch.desktopThreshold', '80');
+  cfg.set(ctx, 'autoswitch.appThreshold', '80');
   const text = [];
   await quotatable.runCli(ctx, [], {
     JSON_MODE: false,

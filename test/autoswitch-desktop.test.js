@@ -89,17 +89,11 @@ test('next-available picks the next profile in rotation order after the app acco
   assert.strictEqual(r.desktop.target, 'c');
 });
 
-test('the status line says the agent is off and does not flip the flag', async function (t) {
+test('the status line says the agent switches it at a turn edge, whatever desktop.agent says', async function (t) {
   const ctx = accounts(t, 'a');
   const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
-  assert.strictEqual(r.desktop.agent, false);
-  assert.match(r.desktop.line, /desktop\.agent is off/);
+  assert.match(r.desktop.line, /turn edge, waiting up to 20 min/);
   assert.strictEqual(config.get(ctx, 'desktop.agent'), false, 'the flag is never switched on silently');
-  config.set(ctx, 'desktop.agent', 'true');
-  dr.clearPending(ctx);
-  const r2 = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
-  assert.strictEqual(r2.desktop.agent, true);
-  assert.match(r2.desktop.line, /turn edge, waiting up to 20 min/);
 });
 
 test('CLI at 100%, app below its threshold: the CLI result is what it was, with no desktop request', async function (t) {
@@ -158,14 +152,18 @@ test('an unknown app account, or an unreadable reading, never switches anything'
   assert.strictEqual(dr.readPending(ctx), null);
 });
 
-test('autoswitch.desktopThreshold: its own value when stored, the CLI threshold when unset', async function (t) {
+test('autoswitch.appThreshold: default 95 for the app, independent of autoswitch.threshold', async function (t) {
   const ctx = accounts(t, 'a');
   const fetch = usageFetch({ TA: 5, TB: 96, TC: 20 }); // app at 96% used
   const follow = await autosw.tick(ctx, opts({ fetch: fetch }));
-  assert.strictEqual(follow.desktop.threshold, 95, 'unset: follows autoswitch.threshold');
+  assert.strictEqual(follow.desktop.threshold, 95, 'unset: the app default');
   assert.strictEqual(follow.desktop.state, 'requested');
   dr.clearPending(ctx);
-  config.set(ctx, 'autoswitch.desktopThreshold', '100');
+  config.set(ctx, 'autoswitch.threshold', '50');
+  const cliOnly = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 80, TC: 20 }) }));
+  assert.strictEqual(cliOnly.desktop.threshold, 95, 'the CLI threshold does not move the app threshold');
+  assert.strictEqual(cliOnly.desktop.state, 'below');
+  config.set(ctx, 'autoswitch.appThreshold', '100');
   const own = await autosw.tick(ctx, opts({ fetch: fetch }));
   assert.strictEqual(own.desktop.threshold, 100);
   assert.strictEqual(own.desktop.state, 'below');
