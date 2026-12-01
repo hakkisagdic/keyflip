@@ -378,3 +378,85 @@ test('K7: failed/throwing readers yield rows with used:null and a sanitized reas
   assert.strictEqual(res.status, 0, res.stderr);
   assert.ok(Array.isArray(JSON.parse(res.stdout).rows));
 });
+
+// ---- the Claude desktop app as its own surface ----------------------------------------------
+
+function writeUsageCache(ctx, pct) {
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.usage-cache.json'),
+    JSON.stringify({
+      'acct-a': {
+        at: Date.now() - 60000,
+        status: 'ok',
+        usage: { windows: [{ name: '5h', pct: pct, resetsAt: '2026-12-04T15:00:00.000Z', limiting: true }] },
+      },
+    }),
+    { mode: 0o600 },
+  );
+}
+
+test('quota: the desktop app surface shows account label, headroom and threshold (and no e-mail)', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  profiles.write(ctx.configDir, {
+    name: 'acct-a',
+    email: 'alice@example.com',
+    userID: 'u1',
+    oauthAccount: { emailAddress: 'alice@example.com' },
+  });
+  writeUsageCache(ctx, 87);
+  const out = [];
+  const io = {
+    JSON_MODE: true,
+    jsonOut: (o) => out.push(o),
+    print: () => {},
+    fail: (m) => {
+      throw new Error(m);
+    },
+    desktopSurface: { desktopAccount: () => 'acct-a' },
+  };
+  await quotatable.runCli(ctx, [], io);
+  const d = out[0].desktopApp;
+  assert.strictEqual(d.surface, 'claude-desktop-app');
+  assert.strictEqual(d.account, 'acct-a');
+  assert.strictEqual(d.headroom, 13);
+  assert.strictEqual(d.used, 87);
+  assert.strictEqual(d.threshold, 95);
+  assert.strictEqual(d.state, 'ok');
+  assert.ok(!/@/.test(JSON.stringify(d)), 'no e-mail in the desktop block');
+
+  // its own threshold, and the plain-text line
+  const cfg = await import('../src/config.js');
+  cfg.set(ctx, 'autoswitch.desktopThreshold', '80');
+  const text = [];
+  await quotatable.runCli(ctx, [], {
+    JSON_MODE: false,
+    print: (s) => text.push(s),
+    fail: () => {},
+    desktopSurface: { desktopAccount: () => 'acct-a' },
+  });
+  assert.match(text.join('\n'), /claude desktop app {2}acct-a {2}87% used, 13% left {2}\(threshold 80%, over\)/);
+});
+
+test('quota: an unrecognised desktop account is reported as unknown, never guessed', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const out = [];
+  await quotatable.runCli(ctx, [], {
+    JSON_MODE: true,
+    jsonOut: (o) => out.push(o),
+    desktopSurface: { desktopAccount: () => null },
+  });
+  assert.deepStrictEqual(
+    { account: out[0].desktopApp.account, headroom: out[0].desktopApp.headroom, state: out[0].desktopApp.state },
+    { account: null, headroom: null, state: 'unknown' },
+  );
+});
+
+test('quota --json without a desktop app has no desktopApp key (existing shape unchanged)', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const out = [];
+  await quotatable.runCli(ctx, [], { JSON_MODE: true, jsonOut: (o) => out.push(o) });
+  assert.deepStrictEqual(Object.keys(out[0]), ['rows']);
+});

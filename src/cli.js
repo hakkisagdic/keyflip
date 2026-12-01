@@ -172,6 +172,7 @@ import _readline from 'readline';
 import * as _provusage from './provusage.js';
 import * as _quotatable from './quotatable.js';
 import * as _commands from './commands.js';
+import * as _desktopsurface from './desktopsurface.js';
 import * as _exceptions from './exceptions.js';
 import * as _sessionedit from './sessionedit.js';
 import _child_process from 'child_process';
@@ -13999,6 +14000,15 @@ async function cmdStatus(ctx, rest) {
     }
   }
   const tokInfo = oauth.tokenStatusForAccount(ctx, (id && id.name) || null, { isLive: true });
+  // Headroom of the app's own account vs. the threshold autoswitch moves it at (the detection above is reused).
+  let desktopSurface = null;
+  if (ctx.appDataDir) {
+    try {
+      desktopSurface = _desktopsurface.read(ctx, { desktopAccount: () => appName });
+    } catch {
+      desktopSurface = null;
+    }
+  }
   let browserSt = null;
   try {
     browserSt = _browserswitch.status(ctx, { run: ctx.run });
@@ -14052,6 +14062,7 @@ async function cmdStatus(ctx, rest) {
           }
         : undefined,
     provider: activeProvider ? activeProvider.name : null,
+    desktopApp: desktopSurface || undefined,
   });
   if (!JSON_MODE) {
     print(
@@ -14135,6 +14146,7 @@ async function cmdStatus(ctx, rest) {
           "'s token. Sign that account in again: " +
           style.bold('keyflip login ' + id.wrongCredentialIn[0]),
       );
+    if (desktopSurface && desktopSurface.account) print('  ' + _desktopsurface.line(desktopSurface));
     if (browserSt && browserSt.chrome) {
       print('  ' + browserSt.chrome.name + ': ' + browserSt.chrome.label + style.dim(' (not rotated)'));
     }

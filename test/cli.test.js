@@ -507,6 +507,50 @@ test('status recovers the desktop account from config when the token cannot be d
   assert.match(run(home, ['status']).stdout, /desktopuser@x\.com/);
 });
 
+test('status --json and quota --json carry the desktop app surface with a profile label and headroom', function (t) {
+  if (process.platform !== 'darwin') return t.skip('the desktop app store is macOS-only');
+  const home = setupHome();
+  assert.strictEqual(run(home, ['add']).status, 0); // profile "alice"
+  const ORG = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const ACCT = '11111111-2222-3333-4444-555555555555';
+  const cfg = { 'oauth:tokenCacheV2': 'not-a-v10-blob' };
+  cfg['dxt:allowlistLastUpdated:' + ORG] = '2026-07-05T00:00:00.000Z';
+  seedApp(home, cfg, [
+    { dir: path.join('claude-code-sessions', ACCT, ORG) },
+    {
+      dir: path.join('local-agent-mode-sessions', ACCT, ORG),
+      file: 's.json',
+      content: JSON.stringify({ oauthAccount: { emailAddress: 'alice@example.com' } }),
+    },
+  ]);
+  // the saved profile owns that org, and the shared usage cache has a reading for it
+  const metaPath = path.join(home, '.config', 'keyflip', 'alice.json');
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  meta.oauthAccount = Object.assign({}, meta.oauthAccount, { organizationUuid: ORG });
+  fs.writeFileSync(metaPath, JSON.stringify(meta));
+  fs.writeFileSync(
+    path.join(home, '.config', 'keyflip', '.usage-cache.json'),
+    JSON.stringify({
+      alice: {
+        at: Date.now() - 1000,
+        status: 'ok',
+        usage: { windows: [{ name: '5h', pct: 40, resetsAt: '2026-12-04T15:00:00.000Z', limiting: true }] },
+      },
+    }),
+  );
+  const st = JSON.parse(run(home, ['status', '--json']).stdout);
+  assert.strictEqual(st.desktopApp.surface, 'claude-desktop-app');
+  assert.strictEqual(st.desktopApp.account, 'alice');
+  assert.strictEqual(st.desktopApp.headroom, 60);
+  assert.strictEqual(st.desktopApp.threshold, 95);
+  assert.ok(!/@/.test(JSON.stringify(st.desktopApp)), 'no e-mail in the desktop block');
+  const q = JSON.parse(run(home, ['quota', '--json']).stdout);
+  assert.strictEqual(q.desktopApp.account, 'alice');
+  assert.strictEqual(q.desktopApp.headroom, 60);
+  assert.ok(!/@/.test(JSON.stringify(q)), 'no e-mail anywhere in quota --json');
+  assert.match(run(home, ['status']).stdout, /claude desktop app {2}alice {2}40% used, 60% left/);
+});
+
 test('add --app gives a clear, actionable hint when the account cannot be identified', function (t) {
   if (process.platform !== 'darwin') return t.skip('the desktop app store is macOS-only');
   const home = setupHome();
