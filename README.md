@@ -181,6 +181,15 @@ keyflip status                # which account each surface is on (CLI + desktop 
 keyflip verify [acct] [--usage] [--live]   # would switching there WORK right now? reads the stored/live
                               # token expiry, the app cookie capture (its session cookie + its expiry),
                               # the token cache and the browser capture age — never a secret value
+keyflip health [--json]       # every login of every provider (Claude CLI/app/browser, Kiro, Antigravity,
+                              # Codex, Gemini, Copilot, Qoder, keysmith): kind, expiry, last renewal,
+                              # renews without you or not, next action; NEEDS YOU = a sign-in within 72 h
+keyflip state [--json]        # the daemon's last health snapshot + open "needs you" notices (1/day/login)
+keyflip renew --long-lived <acct>   # one click for a one-year CLI token: that account stops needing sign-ins
+keyflip restore-capture <acct> --surface app|cli|browser [--from <date>] | --list
+                              # put back a saved Claude login; a capture that cannot sign in never replaces
+                              # a good one, and a re-capture (add, switch, browser capture) keeps the old
+                              # one first (last 5 per account+surface)
 keyflip refresh [acct|--all]  # revive stored OAuth tokens; refuses while a Claude is running them
                               # (rotating one under a live session logs a surface out)
 keyflip refresh --schedule [--at 04:30] | --unschedule | --schedule-status

@@ -13,6 +13,7 @@ const SECRET_DIRS = [
   'browser-sessions', // captured browser cookie DBs (*.sql)
   'app', // desktop-app oauth token cache (app/<name>.json) + cookies (app/<name>.cookies)
   'pre-sync-backups', // pre-overwrite snapshots that contain raw OAuth access/refresh tokens
+  'capture-backups', // dated copies of saved logins (capturekeep.js): CLI credentials, app + browser cookies
   // Third-party tool captures (surfaces/<tool>/<account>/auth.json, extension leveldb, …).
   // Their basenames look innocent (auth.json, CURRENT, 000003.log), so the DIR has to be the
   // secret boundary — otherwise a capture is git-tracked and backed up like plain metadata.

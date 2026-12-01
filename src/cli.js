@@ -86,6 +86,8 @@ import * as _browserswitch from './browserswitch.js';
 import * as _browserplan from './browserplan.js';
 import * as _kiro from './kiro.js';
 import * as _kiroapikey from './kiroapikey.js';
+import * as _loginhealth from './loginhealth.js';
+import * as _capturekeep from './capturekeep.js';
 import * as _antigravity from './antigravity.js';
 import * as _commandcode from './commandcode.js';
 import * as _clisurfaces from './clisurfaces.js';
@@ -450,6 +452,12 @@ function usage() {
   print('  keyflip status                which account each surface is on (CLI + desktop app)');
   print('  keyflip verify [acct] [--usage|--live]  would switching there WORK right now? reads each');
   print('                                 surface back the way its own app does (token/cookie expiry, capture age)');
+  print('  keyflip health [--json]       every login of every provider: kind, expiry, last renewal, renews');
+  print('                                 without you or not, and the one next action (unknowns say why)');
+  print('  keyflip state [--json]        the last health snapshot + open "needs you" notices (the daemon writes it)');
+  print('  keyflip renew --long-lived <acct>      one click for a one-year CLI token (no more sign-ins)');
+  print('  keyflip restore-capture <acct> --surface app|cli|browser [--from <date>] | --list');
+  print('                                 put back a saved login from its dated backup (last 5 kept)');
   print('  keyflip refresh [acct|--all] [--due]   revive stored OAuth tokens while no Claude is holding them');
   print('                                 (--due is accepted; --all only contacts the token endpoint for accounts');
   print('                                 that are due within refresh.leadMinutes, default 60m)');
@@ -14316,10 +14324,7 @@ function targetAppSignIn(ctx, name) {
 // Comparison ignores case. A blank address matches nothing, so two profiles
 // that never recorded an email are not treated as the same person.
 function sameAccountEmail(a, b) {
-  const left = String(a || '');
-  const right = String(b || '');
-  if (!left || !right) return false;
-  return left.toLowerCase() === right.toLowerCase();
+  return appauth.sameAccountEmail(a, b);
 }
 
 // The saved profile the desktop app's OWN login currently matches.
@@ -14332,28 +14337,7 @@ function sameAccountEmail(a, b) {
 // tie). Callers that write must treat null and '' as "leave the files alone".
 // null from appActiveProfile still also means "can't tell" (no app login).
 function profileForOrg(ctx, org, email) {
-  const hits = [];
-  profiles.list(ctx.configDir).forEach(function (n) {
-    const m = profiles.read(ctx.configDir, n);
-    if (m && m.oauthAccount && m.oauthAccount.organizationUuid === org) {
-      hits.push({ n: n, email: m.email || '' });
-    }
-  });
-  if (!hits.length) return '';
-  if (email) {
-    const same = hits.filter(function (h) {
-      return sameAccountEmail(h.email, email);
-    });
-    // One saved profile owns this mailbox. Several, or a different email on
-    // the org's profile, is not a person we may refresh.
-    if (same.length === 1) return same[0].n;
-    return null;
-  }
-  // Email not detectable. A single profile on the org cannot be a different
-  // saved person, so keep the historical refresh (including when that profile
-  // already has an email the desktop did not repeat). Several are a guess.
-  if (hits.length === 1) return hits[0].n;
-  return null;
+  return appauth.profileForOrg(ctx, org, email);
 }
 
 function appActiveProfile(ctx) {
@@ -17362,6 +17346,238 @@ async function cmdRefresh(ctx, rest) {
 // its own application would, and report whether a switch to that account would actually WORK today.
 // Exit codes are not proof: a successful write of a dead cookie, an expired token, or a JSON shape
 // the tool refuses to parse all look like success until the app shows a sign-in screen.
+// ---- login health (keyflip health / state / renew / restore-capture) ---------------------------
+
+function healthGlyph(status) {
+  if (status === 'ok') return style.ok('✓');
+  if (status === 'needs-human') return style.err('✗');
+  if (status === 'unknown') return style.warn('?');
+  if (status === 'disabled') return style.dim('-');
+  return style.dim('·'); // missing
+}
+
+function healthWhen(v) {
+  return v ? String(v).slice(0, 16).replace('T', ' ') : '—';
+}
+
+function printHealthRows(rows) {
+  const labels = {};
+  _loginhealth.PROVIDERS.forEach(function (p) {
+    labels[p.id] = p.label;
+  });
+  let last = null;
+  rows.forEach(function (r) {
+    if (r.provider !== last) {
+      print('');
+      print(style.bold(labels[r.provider] || r.provider));
+      last = r.provider;
+    }
+    const renew =
+      r.renewal === 'not-needed'
+        ? 'no renewal needed'
+        : r.renewal === 'automatic'
+          ? 'renews without you'
+          : r.renewal === 'human'
+            ? 'needs a sign-in to renew'
+            : 'renewal unknown';
+    const lr =
+      r.lastRefresh && r.lastRefresh.at
+        ? ' · last renewal ' + healthWhen(r.lastRefresh.at) + ' ' + (r.lastRefresh.result || '')
+        : '';
+    print(
+      '  ' +
+        healthGlyph(r.status) +
+        ' ' +
+        r.account +
+        ' [' +
+        r.surface +
+        '] ' +
+        r.kind +
+        ' · ends ' +
+        healthWhen(r.expiresAt) +
+        ' · ' +
+        renew +
+        lr +
+        (r.status === 'needs-human'
+          ? style.err(' · NEEDS YOU' + (r.humanBy ? ' by ' + healthWhen(r.humanBy) : ''))
+          : ''),
+    );
+    if (r.reason && r.status !== 'ok') print('      ' + style.dim(r.reason));
+    if (r.next && r.status !== 'ok') print('      → ' + r.next);
+    else if (r.flags && r.flags.indexOf('no-long-lived-token') !== -1)
+      print('      ' + style.dim('no one-year token yet → ' + r.next));
+  });
+}
+
+async function cmdHealth(ctx, rest) {
+  if (rest.indexOf('--help') !== -1 || rest.indexOf('-h') !== -1) {
+    print('usage: keyflip health [--json]');
+    print('  One row per provider, account and surface: kind (oauth, long-lived, cookie, api-key, sso),');
+    print('  when it ends, the last renewal and its result, whether it renews without you, and the next action.');
+    print('  A login that needs you within 72 hours is marked NEEDS YOU. Read-only.');
+    return;
+  }
+  const asJson = JSON_MODE || rest.indexOf('--json') !== -1;
+  const h = await _loginhealth.collect(ctx, {});
+  if (asJson) {
+    if (JSON_MODE) jsonOut(h);
+    else process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, h)) + '\n');
+    return;
+  }
+  print(style.bold('keyflip health') + style.dim(' — ' + h.at));
+  printHealthRows(h.rows);
+  print('');
+  if (h.notices.length) {
+    print(style.err(h.notices.length + ' login(s) need you within 72 h:'));
+    h.notices.forEach(function (n) {
+      print('  • ' + n.text + (n.fix ? '\n    → ' + n.fix : ''));
+    });
+  } else print(style.ok('Nothing needs you in the next 72 h.'));
+}
+
+async function cmdState(ctx, rest) {
+  if (rest.indexOf('--help') !== -1 || rest.indexOf('-h') !== -1) {
+    print('usage: keyflip state [--json]');
+    print('  The login-health snapshot the refresh daemon writes every 15 minutes, with the open');
+    print('  "needs you" notices (one per login per day). Read-only; `keyflip health` computes it live.');
+    return;
+  }
+  const asJson = JSON_MODE || rest.indexOf('--json') !== -1;
+  const st = _loginhealth.readState(ctx);
+  const out = st
+    ? {
+        at: st.at || null,
+        renewedAt: st.renewedAt || null,
+        notices: st.notices || [],
+        renewals: st.renewals || {},
+        rows: st.rows || [],
+      }
+    : {
+        at: null,
+        renewedAt: null,
+        notices: [],
+        renewals: {},
+        rows: [],
+        note: 'no snapshot yet: the refresh daemon writes one every 15 minutes (keyflip refresh --daemon-start)',
+      };
+  if (asJson) {
+    if (JSON_MODE) jsonOut(out);
+    else process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, out)) + '\n');
+    return;
+  }
+  if (!st) {
+    print(out.note);
+    print('Live view: keyflip health');
+    return;
+  }
+  print(
+    style.bold('keyflip state') +
+      style.dim(' — snapshot ' + healthWhen(out.at) + 'Z, last renewal pass ' + healthWhen(out.renewedAt) + 'Z'),
+  );
+  if (!out.notices.length) print(style.ok('No login needs you in the next 72 h.'));
+  else {
+    print(style.err(out.notices.length + ' login(s) need you:'));
+    out.notices.forEach(function (n) {
+      print('  • ' + n.text + (n.fix ? '\n    → ' + n.fix : ''));
+    });
+  }
+  const unknown = out.rows.filter(function (r) {
+    return r.status === 'unknown';
+  }).length;
+  if (unknown) print(style.dim(unknown + ' login(s) keyflip cannot read are listed as unknown in: keyflip health'));
+}
+
+async function cmdRenew(ctx, rest) {
+  const pos = rest.filter(function (a) {
+    return a[0] !== '-';
+  });
+  if (rest.indexOf('--help') !== -1 || rest.indexOf('-h') !== -1 || rest.indexOf('--long-lived') === -1 || !pos[0]) {
+    print('usage: keyflip renew --long-lived <account>');
+    print('  One browser "Authorize" click for a one-year Claude CLI token for that account (the');
+    print('  `claude setup-token` flow), stored beside its normal login: it stops needing a sign-in.');
+    if (rest.indexOf('--help') === -1 && rest.indexOf('-h') === -1) process.exitCode = 2;
+    return;
+  }
+  const name = core.resolveProfile(ctx, pos[0]);
+  if (!name) return fail("no saved account '" + pos[0] + "' — see: keyflip list");
+  return cmdLoginLongLived(ctx, name, profiles.email(ctx.configDir, name) || null);
+}
+
+async function cmdRestoreCapture(ctx, rest) {
+  const asJson = JSON_MODE || rest.indexOf('--json') !== -1;
+  function flag(n) {
+    const i = rest.indexOf(n);
+    return i !== -1 && rest[i + 1] && rest[i + 1][0] !== '-' ? rest[i + 1] : null;
+  }
+  const surface = flag('--surface');
+  const from = flag('--from');
+  const browserId = flag('--browser');
+  const pos = rest.filter(function (a, i) {
+    return a[0] !== '-' && !(i > 0 && ['--surface', '--from', '--browser'].indexOf(rest[i - 1]) !== -1);
+  });
+  const wantList = rest.indexOf('--list') !== -1;
+  if (rest.indexOf('--help') !== -1 || rest.indexOf('-h') !== -1 || !pos[0] || (!surface && !wantList)) {
+    print('usage: keyflip restore-capture <account> --surface app|cli|browser [--from <date>] [--browser <id>]');
+    print('       keyflip restore-capture <account> --list [--surface app|cli|browser]');
+    print('  Puts a saved login back from its dated backup (keyflip keeps the last 5 per account and');
+    print('  surface, taken before every overwrite). The current capture is backed up first.');
+    print("  It restores keyflip's SAVED copy only; switch to the account afterwards to use it.");
+    if (rest.indexOf('--help') === -1 && rest.indexOf('-h') === -1) process.exitCode = 2;
+    return;
+  }
+  const name = core.resolveProfile(ctx, pos[0]) || (profiles.isValidName(pos[0]) ? pos[0] : null);
+  if (!name) return fail("invalid account name '" + pos[0] + "'");
+  if (surface && _capturekeep.SURFACES.indexOf(surface) === -1)
+    return failUsage("unknown surface '" + surface + "' (use app, cli or browser)");
+  if (wantList) {
+    const items = _capturekeep.list(ctx, name, surface || null).map(function (b) {
+      return { surface: b.surface, stamp: b.stamp, files: b.files };
+    });
+    if (asJson) {
+      if (JSON_MODE) jsonOut({ account: name, backups: items });
+      else
+        process.stdout.write(
+          JSON.stringify({ schemaVersion: JSON_SCHEMA_VERSION, account: name, backups: items }) + '\n',
+        );
+      return;
+    }
+    if (!items.length) return print('No capture backups for ' + name + (surface ? ' (' + surface + ')' : '') + '.');
+    items.forEach(function (b) {
+      print('  ' + b.surface + '  ' + b.stamp + '  ' + b.files.join(', '));
+    });
+    return;
+  }
+  const r = _capturekeep.restore(ctx, name, surface, { from: from, browser: browserId });
+  logmod.log('restore-capture ' + name + ' ' + surface + ': ' + (r.ok ? 'ok ' + r.stamp : 'refused'));
+  if (r.ok) {
+    try {
+      history.recordEvent(ctx, { kind: 'capture-restored', account: name, surface: surface, from: r.stamp });
+    } catch (e) {
+      /* ledger is best-effort */
+    }
+  }
+  if (asJson) {
+    const body = Object.assign({ account: name }, r);
+    if (JSON_MODE) jsonOut(body);
+    else process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, body)) + '\n');
+    if (!r.ok) process.exitCode = 1;
+    return;
+  }
+  if (!r.ok) return fail(r.reason);
+  print(
+    style.ok('✓') +
+      ' restored ' +
+      name +
+      "'s " +
+      surface +
+      ' capture from ' +
+      r.stamp +
+      ' (the one it replaced is backed up).',
+  );
+  if (r.warning) print(style.warn('  ⚠ ' + r.warning));
+  print(style.dim('  It is the saved copy; switch to ' + name + ' to use it.'));
+}
+
 async function cmdVerify(ctx, rest) {
   const asJson = rest.indexOf('--json') !== -1;
   const wantUsage = rest.indexOf('--usage') !== -1;
@@ -18959,6 +19175,14 @@ async function dispatch(ctx, cmd, rest) {
         return cmdRefresh(ctx, rest);
       case 'verify':
         return cmdVerify(ctx, rest);
+      case 'health':
+        return cmdHealth(ctx, rest);
+      case 'state':
+        return cmdState(ctx, rest);
+      case 'renew':
+        return cmdRenew(ctx, rest);
+      case 'restore-capture':
+        return cmdRestoreCapture(ctx, rest);
       case 'memory':
         return rest[0] === 'remove' || rest[0] === 'rm'
           ? withLock(ctx, function () {

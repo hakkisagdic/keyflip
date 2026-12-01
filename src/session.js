@@ -17,6 +17,7 @@
 import fs from 'fs';
 import path from 'path';
 import * as profiles from './profiles.js';
+import * as _capturekeep from './capturekeep.js';
 import * as claudeCfg from './claude.js';
 import { atomicWrite } from './fsutil.js';
 
@@ -305,6 +306,8 @@ function syncBack(ctx, name) {
     prev = null;
   }
   if (blob === prev) return false;
+  // A session that ended signed out of its refresh token must not replace a renewable login.
+  if (!_capturekeep.cliVerdict(prev, blob).ok) return false;
   try {
     ctx.store.setProfile(name, blob);
     return true;

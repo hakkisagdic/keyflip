@@ -8,6 +8,7 @@ import * as _log from './log.js';
 import * as _longtoken from './longtoken.js';
 import * as _identity from './identity.js';
 import * as _livesince from './livesince.js';
+import * as _capturekeep from './capturekeep.js';
 
 /**
  * Get the email of the currently logged-in Claude account.
@@ -17,6 +18,21 @@ import * as _livesince from './livesince.js';
 function currentEmail(ctx) {
   const acc = claude.currentAccount(claude.readConfig(ctx.claudeConfigPath));
   return acc ? acc.email : '';
+}
+
+// Save a CLI credential into profile `name` the capturekeep way: a login that cannot renew never
+// replaces one that can (the saved one stays), and a different previous credential is kept in a
+// dated backup first. A refusal throws ECAPTUREREFUSED so no metadata is written either.
+function keepCli(ctx, name, blob) {
+  const r = _capturekeep.saveCli(ctx, name, blob);
+  if (!r.ok) {
+    _log.log('capture refused ' + name + ' (cli): ' + r.reason);
+    /** @type {any} */
+    const e = new Error("not saved for '" + name + "': " + r.reason);
+    e.code = 'ECAPTUREREFUSED';
+    throw e;
+  }
+  return r;
 }
 
 /**
@@ -31,7 +47,7 @@ function saveAs(ctx, name) {
   }
   const blob = ctx.store.getLive();
   if (!blob) throw new Error('No live Claude session found. Log in first (Claude /login).');
-  ctx.store.setProfile(name, blob);
+  keepCli(ctx, name, blob);
   _identity.noteSaved(ctx, name, blob);
   const cfg = claude.readConfig(ctx.claudeConfigPath) || {};
   const oa = cfg.oauthAccount || {};
@@ -85,7 +101,7 @@ function addCurrent(ctx, nameOverride) {
   // Only when the label names ANOTHER SAVED account: a label naming an unsaved email is a new
   // account being added, whatever a fixture's recycled token says.
   if (!nameOverride && id.mismatch && id.name && id.labelName && id.labelName !== id.name) {
-    ctx.store.setProfile(id.name, ctx.store.getLive());
+    keepCli(ctx, id.name, ctx.store.getLive());
     return {
       name: id.name,
       email: id.email || profiles.email(ctx.configDir, id.name),
@@ -306,7 +322,7 @@ function captureVerified(ctx, id) {
   }
   const blob = ctx.store.getLive();
   if (!blob) return null;
-  ctx.store.setProfile(name, blob);
+  keepCli(ctx, name, blob);
   /** @type {any} */
   const oa = { emailAddress: id.email };
   if (id.accountUuid) oa.accountUuid = id.accountUuid;

@@ -44,6 +44,8 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     'expired-captures.json',
     'backups/',
     'skill-backups/',
+    'login-health.json',
+    'login-notices.json',
     // B1/B2 archive store: gunzip-able CHAT HISTORY, not config. A transcript can contain anything
     // a user ever pasted, so it must not enter the versioned repo that `keyflip migrate`/`backup`
     // carry between machines. Reversible either way — `keyflip sessions unarchive` reads the files.

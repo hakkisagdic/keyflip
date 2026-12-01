@@ -12,6 +12,7 @@ import path from 'path';
 import { run } from './exec.js';
 import { decryptCookie, sqliteRoArg } from './chat.js';
 import * as _win from './wincrypt.js';
+import * as _capturekeep from './capturekeep.js';
 
 function supported(platform) {
   return platform === 'darwin' || platform === 'win32';
@@ -398,10 +399,26 @@ function sessionStorePath(configDir, name, browserId) {
   return path.join(configDir, 'browser-sessions', name + '__' + browserId + '.sql');
 }
 // Snapshot the account's current browser session and stash it (best-effort).
+// Never lose a good login: rows without the sessionKey cookie never replace a saved session that has
+// one, and a different previous session goes to a dated backup first (capturekeep.js).
 function saveSession(configDir, name, b, opts) {
   const sql = snapshotClaudeCookies(b, opts);
   if (!sql) return false;
   const p = sessionStorePath(configDir, name, b.id);
+  let prev = null;
+  try {
+    prev = fs.readFileSync(p, 'utf8');
+  } catch (e) {
+    prev = null;
+  }
+  if (prev !== null && _capturekeep.hasSessionCookie(prev) && !_capturekeep.hasSessionCookie(sql)) return false;
+  if (prev !== null && prev !== sql) {
+    try {
+      _capturekeep.backupBrowser({ configDir: configDir }, name, b.id);
+    } catch (e) {
+      /* a failed backup must not block a good capture */
+    }
+  }
   try {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, sql, { mode: 0o600 });

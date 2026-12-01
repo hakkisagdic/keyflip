@@ -1,0 +1,381 @@
+// @ts-check
+// Never lose a good login.
+//
+// A capture is the saved copy of one account's sign-in on one surface:
+//   app     — the desktop app's token cache (<configDir>/app/<acct>.json) + its session Cookies DB
+//             (<configDir>/app/<acct>.cookies). The sessionKey cookie IS the login.
+//   cli     — the Claude Code OAuth credential in the credential store (ctx.store, profile <acct>).
+//   browser — the claude.ai cookie rows saved per browser (<configDir>/browser-sessions/<acct>__<id>.sql).
+//
+// Three rules live here, so every capture path follows the same ones:
+//   1. A capture that cannot authenticate never replaces one that can (desktop: no sessionKey;
+//      OAuth: no refresh token and not a one-year token).
+//   2. Before any overwrite, the previous capture is copied into a dated backup:
+//      <configDir>/capture-backups/<acct>/<surface>/<stamp>/ — the last KEEP per account and surface.
+//   3. `keyflip restore-capture <acct> --surface app|cli|browser [--from <date>]` puts one back.
+//
+// Backups hold credentials: files are 0600 under a 0700 tree, and the tree is excluded from the
+// versioned state repo (vcs.js). Nothing here prints or logs a value.
+import fs from 'fs';
+import path from 'path';
+
+const KEEP = 5;
+const SURFACES = ['app', 'cli', 'browser'];
+const SESSION_MARKERS = ['sessionKey'];
+
+function safeSegment(s) {
+  return String(s == null ? '' : s).replace(/[^A-Za-z0-9._-]/g, '_') || '_';
+}
+
+function rootDir(ctx) {
+  return path.join(ctx.configDir, 'capture-backups');
+}
+
+function surfaceDir(ctx, account, surface) {
+  return path.join(rootDir(ctx), safeSegment(account), safeSegment(surface));
+}
+
+function nowIso(ctx) {
+  try {
+    const v = ctx && typeof ctx.now === 'function' ? ctx.now() : null;
+    if (v) return new Date(v).toISOString();
+  } catch (e) {
+    /* fall through */
+  }
+  return new Date().toISOString();
+}
+
+// 2026-12-01T14:39:00.123Z -> 2026-12-01T14-39-00-123Z: sortable, and a date prefix (`--from
+// 2026-12-01`) matches it directly.
+function stampOf(iso) {
+  return String(iso).replace(/[:.]/g, '-');
+}
+
+function mkdirPrivate(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
+
+// Does a cookie DB, a cookie-row dump or any buffer carry the claude.ai login cookie? Cookie NAMES
+// are plaintext in Chromium's DB and in the INSERT dump, so a name scan is reliable (the same test
+// appauth.cookiesLookLoggedIn uses). Never reads a value.
+function hasSessionCookie(data) {
+  if (data == null) return false;
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data));
+  return SESSION_MARKERS.some(function (m) {
+    return buf.includes(m);
+  });
+}
+
+function fileHasSessionCookie(file) {
+  try {
+    return hasSessionCookie(fs.readFileSync(file));
+  } catch (e) {
+    return false;
+  }
+}
+
+function parseOauth(blob) {
+  if (!blob || typeof blob !== 'string') return null;
+  try {
+    const d = JSON.parse(blob);
+    return d && d.claudeAiOauth && typeof d.claudeAiOauth === 'object' ? d.claudeAiOauth : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Can this CLI credential keep authenticating without a human? A refresh token, or a one-year
+// inference token (`claude setup-token` shape: no refresh token, inference-only scope).
+function cliCanRenew(blob) {
+  const o = parseOauth(blob);
+  if (!o || typeof o.accessToken !== 'string' || !o.accessToken) return false;
+  if (typeof o.refreshToken === 'string' && o.refreshToken.length > 0) return true;
+  const scopes = Array.isArray(o.scopes) ? o.scopes : [];
+  return scopes.indexOf('user:inference') !== -1 && scopes.indexOf('user:profile') === -1;
+}
+
+// Rule 1 for the CLI: refuse only when it would REPLACE a renewable capture with one that is not.
+// A first capture is never refused (there is no good login to lose).
+function cliVerdict(prevBlob, nextBlob) {
+  if (!nextBlob) return { ok: false, reason: 'no credential to save' };
+  if (prevBlob && cliCanRenew(prevBlob) && !cliCanRenew(nextBlob))
+    return {
+      ok: false,
+      reason: 'the new CLI login has no refresh token (and is not a one-year token); kept the saved one',
+    };
+  return { ok: true };
+}
+
+// Write one backup set. `files` maps a file name to its content (Buffer|string) or to
+// { from: <path> } to copy. Prunes the account+surface folder to the last KEEP sets.
+function backup(ctx, account, surface, files) {
+  const names = Object.keys(files || {});
+  if (!names.length) return null;
+  const base = surfaceDir(ctx, account, surface);
+  let dir = path.join(base, stampOf(nowIso(ctx)));
+  // Two captures in the same millisecond (or a frozen test clock) must not share one folder.
+  for (let n = 2; fs.existsSync(dir); n++) dir = path.join(base, stampOf(nowIso(ctx)) + '-' + n);
+  mkdirPrivate(dir);
+  let wrote = 0;
+  names.forEach(function (name) {
+    const v = files[name];
+    const dest = path.join(dir, safeSegment(name));
+    try {
+      if (v && typeof v === 'object' && !Buffer.isBuffer(v) && v.from) {
+        if (!fs.existsSync(v.from)) return;
+        fs.copyFileSync(v.from, dest);
+      } else if (v != null) {
+        fs.writeFileSync(dest, v, { mode: 0o600 });
+      } else return;
+      fs.chmodSync(dest, 0o600);
+      wrote++;
+    } catch (e) {
+      /* one unreadable file must not block the rest */
+    }
+  });
+  if (!wrote) {
+    try {
+      fs.rmdirSync(dir);
+    } catch (e) {
+      /* ignore */
+    }
+    return null;
+  }
+  prune(ctx, account, surface, KEEP);
+  return dir;
+}
+
+function listStamps(ctx, account, surface) {
+  try {
+    return fs
+      .readdirSync(surfaceDir(ctx, account, surface), { withFileTypes: true })
+      .filter(function (e) {
+        return e.isDirectory();
+      })
+      .map(function (e) {
+        return e.name;
+      })
+      .sort();
+  } catch (e) {
+    return [];
+  }
+}
+
+function prune(ctx, account, surface, keep) {
+  const stamps = listStamps(ctx, account, surface);
+  for (let i = 0; i < stamps.length - keep; i++) {
+    try {
+      fs.rmSync(path.join(surfaceDir(ctx, account, surface), stamps[i]), { recursive: true, force: true });
+    } catch (e) {
+      /* ignore */
+    }
+  }
+}
+
+// Newest first: [{ stamp, dir, files: [names] }]. Never returns a content.
+function list(ctx, account, surface) {
+  const surfaces = surface ? [surface] : SURFACES;
+  const out = [];
+  surfaces.forEach(function (s) {
+    listStamps(ctx, account, s)
+      .reverse()
+      .forEach(function (stamp) {
+        const dir = path.join(surfaceDir(ctx, account, s), stamp);
+        let files = [];
+        try {
+          files = fs.readdirSync(dir).sort();
+        } catch (e) {
+          files = [];
+        }
+        out.push({ surface: s, stamp: stamp, dir: dir, files: files });
+      });
+  });
+  return out;
+}
+
+// The backup to restore: the newest, or the newest whose stamp starts with `from` (a date such as
+// 2026-12-01, or a longer stamp prefix). `from` is matched on the normalised stamp form.
+function pick(ctx, account, surface, from) {
+  const all = list(ctx, account, surface);
+  if (!from) return all[0] || null;
+  const want = stampOf(String(from));
+  for (let i = 0; i < all.length; i++) if (all[i].stamp.indexOf(want) === 0) return all[i];
+  return null;
+}
+
+// ---- per-surface capture files -------------------------------------------------------------------
+
+function appFiles(ctx, account) {
+  const dir = path.join(ctx.configDir, 'app');
+  return { 'app.json': path.join(dir, account + '.json'), cookies: path.join(dir, account + '.cookies') };
+}
+
+function browserFile(ctx, account, browserId) {
+  return path.join(ctx.configDir, 'browser-sessions', account + '__' + browserId + '.sql');
+}
+
+// Back up the current desktop capture of `account` (both halves), if there is one.
+function backupApp(ctx, account) {
+  const f = appFiles(ctx, account);
+  if (!fs.existsSync(f['app.json']) && !fs.existsSync(f.cookies)) return null;
+  return backup(ctx, account, 'app', { 'app.json': { from: f['app.json'] }, cookies: { from: f.cookies } });
+}
+
+function backupBrowser(ctx, account, browserId) {
+  const p = browserFile(ctx, account, browserId);
+  if (!fs.existsSync(p)) return null;
+  const files = {};
+  files[browserId + '.sql'] = { from: p };
+  return backup(ctx, account, 'browser', files);
+}
+
+function backupCli(ctx, account, blob) {
+  if (!blob) return null;
+  return backup(ctx, account, 'cli', { 'cli.json': blob });
+}
+
+// Save a CLI credential under rule 1 + 2: refuse a downgrade, back up a different previous blob,
+// then write. Returns { ok, saved, refused?, reason?, backup? }. Never throws for a refusal.
+function saveCli(ctx, account, blob) {
+  let prev = null;
+  try {
+    prev = ctx.store.getProfile(account);
+  } catch (e) {
+    prev = null;
+  }
+  const v = cliVerdict(prev, blob);
+  if (!v.ok) return { ok: false, saved: false, refused: true, reason: v.reason };
+  let dir = null;
+  if (prev && prev !== blob) dir = backupCli(ctx, account, prev);
+  ctx.store.setProfile(account, blob);
+  return { ok: true, saved: true, backup: dir };
+}
+
+// ---- restore -------------------------------------------------------------------------------------
+
+function restore(ctx, account, surface, opts) {
+  opts = opts || {};
+  if (SURFACES.indexOf(surface) === -1)
+    return { ok: false, reason: "unknown surface '" + surface + "' (use app, cli or browser)" };
+  const b = pick(ctx, account, surface, opts.from);
+  if (!b)
+    return {
+      ok: false,
+      reason:
+        'no ' +
+        surface +
+        ' backup for ' +
+        account +
+        (opts.from ? ' from ' + opts.from : '') +
+        ' (see: keyflip restore-capture ' +
+        account +
+        ' --list)',
+    };
+  // The chosen backup is read into memory FIRST: backing up the current capture below can prune the
+  // oldest backup folder, and that may be the very one being restored.
+  function readMaybe(p) {
+    try {
+      return fs.readFileSync(p);
+    } catch (e) {
+      return null;
+    }
+  }
+  function writePrivate(dest, buf) {
+    mkdirPrivate(path.dirname(dest));
+    fs.writeFileSync(dest, buf, { mode: 0o600 });
+    fs.chmodSync(dest, 0o600);
+  }
+  if (surface === 'app') {
+    const f = appFiles(ctx, account);
+    const cfgBuf = readMaybe(path.join(b.dir, 'app.json'));
+    const ckBuf = readMaybe(path.join(b.dir, 'cookies'));
+    if (ckBuf && !hasSessionCookie(ckBuf))
+      return { ok: false, reason: 'backup ' + b.stamp + ' has no sessionKey cookie; not restoring it' };
+    if (!cfgBuf && !ckBuf) return { ok: false, reason: 'backup is empty' };
+    // Keep what is there now: a restore is itself an overwrite.
+    backupApp(ctx, account);
+    let n = 0;
+    if (cfgBuf) {
+      writePrivate(f['app.json'], cfgBuf);
+      n++;
+    }
+    if (ckBuf) {
+      writePrivate(f.cookies, ckBuf);
+      n++;
+    }
+    return { ok: true, surface: surface, stamp: b.stamp, files: n };
+  }
+  if (surface === 'cli') {
+    const raw = readMaybe(path.join(b.dir, 'cli.json'));
+    if (!raw) return { ok: false, reason: 'backup ' + b.stamp + ' has no CLI credential' };
+    const blob = raw.toString('utf8');
+    const o = parseOauth(blob);
+    if (!o) return { ok: false, reason: 'backup ' + b.stamp + ' is not a Claude credential' };
+    let cur = null;
+    try {
+      cur = ctx.store.getProfile(account);
+    } catch (e) {
+      cur = null;
+    }
+    if (cur && cur !== blob) backupCli(ctx, account, cur);
+    ctx.store.setProfile(account, blob);
+    // Claude rotates refresh tokens: an older backup may hold one the server already replaced.
+    const nowMs = Date.parse(nowIso(ctx));
+    const expired = typeof o.expiresAt === 'number' && o.expiresAt <= nowMs;
+    return {
+      ok: true,
+      surface: surface,
+      stamp: b.stamp,
+      files: 1,
+      warning: expired
+        ? 'its access token has expired and its refresh token may have been rotated since; check: keyflip verify ' +
+          account
+        : null,
+    };
+  }
+  // browser: one .sql per browser id in the set
+  const picked = [];
+  const skipped = [];
+  b.files.forEach(function (name) {
+    if (!/\.sql$/.test(name)) return;
+    const id = name.replace(/\.sql$/, '');
+    if (opts.browser && opts.browser !== id) return;
+    const buf = readMaybe(path.join(b.dir, name));
+    if (!buf || !hasSessionCookie(buf)) {
+      skipped.push(id);
+      return;
+    }
+    picked.push({ id: id, buf: buf });
+  });
+  if (!picked.length)
+    return {
+      ok: false,
+      reason: skipped.length ? 'backup has no sessionKey cookie for ' + skipped.join(', ') : 'backup is empty',
+    };
+  picked.forEach(function (p) {
+    backupBrowser(ctx, account, p.id);
+    writePrivate(browserFile(ctx, account, p.id), p.buf);
+  });
+  return { ok: true, surface: surface, stamp: b.stamp, files: picked.length };
+}
+
+export {
+  KEEP,
+  SURFACES,
+  rootDir,
+  surfaceDir,
+  stampOf,
+  hasSessionCookie,
+  fileHasSessionCookie,
+  cliCanRenew,
+  cliVerdict,
+  backup,
+  backupApp,
+  backupBrowser,
+  backupCli,
+  saveCli,
+  list,
+  pick,
+  prune,
+  restore,
+};

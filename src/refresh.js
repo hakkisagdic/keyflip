@@ -14,6 +14,8 @@ import crypto from 'crypto';
 import os from 'os';
 import { run } from './exec.js';
 import * as codex from './codex.js';
+import * as history from './history.js';
+import * as loginhealth from './loginhealth.js';
 
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 const PROACTIVE_THRESHOLD_MS = 30 * 60 * 1000; // refresh if expires within 30 min
@@ -101,6 +103,25 @@ function updateMetrics(ctx, tool, slug, event, details) {
 
   metrics.totals.lastTick = new Date().toISOString();
   saveMetrics(ctx, metrics);
+  // The ledger: one event per renewal, with its result (never a token). A failure is written once
+  // per streak, not every 5 minutes while it keeps failing.
+  if (event === 'refresh' || (event === 'failure' && toolMetrics.consecutiveFailures === 1)) {
+    try {
+      history.recordEvent(ctx && typeof ctx.now === 'function' ? ctx : Object.assign({}, ctx, { now: nowIso }), {
+        kind: 'login-renewal',
+        provider: tool,
+        account: slug,
+        result: event === 'refresh' ? 'refreshed' : 'failed',
+        error: details && details.error ? String(details.error).slice(0, 160) : undefined,
+      });
+    } catch (e) {
+      /* the ledger must never break a refresh */
+    }
+  }
+}
+
+function nowIso() {
+  return new Date().toISOString();
 }
 
 // --- Retry logic with exponential backoff ---
@@ -600,6 +621,30 @@ async function tick(ctx) {
   }
 }
 
+// --- Daemon tick: the 5-minute refresh + the 15-minute login renewal pass ---
+
+// Every 15 minutes (throttled by the timestamp in login-health.json, so a restarted daemon does not
+// run it twice): renew what needs no human (Claude CLI OAuth, the desktop app's saved session copy),
+// one ledger event per renewal, the health table, and once-a-day "needs you" notices.
+async function daemonTick(ctx, opts) {
+  opts = opts || {};
+  await (opts.tick || tick)(ctx);
+  const lh = opts.loginhealth || loginhealth;
+  const nowMs = Date.now();
+  if (!lh.renewDue(ctx, nowMs)) return null;
+  lh.markRenewed(ctx, nowMs);
+  try {
+    const r = await lh.renewTick(ctx, opts.renew || {});
+    const n = (r.renewals || []).length;
+    const k = (r.notices || []).length;
+    if (n || k) console.log('[refresh] login renewal pass: ' + n + ' renewal(s), ' + k + ' new notice(s)');
+    return r;
+  } catch (e) {
+    console.error('[refresh] login renewal pass failed: ' + e.message);
+    return null;
+  }
+}
+
 // --- Daemon entry point ---
 
 async function startDaemon(ctx) {
@@ -618,16 +663,16 @@ async function startDaemon(ctx) {
   );
 
   // Initial tick
-  await tick(ctx);
+  await daemonTick(ctx);
 
   // Schedule periodic ticks
   setInterval(async () => {
     try {
-      await tick(ctx);
+      await daemonTick(ctx);
     } catch (e) {
       console.error(`[refresh] Tick error: ${e.message}`);
     }
   }, REFRESH_INTERVAL_MS);
 }
 
-export { startDaemon, tick, STRATEGIES };
+export { startDaemon, tick, daemonTick, STRATEGIES };
