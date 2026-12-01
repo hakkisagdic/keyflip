@@ -20,6 +20,7 @@ import { atomicWrite } from './fsutil.js';
 import { run } from './exec.js';
 import * as profiles from './profiles.js';
 import * as _win from './wincrypt.js';
+import * as _capturekeep from './capturekeep.js';
 
 const KEYS = ['oauth:tokenCache', 'oauth:tokenCacheV2'];
 
@@ -472,21 +473,90 @@ function snapshotToProfile(ctx, name, opts) {
     }
   });
   if (!any) return { ok: false, reason: 'no desktop login token in config.json' };
-  atomicWrite(profilePath(ctx, name), JSON.stringify(snap, null, 2), 0o600);
+  const snapText = JSON.stringify(snap, null, 2);
+  const dest = opts.instanceUserDataDir
+    ? path.join(opts.instanceUserDataDir, 'Cookies')
+    : profileCookiesPath(ctx, name);
+  // Stage the cookie copy first: whether it may replace the saved one is decided on what was
+  // actually copied, before anything of the saved capture is touched.
   let cookies = 'missing';
+  let staged = null;
   try {
     const ck = cookiesPath(ctx);
     if (ck && fs.existsSync(ck)) {
-      const dest = opts.instanceUserDataDir
-        ? path.join(opts.instanceUserDataDir, 'Cookies')
-        : profileCookiesPath(ctx, name);
-      copyCookieDb(ck, dest);
-      cookies = cookiesLookLoggedIn(dest) ? 'ok' : 'incomplete';
+      staged = dest + '.new-' + process.pid;
+      copyCookieDb(ck, staged, opts.run);
+      cookies = cookiesLookLoggedIn(staged) ? 'ok' : 'incomplete';
     }
   } catch (e) {
     /* cookies snapshot is best-effort */
+    dropFile(staged);
+    staged = null;
+    cookies = 'missing';
+  }
+  // Never lose a good login: a copy without the sessionKey cookie (the app had not flushed it, or
+  // is signed out) never replaces a saved capture that has one. Both halves stay as they were.
+  if (cookies !== 'ok' && fs.existsSync(dest) && cookiesLookLoggedIn(dest)) {
+    dropFile(staged);
+    return {
+      ok: false,
+      refused: true,
+      cookies: 'kept',
+      reason:
+        "the desktop app's current login has no sessionKey cookie, so it cannot sign in; kept the saved capture of '" +
+        name +
+        "'",
+    };
+  }
+  // Keep the previous capture in a dated backup before replacing it (skipped when nothing changed).
+  if (!opts.instanceUserDataDir && !sameCapture(profilePath(ctx, name), snapText, dest, staged)) {
+    try {
+      _capturekeep.backupApp(ctx, name);
+    } catch (e) {
+      /* a failed backup must not block a good capture */
+    }
+  }
+  atomicWrite(profilePath(ctx, name), snapText, 0o600);
+  if (staged) {
+    try {
+      fs.renameSync(staged, dest);
+    } catch (e) {
+      try {
+        fs.copyFileSync(staged, dest);
+      } catch (e2) {
+        cookies = 'missing';
+      }
+      dropFile(staged);
+    }
   }
   return { ok: true, cookies: cookies };
+}
+
+function dropFile(p) {
+  if (!p) return;
+  try {
+    fs.rmSync(p, { force: true });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+// Is the new capture byte-identical to the saved one? Then a backup would only push a real older
+// capture out of the last-5 window.
+function sameCapture(snapPath, snapText, cookieDest, staged) {
+  try {
+    if (fs.readFileSync(snapPath, 'utf8') !== snapText) return false;
+  } catch (e) {
+    return false;
+  }
+  try {
+    const a = fs.existsSync(cookieDest) ? fs.readFileSync(cookieDest) : null;
+    const b = staged && fs.existsSync(staged) ? fs.readFileSync(staged) : null;
+    if (a === null || b === null) return a === b;
+    return a.equals(b);
+  } catch (e) {
+    return false;
+  }
 }
 
 function pruneConfigBackups(ctx, keep) {
