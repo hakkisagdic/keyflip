@@ -69,6 +69,7 @@ import * as _settings from './settings.js';
 import * as _recall from './recall.js';
 import * as _projctx from './projctx.js';
 import * as _rules from './rulesmodel.js';
+import * as _loginhealth from './loginhealth.js';
 import * as _policy from './policy.js';
 import * as _cowork from './cowork.js';
 import * as _skillsync from './skillsync.js';
@@ -923,6 +924,17 @@ const TOOLS = [
         suggestions: suggestions.length > 0 ? suggestions : undefined,
         autoConsolidate: consolidateRan ? true : undefined, // Signal that consolidate ran automatically
       };
+    },
+  },
+  {
+    name: 'keyflip_health',
+    title: 'Login health of every provider',
+    description:
+      'One row per provider, account and surface (Claude CLI, desktop app and browser; Kiro CLI, IDE and API keys; Antigravity; Codex/ChatGPT; Gemini; Copilot; Qoder; keysmith sources): kind (oauth, long-lived, cookie, api-key, sso), expiresAt, the last renewal and its result, whether it renews without a human, status (ok / needs-human / unknown / missing / disabled) and the next action. needsHumanWithin72h marks a login that will need a sign-in within 72 hours; notices lists them with the single command that fixes each. A login keyflip cannot read is "unknown" with the reason, never "ok". Read-only: presence and expiry only, never a token, cookie or key value.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: RO,
+    run: async function (ctx) {
+      return await _loginhealth.collect(ctx, {});
     },
   },
   {

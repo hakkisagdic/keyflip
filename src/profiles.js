@@ -56,6 +56,8 @@ const RESERVED_FILES = [
   'refresh-state',
   'profanity',
   'quota-records',
+  'login-health',
+  'login-notices',
 ];
 
 const TOMBSTONES_FILE = '.tombstones.json';

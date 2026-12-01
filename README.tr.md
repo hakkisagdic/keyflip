@@ -179,6 +179,14 @@ keyflip status                # her yüzey hangi hesapta (CLI + masaüstü uygul
 keyflip verify [hesap] [--usage] [--live]  # oraya geçmek ŞİMDİ işe yarar mı? saklanan/canlı token
                               # bitişini, uygulama cookie yakalamasını (oturum cookie'si + bitişi),
                               # token önbelleğini ve tarayıcı yakalamasının yaşını okur — sır değeri asla
+keyflip health [--json]       # her sağlayıcının her girişi (Claude CLI/uygulama/tarayıcı, Kiro, Antigravity,
+                              # Codex, Gemini, Copilot, Qoder, keysmith): tür, bitiş, son yenileme, sensiz
+                              # yenilenir mi, sıradaki adım; NEEDS YOU = 72 saat içinde giriş gerekiyor
+keyflip state [--json]        # daemon'un son sağlık görüntüsü + açık "sana ihtiyaç var" bildirimleri (giriş başına günde 1)
+keyflip renew --long-lived <hesap>  # bir tıkla bir yıllık CLI token: o hesap artık giriş istemez
+keyflip restore-capture <hesap> --surface app|cli|browser [--from <tarih>] | --list
+                              # kayıtlı girişi geri koyar; giriş yapamayan bir yakalama iyi olanın yerine
+                              # asla yazılmaz, her üzerine yazmada eskisi saklanır (hesap+yüzey başına son 5)
 keyflip refresh [hesap|--all] # saklı OAuth tokenları yeniler; bir Claude çalışırken yenilemeyi REDDEDER
                               # (canlı oturumun altında rotasyon bir yüzeyi logout eder)
 keyflip refresh --schedule [--at 04:30] | --unschedule | --schedule-status
