@@ -80,6 +80,29 @@ test("Claude's own quit confirmation sheet gets the Quit button pressed and the 
   assert.deepStrictEqual(m.state.presses, [['1', 'sheet', 'Quit', '4242']]);
 });
 
+test('the real "Claude is still working" sheet: Quit anyway is pressed, never Wait for Claude or Cancel', async function () {
+  // The sheet Claude raised on its main window on 1 Dec 2026 while Code sessions ran.
+  const m = fakeMac({
+    dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit anyway', 'Wait for Claude', 'Cancel']),
+  });
+  const r = await appctl.quitClaude('darwin', m.opts);
+  assert.strictEqual(r.result, 'closed');
+  assert.strictEqual(r.pressed, 'Quit anyway');
+  assert.deepStrictEqual(m.state.presses, [['1', 'sheet', 'Quit anyway', '4242']]);
+  assert.strictEqual(appctl.matchQuitButton(['Wait for Claude', 'Cancel']), null);
+});
+
+test('the quit request never waits for the reply, so a confirmation sheet cannot block the runner', async function () {
+  const m = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit anyway']) });
+  await appctl.quitClaude('darwin', m.opts);
+  const byName = m.calls.find((c) => c.join(' ').includes('to quit')).join('\n');
+  assert.match(byName, /ignoring application responses/);
+  const p = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit anyway']) });
+  await appctl.quitClaude('darwin', Object.assign({}, p.opts, { appPath: '/Apps/Claude.app' }));
+  const byPath = p.calls.find((c) => c.join(' ').includes('to quit')).join('\n');
+  assert.match(byPath, /ignoring application responses/);
+});
+
 test('the localized quit titles are matched (Turkish Çık, German Beenden), whole-title only', async function () {
   for (const title of ['Çık', 'Beenden', 'Yine de Çık']) {
     const m = fakeMac({ dialogs: row('Claude', BUNDLE, 2, 'dialog', 0, ['İptal', title]) });

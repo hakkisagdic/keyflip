@@ -191,6 +191,16 @@ const PRESS_SCRIPT = [
   'end run',
 ];
 
+// The quit request itself, fire-and-forget (see quitClaude).
+const QUIT_REQUEST = ['ignoring application responses', '  tell application "Claude" to quit', 'end ignoring'];
+const QUIT_REQUEST_BY_PATH = [
+  'on run argv',
+  '  ignoring application responses',
+  '    tell application (item 1 of argv) to quit',
+  '  end ignoring',
+  'end run',
+];
+
 function osaArgs(lines, extra) {
   const args = [];
   lines.forEach(function (l) {
@@ -286,12 +296,12 @@ async function quitClaude(p, opts) {
   if (!up()) return { result: 'closed', message: 'Claude was not running.' };
   // By default the app is addressed by name. When another Claude (a keyflip clone) runs next to it, the
   // caller names the bundle by path instead, so the quit cannot land on the wrong instance.
+  // The request is sent without waiting for the reply: while Claude shows its "still working" sheet the
+  // quit event gets no answer until someone presses a button, so a plain `tell ... to quit` would block
+  // this (synchronous) runner for the whole Apple-event timeout before a single dialog is read.
   const asked = opts.appPath
-    ? runner(
-        'osascript',
-        osaArgs(['on run argv', 'tell application (item 1 of argv) to quit', 'end run'], [String(opts.appPath)]),
-      )
-    : runner('osascript', ['-e', 'tell application "Claude" to quit']);
+    ? runner('osascript', osaArgs(QUIT_REQUEST_BY_PATH, [String(opts.appPath)]))
+    : runner('osascript', osaArgs(QUIT_REQUEST));
   if (asked && asked.code !== 0 && permissionProblem(asked) === 'automation') {
     return { result: 'needs-accessibility', permission: 'automation', message: AUTOMATION_MESSAGE };
   }

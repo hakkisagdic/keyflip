@@ -163,6 +163,11 @@ test('autoswitch.appThreshold: default 95 for the app, independent of autoswitch
   const cliOnly = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 80, TC: 20 }) }));
   assert.strictEqual(cliOnly.desktop.threshold, 95, 'the CLI threshold does not move the app threshold');
   assert.strictEqual(cliOnly.desktop.state, 'below');
+  // Exactly at the default (95 %) counts, with the CLI at 5 %.
+  const atEdge = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 95, TC: 20 }) }));
+  assert.strictEqual(atEdge.desktop.state, 'requested', 'app at 95 % with the CLI at 5 % moves the app');
+  assert.strictEqual(dr.readPending(ctx).actions.length, 1, 'exactly one pending desktop switch');
+  dr.clearPending(ctx);
   config.set(ctx, 'autoswitch.appThreshold', '100');
   const own = await autosw.tick(ctx, opts({ fetch: fetch }));
   assert.strictEqual(own.desktop.threshold, 100);
