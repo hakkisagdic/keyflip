@@ -171,6 +171,7 @@ import * as _fsutil from './fsutil.js';
 import _readline from 'readline';
 import * as _provusage from './provusage.js';
 import * as _quotatable from './quotatable.js';
+import * as _commands from './commands.js';
 import * as _exceptions from './exceptions.js';
 import * as _sessionedit from './sessionedit.js';
 import _child_process from 'child_process';
@@ -18377,6 +18378,62 @@ function cmdLaunchCmd(ctx, rest) {
   }
 }
 
+// `<command> --help` / `-h` must only ever print help. Commands below answer it themselves (richer help),
+// or hand their remaining arguments to another program, where `-h` belongs to that program:
+// for those only a help flag in FIRST position counts, and nothing after `--` ever does.
+const OWN_HELP_COMMANDS = [
+  'hook',
+  'agent',
+  'conv',
+  'conversations',
+  'handoff',
+  'refresh',
+  'instance',
+  'inst',
+  'claude-profiles',
+  'clp',
+];
+const PASSTHROUGH_COMMANDS = ['run', 'failover', 'swarm', 'launch-cmd', 'launch-command'];
+const HELP_FLAGS = ['--help', '-h'];
+
+// Arguments up to a bare `--`: what keyflip itself is being asked, as opposed to what it forwards.
+function ownArgs(rest) {
+  const dd = rest.indexOf('--');
+  return dd === -1 ? rest : rest.slice(0, dd);
+}
+
+// True when the catalog answers: keyflip prints help and does nothing else.
+function helpRequested(cmd, rest) {
+  if (typeof cmd !== 'string' || OWN_HELP_COMMANDS.indexOf(cmd) !== -1) return false;
+  const args = ownArgs(rest);
+  if (PASSTHROUGH_COMMANDS.indexOf(cmd) !== -1) return args.length > 0 && HELP_FLAGS.indexOf(args[0]) !== -1;
+  return args.some(function (a) {
+    return HELP_FLAGS.indexOf(a) !== -1;
+  });
+}
+
+// A command that prints its own help: let it, but skip the startup writes (migrations, update check).
+function ownHelpRequested(cmd, rest) {
+  return (
+    OWN_HELP_COMMANDS.indexOf(cmd) !== -1 &&
+    ownArgs(rest).some(function (a) {
+      return HELP_FLAGS.indexOf(a) !== -1;
+    })
+  );
+}
+
+// One command's usage line and description from the catalog; the full reference for anything else
+// (an unknown word may be an account name — asking it for help must never switch to it).
+function printCommandHelp(cmd) {
+  const entry = _commands.get(cmd);
+  if (!entry) return usage();
+  print(entry.usage);
+  print('');
+  print(entry.desc);
+  print('');
+  print('Full reference: keyflip help');
+}
+
 async function main(argv, injectedCtx) {
   // Global flags, valid anywhere before `--`.
   const ddIdx = argv.indexOf('--');
@@ -18392,6 +18449,11 @@ async function main(argv, injectedCtx) {
 
   const cmd = argv[0];
   const rest = argv.slice(1);
+  // Before anything is created, opened, logged or migrated: asking for help changes nothing.
+  if (helpRequested(cmd, rest)) {
+    printCommandHelp(cmd);
+    return;
+  }
   const ctx = injectedCtx || createContext();
   if (cmd === 'hook' && rest[0] === 'desktop-notice') {
     try {
@@ -18420,10 +18482,13 @@ async function main(argv, injectedCtx) {
           .slice(0, 2),
       )
       .join(' ') || 'update';
-  try {
-    _migrations.runMigrations(ctx);
-  } catch (e) {
-    /* never blocks startup */
+  const helpOnly = ownHelpRequested(cmd, rest);
+  if (!helpOnly) {
+    try {
+      _migrations.runMigrations(ctx);
+    } catch (e) {
+      /* never blocks startup */
+    }
   }
   try {
     await dispatch(ctx, cmd, rest);
@@ -18462,7 +18527,7 @@ async function main(argv, injectedCtx) {
     'quota',
     'exceptions',
   ];
-  const skipNotice = JSON_MODE || cmd === undefined || NO_NOTICE.indexOf(cmd) !== -1;
+  const skipNotice = JSON_MODE || helpOnly || cmd === undefined || NO_NOTICE.indexOf(cmd) !== -1;
   if (!skipNotice) {
     try {
       await update.maybeNotify(ctx, VERSION);
@@ -19352,6 +19417,7 @@ async function cmdClaudeProfilesCompat(ctx, rest) {
 
 export {
   main,
+  helpRequested,
   usage,
   positionals,
   onboardProvider,
