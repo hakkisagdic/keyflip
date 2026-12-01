@@ -16,6 +16,7 @@ import { run } from './exec.js';
 import * as codex from './codex.js';
 import * as history from './history.js';
 import * as loginhealth from './loginhealth.js';
+import * as _ledger from './ledger.js';
 
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 const PROACTIVE_THRESHOLD_MS = 30 * 60 * 1000; // refresh if expires within 30 min
@@ -106,6 +107,13 @@ function updateMetrics(ctx, tool, slug, event, details) {
   // The ledger: one event per renewal, with its result (never a token). A failure is written once
   // per streak, not every 5 minutes while it keeps failing.
   if (event === 'refresh' || (event === 'failure' && toolMetrics.consecutiveFailures === 1)) {
+    _ledger.append(ctx, {
+      kind: 'account.refresh',
+      tool: tool,
+      account: slug,
+      result: event === 'refresh' ? 'refreshed' : 'failed',
+      reason: details && details.error ? String(details.error) : null,
+    });
     try {
       history.recordEvent(ctx && typeof ctx.now === 'function' ? ctx : Object.assign({}, ctx, { now: nowIso }), {
         kind: 'login-renewal',

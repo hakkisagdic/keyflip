@@ -9,6 +9,7 @@ import * as _longtoken from './longtoken.js';
 import * as _identity from './identity.js';
 import * as _livesince from './livesince.js';
 import * as _capturekeep from './capturekeep.js';
+import * as _ledger from './ledger.js';
 
 /**
  * Get the email of the currently logged-in Claude account.
@@ -65,6 +66,7 @@ function saveAs(ctx, name) {
   if (typeof prev.tier === 'string') nextMeta.tier = prev.tier;
   else if (tomb && typeof tomb.tier === 'string') nextMeta.tier = tomb.tier;
   profiles.write(ctx.configDir, nextMeta);
+  _ledger.append(ctx, { kind: 'account.capture', tool: 'claude', surface: 'cli', account: name, result: 'ok' });
   return name;
 }
 
@@ -369,6 +371,14 @@ function performSwitch(ctx, name, opts) {
   // reader that wants the full timeline (attrib.js) must not have to know all of them. Written
   // after the switch lands: a switch that threw never gets here. Name only — never a token.
   _log.log('active -> ' + name);
+  _ledger.append(ctx, {
+    kind: 'switch.swap',
+    tool: 'claude',
+    surface: 'cli',
+    account: name,
+    result: hasCli ? 'ok' : 'no-cli-login',
+    reason: (opts && /** @type {any} */ (opts).reason) || null,
+  });
   return { cli: hasCli };
 }
 

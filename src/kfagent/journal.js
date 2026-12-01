@@ -6,6 +6,7 @@ import path from 'path';
 import { atomicWrite } from '../fsutil.js';
 import { redact } from '../redact.js';
 import * as _log from '../log.js';
+import * as _ledger from '../ledger.js';
 
 const ID_RE = /^[A-Za-z0-9._-]+$/;
 let idSeq = 0;
@@ -145,7 +146,24 @@ function open(ctx, opts) {
       rec.turnWaitSeconds = opts.turnWaitSeconds;
     }
   }
-  return writeRecord(ctx, rec);
+  const saved = writeRecord(ctx, rec);
+  ledgerStep(ctx, 'switch.request', saved, 'open', null);
+  return saved;
+}
+
+// The ledger (ledger.js): one event per switch step. Bookkeeping steps (prepare, resume, the closing
+// advance) are not switch steps and write nothing; a flow that closes without completing is switch.fail.
+function ledgerStep(ctx, kind, rec, result, reason) {
+  if (!kind) return;
+  _ledger.append(ctx, {
+    kind: kind,
+    tool: 'claude-desktop',
+    surface: 'desktop',
+    account: rec.target || null,
+    owner: rec.trigger ? 'keyflip:' + rec.trigger : null,
+    result: result,
+    reason: reason ? sanitizeText(reason, ctx && ctx.home) : null,
+  });
 }
 
 function advance(ctx, id, step, update) {
@@ -184,6 +202,7 @@ function advance(ctx, id, step, update) {
   rec.updatedAt = now;
   const saved = writeRecord(ctx, rec);
   stepLog(ctx, saved, step, entry.status, update.reason !== undefined ? saved.reason : null);
+  ledgerStep(ctx, _ledger.DESKTOP_STEP_KINDS[step], saved, entry.status, saved.reason || entry.detail || null);
   return saved;
 }
 
@@ -225,6 +244,7 @@ function close(ctx, id, result, opts) {
   rec.steps.close = { status: 'done', at: now, detail: sanitizeText(result, home) };
   const saved = writeRecord(ctx, rec);
   stepLog(ctx, saved, 'close', result, saved.reason);
+  if (result !== 'completed') ledgerStep(ctx, 'switch.fail', saved, result, saved.reason);
   return saved;
 }
 
