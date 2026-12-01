@@ -245,6 +245,13 @@ const CATALOG = [
     desc: 'Read each surface back the way its own app would: would a switch work right now?',
   },
   {
+    name: 'handover',
+    group: 'accounts',
+    safe: false,
+    usage: 'keyflip handover <account> [--close-old] [--wait <seconds>]',
+    desc: 'Open a second Claude window on that account (macOS clone, open -n) without closing the first; reports what moves and what stays; --close-old closes the old app only when it is idle.',
+  },
+  {
     name: 'consolidate',
     group: 'sessions',
     safe: false,

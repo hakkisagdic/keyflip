@@ -53,6 +53,17 @@ function computeRemainingMinutes(rec, turnWaitSeconds, nowMs) {
   return Math.max(1, Math.ceil(remainingSec / 60));
 }
 
+// " to switch from <account> to <account> (<reason>)": profile names only, never an e-mail address.
+// Only a flow autoswitch started names a reason; any other flow keeps the short message.
+function describeSwitch(rec) {
+  if (!rec || !rec.trigger || !rec.target) return '';
+  const label = function (name) {
+    return _journal.sanitizeText(name);
+  };
+  const from = rec.previous ? ' from ' + label(rec.previous) : '';
+  return ' to switch' + from + ' to ' + label(rec.target) + ' (' + label(rec.trigger) + ')';
+}
+
 /**
  * Emit a once-per-session desktop-restart warning when a flow journal is open.
  * Returns immediately with `{ emitted: false, output: null }` when no flow is open.
@@ -78,6 +89,10 @@ function emitNotice(ctx, opts) {
   }
 
   let turnWaitSeconds = opts.turnWaitSeconds;
+  // A flow autoswitch started carries the bound it was given (autoswitch.desktopTurnWaitSeconds).
+  if ((turnWaitSeconds === undefined || turnWaitSeconds === null) && typeof rec.turnWaitSeconds === 'number') {
+    turnWaitSeconds = rec.turnWaitSeconds;
+  }
   if (turnWaitSeconds === undefined || turnWaitSeconds === null) {
     try {
       turnWaitSeconds = _config.get(ctx, 'desktop.turnWaitSeconds');
@@ -91,7 +106,8 @@ function emitNotice(ctx, opts) {
 
   const nowMs = opts.nowMs !== undefined ? opts.nowMs : Date.now();
   const mins = computeRemainingMinutes(rec, turnWaitSeconds, nowMs);
-  const message = 'Desktop will restart in ' + mins + ' min; commit and push your work branch.';
+  const message =
+    'Desktop will restart in ' + mins + ' min' + describeSwitch(rec) + '; commit and push your work branch.';
   const eventName = opts.eventName || (payload && payload.hook_event_name) || 'PostToolUse';
 
   atomicWrite(

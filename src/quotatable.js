@@ -14,6 +14,7 @@ import * as _apicredits from './apicredits.js';
 import * as _provusage from './provusage.js';
 import * as _journal from './kfagent/journal.js';
 import * as _exceptions from './exceptions.js';
+import * as _desktopsurface from './desktopsurface.js';
 
 const RECORDS_FILE = 'quota-records.json';
 const KNOWN_TOOLS = ['claude', 'antigravity', 'api', 'codex', 'gemini', 'opencode', 'openrouter', 'cursor', 'copilot'];
@@ -1037,11 +1038,14 @@ async function runCli(ctx, rest, io) {
   }
 
   const rows = await buildRows(ctx);
+  // The desktop app bills its own account, which is not necessarily the CLI's: shown as its own surface
+  // (absent on a machine without the app).
+  const desktop = _desktopsurface.read(ctx, io && io.desktopSurface);
   if (io && io.JSON_MODE) {
-    io.jsonOut({ rows: rows });
+    io.jsonOut(desktop ? { rows: rows, desktopApp: desktop } : { rows: rows });
     return;
   }
-  const text = renderText(rows);
+  const text = renderText(rows) + (desktop ? '\n' + _desktopsurface.line(desktop) : '');
   if (io && typeof io.print === 'function') io.print(text);
   else process.stdout.write(text + '\n');
 }

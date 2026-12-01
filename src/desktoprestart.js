@@ -31,6 +31,16 @@ import * as _desktopnotice from './desktopnotice.js';
 import * as _desktopresume from './desktopresume.js';
 
 const PENDING_FILE = '.desktop-restart.json';
+// `source` on an account action: the desktop app's own quota raised it (autoswitch.js), so `revalidate`
+// must not retarget it to the CLI account.
+const DESKTOP_QUOTA_SOURCE = 'desktop-quota';
+// A person (or an agent through MCP) asked for the desktop app alone to move (`keyflip <acct> --only app`,
+// keyflip_switch with surface=app). Same rule as above: it is a promise to move the APP, never to follow
+// the CLI, and it always runs through the journaled desktop agent.
+const DESKTOP_MANUAL_SOURCE = 'desktop-manual';
+function isAppSource(source) {
+  return source === DESKTOP_QUOTA_SOURCE || source === DESKTOP_MANUAL_SOURCE;
+}
 const DEFAULT_QUIET_MS = 60 * 1000;
 const DEFAULT_CPU_BUSY_PCT = 20;
 // A Desktop that refused to quit (an unsaved-changes dialog, a hung renderer) is not asked again
@@ -387,7 +397,9 @@ function request(ctx, action, opts) {
   const actions = (prev ? prev.actions : []).filter(function (a) {
     return !isGatewayAction(a) && groupOf(a.kind) !== groupOf(action.kind);
   });
-  actions.push(Object.assign({}, action));
+  const entry = Object.assign({}, action);
+  if (entry.source !== undefined && !isAppSource(entry.source)) delete entry.source;
+  actions.push(entry);
   actions.sort(function (a, b) {
     return (ORDER[groupOf(a.kind)] || 9) - (ORDER[groupOf(b.kind)] || 9);
   });
@@ -447,7 +459,8 @@ function revalidate(ctx, rec, deps, now) {
   let changed = false;
   const actions = [];
   rec.actions.forEach(function (a) {
-    if (a.kind !== 'account' || !cli || cli === a.target) {
+    // A request for the APP alone (its own quota, or a manual --only app) is not a promise to follow the CLI.
+    if (a.kind !== 'account' || !cli || cli === a.target || isAppSource(a.source)) {
       actions.push(a);
       return;
     }
@@ -464,6 +477,15 @@ function revalidate(ctx, rec, deps, now) {
   const next = Object.assign({}, rec, { actions: actions, notified: false });
   writePending(ctx, next);
   return next;
+}
+
+// Why autoswitch asked for this restart, in words a session can read; '' for any other requester.
+function triggerOf(action) {
+  if (!action) return '';
+  if (action.source === DESKTOP_QUOTA_SOURCE) return 'app quota';
+  if (action.reason === 'autoswitch') return 'autoswitch';
+  if (action.reason === 'autoswitch-early') return 'soonest reset';
+  return '';
 }
 
 function mapAgentOutcome(out, rec) {
@@ -585,9 +607,21 @@ async function processPendingAgent(ctx, deps) {
     }
   }
 
+  // A switch autoswitch started waits at the turn edge for autoswitch.desktopTurnWaitSeconds (a manual
+  // one keeps desktop.turnWaitSeconds) and tells the sessions why Desktop is about to restart.
+  const trigger = (openFlows[0] && openFlows[0].trigger) || triggerOf(acctAction);
+
   let appliedFakeTarget = null;
   const flowOpts = {
     target: target,
+    trigger: trigger || undefined,
+    minSwitchIntervalHours: deps.minSwitchIntervalHours,
+    turnWaitSeconds:
+      deps.turnWaitSeconds !== undefined
+        ? deps.turnWaitSeconds
+        : trigger
+          ? cfg(ctx, 'autoswitch.desktopTurnWaitSeconds', 1200)
+          : undefined,
     now: function () {
       return now;
     },
@@ -644,14 +678,34 @@ async function processPendingAgent(ctx, deps) {
 
   const out = await _desktopflow.runTick(ctx, flowOpts);
   if (out && out.journal && out.journal.status === 'closed') {
-    clearPending(ctx);
+    // A quit that failed changed nothing. An automatic request stays pending and is tried again after the
+    // back-off (desktopflow.QUIT_RETRY_MS) with a fresh notice and turn-edge wait; a manual one was answered
+    // as failed to the person who asked, so it is dropped rather than carried out later behind their back.
+    const keep =
+      out.result === 'quit-failed' &&
+      !(acctAction && acctAction.source === DESKTOP_MANUAL_SOURCE) &&
+      out.journal.target === (acctAction && acctAction.target);
+    if (!keep) clearPending(ctx);
   }
-  return mapAgentOutcome(out, rec);
+  const mapped = mapAgentOutcome(out, rec);
+  if (out && out.target && mapped.state !== 'none') mapped.flowTarget = out.target;
+  return mapped;
 }
 
 async function processPending(ctx, deps) {
   deps = deps || {};
-  if (cfg(ctx, 'desktop.agent', false)) {
+  // A switch of the desktop app itself (its own quota, `--only app`, keyflip_switch surface=app) always
+  // goes through the journaled agent: bounded turn wait, a quit that answers Claude's own confirmation,
+  // verify and rollback. Only a restart that follows the CLI still honours desktop.agent.
+  const pend = readPending(ctx);
+  const appRequest = !!(
+    pend &&
+    Array.isArray(pend.actions) &&
+    pend.actions.some(function (a) {
+      return isAppSource(a.source);
+    })
+  );
+  if (cfg(ctx, 'desktop.agent', false) || appRequest || _journal.listOpen(ctx).length) {
     return processPendingAgent(ctx, deps);
   }
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
@@ -770,7 +824,7 @@ async function processPending(ctx, deps) {
   }
   const what2 = describe(rec);
   await notify('desktop-restart', 'Restarting Claude Desktop to ' + what2 + '.');
-  quit();
+  const quitRes = await quit();
   const waitMs = deps.waitMs !== undefined ? deps.waitMs : 20000;
   const pollMs = deps.pollMs !== undefined ? deps.pollMs : 500;
   let waited = 0;
@@ -789,7 +843,9 @@ async function processPending(ctx, deps) {
     }
     await notify(
       'desktop-restart',
-      'Claude Desktop did not quit — ' +
+      'Claude Desktop did not quit' +
+        (quitRes && typeof quitRes === 'object' && quitRes.message ? ' (' + quitRes.message + ')' : '') +
+        ' — ' +
         what2 +
         ' is still pending (next try in 30 min). Quit it with Cmd+Q to apply now.',
     );
@@ -810,6 +866,81 @@ async function processPending(ctx, deps) {
   return { state: 'restarted' };
 }
 
+// Which saved profile the desktop app is signed into, and whether `target` has a saved desktop login.
+// deps.desktopAccount(ctx) is the test seam. current === null means "cannot tell".
+function appSurface(ctx, target, deps) {
+  deps = deps || {};
+  const hasLogin = (function () {
+    try {
+      return !!(ctx && ctx.appDataDir && _appauth.hasProfile(ctx, target));
+    } catch {
+      return false;
+    }
+  })();
+  const current = (function () {
+    try {
+      return typeof deps.desktopAccount === 'function' ? deps.desktopAccount(ctx) || null : desktopAccountNow(ctx);
+    } catch {
+      return null;
+    }
+  })();
+  return { hasLogin: hasLogin, current: current, on: current === target };
+}
+
+// Move the desktop app (alone) to `target` through the agent and wait for the outcome, bounded by
+// desktop.turnWaitSeconds plus a short slack. The CLI credential is never touched. The request is
+// recorded first, so a crash or a quit that never succeeds leaves a visible pending switch and an open
+// journal, not a half-done silent state.
+// deps: everything processPendingAgent takes, plus tickMs (pause between ticks), sleep, slackSeconds.
+// -> the last { state, reason?, pending? } from processPending, plus { waitedMs }.
+async function switchViaAgent(ctx, target, deps) {
+  deps = deps || {};
+  const nowFn = typeof deps.nowFn === 'function' ? deps.nowFn : Date.now;
+  const started = nowFn();
+  const turnWait = deps.turnWaitSeconds !== undefined ? deps.turnWaitSeconds : cfg(ctx, 'desktop.turnWaitSeconds', 600);
+  const slack = deps.slackSeconds !== undefined ? deps.slackSeconds : 120;
+  const deadline = started + (Math.max(0, turnWait) + Math.max(0, slack)) * 1000;
+  const tickMs = deps.tickMs !== undefined ? deps.tickMs : 2000;
+  const wait = typeof deps.sleep === 'function' ? deps.sleep : sleep;
+  // Another desktop switch is already under way: never let it run in this one's name.
+  const busy = _journal.listOpen(ctx)[0];
+  if (busy && busy.target !== target) {
+    return {
+      state: 'busy',
+      reason:
+        'another desktop switch (to ' +
+        busy.target +
+        ') is in progress at step ' +
+        busy.step +
+        '; let it finish (keyflip agent status) or stop it with: keyflip agent abort',
+      waitedMs: 0,
+    };
+  }
+  const email = _profiles.email(ctx.configDir, target) || null;
+  request(ctx, { kind: 'account', target: target, email: email, reason: 'manual', source: DESKTOP_MANUAL_SOURCE });
+  _log.log('desktop: switch to ' + target + ' requested (manual, through the agent)');
+  const tickDeps = Object.assign({ minSwitchIntervalHours: 0, enabled: true }, deps);
+  delete tickDeps.nowFn;
+  let out;
+  for (;;) {
+    out = await processPending(ctx, tickDeps);
+    if (!out || out.state !== 'deferred') break;
+    // A keyflip clone (handover) blocks the quit until it is closed; waiting the turn bound does not help.
+    if (/keyflip Claude instance is running/.test(String(out.reason || ''))) break;
+    if (nowFn() >= deadline) break;
+    await wait(tickMs);
+  }
+  // The flow that ran must be this one's (the open-flow check above makes that so; say it if not).
+  if (out && out.flowTarget && out.flowTarget !== target) {
+    return {
+      state: 'busy',
+      reason: 'the desktop agent ran a switch to ' + out.flowTarget,
+      waitedMs: nowFn() - started,
+    };
+  }
+  return Object.assign({}, out, { waitedMs: nowFn() - started });
+}
+
 export {
   sessionsDetector,
   activityDetector,
@@ -819,6 +950,7 @@ export {
   request,
   processPending,
   revalidate,
+  desktopAccountNow,
   migratePendingGateway,
   dropGatewayActions,
   readPending,
@@ -827,5 +959,9 @@ export {
   isMainAppRunning,
   KINDS,
   PENDING_FILE,
+  DESKTOP_QUOTA_SOURCE,
+  DESKTOP_MANUAL_SOURCE,
+  appSurface,
+  switchViaAgent,
   defaultNotify as notifyLoud,
 };

@@ -100,6 +100,7 @@ import * as _fosurface from './fosurface.js';
 import * as _limitsignal from './limitsignal.js';
 import * as _desktoprestart from './desktoprestart.js';
 import * as _desktopnotice from './desktopnotice.js';
+import * as _handover from './handover.js';
 import * as _kfjournal from './kfagent/journal.js';
 import * as _kfrehearse from './kfagent/rehearse.js';
 import * as _kfreplay from './kfagent/replay.js';
@@ -171,6 +172,8 @@ import * as _fsutil from './fsutil.js';
 import _readline from 'readline';
 import * as _provusage from './provusage.js';
 import * as _quotatable from './quotatable.js';
+import * as _commands from './commands.js';
+import * as _desktopsurface from './desktopsurface.js';
 import * as _exceptions from './exceptions.js';
 import * as _sessionedit from './sessionedit.js';
 import _child_process from 'child_process';
@@ -341,6 +344,12 @@ function usage() {
     '  keyflip transfer serve [--receive] | pull [<host>] --code X | push <host> --code X   LIVE device-to-device over the LAN',
   );
   print('                                 add --qr to `serve` to show a scannable QR of the pairing code');
+  print(
+    '  keyflip handover <account> [--close-old] [--wait <s>]  open a SECOND Claude window on that account without closing the first (macOS)',
+  );
+  print(
+    '                                 reports what moves and what stays; --close-old closes the old app only once it is idle',
+  );
   print(
     "  keyflip consolidate [--dry-run] [--watch] [--no-instances]  sync every account's chat index so each shows ALL conversations",
   );
@@ -739,7 +748,7 @@ async function rollbackToPrevious(ctx, scope, targetName) {
     let quitForThis = false;
     if (appctl.isClaudeRunning(ctx.platform) && appctl.canManageApp(ctx.platform)) {
       print('Quitting Claude to restore its login...');
-      appctl.quitClaude(ctx.platform);
+      await quitClaudeApp(ctx);
       await waitForQuit(ctx);
       quitForThis = true;
     }
@@ -882,9 +891,58 @@ async function cmdSwitch(ctx, rest) {
   // stale-sign-in watch reads only log lines written after it.
   let appReopened = 0;
 
+  async function switchAppViaAgent() {
+    const appRunning = appctl.isDesktopAppRunning(ctx.platform);
+    if (appRunning) {
+      if (!appctl.canManageApp(ctx.platform))
+        return fail('Claude is open — close it first (it cannot be auto-closed on this OS), or --force.');
+      if (!autoYes) {
+        if (!process.stdin.isTTY)
+          return fail('Claude is open. Re-run with --restart to close & reopen it, or quit it yourself first.');
+        const ok = await confirm('Claude is open and will be closed to switch its login. Continue? [y/N] ');
+        if (!ok) {
+          print('Cancelled — nothing was changed.');
+          return;
+        }
+      }
+      print('Switching the desktop app through the agent (waits for a quiet moment, then quits Claude)...');
+    }
+    const out = await _desktoprestart.switchViaAgent(ctx, name, {});
+    if (out.state === 'restarted' || out.state === 'applied') {
+      if (out.state === 'restarted') appReopened = Date.now();
+      if (out.reason) print('  ' + style.warn('⚠') + ' ' + out.reason);
+      print(
+        '  ↳ switched the Claude desktop-app login' +
+          (out.state === 'restarted' ? ' (agent: quit, swap, reopen, verify)' : '') +
+          '.',
+      );
+      print(style.ok('✅') + ' Switched to: ' + (em || name));
+      await emitSwitched({ cli: false }, { ok: true }, null);
+      return;
+    }
+    const why = out.reason || out.state;
+    if (out.state === 'deferred')
+      return fail(
+        'The desktop switch is still waiting (' +
+          why +
+          '). It stays recorded as pending; see: keyflip agent status. Nothing was changed.',
+      );
+    return fail(
+      'The desktop app was not switched (' +
+        out.state +
+        (out.reason ? ': ' + why : '') +
+        ').' +
+        (out.state === 'quit-failed' ? ' Nothing was changed.' : ''),
+    );
+  }
+
   // The desktop-app-only move (the CLI is left where it is). Used when the CLI is already on the
   // target, and for `--only app`.
   async function switchAppOnly() {
+    // The main app goes through the journaled desktop agent (notice -> turn edge -> quit -> swap -> open ->
+    // verify -> resume), whose quit answers Claude's own confirmation. A clone (`--instance`) is a separate
+    // app with its own files and keeps the direct path below.
+    if (!instanceUserDataDir) return await switchAppViaAgent();
     const appRunning = appctl.isClaudeRunning(ctx.platform);
     if (appRunning) {
       if (!appctl.canManageApp(ctx.platform))
@@ -899,7 +957,7 @@ async function cmdSwitch(ctx, rest) {
         }
       }
       print('Quitting Claude...');
-      appctl.quitClaude(ctx.platform);
+      await quitClaudeApp(ctx);
       await waitForQuit(ctx);
       // isClaudeRunning() also counts Claude *Code* CLI processes, so a busy terminal can
       // make the wait time out while the desktop app is still up. Ask the right question:
@@ -1290,8 +1348,13 @@ async function cmdSwitch(ctx, rest) {
       }
     }
     print('Quitting Claude...');
-    appctl.quitClaude(ctx.platform);
+    const quitRes = await quitClaudeApp(ctx);
     await waitForQuit(ctx);
+    // The quit said it failed and the desktop app is still up: its login is locked, and moving the CLI
+    // alone would contradict the "nothing was changed" just printed. Stop before touching anything.
+    if (quitRes && quitRes.result && quitRes.result !== 'closed' && appctl.isDesktopAppRunning(ctx.platform)) {
+      return fail('Claude Desktop did not close, so nothing was changed — quit it with Cmd+Q and re-run.');
+    }
     await refreshIfNeeded();
     const did = core.performSwitch(ctx, name);
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — switched the desktop app only.");
@@ -2084,6 +2147,13 @@ async function cmdAutoswitch(ctx, rest) {
   // every tick — taken only while Desktop is idle, always with a notification.
   async function followDesktop(r) {
     if (!ctx.appDataDir) return null;
+    // The desktop app's own account: what the tick found, and (agent off) that nothing quits Desktop yet.
+    const dk = r && r.desktop;
+    if (dk && dk.line && dk.state !== 'below') {
+      const dkAt = new Date().toTimeString().slice(0, 8);
+      print('[' + dkAt + '] ' + (dk.state === 'no-target' || dk.state === 'cooldown' ? style.warn(dk.line) : dk.line));
+      logmod.log('autoswitch: ' + dk.line);
+    }
     const to = r && r.switchedTo;
     // An early (soonest-reset) switch already wrote its own request inside the tick.
     if (
@@ -7155,7 +7225,7 @@ async function cmdChat(ctx, rest) {
         if (!ok) throw e;
       }
       print('Quitting Claude (so it writes its cookies out)...');
-      appctl.quitClaude(ctx.platform);
+      await quitClaudeApp(ctx);
       await waitForQuit(ctx);
       if (appctl.isDesktopAppRunning(ctx.platform)) {
         return fail('Claude did not close, so nothing was changed — quit it with Cmd+Q and retry.');
@@ -8615,25 +8685,41 @@ async function cmdAgent(ctx, rest) {
   const sub = rest[0];
   if (sub === 'status') {
     const st = _kfrehearse.status(ctx);
+    const pend = _desktoprestart.readPending(ctx);
+    const pending = pend
+      ? pend.actions.map(function (a) {
+          return { kind: a.kind, target: a.target, source: a.source || null, reason: a.reason || null };
+        })
+      : [];
     if (JSON_MODE) {
-      jsonOut(st);
+      jsonOut(Object.assign({}, st, { pending: pending }));
       return;
     }
-    if (!st.open) {
-      print('Desktop agent: idle (no open flow).');
-      return;
-    }
-    print(
-      'Desktop agent: open flow ' +
-        st.id +
-        ' · step ' +
-        st.step +
-        ' · target ' +
-        (st.target || '?') +
-        ' · age ' +
-        st.ageSeconds +
-        's',
-    );
+    if (!st.open) print('Desktop agent: idle (no open flow).');
+    else
+      print(
+        'Desktop agent: open flow ' +
+          st.id +
+          ' · step ' +
+          st.step +
+          (st.stepStatus ? ' (' + st.stepStatus + ')' : '') +
+          ' · target ' +
+          (st.target || '?') +
+          ' · age ' +
+          st.ageSeconds +
+          's',
+      );
+    if (st.waitReason) print('  waiting: ' + st.waitReason);
+    if (st.lastError)
+      print(
+        '  last error: ' +
+          (st.lastError.step ? st.lastError.step + ' — ' : '') +
+          (st.lastError.reason || st.lastError.result) +
+          (st.lastError.target ? ' (target ' + st.lastError.target + ')' : ''),
+      );
+    pending.forEach(function (a) {
+      print('  pending: ' + a.kind + ' ' + a.target + (a.source ? ' (' + a.source + ')' : ''));
+    });
     return;
   }
   if (sub === 'rehearse') {
@@ -13991,6 +14077,15 @@ async function cmdStatus(ctx, rest) {
     }
   }
   const tokInfo = oauth.tokenStatusForAccount(ctx, (id && id.name) || null, { isLive: true });
+  // Headroom of the app's own account vs. the threshold autoswitch moves it at (the detection above is reused).
+  let desktopSurface = null;
+  if (ctx.appDataDir) {
+    try {
+      desktopSurface = _desktopsurface.read(ctx, { desktopAccount: () => appName });
+    } catch {
+      desktopSurface = null;
+    }
+  }
   let browserSt = null;
   try {
     browserSt = _browserswitch.status(ctx, { run: ctx.run });
@@ -14044,6 +14139,7 @@ async function cmdStatus(ctx, rest) {
           }
         : undefined,
     provider: activeProvider ? activeProvider.name : null,
+    desktopApp: desktopSurface || undefined,
   });
   if (!JSON_MODE) {
     print(
@@ -14127,6 +14223,7 @@ async function cmdStatus(ctx, rest) {
           "'s token. Sign that account in again: " +
           style.bold('keyflip login ' + id.wrongCredentialIn[0]),
       );
+    if (desktopSurface && desktopSurface.account) print('  ' + _desktopsurface.line(desktopSurface));
     if (browserSt && browserSt.chrome) {
       print('  ' + browserSt.chrome.name + ': ' + browserSt.chrome.label + style.dim(' (not rotated)'));
     }
@@ -14402,7 +14499,7 @@ async function repairCookieCapture(ctx, name) {
   );
   if (!ok) return 'incomplete';
   print('Quitting Claude...');
-  appctl.quitClaude(ctx.platform);
+  await quitClaudeApp(ctx);
   await waitForQuit(ctx);
   let status = 'incomplete';
   if (!appctl.isClaudeRunning(ctx.platform)) {
@@ -17511,7 +17608,7 @@ async function cmdConsolidate(ctx, rest) {
       }
     }
     print('Quitting Claude...');
-    appctl.quitClaude(ctx.platform);
+    await quitClaudeApp(ctx);
     await waitForQuit(ctx);
     const c = await syncLocked();
     print(style.ok('✅') + ' synced ' + (c.merged || 0) + ' session pointer(s) across accounts.');
@@ -17541,6 +17638,14 @@ function sleep(ms) {
     setTimeout(r, ms);
   });
 }
+// Quit the Claude desktop app and say why when it stays open (see platform.js quitClaude: it presses
+// only Claude's own quit confirmation and reports a missing Accessibility permission exactly).
+async function quitClaudeApp(ctx) {
+  const r = await appctl.quitClaude(ctx.platform);
+  if (r && r.result && r.result !== 'closed') print(style.warn('⚠️') + ' ' + r.message);
+  return r;
+}
+
 async function waitForQuit(ctx, timeoutMs) {
   const deadline = timeoutMs || 20000;
   let waited = 0;
@@ -17644,7 +17749,7 @@ async function logoutSurfaces(ctx, opts) {
   if (opts.desktop && ctx.appDataDir) {
     const wasRunning = appctl.isClaudeRunning(ctx.platform);
     if (wasRunning && appctl.canManageApp(ctx.platform)) {
-      appctl.quitClaude(ctx.platform);
+      await quitClaudeApp(ctx);
       await waitForQuit(ctx);
     }
     if (!appctl.isClaudeRunning(ctx.platform)) {
@@ -18370,6 +18475,62 @@ function cmdLaunchCmd(ctx, rest) {
   }
 }
 
+// `<command> --help` / `-h` must only ever print help. Commands below answer it themselves (richer help),
+// or hand their remaining arguments to another program, where `-h` belongs to that program:
+// for those only a help flag in FIRST position counts, and nothing after `--` ever does.
+const OWN_HELP_COMMANDS = [
+  'hook',
+  'agent',
+  'conv',
+  'conversations',
+  'handoff',
+  'refresh',
+  'instance',
+  'inst',
+  'claude-profiles',
+  'clp',
+];
+const PASSTHROUGH_COMMANDS = ['run', 'failover', 'swarm', 'launch-cmd', 'launch-command'];
+const HELP_FLAGS = ['--help', '-h'];
+
+// Arguments up to a bare `--`: what keyflip itself is being asked, as opposed to what it forwards.
+function ownArgs(rest) {
+  const dd = rest.indexOf('--');
+  return dd === -1 ? rest : rest.slice(0, dd);
+}
+
+// True when the catalog answers: keyflip prints help and does nothing else.
+function helpRequested(cmd, rest) {
+  if (typeof cmd !== 'string' || OWN_HELP_COMMANDS.indexOf(cmd) !== -1) return false;
+  const args = ownArgs(rest);
+  if (PASSTHROUGH_COMMANDS.indexOf(cmd) !== -1) return args.length > 0 && HELP_FLAGS.indexOf(args[0]) !== -1;
+  return args.some(function (a) {
+    return HELP_FLAGS.indexOf(a) !== -1;
+  });
+}
+
+// A command that prints its own help: let it, but skip the startup writes (migrations, update check).
+function ownHelpRequested(cmd, rest) {
+  return (
+    OWN_HELP_COMMANDS.indexOf(cmd) !== -1 &&
+    ownArgs(rest).some(function (a) {
+      return HELP_FLAGS.indexOf(a) !== -1;
+    })
+  );
+}
+
+// One command's usage line and description from the catalog; the full reference for anything else
+// (an unknown word may be an account name — asking it for help must never switch to it).
+function printCommandHelp(cmd) {
+  const entry = _commands.get(cmd);
+  if (!entry) return usage();
+  print(entry.usage);
+  print('');
+  print(entry.desc);
+  print('');
+  print('Full reference: keyflip help');
+}
+
 async function main(argv, injectedCtx) {
   // Global flags, valid anywhere before `--`.
   const ddIdx = argv.indexOf('--');
@@ -18385,6 +18546,11 @@ async function main(argv, injectedCtx) {
 
   const cmd = argv[0];
   const rest = argv.slice(1);
+  // Before anything is created, opened, logged or migrated: asking for help changes nothing.
+  if (helpRequested(cmd, rest)) {
+    printCommandHelp(cmd);
+    return;
+  }
   const ctx = injectedCtx || createContext();
   if (cmd === 'hook' && rest[0] === 'desktop-notice') {
     try {
@@ -18413,10 +18579,13 @@ async function main(argv, injectedCtx) {
           .slice(0, 2),
       )
       .join(' ') || 'update';
-  try {
-    _migrations.runMigrations(ctx);
-  } catch (e) {
-    /* never blocks startup */
+  const helpOnly = ownHelpRequested(cmd, rest);
+  if (!helpOnly) {
+    try {
+      _migrations.runMigrations(ctx);
+    } catch (e) {
+      /* never blocks startup */
+    }
   }
   try {
     await dispatch(ctx, cmd, rest);
@@ -18455,7 +18624,7 @@ async function main(argv, injectedCtx) {
     'quota',
     'exceptions',
   ];
-  const skipNotice = JSON_MODE || cmd === undefined || NO_NOTICE.indexOf(cmd) !== -1;
+  const skipNotice = JSON_MODE || helpOnly || cmd === undefined || NO_NOTICE.indexOf(cmd) !== -1;
   if (!skipNotice) {
     try {
       await update.maybeNotify(ctx, VERSION);
@@ -18782,6 +18951,8 @@ async function dispatch(ctx, cmd, rest) {
           },
           'restore',
         );
+      case 'handover':
+        return cmdHandover(ctx, rest);
       case 'consolidate':
         return cmdConsolidate(ctx, rest);
       case 'refresh':
@@ -19026,6 +19197,39 @@ async function dispatch(ctx, cmd, rest) {
 }
 
 // ---- Generic multi-instance management (tool-agnostic) ----
+
+// `keyflip handover <account> [--close-old] [--wait <seconds>]` — a second Claude window on that account.
+async function cmdHandover(ctx, rest) {
+  const arg = rest.find(function (a, i) {
+    return a[0] !== '-' && rest[i - 1] !== '--wait';
+  });
+  if (!arg) return fail('usage: keyflip handover <account> [--close-old] [--wait <seconds>]');
+  const name = core.resolveProfile(ctx, arg);
+  if (!name) return fail("no such profile: '" + arg + "' (see: keyflip list)");
+  const wi = rest.indexOf('--wait');
+  const wait = wi !== -1 ? parseInt(rest[wi + 1], 10) : undefined;
+  if (wi !== -1 && !(wait >= 0)) return fail('--wait takes a number of seconds');
+  const res = await _handover.handover(ctx, name, { closeOld: rest.indexOf('--close-old') !== -1, waitSeconds: wait });
+  if (JSON_MODE) {
+    jsonOut({ handover: res });
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+  if (!res.ok) return fail(res.message);
+  print(style.ok('✅') + ' ' + res.message);
+  print('  What moves:');
+  res.moves.forEach(function (m) {
+    print('    + ' + m);
+  });
+  print('  What does not:');
+  res.staysBehind.forEach(function (m) {
+    print('    - ' + m);
+  });
+  res.warnings.forEach(function (w) {
+    print('  ' + style.warn('⚠') + ' ' + w);
+  });
+  if (res.closeOld) print('  ' + (res.closeOld.closed ? style.ok('✓') : style.warn('⚠')) + ' ' + res.closeOld.reason);
+}
 
 async function cmdInstance(ctx, rest) {
   const sub = rest[0];
@@ -19345,6 +19549,7 @@ async function cmdClaudeProfilesCompat(ctx, rest) {
 
 export {
   main,
+  helpRequested,
   usage,
   positionals,
   onboardProvider,

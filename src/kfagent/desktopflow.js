@@ -86,6 +86,11 @@ function stepDone(rec, name) {
   return !!(st && (st.status === 'done' || st.status === 'skipped'));
 }
 
+// A flow whose quit failed is closed (a later attempt starts over with a fresh notice and turn-edge wait,
+// so sessions that became busy meanwhile are seen). Automatic retries for the same target wait this long,
+// so Claude is not asked to quit on every service tick. A manual switch (minHours 0) is not held back.
+const QUIT_RETRY_MS = 30 * 60 * 1000;
+
 function checkCooldown(ctx, target, nowMs, minHours) {
   const minMs = Math.max(0, minHours) * 3600 * 1000;
   if (!minMs) return null;
@@ -93,6 +98,9 @@ function checkCooldown(ctx, target, nowMs, minHours) {
   for (let i = all.length - 1; i >= 0; i--) {
     const j = all[i];
     if (j.status !== 'closed' || typeof j.closedAt !== 'number') continue;
+    if (j.result === 'quit-failed' && j.target === target && nowMs - j.closedAt < QUIT_RETRY_MS) {
+      return 'Claude Desktop did not quit last time; retrying later';
+    }
     if (nowMs - j.closedAt >= minMs) continue;
     if (j.result === 'stopped' && j.target === target) {
       return 'cooldown active after stopped switch for ' + target;
@@ -212,6 +220,15 @@ async function runTick(ctx, opts) {
       : cfg(ctx, 'desktop.minSwitchIntervalHours', 12);
 
   let rec = _journal.listOpen(ctx)[0] || null;
+  // A flow left open at a failed quit (written before quit failures closed the flow) is never resumed
+  // straight into another quit: its turn-edge check is stale. Close it; the request starts over below.
+  if (rec && rec.step === 'quit' && rec.steps && rec.steps.quit && rec.steps.quit.status === 'failed') {
+    rec = _journal.close(ctx, rec.id, 'quit-failed', {
+      nowMs: now(),
+      reason: rec.reason || 'Claude Desktop did not quit',
+    });
+    rec = null;
+  }
   if (!rec) {
     if (!opts.target) {
       return { result: 'none', step: null, reason: 'no target' };
@@ -220,7 +237,12 @@ async function runTick(ctx, opts) {
     if (cdReason) {
       return { result: 'deferred', step: 'prepare', reason: cdReason };
     }
-    rec = _journal.open(ctx, { target: opts.target, nowMs: now() });
+    rec = _journal.open(ctx, {
+      target: opts.target,
+      nowMs: now(),
+      trigger: opts.trigger,
+      turnWaitSeconds: turnWaitSeconds,
+    });
   }
 
   async function hook(stepName) {
@@ -363,14 +385,19 @@ async function runTick(ctx, opts) {
   // 4. quit
   if (!stepDone(rec, 'quit')) {
     if (isRunning()) {
-      await quit();
-      let closed = await pollUntil(
-        function () {
-          return !isRunning();
-        },
-        waitMs,
-        pollMs,
-      );
+      const quitRes = await quit();
+      // quit() may be the real macOS quit (platform.js): it already waited, pressed Claude's own
+      // confirmation and named why it failed. Only a plain quit (no result) needs the poll here.
+      const quitSaid = quitRes && typeof quitRes === 'object' && typeof quitRes.result === 'string';
+      let closed = quitSaid
+        ? !isRunning()
+        : await pollUntil(
+            function () {
+              return !isRunning();
+            },
+            waitMs,
+            pollMs,
+          );
       if (!closed && opts.ui && typeof opts.ui.inspectDialog === 'function') {
         const dialog = await opts.ui.inspectDialog(ctx);
         if (dialog) {
@@ -394,13 +421,20 @@ async function runTick(ctx, opts) {
         }
       }
       if (!closed) {
-        const qReason = 'Claude Desktop did not quit';
+        const qReason =
+          quitSaid && quitRes.message
+            ? 'Claude Desktop did not quit: ' + quitRes.message
+            : 'Claude Desktop did not quit';
         rec = _journal.advance(ctx, rec.id, 'quit', {
           status: 'failed',
           nextStep: 'quit',
           nowMs: now(),
           reason: qReason,
         });
+        // Nothing was swapped. Close the flow: a retry must start from the notice and the turn edge again,
+        // never resume here and press the confirmation while sessions have become busy in the meantime.
+        const closedRec = _journal.close(ctx, rec.id, 'quit-failed', { nowMs: now(), reason: rec.reason });
+        rec = closedRec;
         return { result: 'quit-failed', step: 'quit', target: rec.target, reason: qReason, journal: rec };
       }
     }
@@ -733,4 +767,13 @@ async function abortFlow(ctx, opts) {
   };
 }
 
-export { STEPS, runTick, readDefaultSessions, defaultDetect, rollbackToPrevious, abortFlow };
+export {
+  STEPS,
+  QUIT_RETRY_MS,
+  runTick,
+  checkCooldown,
+  readDefaultSessions,
+  defaultDetect,
+  rollbackToPrevious,
+  abortFlow,
+};

@@ -73,6 +73,24 @@ SCHEMA['autoswitch.antigravity.threshold'] = {
   max: 100,
   help: 'Antigravity pool utilization % at/above which autoswitch switches to another Antigravity capture.',
 };
+SCHEMA['autoswitch.appThreshold'] = {
+  type: 'int',
+  default: 95,
+  min: 0,
+  max: 100,
+  help:
+    'Utilization % at/above which autoswitch moves the Claude desktop app to another account. ' +
+    'Independent of autoswitch.threshold, which only governs the CLI account.',
+};
+SCHEMA['autoswitch.desktopTurnWaitSeconds'] = {
+  type: 'int',
+  default: 1200,
+  min: 0,
+  max: 86400,
+  help:
+    'How long the desktop agent waits at a busy turn edge before quitting Claude Desktop, ' +
+    'for a switch autoswitch started (desktop.turnWaitSeconds stays the bound for manual switches).',
+};
 // P5: Claude Desktop restarts to pick up a new account/gateway — only while it is idle.
 SCHEMA['desktop.autoRestart'] = {
   type: 'bool',

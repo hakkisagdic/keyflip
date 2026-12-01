@@ -6,9 +6,10 @@
 
 ## Configuration & Opt-In
 
-The agent orchestrator is **disabled by default** so existing `desktop.autoRestart` behavior stays unchanged unless opted in:
+A switch of the **desktop app itself** always runs through the journaled flow below, whatever `desktop.agent` says: `keyflip <account> --only app`, `keyflip_switch` with `surface: "app"`, and the request autoswitch records when the app's own account passes `autoswitch.appThreshold`. The flag only governs the older case, a restart that merely follows a CLI switch:
 
-- `desktop.agent` (`false` default) — route `desktoprestart.processPending` through the 9-step journaled flow.
+- `desktop.agent` (`false` default) — route follow-the-CLI restarts through the 9-step journaled flow too.
+- `autoswitch.appThreshold` (`95` default) — utilization % at which autoswitch moves the desktop app. Independent of `autoswitch.threshold`, which only governs the CLI account: the two surfaces are read separately, because Code-tab sessions in the app bill the account the app is signed into.
 - `desktop.autoRestart` (`true` default) — allow `keyflip` to quit and reopen Claude Desktop when switching accounts.
 - `desktop.turnWaitSeconds` (`600` default) — bounded wait at `turn_edge` while Desktop-hosted sessions are busy before proceeding to quit.
 - `desktop.minSwitchIntervalHours` (`12` default) — cooldown window after a completed switch or a `stopped` mismatch.
@@ -19,6 +20,14 @@ Enable the orchestrator with:
 keyflip config set desktop.agent true
 ```
 
+## What a desktop switch does when it is asked for by hand
+
+`keyflip <account> --only app [--restart]` records a pending switch (`source: desktop-manual`, never retargeted to the CLI account), then runs the flow until it ends or `desktop.turnWaitSeconds` (+ 2 min) is used up. It ignores the minimum switch interval (an explicit request is not an oscillation) and `desktop.autoRestart` (that setting is for restarts nobody asked for). If Claude is running, it asks first unless `--restart` is given. A switch that cannot finish says why, leaves the request pending and the login files untouched; see `keyflip agent status`.
+
+`keyflip_switch` (MCP) decides *already active* **per surface**: the CLI being on the account no longer hides a desktop app that is on another one. With `surface: "app"` (or `all` when the app is known to be elsewhere) it records the pending switch; it never closes the app from inside the call, because the agent that calls it may be running inside Desktop.
+
+Not routed through the agent: the all-surfaces switch (`keyflip <account>` with the CLI also moving) and `--instance`. They use the same quit as below, but not the journal.
+
 ## Nine-Step Journaled Flow
 
 Each switch creates a mode `0600` journal under `<configDir>/agent/desktop/<id>.json` and advances step-by-step:
@@ -26,7 +35,7 @@ Each switch creates a mode `0600` journal under `<configDir>/agent/desktop/<id>.
 1. `prepare` — verify the target profile has a saved Desktop login, record the previous profile/org for rollback, snapshot active session pointers, and consolidate Desktop session indexes (`appsessions.consolidate`) while preparing.
 2. `notice` — check whether the Claude Code `desktop-notice` hook is installed. If not installed, record `skipped: hook not installed` and continue normally.
 3. `turn_edge` — poll Desktop-hosted sessions at `~/.claude/sessions/<pid>.json`. While busy sessions remain and `elapsed < desktop.turnWaitSeconds`, defer (`status: waiting`); once idle or past the deadline, proceed.
-4. `quit` — quit the main Claude Desktop executable (never helper/clone instances). If a quit confirmation dialog blocks exit, the guarded UI driver (`src/kfagent/ui.js`) inspects the dialog via rule `K4` (`safe-confirm` only on known quit buttons).
+4. `quit` — quit the main Claude Desktop executable (never helper/clone instances) with `platform.quitClaude`; see [Quitting the app](#quitting-the-app-macos) for what it presses and what it refuses. If that does not close the app and a UI driver is available, the guarded driver (`src/kfagent/ui.js`) inspects the dialog via rule `K4` (`safe-confirm` only on known quit buttons).
 5. `swap` — confirm Desktop is closed, then apply the target profile credentials (`appauth.applyFromProfile`).
 6. `open` — relaunch Claude Desktop and wait for the main process to appear.
 7. `verify` — re-read the active Desktop org/profile (`appauth.detectActiveOrg`). If it matches an unexpected org or stale previous org, automatically roll back (`quit -> apply previous while closed -> open -> verify`) and close the journal as `rolled-back` (or `stopped` if rollback fails). If a sign-in challenge or secure field appears (`K4`), pause with `needs-person`.
@@ -35,8 +44,43 @@ Each switch creates a mode `0600` journal under `<configDir>/agent/desktop/<id>.
 
 ### Inspecting & Aborting an Open Flow
 
-- `keyflip agent status [--json]` — print whether a flow journal is open (`open: false` when idle, or `step`, `target`, `ageSeconds` when open).
+- `keyflip agent status [--json]` — print whether a flow journal is open (`open: false` when idle, or `step`, `stepStatus`, `target`, `ageSeconds` when open), the **wait reason** (`waiting: ...`, e.g. busy sessions at the turn edge), the **last error** (the failed step of the open flow, or how the last closed flow ended when it did not complete) and the pending request(s). Every step of a flow also writes one line to the keyflip log (`keyflip log --grep "desktop agent"`).
 - `keyflip agent abort` — if an open flow has reached or passed `swap`, restore the previous Desktop login using the orchestrator's rollback path (`desktopflow.rollbackToPrevious`) while Desktop is closed, reopen Desktop, and close the journal as `aborted`. When no flow is open, prints a notice and exits `0`.
+
+## Quitting the app (macOS)
+
+`tell application "Claude" to quit` is only a request. With Code sessions running, Claude asks for confirmation (a sheet on its window, or a small dialog) and nothing closes until someone answers. `platform.quitClaude` therefore:
+
+1. sends the quit without waiting for Claude's reply (`ignoring application responses`: while the confirmation is up the quit event is not answered, and waiting for it would block keyflip for the whole Apple-event timeout), and returns `closed` if the app goes away by itself (no permission is needed in that case);
+2. after a short grace period, reads the on-screen dialogs through System Events (the Accessibility API, read-only);
+3. presses a button **only** when the dialog belongs to Claude's own process (process name `Claude` **and** bundle id `com.anthropic.claudefordesktop`; a process whose bundle id cannot be read is not treated as Claude), is a sheet or a dialog, has no text field, and offers a button whose whole title is in the list below (case-insensitive);
+4. waits up to 20 s in total, then gives up with a clear result and no state change.
+
+Result (an object, never a boolean): `closed`, `needs-accessibility`, `foreign-dialog`, `timeout` (or `unsupported` on Linux). Titles pressed: Quit, Quit Anyway, Quit Claude, Çık, Yine de Çık, Claude'dan Çık, Kapat, Yine de Kapat, Beenden, Trotzdem beenden, Quitter, Quitter quand même, Salir, Salir de todos modos, Esci, Esci comunque, Sair, Sair mesmo assim, Afsluiten, Toch afsluiten, Выйти, Всё равно выйти, 終了, 強制終了, 종료, 退出, 仍然退出, 結束, 仍要結束. `Cancel`, `Wait for Claude`, `Delete…` and anything not on the list are never pressed. The sheet Claude shows while Code sessions run ("Claude is still working … Quit anyway / Wait for Claude / Cancel") is answered with `Quit anyway`: the running Code sessions and their background commands are stopped, which is the point of the switch.
+
+Limits, stated plainly:
+
+- **Accessibility permission.** Reading dialogs needs the app that runs keyflip (your terminal, or node) to be switched on under *System Settings > Privacy & Security > Accessibility*. Without it the result is `needs-accessibility` and the message says exactly that; the app stays open and nothing is written. Controlling Claude by Apple events may also ask for *Automation*.
+- **Another app's dialog is never touched.** If Claude stays open and a dialog of a different process is on screen, the result is `foreign-dialog` and the message names that app.
+- **Button titles are localized by macOS and by Claude.** A language not in the list is not pressed (result `timeout`, naming the buttons it saw); answer the dialog by hand and re-run.
+- **A failed quit ends that attempt.** In the desktop agent a quit that fails closes the flow as `quit-failed` (nothing was swapped). A manual switch (`--only app`, `surface=app`) reports the failure and drops its request; an automatic one stays pending and is tried again no sooner than 30 minutes later, as a fresh flow that sends the notice and waits at the turn edge again, so sessions that became busy in the meantime are respected. In a switch of both surfaces (`keyflip <account> --restart`, the menu) a failed quit stops before the CLI credential moves.
+- **One flow at a time.** `keyflip <account> --only app` refuses while another desktop switch (to a different account) is open; let it finish or run `keyflip agent abort`.
+- **Two Claude processes.** When a clone runs next to the main app (see handover), the quit addresses the main bundle by its path and only its own pids' dialogs count.
+- The dialog layout is Electron's; if a Claude update changes how the confirmation is built (for example a web-rendered modal inside the window), System Events cannot see it and the result is `timeout`. This has been checked against fixtures of the System Events output, not against every Claude release. Windows keeps `taskkill`; Linux has no managed app.
+
+## Handover: a second window instead of a restart (`keyflip handover`)
+
+```sh
+keyflip handover <account> [--close-old] [--wait <seconds>]
+```
+
+Opens the account's keyflip clone of Claude (`~/.keyflip-instances/claude/<account>`, created on first use) with `open -n -a <clone> --env CLAUDE_CONFIG_DIR=… --args --user-data-dir=…`, **without closing the main app**. A clone that is already signed in needs no login step and no deep link; an unsigned one first gets the account's saved desktop login written into its own data directory while it is closed (never the main app's).
+
+What moves: new chats, Cowork tasks and Code sessions started in the new window use the target account. What does not: Code sessions already running in the main app and scheduled tasks live in the main app's data directory, so they keep running there, on the old account, and the scheduled tasks only fire while the main app is open. Old conversations are not copied. The command prints both lists.
+
+Closing the old app is opt-in. With `--close-old`, keyflip waits (up to `--wait`, default `desktop.turnWaitSeconds`) until the main app is idle by the same detector the restart flow uses, then quits it by bundle path and pids; a busy app is left open and the command says so. Closing it stops the scheduled tasks.
+
+Limits: macOS only; needs `/Applications/Claude.app`; two windows means a `claude://` link opens in whichever one macOS picks (the command warns when another keyflip window is open); a clone's login is a copy, so a claude.ai cookie older than about 28 days needs one fresh sign-in (`keyflip add <account> --app`).
 
 ## Pre-Restart Warning Hook (`desktopnotice`)
 

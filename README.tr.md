@@ -172,6 +172,7 @@ keyflip quota [--json]        # Claude, Antigravity havuzları, API kredileri (t
 keyflip quota record <araç> <hesap> <havuz> --used N [--left N] [--resets ISO] --source ui|manual   # arayüzden veya elle okunan kota değerini kaydet
 keyflip exceptions [--open] [--json]   # ajanlar için istisna günlüğü (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
 keyflip agent [status|rehearse|abort|ab]   # günlüklenmiş Masaüstü ajan geçiş akışını incele/prova et/iptal et ve gölge karar A/B tekrarı çalıştır
+keyflip handover <hesap> [--close-old]   # ilkini kapatmadan o hesapta İKİNCİ bir Claude penceresi aç (open -n klon, macOS); bkz. docs/DESKTOP-SWITCH.md
 keyflip api status            # Max/Team planının bağlı Console org'una verdiği aylık Claude API kredisi
                               #   (Admin anahtarı kullanımı okur; gösterilen bakiye bir tahmindir)
 keyflip status                # her yüzey hangi hesapta (CLI + masaüstü uygulaması)

@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { atomicWrite } from '../fsutil.js';
 import { redact } from '../redact.js';
+import * as _log from '../log.js';
 
 const ID_RE = /^[A-Za-z0-9._-]+$/;
 let idSeq = 0;
@@ -136,6 +137,14 @@ function open(ctx, opts) {
     result: null,
     reason: null,
   };
+  // A flow autoswitch started says why, and the turn-edge bound it was given, so the notice a session
+  // reads (desktopnotice.js) can name both. Manual flows keep the record exactly as before.
+  if (typeof opts.trigger === 'string' && opts.trigger) {
+    rec.trigger = sanitizeText(opts.trigger, ctx && ctx.home).slice(0, 60);
+    if (typeof opts.turnWaitSeconds === 'number' && isFinite(opts.turnWaitSeconds)) {
+      rec.turnWaitSeconds = opts.turnWaitSeconds;
+    }
+  }
   return writeRecord(ctx, rec);
 }
 
@@ -173,7 +182,29 @@ function advance(ctx, id, step, update) {
     rec.decisions = Object.assign({}, rec.decisions || {}, update.decisions);
   }
   rec.updatedAt = now;
-  return writeRecord(ctx, rec);
+  const saved = writeRecord(ctx, rec);
+  stepLog(ctx, saved, step, entry.status, update.reason !== undefined ? saved.reason : null);
+  return saved;
+}
+
+// Supervision: every step of a flow leaves one line in the keyflip log (what ran, with which outcome and,
+// when it is waiting or failed, why). Profile names only; the text is sanitized like the journal itself.
+function stepLog(ctx, rec, step, status, why) {
+  _log.log(
+    sanitizeText(
+      'desktop agent: ' +
+        step +
+        ' ' +
+        status +
+        ' (flow ' +
+        rec.id +
+        ', target ' +
+        (rec.target || '?') +
+        ')' +
+        (why ? ' — ' + why : ''),
+      ctx && ctx.home,
+    ),
+  );
 }
 
 function close(ctx, id, result, opts) {
@@ -192,7 +223,9 @@ function close(ctx, id, result, opts) {
   }
   rec.steps = rec.steps || {};
   rec.steps.close = { status: 'done', at: now, detail: sanitizeText(result, home) };
-  return writeRecord(ctx, rec);
+  const saved = writeRecord(ctx, rec);
+  stepLog(ctx, saved, 'close', result, saved.reason);
+  return saved;
 }
 
 export { journalDir, open, read, advance, close, listOpen, listAll, sanitizeText, sanitizeSession };
