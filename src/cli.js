@@ -8668,25 +8668,41 @@ async function cmdAgent(ctx, rest) {
   const sub = rest[0];
   if (sub === 'status') {
     const st = _kfrehearse.status(ctx);
+    const pend = _desktoprestart.readPending(ctx);
+    const pending = pend
+      ? pend.actions.map(function (a) {
+          return { kind: a.kind, target: a.target, source: a.source || null, reason: a.reason || null };
+        })
+      : [];
     if (JSON_MODE) {
-      jsonOut(st);
+      jsonOut(Object.assign({}, st, { pending: pending }));
       return;
     }
-    if (!st.open) {
-      print('Desktop agent: idle (no open flow).');
-      return;
-    }
-    print(
-      'Desktop agent: open flow ' +
-        st.id +
-        ' · step ' +
-        st.step +
-        ' · target ' +
-        (st.target || '?') +
-        ' · age ' +
-        st.ageSeconds +
-        's',
-    );
+    if (!st.open) print('Desktop agent: idle (no open flow).');
+    else
+      print(
+        'Desktop agent: open flow ' +
+          st.id +
+          ' · step ' +
+          st.step +
+          (st.stepStatus ? ' (' + st.stepStatus + ')' : '') +
+          ' · target ' +
+          (st.target || '?') +
+          ' · age ' +
+          st.ageSeconds +
+          's',
+      );
+    if (st.waitReason) print('  waiting: ' + st.waitReason);
+    if (st.lastError)
+      print(
+        '  last error: ' +
+          (st.lastError.step ? st.lastError.step + ' — ' : '') +
+          (st.lastError.reason || st.lastError.result) +
+          (st.lastError.target ? ' (target ' + st.lastError.target + ')' : ''),
+      );
+    pending.forEach(function (a) {
+      print('  pending: ' + a.kind + ' ' + a.target + (a.source ? ' (' + a.source + ')' : ''));
+    });
     return;
   }
   if (sub === 'rehearse') {

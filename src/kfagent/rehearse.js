@@ -265,6 +265,22 @@ function status(ctx, opts) {
       : function () {
           return Date.now();
         };
+  // The newest closed flow that did NOT end well: what the last attempt died of, even when no flow is open.
+  const failed = _journal
+    .listAll(ctx)
+    .filter(function (r) {
+      return r.status === 'closed' && r.result && r.result !== 'completed' && r.result !== 'unverified';
+    })
+    .pop();
+  const lastClosedError = failed
+    ? {
+        step: failed.step,
+        result: failed.result,
+        reason: failed.reason || null,
+        at: failed.closedAt,
+        target: failed.target,
+      }
+    : null;
   const openList = _journal.listOpen(ctx);
   if (!openList.length) {
     return {
@@ -272,6 +288,9 @@ function status(ctx, opts) {
       status: 'idle',
       id: null,
       step: null,
+      stepStatus: null,
+      waitReason: null,
+      lastError: lastClosedError,
       target: null,
       previous: null,
       ageMs: null,
@@ -281,11 +300,22 @@ function status(ctx, opts) {
   }
   const rec = openList[0];
   const ageMs = typeof rec.createdAt === 'number' ? Math.max(0, now() - rec.createdAt) : 0;
+  // The journal keeps the last reason it was given; only the status of the CURRENT step says whether
+  // that reason is a wait or an error right now.
+  const entry = rec.steps && rec.steps[rec.step] ? rec.steps[rec.step] : null;
+  const stepStatus = entry ? entry.status : null;
+  const lastError =
+    stepStatus === 'failed'
+      ? { step: rec.step, result: 'failed', reason: rec.reason || null, at: entry.at, target: rec.target || null }
+      : lastClosedError;
   return {
     open: true,
     status: rec.status,
     id: rec.id,
     step: rec.step,
+    stepStatus: stepStatus,
+    waitReason: stepStatus === 'waiting' ? rec.reason || null : null,
+    lastError: lastError,
     target: rec.target || null,
     previous: rec.previous || null,
     createdAt: rec.createdAt,

@@ -1,0 +1,252 @@
+// A desktop switch of the APP alone (`keyflip <acct> --only app`, keyflip_switch surface=app, the
+// autoswitch app threshold) always runs through the journaled desktop agent, never through a bare quit.
+// Everything is injected: the app's running state, quit/open, notify and the per-action apply. No test
+// quits, opens or inspects the real app, and none touches a real credential.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
+import { makeCtx, writeClaude } from './helpers.js';
+import * as dr from '../src/desktoprestart.js';
+import * as core from '../src/core.js';
+import * as _mcp from '../src/mcp.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
+
+function fakeApp(opts) {
+  opts = opts || {};
+  const log = [];
+  let running = opts.running !== false;
+  const deps = {
+    isRunning: () => running,
+    quit: async () => {
+      log.push('quit');
+      if (opts.quitResult) return opts.quitResult; // the app stays open
+      running = false;
+      return { result: 'closed', message: 'Claude closed.' };
+    },
+    open: () => {
+      log.push('open');
+      running = true;
+    },
+    notify: async () => {},
+    detector: {
+      name: 'fake',
+      check: () => (opts.busy ? { busy: true, reason: opts.busy } : { busy: false, reason: 'idle' }),
+    },
+    kinds: {
+      account: (ctx, target) => {
+        log.push('apply:' + target + ':' + (running ? 'RUNNING' : 'closed'));
+        return { ok: true };
+      },
+    },
+    waitMs: 20,
+    pollMs: 2,
+    tickMs: 1,
+    sleep: async () => {},
+  };
+  return { log: log, deps: deps };
+}
+
+function twoAccounts() {
+  const ctx = makeCtx({ platform: 'darwin' });
+  ctx.appDataDir = path.join(ctx.home, 'AppData');
+  const login = (email, uid, tok) => {
+    writeClaude(ctx, { oauthAccount: { emailAddress: email }, userID: uid });
+    ctx.store.setLive(JSON.stringify({ claudeAiOauth: { accessToken: tok } }));
+  };
+  login('a@x.com', 'u1', 'TA');
+  core.addCurrent(ctx);
+  login('b@x.com', 'u2', 'TB');
+  core.addCurrent(ctx);
+  // b is the active CLI account. Both have a saved desktop login.
+  ['a', 'b'].forEach((n) => {
+    fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
+    fs.writeFileSync(path.join(ctx.configDir, 'app', n + '.json'), '{}');
+  });
+  return ctx;
+}
+
+test('a manual app switch runs through the agent even with desktop.agent off, and never moves the CLI', async function () {
+  const config = await import('../src/config.js');
+  const ctx = twoAccounts();
+  assert.strictEqual(config.get(ctx, 'desktop.agent'), false);
+  const cliBefore = core.currentEmail(ctx);
+  const a = fakeApp();
+  const r = await dr.switchViaAgent(ctx, 'a', a.deps);
+  assert.strictEqual(r.state, 'restarted');
+  assert.deepStrictEqual(a.log, ['quit', 'apply:a:closed', 'open'], 'quit -> swap while closed -> open');
+  assert.strictEqual(core.currentEmail(ctx), cliBefore, 'the CLI credential is untouched');
+  assert.strictEqual(dr.readPending(ctx), null, 'a finished switch leaves no pending record');
+  const jDir = path.join(ctx.configDir, 'agent', 'desktop');
+  const files = fs.readdirSync(jDir).filter((f) => f.endsWith('.json'));
+  assert.strictEqual(files.length, 1, 'the journal proves the agent ran');
+  const j = JSON.parse(fs.readFileSync(path.join(jDir, files[0]), 'utf8'));
+  assert.strictEqual(j.result, 'completed');
+});
+
+test('the manual request is for the APP: revalidate does not retarget it to the CLI account', function () {
+  const ctx = twoAccounts();
+  dr.request(ctx, { kind: 'account', target: 'a', reason: 'manual', source: dr.DESKTOP_MANUAL_SOURCE }, { nowMs: 1 });
+  const rec = dr.readPending(ctx);
+  assert.strictEqual(rec.actions[0].source, 'desktop-manual');
+  const kept = dr.revalidate(ctx, rec, { currentCli: () => 'b', hasDesktopLogin: () => true }, 2);
+  assert.strictEqual(kept.actions[0].target, 'a');
+  // a plain follow-the-CLI request is still retargeted (unchanged behaviour)
+  dr.request(ctx, { kind: 'account', target: 'a', reason: 'autoswitch' }, { nowMs: 1 });
+  const follow = dr.revalidate(ctx, dr.readPending(ctx), { currentCli: () => 'b', hasDesktopLogin: () => true }, 2);
+  assert.strictEqual(follow.actions[0].target, 'b');
+});
+
+test('an explicit manual switch is not blocked by the minimum switch interval of a recent one', async function () {
+  const ctx = twoAccounts();
+  const a1 = fakeApp();
+  assert.strictEqual((await dr.switchViaAgent(ctx, 'a', a1.deps)).state, 'restarted');
+  const a2 = fakeApp();
+  const again = await dr.switchViaAgent(ctx, 'b', a2.deps);
+  assert.strictEqual(again.state, 'restarted', 'urgent manual switch right after another: ' + again.reason);
+  assert.ok(a2.log.includes('apply:b:closed'));
+});
+
+test('a busy session is waited for, bounded: the request stays pending and nothing is quit', async function () {
+  const ctx = twoAccounts();
+  const a = fakeApp({ busy: 'a session is working' });
+  let clock = 1000;
+  const r = await dr.switchViaAgent(
+    ctx,
+    'a',
+    Object.assign({}, a.deps, {
+      turnWaitSeconds: 30,
+      slackSeconds: 0,
+      tickMs: 10000,
+      nowFn: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+    }),
+  );
+  assert.strictEqual(r.state, 'deferred');
+  assert.ok(r.waitedMs >= 30000, 'waited up to the bound: ' + r.waitedMs);
+  assert.deepStrictEqual(a.log, [], 'nothing was quit or applied while waiting');
+  assert.strictEqual(dr.readPending(ctx).actions[0].target, 'a', 'the request stays recorded');
+});
+
+test('Claude stays open (accessibility missing): the reason is the exact message, desktop login untouched', async function () {
+  const ctx = twoAccounts();
+  const msg =
+    'macOS has not given the app the Accessibility permission: System Settings > Privacy & Security > Accessibility';
+  const a = fakeApp({ quitResult: { result: 'needs-accessibility', message: msg } });
+  const r = await dr.switchViaAgent(ctx, 'a', Object.assign({}, a.deps, { turnWaitSeconds: 0, slackSeconds: 0 }));
+  assert.strictEqual(r.state, 'quit-failed');
+  assert.match(r.reason, /System Settings > Privacy & Security > Accessibility/);
+  assert.ok(!a.log.some((l) => l.startsWith('apply')), 'the desktop login was not touched');
+  assert.ok(!a.log.includes('open'));
+});
+
+// ---- MCP keyflip_switch, per surface ------------------------------------------------------------
+const sw = () => _mcp.TOOLS.find((x) => x.name === 'keyflip_switch');
+
+test('MCP surface=app with the CLI already on the account is NOT alreadyActive: a manual switch is recorded', async function () {
+  const ctx = twoAccounts(); // the CLI is on b
+  const r = await sw().run(ctx, { name: 'b', surface: 'app', confirm: true }, { desktopAccount: () => 'a' });
+  assert.strictEqual(r.alreadyActive, undefined);
+  assert.strictEqual(r.cliSwitched, false);
+  assert.match(r.desktopRestart, /pending/);
+  const pend = dr.readPending(ctx);
+  assert.deepStrictEqual(
+    pend.actions.map((x) => [x.target, x.source]),
+    [['b', 'desktop-manual']],
+  );
+  assert.strictEqual(core.currentEmail(ctx), 'b@x.com');
+});
+
+test('MCP: alreadyActive is decided per surface', async function () {
+  const ctx = twoAccounts(); // CLI on b
+  const onB = { desktopAccount: () => 'b' };
+  const onA = { desktopAccount: () => 'a' };
+  assert.ok((await sw().run(ctx, { name: 'b', surface: 'app', confirm: true }, onB)).alreadyActive, 'app is on b');
+  assert.ok((await sw().run(ctx, { name: 'b', surface: 'cli', confirm: true }, onA)).alreadyActive, 'cli is on b');
+  assert.ok((await sw().run(ctx, { name: 'b', confirm: true }, onB)).alreadyActive, 'both on b');
+  const split = await sw().run(ctx, { name: 'b', confirm: true }, onA); // default surface: all
+  assert.strictEqual(split.alreadyActive, undefined, 'the app is on a, so b is not active everywhere');
+  assert.strictEqual(split.cliSwitched, false);
+  assert.strictEqual(dr.readPending(ctx).actions[0].target, 'b');
+  assert.strictEqual(dr.readPending(ctx).actions[0].source, undefined, 'all: follows the CLI as before');
+});
+
+test('MCP surface=app needs a saved desktop login and a known surface name', async function () {
+  const ctx = twoAccounts();
+  fs.rmSync(path.join(ctx.configDir, 'app', 'a.json'));
+  await assert.rejects(sw().run(ctx, { name: 'a', surface: 'app', confirm: true }, {}), /no saved desktop-app login/);
+  await assert.rejects(sw().run(ctx, { name: 'a', surface: 'browser', confirm: true }, {}), /surface must be/);
+  assert.strictEqual(dr.readPending(ctx), null);
+});
+
+// ---- the CLI: `--only app` calls the agent, not a bare quit -------------------------------------
+function cliHome() {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-onlyapp-'));
+  const cfg = path.join(home, '.config', 'keyflip');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.mkdirSync(path.join(cfg, 'creds'), { recursive: true });
+  fs.mkdirSync(path.join(cfg, 'app'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"TB"}}');
+  fs.writeFileSync(
+    path.join(home, '.claude.json'),
+    JSON.stringify({ oauthAccount: { emailAddress: 'b@x.com' }, userID: 'u2' }),
+  );
+  ['a', 'b'].forEach((n) => {
+    fs.writeFileSync(
+      path.join(cfg, n + '.json'),
+      JSON.stringify({ name: n, email: n + '@x.com', userID: 'u-' + n, oauthAccount: { emailAddress: n + '@x.com' } }),
+    );
+    fs.writeFileSync(path.join(cfg, 'creds', n + '.cred'), '{"claudeAiOauth":{"accessToken":"T' + n + '"}}');
+  });
+  fs.writeFileSync(path.join(cfg, 'app', 'a.json'), '{}');
+  return { home: home, cfg: cfg };
+}
+
+test(
+  '`keyflip a --only app --restart` runs the desktop agent (journal + step log), not a bare quit',
+  { skip: process.platform !== 'darwin' },
+  function () {
+    const h = cliHome();
+    try {
+      const r = spawnSync(process.execPath, [BIN, 'a', '--only', 'app', '--restart'], {
+        encoding: 'utf8',
+        timeout: 60000,
+        env: Object.assign({}, process.env, {
+          HOME: h.home,
+          USERPROFILE: h.home,
+          XDG_CONFIG_HOME: path.join(h.home, '.config'),
+          KEYFLIP_CONFIG_DIR: h.cfg,
+          KEYFLIP_TEST_CLAUDE: 'running', // the app is "open"; quit/open are no-ops that only flip a flag
+          KEYFLIP_TEST_OFFLINE: '1',
+        }),
+      });
+      const out = r.stdout + r.stderr;
+      assert.ok(!/Quitting Claude\.\.\./.test(out), 'the bare-quit path was not taken: ' + out);
+      const jDir = path.join(h.cfg, 'agent', 'desktop');
+      const files = fs.existsSync(jDir) ? fs.readdirSync(jDir).filter((f) => f.endsWith('.json')) : [];
+      assert.strictEqual(files.length, 1, 'the agent opened a journal: ' + out);
+      const j = JSON.parse(fs.readFileSync(path.join(jDir, files[0]), 'utf8'));
+      assert.strictEqual(j.target, 'a');
+      assert.strictEqual(j.steps.quit.status, 'done', 'the agent quit step ran');
+      // The fixture has no desktop config.json, so the swap itself fails: nothing claims success.
+      assert.notStrictEqual(r.status, 0);
+      assert.ok(!/Switched to/.test(out), out);
+      const logDir = path.join(h.cfg, 'logs');
+      const logText = fs
+        .readdirSync(logDir)
+        .map((f) => fs.readFileSync(path.join(logDir, f), 'utf8'))
+        .join('\n');
+      assert.match(logText, /desktop agent: .*prepare/);
+      assert.match(logText, /desktop agent: .*quit/);
+    } finally {
+      fs.rmSync(h.home, { recursive: true, force: true });
+    }
+  },
+);
