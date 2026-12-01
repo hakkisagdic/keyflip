@@ -174,6 +174,7 @@ keyflip quota [--json]        # unified quota table across Claude, Antigravity p
 keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   # record a UI or manual quota reading
 keyflip exceptions [--open] [--json]   # exception log for agents (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
 keyflip agent [status|rehearse|abort|ab]   # inspect/rehearse/abort the journaled Desktop agent switch flow and run shadow decision A/B replay
+keyflip handover <acct> [--close-old]   # open a SECOND Claude window on that account (open -n clone) without closing the first (macOS); see docs/DESKTOP-SWITCH.md
 keyflip api status            # the monthly Claude API credit a Max/Team plan grants its linked Console org
                               #   (Admin key reads usage; the balance shown is an estimate)
 keyflip status                # which account each surface is on (CLI + desktop app)

@@ -100,6 +100,7 @@ import * as _fosurface from './fosurface.js';
 import * as _limitsignal from './limitsignal.js';
 import * as _desktoprestart from './desktoprestart.js';
 import * as _desktopnotice from './desktopnotice.js';
+import * as _handover from './handover.js';
 import * as _kfjournal from './kfagent/journal.js';
 import * as _kfrehearse from './kfagent/rehearse.js';
 import * as _kfreplay from './kfagent/replay.js';
@@ -343,6 +344,12 @@ function usage() {
     '  keyflip transfer serve [--receive] | pull [<host>] --code X | push <host> --code X   LIVE device-to-device over the LAN',
   );
   print('                                 add --qr to `serve` to show a scannable QR of the pairing code');
+  print(
+    '  keyflip handover <account> [--close-old] [--wait <s>]  open a SECOND Claude window on that account without closing the first (macOS)',
+  );
+  print(
+    '                                 reports what moves and what stays; --close-old closes the old app only once it is idle',
+  );
   print(
     "  keyflip consolidate [--dry-run] [--watch] [--no-instances]  sync every account's chat index so each shows ALL conversations",
   );
@@ -18934,6 +18941,8 @@ async function dispatch(ctx, cmd, rest) {
           },
           'restore',
         );
+      case 'handover':
+        return cmdHandover(ctx, rest);
       case 'consolidate':
         return cmdConsolidate(ctx, rest);
       case 'refresh':
@@ -19178,6 +19187,39 @@ async function dispatch(ctx, cmd, rest) {
 }
 
 // ---- Generic multi-instance management (tool-agnostic) ----
+
+// `keyflip handover <account> [--close-old] [--wait <seconds>]` — a second Claude window on that account.
+async function cmdHandover(ctx, rest) {
+  const arg = rest.find(function (a, i) {
+    return a[0] !== '-' && rest[i - 1] !== '--wait';
+  });
+  if (!arg) return fail('usage: keyflip handover <account> [--close-old] [--wait <seconds>]');
+  const name = core.resolveProfile(ctx, arg);
+  if (!name) return fail("no such profile: '" + arg + "' (see: keyflip list)");
+  const wi = rest.indexOf('--wait');
+  const wait = wi !== -1 ? parseInt(rest[wi + 1], 10) : undefined;
+  if (wi !== -1 && !(wait >= 0)) return fail('--wait takes a number of seconds');
+  const res = await _handover.handover(ctx, name, { closeOld: rest.indexOf('--close-old') !== -1, waitSeconds: wait });
+  if (JSON_MODE) {
+    jsonOut({ handover: res });
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+  if (!res.ok) return fail(res.message);
+  print(style.ok('✅') + ' ' + res.message);
+  print('  What moves:');
+  res.moves.forEach(function (m) {
+    print('    + ' + m);
+  });
+  print('  What does not:');
+  res.staysBehind.forEach(function (m) {
+    print('    - ' + m);
+  });
+  res.warnings.forEach(function (w) {
+    print('  ' + style.warn('⚠') + ' ' + w);
+  });
+  if (res.closeOld) print('  ' + (res.closeOld.closed ? style.ok('✓') : style.warn('⚠')) + ' ' + res.closeOld.reason);
+}
 
 async function cmdInstance(ctx, rest) {
   const sub = rest[0];

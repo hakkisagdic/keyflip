@@ -117,10 +117,10 @@ const AUTOMATION_MESSAGE =
   'Privacy & Security > Automation (and Accessibility), allow the app that runs keyflip to control Claude and ' +
   'System Events, then run the command again. Nothing was changed.';
 
-// One row per dialog or sheet of every visible app: process, bundle id, window index, kind, how many
+// One row per dialog or sheet of every visible app: process, bundle id, pid, window index, kind, how many
 // text fields it holds (a secure field is one of them) and its button titles. Read-only.
 const INSPECT_SCRIPT = [
-  'on rowFor(pn, bid, i, kind, el)',
+  'on rowFor(pn, bid, pid, i, kind, el)',
   '  set tf to 0',
   '  set bn to {}',
   '  tell application "System Events"',
@@ -137,13 +137,17 @@ const INSPECT_SCRIPT = [
   '    set joined to (bn as text)',
   '  end try',
   '  set AppleScript\'s text item delimiters to ""',
-  '  return pn & tab & bid & tab & (i as text) & tab & kind & tab & (tf as text) & tab & joined & linefeed',
+  '  return pn & tab & bid & tab & (pid as text) & tab & (i as text) & tab & kind & tab & (tf as text) & tab & joined & linefeed',
   'end rowFor',
   'set out to ""',
   'tell application "System Events"',
   '  set procs to application processes whose background only is false',
   '  repeat with p in procs',
   '    set pn to name of p',
+  '    set pid to 0',
+  '    try',
+  '      set pid to unix id of p',
+  '    end try',
   '    set bid to ""',
   '    try',
   '      set bid to bundle identifier of p',
@@ -155,9 +159,9 @@ const INSPECT_SCRIPT = [
   '        try',
   '          set sr to subrole of w',
   '        end try',
-  '        if sr is "AXDialog" or sr is "AXSystemDialog" then set out to out & my rowFor(pn, bid, i, "dialog", w)',
+  '        if sr is "AXDialog" or sr is "AXSystemDialog" then set out to out & my rowFor(pn, bid, pid, i, "dialog", w)',
   '        try',
-  '          if (count of sheets of w) > 0 then set out to out & my rowFor(pn, bid, i, "sheet", sheet 1 of w)',
+  '          if (count of sheets of w) > 0 then set out to out & my rowFor(pn, bid, pid, i, "sheet", sheet 1 of w)',
   '        end try',
   '      end repeat',
   '    end try',
@@ -166,15 +170,16 @@ const INSPECT_SCRIPT = [
   'return out',
 ];
 
-// Presses one named button of one window of Claude's process (window index, kind and title come from
-// the row that was just read and matched; they travel as argv, never inside the script text).
+// Presses one named button of one window of one Claude process (window index, kind, title and pid come
+// from the row that was just read and matched; they travel as argv, never inside the script text).
 const PRESS_SCRIPT = [
   'on run argv',
   '  set wi to (item 1 of argv) as integer',
   '  set kind to item 2 of argv',
   '  set btn to item 3 of argv',
+  '  set thePid to (item 4 of argv) as integer',
   '  tell application "System Events"',
-  '    tell (first application process whose name is "' + CLAUDE_PROCESS_NAME + '")',
+  '    tell (first application process whose unix id is thePid)',
   '      if kind is "sheet" then',
   '        click button btn of sheet 1 of window wi',
   '      else',
@@ -212,16 +217,17 @@ function parseDialogRows(stdout) {
     .forEach(function (line) {
       if (!line.trim()) return;
       const f = line.split('\t');
-      if (f.length < 6) return;
+      if (f.length < 7) return;
       const proc = f[0];
       const bundle = f[1];
       rows.push({
         process: proc,
         bundle: bundle,
-        window: parseInt(f[2], 10) || 0,
-        kind: f[3] === 'sheet' ? 'sheet' : 'dialog',
-        textFields: parseInt(f[4], 10) || 0,
-        buttons: f[5] ? f[5].split('||') : [],
+        pid: parseInt(f[2], 10) || 0,
+        window: parseInt(f[3], 10) || 0,
+        kind: f[4] === 'sheet' ? 'sheet' : 'dialog',
+        textFields: parseInt(f[5], 10) || 0,
+        buttons: f[6] ? f[6].split('||') : [],
         own: proc === CLAUDE_PROCESS_NAME && (!bundle || bundle === CLAUDE_BUNDLE_ID),
       });
     });
@@ -248,6 +254,7 @@ function sleepMs(ms) {
 //   run(cmd, args) -> { code, stdout, stderr }   the osascript runner
 //   isRunning()                                   is the Claude DESKTOP app still up
 //   sleep(ms), waitMs (total wait, default 20000), pollMs (500), graceMs (before the first look, 1500)
+//   appPath (quit this bundle by path), pids (only these processes' dialogs are Claude's own)
 async function quitClaude(p, opts) {
   opts = opts || {};
   const injected = typeof opts.run === 'function';
@@ -273,9 +280,18 @@ async function quitClaude(p, opts) {
   const waitMs = opts.waitMs !== undefined ? opts.waitMs : 20000;
   const pollMs = Math.max(1, opts.pollMs !== undefined ? opts.pollMs : 500);
   const graceMs = opts.graceMs !== undefined ? opts.graceMs : 1500;
+  // Only these processes count as "Claude's own" when several Claude processes run (handover).
+  const pids = Array.isArray(opts.pids) && opts.pids.length ? opts.pids.map(Number) : null;
 
   if (!up()) return { result: 'closed', message: 'Claude was not running.' };
-  const asked = runner('osascript', ['-e', 'tell application "Claude" to quit']);
+  // By default the app is addressed by name. When another Claude (a keyflip clone) runs next to it, the
+  // caller names the bundle by path instead, so the quit cannot land on the wrong instance.
+  const asked = opts.appPath
+    ? runner(
+        'osascript',
+        osaArgs(['on run argv', 'tell application (item 1 of argv) to quit', 'end run'], [String(opts.appPath)]),
+      )
+    : runner('osascript', ['-e', 'tell application "Claude" to quit']);
   if (asked && asked.code !== 0 && permissionProblem(asked) === 'automation') {
     return { result: 'needs-accessibility', permission: 'automation', message: AUTOMATION_MESSAGE };
   }
@@ -299,10 +315,10 @@ async function quitClaude(p, opts) {
       }
       const rows = parseDialogRows(r && r.stdout);
       const own = rows.filter(function (x) {
-        return x.own;
+        return x.own && (!pids || pids.indexOf(x.pid) !== -1);
       });
       foreign = rows.filter(function (x) {
-        return !x.own;
+        return !(x.own && (!pids || pids.indexOf(x.pid) !== -1));
       });
       unmatched = [];
       let target = null;
@@ -312,7 +328,7 @@ async function quitClaude(p, opts) {
         else unmatched.push(own[i]);
       }
       if (target && presses < 3) {
-        const pressArgs = [String(target.row.window), target.row.kind, target.title];
+        const pressArgs = [String(target.row.window), target.row.kind, target.title, String(target.row.pid)];
         const pr = runner('osascript', osaArgs(PRESS_SCRIPT, pressArgs));
         const pp = pr && pr.code !== 0 ? permissionProblem(pr) : null;
         if (pp) {

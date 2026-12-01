@@ -815,7 +815,7 @@ async function processPending(ctx, deps) {
   }
   const what2 = describe(rec);
   await notify('desktop-restart', 'Restarting Claude Desktop to ' + what2 + '.');
-  await quit();
+  const quitRes = await quit();
   const waitMs = deps.waitMs !== undefined ? deps.waitMs : 20000;
   const pollMs = deps.pollMs !== undefined ? deps.pollMs : 500;
   let waited = 0;
@@ -834,7 +834,9 @@ async function processPending(ctx, deps) {
     }
     await notify(
       'desktop-restart',
-      'Claude Desktop did not quit — ' +
+      'Claude Desktop did not quit' +
+        (quitRes && typeof quitRes === 'object' && quitRes.message ? ' (' + quitRes.message + ')' : '') +
+        ' — ' +
         what2 +
         ' is still pending (next try in 30 min). Quit it with Cmd+Q to apply now.',
     );
@@ -859,18 +861,20 @@ async function processPending(ctx, deps) {
 // deps.desktopAccount(ctx) is the test seam. current === null means "cannot tell".
 function appSurface(ctx, target, deps) {
   deps = deps || {};
-  let hasLogin = false;
-  try {
-    hasLogin = !!(ctx && ctx.appDataDir && _appauth.hasProfile(ctx, target));
-  } catch {
-    hasLogin = false;
-  }
-  let current = null;
-  try {
-    current = typeof deps.desktopAccount === 'function' ? deps.desktopAccount(ctx) || null : desktopAccountNow(ctx);
-  } catch {
-    current = null;
-  }
+  const hasLogin = (function () {
+    try {
+      return !!(ctx && ctx.appDataDir && _appauth.hasProfile(ctx, target));
+    } catch {
+      return false;
+    }
+  })();
+  const current = (function () {
+    try {
+      return typeof deps.desktopAccount === 'function' ? deps.desktopAccount(ctx) || null : desktopAccountNow(ctx);
+    } catch {
+      return null;
+    }
+  })();
   return { hasLogin: hasLogin, current: current, on: current === target };
 }
 

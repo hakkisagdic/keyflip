@@ -1,0 +1,220 @@
+// `keyflip handover <account>` — put an account on a SECOND Claude Desktop window without closing the first.
+//
+// The main app keeps running (its Code sessions and scheduled tasks live in ITS data directory and cannot
+// move). A keyflip clone of the app, signed into the target account and opened with `open -n`, is the new
+// place to start work on that account's quota. Closing the main app is opt-in (`--close-old`), and even
+// then only once it is idle.
+//
+// macOS only (the clones are APFS copies of /Applications/Claude.app). Every outside effect is injectable
+// (deps), so tests run with fakes: no app is opened, quit or cloned.
+import * as _instances from './instances.js';
+import * as _appauth from './appauth.js';
+import * as _appctl from './platform.js';
+import * as _desktoprestart from './desktoprestart.js';
+import * as _config from './config.js';
+import * as _log from './log.js';
+import { run as _run } from './exec.js';
+
+const TOOL = 'claude';
+
+// What a second window can and cannot take over. Printed, and returned as data for --json.
+const MOVES = [
+  'New chats, Cowork tasks and Code sessions you start in the new window run on the target account.',
+  'The new window is signed in on its own (separate cookies), so it keeps the account for good and does not fight the main app.',
+];
+const STAYS = [
+  'Code sessions already running in the main app keep running there, on the old account, until they finish: they live in the main app’s data.',
+  'Scheduled tasks live in the main app’s data too. They keep firing only while the main app is open, and on the old account.',
+  'Old conversations stay in the main window. Nothing is copied between the two.',
+];
+
+function cfg(ctx, key, dflt) {
+  try {
+    return _config.get(ctx, key);
+  } catch {
+    return dflt;
+  }
+}
+
+function sleepMs(ms) {
+  return new Promise(function (r) {
+    setTimeout(r, ms);
+  });
+}
+
+function sessionOf(ctx, userDataDir, deps) {
+  if (typeof deps.signedIn === 'function') return !!deps.signedIn(userDataDir);
+  try {
+    return !!_appauth.liveAppSession(Object.assign({}, ctx, { appDataDir: userDataDir }), {}).signedIn;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Open the target account in a second window.
+ * opts: { closeOld, waitSeconds }   deps: instances, applyLogin(ctx, name, userDataDir), signedIn(userDataDir),
+ *   run, mainPids(), detector, quit, sleep, nowFn
+ * -> { ok, code, message, opened?, created?, moves, staysBehind, warnings, closeOld? }
+ * code: opened | already-open | unsupported | no-login | no-app | apply-failed | open-failed
+ */
+async function handover(ctx, name, opts, deps) {
+  opts = opts || {};
+  deps = deps || {};
+  const inst = deps.instances || _instances;
+  const run = deps.run || _run;
+  const warnings = [];
+  const base = { moves: MOVES.slice(), staysBehind: STAYS.slice(), warnings: warnings };
+  function done(ok, code, message, extra) {
+    _log.log('handover ' + name + ': ' + code + (ok ? '' : ' — ' + message));
+    return Object.assign({ ok: ok, code: code, message: message }, base, extra || {});
+  }
+
+  if (ctx.platform !== 'darwin') {
+    return done(
+      false,
+      'unsupported',
+      'handover needs a macOS clone of the Claude app; on this OS switch with `keyflip ' + name + ' --only app`.',
+    );
+  }
+  const hasLogin = deps.hasLogin ? deps.hasLogin(ctx, name) : _appauth.hasProfile(ctx, name);
+  if (!hasLogin) {
+    return done(
+      false,
+      'no-login',
+      "no saved desktop-app login for '" +
+        name +
+        "' — sign in once in Claude as that account, then run: keyflip add " +
+        name +
+        ' --app',
+    );
+  }
+
+  let instance = inst.getInstance(TOOL, name, ctx.instancesBase);
+  let created = false;
+  if (!instance) {
+    try {
+      instance = inst.createInstance(TOOL, name);
+      created = true;
+    } catch (e) {
+      return done(false, 'no-app', (e && e.message) || 'could not create the instance');
+    }
+  }
+  if (instance.running) {
+    return done(true, 'already-open', 'the ' + name + ' window is already open: switch to it with Cmd+Tab.', {
+      instance: { slug: name, pid: instance.pid || null },
+      created: created,
+    });
+  }
+
+  // A signed-in clone needs no deep link and no login step. An unsigned one gets the account's saved
+  // desktop login written into ITS data (never the main app's), while it is closed.
+  if (!sessionOf(ctx, instance.userDataDir, deps)) {
+    const apply = deps.applyLogin
+      ? deps.applyLogin
+      : function (c, n, dir) {
+          return _appauth.applyFromProfile(c, n, { instanceUserDataDir: dir });
+        };
+    let a;
+    try {
+      a = await apply(ctx, name, instance.userDataDir);
+    } catch (e) {
+      a = { ok: false, reason: (e && e.message) || String(e) };
+    }
+    if (!a || a.ok === false) {
+      return done(
+        false,
+        'apply-failed',
+        'the saved login for ' + name + ' could not be put into its window (' + ((a && a.reason) || 'failed') + ').',
+        { created: created },
+      );
+    }
+  }
+
+  // The deep-link trap: with two instances open, a claude:// link goes to whichever macOS picks.
+  const others = (function () {
+    try {
+      return inst.listInstances(TOOL, ctx.instancesBase).filter(function (i) {
+        return i.running && i.slug !== name;
+      });
+    } catch {
+      return [];
+    }
+  })();
+  if (others.length)
+    warnings.push(
+      'another keyflip window is open (' +
+        others
+          .map(function (i) {
+            return i.slug;
+          })
+          .join(', ') +
+        '): a claude:// link opens in whichever window macOS picks.',
+    );
+
+  const args = [
+    '-n',
+    '-a',
+    instance.appPath,
+    '--env',
+    'CLAUDE_CONFIG_DIR=' + instance.configDir,
+    '--args',
+    '--user-data-dir=' + instance.userDataDir,
+  ];
+  const r = run('open', args);
+  if (!r || r.code !== 0) {
+    return done(false, 'open-failed', 'could not open the new window: ' + ((r && r.stderr) || 'open failed').trim(), {
+      created: created,
+    });
+  }
+  const result = { opened: true, created: created, instance: { slug: name, appPath: instance.appPath } };
+  const msg = 'opened a second Claude window for ' + name + '; the main app was not touched.';
+  _log.log('handover ' + name + ': opened (main app untouched)');
+
+  if (opts.closeOld) result.closeOld = await closeOldWhenIdle(ctx, opts, deps);
+  else warnings.push('the main app is still open on the old account; close it yourself, or re-run with --close-old.');
+  return done(true, 'opened', msg, result);
+}
+
+// Close the MAIN app, only once it is idle (no busy Desktop session, no recent activity), within a bound.
+// -> { closed, reason }
+async function closeOldWhenIdle(ctx, opts, deps) {
+  const sleep = deps.sleep || sleepMs;
+  const nowFn = deps.nowFn || Date.now;
+  const waitSeconds = opts.waitSeconds !== undefined ? opts.waitSeconds : cfg(ctx, 'desktop.turnWaitSeconds', 600);
+  const detector = deps.detector || _desktoprestart.defaultDetector(ctx, {});
+  const mainPids =
+    typeof deps.mainPids === 'function'
+      ? deps.mainPids
+      : function () {
+          const p = _desktoprestart.desktopProcesses(ctx);
+          return p ? p.main : [];
+        };
+  const deadline = nowFn() + Math.max(0, waitSeconds) * 1000;
+  let d = detector.check(ctx);
+  while (d && d.busy && nowFn() < deadline) {
+    await sleep(deps.pollMs !== undefined ? deps.pollMs : 5000);
+    d = detector.check(ctx);
+  }
+  if (d && d.busy) {
+    return { closed: false, reason: 'the main app is still busy (' + d.reason + '); it was left open.' };
+  }
+  const pids = mainPids();
+  if (!pids || !pids.length) return { closed: true, reason: 'the main app was not running.' };
+  const quit = deps.quit || _appctl.quitClaude;
+  // The main app is addressed by its bundle PATH and its own pids, never by the name "Claude": two
+  // processes carry that name now, and the new window must survive.
+  const q = await quit(ctx.platform, {
+    appPath: deps.mainAppPath || '/Applications/Claude.app',
+    pids: pids,
+    isRunning: function () {
+      const p = mainPids();
+      return !!(p && p.length);
+    },
+    run: deps.run,
+  });
+  const ok = q && q.result === 'closed';
+  return { closed: !!ok, reason: ok ? 'the main app was closed while idle.' : (q && q.message) || 'it did not close.' };
+}
+
+export { handover, MOVES, STAYS };

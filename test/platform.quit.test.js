@@ -9,8 +9,8 @@ import path from 'path';
 import * as appctl from '../src/platform.js';
 
 const BUNDLE = 'com.anthropic.claudefordesktop';
-const row = (proc, bundle, win, kind, fields, buttons) =>
-  [proc, bundle, String(win), kind, String(fields), buttons.join('||')].join('\t') + '\n';
+const row = (proc, bundle, win, kind, fields, buttons, pid) =>
+  [proc, bundle, String(pid || 4242), String(win), kind, String(fields), buttons.join('||')].join('\t') + '\n';
 
 // A fake macOS: `up` is whether Claude runs; `dialogs` is what System Events lists; a press makes the
 // app quit. `denied` makes System Events answer with the accessibility error.
@@ -77,7 +77,7 @@ test("Claude's own quit confirmation sheet gets the Quit button pressed and the 
   const r = await appctl.quitClaude('darwin', m.opts);
   assert.strictEqual(r.result, 'closed');
   assert.strictEqual(r.pressed, 'Quit');
-  assert.deepStrictEqual(m.state.presses, [['1', 'sheet', 'Quit']]);
+  assert.deepStrictEqual(m.state.presses, [['1', 'sheet', 'Quit', '4242']]);
 });
 
 test('the localized quit titles are matched (Turkish Çık, German Beenden), whole-title only', async function () {
@@ -85,7 +85,7 @@ test('the localized quit titles are matched (Turkish Çık, German Beenden), who
     const m = fakeMac({ dialogs: row('Claude', BUNDLE, 2, 'dialog', 0, ['İptal', title]) });
     const r = await appctl.quitClaude('darwin', m.opts);
     assert.strictEqual(r.result, 'closed', title);
-    assert.deepStrictEqual(m.state.presses, [['2', 'dialog', title]], title);
+    assert.deepStrictEqual(m.state.presses, [['2', 'dialog', title, '4242']], title);
   }
   assert.strictEqual(appctl.matchQuitButton(['Cancel', 'Quit and delete everything']), null);
   assert.strictEqual(appctl.matchQuitButton(['quit']), 'quit');
@@ -168,4 +168,22 @@ test('parseDialogRows reads the inspect script output and flags only Claude itse
   assert.deepStrictEqual(rows[0].buttons, ['Cancel', 'Quit']);
   assert.strictEqual(rows[1].own, false);
   assert.strictEqual(rows[1].textFields, 2);
+});
+
+test('with several Claude processes (handover) only the named pids are Claude, and the quit names the bundle by path', async function () {
+  const clone = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit'], 200) });
+  const a = await appctl.quitClaude(
+    'darwin',
+    Object.assign({}, clone.opts, { pids: [100], appPath: '/Apps/Claude.app' }),
+  );
+  assert.strictEqual(a.result, 'foreign-dialog', "a dialog of the other instance's pid is not pressed");
+  assert.strictEqual(clone.state.presses.length, 0);
+  const quitCall = clone.calls.find((c) => c.join(' ').includes('to quit'));
+  assert.ok(quitCall.includes('/Apps/Claude.app'), 'the quit addresses the bundle by path');
+  assert.ok(!quitCall.join(' ').includes('application "Claude"'));
+
+  const main = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit'], 100) });
+  const b = await appctl.quitClaude('darwin', Object.assign({}, main.opts, { pids: [100] }));
+  assert.strictEqual(b.result, 'closed');
+  assert.deepStrictEqual(main.state.presses, [['1', 'sheet', 'Quit', '100']]);
 });
