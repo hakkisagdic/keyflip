@@ -25,6 +25,8 @@ import * as _log from './log.js';
 import * as _exec from './exec.js';
 import * as _spawnguard from './spawnguard.js';
 import * as _exceptions from './exceptions.js';
+import * as _journal from './kfagent/journal.js';
+import * as _desktopflow from './kfagent/desktopflow.js';
 
 const STATE_FILE = '.autoswitch-state.json';
 const DEFAULT_THRESHOLD = 95;
@@ -223,6 +225,265 @@ function freshReadingOverrulesHit(activeInfo, eff, hit, threshold) {
     return 'limit signal ignored: a fresh reading shows ' + Math.round(picked.w.pct) + '% (' + picked.name + ')';
   }
   return null;
+}
+
+// Only rotate to an account we KNOW is below the threshold AND whose breaker is not open
+// (recently-failing accounts are skipped until their recovery window).
+function poolFor(ctx, candidates, effInfos, need, bopts) {
+  return candidates.filter(function (c) {
+    const info = effInfos[c.name];
+    return info && typeof info.headroom === 'number' && info.headroom > need && breaker.isAvailable(ctx, c.name, bopts);
+  });
+}
+
+async function attachResetsFor(ctx, opts, nowMs, names, infos) {
+  const reader = opts.readReset || _resetread.readReset;
+  for (let i = 0; i < names.length; i++) {
+    const info = infos[names[i]];
+    if (!info) continue;
+    try {
+      const r = await reader(ctx, names[i], Object.assign({ info: info, nowMs: nowMs }, opts.resetRead || {}));
+      if (r) info.reset = r;
+    } catch (e) {
+      /* a reset we cannot read stays unknown */
+    }
+  }
+}
+
+// ---- the Claude desktop app as a surface of its own ---------------------------------------------
+// Desktop Code-tab sessions bill the account the APP is signed into, not the CLI's. The CLI evaluation
+// never sees that account, so this one reads it, and when it is at/over its threshold it records a
+// pending desktop switch to the best other account that has a saved desktop login. The CLI credential
+// is never touched here; the restart itself is the journaled desktop flow's job (desktoprestart.js),
+// taken at a turn edge when `desktop.agent` is on.
+const DESKTOP_SOURCE = 'desktop-quota';
+
+// The threshold for the app: its own key when one is stored, else whatever the CLI is using.
+function desktopThresholdFor(ctx, opts, threshold) {
+  if (typeof opts.desktopThreshold === 'number') return opts.desktopThreshold;
+  try {
+    const stored = _config.readAll(ctx);
+    if (Object.prototype.hasOwnProperty.call(stored, 'autoswitch.desktopThreshold')) {
+      return stored['autoswitch.desktopThreshold'];
+    }
+  } catch (e) {
+    /* unreadable config: follow the CLI threshold */
+  }
+  return threshold;
+}
+
+function desktopAgentOn(ctx) {
+  try {
+    return _config.get(ctx, 'desktop.agent') === true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function desktopTurnWaitSeconds(ctx, opts) {
+  if (typeof opts.desktopTurnWaitSeconds === 'number') return opts.desktopTurnWaitSeconds;
+  try {
+    return _config.get(ctx, 'autoswitch.desktopTurnWaitSeconds');
+  } catch (e) {
+    return 1200;
+  }
+}
+
+async function desktopSurfaceTick(ctx, opts, cliResult) {
+  if (opts.desktop === false) return null;
+  const seamed = typeof opts.desktopAccount === 'function';
+  if (!seamed && (!ctx.appDataDir || process.env.KEYFLIP_TEST_OFFLINE === '1' || _spawnguard.active())) return null;
+  // The CLI moved this tick: Desktop follows that move through the pending record the caller writes.
+  if (cliResult && (cliResult.state === 'switched' || cliResult.state === 'switched-back')) return null;
+
+  const nowMs = opts.nowMs !== undefined ? opts.nowMs : Date.now();
+  const threshold = opts.threshold !== undefined ? opts.threshold : DEFAULT_THRESHOLD;
+  const dThreshold = desktopThresholdFor(ctx, opts, threshold);
+  const margin = 100 - dThreshold;
+  const strategy = opts.strategy || 'next-available';
+  const base = { account: null, headroom: null, threshold: dThreshold, agent: desktopAgentOn(ctx) };
+  function result(state, extra, line) {
+    return Object.assign({ state: state }, base, extra || {}, { line: 'desktop app: ' + line });
+  }
+
+  let app = null;
+  try {
+    app = await (seamed ? opts.desktopAccount(ctx) : _desktoprestart.desktopAccountNow(ctx));
+  } catch (e) {
+    app = null;
+  }
+  if (!app) return result('unknown', { reason: 'account not recognised' }, 'its account is not a saved profile');
+  base.account = app;
+
+  let maxStaleMs = opts.maxStaleMs;
+  if (maxStaleMs === undefined) {
+    try {
+      maxStaleMs = _config.get(ctx, 'autoswitch.maxStaleSeconds') * 1000;
+    } catch (e) {
+      maxStaleMs = 900 * 1000;
+    }
+  }
+  const usageFor = typeof opts.usageFor === 'function' ? opts.usageFor : usage.usageForProfiles;
+  const list = core.listProfiles(ctx);
+  const cliActive = list.find(function (e) {
+    return e.active;
+  });
+  const readOpts = function (liveFor) {
+    return {
+      fetch: opts.fetch,
+      nowMs: opts.nowMs,
+      cacheTtlMs: opts.cacheTtlMs,
+      lockTimeoutMs: opts.lockTimeoutMs,
+      liveFor: liveFor,
+    };
+  };
+  const appInfos = await usageFor(ctx, [app], readOpts(cliActive && cliActive.name === app ? app : undefined));
+  const appInfo = appInfos ? appInfos[app] : null;
+  const eff = usage.effectiveHeadroom(appInfo, nowMs, maxStaleMs);
+  if (typeof eff.headroom !== 'number') {
+    const why = (appInfo && appInfo.status) || 'no reading';
+    return result('unknown', { reason: 'usage ' + why }, app + ' usage unknown (' + why + ') — waiting');
+  }
+  base.headroom = eff.headroom;
+  const label = app + ' ' + Math.round(100 - eff.headroom) + '% used';
+  if (eff.headroom > margin) return result('below', null, label + ' — ok');
+
+  // Over its threshold: which other account can take the app?
+  const hasLogin =
+    typeof opts.hasDesktopLogin === 'function'
+      ? opts.hasDesktopLogin
+      : function (c, name) {
+          return _appauth.hasProfile(c, name);
+        };
+  const appIdx = list.findIndex(function (e) {
+    return e.name === app;
+  });
+  let candidates = [];
+  for (let k = 1; k <= list.length; k++) {
+    const e = list[(Math.max(appIdx, 0) + k) % list.length];
+    if (e.name === app || e.enabled === false) continue;
+    let ok = false;
+    try {
+      ok = !!hasLogin(ctx, e.name);
+    } catch (err) {
+      ok = false;
+    }
+    if (!ok) continue;
+    let wrong = null;
+    try {
+      wrong = _identity.wrongOwnerOf(ctx, e.name);
+    } catch (err) {
+      wrong = null;
+    }
+    if (!wrong) candidates.push(e);
+  }
+  if (opts.group) candidates = _groups.filterProfiles(ctx, candidates, opts.group);
+  const names = candidates.map(function (e) {
+    return e.name;
+  });
+  const effInfos = {};
+  if (names.length) {
+    const cinfos = (await usageFor(ctx, names, readOpts(undefined))) || {};
+    candidates.forEach(function (c) {
+      const info = cinfos[c.name];
+      const e = usage.effectiveHeadroom(info, nowMs, maxStaleMs);
+      effInfos[c.name] = info ? Object.assign({}, info, { headroom: e.headroom, usage: info.usage || e.usage }) : info;
+    });
+  }
+  const pool = poolFor(ctx, candidates, effInfos, margin, { nowMs: opts.nowMs });
+  const over = label + ' (threshold ' + dThreshold + '%)';
+  if (!pool.length) {
+    return result(
+      'no-target',
+      { reason: 'no other account with a desktop login has headroom' },
+      over + ' but no other account with a desktop login has headroom — staying',
+    );
+  }
+
+  // A request already waiting for a pool member, or a flow already running, is left alone: choosing a
+  // new "best" every tick would restart the wait and make two writers fight over the target.
+  const inPool = function (name) {
+    return pool.some(function (c) {
+      return c.name === name;
+    });
+  };
+  const agentNote = base.agent
+    ? 'at a turn edge, waiting up to ' + Math.round(desktopTurnWaitSeconds(ctx, opts) / 60) + ' min for a busy session'
+    : 'desktop.agent is off, so it waits for an idle moment (keyflip config set desktop.agent true to switch at a turn edge)';
+  const flow = _journal.listOpen(ctx)[0];
+  if (flow && inPool(flow.target)) {
+    return result(
+      'requested',
+      { target: flow.target, inFlight: true },
+      over + ' → switch to ' + flow.target + ' in progress',
+    );
+  }
+  const pending = _desktoprestart.readPending(ctx);
+  const waiting = pending
+    ? pending.actions.find(function (a) {
+        return a.kind === 'account' && inPool(a.target);
+      })
+    : null;
+  if (waiting) {
+    return result(
+      'requested',
+      { target: waiting.target, pending: true },
+      over + ' → switch to ' + waiting.target + ' already requested; ' + agentNote,
+    );
+  }
+
+  if (strategy === 'soonest-reset') await attachResetsFor(ctx, opts, nowMs, names, effInfos);
+  const picked = usage.pickByStrategy(pool, effInfos, strategy, { model: opts.model }) || pool[0];
+
+  // Anti ping-pong: the flow's own cooldown (desktop.minSwitchIntervalHours) also guards the request.
+  let minHours = 12;
+  try {
+    minHours = _config.get(ctx, 'desktop.minSwitchIntervalHours');
+  } catch (e) {
+    minHours = 12;
+  }
+  const cd = _desktopflow.checkCooldown(ctx, picked.name, nowMs, minHours);
+  if (cd) return result('cooldown', { target: picked.name, reason: cd }, over + ' — not switching yet (' + cd + ')');
+
+  const action = {
+    kind: 'account',
+    target: picked.name,
+    email: null,
+    reason: 'app quota',
+    source: DESKTOP_SOURCE,
+    from: app,
+  };
+  const requestDesktop =
+    typeof opts.requestDesktop === 'function'
+      ? opts.requestDesktop
+      : function (to, a) {
+          _desktoprestart.request(ctx, a, { nowMs: nowMs });
+          return true;
+        };
+  let requested = false;
+  try {
+    requested = !!(await requestDesktop(picked, action));
+  } catch (e) {
+    requested = false;
+  }
+  if (!requested) {
+    return result(
+      'unknown',
+      { target: picked.name, reason: 'request failed' },
+      over + ' but the switch request could not be recorded',
+    );
+  }
+  history.recordEvent(ctx, {
+    kind: 'autoswitch-desktop',
+    from: app,
+    to: picked.name,
+    reason: 'desktop app usage ' + Math.round(100 - eff.headroom) + '% >= threshold ' + dThreshold,
+  });
+  return result(
+    'requested',
+    { target: picked.name },
+    over + ' → switch to ' + picked.name + ' requested; ' + agentNote,
+  );
 }
 
 async function tickInner(ctx, opts, out) {
@@ -748,29 +1009,12 @@ async function tickInner(ctx, opts, out) {
     return { candidates: candidates, extraOut: extraOut, effInfos: effInfos };
   }
   function poolOf(candidates, effInfos, need) {
-    // Only rotate to an account we KNOW is below the threshold AND whose breaker is
-    // not open (recently-failing accounts are skipped until their recovery window).
-    return candidates.filter(function (c) {
-      const info = effInfos[c.name];
-      return (
-        info && typeof info.headroom === 'number' && info.headroom > need && breaker.isAvailable(ctx, c.name, bopts)
-      );
-    });
+    return poolFor(ctx, candidates, effInfos, need, bopts);
   }
   // soonest-reset: an info without its own weekly reset gets the reset reader's answer (cache, web
   // page, seed) as `info.reset`, which usage.pickByStrategy orders by.
   async function attachResets(names, infos) {
-    const reader = opts.readReset || _resetread.readReset;
-    for (let i = 0; i < names.length; i++) {
-      const info = infos[names[i]];
-      if (!info) continue;
-      try {
-        const r = await reader(ctx, names[i], Object.assign({ info: info, nowMs: nowMs }, opts.resetRead || {}));
-        if (r) info.reset = r;
-      } catch (e) {
-        /* a reset we cannot read stays unknown */
-      }
-    }
+    return attachResetsFor(ctx, opts, nowMs, names, infos);
   }
 
   // Early switch (strategy soonest-reset): the active account still has headroom, but a candidate's
@@ -1025,6 +1269,13 @@ async function tick(ctx, opts) {
     const st = await runSurfaceTick(ctx, opts || {});
     if (st) r.surfaces = st;
   }
+  // The desktop app's own account (never changes r.state, never touches the CLI credential).
+  try {
+    const dk = await desktopSurfaceTick(ctx, opts || {}, r);
+    if (dk) r.desktop = dk;
+  } catch {
+    /* a desktop reading never breaks the CLI tick */
+  }
   try {
     const exMod = (opts && opts.exceptions) || _exceptions;
     const exOpts = { nowMs: opts && opts.nowMs };
@@ -1079,4 +1330,4 @@ async function tick(ctx, opts) {
   return r;
 }
 
-export { tick, readState, clearState, recoverAtOf, DEFAULT_THRESHOLD };
+export { tick, readState, clearState, recoverAtOf, desktopSurfaceTick, DEFAULT_THRESHOLD };

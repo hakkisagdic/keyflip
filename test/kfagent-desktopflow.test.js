@@ -557,3 +557,100 @@ test('injectable decide seam is called for K2 during runTick', async function ()
     assert.deepStrictEqual(seenPoints, [{ point: 'K2', busyCount: 1 }]);
   });
 });
+
+// ---- autoswitch-started flows: their own turn-edge bound -------------------------------------
+
+test('an autoswitch desktop-quota flow waits for autoswitch.desktopTurnWaitSeconds, notice before quit', async function () {
+  const dr = await import('../src/desktoprestart.js');
+  await withTempCtx(async function (ctx) {
+    config.set(ctx, 'desktop.agent', true);
+    config.set(ctx, 'desktop.turnWaitSeconds', 600);
+    config.set(ctx, 'autoswitch.desktopTurnWaitSeconds', 1200);
+    const t0 = 1800000000000;
+    const log = [];
+    let running = true;
+    const deps = function (nowMs) {
+      return {
+        nowMs: nowMs,
+        currentCli: () => 'alpha',
+        hasDesktopLogin: () => true,
+        kinds: { account: () => ({ ok: true }) },
+        isRunning: () => running,
+        quit: () => {
+          log.push('quit');
+          running = false;
+        },
+        open: () => {
+          log.push('open');
+          running = true;
+        },
+        notify: async () => {},
+        notice: (_c, info) => {
+          log.push('notice:' + info.turnWaitSeconds);
+          return { status: 'done' };
+        },
+        sessions: () => [{ sessionId: 's1', pid: 4242, entrypoint: 'claude-desktop', status: 'busy' }],
+        waitMs: 20,
+        pollMs: 5,
+      };
+    };
+    dr.request(
+      ctx,
+      { kind: 'account', target: 'beta', email: null, reason: 'app quota', source: 'desktop-quota', from: 'alpha' },
+      { nowMs: t0 },
+    );
+    const r1 = await dr.processPending(ctx, deps(t0));
+    assert.strictEqual(r1.state, 'deferred');
+    // past desktop.turnWaitSeconds (600 s) but inside the autoswitch bound (1200 s): still waiting
+    const r2 = await dr.processPending(ctx, deps(t0 + 700 * 1000));
+    assert.strictEqual(r2.state, 'deferred');
+    assert.ok(!log.includes('quit'));
+    const open = journal.listOpen(ctx)[0];
+    assert.strictEqual(open.trigger, 'app quota');
+    assert.strictEqual(open.turnWaitSeconds, 1200);
+    // at the bound: quit through the fake seam
+    const r3 = await dr.processPending(ctx, deps(t0 + 1200 * 1000));
+    assert.strictEqual(r3.state, 'restarted');
+    assert.deepStrictEqual(log.slice(0, 2), ['notice:1200', 'quit']);
+    assert.strictEqual(log.filter((l) => l === 'quit').length, 1);
+    assert.strictEqual(dr.readPending(ctx), null);
+  });
+});
+
+test('a manual desktop switch still waits for desktop.turnWaitSeconds only', async function () {
+  const dr = await import('../src/desktoprestart.js');
+  await withTempCtx(async function (ctx) {
+    config.set(ctx, 'desktop.agent', true);
+    config.set(ctx, 'desktop.turnWaitSeconds', 600);
+    config.set(ctx, 'autoswitch.desktopTurnWaitSeconds', 1200);
+    const t0 = 1800000000000;
+    let running = true;
+    let quits = 0;
+    const deps = function (nowMs) {
+      return {
+        nowMs: nowMs,
+        currentCli: () => 'beta',
+        hasDesktopLogin: () => true,
+        kinds: { account: () => ({ ok: true }) },
+        isRunning: () => running,
+        quit: () => {
+          quits++;
+          running = false;
+        },
+        open: () => {
+          running = true;
+        },
+        notify: async () => {},
+        notice: () => ({ status: 'done' }),
+        sessions: () => [{ sessionId: 's1', pid: 4242, entrypoint: 'claude-desktop', status: 'busy' }],
+        waitMs: 20,
+        pollMs: 5,
+      };
+    };
+    dr.request(ctx, { kind: 'account', target: 'beta', reason: 'keyflip_switch' }, { nowMs: t0 });
+    assert.strictEqual((await dr.processPending(ctx, deps(t0))).state, 'deferred');
+    assert.strictEqual(journal.listOpen(ctx)[0].trigger, undefined);
+    assert.strictEqual((await dr.processPending(ctx, deps(t0 + 600 * 1000))).state, 'restarted');
+    assert.strictEqual(quits, 1);
+  });
+});

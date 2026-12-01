@@ -2084,6 +2084,13 @@ async function cmdAutoswitch(ctx, rest) {
   // every tick — taken only while Desktop is idle, always with a notification.
   async function followDesktop(r) {
     if (!ctx.appDataDir) return null;
+    // The desktop app's own account: what the tick found, and (agent off) that nothing quits Desktop yet.
+    const dk = r && r.desktop;
+    if (dk && dk.line && dk.state !== 'below') {
+      const dkAt = new Date().toTimeString().slice(0, 8);
+      print('[' + dkAt + '] ' + (dk.state === 'no-target' || dk.state === 'cooldown' ? style.warn(dk.line) : dk.line));
+      logmod.log('autoswitch: ' + dk.line);
+    }
     const to = r && r.switchedTo;
     // An early (soonest-reset) switch already wrote its own request inside the tick.
     if (

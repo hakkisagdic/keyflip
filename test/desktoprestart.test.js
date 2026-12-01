@@ -461,3 +461,30 @@ test('K6: desktop.agent=true routes processPending through desktopflow and retur
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('a pending account action from the desktop app quota is NOT retargeted to the CLI account', function () {
+  const ctx = makeCtx();
+  const now = Date.now();
+  const deps = { currentCli: () => 'a', hasDesktopLogin: () => true };
+  dr.request(
+    ctx,
+    { kind: 'account', target: 'c', email: null, reason: 'app quota', source: dr.DESKTOP_QUOTA_SOURCE, from: 'b' },
+    { nowMs: now },
+  );
+  const kept = dr.revalidate(ctx, dr.readPending(ctx), deps, now);
+  assert.strictEqual(kept.actions[0].target, 'c', 'the CLI is on a, the app still goes to c');
+  assert.strictEqual(kept.actions[0].source, 'desktop-quota');
+  assert.strictEqual(dr.readPending(ctx).actions[0].target, 'c');
+  // an old-style record (no marker) still follows the CLI
+  dr.request(ctx, { kind: 'account', target: 'c', reason: 'autoswitch' }, { nowMs: now });
+  const moved = dr.revalidate(ctx, dr.readPending(ctx), deps, now);
+  assert.strictEqual(moved.actions[0].target, 'a');
+});
+
+test('request() keeps only the known source marker on an action', function () {
+  const ctx = makeCtx();
+  dr.request(ctx, { kind: 'account', target: 'c', source: 'something-else' });
+  assert.strictEqual('source' in dr.readPending(ctx).actions[0], false);
+  dr.request(ctx, { kind: 'account', target: 'c', source: 'desktop-quota' });
+  assert.strictEqual(dr.readPending(ctx).actions[0].source, 'desktop-quota');
+});

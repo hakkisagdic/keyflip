@@ -31,6 +31,9 @@ import * as _desktopnotice from './desktopnotice.js';
 import * as _desktopresume from './desktopresume.js';
 
 const PENDING_FILE = '.desktop-restart.json';
+// `source` on an account action: the desktop app's own quota raised it (autoswitch.js), so `revalidate`
+// must not retarget it to the CLI account.
+const DESKTOP_QUOTA_SOURCE = 'desktop-quota';
 const DEFAULT_QUIET_MS = 60 * 1000;
 const DEFAULT_CPU_BUSY_PCT = 20;
 // A Desktop that refused to quit (an unsaved-changes dialog, a hung renderer) is not asked again
@@ -387,7 +390,9 @@ function request(ctx, action, opts) {
   const actions = (prev ? prev.actions : []).filter(function (a) {
     return !isGatewayAction(a) && groupOf(a.kind) !== groupOf(action.kind);
   });
-  actions.push(Object.assign({}, action));
+  const entry = Object.assign({}, action);
+  if (entry.source !== undefined && entry.source !== DESKTOP_QUOTA_SOURCE) delete entry.source;
+  actions.push(entry);
   actions.sort(function (a, b) {
     return (ORDER[groupOf(a.kind)] || 9) - (ORDER[groupOf(b.kind)] || 9);
   });
@@ -447,7 +452,8 @@ function revalidate(ctx, rec, deps, now) {
   let changed = false;
   const actions = [];
   rec.actions.forEach(function (a) {
-    if (a.kind !== 'account' || !cli || cli === a.target) {
+    // A request the desktop app's own quota raised is a promise to move the APP, not to follow the CLI.
+    if (a.kind !== 'account' || !cli || cli === a.target || a.source === DESKTOP_QUOTA_SOURCE) {
       actions.push(a);
       return;
     }
@@ -464,6 +470,15 @@ function revalidate(ctx, rec, deps, now) {
   const next = Object.assign({}, rec, { actions: actions, notified: false });
   writePending(ctx, next);
   return next;
+}
+
+// Why autoswitch asked for this restart, in words a session can read; '' for any other requester.
+function triggerOf(action) {
+  if (!action) return '';
+  if (action.source === DESKTOP_QUOTA_SOURCE) return 'app quota';
+  if (action.reason === 'autoswitch') return 'autoswitch';
+  if (action.reason === 'autoswitch-early') return 'soonest reset';
+  return '';
 }
 
 function mapAgentOutcome(out, rec) {
@@ -585,9 +600,20 @@ async function processPendingAgent(ctx, deps) {
     }
   }
 
+  // A switch autoswitch started waits at the turn edge for autoswitch.desktopTurnWaitSeconds (a manual
+  // one keeps desktop.turnWaitSeconds) and tells the sessions why Desktop is about to restart.
+  const trigger = (openFlows[0] && openFlows[0].trigger) || triggerOf(acctAction);
+
   let appliedFakeTarget = null;
   const flowOpts = {
     target: target,
+    trigger: trigger || undefined,
+    turnWaitSeconds:
+      deps.turnWaitSeconds !== undefined
+        ? deps.turnWaitSeconds
+        : trigger
+          ? cfg(ctx, 'autoswitch.desktopTurnWaitSeconds', 1200)
+          : undefined,
     now: function () {
       return now;
     },
@@ -819,6 +845,7 @@ export {
   request,
   processPending,
   revalidate,
+  desktopAccountNow,
   migratePendingGateway,
   dropGatewayActions,
   readPending,
@@ -827,5 +854,6 @@ export {
   isMainAppRunning,
   KINDS,
   PENDING_FILE,
+  DESKTOP_QUOTA_SOURCE,
   defaultNotify as notifyLoud,
 };
