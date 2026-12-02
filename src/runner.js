@@ -134,11 +134,12 @@ function sleepSync(ms) {
 }
 
 // Read-modify-write under a tiny per-job lock: the runner (exit) and a CLI (stop, critical) can touch
-// the same record. A lock older than 10 s is a crashed writer's and is broken.
+// the same record. A lock older than 10 s is a crashed writer's and is broken, so waiting 12 s always
+// ends with the lock unless a live writer keeps renewing it.
 function updateJob(ctx, id, fn) {
   const lockDir = jobFile(ctx, id) + '.lock';
   let held = false;
-  for (let i = 0; i < 200 && !held; i++) {
+  for (let i = 0; i < 1200 && !held; i++) {
     try {
       fs.mkdirSync(lockDir);
       held = true;
@@ -434,18 +435,23 @@ function serve(ctx, opts) {
 
   function finish(id, code, signal, extra) {
     let rec = null;
-    updateJob(ctx, id, function (r) {
-      if (LIVE.indexOf(r.state) === -1) return r; // stop() already closed it (runner was down then)
-      r.state = extra && extra.state ? extra.state : 'exited';
-      r.exitCode = typeof code === 'number' ? code : null;
-      r.signal = signal || null;
-      // An adopted job's end is seen, not reported: its exit status went to the runner that started it.
-      if (r.state === 'exited' && r.exitCode === null && !r.signal) r.exitUnknown = true;
-      r.endedAt = new Date().toISOString();
-      if (extra && extra.error) r.error = extra.error;
-      rec = r;
-      return r;
-    });
+    // The runner must survive a record it cannot write (the job's end is then re-read on adoption).
+    try {
+      updateJob(ctx, id, function (r) {
+        if (LIVE.indexOf(r.state) === -1) return r; // stop() already closed it (runner was down then)
+        r.state = extra && extra.state ? extra.state : 'exited';
+        r.exitCode = typeof code === 'number' ? code : null;
+        r.signal = signal || null;
+        // An adopted job's end is seen, not reported: its exit status went to the runner that started it.
+        if (r.state === 'exited' && r.exitCode === null && !r.signal) r.exitUnknown = true;
+        r.endedAt = new Date().toISOString();
+        if (extra && extra.error) r.error = extra.error;
+        rec = r;
+        return r;
+      });
+    } catch {
+      rec = null;
+    }
     if (rec) {
       const result =
         rec.state === 'failed'
@@ -521,28 +527,34 @@ function serve(ctx, opts) {
       return;
     }
     children[rec.id] = child;
-    const startedAtMs = Date.now();
-    const started = updateJob(ctx, rec.id, function (r) {
-      r.state = 'running';
-      r.pid = child.pid;
-      r.pgid = child.pid; // detached => setsid => the leader's pid is the group id
-      r.runnerPid = process.pid;
-      r.startedAt = new Date(startedAtMs).toISOString();
-      r.startedAtMs = startedAtMs;
-      r.log = logFile;
-      return r;
-    });
-    if (started)
-      ledgerJob(ctx, 'job.start', started, {
-        result: 'started',
-        reason: started.critical ? 'critical' : started.label || null,
-      });
+    // Listeners first: whatever happens to the record below, the exit is still seen.
     child.on('error', function (e) {
       finish(rec.id, null, null, { error: String((e && (e.code || e.message)) || e) });
     });
     child.on('exit', function (code, signal) {
       finish(rec.id, code, signal);
     });
+    const startedAtMs = Date.now();
+    let started;
+    try {
+      started = updateJob(ctx, rec.id, function (r) {
+        r.state = 'running';
+        r.pid = child.pid;
+        r.pgid = child.pid; // detached => setsid => the leader's pid is the group id
+        r.runnerPid = process.pid;
+        r.startedAt = new Date(startedAtMs).toISOString();
+        r.startedAtMs = startedAtMs;
+        r.log = logFile;
+        return r;
+      });
+    } catch {
+      started = null;
+    }
+    if (started)
+      ledgerJob(ctx, 'job.start', started, {
+        result: 'started',
+        reason: started.critical ? 'critical' : started.label || null,
+      });
   }
 
   function drainQueue() {
@@ -739,7 +751,7 @@ async function submit(ctx, spec, opts) {
       withdrawn = false;
     }
     if (withdrawn) {
-      updateJob(ctx, id, function (r) {
+      const after = updateJob(ctx, id, function (r) {
         if (r.state === 'queued') {
           r.state = 'failed';
           r.error = 'the runner did not pick the job up within ' + Math.round(waitMs / 1000) + ' s';
@@ -747,6 +759,8 @@ async function submit(ctx, spec, opts) {
         }
         return r;
       });
+      // The runner may have started it between our last look and the withdrawal: then it is running.
+      if (after && after.state !== 'failed') return after;
       throw new Error(
         'the keyflip runner did not pick the job up within ' + Math.round(waitMs / 1000) + ' s; nothing was started',
       );
