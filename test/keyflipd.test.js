@@ -21,6 +21,7 @@ import * as pace from '../src/pace.js';
 import * as ledger from '../src/ledger.js';
 import * as config from '../src/config.js';
 import * as doctor from '../src/doctor.js';
+import * as schedule from '../src/schedule.js';
 
 const NOW = Date.parse('2026-12-02T22:30:00Z');
 const DAY = 24 * 3600 * 1000;
@@ -241,11 +242,37 @@ test('daemon run: one per config dir, serves the UI on loopback, and stops its p
   const st = d.status(ctx, { run: () => ({ code: 1, stdout: '' }), platform: 'linux' });
   assert.strictEqual(st.alive, true);
   assert.strictEqual(st.ui.url, ready.ui.url);
+  // the UI address survives later state writes (a part exiting rewrites the state file)
+  spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'runner').exitWith(1);
+  assert.strictEqual(d.readState(ctx).parts.runner.state, 'waiting');
+  assert.strictEqual(d.status(ctx, { run: () => ({ code: 1, stdout: '' }), platform: 'linux' }).ui.url, ready.ui.url);
   // a second supervisor on a config dir another live daemon holds does not start
   const other = makeCtx();
   fs.writeFileSync(d.statePath(other), JSON.stringify({ pid: process.ppid, parts: {} }));
-  const again = await d.run(other, { spawn: spawn, self: SELF, parts: ['runner'], port: 0, signal: ac.signal });
+  const again = await d.run(other, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['runner'],
+    port: 0,
+    signal: ac.signal,
+    procCommand: () => 'node /x/keyflip.js daemon run',
+  });
   assert.deepStrictEqual([again.ok, again.reason], [false, 'already running']);
+  // a stale pid now held by another program does not block a start
+  const stale = makeCtx();
+  fs.writeFileSync(d.statePath(stale), JSON.stringify({ pid: process.ppid, parts: {} }));
+  const ac2 = new AbortController();
+  ac2.abort();
+  const fresh = await d.run(stale, {
+    spawn: fakeSpawner(),
+    self: SELF,
+    parts: ['runner'],
+    port: 0,
+    signal: ac2.signal,
+    stopWaitMs: 100,
+    procCommand: () => '/usr/sbin/someotherd',
+  });
+  assert.strictEqual(fresh.ok, true);
   ac.abort();
   const r = await p;
   assert.strictEqual(r.ok, true);
@@ -296,7 +323,14 @@ test('daemon start/stop: folds the loaded legacy jobs (-w) and loads exactly tho
   assert.match(plist, /KeepAlive/);
   // conv-index was scheduled, so the daemon now runs it too
   assert.ok(d.partNames(ctx).indexOf('conv-index') !== -1);
-  // a legacy job still loaded next to the daemon is reported as doubled work
+  // while folded in, the separate jobs refuse to install next to the daemon
+  const sched = schedule;
+  const si = sched.install(ctx, { job: 'refresh', interval: 15, run: run });
+  assert.strictEqual(si.ok, false);
+  assert.match(si.reason, /keyflip daemon stop/);
+  // a second start keeps the first record: stop still restores what the FIRST start unloaded
+  const r2 = d.start(ctx, { run: run, platform: 'darwin', script: script, execPath: process.execPath });
+  assert.strictEqual(r2.ok, true);
   const stop = d.stop(ctx, { run: run });
   assert.strictEqual(stop.existed, true);
   assert.deepStrictEqual(stop.restored.sort(), ['com.keyflip.conv-index', 'com.keyflip.refresh-daemon']);
@@ -306,6 +340,73 @@ test('daemon start/stop: folds the loaded legacy jobs (-w) and loads exactly tho
   // off macOS: says so, changes nothing
   const lin = d.start(makeCtx(), { run: run, platform: 'linux' });
   assert.strictEqual(lin.reason, 'unsupported');
+});
+
+test('daemon start: when launchd does not take the daemon, the old jobs are left running and nothing stays', function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const la = path.join(ctx.home, 'Library', 'LaunchAgents');
+  fs.mkdirSync(la, { recursive: true });
+  fs.writeFileSync(path.join(la, 'com.keyflip.refresh-daemon.plist'), '<plist/>');
+  const calls = [];
+  const run = function (cmd, args) {
+    calls.push([cmd].concat(args).join(' '));
+    if (cmd === 'launchctl' && args[0] === 'list')
+      return args[1] === 'com.keyflip.refresh-daemon'
+        ? { code: 0, stdout: '"Label" = "com.keyflip.refresh-daemon";' }
+        : { code: 113, stdout: '' };
+    if (cmd === 'launchctl' && args[0] === 'load')
+      return { code: 5, stdout: '', stderr: 'Load failed: 5: Input/output error' };
+    return { code: 0, stdout: '' };
+  };
+  const script = path.join(ctx.home, 'keyflip.js');
+  fs.writeFileSync(script, '');
+  const r = d.start(ctx, { run: run, platform: 'darwin', script: script, execPath: process.execPath });
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reason, 'load-failed');
+  assert.ok(!calls.some((c) => /unload -w .*refresh-daemon/.test(c)), 'the old job was never unloaded');
+  assert.strictEqual(fs.existsSync(d.plistPath(ctx.home)), false);
+  assert.strictEqual(d.readRecord(ctx), null);
+});
+
+test('daemon: a periodic run that ignores SIGTERM past its limit is killed', async function () {
+  const ctx = makeCtx();
+  const tm = fakeTimers();
+  const kids = [];
+  const spawn = function () {
+    const c = new EventEmitter();
+    c.pid = 61000 + kids.length;
+    c.signals = [];
+    c.kill = function (sig) {
+      c.signals.push(sig);
+      if (sig === 'SIGKILL') setImmediate(() => c.emit('exit', null, 'SIGKILL'));
+      return true;
+    };
+    kids.push(c);
+    return c;
+  };
+  const s = d.createSupervisor(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['usage'],
+    now: tm.now,
+    setTimer: tm.setTimer,
+    clearTimer: tm.clearTimer,
+  });
+  await s.start();
+  await tm.advance(10 * 60000);
+  assert.deepStrictEqual(kids[0].signals, ['SIGTERM']);
+  await tm.advance(30000);
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(kids[0].signals, ['SIGTERM', 'SIGKILL']);
+  assert.strictEqual(s.snapshot().parts.usage.state, 'waiting');
+  await s.stop({ waitMs: 10 });
+});
+
+test('agent model: a refresh token or a credential blob is refused as a subscription login too', function () {
+  assert.strictEqual(agentmodel.isSubscriptionToken('sk-ant-ort01-abc'), true);
+  assert.strictEqual(agentmodel.isSubscriptionToken('{"claudeAiOauth":{"accessToken":"x"}}'), true);
+  assert.strictEqual(agentmodel.isSubscriptionToken('sk-ant-api03-abc'), false);
+  assert.strictEqual(agentmodel.isSubscriptionToken('ks-key'), false);
 });
 
 // ---- no model reachable: the deterministic parts still run -----------------------------------------
@@ -714,4 +815,20 @@ test('state files the daemon and the agent write at the top of configDir are nev
   assert.ok(fs.existsSync(d.statePath(ctx)) && fs.existsSync(needshuman.filePath(ctx)));
   assert.ok(fs.existsSync(path.join(ctx.configDir, sup.STATE_FILE)));
   assert.deepStrictEqual(profiles.list(ctx.configDir), ['low']);
+});
+
+test('doctor: token renewal counts keyflipd refresh-due as the renewal job', async function () {
+  const ctx = seed(['low']);
+  fs.writeFileSync(
+    d.statePath(ctx),
+    JSON.stringify({
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+      parts: { 'refresh-due': { kind: 'periodic', state: 'waiting' } },
+    }),
+  );
+  const r = await doctor.diagnose(ctx, { platform: 'linux' });
+  const c = r.checks.find((x) => x.name === 'token renewal');
+  assert.strictEqual(c.ok, true, JSON.stringify(c));
+  assert.match(c.detail, /keyflipd/);
 });

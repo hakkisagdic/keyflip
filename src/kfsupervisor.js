@@ -23,6 +23,7 @@ import * as ledger from './ledger.js';
 import * as pace from './pace.js';
 import * as accountdir from './accountdir.js';
 import * as selfbin from './selfbin.js';
+import * as _keyflipd from './keyflipd.js';
 import { atomicWrite } from './fsutil.js';
 import { run as execRun } from './exec.js';
 
@@ -575,6 +576,8 @@ function buildPlist(c, opts) {
 
 function install(ctx, opts) {
   opts = opts || {};
+  const folded = _keyflipd.foldedReason(ctx, LABEL);
+  if (folded) return { ok: false, reason: 'keyflipd', detail: folded };
   if ((opts.platform || ctx.platform || process.platform) !== 'darwin')
     return {
       ok: false,

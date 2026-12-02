@@ -248,6 +248,15 @@ async function webUsage(ctx, name, opts) {
     if (!org || !/^[A-Za-z0-9-]+$/.test(org)) return { usage: null, reason: 'no organization in the saved session' };
     const body = await get('/api/organizations/' + org + '/usage');
     const u = _usage.parseUsage(body);
+    if (u)
+      // the session reads again: a person-only page met earlier is no longer in the way
+      ['captcha', 'password', 'oauth-consent', 'two-factor'].forEach(function (k) {
+        try {
+          _needshuman.clear(ctx, 'browser:claude.ai/' + name + '/' + k);
+        } catch {
+          /* best effort */
+        }
+      });
     return u ? { usage: u } : { usage: null, reason: 'claude.ai returned no usage windows' };
   } catch (e) {
     if (e && e.needsHuman)

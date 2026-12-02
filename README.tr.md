@@ -1752,7 +1752,7 @@ oturumu gerekmez:
 | `refresh-due` | 15 dakikada bir `keyflip refresh --all --due` |
 | `runner` | `keyflip run serve`: kuyruktaki işler, çıkışlar, kritik kilitler |
 | `agent` | `keyflip agent run`: sağlık, yenileme, kota, tempo, öneri, günlük özet |
-| `usage` | `daemon.usageMinutes` (30) dakikada bir `keyflip quota --live` |
+| `usage` | `daemon.usageMinutes` (30) dakikada bir `keyflip quota --live`; Claude kullanım önbelleğini `agent` güncel tutar |
 | `conv-index` | sohbet dizini, daha önce zamanlanmışsa |
 
 Çıkan parça geri çekilmeli bekleyişle yeniden başlatılır. `start`, yerini aldığı ayrı işleri

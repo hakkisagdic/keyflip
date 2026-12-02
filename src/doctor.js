@@ -856,6 +856,37 @@ function tokenRenewalCheck(ctx, add, opts) {
     });
   }
 
+  // keyflipd's refresh-due part renews every 15 minutes in place of the separate job (which it unloaded).
+  let daemonRenews = false;
+  try {
+    const ds = _keyflipd.status(ctx, {
+      run:
+        opts.run ||
+        function () {
+          return { code: 1, stdout: '' };
+        },
+      platform: opts.platform,
+    });
+    daemonRenews =
+      ds.alive &&
+      ds.parts.some(function (p) {
+        return p.name === 'refresh-due' && (p.state === 'running' || p.state === 'waiting');
+      });
+  } catch (e) {
+    daemonRenews = false;
+  }
+  if (daemonRenews) {
+    const last = _oauth.lastRefreshRunAt(ctx);
+    const age = last ? now - Date.parse(last) : null;
+    if (age !== null && Number.isFinite(age) && age > 3600 * 1000) {
+      issues.push('last refresh run is ' + humanAge(age) + ' old (> 1 h)');
+      fixes.push('keyflip daemon logs refresh-due');
+    }
+    if (issues.length)
+      return add('token renewal', failedAccounts.length ? false : 'warn', issues.join('; '), fixes.join(' · '));
+    return add('token renewal', true, accounts.length + ' account(s), renewed every 15 min (keyflipd)');
+  }
+
   const installed = opts.run ? Boolean(schedSt && schedSt.installed) : Boolean(rec || (schedSt && schedSt.installed));
   const outdated = Boolean((schedSt && schedSt.outdated) || (rec && (!rec.interval || rec.at)));
   const interval = outdated ? null : (schedSt && schedSt.interval) || (rec && rec.interval) || null;

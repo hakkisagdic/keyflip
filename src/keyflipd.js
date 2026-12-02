@@ -45,6 +45,7 @@ const BACKOFF_MAX_MS = 10 * 60000;
 const STABLE_MS = 10 * 60000;
 const STOP_WAIT_MS = 15000;
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
+const KILL_GRACE_MS = 30000;
 
 const PARTS = {
   refresh: {
@@ -148,8 +149,44 @@ function legacyPlist(home, label) {
 function readState(ctx) {
   return readJson(statePath(ctx));
 }
+
+// The command line of a pid, or null when it cannot be read.
+function psCommand(pid, runner) {
+  try {
+    const r = (runner || execRun)('ps', ['-o', 'command=', '-p', String(pid)]);
+    const out = r && r.code === 0 ? String(r.stdout || '').trim() : '';
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+// A recorded daemon pid is that daemon only while the pid is alive AND runs `daemon run`: after a crash
+// or a reboot the pid may belong to another process, and a start must not be refused for it.
+function daemonAlive(st, opts) {
+  if (!st || !st.pid || !pidAlive(st.pid)) return false;
+  if (st.pid === process.pid) return true;
+  const cmd = opts && opts.procCommand ? opts.procCommand(st.pid) : psCommand(st.pid, opts && opts.run);
+  return cmd === null ? true : /\bdaemon\s+run\b/.test(cmd);
+}
 function readRecord(ctx) {
   return readJson(recordPath(ctx));
+}
+
+/**
+ * Why a separate job must not be installed now: keyflipd folded it in (it runs that work, and a second
+ * copy would do it twice). Null when the job is free to install.
+ */
+function foldedReason(ctx, label) {
+  const rec = ctx && ctx.configDir ? readRecord(ctx) : null;
+  if (!rec || !(rec.folded || []).some((f) => f.label === label)) return null;
+  return (
+    'keyflipd (' +
+    LABEL +
+    ') runs this work now; run `keyflip daemon stop` first to go back to the separate ' +
+    label +
+    ' job'
+  );
 }
 
 function pidAlive(pid) {
@@ -221,6 +258,7 @@ function createSupervisor(ctx, opts) {
   const parts = {};
   let stopping = false;
   let startedAt = null;
+  let ui = null;
   names.forEach(function (n) {
     parts[n] = {
       name: n,
@@ -269,8 +307,14 @@ function createSupervisor(ctx, opts) {
       startedAt: iso(startedAt),
       at: iso(now()),
       stopping: stopping,
+      ui: ui,
       parts: out,
     };
+  }
+
+  function setUi(u) {
+    ui = u;
+    save();
   }
 
   function save() {
@@ -305,6 +349,7 @@ function createSupervisor(ctx, opts) {
       fd = opts.spawn ? 'ignore' : openLog(ctx, p.name);
     } catch (e) {
       p.state = 'failed';
+      p.fails++;
       p.lastExit = { code: null, signal: null, at: iso(now()), error: String((e && e.message) || e).slice(0, 200) };
       save();
       return scheduleNext(p, true);
@@ -331,6 +376,7 @@ function createSupervisor(ctx, opts) {
     }
     if (!child) {
       p.state = 'failed';
+      p.fails++;
       save();
       return scheduleNext(p, true);
     }
@@ -343,13 +389,21 @@ function createSupervisor(ctx, opts) {
       p.lastRunAt = p.startedAtMs;
       const lim = (PARTS[p.name].timeoutMin || 10) * 60000;
       p.killTimer = setTimer(function () {
-        if (p.child === child) {
+        if (p.child !== child) return;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          /* gone */
+        }
+        // a run that ignores SIGTERM is killed, so the part never stays silently dead
+        p.killTimer = setTimer(function () {
+          if (p.child !== child) return;
           try {
-            child.kill('SIGTERM');
+            child.kill('SIGKILL');
           } catch {
             /* gone */
           }
-        }
+        }, KILL_GRACE_MS);
       }, lim);
     }
     child.on('error', function () {
@@ -458,7 +512,7 @@ function createSupervisor(ctx, opts) {
     });
   }
 
-  return { start: start, stop: stop, snapshot: snapshot, parts: parts };
+  return { start: start, stop: stop, snapshot: snapshot, setUi: setUi, parts: parts };
 }
 
 // ---- the data endpoint and page ---------------------------------------------------------------------
@@ -629,7 +683,7 @@ function serveUi(ctx, opts) {
 async function run(ctx, opts) {
   opts = opts || {};
   const cur = readState(ctx);
-  if (cur && cur.pid && cur.pid !== process.pid && pidAlive(cur.pid) && !cur.stopping)
+  if (cur && cur.pid && cur.pid !== process.pid && !cur.stopping && daemonAlive(cur, opts))
     return { ok: false, reason: 'already running', pid: cur.pid };
   const sup = createSupervisor(ctx, opts);
   let ui = null;
@@ -643,15 +697,7 @@ async function run(ctx, opts) {
   }
   ledger.append(ctx, { kind: 'daemon.start', tool: 'keyflip', surface: 'daemon', result: 'ok', pid: process.pid });
   await sup.start();
-  if (ui && ui.url) {
-    const st = readState(ctx) || {};
-    st.ui = { url: ui.url, port: ui.port };
-    try {
-      atomicWrite(statePath(ctx), JSON.stringify(st, null, 2) + '\n', 0o600);
-    } catch {
-      /* ignore */
-    }
-  }
+  if (ui && ui.url) sup.setUi({ url: ui.url, port: ui.port });
   if (opts.onReady) opts.onReady({ supervisor: sup, ui: ui });
   await new Promise(function (resolve) {
     const done = function () {
@@ -718,7 +764,8 @@ function buildPlist(c, opts) {
     '    <key>KeepAlive</key><true/>\n' +
     '    <key>ThrottleInterval</key><integer>30</integer>\n' +
     '    <key>ExitTimeOut</key><integer>30</integer>\n' +
-    '    <key>ProcessType</key><string>Background</string>\n' +
+    // Standard, as the runner's own job had: long jobs run under the runner, so no background throttling.
+    '    <key>ProcessType</key><string>Standard</string>\n' +
     '    <key>StandardOutPath</key><string>' +
     log +
     '</string>\n' +
@@ -759,11 +806,14 @@ function start(ctx, opts) {
   if (bad.length) return { ok: false, reason: 'unrunnable', detail: bad.join('; ') };
 
   // Fold: every legacy job of a part the daemon runs (and conv-index when it was scheduled) is
-  // unloaded with -w and remembered, so `daemon stop` can load exactly those again.
-  const prev = readRecord(ctx) || {};
-  const folded = (prev.folded || []).slice();
-  const extra = (prev.extraParts || []).slice();
+  // remembered, so `daemon stop` can load exactly those again. The order keeps the machine covered at
+  // every step: the record and the plist are written first, the daemon is loaded and seen loaded, and
+  // only then are the old jobs unloaded (-w). A failure before that point changes no old job.
+  const prev = readRecord(ctx);
+  const folded = ((prev && prev.folded) || []).slice();
+  const extra = ((prev && prev.extraParts) || []).slice();
   const want = partNames(ctx);
+  const toUnload = [];
   Object.keys(PARTS).forEach(function (name) {
     const part = PARTS[name];
     part.legacy.forEach(function (label) {
@@ -780,15 +830,23 @@ function start(ctx, opts) {
         })
       )
         folded.push({ label: label, plist: plist, wasLoaded: isLoaded });
-      if (isLoaded) runner('launchctl', ['unload', '-w', plist]);
+      if (isLoaded) toUnload.push(plist);
     });
   });
   const p = plistPath(home);
   const defaultDir = path.join(home, '.config', 'keyflip');
+  const undoFiles = function () {
+    try {
+      fs.rmSync(p, { force: true });
+      if (prev) atomicWrite(recordPath(ctx), JSON.stringify(prev, null, 2) + '\n', 0o600);
+      else fs.rmSync(recordPath(ctx), { force: true });
+    } catch {
+      /* best effort */
+    }
+  };
   try {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.mkdirSync(path.dirname(serviceLog(home)), { recursive: true });
-    fs.writeFileSync(p, buildPlist(c, { home: home, configDir: ctx.configDir !== defaultDir ? ctx.configDir : null }));
     atomicWrite(
       recordPath(ctx),
       JSON.stringify(
@@ -805,13 +863,31 @@ function start(ctx, opts) {
       ) + '\n',
       0o600,
     );
+    fs.writeFileSync(p, buildPlist(c, { home: home, configDir: ctx.configDir !== defaultDir ? ctx.configDir : null }));
   } catch (e) {
+    undoFiles();
     return { ok: false, reason: 'write-failed', detail: e.message };
   }
   runner('launchctl', ['unload', p]);
   const r = runner('launchctl', ['load', '-w', p]);
+  if ((r && r.code !== 0) || !loaded(LABEL, runner)) {
+    runner('launchctl', ['unload', '-w', p]);
+    undoFiles();
+    return {
+      ok: false,
+      reason: 'load-failed',
+      detail:
+        'launchd did not take ' +
+        LABEL +
+        ((r && r.stderr && ': ' + String(r.stderr).trim()) || '') +
+        '; the old jobs were left as they were',
+    };
+  }
+  toUnload.forEach(function (plist) {
+    runner('launchctl', ['unload', '-w', plist]);
+  });
   return {
-    ok: !r || r.code === 0,
+    ok: true,
     path: p,
     label: LABEL,
     log: serviceLog(home),
@@ -857,7 +933,7 @@ function status(ctx, opts) {
   const home = ctx.home || os.homedir();
   const darwin = (opts.platform || ctx.platform || process.platform) === 'darwin';
   const st = readState(ctx);
-  const alive = !!(st && st.pid && pidAlive(st.pid));
+  const alive = daemonAlive(st, opts);
   const rec = readRecord(ctx);
   const names = partNames(ctx);
   const parts = names.map(function (n) {
@@ -949,6 +1025,7 @@ export {
   logs,
   readState,
   readRecord,
+  foldedReason,
   plistPath,
   statePath,
   partLog,

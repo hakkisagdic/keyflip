@@ -1712,7 +1712,7 @@ background work, so no Claude session has to collect quotas, renew logins or wat
 | `refresh-due` | `keyflip refresh --all --due` every 15 minutes |
 | `runner` | `keyflip run serve`: queued jobs, exits, critical locks |
 | `agent` | `keyflip agent run`: health, renewals, quota, pace, advice, the daily summary |
-| `usage` | `keyflip quota --live` every `daemon.usageMinutes` (30) |
+| `usage` | `keyflip quota --live` every `daemon.usageMinutes` (30); the Claude usage cache is kept current by `agent` |
 | `conv-index` | the conversation index, when it was scheduled before |
 
 A part that exits is restarted with a back-off. `start` unloads the separate jobs it replaces

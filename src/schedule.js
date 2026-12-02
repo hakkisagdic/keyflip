@@ -9,6 +9,7 @@ import { run } from './exec.js';
 import { atomicWrite } from './fsutil.js';
 import * as selfbin from './selfbin.js';
 import * as config from './config.js';
+import * as _keyflipd from './keyflipd.js';
 import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -513,6 +514,8 @@ function install(ctx, opts) {
   if (!opts.run && ctx && ctx.run) opts.run = ctx.run;
   if (!opts.configDir && ctx && ctx.configDir) opts.configDir = ctx.configDir;
   const job = jobOf(opts);
+  const folded = _keyflipd.foldedReason(ctx, job.label);
+  if (folded) return { ok: false, kind: 'keyflipd', reason: folded };
   const r =
     ctx.platform === 'darwin'
       ? Object.assign({ kind: 'launchd' }, installLaunchd(opts))

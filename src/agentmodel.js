@@ -31,9 +31,10 @@ function errText(e) {
   return String((e && e.message) || e || 'failed').slice(0, 200);
 }
 
-// A subscription (claude.ai) OAuth token: the agent never runs on one.
+// A subscription (claude.ai) OAuth access or refresh token, bare or inside a JSON credential blob.
 function isSubscriptionToken(key) {
-  return /^sk-ant-oat/i.test(String(key || '').trim());
+  const k = String(key || '').trim();
+  return /^sk-ant-o(?:at|rt)/i.test(k) || /sk-ant-o(?:at|rt)\d/i.test(k) || /claudeAiOauth/.test(k);
 }
 
 function v1(base) {
