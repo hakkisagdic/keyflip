@@ -55,13 +55,22 @@ async function readStdin(deps) {
 // Which saved account a Claude Code session runs on: its CLAUDE_CONFIG_DIR is an account directory
 // (keyflip run --account), else the live login's account.
 async function sessionAccount(ctx, env) {
+  if (
+    env.KEYFLIP_ACCOUNT &&
+    profiles.isValidName(env.KEYFLIP_ACCOUNT) &&
+    profiles.exists(ctx.configDir, env.KEYFLIP_ACCOUNT)
+  )
+    return env.KEYFLIP_ACCOUNT;
   const dir = env.CLAUDE_CONFIG_DIR ? path.resolve(env.CLAUDE_CONFIG_DIR) : null;
   if (dir) {
-    const root = path.resolve(accountdir.accountsRoot(ctx));
-    const rel = path.relative(root, dir).split(path.sep);
-    if (rel.length === 2 && rel[1] === 'claude' && profiles.isValidName(rel[0])) return rel[0];
+    // <configDir>/accounts/<n>/claude (keyflip run --account) or <configDir>/sessions/<n> (a parallel
+    // session). Any other config directory is not one keyflip knows: no account is guessed for it.
+    const acc = path.relative(path.resolve(accountdir.accountsRoot(ctx)), dir).split(path.sep);
+    if (acc.length === 2 && acc[1] === 'claude' && profiles.isValidName(acc[0])) return acc[0];
+    const ses = path.relative(path.resolve(path.join(ctx.configDir, 'sessions')), dir).split(path.sep);
+    if (ses.length === 1 && profiles.isValidName(ses[0]) && profiles.exists(ctx.configDir, ses[0])) return ses[0];
+    return null;
   }
-  if (env.KEYFLIP_ACCOUNT && profiles.isValidName(env.KEYFLIP_ACCOUNT)) return env.KEYFLIP_ACCOUNT;
   try {
     const identity = await import('./identity.js');
     const id = await identity.resolveLive(ctx, { network: false });
@@ -89,7 +98,7 @@ async function hook(ctx, event, io, deps) {
   const account = await sessionAccount(ctx, env);
   if (event === 'session-start') {
     if (!account) return;
-    const p = await pace.pace(ctx, Object.assign({ cached: true }, deps.pace || {}));
+    const p = await pace.pace(ctx, Object.assign({ cached: true, desktopAccount: null }, deps.pace || {}));
     const row = p.accounts.filter(function (r) {
       return r.account === account;
     })[0];
@@ -107,7 +116,7 @@ async function hook(ctx, event, io, deps) {
     const text = data ? JSON.stringify(data) : input;
     const kind = pace.classify429(text);
     if (!kind || !account) return;
-    pace.noteLimit(ctx, account, kind, { source: 'hook' });
+    await pace.noteLimit(ctx, account, kind, { source: 'hook' });
     ledger.append(ctx, {
       kind: 'pace.limit',
       tool: 'claude',
@@ -141,7 +150,7 @@ async function paceCli(ctx, rest, io, deps) {
     if (!profiles.exists(ctx.configDir, account)) return io.fail("no saved account '" + account + "'");
     let r;
     try {
-      r = pace.noteLimit(ctx, account, kind, { source: 'cli' });
+      r = await pace.noteLimit(ctx, account, kind, { source: 'cli' });
     } catch (e) {
       return io.fail(e.message);
     }

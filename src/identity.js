@@ -611,6 +611,27 @@ function inUseAccounts(ctx, opts) {
     });
     if (running) why[n] = 'a parallel session (keyflip run) is using it';
   });
+  // Runner jobs on an account (`keyflip run --account`): Claude may renew that login inside the job's
+  // directory, so keyflip must not renew the saved copy under it.
+  const jobsDir = path.join(ctx.configDir, 'runner', 'jobs');
+  let jobFiles = [];
+  try {
+    jobFiles = fs.readdirSync(jobsDir);
+  } catch (e) {
+    jobFiles = [];
+  }
+  jobFiles.forEach(function (f) {
+    if (!/^j-[0-9a-f-]+\.json$/.test(f)) return;
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(jobsDir, f), 'utf8'));
+      if (!j || !j.account || why[j.account] || !profiles.exists(ctx.configDir, j.account)) return;
+      if (j.state !== 'running' && j.state !== 'queued') return;
+      if (j.pid && !alive(j.pid)) return;
+      why[j.account] = 'a keyflip run job runs on it';
+    } catch (e) {
+      /* unreadable record: skip */
+    }
+  });
   return { names: Object.keys(why), why: why };
 }
 

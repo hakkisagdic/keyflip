@@ -1643,9 +1643,13 @@ keyflip quota --live         # every provider: a reading with source and age, or
   minutes. Both come from the logs of jobs that ended (read by the agent) or
   from the plugin's `StopFailure` hook, and land in the ledger as `pace.limit`.
 - **Account directories.** `~/.config/keyflip/accounts/<account>/claude`
-  holds that account's CLI login (`0600`). The newer of the saved login and
-  the directory's copy wins, and a renewed login is only ever written back to
-  the same account.
+  holds that account's CLI login (`0600`). A job runs where the login already
+  lives: on the live CLI account it shares `~/.claude`, on an account a
+  parallel session uses it shares that session's directory, so one refresh
+  token never has two holders. The newer copy wins, keyflip does not renew a
+  login while a job runs on it, and a renewed login is written back only to
+  the same account. `ANTHROPIC_BASE_URL` never reaches the job, and a
+  `settings.json` that routes to a gateway refuses it.
 - **The desktop app** stays on one account. `keyflip pace` says when to move it
   and to which account; you or the switch flow make the move.
 - **keyflip's agent** (`keyflip agent run`, every 10 minutes) reads health,

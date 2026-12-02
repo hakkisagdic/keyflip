@@ -2,6 +2,8 @@
 // orphans-at-risk|serve|install|uninstall|service`) and the ledger (`keyflip ledger query`).
 // `keyflip run <account>` (a parallel Claude session) stays in cli.js: isRunnerInvocation tells them apart.
 import os from 'os';
+import fs from 'fs';
+import path from 'path';
 import * as runner from './runner.js';
 import * as ledger from './ledger.js';
 import * as pace from './pace.js';
@@ -132,9 +134,23 @@ async function startOnAccount(ctx, f, cmd, deps) {
   }
   let rec;
   try {
-    const dir = accountdir.prepare(ctx, account, { run: deps.run }).dir;
-    const env = accountdir.envFor(ctx, account, deps.env || process.env);
+    // The same directory→account rules a switch honours (keyflip policy).
+    const policy = deps.policy || (await import('./policy.js'));
+    const pol = policy.evaluate(ctx, { cwd: path.resolve(f.cwd || process.cwd()), account: account });
+    if (pol && pol.allowed === false) throw new Error("policy denies account '" + account + "' here: " + pol.reason);
+    // Claude Code settings that route to a gateway would carry this account's login there.
+    const routed = accountdir.gatewayRouting(deps.settingsPath || ctx.claudeSettingsPath);
+    if (routed)
+      throw new Error(
+        'Claude Code settings route requests elsewhere (' +
+          routed +
+          '): a subscription login is not sent to a gateway; end the provider/failover mode first',
+      );
+    const home = await accountdir.homeFor(ctx, account, { inUseAccounts: deps.inUseAccounts });
+    if (home.mode === 'own') accountdir.prepare(ctx, account, { run: deps.run });
+    const env = accountdir.envForHome(ctx, home, deps.env || process.env);
     env.KEYFLIP_ACCOUNT = account;
+    if (home.mode !== 'own') reason += '; shares the login where it already lives (' + home.why + ')';
     rec = await submit(ctx, {
       owner: f.owner || 'claude:' + (f.label ? String(f.label).replace(/[\r\n\0]/g, ' ') : 'account-' + account),
       cmd: cmd,
@@ -145,13 +161,13 @@ async function startOnAccount(ctx, f, cmd, deps) {
       criticalLock: f['critical-lock'],
       env: env,
       account: account,
-      accountDir: dir,
+      accountDir: home.dir,
     });
   } catch (e) {
-    pace.release(ctx, token, null);
+    await pace.release(ctx, token, null);
     throw e;
   }
-  pace.release(ctx, token, rec && rec.id);
+  await pace.release(ctx, token, rec && rec.id);
   return { job: rec, account: account, reason: reason };
 }
 
@@ -172,8 +188,11 @@ async function startOnFallback(ctx, f, cmd, deps, why) {
   session.AUTH_OVERRIDE_ENV_VARS.forEach(function (k) {
     delete base[k];
   });
-  delete base.CLAUDE_CONFIG_DIR;
-  const env = Object.assign(base, penv, { KEYFLIP_FALLBACK: name });
+  // An empty config directory of its own: no Claude login exists where the fallback job runs, so the
+  // provider's key is the only credential it can send.
+  const fdir = path.join(ctx.configDir, 'fallback', name, 'claude');
+  fs.mkdirSync(fdir, { recursive: true, mode: 0o700 });
+  const env = Object.assign(base, penv, { KEYFLIP_FALLBACK: name, CLAUDE_CONFIG_DIR: fdir });
   const submit = deps.submit || runner.submit;
   const rec = await submit(ctx, {
     owner: f.owner || 'claude:fallback-' + name,

@@ -126,47 +126,64 @@ function pruneState(st, nowMs, s) {
 
 // ---- 429 classification -----------------------------------------------------------------------------
 
-// 'quota' (a spent 5 h / weekly / model pool), 'rate' (requests per minute) or null. Quota wins when a
-// message carries both (a usage-limit message is usually also a 429).
+// 'quota' (a spent 5 h / weekly / model pool), 'rate' (requests per minute) or null. Only Claude's own
+// error lines count, so a job whose output merely mentions "limit reached" or "resets at" is not
+// mistaken for a spent account. Quota wins when a line carries both.
 function classify429(text) {
   const s = String(text || '');
   if (!s) return null;
   if (
-    /usage limit|limit reached|limit will reset|weekly limit|5-hour limit|session limit|out of (?:extra )?usage|rate_limit_error.{0,80}(?:usage|quota)|quota (?:exceeded|exhausted)|resets? (?:at|on|in) /i.test(
+    /Claude AI usage limit reached|You(?:'ve| have) (?:hit|reached) your (?:weekly |5-hour |session |opus |fable |sonnet )?(?:usage )?limit|(?:usage|weekly|5-hour) limit reached|"type"\s*:\s*"rate_limit_error"[^\n]{0,200}(?:usage limit|quota)/i.test(
       s,
     )
   )
     return 'quota';
-  if (/rate[ _-]?limit|too many requests|requests per minute|\b429\b|overloaded_error|slow down/i.test(s))
+  if (
+    /API Error:?\s*429|"type"\s*:\s*"rate_limit_error"|"type"\s*:\s*"overloaded_error"|429 Too Many Requests/i.test(s)
+  )
     return 'rate';
   return null;
 }
 
+// Every writer of pace-state.json takes the same lock as the picker, so a reservation or a 429 mark
+// is never lost to a concurrent read-modify-write.
+async function withStateLock(ctx, fn, deps) {
+  const lock = (deps && deps.lock) || (await import('./lock.js'));
+  const held = await lock.acquire(ctx.configDir, { resource: 'pace-pick', timeoutMs: 15000 });
+  try {
+    return await fn();
+  } finally {
+    held.release();
+  }
+}
+
 // Record a 429 against an account. quota -> rests until untilMs (the pool's reset when known, else
 // the 5 h window); rate -> no new start on it for rateBackoffSeconds.
-function noteLimit(ctx, account, kind, opts) {
+async function noteLimit(ctx, account, kind, opts) {
   opts = opts || {};
   const s = settings(ctx, opts);
   const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
   if (!_profiles.isValidName(account)) throw new Error("invalid account name: '" + account + "'");
   if (kind !== 'quota' && kind !== 'rate') throw new Error("kind must be 'quota' or 'rate'");
-  const st = pruneState(readState(ctx), nowMs, s);
-  if (kind === 'quota') {
-    const until = msOf(opts.untilMs) || nowMs + 5 * HOUR_MS;
-    st.spent[account] = { untilMs: until, at: new Date(nowMs).toISOString(), source: opts.source || null };
-  } else {
-    st.rate[account] = {
-      untilMs: nowMs + s.rateBackoffSeconds * 1000,
-      at: new Date(nowMs).toISOString(),
-      source: opts.source || null,
+  return withStateLock(ctx, async function () {
+    const st = pruneState(readState(ctx), nowMs, s);
+    if (kind === 'quota') {
+      const until = msOf(opts.untilMs) || nowMs + 5 * HOUR_MS;
+      st.spent[account] = { untilMs: until, at: new Date(nowMs).toISOString(), source: opts.source || null };
+    } else {
+      st.rate[account] = {
+        untilMs: nowMs + s.rateBackoffSeconds * 1000,
+        at: new Date(nowMs).toISOString(),
+        source: opts.source || null,
+      };
+    }
+    writeState(ctx, st);
+    return {
+      account: account,
+      kind: kind,
+      until: new Date(kind === 'quota' ? st.spent[account].untilMs : st.rate[account].untilMs).toISOString(),
     };
-  }
-  writeState(ctx, st);
-  return {
-    account: account,
-    kind: kind,
-    until: new Date(kind === 'quota' ? st.spent[account].untilMs : st.rate[account].untilMs).toISOString(),
-  };
+  });
 }
 
 // ---- burn rate from the usage history ---------------------------------------------------------------
@@ -232,6 +249,7 @@ async function readAccounts(ctx, opts) {
           lastGood: e.usage || e.lastGood || null,
           lastGoodAt: e.usage ? e.at : e.lastGoodAt,
           readAt: e.usage ? e.at : null,
+          cached: true,
         };
       });
     } else {
@@ -251,7 +269,7 @@ async function readAccounts(ctx, opts) {
   return names.map(function (name) {
     const info = infos[name] || null;
     let u = info && info.usage ? info.usage : null;
-    let source = u ? 'live' : null;
+    let source = u ? (info.cached ? 'cached' : 'live') : null;
     let readAt = info && info.readAt ? msOf(info.readAt) : null;
     // A recent last-good reading (throttled endpoint) still counts: use only rises inside a window.
     if (!u && info && info.lastGood && typeof info.lastGoodAt === 'number' && nowMs - info.lastGoodAt < HOUR_MS) {
@@ -524,9 +542,8 @@ function desktopAdvice(rows, current) {
 
 // ---- the whole answer -------------------------------------------------------------------------------
 
-// { at, settings, accounts:[rows], pick, desktop, running }. deps: infos, jobs, desktopAccount,
-// history, fetch, cached, nowMs, model.
-async function pace(ctx, deps) {
+// The slow part (readings: possibly the network; history; the desktop account), done outside any lock.
+async function gather(ctx, deps) {
   deps = deps || {};
   const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
   const s = settings(ctx, deps.settings);
@@ -539,27 +556,39 @@ async function pace(ctx, deps) {
       samples = [];
     }
   }
-  const st = pruneState(deps.state || readState(ctx), nowMs, s);
-  const rows = compute(readings, {
-    nowMs: nowMs,
-    settings: s,
-    burns: burnRates(samples, nowMs, s.burnWindowHours),
+  let current = deps.desktopAccount;
+  if (current === undefined) current = await defaultDesktop(ctx);
+  return { nowMs: nowMs, settings: s, readings: readings, samples: samples, desktopAccount: current };
+}
+
+// The fast part: the state file, the running jobs, the model and the pick.
+async function decide(ctx, g, deps) {
+  deps = deps || {};
+  const st = pruneState(deps.state || readState(ctx), g.nowMs, g.settings);
+  const rows = compute(g.readings, {
+    nowMs: g.nowMs,
+    settings: g.settings,
+    burns: burnRates(g.samples, g.nowMs, g.settings.burnWindowHours),
     state: st,
     model: deps.model,
   });
   const jobs = deps.jobs || (await defaultJobs(ctx));
   const load = loadOf(jobs, st.starts);
-  let current = deps.desktopAccount;
-  if (current === undefined) current = await defaultDesktop(ctx);
   return {
     schemaVersion: 1,
-    at: new Date(nowMs).toISOString(),
-    settings: s,
+    at: new Date(g.nowMs).toISOString(),
+    settings: g.settings,
     accounts: rows,
     running: load,
-    next: pick(rows, load, { settings: s, state: st, nowMs: nowMs }),
-    desktop: desktopAdvice(rows, current),
+    next: pick(rows, load, { settings: g.settings, state: st, nowMs: g.nowMs }),
+    desktop: desktopAdvice(rows, g.desktopAccount),
   };
+}
+
+// { at, settings, accounts:[rows], next, desktop, running }. deps: infos, jobs, desktopAccount,
+// history, fetch, cached, nowMs, model.
+async function pace(ctx, deps) {
+  return decide(ctx, await gather(ctx, deps), deps);
 }
 
 async function defaultJobs(ctx) {
@@ -571,51 +600,56 @@ async function defaultJobs(ctx) {
   }
 }
 
+// The desktop app's account from its config only: never the Keychain (no dialog from a background loop
+// or a session-start hook, and no wait on one).
 async function defaultDesktop(ctx) {
   if (!ctx.appDataDir) return null;
   try {
     const appauth = await import('./appauth.js');
-    return appauth.activeProfileName(ctx) || null;
+    return appauth.activeProfileName(Object.assign({}, ctx, { safeStoragePassword: null })) || null;
   } catch {
     return null;
   }
 }
 
 // Pick and reserve under one lock, so two `keyflip run --account auto` started in the same second do
-// not both land on the same account. The reservation counts as a running job until the runner records
-// the job (attachJob) or startHoldSeconds pass.
+// not both land on the same account. The readings are taken before the lock; the state, the jobs and
+// the pick inside it. The reservation counts as a running job until the runner records the job
+// (release with its id) or startHoldSeconds pass.
 async function reserve(ctx, deps) {
   deps = deps || {};
-  const lock = deps.lock || (await import('./lock.js'));
-  const held = await lock.acquire(ctx.configDir, { resource: 'pace-pick', timeoutMs: 15000 });
-  try {
-    const p = await pace(ctx, deps);
-    if (!p.next.account) return { account: null, reason: p.next.reason, pace: p };
-    const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
-    const st = pruneState(readState(ctx), nowMs, settings(ctx, deps.settings));
-    const token = nowMs.toString(36) + '-' + process.pid + '-' + Math.random().toString(36).slice(2, 8);
-    st.starts.push({ account: p.next.account, atMs: nowMs, token: token, jobId: null });
-    writeState(ctx, st);
-    return { account: p.next.account, reason: p.next.reason, token: token, pace: p };
-  } finally {
-    held.release();
-  }
+  const g = await gather(ctx, deps);
+  return withStateLock(
+    ctx,
+    async function () {
+      const p = await decide(ctx, g, Object.assign({}, deps, { state: undefined }));
+      if (!p.next.account) return { account: null, reason: p.next.reason, pace: p };
+      const st = pruneState(readState(ctx), g.nowMs, g.settings);
+      const token = g.nowMs.toString(36) + '-' + process.pid + '-' + Math.random().toString(36).slice(2, 8);
+      st.starts.push({ account: p.next.account, atMs: g.nowMs, token: token, jobId: null });
+      writeState(ctx, st);
+      return { account: p.next.account, reason: p.next.reason, token: token, pace: p };
+    },
+    deps,
+  );
 }
 
 // The job is on record now (the runner counts it): the reservation stops counting. A failed start
 // drops the reservation.
-function release(ctx, token, jobId) {
+async function release(ctx, token, jobId) {
   if (!token) return;
   try {
-    const st = readState(ctx);
-    st.starts = st.starts.filter(function (x) {
-      if (x.token !== token) return true;
-      if (jobId) x.jobId = jobId;
-      return !!jobId;
+    await withStateLock(ctx, async function () {
+      const st = readState(ctx);
+      st.starts = st.starts.filter(function (x) {
+        if (x.token !== token) return true;
+        if (jobId) x.jobId = jobId;
+        return !!jobId;
+      });
+      writeState(ctx, st);
     });
-    writeState(ctx, st);
   } catch {
-    /* best effort */
+    /* best effort: the reservation expires by itself */
   }
 }
 
@@ -684,6 +718,8 @@ export {
   noteLimit,
   burnRates,
   readAccounts,
+  gather,
+  decide,
   paceOne,
   compute,
   loadOf,

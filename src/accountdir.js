@@ -1,18 +1,26 @@
 // One isolated Claude Code config directory per saved account: <configDir>/accounts/<acct>/claude.
 //
-// A headless job on account A runs the OFFICIAL `claude` binary with CLAUDE_CONFIG_DIR pointing here,
-// so jobs on different accounts run at the same time and nothing is switched: the machine's live
-// login (~/.claude), the desktop app and every other terminal stay where they are. There is no proxy,
+// A headless job on account A runs the OFFICIAL `claude` binary with CLAUDE_CONFIG_DIR pointing at A's
+// home, so jobs on different accounts run at the same time and nothing is switched. There is no proxy,
 // no per-request token injection and no request rewriting: one official client process per account.
 //
-// Credentials. The directory is seeded with the account's saved CLI login (.credentials.json, 0600;
-// on macOS Claude may move it into its own Keychain item, named from a hash of this directory). The
-// newer of the two copies wins, by the access token's expiry, and a renewed login is only ever written
-// back to the SAME account: the directory's copy to that account's saved login, the saved login to that
-// account's directory. Never across accounts.
+// One login, one holder. A refresh token is single-use: two holders of the same login that renew it
+// independently log each other out. So an account runs where its login already lives:
+//   live     the account is the machine's live CLI login: the job shares ~/.claude (no copy is made);
+//   session  a parallel session (`keyflip run <name>`) is using it: the job shares that session's dir;
+//   own      otherwise its own directory here, seeded from the saved login.
+// While a job runs on an account, keyflip's own renewal leaves that saved login alone
+// (identity.inUseAccounts counts runner jobs).
+//
+// Credentials in the own directory. Claude keeps them in .credentials.json (0600) and, on macOS, may
+// move them into its Keychain item named from a hash of the directory. Both copies are read and the
+// newer one (by the access token's expiry) is what the directory holds; a stale Keychain copy is
+// removed when keyflip writes a newer login, so the two never disagree. A renewed login is written back
+// only to the SAME account, and only after the directory's identity (.claude.json oauthAccount) is
+// checked against that account: a directory signed in to someone else is never saved anywhere.
 //
 // Shared, read-mostly items (settings.json, CLAUDE.md, skills, commands, agents) follow the user in
-// through the same manifest-tracked links the parallel session uses (session.js).
+// through the same manifest-tracked links the parallel session uses (session.js), set up once.
 import fs from 'fs';
 import path from 'path';
 import * as profiles from './profiles.js';
@@ -20,7 +28,10 @@ import * as session from './session.js';
 import * as claudeCfg from './claude.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _login from './login.js';
+import { run as execRun } from './exec.js';
 import { atomicWrite } from './fsutil.js';
+
+const MANIFEST = '.keyflip-shared.json';
 
 function accountsRoot(ctx) {
   return path.join(ctx.configDir, 'accounts');
@@ -50,10 +61,61 @@ function oauthBlob(blob) {
   }
 }
 
-// The credential the directory holds now: the plaintext file, or (macOS) the hashed Keychain item.
+function platformOf(ctx, opts) {
+  return (opts && opts.platform) || ctx.platform || process.platform;
+}
+function runOf(opts) {
+  return opts && opts.run !== undefined ? opts.run : execRun;
+}
+
+// Both copies the directory may hold: { file, keychain } (each a blob or null).
+function dirCopies(ctx, dir, opts) {
+  let file = null;
+  try {
+    file = _login.validBlob(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'));
+  } catch {
+    file = null;
+  }
+  let keychain = null;
+  const run = runOf(opts);
+  if (platformOf(ctx, opts) === 'darwin' && run) {
+    try {
+      const r = run(
+        '/usr/bin/security',
+        ['find-generic-password', '-s', _login.isoKeychainService(dir), '-w'],
+        undefined,
+        {
+          timeoutMs: 8000,
+        },
+      );
+      if (r && r.code === 0 && r.stdout) keychain = _login.validBlob(String(r.stdout).trim());
+    } catch {
+      keychain = null;
+    }
+  }
+  return { file: file, keychain: keychain };
+}
+
+// The newer of the directory's copies.
 function dirCredential(ctx, dir, opts) {
-  opts = opts || {};
-  return _login.readIsolatedCredential(dir, { run: opts.run, platform: opts.platform || ctx.platform });
+  const c = dirCopies(ctx, dir, opts);
+  if (c.file && c.keychain) return expiresOf(c.keychain) > expiresOf(c.file) ? c.keychain : c.file;
+  return c.file || c.keychain;
+}
+
+// The identity the directory is signed in to (.claude.json oauthAccount), and whether it is `name`.
+function identityOf(dir) {
+  const cfg = claudeCfg.readConfig(path.join(dir, '.claude.json')) || {};
+  return cfg.oauthAccount && typeof cfg.oauthAccount === 'object' ? cfg.oauthAccount : null;
+}
+function sameAccount(ctx, name, acct) {
+  const meta = profiles.read(ctx.configDir, name) || {};
+  const want = meta.oauthAccount || null;
+  if (!want || !acct) return null; // cannot tell
+  if (want.accountUuid && acct.accountUuid) return want.accountUuid === acct.accountUuid;
+  if (want.emailAddress && acct.emailAddress)
+    return String(want.emailAddress).toLowerCase() === String(acct.emailAddress).toLowerCase();
+  return null;
 }
 
 // Can this account run headless at all? It needs a saved CLI OAuth login.
@@ -67,8 +129,28 @@ function runnable(ctx, name) {
   return oauthBlob(blob);
 }
 
-// Create or refresh the account's directory. Returns { dir, wrote } where wrote says whether the saved
-// login was written into the directory (false when the directory already held a newer one).
+// Where a job on `name` runs: { mode: 'live'|'session'|'own', dir } (dir null for live: ~/.claude).
+async function homeFor(ctx, name, opts) {
+  opts = opts || {};
+  let why = {};
+  try {
+    const identity = await import('./identity.js');
+    why = (opts.inUseAccounts || identity.inUseAccounts)(ctx).why || {};
+  } catch {
+    why = {};
+  }
+  const w = why[name] || '';
+  if (/live/.test(w)) return { mode: 'live', dir: null, why: w };
+  if (/parallel session/.test(w)) return { mode: 'session', dir: session.sessionDir(ctx, name), why: w };
+  return { mode: 'own', dir: dirOf(ctx, name), why: null };
+}
+
+function removeKeychainCopy(ctx, dir, opts) {
+  _login.cleanIsolatedKeychain(dir, { platform: platformOf(ctx, opts), run: runOf(opts) });
+}
+
+// Create or refresh the account's own directory. Returns { dir, wrote }: wrote says whether the saved
+// login was written in (false when the directory already held a newer login of the same account).
 function prepare(ctx, name, opts) {
   opts = opts || {};
   const stored = ctx.store.getProfile(name);
@@ -76,35 +158,83 @@ function prepare(ctx, name, opts) {
     throw new Error("account '" + name + "' has no saved CLI login — run 'keyflip add' while signed in to it");
   if (!oauthBlob(stored)) throw new Error("account '" + name + "' has an unreadable CLI login — re-add the account");
   const dir = dirOf(ctx, name);
+  const fresh = !fs.existsSync(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // A directory signed in to another identity (a removed and re-added name, a `claude /login` inside it)
+  // keeps nothing: the saved login of `name` replaces it.
+  const foreign = sameAccount(ctx, name, identityOf(dir)) === false;
+  const current = foreign ? null : dirCredential(ctx, dir, opts);
   let wrote = false;
-  const current = dirCredential(ctx, dir, opts);
   if (!current || expiresOf(stored) > expiresOf(current)) {
     atomicWrite(path.join(dir, '.credentials.json'), stored, 0o600);
+    removeKeychainCopy(ctx, dir, opts); // an older (or foreign) Keychain copy must not shadow it
     wrote = true;
   }
   const meta = profiles.read(ctx.configDir, name) || {};
   const cfgPath = path.join(dir, '.claude.json');
   const existing = claudeCfg.readConfig(cfgPath) || {};
+  let changed = existing.hasCompletedOnboarding !== true;
   existing.hasCompletedOnboarding = true;
-  if (meta.oauthAccount) existing.oauthAccount = meta.oauthAccount;
-  if (meta.userID) existing.userID = meta.userID;
-  claudeCfg.writeConfig(cfgPath, existing);
-  session.syncShared(ctx, dir, opts.share !== false, []);
+  if (meta.oauthAccount && (foreign || !existing.oauthAccount)) {
+    existing.oauthAccount = meta.oauthAccount;
+    changed = true;
+  }
+  if (meta.userID && (foreign || !existing.userID)) {
+    existing.userID = meta.userID;
+    changed = true;
+  }
+  if (changed) claudeCfg.writeConfig(cfgPath, existing);
+  // The shared links are set up once; re-linking under a running job would pull them away from it.
+  if (fresh || !fs.existsSync(path.join(dir, MANIFEST))) session.syncShared(ctx, dir, opts.share !== false, []);
   return { dir: dir, wrote: wrote };
 }
 
-// The job's environment: CLAUDE_CONFIG_DIR = the account's directory, and every variable that would
-// make claude skip the account's login (an API key, an OAuth token in the environment) removed.
+// The job's environment for a home (homeFor): the config directory set (or, for the live login, left
+// at its default), and every variable that would carry the login elsewhere or replace it removed: an
+// API key or OAuth token in the environment, and ANTHROPIC_BASE_URL (a subscription token must never
+// go to a gateway).
+function envForHome(ctx, home, baseEnv) {
+  const base = Object.assign({}, baseEnv || process.env);
+  if (home.mode === 'live') {
+    session.AUTH_OVERRIDE_ENV_VARS.forEach(function (k) {
+      delete base[k];
+    });
+    delete base.ANTHROPIC_BASE_URL;
+    delete base.CLAUDE_CONFIG_DIR;
+    return base;
+  }
+  return session.sessionEnv(ctx, home.dir, base, { envOverrides: { ANTHROPIC_BASE_URL: null } }).env;
+}
+
 function envFor(ctx, name, baseEnv) {
-  return session.sessionEnv(ctx, dirOf(ctx, name), baseEnv || process.env).env;
+  return envForHome(ctx, { mode: 'own', dir: dirOf(ctx, name) }, baseEnv);
+}
+
+// A Claude Code settings file that routes requests to a gateway would carry the account's login there.
+function gatewayRouting(settingsPath) {
+  let cfg = null;
+  try {
+    cfg = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!cfg || typeof cfg !== 'object') return null;
+  if (cfg.apiKeyHelper) return 'apiKeyHelper is set';
+  const env = cfg.env && typeof cfg.env === 'object' ? cfg.env : {};
+  if (env.ANTHROPIC_BASE_URL) return 'env.ANTHROPIC_BASE_URL is set';
+  if (env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY) return 'an API key or token is set in env';
+  return null;
 }
 
 // After Claude renewed the login inside the directory, keep the saved login current. Only this
-// account's own saved login is ever written, and only by a newer credential that can still renew.
+// account's own saved login is ever written: the directory must be signed in to that account, and
+// only a newer credential that can still renew replaces it.
 function syncBack(ctx, name, opts) {
   const dir = dirOf(ctx, name);
   if (!fs.existsSync(dir)) return { account: name, result: 'no-dir' };
+  const same = sameAccount(ctx, name, identityOf(dir));
+  if (same === false) return { account: name, result: 'wrong-account' };
+  if (same === null) return { account: name, result: 'unverified' };
   const cur = dirCredential(ctx, dir, opts);
   if (!cur) return { account: name, result: 'no-credential' };
   let prev = null;
@@ -124,26 +254,90 @@ function syncBack(ctx, name, opts) {
   }
 }
 
-// Every account that has a directory, both ways (directory -> saved login, saved login -> directory).
-function syncAll(ctx, opts) {
-  let names = [];
+function dirNames(ctx) {
   try {
-    names = fs.readdirSync(accountsRoot(ctx)).filter(function (n) {
+    return fs.readdirSync(accountsRoot(ctx)).filter(function (n) {
       return profiles.isValidName(n) && profiles.exists(ctx.configDir, n);
     });
   } catch {
-    names = [];
+    return [];
   }
-  return names.map(function (n) {
-    const back = syncBack(ctx, n, opts);
-    let forward = null;
-    try {
-      forward = prepare(ctx, n, opts).wrote ? 'written' : 'current';
-    } catch (e) {
-      forward = 'error: ' + String((e && e.message) || e).slice(0, 120);
-    }
-    return { account: n, back: back.result, forward: forward };
+}
+
+// Directory -> saved login, for every account directory. Run BEFORE any renewal of the saved logins,
+// so a renewal never spends a refresh token a job has already rotated.
+function syncBackAll(ctx, opts) {
+  return dirNames(ctx).map(function (n) {
+    return syncBack(ctx, n, opts);
   });
 }
 
-export { accountsRoot, dirOf, prepare, envFor, syncBack, syncAll, runnable, expiresOf };
+// Saved login -> directory, for every account directory no job is using now.
+function syncForwardAll(ctx, opts) {
+  opts = opts || {};
+  const busy = opts.busy || {};
+  return dirNames(ctx).map(function (n) {
+    if (busy[n]) return { account: n, result: 'in-use' };
+    try {
+      return { account: n, result: prepare(ctx, n, opts).wrote ? 'written' : 'current' };
+    } catch (e) {
+      return { account: n, result: 'error', error: String((e && e.message) || e).slice(0, 120) };
+    }
+  });
+}
+
+function syncAll(ctx, opts) {
+  const back = syncBackAll(ctx, opts);
+  const fwd = syncForwardAll(ctx, opts);
+  return back.map(function (b, i) {
+    return { account: b.account, back: b.result, forward: fwd[i] ? fwd[i].result : null };
+  });
+}
+
+// The account is removed: its directory keeps no login (the credential file, its Keychain copy and the
+// identity go; conversation files a job wrote stay).
+function forget(ctx, name, opts) {
+  let dir;
+  try {
+    dir = dirOf(ctx, name);
+  } catch {
+    return false;
+  }
+  if (!fs.existsSync(dir)) return false;
+  try {
+    fs.rmSync(path.join(dir, '.credentials.json'), { force: true });
+  } catch {
+    /* ignore */
+  }
+  removeKeychainCopy(ctx, dir, opts);
+  try {
+    const cfgPath = path.join(dir, '.claude.json');
+    const cfg = claudeCfg.readConfig(cfgPath);
+    if (cfg) {
+      delete cfg.oauthAccount;
+      delete cfg.userID;
+      claudeCfg.writeConfig(cfgPath, cfg);
+    }
+  } catch {
+    /* ignore */
+  }
+  return true;
+}
+
+export {
+  accountsRoot,
+  dirOf,
+  homeFor,
+  prepare,
+  envFor,
+  envForHome,
+  gatewayRouting,
+  syncBack,
+  syncBackAll,
+  syncForwardAll,
+  syncAll,
+  forget,
+  runnable,
+  expiresOf,
+  dirCopies,
+};

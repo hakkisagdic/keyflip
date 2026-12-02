@@ -10,6 +10,7 @@ import * as _identity from './identity.js';
 import * as _livesince from './livesince.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _ledger from './ledger.js';
+import * as _accountdir from './accountdir.js';
 
 /**
  * Get the email of the currently logged-in Claude account.
@@ -467,6 +468,12 @@ function removeProfile(ctx, name) {
     /* none stored / keychain locked — the profile itself is already gone */
   }
   profiles.remove(ctx.configDir, name);
+  try {
+    // its job directory keeps no login of the removed account
+    _accountdir.forget(ctx, name, { run: /** @type {any} */ (ctx).run });
+  } catch (e) {
+    /* best effort: the saved login itself is already gone */
+  }
 }
 
 export {

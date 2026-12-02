@@ -1683,8 +1683,12 @@ keyflip quota --live         # her sağlayıcı: kaynağı ve yaşıyla bir okum
   eklentinin `StopFailure` kancasından gelir ve kütüğe `pace.limit` olarak
   yazılır.
 - **Hesap klasörleri.** `~/.config/keyflip/accounts/<hesap>/claude` o hesabın
-  CLI girişini (`0600`) tutar. Kayıtlı giriş ile klasördeki kopyadan yenisi
-  kazanır; yenilenen giriş yalnız aynı hesaba geri yazılır.
+  CLI girişini (`0600`) tutar. İş, girişin zaten bulunduğu yerde çalışır: canlı
+  CLI hesabında `~/.claude`'u, paralel oturumun kullandığı hesapta o oturumun
+  klasörünü paylaşır; böylece bir refresh token'ın iki sahibi olmaz. Yeni kopya
+  kazanır, iş koşarken keyflip o girişi yenilemez, yenilenen giriş yalnız aynı
+  hesaba geri yazılır. `ANTHROPIC_BASE_URL` işe geçmez; bir gateway'e yönlendiren
+  `settings.json` işi reddeder.
 - **Masaüstü uygulaması** tek hesapta kalır. `keyflip pace` ne zaman ve hangi
   hesaba geçmesi gerektiğini söyler; geçişi siz ya da geçiş akışı yapar.
 - **keyflip'in ajanı** (`keyflip agent run`, 10 dakikada bir) sağlığı, kotayı

@@ -157,12 +157,12 @@ test('pick: concurrent starts are spread, an account takes no more than its safe
   assert.strictEqual(third.account, null);
   assert.match(third.reason, /c: rest/);
   // the runner's own records count too, after the reservation is released to a job id
-  pace.release(ctx, both[0].token, 'j-1');
+  await pace.release(ctx, both[0].token, 'j-1');
   const st = pace.readState(ctx);
   assert.strictEqual(st.starts.filter((x) => !x.jobId).length, 1);
 });
 
-test('pick: an account with room for several jobs takes them; a rate-limited one is paced; a spent one rests', function () {
+test('pick: an account with room for several jobs takes them; a rate-limited one is paced; a spent one rests', async function () {
   const s = Object.assign({}, pace.DEFAULTS);
   const rows = pace.compute(
     [
@@ -180,7 +180,7 @@ test('pick: an account with room for several jobs takes them; a rate-limited one
     'big',
   );
   const ctx = seed(['r']);
-  pace.noteLimit(ctx, 'r', 'quota', { nowMs: NOW, untilMs: NOW + DAY });
+  await pace.noteLimit(ctx, 'r', 'quota', { nowMs: NOW, untilMs: NOW + DAY });
   const st = pace.readState(ctx);
   const rows2 = pace.compute(
     [{ account: 'r', runnable: true, used: 10, resetsAt: new Date(NOW + DAY).toISOString() }],
@@ -318,8 +318,11 @@ test('agent: the loop still renews and reads when the model cannot be reached', 
       renewed++;
       return { renewals: [{ kind: 'login-renewal', account: 'low' }] };
     },
-    syncDirs: function () {
+    syncBack: function () {
       synced++;
+      return [];
+    },
+    syncForward: function () {
       return [];
     },
     jobs: async function () {
@@ -407,12 +410,17 @@ test('agent: a job that ended on a spent-quota 429 rests its account for the nex
   const ctx = seed(['a']);
   const log = path.join(ctx.home, 'job.log');
   fs.writeFileSync(log, 'working...\nClaude AI usage limit reached|1764900000\n');
-  const r = sup.scanEndedJobs(ctx, {}, [{ id: 'j-1', account: 'a', state: 'exited', exitCode: 1, log: log }], NOW);
+  const r = await sup.scanEndedJobs(
+    ctx,
+    {},
+    [{ id: 'j-1', account: 'a', state: 'exited', exitCode: 1, log: log }],
+    NOW,
+  );
   assert.strictEqual(r.notes.length, 1);
   assert.strictEqual(r.notes[0].kind, 'quota');
   assert.ok(pace.readState(ctx).spent.a);
   // seen once: a second scan does not record it again
-  const again = sup.scanEndedJobs(
+  const again = await sup.scanEndedJobs(
     ctx,
     r.seen,
     [{ id: 'j-1', account: 'a', state: 'exited', exitCode: 1, log: log }],
@@ -484,7 +492,8 @@ test('keyflip state carries the agent last tick', async function () {
     nowMs: NOW,
     health: async () => ({ rows: [] }),
     renew: async () => ({ renewals: [] }),
-    syncDirs: () => [],
+    syncBack: () => [],
+    syncForward: () => [],
     jobs: async () => [],
     pace: async (c) => pace.pace(c, acceptanceDeps()),
     useModel: false,
@@ -516,10 +525,152 @@ test('run --account auto --fallback: when every account rests, the job runs on t
   assert.strictEqual(r.provider, 'keysmith-free');
   assert.strictEqual(seen[0].env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:8787');
   assert.strictEqual(seen[0].env.ANTHROPIC_AUTH_TOKEN, 'ks-free-key');
-  assert.ok(!('CLAUDE_CONFIG_DIR' in seen[0].env));
+  // an empty config directory of its own: no Claude login where the fallback runs
+  assert.strictEqual(seen[0].env.CLAUDE_CONFIG_DIR, path.join(ctx.configDir, 'fallback', 'keysmith-free', 'claude'));
+  assert.ok(!fs.existsSync(path.join(seen[0].env.CLAUDE_CONFIG_DIR, '.credentials.json')));
   ctx.store.setProfile('provider__keysmith-free', 'sk-ant-oat01-xxxxxxxxxxxxxxxx');
   await assert.rejects(
     runnercli.startOnAccount(ctx, { account: 'auto', fallback: 'keysmith-free' }, ['x'], deps),
     /subscription OAuth token/,
   );
+});
+
+test('review: a newer login in the macOS Keychain copy is saved; a stale Keychain copy is removed when a newer one is written', function () {
+  const ctx = seed(['a']);
+  ctx.platform = 'darwin';
+  const calls = [];
+  let keychain = null;
+  const run = function (bin, args) {
+    calls.push(args[0]);
+    if (args[0] === 'find-generic-password') return keychain ? { code: 0, stdout: keychain + '\n' } : { code: 44 };
+    if (args[0] === 'delete-generic-password') {
+      keychain = null;
+      return { code: 0 };
+    }
+    return { code: 1 };
+  };
+  const dir = accountdir.prepare(ctx, 'a', { run: run }).dir;
+  // Claude renewed inside the directory and kept the result in its Keychain item; the file is older
+  keychain = blob('a-kc', NOW + 4 * DAY);
+  assert.strictEqual(accountdir.syncBack(ctx, 'a', { run: run }).result, 'saved');
+  assert.strictEqual(ctx.store.getProfile('a'), keychain);
+  // keyflip renews the saved login later: the directory gets it and the older Keychain copy goes
+  ctx.store.setProfile('a', blob('a-new', NOW + 6 * DAY));
+  assert.strictEqual(accountdir.prepare(ctx, 'a', { run: run }).wrote, true);
+  assert.ok(calls.indexOf('delete-generic-password') !== -1);
+  assert.strictEqual(keychain, null);
+  assert.strictEqual(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'), blob('a-new', NOW + 6 * DAY));
+});
+
+test('review: a directory signed in to another identity is never saved, and is reset on the next prepare', function () {
+  const ctx = seed(['a']);
+  const dir = accountdir.prepare(ctx, 'a').dir;
+  fs.writeFileSync(
+    path.join(dir, '.claude.json'),
+    JSON.stringify({ hasCompletedOnboarding: true, oauthAccount: { emailAddress: 'someone-else@example.test' } }),
+  );
+  fs.writeFileSync(path.join(dir, '.credentials.json'), blob('other', NOW + 9 * DAY));
+  assert.strictEqual(accountdir.syncBack(ctx, 'a').result, 'wrong-account');
+  assert.strictEqual(ctx.store.getProfile('a'), blob('a'));
+  assert.strictEqual(
+    accountdir.prepare(ctx, 'a').wrote,
+    true,
+    'the foreign login is replaced, though it expires later',
+  );
+  assert.strictEqual(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'), blob('a'));
+  const cfg = JSON.parse(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8'));
+  assert.strictEqual(cfg.oauthAccount.emailAddress, 'a@example.test');
+});
+
+test('review: removing an account leaves no login in its job directory', async function () {
+  const core = await import('../src/core.js');
+  const ctx = seed(['a']);
+  const dir = accountdir.prepare(ctx, 'a').dir;
+  core.removeProfile(ctx, 'a');
+  assert.ok(!fs.existsSync(path.join(dir, '.credentials.json')));
+  const cfg = JSON.parse(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8'));
+  assert.ok(!cfg.oauthAccount);
+});
+
+test('review: an account with a running job is in use, so keyflip does not renew its saved login under it', async function () {
+  const identity = await import('../src/identity.js');
+  const ctx = seed(['a', 'b']);
+  const jobs = path.join(ctx.configDir, 'runner', 'jobs');
+  fs.mkdirSync(jobs, { recursive: true });
+  fs.writeFileSync(
+    path.join(jobs, 'j-20261202-000000-abcdef.json'),
+    JSON.stringify({ id: 'j-20261202-000000-abcdef', account: 'a', state: 'running', pid: process.pid }),
+  );
+  const iu = identity.inUseAccounts(ctx);
+  assert.match(iu.why.a, /keyflip run job/);
+  assert.ok(!iu.why.b);
+});
+
+test('review: the agent saves job-renewed logins before it renews, and renews before it writes directories', async function () {
+  const ctx = seed(['low', 'high', 'dark']);
+  const order = [];
+  await sup.tick(ctx, {
+    nowMs: NOW,
+    health: async () => ({ rows: [] }),
+    syncBack: () => order.push('back'),
+    renew: async () => (order.push('renew'), { renewals: [] }),
+    syncForward: () => order.push('forward'),
+    jobs: async () => [],
+    pace: async (c) => pace.pace(c, acceptanceDeps()),
+    useModel: false,
+  });
+  assert.deepStrictEqual(order, ['back', 'renew', 'forward']);
+});
+
+test('review: a job on the live login shares ~/.claude; a gateway in the environment or settings never gets the login', async function () {
+  const ctx = seed(['low', 'high', 'dark']);
+  const seen = [];
+  const fakeSubmit = async (c, spec) => (seen.push(spec), { id: 'j-20261202-000000-abcdef', state: 'running' });
+  const env = { PATH: '/usr/bin', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8787', CLAUDE_CONFIG_DIR: '/elsewhere' };
+  await runnercli.startOnAccount(ctx, { account: 'auto' }, ['true'], {
+    submit: fakeSubmit,
+    pace: acceptanceDeps(),
+    env: env,
+    inUseAccounts: () => ({ why: { low: 'the live login' } }),
+  });
+  assert.ok(!('CLAUDE_CONFIG_DIR' in seen[0].env), 'the live login is shared, not copied');
+  assert.ok(!('ANTHROPIC_BASE_URL' in seen[0].env));
+  assert.ok(!fs.existsSync(accountdir.dirOf(ctx, 'low')), 'no second copy of the live login');
+  await runnercli.startOnAccount(ctx, { account: 'auto' }, ['true'], {
+    submit: fakeSubmit,
+    pace: acceptanceDeps(),
+    env: env,
+    inUseAccounts: () => ({ why: {} }),
+  });
+  assert.strictEqual(seen[1].env.CLAUDE_CONFIG_DIR, accountdir.dirOf(ctx, 'low'));
+  assert.ok(!('ANTHROPIC_BASE_URL' in seen[1].env));
+  // Claude Code settings that route to a gateway: refused
+  fs.mkdirSync(path.dirname(ctx.claudeSettingsPath), { recursive: true });
+  fs.writeFileSync(ctx.claudeSettingsPath, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8787' } }));
+  await assert.rejects(
+    runnercli.startOnAccount(ctx, { account: 'auto' }, ['true'], { submit: fakeSubmit, pace: acceptanceDeps() }),
+    /route requests elsewhere/,
+  );
+});
+
+test('review: concurrent 429 marks and reservations are not lost', async function () {
+  const ctx = seed(['a', 'b', 'c']);
+  await Promise.all([
+    pace.noteLimit(ctx, 'a', 'quota', { nowMs: NOW }),
+    pace.noteLimit(ctx, 'b', 'rate', { nowMs: NOW }),
+    pace.noteLimit(ctx, 'c', 'quota', { nowMs: NOW }),
+  ]);
+  const st = pace.readState(ctx);
+  assert.ok(st.spent.a && st.rate.b && st.spent.c);
+  // a job whose own output only mentions a limit is not a spent account
+  assert.strictEqual(pace.classify429('test: expect "limit reached" message; resets at noon'), null);
+});
+
+test('review: the hook maps a parallel-session directory to its account and guesses none for an unknown one', async function () {
+  const ctx = seed(['a']);
+  assert.strictEqual(
+    await pacecli.sessionAccount(ctx, { CLAUDE_CONFIG_DIR: path.join(ctx.configDir, 'sessions', 'a') }),
+    'a',
+  );
+  assert.strictEqual(await pacecli.sessionAccount(ctx, { CLAUDE_CONFIG_DIR: path.join(ctx.home, 'other') }), null);
 });

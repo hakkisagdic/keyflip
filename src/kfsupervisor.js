@@ -90,7 +90,7 @@ async function modelEndpoint(ctx, deps) {
     };
   let key = null;
   try {
-    key = ctx.store.getProfile('provider__' + name);
+    key = ctx.store.getProfile(provider.keyStoreName(name));
   } catch {
     key = null;
   }
@@ -143,17 +143,17 @@ function tailOf(file) {
 }
 
 // Runner jobs on an account that ended since the last tick: a 429 in the log tail is recorded.
-function scanEndedJobs(ctx, seen, jobs, nowMs) {
+async function scanEndedJobs(ctx, seen, jobs, nowMs) {
   const notes = [];
   const next = Object.assign({}, seen || {});
-  (jobs || []).forEach(function (j) {
-    if (!j || !j.account || j.state === 'running' || j.state === 'queued' || next[j.id]) return;
+  for (const j of jobs || []) {
+    if (!j || !j.account || j.state === 'running' || j.state === 'queued' || next[j.id]) continue;
     next[j.id] = true;
-    if (j.exitCode === 0) return;
+    if (j.exitCode === 0) continue;
     const kind = pace.classify429(tailOf(j.log));
-    if (!kind) return;
+    if (!kind) continue;
     try {
-      const n = pace.noteLimit(ctx, j.account, kind, { nowMs: nowMs, source: 'job ' + j.id });
+      const n = await pace.noteLimit(ctx, j.account, kind, { nowMs: nowMs, source: 'job ' + j.id });
       ledger.append(ctx, {
         kind: 'pace.limit',
         tool: 'claude',
@@ -166,7 +166,7 @@ function scanEndedJobs(ctx, seen, jobs, nowMs) {
     } catch {
       /* an unknown account name: ignore */
     }
-  });
+  }
   // Keep the seen map small: only ids still on record.
   const ids = {};
   (jobs || []).forEach(function (j) {
@@ -202,7 +202,8 @@ function summaryText(p) {
 
 /**
  * One supervision pass. Each step is independent: a failing step is recorded and the next one runs.
- * deps: health(ctx), renew(ctx), syncDirs(ctx), pace(ctx), jobs(ctx), ask(ctx, text), nowMs, useModel.
+ * deps: health(ctx), syncBack(ctx), renew(ctx), syncForward(ctx), pace(ctx), jobs(ctx), ask(ctx, text), nowMs,
+ * useModel.
  */
 async function tick(ctx, deps) {
   deps = deps || {};
@@ -231,11 +232,16 @@ async function tick(ctx, deps) {
     }
   };
 
+  // In the background nothing asks the Keychain for the desktop app's key (no dialog, no wait on one).
+  const quiet = Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')
+    ? ctx
+    : Object.assign({}, ctx, { safeStoragePassword: null });
+
   // 1. health (read)
   const health = await step('health', async function () {
-    if (deps.health) return deps.health(ctx);
+    if (deps.health) return deps.health(quiet);
     const lh = await import('./loginhealth.js');
-    return lh.collect(ctx, {});
+    return lh.collect(quiet, {});
   });
   if (health) {
     const rows = health.rows || [];
@@ -248,17 +254,31 @@ async function tick(ctx, deps) {
     };
   }
 
-  // 2. renewals: never need a model
+  // 2. renewals, never needing a model. Order matters: a login a job renewed inside its directory is
+  // saved first, so the renewal below never spends a refresh token the job already rotated; then the
+  // saved logins are renewed (accounts with a running job are left alone); then directories no job is
+  // using get the newer saved login.
+  const back = await step('accountDirs', async function () {
+    return deps.syncBack ? deps.syncBack(ctx) : accountdir.syncBackAll(ctx, { run: deps.run });
+  });
   const ren = await step('renew', async function () {
-    if (deps.renew) return deps.renew(ctx);
+    if (deps.renew) return deps.renew(quiet);
     const lh = await import('./loginhealth.js');
-    return lh.renewTick(ctx, {});
+    return lh.renewTick(quiet, {});
   });
   if (ren) out.renewals = (ren.renewals || []).length;
-  const dirs = await step('accountDirs', async function () {
-    return deps.syncDirs ? deps.syncDirs(ctx) : accountdir.syncAll(ctx, { run: deps.run || execRun });
+  const fwd = await step('accountDirsForward', async function () {
+    if (deps.syncForward) return deps.syncForward(ctx);
+    let busy = {};
+    try {
+      const identity = await import('./identity.js');
+      busy = identity.inUseAccounts(quiet).why || {};
+    } catch {
+      busy = {};
+    }
+    return accountdir.syncForwardAll(ctx, { run: deps.run, busy: busy });
   });
-  if (dirs) out.accountDirs = dirs;
+  if (back || fwd) out.accountDirs = { back: back || [], forward: fwd || [] };
 
   // 3. 429s in jobs that ended
   const scanned = await step('limits', async function () {
@@ -268,7 +288,7 @@ async function tick(ctx, deps) {
       const runner = await import('./runner.js');
       jobs = runner.list(ctx, {});
     }
-    return scanEndedJobs(ctx, prev.seenJobs, jobs, nowMs);
+    return await scanEndedJobs(ctx, prev.seenJobs, jobs, nowMs);
   });
   if (scanned) out.limits = scanned.notes;
 
