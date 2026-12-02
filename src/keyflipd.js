@@ -163,6 +163,7 @@ function psCommand(pid, runner) {
 
 // A recorded daemon pid is that daemon only while the pid is alive AND runs `daemon run`: after a crash
 // or a reboot the pid may belong to another process, and a start must not be refused for it.
+// When `ps` cannot be read, the live pid is trusted (refusing a second daemon is the safer error).
 function daemonAlive(st, opts) {
   if (!st || !st.pid || !pidAlive(st.pid)) return false;
   if (st.pid === process.pid) return true;
@@ -835,14 +836,53 @@ function start(ctx, opts) {
   });
   const p = plistPath(home);
   const defaultDir = path.join(home, '.config', 'keyflip');
+  // A re-start (doctor suggests one for a dead or doubled daemon) has a plist and a record already, and
+  // the old jobs are folded: a failure must put that daemon back, or give the old jobs back.
+  let prevPlist = null;
+  try {
+    prevPlist = fs.readFileSync(p, 'utf8');
+  } catch {
+    prevPlist = null;
+  }
   const undoFiles = function () {
     try {
-      fs.rmSync(p, { force: true });
+      if (prevPlist !== null) fs.writeFileSync(p, prevPlist);
+      else fs.rmSync(p, { force: true });
       if (prev) atomicWrite(recordPath(ctx), JSON.stringify(prev, null, 2) + '\n', 0o600);
       else fs.rmSync(recordPath(ctx), { force: true });
     } catch {
       /* best effort */
     }
+  };
+  // After a failure: the previous daemon loaded again, else every job a previous start folded loaded
+  // again (as `stop` does). Returns what the machine is left with.
+  const recover = function () {
+    if (prevPlist !== null) {
+      const back = runner('launchctl', ['load', '-w', p]);
+      if ((!back || back.code === 0) && loaded(LABEL, runner)) return 'the previous daemon was loaded again';
+      runner('launchctl', ['unload', '-w', p]);
+      try {
+        fs.rmSync(p, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    const restored = [];
+    ((prev && prev.folded) || []).forEach(function (f) {
+      if (!f.wasLoaded || !fs.existsSync(f.plist)) return;
+      runner('launchctl', ['load', '-w', f.plist]);
+      restored.push(f.label);
+    });
+    if (prev) {
+      try {
+        fs.rmSync(recordPath(ctx), { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    return restored.length
+      ? 'the separate jobs were loaded again: ' + restored.join(', ')
+      : 'the separate jobs were left as they were';
   };
   try {
     fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -866,21 +906,18 @@ function start(ctx, opts) {
     fs.writeFileSync(p, buildPlist(c, { home: home, configDir: ctx.configDir !== defaultDir ? ctx.configDir : null }));
   } catch (e) {
     undoFiles();
-    return { ok: false, reason: 'write-failed', detail: e.message };
+    return { ok: false, reason: 'write-failed', detail: e.message + '; nothing was changed in launchd' };
   }
   runner('launchctl', ['unload', p]);
   const r = runner('launchctl', ['load', '-w', p]);
   if ((r && r.code !== 0) || !loaded(LABEL, runner)) {
     runner('launchctl', ['unload', '-w', p]);
     undoFiles();
+    const left = recover();
     return {
       ok: false,
       reason: 'load-failed',
-      detail:
-        'launchd did not take ' +
-        LABEL +
-        ((r && r.stderr && ': ' + String(r.stderr).trim()) || '') +
-        '; the old jobs were left as they were',
+      detail: 'launchd did not take ' + LABEL + ((r && r.stderr && ': ' + String(r.stderr).trim()) || '') + '; ' + left,
     };
   }
   toUnload.forEach(function (plist) {

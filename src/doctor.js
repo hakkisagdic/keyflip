@@ -875,6 +875,18 @@ function tokenRenewalCheck(ctx, add, opts) {
   } catch (e) {
     daemonRenews = false;
   }
+  // The separate refresh job is folded into a daemon that is not running: the fix is the daemon.
+  let foldedRefresh = null;
+  try {
+    foldedRefresh = _keyflipd.foldedReason(ctx, _schedule.REFRESH_LABEL);
+  } catch (e) {
+    foldedRefresh = null;
+  }
+  if (!daemonRenews && foldedRefresh) {
+    issues.push('the refresh job is folded into keyflipd, which is not running');
+    fixes.push('keyflip daemon logs; keyflip daemon start');
+    return add('token renewal', failedAccounts.length ? false : 'warn', issues.join('; '), fixes.join(' · '));
+  }
   if (daemonRenews) {
     const last = _oauth.lastRefreshRunAt(ctx);
     const age = last ? now - Date.parse(last) : null;

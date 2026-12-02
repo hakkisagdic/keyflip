@@ -832,3 +832,38 @@ test('doctor: token renewal counts keyflipd refresh-due as the renewal job', asy
   assert.strictEqual(c.ok, true, JSON.stringify(c));
   assert.match(c.detail, /keyflipd/);
 });
+
+test('daemon start again: a failed re-start puts the old daemon back, else gives the folded jobs back', function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const la = path.join(ctx.home, 'Library', 'LaunchAgents');
+  fs.mkdirSync(la, { recursive: true });
+  fs.writeFileSync(path.join(la, 'com.keyflip.refresh-daemon.plist'), '<plist/>');
+  const loadedSet = new Set(['com.keyflip.refresh-daemon']);
+  let daemonLoads = 'ok'; // 'ok' | 'fail'
+  const run = function (cmd, args) {
+    const label = args[1] && path.basename(args[args.length - 1], '.plist');
+    if (cmd === 'launchctl' && args[0] === 'list')
+      return loadedSet.has(args[1]) ? { code: 0, stdout: '"Label" = "' + args[1] + '";' } : { code: 113, stdout: '' };
+    if (cmd === 'launchctl' && args[0] === 'unload') loadedSet.delete(label);
+    if (cmd === 'launchctl' && args[0] === 'load') {
+      if (label === d.LABEL && daemonLoads === 'fail') return { code: 5, stdout: '', stderr: 'Load failed' };
+      loadedSet.add(label);
+    }
+    return { code: 0, stdout: '' };
+  };
+  const script = path.join(ctx.home, 'keyflip.js');
+  fs.writeFileSync(script, '');
+  const o = { run: run, platform: 'darwin', script: script, execPath: process.execPath };
+  assert.strictEqual(d.start(ctx, o).ok, true);
+  assert.deepStrictEqual([...loadedSet].sort(), [d.LABEL]);
+  const firstPlist = fs.readFileSync(d.plistPath(ctx.home), 'utf8');
+  // launchd refuses every load of the daemon now: the folded job comes back, the record goes
+  daemonLoads = 'fail';
+  const r = d.start(ctx, o);
+  assert.strictEqual(r.ok, false);
+  assert.match(r.detail, /separate jobs were loaded again: com\.keyflip\.refresh-daemon/);
+  assert.ok(loadedSet.has('com.keyflip.refresh-daemon'), 'renewals keep running');
+  assert.strictEqual(d.readRecord(ctx), null);
+  assert.strictEqual(fs.existsSync(d.plistPath(ctx.home)), false);
+  assert.ok(firstPlist.length > 0);
+});
