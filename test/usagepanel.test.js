@@ -57,7 +57,7 @@ function quotaRows() {
   return [
     {
       tool: 'claude',
-      account: 'freeskynet',
+      account: 'acct-one',
       pool: 'weekly',
       used: 40,
       left: 60,
@@ -68,7 +68,7 @@ function quotaRows() {
     },
     {
       tool: 'claude',
-      account: 'hakkisagdic',
+      account: 'acct-two',
       pool: 'weekly',
       used: 100,
       left: 0,
@@ -79,7 +79,7 @@ function quotaRows() {
     },
     {
       tool: 'claude',
-      account: 'yahoo',
+      account: 'acct-three',
       pool: '5h',
       used: null,
       left: null,
@@ -180,10 +180,10 @@ const BASE = {
     { id: 'kilo-gateway', kind: 'http', disabled: false, hasKey: true },
   ],
   kiro: {
-    accounts: ['freeskynet2026', 'hakkisagdic'],
+    accounts: ['kiro-one', 'acct-two'],
     keys: [
-      { account: 'freeskynet2026', present: true },
-      { account: 'hakkisagdic', present: false },
+      { account: 'kiro-one', present: true },
+      { account: 'acct-two', present: false },
     ],
   },
   snapshot: false,
@@ -258,7 +258,7 @@ test('keyflip and keysmith readers: quota rows and x-ratelimit headers parse int
   const claude = p.rows.filter((r) => r.provider === 'claude');
   assert.deepStrictEqual(
     claude.map((r) => r.account),
-    ['freeskynet', 'hakkisagdic', 'yahoo'],
+    ['acct-one', 'acct-two', 'acct-three'],
   );
   assert.strictEqual(claude[1].state, 'out');
   assert.strictEqual(p.rows.find((r) => r.provider === 'codex').state, 'near');
@@ -284,9 +284,9 @@ test('panel: every provider of the item has a row, each with a reading or a reas
   const kiro = p.rows.filter((r) => r.provider === 'kiro');
   assert.deepStrictEqual(
     kiro.map((r) => r.account),
-    ['kiro-ide', 'kiro-cli', 'freeskynet2026', 'hakkisagdic', 'api-key:freeskynet2026', 'api-key:hakkisagdic'],
+    ['kiro-ide', 'kiro-cli', 'kiro-one', 'acct-two', 'api-key:kiro-one', 'api-key:acct-two'],
   );
-  assert.match(kiro.find((r) => r.account === 'api-key:hakkisagdic').reason, /^no key/);
+  assert.match(kiro.find((r) => r.account === 'api-key:acct-two').reason, /^no key/);
   assert.match(p.rows.find((r) => r.provider === 'mistral').reason, /^no key: keysmith source mistral has no key set/);
   assert.match(
     p.rows.find((r) => r.provider === 'groq').reason,
@@ -298,7 +298,7 @@ test('panel: every provider of the item has a row, each with a reading or a reas
     p.providers.map((x) => x.id).slice(0, panel.PROVIDERS.length),
     panel.PROVIDERS.map((x) => x.id),
   );
-  assert.strictEqual(p.providers.find((x) => x.id === 'claude').critical.account, 'hakkisagdic');
+  assert.strictEqual(p.providers.find((x) => x.id === 'claude').critical.account, 'acct-two');
 });
 
 test('panel: with CodexBar absent its providers say "codexbar not installed" and nothing crashes', async function () {
@@ -572,9 +572,9 @@ test('menu bar: one line per provider with its critical pool, accounts below, pa
   const ctx = makeCtx();
   const p = await panel.collect(ctx, Object.assign({}, BASE, { codexbar: cbState({ kiro: fixture('kiro.json')[0] }) }));
   const text = panel.renderXbar(p, {
-    accounts: [{ account: 'freeskynet', recommendation: 'take more', hoursToReset: 50 }],
-    next: { account: 'freeskynet', reason: 'most headroom' },
-    notices: [{ text: 'Claude CLI — yahoo needs you now', fix: 'keyflip add yahoo' }],
+    accounts: [{ account: 'acct-one', recommendation: 'take more', hoursToReset: 50 }],
+    next: { account: 'acct-one', reason: 'most headroom' },
+    notices: [{ text: 'Claude CLI — acct-three needs you now', fix: 'keyflip add acct-three' }],
   });
   const lines = text.split('\n');
   assert.match(lines[0], /^kf 100% \| color=#c62828$/);
@@ -585,9 +585,9 @@ test('menu bar: one line per provider with its critical pool, accounts below, pa
     top.join('\n'),
   );
   assert.ok(top.some((l) => /^◐ Codex \/ ChatGPT: 85% weekly/.test(l)));
-  assert.ok(lines.indexOf('--freeskynet2026') !== -1, 'a submenu per account');
-  assert.ok(lines.some((l) => /^--freeskynet: take more, reset in 50 h$/.test(l)));
-  assert.ok(lines.some((l) => /^--Claude CLI — yahoo needs you now — keyflip add yahoo$/.test(l)));
+  assert.ok(lines.indexOf('--kiro-one') !== -1, 'a submenu per account');
+  assert.ok(lines.some((l) => /^--acct-one: take more, reset in 50 h$/.test(l)));
+  assert.ok(lines.some((l) => /^--Claude CLI — acct-three needs you now — keyflip add acct-three$/.test(l)));
   assert.ok(!/\b(bash|href|shell|terminal)=/.test(text), 'read-only: no line runs a command or opens a link');
   lines.forEach(function (l) {
     const body = l.replace(/^(--)+/, '');
@@ -617,7 +617,7 @@ test('keyflipd API: GET /v1/usage returns the rows, ?format=xbar the menu, GET /
     pace: async () => ({
       accounts: [
         {
-          account: 'freeskynet',
+          account: 'acct-one',
           used: 40,
           hoursToReset: 50,
           burnPerHour: 0.5,
@@ -625,11 +625,16 @@ test('keyflipd API: GET /v1/usage returns the rows, ?format=xbar the menu, GET /
           recommendation: 'take more',
         },
       ],
-      next: { account: 'freeskynet', reason: 'most headroom' },
+      next: { account: 'acct-one', reason: 'most headroom' },
       desktop: null,
     }),
     loginNotices: () => [
-      { key: 'claude-cli/yahoo/cli', account: 'yahoo', text: 'yahoo needs you', fix: 'keyflip add yahoo' },
+      {
+        key: 'claude-cli/acct-three/cli',
+        account: 'acct-three',
+        text: 'acct-three needs you',
+        fix: 'keyflip add acct-three',
+      },
     ],
   };
   const ui = await d.serveUi(ctx, { port: 0, deps: deps });
@@ -640,18 +645,18 @@ test('keyflipd API: GET /v1/usage returns the rows, ?format=xbar the menu, GET /
     const j = JSON.parse(u.body);
     assert.ok(Array.isArray(j.rows) && j.rows.length > 10);
     j.rows.forEach(assertShape);
-    assert.ok(j.rows.find((r) => r.provider === 'claude' && r.account === 'freeskynet' && r.used === 40));
+    assert.ok(j.rows.find((r) => r.provider === 'claude' && r.account === 'acct-one' && r.used === 40));
     assert.ok(Array.isArray(j.providers));
     const x = await get(ui.url + '/v1/usage?format=xbar');
     assert.strictEqual(x.status, 200);
     assert.match(x.type, /text\/plain/);
     assert.match(x.body, /^kf /);
-    assert.match(x.body, /--yahoo needs you — keyflip add yahoo/);
+    assert.match(x.body, /--acct-three needs you — keyflip add acct-three/);
     const pc = await get(ui.url + '/v1/pace');
     const pj = JSON.parse(pc.body);
     assert.strictEqual(pj.accounts[0].recommendation, 'take more');
     assert.strictEqual(pj.accounts[0].safeRatePerHour, 1.1);
-    assert.strictEqual(pj.next.account, 'freeskynet');
+    assert.strictEqual(pj.next.account, 'acct-one');
     assert.deepStrictEqual(
       pj.notices.map((n) => n.kind),
       ['login'],
