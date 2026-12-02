@@ -109,6 +109,13 @@ SCHEMA['desktop.turnWaitSeconds'] = {
   max: 86400,
   help: 'Maximum seconds the desktop agent waits at a busy turn edge before proceeding to quit.',
 };
+SCHEMA['desktop.criticalWaitSeconds'] = {
+  type: 'int',
+  default: 1800,
+  min: 0,
+  max: 86400,
+  help: 'Maximum seconds a switch that quits an app (Claude Desktop, Kiro, ChatGPT, Cursor, Codex, Antigravity) waits for a keyflip run job of that tool to leave its critical section; on timeout the switch fails and changes nothing.',
+};
 SCHEMA['desktop.minSwitchIntervalHours'] = {
   type: 'int',
   default: 12,

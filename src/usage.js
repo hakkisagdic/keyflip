@@ -787,6 +787,23 @@ function effectiveHeadroom(info, nowMs, maxStaleMs) {
     : { headroom: null, basis: null, usage: null };
 }
 
+// The % used of one account from the shared usage cache only (no request, no lock): the live reading
+// when it is there, else a recent last-good one (effectiveHeadroom). null when unknown.
+function cachedUsedPct(ctx, name, nowMs, maxStaleMs) {
+  try {
+    const c = readCache(ctx)[name];
+    if (!c || typeof c !== 'object') return null;
+    const now = nowMs !== undefined ? nowMs : Date.now();
+    const stale = maxStaleMs !== undefined ? maxStaleMs : 900 * 1000;
+    // An old reading is no reading: it must never block a move on numbers that have since changed.
+    if (typeof c.at !== 'number' || c.at > now || now - c.at > stale) return null;
+    const e = effectiveHeadroom(rowFromCache(c, now), now, stale);
+    return typeof e.headroom === 'number' ? 100 - e.headroom : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 // Rotation strategies over the non-active candidates (in rotation order):
 //  - 'best'           -> most headroom among accounts with known usage
 //  - 'next-available' -> first with headroom > 0 (unknown counts as available)
@@ -888,6 +905,7 @@ export {
   parseRetryAfter,
   throttleWindowMs,
   effectiveHeadroom,
+  cachedUsedPct,
   USAGE_URL,
   THROTTLE_BASE_MS,
   THROTTLE_MAX_MS,

@@ -179,6 +179,8 @@ import * as _desktopsurface from './desktopsurface.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnercli from './runnercli.js';
 import * as _kfstate from './kfstate.js';
+import * as _switchgate from './switchgate.js';
+import * as _desktophold from './desktophold.js';
 import * as _pacecli from './pacecli.js';
 import * as _sessionedit from './sessionedit.js';
 import _child_process from 'child_process';
@@ -271,7 +273,8 @@ function usage() {
   print('  keyflip add [name] [--app]    save the account(s) you are logged into — Claude Code');
   print('                                 AND the desktop app, auto-detected. Once per account.');
   print('                                 (--app: desktop app only; name it if undetected;');
-  print('                                  --dry-run: show what WOULD be saved and touch nothing)');
+  print('                                  --dry-run: show what WOULD be saved and touch nothing;');
+  print('                                  --as <slot>: save the app login into a slot that holds another email)');
   print('  keyflip <name|number>         switch EVERY surface to that account: CLI, desktop app');
   print("                                 and the browser's claude.ai session (asks before closing");
   print('                                 Claude; --restart = no prompt, --force = swap without closing,');
@@ -360,6 +363,9 @@ function usage() {
   );
   print(
     '                                 (base app + keyflip clone User Data stores; --dry-run prints the plan, --no-instances skips clones)',
+  );
+  print(
+    '  keyflip sessions share [--dry-run]   the same sync; titles and archive state merge newest-rename-wins, archive sticky',
   );
   print('  keyflip sessions [--search T] [--here]   browse Claude Code conversations (all accounts)');
   print("  keyflip sessions rebind <old-path> <new-path>   re-link a project's chat history after you");
@@ -720,6 +726,17 @@ async function dryRunReport(ctx, name, em, opts) {
   plan.blockers.forEach(function (b) {
     print('  ' + style.err('block:') + '  ' + b);
   });
+  // The switch gate (switchgate.js): a switch that quits Claude Desktop first waits for its critical jobs.
+  let gatePlan = null;
+  const touchesApp = !(opts.surfaces && opts.surfaces.only) || !!(opts.surfaces && opts.surfaces.app);
+  if (touchesApp) {
+    try {
+      gatePlan = _switchgate.plan(ctx, 'claude-desktop');
+      print('  ' + (gatePlan.decision === 'wait' ? style.warn('gate:') : style.dim('gate:')) + '  ' + gatePlan.text);
+    } catch (e) {
+      gatePlan = null;
+    }
+  }
   if (plan.needsConfirm)
     print(
       '  ' +
@@ -741,6 +758,17 @@ async function dryRunReport(ctx, name, em, opts) {
         blockers: plan.blockers,
         wouldQuit: plan.wouldQuit,
       },
+      gate: gatePlan
+        ? {
+            decision: gatePlan.decision,
+            text: gatePlan.text,
+            limitSeconds: gatePlan.limitSeconds,
+            blocking: gatePlan.blocking.map(function (b) {
+              return { id: b.id, owner: b.owner, lock: b.lockLabel, reasons: b.reasons };
+            }),
+            atRisk: gatePlan.atRisk,
+          }
+        : null,
     });
   else print(style.dim('  ↳ run the same command without --dry-run to actually switch.'));
   return plan.mode === 'refuse' ? 1 : 0;
@@ -776,7 +804,7 @@ async function rollbackToPrevious(ctx, scope, targetName) {
         "the desktop app is still on '" + targetName + "' — quit Claude and run: keyflip " + scope.app + ' --restart',
       );
     } else {
-      const a = switchDesktopLogin(ctx, scope.app);
+      const a = switchDesktopLogin(ctx, scope.app, { rollback: true });
       if (a && a.ok) {
         done.app = scope.app;
         print('  ↳ rolled the desktop app login back to ' + scope.app + '.');
@@ -926,7 +954,11 @@ async function cmdSwitch(ctx, rest) {
       }
       print('Switching the desktop app through the agent (waits for a quiet moment, then quits Claude)...');
     }
-    const out = await _desktoprestart.switchViaAgent(ctx, name, {});
+    const out = await _desktoprestart.switchViaAgent(ctx, name, {
+      onDeferred: function (why) {
+        print('  ↳ ' + why);
+      },
+    });
     if (out.state === 'restarted' || out.state === 'applied') {
       if (out.state === 'restarted') appReopened = Date.now();
       if (out.reason) print('  ' + style.warn('⚠') + ' ' + out.reason);
@@ -951,7 +983,7 @@ async function cmdSwitch(ctx, rest) {
         out.state +
         (out.reason ? ': ' + why : '') +
         ').' +
-        (out.state === 'quit-failed' ? ' Nothing was changed.' : ''),
+        (out.state === 'quit-failed' || out.state === 'critical-timeout' ? ' Nothing was changed.' : ''),
     );
   }
 
@@ -963,6 +995,7 @@ async function cmdSwitch(ctx, rest) {
     // app with its own files and keeps the direct path below.
     if (!instanceUserDataDir) return await switchAppViaAgent();
     const appRunning = appctl.isClaudeRunning(ctx.platform);
+    let gq = null;
     if (appRunning) {
       if (!appctl.canManageApp(ctx.platform))
         return fail('Claude is open — close it first (it cannot be auto-closed on this OS), or --force.');
@@ -975,6 +1008,8 @@ async function cmdSwitch(ctx, rest) {
           return;
         }
       }
+      gq = await gateBeforeQuit(ctx, 'claude-desktop', name);
+      if (!gq.ok) return fail('the desktop app was not switched: ' + gq.reason);
       print('Quitting Claude...');
       await quitClaudeApp(ctx);
       await waitForQuit(ctx);
@@ -993,6 +1028,7 @@ async function cmdSwitch(ctx, rest) {
       print('Reopening Claude...');
       appctl.openClaude(ctx.platform);
       appReopened = Date.now();
+      wakeAfterReopen(ctx, gq);
     }
     if (!lagApp.ok) {
       return fail("the desktop app's login could not be switched (" + (lagApp.reason || 'failed') + ').');
@@ -1366,6 +1402,8 @@ async function cmdSwitch(ctx, rest) {
         return;
       }
     }
+    const gq = await gateBeforeQuit(ctx, 'claude-desktop', name);
+    if (!gq.ok) return fail('the switch was stopped, nothing was changed: ' + gq.reason);
     print('Quitting Claude...');
     const quitRes = await quitClaudeApp(ctx);
     await waitForQuit(ctx);
@@ -1383,6 +1421,7 @@ async function cmdSwitch(ctx, rest) {
     print('Reopening Claude...');
     appctl.openClaude(ctx.platform);
     appReopened = Date.now();
+    wakeAfterReopen(ctx, gq);
     print(style.ok('✅') + ' Switched to: ' + (em || name));
     await emitSwitched(did, appl, cons);
     return;
@@ -11599,6 +11638,8 @@ function cmdSessionsEmpty(ctx, rest) {
 }
 
 async function cmdSessions(ctx, rest) {
+  // `sessions share [--dry-run]`: the desktop session sharing a switch runs (= `keyflip consolidate`).
+  if (rest[0] === 'share') return cmdConsolidate(ctx, rest.slice(1));
   if (rest[0] === 'rebind') return cmdSessionsRebind(ctx, rest.slice(1));
   if (rest[0] === 'backups') return cmdSessionsBackups(ctx, rest.slice(1));
   if (rest[0] === 'empty') return cmdSessionsEmpty(ctx, rest.slice(1));
@@ -14265,6 +14306,9 @@ function switchDesktopLogin(ctx, name, opts) {
   // Only touch config.json while the app is closed.
   if (appctl.isClaudeRunning(ctx.platform)) return { ok: false };
   const a = appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
+  // A person switched the main app by hand: autoswitch must not undo it (desktophold.js). A rollback
+  // only puts back what was there and a clone is another app, so neither sets the hold.
+  if (a.ok && !opts.instanceUserDataDir && !opts.rollback) _desktophold.recordManual(ctx, name, { by: 'cli' });
   if (a.ok)
     print('  ↳ switched the Claude desktop-app login' + (opts.instanceUserDataDir ? ' into instance' : '') + '.');
   else if (a.reason && a.reason !== 'no saved desktop login for this profile') {
@@ -14425,8 +14469,30 @@ function captureApp(ctx, nameArg, opts) {
   if (name && !profiles.isValidName(name)) return { ok: false, reason: "invalid profile name: '" + name + "'" };
 
   const det = appauth.detectAppAccount(ctx) || {};
-  const email = det.email || null;
+  // Incident 1 Dec 2026: `add --app` with the app signed in to one account saved it under another,
+  // because the email came from scanning store files that keyflip's session sharing had copied across
+  // accounts. The live token decides: its own email, or the saved profile whose account uuid it carries.
+  // A store-scanned email is only a hint and never overrides either.
+  const tokenUuids = Array.isArray(det.tokenUuids) ? det.tokenUuids : [];
+  const byUuid = [];
+  profiles.list(ctx.configDir).forEach(function (n) {
+    const m = profiles.read(ctx.configDir, n);
+    const au = m && m.oauthAccount && m.oauthAccount.accountUuid;
+    if (!au) return;
+    if (tokenUuids.indexOf(au) !== -1 || (det.accountSource === 'token' && det.account === au))
+      byUuid.push({ n: n, email: m.email || '' });
+  });
+  const uuidHit = byUuid.length === 1 ? byUuid[0] : null;
+  let email = det.emailSource === 'token' ? det.email : null;
+  if (!email && uuidHit && uuidHit.email) email = uuidHit.email;
+  if (!email) email = det.email || null;
+  const asSlot = opts && opts.as ? String(opts.as) : null;
+  if (asSlot) {
+    if (!profiles.isValidName(asSlot)) return { ok: false, reason: "invalid profile name: '" + asSlot + "'" };
+    name = asSlot;
+  }
 
+  if (!name && uuidHit && !det.reason) name = uuidHit.n;
   if (!name) {
     // Auto-identify ONLY from a CONFIRMED decrypt (det.reason == null). On any fallback
     // the org/email are guesses from possibly-stale config — auto-pairing them to a
@@ -14462,6 +14528,32 @@ function captureApp(ctx, nameArg, opts) {
   }
 
   const existed = profiles.exists(ctx.configDir, name);
+  // Never save one account's login into another account's slot: a slot whose stored email differs from
+  // the live one (or whose account uuid is not the live token's) is refused unless --as <slot> says so.
+  if (existed && !asSlot) {
+    const stored = profiles.read(ctx.configDir, name) || {};
+    const storedEmail = stored.email || '';
+    const storedUuid = (stored.oauthAccount && stored.oauthAccount.accountUuid) || '';
+    const tokenSaysOther =
+      storedUuid && det.accountSource === 'token' && det.account && det.account !== storedUuid && !uuidHit;
+    if ((storedEmail && email && !sameAccountEmail(storedEmail, email)) || tokenSaysOther) {
+      return {
+        ok: false,
+        slotMismatch: true,
+        reason:
+          'the desktop app is signed in as ' +
+          (email || 'another account') +
+          ", but slot '" +
+          name +
+          "' belongs to " +
+          (storedEmail || 'another account') +
+          '; refusing to overwrite it. Save it under its own name with `keyflip add --app` (or a new name), ' +
+          'or overwrite on purpose with `keyflip add --app --as ' +
+          name +
+          '`.',
+      };
+    }
+  }
   // #52: a dry run must be PROVABLY write-free, so it stops before the first write and reports
   // what it WOULD do — the same contract `keyflip <account> --dry-run` already gives a switch.
   // The freshest evidence of the app's session (read-only) is what decides whether a real run
@@ -14537,12 +14629,16 @@ async function cmdAdd(ctx, rest) {
   // as `keyflip <account> --dry-run`, which never logs `switch requested`).
   const dryRun = rest.indexOf('--dry-run') !== -1 || rest.indexOf('--plan') !== -1;
   if (!dryRun) logmod.log('add invoked');
-  const nameArg = rest.filter(function (a) {
-    return a.indexOf('--') !== 0;
+  // --as <slot>: save the app login into this slot even when the slot holds another email (explicit).
+  const asIdx = rest.indexOf('--as');
+  const asSlot = asIdx !== -1 ? rest[asIdx + 1] || '' : null;
+  if (asIdx !== -1 && (!asSlot || asSlot.indexOf('--') === 0)) return fail('--as needs a slot name: --as <name>');
+  const nameArg = rest.filter(function (a, i) {
+    return a.indexOf('--') !== 0 && !(asIdx !== -1 && i === asIdx + 1);
   })[0];
 
   if (appOnly) {
-    const r = captureApp(ctx, nameArg || null, { dryRun: dryRun });
+    const r = captureApp(ctx, nameArg || null, { dryRun: dryRun, as: asSlot });
     if (r.dryRun) {
       if (r.cookies !== 'ok') {
         print(
@@ -14637,9 +14733,12 @@ async function cmdAdd(ctx, rest) {
     let ck = appRes.cookies;
     if (ck !== 'ok') ck = await repairCookieCapture(ctx, appRes.name);
     if (ck !== 'ok') warnIncompleteCookies(appRes.name);
+  } else if (appRes.slotMismatch) {
+    print(style.warn('⚠') + ' Desktop app login NOT saved: ' + appRes.reason);
   }
 
   if (!cliRes && !appRes.ok) {
+    if (appRes.slotMismatch) return fail('Desktop app login not saved: ' + appRes.reason);
     if (appRes.needName) {
       return fail(
         "The desktop app is signed in, but I couldn't identify its account.\n" +
@@ -15764,11 +15863,26 @@ function desktopTugRisk(ctx, targetName) {
   return { risk: true, appLabel: appLabel };
 }
 
+// The field merge's counts (appsessions.js: newest rename wins, archive is sticky), one line.
+function fieldMergeLine(c, dry) {
+  if (!c || !(c.titlesChanged || c.archivedChanged)) return null;
+  return (
+    (dry ? 'would change ' : 'changed ') +
+    (c.titlesChanged || 0) +
+    ' title(s) and ' +
+    (c.archivedChanged || 0) +
+    ' archive state(s) so every account agrees (newest rename wins, archive is sticky)' +
+    (!dry && c.fieldBackups && c.fieldBackups.length ? '; backup: ' + c.fieldBackups.join(', ') : '')
+  );
+}
+
 function consolidateAndReport(ctx) {
   // Never write into the app's session store while it is still open.
   if (appctl.isClaudeRunning(ctx.platform)) return { ok: false, merged: 0, reason: 'Claude still running' };
   const c = appsessions.consolidate(ctx);
   if (c.ok && c.merged) print('  ↳ shared ' + c.merged + ' session pointer(s) so every account shows them all.');
+  const fl = fieldMergeLine(c, false);
+  if (fl) print('  ↳ ' + fl + '.');
   if (c.skippedRunning)
     print(
       '  ↳ skipped ' +
@@ -17501,6 +17615,13 @@ function printNowState(now) {
         (ps.recorded.reason ? ' — ' + ps.recorded.reason : ''),
     );
   else print(style.bold('Pending switch') + ' none');
+  const gates = now.gates || { waiting: [], failed: [] };
+  (gates.waiting || []).forEach(function (g) {
+    print(style.bold('Switch gate') + ' ' + g.tool + ': ' + style.warn(g.text));
+  });
+  (gates.failed || []).forEach(function (g) {
+    print(style.bold('Switch gate') + ' ' + g.tool + ': ' + style.err(g.text) + style.dim(' (' + g.at + ')'));
+  });
   print(style.bold('Recent') + ' (last ' + now.recent.length + ' ledger events)');
   now.recent.slice(-8).forEach(function (e) {
     print('  ' + e.ts + '  ' + e.kind + '  ' + (e.owner || e.tool || '-') + (e.result ? '  ' + e.result : ''));
@@ -17794,6 +17915,19 @@ async function cmdConsolidate(ctx, rest) {
     (c.plan || []).slice(0, 10).forEach(function (p) {
       print('  ' + style.dim((p.instance || 'base') + ' ← ') + p.to);
     });
+    const dfl = fieldMergeLine(c, true);
+    if (dfl) print('Dry run — ' + dfl + ':');
+    (c.fieldPlan || []).slice(0, 10).forEach(function (f) {
+      print(
+        '  ' +
+          style.dim(f.record + ': ') +
+          JSON.stringify(f.from.title || '') +
+          (f.from.isArchived ? ' [archived]' : '') +
+          ' → ' +
+          JSON.stringify(f.to.title || '') +
+          (f.to.isArchived ? ' [archived]' : ''),
+      );
+    });
     if (c.planTotal > (c.plan || []).length)
       print(style.dim('  … ' + (c.planTotal - (c.plan || []).length) + ' more (see --json for 50)'));
     if (c.skippedRunning)
@@ -17820,6 +17954,9 @@ async function cmdConsolidate(ctx, rest) {
         }),
         planTotal: c.planTotal || 0,
         planTruncated: !!c.planTruncated,
+        titlesChanged: c.titlesChanged || 0,
+        archivedChanged: c.archivedChanged || 0,
+        fieldPlan: c.fieldPlan || [],
       },
     });
   }
@@ -17874,6 +18011,8 @@ async function cmdConsolidate(ctx, rest) {
           ').',
       );
     else print(style.warn('·') + ' nothing to sync' + (c.reason ? ' (' + c.reason + ')' : '') + '.');
+    const ofl = fieldMergeLine(c, false);
+    if (ofl) print(style.ok('↳') + ' ' + ofl + '.');
     if (c.skippedRunning)
       print(
         style.warn('⚠') +
@@ -17890,6 +18029,9 @@ async function cmdConsolidate(ctx, rest) {
         cowork: c.cowork || 0,
         instances: c.instances || 0,
         skippedRunning: c.skippedRunning || 0,
+        titlesChanged: c.titlesChanged || 0,
+        archivedChanged: c.archivedChanged || 0,
+        fieldBackups: c.fieldBackups || [],
       },
     });
     return;
@@ -17936,6 +18078,28 @@ function sleep(ms) {
 }
 // Quit the Claude desktop app and say why when it stays open (see platform.js quitClaude: it presses
 // only Claude's own quit confirmation and reports a missing Accessibility permission exactly).
+// The switch gate before keyflip quits an app for a switch (switchgate.js): wait while a keyflip run job
+// of that tool is in a critical section, then record what the quit cuts. -> { ok, gate?, check?, reason? }
+async function gateBeforeQuit(ctx, tool, account, deps) {
+  return _switchgate.beforeQuit(
+    ctx,
+    { tool: tool, account: account || null, surface: 'app' },
+    Object.assign(
+      {
+        onWait: function (why) {
+          print('  ↳ ' + why + ' — the switch waits (see: keyflip state)');
+        },
+      },
+      deps || {},
+    ),
+  );
+}
+
+// After the reopen: wake the owners that waited or were cut (a notice each; switch.verify per owner).
+function wakeAfterReopen(ctx, g) {
+  _switchgate.afterReopen(ctx, g);
+}
+
 async function quitClaudeApp(ctx) {
   const r = await appctl.quitClaude(ctx.platform);
   if (r && r.result && r.result !== 'closed') print(style.warn('⚠️') + ' ' + r.message);
@@ -19640,8 +19804,15 @@ async function cmdInstance(ctx, rest) {
       return fail('usage: keyflip instance launch <tool> <account-slug>');
     }
 
+    // Launching closes every other instance of the tool first: that is a quit, so it passes the gate.
+    let gq = null;
+    if (_switchgate.INSTANCE_TOOLS[tool]) {
+      gq = await gateBeforeQuit(ctx, tool, account);
+      if (!gq.ok) return fail('not launched, nothing was closed: ' + gq.reason);
+    }
     try {
       instances.launchInstance(tool, account);
+      wakeAfterReopen(ctx, gq);
       print(style.ok('✅') + ' Launching ' + tool + ' for ' + account + ' (isolated instance)');
       print('  It will take a moment to start. Use "keyflip instance list" to check status.');
     } catch (e) {
@@ -19669,8 +19840,14 @@ async function cmdInstance(ctx, rest) {
       return fail('usage: keyflip instance kill <tool> <account-slug>');
     }
 
+    let gq = null;
+    if (_switchgate.INSTANCE_TOOLS[tool]) {
+      gq = await gateBeforeQuit(ctx, tool, account);
+      if (!gq.ok) return fail('not killed: ' + gq.reason);
+    }
     try {
       instances.killInstance(tool, account);
+      wakeAfterReopen(ctx, gq);
       print(style.ok('✅') + ' Killed ' + tool + ' instance for ' + account);
     } catch (e) {
       return fail(e.message);

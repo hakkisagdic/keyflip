@@ -28,6 +28,7 @@ import * as _exceptions from './exceptions.js';
 import * as _journal from './kfagent/journal.js';
 import * as _desktopflow from './kfagent/desktopflow.js';
 import * as _ledger from './ledger.js';
+import * as _desktophold from './desktophold.js';
 
 const STATE_FILE = '.autoswitch-state.json';
 const DEFAULT_THRESHOLD = 95;
@@ -303,6 +304,20 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
   if (!app) return result('unknown', { reason: 'account not recognised' }, 'its account is not a saved profile');
   base.account = app;
 
+  // Never undo a manual switch: a desktop someone moved here by hand stays for desktop.minSwitchIntervalHours.
+  const hold = _desktophold.activeHold(ctx, { nowMs: nowMs });
+  if (hold && hold.target === app) {
+    return result(
+      'manual-hold',
+      { reason: 'switched by hand', until: new Date(hold.until).toISOString() },
+      app +
+        ' was chosen by hand at ' +
+        new Date(hold.at).toISOString() +
+        '; not moving it before ' +
+        new Date(hold.until).toISOString(),
+    );
+  }
+
   let maxStaleMs = opts.maxStaleMs;
   if (maxStaleMs === undefined) {
     try {
@@ -378,7 +393,10 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
       effInfos[c.name] = info ? Object.assign({}, info, { headroom: e.headroom, usage: info.usage || e.usage }) : info;
     });
   }
-  const pool = poolFor(ctx, candidates, effInfos, margin, { nowMs: opts.nowMs });
+  // Never pick a fuller account: a target must have more headroom than the account the desktop is on.
+  const pool = poolFor(ctx, candidates, effInfos, margin, { nowMs: opts.nowMs }).filter(function (c) {
+    return effInfos[c.name].headroom > eff.headroom;
+  });
   const over = label + ' (threshold ' + dThreshold + '%)';
   if (!pool.length) {
     return result(

@@ -22,6 +22,7 @@ import * as profiles from './profiles.js';
 import * as _win from './wincrypt.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _ledger from './ledger.js';
+import * as _log from './log.js';
 
 const KEYS = ['oauth:tokenCache', 'oauth:tokenCacheV2'];
 
@@ -238,7 +239,16 @@ function detectAppAccount(ctx) {
     // so the hint stays accurate.
     const org = cookiesLookLoggedIn(cookiesPath(ctx)) ? orgFromCfg || null : null;
     const acct = accountForOrg(ctx, org);
-    return { org: org, account: acct, email: emailForAccount(ctx, acct), reason: reason };
+    const em = emailForAccount(ctx, acct);
+    return {
+      org: org,
+      account: acct,
+      email: em,
+      emailSource: em ? 'store' : null,
+      accountSource: acct ? 'store' : null,
+      tokenUuids: [],
+      reason: reason,
+    };
   }
 
   let blob = null;
@@ -297,11 +307,26 @@ function detectAppAccount(ctx) {
   // account (whose org isn't in the allowlist yet) as a different, stale one.
   if (!org && orgFromCfg && uuids.indexOf(orgFromCfg) !== -1) org = orgFromCfg;
   if (org && !account) account = accountForOrg(ctx, org);
+  // The live token names its own account when one of its uuids is an account folder: that wins over the
+  // first folder that happens to hold the org (keyflip's session sharing puts copies in every folder).
+  const tokenAccount =
+    accts.find(function (a) {
+      return uuids.indexOf(a) !== -1;
+    }) || null;
+  if (tokenAccount) account = tokenAccount;
+  // An email inside the decrypted token is the live login's own; an email found by scanning the account's
+  // store files is only a hint (copied records can carry another account's address).
+  const tokenEmailMatch = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.exec(text);
+  const tokenEmail = tokenEmailMatch ? tokenEmailMatch[0] : null;
+  const storeEmail = tokenEmail ? null : emailForAccount(ctx, account);
   // A decrypt that yields no resolvable org is ambiguous — don't present it as confident.
   return {
     org: org || null,
     account: account || null,
-    email: emailForAccount(ctx, account),
+    email: tokenEmail || storeEmail,
+    emailSource: tokenEmail ? 'token' : storeEmail ? 'store' : null,
+    accountSource: tokenAccount ? 'token' : account ? 'store' : null,
+    tokenUuids: uuids,
     reason: org ? null : 'unresolved-org',
   };
 }
@@ -516,10 +541,24 @@ function snapshotToProfile(ctx, name, opts) {
     staged = null;
     cookies = 'missing';
   }
-  // Never lose a good login: a copy without the sessionKey cookie (the app had not flushed it, or
-  // is signed out) never replaces a saved capture that has one. Both halves stay as they were.
-  if (cookies !== 'ok' && fs.existsSync(dest) && jarHasSession(dest, opts.run)) {
+  // Never save a cookie-less capture over a saved one: a copy without the sessionKey cookie (the app had
+  // not flushed it, or is signed out) never replaces an existing capture of this account, whether or not
+  // the saved one still has its cookie. Both halves stay as they were and a warning is logged. (Incident
+  // 1 Dec 2026: an automatic switch preserved a cookie-less outgoing login over a working capture, and the
+  // next switch failed with "has no session cookie".) A first capture is still saved, marked incomplete.
+  const previous = fs.existsSync(dest) || (!opts.instanceUserDataDir && fs.existsSync(profilePath(ctx, name)));
+  if (cookies !== 'ok' && previous) {
     dropFile(staged);
+    try {
+      _log.log(
+        "warning: kept the saved desktop capture of '" +
+          name +
+          "': the live app login has no sessionKey cookie on disk" +
+          (opts.preserve ? ' (outgoing login during a switch)' : ''),
+      );
+    } catch (e) {
+      /* logging is best effort */
+    }
     return {
       ok: false,
       refused: true,

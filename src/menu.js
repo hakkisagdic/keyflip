@@ -11,6 +11,8 @@ import * as lock from './lock.js';
 import * as threads from './threads.js';
 import * as config from './config.js';
 import * as styleModule from './style.js';
+import * as switchgate from './switchgate.js';
+import * as desktophold from './desktophold.js';
 
 // Styling is bound to the stream the menu actually writes to, so a piped / test output stays plain
 // text (style.make disables color on a non-TTY) and a real terminal gets dim hints. `ui.color=false`
@@ -54,9 +56,28 @@ function consolidateSilent(ctx) {
 }
 
 // Swap the desktop app's own login (config.json), only while it's closed.
+// The switch gate before the menu quits Claude (switchgate.js). -> { ok, reason?, meta, gate, check }
+function gateQuit(ctx, name, say) {
+  return switchgate.beforeQuit(
+    ctx,
+    { tool: 'claude-desktop', surface: 'app', account: name },
+    {
+      onWait: function (why) {
+        say('  ↳ ' + why + ' — the switch waits (see: keyflip state)');
+      },
+    },
+  );
+}
+function wakeOwners(ctx, g) {
+  switchgate.afterReopen(ctx, g);
+}
+
 function switchDesktopSilent(ctx, name) {
   if (appctl.isClaudeRunning(ctx.platform)) return { ok: false };
-  return appauth.applyFromProfile(ctx, name);
+  const a = appauth.applyFromProfile(ctx, name);
+  // A switch picked in the menu is manual: autoswitch must not undo it (desktophold.js).
+  if (a && a.ok) desktophold.recordManual(ctx, name, { by: 'menu' });
+  return a;
 }
 
 // Default the highlight to the first NON-active account (the one you'd switch to).
@@ -118,10 +139,16 @@ function ask(rl, q) {
 async function switchInteractive(ctx, name, p, rl) {
   const managed = appctl.canManageApp(ctx.platform);
   const running = managed && appctl.isClaudeRunning(ctx.platform);
+  let gq = null;
   if (running) {
     const ans = await ask(rl, '  Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ');
     if (ans === null || !/^y(es)?$/i.test(ans.trim())) {
       p('  Cancelled — nothing was changed.');
+      return false;
+    }
+    gq = await gateQuit(ctx, name, p);
+    if (!gq.ok) {
+      p('  Switch stopped, nothing was changed: ' + gq.reason);
       return false;
     }
     p('  Quitting Claude...');
@@ -154,6 +181,7 @@ async function switchInteractive(ctx, name, p, rl) {
   if (running) {
     p('  Reopening Claude...');
     appctl.openClaude(ctx.platform);
+    wakeOwners(ctx, gq);
   }
   const em = profiles.email(ctx.configDir, name);
   p('  ✅ Switched to: ' + (em || name));
@@ -652,10 +680,18 @@ function runMenuKeys(ctx, io) {
     async function keysSwitch(name) {
       const managed = appctl.canManageApp(ctx.platform);
       const running = managed && appctl.isClaudeRunning(ctx.platform);
+      let gq = null;
       if (running) {
         const yes = await askYesNoKey('  Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ');
         if (!yes) {
           write('  Cancelled — nothing was changed.\n');
+          return false;
+        }
+        gq = await gateQuit(ctx, name, function (m) {
+          write(m + '\n');
+        });
+        if (!gq.ok) {
+          write('  Switch stopped, nothing was changed: ' + gq.reason + '\n');
           return false;
         }
         write('  Quitting Claude...\n');
@@ -688,6 +724,7 @@ function runMenuKeys(ctx, io) {
       if (running) {
         write('  Reopening Claude...\n');
         appctl.openClaude(ctx.platform);
+        wakeOwners(ctx, gq);
       }
       if (done === null) return false;
       const em = profiles.email(ctx.configDir, name);

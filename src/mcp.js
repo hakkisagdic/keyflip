@@ -120,11 +120,21 @@ import * as _convexport from './convexport.js';
 import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnermcp from './runnermcp.js';
+import * as _switchgate from './switchgate.js';
 
 // Mutating tools all gate on confirm:true — the agent must ask the user first.
 function needConfirm(args) {
   if (!args || args.confirm !== true)
     throw new Error('confirmation required: ask the user first, then call again with confirm=true');
+}
+// The switch gate for an instance launch/kill (both quit app processes). An MCP call cannot hold for
+// desktop.criticalWaitSeconds, so a critical job of that tool refuses the call at once, naming the job;
+// the agent retries later or uses `keyflip instance launch|kill`, which waits. -> gate result | null
+async function instanceGate(ctx, tool, account) {
+  if (!_switchgate.INSTANCE_TOOLS[tool]) return null;
+  const gq = await _switchgate.beforeQuit(ctx, { tool: tool, account: account }, { limitSeconds: 0 });
+  if (!gq.ok) throw new Error('refused by the switch gate, nothing was closed: ' + gq.reason);
+  return gq;
 }
 const RO = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const RO_NET = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
@@ -510,7 +520,10 @@ const TOOLS = [
       needConfirm(args);
       const tool = String(args.tool);
       const account = String(args.account);
+      // The switch gate: an MCP call cannot wait half an hour, so a critical job refuses it now (named).
+      const gq = await instanceGate(ctx, tool, account);
       instances.launchInstance(tool, account);
+      _switchgate.afterReopen(ctx, gq);
       return { launched: { tool: tool, account: account } };
     },
   },
@@ -557,7 +570,9 @@ const TOOLS = [
       needConfirm(args);
       const tool = String(args.tool);
       const account = String(args.account);
+      const gq = await instanceGate(ctx, tool, account);
       instances.killInstance(tool, account);
+      _switchgate.afterReopen(ctx, gq);
       return { killed: { tool: tool, account: account } };
     },
   },

@@ -4,6 +4,8 @@
 //   runner         is the job runner serving, and its pid
 //   jobs           running jobs with their critical state; critical = the ids a switch must wait for
 //   pendingSwitch  a desktop switch that is recorded or in flight: its step, and why it is waiting
+//   gates          switches held at the switch gate: waiting ('waiting for <job> (<lock>) since <t>, up to
+//                  <limit>') and the last one per tool that timed out, naming the job that blocked it
 //   recent         the last 20 ledger events
 //   loginHealth    the refresh daemon's last login-health snapshot (null when none)
 //   agent          keyflip's own agent: its last tick, the pace, the next account, the desktop advice
@@ -18,6 +20,7 @@ import * as _journal from './kfagent/journal.js';
 import * as _surface from './surface.js';
 import * as _loginhealth from './loginhealth.js';
 import * as _supervisor from './kfsupervisor.js';
+import * as _switchgate from './switchgate.js';
 
 function safe(fn) {
   try {
@@ -115,6 +118,7 @@ async function state(ctx, deps) {
         return { id: j.id, owner: j.owner, reasons: j.criticalReasons };
       }),
     pendingSwitch: pendingSwitch(ctx, deps),
+    gates: safe(() => _switchgate.states(ctx)) || { waiting: [], failed: [] },
     recent: safe(() => ledger.query(ctx, { limit: 20 })) || [],
     loginHealth: loginHealth(ctx, deps),
     agent: agent(ctx, deps),

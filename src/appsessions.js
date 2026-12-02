@@ -185,6 +185,246 @@ function destinationFor(dir, entry) {
   }
 }
 
+// ---- field merge (incident 1 Dec 2026: an archived, renamed session came back unarchived under its old
+// title, because an older copy of its record in another account's folder was the one shown) ----------
+//
+// Every account folder holds its own copy of a session's record. Sharing used to add missing copies
+// only, from whichever copy it met first, and never looked at the copies already there — so a rename or an
+// archive made under one account was invisible (or undone) under the others. Now, for every session, the
+// user-visible fields are merged across all copies before anything is shared:
+//   title (with titleSource and previousTitles) — the newest rename wins: a copy whose previousTitles
+//     holds the other copy's title was renamed after it; otherwise more renames, then later activity;
+//   isArchived — sticky: archived in any copy (or listed in any folder's archived-sessions.idx) means
+//     archived everywhere; nothing here ever unarchives a session.
+// Records that change are backed up first (backups/session-fields-<stamp>/), and the counts are reported.
+const ARCHIVE_IDX = 'archived-sessions.idx';
+const FIELD_BACKUP_PREFIX = 'session-fields-';
+const FIELD_BACKUPS_TO_KEEP = 10;
+const TITLE_FIELDS = ['title', 'titleSource', 'previousTitles'];
+
+function readRecord(file) {
+  try {
+    const o = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return o && typeof o === 'object' && !Array.isArray(o) ? o : null;
+  } catch (e) {
+    return null;
+  }
+}
+function readArchiveIdx(dir) {
+  try {
+    const o = JSON.parse(fs.readFileSync(path.join(dir, ARCHIVE_IDX), 'utf8'));
+    if (o && Array.isArray(o.archived)) return o;
+  } catch (e) {
+    /* none / unreadable */
+  }
+  return null;
+}
+function prevTitles(rec) {
+  return Array.isArray(rec.previousTitles)
+    ? rec.previousTitles.filter(function (t) {
+        return typeof t === 'string';
+      })
+    : [];
+}
+function activityOf(rec) {
+  let best = 0;
+  ['lastActivityAt', 'lastFocusedAt', 'createdAt'].forEach(function (k) {
+    if (typeof rec[k] === 'number' && rec[k] > best) best = rec[k];
+  });
+  return best;
+}
+// > 0 when a's title is newer than b's.
+function titleNewer(a, b) {
+  if (a.title === b.title) return 0;
+  const ap = prevTitles(a);
+  const bp = prevTitles(b);
+  const aAfter = typeof b.title === 'string' && ap.indexOf(b.title) !== -1;
+  const bAfter = typeof a.title === 'string' && bp.indexOf(a.title) !== -1;
+  if (aAfter && !bAfter) return 1;
+  if (bAfter && !aAfter) return -1;
+  if (ap.length !== bp.length) return ap.length - bp.length;
+  return activityOf(a) - activityOf(b);
+}
+function sameJson(a, b) {
+  return JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b);
+}
+
+// The merged view of one session across its copies. copies: [{ dir, path, rec }]
+// -> { title fields from the newest rename, archived (sticky) }
+function mergedFields(copies, archivedIn) {
+  let winner = copies[0].rec;
+  copies.forEach(function (c) {
+    if (titleNewer(c.rec, winner) > 0) winner = c.rec;
+  });
+  const archived = copies.some(function (c) {
+    const sid = c.rec.sessionId;
+    return c.rec.isArchived === true || (sid && archivedIn[sid]);
+  });
+  const out = { archived: archived };
+  TITLE_FIELDS.forEach(function (k) {
+    if (winner[k] !== undefined) out[k] = winner[k];
+  });
+  return out;
+}
+
+// What one copy must become: null when it already matches. -> { rec, titleChanged, archiveChanged }
+function applyFields(rec, fields) {
+  const next = Object.assign({}, rec);
+  let titleChanged = false;
+  TITLE_FIELDS.forEach(function (k) {
+    if (fields[k] === undefined) return;
+    if (!sameJson(next[k], fields[k])) {
+      next[k] = fields[k];
+      if (k === 'title') titleChanged = true;
+    }
+  });
+  const fieldsChanged = TITLE_FIELDS.some(function (k) {
+    return fields[k] !== undefined && !sameJson(rec[k], fields[k]);
+  });
+  let archiveChanged = false;
+  if (fields.archived && rec.isArchived !== true) {
+    next.isArchived = true;
+    archiveChanged = true;
+  }
+  if (!fieldsChanged && !archiveChanged) return null;
+  return { rec: next, titleChanged: titleChanged, archiveChanged: archiveChanged };
+}
+
+function stampOf(ctx) {
+  return String(ctx.now()).replace(/[:.]/g, '-');
+}
+
+// Plan the field merge over every copy in orgDirs. Read-only.
+// -> { updates: [{ path, store, rec, titleChanged, archiveChanged, from: {title, isArchived} }],
+//      idx: [{ dir, store, add: [sessionId] }], merged: { cliId -> fields } }
+function planFieldMerge(orgDirs) {
+  const copies = Object.create(null);
+  const archivedIn = Object.create(null);
+  const idxOf = Object.create(null);
+  orgDirs.forEach(function (entry) {
+    const idx = readArchiveIdx(entry.dir);
+    idxOf[entry.dir] = idx;
+    if (idx)
+      idx.archived.forEach(function (sid) {
+        if (typeof sid === 'string') archivedIn[sid] = true;
+      });
+    listIndexFiles(entry.dir).forEach(function (f) {
+      const file = path.join(entry.dir, f);
+      const rec = readRecord(file);
+      const id = rec && (rec.cliSessionId || rec.sessionId);
+      if (!id) return;
+      (copies[id] = copies[id] || []).push({ dir: entry.dir, store: entry.store, path: file, rec: rec });
+    });
+  });
+  const updates = [];
+  const idxAdds = Object.create(null);
+  const merged = Object.create(null);
+  Object.keys(copies).forEach(function (id) {
+    const list = copies[id];
+    const fields = mergedFields(list, archivedIn);
+    merged[id] = fields;
+    list.forEach(function (c) {
+      // One copy has nothing to agree with: the app's own record stays exactly as it is.
+      const u = list.length > 1 ? applyFields(c.rec, fields) : null;
+      if (u)
+        updates.push({
+          path: c.path,
+          store: c.store,
+          rec: u.rec,
+          titleChanged: u.titleChanged,
+          archiveChanged: u.archiveChanged,
+          from: { title: c.rec.title, isArchived: c.rec.isArchived === true },
+          to: { title: u.rec.title, isArchived: u.rec.isArchived === true },
+        });
+    });
+    // Archive is sticky in the folder index too: every folder holding a copy lists it.
+    if (fields.archived && list.length > 1) {
+      list.forEach(function (c) {
+        const sid = c.rec.sessionId;
+        if (!sid) return;
+        const idx = idxOf[c.dir];
+        if (idx && idx.archived.indexOf(sid) !== -1) return;
+        const a = (idxAdds[c.dir] = idxAdds[c.dir] || { dir: c.dir, store: c.store, add: [] });
+        if (a.add.indexOf(sid) === -1) a.add.push(sid);
+      });
+    }
+  });
+  return {
+    updates: updates,
+    idx: Object.keys(idxAdds).map(function (k) {
+      return idxAdds[k];
+    }),
+    merged: merged,
+    idxOf: idxOf,
+  };
+}
+
+// Back up every record and index the merge will change, then write them. -> { written, backup }
+function applyFieldMerge(ctx, fp) {
+  const touched = fp.updates
+    .map(function (u) {
+      return { path: u.path, store: u.store };
+    })
+    .concat(
+      fp.idx.map(function (a) {
+        return { path: path.join(a.dir, ARCHIVE_IDX), store: a.store };
+      }),
+    );
+  if (!touched.length) return { written: 0, backup: null };
+  let backup = null;
+  try {
+    backup = uniquePath(path.join(ctx.configDir, 'backups', FIELD_BACKUP_PREFIX + stampOf(ctx)));
+    touched.forEach(function (t) {
+      if (!fs.existsSync(t.path)) return;
+      const rel = path.join(safeId(t.store), path.relative(t.store, t.path));
+      const dest = path.join(backup, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(t.path, dest);
+    });
+    pruneBackups(ctx.configDir, FIELD_BACKUPS_TO_KEEP, FIELD_BACKUP_PREFIX);
+  } catch (e) {
+    // No backup, no write: a record is never changed without its copy kept first.
+    return { written: 0, backup: null, error: 'backup failed: ' + ((e && e.message) || e) };
+  }
+  let written = 0;
+  fp.updates.forEach(function (u) {
+    try {
+      fs.writeFileSync(u.path, JSON.stringify(u.rec));
+      written++;
+    } catch (e) {
+      /* skip */
+    }
+  });
+  fp.idx.forEach(function (a) {
+    try {
+      const file = path.join(a.dir, ARCHIVE_IDX);
+      const cur = readArchiveIdx(a.dir) || { v: 1, archived: [] };
+      a.add.forEach(function (sid) {
+        if (cur.archived.indexOf(sid) === -1) cur.archived.push(sid);
+      });
+      fs.writeFileSync(file, JSON.stringify(cur));
+    } catch (e) {
+      /* skip */
+    }
+  });
+  return { written: written, backup: backup };
+}
+
+function fieldCounts(fp) {
+  return {
+    titlesChanged: fp.updates.filter(function (u) {
+      return u.titleChanged;
+    }).length,
+    archivedChanged:
+      fp.updates.filter(function (u) {
+        return u.archiveChanged;
+      }).length +
+      fp.idx.reduce(function (n, a) {
+        return n + a.add.length;
+      }, 0),
+  };
+}
+
 // Merge one account-keyed index store (<root>/<storeName>/<accountUuid>/<orgUuid>/local_*.json)
 // so every account's folder — in the base app and in every writable clone — gains the sessions
 // it is missing.
@@ -247,12 +487,24 @@ function mergeStore(ctx, storeName, backupPrefix, opts) {
     };
   }
 
+  // Field merge first: titles (newest rename) and archive state (sticky) agree across every copy.
+  const fp = planFieldMerge(orgDirs);
+  const counts = fieldCounts(fp);
+  // The merged record each folder that lacks the session receives (never an older copy as it was).
+  const updated = Object.create(null);
+  fp.updates.forEach(function (u) {
+    updated[u.path] = u.rec;
+  });
+
   // Master set: one representative index file per unique cliSessionId.
-  const master = Object.create(null); // cliId -> { name, from, cliId }
+  const master = Object.create(null); // cliId -> { name, from, cliId, rec? }
   orgDirs.forEach(function (entry) {
     listIndexFiles(entry.dir).forEach(function (f) {
       const id = cliIdOf(path.join(entry.dir, f));
-      if (id && !master[id]) master[id] = { name: f, from: path.join(entry.dir, f), cliId: id };
+      if (id && !master[id]) {
+        const from = path.join(entry.dir, f);
+        master[id] = { name: f, from: from, cliId: id, rec: updated[from] || null };
+      }
     });
   });
 
@@ -279,49 +531,87 @@ function mergeStore(ctx, storeName, backupPrefix, opts) {
         skippedTomb++;
         return;
       }
-      plan.push({ from: m.from, to: dest.to, store: entry.store, root: entry.root });
+      plan.push({ from: m.from, to: dest.to, store: entry.store, root: entry.root, rec: m.rec, dir: dir });
     });
   });
 
-  if (!plan.length) {
-    return {
-      ok: true,
-      merged: 0,
-      backup: null,
-      backups: [],
-      accounts: orgDirs.length,
-      roots: stores.length,
-      skippedRunning: skippedRunning,
-      skippedExists: skippedExists,
-      skippedTomb: skippedTomb,
-    };
+  // A session archived anywhere is listed in the archive index of every folder that receives it too.
+  plan.forEach(function (p) {
+    const m = p.rec || readRecord(p.from);
+    const id = m && (m.cliSessionId || m.sessionId);
+    if (!id || !fp.merged[id] || !fp.merged[id].archived || !m.sessionId) return;
+    let a = fp.idx.find(function (x) {
+      return x.dir === p.dir;
+    });
+    const idx = fp.idxOf[p.dir];
+    if (idx && idx.archived.indexOf(m.sessionId) !== -1) return;
+    if (!a) fp.idx.push((a = { dir: p.dir, store: p.store, add: [] }));
+    if (a.add.indexOf(m.sessionId) === -1) a.add.push(m.sessionId);
+  });
+  const fieldSummary = {
+    titlesChanged: counts.titlesChanged,
+    archivedChanged: counts.archivedChanged,
+    fieldChanges: fp.updates.length,
+  };
+  const fieldPlan = fp.updates.slice(0, 50).map(function (u) {
+    return { record: path.relative(u.store, u.path), from: u.from, to: u.to };
+  });
+
+  if (opts.dryRun && (plan.length || fp.updates.length || fp.idx.length)) {
+    return Object.assign(
+      {
+        ok: true,
+        merged: 0,
+        wouldMerge: plan.length,
+        plan: plan.slice(0, 50).map(function (p) {
+          return {
+            from: p.from,
+            to: path.relative(p.store, p.to),
+            store: p.store,
+            instance: (p.root && p.root.label) || null,
+          };
+        }),
+        planTruncated: plan.length > 50,
+        fieldPlan: fieldPlan,
+        backup: null,
+        backups: [],
+        accounts: orgDirs.length,
+        roots: stores.length,
+        skippedRunning: skippedRunning,
+        skippedExists: skippedExists,
+        skippedTomb: skippedTomb,
+      },
+      fieldSummary,
+    );
   }
 
-  // A dry run reports the plan and stops: no backup, no copy, nothing on disk moves.
-  if (opts.dryRun) {
-    return {
-      ok: true,
-      merged: 0,
-      wouldMerge: plan.length,
-      plan: plan.slice(0, 50).map(function (p) {
-        return {
-          // Absolute source, destination relative to its store root: enough to review without
-          // dumping a path per account-uuid pair into an agent transcript.
-          from: p.from,
-          to: path.relative(p.store, p.to),
-          store: p.store,
-          instance: (p.root && p.root.label) || null,
-        };
-      }),
-      planTruncated: plan.length > 50,
-      backup: null,
-      backups: [],
-      accounts: orgDirs.length,
-      roots: stores.length,
-      skippedRunning: skippedRunning,
-      skippedExists: skippedExists,
-      skippedTomb: skippedTomb,
-    };
+  // Records whose title or archive state changes are backed up and rewritten before anything is shared.
+  let fieldRes = { written: 0, backup: null };
+  if (!opts.dryRun && (fp.updates.length || fp.idx.length)) fieldRes = applyFieldMerge(ctx, fp);
+  if (fieldRes.error) {
+    return Object.assign(
+      { ok: false, merged: 0, reason: fieldRes.error, accounts: orgDirs.length, roots: stores.length },
+      fieldSummary,
+      { titlesChanged: 0, archivedChanged: 0, fieldChanges: 0 },
+    );
+  }
+
+  if (!plan.length) {
+    return Object.assign(
+      {
+        ok: true,
+        merged: 0,
+        backup: null,
+        backups: [],
+        accounts: orgDirs.length,
+        roots: stores.length,
+        skippedRunning: skippedRunning,
+        skippedExists: skippedExists,
+        skippedTomb: skippedTomb,
+        fieldBackup: fieldRes.backup,
+      },
+      fieldSummary,
+    );
   }
 
   // Back up each store ONCE (only when we will change it), keep only the last few. The base app
@@ -351,12 +641,32 @@ function mergeStore(ctx, storeName, backupPrefix, opts) {
   let merged = 0;
   plan.forEach(function (p) {
     try {
-      fs.copyFileSync(p.from, p.to);
+      // The merged record when the field merge changed it, else the source copy as it is.
+      if (p.rec) fs.writeFileSync(p.to, JSON.stringify(p.rec));
+      else fs.copyFileSync(p.from, p.to);
       merged += 1;
     } catch (e) {
       /* skip */
     }
   });
+  // New copies of archived sessions: listed in their new folder's archive index as well.
+  if (fp.idx.length) {
+    fp.idx.forEach(function (a) {
+      try {
+        const cur = readArchiveIdx(a.dir) || { v: 1, archived: [] };
+        let changed = false;
+        a.add.forEach(function (sid) {
+          if (cur.archived.indexOf(sid) === -1) {
+            cur.archived.push(sid);
+            changed = true;
+          }
+        });
+        if (changed) fs.writeFileSync(path.join(a.dir, ARCHIVE_IDX), JSON.stringify(cur));
+      } catch (e) {
+        /* skip */
+      }
+    });
+  }
   const baseBackup = backups.filter(function (b) {
     const root = stores.filter(function (s) {
       return s.store === b.store;
@@ -366,6 +676,10 @@ function mergeStore(ctx, storeName, backupPrefix, opts) {
   return {
     ok: true,
     merged: merged,
+    titlesChanged: counts.titlesChanged,
+    archivedChanged: counts.archivedChanged,
+    fieldChanges: fp.updates.length,
+    fieldBackup: fieldRes.backup,
     backup: baseBackup ? baseBackup.path : (backups[0] && backups[0].path) || null,
     backups: backups.map(function (b) {
       return b.path;
@@ -431,12 +745,22 @@ function consolidate(ctx, opts) {
     runningLabels: Array.from(new Set((code.runningLabels || []).concat(cowork.runningLabels || []))),
     skippedExists: code.skippedExists || 0,
     skippedTomb: code.skippedTomb || 0,
+    // The field merge (newest rename wins, archive is sticky): how many titles and archive states it
+    // changed (or, in a dry run, would change), a sample of the changes, and the dated record backups.
+    titlesChanged: (code.titlesChanged || 0) + (cowork.titlesChanged || 0),
+    archivedChanged: (code.archivedChanged || 0) + (cowork.archivedChanged || 0),
+    fieldChanges: (code.fieldChanges || 0) + (cowork.fieldChanges || 0),
+    fieldPlan: opts.dryRun ? (code.fieldPlan || []).concat(cowork.fieldPlan || []) : undefined,
+    fieldBackups: [code.fieldBackup, cowork.fieldBackup].filter(Boolean),
   };
 }
 
 export {
   consolidate,
   mergeStore,
+  planFieldMerge,
+  titleNewer,
+  ARCHIVE_IDX,
   pruneBackups,
   isAccountDirName,
   instanceRoots,
