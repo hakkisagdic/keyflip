@@ -413,7 +413,7 @@ test('desktop.criticalWaitSeconds is a config key with the 1800 s default', func
 function snapshot(dir) {
   const out = {};
   (function walk(d) {
-    let entries = [];
+    let entries;
     try {
       entries = fs.readdirSync(d, { withFileTypes: true });
     } catch {

@@ -99,8 +99,8 @@ function refuseAuto(ctx, target, opts) {
   }
   const cur = opts.current || null;
   if (cur && cur !== target && typeof opts.usedPct === 'function') {
-    let a = null;
-    let b = null;
+    let a;
+    let b;
     try {
       a = opts.usedPct(cur);
       b = opts.usedPct(target);

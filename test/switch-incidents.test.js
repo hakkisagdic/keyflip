@@ -291,7 +291,7 @@ test('a session copied into another account keeps the merged title and archive s
 function treeSnapshot(dir) {
   const out = {};
   (function walk(d) {
-    let entries = [];
+    let entries;
     try {
       entries = fs.readdirSync(d, { withFileTypes: true });
     } catch {

@@ -1406,13 +1406,21 @@ test('captureApp still refuses to match when the decrypt is not confirmed', func
   assertUntouched(ctx, 'bob', bob);
 });
 
-test('captureApp with an explicit name still writes that profile', function () {
+test('captureApp with an explicit name of another account is refused; --as writes that profile', function () {
   const ctx = captureCtx('b@example.com');
   writeSaved(ctx, 'alice', 'a@example.com');
   writeSaved(ctx, 'bob', 'b@example.com');
+  const alice = profileBytes(ctx, 'alice');
   const bob = profileBytes(ctx, 'bob');
 
-  const r = cli.captureApp(ctx, 'alice');
+  // The app is signed in as b@: naming alice's slot is the incident of 1 Dec 2026, refused.
+  const refused = cli.captureApp(ctx, 'alice');
+  assert.strictEqual(refused.ok, false);
+  assert.strictEqual(refused.slotMismatch, true);
+  assert.match(refused.reason, /--as alice/);
+  assertUntouched(ctx, 'alice', alice);
+
+  const r = cli.captureApp(ctx, null, { as: 'alice' });
   assert.strictEqual(r.ok, true, r.reason);
   assert.strictEqual(r.name, 'alice');
   assert.notDeepStrictEqual(profileBytes(ctx, 'alice').app, Buffer.from('{"marker":"alice-token"}'));
