@@ -267,3 +267,55 @@ test('failover status --json shows the pending cleanup between the failed and th
   assert.strictEqual(after.failover.cleanupPending, null);
   assert.strictEqual(after.failover.engaged, false);
 });
+
+test('the desktop-leak guard leaves a pending cleanup alone (no new launcher transaction)', async function () {
+  const { ctx } = await engagedOnSettings();
+  lockSettings(ctx);
+  try {
+    const r = await failover.release(ctx, { by: 'cli' });
+    assert.strictEqual(r.retryNeeded, true);
+  } finally {
+    unlockSettings(ctx);
+  }
+  const surfaceBefore = fosurface.readTxn(ctx).surface;
+  let listed = 0;
+  const leak = await fosurface.checkDesktopLeak(ctx, {
+    nowMs: 1700004002000,
+    listProcesses: async function () {
+      listed++;
+      return [
+        {
+          pid: 4242,
+          startedAt: 1700004001500,
+          env: { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', ANTHROPIC_MODEL: 'claude-failover' },
+        },
+      ];
+    },
+    spawn: okSpawn(),
+    run: () => ({ code: 0, stdout: '', stderr: '' }),
+  });
+  assert.strictEqual(leak.leaked, false);
+  assert.strictEqual(leak.cleanupPending, true);
+  assert.strictEqual(listed, 0, 'no process listing while a cleanup is pending');
+  assert.strictEqual(fs.existsSync(fosurface.envPath(ctx)), false, 'no launcher env file written');
+  assert.strictEqual(fosurface.readTxn(ctx).surface, surfaceBefore, 'the kept transaction is unchanged');
+});
+
+test('cleanupPending is reported when only the txn file carries retryNeeded', async function () {
+  const { ctx } = await engagedOnSettings();
+  lockSettings(ctx);
+  try {
+    await failover.release(ctx, { by: 'cli' });
+  } finally {
+    unlockSettings(ctx);
+  }
+  const sp = path.join(ctx.configDir, '.failover-state.json');
+  const st = JSON.parse(fs.readFileSync(sp, 'utf8'));
+  delete st.retryNeeded;
+  delete st.retryReason;
+  fs.writeFileSync(sp, JSON.stringify(st, null, 2) + '\n', { mode: 0o600 });
+  assert.strictEqual(fosurface.readTxn(ctx).retryNeeded, true);
+  const pending = failover.cleanupPending(ctx);
+  assert.ok(pending, 'pending from the txn file alone');
+  assert.strictEqual(pending.step, 'settings.json');
+});

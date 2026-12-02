@@ -557,8 +557,10 @@ function markRetryNeeded(ctx, reason) {
 // null, or { step, message, reason } while a failed release still owes a settings.json cleanup.
 function cleanupPending(ctx) {
   if (!ctx || !ctx.configDir) return null;
-  const rec = readJsonObject(statePath(ctx)) || readJsonObject(_fosurface.txnPath(ctx));
-  if (!rec || !rec.retryNeeded) return null;
+  const st = readJsonObject(statePath(ctx));
+  const txn = readJsonObject(_fosurface.txnPath(ctx));
+  const rec = st && st.retryNeeded ? st : txn && txn.retryNeeded ? txn : null;
+  if (!rec) return null;
   return {
     step: 'settings.json',
     message: CLEANUP_PENDING_MESSAGE,
