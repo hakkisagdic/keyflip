@@ -15,6 +15,7 @@ import * as _provusage from './provusage.js';
 import * as _journal from './kfagent/journal.js';
 import * as _exceptions from './exceptions.js';
 import * as _desktopsurface from './desktopsurface.js';
+import * as _kiro from './kiro.js';
 
 const RECORDS_FILE = 'quota-records.json';
 const KNOWN_TOOLS = ['claude', 'antigravity', 'api', 'codex', 'gemini', 'opencode', 'openrouter', 'cursor', 'copilot'];
@@ -23,6 +24,20 @@ const RECORD_SOURCES = ['ui', 'manual'];
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+
+// Why a Claude account has no reading, in words a person can act on (never a guess at the numbers).
+const CLAUDE_STATUS_REASONS = {
+  'no-token':
+    'the saved CLI login holds no OAuth access token (a long-lived token is inference-only and cannot read usage); `keyflip quota --live` tries the saved claude.ai browser session, else sign in fully once (keyflip add while signed in to it)',
+  unsupported:
+    'the usage endpoint refuses this kind of sign-in; `keyflip quota --live` tries the saved claude.ai browser session',
+  'no-creds': 'no saved CLI login for this account (keyflip add while signed in to it)',
+  expired: 'the saved CLI login has expired (keyflip refresh, or sign in again)',
+  throttled: 'the usage endpoint is rate-limited for now; the next reading comes after its quiet window',
+};
+
+// Every provider `keyflip quota` must account for: a reading, or the reason there is none.
+const COVERED = ['claude', 'codex', 'kiro', 'antigravity', 'gemini', 'copilot', 'qoder', 'opencode', 'keysmith', 'api'];
 
 function recordsPath(ctx) {
   return path.join(ctx.configDir, RECORDS_FILE);
@@ -299,6 +314,89 @@ async function recordQuota(ctx, input, opts) {
   return Object.assign({}, entry);
 }
 
+// Why a present provider gave no numbers (the reader found the tool but no usage source).
+const PROVIDER_REASONS = {
+  codex: 'no rate-limit snapshot in the Codex session logs (Codex writes one per turn of a signed-in session)',
+  opencode: 'opencode keeps no usage file (looked for usage.json under ~/.local/share/opencode and ~/.config/opencode)',
+  gemini: 'the Gemini CLI gave no usage reading (it has no documented usage command; quota shows in-session only)',
+  copilot:
+    'needs GITHUB_COPILOT_TOKEN in the environment for the copilot_internal/user endpoint (`keyflip quota --live`)',
+  cursor: 'Cursor usage sits behind a browser session; needs CURSOR_API_KEY in the environment',
+  openrouter: 'needs OPENROUTER_API_KEY in the environment',
+  antigravity: 'agy gave no reading (its language server answers only while it runs)',
+  evren: 'keysmith has no x-ratelimit headers recorded for EVREN',
+  'keysmith-limits': 'keysmith recorded no x-ratelimit headers for its sources',
+};
+
+function onPath(name, deps) {
+  if (deps && typeof deps.which === 'function') return deps.which(name);
+  const dirs = String(process.env.PATH || '').split(path.delimiter);
+  return dirs.some(function (d) {
+    try {
+      return !!d && fs.statSync(path.join(d, name)).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
+function homeHas(ctx, rel) {
+  try {
+    return !!(ctx && ctx.home) && fs.existsSync(path.join(ctx.home, rel));
+  } catch {
+    return false;
+  }
+}
+
+// The reason a covered provider has no row at all.
+function explainMissing(ctx, tool, deps) {
+  const env = (deps && deps.env) || process.env;
+  switch (tool) {
+    case 'claude':
+      return 'no Claude account is saved (keyflip add while signed in)';
+    case 'codex':
+      return homeHas(ctx, '.codex') || onPath('codex', deps)
+        ? PROVIDER_REASONS.codex
+        : 'Codex is not installed (no ~/.codex, no codex on PATH)';
+    case 'kiro':
+      return homeHas(ctx, '.kiro') || onPath('kiro-cli', deps)
+        ? 'no usage reading: the Kiro IDE logs one (q-client.log) when it asks the service; kiro-cli keeps none on disk and asks live only in its /usage'
+        : 'Kiro is not installed (no ~/.kiro, no kiro-cli on PATH)';
+    case 'antigravity':
+      return homeHas(ctx, path.join('.gemini', 'antigravity-cli')) || onPath('agy', deps)
+        ? 'no saved Antigravity reading (keyflip antigravity capture); `keyflip quota --live` asks agy (up to 60 s)'
+        : 'Antigravity is not installed (no agy on PATH)';
+    case 'gemini':
+      return onPath('gemini', deps)
+        ? PROVIDER_REASONS.gemini
+        : 'the Gemini CLI is not installed (no gemini on PATH); Antigravity pools are their own rows';
+    case 'copilot':
+      if (!(
+        homeHas(ctx, '.copilot') ||
+        homeHas(ctx, path.join('.config', 'github-copilot')) ||
+        onPath('copilot', deps)
+      ))
+        return 'Copilot is not installed (no ~/.copilot, no copilot on PATH)';
+      return env.GITHUB_COPILOT_TOKEN
+        ? 'GITHUB_COPILOT_TOKEN is set: read it with `keyflip quota --live`'
+        : 'the Copilot CLI keeps no usage on disk; ' + PROVIDER_REASONS.copilot;
+    case 'qoder':
+      return homeHas(ctx, '.qoder') || onPath('qodercli', deps)
+        ? 'Qoder keeps no usage reading on disk and qodercli has no usage command; its credits show only in the Qoder app'
+        : 'Qoder is not installed (no ~/.qoder, no qodercli on PATH)';
+    case 'opencode':
+      return homeHas(ctx, path.join('.local', 'share', 'opencode')) || homeHas(ctx, path.join('.config', 'opencode'))
+        ? PROVIDER_REASONS.opencode
+        : 'opencode is not installed';
+    case 'keysmith':
+      return 'keysmith has recorded no x-ratelimit headers yet (~/.polyctl/keysmith/ratelimits.json); balance endpoints of its HTTP sources are not read by keyflip';
+    case 'api':
+      return 'no Console API account is set up: reading the credits needs an Admin key (keyflip api add <account> --admin-key-file -)';
+    default:
+      return null;
+  }
+}
+
 function makeRow(fields) {
   const unit = fields.unit === 'credits' ? 'credits' : 'pct';
   const source = VALID_SOURCES.indexOf(fields.source) !== -1 ? fields.source : 'last-known';
@@ -557,6 +655,7 @@ async function buildRows(ctx, deps) {
           const reason =
             (entry && entry.reason && (entry.reason.message || entry.reason.type)) ||
             (entry && entry.note) ||
+            (entry && CLAUDE_STATUS_REASONS[entry.status]) ||
             (entry && entry.status) ||
             'no cached reading';
           rows.push(
@@ -788,6 +887,17 @@ async function buildRows(ctx, deps) {
   // ---- 4. Other local providers (`provusage`) ----
   let provList = null;
   let provErr = null;
+  if (typeof deps.readProviders !== 'function' && deps.live && ctx && ctx.home) {
+    // --live: every present provider, network and CLI readers included (claude has its own section).
+    deps = Object.assign({}, deps, {
+      readProviders: async function (c) {
+        const all = await _provusage.readAll(c, {});
+        return all.filter(function (p) {
+          return p.id !== 'claude';
+        });
+      },
+    });
+  }
   if (typeof deps.readProviders === 'function') {
     try {
       const res = await deps.readProviders(ctx);
@@ -798,7 +908,7 @@ async function buildRows(ctx, deps) {
   } else if (ctx && ctx.home) {
     // Only read pure local-file providers in default read-only mode (no subprocesses, no network).
     provList = [];
-    const localIds = ['codex', 'opencode'];
+    const localIds = ['codex', 'opencode', 'evren', 'keysmith-limits'];
     for (let i = 0; i < localIds.length; i++) {
       try {
         const res = await _provusage.readOne(ctx, localIds[i], {
@@ -835,9 +945,20 @@ async function buildRows(ctx, deps) {
     provList.forEach(function (p) {
       if (!p || typeof p !== 'object') return;
       const toolId = normalizeTool(p.id);
-      if (!toolId || toolId === 'claude' || toolId === 'antigravity') return;
+      if (!toolId || toolId === 'claude') return;
+      // Antigravity has its own section; a live agy reading is used only when that section has none.
+      if (
+        toolId === 'antigravity' &&
+        rows.some(function (r) {
+          return r.tool === 'antigravity' && r.used !== null;
+        })
+      )
+        return;
       const account = sanitizeAccount(p.account || 'default', ctx);
       const wins = Array.isArray(p.windows) ? p.windows : [];
+      const provReadAt = p.readAt || (p.raw && (p.raw.readAt || p.raw.captured_at)) || null;
+      const provAge = ageSecondsOf(provReadAt, nowMs);
+      const provSrc = provReadAt && provAge !== null && provAge * 1000 <= ttlMs ? 'live' : 'last-known';
       if (wins.length) {
         wins.forEach(function (w) {
           if (!w || typeof w !== 'object') return;
@@ -848,13 +969,28 @@ async function buildRows(ctx, deps) {
             return;
           }
           const isCred = pool === 'credits';
+          // A window that reset after the reading no longer says anything about now: no number is shown.
+          const resetMs = w.resetsAt ? Date.parse(String(w.resetsAt)) : NaN;
+          const resetSince = Number.isFinite(resetMs) && resetMs <= nowMs;
           const used =
-            typeof w.usedPct === 'number' && Number.isFinite(w.usedPct)
+            !resetSince && typeof w.usedPct === 'number' && Number.isFinite(w.usedPct)
               ? isCred
                 ? Math.round(w.usedPct)
                 : Number(w.usedPct.toFixed(2))
               : null;
           const left = used !== null && !isCred ? Number(Math.max(0, 100 - used).toFixed(2)) : null;
+          let why;
+          if (used === null)
+            why = resetSince
+              ? 'the window reset at ' +
+                new Date(resetMs).toISOString() +
+                ', after the last reading' +
+                (provReadAt ? ' (' + isoOrNull(provReadAt) + ')' : '') +
+                '; no newer reading'
+              : (COVERED.indexOf(toolId) !== -1 ? explainMissing(ctx, toolId, deps) : null) ||
+                PROVIDER_REASONS[toolId] ||
+                p.status ||
+                'unavailable';
           rows.push(
             makeRow({
               tool: toolId,
@@ -863,10 +999,10 @@ async function buildRows(ctx, deps) {
               used: used,
               left: left,
               unit: isCred ? 'credits' : 'pct',
-              resetsAt: w.resetsAt || null,
-              source: 'last-known',
-              ageSeconds: null,
-              reason: used === null ? sanitizeReason(p.status || 'unavailable', ctx) : undefined,
+              resetsAt: resetSince ? null : w.resetsAt || null,
+              source: provSrc,
+              ageSeconds: provAge,
+              reason: used === null ? sanitizeReason(why, ctx) : undefined,
             }),
           );
         });
@@ -881,11 +1017,121 @@ async function buildRows(ctx, deps) {
             unit: 'pct',
             resetsAt: null,
             source: 'last-known',
-            ageSeconds: null,
-            reason: sanitizeReason(p.error || p.status || 'unavailable', ctx),
+            ageSeconds: provAge,
+            reason: sanitizeReason(
+              p.error ||
+                (p.status === 'unauthenticated' ? 'not signed in, or the key is refused' : null) ||
+                (COVERED.indexOf(toolId) !== -1 ? explainMissing(ctx, toolId, deps) : null) ||
+                PROVIDER_REASONS[toolId] ||
+                p.status ||
+                'unavailable',
+              ctx,
+            ),
           }),
         );
       }
+    });
+  }
+
+  // ---- 4b. Claude accounts with no reading, read with the saved claude.ai browser session (--live) ----
+  if (deps.live || typeof deps.webUsage === 'function') {
+    const webUsage = typeof deps.webUsage === 'function' ? deps.webUsage : _resetread.webUsage;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r.tool !== 'claude' || r.used !== null) continue;
+      const rawName = claudeAccounts.filter(function (n) {
+        return sanitizeAccount(n, ctx) === r.account;
+      })[0];
+      if (!rawName) continue;
+      let res;
+      try {
+        res = await webUsage(ctx, rawName, {});
+      } catch (e) {
+        res = { usage: null, reason: (e && e.message) || 'failed' };
+      }
+      const wins = res && res.usage ? _usage.windowsOf(res.usage) : [];
+      if (!wins.length) {
+        r.reason = sanitizeReason(r.reason + '; browser session: ' + ((res && res.reason) || 'no reading'), ctx);
+        continue;
+      }
+      const fresh = wins.map(function (w) {
+        const used = Number(w.pct.toFixed(2));
+        return makeRow({
+          tool: 'claude',
+          account: r.account,
+          pool: w.name,
+          used: used,
+          left: Number(Math.max(0, 100 - used).toFixed(2)),
+          unit: 'pct',
+          resetsAt: w.resetsAt,
+          source: 'web',
+          ageSeconds: 0,
+        });
+      });
+      rows.splice.apply(rows, [i, 1].concat(fresh));
+      i += fresh.length - 1;
+    }
+  }
+
+  // ---- 4c. Kiro: the usage the Kiro IDE logged last (the same account limit the CLI spends) ----
+  if (deps.coverage !== false && !rows.some((r) => r.tool === 'kiro')) {
+    let k = null;
+    try {
+      k =
+        typeof deps.readKiro === 'function'
+          ? await deps.readKiro(ctx)
+          : ctx && ctx.home
+            ? _kiro.latestUsage(ctx)
+            : null;
+    } catch {
+      k = null;
+    }
+    if (k && typeof k.current === 'number' && typeof k.limit === 'number' && k.limit > 0) {
+      const resetMs = k.resetAt ? Date.parse(String(k.resetAt)) : NaN;
+      const resetSince = Number.isFinite(resetMs) && resetMs <= nowMs;
+      const pct = Number(((k.current / k.limit) * 100).toFixed(2));
+      rows.push(
+        makeRow({
+          tool: 'kiro',
+          account: 'default',
+          pool: 'monthly',
+          used: resetSince ? null : pct,
+          left: resetSince ? null : Number(Math.max(0, 100 - pct).toFixed(2)),
+          unit: 'pct',
+          resetsAt: resetSince ? null : k.resetAt,
+          source: 'last-known',
+          ageSeconds: ageSecondsOf(k.seenAt, nowMs),
+          reason: resetSince
+            ? 'the monthly window reset after the last Kiro IDE reading; kiro-cli keeps no usage on disk'
+            : undefined,
+        }),
+      );
+    }
+  }
+
+  // ---- 4d. Every provider is accounted for: a row with a reading, or one that says why there is none ----
+  if (deps.coverage !== false) {
+    const why = typeof deps.explain === 'function' ? deps.explain : explainMissing;
+    COVERED.forEach(function (tool) {
+      const has = rows.some(function (r) {
+        if (tool === 'keysmith') return r.tool === 'evren' || r.tool === 'keysmith-limits' || r.tool === 'keysmith';
+        return r.tool === tool;
+      });
+      if (has) return;
+      rows.push(
+        makeRow({
+          tool: tool,
+          account: '-',
+          pool: '-',
+          used: null,
+          left: null,
+          unit: tool === 'api' ? 'credits' : 'pct',
+          resetsAt: null,
+          source: 'last-known',
+          ageSeconds: null,
+          reason: sanitizeReason(why(ctx, tool, deps) || 'no reader for this provider', ctx),
+        }),
+      );
     });
   }
 
@@ -1037,7 +1283,7 @@ async function runCli(ctx, rest, io) {
     }
   }
 
-  const rows = await buildRows(ctx);
+  const rows = await buildRows(ctx, { live: rest.indexOf('--live') !== -1 });
   // The desktop app bills its own account, which is not necessarily the CLI's: shown as its own surface
   // (absent on a machine without the app).
   const desktop = _desktopsurface.read(ctx, io && io.desktopSurface);
@@ -1053,6 +1299,8 @@ async function runCli(ctx, rest, io) {
 export {
   RECORDS_FILE,
   KNOWN_TOOLS,
+  COVERED,
+  explainMissing,
   VALID_SOURCES,
   RECORD_SOURCES,
   recordsPath,

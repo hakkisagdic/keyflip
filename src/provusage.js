@@ -27,6 +27,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import child_process from 'child_process';
+import zlib from 'zlib';
 import * as _usage from './usage.js';
 import * as _agyusage from './agyusage.js';
 import * as _antigravity from './antigravity.js';
@@ -303,28 +304,52 @@ function codexParseSnapshot(rl, deps) {
   return windows;
 }
 
+// Codex writes its session logs as rollout-*.jsonl, and newer versions compress them
+// (rollout-*.jsonl.zst). A compressed file is read whole (they are small) when this Node has zstd.
+function codexFileText(file) {
+  if (!/\.zst$/.test(file)) return readTail(file);
+  if (typeof zlib.zstdDecompressSync !== 'function') return '';
+  try {
+    const st = fs.statSync(file);
+    if (st.size > 32 * 1024 * 1024) return '';
+    const s = zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8');
+    return s.length > 512 * 1024 ? s.slice(s.length - 512 * 1024) : s;
+  } catch (e) {
+    return '';
+  }
+}
+
 function codexLatestSnapshot(ctx, deps) {
   const home = codexHome(ctx, deps);
-  let files = findFiles(path.join(home, 'sessions'), /^rollout-.*\.jsonl$/);
-  if (!files.length) files = findFiles(path.join(home, 'archived_sessions'), /^rollout-.*\.jsonl$/);
+  const re = /^rollout-.*\.jsonl(\.zst)?$/;
+  let files = findFiles(path.join(home, 'sessions'), re);
+  if (!files.length) files = findFiles(path.join(home, 'archived_sessions'), re);
   if (!files.length) return null;
-  // File names embed an ISO timestamp, so lexicographic order == chronological.
-  files.sort();
-  // Scan newest files first; within a file, newest line first.
-  for (let fi = files.length - 1; fi >= 0; fi--) {
-    const text = readTail(files[fi]);
+  // File names embed an ISO timestamp, so lexicographic order (of the base name) == chronological.
+  files.sort(function (a, b) {
+    const x = path.basename(a);
+    const y = path.basename(b);
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+  // Scan newest files first (at most 20); within a file, newest line first.
+  for (let fi = files.length - 1; fi >= 0 && fi >= files.length - 20; fi--) {
+    const text = codexFileText(files[fi]);
     if (!text) continue;
     const lines = text.split('\n');
     for (let li = lines.length - 1; li >= 0; li--) {
       const line = lines[li].trim();
-      if (!line) continue;
+      if (!line || line.indexOf('rate_limits') === -1) continue;
       const obj = safe(function () {
         return JSON.parse(line);
       }, null);
       if (!obj) continue;
       const payload = isObj(obj.payload) ? obj.payload : obj;
       const rl = isObj(payload.rate_limits) ? payload.rate_limits : isObj(obj.rate_limits) ? obj.rate_limits : null;
-      if (rl) return rl;
+      if (rl) {
+        if (typeof obj.timestamp === 'string' && rl.readAt === undefined)
+          return Object.assign({}, rl, { readAt: obj.timestamp });
+        return rl;
+      }
     }
   }
   return null;
@@ -342,7 +367,7 @@ const codexProvider = {
     if (!rl) return { status: 'unknown', windows: [] };
     const windows = codexParseSnapshot(rl, deps);
     if (!windows) return { status: 'unknown', windows: [] };
-    return { status: 'ok', windows: windows, raw: rl };
+    return { status: 'ok', windows: windows, raw: rl, readAt: typeof rl.readAt === 'string' ? rl.readAt : null };
   },
 };
 
@@ -899,6 +924,7 @@ function normalizeRead(res) {
     : [];
   const out = { status: status, windows: windows };
   if (ok.raw !== undefined) out.raw = ok.raw;
+  if (typeof ok.readAt === 'string') out.readAt = ok.readAt;
   return out;
 }
 

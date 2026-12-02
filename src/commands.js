@@ -533,8 +533,8 @@ const CATALOG = [
     group: 'cost',
     safe: true,
     usage:
-      'keyflip quota [--json] | record <tool> <account> <pool> --used N [--left N] [--resets ISO] --source ui|manual',
-    desc: 'Unified quota table across Claude, Antigravity pools, API credits, and providers (used first).',
+      'keyflip quota [--json] [--live] | record <tool> <account> <pool> --used N [--left N] [--resets ISO] --source ui|manual',
+    desc: 'Unified quota table across Claude, Codex, Kiro, Antigravity, Gemini, Copilot, Qoder, opencode, keysmith and API credits (used first): every row is a reading with its source and age, or the reason there is none. --live also asks the network and CLI readers.',
   },
   {
     name: 'cost',
