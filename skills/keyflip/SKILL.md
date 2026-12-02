@@ -111,4 +111,5 @@ Read only the reference file that matches the user's request:
 | Install cross-agent skills (`skill`, `install-skill`) and failover `proxy` / `proxy-routes.json` / `cooldown` | [references/skills-and-proxy.md](references/skills-and-proxy.md) |
 | Run a second account in parallel in one terminal (`run`, `link`) | [references/parallel-accounts.md](references/parallel-accounts.md) |
 | Long jobs outside the app (`run --owner`, `run list/stop/critical`, `orphans-at-risk`), `ledger`, `state` | [references/runner-ledger.md](references/runner-ledger.md) |
+| Spread work over the accounts by quota left and time to reset (`pace`, `run --account auto`, `agent run`, `quota --live`) | [references/pacing.md](references/pacing.md) |
 | Troubleshoot expired tokens, missing captures, folder rebind, `reset` / `uninstall` | [references/troubleshooting.md](references/troubleshooting.md) |
