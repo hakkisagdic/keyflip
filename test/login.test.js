@@ -95,3 +95,9 @@ test('extractCode pulls the OAuth code from a bare code or a redirect URL', func
   );
   assert.strictEqual(login.extractCode('https://x/cb?state=s&code=CODE9&foo=1'), 'CODE9');
 });
+
+test('extractCode survives a malformed percent-encoding instead of throwing', function () {
+  assert.strictEqual(login.extractCode('https://x/cb?code=ab%zz&state=1'), 'ab%zz');
+  assert.strictEqual(login.extractCode('https://x/cb?code=a%2Fb&state=1'), 'a/b');
+  assert.strictEqual(login.extractCode('  plaincode  '), 'plaincode');
+});

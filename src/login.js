@@ -207,7 +207,15 @@ function captureFromIso(ctx, isoDir, env, opts) {
 function extractCode(line) {
   const s = String(line || '').trim();
   const m = s.match(/[?&]code=([^&\s]+)/);
-  return m ? decodeURIComponent(m[1]) : s;
+  if (!m) return s;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    // A malformed escape (`%zz`) must not throw here: the caller feeds the
+    // result to the login child, and a throw would be mistaken for a dead child
+    // and leave the login waiting forever. Fall back to the raw value.
+    return m[1].trim();
+  }
 }
 
 // Manual/paste login: run the isolated `claude auth login` interactively; the user
