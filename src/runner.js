@@ -314,7 +314,8 @@ function lockHeldBy(rec, deps) {
   let pid = null;
   try {
     const j = JSON.parse(text);
-    if (j && typeof j === 'object' && typeof j.pid === 'number') pid = j.pid;
+    if (typeof j === 'number') pid = j;
+    else if (j && typeof j === 'object' && typeof j.pid === 'number') pid = j.pid;
   } catch {
     const m = /\b(\d{1,7})\b/.exec(text);
     if (m) pid = parseInt(m[1], 10);
@@ -552,8 +553,11 @@ function serve(ctx, opts) {
 
   return new Promise(function (resolve) {
     let stopped = false;
+    let ticks = 0;
+    const slowEvery = Math.max(1, Math.round(2000 / pollMs)); // liveness and lock checks every ~2 s
     const tick = function () {
       drainQueue();
+      if (ticks++ % slowEvery !== 0) return;
       watchAdopted();
       watchCritical();
     };
@@ -574,7 +578,15 @@ function serve(ctx, opts) {
       if (watcher) watcher.close();
       const cur = readRunner(ctx);
       if (cur && cur.pid === process.pid) fs.rmSync(runnerFile(ctx), { force: true });
-      // Jobs keep running in their own groups; the next runner re-adopts them.
+      // Jobs keep running in their own groups; the next runner re-adopts them. Their handles must not
+      // keep this process alive until they end.
+      Object.keys(children).forEach(function (id) {
+        try {
+          children[id].unref();
+        } catch {
+          /* ignore */
+        }
+      });
       resolve({ ok: true, stopped: true });
     };
     if (opts.signal) opts.signal.addEventListener('abort', stop);
