@@ -1579,6 +1579,68 @@ Oturum token'ı yenilerse keyflip çıkışta profile geri kaydeder.
 > yenilemesi o hesabın refresh token'ını döndürür ve *aynı hesabın diğer canlı
 > kopyalarını* düşürebilir.
 
+### Uzun işler oturumun dışında (`run --owner`, `ledger`, `state`)
+
+Bir ajanın kendi oturumundan başlattığı arka plan işi o oturumun çocuğudur.
+Uygulama kapanınca (hesap geçişi Claude Desktop'ı kapatır; Kiro, Antigravity,
+Qoder, Cursor ve Codex uygulaması için de aynısı geçerli) iş de onunla ölür.
+`keyflip run --owner` işi bunun yerine **keyflip runner**'a devreder: işi kendi
+süreç grubunda başlatan tek bir launchd ajanı (`dev.keyflip.runner`). İşin
+ebeveyni runner'dır, isteyen oturum asla değildir. İçinde Claude'a özgü hiçbir
+şey yoktur; her araç aynı komutları kullanır.
+
+**Kural:** hangi araçtan olursa olsun, 5 dakikayı aşan her arka plan işi ve bir
+kilit altında yapılan her push ya da merge için `keyflip run` kullanın.
+
+```bash
+keyflip run install                     # bir kez: launchd ajanını kur
+keyflip run --owner kiro:gece --label build --cwd ~/src/app -- make release
+keyflip run --owner script:egitim --critical-lock ~/.local/state/train.lock -- ./train.sh
+keyflip run list --running              # sahip, araç, etiket, pid, grup, başlangıç, cwd, komut, kritik
+keyflip run status|logs|wait|stop <id>  # stop yalnız işin kayıtlı süreç grubuna sinyal yollar
+keyflip run critical enter|leave        # işin içinden ($KEYFLIP_JOB_ID): "şimdi kesme"
+keyflip run orphans-at-risk --tool claude-desktop   # salt okunur: o uygulama kapanırsa ne ölür
+keyflip state --json                    # şu an ne oluyor (hesaplar, işler, kritik, bekleyen geçiş)
+keyflip ledger query --since 2h --kind switch
+```
+
+- `--owner` `<araç>:<oturum-ya-da-ad>` biçimindedir; araç claude,
+  claude-desktop, kiro, agy, qoder, cursor, codex, chatgpt, script ya da other
+  olur. Komut iş kimliğini hemen döner; iş tablosu keyflip yapılandırma
+  dizininde `runner/jobs/` altında durur ve runner yeniden başlasa da kalır
+  (canlı işler yeniden sahiplenilir).
+- Bir iş şu durumlarda **kritik bölümdedir**: `--critical` ile başlatıldıysa,
+  `--critical-lock` dosyası varsa ve işin süreç ağacınca oluşturulduysa (kilitteki
+  pid ya da işin başlangıcından sonra oluşturulmuş olması), ya da
+  `run critical enter` dediyse. `keyflip state` bunları listeler; ajan bir
+  geçişin neyi keseceğini görür.
+- **Kütük** (`ledger/YYYY-MM.jsonl`, 12 ay tutulur) işin başlamasını, bitişini,
+  durdurulmasını ve kritik giriş/çıkışını; her geçiş adımını (request, wait,
+  quit, swap, open, verify, fail); yakalamaları, yenilemeleri ve autoswitch
+  turlarını kaydeder. Token, çerez, parola ya da istem metni yazılmaz;
+  e-postalar hesap kısaltması olarak görünür. İnsan günlüğü (`logs/keyflip.log`)
+  değişmedi.
+- MCP: `keyflip_state`, `keyflip_run_list`, `keyflip_run_status` ve
+  `keyflip_ledger_query` salt okunurdur; `keyflip_run_start` ve
+  `keyflip_run_stop` `confirm: true` ister. Sunucuyu her araçta
+  `keyflip mcpreg enable keyflip --all` ile kaydedin.
+- Claude Code eklentisi: bu depodaki `plugin/` yerel bir marketplace'tir
+  (`/plugin marketplace add <checkout>/plugin`, ardından
+  `/plugin install keyflip@keyflip-local`); MCP sunucusunu ve skill'i taşır.
+
+**Elle yazılmış bir launchd işinden `keyflip run`'a.** Bir geçişten sağ çıkan
+desen (launchd altında, ebeveyn PID 1 olan bir kapı koşucusu) runner'ın
+genelleştirdiği şeydir; iş başına plist gerekmez:
+
+| Kendi launchd işi | `keyflip run` |
+|---|---|
+| iş başına bir `.plist`, `launchctl load` | `keyflip run --owner script:kapi -- ./gate_runner.sh` |
+| `WorkingDirectory` | `--cwd` |
+| `StandardOutPath` / `StandardErrorPath` | `--log` (varsayılan: iş başına bir günlük) |
+| `Label` | `--label`, artı sahip |
+| `launchctl list` / `kill <pid>` | `keyflip run list` / `keyflip run stop <id>` (yalnız kendi grubu) |
+| geçişe beklemesini söyleyen bir şey yok | `--critical`, `--critical-lock`, `run critical enter` |
+
 ### Headless içe aktarma (`add --token`)
 
 `keyflip add <ad> --token <dosya|->`, ham bir kimlik JSON blob'unu

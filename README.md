@@ -1542,6 +1542,66 @@ keyflip saves it back to the profile on exit.
 > parallel session rotates that account's refresh token, which can log out
 > _other live copies of the same account_.
 
+### Long jobs outside the session (`run --owner`, `ledger`, `state`)
+
+A background job an agent starts from its session is a child of that session.
+When the app quits (an account switch closes Claude Desktop, and the same holds
+for Kiro, Antigravity, Qoder, Cursor and the Codex app), the job dies with it.
+`keyflip run --owner` hands the job to the **keyflip runner** instead: one
+launchd agent (`dev.keyflip.runner`) that starts it in its own process group, so
+its parent is the runner, never the session that asked. Nothing in it is
+Claude-specific; every tool uses the same commands.
+
+**Rule:** from any tool, use `keyflip run` for any background job over 5 minutes
+and for any push or merge done under a lock.
+
+```bash
+keyflip run install                     # once: install the launchd agent
+keyflip run --owner kiro:nightly --label build --cwd ~/src/app -- make release
+keyflip run --owner script:train --critical-lock ~/.local/state/train.lock -- ./train.sh
+keyflip run list --running              # owner, tool, label, pid, group, start, cwd, command, critical
+keyflip run status|logs|wait|stop <id>  # stop signals only the job's recorded process group
+keyflip run critical enter|leave        # inside a job ($KEYFLIP_JOB_ID): "do not cut me now"
+keyflip run orphans-at-risk --tool claude-desktop   # read-only: what dies if that app quits
+keyflip state --json                    # what is going on now (accounts, jobs, critical, pending switch)
+keyflip ledger query --since 2h --kind switch
+```
+
+- `--owner` is `<tool>:<session-or-name>`, tool one of claude, claude-desktop,
+  kiro, agy, qoder, cursor, codex, chatgpt, script or other. The command returns
+  the job id at once; the job table lives in `runner/jobs/` under the keyflip
+  config directory and survives a restart of the runner (live jobs are
+  re-adopted).
+- A job is in a **critical section** when it was started with `--critical`, when
+  its `--critical-lock` file exists and was made by its process tree (the pid in
+  the lock, or created after the job started), or after `run critical enter`.
+  `keyflip state` lists them, so an agent can see what a switch would cut.
+- The **ledger** (`ledger/YYYY-MM.jsonl`, 12 months kept) records job start,
+  exit, stop and critical enter/leave, every switch step (request, wait, quit,
+  swap, open, verify, fail), captures, renewals and autoswitch ticks. No token,
+  cookie, password or prompt text is written; emails appear as the account slug.
+  The human log (`logs/keyflip.log`) is unchanged.
+- MCP: `keyflip_state`, `keyflip_run_list`, `keyflip_run_status` and
+  `keyflip_ledger_query` are read-only; `keyflip_run_start` and
+  `keyflip_run_stop` need `confirm: true`. Register the server in every tool
+  with `keyflip mcpreg enable keyflip --all`.
+- Claude Code plugin: `plugin/` in this repository is a local marketplace
+  (`/plugin marketplace add <checkout>/plugin`, then
+  `/plugin install keyflip@keyflip-local`) carrying the MCP server and the skill.
+
+**From a hand-written launchd job to `keyflip run`.** The pattern that already
+survived a switch (a gate runner under launchd, parent PID 1) is what the runner
+generalizes, without a plist per job:
+
+| launchd job of its own | `keyflip run` |
+|---|---|
+| a `.plist` per job, `launchctl load` | `keyflip run --owner script:gate -- ./gate_runner.sh` |
+| `WorkingDirectory` | `--cwd` |
+| `StandardOutPath` / `StandardErrorPath` | `--log` (default: one log per job) |
+| `Label` | `--label`, plus the owner |
+| `launchctl list` / `kill <pid>` | `keyflip run list` / `keyflip run stop <id>` (its own group only) |
+| nothing tells a switch to wait | `--critical`, `--critical-lock`, `run critical enter` |
+
 ### Headless import (`add --token`)
 
 `keyflip add <name> --token <file|->` saves a raw credentials JSON blob
