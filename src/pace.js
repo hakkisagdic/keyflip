@@ -152,9 +152,23 @@ function writeState(ctx, st) {
   atomicWrite(statePath(ctx), JSON.stringify(st, null, 2) + '\n', 0o600);
 }
 
-function pruneState(st, nowMs, s) {
+// An attached run (`keyflip run --account … --attach`) is not a runner job: its reservation carries the
+// process id and counts as a running job for as long as that process lives.
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === 'EPERM');
+  }
+}
+
+function pruneState(st, nowMs, s, alive) {
+  const isAlive = alive || pidAlive;
   st.starts = st.starts.filter(function (x) {
-    return x && typeof x.atMs === 'number' && nowMs - x.atMs < s.startHoldSeconds * 1000;
+    if (!x || typeof x.atMs !== 'number') return false;
+    if (x.attachedPid) return isAlive(x.attachedPid);
+    return nowMs - x.atMs < s.startHoldSeconds * 1000;
   });
   Object.keys(st.spent).forEach(function (a) {
     if (!(st.spent[a] && st.spent[a].untilMs > nowMs)) delete st.spent[a];
@@ -783,6 +797,23 @@ async function reserve(ctx, deps) {
   );
 }
 
+// An attached run started: its reservation now holds the process id and counts until that process ends
+// (pruneState), or until release(token) when it exits.
+async function attach(ctx, token, pid) {
+  if (!token || !pid) return;
+  try {
+    await withStateLock(ctx, async function () {
+      const st = readState(ctx);
+      st.starts.forEach(function (x) {
+        if (x.token === token) x.attachedPid = pid;
+      });
+      writeState(ctx, st);
+    });
+  } catch {
+    /* best effort: the reservation then expires after startHoldSeconds */
+  }
+}
+
 // The job is on record now (the runner counts it): the reservation stops counting. A failed start
 // drops the reservation.
 async function release(ctx, token, jobId) {
@@ -890,7 +921,9 @@ export {
   desktopAdvice,
   pace,
   reserve,
+  attach,
   release,
+  pruneState,
   renderText,
   bar,
   countdown,

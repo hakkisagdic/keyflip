@@ -1693,6 +1693,7 @@ keyflip pace --watch         # terminal görünümü: kota çubukları ve geri s
 keyflip run --account auto -- claude -p "say ok"        # hesabı hız modeli seçer
 keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p "…"  # haftalığı en erken yenilenen önce
 keyflip pace --cached --strategy use-it-or-lose-it --next 3   # sıradaki 3 işin alacağı hesaplar
+keyflip run --account auto --attach -- claude …   # seçilen hesapta BURADA çalıştır (stdio korunur; Agent SDK çağıranlar)
 keyflip pools history [--weeks 4]   # hesap ve hafta başına: haftalık yenilenmede boşa yanan pay
 keyflip run --account work --model fable -- claude -p "…"  # adı verilen hesap (dinlenirken reddedilir)
 keyflip run --account auto --fallback keysmith-free -- claude -p "…"  # boş hesap yoksa sağlayıcı profili

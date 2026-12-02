@@ -236,3 +236,113 @@ test('burnedInputs: usage history and pools history, saved accounts only', async
   const rows = pools.burnedUnused(inp.samples, inp.resets, { nowMs: NOW });
   assert.strictEqual(rows[0].unused, 9);
 });
+
+// ---- attached runs (Archon's Claude nodes talk to Claude over stdio) -----------------------------
+
+import fs from 'fs';
+import path from 'path';
+import { EventEmitter } from 'events';
+import * as profiles from '../src/profiles.js';
+import * as runnercli from '../src/runnercli.js';
+import * as identity from '../src/identity.js';
+import * as ledger from '../src/ledger.js';
+
+function seeded(names) {
+  const ctx = makeCtx();
+  names.forEach(function (n) {
+    profiles.write(ctx.configDir, { name: n, oauthAccount: { emailAddress: n + '@example.test' } });
+    ctx.store.setProfile(
+      n,
+      JSON.stringify({
+        claudeAiOauth: { accessToken: 'at-' + n, refreshToken: 'rt-' + n, expiresAt: Date.now() + DAY },
+      }),
+    );
+  });
+  return ctx;
+}
+
+function fakeSpawn(record, exit) {
+  return function (cmd, args, opts) {
+    const child = new EventEmitter();
+    child.pid = process.pid; // alive while the test runs
+    child.kill = function () {};
+    record.push({ cmd: cmd, args: args, opts: opts });
+    setImmediate(function () {
+      record.during = JSON.parse(
+        fs.readFileSync(path.join(opts.cwdCtx || record.configDir, 'pace-state.json'), 'utf8'),
+      );
+      child.emit('exit', exit, null);
+    });
+    return child;
+  };
+}
+
+test('attached run: picks by use-it-or-lose-it, runs here on the account env, counts until it exits', async function () {
+  const ctx = seeded(['monday', 'friday']);
+  const iso = (ms) => new Date(Date.now() + ms).toISOString();
+  const seen = [];
+  seen.configDir = ctx.configDir;
+  const r = await runnercli.startOnAccount(
+    ctx,
+    { account: 'auto', attach: true, strategy: 'use-it-or-lose-it', owner: 'claude:archon' },
+    ['claude', '--model', 'claude-opus-5-5'],
+    {
+      spawn: fakeSpawn(seen, 7),
+      env: { PATH: '/usr/bin', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8787' },
+      inUseAccounts: () => ({ why: {} }),
+      pace: {
+        infos: {
+          monday: { status: 'ok', usage: { sevenDay: { pct: 10, resetsAt: iso(5 * DAY) } } },
+          friday: { status: 'ok', usage: { sevenDay: { pct: 60, resetsAt: iso(2 * DAY) } } },
+        },
+        resets: {},
+        history: [],
+        jobs: [],
+        desktopAccount: null,
+      },
+    },
+  );
+  assert.strictEqual(r.account, 'friday');
+  assert.strictEqual(r.exitCode, 7);
+  assert.strictEqual(seen[0].cmd, 'claude');
+  assert.deepStrictEqual(seen[0].args, ['--model', 'claude-opus-5-5']);
+  assert.strictEqual(seen[0].opts.stdio, 'inherit');
+  assert.ok(!('ANTHROPIC_BASE_URL' in seen[0].opts.env));
+  assert.strictEqual(seen[0].opts.env.KEYFLIP_ACCOUNT, 'friday');
+  // while it ran, the reservation held its pid
+  const held = seen.during.starts.filter((x) => x.account === 'friday');
+  assert.strictEqual(held.length, 1);
+  assert.strictEqual(held[0].attachedPid, process.pid);
+  // after the exit the reservation is gone
+  const after = pace.readState(ctx);
+  assert.strictEqual(after.starts.length, 0);
+  const ev = ledger.query(ctx, { kind: 'pace.pick' });
+  assert.ok(
+    ev.some((e) => e.account === 'friday' && e.result === 'use-it-or-lose-it' && /attached run/.test(e.reason)),
+  );
+  assert.ok(ledger.query(ctx, { kind: 'job.exit' }).some((e) => e.account === 'friday' && e.result === 'exit 7'));
+});
+
+test('attached reservation: counts while its pid lives, then drops; the login is held meanwhile', function () {
+  const ctx = seeded(['friday']);
+  const st = {
+    starts: [
+      { account: 'friday', atMs: NOW - 3 * HOUR, token: 'a', jobId: null, attachedPid: 4242 },
+      { account: 'friday', atMs: NOW - 3 * HOUR, token: 'b', jobId: null },
+    ],
+    spent: {},
+    rate: {},
+  };
+  const kept = pace.pruneState(JSON.parse(JSON.stringify(st)), NOW, pace.DEFAULTS, (pid) => pid === 4242);
+  assert.deepStrictEqual(
+    kept.starts.map((x) => x.token),
+    ['a'],
+  );
+  assert.strictEqual(pace.loadOf([], kept.starts).friday, 1);
+  const gone = pace.pruneState(JSON.parse(JSON.stringify(st)), NOW, pace.DEFAULTS, () => false);
+  assert.strictEqual(gone.starts.length, 0);
+  st.starts[0].attachedPid = process.pid;
+  pace.writeState(ctx, st);
+  const iu = identity.inUseAccounts(ctx);
+  assert.strictEqual(iu.why.friday, 'a keyflip attached run is using it');
+});

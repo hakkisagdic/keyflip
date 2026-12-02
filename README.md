@@ -1657,6 +1657,7 @@ keyflip pace --watch         # a terminal view: quota bars and reset countdowns
 keyflip run --account auto -- claude -p "say ok"        # the pacing model picks the account
 keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p "…"  # soonest weekly reset first
 keyflip pace --cached --strategy use-it-or-lose-it --next 3   # which accounts the next 3 jobs would get
+keyflip run --account auto --attach -- claude …   # run HERE on the picked account (stdio kept; Agent SDK callers)
 keyflip pools history [--weeks 4]   # per account and week: the share burned unused at the weekly reset
 keyflip run --account work --model fable -- claude -p "…"  # a named account (refused while it rests)
 keyflip run --account auto --fallback keysmith-free -- claude -p "…"  # no account free: a provider profile

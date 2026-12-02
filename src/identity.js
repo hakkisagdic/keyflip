@@ -634,6 +634,16 @@ function inUseAccounts(ctx, opts) {
       /* unreadable record: skip */
     }
   });
+  // Attached runs (`keyflip run --account … --attach`): the reservation in pace-state.json holds the pid.
+  try {
+    const st = JSON.parse(fs.readFileSync(path.join(ctx.configDir, 'pace-state.json'), 'utf8'));
+    (Array.isArray(st.starts) ? st.starts : []).forEach(function (x) {
+      if (!x || !x.account || !x.attachedPid || why[x.account] || !profiles.exists(ctx.configDir, x.account)) return;
+      if (alive(x.attachedPid)) why[x.account] = 'a keyflip attached run is using it';
+    });
+  } catch (e) {
+    /* no state file: nothing attached */
+  }
   return { names: Object.keys(why), why: why };
 }
 
