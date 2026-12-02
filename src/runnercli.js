@@ -158,9 +158,13 @@ async function startOnAccount(ctx, f, cmd, deps) {
           '): a subscription login is not sent to a gateway; end the provider/failover mode first',
       );
     const home = await accountdir.homeFor(ctx, account, { inUseAccounts: deps.inUseAccounts });
-    if (home.mode === 'own') accountdir.prepare(ctx, account, { run: deps.run });
+    const prepared = home.mode === 'own' ? accountdir.prepare(ctx, account, { run: deps.run }) : null;
     const env = accountdir.envForHome(ctx, home, deps.env || process.env);
+    // A one-year-token account: the token goes into the child's environment only, after the step that
+    // strips auth overrides. It is in no log line, ledger entry, job record or argument.
+    if (prepared && prepared.env) Object.assign(env, prepared.env);
     env.KEYFLIP_ACCOUNT = account;
+    if (prepared && prepared.env && !/long-lived/.test(reason)) reason += '; login: long-lived token';
     if (home.mode !== 'own') reason += '; shares the login where it already lives (' + home.why + ')';
     if (f.attach)
       return await runAttached(ctx, f, cmd, { account: account, reason: reason, token: token, env: env }, deps);

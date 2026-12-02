@@ -692,3 +692,175 @@ test('review: an account without a known identity cannot run headless (its renew
   assert.strictEqual(accountdir.runnable(ctx, 'a'), true);
   assert.strictEqual(accountdir.runnable(ctx, 'anon'), false);
 });
+
+// ---- a long-lived (one-year) CLI token as the account's only login ---------------------------------------
+
+const LL_TOKEN = 'DUMMY-LONG-LIVED-TOKEN-not-a-real-secret';
+
+function llBlob(token, expiresAt) {
+  return JSON.stringify({
+    claudeAiOauth: {
+      accessToken: token || LL_TOKEN,
+      expiresAt: expiresAt || NOW + 300 * DAY,
+      scopes: ['user:inference'],
+    },
+  });
+}
+
+// Accounts with an identity and the given logins: oauth, long (one-year token only), both.
+function seedLogins(kinds) {
+  const ctx = makeCtx();
+  Object.keys(kinds).forEach(function (n) {
+    profiles.write(ctx.configDir, { name: n, oauthAccount: { emailAddress: n + '@example.test' } });
+    if (kinds[n].oauth) ctx.store.setProfile(n, blob(n));
+    if (kinds[n].long) ctx.store.setProfile('longlived__' + n, llBlob());
+  });
+  return ctx;
+}
+
+test('long-lived: an account with only a one-year token is runnable, and prepare() hands the token over as env only', function () {
+  const ctx = seedLogins({ yahoo: { long: true }, none: {} });
+  assert.strictEqual(accountdir.runnable(ctx, 'yahoo'), true);
+  assert.strictEqual(accountdir.loginKind(ctx, 'yahoo'), 'long-lived');
+  assert.strictEqual(accountdir.runnable(ctx, 'none'), false);
+  const r = accountdir.prepare(ctx, 'yahoo');
+  assert.strictEqual(r.dir, accountdir.dirOf(ctx, 'yahoo'));
+  assert.strictEqual(r.wrote, false);
+  assert.deepStrictEqual(r.env, { CLAUDE_CODE_OAUTH_TOKEN: LL_TOKEN });
+  assert.ok(!fs.existsSync(path.join(r.dir, '.credentials.json')), 'no credentials file is written');
+  const cfg = JSON.parse(fs.readFileSync(path.join(r.dir, '.claude.json'), 'utf8'));
+  assert.strictEqual(cfg.oauthAccount.emailAddress, 'yahoo@example.test');
+  // The directory-to-saved-login passes leave such an account alone and do not throw.
+  assert.strictEqual(accountdir.syncBack(ctx, 'yahoo').result, 'long-lived');
+  assert.strictEqual(ctx.store.getProfile('yahoo'), null, 'nothing is saved as an OAuth login');
+  assert.strictEqual(accountdir.prepare(ctx, 'yahoo').wrote, false);
+  // An expired token is no login.
+  ctx.store.setProfile('longlived__yahoo', llBlob(LL_TOKEN, Date.now() - 1000));
+  assert.strictEqual(accountdir.runnable(ctx, 'yahoo'), false);
+  assert.throws(() => accountdir.prepare(ctx, 'yahoo'), /no saved CLI login/);
+});
+
+test('long-lived: an account with both kinds of login uses the OAuth profile, as before', function () {
+  const ctx = seedLogins({ both: { oauth: true, long: true } });
+  assert.strictEqual(accountdir.loginKind(ctx, 'both'), 'oauth');
+  const r = accountdir.prepare(ctx, 'both');
+  assert.strictEqual(r.wrote, true);
+  assert.ok(!('env' in r), 'no token in the environment');
+  assert.strictEqual(fs.readFileSync(path.join(r.dir, '.credentials.json'), 'utf8'), blob('both'));
+});
+
+test('long-lived: pace picks the one-year-token account when the only OAuth account is full, and says why', async function () {
+  const ctx = seedLogins({ full: { oauth: true }, yahoo: { long: true } });
+  const deps = {
+    nowMs: NOW,
+    infos: { full: info(97, NOW + 2 * DAY), yahoo: { status: 'no-creds', usage: null } },
+    history: [],
+    jobs: [],
+    desktopAccount: null,
+  };
+  const p = await pace.pace(ctx, deps);
+  const y = p.accounts.filter((r) => r.account === 'yahoo')[0];
+  assert.strictEqual(y.runnable, true);
+  assert.strictEqual(y.login, 'long-lived');
+  assert.strictEqual(y.recommendation, 'unknown');
+  assert.strictEqual(y.reason, 'long-lived token, usage unreadable');
+  assert.strictEqual(p.next.account, 'yahoo');
+  assert.match(p.next.reason, /long-lived token, usage unreadable/);
+  assert.match(pace.renderText(p), /long-lived/);
+  // An account with a reading and room still goes first.
+  const p2 = await pace.pace(
+    ctx,
+    Object.assign({}, deps, { infos: { full: info(10, NOW + 2 * DAY), yahoo: deps.infos.yahoo } }),
+  );
+  assert.strictEqual(p2.next.account, 'full');
+  // Same under use-it-or-lose-it.
+  const p3 = await pace.pace(ctx, Object.assign({}, deps, { strategy: 'use-it-or-lose-it' }));
+  assert.strictEqual(p3.next.account, 'yahoo');
+  assert.match(p3.next.reason, /long-lived token, usage unreadable/);
+});
+
+test('long-lived: keyflip run --account starts the child with the token in its env only, and no log, ledger or job record holds it', async function () {
+  const runner = await import('../src/runner.js');
+  const { EventEmitter } = await import('events');
+  const ctx = seedLogins({ yahoo: { long: true } });
+  const spawned = [];
+  const ac = new AbortController();
+  const served = runner.serve(ctx, {
+    pollMs: 20,
+    signal: ac.signal,
+    spawn: function (cmd, args, o) {
+      const child = new EventEmitter();
+      child.pid = 4242424;
+      spawned.push({ cmd: cmd, args: args, env: o.env });
+      fs.writeSync(o.stdio[1], 'job output\n');
+      setTimeout(() => child.emit('exit', 0, null), 30);
+      return child;
+    },
+  });
+  try {
+    const r = await runnercli.startOnAccount(ctx, { account: 'yahoo', cwd: ctx.home }, ['claude', '-p', 'say ok'], {
+      pace: {
+        nowMs: NOW,
+        infos: { yahoo: { status: 'no-creds', usage: null } },
+        history: [],
+        jobs: [],
+        desktopAccount: null,
+      },
+      env: { PATH: '/usr/bin', CLAUDE_CODE_OAUTH_TOKEN: 'DUMMY-from-the-shell' },
+      inUseAccounts: () => ({ why: {} }),
+    });
+    assert.strictEqual(r.account, 'yahoo');
+    assert.match(r.reason, /long-lived/);
+    assert.strictEqual(spawned.length, 1);
+    assert.strictEqual(
+      spawned[0].env.CLAUDE_CODE_OAUTH_TOKEN,
+      LL_TOKEN,
+      'the saved token replaces whatever the shell had',
+    );
+    assert.strictEqual(spawned[0].env.CLAUDE_CONFIG_DIR, accountdir.dirOf(ctx, 'yahoo'));
+    assert.strictEqual(spawned[0].env.KEYFLIP_ACCOUNT, 'yahoo');
+    assert.ok(!spawned[0].args.join(' ').includes(LL_TOKEN), 'never in the arguments');
+    await new Promise((res) => setTimeout(res, 150));
+  } finally {
+    ac.abort();
+    await served;
+  }
+  // Nothing keyflip wrote under its config dir carries the token: job records, logs, queue, ledger, state.
+  const leaks = [];
+  (function walk(d) {
+    fs.readdirSync(d, { withFileTypes: true }).forEach(function (e) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) return walk(p);
+      if (/^(creds|keychain)/.test(path.relative(ctx.configDir, p))) return;
+      if (fs.readFileSync(p, 'utf8').includes(LL_TOKEN)) leaks.push(path.relative(ctx.configDir, p));
+    });
+  })(ctx.configDir);
+  assert.deepStrictEqual(leaks, []);
+  assert.ok(fs.readdirSync(path.join(runner.runnerDir(ctx), 'queue')).length === 0, 'the queued environment is gone');
+  assert.ok(ledger.query(ctx, { since: '1h' }).length > 0, 'the ledger was written (and scanned)');
+});
+
+test('long-lived: an attached run gets the token in the child env', async function () {
+  const { EventEmitter } = await import('events');
+  const ctx = seedLogins({ yahoo: { long: true } });
+  let seenEnv = null;
+  await runnercli.startOnAccount(ctx, { account: 'yahoo', attach: true, cwd: ctx.home }, ['claude', '-p', 'x'], {
+    pace: {
+      nowMs: NOW,
+      infos: { yahoo: { status: 'no-creds', usage: null } },
+      history: [],
+      jobs: [],
+      desktopAccount: null,
+    },
+    env: { PATH: '/usr/bin' },
+    inUseAccounts: () => ({ why: {} }),
+    spawn: function (cmd, args, o) {
+      seenEnv = o.env;
+      const c = new EventEmitter();
+      c.pid = 0;
+      setTimeout(() => c.emit('exit', 0, null), 5);
+      return c;
+    },
+  });
+  assert.strictEqual(seenEnv.CLAUDE_CODE_OAUTH_TOKEN, LL_TOKEN);
+});
