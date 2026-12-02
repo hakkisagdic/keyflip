@@ -1415,14 +1415,16 @@ test(
     assert.strictEqual(rel.failed[0].step, 'settings.json');
     assert.match(rel.failed[0].error, /EACCES|permission denied/i);
 
-    // Every other step still ran and cleaned its target!
+    // The other steps still ran; the txn and state files are kept for the retry (item 20261202-keyflip-failover-yarim-temizlik).
+    assert.strictEqual(rel.retryNeeded, true);
     assert.strictEqual(fs.existsSync(fosurface.envPath(ctx)), false, '.failover-env.json still cleaned');
-    assert.strictEqual(fs.existsSync(fosurface.txnPath(ctx)), false, '.failover-txn.json still cleaned');
+    assert.strictEqual(fs.existsSync(fosurface.txnPath(ctx)), true, '.failover-txn.json kept for the retry');
     assert.strictEqual(
       fs.existsSync(path.join(ctx.configDir, failover.STATE_FILE)),
-      false,
-      '.failover-state.json still cleaned',
+      true,
+      '.failover-state.json kept for the retry',
     );
+    assert.strictEqual(rel.cleaned.includes(failover.STATE_FILE), false, 'state file is not reported as cleaned');
     assert.strictEqual(
       fs.existsSync(path.join(ctx.configDir, '.keyflip-gateway.json')),
       false,
@@ -1433,7 +1435,7 @@ test(
       false,
       'Desktop 3p still cleaned',
     );
-    assert.ok(rel.cleaned.includes('.failover-state.json'));
+    assert.ok(rel.cleaned.includes('.failover-env.json'));
   },
 );
 

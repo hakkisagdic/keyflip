@@ -924,8 +924,10 @@ async function release(ctx, info, deps) {
     stateFiles.push(['providers/.active.json', _provider.activePath(ctx)]);
   }
   stateFiles.forEach(function (pair) {
-    if (retryNeeded) return; // kept for the retry
     const label = pair[0];
+    // Kept for the retry, except the launcher env file: step 1 never reads it, and keeping it would leave
+    // the launcher surface pointed at a gateway that is down.
+    if (retryNeeded && label !== '.failover-env.json') return;
     const fp = pair[1];
     try {
       if (fp && fs.existsSync(fp)) {

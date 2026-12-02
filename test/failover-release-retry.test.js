@@ -138,6 +138,7 @@ async function runCli(argv, ctx) {
 
 test('release: settings.json cannot be cleaned -> state and txn stay, retryNeeded is set, failed names settings.json', async function () {
   const { ctx } = await engagedOnSettings();
+  fs.writeFileSync(fosurface.envPath(ctx), JSON.stringify({ baseUrl: 'http://127.0.0.1:8787' }), { mode: 0o600 });
   lockSettings(ctx);
   try {
     const r = await failover.release(ctx, { by: 'cli', reason: 'turned off by hand' });
@@ -148,6 +149,8 @@ test('release: settings.json cannot be cleaned -> state and txn stay, retryNeede
       JSON.stringify(r.failed),
     );
     const files = stateFilesOf(ctx);
+    assert.strictEqual(files.env, false, '.failover-env.json removed: the launcher must stop using the gateway');
+    assert.ok(r.cleaned.indexOf('.failover-env.json') !== -1);
     assert.strictEqual(files.state, true, '.failover-state.json kept');
     assert.strictEqual(files.txn, true, '.failover-txn.json kept');
     assert.strictEqual(files.active, true, 'providers/.active.json kept (its envKeys name what to remove)');
