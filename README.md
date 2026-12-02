@@ -1655,6 +1655,10 @@ keyflip pace                 # per account: used, reset in, burn/h, safe rate/h,
 keyflip pace --json          # the same for scripts (also MCP keyflip_pace)
 keyflip pace --watch         # a terminal view: quota bars and reset countdowns
 keyflip run --account auto -- claude -p "say ok"        # the pacing model picks the account
+keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p "…"  # soonest weekly reset first
+keyflip pace --cached --strategy use-it-or-lose-it --next 3   # which accounts the next 3 jobs would get
+keyflip run --account auto --attach -- claude …   # run HERE on the picked account (stdio kept; Agent SDK callers)
+keyflip pools history [--weeks 4]   # per account and week: the share burned unused at the weekly reset
 keyflip run --account work --model fable -- claude -p "…"  # a named account (refused while it rests)
 keyflip run --account auto --fallback keysmith-free -- claude -p "…"  # no account free: a provider profile
 keyflip agent install        # once: keyflip's own supervision loop under launchd (dev.keyflip.agent)
@@ -1675,6 +1679,17 @@ keyflip quota --live         # every provider: a reading with source and age, or
   are spread through a lock and a short reservation. An account in **rest** is
   never picked; one without a reading is used only after every known account
   is at its rate, one job at a time.
+- **use-it-or-lose-it** (`--strategy use-it-or-lose-it`, or config
+  `pace.strategy`). Among the accounts with headroom (not resting, below their
+  safe-rate job cap) it picks the one whose weekly window resets soonest, so an
+  account that resets on Friday is spent before one that resets on Monday. The
+  5 h window and the job's model pool (Opus, Sonnet, Fable) still rest an
+  account at 98 %, and the desktop app's account is taken only when no other
+  fits. The pick and its reason are in the ledger (`pace.pick`).
+- **Burned unused.** `keyflip pools history` shows, per account and weekly
+  reset, the share that was still unused at the last reading before the reset
+  (from `usage-history.jsonl` and `pools-history.jsonl`; week boundaries from
+  the known reset time, else a fall in use). It measures only.
 - **Two kinds of 429.** A spent pool rests the account so the next job goes
   elsewhere; a per-minute limit only paces new starts on that account for two
   minutes. Both come from the logs of jobs that ended (read by the agent) or

@@ -36,6 +36,7 @@ const KINDS = [
   'autoswitch.tick',
   'agent.tick',
   'pace.limit',
+  'pace.pick',
   'needs-human',
   'daemon.start',
   'daemon.stop',

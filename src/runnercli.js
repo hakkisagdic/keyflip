@@ -2,6 +2,7 @@
 // orphans-at-risk|serve|install|uninstall|service`) and the ledger (`keyflip ledger query`).
 // `keyflip run <account>` (a parallel Claude session) stays in cli.js: isRunnerInvocation tells them apart.
 import os from 'os';
+import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import * as runner from './runner.js';
@@ -13,7 +14,11 @@ import * as profiles from './profiles.js';
 const RUN_USAGE = [
   'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical]',
   '                   [--cwd D] [--log F] [--label L] -- <cmd...>',
-  '       keyflip run --account auto|<name> [--model M] [--force] [--fallback <provider>] [--owner …] -- claude -p "…"',
+  '       keyflip run --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
+  '                   [--fallback <provider>] [--owner …] [--critical] [--attach] -- claude -p "…"',
+  "                   (--attach: run it here, on this terminal's stdio, not under the runner; it counts as",
+  "                    a running job on that account until it exits; the exit code is the command's,",
+  '                    or 75 when no account has room now)',
   '                   (a headless Claude Code job on that account, in its own config directory',
   '                    ~/.config/keyflip/accounts/<name>/claude; auto = the pacing model picks;',
   '                    --fallback: when every account rests, a job that needs no Claude runs on that',
@@ -107,14 +112,20 @@ function fmtJob(j) {
 async function startOnAccount(ctx, f, cmd, deps) {
   deps = deps || {};
   const submit = deps.submit || runner.submit;
-  const paceDeps = Object.assign({ model: f.model }, deps.pace || {});
+  const paceDeps = Object.assign({ model: f.model, strategy: f.strategy }, deps.pace || {});
   let account;
   let reason;
   let token = null;
   if (f.account === 'auto') {
+    pace.strategyOf(ctx, f.strategy); // an unknown --strategy fails before anything is reserved
     const r = await pace.reserve(ctx, paceDeps);
-    if (!r.account && f.fallback) return startOnFallback(ctx, f, cmd, deps, r.reason);
-    if (!r.account) throw new Error(r.reason);
+    if (!r.account && f.fallback && !f.attach) return startOnFallback(ctx, f, cmd, deps, r.reason);
+    if (!r.account) {
+      const e = new Error(r.reason);
+      // @ts-ignore
+      e.code = 'NO_ACCOUNT';
+      throw e;
+    }
     account = r.account;
     reason = r.reason;
     token = r.token;
@@ -151,6 +162,8 @@ async function startOnAccount(ctx, f, cmd, deps) {
     const env = accountdir.envForHome(ctx, home, deps.env || process.env);
     env.KEYFLIP_ACCOUNT = account;
     if (home.mode !== 'own') reason += '; shares the login where it already lives (' + home.why + ')';
+    if (f.attach)
+      return await runAttached(ctx, f, cmd, { account: account, reason: reason, token: token, env: env }, deps);
     rec = await submit(ctx, {
       owner: f.owner || 'claude:' + (f.label ? String(f.label).replace(/[\r\n\0]/g, ' ') : 'account-' + account),
       cmd: cmd,
@@ -168,7 +181,80 @@ async function startOnAccount(ctx, f, cmd, deps) {
     throw e;
   }
   await pace.release(ctx, token, rec && rec.id);
+  // Why this account: the pick (strategy and reason) next to the runner's job.start in the ledger.
+  ledger.append(ctx, {
+    kind: 'pace.pick',
+    tool: 'claude',
+    account: account,
+    owner: rec && rec.owner,
+    job_id: rec && rec.id,
+    result: f.account === 'auto' ? pace.strategyOf(ctx, f.strategy) : 'by-name',
+    reason: reason,
+  });
   return { job: rec, account: account, reason: reason };
+}
+
+// An attached run: the command runs HERE, with this process's stdin/stdout/stderr (a caller that talks to
+// Claude over stdio, such as the Agent SDK, needs that), on the picked account's environment. It is not a
+// runner job: the reservation holds its pid and counts as a running job on that account until it ends, and
+// keyflip leaves that account's saved login alone meanwhile (identity.inUseAccounts). Signals to this
+// process are passed on. -> { account, reason, pid, exitCode, signal }
+// deps.spawn (tests) replaces child_process.spawn.
+async function runAttached(ctx, f, cmd, pick, deps) {
+  const sp = deps.spawn || spawn;
+  const child = sp(cmd[0], cmd.slice(1), {
+    cwd: f.cwd ? path.resolve(f.cwd) : process.cwd(),
+    env: pick.env,
+    stdio: 'inherit',
+  });
+  const exited = new Promise(function (resolve) {
+    child.on('error', function (e) {
+      resolve({ code: 127, signal: null, error: e });
+    });
+    child.on('exit', function (code, signal) {
+      resolve({ code: code, signal: signal, error: null });
+    });
+  });
+  const pass = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+  const fwd = {};
+  pass.forEach(function (sig) {
+    fwd[sig] = function () {
+      try {
+        child.kill(sig);
+      } catch {
+        /* already gone */
+      }
+    };
+    if (!deps.spawn) process.on(sig, fwd[sig]);
+  });
+  const owner = f.owner || 'claude:attached-' + pick.account;
+  if (child.pid) await pace.attach(ctx, pick.token, child.pid);
+  ledger.append(ctx, {
+    kind: 'pace.pick',
+    tool: 'claude',
+    account: pick.account,
+    owner: owner,
+    pid: child.pid || undefined,
+    result: f.account === 'auto' ? pace.strategyOf(ctx, f.strategy) : 'by-name',
+    reason: 'attached run; ' + pick.reason,
+  });
+  const r = await exited;
+  if (!deps.spawn)
+    pass.forEach(function (sig) {
+      process.removeListener(sig, fwd[sig]);
+    });
+  await pace.release(ctx, pick.token, null);
+  ledger.append(ctx, {
+    kind: 'job.exit',
+    tool: 'claude',
+    account: pick.account,
+    owner: owner,
+    pid: child.pid || undefined,
+    result: r.error ? 'spawn failed' : r.signal ? 'signal ' + r.signal : 'exit ' + r.code,
+    reason: 'attached run',
+  });
+  if (r.error) throw new Error('could not start ' + cmd[0] + ': ' + r.error.message);
+  return { account: pick.account, reason: pick.reason, pid: child.pid, exitCode: r.code, signal: r.signal };
 }
 
 // Every Claude account rests or is at its safe rate: a job that does not need a Claude subscription
@@ -236,6 +322,7 @@ async function runCli(ctx, rest, io) {
       'account',
       'model',
       'fallback',
+      'strategy',
     ]);
   } catch (e) {
     return io.fail(e.message + '\n' + RUN_USAGE);
@@ -247,6 +334,22 @@ async function runCli(ctx, rest, io) {
     let rec;
     let picked = null;
     try {
+      if (f.account && f.attach) {
+        let r;
+        try {
+          r = await startOnAccount(ctx, f, cmd, {});
+        } catch (e) {
+          io.fail(e.message);
+          // 75 (EX_TEMPFAIL): no account has room now; a caller may ask again later
+          process.exitCode = e && e.code === 'NO_ACCOUNT' ? 75 : 1;
+          return;
+        }
+        process.exitCode = r.signal
+          ? 128 + ((os.constants.signals && os.constants.signals[r.signal]) || 0)
+          : r.exitCode;
+        return;
+      }
+      if (f.attach) throw new Error('--attach needs --account auto|<name>');
       if (f.account) {
         const r = await startOnAccount(ctx, f, cmd, {});
         rec = r.job;

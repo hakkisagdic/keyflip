@@ -19,6 +19,16 @@
 // with the urgency boost (remaining quota divided by time to reset: the account that resets soonest
 // with room comes first).
 //
+// Two pick strategies (config pace.strategy, or --strategy):
+//   pace                the ranking above (the default)
+//   use-it-or-lose-it   among accounts with headroom (not resting: weekly, 5 h and the job's model pool
+//                       below the stop line, no spent-quota 429, not paced for a per-minute limit, below
+//                       its safe-rate job cap), the one whose WEEKLY window resets soonest; ties go to
+//                       more left, then fewer running jobs. The desktop app's account is taken only when
+//                       no other account fits (the desktop stays for the owner's chat). The owner's case
+//                       (2 Dec 2026): an account that resets on Friday is spent before one that resets
+//                       on Monday, so quota that would expire unused is used first, in a cycle.
+//
 // Two kinds of 429 (from a job's log, or the plugin's StopFailure hook):
 //   quota  a spent pool: the NEXT job goes to another account (the account rests until its reset)
 //   rate   a per-minute rate limit: pace on the same account (no new start on it for a short backoff)
@@ -37,6 +47,7 @@ import * as _accountdir from './accountdir.js';
 import { atomicWrite } from './fsutil.js';
 
 const RECS = ['take more', 'normal', 'slow down', 'rest', 'unknown'];
+const STRATEGIES = ['pace', 'use-it-or-lose-it'];
 const STATE_FILE = 'pace-state.json';
 const HOUR_MS = 3600 * 1000;
 const DEFAULTS = {
@@ -71,6 +82,36 @@ function settings(ctx, opts) {
           : DEFAULTS[k];
   });
   return s;
+}
+
+// The pick strategy: an explicit one (flag / deps) when valid, else config pace.strategy, else 'pace'.
+function strategyOf(ctx, explicit) {
+  if (explicit !== undefined && explicit !== null && explicit !== '') {
+    if (STRATEGIES.indexOf(String(explicit)) === -1)
+      throw new Error("unknown strategy '" + explicit + "' — use: " + STRATEGIES.join(' | '));
+    return String(explicit);
+  }
+  try {
+    const v = ctx && ctx.configDir ? _config.get(ctx, 'pace.strategy') : null;
+    return STRATEGIES.indexOf(v) !== -1 ? v : 'pace';
+  } catch {
+    return 'pace';
+  }
+}
+
+// Does a model-scoped pool (weekly:opus, weekly:sonnet, weekly:fable, ...) gate this model?
+function poolGatesModel(pool, model) {
+  if (!model || String(pool).indexOf('weekly:') !== 0) return false;
+  const scope = String(pool).slice(7).toLowerCase();
+  const m = String(model).toLowerCase();
+  return (
+    !!scope &&
+    (m === scope ||
+      m
+        .replace(/[^a-z0-9]+/g, '-')
+        .split('-')
+        .indexOf(scope) !== -1)
+  );
 }
 
 function round(v, d) {
@@ -111,9 +152,23 @@ function writeState(ctx, st) {
   atomicWrite(statePath(ctx), JSON.stringify(st, null, 2) + '\n', 0o600);
 }
 
-function pruneState(st, nowMs, s) {
+// An attached run (`keyflip run --account … --attach`) is not a runner job: its reservation carries the
+// process id and counts as a running job for as long as that process lives.
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === 'EPERM');
+  }
+}
+
+function pruneState(st, nowMs, s, alive) {
+  const isAlive = alive || pidAlive;
   st.starts = st.starts.filter(function (x) {
-    return x && typeof x.atMs === 'number' && nowMs - x.atMs < s.startHoldSeconds * 1000;
+    if (!x || typeof x.atMs !== 'number') return false;
+    if (x.attachedPid) return isAlive(x.attachedPid);
+    return nowMs - x.atMs < s.startHoldSeconds * 1000;
   });
   Object.keys(st.spent).forEach(function (a) {
     if (!(st.spent[a] && st.spent[a].untilMs > nowMs)) delete st.spent[a];
@@ -364,9 +419,8 @@ function paceOne(r, o, s) {
   if (typeof r.fiveHour === 'number' && r.fiveHour >= s.hardStopPct)
     rests.push('5 h pool at ' + r.fiveHour + '% (stop at ' + s.hardStopPct + '%)');
   if (o.model) {
-    const want = 'weekly:' + String(o.model).toLowerCase();
     (r.pools || []).forEach(function (p) {
-      if (p.pool === want && typeof p.used === 'number' && p.used >= s.hardStopPct)
+      if (poolGatesModel(p.pool, o.model) && typeof p.used === 'number' && p.used >= s.hardStopPct)
         rests.push(p.pool + ' pool at ' + p.used + '%');
     });
   }
@@ -457,8 +511,11 @@ function loadOf(jobs, starts) {
 }
 
 // Which account takes the next job. -> { account, reason, row } | { account:null, reason, rows }.
+// opts.strategy 'use-it-or-lose-it' picks by the soonest weekly reset (pickUseItOrLoseIt); opts.avoid
+// names the desktop app's account (that strategy takes it only when nothing else fits).
 function pick(rows, load, opts) {
   opts = opts || {};
+  if (opts.strategy === 'use-it-or-lose-it') return pickUseItOrLoseIt(rows, load, opts);
   const s = opts.settings || DEFAULTS;
   const st = opts.state || { rate: {} };
   const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
@@ -504,6 +561,100 @@ function pick(rows, load, opts) {
     account: null,
     reason: rows.length ? 'no account can take a job now: ' + skipped.join('; ') : 'no saved Claude account',
   };
+}
+
+// The rows that can take one more job now, and why the others cannot.
+function eligible(rows, load, opts) {
+  const s = opts.settings || DEFAULTS;
+  const st = opts.state || { rate: {} };
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const ok = [];
+  const skipped = [];
+  rows.forEach(function (r) {
+    if (!r.runnable) return skipped.push(r.account + ': no saved CLI login');
+    if (r.recommendation === 'rest') return skipped.push(r.account + ': rest (' + r.reason + ')');
+    if (r.recommendation === 'unknown') return;
+    const rate = st.rate && st.rate[r.account];
+    if (rate && rate.untilMs > nowMs) return skipped.push(r.account + ': per-minute rate limit, pacing');
+    const running = load[r.account] || 0;
+    const cap =
+      r.recommendation === 'slow down' ? 1 : Math.max(1, Math.floor((r.safeRatePerHour || 0) / s.jobBurnPctPerHour));
+    if (running >= cap)
+      return skipped.push(r.account + ': ' + running + ' job(s) already at its safe rate (cap ' + cap + ')');
+    ok.push({ row: r, running: running });
+  });
+  return { ok: ok, skipped: skipped };
+}
+
+// use-it-or-lose-it: the soonest weekly reset among the accounts with headroom; the desktop app's
+// account only when no other fits; an account without a reading only after every known one, one job
+// at a time (as pace does).
+function pickUseItOrLoseIt(rows, load, opts) {
+  load = load || {};
+  const st = opts.state || { rate: {} };
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const e = eligible(rows, load, opts);
+  const avoid = opts.avoid || null;
+  const others = e.ok.filter(function (x) {
+    return x.row.account !== avoid;
+  });
+  const pool = others.length ? others : e.ok;
+  pool.sort(function (a, b) {
+    const ha = a.row.hoursToReset === null || a.row.hoursToReset === undefined ? Infinity : a.row.hoursToReset;
+    const hb = b.row.hoursToReset === null || b.row.hoursToReset === undefined ? Infinity : b.row.hoursToReset;
+    // the same reset hour is a tie (two readings of one reset differ by seconds)
+    if (Math.abs(ha - hb) >= 1 / 60 && ha !== hb) return ha - hb;
+    const la = a.row.left === null ? -1 : a.row.left;
+    const lb = b.row.left === null ? -1 : b.row.left;
+    if (la !== lb) return lb - la;
+    if (a.running !== b.running) return a.running - b.running;
+    return a.row.account < b.row.account ? -1 : a.row.account > b.row.account ? 1 : 0;
+  });
+  if (pool.length) {
+    const r = pool[0].row;
+    const why =
+      'use-it-or-lose-it: weekly resets ' +
+      (r.hoursToReset === null ? 'at an unknown time' : 'in ' + r.hoursToReset + ' h') +
+      ', ' +
+      r.left +
+      '% left' +
+      (r.account === avoid ? ' (the desktop app account: no other account fits)' : '');
+    return { account: r.account, reason: why, row: r, strategy: 'use-it-or-lose-it' };
+  }
+  const unknown = rows.filter(function (r) {
+    if (!r.runnable || r.recommendation !== 'unknown') return false;
+    const rate = st.rate && st.rate[r.account];
+    return !(rate && rate.untilMs > nowMs) && !(load[r.account] || 0);
+  });
+  unknown.sort(function (a, b) {
+    return (a.account === avoid ? 1 : 0) - (b.account === avoid ? 1 : 0);
+  });
+  if (unknown.length)
+    return {
+      account: unknown[0].account,
+      reason: 'no reading (' + unknown[0].reason + '); every known account is resting or at its safe rate',
+      row: unknown[0],
+      strategy: 'use-it-or-lose-it',
+    };
+  return {
+    account: null,
+    reason: rows.length ? 'no account can take a job now: ' + e.skipped.join('; ') : 'no saved Claude account',
+    strategy: 'use-it-or-lose-it',
+  };
+}
+
+// The next n picks, each counted as one more running job before the next (what n jobs started now
+// would get). Pure.
+function upcoming(rows, load, opts, n) {
+  const l = Object.assign({}, load || {});
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const p = pick(rows, l, opts);
+    out.push({ account: p.account, reason: p.reason });
+    if (!p.account) break;
+    l[p.account] = (l[p.account] || 0) + 1;
+  }
+  return out;
 }
 
 // Where the desktop app should be. It stays on one account; this only recommends.
@@ -574,15 +725,27 @@ async function decide(ctx, g, deps) {
   });
   const jobs = deps.jobs || (await defaultJobs(ctx));
   const load = loadOf(jobs, st.starts);
-  return {
+  const strategy = strategyOf(ctx, deps.strategy);
+  const pickOpts = {
+    settings: g.settings,
+    state: st,
+    nowMs: g.nowMs,
+    strategy: strategy,
+    avoid: g.desktopAccount || null,
+  };
+  const out = {
     schemaVersion: 1,
     at: new Date(g.nowMs).toISOString(),
     settings: g.settings,
+    strategy: strategy,
     accounts: rows,
     running: load,
-    next: pick(rows, load, { settings: g.settings, state: st, nowMs: g.nowMs }),
+    next: pick(rows, load, pickOpts),
     desktop: desktopAdvice(rows, g.desktopAccount),
   };
+  if (typeof deps.upcoming === 'number' && deps.upcoming > 0)
+    out.upcoming = upcoming(rows, load, pickOpts, deps.upcoming);
+  return out;
 }
 
 // { at, settings, accounts:[rows], next, desktop, running }. deps: infos, jobs, desktopAccount,
@@ -632,6 +795,23 @@ async function reserve(ctx, deps) {
     },
     deps,
   );
+}
+
+// An attached run started: its reservation now holds the process id and counts until that process ends
+// (pruneState), or until release(token) when it exits.
+async function attach(ctx, token, pid) {
+  if (!token || !pid) return;
+  try {
+    await withStateLock(ctx, async function () {
+      const st = readState(ctx);
+      st.starts.forEach(function (x) {
+        if (x.token === token) x.attachedPid = pid;
+      });
+      writeState(ctx, st);
+    });
+  } catch {
+    /* best effort: the reservation then expires after startHoldSeconds */
+  }
 }
 
 // The job is on record now (the runner counts it): the reservation stops counting. A failed start
@@ -697,7 +877,16 @@ function renderText(p, opts) {
       });
   });
   lines.push('');
-  lines.push('next job: ' + (p.next.account ? p.next.account + ' — ' + p.next.reason : 'none — ' + p.next.reason));
+  if (p.upcoming && p.upcoming.length > 1)
+    p.upcoming.forEach(function (u, i) {
+      lines.push('job ' + (i + 1) + ': ' + (u.account ? u.account + ' — ' + u.reason : 'none — ' + u.reason));
+    });
+  lines.push(
+    'next job' +
+      (p.strategy && p.strategy !== 'pace' ? ' (' + p.strategy + ')' : '') +
+      ': ' +
+      (p.next.account ? p.next.account + ' — ' + p.next.reason : 'none — ' + p.next.reason),
+  );
   const d = p.desktop;
   lines.push(
     'desktop app: ' +
@@ -708,6 +897,11 @@ function renderText(p, opts) {
 
 export {
   RECS,
+  STRATEGIES,
+  strategyOf,
+  poolGatesModel,
+  pickUseItOrLoseIt,
+  upcoming,
   DEFAULTS,
   STATE_FILE,
   settings,
@@ -727,7 +921,9 @@ export {
   desktopAdvice,
   pace,
   reserve,
+  attach,
   release,
+  pruneState,
   renderText,
   bar,
   countdown,
