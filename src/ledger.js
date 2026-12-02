@@ -36,6 +36,11 @@ const KINDS = [
   'autoswitch.tick',
   'agent.tick',
   'pace.limit',
+  'needs-human',
+  'daemon.start',
+  'daemon.stop',
+  'daemon.part',
+  'agent.summary',
 ];
 const FIELDS = ['ts', 'kind', 'tool', 'account', 'surface', 'owner', 'job_id', 'pid', 'result', 'reason'];
 const KEEP_MONTHS = 12;

@@ -27,6 +27,7 @@ import { atomicWrite } from './fsutil.js';
 import { redact } from './redact.js';
 import * as ledger from './ledger.js';
 import * as selfbin from './selfbin.js';
+import * as _keyflipd from './keyflipd.js';
 
 const TOOLS = ['claude', 'claude-desktop', 'kiro', 'agy', 'qoder', 'cursor', 'codex', 'chatgpt', 'script', 'other'];
 const LABEL = 'dev.keyflip.runner';
@@ -1099,6 +1100,8 @@ function buildPlist(c, opts) {
 
 function install(ctx, opts) {
   opts = opts || {};
+  const folded = _keyflipd.foldedReason(ctx, LABEL);
+  if (folded) return { ok: false, reason: 'keyflipd', detail: folded };
   if ((opts.platform || ctx.platform || process.platform) !== 'darwin') {
     return {
       ok: false,

@@ -439,6 +439,64 @@ SCHEMA['agent.useModel'] = {
   default: true,
   help: 'Ask the model for a one-line advice each tick. Off: the agent runs only its deterministic parts.',
 };
+SCHEMA['agent.models'] = {
+  type: 'string',
+  default: 'keysmith,ollama,claude-api',
+  help: 'The order the agent tries its model sources: keysmith (agent.provider + agent.model), ollama (agent.ollamaModel), claude-api (agent.apiProvider + agent.apiModel). Never a subscription login.',
+};
+SCHEMA['agent.ollamaUrl'] = {
+  type: 'string',
+  default: 'http://127.0.0.1:11434/v1',
+  help: 'The local Ollama (or any local OpenAI-compatible server) the agent falls back to.',
+};
+SCHEMA['agent.ollamaModel'] = {
+  type: 'string',
+  default: '',
+  help: 'The local model the agent falls back to (e.g. qwen3:8b). Empty: the Ollama fallback is off.',
+};
+SCHEMA['agent.apiProvider'] = {
+  type: 'string',
+  default: 'claude-api',
+  help: 'The keyflip provider profile holding a Claude API key (or a keysmith key for its claude-api sources): the last fallback.',
+};
+SCHEMA['agent.apiModel'] = {
+  type: 'string',
+  default: 'claude-haiku-5-5',
+  help: 'The model asked through agent.apiProvider.',
+};
+SCHEMA['agent.summaryHour'] = {
+  type: 'int',
+  default: 21,
+  min: 0,
+  max: 23,
+  help: 'Local hour after which the agent writes the daily summary (once a day; the model wording waits for a reachable model).',
+};
+SCHEMA['daemon.parts'] = {
+  type: 'string',
+  default: 'refresh,refresh-due,runner,agent,usage',
+  help: 'The parts keyflipd (dev.keyflip.daemon) runs: refresh, refresh-due, runner, agent, usage, conv-index. conv-index is added at `keyflip daemon start` when its own job was installed.',
+};
+SCHEMA['daemon.usageMinutes'] = {
+  type: 'int',
+  default: 30,
+  min: 5,
+  max: 1440,
+  help: 'How often keyflipd reads every provider usage (keyflip quota --live).',
+};
+SCHEMA['daemon.convMinutes'] = {
+  type: 'int',
+  default: 30,
+  min: 5,
+  max: 1440,
+  help: 'How often keyflipd refreshes the conversation index (part conv-index).',
+};
+SCHEMA['daemon.port'] = {
+  type: 'int',
+  default: 47821,
+  min: 0,
+  max: 65535,
+  help: 'The loopback port of the keyflipd data endpoint and page (keyflip daemon ui). 0: no UI server.',
+};
 // Where the BACKGROUND chores (dream / distill / recall --answer) compute their summaries. The
 // default keeps `claude -p`, i.e. the subscription; the point of these keys is that a chore does NOT
 // have to be paid for with plan quota. llm.key_env is the NAME of an env var, never a secret value.

@@ -19,6 +19,7 @@ import * as _config from './config.js';
 import * as _usage from './usage.js';
 import * as _chat from './chat.js';
 import * as _chatsession from './chatsession.js';
+import * as _needshuman from './needshuman.js';
 
 const CACHE_FILE = 'reset-cache.json';
 // When a web read last failed per account, so an unattended tick does not retry it every few minutes.
@@ -193,11 +194,48 @@ async function webUsage(ctx, name, opts) {
     s = null;
   }
   if (!s || !s.cookie) return { usage: null, reason: 'the saved claude.ai browser session could not be read' };
+  // A page that wants a person (sign-in, CAPTCHA, consent) stops the step with a "needs human"
+  // notice: the saved session is only ever read, nothing is typed, solved or approved.
+  const humanStop = async function (res, url) {
+    let text = '';
+    try {
+      text = res && typeof res.text === 'function' ? String(await res.text()).slice(0, 20000) : '';
+    } catch {
+      text = '';
+    }
+    const ct = res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-type') : '';
+    const hit = _needshuman.guardPage(
+      ctx,
+      { url: (res && res.url) || url, text: text, status: res && res.status, contentType: ct || '' },
+      {
+        source: 'browser:claude.ai',
+        account: name,
+        what: 'Reading the claude.ai usage page with the saved browser session',
+        fix: 'sign in to claude.ai as this account in the browser, then `keyflip browser sync` (or capture again)',
+      },
+      { nowMs: opts.nowMs },
+    );
+    if (!hit) return null;
+    const e = new Error('needs human: claude.ai showed ' + hit.kind);
+    // @ts-ignore
+    e.needsHuman = hit.kind;
+    return e;
+  };
   const get = async function (p) {
-    const res = await doFetch('https://claude.ai' + p, { headers: _chat.headers(s.cookie) });
+    const url = 'https://claude.ai' + p;
+    const res = await doFetch(url, { headers: _chat.headers(s.cookie) });
     if (!res || !res.ok) {
+      const human = res ? await humanStop(res, url) : null;
+      if (human) throw human;
       const e = new Error('claude.ai answered ' + ((res && res.status) || 'nothing'));
       throw e;
+    }
+    const ct =
+      res.headers && typeof res.headers.get === 'function' ? String(res.headers.get('content-type') || '') : '';
+    if (ct && ct.indexOf('json') === -1) {
+      const human = await humanStop(res, url);
+      if (human) throw human;
+      throw new Error('claude.ai answered a page, not data');
     }
     return res.json();
   };
@@ -210,8 +248,19 @@ async function webUsage(ctx, name, opts) {
     if (!org || !/^[A-Za-z0-9-]+$/.test(org)) return { usage: null, reason: 'no organization in the saved session' };
     const body = await get('/api/organizations/' + org + '/usage');
     const u = _usage.parseUsage(body);
+    if (u)
+      // the session reads again: a person-only page met earlier is no longer in the way
+      ['captcha', 'password', 'oauth-consent', 'two-factor'].forEach(function (k) {
+        try {
+          _needshuman.clear(ctx, 'browser:claude.ai/' + name + '/' + k);
+        } catch {
+          /* best effort */
+        }
+      });
     return u ? { usage: u } : { usage: null, reason: 'claude.ai returned no usage windows' };
   } catch (e) {
+    if (e && e.needsHuman)
+      return { usage: null, needsHuman: e.needsHuman, reason: 'needs human: claude.ai showed ' + e.needsHuman };
     return { usage: null, reason: 'the saved browser session could not read usage: ' + ((e && e.message) || e) };
   }
 }

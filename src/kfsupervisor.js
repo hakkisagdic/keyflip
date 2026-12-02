@@ -23,6 +23,7 @@ import * as ledger from './ledger.js';
 import * as pace from './pace.js';
 import * as accountdir from './accountdir.js';
 import * as selfbin from './selfbin.js';
+import * as _keyflipd from './keyflipd.js';
 import { atomicWrite } from './fsutil.js';
 import { run as execRun } from './exec.js';
 
@@ -102,24 +103,25 @@ async function modelEndpoint(ctx, deps) {
   return { ok: true, baseUrl: base, key: key, model: String(cfg(ctx, 'agent.model', 'cheap')), provider: name };
 }
 
-// One line of advice from the model, or { ok:false, reason }. Never throws.
+// One line of advice from the model, or { ok:false, reason }. Never throws. The model comes from the
+// agent's own chain (agentmodel.js: keysmith, then a local Ollama, then a Claude API key), never from
+// a subscription login.
 async function askModel(ctx, text, deps) {
   deps = deps || {};
   try {
-    const ep = await modelEndpoint(ctx, deps);
-    if (!ep.ok) return { ok: false, reason: ep.reason };
-    const llm = deps.llm || (await import('./llm.js'));
-    const r = await llm.complete(ctx, ADVICE_INSTRUCTION, text, {
-      provider: 'openai',
-      base_url: ep.baseUrl,
-      model: ep.model,
-      key_env: 'KEYFLIP_AGENT_KEY',
-      env: { KEYFLIP_AGENT_KEY: ep.key },
-      timeoutMs: deps.timeoutMs || 60000,
+    const am = deps.agentmodel || (await import('./agentmodel.js'));
+    const r = await am.complete(ctx, ADVICE_INSTRUCTION, text, {
       post: deps.post,
+      provider: deps.provider,
+      timeoutMs: deps.timeoutMs,
     });
-    if (!r || !r.ok) return { ok: false, reason: (r && (r.detail || r.reason)) || 'no answer', model: ep.model };
-    return { ok: true, text: ledger.scrub(String(r.text).split('\n')[0], null, 300), model: ep.model };
+    if (!r || !r.ok) return { ok: false, reason: (r && r.reason) || 'no answer' };
+    return {
+      ok: true,
+      text: ledger.scrub(String(r.text).split('\n')[0], null, 300),
+      model: r.model,
+      via: r.via || null,
+    };
   } catch (e) {
     return { ok: false, reason: errText(e) };
   }
@@ -319,10 +321,25 @@ async function tick(ctx, deps) {
     const a = deps.ask ? await deps.ask(ctx, summaryText(p)) : await askModel(ctx, summaryText(p), deps);
     out.advice =
       a && a.ok
-        ? { ok: true, text: a.text, model: a.model || null }
+        ? { ok: true, text: a.text, model: a.model || null, via: a.via || null }
         : { ok: false, reason: (a && a.reason) || 'no answer' };
     out.steps.model = a && a.ok ? 'ok' : 'unreachable: ' + ((a && a.reason) || 'no answer');
   } else out.steps.model = useModel ? 'skipped: no pace' : 'off';
+
+  // 6. the daily summary, once a day after agent.summaryHour: the facts are written at once; the
+  // model's wording (the daily-summary skill, through the tool loop) waits for a reachable model and
+  // is retried on the next ticks of the same day.
+  out.summary = prev.summary || null;
+  const today = localDay(nowMs);
+  const hour = new Date(nowMs).getHours();
+  const due = hour >= Number(cfg(ctx, 'agent.summaryHour', 21));
+  const sumPrev = prev.summary && prev.summary.day === today ? prev.summary : null;
+  if (p && due && (!sumPrev || (!sumPrev.model && useModel))) {
+    const s = await step('summary', async function () {
+      return writeSummary(ctx, p, out, { day: today, useModel: useModel, deps: deps });
+    });
+    if (s) out.summary = s;
+  }
 
   out.seenJobs = scanned ? scanned.seen : prev.seenJobs || {};
   try {
@@ -344,6 +361,79 @@ async function tick(ctx, deps) {
       (failed.length ? '; ' + failed.map((k) => k + ' ' + out.steps[k]).join('; ') : ''),
   });
   return out;
+}
+
+// ---- the daily summary -----------------------------------------------------------------------------
+
+function localDay(ms) {
+  const d = new Date(ms);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+function summaryDir(ctx) {
+  return path.join(ctx.configDir, 'agent-summaries');
+}
+
+// The facts, with no model: what a person needs even when every model is down.
+function factsText(p, out, notices) {
+  const lines = ['# keyflip daily summary', ''];
+  p.accounts.forEach(function (r) {
+    lines.push(
+      '- ' +
+        r.account +
+        ': used ' +
+        (r.used === null ? '?' : r.used + '%') +
+        ', reset in ' +
+        (r.hoursToReset === null ? '?' : r.hoursToReset + ' h') +
+        ', ' +
+        r.recommendation,
+    );
+  });
+  lines.push('- renewals this tick: ' + (out.renewals === null ? '?' : out.renewals));
+  lines.push('- limits noted this tick: ' + (out.limits || []).length);
+  if (notices.length) {
+    lines.push('', '## Needs a person');
+    notices.forEach(function (n) {
+      lines.push('- ' + n.text + (n.fix ? ' — ' + n.fix : ''));
+    });
+  }
+  lines.push('', 'Next work: ' + (p.next && p.next.account ? p.next.account : 'no account free'));
+  return lines.join('\n') + '\n';
+}
+
+async function writeSummary(ctx, p, out, o) {
+  const nh = await import('./needshuman.js');
+  const notices = nh.list(ctx);
+  let text = factsText(p, out, notices);
+  let model = null;
+  let wait = null;
+  if (o.useModel) {
+    let r;
+    if (o.deps && o.deps.summarize) r = await o.deps.summarize(ctx, text);
+    else {
+      const tl = await import('./kfagent/toolloop.js');
+      r = await tl.runSkill(ctx, {
+        skill: 'daily-summary',
+        input: "Write today's summary. The facts keyflip already collected:\n\n" + text,
+        post: o.deps && o.deps.post,
+      });
+    }
+    if (r && r.ok) {
+      text = ledger.scrub(String(r.text), null, 6000) + '\n\n---\n' + text;
+      model = r.model || null;
+    } else wait = (r && r.reason) || 'no answer';
+  }
+  fs.mkdirSync(summaryDir(ctx), { recursive: true, mode: 0o700 });
+  const file = path.join(summaryDir(ctx), o.day + '.md');
+  atomicWrite(file, text, 0o600);
+  ledger.append(ctx, {
+    kind: 'agent.summary',
+    tool: 'keyflip',
+    surface: 'agent',
+    result: model ? 'ok' : 'facts-only',
+    reason: model ? 'summary by ' + model : 'model unreachable, the wording waits: ' + (wait || 'model off'),
+  });
+  return { day: o.day, file: file, model: model, waiting: model ? null : wait || 'model off' };
 }
 
 // ---- the loop ---------------------------------------------------------------------------------------
@@ -486,6 +576,8 @@ function buildPlist(c, opts) {
 
 function install(ctx, opts) {
   opts = opts || {};
+  const folded = _keyflipd.foldedReason(ctx, LABEL);
+  if (folded) return { ok: false, reason: 'keyflipd', detail: folded };
   if ((opts.platform || ctx.platform || process.platform) !== 'darwin')
     return {
       ok: false,
