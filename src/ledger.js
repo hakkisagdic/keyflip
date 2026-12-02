@@ -34,6 +34,8 @@ const KINDS = [
   'account.capture',
   'account.refresh',
   'autoswitch.tick',
+  'agent.tick',
+  'pace.limit',
 ];
 const FIELDS = ['ts', 'kind', 'tool', 'account', 'surface', 'owner', 'job_id', 'pid', 'result', 'reason'];
 const KEEP_MONTHS = 12;

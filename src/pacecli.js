@@ -1,0 +1,252 @@
+// CLI for the pacing model (`keyflip pace …`) and keyflip's own supervision agent (`keyflip agent run |
+// install | uninstall | supervisor`). The desktop-flow agent commands (status, rehearse, abort, ab) stay
+// in cli.js.
+import path from 'path';
+import * as pace from './pace.js';
+import * as sup from './kfsupervisor.js';
+import * as ledger from './ledger.js';
+import * as profiles from './profiles.js';
+import * as accountdir from './accountdir.js';
+
+const PACE_USAGE = [
+  'usage: keyflip pace [--json] [--cached] [--model M] [--pools]',
+  '       keyflip pace --watch [--interval S]          (a terminal view: quota bars and reset countdowns)',
+  '       keyflip pace note <account> quota|rate        (record a 429: quota = spent, rate = per-minute)',
+  '       keyflip pace hook session-start|stop-failure  (Claude Code plugin hooks; read the hook JSON on stdin)',
+  '  Per account: used, left, hours to reset, burn per hour, the safe rate per hour and the',
+  '  recommendation (take more, normal, slow down, rest). Also which account takes the next',
+  '  `keyflip run --account auto` job, and where the desktop app should be (it is only recommended).',
+].join('\n');
+
+const AGENT_USAGE = [
+  'usage: keyflip agent run [--once] [--json]   the supervision loop (every agent.intervalMinutes)',
+  '       keyflip agent install | uninstall      the launchd agent ' + sup.LABEL,
+  '       keyflip agent supervisor [--json]      is the loop running, and its last tick',
+].join('\n');
+
+function flag(rest, name) {
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '--' + name) return rest[i + 1];
+    if (rest[i].indexOf('--' + name + '=') === 0) return rest[i].slice(name.length + 3);
+  }
+  return undefined;
+}
+
+async function readStdin(deps) {
+  if (deps && typeof deps.stdin === 'string') return deps.stdin;
+  if (process.stdin.isTTY) return '';
+  return new Promise(function (resolve) {
+    let buf = '';
+    const t = setTimeout(function () {
+      resolve(buf);
+    }, 2000);
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', function (d) {
+      buf += d;
+      if (buf.length > 1024 * 1024) buf = buf.slice(-1024 * 1024);
+    });
+    process.stdin.on('end', function () {
+      clearTimeout(t);
+      resolve(buf);
+    });
+  });
+}
+
+// Which saved account a Claude Code session runs on: its CLAUDE_CONFIG_DIR is an account directory
+// (keyflip run --account), else the live login's account.
+async function sessionAccount(ctx, env) {
+  const dir = env.CLAUDE_CONFIG_DIR ? path.resolve(env.CLAUDE_CONFIG_DIR) : null;
+  if (dir) {
+    const root = path.resolve(accountdir.accountsRoot(ctx));
+    const rel = path.relative(root, dir).split(path.sep);
+    if (rel.length === 2 && rel[1] === 'claude' && profiles.isValidName(rel[0])) return rel[0];
+  }
+  if (env.KEYFLIP_ACCOUNT && profiles.isValidName(env.KEYFLIP_ACCOUNT)) return env.KEYFLIP_ACCOUNT;
+  try {
+    const identity = await import('./identity.js');
+    const id = await identity.resolveLive(ctx, { network: false });
+    return (id && id.name) || null;
+  } catch {
+    return null;
+  }
+}
+
+// Claude Code hooks. They never block a session: any failure prints nothing and exits 0.
+//  session-start  adds one line of context: the session's account and its pace (cached readings only)
+//  stop-failure   a turn ended on an API error: a 429 is recorded against the session's account (quota:
+//                 the next job goes elsewhere; rate: pace on it). The credential is never swapped: other
+//                 sessions and the headless jobs keep their accounts.
+async function hook(ctx, event, io, deps) {
+  deps = deps || {};
+  const env = deps.env || process.env;
+  const input = await readStdin(deps);
+  let data = null;
+  try {
+    data = input ? JSON.parse(input) : null;
+  } catch {
+    data = null;
+  }
+  const account = await sessionAccount(ctx, env);
+  if (event === 'session-start') {
+    if (!account) return;
+    const p = await pace.pace(ctx, Object.assign({ cached: true }, deps.pace || {}));
+    const row = p.accounts.filter(function (r) {
+      return r.account === account;
+    })[0];
+    if (!row) return;
+    let text =
+      'keyflip: this session runs on account ' + account + ' — ' + row.recommendation + ' (' + row.reason + ').';
+    if (row.recommendation === 'rest' && p.next.account)
+      text += ' Start long or new work on ' + p.next.account + ': keyflip run --account auto -- claude -p "…"';
+    process.stdout.write(
+      JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } }) + '\n',
+    );
+    return;
+  }
+  if (event === 'stop-failure') {
+    const text = data ? JSON.stringify(data) : input;
+    const kind = pace.classify429(text);
+    if (!kind || !account) return;
+    pace.noteLimit(ctx, account, kind, { source: 'hook' });
+    ledger.append(ctx, {
+      kind: 'pace.limit',
+      tool: 'claude',
+      account: account,
+      surface: 'cli',
+      result: kind,
+      reason: kind === 'quota' ? 'spent pool (StopFailure hook)' : 'per-minute limit (StopFailure hook)',
+    });
+    return;
+  }
+  return io.fail('unknown hook event: ' + event + '\n' + PACE_USAGE);
+}
+
+async function paceCli(ctx, rest, io, deps) {
+  deps = deps || {};
+  if (rest.indexOf('--help') !== -1 || rest.indexOf('-h') !== -1) {
+    io.print(PACE_USAGE);
+    return;
+  }
+  if (rest[0] === 'hook') {
+    try {
+      return await hook(ctx, rest[1], io, deps);
+    } catch {
+      return; // a hook never breaks the session
+    }
+  }
+  if (rest[0] === 'note') {
+    const account = rest[1];
+    const kind = rest[2];
+    if (!account || !kind) return io.fail('usage: keyflip pace note <account> quota|rate');
+    if (!profiles.exists(ctx.configDir, account)) return io.fail("no saved account '" + account + "'");
+    let r;
+    try {
+      r = pace.noteLimit(ctx, account, kind, { source: 'cli' });
+    } catch (e) {
+      return io.fail(e.message);
+    }
+    ledger.append(ctx, {
+      kind: 'pace.limit',
+      tool: 'claude',
+      account: account,
+      result: kind,
+      reason: 'recorded by hand',
+    });
+    if (io.JSON_MODE) return io.jsonOut(r);
+    io.print(account + ': ' + kind + ' limit recorded until ' + r.until);
+    return;
+  }
+  const asJson = io.JSON_MODE || rest.indexOf('--json') !== -1;
+  const opts = Object.assign({ cached: rest.indexOf('--cached') !== -1, model: flag(rest, 'model') }, deps.pace || {});
+  if (rest.indexOf('--watch') !== -1) {
+    const sec = Math.max(5, parseInt(flag(rest, 'interval') || '30', 10) || 30);
+    for (;;) {
+      const p = await pace.pace(ctx, opts);
+      process.stdout.write('\x1b[2J\x1b[H');
+      io.print('keyflip pace — ' + new Date().toLocaleString() + '   (every ' + sec + ' s, Ctrl-C to stop)\n');
+      io.print(pace.renderText(p, { pools: true }));
+      await new Promise(function (r) {
+        setTimeout(r, sec * 1000);
+      });
+    }
+  }
+  const p = await pace.pace(ctx, opts);
+  if (asJson) {
+    if (io.JSON_MODE) return io.jsonOut(p);
+    process.stdout.write(JSON.stringify(p, null, 2) + '\n');
+    return;
+  }
+  io.print(pace.renderText(p, { pools: rest.indexOf('--pools') !== -1 }));
+}
+
+async function agentCli(ctx, rest, io, deps) {
+  deps = deps || {};
+  const sub = rest[0];
+  const asJson = io.JSON_MODE || rest.indexOf('--json') !== -1;
+  if (sub === 'run') {
+    if (rest.indexOf('--once') !== -1) {
+      const t = await sup.tick(ctx, deps.tick || {});
+      if (asJson) return io.JSON_MODE ? io.jsonOut(t) : process.stdout.write(JSON.stringify(t, null, 2) + '\n');
+      Object.keys(t.steps).forEach(function (k) {
+        io.print(k.padEnd(12) + t.steps[k]);
+      });
+      if (t.next) io.print('next job: ' + (t.next.account || 'none') + ' — ' + t.next.reason);
+      if (t.desktop)
+        io.print(
+          'desktop: ' + t.desktop.action + (t.desktop.to ? ' to ' + t.desktop.to : '') + ' — ' + t.desktop.reason,
+        );
+      if (t.advice && t.advice.ok) io.print('advice: ' + t.advice.text);
+      return;
+    }
+    const r = await sup.loop(ctx, {
+      onTick: function (t) {
+        const failed = Object.keys(t.steps).filter(function (k) {
+          return t.steps[k] !== 'ok' && t.steps[k] !== 'off';
+        });
+        console.log(
+          '[agent] ' + t.at + ' tick: ' + (failed.length ? failed.map((k) => k + ' ' + t.steps[k]).join('; ') : 'ok'),
+        );
+      },
+    });
+    if (!r.ok) io.print('a keyflip agent loop is already running (pid ' + r.pid + '); nothing to do');
+    return;
+  }
+  if (sub === 'install') {
+    const r = sup.install(ctx, {});
+    if (asJson) return io.jsonOut(r);
+    if (r.ok) io.print('installed ' + sup.LABEL + ' (' + r.path + '), log: ' + r.log);
+    else io.print('not installed: ' + r.reason + (r.detail ? ' — ' + r.detail : ''));
+    if (!r.ok) process.exitCode = 1;
+    return;
+  }
+  if (sub === 'uninstall') {
+    const r = sup.uninstall(ctx, {});
+    if (asJson) return io.jsonOut(r);
+    io.print((r.existed ? 'removed ' : 'was not installed: ') + r.path);
+    return;
+  }
+  if (sub === 'supervisor') {
+    const st = sup.loopState(ctx);
+    if (asJson) return io.JSON_MODE ? io.jsonOut(st) : process.stdout.write(JSON.stringify(st, null, 2) + '\n');
+    io.print(
+      sup.LABEL +
+        ': ' +
+        (st.alive ? 'running (pid ' + st.pid + ', since ' + st.startedAt + ')' : 'not running') +
+        (st.installed === false ? ' — not installed (keyflip agent install)' : ''),
+    );
+    if (st.last) {
+      io.print('last tick: ' + st.last.at);
+      Object.keys(st.last.steps || {}).forEach(function (k) {
+        io.print('  ' + k.padEnd(12) + st.last.steps[k]);
+      });
+    }
+    return;
+  }
+  return io.fail(AGENT_USAGE);
+}
+
+function isSupervisorCommand(sub) {
+  return sub === 'run' || sub === 'install' || sub === 'uninstall' || sub === 'supervisor';
+}
+
+export { paceCli, agentCli, hook, sessionAccount, isSupervisorCommand, PACE_USAGE, AGENT_USAGE };

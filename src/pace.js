@@ -1,0 +1,698 @@
+// The pacing model: spread work over the saved Claude accounts by what each has LEFT and how long
+// until it resets, so no account burns out while another's quota expires unused.
+//
+// Per account (from the usage reading, the reset reader and the usage history):
+//   used / left            the all-models weekly pool, in %
+//   hoursToReset           until that pool resets
+//   burnPerHour            the recent burn rate (weekly % per hour) from usage-history.jsonl; null when
+//                          there are not enough samples (never guessed)
+//   safeRatePerHour        (left - reserve) / hoursToReset: the rate that spends what is left, minus a
+//                          small reserve, exactly by the reset
+//   headroom               left - burnPerHour * hoursToReset (what is left at reset at the current rate)
+//   urgency                a boost for quota that would otherwise expire unused near its reset
+//   recommendation         'take more' | 'normal' | 'slow down' | 'rest' | 'unknown'
+//
+// The picker (pick) chooses the account for a NEW job. It never starts a job on an account in 'rest',
+// and it spreads concurrent starts: an account takes at most as many running jobs as its safe rate
+// carries (safeRatePerHour / pace.jobBurnPctPerHour, at least one). An account without a reading is
+// used only after every known account is at its rate, one job at a time. Ranking is the safe rate
+// with the urgency boost (remaining quota divided by time to reset: the account that resets soonest
+// with room comes first).
+//
+// Two kinds of 429 (from a job's log, or the plugin's StopFailure hook):
+//   quota  a spent pool: the NEXT job goes to another account (the account rests until its reset)
+//   rate   a per-minute rate limit: pace on the same account (no new start on it for a short backoff)
+//
+// Ideas taken, as ideas only, from TeamClaude and maxpool (both MIT; no code copied) and claude-pool
+// (MIT; hook design). keyflip does NOT proxy, inject tokens per request or rewrite request bodies:
+// every job is one official `claude` process on one account (accountdir.js).
+import fs from 'fs';
+import path from 'path';
+import * as _config from './config.js';
+import * as _profiles from './profiles.js';
+import * as _usage from './usage.js';
+import * as _resetread from './resetread.js';
+import * as _history from './history.js';
+import * as _accountdir from './accountdir.js';
+import { atomicWrite } from './fsutil.js';
+
+const RECS = ['take more', 'normal', 'slow down', 'rest', 'unknown'];
+const STATE_FILE = 'pace-state.json';
+const HOUR_MS = 3600 * 1000;
+const DEFAULTS = {
+  hardStopPct: 98,
+  reservePct: 5,
+  jobBurnPctPerHour: 2,
+  takeMorePct: 20,
+  urgencyHours: 48,
+  burnWindowHours: 24,
+  startHoldSeconds: 120,
+  rateBackoffSeconds: 120,
+};
+
+function cfgNum(ctx, key, def) {
+  try {
+    const v = _config.get(ctx, key);
+    return typeof v === 'number' && isFinite(v) ? v : def;
+  } catch {
+    return def;
+  }
+}
+
+function settings(ctx, opts) {
+  opts = opts || {};
+  const s = {};
+  Object.keys(DEFAULTS).forEach(function (k) {
+    s[k] =
+      typeof opts[k] === 'number'
+        ? opts[k]
+        : ctx && ctx.configDir
+          ? cfgNum(ctx, 'pace.' + k, DEFAULTS[k])
+          : DEFAULTS[k];
+  });
+  return s;
+}
+
+function round(v, d) {
+  if (typeof v !== 'number' || !isFinite(v)) return null;
+  const f = Math.pow(10, d === undefined ? 2 : d);
+  return Math.round(v * f) / f;
+}
+
+function msOf(v) {
+  if (typeof v === 'number' && isFinite(v)) return v;
+  if (typeof v === 'string') {
+    const t = Date.parse(v);
+    return isFinite(t) ? t : null;
+  }
+  return null;
+}
+
+// ---- state: start reservations and 429 marks --------------------------------------------------------
+
+function statePath(ctx) {
+  return path.join(ctx.configDir, STATE_FILE);
+}
+
+function readState(ctx) {
+  try {
+    const j = JSON.parse(fs.readFileSync(statePath(ctx), 'utf8'));
+    return {
+      starts: Array.isArray(j.starts) ? j.starts : [],
+      spent: j.spent && typeof j.spent === 'object' ? j.spent : {},
+      rate: j.rate && typeof j.rate === 'object' ? j.rate : {},
+    };
+  } catch {
+    return { starts: [], spent: {}, rate: {} };
+  }
+}
+
+function writeState(ctx, st) {
+  atomicWrite(statePath(ctx), JSON.stringify(st, null, 2) + '\n', 0o600);
+}
+
+function pruneState(st, nowMs, s) {
+  st.starts = st.starts.filter(function (x) {
+    return x && typeof x.atMs === 'number' && nowMs - x.atMs < s.startHoldSeconds * 1000;
+  });
+  Object.keys(st.spent).forEach(function (a) {
+    if (!(st.spent[a] && st.spent[a].untilMs > nowMs)) delete st.spent[a];
+  });
+  Object.keys(st.rate).forEach(function (a) {
+    if (!(st.rate[a] && st.rate[a].untilMs > nowMs)) delete st.rate[a];
+  });
+  return st;
+}
+
+// ---- 429 classification -----------------------------------------------------------------------------
+
+// 'quota' (a spent 5 h / weekly / model pool), 'rate' (requests per minute) or null. Quota wins when a
+// message carries both (a usage-limit message is usually also a 429).
+function classify429(text) {
+  const s = String(text || '');
+  if (!s) return null;
+  if (
+    /usage limit|limit reached|limit will reset|weekly limit|5-hour limit|session limit|out of (?:extra )?usage|rate_limit_error.{0,80}(?:usage|quota)|quota (?:exceeded|exhausted)|resets? (?:at|on|in) /i.test(
+      s,
+    )
+  )
+    return 'quota';
+  if (/rate[ _-]?limit|too many requests|requests per minute|\b429\b|overloaded_error|slow down/i.test(s))
+    return 'rate';
+  return null;
+}
+
+// Record a 429 against an account. quota -> rests until untilMs (the pool's reset when known, else
+// the 5 h window); rate -> no new start on it for rateBackoffSeconds.
+function noteLimit(ctx, account, kind, opts) {
+  opts = opts || {};
+  const s = settings(ctx, opts);
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  if (!_profiles.isValidName(account)) throw new Error("invalid account name: '" + account + "'");
+  if (kind !== 'quota' && kind !== 'rate') throw new Error("kind must be 'quota' or 'rate'");
+  const st = pruneState(readState(ctx), nowMs, s);
+  if (kind === 'quota') {
+    const until = msOf(opts.untilMs) || nowMs + 5 * HOUR_MS;
+    st.spent[account] = { untilMs: until, at: new Date(nowMs).toISOString(), source: opts.source || null };
+  } else {
+    st.rate[account] = {
+      untilMs: nowMs + s.rateBackoffSeconds * 1000,
+      at: new Date(nowMs).toISOString(),
+      source: opts.source || null,
+    };
+  }
+  writeState(ctx, st);
+  return {
+    account: account,
+    kind: kind,
+    until: new Date(kind === 'quota' ? st.spent[account].untilMs : st.rate[account].untilMs).toISOString(),
+  };
+}
+
+// ---- burn rate from the usage history ---------------------------------------------------------------
+
+// Weekly % per hour over the last burnWindowHours: the sum of the rises between consecutive samples
+// (a drop is a reset, not negative burn) over the span covered. null with fewer than two samples or a
+// span under one hour: a burn rate is never guessed.
+function burnRates(samples, nowMs, windowHours) {
+  const by = {};
+  (samples || []).forEach(function (x) {
+    if (!x || !x.account || typeof x.sevenDay !== 'number') return;
+    const t = msOf(x.at);
+    if (t === null || t > nowMs || nowMs - t > windowHours * HOUR_MS) return;
+    (by[x.account] = by[x.account] || []).push({ t: t, v: x.sevenDay });
+  });
+  const out = {};
+  Object.keys(by).forEach(function (a) {
+    const xs = by[a].sort(function (p, q) {
+      return p.t - q.t;
+    });
+    if (xs.length < 2) return;
+    const span = (xs[xs.length - 1].t - xs[0].t) / HOUR_MS;
+    if (span < 1) return;
+    let rise = 0;
+    for (let i = 1; i < xs.length; i++) {
+      const d = xs[i].v - xs[i - 1].v;
+      if (d > 0) rise += d;
+    }
+    out[a] = rise / span;
+  });
+  return out;
+}
+
+// ---- readings ---------------------------------------------------------------------------------------
+
+function readUsageCache(ctx) {
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(ctx.configDir, '.usage-cache.json'), 'utf8'));
+    return j && typeof j === 'object' && !Array.isArray(j) ? j : {};
+  } catch {
+    return {};
+  }
+}
+
+// One reading per saved account: { account, runnable, status, used, fiveHour, resetsAt, resetSource,
+// pools, readAt, source }. opts.infos (tests) replaces the usage read; opts.cached reads only the
+// shared cache (no network).
+async function readAccounts(ctx, opts) {
+  opts = opts || {};
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const names = Array.isArray(opts.accounts) ? opts.accounts : _profiles.list(ctx.configDir);
+  let infos = opts.infos;
+  if (!infos) {
+    if (opts.cached) {
+      const c = readUsageCache(ctx);
+      infos = {};
+      names.forEach(function (n) {
+        const e = c[n];
+        if (!e) return;
+        infos[n] = {
+          status: e.status,
+          usage: e.usage || null,
+          lastGood: e.usage || e.lastGood || null,
+          lastGoodAt: e.usage ? e.at : e.lastGoodAt,
+          readAt: e.usage ? e.at : null,
+        };
+      });
+    } else {
+      infos = await _usage.usageForProfiles(ctx, names, {
+        fetch: opts.fetch,
+        nowMs: nowMs,
+        recordHistory: opts.recordHistory !== false,
+      });
+    }
+  }
+  let resets = {};
+  try {
+    resets = opts.resets || _resetread.readCache(ctx);
+  } catch {
+    resets = {};
+  }
+  return names.map(function (name) {
+    const info = infos[name] || null;
+    let u = info && info.usage ? info.usage : null;
+    let source = u ? 'live' : null;
+    let readAt = info && info.readAt ? msOf(info.readAt) : null;
+    // A recent last-good reading (throttled endpoint) still counts: use only rises inside a window.
+    if (!u && info && info.lastGood && typeof info.lastGoodAt === 'number' && nowMs - info.lastGoodAt < HOUR_MS) {
+      u = info.lastGood;
+      source = 'last-good';
+      readAt = info.lastGoodAt;
+    }
+    const wins = u ? _usage.windowsOf(u) : [];
+    const find = function (n) {
+      return wins.filter(function (w) {
+        return w.name === n;
+      })[0];
+    };
+    const wk = find('weekly');
+    const fh = find('5h');
+    let resetsAt = wk && wk.resetsAt ? wk.resetsAt : null;
+    let resetSource = resetsAt ? source : null;
+    if (!resetsAt && resets[name] && resets[name].resetsAt) {
+      const ms = Date.parse(resets[name].resetsAt);
+      if (isFinite(ms)) {
+        const rolled = _resetread.rollForward(ms, nowMs);
+        resetsAt = new Date(rolled).toISOString();
+        resetSource = rolled !== ms ? 'estimated' : resets[name].source || 'last-known';
+      }
+    }
+    return {
+      account: name,
+      runnable: opts.runnable ? opts.runnable(name) : _accountdir.runnable(ctx, name),
+      status: (info && info.status) || 'no reading',
+      used: wk ? round(wk.pct) : null,
+      fiveHour: fh ? round(fh.pct) : null,
+      fiveHourResetsAt: fh && fh.resetsAt ? fh.resetsAt : null,
+      resetsAt: resetsAt,
+      resetSource: resetSource,
+      pools: wins
+        .filter(function (w) {
+          return w.name.indexOf('weekly:') === 0;
+        })
+        .map(function (w) {
+          return { pool: w.name, used: round(w.pct), resetsAt: w.resetsAt || null };
+        }),
+      readAt: readAt ? new Date(readAt).toISOString() : null,
+      source: source,
+    };
+  });
+}
+
+// ---- the model --------------------------------------------------------------------------------------
+
+/**
+ * Pace one reading. Pure.
+ * @param {any} r a reading (readAccounts)
+ * @param {{nowMs:number, burnPerHour?:number|null, spent?:any, rate?:any, model?:string}} o
+ * @param {any} s settings
+ */
+function paceOne(r, o, s) {
+  const nowMs = o.nowMs;
+  const row = {
+    account: r.account,
+    runnable: !!r.runnable,
+    used: r.used,
+    left: r.used === null ? null : round(Math.max(0, 100 - r.used)),
+    fiveHour: r.fiveHour === undefined ? null : r.fiveHour,
+    resetsAt: r.resetsAt || null,
+    resetSource: r.resetSource || null,
+    hoursToReset: null,
+    burnPerHour: typeof o.burnPerHour === 'number' ? round(o.burnPerHour, 3) : null,
+    safeRatePerHour: null,
+    headroom: null,
+    urgency: 0,
+    score: null,
+    recommendation: 'unknown',
+    reason: null,
+    pools: r.pools || [],
+    readAt: r.readAt || null,
+    source: r.source || null,
+  };
+  if (r.used === null || r.used === undefined) {
+    row.reason = 'no usage reading (' + (r.status || 'unknown') + ')';
+    if (o.spent) {
+      row.recommendation = 'rest';
+      row.reason = 'a job hit a spent-quota 429 at ' + o.spent.at;
+    }
+    return row;
+  }
+  const resetMs = msOf(r.resetsAt);
+  if (resetMs !== null) row.hoursToReset = round(Math.max(resetMs - nowMs, 0) / HOUR_MS, 2);
+  const left = row.left;
+  const rests = [];
+  if (r.used >= s.hardStopPct) rests.push('weekly pool at ' + r.used + '% (stop at ' + s.hardStopPct + '%)');
+  else if (left <= s.reservePct) rests.push(left + '% left, inside the ' + s.reservePct + '% reserve');
+  if (typeof r.fiveHour === 'number' && r.fiveHour >= s.hardStopPct)
+    rests.push('5 h pool at ' + r.fiveHour + '% (stop at ' + s.hardStopPct + '%)');
+  if (o.model) {
+    const want = 'weekly:' + String(o.model).toLowerCase();
+    (r.pools || []).forEach(function (p) {
+      if (p.pool === want && typeof p.used === 'number' && p.used >= s.hardStopPct)
+        rests.push(p.pool + ' pool at ' + p.used + '%');
+    });
+  }
+  if (o.spent) rests.push('a job hit a spent-quota 429 at ' + o.spent.at);
+  if (row.hoursToReset !== null) {
+    const hrs = Math.max(row.hoursToReset, 0.25);
+    row.safeRatePerHour = round(Math.max(0, left - s.reservePct) / hrs, 3);
+    if (row.burnPerHour !== null) row.headroom = round(left - row.burnPerHour * hrs);
+    const unused = row.headroom !== null ? row.headroom : left;
+    if (hrs < s.urgencyHours && unused - s.reservePct >= s.takeMorePct)
+      row.urgency = round((s.urgencyHours - hrs) / s.urgencyHours, 3);
+    row.score = round(row.safeRatePerHour * (1 + row.urgency), 4);
+  }
+  if (rests.length) {
+    row.recommendation = 'rest';
+    row.reason = rests.join('; ');
+    return row;
+  }
+  if (row.hoursToReset === null) {
+    row.recommendation = 'normal';
+    row.reason = 'reset time unknown: no rate can be paced';
+    row.score = 0;
+    return row;
+  }
+  const unusedAtReset = row.headroom !== null ? row.headroom : left;
+  if (row.burnPerHour !== null && row.headroom !== null && row.headroom < s.reservePct) {
+    row.recommendation = 'slow down';
+    row.reason =
+      'at ' + row.burnPerHour + '%/h it runs out before the reset (safe rate ' + row.safeRatePerHour + '%/h)';
+  } else if (unusedAtReset - s.reservePct >= s.takeMorePct) {
+    row.recommendation = 'take more';
+    row.reason =
+      round(unusedAtReset) +
+      '% would be left unused at the reset in ' +
+      row.hoursToReset +
+      ' h' +
+      (row.burnPerHour === null ? ' (no burn rate yet)' : '');
+  } else {
+    row.recommendation = 'normal';
+    row.reason = 'on pace (safe rate ' + row.safeRatePerHour + '%/h)';
+  }
+  if (o.rate) row.reason += '; per-minute rate limit until ' + new Date(o.rate.untilMs).toISOString();
+  return row;
+}
+
+const ORDER = { 'take more': 0, normal: 1, 'slow down': 2, unknown: 3, rest: 4 };
+
+function compute(readings, opts) {
+  opts = opts || {};
+  const s = opts.settings || DEFAULTS;
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const burns = opts.burns || {};
+  const st = opts.state || { spent: {}, rate: {}, starts: [] };
+  const rows = readings.map(function (r) {
+    return paceOne(
+      r,
+      {
+        nowMs: nowMs,
+        burnPerHour: typeof burns[r.account] === 'number' ? burns[r.account] : null,
+        spent: st.spent[r.account] || null,
+        rate: st.rate[r.account] || null,
+        model: opts.model,
+      },
+      s,
+    );
+  });
+  rows.sort(function (a, b) {
+    const d = ORDER[a.recommendation] - ORDER[b.recommendation];
+    if (d) return d;
+    const sa = a.score === null ? -1 : a.score;
+    const sb = b.score === null ? -1 : b.score;
+    if (sa !== sb) return sb - sa;
+    return a.account < b.account ? -1 : a.account > b.account ? 1 : 0;
+  });
+  return rows;
+}
+
+// Running (and just-started) jobs per account.
+function loadOf(jobs, starts) {
+  const n = {};
+  (jobs || []).forEach(function (j) {
+    if (j && j.account && (j.state === 'running' || j.state === 'queued')) n[j.account] = (n[j.account] || 0) + 1;
+  });
+  (starts || []).forEach(function (x) {
+    if (x && x.account && !x.jobId) n[x.account] = (n[x.account] || 0) + 1;
+  });
+  return n;
+}
+
+// Which account takes the next job. -> { account, reason, row } | { account:null, reason, rows }.
+function pick(rows, load, opts) {
+  opts = opts || {};
+  const s = opts.settings || DEFAULTS;
+  const st = opts.state || { rate: {} };
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  load = load || {};
+  const skipped = [];
+  let best = null;
+  let bestScore = -Infinity;
+  rows.forEach(function (r) {
+    if (!r.runnable) return skipped.push(r.account + ': no saved CLI login');
+    if (r.recommendation === 'rest') return skipped.push(r.account + ': rest (' + r.reason + ')');
+    if (r.recommendation === 'unknown') return;
+    const rate = st.rate && st.rate[r.account];
+    if (rate && rate.untilMs > nowMs) return skipped.push(r.account + ': per-minute rate limit, pacing');
+    const running = load[r.account] || 0;
+    const cap =
+      r.recommendation === 'slow down' ? 1 : Math.max(1, Math.floor((r.safeRatePerHour || 0) / s.jobBurnPctPerHour));
+    if (running >= cap)
+      return skipped.push(r.account + ': ' + running + ' job(s) already at its safe rate (cap ' + cap + ')');
+    const sc = (r.score || 0) / (running + 1) - ORDER[r.recommendation] * 1e-6;
+    if (sc > bestScore) {
+      best = r;
+      bestScore = sc;
+    }
+  });
+  if (best) return { account: best.account, reason: best.recommendation + ': ' + best.reason, row: best };
+  // No known account has room: an account without a reading, one job at a time.
+  const unknown = rows.filter(function (r) {
+    if (!r.runnable || r.recommendation !== 'unknown') return false;
+    const rate = st.rate && st.rate[r.account];
+    return !(rate && rate.untilMs > nowMs) && !(load[r.account] || 0);
+  });
+  if (unknown.length)
+    return {
+      account: unknown[0].account,
+      reason: 'no reading (' + unknown[0].reason + '); every known account is resting or at its safe rate',
+      row: unknown[0],
+    };
+  rows.forEach(function (r) {
+    if (r.runnable && r.recommendation === 'unknown')
+      skipped.push(r.account + ': no reading and already running a job');
+  });
+  return {
+    account: null,
+    reason: rows.length ? 'no account can take a job now: ' + skipped.join('; ') : 'no saved Claude account',
+  };
+}
+
+// Where the desktop app should be. It stays on one account; this only recommends.
+function desktopAdvice(rows, current) {
+  const cur = current
+    ? rows.filter(function (r) {
+        return r.account === current;
+      })[0]
+    : null;
+  const best = rows.filter(function (r) {
+    return r.recommendation === 'take more' || r.recommendation === 'normal';
+  })[0];
+  if (!current) return { current: null, action: 'unknown', to: null, reason: 'the desktop account is not known' };
+  if (!cur) return { current: current, action: 'stay', to: null, reason: 'not a saved account' };
+  if ((cur.recommendation === 'rest' || cur.recommendation === 'slow down') && best && best.account !== current)
+    return {
+      current: current,
+      action: 'move',
+      to: best.account,
+      reason:
+        current +
+        ' is "' +
+        cur.recommendation +
+        '" (' +
+        cur.reason +
+        '); ' +
+        best.account +
+        ' is "' +
+        best.recommendation +
+        '"',
+    };
+  if (cur.recommendation === 'unknown')
+    return { current: current, action: 'stay', to: null, reason: 'no reading for ' + current };
+  return { current: current, action: 'stay', to: null, reason: current + ' is "' + cur.recommendation + '"' };
+}
+
+// ---- the whole answer -------------------------------------------------------------------------------
+
+// { at, settings, accounts:[rows], pick, desktop, running }. deps: infos, jobs, desktopAccount,
+// history, fetch, cached, nowMs, model.
+async function pace(ctx, deps) {
+  deps = deps || {};
+  const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
+  const s = settings(ctx, deps.settings);
+  const readings = await readAccounts(ctx, Object.assign({}, deps, { nowMs: nowMs }));
+  let samples = deps.history;
+  if (!samples) {
+    try {
+      samples = _history.readUsage(ctx);
+    } catch {
+      samples = [];
+    }
+  }
+  const st = pruneState(deps.state || readState(ctx), nowMs, s);
+  const rows = compute(readings, {
+    nowMs: nowMs,
+    settings: s,
+    burns: burnRates(samples, nowMs, s.burnWindowHours),
+    state: st,
+    model: deps.model,
+  });
+  const jobs = deps.jobs || (await defaultJobs(ctx));
+  const load = loadOf(jobs, st.starts);
+  let current = deps.desktopAccount;
+  if (current === undefined) current = await defaultDesktop(ctx);
+  return {
+    schemaVersion: 1,
+    at: new Date(nowMs).toISOString(),
+    settings: s,
+    accounts: rows,
+    running: load,
+    next: pick(rows, load, { settings: s, state: st, nowMs: nowMs }),
+    desktop: desktopAdvice(rows, current),
+  };
+}
+
+async function defaultJobs(ctx) {
+  try {
+    const runner = await import('./runner.js');
+    return runner.list(ctx, { running: true });
+  } catch {
+    return [];
+  }
+}
+
+async function defaultDesktop(ctx) {
+  if (!ctx.appDataDir) return null;
+  try {
+    const appauth = await import('./appauth.js');
+    return appauth.activeProfileName(ctx) || null;
+  } catch {
+    return null;
+  }
+}
+
+// Pick and reserve under one lock, so two `keyflip run --account auto` started in the same second do
+// not both land on the same account. The reservation counts as a running job until the runner records
+// the job (attachJob) or startHoldSeconds pass.
+async function reserve(ctx, deps) {
+  deps = deps || {};
+  const lock = deps.lock || (await import('./lock.js'));
+  const held = await lock.acquire(ctx.configDir, { resource: 'pace-pick', timeoutMs: 15000 });
+  try {
+    const p = await pace(ctx, deps);
+    if (!p.next.account) return { account: null, reason: p.next.reason, pace: p };
+    const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
+    const st = pruneState(readState(ctx), nowMs, settings(ctx, deps.settings));
+    const token = nowMs.toString(36) + '-' + process.pid + '-' + Math.random().toString(36).slice(2, 8);
+    st.starts.push({ account: p.next.account, atMs: nowMs, token: token, jobId: null });
+    writeState(ctx, st);
+    return { account: p.next.account, reason: p.next.reason, token: token, pace: p };
+  } finally {
+    held.release();
+  }
+}
+
+// The job is on record now (the runner counts it): the reservation stops counting. A failed start
+// drops the reservation.
+function release(ctx, token, jobId) {
+  if (!token) return;
+  try {
+    const st = readState(ctx);
+    st.starts = st.starts.filter(function (x) {
+      if (x.token !== token) return true;
+      if (jobId) x.jobId = jobId;
+      return !!jobId;
+    });
+    writeState(ctx, st);
+  } catch {
+    /* best effort */
+  }
+}
+
+// ---- text and the watch view ------------------------------------------------------------------------
+
+function bar(pct, width) {
+  if (typeof pct !== 'number') return '?'.repeat(width);
+  const n = Math.max(0, Math.min(width, Math.round((pct / 100) * width)));
+  return '█'.repeat(n) + '░'.repeat(width - n);
+}
+
+function countdown(hours) {
+  if (typeof hours !== 'number') return '?';
+  const d = Math.floor(hours / 24);
+  const h = Math.floor(hours - d * 24);
+  const m = Math.round((hours - Math.floor(hours)) * 60);
+  return (d ? d + 'd ' : '') + h + 'h' + (d ? '' : ' ' + m + 'm');
+}
+
+function renderText(p, opts) {
+  opts = opts || {};
+  const lines = [];
+  p.accounts.forEach(function (r) {
+    const used = r.used === null ? '  ?' : String(Math.round(r.used)).padStart(3);
+    lines.push(
+      r.account.padEnd(16) +
+        ' ' +
+        bar(r.used, 20) +
+        ' ' +
+        used +
+        '% used  reset in ' +
+        countdown(r.hoursToReset).padEnd(8) +
+        ' burn ' +
+        (r.burnPerHour === null ? '?' : r.burnPerHour + '%/h') +
+        '  safe ' +
+        (r.safeRatePerHour === null ? '?' : r.safeRatePerHour + '%/h') +
+        '  → ' +
+        r.recommendation.toUpperCase() +
+        (p.running[r.account] ? '  (' + p.running[r.account] + ' job(s))' : ''),
+    );
+    if (r.reason) lines.push(' '.repeat(17) + r.reason);
+    if (opts.pools)
+      r.pools.forEach(function (x) {
+        lines.push(' '.repeat(17) + x.pool + ' ' + bar(x.used, 10) + ' ' + x.used + '%');
+      });
+  });
+  lines.push('');
+  lines.push('next job: ' + (p.next.account ? p.next.account + ' — ' + p.next.reason : 'none — ' + p.next.reason));
+  const d = p.desktop;
+  lines.push(
+    'desktop app: ' +
+      (d.action === 'move' ? 'move ' + d.current + ' → ' + d.to + ' (' + d.reason + ')' : d.action + ' — ' + d.reason),
+  );
+  return lines.join('\n');
+}
+
+export {
+  RECS,
+  DEFAULTS,
+  STATE_FILE,
+  settings,
+  statePath,
+  readState,
+  writeState,
+  classify429,
+  noteLimit,
+  burnRates,
+  readAccounts,
+  paceOne,
+  compute,
+  loadOf,
+  pick,
+  desktopAdvice,
+  pace,
+  reserve,
+  release,
+  renderText,
+  bar,
+  countdown,
+};

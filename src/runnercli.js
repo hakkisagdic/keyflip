@@ -4,10 +4,16 @@
 import os from 'os';
 import * as runner from './runner.js';
 import * as ledger from './ledger.js';
+import * as pace from './pace.js';
+import * as accountdir from './accountdir.js';
+import * as profiles from './profiles.js';
 
 const RUN_USAGE = [
   'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical]',
   '                   [--cwd D] [--log F] [--label L] -- <cmd...>',
+  '       keyflip run --account auto|<name> [--model M] [--force] [--owner …] -- claude -p "…"',
+  '                   (a headless Claude Code job on that account, in its own config directory',
+  '                    ~/.config/keyflip/accounts/<name>/claude; auto = the pacing model picks)',
   '       keyflip run list [--owner X] [--tool T] [--running]',
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S [--force])',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
@@ -32,6 +38,7 @@ function isRunnerInvocation(rest, hasProfile) {
   const dd = rest.indexOf('--');
   const own = dd === -1 ? rest : rest.slice(0, dd);
   if (own.indexOf('--owner') !== -1 || own.some((a) => a.indexOf('--owner=') === 0)) return true;
+  if (own.indexOf('--account') !== -1 || own.some((a) => a.indexOf('--account=') === 0)) return true;
   if (!(own.length > 0 && runner.SUBCOMMANDS.indexOf(own[0]) !== -1)) return false;
   return !(typeof hasProfile === 'function' && hasProfile(own[0]));
 }
@@ -79,6 +86,7 @@ function fmtJob(j) {
     '  ' +
     j.owner +
     (j.label ? ' [' + j.label + ']' : '') +
+    (j.account ? '  account=' + j.account : '') +
     '  pid=' +
     (j.pid || '-') +
     ' pgid=' +
@@ -86,6 +94,62 @@ function fmtJob(j) {
     '  ' +
     (j.startedAt || j.requestedAt || '')
   );
+}
+
+// Start a headless job on one Claude account, in that account's own config directory, without
+// switching anything. `--account auto` lets the pacing model pick (and reserves the pick, so starts
+// in the same second spread); a named account is refused while it rests unless --force.
+// deps: submit (runner.submit), pace (pace deps: infos, jobs, nowMs, …), env (the base environment).
+async function startOnAccount(ctx, f, cmd, deps) {
+  deps = deps || {};
+  const submit = deps.submit || runner.submit;
+  const paceDeps = Object.assign({ model: f.model }, deps.pace || {});
+  let account;
+  let reason;
+  let token = null;
+  if (f.account === 'auto') {
+    const r = await pace.reserve(ctx, paceDeps);
+    if (!r.account) throw new Error(r.reason);
+    account = r.account;
+    reason = r.reason;
+    token = r.token;
+  } else {
+    account = String(f.account);
+    if (!profiles.isValidName(account) || !profiles.exists(ctx.configDir, account))
+      throw new Error("no saved account '" + account + "' (keyflip list)");
+    if (!accountdir.runnable(ctx, account))
+      throw new Error("account '" + account + "' has no saved CLI login — run 'keyflip add' while signed in to it");
+    const p = await pace.pace(ctx, paceDeps);
+    const row = p.accounts.filter(function (x) {
+      return x.account === account;
+    })[0];
+    if (row && row.recommendation === 'rest' && !f.force)
+      throw new Error("account '" + account + "' is resting (" + row.reason + '); pass --force to start anyway');
+    reason = row ? 'asked for by name (' + row.recommendation + ')' : 'asked for by name';
+  }
+  let rec;
+  try {
+    const dir = accountdir.prepare(ctx, account, { run: deps.run }).dir;
+    const env = accountdir.envFor(ctx, account, deps.env || process.env);
+    env.KEYFLIP_ACCOUNT = account;
+    rec = await submit(ctx, {
+      owner: f.owner || 'claude:' + (f.label ? String(f.label).replace(/[\r\n\0]/g, ' ') : 'account-' + account),
+      cmd: cmd,
+      cwd: f.cwd,
+      log: f.log,
+      label: f.label || 'account ' + account,
+      critical: !!f.critical,
+      criticalLock: f['critical-lock'],
+      env: env,
+      account: account,
+      accountDir: dir,
+    });
+  } catch (e) {
+    pace.release(ctx, token, null);
+    throw e;
+  }
+  pace.release(ctx, token, rec && rec.id);
+  return { job: rec, account: account, reason: reason };
 }
 
 async function runCli(ctx, rest, io) {
@@ -114,6 +178,8 @@ async function runCli(ctx, rest, io) {
       'timeout',
       'signal',
       'grace',
+      'account',
+      'model',
     ]);
   } catch (e) {
     return io.fail(e.message + '\n' + RUN_USAGE);
@@ -123,21 +189,29 @@ async function runCli(ctx, rest, io) {
   if (!sub) {
     if (!cmd.length) return io.fail('nothing to run: put the command after --\n' + RUN_USAGE);
     let rec;
+    let picked = null;
     try {
-      rec = await runner.submit(ctx, {
-        owner: f.owner,
-        cmd: cmd,
-        cwd: f.cwd,
-        log: f.log,
-        label: f.label,
-        critical: !!f.critical,
-        criticalLock: f['critical-lock'],
-      });
+      if (f.account) {
+        const r = await startOnAccount(ctx, f, cmd, {});
+        rec = r.job;
+        picked = r;
+      } else {
+        rec = await runner.submit(ctx, {
+          owner: f.owner,
+          cmd: cmd,
+          cwd: f.cwd,
+          log: f.log,
+          label: f.label,
+          critical: !!f.critical,
+          criticalLock: f['critical-lock'],
+        });
+      }
     } catch (e) {
       return io.fail(e.message);
     }
-    out({ job: rec }, function () {
+    out(picked ? { job: rec, account: picked.account, reason: picked.reason } : { job: rec }, function () {
       io.print(rec.id);
+      if (picked) io.print('  account: ' + picked.account + ' (' + picked.reason + ')');
       io.print(
         '  ' + rec.state + ' under the runner' + (rec.pid ? ' (pid ' + rec.pid + ', group ' + rec.pgid + ')' : ''),
       );
@@ -344,4 +418,4 @@ async function ledgerCli(ctx, rest, io) {
   });
 }
 
-export { runCli, ledgerCli, isRunnerInvocation, exitCodeOf, RUN_USAGE, LEDGER_USAGE };
+export { runCli, ledgerCli, startOnAccount, isRunnerInvocation, exitCodeOf, RUN_USAGE, LEDGER_USAGE };
