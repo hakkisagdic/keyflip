@@ -23,6 +23,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
+import { atomicWrite } from './fsutil.js';
 
 const BACKUP_PREFIX = 'claude-code-sessions-';
 const BACKUPS_TO_KEEP = 5;
@@ -226,24 +227,15 @@ function prevTitles(rec) {
       })
     : [];
 }
-function activityOf(rec) {
-  let best = 0;
-  ['lastActivityAt', 'lastFocusedAt', 'createdAt'].forEach(function (k) {
-    if (typeof rec[k] === 'number' && rec[k] > best) best = rec[k];
-  });
-  return best;
-}
-// > 0 when a's title is newer than b's.
+// > 0 when a's title is provably newer than b's: a's previousTitles holds b's title and not the
+// reverse (a rename appends the old title). 0 when the copies agree or nothing proves an order.
 function titleNewer(a, b) {
   if (a.title === b.title) return 0;
-  const ap = prevTitles(a);
-  const bp = prevTitles(b);
-  const aAfter = typeof b.title === 'string' && ap.indexOf(b.title) !== -1;
-  const bAfter = typeof a.title === 'string' && bp.indexOf(a.title) !== -1;
+  const aAfter = typeof b.title === 'string' && prevTitles(a).indexOf(b.title) !== -1;
+  const bAfter = typeof a.title === 'string' && prevTitles(b).indexOf(a.title) !== -1;
   if (aAfter && !bAfter) return 1;
   if (bAfter && !aAfter) return -1;
-  if (ap.length !== bp.length) return ap.length - bp.length;
-  return activityOf(a) - activityOf(b);
+  return 0;
 }
 function sameJson(a, b) {
   return JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b);
@@ -256,13 +248,19 @@ function mergedFields(copies, archivedIn) {
   copies.forEach(function (c) {
     if (titleNewer(c.rec, winner) > 0) winner = c.rec;
   });
+  // The title moves only when the winner is provably newer than every copy that differs from it;
+  // without that proof (activity time says nothing about renames) every title stays as it is.
+  const provable = copies.every(function (c) {
+    return c.rec.title === winner.title || titleNewer(winner, c.rec) > 0;
+  });
+  // archivedIn is keyed by the transcript (cliSessionId): a folder's archive index names local ids, which
+  // two different transcripts can share, so it is resolved per folder (planFieldMerge).
   const archived = copies.some(function (c) {
-    const sid = c.rec.sessionId;
-    return c.rec.isArchived === true || (sid && archivedIn[sid]);
+    return c.rec.isArchived === true || !!archivedIn[c.id];
   });
   const out = { archived: archived };
   TITLE_FIELDS.forEach(function (k) {
-    if (winner[k] !== undefined) out[k] = winner[k];
+    if (provable && winner[k] !== undefined) out[k] = winner[k];
   });
   return out;
 }
@@ -299,22 +297,38 @@ function stampOf(ctx) {
 //      idx: [{ dir, store, add: [sessionId] }], merged: { cliId -> fields } }
 function planFieldMerge(orgDirs) {
   const copies = Object.create(null);
-  const archivedIn = Object.create(null);
+  const archivedIn = Object.create(null); // cliSessionId -> true
   const idxOf = Object.create(null);
+  // dir -> local sessionId -> [cliSessionId]: a local id that names two transcripts in one folder is
+  // ambiguous there; its archive entry is neither read nor written for that folder.
+  const sidsOf = Object.create(null);
+  let ambiguous = 0;
   orgDirs.forEach(function (entry) {
     const idx = readArchiveIdx(entry.dir);
     idxOf[entry.dir] = idx;
-    if (idx)
-      idx.archived.forEach(function (sid) {
-        if (typeof sid === 'string') archivedIn[sid] = true;
-      });
+    const sids = (sidsOf[entry.dir] = Object.create(null));
+    const recs = [];
     listIndexFiles(entry.dir).forEach(function (f) {
       const file = path.join(entry.dir, f);
       const rec = readRecord(file);
       const id = rec && (rec.cliSessionId || rec.sessionId);
       if (!id) return;
-      (copies[id] = copies[id] || []).push({ dir: entry.dir, store: entry.store, path: file, rec: rec });
+      recs.push({ id: id, rec: rec });
+      if (typeof rec.sessionId === 'string') {
+        const l = (sids[rec.sessionId] = sids[rec.sessionId] || []);
+        if (l.indexOf(id) === -1) l.push(id);
+      }
+      (copies[id] = copies[id] || []).push({ id: id, dir: entry.dir, store: entry.store, path: file, rec: rec });
     });
+    if (idx)
+      idx.archived.forEach(function (sid) {
+        if (typeof sid !== 'string' || !sids[sid]) return;
+        if (sids[sid].length !== 1) {
+          ambiguous++;
+          return;
+        }
+        archivedIn[sids[sid][0]] = true;
+      });
   });
   const updates = [];
   const idxAdds = Object.create(null);
@@ -342,6 +356,7 @@ function planFieldMerge(orgDirs) {
       list.forEach(function (c) {
         const sid = c.rec.sessionId;
         if (!sid) return;
+        if ((sidsOf[c.dir][sid] || []).length !== 1) return; // shared local id: leave that index alone
         const idx = idxOf[c.dir];
         if (idx && idx.archived.indexOf(sid) !== -1) return;
         const a = (idxAdds[c.dir] = idxAdds[c.dir] || { dir: c.dir, store: c.store, add: [] });
@@ -356,6 +371,8 @@ function planFieldMerge(orgDirs) {
     }),
     merged: merged,
     idxOf: idxOf,
+    sidsOf: sidsOf,
+    ambiguous: ambiguous,
   };
 }
 
@@ -389,7 +406,7 @@ function applyFieldMerge(ctx, fp) {
   let written = 0;
   fp.updates.forEach(function (u) {
     try {
-      fs.writeFileSync(u.path, JSON.stringify(u.rec));
+      atomicWrite(u.path, JSON.stringify(u.rec)); // keeps the file's own mode
       written++;
     } catch (e) {
       /* skip */
@@ -402,7 +419,7 @@ function applyFieldMerge(ctx, fp) {
       a.add.forEach(function (sid) {
         if (cur.archived.indexOf(sid) === -1) cur.archived.push(sid);
       });
-      fs.writeFileSync(file, JSON.stringify(cur));
+      atomicWrite(file, JSON.stringify(cur));
     } catch (e) {
       /* skip */
     }
@@ -489,12 +506,18 @@ function mergeStore(ctx, storeName, backupPrefix, opts) {
 
   // Field merge first: titles (newest rename) and archive state (sticky) agree across every copy.
   const fp = planFieldMerge(orgDirs);
-  const counts = fieldCounts(fp);
   // The merged record each folder that lacks the session receives (never an older copy as it was).
   const updated = Object.create(null);
   fp.updates.forEach(function (u) {
     updated[u.path] = u.rec;
   });
+  // fieldMerge === false (the app is open): records the app owns are not rewritten; only a missing copy
+  // is added, and it is the merged record. A later run with the app closed applies the rest.
+  const fieldsDeferred = opts.fieldMerge === false;
+  if (fieldsDeferred) {
+    fp.updates = [];
+    fp.idx = [];
+  }
 
   // Master set: one representative index file per unique cliSessionId.
   const master = Object.create(null); // cliId -> { name, from, cliId, rec? }
@@ -537,6 +560,7 @@ function mergeStore(ctx, storeName, backupPrefix, opts) {
 
   // A session archived anywhere is listed in the archive index of every folder that receives it too.
   plan.forEach(function (p) {
+    if (fieldsDeferred) return;
     const m = p.rec || readRecord(p.from);
     const id = m && (m.cliSessionId || m.sessionId);
     if (!id || !fp.merged[id] || !fp.merged[id].archived || !m.sessionId) return;
@@ -545,13 +569,18 @@ function mergeStore(ctx, storeName, backupPrefix, opts) {
     });
     const idx = fp.idxOf[p.dir];
     if (idx && idx.archived.indexOf(m.sessionId) !== -1) return;
+    // The new copy's local id already names another transcript in that folder: leave its index alone.
+    const there = (fp.sidsOf[p.dir] && fp.sidsOf[p.dir][m.sessionId]) || [];
+    if (there.some((x) => x !== id)) return;
     if (!a) fp.idx.push((a = { dir: p.dir, store: p.store, add: [] }));
     if (a.add.indexOf(m.sessionId) === -1) a.add.push(m.sessionId);
   });
+  const counts = fieldCounts(fp);
   const fieldSummary = {
     titlesChanged: counts.titlesChanged,
     archivedChanged: counts.archivedChanged,
     fieldChanges: fp.updates.length,
+    ambiguousArchive: fp.ambiguous,
   };
   const fieldPlan = fp.updates.slice(0, 50).map(function (u) {
     return { record: path.relative(u.store, u.path), from: u.from, to: u.to };
@@ -661,7 +690,7 @@ function mergeStore(ctx, storeName, backupPrefix, opts) {
             changed = true;
           }
         });
-        if (changed) fs.writeFileSync(path.join(a.dir, ARCHIVE_IDX), JSON.stringify(cur));
+        if (changed) atomicWrite(path.join(a.dir, ARCHIVE_IDX), JSON.stringify(cur));
       } catch (e) {
         /* skip */
       }
@@ -679,6 +708,7 @@ function mergeStore(ctx, storeName, backupPrefix, opts) {
     titlesChanged: counts.titlesChanged,
     archivedChanged: counts.archivedChanged,
     fieldChanges: fp.updates.length,
+    ambiguousArchive: fp.ambiguous,
     fieldBackup: fieldRes.backup,
     backup: baseBackup ? baseBackup.path : (backups[0] && backups[0].path) || null,
     backups: backups.map(function (b) {
@@ -718,7 +748,7 @@ function consolidate(ctx, opts) {
   if (!roots.length) {
     return { ok: false, merged: 0, reason: 'only the macOS desktop app has this store' };
   }
-  const mergeOpts = { roots: roots, dryRun: !!opts.dryRun };
+  const mergeOpts = { roots: roots, dryRun: !!opts.dryRun, fieldMerge: opts.fieldMerge };
   const code = mergeStore(ctx, 'claude-code-sessions', 'claude-code-sessions-', mergeOpts);
   const cowork = mergeStore(ctx, 'local-agent-mode-sessions', 'cowork-sessions-', mergeOpts);
   const merged = (code.merged || 0) + (cowork.merged || 0);
@@ -752,6 +782,7 @@ function consolidate(ctx, opts) {
     fieldChanges: (code.fieldChanges || 0) + (cowork.fieldChanges || 0),
     fieldPlan: opts.dryRun ? (code.fieldPlan || []).concat(cowork.fieldPlan || []) : undefined,
     fieldBackups: [code.fieldBackup, cowork.fieldBackup].filter(Boolean),
+    ambiguousArchive: (code.ambiguousArchive || 0) + (cowork.ambiguousArchive || 0),
   };
 }
 

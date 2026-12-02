@@ -309,10 +309,16 @@ function detectAppAccount(ctx) {
   if (org && !account) account = accountForOrg(ctx, org);
   // The live token names its own account when one of its uuids is an account folder: that wins over the
   // first folder that happens to hold the org (keyflip's session sharing puts copies in every folder).
+  const tokenAccounts = accts.filter(function (a) {
+    return uuids.indexOf(a) !== -1;
+  });
+  // Several: the one that also holds the org.
   const tokenAccount =
-    accts.find(function (a) {
-      return uuids.indexOf(a) !== -1;
-    }) || null;
+    tokenAccounts.find(function (a) {
+      return !!org && fs.existsSync(path.join(store, a, org));
+    }) ||
+    tokenAccounts[0] ||
+    null;
   if (tokenAccount) account = tokenAccount;
   // An email inside the decrypted token is the live login's own; an email found by scanning the account's
   // store files is only a hint (copied records can carry another account's address).

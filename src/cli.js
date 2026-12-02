@@ -14486,6 +14486,18 @@ function captureApp(ctx, nameArg, opts) {
   let email = det.emailSource === 'token' ? det.email : null;
   if (!email && uuidHit && uuidHit.email) email = uuidHit.email;
   if (!email) email = det.email || null;
+  // A store-scanned email (not from the token, no profile with the token's account uuid) that a saved
+  // profile on ANOTHER org already owns is a copied record's address, not this login's: drop it, so it
+  // can neither pick that profile's slot nor be written into a new one.
+  const weakEmail = det.emailSource !== 'token' && !uuidHit;
+  if (weakEmail && email && !det.reason && det.org) {
+    const otherOrg = profiles.list(ctx.configDir).some(function (n) {
+      const m = profiles.read(ctx.configDir, n);
+      const o = m && m.oauthAccount && m.oauthAccount.organizationUuid;
+      return !!(m && sameAccountEmail(m.email, email) && o && o !== det.org);
+    });
+    if (otherOrg) email = null;
+  }
   const asSlot = opts && opts.as ? String(opts.as) : null;
   if (asSlot) {
     if (!profiles.isValidName(asSlot)) return { ok: false, reason: "invalid profile name: '" + asSlot + "'" };
@@ -14536,7 +14548,11 @@ function captureApp(ctx, nameArg, opts) {
     const storedUuid = (stored.oauthAccount && stored.oauthAccount.accountUuid) || '';
     const tokenSaysOther =
       storedUuid && det.accountSource === 'token' && det.account && det.account !== storedUuid && !uuidHit;
-    if ((storedEmail && email && !sameAccountEmail(storedEmail, email)) || tokenSaysOther) {
+    // Without an identity from the token, a confirmed org that differs from the slot's says it is another
+    // account (personal accounts each have their own org).
+    const storedOrg = (stored.oauthAccount && stored.oauthAccount.organizationUuid) || '';
+    const orgSaysOther = weakEmail && !det.reason && det.org && storedOrg && storedOrg !== det.org;
+    if ((storedEmail && email && !sameAccountEmail(storedEmail, email)) || tokenSaysOther || orgSaysOther) {
       return {
         ok: false,
         slotMismatch: true,
@@ -18045,6 +18061,9 @@ async function cmdConsolidate(ctx, rest) {
         return;
       }
     }
+    // Closing Claude to sync is a quit like a switch's: it passes the switch gate.
+    const gq = await gateBeforeQuit(ctx, 'claude-desktop', null);
+    if (!gq.ok) return fail('Claude was not closed, nothing was synced: ' + gq.reason);
     print('Quitting Claude...');
     await quitClaudeApp(ctx);
     await waitForQuit(ctx);
@@ -18056,6 +18075,7 @@ async function cmdConsolidate(ctx, rest) {
       );
     print('Reopening Claude...');
     appctl.openClaude(ctx.platform);
+    wakeAfterReopen(ctx, gq);
     jsonOut({
       consolidated: {
         merged: c.merged || 0,

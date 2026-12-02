@@ -91,7 +91,7 @@ function fakeDesktop(opts) {
     isRunning: () => running,
     hasProfile: () => true,
     consolidate: () => ({ ok: true, merged: 0 }),
-    sessions: () => [],
+    sessions: opts.sessions || (() => []),
     quit: function () {
       calls.quit++;
       running = false;
@@ -112,7 +112,7 @@ function fakeDesktop(opts) {
       async function () {
         return { resumed: [], failed: [], unverified: [] };
       },
-    decide: async () => 'now',
+    decide: async (point, st) => (point === 'K2' && st.busyCount > 0 ? 'wait' : 'now'),
     waitMs: 20,
     pollMs: 5,
     openWaitMs: 20,
@@ -163,6 +163,11 @@ test('Claude Desktop: a critical job blocks the quit, and its leave lets the swi
 
   leave(ctx, job.id);
   app.tick(10000);
+  // The gate waited, so the turn edge is checked once more before the quit.
+  const recheck = await desktopflow.runTick(ctx, app.deps);
+  assert.strictEqual(recheck.result, 'deferred');
+  assert.strictEqual(recheck.step, 'turn_edge');
+  assert.strictEqual(app.calls.quit, 0);
   const r3 = await desktopflow.runTick(ctx, app.deps);
   assert.strictEqual(r3.result, 'completed');
   assert.strictEqual(app.calls.quit, 1);
@@ -197,6 +202,31 @@ test('Claude Desktop: a critical job blocks the quit, and its leave lets the swi
     order.indexOf(order.find((k) => /^switch\.wait/.test(k))) < order.findIndex((k) => /^switch\.quit/.test(k)),
   );
   assert.ok(order.findIndex((k) => /^switch\.quit/.test(k)) < order.findIndex((k) => /^switch\.verify/.test(k)));
+});
+
+test('Claude Desktop: a session that became busy while the gate waited is never cut', async function () {
+  const ctx = makeCtx();
+  const job = fakeJob(ctx, { owner: 'claude-desktop:s1', tool: 'claude-desktop', criticalSelf: true });
+  let busy = false;
+  const app = fakeDesktop({
+    sessions: () => [{ entrypoint: 'claude-desktop', status: busy ? 'busy' : 'idle', sessionId: 'local_b' }],
+  });
+  assert.strictEqual(
+    (await desktopflow.runTick(ctx, app.deps)).step,
+    'gate',
+    'idle at the turn edge, held by the gate',
+  );
+  busy = true; // a turn starts while the switch waits for the job
+  leave(ctx, job.id);
+  const r = await desktopflow.runTick(ctx, app.deps);
+  assert.strictEqual(r.step, 'turn_edge');
+  const r2 = await desktopflow.runTick(ctx, app.deps);
+  assert.strictEqual(r2.result, 'deferred');
+  assert.match(r2.reason, /1 busy session/);
+  assert.strictEqual(app.calls.quit, 0, 'never quit under a busy session');
+  busy = false;
+  assert.strictEqual((await desktopflow.runTick(ctx, app.deps)).result, 'completed');
+  assert.strictEqual(app.calls.quit, 1);
 });
 
 test('Claude Desktop: the timeout fails with no state change and names the job (output and keyflip state)', async function () {
@@ -268,6 +298,7 @@ test('Claude Desktop: sessions the resume path knows are recorded as switch.veri
   });
   await desktopflow.runTick(ctx, app.deps);
   leave(ctx, job.id);
+  await desktopflow.runTick(ctx, app.deps); // the turn-edge re-check after the gate waited
   const r = await desktopflow.runTick(ctx, app.deps);
   assert.strictEqual(r.result, 'completed');
   const v = events(ctx, 'switch.verify').filter((e) => /^resume:/.test(e.result));

@@ -8,6 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
 import crypto from 'crypto';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -20,6 +21,8 @@ import * as core from '../src/core.js';
 import * as ledger from '../src/ledger.js';
 import * as logmod from '../src/log.js';
 import { consolidate } from '../src/appsessions.js';
+import * as cli from '../src/cli.js';
+import * as profiles from '../src/profiles.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 
@@ -288,6 +291,53 @@ test('a session copied into another account keeps the merged title and archive s
   assert.ok(read(path.join(s.store, C, OC, 'archived-sessions.idx')).archived.indexOf(SID) !== -1);
 });
 
+test('an archive entry is matched by transcript, never by a local id two transcripts share', function (t) {
+  const s = sessionStore(t);
+  // Account A also holds a DIFFERENT transcript under the same local id (the app allows it): A's archive
+  // index entry for that id is ambiguous there and must not archive the other transcript anywhere.
+  const other = { sessionId: 'local_shared', cliSessionId: 'cs-other', title: 'other', isArchived: false };
+  fs.writeFileSync(
+    path.join(s.store, A, OA, 'local_shared.json'),
+    JSON.stringify({ sessionId: 'local_shared', cliSessionId: 'cs-arch', title: 'arch', isArchived: false }),
+  );
+  fs.writeFileSync(path.join(s.store, A, OA, 'local_cs-other.json'), JSON.stringify(other));
+  fs.writeFileSync(path.join(s.store, B, OB, 'local_shared.json'), JSON.stringify(other));
+  fs.writeFileSync(
+    path.join(s.store, A, OA, 'archived-sessions.idx'),
+    JSON.stringify({ v: 1, archived: [SID, 'local_shared'] }),
+  );
+  const r = consolidate(s.ctx, { includeInstances: false });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.ambiguousArchive, 1, 'the shared id is reported');
+  assert.strictEqual(read(path.join(s.store, B, OB, 'local_shared.json')).isArchived, false, 'cs-other stays open');
+  const bIdx = read(path.join(s.store, B, OB, 'archived-sessions.idx')).archived;
+  assert.ok(bIdx.indexOf(SID) !== -1, 'the real archive still travels');
+  assert.strictEqual(bIdx.indexOf('local_shared'), -1, 'the shared id is not written into B');
+});
+
+test('without proof of which rename is newer, no title is changed', function (t) {
+  const s = sessionStore(t);
+  // B renamed on its own: neither copy names the other's title among its previous titles.
+  const b = read(path.join(s.store, B, OB, SID + '.json'));
+  b.title = 'admin-b';
+  b.previousTitles = ['x', 'y', 'z'];
+  fs.writeFileSync(path.join(s.store, B, OB, SID + '.json'), JSON.stringify(b));
+  const r = consolidate(s.ctx, { includeInstances: false });
+  assert.strictEqual(r.titlesChanged, 0);
+  assert.strictEqual(read(path.join(s.store, B, OB, SID + '.json')).title, 'admin-b');
+  assert.strictEqual(read(path.join(s.store, A, OA, SID + '.json')).title, 'admin-old (worker, closing)');
+  assert.strictEqual(read(path.join(s.store, B, OB, SID + '.json')).isArchived, true, 'archive still sticky');
+});
+
+test('with the app open (fieldMerge false) no existing record is rewritten', function (t) {
+  const s = sessionStore(t);
+  const before = fs.readFileSync(path.join(s.store, B, OB, SID + '.json'), 'utf8');
+  const r = consolidate(s.ctx, { includeInstances: false, fieldMerge: false });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(fs.readFileSync(path.join(s.store, B, OB, SID + '.json'), 'utf8'), before);
+  assert.strictEqual(r.titlesChanged, 0);
+});
+
 function treeSnapshot(dir) {
   const out = {};
   (function walk(d) {
@@ -417,4 +467,47 @@ test('add --app never saves one account into another whose slug collides with it
   const forced = run(['add', '--app', '--as', 'pat_lee']);
   assert.strictEqual(forced.status, 0, forced.stderr);
   assert.notStrictEqual(fs.readFileSync(savedJson, 'utf8'), '{"oauth:tokenCacheV2":"COM-APP"}');
+});
+
+test('add --app with a token that carries only the org: a copied store email never picks another slot', function (t) {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-orgonly-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const ORG_LIVE = '33333333-0000-4000-8000-0000000000cc';
+  const ORG_SAVED = '44444444-0000-4000-8000-0000000000dd';
+  const ACCT = '55555555-0000-4000-8000-0000000000ee';
+  const appDataDir = path.join(home, 'ClaudeApp');
+  const configDir = path.join(home, 'keyflip');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.mkdirSync(appDataDir, { recursive: true });
+  const cfg = { 'oauth:tokenCacheV2': tokenBlob(JSON.stringify({ org: ORG_LIVE })) };
+  cfg['dxt:allowlistLastUpdated:' + ORG_LIVE] = '2026-12-01T23:20:00.000Z';
+  fs.writeFileSync(path.join(appDataDir, 'config.json'), JSON.stringify(cfg));
+  fs.writeFileSync(path.join(appDataDir, 'Cookies'), 'sessionKey LIVE');
+  // A record keyflip's sharing copied into the live account carries the OTHER account's address.
+  const lam = path.join(appDataDir, 'local-agent-mode-sessions', ACCT, ORG_LIVE);
+  fs.mkdirSync(lam, { recursive: true });
+  fs.writeFileSync(path.join(lam, 'x.json'), JSON.stringify({ oauthAccount: { emailAddress: 'pat_lee@example.com' } }));
+  fs.mkdirSync(path.join(appDataDir, 'claude-code-sessions', ACCT, ORG_LIVE), { recursive: true });
+  profiles.write(configDir, {
+    name: 'pat_lee',
+    email: 'pat_lee@example.com',
+    oauthAccount: { organizationUuid: ORG_SAVED },
+    savedAt: '2020-01-01T00:00:00.000Z',
+  });
+  fs.mkdirSync(path.join(configDir, 'app'), { recursive: true });
+  fs.writeFileSync(path.join(configDir, 'app', 'pat_lee.json'), '{"marker":"saved"}');
+  const ctx = {
+    home: home,
+    platform: 'darwin',
+    appDataDir: appDataDir,
+    configDir: configDir,
+    safeStoragePassword: SAFE_PW,
+    now: () => '2026-01-01T00:00:00.000Z',
+  };
+  const auto = cli.captureApp(ctx, null);
+  assert.ok(!(auto.ok && auto.name === 'pat_lee'), 'never into the other account');
+  const named = cli.captureApp(ctx, 'pat_lee');
+  assert.strictEqual(named.ok, false);
+  assert.strictEqual(named.slotMismatch, true);
+  assert.strictEqual(fs.readFileSync(path.join(configDir, 'app', 'pat_lee.json'), 'utf8'), '{"marker":"saved"}');
 });

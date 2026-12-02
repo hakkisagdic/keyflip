@@ -286,7 +286,8 @@ async function runTick(ctx, opts) {
       sessList = [];
     }
     try {
-      await consolidate(ctx, { target: rec.target });
+      // With Claude open, its own session records are not rewritten (only missing copies are added).
+      await consolidate(ctx, { target: rec.target, fieldMerge: !isRunning() });
     } catch {
       /* consolidating session pointers is best effort */
     }
@@ -429,6 +430,25 @@ async function runTick(ctx, opts) {
             blocker: g.blocker,
             journal: rec,
           };
+        }
+        // The gate held the flow: sessions may have started a turn meanwhile, so the turn edge is checked
+        // again before anything is quit (once; a new critical wait asks for another check).
+        if (rec.gate && typeof rec.gate.startedAt === 'number' && !rec.gate.rechecked) {
+          rec = _journal.advance(ctx, rec.id, 'gate', {
+            status: 'done',
+            nextStep: 'turn_edge',
+            nowMs: now(),
+            gate: Object.assign({}, g.gate, { blocking: [], rechecked: true }),
+          });
+          const why = 'the switch gate waited; checking the turn edge again before quitting';
+          rec = _journal.advance(ctx, rec.id, 'turn_edge', {
+            status: 'waiting',
+            nextStep: 'turn_edge',
+            nowMs: now(),
+            turnWaitStartedAt: now(),
+            reason: why,
+          });
+          return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: why, journal: rec };
         }
         // Clear: record what the quit will cut, and remember whose jobs waited or are cut (woken after the resume).
         gate.recordQuit(ctx, meta, g.check ? g.check.atRisk : [], { nowMs: now() });
