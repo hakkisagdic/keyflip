@@ -363,7 +363,7 @@ test('agent: the loop still renews and reads when the model cannot be reached', 
   // the real model path with nothing configured: a reason, and still no throw
   const t2 = await sup.tick(ctx, Object.assign({}, deps, { ask: undefined }));
   assert.strictEqual(renewed, 2);
-  assert.match(t2.steps.model, /^unreachable: no provider profile 'keysmith-agent'/);
+  assert.match(t2.steps.model, /^unreachable: keysmith: no provider profile 'keysmith-agent'/);
   // a failing renewal does not stop the readings
   const t3 = await sup.tick(
     ctx,
