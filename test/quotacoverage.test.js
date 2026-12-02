@@ -41,13 +41,13 @@ test('quota: an installed provider without a usage source says what is missing',
 
 test('quota: a Claude account whose saved login cannot read usage gets the exact reason', async function () {
   const ctx = makeCtx();
-  profiles.write(ctx.configDir, { name: 'yahoo' });
+  profiles.write(ctx.configDir, { name: 'longlived' });
   fs.writeFileSync(
     path.join(ctx.configDir, '.usage-cache.json'),
-    JSON.stringify({ yahoo: { at: NOW - 1000, status: 'no-token', usage: null } }),
+    JSON.stringify({ longlived: { at: NOW - 1000, status: 'no-token', usage: null } }),
   );
   const rows = await quotatable.buildRows(ctx, { nowMs: NOW, coverage: false });
-  const y = rows.find((r) => r.account === 'yahoo');
+  const y = rows.find((r) => r.account === 'longlived');
   assert.strictEqual(y.used, null);
   assert.match(y.reason, /no OAuth access token/);
   // --live: the saved claude.ai browser session gives the reading, marked as a web reading
@@ -58,7 +58,7 @@ test('quota: a Claude account whose saved login cannot read usage gets the exact
       return { usage: { sevenDay: { pct: 40, resetsAt: '2026-12-07T00:00:00Z' } } };
     },
   });
-  const w = live.find((r) => r.account === 'yahoo' && r.pool === 'weekly');
+  const w = live.find((r) => r.account === 'longlived' && r.pool === 'weekly');
   assert.strictEqual(w.used, 40);
   assert.strictEqual(w.source, 'web');
   // a refused browser session is named in the reason, not hidden
@@ -67,7 +67,7 @@ test('quota: a Claude account whose saved login cannot read usage gets the exact
     coverage: false,
     webUsage: async () => ({ usage: null, reason: 'claude.ai answered 403' }),
   });
-  assert.match(refused.find((r) => r.account === 'yahoo').reason, /browser session: claude.ai answered 403/);
+  assert.match(refused.find((r) => r.account === 'longlived').reason, /browser session: claude.ai answered 403/);
 });
 
 test('quota: a provider window that reset after its reading shows no number, with the reason and its age', async function () {
