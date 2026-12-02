@@ -27,6 +27,7 @@ import * as _selfbin from './selfbin.js';
 import * as _failover from './failover.js';
 import * as _config from './config.js';
 import * as _agentUi from './kfagent/ui.js';
+import * as _keyflipd from './keyflipd.js';
 import { redact } from './redact.js';
 
 async function probe(url, opts) {
@@ -96,6 +97,7 @@ async function diagnose(ctx, opts) {
   choreProvider(ctx, add);
   tokenRenewalCheck(ctx, add, opts);
   backgroundServices(ctx, add, opts);
+  daemonCheck(ctx, add, opts);
   autoswitchService(ctx, add, opts);
   keyflipOnPath(ctx, add, opts);
   failoverLeftovers(ctx, add);
@@ -939,6 +941,77 @@ function autoswitchService(ctx, add, opts) {
   );
 }
 
+// keyflipd (dev.keyflip.daemon): installed, alive, every part up, no legacy job running the same
+// work next to it, and the open "needs human" notices. launchd is asked only when the caller handed a
+// runner (a hermetic test does not).
+function daemonCheck(ctx, add, opts) {
+  opts = opts || {};
+  let st;
+  try {
+    st = _keyflipd.status(ctx, {
+      run:
+        opts.run ||
+        function () {
+          return { code: 1, stdout: '' };
+        },
+      platform: opts.platform,
+    });
+  } catch (e) {
+    return add('daemon', 'warn', 'keyflipd state unreadable: ' + ((e && e.message) || e));
+  }
+  const extra = {
+    daemon: {
+      installed: st.installed,
+      loaded: st.loaded,
+      alive: st.alive,
+      parts: st.parts.map(function (p) {
+        return { name: p.name, state: p.state, lastRunAt: p.lastRunAt };
+      }),
+      doubled: st.doubled,
+      notices: st.notices,
+    },
+  };
+  const partsText = st.parts
+    .map(function (p) {
+      return p.name + ' ' + p.state;
+    })
+    .join(', ');
+  const nh = st.notices ? '; ' + st.notices + ' needs-human notice(s) (keyflip daemon status)' : '';
+  if (!st.installed && !st.alive)
+    return add(
+      'daemon',
+      null,
+      'keyflipd is not installed: background work runs only as separate jobs' + nh,
+      'keyflip daemon start',
+      extra,
+    );
+  if (!st.alive)
+    return add(
+      'daemon',
+      false,
+      'dev.keyflip.daemon is installed but not running' + nh,
+      'keyflip daemon logs; then keyflip daemon start',
+      extra,
+    );
+  if (st.doubled.length)
+    return add(
+      'daemon',
+      'warn',
+      'running (' + partsText + '), but ' + st.doubled.join(', ') + ' also runs the same work' + nh,
+      'keyflip daemon start (folds them in again)',
+      extra,
+    );
+  if (!st.allRunning)
+    return add(
+      'daemon',
+      'warn',
+      'running, but not every part is up: ' + partsText + nh,
+      'keyflip daemon logs <part>',
+      extra,
+    );
+  return add('daemon', st.notices ? 'warn' : true, 'running: ' + partsText + nh, undefined, extra);
+}
+
 function backgroundServices(ctx, add, opts) {
   opts = opts || {};
   // The clock contract in this project is an ISO STRING (ctx.now()), so it must be parsed before any
@@ -959,8 +1032,21 @@ function backgroundServices(ctx, add, opts) {
   } catch (e) {
     return add('background services', 'warn', 'the job inventory is unreadable: ' + (e && e.message));
   }
+  // A job keyflipd folded in is unloaded on purpose while the daemon runs it: not a fault here.
+  let folded = [];
+  try {
+    const rec = _keyflipd.readRecord(ctx);
+    folded = (rec && rec.folded) || [];
+  } catch (e) {
+    folded = [];
+  }
   const scheduled = rows.filter(function (r) {
-    return r.installed;
+    return (
+      r.installed &&
+      !folded.some(function (f) {
+        return f.label === r.label;
+      })
+    );
   });
   const problems = [];
   scheduled.forEach(function (r) {

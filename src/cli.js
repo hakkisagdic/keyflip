@@ -182,6 +182,7 @@ import * as _kfstate from './kfstate.js';
 import * as _switchgate from './switchgate.js';
 import * as _desktophold from './desktophold.js';
 import * as _pacecli from './pacecli.js';
+import * as _daemoncli from './daemoncli.js';
 import * as _sessionedit from './sessionedit.js';
 import _child_process from 'child_process';
 import * as _migrations from './migrations.js';
@@ -465,6 +466,9 @@ function usage() {
   print('                                 without you or not, and the one next action (unknowns say why)');
   print('  keyflip state [--json]        what is going on now: accounts per tool, runner jobs + critical sections,');
   print('                                 a pending switch and why it waits, last 20 ledger events, health snapshot');
+  print('  keyflip daemon start|stop|status|logs|ui   keyflipd: one launchd agent (dev.keyflip.daemon) runs the');
+  print('                                 refresh daemon, the runner, the agent loop and the usage readers; its');
+  print('                                 own model comes from keysmith/Ollama/a Claude API key, never a subscription');
   print('  keyflip ledger [--since 2h] [--tool T] [--kind K] [--owner X] [--account A]   query what keyflip did');
   print('  keyflip renew --long-lived <acct>      one click for a one-year CLI token (no more sign-ins)');
   print('  keyflip restore-capture <acct> --surface app|cli|browser [--from <date>] | --list');
@@ -19446,6 +19450,8 @@ async function dispatch(ctx, cmd, rest) {
         return cmdState(ctx, rest);
       case 'pace':
         return _pacecli.paceCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
+      case 'daemon':
+        return _daemoncli.daemonCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
       case 'renew':
         return cmdRenew(ctx, rest);
       case 'restore-capture':

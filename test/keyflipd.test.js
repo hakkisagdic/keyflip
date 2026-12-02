@@ -1,0 +1,690 @@
+// keyflipd (the one supervisor), the agent's own model chain, its skills and tool permissions, the
+// "needs human" stop, and the read-only UI endpoint. Everything runs on fakes: no child process, no
+// launchctl, no model and no browser is reached, no account is switched and no app is quit.
+import { test } from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import http from 'http';
+import { EventEmitter } from 'events';
+import { makeCtx } from './helpers.js';
+import * as d from '../src/keyflipd.js';
+import * as daemoncli from '../src/daemoncli.js';
+import * as needshuman from '../src/needshuman.js';
+import * as resetread from '../src/resetread.js';
+import * as agentmodel from '../src/agentmodel.js';
+import * as toolloop from '../src/kfagent/toolloop.js';
+import * as skills from '../src/kfagent/skills.js';
+import * as sup from '../src/kfsupervisor.js';
+import * as profiles from '../src/profiles.js';
+import * as pace from '../src/pace.js';
+import * as ledger from '../src/ledger.js';
+import * as config from '../src/config.js';
+import * as doctor from '../src/doctor.js';
+
+const NOW = Date.parse('2026-12-02T22:30:00Z');
+const DAY = 24 * 3600 * 1000;
+
+// ---- fakes ------------------------------------------------------------------------------------------
+
+function fakeSpawner() {
+  let nextPid = 50000;
+  const spawned = [];
+  const fn = function (exec, args, opts) {
+    const c = new EventEmitter();
+    c.pid = nextPid++;
+    c.exec = exec;
+    c.args = args;
+    c.env = opts && opts.env;
+    c.signals = [];
+    c.alive = true;
+    c.kill = function (sig) {
+      c.signals.push(sig || 'SIGTERM');
+      if (!c.alive) return true;
+      c.alive = false;
+      setImmediate(function () {
+        c.emit('exit', null, sig || 'SIGTERM');
+      });
+      return true;
+    };
+    c.exitWith = function (code) {
+      c.alive = false;
+      c.emit('exit', code, null);
+    };
+    spawned.push(c);
+    return c;
+  };
+  fn.spawned = spawned;
+  return fn;
+}
+
+function fakeTimers() {
+  let t = NOW;
+  let id = 0;
+  const timers = {};
+  return {
+    now: function () {
+      return t;
+    },
+    setTimer: function (fn, ms) {
+      id++;
+      timers[id] = { fn: fn, at: t + ms };
+      return id;
+    },
+    clearTimer: function (h) {
+      delete timers[h];
+    },
+    advance: async function (ms) {
+      t += ms;
+      for (;;) {
+        const due = Object.keys(timers)
+          .filter((k) => timers[k].at <= t)
+          .sort((a, b) => timers[a].at - timers[b].at);
+        if (!due.length) break;
+        const tm = timers[due[0]];
+        delete timers[due[0]];
+        await tm.fn();
+      }
+      await new Promise((r) => setImmediate(r));
+    },
+    pending: function () {
+      return Object.keys(timers).length;
+    },
+  };
+}
+
+function seed(names) {
+  const ctx = makeCtx();
+  names.forEach(function (n) {
+    profiles.write(ctx.configDir, { name: n, oauthAccount: { emailAddress: n + '@example.test' } });
+    ctx.store.setProfile(
+      n,
+      JSON.stringify({ claudeAiOauth: { accessToken: 'at-' + n, refreshToken: 'rt-' + n, expiresAt: NOW + DAY } }),
+    );
+  });
+  return ctx;
+}
+
+function paceDeps() {
+  return {
+    nowMs: NOW,
+    infos: {
+      low: { status: 'ok', usage: { sevenDay: { pct: 5, resetsAt: new Date(NOW + 2.5 * DAY).toISOString() } } },
+      high: { status: 'ok', usage: { sevenDay: { pct: 96, resetsAt: new Date(NOW + 4.5 * DAY).toISOString() } } },
+    },
+    resets: {},
+    history: [],
+    jobs: [],
+    desktopAccount: null,
+  };
+}
+
+const SELF = { exec: '/usr/bin/false-node', args: ['/x/keyflip.js'] };
+
+// ---- the supervisor ---------------------------------------------------------------------------------
+
+test('daemon: starts every part, restarts a service that exits, never doubles a periodic run, stops all', async function () {
+  const ctx = makeCtx();
+  const spawn = fakeSpawner();
+  const tm = fakeTimers();
+  const s = d.createSupervisor(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['refresh', 'refresh-due', 'runner', 'agent', 'usage'],
+    now: tm.now,
+    setTimer: tm.setTimer,
+    clearTimer: tm.clearTimer,
+  });
+  const snap = await s.start();
+  assert.deepStrictEqual(Object.keys(snap.parts), ['refresh', 'refresh-due', 'runner', 'agent', 'usage']);
+  Object.keys(snap.parts).forEach(function (n) {
+    assert.strictEqual(snap.parts[n].state, 'running', n);
+    assert.ok(snap.parts[n].pid > 0, n);
+  });
+  // each part runs the right command, marked with its part name
+  const argsOf = (n) => spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === n).args;
+  assert.deepStrictEqual(argsOf('runner'), ['/x/keyflip.js', 'run', 'serve']);
+  assert.deepStrictEqual(argsOf('agent'), ['/x/keyflip.js', 'agent', 'run']);
+  assert.deepStrictEqual(argsOf('usage'), ['/x/keyflip.js', 'quota', '--live', '--json']);
+  assert.deepStrictEqual(argsOf('refresh-due'), ['/x/keyflip.js', 'refresh', '--all', '--due']);
+  assert.match(argsOf('refresh')[0], /bin[/\\]keyflip-refresh\.js$/);
+  // the state file is what `daemon status` reads
+  assert.strictEqual(d.readState(ctx).parts.agent.state, 'running');
+
+  // a service that dies is restarted after its back-off
+  const agent1 = spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'agent');
+  agent1.exitWith(1);
+  assert.strictEqual(s.snapshot().parts.agent.state, 'waiting');
+  await tm.advance(5000);
+  const agent2 = spawn.spawned.filter((c) => c.env.KEYFLIP_DAEMON_PART === 'agent');
+  assert.strictEqual(agent2.length, 2, 'restarted once');
+  assert.strictEqual(s.snapshot().parts.agent.state, 'running');
+  assert.strictEqual(s.snapshot().parts.agent.restarts, 1);
+  assert.strictEqual(ledger.query(ctx, { kind: 'daemon.part' })[0].surface, 'agent');
+
+  // a periodic run still going is not started again when its cadence comes round
+  const usageRuns = () => spawn.spawned.filter((c) => c.env.KEYFLIP_DAEMON_PART === 'usage').length;
+  assert.strictEqual(usageRuns(), 1);
+  const usage1 = spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'usage');
+  usage1.exitWith(0);
+  assert.strictEqual(s.snapshot().parts.usage.state, 'waiting');
+  await tm.advance(30 * 60000);
+  assert.strictEqual(usageRuns(), 2, 'runs again on its cadence');
+
+  // stop: every running child gets SIGTERM, every part ends stopped, no timer is left behind
+  const live = spawn.spawned.filter((c) => c.alive);
+  const end = await s.stop({ waitMs: 1000 });
+  live.forEach(function (c) {
+    assert.deepStrictEqual(c.signals, ['SIGTERM']);
+  });
+  Object.keys(end.parts).forEach(function (n) {
+    assert.strictEqual(end.parts[n].state, 'stopped', n);
+  });
+  // timers left: only the hard-kill guards that were cleared on exit; nothing restarts after stop
+  const before = spawn.spawned.length;
+  await tm.advance(60 * 60000);
+  assert.strictEqual(spawn.spawned.length, before, 'nothing starts after stop');
+});
+
+test('daemon: a periodic run over its time limit is stopped; the back-off grows and is capped', async function () {
+  const ctx = makeCtx();
+  const spawn = fakeSpawner();
+  const tm = fakeTimers();
+  const s = d.createSupervisor(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['usage', 'runner'],
+    now: tm.now,
+    setTimer: tm.setTimer,
+    clearTimer: tm.clearTimer,
+  });
+  await s.start();
+  const usage = spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'usage');
+  await tm.advance(10 * 60000);
+  assert.deepStrictEqual(usage.signals, ['SIGTERM'], 'over its limit: stopped');
+  // the runner was up 10 min (a stable run: the back-off starts over at 5 s), then keeps failing at
+  // once: 5 s, 10 s, 20 s … capped at 10 min
+  const waits = [];
+  for (let i = 0; i < 9; i++) {
+    const r = spawn.spawned.filter((c) => c.env.KEYFLIP_DAEMON_PART === 'runner').pop();
+    r.exitWith(1);
+    waits.push(Date.parse(s.snapshot().parts.runner.nextRunAt) - tm.now());
+    await tm.advance(waits[waits.length - 1]);
+  }
+  assert.deepStrictEqual(waits, [5000, 5000, 10000, 20000, 40000, 80000, 160000, 320000, 600000]);
+  await s.stop({ waitMs: 10 });
+});
+
+test('daemon run: one per config dir, serves the UI on loopback, and stops its parts on the signal', async function () {
+  const ctx = makeCtx();
+  const spawn = fakeSpawner();
+  const ac = new AbortController();
+  let ready = null;
+  const p = d.run(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['runner', 'agent'],
+    port: 0,
+    signal: ac.signal,
+    stopWaitMs: 500,
+    uiDeps: {
+      quota: async () => [],
+      pace: async () => ({ accounts: [], next: null, desktop: null }),
+      loginNotices: () => [],
+    },
+    onReady: function (x) {
+      ready = x;
+    },
+  });
+  while (!ready) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(ready.ui && ready.ui.url, 'UI served');
+  const st = d.status(ctx, { run: () => ({ code: 1, stdout: '' }), platform: 'linux' });
+  assert.strictEqual(st.alive, true);
+  assert.strictEqual(st.ui.url, ready.ui.url);
+  // a second supervisor on a config dir another live daemon holds does not start
+  const other = makeCtx();
+  fs.writeFileSync(d.statePath(other), JSON.stringify({ pid: process.ppid, parts: {} }));
+  const again = await d.run(other, { spawn: spawn, self: SELF, parts: ['runner'], port: 0, signal: ac.signal });
+  assert.deepStrictEqual([again.ok, again.reason], [false, 'already running']);
+  ac.abort();
+  const r = await p;
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.parts.runner.state, 'stopped');
+  assert.strictEqual(r.parts.agent.state, 'stopped');
+  assert.strictEqual(fs.existsSync(d.statePath(ctx)), false, 'state file removed on a clean stop');
+  const kinds = ledger.query(ctx, {}).map((e) => e.kind);
+  assert.ok(kinds.indexOf('daemon.start') !== -1 && kinds.indexOf('daemon.stop') !== -1);
+});
+
+// ---- launchd: start folds the separate jobs in, stop gives them back ---------------------------------
+
+test('daemon start/stop: folds the loaded legacy jobs (-w) and loads exactly those again on stop', function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const la = path.join(ctx.home, 'Library', 'LaunchAgents');
+  fs.mkdirSync(la, { recursive: true });
+  ['com.keyflip.refresh-daemon', 'com.keyflip.refresh', 'com.keyflip.conv-index', 'com.keyflip.autoswitch'].forEach(
+    function (l) {
+      fs.writeFileSync(path.join(la, l + '.plist'), '<plist/>');
+    },
+  );
+  const loadedSet = new Set(['com.keyflip.refresh-daemon', 'com.keyflip.conv-index', 'com.keyflip.autoswitch']);
+  const calls = [];
+  const run = function (cmd, args) {
+    calls.push([cmd].concat(args).join(' '));
+    if (cmd === 'launchctl' && args[0] === 'list')
+      return loadedSet.has(args[1]) ? { code: 0, stdout: '"Label" = "' + args[1] + '";' } : { code: 113, stdout: '' };
+    if (cmd === 'launchctl' && args[0] === 'unload') loadedSet.delete(path.basename(args[args.length - 1], '.plist'));
+    if (cmd === 'launchctl' && args[0] === 'load') loadedSet.add(path.basename(args[args.length - 1], '.plist'));
+    return { code: 0, stdout: '' };
+  };
+  const script = path.join(ctx.home, 'keyflip.js');
+  fs.writeFileSync(script, '');
+  const r = d.start(ctx, { run: run, platform: 'darwin', script: script, execPath: process.execPath });
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  assert.deepStrictEqual(r.folded.sort(), [
+    'com.keyflip.conv-index',
+    'com.keyflip.refresh',
+    'com.keyflip.refresh-daemon',
+  ]);
+  assert.strictEqual(r.autoswitch, 'left alone');
+  assert.ok(calls.indexOf('launchctl unload -w ' + path.join(la, 'com.keyflip.refresh-daemon.plist')) !== -1);
+  assert.ok(!calls.some((c) => /unload.*autoswitch/.test(c)), 'the autoswitch service is never touched');
+  assert.ok(calls.indexOf('launchctl load -w ' + d.plistPath(ctx.home)) !== -1);
+  const plist = fs.readFileSync(d.plistPath(ctx.home), 'utf8');
+  assert.match(plist, /<string>dev\.keyflip\.daemon<\/string>/);
+  assert.match(plist, /<string>daemon<\/string>\s*<string>run<\/string>/);
+  assert.match(plist, /KeepAlive/);
+  // conv-index was scheduled, so the daemon now runs it too
+  assert.ok(d.partNames(ctx).indexOf('conv-index') !== -1);
+  // a legacy job still loaded next to the daemon is reported as doubled work
+  const stop = d.stop(ctx, { run: run });
+  assert.strictEqual(stop.existed, true);
+  assert.deepStrictEqual(stop.restored.sort(), ['com.keyflip.conv-index', 'com.keyflip.refresh-daemon']);
+  assert.ok(!stop.restored.includes('com.keyflip.refresh'), 'a job that was not loaded stays unloaded');
+  assert.strictEqual(fs.existsSync(d.plistPath(ctx.home)), false);
+  assert.strictEqual(d.readRecord(ctx), null);
+  // off macOS: says so, changes nothing
+  const lin = d.start(makeCtx(), { run: run, platform: 'linux' });
+  assert.strictEqual(lin.reason, 'unsupported');
+});
+
+// ---- no model reachable: the deterministic parts still run -----------------------------------------
+
+test('agent: with no model reachable anywhere, renew and quota still run and the summary waits', async function () {
+  const ctx = seed(['low', 'high']);
+  config.set(ctx, 'agent.summaryHour', 0); // the summary is due at any hour, whatever the test machine's zone
+  let renewed = 0;
+  let posts = 0;
+  const t = await sup.tick(ctx, {
+    nowMs: NOW,
+    health: async () => ({ rows: [], notices: [] }),
+    renew: async function () {
+      renewed++;
+      return { renewals: [{ account: 'low' }] };
+    },
+    syncBack: () => [],
+    syncForward: () => [],
+    jobs: async () => [],
+    pace: (c) => pace.pace(c, paceDeps()),
+    useModel: true,
+    // every source refuses: keysmith has no profile, ollama is off, claude-api has no profile
+    post: async function () {
+      posts++;
+      throw new Error('should not be called');
+    },
+  });
+  assert.strictEqual(renewed, 1);
+  assert.strictEqual(t.steps.renew, 'ok');
+  assert.strictEqual(t.steps.pace, 'ok');
+  assert.strictEqual(t.next.account, 'low');
+  assert.match(t.steps.model, /^unreachable: keysmith: no provider profile 'keysmith-agent'/);
+  assert.match(t.steps.model, /ollama: agent\.ollamaModel is not set/);
+  assert.match(t.steps.model, /claude-api: no provider profile 'claude-api'/);
+  assert.strictEqual(posts, 0);
+  // the daily summary is written with the facts; its wording waits for a model
+  assert.strictEqual(t.steps.summary, 'ok');
+  assert.strictEqual(t.summary.model, null);
+  assert.ok(t.summary.waiting);
+  const text = fs.readFileSync(t.summary.file, 'utf8');
+  assert.match(text, /low: used 5%/);
+  assert.ok(!/example\.test/.test(text), 'no email in the summary');
+  assert.strictEqual(ledger.query(ctx, { kind: 'agent.summary' })[0].result, 'facts-only');
+  // the next tick the same day tries the wording again (the model is still down: facts stay)
+  const t2 = await sup.tick(ctx, {
+    nowMs: NOW + 600000,
+    health: async () => ({ rows: [], notices: [] }),
+    renew: async () => ({ renewals: [] }),
+    syncBack: () => [],
+    syncForward: () => [],
+    jobs: async () => [],
+    pace: (c) => pace.pace(c, paceDeps()),
+    useModel: true,
+    summarize: async () => ({ ok: true, text: 'All quiet; low takes new work.', model: 'cheap' }),
+    ask: async () => ({ ok: false, reason: 'down' }),
+  });
+  assert.strictEqual(t2.summary.model, 'cheap');
+  assert.match(fs.readFileSync(t2.summary.file, 'utf8'), /^All quiet; low takes new work\./);
+});
+
+test('agent model: keysmith first, then the local model, then a Claude API key; never a subscription token', async function () {
+  const ctx = seed([]);
+  fs.mkdirSync(path.join(ctx.configDir, 'providers'), { recursive: true });
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'providers', 'keysmith-agent.json'),
+    JSON.stringify({ name: 'keysmith-agent', baseUrl: 'http://127.0.0.1:8787' }),
+  );
+  ctx.store.setProfile('provider__keysmith-agent', 'ks-test-key');
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'providers', 'claude-api.json'),
+    JSON.stringify({ name: 'claude-api', baseUrl: 'https://api.anthropic.com' }),
+  );
+  ctx.store.setProfile('provider__claude-api', 'sk-ant-oat01-subscriptiontokenvalue');
+  config.set(ctx, 'agent.ollamaModel', 'qwen3:8b');
+  const urls = [];
+  const post = async function (url, body, headers) {
+    urls.push(url + ' ' + body.model + ' ' + (headers.authorization ? 'key' : 'nokey'));
+    if (/8787/.test(url)) throw new Error('llm endpoint unreachable (connect ECONNREFUSED)');
+    return { choices: [{ message: { content: 'put new work on low' } }] };
+  };
+  const r = await agentmodel.complete(ctx, 'sys', 'table', { post: post });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.via, 'ollama');
+  assert.strictEqual(r.model, 'qwen3:8b');
+  assert.deepStrictEqual(urls, [
+    'http://127.0.0.1:8787/v1/chat/completions cheap key',
+    'http://127.0.0.1:11434/v1/chat/completions qwen3:8b nokey',
+  ]);
+  // the Claude API candidate holding a subscription token is refused before any call
+  const list = await agentmodel.candidates(ctx);
+  const api = list.find((c) => c.name === 'claude-api');
+  assert.strictEqual(api.ok, false);
+  assert.match(api.reason, /subscription OAuth token/);
+  // the agent's advice goes through the same chain
+  const a = await sup.askModel(ctx, 'table', { post: post });
+  assert.deepStrictEqual([a.ok, a.via, a.text], [true, 'ollama', 'put new work on low']);
+});
+
+// ---- skills and the tool permission model ----------------------------------------------------------
+
+test('skills: the task skills load with their allowed tools; keyflip skill is the base', function () {
+  const ctx = makeCtx();
+  const s = skills.load(ctx);
+  assert.ok(s.base && s.base.name, 'the keyflip skill');
+  ['collect-quotas', 'renew-logins', 'desktop-move', 'daily-summary'].forEach(function (n) {
+    assert.ok(s.tasks[n], n);
+    assert.ok(s.tasks[n].allowedTools.length, n + ' names its tools');
+  });
+  // every tool a shipped skill names exists in the registry and is permitted
+  const reg = toolloop.registry(ctx, {});
+  Object.keys(s.tasks).forEach(function (n) {
+    s.tasks[n].allowedTools.forEach(function (t) {
+      assert.ok(toolloop.permitted(s.tasks[n], reg, t).ok, n + ': ' + t);
+    });
+  });
+  // an owner skill overrides by name
+  const dir = path.join(ctx.configDir, 'agent-skills', 'daily-summary');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, 'SKILL.md'),
+    '---\nname: daily-summary\ndescription: mine\nallowed-tools: notices\n---\nbody',
+  );
+  const s2 = skills.load(ctx);
+  assert.strictEqual(s2.tasks['daily-summary'].origin, 'owner');
+  assert.deepStrictEqual(s2.tasks['daily-summary'].allowedTools, ['notices']);
+});
+
+test('tool loop: allowed tools run, others are denied, no tool can spend money or move the app', async function () {
+  const ctx = makeCtx();
+  fs.mkdirSync(path.join(ctx.configDir, 'providers'), { recursive: true });
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'providers', 'keysmith-agent.json'),
+    JSON.stringify({ name: 'keysmith-agent', baseUrl: 'http://127.0.0.1:8787' }),
+  );
+  ctx.store.setProfile('provider__keysmith-agent', 'ks-test-key');
+  let turn = 0;
+  const seenTools = [];
+  const post = async function (url, body) {
+    turn++;
+    seenTools.push((body.tools || []).map((t) => t.function.name).sort());
+    if (turn === 1)
+      return {
+        choices: [
+          {
+            message: {
+              content: null,
+              tool_calls: [
+                { id: 'a', function: { name: 'pace', arguments: '{}' } },
+                { id: 'b', function: { name: 'renew_logins', arguments: '{}' } },
+                { id: 'c', function: { name: 'failover_on', arguments: '{}' } },
+                { id: 'd', function: { name: 'desktop_recommend', arguments: '{"to":"low","reason":"5% used"}' } },
+              ],
+            },
+          },
+        ],
+      };
+    return { choices: [{ message: { content: 'move the app to low' } }] };
+  };
+  let renewed = 0;
+  const r = await toolloop.runSkill(ctx, {
+    skill: 'desktop-move',
+    post: post,
+    deps: {
+      pace: async () => ({ accounts: [], next: null, desktop: { action: 'move', to: 'low' } }),
+      renew: async () => {
+        renewed++;
+        return {};
+      },
+    },
+  });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.text, 'move the app to low');
+  assert.deepStrictEqual(seenTools[0], ['desktop_recommend', 'notices', 'pace']);
+  assert.deepStrictEqual(
+    r.calls.map((c) => c.tool + ':' + c.result),
+    [
+      'pace:ok',
+      'renew_logins:denied: not in the skill allowed-tools',
+      'failover_on:denied: unknown tool',
+      'desktop_recommend:ok',
+    ],
+  );
+  assert.strictEqual(renewed, 0);
+  // the recommendation is a notice for a person, not a move
+  const n = needshuman.list(ctx);
+  assert.strictEqual(n.length, 1);
+  assert.strictEqual(n[0].kind, 'desktop-move');
+  assert.match(n[0].fix, /keyflip switch low/);
+  // no registered tool is of a money class
+  const reg = toolloop.registry(ctx, {});
+  Object.keys(reg).forEach(function (k) {
+    assert.ok(['read', 'recommend', 'renew'].indexOf(reg[k].risk) !== -1, k);
+  });
+});
+
+// ---- the browser step that meets a person-only page -------------------------------------------------
+
+test('needs human: a sign-in or CAPTCHA page stops the browser reading and writes a notice', async function () {
+  assert.strictEqual(needshuman.classify({ text: '<form><input type="password" name="p"></form>' }), 'password');
+  assert.strictEqual(
+    needshuman.classify({ text: '<title>Just a moment...</title><div class="cf-turnstile">' }),
+    'captcha',
+  );
+  assert.strictEqual(needshuman.classify({ url: 'https://claude.ai/login?returnTo=/settings' }), 'password');
+  assert.strictEqual(needshuman.classify({ text: 'Authorize access to your account' }), 'oauth-consent');
+  assert.strictEqual(
+    needshuman.classify({ text: '{"error":"password required"}', contentType: 'application/json' }),
+    null,
+  );
+  assert.strictEqual(needshuman.classify({ text: '<html>usage</html>' }), null);
+
+  const ctx = makeCtx();
+  const findSession = () => ({ cookie: 'sessionKey=x', org: 'org-1' });
+  const html = (status, body, url) => ({
+    ok: status < 300,
+    status: status,
+    url: url,
+    headers: { get: (k) => (k === 'content-type' ? 'text/html; charset=utf-8' : null) },
+    text: async () => body,
+    json: async () => {
+      throw new Error('not json');
+    },
+  });
+  // Cloudflare's bot check
+  const r1 = await resetread.webUsage(ctx, 'low', {
+    findSession: findSession,
+    webFetch: async () =>
+      html(403, '<title>Just a moment...</title><script src="https://challenges.cloudflare.com/x"></script>'),
+  });
+  assert.strictEqual(r1.usage, null);
+  assert.strictEqual(r1.needsHuman, 'captcha');
+  // a redirect to the sign-in page (200, HTML)
+  let filled = false;
+  const r2 = await resetread.webUsage(ctx, 'high', {
+    findSession: findSession,
+    webFetch: async function (url, opts) {
+      if (opts && opts.method && opts.method !== 'GET') filled = true;
+      return html(200, '<h1>Log in</h1><input type="password">', 'https://claude.ai/login');
+    },
+  });
+  assert.strictEqual(r2.needsHuman, 'password');
+  assert.strictEqual(filled, false, 'nothing is posted to the sign-in page');
+  const list = needshuman.list(ctx);
+  assert.deepStrictEqual(list.map((n) => n.account + ':' + n.kind).sort(), ['high:password', 'low:captcha']);
+  assert.ok(list.every((n) => /will not type, solve or approve/.test(n.text)));
+  const ev = ledger.query(ctx, { kind: 'needs-human' });
+  assert.strictEqual(ev.length, 2);
+  // the same page again the same day: one notice, counted, no new ledger line
+  await resetread.webUsage(ctx, 'low', {
+    findSession: findSession,
+    webFetch: async () => html(403, '<div class="cf-turnstile"></div>'),
+  });
+  assert.strictEqual(needshuman.list(ctx).find((n) => n.account === 'low').count, 2);
+  assert.strictEqual(ledger.query(ctx, { kind: 'needs-human' }).length, 2);
+  // an ordinary failure is not a notice
+  const r3 = await resetread.webUsage(makeCtx(), 'x', {
+    findSession: findSession,
+    webFetch: async () => ({
+      ok: false,
+      status: 500,
+      headers: { get: () => 'application/json' },
+      text: async () => '{}',
+    }),
+  });
+  assert.strictEqual(r3.needsHuman, undefined);
+  assert.match(r3.reason, /answered 500/);
+});
+
+// ---- the UI data endpoint --------------------------------------------------------------------------
+
+function get(url, headers, method) {
+  return new Promise(function (resolve, reject) {
+    const u = new URL(url);
+    const req = http.request(
+      { hostname: u.hostname, port: u.port, path: u.pathname, method: method || 'GET', headers: headers || {} },
+      function (res) {
+        let b = '';
+        res.on('data', (c) => (b += c));
+        res.on('end', () => resolve({ status: res.statusCode, body: b, type: res.headers['content-type'] }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('ui: GET /api/state returns quota, pace and notices; loopback only; read-only', async function () {
+  const ctx = seed(['low', 'high']);
+  needshuman.raise(ctx, {
+    key: 'k1',
+    source: 'browser',
+    kind: 'captcha',
+    account: 'low',
+    text: 'a CAPTCHA',
+    fix: 'sign in',
+  });
+  const deps = {
+    quota: async () => [{ tool: 'claude', account: 'low', pool: '7d', used: 5, resetsAt: null, source: 'cached' }],
+    pace: (c) => pace.pace(c, paceDeps()),
+    loginNotices: () => [
+      { key: 'claude-cli/high/cli', account: 'high', text: 'Claude CLI — high needs you now', fix: 'keyflip add high' },
+    ],
+  };
+  const data = await d.uiData(ctx, deps);
+  assert.deepStrictEqual(data.quota[0], {
+    tool: 'claude',
+    account: 'low',
+    pool: '7d',
+    used: 5,
+    resetsAt: null,
+    source: 'cached',
+    reason: null,
+  });
+  assert.strictEqual(data.pace.next.account, 'low');
+  assert.ok(data.pace.accounts.find((a) => a.account === 'high').recommendation);
+  assert.deepStrictEqual(
+    data.notices.map((n) => n.kind),
+    ['captcha', 'login'],
+  );
+  assert.ok(!/@example\.test/.test(JSON.stringify(data)), 'no email address in the data');
+
+  const ui = await d.serveUi(ctx, { port: 0, deps: deps });
+  try {
+    const r = await get(ui.url + '/api/state');
+    assert.strictEqual(r.status, 200);
+    assert.match(r.type, /application\/json/);
+    const j = JSON.parse(r.body);
+    assert.ok(Array.isArray(j.quota) && j.pace && Array.isArray(j.notices));
+    const page = await get(ui.url + '/');
+    assert.strictEqual(page.status, 200);
+    assert.ok(!/<button|<form/i.test(page.body), 'the page has no buttons or forms');
+    assert.strictEqual((await get(ui.url + '/api/state', { host: 'evil.example' })).status, 403);
+    assert.strictEqual((await get(ui.url + '/api/state', {}, 'POST')).status, 405);
+  } finally {
+    await new Promise((r) => ui.server.close(r));
+  }
+});
+
+// ---- status, the CLI and doctor --------------------------------------------------------------------
+
+test('daemon status / doctor: not installed is said plainly; a dead daemon is a problem', async function () {
+  const ctx = makeCtx();
+  const out = [];
+  const io = {
+    JSON_MODE: false,
+    print: (s) => out.push(s),
+    jsonOut: (o) => out.push(JSON.stringify(o)),
+    fail: (s) => out.push('FAIL ' + s),
+  };
+  const noLaunchd = { run: () => ({ code: 1, stdout: '' }), platform: 'linux' };
+  await daemoncli.daemonCli(ctx, ['status'], io, { launchd: noLaunchd });
+  assert.match(out[0], /not running/);
+  assert.ok(
+    out.some((l) => /^ {2}agent {7}down/.test(l)),
+    out.join('\n'),
+  );
+
+  let r = await doctor.diagnose(ctx, { platform: 'linux' });
+  let c = r.checks.find((x) => x.name === 'daemon');
+  assert.ok(c, 'doctor has a daemon section');
+  assert.strictEqual(c.ok, null);
+  assert.match(c.fix, /keyflip daemon start/);
+
+  // installed (plist on disk) but no live process
+  const dctx = makeCtx({ platform: 'darwin' });
+  fs.mkdirSync(path.dirname(d.plistPath(dctx.home)), { recursive: true });
+  fs.writeFileSync(d.plistPath(dctx.home), '<plist/>');
+  r = await doctor.diagnose(dctx, { platform: 'darwin' });
+  c = r.checks.find((x) => x.name === 'daemon');
+  assert.strictEqual(c.ok, false);
+  assert.match(c.detail, /installed but not running/);
+
+  // notices show in status and clear by key
+  needshuman.raise(ctx, { key: 'k9', source: 'browser', kind: 'password', text: 'sign-in page' });
+  out.length = 0;
+  await daemoncli.daemonCli(ctx, ['notices'], io, {});
+  assert.match(out[0], /k9/);
+  out.length = 0;
+  await daemoncli.daemonCli(ctx, ['clear', 'k9'], io, {});
+  assert.deepStrictEqual(out, ['cleared k9']);
+  assert.strictEqual(needshuman.list(ctx).length, 0);
+});

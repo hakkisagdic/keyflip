@@ -1,0 +1,955 @@
+// keyflipd: ONE supervisor for all of keyflip's background work, so no Claude session has to collect
+// quotas, renew logins or watch accounts. One launchd agent (dev.keyflip.daemon) runs `keyflip daemon
+// run`, which starts and watches its parts as child processes:
+//
+//   refresh      service   the refresh daemon (bin/keyflip-refresh.js): expiry watch, renewals, notices
+//   refresh-due  periodic  `keyflip refresh --all --due` every 15 min (was com.keyflip.refresh)
+//   runner       service   `keyflip run serve`: the job runner and its critical locks
+//   agent        service   `keyflip agent run`: health, renewals, quota, pace, the model's advice, the
+//                          daily summary (its model comes from agentmodel.js, never a subscription)
+//   usage        periodic  `keyflip quota --live --json` every daemon.usageMinutes: every provider's usage
+//   conv-index   periodic  `keyflip conv index …` every daemon.convMinutes (only when it was scheduled)
+//
+// A service that exits is restarted with a back-off (5 s doubling to 10 min; reset after 10 min up). A
+// periodic part runs at start and then on its cadence; a run still going is never doubled, and a run
+// over its time limit is stopped. Each part writes to its own log (<configDir>/daemon/logs/<part>.log).
+//
+// `keyflip daemon start` installs dev.keyflip.daemon and folds the separate launchd jobs into it: each
+// one that is loaded is unloaded with -w (so it does not come back at login next to the daemon) and
+// recorded; `keyflip daemon stop` unloads the daemon and loads exactly those jobs again. The autoswitch
+// service (com.keyflip.autoswitch) is left alone: its desktop actions stay with it, behind the switch
+// gate; the daemon never quits or reopens an app.
+//
+// The daemon also serves a read-only page and data endpoint on loopback (daemon.port, default 47821):
+// GET /api/state -> quota, pace, notices, parts. Nothing there spends money or changes anything.
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import http from 'http';
+import { spawn as nodeSpawn } from 'child_process';
+import { fileURLToPath } from 'url';
+import * as _config from './config.js';
+import * as ledger from './ledger.js';
+import * as selfbin from './selfbin.js';
+import * as needshuman from './needshuman.js';
+import { atomicWrite } from './fsutil.js';
+import { run as execRun } from './exec.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const LABEL = 'dev.keyflip.daemon';
+const STATE_FILE = 'daemon-state.json';
+const RECORD_FILE = 'daemon.json';
+const AUTOSWITCH_LABEL = 'com.keyflip.autoswitch';
+const BACKOFF_MIN_MS = 5000;
+const BACKOFF_MAX_MS = 10 * 60000;
+const STABLE_MS = 10 * 60000;
+const STOP_WAIT_MS = 15000;
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
+
+const PARTS = {
+  refresh: {
+    kind: 'service',
+    legacy: ['com.keyflip.refresh-daemon'],
+    does: 'the refresh daemon: watches every login and renews what is about to expire',
+    argv: function () {
+      return { exec: selfbin.nodePath(), args: [path.join(__dirname, '..', 'bin', 'keyflip-refresh.js')] };
+    },
+  },
+  'refresh-due': {
+    kind: 'periodic',
+    legacy: ['com.keyflip.refresh'],
+    every: function () {
+      return 15;
+    },
+    timeoutMin: 10,
+    does: 'renews every stored token that is due (keyflip refresh --all --due)',
+    args: ['refresh', '--all', '--due'],
+  },
+  runner: {
+    kind: 'service',
+    legacy: ['dev.keyflip.runner'],
+    does: 'the job runner: starts queued jobs, records exits and critical locks',
+    args: ['run', 'serve'],
+  },
+  agent: {
+    kind: 'service',
+    legacy: ['dev.keyflip.agent'],
+    does: "keyflip's own agent: health, renewals, quota, pace, advice and the daily summary",
+    args: ['agent', 'run'],
+  },
+  usage: {
+    kind: 'periodic',
+    legacy: [],
+    every: function (ctx) {
+      return Number(cfg(ctx, 'daemon.usageMinutes', 30));
+    },
+    timeoutMin: 10,
+    does: "reads every provider's usage so `keyflip quota` stays current",
+    args: ['quota', '--live', '--json'],
+  },
+  'conv-index': {
+    kind: 'periodic',
+    legacy: ['com.keyflip.conv-index'],
+    optional: true,
+    every: function (ctx) {
+      return Number(cfg(ctx, 'daemon.convMinutes', 30));
+    },
+    timeoutMin: 60,
+    does: 'keeps every local chat searchable (keyflip conv index)',
+    argv: async function (ctx, self) {
+      const schedule = await import('./schedule.js');
+      const c = schedule.convCommand({ configDir: ctx.configDir });
+      // the same command, run by the daemon's own keyflip
+      const i = c.args.indexOf('conv');
+      return { exec: self.exec, args: self.args.concat(i === -1 ? ['conv', 'index'] : c.args.slice(i)) };
+    },
+  },
+};
+
+function cfg(ctx, key, def) {
+  try {
+    const v = _config.get(ctx, key);
+    return v === undefined || v === null || v === '' ? def : v;
+  } catch {
+    return def;
+  }
+}
+
+function readJson(p) {
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function statePath(ctx) {
+  return path.join(ctx.configDir, STATE_FILE);
+}
+function recordPath(ctx) {
+  return path.join(ctx.configDir, RECORD_FILE);
+}
+function logDir(ctx) {
+  return path.join(ctx.configDir, 'daemon', 'logs');
+}
+function partLog(ctx, name) {
+  return path.join(logDir(ctx), name + '.log');
+}
+function plistPath(home) {
+  return path.join(home || os.homedir(), 'Library', 'LaunchAgents', LABEL + '.plist');
+}
+function serviceLog(home) {
+  return path.join(home || os.homedir(), 'Library', 'Logs', 'keyflip-daemon.log');
+}
+function legacyPlist(home, label) {
+  return path.join(home || os.homedir(), 'Library', 'LaunchAgents', label + '.plist');
+}
+
+function readState(ctx) {
+  return readJson(statePath(ctx));
+}
+function readRecord(ctx) {
+  return readJson(recordPath(ctx));
+}
+
+function pidAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !!e && e.code === 'EPERM';
+  }
+}
+
+/** The parts this daemon runs: daemon.parts, plus the optional ones `daemon start` folded in. */
+function partNames(ctx) {
+  const want = String(cfg(ctx, 'daemon.parts', 'refresh,refresh-due,runner,agent,usage'))
+    .split(',')
+    .map(function (s) {
+      return s.trim();
+    })
+    .filter(Boolean);
+  const rec = readRecord(ctx);
+  ((rec && rec.extraParts) || []).forEach(function (p) {
+    if (want.indexOf(p) === -1) want.push(p);
+  });
+  return want.filter(function (p, i, a) {
+    return PARTS[p] && a.indexOf(p) === i;
+  });
+}
+
+// How the daemon runs keyflip itself: the same node and script that run the daemon.
+function selfArgv(opts) {
+  if (opts && opts.self) return opts.self;
+  return { exec: process.execPath, args: [path.join(__dirname, '..', 'bin', 'keyflip.js')] };
+}
+
+async function argvOf(ctx, name, self) {
+  const p = PARTS[name];
+  if (p.argv) return await p.argv(ctx, self);
+  return { exec: self.exec, args: self.args.concat(p.args) };
+}
+
+function openLog(ctx, name) {
+  const file = partLog(ctx, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  try {
+    if (fs.statSync(file).size > LOG_MAX_BYTES) fs.renameSync(file, file + '.1');
+  } catch {
+    /* no log yet */
+  }
+  return fs.openSync(file, 'a', 0o600);
+}
+
+/**
+ * The supervisor. opts: spawn (inject), self ({exec,args}), parts (names), now(), setTimer/clearTimer
+ * (inject), env. Returns { start(), stop(), snapshot() }.
+ */
+function createSupervisor(ctx, opts) {
+  opts = opts || {};
+  const spawnFn = opts.spawn || nodeSpawn;
+  const self = selfArgv(opts);
+  const names = opts.parts || partNames(ctx);
+  const now =
+    opts.now ||
+    function () {
+      return Date.now();
+    };
+  const setTimer = opts.setTimer || setTimeout;
+  const clearTimer = opts.clearTimer || clearTimeout;
+  const parts = {};
+  let stopping = false;
+  let startedAt = null;
+  names.forEach(function (n) {
+    parts[n] = {
+      name: n,
+      kind: PARTS[n].kind,
+      state: 'idle',
+      child: null,
+      pid: null,
+      startedAtMs: null,
+      restarts: 0,
+      fails: 0,
+      runs: 0,
+      lastExit: null,
+      lastRunAt: null,
+      nextRunAt: null,
+      timer: null,
+      killTimer: null,
+      everyMinutes: PARTS[n].kind === 'periodic' ? PARTS[n].every(ctx) : null,
+    };
+  });
+
+  function iso(ms) {
+    return ms ? new Date(ms).toISOString() : null;
+  }
+
+  function snapshot() {
+    const out = {};
+    Object.keys(parts).forEach(function (n) {
+      const p = parts[n];
+      out[n] = {
+        kind: p.kind,
+        state: p.state,
+        pid: p.pid,
+        startedAt: iso(p.startedAtMs),
+        restarts: p.restarts,
+        runs: p.runs,
+        lastExit: p.lastExit,
+        lastRunAt: iso(p.lastRunAt),
+        nextRunAt: iso(p.nextRunAt),
+        everyMinutes: p.everyMinutes,
+      };
+    });
+    return {
+      schemaVersion: 1,
+      label: LABEL,
+      pid: process.pid,
+      startedAt: iso(startedAt),
+      at: iso(now()),
+      stopping: stopping,
+      parts: out,
+    };
+  }
+
+  function save() {
+    if (opts.noState) return;
+    try {
+      atomicWrite(statePath(ctx), JSON.stringify(snapshot(), null, 2) + '\n', 0o600);
+    } catch {
+      /* a full disk must not stop the parts */
+    }
+  }
+
+  function note(name, result, reason) {
+    try {
+      ledger.append(ctx, {
+        kind: 'daemon.part',
+        tool: 'keyflip',
+        surface: name,
+        result: result,
+        reason: reason ? String(reason).slice(0, 200) : undefined,
+      });
+    } catch {
+      /* best effort */
+    }
+  }
+
+  async function launch(p) {
+    if (stopping || p.child) return;
+    let c;
+    let fd = null;
+    try {
+      c = await argvOf(ctx, p.name, self);
+      fd = opts.spawn ? 'ignore' : openLog(ctx, p.name);
+    } catch (e) {
+      p.state = 'failed';
+      p.lastExit = { code: null, signal: null, at: iso(now()), error: String((e && e.message) || e).slice(0, 200) };
+      save();
+      return scheduleNext(p, true);
+    }
+    if (stopping) return;
+    let child;
+    try {
+      child = spawnFn(c.exec, c.args, {
+        stdio: ['ignore', fd, fd],
+        env: Object.assign({}, opts.env || process.env, { KEYFLIP_DAEMON_PART: p.name }),
+        detached: false,
+      });
+    } catch (e) {
+      child = null;
+      p.lastExit = { code: null, signal: null, at: iso(now()), error: String((e && e.message) || e).slice(0, 200) };
+    } finally {
+      if (typeof fd === 'number') {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    if (!child) {
+      p.state = 'failed';
+      save();
+      return scheduleNext(p, true);
+    }
+    p.child = child;
+    p.pid = child.pid || null;
+    p.startedAtMs = now();
+    p.state = 'running';
+    p.runs++;
+    if (p.kind === 'periodic') {
+      p.lastRunAt = p.startedAtMs;
+      const lim = (PARTS[p.name].timeoutMin || 10) * 60000;
+      p.killTimer = setTimer(function () {
+        if (p.child === child) {
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            /* gone */
+          }
+        }
+      }, lim);
+    }
+    child.on('error', function () {
+      /* the exit handler records it */
+    });
+    child.once('exit', function (code, signal) {
+      if (p.child !== child) return;
+      if (p.killTimer) clearTimer(p.killTimer);
+      p.killTimer = null;
+      const upMs = now() - (p.startedAtMs || now());
+      p.child = null;
+      p.pid = null;
+      p.lastExit = { code: code, signal: signal || null, at: iso(now()) };
+      if (stopping) {
+        p.state = 'stopped';
+        save();
+        if (p.onStopped) p.onStopped();
+        return;
+      }
+      if (p.kind === 'service') {
+        p.restarts++;
+        p.fails = upMs >= STABLE_MS ? 0 : p.fails + 1;
+        note(p.name, 'exited', 'code ' + code + (signal ? ' signal ' + signal : '') + '; restarting');
+        scheduleNext(p, true);
+      } else {
+        if (code !== 0) note(p.name, 'failed', 'code ' + code + (signal ? ' signal ' + signal : ''));
+        scheduleNext(p, false);
+      }
+      save();
+    });
+    save();
+  }
+
+  function scheduleNext(p, failed) {
+    if (stopping) return;
+    let ms;
+    if (p.kind === 'service') {
+      ms = Math.min(BACKOFF_MAX_MS, BACKOFF_MIN_MS * Math.pow(2, Math.max(0, p.fails - 1)));
+      p.state = 'waiting';
+    } else {
+      ms = (p.everyMinutes || 30) * 60000;
+      if (failed) ms = Math.min(ms, BACKOFF_MAX_MS);
+      p.state = 'waiting';
+    }
+    p.nextRunAt = now() + ms;
+    p.timer = setTimer(function () {
+      p.timer = null;
+      launch(p);
+    }, ms);
+    save();
+  }
+
+  async function start() {
+    startedAt = now();
+    for (const n of Object.keys(parts)) await launch(parts[n]);
+    save();
+    return snapshot();
+  }
+
+  function stop(o) {
+    o = o || {};
+    stopping = true;
+    const waits = [];
+    Object.keys(parts).forEach(function (n) {
+      const p = parts[n];
+      if (p.timer) clearTimer(p.timer);
+      if (p.killTimer) clearTimer(p.killTimer);
+      p.timer = null;
+      p.killTimer = null;
+      p.nextRunAt = null;
+      if (!p.child) {
+        p.state = 'stopped';
+        return;
+      }
+      const child = p.child;
+      waits.push(
+        new Promise(function (resolve) {
+          p.onStopped = resolve;
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            resolve();
+          }
+          const hard = setTimer(function () {
+            if (p.child === child) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                /* gone */
+              }
+            }
+            resolve();
+          }, o.waitMs || STOP_WAIT_MS);
+          const prevDone = p.onStopped;
+          p.onStopped = function () {
+            clearTimer(hard);
+            prevDone();
+          };
+        }),
+      );
+    });
+    save();
+    return Promise.all(waits).then(function () {
+      save();
+      return snapshot();
+    });
+  }
+
+  return { start: start, stop: stop, snapshot: snapshot, parts: parts };
+}
+
+// ---- the data endpoint and page ---------------------------------------------------------------------
+
+/** Everything the UI shows, from local caches only (no network, no Keychain). Never throws. */
+async function uiData(ctx, deps) {
+  deps = deps || {};
+  const out = { at: new Date().toISOString(), daemon: null, quota: null, pace: null, notices: [], agent: null };
+  try {
+    const st = readState(ctx);
+    out.daemon = st && pidAlive(st.pid) ? { pid: st.pid, startedAt: st.startedAt, parts: st.parts } : null;
+  } catch {
+    out.daemon = null;
+  }
+  try {
+    const rows = deps.quota ? await deps.quota(ctx) : await (await import('./quotatable.js')).buildRows(ctx, {});
+    out.quota = (rows || []).map(function (r) {
+      return {
+        tool: r.tool,
+        account: r.account,
+        pool: r.pool || null,
+        used: r.used === undefined ? null : r.used,
+        resetsAt: r.resetsAt || null,
+        source: r.source || null,
+        reason: r.reason || null,
+      };
+    });
+  } catch (e) {
+    out.quota = { error: String((e && e.message) || e).slice(0, 200) };
+  }
+  try {
+    const p = deps.pace ? await deps.pace(ctx) : await (await import('./pace.js')).pace(ctx, { cached: true });
+    out.pace = {
+      accounts: (p.accounts || []).map(function (r) {
+        return {
+          account: r.account,
+          used: r.used,
+          hoursToReset: r.hoursToReset,
+          burnPerHour: r.burnPerHour,
+          recommendation: r.recommendation,
+        };
+      }),
+      next: p.next ? { account: p.next.account, reason: p.next.reason } : null,
+      desktop: p.desktop || null,
+    };
+  } catch (e) {
+    out.pace = { error: String((e && e.message) || e).slice(0, 200) };
+  }
+  try {
+    out.notices = needshuman.list(ctx).map(function (n) {
+      return { key: n.key, kind: n.kind, account: n.account, text: n.text, fix: n.fix, since: n.firstAt };
+    });
+    const lh = deps.loginNotices
+      ? deps.loginNotices(ctx)
+      : ((await import('./loginhealth.js')).readState(ctx) || {}).notices || [];
+    lh.forEach(function (n) {
+      out.notices.push({
+        key: 'login/' + n.key,
+        kind: 'login',
+        account: n.account || null,
+        text: n.text,
+        fix: n.fix || null,
+        since: null,
+      });
+    });
+  } catch {
+    /* notices stay as read */
+  }
+  try {
+    const sup = await import('./kfsupervisor.js');
+    const a = sup.readState(ctx);
+    out.agent = a
+      ? {
+          at: a.at,
+          steps: a.steps,
+          advice: a.advice,
+          summary: a.summary ? { day: a.summary.day, model: a.summary.model } : null,
+        }
+      : null;
+  } catch {
+    out.agent = null;
+  }
+  return out;
+}
+
+const PAGE = [
+  '<!doctype html><html><head><meta charset="utf-8"><title>keyflip</title>',
+  '<meta name="viewport" content="width=device-width,initial-scale=1">',
+  '<style>body{font:14px -apple-system,system-ui,sans-serif;margin:24px;color:#1d1d1f;background:#fafafa}',
+  'h1{font-size:18px}h2{font-size:15px;margin-top:24px}table{border-collapse:collapse}',
+  'td,th{padding:4px 12px 4px 0;text-align:left;border-bottom:1px solid #e5e5e5}',
+  '.muted{color:#86868b}.warn{color:#b25000}li{margin:4px 0}</style></head><body>',
+  '<h1>keyflip <span class=muted id=at></span></h1>',
+  '<h2>Accounts</h2><table id=pace></table><p id=next class=muted></p>',
+  '<h2>Needs you</h2><ul id=notices></ul>',
+  '<h2>Daemon</h2><table id=parts></table>',
+  '<script>',
+  'function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;"}[c];});}',
+  'function load(){fetch("/api/state").then(function(r){return r.json();}).then(function(s){',
+  ' document.getElementById("at").textContent=s.at.slice(0,16).replace("T"," ")+"Z";',
+  ' var p=(s.pace&&s.pace.accounts)||[];',
+  ' document.getElementById("pace").innerHTML="<tr><th>account</th><th>used</th><th>reset in</th><th>pace</th></tr>"+p.map(function(r){return "<tr><td>"+esc(r.account)+"</td><td>"+(r.used==null?"?":esc(r.used)+"%")+"</td><td>"+(r.hoursToReset==null?"?":esc(r.hoursToReset)+" h")+"</td><td>"+esc(r.recommendation)+"</td></tr>";}).join("");',
+  ' var n=s.pace&&s.pace.next;document.getElementById("next").textContent=n?("next work: "+(n.account||"none")+" — "+n.reason):"";',
+  ' document.getElementById("notices").innerHTML=(s.notices||[]).map(function(x){return "<li class=warn>"+esc(x.text)+(x.fix?" <span class=muted>— "+esc(x.fix)+"</span>":"")+"</li>";}).join("")||"<li class=muted>nothing</li>";',
+  ' var d=(s.daemon&&s.daemon.parts)||{};',
+  ' document.getElementById("parts").innerHTML=Object.keys(d).map(function(k){var x=d[k];return "<tr><td>"+esc(k)+"</td><td>"+esc(x.state)+"</td><td class=muted>"+esc(x.lastRunAt||x.startedAt||"")+"</td></tr>";}).join("")||"<tr><td class=muted>daemon not running</td></tr>";',
+  '});}load();setInterval(load,30000);',
+  '</script></body></html>',
+].join('\n');
+
+function loopbackOk(req) {
+  const host = String((req.headers && req.headers.host) || '').toLowerCase();
+  const name = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  return name === '' || name === '127.0.0.1' || name === 'localhost' || name === '::1';
+}
+
+/** The read-only loopback server. Resolves { server, port, url }. GET only; no route changes anything. */
+function serveUi(ctx, opts) {
+  opts = opts || {};
+  const server = http.createServer(function (req, res) {
+    if (!loopbackOk(req)) {
+      res.writeHead(403, { 'content-type': 'text/plain' });
+      return res.end('forbidden');
+    }
+    if (req.method !== 'GET') {
+      res.writeHead(405, { 'content-type': 'text/plain', allow: 'GET' });
+      return res.end('read-only');
+    }
+    const url = String(req.url || '/').split('?')[0];
+    if (url === '/api/state') {
+      uiData(ctx, opts.deps).then(
+        function (d) {
+          res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+          res.end(JSON.stringify(d));
+        },
+        function () {
+          res.writeHead(500, { 'content-type': 'text/plain' });
+          res.end('failed');
+        },
+      );
+      return;
+    }
+    if (url === '/' || url === '/index.html') {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-security-policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'",
+      });
+      return res.end(PAGE);
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('not found');
+  });
+  return new Promise(function (resolve, reject) {
+    server.once('error', reject);
+    server.listen(opts.port != null ? opts.port : Number(cfg(ctx, 'daemon.port', 47821)), '127.0.0.1', function () {
+      const port = server.address().port;
+      resolve({ server: server, port: port, url: 'http://127.0.0.1:' + port });
+    });
+  });
+}
+
+// ---- the foreground run (what launchd executes) -----------------------------------------------------
+
+/**
+ * `keyflip daemon run`. One per config directory. opts: supervisor opts, signal (AbortSignal, tests),
+ * port (UI; 0 = any free port; daemon.port 0 = no UI), onReady.
+ */
+async function run(ctx, opts) {
+  opts = opts || {};
+  const cur = readState(ctx);
+  if (cur && cur.pid && cur.pid !== process.pid && pidAlive(cur.pid) && !cur.stopping)
+    return { ok: false, reason: 'already running', pid: cur.pid };
+  const sup = createSupervisor(ctx, opts);
+  let ui = null;
+  const port = opts.port != null ? opts.port : Number(cfg(ctx, 'daemon.port', 47821));
+  if (port !== 0 || opts.port === 0) {
+    try {
+      ui = await serveUi(ctx, { port: port, deps: opts.uiDeps });
+    } catch (e) {
+      ui = { error: String((e && e.message) || e).slice(0, 200) };
+    }
+  }
+  ledger.append(ctx, { kind: 'daemon.start', tool: 'keyflip', surface: 'daemon', result: 'ok', pid: process.pid });
+  await sup.start();
+  if (ui && ui.url) {
+    const st = readState(ctx) || {};
+    st.ui = { url: ui.url, port: ui.port };
+    try {
+      atomicWrite(statePath(ctx), JSON.stringify(st, null, 2) + '\n', 0o600);
+    } catch {
+      /* ignore */
+    }
+  }
+  if (opts.onReady) opts.onReady({ supervisor: sup, ui: ui });
+  await new Promise(function (resolve) {
+    const done = function () {
+      process.removeListener('SIGTERM', done);
+      process.removeListener('SIGINT', done);
+      resolve();
+    };
+    if (!opts.signal) {
+      process.on('SIGTERM', done);
+      process.on('SIGINT', done);
+    } else if (opts.signal.aborted) resolve();
+    else opts.signal.addEventListener('abort', done);
+  });
+  const snap = await sup.stop({ waitMs: opts.stopWaitMs });
+  if (ui && ui.server) await new Promise((r) => ui.server.close(() => r()));
+  ledger.append(ctx, { kind: 'daemon.stop', tool: 'keyflip', surface: 'daemon', result: 'ok', pid: process.pid });
+  const now = readState(ctx);
+  if (now && now.pid === process.pid) {
+    try {
+      fs.rmSync(statePath(ctx), { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+  return { ok: true, parts: snap.parts };
+}
+
+// ---- launchd: start / stop / status / logs ----------------------------------------------------------
+
+function xmlEsc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function buildPlist(c, opts) {
+  opts = opts || {};
+  const prog = [c.exec]
+    .concat(c.args)
+    .map(function (a) {
+      return '      <string>' + xmlEsc(a) + '</string>';
+    })
+    .join('\n');
+  const env = { PATH: selfbin.jobPath(c.exec) };
+  if (opts.configDir) env.KEYFLIP_CONFIG_DIR = opts.configDir;
+  const envXml = Object.keys(env)
+    .map(function (k) {
+      return '      <key>' + k + '</key><string>' + xmlEsc(env[k]) + '</string>';
+    })
+    .join('\n');
+  const log = xmlEsc(serviceLog(opts.home));
+  return (
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n' +
+    '<plist version="1.0">\n  <dict>\n' +
+    '    <key>Label</key><string>' +
+    LABEL +
+    '</string>\n' +
+    '    <key>ProgramArguments</key>\n    <array>\n' +
+    prog +
+    '\n    </array>\n' +
+    '    <key>EnvironmentVariables</key>\n    <dict>\n' +
+    envXml +
+    '\n    </dict>\n' +
+    '    <key>RunAtLoad</key><true/>\n' +
+    '    <key>KeepAlive</key><true/>\n' +
+    '    <key>ThrottleInterval</key><integer>30</integer>\n' +
+    '    <key>ExitTimeOut</key><integer>30</integer>\n' +
+    '    <key>ProcessType</key><string>Background</string>\n' +
+    '    <key>StandardOutPath</key><string>' +
+    log +
+    '</string>\n' +
+    '    <key>StandardErrorPath</key><string>' +
+    log +
+    '</string>\n' +
+    '  </dict>\n</plist>\n'
+  );
+}
+
+function loaded(label, runner) {
+  const r = runner('launchctl', ['list', label]);
+  return !!r && r.code === 0 && String(r.stdout || '').indexOf(label) !== -1;
+}
+
+/**
+ * Install and load dev.keyflip.daemon; fold the separate jobs into it. opts: run, platform, fs, execPath,
+ * script (selfbin), home.
+ */
+function start(ctx, opts) {
+  opts = opts || {};
+  if ((opts.platform || ctx.platform || process.platform) !== 'darwin')
+    return {
+      ok: false,
+      reason: 'unsupported',
+      detail: 'launchd is macOS-only: run `keyflip daemon run` under your service manager',
+    };
+  const runner = opts.run || execRun;
+  const home = ctx.home || os.homedir();
+  const self = selfbin.resolveSelf({
+    run: opts.run,
+    fs: opts.fs,
+    execPath: opts.execPath,
+    fallbackScript: opts.script,
+  });
+  const c = selfbin.argvFor(self, ['daemon', 'run']);
+  const bad = selfbin.problems(c, { fs: opts.fs });
+  if (bad.length) return { ok: false, reason: 'unrunnable', detail: bad.join('; ') };
+
+  // Fold: every legacy job of a part the daemon runs (and conv-index when it was scheduled) is
+  // unloaded with -w and remembered, so `daemon stop` can load exactly those again.
+  const prev = readRecord(ctx) || {};
+  const folded = (prev.folded || []).slice();
+  const extra = (prev.extraParts || []).slice();
+  const want = partNames(ctx);
+  Object.keys(PARTS).forEach(function (name) {
+    const part = PARTS[name];
+    part.legacy.forEach(function (label) {
+      const plist = legacyPlist(home, label);
+      if (!fs.existsSync(plist)) return;
+      const isLoaded = loaded(label, runner);
+      if (part.optional && want.indexOf(name) === -1) {
+        if (!isLoaded) return;
+        extra.push(name);
+      } else if (want.indexOf(name) === -1) return;
+      if (
+        !folded.some(function (f) {
+          return f.label === label;
+        })
+      )
+        folded.push({ label: label, plist: plist, wasLoaded: isLoaded });
+      if (isLoaded) runner('launchctl', ['unload', '-w', plist]);
+    });
+  });
+  const p = plistPath(home);
+  const defaultDir = path.join(home, '.config', 'keyflip');
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.mkdirSync(path.dirname(serviceLog(home)), { recursive: true });
+    fs.writeFileSync(p, buildPlist(c, { home: home, configDir: ctx.configDir !== defaultDir ? ctx.configDir : null }));
+    atomicWrite(
+      recordPath(ctx),
+      JSON.stringify(
+        {
+          installedAt: new Date().toISOString(),
+          label: LABEL,
+          folded: folded,
+          extraParts: extra.filter(function (x, i, a) {
+            return a.indexOf(x) === i;
+          }),
+        },
+        null,
+        2,
+      ) + '\n',
+      0o600,
+    );
+  } catch (e) {
+    return { ok: false, reason: 'write-failed', detail: e.message };
+  }
+  runner('launchctl', ['unload', p]);
+  const r = runner('launchctl', ['load', '-w', p]);
+  return {
+    ok: !r || r.code === 0,
+    path: p,
+    label: LABEL,
+    log: serviceLog(home),
+    folded: folded.map(function (f) {
+      return f.label;
+    }),
+    autoswitch: fs.existsSync(legacyPlist(home, AUTOSWITCH_LABEL)) ? 'left alone' : 'not installed',
+  };
+}
+
+/** Unload and remove dev.keyflip.daemon, then load again exactly the jobs `start` folded. */
+function stop(ctx, opts) {
+  opts = opts || {};
+  const runner = opts.run || execRun;
+  const home = ctx.home || os.homedir();
+  const p = plistPath(home);
+  const existed = fs.existsSync(p);
+  if (existed) runner('launchctl', ['unload', '-w', p]);
+  try {
+    fs.rmSync(p, { force: true });
+  } catch {
+    /* ignore */
+  }
+  const rec = readRecord(ctx) || {};
+  const restored = [];
+  (rec.folded || []).forEach(function (f) {
+    if (!f.wasLoaded || !fs.existsSync(f.plist)) return;
+    runner('launchctl', ['load', '-w', f.plist]);
+    restored.push(f.label);
+  });
+  try {
+    fs.rmSync(recordPath(ctx), { force: true });
+  } catch {
+    /* ignore */
+  }
+  return { ok: true, path: p, existed: existed, restored: restored };
+}
+
+/** Everything `keyflip daemon status` and `doctor` show. */
+function status(ctx, opts) {
+  opts = opts || {};
+  const runner = opts.run || execRun;
+  const home = ctx.home || os.homedir();
+  const darwin = (opts.platform || ctx.platform || process.platform) === 'darwin';
+  const st = readState(ctx);
+  const alive = !!(st && st.pid && pidAlive(st.pid));
+  const rec = readRecord(ctx);
+  const names = partNames(ctx);
+  const parts = names.map(function (n) {
+    const s = alive && st.parts && st.parts[n] ? st.parts[n] : null;
+    const pidOk = s && s.pid ? pidAlive(s.pid) : false;
+    return {
+      name: n,
+      kind: PARTS[n].kind,
+      does: PARTS[n].does,
+      state: !alive ? 'down' : s ? (s.state === 'running' && !pidOk ? 'gone' : s.state) : 'unknown',
+      pid: pidOk ? s.pid : null,
+      restarts: s ? s.restarts : 0,
+      lastRunAt: s ? s.lastRunAt : null,
+      nextRunAt: s ? s.nextRunAt : null,
+      lastExit: s ? s.lastExit : null,
+    };
+  });
+  // A legacy job still loaded next to a live daemon runs the same work twice.
+  const doubled = [];
+  if (darwin && alive)
+    names.forEach(function (n) {
+      PARTS[n].legacy.forEach(function (label) {
+        if (loaded(label, runner)) doubled.push(label);
+      });
+    });
+  return {
+    label: LABEL,
+    installed: darwin ? fs.existsSync(plistPath(home)) : null,
+    loaded: darwin ? loaded(LABEL, runner) : null,
+    alive: alive,
+    pid: alive ? st.pid : null,
+    startedAt: alive ? st.startedAt : null,
+    ui: alive && st.ui ? st.ui : null,
+    parts: parts,
+    allRunning:
+      alive &&
+      parts.every(function (p) {
+        return p.kind === 'service' ? p.state === 'running' : p.state === 'running' || p.state === 'waiting';
+      }),
+    folded: rec ? (rec.folded || []).map((f) => f.label) : [],
+    doubled: doubled,
+    autoswitch: darwin ? (loaded(AUTOSWITCH_LABEL, runner) ? 'loaded (left alone)' : 'not loaded') : null,
+    notices: needshuman.list(ctx).length,
+    log: serviceLog(home),
+  };
+}
+
+function tail(file, n) {
+  try {
+    const st = fs.statSync(file);
+    const len = Math.min(st.size, 256 * 1024);
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, st.size - len);
+      const lines = buf.toString('utf8').split('\n');
+      if (lines[lines.length - 1] === '') lines.pop();
+      return lines.slice(-n);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** The last n lines of a part's log, or of the daemon's own log (part omitted). */
+function logs(ctx, part, n) {
+  const file = part ? partLog(ctx, part) : serviceLog(ctx.home);
+  if (part && !PARTS[part]) return { ok: false, reason: 'unknown part (' + Object.keys(PARTS).join(', ') + ')' };
+  const lines = tail(file, n || 50);
+  return lines === null ? { ok: false, reason: 'no log yet', file: file } : { ok: true, file: file, lines: lines };
+}
+
+export {
+  LABEL,
+  PARTS,
+  STATE_FILE,
+  partNames,
+  createSupervisor,
+  uiData,
+  serveUi,
+  loopbackOk,
+  run,
+  buildPlist,
+  start,
+  stop,
+  status,
+  logs,
+  readState,
+  readRecord,
+  plistPath,
+  statePath,
+  partLog,
+};
