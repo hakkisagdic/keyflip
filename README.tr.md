@@ -1740,6 +1740,37 @@ keyflip quota --live         # her sağlayıcı: kaynağı ve yaşıyla bir okum
   (48), `pace.burnWindowHours` (24), `agent.intervalMinutes` (10),
   `agent.model`, `agent.provider`, `agent.useModel`.
 
+### keyflipd: her şey için tek arka plan ajanı (`keyflip daemon`)
+
+`keyflip daemon start` tek bir launchd ajanı kurar, `dev.keyflip.daemon`. keyflip'in bütün arka plan
+işini o yürütür; kota toplamak, girişleri yenilemek ya da hesapları izlemek için hiçbir Claude
+oturumu gerekmez:
+
+| parça | ne yapar |
+| --- | --- |
+| `refresh` | yenileme daemon'u: her girişi izler, süresi dolmak üzere olanı yeniler |
+| `refresh-due` | 15 dakikada bir `keyflip refresh --all --due` |
+| `runner` | `keyflip run serve`: kuyruktaki işler, çıkışlar, kritik kilitler |
+| `agent` | `keyflip agent run`: sağlık, yenileme, kota, tempo, öneri, günlük özet |
+| `usage` | `daemon.usageMinutes` (30) dakikada bir `keyflip quota --live` |
+| `conv-index` | sohbet dizini, daha önce zamanlanmışsa |
+
+Çıkan parça geri çekilmeli bekleyişle yeniden başlatılır. `start`, yerini aldığı ayrı işleri
+(`com.keyflip.refresh-daemon`, `com.keyflip.refresh`, `com.keyflip.conv-index`, `dev.keyflip.runner`,
+`dev.keyflip.agent`) boşaltır; `keyflip daemon stop` tam olarak onları geri yükler. Autoswitch servisine
+dokunulmaz: masaüstü geçişleri geçiş kapısının arkasında onda kalır. `keyflip daemon status` her parçayı,
+`keyflip daemon logs [parça]` günlüğünü gösterir; `keyflip doctor` içinde bir `daemon` satırı vardır.
+
+Ajanın modeli kendisinindir, asla abonelik girişi değildir: önce keysmith (`agent.provider`,
+`agent.model`), sonra yerel Ollama (`agent.ollamaModel`), sonra Claude API anahtarı
+(`agent.apiProvider`). Hiçbir modele ulaşılamazsa yenileme, okuma ve tempo yine çalışır; öneri ve günlük
+özetin metni bekler. Görev becerileri (`skills/agent/`: kota toplama, giriş yenileme, masaüstü geçişi,
+günlük özet) `SKILL.md` klasörleridir; becerinin `allowed-tools` listesi dışındaki araç reddedilir,
+hiçbir araç para harcayamaz. Tarayıcıdan okuma bir giriş sayfasına, CAPTCHA'ya ya da OAuth onay ekranına
+denk gelirse durur ve "insan gerekli" bildirimi yazar (`keyflip daemon notices`). `keyflip daemon ui`
+salt okunur sayfayı verir: `http://127.0.0.1:47821` (veri: `GET /api/state`: kota, tempo, bildirimler).
+Neden dış bir harness değil de keyflip'in kendi döngüsü: [docs/agent-harness.md](docs/agent-harness.md).
+
 ### Headless içe aktarma (`add --token`)
 
 `keyflip add <ad> --token <dosya|->`, ham bir kimlik JSON blob'unu

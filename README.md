@@ -1701,6 +1701,36 @@ keyflip quota --live         # every provider: a reading with source and age, or
   (48), `pace.burnWindowHours` (24), `agent.intervalMinutes` (10),
   `agent.model`, `agent.provider`, `agent.useModel`.
 
+### keyflipd: one background agent for everything (`keyflip daemon`)
+
+`keyflip daemon start` installs one launchd agent, `dev.keyflip.daemon`, that runs all of keyflip's
+background work, so no Claude session has to collect quotas, renew logins or watch accounts:
+
+| part | what it does |
+| --- | --- |
+| `refresh` | the refresh daemon: watches every login and renews what is about to expire |
+| `refresh-due` | `keyflip refresh --all --due` every 15 minutes |
+| `runner` | `keyflip run serve`: queued jobs, exits, critical locks |
+| `agent` | `keyflip agent run`: health, renewals, quota, pace, advice, the daily summary |
+| `usage` | `keyflip quota --live` every `daemon.usageMinutes` (30) |
+| `conv-index` | the conversation index, when it was scheduled before |
+
+A part that exits is restarted with a back-off. `start` unloads the separate jobs it replaces
+(`com.keyflip.refresh-daemon`, `com.keyflip.refresh`, `com.keyflip.conv-index`, `dev.keyflip.runner`,
+`dev.keyflip.agent`) and `keyflip daemon stop` loads exactly those again. The autoswitch service is left
+alone: desktop moves stay with it, behind the switch gate. `keyflip daemon status` shows every part,
+`keyflip daemon logs [part]` its log, `keyflip doctor` has a `daemon` line.
+
+The agent's model is its own, never a subscription login: keysmith first (`agent.provider`,
+`agent.model`), then a local Ollama (`agent.ollamaModel`), then a Claude API key (`agent.apiProvider`).
+With no model reachable, renewals, readings and pacing still run; the advice and the daily summary's
+wording wait. Its task skills (`skills/agent/`: collect quotas, renew logins, desktop move, daily
+summary) are `SKILL.md` folders; a tool outside a skill's `allowed-tools` is denied, and no tool can
+spend money. A browser reading that meets a sign-in page, a CAPTCHA or an OAuth consent screen stops
+and writes a "needs human" notice (`keyflip daemon notices`). `keyflip daemon ui` prints the read-only
+page on `http://127.0.0.1:47821` (data: `GET /api/state`: quota, pace, notices). Why keyflip's own
+loop and not an outside harness: [docs/agent-harness.md](docs/agent-harness.md).
+
 ### Headless import (`add --token`)
 
 `keyflip add <name> --token <file|->` saves a raw credentials JSON blob
