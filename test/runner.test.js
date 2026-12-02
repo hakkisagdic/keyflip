@@ -89,8 +89,10 @@ async function stopRunner(child) {
 // Stop every job of this config dir that is still running, by its recorded group.
 function cleanupJobs(t, ctx) {
   t.after(async function () {
+    // Only jobs a runner started in this test (fake records carry no runnerPid), and only while their
+    // own leader is still alive: never a group whose id might have been reused.
     for (const j of runner.allJobs(ctx)) {
-      if (j.pgid > 1 && groupAlive(j.pgid)) {
+      if (j.runnerPid && j.pgid > 1 && alive(j.pid) && groupAlive(j.pgid)) {
         try {
           process.kill(-j.pgid, 'SIGKILL');
         } catch {
@@ -199,6 +201,9 @@ test(
     );
     assert.strictEqual(done.signal, 'SIGTERM');
     assert.deepStrictEqual(jobKinds(ctx, job.id), ['job.start', 'job.stop', 'job.exit'], 'one event per job step');
+    // `wait` on a job a signal ended is never a success: 128 + SIGTERM.
+    const w = spawnSync(process.execPath, [BIN, 'run', 'wait', job.id], { env: envFor(ctx), encoding: 'utf8' });
+    assert.strictEqual(w.status, 143, w.stdout + w.stderr);
     await stopRunner(rn);
     assert.strictEqual(runner.runnerState(ctx).alive, false);
   },
@@ -218,15 +223,45 @@ test(
     // A record left "running" whose process is gone (it died while no runner was up).
     const gone = spawnSync('true');
     const dead = fakeJob(ctx, { pid: gone.pid, pgid: gone.pid });
+    // A request made while no runner served, 20 minutes ago: never started late.
+    const stale = fakeJob(ctx, {
+      state: 'queued',
+      pid: null,
+      pgid: null,
+      requestedAt: new Date(Date.now() - 20 * 60e3).toISOString(),
+    });
+    fs.mkdirSync(path.join(runner.runnerDir(ctx), 'queue'), { recursive: true });
+    fs.writeFileSync(
+      path.join(runner.runnerDir(ctx), 'queue', stale.id + '.json'),
+      JSON.stringify({ id: stale.id, env: {} }),
+    );
 
     const b = await startRunner(t, ctx);
+    const st = await until(() => runner.readJob(ctx, stale.id).state === 'failed', 3000, 'the stale request');
+    assert.ok(st);
+    assert.match(runner.readJob(ctx, stale.id).error, /stale request/);
+    assert.ok(!jobKinds(ctx, stale.id).includes('job.start'), 'a stale request is never started');
+    assert.deepStrictEqual(
+      fs.readdirSync(path.join(runner.runnerDir(ctx), 'queue')),
+      [],
+      'its environment is off the disk',
+    );
     assert.strictEqual(runner.readJob(ctx, job.id).state, 'running', 're-adopted');
     const lost = await until(() => runner.readJob(ctx, dead.id).state === 'lost', 3000, 'lost');
     assert.ok(lost);
     assert.deepStrictEqual(jobKinds(ctx, dead.id), ['job.exit']);
 
     await runner.stop(ctx, job.id, { graceMs: 3000 });
-    await until(() => runner.readJob(ctx, job.id).state === 'exited', 5000, 'the adopted exit');
+    const ended = await until(
+      () => {
+        const j = runner.readJob(ctx, job.id);
+        return j.state === 'exited' && j;
+      },
+      5000,
+      'the adopted exit',
+    );
+    assert.strictEqual(ended.exitUnknown, true, 'an adopted job has no exit status to report');
+    assert.strictEqual(runnercli.exitCodeOf(ended), 1, 'so wait does not call it a success');
     assert.deepStrictEqual(jobKinds(ctx, job.id), ['job.start', 'job.stop', 'job.exit']);
     await stopRunner(b);
   },
@@ -305,7 +340,7 @@ test(
       accounts: () => ({ claude: { cli: 'work', desktop: null } }),
       pendingSwitch: () => null,
       loginHealth: () => null,
-      proc: { ps: ps },
+      proc: { ps: ps, alive: () => true },
     };
 
     runner.critical(ctx, self.id, true);
@@ -443,4 +478,90 @@ test('MCP: the runner, ledger and state tools are listed; start and stop need co
     params: { name: 'keyflip_ledger_query', arguments: { kind: 'autoswitch' } },
   });
   assert.strictEqual(q.result.structuredContent.events.length, 1);
+});
+
+test(
+  'a stale runner.json (crashed runner, pid reused) does not count as a serving runner',
+  { skip: !POSIX },
+  async function (t) {
+    const ctx = makeCtx();
+    const other = ownSleep(t);
+    fs.mkdirSync(runner.runnerDir(ctx), { recursive: true });
+    fs.writeFileSync(
+      path.join(runner.runnerDir(ctx), 'runner.json'),
+      JSON.stringify({ pid: other.pid, startedAtMs: Date.now() }),
+    );
+    assert.strictEqual(runner.runnerState(ctx).alive, false, 'a live pid that is not `run serve`');
+    const rec = { pid: other.pid, startedAtMs: Date.now() };
+    assert.strictEqual(
+      runner.isRunnerProcess(rec, { procInfo: () => ({ ageSec: 0, command: 'node keyflip.js run serve' }) }),
+      true,
+    );
+    assert.strictEqual(
+      runner.isRunnerProcess(rec, { procInfo: () => ({ ageSec: 3600, command: 'node keyflip.js run serve' }) }),
+      false,
+      'a runner started long before the recorded time is another one',
+    );
+    await assert.rejects(runner.submit(ctx, { owner: 'script:x', cmd: ['true'] }), (e) => e.code === 'RUNNER_DOWN');
+  },
+);
+
+test('a request the runner does not pick up is withdrawn: the queue file (and its environment) leaves the disk', async function () {
+  const ctx = makeCtx();
+  await assert.rejects(
+    runner.submit(
+      ctx,
+      { owner: 'script:x', cmd: ['true'], cwd: ctx.home, env: { SECRET_ENV: 'x' } },
+      { assumeRunner: 99999, waitMs: 200 },
+    ),
+    /did not pick the job up/,
+  );
+  assert.deepStrictEqual(fs.readdirSync(path.join(runner.runnerDir(ctx), 'queue')), []);
+  const j = runner.allJobs(ctx)[0];
+  assert.strictEqual(j.state, 'failed');
+});
+
+test(
+  'stop refuses a group whose leader has exited unless forced, then signals only that group',
+  { skip: !POSIX },
+  async function (t) {
+    const ctx = makeCtx();
+    // A leader that leaves a member behind in its own group, then exits.
+    const sh = spawn('/bin/sh', ['-c', 'sleep 30 & exit 0'], { detached: true, stdio: 'ignore' });
+    const pgid = sh.pid;
+    t.after(function () {
+      if (groupAlive(pgid)) process.kill(-pgid, 'SIGKILL');
+    });
+    await new Promise((r) => sh.once('exit', r));
+    assert.ok(groupAlive(pgid), 'the member is still running');
+    const rec = fakeJob(ctx, { pid: pgid, pgid: pgid });
+    const r = await runner.stop(ctx, rec.id, { graceMs: 2000 });
+    assert.strictEqual(r.stopped, false);
+    assert.match(r.reason, /--force/);
+    assert.ok(groupAlive(pgid));
+    const r2 = await runner.stop(ctx, rec.id, { graceMs: 2000, forceGroup: true });
+    assert.strictEqual(r2.stopped, true);
+    assert.ok(!groupAlive(pgid));
+  },
+);
+
+test('wait exit codes, a dead job is never critical, and an account named like a subcommand keeps its meaning', function () {
+  assert.strictEqual(runnercli.exitCodeOf({ exitCode: 3 }), 3);
+  assert.strictEqual(runnercli.exitCodeOf({ exitCode: null, signal: 'SIGKILL' }), 137);
+  assert.strictEqual(runnercli.exitCodeOf({ exitCode: null, signal: null, state: 'lost' }), 1);
+  const gone = spawnSync('true');
+  const c = runner.criticalOf({ state: 'running', pid: gone.pid, pgid: gone.pid, critical: true });
+  assert.strictEqual(c.critical, false, 'a stale running record does not hold a switch back');
+  assert.strictEqual(
+    runnercli.isRunnerInvocation(['list'], (n) => n === 'list'),
+    false,
+  );
+  assert.strictEqual(
+    runnercli.isRunnerInvocation(['list'], () => false),
+    true,
+  );
+  assert.strictEqual(
+    runnercli.isRunnerInvocation(['--owner', 'kiro:x', '--', 'ls'], () => true),
+    true,
+  );
 });

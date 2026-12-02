@@ -1,6 +1,7 @@
 // CLI for the runner (`keyflip run --owner … -- cmd`, `keyflip run list|status|logs|wait|stop|critical|
 // orphans-at-risk|serve|install|uninstall|service`) and the ledger (`keyflip ledger query`).
 // `keyflip run <account>` (a parallel Claude session) stays in cli.js: isRunnerInvocation tells them apart.
+import os from 'os';
 import * as runner from './runner.js';
 import * as ledger from './ledger.js';
 
@@ -8,7 +9,7 @@ const RUN_USAGE = [
   'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical]',
   '                   [--cwd D] [--log F] [--label L] -- <cmd...>',
   '       keyflip run list [--owner X] [--tool T] [--running]',
-  '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S)',
+  '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S [--force])',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
   '       keyflip run orphans-at-risk [--tool T]      (read-only: what would die if that app quit)',
   '       keyflip run install|uninstall|service|serve (the launchd agent ' + runner.LABEL + ')',
@@ -24,12 +25,22 @@ const LEDGER_USAGE = [
   '  ticks). --kind takes a kind (job.start) or a family (job, switch). Read-only.',
 ].join('\n');
 
-// `keyflip run …` is a runner call when it names an owner or a runner subcommand before `--`.
-function isRunnerInvocation(rest) {
+// `keyflip run …` is a runner call when it names an owner or a runner subcommand before `--`. A saved
+// account that happens to be named like a subcommand (`keyflip run list`) keeps meaning that account,
+// as it did before the runner existed; its jobs are then reached by `keyflip run --owner …` and MCP.
+function isRunnerInvocation(rest, hasProfile) {
   const dd = rest.indexOf('--');
   const own = dd === -1 ? rest : rest.slice(0, dd);
   if (own.indexOf('--owner') !== -1 || own.some((a) => a.indexOf('--owner=') === 0)) return true;
-  return own.length > 0 && runner.SUBCOMMANDS.indexOf(own[0]) !== -1;
+  if (!(own.length > 0 && runner.SUBCOMMANDS.indexOf(own[0]) !== -1)) return false;
+  return !(typeof hasProfile === 'function' && hasProfile(own[0]));
+}
+
+// The shell's convention: the job's code, 128 + signal for a signal, 1 when the end is unknown.
+function exitCodeOf(rec) {
+  if (typeof rec.exitCode === 'number') return rec.exitCode;
+  if (rec.signal) return 128 + ((os.constants.signals && os.constants.signals[rec.signal]) || 0);
+  return 1;
 }
 
 // Flags with values (--x v or --x=v) and booleans; positionals in order.
@@ -190,19 +201,20 @@ async function runCli(ctx, rest, io) {
         io.print(fmtJob(w.record));
         if (!w.done) io.print('  still running after the timeout');
       });
-      if (!w.done) process.exitCode = 124;
-      else if (typeof w.record.exitCode === 'number') process.exitCode = w.record.exitCode;
-      else if (w.record.state !== 'exited') process.exitCode = 1;
+      // A job killed by a signal, lost, failed or ended with an unknown status is never a success.
+      process.exitCode = w.done ? exitCodeOf(w.record) : 124;
       return;
     }
     case 'stop': {
-      if (!p.pos[0]) return io.fail('usage: keyflip run stop <id> [--signal SIGTERM] [--grace 5] [--no-kill]');
+      if (!p.pos[0])
+        return io.fail('usage: keyflip run stop <id> [--signal SIGTERM] [--grace 5] [--no-kill] [--force]');
       let r;
       try {
         r = await runner.stop(ctx, p.pos[0], {
           signal: f.signal,
           graceMs: f.grace !== undefined ? parseFloat(f.grace) * 1000 : undefined,
           force: !f['no-kill'],
+          forceGroup: !!f.force,
           by: 'cli',
         });
       } catch (e) {
@@ -254,7 +266,8 @@ async function runCli(ctx, rest, io) {
     }
     case 'serve': {
       const r = await runner.serve(ctx, {});
-      if (r && r.ok === false) return io.fail('a runner is already serving (pid ' + r.pid + ')');
+      // Exit 0: launchd restarts only a failed runner, so a second one does not loop every few seconds.
+      if (r && r.ok === false) io.print('a keyflip runner is already serving (pid ' + r.pid + '); nothing to do');
       return;
     }
     case 'install': {
@@ -331,4 +344,4 @@ async function ledgerCli(ctx, rest, io) {
   });
 }
 
-export { runCli, ledgerCli, isRunnerInvocation, RUN_USAGE, LEDGER_USAGE };
+export { runCli, ledgerCli, isRunnerInvocation, exitCodeOf, RUN_USAGE, LEDGER_USAGE };

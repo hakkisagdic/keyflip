@@ -45,6 +45,7 @@ const SUBCOMMANDS = [
 ];
 const ID_RE = /^j-\d{8}-\d{6}-[0-9a-f]{6}$/;
 const LIVE = ['queued', 'running'];
+const STALE_REQUEST_MS = 10 * 60 * 1000;
 
 // ---- paths ------------------------------------------------------------------------------------------
 
@@ -154,6 +155,7 @@ function updateJob(ctx, id, fn) {
       sleepSync(10);
     }
   }
+  if (!held) throw new Error('job ' + id + ' is busy (its record lock is held); try again');
   try {
     const rec = readJob(ctx, id);
     if (!rec) return null;
@@ -274,6 +276,18 @@ function procOf(table, pid) {
   return null;
 }
 
+// Is the recorded leader still the process the job started?
+//   'same' (alive, same group, started at the recorded time) | 'gone' | 'other' (pid reused) | 'unknown' (no ps)
+function leaderCheck(rec, deps) {
+  if (!alive(rec.pid)) return 'gone';
+  const p = procOf(processTable(deps), rec.pid);
+  if (!p) return 'unknown';
+  if (p.pgid !== rec.pgid) return 'other';
+  if (p.ageSec !== null && rec.startedAtMs && Math.abs(Date.now() - p.ageSec * 1000 - rec.startedAtMs) > 5000)
+    return 'other';
+  return 'same';
+}
+
 // Is `pid` the job's own leader or inside the job's process tree (its group, or a descendant)?
 function inJobTree(table, rec, pid) {
   const p = procOf(table, pid);
@@ -332,6 +346,12 @@ function lockHeldBy(rec, deps) {
 function criticalOf(rec, deps) {
   const reasons = [];
   if (rec.state !== 'running') return { critical: false, reasons: reasons };
+  // A record left "running" by a job that is gone must not hold a switch back forever.
+  const isAlive =
+    deps && typeof deps.alive === 'function'
+      ? deps.alive(rec)
+      : alive(rec.pid) || (rec.pgid > 1 && groupAlive(rec.pgid));
+  if (!isAlive) return { critical: false, reasons: reasons };
   if (rec.critical) reasons.push('flag');
   if (rec.criticalSelf) reasons.push('self');
   if (rec.criticalLock && lockHeldBy(rec, deps)) reasons.push('lock');
@@ -356,9 +376,27 @@ function serviceLog(home) {
   return path.join(home || os.homedir(), 'Library', 'Logs', 'keyflip-runner.log');
 }
 
-function runnerState(ctx) {
+// The pid in runner.json is the runner only while that process is a `run serve` started at the recorded
+// time: after a crash or a power cut the file stays behind and its pid can belong to anything.
+function isRunnerProcess(r, deps) {
+  if (!r || !alive(r.pid)) return false;
+  if (r.pid === process.pid) return true;
+  let info = null;
+  if (deps && typeof deps.procInfo === 'function') info = deps.procInfo(r.pid);
+  else {
+    const out = (deps && deps.run ? deps.run : execRun)('ps', ['-o', 'etime=,command=', '-p', String(r.pid)]);
+    const m = /^\s*(\S+)\s+(.*)$/.exec(String((out && out.stdout) || '').trim());
+    if (m) info = { ageSec: etimeSec(m[1]), command: m[2] };
+  }
+  if (!info || !/\brun\s+serve\b/.test(info.command)) return false;
+  if (r.startedAtMs && info.ageSec !== null && Math.abs(Date.now() - info.ageSec * 1000 - r.startedAtMs) > 5000)
+    return false;
+  return true;
+}
+
+function runnerState(ctx, deps) {
   const r = readRunner(ctx);
-  const up = !!(r && alive(r.pid));
+  const up = isRunnerProcess(r, deps);
   return {
     alive: up,
     pid: up ? r.pid : null,
@@ -377,13 +415,18 @@ function serve(ctx, opts) {
   const spawnFn = opts.spawn || nodeSpawn;
   const pollMs = opts.pollMs || 250;
   const mine = readRunner(ctx);
-  if (mine && mine.pid !== process.pid && alive(mine.pid)) {
+  if (mine && mine.pid !== process.pid && isRunnerProcess(mine, opts.deps)) {
     return Promise.resolve({ ok: false, reason: 'already-running', pid: mine.pid });
   }
   fs.mkdirSync(queueDir(ctx), { recursive: true, mode: 0o700 });
   fs.mkdirSync(jobsDir(ctx), { recursive: true, mode: 0o700 });
   fs.mkdirSync(logsDir(ctx), { recursive: true, mode: 0o700 });
-  atomicWrite(runnerFile(ctx), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n', 0o600);
+  const bootMs = Date.now();
+  atomicWrite(
+    runnerFile(ctx),
+    JSON.stringify({ pid: process.pid, startedAt: new Date(bootMs).toISOString(), startedAtMs: bootMs }) + '\n',
+    0o600,
+  );
 
   const children = {}; // id -> ChildProcess (jobs this runner started; it gets their exit codes)
   const adopted = {}; // id -> true (live jobs from an earlier runner; only liveness is known)
@@ -396,6 +439,8 @@ function serve(ctx, opts) {
       r.state = extra && extra.state ? extra.state : 'exited';
       r.exitCode = typeof code === 'number' ? code : null;
       r.signal = signal || null;
+      // An adopted job's end is seen, not reported: its exit status went to the runner that started it.
+      if (r.state === 'exited' && r.exitCode === null && !r.signal) r.exitUnknown = true;
       r.endedAt = new Date().toISOString();
       if (extra && extra.error) r.error = extra.error;
       rec = r;
@@ -411,7 +456,9 @@ function serve(ctx, opts) {
               ? 'signal:' + signal
               : code === 0
                 ? 'ok'
-                : 'exit:' + code;
+                : typeof code === 'number'
+                  ? 'exit:' + code
+                  : 'exit:unknown';
       ledgerJob(ctx, 'job.exit', rec, {
         result: result,
         reason: (extra && extra.error) || (rec.stopRequested ? 'stopped' : null),
@@ -425,6 +472,14 @@ function serve(ctx, opts) {
   function start(req) {
     const rec = readJob(ctx, req.id);
     if (!rec || rec.state !== 'queued') return;
+    // A request nobody picked up in time was already given up by its caller: never start it hours later.
+    if (Date.now() - Date.parse(rec.requestedAt || '') > STALE_REQUEST_MS || !(Date.parse(rec.requestedAt || '') > 0)) {
+      finish(rec.id, null, null, {
+        state: 'failed',
+        error: 'stale request: the runner was not serving when it was made',
+      });
+      return;
+    }
     const logFile = rec.log || path.join(logsDir(ctx), rec.id + '.log');
     let out = null;
     let child = null;
@@ -546,8 +601,9 @@ function serve(ctx, opts) {
   // while no runner was up is closed as lost (its exit code is gone with its parent).
   allJobs(ctx).forEach(function (r) {
     if (r.state === 'running') {
-      if (alive(r.pid) || groupAlive(r.pgid)) adopted[r.id] = true;
-      else finish(r.id, null, null, { state: 'lost' });
+      const who = leaderCheck(r, opts.deps);
+      if (who === 'same' || who === 'unknown' || (who === 'gone' && groupAlive(r.pgid))) adopted[r.id] = true;
+      else finish(r.id, null, null, { state: 'lost' }); // gone, or its pid now belongs to another process
     }
   });
 
@@ -608,7 +664,7 @@ async function submit(ctx, spec, opts) {
   const o = parseOwner(spec.owner);
   const cmd = Array.isArray(spec.cmd) ? spec.cmd.map(String) : [];
   if (!cmd.length || !cmd[0]) throw new Error('nothing to run: give the command after --');
-  const rs = runnerState(ctx);
+  const rs = opts.assumeRunner ? { alive: true, pid: opts.assumeRunner } : runnerState(ctx);
   if (!rs.alive) {
     const err = new Error(
       'the keyflip runner is not running — start it once with `keyflip run install` (macOS launchd agent ' +
@@ -655,19 +711,47 @@ async function submit(ctx, spec, opts) {
   };
   fs.mkdirSync(jobsDir(ctx), { recursive: true, mode: 0o700 });
   writeJob(ctx, rec);
-  atomicWrite(
-    path.join(queueDir(ctx), id + '.json'),
-    JSON.stringify({ id: id, env: spec.env || process.env }) + '\n',
-    0o600,
-  );
-  const waitMs = opts.waitMs === undefined ? 5000 : opts.waitMs;
-  const until = Date.now() + waitMs;
-  let cur = readJob(ctx, id);
-  while (cur && cur.state === 'queued' && Date.now() < until) {
-    await new Promise(function (r) {
-      setTimeout(r, 50);
-    });
-    cur = readJob(ctx, id);
+  const qfile = path.join(queueDir(ctx), id + '.json');
+  atomicWrite(qfile, JSON.stringify({ id: id, env: spec.env || process.env }) + '\n', 0o600);
+  const waitMs = opts.waitMs === undefined ? 10000 : opts.waitMs;
+  const poll = async function (ms) {
+    const until = Date.now() + ms;
+    let cur = readJob(ctx, id);
+    while (cur && cur.state === 'queued' && Date.now() < until) {
+      await new Promise(function (r) {
+        setTimeout(r, 50);
+      });
+      cur = readJob(ctx, id);
+    }
+    return cur;
+  };
+  let cur = await poll(waitMs);
+  if (cur && cur.state === 'queued') {
+    // Not picked up: take the request (and the environment in it) back off the disk. If the rename fails
+    // the runner has just taken it, so give it a moment to record the start.
+    const taken = qfile + '.withdrawn-' + process.pid;
+    let withdrawn;
+    try {
+      fs.renameSync(qfile, taken);
+      withdrawn = true;
+      fs.rmSync(taken, { force: true });
+    } catch {
+      withdrawn = false;
+    }
+    if (withdrawn) {
+      updateJob(ctx, id, function (r) {
+        if (r.state === 'queued') {
+          r.state = 'failed';
+          r.error = 'the runner did not pick the job up within ' + Math.round(waitMs / 1000) + ' s';
+          r.endedAt = new Date().toISOString();
+        }
+        return r;
+      });
+      throw new Error(
+        'the keyflip runner did not pick the job up within ' + Math.round(waitMs / 1000) + ' s; nothing was started',
+      );
+    }
+    cur = await poll(5000);
   }
   return cur || rec;
 }
@@ -675,6 +759,10 @@ async function submit(ctx, spec, opts) {
 function withCritical(rec, deps) {
   const c = criticalOf(rec, deps);
   const out = Object.assign({}, rec, { critical: !!rec.critical, inCritical: c.critical, criticalReasons: c.reasons });
+  // The command line goes to every tool's model through list/status/MCP: mask secrets in it.
+  out.cmd = (rec.cmd || []).map(function (a) {
+    return redact(String(a));
+  });
   out.alive = rec.state === 'running' ? alive(rec.pid) || groupAlive(rec.pgid) : false;
   return out;
 }
@@ -747,16 +835,28 @@ async function stop(ctx, id, opts, deps) {
     return { stopped: false, reason: 'not running (' + rec.state + ')', record: rec };
   }
   const kill = (deps && deps.kill) || process.kill.bind(process);
-  if (alive(rec.pid)) {
-    const p = procOf(processTable(deps), rec.pid);
-    if (p && p.pgid !== rec.pgid)
-      return { stopped: false, reason: 'pid ' + rec.pid + ' is no longer that job (group changed)', record: rec };
-    if (p && p.ageSec !== null && rec.startedAtMs) {
-      const startMs = Date.now() - p.ageSec * 1000;
-      if (Math.abs(startMs - rec.startedAtMs) > 5000)
-        return { stopped: false, reason: 'pid ' + rec.pid + ' was reused by another process', record: rec };
-    }
-  }
+  const who = leaderCheck(rec, deps);
+  if (who === 'other')
+    return { stopped: false, reason: 'pid ' + rec.pid + ' was reused by another process; nothing sent', record: rec };
+  if (who === 'unknown')
+    return {
+      stopped: false,
+      reason: 'cannot read the process table to verify pid ' + rec.pid + '; nothing sent',
+      record: rec,
+    };
+  // The leader is gone but its group still has members: that is this job's group unless the pid was
+  // reused and a new group made under it, which cannot be told apart from here. Ask for --force.
+  if (who === 'gone' && groupAlive(rec.pgid) && !opts.forceGroup)
+    return {
+      stopped: false,
+      reason:
+        'the job leader (pid ' +
+        rec.pid +
+        ') has exited but process group ' +
+        rec.pgid +
+        ' still has members; pass --force to signal that group',
+      record: rec,
+    };
   const signal = opts.signal || 'SIGTERM';
   let result;
   if (!groupAlive(rec.pgid)) {
@@ -787,7 +887,7 @@ async function stop(ctx, id, opts, deps) {
     }
   }
   // No runner left to record the end: close the record here so it does not read "running" forever.
-  if (result !== 'signalled' && result !== 'still-running' && !runnerState(ctx).alive) {
+  if (result !== 'signalled' && result !== 'still-running' && !runnerState(ctx, deps).alive) {
     let closed = null;
     updateJob(ctx, id, function (r) {
       if (LIVE.indexOf(r.state) === -1) return r;
@@ -963,7 +1063,9 @@ function buildPlist(c, opts) {
     envXml +
     '\n    </dict>\n' +
     '    <key>RunAtLoad</key><true/>\n' +
-    '    <key>KeepAlive</key><true/>\n' +
+    // Restart after a crash, not after a clean "another runner is already serving" exit.
+    '    <key>KeepAlive</key>\n    <dict>\n      <key>SuccessfulExit</key><false/>\n    </dict>\n' +
+    '    <key>ThrottleInterval</key><integer>30</integer>\n' +
     // Jobs run in their own groups already; this also keeps launchd from reaping anything when the
     // runner itself restarts.
     '    <key>AbandonProcessGroup</key><true/>\n' +
@@ -1042,6 +1144,8 @@ export {
   readJob,
   allJobs,
   runnerState,
+  isRunnerProcess,
+  leaderCheck,
   serve,
   submit,
   status,

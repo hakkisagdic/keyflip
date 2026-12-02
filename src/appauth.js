@@ -553,14 +553,16 @@ function snapshotToProfile(ctx, name, opts) {
       dropFile(staged);
     }
   }
-  _ledger.append(ctx, {
-    kind: 'account.capture',
-    tool: 'claude-desktop',
-    surface: 'desktop',
-    account: name,
-    result: 'ok',
-    reason: 'cookies ' + cookies,
-  });
+  // Re-saving the outgoing login during a switch is not a capture (opts.preserve).
+  if (!opts.preserve)
+    _ledger.append(ctx, {
+      kind: 'account.capture',
+      tool: 'claude-desktop',
+      surface: 'desktop',
+      account: name,
+      result: 'ok',
+      reason: 'cookies ' + cookies,
+    });
   return { ok: true, cookies: cookies };
 }
 

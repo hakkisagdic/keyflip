@@ -14384,7 +14384,7 @@ function preserveOutgoingAppLogin(ctx) {
   if (!cur) return null; // never saved, or a different person's profile: nothing to update
   let r = null;
   try {
-    r = appauth.snapshotToProfile(ctx, cur);
+    r = appauth.snapshotToProfile(ctx, cur, { preserve: true });
   } catch (e) {
     return null;
   }
@@ -19437,7 +19437,11 @@ async function dispatch(ctx, cmd, rest) {
       case 'run':
         // `run --owner <tool>:<name> -- cmd` and `run list|status|…` are the job runner; `run <account>`
         // is still a parallel Claude session.
-        if (_runnercli.isRunnerInvocation(rest))
+        if (
+          _runnercli.isRunnerInvocation(rest, function (n) {
+            return profiles.exists(ctx.configDir, n);
+          })
+        )
           return _runnercli.runCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
         return cmdRun(ctx, rest);
       case 'ledger':
