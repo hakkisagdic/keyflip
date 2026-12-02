@@ -1589,6 +1589,40 @@ keyflip ledger query --since 2h --kind switch
   (`/plugin marketplace add <checkout>/plugin`, then
   `/plugin install keyflip@keyflip-local`) carrying the MCP server and the skill.
 
+**The switch gate.** Every keyflip switch that quits an app asks the runner
+first: Claude Desktop (`keyflip <account> --only app`, the desktop agent, a
+`--restart` switch, the menu), and the Kiro, ChatGPT, Cursor and Claude clones
+that `keyflip instance launch|kill` closes. While a running job of that tool,
+or a job whose process the quit would cut (`orphans-at-risk`), is in a critical
+section, the switch waits, up to `desktop.criticalWaitSeconds` (default 1800).
+
+- `keyflip state` shows a waiting gate as `waiting for <job> (<lock>) since <t>,
+  up to <limit>`, and after a timeout names the job that blocked it.
+- On timeout the switch fails (`switch.fail`) and changes nothing.
+- The ledger gets `switch.wait` (job and lock), `switch.quit` with the
+  processes the quit cuts (the full list in `runner/cut/`), and one
+  `switch.verify` per owner woken after the reopen.
+- An owner is woken through the tool's own resume path when it has one
+  (Claude Desktop resumes its sessions), otherwise by a notice file
+  `runner/notices/<owner>.json` that says "devam".
+- `keyflip <account> --only app --dry-run` prints the gate's decision and
+  writes nothing. MCP instance launch/kill cannot wait half an hour: a
+  critical job refuses the call at once, naming the job.
+- A switch that only swaps the Claude Code credential never quits an app and
+  is not gated.
+
+Automatic desktop moves (autoswitch, or Desktop following an automatic CLI
+move) never undo a desktop someone switched by hand within
+`desktop.minSwitchIntervalHours`, and never move it to an account that is fuller
+than the one it is on. A live app login without its `sessionKey` cookie never
+overwrites a saved capture (the old one is kept and a warning logged).
+`keyflip add --app` identifies the app account by the live token (its email or
+account uuid) and refuses a slot that holds another email unless
+`--as <slot>` is given. `keyflip sessions share [--dry-run]` (the same as
+`keyflip consolidate`) merges each session's title (newest rename wins) and
+archive state (sticky: archived anywhere stays archived) across the accounts,
+backs up every record it changes and prints how many it changed.
+
 **From a hand-written launchd job to `keyflip run`.** The pattern that already
 survived a switch (a gate runner under launchd, parent PID 1) is what the runner
 generalizes, without a plist per job:
