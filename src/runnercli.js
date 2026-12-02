@@ -17,7 +17,8 @@ const RUN_USAGE = [
   '       keyflip run --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
   '                   [--fallback <provider>] [--owner …] [--critical] [--attach] -- claude -p "…"',
   "                   (--attach: run it here, on this terminal's stdio, not under the runner; it counts as",
-  "                    a running job on that account until it exits; the exit code is the command's)",
+  "                    a running job on that account until it exits; the exit code is the command's,",
+  '                    or 75 when no account has room now)',
   '                   (a headless Claude Code job on that account, in its own config directory',
   '                    ~/.config/keyflip/accounts/<name>/claude; auto = the pacing model picks;',
   '                    --fallback: when every account rests, a job that needs no Claude runs on that',
@@ -119,7 +120,12 @@ async function startOnAccount(ctx, f, cmd, deps) {
     pace.strategyOf(ctx, f.strategy); // an unknown --strategy fails before anything is reserved
     const r = await pace.reserve(ctx, paceDeps);
     if (!r.account && f.fallback && !f.attach) return startOnFallback(ctx, f, cmd, deps, r.reason);
-    if (!r.account) throw new Error(r.reason);
+    if (!r.account) {
+      const e = new Error(r.reason);
+      // @ts-ignore
+      e.code = 'NO_ACCOUNT';
+      throw e;
+    }
     account = r.account;
     reason = r.reason;
     token = r.token;
@@ -329,7 +335,15 @@ async function runCli(ctx, rest, io) {
     let picked = null;
     try {
       if (f.account && f.attach) {
-        const r = await startOnAccount(ctx, f, cmd, {});
+        let r;
+        try {
+          r = await startOnAccount(ctx, f, cmd, {});
+        } catch (e) {
+          io.fail(e.message);
+          // 75 (EX_TEMPFAIL): no account has room now; a caller may ask again later
+          process.exitCode = e && e.code === 'NO_ACCOUNT' ? 75 : 1;
+          return;
+        }
         process.exitCode = r.signal
           ? 128 + ((os.constants.signals && os.constants.signals[r.signal]) || 0)
           : r.exitCode;

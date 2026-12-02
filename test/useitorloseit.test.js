@@ -346,3 +346,22 @@ test('attached reservation: counts while its pid lives, then drops; the login is
   const iu = identity.inUseAccounts(ctx);
   assert.strictEqual(iu.why.friday, 'a keyflip attached run is using it');
 });
+
+test('attached run: no account with room is a NO_ACCOUNT error (the CLI exits 75)', async function () {
+  const ctx = seeded(['friday']);
+  const iso = (ms) => new Date(Date.now() + ms).toISOString();
+  await assert.rejects(
+    runnercli.startOnAccount(ctx, { account: 'auto', attach: true }, ['claude'], {
+      spawn: fakeSpawn([], 0),
+      inUseAccounts: () => ({ why: {} }),
+      pace: {
+        infos: { friday: { status: 'ok', usage: { sevenDay: { pct: 99, resetsAt: iso(DAY) } } } },
+        resets: {},
+        history: [],
+        jobs: [],
+        desktopAccount: null,
+      },
+    }),
+    (e) => e.code === 'NO_ACCOUNT' && /no account can take a job/.test(e.message),
+  );
+});
