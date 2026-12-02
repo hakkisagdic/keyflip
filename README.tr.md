@@ -1628,6 +1628,40 @@ keyflip ledger query --since 2h --kind switch
   (`/plugin marketplace add <checkout>/plugin`, ardından
   `/plugin install keyflip@keyflip-local`); MCP sunucusunu ve skill'i taşır.
 
+**Geçiş kapısı.** Bir uygulamayı kapatan her keyflip geçişi önce runner'a sorar:
+Claude Desktop (`keyflip <hesap> --only app`, masaüstü ajanı, `--restart`
+geçişi, menü) ve `keyflip instance launch|kill`'in kapattığı Kiro, ChatGPT,
+Cursor ve Claude klonları. O aracın çalışan bir işi ya da süreci kapanışla
+kesilecek bir iş (`orphans-at-risk`) kritik bölümdeyken geçiş bekler; en çok
+`desktop.criticalWaitSeconds` kadar (varsayılan 1800).
+
+- `keyflip state` bekleyen kapıyı `waiting for <iş> (<kilit>) since <t>, up to
+  <sınır>` olarak gösterir; zaman aşımından sonra engelleyen işi adıyla verir.
+- Zaman aşımında geçiş başarısız olur (`switch.fail`) ve hiçbir şey değişmez.
+- Kütüğe `switch.wait` (iş ve kilit), kapanışın keseceği süreçlerle
+  `switch.quit` (tam liste `runner/cut/` altında) ve yeniden açılıştan sonra
+  uyandırılan her sahip için bir `switch.verify` yazılır.
+- Sahip, aracın kendi devam yolu varsa onunla uyandırılır (Claude Desktop
+  oturumlarını sürdürür); yoksa "devam" diyen `runner/notices/<sahip>.json`
+  bildirim dosyası yazılır.
+- `keyflip <hesap> --only app --dry-run` kapının kararını yazar, hiçbir şey
+  yazmaz. MCP instance launch/kill yarım saat bekleyemez: kritik bir iş çağrıyı
+  hemen, işin adını vererek reddeder.
+- Yalnız Claude Code kimliğini değiştiren, uygulama kapatmayan geçiş kapıdan
+  geçmez.
+
+Otomatik masaüstü geçişleri (autoswitch ya da otomatik bir CLI geçişini izleyen
+Desktop) birinin `desktop.minSwitchIntervalHours` içinde elle yaptığı masaüstü
+geçişini geri almaz ve masaüstünü bulunduğu hesaptan daha dolu bir hesaba
+taşımaz. `sessionKey` çerezi olmayan canlı uygulama girişi kayıtlı bir yakalamanın
+üstüne asla yazılmaz (eskisi korunur, uyarı günlüğe yazılır). `keyflip add --app`
+uygulama hesabını canlı token'dan (e-postası ya da hesap uuid'si) tanır ve başka
+bir e-posta taşıyan yuvaya `--as <yuva>` verilmedikçe yazmaz.
+`keyflip sessions share [--dry-run]` (`keyflip consolidate` ile aynı) her
+oturumun başlığını (en yeni ad değişikliği kazanır) ve arşiv durumunu (yapışkan:
+bir yerde arşivlenen arşivli kalır) hesaplar arasında birleştirir, değiştirdiği
+her kaydı yedekler ve kaçını değiştirdiğini yazar.
+
 **Elle yazılmış bir launchd işinden `keyflip run`'a.** Bir geçişten sağ çıkan
 desen (launchd altında, ebeveyn PID 1 olan bir kapı koşucusu) runner'ın
 genelleştirdiği şeydir; iş başına plist gerekmez:

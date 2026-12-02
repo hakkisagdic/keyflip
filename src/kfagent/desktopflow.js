@@ -1,6 +1,11 @@
 // Nine-step journaled Claude Desktop switch state machine:
 // prepare -> notice -> turn_edge -> quit -> swap -> open -> verify -> resume -> close.
 // Every side effect is injectable; optional ui/resume hooks record "skipped" when absent.
+// Before the quit, the switch gate (switchgate.js) holds the flow while a keyflip run job of Claude Desktop
+// is in a critical section (journal step "gate", up to desktop.criticalWaitSeconds; a timeout closes the
+// flow as critical-timeout with nothing changed), records the processes the quit will cut, and after the
+// resume wakes every owner that waited or was cut. opts.gate === false turns the gate off (tests of the
+// other steps); opts.gate may also be an object with the switchgate functions to fake.
 import fs from 'fs';
 import path from 'path';
 import * as _appauth from '../appauth.js';
@@ -9,6 +14,7 @@ import * as _appsessions from '../appsessions.js';
 import * as _config from '../config.js';
 import * as _journal from './journal.js';
 import * as _rules from './rules.js';
+import * as _switchgate from '../switchgate.js';
 
 const STEPS = ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify', 'resume', 'close'];
 
@@ -155,6 +161,12 @@ async function runTick(ctx, opts) {
       : function (c, o) {
           return _appsessions.consolidate(c, o);
         };
+  const mergeFields =
+    typeof opts.mergeFields === 'function'
+      ? opts.mergeFields
+      : function (c, o) {
+          return _appsessions.consolidate(c, o);
+        };
   const detectRaw =
     typeof opts.detect === 'function'
       ? opts.detect
@@ -209,6 +221,7 @@ async function runTick(ctx, opts) {
           }
           return res;
         };
+  const gate = opts.gate === false ? null : opts.gate && typeof opts.gate === 'object' ? opts.gate : _switchgate;
   const waitMs = opts.waitMs !== undefined ? opts.waitMs : 20000;
   const openWaitMs = opts.openWaitMs !== undefined ? opts.openWaitMs : 15000;
   const pollMs = opts.pollMs !== undefined ? opts.pollMs : 500;
@@ -279,7 +292,8 @@ async function runTick(ctx, opts) {
       sessList = [];
     }
     try {
-      await consolidate(ctx, { target: rec.target });
+      // With Claude open, its own session records are not rewritten (only missing copies are added).
+      await consolidate(ctx, { target: rec.target, fieldMerge: !isRunning() });
     } catch {
       /* consolidating session pointers is best effort */
     }
@@ -385,6 +399,76 @@ async function runTick(ctx, opts) {
   // 4. quit
   if (!stepDone(rec, 'quit')) {
     if (isRunning()) {
+      // 4a. the switch gate: never quit Claude while one of its jobs is in a critical section.
+      if (gate) {
+        const meta = { tool: 'claude-desktop', surface: 'desktop', account: rec.target };
+        const g = await gate.tick(ctx, meta, rec.gate || null, {
+          nowMs: now(),
+          limitSeconds: opts.criticalWaitSeconds,
+          deps: opts.gateDeps,
+        });
+        if (g.state === 'wait') {
+          rec = _journal.advance(ctx, rec.id, 'gate', {
+            status: 'waiting',
+            nextStep: 'gate',
+            nowMs: now(),
+            reason: g.reason,
+            gate: g.gate,
+          });
+          return { result: 'deferred', step: 'gate', target: rec.target, reason: g.reason, journal: rec };
+        }
+        if (g.state === 'timeout') {
+          rec = _journal.advance(ctx, rec.id, 'gate', {
+            status: 'failed',
+            nextStep: 'gate',
+            nowMs: now(),
+            reason: g.reason,
+            gate: g.gate,
+          });
+          const cleanReason = _journal.sanitizeText(g.reason, ctx && ctx.home);
+          await sendNotice('Desktop switch to ' + rec.target + ' failed: ' + g.reason);
+          rec = _journal.close(ctx, rec.id, 'critical-timeout', { nowMs: now(), reason: cleanReason, ledger: false });
+          return {
+            result: 'critical-timeout',
+            step: 'gate',
+            target: rec.target,
+            reason: cleanReason,
+            blocker: g.blocker,
+            journal: rec,
+          };
+        }
+        // The gate held the flow: sessions may have started a turn meanwhile, so the turn edge is checked
+        // again before anything is quit (once; a new critical wait asks for another check).
+        if (rec.gate && typeof rec.gate.startedAt === 'number' && !rec.gate.rechecked) {
+          rec = _journal.advance(ctx, rec.id, 'gate', {
+            status: 'done',
+            nextStep: 'turn_edge',
+            nowMs: now(),
+            gate: Object.assign({}, g.gate, { blocking: [], rechecked: true }),
+          });
+          const why = 'the switch gate waited; checking the turn edge again before quitting';
+          rec = _journal.advance(ctx, rec.id, 'turn_edge', {
+            status: 'waiting',
+            nextStep: 'turn_edge',
+            nowMs: now(),
+            turnWaitStartedAt: now(),
+            reason: why,
+          });
+          return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: why, journal: rec };
+        }
+        // Clear: record what the quit will cut, and remember whose jobs waited or are cut (woken after the resume).
+        gate.recordQuit(ctx, meta, g.check ? g.check.atRisk : [], { nowMs: now() });
+        const gateState = Object.assign({}, g.gate, {
+          owners: gate.mergeOwners(g.gate.owners, gate.cutOwners(g.check)),
+          blocking: [],
+        });
+        rec = _journal.advance(ctx, rec.id, 'gate', {
+          status: 'done',
+          nextStep: 'quit',
+          nowMs: now(),
+          gate: gateState,
+        });
+      }
       const quitRes = await quit();
       // quit() may be the real macOS quit (platform.js): it already waited, pressed Claude's own
       // confirmation and named why it failed. Only a plain quit (no result) needs the poll here.
@@ -477,6 +561,15 @@ async function runTick(ctx, opts) {
       await open();
       const failReason = applyRes.reason || 'apply failed';
       return closeFlow('apply-failed', failReason, 'Desktop switch to ' + rec.target + ' failed: ' + failReason);
+    }
+    // Claude is closed now: apply the session field merge (titles, sticky archive) that prepare had to
+    // leave out while the app owned its records. Best effort.
+    if (!isRunning()) {
+      try {
+        await mergeFields(ctx, { target: rec.target, fieldMerge: true });
+      } catch {
+        /* sharing sessions never fails a switch */
+      }
     }
     rec = _journal.advance(ctx, rec.id, 'swap', {
       status: 'done',
@@ -595,8 +688,10 @@ async function runTick(ctx, opts) {
 
   // 8. resume
   if (!stepDone(rec, 'resume')) {
+    let resumeRes = null;
     if (typeof opts.resume === 'function') {
       const res = await opts.resume(ctx, rec.sessions || []);
+      resumeRes = res || null;
       if (res && Array.isArray(res.failed) && res.failed.length && !res.notified) {
         const msg =
           typeof res.noticeMessage === 'string' && res.noticeMessage
@@ -625,6 +720,20 @@ async function runTick(ctx, opts) {
         nextStep: 'close',
         nowMs: now(),
       });
+    }
+    // Wake the owners: sessions through the resume path above, every owner that waited or was cut with
+    // a notice. Each wake is one switch.verify event.
+    if (gate) {
+      try {
+        gate.wake(
+          ctx,
+          { tool: 'claude-desktop', surface: 'desktop', account: rec.target },
+          (rec.gate && rec.gate.owners) || [],
+          { resumed: resumeRes || {}, nowMs: now() },
+        );
+      } catch {
+        /* waking is best effort: the switch itself is done */
+      }
     }
     await hook('resume');
   }

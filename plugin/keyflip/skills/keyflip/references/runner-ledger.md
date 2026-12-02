@@ -76,6 +76,18 @@ keyflip ledger query --owner kiro:nightly --json
 the processes below that app's main process (not its own helpers), with pid, age, cwd and command.
 It is read-only: move what matters into `keyflip run` before a switch.
 
+## The switch gate
+
+Every keyflip switch that quits an app (Claude Desktop, and the Kiro / ChatGPT / Cursor / Claude
+clones of `keyflip instance launch|kill`) waits while a job of that tool, or a job whose process the
+quit would cut, is in a critical section: up to `desktop.criticalWaitSeconds` (default 1800). On
+timeout it fails and changes nothing. `keyflip state` shows the wait (`gates.waiting`: "waiting for
+<job> (<lock>) since <t>, up to <limit>") and the last timeout (`gates.failed`). After the reopen,
+each owner that waited or was cut is woken: through the app's resume path, or a "devam" notice in
+`runner/notices/<owner>.json` that an agent should read when it starts. `keyflip <account> --only app
+--dry-run` shows the gate's decision without writing anything. To hold a switch back from your own
+job, enter a critical section (`keyflip run critical enter`) and leave it as soon as it is safe.
+
 ## MCP tools
 
 Read-only, no confirmation: `keyflip_state`, `keyflip_run_list`, `keyflip_run_status`,

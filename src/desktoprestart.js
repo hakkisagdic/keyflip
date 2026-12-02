@@ -25,6 +25,10 @@ import * as _core from './core.js';
 import * as _profiles from './profiles.js';
 import { redact } from './redact.js';
 import * as _desktopflow from './kfagent/desktopflow.js';
+import * as _switchgate from './switchgate.js';
+import * as _desktophold from './desktophold.js';
+import * as _usage from './usage.js';
+import * as _ledger from './ledger.js';
 import * as _journal from './kfagent/journal.js';
 import * as _ui from './kfagent/ui.js';
 import * as _desktopnotice from './desktopnotice.js';
@@ -479,6 +483,75 @@ function revalidate(ctx, rec, deps, now) {
   return next;
 }
 
+// Automatic requests (autoswitch, a follow of an automatic CLI move) that would undo a manual desktop switch
+// or move the desktop to a fuller account are dropped here, whoever recorded them (desktophold.js).
+// deps: desktopAccount(ctx), usedPct(name), minHoursHold. -> rec | null (nothing left)
+function dropRefusedAuto(ctx, rec, deps, now) {
+  if (!rec || !Array.isArray(rec.actions)) return rec;
+  if (
+    !rec.actions.some(function (a) {
+      return a.kind === 'account' && _desktophold.isAutomatic(a);
+    })
+  )
+    return rec;
+  let current;
+  const cur = function () {
+    if (current !== undefined) return current;
+    try {
+      current = deps.desktopAccount
+        ? deps.desktopAccount(ctx) || null
+        : ctx.platform === 'darwin' && !testMode()
+          ? desktopAccountNow(ctx)
+          : null;
+    } catch (e) {
+      current = null;
+    }
+    return current;
+  };
+  const usedPct =
+    typeof deps.usedPct === 'function'
+      ? deps.usedPct
+      : function (name) {
+          return _usage.cachedUsedPct(ctx, name, now);
+        };
+  const keep = [];
+  const dropped = [];
+  rec.actions.forEach(function (a) {
+    if (a.kind !== 'account' || !_desktophold.isAutomatic(a)) {
+      keep.push(a);
+      return;
+    }
+    const why = _desktophold.refuseAuto(ctx, a.target, {
+      nowMs: now,
+      minHours: deps.minHoursHold,
+      current: cur(),
+      usedPct: usedPct,
+    });
+    if (why) dropped.push({ a: a, why: why });
+    else keep.push(a);
+  });
+  if (!dropped.length) return rec;
+  dropped.forEach(function (d) {
+    _log.log('desktop: dropped an automatic switch to ' + d.a.target + ': ' + d.why);
+    _ledger.append(ctx, {
+      kind: 'switch.fail',
+      tool: 'claude-desktop',
+      surface: 'desktop',
+      account: d.a.target,
+      owner: 'keyflip:' + (d.a.reason || 'autoswitch'),
+      result: 'refused',
+      reason: d.why,
+    });
+  });
+  if (!keep.length) {
+    clearPending(ctx);
+    return null;
+  }
+  const next = Object.assign({}, rec, { actions: keep });
+  writePending(ctx, next);
+  return next;
+}
+
 // Why autoswitch asked for this restart, in words a session can read; '' for any other requester.
 function triggerOf(action) {
   if (!action) return '';
@@ -494,6 +567,8 @@ function mapAgentOutcome(out, rec) {
   if (out.result === 'unverified') return { state: 'restarted', reason: out.reason };
   if (out.result === 'deferred') return { state: 'deferred', reason: out.reason, pending: rec || undefined };
   if (out.result === 'quit-failed') return { state: 'quit-failed', reason: out.reason, pending: rec || undefined };
+  // The switch gate timed out on a critical job: nothing was quit or swapped; the reason names the job.
+  if (out.result === 'critical-timeout') return { state: 'critical-timeout', reason: out.reason, blocker: out.blocker };
   return { state: 'apply-failed', reason: out.reason || out.result };
 }
 
@@ -506,6 +581,11 @@ async function processPendingAgent(ctx, deps) {
   let dropped = false;
   if (rec) {
     rec = revalidate(ctx, rec, deps, now);
+    if (!rec) dropped = true;
+  }
+  // A flow already under way is never cut short here; only a request that has not started is checked.
+  if (rec && !openFlows.length) {
+    rec = dropRefusedAuto(ctx, rec, deps, now);
     if (!rec) dropped = true;
   }
   if (!openFlows.length && !rec) return dropped ? { state: 'none', dropped: true } : { state: 'none' };
@@ -640,6 +720,9 @@ async function processPendingAgent(ctx, deps) {
           ? _desktopresume.createResumeSeam({ ui: ui, notify: notify, target: target })
           : undefined,
     decide: deps.decide,
+    gate: deps.gate,
+    gateDeps: deps.gateDeps,
+    criticalWaitSeconds: deps.criticalWaitSeconds,
     hasProfile: function (c, t) {
       if (typeof deps.hasDesktopLogin === 'function') return deps.hasDesktopLogin(c, t);
       if (customKinds) return true;
@@ -689,6 +772,9 @@ async function processPendingAgent(ctx, deps) {
   }
   const mapped = mapAgentOutcome(out, rec);
   if (out && out.target && mapped.state !== 'none') mapped.flowTarget = out.target;
+  // A person (CLI --only app, keyflip_switch) moved the desktop: hold it there against automatic moves.
+  if (out && out.result === 'completed' && acctAction && !_desktophold.isAutomatic(acctAction) && out.target)
+    _desktophold.recordManual(ctx, out.target, { nowMs: now, by: acctAction.reason || 'manual' });
   return mapped;
 }
 
@@ -713,6 +799,8 @@ async function processPending(ctx, deps) {
   let rec = readPending(ctx);
   if (!rec) return { state: 'none' };
   rec = revalidate(ctx, rec, deps, now);
+  if (!rec) return { state: 'none', dropped: true };
+  rec = dropRefusedAuto(ctx, rec, deps, now);
   if (!rec) return { state: 'none', dropped: true };
   const enabled = deps.enabled !== undefined ? deps.enabled : cfg(ctx, 'desktop.autoRestart', true);
   // Live process view (macOS, not under test): the main app vs keyflip clones of it.
@@ -823,6 +911,32 @@ async function processPending(ctx, deps) {
     }
   }
   const what2 = describe(rec);
+  // The switch gate: a keyflip run job of Claude Desktop in a critical section holds the quit (bounded by
+  // desktop.criticalWaitSeconds); a timeout drops the request with nothing changed.
+  const gate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
+  const acct0 = rec.actions.find(function (a) {
+    return a.kind === 'account';
+  });
+  const gateMeta = { tool: 'claude-desktop', surface: 'desktop', account: (acct0 && acct0.target) || null };
+  let gateState = null;
+  if (gate) {
+    const g = await gate.tick(ctx, gateMeta, rec.gate || null, {
+      nowMs: now,
+      limitSeconds: deps.criticalWaitSeconds,
+      deps: deps.gateDeps,
+    });
+    if (g.state === 'wait') {
+      writePending(ctx, Object.assign({}, rec, { gate: g.gate }));
+      return { state: 'deferred', reason: g.reason, pending: rec };
+    }
+    if (g.state === 'timeout') {
+      clearPending(ctx);
+      await notify('desktop-restart', 'Claude Desktop was not restarted to ' + what2 + ': ' + g.reason + '.');
+      return { state: 'critical-timeout', reason: g.reason, blocker: g.blocker };
+    }
+    gate.recordQuit(ctx, gateMeta, g.check ? g.check.atRisk : [], { nowMs: now });
+    gateState = Object.assign({}, g.gate, { owners: gate.mergeOwners(g.gate.owners, gate.cutOwners(g.check)) });
+  }
   await notify('desktop-restart', 'Restarting Claude Desktop to ' + what2 + '.');
   const quitRes = await quit();
   const waitMs = deps.waitMs !== undefined ? deps.waitMs : 20000;
@@ -853,6 +967,13 @@ async function processPending(ctx, deps) {
   }
   const a = await apply();
   open(); // reopen whatever happened: the user had it open
+  if (gate && gateState) {
+    try {
+      gate.wake(ctx, gateMeta, gateState.owners || [], { nowMs: now });
+    } catch (e) {
+      /* waking is best effort */
+    }
+  }
   if (a && a.ok === false) {
     await notify(
       'desktop-restart',
@@ -863,6 +984,8 @@ async function processPending(ctx, deps) {
   }
   clearPending(ctx);
   _log.log('desktop: restarted to ' + what2 + ' (idle: ' + d.reason + ')');
+  if (acct0 && !_desktophold.isAutomatic(acct0))
+    _desktophold.recordManual(ctx, acct0.target, { nowMs: now, by: acct0.reason || 'manual' });
   return { state: 'restarted' };
 }
 
@@ -899,7 +1022,10 @@ async function switchViaAgent(ctx, target, deps) {
   const started = nowFn();
   const turnWait = deps.turnWaitSeconds !== undefined ? deps.turnWaitSeconds : cfg(ctx, 'desktop.turnWaitSeconds', 600);
   const slack = deps.slackSeconds !== undefined ? deps.slackSeconds : 120;
-  const deadline = started + (Math.max(0, turnWait) + Math.max(0, slack)) * 1000;
+  // The switch gate may hold the quit for a critical job on top of the turn-edge wait.
+  const criticalWait =
+    deps.criticalWaitSeconds !== undefined ? deps.criticalWaitSeconds : _switchgate.waitSecondsOf(ctx);
+  const deadline = started + (Math.max(0, turnWait) + Math.max(0, criticalWait) + Math.max(0, slack)) * 1000;
   const tickMs = deps.tickMs !== undefined ? deps.tickMs : 2000;
   const wait = typeof deps.sleep === 'function' ? deps.sleep : sleep;
   // Another desktop switch is already under way: never let it run in this one's name.
@@ -921,10 +1047,17 @@ async function switchViaAgent(ctx, target, deps) {
   _log.log('desktop: switch to ' + target + ' requested (manual, through the agent)');
   const tickDeps = Object.assign({ minSwitchIntervalHours: 0, enabled: true }, deps);
   delete tickDeps.nowFn;
+  delete tickDeps.onDeferred;
   let out;
+  let said = null;
   for (;;) {
     out = await processPending(ctx, tickDeps);
     if (!out || out.state !== 'deferred') break;
+    // Say why it waits (turn edge, switch gate) once per new reason, so a person is not left guessing.
+    if (typeof deps.onDeferred === 'function' && out.reason && out.reason !== said) {
+      said = out.reason;
+      deps.onDeferred(out.reason);
+    }
     // A keyflip clone (handover) blocks the quit until it is closed; waiting the turn bound does not help.
     if (/keyflip Claude instance is running/.test(String(out.reason || ''))) break;
     if (nowFn() >= deadline) break;
@@ -963,5 +1096,6 @@ export {
   DESKTOP_MANUAL_SOURCE,
   appSurface,
   switchViaAgent,
+  dropRefusedAuto,
   defaultNotify as notifyLoud,
 };
