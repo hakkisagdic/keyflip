@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "keyflip": {
+      "command": "keyflip",
+      "args": ["mcp"]
+    }
+  }
+}

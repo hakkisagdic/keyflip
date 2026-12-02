@@ -351,6 +351,87 @@ SCHEMA['usage.cacheTtlSeconds'] = {
   max: 3600,
   help: 'How long to cache per-account usage before refetching.',
 };
+// The pacing model (`keyflip pace`, `keyflip run --account auto`, the keyflip agent).
+SCHEMA['pace.hardStopPct'] = {
+  type: 'int',
+  default: 98,
+  min: 50,
+  max: 100,
+  help: 'New jobs move off an account once its 5 h, weekly or (with --model) model pool is at this % (the account rests).',
+};
+SCHEMA['pace.reservePct'] = {
+  type: 'int',
+  default: 5,
+  min: 0,
+  max: 50,
+  help: 'Weekly % kept back on every account; an account with this much or less left rests.',
+};
+SCHEMA['pace.jobBurnPctPerHour'] = {
+  type: 'int',
+  default: 2,
+  min: 1,
+  max: 50,
+  help: 'Weekly % one headless job is expected to burn per hour; an account takes as many concurrent jobs as its safe rate carries (at least one).',
+};
+SCHEMA['pace.takeMorePct'] = {
+  type: 'int',
+  default: 20,
+  min: 0,
+  max: 100,
+  help: 'Recommend "take more" when at least this much weekly % would be left unused at the reset at the current rate.',
+};
+SCHEMA['pace.urgencyHours'] = {
+  type: 'int',
+  default: 48,
+  min: 1,
+  max: 168,
+  help: 'Within this many hours of the reset, quota that would expire unused gets a ranking boost.',
+};
+SCHEMA['pace.burnWindowHours'] = {
+  type: 'int',
+  default: 24,
+  min: 1,
+  max: 168,
+  help: 'The burn rate is measured over the usage history of the last this many hours.',
+};
+SCHEMA['pace.startHoldSeconds'] = {
+  type: 'int',
+  default: 120,
+  min: 10,
+  max: 3600,
+  help: 'A just-picked account counts as running one more job for this long, until the runner records the job.',
+};
+SCHEMA['pace.rateBackoffSeconds'] = {
+  type: 'int',
+  default: 120,
+  min: 10,
+  max: 3600,
+  help: 'After a per-minute rate-limit 429, no new job starts on that account for this long (pacing on the same account).',
+};
+// keyflip's own supervision agent (`keyflip agent run`). Its model runs on keysmith, never on a
+// subscription login. agent.provider names a keyflip provider profile (base URL + key in the store).
+SCHEMA['agent.intervalMinutes'] = {
+  type: 'int',
+  default: 10,
+  min: 1,
+  max: 240,
+  help: 'How often the keyflip agent loop runs (health, renewals, quota, pace, desktop advice).',
+};
+SCHEMA['agent.model'] = {
+  type: 'string',
+  default: 'cheap',
+  help: 'The keysmith alias (model name) the keyflip agent asks for its short advice. A cheap or free one.',
+};
+SCHEMA['agent.provider'] = {
+  type: 'string',
+  default: 'keysmith-agent',
+  help: 'The keyflip provider profile (keyflip provider add) holding the keysmith gateway URL and a keysmith key, or a Claude API key. Never a subscription login.',
+};
+SCHEMA['agent.useModel'] = {
+  type: 'bool',
+  default: true,
+  help: 'Ask the model for a one-line advice each tick. Off: the agent runs only its deterministic parts.',
+};
 // Where the BACKGROUND chores (dream / distill / recall --answer) compute their summaries. The
 // default keeps `claude -p`, i.e. the subscription; the point of these keys is that a chore does NOT
 // have to be paid for with plan quota. llm.key_env is the NAME of an env var, never a secret value.

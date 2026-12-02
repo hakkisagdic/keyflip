@@ -1602,6 +1602,71 @@ generalizes, without a plist per job:
 | `launchctl list` / `kill <pid>` | `keyflip run list` / `keyflip run stop <id>` (its own group only) |
 | nothing tells a switch to wait | `--critical`, `--critical-lock`, `run critical enter` |
 
+### Spreading work over the accounts (`pace`, `run --account`, `agent run`)
+
+Several subscription accounts burn out one at a time when all work lands on
+the active one, while another account's weekly quota expires unused. The
+**pacing model** looks at what each account has left and how long until it
+resets, and puts new work where it fits. Every account can take any job: a
+headless job runs as one official `claude` process on the picked account, in
+that account's own config directory, so nothing is switched and jobs on
+different accounts run at the same time. There is no proxy, no per-request
+token injection and no request rewriting.
+
+```bash
+keyflip pace                 # per account: used, reset in, burn/h, safe rate/h, recommendation
+keyflip pace --json          # the same for scripts (also MCP keyflip_pace)
+keyflip pace --watch         # a terminal view: quota bars and reset countdowns
+keyflip run --account auto -- claude -p "say ok"        # the pacing model picks the account
+keyflip run --account work --model fable -- claude -p "…"  # a named account (refused while it rests)
+keyflip run --account auto --fallback keysmith-free -- claude -p "…"  # no account free: a provider profile
+keyflip agent install        # once: keyflip's own supervision loop under launchd (dev.keyflip.agent)
+keyflip agent run --once     # one pass by hand
+keyflip quota --live         # every provider: a reading with source and age, or why there is none
+```
+
+- **The model.** For each account: weekly `used` and `left`, `hoursToReset`,
+  `burnPerHour` (from the usage history; empty when there are not enough
+  samples, never guessed), `safeRatePerHour` (what is left minus a 5 % reserve,
+  spread to the reset), `headroom` (what is left at the reset at the current
+  rate) and an urgency boost for quota that would expire unused within 48 h.
+  The recommendation is **take more**, **normal**, **slow down** or **rest**
+  (5 h, weekly or the `--model` pool at 98 %, or inside the reserve).
+- **No burst burn.** `--account auto` ranks by remaining quota over time to
+  reset, and an account takes only as many concurrent jobs as its safe rate
+  carries (`pace.jobBurnPctPerHour`, at least one). Starts in the same second
+  are spread through a lock and a short reservation. An account in **rest** is
+  never picked; one without a reading is used only after every known account
+  is at its rate, one job at a time.
+- **Two kinds of 429.** A spent pool rests the account so the next job goes
+  elsewhere; a per-minute limit only paces new starts on that account for two
+  minutes. Both come from the logs of jobs that ended (read by the agent) or
+  from the plugin's `StopFailure` hook, and land in the ledger as `pace.limit`.
+- **Account directories.** `~/.config/keyflip/accounts/<account>/claude`
+  holds that account's CLI login (`0600`). A job runs where the login already
+  lives: on the live CLI account it shares `~/.claude`, on an account a
+  parallel session uses it shares that session's directory, so one refresh
+  token never has two holders. The newer copy wins, keyflip does not renew a
+  login while a job runs on it, and a renewed login is written back only to
+  the same account. `ANTHROPIC_BASE_URL` never reaches the job, and a
+  `settings.json` that routes to a gateway refuses it.
+- **The desktop app** stays on one account. `keyflip pace` says when to move it
+  and to which account; you or the switch flow make the move.
+- **keyflip's agent** (`keyflip agent run`, every 10 minutes) reads health,
+  quota and pace, renews logins, keeps the account directories in step, records
+  429s, decides the desktop advice and writes `agent.tick` to the ledger and its
+  last tick to `keyflip state`. Its short advice comes from a model on keysmith
+  (`agent.model`, default the `cheap` alias, through the provider profile in
+  `agent.provider`) or a Claude API key, never a subscription login. When the
+  model cannot be reached, everything else still runs.
+- **Plugin hooks.** The Claude Code plugin adds a `SessionStart` hook (the
+  session's account and its pace as context) and a `StopFailure` hook (records
+  a 429 by kind). It never swaps the credential of a running session.
+- Settings: `pace.hardStopPct` (98), `pace.reservePct` (5),
+  `pace.jobBurnPctPerHour` (2), `pace.takeMorePct` (20), `pace.urgencyHours`
+  (48), `pace.burnWindowHours` (24), `agent.intervalMinutes` (10),
+  `agent.model`, `agent.provider`, `agent.useModel`.
+
 ### Headless import (`add --token`)
 
 `keyflip add <name> --token <file|->` saves a raw credentials JSON blob

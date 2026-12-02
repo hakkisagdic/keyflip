@@ -170,21 +170,35 @@ function defaultFetch() {
 // (c1) claude.ai's own usage API with the account's saved browser session. Same window shape as the
 // OAuth usage endpoint ({ seven_day: { utilization, resets_at } }), parsed by usage.parseUsage.
 async function readWebHttp(ctx, name, opts, nowMs) {
+  const r = await webUsage(ctx, name, opts);
+  if (!r.usage) return null;
+  const reset = readingResetOf({ usage: r.usage }, nowMs);
+  return reset ? reset.resetsAt : null;
+}
+
+// The whole usage reading (every window) from claude.ai's usage API with the account's SAVED browser
+// session: the way to read an account whose CLI login cannot (a long-lived, inference-only token).
+// -> { usage } | { usage: null, reason }. Never the live browser, never a keychain prompt for nothing.
+async function webUsage(ctx, name, opts) {
+  opts = opts || {};
   const doFetch = opts.webFetch || opts.fetch || defaultFetch();
-  if (!doFetch) return null;
+  if (!doFetch) return { usage: null, reason: 'offline' };
   const find = opts.findSession || _chatsession.findSession;
-  // Only an account with a SAVED session: never the live browser, never a keychain prompt for nothing.
-  if (!opts.findSession && !_chatsession.snapshotsFor(ctx, name).length) return null;
+  if (!opts.findSession && !_chatsession.snapshotsFor(ctx, name).length)
+    return { usage: null, reason: 'no saved claude.ai browser session for this account' };
   let s = null;
   try {
     s = find(ctx, { account: name, run: opts.run });
   } catch (e) {
-    return null;
+    s = null;
   }
-  if (!s || !s.cookie) return null;
+  if (!s || !s.cookie) return { usage: null, reason: 'the saved claude.ai browser session could not be read' };
   const get = async function (p) {
     const res = await doFetch('https://claude.ai' + p, { headers: _chat.headers(s.cookie) });
-    if (!res || !res.ok) return null;
+    if (!res || !res.ok) {
+      const e = new Error('claude.ai answered ' + ((res && res.status) || 'nothing'));
+      throw e;
+    }
     return res.json();
   };
   try {
@@ -193,12 +207,12 @@ async function readWebHttp(ctx, name, opts, nowMs) {
       const orgs = await get('/api/organizations');
       org = Array.isArray(orgs) && orgs[0] && orgs[0].uuid ? orgs[0].uuid : null;
     }
-    if (!org || !/^[A-Za-z0-9-]+$/.test(org)) return null;
+    if (!org || !/^[A-Za-z0-9-]+$/.test(org)) return { usage: null, reason: 'no organization in the saved session' };
     const body = await get('/api/organizations/' + org + '/usage');
-    const r = readingResetOf({ usage: _usage.parseUsage(body) }, nowMs);
-    return r ? r.resetsAt : null;
+    const u = _usage.parseUsage(body);
+    return u ? { usage: u } : { usage: null, reason: 'claude.ai returned no usage windows' };
   } catch (e) {
-    return null;
+    return { usage: null, reason: 'the saved browser session could not read usage: ' + ((e && e.message) || e) };
   }
 }
 
@@ -300,4 +314,4 @@ async function readReset(ctx, name, opts) {
   return null;
 }
 
-export { readReset, readCache, remember, rollForward, cachePath, CACHE_FILE, WEEK_MS };
+export { readReset, webUsage, readCache, remember, rollForward, cachePath, CACHE_FILE, WEEK_MS };

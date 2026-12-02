@@ -259,6 +259,14 @@ const CATALOG = [
     desc: 'What is going on now: active account per tool, runner jobs and critical sections, a pending switch and why it waits, the last 20 ledger events, and the login-health snapshot.',
   },
   {
+    name: 'pace',
+    group: 'accounts',
+    safe: true,
+    usage:
+      'keyflip pace [--json] [--cached] [--model M] [--watch [--interval S]] | pace note <account> quota|rate | pace hook <event>',
+    desc: 'The pacing model: per account used, left, hours to reset, burn per hour, the safe rate and the recommendation (take more, normal, slow down, rest); which account takes the next job, and where the desktop app should be.',
+  },
+  {
     name: 'renew',
     group: 'accounts',
     safe: false,
@@ -501,7 +509,7 @@ const CATALOG = [
     group: 'orchestration',
     safe: false,
     usage:
-      'keyflip run <name> [-- args]  ·  keyflip run --owner <tool>:<name> [--critical-lock P] [--critical] [--cwd D] [--log F] [--label L] -- <cmd...>  ·  keyflip run list|status|logs|wait|stop|critical|orphans-at-risk|install|service',
+      'keyflip run <name> [-- args]  ·  keyflip run --owner <tool>:<name> [--critical-lock P] [--critical] [--cwd D] [--log F] [--label L] -- <cmd...>  ·  keyflip run --account auto|<name> [--model M] -- claude -p "…"  ·  keyflip run list|status|logs|wait|stop|critical|orphans-at-risk|install|service',
     desc: 'Parallel session: run Claude as that account in this terminal only. With --owner: run a long job under the keyflip runner (launchd dev.keyflip.runner), outside every agent app, so it survives the app quitting for a switch — for any tool (claude, kiro, agy, qoder, cursor, codex, script…).',
   },
   {
@@ -525,8 +533,8 @@ const CATALOG = [
     group: 'cost',
     safe: true,
     usage:
-      'keyflip quota [--json] | record <tool> <account> <pool> --used N [--left N] [--resets ISO] --source ui|manual',
-    desc: 'Unified quota table across Claude, Antigravity pools, API credits, and providers (used first).',
+      'keyflip quota [--json] [--live] | record <tool> <account> <pool> --used N [--left N] [--resets ISO] --source ui|manual',
+    desc: 'Unified quota table across Claude, Codex, Kiro, Antigravity, Gemini, Copilot, Qoder, opencode, keysmith and API credits (used first): every row is a reading with its source and age, or the reason there is none. --live also asks the network and CLI readers.',
   },
   {
     name: 'cost',

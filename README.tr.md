@@ -1641,6 +1641,71 @@ genelleştirdiği şeydir; iş başına plist gerekmez:
 | `launchctl list` / `kill <pid>` | `keyflip run list` / `keyflip run stop <id>` (yalnız kendi grubu) |
 | geçişe beklemesini söyleyen bir şey yok | `--critical`, `--critical-lock`, `run critical enter` |
 
+### İşi hesaplara yaymak (`pace`, `run --account`, `agent run`)
+
+Bütün iş etkin hesaba düşünce abonelik hesapları birer birer tükenir; bu
+sırada başka bir hesabın haftalık kotası kullanılmadan yenilenir. **Hız
+modeli** her hesabın ne kadar kaldığına ve yenilenmeye ne kadar kaldığına
+bakar ve yeni işi sığdığı yere koyar. Her hesap her işi alabilir: başsız bir
+iş, seçilen hesapta, o hesabın kendi yapılandırma klasöründe tek bir resmi
+`claude` süreci olarak çalışır. Hiçbir şey geçiş yapmaz ve farklı hesaplardaki
+işler aynı anda çalışır. Vekil sunucu yok, istek başına token koyma yok,
+istek yeniden yazma yok.
+
+```bash
+keyflip pace                 # hesap başına: kullanılan, yenilenmeye kalan, saatlik tüketim, güvenli hız, öneri
+keyflip pace --json          # betikler için (MCP: keyflip_pace)
+keyflip pace --watch         # terminal görünümü: kota çubukları ve geri sayım
+keyflip run --account auto -- claude -p "say ok"        # hesabı hız modeli seçer
+keyflip run --account work --model fable -- claude -p "…"  # adı verilen hesap (dinlenirken reddedilir)
+keyflip run --account auto --fallback keysmith-free -- claude -p "…"  # boş hesap yoksa sağlayıcı profili
+keyflip agent install        # bir kez: keyflip'in kendi gözetim döngüsü (launchd dev.keyflip.agent)
+keyflip agent run --once     # elle tek tur
+keyflip quota --live         # her sağlayıcı: kaynağı ve yaşıyla bir okuma ya da neden olmadığı
+```
+
+- **Model.** Her hesap için: haftalık `used` ve `left`, `hoursToReset`,
+  `burnPerHour` (kullanım geçmişinden; yeterli örnek yoksa boş, asla tahmin
+  değil), `safeRatePerHour` (kalan eksi %5 yedek, yenilenmeye kadar yayılmış),
+  `headroom` (bu hızla yenilenmede kalacak olan) ve 48 saat içinde boşa gidecek
+  kota için aciliyet artışı. Öneri **take more**, **normal**, **slow down** ya
+  da **rest**'tir (5 saatlik, haftalık ya da `--model` havuzu %98'de, ya da
+  yedeğin içinde).
+- **Ani tüketim yok.** `--account auto` kalan kotayı yenilenmeye kalan süreye
+  bölerek sıralar; bir hesap, güvenli hızının taşıdığı kadar eşzamanlı iş alır
+  (`pace.jobBurnPctPerHour`, en az bir). Aynı saniyedeki başlatmalar bir kilit
+  ve kısa bir rezervasyonla dağıtılır. **rest** durumundaki hesap asla
+  seçilmez; okuması olmayan hesap, bilinen her hesap hızına ulaştıktan sonra
+  ve tek tek kullanılır.
+- **İki tür 429.** Biten havuz hesabı dinlendirir, sonraki iş başka hesaba
+  gider; dakikalık sınır yalnız o hesapta yeni başlatmaları iki dakika
+  yavaşlatır. İkisi de biten işlerin günlüklerinden (ajan okur) ya da
+  eklentinin `StopFailure` kancasından gelir ve kütüğe `pace.limit` olarak
+  yazılır.
+- **Hesap klasörleri.** `~/.config/keyflip/accounts/<hesap>/claude` o hesabın
+  CLI girişini (`0600`) tutar. İş, girişin zaten bulunduğu yerde çalışır: canlı
+  CLI hesabında `~/.claude`'u, paralel oturumun kullandığı hesapta o oturumun
+  klasörünü paylaşır; böylece bir refresh token'ın iki sahibi olmaz. Yeni kopya
+  kazanır, iş koşarken keyflip o girişi yenilemez, yenilenen giriş yalnız aynı
+  hesaba geri yazılır. `ANTHROPIC_BASE_URL` işe geçmez; bir gateway'e yönlendiren
+  `settings.json` işi reddeder.
+- **Masaüstü uygulaması** tek hesapta kalır. `keyflip pace` ne zaman ve hangi
+  hesaba geçmesi gerektiğini söyler; geçişi siz ya da geçiş akışı yapar.
+- **keyflip'in ajanı** (`keyflip agent run`, 10 dakikada bir) sağlığı, kotayı
+  ve hızı okur, girişleri yeniler, hesap klasörlerini eşitler, 429'ları kaydeder,
+  masaüstü önerisini verir; kütüğe `agent.tick`, `keyflip state`'e son turunu
+  yazar. Kısa önerisini keysmith üzerindeki bir modelden (`agent.model`,
+  varsayılan `cheap` takma adı, `agent.provider` sağlayıcı profiliyle) ya da bir
+  Claude API anahtarından alır; abonelik girişini asla kullanmaz. Model
+  erişilemezse geri kalan her şey yine çalışır.
+- **Eklenti kancaları.** Claude Code eklentisi bir `SessionStart` kancası
+  (oturumun hesabı ve hızı bağlam olarak) ve bir `StopFailure` kancası (429'u
+  türüyle kaydeder) ekler. Çalışan bir oturumun girişini asla değiştirmez.
+- Ayarlar: `pace.hardStopPct` (98), `pace.reservePct` (5),
+  `pace.jobBurnPctPerHour` (2), `pace.takeMorePct` (20), `pace.urgencyHours`
+  (48), `pace.burnWindowHours` (24), `agent.intervalMinutes` (10),
+  `agent.model`, `agent.provider`, `agent.useModel`.
+
 ### Headless içe aktarma (`add --token`)
 
 `keyflip add <ad> --token <dosya|->`, ham bir kimlik JSON blob'unu

@@ -1,0 +1,27 @@
+{
+  "description": "keyflip pacing hooks: a new session learns its account's pace; a turn that ends on a 429 records it (spent quota: the next job goes to another account; per-minute limit: pace on this one). No credential is swapped: other sessions and the headless jobs keep their accounts.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v keyflip >/dev/null 2>&1 && keyflip pace hook session-start || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v keyflip >/dev/null 2>&1 && keyflip pace hook stop-failure || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

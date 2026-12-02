@@ -41,3 +41,5 @@ agent-mail/*.md
 .polyctl/mail/
 .kiro/settings/mcp.json
 .mcp.json
+# the Claude Code plugin ships its MCP server entry (no secret in it)
+!plugin/keyflip/.mcp.json

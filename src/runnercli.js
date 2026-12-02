@@ -2,12 +2,22 @@
 // orphans-at-risk|serve|install|uninstall|service`) and the ledger (`keyflip ledger query`).
 // `keyflip run <account>` (a parallel Claude session) stays in cli.js: isRunnerInvocation tells them apart.
 import os from 'os';
+import fs from 'fs';
+import path from 'path';
 import * as runner from './runner.js';
 import * as ledger from './ledger.js';
+import * as pace from './pace.js';
+import * as accountdir from './accountdir.js';
+import * as profiles from './profiles.js';
 
 const RUN_USAGE = [
   'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical]',
   '                   [--cwd D] [--log F] [--label L] -- <cmd...>',
+  '       keyflip run --account auto|<name> [--model M] [--force] [--fallback <provider>] [--owner …] -- claude -p "…"',
+  '                   (a headless Claude Code job on that account, in its own config directory',
+  '                    ~/.config/keyflip/accounts/<name>/claude; auto = the pacing model picks;',
+  '                    --fallback: when every account rests, a job that needs no Claude runs on that',
+  '                    keyflip provider profile, e.g. the keysmith gateway)',
   '       keyflip run list [--owner X] [--tool T] [--running]',
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S [--force])',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
@@ -32,6 +42,7 @@ function isRunnerInvocation(rest, hasProfile) {
   const dd = rest.indexOf('--');
   const own = dd === -1 ? rest : rest.slice(0, dd);
   if (own.indexOf('--owner') !== -1 || own.some((a) => a.indexOf('--owner=') === 0)) return true;
+  if (own.indexOf('--account') !== -1 || own.some((a) => a.indexOf('--account=') === 0)) return true;
   if (!(own.length > 0 && runner.SUBCOMMANDS.indexOf(own[0]) !== -1)) return false;
   return !(typeof hasProfile === 'function' && hasProfile(own[0]));
 }
@@ -79,6 +90,7 @@ function fmtJob(j) {
     '  ' +
     j.owner +
     (j.label ? ' [' + j.label + ']' : '') +
+    (j.account ? '  account=' + j.account : '') +
     '  pid=' +
     (j.pid || '-') +
     ' pgid=' +
@@ -86,6 +98,113 @@ function fmtJob(j) {
     '  ' +
     (j.startedAt || j.requestedAt || '')
   );
+}
+
+// Start a headless job on one Claude account, in that account's own config directory, without
+// switching anything. `--account auto` lets the pacing model pick (and reserves the pick, so starts
+// in the same second spread); a named account is refused while it rests unless --force.
+// deps: submit (runner.submit), pace (pace deps: infos, jobs, nowMs, …), env (the base environment).
+async function startOnAccount(ctx, f, cmd, deps) {
+  deps = deps || {};
+  const submit = deps.submit || runner.submit;
+  const paceDeps = Object.assign({ model: f.model }, deps.pace || {});
+  let account;
+  let reason;
+  let token = null;
+  if (f.account === 'auto') {
+    const r = await pace.reserve(ctx, paceDeps);
+    if (!r.account && f.fallback) return startOnFallback(ctx, f, cmd, deps, r.reason);
+    if (!r.account) throw new Error(r.reason);
+    account = r.account;
+    reason = r.reason;
+    token = r.token;
+  } else {
+    account = String(f.account);
+    if (!profiles.isValidName(account) || !profiles.exists(ctx.configDir, account))
+      throw new Error("no saved account '" + account + "' (keyflip list)");
+    if (!accountdir.runnable(ctx, account))
+      throw new Error("account '" + account + "' has no saved CLI login — run 'keyflip add' while signed in to it");
+    const p = await pace.pace(ctx, paceDeps);
+    const row = p.accounts.filter(function (x) {
+      return x.account === account;
+    })[0];
+    if (row && row.recommendation === 'rest' && !f.force)
+      throw new Error("account '" + account + "' is resting (" + row.reason + '); pass --force to start anyway');
+    reason = row ? 'asked for by name (' + row.recommendation + ')' : 'asked for by name';
+  }
+  let rec;
+  try {
+    // The same directory→account rules a switch honours (keyflip policy).
+    const policy = deps.policy || (await import('./policy.js'));
+    const pol = policy.evaluate(ctx, { cwd: path.resolve(f.cwd || process.cwd()), account: account });
+    if (pol && pol.allowed === false) throw new Error("policy denies account '" + account + "' here: " + pol.reason);
+    // Claude Code settings that route to a gateway would carry this account's login there.
+    const routed = accountdir.gatewayRouting(deps.settingsPath || ctx.claudeSettingsPath);
+    if (routed)
+      throw new Error(
+        'Claude Code settings route requests elsewhere (' +
+          routed +
+          '): a subscription login is not sent to a gateway; end the provider/failover mode first',
+      );
+    const home = await accountdir.homeFor(ctx, account, { inUseAccounts: deps.inUseAccounts });
+    if (home.mode === 'own') accountdir.prepare(ctx, account, { run: deps.run });
+    const env = accountdir.envForHome(ctx, home, deps.env || process.env);
+    env.KEYFLIP_ACCOUNT = account;
+    if (home.mode !== 'own') reason += '; shares the login where it already lives (' + home.why + ')';
+    rec = await submit(ctx, {
+      owner: f.owner || 'claude:' + (f.label ? String(f.label).replace(/[\r\n\0]/g, ' ') : 'account-' + account),
+      cmd: cmd,
+      cwd: f.cwd,
+      log: f.log,
+      label: f.label || 'account ' + account,
+      critical: !!f.critical,
+      criticalLock: f['critical-lock'],
+      env: env,
+      account: account,
+      accountDir: home.dir,
+    });
+  } catch (e) {
+    await pace.release(ctx, token, null);
+    throw e;
+  }
+  await pace.release(ctx, token, rec && rec.id);
+  return { job: rec, account: account, reason: reason };
+}
+
+// Every Claude account rests or is at its safe rate: a job that does not need a Claude subscription
+// runs on a keyflip provider profile instead (the keysmith gateway: a free model first, then API keys),
+// through ANTHROPIC_BASE_URL and that profile's key. A subscription OAuth token is never used here.
+async function startOnFallback(ctx, f, cmd, deps, why) {
+  const providerMod = deps.provider || (await import('./provider.js'));
+  const session = await import('./session.js');
+  const name = String(f.fallback);
+  const meta = providerMod.read(ctx, name);
+  if (!meta) throw new Error(why + "; and no provider profile '" + name + "' for the fallback (keyflip provider add)");
+  const penv = providerMod.envFor(ctx, meta, {});
+  const key = penv.ANTHROPIC_AUTH_TOKEN || penv.ANTHROPIC_API_KEY || '';
+  if (!key) throw new Error(why + "; and provider '" + name + "' holds no key");
+  if (/^sk-ant-oat/i.test(key)) throw new Error("provider '" + name + "' holds a subscription OAuth token; not used");
+  const base = Object.assign({}, deps.env || process.env);
+  session.AUTH_OVERRIDE_ENV_VARS.forEach(function (k) {
+    delete base[k];
+  });
+  // An empty config directory of its own: no Claude login exists where the fallback job runs, so the
+  // provider's key is the only credential it can send.
+  const fdir = path.join(ctx.configDir, 'fallback', name, 'claude');
+  fs.mkdirSync(fdir, { recursive: true, mode: 0o700 });
+  const env = Object.assign(base, penv, { KEYFLIP_FALLBACK: name, CLAUDE_CONFIG_DIR: fdir });
+  const submit = deps.submit || runner.submit;
+  const rec = await submit(ctx, {
+    owner: f.owner || 'claude:fallback-' + name,
+    cmd: cmd,
+    cwd: f.cwd,
+    log: f.log,
+    label: f.label || 'fallback ' + name,
+    critical: !!f.critical,
+    criticalLock: f['critical-lock'],
+    env: env,
+  });
+  return { job: rec, account: null, provider: name, reason: 'fallback to provider ' + name + ' — ' + why };
 }
 
 async function runCli(ctx, rest, io) {
@@ -114,6 +233,9 @@ async function runCli(ctx, rest, io) {
       'timeout',
       'signal',
       'grace',
+      'account',
+      'model',
+      'fallback',
     ]);
   } catch (e) {
     return io.fail(e.message + '\n' + RUN_USAGE);
@@ -123,21 +245,36 @@ async function runCli(ctx, rest, io) {
   if (!sub) {
     if (!cmd.length) return io.fail('nothing to run: put the command after --\n' + RUN_USAGE);
     let rec;
+    let picked = null;
     try {
-      rec = await runner.submit(ctx, {
-        owner: f.owner,
-        cmd: cmd,
-        cwd: f.cwd,
-        log: f.log,
-        label: f.label,
-        critical: !!f.critical,
-        criticalLock: f['critical-lock'],
-      });
+      if (f.account) {
+        const r = await startOnAccount(ctx, f, cmd, {});
+        rec = r.job;
+        picked = r;
+      } else {
+        rec = await runner.submit(ctx, {
+          owner: f.owner,
+          cmd: cmd,
+          cwd: f.cwd,
+          log: f.log,
+          label: f.label,
+          critical: !!f.critical,
+          criticalLock: f['critical-lock'],
+        });
+      }
     } catch (e) {
       return io.fail(e.message);
     }
-    out({ job: rec }, function () {
+    out(picked ? { job: rec, account: picked.account, reason: picked.reason } : { job: rec }, function () {
       io.print(rec.id);
+      if (picked)
+        io.print(
+          '  ' +
+            (picked.account ? 'account: ' + picked.account : 'provider: ' + picked.provider) +
+            ' (' +
+            picked.reason +
+            ')',
+        );
       io.print(
         '  ' + rec.state + ' under the runner' + (rec.pid ? ' (pid ' + rec.pid + ', group ' + rec.pgid + ')' : ''),
       );
@@ -344,4 +481,4 @@ async function ledgerCli(ctx, rest, io) {
   });
 }
 
-export { runCli, ledgerCli, isRunnerInvocation, exitCodeOf, RUN_USAGE, LEDGER_USAGE };
+export { runCli, ledgerCli, startOnAccount, isRunnerInvocation, exitCodeOf, RUN_USAGE, LEDGER_USAGE };

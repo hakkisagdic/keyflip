@@ -1,0 +1,48 @@
+# Pacing: spreading work over the accounts
+
+Read this before starting long or parallel Claude work, or when an account is near its limit.
+
+## Ask first
+
+- `keyflip pace` (MCP `keyflip_pace`, read-only): per account `used`, `left`, `hoursToReset`,
+  `burnPerHour` (null when unknown — never guessed), `safeRatePerHour` and the recommendation:
+  `take more`, `normal`, `slow down`, `rest`, or `unknown` (no reading). `next` names the account
+  that takes the next job; `desktop` says whether the desktop app should move (a recommendation only).
+- `keyflip pace --cached` reads only the shared cache (no network); `--model fable` also holds that
+  model's weekly pool against the 98 % stop.
+
+## Start work on the right account, without switching
+
+```bash
+keyflip run --account auto -- claude -p "<task>"          # the pacing model picks
+keyflip run --account <name> -- claude -p "<task>"        # refused while that account rests (--force overrides)
+keyflip run --account auto --fallback <provider> -- …     # every account resting: a provider profile (keysmith)
+```
+
+- The job runs under the keyflip runner, in `~/.config/keyflip/accounts/<name>/claude` (that account's own
+  official Claude Code config directory). The live login, the desktop app and other terminals stay as they are.
+- This spends the chosen account's quota: ask the user first. MCP: `keyflip_run_start` with `account`
+  (`confirm: true`).
+- Never pool requests through a proxy or inject tokens per request; one official `claude` process per account.
+
+## 429s
+
+- A spent pool (usage limit reached) rests the account: the next job goes elsewhere. Record it by hand with
+  `keyflip pace note <account> quota`.
+- A per-minute rate limit paces new starts on the same account for two minutes: `keyflip pace note <account> rate`.
+- The plugin's `StopFailure` hook and the keyflip agent record both kinds (ledger kind `pace.limit`).
+
+## keyflip's own agent
+
+- `keyflip agent install` (launchd `dev.keyflip.agent`), `keyflip agent run --once`, `keyflip agent supervisor`.
+- Every 10 minutes: health, renewals, account-directory sync, 429 scan, pace, desktop advice; `agent.tick` in the
+  ledger, the last tick in `keyflip state` (`agent`).
+- Its model runs on keysmith (`agent.model`, default `cheap`; key in the `agent.provider` profile) or a Claude API
+  key, never on a subscription login. A model that cannot be reached stops nothing else.
+
+## Full quota
+
+- `keyflip quota` gives every provider (Claude, Codex, Kiro, Antigravity, Gemini, Copilot, Qoder, opencode,
+  keysmith, API credits) a row: a reading with its source and age, or the reason there is none.
+- `keyflip quota --live` also asks the network and CLI readers (agy pools, Copilot with a token, an account's
+  saved claude.ai browser session when its CLI login cannot read usage).

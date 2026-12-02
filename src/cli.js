@@ -179,6 +179,7 @@ import * as _desktopsurface from './desktopsurface.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnercli from './runnercli.js';
 import * as _kfstate from './kfstate.js';
+import * as _pacecli from './pacecli.js';
 import * as _sessionedit from './sessionedit.js';
 import _child_process from 'child_process';
 import * as _migrations from './migrations.js';
@@ -8701,6 +8702,9 @@ async function cmdHook(ctx, rest) {
 
 async function cmdAgent(ctx, rest) {
   const sub = rest[0];
+  // keyflip's own supervision loop (run, install, uninstall, supervisor); the rest is the desktop flow.
+  if (_pacecli.isSupervisorCommand(sub))
+    return _pacecli.agentCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
   if (sub === 'status') {
     const st = _kfrehearse.status(ctx);
     const pend = _desktoprestart.readPending(ctx);
@@ -8885,11 +8889,18 @@ async function cmdAgent(ctx, rest) {
     print('  keyflip agent rehearse --to <acct> [--dry-run] Run (or plan) end-to-end Desktop switch rehearsal');
     print('  keyflip agent abort                            Roll back (if swapped) and close open Desktop agent flow');
     print(
+      '  keyflip agent run [--once]                     The supervision loop: health, renewals, quota, pace, desktop advice',
+    );
+    print('  keyflip agent install | uninstall              The launchd agent dev.keyflip.agent for that loop');
+    print('  keyflip agent supervisor [--json]              Is the loop running, and its last tick');
+    print(
       '  keyflip agent ab [--log <file>] [--arms A,B,C,D] [--endpoint <url>] [--mismatches <file>] [--k4 <file>] [--json]',
     );
     return;
   }
-  return fail('usage: keyflip agent <status [--json] | rehearse [--to <account>] [--dry-run] | abort | ab>');
+  return fail(
+    'usage: keyflip agent <status [--json] | rehearse [--to <account>] [--dry-run] | abort | ab | run [--once] | install | uninstall | supervisor>',
+  );
 }
 
 function cmdStatusline(ctx, rest) {
@@ -18907,6 +18918,7 @@ async function main(argv, injectedCtx) {
     'hook',
     'agent',
     'quota',
+    'pace',
     'exceptions',
   ];
   const skipNotice = JSON_MODE || helpOnly || cmd === undefined || NO_NOTICE.indexOf(cmd) !== -1;
@@ -19248,6 +19260,8 @@ async function dispatch(ctx, cmd, rest) {
         return cmdHealth(ctx, rest);
       case 'state':
         return cmdState(ctx, rest);
+      case 'pace':
+        return _pacecli.paceCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
       case 'renew':
         return cmdRenew(ctx, rest);
       case 'restore-capture':
