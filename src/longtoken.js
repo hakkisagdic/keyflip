@@ -336,6 +336,19 @@ function pick(store, name, nowMs) {
   return { blob: blob, source: blob ? 'profile' : 'none', fallback: false };
 }
 
+// The usable one-year access token saved for <name>, or null. For the process environment of a job only:
+// the value must never reach a log, the ledger, a job record or argv. Never throws.
+function usableToken(store, name, nowMs) {
+  let ll = null;
+  try {
+    ll = store.getProfile(storeName(name));
+  } catch (e) {
+    return null;
+  }
+  if (!ll || !isUsable(ll, nowMs)) return null;
+  return parseBlob(ll).accessToken;
+}
+
 // The stored one-year token's expiry, for reports. Never the value.
 function info(store, name, nowMs) {
   let ll = null;
@@ -373,5 +386,6 @@ export {
   exchange,
   mint,
   pick,
+  usableToken,
   info,
 };

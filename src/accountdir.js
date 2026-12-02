@@ -28,6 +28,7 @@ import * as session from './session.js';
 import * as claudeCfg from './claude.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _login from './login.js';
+import * as longtoken from './longtoken.js';
 import { run as execRun } from './exec.js';
 import { atomicWrite } from './fsutil.js';
 
@@ -118,20 +119,28 @@ function sameAccount(ctx, name, acct) {
   return null;
 }
 
-// Can this account run headless at all? It needs a saved CLI OAuth login and a known identity
-// (oauthAccount in its saved metadata): without one a renewed login could never be checked and saved
-// back, and the saved copy would be left holding a spent refresh token.
-function runnable(ctx, name) {
+// Which login a headless job on `name` would use: 'oauth' (the saved CLI OAuth profile), 'long-lived'
+// (no OAuth profile, but a usable one-year `keyflip login --long-lived` token) or null (none, or no known
+// identity). The OAuth profile wins when both exist. A known identity (oauthAccount in the saved metadata)
+// is needed for both: without one a renewed login could never be checked and saved back, and the saved
+// copy would be left holding a spent refresh token.
+function loginKind(ctx, name) {
   const meta = profiles.read(ctx.configDir, name) || {};
   const o = meta.oauthAccount || {};
-  if (!o.accountUuid && !o.emailAddress) return false;
+  if (!o.accountUuid && !o.emailAddress) return null;
   let blob = null;
   try {
     blob = ctx.store.getProfile(name);
   } catch {
     blob = null;
   }
-  return oauthBlob(blob);
+  if (oauthBlob(blob)) return 'oauth';
+  return longtoken.usableToken(ctx.store, name) ? 'long-lived' : null;
+}
+
+// Can this account run headless at all? It needs a saved CLI login of either kind (loginKind).
+function runnable(ctx, name) {
+  return loginKind(ctx, name) !== null;
 }
 
 // Where a job on `name` runs: { mode: 'live'|'session'|'own', dir } (dir null for live: ~/.claude).
@@ -156,21 +165,29 @@ function removeKeychainCopy(ctx, dir, opts) {
 
 // Create or refresh the account's own directory. Returns { dir, wrote }: wrote says whether the saved
 // login was written in (false when the directory already held a newer login of the same account).
+// An account with only a one-year token (no OAuth profile) gets the directory and no credential file:
+// { dir, wrote: false, env: { CLAUDE_CODE_OAUTH_TOKEN } }. That env is for the job's process only.
 function prepare(ctx, name, opts) {
   opts = opts || {};
   const stored = ctx.store.getProfile(name);
-  if (!stored)
-    throw new Error("account '" + name + "' has no saved CLI login — run 'keyflip add' while signed in to it");
-  if (!oauthBlob(stored)) throw new Error("account '" + name + "' has an unreadable CLI login — re-add the account");
+  let token = null;
+  if (!oauthBlob(stored)) {
+    token = longtoken.usableToken(ctx.store, name);
+    if (!token) {
+      if (!stored)
+        throw new Error("account '" + name + "' has no saved CLI login — run 'keyflip add' while signed in to it");
+      throw new Error("account '" + name + "' has an unreadable CLI login — re-add the account");
+    }
+  }
   const dir = dirOf(ctx, name);
   const fresh = !fs.existsSync(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // A directory signed in to another identity (a removed and re-added name, a `claude /login` inside it)
   // keeps nothing: the saved login of `name` replaces it.
   const foreign = sameAccount(ctx, name, identityOf(dir)) === false;
-  const current = foreign ? null : dirCredential(ctx, dir, opts);
+  const current = foreign || token ? null : dirCredential(ctx, dir, opts);
   let wrote = false;
-  if (!current || expiresOf(stored) > expiresOf(current)) {
+  if (!token && (!current || expiresOf(stored) > expiresOf(current))) {
     atomicWrite(path.join(dir, '.credentials.json'), stored, 0o600);
     removeKeychainCopy(ctx, dir, opts); // an older (or foreign) Keychain copy must not shadow it
     wrote = true;
@@ -191,6 +208,7 @@ function prepare(ctx, name, opts) {
   if (changed) claudeCfg.writeConfig(cfgPath, existing);
   // The shared links are set up once; re-linking under a running job would pull them away from it.
   if (fresh || !fs.existsSync(path.join(dir, MANIFEST))) session.syncShared(ctx, dir, opts.share !== false, []);
+  if (token) return { dir: dir, wrote: false, env: { CLAUDE_CODE_OAUTH_TOKEN: token } };
   return { dir: dir, wrote: wrote };
 }
 
@@ -237,6 +255,8 @@ function gatewayRouting(settingsPath) {
 function syncBack(ctx, name, opts) {
   const dir = dirOf(ctx, name);
   if (!fs.existsSync(dir)) return { account: name, result: 'no-dir' };
+  // A one-year-token account holds no renewable login in its directory: nothing to save back.
+  if (loginKind(ctx, name) === 'long-lived') return { account: name, result: 'long-lived' };
   const same = sameAccount(ctx, name, identityOf(dir));
   if (same === false) return { account: name, result: 'wrong-account' };
   if (same === null) return { account: name, result: 'unverified' };
@@ -343,6 +363,7 @@ export {
   syncAll,
   forget,
   runnable,
+  loginKind,
   expiresOf,
   dirCopies,
 };

@@ -353,6 +353,7 @@ async function readAccounts(ctx, opts) {
     return {
       account: name,
       runnable: opts.runnable ? opts.runnable(name) : _accountdir.runnable(ctx, name),
+      login: opts.login ? opts.login(name) : _accountdir.loginKind(ctx, name),
       status: (info && info.status) || 'no reading',
       used: wk ? round(wk.pct) : null,
       fiveHour: fh ? round(fh.pct) : null,
@@ -385,6 +386,7 @@ function paceOne(r, o, s) {
   const row = {
     account: r.account,
     runnable: !!r.runnable,
+    login: r.login || null,
     used: r.used,
     left: r.used === null ? null : round(Math.max(0, 100 - r.used)),
     fiveHour: r.fiveHour === undefined ? null : r.fiveHour,
@@ -403,7 +405,11 @@ function paceOne(r, o, s) {
     source: r.source || null,
   };
   if (r.used === null || r.used === undefined) {
-    row.reason = 'no usage reading (' + (r.status || 'unknown') + ')';
+    // A one-year token carries no profile scope, so its usage endpoint cannot be read: say that.
+    row.reason =
+      r.login === 'long-lived'
+        ? 'long-lived token, usage unreadable'
+        : 'no usage reading (' + (r.status || 'unknown') + ')';
     if (o.spent) {
       row.recommendation = 'rest';
       row.reason = 'a job hit a spent-quota 429 at ' + o.spent.at;
@@ -498,6 +504,11 @@ function compute(readings, opts) {
   return rows;
 }
 
+// Why an account without a usage reading is picked anyway.
+function noReadingWhy(row) {
+  return row.login === 'long-lived' ? row.reason : 'no reading (' + row.reason + ')';
+}
+
 // Running (and just-started) jobs per account.
 function loadOf(jobs, starts) {
   const n = {};
@@ -550,7 +561,7 @@ function pick(rows, load, opts) {
   if (unknown.length)
     return {
       account: unknown[0].account,
-      reason: 'no reading (' + unknown[0].reason + '); every known account is resting or at its safe rate',
+      reason: noReadingWhy(unknown[0]) + '; every known account is resting or at its safe rate',
       row: unknown[0],
     };
   rows.forEach(function (r) {
@@ -632,7 +643,7 @@ function pickUseItOrLoseIt(rows, load, opts) {
   if (unknown.length)
     return {
       account: unknown[0].account,
-      reason: 'no reading (' + unknown[0].reason + '); every known account is resting or at its safe rate',
+      reason: noReadingWhy(unknown[0]) + '; every known account is resting or at its safe rate',
       row: unknown[0],
       strategy: 'use-it-or-lose-it',
     };
@@ -868,6 +879,7 @@ function renderText(p, opts) {
         (r.safeRatePerHour === null ? '?' : r.safeRatePerHour + '%/h') +
         '  → ' +
         r.recommendation.toUpperCase() +
+        (r.login === 'long-lived' ? '  [long-lived]' : '') +
         (p.running[r.account] ? '  (' + p.running[r.account] + ' job(s))' : ''),
     );
     if (r.reason) lines.push(' '.repeat(17) + r.reason);
