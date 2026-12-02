@@ -6,6 +6,21 @@ import path from 'path';
 
 let seq = 0; // process-unique suffix component (avoids Date.now/Math.random)
 
+// The in-place fallback may truncate the target before it fails. When it does, the temp file is the
+// only complete copy, so it is kept and named (never the data) in an EATOMIC error.
+function atomicFailure(tmp, cause) {
+  const reason = cause && cause.code ? cause.code : 'write error';
+  const err = new Error(
+    'atomic write failed (rename and in-place write both failed: ' +
+      reason +
+      '); the complete new content is kept at ' +
+      tmp,
+  );
+  err.code = 'EATOMIC';
+  err.tmpPath = tmp;
+  return err;
+}
+
 function atomicWrite(filePath, data, mode) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   // When the caller doesn't pin a mode, preserve the existing file's permission
@@ -30,12 +45,13 @@ function atomicWrite(filePath, data, mode) {
     // Windows: destination held open by Claude, or replace-existing not permitted.
     try {
       fs.writeFileSync(filePath, data, { mode: mode });
-    } finally {
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch (e2) {
-        /* ignore */
-      }
+    } catch (e2) {
+      throw atomicFailure(tmp, e2); // the temp file stays: it may be the only complete copy
+    }
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch (e3) {
+      /* ignore */
     }
   }
   try {
@@ -90,12 +106,13 @@ function atomicWriteChunks(filePath, pieces, mode) {
     // Windows: destination held open, or replace-existing not permitted.
     try {
       fs.copyFileSync(tmp, filePath);
-    } finally {
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch (e2) {
-        /* ignore */
-      }
+    } catch (e2) {
+      throw atomicFailure(tmp, e2); // the temp file stays: it may be the only complete copy
+    }
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch (e3) {
+      /* ignore */
     }
   }
   try {

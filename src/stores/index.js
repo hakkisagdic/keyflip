@@ -5,6 +5,7 @@ import path from 'path';
 import KeychainStore from './keychain.js';
 import FileStore from './file.js';
 import { registerSecret } from '../redact.js';
+import { atomicWrite } from '../fsutil.js';
 
 // macOS store: live credential ALWAYS lives in the Keychain (Claude Code reads it
 // there first), but keyflip's own profile backups learn to fall back to files
@@ -31,6 +32,34 @@ class HybridStore {
       throw e;
     }
   }
+  // `<name>.newer` next to the file copy: "the file copy was written while the Keychain failed, so it
+  // is newer than whatever the Keychain still holds". Holds a timestamp only, never a secret.
+  _newerPath(name) {
+    return path.join(this.file.profileCredDir, name + '.newer');
+  }
+  _hasNewer(name) {
+    try {
+      return fs.existsSync(this._newerPath(name));
+    } catch {
+      return false;
+    }
+  }
+  _clearNewer(name) {
+    try {
+      fs.unlinkSync(this._newerPath(name));
+    } catch {
+      /* already gone */
+    }
+  }
+  // The file copy to prefer over the Keychain, or null when no fault left a newer one behind.
+  _newerFileCopy(name) {
+    if (!this._hasNewer(name)) return null;
+    try {
+      return this.file.getProfile(name);
+    } catch {
+      return null;
+    }
+  }
   getLive() {
     return registerSecret(this.kc.getLive());
   }
@@ -42,6 +71,8 @@ class HybridStore {
     return this.kc.delLive();
   }
   getProfile(name) {
+    const newer = this._newerFileCopy(name);
+    if (newer !== null) return registerSecret(newer);
     if (this.fallback) {
       const fv = this.file.getProfile(name);
       if (fv !== null) return registerSecret(fv);
@@ -73,7 +104,33 @@ class HybridStore {
   }
   setProfile(name, blob) {
     registerSecret(blob);
-    return this._profileOp('setProfile', [name, blob]);
+    const hadNewer = this._hasNewer(name);
+    if (!this.fallback) {
+      try {
+        this.kc.setProfile(name, blob);
+      } catch (e) {
+        if (!(e && e.code === 'EKEYCHAIN')) throw e;
+        this.fallback = true;
+        this.lastKeychainError = e;
+      }
+      if (!this.fallback) {
+        // The Keychain holds the newest copy again: the file copy and its marker are stale.
+        if (hadNewer) {
+          this._clearNewer(name);
+          try {
+            this.file.delProfile(name);
+          } catch (e) {
+            /* ignore */
+          }
+        }
+        return undefined;
+      }
+    }
+    // Keychain fault: the file copy is the newest. File first, marker second, so a failed file
+    // write never leaves a marker that points at an older file copy.
+    this.file.setProfile(name, blob);
+    atomicWrite(this._newerPath(name), new Date().toISOString() + '\n', 0o600);
+    return undefined;
   }
   delProfile(name) {
     this._profileOp('delProfile', [name]);
@@ -82,6 +139,7 @@ class HybridStore {
     } catch (e) {
       /* ignore */
     }
+    this._clearNewer(name);
   }
 }
 
