@@ -133,7 +133,7 @@ function makePool(f, nowMs) {
 
 // ---------------------------------------------------------------------------------------------------- readers
 function authish(reason) {
-  return /no-token|unauth|expired|401|403|re-?login|sign(ed)?[- ]?out|login required|not logged/i.test(
+  return /no-token|no OAuth access token|unauth|expired|401|403|re-?login|sign(ed)?[- ]?out|login required|not logged/i.test(
     String(reason || ''),
   );
 }
@@ -506,7 +506,7 @@ function pyReader(deps) {
   return cands.find((p) => fs.existsSync(p)) || null;
 }
 
-function runPy(script, args) {
+function runPy(script, args, extraEnv) {
   return new Promise(function (resolve) {
     let out = '';
     let done = false;
@@ -520,7 +520,7 @@ function runPy(script, args) {
     try {
       child = spawn('python3', ['-I', script].concat(args), {
         stdio: ['ignore', 'pipe', 'ignore'],
-        env: Object.assign({}, process.env, { PYTHONDONTWRITEBYTECODE: '1' }),
+        env: Object.assign({}, process.env, Object.assign({ PYTHONDONTWRITEBYTECODE: '1' }, extraEnv || {})),
       });
     } catch {
       return finish(null);
@@ -568,7 +568,13 @@ async function readQoder(ctx, nowMs, deps) {
         nowMs,
       ),
     ];
-  const r = await runPy(script, ['--cached', '--max-age', '30', '--json']);
+  const dir = path.join(ctx.configDir, 'pools');
+  fs.mkdirSync(path.join(dir, 'qoder-cwd'), { recursive: true, mode: 0o700 });
+  // the reader keeps its cache and its throwaway working folder inside keyflip's own config, not in another tool's
+  const r = await runPy(script, ['--cached', '--max-age', '30', '--json'], {
+    QODER_USAGE_CACHE: path.join(dir, 'qoder-usage.json'),
+    QODER_USAGE_CWD: path.join(dir, 'qoder-cwd'),
+  });
   const g = r && (r.raw_ok ? r : r.last_good);
   if (!g || typeof g.credits_total !== 'number') {
     return [

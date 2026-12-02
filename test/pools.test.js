@@ -316,3 +316,23 @@ test('the running gateway figure replaces the log sum for the failover key', asy
   });
   assert.strictEqual(snap.pools.find((p) => p.account === 'cap-a').used, 7.34);
 });
+
+test('a Claude account whose saved login holds no OAuth token is a reader auth error', async (t) => {
+  const ctx = ctxFor(t);
+  const snap = await pools.readPools(ctx, {
+    nowMs: NOW,
+    readers: Object.assign({}, none, {
+      claude: async () => [
+        P({
+          source: 'claude',
+          account: 'a',
+          pool: '5h',
+          state: 'auth-error',
+          reason: 'the saved CLI login holds no OAuth access token',
+        }),
+      ],
+    }),
+  });
+  assert.strictEqual(snap.pools[0].state, 'auth-error');
+  assert.strictEqual(pools.evaluate(snap, NOW)[0].type, 'reader-auth-error');
+});
