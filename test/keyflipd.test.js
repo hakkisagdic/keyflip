@@ -688,3 +688,30 @@ test('daemon status / doctor: not installed is said plainly; a dead daemon is a 
   assert.deepStrictEqual(out, ['cleared k9']);
   assert.strictEqual(needshuman.list(ctx).length, 0);
 });
+
+test('state files the daemon and the agent write at the top of configDir are never accounts', async function () {
+  const ctx = seed(['low']);
+  // write each one the way its own module does
+  needshuman.raise(ctx, { key: 'k', source: 'browser', kind: 'captcha', text: 'x' });
+  await sup.tick(ctx, {
+    nowMs: NOW,
+    health: async () => ({ rows: [] }),
+    renew: async () => ({ renewals: [] }),
+    syncBack: () => [],
+    syncForward: () => [],
+    jobs: async () => [],
+    pace: (c) => pace.pace(c, paceDeps()),
+    useModel: false,
+  });
+  const s = d.createSupervisor(ctx, { spawn: fakeSpawner(), self: SELF, parts: ['runner'] });
+  await s.start();
+  await s.stop({ waitMs: 10 });
+  ['daemon-record.json', 'agent-loop.json', 'pace-state.json', 'reset-cache.json', 'desktop-manual.json'].forEach(
+    function (f) {
+      fs.writeFileSync(path.join(ctx.configDir, f), '{}');
+    },
+  );
+  assert.ok(fs.existsSync(d.statePath(ctx)) && fs.existsSync(needshuman.filePath(ctx)));
+  assert.ok(fs.existsSync(path.join(ctx.configDir, sup.STATE_FILE)));
+  assert.deepStrictEqual(profiles.list(ctx.configDir), ['low']);
+});

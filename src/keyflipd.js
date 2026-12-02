@@ -38,7 +38,7 @@ import { run as execRun } from './exec.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LABEL = 'dev.keyflip.daemon';
 const STATE_FILE = 'daemon-state.json';
-const RECORD_FILE = 'daemon.json';
+const RECORD_FILE = 'daemon-record.json';
 const AUTOSWITCH_LABEL = 'com.keyflip.autoswitch';
 const BACKOFF_MIN_MS = 5000;
 const BACKOFF_MAX_MS = 10 * 60000;

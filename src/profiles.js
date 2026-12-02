@@ -58,6 +58,16 @@ const RESERVED_FILES = [
   'quota-records',
   'login-health',
   'login-notices',
+  // the pacing model, the agent loop, the reset cache and the desktop hold (they landed unreserved),
+  // and keyflipd's state, record and "needs human" notices
+  'pace-state',
+  'agent-state',
+  'agent-loop',
+  'reset-cache',
+  'desktop-manual',
+  'daemon-state',
+  'daemon-record',
+  'needs-human',
 ];
 
 const TOMBSTONES_FILE = '.tombstones.json';
