@@ -9,13 +9,20 @@ function snapshot(files) {
     try {
       return { path: f, existed: true, data: fs.readFileSync(f) };
     } catch (e) {
-      return { path: f, existed: false, data: null };
+      // Only a truly absent path counts as "did not exist" (restore removes it).
+      // A path that exists but cannot be read (EACCES, EISDIR, EIO...) is left
+      // alone on rollback: deleting it would destroy data we never saw.
+      if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) {
+        return { path: f, existed: false, data: null };
+      }
+      return { path: f, existed: null, data: null, unreadable: true, code: e && e.code };
     }
   });
 }
 
 function restore(snaps) {
   snaps.forEach(function (s) {
+    if (s.unreadable) return; // never write or delete what could not be read
     try {
       if (s.existed) fs.writeFileSync(s.path, s.data);
       else fs.rmSync(s.path, { force: true });
