@@ -499,3 +499,27 @@ test('keyflip state carries the agent last tick', async function () {
   assert.strictEqual(st.agent.next.account, 'low');
   assert.ok(st.agent.pace.some((r) => r.account === 'high' && r.recommendation === 'rest'));
 });
+
+test('run --account auto --fallback: when every account rests, the job runs on the provider profile, never a subscription token', async function () {
+  const ctx = seed(['high']);
+  const provider = await import('../src/provider.js');
+  provider.add(ctx, 'keysmith-free', { baseUrl: 'http://127.0.0.1:8787', key: 'ks-free-key' });
+  const seen = [];
+  const fakeSubmit = async function (c, spec) {
+    seen.push(spec);
+    return { id: 'j-20261202-000000-abcdef', state: 'running' };
+  };
+  const deps = { submit: fakeSubmit, pace: acceptanceDeps({ infos: { high: info(99, NOW + DAY) } }), env: {} };
+  await assert.rejects(runnercli.startOnAccount(ctx, { account: 'auto' }, ['x'], deps), /no account can take a job/);
+  const r = await runnercli.startOnAccount(ctx, { account: 'auto', fallback: 'keysmith-free' }, ['x'], deps);
+  assert.strictEqual(r.account, null);
+  assert.strictEqual(r.provider, 'keysmith-free');
+  assert.strictEqual(seen[0].env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:8787');
+  assert.strictEqual(seen[0].env.ANTHROPIC_AUTH_TOKEN, 'ks-free-key');
+  assert.ok(!('CLAUDE_CONFIG_DIR' in seen[0].env));
+  ctx.store.setProfile('provider__keysmith-free', 'sk-ant-oat01-xxxxxxxxxxxxxxxx');
+  await assert.rejects(
+    runnercli.startOnAccount(ctx, { account: 'auto', fallback: 'keysmith-free' }, ['x'], deps),
+    /subscription OAuth token/,
+  );
+});

@@ -11,9 +11,11 @@ import * as profiles from './profiles.js';
 const RUN_USAGE = [
   'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical]',
   '                   [--cwd D] [--log F] [--label L] -- <cmd...>',
-  '       keyflip run --account auto|<name> [--model M] [--force] [--owner …] -- claude -p "…"',
+  '       keyflip run --account auto|<name> [--model M] [--force] [--fallback <provider>] [--owner …] -- claude -p "…"',
   '                   (a headless Claude Code job on that account, in its own config directory',
-  '                    ~/.config/keyflip/accounts/<name>/claude; auto = the pacing model picks)',
+  '                    ~/.config/keyflip/accounts/<name>/claude; auto = the pacing model picks;',
+  '                    --fallback: when every account rests, a job that needs no Claude runs on that',
+  '                    keyflip provider profile, e.g. the keysmith gateway)',
   '       keyflip run list [--owner X] [--tool T] [--running]',
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S [--force])',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
@@ -109,6 +111,7 @@ async function startOnAccount(ctx, f, cmd, deps) {
   let token = null;
   if (f.account === 'auto') {
     const r = await pace.reserve(ctx, paceDeps);
+    if (!r.account && f.fallback) return startOnFallback(ctx, f, cmd, deps, r.reason);
     if (!r.account) throw new Error(r.reason);
     account = r.account;
     reason = r.reason;
@@ -152,6 +155,39 @@ async function startOnAccount(ctx, f, cmd, deps) {
   return { job: rec, account: account, reason: reason };
 }
 
+// Every Claude account rests or is at its safe rate: a job that does not need a Claude subscription
+// runs on a keyflip provider profile instead (the keysmith gateway: a free model first, then API keys),
+// through ANTHROPIC_BASE_URL and that profile's key. A subscription OAuth token is never used here.
+async function startOnFallback(ctx, f, cmd, deps, why) {
+  const providerMod = deps.provider || (await import('./provider.js'));
+  const session = await import('./session.js');
+  const name = String(f.fallback);
+  const meta = providerMod.read(ctx, name);
+  if (!meta) throw new Error(why + "; and no provider profile '" + name + "' for the fallback (keyflip provider add)");
+  const penv = providerMod.envFor(ctx, meta, {});
+  const key = penv.ANTHROPIC_AUTH_TOKEN || penv.ANTHROPIC_API_KEY || '';
+  if (!key) throw new Error(why + "; and provider '" + name + "' holds no key");
+  if (/^sk-ant-oat/i.test(key)) throw new Error("provider '" + name + "' holds a subscription OAuth token; not used");
+  const base = Object.assign({}, deps.env || process.env);
+  session.AUTH_OVERRIDE_ENV_VARS.forEach(function (k) {
+    delete base[k];
+  });
+  delete base.CLAUDE_CONFIG_DIR;
+  const env = Object.assign(base, penv, { KEYFLIP_FALLBACK: name });
+  const submit = deps.submit || runner.submit;
+  const rec = await submit(ctx, {
+    owner: f.owner || 'claude:fallback-' + name,
+    cmd: cmd,
+    cwd: f.cwd,
+    log: f.log,
+    label: f.label || 'fallback ' + name,
+    critical: !!f.critical,
+    criticalLock: f['critical-lock'],
+    env: env,
+  });
+  return { job: rec, account: null, provider: name, reason: 'fallback to provider ' + name + ' — ' + why };
+}
+
 async function runCli(ctx, rest, io) {
   const out = function (obj, human) {
     if (io.JSON_MODE) io.jsonOut(obj);
@@ -180,6 +216,7 @@ async function runCli(ctx, rest, io) {
       'grace',
       'account',
       'model',
+      'fallback',
     ]);
   } catch (e) {
     return io.fail(e.message + '\n' + RUN_USAGE);
@@ -211,7 +248,14 @@ async function runCli(ctx, rest, io) {
     }
     out(picked ? { job: rec, account: picked.account, reason: picked.reason } : { job: rec }, function () {
       io.print(rec.id);
-      if (picked) io.print('  account: ' + picked.account + ' (' + picked.reason + ')');
+      if (picked)
+        io.print(
+          '  ' +
+            (picked.account ? 'account: ' + picked.account : 'provider: ' + picked.provider) +
+            ' (' +
+            picked.reason +
+            ')',
+        );
       io.print(
         '  ' + rec.state + ' under the runner' + (rec.pid ? ' (pid ' + rec.pid + ', group ' + rec.pgid + ')' : ''),
       );
