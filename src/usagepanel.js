@@ -57,32 +57,17 @@ const PROVIDERS = [
 ];
 
 // CodexBar provider ids keyflip hands to CodexBar unless panel.codexbarProviders says otherwise.
-const DEFAULT_CODEXBAR = [
-  'gemini',
-  'kiro',
-  'qoder',
-  'cursor',
-  'copilot',
-  'opencode',
-  'openrouter',
-  'groq',
-  'mistral',
-  'kilo',
-];
+// Claude, Codex and Kiro are left out: keyflip manages their logins, and CodexBar's readers run their
+// CLIs or OAuth clients, which may refresh and rewrite a login behind keyflip (and race a switch).
+const DEFAULT_CODEXBAR = ['gemini', 'qoder', 'cursor', 'copilot', 'opencode', 'openrouter', 'groq', 'mistral', 'kilo'];
 
 // Why a provider has no usage reading even with a key, in words the owner can act on.
-const NO_USAGE_API = {
-  tokenrouter:
-    'keysmith holds the key; TokenRouter limits show only as x-ratelimit headers on a call through keysmith, none recorded yet (its balance is not read by keyflip)',
-  openrouter:
-    'keysmith holds the key; no x-ratelimit headers recorded yet and keyflip does not read keysmith keys for the credits endpoint',
-  groq: 'Groq has no usage API; its limits show only as x-ratelimit headers on a call through keysmith, none recorded yet',
-  mistral:
-    'Mistral has no usage API; its limits show only as x-ratelimit headers on a call through keysmith, none recorded yet',
-  cloudflare:
-    'Cloudflare Workers AI has no per-key usage API (neurons show in the dashboard); no x-ratelimit headers recorded through keysmith yet',
-  kilo: 'keysmith holds the key; Kilo reports cost per call, no limit headers recorded yet',
-};
+// Logins keyflip manages: never handed to CodexBar by default.
+const MANAGED = ['claude', 'codex', 'kiro'];
+
+// keyflip never reads a keysmith key, so it cannot call a provider's own usage or balance endpoint.
+const KEYSMITH_NO_READING =
+  "keysmith holds the key, but keyflip does not read keysmith keys for the provider's usage or balance endpoint, and keysmith has recorded no x-ratelimit headers for this source yet";
 
 // ---- small helpers -----------------------------------------------------------------------------------
 
@@ -264,7 +249,8 @@ function parseCodexbar(entry, provider, at, nowMs, ctx, account) {
   const push = function (pool, w) {
     const used = num(w && w.usedPercent);
     if (used === null) return;
-    const key = used.toFixed(4) + '|' + (w.resetsAt || '');
+    const key =
+      used.toFixed(4) + '|' + (w.resetsAt || '') + '|' + (num(w.windowMinutes) === null ? '' : w.windowMinutes);
     if (seen.indexOf(key) !== -1) return;
     seen.push(key);
     const resetMs = w.resetsAt ? Date.parse(String(w.resetsAt)) : NaN;
@@ -308,7 +294,14 @@ function parseCodexbar(entry, provider, at, nowMs, ctx, account) {
     if (x && x.window) push(String(x.title || x.id || 'window'), x.window);
   });
   const cost = u.providerCost;
-  if (cost && num(cost.limit) !== null && cost.limit > 0 && num(cost.used) !== null) {
+  const costResetMs = cost && cost.resetsAt ? Date.parse(String(cost.resetsAt)) : NaN;
+  if (
+    cost &&
+    num(cost.limit) !== null &&
+    cost.limit > 0 &&
+    num(cost.used) !== null &&
+    !(Number.isFinite(costResetMs) && costResetMs <= nowMs)
+  ) {
     rows.push(
       panelRow(
         {
@@ -493,7 +486,12 @@ function keysmithSources(ctx, deps) {
       return typeof p[0] === 'string' && p[1] && typeof p[1] === 'object';
     })
     .map(function (p) {
-      return { id: p[0], kind: String(p[1].kind || ''), disabled: p[1].disabled === true, hasKey: !!p[1].apiKey };
+      return {
+        id: p[0],
+        kind: String(p[1].kind || ''),
+        disabled: p[1].disabled === true,
+        hasKey: !!(p[1].apiKey || p[1].apiKeyEnv),
+      };
     });
 }
 
@@ -532,6 +530,21 @@ function keysmithLimitRows(ctx, provider, src, nowMs) {
       ),
     ];
   return r.windows.map(function (w) {
+    // A window that reset since the headers were recorded says nothing about now.
+    const resetMs = w.resetsAt ? Date.parse(String(w.resetsAt)) : NaN;
+    if (Number.isFinite(resetMs) && resetMs <= nowMs)
+      return panelRow(
+        {
+          provider: provider,
+          account: src.id,
+          pool: w.name,
+          source: 'keysmith',
+          ageSeconds: age,
+          reason:
+            'the window reset at ' + new Date(resetMs).toISOString() + ', after the last recorded x-ratelimit headers',
+        },
+        ctx,
+      );
     return panelRow(
       {
         provider: provider,
@@ -621,9 +634,22 @@ async function collect(ctx, deps) {
     });
   };
   const cbRows = function (p, account) {
-    if (!p.codexbar || cbOn.indexOf(p.codexbar) === -1) return { rows: [], why: null };
+    if (!p.codexbar) return { rows: [], why: null };
+    if (cbOn.indexOf(p.codexbar) === -1)
+      return {
+        rows: [],
+        why:
+          'the codexbar reader is off for ' +
+          p.id +
+          (MANAGED.indexOf(p.codexbar) !== -1
+            ? ': CodexBar would run the ' + p.id + ' login keyflip manages and may refresh it'
+            : '') +
+          ' (config panel.codexbarProviders)',
+      };
     if (!cb.installed) return { rows: [], why: 'codexbar not installed (brew install steipete/tap/codexbar)' };
-    const hit = cb.providers && cb.providers[p.codexbar];
+    let hit = cb.providers && cb.providers[p.codexbar];
+    const hitMs = hit ? Date.parse(String(hit.at || '')) : NaN;
+    if (hit && (!Number.isFinite(hitMs) || nowMs - hitMs > SNAPSHOT_MAX_MS)) hit = null; // older than a week
     if (!hit) return { rows: [], why: 'codexbar has not been asked yet (keyflip quota --all --live)' };
     const got = parseCodexbar(hit.entry, p.id, hit.at, nowMs, ctx, account);
     const readings = got.filter(function (r) {
@@ -660,7 +686,7 @@ async function collect(ctx, deps) {
         reasonRow(
           p,
           name,
-          'no per-account reading: Kiro reports usage only for the signed-in account (the kiro-cli and kiro-ide rows); switch to read this one',
+          'no reading per saved account: Kiro reports usage only for the account signed in to kiro-cli or the IDE (the kiro-cli and kiro-ide rows)',
         );
       });
       kiro.keys.forEach(function (k) {
@@ -668,7 +694,7 @@ async function collect(ctx, deps) {
           p,
           'api-key:' + k.account,
           k.present
-            ? 'the Kiro service gives no usage reading per API key'
+            ? 'keyflip has no usage reader for Kiro API keys'
             : 'no key: the Keychain item of this Kiro API key is missing',
         );
       });
@@ -680,6 +706,7 @@ async function collect(ctx, deps) {
         return p.keysmith.test(s.id);
       });
       let got = 0;
+      const c = cbRows(p);
       mine.forEach(function (s) {
         const lim = keysmithLimitRows(ctx, p.id, s, nowMs);
         if (lim) {
@@ -695,11 +722,11 @@ async function collect(ctx, deps) {
           !s.hasKey
             ? 'no key: keysmith source ' + s.id + ' has no key set'
             : (s.disabled ? 'disabled in keysmith; ' : '') +
-                (NO_USAGE_API[p.id] || 'no usage reading recorded by keysmith'),
+                KEYSMITH_NO_READING +
+                (c.why && !c.rows.length ? '; ' + c.why : ''),
         );
         got++;
       });
-      const c = cbRows(p);
       c.rows.forEach(function (r) {
         rows.push(r);
       });
@@ -795,21 +822,29 @@ function readSnapshot(ctx) {
 }
 
 /**
- * Rows of a provider that has no reading now are replaced by its rows from the last live read, aged by
- * the time since; a pool whose reset has passed keeps no number. Pure.
+ * The rows of a provider × account that has no reading now are replaced by its rows from the last live
+ * read, aged by the time since; a pool whose reset has passed keeps no number. Every other row stays as
+ * it is (other accounts, their reasons). Pure.
  */
 function withSnapshot(rows, snap, nowMs, ctx) {
   if (!snap || !Array.isArray(snap.rows)) return rows;
   const snapMs = Date.parse(snap.at);
   if (!Number.isFinite(snapMs) || nowMs - snapMs > SNAPSHOT_MAX_MS || snapMs > nowMs) return rows;
   const extra = Math.round((nowMs - snapMs) / 1000);
+  const keyOf = function (r) {
+    return r.provider + '\u0000' + r.account;
+  };
+  const present = {};
   const readNow = {};
   rows.forEach(function (r) {
-    if (r.used !== null) readNow[r.provider] = true;
+    present[keyOf(r)] = true;
+    if (r.used !== null) readNow[keyOf(r)] = true;
   });
   const fromSnap = {};
   snap.rows.forEach(function (r) {
-    if (!r || typeof r !== 'object' || readNow[r.provider] || r.used === null || r.used === undefined) return;
+    if (!r || typeof r !== 'object' || r.used === null || r.used === undefined) return;
+    const k = keyOf(r);
+    if (!present[k] || readNow[k]) return;
     const resetMs = r.resetsAt ? Date.parse(String(r.resetsAt)) : NaN;
     const age = (typeof r.ageSeconds === 'number' ? r.ageSeconds : 0) + extra;
     const row =
@@ -826,15 +861,16 @@ function withSnapshot(rows, snap, nowMs, ctx) {
             ctx,
           )
         : panelRow(Object.assign({}, r, { ageSeconds: age }), ctx);
-    (fromSnap[r.provider] = fromSnap[r.provider] || []).push(row);
+    (fromSnap[k] = fromSnap[k] || []).push(row);
   });
   const out = [];
   const done = {};
   rows.forEach(function (r) {
-    const sub = fromSnap[r.provider];
+    const k = keyOf(r);
+    const sub = fromSnap[k];
     if (!sub) return out.push(r);
-    if (done[r.provider]) return;
-    done[r.provider] = true;
+    if (done[k]) return;
+    done[k] = true;
     sub.forEach(function (x) {
       out.push(x);
     });
@@ -1013,7 +1049,7 @@ function renderXbar(panel, extra) {
   const notices = extra.notices || [];
   out.push('---', 'Needs you (' + notices.length + ')' + (notices.length ? ' | color=' + COLORS.near : ''));
   notices.forEach(function (n) {
-    out.push('--' + xbarSafe(n.text + (n.fix ? ' — ' + n.fix : '')));
+    out.push('--' + xbarSafe(cleanText(n.text + (n.fix ? ' — ' + n.fix : ''), null)));
   });
   out.push(
     '---',

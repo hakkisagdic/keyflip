@@ -1738,7 +1738,7 @@ accounts, Codex, Gemini CLI, Antigravity, Kiro (each account and API key), Qoder
 opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo and the Console API credits. Each row
 has used, left, the unit, the reset time, the source and its age, and a state (ok, near, out, unknown),
 or the exact reason there is no reading. keyflip's own readers stay where they read best (several Claude
-accounts, Kiro, Antigravity pools, Console credits); [CodexBar](https://github.com/steipete/CodexBar)'s
+accounts, Codex, Kiro, Antigravity pools, Console credits); [CodexBar](https://github.com/steipete/CodexBar)'s
 CLI is a reader for the rest when it is installed (`brew install steipete/tap/codexbar`; without it
 those rows say `codexbar not installed`); keysmith's sources give the x-ratelimit rows. keyflipd serves
 the same data at `GET /v1/usage` and the pace at `GET /v1/pace`; MCP `keyflip_usage_panel` (read-only).

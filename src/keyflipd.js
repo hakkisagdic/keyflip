@@ -705,15 +705,15 @@ function serveUi(ctx, opts) {
               const _panel = await import('./usagepanel.js');
               return { xbar: _panel.renderXbar(panel, await paceData(ctx, opts.deps)) };
             });
-      work.then(
-        function (d) {
+      work
+        .then(function (d) {
           if (d && typeof d.xbar === 'string') return send(200, 'text/plain; charset=utf-8', d.xbar + '\n');
           send(200, 'application/json', JSON.stringify(d));
-        },
-        function () {
-          send(500, 'text/plain', 'failed');
-        },
-      );
+        })
+        .catch(function () {
+          if (!res.headersSent) send(500, 'text/plain', 'failed');
+          else res.end();
+        });
       return;
     }
     if (url === '/api/state') {

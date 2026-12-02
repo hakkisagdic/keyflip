@@ -288,7 +288,10 @@ test('panel: every provider of the item has a row, each with a reading or a reas
   );
   assert.match(kiro.find((r) => r.account === 'api-key:hakkisagdic').reason, /^no key/);
   assert.match(p.rows.find((r) => r.provider === 'mistral').reason, /^no key: keysmith source mistral has no key set/);
-  assert.match(p.rows.find((r) => r.provider === 'groq').reason, /disabled in keysmith; Groq has no usage API/);
+  assert.match(
+    p.rows.find((r) => r.provider === 'groq').reason,
+    /^disabled in keysmith; keysmith holds the key, but keyflip does not read keysmith keys/,
+  );
   assert.match(p.rows.find((r) => r.provider === 'openrouter').reason, /no key: keysmith holds no OpenRouter source/);
   // one summary line per provider, in panel order
   assert.deepStrictEqual(
@@ -309,7 +312,10 @@ test('panel: with CodexBar absent its providers say "codexbar not installed" and
     assert.strictEqual(r.used, null);
     assert.match(r.reason, /codexbar not installed/, id);
   });
-  assert.match(p.rows.find((x) => x.provider === 'kiro' && x.account === 'kiro-cli').reason, /codexbar not installed/);
+  assert.match(
+    p.rows.find((x) => x.provider === 'kiro' && x.account === 'kiro-cli').reason,
+    /codexbar reader is off for kiro: CodexBar would run the kiro login keyflip manages/,
+  );
   assert.strictEqual(p.codexbar.installed, false);
   assert.ok(!fs.existsSync(path.join(ctx.configDir, panel.CACHE_FILE)), 'nothing is cached without CodexBar');
 });
@@ -348,7 +354,8 @@ test('panel: with CodexBar present its providers come back with source "codexbar
   );
   const cur = live.rows.find((r) => r.provider === 'cursor');
   assert.deepStrictEqual([cur.used, cur.source, cur.state, cur.pool], [81, 'codexbar', 'near', 'monthly']);
-  assert.ok(live.rows.find((r) => r.provider === 'kiro' && r.account === 'kiro-cli' && r.source === 'codexbar'));
+  assert.ok(asked.indexOf('/fake/codexbar kiro') === -1, 'Kiro is not handed to CodexBar by default');
+  assert.match(live.rows.find((r) => r.provider === 'kiro' && r.account === 'kiro-cli').reason, /reader is off/);
   assert.match(live.rows.find((r) => r.provider === 'copilot').reason, /codexbar: timed out/);
   const cache = path.join(ctx.configDir, panel.CACHE_FILE);
   assert.strictEqual(fs.statSync(cache).mode & 0o777, 0o600);
@@ -366,7 +373,46 @@ test('panel: with CodexBar present its providers come back with source "codexbar
   assert.strictEqual(cached.rows.find((r) => r.provider === 'cursor').used, 81);
 });
 
-test('panel: Claude and Codex are not handed to CodexBar unless the owner says so', async function () {
+test('panel: Kiro through CodexBar when the owner adds it: the kiro-cli row comes back with source "codexbar"', async function () {
+  const ctx = makeCtx();
+  const p = await panel.collect(
+    ctx,
+    Object.assign({}, BASE, {
+      live: true,
+      codexbarPath: '/fake/codexbar',
+      codexbarProviders: ['kiro'],
+      runCodexbar: (b, id) => ({ stdout: id === 'kiro' ? JSON.stringify(fixture('kiro.json')) : '[]' }),
+      quotaRows: quotaRows(),
+    }),
+  );
+  const r = p.rows.find((x) => x.provider === 'kiro' && x.account === 'kiro-cli' && x.pool === 'Credits');
+  assert.deepStrictEqual([r.used, r.source], [2.12, 'codexbar']);
+});
+
+test('keysmith reader: a window that reset after the recorded headers keeps no number', async function () {
+  const ctx = makeCtx();
+  const dir = path.join(ctx.home, '.polyctl', 'keysmith');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, 'ratelimits.json'),
+    JSON.stringify({
+      groq: {
+        source: 'groq',
+        captured_at: '2026-12-02T05:00:00Z',
+        limit_requests: 30,
+        remaining_requests: 0,
+        reset_requests: '1m0s',
+      },
+    }),
+  );
+  const p = await panel.collect(ctx, Object.assign({}, BASE, { codexbar: cbState({}, false) }));
+  const g = p.rows.find((r) => r.provider === 'groq' && r.pool === 'requests');
+  assert.strictEqual(g.used, null, 'not a stale "out"');
+  assert.strictEqual(g.state, 'unknown');
+  assert.match(g.reason, /reset at 2026-12-02T05:01:00.000Z, after the last recorded x-ratelimit headers/);
+});
+
+test('panel: Claude, Codex and Kiro are not handed to CodexBar unless the owner says so', async function () {
   const ctx = makeCtx();
   const asked = [];
   await panel.collect(
@@ -378,7 +424,7 @@ test('panel: Claude and Codex are not handed to CodexBar unless the owner says s
       quotaRows: quotaRows(),
     }),
   );
-  assert.ok(asked.indexOf('claude') === -1 && asked.indexOf('codex') === -1, asked.join(','));
+  ['claude', 'codex', 'kiro'].forEach((id) => assert.ok(asked.indexOf(id) === -1, asked.join(',')));
 });
 
 // ---- no secret-shaped value ever reaches a row -----------------------------------------------------------
@@ -495,12 +541,27 @@ test('panel: a provider without a reading now shows the last live rows, aged; a 
       ),
     ],
   };
+  now.push(panel.panelRow({ provider: 'claude', account: 'b', pool: '5h', reason: 'no token' }, ctx));
+  now.push(panel.panelRow({ provider: 'antigravity', account: 'other', pool: '-', reason: 'its own reason' }, ctx));
+  snap.rows.push(
+    panel.panelRow({ provider: 'claude', account: 'b', pool: 'weekly', used: 30, unit: 'pct', source: 'web' }, ctx),
+  );
   const out = panel.withSnapshot(now, snap, NOW, ctx);
+  assert.strictEqual(out.find((r) => r.provider === 'claude' && r.account === 'b').used, 30, 'per account');
+  assert.strictEqual(
+    out.find((r) => r.provider === 'antigravity' && r.account === 'other').reason,
+    'its own reason',
+    'other accounts keep their rows',
+  );
   const agy = out.filter((r) => r.provider === 'antigravity');
   assert.deepStrictEqual([agy[0].pool, agy[0].used, agy[0].ageSeconds, agy[0].source], ['gemini:5h', 3, 600, 'live']);
   assert.strictEqual(agy[1].used, null);
   assert.match(agy[1].reason, /reset at/);
-  assert.strictEqual(out.find((r) => r.provider === 'claude').used, 10, 'a provider read now keeps its reading');
+  assert.strictEqual(
+    out.find((r) => r.provider === 'claude' && r.account === 'a').used,
+    10,
+    'an account read now keeps its reading',
+  );
   const old = { at: new Date(NOW - 8 * 24 * 3600e3).toISOString(), rows: snap.rows };
   assert.strictEqual(panel.withSnapshot(now, old, NOW, ctx), now, 'a snapshot older than a week is ignored');
 });

@@ -492,8 +492,8 @@ SCHEMA['daemon.convMinutes'] = {
 };
 SCHEMA['panel.codexbarProviders'] = {
   type: 'string',
-  default: 'gemini,kiro,qoder,cursor,copilot,opencode,openrouter,groq,mistral,kilo',
-  help: "CodexBar provider ids `keyflip quota --all --live` reads through CodexBar's CLI (when installed). Claude and Codex are left out by default: CodexBar may refresh their logins.",
+  default: 'gemini,qoder,cursor,copilot,opencode,openrouter,groq,mistral,kilo',
+  help: "CodexBar provider ids `keyflip quota --all --live` reads through CodexBar's CLI (when installed). Claude, Codex and Kiro are left out by default: keyflip manages their logins and CodexBar may refresh them.",
 };
 SCHEMA['panel.codexbarPath'] = {
   type: 'string',

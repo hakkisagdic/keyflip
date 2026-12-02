@@ -22,7 +22,7 @@ keyflip quota --all --xbar          # the menu-bar text (SwiftBar / xbar format)
 | Codex / ChatGPT | keyflip | Codex session logs; not handed to CodexBar by default (see below) |
 | Gemini CLI | CodexBar | |
 | Antigravity (agy) | keyflip | pools from the agy language server (`--live`) |
-| Kiro | keyflip + CodexBar | the IDE log (`kiro-ide`), kiro-cli through CodexBar (`kiro-cli`), one row per saved account and per API key |
+| Kiro | keyflip | the IDE log (`kiro-ide`), one row per saved account and per API key; kiro-cli through CodexBar (`kiro-cli`) only when added to `panel.codexbarProviders` |
 | Qoder, Cursor, Copilot, opencode | CodexBar | CodexBar reads their sessions or browser cookies |
 | TokenRouter, Groq, Mistral, Cloudflare, Kilo | keysmith | one row per keysmith source: its x-ratelimit headers, or why there are none |
 | OpenRouter | keysmith, CodexBar | |
@@ -31,7 +31,7 @@ keyflip quota --all --xbar          # the menu-bar text (SwiftBar / xbar format)
 Every row has the same shape:
 
 ```json
-{ "provider": "kiro", "account": "kiro-cli", "pool": "Credits", "used": 2.12, "left": 97.88,
+{ "provider": "cursor", "account": "default", "pool": "monthly", "used": 2.12, "left": 97.88,
   "unit": "pct", "resetsAt": "2027-01-01T00:00:00.000Z", "source": "codexbar", "ageSeconds": 275,
   "state": "ok" }
 ```
@@ -61,9 +61,9 @@ it, CodexBar's providers show `codexbar not installed` and everything else works
 CodexBar runs only on a live read (`keyflip quota --all --live`, or keyflipd's `usage` part every
 `daemon.usageMinutes`); its answer is kept in `<configDir>/codexbar-usage.json` (`0600`, identities
 dropped) for every other read. `panel.codexbarProviders` lists the CodexBar provider ids keyflip asks.
-Claude and Codex are left out by default: their logins are managed by keyflip, and CodexBar's readers
-may refresh a login, which would write credentials behind keyflip's back. Add them only if you accept
-that.
+Claude, Codex and Kiro are left out by default: their logins are managed by keyflip, and CodexBar's
+readers run their CLIs or OAuth clients, which may refresh a login and write credentials behind
+keyflip's back (or race a switch). Add them only if you accept that.
 
 A live read also keeps its rows in `<configDir>/usage-panel.json`, so a cached read still shows what
 only a live reader can see (agy's pools, the claude.ai session) for providers with no reading now, with
