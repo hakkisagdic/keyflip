@@ -638,3 +638,14 @@ test('keyflip quota --all --json: the panel, a row or reason for every provider 
   await quotatable.runCli(ctx, [], { JSON_MODE: true, jsonOut: (o) => (plain = o), print: () => {} });
   assert.ok(plain.rows.every((r) => Object.prototype.hasOwnProperty.call(r, 'tool')));
 });
+
+test('menu-bar plugin: reads keyflipd or `quota --all --xbar`, runs no action, is executable', function () {
+  const file = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'menubar', 'keyflip.2m.sh');
+  const src = fs.readFileSync(file, 'utf8');
+  assert.ok(fs.statSync(file).mode & 0o100, 'executable');
+  assert.match(src, /^#!\/bin\/sh\n/);
+  assert.match(src, /http:\/\/127\.0\.0\.1:\$\{PORT\}\/v1\/usage\?format=xbar/);
+  assert.match(src, /quota --all --xbar/);
+  assert.ok(!/\b(switch|next|daemon stop|kill|rm )\b/.test(src.replace(/^#.*$/gm, '')), 'no account switch or kill');
+  assert.ok(!/(bash|shell|href)=/.test(src), 'no clickable action in the menu');
+});

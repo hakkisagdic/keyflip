@@ -1752,7 +1752,7 @@ oturumu gerekmez:
 | `refresh-due` | 15 dakikada bir `keyflip refresh --all --due` |
 | `runner` | `keyflip run serve`: kuyruktaki işler, çıkışlar, kritik kilitler |
 | `agent` | `keyflip agent run`: sağlık, yenileme, kota, tempo, öneri, günlük özet |
-| `usage` | `daemon.usageMinutes` (30) dakikada bir `keyflip quota --live`; Claude kullanım önbelleğini `agent` güncel tutar |
+| `usage` | `daemon.usageMinutes` (30) dakikada bir `keyflip quota --all --live`: her sağlayıcı, kuruluysa CodexBar CLI'si de; Claude kullanım önbelleğini `agent` güncel tutar |
 | `conv-index` | sohbet dizini, daha önce zamanlanmışsa |
 
 Çıkan parça geri çekilmeli bekleyişle yeniden başlatılır. `start`, yerini aldığı ayrı işleri
@@ -1770,6 +1770,20 @@ hiçbir araç para harcayamaz. Tarayıcıdan okuma bir giriş sayfasına, CAPTCH
 denk gelirse durur ve "insan gerekli" bildirimi yazar (`keyflip daemon notices`). `keyflip daemon ui`
 salt okunur sayfayı verir: `http://127.0.0.1:47821` (veri: `GET /api/state`: kota, tempo, bildirimler).
 Neden dış bir harness değil de keyflip'in kendi döngüsü: [docs/agent-harness.md](docs/agent-harness.md).
+
+### Tüm sağlayıcılar tek panelde (`keyflip quota --all`)
+
+`keyflip quota --all [--live] [--json]` kullanılan her sağlayıcıyı ve hesabı listeler: kayıtlı Claude
+hesapları, Codex, Gemini CLI, Antigravity, Kiro (her hesap ve API anahtarı), Qoder, Cursor, Copilot,
+opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo ve Console API kredileri. Her satırda
+kullanılan, kalan, birim, sıfırlanma zamanı, kaynak ve yaşı ile bir durum (ok, near, out, unknown) ya da
+okuma olmamasının tam nedeni vardır. keyflip'in kendi okuyucuları en iyi okudukları yerde kalır (birden
+çok Claude hesabı, Kiro, Antigravity havuzları, Console kredileri); geri kalanı için kuruluysa
+[CodexBar](https://github.com/steipete/CodexBar)'ın CLI'si okuyucudur (`brew install steipete/tap/codexbar`;
+yoksa o satırlar `codexbar not installed` der); x-ratelimit satırları keysmith kaynaklarından gelir.
+keyflipd aynı veriyi `GET /v1/usage`, tempoyu `GET /v1/pace` üzerinden verir; MCP `keyflip_usage_panel`
+(salt okunur). SwiftBar / xbar menü çubuğu eklentisi: `menubar/keyflip.2m.sh`. Ayrıntı:
+[docs/panel.md](docs/panel.md).
 
 ### Headless içe aktarma (`add --token`)
 
