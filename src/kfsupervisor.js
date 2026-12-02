@@ -262,9 +262,11 @@ async function tick(ctx, deps) {
     return deps.syncBack ? deps.syncBack(ctx) : accountdir.syncBackAll(ctx, { run: deps.run });
   });
   const ren = await step('renew', async function () {
-    if (deps.renew) return deps.renew(quiet);
+    if (deps.renew) return deps.renew(ctx, { app: false });
+    // The desktop app's session copy stays with the refresh daemon (it reads the Keychain with its own
+    // timeout and back-off); this loop renews only what needs no Keychain dialog.
     const lh = await import('./loginhealth.js');
-    return lh.renewTick(quiet, {});
+    return lh.renewTick(ctx, { app: false });
   });
   if (ren) out.renewals = (ren.renewals || []).length;
   const fwd = await step('accountDirsForward', async function () {

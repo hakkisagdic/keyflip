@@ -118,8 +118,13 @@ function sameAccount(ctx, name, acct) {
   return null;
 }
 
-// Can this account run headless at all? It needs a saved CLI OAuth login.
+// Can this account run headless at all? It needs a saved CLI OAuth login and a known identity
+// (oauthAccount in its saved metadata): without one a renewed login could never be checked and saved
+// back, and the saved copy would be left holding a spent refresh token.
 function runnable(ctx, name) {
+  const meta = profiles.read(ctx.configDir, name) || {};
+  const o = meta.oauthAccount || {};
+  if (!o.accountUuid && !o.emailAddress) return false;
   let blob = null;
   try {
     blob = ctx.store.getProfile(name);

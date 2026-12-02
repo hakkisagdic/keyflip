@@ -627,6 +627,8 @@ function inUseAccounts(ctx, opts) {
       if (!j || !j.account || why[j.account] || !profiles.exists(ctx.configDir, j.account)) return;
       if (j.state !== 'running' && j.state !== 'queued') return;
       if (j.pid && !alive(j.pid)) return;
+      // A request the runner never picked up holds nothing after ten minutes.
+      if (!j.pid && !(Date.now() - Date.parse(j.requestedAt || '') < 10 * 60 * 1000)) return;
       why[j.account] = 'a keyflip run job runs on it';
     } catch (e) {
       /* unreadable record: skip */

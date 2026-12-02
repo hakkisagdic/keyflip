@@ -601,9 +601,19 @@ test('review: an account with a running job is in use, so keyflip does not renew
     path.join(jobs, 'j-20261202-000000-abcdef.json'),
     JSON.stringify({ id: 'j-20261202-000000-abcdef', account: 'a', state: 'running', pid: process.pid }),
   );
+  fs.writeFileSync(
+    path.join(jobs, 'j-20261202-000001-abcdef.json'),
+    JSON.stringify({
+      id: 'j-20261202-000001-abcdef',
+      account: 'b',
+      state: 'queued',
+      pid: null,
+      requestedAt: '2026-01-01T00:00:00Z',
+    }),
+  );
   const iu = identity.inUseAccounts(ctx);
   assert.match(iu.why.a, /keyflip run job/);
-  assert.ok(!iu.why.b);
+  assert.ok(!iu.why.b, 'a stale request that never started holds nothing');
 });
 
 test('review: the agent saves job-renewed logins before it renews, and renews before it writes directories', async function () {
@@ -613,7 +623,7 @@ test('review: the agent saves job-renewed logins before it renews, and renews be
     nowMs: NOW,
     health: async () => ({ rows: [] }),
     syncBack: () => order.push('back'),
-    renew: async () => (order.push('renew'), { renewals: [] }),
+    renew: async (c, o) => (order.push('renew'), assert.strictEqual(o.app, false), { renewals: [] }),
     syncForward: () => order.push('forward'),
     jobs: async () => [],
     pace: async (c) => pace.pace(c, acceptanceDeps()),
@@ -673,4 +683,12 @@ test('review: the hook maps a parallel-session directory to its account and gues
     'a',
   );
   assert.strictEqual(await pacecli.sessionAccount(ctx, { CLAUDE_CONFIG_DIR: path.join(ctx.home, 'other') }), null);
+});
+
+test('review: an account without a known identity cannot run headless (its renewed login could not be saved back)', function () {
+  const ctx = seed(['a']);
+  profiles.write(ctx.configDir, { name: 'anon' });
+  ctx.store.setProfile('anon', blob('anon'));
+  assert.strictEqual(accountdir.runnable(ctx, 'a'), true);
+  assert.strictEqual(accountdir.runnable(ctx, 'anon'), false);
 });
