@@ -7056,6 +7056,33 @@ const TOOLS = [
     },
   },
   {
+    name: 'keyflip_usage_panel',
+    title: 'Provider usage panel',
+    description:
+      "Read-only usage panel for every provider and account in use (Claude accounts, Codex, Gemini CLI, Antigravity, Kiro accounts and API keys, Qoder, Cursor, Copilot, opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo, Console API credits): one row per provider x account x pool with used, left, unit, reset time, source (keyflip's readers, CodexBar's CLI, keysmith) and age, or the exact reason there is no reading, plus a per-provider summary with its most critical pool and state (ok, near, out, unknown). From caches only: never runs CodexBar or a network reader (keyflipd refreshes them; `keyflip quota --all --live` does it by hand). The same data as keyflipd's GET /v1/usage.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        provider: { type: 'string', description: 'Only this provider id (for example claude, kiro, tokenrouter).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      const panel = await (await import('./usagepanel.js')).collect(ctx, { live: false });
+      const want = args && typeof args.provider === 'string' && args.provider ? args.provider : null;
+      if (!want) return panel;
+      return Object.assign({}, panel, {
+        rows: panel.rows.filter(function (r) {
+          return r.provider === want;
+        }),
+        providers: panel.providers.filter(function (p) {
+          return p.id === want;
+        }),
+      });
+    },
+  },
+  {
     name: 'keyflip_exceptions',
     title: 'Agent exception log',
     description:

@@ -1,0 +1,28 @@
+[
+  {
+    "provider": "kiro",
+    "source": "cli",
+    "version": "2.37.1",
+    "rateWindowLabels": { "primary": "Credits" },
+    "pace": { "primary": { "summary": "2% in reserve", "stage": "slightlyBehind" } },
+    "usage": {
+      "updatedAt": "2026-12-02T07:25:25Z",
+      "identity": { "providerID": "kiro", "accountEmail": "someone@example.test" },
+      "primary": { "windowMinutes": 43200, "resetsAt": "2027-01-01T00:00:00Z", "usedPercent": 2.1179 },
+      "secondary": null,
+      "tertiary": null,
+      "extraRateWindows": [
+        { "id": "kiro-overage", "title": "Overage", "window": { "resetsAt": "2027-01-01T00:00:00Z", "usedPercent": 0 } }
+      ],
+      "providerCost": {
+        "used": 0,
+        "limit": 100,
+        "currencyCode": "USD",
+        "period": "Overage",
+        "resetsAt": "2027-01-01T00:00:00Z",
+        "updatedAt": "2026-12-02T07:25:25Z"
+      },
+      "details": [{ "title": "Usage", "rows": [{ "label": "Credits left", "value": "9788.21" }] }]
+    }
+  }
+]

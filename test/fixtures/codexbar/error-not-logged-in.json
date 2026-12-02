@@ -1,0 +1,1 @@
+[{ "provider": "gemini", "source": "auto", "error": { "kind": "provider", "code": 1, "message": "Not logged in to Gemini. Run 'gemini' in Terminal to authenticate." } }]

@@ -146,7 +146,7 @@ test('daemon: starts every part, restarts a service that exits, never doubles a 
   const argsOf = (n) => spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === n).args;
   assert.deepStrictEqual(argsOf('runner'), ['/x/keyflip.js', 'run', 'serve']);
   assert.deepStrictEqual(argsOf('agent'), ['/x/keyflip.js', 'agent', 'run']);
-  assert.deepStrictEqual(argsOf('usage'), ['/x/keyflip.js', 'quota', '--live', '--json']);
+  assert.deepStrictEqual(argsOf('usage'), ['/x/keyflip.js', 'quota', '--all', '--live', '--json']);
   assert.deepStrictEqual(argsOf('refresh-due'), ['/x/keyflip.js', 'refresh', '--all', '--due']);
   assert.match(argsOf('refresh')[0], /bin[/\\]keyflip-refresh\.js$/);
   // the state file is what `daemon status` reads
