@@ -1283,6 +1283,28 @@ async function runCli(ctx, rest, io) {
     }
   }
 
+  // --all: the provider panel — every provider and account the owner uses, CodexBar and keysmith
+  // included (src/usagepanel.js). Without it the table stays what it was.
+  if (rest.indexOf('--all') !== -1) {
+    const _panel = await import('./usagepanel.js');
+    const panel = await _panel.collect(ctx, { live: rest.indexOf('--live') !== -1 });
+    if (rest.indexOf('--xbar') !== -1) {
+      // The menu-bar plugin's text (SwiftBar/xbar), with the cached pace and the "needs you" items.
+      const d = await import('./keyflipd.js');
+      const xbar = _panel.renderXbar(panel, await d.paceData(ctx));
+      if (io && typeof io.print === 'function') io.print(xbar);
+      else process.stdout.write(xbar + '\n');
+      return;
+    }
+    if (io && io.JSON_MODE) {
+      io.jsonOut(panel);
+      return;
+    }
+    const ptext = _panel.renderText(panel);
+    if (io && typeof io.print === 'function') io.print(ptext);
+    else process.stdout.write(ptext + '\n');
+    return;
+  }
   const rows = await buildRows(ctx, { live: rest.indexOf('--live') !== -1 });
   // The desktop app bills its own account, which is not necessarily the CLI's: shown as its own surface
   // (absent on a machine without the app).

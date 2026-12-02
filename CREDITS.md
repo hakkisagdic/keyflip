@@ -22,6 +22,11 @@ zero-dependency Node.js. **No CodexBar Swift source was transliterated.** Only
 the approach (which local files/CLIs/endpoints hold usage data, and how to
 normalize them into a common "windows + resetsAt" shape) was adapted.
 
+Since the provider usage panel (`src/usagepanel.js`), keyflip can also use
+CodexBar's own `codexbar` CLI, when the user installed it, as a reader backend:
+keyflip runs it as an external program and reads its JSON output. No CodexBar
+code is bundled or copied for this.
+
 Thank you to the CodexBar authors for mapping out where each provider keeps its
 usage data.
 

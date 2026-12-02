@@ -490,6 +490,16 @@ SCHEMA['daemon.convMinutes'] = {
   max: 1440,
   help: 'How often keyflipd refreshes the conversation index (part conv-index).',
 };
+SCHEMA['panel.codexbarProviders'] = {
+  type: 'string',
+  default: 'gemini,qoder,cursor,copilot,opencode,openrouter,groq,mistral,kilo',
+  help: "CodexBar provider ids `keyflip quota --all --live` reads through CodexBar's CLI (when installed). Claude, Codex and Kiro are left out by default: keyflip manages their logins and CodexBar may refresh them.",
+};
+SCHEMA['panel.codexbarPath'] = {
+  type: 'string',
+  default: '',
+  help: "Path to CodexBar's CLI. Empty: codexbar on PATH, else /Applications/CodexBar.app/Contents/Helpers/CodexBarCLI.",
+};
 SCHEMA['daemon.port'] = {
   type: 'int',
   default: 47821,

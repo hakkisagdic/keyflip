@@ -1,0 +1,17 @@
+[
+  {
+    "provider": "antigravity",
+    "source": "auto",
+    "rateWindowLabels": { "primary": "Gemini Models", "secondary": "Claude and GPT" },
+    "usage": {
+      "updatedAt": "2026-12-02T07:25:30Z",
+      "primary": { "usedPercent": 2.53, "windowMinutes": 300, "resetsAt": "2026-12-02T08:32:36Z" },
+      "secondary": { "usedPercent": 15.62, "windowMinutes": 300, "resetsAt": "2026-12-02T10:33:00Z" },
+      "extraRateWindows": [
+        { "id": "a-gemini-5h", "title": "Gemini 5-hour", "window": { "usedPercent": 2.53, "windowMinutes": 300, "resetsAt": "2026-12-02T08:32:36Z" } },
+        { "id": "a-gemini-weekly", "title": "Gemini weekly", "window": { "usedPercent": 0.82, "windowMinutes": 10080, "resetsAt": "2026-12-08T06:41:23Z" } },
+        { "id": "a-3p-weekly", "title": "Claude/GPT weekly", "window": { "usedPercent": 100, "windowMinutes": 10080, "resetsAt": "2026-12-09T05:33:00Z" } }
+      ]
+    }
+  }
+]

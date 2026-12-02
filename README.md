@@ -1712,7 +1712,7 @@ background work, so no Claude session has to collect quotas, renew logins or wat
 | `refresh-due` | `keyflip refresh --all --due` every 15 minutes |
 | `runner` | `keyflip run serve`: queued jobs, exits, critical locks |
 | `agent` | `keyflip agent run`: health, renewals, quota, pace, advice, the daily summary |
-| `usage` | `keyflip quota --live` every `daemon.usageMinutes` (30); the Claude usage cache is kept current by `agent` |
+| `usage` | `keyflip quota --all --live` every `daemon.usageMinutes` (30): every provider, CodexBar's CLI included when installed; the Claude usage cache is kept current by `agent` |
 | `conv-index` | the conversation index, when it was scheduled before |
 
 A part that exits is restarted with a back-off. `start` unloads the separate jobs it replaces
@@ -1730,6 +1730,19 @@ spend money. A browser reading that meets a sign-in page, a CAPTCHA or an OAuth 
 and writes a "needs human" notice (`keyflip daemon notices`). `keyflip daemon ui` prints the read-only
 page on `http://127.0.0.1:47821` (data: `GET /api/state`: quota, pace, notices). Why keyflip's own
 loop and not an outside harness: [docs/agent-harness.md](docs/agent-harness.md).
+
+### Every provider in one panel (`keyflip quota --all`)
+
+`keyflip quota --all [--live] [--json]` lists every provider and account in use: the saved Claude
+accounts, Codex, Gemini CLI, Antigravity, Kiro (each account and API key), Qoder, Cursor, Copilot,
+opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo and the Console API credits. Each row
+has used, left, the unit, the reset time, the source and its age, and a state (ok, near, out, unknown),
+or the exact reason there is no reading. keyflip's own readers stay where they read best (several Claude
+accounts, Codex, Kiro, Antigravity pools, Console credits); [CodexBar](https://github.com/steipete/CodexBar)'s
+CLI is a reader for the rest when it is installed (`brew install steipete/tap/codexbar`; without it
+those rows say `codexbar not installed`); keysmith's sources give the x-ratelimit rows. keyflipd serves
+the same data at `GET /v1/usage` and the pace at `GET /v1/pace`; MCP `keyflip_usage_panel` (read-only).
+A SwiftBar / xbar menu-bar plugin is in `menubar/keyflip.2m.sh`. Details: [docs/panel.md](docs/panel.md).
 
 ### Headless import (`add --token`)
 

@@ -21,6 +21,9 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     'embeddings.json',
     '.usage-cache.json',
     '.usage-throttle.json',
+    // the provider panel's caches (src/usagepanel.js): rebuilt by every live read
+    'codexbar-usage.json',
+    'usage-panel.json',
     // token fingerprints -> account (P2); never versioned, never backed up
     '.identity-cache.json',
     // per-machine runtime state: a pending Desktop restart (P5), an engaged API failover (P4)

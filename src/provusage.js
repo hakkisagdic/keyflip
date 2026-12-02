@@ -1004,6 +1004,8 @@ export {
   makeWindow,
   normalizeRead,
   parseResetDuration,
+  ratelimitEntries,
+  ratelimitRead,
   codexParseSnapshot,
   geminiParse,
 };

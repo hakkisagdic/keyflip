@@ -167,6 +167,7 @@ test('MCP lifecycle: initialize negotiates a supported protocol version and decl
     'keyflip_conv_index',
     'keyflip_conv_export',
     'keyflip_quota',
+    'keyflip_usage_panel',
     'keyflip_exceptions',
   ].forEach(function (n) {
     assert.ok(names.indexOf(n) !== -1, 'missing MCP tool: ' + n);

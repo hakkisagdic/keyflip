@@ -7,7 +7,8 @@
 //   runner       service   `keyflip run serve`: the job runner and its critical locks
 //   agent        service   `keyflip agent run`: health, renewals, quota, pace, the model's advice, the
 //                          daily summary (its model comes from agentmodel.js, never a subscription)
-//   usage        periodic  `keyflip quota --live --json` every daemon.usageMinutes: every provider's usage
+//   usage        periodic  `keyflip quota --all --live --json` every daemon.usageMinutes: every provider's
+//                          usage, CodexBar's CLI included when installed (the panel reads its cache)
 //   conv-index   periodic  `keyflip conv index …` every daemon.convMinutes (only when it was scheduled)
 //
 // A service that exits is restarted with a back-off (5 s doubling to 10 min; reset after 10 min up). A
@@ -21,7 +22,9 @@
 // gate; the daemon never quits or reopens an app.
 //
 // The daemon also serves a read-only page and data endpoint on loopback (daemon.port, default 47821):
-// GET /api/state -> quota, pace, notices, parts. Nothing there spends money or changes anything.
+// GET /api/state -> quota, pace, notices, parts; GET /v1/usage -> the provider panel (every provider and
+// account, src/usagepanel.js; ?format=xbar renders the menu-bar plugin's text); GET /v1/pace -> the pace
+// answer and the "needs you" items. Nothing there spends money or changes anything.
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -85,8 +88,8 @@ const PARTS = {
       return Number(cfg(ctx, 'daemon.usageMinutes', 30));
     },
     timeoutMin: 10,
-    does: "reads every provider's usage so `keyflip quota` stays current",
-    args: ['quota', '--live', '--json'],
+    does: "reads every provider's usage (CodexBar too, when installed) so `keyflip quota` and the panel stay current",
+    args: ['quota', '--all', '--live', '--json'],
   },
   'conv-index': {
     kind: 'periodic',
@@ -518,6 +521,70 @@ function createSupervisor(ctx, opts) {
 
 // ---- the data endpoint and page ---------------------------------------------------------------------
 
+/** The "needs you" items: needs-human notices and login-health notices. Never throws. */
+async function noticesOf(ctx, deps) {
+  deps = deps || {};
+  const out = [];
+  try {
+    needshuman.list(ctx).forEach(function (n) {
+      out.push({ key: n.key, kind: n.kind, account: n.account, text: n.text, fix: n.fix, since: n.firstAt });
+    });
+    const lh = deps.loginNotices
+      ? deps.loginNotices(ctx)
+      : ((await import('./loginhealth.js')).readState(ctx) || {}).notices || [];
+    lh.forEach(function (n) {
+      out.push({
+        key: 'login/' + n.key,
+        kind: 'login',
+        account: n.account || null,
+        text: n.text,
+        fix: n.fix || null,
+        since: null,
+      });
+    });
+  } catch {
+    /* notices stay as read */
+  }
+  return out;
+}
+
+/** The pace answer the panel shows (cached readings only), with the "needs you" items. */
+async function paceData(ctx, deps) {
+  deps = deps || {};
+  const out = { at: new Date().toISOString(), accounts: [], next: null, desktop: null, notices: [] };
+  try {
+    const p = deps.pace ? await deps.pace(ctx) : await (await import('./pace.js')).pace(ctx, { cached: true });
+    out.accounts = (p.accounts || []).map(function (r) {
+      return {
+        account: r.account,
+        used: r.used,
+        left: r.left === undefined ? null : r.left,
+        hoursToReset: r.hoursToReset,
+        burnPerHour: r.burnPerHour,
+        safeRatePerHour: r.safeRatePerHour === undefined ? null : r.safeRatePerHour,
+        recommendation: r.recommendation,
+        reason: r.reason || null,
+      };
+    });
+    out.next = p.next ? { account: p.next.account, reason: p.next.reason } : null;
+    out.desktop = p.desktop || null;
+  } catch (e) {
+    out.error = String((e && e.message) || e).slice(0, 200);
+  }
+  out.notices = await noticesOf(ctx, deps);
+  return out;
+}
+
+/**
+ * The provider panel from caches (src/usagepanel.js): every provider and account, one row shape.
+ * Never runs CodexBar or any network reader; keyflipd's usage part keeps the caches fresh.
+ */
+async function usageData(ctx, deps) {
+  deps = deps || {};
+  if (deps.panel) return deps.panel(ctx);
+  return (await import('./usagepanel.js')).collect(ctx, { live: false });
+}
+
 /** Everything the UI shows, from local caches only (no network, no Keychain). Never throws. */
 async function uiData(ctx, deps) {
   deps = deps || {};
@@ -562,26 +629,7 @@ async function uiData(ctx, deps) {
   } catch (e) {
     out.pace = { error: String((e && e.message) || e).slice(0, 200) };
   }
-  try {
-    out.notices = needshuman.list(ctx).map(function (n) {
-      return { key: n.key, kind: n.kind, account: n.account, text: n.text, fix: n.fix, since: n.firstAt };
-    });
-    const lh = deps.loginNotices
-      ? deps.loginNotices(ctx)
-      : ((await import('./loginhealth.js')).readState(ctx) || {}).notices || [];
-    lh.forEach(function (n) {
-      out.notices.push({
-        key: 'login/' + n.key,
-        kind: 'login',
-        account: n.account || null,
-        text: n.text,
-        fix: n.fix || null,
-        since: null,
-      });
-    });
-  } catch {
-    /* notices stay as read */
-  }
+  out.notices = await noticesOf(ctx, deps);
   try {
     const sup = await import('./kfsupervisor.js');
     const a = sup.readState(ctx);
@@ -643,6 +691,31 @@ function serveUi(ctx, opts) {
       return res.end('read-only');
     }
     const url = String(req.url || '/').split('?')[0];
+    const query = new URLSearchParams(String(req.url || '').split('?')[1] || '');
+    if (url === '/v1/usage' || url === '/v1/pace') {
+      const send = function (code, type, body) {
+        res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' });
+        res.end(body);
+      };
+      const work =
+        url === '/v1/pace'
+          ? paceData(ctx, opts.deps)
+          : usageData(ctx, opts.deps).then(async function (panel) {
+              if (query.get('format') !== 'xbar') return panel;
+              const _panel = await import('./usagepanel.js');
+              return { xbar: _panel.renderXbar(panel, await paceData(ctx, opts.deps)) };
+            });
+      work
+        .then(function (d) {
+          if (d && typeof d.xbar === 'string') return send(200, 'text/plain; charset=utf-8', d.xbar + '\n');
+          send(200, 'application/json', JSON.stringify(d));
+        })
+        .catch(function () {
+          if (!res.headersSent) send(500, 'text/plain', 'failed');
+          else res.end();
+        });
+      return;
+    }
     if (url === '/api/state') {
       uiData(ctx, opts.deps).then(
         function (d) {
@@ -1052,6 +1125,9 @@ export {
   partNames,
   createSupervisor,
   uiData,
+  usageData,
+  paceData,
+  noticesOf,
   serveUi,
   loopbackOk,
   run,
