@@ -273,8 +273,17 @@ test('Claude Desktop: non-critical jobs are untouched and never hold the switch'
   const other = fakeJob(ctx, { owner: 'kiro:busy', tool: 'kiro', criticalSelf: true }); // another tool's app
   const before = fs.readFileSync(path.join(runner.runnerDir(ctx), 'jobs', calm.id + '.json'), 'utf8');
   const app = fakeDesktop();
+  const merges = [];
+  app.deps.mergeFields = function (_c, o) {
+    merges.push(Object.assign({ running: app.deps.isRunning() }, o));
+  };
   const r = await desktopflow.runTick(ctx, app.deps);
   assert.strictEqual(r.result, 'completed');
+  assert.deepStrictEqual(
+    merges,
+    [{ running: false, target: 'beta', fieldMerge: true }],
+    'the session field merge runs once, after the swap, with Claude closed',
+  );
   assert.strictEqual(app.calls.quit, 1);
   assert.strictEqual(
     events(ctx, 'switch.wait').filter((e) => e.job_id).length,

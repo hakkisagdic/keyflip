@@ -161,6 +161,12 @@ async function runTick(ctx, opts) {
       : function (c, o) {
           return _appsessions.consolidate(c, o);
         };
+  const mergeFields =
+    typeof opts.mergeFields === 'function'
+      ? opts.mergeFields
+      : function (c, o) {
+          return _appsessions.consolidate(c, o);
+        };
   const detectRaw =
     typeof opts.detect === 'function'
       ? opts.detect
@@ -555,6 +561,15 @@ async function runTick(ctx, opts) {
       await open();
       const failReason = applyRes.reason || 'apply failed';
       return closeFlow('apply-failed', failReason, 'Desktop switch to ' + rec.target + ' failed: ' + failReason);
+    }
+    // Claude is closed now: apply the session field merge (titles, sticky archive) that prepare had to
+    // leave out while the app owned its records. Best effort.
+    if (!isRunning()) {
+      try {
+        await mergeFields(ctx, { target: rec.target, fieldMerge: true });
+      } catch {
+        /* sharing sessions never fails a switch */
+      }
     }
     rec = _journal.advance(ctx, rec.id, 'swap', {
       status: 'done',
