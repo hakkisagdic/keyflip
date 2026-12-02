@@ -1,0 +1,167 @@
+// MCP tools for the runner, the ledger and `keyflip state` — for agents in any tool. The four reads need
+// no confirmation; starting or stopping a job requires confirm=true, like keyflip_switch.
+import * as runner from './runner.js';
+import * as ledger from './ledger.js';
+import * as kfstate from './kfstate.js';
+
+const RO = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const MUT = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
+
+function needConfirm(args) {
+  if (!args || args.confirm !== true)
+    throw new Error('confirmation required: ask the user first, then call again with confirm=true');
+}
+
+const mcpTools = [
+  {
+    name: 'keyflip_state',
+    title: 'What is going on now',
+    description:
+      'One read-only answer to "what is going on now": the active account per tool and surface, the keyflip job runner and its running jobs with their critical sections (a switch must wait for those), any pending desktop switch with its step and the reason it waits, the last 20 ledger events, and the login-health snapshot. Ask this before proposing or performing an account switch.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: RO,
+    run: async function (ctx) {
+      return kfstate.state(ctx);
+    },
+  },
+  {
+    name: 'keyflip_run_list',
+    title: 'List runner jobs',
+    description:
+      'Jobs started with `keyflip run --owner <tool>:<name> -- <cmd>` (long jobs that run under the keyflip runner, outside every agent app): owner, tool, label, pid, process group, start time, cwd, command, critical state and exit code. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        owner: { type: 'string', description: 'Owner "<tool>:<name>", or just its tool or name part.' },
+        tool: { type: 'string', enum: runner.TOOLS, description: 'Only jobs of this tool.' },
+        running: { type: 'boolean', description: 'Only queued/running jobs.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      args = args || {};
+      return {
+        runner: runner.runnerState(ctx),
+        jobs: runner.list(ctx, { owner: args.owner, tool: args.tool, running: args.running === true }),
+      };
+    },
+  },
+  {
+    name: 'keyflip_run_status',
+    title: 'One runner job',
+    description:
+      'One runner job by id, with its critical state (flag, self-declared, or a held critical lock). Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'Job id (from keyflip_run_list).' } },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      return { job: runner.status(ctx, String(args.id)) };
+    },
+  },
+  {
+    name: 'keyflip_ledger_query',
+    title: 'Query the keyflip ledger',
+    description:
+      'The append-only record of what keyflip did: job.start/exit/stop/critical.*, switch.request/wait/quit/swap/open/verify/fail, account.capture/refresh, autoswitch.tick. Each event: ts, kind, tool, account (a slug, never an email), surface, owner, job_id, pid, result, reason. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        since: { type: 'string', description: 'e.g. "2h", "30m", "7d" or an ISO date.' },
+        until: { type: 'string', description: 'Same forms as since.' },
+        tool: { type: 'string' },
+        kind: { type: 'string', description: 'A kind (job.start) or a family (job, switch).' },
+        owner: { type: 'string' },
+        account: { type: 'string' },
+        job: { type: 'string', description: 'A job id.' },
+        limit: { type: 'number', description: 'Newest N events (default 200).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      args = args || {};
+      return {
+        events: ledger.query(ctx, {
+          since: args.since,
+          until: args.until,
+          tool: args.tool,
+          kind: args.kind,
+          owner: args.owner,
+          account: args.account,
+          job: args.job,
+          limit: args.limit === undefined ? 200 : args.limit,
+        }),
+      };
+    },
+  },
+  {
+    name: 'keyflip_run_start',
+    title: 'Start a runner job',
+    description:
+      'Run a command under the keyflip runner, outside every agent app, so it survives the app quitting (an account switch closes the desktop apps). Use it for any background job over 5 minutes and for any push or merge done under a lock. Returns the job id at once. The runner must be serving (keyflip run install). Ask the user first, then set confirm=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        owner: { type: 'string', description: '"<tool>:<session-or-name>", tool one of: ' + runner.TOOLS.join(', ') },
+        command: { type: 'array', items: { type: 'string' }, description: 'argv: program first, no shell.' },
+        cwd: { type: 'string', description: 'Absolute working directory.' },
+        label: { type: 'string' },
+        log: { type: 'string', description: 'Log file (default: the runner keeps one per job).' },
+        critical: { type: 'boolean', description: 'The whole job is a critical section.' },
+        criticalLock: {
+          type: 'string',
+          description: 'A lock file: while it exists and was made by this job, the job is in a critical section.',
+        },
+        confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
+      },
+      required: ['owner', 'command', 'confirm'],
+      additionalProperties: false,
+    },
+    annotations: MUT,
+    run: async function (ctx, args) {
+      needConfirm(args);
+      if (!args.cwd) throw new Error('cwd is required from an MCP call (the server runs in its own directory)');
+      const rec = await runner.submit(ctx, {
+        owner: args.owner,
+        cmd: args.command,
+        cwd: args.cwd,
+        label: args.label,
+        log: args.log,
+        critical: args.critical === true,
+        criticalLock: args.criticalLock,
+      });
+      return { job: rec };
+    },
+  },
+  {
+    name: 'keyflip_run_stop',
+    title: 'Stop a runner job',
+    description:
+      'Stop one runner job: SIGTERM to the process group recorded at its start (nothing is matched by name), then SIGKILL after the grace period. Ask the user first, then set confirm=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        graceSeconds: { type: 'number', description: 'Wait before SIGKILL (default 5).' },
+        confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
+      },
+      required: ['id', 'confirm'],
+      additionalProperties: false,
+    },
+    annotations: MUT,
+    run: async function (ctx, args) {
+      needConfirm(args);
+      return runner.stop(ctx, String(args.id), {
+        graceMs: typeof args.graceSeconds === 'number' ? args.graceSeconds * 1000 : undefined,
+        by: 'mcp',
+      });
+    },
+  },
+];
+
+export { mcpTools };

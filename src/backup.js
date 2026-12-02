@@ -12,7 +12,7 @@ const DEFAULT_KEEP = 10;
 // plus backup's own volatile/self-referential dirs.
 // 'archive' = archived chat transcripts (gzip). They are neither metadata nor secret-free, so a
 // backup must not duplicate them; vcs.js ignores the same path, so git and backup stay in sync.
-const SKIP = secretpaths.SECRET_DIRS.concat(['backups', 'logs', 'skill-backups', 'archive']);
+const SKIP = secretpaths.SECRET_DIRS.concat(['backups', 'logs', 'runner', 'ledger', 'skill-backups', 'archive']);
 // Never copy a secret-shaped FILE (shared source of truth — *.cred/*.cookies/*.key/*.token/
 // *.pem/*.sql, .credentials.json, mcp-registry.json, stray *credentials.json) or a volatile
 // cache/lock, wherever it sits.

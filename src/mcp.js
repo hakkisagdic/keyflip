@@ -119,6 +119,7 @@ import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
 import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
+import * as _runnermcp from './runnermcp.js';
 
 // Mutating tools all gate on confirm:true — the agent must ask the user first.
 function needConfirm(args) {
@@ -7069,6 +7070,7 @@ const TOOLS = [
   _surface.mcpTools,
   _chains.mcpTools, // #39: keyflip_chains (RO map) + keyflip_chains_tighten (confirm-gated chmod)
   _handoff.mcpTools, // Wave 4: keyflip_handoff (RO continue-prompt)
+  _runnermcp.mcpTools, // keyflip_state, keyflip_run_* and keyflip_ledger_query (any tool's agents)
 ].forEach(function (arr) {
   (Array.isArray(arr) ? arr : []).forEach(function (t) {
     if (t && t.name) TOOLS.push(t);
@@ -7115,7 +7117,8 @@ async function handle(ctx, msg) {
         instructions:
           "Manage the machine's saved Claude accounts. Use keyflip_status/keyflip_list to inspect; " +
           'keyflip_switch/keyflip_next change the active account and REQUIRE confirm=true after asking the user. ' +
-          'Switching is in-place: a running Claude Code continues on the new account, and the switch itself never closes the desktop app. Claude Desktop follows only after a restart: the autoswitch service (if installed) restarts it later, only while it is idle, with a notification (config desktop.autoRestart). When every account is out, the autoswitch service may move Claude Code onto the paid API failover (capped; keyflip failover status).',
+          'Switching is in-place: a running Claude Code continues on the new account, and the switch itself never closes the desktop app. Claude Desktop follows only after a restart: the autoswitch service (if installed) restarts it later, only while it is idle, with a notification (config desktop.autoRestart). When every account is out, the autoswitch service may move Claude Code onto the paid API failover (capped; keyflip failover status). ' +
+          'Ask keyflip_state for what is going on now (accounts per tool, runner jobs and critical sections, a pending switch, recent ledger events); start long jobs with keyflip_run_start so they live outside the app.',
       });
     }
     case 'ping':

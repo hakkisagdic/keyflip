@@ -1,0 +1,14 @@
+{
+  "name": "keyflip-local",
+  "owner": { "name": "keyflip" },
+  "metadata": {
+    "description": "Local marketplace for the keyflip plugin, served from a keyflip checkout."
+  },
+  "plugins": [
+    {
+      "name": "keyflip",
+      "source": "./keyflip",
+      "description": "keyflip accounts, the job runner, the ledger and keyflip state, with its MCP server and skill."
+    }
+  ]
+}

@@ -1,0 +1,135 @@
+// `keyflip state`: one read-only JSON answer to "what is going on now", for an agent in any tool to ask
+// before it does something that a switch could cut (or before it proposes a switch):
+//   accounts       the active account per tool and surface (slugs, never emails or tokens)
+//   runner         is the job runner serving, and its pid
+//   jobs           running jobs with their critical state; critical = the ids a switch must wait for
+//   pendingSwitch  a desktop switch that is recorded or in flight: its step, and why it is waiting
+//   recent         the last 20 ledger events
+//   loginHealth    the refresh daemon's last login-health snapshot (null when none)
+// Every part is read independently and a part that cannot be read is null: a broken reader never hides
+// the rest of the answer.
+import * as runner from './runner.js';
+import * as ledger from './ledger.js';
+import * as _identity from './identity.js';
+import * as _appauth from './appauth.js';
+import * as _desktoprestart from './desktoprestart.js';
+import * as _journal from './kfagent/journal.js';
+import * as _surface from './surface.js';
+import * as _loginhealth from './loginhealth.js';
+
+function safe(fn) {
+  try {
+    const v = fn();
+    return v === undefined ? null : v;
+  } catch {
+    return null;
+  }
+}
+
+async function accounts(ctx, deps) {
+  if (deps && typeof deps.accounts === 'function') return deps.accounts(ctx);
+  let cli;
+  try {
+    const id = await _identity.resolveLive(ctx, { network: false });
+    cli = (id && id.name) || null;
+  } catch {
+    cli = null;
+  }
+  const out = {
+    claude: {
+      cli: cli,
+      desktop: ctx.appDataDir ? safe(() => _appauth.activeProfileName(ctx)) : null,
+    },
+  };
+  const surfaces = safe(() => _surface.detectAll(ctx)) || [];
+  surfaces.forEach(function (s) {
+    if (!s || !s.present) return;
+    out[s.id] = { cli: s.activeAccount ? ledger.scrub(s.activeAccount, null, 120) : null };
+  });
+  return out;
+}
+
+function pendingSwitch(ctx, deps) {
+  if (deps && typeof deps.pendingSwitch === 'function') return deps.pendingSwitch(ctx);
+  const flow = safe(() => _journal.listOpen(ctx)[0]);
+  const pending = safe(() => _desktoprestart.readPending(ctx));
+  if (!flow && !pending) return null;
+  const out = { surface: 'desktop', tool: 'claude-desktop' };
+  if (flow) {
+    const cur = (flow.steps && flow.steps[flow.step]) || null;
+    out.flow = {
+      id: flow.id,
+      target: flow.target || null,
+      step: flow.step,
+      stepStatus: cur ? cur.status : null,
+      waiting: !!(cur && cur.status === 'waiting'),
+      reason: flow.reason || (cur && cur.detail) || null,
+      trigger: flow.trigger || null,
+      since: flow.createdAt ? new Date(flow.createdAt).toISOString() : null,
+    };
+  }
+  if (pending) {
+    const acts = pending.actions || [];
+    out.recorded = {
+      targets: acts.map(function (a) {
+        return a && a.target ? String(a.target) : null;
+      }),
+      reason: acts[0] && acts[0].reason ? ledger.scrub(acts[0].reason, null, 300) : null,
+      since: typeof pending.since === 'number' ? new Date(pending.since).toISOString() : null,
+    };
+  }
+  return out;
+}
+
+async function state(ctx, deps) {
+  deps = deps || {};
+  const jobs = safe(() => runner.list(ctx, { running: true }, deps.proc)) || [];
+  const slim = jobs.map(function (j) {
+    return {
+      id: j.id,
+      owner: j.owner,
+      tool: j.tool,
+      label: j.label,
+      pid: j.pid,
+      pgid: j.pgid,
+      state: j.state,
+      startedAt: j.startedAt,
+      cwd: j.cwd,
+      inCritical: j.inCritical,
+      criticalReasons: j.criticalReasons,
+    };
+  });
+  return {
+    schemaVersion: 1,
+    now: new Date().toISOString(),
+    accounts: await accounts(ctx, deps),
+    runner: safe(() => runner.runnerState(ctx)),
+    jobs: slim,
+    critical: slim
+      .filter(function (j) {
+        return j.inCritical;
+      })
+      .map(function (j) {
+        return { id: j.id, owner: j.owner, reasons: j.criticalReasons };
+      }),
+    pendingSwitch: pendingSwitch(ctx, deps),
+    recent: safe(() => ledger.query(ctx, { limit: 20 })) || [],
+    loginHealth: loginHealth(ctx, deps),
+  };
+}
+
+// The refresh daemon's last login-health snapshot (what `keyflip state` showed before the runner).
+function loginHealth(ctx, deps) {
+  if (deps && typeof deps.loginHealth === 'function') return deps.loginHealth(ctx);
+  const st = safe(() => _loginhealth.readState(ctx));
+  if (!st) return null;
+  return {
+    at: st.at || null,
+    renewedAt: st.renewedAt || null,
+    notices: st.notices || [],
+    renewals: st.renewals || {},
+    rows: st.rows || [],
+  };
+}
+
+export { state, accounts, pendingSwitch, loginHealth };

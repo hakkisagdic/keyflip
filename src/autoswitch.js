@@ -27,6 +27,7 @@ import * as _spawnguard from './spawnguard.js';
 import * as _exceptions from './exceptions.js';
 import * as _journal from './kfagent/journal.js';
 import * as _desktopflow from './kfagent/desktopflow.js';
+import * as _ledger from './ledger.js';
 
 const STATE_FILE = '.autoswitch-state.json';
 const DEFAULT_THRESHOLD = 95;
@@ -1315,6 +1316,15 @@ async function tick(ctx, opts) {
   } catch {
     /* failure to record exceptions must never alter autoswitch */
   }
+  _ledger.append(ctx, {
+    kind: 'autoswitch.tick',
+    tool: 'claude',
+    surface: 'cli',
+    account: r && r.switchedTo && r.switchedTo.name ? r.switchedTo.name : r && r.active ? r.active.name : null,
+    owner: 'keyflip:autoswitch',
+    result: (r && r.state) || null,
+    reason: (r && r.basis) || null,
+  });
   return r;
 }
 

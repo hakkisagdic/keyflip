@@ -265,7 +265,7 @@ const KINDS = {
     try {
       const det = _appauth.detectAppAccount(ctx);
       const cur = det && det.org ? _sessionage.profileForOrg(ctx.configDir, det.org) : null;
-      if (cur && cur !== target) _appauth.snapshotToProfile(ctx, cur);
+      if (cur && cur !== target) _appauth.snapshotToProfile(ctx, cur, { preserve: true });
     } catch {
       /* preserving the outgoing login is best effort */
     }

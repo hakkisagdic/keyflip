@@ -256,7 +256,7 @@ const CATALOG = [
     group: 'accounts',
     safe: true,
     usage: 'keyflip state [--json]',
-    desc: 'The last login-health snapshot the refresh daemon wrote, with the open "needs you" notices.',
+    desc: 'What is going on now: active account per tool, runner jobs and critical sections, a pending switch and why it waits, the last 20 ledger events, and the login-health snapshot.',
   },
   {
     name: 'renew',
@@ -500,8 +500,16 @@ const CATALOG = [
     name: 'run',
     group: 'orchestration',
     safe: false,
-    usage: 'keyflip run <name> [-- args]',
-    desc: 'Parallel session: run Claude as that account in this terminal only.',
+    usage:
+      'keyflip run <name> [-- args]  ·  keyflip run --owner <tool>:<name> [--critical-lock P] [--critical] [--cwd D] [--log F] [--label L] -- <cmd...>  ·  keyflip run list|status|logs|wait|stop|critical|orphans-at-risk|install|service',
+    desc: 'Parallel session: run Claude as that account in this terminal only. With --owner: run a long job under the keyflip runner (launchd dev.keyflip.runner), outside every agent app, so it survives the app quitting for a switch — for any tool (claude, kiro, agy, qoder, cursor, codex, script…).',
+  },
+  {
+    name: 'ledger',
+    group: 'orchestration',
+    safe: true,
+    usage: 'keyflip ledger [query] [--since 2h] [--tool T] [--kind K] [--owner X] [--account A] [--json]',
+    desc: 'Query the append-only ledger of what keyflip did: jobs, switch steps, captures, renewals, autoswitch ticks.',
   },
 
   // ---- cost ----

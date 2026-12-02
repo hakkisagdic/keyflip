@@ -1,0 +1,18 @@
+{
+  "name": "keyflip",
+  "version": "1.7.3",
+  "description": "Operate keyflip from Claude Code: account status, quotas and consented switches, long jobs that live outside the app (keyflip run), the ledger of everything keyflip does, and one 'what is going on now' answer (keyflip state).",
+  "author": {
+    "name": "keyflip"
+  },
+  "license": "MIT",
+  "keywords": [
+    "claude",
+    "accounts",
+    "quota",
+    "switch",
+    "runner",
+    "ledger",
+    "mcp"
+  ]
+}

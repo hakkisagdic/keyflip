@@ -21,6 +21,7 @@ import { run } from './exec.js';
 import * as profiles from './profiles.js';
 import * as _win from './wincrypt.js';
 import * as _capturekeep from './capturekeep.js';
+import * as _ledger from './ledger.js';
 
 const KEYS = ['oauth:tokenCache', 'oauth:tokenCacheV2'];
 
@@ -552,6 +553,16 @@ function snapshotToProfile(ctx, name, opts) {
       dropFile(staged);
     }
   }
+  // Re-saving the outgoing login during a switch is not a capture (opts.preserve).
+  if (!opts.preserve)
+    _ledger.append(ctx, {
+      kind: 'account.capture',
+      tool: 'claude-desktop',
+      surface: 'desktop',
+      account: name,
+      result: 'ok',
+      reason: 'cookies ' + cookies,
+    });
   return { ok: true, cookies: cookies };
 }
 

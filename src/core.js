@@ -9,6 +9,7 @@ import * as _longtoken from './longtoken.js';
 import * as _identity from './identity.js';
 import * as _livesince from './livesince.js';
 import * as _capturekeep from './capturekeep.js';
+import * as _ledger from './ledger.js';
 
 /**
  * Get the email of the currently logged-in Claude account.
@@ -39,9 +40,10 @@ function keepCli(ctx, name, blob) {
  * Save the live (currently-logged-in) account into a named profile.
  * @param {import('./context.js').KeyflipContext} ctx - Application context.
  * @param {string} name - Profile name to save as.
+ * @param {string} [why] - 'preserve' when a switch re-saves the outgoing account (not a capture).
  * @returns {string} The profile name that was saved.
  */
-function saveAs(ctx, name) {
+function saveAs(ctx, name, why) {
   if (!profiles.isValidName(name)) {
     throw new Error("invalid profile name: '" + name + "' (allowed: A-Z a-z 0-9 . _ -)");
   }
@@ -65,6 +67,9 @@ function saveAs(ctx, name) {
   if (typeof prev.tier === 'string') nextMeta.tier = prev.tier;
   else if (tomb && typeof tomb.tier === 'string') nextMeta.tier = tomb.tier;
   profiles.write(ctx.configDir, nextMeta);
+  // A capture is one ledger event; re-saving the outgoing account's rotated token during a switch is not.
+  if (why !== 'preserve')
+    _ledger.append(ctx, { kind: 'account.capture', tool: 'claude', surface: 'cli', account: name, result: 'ok' });
   return name;
 }
 
@@ -280,7 +285,7 @@ function refreshCurrent(ctx, targetName) {
     try {
       if (id.mismatch)
         ctx.store.setProfile(id.name, ctx.store.getLive()); // credential only; the label is wrong
-      else saveAs(ctx, id.name);
+      else saveAs(ctx, id.name, 'preserve');
     } catch (e) {
       /* non-fatal */
     }
@@ -293,7 +298,7 @@ function refreshCurrent(ctx, targetName) {
     if (profiles.email(ctx.configDir, names[i]) === cur) {
       if (names[i] !== targetName) {
         try {
-          saveAs(ctx, names[i]);
+          saveAs(ctx, names[i], 'preserve');
         } catch (e) {
           /* non-fatal */
         }
@@ -369,6 +374,14 @@ function performSwitch(ctx, name, opts) {
   // reader that wants the full timeline (attrib.js) must not have to know all of them. Written
   // after the switch lands: a switch that threw never gets here. Name only — never a token.
   _log.log('active -> ' + name);
+  _ledger.append(ctx, {
+    kind: 'switch.swap',
+    tool: 'claude',
+    surface: 'cli',
+    account: name,
+    result: hasCli ? 'ok' : 'no-cli-login',
+    reason: (opts && /** @type {any} */ (opts).reason) || null,
+  });
   return { cli: hasCli };
 }
 

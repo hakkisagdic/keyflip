@@ -177,6 +177,8 @@ import * as _quotatable from './quotatable.js';
 import * as _commands from './commands.js';
 import * as _desktopsurface from './desktopsurface.js';
 import * as _exceptions from './exceptions.js';
+import * as _runnercli from './runnercli.js';
+import * as _kfstate from './kfstate.js';
 import * as _sessionedit from './sessionedit.js';
 import _child_process from 'child_process';
 import * as _migrations from './migrations.js';
@@ -454,7 +456,9 @@ function usage() {
   print('                                 surface back the way its own app does (token/cookie expiry, capture age)');
   print('  keyflip health [--json]       every login of every provider: kind, expiry, last renewal, renews');
   print('                                 without you or not, and the one next action (unknowns say why)');
-  print('  keyflip state [--json]        the last health snapshot + open "needs you" notices (the daemon writes it)');
+  print('  keyflip state [--json]        what is going on now: accounts per tool, runner jobs + critical sections,');
+  print('                                 a pending switch and why it waits, last 20 ledger events, health snapshot');
+  print('  keyflip ledger [--since 2h] [--tool T] [--kind K] [--owner X] [--account A]   query what keyflip did');
   print('  keyflip renew --long-lived <acct>      one click for a one-year CLI token (no more sign-ins)');
   print('  keyflip restore-capture <acct> --surface app|cli|browser [--from <date>] | --list');
   print('                                 put back a saved login from its dated backup (last 5 kept)');
@@ -576,6 +580,12 @@ function usage() {
   );
   print('  keyflip run <name> [-- args]  PARALLEL session: run Claude as that account in THIS');
   print('                                 terminal only (asks first; --no-share = bare profile)');
+  print(
+    '  keyflip run --owner <tool>:<name> [--critical-lock P] [--critical] [--cwd D] [--log F] [--label L] -- <cmd>',
+  );
+  print('                                 a long job under the keyflip runner, OUTSIDE every agent app (survives a');
+  print('                                 switch quitting the app); run list|status|logs|wait|stop|critical <id>,');
+  print('                                 run orphans-at-risk [--tool T], run install|service (launchd agent)');
   print('  keyflip add <name> --token <file|->   headless import of a raw credential (asks first;');
   print('                                 --force for scripts; NEVER pass the token as an argument)');
   print('  keyflip export [file|-]       back up saved accounts to a file (contains secrets!)');
@@ -14374,7 +14384,7 @@ function preserveOutgoingAppLogin(ctx) {
   if (!cur) return null; // never saved, or a different person's profile: nothing to update
   let r = null;
   try {
-    r = appauth.snapshotToProfile(ctx, cur);
+    r = appauth.snapshotToProfile(ctx, cur, { preserve: true });
   } catch (e) {
     return null;
   }
@@ -17435,14 +17445,70 @@ async function cmdHealth(ctx, rest) {
   } else print(style.ok('Nothing needs you in the next 72 h.'));
 }
 
+// The runner/ledger half of `keyflip state`, for people.
+function printNowState(now) {
+  const acc = now.accounts || {};
+  print(style.bold('Accounts'));
+  Object.keys(acc).forEach(function (tool) {
+    const a = acc[tool] || {};
+    const parts = Object.keys(a).map(function (surface) {
+      return surface + '=' + (a[surface] || '?');
+    });
+    print('  ' + tool + ': ' + parts.join('  '));
+  });
+  const r = now.runner || {};
+  print(style.bold('Runner') + ' ' + (r.alive ? 'serving (pid ' + r.pid + ')' : style.dim('not running')));
+  if (!now.jobs.length) print('  no running jobs');
+  now.jobs.forEach(function (j) {
+    print(
+      '  ' +
+        j.id +
+        '  ' +
+        j.owner +
+        (j.label ? ' [' + j.label + ']' : '') +
+        '  pid=' +
+        j.pid +
+        (j.inCritical ? '  ' + style.err('CRITICAL(' + j.criticalReasons.join(',') + ')') : ''),
+    );
+  });
+  const ps = now.pendingSwitch;
+  if (ps && ps.flow)
+    print(
+      style.bold('Pending switch') +
+        ' → ' +
+        (ps.flow.target || '?') +
+        ' at step ' +
+        ps.flow.step +
+        (ps.flow.stepStatus ? ' (' + ps.flow.stepStatus + ')' : '') +
+        (ps.flow.reason ? ' — ' + ps.flow.reason : ''),
+    );
+  else if (ps && ps.recorded)
+    print(
+      style.bold('Pending switch') +
+        ' (recorded) → ' +
+        ps.recorded.targets.join(', ') +
+        (ps.recorded.reason ? ' — ' + ps.recorded.reason : ''),
+    );
+  else print(style.bold('Pending switch') + ' none');
+  print(style.bold('Recent') + ' (last ' + now.recent.length + ' ledger events)');
+  now.recent.slice(-8).forEach(function (e) {
+    print('  ' + e.ts + '  ' + e.kind + '  ' + (e.owner || e.tool || '-') + (e.result ? '  ' + e.result : ''));
+  });
+  print('');
+}
+
 async function cmdState(ctx, rest) {
   if (rest.indexOf('--help') !== -1 || rest.indexOf('-h') !== -1) {
     print('usage: keyflip state [--json]');
-    print('  The login-health snapshot the refresh daemon writes every 15 minutes, with the open');
-    print('  "needs you" notices (one per login per day). Read-only; `keyflip health` computes it live.');
+    print('  "What is going on now", in one answer: the active account per tool and surface, the job');
+    print('  runner and its running jobs with their critical sections, any pending desktop switch with');
+    print('  its step and why it waits, the last 20 ledger events, and the login-health snapshot the');
+    print('  refresh daemon writes every 15 minutes with its open "needs you" notices. Read-only.');
     return;
   }
   const asJson = JSON_MODE || rest.indexOf('--json') !== -1;
+  const now = await _kfstate.state(ctx);
+  delete now.loginHealth;
   const st = _loginhealth.readState(ctx);
   const out = st
     ? {
@@ -17460,11 +17526,14 @@ async function cmdState(ctx, rest) {
         rows: [],
         note: 'no snapshot yet: the refresh daemon writes one every 15 minutes (keyflip refresh --daemon-start)',
       };
+  // The login-health fields stay at the top level where they always were; the runner/ledger view is added.
+  Object.assign(out, now);
   if (asJson) {
     if (JSON_MODE) jsonOut(out);
     else process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, out)) + '\n');
     return;
   }
+  printNowState(now);
   if (!st) {
     print(out.note);
     print('Live view: keyflip health');
@@ -19366,7 +19435,17 @@ async function dispatch(ctx, cmd, rest) {
       case 'launch-command':
         return cmdLaunchCmd(ctx, rest);
       case 'run':
+        // `run --owner <tool>:<name> -- cmd` and `run list|status|…` are the job runner; `run <account>`
+        // is still a parallel Claude session.
+        if (
+          _runnercli.isRunnerInvocation(rest, function (n) {
+            return profiles.exists(ctx.configDir, n);
+          })
+        )
+          return _runnercli.runCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
         return cmdRun(ctx, rest);
+      case 'ledger':
+        return _runnercli.ledgerCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
       case 'export':
         return cmdExport(ctx, rest);
       case 'import':

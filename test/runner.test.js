@@ -1,0 +1,567 @@
+// The keyflip runner: jobs live under the runner (not the caller), stop signals only the recorded
+// process group, critical sections are reported by `keyflip state`, a restarted runner re-adopts its
+// jobs, and the at-risk scan lists only descendants of an app's main process. Every process a test
+// starts is recorded by pid and stopped by that pid (or its recorded group) before the test ends.
+import { test } from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import { spawn, spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
+import { makeCtx } from './helpers.js';
+import * as runner from '../src/runner.js';
+import * as ledger from '../src/ledger.js';
+import * as kfstate from '../src/kfstate.js';
+import * as runnercli from '../src/runnercli.js';
+import * as mcp from '../src/mcp.js';
+
+const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
+const POSIX = process.platform !== 'win32';
+
+function sleep(ms) {
+  return new Promise(function (r) {
+    setTimeout(r, ms);
+  });
+}
+async function until(fn, ms, what) {
+  const end = Date.now() + (ms || 5000);
+  for (;;) {
+    const v = fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error('timed out waiting for ' + (what || 'condition'));
+    await sleep(50);
+  }
+}
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+function groupAlive(pgid) {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+function psOf(pid) {
+  const r = spawnSync('ps', ['-o', 'ppid=,pgid=', '-p', String(pid)], { encoding: 'utf8' });
+  const m = /(\d+)\s+(\d+)/.exec(r.stdout || '');
+  return m ? { ppid: parseInt(m[1], 10), pgid: parseInt(m[2], 10) } : null;
+}
+
+function envFor(ctx) {
+  return Object.assign({}, process.env, { HOME: ctx.home, KEYFLIP_CONFIG_DIR: ctx.configDir });
+}
+
+// A real `keyflip run serve` for this test's config dir. Returns the child; stopRunner ends it by pid.
+async function startRunner(t, ctx) {
+  const child = spawn(process.execPath, [BIN, 'run', 'serve'], { env: envFor(ctx), stdio: 'ignore' });
+  const exited = new Promise(function (r) {
+    child.once('exit', r);
+  });
+  child.exited = exited;
+  t.after(async function () {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGTERM');
+      await exited;
+    }
+  });
+  await until(
+    function () {
+      const s = runner.runnerState(ctx);
+      return s.alive && s.pid === child.pid;
+    },
+    8000,
+    'the runner to serve',
+  );
+  return child;
+}
+async function stopRunner(child) {
+  child.kill('SIGTERM');
+  await child.exited;
+}
+
+// Stop every job of this config dir that is still running, by its recorded group.
+function cleanupJobs(t, ctx) {
+  t.after(async function () {
+    // Only jobs a runner started in this test (fake records carry no runnerPid), and only while their
+    // own leader is still alive: never a group whose id might have been reused.
+    for (const j of runner.allJobs(ctx)) {
+      if (j.runnerPid && j.pgid > 1 && alive(j.pid) && groupAlive(j.pgid)) {
+        try {
+          process.kill(-j.pgid, 'SIGKILL');
+        } catch {
+          /* already gone */
+        }
+      }
+    }
+  });
+}
+
+// A detached `sleep` the test owns: its own group, killed by pid in t.after.
+function ownSleep(t, secs) {
+  const c = spawn('sleep', [String(secs || 30)], { detached: true, stdio: 'ignore' });
+  t.after(function () {
+    if (alive(c.pid)) process.kill(c.pid, 'SIGKILL');
+  });
+  return c;
+}
+
+let seq = 0;
+function fakeJob(ctx, fields) {
+  const id =
+    'j-20261201-120000-' +
+    String(100000 + seq++)
+      .slice(-6)
+      .replace(/\d/g, (d) => 'abcdef0123'[d]);
+  const rec = Object.assign(
+    {
+      version: 1,
+      id: id,
+      owner: 'script:fake',
+      tool: 'script',
+      ownerName: 'fake',
+      label: null,
+      cmd: ['sleep', '30'],
+      cwd: ctx.home,
+      log: null,
+      critical: false,
+      criticalLock: null,
+      criticalSelf: false,
+      state: 'running',
+      startedAt: new Date().toISOString(),
+      startedAtMs: Date.now(),
+      exitCode: null,
+      signal: null,
+    },
+    fields,
+  );
+  fs.mkdirSync(path.join(runner.runnerDir(ctx), 'jobs'), { recursive: true });
+  fs.writeFileSync(path.join(runner.runnerDir(ctx), 'jobs', id + '.json'), JSON.stringify(rec));
+  return rec;
+}
+
+function jobKinds(ctx, id) {
+  return ledger.query(ctx, { job: id }).map(function (e) {
+    return e.kind;
+  });
+}
+
+test(
+  'a job started from a short-lived parent keeps running after it exits, under the runner, in its own group',
+  { skip: !POSIX },
+  async function (t) {
+    const ctx = makeCtx();
+    cleanupJobs(t, ctx);
+    const rn = await startRunner(t, ctx);
+    // The caller: a throwaway shell running the CLI. spawnSync returns only after both have exited.
+    const r = spawnSync(
+      '/bin/sh',
+      ['-c', '"$0" "$1" run --owner kiro:test --label smoke --json -- sleep 30', process.execPath, BIN],
+      {
+        env: envFor(ctx),
+        encoding: 'utf8',
+      },
+    );
+    assert.strictEqual(r.status, 0, r.stderr);
+    const job = JSON.parse(r.stdout).job;
+    assert.strictEqual(job.state, 'running');
+    assert.strictEqual(job.owner, 'kiro:test');
+    assert.strictEqual(job.tool, 'kiro');
+    assert.ok(alive(job.pid), 'the job outlived its caller');
+    const ps = psOf(job.pid);
+    assert.strictEqual(ps.ppid, rn.pid, 'the job is a child of the runner, not of the caller');
+    assert.strictEqual(ps.pgid, job.pid, 'the job leads its own process group');
+    assert.notStrictEqual(ps.pgid, psOf(process.pid).pgid);
+    assert.strictEqual(job.pgid, job.pid);
+
+    const st = await kfstate.state(ctx, { accounts: () => ({}), pendingSwitch: () => null, loginHealth: () => null });
+    assert.deepStrictEqual(
+      st.jobs.map((j) => j.id),
+      [job.id],
+      'keyflip state shows the running job',
+    );
+    assert.strictEqual(st.runner.pid, rn.pid);
+
+    const s = await runner.stop(ctx, job.id, { graceMs: 3000 });
+    assert.strictEqual(s.stopped, true);
+    assert.ok(!groupAlive(job.pgid), 'the job group is gone');
+    const done = await until(
+      () => {
+        const j = runner.readJob(ctx, job.id);
+        return j.state === 'exited' && j;
+      },
+      5000,
+      'the runner to record the exit',
+    );
+    assert.strictEqual(done.signal, 'SIGTERM');
+    assert.deepStrictEqual(jobKinds(ctx, job.id), ['job.start', 'job.stop', 'job.exit'], 'one event per job step');
+    // `wait` on a job a signal ended is never a success: 128 + SIGTERM.
+    const w = spawnSync(process.execPath, [BIN, 'run', 'wait', job.id], { env: envFor(ctx), encoding: 'utf8' });
+    assert.strictEqual(w.status, 143, w.stdout + w.stderr);
+    await stopRunner(rn);
+    assert.strictEqual(runner.runnerState(ctx).alive, false);
+  },
+);
+
+test(
+  'a restarted runner re-adopts a live job and closes one that died meanwhile as lost',
+  { skip: !POSIX },
+  async function (t) {
+    const ctx = makeCtx();
+    cleanupJobs(t, ctx);
+    const a = await startRunner(t, ctx);
+    const job = await runner.submit(ctx, { owner: 'script:adopt', cmd: ['sleep', '30'], cwd: ctx.home });
+    assert.strictEqual(job.state, 'running');
+    await stopRunner(a);
+    assert.ok(alive(job.pid), 'the job survives the runner stopping');
+    // A record left "running" whose process is gone (it died while no runner was up).
+    const gone = spawnSync('true');
+    const dead = fakeJob(ctx, { pid: gone.pid, pgid: gone.pid });
+    // A request made while no runner served, 20 minutes ago: never started late.
+    const stale = fakeJob(ctx, {
+      state: 'queued',
+      pid: null,
+      pgid: null,
+      requestedAt: new Date(Date.now() - 20 * 60e3).toISOString(),
+    });
+    fs.mkdirSync(path.join(runner.runnerDir(ctx), 'queue'), { recursive: true });
+    fs.writeFileSync(
+      path.join(runner.runnerDir(ctx), 'queue', stale.id + '.json'),
+      JSON.stringify({ id: stale.id, env: {} }),
+    );
+
+    const b = await startRunner(t, ctx);
+    const st = await until(() => runner.readJob(ctx, stale.id).state === 'failed', 3000, 'the stale request');
+    assert.ok(st);
+    assert.match(runner.readJob(ctx, stale.id).error, /stale request/);
+    assert.ok(!jobKinds(ctx, stale.id).includes('job.start'), 'a stale request is never started');
+    assert.deepStrictEqual(
+      fs.readdirSync(path.join(runner.runnerDir(ctx), 'queue')),
+      [],
+      'its environment is off the disk',
+    );
+    assert.strictEqual(runner.readJob(ctx, job.id).state, 'running', 're-adopted');
+    const lost = await until(() => runner.readJob(ctx, dead.id).state === 'lost', 3000, 'lost');
+    assert.ok(lost);
+    assert.deepStrictEqual(jobKinds(ctx, dead.id), ['job.exit']);
+
+    await runner.stop(ctx, job.id, { graceMs: 3000 });
+    const ended = await until(
+      () => {
+        const j = runner.readJob(ctx, job.id);
+        return j.state === 'exited' && j;
+      },
+      5000,
+      'the adopted exit',
+    );
+    assert.strictEqual(ended.exitUnknown, true, 'an adopted job has no exit status to report');
+    assert.strictEqual(runnercli.exitCodeOf(ended), 1, 'so wait does not call it a success');
+    assert.deepStrictEqual(jobKinds(ctx, job.id), ['job.start', 'job.stop', 'job.exit']);
+    await stopRunner(b);
+  },
+);
+
+test('stop signals only the recorded process group, and refuses a reused pid', { skip: !POSIX }, async function (t) {
+  const ctx = makeCtx();
+  const mine = ownSleep(t);
+  const other = ownSleep(t);
+  await until(() => psOf(mine.pid) && psOf(other.pid), 3000, 'the sleeps');
+  const rec = fakeJob(ctx, { pid: mine.pid, pgid: mine.pid });
+  const calls = [];
+  const kill = function (pid, sig) {
+    calls.push([pid, sig]);
+    return process.kill(pid, sig);
+  };
+  const r = await runner.stop(ctx, rec.id, { graceMs: 3000 }, { kill: kill });
+  assert.strictEqual(r.stopped, true);
+  assert.ok(calls.length >= 1);
+  calls.forEach(function (c) {
+    assert.strictEqual(c[0], -mine.pid, 'only the recorded group is signalled');
+  });
+  await until(() => !alive(mine.pid), 3000, 'the job to end');
+  assert.ok(alive(other.pid), 'a process outside the group is untouched');
+  // No runner: stop closes the record itself, one job.stop and one job.exit.
+  assert.strictEqual(runner.readJob(ctx, rec.id).state, 'exited');
+  assert.deepStrictEqual(jobKinds(ctx, rec.id), ['job.stop', 'job.exit']);
+
+  // The recorded leader pid now belongs to a process started long after the job: nothing is sent.
+  const reused = fakeJob(ctx, { pid: other.pid, pgid: other.pid, startedAtMs: Date.now() - 3600e3 });
+  calls.length = 0;
+  const r2 = await runner.stop(ctx, reused.id, { graceMs: 0 }, { kill: kill });
+  assert.strictEqual(r2.stopped, false);
+  assert.match(r2.reason, /reused/);
+  assert.deepStrictEqual(calls, []);
+  assert.ok(alive(other.pid));
+});
+
+test(
+  'critical sections (flag, enter/leave, a lock made by the job tree) are reported by keyflip state',
+  { skip: !POSIX },
+  async function (t) {
+    const ctx = makeCtx();
+    const lockDir = path.join(ctx.home, 'locks');
+    fs.mkdirSync(lockDir);
+    const self = fakeJob(ctx, { pid: 1001, pgid: 1001, owner: 'codex:self', tool: 'codex' });
+    const flag = fakeJob(ctx, { pid: 1002, pgid: 1002, critical: true });
+    const own = fakeJob(ctx, { pid: 1003, pgid: 1003, criticalLock: path.join(lockDir, 'own.lock') });
+    const child = fakeJob(ctx, { pid: 1004, pgid: 1004, criticalLock: path.join(lockDir, 'child.lock') });
+    const foreign = fakeJob(ctx, { pid: 1005, pgid: 1005, criticalLock: path.join(lockDir, 'foreign.lock') });
+    const fresh = fakeJob(ctx, {
+      pid: 1006,
+      pgid: 1006,
+      criticalLock: path.join(lockDir, 'fresh.lock'),
+      startedAtMs: Date.now() - 1000,
+    });
+    const stale = fakeJob(ctx, {
+      pid: 1007,
+      pgid: 1007,
+      criticalLock: path.join(lockDir, 'stale.lock'),
+      startedAtMs: Date.now() + 60000,
+    });
+    const absent = fakeJob(ctx, { pid: 1008, pgid: 1008, criticalLock: path.join(lockDir, 'absent.lock') });
+    fs.writeFileSync(own.criticalLock, JSON.stringify({ pid: 1003 }));
+    fs.writeFileSync(child.criticalLock, '4242\n'); // a grandchild of job 1004 wrote it
+    fs.writeFileSync(foreign.criticalLock, '9999\n'); // some other process holds it
+    fs.writeFileSync(fresh.criticalLock, 'held\n'); // no pid: made after the job started
+    fs.writeFileSync(stale.criticalLock, 'held\n'); // no pid: older than the job
+    const ps = [
+      { pid: 1004, ppid: 1, pgid: 1004, etime: '01:00', ageSec: 60, command: 'make' },
+      { pid: 4241, ppid: 1004, pgid: 4241, etime: '00:30', ageSec: 30, command: 'sh' },
+      { pid: 4242, ppid: 4241, pgid: 4241, etime: '00:20', ageSec: 20, command: 'git push' },
+      { pid: 9999, ppid: 1, pgid: 9999, etime: '00:10', ageSec: 10, command: 'other' },
+    ];
+    const deps = {
+      accounts: () => ({ claude: { cli: 'work', desktop: null } }),
+      pendingSwitch: () => null,
+      loginHealth: () => null,
+      proc: { ps: ps, alive: () => true },
+    };
+
+    runner.critical(ctx, self.id, true);
+    let st = await kfstate.state(ctx, deps);
+    const crit = function (s) {
+      return s.critical
+        .map(function (c) {
+          return c.id + ':' + c.reasons.join(',');
+        })
+        .sort();
+    };
+    assert.deepStrictEqual(
+      crit(st),
+      [self.id + ':self', flag.id + ':flag', own.id + ':lock', child.id + ':lock', fresh.id + ':lock'].sort(),
+    );
+    assert.deepStrictEqual(st.accounts, { claude: { cli: 'work', desktop: null } });
+    [foreign, stale, absent].forEach(function (j) {
+      assert.ok(!st.critical.some((c) => c.id === j.id), j.id + ' is not critical');
+    });
+
+    runner.critical(ctx, self.id, false);
+    st = await kfstate.state(ctx, deps);
+    assert.ok(!st.critical.some((c) => c.id === self.id), 'leave ends it');
+    assert.deepStrictEqual(jobKinds(ctx, self.id), ['job.critical.enter', 'job.critical.leave']);
+    assert.deepStrictEqual(
+      st.recent.map((e) => e.kind),
+      ['job.critical.enter', 'job.critical.leave'],
+      'state carries the recent ledger events',
+    );
+  },
+);
+
+test('orphans-at-risk lists only descendants of the app main process, not its helpers or anything else', function () {
+  const ctx = makeCtx();
+  const ps = [
+    '    1     0     1 10-00:00:00 /sbin/launchd',
+    '  100     1   100    02:00:00 /Applications/Claude.app/Contents/MacOS/Claude',
+    '  101   100   100    02:00:00 /Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer) --type=renderer',
+    '  200   100   200    01:00:00 /Users/someone/Library/Application Support/Claude/claude-code/2.1.0/claude --output-format stream-json',
+    '  201   200   201       30:00 /bin/zsh -c make bt-heavy',
+    '  202   201   201       29:59 make bt-heavy',
+    '  300     1   300    05:00:00 /usr/bin/some-daemon',
+    '  301   300   300    05:00:00 sleep 999',
+    '  400     1   400    03:00:00 /Applications/Kiro.app/Contents/MacOS/Electron',
+    '  401   400   401       10:00 node build.js',
+  ].join('\n');
+  const deps = {
+    ps: () => ps,
+    cwdOf: function (pid) {
+      return '/work/' + pid;
+    },
+  };
+  const claude = runner.orphansAtRisk(ctx, { tool: 'claude-desktop' }, deps);
+  assert.strictEqual(claude.length, 1);
+  assert.deepStrictEqual(claude[0].app, { pid: 100, bundle: 'Claude.app' });
+  assert.deepStrictEqual(
+    claude[0].processes.map((p) => p.pid),
+    [200, 201, 202],
+  );
+  assert.strictEqual(claude[0].processes[2].cwd, '/work/202');
+  assert.strictEqual(claude[0].processes[1].age, '30:00');
+  assert.strictEqual(claude[0].processes[1].ageSec, 1800);
+  const kiro = runner.orphansAtRisk(ctx, { tool: 'kiro' }, deps);
+  assert.deepStrictEqual(
+    kiro[0].processes.map((p) => p.pid),
+    [401],
+  );
+  const all = runner.orphansAtRisk(ctx, {}, deps);
+  assert.deepStrictEqual(all.map((a) => a.tool).sort(), ['claude-desktop', 'kiro']);
+  all.forEach(function (a) {
+    a.processes.forEach(function (p) {
+      assert.ok([300, 301, 101].indexOf(p.pid) === -1, 'never an unrelated process or the app itself');
+    });
+  });
+  assert.throws(() => runner.orphansAtRisk(ctx, { tool: 'script' }, deps), /no app to scan/);
+});
+
+test('owner, routing and a runner that is not serving', async function () {
+  assert.deepStrictEqual(runner.parseOwner('codex:nightly'), {
+    owner: 'codex:nightly',
+    tool: 'codex',
+    name: 'nightly',
+  });
+  assert.throws(() => runner.parseOwner('vim:x'), /tool one of/);
+  assert.throws(() => runner.parseOwner('kiro'), /needs a session or name/);
+  assert.strictEqual(runnercli.isRunnerInvocation(['work']), false, 'run <account> stays a parallel session');
+  assert.strictEqual(runnercli.isRunnerInvocation(['work', '--', 'list']), false);
+  assert.strictEqual(runnercli.isRunnerInvocation(['--owner', 'kiro:x', '--', 'ls']), true);
+  assert.strictEqual(runnercli.isRunnerInvocation(['--owner=kiro:x', '--', 'ls']), true);
+  assert.strictEqual(runnercli.isRunnerInvocation(['list', '--running']), true);
+  assert.strictEqual(runnercli.isRunnerInvocation(['orphans-at-risk']), true);
+  const ctx = makeCtx();
+  await assert.rejects(runner.submit(ctx, { owner: 'script:x', cmd: ['true'] }), (e) => e.code === 'RUNNER_DOWN');
+  assert.throws(() => runner.status(ctx, '../../etc/passwd'), /not a job id/);
+});
+
+test('MCP: the runner, ledger and state tools are listed; start and stop need confirm=true', async function () {
+  const ctx = makeCtx();
+  const list = await mcp.handle(ctx, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const names = list.result.tools.map((t) => t.name);
+  [
+    'keyflip_run_list',
+    'keyflip_run_status',
+    'keyflip_ledger_query',
+    'keyflip_state',
+    'keyflip_run_start',
+    'keyflip_run_stop',
+  ].forEach(function (n) {
+    assert.ok(names.indexOf(n) !== -1, n + ' is listed');
+  });
+  const byName = (n) => list.result.tools.find((t) => t.name === n);
+  ['keyflip_run_list', 'keyflip_run_status', 'keyflip_ledger_query', 'keyflip_state'].forEach(function (n) {
+    assert.strictEqual(byName(n).annotations.readOnlyHint, true, n + ' is read-only');
+  });
+  for (const n of ['keyflip_run_start', 'keyflip_run_stop']) {
+    assert.strictEqual(byName(n).annotations.readOnlyHint, false);
+    const r = await mcp.handle(ctx, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: n,
+        arguments:
+          n === 'keyflip_run_start' ? { owner: 'agy:x', command: ['true'] } : { id: 'j-20261201-120000-abcdef' },
+      },
+    });
+    assert.strictEqual(r.result.isError, true);
+    assert.match(r.result.content[0].text, /confirm=true/);
+  }
+  ledger.append(ctx, { kind: 'autoswitch.tick', tool: 'claude', result: 'below' });
+  const q = await mcp.handle(ctx, {
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'keyflip_ledger_query', arguments: { kind: 'autoswitch' } },
+  });
+  assert.strictEqual(q.result.structuredContent.events.length, 1);
+});
+
+test(
+  'a stale runner.json (crashed runner, pid reused) does not count as a serving runner',
+  { skip: !POSIX },
+  async function (t) {
+    const ctx = makeCtx();
+    const other = ownSleep(t);
+    fs.mkdirSync(runner.runnerDir(ctx), { recursive: true });
+    fs.writeFileSync(
+      path.join(runner.runnerDir(ctx), 'runner.json'),
+      JSON.stringify({ pid: other.pid, startedAtMs: Date.now() }),
+    );
+    assert.strictEqual(runner.runnerState(ctx).alive, false, 'a live pid that is not `run serve`');
+    const rec = { pid: other.pid, startedAtMs: Date.now() };
+    assert.strictEqual(
+      runner.isRunnerProcess(rec, { procInfo: () => ({ ageSec: 0, command: 'node keyflip.js run serve' }) }),
+      true,
+    );
+    assert.strictEqual(
+      runner.isRunnerProcess(rec, { procInfo: () => ({ ageSec: 3600, command: 'node keyflip.js run serve' }) }),
+      false,
+      'a runner started long before the recorded time is another one',
+    );
+    await assert.rejects(runner.submit(ctx, { owner: 'script:x', cmd: ['true'] }), (e) => e.code === 'RUNNER_DOWN');
+  },
+);
+
+test('a request the runner does not pick up is withdrawn: the queue file (and its environment) leaves the disk', async function () {
+  const ctx = makeCtx();
+  await assert.rejects(
+    runner.submit(
+      ctx,
+      { owner: 'script:x', cmd: ['true'], cwd: ctx.home, env: { SECRET_ENV: 'x' } },
+      { assumeRunner: 99999, waitMs: 200 },
+    ),
+    /did not pick the job up/,
+  );
+  assert.deepStrictEqual(fs.readdirSync(path.join(runner.runnerDir(ctx), 'queue')), []);
+  const j = runner.allJobs(ctx)[0];
+  assert.strictEqual(j.state, 'failed');
+});
+
+test(
+  'stop refuses a group whose leader has exited unless forced, then signals only that group',
+  { skip: !POSIX },
+  async function (t) {
+    const ctx = makeCtx();
+    // A leader that leaves a member behind in its own group, then exits.
+    const sh = spawn('/bin/sh', ['-c', 'sleep 30 & exit 0'], { detached: true, stdio: 'ignore' });
+    const pgid = sh.pid;
+    t.after(function () {
+      if (groupAlive(pgid)) process.kill(-pgid, 'SIGKILL');
+    });
+    await new Promise((r) => sh.once('exit', r));
+    assert.ok(groupAlive(pgid), 'the member is still running');
+    const rec = fakeJob(ctx, { pid: pgid, pgid: pgid });
+    const r = await runner.stop(ctx, rec.id, { graceMs: 2000 });
+    assert.strictEqual(r.stopped, false);
+    assert.match(r.reason, /--force/);
+    assert.ok(groupAlive(pgid));
+    const r2 = await runner.stop(ctx, rec.id, { graceMs: 2000, forceGroup: true });
+    assert.strictEqual(r2.stopped, true);
+    assert.ok(!groupAlive(pgid));
+  },
+);
+
+test('wait exit codes, a dead job is never critical, and an account named like a subcommand keeps its meaning', function () {
+  assert.strictEqual(runnercli.exitCodeOf({ exitCode: 3 }), 3);
+  assert.strictEqual(runnercli.exitCodeOf({ exitCode: null, signal: 'SIGKILL' }), 137);
+  assert.strictEqual(runnercli.exitCodeOf({ exitCode: null, signal: null, state: 'lost' }), 1);
+  const gone = spawnSync('true');
+  const c = runner.criticalOf({ state: 'running', pid: gone.pid, pgid: gone.pid, critical: true });
+  assert.strictEqual(c.critical, false, 'a stale running record does not hold a switch back');
+  assert.strictEqual(
+    runnercli.isRunnerInvocation(['list'], (n) => n === 'list'),
+    false,
+  );
+  assert.strictEqual(
+    runnercli.isRunnerInvocation(['list'], () => false),
+    true,
+  );
+  assert.strictEqual(
+    runnercli.isRunnerInvocation(['--owner', 'kiro:x', '--', 'ls'], () => true),
+    true,
+  );
+});
