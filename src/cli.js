@@ -174,6 +174,7 @@ import * as _fsutil from './fsutil.js';
 import _readline from 'readline';
 import * as _provusage from './provusage.js';
 import * as _quotatable from './quotatable.js';
+import * as _pools from './pools.js';
 import * as _commands from './commands.js';
 import * as _desktopsurface from './desktopsurface.js';
 import * as _exceptions from './exceptions.js';
@@ -19106,6 +19107,7 @@ async function main(argv, injectedCtx) {
     'hook',
     'agent',
     'quota',
+    'pools',
     'pace',
     'exceptions',
   ];
@@ -19254,6 +19256,16 @@ async function dispatch(ctx, cmd, rest) {
         return cmdTest(ctx, rest);
       case 'usage':
         return cmdUsage(ctx, rest);
+      case 'pools':
+        return rest[0] === 'record'
+          ? withLock(
+              ctx,
+              function () {
+                return _pools.runCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
+              },
+              'pool-records',
+            )
+          : _pools.runCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
       case 'quota':
         return rest[0] === 'record'
           ? withLock(
@@ -19441,7 +19453,22 @@ async function dispatch(ctx, cmd, rest) {
       case 'consolidate':
         return cmdConsolidate(ctx, rest);
       case 'refresh':
-        return cmdRefresh(ctx, rest);
+        return cmdRefresh(ctx, rest).then(async function (rc) {
+          // The scheduled pass (--all --due, every 15 min) also runs keyflip's quota agent once an hour:
+          // read every pool, keep the history line, raise or close the pool exceptions. Measures only.
+          if (
+            rest.indexOf('--all') !== -1 &&
+            rest.indexOf('--due') !== -1 &&
+            process.env.KEYFLIP_POOLS_WATCH !== 'off'
+          ) {
+            try {
+              await _pools.watchIfDue(ctx);
+            } catch (e) {
+              /* the quota agent must never fail the token refresh */
+            }
+          }
+          return rc;
+        });
       case 'verify':
         return cmdVerify(ctx, rest);
       case 'health':

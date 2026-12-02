@@ -120,6 +120,7 @@ import * as _convexport from './convexport.js';
 import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnermcp from './runnermcp.js';
+import * as _pools from './pools.js';
 import * as _switchgate from './switchgate.js';
 
 // Mutating tools all gate on confirm:true — the agent must ask the user first.
@@ -7111,6 +7112,7 @@ const TOOLS = [
   _license.mcpTools,
   _surface.mcpTools,
   _chains.mcpTools, // #39: keyflip_chains (RO map) + keyflip_chains_tighten (confirm-gated chmod)
+  _pools.mcpTools, // keyflip_pools: every quota pool in one reading
   _handoff.mcpTools, // Wave 4: keyflip_handoff (RO continue-prompt)
   _runnermcp.mcpTools, // keyflip_state, keyflip_run_* and keyflip_ledger_query (any tool's agents)
 ].forEach(function (arr) {

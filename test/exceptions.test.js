@@ -115,6 +115,9 @@ test('type validation accepts all 6 types and rejects unknown types without writ
     'all-exhausted',
     'lane-move',
     'cli-writeback',
+    'reader-auth-error',
+    'pool-expiring-unused',
+    'pool-burning-fast',
   ];
   assert.deepStrictEqual(exceptions.EXCEPTION_TYPES, types);
 
