@@ -77,6 +77,18 @@ Always run `keyflip <name> --dry-run` (MCP: `keyflip_switch_plan`) before asking
 4. Long unattended runs: suggest `keyflip autoswitch --threshold 90 -y`
    (auto-rotates the CLI credential at the threshold; never touches the app).
 
+## Long jobs, the ledger and `keyflip state`
+
+A switch quits the desktop apps, and a job started from an app's session dies
+with it. From any tool, start a background job over 5 minutes, or a push or
+merge under a lock, with `keyflip run --owner <tool>:<name> -- <cmd>`: the
+keyflip runner (launchd `dev.keyflip.runner`) owns it, in its own process group.
+Before proposing a switch, read `keyflip state --json` (MCP: `keyflip_state`):
+running jobs, critical sections, a pending switch and why it waits, and the
+last ledger events; `keyflip ledger query --since 2h` shows what keyflip did.
+If `critical` is not empty, name the job and wait or ask. Details:
+[references/runner-ledger.md](references/runner-ledger.md).
+
 ## Reference guide
 
 Read only the reference file that matches the user's request:
@@ -98,4 +110,5 @@ Read only the reference file that matches the user's request:
 | Portable `.keyflip/` project context, unified `rules`, `checkpoint`, `handoff` | [references/context-layer.md](references/context-layer.md) |
 | Install cross-agent skills (`skill`, `install-skill`) and failover `proxy` / `proxy-routes.json` / `cooldown` | [references/skills-and-proxy.md](references/skills-and-proxy.md) |
 | Run a second account in parallel in one terminal (`run`, `link`) | [references/parallel-accounts.md](references/parallel-accounts.md) |
+| Long jobs outside the app (`run --owner`, `run list/stop/critical`, `orphans-at-risk`), `ledger`, `state` | [references/runner-ledger.md](references/runner-ledger.md) |
 | Troubleshoot expired tokens, missing captures, folder rebind, `reset` / `uninstall` | [references/troubleshooting.md](references/troubleshooting.md) |

@@ -47,6 +47,15 @@ function readLines(filePath) {
   return fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
 }
 
+// References written after the split (new features): they have no pre-split counterpart, so the
+// parity checks (K2) skip them; links, size and install coverage (K3, K5) still apply.
+const POST_SPLIT_REFS = new Set(['runner-ledger.md']);
+function listSplitRefFiles() {
+  return listRefFiles().filter(function (f) {
+    return !POST_SPLIT_REFS.has(path.basename(f));
+  });
+}
+
 function listRefFiles() {
   if (!fs.existsSync(REFS_DIR)) return [];
   return fs
@@ -154,7 +163,7 @@ test('K1: SKILL.md is at most 200 lines and 8,192 bytes', function () {
 });
 
 test('K2a: fenced code block lines match pre-split fixture as a multiset (prints diff on mismatch)', function () {
-  const refFiles = listRefFiles();
+  const refFiles = listSplitRefFiles();
   assert.ok(refFiles.length > 0, 'expected reference files under skills/keyflip/references/');
 
   const oldCounts = countLines(parseFileSections(FIXTURE_PATH).codeLines);
@@ -186,7 +195,7 @@ test('K2a: fenced code block lines match pre-split fixture as a multiset (prints
 });
 
 test('K2b: every pre-split non-blank prose line is preserved (allowing listed cross-ref rewrites and body/ToC additions)', function () {
-  const refFiles = listRefFiles();
+  const refFiles = listSplitRefFiles();
   assert.ok(refFiles.length > 0, 'expected reference files under skills/keyflip/references/');
 
   const oldProse = parseFileSections(FIXTURE_PATH).proseLines.map(function (x) {
