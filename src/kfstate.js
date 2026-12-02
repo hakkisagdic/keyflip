@@ -6,6 +6,7 @@
 //   pendingSwitch  a desktop switch that is recorded or in flight: its step, and why it is waiting
 //   recent         the last 20 ledger events
 //   loginHealth    the refresh daemon's last login-health snapshot (null when none)
+//   agent          keyflip's own agent: its last tick, the pace, the next account, the desktop advice
 // Every part is read independently and a part that cannot be read is null: a broken reader never hides
 // the rest of the answer.
 import * as runner from './runner.js';
@@ -16,6 +17,7 @@ import * as _desktoprestart from './desktoprestart.js';
 import * as _journal from './kfagent/journal.js';
 import * as _surface from './surface.js';
 import * as _loginhealth from './loginhealth.js';
+import * as _supervisor from './kfsupervisor.js';
 
 function safe(fn) {
   try {
@@ -115,6 +117,24 @@ async function state(ctx, deps) {
     pendingSwitch: pendingSwitch(ctx, deps),
     recent: safe(() => ledger.query(ctx, { limit: 20 })) || [],
     loginHealth: loginHealth(ctx, deps),
+    agent: agent(ctx, deps),
+  };
+}
+
+// keyflip's own agent: its last tick (steps, pace, the next account, the desktop advice). null when it
+// has not run yet.
+function agent(ctx, deps) {
+  if (deps && typeof deps.agent === 'function') return deps.agent(ctx);
+  const st = safe(() => _supervisor.readState(ctx));
+  if (!st) return null;
+  return {
+    at: st.at || null,
+    steps: st.steps || {},
+    pace: st.pace || [],
+    next: st.next || null,
+    desktop: st.desktop || null,
+    limits: st.limits || [],
+    advice: st.advice || null,
   };
 }
 
@@ -132,4 +152,4 @@ function loginHealth(ctx, deps) {
   };
 }
 
-export { state, accounts, pendingSwitch, loginHealth };
+export { state, accounts, pendingSwitch, loginHealth, agent };

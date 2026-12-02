@@ -457,3 +457,45 @@ test('plugin hook: stop-failure records the 429 against the session account; ses
   assert.match(out.hookSpecificOutput.additionalContext, /account high — rest/);
   assert.match(out.hookSpecificOutput.additionalContext, /low/);
 });
+
+test('MCP: keyflip_pace is listed and read-only; keyflip_run_start takes an account and still needs confirm', async function () {
+  const mcp = await import('../src/mcp.js');
+  const ctx = seed([]);
+  const list = await mcp.handle(ctx, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const tool = list.result.tools.find((t) => t.name === 'keyflip_pace');
+  assert.ok(tool, 'keyflip_pace is listed');
+  assert.strictEqual(tool.annotations.readOnlyHint, true);
+  const start = list.result.tools.find((t) => t.name === 'keyflip_run_start');
+  assert.ok(start.inputSchema.properties.account);
+  const r = await mcp.handle(ctx, {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'keyflip_run_start', arguments: { account: 'auto', command: ['claude', '-p', 'x'] } },
+  });
+  assert.strictEqual(r.result.isError, true);
+  assert.match(r.result.content[0].text, /confirm=true/);
+});
+
+test('keyflip state carries the agent last tick', async function () {
+  const kfstate = await import('../src/kfstate.js');
+  const ctx = seed(['low', 'high', 'dark']);
+  await sup.tick(ctx, {
+    nowMs: NOW,
+    health: async () => ({ rows: [] }),
+    renew: async () => ({ renewals: [] }),
+    syncDirs: () => [],
+    jobs: async () => [],
+    pace: async (c) => pace.pace(c, acceptanceDeps()),
+    useModel: false,
+  });
+  const st = await kfstate.state(ctx, {
+    accounts: () => ({}),
+    pendingSwitch: () => null,
+    loginHealth: () => null,
+    proc: { table: [] },
+  });
+  assert.ok(st.agent);
+  assert.strictEqual(st.agent.next.account, 'low');
+  assert.ok(st.agent.pace.some((r) => r.account === 'high' && r.recommendation === 'rest'));
+});

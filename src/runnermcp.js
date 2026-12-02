@@ -3,6 +3,7 @@
 import * as runner from './runner.js';
 import * as ledger from './ledger.js';
 import * as kfstate from './kfstate.js';
+import * as pace from './pace.js';
 
 const RO = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const MUT = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
@@ -22,6 +23,25 @@ const mcpTools = [
     annotations: RO,
     run: async function (ctx) {
       return kfstate.state(ctx);
+    },
+  },
+  {
+    name: 'keyflip_pace',
+    title: 'Pace the Claude accounts',
+    description:
+      'The pacing model: per saved Claude account the weekly % used and left, hours to reset, burn per hour (from the usage history; null when unknown, never guessed), the safe rate per hour, and the recommendation (take more, normal, slow down, rest, unknown). Also which account takes the next `keyflip run --account auto` job and where the desktop app should be (a recommendation only). Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cached: { type: 'boolean', description: 'Use only the cached readings (no network).' },
+        model: { type: 'string', description: 'Also hold the model pool (weekly:<model>) against the stop.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      args = args || {};
+      return pace.pace(ctx, { cached: args.cached === true, model: args.model });
     },
   },
   {
@@ -117,15 +137,41 @@ const mcpTools = [
           type: 'string',
           description: 'A lock file: while it exists and was made by this job, the job is in a critical section.',
         },
+        account: {
+          type: 'string',
+          description:
+            'Run a headless Claude Code job on this saved account ("auto": the pacing model picks), in that account\'s own config directory; nothing is switched. owner may then be omitted.',
+        },
+        model: { type: 'string', description: 'With account: also hold that model pool against the stop.' },
         confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
       },
-      required: ['owner', 'command', 'confirm'],
+      required: ['command', 'confirm'],
       additionalProperties: false,
     },
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
       if (!args.cwd) throw new Error('cwd is required from an MCP call (the server runs in its own directory)');
+      if (args.account) {
+        const runnercli = await import('./runnercli.js');
+        const r = await runnercli.startOnAccount(
+          ctx,
+          {
+            account: String(args.account),
+            owner: args.owner,
+            cwd: args.cwd,
+            label: args.label,
+            log: args.log,
+            critical: args.critical === true,
+            'critical-lock': args.criticalLock,
+            model: args.model,
+          },
+          (args.command || []).map(String),
+          {},
+        );
+        return { job: r.job, account: r.account, reason: r.reason };
+      }
+      if (!args.owner) throw new Error('owner is required (or give account)');
       const rec = await runner.submit(ctx, {
         owner: args.owner,
         cmd: args.command,
