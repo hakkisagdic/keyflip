@@ -65,8 +65,20 @@ function recordUsage(ctx, account, info) {
     sevenDay: u && u.sevenDay ? u.sevenDay.pct : null,
   });
 }
+// One line per scheduled pool reading (keyflip pools watch): every pool with its used/left figures.
+function recordPools(ctx, snap) {
+  append(path.join(ctx.configDir, 'pools-history.jsonl'), {
+    at: snap.readAt,
+    pools: (snap.pools || []).map(function (p) {
+      return { s: p.source, a: p.account, p: p.pool, u: p.used, l: p.left, t: p.total, unit: p.unit, state: p.state, end: p.endsAt };
+    }),
+  });
+}
+function readPoolsHistory(ctx, limit) {
+  return read(path.join(ctx.configDir, 'pools-history.jsonl'), limit);
+}
 function readUsage(ctx, limit) {
   return read(usageFile(ctx), limit);
 }
 
-export { recordEvent, readEvents, recordUsage, readUsage, eventsFile, usageFile };
+export { recordPools, readPoolsHistory, recordEvent, readEvents, recordUsage, readUsage, eventsFile, usageFile };

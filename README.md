@@ -172,6 +172,9 @@ keyflip usage --history       # per-account usage trend + failover events
 keyflip usage --providers     # usage/limits across OTHER AI tools on this machine (Codex/Gemini/Cursor/Copilot/OpenRouter + Claude, and EVREN and other OpenAI-compatible sources from the x-ratelimit-* headers keysmith records) — the CodexBar-style monitor
 keyflip quota [--json]        # unified quota table across Claude, Antigravity pools, API credits (whole numbers), and local providers (used shown first)
 keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   # record a UI or manual quota reading
+keyflip pools [--json]        # EVERY quota pool in one reading (Claude 5h/weekly/Fable, agy, Kiro, Codex, keysmith caps, Qoder, API credits): used first, then left, expiry, "will expire unused"
+keyflip pools record --source api --account A --pool P --unit usd --left 68.24 --expires ISO | --no-expiry   # a hand-read figure (exact cents)
+keyflip pools watch           # one agent pass: read all, keep history, raise/close the pool exceptions (the refresh daemon runs it hourly)
 keyflip exceptions [--open] [--json]   # exception log for agents (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
 keyflip agent [status|rehearse|abort|ab]   # inspect/rehearse/abort the journaled Desktop agent switch flow and run shadow decision A/B replay
 keyflip handover <acct> [--close-old]   # open a SECOND Claude window on that account (open -n clone) without closing the first (macOS); see docs/DESKTOP-SWITCH.md
@@ -1730,6 +1733,23 @@ spend money. A browser reading that meets a sign-in page, a CAPTCHA or an OAuth 
 and writes a "needs human" notice (`keyflip daemon notices`). `keyflip daemon ui` prints the read-only
 page on `http://127.0.0.1:47821` (data: `GET /api/state`: quota, pace, notices). Why keyflip's own
 loop and not an outside harness: [docs/agent-harness.md](docs/agent-harness.md).
+
+### Quota of record: every pool, one tool (`keyflip pools`, MCP `keyflip_pools`)
+
+Agents ask keyflip for quota, not the admin: MCP tool **`keyflip_pools`** (or `keyflip pools --json`) returns
+every pool in one reading: the saved Claude accounts (5h, weekly, Fable), the Antigravity (agy) groups and
+credits, Kiro credits, Codex, the keysmith gateway spend caps (Console API keys, the failover key, TokenRouter,
+DeepSeek, Kilo), Qoder credits and the API credits somebody read by hand (`keyflip pools record`, exact cents
+and an expiry date). Every row shows **used first, then what is left**; credits show their exact number and
+expiry; Qoder shows no expiry. Pools that end within 7 days with more than 30 % unused are listed under
+`willExpireUnused`, soonest first. It only measures: nothing is stopped, throttled or switched.
+
+keyflip's own agent runs the pass: the refresh daemon (`com.keyflip.refresh`, every 15 minutes) calls the pool
+watch at most once an hour, appends a line to `pools-history.jsonl` and raises (or closes) three exceptions in
+`keyflip exceptions` and in the notify channel: `pool-expiring-unused` (ends within 48 h with more than 30 %
+unused), `pool-burning-fast` (a weekly pool above 80 % used before 60 % of its week has passed) and
+`reader-auth-error` (a reader cannot sign in). `KEYFLIP_POOLS_WATCH=off` stops the hourly pass.
+Qoder is read by `scripts/readers/qoder_usage.py` (drives the interactive qodercli, sends no prompt).
 
 ### Every provider in one panel (`keyflip quota --all`)
 
