@@ -915,6 +915,147 @@ async function watchIfDue(ctx, deps) {
   return watch(ctx, deps);
 }
 
+// ---------------------------------------------------------------------------------------------------- burned unused
+// What each Claude account's WEEKLY window left on the table when it reset: the share still unused at the last reading
+// before the reset (owner, 2 Dec 2026: "otherwise every account burns its last ~10 %"). Measured only.
+//
+// samples: [{ at, account, used }] (usage-history.jsonl and the claude weekly rows of pools-history.jsonl).
+// resets: { account: ISO of any known weekly reset } (the reset reader's cache, a reading's resetsAt). With a known
+// reset the week boundaries are that time plus or minus whole weeks; without one a reset is seen as a fall of the used
+// share by at least DROP_PCT points between two readings. A week with no reading in its last 7 days is not reported.
+const DROP_PCT = 15;
+function burnedUnused(samples, resets, opts) {
+  opts = opts || {};
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  resets = resets || {};
+  const by = {};
+  (samples || []).forEach(function (x) {
+    const ms = Date.parse(x && x.at);
+    if (!x || !x.account || typeof x.used !== 'number' || !Number.isFinite(ms) || ms > nowMs) return;
+    (by[x.account] = by[x.account] || []).push({ ms: ms, used: x.used });
+  });
+  const out = [];
+  Object.keys(by)
+    .sort()
+    .forEach(function (account) {
+      const xs = by[account].sort((a, b) => a.ms - b.ms);
+      const known = Date.parse(resets[account] || '');
+      const ends = [];
+      if (Number.isFinite(known)) {
+        // every boundary between the first reading and now
+        let b = known - Math.ceil((known - xs[0].ms) / WEEK_MS) * WEEK_MS;
+        if (b <= xs[0].ms) b += WEEK_MS;
+        for (; b <= nowMs; b += WEEK_MS) ends.push({ ms: b, how: 'reset time' });
+      } else {
+        for (let i = 1; i < xs.length; i++)
+          if (xs[i].used + DROP_PCT <= xs[i - 1].used) ends.push({ ms: xs[i].ms, how: 'fall in use', prev: i - 1 });
+      }
+      ends.forEach(function (e) {
+        let last = null;
+        if (e.prev !== undefined) last = xs[e.prev];
+        else
+          for (let i = xs.length - 1; i >= 0; i--)
+            if (xs[i].ms < e.ms) {
+              last = xs[i];
+              break;
+            }
+        if (!last || e.ms - last.ms > WEEK_MS) return;
+        out.push({
+          account: account,
+          resetAt: new Date(e.ms).toISOString(),
+          resetFrom: e.how,
+          used: round2(last.used),
+          unused: round2(Math.max(0, 100 - last.used)),
+          lastReadAt: new Date(last.ms).toISOString(),
+          lastReadHoursBefore: round2((e.ms - last.ms) / HOUR_MS),
+        });
+      });
+    });
+  out.sort((a, b) => Date.parse(a.resetAt) - Date.parse(b.resetAt) || (a.account < b.account ? -1 : 1));
+  if (typeof opts.weeks === 'number' && opts.weeks > 0) {
+    const since = nowMs - opts.weeks * WEEK_MS;
+    return out.filter((r) => Date.parse(r.resetAt) >= since);
+  }
+  return out;
+}
+
+// The samples and known resets on this machine: usage-history.jsonl, the claude weekly rows of pools-history.jsonl,
+// the reset reader's cache and the resets seen in pools-history. Only saved accounts (deps.accounts) are kept.
+async function burnedInputs(ctx, deps) {
+  deps = deps || {};
+  let accounts = deps.accounts;
+  if (!accounts) {
+    try {
+      accounts = (await import('./profiles.js')).list(ctx.configDir);
+    } catch {
+      accounts = null;
+    }
+  }
+  const keep = (a) => !accounts || accounts.indexOf(a) !== -1;
+  const samples = [];
+  const resets = {};
+  (deps.usage || _history.readUsage(ctx)).forEach(function (u) {
+    if (u && keep(u.account) && typeof u.sevenDay === 'number')
+      samples.push({ at: u.at, account: u.account, used: u.sevenDay });
+  });
+  (deps.poolsHistory || _history.readPoolsHistory(ctx)).forEach(function (line) {
+    ((line && line.pools) || []).forEach(function (p) {
+      if (!p || p.s !== 'claude' || p.p !== 'weekly' || !keep(p.a)) return;
+      if (typeof p.u === 'number') samples.push({ at: line.at, account: p.a, used: p.u });
+      if (p.end && !resets[p.a]) resets[p.a] = p.end;
+    });
+  });
+  let cache = deps.resets;
+  if (!cache) {
+    try {
+      cache = (await import('./resetread.js')).readCache(ctx);
+    } catch {
+      cache = {};
+    }
+  }
+  Object.keys(cache || {}).forEach(function (a) {
+    const e = cache[a];
+    const iso = e && typeof e === 'object' ? e.resetsAt : e;
+    if (iso && keep(a)) resets[a] = iso;
+  });
+  return { samples: samples, resets: resets };
+}
+
+function renderBurned(rows) {
+  if (!rows.length) return 'No weekly reset seen in the history yet.';
+  const lines = ['Weekly windows that reset, with what was left unused (burned unused):'];
+  rows.forEach(function (r) {
+    lines.push(
+      '  ' +
+        r.resetAt.slice(0, 16).replace('T', ' ') +
+        ' UTC  ' +
+        r.account.padEnd(16) +
+        ' ' +
+        (num(r.unused, 'pct') + ' burned unused').padEnd(20) +
+        ' (' +
+        num(r.used, 'pct') +
+        ' used at the last reading, ' +
+        r.lastReadHoursBefore +
+        ' h before the reset; by ' +
+        r.resetFrom +
+        ')',
+    );
+  });
+  const per = {};
+  rows.forEach(function (r) {
+    (per[r.account] = per[r.account] || []).push(r.unused);
+  });
+  lines.push('');
+  Object.keys(per)
+    .sort()
+    .forEach(function (a) {
+      const v = per[a];
+      const avg = v.reduce((x, y) => x + y, 0) / v.length;
+      lines.push('  ' + a.padEnd(16) + ' ' + v.length + ' week(s), on average ' + num(avg, 'pct') + ' burned unused');
+    });
+  return lines.join('\n');
+}
+
 // ---------------------------------------------------------------------------------------------------- cli
 function parseFlags(args) {
   const o = {};
@@ -965,6 +1106,14 @@ async function runCli(ctx, rest, io) {
           ' closed.',
       );
     }
+    if (sub === 'history') {
+      const f = parseFlags(rest.slice(1));
+      const weeks = f.weeks !== undefined ? parseInt(f.weeks, 10) : undefined;
+      const inp = await burnedInputs(ctx);
+      const rows = burnedUnused(inp.samples, inp.resets, { nowMs: nowOf(ctx), weeks: weeks });
+      if (io.JSON_MODE) return io.jsonOut({ burnedUnused: rows });
+      return io.print(renderBurned(rows));
+    }
     const snap = await readPools(ctx);
     if (io.JSON_MODE) return io.jsonOut(snap);
     return io.print(renderText(snap));
@@ -1001,6 +1150,9 @@ export {
   watch,
   watchIfDue,
   recordPool,
+  burnedUnused,
+  burnedInputs,
+  renderBurned,
   runCli,
   mcpTools,
 };

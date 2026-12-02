@@ -415,6 +415,14 @@ SCHEMA['pace.rateBackoffSeconds'] = {
   max: 3600,
   help: 'After a per-minute rate-limit 429, no new job starts on that account for this long (pacing on the same account).',
 };
+SCHEMA['pace.strategy'] = {
+  type: 'enum',
+  values: ['pace', 'use-it-or-lose-it'],
+  default: 'pace',
+  help:
+    'How `keyflip run --account auto` picks: pace (safe rate with an urgency boost) or use-it-or-lose-it (the account ' +
+    "whose weekly window resets soonest, among those with headroom; never the desktop app's account if another fits).",
+};
 // keyflip's own supervision agent (`keyflip agent run`). Its model runs on keysmith, never on a
 // subscription login. agent.provider names a keyflip provider profile (base URL + key in the store).
 SCHEMA['agent.intervalMinutes'] = {

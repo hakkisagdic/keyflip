@@ -9,7 +9,7 @@ import * as profiles from './profiles.js';
 import * as accountdir from './accountdir.js';
 
 const PACE_USAGE = [
-  'usage: keyflip pace [--json] [--cached] [--model M] [--pools]',
+  'usage: keyflip pace [--json] [--cached] [--model M] [--pools] [--strategy pace|use-it-or-lose-it] [--next N]',
   '       keyflip pace --watch [--interval S]          (a terminal view: quota bars and reset countdowns)',
   '       keyflip pace note <account> quota|rate        (record a 429: quota = spent, rate = per-minute)',
   '       keyflip pace hook session-start|stop-failure  (Claude Code plugin hooks; read the hook JSON on stdin)',
@@ -166,7 +166,21 @@ async function paceCli(ctx, rest, io, deps) {
     return;
   }
   const asJson = io.JSON_MODE || rest.indexOf('--json') !== -1;
-  const opts = Object.assign({ cached: rest.indexOf('--cached') !== -1, model: flag(rest, 'model') }, deps.pace || {});
+  const nextN = parseInt(flag(rest, 'next') || '0', 10);
+  const opts = Object.assign(
+    {
+      cached: rest.indexOf('--cached') !== -1,
+      model: flag(rest, 'model'),
+      strategy: flag(rest, 'strategy'),
+      upcoming: nextN > 0 ? Math.min(nextN, 20) : undefined,
+    },
+    deps.pace || {},
+  );
+  try {
+    pace.strategyOf(ctx, opts.strategy);
+  } catch (e) {
+    return io.fail(e.message);
+  }
   if (rest.indexOf('--watch') !== -1) {
     const sec = Math.max(5, parseInt(flag(rest, 'interval') || '30', 10) || 30);
     for (;;) {

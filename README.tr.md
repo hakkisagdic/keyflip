@@ -1691,6 +1691,9 @@ keyflip pace                 # hesap başına: kullanılan, yenilenmeye kalan, s
 keyflip pace --json          # betikler için (MCP: keyflip_pace)
 keyflip pace --watch         # terminal görünümü: kota çubukları ve geri sayım
 keyflip run --account auto -- claude -p "say ok"        # hesabı hız modeli seçer
+keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p "…"  # haftalığı en erken yenilenen önce
+keyflip pace --cached --strategy use-it-or-lose-it --next 3   # sıradaki 3 işin alacağı hesaplar
+keyflip pools history [--weeks 4]   # hesap ve hafta başına: haftalık yenilenmede boşa yanan pay
 keyflip run --account work --model fable -- claude -p "…"  # adı verilen hesap (dinlenirken reddedilir)
 keyflip run --account auto --fallback keysmith-free -- claude -p "…"  # boş hesap yoksa sağlayıcı profili
 keyflip agent install        # bir kez: keyflip'in kendi gözetim döngüsü (launchd dev.keyflip.agent)
@@ -1705,6 +1708,17 @@ keyflip quota --live         # her sağlayıcı: kaynağı ve yaşıyla bir okum
   kota için aciliyet artışı. Öneri **take more**, **normal**, **slow down** ya
   da **rest**'tir (5 saatlik, haftalık ya da `--model` havuzu %98'de, ya da
   yedeğin içinde).
+- **use-it-or-lose-it** (`--strategy use-it-or-lose-it` ya da ayar
+  `pace.strategy`). Yeri olan hesaplar (dinlenmeyen, güvenli hız sınırının
+  altındaki) arasından haftalık penceresi en erken yenilenecek olanı seçer:
+  cuma yenilenen hesap pazartesi yenilenenden önce harcanır. 5 saatlik pencere
+  ve işin model havuzu (Opus, Sonnet, Fable) %98'de hesabı yine dinlendirir;
+  masaüstü uygulamasının hesabı yalnız başka hesap sığmazsa alınır. Seçim ve
+  gerekçesi defterde (`pace.pick`).
+- **Boşa yanan.** `keyflip pools history` her hesap ve haftalık yenilenme için
+  yenilenmeden önceki son okumada hâlâ kullanılmamış payı gösterir
+  (`usage-history.jsonl` ve `pools-history.jsonl`; hafta sınırı bilinen
+  yenilenme saatinden, yoksa kullanımdaki düşüşten). Yalnız ölçer.
 - **Ani tüketim yok.** `--account auto` kalan kotayı yenilenmeye kalan süreye
   bölerek sıralar; bir hesap, güvenli hızının taşıdığı kadar eşzamanlı iş alır
   (`pace.jobBurnPctPerHour`, en az bir). Aynı saniyedeki başlatmalar bir kilit

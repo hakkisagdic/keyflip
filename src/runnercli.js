@@ -13,7 +13,8 @@ import * as profiles from './profiles.js';
 const RUN_USAGE = [
   'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical]',
   '                   [--cwd D] [--log F] [--label L] -- <cmd...>',
-  '       keyflip run --account auto|<name> [--model M] [--force] [--fallback <provider>] [--owner …] -- claude -p "…"',
+  '       keyflip run --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
+  '                   [--fallback <provider>] [--owner …] [--critical] -- claude -p "…"',
   '                   (a headless Claude Code job on that account, in its own config directory',
   '                    ~/.config/keyflip/accounts/<name>/claude; auto = the pacing model picks;',
   '                    --fallback: when every account rests, a job that needs no Claude runs on that',
@@ -107,11 +108,12 @@ function fmtJob(j) {
 async function startOnAccount(ctx, f, cmd, deps) {
   deps = deps || {};
   const submit = deps.submit || runner.submit;
-  const paceDeps = Object.assign({ model: f.model }, deps.pace || {});
+  const paceDeps = Object.assign({ model: f.model, strategy: f.strategy }, deps.pace || {});
   let account;
   let reason;
   let token = null;
   if (f.account === 'auto') {
+    pace.strategyOf(ctx, f.strategy); // an unknown --strategy fails before anything is reserved
     const r = await pace.reserve(ctx, paceDeps);
     if (!r.account && f.fallback) return startOnFallback(ctx, f, cmd, deps, r.reason);
     if (!r.account) throw new Error(r.reason);
@@ -168,6 +170,16 @@ async function startOnAccount(ctx, f, cmd, deps) {
     throw e;
   }
   await pace.release(ctx, token, rec && rec.id);
+  // Why this account: the pick (strategy and reason) next to the runner's job.start in the ledger.
+  ledger.append(ctx, {
+    kind: 'pace.pick',
+    tool: 'claude',
+    account: account,
+    owner: rec && rec.owner,
+    job_id: rec && rec.id,
+    result: f.account === 'auto' ? pace.strategyOf(ctx, f.strategy) : 'by-name',
+    reason: reason,
+  });
   return { job: rec, account: account, reason: reason };
 }
 
@@ -236,6 +248,7 @@ async function runCli(ctx, rest, io) {
       'account',
       'model',
       'fallback',
+      'strategy',
     ]);
   } catch (e) {
     return io.fail(e.message + '\n' + RUN_USAGE);

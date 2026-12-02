@@ -17,7 +17,13 @@ Read this before starting long or parallel Claude work, or when an account is ne
 keyflip run --account auto -- claude -p "<task>"          # the pacing model picks
 keyflip run --account <name> -- claude -p "<task>"        # refused while that account rests (--force overrides)
 keyflip run --account auto --fallback <provider> -- …     # every account resting: a provider profile (keysmith)
+keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p "<task>"  # soonest weekly reset first
 ```
+
+- `--strategy use-it-or-lose-it` (or config `pace.strategy`): among accounts with headroom, the one whose weekly
+  window resets soonest; the 5 h window and the model pool (Opus/Sonnet/Fable) still rest an account; the desktop
+  app's account only when no other fits. `keyflip pace --strategy use-it-or-lose-it --next 3` previews the picks.
+- `keyflip pools history` shows the share each account left unused at each weekly reset (measure only).
 
 - The job runs under the keyflip runner, in `~/.config/keyflip/accounts/<name>/claude` (that account's own
   official Claude Code config directory). The live login, the desktop app and other terminals stay as they are.
