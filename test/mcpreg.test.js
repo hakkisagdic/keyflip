@@ -224,3 +224,18 @@ test('command-code: an unparseable mcp.json aborts instead of being replaced by 
   }, /not valid JSON/);
   assert.strictEqual(fs.readFileSync(file, 'utf8'), '{ broken');
 });
+
+test('Antigravity (agy) is a projected surface; Qoder is listed as not projected, with the reason', function () {
+  const ctx = makeCtx();
+  mcpreg.add(ctx, 'keyflip', { command: 'keyflip', args: ['mcp'] });
+  assert.strictEqual(mcpreg.surfaces(ctx).filter((r) => r.id === 'antigravity')[0].state, 'not-installed');
+  const file = write(path.join(ctx.home, '.gemini', 'antigravity', 'mcp_config.json'), {
+    mcpServers: { other: { command: 'x' } },
+  });
+  assert.strictEqual(mcpreg.setEnabled(ctx, 'keyflip', 'antigravity', true), 'applied');
+  const cfg = read(file);
+  assert.deepStrictEqual(Object.keys(cfg.mcpServers).sort(), ['keyflip', 'other'], 'other servers are kept');
+  const qoder = mcpreg.surfaces(ctx).filter((r) => r.id === 'qoder')[0];
+  assert.strictEqual(qoder.supported, false);
+  assert.ok(qoder.reason.length > 10);
+});
