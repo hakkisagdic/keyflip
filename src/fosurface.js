@@ -1014,6 +1014,11 @@ async function checkDesktopLeak(ctx, deps) {
     st = null;
   }
   const txnRec = readTxn(ctx);
+  // A release that could not clean settings.json keeps the state with `retryNeeded`; that is a pending
+  // cleanup, not a live failover, so the guard must not move it onto a new launcher transaction.
+  if ((st && st.retryNeeded) || (txnRec && txnRec.retryNeeded)) {
+    return { leaked: false, pids: [], cleanupPending: true };
+  }
   const onCliSettings =
     (st && st.engaged && st.surface === 'cli-settings') ||
     (txnRec && txnRec.phase === 'kept' && txnRec.surface === 'cli-settings');

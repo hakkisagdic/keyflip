@@ -526,6 +526,48 @@ function clearLost(ctx) {
   return cur;
 }
 
+const CLEANUP_PENDING_MESSAGE = 'cleanup pending: settings.json still holds gateway keys';
+
+function readJsonObject(fp) {
+  try {
+    const j = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    return j && typeof j === 'object' ? j : null;
+  } catch {
+    return null;
+  }
+}
+
+// A release that could not clean settings.json leaves `retryNeeded` in the state and txn files it keeps,
+// so the next release, `failover status` and the autoswitch tick still know Claude Code points at the gateway.
+function markRetryNeeded(ctx, reason) {
+  const files = [statePath(ctx), _fosurface.txnPath(ctx)];
+  files.forEach(function (fp) {
+    const rec = readJsonObject(fp);
+    if (!rec) return;
+    if (!rec.retryNeeded) rec.retryNeeded = true;
+    rec.retryReason = reason;
+    try {
+      atomicWrite(fp, JSON.stringify(rec, null, 2) + '\n', 0o600);
+    } catch {
+      /* the file itself is still kept; the flag is a hint */
+    }
+  });
+}
+
+// null, or { step, message, reason } while a failed release still owes a settings.json cleanup.
+function cleanupPending(ctx) {
+  if (!ctx || !ctx.configDir) return null;
+  const st = readJsonObject(statePath(ctx));
+  const txn = readJsonObject(_fosurface.txnPath(ctx));
+  const rec = st && st.retryNeeded ? st : txn && txn.retryNeeded ? txn : null;
+  if (!rec) return null;
+  return {
+    step: 'settings.json',
+    message: CLEANUP_PENDING_MESSAGE,
+    reason: typeof rec.retryReason === 'string' ? rec.retryReason : null,
+  };
+}
+
 function stripUrlQuery(s) {
   if (typeof s !== 'string' || !s) return s;
   return s.replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/g, '$1');
@@ -851,8 +893,16 @@ async function release(ctx, info, deps) {
     failed.push({ step: 'settings.json', error: redact((e && e.message) || String(e)) });
   }
 
+  // When settings.json could not be cleaned, the state that says so must survive: without it no later
+  // release, crash recovery or autoswitch tick knows Claude Code still points at the gateway.
+  const settingsFailure = failed.find(function (f) {
+    return f.step === 'settings.json';
+  });
+  const retryNeeded = !!settingsFailure;
+  if (retryNeeded) markRetryNeeded(ctx, settingsFailure.error);
+
   // Step 2: `.failover-env.json`, `.failover-txn.json`, `.failover-state.json`, provider active file.
-  if (txnRec && Array.isArray(txnRec.wrote)) {
+  if (!retryNeeded && txnRec && Array.isArray(txnRec.wrote)) {
     txnRec.wrote.forEach(function (w) {
       if (w && w.backup) {
         try {
@@ -877,6 +927,9 @@ async function release(ctx, info, deps) {
   }
   stateFiles.forEach(function (pair) {
     const label = pair[0];
+    // Kept for the retry, except the launcher env file: step 1 never reads it, and keeping it would leave
+    // the launcher surface pointed at a gateway that is down.
+    if (retryNeeded && label !== '.failover-env.json') return;
     const fp = pair[1];
     try {
       if (fp && fs.existsSync(fp)) {
@@ -961,13 +1014,16 @@ async function release(ctx, info, deps) {
     cleaned: cleaned,
     failed: failed,
     deferred: deferred,
+    retryNeeded: retryNeeded || undefined,
   });
 
   // Tell the user only about a real transition: a failover was engaged and its state is now gone.
   // (An already-clean release, or one whose state file could not be removed, says nothing.)
-  const stateGone = !failed.some(function (f) {
-    return f.step === STATE_FILE;
-  });
+  const stateGone =
+    !retryNeeded &&
+    !failed.some(function (f) {
+      return f.step === STATE_FILE;
+    });
   if (cur && stateGone && deps.notify) {
     await deps.notify(
       info.lost ? 'quota' : 'switch',
@@ -986,6 +1042,7 @@ async function release(ctx, info, deps) {
     deferred: deferred,
     stillCarrying: stillCarrying,
   };
+  if (retryNeeded) out.retryNeeded = true;
   if (failed.length) {
     out.reason = failed
       .map(function (f) {
@@ -1861,6 +1918,7 @@ export {
   exhausted,
   exhaustedPath,
   state,
+  cleanupPending,
   markLost,
   clearLost,
   keysmithCommand,

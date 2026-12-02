@@ -1744,6 +1744,7 @@ async function cmdFailover(ctx, rest) {
     const st = _failover.state(ctx);
     const ready = await _failover.gatewayReady(ctx, { plan: p, fetch: ctx.fetch });
     const exh = _failover.exhausted(ctx);
+    const cleanupPending = _failover.cleanupPending(ctx);
     const bsSt = _browserswitch.status(ctx, { run: ctx.run });
     let cliTarget = 'launcher';
     try {
@@ -1768,6 +1769,7 @@ async function cmdFailover(ctx, rest) {
           engaged: !!st,
           surface: (st && st.surface) || null,
           exhausted: exh,
+          cleanupPending: cleanupPending,
           surfaces: surfaces,
           state: st,
           gateway: ready,
@@ -1791,6 +1793,12 @@ async function cmdFailover(ctx, rest) {
               (st.recoverAt ? ' (recoverAt ' + st.recoverAt + ')' : '')
             : style.ok('standing by')),
     );
+    if (cleanupPending)
+      print(
+        '  ' +
+          style.warn(cleanupPending.message) +
+          style.dim(' — fix the file (or its permissions), then run: keyflip failover off'),
+      );
     print(
       '  chain:    ' +
         p.alias +
