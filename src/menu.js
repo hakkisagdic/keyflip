@@ -51,7 +51,7 @@ async function withLock(ctx, onErr, fn) {
 
 // Only merge into the app store while the app is actually closed.
 function consolidateSilent(ctx) {
-  if (appctl.isClaudeRunning(ctx.platform)) return { ok: false, merged: 0 };
+  if (appctl.isDesktopAppRunning(ctx.platform)) return { ok: false, merged: 0 };
   return appsessions.consolidate(ctx);
 }
 
@@ -73,7 +73,7 @@ function wakeOwners(ctx, g) {
 }
 
 function switchDesktopSilent(ctx, name) {
-  if (appctl.isClaudeRunning(ctx.platform)) return { ok: false };
+  if (appctl.isDesktopAppRunning(ctx.platform)) return { ok: false };
   const a = appauth.applyFromProfile(ctx, name);
   // A switch picked in the menu is manual: autoswitch must not undo it (desktophold.js).
   if (a && a.ok) desktophold.recordManual(ctx, name, { by: 'menu' });
@@ -154,7 +154,7 @@ async function switchInteractive(ctx, name, p, rl) {
     p('  Quitting Claude...');
     const quit = await appctl.quitClaude(ctx.platform);
     if (quit && quit.result !== 'closed') p('  ' + quit.message);
-    for (let i = 0; i < 40 && appctl.isClaudeRunning(ctx.platform); i++) {
+    for (let i = 0; i < 40 && appctl.isDesktopAppRunning(ctx.platform); i++) {
       await delay(500);
     }
     // The desktop app is still up after a failed quit: switch nothing (the message above said so).
@@ -697,7 +697,7 @@ function runMenuKeys(ctx, io) {
         write('  Quitting Claude...\n');
         const quit = await appctl.quitClaude(ctx.platform);
         if (quit && quit.result !== 'closed') write('  ' + quit.message + '\n');
-        for (let i = 0; i < 40 && appctl.isClaudeRunning(ctx.platform); i++) {
+        for (let i = 0; i < 40 && appctl.isDesktopAppRunning(ctx.platform); i++) {
           await delay(500);
         }
         // The desktop app is still up after a failed quit: switch nothing (the message above said so).

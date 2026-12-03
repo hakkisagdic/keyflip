@@ -1,8 +1,9 @@
 // Best-effort control of the Claude desktop app, per platform. Only used by the
 // CLI/menu (never by core), so the core stays hermetically testable.
 //
-// Test hook: set KEYFLIP_TEST_CLAUDE=running|stopped to control detection and make
-// quit/open no-ops (so tests never touch a real app). quit flips state to stopped, unless
+// Test hook: set KEYFLIP_TEST_CLAUDE=running|cli|stopped to control detection and make
+// quit/open no-ops. `running` = the desktop app and a CLI are up; `cli` = only a Claude Code CLI is
+// up (isClaudeRunning true, isDesktopAppRunning false); `stopped` = nothing is up (so tests never touch a real app). quit flips state to stopped, unless
 // KEYFLIP_TEST_CLAUDE_QUIT names a failure result (then the app stays "running").
 import { run } from './exec.js';
 import _fs from 'fs';
@@ -17,9 +18,39 @@ function testMode() {
   return process.env.KEYFLIP_TEST_CLAUDE;
 }
 
+// Which question each caller asks. isClaudeRunning matches the desktop app AND every terminal `claude`
+// process, so it answers "may I rewrite something a Claude Code CLI also owns?". A step that only
+// touches the desktop app's files or process asks isDesktopAppRunning instead; otherwise one
+// terminal session blocks it all day.
+//
+// call site (function)                              decision    reason
+// cli: rollbackToPrevious                            desktop     rewrites the app's login files
+// cli: cmdSwitch, switchAppOnly (clone path)         desktop     quits and swaps the app only
+// cli: cmdSwitch, full switch (restart and manage)   CLI too     also rewrites the live CLI credential
+// cli: cmdTransfer onBundle consolidate              desktop     merges the app's session stores
+// cli: cmdChat withFlush                             desktop     flushes the app's cookie jar
+// cli: cmdSessionsRebind warning                     CLI too     rewrites Claude Code transcripts
+// cli: cmdSessionsRebind app registry patch          desktop     patches the app's session records
+// cli: switchDesktopLogin                            desktop     writes the app's config.json
+// cli: repairCookieCapture                           desktop     closes the app to flush its cookies
+// cli: cmdOnboard consolidate                        desktop     merges the app's session stores
+// cli: consolidateAndReport                          desktop     merges the app's session stores
+// cli: cmdRefresh running check                      CLI too     must not rotate a token a CLI holds
+// cli: cmdConsolidate (--watch and one-shot)         desktop     merges the app's session stores
+// cli: waitForQuit                                   desktop     waits for the app we asked to quit
+// cli: logoutSurfaces (desktop)                      desktop     quits, signs out and reopens the app
+// menu: consolidateSilent, switchDesktopSilent       desktop     app session stores and login
+// menu: switchInteractive, keysSwitch (full switch)  CLI too     rewrites the live CLI credential
+// menu: switchInteractive, keysSwitch (quit wait)    desktop     waits for the app we asked to quit
+// mcp: keyflip_switch consolidate suggestion         desktop     merges the app's session stores
+// mcp: keyflip_consolidate_plan appRunning field     desktop     hint that the apply needs the app closed
+// mcp: keyflip_consolidate, keyflip_migrate_import   desktop     merges the app's session stores
+// mcp: keyflip_sessions_rebind registry patch        desktop     patches the app's session records
+// mcp: keyflip_consolidate_plan empty guard          CLI too     no effect, left as it was
+// switchfacts: appRunning                            CLI too     plans the full switch, which rewrites the CLI credential
 function isClaudeRunning(p) {
   const t = testMode();
-  if (t) return t === 'running' && !_testStopped;
+  if (t) return (t === 'running' || t === 'cli') && !_testStopped;
   p = plat(p);
   if (p === 'darwin') {
     // Include "Claude Helper" processes: the network service may outlive the main

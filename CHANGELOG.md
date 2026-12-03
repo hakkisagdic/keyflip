@@ -57,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Steps that only touch the Claude desktop app no longer wait for terminal Claude Code sessions.** `switchDesktopLogin`, `consolidate` (and its `--watch`), `waitForQuit`, the cookie-repair quit, `logout --desktop`, the menu and MCP consolidate paths now ask "is the desktop app running" (`isDesktopAppRunning`) instead of "is any `claude` process running" (`isClaudeRunning`), so a CLI session no longer blocks the login swap or the chat merge, or makes the quit wait run its full 20 s. Steps that rewrite the live CLI credential or Claude Code transcripts (full switch, `sessions rebind`, `refresh`) still wait for the CLI. The decision table is a comment above `isClaudeRunning` in `src/platform.js`. New test value `KEYFLIP_TEST_CLAUDE=cli` (CLI up, app down).
+
 - **`keyflip run --account` and `keyflip pace` no longer reject an account whose only CLI login is a one-year `keyflip login --long-lived` token.** Such an account counts as runnable; its job gets the token in `CLAUDE_CODE_OAUTH_TOKEN` in the child's environment only (no credentials file, no log or ledger line), `pace` lists it as `unknown` ("long-lived token, usage unreadable") and picks it once no account with a reading has room, and an account with an OAuth profile still uses that profile.
 
 - **A saved login is no longer truncated by a double write fault.** When the rename and the in-place fallback write of `atomicWrite` / `atomicWriteChunks` both fail, the temp file (the only complete copy) is kept and the call throws an `EATOMIC` error that names the temp path, never the data; the temp file used to be deleted either way.
