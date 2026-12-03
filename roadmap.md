@@ -1,12 +1,28 @@
 # keyflip Roadmap
 
-> Status: **mixed — shipped + planned.** Large parts of this file are now BUILT and in the
-> current release (account switching, providers/proxy, sessions, backup, migrate + LAN/WebDAV
-> transfer, the **fleet control plane with Ed25519 origin authentication**, foreign-session import,
-> Windows app-auth crypto, …); items marked ✅/◑ are done/partial, and ⬜/"Deferred"/"NEEDS-VERIFICATION"
-> are the remaining backlog, in roughly the order below. Prices, star counts and product details are a
-> **mid‑2026 snapshot** and drift — treat them as directional, re‑verify before building against any
-> specific number.
+> Status: **v1.7.3 + December 2026 chain landed on `main`.** keyflip is a multi-surface AI account,
+> quota, session, and routing control plane. Shipped today:
+> - **Multi-surface HOLD:** Claude (CLI/Desktop/Browser), Codex/ChatGPT, Kiro (CLI/IDE/API keys),
+>   Antigravity, Command Code, Grok, Qwen, Kimi, Hermes, and the 14-surface detection registry
+>   (`keyflip surfaces`); `keyflip health`, `renew --long-lived`, and `restore-capture`.
+> - **One supervised daemon (`keyflipd`):** ONE user-owned launchd agent (`dev.keyflip.daemon`,
+>   started/stopped by command) supervising the refresh daemon, runner, agent loop, usage readers,
+>   and scheduled conversation index; failover proxy, router, and local web panel stay command-activated.
+> - **Runner, ledger & pacing:** `keyflip run --owner <tool>:<name> -- <cmd>`, `keyflip state`,
+>   `keyflip pace`, `keyflip run --account auto` (`--strategy use-it-or-lose-it`, `--attach`), and
+>   `keyflip pools history`.
+> - **Unified quota & provider panel:** `keyflip quota --all [--live]`, `keyflipd` `/v1/usage` &
+>   `/v1/pace`, SwiftBar/xbar menu-bar plugin (`menubar/keyflip.2m.sh`), CodexBar CLI + keysmith + EVREN
+>   readers.
+> - **Desktop switch gate & safety:** `src/switchgate.js` waits for critical jobs, desktop-only
+>   process check (`isDesktopAppUp`), autonomous `--only app` switches, `conv writes`/`conv file`,
+>   `keyflip retention`, Claude Code plugin (`plugin/keyflip`), split skill (`skills/keyflip/`),
+>   plus earlier waves (failover proxy/routes/arbitrage, sessions/dream/recall/foreign, migrate/LAN+WebDAV/relay,
+>   Ed25519 fleet, RoleCraft skill sync + multi-agent `mcpreg`, Context Layer, TUI, config store,
+>   VS Code v0.3.0, JetBrains v0.3.0 build/tests, website + issuer/admin skeleton).
+>
+> Historical sections below are kept with `Superseded: ...` notes where older design text no longer
+> holds. For remaining open work, owner steps, and explicitly not-planned items, see [TODO.md](TODO.md).
 >
 > Companion docs: [README.md](README.md) · [README.tr.md](README.tr.md) ·
 > [skills/keyflip/SKILL.md](skills/keyflip/SKILL.md). When any item here ships,
@@ -14,17 +30,22 @@
 
 ---
 
-## 0. North Star — what keyflip is becoming
+## 0. North Star — what keyflip is today
 
-keyflip today (v1.5.0) is a **multi‑account switcher for Claude** with provider
-profiles, a command‑activated failover proxy, an MCP server, and local
-Cowork/Chat/session tooling.
+keyflip today (**v1.7.3** in `package.json`, plus the December 2026 chain landed on `main`) is a
+**multi-surface AI account, quota, session, and routing control plane** covering Claude
+(CLI/Desktop/Browser), Codex/ChatGPT, Kiro, Antigravity, Command Code, Grok, Qwen, Kimi, Hermes,
+provider profiles, a command-activated failover proxy & rule router, an MCP server, a TUI/web panel,
+cross-tool conversation indexing/RAG/write-recovery, and `keyflipd`.
 
 Where it is going: **the universal control plane for every AI coding surface,
 subscription, and API key on one machine** — one place to *hold* every login,
 *route* every request, *stretch* every quota, and *present* it all cleanly.
-Everything stays **command‑activated — never an always‑on background daemon**
-(this is a hard product rule, applied to the proxy, the router, and the bridge).
+**Background process rule (supersedes the earlier "never an always-on background daemon" rule):**
+keyflip runs **ONE** supervisor, **`keyflipd`** (`dev.keyflip.daemon`, `src/keyflipd.js`), owned by the
+user and started/stopped explicitly by command (`keyflip daemon start|stop`). `keyflipd` supervises
+the refresh daemon, runner, agent loop, usage readers, and scheduled conversation index. The proxy,
+router, and local web panel stay command-activated; nothing else runs in the background.
 
 **The one idea underneath everything: account switching.** keyflip's whole reason
 to exist is holding *many* accounts and switching between them. Generalized, that
@@ -36,23 +57,25 @@ switchability taxonomy A–E lives in §E1.)
 
 Four pillars everything below hangs off:
 
-| Pillar | One line | Epic |
+| Pillar | Status & shipped today | Epic |
 |---|---|---|
-| **HOLD** | Hold *multiple* accounts per surface (IDE / CLI / chat / extension) and **switch/rotate** them — subscriptions *and* API keys — for N× quota. | **E1** |
-| **ROUTE** | Switch at the *request* level: send each request across accounts/providers/models with rules, fallback, fusion — one key, one declared model, keyflip decides. | **E3** |
-| **BRIDGE** | Turn a subscription into an API endpoint (Copilot/ChatGPT — the "copilot api" project), then rotate a *pool* of subscriptions behind one key. | **E2** |
-| **PRESENT** | One central settings store + per‑surface run‑mode & rotation policy, a real TUI account switcher, and full MCP parity. | **E4, E5** |
+| **HOLD** | **Partial (core shipped):** Claude (CLI/Desktop/Browser), Codex/ChatGPT, Kiro (CLI/IDE/API keys), Antigravity, Command Code, Grok/Qwen/Kimi/Hermes; 14-surface registry (`keyflip surfaces`); `keyflip health` / `renew --long-lived` / `restore-capture`; `keyflip pace` & `run --account auto` (`use-it-or-lose-it`). | **E1** |
+| **ROUTE** | **Partial (core shipped):** Command-activated failover proxy (`src/proxy.js`), declarative `proxy-routes.json` rule routing/transformers/sticky/model-chain/custom hook (`src/proxyroutes.js`), model arbitrage + cache (`src/router.js`), headroom job fanout (`src/orchestrator.js`), provider catalog/tier filtering/cost. Fusion (E3.3) & Fugu orchestrator (E3.4) unbuilt. | **E3** |
+| **BRIDGE** | **NOT PLANNED:** Subscription-to-API bridging and request-level subscription pooling proxy are ruled out due to terms-of-service risk to subscription accounts. | **E2** |
+| **PRESENT** | **Shipped / Partial:** Schema-validated config (`keyflip config`), zero-dep TUI (`keyflip ui`), local web panel + static export (`keyflip panel`), unified quota & provider usage panel (`keyflip quota --all`, `/v1/usage`, `/v1/pace`, SwiftBar/xbar plugin), `keyflip statusline`, VS Code v0.3.0, JetBrains v0.3.0 (builds, 16/16 tests), Claude Code plugin (`plugin/keyflip`), full CLI↔MCP parity. | **E4, E5, G** |
 
 Guiding constraints (carried from the whole project, non‑negotiable):
 
 - No secrets in the repo. OAuth tokens / API keys live only in the OS credential
   store. **Never** pass a secret via argv — `--key-file`/stdin only.
-- Command‑activated, not daemonized. Everything the user starts, the user stops.
+- **One user-owned supervisor (`keyflipd`), started/stopped by command** (supersedes the earlier
+  "never a daemon" rule). The proxy, router, and panel remain command-activated; nothing else runs in
+  the background.
 - `~/.claude/projects` history and the live login are never mutated except through
   explicit commands.
 - Never delete/unpublish/switch without explicit consent.
-- Subscription⇄API bridging (E2) is a **ToS gray area** — see §5. Ship it as an
-  opt‑in, clearly‑labeled, self‑hosted‑only capability; never a default.
+- **Superseded (E2):** Subscription⇄API bridging and request-level subscription pooling proxy are
+  **NOT PLANNED** (ruled out due to terms-of-service risk to subscription accounts).
 
 ---
 
@@ -101,7 +124,17 @@ near‑term backlog; several are prerequisites for the big epics (E3 especially)
 
 ## 2. The big epics
 
-### E1 — Universal surface support (HOLD every credential)
+### E1 — Universal surface support (HOLD every credential) — ◑ PARTIAL (core shipped)
+
+> **Status:** `src/surface.js` (`keyflip surfaces`, MCP `keyflip_surfaces`) ships a 14-surface
+> detection registry (Cursor, Gemini CLI, Codex CLI, GitHub Copilot, opencode, Aider, Command Code,
+> Grok CLI, Qwen Code, Kimi CLI, Hermes Agent, Factory Droid, Sourcegraph Amp, Kilo Code). Dedicated
+> capture/switch adapters are shipped for Claude, Codex/ChatGPT (`src/codex.js`), Kiro CLI/IDE/API
+> keys (`src/kiro.js`, `src/kiroapikey.js`), Antigravity (`src/antigravity.js`), Command Code
+> (`src/commandcode.js`), and Grok/Qwen/Kimi/Hermes (`src/clisurfaces.js`), plus `CLAUDE_CONFIG_DIR`
+> parallel isolation (`src/accountdir.js`) and universal job ownership (`src/runner.js`). Other
+> detected surfaces remain detection-only or BYO-key provider profiles; Trae/Zed/Goose/Amazon
+> Q/Crush/Plandex/OpenHands switch adapters are unbuilt.
 
 **Goal:** do for *every* AI coding surface what keyflip already does for Claude —
 **hold multiple accounts and switch between them.** Not a feature list of other
@@ -164,7 +197,11 @@ free‑tier farming may violate a tool's terms) — surface that, same as §5.
 
 ---
 
-### E2 — Subscription ⇄ API‑key bridge ("keyflip serve" / the *copilot api* project)
+### E2 — Subscription ⇄ API‑key bridge ("keyflip serve" / the *copilot api* project) — ✗ NOT PLANNED
+
+> **Superseded — NOT PLANNED:** Subscription-to-API bridging and request-level subscription pooling
+> proxy are ruled out due to terms-of-service risk to subscription accounts. Real API keys route
+> through provider profiles and the failover proxy instead. Historical research notes remain below.
 
 **Goal (the "very big" feature):** expose a **single local API key** from keyflip;
 requests to it get **fulfilled out of a subscription's quota** — e.g. a GitHub
@@ -216,11 +253,18 @@ provider's stance on first `serve`.
 
 ---
 
-### E3 — Embedded model router + fusion (9router / OpenFugu / OpenRouter‑Fusion class)
+### E3 — Embedded model router + fusion — ◑ PARTIAL (substrate, rule routing, fallback & arbitrage shipped)
+
+> **Status:** E3.0 substrate (`src/proxyroutes.js` — `proxy-routes.json`, hot-reload, rule engine,
+> token estimator, transformers, sticky, `off`/`retry`/`model-chain`, custom hook), failover proxy
+> (`src/proxy.js`), model arbitrage + response cache (`src/router.js`), and headroom job fanout
+> (`src/orchestrator.js`) are **shipped**. E3.3 (parallel fusion) and E3.4 (Fugu-style sequence
+> orchestrator) remain unbuilt.
 
 **Goal:** the user declares **one API key and one model** to their tool; keyflip
 does all model management behind it — tiered fallback, rule routing, and
-optionally *fusion/orchestration* across many models. Command‑activated, no daemon.
+optionally *fusion/orchestration* across many models. Command‑activated (proxy and router run only
+when started; scheduled background work runs under `keyflipd`).
 
 This is the natural growth of the existing failover proxy (`src/proxy.js`) plus
 Phase‑0c. Build it as escalating **router modes**, cheapest/simplest first:
@@ -256,7 +300,12 @@ failure. keyflip should offer all three under one `--mode` flag.
 
 ---
 
-### E4 — Centralized settings & run‑mode manager
+### E4 — Centralized settings & run‑mode manager — ✅ SHIPPED
+
+> **Status:** Shipped as `<configDir>/config.json` (`src/config.js`, `keyflip config`, MCP
+> `keyflip_config_*`, every schema key wired) and user-managed launchd/cron service commands
+> (`keyflip daemon start|stop|status` via `src/keyflipd.js`, `keyflip autoswitch install|status|uninstall`).
+> E2 bridge `runMode` is N/A (E2 is not planned).
 
 **Goal:** one place for every decision, including **how each surface comes up** —
 in‑app, service mode, or command‑activated — so the scattered flags become a
@@ -280,7 +329,11 @@ single, inspectable configuration.
 
 ---
 
-### E5 — TUI layer (present every screen properly)
+### E5 — TUI layer (present every screen properly) — ✅ SHIPPED
+
+> **Status:** Shipped as `keyflip ui` in `src/tui.js` (zero-dep ANSI alt-screen, raw keys,
+> `SIGWINCH`, 5h/7d account bars, fleet view `f`, provider-usage view `u`, searchable command palette
+> `p`, filter `/`, switch on Enter, with `--json` / plain fallbacks across CLI & MCP).
 
 **Goal:** all interactive screens (menu, account list, usage dashboard, provider
 picker, route explainer, config editor) rendered through a proper terminal UI —
@@ -433,6 +486,9 @@ where a captured cookie round‑trips; never scrape or bypass a login wall.
 
 ### 3.6 Subscription → API bridges (prior art for E2)
 
+> **Superseded:** E2 (subscription-to-API bridging and request-level pooling proxy) is **NOT PLANNED**
+> due to terms-of-service risk to subscription accounts. Table kept as historical reference.
+
 | Project | Bridges | Notes |
 |---|---|---|
 | **[ericc-ch/copilot-api](https://github.com/ericc-ch/copilot-api)** | Copilot → OpenAI **+ Anthropic** | GitHub OAuth device‑flow → token at `~/.local/share/copilot-api/github_token`; Copilot token auto‑refreshed; `/v1/chat/completions`+`/v1/messages`+`/v1/models`; **`GET /usage`** quota — closest emsal to "copilot api" ✅ |
@@ -466,6 +522,9 @@ Windows, and always fall back to plain mode when `!process.stdout.isTTY` or
 
 ## 4. Suggested sequencing
 
+> **Superseded:** Historical milestone plan from an earlier release; Phase 0a–0d, E1 core, E3 core,
+> E4, E5, E6, E7, and `keyflipd` have shipped, and E2 is not planned.
+
 Rough milestone mapping (subject to change):
 
 | Milestone | Content |
@@ -483,6 +542,11 @@ E4 settings store should land before E5 so the TUI edits a real config.
 ---
 
 ## 5. Compliance & safety rails
+
+> **Superseded (E2 & daemon rule):** E2 (subscription-to-API bridging and request-level pooling
+> proxy) is **NOT PLANNED** (ruled out due to terms-of-service risk to subscription accounts). Also,
+> keyflip now runs ONE user-owned supervisor (`keyflipd`, `dev.keyflip.daemon`) started/stopped by
+> command; proxy and router stay command-activated, and nothing else runs in the background.
 
 - **E2 (subscription bridging) has provider‑specific ToS status — not one blanket
   rule:**
@@ -503,9 +567,9 @@ E4 settings store should land before E5 so the TUI edits a real config.
 - **Secrets:** every new capability inherits the existing rules — OS credential
   store only, never argv, `--key-file`/stdin, no secret through MCP, nothing in
   the repo, nothing in logs.
-- **Command‑activated:** proxy, router (E3), and bridge (E2) are all started/stopped
-  explicitly. E4's "service" run‑mode only ever *generates* a unit file the user
-  installs knowingly — keyflip never enables a hidden background daemon.
+- **One supervisor (`keyflipd`):** `keyflipd` (`dev.keyflip.daemon`) is the one user-owned launchd
+  supervisor started and stopped explicitly by command; proxy and router remain command-activated;
+  nothing else runs in the background (E2 is not planned).
 - **No destructive defaults:** switching, deleting, logging out, unpublishing —
   all require explicit consent, always.
 - **Docs stay in lockstep:** any shipped item updates README.md + README.tr.md +
@@ -513,7 +577,7 @@ E4 settings store should land before E5 so the TUI edits a real config.
 
 ---
 
-## E6 — Onboarding & surface-sync hardening (the 8 gaps)
+## E6 — Onboarding & surface-sync hardening (the 8 gaps) — ◑ PARTIAL (8/10 shipped; #2 & #7 device/org-gated)
 
 Captured from live onboarding. All needed; phased because several need
 Windows/enterprise devices to validate.
@@ -676,7 +740,7 @@ tests (cross-inbox replay rejected; prototype-safety/fingerprint). 542 tests, 0 
 
 ---
 
-## E7 — Chat/session/memory lifecycle & cross-machine/-account/-service management
+## E7 — Chat/session/memory lifecycle & cross-machine/-account/-service management — ✅ SHIPPED (core complete; Windsurf reader device-gated)
 
 **Vision (from the user):** the hardest thing about Claude Desktop and agent apps is
 managing chats across multiple machines and accounts. keyflip becomes the control plane —
@@ -717,7 +781,9 @@ Every item ships an MCP tool too (project rule).
 ### D — Unified search & management
 - **D1 ✅ DONE** — Full-text CONTENT search across ALL sessions/accounts (today `sessions --search`
   matches the preview; extend to grep transcript bodies + rank by relevance/recency).
-- **D2** — Unified session index across accounts + machines, with tags/labels.
+- **D2 ◑ PARTIAL** — Unified multi-app/account `conv` index (`src/convindex.js`, `conv.keepDeleted`,
+  profanity filter, `conv writes`/`conv file`, `keyflip retention`) shipped; cross-machine
+  tags/labels remain unbuilt.
 
 ### E — Cross-machine session/memory sync & remote control
 - **E1 ✅ DONE** — Carry MEMORY + config in the migrate/transfer bundle (`~/.claude` memory/,
@@ -733,11 +799,15 @@ Every item ships an MCP tool too (project rule).
   remotely via keyflip. (Claude's CLI supports headless resume-with-prompt.)
 
 ### F — Cross-service (Claude first, adapters later)
-- **F1** — Provider-agnostic session model + read adapters for other services' stores
-  (Copilot, Gemini, Codex).
-- **F2** — Continue a session started elsewhere (e.g. Copilot) with Claude (normalize →
-  Claude-resumable transcript).
-- **F3** — All of the above exposed as MCP tools.
+- **F1 ✅ DONE (Windsurf device-gated)** — Provider-agnostic session model + read-only adapters
+  shipped for Claude (incl. sub-agents & Cowork), Codex/ChatGPT, Kiro CLI/IDE, Cursor (editor + CLI),
+  opencode, Gemini/Antigravity, Copilot CLI & VS Code Copilot Chat, Grok, Qoder (incl. sub-agents),
+  Aider, Command Code, and Traycer (`src/conversations.js`, `src/foreign.js`, `src/cursor.js`,
+  `src/opencode.js`, `src/vscodechat.js`, `src/cowork.js`, `src/traycerchat.js`). Windsurf stays
+  unverified (not installed).
+- **F2 ◑ PARTIAL** — Cross-tool continuation shipped via `keyflip handoff` (target-tailored
+  CONTINUE-PROMPT) and `conv export`; native transcript format conversion is not built.
+- **F3 ✅ DONE** — All of the above exposed as MCP tools (`keyflip_conv_*`, `keyflip_foreign_export`).
 
 ### Suggested order (implementable-now first; no hardware/SSO org needed)
 **A1 ✅** → **E1** (memory in bundle) → **D1** (content search) → **B1/B2** (archive+compress)
@@ -745,58 +815,65 @@ Every item ships an MCP tool too (project rule).
 seam) → **A2** (assign) → **E4** (remote inject) → **E2/E3** (selective + auto-connect) →
 **F** (cross-service, last).
 
-### G — Visualization & UI surfaces (DRAFT — pending alignment)
+### G — Visualization & UI surfaces
 
 **Architectural principle:** keyflip already emits `--json` on every read command and
 ships an MCP server. So EVERY UI is a thin presentation/act layer over ONE contract — build
 the data/act API once, and all surfaces below consume it. No UI gets its own logic.
 
-Candidate surfaces (pick + prioritize together):
-- **G1 ✅ DONE** — `keyflip panel` (local web dashboard).** The hub, command-activated (start/stop,
-  never a daemon), bound to loopback. Account grid with live 5h/7d quota bars; which surface
-  each account is on (CLI/desktop/browser/extension) + mismatch flags; provider + proxy live
-  stats; session browser + content search; migrate/transfer status; distilled-memory browser.
-  Read **and** act (switch/rotate/rebind/archive) via buttons → same CLI/MCP underneath.
-- **G2 ◑ (v0.2 shipped) — VS Code / JetBrains extension.** `vscode-keyflip/`: status bar
-  (active account · click-to-switch), command palette (switch with 5h/7d quota + capture state,
-  open dashboard, show status), 60s network-free refresh. Testable core in `lib.js`
-  (`test/vscode-lib.test.js`), bilingual README. **Remaining:** sessions tree view, inline
-  tug-of-war / browser-mismatch warnings, renamed-folder → `rebind` prompt, JetBrains, marketplace.
-- **G3 ✅ DONE** — Claude Code status line.** A `keyflip statusline` script showing active account +
-  quota right in Claude Code's prompt. Cheapest, native, zero chrome.
-- **G4 ✅ DONE (via xbar/SwiftBar) — menu-bar surface.** The daemon tension is resolved by NOT
-  writing a resident process: `keyflip menubar` emits xbar/SwiftBar plugin format (title = active
+Candidate surfaces:
+- **G1 ✅ SHIPPED** — `keyflip panel` (local web dashboard). Command-activated, bound to loopback
+  (`src/panel.js`). Account grid with live 5h/7d quota bars; which surface each account is on
+  (CLI/desktop/browser/extension) + mismatch flags; provider + proxy live stats; session browser +
+  content search; migrate/transfer status; distilled-memory browser. Read **and** act
+  (switch/rotate/rebind/archive) via buttons → same CLI/MCP underneath. (`keyflipd` also serves a
+  read-only loopback status UI plus `/v1/usage`, `/v1/pace`, and `/api/state`.)
+- **G2 ◑ PARTIAL (VS Code v0.3.0 shipped; JetBrains v0.3.0 builds & 16/16 tests pass; sessions tree NOT PLANNED)** —
+  `vscode-keyflip/` v0.3.0: status bar (active account · click-to-switch), accounts tree, command
+  palette (switch with 5h/7d quota + capture state, open dashboard, show status), mismatch
+  indicator, `rebind` command, 60s network-free refresh; testable core in `lib.js`
+  (`test/vscode-lib.test.js`), bilingual README. `jetbrains-keyflip/` v0.3.0: builds cleanly via
+  `./gradlew buildPlugin` (`build/distributions/jetbrains-keyflip-0.3.0.zip`) and `./gradlew test`
+  passes 16/16 (live `runIde` GUI click-through and Marketplace publishing need a human).
+  **NOT PLANNED:** VS Code sessions tree view (no user).
+- **G3 ✅ SHIPPED** — Claude Code status line (`keyflip statusline`). Shows active account + quota
+  right in Claude Code's prompt. Cheapest, native, zero chrome.
+- **G4 ✅ SHIPPED (macOS xbar/SwiftBar; Linux Argos/kargos wired, device-gated)** — Menu-bar
+  surface. `keyflip menubar` (`src/menubar.js`) emits xbar/SwiftBar plugin format (title = active
   account + 5h quota; dropdown = accounts colour-coded by quota with click-to-switch, providers,
-  open-dashboard/consolidate/refresh). xbar/SwiftBar is the resident host; keyflip stays a CLI
-  it re-runs on an interval. `keyflip menubar --install [--dir <folder>] [--interval 30s]` drops a
-  wrapper into the plugin folder (xbar default auto-detected; SwiftBar via `--dir`). Pure render,
-  9 tests (`test/menubar.test.js`) incl. param-injection guard (labels can't inject xbar params).
-  `src/menubar.js`. **Remaining:** native tray for Windows/Linux (device-gated; xbar is macOS).
-- **G5 ◑ (sparklines + calendar + constellation done) — Data-viz inside the panel.**
-  ✅ per-account 5h sparklines; ✅ **session-activity calendar heatmap** (GitHub-style, 26 weeks,
-  `buildActivity`); ✅ **memory constellation** (keepsakes linked by shared top-terms, `buildMemoryGraph`)
-  — both browser-verified, tested (`test/panel.test.js`). **Remaining:** headroom heatmap (partly
-  redundant with the quota bars), cross-machine topology map (needs a multi-machine inventory that
-  doesn't exist yet — device-gated). Panel now serves `no-store` HTML + ignores query strings.
-- **G6 ✅ DONE — Visual pairing for LAN transfer (#10).** `keyflip transfer serve --qr` renders a
+  open-dashboard/consolidate/refresh) and `menubar/keyflip.2m.sh` exposes the provider usage panel
+  (`docs/panel.md`). xbar/SwiftBar re-runs the CLI on an interval with no extra resident process
+  (keyflip's own supervised background work runs under `keyflipd`). `keyflip menubar --install
+  [--dir <folder>] [--interval 30s]` drops a wrapper into the plugin folder (xbar default
+  auto-detected; SwiftBar via `--dir`, GNOME Argos / KDE kargos supported). Pure render, 9 tests
+  (`test/menubar.test.js`) incl. param-injection guard. **Remaining:** Linux tray live check
+  (device-gated); Windows has no zero-dep tray host.
+- **G5 ◑ PARTIAL (sparklines + calendar + constellation shipped; remaining items NOT PLANNED)** —
+  Data-viz inside the panel. ✅ per-account 5h sparklines; ✅ **session-activity calendar heatmap**
+  (GitHub-style, 26 weeks, `buildActivity`); ✅ **memory constellation** (keepsakes linked by shared
+  top-terms, `buildMemoryGraph`) — both browser-verified, tested (`test/panel.test.js`).
+  **NOT PLANNED:** headroom heatmap (redundant with quota bars), cross-machine topology map (needs
+  a multi-machine fleet that does not exist). Panel serves `no-store` HTML + ignores query strings.
+- **G6 ✅ SHIPPED** — Visual pairing for LAN transfer (#10). `keyflip transfer serve --qr` renders a
   scannable terminal QR of the `keyflip://transfer?host=…&code=…&fp=…` pairing URL. Ships a
   **zero-dep QR encoder** (`src/qr.js`: GF(256)/Reed-Solomon/BCH/masking, byte mode, versions 1-10,
   ECC L/M). Verified end-to-end: every primitive pinned to published ISO/IEC 18004 constants +
   RS-divisibility + format-info readback, AND the rendered QR decoded by the browser's native
   BarcodeDetector back to the exact payload (`test/qr.test.js`). Also on `serve --receive`.
-- **G7 — Launcher extensions (Raycast/Alfred, macOS).** Fast switch/rotate/"which account"
-  from the launcher.
-- **G8 ✅ DONE — Shareable read-only snapshot.** `keyflip panel --export <file> [--anon]`
+- **G7 ✗ NOT PLANNED** — Launcher extensions (Raycast/Alfred, macOS). Neither Alfred nor Raycast is
+  installed and there is no user.
+- **G8 ✅ SHIPPED** — Shareable read-only snapshot. `keyflip panel --export <file> [--anon]`
   writes a FULLY STATIC, self-contained HTML (server-side inline SVG — no script, no fetch,
   works offline): accounts + quota bars + sparklines, the activity calendar, providers.
   DELIBERATELY excludes all private content (session cwds/previews, keepsakes, the memory
   constellation); `--anon` also masks emails + account/provider names. Browser-verified;
   `test/panel.test.js` asserts no session/keepsake content ever leaks into the file.
-- **G9 — TUI** (already in E5): `keyflip ui`, keyboard-only (no mouse), full-screen switcher +
-  usage sparklines + session search.
+- **G9 ✅ SHIPPED** — TUI (already in E5): `keyflip ui` (`src/tui.js`), keyboard-only (no mouse),
+  full-screen switcher + usage bars + provider usage view (`u`) + fleet view (`f`) + searchable
+  command palette (`p`).
 
-Recommended core four to start: **G1 (panel)** + **G3 (status line, cheapest)** +
-**G2 (VS Code)** + **G4 (tray, if we accept the daemon exception)**; G5/G6 as enhancers.
+> **Superseded:** G1, G3, G4, G6, G8, G9, and G2 (VS Code v0.3.0 + JetBrains v0.3.0 build/tests) have
+> shipped; G7, G5's remaining maps, and G2's sessions tree are not planned.
 
 ---
 
@@ -934,6 +1011,10 @@ normalization) — all device-gated. See `docs/MULTI-AGENT-STATE.md`.
 > (I1 next), then come back to J.
 
 ### K — FLEET: multi-machine control plane ✅ (2026-07-07)
+
+> **Superseded (daemon rule):** keyflip now runs one user-owned launchd supervisor (`keyflipd`,
+> `dev.keyflip.daemon`); fleet itself still uses pull-on-`push` via the shared rendezvous folder.
+
 "Manage every associated keyflip from one screen." keyflip isn't a daemon, so the fleet
 coordinates through a **shared rendezvous folder** (Dropbox/iCloud/WebDAV/synced dir) where every
 file is encrypted with the fleet passphrase (`sync.encrypt`). `src/fleet.js`:
@@ -1049,6 +1130,8 @@ long-lived interactive listeners (`transfer serve`, the TUI `menu`/`panel`, `onb
 CLI-only by design.
 
 **Remaining backlog (tracked, not yet built):**
+> **Superseded:** Most items below shipped in Waves 1–4 and the December 2026 chain; E2 is not
+> planned. See [TODO.md](TODO.md) for what remains open.
 - **Domain features (P2/M–L):** account groups/tags (scoped `next` rotation), spend/quota budgeting +
   alerts, import from `.env`/password managers, team/shared credential pool, shell auto-activation of
   a directory pin, biometric/session-TTL unlock.
@@ -1085,7 +1168,11 @@ violations); 946 tests, 0 fail.**
 op://, exec cwd, symlink fail-open, proto) · wave-3 (3: swarm TOFU→RCE, applyExec fail-open, surface
 ANSI). E2 (`keyflip serve`) folded into the existing failover proxy; E3 covered by router.
 
-**Still open (by design):** license paywall enforcement (wired at productization launch) · JetBrains
+**Still open (by design):**
+> **Superseded:** Website, admin panel, and JetBrains v0.3.0 (builds, 16/16 tests) subsequently
+> shipped; see [TODO.md](TODO.md) for remaining owner and device-gated steps.
+>
+> (Historical note:) license paywall enforcement (wired at productization launch) · JetBrains
 plugin · device-gated Windows/Linux real-install validation + native tray + SSO live · productization
 infra (payment/issuer/site — needs the business decisions in PRODUCTIZATION.md).
 
@@ -1131,12 +1218,16 @@ infra (payment/issuer/site — needs the business decisions in PRODUCTIZATION.md
   real SSO/2FA org remains (see docs/ENTERPRISE-SSO.md checklist) — org-gated, no code gap.
 - Config wiring completed (commit 4ae944f): ui.color + usage.cacheTtlSeconds — every schema key now consumed.
 
-### In progress
-- JetBrains extension (new artifact; VS Code extension already shipped as vscode-keyflip v0.3.0) — building.
+### JetBrains extension — ✅ SHIPPED (v0.3.0)
+- JetBrains plugin (`jetbrains-keyflip` v0.3.0) shipped: `./gradlew buildPlugin` builds
+  `build/distributions/jetbrains-keyflip-0.3.0.zip` and `./gradlew test` passes 16/16 (VS Code
+  extension `vscode-keyflip` v0.3.0 already shipped). Live `runIde` GUI click-through and
+  Marketplace publishing need a human.
 
 ### Still needs the user's hardware (cannot verify in this environment)
 - Linux/Windows app-auth against a real Claude desktop app; Linux tray rendering in Argos/kargos;
-  SSO login on a real org; JetBrains plugin compiled + run in IntelliJ.
+  SSO login on a real org; JetBrains live `runIde` click-through in IntelliJ (build and 16/16 tests
+  already pass).
 
 Original plan below (for reference):
 
@@ -1169,6 +1260,10 @@ cloud sync + conflict + team/policy. Positioning: "AI coding tools change. Your 
 ---
 
 ## Session 2026-07-13 — SHIPPED (control plane + monitoring + lifecycle + brain)
+
+> **Superseded (status):** Commits below were pushed to `origin/main`, the website and admin panel
+> shipped, JetBrains v0.3.0 builds and passes 16/16 tests, and Kiro sessions are now read natively
+> by `conv`.
 
 All items below are built, adversarially-reviewed, fixed, tested (full suite ~1275 pass / 0 fail; 145 MCP
 tools, 0 readOnlyHint/confirm invariant violations), and committed to `main` (NOT pushed — awaiting the
@@ -1230,3 +1325,44 @@ surface-snapshot) owner-approved (`1ba2000`).
 (`33e1cc7`); Linux app-auth + Linux tray (Argos/kargos) (`21e08f2`, `ea26faf`); SSO org-login wiring. All
 need real hardware/accounts to validate (Linux/Win app-auth, `./gradlew test`/`runIde`, live SSO, live
 Gemini brain round-trip, Windsurf/Kiro session-import formats).
+
+---
+
+## December 2026 chain — SHIPPED (on `main`, after v1.7.3)
+
+All items below landed on `main` (see `CHANGELOG.md` `[Unreleased]` and `git log --merges`):
+
+- **`keyflipd` (`dev.keyflip.daemon`):** ONE user-owned launchd supervisor started and stopped by
+  command (`keyflip daemon start|stop|status|logs|ui|notices|clear|run`), supervising the refresh
+  daemon, `refresh --all --due`, runner, agent loop, usage readers, and scheduled `conv index`, plus
+  keyflip's own agent model chain (`agent.models`), `SKILL.md` task loop (`skills/agent/`),
+  `needs-human` notices, and read-only loopback UI (`src/keyflipd.js`, `src/daemoncli.js`,
+  `src/agentmodel.js`, `src/needshuman.js`, `src/kfagent/skills.js`, `src/kfagent/toolloop.js`,
+  `docs/agent-harness.md`).
+- **Runner & ledger:** `keyflip run --owner <tool>:<name> -- <cmd>` (process-group isolation outside
+  agent apps, critical-section tracking, job re-adoption), `keyflip ledger`, and `keyflip state`
+  (`src/runner.js`, `src/ledger.js`, `src/kfstate.js`).
+- **Pacing & quota rotation:** `keyflip pace`, `keyflip run --account auto` (`CLAUDE_CONFIG_DIR`
+  per-account isolation, `--strategy use-it-or-lose-it`, `--attach` stdio mode), `keyflip pools history`,
+  and `keyflip agent run` (`src/pace.js`, `src/accountdir.js`, `src/pools.js`, `src/kfsupervisor.js`).
+- **Unified quota & provider usage panel:** `keyflip quota --all [--live] [--json|--xbar]`, `keyflipd`
+  `GET /v1/usage` and `GET /v1/pace`, SwiftBar/xbar menu-bar plugin (`menubar/keyflip.2m.sh`,
+  `docs/panel.md`), CodexBar CLI reader, and keysmith + EVREN `x-ratelimit-*` readers
+  (`src/quotatable.js`, `src/usagepanel.js`).
+- **Login health & capture protection:** `keyflip health`, `keyflip renew --long-lived`,
+  `keyflip restore-capture`, never overwriting a working capture with an unauthenticated one, and
+  15-minute refresh passes (`src/loginhealth.js`, `src/capturekeep.js`).
+- **Switch gate & autonomous desktop switches:** `src/switchgate.js` waits for critical jobs on
+  every app-quitting switch and wakes owners afterwards; autonomous `--only app` switches (`src/desktoprestart.js`,
+  `src/desktophold.js`, `src/handover.js`), `platform.quitClaude` confirmation handling, and
+  desktop-only process checks (`isDesktopAppUp`) so terminal CLI sessions no longer block desktop steps.
+- **Conversation writes, retention, plugin, skill split & reliability hardening:**
+  - `keyflip conv writes search|paths|status`, `keyflip conv file` (`src/convwrites.js`), and
+    `keyflip retention` (`src/retention.js`).
+  - Claude Code plugin (`plugin/keyflip`), split bundled skill (`skills/keyflip/` + `references/`),
+    `.nvmrc` pinned to Node 22, and Dependabot bumps (`eslint`, `lint-staged`, `@types/node`, `astro`,
+    `@astrojs/sitemap`).
+  - Reliability/security fixes: `txn.withRollback` never deletes an unreadable file, `atomicWrite`
+    never truncates on double fault and `HybridStore` preserves newer file copies, `failover` keeps
+    cleanup state on `settings.json` failure, malformed login code URLs fall back cleanly, and
+    Antigravity rejects path-escaping slugs and requires a number + `--force` for `remove`.
