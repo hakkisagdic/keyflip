@@ -51,7 +51,7 @@ async function withLock(ctx, onErr, fn) {
 
 // Only merge into the app store while the app is actually closed.
 function consolidateSilent(ctx) {
-  if (appctl.isClaudeRunning(ctx.platform)) return { ok: false, merged: 0 };
+  if (appctl.isDesktopAppUp(ctx.platform)) return { ok: false, merged: 0 };
   return appsessions.consolidate(ctx);
 }
 
@@ -73,7 +73,7 @@ function wakeOwners(ctx, g) {
 }
 
 function switchDesktopSilent(ctx, name) {
-  if (appctl.isClaudeRunning(ctx.platform)) return { ok: false };
+  if (appctl.isDesktopAppUp(ctx.platform)) return { ok: false };
   const a = appauth.applyFromProfile(ctx, name);
   // A switch picked in the menu is manual: autoswitch must not undo it (desktophold.js).
   if (a && a.ok) desktophold.recordManual(ctx, name, { by: 'menu' });
@@ -138,7 +138,7 @@ function ask(rl, q) {
 
 async function switchInteractive(ctx, name, p, rl) {
   const managed = appctl.canManageApp(ctx.platform);
-  const running = managed && appctl.isClaudeRunning(ctx.platform);
+  const running = managed && appctl.isDesktopAppUp(ctx.platform);
   let gq = null;
   if (running) {
     const ans = await ask(rl, '  Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ');
@@ -154,7 +154,7 @@ async function switchInteractive(ctx, name, p, rl) {
     p('  Quitting Claude...');
     const quit = await appctl.quitClaude(ctx.platform);
     if (quit && quit.result !== 'closed') p('  ' + quit.message);
-    for (let i = 0; i < 40 && appctl.isClaudeRunning(ctx.platform); i++) {
+    for (let i = 0; i < 40 && appctl.isDesktopAppUp(ctx.platform); i++) {
       await delay(500);
     }
     // The desktop app is still up after a failed quit: switch nothing (the message above said so).
@@ -679,7 +679,7 @@ function runMenuKeys(ctx, io) {
 
     async function keysSwitch(name) {
       const managed = appctl.canManageApp(ctx.platform);
-      const running = managed && appctl.isClaudeRunning(ctx.platform);
+      const running = managed && appctl.isDesktopAppUp(ctx.platform);
       let gq = null;
       if (running) {
         const yes = await askYesNoKey('  Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ');
@@ -697,7 +697,7 @@ function runMenuKeys(ctx, io) {
         write('  Quitting Claude...\n');
         const quit = await appctl.quitClaude(ctx.platform);
         if (quit && quit.result !== 'closed') write('  ' + quit.message + '\n');
-        for (let i = 0; i < 40 && appctl.isClaudeRunning(ctx.platform); i++) {
+        for (let i = 0; i < 40 && appctl.isDesktopAppUp(ctx.platform); i++) {
           await delay(500);
         }
         // The desktop app is still up after a failed quit: switch nothing (the message above said so).
