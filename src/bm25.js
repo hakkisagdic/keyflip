@@ -48,9 +48,41 @@ function stem(w) {
   return w;
 }
 
+// Bump when tokenize()/stem() change what a text hashes to: the conversation index keeps
+// per-source token sidecars and regenerates them when its recorded version differs.
+const TOKEN_VERSION = 2;
+
+// Turkish folding for matching: ı İ ş Ş ğ Ğ ü Ü ö Ö ç Ç become their ASCII look-alikes, so a
+// query typed on a phone without the Turkish keyboard finds the dotted text and the other way
+// around. Every mapped character stays ONE character, so an index into fold(text) is an index
+// into text (the snippet code relies on that). toLocaleLowerCase('tr-TR') is the slow path and
+// is deliberately not used.
+const FOLD_MAP = {
+  ı: 'i',
+  İ: 'i',
+  ş: 's',
+  Ş: 's',
+  ğ: 'g',
+  Ğ: 'g',
+  ü: 'u',
+  Ü: 'u',
+  ö: 'o',
+  Ö: 'o',
+  ç: 'c',
+  Ç: 'c',
+};
+// eslint-disable-next-line no-control-regex
+const ASCII_ONLY = /^[\x00-\x7f]*$/;
+const FOLD_CHARS = /[ıİşŞğĞüÜöÖçÇ]/g;
+
+function fold(s) {
+  s = String(s == null ? '' : s);
+  if (ASCII_ONLY.test(s)) return s.toLowerCase();
+  return s.replace(FOLD_CHARS, (c) => FOLD_MAP[c]).toLowerCase();
+}
+
 function tokenize(s) {
-  return String(s || '')
-    .toLowerCase()
+  return fold(s)
     .split(/[^a-z0-9]+/)
     .filter((t) => t && t.length > 1 && !STOP.has(t))
     .map(stem);
@@ -102,4 +134,4 @@ function scores(docs, query) {
   return out;
 }
 
-export { K1, B, STOP, stem, tokenize, scores };
+export { K1, B, STOP, TOKEN_VERSION, fold, stem, tokenize, scores };
