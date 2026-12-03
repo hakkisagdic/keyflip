@@ -13,6 +13,7 @@ import * as sup from '../src/kfsupervisor.js';
 import * as pacecli from '../src/pacecli.js';
 import * as profiles from '../src/profiles.js';
 import * as ledger from '../src/ledger.js';
+import * as limitswitch from '../src/limitswitch.js';
 
 const NOW = Date.parse('2026-12-02T00:00:00Z');
 const DAY = 24 * 3600 * 1000;
@@ -871,7 +872,13 @@ test('long-lived: an attached run gets the token in the child env', async functi
 function writeRefreshStateFor(ctx, name, result) {
   fs.writeFileSync(
     path.join(ctx.configDir, 'refresh-state.json'),
-    JSON.stringify({ [name]: { lastAttemptAt: new Date(NOW - 3600 * 1000).toISOString(), lastResult: result } }),
+    JSON.stringify({
+      [name]: {
+        lastAttemptAt: new Date(NOW - 3600 * 1000).toISOString(),
+        lastResult: result,
+        deadForExpiresAt: NOW - 1000,
+      },
+    }),
   );
 }
 
@@ -904,6 +911,18 @@ test('dead login: deadLogin names an expired OAuth login whose refresh was rejec
   // a rejected refresh on a token that has not expired yet is not dead
   ctx.store.setProfile('dead', blob('dead', NOW + DAY));
   assert.strictEqual(accountdir.deadLogin(ctx, 'dead', { nowMs: NOW }), null);
+});
+
+test('dead login: a rejection recorded for an older login does not sink a newer saved login', function () {
+  const ctx = seedDead('dead');
+  ctx.store.setProfile('dead', blob('dead', NOW - 500)); // re-logged-in; expired again, never tried
+  assert.strictEqual(accountdir.deadLogin(ctx, 'dead', { nowMs: NOW }), null);
+  assert.strictEqual(accountdir.runnable(ctx, 'dead', { nowMs: NOW }), true);
+});
+
+test('dead login: limitswitch rank gives the reason', function () {
+  const r = limitswitch.rank([{ account: 'x', runnable: false, deadReason: DEAD_REASON }], 'other');
+  assert.ok(JSON.stringify(r).includes(DEAD_REASON));
 });
 
 test('dead login: with every reading missing, pace picks the account that can log in', async function () {

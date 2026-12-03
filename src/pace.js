@@ -368,12 +368,15 @@ async function readAccounts(ctx, opts) {
         resetSource = rolled !== ms ? 'estimated' : resets[name].source || 'last-known';
       }
     }
-    const deadReason = opts.deadReason ? opts.deadReason(name) : _accountdir.deadLogin(ctx, name, { nowMs: nowMs });
+    const login = opts.login ? opts.login(name) : _accountdir.loginKind(ctx, name);
+    let deadReason = null;
+    if (opts.deadReason) deadReason = opts.deadReason(name);
+    else if (!opts.runnable && login !== null) deadReason = _accountdir.deadLogin(ctx, name, { nowMs: nowMs });
     return {
       account: name,
-      runnable: opts.runnable ? opts.runnable(name) : _accountdir.runnable(ctx, name, { nowMs: nowMs }),
+      runnable: opts.runnable ? opts.runnable(name) : login !== null && !deadReason,
       deadReason: deadReason || null,
-      login: opts.login ? opts.login(name) : _accountdir.loginKind(ctx, name),
+      login: login,
       status: (info && info.status) || 'no reading',
       used: wk ? round(wk.pct) : null,
       fiveHour: fh ? round(fh.pct) : null,

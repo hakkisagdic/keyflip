@@ -154,6 +154,15 @@ function deadLogin(ctx, name, opts) {
   if (!st || st.tokenKind !== 'oauth') return null;
   if (typeof st.tokenExpiresAtMs !== 'number' || st.tokenExpiresAtMs > nowMs) return null;
   if (!st.lastRefresh || st.lastRefresh.result !== 'dead') return null;
+  // The rejection must be about THIS saved login: a newer one (after `keyflip login`) is untried.
+  let entry = null;
+  try {
+    entry = _oauth.readRefreshState(ctx)[name] || null;
+  } catch {
+    entry = null;
+  }
+  if (entry && typeof entry.deadForExpiresAt === 'number' && entry.deadForExpiresAt !== st.tokenExpiresAtMs)
+    return null;
   return name + ': saved login expired, refresh rejected (run: keyflip login ' + name + ')';
 }
 
