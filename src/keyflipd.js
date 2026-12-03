@@ -91,6 +91,16 @@ const PARTS = {
     does: "reads every provider's usage (CodexBar too, when installed) so `keyflip quota` and the panel stay current",
     args: ['quota', '--all', '--live', '--json'],
   },
+  'limit-watch': {
+    kind: 'periodic',
+    legacy: [],
+    every: function () {
+      return 1;
+    },
+    timeoutMin: 2,
+    does: 'run-to-limit: when the live CLI login hits its real usage limit, swap it to the next account (only when pace.switchOnLimit is on)',
+    args: ['limit', 'watch'],
+  },
   'conv-index': {
     kind: 'periodic',
     legacy: ['com.keyflip.conv-index'],

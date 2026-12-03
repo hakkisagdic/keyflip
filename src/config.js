@@ -373,6 +373,11 @@ SCHEMA['pace.reservePct'] = {
   max: 50,
   help: 'Weekly % kept back on every account; an account with this much or less left rests.',
 };
+SCHEMA['pace.switchOnLimit'] = {
+  type: 'bool',
+  default: false,
+  help: 'Run every account to its real usage limit: no % threshold or reserve (an account rests only at 100 %), and a usage-limit answer switches (headless jobs resume on the next account; the daemon and the StopFailure hook swap the CLI login). KEYFLIP_SWITCH_ON_LIMIT=1|0 overrides.',
+};
 SCHEMA['pace.jobBurnPctPerHour'] = {
   type: 'int',
   default: 2,

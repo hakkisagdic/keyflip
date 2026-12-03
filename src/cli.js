@@ -185,6 +185,7 @@ import * as _kfstate from './kfstate.js';
 import * as _switchgate from './switchgate.js';
 import * as _desktophold from './desktophold.js';
 import * as _pacecli from './pacecli.js';
+import * as _limitcli from './limitcli.js';
 import * as _daemoncli from './daemoncli.js';
 import * as _sessionedit from './sessionedit.js';
 import _child_process from 'child_process';
@@ -19157,6 +19158,7 @@ async function main(argv, injectedCtx) {
     'quota',
     'pools',
     'pace',
+    'limit',
     'exceptions',
   ];
   const skipNotice = JSON_MODE || helpOnly || cmd === undefined || NO_NOTICE.indexOf(cmd) !== -1;
@@ -19525,6 +19527,8 @@ async function dispatch(ctx, cmd, rest) {
         return cmdState(ctx, rest);
       case 'pace':
         return _pacecli.paceCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
+      case 'limit':
+        return _limitcli.limitCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
       case 'daemon':
         return _daemoncli.daemonCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
       case 'renew':

@@ -70,16 +70,34 @@ function cfgNum(ctx, key, def) {
   }
 }
 
+// Run-to-limit mode (FAB-2122): no percentage threshold moves work off an account; only a real
+// usage-limit answer (or a reading of 100 %) does. KEYFLIP_SWITCH_ON_LIMIT=1|0 wins over config
+// pace.switchOnLimit.
+function runToLimit(ctx, env) {
+  const v = (env || process.env).KEYFLIP_SWITCH_ON_LIMIT;
+  if (v !== undefined && v !== '') return /^(1|true|on|yes)$/i.test(String(v));
+  try {
+    return !!(ctx && ctx.configDir && _config.get(ctx, 'pace.switchOnLimit') === true);
+  } catch {
+    return false;
+  }
+}
+
 function settings(ctx, opts) {
   opts = opts || {};
   const s = {};
+  const limitMode = runToLimit(ctx, opts.env);
   Object.keys(DEFAULTS).forEach(function (k) {
     s[k] =
       typeof opts[k] === 'number'
         ? opts[k]
-        : ctx && ctx.configDir
-          ? cfgNum(ctx, 'pace.' + k, DEFAULTS[k])
-          : DEFAULTS[k];
+        : limitMode && (k === 'hardStopPct' || k === 'reservePct')
+          ? k === 'hardStopPct'
+            ? 100
+            : 0
+          : ctx && ctx.configDir
+            ? cfgNum(ctx, 'pace.' + k, DEFAULTS[k])
+            : DEFAULTS[k];
   });
   return s;
 }
@@ -917,6 +935,7 @@ export {
   DEFAULTS,
   STATE_FILE,
   settings,
+  runToLimit,
   statePath,
   readState,
   writeState,
