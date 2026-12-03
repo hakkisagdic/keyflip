@@ -120,3 +120,32 @@ test('waitForQuit returns at once while only a CLI runs; it still waits for the 
     assert.ok(Date.now() - t0 >= 500, 'waits for the app while it runs');
   });
 });
+
+test('isDesktopAppUp: the desktop-only question follows the test mode; off macOS it stays the broad check', function () {
+  withMode('cli', function () {
+    assert.strictEqual(appctl.isDesktopAppUp('darwin'), false);
+    assert.strictEqual(appctl.isDesktopAppUp('win32'), false);
+  });
+  withMode('running', function () {
+    assert.strictEqual(appctl.isDesktopAppUp('darwin'), true);
+  });
+  // No test mode: Windows and Linux cannot tell the app from a CLI, so they must not claim "app down"
+  // while the broad check says something is up.
+  const prev = process.env.KEYFLIP_TEST_CLAUDE;
+  delete process.env.KEYFLIP_TEST_CLAUDE;
+  try {
+    ['win32', 'linux'].forEach(function (p) {
+      assert.strictEqual(appctl.isDesktopAppUp(p), appctl.isClaudeRunning(p));
+    });
+  } finally {
+    if (prev !== undefined) process.env.KEYFLIP_TEST_CLAUDE = prev;
+  }
+});
+
+test('on win32 a CLI-only test mode never reports the app up, but switchDesktopLogin keeps refusing when the app runs', function () {
+  withMode('running', function () {
+    const s = setup();
+    s.ctx.platform = 'win32';
+    assert.deepStrictEqual(cli.switchDesktopLogin(s.ctx, 'A', {}), { ok: false });
+  });
+});

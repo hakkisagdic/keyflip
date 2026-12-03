@@ -836,7 +836,7 @@ const TOOLS = [
       try {
         // consolidate writes Claude's own session stores, so only the Claude app must be closed.
         // Other tools' instances do not touch these files.
-        const anyAppRunning = appctl.isDesktopAppRunning(ctx.platform);
+        const anyAppRunning = appctl.isDesktopAppUp(ctx.platform);
 
         if (!anyAppRunning) {
           const allProfiles = profiles.list(ctx.configDir);
@@ -2862,7 +2862,7 @@ const TOOLS = [
         }),
         planTotal: r.planTotal || 0,
         planTruncated: !!r.planTruncated,
-        appRunning: appctl.isDesktopAppRunning(ctx.platform),
+        appRunning: appctl.isDesktopAppUp(ctx.platform),
         note: 'nothing was written — the apply is keyflip_consolidate with confirm=true (app must be closed)',
       };
     },
@@ -2887,7 +2887,7 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      if (appctl.isDesktopAppRunning(ctx.platform))
+      if (appctl.isDesktopAppUp(ctx.platform))
         return { ok: false, reason: 'Claude still running — close the desktop app first' };
       const includeInstances = !args || args.include_instances !== false;
       let r;
@@ -3078,7 +3078,7 @@ const TOOLS = [
       } finally {
         l.release();
       }
-      if (!args.no_consolidate && !appctl.isDesktopAppRunning(ctx.platform)) {
+      if (!args.no_consolidate && !appctl.isDesktopAppUp(ctx.platform)) {
         try {
           appsessions.consolidate(ctx);
         } catch (e) {
@@ -5203,7 +5203,7 @@ const TOOLS = [
       const r = sessions.rebind(ctx, oldAbs, newAbs, { purgeOld: !!args.purge_old, force: !!args.force });
       if (!r.ok) throw new Error('rebind did not run: ' + (r.reason || 'unknown'));
       let patched = 0;
-      if (ctx.appDataDir && !appctl.isDesktopAppRunning(ctx.platform)) {
+      if (ctx.appDataDir && !appctl.isDesktopAppUp(ctx.platform)) {
         try {
           patched = sessions.rebindAppRegistry(ctx, oldAbs, newAbs).patched;
         } catch (e) {

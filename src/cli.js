@@ -803,13 +803,13 @@ async function rollbackToPrevious(ctx, scope, targetName) {
   }
   if (scope.app) {
     let quitForThis = false;
-    if (appctl.isDesktopAppRunning(ctx.platform) && appctl.canManageApp(ctx.platform)) {
+    if (appctl.isDesktopAppUp(ctx.platform) && appctl.canManageApp(ctx.platform)) {
       print('Quitting Claude to restore its login...');
       await quitClaudeApp(ctx);
       await waitForQuit(ctx);
       quitForThis = true;
     }
-    if (appctl.isDesktopAppRunning(ctx.platform)) {
+    if (appctl.isDesktopAppUp(ctx.platform)) {
       done.notes.push(
         "the desktop app is still on '" + targetName + "' — quit Claude and run: keyflip " + scope.app + ' --restart',
       );
@@ -1004,7 +1004,7 @@ async function cmdSwitch(ctx, rest) {
     // verify -> resume), whose quit answers Claude's own confirmation. A clone (`--instance`) is a separate
     // app with its own files and keeps the direct path below.
     if (!instanceUserDataDir) return await switchAppViaAgent();
-    const appRunning = appctl.isDesktopAppRunning(ctx.platform);
+    const appRunning = appctl.isDesktopAppUp(ctx.platform);
     let gq = null;
     if (appRunning) {
       if (!appctl.canManageApp(ctx.platform))
@@ -1104,7 +1104,7 @@ async function cmdSwitch(ctx, rest) {
   }
   logmod.log('switch requested -> ' + name);
 
-  const running = appctl.isClaudeRunning(ctx.platform);
+  const running = appctl.isDesktopAppUp(ctx.platform);
   const manage = appctl.canManageApp(ctx.platform);
 
   async function refreshIfNeeded() {
@@ -6166,7 +6166,7 @@ async function cmdTransfer(ctx, rest) {
       discovery: rest.indexOf('--no-discovery') === -1,
       onBundle: function (bundle) {
         const res = migrate.applyBundle(ctx, bundle, { force: force });
-        if (rest.indexOf('--no-consolidate') === -1 && !appctl.isDesktopAppRunning(ctx.platform)) {
+        if (rest.indexOf('--no-consolidate') === -1 && !appctl.isDesktopAppUp(ctx.platform)) {
           try {
             appsessions.consolidate(ctx);
           } catch (e) {
@@ -7290,7 +7290,7 @@ async function cmdChat(ctx, rest) {
       const flushable =
         (e && (e.code === 'cookies-not-flushed' || e.code === 'no-session')) || /403/.test(String(e && e.message));
       if (!flushable || as || !appctl.canManageApp(ctx.platform)) throw e;
-      if (!appctl.isDesktopAppRunning(ctx.platform)) throw e;
+      if (!appctl.isDesktopAppUp(ctx.platform)) throw e;
       if (!flushFirst) {
         if (!process.stdin.isTTY)
           throw new Error(e.message + ' (or re-run with --flush to let keyflip close and reopen the app for you)');
@@ -10783,7 +10783,7 @@ async function cmdSessionsRebind(ctx, rest) {
           : ''),
     );
   }
-  if (ctx.appDataDir && !appctl.isDesktopAppRunning(ctx.platform)) {
+  if (ctx.appDataDir && !appctl.isDesktopAppUp(ctx.platform)) {
     const reg = sessions.rebindAppRegistry(ctx, oldAbs, newAbs);
     if (reg.patched) print('  ↳ patched ' + reg.patched + ' desktop-app session record(s).');
   }
@@ -14340,7 +14340,7 @@ async function cmdStatus(ctx, rest) {
 function switchDesktopLogin(ctx, name, opts) {
   opts = opts || {};
   // Only touch config.json while the app is closed.
-  if (appctl.isDesktopAppRunning(ctx.platform)) return { ok: false };
+  if (appctl.isDesktopAppUp(ctx.platform)) return { ok: false };
   const a = appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
   // A person switched the main app by hand: autoswitch must not undo it (desktophold.js). A rollback
   // only puts back what was there and a clone is another app, so neither sets the hold.
@@ -14641,7 +14641,7 @@ function captureApp(ctx, nameArg, opts) {
 // A fresh login may only exist in the app's memory — Chromium flushes cookies on
 // a clean quit. Fix an incomplete capture by briefly closing the app.
 async function repairCookieCapture(ctx, name) {
-  if (!appctl.canManageApp(ctx.platform) || !appctl.isDesktopAppRunning(ctx.platform)) return 'incomplete';
+  if (!appctl.canManageApp(ctx.platform) || !appctl.isDesktopAppUp(ctx.platform)) return 'incomplete';
   if (!process.stdin.isTTY) return 'incomplete';
   const ok = await confirm(
     "Claude hasn't saved this fresh login to disk yet. Briefly close & reopen it to capture it? [y/N] ",
@@ -14651,7 +14651,7 @@ async function repairCookieCapture(ctx, name) {
   await quitClaudeApp(ctx);
   await waitForQuit(ctx);
   let status = 'incomplete';
-  if (!appctl.isDesktopAppRunning(ctx.platform)) {
+  if (!appctl.isDesktopAppUp(ctx.platform)) {
     const r = appauth.snapshotToProfile(ctx, name);
     status = (r.ok && r.cookies) || 'incomplete';
   }
@@ -15354,7 +15354,7 @@ async function cmdOnboard(ctx, rest) {
             );
         }
         // Sync chats across accounts (only possible while the app is closed).
-        if (!appctl.isDesktopAppRunning(ctx.platform)) consolidateAndReport(ctx);
+        if (!appctl.isDesktopAppUp(ctx.platform)) consolidateAndReport(ctx);
       }
     }
   } finally {
@@ -15930,7 +15930,7 @@ function fieldMergeLine(c, dry) {
 
 function consolidateAndReport(ctx) {
   // Never write into the app's session store while it is still open.
-  if (appctl.isDesktopAppRunning(ctx.platform)) return { ok: false, merged: 0, reason: 'Claude still running' };
+  if (appctl.isDesktopAppUp(ctx.platform)) return { ok: false, merged: 0, reason: 'Claude still running' };
   const c = appsessions.consolidate(ctx);
   if (c.ok && c.merged) print('  ↳ shared ' + c.merged + ' session pointer(s) so every account shows them all.');
   const fl = fieldMergeLine(c, false);
@@ -18025,7 +18025,7 @@ async function cmdConsolidate(ctx, rest) {
 
     for (;;) {
       try {
-        if (!appctl.isDesktopAppRunning(ctx.platform)) {
+        if (!appctl.isDesktopAppUp(ctx.platform)) {
           const c = await syncLocked();
           if (c.ok && c.merged)
             print(
@@ -18048,7 +18048,7 @@ async function cmdConsolidate(ctx, rest) {
   }
 
   // one-shot
-  if (!appctl.isDesktopAppRunning(ctx.platform)) {
+  if (!appctl.isDesktopAppUp(ctx.platform)) {
     const c = await syncLocked();
     if (c.ok)
       print(
@@ -18165,7 +18165,7 @@ async function quitClaudeApp(ctx) {
 async function waitForQuit(ctx, timeoutMs) {
   const deadline = timeoutMs || 20000;
   let waited = 0;
-  while (appctl.isDesktopAppRunning(ctx.platform) && waited < deadline) {
+  while (appctl.isDesktopAppUp(ctx.platform) && waited < deadline) {
     await sleep(500);
     waited += 500;
   }
@@ -18263,12 +18263,12 @@ async function logoutSurfaces(ctx, opts) {
 
   // Desktop app: quit it, sign it out, and — for a full close — leave it CLOSED.
   if (opts.desktop && ctx.appDataDir) {
-    const wasRunning = appctl.isDesktopAppRunning(ctx.platform);
+    const wasRunning = appctl.isDesktopAppUp(ctx.platform);
     if (wasRunning && appctl.canManageApp(ctx.platform)) {
       await quitClaudeApp(ctx);
       await waitForQuit(ctx);
     }
-    if (!appctl.isDesktopAppRunning(ctx.platform)) {
+    if (!appctl.isDesktopAppUp(ctx.platform)) {
       const r = appauth.signOutApp(ctx);
       if (r.ok) {
         print('  ' + style.ok('✓') + ' ' + (closeApps ? 'closed and ' : '') + 'signed out of the Claude desktop app.');
