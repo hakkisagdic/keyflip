@@ -7,6 +7,7 @@
 //   runner       service   `keyflip run serve`: the job runner and its critical locks
 //   agent        service   `keyflip agent run`: health, renewals, quota, pace, the model's advice, the
 //                          daily summary (its model comes from agentmodel.js, never a subscription)
+//   limit-watch  periodic  `keyflip limit watch` every minute: run-to-limit (FAB-2122), swaps the live CLI login at a real limit
 //   usage        periodic  `keyflip quota --all --live --json` every daemon.usageMinutes: every provider's
 //                          usage, CodexBar's CLI included when installed (the panel reads its cache)
 //   conv-index   periodic  `keyflip conv index …` every daemon.convMinutes (only when it was scheduled)
@@ -215,7 +216,7 @@ function pidAlive(pid) {
 
 /** The parts this daemon runs: daemon.parts, plus the optional ones `daemon start` folded in. */
 function partNames(ctx) {
-  const want = String(cfg(ctx, 'daemon.parts', 'refresh,refresh-due,runner,agent,usage'))
+  const want = String(cfg(ctx, 'daemon.parts', 'refresh,refresh-due,runner,agent,usage,limit-watch'))
     .split(',')
     .map(function (s) {
       return s.trim();
