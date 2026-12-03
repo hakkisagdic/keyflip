@@ -368,10 +368,15 @@ async function readAccounts(ctx, opts) {
         resetSource = rolled !== ms ? 'estimated' : resets[name].source || 'last-known';
       }
     }
+    const login = opts.login ? opts.login(name) : _accountdir.loginKind(ctx, name);
+    let deadReason = null;
+    if (opts.deadReason) deadReason = opts.deadReason(name);
+    else if (!opts.runnable && login !== null) deadReason = _accountdir.deadLogin(ctx, name, { nowMs: nowMs });
     return {
       account: name,
-      runnable: opts.runnable ? opts.runnable(name) : _accountdir.runnable(ctx, name),
-      login: opts.login ? opts.login(name) : _accountdir.loginKind(ctx, name),
+      runnable: opts.runnable ? opts.runnable(name) : login !== null && !deadReason,
+      deadReason: deadReason || null,
+      login: login,
       status: (info && info.status) || 'no reading',
       used: wk ? round(wk.pct) : null,
       fiveHour: fh ? round(fh.pct) : null,
@@ -404,6 +409,7 @@ function paceOne(r, o, s) {
   const row = {
     account: r.account,
     runnable: !!r.runnable,
+    deadReason: r.deadReason || null,
     login: r.login || null,
     used: r.used,
     left: r.used === null ? null : round(Math.max(0, 100 - r.used)),
@@ -553,7 +559,7 @@ function pick(rows, load, opts) {
   let best = null;
   let bestScore = -Infinity;
   rows.forEach(function (r) {
-    if (!r.runnable) return skipped.push(r.account + ': no saved CLI login');
+    if (!r.runnable) return skipped.push(r.deadReason || r.account + ': no saved CLI login');
     if (r.recommendation === 'rest') return skipped.push(r.account + ': rest (' + r.reason + ')');
     if (r.recommendation === 'unknown') return;
     const rate = st.rate && st.rate[r.account];
@@ -600,7 +606,7 @@ function eligible(rows, load, opts) {
   const ok = [];
   const skipped = [];
   rows.forEach(function (r) {
-    if (!r.runnable) return skipped.push(r.account + ': no saved CLI login');
+    if (!r.runnable) return skipped.push(r.deadReason || r.account + ': no saved CLI login');
     if (r.recommendation === 'rest') return skipped.push(r.account + ': rest (' + r.reason + ')');
     if (r.recommendation === 'unknown') return;
     const rate = st.rate && st.rate[r.account];

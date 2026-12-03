@@ -133,7 +133,9 @@ async function startOnAccount(ctx, f, cmd, deps) {
     account = String(f.account);
     if (!profiles.isValidName(account) || !profiles.exists(ctx.configDir, account))
       throw new Error("no saved account '" + account + "' (keyflip list)");
-    if (!accountdir.runnable(ctx, account))
+    const dead = accountdir.deadLogin(ctx, account, { nowMs: paceDeps.nowMs });
+    if (dead) throw new Error(dead);
+    if (!accountdir.runnable(ctx, account, { nowMs: paceDeps.nowMs }))
       throw new Error("account '" + account + "' has no saved CLI login — run 'keyflip add' while signed in to it");
     const p = await pace.pace(ctx, paceDeps);
     const row = p.accounts.filter(function (x) {

@@ -13,6 +13,7 @@ import * as sup from '../src/kfsupervisor.js';
 import * as pacecli from '../src/pacecli.js';
 import * as profiles from '../src/profiles.js';
 import * as ledger from '../src/ledger.js';
+import * as limitswitch from '../src/limitswitch.js';
 
 const NOW = Date.parse('2026-12-02T00:00:00Z');
 const DAY = 24 * 3600 * 1000;
@@ -863,4 +864,126 @@ test('long-lived: an attached run gets the token in the child env', async functi
     },
   });
   assert.strictEqual(seenEnv.CLAUDE_CODE_OAUTH_TOKEN, LL_TOKEN);
+});
+
+// ---- a saved login that expired and whose refresh was rejected is no login ----
+
+// The refresh state the refresh job keeps: <configDir>/refresh-state.json, one entry per account.
+function writeRefreshStateFor(ctx, name, result) {
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'refresh-state.json'),
+    JSON.stringify({
+      [name]: {
+        lastAttemptAt: new Date(NOW - 3600 * 1000).toISOString(),
+        lastResult: result,
+        deadForExpiresAt: NOW - 1000,
+      },
+    }),
+  );
+}
+
+function seedDead(result) {
+  const ctx = makeCtx();
+  profiles.write(ctx.configDir, { name: 'dead', oauthAccount: { emailAddress: 'dead@example.test' } });
+  ctx.store.setProfile('dead', blob('dead', NOW - 1000));
+  profiles.write(ctx.configDir, { name: 'fine', oauthAccount: { emailAddress: 'fine@example.test' } });
+  ctx.store.setProfile('fine', blob('fine'));
+  if (result) writeRefreshStateFor(ctx, 'dead', result);
+  return ctx;
+}
+
+function noReadings(accounts) {
+  const infos = {};
+  accounts.forEach(function (a) {
+    infos[a] = { status: 'no-creds', usage: null };
+  });
+  return { nowMs: NOW, infos: infos, history: [], jobs: [], desktopAccount: null };
+}
+
+const DEAD_REASON = 'dead: saved login expired, refresh rejected (run: keyflip login dead)';
+
+test('dead login: deadLogin names an expired OAuth login whose refresh was rejected, and nothing else', function () {
+  const ctx = seedDead('dead');
+  assert.strictEqual(accountdir.deadLogin(ctx, 'dead', { nowMs: NOW }), DEAD_REASON);
+  assert.strictEqual(accountdir.runnable(ctx, 'dead', { nowMs: NOW }), false);
+  assert.strictEqual(accountdir.deadLogin(ctx, 'fine', { nowMs: NOW }), null);
+  assert.strictEqual(accountdir.runnable(ctx, 'fine', { nowMs: NOW }), true);
+  // a rejected refresh on a token that has not expired yet is not dead
+  ctx.store.setProfile('dead', blob('dead', NOW + DAY));
+  assert.strictEqual(accountdir.deadLogin(ctx, 'dead', { nowMs: NOW }), null);
+});
+
+test('dead login: a rejection recorded for an older login does not sink a newer saved login', function () {
+  const ctx = seedDead('dead');
+  ctx.store.setProfile('dead', blob('dead', NOW - 500)); // re-logged-in; expired again, never tried
+  assert.strictEqual(accountdir.deadLogin(ctx, 'dead', { nowMs: NOW }), null);
+  assert.strictEqual(accountdir.runnable(ctx, 'dead', { nowMs: NOW }), true);
+});
+
+test('dead login: limitswitch rank gives the reason', function () {
+  const r = limitswitch.rank([{ account: 'x', runnable: false, deadReason: DEAD_REASON }], 'other');
+  assert.ok(JSON.stringify(r).includes(DEAD_REASON));
+});
+
+test('dead login: with every reading missing, pace picks the account that can log in', async function () {
+  const ctx = seedDead('dead');
+  const p = await pace.pace(ctx, noReadings(['dead', 'fine']));
+  assert.strictEqual(p.next.account, 'fine');
+  const row = p.accounts.filter((r) => r.account === 'dead')[0];
+  assert.strictEqual(row.runnable, false);
+  assert.strictEqual(row.deadReason, DEAD_REASON);
+});
+
+test('dead login: only the dead account -> no account, and the reason says how to fix it', async function () {
+  const ctx = seedDead('dead');
+  ctx.store.setProfile('fine', null);
+  const deps = noReadings(['dead']);
+  const p = await pace.pace(ctx, Object.assign({}, deps, { accounts: ['dead'] }));
+  assert.strictEqual(p.next.account, null);
+  assert.ok(p.next.reason.includes('saved login expired, refresh rejected (run: keyflip login dead)'), p.next.reason);
+  assert.ok(!p.next.reason.includes('no saved CLI login'));
+});
+
+test('dead login: the same under use-it-or-lose-it', async function () {
+  const ctx = seedDead('dead');
+  const both = await pace.pace(ctx, Object.assign(noReadings(['dead', 'fine']), { strategy: 'use-it-or-lose-it' }));
+  assert.strictEqual(both.next.account, 'fine');
+  const only = await pace.pace(
+    ctx,
+    Object.assign(noReadings(['dead']), { accounts: ['dead'], strategy: 'use-it-or-lose-it' }),
+  );
+  assert.strictEqual(only.next.account, null);
+  assert.ok(only.next.reason.includes('saved login expired, refresh rejected (run: keyflip login'), only.next.reason);
+});
+
+test('dead login: expired but never refreshed, refreshed, or failing transiently stays runnable; so does a long-lived one', async function () {
+  ['', 'ok', 'transient', 'refreshed'].forEach(function (result) {
+    const ctx = seedDead(result || null);
+    assert.strictEqual(accountdir.deadLogin(ctx, 'dead', { nowMs: NOW }), null, 'state: ' + (result || 'none'));
+    assert.strictEqual(accountdir.runnable(ctx, 'dead', { nowMs: NOW }), true);
+  });
+  const ctx = seedDead(null);
+  const p = await pace.pace(ctx, noReadings(['dead']));
+  assert.strictEqual(p.next.account, 'dead', 'expired and never tried still gets the job (the refresh may work)');
+  // a one-year token is not an OAuth login: a "dead" refresh entry cannot sink it
+  const ll = seedLogins({ yahoo: { long: true } });
+  writeRefreshStateFor(ll, 'yahoo', 'dead');
+  assert.strictEqual(accountdir.deadLogin(ll, 'yahoo', { nowMs: NOW }), null);
+  assert.strictEqual(accountdir.runnable(ll, 'yahoo', { nowMs: NOW }), true);
+});
+
+test('dead login: keyflip run --account <dead> fails at once with the reason', async function () {
+  const ctx = seedDead('dead');
+  let submitted = 0;
+  await assert.rejects(
+    runnercli.startOnAccount(ctx, { account: 'dead' }, ['true'], {
+      submit: async function () {
+        submitted++;
+        return {};
+      },
+      pace: noReadings(['dead', 'fine']),
+    }),
+    (e) => e.message === DEAD_REASON,
+  );
+  assert.strictEqual(submitted, 0);
 });
