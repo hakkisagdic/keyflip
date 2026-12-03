@@ -982,6 +982,11 @@ keyflip conv context "database migration"         # a ready-to-paste RAG block w
 keyflip conv show a7dc93d0                        # read one chat, noise stripped
 keyflip conv export --all --obsidian --out ~/Documents/Vault
 keyflip conv transfer a7dc93d0 --to codex         # a handoff bundle for another AI tool
+keyflip conv index --writes                       # also keep the masked inputs of file-writing tool calls (Write, Edit, heredocs)
+keyflip conv writes search "MAVIKEDI-4711"        # which file did an agent write that text into, and when
+keyflip conv writes paths                         # every file an agent wrote, with its write count
+keyflip conv file ./notes.md --history            # every recorded write of that file, in time order
+keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuild it as of a moment
 ```
 
 - **Cursor: one conversation per composer, never one per database file.** A single `state.vscdb` holds
@@ -1085,6 +1090,25 @@ keyflip conv transfer a7dc93d0 --to codex         # a handoff bundle for another
   the index — that is `keyflip_conv_index`, confirm-gated, like `keyflip_conv_export`). Snippets and
   context blocks are secret-masked before they reach an agent transcript, and the index path is reported
   relative to the state dir, never as your home path.
+- **What agents wrote to files: search and recover (`conv writes`, `conv file`).** With
+  `conv.writes.enabled` on (default **off**) or `conv index --writes`, keyflip keeps the inputs of
+  file-writing tool calls from Claude Code sessions and their sub-agents (Write, Edit, MultiEdit,
+  NotebookEdit, and Bash heredocs, `tee`, `sed -i`, `python`/`node` writes) under
+  `conv-index/writes/`, secret-masked, capped at 64 KiB per body and never including tool results.
+  Skip sensitive projects with `conv.writes.exclude`. Reading it back is read-only and never builds the store:
+  `conv writes search "<text>" [--path <fragment>] [--since <ISO|7d>]` matches the masked bodies and the
+  one-line summaries ("wrote 120 lines to <path>") and prints path, time, session, a sub-agent mark, tool and
+  an excerpt of at most 400 characters; `conv writes paths` and `conv writes status` list the files and the
+  store. `conv file <path>` rebuilds a file by replaying its events in order: a Write sets the content, an
+  Edit applies old → new, a `>>` appends; `sed -i`, `python` and `node` writes are listed as "not replayable"
+  and an edit whose old text is not found is reported as a gap. The answer carries `confidence`: `full` only
+  when the chain starts at a Write and every step applied unmasked, otherwise `partial` with the reasons
+  (a masked secret, a body cut at the cap, a missing step). `--at <ISO>` rebuilds the file as of that moment,
+  `--history` lists every recorded write (time, session, tool, size, sub-agent mark), and `--out <file>`
+  writes the result with mode 0600 and refuses to overwrite without `--force`. The text goes to stdout alone;
+  the verdict goes to stderr. Secrets are masked in the store and once more on the way out. Over MCP,
+  read-only `keyflip_conv_writes` (`action` = `search` or `paths`) returns path, time, session id, tool and an
+  excerpt of at most 400 characters, never a full body.
 - **Profanity filter (`conv.profanityFilter`, default `on`).** Before conversation chunks, titles, and
   embeddings are written, `keyflip` replaces Turkish and English profanity locally with `[…]` so RAG
   blocks (`keyflip conv context`) and vectors stay clean without touching your original transcripts on

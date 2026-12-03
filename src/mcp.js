@@ -115,6 +115,7 @@ import * as _fsutil from './fsutil.js';
 import * as _secretmask from './secretscan.js';
 import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
+import * as _convwrites from './convwrites.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
 import * as _quotatable from './quotatable.js';
@@ -2095,6 +2096,60 @@ const TOOLS = [
         dir: statePathForAgent(ctx, st.dir),
         hints: st.exists ? convHint() : { build: 'keyflip_conv_index with confirm=true' },
       });
+    },
+  },
+  {
+    name: 'keyflip_conv_writes',
+    title: 'Search or list the files agents wrote',
+    description:
+      'Find what agents wrote to files, from the masked write-input store (Claude Code sessions and sub-agents: Write, Edit, MultiEdit, NotebookEdit and file-writing Bash). `action:"search"` matches `query` against the masked bodies and the one-line summaries and returns, per hit, the file path, time, session id, sub-agent mark, tool and an excerpt of at most 400 characters (never a full body, secrets already masked); `path` narrows to a path fragment and `since` to e.g. 7d or an ISO date. `action:"paths"` lists every recorded file with its write count and first/last time. Read-only: it does NOT build the store — it exists only after `keyflip conv index --writes` (or conv.writes.enabled) has run, so when it says there is none, ask the user. To rebuild a file\'s content, the user runs `keyflip conv file <path>`.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['search', 'paths'], description: 'search = find text; paths = list files.' },
+        query: { type: 'string', description: 'Text to find (required for action=search); case-insensitive.' },
+        path: { type: 'string', description: 'Only files whose path contains this fragment.' },
+        since: { type: 'string', description: 'Only writes newer than e.g. 7d, 12h or 2026-10-01 (search only).' },
+        limit: { type: 'integer', description: 'Default 20 for search and 50 for paths, max 500.' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      const a = args || {};
+      if (a.action === 'paths') {
+        const limit = Math.max(1, Math.min(500, Number(a.limit) || 50));
+        const rows = _convwrites.paths(ctx, { path: a.path });
+        return {
+          total: rows.length,
+          paths: rows.slice(0, limit).map(function (r) {
+            return { path: r.path, events: r.events, firstTs: r.firstTs, lastTs: r.lastTs, secretFile: !!r.secretFile };
+          }),
+        };
+      }
+      if (a.action !== 'search') throw new Error('action must be "search" or "paths"');
+      const since = _convwrites.parseSince(a.since);
+      if (!since.ok) throw new Error(since.error);
+      const res = _convwrites.search(ctx, a.query, {
+        path: a.path,
+        sinceMs: since.ms,
+        limit: Math.max(1, Math.min(500, Number(a.limit) || 20)),
+      });
+      return {
+        total: res.total,
+        hits: res.hits.map(function (h) {
+          return {
+            path: h.path,
+            ts: h.ts,
+            session: h.session,
+            subagent: h.subagent,
+            agent: h.agent,
+            tool: h.tool,
+            excerpt: String(h.excerpt).slice(0, _convwrites.MAX_EXCERPT),
+          };
+        }),
+      };
     },
   },
   {

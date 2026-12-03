@@ -99,6 +99,7 @@ Read only the reference file that matches the user's request:
 | Switch flags (`--only`, `--browser`, `--rollback-on-fail`), tug-of-war, read-back | [references/switching.md](references/switching.md) |
 | Capture/onboard accounts (`onboard`, `setup`, `add`, `login`, `browser`, MCP overview) | [references/capture.md](references/capture.md) |
 | Search/read/index/resume chats across tools (`conv*`, `sessions`, `recall`, `dream`, `llm`, `chains`, `secrets`, `refresh --schedule`) | [references/conversations.md](references/conversations.md) |
+| Find or recover what agents wrote to files (`conv writes`, `conv file`) | [references/conv-writes.md](references/conv-writes.md) |
 | Third-party providers, relays, `provider fork`, `test --all`, `doctor`, `freshness` | [references/providers.md](references/providers.md) |
 | ChatGPT.app + Codex CLI shared login (`chatgpt`/`codex`) | [references/chatgpt-codex.md](references/chatgpt-codex.md) |
 | Command Code CLI + VS Code login (`commandcode`) | [references/command-code.md](references/command-code.md) |
