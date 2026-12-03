@@ -486,8 +486,8 @@ SCHEMA['agent.summaryHour'] = {
 };
 SCHEMA['daemon.parts'] = {
   type: 'string',
-  default: 'refresh,refresh-due,runner,agent,usage',
-  help: 'The parts keyflipd (dev.keyflip.daemon) runs: refresh, refresh-due, runner, agent, usage, conv-index. conv-index is added at `keyflip daemon start` when its own job was installed.',
+  default: 'refresh,refresh-due,runner,agent,usage,limit-watch',
+  help: 'The parts keyflipd (dev.keyflip.daemon) runs: refresh, refresh-due, runner, agent, usage, limit-watch, conv-index. limit-watch only acts while pace.switchOnLimit is on. conv-index is added at `keyflip daemon start` when its own job was installed.',
 };
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
