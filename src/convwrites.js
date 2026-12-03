@@ -22,7 +22,8 @@ const NOT_REPLAYABLE = {
 
 function maskForOutput(text) {
   const lined = secretscan.redactLines(String(text == null ? '' : text));
-  return secretscan.redactShapes(lined.text);
+  const shaped = secretscan.redactShapes(lined.text);
+  return Object.assign({}, shaped, { count: (lined.count || 0) + (shaped.count || 0) });
 }
 
 function escapeRegExp(s) {
@@ -40,7 +41,12 @@ function excerptAround(text, index, matchLen) {
     if (start + budget > src.length) start = src.length - budget;
   }
   const end = Math.min(src.length, start + budget);
-  let out = src.slice(start, end).replace(/\s+/g, ' ').trim();
+  // control characters (ESC sequences and the like) never reach the terminal
+  let out = src
+    .slice(start, end)
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '?')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (start > 0) out = ELLIPSIS + out;
   if (end < src.length) out = out + ELLIPSIS;
   return out.length > MAX_EXCERPT ? out.slice(0, MAX_EXCERPT) : out;
@@ -275,6 +281,9 @@ function history(ctx, query, opts) {
   const r = resolvePath(ctx, query, opts.cwd);
   if (r.error) return { error: r.error };
   const atMs = toMs(opts.at);
+  if (opts.at != null && opts.at !== '' && atMs == null) {
+    return { error: "unknown --at '" + opts.at + "' (use an ISO time)" };
+  }
   const all = writeindex.readEvents(ctx, r.row.path);
   const sel = eventsUpTo(all, atMs);
   return {
@@ -333,6 +342,13 @@ function recover(ctx, query, opts) {
   function blobOrNull(hash) {
     return hash ? writeindex.readBlob(ctx, hash) : null;
   }
+  // The store does not keep whether a heredoc delimiter was quoted: an unquoted one is expanded by the shell
+  // ($VAR, $(cmd), backticks), so the recorded text may differ from what reached the disk.
+  function noteShellExpansion(ev, body) {
+    if (ev.tool === 'Bash' && body != null && /[$`]/.test(body)) {
+      reasons.push('unquoted heredoc may have been expanded by the shell in the write at ' + tag(ev));
+    }
+  }
   function noteBody(ev) {
     if (ev.redacted > 0) reasons.push('masked ' + ev.redacted + ' secret(s) in the write at ' + tag(ev));
     if (ev.truncated) reasons.push('body cut at the 64 KiB store cap in the write at ' + tag(ev));
@@ -367,6 +383,7 @@ function recover(ctx, query, opts) {
       chainEvents = 1;
       applied = 1;
       noteBody(ev);
+      noteShellExpansion(ev, body);
     } else if (ev.kind === 'append') {
       chainEvents++;
       const body = blobOrNull(ev.blob);
@@ -381,6 +398,7 @@ function recover(ctx, query, opts) {
       content += body;
       applied++;
       noteBody(ev);
+      noteShellExpansion(ev, body);
     } else if (ev.kind === 'edit' || ev.kind === 'multiedit') {
       const steps =
         ev.kind === 'edit'

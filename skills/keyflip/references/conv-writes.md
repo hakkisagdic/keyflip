@@ -16,7 +16,7 @@ Code sessions and their sub-agents. Use them for "which file did an agent write 
   `keyflip conv writes paths`, `keyflip conv writes status`.
 - **Recovery is CLI only**: `keyflip conv file <path> [--history] [--at <ISO>] [--out <file>] [--force]`
   replays the events in order (Write sets, Edit applies old to new, `>>` appends). `confidence` is `full` only
-  when the chain starts at a Write and every step applied unmasked; otherwise `partial` with the reasons (a
+  when the chain starts at a Write (or an Edit with an empty old text that creates the file) and every step applied unmasked; otherwise `partial` with the reasons (a
   masked secret, a body cut at the cap, an edit whose old text was not found, a `sed -i`/`python` write it
-  cannot replay). Treat `partial` as a draft, never as the file on disk. `--out` writes mode 0600 and refuses to
+  cannot replay, a shell heredoc body containing `$` or a backtick, which an unquoted heredoc would have expanded). Treat `partial` as a draft, never as the file on disk. `--out` writes mode 0600 and refuses to
   overwrite without `--force`.

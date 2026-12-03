@@ -176,6 +176,7 @@ export function makeCmdConvWrites(deps) {
     if (out) {
       const file = path.resolve(out);
       const force = rest.indexOf('--force') !== -1;
+      if (!fs.existsSync(path.dirname(file))) return fail('could not write ' + file + ': the folder does not exist');
       try {
         if (force) fsutil.atomicWrite(file, res.content, 0o600);
         else fs.writeFileSync(file, res.content, { flag: 'wx', mode: 0o600 });

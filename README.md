@@ -1102,8 +1102,8 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   store. `conv file <path>` rebuilds a file by replaying its events in order: a Write sets the content, an
   Edit applies old → new, a `>>` appends; `sed -i`, `python` and `node` writes are listed as "not replayable"
   and an edit whose old text is not found is reported as a gap. The answer carries `confidence`: `full` only
-  when the chain starts at a Write and every step applied unmasked, otherwise `partial` with the reasons
-  (a masked secret, a body cut at the cap, a missing step). `--at <ISO>` rebuilds the file as of that moment,
+  when the chain starts at a Write (or an Edit with an empty old text that creates the file) and every step applied unmasked, otherwise `partial` with the reasons
+  (a masked secret, a body cut at the cap, a missing step, a shell heredoc body with `$` or a backtick that an unquoted heredoc would have expanded). `--at <ISO>` rebuilds the file as of that moment,
   `--history` lists every recorded write (time, session, tool, size, sub-agent mark), and `--out <file>`
   writes the result with mode 0600 and refuses to overwrite without `--force`. The text goes to stdout alone;
   the verdict goes to stderr. Secrets are masked in the store and once more on the way out. Over MCP,

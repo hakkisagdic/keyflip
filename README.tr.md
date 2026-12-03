@@ -1173,8 +1173,9 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   listeler. `conv file <yol>` bir dosyayı olaylarını sırayla yeniden oynatarak kurar: Write içeriği belirler,
   Edit eski → yeni uygular, `>>` ekler; `sed -i`, `python` ve `node` yazımları "yeniden oynatılamaz" diye
   listelenir, eski metni bulunamayan bir Edit ise boşluk olarak bildirilir. Yanıtta `confidence` alanı
-  vardır: `full` yalnızca zincir bir Write ile başlıyor ve her adım maskesiz uygulanıyorsa, aksi hâlde
-  nedenleriyle birlikte `partial` (maskelenmiş bir sır, sınırda kesilen bir gövde, eksik bir adım).
+  vardır: `full` yalnızca zincir bir Write ile (ya da dosyayı oluşturan, eski metni boş bir Edit ile) başlıyor ve her adım maskesiz uygulanıyorsa, aksi hâlde
+  nedenleriyle birlikte `partial` (maskelenmiş bir sır, sınırda kesilen bir gövde, eksik bir adım, `$` ya da ters tırnak içeren
+  bir kabuk heredoc gövdesi: tırnaksız heredoc kabukta genişletilirdi).
   `--at <ISO>` dosyayı o ana göre kurar, `--history` kayıtlı her yazımı listeler (zaman, oturum, araç, boyut,
   alt ajan işareti), `--out <dosya>` sonucu 0600 izniyle yazar ve `--force` olmadan üzerine yazmayı
   reddeder. Dosya metni yalnızca stdout'a, karar ise stderr'e gider. Sırlar depoda ve çıkışta bir kez daha

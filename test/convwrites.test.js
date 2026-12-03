@@ -412,6 +412,44 @@ test('--out writes mode 0600, refuses to overwrite without --force', function ()
   assert.strictEqual(asJson.out, path.join(home, 'j.txt'));
 });
 
+test('review fixes: unquoted heredoc with $ is partial, control chars are stripped, bad --at and --out folder are refused', function () {
+  const home = mkhome();
+  const target = PROJ + '/expand.txt';
+  session(home, PROJ, 'sess-exp', [
+    tool(
+      'x1',
+      '2026-02-01T10:00:00.000Z',
+      'Bash',
+      { command: 'cat > ' + target + ' <<EOF\nhome is $HOME and ESCNEEDLE \u001b[31mred\nEOF' },
+      PROJ,
+    ),
+  ]);
+  index(home);
+
+  const file = json(cli(home, ['conv', 'file', target, '--json']));
+  assert.strictEqual(file.confidence, 'partial');
+  assert.ok(
+    file.reasons.some((r) => /unquoted heredoc may have been expanded/.test(r)),
+    JSON.stringify(file.reasons),
+  );
+
+  // Control characters never reach the terminal through the excerpt.
+  const found = cli(home, ['conv', 'writes', 'search', 'ESCNEEDLE']);
+  assert.strictEqual(found.status, 0, found.stderr);
+  assert.strictEqual(found.stdout.indexOf('\u001b'), -1, 'ESC reached the terminal');
+
+  // --history --at nonsense fails like `conv file --at nonsense`.
+  const badAt = cli(home, ['conv', 'file', target, '--history', '--at', 'nonsense']);
+  assert.strictEqual(badAt.status, 1);
+  assert.match(badAt.stderr, /unknown --at/);
+
+  // --force does not create a missing folder.
+  const dest = path.join(home, 'no-such-dir', 'out.txt');
+  const forced = cli(home, ['conv', 'file', target, '--out', dest, '--force']);
+  assert.strictEqual(forced.status, 1);
+  assert.ok(!fs.existsSync(path.dirname(dest)), 'the missing folder was created');
+});
+
 test('a secret-file write has no stored body: nothing to rebuild, never an invented one', function () {
   const home = mkhome();
   const target = PROJ + '/.env';
