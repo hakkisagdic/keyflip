@@ -8,6 +8,7 @@ import * as autosw from '../src/autoswitch.js';
 import * as core from '../src/core.js';
 import * as config from '../src/config.js';
 import * as journal from '../src/kfagent/journal.js';
+import * as ledger from '../src/ledger.js';
 import * as dr from '../src/desktoprestart.js';
 import { makeCtx, writeClaude } from './helpers.js';
 
@@ -214,4 +215,43 @@ test('the injected request seam receives the action with its desktop-quota marke
   assert.strictEqual(seen[0].action.source, 'desktop-quota');
   assert.strictEqual(seen[0].action.email, null, 'names only, never an e-mail');
   assert.strictEqual(dr.readPending(ctx), null, 'the seam replaces the default writer');
+});
+
+test('limit: the app account is spent, the only other app-captured account is unreadable -> last-resort switch to it', async function (t) {
+  const ctx = accounts(t, 'a', ['a', 'b']); // c has no desktop login
+  config.set(ctx, 'autoswitch.appThreshold', '100');
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TB: 100 }) })); // a and c unreadable (401)
+  assert.strictEqual(r.desktop.state, 'requested');
+  assert.strictEqual(r.desktop.target, 'a');
+  assert.strictEqual(r.desktop.lastResort, true);
+  const pend = dr.readPending(ctx);
+  assert.strictEqual(pend.actions.length, 1);
+  assert.strictEqual(pend.actions[0].target, 'a');
+  assert.match(pend.actions[0].reason, /last resort/);
+  const led = ledger.query(ctx, { kind: 'desktop.switch' });
+  const evs = Array.isArray(led) ? led : led.events || led.rows || [];
+  assert.strictEqual(evs.length, 1);
+  assert.match(evs[0].reason, /last resort/);
+});
+
+test('limit: a readable account with room still wins over an unreadable one', async function (t) {
+  const ctx = accounts(t, 'c');
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TB: 100, TC: 20 }) })); // a unreadable
+  assert.strictEqual(r.desktop.target, 'c');
+  assert.notStrictEqual(r.desktop.lastResort, true);
+});
+
+test('limit: no account at all with a desktop login -> stay', async function (t) {
+  const ctx = accounts(t, 'a', ['b']);
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TB: 100 }) }));
+  assert.strictEqual(r.desktop.state, 'no-target');
+  assert.strictEqual(dr.readPending(ctx), null);
+});
+
+test('app account under 100% with a 100 threshold -> stay, an unreadable account is not touched', async function (t) {
+  const ctx = accounts(t, 'a');
+  config.set(ctx, 'autoswitch.appThreshold', '100');
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TB: 97 }) }));
+  assert.strictEqual(r.desktop.state, 'below');
+  assert.strictEqual(dr.readPending(ctx), null);
 });

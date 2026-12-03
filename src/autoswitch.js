@@ -398,6 +398,24 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     return effInfos[c.name].headroom > eff.headroom;
   });
   const over = label + ' (threshold ' + dThreshold + '%)';
+  // The CLI limit path's last resort (limitswitch.rank): the app's account is spent (nothing left) and no
+  // account has a readable headroom, so an app-captured account whose usage cannot be read (a long-lived
+  // inference token, such as yahoo) takes it. Saved profiles only: the paid API is never a candidate.
+  let lastResort = false;
+  if (!pool.length && eff.headroom <= 0) {
+    const blind = candidates
+      .filter(function (c) {
+        const info = effInfos[c.name];
+        return !(info && typeof info.headroom === 'number') && breaker.isAvailable(ctx, c.name, { nowMs: opts.nowMs });
+      })
+      .sort(function (a, b) {
+        return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+      });
+    if (blind.length) {
+      pool.push(blind[0]);
+      lastResort = true;
+    }
+  }
   if (!pool.length) {
     return result(
       'no-target',
@@ -456,7 +474,7 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     kind: 'account',
     target: picked.name,
     email: null,
-    reason: 'app quota',
+    reason: lastResort ? 'app quota; usage unreadable, last resort' : 'app quota',
     source: DESKTOP_SOURCE,
     from: app,
   };
@@ -486,10 +504,20 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     to: picked.name,
     reason: 'desktop app usage ' + Math.round(100 - eff.headroom) + '% >= threshold ' + dThreshold,
   });
+  _ledger.append(ctx, {
+    kind: 'desktop.switch',
+    tool: 'claude',
+    surface: 'app',
+    account: picked.name,
+    owner: 'keyflip:autoswitch',
+    result: 'requested',
+    reason:
+      app + ' -> ' + picked.name + ': ' + over + (lastResort ? '; usage unreadable; last resort' : '; most headroom'),
+  });
   return result(
     'requested',
-    { target: picked.name },
-    over + ' → switch to ' + picked.name + ' requested; ' + agentNote,
+    { target: picked.name, lastResort: lastResort },
+    over + ' → switch to ' + picked.name + (lastResort ? ' (last resort)' : '') + ' requested; ' + agentNote,
   );
 }
 
