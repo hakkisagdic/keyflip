@@ -188,6 +188,7 @@ test(
     const dry = runCli(home, ['antigravity', 'remove', '1']);
     assert.strictEqual(dry.status, 1, dry.stderr);
     assert.match(dry.stdout + dry.stderr, /--force/);
+    assert.match(dry.stdout + dry.stderr, /Would remove Antigravity account/);
     assert.ok(fs.existsSync(path.join(base, 'alpha')) && fs.existsSync(path.join(base, 'beta')));
 
     const bad = runCli(home, ['antigravity', 'remove', '../..', '--force']);
