@@ -18,6 +18,7 @@ import * as _leakscan from './leakscan.js';
 import * as _chains from './chains.js';
 import * as _memory from './memory.js';
 import * as _profiles from './profiles.js';
+import * as _retention from './retention.js';
 import * as _threads from './threads.js';
 import * as _sessionage from './sessionage.js';
 import * as _instances from './instances.js';
@@ -93,6 +94,7 @@ async function diagnose(ctx, opts) {
   keepsakeCopiesCheck(ctx, add);
   chainsCheck(ctx, add);
   emptyProjectsCheck(ctx, add);
+  retentionCheck(ctx, add);
   quotaPressure(ctx, add);
   choreProvider(ctx, add);
   tokenRenewalCheck(ctx, add, opts);
@@ -748,6 +750,40 @@ function emptyProjectsCheck(ctx, add) {
         r.sidecarsOnly.length +
         ' sidecar-only key(s) kept — they hold content)',
     );
+}
+
+// An agent app that deletes its own transcripts leaves keyflip's index with text it can no longer
+// reopen. Claude Code is the one app with a documented, fixable setting (src/retention.js).
+function retentionCheck(ctx, add) {
+  let r;
+  try {
+    r = _retention.inspect(ctx, {});
+  } catch (e) {
+    return;
+  }
+  const claude = r.apps.filter(function (a) {
+    return a.id === 'claude-code';
+  })[0];
+  if (!claude || claude.state === 'unreadable' || !fs.existsSync(ctx.claudeDir)) return;
+  const delArr = r.apps.filter(function (a) {
+    return a.willDelete;
+  });
+  if (!delArr.length) return add('chat retention', true, claude.name + ' ' + claude.summary);
+  add(
+    'chat retention',
+    'warn',
+    delArr
+      .map(function (a) {
+        return a.name + ' ' + a.summary;
+      })
+      .join('; ') + ' (older transcripts are removed from disk and cannot be resumed)',
+    claude.willDelete ? 'keyflip retention fix --confirm' : 'keyflip retention',
+    {
+      apps: r.apps.map(function (a) {
+        return { id: a.id, state: a.state, days: a.days };
+      }),
+    },
+  );
 }
 
 function quotaPressure(ctx, add) {

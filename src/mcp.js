@@ -100,6 +100,7 @@ import * as _vault from './vault.js';
 import * as _license from './license.js';
 import * as _surface from './surface.js';
 import * as _handoff from './handoff.js';
+import * as _retention from './retention.js';
 import * as _transfer from './transfer.js';
 import * as _groups from './groups.js';
 import * as _importcreds from './importcreds.js';
@@ -7153,6 +7154,17 @@ const TOOLS = [
     annotations: RO,
     run: async function (ctx, args) {
       return { exceptions: _exceptions.list(ctx, { open: !!(args && args.open === true) }) };
+    },
+  },
+  {
+    name: 'keyflip_retention',
+    title: 'Which apps delete their own chat history',
+    description:
+      'Read-only report of the settings that make agent apps delete their own conversation files: per app (Claude Code, Codex, Kiro, Cursor, opencode, Gemini CLI, Copilot, Qoder, Command Code) the current value, the default, whether history older than N days will be deleted, any project-level override, and the vendor doc URL. Apps with no documented auto-delete setting say so. Never changes anything; the one fix (Claude Code cleanupPeriodDays) is CLI only: keyflip retention fix --confirm.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: RO,
+    run: async function (ctx) {
+      return _retention.inspect(ctx, { cwd: process.cwd() });
     },
   },
 ];

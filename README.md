@@ -248,6 +248,8 @@ keyflip migrate export <file> # bundle accounts + providers + transcripts + memo
                               #   or --agent-config-secrets to carry the REAL keys between your own machines (encrypt it!)
 keyflip agents                # list other agents' memory + config keyflip can carry (Cursor/Gemini/Codex/Copilot/opencode/Aider; secrets redacted)
 keyflip settings [show|get <k>|set <k> <v>]   # view/edit ~/.claude/settings.json (rides `migrate` to other machines)
+keyflip retention [--json]    # which apps delete their own chat history, and after how long (Claude Code: 30 days by default)
+keyflip retention fix [--confirm]   # Claude Code: set cleanupPeriodDays to 36500 (plan only without --confirm; backup first)
 keyflip migrate import <file> # MERGE that bundle into this machine (union; --force overwrites)
                               #   file bundles STREAM (metadata first, then 128 KiB transcript chunks;
                               #   per-record AES-256-GCM with --passphrase-file) — large histories are fine
@@ -1128,6 +1130,37 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   `keyflip conv forget <id> --confirm` (CLI only; without `--confirm` it prints what it would remove and
   changes nothing; the source file is never touched). `keyflip config set conv.keepDeleted off` restores
   removal for sources that go missing from then on.
+
+### Will the app delete its own chats? (`retention`)
+
+Claude Code deletes transcripts older than `cleanupPeriodDays` (default **30 days**) from
+`~/.claude/projects`. keyflip's index keeps the text of a deleted conversation, but the original
+transcript is gone and `claude --resume` cannot reopen it. `keyflip retention` shows where that
+happens and fixes the one setting that is documented:
+
+```bash
+keyflip retention [--json]            # per app: current value, default, deletes after N days?, doc URL
+keyflip retention fix                 # print the plan, write nothing
+keyflip retention fix --confirm       # Claude Code: set cleanupPeriodDays to 36500 in ~/.claude/settings.json
+```
+
+- **One row per app keyflip reads chats from.** Claude Code reports `deletes after 30 days (default)` or its
+  configured value, the user settings file it lives in, any project-level override
+  (`<project>/.claude/settings.json`, `settings.local.json`; reported only) and
+  `desktopSessionCleanupPeriodDays` when present (reported only; Desktop and Cowork sessions are exempt by
+  default). The vendor documents are
+  [settings reference](https://code.claude.com/docs/en/settings-reference#cleanupperioddays) and
+  [claude directory](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically).
+  Codex, Kiro, Cursor, opencode, Gemini CLI, Copilot, Qoder and Command Code say `no auto-delete known`: no
+  documented auto-delete setting was found on 2026-12-03, so they have no fix and no invented key.
+- **`fix` writes one key, only with `--confirm`.** It takes the same `claude-settings` lock as
+  `keyflip settings`, copies the file to `<config dir>/backups/` first, writes atomically, keeps every other
+  key, the indentation, the trailing newline and the file mode, and reads the result back. A settings file
+  that is not valid JSON is refused and left untouched. A value that already keeps a year or more is never
+  lowered. Claude Code reads the setting at startup; sessions already running keep the old value.
+- **keyflip never writes or deletes any app's conversation files here.** `keyflip doctor` warns (`chat
+  retention`) while any app will delete history: for Claude Code, the key missing or below 365.
+- MCP: read-only `keyflip_retention` (inspect only; there is no fix tool, by design).
 
 ## Context Layer — portable project memory (`.keyflip/`)
 

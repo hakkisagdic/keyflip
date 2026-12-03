@@ -239,6 +239,8 @@ import CommandReference from '../../components/CommandReference.astro';
           { cmd: 'keyflip commandcode status|list|capture|switch|backups|restore|remove', desc: 'Save/switch the one ~/.commandcode/auth.json shared by the cmd CLI and its VS Code extension; status flags an exported COMMAND_CODE_API_KEY (which overrides the file) and a cmd installed under a version-managed Node' },
           { cmd: 'keyflip agents', desc: 'List other agents memory + config keyflip can carry' },
           { cmd: 'keyflip settings show|get|set', desc: 'View/edit ~/.claude/settings.json' },
+          { cmd: 'keyflip retention [--json]', desc: 'Which agent apps delete their own chat history and after how long: current value, default, any project override, doc URL. Claude Code deletes after 30 days by default; the other apps say no auto-delete known. Read-only' },
+          { cmd: 'keyflip retention fix [--confirm]', desc: 'Claude Code only: set cleanupPeriodDays to 36500 in ~/.claude/settings.json. Without --confirm it prints the plan and writes nothing; with it, backup first, every other key, the indent and the file mode kept, invalid JSON refused' },
           { cmd: 'keyflip surfaces', desc: 'Detect other AI tools on this machine' },
           { cmd: 'keyflip codexbar', desc: 'Bridge to CodexBar usage monitor' },
         ]} />

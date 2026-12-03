@@ -130,6 +130,7 @@ import * as _qr from './qr.js';
 import * as _lan from './lantransfer.js';
 import { makeCmdFleet } from './cmd/fleet.js';
 import { makeCmdConvWrites, CONV_WRITES_USAGE } from './cmd/convwrites.js';
+import { makeCmdRetention } from './cmd/retention.js';
 import * as _relayserver from './relayserver.js';
 import * as _rt from './relaytransfer.js';
 import * as _panel from './panel.js';
@@ -416,6 +417,9 @@ function usage() {
   print('                                 block, export to Obsidian/MD/HTML/JSON, hand off to another AI tool');
   print(
     '  keyflip settings [show | get <k> | set <k> <v>]   view/edit ~/.claude/settings.json (rides `migrate` to other machines)',
+  );
+  print(
+    '  keyflip retention [fix --confirm]   which apps delete their own chat history, and after how long; fix Claude Code',
   );
   print('  keyflip statusline install     show the active account + quota in the Claude Code prompt (status line)');
   print(
@@ -9624,6 +9628,14 @@ function convReportText(ctx, r) {
   }
   return line;
 }
+const cmdRetention = makeCmdRetention({
+  fail,
+  getJsonMode: () => JSON_MODE,
+  getStyle: () => style,
+  jsonOut,
+  print,
+  withLock,
+});
 const cmdConvWrites = makeCmdConvWrites({
   fail,
   flagVal,
@@ -19526,6 +19538,8 @@ async function dispatch(ctx, cmd, rest) {
               'claude-settings',
             )
           : cmdSettings(ctx, rest);
+      case 'retention':
+        return cmdRetention(ctx, rest);
       case 'statusline':
         return rest[0] === 'install' || rest[0] === 'uninstall' || rest[0] === 'remove'
           ? withLock(
