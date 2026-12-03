@@ -392,8 +392,13 @@ function isRunnerProcess(r, deps) {
     if (m) info = { ageSec: etimeSec(m[1]), command: m[2] };
   }
   if (!info || !/\brun\s+serve\b/.test(info.command)) return false;
-  if (r.startedAtMs && info.ageSec !== null && Math.abs(Date.now() - info.ageSec * 1000 - r.startedAtMs) > 5000)
-    return false;
+  // The record is written when the serve loop starts, which can be well after the process started (keyflipd
+  // starts its parts in turn, slower under load: 35 s was seen on 3 Dec). A reused pid started AFTER the record,
+  // so only that direction needs to be tight; allow up to 5 min for the record to follow the process start.
+  if (r.startedAtMs && info.ageSec !== null) {
+    const procStartMs = Date.now() - info.ageSec * 1000;
+    if (procStartMs > r.startedAtMs + 5000 || r.startedAtMs - procStartMs > 300000) return false;
+  }
   return true;
 }
 
