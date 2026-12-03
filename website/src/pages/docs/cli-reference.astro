@@ -138,6 +138,10 @@ import CommandReference from '../../components/CommandReference.astro';
           { cmd: 'keyflip conv show <id|prefix|title> [--format md|html|json]', desc: 'Read one conversation, harness noise stripped — and which account wrote it (stated by you, or inferred from the switch timeline with its confidence and reason)' },
           { cmd: 'keyflip conv export --all [--obsidian] --out <dir>', desc: 'Export every chat as MD/HTML/JSON or an Obsidian vault (owned notes, conflict copies, never overwrites your edits)' },
           { cmd: 'keyflip conv transfer <id> --to claude|codex|kiro|cursor|opencode|windsurf|gemini|copilot|aider|generic', desc: 'Handoff bundle (CONTINUE.md + conversation.json) for another AI tool — no store is modified' },
+          { cmd: 'keyflip conv index --writes', desc: 'Also keep the masked inputs of file-writing tool calls (Write, Edit, MultiEdit, NotebookEdit, Bash heredocs) under conv-index/writes/ — off by default (conv.writes.enabled); conv.writes.exclude skips sensitive projects' },
+          { cmd: 'keyflip conv writes search \"<text>\" [--path <fragment>] [--since <ISO|7d>] [--limit N]', desc: 'Find what an agent wrote to a file: path, time, session, sub-agent mark, tool and an excerpt of at most 400 characters. Read-only; secrets stay masked' },
+          { cmd: 'keyflip conv writes paths | status', desc: 'Every file an agent wrote with its write count, or the state of the write store' },
+          { cmd: 'keyflip conv file <path> [--history] [--at <ISO>] [--out <file> [--force]]', desc: 'Rebuild a file by replaying its recorded writes (Write sets, Edit applies, >> appends); confidence full or partial with reasons; --history lists every write; --out writes mode 0600' },
         ]} />
       </div>
 

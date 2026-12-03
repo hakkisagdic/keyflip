@@ -49,7 +49,7 @@ function readLines(filePath) {
 
 // References written after the split (new features): they have no pre-split counterpart, so the
 // parity checks (K2) skip them; links, size and install coverage (K3, K5) still apply.
-const POST_SPLIT_REFS = new Set(['runner-ledger.md', 'pacing.md']);
+const POST_SPLIT_REFS = new Set(['runner-ledger.md', 'pacing.md', 'conv-writes.md']);
 function listSplitRefFiles() {
   return listRefFiles().filter(function (f) {
     return !POST_SPLIT_REFS.has(path.basename(f));

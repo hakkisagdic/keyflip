@@ -137,6 +137,10 @@ import CommandReference from '../../../components/CommandReference.astro';
           { cmd: 'keyflip conv show <id|önek|başlık> [--format md|html|json]', desc: 'Tek sohbeti oku; araç gürültüsü ayıklanmış — hangi hesabın yazdığı da dahil (sizin söylediğiniz, ya da geçiş zaman çizelgesinden güven ve gerekçeyle tahmin edilen)' },
           { cmd: 'keyflip conv export --all [--obsidian] --out <dizin>', desc: 'Tüm sohbetleri MD/HTML/JSON olarak veya Obsidian vault\'a aktar (sahiplikli notlar, çakışma kopyaları, düzenlemelerin asla üzerine yazmaz)' },
           { cmd: 'keyflip conv transfer <id> --to claude|codex|kiro|cursor|opencode|windsurf|gemini|copilot|aider|generic', desc: 'Başka bir araca devir paketi (CONTINUE.md + conversation.json) — hiçbir aracın deposuna dokunmaz' },
+          { cmd: 'keyflip conv index --writes', desc: 'Dosya yazan araç çağrılarının (Write, Edit, MultiEdit, NotebookEdit, Bash heredoc) maskelenmiş girdilerini de conv-index/writes/ altında tut — varsayılan kapalı (conv.writes.enabled); conv.writes.exclude hassas projeleri atlar' },
+          { cmd: 'keyflip conv writes search \"<metin>\" [--path <parça>] [--since <ISO|7d>] [--limit N]', desc: 'Bir ajanın dosyaya ne yazdığını bul: yol, zaman, oturum, alt ajan işareti, araç ve en çok 400 karakterlik kesit. Salt okunur; sırlar maskeli kalır' },
+          { cmd: 'keyflip conv writes paths | status', desc: 'Ajanların yazdığı her dosya yazım sayısıyla, ya da yazım deposunun durumu' },
+          { cmd: 'keyflip conv file <yol> [--history] [--at <ISO>] [--out <dosya> [--force]]', desc: 'Kayıtlı yazımları yeniden oynatarak bir dosyayı kur (Write belirler, Edit uygular, >> ekler); güven full ya da nedenleriyle partial; --history her yazımı listeler; --out 0600 izniyle yazar' },
         ]} />
       </div>
 

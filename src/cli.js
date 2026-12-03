@@ -129,6 +129,7 @@ import * as _migrateStream from './migrate-stream.js';
 import * as _qr from './qr.js';
 import * as _lan from './lantransfer.js';
 import { makeCmdFleet } from './cmd/fleet.js';
+import { makeCmdConvWrites, CONV_WRITES_USAGE } from './cmd/convwrites.js';
 import * as _relayserver from './relayserver.js';
 import * as _rt from './relaytransfer.js';
 import * as _panel from './panel.js';
@@ -9251,6 +9252,7 @@ const CONV_USAGE = [
   '       keyflip conv forget <id> [--confirm]   remove one conversation from the index (without --confirm it only shows what it would remove)',
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
   '       keyflip conv capabilities | status',
+  CONV_WRITES_USAGE,
 ].join('\n');
 const CONV_SUBS = [
   'list',
@@ -9622,10 +9624,20 @@ function convReportText(ctx, r) {
   }
   return line;
 }
+const cmdConvWrites = makeCmdConvWrites({
+  fail,
+  flagVal,
+  getJsonMode: () => JSON_MODE,
+  getStyle: () => style,
+  jsonOut,
+  positionals,
+  print,
+});
 async function cmdConv(ctx, rest) {
   if (rest.indexOf('--help') !== -1 || rest.indexOf('-h') !== -1 || rest[0] === 'help') {
     return print(CONV_USAGE);
   }
+  if (rest[0] === 'writes' || rest[0] === 'file') return cmdConvWrites(ctx, rest);
   const first = rest[0];
   const sub = CONV_SUBS.indexOf(first) !== -1 ? first : 'list';
   const args = CONV_SUBS.indexOf(first) !== -1 ? rest.slice(1) : rest;

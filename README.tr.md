@@ -1050,6 +1050,11 @@ keyflip conv context "database migration"         # yapıştırmaya hazır RAG b
 keyflip conv show a7dc93d0                        # tek sohbeti oku, gürültüsüz
 keyflip conv export --all --obsidian --out ~/Documents/Vault
 keyflip conv transfer a7dc93d0 --to codex         # başka bir yapay zekâ aracına devir paketi
+keyflip conv index --writes                       # dosya yazan araç çağrılarının maskelenmiş girdilerini de tut (Write, Edit, heredoc)
+keyflip conv writes search "MAVIKEDI-4711"        # bir ajan bu metni hangi dosyaya, ne zaman yazdı
+keyflip conv writes paths                         # ajanların yazdığı her dosya, yazım sayısıyla
+keyflip conv file ./notes.md --history            # o dosyanın kayıtlı tüm yazımları, zaman sırasıyla
+keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyayı o ana göre yeniden kur
 ```
 
 - **Cursor: veritabanı dosyası başına değil, composer başına bir sohbet.** Tek bir `state.vscdb`
@@ -1156,6 +1161,26 @@ keyflip conv transfer a7dc93d0 --to codex         # başka bir yapay zekâ arac�
   asla kendileri kurmaz — o iş `keyflip_conv_index`'in, `keyflip_conv_export` gibi `confirm` ister).
   Kesitler ve bağlam blokları bir agent kaydına ulaşmadan önce sır-maskelenir, indeks yolu durum
   dizinine göreli raporlanır, asla ev yolu olarak değil.
+- **Ajanların dosyalara yazdıkları: arama ve kurtarma (`conv writes`, `conv file`).** `conv.writes.enabled`
+  açıkken (varsayılan **kapalı**) ya da `conv index --writes` ile keyflip, Claude Code oturumlarındaki ve alt
+  ajanlarındaki dosya yazan araç çağrılarının girdilerini (Write, Edit, MultiEdit, NotebookEdit; Bash
+  heredoc'ları, `tee`, `sed -i`, `python`/`node` yazımları) `conv-index/writes/` altında tutar: sırlar
+  maskelenmiş, gövde başına en çok 64 KiB, araç çıktıları asla yok. Hassas projeleri `conv.writes.exclude`
+  ile dışarıda bırakın. Geri okuma salt okunurdur ve depoyu asla kurmaz:
+  `conv writes search "<metin>" [--path <parça>] [--since <ISO|7d>]` maskelenmiş gövdelerde ve tek satırlık
+  özetlerde ("<path> dosyasına 120 satır yazıldı") arar; yolu, zamanı, oturumu, alt ajan işaretini, aracı ve
+  en çok 400 karakterlik bir kesiti yazar. `conv writes paths` ve `conv writes status` dosyaları ve depoyu
+  listeler. `conv file <yol>` bir dosyayı olaylarını sırayla yeniden oynatarak kurar: Write içeriği belirler,
+  Edit eski → yeni uygular, `>>` ekler; `sed -i`, `python` ve `node` yazımları "yeniden oynatılamaz" diye
+  listelenir, eski metni bulunamayan bir Edit ise boşluk olarak bildirilir. Yanıtta `confidence` alanı
+  vardır: `full` yalnızca zincir bir Write ile (ya da dosyayı oluşturan, eski metni boş bir Edit ile) başlıyor ve her adım maskesiz uygulanıyorsa, aksi hâlde
+  nedenleriyle birlikte `partial` (maskelenmiş bir sır, sınırda kesilen bir gövde, eksik bir adım, `$` ya da ters tırnak içeren
+  bir kabuk heredoc gövdesi: tırnaksız heredoc kabukta genişletilirdi).
+  `--at <ISO>` dosyayı o ana göre kurar, `--history` kayıtlı her yazımı listeler (zaman, oturum, araç, boyut,
+  alt ajan işareti), `--out <dosya>` sonucu 0600 izniyle yazar ve `--force` olmadan üzerine yazmayı
+  reddeder. Dosya metni yalnızca stdout'a, karar ise stderr'e gider. Sırlar depoda ve çıkışta bir kez daha
+  maskelenir. MCP tarafında salt-okunur `keyflip_conv_writes` (`action` = `search` veya `paths`) yolu, zamanı,
+  oturum kimliğini, aracı ve en çok 400 karakterlik bir kesiti döndürür; tam gövdeyi asla.
 - **Küfür filtresi (`conv.profanityFilter`, varsayılan `on`).** Sohbet parçaları, başlıklar ve
   embedding vektörleri yazılmadan önce `keyflip`, Türkçe ve İngilizce küfürleri yerel olarak `[…]`
   ile maskeler; böylece RAG blokları (`keyflip conv context`) ve vektörler temiz kalır, diskteki
