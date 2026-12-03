@@ -29,6 +29,7 @@ import * as claudeCfg from './claude.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _login from './login.js';
 import * as longtoken from './longtoken.js';
+import * as _oauth from './oauth.js';
 import { run as execRun } from './exec.js';
 import { atomicWrite } from './fsutil.js';
 
@@ -138,9 +139,28 @@ function loginKind(ctx, name) {
   return longtoken.usableToken(ctx.store, name) ? 'long-lived' : null;
 }
 
-// Can this account run headless at all? It needs a saved CLI login of either kind (loginKind).
-function runnable(ctx, name) {
-  return loginKind(ctx, name) !== null;
+// A saved OAuth login that is past its expiry AND whose last refresh was rejected (`dead`): it cannot
+// authenticate and nothing renews it but a sign-in. -> a reason string, or null. A long-lived token, a
+// still-valid token and an expired one that was never tried / failed transiently / was refreshed are NOT dead.
+function deadLogin(ctx, name, opts) {
+  opts = opts || {};
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  let st = null;
+  try {
+    st = _oauth.tokenStatusForAccount(ctx, name, { nowMs: nowMs });
+  } catch {
+    return null;
+  }
+  if (!st || st.tokenKind !== 'oauth') return null;
+  if (typeof st.tokenExpiresAtMs !== 'number' || st.tokenExpiresAtMs > nowMs) return null;
+  if (!st.lastRefresh || st.lastRefresh.result !== 'dead') return null;
+  return name + ': saved login expired, refresh rejected (run: keyflip login ' + name + ')';
+}
+
+// Can this account run headless at all? It needs a saved CLI login of either kind (loginKind) that is not dead.
+function runnable(ctx, name, opts) {
+  if (loginKind(ctx, name) === null) return false;
+  return deadLogin(ctx, name, opts) === null;
 }
 
 // Where a job on `name` runs: { mode: 'live'|'session'|'own', dir } (dir null for live: ~/.claude).
@@ -363,6 +383,7 @@ export {
   syncAll,
   forget,
   runnable,
+  deadLogin,
   loginKind,
   expiresOf,
   dirCopies,
