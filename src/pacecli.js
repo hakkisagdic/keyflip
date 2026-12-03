@@ -116,6 +116,17 @@ async function hook(ctx, event, io, deps) {
     const text = data ? JSON.stringify(data) : input;
     const kind = pace.classify429(text);
     if (!kind || !account) return;
+    // Run-to-limit mode: a spent pool swaps the live CLI login to the next account right here, so the
+    // next turn of this session (and of every session on the live login) continues on it.
+    const ls = await import('./limitswitch.js');
+    if (kind === 'quota' && ls.enabled(ctx, env)) {
+      await ls.switchInPlace(
+        ctx,
+        { account: account, text: text, entrypoint: env.CLAUDE_CODE_ENTRYPOINT },
+        deps.limit || {},
+      );
+      return;
+    }
     await pace.noteLimit(ctx, account, kind, { source: 'hook' });
     ledger.append(ctx, {
       kind: 'pace.limit',

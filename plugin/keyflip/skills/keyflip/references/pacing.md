@@ -52,3 +52,21 @@ keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p 
   keysmith, API credits) a row: a reading with its source and age, or the reason there is none.
 - `keyflip quota --live` also asks the network and CLI readers (agy pools, Copilot with a token, an account's
   saved claude.ai browser session when its CLI login cannot read usage).
+
+## Run to the limit (FAB-2122)
+
+`pace.switchOnLimit` (or `KEYFLIP_SWITCH_ON_LIMIT=1`) turns every percentage threshold off: an account rests only at
+100 %, and an account is left only when a real usage-limit answer arrives.
+
+- Order: the account that resets soonest is burnt first; on a limit the next account is the one WITH headroom whose weekly
+  reset is LATEST. An account whose usage cannot be read (a long-lived inference-only token) is the last resort.
+- Headless jobs (`cli-is2.sh`, default on): the job runs with `--session-id`; on a usage-limit answer
+  `keyflip limit switch` marks the account spent, picks the next one and copies the session transcript to it; the job
+  continues with `claude --resume <id>`. Each switch is a `limit.switch` ledger event and a log line.
+- Interactive Claude Code: the plugin's StopFailure hook swaps the live CLI login (`keyflip pace hook stop-failure`), and
+  keyflipd's `limit-watch` part (every minute) does the same when a transcript shows a limit line or the live account's
+  reading hits 100 %. The next turn runs on the new login. The desktop app's Code tab is NOT reached: its engine holds its
+  own OAuth token (CLAUDE_CODE_OAUTH_TOKEN in the process environment) for as long as it lives; move the app with
+  `keyflip <account> --only app` and start a new session / restart it.
+- Never the paid API: only saved subscription accounts are candidates; `KEYFLIP_FALLBACK=never` stays.
+- `keyflip limit status|next|detect|switch|watch`.
