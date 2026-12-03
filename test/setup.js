@@ -19,6 +19,9 @@ process.env.TMP = root;
 // Fixture tokens must never reach Anthropic: the profile endpoint (identity.js) stays offline unless
 // a test injects its own fetch. Inherited by every CLI a test spawns.
 process.env.KEYFLIP_TEST_OFFLINE = '1';
+// context.js prefers CLAUDE_CONFIG_DIR over HOME: a gate started inside a keyflip session must never point a test at
+// the real Claude config dir.
+delete process.env.CLAUDE_CONFIG_DIR;
 // The same flag arms src/spawnguard.js: a real osascript/open/say/terminal-notifier call or webhook POST is
 // refused (and logged to KEYFLIP_SPAWN_LOG when `npm test` set one), so no test can notify, quit or open
 // anything on the developer's machine, whether or not that test remembered to inject a fake.

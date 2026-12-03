@@ -203,6 +203,13 @@ const CATALOG = [
     desc: 'One name for the sessions that are the same task across accounts (pointers, never copies).',
   },
   {
+    name: 'retention',
+    group: 'sessions',
+    safe: true,
+    usage: 'keyflip retention [--json] | fix [--confirm]',
+    desc: 'Show which agent apps delete their own chat history and after how long; `fix --confirm` raises Claude Code to 36500 days.',
+  },
+  {
     name: 'resume',
     group: 'sessions',
     safe: false,

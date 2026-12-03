@@ -238,6 +238,8 @@ import CommandReference from '../../../components/CommandReference.astro';
           { cmd: 'keyflip commandcode status|list|capture|switch|backups|restore|remove', desc: 'cmd CLI ve VS Code eklentisinin paylaştığı tek ~/.commandcode/auth.json dosyasını kaydet/değiştir; status, dosyanın önüne geçen dışa aktarılmış COMMAND_CODE_API_KEY\'i ve sürüm yönetimli Node altına kurulmuş cmd\'yi bildirir' },
           { cmd: 'keyflip agents', desc: 'Diğer ajanların bellek + yapılandırmasını listele' },
           { cmd: 'keyflip settings show|get|set', desc: '~/.claude/settings.json dosyasını görüntüle/düzenle' },
+          { cmd: 'keyflip retention [--json]', desc: 'Hangi ajan uygulamaları kendi sohbet geçmişini siliyor ve kaç gün sonra: şimdiki değer, varsayılan, varsa proje düzeyi geçersiz kılma, belge adresi. Claude Code varsayılan olarak 30 gün sonra siler; diğer uygulamalar için otomatik silme bilinmiyor. Salt okunur' },
+          { cmd: 'keyflip retention fix [--confirm]', desc: 'Yalnız Claude Code: ~/.claude/settings.json içinde cleanupPeriodDays değerini 36500 yapar. --confirm olmadan planı yazar, hiçbir şey yazmaz; onunla önce yedek alır, diğer anahtarları, girintiyi ve dosya iznini korur, geçersiz JSON\'u reddeder' },
           { cmd: 'keyflip surfaces', desc: 'Bu makinedeki diğer AI araçlarını algıla' },
           { cmd: 'keyflip codexbar', desc: 'CodexBar kullanım monitörüne köprü' },
         ]} />

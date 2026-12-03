@@ -238,6 +238,8 @@ keyflip migrate export <dosya> # hesap + provider + transkript + memory + config
                               #   veya --agent-config-secrets ile GERÇEK anahtarları kendi makinelerin arasında taşı (şifrele!)
 keyflip agents                # diğer ajanların memory + config'ini listele (Cursor/Gemini/Codex/Copilot/opencode/Aider; sırlar redakte edilir)
 keyflip settings [show|get <k>|set <k> <v>]   # ~/.claude/settings.json'ı gör/düzenle (`migrate` ile diğer makinelere gider)
+keyflip retention [--json]    # hangi uygulamalar kendi sohbet geçmişini siliyor, kaç gün sonra (Claude Code: varsayılan 30 gün)
+keyflip retention fix [--confirm]   # Claude Code: cleanupPeriodDays = 36500 (--confirm olmadan yalnız plan; önce yedek)
 keyflip migrate import <dosya> # bu paketi bu makineyle BİRLEŞTİR (birleşim; --force üzerine yazar)
                               #   dosya paketleri AKIŞ (stream) hâlinde: önce metadata, sonra 128 KiB'lik
                               #   transkript parçaları; --passphrase-file ile kayıt-başına AES-256-GCM
@@ -1200,6 +1202,39 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   tek yolu `keyflip conv forget <id> --confirm` (yalnız CLI; `--confirm` olmadan neyi kaldıracağını yazar,
   hiçbir şeyi değiştirmez; kaynak dosyaya asla dokunulmaz). `keyflip config set conv.keepDeleted off`
   bundan sonra kaybolan kaynaklar için kaldırmayı geri getirir.
+
+### Uygulama kendi sohbetlerini siliyor mu? (`retention`)
+
+Claude Code, `~/.claude/projects` altında `cleanupPeriodDays` değerinden (varsayılan **30 gün**) eski
+kayıtları siler. keyflip'in indeksi silinmiş sohbetin metnini tutar, ama özgün kayıt gider ve
+`claude --resume` onu yeniden açamaz. `keyflip retention` bunun nerede olduğunu gösterir ve belgelenmiş tek
+ayarı düzeltir:
+
+```bash
+keyflip retention [--json]            # uygulama başına: şimdiki değer, varsayılan, N gün sonra siliyor mu, belge adresi
+keyflip retention fix                 # planı yazar, hiçbir şey yazmaz
+keyflip retention fix --confirm       # Claude Code: ~/.claude/settings.json içinde cleanupPeriodDays = 36500
+```
+
+- **keyflip'in sohbet okuduğu her uygulama için bir satır.** Claude Code için `deletes after 30 days (default)`
+  ya da ayarlı değer, ayarın durduğu kullanıcı dosyası, proje düzeyindeki geçersiz kılma
+  (`<proje>/.claude/settings.json`, `settings.local.json`; yalnız bildirilir) ve varsa
+  `desktopSessionCleanupPeriodDays` (yalnız bildirilir; Desktop ve Cowork oturumları varsayılan olarak
+  muaftır) gösterilir. Satırın dayandığı belgeler:
+  [settings reference](https://code.claude.com/docs/en/settings-reference#cleanupperioddays) ve
+  [claude directory](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically).
+  Codex, Kiro, Cursor, opencode, Gemini CLI, Copilot, Qoder ve Command Code için `no auto-delete known`
+  yazar: 2026-12-03'te belgelenmiş bir otomatik silme ayarı bulunamadı, bu yüzden düzeltmeleri yok ve
+  uydurulmuş anahtar adı yok.
+- **`fix` yalnızca `--confirm` ile ve tek anahtar yazar.** `keyflip settings` ile aynı `claude-settings`
+  kilidini alır, önce dosyayı `<yapılandırma dizini>/backups/` altına yedekler, atomik yazar, diğer her
+  anahtarı, girintiyi, sondaki satır sonunu ve dosya iznini korur, sonucu geri okur. Geçerli JSON olmayan
+  ayar dosyası reddedilir ve dokunulmaz. Zaten bir yıl ya da daha fazla saklayan değer asla düşürülmez.
+  Claude Code ayarı açılışta okur; zaten çalışan oturumlar eski değerle sürer.
+- **keyflip burada hiçbir uygulamanın sohbet dosyasını yazmaz ya da silmez.** `keyflip doctor`, herhangi bir
+  uygulama geçmişi silecekse `chat retention` uyarısı verir: Claude Code için anahtar yoksa ya da 365'ten
+  küçükse.
+- MCP: salt-okunur `keyflip_retention` (yalnız inceler; bilerek düzeltme aracı yok).
 
 ## Bağlam Katmanı — taşınabilir proje hafızası (`.keyflip/`)
 
