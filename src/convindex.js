@@ -115,6 +115,15 @@ function tokensDir(ctx) {
 function tokenPath(ctx, id) {
   return path.join(tokensDir(ctx), keyOf(id) + '.t32');
 }
+function vocPath(ctx, id) {
+  return path.join(tokensDir(ctx), keyOf(id) + '.voc');
+}
+function tokenVersionPath(ctx) {
+  return path.join(tokensDir(ctx), 'VERSION');
+}
+function vocabCachePath(ctx) {
+  return path.join(dirOf(ctx), 'vocab.cache');
+}
 function hashText(text) {
   return crypto.createHash('sha1').update(String(text)).digest('hex').slice(0, 16);
 }
@@ -831,13 +840,23 @@ function tokensForChunk(text) {
     const h = tokenHash(t);
     tf.set(h, (tf.get(h) || 0) + 1);
   }
-  return { len: toks.length, tf: tf };
+  return { len: toks.length, tf: tf, toks: toks };
 }
 
-function encodeTokensBuffer(chunks) {
+// The vocabulary of one source: its distinct stemmed terms that are plain letters, 4..30 long.
+// Typo expansion looks terms up here (query hashes alone cannot be turned back into words).
+const VOCAB_MIN = 4;
+const VOCAB_MAX = 30;
+function vocabTerm(t) {
+  return t.length >= VOCAB_MIN && t.length <= VOCAB_MAX && /^[a-z]+$/.test(t);
+}
+
+function encodeTokenFiles(chunks) {
   const parts = [];
+  const vocab = new Set();
   for (const c of chunks) {
-    const { len, tf } = tokensForChunk(c.text);
+    const { len, tf, toks } = tokensForChunk(c.text);
+    for (const t of toks) if (vocabTerm(t)) vocab.add(t);
     const buf = Buffer.alloc(6 + tf.size * 6);
     buf.writeUInt32LE(Math.min(len, 0xffffffff), 0);
     buf.writeUInt16LE(Math.min(tf.size, 0xffff), 4);
@@ -849,25 +868,129 @@ function encodeTokensBuffer(chunks) {
     }
     parts.push(buf);
   }
-  return Buffer.concat(parts);
+  return { tok: Buffer.concat(parts), voc: Array.from(vocab).join('\n') };
+}
+
+function encodeTokensBuffer(chunks) {
+  return encodeTokenFiles(chunks).tok;
 }
 
 function writeTokens(ctx, id, chunks) {
-  _fsutil.atomicWrite(tokenPath(ctx, id), encodeTokensBuffer(chunks), 0o600);
+  const f = encodeTokenFiles(chunks);
+  _fsutil.atomicWrite(vocPath(ctx, id), f.voc, 0o600);
+  _fsutil.atomicWrite(tokenPath(ctx, id), f.tok, 0o600);
 }
 
 function dropTokens(ctx, id) {
+  for (const f of [tokenPath(ctx, id), vocPath(ctx, id)]) {
+    try {
+      fs.rmSync(f, { force: true });
+    } catch {
+      /* best-effort */
+    }
+  }
+}
+
+// Sidecars hold hashes of tokenize() output. When the tokenizer changes (v2: Turkish folding)
+// the old hashes no longer describe the text, so every sidecar and vocabulary file is rebuilt
+// from the chunk files (no transcript parse) and the version is recorded LAST: a run that dies
+// half way is simply repeated. Silent and one-time.
+function ensureTokenVersion(ctx) {
+  const want = String(_bm25.TOKEN_VERSION);
+  let have = null;
   try {
-    fs.rmSync(tokenPath(ctx, id), { force: true });
+    have = fs.readFileSync(tokenVersionPath(ctx), 'utf8').trim();
+  } catch {
+    /* no version file */
+  }
+  if (have === want) return false;
+  if (!fs.existsSync(tokensDir(ctx))) return false;
+  const meta = readMeta(ctx);
+  if (!meta) return false;
+  for (const id of Object.keys(meta.sources)) {
+    const chunks = readChunks(chunkPath(ctx, id));
+    if (chunks.length) writeTokens(ctx, id, chunks);
+    else dropTokens(ctx, id);
+  }
+  try {
+    fs.rmSync(vocabCachePath(ctx), { force: true });
   } catch {
     /* best-effort */
   }
+  _fsutil.atomicWrite(tokenVersionPath(ctx), want, 0o600);
+  return true;
+}
+
+function stampFreshTokens(ctx) {
+  if (!fs.existsSync(tokensDir(ctx)) || fs.existsSync(tokenVersionPath(ctx))) return;
+  _fsutil.atomicWrite(tokenVersionPath(ctx), String(_bm25.TOKEN_VERSION), 0o600);
+}
+
+// ---- vocabulary (for typo tolerance) ---------------------------------------------------------
+
+const vocabMemo = new Map(); // `<index dir>\0<stamp>` -> Map(term -> number of sources)
+
+function vocabStamp(ctx) {
+  try {
+    const st = fs.statSync(metaPath(ctx));
+    return st.size + ':' + st.mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+// term -> number of sources containing it. Cached in memory and in `vocab.cache` (first line is
+// the stamp of meta.json it was built from); a stale or missing cache is rebuilt from the .voc
+// files of the sources meta.json lists.
+function loadVocab(ctx) {
+  const stamp = vocabStamp(ctx);
+  if (!stamp) return new Map();
+  const dir = dirOf(ctx);
+  const memoKey = dir + '\0' + stamp;
+  const hit = vocabMemo.get(memoKey);
+  if (hit) return hit;
+  let vocab = null;
+  try {
+    const lines = fs.readFileSync(vocabCachePath(ctx), 'utf8').split('\n');
+    if (lines[0] === stamp) {
+      vocab = new Map();
+      for (let i = 1; i < lines.length; i++) {
+        const tab = lines[i].indexOf('\t');
+        if (tab > 0) vocab.set(lines[i].slice(0, tab), Number(lines[i].slice(tab + 1)) || 0);
+      }
+    }
+  } catch {
+    /* no cache */
+  }
+  if (!vocab) {
+    const meta = readMeta(ctx);
+    vocab = new Map();
+    for (const id of meta ? Object.keys(meta.sources) : []) {
+      let raw = '';
+      try {
+        raw = fs.readFileSync(vocPath(ctx, id), 'utf8');
+      } catch {
+        continue;
+      }
+      for (const t of raw.split('\n')) if (t) vocab.set(t, (vocab.get(t) || 0) + 1);
+    }
+    const out = [stamp];
+    for (const [t, n] of vocab) out.push(t + '\t' + n);
+    try {
+      _fsutil.atomicWrite(vocabCachePath(ctx), out.join('\n') + '\n', 0o600);
+    } catch {
+      /* a read-only index still answers; it just rebuilds next time */
+    }
+  }
+  for (const k of Array.from(vocabMemo.keys())) if (k.startsWith(dir + '\0')) vocabMemo.delete(k);
+  vocabMemo.set(memoKey, vocab);
+  return vocab;
 }
 
 // First build after an upgrade (or a lost sidecar): derive tokens from the chunk file, no
 // transcript parse needed.
 function ensureTokens(ctx, id) {
-  if (fs.existsSync(tokenPath(ctx, id))) return;
+  if (fs.existsSync(tokenPath(ctx, id)) && fs.existsSync(vocPath(ctx, id))) return;
   const chunks = readChunks(chunkPath(ctx, id));
   if (chunks.length) writeTokens(ctx, id, chunks);
 }
@@ -1143,7 +1266,9 @@ function forget(ctx, ref, opts) {
     throw e;
   }
   const id = m.match.id;
-  const files = [chunkPath(ctx, id), tokenPath(ctx, id), vectorPath(ctx, id)].filter((f) => fs.existsSync(f));
+  const files = [chunkPath(ctx, id), tokenPath(ctx, id), vocPath(ctx, id), vectorPath(ctx, id)].filter((f) =>
+    fs.existsSync(f),
+  );
   const plan = {
     id: id,
     title: meta.sources[id].title,
@@ -1352,8 +1477,14 @@ function pushCapped(arr, item, report, key) {
 async function build(ctx, opts) {
   opts = opts || {};
   const box = {};
+  // Sidecars written by an older tokenizer must not be trusted by a reuse decision below. A
+  // brand-new index has none, so what this run writes is current and gets the version stamp.
+  const fresh = !readMeta(ctx);
+  ensureTokenVersion(ctx);
   try {
-    return await buildRun(ctx, opts, box);
+    const report = await buildRun(ctx, opts, box);
+    if (fresh) stampFreshTokens(ctx);
+    return report;
   } finally {
     if (box.guard) box.guard.end();
   }
@@ -1559,8 +1690,13 @@ async function buildRun(ctx, opts, box) {
     stagedRenames.push({ tmp: tmpChunk, dest: targetChunk });
     const targetTok = tokenPath(ctx, id);
     const tmpTok = targetTok + stageSuffix;
-    _fsutil.atomicWrite(tmpTok, encodeTokensBuffer(chunks), 0o600);
+    const tokFiles = encodeTokenFiles(chunks);
+    _fsutil.atomicWrite(tmpTok, tokFiles.tok, 0o600);
     stagedRenames.push({ tmp: tmpTok, dest: targetTok });
+    const targetVoc = vocPath(ctx, id);
+    const tmpVoc = targetVoc + stageSuffix;
+    _fsutil.atomicWrite(tmpVoc, tokFiles.voc, 0o600);
+    stagedRenames.push({ tmp: tmpVoc, dest: targetVoc });
   }
   function applyStagedRenames(refreshMetaLock) {
     let ops = 0;
@@ -1938,12 +2074,17 @@ async function buildRun(ctx, opts, box) {
   // locked section only performs fast atomic renames, unlinks, and the meta.json merge.
   for (const id of scanStop ? [] : pendingEnsureTokens) {
     const targetTok = tokenPath(ctx, id);
-    if (!fs.existsSync(targetTok)) {
+    const targetVoc = vocPath(ctx, id);
+    if (!fs.existsSync(targetTok) || !fs.existsSync(targetVoc)) {
       const existingChunks = readChunks(chunkPath(ctx, id));
       if (existingChunks.length) {
+        const tokFiles = encodeTokenFiles(existingChunks);
         const tmpTok = targetTok + stageSuffix;
-        _fsutil.atomicWrite(tmpTok, encodeTokensBuffer(existingChunks), 0o600);
+        _fsutil.atomicWrite(tmpTok, tokFiles.tok, 0o600);
         stagedRenames.push({ tmp: tmpTok, dest: targetTok });
+        const tmpVoc = targetVoc + stageSuffix;
+        _fsutil.atomicWrite(tmpVoc, tokFiles.voc, 0o600);
+        stagedRenames.push({ tmp: tmpVoc, dest: targetVoc });
       }
     }
   }
@@ -2484,14 +2625,16 @@ function activeSources(ctx, meta, opts) {
 
 function needles(qterms, rawQuery) {
   // Prefix (>=4 chars) so "retry" matches "retries"/"retrying"; short words stay exact.
+  // Text and query are both folded (ı->i, ğ->g, …), so a query typed without Turkish letters
+  // lands on the Turkish spelling and the other way around.
   const set = Object.create(null);
   const add = (w) => {
     if (!w) return;
     set[w.length >= 5 ? w.slice(0, 4) : w] = 1;
   };
   qterms.forEach(add);
-  String(rawQuery || '')
-    .toLowerCase()
+  _bm25
+    .fold(rawQuery)
     .split(/[^a-z0-9]+/)
     .forEach((w) => {
       if (w.length > 1 && !_bm25.STOP.has(w)) add(w);
@@ -2500,7 +2643,8 @@ function needles(qterms, rawQuery) {
 }
 
 function makeSnippet(text, terms) {
-  const low = String(text || '').toLowerCase();
+  // fold() keeps the length, so a position in `low` is a position in `text`.
+  const low = _bm25.fold(text);
   let at = -1;
   for (const t of terms) {
     const p = low.indexOf(t);
@@ -2538,19 +2682,101 @@ function diversify(hits, perConv) {
   return out;
 }
 
-function lexical(ctx, query, opts) {
-  opts = opts || {};
-  const meta = readMeta(ctx);
-  const qterms = _bm25.tokenize(query);
-  if (!meta) return { ok: false, reason: 'no-index', hits: [] };
-  if (!qterms.length) return { ok: true, hits: [], scanned: 0 };
-  const keys = activeSources(ctx, meta, opts);
-  const need = needles(qterms, query);
-  const qhash = new Map();
-  qterms.forEach((t) => qhash.set(tokenHash(t), t));
+// ---- typo tolerance ------------------------------------------------------------------------
+
+// Optimal string alignment distance (Damerau-Levenshtein where a transposition of two
+// neighbours costs 1). Returns max + 1 as soon as no alignment can stay within `max`.
+const OSA_ROWS = [new Int32Array(64), new Int32Array(64), new Int32Array(64)];
+function osaWithin(a, b, max) {
+  const al = a.length;
+  const bl = b.length;
+  if (Math.abs(al - bl) > max) return max + 1;
+  let r2 = OSA_ROWS[0];
+  let r1 = OSA_ROWS[1];
+  let r0 = OSA_ROWS[2];
+  for (let j = 0; j <= bl; j++) r1[j] = j;
+  let min1 = 0; // smallest value of the previous row
+  for (let i = 1; i <= al; i++) {
+    r0[0] = i;
+    let min0 = i;
+    const ac = a.charCodeAt(i - 1);
+    for (let j = 1; j <= bl; j++) {
+      const bc = b.charCodeAt(j - 1);
+      let v = r1[j - 1] + (ac === bc ? 0 : 1);
+      const del = r1[j] + 1;
+      if (del < v) v = del;
+      const ins = r0[j - 1] + 1;
+      if (ins < v) v = ins;
+      if (i > 1 && j > 1 && ac === b.charCodeAt(j - 2) && a.charCodeAt(i - 2) === bc) {
+        const tr = r2[j - 2] + 1;
+        if (tr < v) v = tr;
+      }
+      r0[j] = v;
+      if (v < min0) min0 = v;
+    }
+    // A later row reads this one and the one before it (transposition), so both must be over.
+    if (min0 > max && (i === 1 || min1 > max)) return max + 1;
+    min1 = min0;
+    const t = r2;
+    r2 = r1;
+    r1 = r0;
+    r0 = t;
+  }
+  return r1[bl] > max ? max + 1 : r1[bl];
+}
+
+// Vocabulary grouped by term length, so a query term only meets the lengths within reach.
+const vocabByLen = new WeakMap();
+function vocabBuckets(vocab) {
+  let b = vocabByLen.get(vocab);
+  if (!b) {
+    b = new Map();
+    for (const t of vocab.keys()) {
+      let list = b.get(t.length);
+      if (!list) b.set(t.length, (list = []));
+      list.push(t);
+    }
+    vocabByLen.set(vocab, b);
+  }
+  return b;
+}
+
+const FUZZY_PER_TERM = 8;
+const FUZZY_MIN_LEN = 4;
+const FUZZY_MAX_LEN = 32;
+// Distance 1 for 4..6 letters, 2 from 7: a short word with two edits is another word.
+function fuzzyBound(len) {
+  return len >= 7 ? 2 : 1;
+}
+
+// Vocabulary terms within the bound of `term`, nearest first, then most widespread first.
+function nearTerms(vocab, term, skip) {
+  const bound = fuzzyBound(term.length);
+  const buckets = vocabBuckets(vocab);
+  const first = term.charCodeAt(0);
+  const last = term.charCodeAt(term.length - 1);
+  const found = [];
+  for (let len = term.length - bound; len <= term.length + bound; len++) {
+    const list = buckets.get(len);
+    if (!list) continue;
+    for (const t of list) {
+      if (t.charCodeAt(0) !== first && t.charCodeAt(len - 1) !== last) continue;
+      if (t === term || skip.has(t)) continue;
+      const d = osaWithin(term, t, bound);
+      if (d <= bound) found.push({ term: t, dist: d, count: vocab.get(t) || 0 });
+    }
+  }
+  found.sort((x, y) => x.dist - y.dist || y.count - x.count || (x.term < y.term ? -1 : 1));
+  return found.slice(0, FUZZY_PER_TERM);
+}
+
+// Read the token sidecars once and collect, per chunk, the (term, tf) pairs whose hash is in
+// `qhash` (hash -> term). A source without a usable sidecar is tokenized from its text instead.
+function scanTokens(ctx, meta, keys, qhash) {
   const docs = [];
   let totalLen = 0;
   let totalDocs = 0;
+  const wanted = new Set(qhash.values());
   // A source without a token sidecar (older index, torn file) is still searchable: tokenize
   // its text directly. Same tokenizer, same result — just slower.
   const textFallback = function (id) {
@@ -2564,7 +2790,7 @@ function lexical(ctx, query, opts) {
         tf[t] = (tf[t] || 0) + 1;
       });
       const hit = [];
-      qterms.forEach((q) => {
+      wanted.forEach((q) => {
         if (tf[q]) hit.push([q, tf[q]]);
       });
       if (hit.length) docs.push({ id: id, n: c.n, len: toks.length, tf: hit });
@@ -2617,6 +2843,73 @@ function lexical(ctx, query, opts) {
     totalLen += localLen;
     for (const d of local) docs.push(d);
   }
+  return { docs: docs, totalDocs: totalDocs, totalLen: totalLen };
+}
+
+function lexical(ctx, query, opts) {
+  opts = opts || {};
+  ensureTokenVersion(ctx);
+  const meta = readMeta(ctx);
+  const qterms = _bm25.tokenize(query);
+  if (!meta) return { ok: false, reason: 'no-index', hits: [] };
+  if (!qterms.length) return { ok: true, hits: [], scanned: 0 };
+  const keys = activeSources(ctx, meta, opts);
+  let need = needles(qterms, query);
+  const qhash = new Map();
+  qterms.forEach((t) => qhash.set(tokenHash(t), t));
+  // Pass 1: the query terms exactly as written (after folding and stemming).
+  const pass1 = scanTokens(ctx, meta, keys, qhash);
+  const docs = pass1.docs;
+  const totalDocs = pass1.totalDocs;
+  const totalLen = pass1.totalLen;
+  const page = opts.limit || 10;
+  // Pass 2, only when the exact search is weak: a long term nobody wrote (a typo), or fewer
+  // matching chunks than a page. Terms within a small edit distance of the query term, taken
+  // from the index vocabulary, are scanned as extra terms that count for less than the real one.
+  const df1 = Object.create(null);
+  docs.forEach((d) => d.tf.forEach((pair) => (df1[pair[0]] = (df1[pair[0]] || 0) + 1)));
+  const longTerms = Array.from(new Set(qterms)).filter((t) => t.length >= FUZZY_MIN_LEN && t.length <= FUZZY_MAX_LEN);
+  const missing = longTerms.filter((t) => !df1[t]);
+  const targets = missing.length ? missing : docs.length < page ? longTerms : [];
+  const weight = Object.create(null);
+  let fuzzy = null;
+  if (targets.length) {
+    const vocab = loadVocab(ctx);
+    const skip = new Set(qterms);
+    const qhash2 = new Map();
+    const expansion = Object.create(null);
+    for (const t of targets) {
+      for (const c of nearTerms(vocab, t, skip)) {
+        const h = tokenHash(c.term);
+        if (qhash.has(h)) continue;
+        qhash2.set(h, c.term);
+        const w = c.dist === 1 ? 0.5 : 0.3;
+        if (!(weight[c.term] >= w)) weight[c.term] = w;
+        (expansion[t] || (expansion[t] = [])).push(c.term);
+      }
+    }
+    if (qhash2.size) {
+      const pass2 = scanTokens(ctx, meta, keys, qhash2);
+      const byKey = new Map();
+      docs.forEach((d) => byKey.set(d.id + '\0' + d.n, d));
+      pass2.docs.forEach((d) => {
+        const k = d.id + '\0' + d.n;
+        const have = byKey.get(k);
+        if (have) have.tf = have.tf.concat(d.tf);
+        else {
+          byKey.set(k, d);
+          docs.push(d);
+        }
+      });
+      const matched = new Set();
+      pass2.docs.forEach((d) => d.tf.forEach((pair) => matched.add(pair[0])));
+      for (const t of Object.keys(expansion)) {
+        const list = expansion[t].filter((x) => matched.has(x));
+        if (list.length) (fuzzy || (fuzzy = {}))[t] = list;
+      }
+      if (fuzzy) need = needles(qterms.concat(...Object.values(fuzzy)), query);
+    }
+  }
   if (!docs.length) return { ok: true, hits: [], scanned: totalDocs };
   const avgdl = totalLen / (totalDocs || 1);
   const df = Object.create(null);
@@ -2633,7 +2926,8 @@ function lexical(ctx, query, opts) {
       const f = pair[1];
       const n = df[q] || 1;
       const idf = Math.log(1 + (N - n + 0.5) / (n + 0.5));
-      score += (idf * (f * (_bm25.K1 + 1))) / (f + _bm25.K1 * (1 - _bm25.B + (_bm25.B * d.len) / (avgdl || 1)));
+      const part = (idf * (f * (_bm25.K1 + 1))) / (f + _bm25.K1 * (1 - _bm25.B + (_bm25.B * d.len) / (avgdl || 1)));
+      score += weight[q] === undefined ? part : part * weight[q];
     });
     return { id: d.id, chunk: d.n, score: score };
   });
@@ -2642,7 +2936,6 @@ function lexical(ctx, query, opts) {
   // chunk file costs a file read plus a JSON parse per line, and most of the top candidates
   // belong to a conversation that is already on the page.
   const cap = opts.perConv == null ? 1 : Math.max(1, opts.perConv);
-  const page = opts.limit || 10;
   const chunkCache = new Map();
   const hits = [];
   const seen = Object.create(null);
@@ -2692,7 +2985,9 @@ function lexical(ctx, query, opts) {
     if (c.h) seenHash.set(c.h, hit);
     hits.push(hit);
   }
-  return { ok: true, hits: hits, scanned: totalDocs, collapsed: collapsed };
+  const result = { ok: true, hits: hits, scanned: totalDocs, collapsed: collapsed };
+  if (fuzzy) result.fuzzy = fuzzy;
+  return result;
 }
 
 // ---- semantic search -----------------------------------------------------------------------
@@ -2985,13 +3280,15 @@ async function searchMode(ctx, query, opts, mode) {
       });
     }
     const fused = rrf([lex.hits, sem.hits], opts.limit || 10, opts.perConv);
-    return {
+    const out = {
       ok: true,
       hits: fused.hits,
       mode: 'hybrid',
       collapsed: (lex.collapsed || 0) + (sem.collapsed || 0) + (fused.collapsed || 0),
       semanticCoverage: sem.coverage,
     };
+    if (lex.fuzzy) out.fuzzy = lex.fuzzy;
+    return out;
   }
   return { ok: false, reason: 'bad-mode', hits: [] };
 }
@@ -3077,6 +3374,9 @@ export {
   spawnBackgroundEmbed,
   parseSince,
   lexical,
+  ensureTokenVersion,
+  loadVocab,
+  vocPath,
   semantic,
   search,
   rrf,

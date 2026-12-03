@@ -9416,6 +9416,10 @@ function convPrintHits(query, r, limit) {
       ' result(s) ' +
       style.dim('[' + label + ']'),
   );
+  if (r.fuzzy) {
+    const pairs = Object.keys(r.fuzzy).map((q) => q + ' -> ' + r.fuzzy[q].join(', '));
+    print(style.dim('fuzzy: ' + pairs.join('; ')));
+  }
   r.hits.forEach(function (h, i) {
     const appLabel = (h.app || '?') + (h.surface === 'subagent' ? ' (subagent)' : '');
     print(
@@ -10153,6 +10157,7 @@ async function cmdConv(ctx, rest) {
         collapsed: r.collapsed || 0,
         coverage: r.semanticCoverage || r.coverage || null,
         semanticError: r.semanticError || null,
+        ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
       });
     if (!r.hits.length) return print('No conversation matched "' + query + '".');
     return convPrintHits(query, r, limit.value);
