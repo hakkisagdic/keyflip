@@ -16776,7 +16776,19 @@ async function cmdAntigravity(ctx, rest) {
 
   if (sub === 'remove' || sub === 'rm') {
     if (!positional[0]) return fail('usage: keyflip antigravity remove <name|number> --force');
-    const r = _antigravity.removeCapture(ctx, positional[0]);
+    const slug = _antigravity.resolveCapture(ctx, positional[0]);
+    if (!slug) return fail("no such Antigravity account: '" + positional[0] + "' (see `keyflip antigravity list`)");
+    if (!force) {
+      print(
+        'Would remove Antigravity account ' +
+          style.bold(slug) +
+          ' (' +
+          path.join('surfaces', 'antigravity', slug) +
+          ')',
+      );
+      return fail('this deletes the saved credential for good; re-run with --force.');
+    }
+    const r = _antigravity.removeCapture(ctx, slug);
     print(style.ok('✓') + ' removed Antigravity account ' + style.bold(r.removed));
     jsonOut(r);
     return;

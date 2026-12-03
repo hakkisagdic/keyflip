@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
+import { spawnSync } from 'child_process';
 import * as antigravity from '../src/antigravity.js';
-import { makeCtx } from './helpers.js';
+import { makeCtx, tmpdir } from './helpers.js';
 
 function fakeKeychain(initialToken) {
   const state = { current: initialToken || null, writes: [], removes: 0 };
@@ -86,3 +88,118 @@ test('listCaptures ignores active.json/pending.json and returns lastUsage', asyn
   const st = await antigravity.status(ctx, { keychain: kc.adapter });
   assert.strictEqual(st.signedIn, true);
 });
+
+const BAD_SLUGS = ['../..', '..', '', 'a/b'];
+
+function ctxWithSentinel() {
+  const ctx = makeCtx();
+  const sentinel = path.join(ctx.configDir, 'sentinel.txt');
+  fs.mkdirSync(ctx.configDir, { recursive: true });
+  fs.writeFileSync(sentinel, 'keep');
+  return { ctx: ctx, sentinel: sentinel };
+}
+
+test('EBADSLUG: removeCapture refuses names that could leave the antigravity folder', function () {
+  const w = ctxWithSentinel();
+  for (const bad of BAD_SLUGS) {
+    assert.throws(
+      function () {
+        antigravity.removeCapture(w.ctx, bad);
+      },
+      { code: 'EBADSLUG' },
+      JSON.stringify(bad),
+    );
+  }
+  assert.ok(fs.existsSync(w.sentinel), 'config dir must be untouched');
+});
+
+test('EBADSLUG: capture and switchTo refuse the same names and write nothing', async function () {
+  const w = ctxWithSentinel();
+  const kc = fakeKeychain(JSON.stringify({ email: 'x@example.com', access_token: 'tok-' + 'x' }));
+  for (const bad of BAD_SLUGS) {
+    await assert.rejects(antigravity.capture(w.ctx, bad, { keychain: kc.adapter }), { code: 'EBADSLUG' });
+    await assert.rejects(antigravity.switchTo(w.ctx, bad, { keychain: kc.adapter }), { code: 'EBADSLUG' });
+  }
+  assert.strictEqual(kc.state.writes.length, 0);
+  assert.ok(fs.existsSync(w.sentinel));
+  assert.deepStrictEqual(fs.readdirSync(w.ctx.configDir), ['sentinel.txt']);
+});
+
+test('isValidSlug: plain names only', function () {
+  for (const ok of ['alpha', 'a.b-c_d', 'A1', 'x'.repeat(64)])
+    assert.strictEqual(antigravity.isValidSlug(ok), true, ok);
+  for (const bad of ['', '.', '..', '...', '.hidden', 'a/b', 'a\\b', '../x', 'x'.repeat(65), null, 5]) {
+    assert.strictEqual(antigravity.isValidSlug(bad), false, String(bad));
+  }
+});
+
+test('resolveCapture: exact slug or 1-based number; unknown is null', async function () {
+  const ctx = makeCtx();
+  const kc = fakeKeychain(JSON.stringify({ email: 'a@example.com', access_token: 'tok-' + 'a' }));
+  await antigravity.capture(ctx, 'alpha', { keychain: kc.adapter });
+  await antigravity.capture(ctx, 'beta', { keychain: kc.adapter });
+  const slugs = antigravity.listCaptures(ctx).map(function (c) {
+    return c.slug;
+  });
+  assert.strictEqual(antigravity.resolveCapture(ctx, 'beta'), 'beta');
+  assert.strictEqual(antigravity.resolveCapture(ctx, '1'), slugs[0]);
+  assert.strictEqual(antigravity.resolveCapture(ctx, '2'), slugs[1]);
+  assert.strictEqual(antigravity.resolveCapture(ctx, '3'), null);
+  assert.strictEqual(antigravity.resolveCapture(ctx, '0'), null);
+  assert.strictEqual(antigravity.resolveCapture(ctx, '../..'), null);
+  assert.strictEqual(antigravity.resolveCapture(ctx, undefined), null);
+});
+
+// ---- CLI: remove by number, needs --force -------------------------------------------------
+
+const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
+function runCli(home, args) {
+  return spawnSync(process.execPath, [BIN].concat(args), {
+    encoding: 'utf8',
+    timeout: 30000,
+    env: Object.assign({}, process.env, {
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CONFIG_HOME: path.join(home, '.config'),
+      APPDATA: path.join(home, 'AppData', 'Roaming'),
+      KEYFLIP_CONFIG_DIR: path.join(home, 'kfcfg'),
+      KEYFLIP_VCS: 'off',
+    }),
+  });
+}
+
+test(
+  'antigravity remove <number>: no --force prints the plan and removes nothing; --force removes only that one',
+  {
+    skip: process.platform !== 'darwin',
+  },
+  function () {
+    const home = tmpdir();
+    const base = path.join(home, 'kfcfg', 'surfaces', 'antigravity');
+    for (const slug of ['alpha', 'beta']) {
+      fs.mkdirSync(path.join(base, slug), { recursive: true });
+      fs.writeFileSync(
+        path.join(base, slug, 'meta.json'),
+        JSON.stringify({ email: slug + '@example.com', capturedAt: '2026-12-01T00:00:00Z' }),
+      );
+    }
+    const first = antigravity.listCaptures({ configDir: path.join(home, 'kfcfg') })[0].slug;
+
+    const dry = runCli(home, ['antigravity', 'remove', '1']);
+    assert.strictEqual(dry.status, 1, dry.stderr);
+    assert.match(dry.stdout + dry.stderr, /--force/);
+    assert.ok(fs.existsSync(path.join(base, 'alpha')) && fs.existsSync(path.join(base, 'beta')));
+
+    const bad = runCli(home, ['antigravity', 'remove', '../..', '--force']);
+    assert.strictEqual(bad.status, 1, bad.stderr);
+    assert.ok(fs.existsSync(path.join(base, 'alpha')));
+
+    const real = runCli(home, ['antigravity', 'remove', '1', '--force']);
+    assert.strictEqual(real.status, 0, real.stderr);
+    const left = ['alpha', 'beta'].filter(function (s) {
+      return fs.existsSync(path.join(base, s));
+    });
+    assert.strictEqual(left.length, 1);
+    assert.notStrictEqual(left[0], first);
+  },
+);

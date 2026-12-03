@@ -86,6 +86,30 @@ function surfaceDir(ctx) {
   return path.join(ctx.configDir, 'surfaces', 'antigravity');
 }
 
+// A saved-account name becomes a folder name, so it must be a plain name: no separators,
+// no dot-only names, nothing that can leave the antigravity folder.
+function isValidSlug(slug) {
+  return (
+    typeof slug === 'string' && slug.length <= 64 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug) && !/^\.+$/.test(slug)
+  );
+}
+
+function badSlug(slug) {
+  const e = new Error('invalid antigravity account name: ' + JSON.stringify(String(slug).slice(0, 40)));
+  /** @type {any} */ (e).code = 'EBADSLUG';
+  return e;
+}
+
+// The capture folder for a slug; throws EBADSLUG unless the name is valid and the folder is strictly inside the root.
+function captureDir(ctx, slug) {
+  if (!isValidSlug(slug)) throw badSlug(slug);
+  const root = surfaceDir(ctx);
+  const dir = path.join(root, slug);
+  const rel = path.relative(root, dir);
+  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) throw badSlug(slug);
+  return dir;
+}
+
 function activePath(ctx) {
   return path.join(surfaceDir(ctx), 'active.json');
 }
@@ -137,7 +161,7 @@ function writeLastUsage(ctx, slug, lastUsage) {
 async function capture(ctx, slug, opts) {
   opts = opts || {};
   const kc = keychainOf(opts);
-  const dir = path.join(surfaceDir(ctx), slug);
+  const dir = captureDir(ctx, slug);
   fs.mkdirSync(dir, { recursive: true });
 
   const tokenResult = await kc.read();
@@ -187,7 +211,7 @@ async function capture(ctx, slug, opts) {
 async function switchTo(ctx, slug, opts) {
   opts = opts || {};
   const kc = keychainOf(opts);
-  const dir = path.join(surfaceDir(ctx), slug);
+  const dir = captureDir(ctx, slug);
   const tokenPath = path.join(dir, 'token.json');
 
   if (!fs.existsSync(tokenPath)) {
@@ -248,6 +272,19 @@ function listCaptures(ctx) {
     .filter(Boolean);
 }
 
+// Resolve a user reference to a saved slug: an exact slug, or a 1-based number into listCaptures. Null when none.
+function resolveCapture(ctx, ref) {
+  if (ref == null) return null;
+  const captures = listCaptures(ctx);
+  const s = String(ref);
+  for (let i = 0; i < captures.length; i++) if (captures[i].slug === s) return captures[i].slug;
+  if (/^[0-9]+$/.test(s)) {
+    const i = parseInt(s, 10);
+    return i >= 1 && i <= captures.length ? captures[i - 1].slug : null;
+  }
+  return null;
+}
+
 // Check if Antigravity is currently logged in.
 async function status(ctx, opts) {
   const kc = keychainOf(opts);
@@ -262,7 +299,7 @@ async function status(ctx, opts) {
 
 // Remove a captured account (does NOT touch keychain).
 function removeCapture(ctx, slug) {
-  const dir = path.join(surfaceDir(ctx), slug);
+  const dir = captureDir(ctx, slug);
   if (!fs.existsSync(dir)) {
     throw new Error('no capture for antigravity/' + slug);
   }
@@ -271,6 +308,8 @@ function removeCapture(ctx, slug) {
 }
 
 export {
+  isValidSlug,
+  resolveCapture,
   capture,
   switchTo,
   listCaptures,
