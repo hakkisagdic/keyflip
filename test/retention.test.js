@@ -36,6 +36,9 @@ function cli(home, args, opts) {
       USERPROFILE: home,
       XDG_CONFIG_HOME: path.join(home, '.config'),
       KEYFLIP_CONFIG_DIR: path.join(home, '.config', 'keyflip'),
+      // context.js prefers CLAUDE_CONFIG_DIR over HOME: a gate started inside a keyflip session would
+      // otherwise point `fix --confirm` at the real Claude settings file.
+      CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
       APPDATA: path.join(home, 'AppData', 'Roaming'),
       KEYFLIP_TEST_CLAUDE: 'stopped',
       KEYFLIP_VCS: 'off',
@@ -262,6 +265,36 @@ test('doctor: the retention row stays quiet when settings.json is unreadable (th
   const ctx = makeCtx();
   fs.mkdirSync(ctx.claudeDir, { recursive: true });
   fs.writeFileSync(ctx.claudeSettingsPath, '{ nope');
+  const r = await doctor.diagnose(ctx);
+  assert.strictEqual(
+    r.checks.find((c) => c.name === 'chat retention'),
+    undefined,
+  );
+});
+
+test('fix --confirm keeps CRLF line endings and refuses a settings file that is not a JSON object', function () {
+  const home = mkhome();
+  fs.writeFileSync(settingsPath(home), '{\r\n  "a": 1\r\n}\r\n');
+  const r = cli(home, ['retention', 'fix', '--confirm']);
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.strictEqual(
+    fs.readFileSync(settingsPath(home), 'utf8'),
+    '{\r\n  "a": 1,\r\n  "cleanupPeriodDays": 36500\r\n}\r\n',
+  );
+
+  for (const body of ['[1]\n', 'null\n']) {
+    const h = mkhome();
+    fs.writeFileSync(settingsPath(h), body);
+    const refused = cli(h, ['retention', 'fix', '--confirm']);
+    assert.strictEqual(refused.status, 1, body);
+    assert.strictEqual(fs.readFileSync(settingsPath(h), 'utf8'), body, 'file unchanged');
+    assert.deepStrictEqual(backups(h), []);
+  }
+});
+
+test('doctor: no retention row on a machine without a Claude directory', async function () {
+  const ctx = makeCtx();
+  assert.ok(!fs.existsSync(ctx.claudeDir));
   const r = await doctor.diagnose(ctx);
   assert.strictEqual(
     r.checks.find((c) => c.name === 'chat retention'),
