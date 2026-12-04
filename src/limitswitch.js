@@ -32,26 +32,33 @@ const MAX_SCAN = 512 * 1024;
 
 // Claude Code's own wording for a spent subscription pool, as seen in `claude -p` output, stream-json
 // results and StopFailure payloads. A per-minute 429 and an API-credit message are NOT in this list.
+// "usage limit … resets" counts only with Claude's name in front: another tool's "your usage limit
+// resets on the 1st" (a tool result, a job's own output) is not a spent Claude pool. A rate_limit_error
+// that names a quota counts unless it is the per-minute kind (pace.limitMatch decides that one).
 const QUOTA_RES = [
   /Claude AI usage limit reached/i,
   /You(?:'ve| have) (?:hit|reached) your (?:weekly |5-hour |session |opus |fable |sonnet )?(?:usage )?limit/i,
   /(?:usage|weekly|5-hour|session|opus|fable|sonnet) limit reached/i,
-  /usage limit[^\n]{0,80}\bresets?\b/i,
-  /"type"\s*:\s*"rate_limit_error"[^\n]{0,200}(?:usage limit|quota)/i,
+  /\bClaude(?: AI)? usage limit\b[^\n]{0,80}\bresets?\b/i,
 ];
 
-// -> { limit: boolean, kind: 'quota'|'rate'|null, resetsAt: ISO|null, untilMs: number|null }
+// -> { limit: boolean, kind: 'quota'|'rate'|null, resetsAt: ISO|null, untilMs: number|null,
+//      matched: the matched line (redacted, at most 200 characters) | null }
 function detect(text, opts) {
   const s = String(text || '');
   const nowMs = opts && typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
-  const out = { limit: false, kind: null, resetsAt: null, untilMs: null };
+  const out = { limit: false, kind: null, resetsAt: null, untilMs: null, matched: null };
   if (!s) return out;
-  const quota = QUOTA_RES.some(function (re) {
-    return re.test(s);
+  let hit = null;
+  QUOTA_RES.forEach(function (re) {
+    const m = re.exec(s);
+    if (m && (hit === null || m.index < hit.index)) hit = { kind: 'quota', index: m.index, text: m[0] };
   });
-  out.kind = quota ? 'quota' : pace.classify429(s);
+  if (!hit) hit = pace.limitMatch(s);
+  out.kind = hit ? hit.kind : null;
   out.limit = out.kind === 'quota';
-  if (!quota) return out;
+  if (hit) out.matched = pace.evidenceLine(s, hit.index, hit.text);
+  if (!out.limit) return out;
   // "Claude AI usage limit reached|1733250000" (epoch seconds) or "resets 3pm (Europe/Istanbul)".
   const epoch = /usage limit reached\|(\d{9,13})\b/i.exec(s);
   let ms = null;
@@ -230,12 +237,24 @@ async function switchHeadless(ctx, o, deps) {
   const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
   const d = detect(o.text, { nowMs: nowMs });
   if (!d.limit) return { ok: false, switched: false, reason: 'no usage-limit answer in the output' };
-  if (o.from)
-    await pace.noteLimit(ctx, o.from, 'quota', {
+  if (o.from) {
+    const n = await pace.noteLimit(ctx, o.from, 'quota', {
       untilMs: d.untilMs || undefined,
       source: 'limit-switch',
+      matched: d.matched,
+      sessionId: o.sessionId,
       nowMs: nowMs,
     });
+    ledger.append(ctx, {
+      kind: 'pace.limit',
+      tool: 'claude',
+      account: o.from,
+      surface: 'headless',
+      owner: o.owner,
+      result: 'quota',
+      reason: pace.evidenceReason('spent pool (headless job output)', n),
+    });
+  }
   const next = await pickNext(ctx, o.from, Object.assign({}, deps, { nowMs: nowMs }));
   if (!next.account) {
     ledger.append(ctx, {
@@ -285,20 +304,39 @@ async function switchHeadless(ctx, o, deps) {
 // CLI login, swap the CLI login to the next one (core.performSwitch: the same in-place swap `keyflip
 // <name> --only cli` does); a running Claude Code reads the new login on its next request. The desktop
 // app is NOT touched (its Code tab holds its own token for the life of its engine process).
-// o: { account, text, entrypoint }. deps.performSwitch / deps.activeAccount are the test seams.
+// o: { account, text, entrypoint, sessionId, hit?, source? } (the daemon's watcher passes hit, its proof
+// and source 'limit-watch'). deps.performSwitch / deps.activeAccount are the test seams.
 async function switchInPlace(ctx, o, deps) {
   deps = deps || {};
   const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
   const d = o.hit
-    ? { limit: true, kind: 'quota', untilMs: o.hit.untilMs || null, resetsAt: o.hit.resetsAt || null }
+    ? {
+        limit: true,
+        kind: 'quota',
+        untilMs: o.hit.untilMs || null,
+        resetsAt: o.hit.resetsAt || null,
+        matched: o.hit.proof || null,
+      }
     : detect(o.text, { nowMs: nowMs });
   if (!d.limit) return { ok: false, switched: false, reason: 'no usage-limit answer' };
-  if (o.account)
-    await pace.noteLimit(ctx, o.account, 'quota', {
+  if (o.account) {
+    const n = await pace.noteLimit(ctx, o.account, 'quota', {
       untilMs: d.untilMs || undefined,
-      source: 'limit-hook',
+      source: o.source || 'limit-hook',
+      matched: d.matched,
+      sessionId: o.sessionId,
+      entrypoint: o.entrypoint,
       nowMs: nowMs,
     });
+    ledger.append(ctx, {
+      kind: 'pace.limit',
+      tool: 'claude',
+      account: o.account,
+      surface: 'cli',
+      result: 'quota',
+      reason: pace.evidenceReason(o.hit ? 'spent pool (limit watcher)' : 'spent pool (StopFailure hook)', n),
+    });
+  }
   const next = await pickNext(ctx, o.account, Object.assign({}, deps, { nowMs: nowMs }));
   const desktop = o.entrypoint === 'claude-desktop';
   if (!next.account) {
@@ -400,8 +438,14 @@ async function watch(ctx, o, deps) {
     const sig = deps.limitSignal || limitsignal.recentLimitHit;
     const h = await sig(ctx, { nowMs: nowMs, activeAccount: live });
     if (h && h.at && !(st.lastHitAt && Date.parse(h.at) <= Date.parse(st.lastHitAt))) {
-      hit = { at: h.at, resetsAt: h.resetsAt || null, untilMs: h.resetsAt ? Date.parse(h.resetsAt) : null };
-      proof = 'transcript limit line at ' + h.at;
+      hit = {
+        at: h.at,
+        resetsAt: h.resetsAt || null,
+        untilMs: h.resetsAt ? Date.parse(h.resetsAt) : null,
+        sessionId: h.sessionId || null,
+        entrypoint: h.entrypoint || null,
+      };
+      proof = 'transcript limit line at ' + h.at + (h.kind ? ' (' + h.kind + ', ' + (h.source || '?') + ')' : '');
     }
   } catch {
     /* a broken signal never breaks the watcher */
@@ -418,7 +462,7 @@ async function watch(ctx, o, deps) {
           resetsAt: r.resetsAt || null,
           untilMs: r.resetsAt ? Date.parse(r.resetsAt) : null,
         };
-        proof = 'weekly reading at ' + r.used + '%';
+        proof = 'weekly reading at ' + r.used + '%' + (r.readAt ? ' (read ' + r.readAt + ')' : '');
       }
     } catch {
       /* no reading */
@@ -431,9 +475,16 @@ async function watch(ctx, o, deps) {
       account: live,
       reason: 'no account to move to yet (tried ' + new Date(st.lastTryAt).toISOString() + ')',
     };
+  hit.proof = proof;
   const r = await switchInPlace(
     ctx,
-    { account: live, hit: hit, entrypoint: o.entrypoint },
+    {
+      account: live,
+      hit: hit,
+      entrypoint: o.entrypoint || hit.entrypoint || undefined,
+      sessionId: hit.sessionId || undefined,
+      source: 'limit-watch',
+    },
     Object.assign({}, deps, { nowMs: nowMs, activeAccount: live }),
   );
   const next = { lastHitAt: hit.at };

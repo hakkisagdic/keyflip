@@ -270,7 +270,7 @@ const CATALOG = [
     group: 'accounts',
     safe: true,
     usage:
-      'keyflip pace [--json] [--cached] [--model M] [--watch [--interval S]] | pace note <account> quota|rate | pace hook <event>',
+      'keyflip pace [--json] [--cached] [--model M] [--watch [--interval S]] | pace note <account> quota|rate | pace clear <account>|--all | pace hook <event>',
     desc: 'The pacing model: per account used, left, hours to reset, burn per hour, the safe rate and the recommendation (take more, normal, slow down, rest); which account takes the next job, and where the desktop app should be.',
   },
   {
