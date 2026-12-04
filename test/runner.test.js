@@ -200,6 +200,8 @@ test(
       'the runner to record the exit',
     );
     assert.strictEqual(done.signal, 'SIGTERM');
+    // finish() sets the record state first and appends job.exit just after: wait for the event, never read once.
+    await until(() => jobKinds(ctx, job.id).includes('job.exit'), 3000, 'the job.exit event');
     assert.deepStrictEqual(jobKinds(ctx, job.id), ['job.start', 'job.stop', 'job.exit'], 'one event per job step');
     // `wait` on a job a signal ended is never a success: 128 + SIGTERM.
     const w = spawnSync(process.execPath, [BIN, 'run', 'wait', job.id], { env: envFor(ctx), encoding: 'utf8' });
@@ -249,6 +251,7 @@ test(
     assert.strictEqual(runner.readJob(ctx, job.id).state, 'running', 're-adopted');
     const lost = await until(() => runner.readJob(ctx, dead.id).state === 'lost', 3000, 'lost');
     assert.ok(lost);
+    await until(() => jobKinds(ctx, dead.id).includes('job.exit'), 3000, 'the lost job.exit event');
     assert.deepStrictEqual(jobKinds(ctx, dead.id), ['job.exit']);
 
     await runner.stop(ctx, job.id, { graceMs: 3000 });
@@ -262,6 +265,7 @@ test(
     );
     assert.strictEqual(ended.exitUnknown, true, 'an adopted job has no exit status to report');
     assert.strictEqual(runnercli.exitCodeOf(ended), 1, 'so wait does not call it a success');
+    await until(() => jobKinds(ctx, job.id).includes('job.exit'), 3000, 'the adopted job.exit event');
     assert.deepStrictEqual(jobKinds(ctx, job.id), ['job.start', 'job.stop', 'job.exit']);
     await stopRunner(b);
   },
