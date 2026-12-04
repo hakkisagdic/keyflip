@@ -45,7 +45,23 @@ if (process.platform !== 'win32') {
     fs.chmodSync(shim, 0o755);
   }
 }
-const env = Object.assign({}, process.env, {
+// Hermetic environment: the test processes must not inherit KEYFLIP_* variables from the caller (a factory job
+// sets KEYFLIP_SWITCH_ON_LIMIT, a developer shell may carry KEYFLIP_REAL_KEYCHAIN or KEYFLIP_KEYCHAIN_FILE, ...).
+// Every inherited KEYFLIP_* variable is dropped except this allowlist:
+//   - KEYFLIP_VCS
+//   - opt-in knobs with the prefix KEYFLIP_TEST_ or KEYFLIP_RUN_ (e.g. KEYFLIP_RUN_SWIFT_SMOKE,
+//     KEYFLIP_TEST_REAL_MODEL)
+// KEYFLIP_TEST_OFFLINE and KEYFLIP_SPAWN_LOG are set by the runner below, after this cleanup.
+const baseEnv = {};
+for (const [key, value] of Object.entries(process.env)) {
+  const upper = key.toUpperCase();
+  if (upper.startsWith('KEYFLIP_')) {
+    const allowed = upper === 'KEYFLIP_VCS' || upper.startsWith('KEYFLIP_TEST_') || upper.startsWith('KEYFLIP_RUN_');
+    if (!allowed) continue;
+  }
+  baseEnv[key] = value;
+}
+const env = Object.assign({}, baseEnv, {
   KEYFLIP_TEST_OFFLINE: '1',
   KEYFLIP_SPAWN_LOG: logFile,
   PATH: shimDir + path.delimiter + (process.env.PATH || ''),
