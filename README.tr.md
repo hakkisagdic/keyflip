@@ -49,7 +49,7 @@ Claude (web ve masaüstü uygulama) artık **passkey (WebAuthn) ile giriş** sun
 
 ## Gereksinimler
 
-- **Node.js ≥ 18** (Claude Code zaten Node gerektirir)
+- **Node.js ≥ 20** (Claude Code zaten Node gerektirir)
 - Kaydetmek istediğiniz hesap(lar)a girişli **Claude** uygulaması / Claude Code
 - macOS, Linux veya Windows
 

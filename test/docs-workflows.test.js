@@ -174,3 +174,35 @@ test('README.tr.md Yayınlama section mirrors publish.yml flow and package.json 
   assert.doesNotMatch(section, /@[a-z0-9._-]+\/keyflip/i);
   assert.match(section, new RegExp('npm publish --access public\\s+#\\s*' + escapeRegExp(pkg.name) + '\\b'));
 });
+
+function enginesNodeMajor(pkg) {
+  const m = /(\d+)/.exec(String((pkg && pkg.engines && pkg.engines.node) || ''));
+  assert.ok(m, 'package.json engines.node must name a minimum major version');
+  return Number(m[1]);
+}
+
+function requirementsNodeMajor(section, label) {
+  const m = /Node\.js\s*[≥>=]+\s*(\d+)/.exec(section);
+  assert.ok(m, label + ' Requirements must state a Node.js minimum version');
+  return Number(m[1]);
+}
+
+test('README requirements match package.json engines.node', function () {
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  const want = enginesNodeMajor(pkg);
+  const docs = [
+    ['README.md', 'Requirements'],
+    ['README.tr.md', 'Gereksinimler'],
+  ];
+  docs.forEach(function (doc) {
+    const file = doc[0];
+    const heading = doc[1];
+    const section = extractSection(fs.readFileSync(path.join(REPO_ROOT, file), 'utf8'), heading);
+    assert.ok(section.length > 0, file + ' must contain a ' + heading + ' section');
+    assert.strictEqual(
+      requirementsNodeMajor(section, file),
+      want,
+      file + ' must require Node.js >= ' + want + ' to match package.json engines',
+    );
+  });
+});
