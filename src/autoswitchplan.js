@@ -19,6 +19,7 @@ import * as _autosw from './autoswitch.js';
 import * as _failover from './failover.js';
 import * as _svc from './autoswitchservice.js';
 import * as _accountdir from './accountdir.js';
+import * as _dupcred from './dupcred.js';
 
 function cfg(ctx, key, dflt) {
   try {
@@ -261,6 +262,18 @@ async function plan(ctx, opts) {
     }
     return deadCache[name];
   };
+  // name -> duplicate-credential refusal (the same check the tick and core.performSwitch make)
+  let dups = null;
+  const dupOf = function (name) {
+    if (dups === null) {
+      try {
+        dups = typeof opts.duplicates === 'function' ? opts.duplicates() : _dupcred.refusals(ctx);
+      } catch {
+        dups = {};
+      }
+    }
+    return dups[name] ? dups[name].reason : null;
+  };
   const accounts = scoped.map(function (e) {
     const info = eff[e.name] || {};
     let headroom = typeof info.headroom === 'number' ? info.headroom : null;
@@ -272,10 +285,12 @@ async function plan(ctx, opts) {
     }
     let why = null;
     let hasCli = false;
+    let unreadable = null;
     try {
       hasCli = !!ctx.store.getProfile(e.name);
-    } catch {
+    } catch (err) {
       hasCli = false;
+      if (err && err.code === 'EKEYCHAIN') unreadable = String(err.message || err.code).slice(0, 120);
     }
     let wrong = null;
     try {
@@ -284,9 +299,11 @@ async function plan(ctx, opts) {
       wrong = null;
     }
     if (e.enabled === false) why = 'disabled';
+    else if (unreadable) why = 'keychain unreadable (' + unreadable + ')';
     else if (!hasCli) why = 'no saved CLI login';
     else if (wrong) why = 'its saved login is ' + wrong + "'s token";
     else if (deadOf(e.name)) why = deadOf(e.name);
+    else if (dupOf(e.name)) why = dupOf(e.name);
     else if (!breaker.isAvailable(ctx, e.name, { nowMs: opts.nowMs })) why = 'cooling down (circuit breaker)';
     return {
       name: e.name,

@@ -12,6 +12,7 @@ import * as _claude from './claude.js';
 import * as _profiles from './profiles.js';
 import * as _core from './core.js';
 import * as _longtoken from './longtoken.js';
+import * as _dupcred from './dupcred.js';
 import _os from 'os';
 import _readline from 'readline';
 
@@ -412,7 +413,18 @@ async function performLongLived(ctx, opts) {
   } catch (e) {
     cur = null;
   }
-  const replacedProfile = !cur || longtoken.isDead(cur, now);
+  // The saved profile is replaced when it cannot be used any more, and also when it is a copy of
+  // another account's token (duplicate credential): kept, it would still be the one a switch writes.
+  let dupProfile = false;
+  if (cur && !longtoken.isDead(cur, now)) {
+    try {
+      const t = JSON.parse(cur).claudeAiOauth.accessToken;
+      dupProfile = !!t && _dupcred.twinsOf(ctx, name, { token: t }).length > 0;
+    } catch (e) {
+      dupProfile = false;
+    }
+  }
+  const replacedProfile = !cur || longtoken.isDead(cur, now) || dupProfile;
   if (replacedProfile) ctx.store.setProfile(name, res.blob);
   if (!meta) {
     const oa = {};

@@ -208,6 +208,27 @@ test('a dead saved login is never a target, even when its usage reads well', asy
   assert.match(dead.why, /refresh rejected/);
 });
 
+test('a saved login that is a copy of the live token is never a target (duplicate credential)', async function () {
+  const ctx = pair();
+  ctx.store.setProfile('sun', ctx.store.getProfile('fri')); // sun's saved login is fri's token
+  ctx.store.setProfile('longlived__fri', ctx.store.getProfile('fri')); // the token was minted for fri
+  const f = weeklyFetch({ TF: { pct: 99, resetsAt: FRI }, TS: { pct: 0, resetsAt: SUN } });
+  const s = await both(ctx, f);
+  assert.strictEqual(s.p.action, 'no-candidate');
+  assert.notStrictEqual(s.r.state, 'switched');
+  assert.ok(
+    s.r.skippedCandidates.some(function (k) {
+      return k.name === 'sun' && /^duplicate credential/.test(k.reason);
+    }),
+  );
+  const p = await asplan.plan(ctx, opts(f));
+  const sun = p.accounts.find(function (a) {
+    return a.name === 'sun';
+  });
+  assert.strictEqual(sun.runnable, false);
+  assert.match(sun.why, /^duplicate credential: the saved CLI login of sun is the same token as fri's/);
+});
+
 test('no account with room: stay, never a paid API', async function () {
   const ctx = pair();
   const f = weeklyFetch({ TF: { pct: 100, resetsAt: FRI }, TS: { pct: 100, resetsAt: SUN } });

@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { createContext } from './context.js';
 import * as core from './core.js';
+import * as _dupcred from './dupcred.js';
 import * as instances from './instances.js';
 import * as profiles from './profiles.js';
 import * as appctl from './platform.js';
@@ -14980,6 +14981,13 @@ async function cmdAdd(ctx, rest) {
         ? "↻ CLI login: '" + cliRes.email + "' already saved as '" + cliRes.name + "' — refreshed."
         : "💾 CLI login: saved '" + cliRes.email + "' as '" + cliRes.name + "'.",
     );
+    let dupWarn = null;
+    try {
+      dupWarn = _dupcred.saveWarning(ctx, cliRes.name);
+    } catch (e) {
+      dupWarn = null;
+    }
+    if (dupWarn) print(style.warn('⚠ ' + dupWarn));
   }
 
   // Desktop app: pass the explicit name through only when the CLI didn't take it

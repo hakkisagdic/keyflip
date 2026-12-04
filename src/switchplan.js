@@ -80,6 +80,12 @@ function build(facts, opts) {
   // Every surface moves by default; `--only` narrows it (opts.surfaces from the CLI's parser). The
   // legacy `opts.browser === false` still means "not the browser".
   const sf = opts.surfaces || { cli: true, app: true, browser: opts.browser !== false, only: false };
+  // core.performSwitch refuses a CLI switch onto a duplicate credential, so the plan says so up front.
+  if (sf.cli && facts.duplicate)
+    return refuse(
+      facts.duplicate +
+        (sf.app ? '; the desktop app alone can still move: keyflip ' + facts.target + ' --only app' : ''),
+    );
   // The saved desktop-app sign-in cannot be refreshed (a claude.ai cookie needs a human), so its AGE
   // is a fact the user should see before relying on it: near its hard 28-day end, or past the age at
   // which the server has refused one before (the "Sign in again" banner).

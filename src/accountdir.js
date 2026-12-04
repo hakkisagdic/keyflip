@@ -159,10 +159,11 @@ function keychainText(e) {
     .slice(0, 160);
 }
 
-// Why `name` cannot take a job, for the "skipped" lists: a dead login, an unreadable Keychain, or
+// Why `name` cannot take a job, for the "skipped" lists: a dead login, a duplicate credential, an unreadable Keychain, or
 // genuinely no saved CLI login. r: a reading with deadReason / unreadable (pace.readAccounts).
 function notRunnableReason(r) {
   if (r.deadReason) return r.deadReason;
+  if (r.duplicate) return r.duplicate;
   if (r.unreadable)
     return r.account + ': keychain unreadable, the saved login could not be read (' + r.unreadable + ')';
   return r.account + ': no saved CLI login';

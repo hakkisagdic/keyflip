@@ -23,6 +23,7 @@ import * as _appauth from './appauth.js';
 import * as _resetread from './resetread.js';
 import * as _log from './log.js';
 import * as _exec from './exec.js';
+import * as _dupcred from './dupcred.js';
 import * as _spawnguard from './spawnguard.js';
 import * as _exceptions from './exceptions.js';
 import * as _journal from './kfagent/journal.js';
@@ -1019,6 +1020,8 @@ async function tickInner(ctx, opts, out) {
     if (primaryProfile) {
       try {
         primaryHasCli = !!ctx.store.getProfile(primaryProfile.name);
+        // a primary whose saved login is a copy of another account's token: returning changes nothing
+        if (primaryHasCli && _dupcred.switchRefusal(ctx, primaryProfile.name)) primaryHasCli = false;
       } catch (e) {
         primaryHasCli = false;
       }
@@ -1108,6 +1111,7 @@ async function tickInner(ctx, opts, out) {
   async function gatherCandidates(cacheTtlMs) {
     let candidates = [];
     const skipped = [];
+    let dups = null; // name -> duplicate-credential refusal, read once per gather
     for (let k = 1; k <= list.length; k++) {
       const e = list[(activeIdx + k) % list.length];
       if (e.active) continue;
@@ -1147,6 +1151,19 @@ async function tickInner(ctx, opts, out) {
       const dead = deadLoginOf(ctx, e.name, opts);
       if (dead) {
         skipped.push({ name: e.name, reason: dead });
+        continue;
+      }
+      // A copy of another account's token: switching to it changes the label, not the quota.
+      if (dups === null) {
+        try {
+          dups = _dupcred.refusals(ctx);
+        } catch (err) {
+          dups = {};
+        }
+      }
+      const dup = dups[e.name] || null;
+      if (dup) {
+        skipped.push({ name: e.name, reason: dup.reason });
         continue;
       }
       candidates.push(e);

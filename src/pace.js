@@ -44,6 +44,7 @@ import * as _usage from './usage.js';
 import * as _resetread from './resetread.js';
 import * as _history from './history.js';
 import * as _accountdir from './accountdir.js';
+import * as _dupcred from './dupcred.js';
 import { atomicWrite } from './fsutil.js';
 
 const RECS = ['take more', 'normal', 'slow down', 'rest', 'unknown'];
@@ -342,6 +343,7 @@ async function readAccounts(ctx, opts) {
   } catch {
     resets = {};
   }
+  let dups = null; // name -> duplicate-credential refusal (dupcred.refusals), read once
   return names.map(function (name) {
     const info = infos[name] || null;
     let u = info && info.usage ? info.usage : null;
@@ -376,10 +378,23 @@ async function readAccounts(ctx, opts) {
     let deadReason = null;
     if (opts.deadReason) deadReason = opts.deadReason(name);
     else if (!opts.runnable && login !== null) deadReason = _accountdir.deadLogin(ctx, name, { nowMs: nowMs });
+    // A saved login that is a copy of another account's token: a job "on" it spends the other account.
+    let duplicate = null;
+    if (!opts.runnable && login !== null && !deadReason) {
+      if (dups === null) {
+        try {
+          dups = opts.duplicates ? opts.duplicates() : _dupcred.refusals(ctx, { nowMs: nowMs });
+        } catch {
+          dups = {};
+        }
+      }
+      duplicate = dups[name] ? name + ': ' + dups[name].reason : null;
+    }
     return {
       account: name,
-      runnable: opts.runnable ? opts.runnable(name) : login !== null && !deadReason,
+      runnable: opts.runnable ? opts.runnable(name) : login !== null && !deadReason && !duplicate,
       deadReason: deadReason || null,
+      duplicate: duplicate,
       unreadable: ls.unreadable || null,
       login: login,
       status: (info && info.status) || 'no reading',
@@ -415,6 +430,7 @@ function paceOne(r, o, s) {
     account: r.account,
     runnable: !!r.runnable,
     deadReason: r.deadReason || null,
+    duplicate: r.duplicate || null,
     unreadable: r.unreadable || null,
     login: r.login || null,
     used: r.used,
