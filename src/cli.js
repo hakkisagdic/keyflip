@@ -14233,6 +14233,8 @@ async function cmdUpgrade(ctx) {
     const root = update.checkoutRoot(process.argv[1] || '');
     print('keyflip runs from a source checkout (' + root + ') — it already tracks that tree.');
     print('Update it with:  git -C ' + JSON.stringify(root) + ' pull --ff-only');
+    if (update.servicesAfterUpgrade(ctx.home).length)
+      print('then restart the background daemon so it runs the new code:  keyflip daemon start');
     return;
   }
   const spawn = update.upgradeSpawn(method);
@@ -14258,6 +14260,12 @@ async function cmdUpgrade(ctx) {
   if (r.status !== 0)
     return fail('upgrade failed (exit ' + r.status + ') — run manually:  ' + update.upgradeCommand(method));
   print(style.ok('✅') + ' Upgraded — run keyflip version to confirm.');
+  // The installed background jobs: rewritten and reloaded by the NEW binary (its plist paths, its code).
+  update.servicesAfterUpgrade(ctx.home).forEach(function (argv) {
+    const sr = _child_process.spawnSync(process.execPath, [process.argv[1]].concat(argv), { stdio: 'inherit' });
+    if (sr.status !== 0)
+      print(style.warn('⚠') + ' could not refresh the background job — run:  keyflip ' + argv.join(' '));
+  });
 }
 
 // One-line answer to "which account am I on?" (both surfaces).
@@ -17833,7 +17841,7 @@ async function cmdRefresh(ctx, rest) {
 function healthGlyph(status) {
   if (status === 'ok') return style.ok('✓');
   if (status === 'needs-human') return style.err('✗');
-  if (status === 'unknown') return style.warn('?');
+  if (status === 'unknown' || status === 'keychain-unreadable') return style.warn('?');
   if (status === 'disabled') return style.dim('-');
   return style.dim('·'); // missing
 }

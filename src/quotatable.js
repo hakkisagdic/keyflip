@@ -47,6 +47,8 @@ const CLAUDE_STATUS_REASONS = {
   unsupported:
     'the usage endpoint refuses this kind of sign-in; `keyflip quota --live` tries the saved claude.ai browser session',
   'no-creds': 'no saved CLI login for this account (keyflip add while signed in to it)',
+  'keychain-unreadable':
+    'the Keychain could not be read just now (busy or locked); the saved login is still there and the next reading asks again',
   expired: 'the saved CLI login has expired (keyflip refresh, or sign in again)',
   throttled: 'the usage endpoint is rate-limited for now; the next reading comes after its quiet window',
 };

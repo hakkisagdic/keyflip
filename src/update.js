@@ -142,7 +142,26 @@ function upgradeSpawn(method, platform) {
   return null;
 }
 
+// After an upgrade the background services must run the new code from a freshly written job: a
+// long-running daemon keeps the old code in memory, and its launchd plist may name an interpreter or a
+// script path the upgrade moved (an fnm node version, an old global node_modules). -> the keyflip
+// argv lists to run with the NEW binary: `daemon start` rewrites dev.keyflip.daemon's plist from the
+// current install and reloads it. Only what is installed is touched; nothing is installed anew.
+function servicesAfterUpgrade(home, platform, fsx) {
+  fsx = fsx || fs;
+  if ((platform || process.platform) !== 'darwin') return [];
+  const plist = path.join(home, 'Library', 'LaunchAgents', 'dev.keyflip.daemon.plist');
+  let installed = false;
+  try {
+    installed = fsx.existsSync(plist);
+  } catch {
+    installed = false;
+  }
+  return installed ? [['daemon', 'start']] : [];
+}
+
 export {
+  servicesAfterUpgrade,
   latestVersion,
   maybeNotify,
   cmpVersions,

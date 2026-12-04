@@ -48,12 +48,11 @@ class KeychainStore {
   }
 
   _read(service) {
-    const r = this.run(
-      SECURITY,
-      ['find-generic-password', '-s', service, '-a', this.account, '-w'].concat(this._tail()),
-      undefined,
-      { timeoutMs: TIMEOUT_MS },
-    );
+    const args = ['find-generic-password', '-s', service, '-a', this.account, '-w'].concat(this._tail());
+    let r = this.run(SECURITY, args, undefined, { timeoutMs: TIMEOUT_MS });
+    // A timeout on a busy machine is usually securityd queueing, not a locked keychain: ask once more
+    // before calling the read failed (a locked keychain or a refused ACL answers at once, not slowly).
+    if (r.code !== 0 && r.timedOut) r = this.run(SECURITY, args, undefined, { timeoutMs: TIMEOUT_MS });
     if (r.code === 0) return registerSecret(r.stdout.replace(/\r?\n$/, ''));
     if (r.code === NOT_FOUND) return null;
     throw keychainError('read of "' + service + '"', r);
