@@ -15,6 +15,9 @@ import * as dr from '../src/desktoprestart.js';
 import * as ls from '../src/limitswitch.js';
 import * as ledger from '../src/ledger.js';
 import * as toolswitch from '../src/toolswitch.js';
+import * as agy from '../src/antigravity.js';
+import * as qoder from '../src/qoder.js';
+import * as quotatable from '../src/quotatable.js';
 
 function login(ctx, email, uid, tok, scopes) {
   writeClaude(ctx, { oauthAccount: { emailAddress: email }, userID: uid });
@@ -310,4 +313,171 @@ test('Codex: when every other account is resting too, nothing moves; dry-run pla
   });
   assert.strictEqual(again[0].state, 'no-target');
   assert.deepStrictEqual(codex2.calls, []);
+});
+
+// ---- FAB-2262: Antigravity (agy) and the Qoder slot ----
+const agyBlob = (email) =>
+  'go-keyring-base64:' +
+  Buffer.from(
+    JSON.stringify({ token: { access_token: 'AT-' + email, refresh_token: 'RT-' + email }, id_token_email: email }),
+  ).toString('base64');
+function agyMachine(t, gemUsed) {
+  const ctx = makeCtx();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  const st = { cur: agyBlob('a@x.com'), running: false, usageAs: [] };
+  const keychain = {
+    read: async () => ({ found: true, token: st.cur }),
+    write: async (v) => ((st.cur = v), true),
+    remove: async () => ((st.cur = null), true),
+  };
+  // fake agy: answers /usage for whoever the keychain says is signed in; pgrep answers "running" on demand
+  const runner = async (cmd, args) => {
+    if (cmd === 'pgrep') return { code: st.running ? 0 : 1, stdout: '', stderr: '' };
+    const who = agy.decodeBlob(st.cur).email;
+    st.usageAs.push(who);
+    const used = gemUsed[who];
+    const g = (u) => ({ remaining_fraction: 1 - u, reset_time: new Date(Date.now() + 86400e3).toISOString() });
+    return {
+      code: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [
+                  Object.assign({ id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly' }, g(used)),
+                ],
+              },
+              {
+                name: 'Claude and GPT models',
+                buckets: [Object.assign({ id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly' }, g(1))],
+              },
+            ],
+          },
+        },
+      }),
+    };
+  };
+  return { ctx, st, keychain, runner };
+}
+
+test('agy: every saved Google account is a row; the active Gemini pool at 100% moves agy to the next account, read back; a running agy waits', async (t) => {
+  const m = agyMachine(t, { 'a@x.com': 1, 'b@x.com': 0.2 });
+  await agy.capture(m.ctx, 'a', { keychain: m.keychain });
+  m.st.cur = agyBlob('b@x.com');
+  await agy.capture(m.ctx, 'b', { keychain: m.keychain });
+  m.st.cur = agyBlob('a@x.com');
+  const agyOpts = { keychain: m.keychain, runner: m.runner };
+  // a reading for each account (agy reads whoever is signed in, so b is read while it is the live one)
+  await agyusageRead(m, 'b@x.com');
+  await agyusageRead(m, 'a@x.com');
+  const rows = (await quotatable.buildRows(m.ctx, { live: false })).filter(
+    (r) => r.tool === 'antigravity' && r.pool === 'gemini',
+  );
+  assert.deepStrictEqual(rows.map((r) => [r.account, r.used]).sort(), [
+    ['a', 100],
+    ['b', 20],
+  ]);
+  // the other account's spent reading alone never moves anything
+  const none = await toolswitch.tick(m.ctx, {
+    tools: ['agy'],
+    rows: rows.map((r) =>
+      r.account === 'a' ? Object.assign({}, r, { used: 30 }) : Object.assign({}, r, { used: 100 }),
+    ),
+    agy: agyOpts,
+  });
+  assert.strictEqual(none[0].state, 'ok', none[0].reason);
+  // agy running: deferred, nothing written
+  m.st.running = true;
+  const wait = await toolswitch.tick(m.ctx, { tools: ['agy'], rows, agy: agyOpts });
+  assert.strictEqual(wait[0].state, 'deferred');
+  assert.strictEqual(agy.decodeBlob(m.st.cur).email, 'a@x.com');
+  // idle: moves a -> b, the keychain reads back as b, the ledger has the event
+  m.st.running = false;
+  const out = await toolswitch.tick(m.ctx, { tools: ['agy'], rows, agy: agyOpts });
+  assert.deepStrictEqual([out[0].state, out[0].from, out[0].to], ['switched', 'a', 'b']);
+  assert.strictEqual(agy.decodeBlob(m.st.cur).email, 'b@x.com');
+  assert.strictEqual(await agy.liveSlug(m.ctx, { keychain: m.keychain }), 'b');
+  assert.strictEqual(
+    ledger.query(m.ctx, { kind: 'limit.switch' }).filter((e) => e.tool === 'antigravity' && e.result === 'ok').length,
+    1,
+  );
+});
+
+async function agyusageRead(m, who) {
+  m.st.cur = agyBlob(who);
+  const u = await import('../src/agyusage.js');
+  await u.readUsage(m.ctx, { runner: m.runner, keychain: m.keychain, includeCredits: false });
+}
+
+test('agy: the Claude and GPT pool alone never moves the account; when the other account is spent too nothing moves; an unsaved login moves nothing', async (t) => {
+  const m = agyMachine(t, { 'a@x.com': 1, 'b@x.com': 1 });
+  await agy.capture(m.ctx, 'a', { keychain: m.keychain });
+  m.st.cur = agyBlob('b@x.com');
+  await agy.capture(m.ctx, 'b', { keychain: m.keychain });
+  await agyusageRead(m, 'b@x.com'); // b is spent and has not reset
+  m.st.cur = agyBlob('a@x.com');
+  const agyOpts = { keychain: m.keychain, runner: m.runner };
+  const base = {
+    tool: 'antigravity',
+    ageSeconds: 60,
+    resetsAt: new Date(Date.now() + 86400e3).toISOString(),
+    source: 'live',
+  };
+  const cg = await toolswitch.tick(m.ctx, {
+    tools: ['agy'],
+    rows: [
+      Object.assign({ account: 'a', pool: 'gemini', used: 40 }, base),
+      Object.assign({ account: 'a', pool: 'claude_gpt', used: 100 }, base),
+    ],
+    agy: agyOpts,
+  });
+  assert.strictEqual(cg[0].state, 'ok', cg[0].reason);
+  const gem = await toolswitch.tick(m.ctx, {
+    tools: ['agy'],
+    rows: [Object.assign({ account: 'a', pool: 'gemini', used: 100 }, base)],
+    agy: agyOpts,
+  });
+  assert.strictEqual(gem[0].state, 'no-target');
+  assert.strictEqual(agy.decodeBlob(m.st.cur).email, 'a@x.com');
+  m.st.cur = agyBlob('stranger@x.com');
+  const un = await toolswitch.tick(m.ctx, {
+    tools: ['agy'],
+    rows: [Object.assign({ account: 'a', pool: 'gemini', used: 100 }, base)],
+    agy: agyOpts,
+  });
+  assert.strictEqual(un[0].state, 'no-reading');
+});
+
+test('Qoder slot: one capture saves the account; the agent has it as a tool and, with no reading, moves nothing; a future spent reading would move it, read back', async (t) => {
+  const ctx = makeCtx();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  const file = path.join(ctx.home, '.qoder-cli', 'auth.dat');
+  const run = () => {
+    let who = null;
+    try {
+      who = fs.readFileSync(file, 'utf8').trim();
+    } catch {
+      /* signed out */
+    }
+    return who
+      ? { code: 0, stdout: 'Email: ' + who + '\nUser Type: pro\n', stderr: '' }
+      : { code: 1, stdout: '', stderr: '' };
+  };
+  const login = (w) => (fs.mkdirSync(path.dirname(file), { recursive: true }), fs.writeFileSync(file, w));
+  const d = { run, authPaths: '.qoder-cli/auth.dat', busy: () => [] };
+  login('q1@x.com');
+  qoder.capture(ctx, 'one', d);
+  login('q2@x.com');
+  qoder.capture(ctx, 'two', d);
+  const none = await toolswitch.tick(ctx, { tools: ['qoder'], rows: [], qoder: d });
+  assert.strictEqual(none[0].state, 'no-reading');
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), 'q2@x.com');
+  const out = await toolswitch.tick(ctx, { tools: ['qoder'], rows: [row('qoder', 100)], qoder: d });
+  assert.deepStrictEqual([out[0].state, out[0].from, out[0].to], ['switched', 'two', 'one']);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), 'q1@x.com');
 });

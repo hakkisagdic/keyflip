@@ -16,6 +16,8 @@ import path from 'path';
 import { atomicWrite } from './fsutil.js';
 import * as kiro from './kiro.js';
 import * as codex from './codex.js';
+import * as antigravity from './antigravity.js';
+import * as agyusage from './agyusage.js';
 import { run as execRun } from './exec.js';
 
 const FILE = 'tool-usage.json';
@@ -203,7 +205,42 @@ async function readCopilot(ctx, deps) {
   };
 }
 
-/** Read all three and write the cache. -> the cache object. */
+const AGY_FRESH_MS = 10 * 60 * 1000;
+
+/**
+ * Antigravity (`agy`): one login per machine, so one live reading per tick, for the account that is signed in
+ * NOW (keychain e-mail matched to a saved capture). The numbers go to that capture's meta.json (lastUsage), which
+ * is where quotatable.js and toolswitch.js read the per-account rows; the other saved accounts keep their last
+ * reading (marked by its age) because agy cannot read an account that is not the signed-in one. A reading
+ * younger than 10 minutes is not repeated (each costs two ~4 s agy runs). -> { slug, status, readAt?, reason? }
+ */
+async function readAgy(ctx, deps) {
+  deps = deps || {};
+  const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
+  const id = await antigravity.liveIdentity({ keychain: deps.keychain });
+  if (!id.found) return { slug: null, status: 'signed-out', reason: 'agy is not signed in' };
+  const slug = await antigravity.liveSlug(ctx, { keychain: deps.keychain });
+  if (!slug)
+    return {
+      slug: null,
+      status: 'unsaved',
+      reason: 'the signed-in agy account is not saved: keyflip antigravity capture <name>',
+    };
+  const cap = antigravity.listCaptures(ctx).filter((c) => c.slug === slug)[0];
+  const at = cap && cap.lastUsage && cap.lastUsage.readAt ? Date.parse(cap.lastUsage.readAt) : NaN;
+  if (!deps.force && Number.isFinite(at) && nowMs - at < AGY_FRESH_MS && nowMs >= at)
+    return { slug: slug, status: 'fresh', readAt: cap.lastUsage.readAt };
+  const res = await agyusage.readUsage(ctx, {
+    runner: deps.agyRunner,
+    now: () => nowMs,
+    slug: slug,
+    includeCredits: deps.agyCredits !== false,
+  });
+  if (!res || res.status !== 'ok') return { slug: slug, status: 'unknown', reason: 'agy gave no reading' };
+  return { slug: slug, status: 'ok', readAt: res.readAt };
+}
+
+/** Read all of them and write the cache. -> the cache object. */
 async function refreshAll(ctx, deps) {
   deps = deps || {};
   const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
@@ -227,7 +264,7 @@ async function refreshAll(ctx, deps) {
       { reason: cur && cur.reason },
     );
   };
-  const which = deps.only || ['kiro', 'codex', 'copilot'];
+  const which = deps.only || ['kiro', 'codex', 'copilot', 'agy'];
   if (which.indexOf('kiro') !== -1)
     cache.kiro = keep(
       cache.kiro,
@@ -248,8 +285,12 @@ async function refreshAll(ctx, deps) {
       await readCopilot(ctx, deps).catch((e) => ({ reason: String(e.message || e) })),
       'copilot-api',
     );
+  if (which.indexOf('agy') !== -1) {
+    const a = await readAgy(ctx, deps).catch((e) => ({ slug: null, status: 'error', reason: String(e.message || e) }));
+    cache.agy = Object.assign({ checkedAt: nowMs }, a);
+  }
   writeCache(ctx, cache);
   return cache;
 }
 
-export { FILE, readCache, refreshAll, readKiro, readCodexAll, readCopilot, parseKiro };
+export { FILE, readCache, refreshAll, readAgy, readKiro, readCodexAll, readCopilot, parseKiro };

@@ -137,6 +137,7 @@ test('resolveCapture: exact slug or 1-based number; unknown is null', async func
   const ctx = makeCtx();
   const kc = fakeKeychain(JSON.stringify({ email: 'a@example.com', access_token: 'tok-' + 'a' }));
   await antigravity.capture(ctx, 'alpha', { keychain: kc.adapter });
+  kc.state.current = JSON.stringify({ email: 'b@example.com', access_token: 'tok-' + 'b' });
   await antigravity.capture(ctx, 'beta', { keychain: kc.adapter });
   const slugs = antigravity.listCaptures(ctx).map(function (c) {
     return c.slug;

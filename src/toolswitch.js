@@ -1,6 +1,7 @@
 // The keyflip agent at exhaustion, for the tools that have a switch path of their own but no automatic
 // one (FAB-2224, owner 4 Dec 2026: "tüm eklenti geçişlerini sen otomatik yaptırmalısın"): Kiro and
-// Codex/ChatGPT. Claude (CLI, desktop app, the editor extensions that share the CLI login) is autoswitch.js,
+// Codex/ChatGPT, and Antigravity (`agy`, FAB-2262: its Google account; the signed-in e-mail picks the saved
+// capture, the Gemini pool is the one that counts, the move is read back and rolled back on a miss). Claude (CLI, desktop app, the editor extensions that share the CLI login) is autoswitch.js,
 // Antigravity is surfacesteps.js (`autoswitch.surfaces`); this is the same rule for the rest:
 //
 //   a fresh reading says the tool's ACTIVE account is spent (used >= 100 %)  ->  move the tool to the next
@@ -14,10 +15,12 @@ import path from 'path';
 import { atomicWrite } from './fsutil.js';
 import * as ledger from './ledger.js';
 import * as _config from './config.js';
+import { run as execRun } from './exec.js';
 
 const STATE_FILE = 'toolswitch-state.json';
 const MAX_READING_AGE_S = 30 * 60;
-const DEFAULT_TOOLS = ['kiro', 'codex', 'copilot'];
+const DEFAULT_TOOLS = ['kiro', 'codex', 'copilot', 'antigravity'];
+const ALIAS = { agy: 'antigravity' };
 
 function statePath(ctx) {
   return path.join(ctx.configDir, STATE_FILE);
@@ -39,7 +42,7 @@ function writeState(ctx, st) {
 }
 
 function toolsOf(ctx, opts) {
-  if (Array.isArray(opts && opts.tools)) return opts.tools;
+  if (Array.isArray(opts && opts.tools)) return opts.tools.map((s) => ALIAS[s] || s);
   try {
     const raw = _config.get(ctx, 'agent.switchTools');
     if (raw === false || raw === 'off' || raw === '') return [];
@@ -47,6 +50,7 @@ function toolsOf(ctx, opts) {
       return raw
         .split(',')
         .map((s) => s.trim().toLowerCase())
+        .map((s) => ALIAS[s] || s)
         .filter(Boolean);
   } catch {
     /* default */
@@ -55,7 +59,7 @@ function toolsOf(ctx, opts) {
 }
 
 // The real adapters. Each: { accounts(), active(), busy(), switchTo(slug) } with plain data.
-async function realAdapter(ctx, tool) {
+async function realAdapter(ctx, tool, opts) {
   if (tool === 'kiro') {
     const kiro = await import('./kiro.js');
     return {
@@ -87,14 +91,55 @@ async function realAdapter(ctx, tool) {
       switchTo: (slug) => codex.switchTo(ctx, slug, {}),
     };
   }
+  if (tool === 'qoder') {
+    const qoder = await import('./qoder.js');
+    const qd = (opts && opts.qoder) || {};
+    return {
+      accounts: () => qoder.listCaptures(ctx).map((a) => ({ slug: a.slug, email: a.email })),
+      active: () => qoder.status(ctx, qd).slug,
+      busy: () => (qd.busy ? qd.busy() : execRun('pgrep', ['-x', 'qodercli']).code === 0 ? ['qodercli'] : []),
+      usable: () => true,
+      switchTo: (slug) => qoder.switchTo(ctx, slug, qd),
+    };
+  }
+  if (tool === 'antigravity') {
+    const agy = await import('./antigravity.js');
+    const agyusage = await import('./agyusage.js');
+    const steps = await import('./surfacesteps.js');
+    const cfg = (opts && opts.agy) || {};
+    const kc = { keychain: cfg.keychain };
+    const runner = cfg.runner;
+    return {
+      accounts: () => agy.listCaptures(ctx).map((a) => ({ slug: a.slug, email: a.email })),
+      active: () => agy.liveSlug(ctx, kc),
+      busy: async () =>
+        (await steps.isAgyRunning(runner || ((c, a, o) => execRun(c, a, undefined, o)))) ? ['agy'] : [],
+      // a saved account whose own last reading says its Gemini pool is spent and has not reset is not a target
+      usable: (slug, nowMs) => {
+        const c = agy.listCaptures(ctx).filter((x) => x.slug === slug)[0];
+        const g = c && c.lastUsage ? agyusage.poolStats(c.lastUsage, 'gemini') : null;
+        return !(g && g.used !== null && g.used >= 100 && g.resetsAt && Date.parse(g.resetsAt) > nowMs);
+      },
+      switchTo: async (slug, from) => {
+        await agy.switchTo(ctx, slug, kc);
+        const v = await agyusage.readUsage(ctx, { runner: runner, slug: slug, includeCredits: false });
+        if (v && v.status === 'ok') return;
+        if (from) await agy.switchTo(ctx, from, kc).catch(() => {});
+        throw new Error(
+          'agy gave no reading as ' + slug + ' after the move; went back to ' + (from || 'the previous login'),
+        );
+      },
+    };
+  }
   return null;
 }
 
 // A spent reading for the tool: the quota rows (quotatable.js shape) with used >= 100, fresh, not yet reset.
-function spentRow(rows, tool, nowMs) {
+function spentRow(rows, tool, nowMs, only) {
   return (
     (rows || []).filter(function (r) {
       if (!r || r.tool !== tool || typeof r.used !== 'number' || r.used < 100) return false;
+      if (only && !only(r)) return false;
       if (typeof r.ageSeconds === 'number' && r.ageSeconds > MAX_READING_AGE_S) return false;
       if (r.resetsAt && Date.parse(r.resetsAt) <= nowMs) return false;
       return true;
@@ -149,24 +194,27 @@ async function tick(ctx, opts) {
         if (!opts.dryRun && !(st.copilotRoute && st.copilotRoute.until > nowMs)) {
           ledger.append(
             ctx,
-            { kind: 'switch', tool: 'copilot', surface: 'agent', result: 'route-around', reason: res.reason },
+            { kind: 'limit.switch', tool: 'copilot', surface: 'agent', result: 'route-around', reason: res.reason },
             { nowMs },
           );
           st.copilotRoute = { until: spentC.resetsAt ? Date.parse(spentC.resetsAt) : nowMs + 6 * 3600 * 1000 };
         }
         continue;
       }
-      const ad = (opts.adapters && opts.adapters[tool]) || (await realAdapter(ctx, tool));
+      const ad = (opts.adapters && opts.adapters[tool]) || (await realAdapter(ctx, tool, opts));
       if (!ad) {
         res.state = 'error';
         res.reason = 'no switch path for ' + tool;
         continue;
       }
-      const spent = spentRow(rows, tool, nowMs);
-      const from = ad.active();
+      const from = await ad.active();
       res.from = from;
+      // Antigravity holds several accounts and every saved one has its own rows: only the ACTIVE account's
+      // Gemini pool says whether to move (the Claude and GPT pool alone never does).
+      const only = tool === 'antigravity' ? (r) => r.account === from && r.pool === 'gemini' : null;
+      const spent = spentRow(rows, tool, nowMs, only);
       if (!spent) {
-        const any = (rows || []).some((r) => r && r.tool === tool && typeof r.used === 'number');
+        const any = (rows || []).some((r) => r && r.tool === tool && (!only || only(r)) && typeof r.used === 'number');
         res.state = any ? 'ok' : 'no-reading';
         res.reason = any ? 'the active account is not spent' : 'no reading: nothing is moved on a guess';
         continue;
@@ -183,7 +231,11 @@ async function tick(ctx, opts) {
       });
       const slugs = ad.accounts().map((a) => a.slug);
       const after = slugs.slice(slugs.indexOf(from) + 1).concat(slugs.slice(0, Math.max(0, slugs.indexOf(from))));
-      const to = after.filter((s) => s !== from && !(rest[s] && rest[s] > nowMs))[0] || null;
+      const to =
+        after.filter(
+          (s) =>
+            s !== from && !(rest[s] && rest[s] > nowMs) && !(typeof ad.usable === 'function' && !ad.usable(s, nowMs)),
+        )[0] || null;
       if (!to) {
         res.state = 'no-target';
         res.reason = 'every other saved account is resting too';
@@ -196,18 +248,18 @@ async function tick(ctx, opts) {
           'would move ' + tool + ' from ' + from + ' to ' + to + ' (' + spent.pool + ' ' + spent.used + '% used)';
         continue;
       }
-      const busy = ad.busy();
+      const busy = await ad.busy();
       if (busy && busy.length) {
         res.state = 'deferred';
         res.reason = tool + ' is running (' + busy.join(', ') + '): moved at the next tick, never under its feet';
         ledger.append(
           ctx,
-          { kind: 'switch', tool: tool, surface: 'agent', account: to, result: 'deferred', reason: res.reason },
+          { kind: 'limit.switch', tool: tool, surface: 'agent', account: to, result: 'deferred', reason: res.reason },
           { nowMs },
         );
         continue;
       }
-      await ad.switchTo(to);
+      await ad.switchTo(to, from);
       res.state = 'switched';
       res.reason =
         'the active account was spent (' +
@@ -219,7 +271,7 @@ async function tick(ctx, opts) {
         ')';
       ledger.append(
         ctx,
-        { kind: 'switch', tool: tool, surface: 'agent', account: to, result: 'ok', reason: res.reason },
+        { kind: 'limit.switch', tool: tool, surface: 'agent', account: to, result: 'ok', reason: res.reason },
         { nowMs },
       );
     } catch (e) {
@@ -227,7 +279,7 @@ async function tick(ctx, opts) {
       res.reason = String((e && e.message) || e).slice(0, 200);
       ledger.append(
         ctx,
-        { kind: 'switch', tool: tool, surface: 'agent', result: 'error', reason: res.reason },
+        { kind: 'limit.switch', tool: tool, surface: 'agent', result: 'error', reason: res.reason },
         { nowMs },
       );
     }
