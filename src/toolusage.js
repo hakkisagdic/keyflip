@@ -236,7 +236,8 @@ async function readAgy(ctx, deps) {
     slug: slug,
     includeCredits: deps.agyCredits !== false,
   });
-  if (!res || res.status !== 'ok') return { slug: slug, status: 'unknown', reason: 'agy gave no reading' };
+  if (!res || res.status !== 'ok')
+    return { slug: slug, status: 'unknown', reason: (res && res.reason) || 'agy gave no reading' };
   return { slug: slug, status: 'ok', readAt: res.readAt };
 }
 

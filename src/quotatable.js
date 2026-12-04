@@ -819,8 +819,14 @@ async function buildRows(ctx, deps) {
       const usageObj = item.usage || (item.groups ? { groups: item.groups } : null);
       const readAt = item.readAt || (usageObj && usageObj.readAt) || null;
       const atMs = readAt ? Date.parse(String(readAt)) : null;
-      const src = item.source && VALID_SOURCES.indexOf(item.source) !== -1 ? item.source : 'last-known';
       const age = ageSecondsOf(readAt, nowMs);
+      // a reading of the signed-in account taken in the last 15 minutes is live (the agent reads it every tick)
+      const src =
+        item.source && VALID_SOURCES.indexOf(item.source) !== -1
+          ? item.source
+          : age !== null && age * 1000 <= 15 * 60 * 1000
+            ? 'live'
+            : 'last-known';
 
       let emittedPool = false;
       ['gemini', 'claude_gpt'].forEach(function (poolKey) {

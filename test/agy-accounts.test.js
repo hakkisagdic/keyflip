@@ -278,3 +278,37 @@ test('qoder slot: with authPaths a switch writes the login back and reads it bac
   // a path outside the home folder is never followed
   assert.deepStrictEqual(qoder.authFiles(ctx, { authPaths: '../../etc/x,/etc/passwd' }), []);
 });
+
+test('agy usage: a failed read says why (timeout, exit code), and a fresh reading of the signed-in account is shown as live', async () => {
+  const ctx = makeCtx();
+  const kc = fakeKc(blob('a@x.com'));
+  await agy.capture(ctx, 'a', { keychain: kc.adapter });
+  const slow = await agyusage.readUsage(ctx, {
+    runner: async () => ({ code: 1, stdout: '', stderr: '', timedOut: true }),
+    keychain: kc.adapter,
+  });
+  assert.strictEqual(slow.status, 'unknown');
+  assert.match(slow.reason, /did not answer within/);
+  const bad = await agyusage.readUsage(ctx, {
+    runner: async () => ({ code: 3, stdout: '', stderr: 'no such file' }),
+    keychain: kc.adapter,
+  });
+  assert.match(bad.reason, /exited 3: no such file/);
+  assert.match(
+    (
+      await tu.readAgy(ctx, {
+        keychain: kc.adapter,
+        agyRunner: async () => ({ code: 3, stdout: '', stderr: 'boom' }),
+        nowMs: Date.now(),
+      })
+    ).reason,
+    /exited 3: boom/,
+  );
+  await agyusage.readUsage(ctx, { runner: okRunner(0.2, 0.5), keychain: kc.adapter, includeCredits: false });
+  const { buildRows } = await import('../src/quotatable.js');
+  const rows = (await buildRows(ctx, { live: false })).filter((r) => r.tool === 'antigravity' && r.pool === 'gemini');
+  assert.deepStrictEqual(
+    rows.map((r) => [r.account, r.used, r.source]),
+    [['a', 20, 'live']],
+  );
+});
