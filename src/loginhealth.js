@@ -93,6 +93,14 @@ function errText(e) {
   return String((e && (e.code || e.message)) || e || 'error').slice(0, 160);
 }
 
+// A Keychain error in a few words: the message says what timed out or failed (a service name, never
+// a secret), which the bare code EKEYCHAIN does not.
+function keychainText(e) {
+  return String((e && e.message) || (e && e.code) || e || 'keychain error')
+    .replace(/\s+—\s+unlock the login keychain and try again$/, '')
+    .slice(0, 160);
+}
+
 function homeOf(ctx, deps) {
   return (deps && deps.home) || (ctx && ctx.home) || os.homedir();
 }
@@ -123,10 +131,15 @@ function row(provider, account, surface, f) {
 }
 
 // Decide status / needsHumanWithin72h from humanBy. A row that already carries a terminal status
-// (unknown, missing, disabled) keeps it.
+// (unknown, missing, disabled, keychain-unreadable) keeps it.
 function settle(r, nowMs) {
   const by = toMs(r.humanBy);
-  if (r.status === 'unknown' || r.status === 'missing' || r.status === 'disabled') {
+  if (
+    r.status === 'unknown' ||
+    r.status === 'missing' ||
+    r.status === 'disabled' ||
+    r.status === 'keychain-unreadable'
+  ) {
     r.needsHumanWithin72h = false;
     return r;
   }
@@ -178,6 +191,12 @@ function claudeCliRows(ctx, deps, nowMs, names) {
       blob = ctx.store.getProfile(name);
       ll = ctx.store.getProfile('longlived__' + name);
     } catch (e) {
+      if (e && e.code === 'EKEYCHAIN')
+        return row('claude-cli', name, 'cli', {
+          status: 'keychain-unreadable',
+          reason: 'the Keychain could not be read (' + keychainText(e) + '); the saved login was not checked',
+          next: 'nothing if it passes on the next check; if it stays: unlock the login keychain, then keyflip health',
+        });
       return row('claude-cli', name, 'cli', {
         status: 'unknown',
         reason: 'the credential store could not be read (' + errText(e) + ')',

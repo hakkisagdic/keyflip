@@ -11,13 +11,36 @@ import { atomicWrite } from '../fsutil.js';
 // there first), but keyflip's own profile backups learn to fall back to files
 // when the keychain is locked/unavailable (SSH session, locked login keychain) —
 // so add/list/remove keep working and only the live swap fails loudly.
+//
+// The fallback is a short pause, not a verdict for the life of the process: a long-running process
+// (the daemon's refresh and agent services, the MCP server) that met one Keychain timeout under load
+// used to read every account as "no saved CLI login" until it was restarted. After RETRY_MS the
+// Keychain is asked again; until then a profile with no file copy throws the Keychain error (callers
+// report "keychain unreadable", never "no login").
+const RETRY_MS = 60 * 1000;
+
 class HybridStore {
-  constructor(kc, file) {
+  constructor(kc, file, opts) {
     this.kc = kc;
     this.file = file;
-    this.fallback = false; // sticky for this process once the keychain misbehaves
+    this.fallbackUntil = 0; // the Keychain is skipped until this moment (ms) after it misbehaved
     this.lastKeychainError = null;
+    this.retryMs = opts && typeof opts.retryMs === 'number' ? opts.retryMs : RETRY_MS;
+    this.now =
+      opts && typeof opts.now === 'function'
+        ? opts.now
+        : function () {
+            return Date.now();
+          };
     this.type = 'keychain';
+  }
+  // True while the Keychain is being skipped after a fault (read-only; set by _fault).
+  get fallback() {
+    return this.fallbackUntil > 0 && this.now() < this.fallbackUntil;
+  }
+  _fault(e) {
+    this.fallbackUntil = this.now() + this.retryMs;
+    this.lastKeychainError = e;
   }
   _profileOp(op, args) {
     if (this.fallback) return this.file[op].apply(this.file, args);
@@ -25,8 +48,7 @@ class HybridStore {
       return this.kc[op].apply(this.kc, args);
     } catch (e) {
       if (e && e.code === 'EKEYCHAIN') {
-        this.fallback = true;
-        this.lastKeychainError = e;
+        this._fault(e);
         return this.file[op].apply(this.file, args);
       }
       throw e;
@@ -89,8 +111,7 @@ class HybridStore {
       }
     } catch (e) {
       if (e && e.code === 'EKEYCHAIN') {
-        this.fallback = true;
-        this.lastKeychainError = e;
+        this._fault(e);
         let fv = null;
         try {
           fv = this.file.getProfile(name);
@@ -106,14 +127,15 @@ class HybridStore {
     registerSecret(blob);
     const hadNewer = this._hasNewer(name);
     if (!this.fallback) {
+      let wrote = false;
       try {
         this.kc.setProfile(name, blob);
+        wrote = true;
       } catch (e) {
         if (!(e && e.code === 'EKEYCHAIN')) throw e;
-        this.fallback = true;
-        this.lastKeychainError = e;
+        this._fault(e);
       }
-      if (!this.fallback) {
+      if (wrote) {
         // The Keychain holds the newest copy again: the file copy and its marker are stale.
         if (hadNewer) {
           this._clearNewer(name);
@@ -209,4 +231,4 @@ class MemoryStore {
   }
 }
 
-export { createStore, MemoryStore, KeychainStore, FileStore, HybridStore, reconcileStaleKeychain };
+export { createStore, MemoryStore, KeychainStore, FileStore, HybridStore, reconcileStaleKeychain, RETRY_MS };

@@ -126,17 +126,46 @@ function sameAccount(ctx, name, acct) {
 // is needed for both: without one a renewed login could never be checked and saved back, and the saved
 // copy would be left holding a spent refresh token.
 function loginKind(ctx, name) {
+  return loginState(ctx, name).kind;
+}
+
+// The saved CLI login of `name` as { kind: 'oauth'|'long-lived'|null, unreadable: string|null }.
+// unreadable says the credential store could not be read (Keychain timeout, locked keychain, refused
+// access): the login may well be there, so callers must say "keychain unreadable", never "no saved
+// CLI login", and must not treat the account as gone.
+function loginState(ctx, name) {
   const meta = profiles.read(ctx.configDir, name) || {};
   const o = meta.oauthAccount || {};
-  if (!o.accountUuid && !o.emailAddress) return null;
-  let blob = null;
-  try {
-    blob = ctx.store.getProfile(name);
-  } catch {
-    blob = null;
-  }
-  if (oauthBlob(blob)) return 'oauth';
-  return longtoken.usableToken(ctx.store, name) ? 'long-lived' : null;
+  if (!o.accountUuid && !o.emailAddress) return { kind: null, unreadable: null };
+  let fault = null;
+  const read = function (key) {
+    try {
+      return ctx.store.getProfile(key);
+    } catch (e) {
+      if (e && e.code === 'EKEYCHAIN' && !fault) fault = e;
+      return null;
+    }
+  };
+  if (oauthBlob(read(name))) return { kind: 'oauth', unreadable: null };
+  const ll = read(longtoken.storeName(name));
+  if (ll && longtoken.isUsable(ll)) return { kind: 'long-lived', unreadable: null };
+  return { kind: null, unreadable: fault ? keychainText(fault) : null };
+}
+
+// A store error in a few words (never a secret: the Keychain errors carry the service name only).
+function keychainText(e) {
+  return String((e && e.message) || (e && e.code) || e || 'keychain error')
+    .replace(/\s+—\s+unlock the login keychain and try again$/, '')
+    .slice(0, 160);
+}
+
+// Why `name` cannot take a job, for the "skipped" lists: a dead login, an unreadable Keychain, or
+// genuinely no saved CLI login. r: a reading with deadReason / unreadable (pace.readAccounts).
+function notRunnableReason(r) {
+  if (r.deadReason) return r.deadReason;
+  if (r.unreadable)
+    return r.account + ': keychain unreadable, the saved login could not be read (' + r.unreadable + ')';
+  return r.account + ': no saved CLI login';
 }
 
 // A saved OAuth login that is past its expiry AND whose last refresh was rejected (`dead`): it cannot
@@ -394,6 +423,9 @@ export {
   runnable,
   deadLogin,
   loginKind,
+  loginState,
+  keychainText,
+  notRunnableReason,
   expiresOf,
   dirCopies,
 };
