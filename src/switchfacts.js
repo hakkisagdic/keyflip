@@ -17,6 +17,7 @@ import * as verifymod from './verify.js';
 import * as _browser from './browser.js';
 import * as _browserswitch from './browserswitch.js';
 import * as _sessionage from './sessionage.js';
+import * as _dupcred from './dupcred.js';
 
 function safe(fn, d) {
   try {
@@ -138,6 +139,11 @@ async function collect(ctx, name, opts) {
   })[0];
   f.needsRefresh = !!(oauth.isExpiring(blob) && stored && stored.refreshable && stored.state !== 'fail');
   f.tokenDead = !!(stored && stored.state === 'fail');
+  // A saved CLI login that is a copy of another account's token: the CLI switch is refused.
+  f.duplicate = safe(function () {
+    const d = _dupcred.switchRefusal(ctx, name);
+    return d ? d.reason : null;
+  }, null);
   return f;
 }
 

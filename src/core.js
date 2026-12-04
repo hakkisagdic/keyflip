@@ -11,6 +11,7 @@ import * as _livesince from './livesince.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _ledger from './ledger.js';
 import * as _accountdir from './accountdir.js';
+import * as _dupcred from './dupcred.js';
 
 /**
  * Get the email of the currently logged-in Claude account.
@@ -37,6 +38,24 @@ function keepCli(ctx, name, blob) {
   return r;
 }
 
+// The other accounts that already hold `blob`'s token, when `name` holds a different one (saving it
+// under `name` would create a duplicate credential). Fingerprints only. Never throws.
+function dupTwins(ctx, name, blob) {
+  let tok = null;
+  try {
+    tok = JSON.parse(blob).claudeAiOauth.accessToken || null;
+  } catch {
+    tok = null;
+  }
+  if (!tok) return [];
+  try {
+    if (_dupcred.switchToken(ctx, name) === tok) return [];
+    return _dupcred.twinsOf(ctx, name, { token: tok });
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Save the live (currently-logged-in) account into a named profile.
  * @param {import('./context.js').KeyflipContext} ctx - Application context.
@@ -50,7 +69,35 @@ function saveAs(ctx, name, why) {
   }
   const blob = ctx.store.getLive();
   if (!blob) throw new Error('No live Claude session found. Log in first (Claude /login).');
+  // Never make a duplicate credential: the live token is already saved under another account and
+  // `name` holds something else. On a switch ('preserve') that is a wrong label, so nothing is
+  // copied; on a capture the save goes ahead with a warning in the log and the ledger.
+  const twins = dupTwins(ctx, name, blob);
+  if (twins.length && why === 'preserve') {
+    _log.log(
+      'preserve skipped for ' +
+        name +
+        ': the live token is already saved as ' +
+        twins.join(', ') +
+        ' (duplicate credential)',
+    );
+    return name;
+  }
   keepCli(ctx, name, blob);
+  if (twins.length) {
+    const w = _dupcred.saveWarning(ctx, name);
+    if (w) {
+      _log.log(w);
+      _ledger.append(ctx, {
+        kind: 'needs-human',
+        tool: 'keyflip',
+        account: name,
+        surface: 'claude-login',
+        result: 'login-duplicate',
+        reason: w,
+      });
+    }
+  }
   _identity.noteSaved(ctx, name, blob);
   const cfg = claude.readConfig(ctx.claudeConfigPath) || {};
   const oa = cfg.oauthAccount || {};
@@ -366,6 +413,22 @@ function performSwitch(ctx, name, opts) {
   // getProfile still throws on a locked keychain (that must not read as "no CLI login"); a profile
   // whose only CLI credential is a `--long-lived` token still counts as having one.
   const hasCli = !!ctx.store.getProfile(name) || !!_longtoken.pick(ctx.store, name).blob;
+  // A saved login that is a copy of another account's token: the switch would change the label and
+  // nothing else (the same account keeps paying). Refused, loudly, before anything is written.
+  const dup = hasCli && !(opts && /** @type {any} */ (opts).allowDuplicate) ? _dupcred.switchRefusal(ctx, name) : null;
+  if (dup) {
+    _ledger.append(ctx, {
+      kind: 'switch.fail',
+      tool: 'claude',
+      surface: 'cli',
+      account: name,
+      result: 'refused-duplicate',
+      reason: dup.reason,
+    });
+    const err = new Error(dup.reason);
+    /** @type {any} */ (err).code = 'EDUPCRED';
+    throw err;
+  }
   if (hasCli) {
     doSwitch(ctx, name);
     _livesince.writeLiveSince(ctx, opts);
