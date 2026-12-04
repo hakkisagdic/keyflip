@@ -23,6 +23,7 @@ import * as sessions from './sessions.js';
 import * as sessionmap from './sessionmap.js';
 import * as attrib from './attrib.js';
 import * as transcript from './transcript.js';
+import * as _images from './convimages.js';
 import * as fsutil from './fsutil.js';
 import * as config from './config.js';
 import * as vcs from './vcs.js';
@@ -704,7 +705,7 @@ function timeline(ctx, thread, opts) {
     const got = readMessages(r.file, { maxBytes: maxBytes, maxMessages: maxMessages });
     if (got.truncated) capped++;
     got.messages.forEach(function (m) {
-      all.push({
+      const turn = {
         // A turn with no timestamp cannot be placed, so it sorts to the FRONT as a group (stable
         // sort keeps member order) — a reader sees undated preamble, never an undated turn smuggled
         // between two decisions it did not follow.
@@ -714,7 +715,9 @@ function timeline(ctx, thread, opts) {
         tools: m.tools,
         from: { kind: r.kind, id: r.id, label: r.label || r.id.slice(0, 8), account: r.account || null },
         file: r.file,
-      });
+      };
+      if (m.images) turn.images = m.images;
+      all.push(turn);
     });
   });
   all.sort(function (a, b) {
@@ -855,8 +858,11 @@ function toMarkdown(ctx, thread, opts) {
     }
     lines.push('### ' + speaker(m.role) + (m.ts ? '  `' + String(m.ts).slice(0, 16).replace('T', ' ') + '`' : ''));
     if (m.text) lines.push('', m.text, '');
+    const imgs = transcript.mdImages(m, opts.imageLinks);
+    if (imgs.length) lines.push(imgs.join('\n'), '');
     if (m.tools && m.tools.length) lines.push('_→ used ' + uniq(m.tools).join(', ') + '_', '');
   });
+  if (opts.imageNote) lines.push('> ' + opts.imageNote, '');
   if (!tl.messages.length)
     lines.push('_No local turns: every member is a cloud chat or a transcript that is not on this machine._', '');
   lines.push('---', '', '_Merged by keyflip from ' + tl.sources + ' transcript(s). Read-only; nothing uploaded._');
@@ -910,21 +916,91 @@ function mirror(ctx, thread, opts) {
   const priv = privacyCheck(ctx);
   if (!priv.ok && !opts.force) return { ok: false, reason: priv.reason, detail: priv.detail, fix: priv.fix };
   const file = mirrorFileFor(ctx, thread.slug);
-  const md = opts.markdown || toMarkdown(ctx, thread, opts);
+  // Images (FAB-665): the mirror is markdown, so the bytes go to `<slug>.images/` beside it (inside
+  // thread-mirror/, which secretpaths already keeps out of git, backup and sync), linked per turn.
+  let md = opts.markdown;
+  let images = null;
+  if (!md) {
+    const tl = opts.timeline || timeline(ctx, thread, opts);
+    const carried = mirrorImages(ctx, file, tl, opts);
+    images = carried.report;
+    md = toMarkdown(
+      ctx,
+      thread,
+      Object.assign({}, opts, { timeline: tl, imageLinks: carried.links, imageNote: carried.report.note }),
+    );
+  }
   fsutil.atomicWrite(file, md, 0o600);
-  return {
+  const out = {
     ok: true,
     path: file,
     bytes: Buffer.byteLength(md),
     forced: !priv.ok,
     mode: '0600, never versioned or backed up',
   };
+  if (images && (images.carried || images.notCarried)) out.images = images;
+  return out;
+}
+
+function mirrorImagesDir(file) {
+  return file.replace(/\.md$/, '') + '.images';
+}
+
+function imageMaxBytes(ctx, opts) {
+  if (opts && opts.imageMaxBytes > 0) return opts.imageMaxBytes;
+  try {
+    return config.get(ctx, 'conv.imageMaxBytes');
+  } catch (e) {
+    return _images.DEFAULT_MAX_BYTES;
+  }
+}
+
+// Read each member's images from its own transcript (one streaming pass per file that has any),
+// under one cap for the whole thread, and write them beside the mirror.
+function mirrorImages(ctx, file, tl, opts) {
+  const byFile = new Map();
+  const seen = new Set();
+  tl.messages.forEach(function (m) {
+    (m.images || []).forEach(function (im) {
+      if (!im.hash || seen.has(im.hash)) return;
+      seen.add(im.hash);
+      if (!byFile.has(m.file)) byFile.set(m.file, []);
+      byFile.get(m.file).push(im);
+    });
+  });
+  const report = { carried: 0, notCarried: 0, capped: 0, missing: 0, note: null };
+  const links = new Map();
+  if (!byFile.size) return { links: links, report: report };
+  let budget = imageMaxBytes(ctx, opts);
+  const dirAbs = mirrorImagesDir(file);
+  const rel = path.basename(dirAbs) + '/';
+  byFile.forEach(function (want, src) {
+    const res = _images.collect(src, want, { maxBytes: Math.max(1, budget) });
+    for (const im of res.images.values()) budget -= im.data.length;
+    const names = _images.writeSidecar(dirAbs, res.images);
+    names.forEach(function (n, h) {
+      links.set(h, rel + n);
+    });
+    report.carried += res.images.size;
+    report.capped += res.capped;
+    report.missing += res.missing;
+    report.notCarried += res.notCarried;
+  });
+  report.note = _images.notCarriedLine(report);
+  return { links: links, report: report };
 }
 
 // Remove a mirrored conversation. The mirror is the copy that has to be deletable — "private kalması
 // yeterli" is only true while you can take the prose back off the disk.
 function unmirror(ctx, thread) {
   const file = mirrorFileFor(ctx, thread.slug);
+  const imagesDir = mirrorImagesDir(file);
+  try {
+    // The images are part of the mirror: taking the prose back off the disk takes them too.
+    if (fs.existsSync(imagesDir)) fs.rmSync(imagesDir, { recursive: true, force: true });
+  } catch (e) {
+    return { ok: false, path: file, error: (e && e.message) || String(e) };
+  }
   if (!fs.existsSync(file)) return { ok: true, existed: false, path: file };
   try {
     fs.rmSync(file, { force: true });

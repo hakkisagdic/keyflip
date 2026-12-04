@@ -283,6 +283,13 @@ SCHEMA['threads.mergeMaxMiB'] = {
   max: 512,
   help: 'Per-member transcript read cap (MiB) when merging a thread into one timeline.',
 };
+SCHEMA['conv.imageMaxBytes'] = {
+  type: 'int',
+  default: 20971520,
+  min: 1,
+  max: 1073741824,
+  help: 'Per-conversation cap (bytes) on images carried by an export, a handoff bundle or the thread mirror; images over it are reported as "not carried (cap)".',
+};
 SCHEMA['conv.writes.enabled'] = {
   type: 'bool',
   default: false,

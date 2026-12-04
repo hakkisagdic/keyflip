@@ -18,6 +18,7 @@ import _os from 'os';
 import * as _yamlread from './yamlread.js';
 import * as _walmerge from './walmerge.js';
 import * as _transcript from './transcript.js';
+import * as _images from './convimages.js';
 
 const MAX_FILE_BYTES = 160 * 1024 * 1024;
 const MAX_MESSAGE_CHARS = 200000;
@@ -371,7 +372,13 @@ function parseCommandCode(text) {
       return out.trim();
     };
     if (role === 'user') {
-      const t = textOfBlocks('text');
+      // A pasted image is part of what the user said: its label (never its bytes) joins the text.
+      const imgs = _images.fromContent(
+        blocks.filter(function (b) {
+          return b && b.type === 'image';
+        }),
+      );
+      const t = _images.withLabels(textOfBlocks('text'), imgs);
       if (t) {
         const addBytes = Buffer.byteLength(t, 'utf8');
         if (textBytes + addBytes > MAX_TEXT_BYTES && messages.length > 0) {
@@ -379,7 +386,9 @@ function parseCommandCode(text) {
           return;
         }
         textBytes += addBytes;
-        messages.push({ role: 'user', text: t, tools: [], ts: ts });
+        const item = { role: 'user', text: t, tools: [], ts: ts };
+        if (imgs.length) item.images = imgs;
+        messages.push(item);
       }
       return;
     }
@@ -405,7 +414,7 @@ function parseCommandCode(text) {
         messages.push({ role: 'assistant', text: t, tools: tools, ts: ts });
       }
     }
-    // role 'tool' / tool_result rows, thinking, images and compaction are payloads, not turns.
+    // role 'tool' / tool_result rows, thinking and compaction are payloads, not turns.
   });
   const msgs = messages.filter(function (m) {
     return m.text || m.tools.length;

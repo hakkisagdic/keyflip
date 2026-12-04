@@ -1,6 +1,9 @@
 // Turn a Claude Code session transcript (JSONL of message events) into a clean, shareable
 // document — markdown or a self-contained HTML chat view — for offline review, archiving, or
 // sharing. Zero-dep; tool noise is summarized ("used Read, Bash"), not dumped.
+// Images (FAB-665): an image block becomes a short text label on its message plus `images`
+// metadata (hash, type, size); the base64 payload never enters a parsed message.
+import * as _images from './convimages.js';
 
 const DEFAULT_MAX_MESSAGE_CHARS = 200000;
 const DEFAULT_MAX_MESSAGES = 20000;
@@ -35,6 +38,7 @@ function feedLine(line, state) {
   const maxChars = state.maxMessageChars;
   let text = '';
   const tools = [];
+  let images = null;
   if (typeof c === 'string') {
     text = c.length > maxChars ? c.slice(0, maxChars) : c;
   } else if (Array.isArray(c)) {
@@ -46,11 +50,15 @@ function feedLine(line, state) {
         text += piece.length > room ? piece.slice(0, room) : piece;
       } else if (b.type === 'tool_use' && b.name) {
         tools.push(b.name);
+      } else if (b.type === 'image' || b.type === 'tool_result') {
+        const found = _images.fromContent(b.type === 'image' ? [b] : b.content, { tool: b.type === 'tool_result' });
+        if (found.length) images = (images || []).concat(found);
       }
     });
   }
   text = text.trim();
   if (text.length > maxChars) text = text.slice(0, maxChars);
+  if (images) text = _images.withLabels(text, images);
   if (!text && !tools.length) return; // pure tool-result turns are noise — skip
   const addBytes = Buffer.byteLength(text, 'utf8');
   if (state.textBytes + addBytes > state.maxTextBytes && state.messages.length > 0) {
@@ -58,7 +66,7 @@ function feedLine(line, state) {
     return;
   }
   state.textBytes += addBytes;
-  state.messages.push({
+  const msg = {
     role: role,
     text: text,
     tools: tools,
@@ -68,7 +76,9 @@ function feedLine(line, state) {
         : typeof j._audit_timestamp === 'string'
           ? j._audit_timestamp
           : null,
-  });
+  };
+  if (images) msg.images = images;
+  state.messages.push(msg);
 }
 
 function finishParse(state) {
@@ -131,7 +141,37 @@ function shortTs(ts) {
   return ts ? String(ts).slice(0, 16).replace('T', ' ') : '';
 }
 
-// Render as Markdown. opts: { id }.
+// Markdown image lines for a message: opts.imageLinks maps an image hash to a relative href.
+function mdImages(m, links) {
+  if (!links || !m.images) return [];
+  const out = [];
+  m.images.forEach(function (im) {
+    const href = im.hash && links.get(im.hash);
+    if (href) out.push('![' + mdAlt(im) + '](' + encodeURI(href) + ')');
+  });
+  return out;
+}
+function mdAlt(im) {
+  return String(im.alt || im.name || im.mediaType || 'image').replace(/[[\]\n\r]/g, ' ');
+}
+// HTML <img> tags for a message: opts.imageSrc maps an image hash to a src (a data: URI).
+function htmlImages(m, srcs) {
+  if (!srcs || !m.images) return '';
+  return m.images
+    .map(function (im) {
+      const src = im.hash && srcs.get(im.hash);
+      return src
+        ? '<img style="display:block;max-width:100%;margin-top:8px;border-radius:8px" alt="' +
+            esc(mdAlt(im)).replace(/"/g, '&quot;') +
+            '" src="' +
+            esc(src) +
+            '">'
+        : '';
+    })
+    .join('');
+}
+
+// Render as Markdown. opts: { id, imageLinks? }.
 function toMarkdown(parsed, opts) {
   opts = opts || {};
   const lines = ['# Session ' + (opts.id ? '`' + opts.id.slice(0, 8) + '`' : '')];
@@ -144,6 +184,8 @@ function toMarkdown(parsed, opts) {
   parsed.messages.forEach(function (m) {
     lines.push('### ' + who(m.role) + (m.ts ? '  ' + '`' + shortTs(m.ts) + '`' : ''));
     if (m.text) lines.push('', m.text);
+    const imgs = mdImages(m, opts.imageLinks);
+    if (imgs.length) lines.push('', imgs.join('\n'));
     if (m.tools.length) lines.push('', '_→ used ' + dedupe(m.tools).join(', ') + '_');
     lines.push('');
   });
@@ -180,6 +222,7 @@ function toHtml(parsed, opts) {
         (m.ts ? ' <span class="ts">' + esc(shortTs(m.ts)) + '</span>' : '') +
         '</div>' +
         body +
+        htmlImages(m, opts.imageSrc) +
         tools +
         '</div>'
       );
@@ -219,4 +262,4 @@ const HTML_STYLE = [
   '@media(max-width:600px){header{padding:12px 14px}header h1{font-size:15px}main{padding:12px 14px;gap:10px}.msg{padding:10px 12px}footer{padding:12px 14px}}',
 ].join('');
 
-export { parse, createParser, toMarkdown, toHtml };
+export { parse, createParser, toMarkdown, toHtml, mdImages, htmlImages };

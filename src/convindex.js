@@ -22,6 +22,7 @@ import crypto from 'crypto';
 import childProcess from 'child_process';
 import { fileURLToPath } from 'url';
 import * as conversations from './conversations.js';
+import * as _images from './convimages.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _bm25 from './bm25.js';
 import * as _embed from './embed.js';
@@ -1768,7 +1769,11 @@ async function buildRun(ctx, opts, box) {
         // no-op build is a stat() per source instead of re-reading every transcript. A row from
         // an older id scheme is re-parsed once, so the id is re-derived under the current one.
         const prevSigOk = ((prev && prev.profanitySig) || null) === curProfanitySig;
+        // `--force-images`: a row written before images were labelled is re-read once when its
+        // source holds an image block; every other row keeps the fast path.
+        const imageStale = !!opts.forceImages && _images.fileMayHaveImages(src.path);
         if (
+          !imageStale &&
           !opts.force &&
           !rebuildProfanity &&
           prevSigOk &&
@@ -1826,6 +1831,7 @@ async function buildRun(ctx, opts, box) {
           chunkBytesOk(ctx, had);
         const hadSigOk = ((had && had.profanitySig) || null) === curProfanitySig;
         if (
+          !imageStale &&
           !opts.force &&
           !rebuildProfanity &&
           hadSigOk &&
@@ -3241,6 +3247,7 @@ function rrf(lists, limit, perConv, weights) {
 async function search(ctx, query, opts) {
   opts = opts || {};
   const mode = opts.mode || (opts.semantic ? 'semantic' : 'lexical');
+  if (opts.hasImage) return searchImages(ctx, query, opts, mode);
   const r = await searchMode(ctx, query, opts, mode);
   if (!opts.account || !r || !r.hits) return r;
   // The account filter runs AFTER the ranking, not before it: the ranking is over the whole
@@ -3248,6 +3255,27 @@ async function search(ctx, query, opts) {
   r.hits = r.hits.filter((h) => matchesAccount(h, opts.account));
   r.accountFiltered = opts.account;
   return r;
+}
+
+// `--has-image`: the same ranking over a wider page, kept to chunks whose text carries an image
+// label (FAB-665), each hit naming the labels it holds. The index stores only labels, so this
+// reads chunk text, never image bytes.
+async function searchImages(ctx, query, opts, mode) {
+  const limit = opts.limit || 10;
+  const wide = Object.assign({}, opts, { hasImage: false, limit: Math.max(limit * 10, 100) });
+  const r = await search(ctx, query, wide);
+  if (!r || !r.ok || !r.hits) return r;
+  const cache = new Map();
+  const kept = [];
+  for (const h of r.hits) {
+    if (!cache.has(h.id)) cache.set(h.id, readChunks(chunkPath(ctx, h.id)));
+    const c = cache.get(h.id)[h.chunk];
+    const ls = c ? _images.labels(c.text) : [];
+    if (!ls.length) continue;
+    kept.push(Object.assign({}, h, { images: ls }));
+    if (kept.length >= limit) break;
+  }
+  return Object.assign({}, r, { hits: kept, hasImage: true, mode: r.mode || mode });
 }
 
 async function searchMode(ctx, query, opts, mode) {
