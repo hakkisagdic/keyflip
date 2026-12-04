@@ -4,7 +4,7 @@
 // windows (5h, weekly) into { used, left, resetsAt }, and writes lastUsage (never secrets)
 // into the active capture's meta.json.
 import { run as execRun } from './exec.js';
-import { activeSlug, writeLastUsage } from './antigravity.js';
+import { activeSlug, liveSlug, writeLastUsage } from './antigravity.js';
 
 const AGY_TIMEOUT_MS = 60000;
 
@@ -234,7 +234,8 @@ async function readUsage(ctx, opts) {
   }
 
   if (opts.writeMeta !== false && ctx && ctx.configDir) {
-    const targetSlug = opts.slug || activeSlug(ctx);
+    // The reading belongs to whoever is signed in NOW (keychain e-mail), not to what active.json last said.
+    const targetSlug = opts.slug || (await liveSlug(ctx, opts));
     if (targetSlug) {
       writeLastUsage(ctx, targetSlug, {
         readAt: readAt,

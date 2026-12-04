@@ -159,7 +159,8 @@ keyflip <name> --rollback-on-fail  # ...and if that read-back says the switch di
                               # account, put the previous one back (opt-in: it re-writes credentials)
 keyflip next                  # rotate to the next saved account
 keyflip next --strategy best  # ...or pick by remaining quota (also: next-available, soonest-reset)
-keyflip antigravity [status|list|capture|switch]   # capture/switch Antigravity CLI accounts (Keychain gemini/antigravity) and inspect pools
+keyflip antigravity [status|list|capture|switch]   # capture/switch Antigravity (agy) Google accounts (Keychain gemini/antigravity), read back; `agy` is an alias
+keyflip qoder [status|list|capture|switch]         # the Qoder slot: `keyflip qoder capture <name>` saves the signed-in Qoder account
 keyflip provider catalog      # built-in presets (Z.AI, Kimi, DeepSeek, MiniMax, OpenRouter, Ollama…)
 keyflip provider add <id> --key-file -                    # ...a preset needs only a key
 keyflip provider add <name> --base-url <url> --key-file - # ...or save any 3rd-party endpoint
@@ -589,6 +590,35 @@ The surfaces can share one refresh chain: a refresh in the IDE can invalidate th
 CLI token and vice versa. keyflip stores each surface's own bytes, but a fully
 independent chain per surface still needs one browser login each (#33). An
 expired capture is shown as `EXPIRED`; switching to it will need a fresh login.
+
+### Antigravity (`agy`) and Qoder (4 Dec 2026, FAB-2262)
+
+**agy holds one Google login at a time**: the Keychain item `gemini` / `antigravity`, a go-keyring value
+(`go-keyring-base64:` + base64 of JSON with the token and `id_token_email`). It has no account switcher and no
+login subcommand (sign-in is `/login` inside the TUI), and `agy usage` reads only the account that is signed in.
+keyflip therefore keeps one saved copy per Google account and moves the Keychain item between them:
+
+- Add an account: sign in to it inside `agy`, then `keyflip antigravity capture <name>` (one name per Google
+  account; a second name for the same e-mail is refused). The e-mail on every row comes from the login itself.
+- `keyflip quota` shows each saved account as rows (Gemini, Claude and GPT, credits). The **signed-in** account is
+  read live (every agent tick, at most every 10 minutes); the other accounts show their last reading with its age,
+  because agy cannot read an account that is not signed in.
+- Switching: `keyflip antigravity switch <name>`, or automatically: `autoswitch.surfaces` containing `antigravity`
+  (threshold `autoswitch.antigravity.threshold`) and the tool agent (`agent.switchTools`, tool `antigravity`) move
+  agy when the active account's Gemini pool is spent, never while `agy` runs (the move waits), never to an account
+  whose own last reading is spent. A move saves the live login back first (agy refreshes its token in the
+  Keychain), writes the target, reads the Keychain back and compares the e-mail; a miss puts the previous login back.
+
+**Qoder** has a provider slot, not yet a second account. `qodercli` has no usage command and keeps no usage file,
+so there is no quota reading and the agent never moves it on its own until a reader exists. To add an account:
+
+    qodercli            # sign in with /login
+    keyflip qoder capture <name>
+
+`keyflip qoder list|status|switch|remove` work on the saved accounts. A capture made with the default config is
+identity-only (name, e-mail, plan) and a switch says so; once the files that hold the login are known, set
+`keyflip config set qoder.authPaths <file>,<file>` (relative to the home folder), sign in again and re-capture:
+captures then copy those files (0600), a switch writes them back and reads `qodercli status` to confirm the e-mail.
 
 ### ChatGPT + Codex — one shared login (`chatgpt`, all platforms)
 

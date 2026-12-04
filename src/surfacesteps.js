@@ -250,7 +250,7 @@ async function onTick(ctx, opts) {
     return { antigravity: { surface: 'antigravity', event: 'noop', reason: 'no-captures' }, event: 'noop' };
   }
 
-  const active = antigravity.activeSlug(ctx);
+  const active = await antigravity.liveSlug(ctx, { keychain: opts.keychain });
   const pool = agyusage.normalizePoolName(config.get(ctx, 'autoswitch.antigravity.pool'));
   const threshold = config.get(ctx, 'autoswitch.antigravity.threshold');
   const nowMs = nowMsOf(opts);

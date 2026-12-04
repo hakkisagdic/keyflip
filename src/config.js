@@ -367,8 +367,13 @@ SCHEMA['daemon.claudeUsageMinutes'] = {
 };
 SCHEMA['agent.switchTools'] = {
   type: 'string',
-  default: 'kiro,codex,copilot',
+  default: 'kiro,codex,copilot,antigravity,qoder',
   help: 'Tools the keyflip agent moves to the next saved account when a fresh reading says the active one is spent (toolswitch.js). Empty = none.',
+};
+SCHEMA['qoder.authPaths'] = {
+  type: 'string',
+  default: '',
+  help: 'Qoder provider slot (qoder.js): comma-separated files, relative to the home folder, that hold the Qoder login. Empty = a capture saves the account name and e-mail only and a switch is refused until this is set.',
 };
 SCHEMA['usage.sources'] = {
   type: 'bool',

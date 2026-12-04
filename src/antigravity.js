@@ -19,56 +19,78 @@ const KEYCHAIN_ACCOUNT = 'antigravity';
 const SECURITY = '/usr/bin/security';
 const PROC_NAMES = ['Antigravity', 'agy', 'antigravity-cli'];
 
+// exec.run is synchronous and never throws: it returns { code, stdout, stderr }. (The first version of these
+// three functions used try/catch around it and passed an options object as stdin, so a real write threw and a
+// switch that removed the entry first left the owner signed out; found 4 Dec 2026, FAB-2262.)
+const TOKEN_SAFE = /^[A-Za-z0-9+/=:._-]+$/;
+
 // Read the current Antigravity OAuth token from macOS Keychain.
 // Returns { found, token: string | null, error?: string }.
 async function readKeychainToken() {
-  try {
-    const out = await defaultRun(SECURITY, [
-      'find-generic-password',
-      '-s',
-      KEYCHAIN_SERVICE,
-      '-a',
-      KEYCHAIN_ACCOUNT,
-      '-w', // password only (the JSON token)
-    ]);
-    if (!out || !out.stdout) return { found: false };
-    const token = out.stdout.trim();
-    if (!token) return { found: false };
-    return { found: true, token: token };
-  } catch (e) {
-    // Exit code 44 = item not found
-    if (e.code === 44 || (e.message && e.message.includes('could not be found'))) {
-      return { found: false };
-    }
-    return { found: false, error: e.message };
-  }
+  // The login is a macOS Keychain item; on any other system there is nothing to read (and no `security` to run).
+  if (process.platform !== 'darwin') return { found: false };
+  const out = await defaultRun(SECURITY, [
+    'find-generic-password',
+    '-s',
+    KEYCHAIN_SERVICE,
+    '-a',
+    KEYCHAIN_ACCOUNT,
+    '-w',
+  ]);
+  if (out && out.code === 0 && out.stdout && out.stdout.trim()) return { found: true, token: out.stdout.trim() };
+  // Exit code 44 = item not found
+  if (!out || out.code === 44 || /could not be found/.test(String(out.stderr || ''))) return { found: false };
+  return {
+    found: false,
+    error: String(out.stderr || 'security exit ' + out.code)
+      .trim()
+      .slice(0, 120),
+  };
 }
 
-// Write an Antigravity OAuth token to macOS Keychain.
-// Creates or updates the generic password item.
+// Write an Antigravity OAuth token to macOS Keychain (create or update, `-U`). The value goes through
+// `security -i` on stdin, never argv. go-keyring values are base64 text, so the quoted form is exact.
 async function writeKeychainToken(token) {
   if (!token || typeof token !== 'string') throw new Error('token must be a non-empty string');
-  // Use security -i for stdin-based write (avoids exposing token in argv)
-  const script = `add-generic-password -s '${KEYCHAIN_SERVICE}' -a '${KEYCHAIN_ACCOUNT}' -w "$(cat)" -U`;
-  try {
-    await defaultRun(SECURITY, ['-i'], { input: script + '\n' + token });
-    return true;
-  } catch (e) {
-    throw new Error('failed to write keychain token: ' + e.message);
-  }
+  if (process.platform !== 'darwin') throw new Error('the Antigravity login is a macOS Keychain item');
+  if (!TOKEN_SAFE.test(token)) throw new Error('the saved token has characters the keychain writer will not quote');
+  const script =
+    "add-generic-password -s '" + KEYCHAIN_SERVICE + "' -a '" + KEYCHAIN_ACCOUNT + "' -w '" + token + "' -U\n";
+  const r = await defaultRun(SECURITY, ['-i'], script);
+  if (!r || r.code !== 0) throw new Error('failed to write keychain token: security exit ' + (r && r.code));
+  return true;
 }
 
 // Delete the Antigravity keychain entry (logout).
 async function deleteKeychainToken() {
+  if (process.platform !== 'darwin') return true;
+  const r = await defaultRun(SECURITY, ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
+  if (r && (r.code === 0 || r.code === 44)) return true; // already gone is fine
+  throw new Error('failed to delete keychain token: security exit ' + (r && r.code));
+}
+
+// What a keychain value says about whose login it is. agy (a Go program) stores
+// "go-keyring-base64:" + base64(JSON { token: { access_token, refresh_token, expiry, ... }, auth_method,
+// id_token_email }). Plain JSON is accepted too. Returns { email, expiry, hasRefresh } or null; never a token.
+function decodeBlob(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  let text = raw.trim();
   try {
-    await defaultRun(SECURITY, ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
-    return true;
+    if (text.indexOf('go-keyring-base64:') === 0)
+      text = Buffer.from(text.slice('go-keyring-base64:'.length), 'base64').toString('utf8');
+    const j = JSON.parse(text);
+    if (!j || typeof j !== 'object') return null;
+    const t = j.token && typeof j.token === 'object' ? j.token : {};
+    const email = String(j.id_token_email || j.email || j.account || '')
+      .trim()
+      .toLowerCase();
+    return {
+      email: email || null,
+      expiry: typeof t.expiry === 'string' ? t.expiry : null,
+      hasRefresh: !!t.refresh_token,
+    };
   } catch (e) {
-    // Already gone is fine
-    if (e.code === 44 || (e.message && e.message.includes('could not be found'))) {
-      return true;
-    }
-    throw new Error('failed to delete keychain token: ' + e.message);
+    return null;
   }
 }
 
@@ -156,13 +178,36 @@ function writeLastUsage(ctx, slug, lastUsage) {
   }
 }
 
+// Who the live login is: { found, email, expiry } from the keychain (never the token). found false = signed out.
+async function liveIdentity(opts) {
+  const r = await keychainOf(opts).read();
+  if (!r || !r.found) return { found: false, email: null, error: r && r.error };
+  const d = decodeBlob(r.token);
+  return { found: true, email: d ? d.email : null, expiry: d ? d.expiry : null };
+}
+
+function tokenPathOf(ctx, slug) {
+  return path.join(captureDir(ctx, slug), 'token.json');
+}
+
+// The saved account whose e-mail is the live login's. Null when the live login is not saved (a new Google
+// account was signed in and not captured yet). active.json is only the fallback when the keychain holds no
+// readable identity: it says what keyflip last wrote, not who is signed in now.
+async function liveSlug(ctx, opts) {
+  const id = await liveIdentity(opts);
+  if (!id.found || !id.email) return activeSlug(ctx);
+  const hit = listCaptures(ctx).filter(function (c) {
+    return c.email === id.email;
+  })[0];
+  return hit ? hit.slug : null;
+}
+
 // Capture the current Antigravity login into a slug directory.
 // Writes meta.json (public) and token.json (secret, 0600).
 async function capture(ctx, slug, opts) {
   opts = opts || {};
   const kc = keychainOf(opts);
   const dir = captureDir(ctx, slug);
-  fs.mkdirSync(dir, { recursive: true });
 
   const tokenResult = await kc.read();
   if (!tokenResult || !tokenResult.found) {
@@ -170,32 +215,42 @@ async function capture(ctx, slug, opts) {
       'no Antigravity login found in keychain (service: ' + KEYCHAIN_SERVICE + ', account: ' + KEYCHAIN_ACCOUNT + ')',
     );
   }
-
-  // Parse token to extract email/account info
-  let tokenData;
-  try {
-    tokenData = JSON.parse(tokenResult.token);
-  } catch (e) {
-    // Raw token string — store as-is
-    tokenData = { raw: tokenResult.token };
+  const ident = decodeBlob(tokenResult.token);
+  const email = ident && ident.email ? ident.email : 'unknown';
+  // One Google account, one name: a second name for the same login would make two rows read the same quota.
+  if (email !== 'unknown') {
+    const dup = listCaptures(ctx).filter(function (c) {
+      return c.email === email && c.slug !== slug;
+    })[0];
+    if (dup) {
+      throw new Error(
+        'that Google account is already saved as "' +
+          dup.slug +
+          '"; sign in to the other account in agy first, or capture under that name',
+      );
+    }
   }
+  fs.mkdirSync(dir, { recursive: true });
 
   const nowIso = new Date().toISOString();
   const meta = {
     tool: 'antigravity',
     slug: slug,
     capturedAt: nowIso,
-    email: tokenData.email || tokenData.account || 'unknown',
+    email: email,
     surfaces: ['cli'],
   };
+  const prev = (function () {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8'));
+    } catch (e) {
+      return null;
+    }
+  })();
+  if (prev && prev.email === email && prev.lastUsage) meta.lastUsage = prev.lastUsage;
 
-  // Write public meta
   writeJsonStable(path.join(dir, 'meta.json'), meta);
-
-  // Write secret token (0600)
   atomicWrite(path.join(dir, 'token.json'), tokenResult.token, 0o600);
-
-  // Record active capture (secret-free)
   writeActive(ctx, slug, nowIso);
 
   return {
@@ -206,8 +261,9 @@ async function capture(ctx, slug, opts) {
   };
 }
 
-// Switch the active Antigravity account to the given slug.
-// Reads the stored token and writes it to the keychain.
+// Switch the active Antigravity account to the given slug: save the live login back to its own capture (agy
+// refreshes its token in the keychain, so the saved copy would be older), write the target's token, then READ
+// IT BACK and compare the e-mail; on a mismatch the previous value is restored and the call throws.
 async function switchTo(ctx, slug, opts) {
   opts = opts || {};
   const kc = keychainOf(opts);
@@ -217,19 +273,48 @@ async function switchTo(ctx, slug, opts) {
   if (!fs.existsSync(tokenPath)) {
     throw new Error('no saved token for antigravity/' + slug);
   }
-
   const token = fs.readFileSync(tokenPath, 'utf8').trim();
   if (!token) {
     throw new Error('empty token file for antigravity/' + slug);
   }
+  const want = decodeBlob(token);
 
-  // Optionally logout first (clear existing keychain entry)
-  if (!opts.skipLogout) {
-    await kc.remove();
+  const before = await kc.read();
+  if (before && before.found) {
+    const was = decodeBlob(before.token);
+    if (was && was.email && was.email !== (want && want.email)) {
+      const mine = listCaptures(ctx).filter(function (c) {
+        return c.email === was.email;
+      })[0];
+      if (mine) {
+        try {
+          atomicWrite(tokenPathOf(ctx, mine.slug), before.token, 0o600);
+        } catch (e) {
+          /* the older copy stays */
+        }
+      }
+    }
   }
 
-  // Write new token
+  // The entry is updated in place (`-U`): removing it first would leave the owner signed out whenever the
+  // write fails. `opts.logout` keeps the old remove-first behaviour for a caller that asks for it.
+  if (opts.logout === true) await kc.remove();
   await kc.write(token);
+
+  const back = await kc.read();
+  const got = back && back.found ? decodeBlob(back.token) : null;
+  if (!back || !back.found || (want && want.email && (!got || got.email !== want.email))) {
+    if (before && before.found) {
+      try {
+        await kc.write(before.token);
+      } catch (e) {
+        /* reported below */
+      }
+    }
+    throw new Error(
+      'antigravity/' + slug + ': the keychain did not read back as that account; the previous login was put back',
+    );
+  }
 
   const nowIso = new Date().toISOString();
   writeActive(ctx, slug, nowIso);
@@ -238,6 +323,7 @@ async function switchTo(ctx, slug, opts) {
     slug: slug,
     switchedAt: nowIso,
     surfaces: ['cli'],
+    readBack: true,
   };
 }
 
@@ -257,10 +343,20 @@ function listCaptures(ctx) {
       if (!fs.existsSync(metaPath)) return null;
       try {
         const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        let email = meta.email && meta.email !== 'unknown' ? String(meta.email).toLowerCase() : null;
+        if (!email) {
+          // Captures made before the go-keyring value was decoded say "unknown": the saved login still knows.
+          try {
+            const d = decodeBlob(fs.readFileSync(path.join(base, slug, 'token.json'), 'utf8'));
+            if (d && d.email) email = d.email;
+          } catch (e) {
+            /* stays unknown */
+          }
+        }
         return {
           tool: 'antigravity',
           slug: slug,
-          email: meta.email || 'unknown',
+          email: email || 'unknown',
           capturedAt: meta.capturedAt,
           surfaces: meta.surfaces || ['cli'],
           lastUsage: meta.lastUsage || null,
@@ -285,15 +381,22 @@ function resolveCapture(ctx, ref) {
   return null;
 }
 
-// Check if Antigravity is currently logged in.
+// Check if Antigravity is currently logged in, and as whom (e-mail and the saved name, when saved).
 async function status(ctx, opts) {
-  const kc = keychainOf(opts);
-  const result = await kc.read();
+  const id = await liveIdentity(opts);
+  let slug = null;
+  if (id.found && id.email) {
+    const hit = listCaptures(ctx).filter((c) => c.email === id.email)[0];
+    slug = hit ? hit.slug : null;
+  }
   return {
     tool: 'antigravity',
-    signedIn: !!(result && result.found),
+    signedIn: id.found,
+    email: id.email || null,
+    slug: slug,
+    saved: !!slug,
     surfaces: ['cli'],
-    error: result && result.error,
+    error: id.error,
   };
 }
 
@@ -316,6 +419,9 @@ export {
   status,
   removeCapture,
   activeSlug,
+  liveIdentity,
+  liveSlug,
+  decodeBlob,
   writeLastUsage,
   readKeychainToken,
   writeKeychainToken,

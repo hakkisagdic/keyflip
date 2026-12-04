@@ -89,6 +89,7 @@ import * as _kiroapikey from './kiroapikey.js';
 import * as _loginhealth from './loginhealth.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _antigravity from './antigravity.js';
+import * as _qoder from './qoder.js';
 import * as _commandcode from './commandcode.js';
 import * as _clisurfaces from './clisurfaces.js';
 import * as _codex from './codex.js';
@@ -451,6 +452,9 @@ function usage() {
   print('  keyflip kiro [status|list|capture|switch|usage]  KIRO CLI (Keychain) + IDE (~/.aws/sso/cache):');
   print('                                 capture both surfaces, switch with --dry-run/--force, read IDE');
   print('                                 usage; `kiro import <slug>` migrates keyflip:surface:kiro:* captures');
+  print(
+    '  keyflip qoder [status|list|capture|switch]  QODER slot: `keyflip qoder capture <name>` saves the signed-in account',
+  );
   print('  keyflip antigravity [status|list|capture|switch]  ANTIGRAVITY CLI (Keychain gemini/antigravity):');
   print('                                 capture/save current login, switch accounts, list saved ones');
   print('  keyflip chatgpt [status|list|capture|switch|refresh|backups]  CHATGPT.app + CODEX CLI share ONE');
@@ -16681,6 +16685,79 @@ function cmdCliSurface(ctx, surfaceId, rest) {
   );
 }
 
+// `keyflip qoder [status|list|capture|switch|remove]` — the Qoder provider slot (qoder.js). No Qoder account is
+// saved yet: signing in and running `keyflip qoder capture <name>` is the whole step.
+async function cmdQoder(ctx, rest) {
+  const sub = rest[0] && rest[0].indexOf('-') !== 0 ? rest[0] : 'status';
+  const positional = (rest[0] && rest[0].indexOf('-') !== 0 ? rest.slice(1) : rest).filter((a) => a && a[0] !== '-');
+  const force = rest.indexOf('--force') !== -1 || rest.indexOf('-y') !== -1;
+  if (sub === 'status' || sub === 'show') {
+    const st = _qoder.status(ctx);
+    print(style.bold('Qoder live session'));
+    print(
+      st.signedIn
+        ? '  CLI  ' +
+            style.ok('signed in') +
+            ' as ' +
+            st.email +
+            (st.plan ? ' (' + st.plan + ')' : '') +
+            (st.saved ? ' (saved as ' + st.slug + ')' : style.warn(' (not saved: keyflip qoder capture <name>)'))
+        : '  CLI  ' + style.dim('not signed in (run qodercli, then /login)'),
+    );
+    jsonOut(Object.assign({ surface: 'qoder' }, st, { captures: _qoder.listCaptures(ctx) }));
+    return;
+  }
+  if (sub === 'list') {
+    const caps = _qoder.listCaptures(ctx);
+    if (!caps.length) print('No Qoder accounts saved. Run: keyflip qoder capture <name>');
+    else
+      caps.forEach((a, i) =>
+        print(
+          '  ' +
+            (i + 1) +
+            '. ' +
+            style.bold(a.slug) +
+            '  ' +
+            a.email +
+            (a.switchable ? '' : style.dim('  (identity only: set qoder.authPaths to switch)')),
+        ),
+      );
+    jsonOut({ accounts: caps });
+    return;
+  }
+  if (sub === 'capture' || sub === 'save') {
+    if (!positional[0]) return fail('usage: keyflip qoder capture <name>');
+    const r = _qoder.capture(ctx, positional[0]);
+    print(
+      style.ok('✓') +
+        ' captured Qoder account ' +
+        style.bold(r.slug) +
+        ' (' +
+        r.email +
+        ')' +
+        (r.switchable ? '' : style.dim(' — identity only; set qoder.authPaths to make it switchable')),
+    );
+    jsonOut({ account: r });
+    return;
+  }
+  if (sub === 'switch' || sub === 'use') {
+    const slug = _qoder.resolveCapture(ctx, positional[0]);
+    if (!slug) return fail('usage: keyflip qoder switch <name|number> (see `keyflip qoder list`)');
+    const r = _qoder.switchTo(ctx, slug);
+    print(style.ok('✓') + ' switched Qoder to ' + style.bold(slug) + ' (read back: ' + r.email + ')');
+    jsonOut(r);
+    return;
+  }
+  if (sub === 'remove' || sub === 'rm') {
+    const slug = _qoder.resolveCapture(ctx, positional[0]);
+    if (!slug) return fail('no such Qoder account: ' + JSON.stringify(positional[0] || ''));
+    if (!force) return fail('this deletes the saved login for good; re-run with --force.');
+    jsonOut(_qoder.removeCapture(ctx, slug));
+    return;
+  }
+  return fail('usage: keyflip qoder [status|list|capture <name>|switch <name>|remove <name> --force]');
+}
+
 // `keyflip antigravity [status|list|capture|switch|remove]` — manage Antigravity (formerly Gemini CLI) accounts.
 // Antigravity stores its OAuth token in the macOS Keychain under service "gemini", account "antigravity".
 async function cmdAntigravity(ctx, rest) {
@@ -16706,7 +16783,17 @@ async function cmdAntigravity(ctx, rest) {
     const st = await _antigravity.status(ctx);
     print(style.bold('Antigravity live session'));
     if (st.signedIn) {
-      print('  CLI  ' + style.ok('logged in') + '  (keychain: gemini/antigravity)');
+      print(
+        '  CLI  ' +
+          style.ok('logged in') +
+          (st.email ? ' as ' + st.email : '') +
+          (st.saved
+            ? ' (saved as ' + st.slug + ')'
+            : st.email
+              ? style.warn(' (not saved: keyflip antigravity capture <name>)')
+              : '') +
+          '  (keychain: gemini/antigravity)',
+      );
     } else {
       print('  CLI  ' + style.dim('not logged in'));
       if (st.error) print('  ' + style.warn('⚠') + ' ' + st.error);
@@ -16773,8 +16860,9 @@ async function cmdAntigravity(ctx, rest) {
       jsonOut({ dryRun: true, target: target });
       return;
     }
-    const slug = positional[0];
-    const r = await _antigravity.switchTo(ctx, slug, { skipLogout: !force });
+    const slug = _antigravity.resolveCapture(ctx, positional[0]);
+    if (!slug) return fail("no such Antigravity account: '" + positional[0] + "' (see `keyflip antigravity list`)");
+    const r = await _antigravity.switchTo(ctx, slug, {});
     print(style.ok('✓') + ' switched Antigravity to ' + style.bold(slug));
     jsonOut(r);
     return;
@@ -19646,6 +19734,12 @@ async function dispatch(ctx, cmd, rest) {
               return cmdCliSurface(ctx, cmd, rest);
             })
           : cmdCliSurface(ctx, cmd, rest);
+      case 'qoder':
+        return ['capture', 'save', 'switch', 'use', 'remove', 'rm'].indexOf(rest[0]) !== -1
+          ? withLock(ctx, function () {
+              return cmdQoder(ctx, rest);
+            })
+          : cmdQoder(ctx, rest);
       case 'antigravity':
       case 'agy':
         return ['capture', 'save', 'switch', 'use', 'remove', 'rm'].indexOf(rest[0]) !== -1

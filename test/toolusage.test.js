@@ -130,6 +130,8 @@ test('a failed read keeps the previous reading and says why; the quota table sho
       ['kiro', 'switched'],
       ['codex', 'switched'],
       ['copilot', 'route-around'],
+      ['antigravity', 'no-reading'], // FAB-2262: in the default tool list; no saved agy account in this test
+      ['qoder', 'no-reading'], // the Qoder slot has no reading source
     ],
   );
   assert.deepStrictEqual(calls, ['k2', 'other']);
