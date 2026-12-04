@@ -15,11 +15,6 @@ import * as profiles from '../src/profiles.js';
 import * as ledger from '../src/ledger.js';
 import * as limitswitch from '../src/limitswitch.js';
 
-// Hermetic: the job environment of the factory sets KEYFLIP_SWITCH_ON_LIMIT=1 (run-to-limit), which zeroes the
-// pacer's reserve and moves its stop to 100 %; six tests below then fail. Node runs each test file in its own
-// process, so clearing the variable here leaks into no other file; tests that need it pass `env` explicitly.
-delete process.env.KEYFLIP_SWITCH_ON_LIMIT;
-
 const NOW = Date.parse('2026-12-02T00:00:00Z');
 const DAY = 24 * 3600 * 1000;
 
