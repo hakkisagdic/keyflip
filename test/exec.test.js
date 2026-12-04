@@ -101,3 +101,12 @@ test('KEYFLIP_KEYCHAIN_FILE is honoured only while the guard is active', functio
     }
   }
 });
+
+test('withUserBin: a PATH without ~/.local/bin gets it appended (launchd case); a complete PATH is left alone', function () {
+  const env = { HOME: '/h', PATH: '/opt/homebrew/bin:/usr/bin:/bin' };
+  const out = exec.withUserBin(env);
+  assert.strictEqual(out.PATH, '/opt/homebrew/bin:/usr/bin:/bin:/h/.local/bin:/usr/local/bin');
+  assert.strictEqual(env.PATH, '/opt/homebrew/bin:/usr/bin:/bin');
+  const full = { HOME: '/h', PATH: '/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin' };
+  assert.strictEqual(exec.withUserBin(full), full);
+});
