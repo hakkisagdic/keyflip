@@ -1,6 +1,7 @@
 // Tiny synchronous process runner. Never throws; returns a normalized result.
 import { spawnSync } from 'child_process';
 import path from 'path';
+import os from 'os';
 import { refuseCommand, active } from './spawnguard.js';
 
 // KEYFLIP_KEYCHAIN_FILE (documented; set by the test setup to a throwaway file) sends every item-level
@@ -33,6 +34,23 @@ function withKeychainFileInput(cmd, args, input) {
     .join('\n');
 }
 
+// launchd starts keyflipd with PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:..., which has no ~/.local/bin,
+// where agy, qodercli and kiro-cli live (4 Dec 2026: the daemon's agy reading failed with "no reading" while the
+// same call worked in a shell). Directories the caller's PATH lacks are appended, never put first.
+function withUserBin(env) {
+  if (process.platform === 'win32') return env;
+  const base = env || process.env;
+  const home = base.HOME || os.homedir();
+  const cur = String(base.PATH || '')
+    .split(path.delimiter)
+    .filter(Boolean);
+  const add = [path.join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'].filter(
+    (d) => cur.indexOf(d) === -1,
+  );
+  if (!add.length) return env;
+  return Object.assign({}, base, { PATH: cur.concat(add).join(path.delimiter) });
+}
+
 function run(cmd, args, input, opts) {
   opts = opts || {};
   input = withKeychainFileInput(cmd, args, input);
@@ -46,7 +64,7 @@ function run(cmd, args, input, opts) {
     maxBuffer: 16 * 1024 * 1024,
     timeout: opts.timeoutMs,
     cwd: opts.cwd, // undefined => inherit; orchestrator jobs must run in the job's own cwd
-    env: opts.env, // undefined => inherit process.env
+    env: withUserBin(opts.env), // undefined => inherit process.env (plus the user's bin dirs, see above)
   });
   return {
     code: typeof res.status === 'number' ? res.status : 1,
@@ -57,4 +75,4 @@ function run(cmd, args, input, opts) {
   };
 }
 
-export { run, withKeychainFile, withKeychainFileInput };
+export { run, withKeychainFile, withKeychainFileInput, withUserBin };
