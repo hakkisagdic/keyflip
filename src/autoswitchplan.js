@@ -232,7 +232,9 @@ async function plan(ctx, opts) {
       (await usage.usageForProfiles(ctx, names, {
         fetch: opts.fetch,
         nowMs: opts.nowMs,
-        cacheTtlMs: opts.cacheTtlMs !== undefined ? opts.cacheTtlMs : _autosw.EARLY_CACHE_TTL_MS,
+        // The threshold move's own cache age (usage.cacheTtlSeconds), not the early check's 15 min: a
+        // transient miss (a keychain read that failed once) must not stand in the plan for 15 minutes.
+        cacheTtlMs: opts.cacheTtlMs,
         liveFor: active ? active.name : undefined,
       }))) ||
     {};
