@@ -16,10 +16,25 @@ import * as _journal from './kfagent/journal.js';
 import * as _exceptions from './exceptions.js';
 import * as _desktopsurface from './desktopsurface.js';
 import * as _kiro from './kiro.js';
+import * as _limitsignal from './limitsignal.js';
+import * as _identity from './identity.js';
+import * as _claudesources from './claudesources.js';
+import * as _toolusage from './toolusage.js';
 
 const RECORDS_FILE = 'quota-records.json';
 const KNOWN_TOOLS = ['claude', 'antigravity', 'api', 'codex', 'gemini', 'opencode', 'openrouter', 'cursor', 'copilot'];
-const VALID_SOURCES = ['live', 'last-known', 'estimated', 'web', 'ui', 'manual', 'seed'];
+const VALID_SOURCES = [
+  'live',
+  'last-known',
+  'estimated',
+  'web',
+  'headers',
+  'app-oauth',
+  'limit-message',
+  'ui',
+  'manual',
+  'seed',
+];
 const RECORD_SOURCES = ['ui', 'manual'];
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -441,6 +456,45 @@ function readUsageCacheSafe(ctx) {
   }
 }
 
+// The newest in-app limit message, when it belongs to `rawName` (the account the CLI is on now).
+function limitHitFor(ctx, rawName, deps, nowMs) {
+  try {
+    if (deps.limitHit === false) return null;
+    const hit =
+      typeof deps.limitHit === 'function'
+        ? deps.limitHit(ctx, rawName)
+        : ctx && ctx.claudeDir && !process.env.KEYFLIP_TEST_OFFLINE
+          ? _limitsignal.recentLimitHit(ctx, { nowMs: nowMs })
+          : null;
+    if (!hit) return null;
+    if (typeof deps.limitHit !== 'function') {
+      const live = _identity.liveSync(ctx);
+      if (!live || live.name !== rawName) return null;
+    }
+    return hit;
+  } catch {
+    return null;
+  }
+}
+
+// What the fallback sources last said about an account (claudesources.js): why they could not read it and,
+// for a dead or duplicated login, the exact step for the owner.
+function sourceNote(ctx, rawName, deps) {
+  try {
+    const st = deps.sourcesState !== undefined ? deps.sourcesState : _claudesources.readState(ctx);
+    const e = st && st[rawName];
+    if (!e) return '';
+    const parts = [];
+    if (e.dead) parts.push('the login is dead: run `keyflip login ' + rawName + '`');
+    else if (e.duplicateOf)
+      parts.push('its saved CLI login is the same token as ' + e.duplicateOf + ': run `keyflip login ' + rawName + '`');
+    if (e.lastReason && !e.dead && !e.duplicateOf) parts.push(e.lastReason);
+    return parts.join('; ');
+  } catch {
+    return '';
+  }
+}
+
 function cacheTtlOf(ctx, deps) {
   if (deps && typeof deps.cacheTtlMs === 'number' && Number.isFinite(deps.cacheTtlMs)) return deps.cacheTtlMs;
   try {
@@ -563,6 +617,15 @@ async function buildRows(ctx, deps) {
         claudeErr = sanitizeReason((e && e.message) || e, ctx);
       }
     } else {
+      // --live: run the whole ladder first, so a login the usage endpoint refuses is read from the saved
+      // claude.ai session or the rate-limit headers, and the cache below carries the source
+      if (deps.live && ctx && ctx.store) {
+        try {
+          await _usage.usageForProfiles(ctx, claudeAccounts, {});
+        } catch {
+          /* the cache read below still answers */
+        }
+      }
       claudeCache = readUsageCacheSafe(ctx);
     }
   }
@@ -599,8 +662,19 @@ async function buildRows(ctx, deps) {
               ? entry.at
               : null
         : null;
-      const isFresh = !!(hasLiveUsage && atMs !== null && nowMs - atMs <= ttlMs && nowMs >= atMs);
-      const defaultSrc = isFresh ? 'live' : 'last-known';
+      // a reading the saved browser session or the rate-limit headers gave (claudesources.js) keeps its
+      // own source, and is fresh for as long as that source is not asked again
+      const viaSrc =
+        hasLiveUsage && (entry.source === 'web' || entry.source === 'headers' || entry.source === 'app-oauth')
+          ? entry.source
+          : null;
+      const isFresh = !!(
+        hasLiveUsage &&
+        atMs !== null &&
+        nowMs - atMs <= (viaSrc ? Math.max(ttlMs, 15 * 60 * 1000) : ttlMs) &&
+        nowMs >= atMs
+      );
+      const defaultSrc = isFresh ? viaSrc || 'live' : 'last-known';
       const wins = usageObj ? _usage.windowsOf(usageObj) : [];
 
       if (wins.length) {
@@ -651,13 +725,33 @@ async function buildRows(ctx, deps) {
             rows.push(rowFromRecord(rec, nowMs, ctx));
           }
         });
+        // the in-app limit message (limit-watch's own source) for the account the CLI is on
+        const hit = hadRecord ? null : limitHitFor(ctx, rawName, deps, nowMs);
+        if (hit) {
+          hadRecord = true;
+          rows.push(
+            makeRow({
+              tool: 'claude',
+              account: account,
+              pool: hit.kind === 'five_hour' ? '5h' : 'weekly',
+              used: 100,
+              left: 0,
+              unit: 'pct',
+              resetsAt: isoOrNull(hit.resetsAt),
+              source: 'limit-message',
+              ageSeconds: ageSecondsOf(Date.parse(hit.at), nowMs),
+            }),
+          );
+        }
         if (!hadRecord) {
+          const fbNote = sourceNote(ctx, rawName, deps);
           const reason =
             (entry && entry.reason && (entry.reason.message || entry.reason.type)) ||
             (entry && entry.note) ||
             (entry && CLAUDE_STATUS_REASONS[entry.status]) ||
             (entry && entry.status) ||
             'no cached reading';
+          const full = fbNote ? reason + '; ' + fbNote : reason;
           rows.push(
             makeRow({
               tool: 'claude',
@@ -669,7 +763,7 @@ async function buildRows(ctx, deps) {
               resetsAt: resetFallback ? resetFallback.resetsAt : null,
               source: resetFallback ? resetFallback.source : 'last-known',
               ageSeconds: ageSecondsOf(atMs, nowMs),
-              reason: sanitizeReason(reason, ctx),
+              reason: sanitizeReason(full, ctx),
             }),
           );
         }
@@ -1073,6 +1167,51 @@ async function buildRows(ctx, deps) {
     }
   }
 
+  // ---- 4b2. Kiro, Codex, Copilot: the tools' own usage sources (toolusage.js, cached by `quota sources`) ----
+  {
+    let tu = {};
+    try {
+      tu = deps.toolUsage !== undefined ? deps.toolUsage || {} : ctx && ctx.configDir ? _toolusage.readCache(ctx) : {};
+    } catch {
+      tu = {};
+    }
+    const put = function (tool, account, pool, e) {
+      if (!e || typeof e.used !== 'number') return;
+      const age = ageSecondsOf(e.readAt, nowMs);
+      // a reading of this tool older than the cached one (or no reading at all) gives way to it
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const r = rows[i];
+        if (
+          r.tool === tool &&
+          (r.used === null || r.account === account || tool === 'kiro') &&
+          (r.used === null || r.ageSeconds === null || r.ageSeconds >= (age === null ? 0 : age))
+        )
+          rows.splice(i, 1);
+      }
+      if (rows.some((r) => r.tool === tool && r.account === account && typeof r.used === 'number')) return;
+      const reset = e.resetsAt && Date.parse(e.resetsAt) <= nowMs;
+      rows.push(
+        makeRow({
+          tool: tool,
+          account: account,
+          pool: pool,
+          used: reset ? null : e.used,
+          left: reset ? null : e.left,
+          unit: 'pct',
+          resetsAt: reset ? null : e.resetsAt,
+          source: age !== null && age * 1000 <= 15 * 60 * 1000 ? 'live' : 'last-known',
+          ageSeconds: age,
+          reason: reset ? 'the window reset after this reading' : undefined,
+        }),
+      );
+    };
+    put('kiro', 'default', 'monthly', tu.kiro);
+    Object.keys(tu.codex || {}).forEach((slug) =>
+      put('codex', sanitizeAccount(slug, ctx), (tu.codex[slug] && tu.codex[slug].pool) || 'weekly', tu.codex[slug]),
+    );
+    put('copilot', 'default', 'premium', tu.copilot);
+  }
+
   // ---- 4c. Kiro: the usage the Kiro IDE logged last (the same account limit the CLI spends) ----
   if (deps.coverage !== false && !rows.some((r) => r.tool === 'kiro')) {
     let k = null;
@@ -1249,6 +1388,50 @@ function parseRecordArgs(args) {
   };
 }
 
+// Every real saved Claude account through the whole reading ladder. -> { accounts, ownerSteps }
+async function readClaudeSources(ctx, opts) {
+  opts = opts || {};
+  const nowMs = Date.now();
+  const names = _profiles.list(ctx.configDir).filter(function (n) {
+    try {
+      return !!ctx.store.getProfile(n);
+    } catch {
+      return false;
+    }
+  });
+  const infos = names.length
+    ? await _usage.usageForProfiles(ctx, names, {
+        forceSources: opts.force === true,
+        cacheTtlMs: opts.force ? 0 : undefined,
+      })
+    : {};
+  try {
+    await _toolusage.refreshAll(ctx, {});
+  } catch {
+    /* the next pass tries again */
+  }
+  let steps = [];
+  try {
+    steps = await _claudesources.ownerSteps(ctx, {});
+  } catch {
+    steps = [];
+  }
+  return {
+    accounts: names.map(function (n) {
+      const i = infos[n] || {};
+      const wins = i.usage ? _usage.windowsOf(i.usage) : [];
+      return {
+        account: n,
+        status: i.status || 'unknown',
+        source: i.usage ? i.source || 'oauth' : null,
+        ageSeconds: typeof i.readAt === 'number' ? Math.max(0, Math.round((nowMs - i.readAt) / 1000)) : null,
+        windows: wins.map((w) => ({ name: w.name, used: Number(w.pct.toFixed(2)), resetsAt: w.resetsAt || null })),
+      };
+    }),
+    ownerSteps: steps.map((s) => ({ name: s.name, kind: s.kind, text: s.text, fix: s.fix })),
+  };
+}
+
 async function runCli(ctx, rest, io) {
   rest = Array.isArray(rest) ? rest : [];
   if (rest[0] === 'record') {
@@ -1281,6 +1464,38 @@ async function runCli(ctx, rest, io) {
       if (io && typeof io.fail === 'function') return io.fail(e.message);
       throw e;
     }
+  }
+
+  // `keyflip quota sources [--force]`: read every real Claude account through the whole ladder (OAuth usage
+  // endpoint, saved claude.ai session, rate-limit headers), write the shared usage cache and raise the
+  // owner steps (dead or duplicated logins). keyflipd's `claude-usage` part runs it every few minutes.
+  if (rest[0] === 'sources') {
+    const res = await readClaudeSources(ctx, { force: rest.indexOf('--force') !== -1 });
+    if (io && io.JSON_MODE) {
+      io.jsonOut(res);
+      return;
+    }
+    const lines = res.accounts.map(function (a) {
+      return (
+        a.account +
+        '  ' +
+        (a.windows.length
+          ? a.windows.map((w) => w.name + ' ' + w.used + '% used').join(', ') +
+            ' (' +
+            a.source +
+            ', ' +
+            a.ageSeconds +
+            's)'
+          : 'no reading (' + a.status + ')')
+      );
+    });
+    res.ownerSteps.forEach(function (st) {
+      lines.push('OWNER STEP  ' + st.text + ' -> ' + st.fix);
+    });
+    const out = lines.join('\n');
+    if (io && typeof io.print === 'function') io.print(out);
+    else process.stdout.write(out + '\n');
+    return;
   }
 
   // --all: the provider panel — every provider and account the owner uses, CodexBar and keysmith
@@ -1319,6 +1534,7 @@ async function runCli(ctx, rest, io) {
 }
 
 export {
+  readClaudeSources,
   RECORDS_FILE,
   KNOWN_TOOLS,
   COVERED,

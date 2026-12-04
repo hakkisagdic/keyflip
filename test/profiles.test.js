@@ -112,6 +112,13 @@ test('a top-level state file is never listed as an account', function () {
       // level so it must be reserved or it shows up as an account (#4).
       proxyroutes.FILE_NAME,
       profanity.FILE_NAME,
+      // the panel cache/snapshot, the run-to-limit state and the usage-source cache once showed as accounts
+      'codexbar-usage.json',
+      'usage-panel.json',
+      'limit-watch.json',
+      'usage-sources.json',
+      'toolswitch-state.json',
+      'tool-usage.json',
     ]);
   stateFiles.forEach(function (n) {
     fs.writeFileSync(path.join(dir, n), JSON.stringify({ installedAt: 'now', job: 'nightly' }), { mode: 0o600 });

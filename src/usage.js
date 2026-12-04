@@ -24,6 +24,9 @@ const RETRY_AFTER_MAX_MS = 6 * 3600 * 1000; // a corrupt header must not pin the
 const LOCK_TIMEOUT_MS = 8000;
 // A sign-in kind the endpoint refuses stays refused until the credential changes: ask again rarely.
 const UNSUPPORTED_TTL_MS = 6 * 3600 * 1000;
+// A reading taken from the saved claude.ai session or the rate-limit headers (claudesources.js) is not
+// asked for again before this: it costs a web request or a tiny call, not a free poll.
+const SOURCE_TTL_MS = { 'app-oauth': 5 * 60 * 1000, web: 10 * 60 * 1000, headers: 5 * 60 * 1000 };
 
 let VERSION = '0.0.0';
 try {
@@ -439,6 +442,7 @@ function rowFromCache(c, nowMs) {
     cached: true,
     readAt: usageNow ? c.at : null,
   };
+  if (c.source && usageNow) row.source = c.source;
   if (c.throttle && typeof c.throttle.until === 'number' && nowMs < c.throttle.until) row.retryAt = c.throttle.until;
   return row;
 }
@@ -447,11 +451,37 @@ function cacheState(c, nowMs, ttl) {
   const t = c.throttle;
   if (t && typeof t.until === 'number' && nowMs < t.until && t.until - nowMs <= RETRY_AFTER_MAX_MS + THROTTLE_MAX_MS)
     return 'quiet';
-  if (c.status === 'unsupported' && nowMs - c.at < UNSUPPORTED_TTL_MS) return 'fresh';
+  // `fb`: written by a build that already tried the other sources (an older entry is asked again at once)
+  if (c.status === 'unsupported' && nowMs - c.at < (c.fb ? SOURCE_TTL_MS.headers : c.v === 2 ? UNSUPPORTED_TTL_MS : 0))
+    return 'fresh';
+  if (c.status === 'ok' && c.source && SOURCE_TTL_MS[c.source] && c.usage && nowMs - c.at < SOURCE_TTL_MS[c.source])
+    return 'fresh';
   // An entry an older build wrote has only the legacy keys (no `windows` list): it would hide every
   // window but the weekly one, so it is never served as a fresh reading.
   if (c.status === 'ok' && c.usage && typeof c.usage === 'object' && !Array.isArray(c.usage.windows)) return 'stale';
   return nowMs - c.at < ttl ? 'fresh' : 'stale';
+}
+
+// A reading from the sources that do not need the OAuth usage endpoint (claudesources.js), or null.
+// Only with an injected or real network: a test that injected `fetch` for the usage endpoint never
+// reaches the web or the headers unless it injects `webFetch` / `probeFetch` / `findSession` too.
+async function fallbackReading(ctx, name, blob, opts, nowMs) {
+  try {
+    const src = await import('./claudesources.js');
+    if (!src.enabled(ctx)) return null;
+    const injected = opts.fetch && !opts.webFetch && !opts.probeFetch && !opts.findSession;
+    if (injected || opts.sources === false) return null;
+    const r = await src.readFallback(ctx, name, blob, {
+      nowMs: nowMs,
+      webFetch: opts.webFetch,
+      probeFetch: opts.probeFetch,
+      findSession: opts.findSession,
+      force: opts.forceSources === true,
+    });
+    return Object.assign({ tried: true }, r && r.usage ? r : { usage: null });
+  } catch (e) {
+    return null;
+  }
 }
 
 // Usage per profile name -> { status: 'ok'|'no-creds'|'no-token'|'error'|'throttled'|'unsupported'|'expired'|'pending',
@@ -501,6 +531,7 @@ async function usageForProfiles(ctx, names, opts) {
   }
 
   function serveFromCache(cache, name) {
+    if (opts.forceSources === true) return false;
     const c = cache[name];
     let st = cacheState(c, nowMs, ttl);
     if ((st === 'quiet' || (st === 'fresh' && c.status === 'unsupported')) && credentialChanged(name, c)) st = 'stale';
@@ -568,6 +599,9 @@ async function usageForProfiles(ctx, names, opts) {
       const prevGoodAt = c ? (c.usage ? c.at : typeof c.lastGoodAt === 'number' ? c.lastGoodAt : null) : null;
       let throttle = null;
       let unsupportedFp = null;
+      let cacheSource = null;
+      let fbTried = false;
+      let cacheReadAt = null;
       // For the ACTIVE account prefer the LIVE credential — Claude keeps it fresh,
       // while the stored snapshot may hold an already-expired access token.
       const blob = currentBlob(name);
@@ -643,7 +677,41 @@ async function usageForProfiles(ctx, names, opts) {
               }
             }
           }
-          if (r.httpStatus === 'quiet') {
+          let fb = null;
+          const savedExpired = (function () {
+            try {
+              const e = JSON.parse(blob).claudeAiOauth.expiresAt;
+              return typeof e === 'number' && e <= nowMs;
+            } catch {
+              return false;
+            }
+          })();
+          if (
+            !r.usage &&
+            (r.httpStatus === 'quiet'
+              ? savedExpired // a dead login sits in a 429 quiet window: other credentials may still read it
+              : isUnsupportedSignIn(r.httpStatus, r.reason, signInKind(blob)) ||
+                r.httpStatus === 401 ||
+                r.httpStatus === 403)
+          )
+            fb = await fallbackReading(ctx, name, blob, opts, nowMs);
+          fbTried = !!(fb && fb.tried);
+          if (fb && fb.usage) {
+            // The endpoint refuses this sign-in, but another source read it (saved claude.ai session, or the
+            // rate-limit headers of one tiny call): the same reading shape, with its source and age.
+            out[name] = {
+              status: 'ok',
+              usage: fb.usage,
+              headroom: fb.usage.headroomPct,
+              lastGood: fb.usage,
+              lastGoodAt: fb.readAt,
+              limitedScopes: limitedScopes(fb.usage),
+              readAt: fb.readAt,
+              source: fb.source,
+            };
+            cacheSource = fb.source;
+            cacheReadAt = fb.readAt;
+          } else if (r.httpStatus === 'quiet') {
             const tw = tthrottle[tfp];
             throttle = { until: tUntil, strikes: tw.strikes || 1, retryAfterMs: tw.retryAfterMs || null, fp: tfp };
             out[name] = {
@@ -740,8 +808,16 @@ async function usageForProfiles(ctx, names, opts) {
         lastGood: out[name].lastGood || null,
         lastGoodAt: out[name].lastGoodAt || null,
       };
+      if (cacheSource) {
+        cache[name].source = cacheSource;
+        cache[name].readAt = cacheReadAt;
+      }
       if (throttle) cache[name].throttle = throttle;
-      if (unsupportedFp) cache[name].fp = unsupportedFp;
+      if (unsupportedFp) {
+        cache[name].fp = unsupportedFp;
+        cache[name].v = 2;
+        if (fbTried) cache[name].fb = true;
+      }
       // #12: record every FRESH sample (cache hits never get here) to the trend log.
       if (opts.recordHistory) {
         try {

@@ -221,6 +221,7 @@ async function tick(ctx, deps) {
     pace: null,
     desktop: null,
     limits: [],
+    tools: [],
     advice: null,
   };
   const step = async function (name, fn) {
@@ -315,6 +316,15 @@ async function tick(ctx, deps) {
     out.desktop = p.desktop;
   }
 
+  // 4b. the tools that have a switch path but no automatic one (Kiro, Codex): at a fresh spent reading the
+  // agent moves them to the next saved account, never while the tool runs (toolswitch.js, `switch` events)
+  const moved = await step('tools', async function () {
+    if (deps.tools) return deps.tools(ctx);
+    const ts = await import('./toolswitch.js');
+    return ts.tick(ctx, { nowMs: nowMs });
+  });
+  if (moved) out.tools = moved.filter((m) => m.state !== 'ok' && m.state !== 'no-reading');
+
   // 5. the model, last: its failure changes nothing above
   const useModel = deps.useModel !== undefined ? deps.useModel : cfg(ctx, 'agent.useModel', true) !== false;
   if (useModel && p) {
@@ -357,6 +367,7 @@ async function tick(ctx, deps) {
     result: failed.length ? 'partial' : 'ok',
     reason:
       (out.next && out.next.account ? 'next job: ' + out.next.account : 'no account free') +
+      (out.tools && out.tools.length ? '; tools: ' + out.tools.map((m) => m.tool + ' ' + m.state).join(', ') : '') +
       (out.desktop ? '; desktop: ' + out.desktop.action + (out.desktop.to ? ' to ' + out.desktop.to : '') : '') +
       (failed.length ? '; ' + failed.map((k) => k + ' ' + out.steps[k]).join('; ') : ''),
   });

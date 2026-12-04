@@ -334,6 +334,9 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
   const readOpts = function (liveFor) {
     return {
       fetch: opts.fetch,
+      probeFetch: opts.probeFetch,
+      webFetch: opts.webFetch,
+      findSession: opts.findSession,
       nowMs: opts.nowMs,
       cacheTtlMs: opts.cacheTtlMs,
       lockTimeoutMs: opts.lockTimeoutMs,
@@ -628,6 +631,9 @@ async function tickInner(ctx, opts, out) {
 
   let infos = await usage.usageForProfiles(ctx, [active.name], {
     fetch: opts.fetch,
+    probeFetch: opts.probeFetch,
+    webFetch: opts.webFetch,
+    findSession: opts.findSession,
     nowMs: opts.nowMs,
     cacheTtlMs: opts.cacheTtlMs,
     lockTimeoutMs: opts.lockTimeoutMs,
@@ -678,6 +684,9 @@ async function tickInner(ctx, opts, out) {
         if (ref.ok || (blobAfter && blobAfter !== blobBefore)) {
           infos = await usage.usageForProfiles(ctx, [active.name], {
             fetch: opts.fetch,
+            probeFetch: opts.probeFetch,
+            webFetch: opts.webFetch,
+            findSession: opts.findSession,
             nowMs: opts.nowMs,
             cacheTtlMs: 0,
             lockTimeoutMs: opts.lockTimeoutMs,
@@ -949,6 +958,9 @@ async function tickInner(ctx, opts, out) {
     if (primaryProfile && primaryHasCli && breaker.isAvailable(ctx, primaryProfile.name, bopts)) {
       const pinfos = await usage.usageForProfiles(ctx, [primaryProfile.name], {
         fetch: opts.fetch,
+        probeFetch: opts.probeFetch,
+        webFetch: opts.webFetch,
+        findSession: opts.findSession,
         nowMs: opts.nowMs,
         cacheTtlMs: opts.cacheTtlMs,
       });
@@ -1023,6 +1035,9 @@ async function tickInner(ctx, opts, out) {
       }),
       {
         fetch: opts.fetch,
+        probeFetch: opts.probeFetch,
+        webFetch: opts.webFetch,
+        findSession: opts.findSession,
         nowMs: opts.nowMs,
         cacheTtlMs: cacheTtlMs,
       },

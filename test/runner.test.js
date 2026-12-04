@@ -565,3 +565,65 @@ test('wait exit codes, a dead job is never critical, and an account named like a
     true,
   );
 });
+
+// FAB-2223: an option `keyflip run` does not know is refused instead of silently dropped; --env KEY=VALUE works.
+function runIo() {
+  const out = { printed: [], failed: null };
+  return {
+    out,
+    io: {
+      JSON_MODE: false,
+      print: (l) => out.printed.push(l),
+      jsonOut: () => {},
+      fail: (m) => {
+        out.failed = m;
+      },
+    },
+  };
+}
+test('FAB-2223: keyflip run refuses an unknown option and starts nothing', async function () {
+  const ctx = makeCtx();
+  const r = runIo();
+  await runnercli.runCli(ctx, ['--owner', 'test:x', '--envv', 'A=1', '--', 'true'], r.io);
+  assert.match(r.out.failed, /unknown option: --envv/);
+  assert.deepStrictEqual(r.out.printed, []);
+});
+test('FAB-2223: --env needs KEY=VALUE and refuses the login and API-key names', async function () {
+  const ctx = makeCtx();
+  for (const bad of ['NOEQUALS', '1BAD=x', 'ANTHROPIC_API_KEY=sk-x', 'CLAUDE_CODE_OAUTH_TOKEN=x']) {
+    const r = runIo();
+    await runnercli.runCli(ctx, ['--owner', 'test:x', '--env', bad, '--', 'true'], r.io);
+    assert.ok(r.out.failed, bad + ' is refused');
+    assert.ok(!/sk-x/.test(r.out.failed), 'the value is never echoed');
+  }
+});
+test('FAB-2223: --env KEY=VALUE reaches the job (and the value is not in the job record)', async function (t) {
+  const ctx = makeCtx();
+  cleanupJobs(t, ctx);
+  await startRunner(t, ctx);
+  const r = runIo();
+  await runnercli.runCli(
+    ctx,
+    [
+      '--owner',
+      'script:env',
+      '--env',
+      'KF_E2E_PROBE=hello42',
+      '--',
+      process.execPath,
+      '-e',
+      'console.log(process.env.KF_E2E_PROBE)',
+    ],
+    r.io,
+  );
+  assert.strictEqual(r.out.failed, null);
+  const id = r.out.printed[0];
+  let rec;
+  for (let i = 0; i < 100; i++) {
+    rec = runner.status(ctx, id);
+    if (rec.state !== 'running' && rec.state !== 'queued') break;
+    await new Promise((res) => setTimeout(res, 50));
+  }
+  assert.ok(fs.readFileSync(rec.log, 'utf8').indexOf('hello42') !== -1, 'the job saw the variable');
+  assert.ok(JSON.stringify(rec).indexOf('hello42') === -1, 'the value is not recorded');
+});

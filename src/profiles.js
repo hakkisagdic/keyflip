@@ -68,6 +68,16 @@ const RESERVED_FILES = [
   'daemon-state',
   'daemon-record',
   'needs-human',
+  // the provider panel's cache and snapshot (usagepanel.js), the run-to-limit state (limitswitch.js)
+  'codexbar-usage',
+  'usage-panel',
+  'limit-watch',
+  // the per-source Claude usage reading cache (claudesources.js)
+  'usage-sources',
+  // the Kiro / Codex exhaustion rotator's state (toolswitch.js)
+  'toolswitch-state',
+  // the Kiro / Codex / Copilot usage readings (toolusage.js)
+  'tool-usage',
 ];
 
 const TOMBSTONES_FILE = '.tombstones.json';

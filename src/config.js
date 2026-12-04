@@ -358,6 +358,23 @@ SCHEMA['usage.cacheTtlSeconds'] = {
   max: 3600,
   help: 'How long to cache per-account usage before refetching.',
 };
+SCHEMA['daemon.claudeUsageMinutes'] = {
+  type: 'int',
+  default: 5,
+  min: 1,
+  max: 120,
+  help: 'keyflipd: how often every real Claude account is read through the usage ladder.',
+};
+SCHEMA['agent.switchTools'] = {
+  type: 'string',
+  default: 'kiro,codex,copilot',
+  help: 'Tools the keyflip agent moves to the next saved account when a fresh reading says the active one is spent (toolswitch.js). Empty = none.',
+};
+SCHEMA['usage.sources'] = {
+  type: 'bool',
+  default: true,
+  help: 'Read a Claude account the OAuth usage endpoint refuses from its saved claude.ai session, then from the rate-limit headers of one tiny call (claudesources.js).',
+};
 // The pacing model (`keyflip pace`, `keyflip run --account auto`, the keyflip agent).
 SCHEMA['pace.hardStopPct'] = {
   type: 'int',
@@ -486,7 +503,7 @@ SCHEMA['agent.summaryHour'] = {
 };
 SCHEMA['daemon.parts'] = {
   type: 'string',
-  default: 'refresh,refresh-due,runner,agent,usage,limit-watch',
+  default: 'refresh,refresh-due,runner,agent,usage,claude-usage,limit-watch',
   help: 'The parts keyflipd (dev.keyflip.daemon) runs: refresh, refresh-due, runner, agent, usage, limit-watch, conv-index. limit-watch only acts while pace.switchOnLimit is on. conv-index is added at `keyflip daemon start` when its own job was installed.',
 };
 SCHEMA['daemon.usageMinutes'] = {
