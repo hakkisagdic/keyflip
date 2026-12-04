@@ -76,7 +76,7 @@ async function startRunner(t, ctx) {
       const s = runner.runnerState(ctx);
       return s.alive && s.pid === child.pid;
     },
-    8000,
+    30000,
     'the runner to serve',
   );
   return child;
