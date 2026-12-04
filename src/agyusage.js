@@ -212,12 +212,25 @@ async function readUsage(ctx, opts) {
   }
 
   if (!usageRes || usageRes.code !== 0 || !usageRes.stdout) {
-    return { status: 'unknown', readAt: readAt, credits: null, groups: {}, windows: [] };
+    // why, so the agent's note says more than "no reading" (no command output beyond a short stderr head)
+    const why = !usageRes
+      ? 'agy could not be started'
+      : usageRes.timedOut
+        ? 'agy did not answer within ' + Math.round(timeoutMs / 1000) + 's'
+        : 'agy exited ' + usageRes.code + (usageRes.stderr ? ': ' + String(usageRes.stderr).trim().slice(0, 100) : '');
+    return { status: 'unknown', readAt: readAt, credits: null, groups: {}, windows: [], reason: why };
   }
 
   const parsed = parseUsageJson(usageRes.stdout);
   if (parsed.status !== 'ok') {
-    return { status: 'unknown', readAt: readAt, credits: null, groups: {}, windows: [] };
+    return {
+      status: 'unknown',
+      readAt: readAt,
+      credits: null,
+      groups: {},
+      windows: [],
+      reason: 'agy answered, but not with a usage table keyflip can read',
+    };
   }
 
   let credits = null;
