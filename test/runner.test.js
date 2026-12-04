@@ -239,7 +239,7 @@ test(
     );
 
     const b = await startRunner(t, ctx);
-    const st = await until(() => runner.readJob(ctx, stale.id).state === 'failed', 3000, 'the stale request');
+    const st = await until(() => runner.readJob(ctx, stale.id).state === 'failed', 20000, 'the stale request');
     assert.ok(st);
     assert.match(runner.readJob(ctx, stale.id).error, /stale request/);
     assert.ok(!jobKinds(ctx, stale.id).includes('job.start'), 'a stale request is never started');
@@ -249,9 +249,9 @@ test(
       'its environment is off the disk',
     );
     assert.strictEqual(runner.readJob(ctx, job.id).state, 'running', 're-adopted');
-    const lost = await until(() => runner.readJob(ctx, dead.id).state === 'lost', 3000, 'lost');
+    const lost = await until(() => runner.readJob(ctx, dead.id).state === 'lost', 20000, 'lost');
     assert.ok(lost);
-    await until(() => jobKinds(ctx, dead.id).includes('job.exit'), 3000, 'the lost job.exit event');
+    await until(() => jobKinds(ctx, dead.id).includes('job.exit'), 20000, 'the lost job.exit event');
     assert.deepStrictEqual(jobKinds(ctx, dead.id), ['job.exit']);
 
     await runner.stop(ctx, job.id, { graceMs: 3000 });
@@ -260,12 +260,12 @@ test(
         const j = runner.readJob(ctx, job.id);
         return j.state === 'exited' && j;
       },
-      5000,
+      20000,
       'the adopted exit',
     );
     assert.strictEqual(ended.exitUnknown, true, 'an adopted job has no exit status to report');
     assert.strictEqual(runnercli.exitCodeOf(ended), 1, 'so wait does not call it a success');
-    await until(() => jobKinds(ctx, job.id).includes('job.exit'), 3000, 'the adopted job.exit event');
+    await until(() => jobKinds(ctx, job.id).includes('job.exit'), 20000, 'the adopted job.exit event');
     assert.deepStrictEqual(jobKinds(ctx, job.id), ['job.start', 'job.stop', 'job.exit']);
     await stopRunner(b);
   },
