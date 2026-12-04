@@ -1,0 +1,211 @@
+// The keyflip agent at exhaustion, for the tools that have a switch path of their own but no automatic
+// one (FAB-2224, owner 4 Dec 2026: "tüm eklenti geçişlerini sen otomatik yaptırmalısın"): Kiro and
+// Codex/ChatGPT. Claude (CLI, desktop app, the editor extensions that share the CLI login) is autoswitch.js,
+// Antigravity is surfacesteps.js (`autoswitch.surfaces`); this is the same rule for the rest:
+//
+//   a fresh reading says the tool's ACTIVE account is spent (used >= 100 %)  ->  move the tool to the next
+//   saved account that is not itself resting, when the tool is not running; log a `switch` event.
+//
+// Never on a guess: no reading, an old reading, or a reading whose window already reset moves nothing.
+// A tool that is running is never switched under its feet: the move is logged as `deferred` and tried on
+// the next tick. Never the paid API: only saved subscription captures are candidates.
+import fs from 'fs';
+import path from 'path';
+import { atomicWrite } from './fsutil.js';
+import * as ledger from './ledger.js';
+import * as _config from './config.js';
+
+const STATE_FILE = 'toolswitch-state.json';
+const MAX_READING_AGE_S = 30 * 60;
+const DEFAULT_TOOLS = ['kiro', 'codex'];
+
+function statePath(ctx) {
+  return path.join(ctx.configDir, STATE_FILE);
+}
+function readState(ctx) {
+  try {
+    const j = JSON.parse(fs.readFileSync(statePath(ctx), 'utf8'));
+    return j && typeof j === 'object' && !Array.isArray(j) ? j : {};
+  } catch {
+    return {};
+  }
+}
+function writeState(ctx, st) {
+  try {
+    atomicWrite(statePath(ctx), JSON.stringify(st) + '\n', 0o600);
+  } catch {
+    /* best effort */
+  }
+}
+
+function toolsOf(ctx, opts) {
+  if (Array.isArray(opts && opts.tools)) return opts.tools;
+  try {
+    const raw = _config.get(ctx, 'agent.switchTools');
+    if (raw === false || raw === 'off' || raw === '') return [];
+    if (typeof raw === 'string')
+      return raw
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+  } catch {
+    /* default */
+  }
+  return DEFAULT_TOOLS;
+}
+
+// The real adapters. Each: { accounts(), active(), busy(), switchTo(slug) } with plain data.
+async function realAdapter(ctx, tool) {
+  if (tool === 'kiro') {
+    const kiro = await import('./kiro.js');
+    return {
+      accounts: () => kiro.listAccounts(ctx).map((a) => ({ slug: a.name, email: a.email })),
+      active: () => {
+        const st = kiro.status(ctx, {});
+        const email = st && st.live && st.live.email;
+        const a = kiro.listAccounts(ctx).filter((x) => email && x.email === email)[0];
+        return a ? a.name : null;
+      },
+      busy: () => {
+        const st = kiro.status(ctx, {});
+        return (st && st.running) || [];
+      },
+      switchTo: (slug) => kiro.switchAccount(ctx, slug, {}),
+    };
+  }
+  if (tool === 'codex') {
+    const codex = await import('./codex.js');
+    return {
+      accounts: () => codex.listCaptures(ctx).map((a) => ({ slug: a.slug, email: a.email })),
+      active: () => {
+        const st = codex.status(ctx, {});
+        const email = st && st.live && st.live.email;
+        const a = codex.listCaptures(ctx).filter((x) => email && x.email === email)[0];
+        return a ? a.slug : null;
+      },
+      busy: () => codex.runningProcesses(ctx, { run: undefined }) || [],
+      switchTo: (slug) => codex.switchTo(ctx, slug, {}),
+    };
+  }
+  return null;
+}
+
+// A spent reading for the tool: the quota rows (quotatable.js shape) with used >= 100, fresh, not yet reset.
+function spentRow(rows, tool, nowMs) {
+  return (
+    (rows || []).filter(function (r) {
+      if (!r || r.tool !== tool || typeof r.used !== 'number' || r.used < 100) return false;
+      if (typeof r.ageSeconds === 'number' && r.ageSeconds > MAX_READING_AGE_S) return false;
+      if (r.resetsAt && Date.parse(r.resetsAt) <= nowMs) return false;
+      return true;
+    })[0] || null
+  );
+}
+
+/**
+ * One pass. opts: { nowMs, rows (quota rows; default quotatable.buildRows), tools, adapters: { kiro, codex },
+ * dryRun }. -> [{ tool, state, from, to, reason }] with state in
+ * 'ok' (not spent) | 'no-reading' | 'switched' | 'deferred' | 'no-target' | 'planned' | 'error'.
+ */
+async function tick(ctx, opts) {
+  opts = opts || {};
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const tools = toolsOf(ctx, opts);
+  if (!tools.length) return [];
+  let rows = opts.rows;
+  if (!rows) {
+    try {
+      const qt = await import('./quotatable.js');
+      rows = await qt.buildRows(ctx, { live: false });
+    } catch {
+      rows = [];
+    }
+  }
+  const st = readState(ctx);
+  st.resting = st.resting && typeof st.resting === 'object' ? st.resting : {};
+  const out = [];
+  for (const tool of tools) {
+    const res = { tool: tool, state: 'ok', from: null, to: null, reason: '' };
+    out.push(res);
+    try {
+      const ad = (opts.adapters && opts.adapters[tool]) || (await realAdapter(ctx, tool));
+      if (!ad) {
+        res.state = 'error';
+        res.reason = 'no switch path for ' + tool;
+        continue;
+      }
+      const spent = spentRow(rows, tool, nowMs);
+      const from = ad.active();
+      res.from = from;
+      if (!spent) {
+        const any = (rows || []).some((r) => r && r.tool === tool && typeof r.used === 'number');
+        res.state = any ? 'ok' : 'no-reading';
+        res.reason = any ? 'the active account is not spent' : 'no reading: nothing is moved on a guess';
+        continue;
+      }
+      if (!from) {
+        res.state = 'no-reading';
+        res.reason = 'the active account is not one of the saved captures';
+        continue;
+      }
+      const rest = (st.resting[tool] = st.resting[tool] || {});
+      rest[from] = spent.resetsAt ? Date.parse(spent.resetsAt) : nowMs + 6 * 3600 * 1000;
+      Object.keys(rest).forEach(function (k) {
+        if (rest[k] <= nowMs) delete rest[k];
+      });
+      const slugs = ad.accounts().map((a) => a.slug);
+      const after = slugs.slice(slugs.indexOf(from) + 1).concat(slugs.slice(0, Math.max(0, slugs.indexOf(from))));
+      const to = after.filter((s) => s !== from && !(rest[s] && rest[s] > nowMs))[0] || null;
+      if (!to) {
+        res.state = 'no-target';
+        res.reason = 'every other saved account is resting too';
+        continue;
+      }
+      res.to = to;
+      if (opts.dryRun) {
+        res.state = 'planned';
+        res.reason =
+          'would move ' + tool + ' from ' + from + ' to ' + to + ' (' + spent.pool + ' ' + spent.used + '% used)';
+        continue;
+      }
+      const busy = ad.busy();
+      if (busy && busy.length) {
+        res.state = 'deferred';
+        res.reason = tool + ' is running (' + busy.join(', ') + '): moved at the next tick, never under its feet';
+        ledger.append(
+          ctx,
+          { kind: 'switch', tool: tool, surface: 'agent', account: to, result: 'deferred', reason: res.reason },
+          { nowMs },
+        );
+        continue;
+      }
+      await ad.switchTo(to);
+      res.state = 'switched';
+      res.reason =
+        'the active account was spent (' +
+        spent.pool +
+        ' ' +
+        spent.used +
+        '% used, ' +
+        (spent.source || 'reading') +
+        ')';
+      ledger.append(
+        ctx,
+        { kind: 'switch', tool: tool, surface: 'agent', account: to, result: 'ok', reason: res.reason },
+        { nowMs },
+      );
+    } catch (e) {
+      res.state = 'error';
+      res.reason = String((e && e.message) || e).slice(0, 200);
+      ledger.append(
+        ctx,
+        { kind: 'switch', tool: tool, surface: 'agent', result: 'error', reason: res.reason },
+        { nowMs },
+      );
+    }
+  }
+  if (!opts.dryRun) writeState(ctx, st);
+  return out;
+}
+
+export { STATE_FILE, DEFAULT_TOOLS, tick, spentRow, readState };

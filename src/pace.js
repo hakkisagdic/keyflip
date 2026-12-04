@@ -328,6 +328,9 @@ async function readAccounts(ctx, opts) {
     } else {
       infos = await _usage.usageForProfiles(ctx, names, {
         fetch: opts.fetch,
+        probeFetch: opts.probeFetch,
+        webFetch: opts.webFetch,
+        findSession: opts.findSession,
         nowMs: nowMs,
         recordHistory: opts.recordHistory !== false,
       });
