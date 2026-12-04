@@ -1534,6 +1534,17 @@ günlüklenmiş Masaüstü geçiş akışını ve gölge karar tekrarını yöne
 MCP: `keyflip_autoswitch_service` (`action=status|install|remove`), ayrıca salt-okunur
 `keyflip_quota` ve `keyflip_exceptions` (`open=true`).
 
+**Tek politika, her kontrolde okunur.** `install` işe yalnız verdiğin flag'leri yazar; gerisi her turda
+`keyflip config`'ten okunur, yani `keyflip config set autoswitch.threshold 98` çalışan servisi değiştirir.
+Tam gözetimsiz kurulum: `autoswitch.strategy soonest-reset` (haftalık penceresi önce sıfırlanan hesap önce
+harcanır), `autoswitch.threshold 99`, `autoswitch.soonestMarginHours 6`, `autoswitch.warnPoints 2` (%97'de
+hedefi söyleyen tek bir "geçiş yaklaşıyor" bildirimi) ve `failover.enabled false`. Eşik geçişi, ayrıldığı
+hesaba o hesapta yeniden gerçek yer açılınca (geri dönüş tabanı) döner; soonest-reset'te o hesabın penceresi
+artık daha geç sıfırlanıyorsa dönmez. Erken geçiş bu tabanın altında yeri olan hesabı almaz; ölü kayıtlı giriş
+(süresi dolmuş, yenilemesi reddedilmiş) hiçbir zaman hedef olmaz. `keyflip autoswitch plan
+[--assume ad=yüzde[@ISO]] [--json]` (MCP `keyflip_autoswitch_plan`) servisin şimdi ne karar vereceğini ve
+eşik geçişinin hangi hesaba gideceğini salt okunur gösterir.
+
 ### Tek MCP sunucu kaydı, her ajan
 
 `keyflip mcpreg add ctx -- npx -y ctx7` sunucuyu bir kez saklar; `keyflip mcpreg enable ctx`

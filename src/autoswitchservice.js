@@ -282,6 +282,22 @@ function status(ctx, opts) {
     out.program = argv ? argv[0] : null;
     out.threshold = argv ? parseInt(argOf(argv, '--threshold'), 10) || null : null;
     out.strategy = argv ? argOf(argv, '--strategy') : null;
+    // Not written into the job: the tick reads them from keyflip config on every run.
+    out.policySource = out.threshold && out.strategy ? 'job' : out.threshold || out.strategy ? 'job+config' : 'config';
+    if (!out.threshold) {
+      try {
+        out.threshold = _config.get(ctx, 'autoswitch.threshold');
+      } catch (e) {
+        out.threshold = null;
+      }
+    }
+    if (!out.strategy) {
+      try {
+        out.strategy = _config.get(ctx, 'autoswitch.strategy');
+      } catch (e) {
+        out.strategy = null;
+      }
+    }
     const ls = launchdState(runner);
     out.loaded = ls.loaded;
     out.pid = ls.pid;

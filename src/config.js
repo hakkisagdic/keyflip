@@ -56,6 +56,13 @@ SCHEMA['autoswitch.soonestMarginHours'] = {
   max: 168,
   help: 'Preemptively switch to an available account whose weekly window resets within this many hours (0 = off).',
 };
+SCHEMA['autoswitch.warnPoints'] = {
+  type: 'int',
+  default: 2,
+  min: 0,
+  max: 20,
+  help: 'Notify once when the active account comes within this many points of autoswitch.threshold, naming the account the switch would move to (0 = off).',
+};
 SCHEMA['autoswitch.surfaces'] = {
   type: 'string',
   default: 'claude',

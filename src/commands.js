@@ -501,7 +501,7 @@ const CATALOG = [
     group: 'orchestration',
     safe: false,
     usage:
-      'keyflip autoswitch [--threshold 95 --interval 60 --strategy next-available] | install | status | uninstall | --once',
+      'keyflip autoswitch [--threshold 95 --interval 60 --strategy next-available] | install | status | uninstall | --once | plan [--assume name=pct]',
     desc: 'Watch usage and auto-swap the CLI account at a threshold.',
   },
   {

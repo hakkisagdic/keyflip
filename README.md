@@ -1490,6 +1490,18 @@ journaled Desktop switch flow and shadow decision replay.
 MCP: `keyflip_autoswitch_service` (`action=status|install|remove`), plus read-only
 `keyflip_quota` and `keyflip_exceptions` (`open=true`).
 
+**One policy, read on every check.** `install` writes into the job only the flags you give it;
+everything else comes from `keyflip config` at each tick, so `keyflip config set autoswitch.threshold 98`
+changes the running service. A fully unattended setup: `autoswitch.strategy soonest-reset` (spend the
+account whose weekly window resets first), `autoswitch.threshold 99`, `autoswitch.soonestMarginHours 6`,
+`autoswitch.warnPoints 2` (one "switch coming" notification at 97 %, naming the target) and
+`failover.enabled false`. A threshold move comes back to the account it left once that one has real room
+again (the switch-back floor), except under soonest-reset when its window now resets later; an early move
+never takes an account that has less than that floor; a dead saved login (expired, refresh refused) is
+never a target. `keyflip autoswitch plan [--assume name=pct[@ISO]] [--json]` (MCP
+`keyflip_autoswitch_plan`) shows, read-only, what the service would decide now and which account the
+threshold move would take.
+
 **Local limit signal & API failover (`keyflip failover`).** Even when the OAuth usage
 endpoint is throttled (`429`), autoswitch scans recent Claude Code transcripts
 (`failover.limitSignalMinutes`, default 15 min, ignoring hits before the last switch/release
