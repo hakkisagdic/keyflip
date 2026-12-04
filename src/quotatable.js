@@ -19,10 +19,22 @@ import * as _kiro from './kiro.js';
 import * as _limitsignal from './limitsignal.js';
 import * as _identity from './identity.js';
 import * as _claudesources from './claudesources.js';
+import * as _toolusage from './toolusage.js';
 
 const RECORDS_FILE = 'quota-records.json';
 const KNOWN_TOOLS = ['claude', 'antigravity', 'api', 'codex', 'gemini', 'opencode', 'openrouter', 'cursor', 'copilot'];
-const VALID_SOURCES = ['live', 'last-known', 'estimated', 'web', 'headers', 'limit-message', 'ui', 'manual', 'seed'];
+const VALID_SOURCES = [
+  'live',
+  'last-known',
+  'estimated',
+  'web',
+  'headers',
+  'app-oauth',
+  'limit-message',
+  'ui',
+  'manual',
+  'seed',
+];
 const RECORD_SOURCES = ['ui', 'manual'];
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -652,7 +664,10 @@ async function buildRows(ctx, deps) {
         : null;
       // a reading the saved browser session or the rate-limit headers gave (claudesources.js) keeps its
       // own source, and is fresh for as long as that source is not asked again
-      const viaSrc = hasLiveUsage && (entry.source === 'web' || entry.source === 'headers') ? entry.source : null;
+      const viaSrc =
+        hasLiveUsage && (entry.source === 'web' || entry.source === 'headers' || entry.source === 'app-oauth')
+          ? entry.source
+          : null;
       const isFresh = !!(
         hasLiveUsage &&
         atMs !== null &&
@@ -1152,6 +1167,51 @@ async function buildRows(ctx, deps) {
     }
   }
 
+  // ---- 4b2. Kiro, Codex, Copilot: the tools' own usage sources (toolusage.js, cached by `quota sources`) ----
+  {
+    let tu = {};
+    try {
+      tu = deps.toolUsage !== undefined ? deps.toolUsage || {} : ctx && ctx.configDir ? _toolusage.readCache(ctx) : {};
+    } catch {
+      tu = {};
+    }
+    const put = function (tool, account, pool, e) {
+      if (!e || typeof e.used !== 'number') return;
+      const age = ageSecondsOf(e.readAt, nowMs);
+      // a reading of this tool older than the cached one (or no reading at all) gives way to it
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const r = rows[i];
+        if (
+          r.tool === tool &&
+          (r.used === null || r.account === account || tool === 'kiro') &&
+          (r.used === null || r.ageSeconds === null || r.ageSeconds >= (age === null ? 0 : age))
+        )
+          rows.splice(i, 1);
+      }
+      if (rows.some((r) => r.tool === tool && r.account === account && typeof r.used === 'number')) return;
+      const reset = e.resetsAt && Date.parse(e.resetsAt) <= nowMs;
+      rows.push(
+        makeRow({
+          tool: tool,
+          account: account,
+          pool: pool,
+          used: reset ? null : e.used,
+          left: reset ? null : e.left,
+          unit: 'pct',
+          resetsAt: reset ? null : e.resetsAt,
+          source: age !== null && age * 1000 <= 15 * 60 * 1000 ? 'live' : 'last-known',
+          ageSeconds: age,
+          reason: reset ? 'the window reset after this reading' : undefined,
+        }),
+      );
+    };
+    put('kiro', 'default', 'monthly', tu.kiro);
+    Object.keys(tu.codex || {}).forEach((slug) =>
+      put('codex', sanitizeAccount(slug, ctx), (tu.codex[slug] && tu.codex[slug].pool) || 'weekly', tu.codex[slug]),
+    );
+    put('copilot', 'default', 'premium', tu.copilot);
+  }
+
   // ---- 4c. Kiro: the usage the Kiro IDE logged last (the same account limit the CLI spends) ----
   if (deps.coverage !== false && !rows.some((r) => r.tool === 'kiro')) {
     let k = null;
@@ -1345,6 +1405,11 @@ async function readClaudeSources(ctx, opts) {
         cacheTtlMs: opts.force ? 0 : undefined,
       })
     : {};
+  try {
+    await _toolusage.refreshAll(ctx, {});
+  } catch {
+    /* the next pass tries again */
+  }
   let steps = [];
   try {
     steps = await _claudesources.ownerSteps(ctx, {});

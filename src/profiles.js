@@ -76,6 +76,8 @@ const RESERVED_FILES = [
   'usage-sources',
   // the Kiro / Codex exhaustion rotator's state (toolswitch.js)
   'toolswitch-state',
+  // the Kiro / Codex / Copilot usage readings (toolusage.js)
+  'tool-usage',
 ];
 
 const TOMBSTONES_FILE = '.tombstones.json';

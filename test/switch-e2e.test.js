@@ -255,7 +255,11 @@ test('Kiro and Codex: a fresh spent reading moves each to the next saved account
   const ctx = makeCtx();
   const kiro = fakeTool('k1', ['k1', 'k2']);
   const codex = fakeTool('c2', ['c1', 'c2']);
-  const out = await toolswitch.tick(ctx, { rows: [row('kiro', 100), row('codex', 100)], adapters: { kiro, codex } });
+  const out = await toolswitch.tick(ctx, {
+    tools: ['kiro', 'codex'],
+    rows: [row('kiro', 100), row('codex', 100)],
+    adapters: { kiro, codex },
+  });
   assert.deepStrictEqual(
     out.map((o) => [o.tool, o.state, o.to]),
     [

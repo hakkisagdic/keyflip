@@ -26,7 +26,7 @@ const LOCK_TIMEOUT_MS = 8000;
 const UNSUPPORTED_TTL_MS = 6 * 3600 * 1000;
 // A reading taken from the saved claude.ai session or the rate-limit headers (claudesources.js) is not
 // asked for again before this: it costs a web request or a tiny call, not a free poll.
-const SOURCE_TTL_MS = { web: 10 * 60 * 1000, headers: 5 * 60 * 1000 };
+const SOURCE_TTL_MS = { 'app-oauth': 5 * 60 * 1000, web: 10 * 60 * 1000, headers: 5 * 60 * 1000 };
 
 let VERSION = '0.0.0';
 try {
@@ -678,16 +678,40 @@ async function usageForProfiles(ctx, names, opts) {
             }
           }
           let fb = null;
+          const savedExpired = (function () {
+            try {
+              const e = JSON.parse(blob).claudeAiOauth.expiresAt;
+              return typeof e === 'number' && e <= nowMs;
+            } catch {
+              return false;
+            }
+          })();
           if (
             !r.usage &&
-            r.httpStatus !== 'quiet' &&
-            (isUnsupportedSignIn(r.httpStatus, r.reason, signInKind(blob)) ||
-              r.httpStatus === 401 ||
-              r.httpStatus === 403)
+            (r.httpStatus === 'quiet'
+              ? savedExpired // a dead login sits in a 429 quiet window: other credentials may still read it
+              : isUnsupportedSignIn(r.httpStatus, r.reason, signInKind(blob)) ||
+                r.httpStatus === 401 ||
+                r.httpStatus === 403)
           )
             fb = await fallbackReading(ctx, name, blob, opts, nowMs);
           fbTried = !!(fb && fb.tried);
-          if (r.httpStatus === 'quiet') {
+          if (fb && fb.usage) {
+            // The endpoint refuses this sign-in, but another source read it (saved claude.ai session, or the
+            // rate-limit headers of one tiny call): the same reading shape, with its source and age.
+            out[name] = {
+              status: 'ok',
+              usage: fb.usage,
+              headroom: fb.usage.headroomPct,
+              lastGood: fb.usage,
+              lastGoodAt: fb.readAt,
+              limitedScopes: limitedScopes(fb.usage),
+              readAt: fb.readAt,
+              source: fb.source,
+            };
+            cacheSource = fb.source;
+            cacheReadAt = fb.readAt;
+          } else if (r.httpStatus === 'quiet') {
             const tw = tthrottle[tfp];
             throttle = { until: tUntil, strikes: tw.strikes || 1, retryAfterMs: tw.retryAfterMs || null, fp: tfp };
             out[name] = {
@@ -713,21 +737,6 @@ async function usageForProfiles(ctx, names, opts) {
               limitedScopes: limitedScopes(r.usage),
               readAt: nowMs,
             };
-          } else if (fb && fb.usage) {
-            // The endpoint refuses this sign-in, but another source read it (saved claude.ai session, or the
-            // rate-limit headers of one tiny call): the same reading shape, with its source and age.
-            out[name] = {
-              status: 'ok',
-              usage: fb.usage,
-              headroom: fb.usage.headroomPct,
-              lastGood: fb.usage,
-              lastGoodAt: fb.readAt,
-              limitedScopes: limitedScopes(fb.usage),
-              readAt: fb.readAt,
-              source: fb.source,
-            };
-            cacheSource = fb.source;
-            cacheReadAt = fb.readAt;
           } else if (isUnsupportedSignIn(r.httpStatus, r.reason, signInKind(blob))) {
             // The endpoint refuses this KIND of sign-in (no profile scope): not a rate limit, not an
             // expired token. Say so, and do not ask again until the credential changes.

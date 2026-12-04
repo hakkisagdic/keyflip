@@ -367,7 +367,7 @@ SCHEMA['daemon.claudeUsageMinutes'] = {
 };
 SCHEMA['agent.switchTools'] = {
   type: 'string',
-  default: 'kiro,codex',
+  default: 'kiro,codex,copilot',
   help: 'Tools the keyflip agent moves to the next saved account when a fresh reading says the active one is spent (toolswitch.js). Empty = none.',
 };
 SCHEMA['usage.sources'] = {

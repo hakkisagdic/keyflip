@@ -117,6 +117,8 @@ test('a top-level state file is never listed as an account', function () {
       'usage-panel.json',
       'limit-watch.json',
       'usage-sources.json',
+      'toolswitch-state.json',
+      'tool-usage.json',
     ]);
   stateFiles.forEach(function (n) {
     fs.writeFileSync(path.join(dir, n), JSON.stringify({ installedAt: 'now', job: 'nightly' }), { mode: 0o600 });

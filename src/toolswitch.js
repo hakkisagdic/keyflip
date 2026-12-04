@@ -17,7 +17,7 @@ import * as _config from './config.js';
 
 const STATE_FILE = 'toolswitch-state.json';
 const MAX_READING_AGE_S = 30 * 60;
-const DEFAULT_TOOLS = ['kiro', 'codex'];
+const DEFAULT_TOOLS = ['kiro', 'codex', 'copilot'];
 
 function statePath(ctx) {
   return path.join(ctx.configDir, STATE_FILE);
@@ -105,7 +105,7 @@ function spentRow(rows, tool, nowMs) {
 /**
  * One pass. opts: { nowMs, rows (quota rows; default quotatable.buildRows), tools, adapters: { kiro, codex },
  * dryRun }. -> [{ tool, state, from, to, reason }] with state in
- * 'ok' (not spent) | 'no-reading' | 'switched' | 'deferred' | 'no-target' | 'planned' | 'error'.
+ * 'ok' (not spent) | 'no-reading' | 'route-around' (Copilot) | 'switched' | 'deferred' | 'no-target' | 'planned' | 'error'.
  */
 async function tick(ctx, opts) {
   opts = opts || {};
@@ -128,6 +128,34 @@ async function tick(ctx, opts) {
     const res = { tool: tool, state: 'ok', from: null, to: null, reason: '' };
     out.push(res);
     try {
+      if (tool === 'copilot') {
+        // GitHub Copilot has no account switch on this machine (one GitHub login, kept by the editor and by
+        // keysmith's `copilot` adapter). The agent reads its premium quota and, when it is spent, ROUTES AROUND
+        // it: keysmith's circuit breaker already passes a refusing leg by; the exact step that takes the leg out
+        // of every route at once (`keysmith disable copilot`, then a gateway restart that would cut every
+        // in-flight request) is recorded for the owner, never run unasked.
+        const spentC = spentRow(rows, 'copilot', nowMs);
+        if (!spentC) {
+          const any = (rows || []).some((r) => r && r.tool === 'copilot' && typeof r.used === 'number');
+          res.state = any ? 'ok' : 'no-reading';
+          res.reason = any ? 'premium quota not spent' : 'no reading';
+          continue;
+        }
+        res.state = 'route-around';
+        res.reason =
+          'Copilot premium quota is spent (' +
+          spentC.used +
+          '% used): keysmith routes pass its leg by; to take it out of every route: keysmith disable copilot (then restart the gateway)';
+        if (!opts.dryRun && !(st.copilotRoute && st.copilotRoute.until > nowMs)) {
+          ledger.append(
+            ctx,
+            { kind: 'switch', tool: 'copilot', surface: 'agent', result: 'route-around', reason: res.reason },
+            { nowMs },
+          );
+          st.copilotRoute = { until: spentC.resetsAt ? Date.parse(spentC.resetsAt) : nowMs + 6 * 3600 * 1000 };
+        }
+        continue;
+      }
       const ad = (opts.adapters && opts.adapters[tool]) || (await realAdapter(ctx, tool));
       if (!ad) {
         res.state = 'error';

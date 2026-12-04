@@ -26,15 +26,18 @@ import * as _needshuman from './needshuman.js';
 import * as _profiles from './profiles.js';
 import * as _config from './config.js';
 import * as _identity from './identity.js';
+import * as _appauth from './appauth.js';
+import { spawnSync } from 'child_process';
 
 const FILE = 'usage-sources.json';
 const MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
 const PROBE_MODEL = 'claude-haiku-4-5';
 const MIN = 60 * 1000;
-const INTERVAL_MS = { web: 10 * MIN, headers: 5 * MIN };
-const BACKOFF_BASE_MS = { web: 10 * MIN, headers: 5 * MIN };
-const BACKOFF_MAX_MS = { web: 6 * 60 * MIN, headers: 2 * 60 * MIN };
-const SOURCES = ['web', 'headers'];
+const INTERVAL_MS = { 'app-oauth': 5 * MIN, web: 10 * MIN, headers: 5 * MIN };
+const BACKOFF_BASE_MS = { 'app-oauth': 5 * MIN, web: 10 * MIN, headers: 5 * MIN };
+const BACKOFF_MAX_MS = { 'app-oauth': 2 * 60 * MIN, web: 6 * 60 * MIN, headers: 2 * 60 * MIN };
+const SOURCES = ['app-oauth', 'web', 'headers'];
+const DESKTOP_KEY_RETRY_MS = 6 * 60 * MIN;
 
 function fp(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16);
@@ -173,6 +176,126 @@ function parseRetryAfterMs(v, nowMs) {
   return isFinite(d) ? Math.min(Math.max(0, d - (nowMs !== undefined ? nowMs : Date.now())), 6 * 3600 * 1000) : null;
 }
 
+// ---- the desktop app's own token store ---------------------------------------------------------------
+// Claude Code's /usage reads GET /api/oauth/usage with a token that has the `user:profile` scope (the
+// installed binary: that path, the scope name and the unified rate-limit headers are all in it), kept in the
+// CLI credential store. The desktop app keeps the same kind of token for its own login, encrypted with its
+// Safe Storage key, in config.json "oauth:tokenCacheV2" (keyflip saves it per account under app/<name>.json).
+// A capture can hold the login of ANOTHER account (a mis-capture), so an entry counts only when its key
+// carries this account's own uuid.
+function accountUuidOf(ctx, name) {
+  try {
+    const m = _profiles.read(ctx.configDir, name);
+    return (m && m.oauthAccount && m.oauthAccount.accountUuid) || null;
+  } catch {
+    return null;
+  }
+}
+// -> [{ token, scopes: 'profile'|'inference', expiresAt }] of the account's own desktop-app logins
+function desktopTokens(ctx, name, opts) {
+  opts = opts || {};
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const uuid = accountUuidOf(ctx, name);
+  if (!uuid) return { tokens: [], note: 'no account id saved for it' };
+  let capture = null;
+  try {
+    capture = JSON.parse(fs.readFileSync(_appauth.profilePath(ctx, name), 'utf8'));
+  } catch {
+    return { tokens: [], note: 'no desktop capture' };
+  }
+  const blob = capture && capture['oauth:tokenCacheV2'];
+  if (!blob) return { tokens: [], note: 'the capture holds no token cache' };
+  let pw = opts.safeStoragePassword;
+  if (pw === undefined) {
+    const st = readState(ctx);
+    const last = st._desktopKey && st._desktopKey.deniedAt;
+    if (typeof last === 'number' && nowMs - last < DESKTOP_KEY_RETRY_MS)
+      return { tokens: [], note: 'the desktop Safe Storage key was unavailable (asked again later)' };
+    const r = spawnSync(
+      '/usr/bin/security',
+      ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'],
+      {
+        encoding: 'utf8',
+        timeout: 5000,
+      },
+    );
+    if (r.status !== 0) {
+      st._desktopKey = { deniedAt: nowMs };
+      writeState(ctx, st);
+      return { tokens: [], note: 'the desktop Safe Storage key was unavailable' };
+    }
+    pw = r.stdout.replace(/\r?\n$/, '');
+  }
+  let cache = null;
+  try {
+    cache = JSON.parse(_appauth.decryptBlob(blob, pw));
+  } catch {
+    cache = null;
+  }
+  if (!cache) return { tokens: [], note: 'the capture could not be decrypted' };
+  const out = [];
+  Object.keys(cache).forEach(function (k) {
+    if (k.indexOf(uuid) === -1) return;
+    const v = cache[k];
+    if (!v || !v.token) return;
+    out.push({
+      token: v.token,
+      scopes: /:user:profile$/.test(k) ? 'profile' : 'inference',
+      expiresAt: typeof v.expiresAt === 'number' ? v.expiresAt : null,
+    });
+  });
+  return out.length
+    ? { tokens: out }
+    : { tokens: [], note: "the capture holds another account's login, not this one's" };
+}
+
+// The usage endpoint with a desktop-app token that has the profile scope (the way /usage reads).
+async function readViaDesktop(ctx, name, opts, nowMs) {
+  const d = desktopTokens(ctx, name, { nowMs: nowMs, safeStoragePassword: opts.safeStoragePassword });
+  const profile = d.tokens.filter((t) => t.scopes === 'profile' && (t.expiresAt === null || t.expiresAt > nowMs))[0];
+  if (!profile) return { usage: null, reason: d.note || 'no live profile-scoped desktop token' };
+  const r = await _usage.fetchUsageDetailed(profile.token, { fetch: opts.desktopFetch, nowMs: nowMs });
+  if (r.usage) return { usage: r.usage };
+  return {
+    usage: null,
+    reason: 'the desktop token was refused by the usage endpoint (HTTP ' + (r.httpStatus || '?') + ')',
+  };
+}
+
+// Every credential this machine holds for the account, and what each one gave (no secret in it): the proof
+// that a login is dead, or the way back to a reading. -> [{ source, state }]
+function credentialProof(ctx, name, blob, opts) {
+  opts = opts || {};
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const rows = [];
+  let o = null;
+  try {
+    o = JSON.parse(blob).claudeAiOauth;
+  } catch {
+    o = null;
+  }
+  const exp = o && typeof o.expiresAt === 'number' ? o.expiresAt : null;
+  rows.push({
+    source: 'saved CLI login (keyflip store, account directory copy)',
+    state: !o
+      ? 'none'
+      : exp && exp <= nowMs
+        ? 'expired ' + new Date(exp).toISOString() + (o.refreshToken ? ', refresh token held' : ', no refresh token')
+        : 'unexpired',
+  });
+  const d = desktopTokens(ctx, name, { nowMs: nowMs, safeStoragePassword: opts.safeStoragePassword });
+  rows.push({
+    source: 'desktop app capture',
+    state: d.tokens.length
+      ? d.tokens.length +
+        ' own token(s), ' +
+        d.tokens.filter((t) => t.expiresAt === null || t.expiresAt > nowMs).length +
+        ' unexpired'
+      : d.note || 'none',
+  });
+  return rows;
+}
+
 // ---- shared tokens -----------------------------------------------------------------------------------
 
 // Which saved accounts hold the SAME access token as `name`? -> { names: [...], owner } where owner is the
@@ -206,8 +329,10 @@ function sharedToken(ctx, name, token, opts) {
   }
   // an account the saved browser session already reads for itself does not need the shared token's headers
   const state = readState(ctx);
+  const learned = state._shared && state._shared[mine] && state._shared[mine].owner;
+  if (learned && names.indexOf(learned) !== -1) return { names: names, owner: learned };
   const own = function (n) {
-    return !(state[n] && state[n].source === 'web' && state[n].usage);
+    return !(state[n] && (state[n].source === 'web' || state[n].source === 'app-oauth') && state[n].usage);
   };
   const cands = names.filter(own);
   const pool = cands.length ? cands : names;
@@ -221,6 +346,38 @@ function activeCliName(ctx) {
   } catch {
     return null;
   }
+}
+
+// Which of the accounts that share one saved token does the token really belong to? The one whose OWN reading
+// (desktop token or saved web session) shows the same weekly reset as the headers the token gives. Learned
+// once per half hour, kept in the state file. -> the account name, or null when nothing decides it.
+async function learnSharedOwner(ctx, group, token, opts) {
+  opts = opts || {};
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const st = readState(ctx);
+  st._shared = st._shared && typeof st._shared === 'object' ? st._shared : {};
+  const key = fp(token);
+  const prev = st._shared[key];
+  if (prev && nowMs - prev.at < 30 * MIN && (prev.owner === null || group.indexOf(prev.owner) !== -1))
+    return prev.owner;
+  const weeklyMs = function (usage) {
+    const w = usage ? _usage.windowsOf(usage).filter((x) => x.name === 'weekly')[0] : null;
+    const t = w && w.resetsAt ? Date.parse(w.resetsAt) : NaN;
+    return isFinite(t) ? t : null;
+  };
+  const r = await probeHeaders(token, Object.assign({}, opts, { nowMs: nowMs }));
+  const want = weeklyMs(r.usage);
+  let owner = null;
+  if (want !== null)
+    group.forEach(function (n) {
+      const e = st[n];
+      if (!e || !e.usage || (e.source !== 'app-oauth' && e.source !== 'web')) return;
+      const t = weeklyMs(e.usage);
+      if (t !== null && Math.abs(t - want) < 10 * MIN) owner = owner === null ? n : owner;
+    });
+  st._shared[key] = { at: nowMs, owner: owner };
+  writeState(ctx, st);
+  return owner;
 }
 
 // ---- the ladder --------------------------------------------------------------------------------------
@@ -260,6 +417,30 @@ async function readFallback(ctx, name, blob, opts) {
 
   if (entry.usage && !opts.force && entry.source && nowMs >= entry.at && nowMs - entry.at < INTERVAL_MS[entry.source]) {
     return { usage: entry.usage, source: entry.source, readAt: entry.at, cached: true };
+  }
+
+  // 0. the desktop app's own profile-scoped login: the same call /usage makes
+  if (opts.desktop !== false) {
+    const t = entry.tries['app-oauth'];
+    if (t && t.until > nowMs && !opts.force)
+      reasons.push('desktop token: retried after ' + new Date(t.until).toISOString());
+    else {
+      let r;
+      try {
+        r = await readViaDesktop(ctx, name, opts, nowMs);
+      } catch (e) {
+        r = { usage: null, reason: (e && e.message) || 'failed' };
+      }
+      if (r.usage) {
+        entry.usage = r.usage;
+        entry.source = 'app-oauth';
+        entry.at = nowMs;
+        delete entry.tries['app-oauth'];
+        return keep({ usage: r.usage, source: 'app-oauth', readAt: nowMs, cached: false });
+      }
+      entry.tries['app-oauth'] = backoffUntil(entry, 'app-oauth', nowMs, null);
+      reasons.push('desktop token: ' + r.reason);
+    }
   }
 
   // 1. the saved browser session
@@ -325,6 +506,11 @@ async function readFallback(ctx, name, blob, opts) {
   }
   const out = { usage: null, reason: reasons.join('; ') || 'no fallback source available' };
   entry.lastReason = out.reason;
+  try {
+    entry.proof = { at: nowMs, credentials: credentialProof(ctx, name, blob, opts) };
+  } catch {
+    /* best effort */
+  }
   if (entry.dead) out.dead = true;
   if (entry.duplicateOf) out.duplicateOf = entry.duplicateOf;
   // an older reading of the same login is still better than none, marked with its age
@@ -372,14 +558,29 @@ async function ownerSteps(ctx, opts) {
     if (!seen.has(f)) seen.set(f, []);
     seen.get(f).push(n);
     const dead = accountdir && typeof accountdir.deadLogin === 'function' ? accountdir.deadLogin(ctx, n, opts) : null;
-    if (dead)
+    if (dead) {
+      // the proof that every credential the machine holds for it was tried (readFallback keeps it)
+      const e = readState(ctx)[n];
+      const proof =
+        e && e.proof && Array.isArray(e.proof.credentials)
+          ? '; tried: ' + e.proof.credentials.map((c) => c.source + ' = ' + c.state).join(' | ')
+          : '';
       steps.push({
         name: n,
         kind: 'login-dead',
         fix: 'keyflip login ' + n,
-        text: dead,
+        text: dead + proof + '; one sign-in fixes it (the same as `claude /login`, then captured)',
       });
+    }
   });
+  for (const group of Array.from(seen.values())) {
+    if (group.length < 2) continue;
+    try {
+      await learnSharedOwner(ctx, group, tokenOfBlob(ctx.store.getProfile(group[0])), opts);
+    } catch {
+      /* the previous rule stays */
+    }
+  }
   seen.forEach(function (group) {
     if (group.length < 2) return;
     const owner = sharedToken(ctx, group[0], tokenOfBlob(ctx.store.getProfile(group[0])), opts).owner;
@@ -433,6 +634,8 @@ export {
   SOURCES,
   PROBE_MODEL,
   readFallback,
+  desktopTokens,
+  credentialProof,
   probeHeaders,
   usageFromHeaders,
   sharedToken,
