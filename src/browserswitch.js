@@ -64,14 +64,17 @@ function orgOwner(configDir, org) {
   return found;
 }
 
-// What to do with ONE browser. s = { onTarget, hasSnapshot, running, restoresTabs, explicit }.
+// What to do with ONE browser. s = { onTarget, hasSnapshot, running, restoresTabs, explicit, instance }.
 //   already — it is signed in as the target right now (nothing to write; its snapshot gets refreshed)
-//   skip    — with a reason the caller prints verbatim-ish: no-snapshot | would-lose-tabs
+//   skip    — with a reason the caller prints verbatim-ish: no-snapshot | would-lose-tabs | instance-running
 //   sync    — restore the target's snapshot; quit:true when it has to be closed first
+// `instance` marks an extra user-data-dir (browser.dirEntry): keyflip never quits it, so while it runs
+// it is skipped whatever the user asked; its owner stops it, and the next switch writes it.
 function decide(s) {
   s = s || {};
   if (s.onTarget) return { action: 'already' };
   if (!s.hasSnapshot) return { action: 'skip', reason: 'no-snapshot' };
+  if (s.instance && s.running) return { action: 'skip', reason: 'instance-running' };
   if (s.running && !s.restoresTabs && !s.explicit) return { action: 'skip', reason: 'would-lose-tabs' };
   return { action: 'sync', quit: !!s.running };
 }
@@ -92,6 +95,7 @@ function inspect(ctx, name, b, wantOrg, br, opts) {
     running: running,
     restoresTabs: opts.restoresTabs ? opts.restoresTabs(b) : restoresTabs(b),
     explicit: !!opts.explicit,
+    instance: !!b.userDataDir,
   });
   return { ck: ck, sql: sql, running: running, d: d };
 }
@@ -149,11 +153,14 @@ async function align(ctx, name, opts) {
     const sql = s.sql;
     const d = s.d;
     if (d.action === 'already') {
-      // It IS this account and signed in: keep its saved snapshot as fresh as the live one.
-      try {
-        br.saveSession(ctx.configDir, name, b, { run: run });
-      } catch (e) {
-        /* best-effort */
+      // It IS this account and signed in: keep its saved snapshot as fresh as the live one — unless it
+      // is an extra instance, whose jar never replaces the main browser's saved session.
+      if (!b.userDataDir) {
+        try {
+          br.saveSession(ctx.configDir, name, b, { run: run });
+        } catch {
+          /* best-effort */
+        }
       }
       out.already.push(b.name);
       continue;
@@ -177,7 +184,7 @@ async function align(ctx, name, opts) {
       }
     }
     // Re-snapshot the account this browser is LEAVING (after the quit, so the jar is flushed).
-    const outgoing = ck && signedIn(ck) ? orgOwner(ctx.configDir, ck.org) : '';
+    const outgoing = !b.userDataDir && ck && signedIn(ck) ? orgOwner(ctx.configDir, ck.org) : '';
     if (outgoing && outgoing !== name) {
       try {
         if (br.saveSession(ctx.configDir, outgoing, b, { run: run }))

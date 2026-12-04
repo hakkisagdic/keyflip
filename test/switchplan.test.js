@@ -310,3 +310,12 @@ test('build() is pure: the same facts render the same plan, twice', function () 
   assert.deepStrictEqual(a, b);
   assert.notStrictEqual(a.writes, b.writes, 'a fresh object every call — no shared state to leak');
 });
+
+test('a running extra browser instance (--browser-dir) is a skip that says to stop it first', function () {
+  const p = plan.build(
+    facts({ browsers: [{ browser: 'Chrome (/x)', action: 'skip', reason: 'instance-running' }] }),
+    {},
+  );
+  assert.match(p.skips.join(' | '), /Chrome \(\/x\) is running — stop that instance first/);
+  assert.doesNotMatch(p.writes.join(' | '), /Chrome/);
+});

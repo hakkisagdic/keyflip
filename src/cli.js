@@ -285,6 +285,8 @@ function usage() {
   print('                                 Claude; --restart = no prompt, --force = swap without closing,');
   print('                                 --only cli|app|browser = just those surfaces; a browser that');
   print('                                 would lose its tabs is skipped unless --only browser/--browser,');
+  print('                                 --browser-dir <dir> = move only that extra Chrome instance');
+  print('                                 (--user-data-dir), never the main browser; stop it first,');
   print('                                 --instance tool/slug = restore the app login into an isolated');
   print('                                 clone instead of the base app, --dry-run = show the plan and');
   print('                                 touch NOTHING; the switch then reads itself back (--no-verify');
@@ -830,7 +832,7 @@ async function cmdSwitch(ctx, rest) {
   const arg = rest[0];
   if (!arg)
     return fail(
-      'usage: keyflip <name|number> [--restart|--force] [--only cli|app|browser] [--browser] [--instance tool/slug] [--dry-run] [--no-verify] [--rollback-on-fail]',
+      'usage: keyflip <name|number> [--restart|--force] [--only cli|app|browser] [--browser] [--browser-dir <chrome-user-data-dir>] [--instance tool/slug] [--dry-run] [--no-verify] [--rollback-on-fail]',
     );
   const autoYes = rest.indexOf('--restart') !== -1 || rest.indexOf('-y') !== -1 || rest.indexOf('--yes') !== -1;
   const force = rest.indexOf('--force') !== -1;
@@ -841,6 +843,19 @@ async function cmdSwitch(ctx, rest) {
   if (surfaces.error) return fail("--only takes cli, app or browser (comma-separated), not '" + surfaces.error + "'");
   const explicitBrowser = rest.indexOf('--browser') !== -1 || (surfaces.only && surfaces.browser);
   const syncBrowser = surfaces.browser;
+  // --browser-dir <dir>: the browser leg targets ONLY that extra Chrome user-data-dir (a second
+  // instance started with --user-data-dir), never the main browsers — see browser.dirEntry.
+  const browserDir = parseBrowserDir(rest);
+  let browserInstalled = null;
+  if (browserDir !== null) {
+    try {
+      browserInstalled = [_browser.dirEntry(ctx.home, browserDir, { platform: ctx.platform })];
+    } catch (e) {
+      return fail(String((e && e.message) || e));
+    }
+    if (!fs.existsSync(browserInstalled[0].cookies))
+      return fail('--browser-dir: no Cookies DB at ' + browserInstalled[0].cookies);
+  }
   // #38: --dry-run plans without touching anything; --no-verify skips the read-back that every switch
   // does by default; --rollback-on-fail opts into putting the previous account back when that
   // read-back says the switch did not produce a usable machine. (NOT --force, which already means
@@ -904,6 +919,7 @@ async function cmdSwitch(ctx, rest) {
       force: force,
       browser: syncBrowser,
       explicitBrowser: explicitBrowser,
+      browserInstalled: browserInstalled,
       surfaces: surfaces,
     });
 
@@ -911,7 +927,10 @@ async function cmdSwitch(ctx, rest) {
   async function browserLeg() {
     if (!_browser.supported(ctx.platform)) return null;
     try {
-      const res = await _browserswitch.align(ctx, name, { explicit: explicitBrowser });
+      const res = await _browserswitch.align(ctx, name, {
+        explicit: explicitBrowser,
+        installed: browserInstalled || undefined,
+      });
       if (!JSON_MODE) printBrowserLeg(name, em, res);
       return res;
     } catch (e) {
@@ -15409,6 +15428,8 @@ function printBrowserLeg(name, em, res) {
         ', then `keyflip browser capture ' +
         name +
         '`';
+    else if (s.reason === 'instance-running')
+      why = 'that instance is running — stop it first (keyflip never quits an extra browser instance)';
     else if (s.reason === 'would-lose-tabs')
       why =
         'it is open and does not reopen its tabs after a quit, so it was left alone — `keyflip ' +
@@ -15419,6 +15440,15 @@ function printBrowserLeg(name, em, res) {
     else why = 'its claude.ai session could not be written (' + s.reason + ')';
     print('  ' + style.warn('⏭') + ' browser ' + s.browser + ' NOT switched: ' + why + '.');
   });
+}
+
+// `--browser-dir <dir>` / `--browser-dir=<dir>` → the extra Chrome user-data-dir to target, or null.
+function parseBrowserDir(rest) {
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '--browser-dir') return rest[i + 1] || '';
+    if (String(rest[i]).indexOf('--browser-dir=') === 0) return String(rest[i]).slice(14);
+  }
+  return null;
 }
 
 // `--only cli|app|browser[,…]` → which surfaces a switch moves. Default: all of them.

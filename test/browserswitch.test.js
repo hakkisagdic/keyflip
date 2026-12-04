@@ -320,3 +320,62 @@ test('status() shows Chrome account and "not rotated" (never on the gateway)', f
   assert.strictEqual(stOut.chrome.signedIn, false);
   assert.strictEqual(stOut.summary, 'Chrome: not signed in (not rotated)');
 });
+
+// ---- extra Chrome user-data-dir (--browser-dir) ----
+test('decide(): an extra instance is never quit — skipped while it runs, written when stopped', function () {
+  assert.deepStrictEqual(bs.decide({ hasSnapshot: true, running: true, explicit: true, instance: true }), {
+    action: 'skip',
+    reason: 'instance-running',
+  });
+  assert.deepStrictEqual(bs.decide({ hasSnapshot: true, running: false, instance: true }), {
+    action: 'sync',
+    quit: false,
+  });
+});
+
+test('align(): a stopped extra instance is restored without quitting, reopening or re-snapshotting', async function () {
+  const dir = configDir();
+  const f = fakeBrowser({ running: false, jar: signedInAs('gmail'), snapshots: { yahoo: 'SQL-YAHOO' } });
+  const inst = {
+    id: 'chrome',
+    name: 'Chrome (/agent/chrome-admin)',
+    proc: 'Google Chrome',
+    cookies: '/agent/chrome-admin/Default/Cookies',
+    userDataDir: '/agent/chrome-admin',
+  };
+  const res = await bs.align({ platform: 'darwin', configDir: dir, home: dir }, 'yahoo', {
+    browser: f.br,
+    run: f.run,
+    sleep: noSleep,
+    explicit: true,
+    installed: [inst],
+  });
+  assert.deepStrictEqual(res.synced, ['Chrome (/agent/chrome-admin)']);
+  assert.deepStrictEqual(f.calls.restored, ['SQL-YAHOO']);
+  assert.deepStrictEqual(f.calls.saved, [], "the instance's jar never overwrites a saved snapshot");
+  assert.deepStrictEqual(res.preserved, []);
+  assert.strictEqual(f.calls.quit, 0);
+  assert.strictEqual(f.calls.opened, 0);
+});
+
+test('align(): a running extra instance is skipped even with --only browser', async function () {
+  const dir = configDir();
+  const f = fakeBrowser({ running: true, jar: signedInAs('gmail'), snapshots: { yahoo: 'SQL-YAHOO' } });
+  const inst = {
+    id: 'chrome',
+    name: 'Chrome (x)',
+    proc: 'Google Chrome',
+    cookies: '/x/Default/Cookies',
+    userDataDir: '/x',
+  };
+  const res = await bs.align({ platform: 'darwin', configDir: dir, home: dir }, 'yahoo', {
+    browser: f.br,
+    run: f.run,
+    sleep: noSleep,
+    explicit: true,
+    installed: [inst],
+  });
+  assert.deepStrictEqual(res.skipped, [{ browser: 'Chrome (x)', reason: 'instance-running' }]);
+  assert.strictEqual(f.calls.quit, 0);
+  assert.deepStrictEqual(f.calls.restored, []);
+});

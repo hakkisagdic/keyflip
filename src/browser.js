@@ -193,6 +193,53 @@ function installed(home, opts) {
     });
 }
 
+// An EXTRA Chrome user-data-dir: a second Chrome instance started with `--user-data-dir=<dir>`
+// (for example an agent's own Chrome cloned from the user's profile). Targeting it moves that
+// instance's claude.ai session without touching the user's main Chrome. It shares Chrome's Keychain
+// key and snapshot id (`chrome`, so `<account>__chrome.sql` is what gets restored), but it carries
+// `userDataDir`, which makes keyflip treat it as someone else's process: it is never quit or reopened
+// (stop it yourself first), and its jar never overwrites a saved snapshot. macOS only for now.
+// Throws when `dataDir` is a browser's DEFAULT data dir: that is the main browser, whose process
+// carries no --user-data-dir flag, so the running check below would miss it.
+function dirEntry(home, dataDir, opts) {
+  const o = opts || {};
+  const platform = o.platform || 'darwin';
+  const exists = o.exists || fs.existsSync;
+  if (platform !== 'darwin') throw new Error('--browser-dir is supported on macOS only for now');
+  if (!dataDir) throw new Error('--browser-dir needs a Chrome user-data-dir');
+  const dir = path.resolve(String(dataDir));
+  const defaults = catalog(home, { platform: platform, exists: exists });
+  Object.keys(defaults).forEach(function (k) {
+    if (path.resolve(defaults[k].dataDir) === dir)
+      throw new Error(dir + ' is the default ' + defaults[k].name + ' data dir, not an extra instance');
+  });
+  const chrome = defaults.chrome;
+  let profile = o.profile || '';
+  if (!profile) {
+    try {
+      const st = JSON.parse((o.readFile || fs.readFileSync)(path.join(dir, 'Local State'), 'utf8'));
+      profile = (st && st.profile && st.profile.last_used) || 'Default';
+    } catch {
+      profile = 'Default';
+    }
+  }
+  const profileDir = path.join(dir, profile);
+  return {
+    id: chrome.id,
+    name: 'Chrome (' + dir + ')',
+    platform: platform,
+    profile: profile,
+    profileDir: profileDir,
+    dataDir: dir,
+    localState: path.join(dir, 'Local State'),
+    cookies: path.join(profileDir, 'Cookies'),
+    service: chrome.service,
+    account: chrome.account,
+    proc: chrome.proc,
+    userDataDir: dir,
+  };
+}
+
 // The browser's cookie-encryption key:
 //   • macOS: login Keychain string password (`security find-generic-password`)
 //   • Windows: 32-byte AES-256 master key Buffer from `<dataDir>\Local State` via DPAPI
@@ -212,6 +259,21 @@ function safeKey(b, runnerOrOpts) {
 // (Chromium keeps cookies in memory and rewrites on exit), so callers guard on it.
 function isRunning(b, runner) {
   const execRun = runner || run;
+  // An extra instance (dirEntry): only a browser process launched with ITS --user-data-dir counts;
+  // `pgrep -x` would also see the user's main Chrome. Helpers (--type=…) are not the browser.
+  if (b && b.userDataDir) {
+    const r = execRun('/bin/ps', ['-axww', '-o', 'command=']);
+    if (!r || r.code !== 0) return true; // cannot tell → treat as running (the safe answer)
+    const flag = '--user-data-dir=' + b.userDataDir;
+    return String(r.stdout || '')
+      .split('\n')
+      .some(function (line) {
+        const i = line.indexOf(flag);
+        if (i === -1 || line.indexOf('--type=') !== -1) return false;
+        const next = line.charAt(i + flag.length);
+        return next === '' || next === ' ';
+      });
+  }
   if (b && b.platform === 'win32') {
     const r = execRun('tasklist', ['/FI', 'IMAGENAME eq ' + b.proc, '/NH']);
     return !!(
@@ -229,6 +291,8 @@ function isRunning(b, runner) {
 // Gracefully quit the browser so its Cookies DB unlocks and we can clear/restore it.
 function quit(b, runner) {
   const execRun = runner || run;
+  // Never quit an extra instance: by app name, AppleScript would reach the user's main Chrome.
+  if (b && b.userDataDir) return { code: 1, stdout: '', stderr: 'keyflip never quits an extra browser instance' };
   if (b && b.platform === 'win32') {
     // Graceful WM_CLOSE (no `/F`) so Chromium flushes cookies and preserves session state.
     return execRun('taskkill', ['/IM', b.proc]);
@@ -239,6 +303,7 @@ function quit(b, runner) {
 // Relaunch a browser after a cookie sync.
 function reopen(b, runner) {
   const execRun = runner || run;
+  if (b && b.userDataDir) return { code: 1, stdout: '', stderr: 'keyflip never starts an extra browser instance' };
   if (b && b.platform === 'win32') {
     return execRun('cmd', ['/c', 'start', '', b.proc]);
   }
@@ -444,6 +509,7 @@ export {
   supported,
   catalog,
   installed,
+  dirEntry,
   sessionStorePath,
   saveSession,
   loadSession,

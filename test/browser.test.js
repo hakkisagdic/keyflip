@@ -246,3 +246,79 @@ test('catalog() degrades to Default alone when Local State is missing or unreada
   );
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+// ---- extra Chrome user-data-dir (--browser-dir): a second instance, never the main Chrome ----
+test('dirEntry() targets an extra user-data-dir with the Chrome key and snapshot id', function () {
+  const b = browser.dirEntry('/Users/x', '/Users/x/agent/chrome-admin', {
+    exists: function () {
+      return false;
+    },
+    readFile: function () {
+      return JSON.stringify({ profile: { last_used: 'Profile 2' } });
+    },
+  });
+  assert.strictEqual(b.id, 'chrome', 'restores <account>__chrome.sql, the snapshot taken from Chrome');
+  assert.strictEqual(b.userDataDir, '/Users/x/agent/chrome-admin');
+  assert.strictEqual(b.cookies, '/Users/x/agent/chrome-admin/Profile 2/Cookies');
+  assert.strictEqual(b.service, 'Chrome Safe Storage');
+  assert.strictEqual(b.account, 'Chrome');
+});
+
+test('dirEntry() refuses a default browser data dir (that is the main browser)', function () {
+  assert.throws(function () {
+    browser.dirEntry('/Users/x', '/Users/x/Library/Application Support/Google/Chrome', {
+      exists: function () {
+        return false;
+      },
+    });
+  }, /default Chrome data dir/);
+  assert.throws(function () {
+    browser.dirEntry('/Users/x', '/tmp/x', { platform: 'win32' });
+  }, /macOS only/);
+});
+
+test('isRunning() on an extra instance sees only the browser process with that --user-data-dir', function () {
+  const b = { platform: 'darwin', proc: 'Google Chrome', userDataDir: '/Users/x/agent/chrome-admin' };
+  const ps = function (lines) {
+    return function (cmd, args) {
+      assert.strictEqual(cmd, '/bin/ps', 'never pgrep -x: that matches the main Chrome too');
+      assert.deepStrictEqual(args, ['-axww', '-o', 'command=']);
+      return { code: 0, stdout: lines.join('\n') };
+    };
+  };
+  const main = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  assert.strictEqual(browser.isRunning(b, ps([main])), false, 'the main Chrome alone is not the instance');
+  assert.strictEqual(
+    browser.isRunning(
+      b,
+      ps([main, main + ' --user-data-dir=/Users/x/agent/chrome-admin --remote-debugging-port=9333']),
+    ),
+    true,
+  );
+  assert.strictEqual(
+    browser.isRunning(b, ps([main + ' Helper --type=renderer --user-data-dir=/Users/x/agent/chrome-admin'])),
+    false,
+    'a leftover helper is not the browser',
+  );
+  assert.strictEqual(
+    browser.isRunning(b, ps([main + ' --user-data-dir=/Users/x/agent/chrome-admin-2'])),
+    false,
+    'a different dir with the same prefix does not count',
+  );
+  assert.strictEqual(
+    browser.isRunning(b, function () {
+      return { code: 1, stdout: '' };
+    }),
+    true,
+    'cannot tell -> running (the safe answer)',
+  );
+});
+
+test('quit() and reopen() never act on an extra instance', function () {
+  const b = { platform: 'darwin', proc: 'Google Chrome', userDataDir: '/Users/x/agent/chrome-admin' };
+  const never = function () {
+    throw new Error('must not run anything for an extra instance');
+  };
+  assert.strictEqual(browser.quit(b, never).code, 1);
+  assert.strictEqual(browser.reopen(b, never).code, 1);
+});

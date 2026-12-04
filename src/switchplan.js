@@ -120,6 +120,11 @@ function build(facts, opts) {
               facts.target +
               (b.quit ? ' (' + b.browser + ' is closed and reopened to apply it)' : ''),
           );
+        else if (b.reason === 'instance-running')
+          push(
+            plan.skips,
+            b.browser + ' is running — stop that instance first; keyflip never quits an extra browser instance',
+          );
         else if (b.reason === 'would-lose-tabs')
           push(
             plan.skips,
