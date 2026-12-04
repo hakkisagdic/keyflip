@@ -104,7 +104,7 @@ function rank(rows, from) {
   const blind = [];
   rows.forEach(function (r) {
     if (r.account === from) return;
-    if (!r.runnable) return skipped.push(r.deadReason || r.account + ': no saved CLI login');
+    if (!r.runnable) return skipped.push(accountdir.notRunnableReason(r));
     if (r.recommendation === 'rest') return skipped.push(r.account + ': ' + r.reason);
     if (r.used === null || r.used === undefined) return blind.push(r);
     readable.push(r);

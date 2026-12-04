@@ -1005,6 +1005,18 @@ async function tickInner(ctx, opts, out) {
         hasCli = !!ctx.store.getProfile(e.name);
       } catch (err) {
         hasCli = false;
+        // The Keychain could not be read: the login is likely there, so say so instead of dropping
+        // the account as if it had none. It is not a target this check; the next check asks again.
+        if (err && err.code === 'EKEYCHAIN') {
+          skipped.push({
+            name: e.name,
+            reason:
+              'keychain unreadable, its saved login could not be read this check (' +
+              String(err.message || err.code).slice(0, 120) +
+              ')',
+          });
+          continue;
+        }
       }
       if (!hasCli) continue;
       let wrong = null;

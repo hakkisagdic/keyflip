@@ -484,7 +484,7 @@ async function fallbackReading(ctx, name, blob, opts, nowMs) {
   }
 }
 
-// Usage per profile name -> { status: 'ok'|'no-creds'|'no-token'|'error'|'throttled'|'unsupported'|'expired'|'pending',
+// Usage per profile name -> { status: 'ok'|'no-creds'|'keychain-unreadable'|'no-token'|'error'|'throttled'|'unsupported'|'expired'|'pending',
 // usage, headroom, lastGood, lastGoodAt, limitedScopes, retryAt? }.
 //
 // ONE poll per account per window for the whole machine: the cache file is shared by the CLI, the
@@ -501,6 +501,8 @@ async function usageForProfiles(ctx, names, opts) {
   const out = {};
 
   // The credential this name would be read with now (live for the active account, else the saved one).
+  // name -> the Keychain error met while reading its credential (the login may be there: unreadable).
+  const storeFaults = {};
   function currentBlob(name) {
     let blob = null;
     if (opts.liveFor && opts.liveFor === name) {
@@ -513,7 +515,9 @@ async function usageForProfiles(ctx, names, opts) {
     if (!blob) {
       try {
         blob = ctx.store.getProfile(name);
+        delete storeFaults[name];
       } catch (e) {
+        if (e && e.code === 'EKEYCHAIN') storeFaults[name] = e;
         blob = null;
       }
     }
@@ -605,6 +609,20 @@ async function usageForProfiles(ctx, names, opts) {
       // For the ACTIVE account prefer the LIVE credential — Claude keeps it fresh,
       // while the stored snapshot may hold an already-expired access token.
       const blob = currentBlob(name);
+      if (!blob && storeFaults[name]) {
+        // The Keychain could not be read: not "no login". Keep the last good reading and leave the
+        // shared cache alone, so one process's Keychain trouble never blanks the account for others.
+        out[name] = {
+          status: 'keychain-unreadable',
+          error: String(storeFaults[name].message || storeFaults[name].code).slice(0, 160),
+          usage: null,
+          headroom: null,
+          lastGood: prevGood,
+          lastGoodAt: prevGoodAt,
+          limitedScopes: limitedScopes(prevGood),
+        };
+        continue;
+      }
       if (!blob) {
         out[name] = {
           status: 'no-creds',
