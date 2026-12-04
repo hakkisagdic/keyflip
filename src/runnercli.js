@@ -13,7 +13,8 @@ import * as profiles from './profiles.js';
 
 const RUN_USAGE = [
   'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical]',
-  '                   [--cwd D] [--log F] [--label L] -- <cmd...>',
+  '                   [--cwd D] [--log F] [--label L] [--env KEY=VALUE]... -- <cmd...>',
+  "                   (an option this command does not know is refused; --env cannot set the job's login or API key)",
   '       keyflip run --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
   '                   [--fallback <provider>] [--owner …] [--critical] [--attach] -- claude -p "…"',
   "                   (--attach: run it here, on this terminal's stdio, not under the runner; it counts as",
@@ -60,9 +61,10 @@ function exitCodeOf(rec) {
 }
 
 // Flags with values (--x v or --x=v) and booleans; positionals in order.
-function parseArgs(args, valued) {
+function parseArgs(args, valued, multi) {
   const flags = {};
   const pos = [];
+  multi = multi || [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a.indexOf('--') === 0) {
@@ -71,7 +73,8 @@ function parseArgs(args, valued) {
       if (valued.indexOf(k) !== -1) {
         const v = eq === -1 ? args[++i] : a.slice(eq + 1);
         if (v === undefined) throw new Error('--' + k + ' needs a value');
-        flags[k] = v;
+        if (multi.indexOf(k) !== -1) (flags[k] = flags[k] || []).push(v);
+        else flags[k] = v;
       } else flags[k] = true;
     } else pos.push(a);
   }
@@ -103,6 +106,47 @@ function fmtJob(j) {
     '  ' +
     (j.startedAt || j.requestedAt || '')
   );
+}
+
+// Flags the starting form (`keyflip run [--account …] -- cmd`) understands. `json` is the global flag the
+// dispatcher may leave in place; `help` is answered before this point.
+const START_FLAGS = [
+  'owner',
+  'critical-lock',
+  'cwd',
+  'log',
+  'label',
+  'account',
+  'model',
+  'fallback',
+  'strategy',
+  'env',
+  'critical',
+  'attach',
+  'force',
+  'json',
+  'help',
+];
+// Names that would swap the job's login or put it on the paid API: not settable by --env (the account the
+// job runs on is chosen by --account, the pacing model, or the runner, never by an environment override).
+const FORBIDDEN_ENV =
+  /^(ANTHROPIC_(API_KEY|AUTH_TOKEN|BASE_URL)|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CONFIG_DIR|KEYFLIP_ACCOUNT)$/;
+
+// --env KEY=VALUE (repeatable) -> { KEY: VALUE }. Refuses a bad name, a missing =, and the login/API names.
+function parseEnvPairs(list) {
+  const out = {};
+  (Array.isArray(list) ? list : [list]).forEach(function (kv) {
+    const eq = String(kv).indexOf('=');
+    const k = eq === -1 ? String(kv) : String(kv).slice(0, eq);
+    if (eq === -1 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(k))
+      throw new Error('--env needs KEY=VALUE (got an invalid name or no "=")');
+    if (FORBIDDEN_ENV.test(k))
+      throw new Error(
+        '--env ' + k + " is refused: the job's login is chosen by --account, not by an environment override",
+      );
+    out[k] = String(kv).slice(eq + 1);
+  });
+  return out;
 }
 
 // Start a headless job on one Claude account, in that account's own config directory, without
@@ -166,6 +210,7 @@ async function startOnAccount(ctx, f, cmd, deps) {
     // strips auth overrides. It is in no log line, ledger entry, job record or argument.
     if (prepared && prepared.env) Object.assign(env, prepared.env);
     env.KEYFLIP_ACCOUNT = account;
+    if (f.extraEnv) Object.assign(env, f.extraEnv);
     if (prepared && prepared.env && !/long-lived/.test(reason)) reason += '; login: long-lived token';
     if (home.mode !== 'own') reason += '; shares the login where it already lives (' + home.why + ')';
     if (f.attach)
@@ -284,7 +329,7 @@ async function startOnFallback(ctx, f, cmd, deps, why) {
   // provider's key is the only credential it can send.
   const fdir = path.join(ctx.configDir, 'fallback', name, 'claude');
   fs.mkdirSync(fdir, { recursive: true, mode: 0o700 });
-  const env = Object.assign(base, penv, { KEYFLIP_FALLBACK: name, CLAUDE_CONFIG_DIR: fdir });
+  const env = Object.assign(base, f.extraEnv || {}, penv, { KEYFLIP_FALLBACK: name, CLAUDE_CONFIG_DIR: fdir });
   const submit = deps.submit || runner.submit;
   const rec = await submit(ctx, {
     owner: f.owner || 'claude:fallback-' + name,
@@ -314,26 +359,51 @@ async function runCli(ctx, rest, io) {
   const sub = runner.SUBCOMMANDS.indexOf(own[0]) !== -1 ? own[0] : null;
   let p;
   try {
-    p = parseArgs(sub ? own.slice(1) : own, [
-      'owner',
-      'critical-lock',
-      'cwd',
-      'log',
-      'label',
-      'tool',
-      'tail',
-      'timeout',
-      'signal',
-      'grace',
-      'account',
-      'model',
-      'fallback',
-      'strategy',
-    ]);
+    p = parseArgs(
+      sub ? own.slice(1) : own,
+      [
+        'owner',
+        'critical-lock',
+        'cwd',
+        'log',
+        'label',
+        'tool',
+        'tail',
+        'timeout',
+        'signal',
+        'grace',
+        'account',
+        'model',
+        'fallback',
+        'strategy',
+        'env',
+      ],
+      ['env'],
+    );
   } catch (e) {
     return io.fail(e.message + '\n' + RUN_USAGE);
   }
   const f = p.flags;
+
+  // FAB-2223: an option this command does not know is refused, never silently dropped (`--env FOO=1` used to
+  // vanish and the job ran without it). The starting form knows these; the subcommands keep their own.
+  if (!sub) {
+    const known = START_FLAGS;
+    const bad = Object.keys(f).filter((k) => known.indexOf(k) === -1);
+    if (bad.length)
+      return io.fail(
+        'unknown option' + (bad.length > 1 ? 's' : '') + ': ' + bad.map((k) => '--' + k).join(', ') + '\n' + RUN_USAGE,
+      );
+  }
+  let extraEnv = null;
+  if (f.env) {
+    try {
+      extraEnv = parseEnvPairs(f.env);
+    } catch (e) {
+      return io.fail(e.message);
+    }
+    f.extraEnv = extraEnv; // read by startOnAccount / startOnFallback
+  }
 
   if (!sub) {
     if (!cmd.length) return io.fail('nothing to run: put the command after --\n' + RUN_USAGE);
@@ -369,6 +439,7 @@ async function runCli(ctx, rest, io) {
           label: f.label,
           critical: !!f.critical,
           criticalLock: f['critical-lock'],
+          env: extraEnv ? Object.assign({}, process.env, extraEnv) : undefined,
         });
       }
     } catch (e) {

@@ -8,6 +8,8 @@
 //   agent        service   `keyflip agent run`: health, renewals, quota, pace, the model's advice, the
 //                          daily summary (its model comes from agentmodel.js, never a subscription)
 //   limit-watch  periodic  `keyflip limit watch` every minute: run-to-limit (FAB-2122), swaps the live CLI login at a real limit
+//   claude-usage periodic  `keyflip quota sources` every daemon.claudeUsageMinutes (5): every real Claude account
+//                          read through the ladder, source and age kept; owner steps for dead logins
 //   usage        periodic  `keyflip quota --all --live --json` every daemon.usageMinutes: every provider's
 //                          usage, CodexBar's CLI included when installed (the panel reads its cache)
 //   conv-index   periodic  `keyflip conv index …` every daemon.convMinutes (only when it was scheduled)
@@ -91,6 +93,16 @@ const PARTS = {
     timeoutMin: 10,
     does: "reads every provider's usage (CodexBar too, when installed) so `keyflip quota` and the panel stay current",
     args: ['quota', '--all', '--live', '--json'],
+  },
+  'claude-usage': {
+    kind: 'periodic',
+    legacy: [],
+    every: function (ctx) {
+      return Number(cfg(ctx, 'daemon.claudeUsageMinutes', 5));
+    },
+    timeoutMin: 3,
+    does: 'reads every real Claude account (OAuth endpoint, saved claude.ai session, rate-limit headers; each with its own backoff) and raises an owner step for a dead or duplicated login',
+    args: ['quota', 'sources'],
   },
   'limit-watch': {
     kind: 'periodic',
@@ -216,7 +228,7 @@ function pidAlive(pid) {
 
 /** The parts this daemon runs: daemon.parts, plus the optional ones `daemon start` folded in. */
 function partNames(ctx) {
-  const want = String(cfg(ctx, 'daemon.parts', 'refresh,refresh-due,runner,agent,usage,limit-watch'))
+  const want = String(cfg(ctx, 'daemon.parts', 'refresh,refresh-due,runner,agent,usage,claude-usage,limit-watch'))
     .split(',')
     .map(function (s) {
       return s.trim();
