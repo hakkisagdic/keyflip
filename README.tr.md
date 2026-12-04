@@ -49,7 +49,7 @@ Claude (web ve masaüstü uygulama) artık **passkey (WebAuthn) ile giriş** sun
 
 ## Gereksinimler
 
-- **Node.js ≥ 18** (Claude Code zaten Node gerektirir)
+- **Node.js ≥ 20** (Claude Code zaten Node gerektirir)
 - Kaydetmek istediğiniz hesap(lar)a girişli **Claude** uygulaması / Claude Code
 - macOS, Linux veya Windows
 
@@ -2032,7 +2032,7 @@ Her işletim sistemine sahip olmanız gerekmez. İki katman:
 
 2. **GitHub Actions matrisi** (`.github/workflows/ci.yml`) test setini
    **`ubuntu-latest` + `macos-latest` + `windows-latest`** üzerinde
-   **Node 18 / 20 / 22** ile çalıştırır — her push'ta gerçek farklı OS ve
+   **Node 20 / 22** ile çalıştırır — her push'ta gerçek farklı OS ve
    sürümler, ücretsiz. Ayrıca özel bir macOS işi, tek kullanımlık bir keychain'e
    karşı gerçek `security` yolunu uçtan uca test eder.
 
