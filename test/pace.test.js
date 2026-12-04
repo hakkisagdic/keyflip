@@ -15,6 +15,11 @@ import * as profiles from '../src/profiles.js';
 import * as ledger from '../src/ledger.js';
 import * as limitswitch from '../src/limitswitch.js';
 
+// Hermetic: the job environment of the factory sets KEYFLIP_SWITCH_ON_LIMIT=1 (run-to-limit), which zeroes the
+// pacer's reserve and moves its stop to 100 %; six tests below then fail. Node runs each test file in its own
+// process, so clearing the variable here leaks into no other file; tests that need it pass `env` explicitly.
+delete process.env.KEYFLIP_SWITCH_ON_LIMIT;
+
 const NOW = Date.parse('2026-12-02T00:00:00Z');
 const DAY = 24 * 3600 * 1000;
 
@@ -736,7 +741,7 @@ test('long-lived: an account with only a one-year token is runnable, and prepare
   assert.strictEqual(ctx.store.getProfile('yahoo'), null, 'nothing is saved as an OAuth login');
   assert.strictEqual(accountdir.prepare(ctx, 'yahoo').wrote, false);
   // An expired token is no login.
-  ctx.store.setProfile('longlived__yahoo', llBlob(LL_TOKEN, Date.now() - 1000));
+  ctx.store.setProfile('longlived__yahoo', llBlob(LL_TOKEN, 1000));
   assert.strictEqual(accountdir.runnable(ctx, 'yahoo'), false);
   assert.throws(() => accountdir.prepare(ctx, 'yahoo'), /no saved CLI login/);
 });
@@ -986,4 +991,36 @@ test('dead login: keyflip run --account <dead> fails at once with the reason', a
     (e) => e.message === DEAD_REASON,
   );
   assert.strictEqual(submitted, 0);
+});
+
+test('pace: the same picks at 02:30, 13:00 and 23:59 local time (the clock decides nothing but the injected now)', async function () {
+  const clocks = ['2026-12-04T02:30:00+03:00', '2026-12-04T13:00:00+03:00', '2026-12-04T23:59:00+03:00'];
+  const picks = [];
+  for (const iso of clocks) {
+    const t = Date.parse(iso);
+    const ctx = seed(['low', 'high', 'dark']);
+    ['low', 'high', 'dark'].forEach(function (n) {
+      ctx.store.setProfile(n, blob(n, t + 30 * DAY));
+    });
+    const p = await pace.pace(ctx, {
+      nowMs: t,
+      infos: {
+        low: info(5, t + 2.5 * DAY),
+        high: info(96, t + 4.5 * DAY),
+        dark: info(null),
+      },
+      resets: { dark: { resetsAt: new Date(t + 6 * DAY).toISOString(), source: 'web' } },
+      history: [],
+      jobs: [],
+      desktopAccount: null,
+    });
+    const rec = {};
+    p.accounts.forEach(function (r) {
+      rec[r.account] = r.recommendation;
+    });
+    picks.push({ next: p.next.account, order: p.accounts.map((r) => r.account), rec: rec });
+  }
+  assert.strictEqual(picks[0].next, 'low');
+  assert.deepStrictEqual(picks[1], picks[0]);
+  assert.deepStrictEqual(picks[2], picks[0]);
 });
