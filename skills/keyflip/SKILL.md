@@ -80,10 +80,10 @@ Always run `keyflip <name> --dry-run` (MCP: `keyflip_switch_plan`) before asking
 ## Long jobs, the ledger and `keyflip state`
 
 A switch quits the desktop apps, and a job started from an app's session dies
-with it. From any tool, start a background job over 5 minutes, or a push or
-merge under a lock, with `keyflip run --owner <tool>:<name> -- <cmd>`: the
-keyflip runner (launchd `dev.keyflip.runner`) owns it, in its own process group.
-Before proposing a switch, read `keyflip state --json` (MCP: `keyflip_state`):
+with it. Start a job over 5 minutes, or a push or merge under a lock, with
+`keyflip run --owner <tool>:<name> -- <cmd>`: the keyflip runner
+(`dev.keyflip.runner`) owns it, in its own process group.
+Before a switch, read `keyflip state --json` (MCP: `keyflip_state`):
 running jobs, critical sections, a pending switch and why it waits, and the
 last ledger events; `keyflip ledger query --since 2h` shows what keyflip did.
 If `critical` is not empty, name the job and wait or ask. Details:
@@ -113,5 +113,6 @@ Read only the reference file that matches the user's request:
 | Install cross-agent skills (`skill`, `install-skill`) and failover `proxy` / `proxy-routes.json` / `cooldown` | [references/skills-and-proxy.md](references/skills-and-proxy.md) |
 | Run a second account in parallel in one terminal (`run`, `link`) | [references/parallel-accounts.md](references/parallel-accounts.md) |
 | Long jobs outside the app (`run --owner`, `run list/stop/critical`, `orphans-at-risk`), `ledger`, `state` | [references/runner-ledger.md](references/runner-ledger.md) |
-| Spread work over the accounts by quota left and time to reset (`pace`, `run --account auto`, `agent run`, `quota --live`) | [references/pacing.md](references/pacing.md) |
+| Unattended switching (`autoswitch plan`) | [references/autoswitch.md](references/autoswitch.md) |
+| Spread work by quota left and reset time (`pace`, `run --account auto`, `agent run`, `quota --live`) | [references/pacing.md](references/pacing.md) |
 | Troubleshoot expired tokens, missing captures, folder rebind, `reset` / `uninstall` | [references/troubleshooting.md](references/troubleshooting.md) |

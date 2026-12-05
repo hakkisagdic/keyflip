@@ -526,6 +526,7 @@ function dropRefusedAuto(ctx, rec, deps, now) {
       minHours: deps.minHoursHold,
       current: cur(),
       usedPct: usedPct,
+      early: a.reason === 'autoswitch-early',
     });
     if (why) dropped.push({ a: a, why: why });
     else keep.push(a);

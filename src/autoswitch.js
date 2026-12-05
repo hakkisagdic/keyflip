@@ -30,6 +30,7 @@ import * as _journal from './kfagent/journal.js';
 import * as _desktopflow from './kfagent/desktopflow.js';
 import * as _ledger from './ledger.js';
 import * as _desktophold from './desktophold.js';
+import * as _accountdir from './accountdir.js';
 
 const STATE_FILE = '.autoswitch-state.json';
 const DEFAULT_THRESHOLD = 95;
@@ -119,6 +120,73 @@ function persistState(ctx, state, nowMs) {
   }
   writeState(ctx, clean);
   return clean;
+}
+
+// The "switch coming" warning is sent once per crossing: <configDir>/.autoswitch-warn.json { account, at,
+// target } until that account drops back under the warning level (or another account is active).
+const WARN_FILE = '.autoswitch-warn.json';
+
+function readWarn(ctx) {
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(ctx.configDir, WARN_FILE), 'utf8'));
+    return j && typeof j.account === 'string' ? j : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeWarn(ctx, rec) {
+  try {
+    fsutil.atomicWrite(path.join(ctx.configDir, WARN_FILE), JSON.stringify(rec, null, 2) + '\n', 0o600);
+  } catch {
+    /* best effort */
+  }
+}
+
+function clearWarn(ctx) {
+  try {
+    fs.unlinkSync(path.join(ctx.configDir, WARN_FILE));
+  } catch {
+    /* ignore */
+  }
+}
+
+// autoswitch.warnPoints: warn this many points below the threshold (0 = off).
+function warnPointsOf(ctx, opts) {
+  if (opts && typeof opts.warnPoints === 'number') return opts.warnPoints;
+  try {
+    const v = _config.get(ctx, 'autoswitch.warnPoints');
+    return typeof v === 'number' && isFinite(v) ? v : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// autoswitch.soonestMarginHours (0 = the soonest-reset early move is off).
+function soonestMarginOf(ctx, opts) {
+  if (opts && opts.soonestMarginHours !== undefined) return opts.soonestMarginHours;
+  try {
+    return _config.get(ctx, 'autoswitch.soonestMarginHours');
+  } catch {
+    return 0;
+  }
+}
+
+// A saved login the server rejected (expired, refresh refused) is never a target: switching to it would put a
+// dead token live. -> reason string | null. opts.deadLogin is the test seam.
+function deadLoginOf(ctx, name, opts) {
+  try {
+    if (opts && typeof opts.deadLogin === 'function') return opts.deadLogin(ctx, name) || null;
+    return _accountdir.deadLogin(ctx, name, { nowMs: opts && opts.nowMs }) || null;
+  } catch {
+    return null;
+  }
+}
+
+// A weekly reset that may move anyone: read from a reading or the reset cache, never estimated or seeded.
+function readWeeklyReset(info) {
+  const r = usage.weeklyResetOf(info);
+  return r && !r.estimated && r.source !== 'seed' ? r : null;
 }
 
 function readLiveBlob(ctx) {
@@ -382,7 +450,7 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     } catch (err) {
       wrong = null;
     }
-    if (!wrong) candidates.push(e);
+    if (!wrong && !deadLoginOf(ctx, e.name, opts)) candidates.push(e);
   }
   if (opts.group) candidates = _groups.filterProfiles(ctx, candidates, opts.group);
   const names = candidates.map(function (e) {
@@ -958,7 +1026,12 @@ async function tickInner(ctx, opts, out) {
         primaryHasCli = false;
       }
     }
-    if (primaryProfile && primaryHasCli && breaker.isAvailable(ctx, primaryProfile.name, bopts)) {
+    if (
+      primaryProfile &&
+      primaryHasCli &&
+      !deadLoginOf(ctx, primaryProfile.name, opts) &&
+      breaker.isAvailable(ctx, primaryProfile.name, bopts)
+    ) {
       const pinfos = await usage.usageForProfiles(ctx, [primaryProfile.name], {
         fetch: opts.fetch,
         probeFetch: opts.probeFetch,
@@ -968,7 +1041,46 @@ async function tickInner(ctx, opts, out) {
         cacheTtlMs: opts.cacheTtlMs,
       });
       const pinfo = pinfos[primaryProfile.name];
-      if (pinfo && pinfo.status === 'ok' && typeof pinfo.headroom === 'number' && pinfo.headroom >= recoveryFloor) {
+      // soonest-reset: the primary is not "home" when its weekly window resets later than the active
+      // account's by more than the margin — the active one is spent first (both resets must be read).
+      let laterReset = null;
+      if (
+        strategy === 'soonest-reset' &&
+        pinfo &&
+        pinfo.status === 'ok' &&
+        typeof pinfo.headroom === 'number' &&
+        typeof h === 'number' &&
+        h > margin
+      ) {
+        const marginH = soonestMarginOf(ctx, opts);
+        if (typeof marginH === 'number' && marginH > 0) {
+          const pair = {};
+          pair[primaryProfile.name] = Object.assign({}, pinfo);
+          pair[active.name] = Object.assign({}, activeInfo || {}, { headroom: h, usage: eff.usage || null });
+          await attachResetsFor(ctx, opts, nowMs, [primaryProfile.name, active.name], pair);
+          const pr = readWeeklyReset(pair[primaryProfile.name]);
+          const ar = readWeeklyReset(pair[active.name]);
+          if (pr && ar && pr.ms - ar.ms > marginH * 3600 * 1000) {
+            laterReset =
+              primaryProfile.name +
+              "'s weekly window resets " +
+              new Date(pr.ms).toISOString() +
+              ', after ' +
+              active.name +
+              "'s (" +
+              new Date(ar.ms).toISOString() +
+              ')';
+          }
+        }
+      }
+      if (laterReset) out.returnHeld = 'not returning to ' + primaryProfile.name + ': ' + laterReset;
+      if (
+        !laterReset &&
+        pinfo &&
+        pinfo.status === 'ok' &&
+        typeof pinfo.headroom === 'number' &&
+        pinfo.headroom >= recoveryFloor
+      ) {
         const doSwitchBack =
           opts.performSwitch ||
           function (name) {
@@ -1034,6 +1146,11 @@ async function tickInner(ctx, opts, out) {
           name: e.name,
           reason: 'its saved login is ' + wrong + "'s token (keyflip login " + e.name + ')',
         });
+        continue;
+      }
+      const dead = deadLoginOf(ctx, e.name, opts);
+      if (dead) {
+        skipped.push({ name: e.name, reason: dead });
         continue;
       }
       // A copy of another account's token: switching to it changes the label, not the quota.
@@ -1102,14 +1219,7 @@ async function tickInner(ctx, opts, out) {
   // an unknown one on either side, never moves anyone. The CLI switches now; Claude Desktop only gets
   // a pending request, which the journaled desktop flow takes (desktop.minSwitchIntervalHours, idle).
   async function earlySwitch(below) {
-    let marginH = opts.soonestMarginHours;
-    if (marginH === undefined) {
-      try {
-        marginH = _config.get(ctx, 'autoswitch.soonestMarginHours');
-      } catch (e) {
-        marginH = 0;
-      }
-    }
+    const marginH = soonestMarginOf(ctx, opts);
     if (!(typeof marginH === 'number' && marginH > 0)) return null;
     const activeView = { headroom: h, usage: eff.usage || null };
     const activeInfos = {};
@@ -1118,7 +1228,9 @@ async function tickInner(ctx, opts, out) {
     const activeReset = usage.weeklyResetOf(activeInfos[active.name]);
     if (!activeReset || activeReset.estimated || activeReset.source === 'seed') return null;
     const g = await gatherCandidates(opts.cacheTtlMs !== undefined ? opts.cacheTtlMs : EARLY_CACHE_TTL_MS);
-    const pool = poolOf(g.candidates, g.effInfos, margin);
+    // Hysteresis: an early move needs a target with real room (the switch-back floor), not one that just
+    // went under the threshold — else an account left at 99 % could be picked again on the next tick.
+    const pool = poolOf(g.candidates, g.effInfos, Math.max(margin, recoveryFloor - 0.0001));
     if (!pool.length) return null;
     await attachResets(
       pool.map(function (c) {
@@ -1191,6 +1303,41 @@ async function tickInner(ctx, opts, out) {
     );
   }
 
+  // "Switch coming": the active account is within autoswitch.warnPoints of the threshold. Once per
+  // crossing, name the account the threshold move would take now (read-only: nothing switches here).
+  async function approaching(below) {
+    const pts = warnPointsOf(ctx, opts);
+    if (!(typeof pts === 'number' && pts > 0)) return below;
+    const used = 100 - h;
+    const w = readWarn(ctx);
+    if (used < threshold - pts) {
+      if (w) clearWarn(ctx);
+      return below;
+    }
+    if (w && w.account === active.name) return below;
+    const g = await gatherCandidates(opts.cacheTtlMs !== undefined ? opts.cacheTtlMs : EARLY_CACHE_TTL_MS);
+    const pool = poolOf(g.candidates, g.effInfos, margin);
+    if (pool.length && strategy === 'soonest-reset')
+      await attachResets(
+        pool.map(function (c) {
+          return c.name;
+        }),
+        g.effInfos,
+      );
+    const picked = pool.length
+      ? usage.pickByStrategy(pool, g.effInfos, strategy, { model: opts.model }) || pool[0]
+      : null;
+    writeWarn(ctx, { account: active.name, at: nowMs, target: picked ? picked.name : null });
+    return Object.assign({}, below, {
+      approaching: {
+        account: active.name,
+        used: Math.round(used),
+        threshold: threshold,
+        target: picked ? picked.name : null,
+      },
+    });
+  }
+
   const unknownActive = Object.assign(
     {
       state: 'unknown',
@@ -1213,10 +1360,15 @@ async function tickInner(ctx, opts, out) {
       return { state: 'failover', active: active, headroom: h, switchedTo: null, basis: basis, failover: fo };
     if (h > margin) {
       const below = { state: 'below', active: active, headroom: h, switchedTo: null, basis: basis };
-      if (strategy !== 'soonest-reset') return below;
-      return (await earlySwitch(below)) || below;
+      const early = strategy === 'soonest-reset' ? await earlySwitch(below) : null;
+      if (early) {
+        clearWarn(ctx);
+        return early;
+      }
+      return approaching(below);
     }
   }
+  clearWarn(ctx);
 
   // Threshold crossed (or failing back) — pick a target in rotation order.
   const g = await gatherCandidates(opts.cacheTtlMs);
@@ -1344,6 +1496,7 @@ async function tick(ctx, opts) {
   if (side.migratedGateway) r.migratedGateway = side.migratedGateway;
   if (side.desktopLeak) r.desktopLeak = side.desktopLeak;
   if (side.failoverRetry) r.failoverRetry = true;
+  if (side.returnHeld) r.returnHeld = side.returnHeld;
   if (!r.surfaces) {
     const st = await runSurfaceTick(ctx, opts || {});
     if (st) r.surfaces = st;
@@ -1418,4 +1571,15 @@ async function tick(ctx, opts) {
   return r;
 }
 
-export { tick, readState, clearState, recoverAtOf, desktopSurfaceTick, DEFAULT_THRESHOLD };
+export {
+  tick,
+  readState,
+  clearState,
+  recoverAtOf,
+  desktopSurfaceTick,
+  attachResetsFor,
+  readWeeklyReset,
+  readWarn,
+  DEFAULT_THRESHOLD,
+  EARLY_CACHE_TTL_MS,
+};

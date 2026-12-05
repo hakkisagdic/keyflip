@@ -96,6 +96,7 @@ import * as _clisurfaces from './clisurfaces.js';
 import * as _codex from './codex.js';
 import * as _cfg from './config.js';
 import * as _svc from './autoswitchservice.js';
+import * as _asplan from './autoswitchplan.js';
 import * as _selfbin from './selfbin.js';
 import * as _resetread from './resetread.js';
 import * as _identity from './identity.js';
@@ -522,6 +523,9 @@ function usage() {
   );
   print(
     '                                 keyflip autoswitch <status|uninstall|--once>   check/stop the service; --once = one tick',
+  );
+  print(
+    '                                 keyflip autoswitch plan [--assume name=pct[@ISO]]   what it would decide now and at the threshold (read-only)',
   );
   print('  keyflip link [name|--remove]  map this directory to an account for `run`');
   print(
@@ -1676,6 +1680,94 @@ function failoverAdapter(ctx) {
   };
 }
 
+// `keyflip autoswitch plan` for people: the policy, each account, the decision now and at the threshold.
+function printAutoswitchPlan(p) {
+  const pol = p.policy;
+  print(
+    style.bold('Autoswitch plan') +
+      ' — ' +
+      pol.strategy +
+      ', switch at ' +
+      pol.threshold +
+      '%' +
+      (pol.strategy === 'soonest-reset' && pol.soonestMarginHours > 0
+        ? ', early move when another account resets ' + pol.soonestMarginHours + '+ h sooner'
+        : '') +
+      (pol.warnPoints > 0 ? ', warning at ' + (pol.threshold - pol.warnPoints) + '%' : '') +
+      ', paid API failover ' +
+      (pol.failoverEnabled ? style.warn('ON') : 'off'),
+  );
+  if (p.service)
+    print(
+      'Service: ' +
+        (!p.service.installed
+          ? style.warn('not installed') + ' (keyflip autoswitch install)'
+          : p.service.healthy
+            ? style.ok('running')
+            : style.err('installed but broken')) +
+        (p.service.installed
+          ? style.dim(
+              ' · threshold ' +
+                p.service.threshold +
+                '% · ' +
+                p.service.strategy +
+                ' (' +
+                (p.service.policySource === 'config'
+                  ? 'from keyflip config'
+                  : 'written into the job: reinstall to change') +
+                ')',
+            )
+          : ''),
+    );
+  print(
+    'Claude Code: ' +
+      (p.active || '—') +
+      (p.desktop ? ' · Claude Desktop: ' + p.desktop : '') +
+      (p.primary ? style.dim(' · left ' + p.primary + ' at the threshold') : ''),
+  );
+  const w = p.accounts.reduce(function (m, a) {
+    return Math.max(m, a.name.length);
+  }, 4);
+  p.accounts.forEach(function (a) {
+    const used = a.used === null ? '   —' : (Math.round(a.used) + '%').padStart(4);
+    print(
+      '  ' +
+        a.name.padEnd(w) +
+        '  ' +
+        used +
+        ' used' +
+        (a.resetsAt ? '  resets ' + a.resetsAt.slice(0, 16) + 'Z' : '') +
+        (a.active ? style.ok('  (active)') : '') +
+        (a.status === 'assumed' ? style.warn('  (assumed)') : '') +
+        (a.why ? style.dim('  — ' + a.why) : ''),
+    );
+  });
+  const d = p.decision;
+  const verb = {
+    wait: 'wait',
+    return: 'move back to ' + d.target,
+    early: 'move early to ' + d.target,
+    stay: 'stay on ' + p.active,
+    switch: 'move to ' + d.target,
+    'no-candidate': 'stay (no target)',
+  }[d.action];
+  print(
+    'Now: ' + style.bold(verb) + ' — ' + d.reason + (d.target ? style.dim(' (Claude Desktop follows when idle)') : ''),
+  );
+  if (d.returnHeld) print(style.dim('  ' + d.returnHeld));
+  if (d.action === 'stay' || d.action === 'wait')
+    print(
+      'At ' +
+        pol.threshold +
+        '%: ' +
+        (d.next
+          ? 'Claude Code → ' + d.next + ' (Claude Desktop follows when idle)'
+          : style.warn('no other live account has room')),
+    );
+  if (p.assumed && p.assumed.length)
+    print(style.dim('  (what-if: ' + p.assumed.join(', ') + ' assumed; nothing changed)'));
+}
+
 function formatAutoswitchTickLine(r, opts) {
   opts = opts || {};
   const at = opts.at || new Date().toTimeString().slice(0, 8);
@@ -2108,14 +2200,70 @@ async function cmdAutoswitch(ctx, rest) {
       logmod.log('autoswitch: ' + r.active.name + ' -> ' + r.switchedTo.name);
       _notify
         .send(ctx, 'switch', {
+          message:
+            'keyflip: Claude Code ' +
+            r.active.name +
+            ' → ' +
+            r.switchedTo.name +
+            (r.early ? ' (soonest reset first)' : ' (' + threshold + '% reached)') +
+            '; Claude Desktop follows when idle',
           from: r.active.name,
           to: r.switchedTo.name,
           reason: r.early ? 'autoswitch-early' : 'autoswitch',
           threshold: threshold,
         })
         .catch(function () {});
+    } else if (r.state === 'switched-back' && r.switchedTo) {
+      print(
+        '[' +
+          at +
+          '] ' +
+          style.ok('⇄ back: ') +
+          (r.active.email || r.active.name) +
+          ' → ' +
+          (r.switchedTo.email || r.switchedTo.name) +
+          ' (it has room again)',
+      );
+      logmod.log('autoswitch: back ' + r.active.name + ' -> ' + r.switchedTo.name);
+      _notify
+        .send(ctx, 'switch', {
+          message:
+            'keyflip: Claude Code back on ' +
+            r.switchedTo.name +
+            ' (it has room again; left ' +
+            r.active.name +
+            '); Claude Desktop follows when idle',
+          from: r.active.name,
+          to: r.switchedTo.name,
+          reason: 'autoswitch-return',
+          threshold: threshold,
+        })
+        .catch(function () {});
     } else if (r.state === 'below') {
       print('[' + at + '] ' + (r.active.email || r.active.name) + ': ' + Math.round(100 - r.headroom) + '% used — ok');
+      if (r.returnHeld) print('[' + at + '] ' + style.dim(r.returnHeld));
+      if (r.approaching) {
+        const ap = r.approaching;
+        const soonMsg =
+          ap.account +
+          ' is at ' +
+          ap.used +
+          '% — at ' +
+          ap.threshold +
+          '% autoswitch moves Claude Code' +
+          (ap.target ? ' (and Claude Desktop, when idle) to ' + ap.target : ', but no other account has room');
+        print('[' + at + '] ' + style.warn('switch coming: ') + soonMsg);
+        logmod.log('autoswitch: switch coming: ' + soonMsg);
+        _notify
+          .send(ctx, 'switch', {
+            message: 'keyflip: ' + soonMsg,
+            phase: 'soon',
+            from: ap.account,
+            to: ap.target,
+            threshold: ap.threshold,
+          })
+          .catch(function () {});
+      }
     } else if (r.state === 'failover-engaged') {
       if (r.limitHit) {
         print(formatAutoswitchTickLine(r, { at: at, threshold: threshold, timeZone: ctx.timeZone }));
@@ -2259,6 +2407,39 @@ async function cmdAutoswitch(ctx, rest) {
     return d;
   }
 
+  // ---- the plan: what the service would decide now, and at the threshold (read-only) ----
+  if (rest[0] === 'plan') {
+    const assumeList = [];
+    rest.forEach(function (a, i) {
+      if (a === '--assume' && rest[i + 1]) assumeList.push(rest[i + 1]);
+    });
+    let assume;
+    try {
+      assume = _asplan.parseAssume(assumeList);
+    } catch (e) {
+      return fail(e.message);
+    }
+    const p = await _asplan.plan(ctx, {
+      assume: assume,
+      fetch: ctx.fetch,
+      nowMs: ctx.nowMs,
+      run: ctx.run,
+      threshold: rest.indexOf('--threshold') !== -1 ? threshold : undefined,
+      strategy: si !== -1 ? strategy : undefined,
+      desktopAccount: ctx.appDataDir
+        ? function (c) {
+            return _desktoprestart.desktopAccountNow(c);
+          }
+        : undefined,
+    });
+    if (JSON_MODE) {
+      jsonOut({ autoswitchPlan: p });
+      return;
+    }
+    printAutoswitchPlan(p);
+    return;
+  }
+
   // ---- unattended background SERVICE (launchd StartInterval / cron */N) ----
   const svcSub = rest[0];
   if (svcSub === 'install' || svcSub === 'uninstall' || svcSub === 'status') {
@@ -2333,13 +2514,15 @@ async function cmdAutoswitch(ctx, rest) {
     }
     // install
     const svcInterval = Math.min(21600, Math.max(60, numFlag('--interval', 300)));
+    // Only a flag given here is written into the job; everything else is read from `keyflip config` on
+    // every check, so one `keyflip config set autoswitch.<key>` changes the running policy.
     const r = svc.install(ctx, {
       home: ctx.home,
       run: ctx.run,
       interval: svcInterval,
-      threshold: threshold,
-      strategy: strategy,
-      group: group || undefined,
+      threshold: rest.indexOf('--threshold') !== -1 ? threshold : undefined,
+      strategy: si !== -1 ? strategy : undefined,
+      group: gi !== -1 && group ? group : undefined,
     });
     if (JSON_MODE) {
       jsonOut({ autoswitchService: r });
@@ -2363,6 +2546,12 @@ async function cmdAutoswitch(ctx, rest) {
         (group ? ', group ' + group : '') +
         ').',
     );
+    if (rest.indexOf('--threshold') === -1 || si === -1)
+      print(
+        style.dim(
+          '  Policy read from keyflip config on every check: keyflip config set autoswitch.threshold|strategy|soonestMarginHours|warnPoints …; see it with: keyflip autoswitch plan',
+        ),
+      );
     print(
       style.dim(
         '  Claude Code picks a swap up on its next request; Claude Desktop is restarted to follow it only while idle, with a notification (keyflip config set desktop.autoRestart false to stop that). Stop it all: keyflip autoswitch uninstall.',
