@@ -496,7 +496,7 @@ async function fallbackReading(ctx, name, blob, opts, nowMs) {
 // `isTransientRateLimitUnavailableReason` semantics); a 401/403 clears it.
 async function usageForProfiles(ctx, names, opts) {
   opts = opts || {};
-  const nowMs = opts.nowMs !== undefined ? opts.nowMs : Date.now();
+  let nowMs = opts.nowMs !== undefined ? opts.nowMs : Date.now();
   const ttl = opts.cacheTtlMs !== undefined ? opts.cacheTtlMs : cfgTtlMs(ctx);
   const out = {};
 
@@ -587,6 +587,10 @@ async function usageForProfiles(ctx, names, opts) {
       });
       return out;
     }
+    // The wait may have been long: the process that held the lock stamps its entry with ITS clock, which
+    // is newer than the one read at the start. Judging that entry with the old reading would call it a
+    // far-future miss and poll a second time. An injected clock stays as given.
+    if (opts.nowMs === undefined) nowMs = Date.now();
     cache = readCache(ctx);
     todo = todo.filter(function (n) {
       return !serveFromCache(cache, n);
