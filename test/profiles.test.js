@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import * as profiles from '../src/profiles.js';
 import * as core from '../src/core.js';
 import * as schedule from '../src/schedule.js';
@@ -119,6 +120,9 @@ test('a top-level state file is never listed as an account', function () {
       'usage-sources.json',
       'toolswitch-state.json',
       'tool-usage.json',
+      // the pace standstill mark and the API-credit account list were written unreserved (phantom accounts)
+      'pace-standstill.json',
+      'api-accounts.json',
     ]);
   stateFiles.forEach(function (n) {
     fs.writeFileSync(path.join(dir, n), JSON.stringify({ installedAt: 'now', job: 'nightly' }), { mode: 0o600 });
@@ -139,6 +143,90 @@ test('a top-level state file is never listed as an account', function () {
 
   // An account may not be NAMED after state, either: import/switch paths use isValidName.
   assert.strictEqual(profiles.isValidName('vault'), false, 'a reserved name is not a legal account name');
+});
+
+// The class fix behind the two entries above. The list is hand-kept, so a new writer is invisible to the
+// test that names files one by one. This scan reads the modules instead: every `<configDir>/<name>.json`
+// a module builds (a literal in a path.join(...configDir, 'x.json') call, a top-level `const X = 'x.json'`
+// constant that any line of src/ joins onto configDir, or a `NAME + '.json'` join) must be reserved,
+// dot-prefixed (hidden, never listed) or in the allowlist below with a reason. A new writer that is none of
+// those turns this red and the message names the file.
+const TOP_LEVEL_JSON_NOT_RESERVED = {
+  // name (with .json) -> why it is not in RESERVED_FILES
+};
+
+function topLevelStateFileNames() {
+  const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
+  const texts = fs
+    .readdirSync(srcDir)
+    .filter(function (f) {
+      return f.slice(-3) === '.js';
+    })
+    .map(function (f) {
+      return { file: f, text: fs.readFileSync(path.join(srcDir, f), 'utf8') };
+    });
+  const found = {}; // 'x.json' -> first module that writes it
+  function add(name, file) {
+    if (!found[name]) found[name] = file;
+  }
+  const constRe = /^(?:export\s+)?const\s+([A-Z][A-Z0-9_]*)\s*=\s*'([^'/]+)'/gm;
+  texts.forEach(function (m) {
+    // 1. a literal joined straight onto configDir
+    let hit;
+    const litRe = /configDir\s*,\s*'([^'/]+\.json)'\s*\)/g;
+    while ((hit = litRe.exec(m.text))) add(hit[1], m.file);
+    // 2. a constant defined in this module and joined onto configDir in any module (exported ones too)
+    let c;
+    constRe.lastIndex = 0;
+    while ((c = constRe.exec(m.text))) {
+      const constName = c[1];
+      const value = c[2];
+      const isJson = value.slice(-5) === '.json';
+      const idRe = new RegExp('\\b' + constName + '\\b');
+      const joined = texts.some(function (o) {
+        return o.text.split('\n').some(function (line) {
+          return line.indexOf('configDir') !== -1 && idRe.test(line) && (isJson || /\+\s*'\.json'/.test(line));
+        });
+      });
+      if (joined) add(isJson ? value : value + '.json', m.file);
+    }
+  });
+  return found;
+}
+
+test('every top-level state file a module writes into configDir is reserved (source scan)', function () {
+  const found = topLevelStateFileNames();
+  const names = Object.keys(found);
+  // the scan must really see the writers, or a green result means nothing
+  ['pace-standstill.json', 'api-accounts.json', 'breakers.json', 'config.json'].forEach(function (n) {
+    assert.ok(names.indexOf(n) !== -1, 'the source scan no longer finds ' + n + ' - fix the scan, not the list');
+  });
+  const missing = names.filter(function (n) {
+    const base = n.slice(0, -5);
+    if (n[0] === '.') return false;
+    if (profiles.RESERVED_FILES.indexOf(base) !== -1) return false;
+    return !Object.prototype.hasOwnProperty.call(TOP_LEVEL_JSON_NOT_RESERVED, n);
+  });
+  assert.deepStrictEqual(
+    missing.map(function (n) {
+      return n + ' (written by src/' + found[n] + ')';
+    }),
+    [],
+    'these files are written into configDir but are not in profiles.RESERVED_FILES, so `keyflip list` would show them as accounts: add the name (without .json) to RESERVED_FILES',
+  );
+  Object.keys(TOP_LEVEL_JSON_NOT_RESERVED).forEach(function (n) {
+    assert.ok(TOP_LEVEL_JSON_NOT_RESERVED[n], n + ' needs a reason');
+  });
+});
+
+test('pace-standstill.json and api-accounts.json never list as accounts', function () {
+  const dir = tmpdir();
+  profiles.write(dir, { name: 'alice', email: 'a@x.com' });
+  fs.writeFileSync(path.join(dir, 'pace-standstill.json'), JSON.stringify({ lastAtMs: 1, at: 'x' }), { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, 'api-accounts.json'), JSON.stringify({ accounts: [] }), { mode: 0o600 });
+  assert.deepStrictEqual(profiles.list(dir), ['alice']);
+  assert.strictEqual(profiles.isValidName('pace-standstill'), false);
+  assert.strictEqual(profiles.isValidName('api-accounts'), false);
 });
 
 test('isEnabled and setEnabled toggle profile enabled state without deleting credentials', function () {

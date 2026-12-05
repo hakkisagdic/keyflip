@@ -1865,6 +1865,12 @@ unused), `pool-burning-fast` (a weekly pool above 80 % used before 60 % of its w
 `reader-auth-error` (a reader cannot sign in). `KEYFLIP_POOLS_WATCH=off` stops the hourly pass.
 Qoder is read by `scripts/readers/qoder_usage.py` (drives the interactive qodercli, sends no prompt).
 
+Codex rows come from the reading `keyflip quota` (and the daemon) keep in `tool-usage.json`: the account's own
+usage endpoint, no model call, and it measures the whole account, other people's spend included. `keyflip pools`
+itself makes no network call; it reads that cache. The local session record under `~/.codex/sessions` only holds
+this machine's last rate-limit snapshot, so it is the fallback for a pool the cache has no row for, and a snapshot
+whose window has already reset is shown as `unknown`, never as its old percentage.
+
 ### Every provider in one panel (`keyflip quota --all`)
 
 `keyflip quota --all [--live] [--json]` lists every provider and account in use: the saved Claude

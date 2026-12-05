@@ -16,7 +16,8 @@ const RESERVED_NAMES = ['__proto__', 'prototype', 'constructor'];
 // cosmetic, it puts a fake account in `keyflip list`, in the interactive menu and in every count. The
 // ones at the end are the ones that got forgotten when their feature landed (schedule receipts, #36/#40,
 // the secrets toleration policy #44, and the attribution provenance sidecar #50); test/profiles.test.js
-// now pins them.
+// now pins them, and its source scan ("every top-level state file a module writes is reserved") fails
+// by name when a module starts writing a new <configDir>/<name>.json that is not listed here.
 const RESERVED_FILES = [
   'breakers',
   'proxy',
@@ -78,6 +79,11 @@ const RESERVED_FILES = [
   'toolswitch-state',
   // the Kiro / Codex / Copilot usage readings (toolusage.js)
   'tool-usage',
+  // the pace standstill mark (pace.js STANDSTILL_FILE) and the API-credit account list (apicredits.js
+  // CONFIG_FILE) were both written straight into configDir without a reservation here; they listed as
+  // phantom accounts ("no saved CLI login for this account")
+  'pace-standstill',
+  'api-accounts',
 ];
 
 const TOMBSTONES_FILE = '.tombstones.json';
