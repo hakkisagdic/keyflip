@@ -1019,3 +1019,28 @@ test('pace: the same picks at 02:30, 13:00 and 23:59 local time (the clock decid
   assert.deepStrictEqual(picks[1], picks[0]);
   assert.deepStrictEqual(picks[2], picks[0]);
 });
+
+test('pick: in run-to-limit mode the safe rate does not cap the jobs on an account (slow down included)', function () {
+  // FAB-2122: with pace.switchOnLimit an account runs to its real limit, so "slow down" must not hold
+  // the second job back (5 Dec 2026: every factory Claude step was refused with "cap 1").
+  const paced = Object.assign({}, pace.DEFAULTS);
+  const row = pace.paceOne(
+    { account: 'a', runnable: true, used: 50, resetsAt: new Date(NOW + 2 * DAY).toISOString() },
+    { nowMs: NOW, burnPerHour: 5 },
+    paced,
+  );
+  assert.strictEqual(row.recommendation, 'slow down');
+  const held = pace.pick([row], { a: 1 }, { settings: paced, nowMs: NOW });
+  assert.strictEqual(held.account, null);
+  assert.match(held.reason, /already at its safe rate \(cap 1\)/);
+  const limit = pace.settings(null, { env: { KEYFLIP_SWITCH_ON_LIMIT: '1' } });
+  assert.strictEqual(limit.runToLimit, true);
+  assert.strictEqual(pace.pick([row], { a: 7 }, { settings: limit, nowMs: NOW }).account, 'a');
+  assert.strictEqual(
+    pace.pick([row], { a: 7 }, { settings: limit, nowMs: NOW, strategy: 'use-it-or-lose-it' }).account,
+    'a',
+  );
+  const off = pace.settings(null, { env: { KEYFLIP_SWITCH_ON_LIMIT: '0' } });
+  assert.strictEqual(off.runToLimit, false);
+  assert.strictEqual(pace.pick([row], { a: 1 }, { settings: off, nowMs: NOW }).account, null);
+});

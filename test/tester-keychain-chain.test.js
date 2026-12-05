@@ -102,7 +102,7 @@ test('K7: the cleanup script names only a1,a2,a9,h and never queries kiro-api:* 
 
 test(
   'K7 run: --dry-run with a stand-in security touches only the four names',
-  { skip: process.platform === 'win32' },
+  { skip: process.platform === 'win32' && 'POSIX-only: shell cleanup script' },
   function () {
     const d = tmp();
     try {
@@ -129,12 +129,14 @@ test(
 
 test(
   'K4: the fixed-path helper is not rebuilt for the same source and is rebuilt once when the source changes',
-  { skip: !darwin },
-  function () {
+  { skip: !darwin && 'macOS-only: fixed-path keychain helper' },
+  function (t) {
     const d = tmp();
     try {
       const kc = path.join(d, 'k.keychain-db');
-      spawnSync('/usr/bin/security', ['create-keychain', '-p', 'x', kc]);
+      const made = spawnSync('/usr/bin/security', ['create-keychain', '-p', 'x', kc]);
+      // The kit gate sandbox cannot run `security`: the test needs a real throwaway keychain, so it is skipped there.
+      if (made.status !== 0) return t.skip('no throwaway keychain can be created here (security does not run)');
       const env = {
         KEYFLIP_CONFIG_DIR: path.join(d, 'cfg'),
         KEYFLIP_VCS: 'off',

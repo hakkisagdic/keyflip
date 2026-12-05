@@ -8,7 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { makeCtx } from './helpers.js';
+import { makeCtx, psSkipReason } from './helpers.js';
 import * as runner from '../src/runner.js';
 import * as ledger from '../src/ledger.js';
 import * as kfstate from '../src/kfstate.js';
@@ -17,6 +17,10 @@ import * as mcp from '../src/mcp.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 const POSIX = process.platform !== 'win32';
+// The runner proves a recorded pid is still its own with `ps`. Where `ps` cannot be executed at all (the kit gate
+// sandbox denies it) a runner never reports itself as serving, so the tests that start a real one are skipped
+// there, with the reason in the output, instead of waiting out their timeout.
+const NEEDS_PS = POSIX ? psSkipReason() : 'POSIX-only: runner process groups';
 
 function sleep(ms) {
   return new Promise(function (r) {
@@ -105,7 +109,7 @@ function cleanupJobs(t, ctx) {
 
 // A detached `sleep` the test owns: its own group, killed by pid in t.after.
 function ownSleep(t, secs) {
-  const c = spawn('sleep', [String(secs || 30)], { detached: true, stdio: 'ignore' });
+  const c = spawn('sleep', [String(secs || 600)], { detached: true, stdio: 'ignore' });
   t.after(function () {
     if (alive(c.pid)) process.kill(c.pid, 'SIGKILL');
   });
@@ -127,7 +131,7 @@ function fakeJob(ctx, fields) {
       tool: 'script',
       ownerName: 'fake',
       label: null,
-      cmd: ['sleep', '30'],
+      cmd: ['sleep', '600'],
       cwd: ctx.home,
       log: null,
       critical: false,
@@ -154,7 +158,7 @@ function jobKinds(ctx, id) {
 
 test(
   'a job started from a short-lived parent keeps running after it exits, under the runner, in its own group',
-  { skip: !POSIX },
+  { skip: NEEDS_PS },
   async function (t) {
     const ctx = makeCtx();
     cleanupJobs(t, ctx);
@@ -213,12 +217,12 @@ test(
 
 test(
   'a restarted runner re-adopts a live job and closes one that died meanwhile as lost',
-  { skip: !POSIX },
+  { skip: NEEDS_PS },
   async function (t) {
     const ctx = makeCtx();
     cleanupJobs(t, ctx);
     const a = await startRunner(t, ctx);
-    const job = await runner.submit(ctx, { owner: 'script:adopt', cmd: ['sleep', '30'], cwd: ctx.home });
+    const job = await runner.submit(ctx, { owner: 'script:adopt', cmd: ['sleep', '600'], cwd: ctx.home });
     assert.strictEqual(job.state, 'running');
     await stopRunner(a);
     assert.ok(alive(job.pid), 'the job survives the runner stopping');
@@ -271,24 +275,24 @@ test(
   },
 );
 
-test('stop signals only the recorded process group, and refuses a reused pid', { skip: !POSIX }, async function (t) {
+test('stop signals only the recorded process group, and refuses a reused pid', { skip: NEEDS_PS }, async function (t) {
   const ctx = makeCtx();
   const mine = ownSleep(t);
   const other = ownSleep(t);
-  await until(() => psOf(mine.pid) && psOf(other.pid), 3000, 'the sleeps');
+  await until(() => psOf(mine.pid) && psOf(other.pid), 60000, 'the sleeps');
   const rec = fakeJob(ctx, { pid: mine.pid, pgid: mine.pid });
   const calls = [];
   const kill = function (pid, sig) {
     calls.push([pid, sig]);
     return process.kill(pid, sig);
   };
-  const r = await runner.stop(ctx, rec.id, { graceMs: 3000 }, { kill: kill });
+  const r = await runner.stop(ctx, rec.id, { graceMs: 60000 }, { kill: kill });
   assert.strictEqual(r.stopped, true);
   assert.ok(calls.length >= 1);
   calls.forEach(function (c) {
     assert.strictEqual(c[0], -mine.pid, 'only the recorded group is signalled');
   });
-  await until(() => !alive(mine.pid), 3000, 'the job to end');
+  await until(() => !alive(mine.pid), 60000, 'the job to end');
   assert.ok(alive(other.pid), 'a process outside the group is untouched');
   // No runner: stop closes the record itself, one job.stop and one job.exit.
   assert.strictEqual(runner.readJob(ctx, rec.id).state, 'exited');
@@ -306,7 +310,7 @@ test('stop signals only the recorded process group, and refuses a reused pid', {
 
 test(
   'critical sections (flag, enter/leave, a lock made by the job tree) are reported by keyflip state',
-  { skip: !POSIX },
+  { skip: !POSIX && 'POSIX-only: runner process groups' },
   async function (t) {
     const ctx = makeCtx();
     const lockDir = path.join(ctx.home, 'locks');
@@ -486,7 +490,7 @@ test('MCP: the runner, ledger and state tools are listed; start and stop need co
 
 test(
   'a stale runner.json (crashed runner, pid reused) does not count as a serving runner',
-  { skip: !POSIX },
+  { skip: !POSIX && 'POSIX-only: runner process groups' },
   async function (t) {
     const ctx = makeCtx();
     const other = ownSleep(t);
@@ -527,7 +531,7 @@ test('a request the runner does not pick up is withdrawn: the queue file (and it
 
 test(
   'stop refuses a group whose leader has exited unless forced, then signals only that group',
-  { skip: !POSIX },
+  { skip: !POSIX && 'POSIX-only: runner process groups' },
   async function (t) {
     const ctx = makeCtx();
     // A leader that leaves a member behind in its own group, then exits.
@@ -601,33 +605,37 @@ test('FAB-2223: --env needs KEY=VALUE and refuses the login and API-key names', 
     assert.ok(!/sk-x/.test(r.out.failed), 'the value is never echoed');
   }
 });
-test('FAB-2223: --env KEY=VALUE reaches the job (and the value is not in the job record)', async function (t) {
-  const ctx = makeCtx();
-  cleanupJobs(t, ctx);
-  await startRunner(t, ctx);
-  const r = runIo();
-  await runnercli.runCli(
-    ctx,
-    [
-      '--owner',
-      'script:env',
-      '--env',
-      'KF_E2E_PROBE=hello42',
-      '--',
-      process.execPath,
-      '-e',
-      'console.log(process.env.KF_E2E_PROBE)',
-    ],
-    r.io,
-  );
-  assert.strictEqual(r.out.failed, null);
-  const id = r.out.printed[0];
-  let rec;
-  for (let i = 0; i < 100; i++) {
-    rec = runner.status(ctx, id);
-    if (rec.state !== 'running' && rec.state !== 'queued') break;
-    await new Promise((res) => setTimeout(res, 50));
-  }
-  assert.ok(fs.readFileSync(rec.log, 'utf8').indexOf('hello42') !== -1, 'the job saw the variable');
-  assert.ok(JSON.stringify(rec).indexOf('hello42') === -1, 'the value is not recorded');
-});
+test(
+  'FAB-2223: --env KEY=VALUE reaches the job (and the value is not in the job record)',
+  { skip: NEEDS_PS },
+  async function (t) {
+    const ctx = makeCtx();
+    cleanupJobs(t, ctx);
+    await startRunner(t, ctx);
+    const r = runIo();
+    await runnercli.runCli(
+      ctx,
+      [
+        '--owner',
+        'script:env',
+        '--env',
+        'KF_E2E_PROBE=hello42',
+        '--',
+        process.execPath,
+        '-e',
+        'console.log(process.env.KF_E2E_PROBE)',
+      ],
+      r.io,
+    );
+    assert.strictEqual(r.out.failed, null);
+    const id = r.out.printed[0];
+    let rec;
+    for (let i = 0; i < 100; i++) {
+      rec = runner.status(ctx, id);
+      if (rec.state !== 'running' && rec.state !== 'queued') break;
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    assert.ok(fs.readFileSync(rec.log, 'utf8').indexOf('hello42') !== -1, 'the job saw the variable');
+    assert.ok(JSON.stringify(rec).indexOf('hello42') === -1, 'the value is not recorded');
+  },
+);

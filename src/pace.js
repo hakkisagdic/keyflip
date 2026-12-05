@@ -45,6 +45,7 @@ import * as _resetread from './resetread.js';
 import * as _history from './history.js';
 import * as _accountdir from './accountdir.js';
 import * as _dupcred from './dupcred.js';
+import * as _ledger from './ledger.js';
 import { atomicWrite } from './fsutil.js';
 
 const RECS = ['take more', 'normal', 'slow down', 'rest', 'unknown'];
@@ -60,7 +61,17 @@ const DEFAULTS = {
   burnWindowHours: 24,
   startHoldSeconds: 120,
   rateBackoffSeconds: 120,
+  // A spent-quota mark that no reading backs up (a reading newer than the mark shows every pool that
+  // gates the job below the stop line) rests the account only this long, doubling for each further
+  // hit on the same account inside probeResetHours, never past the mark's own untilMs.
+  probeMinutes: 15,
+  probeResetHours: 6,
 };
+const STANDSTILL_FILE = 'pace-standstill.json';
+const STANDSTILL_EVERY_MS = 30 * 60 * 1000;
+const MATCHED_MAX = 200;
+const SAFE_SESSION = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const SAFE_ENTRYPOINT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 
 function cfgNum(ctx, key, def) {
   try {
@@ -100,7 +111,17 @@ function settings(ctx, opts) {
             ? cfgNum(ctx, 'pace.' + k, DEFAULTS[k])
             : DEFAULTS[k];
   });
+  s.runToLimit = limitMode;
   return s;
+}
+
+// How many jobs one account carries at once. Run-to-limit mode (pace.switchOnLimit, FAB-2122) has no
+// safe-rate cap: the account is meant to reach its real limit, so "slow down" must not hold the second
+// job back; the caller's own slots bound the concurrency there.
+function jobCap(row, s) {
+  if (s && s.runToLimit) return Infinity;
+  const per = (s && s.jobBurnPctPerHour) || DEFAULTS.jobBurnPctPerHour;
+  return row.recommendation === 'slow down' ? 1 : Math.max(1, Math.floor((row.safeRatePerHour || 0) / per));
 }
 
 // The pick strategy: an explicit one (flag / deps) when valid, else config pace.strategy, else 'pace'.
@@ -161,9 +182,10 @@ function readState(ctx) {
       starts: Array.isArray(j.starts) ? j.starts : [],
       spent: j.spent && typeof j.spent === 'object' ? j.spent : {},
       rate: j.rate && typeof j.rate === 'object' ? j.rate : {},
+      hits: j.hits && typeof j.hits === 'object' && !Array.isArray(j.hits) ? j.hits : {},
     };
   } catch {
-    return { starts: [], spent: {}, rate: {} };
+    return { starts: [], spent: {}, rate: {}, hits: {} };
   }
 }
 
@@ -195,6 +217,16 @@ function pruneState(st, nowMs, s, alive) {
   Object.keys(st.rate).forEach(function (a) {
     if (!(st.rate[a] && st.rate[a].untilMs > nowMs)) delete st.rate[a];
   });
+  // Quota hits per account (ms), kept for probeResetHours: they set the probe window of the next mark.
+  if (!st.hits || typeof st.hits !== 'object') st.hits = {};
+  const keepMs = (typeof s.probeResetHours === 'number' ? s.probeResetHours : DEFAULTS.probeResetHours) * HOUR_MS;
+  Object.keys(st.hits).forEach(function (a) {
+    const xs = (Array.isArray(st.hits[a]) ? st.hits[a] : []).filter(function (t) {
+      return typeof t === 'number' && t <= nowMs && nowMs - t < keepMs;
+    });
+    if (xs.length) st.hits[a] = xs;
+    else delete st.hits[a];
+  });
   return st;
 }
 
@@ -203,27 +235,140 @@ function pruneState(st, nowMs, s, alive) {
 // 'quota' (a spent 5 h / weekly / model pool), 'rate' (requests per minute) or null. Only Claude's own
 // error lines count, so a job whose output merely mentions "limit reached" or "resets at" is not
 // mistaken for a spent account. Quota wins when a line carries both.
-function classify429(text) {
-  const s = String(text || '');
-  if (!s) return null;
-  if (
-    /Claude AI usage limit reached|You(?:'ve| have) (?:hit|reached) your (?:weekly |5-hour |session |opus |fable |sonnet )?(?:usage )?limit|(?:usage|weekly|5-hour) limit reached|"type"\s*:\s*"rate_limit_error"[^\n]{0,200}(?:usage limit|quota)/i.test(
-      s,
-    )
-  )
-    return 'quota';
-  if (
-    /API Error:?\s*429|"type"\s*:\s*"rate_limit_error"|"type"\s*:\s*"overloaded_error"|429 Too Many Requests/i.test(s)
-  )
-    return 'rate';
+const QUOTA_RES_429 = [
+  /Claude AI usage limit reached/i,
+  /You(?:'ve| have) (?:hit|reached) your (?:weekly |5-hour |session |opus |fable |sonnet )?(?:usage )?limit/i,
+  /(?:usage|weekly|5-hour) limit reached/i,
+];
+// A rate_limit_error body that names a usage limit or quota is a spent pool, unless it is the per-minute
+// kind ("60 requests per minute quota"): that one is a rate limit, paced on the same account.
+const RLE_QUOTA = /"type"\s*:\s*"rate_limit_error"[^\n]{0,200}?(?:usage limit|quota)/gi;
+const PER_MINUTE = /per[ -]?minute|per min\b|\/min\b|requests per|tokens per|\b[RT]PM\b/i;
+const RATE_RES_429 = [
+  /API Error:?\s*429/i,
+  /"type"\s*:\s*"rate_limit_error"/i,
+  /"type"\s*:\s*"overloaded_error"/i,
+  /429 Too Many Requests/i,
+];
+
+// The first spent-pool match in s: { index, text } | null.
+function rleQuotaMatch(s) {
+  RLE_QUOTA.lastIndex = 0;
+  let m;
+  while ((m = RLE_QUOTA.exec(s))) {
+    // the whole message the match sits in (up to its closing quote or 300 characters)
+    const tail = s.slice(m.index, m.index + 300);
+    if (!PER_MINUTE.test(tail)) return { index: m.index, text: m[0] };
+  }
   return null;
 }
 
+function firstMatch(s, res) {
+  let best = null;
+  res.forEach(function (re) {
+    const m = re.exec(s);
+    if (m && (best === null || m.index < best.index)) best = { index: m.index, text: m[0] };
+  });
+  return best;
+}
+
+// -> { kind: 'quota'|'rate', index, text } | null
+function limitMatch(text) {
+  const s = String(text || '');
+  if (!s) return null;
+  const q = firstMatch(s, QUOTA_RES_429) || rleQuotaMatch(s);
+  if (q) return Object.assign({ kind: 'quota' }, q);
+  const r = firstMatch(s, RATE_RES_429);
+  if (r) return Object.assign({ kind: 'rate' }, r);
+  return null;
+}
+
+function classify429(text) {
+  const m = limitMatch(text);
+  return m ? m.kind : null;
+}
+
+// The evidence line for a match at `index` in `text`: the line it sits in, through keyflip's secret and
+// personal-data redaction (the ledger's scrub: token shapes, opaque credential runs, e-mail addresses),
+// then cut to MATCHED_MAX characters around the match. The whole line is redacted BEFORE it is cut, so a
+// token cut in half can never slip past the redactor.
+function evidenceLine(text, index, needle) {
+  const s = String(text || '');
+  if (!s) return null;
+  const at = typeof index === 'number' && index >= 0 ? Math.min(index, s.length) : 0;
+  const start = s.lastIndexOf('\n', at) + 1;
+  let end = s.indexOf('\n', at);
+  if (end === -1) end = s.length;
+  const line = _ledger.scrub(s.slice(start, end), null, end - start + 64) || '';
+  let pos = needle ? line.indexOf(needle) : -1;
+  if (pos === -1) pos = Math.min(at - start, line.length);
+  const from = Math.max(0, Math.min(pos - 60, line.length - MATCHED_MAX));
+  return line.slice(from, from + MATCHED_MAX).trim() || null;
+}
+
+// A caller-given evidence string (a proof, a matched line) made safe to store: redacted and capped.
+function safeMatched(v) {
+  if (v === null || v === undefined || v === '') return null;
+  // redacted whole (never cut before the redactor runs), then the first MATCHED_MAX characters
+  return evidenceLine(String(v).replace(/[\r\n]+/g, ' '), 0, null);
+}
+
+function safeSession(v) {
+  return typeof v === 'string' && SAFE_SESSION.test(v) ? v : null;
+}
+
+function safeEntrypoint(v) {
+  return typeof v === 'string' && SAFE_ENTRYPOINT.test(v) ? v : null;
+}
+
+// One ledger reason that carries a mark's evidence; the matched text goes last (the reason is capped).
+function evidenceReason(prefix, mark) {
+  const m = mark || {};
+  const parts = [prefix];
+  if (m.source) parts.push('source ' + m.source);
+  if (m.sessionId) parts.push('session ' + m.sessionId);
+  if (m.entrypoint) parts.push('entrypoint ' + m.entrypoint);
+  if (m.matched) parts.push('matched: ' + m.matched);
+  return parts.join('; ');
+}
+
+// How long a writer waits for the pick lock (pace-pick) before it gives up with ELOCKED. Every
+// `keyflip run --account auto` takes it up to three times (reserve, attach, release), and N starts in the
+// same second on a loaded machine queue behind each other: a fixed 15 s was too short (5 Dec 2026: five
+// lanes opened at once at load ~90 and one start failed). KEYFLIP_PICK_LOCK_WAIT_MS sets it in ms; a
+// number outside 1000..300000 is clamped to that range, anything that is not a whole number of ms (empty,
+// "abc", "-5", "1.5") gives the default. A lock whose holder died is reclaimed at once (lock.js), so a
+// longer wait only matters while a live holder is slow.
+const PICK_LOCK_WAIT_DEFAULT_MS = 60000;
+const PICK_LOCK_WAIT_MIN_MS = 1000;
+const PICK_LOCK_WAIT_MAX_MS = 300000;
+
+function pickLockWaitMs(env) {
+  const raw = (env || process.env).KEYFLIP_PICK_LOCK_WAIT_MS;
+  const v = raw === undefined || raw === null ? '' : String(raw).trim();
+  if (!/^[0-9]+$/.test(v)) return PICK_LOCK_WAIT_DEFAULT_MS;
+  const n = Number(v);
+  if (!isFinite(n)) return PICK_LOCK_WAIT_DEFAULT_MS;
+  return Math.min(PICK_LOCK_WAIT_MAX_MS, Math.max(PICK_LOCK_WAIT_MIN_MS, n));
+}
+
 // Every writer of pace-state.json takes the same lock as the picker, so a reservation or a 429 mark
-// is never lost to a concurrent read-modify-write.
+// is never lost to a concurrent read-modify-write. A wait that runs out throws the lock's ELOCKED error,
+// tagged with the resource and the wait, so `keyflip run --account` can tell "the queue is full now"
+// (try again) from a real failure. deps.lock (tests) replaces lock.js; deps.env replaces process.env.
 async function withStateLock(ctx, fn, deps) {
   const lock = (deps && deps.lock) || (await import('./lock.js'));
-  const held = await lock.acquire(ctx.configDir, { resource: 'pace-pick', timeoutMs: 15000 });
+  const waitMs = pickLockWaitMs(deps && deps.env);
+  let held;
+  try {
+    held = await lock.acquire(ctx.configDir, { resource: 'pace-pick', timeoutMs: waitMs });
+  } catch (e) {
+    if (e && e.code === 'ELOCKED') {
+      e.resource = 'pace-pick';
+      e.waitedMs = waitMs;
+    }
+    throw e;
+  }
   try {
     return await fn();
   } finally {
@@ -232,32 +377,84 @@ async function withStateLock(ctx, fn, deps) {
 }
 
 // Record a 429 against an account. quota -> rests until untilMs (the pool's reset when known, else
-// the 5 h window); rate -> no new start on it for rateBackoffSeconds.
+// the 5 h window), or only for a probe window when a newer reading contradicts it (paceOne); rate -> no
+// new start on it for rateBackoffSeconds. The evidence travels with the mark: opts.source (who saw it),
+// opts.matched (the text that matched, redacted and cut to 200 characters), opts.sessionId and
+// opts.entrypoint (the Claude Code session and surface it came from).
 async function noteLimit(ctx, account, kind, opts) {
   opts = opts || {};
   const s = settings(ctx, opts);
   const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
   if (!_profiles.isValidName(account)) throw new Error("invalid account name: '" + account + "'");
   if (kind !== 'quota' && kind !== 'rate') throw new Error("kind must be 'quota' or 'rate'");
+  const evidence = {
+    source: opts.source || null,
+    matched: safeMatched(opts.matched),
+    sessionId: safeSession(opts.sessionId),
+    entrypoint: safeEntrypoint(opts.entrypoint),
+  };
   return withStateLock(ctx, async function () {
     const st = pruneState(readState(ctx), nowMs, s);
+    let mark;
     if (kind === 'quota') {
       const until = msOf(opts.untilMs) || nowMs + 5 * HOUR_MS;
-      st.spent[account] = { untilMs: until, at: new Date(nowMs).toISOString(), source: opts.source || null };
+      const earlier = (st.hits[account] || []).slice();
+      mark = Object.assign({ untilMs: until, at: new Date(nowMs).toISOString() }, evidence, {
+        earlierHits: earlier.length,
+      });
+      st.spent[account] = mark;
+      st.hits[account] = earlier.concat([nowMs]).slice(-32);
     } else {
-      st.rate[account] = {
-        untilMs: nowMs + s.rateBackoffSeconds * 1000,
-        at: new Date(nowMs).toISOString(),
-        source: opts.source || null,
-      };
+      mark = Object.assign(
+        { untilMs: nowMs + s.rateBackoffSeconds * 1000, at: new Date(nowMs).toISOString() },
+        evidence,
+      );
+      st.rate[account] = mark;
     }
     writeState(ctx, st);
-    return {
-      account: account,
-      kind: kind,
-      until: new Date(kind === 'quota' ? st.spent[account].untilMs : st.rate[account].untilMs).toISOString(),
-    };
+    return Object.assign({ account: account, kind: kind, until: new Date(mark.untilMs).toISOString() }, evidence);
   });
+}
+
+// Remove the spent and rate marks (and the quota-hit history) of one account, or of every account
+// (account null). Under the same lock as every other writer. -> { removed: [{account, kind, at, until,
+// source}] }
+async function clearMarks(ctx, account, opts) {
+  opts = opts || {};
+  if (account !== null && !_profiles.isValidName(account)) throw new Error("invalid account name: '" + account + "'");
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const s = settings(ctx, opts);
+  return withStateLock(
+    ctx,
+    async function () {
+      const st = pruneState(readState(ctx), nowMs, s);
+      const removed = [];
+      const take = function (bag, kind) {
+        Object.keys(bag)
+          .sort()
+          .forEach(function (a) {
+            if (account !== null && a !== account) return;
+            const m = bag[a] || {};
+            removed.push({
+              account: a,
+              kind: kind,
+              at: m.at || null,
+              until: typeof m.untilMs === 'number' ? new Date(m.untilMs).toISOString() : null,
+              source: m.source || null,
+            });
+            delete bag[a];
+          });
+      };
+      take(st.spent, 'quota');
+      take(st.rate, 'rate');
+      Object.keys(st.hits).forEach(function (a) {
+        if (account === null || a === account) delete st.hits[a];
+      });
+      writeState(ctx, st);
+      return { removed: removed };
+    },
+    opts,
+  );
 }
 
 // ---- burn rate from the usage history ---------------------------------------------------------------
@@ -418,6 +615,63 @@ async function readAccounts(ctx, opts) {
 
 // ---- the model --------------------------------------------------------------------------------------
 
+// What a spent-quota mark means against the account's reading. Pure.
+//   unreadable    no usage reading at all: the mark rests the account until untilMs (as before)
+//   unverified    the reading is older than the mark (or has no time): rests until untilMs
+//   corroborated  a reading taken at or after the mark shows a gating pool (weekly, 5 h, or the job's
+//                 weekly:<model> pool) at or over the stop line: rests until untilMs
+//   probing       a reading newer than the mark shows every gating pool below the stop line: rests only
+//                 until probeUntil = at + probeMinutes * 2^earlierHits, never past untilMs
+//   lifted        the same, after probeUntil: the reading wins and the mark no longer rests the account
+// -> { view (the JSON row's mark), rests: boolean, why: string }
+function markView(spent, r, o, s) {
+  const atMs = msOf(spent.at);
+  const untilMs = typeof spent.untilMs === 'number' ? spent.untilMs : null;
+  const view = {
+    kind: 'quota',
+    at: spent.at || null,
+    until: untilMs !== null ? new Date(untilMs).toISOString() : null,
+    source: spent.source || null,
+    matched: spent.matched || null,
+    sessionId: spent.sessionId || null,
+    entrypoint: spent.entrypoint || null,
+    earlierHits: typeof spent.earlierHits === 'number' ? spent.earlierHits : 0,
+    status: 'unverified',
+    probeUntil: null,
+  };
+  const base = 'a job hit a spent-quota 429 at ' + spent.at;
+  if (r.used === null || r.used === undefined) {
+    view.status = 'unreadable';
+    return { view: view, rests: true, why: base };
+  }
+  const readMs = msOf(r.readAt);
+  if (readMs === null || atMs === null || readMs < atMs) return { view: view, rests: true, why: base };
+  let over = r.used >= s.hardStopPct || (typeof r.fiveHour === 'number' && r.fiveHour >= s.hardStopPct);
+  if (!over && o.model)
+    over = (r.pools || []).some(function (p) {
+      return poolGatesModel(p.pool, o.model) && typeof p.used === 'number' && p.used >= s.hardStopPct;
+    });
+  if (over) {
+    view.status = 'corroborated';
+    return { view: view, rests: true, why: base + ' (a reading since confirms it)' };
+  }
+  if (readMs === atMs) return { view: view, rests: true, why: base };
+  const probeMin = typeof s.probeMinutes === 'number' ? s.probeMinutes : DEFAULTS.probeMinutes;
+  const windowMs = probeMin * 60000 * Math.pow(2, Math.min(view.earlierHits, 16));
+  const probeUntil = untilMs !== null ? Math.min(atMs + windowMs, untilMs) : atMs + windowMs;
+  view.probeUntil = new Date(probeUntil).toISOString();
+  if (o.nowMs < probeUntil) {
+    view.status = 'probing';
+    return {
+      view: view,
+      rests: true,
+      why: base + '; a newer reading (' + r.readAt + ') shows room, so it rests only until ' + view.probeUntil,
+    };
+  }
+  view.status = 'lifted';
+  return { view: view, rests: false, why: null };
+}
+
 /**
  * Pace one reading. Pure.
  * @param {any} r a reading (readAccounts)
@@ -450,15 +704,27 @@ function paceOne(r, o, s) {
     readAt: r.readAt || null,
     source: r.source || null,
   };
+  const mark = o.spent ? markView(o.spent, r, o, s) : null;
+  if (mark) row.mark = mark.view;
+  if (o.rate)
+    row.rateMark = {
+      kind: 'rate',
+      at: o.rate.at || null,
+      until: typeof o.rate.untilMs === 'number' ? new Date(o.rate.untilMs).toISOString() : null,
+      source: o.rate.source || null,
+      matched: o.rate.matched || null,
+      sessionId: o.rate.sessionId || null,
+      entrypoint: o.rate.entrypoint || null,
+    };
   if (r.used === null || r.used === undefined) {
     // A one-year token carries no profile scope, so its usage endpoint cannot be read: say that.
     row.reason =
       r.login === 'long-lived'
         ? 'long-lived token, usage unreadable'
         : 'no usage reading (' + (r.status || 'unknown') + ')';
-    if (o.spent) {
+    if (mark && mark.rests) {
       row.recommendation = 'rest';
-      row.reason = 'a job hit a spent-quota 429 at ' + o.spent.at;
+      row.reason = mark.why;
     }
     return row;
   }
@@ -476,7 +742,7 @@ function paceOne(r, o, s) {
         rests.push(p.pool + ' pool at ' + p.used + '%');
     });
   }
-  if (o.spent) rests.push('a job hit a spent-quota 429 at ' + o.spent.at);
+  if (mark && mark.rests) rests.push(mark.why);
   if (row.hoursToReset !== null) {
     const hrs = Math.max(row.hoursToReset, 0.25);
     row.safeRatePerHour = round(Math.max(0, left - s.reservePct) / hrs, 3);
@@ -515,6 +781,8 @@ function paceOne(r, o, s) {
     row.reason = 'on pace (safe rate ' + row.safeRatePerHour + '%/h)';
   }
   if (o.rate) row.reason += '; per-minute rate limit until ' + new Date(o.rate.untilMs).toISOString();
+  if (mark && !mark.rests)
+    row.reason += '; the spent-quota mark of ' + o.spent.at + ' is lifted (a newer reading shows room)';
   return row;
 }
 
@@ -587,8 +855,7 @@ function pick(rows, load, opts) {
     const rate = st.rate && st.rate[r.account];
     if (rate && rate.untilMs > nowMs) return skipped.push(r.account + ': per-minute rate limit, pacing');
     const running = load[r.account] || 0;
-    const cap =
-      r.recommendation === 'slow down' ? 1 : Math.max(1, Math.floor((r.safeRatePerHour || 0) / s.jobBurnPctPerHour));
+    const cap = jobCap(r, s);
     if (running >= cap)
       return skipped.push(r.account + ': ' + running + ' job(s) already at its safe rate (cap ' + cap + ')');
     const sc = (r.score || 0) / (running + 1) - ORDER[r.recommendation] * 1e-6;
@@ -634,8 +901,7 @@ function eligible(rows, load, opts) {
     const rate = st.rate && st.rate[r.account];
     if (rate && rate.untilMs > nowMs) return skipped.push(r.account + ': per-minute rate limit, pacing');
     const running = load[r.account] || 0;
-    const cap =
-      r.recommendation === 'slow down' ? 1 : Math.max(1, Math.floor((r.safeRatePerHour || 0) / s.jobBurnPctPerHour));
+    const cap = jobCap(r, s);
     if (running >= cap)
       return skipped.push(r.account + ': ' + running + ' job(s) already at its safe rate (cap ' + cap + ')');
     ok.push({ row: r, running: running });
@@ -832,18 +1098,65 @@ async function defaultDesktop(ctx) {
   }
 }
 
+function dirMtimeMs(dir) {
+  try {
+    return fs.statSync(dir).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+// The running jobs, read before the pick lock. runner.list reads every job record on disk (finished
+// ones too: about 1,800 files, ~40 ms at load 50 on the owner's machine, 5 Dec 2026), which is most of
+// what the lock was held for. -> { dir, mtimeMs, takenAtMs, jobs } | null
+async function jobsSnapshot(ctx) {
+  let runner;
+  try {
+    runner = await import('./runner.js');
+  } catch {
+    return null;
+  }
+  const dir = path.join(runner.runnerDir(ctx), 'jobs');
+  const takenAtMs = Date.now();
+  const mtimeMs = dirMtimeMs(dir);
+  let jobs;
+  try {
+    jobs = runner.list(ctx, { running: true });
+  } catch {
+    jobs = [];
+  }
+  return { dir: dir, mtimeMs: mtimeMs, takenAtMs: takenAtMs, jobs: jobs };
+}
+
+// Inside the lock: the snapshot is still the truth when no job record was written since it was taken.
+// Every record write is a temp file renamed into the jobs directory (fsutil.atomicWrite), so the
+// directory's mtime moves with each one. A write in the same timestamp tick as the snapshot could hide on
+// a coarse file system, so the snapshot counts only when the last write was at least a second before it.
+// An attached run (`--attach`) writes no job record, so a burst of those keeps the snapshot.
+function snapshotCurrent(snap) {
+  if (!snap) return false;
+  const m = dirMtimeMs(snap.dir);
+  if (m !== snap.mtimeMs) return false;
+  return m === null || m <= snap.takenAtMs - 1000;
+}
+
 // Pick and reserve under one lock, so two `keyflip run --account auto` started in the same second do
-// not both land on the same account. The readings are taken before the lock; the state, the jobs and
-// the pick inside it. The reservation counts as a running job until the runner records the job
-// (release with its id) or startHoldSeconds pass.
+// not both land on the same account. The readings and the running jobs are taken before the lock; the
+// state and the pick inside it (the jobs are read again inside only when a job record was written since
+// the snapshot). The reservation counts as a running job until the runner records the job (release with
+// its id) or startHoldSeconds pass. A pick that finds no account is never silent: one notification
+// (standstill) at most every 30 minutes. deps.jobs (tests) replaces both reads.
 async function reserve(ctx, deps) {
   deps = deps || {};
   const g = await gather(ctx, deps);
-  return withStateLock(
+  const snap = deps.jobs ? null : await jobsSnapshot(ctx);
+  const r = await withStateLock(
     ctx,
     async function () {
-      const p = await decide(ctx, g, Object.assign({}, deps, { state: undefined }));
-      if (!p.next.account) return { account: null, reason: p.next.reason, pace: p };
+      const jobs = deps.jobs || (snapshotCurrent(snap) ? snap.jobs : await defaultJobs(ctx));
+      const p = await decide(ctx, g, Object.assign({}, deps, { state: undefined, jobs: jobs }));
+      if (!p.next.account)
+        return { account: null, reason: p.next.reason, pace: p, notify: claimStandstill(ctx, g.nowMs, deps) };
       const st = pruneState(readState(ctx), g.nowMs, g.settings);
       const token = g.nowMs.toString(36) + '-' + process.pid + '-' + Math.random().toString(36).slice(2, 8);
       st.starts.push({ account: p.next.account, atMs: g.nowMs, token: token, jobId: null });
@@ -852,6 +1165,65 @@ async function reserve(ctx, deps) {
     },
     deps,
   );
+  if (r.notify) await sendStandstill(ctx, r.reason, deps);
+  delete r.notify;
+  return r;
+}
+
+// ---- no silent standstill ---------------------------------------------------------------------------
+
+function standstillPath(ctx) {
+  return path.join(ctx.configDir, STANDSTILL_FILE);
+}
+
+// Is a sink there for the notification? A test seam (deps.notify) always is; else notify.json needs a
+// webhook or the desktop banner on, and the 'quota' event enabled. Never throws.
+function standstillConfigured(ctx, deps) {
+  if (deps && typeof deps.notify === 'function') return true;
+  try {
+    const p = path.join(ctx.configDir, 'notify.json');
+    if (!fs.existsSync(p)) return false;
+    const j = JSON.parse(fs.readFileSync(p, 'utf8')) || {};
+    const events = Array.isArray(j.events) ? j.events : ['quota'];
+    return !!(j.webhook || j.desktop === true) && events.indexOf('quota') !== -1;
+  } catch {
+    return false;
+  }
+}
+
+// Inside the pick lock: true (and the slot taken) when a standstill notification is due now. Never throws.
+function claimStandstill(ctx, nowMs, deps) {
+  try {
+    if (!standstillConfigured(ctx, deps)) return false;
+    let last = null;
+    try {
+      last = JSON.parse(fs.readFileSync(standstillPath(ctx), 'utf8')).lastAtMs;
+    } catch {
+      last = null;
+    }
+    if (typeof last === 'number' && nowMs >= last && nowMs - last < STANDSTILL_EVERY_MS) return false;
+    atomicWrite(
+      standstillPath(ctx),
+      JSON.stringify({ lastAtMs: nowMs, at: new Date(nowMs).toISOString() }) + '\n',
+      0o600,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// One notification through keyflip's notify path, naming each account's reason. Never throws.
+async function sendStandstill(ctx, reason, deps) {
+  const message = 'keyflip: ' + String(reason || 'no account can take a job now');
+  const payload = { message: message.length > 900 ? message.slice(0, 899) + '…' : message, kind: 'no-account' };
+  try {
+    if (deps && typeof deps.notify === 'function') return await deps.notify(ctx, 'quota', payload);
+    const notify = await import('./notify.js');
+    return await notify.send(ctx, 'quota', payload);
+  } catch {
+    return null;
+  }
 }
 
 // An attached run started: its reservation now holds the process id and counts until that process ends
@@ -968,7 +1340,13 @@ export {
   readState,
   writeState,
   classify429,
+  limitMatch,
+  evidenceLine,
+  evidenceReason,
   noteLimit,
+  clearMarks,
+  markView,
+  STANDSTILL_FILE,
   burnRates,
   readAccounts,
   gather,
@@ -983,6 +1361,11 @@ export {
   attach,
   release,
   pruneState,
+  pickLockWaitMs,
+  PICK_LOCK_WAIT_DEFAULT_MS,
+  withStateLock,
+  jobsSnapshot,
+  snapshotCurrent,
   renderText,
   bar,
   countdown,

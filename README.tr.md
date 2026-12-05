@@ -1130,7 +1130,7 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   bulur, bayat olanı değil — **gece saatinde değil, aralıkla** çalışır, çünkü günlük indeks bir gün geride
   kalırdı. Geçiş kademeli: değişmeyen bir transcript tek `stat()` demektir, yalnızca yeni ya da değişen
   parçalar gömülür, dolayısıyla bir tur saniyeler sürer. **Yerel** embedding modelini çalıştırır — bulut
-  modeli yok, kota yok — ve paylaşılan GPU'yu boğmamak için nazik varsayılanlar (`conv.embedBatch = 8`, `conv.embedPauseMs = 500`, `conv.maxEmbed = 300`; `keyflip config set` veya `--embed-batch` / `--embed-pause-ms` / `--max-embed` ile ayarlanır) kullanır. Her tur ayrıca sınırlıdır: `conv.maxRssMb` (2048 MB) veya `conv.maxRunMinutes` (120 dk) aşılınca ilerlemesini kaydedip temiz çıkar (`--max-rss-mb` / `--max-run-min`, 0 = kapalı), sonraki tur kaldığı yerden sürer ve en az 5 dakikada bir ilerleme satırı yazar. `keyflip conv status` kalan `pending` parça ve tahmini token sayısını gösterir. Durumu `--schedule-status` gösterir, `--unschedule` kaldırır; terminali açık
+  modeli yok, kota yok — ve paylaşılan GPU'yu boğmamak için nazik varsayılanlar (`conv.embedBatch = 8`, `conv.embedPauseMs = 500`, `conv.maxEmbed = 300`; `keyflip config set` veya `--embed-batch` / `--embed-pause-ms` / `--max-embed` ile ayarlanır) kullanır. Her tur ayrıca sınırlıdır: `conv.maxRssMb` (2048 MB) veya `conv.maxRunMinutes` (120 dk) aşılınca ilerlemesini kaydedip temiz çıkar (`--max-rss-mb` / `--max-run-min`, 0 = kapalı), sonraki tur kaldığı yerden sürer ve en az 5 dakikada bir ilerleme satırı yazar. Makineyi de izler: 1 dakikalık yük `conv.maxLoadFactor` (1,5) x çekirdek sayısını aşınca her toplu işten önce bekler (duraklamanın iki katı, `conv.maxBackoffMs`'e (60 sn) kadar katlanarak); yük bu sınırın iki katının üstünde `conv.loadGiveUpMin` (10) dakika kalırsa ya da makine `conv.minUptimeMin` (5) dakikadan kısa süre önce açıldıysa `backing off: load N, uptime M; next interval resumes` yazıp 0 ile çıkar (0 = ilgili denetim kapalı). `keyflip conv status` kalan `pending` parça ve tahmini token sayısını gösterir. Durumu `--schedule-status` gösterir, `--unschedule` kaldırır; terminali açık
   tutmayı severseniz ön planlı karşılığı `--watch`.
 - **`conv context` RAG giriş noktasıdır.** Karakter bütçeli (varsayılan 12.000) taşınabilir tek blok
   döndürür: kararlı başlıklar, kaynak id'leri, çalışma dizinleri ve tarihler; `--expand N` komşu
@@ -1797,6 +1797,13 @@ keyflip quota --live         # her sağlayıcı: kaynağı ve yaşıyla bir okum
   ve kısa bir rezervasyonla dağıtılır. **rest** durumundaki hesap asla
   seçilmez; okuması olmayan hesap, bilinen her hesap hızına ulaştıktan sonra
   ve tek tek kullanılır.
+- **`keyflip run --account` çıkış kodları.** `75` (EX_TEMPFAIL, sonra yeniden
+  deneyin) hiçbir şeyin başlamadığını söyler: şu an yeri olan hesap yok ya da
+  seçim sırası dolu kaldı (başka başlatmalar seçim kilidini bekleme boyunca
+  tuttu). Bekleme `KEYFLIP_PICK_LOCK_WAIT_MS` ile ayarlanır (varsayılan 60000,
+  1000..300000 aralığına sıkıştırılır; başka bir değer varsayılanı verir).
+  Kilit yalnız `pace-state.json` oku-değiştir-yaz süresince tutulur.
+  `--attach` ile diğer her kod komutun kendisinindir.
 - **İki tür 429.** Biten havuz hesabı dinlendirir, sonraki iş başka hesaba
   gider; dakikalık sınır yalnız o hesapta yeni başlatmaları iki dakika
   yavaşlatır. İkisi de biten işlerin günlüklerinden (ajan okur) ya da

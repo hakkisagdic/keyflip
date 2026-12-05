@@ -65,7 +65,7 @@ function mcpSession(home, messages, expectIds) {
     const timer = setTimeout(function () {
       child.kill();
       reject(new Error('mcp session timed out; got: ' + Object.keys(got)));
-    }, 15000);
+    }, 180000); // hang guard only: a session answers in ms, a loaded machine in seconds
     child.stdout.on('data', function (d) {
       buf += d;
       let nl;
@@ -663,7 +663,7 @@ test('MCP: unknown method -> -32601, unknown tool -> -32602, parse error -> -327
     const timer = setTimeout(function () {
       child.kill();
       reject(new Error('timeout'));
-    }, 15000);
+    }, 180000); // hang guard only: a session answers in ms, a loaded machine in seconds
     child.stdout.on('data', function (d) {
       String(d)
         .split('\n')
@@ -737,7 +737,7 @@ test('MCP handles a JSON-RPC batch, dropping the notifications from the reply ar
     const timer = setTimeout(function () {
       child.kill();
       reject(new Error('timeout'));
-    }, 15000);
+    }, 180000); // hang guard only: a session answers in ms, a loaded machine in seconds
     child.stdout.on('data', function (d) {
       buf += d;
       const nl = buf.indexOf('\n');

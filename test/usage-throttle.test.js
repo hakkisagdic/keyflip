@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url';
 import * as usage from '../src/usage.js';
 import * as autosw from '../src/autoswitch.js';
 import * as core from '../src/core.js';
+import { acquire as acquireLock } from '../src/lock.js';
 import { makeCtx, writeClaude } from './helpers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -117,6 +118,27 @@ test('the shared cache: callers with a stale cache re-read it under the lock and
   assert.strictEqual(x.a.headroom, 70);
   assert.strictEqual(y.a.headroom, 70);
   assert.strictEqual(f.calls.length, 1, 'one request for two callers');
+});
+
+test('the clock is taken again after waiting for the usage lock: a newer entry written meanwhile is fresh, not a miss', async function () {
+  const ctx = makeCtx();
+  const other = makeCtx();
+  ctx.store.setProfile('a', blob('TA'));
+  other.store.setProfile('a', blob('TA'));
+  const f = endpoint({ TA: [{ pct: 30 }] });
+  const held = await acquireLock(ctx.configDir, { resource: 'usage' });
+  // No injected clock: the call reads Date.now() at once, then blocks on the lock we hold.
+  const pending = usage.usageForProfiles(ctx, ['a'], { fetch: f, cacheTtlMs: 60000 });
+  await new Promise((r) => setTimeout(r, 15));
+  // The lock holder (started later) polled and wrote its entry stamped with ITS later clock.
+  const g = endpoint({ TA: [{ pct: 30 }] });
+  await usage.usageForProfiles(other, ['a'], { fetch: g, cacheTtlMs: 60000 });
+  fs.copyFileSync(path.join(other.configDir, '.usage-cache.json'), path.join(ctx.configDir, '.usage-cache.json'));
+  held.release();
+  const r = await pending;
+  assert.strictEqual(f.calls.length, 0, 'the waiter must not poll again');
+  assert.strictEqual(r.a.headroom, 70);
+  assert.strictEqual(r.a.cached, true);
 });
 
 test('a busy usage lock never turns into a second poll: the caller gets the last reading as pending', async function () {

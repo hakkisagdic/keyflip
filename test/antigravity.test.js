@@ -157,7 +157,7 @@ const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin',
 function runCli(home, args) {
   return spawnSync(process.execPath, [BIN].concat(args), {
     encoding: 'utf8',
-    timeout: 30000,
+    timeout: 120000,
     env: Object.assign({}, process.env, {
       HOME: home,
       USERPROFILE: home,
@@ -172,7 +172,7 @@ function runCli(home, args) {
 test(
   'antigravity remove <number>: no --force prints the plan and removes nothing; --force removes only that one',
   {
-    skip: process.platform !== 'darwin',
+    skip: process.platform !== 'darwin' && 'macOS-only: Antigravity keychain CLI',
   },
   function () {
     const home = tmpdir();

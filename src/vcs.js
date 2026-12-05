@@ -104,7 +104,7 @@ function dirExists(ctx) {
 
 function git(ctx, args, input) {
   try {
-    return run('git', ['-C', ctx.configDir].concat(args), input, { timeoutMs: 20000 });
+    return run('git', ['-C', ctx.configDir].concat(args), input, { timeoutMs: Number(process.env.KEYFLIP_VCS_GIT_TIMEOUT_MS) || 20000 });
   } catch (e) {
     return { code: 1, stdout: '', stderr: String(e && e.message) };
   }

@@ -16,6 +16,7 @@ import { fileURLToPath } from 'url';
 import * as _quotatable from './quotatable.js';
 import * as _agyusage from './agyusage.js';
 import * as _provusage from './provusage.js';
+import * as _toolusage from './toolusage.js';
 import * as _exceptions from './exceptions.js';
 import * as _history from './history.js';
 import * as _journal from './kfagent/journal.js';
@@ -330,14 +331,64 @@ async function readKiro(ctx, nowMs, deps) {
   return out;
 }
 
+// Codex rows come from two places. The API reading keyflip keeps in <configDir>/tool-usage.json (written by
+// `keyflip quota` and the daemon; the account's own usage endpoint, no model call) measures the whole account,
+// other users' spend included. The local session record (`$CODEX_HOME/sessions`) is only the last rate-limit
+// snapshot Codex itself wrote on this machine, so it is the fallback: it is used for a pool the cache has no
+// row for, and a snapshot whose window already reset is never shown as a figure (its percentage is for a
+// window that no longer exists). This function reads the cache; it makes no network call.
+function codexApiRows(ctx, nowMs) {
+  let cache = {};
+  try {
+    cache = _toolusage.readCache(ctx) || {};
+  } catch {
+    cache = {};
+  }
+  const entries = cache.codex && typeof cache.codex === 'object' ? cache.codex : {};
+  const rows = [];
+  Object.keys(entries)
+    .sort()
+    .forEach(function (slug) {
+      const e = entries[slug];
+      if (!e || typeof e !== 'object' || typeof e.used !== 'number' || !Number.isFinite(e.used)) return;
+      const readAt = isoOrNull(e.readAt);
+      const resetMs = Date.parse(isoOrNull(e.resetsAt) || '');
+      const base = {
+        source: 'codex',
+        account: slug,
+        pool: e.pool === '5h' ? '5h' : 'weekly',
+        unit: 'pct',
+        resetsAt: e.resetsAt,
+        asOf: readAt,
+        staleAfterS: 2 * 3600,
+        note: String(e.source || 'codex-api'),
+      };
+      if (Number.isFinite(resetMs) && resetMs < nowMs) {
+        // the window reset after this reading: the old figure no longer holds, so no number is shown
+        rows.push(
+          makePool(Object.assign(base, { state: 'stale', reason: 'the window reset after this reading' }), nowMs),
+        );
+        return;
+      }
+      rows.push(makePool(Object.assign(base, { used: e.used }), nowMs));
+    });
+  return rows;
+}
+
 async function readCodex(ctx, nowMs, deps) {
+  const apiRows = codexApiRows(ctx, nowMs);
+  const apiPools = {};
+  apiRows.forEach(function (r) {
+    apiPools[r.pool] = true;
+  });
   const res = await _provusage.readOne(
     ctx,
     'codex',
     Object.assign({ fetch: null, now: () => nowMs }, (deps && deps.prov) || {}),
   );
-  if (!res || !res.present) return [];
-  if (!res.windows.length)
+  if (!res || !res.present) return apiRows;
+  if (!res.windows.length) {
+    if (apiRows.length) return apiRows;
     return [
       makePool(
         {
@@ -350,22 +401,37 @@ async function readCodex(ctx, nowMs, deps) {
         nowMs,
       ),
     ];
-  return res.windows.map(function (w) {
-    return makePool(
-      {
-        source: 'codex',
-        account: 'default',
-        pool: /5|hour/i.test(w.name) ? '5h' : 'weekly',
-        used: w.usedPct,
-        unit: 'pct',
-        resetsAt: w.resetsAt,
-        asOf: (res.raw && res.raw.capturedAt) || null,
-        staleAfterS: 6 * 3600,
-        note: w.name,
-      },
-      nowMs,
-    );
+  }
+  const local = [];
+  res.windows.forEach(function (w) {
+    const pool = /5|hour/i.test(w.name) ? '5h' : 'weekly';
+    if (apiPools[pool]) return; // the API reading of the same pool wins
+    const resetMs = Date.parse(isoOrNull(w.resetsAt) || '');
+    const fields = {
+      source: 'codex',
+      account: 'default',
+      pool: pool,
+      unit: 'pct',
+      resetsAt: w.resetsAt,
+      asOf: (res.raw && res.raw.capturedAt) || null,
+      staleAfterS: 6 * 3600,
+      note: w.name,
+    };
+    if (Number.isFinite(resetMs) && resetMs < nowMs) {
+      local.push(
+        makePool(
+          Object.assign(fields, {
+            state: 'unknown',
+            reason: 'no Codex reading since its reset (the local session record is older than the reset)',
+          }),
+          nowMs,
+        ),
+      );
+      return;
+    }
+    local.push(makePool(Object.assign(fields, { used: w.usedPct }), nowMs));
   });
+  return apiRows.concat(local);
 }
 
 // The running keysmith gateway keeps its own cap meter for the failover key; when it answers, that figure wins.

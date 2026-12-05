@@ -215,7 +215,9 @@ test('K6 test categories: rejected, plan not eligible, timeout, key missing', fu
     return ak.testKey(
       ctx,
       'a1',
-      { timeoutS: 1 },
+      // only the sleeping stub is meant to hit the timer; every other mode
+      // answers at once and gets a generous limit so machine load cannot win
+      { timeoutS: mode === 'sleep' ? 1 : 60 },
       Object.assign({}, e.deps, { kiroCli: stub, env: stubEnv(ctx.home, key, mode) }),
     );
   };
@@ -269,7 +271,7 @@ test('K8 leak guard: the value appears in no result, error text, config file or 
       ak.testKey(
         ctx,
         'a1',
-        { timeoutS: 1 },
+        { timeoutS: mode === 'sleep' ? 1 : 60 },
         Object.assign({}, e.deps, { kiroCli: stub, env: stubEnv(ctx.home, mode === 'reject' ? 'other' : key, mode) }),
       ),
     );

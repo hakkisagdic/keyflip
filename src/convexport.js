@@ -14,6 +14,8 @@ import path from 'path';
 import crypto from 'crypto';
 import * as _secretscan from './secretscan.js';
 import * as _fsutil from './fsutil.js';
+import * as _images from './convimages.js';
+import * as _transcript from './transcript.js';
 
 const FORMAT = 'keyflip-conversation';
 const VERSION = 1;
@@ -130,7 +132,9 @@ function redactConversation(conv, opts) {
   const messages = (conv.messages || []).map((m) => {
     const t = _secretscan.redactLines(String(m.text || ''));
     count += t.count;
-    return { role: m.role, text: t.text, ts: m.ts || null, tools: m.tools || [] };
+    const out = { role: m.role, text: t.text, ts: m.ts || null, tools: m.tools || [] };
+    if (m.images && m.images.length) out.images = m.images;
+    return out;
   });
   return { conv: Object.assign({}, conv, { messages: messages }), redacted: count };
 }
@@ -154,6 +158,69 @@ function roleLabel(role, app) {
   if (role === 'user') return 'You';
   if (role === 'assistant') return app === 'claude' ? 'Claude' : app ? app : 'Assistant';
   return String(role || 'agent');
+}
+
+// ---- images (FAB-665) ----------------------------------------------------------------------
+
+// Read the bytes of every image the conversation references from its source transcript, under
+// the per-conversation cap. A conversation shown from the index (source gone) has none to read;
+// its labels still travel in the text. Returns the convimages.collect() result.
+function collectImages(conv, opts) {
+  opts = opts || {};
+  if (opts.images) return opts.images;
+  const want = _images.wanted(conv.messages);
+  const file = conv.source && conv.source.path;
+  return _images.collect(want.length ? file : null, want, { maxBytes: opts.imageMaxBytes });
+}
+
+function dataUris(res) {
+  const out = new Map();
+  if (!res || !res.images) return out;
+  for (const [hash, im] of res.images) out.set(hash, 'data:' + im.mediaType + ';base64,' + im.data.toString('base64'));
+  return out;
+}
+
+// Messages with each carried image's payload written back in place (JSON exports).
+function withImageData(c, res) {
+  if (!res || !res.images || !res.images.size) return c;
+  const messages = c.messages.map((m) => {
+    if (!m.images || !m.images.length) return m;
+    return Object.assign({}, m, {
+      images: m.images.map((im) => {
+        const got = im.hash && res.images.get(im.hash);
+        return got ? Object.assign({}, im, { data: got.data.toString('base64') }) : im;
+      }),
+    });
+  });
+  return Object.assign({}, c, { messages: messages });
+}
+
+function withImageFiles(c, names, prefix) {
+  if (!names || !names.size) return c;
+  const messages = c.messages.map((m) => {
+    if (!m.images || !m.images.length) return m;
+    return Object.assign({}, m, {
+      images: m.images.map((im) => {
+        const n = im.hash && names.get(im.hash);
+        return n ? Object.assign({}, im, { file: prefix + n }) : im;
+      }),
+    });
+  });
+  return Object.assign({}, c, { messages: messages });
+}
+
+function linkMap(names, prefix) {
+  const out = new Map();
+  if (names) for (const [h, n] of names) out.set(h, prefix + n);
+  return out;
+}
+
+function imageReport(res) {
+  return {
+    carried: res && res.images ? res.images.size : 0,
+    notCarried: (res && res.notCarried) || 0,
+    note: _images.notCarriedLine(res),
+  };
 }
 
 // ---- Markdown ------------------------------------------------------------------------------
@@ -193,9 +260,12 @@ function markdownOf(c, redacted, opts) {
   for (const m of c.messages) {
     lines.push('### ' + roleLabel(m.role, c.app) + (m.ts ? ' · ' + shortTs(m.ts) : ''));
     if (m.text) lines.push('', m.text);
+    const imgs = _transcript.mdImages(m, opts.imageLinks);
+    if (imgs.length) lines.push('', imgs.join('\n'));
     if (m.tools && m.tools.length) lines.push('', '_→ used ' + m.tools.join(', ') + '_');
     lines.push('');
   }
+  if (opts.imageNote) lines.push('> ' + opts.imageNote, '');
   return lines.join('\n');
 }
 
@@ -228,6 +298,7 @@ function htmlOf(c, redacted, opts) {
         (m.ts ? ' <span class="ts">' + esc(shortTs(m.ts)) + '</span>' : '') +
         '</div>' +
         (m.text ? '<div class="body">' + esc(m.text).replace(/\n/g, '<br>') + '</div>' : '') +
+        _transcript.htmlImages(m, opts.imageSrc) +
         tools +
         '</div>'
       );
@@ -547,8 +618,25 @@ function render(conv, opts) {
     throw new Error("unknown format '" + format + "' (use md, html or json)");
   }
   const r = redactConversation(conv, opts);
-  if (format === 'md') return { content: markdownOf(r.conv, r.redacted, opts), format: format, redacted: r.redacted };
-  if (format === 'html') return { content: htmlOf(r.conv, r.redacted, opts), format: format, redacted: r.redacted };
+  // Images: md links to a sidecar folder only exportOne can write (stdout keeps the labels);
+  // html and json are self-contained, so the bytes go inside them.
+  const hasImages = _images.wanted(r.conv.messages).length > 0;
+  const res = hasImages && format !== 'md' ? collectImages(conv, opts) : null;
+  const extra = hasImages ? { images: imageReport(res || opts.images) } : {};
+  if (format === 'md')
+    return Object.assign(
+      { content: markdownOf(r.conv, r.redacted, opts), format: format, redacted: r.redacted },
+      extra,
+    );
+  if (format === 'html')
+    return Object.assign(
+      {
+        content: htmlOf(r.conv, r.redacted, Object.assign({}, opts, { imageSrc: dataUris(res) })),
+        format: format,
+        redacted: r.redacted,
+      },
+      extra,
+    );
   const content =
     JSON.stringify(
       {
@@ -557,17 +645,17 @@ function render(conv, opts) {
         exportedAt: opts.now || new Date().toISOString(),
         exporter: 'keyflip',
         redactedSecrets: r.redacted,
-        conversation: r.conv,
+        conversation: withImageData(r.conv, res),
       },
       null,
       2,
     ) + '\n';
-  return { content: content, format: format, redacted: r.redacted };
+  return Object.assign({ content: content, format: format, redacted: r.redacted }, extra);
 }
 
 function exportOne(conv, opts) {
   opts = opts || {};
-  const r = render(conv, opts);
+  const format = String(opts.format || 'md').toLowerCase();
   const base = noteBase(conv);
   // `--out` may name a directory (existing, or a path written with a trailing separator) or a
   // file. Default: ./<id> <title>.<ext> in the current directory.
@@ -575,13 +663,31 @@ function exportOne(conv, opts) {
   if (opts.out) {
     const given = path.resolve(opts.out);
     const asDir = /[\\/]$/.test(String(opts.out)) || (fs.existsSync(given) && fs.statSync(given).isDirectory());
-    out = asDir ? path.join(given, base + '.' + r.format) : given;
+    out = asDir ? path.join(given, base + '.' + format) : given;
   } else {
-    out = path.join(process.cwd(), base + '.' + r.format);
+    out = path.join(process.cwd(), base + '.' + format);
   }
   if (fs.existsSync(out) && !opts.force) throw new Error('refusing to overwrite ' + out + ' (use --force)');
+  // Markdown cannot hold an image: the bytes go to `<name>.images/` beside the file, linked.
+  let ropts = opts;
+  let imagesDir = null;
+  if (format === 'md' && _images.wanted(conv.messages).length) {
+    const res = collectImages(conv, opts);
+    const stem = path.basename(out).replace(/\.md$/i, '');
+    imagesDir = path.join(path.dirname(out), stem + '.images');
+    const names = _images.writeSidecar(imagesDir, res.images);
+    ropts = Object.assign({}, opts, {
+      images: res,
+      imageLinks: linkMap(names, stem + '.images/'),
+      imageNote: _images.notCarriedLine(res),
+    });
+    if (!names.size) imagesDir = null;
+  }
+  const r = render(conv, Object.assign({}, ropts, { format: format }));
   _fsutil.atomicWrite(out, r.content, 0o600);
-  return { file: out, bytes: Buffer.byteLength(r.content), format: r.format, redacted: r.redacted };
+  const ret = { file: out, bytes: Buffer.byteLength(r.content), format: r.format, redacted: r.redacted };
+  if (r.images) ret.images = Object.assign({}, r.images, imagesDir ? { dir: imagesDir } : {});
+  return ret;
 }
 
 // ---- transfer bundle -----------------------------------------------------------------------
@@ -592,7 +698,8 @@ function continueMarkdown(conv, target, opts) {
 }
 
 // `c` is already redacted; `redacted` is the count (0 when redaction was disabled).
-function continueFrom(c, redacted, target) {
+function continueFrom(c, redacted, target, opts) {
+  opts = opts || {};
   const info = targetInfo(target);
   const lines = [
     '# Continue this conversation in ' + info.label,
@@ -618,10 +725,13 @@ function continueFrom(c, redacted, target) {
     '- messages: ' + c.counts.messages,
   ];
   if (redacted) lines.push('- secrets redacted: ' + redacted + ' (known key shapes only)');
+  if (opts.imageNote) lines.push('- images: ' + opts.imageNote);
   lines.push('', '## Transcript', '');
   for (const m of c.messages) {
     lines.push('### ' + roleLabel(m.role, c.app) + (m.ts ? ' · ' + shortTs(m.ts) : ''));
     if (m.text) lines.push('', m.text);
+    const imgs = _transcript.mdImages(m, opts.imageLinks);
+    if (imgs.length) lines.push('', imgs.join('\n'));
     if (m.tools && m.tools.length) lines.push('', '_→ used ' + m.tools.join(', ') + '_');
     lines.push('');
   }
@@ -642,6 +752,15 @@ function writeBundle(conv, target, opts) {
   fs.mkdirSync(out, { recursive: true });
   const info = targetInfo(target);
   const r = redactConversation(conv, opts);
+  // Images travel as files in `images/` (byte-identical to the source), linked from CONTINUE.md
+  // and named from conversation.json; anything not carried is said in both, never dropped silently.
+  let names = null;
+  let res = null;
+  if (_images.wanted(r.conv.messages).length) {
+    res = collectImages(conv, opts);
+    names = _images.writeSidecar(path.join(out, 'images'), res.images);
+  }
+  const imageNote = res ? _images.notCarriedLine(res) : null;
   const json = {
     format: FORMAT,
     version: VERSION,
@@ -649,9 +768,13 @@ function writeBundle(conv, target, opts) {
     exporter: 'keyflip',
     redactedSecrets: r.redacted,
     target: info.id,
-    conversation: r.conv,
+    conversation: withImageFiles(r.conv, names, 'images/'),
   };
-  const md = continueFrom(r.conv, r.redacted, info.id);
+  if (imageNote) json.imagesNotCarried = imageNote;
+  const md = continueFrom(r.conv, r.redacted, info.id, {
+    imageLinks: linkMap(names, 'images/'),
+    imageNote: imageNote,
+  });
   const conversationFile = path.join(out, 'conversation.json');
   const continueFile = path.join(out, 'CONTINUE.md');
   _fsutil.atomicWrite(conversationFile, JSON.stringify(json, null, 2) + '\n', 0o600);
@@ -668,28 +791,38 @@ function writeBundle(conv, target, opts) {
       (opts.redact === false ? 'no' : 'yes, ' + r.redacted + ' secret(s)') +
       ').',
     '- `CONTINUE.md` — the same conversation as a prompt for the target tool.',
-    '',
-    '## Import',
-    '',
-    info.note,
-    '',
-    'Native import available: ' + (info.nativeImport ? 'yes' : 'no (no documented format / not verified)'),
-    '',
-    '## Privacy',
-    '',
-    'These files contain conversation text. They are written 0600. Delete the folder when the',
-    'handoff is complete; keyflip keeps no copy.',
-    '',
-  ].join('\n');
+  ]
+    .concat(
+      names && names.size ? ['- `images/` — the ' + names.size + ' image(s) the conversation holds, as files.'] : [],
+    )
+    .concat([
+      '',
+      '## Import',
+      '',
+      info.note,
+      '',
+      'Native import available: ' + (info.nativeImport ? 'yes' : 'no (no documented format / not verified)'),
+      '',
+      '## Privacy',
+      '',
+      'These files contain conversation text. They are written 0600. Delete the folder when the',
+      'handoff is complete; keyflip keeps no copy.',
+      '',
+    ])
+    .join('\n');
   _fsutil.atomicWrite(path.join(out, 'README.md'), readme, 0o600);
-  return {
+  const files = [conversationFile, continueFile, path.join(out, 'README.md')];
+  if (names) for (const n of names.values()) files.push(path.join(out, 'images', n));
+  const ret = {
     dir: out,
     target: info.id,
     label: info.label,
     nativeImport: info.nativeImport,
-    files: [conversationFile, continueFile, path.join(out, 'README.md')],
+    files: files,
     redacted: r.redacted,
   };
+  if (res) ret.images = imageReport(res);
+  return ret;
 }
 
 // ---- capability matrix ---------------------------------------------------------------------
@@ -715,6 +848,7 @@ export {
   exportOne,
   continueMarkdown,
   writeBundle,
+  collectImages,
   noteBase,
   fold,
 };

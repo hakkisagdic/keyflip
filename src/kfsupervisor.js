@@ -152,17 +152,26 @@ async function scanEndedJobs(ctx, seen, jobs, nowMs) {
     if (!j || !j.account || j.state === 'running' || j.state === 'queued' || next[j.id]) continue;
     next[j.id] = true;
     if (j.exitCode === 0) continue;
-    const kind = pace.classify429(tailOf(j.log));
+    const tail = tailOf(j.log);
+    const m = pace.limitMatch(tail);
+    const kind = m ? m.kind : null;
     if (!kind) continue;
     try {
-      const n = await pace.noteLimit(ctx, j.account, kind, { nowMs: nowMs, source: 'job ' + j.id });
+      const n = await pace.noteLimit(ctx, j.account, kind, {
+        nowMs: nowMs,
+        source: 'job ' + j.id,
+        matched: pace.evidenceLine(tail, m.index, m.text),
+      });
       ledger.append(ctx, {
         kind: 'pace.limit',
         tool: 'claude',
         account: j.account,
         job_id: j.id,
         result: kind,
-        reason: kind === 'quota' ? 'spent pool: the next job goes elsewhere' : 'per-minute limit: pace on it',
+        reason: pace.evidenceReason(
+          kind === 'quota' ? 'spent pool: the next job goes elsewhere' : 'per-minute limit: pace on it',
+          n,
+        ),
       });
       notes.push(n);
     } catch {

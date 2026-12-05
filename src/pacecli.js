@@ -12,6 +12,7 @@ const PACE_USAGE = [
   'usage: keyflip pace [--json] [--cached] [--model M] [--pools] [--strategy pace|use-it-or-lose-it] [--next N]',
   '       keyflip pace --watch [--interval S]          (a terminal view: quota bars and reset countdowns)',
   '       keyflip pace note <account> quota|rate        (record a 429: quota = spent, rate = per-minute)',
+  '       keyflip pace clear <account>|--all            (remove the spent and rate marks of one or every account)',
   '       keyflip pace hook session-start|stop-failure  (Claude Code plugin hooks; read the hook JSON on stdin)',
   '  Per account: used, left, hours to reset, burn per hour, the safe rate per hour and the',
   '  recommendation (take more, normal, slow down, rest). Also which account takes the next',
@@ -114,27 +115,40 @@ async function hook(ctx, event, io, deps) {
   }
   if (event === 'stop-failure') {
     const text = data ? JSON.stringify(data) : input;
-    const kind = pace.classify429(text);
+    const m = pace.limitMatch(text);
+    const kind = m ? m.kind : null;
     if (!kind || !account) return;
+    // The evidence goes with the mark: the matched text (redacted, 200 characters), the session, the
+    // surface. Without it a wrong mark cannot be traced afterwards.
+    const sessionId = data && typeof data.session_id === 'string' ? data.session_id : null;
+    const entrypoint = env.CLAUDE_CODE_ENTRYPOINT;
     // Run-to-limit mode: a spent pool swaps the live CLI login to the next account right here, so the
     // next turn of this session (and of every session on the live login) continues on it.
     const ls = await import('./limitswitch.js');
     if (kind === 'quota' && ls.enabled(ctx, env)) {
       await ls.switchInPlace(
         ctx,
-        { account: account, text: text, entrypoint: env.CLAUDE_CODE_ENTRYPOINT },
+        { account: account, text: text, entrypoint: entrypoint, sessionId: sessionId },
         deps.limit || {},
       );
       return;
     }
-    await pace.noteLimit(ctx, account, kind, { source: 'hook' });
+    const n = await pace.noteLimit(ctx, account, kind, {
+      source: 'hook',
+      matched: pace.evidenceLine(text, m.index, m.text),
+      sessionId: sessionId,
+      entrypoint: entrypoint,
+    });
     ledger.append(ctx, {
       kind: 'pace.limit',
       tool: 'claude',
       account: account,
       surface: 'cli',
       result: kind,
-      reason: kind === 'quota' ? 'spent pool (StopFailure hook)' : 'per-minute limit (StopFailure hook)',
+      reason: pace.evidenceReason(
+        kind === 'quota' ? 'spent pool (StopFailure hook)' : 'per-minute limit (StopFailure hook)',
+        n,
+      ),
     });
     return;
   }
@@ -153,6 +167,52 @@ async function paceCli(ctx, rest, io, deps) {
     } catch {
       return; // a hook never breaks the session
     }
+  }
+  if (rest[0] === 'clear') {
+    const all = rest.indexOf('--all') !== -1;
+    const account = rest.slice(1).filter(function (a) {
+      return a && a.indexOf('--') !== 0;
+    })[0];
+    if ((!all && !account) || (all && account)) return io.fail('usage: keyflip pace clear <account>|--all');
+    let r;
+    try {
+      r = await pace.clearMarks(ctx, all ? null : account, deps.clear || {});
+    } catch (e) {
+      return io.fail(e.message);
+    }
+    ledger.append(ctx, {
+      kind: 'pace.clear',
+      tool: 'claude',
+      account: all ? undefined : account,
+      result: r.removed.length ? 'cleared' : 'none',
+      reason: r.removed.length
+        ? 'cleared by hand: ' +
+          r.removed
+            .map(function (x) {
+              return x.account + ' ' + x.kind + ' (' + (x.source || '?') + ', ' + x.at + ')';
+            })
+            .join(', ')
+        : 'cleared by hand: no marks for ' + (all ? 'any account' : account),
+    });
+    if (io.JSON_MODE) return io.jsonOut(r);
+    if (!r.removed.length) {
+      io.print('no marks to clear' + (all ? '' : ' for ' + account));
+      return;
+    }
+    r.removed.forEach(function (x) {
+      io.print(
+        x.account +
+          ': removed the ' +
+          x.kind +
+          ' mark (at ' +
+          x.at +
+          ', until ' +
+          x.until +
+          (x.source ? ', source ' + x.source : '') +
+          ')',
+      );
+    });
+    return;
   }
   if (rest[0] === 'note') {
     const account = rest[1];

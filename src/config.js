@@ -290,6 +290,13 @@ SCHEMA['threads.mergeMaxMiB'] = {
   max: 512,
   help: 'Per-member transcript read cap (MiB) when merging a thread into one timeline.',
 };
+SCHEMA['conv.imageMaxBytes'] = {
+  type: 'int',
+  default: 20971520,
+  min: 1,
+  max: 1073741824,
+  help: 'Per-conversation cap (bytes) on images carried by an export, a handoff bundle or the thread mirror; images over it are reported as "not carried (cap)".',
+};
 SCHEMA['conv.writes.enabled'] = {
   type: 'bool',
   default: false,
@@ -334,6 +341,55 @@ SCHEMA['conv.maxRunMinutes'] = {
   min: 0,
   max: 10080,
   help: 'Wall-clock limit for one `conv index` run in minutes: it saves its progress and exits cleanly, the next run resumes (0 = no limit).',
+};
+SCHEMA['conv.liveSkipMb'] = {
+  type: 'int',
+  default: 100,
+  min: 0,
+  max: 1048576,
+  help: 'A transcript bigger than this many MB that was written in the last conv.liveSkipMinutes is still being written: `conv index` defers it to a later run and counts it as deferred (0 = never defer).',
+};
+SCHEMA['conv.liveSkipMinutes'] = {
+  type: 'int',
+  default: 10,
+  min: 0,
+  max: 1440,
+  help: 'How recently a big transcript must have been written to count as live for conv.liveSkipMb (minutes).',
+};
+SCHEMA['conv.maxSourceMinutes'] = {
+  type: 'int',
+  default: 10,
+  min: 0,
+  max: 1440,
+  help: 'Time budget for one conversation inside `conv index`: a source still being classified after this many minutes is deferred, its finished part is kept on disk, and the next run continues it (0 = no budget).',
+};
+SCHEMA['conv.maxLoadFactor'] = {
+  type: 'float',
+  default: 1.5,
+  min: 0,
+  max: 64,
+  help: 'Load brake for `conv index --embed`: above this many times the CPU core count (1-minute load average) each embedding batch is preceded by a growing back-off sleep (0 = no load brake).',
+};
+SCHEMA['conv.maxBackoffMs'] = {
+  type: 'int',
+  default: 60000,
+  min: 0,
+  max: 3600000,
+  help: 'Longest single back-off sleep (ms) of the load brake; the sleep starts at twice the embedding pause and doubles per batch up to this.',
+};
+SCHEMA['conv.loadGiveUpMin'] = {
+  type: 'int',
+  default: 10,
+  min: 0,
+  max: 1440,
+  help: 'When the load stays above twice the load limit for this many minutes, `conv index --embed` saves its progress and exits 0; the next scheduled run resumes (0 = never give up on load).',
+};
+SCHEMA['conv.minUptimeMin'] = {
+  type: 'int',
+  default: 5,
+  min: 0,
+  max: 10080,
+  help: 'A `conv index --embed` run that starts less than this many minutes after the machine booted exits 0 without embedding (a boot storm); the next scheduled run resumes (0 = no check).',
 };
 SCHEMA['conv.profanityFilter'] = {
   type: 'bool',
@@ -405,7 +461,7 @@ SCHEMA['pace.reservePct'] = {
 SCHEMA['pace.switchOnLimit'] = {
   type: 'bool',
   default: false,
-  help: 'Run every account to its real usage limit: no % threshold or reserve (an account rests only at 100 %), and a usage-limit answer switches (headless jobs resume on the next account; the daemon and the StopFailure hook swap the CLI login). KEYFLIP_SWITCH_ON_LIMIT=1|0 overrides.',
+  help: 'Run every account to its real usage limit: no % threshold, reserve or safe-rate job cap (an account rests only at 100 %), and a usage-limit answer switches (headless jobs resume on the next account; the daemon and the StopFailure hook swap the CLI login). KEYFLIP_SWITCH_ON_LIMIT=1|0 overrides.',
 };
 SCHEMA['pace.jobBurnPctPerHour'] = {
   type: 'int',
@@ -448,6 +504,20 @@ SCHEMA['pace.rateBackoffSeconds'] = {
   min: 10,
   max: 3600,
   help: 'After a per-minute rate-limit 429, no new job starts on that account for this long (pacing on the same account).',
+};
+SCHEMA['pace.probeMinutes'] = {
+  type: 'int',
+  default: 15,
+  min: 1,
+  max: 1440,
+  help: 'A spent-quota mark that a newer reading contradicts (every pool the job needs below the stop) rests the account only this long, doubling for each further such hit inside pace.probeResetHours, never past the mark itself.',
+};
+SCHEMA['pace.probeResetHours'] = {
+  type: 'int',
+  default: 6,
+  min: 1,
+  max: 168,
+  help: 'Spent-quota hits on one account inside this many hours double the probe window of the next one.',
 };
 SCHEMA['pace.strategy'] = {
   type: 'enum',
@@ -517,6 +587,12 @@ SCHEMA['daemon.parts'] = {
   type: 'string',
   default: 'refresh,refresh-due,runner,agent,usage,claude-usage,limit-watch',
   help: 'The parts keyflipd (dev.keyflip.daemon) runs: refresh, refresh-due, runner, agent, usage, limit-watch, conv-index. limit-watch only acts while pace.switchOnLimit is on. conv-index is added at `keyflip daemon start` when its own job was installed.',
+};
+SCHEMA['runner.processType'] = {
+  type: 'enum',
+  values: ['interactive', 'standard', 'background'],
+  default: 'interactive',
+  help: 'launchd ProcessType of the job that carries the runner (dev.keyflip.daemon, or dev.keyflip.runner on its own); every runner job inherits it. standard/background run jobs at a lower priority (PRI 20 or less). Takes effect at the next `keyflip daemon start` / `keyflip run install`; jobs already running keep the old class until they end.',
 };
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',

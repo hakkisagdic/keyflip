@@ -1,0 +1,125 @@
+// FAB-2698: an agy reading must never give agy a controlling terminal (its failed silent login would otherwise
+// open a browser OAuth on the owner's screen). Only a fake `agy` on PATH runs here, never the real binary.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import * as agyusage from '../src/agyusage.js';
+import { psSkipReason } from './helpers.js';
+
+const USAGE = {
+  status: 'SUCCESS',
+  command: {
+    name: 'usage',
+    data: {
+      groups: [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            {
+              id: 'g-5h',
+              name: 'Five Hour Limit Remaining',
+              window: '5h',
+              remaining_fraction: 0.5,
+              reset_time: '2026-01-01T04:00:00Z',
+            },
+          ],
+        },
+      ],
+    },
+  },
+};
+
+function fakeAgy(body) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-fakeagy-'));
+  fs.writeFileSync(path.join(dir, 'agy'), '#!/bin/sh\n' + body + '\n', { mode: 0o755 });
+  return dir;
+}
+
+async function withPath(dir, fn) {
+  const saved = process.env.PATH;
+  process.env.PATH = dir + path.delimiter + saved;
+  try {
+    return await fn();
+  } finally {
+    process.env.PATH = saved;
+  }
+}
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+const OPTS = { writeMeta: false, includeCredits: false };
+
+test('agy reading: normal path still parses the usage JSON', async function () {
+  const dir = fakeAgy("cat <<'EOF2'\n" + JSON.stringify(USAGE) + '\nEOF2');
+  const res = await withPath(dir, () => agyusage.readUsage(null, OPTS));
+  assert.strictEqual(res.status, 'ok');
+  assert.strictEqual(res.groups.gemini.windows['5h'].left, 50);
+});
+
+// The fake agy reads its own tty column with `ps`; where ps cannot run (kit gate sandbox) the column is empty and the
+// check would assert on nothing, so the test is skipped there with the reason.
+test(
+  'agy reading: the child has no controlling terminal and a closed stdin',
+  { skip: psSkipReason() },
+  async function () {
+    const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kf-agyout-')), 'seen.txt');
+    const dir = fakeAgy(
+      [
+        'tty=$(ps -o tty= -p $$ | tr -d " ")',
+        'if (: </dev/tty) 2>/dev/null; then dev=opened; else dev=refused; fi',
+        'if read line; then rd=data; else rd=eof; fi',
+        'echo "$tty $dev $rd" > "$FAKE_AGY_OUT"',
+        "cat <<'EOF2'",
+        JSON.stringify(USAGE),
+        'EOF2',
+      ].join('\n'),
+    );
+    process.env.FAKE_AGY_OUT = out;
+    try {
+      const res = await withPath(dir, () => agyusage.readUsage(null, OPTS));
+      assert.strictEqual(res.status, 'ok');
+    } finally {
+      delete process.env.FAKE_AGY_OUT;
+    }
+    const seen = fs.readFileSync(out, 'utf8').trim().split(' ');
+    assert.ok(seen[0] === '??' || seen[0] === '?' || seen[0] === '', 'tty column is ' + seen[0]);
+    assert.strictEqual(seen[1], 'refused');
+    assert.strictEqual(seen[2], 'eof');
+  },
+);
+
+test('agy reading: on timeout the whole process group is gone, the result is unknown', async function () {
+  const pids = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kf-agypid-')), 'pids.txt');
+  // TERM is ignored by the script and its grandchild, so only the escalation to KILL can end them
+  const dir = fakeAgy(
+    [
+      "trap '' TERM",
+      'sleep 300 &',
+      'echo "$$ $!" > "$FAKE_AGY_PIDS.tmp" && mv "$FAKE_AGY_PIDS.tmp" "$FAKE_AGY_PIDS"',
+      'wait',
+    ].join('\n'),
+  );
+  process.env.FAKE_AGY_PIDS = pids;
+  let res;
+  try {
+    res = await withPath(dir, () => agyusage.readUsage(null, Object.assign({ timeoutMs: 6000 }, OPTS)));
+  } finally {
+    delete process.env.FAKE_AGY_PIDS;
+  }
+  assert.strictEqual(res.status, 'unknown');
+  assert.match(res.reason, /did not answer within/);
+  const ids = fs.readFileSync(pids, 'utf8').trim().split(' ').map(Number);
+  assert.strictEqual(ids.length, 2);
+  ids.forEach(function (pid) {
+    assert.strictEqual(alive(pid), false, 'pid ' + pid + ' is still alive');
+  });
+});

@@ -3,14 +3,113 @@
 // (60s timeout), normalizes quota groups (Gemini Models; Claude and GPT models) and
 // windows (5h, weekly) into { used, left, resetsAt }, and writes lastUsage (never secrets)
 // into the active capture's meta.json.
-import { run as execRun } from './exec.js';
+import { spawn } from 'child_process';
+import { withUserBin } from './exec.js';
 import { activeSlug, liveSlug, writeLastUsage } from './antigravity.js';
 
 const AGY_TIMEOUT_MS = 60000;
 
+// agy's print mode tries a silent login for a few seconds; when that fails and the process has a controlling
+// terminal it opens an interactive browser OAuth on the owner's screen (5 Dec 2026, several times). A reading must
+// therefore never give agy a controlling terminal: the child starts in its own session (detached => setsid on POSIX)
+// with stdin closed. A detached child is not reaped with us, so the timeout ends the whole process group.
+const KILL_GRACE_MS = 1500;
+const REAP_WAIT_MS = 1000;
+const MAX_OUT = 16 * 1024 * 1024;
+
+function groupAlive(pid) {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === 'EPERM');
+  }
+}
+
+function killGroup(pid, sig) {
+  try {
+    process.kill(process.platform === 'win32' ? pid : -pid, sig);
+  } catch (e) {
+    /* already gone */
+  }
+}
+
 function defaultRunner(cmd, args, opts) {
   const timeoutMs = (opts && opts.timeoutMs) || AGY_TIMEOUT_MS;
-  return execRun(cmd, args || [], undefined, { timeoutMs: timeoutMs });
+  return new Promise(function (resolve) {
+    let child;
+    const posix = process.platform !== 'win32';
+    try {
+      child = spawn(cmd, args || [], {
+        detached: posix,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: withUserBin(opts && opts.env),
+        cwd: opts && opts.cwd,
+      });
+    } catch (e) {
+      resolve({ code: 1, stdout: '', stderr: '', error: e, timedOut: false });
+      return;
+    }
+    let out = '';
+    let err = '';
+    let timedOut = false;
+    let spawnError = null;
+    let settled = false;
+    const cap = function (cur, chunk) {
+      return cur.length < MAX_OUT ? cur + chunk : cur;
+    };
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', function (d) {
+      out = cap(out, d);
+    });
+    child.stderr.on('data', function (d) {
+      err = cap(err, d);
+    });
+    const finish = function (code) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // nothing may outlive the reading: a grandchild left in the group is ended too
+      const result = {
+        code: typeof code === 'number' ? code : 1,
+        stdout: out,
+        stderr: err,
+        error: spawnError,
+        timedOut: timedOut,
+      };
+      if (!posix || !child.pid) return resolve(result);
+      killGroup(child.pid, 'SIGKILL');
+      // answer only once the group is really gone (a killed child stays a zombie until it is reaped)
+      const until = Date.now() + REAP_WAIT_MS;
+      const poll = function () {
+        if (!groupAlive(child.pid) || Date.now() >= until) return resolve(result);
+        setTimeout(poll, 20);
+      };
+      poll();
+    };
+    const timer = setTimeout(function () {
+      timedOut = true;
+      if (!child.pid) return finish(1);
+      killGroup(child.pid, 'SIGTERM');
+      setTimeout(function () {
+        finish(1);
+      }, KILL_GRACE_MS);
+    }, timeoutMs);
+    child.on('error', function (e) {
+      spawnError = e;
+      finish(1);
+    });
+    // 'close' fires once the output pipes are drained; a grandchild that keeps a pipe open must not hold us
+    child.on('close', function (code) {
+      finish(code);
+    });
+    child.on('exit', function (code) {
+      setTimeout(function () {
+        finish(code);
+      }, 300);
+    });
+  });
 }
 
 function isObj(v) {

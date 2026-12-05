@@ -8,7 +8,7 @@ import assert from 'node:assert';
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx, writeClaude } from './helpers.js';
+import { makeCtx, writeClaude, fileBackendWithoutKeychain } from './helpers.js';
 import * as failover from '../src/failover.js';
 import * as provider from '../src/provider.js';
 import * as autosw from '../src/autoswitch.js';
@@ -965,6 +965,7 @@ function cli(home, args, ksConfig) {
 }
 test('CLI `failover status` and `failover setup --dry-run` (nothing set up, nothing touched)', function () {
   const home = makeCtx().home;
+  fileBackendWithoutKeychain(home); // no throwaway keychain (kit sandbox): read "nothing stored" from the file backend
   const st = cli(home, ['failover', 'status', '--json']);
   assert.strictEqual(st.status, 0, st.stderr);
   const j = JSON.parse(st.stdout).failover;

@@ -25,6 +25,7 @@ import zlib from 'zlib';
 import { StringDecoder } from 'string_decoder';
 import { run } from './exec.js';
 import * as transcript from './transcript.js';
+import * as _images from './convimages.js';
 import * as foreign from './foreign.js';
 import * as cursor from './cursor.js';
 import * as opencode from './opencode.js';
@@ -154,6 +155,7 @@ function makeConv(fields) {
       const text = cleanMessage(stripHarness(m.text));
       if (!text) continue;
       item = { role: m.role, text: text, ts: m.ts || null, tools: m.tools || [] };
+      if (m.images && m.images.length) item.images = m.images;
     } else if (typeof m.text === 'string' && m.text.length > MAX_MESSAGE_CHARS) {
       item = Object.assign({}, m, { text: cleanMessage(m.text) });
     }
@@ -387,6 +389,15 @@ function cleanMessage(text) {
 // Titles come from a user prompt, but the first user turn is often machine noise
 // (`[traycer:agent-message]`, command plumbing, a continuation preamble). Prefer a plausible
 // human sentence; fall back to whatever exists so a title is never empty.
+// An image-bearing message: labels appended to its text (so search sees them) and the metadata
+// kept beside it. Returns the text to store; sets item.images when there are any.
+function imageText(body, content, item) {
+  const imgs = _images.fromContent(content);
+  if (!imgs.length) return body;
+  item.images = imgs;
+  return _images.withLabels(body, imgs);
+}
+
 function titleCandidate(messages) {
   let long = null;
   let first = null;
@@ -428,7 +439,11 @@ function parseClaudeLocal(text, src, opts) {
       if (isSubagent && m.role === 'user' && isInjected(m.text)) return false;
       return true;
     })
-    .map((m) => ({ role: m.role, text: cleanMessage(m.text), ts: m.ts || null, tools: m.tools || [] }))
+    .map((m) => {
+      const item = { role: m.role, text: cleanMessage(m.text), ts: m.ts || null, tools: m.tools || [] };
+      if (m.images && m.images.length) item.images = m.images;
+      return item;
+    })
     .filter((m) => m.text || m.tools.length);
   let fallbackTitle = src.title || null;
   if (!fallbackTitle && isSubagent && src.path) {
@@ -564,13 +579,15 @@ function parseCodexRollout(text, src, opts) {
     const role = j.payload.role;
     if (role !== 'user' && role !== 'assistant') return;
     const raw = codexContentText(j.payload.content);
-    if (!raw || isInjected(raw)) return;
-    const body = cleanMessage(raw);
+    if (raw && isInjected(raw)) return;
+    const item = { role: role, text: '', ts: j.timestamp || null, tools: [] };
+    const body = imageText(raw ? cleanMessage(raw) : '', j.payload.content, item);
     if (!body) return;
     const prev = messages[messages.length - 1];
     if (prev && prev.role === role && prev.text === body) return; // app + event stream echo
     textBytes += Buffer.byteLength(body, 'utf8');
-    messages.push({ role: role, text: body, ts: j.timestamp || null, tools: [] });
+    item.text = body;
+    messages.push(item);
     if (j.timestamp) lastTs = j.timestamp;
   });
   // Resumed/forked threads log `session_id` = the PARENT thread while `id` is this rollout's
@@ -634,10 +651,14 @@ function parseKiroCli(text, src, opts) {
     const d = j && j.data;
     if (!d) return;
     if (j.kind === 'Prompt') {
-      const body = cleanMessage(kiroBlocksText(d.content));
-      if (body && !isInjected(body)) {
+      const said = cleanMessage(kiroBlocksText(d.content));
+      if (said && isInjected(said)) return;
+      const item = { role: 'user', text: '', ts: d.timestamp || null, tools: [] };
+      const body = imageText(said, d.content, item);
+      if (body) {
         textBytes += Buffer.byteLength(body, 'utf8');
-        messages.push({ role: 'user', text: body, ts: d.timestamp || null, tools: [] });
+        item.text = body;
+        messages.push(item);
       }
       return;
     }
@@ -763,20 +784,24 @@ function parseGeminiTranscript(text, src, opts) {
       return;
     }
     if (!j || typeof j.type !== 'string') return;
-    const body = cleanMessage(stripGeminiPrompt(geminiText(j.content)));
-    if (!body || isInjected(body)) return;
+    const said = cleanMessage(stripGeminiPrompt(geminiText(j.content)));
+    if (said && isInjected(said)) return;
     let role = null;
     if (j.type === 'USER_INPUT') role = 'user';
     else if (/RESPONSE|ASSISTANT|MODEL_OUTPUT/i.test(j.type)) role = 'assistant';
     if (!role) return;
+    const item = { role: role, text: '', ts: j.created_at || j.timestamp || null, tools: [] };
+    const body = imageText(said, j.content, item);
+    if (!body) return;
     textBytes += Buffer.byteLength(body, 'utf8');
-    messages.push({ role: role, text: body, ts: j.created_at || j.timestamp || null, tools: [] });
+    item.text = body;
+    messages.push(item);
     if (j.created_at || j.timestamp) lastTs = j.created_at || j.timestamp;
   });
   const conv = makeConv({
     id: 'gemini:' + (src.idHint || geminiSessionId(src.path)),
     app: 'gemini',
-    surface: 'cli',
+    surface: src.surface || 'cli',
     title: src.title || null,
     cwd: (opts && opts.cwd) || null,
     createdAt: messages.length ? messages[0].ts : null,
@@ -835,12 +860,16 @@ function parseCursorChat(ctx, src, opts) {
 
 function normalizeMessages(list) {
   return (list || [])
-    .map((m) => ({
-      role: m.role === 'assistant' ? 'assistant' : 'user',
-      text: cleanMessage(m.text),
-      ts: toIso(m.ts) || m.ts || null,
-      tools: m.tools || [],
-    }))
+    .map((m) => {
+      const item = {
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        text: cleanMessage(m.text),
+        ts: toIso(m.ts) || m.ts || null,
+        tools: m.tools || [],
+      };
+      if (m.images && m.images.length) item.images = m.images;
+      return item;
+    })
     .filter((m) => m.text || m.tools.length);
 }
 
@@ -1434,7 +1463,8 @@ function foreignSources(ctx) {
         : crypto.createHash('sha1').update(f.path).digest('hex').slice(0, 12);
     const src = statSource(file, kind, {
       app: f.tool,
-      surface: gemini || commandCode || copilot || grok ? 'cli' : 'local',
+      // Antigravity's ACP server, IDE and root folder write the CLI's transcript layout; the surface says which.
+      surface: gemini ? f.surface || 'cli' : commandCode || copilot || grok ? 'cli' : 'local',
       idHint: idHint,
       tool: f.tool,
       title: title,

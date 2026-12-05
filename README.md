@@ -1092,7 +1092,7 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   instead of a stale one — it runs on an **interval**, not at a nightly hour, because a daily index would
   be a day behind. The pass is incremental: an unchanged transcript costs one `stat()`, and only new or
   changed chunks are embedded, so a tick costs seconds. It runs the **local** embedding model — no cloud
-  model, no quota — with GPU-friendly defaults (`conv.embedBatch = 8`, `conv.embedPauseMs = 500`, `conv.maxEmbed = 300`, overridable via `keyflip config set` or `--embed-batch` / `--embed-pause-ms` / `--max-embed`). A run is bounded too: it saves its progress and exits cleanly when it passes `conv.maxRssMb` (2048 MB) or `conv.maxRunMinutes` (120 min) (`--max-rss-mb` / `--max-run-min`, 0 = off), the next tick resumes, and it logs a progress line at least every 5 minutes. `keyflip conv status` reports remaining pending chunks and token estimates. `--schedule-status` shows the state, `--unschedule` removes it, and `--watch` is the
+  model, no quota — with GPU-friendly defaults (`conv.embedBatch = 8`, `conv.embedPauseMs = 500`, `conv.maxEmbed = 300`, overridable via `keyflip config set` or `--embed-batch` / `--embed-pause-ms` / `--max-embed`). A run is bounded too: it saves its progress and exits cleanly when it passes `conv.maxRssMb` (2048 MB) or `conv.maxRunMinutes` (120 min) (`--max-rss-mb` / `--max-run-min`, 0 = off), the next tick resumes, and it logs a progress line at least every 5 minutes. It also watches the machine: above `conv.maxLoadFactor` (1.5) x CPU cores of 1-minute load it sleeps before each batch (twice the pause, doubling up to `conv.maxBackoffMs`, 60 s); when the load stays above twice that limit for `conv.loadGiveUpMin` (10) minutes, or the machine booted less than `conv.minUptimeMin` (5) minutes ago, it exits 0 with `backing off: load N, uptime M; next interval resumes` (0 turns each check off). `keyflip conv status` reports remaining pending chunks and token estimates. `--schedule-status` shows the state, `--unschedule` removes it, and `--watch` is the
   foreground equivalent if you would rather keep a terminal open.
 - **Exports redact by default.** MD / self-contained HTML / canonical JSON, and Obsidian notes with YAML
   frontmatter, tags and an index note. Credential-shaped lines are masked unless you pass `--no-redact`.
@@ -1674,6 +1674,12 @@ keyflip ledger query --since 2h --kind switch
   the job id at once; the job table lives in `runner/jobs/` under the keyflip
   config directory and survives a restart of the runner (live jobs are
   re-adopted).
+- Jobs run in the launchd class of the job that carries the runner
+  (`dev.keyflip.daemon`, or `dev.keyflip.runner` on its own): `Interactive` by
+  default, `keyflip config set runner.processType standard|background` for a
+  lower priority. It applies at the next `keyflip daemon start` / `keyflip run
+  install`; jobs already running keep running in their old class until they
+  end, and `keyflip doctor` shows when the installed class differs.
 - A job is in a **critical section** when it was started with `--critical`, when
   its `--critical-lock` file exists and was made by its process tree (the pid in
   the lock, or created after the job started), or after `run critical enter`.
@@ -1778,6 +1784,12 @@ keyflip quota --live         # every provider: a reading with source and age, or
   are spread through a lock and a short reservation. An account in **rest** is
   never picked; one without a reading is used only after every known account
   is at its rate, one job at a time.
+- **Exit codes of `keyflip run --account`.** `75` (EX_TEMPFAIL, try again
+  later) means nothing was started: no account has room now, or the pick queue
+  stayed full (other starts held the pick lock for the whole wait). The wait is
+  `KEYFLIP_PICK_LOCK_WAIT_MS` (default 60000, clamped to 1000..300000; any
+  other value gives the default). The lock covers only the read-modify-write of
+  `pace-state.json`. With `--attach` every other code is the command's own.
 - **use-it-or-lose-it** (`--strategy use-it-or-lose-it`, or config
   `pace.strategy`). Among the accounts with headroom (not resting, below their
   safe-rate job cap) it picks the one whose weekly window resets soonest, so an
@@ -1864,6 +1876,12 @@ watch at most once an hour, appends a line to `pools-history.jsonl` and raises (
 unused), `pool-burning-fast` (a weekly pool above 80 % used before 60 % of its week has passed) and
 `reader-auth-error` (a reader cannot sign in). `KEYFLIP_POOLS_WATCH=off` stops the hourly pass.
 Qoder is read by `scripts/readers/qoder_usage.py` (drives the interactive qodercli, sends no prompt).
+
+Codex rows come from the reading `keyflip quota` (and the daemon) keep in `tool-usage.json`: the account's own
+usage endpoint, no model call, and it measures the whole account, other people's spend included. `keyflip pools`
+itself makes no network call; it reads that cache. The local session record under `~/.codex/sessions` only holds
+this machine's last rate-limit snapshot, so it is the fallback for a pool the cache has no row for, and a snapshot
+whose window has already reset is shown as `unknown`, never as its old percentage.
 
 ### Every provider in one panel (`keyflip quota --all`)
 

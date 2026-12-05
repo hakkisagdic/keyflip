@@ -1757,7 +1757,16 @@ test('T30: end-to-end (engage -> tick -> verify -> off) with fake key ks_FAKE_GA
     webhookBodies.join('\n'),
   ];
   walkFiles(ctx.configDir).forEach(function (fp) {
-    corpusParts.push(fp + ':\n' + fs.readFileSync(fp, 'utf8'));
+    let body;
+    try {
+      body = fs.readFileSync(fp, 'utf8');
+    } catch (e) {
+      // A file that vanished between the listing and the read (a git maintenance lock under load) holds nothing to
+      // leak; any other read error still fails the test.
+      if (e && e.code === 'ENOENT') return;
+      throw e;
+    }
+    corpusParts.push(fp + ':\n' + body);
   });
   const corpus = corpusParts.join('\n');
 

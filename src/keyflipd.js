@@ -828,6 +828,37 @@ function xmlEsc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+// launchd's ProcessType for the job that carries the runner (this daemon, or dev.keyflip.runner on its
+// own). Every runner job inherits it with its whole process tree, and `taskpolicy` cannot lift a job
+// out of it: Standard kept jobs at PRI 20 (utility QoS) and a loaded machine ran their CPU work 24-50
+// times slower. So the default is Interactive (PRI 31); config runner.processType may pick another.
+const PROCESS_TYPES = { interactive: 'Interactive', standard: 'Standard', background: 'Background' };
+const DEFAULT_PROCESS_TYPE = 'interactive';
+
+/** A config value -> its key in PROCESS_TYPES; anything else falls back to the default. */
+function normalProcessType(v) {
+  const k = String(v == null ? '' : v)
+    .trim()
+    .toLowerCase();
+  return Object.prototype.hasOwnProperty.call(PROCESS_TYPES, k) ? k : DEFAULT_PROCESS_TYPE;
+}
+
+/** The ProcessType the runner's launchd job should carry, from config runner.processType. */
+function processTypeOf(ctx) {
+  return normalProcessType(cfg(ctx, 'runner.processType', DEFAULT_PROCESS_TYPE));
+}
+
+/** The ProcessType string written to a plist for a config value (an invalid value -> the default). */
+function plistProcessType(v) {
+  return PROCESS_TYPES[normalProcessType(v)];
+}
+
+/** The ProcessType an installed plist text declares, or null when it declares none. */
+function processTypeInPlist(text) {
+  const m = /<key>ProcessType<\/key>\s*<string>([^<]*)<\/string>/.exec(String(text || ''));
+  return m ? m[1].trim() : null;
+}
+
 function buildPlist(c, opts) {
   opts = opts || {};
   const prog = [c.exec]
@@ -861,8 +892,10 @@ function buildPlist(c, opts) {
     '    <key>KeepAlive</key><true/>\n' +
     '    <key>ThrottleInterval</key><integer>30</integer>\n' +
     '    <key>ExitTimeOut</key><integer>30</integer>\n' +
-    // Standard, as the runner's own job had: long jobs run under the runner, so no background throttling.
-    '    <key>ProcessType</key><string>Standard</string>\n' +
+    // The runner is one of this daemon's parts: its jobs inherit this class (see PROCESS_TYPES).
+    '    <key>ProcessType</key><string>' +
+    plistProcessType(opts.processType) +
+    '</string>\n' +
     '    <key>StandardOutPath</key><string>' +
     log +
     '</string>\n' +
@@ -999,7 +1032,14 @@ function start(ctx, opts) {
       ) + '\n',
       0o600,
     );
-    fs.writeFileSync(p, buildPlist(c, { home: home, configDir: ctx.configDir !== defaultDir ? ctx.configDir : null }));
+    fs.writeFileSync(
+      p,
+      buildPlist(c, {
+        home: home,
+        configDir: ctx.configDir !== defaultDir ? ctx.configDir : null,
+        processType: processTypeOf(ctx),
+      }),
+    );
   } catch (e) {
     undoFiles();
     return { ok: false, reason: 'write-failed', detail: e.message + '; nothing was changed in launchd' };
@@ -1155,6 +1195,11 @@ export {
   loopbackOk,
   run,
   buildPlist,
+  PROCESS_TYPES,
+  DEFAULT_PROCESS_TYPE,
+  processTypeOf,
+  plistProcessType,
+  processTypeInPlist,
   start,
   stop,
   status,

@@ -151,10 +151,15 @@ test('conv index --watch reports changes on stdout as JSON and stays incremental
     });
     // The FIRST tick indexes the seeded transcript and must report it. We do not wait a full
     // interval for a second tick: the incremental re-pickup is proven by the follow-up build.
-    setTimeout(function () {
-      p.kill();
-      resolve(out);
-    }, 8000);
+    // Wait for the first complete line (load-independent); the cap is only a hang guard.
+    const started = Date.now();
+    const poll = setInterval(function () {
+      if (out.indexOf('\n') !== -1 || Date.now() - started > 240000) {
+        clearInterval(poll);
+        p.kill();
+        resolve(out);
+      }
+    }, 100);
   });
   const line = r.trim().split('\n').filter(Boolean).pop();
   const report = JSON.parse(line);

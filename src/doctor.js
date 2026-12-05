@@ -4,6 +4,7 @@
 //   diagnose(ctx)  — a `keyflip doctor` report over config + providers + creds.
 //   test(provider) — one minimal REAL request to a provider endpoint (auth check).
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import * as provider from './provider.js';
 import * as _vcs from './vcs.js';
@@ -100,6 +101,7 @@ async function diagnose(ctx, opts) {
   tokenRenewalCheck(ctx, add, opts);
   backgroundServices(ctx, add, opts);
   daemonCheck(ctx, add, opts);
+  runnerPriority(ctx, add, opts);
   autoswitchService(ctx, add, opts);
   keyflipOnPath(ctx, add, opts);
   failoverLeftovers(ctx, add);
@@ -1017,6 +1019,50 @@ function autoswitchService(ctx, add, opts) {
       : 'ok' + (st.lastExit === 0 ? ' (last exit 0)' : '') + (st.threshold ? ', threshold ' + st.threshold + '%' : ''),
     problems.length ? 'keyflip autoswitch install' : undefined,
     { lastExit: st.lastExit, program: st.program },
+  );
+}
+
+// The launchd class of the job that carries the runner. Every runner job inherits it with its whole
+// tree, and an install from before runner.processType has Standard (PRI 20): CPU work ran 24-50 times
+// slower on a loaded machine. Reads only the plist on disk, so it is hermetic.
+function runnerPriority(ctx, add, opts) {
+  opts = opts || {};
+  if ((opts.platform || ctx.platform || process.platform) !== 'darwin') return;
+  const home = opts.home || ctx.home;
+  const daemonPlist = path.join(home || os.homedir(), 'Library', 'LaunchAgents', _keyflipd.LABEL + '.plist');
+  const runnerPlist = path.join(home || os.homedir(), 'Library', 'LaunchAgents', 'dev.keyflip.runner.plist');
+  let host = null;
+  try {
+    if (fs.existsSync(daemonPlist) && _keyflipd.partNames(ctx).indexOf('runner') !== -1)
+      host = { label: _keyflipd.LABEL, plist: daemonPlist, fix: 'keyflip daemon start' };
+    else if (fs.existsSync(runnerPlist))
+      host = { label: 'dev.keyflip.runner', plist: runnerPlist, fix: 'keyflip run install' };
+  } catch {
+    host = null;
+  }
+  if (!host) return; // no runner installed: the daemon and background checks say so
+  let text;
+  try {
+    text = fs.readFileSync(host.plist, 'utf8');
+  } catch (e) {
+    return add('runner priority', 'warn', host.label + ' plist unreadable: ' + ((e && e.message) || e));
+  }
+  const want = _keyflipd.plistProcessType(_keyflipd.processTypeOf(ctx));
+  const have = _keyflipd.processTypeInPlist(text);
+  const extra = { runnerPriority: { label: host.label, plist: host.plist, installed: have, expected: want } };
+  if (have && have.toLowerCase() === want.toLowerCase())
+    return add('runner priority', true, host.label + ' ProcessType ' + have, undefined, extra);
+  add(
+    'runner priority',
+    'warn',
+    host.label +
+      ' ProcessType is ' +
+      (have || 'unset (launchd default)') +
+      ', runner.processType wants ' +
+      want +
+      ': runner jobs run in the installed class until it is reloaded',
+    host.fix + ' (jobs already running keep running and keep their old class until they end)',
+    extra,
   );
 }
 

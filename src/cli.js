@@ -159,6 +159,7 @@ import * as _memory from './memory.js';
 import * as _memdir from './memdir.js';
 import * as _foreign from './foreign.js';
 import * as _transcript from './transcript.js';
+import * as _images from './convimages.js';
 import * as _ctxsync from './ctxsync.js';
 import * as _projctx from './projctx.js';
 import * as _rules from './rulesmodel.js';
@@ -387,7 +388,7 @@ function usage() {
   print('  keyflip sessions empty [--apply]        list project folders holding no files at all (--apply prunes;');
   print('                                 memory-only / sidecar-only keys are reported, never removed');
   print(
-    '  keyflip sessions export <id> [--format md|html|json] [--out <file>]   export a chat as a clean, shareable doc',
+    '  keyflip sessions export <id> [--format md|html|json|jsonl] [--out <file>]   export a chat as a clean, shareable doc',
   );
   print(
     "  keyflip foreign --list | <session-file> [--format md|html|json]   find/normalize ANOTHER agent's session (Cursor/opencode/Gemini/Qoder/Aider)",
@@ -9438,10 +9439,10 @@ async function cmdRecall(ctx, rest) {
 // Kiro, Gemini, Command Code and the foreign adapters through the same shape, and no live store is modified.
 const CONV_USAGE = [
   'usage: keyflip conv [list] [--app claude,codex,kiro,…] [--since 7d] [--cwd <dir>] [--search T] [--account <name>] [--no-subagents] [--limit N] [--json]',
-  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents]',
+  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image]',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
-  '       keyflip conv index [--embed|--no-embed] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--rebuild-profanity] [--writes] [--watch] [--interval N]  build/refresh the local retrieval index',
+  '       keyflip conv index [--embed|--no-embed] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
@@ -9601,6 +9602,14 @@ function convFailLoad(e) {
   }
   return fail((e && e.message) || String(e));
 }
+// What happened to a conversation's images in an export or handoff: carried, and anything not.
+function convImageLines(images) {
+  if (!images) return;
+  if (images.carried)
+    print(style.dim('  · ' + images.carried + ' image(s) carried' + (images.dir ? ' → ' + images.dir : '')));
+  if (images.note) print(style.warn('  · ' + images.note));
+}
+
 function convPrintHits(query, r, limit) {
   const label = r.mode || (r.semanticCoverage ? 'hybrid' : 'lexical');
   print(
@@ -9628,6 +9637,7 @@ function convPrintHits(query, r, limit) {
         style.dim(convWhen(h.updatedAt) + '  #' + (h.chunk + 1) + (h.account ? '  ' + h.account : '')),
     );
     if (h.snippet) print('      ' + style.dim('↳ ' + convClip(h.snippet, 220)));
+    if (h.images && h.images.length) print('      ' + style.dim('↳ ' + h.images.slice(0, 3).join(' ')));
     if (h.alsoIn && h.alsoIn.length) {
       const more = h.alsoIn.slice(0, 2).join(', ') + (h.alsoIn.length > 2 ? ' +' + (h.alsoIn.length - 2) : '');
       print('      ' + style.dim('↳ same text also in ' + more));
@@ -9683,7 +9693,10 @@ async function convBuild(ctx, rest, embedDefault) {
       print(style.dim(text));
     },
     background: background,
+    // SIGTERM (the daemon's timeout) or Ctrl-C saves what was scanned; the next run resumes.
+    stopOnSignal: true,
     force: rest.indexOf('--force') !== -1,
+    forceImages: rest.indexOf('--force-images') !== -1,
     rebuildProfanity: rest.indexOf('--rebuild-profanity') !== -1,
     writes: rest.indexOf('--writes') !== -1 ? true : undefined,
     onProgress: function (p) {
@@ -9697,6 +9710,25 @@ async function convBuild(ctx, rest, embedDefault) {
   report.ms = Date.now() - t0;
   return report;
 }
+const CONV_DEFER_WHY = {
+  live: 'still being written',
+  slow: 'over the per-conversation time budget, continues next run',
+  killed: 'a run died while reading it',
+};
+function convGapText(c) {
+  const parts = [];
+  if (c.missingDeferred) parts.push(c.missingDeferred + ' deferred');
+  if (c.unreadable) parts.push(c.unreadable + ' unreadable');
+  if (c.empty) parts.push(c.empty + ' empty');
+  if (c.notReached) parts.push(c.notReached + ' not reached yet');
+  return (
+    c.missing +
+    ' of ' +
+    (c.scanned || c.discovered || 0) +
+    ' discovered' +
+    (parts.length ? ' (' + parts.join(', ') + ')' : '')
+  );
+}
 function convReportText(ctx, r) {
   const s = r.stats || {};
   const parts = [
@@ -9707,6 +9739,7 @@ function convReportText(ctx, r) {
     r.empty + ' empty',
     r.skipped + ' skipped',
   ];
+  if (r.deferred) parts.push(r.deferred + ' deferred');
   if (r.rechunk) parts.push(r.rechunk + ' re-chunked (disk disagreed with the index)');
   if (r.errorsDropped || r.warningsDropped) {
     parts.push((r.errorsDropped || 0) + ' error(s) and ' + (r.warningsDropped || 0) + ' warning(s) not listed');
@@ -9731,6 +9764,15 @@ function convReportText(ctx, r) {
   line += '\n' + style.dim(parts.join(' · ') + ' · ' + fmtBytes(s.bytes || 0) + ' · ' + (r.ms / 1000).toFixed(1) + 's');
   if (r.stopped) {
     line += '\n' + style.warn('Stopped early: ' + r.stopped.message);
+  }
+  if (r.deferred) {
+    const why = Object.keys(r.deferredReasons || {})
+      .map((k) => r.deferredReasons[k] + ' ' + (CONV_DEFER_WHY[k] || k))
+      .join(', ');
+    line += '\n' + style.dim('Deferred to a later run: ' + r.deferred + ' (' + why + ')');
+  }
+  if (r.coverage && r.coverage.missing) {
+    line += '\n' + style.dim('Not in the index yet: ' + convGapText(r.coverage));
   }
   if (r.backgroundEmbed && (r.backgroundEmbed.started || r.backgroundEmbed.alreadyRunning)) {
     line +=
@@ -9930,6 +9972,39 @@ async function cmdConv(ctx, rest) {
         ' messages',
     );
     print('  ' + (s.chunks || 0) + ' chunks · ' + fmtBytes(s.bytes || 0));
+    if (st.scan) {
+      const sc = st.scan;
+      print(
+        '  sources (last scan ' +
+          (sc.at ? convWhen(sc.at) + ' ago' : 'unknown') +
+          (sc.filter ? ', --app ' + sc.filter.join(',') : '') +
+          (sc.stopped ? ', stopped: ' + sc.stopped : '') +
+          '): ' +
+          sc.discovered +
+          ' discovered · ' +
+          sc.inIndex +
+          ' in the index · ' +
+          sc.missing +
+          ' not' +
+          (sc.truncated ? ' · ' + sc.truncated + ' over the discovery budget' : ''),
+      );
+      if (sc.missing) print('    ' + style.warn('not in the index: ' + convGapText(sc)));
+      if (sc.pending.total) {
+        print(
+          '    ' +
+            style.dim(
+              'deferred: ' +
+                sc.pending.total +
+                ' (' +
+                Object.keys(sc.pending)
+                  .filter((k) => k !== 'total')
+                  .map((k) => sc.pending[k] + ' ' + (CONV_DEFER_WHY[k] || k))
+                  .join(', ') +
+                ')',
+            ),
+        );
+      }
+    }
     print('  profanity filter: ' + st.profanityFilter + ' · ' + (st.profanityMasked || 0) + ' chunk(s) masked');
     print(
       '  profanity model:  ' +
@@ -10314,6 +10389,7 @@ async function cmdConv(ctx, rest) {
       perConv: perConv.value,
       account: f.account,
       excludeSubagents: f.excludeSubagents,
+      hasImage: args.indexOf('--has-image') !== -1,
     };
     let r;
     try {
@@ -10381,6 +10457,7 @@ async function cmdConv(ctx, rest) {
             format: chosen,
             force: args.indexOf('--force') !== -1,
             redact: convRedact(args),
+            imageMaxBytes: _cfg.get(ctx, 'conv.imageMaxBytes'),
           });
         } catch (e) {
           return fail((e && e.message) || String(e));
@@ -10393,11 +10470,16 @@ async function cmdConv(ctx, rest) {
             '  ' +
             style.dim(fmtBytes(res.bytes) + (res.redacted ? ' · redacted ' + res.redacted : '')),
         );
+        convImageLines(res.images);
         return;
       }
       let rendered;
       try {
-        rendered = _convexport.render(conv, { format: chosen, redact: convRedact(args) });
+        rendered = _convexport.render(conv, {
+          format: chosen,
+          redact: convRedact(args),
+          imageMaxBytes: _cfg.get(ctx, 'conv.imageMaxBytes'),
+        });
       } catch (e) {
         return fail((e && e.message) || String(e));
       }
@@ -10481,6 +10563,7 @@ async function cmdConv(ctx, rest) {
         force: args.indexOf('--force') !== -1,
         redact: convRedact(args),
         now: ctx.now ? ctx.now() : undefined,
+        imageMaxBytes: _cfg.get(ctx, 'conv.imageMaxBytes'),
       });
     } catch (e) {
       return fail((e && e.message) || String(e));
@@ -10490,6 +10573,7 @@ async function cmdConv(ctx, rest) {
     res.files.forEach(function (file) {
       print('  ' + file);
     });
+    convImageLines(res.images);
     if (!res.nativeImport)
       print(style.dim('  · no native import exists for this target — paste or attach CONTINUE.md.'));
     if (res.redacted)
@@ -10677,6 +10761,7 @@ async function cmdConv(ctx, rest) {
             format: format,
             force: args.indexOf('--force') !== -1,
             redact: convRedact(args),
+            imageMaxBytes: _cfg.get(ctx, 'conv.imageMaxBytes'),
           });
           results.push(res);
         } catch (e) {
@@ -10704,6 +10789,7 @@ async function cmdConv(ctx, rest) {
         format: format,
         force: args.indexOf('--force') !== -1,
         redact: convRedact(args),
+        imageMaxBytes: _cfg.get(ctx, 'conv.imageMaxBytes'),
       });
     } catch (e) {
       return fail((e && e.message) || String(e));
@@ -10716,6 +10802,7 @@ async function cmdConv(ctx, rest) {
         '  ' +
         style.dim(fmtBytes(res.bytes) + (res.redacted ? ' · redacted ' + res.redacted : '')),
     );
+    convImageLines(res.images);
     return;
   }
 
@@ -11535,7 +11622,7 @@ function cmdHandoff(ctx, rest) {
 function cmdSessionsExport(ctx, rest) {
   const transcript = _transcript;
   const id = positionals(rest, ['--format', '--out'])[0];
-  if (!id) return fail('usage: keyflip sessions export <id> [--format md|html|json] [--out <file|->]');
+  if (!id) return fail('usage: keyflip sessions export <id> [--format md|html|json|jsonl] [--out <file|->]');
   let row;
   try {
     row = sessions.find(ctx, id);
@@ -11550,31 +11637,75 @@ function cmdSessionsExport(ctx, rest) {
     return fail('cannot read the transcript: ' + (e && e.message));
   }
   const parsed = transcript.parse(raw);
-  const fmt = (flagVal(rest, '--format') || 'md').toLowerCase();
-  let out, ext;
-  if (fmt === 'html') {
-    out = transcript.toHtml(parsed, { id: row.sessionId });
-    ext = 'html';
-  } else if (fmt === 'json') {
-    out = JSON.stringify(parsed, null, 2);
-    ext = 'json';
-  } else {
-    out = transcript.toMarkdown(parsed, { id: row.sessionId });
-    ext = 'md';
-  }
+  let fmt = (flagVal(rest, '--format') || 'md').toLowerCase();
+  if (['html', 'json', 'jsonl'].indexOf(fmt) === -1) fmt = 'md'; // as before: anything else is markdown
   const outArg = flagVal(rest, '--out');
+  const ext = fmt;
+  const file = outArg && outArg !== '-' ? outArg : 'keyflip-session-' + row.sessionId.slice(0, 8) + '.' + ext;
+  // Images (FAB-665): jsonl is the transcript itself (images stay in place); json and html embed
+  // the bytes; markdown cannot, so they go to `<name>.images/` beside it, linked. Over the cap or
+  // missing is reported, never dropped silently.
+  const want = _images.wanted(parsed.messages);
+  let imgs = null;
+  let imagesDir = null;
+  if (want.length && fmt !== 'jsonl') {
+    imgs = _images.collect(row.file, want, { maxBytes: _cfg.get(ctx, 'conv.imageMaxBytes') });
+  }
+  let out;
+  if (fmt === 'jsonl') {
+    out = raw;
+  } else if (fmt === 'html') {
+    const srcs = new Map();
+    if (imgs)
+      for (const [h, im] of imgs.images) srcs.set(h, 'data:' + im.mediaType + ';base64,' + im.data.toString('base64'));
+    out = transcript.toHtml(parsed, { id: row.sessionId, imageSrc: srcs });
+  } else if (fmt === 'json') {
+    let doc = parsed;
+    if (imgs && imgs.images.size) {
+      doc = Object.assign({}, parsed, {
+        messages: parsed.messages.map(function (m) {
+          if (!m.images) return m;
+          return Object.assign({}, m, {
+            images: m.images.map(function (im) {
+              const got = im.hash && imgs.images.get(im.hash);
+              return got ? Object.assign({}, im, { data: got.data.toString('base64') }) : im;
+            }),
+          });
+        }),
+      });
+    }
+    out = JSON.stringify(doc, null, 2);
+  } else {
+    let links = null;
+    if (imgs && outArg !== '-') {
+      const stem = path.basename(file).replace(/\.md$/i, '');
+      imagesDir = path.join(path.dirname(path.resolve(file)), stem + '.images');
+      const names = _images.writeSidecar(imagesDir, imgs.images);
+      links = new Map();
+      names.forEach(function (n, h) {
+        links.set(h, stem + '.images/' + n);
+      });
+      if (!names.size) imagesDir = null;
+    }
+    out = transcript.toMarkdown(parsed, { id: row.sessionId, imageLinks: links });
+  }
+  const imageNote = imgs ? _images.notCarriedLine(imgs) : null;
   if (outArg === '-') {
     process.stdout.write(out + (out.slice(-1) === '\n' ? '' : '\n'));
+    if (imageNote) process.stderr.write(imageNote + '\n');
     return;
   }
-  const file = outArg || 'keyflip-session-' + row.sessionId.slice(0, 8) + '.' + ext;
   try {
-    fs.writeFileSync(file, out);
+    fs.writeFileSync(file, out, fmt === 'jsonl' ? { mode: 0o600 } : undefined);
   } catch (e) {
     return fail('could not write ' + file + ': ' + (e && e.message));
   }
+  const carried = imgs ? imgs.images.size : fmt === 'jsonl' ? want.length : 0;
   if (JSON_MODE) {
-    jsonOut({ sessionExport: { path: file, format: fmt, messages: parsed.counts.messages } });
+    const se = { path: file, format: fmt, messages: parsed.counts.messages };
+    if (want.length) se.images = { carried: carried, notCarried: imgs ? imgs.notCarried : 0, note: imageNote };
+    if (imagesDir) se.images.dir = imagesDir;
+    jsonOut({ sessionExport: se });
     return;
   }
   print(
@@ -11586,6 +11717,8 @@ function cmdSessionsExport(ctx, rest) {
       ' ' +
       style.dim('(' + fmt + ', ' + parsed.counts.user + ' you / ' + parsed.counts.assistant + ' Claude)'),
   );
+  if (carried) print(style.dim('  · ' + carried + ' image(s) carried' + (imagesDir ? ' → ' + imagesDir : '')));
+  if (imageNote) print(style.warn('  · ' + imageNote));
 }
 
 // Resolve a session arg (a 1-based list index or a sessionId / prefix) to its row {sessionId, project}.
@@ -12781,6 +12914,8 @@ function threadsMirror(ctx, rest) {
       style.dim(' (' + fmtBytes(r.bytes) + ', ' + r.mode + ')'),
   );
   if (r.forced) print(style.warn('⚠ ') + 'written despite a configured git remote (--force).');
+  if (r.images && r.images.carried) print(style.dim('  · ' + r.images.carried + ' image(s) carried beside it'));
+  if (r.images && r.images.note) print(style.warn('  · ' + r.images.note));
   print(style.dim('Remove the text again: ') + style.bold('keyflip threads unmirror ' + t.slug));
 }
 
