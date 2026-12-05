@@ -149,12 +149,15 @@ test('P3: the default threshold is 95 in config, the tick, the MCP tool and the 
   assert.strictEqual(below.state, 'below');
   const over = await _autosw.tick(ctx, { fetch: usageFetch({ TB: 95, TA: 10 }), nowMs: 2, cacheTtlMs: 0 });
   assert.strictEqual(over.state, 'switched');
-  // the MCP service install writes --threshold 95 when none is given
+  // the MCP service install writes no threshold when none is given: the job reads config (95) on every check
   const state = { which: script() };
   ctx.run = fakeRun(state);
   await tool('keyflip_autoswitch_service').run(ctx, { action: 'install', confirm: true });
   const argv = svc.plistArgs(fs.readFileSync(svc.plistPath(ctx.home), 'utf8'));
-  assert.strictEqual(argv[argv.indexOf('--threshold') + 1], '95');
+  assert.strictEqual(argv.indexOf('--threshold'), -1, 'nothing baked: ' + argv.join(' '));
+  const st = svc.status(ctx, { home: ctx.home, run: ctx.run });
+  assert.strictEqual(st.threshold, 95, 'status reports the config threshold');
+  assert.strictEqual(st.policySource, 'config');
   // and the MCP tick, without a threshold, uses it too
   ctx.fetch = usageFetch({ TA: 94, TB: 96 }); // a is active now at 94%; b (the primary) has not recovered
   const r = await tool('keyflip_autoswitch_tick').run(ctx, { confirm: true });

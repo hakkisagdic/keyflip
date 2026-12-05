@@ -53,6 +53,7 @@ import * as _chatsession from './chatsession.js';
 import * as _fleet from './fleet.js';
 import * as _rt from './relaytransfer.js';
 import * as _svc from './autoswitchservice.js';
+import * as _asplan from './autoswitchplan.js';
 import * as _identity from './identity.js';
 import * as _failover from './failover.js';
 import * as _desktoprestart from './desktoprestart.js';
@@ -4107,6 +4108,40 @@ const TOOLS = [
     },
   },
   {
+    name: 'keyflip_autoswitch_plan',
+    title: 'What autoswitch would decide now, and at the threshold (read-only)',
+    description:
+      'Read-only plan of the autoswitch policy: the policy from keyflip config (strategy, e.g. soonest-reset; threshold; early-move margin; warning level; whether the paid API failover is on), the service state, each account\'s usage, weekly reset and whether it can be a target (a dead login, a disabled account or another account\'s token never is), and the decision: stay, move to an account at the threshold, move early to the account whose weekly window resets first, or move back to the account it left. `assume` lists what-if readings such as ["work=99"] or ["work=0@2026-12-11T23:00:00Z"] (usage %, optionally a weekly reset). Switches nothing; no confirmation needed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        assume: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'What-if readings: name=pct or name=pct@ISO.',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      const assume = _asplan.parseAssume((args && args.assume) || []);
+      return {
+        autoswitchPlan: await _asplan.plan(ctx, {
+          assume: assume,
+          fetch: ctx.fetch,
+          run: ctx.run,
+          desktopAccount:
+            ctx.appDataDir && ctx.platform === 'darwin' && process.env.KEYFLIP_TEST_OFFLINE !== '1'
+              ? function (c) {
+                  return _desktoprestart.desktopAccountNow(c);
+                }
+              : undefined,
+        }),
+      };
+    },
+  },
+  {
     name: 'keyflip_autoswitch_service',
     title: 'Run autoswitch unattended (background service)',
     description:
@@ -4117,7 +4152,7 @@ const TOOLS = [
         action: { type: 'string', enum: ['status', 'install', 'remove'] },
         interval: { type: 'integer', description: 'Seconds between checks (default 300, clamped 60..21600).' },
         threshold: { type: 'integer', description: 'Utilization % to switch at.' },
-        strategy: { type: 'string', enum: ['best', 'next-available'] },
+        strategy: { type: 'string', enum: ['best', 'next-available', 'soonest-reset'] },
         group: { type: 'string' },
         confirm: confirmProp.confirm,
       },
@@ -4131,11 +4166,13 @@ const TOOLS = [
       if (args.action === 'status') return { autoswitchService: svc.status(ctx, { home: ctx.home, run: ctx.run }) };
       needConfirm(args);
       if (args.action === 'remove') return { removed: svc.uninstall(ctx, { home: ctx.home, run: ctx.run }) };
+      // Only what is given here is written into the job; the rest is read from keyflip config on every
+      // check (autoswitch.threshold, .strategy, .group, .soonestMarginHours, .warnPoints).
       const r = svc.install(ctx, {
         home: ctx.home,
         run: ctx.run,
         interval: args.interval,
-        threshold: args.threshold !== undefined ? args.threshold : _config.get(ctx, 'autoswitch.threshold'),
+        threshold: args.threshold,
         strategy: args.strategy,
         group: args.group,
       });

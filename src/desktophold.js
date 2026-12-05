@@ -98,7 +98,9 @@ function refuseAuto(ctx, target, opts) {
     );
   }
   const cur = opts.current || null;
-  if (cur && cur !== target && typeof opts.usedPct === 'function') {
+  // A soonest-reset (early) move goes to the account whose weekly window resets first ON PURPOSE, fuller
+  // or not: the tick already required real room on it (the switch-back floor). The manual hold still wins.
+  if (cur && cur !== target && typeof opts.usedPct === 'function' && !opts.early) {
     let a;
     let b;
     try {
