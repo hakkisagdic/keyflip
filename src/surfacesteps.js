@@ -26,6 +26,15 @@ function runnerOf(ctx, opts) {
   return defaultRunner;
 }
 
+// The runner handed to agyusage.readUsage: only an injected one. With none, agyusage uses its own detached,
+// terminal-less runner; the shared defaultRunner above (spawnSync, inherits the controlling terminal) would let
+// agy open a browser login on the owner's screen when its silent login fails.
+function agyRunnerOf(ctx, opts) {
+  if (opts && typeof opts.runner === 'function') return opts.runner;
+  if (ctx && typeof ctx.runner === 'function') return ctx.runner;
+  return undefined;
+}
+
 function nowMsOf(opts) {
   if (opts && typeof opts.now === 'function') return opts.now();
   if (opts && typeof opts.nowMs === 'number') return opts.nowMs;
@@ -197,7 +206,7 @@ async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
   }
 
   const verify = await agyusage.readUsage(ctx, {
-    runner: runner,
+    runner: agyRunnerOf(ctx, opts),
     now: function () {
       return nowMs;
     },
@@ -281,7 +290,7 @@ async function onTick(ctx, opts) {
   }
 
   const usageRes = await agyusage.readUsage(ctx, {
-    runner: runner,
+    runner: agyRunnerOf(ctx, opts),
     now: function () {
       return nowMs;
     },
