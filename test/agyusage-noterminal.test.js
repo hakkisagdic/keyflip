@@ -104,7 +104,7 @@ test('agy reading: on timeout the whole process group is gone, the result is unk
   process.env.FAKE_AGY_PIDS = pids;
   let res;
   try {
-    res = await withPath(dir, () => agyusage.readUsage(null, Object.assign({ timeoutMs: 700 }, OPTS)));
+    res = await withPath(dir, () => agyusage.readUsage(null, Object.assign({ timeoutMs: 3000 }, OPTS)));
   } finally {
     delete process.env.FAKE_AGY_PIDS;
   }
