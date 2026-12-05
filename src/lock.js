@@ -2,11 +2,26 @@
 // switch (e.g. double-fired alias, the launcher app racing a terminal). The lock
 // is <configDir>/.lock holding {pid, at, token}. A lock is reclaimed only when
 // its owner is provably gone (dead pid) or absurdly old (a safety net against a
-// crashed process whose pid was later reused). release() removes the file ONLY
-// if it still carries our token, so a holder whose lock was reclaimed can never
-// delete the new owner's lock.
+// crashed process whose pid was later reused).
+//
+// Exclusion rests on two rules:
+// 1. The lock file is only ever CREATED when absent (hard link, or exclusive create) — never overwritten.
+// 2. The lock file is only ever REMOVED by a compare-and-remove: under an exclusive guard file keyed by the
+//    exact content the remover saw (the content carries the holder's unique token), the remover reads the
+//    file again and removes it only if it is still that same content. release() and every stale reclaim
+//    go through it, so a remover can never delete a lock it has not just verified: not a newer holder's,
+//    not one another reclaimer already replaced. While the guard is held the file cannot change under
+//    the remover: nobody can create it (it exists) and every other remover of that content needs the guard.
+// A lock file found missing is never "stale": its holder just let go, and the create is simply tried again.
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+
+// A guard is held only for a re-read and a remove (microseconds). One whose owner died is reclaimed at
+// once; one held this long by a live pid is presumed stuck (pid reused), like the lock's own staleMs.
+const GUARD_STALE_MS = 5 * 60 * 1000;
+// Guards of guards (a remover that died holding a guard whose own remover died ...) are followed this deep.
+const GUARD_DEPTH = 3;
 
 function pidAlive(pid) {
   try {
@@ -27,6 +42,142 @@ function makeToken() {
   return process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
 }
 
+function holderContent() {
+  return JSON.stringify({ pid: process.pid, at: Date.now(), token: makeToken() });
+}
+
+// The file's content, or null when there is no file. Any other error is real and is thrown.
+function readRaw(p) {
+  try {
+    return fs.readFileSync(p, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+// The guard file serializing the removers of `p` while it holds exactly `raw`.
+function guardFor(p, raw) {
+  return p + '.rm-' + crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+}
+
+// An empty lock file is a holder between its exclusive create and its write (the no-hard-link fallback):
+// stale only once its mtime is past staleMs. -> true | false | null (no file)
+function emptyIsStale(p, staleMs) {
+  try {
+    return Date.now() - fs.statSync(p).mtimeMs > staleMs;
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+// May the holder of this content be reclaimed? -> { gone } | { stale, info }
+function judge(p, raw, staleMs) {
+  if (raw === '') {
+    const s = emptyIsStale(p, staleMs);
+    return s === null ? { gone: true } : { stale: s, info: null };
+  }
+  let info;
+  try {
+    info = JSON.parse(raw);
+  } catch {
+    return { stale: true, info: null }; // non-empty and not JSON: never a whole file we wrote
+  }
+  if (!info || typeof info !== 'object') return { stale: true, info: null };
+  const dead = !info.pid || !pidAlive(info.pid);
+  const ancient = Date.now() - (info.at || 0) > staleMs;
+  return { stale: dead || ancient, info: info };
+}
+
+// Create `p` holding `content` only if it does not exist. -> true (created) | false (it exists).
+// The file appears with its content in one step: written to a private temp file, then hard-linked to the
+// name (link fails with EEXIST like an exclusive create). An exclusive create followed by a write left a
+// moment where the file existed but was empty. A file system without hard links (st.linkable turns false)
+// falls back to the exclusive create; an empty file is then treated as a holder mid-write (emptyIsStale).
+function createExclusive(p, content, st) {
+  if (st.linkable) {
+    const tmp = p + '.' + makeToken() + '.tmp';
+    try {
+      fs.writeFileSync(tmp, content, { mode: 0o600 });
+      fs.linkSync(tmp, p);
+      return true;
+    } catch (e) {
+      if (e && e.code === 'EEXIST') return false;
+      if (e && (e.code === 'EPERM' || e.code === 'ENOTSUP' || e.code === 'ENOSYS' || e.code === 'EXDEV')) {
+        st.linkable = false;
+      } else {
+        throw e;
+      }
+    } finally {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  let fd;
+  try {
+    fd = fs.openSync(p, 'wx', 0o600);
+  } catch (e) {
+    if (e && e.code === 'EEXIST') return false;
+    throw e;
+  }
+  try {
+    fs.writeSync(fd, content);
+    fs.closeSync(fd);
+    return true;
+  } catch (e) {
+    // our own write failed (e.g. ENOSPC), not contention: take back the empty file we just created
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* ignore */
+    }
+    try {
+      fs.rmSync(p, { force: true });
+    } catch {
+      /* ignore */
+    }
+    throw e;
+  }
+}
+
+// Compare-and-remove: remove `p` only if it still holds exactly `raw`, with every remover of that same
+// content serialized through the guard file guardFor(p, raw). An empty `raw` is removed only if the file is
+// still empty AND old (an empty file is not unique: a new holder's mid-write file is empty too).
+// -> 'removed' | 'changed' (the file is gone or no longer `raw`: nothing removed) | 'busy' (another remover
+// holds the guard right now; it will finish the job).
+function removeIfSame(p, raw, staleMs, st, depth) {
+  const guard = guardFor(p, raw);
+  const mine = holderContent();
+  for (let tries = 0; tries < 5; tries++) {
+    if (createExclusive(guard, mine, st)) {
+      try {
+        if (readRaw(p) !== raw) return 'changed';
+        if (raw === '' && emptyIsStale(p, staleMs) !== true) return 'changed';
+        fs.rmSync(p, { force: true });
+        return 'removed';
+      } finally {
+        // our own guard; once the remove above is decided, a guard for this content guards nothing more
+        try {
+          if (readRaw(guard) === mine) fs.rmSync(guard, { force: true });
+        } catch {
+          /* left for the next remover to reclaim */
+        }
+      }
+    }
+    const g = readRaw(guard);
+    if (g === null) continue; // that remover just finished
+    const v = judge(guard, g, GUARD_STALE_MS);
+    if (v.gone) continue;
+    if (!v.stale || depth >= GUARD_DEPTH) return 'busy';
+    removeIfSame(guard, g, GUARD_STALE_MS, st, depth + 1); // its remover died holding it
+  }
+  return 'busy';
+}
+
 // Acquire the mutation lock. Resolves to { release() }. Throws Error with
 // code 'ELOCKED' if another live keyflip holds it past timeoutMs.
 async function acquire(configDir, opts) {
@@ -40,101 +191,45 @@ async function acquire(configDir, opts) {
   // reused process). Real mutations finish in seconds; 5 min avoids ever stealing
   // a lock from a legitimately slow switch (app quit/reopen + token refresh).
   const staleMs = opts.staleMs !== undefined ? opts.staleMs : 5 * 60 * 1000;
-  const token = makeToken();
+  const st = { linkable: true };
   const start = Date.now();
   fs.mkdirSync(configDir, { recursive: true });
+  let held = null;
 
   function released() {
-    // Remove the lock file only if it is still ours (token match). Never deletes
-    // a lock a different process now holds.
+    // Remove the lock file only if it still carries our content (token). Never deletes a lock a different
+    // process now holds; 'busy' means a reclaimer is removing ours right now, which is the same outcome.
+    if (held === null) return;
+    const raw = held;
+    held = null;
     try {
-      const info = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (info && info.token === token) fs.rmSync(file, { force: true });
-    } catch (e) {
-      /* gone, or unreadable — leave it for stale-reclaim */
-    }
-  }
-
-  // The lock file appears with its content in one step: written to a private temp file, then hard-linked
-  // to the lock name (link fails with EEXIST when the lock exists, like an exclusive create). An exclusive
-  // create followed by a write left a moment where the lock file existed but was empty; a second process
-  // that read it then took it for an unreadable (stale) lock, removed it and took the lock too, so two
-  // processes held it at once (seen with 8 starts at the same time, 5 Dec 2026). A file system without hard
-  // links falls back to the exclusive create.
-  let linkable = true;
-  function createLinked() {
-    const tmp = file + '.' + token + '.tmp';
-    try {
-      fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, at: Date.now(), token: token }), { mode: 0o600 });
-      fs.linkSync(tmp, file);
-      return true;
-    } catch (e) {
-      if (e && (e.code === 'EPERM' || e.code === 'ENOTSUP' || e.code === 'ENOSYS' || e.code === 'EXDEV')) {
-        linkable = false;
-        return false;
-      }
-      throw e;
-    } finally {
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch (e2) {
-        /* ignore */
-      }
+      removeIfSame(file, raw, staleMs, st, 0);
+    } catch {
+      /* unreadable or not removable — left for stale-reclaim */
     }
   }
 
   for (;;) {
-    let fd = null;
-    try {
-      if (linkable && createLinked()) return { release: released };
-      // here only when hard links are unsupported: the exclusive create
-      fd = fs.openSync(file, 'wx', 0o600);
-      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), token: token }));
-      fs.closeSync(fd);
+    const content = holderContent();
+    if (createExclusive(file, content, st)) {
+      held = content;
       return { release: released };
-    } catch (e) {
-      // Clean up a partially-created lock (fd left open / zero-byte file) if the
-      // write, not the exclusive-create, is what failed (e.g. ENOSPC).
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch (e2) {
-          /* ignore */
-        }
-        try {
-          fs.rmSync(file, { force: true });
-        } catch (e2) {
-          /* ignore */
-        }
-        throw e; // this was our own file op failing, not contention
-      }
-      if (!e || e.code !== 'EEXIST') throw e;
-      let info = null;
-      try {
-        info = JSON.parse(fs.readFileSync(file, 'utf8'));
-      } catch (e2) {
-        /* unreadable = stale */
-      }
-      const dead = !info || !info.pid || !pidAlive(info.pid);
-      const ancient = info && Date.now() - (info.at || 0) > staleMs;
-      if (dead || ancient) {
-        try {
-          fs.rmSync(file, { force: true });
-        } catch (e2) {
-          /* raced */
-        }
-        continue;
-      }
-      if (Date.now() - start >= timeoutMs) {
-        const err = new Error(
-          'another keyflip is running (lock held by pid ' + (info && info.pid) + ') — try again in a moment',
-        );
-        err.code = 'ELOCKED';
-        throw err;
-      }
-      await delay(120);
     }
+    const raw = readRaw(file);
+    // No file: the holder let go between our create and our read. That is not a stale lock; try again.
+    if (raw === null) continue;
+    const v = judge(file, raw, staleMs);
+    if (v.gone) continue;
+    if (v.stale && removeIfSame(file, raw, staleMs, st, 0) !== 'busy') continue;
+    if (Date.now() - start >= timeoutMs) {
+      const err = new Error(
+        'another keyflip is running (lock held by pid ' + (v.info && v.info.pid) + ') — try again in a moment',
+      );
+      err.code = 'ELOCKED';
+      throw err;
+    }
+    await delay(120);
   }
 }
 
-export { acquire, pidAlive as _pidAlive };
+export { acquire, pidAlive as _pidAlive, guardFor as _guardFor };
