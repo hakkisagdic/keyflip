@@ -4517,7 +4517,7 @@ async function embedRawRun(ctx, opts) {
           const v = s.vec;
           const have = v && v.dtype === 'f16' && v.space === space.hash ? Math.min(n, v.count || 0) : 0;
           done += have;
-          if (have < n) queue.push(id);
+          if (have < n && !skipped.has(id)) queue.push(id);
         }
         writeEmbedLock(rctx, {
           pid: process.pid,
@@ -4538,6 +4538,8 @@ async function embedRawRun(ctx, opts) {
     return false;
   };
   let cur = null;
+  // Rows whose chunk file could not be read or does not line up: left for the raw build to repair, not retried.
+  const skipped = new Set();
   // The next batch: chunks in row order, a batch may span rows.
   const nextBatch = function (want) {
     const items = [];
@@ -4553,6 +4555,7 @@ async function embedRawRun(ctx, opts) {
       const got = readRawChunks(chunkPath(rctx, cur.id), cur.readOff, cur.s.chunkBytes || 0, want - items.length);
       if (!got || !got.length) {
         report.errors = (report.errors || 0) + 1;
+        skipped.add(cur.id);
         cur = null;
         continue;
       }
@@ -4576,6 +4579,7 @@ async function embedRawRun(ctx, opts) {
           report,
           'errorsDropped',
         );
+        skipped.add(cur.id);
         cur = null;
       }
     }
@@ -4643,7 +4647,8 @@ async function embedRawRun(ctx, opts) {
       }
       const items = nextBatch(Math.min(batchSize, maxChunks - report.embeddedChunks));
       if (!items.length) {
-        report.complete = true;
+        report.complete = skipped.size === 0;
+        if (skipped.size) report.skippedSources = skipped.size;
         break;
       }
       await pacer.beforeBatch();
@@ -4715,11 +4720,14 @@ async function embedRawRun(ctx, opts) {
   return end(
     report.complete
       ? 'raw layer fully embedded'
-      : report.stopped
-        ? report.stopped.message
-        : report.error
-          ? 'raw embedding failed: ' + report.error
-          : null,
+      : report.skippedSources
+        ? report.skippedSources +
+          ' conversation(s) skipped: their raw chunk file is unreadable or out of line (the raw build repairs it)'
+        : report.stopped
+          ? report.stopped.message
+          : report.error
+            ? 'raw embedding failed: ' + report.error
+            : null,
   );
 }
 

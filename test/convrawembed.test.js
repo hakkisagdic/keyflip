@@ -362,6 +362,28 @@ test('vectors past the committed count (a killed run) are cut before new ones ar
   assert.deepStrictEqual(rawVecFiles(ctx), rawVecFiles(twin));
 });
 
+test('a raw chunk file out of line with its row is skipped and reported, never embedded out of order', async function () {
+  const ctx = ctxFor();
+  await ready(ctx);
+  const dir = path.join(rawDir(ctx), 'chunks');
+  const f = path.join(dir, fs.readdirSync(dir)[0]);
+  const body = fs.readFileSync(f, 'utf8');
+  const lineTwo = body.indexOf('\n') + 1;
+  // The second line claims to be chunk 7 (same length, so the committed size still matches).
+  const bad = body.slice(0, lineTwo) + body.slice(lineTwo).replace('"n":1,', '"n":7,');
+  assert.notStrictEqual(bad, body);
+  fs.writeFileSync(f, bad);
+  const c = {};
+  const r = await convindex.embedRaw(ctx, fast({ embedBatch: 8, post: stub(c) }));
+  assert.strictEqual(r.complete, false);
+  assert.strictEqual(r.skippedSources, 1);
+  assert.strictEqual(r.embeddedChunks, 1, 'only the chunk before the bad line');
+  assert.match(r.message, /skipped/);
+  const again = await convindex.embedRaw(ctx, fast({ embedBatch: 8, post: stub({}) }));
+  assert.strictEqual(again.embeddedChunks, 0);
+  assert.strictEqual(again.complete, false);
+});
+
 test('a grown transcript keeps its raw vectors; only the new raw chunks are embedded', async function () {
   const ctx = ctxFor();
   await ready(ctx, 3);
