@@ -50,7 +50,7 @@ Claude (web and the desktop app) now offers **passkey (WebAuthn) sign-in**. What
 
 ## Requirements
 
-- **Node.js ≥ 18** (Claude Code already needs Node)
+- **Node.js ≥ 20** (Claude Code already needs Node)
 - The **Claude** app / Claude Code, logged in to the account(s) you want to save
 - macOS, Linux, or Windows
 
