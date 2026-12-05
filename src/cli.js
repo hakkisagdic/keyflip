@@ -9260,6 +9260,8 @@ const CONV_USAGE = [
   '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
   '       keyflip conv forget <id> [--confirm]   remove one conversation from the index (without --confirm it only shows what it would remove)',
+  '       keyflip conv image <hash> [--open] [--out <file>] [--json]   one stored image by its full sha256 or the 16-character #… of its label',
+  "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
   '       keyflip conv capabilities | status',
   CONV_WRITES_USAGE,
@@ -9274,6 +9276,8 @@ const CONV_SUBS = [
   'export',
   'transfer',
   'forget',
+  'image',
+  'images',
   'profanity-model',
   'capabilities',
   'status',
@@ -9449,6 +9453,9 @@ function convPrintHits(query, r, limit) {
     );
     if (h.snippet) print('      ' + style.dim('↳ ' + convClip(h.snippet, 220)));
     if (h.images && h.images.length) print('      ' + style.dim('↳ ' + h.images.slice(0, 3).join(' ')));
+    (h.imageFiles || []).slice(0, 3).forEach(function (im) {
+      if (im.path) print('      ' + style.dim('↳ image file: ' + im.path));
+    });
     if (h.alsoIn && h.alsoIn.length) {
       const more = h.alsoIn.slice(0, 2).join(', ') + (h.alsoIn.length > 2 ? ' +' + (h.alsoIn.length - 2) : '');
       print('      ' + style.dim('↳ same text also in ' + more));
@@ -9575,6 +9582,20 @@ function convReportText(ctx, r) {
   line += '\n' + style.dim(parts.join(' · ') + ' · ' + fmtBytes(s.bytes || 0) + ' · ' + (r.ms / 1000).toFixed(1) + 's');
   if (r.stopped) {
     line += '\n' + style.warn('Stopped early: ' + r.stopped.message);
+  }
+  if (r.images && r.images.seen) {
+    line +=
+      '\n' +
+      style.dim(
+        'Images: ' +
+          r.images.stored +
+          ' new in the image store (' +
+          fmtBytes(r.images.bytes || 0) +
+          ') · ' +
+          r.images.existed +
+          ' already there' +
+          (r.images.failed ? ' · ' + r.images.failed + ' could not be written' : ''),
+      );
   }
   if (r.deferred) {
     const why = Object.keys(r.deferredReasons || {})
@@ -10269,6 +10290,7 @@ async function cmdConv(ctx, rest) {
             force: args.indexOf('--force') !== -1,
             redact: convRedact(args),
             imageMaxBytes: _cfg.get(ctx, 'conv.imageMaxBytes'),
+            imageStore: _images.storeDir(ctx.configDir),
           });
         } catch (e) {
           return fail((e && e.message) || String(e));
@@ -10290,6 +10312,7 @@ async function cmdConv(ctx, rest) {
           format: chosen,
           redact: convRedact(args),
           imageMaxBytes: _cfg.get(ctx, 'conv.imageMaxBytes'),
+          imageStore: _images.storeDir(ctx.configDir),
         });
       } catch (e) {
         return fail((e && e.message) || String(e));
@@ -10336,6 +10359,113 @@ async function cmdConv(ctx, rest) {
     return;
   }
 
+  // FAB-2914 D1: the image store `<configDir>/images/<sha256>.<ext>`, filled while the index reads
+  // a source. `conv image <hash>` finds one image by its full hash or the 16-character `#…` of its
+  // label; `conv images` lists the store, or one conversation's images with their stored files.
+  if (sub === 'image') {
+    const ref = positionals(args, CONV_VALUE_FLAGS).join('').trim().toLowerCase().replace(/^#/, '');
+    if (!/^[0-9a-f]{16,64}$/.test(ref))
+      return fail('usage: keyflip conv image <sha256 | 16-character label hash> [--open] [--out <file>] [--json]');
+    const dir = _images.storeDir(ctx.configDir);
+    const file = _images.storeFind(dir, ref);
+    if (!file)
+      return fail(
+        'no stored image for ' +
+          ref +
+          ' — the store is filled while `keyflip conv index` reads a source; `keyflip conv index --force-images` re-reads indexed ones once',
+      );
+    const ext = path.extname(file).slice(1);
+    const info = {
+      hash: path.basename(file, '.' + ext),
+      mediaType: _images.typeOfExt(ext),
+      bytes: fs.statSync(file).size,
+      path: file,
+    };
+    const dims = _images.dimensions(fs.readFileSync(file).subarray(0, 65536));
+    if (dims && dims.w > 0 && dims.h > 0) {
+      info.width = dims.w;
+      info.height = dims.h;
+    }
+    const outFile = flagVal(args, '--out');
+    if (outFile) {
+      const dest = path.resolve(outFile);
+      if (fs.existsSync(dest) && args.indexOf('--force') === -1)
+        return fail('refusing to overwrite ' + dest + ' (use --force)');
+      fs.copyFileSync(file, dest);
+      fs.chmodSync(dest, 0o600);
+      info.copiedTo = dest;
+    }
+    if (args.indexOf('--open') !== -1) {
+      loginmod.openUrl(ctx, file);
+      info.opened = true;
+    }
+    if (JSON_MODE) return jsonOut(info);
+    print(file);
+    print(
+      style.dim(
+        info.mediaType +
+          (info.width ? ' · ' + info.width + 'x' + info.height : '') +
+          ' · ' +
+          fmtBytes(info.bytes) +
+          (info.copiedTo ? ' · copied to ' + info.copiedTo : ''),
+      ),
+    );
+    return;
+  }
+
+  if (sub === 'images') {
+    const ref = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
+    const limitRaw = flagVal(args, '--limit');
+    const limit = limitRaw ? Math.max(1, parseInt(limitRaw, 10) || 20) : 20;
+    const dir = _images.storeDir(ctx.configDir);
+    if (!ref) {
+      const all = _images.storeList(dir).sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const bytes = all.reduce((n, im) => n + im.bytes, 0);
+      const latest = all.slice(0, limit).map((im) => ({
+        hash: im.hash,
+        mediaType: _images.typeOfExt(im.ext),
+        bytes: im.bytes,
+        path: im.file,
+      }));
+      if (JSON_MODE) return jsonOut({ dir: dir, count: all.length, bytes: bytes, latest: latest });
+      print('Image store ' + dir + ': ' + all.length + ' image(s) · ' + fmtBytes(bytes));
+      latest.forEach((im) =>
+        print('  ' + im.hash.slice(0, 16) + '  ' + style.dim(fmtBytes(im.bytes)) + '  ' + im.path),
+      );
+      return;
+    }
+    let conv;
+    try {
+      conv = convLoad(ctx, ref);
+    } catch (e) {
+      return convFailLoad(e);
+    }
+    const list = _images.wanted(conv.messages).map((im) => {
+      const o = { hash: im.hash, mediaType: im.mediaType, bytes: im.bytes != null ? im.bytes : null };
+      if (im.width) o.width = im.width;
+      if (im.height) o.height = im.height;
+      o.path = _images.storeFind(dir, im.hash, im.mediaType);
+      return o;
+    });
+    const stored = list.filter((im) => im.path).length;
+    if (JSON_MODE) return jsonOut({ id: conv.id, count: list.length, stored: stored, images: list });
+    print(conv.id + ': ' + list.length + ' image(s), ' + stored + ' in the image store');
+    list
+      .slice(0, limit)
+      .forEach((im) =>
+        print(
+          '  ' +
+            im.hash.slice(0, 16) +
+            '  ' +
+            style.dim(im.mediaType + (im.width ? ' ' + im.width + 'x' + im.height : '')) +
+            '  ' +
+            (im.path || style.warn('not in the store yet')),
+        ),
+      );
+    if (list.length > limit) print(style.dim('  … ' + (list.length - limit) + ' more (--limit N)'));
+    return;
+  }
+
   if (sub === 'forget') {
     const ref = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!ref) return fail(CONV_USAGE);
@@ -10375,6 +10505,7 @@ async function cmdConv(ctx, rest) {
         redact: convRedact(args),
         now: ctx.now ? ctx.now() : undefined,
         imageMaxBytes: _cfg.get(ctx, 'conv.imageMaxBytes'),
+        imageStore: _images.storeDir(ctx.configDir),
       });
     } catch (e) {
       return fail((e && e.message) || String(e));
@@ -10573,6 +10704,7 @@ async function cmdConv(ctx, rest) {
             force: args.indexOf('--force') !== -1,
             redact: convRedact(args),
             imageMaxBytes: _cfg.get(ctx, 'conv.imageMaxBytes'),
+            imageStore: _images.storeDir(ctx.configDir),
           });
           results.push(res);
         } catch (e) {
@@ -10601,6 +10733,7 @@ async function cmdConv(ctx, rest) {
         force: args.indexOf('--force') !== -1,
         redact: convRedact(args),
         imageMaxBytes: _cfg.get(ctx, 'conv.imageMaxBytes'),
+        imageStore: _images.storeDir(ctx.configDir),
       });
     } catch (e) {
       return fail((e && e.message) || String(e));
@@ -11460,7 +11593,10 @@ function cmdSessionsExport(ctx, rest) {
   let imgs = null;
   let imagesDir = null;
   if (want.length && fmt !== 'jsonl') {
-    imgs = _images.collect(row.file, want, { maxBytes: _cfg.get(ctx, 'conv.imageMaxBytes') });
+    imgs = _images.collect(row.file, want, {
+      maxBytes: _cfg.get(ctx, 'conv.imageMaxBytes'),
+      storeDir: _images.storeDir(ctx.configDir),
+    });
   }
   let out;
   if (fmt === 'jsonl') {

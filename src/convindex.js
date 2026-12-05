@@ -48,6 +48,8 @@ const ID_SCHEME = 2;
 // the flag changes that conversation's hash, so those sources re-chunk on their own — bumping
 // here would re-parse all 142 MB of this machine's transcripts to change nothing.
 const CHUNK_SCHEME = 2;
+// FAB-2914 D1: a row read while the image store was open (its images are in `<configDir>/images`).
+const IMAGE_SCHEME = 2;
 const INDEX_DIR = 'conv-index';
 const CHUNK_TARGET = 1400; // characters per chunk
 // A tool result (Cursor keeps it inside the message) is searchable by its head; the tail of a
@@ -765,10 +767,18 @@ function chunkConversation(conv, opts) {
   flush();
   let maskedChunks = 0;
   let modelMaskedChunks = 0;
+  // FAB-2914 D1: each chunk names the images its labels point at ({hash, mediaType, bytes, w, h}),
+  // so a hit resolves to the stored file without reading the source. Text-only chunks keep their shape.
+  const byLabel = new Map();
+  for (const m of conv.messages || []) {
+    for (const im of m.images || []) {
+      if (im && im.hash) byLabel.set(im.hash.slice(0, _images.LABEL_HASH), im);
+    }
+  }
   const mapped = out.map((c, i) => {
     if (c.masked) maskedChunks++;
     if (c.modelMasked) modelMaskedChunks++;
-    return {
+    const row = {
       n: i,
       role: c.role,
       ts: c.ts,
@@ -776,6 +786,15 @@ function chunkConversation(conv, opts) {
       len: _bm25.tokenize(c.text).length,
       text: c.text,
     };
+    if (byLabel.size) {
+      const imgs = _images
+        .labelHashes(c.text)
+        .map((h16) => byLabel.get(h16))
+        .filter(Boolean)
+        .map(_images.compact);
+      if (imgs.length) row.images = imgs;
+    }
+    return row;
   });
   Object.defineProperty(mapped, 'maskedChunks', { value: maskedChunks, enumerable: false });
   Object.defineProperty(mapped, 'modelMaskedChunks', { value: modelMaskedChunks, enumerable: false });
@@ -1220,6 +1239,33 @@ function loadFromIndex(ctx, id) {
     throw e;
   }
   const messages = [];
+  // FAB-2914 D1: image labels resolve to the image store, so a conversation whose source is gone
+  // still shows and exports its images.
+  const known = new Map();
+  chunks.forEach((c) => {
+    (c.images || []).forEach((im) => {
+      if (im && im.hash) known.set(im.hash.slice(0, _images.LABEL_HASH), im);
+    });
+  });
+  const storeDir = _images.storeDir(ctx.configDir);
+  const imagesOf = (text) => {
+    const out = [];
+    _images.labelHashes(text).forEach((h16) => {
+      let im = known.get(h16);
+      if (!im) {
+        const f = _images.storeFind(storeDir, h16);
+        if (!f) return;
+        const ext = path.extname(f).slice(1);
+        im = { hash: path.basename(f, '.' + ext), mediaType: _images.typeOfExt(ext) };
+      }
+      const meta = { mediaType: im.mediaType || 'image/unknown', hash: im.hash };
+      if (im.bytes != null) meta.bytes = im.bytes;
+      if (im.w) meta.width = im.w;
+      if (im.h) meta.height = im.h;
+      out.push(meta);
+    });
+    return out;
+  };
   chunks.forEach((c) => {
     String(c.text)
       .split(/\n\n(?=(?:User|Assistant): )/)
@@ -1231,7 +1277,10 @@ function loadFromIndex(ctx, id) {
           role = m[1] === 'User' ? 'user' : 'assistant';
           text = m[2];
         }
-        messages.push({ role: role, ts: i === 0 ? c.ts || null : null, text: text, tools: [] });
+        const msg = { role: role, ts: i === 0 ? c.ts || null : null, text: text, tools: [] };
+        const imgs = imagesOf(text);
+        if (imgs.length) msg.images = imgs;
+        messages.push(msg);
       });
   });
   const conv = {
@@ -2064,6 +2113,13 @@ async function buildRun(ctx, opts, box) {
     profanityModelMasked: 0,
   };
   if (modelWarning) report.warnings.push(modelWarning);
+  // FAB-2914 D1: every image decoded while a source is read is copied once into the image store,
+  // so its label keeps resolving to the bytes after the source is gone.
+  const imageStore = opts.imageStore === false ? null : _images.openStore(_images.storeDir(ctx.configDir));
+  const imageFields = (conv) => {
+    const n = _images.wanted(conv.messages).length;
+    return n ? { imageScheme: IMAGE_SCHEME, images: n } : { imageScheme: IMAGE_SCHEME };
+  };
   // A store an adapter refused outright contributes no sources at all, so it can never reach the
   // per-source `catch` below. Fold its reason in here: a database past the read budget counts as a
   // skipped source, while a store that still yielded chats from an unreadable -wal is a warning —
@@ -2260,9 +2316,18 @@ async function buildRun(ctx, opts, box) {
         const prevSigOk = ((prev && prev.profanitySig) || null) === curProfanitySig;
         // `--force-images`: a row written before images were labelled is re-read once when its
         // source holds an image block; every other row keeps the fast path.
-        const imageStale = !!opts.forceImages && _images.fileMayHaveImages(src.path);
+        // A row read under the image store (imageScheme) is not read again for it: the flag costs
+        // one pass per source, not one per run.
+        const imageChecked = !!opts.forceImages && !!prev && prev.imageScheme === IMAGE_SCHEME;
+        // Read lazily (it streams the file up to its first image line): only a row that could take
+        // the fast path pays for it.
+        let staleMemo = null;
+        const isImageStale = () => {
+          if (staleMemo === null)
+            staleMemo = !!opts.forceImages && !imageChecked && _images.fileMayHaveImages(src.path);
+          return staleMemo;
+        };
         if (
-          !imageStale &&
           !opts.force &&
           !rebuildProfanity &&
           prevSigOk &&
@@ -2273,11 +2338,17 @@ async function buildRun(ctx, opts, box) {
           prev.chunkScheme === CHUNK_SCHEME &&
           prev.mtimeMs === src.mtimeMs &&
           prev.size === src.size &&
-          chunkBytesOk(ctx, prev)
+          chunkBytesOk(ctx, prev) &&
+          !isImageStale()
         ) {
           const id = claimId(prev.id, srcKey);
           if (id === prev.id) {
-            next[prev.id] = Object.assign({}, prev, accounts.fields(prev));
+            next[prev.id] = Object.assign(
+              {},
+              prev,
+              accounts.fields(prev),
+              opts.forceImages && !imageChecked ? { imageScheme: IMAGE_SCHEME } : {},
+            );
             report.reused++;
             report.profanityMasked += prev.profanityMasked || 0;
             report.profanityModelMasked += prev.profanityModelMasked || 0;
@@ -2317,7 +2388,7 @@ async function buildRun(ctx, opts, box) {
           };
           marked = writeScanState(ctx, scanState);
         }
-        const conv = conversations.load(ctx, src, opts);
+        const conv = _images.withStore(imageStore, () => conversations.load(ctx, src, opts));
         if (Array.isArray(conv.warnings) && conv.warnings.length) {
           conv.warnings.forEach((w) => pushCapped(report.warnings, w, report, 'warningsDropped'));
         }
@@ -2351,7 +2422,7 @@ async function buildRun(ctx, opts, box) {
           chunkBytesOk(ctx, had);
         const hadSigOk = ((had && had.profanitySig) || null) === curProfanitySig;
         if (
-          !imageStale &&
+          !isImageStale() &&
           !opts.force &&
           !rebuildProfanity &&
           hadSigOk &&
@@ -2367,6 +2438,7 @@ async function buildRun(ctx, opts, box) {
             conv.parentId ? { parentId: conv.parentId } : {},
             src.subId ? { subId: src.subId } : {},
             accounts.fields(conv),
+            imageFields(conv),
           );
           report.reused++;
           report.profanityMasked += had.profanityMasked || 0;
@@ -2396,6 +2468,7 @@ async function buildRun(ctx, opts, box) {
             conv.parentId ? { parentId: conv.parentId } : {},
             src.subId ? { subId: src.subId } : {},
             accounts.fields(conv),
+            imageFields(conv),
           );
           report.reused++;
           report.profanityMasked += had.profanityMasked || 0;
@@ -2457,6 +2530,7 @@ async function buildRun(ctx, opts, box) {
             conv.parentId ? { parentId: conv.parentId } : {},
             src.subId ? { subId: src.subId } : {},
             accounts.fields(conv),
+            imageFields(conv),
           );
           report.reused++;
           report.profanityMasked += maskedChunks;
@@ -2499,7 +2573,7 @@ async function buildRun(ctx, opts, box) {
         if (src.subId) entry.subId = src.subId;
         // Which account worked on it — stated if the user said so, inferred from the switch
         // timeline otherwise (and labelled as an inference).
-        Object.assign(entry, accounts.fields(conv));
+        Object.assign(entry, accounts.fields(conv), imageFields(conv));
         stageConversation(id, chunks, entry);
         next[id] = entry;
         report.changed++;
@@ -2548,6 +2622,7 @@ async function buildRun(ctx, opts, box) {
       await activeClassifier.dispose();
     }
   }
+  if (imageStore) report.images = imageStore.stats();
   if (scanStop) {
     // Stopped half way: the scanned rows are committed below and the unscanned ones are kept as
     // they were, exactly like a filtered build. Nothing is removed and nothing is embedded.
@@ -3664,6 +3739,8 @@ function lexical(ctx, query, opts) {
       snippet: makeSnippet(c.text, need),
     };
     if (src.parentId) hit.parentId = src.parentId;
+    const imgFiles = chunkImageFiles(ctx, c);
+    if (imgFiles) hit.imageFiles = imgFiles;
     if (c.h) seenHash.set(c.h, hit);
     hits.push(hit);
   }
@@ -3857,6 +3934,8 @@ async function semantic(ctx, query, opts) {
       snippet: makeSnippet(c.text, needlesForQuery),
     };
     if (src.parentId) hit.parentId = src.parentId;
+    const imgFiles = chunkImageFiles(ctx, c);
+    if (imgFiles) hit.imageFiles = imgFiles;
     if (c.h) seenHash.set(c.h, hit);
     hits.push(hit);
   }
@@ -3918,6 +3997,22 @@ function rrf(lists, limit, perConv, weights) {
       .map((h) => Object.assign(h, { score: h.rrf })),
     collapsed: collapsed,
   };
+}
+
+// FAB-2914 D1: the stored file behind every image a chunk labels. A chunk written with `images`
+// names the full hashes; an older chunk only has labels, resolved by their 16-character prefix.
+// `path` is null when the store does not hold the image (not read under the store yet).
+function chunkImageFiles(ctx, c) {
+  if (!c) return null;
+  const dir = _images.storeDir(ctx.configDir);
+  if (Array.isArray(c.images) && c.images.length)
+    return c.images.map((im) => Object.assign({}, im, { path: _images.storeFind(dir, im.hash, im.mediaType) }));
+  const hs = _images.labelHashes(c.text);
+  if (!hs.length) return null;
+  return hs.map((h16) => {
+    const f = _images.storeFind(dir, h16);
+    return f ? { hash: path.basename(f).split('.')[0], path: f } : { hash: null, prefix: h16, path: null };
+  });
 }
 
 async function search(ctx, query, opts) {

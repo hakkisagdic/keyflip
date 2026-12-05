@@ -177,7 +177,8 @@ test('parse labels an image block and never copies its payload into the message'
   assert.strictEqual(u.images[0].bytes, IMG1.length);
   assert.strictEqual(u.images[0].width, 3);
   assert.strictEqual(u.images[0].height, 2);
-  assert.match(u.text, /^see this error dialog\n\[image: image\/png, 3x2, \d+ B, #[0-9a-f]{8}\]$/);
+  assert.match(u.text, /^see this error dialog\n\[image: image\/png, 3x2, \d+ B, #[0-9a-f]{16}\]$/);
+  assert.ok(u.text.endsWith('#' + sha(IMG1).slice(0, 16) + ']'), 'the label carries the first 16 hash characters');
   assert.ok(!JSON.stringify(p).includes(IMG1.toString('base64')), 'no payload in the parsed transcript');
   assert.ok(images.label(u.images[0]).length < 200, 'labels stay short');
   assert.strictEqual(p.messages[1].images, undefined, 'a message without images has no images key');
@@ -293,6 +294,9 @@ test('conv index --force-images re-reads a row indexed before images were labell
   meta.sources[id].chunkBytes = Buffer.byteLength(stale);
   meta.sources[id].hash = 'stale';
   delete meta.sources[id].chunkHashes;
+  // A row from before the image store (FAB-2914 D1) has no imageScheme.
+  delete meta.sources[id].imageScheme;
+  delete meta.sources[id].images;
   fs.writeFileSync(metaFile, JSON.stringify(meta));
   run(h, ['conv', 'index']);
   const before = json(run(h, ['conv', 'search', 'error dialog', '--has-image', '--lexical', '--json']));

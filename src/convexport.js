@@ -170,7 +170,10 @@ function collectImages(conv, opts) {
   if (opts.images) return opts.images;
   const want = _images.wanted(conv.messages);
   const file = conv.source && conv.source.path;
-  return _images.collect(want.length ? file : null, want, { maxBytes: opts.imageMaxBytes });
+  return _images.collect(want.length ? file : null, want, {
+    maxBytes: opts.imageMaxBytes,
+    storeDir: opts.imageStore || null,
+  });
 }
 
 function dataUris(res) {

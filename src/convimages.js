@@ -4,9 +4,14 @@
 // `{inlineData:{mimeType, data}}`, Kiro `{kind:'image', data:{…}}`). Some chats only make sense
 // with their images, so two things must hold:
 //   1. Search can find them. A parsed message gets a short TEXT LABEL per image
-//      (`[image: image/png, 800x600, 45 KB, #1a2b3c4d]`) appended to its text, and a small
+//      (`[image: image/png, 800x600, 45 KB, #1a2b3c4d5e6f7a8b]`) appended to its text, and a small
 //      `images` array of metadata. The label is what BM25 and the embeddings see; the bytes are
 //      never copied into a message, the index, or a log.
+//   1b. The bytes stay reachable when the source is gone (FAB-2914 D1). While the index reads a
+//      source, every decoded image is copied once into the content-addressed image store
+//      `<configDir>/images/<sha256>.<ext>` (dir 0700, files 0600, never rewritten). The label
+//      carries the first 16 characters of that hash, so a label resolves to one stored file.
+//      The source is only read, never moved or changed.
 //   2. Moving a conversation keeps them. Writers (export, handoff bundle, thread mirror) ask
 //      collect() for the bytes of the images they need; it streams the SOURCE transcript once and
 //      decodes only the wanted hashes, under a per-conversation byte cap. Whatever is not carried
@@ -23,7 +28,14 @@ const MAX_ALT = 80;
 const LABEL_RE = /\[image: [a-z0-9.+-]+\/[a-z0-9.+-]+[^\]\n]*\]/gi;
 const HAS_LABEL_RE = /\[image: [a-z0-9.+-]+\/[a-z0-9.+-]+[^\]\n]*\]/i;
 // Cheap pre-filter for a raw JSONL line: only lines that can hold an image block are parsed.
-const LINE_HINT_RE = /"(?:type|kind)"\s*:\s*"(?:input_)?image"|"inlineData"|"image_url"/;
+const LINE_HINT_RE = /"(?:type|kind)"\s*:\s*"(?:input_)?image"|"inlineData"|"image_url"|"Image"\s*:\s*\{/;
+// The label's hash: the first LABEL_HASH characters of the full sha256 (the store file name).
+const LABEL_HASH = 16;
+const LABEL_HASH_RE = /\[image: [^\]\n]*#([0-9a-f]{16})\]/g;
+const STORE_DIR = 'images';
+const HASH_RE = /^[0-9a-f]{64}$/;
+// Kiro keeps a screenshot as a JSON array of byte values; anything bigger is not an image we keep.
+const MAX_BYTE_ARRAY = 64 * 1024 * 1024;
 
 const EXT = Object.assign(Object.create(null), {
   'image/png': 'png',
@@ -41,6 +53,12 @@ function extOf(mediaType) {
   return EXT[String(mediaType || '').toLowerCase()] || 'bin';
 }
 
+function typeOfExt(ext) {
+  const e = String(ext || '').toLowerCase();
+  const k = Object.keys(EXT).find((t) => EXT[t] === e && t !== 'image/jpg');
+  return k || 'image/unknown';
+}
+
 function safeMediaType(mt) {
   const s = String(mt || '')
     .toLowerCase()
@@ -53,6 +71,37 @@ function oneLine(s, max) {
     .replace(/[\s\]\[]+/g, ' ')
     .trim();
   return t.length > max ? t.slice(0, max).trimEnd() + '…' : t;
+}
+
+// Kiro CLI: `{format:'jpeg', source:{kind:'bytes', data:[255,216,…]}}`, inside a content block
+// `{kind:'image', data:{…}}` or a tool result item `{Image:{…}}`. Returns a Buffer or null.
+function byteArray(src) {
+  if (!src || typeof src !== 'object' || !Array.isArray(src.data)) return null;
+  const a = src.data;
+  if (!a.length || a.length > MAX_BYTE_ARRAY) return null;
+  for (let i = 0; i < 16 && i < a.length; i++) {
+    const v = a[i];
+    if (typeof v !== 'number' || v < 0 || v > 255 || v !== Math.floor(v)) return null;
+  }
+  return Buffer.from(a);
+}
+
+function formatType(fmt) {
+  if (!fmt) return null;
+  const s = String(fmt).toLowerCase();
+  return s.indexOf('/') !== -1 ? s : 'image/' + s;
+}
+
+function kiroBytesImage(d, named, alt) {
+  if (!d || typeof d !== 'object') return null;
+  const buf = byteArray(d.source);
+  if (!buf) return null;
+  return {
+    mediaType: formatType(d.format || d.mediaType || d.media_type || (d.source && d.source.format)),
+    buf: buf,
+    name: named,
+    alt: alt,
+  };
 }
 
 function parseDataUrl(url) {
@@ -72,9 +121,14 @@ function basenameOf(ref) {
   return b ? oneLine(b, MAX_ALT) : null;
 }
 
-// Recognise one block. Returns { mediaType, data?, name?, alt? } (data = base64 string) or null.
+// Recognise one block. Returns { mediaType, data?, buf?, name?, alt? } (data = base64 string,
+// buf = the bytes when the source holds them as a byte array) or null.
 function blockImage(b) {
   if (!b || typeof b !== 'object' || Array.isArray(b)) return null;
+  if (b.Image && typeof b.Image === 'object' && !Array.isArray(b.Image)) {
+    const k = kiroBytesImage(b.Image, null, null);
+    if (k) return k;
+  }
   const alt = typeof b.alt === 'string' ? b.alt : typeof b.caption === 'string' ? b.caption : null;
   const named =
     typeof b.name === 'string'
@@ -122,6 +176,8 @@ function blockImage(b) {
     const d = b.data;
     if (typeof d === 'string') return { mediaType: b.mediaType || b.format, data: d, name: named, alt: alt };
     if (d && typeof d === 'object') {
+      const k = kiroBytesImage(d, named || (typeof d.name === 'string' ? d.name : null), alt);
+      if (k) return k;
       const raw = typeof d.base64 === 'string' ? d.base64 : typeof d.data === 'string' ? d.data : null;
       let mt = d.mediaType || d.media_type || d.mimeType || d.format;
       if (mt && !/\//.test(mt)) mt = 'image/' + String(mt).toLowerCase();
@@ -175,13 +231,163 @@ function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-// Metadata for one recognised block. The decoded buffer lives only inside this call.
+// The type the bytes themselves say, for a block that names none (or names it wrongly as unknown).
+function sniff(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'image/gif';
+  if (buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+function bytesOf(img) {
+  if (!img) return null;
+  if (Buffer.isBuffer(img.buf)) return img.buf;
+  if (img.data) return Buffer.from(String(img.data), 'base64');
+  return null;
+}
+
+// ---- the image store (FAB-2914 D1) ---------------------------------------------------------
+//
+// `<configDir>/images/<sha256>.<ext>`: one file per distinct image, named by the full hash of its
+// bytes. Written once (an existing file is never rewritten), through a temp file and a rename, so
+// a stopped run leaves no half image under a final name. Only keyflip writes here; the sources
+// stay as they were.
+
+let activeStore = null;
+
+function storeDir(configDir) {
+  return path.join(configDir, STORE_DIR);
+}
+
+function storeFileName(hash, mediaType) {
+  return hash + '.' + extOf(mediaType);
+}
+
+const ALL_EXTS = Array.from(new Set(Object.values(EXT).concat(['bin'])));
+
+// The stored file of a full hash (or a prefix of at least 16 characters), or null.
+function storeFind(dir, ref, mediaType) {
+  const h = String(ref || '')
+    .toLowerCase()
+    .replace(/^#/, '');
+  if (!/^[0-9a-f]{16,64}$/.test(h) || !dir) return null;
+  if (h.length === 64) {
+    const exts = mediaType ? [extOf(mediaType)].concat(ALL_EXTS) : ALL_EXTS;
+    for (const e of exts) {
+      const f = path.join(dir, h + '.' + e);
+      if (fs.existsSync(f)) return f;
+    }
+    return null;
+  }
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return null;
+  }
+  const hit = names.filter((n) => n.slice(0, h.length) === h && /^[0-9a-f]{64}\.[a-z0-9]+$/.test(n));
+  return hit.length === 1 ? path.join(dir, hit[0]) : null;
+}
+
+// Every stored image, as { hash, ext, file, bytes, mtimeMs }. Reads names and sizes, never bytes.
+function storeList(dir) {
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const n of names) {
+    const m = /^([0-9a-f]{64})\.([a-z0-9]+)$/.exec(n);
+    if (!m) continue;
+    const file = path.join(dir, n);
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch {
+      continue;
+    }
+    out.push({ hash: m[1], ext: m[2], file: file, bytes: st.size, mtimeMs: st.mtimeMs });
+  }
+  return out;
+}
+
+// A writer for one run. put() copies an image in unless it is already there; stats() counts.
+function openStore(dir) {
+  const known = new Set();
+  const stats = { seen: 0, stored: 0, existed: 0, failed: 0, bytes: 0 };
+  let ready = false;
+  function ensureDir() {
+    if (ready) return;
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      /* not ours to fix */
+    }
+    ready = true;
+  }
+  function put(hash, mediaType, buf) {
+    if (!HASH_RE.test(String(hash || '')) || !Buffer.isBuffer(buf)) return null;
+    stats.seen++;
+    if (known.has(hash)) {
+      stats.existed++;
+      return null;
+    }
+    try {
+      ensureDir();
+      const name = storeFileName(hash, mediaType);
+      const file = path.join(dir, name);
+      if (fs.existsSync(file) || storeFind(dir, hash)) {
+        known.add(hash);
+        stats.existed++;
+        return file;
+      }
+      // The name is the hash of the bytes; a mismatch is a bug, never a file.
+      if (sha256(buf) !== hash) throw new Error('hash mismatch');
+      const tmp = path.join(dir, '.' + hash + '.' + process.pid + '.tmp');
+      fs.writeFileSync(tmp, buf, { mode: 0o600, flag: 'w' });
+      fs.renameSync(tmp, file);
+      known.add(hash);
+      stats.stored++;
+      stats.bytes += buf.length;
+      return file;
+    } catch {
+      stats.failed++;
+      return null;
+    }
+  }
+  return {
+    dir: dir,
+    put: put,
+    stats: () => Object.assign({}, stats),
+  };
+}
+
+// Run fn() with `store` receiving every image decoded meanwhile (synchronous parsers only).
+function withStore(store, fn) {
+  const prev = activeStore;
+  activeStore = store || null;
+  try {
+    return fn();
+  } finally {
+    activeStore = prev;
+  }
+}
+
+// Metadata for one recognised block. The decoded buffer lives only inside this call (and goes
+// into the image store when a run opened one).
 function describe(img, opts) {
   opts = opts || {};
   const out = { mediaType: safeMediaType(img.mediaType) };
-  if (img.data) {
-    const buf = Buffer.from(String(img.data), 'base64');
+  const buf = bytesOf(img);
+  if (buf) {
+    if (out.mediaType === 'image/unknown') out.mediaType = sniff(buf) || out.mediaType;
     out.hash = sha256(buf);
+    if (activeStore) activeStore.put(out.hash, out.mediaType, buf);
     out.bytes = buf.length;
     const d = dimensions(buf);
     if (d && d.w > 0 && d.h > 0) {
@@ -211,7 +417,7 @@ function label(meta) {
   if (meta.name) bits.push(meta.name);
   if (meta.alt) bits.push(meta.alt);
   if (meta.tool) bits.push('tool result');
-  if (meta.hash) bits.push('#' + meta.hash.slice(0, 8));
+  if (meta.hash) bits.push('#' + meta.hash.slice(0, LABEL_HASH));
   else bits.push('not embedded');
   return '[image: ' + bits.join(', ') + ']';
 }
@@ -222,6 +428,24 @@ function labels(text) {
 
 function hasLabel(text) {
   return HAS_LABEL_RE.test(String(text || ''));
+}
+
+// The 16-character hash of every embedded image a text labels, in order, without repeats.
+function labelHashes(text) {
+  const out = [];
+  const re = new RegExp(LABEL_HASH_RE.source, 'g');
+  let m;
+  while ((m = re.exec(String(text || '')))) if (out.indexOf(m[1]) === -1) out.push(m[1]);
+  return out;
+}
+
+// The compact form the index keeps per image (chunk lines, search hits).
+function compact(im) {
+  const o = { hash: im.hash, mediaType: im.mediaType };
+  if (im.bytes != null) o.bytes = im.bytes;
+  if (im.width) o.w = im.width;
+  if (im.height) o.h = im.height;
+  return o;
 }
 
 // Walk a parsed JSON record for image blocks. visit(img, {tool}) per block.
@@ -245,10 +469,24 @@ function walk(node, visit, depth, tool) {
 }
 
 // Images of one message's content (an array of blocks, or a single block). Returns metadata list.
+// The same image twice in one message (Kiro keeps a tool result's screenshot in two places) is one.
 function fromContent(content, opts) {
   const out = [];
   if (!content || typeof content !== 'object') return out;
-  walk(content, (img, info) => out.push(describe(img, { tool: info.tool })), 0, !!(opts && opts.tool));
+  const seen = new Set();
+  walk(
+    content,
+    (img, info) => {
+      const d = describe(img, { tool: info.tool });
+      if (d.hash) {
+        if (seen.has(d.hash)) return;
+        seen.add(d.hash);
+      }
+      out.push(d);
+    },
+    0,
+    !!(opts && opts.tool),
+  );
   return out;
 }
 
@@ -298,8 +536,10 @@ function eachLine(file, onLine) {
   }
 }
 
-// Read the bytes of the wanted images from a source transcript. Streams line by line, decodes
-// only lines that can hold an image, keeps only wanted hashes, stops at the cap.
+// Read the bytes of the wanted images: first from the image store (opts.storeDir), then from the
+// source transcript for whatever the store does not hold. The source is streamed line by line,
+// only lines that can hold an image are decoded, only wanted hashes are kept, and it stops at
+// the cap. A conversation whose source is gone still gets every stored image.
 // Returns { images: Map<hash,{mediaType, data:Buffer}>, notCarried: n, reason: null|'cap'|'unreadable' }.
 function collect(file, wantedList, opts) {
   opts = opts || {};
@@ -320,7 +560,19 @@ function collect(file, wantedList, opts) {
     else capped.add(im.hash);
   }
   const need = new Set([...want.keys()].filter((h) => !capped.has(h)));
-  if (need.size && file) {
+  if (need.size && opts.storeDir) {
+    for (const h of need) {
+      const f = storeFind(opts.storeDir, h, want.get(h).mediaType);
+      if (!f) continue;
+      try {
+        const data = fs.readFileSync(f);
+        if (sha256(data) === h) got.set(h, { mediaType: safeMediaType(want.get(h).mediaType), data: data });
+      } catch {
+        /* unreadable store file: the source may still have it */
+      }
+    }
+  }
+  if (got.size < need.size && file && fs.existsSync(file)) {
     try {
       eachLine(file, (line) => {
         if (!line || !LINE_HINT_RE.test(line)) return true;
@@ -333,8 +585,8 @@ function collect(file, wantedList, opts) {
         walk(
           j,
           (img) => {
-            if (!img.data) return;
-            const buf = Buffer.from(String(img.data), 'base64');
+            const buf = bytesOf(img);
+            if (!buf) return;
             const h = sha256(buf);
             if (need.has(h) && !got.has(h)) got.set(h, { mediaType: safeMediaType(img.mediaType), data: buf });
           },
@@ -402,6 +654,19 @@ function fileMayHaveImages(file) {
 export {
   DEFAULT_MAX_BYTES,
   LABEL_RE,
+  LABEL_HASH,
+  STORE_DIR,
+  storeDir,
+  storeFileName,
+  storeFind,
+  storeList,
+  typeOfExt,
+  openStore,
+  withStore,
+  labelHashes,
+  compact,
+  sniff,
+  sha256,
   blockImage,
   describe,
   dimensions,

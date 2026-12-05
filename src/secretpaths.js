@@ -25,6 +25,9 @@ const SECRET_DIRS = [
   // Cross-app retrieval index (`keyflip conv index`): chunked CONVERSATION TEXT plus embedding
   // vectors. Rebuildable, but still raw prose — 0600, never versioned, backed up or synced.
   'conv-index',
+  // The conversation image store (`<configDir>/images/<sha256>.<ext>`, FAB-2914 D1): screenshots
+  // copied out of transcripts. Same boundary as the index — 0700/0600, never versioned, backed up or synced.
+  'images',
   // Downloaded local ML models and runtime (`keyflip conv profanity-model install`): large
   // binary weights/node_modules kept under configDir, never versioned, backed up or synced.
   'models',

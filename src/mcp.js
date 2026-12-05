@@ -119,6 +119,7 @@ import * as _convindex from './convindex.js';
 import * as _convwrites from './convwrites.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
+import * as _images from './convimages.js';
 import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnermcp from './runnermcp.js';
@@ -324,6 +325,20 @@ function convByRef(ctx, ref) {
 }
 // Conversation text goes into an agent transcript, so credential-shaped lines are masked unless
 // the caller explicitly opts out (`redact:false`). Same rule as every export path in the CLI.
+// FAB-2914 D1: the images a hit's chunk labels, each with its stored file (`path`, null when the
+// store does not hold it yet; relative to the state dir like every state path, `images/<sha256>.<ext>`).
+// Read the bytes with keyflip_conv_image { hash }.
+function convImageRefs(ctx, files) {
+  return (files || []).map(function (im) {
+    const o = { hash: im.hash || null, mediaType: im.mediaType || null, bytes: im.bytes != null ? im.bytes : null };
+    if (im.w) o.w = im.w;
+    if (im.h) o.h = im.h;
+    if (!im.hash && im.prefix) o.prefix = im.prefix;
+    o.path = im.path ? statePathForAgent(ctx, im.path) : null;
+    return o;
+  });
+}
+
 function convRedactText(text, opts) {
   if (opts && opts.redact === false) return { text: text, count: 0 };
   const r = _secretmask.redactLines(text);
@@ -1887,7 +1902,12 @@ const TOOLS = [
     run: async function (ctx, args) {
       const conv = convByRef(ctx, String(args.id));
       const format = args.format === 'html' ? 'html' : args.format === 'json' ? 'json' : 'md';
-      const r = _convexport.render(conv, { format: format, redact: args.redact !== false });
+      const r = _convexport.render(conv, {
+        format: format,
+        redact: args.redact !== false,
+        imageMaxBytes: _config.get(ctx, 'conv.imageMaxBytes'),
+        imageStore: _images.storeDir(ctx.configDir),
+      });
       const cap = Math.max(1000, Math.min(400000, Number(args.max_chars) || 60000));
       const truncated = r.content.length > cap;
       // Which account worked on it — the user's word, or the switch timeline. The agent must be
@@ -2000,6 +2020,7 @@ const TOOLS = [
             alsoIn: (h.alsoIn || []).slice(0, 5),
             snippet: snip.text,
             redacted: snip.count || 0,
+            ...(h.imageFiles ? { images: convImageRefs(ctx, h.imageFiles) } : {}),
           };
         }),
         warning: r.semanticError
@@ -2072,7 +2093,9 @@ const TOOLS = [
         query: q,
         mode: r.mode || (r.semanticCoverage ? 'hybrid' : 'lexical'),
         sources: (r.hits || []).map(function (h) {
-          return { id: h.id, app: h.app || null, title: h.title, updatedAt: h.updatedAt || null, score: h.score };
+          const s = { id: h.id, app: h.app || null, title: h.title, updatedAt: h.updatedAt || null, score: h.score };
+          if (h.imageFiles) s.images = convImageRefs(ctx, h.imageFiles);
+          return s;
         }),
         redacted: red.count || 0,
         chars: red.text.length,
@@ -2083,6 +2106,43 @@ const TOOLS = [
             : 'vectors unavailable (' + r.semanticError + ') — lexical ranking only'
           : null,
       };
+    },
+  },
+  {
+    name: 'keyflip_conv_image',
+    title: 'Read one image from past conversations',
+    description:
+      "Return the bytes (base64) of one image that a past conversation held, from keyflip's local image store (`images/<sha256>.<ext>` under the keyflip state dir, filled while `keyflip conv index` reads the transcripts, so it works after the source is gone). `hash` is the full sha256 or the 16-character `#…` from an `[image: …]` label; keyflip_conv_search and keyflip_conv_context hits name it under `images[]`. Images over conv.imageMaxBytes come back without bytes and say so. Read-only, local.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hash: { type: 'string', description: 'Full sha256, or its first 16+ characters (the label hash).' },
+      },
+      required: ['hash'],
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      const ref = String(args.hash || '')
+        .trim()
+        .toLowerCase()
+        .replace(/^#/, '');
+      if (!/^[0-9a-f]{16,64}$/.test(ref))
+        throw new Error('hash must be 16 to 64 hex characters (the #… of an image label)');
+      const file = _images.storeFind(_images.storeDir(ctx.configDir), ref);
+      if (!file)
+        throw new Error(
+          'no stored image for ' +
+            ref +
+            ' — the store is filled while `keyflip conv index` reads a source (`--force-images` re-reads indexed ones once)',
+        );
+      const ext = _path.extname(file).slice(1);
+      const hash = _path.basename(file, '.' + ext);
+      const size = fs.statSync(file).size;
+      const cap = _config.get(ctx, 'conv.imageMaxBytes');
+      const out = { hash: hash, mediaType: _images.typeOfExt(ext), bytes: size, path: statePathForAgent(ctx, file) };
+      if (size > cap) return Object.assign(out, { data: null, note: 'over conv.imageMaxBytes (' + cap + ' bytes)' });
+      return Object.assign(out, { data: fs.readFileSync(file).toString('base64') });
     },
   },
   {
@@ -2273,7 +2333,13 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      const opts = { redact: args.redact !== false, force: !!args.force, now: ctx.now ? ctx.now() : undefined };
+      const opts = {
+        redact: args.redact !== false,
+        force: !!args.force,
+        now: ctx.now ? ctx.now() : undefined,
+        imageMaxBytes: _config.get(ctx, 'conv.imageMaxBytes'),
+        imageStore: _images.storeDir(ctx.configDir),
+      };
       const format = args.format === 'html' ? 'html' : args.format === 'json' ? 'json' : 'md';
       const out = args.out ? String(args.out) : null;
 

@@ -662,6 +662,20 @@ function parseKiroCli(text, src, opts) {
       }
       return;
     }
+    if (j.kind === 'ToolResults') {
+      // A tool's screenshot (FAB-2914 D1): Kiro keeps it as a byte array, once in `content` and once
+      // in `results`. Only its label joins the conversation, as the agent's side of the turn; the
+      // tool's text output stays out, as for every other tool result.
+      const item = { role: 'assistant', text: '', ts: d.timestamp || null, tools: [] };
+      let imgs = _images.fromContent(d.content, { tool: true });
+      if (!imgs.length && d.results) imgs = _images.fromContent(d.results, { tool: true });
+      if (!imgs.length) return;
+      item.images = imgs;
+      item.text = _images.withLabels('', imgs);
+      textBytes += Buffer.byteLength(item.text, 'utf8');
+      messages.push(item);
+      return;
+    }
     if (j.kind === 'AssistantMessage') {
       const body = cleanMessage(kiroBlocksText(d.content));
       if (!body) return;

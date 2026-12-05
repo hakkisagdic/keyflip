@@ -975,7 +975,10 @@ function mirrorImages(ctx, file, tl, opts) {
   const dirAbs = mirrorImagesDir(file);
   const rel = path.basename(dirAbs) + '/';
   byFile.forEach(function (want, src) {
-    const res = _images.collect(src, want, { maxBytes: Math.max(1, budget) });
+    const res = _images.collect(src, want, {
+      maxBytes: Math.max(1, budget),
+      storeDir: ctx && ctx.configDir ? _images.storeDir(ctx.configDir) : null,
+    });
     for (const im of res.images.values()) budget -= im.data.length;
     const names = _images.writeSidecar(dirAbs, res.images);
     names.forEach(function (n, h) {
