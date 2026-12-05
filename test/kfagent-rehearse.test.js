@@ -37,7 +37,7 @@ function runCli(ctx, args, opts) {
     env: env,
     encoding: 'utf8',
     input: opts.input !== undefined ? opts.input : undefined,
-    timeout: 120000,
+    timeout: 120000, // a kill cap only: a loaded machine must not turn a slow start into a null exit status
   });
 }
 

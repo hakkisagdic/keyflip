@@ -17,6 +17,7 @@
 //     before it leaves the machine. Localhost (the Ollama default) keeps full fidelity.
 //   * `--hybrid` fuses lexical + vector rankings with Reciprocal Rank Fusion.
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import childProcess from 'child_process';
@@ -1068,7 +1069,12 @@ async function pauseAtLeast(ms) {
   }
 }
 
-async function embedSource(ctx, id, chunks, prev, space, opts, guard) {
+// The fixed pause after each embedding batch (ms), 0 when none is configured.
+function embedPauseOf(opts) {
+  return opts && opts.embedPauseMs > 0 ? Math.max(0, Math.min(60000, Math.floor(Number(opts.embedPauseMs)))) : 0;
+}
+
+async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
   // A source with no chunks on disk has nothing to embed. Never record it as vectorized:
   // doing so used to leave a 0-byte vector file and a meta row claiming "embedded", which
   // hid the real problem (missing/torn chunk file) behind a healthy-looking count.
@@ -1127,11 +1133,11 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard) {
   const reusedCount = chunks.length - need.length;
   const batchSize =
     opts && opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
-  const pauseMs =
-    opts && opts.embedPauseMs > 0 ? Math.max(0, Math.min(60000, Math.floor(Number(opts.embedPauseMs)))) : 0;
+  const pauseMs = embedPauseOf(opts);
   const fresh = [];
   for (let i = 0; i < need.length; i += batchSize) {
     if (guard) guard.assertOk();
+    if (pacer) await pacer.beforeBatch();
     const batch = need.slice(i, i + batchSize).map((c) => safeForEmbedding(c.text, space).slice(0, EMBED_MAX_CHARS));
     // A flaky local endpoint (busy model, restarted Ollama) must cost a retry, not the whole
     // run: embedSource throws only after 3 tries, and the caller skips just this source.
@@ -1345,6 +1351,7 @@ function makeRunGuard(opts) {
   let timer = null;
   let stopped = null;
   let peakRss = 0;
+  let noteFn = null; // the load brake adds its load and pause to every progress line
 
   function where() {
     return state.phase + ' ' + state.done + '/' + state.total;
@@ -1370,8 +1377,18 @@ function makeRunGuard(opts) {
         ' · ' +
         Math.round((now - startedAt) / 1000) +
         's elapsed' +
-        (idle >= 60 ? ' · no step finished for ' + idle + 's' : ''),
+        (idle >= 60 ? ' · no step finished for ' + idle + 's' : '') +
+        progressNote(),
     );
+  }
+  function progressNote() {
+    if (!noteFn) return '';
+    try {
+      const n = noteFn();
+      return n ? ' · ' + n : '';
+    } catch {
+      return '';
+    }
   }
   function check() {
     if (stopped) return stopped;
@@ -1413,6 +1430,10 @@ function makeRunGuard(opts) {
   }
   return {
     check: check,
+    where: where,
+    setNote: function (fn) {
+      noteFn = typeof fn === 'function' ? fn : null;
+    },
     assertOk: function () {
       const s = check();
       if (s) throw new GuardStop(s);
@@ -1441,6 +1462,123 @@ function makeRunGuard(opts) {
     end: function () {
       if (timer) clearInterval(timer);
       timer = null;
+    },
+  };
+}
+
+// ---- load brake ------------------------------------------------------------------------------
+// The fixed `--embed-pause-ms` does not slow down when the machine is already overloaded, so a job started
+// during a boot storm kept a GPU and several cores busy at the worst time. The brake reads the 1-minute load
+// average once per embedding batch:
+//   - above conv.maxLoadFactor x cores: sleep before the batch, twice the fixed pause, then doubling for each
+//     further batch under load, up to conv.maxBackoffMs; one calm reading starts the sequence over;
+//   - above twice that limit for conv.loadGiveUpMin minutes in a row: stop like the memory and time guards do
+//     (progress saved, `report.stopped`, exit 0); the next scheduled run resumes;
+//   - the machine booted less than conv.minUptimeMin minutes ago: do not start at all, same clean stop.
+// Tests inject opts.loadavg / opts.uptime (and opts.cores, opts.sleep, opts.clock). Without an injection a test
+// process reads neither (a loaded test machine must not slow the suite); a real run reads `os`.
+const LOAD_FALLBACK_BASE_MS = 500;
+
+function inTestProcess() {
+  return process.env.KEYFLIP_TEST_OFFLINE === '1' || !!process.env.NODE_TEST_CONTEXT;
+}
+
+function cfgNumber(ctx, over, key) {
+  if (over !== undefined && over !== null && over !== '' && Number.isFinite(Number(over)) && Number(over) >= 0) {
+    return Number(over);
+  }
+  return Number(_config.get(ctx, key));
+}
+
+function fmtLoad(n) {
+  return n == null ? 'n/a' : (Math.round(n * 10) / 10).toFixed(1);
+}
+
+function fmtUptime(sec) {
+  return sec == null ? 'n/a' : Math.round(sec) < 120 ? Math.round(sec) + ' s' : Math.round(sec / 60) + ' min';
+}
+
+function makeLoadPacer(ctx, opts, guard, pauseMs) {
+  opts = opts || {};
+  const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
+  const sleep = typeof opts.sleep === 'function' ? opts.sleep : pauseAtLeast;
+  const num = function (v) {
+    const n = Array.isArray(v) ? Number(v[0]) : Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const readLoad =
+    typeof opts.loadavg === 'function' ? () => num(opts.loadavg()) : inTestProcess() ? null : () => num(os.loadavg());
+  const readUptime =
+    typeof opts.uptime === 'function' ? () => num(opts.uptime()) : inTestProcess() ? null : () => num(os.uptime());
+  const cores =
+    opts.cores > 0
+      ? Number(opts.cores)
+      : Math.max(
+          1,
+          typeof os.availableParallelism === 'function' ? os.availableParallelism() : (os.cpus() || []).length,
+        );
+  const factor = cfgNumber(ctx, opts.maxLoadFactor, 'conv.maxLoadFactor');
+  const maxBackoffMs = cfgNumber(ctx, opts.maxBackoffMs, 'conv.maxBackoffMs');
+  const giveUpMin = cfgNumber(ctx, opts.loadGiveUpMin, 'conv.loadGiveUpMin');
+  const minUptimeMin = cfgNumber(ctx, opts.minUptimeMin, 'conv.minUptimeMin');
+  const limit = factor * cores;
+  const baseMs = pauseMs > 0 ? pauseMs : LOAD_FALLBACK_BASE_MS;
+  let step = 0; // consecutive batches that met a load above the limit
+  let highSince = null; // when the load first went above twice the limit, in this unbroken stretch
+  let lastLoad = null;
+  let lastSleepMs = 0;
+
+  function stopObj(load, uptimeSec, extra) {
+    return Object.assign(
+      {
+        reason: 'load',
+        load: load,
+        uptimeSec: uptimeSec,
+        message: 'backing off: load ' + fmtLoad(load) + ', uptime ' + fmtUptime(uptimeSec) + '; next interval resumes',
+      },
+      extra || {},
+    );
+  }
+  return {
+    limit: limit,
+    // The boot-storm check, once, before any work: a stop object or null.
+    startupStop: function () {
+      if (!(minUptimeMin > 0) || !readUptime) return null;
+      const up = readUptime();
+      if (up == null || up >= minUptimeMin * 60) return null;
+      return stopObj(readLoad ? readLoad() : null, up, { minUptimeMin: minUptimeMin });
+    },
+    // Called before each embedding batch.
+    beforeBatch: async function () {
+      if (!(factor > 0) || !readLoad) return;
+      const load = readLoad();
+      if (load == null) return;
+      lastLoad = load;
+      const now = clock();
+      if (load > 2 * limit) {
+        if (highSince === null) highSince = now;
+        if (giveUpMin > 0 && now - highSince >= giveUpMin * 60000) {
+          throw new GuardStop(
+            stopObj(load, readUptime ? readUptime() : null, { giveUpMin: giveUpMin, limit: limit, phase: 'embed' }),
+          );
+        }
+      } else {
+        highSince = null;
+      }
+      if (load > limit) {
+        step++;
+        lastSleepMs = Math.min(maxBackoffMs, baseMs * Math.pow(2, Math.min(step, 30)));
+        if (lastSleepMs > 0) await sleep(lastSleepMs);
+        guard.assertOk();
+      } else {
+        step = 0;
+        lastSleepMs = 0;
+      }
+    },
+    // The load and pause part of a progress line.
+    note: function () {
+      if (!(factor > 0) || lastLoad == null) return '';
+      return 'load ' + fmtLoad(lastLoad) + ' (limit ' + fmtLoad(limit) + ') · pause ' + (pauseMs + lastSleepMs) + ' ms';
     },
   };
 }
@@ -1492,6 +1630,23 @@ async function build(ctx, opts) {
 }
 
 async function buildRun(ctx, opts, box) {
+  const wantEmbed = !!(opts.embed || opts.semantic);
+  // The load brake. Its boot-storm check comes first of all: a run right after boot must not even load the local
+  // profanity model (the heaviest start-up step), so the answer is known before anything else is done.
+  const pacer =
+    wantEmbed && !opts.background
+      ? makeLoadPacer(
+          ctx,
+          opts,
+          {
+            assertOk: function () {
+              if (box.guard) box.guard.assertOk();
+            },
+          },
+          embedPauseOf(opts),
+        )
+      : null;
+  const earlyStop = pacer ? pacer.startupStop() : null;
   const profanityEnabled =
     typeof opts.profanityFilter === 'boolean' ? opts.profanityFilter : _config.get(ctx, 'conv.profanityFilter');
   const configuredModel = profanityEnabled
@@ -1524,7 +1679,9 @@ async function buildRun(ctx, opts, box) {
         };
       } else {
         try {
-          activeClassifier = await _profanityModel.loadLocalClassifier(ctx, configuredModel);
+          // On an early stop nothing is scanned, so the model is not loaded; its id and hash still go into the
+          // signature, so the index rows keep describing the model they were written with.
+          activeClassifier = earlyStop ? null : await _profanityModel.loadLocalClassifier(ctx, configuredModel);
           activeModelHash = installed.hash || installed.version || '1';
         } catch (e) {
           modelFallback = true;
@@ -1661,8 +1818,8 @@ async function buildRun(ctx, opts, box) {
     claimed.set(id, srcKey);
     return id;
   }
-  const wantEmbed = !!(opts.embed || opts.semantic);
   const space = wantEmbed ? spaceOf(opts, ctx) : null;
+  if (pacer) guard.setNote(pacer.note);
   if (wantEmbed && opts.background) {
     // Write lexical chunks synchronously first, then kick off a detached background worker to
     // generate or migrate embeddings incrementally without blocking the terminal.
@@ -1757,6 +1914,8 @@ async function buildRun(ctx, opts, box) {
   let done = 0;
   let scanStop = null;
   try {
+    // A boot storm: the machine came up minutes ago. Nothing is scanned or embedded; the rows stay as they were.
+    if (earlyStop) throw new GuardStop(earlyStop);
     for (const src of sources) {
       done++;
       guard.step('scan', done, sources.length);
@@ -2289,7 +2448,7 @@ async function buildRun(ctx, opts, box) {
               vec: entry._oldVec || entry.vec,
               chunkHashes: entry._oldHashes || entry.chunkHashes,
             });
-            const vec = await embedSource(ctx, id, chunks, prev, space, opts, guard);
+            const vec = await embedSource(ctx, id, chunks, prev, space, opts, guard, pacer);
             if (vec) {
               const newlyEmbedded = typeof vec._embeddedChunks === 'number' ? vec._embeddedChunks : chunks.length;
               delete vec._embeddedChunks;
@@ -3395,6 +3554,7 @@ export {
   loadFromIndex,
   forget,
   build,
+  makeLoadPacer,
   catalog,
   status,
   backgroundStatus,
