@@ -36,6 +36,7 @@ const KINDS = [
   'autoswitch.tick',
   'agent.tick',
   'pace.limit',
+  'pace.clear',
   'limit.switch',
   'desktop.switch',
   'pace.pick',

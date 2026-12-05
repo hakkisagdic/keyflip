@@ -36,7 +36,16 @@ keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p 
 - A spent pool (usage limit reached) rests the account: the next job goes elsewhere. Record it by hand with
   `keyflip pace note <account> quota`.
 - A per-minute rate limit paces new starts on the same account for two minutes: `keyflip pace note <account> rate`.
-- The plugin's `StopFailure` hook and the keyflip agent record both kinds (ledger kind `pace.limit`).
+- The plugin's `StopFailure` hook and the keyflip agent record both kinds (ledger kind `pace.limit`). Each mark
+  carries its evidence (source, the matched text redacted to 200 characters, session id, entrypoint), shown on the
+  row's `mark` in `keyflip pace --json`.
+- A reading beats an unconfirmed mark: when a usage reading newer than the mark shows every pool the job needs
+  below the stop line, the mark rests the account only for a probe window (`pace.probeMinutes`, 15 min, doubling
+  for each further hit inside `pace.probeResetHours`, 6 h, never past the mark's own end). A reading at or after
+  the mark at the stop line, or no readable usage, keeps the mark until the reset.
+- `keyflip pace clear <account>|--all` removes spent and rate marks (ledger kind `pace.clear`).
+- When `keyflip run --account auto` finds no account, keyflip sends one `quota` notification (at most every
+  30 minutes) naming each account's reason, if `keyflip notify` has a sink.
 
 ## keyflip's own agent
 

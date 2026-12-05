@@ -449,6 +449,20 @@ SCHEMA['pace.rateBackoffSeconds'] = {
   max: 3600,
   help: 'After a per-minute rate-limit 429, no new job starts on that account for this long (pacing on the same account).',
 };
+SCHEMA['pace.probeMinutes'] = {
+  type: 'int',
+  default: 15,
+  min: 1,
+  max: 1440,
+  help: 'A spent-quota mark that a newer reading contradicts (every pool the job needs below the stop) rests the account only this long, doubling for each further such hit inside pace.probeResetHours, never past the mark itself.',
+};
+SCHEMA['pace.probeResetHours'] = {
+  type: 'int',
+  default: 6,
+  min: 1,
+  max: 168,
+  help: 'Spent-quota hits on one account inside this many hours double the probe window of the next one.',
+};
 SCHEMA['pace.strategy'] = {
   type: 'enum',
   values: ['pace', 'use-it-or-lose-it'],
