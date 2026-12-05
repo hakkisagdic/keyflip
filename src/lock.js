@@ -55,9 +55,39 @@ async function acquire(configDir, opts) {
     }
   }
 
+  // The lock file appears with its content in one step: written to a private temp file, then hard-linked
+  // to the lock name (link fails with EEXIST when the lock exists, like an exclusive create). An exclusive
+  // create followed by a write left a moment where the lock file existed but was empty; a second process
+  // that read it then took it for an unreadable (stale) lock, removed it and took the lock too, so two
+  // processes held it at once (seen with 8 starts at the same time, 5 Dec 2026). A file system without hard
+  // links falls back to the exclusive create.
+  let linkable = true;
+  function createLinked() {
+    const tmp = file + '.' + token + '.tmp';
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, at: Date.now(), token: token }), { mode: 0o600 });
+      fs.linkSync(tmp, file);
+      return true;
+    } catch (e) {
+      if (e && (e.code === 'EPERM' || e.code === 'ENOTSUP' || e.code === 'ENOSYS' || e.code === 'EXDEV')) {
+        linkable = false;
+        return false;
+      }
+      throw e;
+    } finally {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch (e2) {
+        /* ignore */
+      }
+    }
+  }
+
   for (;;) {
     let fd = null;
     try {
+      if (linkable && createLinked()) return { release: released };
+      // here only when hard links are unsupported: the exclusive create
       fd = fs.openSync(file, 'wx', 0o600);
       fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), token: token }));
       fs.closeSync(fd);
