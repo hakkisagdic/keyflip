@@ -408,6 +408,11 @@ SCHEMA['conv.profanityThreshold'] = {
   max: 1,
   help: 'Score threshold (0..1) at/above which the local profanity model masks a sentence with […] (default 0.8).',
 };
+SCHEMA['conv.raw'] = {
+  type: 'bool',
+  default: true,
+  help: 'Keep the raw layer (conv-index/raw/): tool inputs and outputs, thinking text and other content the conversation index leaves out, scrubbed of secrets and personal data, each item stored once. Searched only with `conv search --raw` (MCP raw: true). Off = `conv index` leaves it as it is.',
+};
 SCHEMA['conv.keepDeleted'] = {
   type: 'bool',
   default: true,

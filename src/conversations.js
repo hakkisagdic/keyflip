@@ -26,6 +26,7 @@ import { StringDecoder } from 'string_decoder';
 import { run } from './exec.js';
 import * as transcript from './transcript.js';
 import * as _images from './convimages.js';
+import * as _raw from './convraw.js';
 import * as foreign from './foreign.js';
 import * as cursor from './cursor.js';
 import * as opencode from './opencode.js';
@@ -431,6 +432,8 @@ function parseClaudeLocal(text, src, opts) {
     maxMessages: MAX_MESSAGES,
     maxTextBytes: MAX_TEXT_BYTES,
     maxMessageChars: MAX_MESSAGE_CHARS,
+    raw: opts && opts.rawSink,
+    rawOnly: !!(opts && opts.rawOnly),
   });
   const messages = parsed.messages
     .filter((m) => {
@@ -555,8 +558,39 @@ function codexOwnId(metas, src) {
   return candidates[0] || null;
 }
 
+// FAB-2914 D2: a rollout's tool calls, their outputs and the reasoning summaries, for the raw layer.
+function codexRaw(sink, p, ts, callNames) {
+  const t = p.type;
+  if (t === 'function_call' || t === 'custom_tool_call' || t === 'local_shell_call') {
+    if (p.call_id && p.name) {
+      if (callNames.size >= 50000) callNames.clear();
+      callNames.set(p.call_id, p.name);
+    }
+    let input = t === 'function_call' ? p.arguments : t === 'custom_tool_call' ? p.input : p.action;
+    if (typeof input === 'string' && /^\s*[[{]/.test(input)) {
+      try {
+        input = JSON.parse(input);
+      } catch {
+        /* not JSON: keep the string */
+      }
+    }
+    _raw.emit(sink, 'tool-input', _raw.flattenValue(input), ts, p.name || t);
+  } else if (t === 'function_call_output' || t === 'custom_tool_call_output' || t === 'local_shell_call_output') {
+    const out = p.output;
+    const text = typeof out === 'string' ? out : _raw.textOfBlocks(out && out.content != null ? out.content : out);
+    _raw.emit(sink, 'tool-output', text, ts, callNames.get(p.call_id) || null);
+  } else if (t === 'reasoning') {
+    const parts = []
+      .concat(Array.isArray(p.summary) ? p.summary : [])
+      .concat(Array.isArray(p.content) ? p.content : []);
+    _raw.emit(sink, 'thinking', _raw.textOfBlocks(parts), ts);
+  }
+}
+
 function parseCodexRollout(text, src, opts) {
   const titles = (opts && opts.titles) || Object.create(null);
+  const sink = opts && typeof opts.rawSink === 'function' ? opts.rawSink : null;
+  const callNames = new Map();
   const metas = [];
   const messages = [];
   let textBytes = 0;
@@ -574,6 +608,7 @@ function parseCodexRollout(text, src, opts) {
       if (j.timestamp) lastTs = j.timestamp;
       return;
     }
+    if (sink && j.type === 'response_item' && j.payload) codexRaw(sink, j.payload, j.timestamp, callNames);
     if (messages.length >= MAX_MESSAGES || textBytes >= MAX_TEXT_BYTES) return;
     if (j.type !== 'response_item' || !j.payload || j.payload.type !== 'message') return;
     const role = j.payload.role;
@@ -635,12 +670,34 @@ function kiroBlocksText(content) {
   return out.join('\n');
 }
 
+// FAB-2914 D2: Kiro's tool inputs and the text of its tool results (images stay in the image store).
+function kiroRaw(sink, j, d, toolNames) {
+  if (j.kind === 'AssistantMessage' && Array.isArray(d.content)) {
+    for (const b of d.content) {
+      if (!b || b.kind !== 'toolUse' || !b.data) continue;
+      if (b.data.toolUseId && b.data.name) {
+        if (toolNames.size >= 50000) toolNames.clear();
+        toolNames.set(b.data.toolUseId, b.data.name);
+      }
+      _raw.emit(sink, 'tool-input', _raw.flattenValue(b.data.input), d.timestamp, b.data.name || 'tool');
+    }
+  } else if (j.kind === 'ToolResults' && Array.isArray(d.content)) {
+    for (const b of d.content) {
+      if (!b || !b.data) continue;
+      const text = _raw.textOfBlocks(b.data.content);
+      _raw.emit(sink, 'tool-output', text, d.timestamp, toolNames.get(b.data.toolUseId) || null);
+    }
+  }
+}
+
 function parseKiroCli(text, src, opts) {
   const meta = kiroSiblingMeta(src.path) || {};
   const messages = [];
+  const sink = opts && typeof opts.rawSink === 'function' ? opts.rawSink : null;
+  const toolNames = new Map();
   let textBytes = 0;
   eachLineOf(text, (line) => {
-    if (messages.length >= MAX_MESSAGES || textBytes >= MAX_TEXT_BYTES) return;
+    if (!sink && (messages.length >= MAX_MESSAGES || textBytes >= MAX_TEXT_BYTES)) return;
     if (!line.trim()) return;
     let j;
     try {
@@ -650,6 +707,8 @@ function parseKiroCli(text, src, opts) {
     }
     const d = j && j.data;
     if (!d) return;
+    if (sink) kiroRaw(sink, j, d, toolNames);
+    if (messages.length >= MAX_MESSAGES || textBytes >= MAX_TEXT_BYTES) return;
     if (j.kind === 'Prompt') {
       const said = cleanMessage(kiroBlocksText(d.content));
       if (said && isInjected(said)) return;
@@ -725,8 +784,12 @@ function parseKiroIde(text, src, opts) {
       return;
     }
     if (p.type === 'assistant') {
-      // Reasoning traces are the agent's scratchpad, not the conversation.
-      if (p.operationType === 'Reasoning') return;
+      // Reasoning traces are the agent's scratchpad, not the conversation (the raw layer keeps them).
+      if (p.operationType === 'Reasoning') {
+        if (opts && typeof opts.rawSink === 'function' && typeof p.content === 'string')
+          _raw.emit(opts.rawSink, 'thinking', p.content, j.timestamp);
+        return;
+      }
       const body = cleanMessage(p.content);
       if (body) {
         textBytes += Buffer.byteLength(body, 'utf8');
@@ -798,11 +861,20 @@ function parseGeminiTranscript(text, src, opts) {
       return;
     }
     if (!j || typeof j.type !== 'string') return;
+    const isUser = j.type === 'USER_INPUT';
+    const isAssistant = !isUser && /RESPONSE|ASSISTANT|MODEL_OUTPUT/i.test(j.type);
+    // FAB-2914 D2: a step that is not a turn (a command run, a tool call, an error) and the tool calls a
+    // planner response names go to the raw layer.
+    if (opts && typeof opts.rawSink === 'function') {
+      const ts = j.created_at || j.timestamp || null;
+      if (!isUser && !isAssistant) _raw.emit(opts.rawSink, 'tool-output', _raw.textOfBlocks(j.content), ts, j.type);
+      if (j.tool_calls) _raw.emit(opts.rawSink, 'tool-input', _raw.flattenValue(j.tool_calls), ts, j.type);
+    }
     const said = cleanMessage(stripGeminiPrompt(geminiText(j.content)));
     if (said && isInjected(said)) return;
     let role = null;
-    if (j.type === 'USER_INPUT') role = 'user';
-    else if (/RESPONSE|ASSISTANT|MODEL_OUTPUT/i.test(j.type)) role = 'assistant';
+    if (isUser) role = 'user';
+    else if (isAssistant) role = 'assistant';
     if (!role) return;
     const item = { role: role, text: '', ts: j.created_at || j.timestamp || null, tools: [] };
     const body = imageText(said, j.content, item);

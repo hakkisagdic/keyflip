@@ -33,6 +33,8 @@ import * as _writeindex from './writeindex.js';
 import * as _config from './config.js';
 import * as _profanity from './profanity.js';
 import * as _profanityModel from './profanity-model.js';
+import * as _convscrub from './convscrub.js';
+import * as _convraw from './convraw.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -86,8 +88,10 @@ const META_LOCK_WAIT_MS = 5 * 1000;
 const RRF_K = 2;
 const RRF_WEIGHTS = [1, 0.25]; // list 0 = lexical, list 1 = semantic
 
+// A context may point at another index directory: the raw layer (FAB-2914 D2) is a second index of the same
+// shape under `conv-index/raw/`, so the chunk, token, meta and lexical code serves both.
 function dirOf(ctx) {
-  return path.join(ctx.configDir, INDEX_DIR);
+  return ctx.convIndexDir || path.join(ctx.configDir, INDEX_DIR);
 }
 function metaPath(ctx) {
   return path.join(dirOf(ctx), 'meta.json');
@@ -874,23 +878,27 @@ function vocabTerm(t) {
   return t.length >= VOCAB_MIN && t.length <= VOCAB_MAX && /^[a-z]+$/.test(t);
 }
 
+// One chunk's sidecar record; its vocabulary terms go into `vocab`. Records are independent, so a sidecar
+// can be appended to (the raw layer does).
+function encodeChunkTokens(text, vocab) {
+  const { len, tf, toks } = tokensForChunk(text);
+  for (const t of toks) if (vocabTerm(t)) vocab.add(t);
+  const buf = Buffer.alloc(6 + tf.size * 6);
+  buf.writeUInt32LE(Math.min(len, 0xffffffff), 0);
+  buf.writeUInt16LE(Math.min(tf.size, 0xffff), 4);
+  let off = 6;
+  for (const [h, n] of tf) {
+    buf.writeUInt32LE(h, off);
+    buf.writeUInt16LE(Math.min(n, 0xffff), off + 4);
+    off += 6;
+  }
+  return { buf: buf, len: len };
+}
+
 function encodeTokenFiles(chunks) {
   const parts = [];
   const vocab = new Set();
-  for (const c of chunks) {
-    const { len, tf, toks } = tokensForChunk(c.text);
-    for (const t of toks) if (vocabTerm(t)) vocab.add(t);
-    const buf = Buffer.alloc(6 + tf.size * 6);
-    buf.writeUInt32LE(Math.min(len, 0xffffffff), 0);
-    buf.writeUInt16LE(Math.min(tf.size, 0xffff), 4);
-    let off = 6;
-    for (const [h, n] of tf) {
-      buf.writeUInt32LE(h, off);
-      buf.writeUInt16LE(Math.min(n, 0xffff), off + 4);
-      off += 6;
-    }
-    parts.push(buf);
-  }
+  for (const c of chunks) parts.push(encodeChunkTokens(c.text, vocab).buf);
   return { tok: Buffer.concat(parts), voc: Array.from(vocab).join('\n') };
 }
 
@@ -3121,8 +3129,601 @@ async function buildRun(ctx, opts, box) {
       wr.warnings.forEach((w) => report.warnings.push({ path: _writeindex.dirOf(ctx), app: 'claude', error: w }));
     }
   }
+  // FAB-2914 D2: the raw layer goes last, after the main layer is committed (and embedded): it only reads sources
+  // the main layer already holds, and a stop here leaves the main layer whole.
+  const rawOn = typeof opts.raw === 'boolean' ? opts.raw : _config.get(ctx, 'conv.raw') !== false;
+  if (!rawOn) report.raw = { skipped: true };
+  else if (!report.stopped) {
+    report.raw = await buildRaw(ctx, {
+      sources: sources,
+      rows: next,
+      skipKeys: deferredKeys,
+      guard: guard,
+      opts: opts,
+      // The word-list mask of this run's filter (the local model, if any, only adds its own verdicts in prepare()).
+      mask: profanityMask,
+    });
+    if (report.raw.stopped) guard.log(report.raw.stopped.message);
+  }
   report.peakRssBytes = guard.peakRss();
   return report;
+}
+
+// ---- raw layer (FAB-2914 D2) ---------------------------------------------------------------------
+//
+// What the main layer leaves out of a conversation — tool inputs and outputs, thinking text, the tail cut from a
+// message over 200k characters, messages past the 20k message cap, a Claude session's `tool-results/` files, Kiro
+// tool results, Codex and Gemini tool steps — is kept in a second index of the same shape, `conv-index/raw/`
+// (its own meta.json, chunks, token sidecars and, from D3 on, its own vectors). The parsers hand those items to a
+// sink (src/convraw.js); here each item is
+//   * fingerprinted by the sha256 of its text and stored ONCE: the first conversation that holds it owns its
+//     chunks, every conversation lists it in `refs/<key>.jsonl` (`o: 1` where the chunks are);
+//   * scrubbed like a scrubbed export (src/convscrub.js: secrets and personal data) and word-list profanity
+//     masked before anything is written (the local profanity model is not run here: at ~15 sentences/s it
+//     cannot read 3 G characters);
+//   * cut into ~1400-character chunks of that item only, appended to the owner's chunk and token files.
+// A conversation's raw files only grow (nothing is ever removed: an item that leaves a transcript keeps its
+// chunks), so a growing transcript appends its new items. Appends happen before the commit; meta.json records the
+// committed sizes and the next run cuts anything past them first, so a stopped or killed run never leaves a row
+// that disagrees with its files. `items.idx` (16 bytes per stored item) is the de-duplication set; it is appended
+// only after a commit, so a crash can at worst store an item twice, never lose one.
+const RAW_DIR = 'raw';
+const RAW_SCHEME = 1;
+const RAW_COMMIT_SOURCES = 50;
+const RAW_COMMIT_MS = 30 * 1000;
+const RAW_FLUSH_BYTES = 1048576;
+const RAW_LOCK_STALE_MS = 2 * 60 * 60 * 1000;
+// A saved tool output is read whole up to this size; a bigger one keeps its head (and says so in a warning).
+const RAW_TOOL_RESULT_FILE_MAX = 64 * 1048576;
+
+function rawCtx(ctx) {
+  const c = Object.create(ctx);
+  c.convIndexDir = path.join(ctx.configDir, INDEX_DIR, RAW_DIR);
+  return c;
+}
+function rawRefsPath(rctx, id) {
+  return path.join(dirOf(rctx), 'refs', keyOf(id) + '.jsonl');
+}
+function rawStoredPath(rctx) {
+  return path.join(dirOf(rctx), 'items.idx');
+}
+function rawLockPath(rctx) {
+  return path.join(dirOf(rctx), 'build.lock');
+}
+
+function privateDir(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    /* best-effort (Windows) */
+  }
+}
+
+function fileSize(file) {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return -1;
+  }
+}
+
+// One raw build at a time: two writers appending to one chunk file would interleave.
+function acquireRawLock(rctx) {
+  const file = rawLockPath(rctx);
+  const token = makeLockToken();
+  const body = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token: token }) + '\n';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(file, 'wx', 0o600);
+      fs.writeFileSync(fd, body, 'utf8');
+      fs.closeSync(fd);
+      return token;
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') throw e;
+      let rawText = null;
+      let cur;
+      try {
+        rawText = fs.readFileSync(file, 'utf8');
+        cur = JSON.parse(rawText);
+      } catch {
+        cur = null;
+      }
+      const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
+      if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS) return null;
+      if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) return null;
+    }
+  }
+  return null;
+}
+
+function releaseRawLock(rctx, token) {
+  const file = rawLockPath(rctx);
+  try {
+    const cur = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (cur && cur.token === token) fs.rmSync(file, { force: true });
+  } catch {
+    /* gone already */
+  }
+}
+
+// The de-duplication set: the first 16 bytes of each stored item's sha256, as latin1 strings.
+function loadRawStored(rctx) {
+  const set = new Set();
+  let buf;
+  try {
+    buf = fs.readFileSync(rawStoredPath(rctx));
+  } catch {
+    return set;
+  }
+  for (let i = 0; i + 16 <= buf.length; i += 16) set.add(buf.toString('latin1', i, i + 16));
+  return set;
+}
+
+function rawOwned(file) {
+  const out = new Set();
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch {
+    return out;
+  }
+  for (const line of raw.split('\n')) {
+    if (!line) continue;
+    try {
+      const r = JSON.parse(line);
+      if (r && r.o === 1 && typeof r.h === 'string') out.add(r.h);
+    } catch {
+      /* torn line */
+    }
+  }
+  return out;
+}
+
+// An item's text as chunks: whole up to 1.5x the target, else overlapping windows.
+function rawParts(text) {
+  const t = String(text || '').trim();
+  if (!t) return [];
+  return t.length <= CHUNK_TARGET * 1.5 ? [t] : splitLong(t);
+}
+
+// Is the raw row of this source current? Same file, same scheme, and the files at least as long as committed.
+function rawFresh(rctx, rr, src, srcKey) {
+  if (!rr || rr.rawScheme !== RAW_SCHEME || rr.key !== srcKey) return false;
+  if (rr.mtimeMs !== src.mtimeMs || rr.size !== src.size) return false;
+  if (!rr.chunks) return true;
+  return fileSize(chunkPath(rctx, rr.id)) >= rr.chunkBytes && fileSize(tokenPath(rctx, rr.id)) >= (rr.tokBytes || 0);
+}
+
+// The fields a hit shows, taken from the main row (title and account can change while the raw part does not).
+function rawDisplay(row) {
+  const out = {
+    app: row.app,
+    surface: row.surface || null,
+    title: row.title,
+    cwd: row.cwd || null,
+    updatedAt: row.updatedAt || null,
+    account: row.account || null,
+  };
+  if (row.accountConfidence) out.accountConfidence = row.accountConfidence;
+  if (row.parentId) out.parentId = row.parentId;
+  return out;
+}
+
+// A Claude session keeps big tool outputs beside its transcript: `<session>/tool-results/*`.
+function rawToolResultFiles(src, sink, warnings) {
+  if (src.kind !== 'claude-local' || !/\.jsonl$/i.test(src.path || '')) return;
+  const dir = path.join(src.path.replace(/\.jsonl$/i, ''), 'tool-results');
+  let names;
+  try {
+    names = fs.readdirSync(dir).sort();
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const file = path.join(dir, name);
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) continue;
+    let text;
+    try {
+      if (st.size > RAW_TOOL_RESULT_FILE_MAX) {
+        const fd = fs.openSync(file, 'r');
+        try {
+          const buf = Buffer.alloc(RAW_TOOL_RESULT_FILE_MAX);
+          const n = fs.readSync(fd, buf, 0, buf.length, 0);
+          text = buf.subarray(0, n).toString('utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+        warnings.push({ path: file, error: 'saved tool output over 64 MB: only its head is in the raw layer' });
+      } else {
+        text = fs.readFileSync(file, 'utf8');
+      }
+    } catch {
+      continue;
+    }
+    if (text.indexOf('\u0000') !== -1) continue; // binary, not text
+    _convraw.emit(sink, 'tool-result-file', text, new Date(st.mtimeMs).toISOString(), name);
+  }
+}
+
+// Read one source into the raw layer. Appends to the owner's chunk and token files; returns the new row and the
+// staged refs file. Anything thrown (a guard stop, an unreadable source) cuts the files back to the committed size.
+function rawSource(ctx, rctx, t, env) {
+  const { src, row, rr, key } = t;
+  const id = row.id;
+  const cFile = chunkPath(rctx, id);
+  const tFile = tokenPath(rctx, id);
+  const vFile = vocPath(rctx, id);
+  const rFile = rawRefsPath(rctx, id);
+  let base = { chunks: 0, chunkBytes: 0, tokBytes: 0, chars: 0, redacted: 0 };
+  let present = new Set();
+  let rewritable = new Set();
+  const sameRow = !!rr && rr.key === key && rr.rawScheme === RAW_SCHEME;
+  const owned = sameRow ? rawOwned(rFile) : new Set();
+  const cSize = fileSize(cFile);
+  const tSize = fileSize(tFile);
+  if (sameRow && cSize >= (rr.chunkBytes || 0) && tSize >= (rr.tokBytes || 0)) {
+    if (cSize > rr.chunkBytes) fs.truncateSync(cFile, rr.chunkBytes);
+    if (tSize > (rr.tokBytes || 0)) fs.truncateSync(tFile, rr.tokBytes || 0);
+    base = {
+      chunks: rr.chunks || 0,
+      chunkBytes: rr.chunkBytes || 0,
+      tokBytes: rr.tokBytes || 0,
+      chars: rr.chars || 0,
+      redacted: rr.redacted || 0,
+    };
+    present = owned;
+  } else {
+    // No committed row for this source, or its files are shorter than committed (lost): start the files over,
+    // writing again every item this conversation owned.
+    rewritable = owned;
+    for (const f of [cFile, tFile, vFile]) fs.rmSync(f, { force: true });
+  }
+  const vocab = new Set();
+  if (base.chunks) {
+    try {
+      for (const w of fs.readFileSync(vFile, 'utf8').split('\n')) if (w) vocab.add(w);
+    } catch {
+      /* rebuilt from what is appended */
+    }
+  }
+  const vocabBefore = vocab.size;
+  let n = base.chunks;
+  let chunkBytes = base.chunkBytes;
+  let tokBytes = base.tokBytes;
+  let chars = base.chars;
+  let redacted = base.redacted;
+  let items = 0;
+  let newItems = 0;
+  let duplicates = 0;
+  let ownedCount = 0;
+  const kinds = Object.create(null);
+  const refs = [];
+  const seen = new Map();
+  const mine = [];
+  let cFd = null;
+  let tFd = null;
+  let lines = [];
+  let toks = [];
+  let pending = 0;
+  const flush = () => {
+    if (!lines.length) return;
+    if (cFd === null) {
+      cFd = fs.openSync(cFile, 'a', 0o600);
+      tFd = fs.openSync(tFile, 'a', 0o600);
+    }
+    fs.writeSync(cFd, lines.join(''));
+    fs.writeSync(tFd, Buffer.concat(toks));
+    lines = [];
+    toks = [];
+    pending = 0;
+  };
+  let lastCheck = Date.now();
+  const sink = (it) => {
+    items++;
+    if (Date.now() - lastCheck >= 1000) {
+      lastCheck = Date.now();
+      env.guard.assertOk();
+    }
+    kinds[it.kind] = (kinds[it.kind] || 0) + 1;
+    const full = crypto.createHash('sha256').update(it.text).digest('hex');
+    const k16 = Buffer.from(full.slice(0, 32), 'hex').toString('latin1');
+    const ref = { h: full, k: it.kind };
+    if (it.tool) ref.t = it.tool;
+    if (it.ts) ref.ts = it.ts;
+    refs.push(ref);
+    if (seen.has(k16)) {
+      ref.o = seen.get(k16);
+      return;
+    }
+    let o = 0;
+    if (present.has(full)) o = 1;
+    else if (env.stored.has(k16) && !rewritable.has(full)) duplicates++;
+    else {
+      const sc = env.scrub(it.text);
+      redacted += sc.redacted;
+      rawParts(sc.text).forEach((part, p) => {
+        const enc = encodeChunkTokens(part, vocab);
+        const chunk = { n: n++, ih: full, k: it.kind, p: p, role: it.kind, ts: it.ts || null, h: hashText(part) };
+        if (it.tool) chunk.t = it.tool;
+        chunk.len = enc.len;
+        chunk.text = part;
+        const line = JSON.stringify(chunk) + '\n';
+        const lb = Buffer.byteLength(line);
+        lines.push(line);
+        toks.push(enc.buf);
+        chunkBytes += lb;
+        tokBytes += enc.buf.length;
+        pending += lb;
+      });
+      chars += it.text.length;
+      env.stored.add(k16);
+      mine.push(k16);
+      newItems++;
+      o = 1;
+      if (pending >= RAW_FLUSH_BYTES) flush();
+    }
+    if (o === 1) ownedCount++;
+    ref.o = o;
+    seen.set(k16, o);
+  };
+  const warnings = [];
+  try {
+    conversations.load(ctx, src, Object.assign({}, env.loadOpts, { rawSink: sink }));
+    rawToolResultFiles(src, sink, warnings);
+    flush();
+  } catch (e) {
+    lines = [];
+    toks = [];
+    for (const k16 of mine) env.stored.delete(k16);
+    if (cFd !== null) {
+      fs.closeSync(cFd);
+      fs.closeSync(tFd);
+      cFd = null;
+    }
+    if (base.chunks) {
+      if (fileSize(cFile) > base.chunkBytes) fs.truncateSync(cFile, base.chunkBytes);
+      if (fileSize(tFile) > base.tokBytes) fs.truncateSync(tFile, base.tokBytes);
+    } else {
+      for (const f of [cFile, tFile]) fs.rmSync(f, { force: true });
+    }
+    throw e;
+  } finally {
+    if (cFd !== null) {
+      fs.closeSync(cFd);
+      fs.closeSync(tFd);
+    }
+  }
+  if (vocab.size !== vocabBefore) _fsutil.atomicWrite(vFile, Array.from(vocab).join('\n'), 0o600);
+  const tmpRefs = rFile + env.stageSuffix;
+  _fsutil.atomicWrite(tmpRefs, refs.length ? refs.map((r) => JSON.stringify(r)).join('\n') + '\n' : '', 0o600);
+  const next = Object.assign(
+    {
+      id: id,
+      key: key,
+      rawScheme: RAW_SCHEME,
+      path: src.path,
+      mtimeMs: src.mtimeMs,
+      size: src.size,
+      chunks: n,
+      chunkBytes: chunkBytes,
+      tokBytes: tokBytes,
+      bytes: chunkBytes,
+      // The source's items, how many this conversation holds the chunks of, and how many it shares with an owner.
+      counts: { messages: items },
+      items: items,
+      owned: ownedCount,
+      duplicates: duplicates,
+      kinds: kinds,
+      chars: chars,
+      redacted: redacted,
+      hash: 'raw:' + n + ':' + chunkBytes,
+    },
+    rawDisplay(row),
+  );
+  if (src.subId) next.subId = src.subId;
+  return { row: next, refs: { tmp: tmpRefs, dest: rFile }, newItems: newItems, mine: mine, warnings: warnings };
+}
+
+async function buildRaw(ctx, a) {
+  const opts = a.opts || {};
+  const guard = a.guard;
+  const rctx = rawCtx(ctx);
+  const out = {
+    sources: 0,
+    parsed: 0,
+    reused: 0,
+    deferred: 0,
+    errors: 0,
+    items: 0,
+    newItems: 0,
+    chunks: 0,
+    bytes: 0,
+    rows: 0,
+  };
+  privateDir(dirOf(rctx));
+  for (const sub of ['chunks', 'tokens', 'refs']) privateDir(path.join(dirOf(rctx), sub));
+  // A fresh raw index: its sidecars are written by this tokenizer, so stamp the version before the first append
+  // (otherwise the first search would rebuild every sidecar from the chunk files).
+  if (!fs.existsSync(metaPath(rctx))) stampFreshTokens(rctx);
+  else ensureTokenVersion(rctx);
+  const lock = acquireRawLock(rctx);
+  if (!lock) {
+    out.busy = true;
+    return out;
+  }
+  const meta = readMeta(rctx) || emptyMeta();
+  const next = Object.assign(Object.create(null), meta.sources);
+  const byKey = new Map();
+  Object.keys(a.rows || {}).forEach((id) => {
+    const k = conversations.sourceKey(a.rows[id]);
+    if (k) byKey.set(k, a.rows[id]);
+  });
+  const todo = [];
+  for (const src of a.sources || []) {
+    const key = conversations.sourceKey(src);
+    const row = key && byKey.get(key);
+    if (!row || !row.id) continue;
+    out.sources++;
+    const rr = meta.sources[row.id];
+    if (rawFresh(rctx, rr, src, key)) {
+      next[row.id] = Object.assign({}, rr, rawDisplay(row));
+      out.reused++;
+      continue;
+    }
+    if (a.skipKeys && a.skipKeys.has(key)) {
+      out.deferred++;
+      continue;
+    }
+    todo.push({ src: src, row: row, rr: rr, key: key });
+  }
+  // Never-read sources first, oldest first: the same order the main scan uses for its backlog.
+  todo.sort((x, y) => (x.rr ? 1 : 0) - (y.rr ? 1 : 0) || (x.src.mtimeMs || 0) - (y.src.mtimeMs || 0));
+  const stageSuffix = '.stage-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
+  const mask = typeof a.mask === 'function' ? a.mask : null;
+  const env = {
+    guard: guard,
+    stored: null,
+    stageSuffix: stageSuffix,
+    loadOpts: { maxLineChars: opts.maxLineChars, rawOnly: true },
+    scrub: function (text) {
+      const sc = _convscrub.scrubText(text);
+      let redactedHere = 0;
+      Object.keys(sc.counts).forEach((k) => (redactedHere += sc.counts[k]));
+      const masked = mask ? mask(sc.text).text : sc.text;
+      return { text: masked, redacted: redactedHere };
+    },
+  };
+  let staged = [];
+  let pendingStored = [];
+  let dirty = false;
+  let sinceCommit = 0;
+  let lastCommitMs = Date.now();
+  const snapshot = () => {
+    const stats = countStats(next);
+    return {
+      schemaVersion: SCHEMA_VERSION,
+      builtAt: (ctx.now && ctx.now()) || new Date().toISOString(),
+      layer: 'raw',
+      rawScheme: RAW_SCHEME,
+      embedding: meta.embedding || null,
+      stats: stats,
+      sources: next,
+    };
+  };
+  const commit = () => {
+    if (!dirty) return true;
+    const moves = staged;
+    const ok = writeMeta(rctx, snapshot(), {
+      beforeMerge: function () {
+        for (const r of moves) fs.renameSync(r.tmp, r.dest);
+      },
+      removedIds: new Set(),
+      metaLockTimeoutMs: opts.metaLockTimeoutMs,
+    });
+    if (!ok) return false;
+    if (pendingStored.length) {
+      const buf = Buffer.alloc(pendingStored.length * 16);
+      pendingStored.forEach((k16, i) => buf.write(k16, i * 16, 16, 'latin1'));
+      fs.appendFileSync(rawStoredPath(rctx), buf, { mode: 0o600 });
+    }
+    staged = [];
+    pendingStored = [];
+    dirty = false;
+    sinceCommit = 0;
+    lastCommitMs = Date.now();
+    return true;
+  };
+  let done = 0;
+  try {
+    for (const t of todo) {
+      done++;
+      guard.step('raw', done, todo.length);
+      if (opts.onProgress) opts.onProgress({ phase: 'raw', done: done, total: todo.length, id: t.src.path });
+      // Let a signal handler run between sources (the sink itself is synchronous).
+      await new Promise((resolve) => setImmediate(resolve));
+      guard.assertOk();
+      if (!env.stored) env.stored = loadRawStored(rctx);
+      let res;
+      try {
+        res = rawSource(ctx, rctx, t, env);
+      } catch (e) {
+        if (e instanceof GuardStop) throw e;
+        out.errors++;
+        pushCapped(
+          (out.errorList = out.errorList || []),
+          { path: t.src.path, app: t.src.app, error: (e && e.message) || String(e) },
+          out,
+          'errorsDropped',
+        );
+        continue;
+      }
+      next[t.row.id] = res.row;
+      staged.push(res.refs);
+      for (const k16 of res.mine) pendingStored.push(k16);
+      out.parsed++;
+      out.items += res.row.items;
+      out.newItems += res.newItems;
+      if (res.warnings.length) (out.warnings = out.warnings || []).push(...res.warnings.slice(0, 5));
+      dirty = true;
+      sinceCommit++;
+      if (sinceCommit >= RAW_COMMIT_SOURCES || Date.now() - lastCommitMs >= RAW_COMMIT_MS) {
+        if (!commit()) throw new Error('raw meta.json write skipped (meta.lock busy)');
+      }
+    }
+  } catch (e) {
+    if (e instanceof GuardStop) out.stopped = e.stop;
+    else out.error = (e && e.message) || String(e);
+  } finally {
+    try {
+      if (!commit()) {
+        out.error = out.error || 'raw meta.json write skipped (meta.lock busy)';
+        for (const r of staged) fs.rmSync(r.tmp, { force: true });
+      }
+    } finally {
+      releaseRawLock(rctx, lock);
+    }
+  }
+  const stats = countStats(next);
+  out.rows = stats.sources;
+  out.chunks = stats.chunks;
+  out.bytes = stats.bytes;
+  return out;
+}
+
+// What `conv status` says about the raw layer; null before the first raw build.
+function rawStatus(ctx) {
+  const rctx = rawCtx(ctx);
+  const meta = readMeta(rctx);
+  if (!meta) return null;
+  let items = 0;
+  let owned = 0;
+  let chars = 0;
+  let redacted = 0;
+  Object.keys(meta.sources).forEach((id) => {
+    const s = meta.sources[id];
+    items += s.items || 0;
+    owned += s.owned || 0;
+    chars += s.chars || 0;
+    redacted += s.redacted || 0;
+  });
+  return {
+    dir: dirOf(rctx),
+    builtAt: meta.builtAt || null,
+    sources: meta.stats ? meta.stats.sources : Object.keys(meta.sources).length,
+    chunks: meta.stats ? meta.stats.chunks : 0,
+    bytes: meta.stats ? meta.stats.bytes : 0,
+    items: items,
+    owned: owned,
+    chars: chars,
+    redacted: redacted,
+  };
 }
 
 // ---- catalog / status ----------------------------------------------------------------------
@@ -3314,6 +3915,7 @@ function status(ctx, opts) {
     profanityMasked: countProfanityMasked(meta.sources),
     profanityModelMasked: countProfanityModelMasked(meta.sources),
     scan: scan,
+    raw: rawStatus(ctx),
   };
 }
 
@@ -3746,6 +4348,8 @@ function lexical(ctx, query, opts) {
       snippet: makeSnippet(c.text, need),
     };
     if (src.parentId) hit.parentId = src.parentId;
+    // A raw-layer chunk (FAB-2914 D2) names the tool its item came from.
+    if (c.t) hit.tool = c.t;
     const imgFiles = chunkImageFiles(ctx, c);
     if (imgFiles) hit.imageFiles = imgFiles;
     if (c.h) seenHash.set(c.h, hit);
@@ -4026,13 +4630,57 @@ async function search(ctx, query, opts) {
   opts = opts || {};
   const mode = opts.mode || (opts.semantic ? 'semantic' : 'lexical');
   if (opts.hasImage) return searchImages(ctx, query, opts, mode);
-  const r = await searchMode(ctx, query, opts, mode);
+  const r = opts.raw ? await searchLayers(ctx, query, opts, mode) : await searchMode(ctx, query, opts, mode);
   if (!opts.account || !r || !r.hits) return r;
   // The account filter runs AFTER the ranking, not before it: the ranking is over the whole
   // corpus, and filtering first would change what "the best match" even means.
   r.hits = r.hits.filter((h) => matchesAccount(h, opts.account));
   r.accountFiltered = opts.account;
   return r;
+}
+
+// FAB-2914 D2: `raw` searches the raw layer too. The main layer ranks as it always does; the raw layer is ranked
+// lexically (its vectors come with D3); the two lists are fused by rank (the same RRF constant, equal weights),
+// and every hit names its layer. A conversation may appear once per layer.
+async function searchLayers(ctx, query, opts, mode) {
+  const page = opts.limit || 10;
+  const wide = Object.assign({}, opts, { raw: false, account: null, limit: Math.max(page, 50) });
+  const main = await searchMode(ctx, query, wide, mode);
+  const rctx = rawCtx(ctx);
+  const raw = readMeta(rctx) ? lexical(rctx, query, wide) : { ok: true, hits: [], scanned: 0, reason: 'no-raw-layer' };
+  if (!main.ok && main.reason !== 'no-index') return main;
+  const scored = new Map();
+  const add = (hits, layer) =>
+    (hits || []).forEach((h, i) => {
+      const k = layer + '\0' + h.id + '\0' + h.chunk;
+      const cur = scored.get(k);
+      const w = 1 / (RRF_K + i + 1);
+      if (cur) cur.rrf += w;
+      else scored.set(k, Object.assign({}, h, { layer: layer, rrf: w }));
+    });
+  add(main.ok ? main.hits : [], 'main');
+  add(raw.ok ? raw.hits : [], 'raw');
+  const all = Array.from(scored.values()).sort((x, y) => y.rrf - x.rrf);
+  const cap = opts.perConv == null ? 1 : Math.max(1, opts.perConv);
+  const used = new Map();
+  const hits = [];
+  for (const h of all) {
+    if (hits.length >= page) break;
+    const k = h.layer + '\0' + h.id;
+    const n = used.get(k) || 0;
+    if (n >= cap) continue;
+    used.set(k, n + 1);
+    hits.push(Object.assign(h, { score: h.rrf }));
+  }
+  hits.forEach((h) => delete h.rrf);
+  const out = Object.assign({}, main.ok ? main : { ok: true, hits: [] }, {
+    ok: true,
+    hits: hits,
+    layers: ['main', 'raw'],
+    raw: { scanned: raw.scanned || 0, hits: (raw.hits || []).length, reason: raw.reason || null },
+  });
+  if (!main.ok) out.mainReason = main.reason;
+  return out;
 }
 
 // `--has-image`: the same ranking over a wider page, kept to chunks whose text carries an image
@@ -4102,16 +4750,30 @@ async function searchMode(ctx, query, opts, mode) {
 // ---- context pack --------------------------------------------------------------------------
 
 function expandHit(ctx, hit, opts) {
-  const meta = readMeta(ctx);
+  // A raw-layer hit reads the raw layer, and its neighbours only within the same item (FAB-2914 D2).
+  const raw = hit.layer === 'raw';
+  const lctx = raw ? rawCtx(ctx) : ctx;
+  const meta = readMeta(lctx);
   if (!meta || !meta.sources[hit.id]) return null;
-  const chunks = readChunks(chunkPath(ctx, hit.id));
+  const chunks = readChunks(chunkPath(lctx, hit.id));
   const span = Math.max(0, Number(opts.expand) || 0);
-  const from = Math.max(0, hit.chunk - span);
-  const to = Math.min(chunks.length - 1, hit.chunk + span);
-  if (from > to) return null;
+  let from = Math.max(0, hit.chunk - span);
+  let to = Math.min(chunks.length - 1, hit.chunk + span);
+  if (from > to || !chunks[hit.chunk]) return null;
+  if (raw) {
+    const ih = chunks[hit.chunk].ih;
+    while (from < hit.chunk && chunks[from].ih !== ih) from++;
+    while (to > hit.chunk && chunks[to].ih !== ih) to--;
+  }
   const parts = [];
   for (let i = from; i <= to; i++) parts.push(chunks[i].text);
-  return { source: meta.sources[hit.id], text: parts.join('\n\n'), from: from, to: to };
+  const out = { source: meta.sources[hit.id], text: parts.join('\n\n'), from: from, to: to };
+  if (raw) {
+    out.layer = 'raw';
+    out.kind = chunks[hit.chunk].k || null;
+    out.tool = chunks[hit.chunk].t || null;
+  }
+  return out;
 }
 
 // A portable RAG context block: stable headings, source ids, paths and dates, char-budgeted.
@@ -4133,8 +4795,10 @@ function contextPack(ctx, query, hits, opts) {
     if (!ex) continue;
     const s = ex.source;
     const appLabel = s.app + (s.surface === 'subagent' ? ' (subagent)' : '');
+    // A raw-layer block says what it is: machine output or the agent's own notes, not something a person said.
+    const rawLabel = ex.layer === 'raw' ? ' (raw: ' + (ex.kind || 'item') + (ex.tool ? ' ' + ex.tool : '') + ')' : '';
     const head = [
-      '## ' + (n + 1) + '. [' + appLabel + '] ' + s.title,
+      '## ' + (n + 1) + '. [' + appLabel + '] ' + s.title + rawLabel,
       'source: `' + s.id + '` · updated: ' + (s.updatedAt || '?') + (s.cwd ? ' · cwd: ' + s.cwd : ''),
       '',
     ].join('\n');
@@ -4161,6 +4825,8 @@ export {
   RRF_K,
   RRF_WEIGHTS,
   dirOf,
+  rawCtx,
+  rawStatus,
   metaPath,
   metaLockPath,
   embedLockPath,

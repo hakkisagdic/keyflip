@@ -50,6 +50,8 @@ const SAFE_EXTENSIONS = new Set([
 ]);
 
 const HAS_LETTER_RE = /\p{L}/u;
+const WORD_MEMO_MAX = 200000;
+const WORD_MEMO_TOKEN_MAX = 48;
 const HAS_LEET_RE = /[013457@$!]/;
 const LETTERS_ONLY_RE = /^\p{L}+$/u;
 const PHRASE_SEP_RE = /\s+/g;
@@ -302,9 +304,24 @@ function createFilter(opts) {
     return false;
   }
 
+  // matchesWord is pure for a given filter, and text repeats the same tokens endlessly (code, logs, tool
+  // output): remember each verdict. Bounded, so a long run over unique tokens cannot grow it without limit.
+  const wordMemo = new Map();
   function matchesWord(token, matchOpts) {
     if (!token || !HAS_LETTER_RE.test(token)) return false;
     const minLen = (matchOpts && matchOpts.minLen) || 1;
+    // Only words are remembered: a long token (a hash, a blob) is rarely seen twice and would pin its string.
+    if (token.length > WORD_MEMO_TOKEN_MAX) return matchesWordUncached(token, minLen);
+    const memoKey = minLen + '\0' + token;
+    const known = wordMemo.get(memoKey);
+    if (known !== undefined) return known;
+    const verdict = matchesWordUncached(token, minLen);
+    if (wordMemo.size >= WORD_MEMO_MAX) wordMemo.clear();
+    wordMemo.set(memoKey, verdict);
+    return verdict;
+  }
+
+  function matchesWordUncached(token, minLen) {
     const rawLower = trLower(token);
     const hasLeet = HAS_LEET_RE.test(rawLower);
 

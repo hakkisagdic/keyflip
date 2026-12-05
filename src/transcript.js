@@ -4,6 +4,7 @@
 // Images (FAB-665): an image block becomes a short text label on its message plus `images`
 // metadata (hash, type, size); the base64 payload never enters a parsed message.
 import * as _images from './convimages.js';
+import * as _raw from './convraw.js';
 
 const DEFAULT_MAX_MESSAGE_CHARS = 200000;
 const DEFAULT_MAX_MESSAGES = 20000;
@@ -18,12 +19,58 @@ function makeState(opts) {
     maxMessageChars: opts.maxMessageChars > 0 ? opts.maxMessageChars : DEFAULT_MAX_MESSAGE_CHARS,
     maxMessages: opts.maxMessages > 0 ? opts.maxMessages : DEFAULT_MAX_MESSAGES,
     maxTextBytes: opts.maxTextBytes > 0 ? opts.maxTextBytes : DEFAULT_MAX_TEXT_BYTES,
+    // FAB-2914 D2: what the conversation leaves out goes to this sink (the raw layer), when there is one.
+    raw: typeof opts.raw === 'function' ? opts.raw : null,
+    // The raw layer's own read: the messages are only counted (for the caps), not kept, and images are not decoded.
+    rawOnly: typeof opts.raw === 'function' && opts.rawOnly === true,
+    count: 0,
+    toolNames: new Map(),
   };
+}
+
+function tsOf(j) {
+  return typeof j.timestamp === 'string'
+    ? j.timestamp
+    : typeof j._audit_timestamp === 'string'
+      ? j._audit_timestamp
+      : null;
+}
+
+// Every block of a message the conversation does not keep, as raw items. `whole` is set for a message the
+// caps leave out altogether: its text goes too.
+function feedRaw(state, role, c, ts, whole) {
+  const sink = state.raw;
+  if (typeof c === 'string') {
+    if (whole) _raw.emit(sink, 'beyond-cap', c, ts, role);
+    else if (c.length > state.maxMessageChars) _raw.emit(sink, 'overflow', c.slice(state.maxMessageChars), ts, role);
+    return;
+  }
+  if (!Array.isArray(c)) return;
+  const texts = [];
+  for (const b of c) {
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'text' && typeof b.text === 'string') texts.push(b.text);
+    else if (b.type === 'thinking' && typeof b.thinking === 'string') _raw.emit(sink, 'thinking', b.thinking, ts);
+    else if (b.type === 'tool_use') {
+      if (b.id && b.name) {
+        if (state.toolNames.size >= 50000) state.toolNames.clear();
+        state.toolNames.set(b.id, b.name);
+      }
+      _raw.emit(sink, 'tool-input', _raw.flattenValue(b.input), ts, b.name);
+    } else if (b.type === 'tool_result') {
+      _raw.emit(sink, 'tool-output', _raw.textOfBlocks(b.content), ts, state.toolNames.get(b.tool_use_id) || null);
+    }
+  }
+  if (!texts.length) return;
+  const all = texts.join('\n');
+  if (whole) _raw.emit(sink, 'beyond-cap', all, ts, role);
+  else if (all.length > state.maxMessageChars) _raw.emit(sink, 'overflow', all.slice(state.maxMessageChars), ts, role);
 }
 
 function feedLine(line, state) {
   if (!line || !line.trim()) return;
-  if (state.messages.length >= state.maxMessages || state.textBytes >= state.maxTextBytes) return;
+  const capped = state.count >= state.maxMessages || state.textBytes >= state.maxTextBytes;
+  if (capped && !state.raw) return;
   let j;
   try {
     j = JSON.parse(line);
@@ -35,6 +82,8 @@ function feedLine(line, state) {
   if (!m || (j.type !== 'user' && j.type !== 'assistant')) return;
   const role = m.role || j.type;
   const c = m.content;
+  if (state.raw) feedRaw(state, role, c, tsOf(j), capped);
+  if (capped) return;
   const maxChars = state.maxMessageChars;
   let text = '';
   const tools = [];
@@ -50,7 +99,7 @@ function feedLine(line, state) {
         text += piece.length > room ? piece.slice(0, room) : piece;
       } else if (b.type === 'tool_use' && b.name) {
         tools.push(b.name);
-      } else if (b.type === 'image' || b.type === 'tool_result') {
+      } else if (!state.rawOnly && (b.type === 'image' || b.type === 'tool_result')) {
         const found = _images.fromContent(b.type === 'image' ? [b] : b.content, { tool: b.type === 'tool_result' });
         if (found.length) images = (images || []).concat(found);
       }
@@ -61,8 +110,18 @@ function feedLine(line, state) {
   if (images) text = _images.withLabels(text, images);
   if (!text && !tools.length) return; // pure tool-result turns are noise — skip
   const addBytes = Buffer.byteLength(text, 'utf8');
-  if (state.textBytes + addBytes > state.maxTextBytes && state.messages.length > 0) {
+  if (state.textBytes + addBytes > state.maxTextBytes && state.count > 0) {
     state.textBytes = state.maxTextBytes;
+    // Left out by the text cap: the raw layer keeps the message's text (its tool blocks went in above).
+    if (state.raw && Array.isArray(c))
+      feedRaw(
+        state,
+        role,
+        c.filter((b) => b && b.type === 'text'),
+        tsOf(j),
+        true,
+      );
+    else if (state.raw) feedRaw(state, role, c, tsOf(j), true);
     return;
   }
   state.textBytes += addBytes;
@@ -70,15 +129,11 @@ function feedLine(line, state) {
     role: role,
     text: text,
     tools: tools,
-    ts:
-      typeof j.timestamp === 'string'
-        ? j.timestamp
-        : typeof j._audit_timestamp === 'string'
-          ? j._audit_timestamp
-          : null,
+    ts: tsOf(j),
   };
   if (images) msg.images = images;
-  state.messages.push(msg);
+  state.count++;
+  if (!state.rawOnly) state.messages.push(msg);
 }
 
 function finishParse(state) {

@@ -1272,6 +1272,8 @@ test('withMetaLock waits past 200ms contention and never writes unlocked when me
   ].join('\n');
   const childProcess = await import('child_process');
   const helper = childProcess.spawn(process.execPath, ['-e', helperScript], { stdio: 'ignore' });
+  // Listen for the exit now: a build that outlasts the helper must not miss the event and wait forever.
+  const helperExited = new Promise((resolve) => helper.on('exit', resolve));
   // Update meta.lock PID to the live helper PID
   fs.writeFileSync(metaLockFile, JSON.stringify({ pid: helper.pid, at: Date.now(), token: 'holder-300ms' }) + '\n');
 
@@ -1279,7 +1281,7 @@ test('withMetaLock waits past 200ms contention and never writes unlocked when me
     { type: 'user', timestamp: '2026-10-02T10:00:00Z', message: { role: 'user', content: 'Lock test chat 2.' } },
   ]);
   await convindex.build(ctx, {});
-  await new Promise((resolve) => helper.on('exit', resolve));
+  await helperExited;
 
   const mergedMeta = readManifest(ctx);
   assert.ok(

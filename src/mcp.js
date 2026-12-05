@@ -1938,7 +1938,7 @@ const TOOLS = [
     name: 'keyflip_conv_search',
     title: 'Search every conversation (BM25, embeddings, hybrid)',
     description:
-      'Search the CONTENT of every local conversation keyflip has indexed. Modes: lexical (BM25, always available), semantic (needs embeddings), hybrid (reciprocal-rank fusion; falls back to lexical with a warning when no vectors exist). Filters narrow by app/cwd/since. Snippets are masked for credential shapes by default. Results are chunk-level, one per conversation by default, so raise limit to page. Chunks hold the conversation: tool calls are indexed by name only and tool results not at all, except Cursor (its store keeps the payload in the message) where the text is capped at 800 chars and prefixed `Tool output:` — quote it as machine output, never as something a person said. Identical chunk text (a forked or resumed session repeating earlier turns) is shown ONCE: the surviving hit names the other conversation ids in `alsoIn` and `collapsed` counts the copies that were folded. Never uploads anything; embeddings run locally (Ollama) or at the URL the user configured. Read-only: it does NOT build an index — if none exists, ask the user and call keyflip_conv_index with confirm=true. Matching folds Turkish letters (ı İ ş ğ ü ö ç read as i s g u o c) and tolerates typos: when a long query term is missing or matches little, near spellings found in the index vocabulary are searched too and listed in `fuzzy`. Hints return the id to read with keyflip_conv_show and the query to feed keyflip_conv_context.',
+      'Search the CONTENT of every local conversation keyflip has indexed. Modes: lexical (BM25, always available), semantic (needs embeddings), hybrid (reciprocal-rank fusion; falls back to lexical with a warning when no vectors exist). Filters narrow by app/cwd/since. Snippets are masked for credential shapes by default. Results are chunk-level, one per conversation by default, so raise limit to page. Chunks hold the conversation: tool calls are indexed by name only and tool results not at all, except Cursor (its store keeps the payload in the message) where the text is capped at 800 chars and prefixed `Tool output:` — quote it as machine output, never as something a person said. With raw=true the raw layer is searched too: tool inputs and outputs, thinking text and message text past the caps, scrubbed of secrets and personal data, each hit labelled with `layer` raw, its kind in `role` and the tool in `tool`. Identical chunk text (a forked or resumed session repeating earlier turns) is shown ONCE: the surviving hit names the other conversation ids in `alsoIn` and `collapsed` counts the copies that were folded. Never uploads anything; embeddings run locally (Ollama) or at the URL the user configured. Read-only: it does NOT build an index — if none exists, ask the user and call keyflip_conv_index with confirm=true. Matching folds Turkish letters (ı İ ş ğ ü ö ç read as i s g u o c) and tolerates typos: when a long query term is missing or matches little, near spellings found in the index vocabulary are searched too and listed in `fuzzy`. Hints return the id to read with keyflip_conv_show and the query to feed keyflip_conv_context.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1954,6 +1954,11 @@ const TOOLS = [
           description: 'Only hits from conversations worked on by this keyflip account.',
         },
         redact: { type: 'boolean', description: 'Default true; false returns raw snippets.' },
+        raw: {
+          type: 'boolean',
+          description:
+            'Also search the raw layer (tool inputs and outputs, thinking text, cut or capped message text), scrubbed of secrets and personal data. Each hit names its `layer`; a raw hit is machine output or agent notes, not something a person said. Default false.',
+        },
       },
       required: ['query'],
       additionalProperties: false,
@@ -1985,6 +1990,7 @@ const TOOLS = [
         account: f.account,
         limit: limit,
         perConv: Math.max(1, Math.min(20, Number(args.per_conv) || 1)),
+        raw: args.raw === true,
       });
       if (!r.ok) {
         const why =
@@ -2022,6 +2028,8 @@ const TOOLS = [
             snippet: snip.text,
             redacted: snip.count || 0,
             ...(h.imageFiles ? { images: convImageRefs(ctx, h.imageFiles) } : {}),
+            ...(h.layer ? { layer: h.layer } : {}),
+            ...(h.tool ? { tool: h.tool } : {}),
           };
         }),
         warning: r.semanticError
@@ -2052,6 +2060,11 @@ const TOOLS = [
         cwd: { type: 'string' },
         since: { type: 'string' },
         redact: { type: 'boolean', description: 'Default true.' },
+        raw: {
+          type: 'boolean',
+          description:
+            'Also retrieve from the raw layer (tool inputs/outputs, thinking text); such blocks are labelled raw. Default false.',
+        },
       },
       required: ['query'],
       additionalProperties: false,
@@ -2077,6 +2090,7 @@ const TOOLS = [
         cwd: f.cwd,
         limit: 12,
         perConv: 1,
+        raw: args.raw === true,
       });
       if (!r.ok) {
         throw new Error(
@@ -2096,6 +2110,7 @@ const TOOLS = [
         sources: (r.hits || []).map(function (h) {
           const s = { id: h.id, app: h.app || null, title: h.title, updatedAt: h.updatedAt || null, score: h.score };
           if (h.imageFiles) s.images = convImageRefs(ctx, h.imageFiles);
+          if (h.layer) s.layer = h.layer;
           return s;
         }),
         redacted: red.count || 0,

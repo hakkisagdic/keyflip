@@ -9439,10 +9439,10 @@ async function cmdRecall(ctx, rest) {
 // Kiro, Gemini, Command Code and the foreign adapters through the same shape, and no live store is modified.
 const CONV_USAGE = [
   'usage: keyflip conv [list] [--app claude,codex,kiro,…] [--since 7d] [--cwd <dir>] [--search T] [--account <name>] [--no-subagents] [--limit N] [--json]',
-  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image]',
-  '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents]   RAG block for an LLM prompt',
+  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw]',
+  '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
-  '       keyflip conv index [--embed|--no-embed] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--watch] [--interval N]  build/refresh the local retrieval index',
+  '       keyflip conv index [--embed|--no-embed] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
@@ -9638,7 +9638,16 @@ function convPrintHits(query, r, limit) {
         '  ' +
         convClip(h.title, 70) +
         '   ' +
-        style.dim(convWhen(h.updatedAt) + '  #' + (h.chunk + 1) + (h.account ? '  ' + h.account : '')),
+        style.dim(convWhen(h.updatedAt) + '  #' + (h.chunk + 1) + (h.account ? '  ' + h.account : '')) +
+        (h.layer
+          ? '  ' +
+            style.dim(
+              '[' +
+                h.layer +
+                ']' +
+                (h.layer === 'raw' ? ' ' + (h.role || 'item') + (h.tool ? ' · ' + h.tool : '') : ''),
+            )
+          : ''),
     );
     if (h.snippet) print('      ' + style.dim('↳ ' + convClip(h.snippet, 220)));
     if (h.images && h.images.length) print('      ' + style.dim('↳ ' + h.images.slice(0, 3).join(' ')));
@@ -9704,6 +9713,8 @@ async function convBuild(ctx, rest, embedDefault) {
     stopOnSignal: true,
     force: rest.indexOf('--force') !== -1,
     forceImages: rest.indexOf('--force-images') !== -1,
+    // FAB-2914 D2: `--no-raw` leaves the raw layer as it is for this run (conv.raw off does it for every run).
+    raw: rest.indexOf('--no-raw') !== -1 ? false : undefined,
     rebuildProfanity: rest.indexOf('--rebuild-profanity') !== -1,
     writes: rest.indexOf('--writes') !== -1 ? true : undefined,
     onProgress: function (p) {
@@ -9716,6 +9727,20 @@ async function convBuild(ctx, rest, embedDefault) {
   });
   report.ms = Date.now() - t0;
   return report;
+}
+// FAB-2914 D2: one line on what the raw layer did in this run.
+function convRawText(raw) {
+  if (raw.busy) return 'another run is writing it — left for the next run';
+  const parts = [
+    (raw.rows || 0) + ' conversations · ' + (raw.chunks || 0) + ' chunks · ' + fmtBytes(raw.bytes || 0),
+    (raw.parsed || 0) + ' read · ' + (raw.newItems || 0) + ' new items',
+  ];
+  if (raw.deferred) parts.push(raw.deferred + ' put off with the main layer');
+  if (raw.errors) parts.push(raw.errors + ' could not be read');
+  let text = parts.join(' · ');
+  if (raw.stopped) text += ' · stopped: ' + raw.stopped.message;
+  if (raw.error) text += ' · ' + raw.error;
+  return text;
 }
 const CONV_DEFER_WHY = {
   live: 'still being written',
@@ -9786,6 +9811,7 @@ function convReportText(ctx, r) {
           (r.images.failed ? ' · ' + r.images.failed + ' could not be written' : ''),
       );
   }
+  if (r.raw && !r.raw.skipped) line += '\n' + style.dim('Raw layer: ' + convRawText(r.raw));
   if (r.deferred) {
     const why = Object.keys(r.deferredReasons || {})
       .map((k) => r.deferredReasons[k] + ' ' + (CONV_DEFER_WHY[k] || k))
@@ -10025,6 +10051,24 @@ async function cmdConv(ctx, rest) {
             ),
         );
       }
+    }
+    if (st.raw) {
+      // FAB-2914 D2: the raw layer (searched with --raw).
+      print(
+        '  raw layer: ' +
+          st.raw.sources +
+          ' conversations · ' +
+          st.raw.chunks +
+          ' chunks · ' +
+          fmtBytes(st.raw.bytes || 0) +
+          ' · ' +
+          st.raw.items +
+          ' items (' +
+          st.raw.owned +
+          ' stored here, the rest shared) · ' +
+          (st.raw.redacted || 0) +
+          ' value(s) scrubbed',
+      );
     }
     print('  profanity filter: ' + st.profanityFilter + ' · ' + (st.profanityMasked || 0) + ' chunk(s) masked');
     print(
@@ -10411,6 +10455,8 @@ async function cmdConv(ctx, rest) {
       account: f.account,
       excludeSubagents: f.excludeSubagents,
       hasImage: args.indexOf('--has-image') !== -1,
+      // FAB-2914 D2: also search the raw layer (tool inputs/outputs, thinking, cut text); hits name their layer.
+      raw: args.indexOf('--raw') !== -1,
     };
     let r;
     try {
