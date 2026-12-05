@@ -405,7 +405,7 @@ SCHEMA['pace.reservePct'] = {
 SCHEMA['pace.switchOnLimit'] = {
   type: 'bool',
   default: false,
-  help: 'Run every account to its real usage limit: no % threshold or reserve (an account rests only at 100 %), and a usage-limit answer switches (headless jobs resume on the next account; the daemon and the StopFailure hook swap the CLI login). KEYFLIP_SWITCH_ON_LIMIT=1|0 overrides.',
+  help: 'Run every account to its real usage limit: no % threshold, reserve or safe-rate job cap (an account rests only at 100 %), and a usage-limit answer switches (headless jobs resume on the next account; the daemon and the StopFailure hook swap the CLI login). KEYFLIP_SWITCH_ON_LIMIT=1|0 overrides.',
 };
 SCHEMA['pace.jobBurnPctPerHour'] = {
   type: 'int',

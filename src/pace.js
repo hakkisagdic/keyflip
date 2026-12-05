@@ -111,7 +111,17 @@ function settings(ctx, opts) {
             ? cfgNum(ctx, 'pace.' + k, DEFAULTS[k])
             : DEFAULTS[k];
   });
+  s.runToLimit = limitMode;
   return s;
+}
+
+// How many jobs one account carries at once. Run-to-limit mode (pace.switchOnLimit, FAB-2122) has no
+// safe-rate cap: the account is meant to reach its real limit, so "slow down" must not hold the second
+// job back; the caller's own slots bound the concurrency there.
+function jobCap(row, s) {
+  if (s && s.runToLimit) return Infinity;
+  const per = (s && s.jobBurnPctPerHour) || DEFAULTS.jobBurnPctPerHour;
+  return row.recommendation === 'slow down' ? 1 : Math.max(1, Math.floor((row.safeRatePerHour || 0) / per));
 }
 
 // The pick strategy: an explicit one (flag / deps) when valid, else config pace.strategy, else 'pace'.
@@ -813,8 +823,7 @@ function pick(rows, load, opts) {
     const rate = st.rate && st.rate[r.account];
     if (rate && rate.untilMs > nowMs) return skipped.push(r.account + ': per-minute rate limit, pacing');
     const running = load[r.account] || 0;
-    const cap =
-      r.recommendation === 'slow down' ? 1 : Math.max(1, Math.floor((r.safeRatePerHour || 0) / s.jobBurnPctPerHour));
+    const cap = jobCap(r, s);
     if (running >= cap)
       return skipped.push(r.account + ': ' + running + ' job(s) already at its safe rate (cap ' + cap + ')');
     const sc = (r.score || 0) / (running + 1) - ORDER[r.recommendation] * 1e-6;
@@ -860,8 +869,7 @@ function eligible(rows, load, opts) {
     const rate = st.rate && st.rate[r.account];
     if (rate && rate.untilMs > nowMs) return skipped.push(r.account + ': per-minute rate limit, pacing');
     const running = load[r.account] || 0;
-    const cap =
-      r.recommendation === 'slow down' ? 1 : Math.max(1, Math.floor((r.safeRatePerHour || 0) / s.jobBurnPctPerHour));
+    const cap = jobCap(r, s);
     if (running >= cap)
       return skipped.push(r.account + ': ' + running + ' job(s) already at its safe rate (cap ' + cap + ')');
     ok.push({ row: r, running: running });

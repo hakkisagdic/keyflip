@@ -67,6 +67,9 @@ keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p 
 `pace.switchOnLimit` (or `KEYFLIP_SWITCH_ON_LIMIT=1`) turns every percentage threshold off: an account rests only at
 100 %, and an account is left only when a real usage-limit answer arrives.
 
+- Jobs at once: in this mode the safe rate does not cap how many jobs an account carries. A "slow down" account still
+  takes the next job (outside this mode it takes one job at a time); the caller's own slots bound the concurrency.
+
 - Order: the account that resets soonest is burnt first; on a limit the next account is the one WITH headroom whose weekly
   reset is LATEST. An account whose usage cannot be read (a long-lived inference-only token) is the last resort.
 - Headless jobs (`cli-is2.sh`, default on): the job runs with `--session-id`; on a usage-limit answer
