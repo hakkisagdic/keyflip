@@ -233,9 +233,17 @@ function assertBehavior(r, shellName) {
   );
 }
 
-test('bash: emitted hook auto-activates pins and rejects hostile output', { skip: !have('bash') && 'bash not installed' }, function () {
-  assertBehavior(runDrive('bash', 'bash'), 'bash');
-});
-test('zsh: emitted hook auto-activates pins and rejects hostile output', { skip: !have('zsh') && 'zsh not installed' }, function () {
-  assertBehavior(runDrive('zsh', 'zsh'), 'zsh');
-});
+test(
+  'bash: emitted hook auto-activates pins and rejects hostile output',
+  { skip: !have('bash') && 'bash not installed' },
+  function () {
+    assertBehavior(runDrive('bash', 'bash'), 'bash');
+  },
+);
+test(
+  'zsh: emitted hook auto-activates pins and rejects hostile output',
+  { skip: !have('zsh') && 'zsh not installed' },
+  function () {
+    assertBehavior(runDrive('zsh', 'zsh'), 'zsh');
+  },
+);

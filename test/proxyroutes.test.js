@@ -232,7 +232,11 @@ test('custom router: a script may pick the account/model; bad ones fail soft', a
   assert.strictEqual(d.model, 'm-cheap');
   assert.match(d.reason, /cheap \(file\)/);
 
-  const junk = await proxyroutes.runCustomRouter(hookScript('process.stdout.write("hello")'), {}, { timeoutMs: 120000 });
+  const junk = await proxyroutes.runCustomRouter(
+    hookScript('process.stdout.write("hello")'),
+    {},
+    { timeoutMs: 120000 },
+  );
   assert.match(junk.error, /printed no JSON/);
   const boom = await proxyroutes.runCustomRouter(hookScript('process.exit(3)'), {}, { timeoutMs: 120000 });
   assert.match(boom.error, /exited with code 3/);
