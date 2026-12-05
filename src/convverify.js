@@ -1,0 +1,370 @@
+// FAB-2914 D4: the completeness check (`keyflip conv verify`). Before a vendor store is ever cleaned, the
+// keyflip index must provably hold what each source holds. For every discovered source this compares what
+// the source holds now with what the index keeps:
+//   * the main index: a row for it, its chunk file intact, the same message count;
+//   * images: the set of image hashes (as a fingerprint) the source holds = the set its chunks name, and
+//     every one of them is a file in the image store;
+//   * the raw layer (when conv.raw is on): every raw item the source yields (tool inputs and outputs,
+//     thinking, overflow, saved tool-result files) is referenced by the conversation's raw row and stored.
+// A source whose file has not changed since the index read it (same size and time, read under the image
+// store, raw row current) is checked from the index's own records (files present, counts, store, refs):
+// those records were made from these very bytes. Every other source is read again (read-only: nothing is
+// written to the index, the image store or the source). `deep` reads every source again.
+//
+// The result names conversations by id (and the file's base name) and counts; it never carries text.
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import * as conversations from './conversations.js';
+import * as convindex from './convindex.js';
+import * as _images from './convimages.js';
+import * as _config from './config.js';
+
+const MAX_GAPS = 500;
+// Runs that died reading one unchanged file before the index leaves it alone (convindex KILLED_GIVE_UP).
+const KILLED_GIVE_UP = 3;
+const GAP_KINDS = [
+  'not-indexed', // no row in the index for this source
+  'deferred', // the index put it off (still being written, or runs died reading it)
+  'unreadable', // the source could not be read
+  'chunks', // the row's chunk file is missing or not the one the row describes
+  'messages', // the source holds a different number of messages than the index
+  'images', // the source's image hashes differ from the ones the index names
+  'image-store', // an image the source holds is not in the image store
+  'raw', // raw items the raw layer does not hold
+];
+
+function sha256(text) {
+  return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+function fingerprint(hashes) {
+  return sha256(Array.from(new Set(hashes)).sort().join('\n')).slice(0, 16);
+}
+
+function bucketOf(src) {
+  return src && src.surface === 'subagent' ? (src.app || 'other') + ' (subagent)' : (src && src.app) || 'other';
+}
+
+function emptyCounts() {
+  return { discovered: 0, inIndex: 0, inRaw: 0, deferred: 0, unreadable: 0, empty: 0, read: 0, clean: 0, gaps: 0 };
+}
+
+// The distinct image hashes the chunks of a row name, with their media types.
+function chunkImages(ctx, id) {
+  const out = new Map();
+  for (const c of convindex.readChunks(convindex.chunkPath(ctx, id))) {
+    for (const im of c.images || []) if (im && im.hash && !out.has(im.hash)) out.set(im.hash, im.mediaType || null);
+  }
+  return out;
+}
+
+function rawRefHashes(rctx, id) {
+  const out = [];
+  let text;
+  try {
+    text = fs.readFileSync(convindex.rawRefsPath(rctx, id), 'utf8');
+  } catch {
+    return null;
+  }
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    try {
+      const r = JSON.parse(line);
+      if (r && typeof r.h === 'string') out.push(r.h);
+    } catch {
+      /* torn line: the hash is not counted as held */
+    }
+  }
+  return out;
+}
+
+// Everything verify needs from the index, read once.
+function openIndex(ctx, opts) {
+  const meta = convindex.readMeta(ctx);
+  const rctx = convindex.rawCtx(ctx);
+  const rawOn = typeof opts.raw === 'boolean' ? opts.raw : _config.get(ctx, 'conv.raw') !== false;
+  const rawMeta = rawOn ? convindex.readMeta(rctx) : null;
+  const byKey = new Map();
+  if (meta) {
+    for (const id of Object.keys(meta.sources)) {
+      const row = meta.sources[id];
+      const k = conversations.sourceKey(row);
+      if (k && row && row.id === id) byKey.set(k, row);
+    }
+  }
+  let stored = null;
+  return {
+    meta: meta,
+    rctx: rctx,
+    rawOn: rawOn,
+    rawMeta: rawMeta,
+    byKey: byKey,
+    scan: convindex.readScanState(ctx),
+    storeDir: _images.storeDir(ctx.configDir),
+    // items.idx: the first 16 bytes of each stored raw item's sha256. Loaded only when a check needs it.
+    stored: function () {
+      if (!stored) stored = convindex.loadRawStored(rctx);
+      return stored;
+    },
+  };
+}
+
+function k16Of(hex) {
+  return Buffer.from(hex.slice(0, 32), 'hex').toString('latin1');
+}
+
+// Is this raw row current for this source, with its files at least as long as committed?
+function rawRowFresh(idx, rr, src, key) {
+  if (!rr || rr.rawScheme !== convindex.RAW_SCHEME || rr.key !== key) return false;
+  if (rr.mtimeMs !== src.mtimeMs || rr.size !== src.size) return false;
+  if (!rr.chunks) return true;
+  const size = (f) => {
+    try {
+      return fs.statSync(f).size;
+    } catch {
+      return -1;
+    }
+  };
+  return size(convindex.chunkPath(idx.rctx, rr.id)) >= (rr.chunkBytes || 0);
+}
+
+// The raw items the raw layer is missing for this conversation: [] when it holds them all.
+function rawMissing(idx, rr, itemHashes) {
+  if (!itemHashes.length) return [];
+  const refs = rr ? rawRefHashes(idx.rctx, rr.id) : null;
+  const have = new Set(refs || []);
+  const stored = idx.stored();
+  const missing = [];
+  for (const h of new Set(itemHashes)) if (!have.has(h) || !stored.has(k16Of(h))) missing.push(h);
+  return missing;
+}
+
+function guessId(src) {
+  if (src.idHint && /^claude-(local|archive)$/.test(src.kind) && src.surface !== 'subagent')
+    return 'claude:local:' + src.idHint;
+  if (src.idHint && src.surface === 'subagent') return (src.app || 'claude') + ':subagent:' + src.idHint;
+  return (src.app || 'source') + ':' + (src.idHint || path.basename(String(src.path || '')));
+}
+
+function isLive(ctx, src, opts) {
+  const mb = opts.liveSkipMb != null ? opts.liveSkipMb : _config.get(ctx, 'conv.liveSkipMb');
+  const min = opts.liveSkipMinutes != null ? opts.liveSkipMinutes : _config.get(ctx, 'conv.liveSkipMinutes');
+  const bytes = Number(mb) > 0 ? Number(mb) * 1048576 : 0;
+  const ms = Number(min) > 0 ? Number(min) * 60000 : 0;
+  const now = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  return bytes > 0 && (src.size || 0) > bytes && now - (src.mtimeMs || 0) < ms;
+}
+
+// Check one source. Returns { id, gap: null | {...}, counted: {...} }.
+function checkSource(ctx, idx, src, opts) {
+  const key = conversations.sourceKey(src);
+  // A session that moved into the archive or back keeps its row under the other path until the index reads it again.
+  const alias = src.aliasPath
+    ? path.resolve(src.aliasPath)
+    : src.subId
+      ? null
+      : conversations.archivedOfLive(ctx, src.path);
+  const row = idx.byKey.get(key) || (alias && idx.byKey.get(alias)) || null;
+  const deferred = idx.scan.deferred[key] || null;
+  const c = { inIndex: !!row, inRaw: false, deferred: !!deferred, unreadable: false, empty: false, read: false };
+  const kinds = [];
+  const detail = {};
+  let id = row ? row.id : null;
+  const rr = row && idx.rawMeta ? idx.rawMeta.sources[row.id] || null : null;
+  c.inRaw = !!rr;
+  const done = () => ({
+    id: id || guessId(src),
+    counted: c,
+    gap: kinds.length
+      ? Object.assign(
+          { id: id || guessId(src), app: src.app || null, file: path.basename(String(src.path || '')), kinds: kinds },
+          src.surface === 'subagent' ? { surface: 'subagent' } : {},
+          detail,
+        )
+      : null,
+  });
+  // The index puts a big transcript that is still being written off; so does this check: it is not held yet.
+  // So is one that runs died reading (the index leaves it until it changes): reading it here could die too.
+  const gaveUp =
+    !!deferred &&
+    deferred.reason === 'killed' &&
+    deferred.size === src.size &&
+    deferred.mtimeMs === src.mtimeMs &&
+    (deferred.attempts || 0) >= KILLED_GIVE_UP;
+  if (isLive(ctx, src, opts) || gaveUp) {
+    if (!row) kinds.push('not-indexed');
+    kinds.push('deferred');
+    detail.deferred = gaveUp ? 'killed' : 'live';
+    return done();
+  }
+  const chunksOk = row && row.chunks > 0 && convindex.chunkBytesOk(ctx, row);
+  const unchanged =
+    !!row &&
+    row.mtimeMs === src.mtimeMs &&
+    row.size === src.size &&
+    row.imageScheme === convindex.IMAGE_SCHEME &&
+    (!idx.rawOn || rawRowFresh(idx, rr, src, key));
+  if (!opts.deep && unchanged) {
+    // Checked from the index's own records (they were made from these bytes).
+    if (!chunksOk) kinds.push('chunks');
+    const want = row.images || 0;
+    if (want) {
+      const named = chunksOk ? chunkImages(ctx, row.id) : new Map();
+      if (named.size !== want) {
+        kinds.push('images');
+        detail.images = { source: want, index: named.size };
+      }
+      let notStored = 0;
+      for (const [h, mt] of named) if (!_images.storeFind(idx.storeDir, h, mt)) notStored++;
+      if (notStored) {
+        kinds.push('image-store');
+        detail.imagesNotStored = notStored;
+      }
+    }
+    if (idx.rawOn && rr && rr.items) {
+      const refs = rawRefHashes(idx.rctx, rr.id) || [];
+      const stored = idx.stored();
+      const missing = refs.length < rr.items ? rr.items - refs.length : 0;
+      let notStored = 0;
+      for (const h of new Set(refs)) if (!stored.has(k16Of(h))) notStored++;
+      if (missing || notStored) {
+        kinds.push('raw');
+        detail.raw = { items: rr.items, missing: missing + notStored };
+      }
+    }
+    return done();
+  }
+  // Read the source again: what it holds now, against what the index keeps.
+  c.read = true;
+  const items = [];
+  let conv;
+  try {
+    conv = conversations.load(ctx, src, {
+      rawSink: idx.rawOn
+        ? (it) => {
+            items.push(sha256(it.text));
+          }
+        : undefined,
+    });
+    if (idx.rawOn) {
+      const warnings = [];
+      convindex.rawToolResultFiles(src, (it) => items.push(sha256(it.text)), warnings);
+    }
+  } catch (e) {
+    c.unreadable = true;
+    kinds.push('unreadable');
+    detail.error = String((e && e.message) || e)
+      .split('\n')[0]
+      .slice(0, 160);
+    return done();
+  }
+  id = row ? row.id : conv.id;
+  const srcImages = _images
+    .wanted(conv.messages)
+    .map((im) => im.hash)
+    .filter(Boolean);
+  const msgs = conv.counts.messages;
+  if (!msgs && !items.length && !srcImages.length) {
+    c.empty = true;
+    return done();
+  }
+  if (!row) {
+    kinds.push('not-indexed');
+    if (deferred) kinds.push('deferred');
+    detail.source = { messages: msgs, images: srcImages.length, rawItems: items.length };
+    return done();
+  }
+  if (msgs && !chunksOk) kinds.push('chunks');
+  const idxMsgs = (row.counts && row.counts.messages) || 0;
+  if (msgs !== idxMsgs) {
+    kinds.push('messages');
+    detail.messages = { source: msgs, index: idxMsgs };
+  }
+  const named = chunksOk ? chunkImages(ctx, row.id) : new Map();
+  const srcFp = fingerprint(srcImages);
+  const idxFp = fingerprint(Array.from(named.keys()));
+  if (srcFp !== idxFp) {
+    kinds.push('images');
+    detail.images = { source: new Set(srcImages).size, index: named.size, sourceFp: srcFp, indexFp: idxFp };
+  }
+  let notStored = 0;
+  for (const h of new Set(srcImages)) if (!_images.storeFind(idx.storeDir, h, named.get(h))) notStored++;
+  if (notStored) {
+    kinds.push('image-store');
+    detail.imagesNotStored = notStored;
+  }
+  if (idx.rawOn) {
+    const missing = rawMissing(idx, rr, items);
+    if (missing.length) {
+      kinds.push('raw');
+      detail.raw = { items: new Set(items).size, missing: missing.length };
+    }
+  }
+  if (deferred && kinds.length) kinds.push('deferred');
+  return done();
+}
+
+// verify(ctx, { apps, deep, sources, raw, maxGaps }) -> report. `sources` checks just those (a session's
+// transcripts); otherwise every source discovery finds, without its per-app and total caps.
+function verify(ctx, opts) {
+  opts = opts || {};
+  // A caller checking many sessions in a row (bulk archive) opens the index once and passes it in.
+  const idx = opts.index || openIndex(ctx, opts);
+  const sources = Array.isArray(opts.sources)
+    ? opts.sources
+    : conversations.discover(ctx, {
+        apps: opts.apps && opts.apps.length ? opts.apps : null,
+        excludeSubagents: !!opts.excludeSubagents,
+        perAppBudget: Number.MAX_SAFE_INTEGER,
+        sourceBudget: Number.MAX_SAFE_INTEGER,
+      });
+  const maxGaps = opts.maxGaps > 0 ? opts.maxGaps : MAX_GAPS;
+  const report = {
+    ok: true,
+    indexed: !!idx.meta,
+    deep: !!opts.deep,
+    raw: idx.rawOn ? (idx.rawMeta ? 'on' : 'empty') : 'off',
+    totals: emptyCounts(),
+    apps: {},
+    gaps: [],
+    gapsDropped: 0,
+    gapKinds: {},
+  };
+  const seenRows = new Set();
+  let done = 0;
+  for (const src of sources) {
+    done++;
+    if (opts.onProgress && done % 500 === 0) opts.onProgress({ done: done, total: sources.length });
+    const bucket = bucketOf(src);
+    const a = report.apps[bucket] || (report.apps[bucket] = emptyCounts());
+    const res = checkSource(ctx, idx, src, opts);
+    seenRows.add(res.id);
+    for (const t of [a, report.totals]) {
+      t.discovered++;
+      if (res.counted.inIndex) t.inIndex++;
+      if (res.counted.inRaw) t.inRaw++;
+      if (res.counted.deferred) t.deferred++;
+      if (res.counted.unreadable) t.unreadable++;
+      if (res.counted.empty) t.empty++;
+      if (res.counted.read) t.read++;
+      if (res.gap) t.gaps++;
+      else t.clean++;
+    }
+    if (res.gap) {
+      report.ok = false;
+      res.gap.kinds.forEach((k) => (report.gapKinds[k] = (report.gapKinds[k] || 0) + 1));
+      if (report.gaps.length < maxGaps) report.gaps.push(res.gap);
+      else report.gapsDropped++;
+    }
+  }
+  // Conversations only the index holds now (their source is gone): kept, and not a gap.
+  if (!Array.isArray(opts.sources) && !(opts.apps && opts.apps.length) && !opts.excludeSubagents && idx.meta) {
+    let indexOnly = 0;
+    for (const id of Object.keys(idx.meta.sources)) if (!seenRows.has(id)) indexOnly++;
+    report.indexOnly = indexOnly;
+  }
+  return report;
+}
+
+export { GAP_KINDS, MAX_GAPS, verify, openIndex, fingerprint };

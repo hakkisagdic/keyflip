@@ -143,6 +143,7 @@ import * as _chat from './chat.js';
 import * as _chatsession from './chatsession.js';
 import * as _skillsync from './skillsync.js';
 import * as _archive from './archive.js';
+import * as _convverify from './convverify.js';
 import * as _sessionmap from './sessionmap.js';
 import * as attrib from './attrib.js';
 import * as _threads from './threads.js';
@@ -7983,25 +7984,57 @@ async function cmdSessionsArchive(ctx, rest) {
   let done = 0,
     savedIn = 0,
     savedGz = 0;
+  const kept = [];
+  // One read of the index for all targets (archiving does not change it).
+  const verifyOpts = { index: _convverify.openIndex(ctx, {}) };
   await withLock(ctx, function () {
     targets.forEach(function (t) {
-      const r = archive.archiveSession(ctx, t.project, t.sessionId);
+      // FAB-2914 D4: the live files go only when `conv verify` is green for the session and the gz reads back.
+      const r = archive.archiveSession(ctx, t.project, t.sessionId, { verify: true, verifyOpts: verifyOpts });
       if (r.ok) {
         done++;
         savedIn += r.bytes;
         savedGz += r.gzBytes;
-      }
+      } else kept.push({ sessionId: t.sessionId, reason: r.reason, why: archiveKeptWhy(r) });
     });
   });
+  kept.forEach(function (k) {
+    print(style.warn('⚠') + ' kept ' + k.sessionId.slice(0, 8) + ' in place, nothing removed: ' + k.why);
+  });
+  if (kept.length) {
+    process.exitCode = 1;
+    if (kept.some((k) => k.reason === 'verify-red'))
+      print(style.dim('  Fill the index first: keyflip conv index   ·   check: keyflip conv verify'));
+  }
   print(
-    style.ok('✅') +
+    (done ? style.ok('✅') : style.warn('·')) +
       ' archived ' +
       done +
       ' session(s)' +
       (savedIn ? ' (' + fmtBytes(savedIn) + ' → ' + fmtBytes(savedGz) + ' gzipped)' : '') +
       '.',
   );
-  jsonOut({ archived: { count: done, bytes: savedIn, gzBytes: savedGz } });
+  jsonOut({
+    archived: { count: done, bytes: savedIn, gzBytes: savedGz },
+    kept: kept.map((k) => ({ sessionId: k.sessionId, reason: k.reason, why: k.why })),
+  });
+}
+
+// Why archiving kept a session's live files: the verify gaps (ids and kinds), or the check that failed.
+function archiveKeptWhy(r) {
+  if (r.reason === 'verify-red' && r.verify) {
+    const gaps = (r.verify.gaps || []).map(function (g) {
+      const parts = [];
+      if (g.messages) parts.push(g.messages.source + ' messages in the source, ' + g.messages.index + ' in the index');
+      if (g.raw) parts.push(g.raw.missing + ' raw item(s) missing');
+      if (g.imagesNotStored) parts.push(g.imagesNotStored + ' image(s) not stored');
+      return g.id + ' ' + g.kinds.join(',') + (parts.length ? ' (' + parts.join('; ') + ')' : '');
+    });
+    return 'conv verify is red: ' + (gaps.join('; ') || 'gaps');
+  }
+  if (r.reason === 'hash-mismatch') return 'the archive did not read back identical (' + (r.file || '') + ')';
+  if (r.reason === 'changed') return 'it was written to while being archived (' + (r.file || '') + ')';
+  return r.reason + (r.detail ? ' (' + r.detail + ')' : '');
 }
 
 async function cmdSessionsUnarchive(ctx, rest) {
@@ -8684,8 +8717,9 @@ async function cmdDream(ctx, rest) {
     }
     if (doArchive) {
       await withLock(ctx, function () {
-        const a = archive.archiveSession(ctx, r.project, r.sessionId);
+        const a = archive.archiveSession(ctx, r.project, r.sessionId, { verify: true });
         if (a.ok) archived++;
+        else print('  ' + style.warn('·') + ' kept ' + r.sessionId.slice(0, 8) + ' in place: ' + archiveKeptWhy(a));
       });
     }
   }
@@ -9453,6 +9487,7 @@ const CONV_USAGE = [
   "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
   '       keyflip conv capabilities | status',
+  '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps when not',
   CONV_WRITES_USAGE,
 ].join('\n');
 const CONV_SUBS = [
@@ -9470,6 +9505,7 @@ const CONV_SUBS = [
   'profanity-model',
   'capabilities',
   'status',
+  'verify',
 ];
 const CONV_VALUE_FLAGS = [
   '--app',
@@ -9937,6 +9973,68 @@ const cmdConvWrites = makeCmdConvWrites({
   positionals,
   print,
 });
+// `keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]` (FAB-2914 D4): per app, what was discovered and how much of it
+// the index (and its raw layer) holds; per conversation, the gaps. Ids and counts only, never text. Exit 1 on a gap.
+const VERIFY_GAP_LIST = 40;
+function cmdConvVerify(ctx, args, f) {
+  const deep = args.indexOf('--deep') !== -1;
+  const r = _convverify.verify(ctx, { apps: f.apps, excludeSubagents: f.excludeSubagents, deep: deep });
+  if (!r.ok) process.exitCode = 1;
+  if (JSON_MODE) return jsonOut({ verify: r });
+  const cols = ['discovered', 'inIndex', 'inRaw', 'deferred', 'unreadable', 'empty', 'gaps'];
+  const head = ['app'.padEnd(20)].concat([
+    'discovered',
+    'in index',
+    'in raw',
+    'deferred',
+    'unreadable',
+    'empty',
+    'gaps',
+  ]);
+  print(
+    'Conversation index completeness' +
+      (f.apps && f.apps.length ? ' (' + f.apps.join(', ') + ')' : '') +
+      (deep ? ' · every source read again' : '') +
+      (r.raw === 'off' ? ' · raw layer off' : ''),
+  );
+  print('  ' + head.map((h, i) => (i ? h.padStart(11) : h)).join(''));
+  const line = (name, c) =>
+    print('  ' + String(name).padEnd(20) + cols.map((k) => String(c[k] || 0).padStart(11)).join(''));
+  Object.keys(r.apps)
+    .sort()
+    .forEach((app) => line(app, r.apps[app]));
+  line('total', r.totals);
+  if (r.indexOnly)
+    print(style.dim('  ' + r.indexOnly + ' more conversation(s) only the index holds (their source is gone).'));
+  if (r.ok) {
+    print(style.ok('✅') + ' every discovered source is in the index.');
+    return;
+  }
+  print(
+    style.warn('⚠') +
+      ' ' +
+      r.totals.gaps +
+      ' conversation(s) with a gap: ' +
+      Object.keys(r.gapKinds)
+        .map((k) => k + ' ' + r.gapKinds[k])
+        .join(', '),
+  );
+  r.gaps.slice(0, VERIFY_GAP_LIST).forEach((g) => {
+    const nums = [];
+    if (g.messages)
+      nums.push('messages ' + g.messages.source + ' in the source, ' + g.messages.index + ' in the index');
+    if (g.images) nums.push('images ' + g.images.source + '/' + g.images.index);
+    if (g.imagesNotStored) nums.push(g.imagesNotStored + ' image(s) not in the store');
+    if (g.raw) nums.push('raw items missing ' + g.raw.missing + ' of ' + g.raw.items);
+    if (g.deferred) nums.push('deferred: ' + g.deferred);
+    if (g.error) nums.push(g.error);
+    print('  ' + g.id + '  ' + g.kinds.join(',') + (nums.length ? style.dim('  (' + nums.join('; ') + ')') : ''));
+  });
+  const more = r.gaps.length - Math.min(r.gaps.length, VERIFY_GAP_LIST) + r.gapsDropped;
+  if (more > 0) print(style.dim('  … and ' + more + ' more (--json lists up to ' + _convverify.MAX_GAPS + ').'));
+  print(style.dim('  Fill the index: keyflip conv index   ·   then check again: keyflip conv verify'));
+}
+
 async function cmdConv(ctx, rest) {
   if (rest.indexOf('--help') !== -1 || rest.indexOf('-h') !== -1 || rest[0] === 'help') {
     return print(CONV_USAGE);
@@ -10001,6 +10099,8 @@ async function cmdConv(ctx, rest) {
     print('\n' + style.dim('Read one: keyflip conv show <id>   ·   search: keyflip conv search "<query>"'));
     return;
   }
+
+  if (sub === 'verify') return cmdConvVerify(ctx, args, f);
 
   if (sub === 'status') {
     const st = _convindex.status(ctx);

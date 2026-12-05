@@ -35,6 +35,7 @@ import * as _profanity from './profanity.js';
 import * as _profanityModel from './profanity-model.js';
 import * as _convscrub from './convscrub.js';
 import * as _convraw from './convraw.js';
+import * as _gzlines from './gzlines.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -3346,9 +3347,11 @@ function rawDisplay(row) {
 }
 
 // A Claude session keeps big tool outputs beside its transcript: `<session>/tool-results/*`.
+// An archived session (FAB-2914 D4) keeps them gzipped one by one: `<session>/tool-results/<name>.gz`.
 function rawToolResultFiles(src, sink, warnings) {
-  if (src.kind !== 'claude-local' || !/\.jsonl$/i.test(src.path || '')) return;
-  const dir = path.join(src.path.replace(/\.jsonl$/i, ''), 'tool-results');
+  const archived = src.kind === 'claude-archive' && src.surface !== 'subagent' && /\.jsonl\.gz$/i.test(src.path || '');
+  if (!archived && (src.kind !== 'claude-local' || !/\.jsonl$/i.test(src.path || ''))) return;
+  const dir = path.join(src.path.replace(/\.jsonl(\.gz)?$/i, ''), 'tool-results');
   let names;
   try {
     names = fs.readdirSync(dir).sort();
@@ -3366,7 +3369,15 @@ function rawToolResultFiles(src, sink, warnings) {
     if (!st.isFile()) continue;
     let text;
     try {
-      if (st.size > RAW_TOOL_RESULT_FILE_MAX) {
+      if (archived) {
+        if (!/\.gz$/i.test(name)) continue;
+        const buf = _gzlines.gunzipSmall(file, RAW_TOOL_RESULT_FILE_MAX);
+        if (!buf) {
+          warnings.push({ path: file, error: 'archived tool output over 64 MB: not in the raw layer' });
+          continue;
+        }
+        text = buf.toString('utf8');
+      } else if (st.size > RAW_TOOL_RESULT_FILE_MAX) {
         const fd = fs.openSync(file, 'r');
         try {
           const buf = Buffer.alloc(RAW_TOOL_RESULT_FILE_MAX);
@@ -3383,7 +3394,13 @@ function rawToolResultFiles(src, sink, warnings) {
       continue;
     }
     if (text.indexOf('\u0000') !== -1) continue; // binary, not text
-    _convraw.emit(sink, 'tool-result-file', text, new Date(st.mtimeMs).toISOString(), name);
+    _convraw.emit(
+      sink,
+      'tool-result-file',
+      text,
+      new Date(st.mtimeMs).toISOString(),
+      archived ? name.slice(0, -3) : name,
+    );
   }
 }
 
@@ -3404,7 +3421,9 @@ function rawOpen(ctx, rctx, t, env) {
   let present = new Set();
   let rewritable = new Set();
   const sameRow = !!rr && rr.key === key && rr.rawScheme === RAW_SCHEME;
-  const owned = sameRow ? rawOwned(rFile) : new Set();
+  // A row of this id written for another source key (the conversation moved: archived, restored) still owns its
+  // items: they are written again below, not counted as held elsewhere.
+  const owned = rr ? rawOwned(rFile) : new Set();
   const cSize = fileSize(cFile);
   const tSize = fileSize(tFile);
   if (sameRow && cSize >= (rr.chunkBytes || 0) && tSize >= (rr.tokBytes || 0)) {
@@ -3849,6 +3868,15 @@ async function buildRaw(ctx, a) {
       }
       const res = joint.results.get(t.key);
       joint.results.delete(t.key);
+      // The conversation moved (archived, restored): its raw row is under the same id with the old source key.
+      // The pending session counted that row's items as held elsewhere, and adopting it would replace the
+      // files that hold them. Read it again the raw-only way, which rewrites the items that row owned.
+      const byId = meta.sources[t.row.id];
+      if (!res.fromRow && byId && byId.key !== t.key) {
+        res.discard();
+        if (!a.noParse) todo.push({ src: t.src, row: t.row, rr: byId, key: t.key, fileId: t.row.id });
+        continue;
+      }
       let row;
       try {
         row = rawAdopt(rctx, res, t.row);
@@ -5032,6 +5060,13 @@ function contextPack(ctx, query, hits, opts) {
 export {
   metaPieces,
   SCHEMA_VERSION,
+  IMAGE_SCHEME,
+  RAW_SCHEME,
+  readMeta,
+  chunkBytesOk,
+  rawRefsPath,
+  loadRawStored,
+  rawToolResultFiles,
   INDEX_DIR,
   CHUNK_SCHEME,
   CHUNK_TARGET,

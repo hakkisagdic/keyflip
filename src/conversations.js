@@ -6,6 +6,7 @@
 //   kiro    ~/.kiro/sessions/cli/<id>.jsonl                      (Kiro CLI)
 //           ~/.kiro/sessions/<hash>/sess_*/messages.jsonl        (Kiro IDE)
 //   cursor  <Cursor>/User/**/state.vscdb  cursorDiskKV rows       (editor + cursor-agent, via cursor.js)
+//   archive <configDir>/archive/<cwd-key>/<session>.jsonl.gz     (`keyflip sessions archive`, kind claude-archive)
 //   foreign opencode / Qoder / Gemini / Copilot / Aider / Command Code via foreign.js
 //
 // The shape is deliberately small so transfer, export and retrieval never have to
@@ -34,6 +35,7 @@ import * as vscodechat from './vscodechat.js';
 import * as cowork from './cowork.js';
 import * as traycerchat from './traycerchat.js';
 import * as yamlread from './yamlread.js';
+import * as _gzlines from './gzlines.js';
 
 const SCHEMA_VERSION = 1;
 const MAX_FILE_BYTES = 160 * 1024 * 1024; // whole-file string/decompression cap
@@ -229,6 +231,12 @@ function forEachLine(file, onLine, opts) {
   if (!st.isFile()) throw new Error('not a file');
   if (st.size > MAX_STREAM_BYTES)
     throw new Error('source is larger than ' + Math.round(MAX_STREAM_BYTES / 1048576) + ' MB');
+  // An archived transcript (FAB-2914 D4): the same lines, decompressed (see gzlines.js).
+  if (_gzlines.isGz(file)) {
+    const lineOpts = { maxLineChars: maxLineChars, onOversizedLine: onOversized, memoryBytes: opts.gzMemoryBytes };
+    _gzlines.forEachGzLine(file, onLine, lineOpts, (plain, cb) => forEachLine(plain, cb, opts));
+    return;
+  }
   const fd = fs.openSync(file, 'r');
   const buf = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_BYTES, Math.max(4096, st.size || STREAM_CHUNK_BYTES)));
   const dec = new StringDecoder('utf8');
@@ -310,6 +318,7 @@ function readSourceInput(file, opts, warningsOut) {
     let oversizedCount = 0;
     forEachLine(file, onLine, {
       maxLineChars: maxLineChars,
+      gzMemoryBytes: opts && opts.gzMemoryBytes,
       onOversizedLine: function () {
         oversizedCount++;
       },
@@ -449,7 +458,7 @@ function parseClaudeLocal(text, src, opts) {
     })
     .filter((m) => m.text || m.tools.length);
   let fallbackTitle = src.title || null;
-  if (!fallbackTitle && isSubagent && src.path) {
+  if (!fallbackTitle && isSubagent && src.path && !_gzlines.isGz(src.path)) {
     const rawMeta = readSmallText(src.path.replace(/\.jsonl$/i, '.meta.json'), 262144);
     if (rawMeta) {
       try {
@@ -1240,6 +1249,42 @@ function claudeSources(ctx) {
   return out;
 }
 
+const MAX_SUBAGENT_WALK_ENTRIES = 200000;
+
+// The sub-agent transcripts under one session's `subagents/` dir (`state.visited` bounds a whole walk).
+function scanSubagentDir(dir, depth, sid, kind, app, out, state) {
+  if (depth < 0 || state.visited >= MAX_SUBAGENT_WALK_ENTRIES) return;
+  let ents;
+  try {
+    ents = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of ents) {
+    if (state.visited >= MAX_SUBAGENT_WALK_ENTRIES) break;
+    state.visited++;
+    if (e.isSymbolicLink()) continue;
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      scanSubagentDir(p, depth - 1, sid, kind, app, out, state);
+      continue;
+    }
+    if (!e.isFile()) continue;
+    if (!/^agent-[A-Za-z0-9._-]+\.jsonl$/i.test(e.name)) continue;
+    if (/\.meta\.json$/i.test(e.name) || /\.checkpoints\.jsonl$/i.test(e.name)) continue;
+    const stem = e.name.slice(0, -6);
+    const agentId = stem.replace(/^agent-/i, '') || stem;
+    const src = statSource(p, kind, {
+      app: app,
+      surface: 'subagent',
+      parentId: sid,
+      agentId: agentId,
+      idHint: sid + ':' + agentId,
+    });
+    if (src) out.push(src);
+  }
+}
+
 function subagentSourcesFromRoot(root, kind, app) {
   let projDirs;
   try {
@@ -1248,42 +1293,13 @@ function subagentSourcesFromRoot(root, kind, app) {
     return [];
   }
   const out = [];
-  let visited = 0;
-  const MAX_WALK_ENTRIES = 200000;
+  const state = { visited: 0 };
+  const MAX_WALK_ENTRIES = MAX_SUBAGENT_WALK_ENTRIES;
   const scanSubdir = function (dir, depth, sid) {
-    if (depth < 0 || visited >= MAX_WALK_ENTRIES) return;
-    let ents;
-    try {
-      ents = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of ents) {
-      if (visited >= MAX_WALK_ENTRIES) break;
-      visited++;
-      if (e.isSymbolicLink()) continue;
-      const p = path.join(dir, e.name);
-      if (e.isDirectory()) {
-        scanSubdir(p, depth - 1, sid);
-        continue;
-      }
-      if (!e.isFile()) continue;
-      if (!/^agent-[A-Za-z0-9._-]+\.jsonl$/i.test(e.name)) continue;
-      if (/\.meta\.json$/i.test(e.name) || /\.checkpoints\.jsonl$/i.test(e.name)) continue;
-      const stem = e.name.slice(0, -6);
-      const agentId = stem.replace(/^agent-/i, '') || stem;
-      const src = statSource(p, kind, {
-        app: app,
-        surface: 'subagent',
-        parentId: sid,
-        agentId: agentId,
-        idHint: sid + ':' + agentId,
-      });
-      if (src) out.push(src);
-    }
+    scanSubagentDir(dir, depth, sid, kind, app, out, state);
   };
   for (const pd of projDirs) {
-    if (visited >= MAX_WALK_ENTRIES) break;
+    if (state.visited >= MAX_WALK_ENTRIES) break;
     if (!pd.isDirectory() || pd.isSymbolicLink() || pd.name.endsWith('.keyflip-bak')) continue;
     const projPath = path.join(root, pd.name);
     let sessDirs;
@@ -1293,7 +1309,7 @@ function subagentSourcesFromRoot(root, kind, app) {
       continue;
     }
     for (const sd of sessDirs) {
-      if (visited >= MAX_WALK_ENTRIES) break;
+      if (state.visited >= MAX_WALK_ENTRIES) break;
       if (!sd.isDirectory() || sd.isSymbolicLink()) continue;
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(sd.name)) continue;
       scanSubdir(path.join(projPath, sd.name, 'subagents'), 2, sd.name);
@@ -1302,6 +1318,140 @@ function subagentSourcesFromRoot(root, kind, app) {
   // Sort newest-first BEFORE capping so older sub-agent runs never hide recent ones.
   out.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return out.slice(0, PER_APP_BUDGET);
+}
+
+// ---- the archive (FAB-2914 D4) ---------------------------------------------------------------
+//
+// `keyflip sessions archive` moves a Claude Code session into `<configDir>/archive/<cwd-key>/`: the transcript as
+// `<session>.jsonl.gz`, its sub-agent transcripts as `<session>/subagents/**/agent-*.jsonl.gz` and its saved tool
+// outputs as `<session>/tool-results/<name>.gz`. They stay sources (kind claude-archive) with the ids the live
+// files had, so show, export, search and image reading keep working. `aliasPath` is where the live file was; while
+// that file exists again (restored, or not removed), it is the source and the archived copy is not listed.
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function archiveRoot(ctx) {
+  return ctx && ctx.configDir ? path.join(ctx.configDir, 'archive') : null;
+}
+
+function readGzJson(file, maxBytes) {
+  try {
+    const buf = _gzlines.gunzipSmall(file, maxBytes);
+    return buf ? JSON.parse(buf.toString('utf8')) : null;
+  } catch {
+    return null;
+  }
+}
+
+function archiveSubagentSources(dir, depth, sid, liveDir, out) {
+  if (depth < 0) return;
+  let ents;
+  try {
+    ents = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of ents) {
+    if (e.isSymbolicLink()) continue;
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      archiveSubagentSources(p, depth - 1, sid, path.join(liveDir, e.name), out);
+      continue;
+    }
+    if (!e.isFile() || !/^agent-[A-Za-z0-9._-]+\.jsonl\.gz$/i.test(e.name)) continue;
+    if (/\.checkpoints\.jsonl\.gz$/i.test(e.name)) continue;
+    const live = path.join(liveDir, e.name.slice(0, -3));
+    if (fs.existsSync(live)) continue;
+    const stem = e.name.slice(0, -9);
+    const agentId = stem.replace(/^agent-/i, '') || stem;
+    const meta = readGzJson(path.join(dir, stem + '.meta.json.gz'), 262144);
+    const src = statSource(p, 'claude-archive', {
+      app: 'claude',
+      surface: 'subagent',
+      parentId: sid,
+      agentId: agentId,
+      idHint: sid + ':' + agentId,
+      title: meta && typeof meta.title === 'string' && meta.title.trim() ? meta.title.trim() : null,
+      aliasPath: live,
+    });
+    if (src) out.push(src);
+  }
+}
+
+function archiveSources(ctx, opts) {
+  const root = archiveRoot(ctx);
+  if (!root) return [];
+  let projs;
+  try {
+    projs = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const live = claudeRoot(ctx);
+  const out = [];
+  for (const pd of projs) {
+    if (!pd.isDirectory() || pd.isSymbolicLink()) continue;
+    const dir = path.join(root, pd.name);
+    let files;
+    try {
+      files = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      if (!f.isFile() || f.name.slice(-9) !== '.jsonl.gz') continue;
+      const sid = f.name.slice(0, -9);
+      if (!SESSION_ID_RE.test(sid)) continue;
+      const livePath = path.join(live, pd.name, sid + '.jsonl');
+      if (!fs.existsSync(livePath)) {
+        const meta = readGzJson(path.join(dir, sid + '.meta.json.gz'), 262144);
+        const src = statSource(path.join(dir, f.name), 'claude-archive', {
+          app: 'claude',
+          surface: 'cli',
+          idHint: sid,
+          title: meta && meta.title ? meta.title : null,
+          aliasPath: livePath,
+        });
+        if (src) out.push(src);
+      }
+      if (opts && opts.subagents)
+        archiveSubagentSources(
+          path.join(dir, sid, 'subagents'),
+          2,
+          sid,
+          path.join(live, pd.name, sid, 'subagents'),
+          out,
+        );
+    }
+  }
+  return out;
+}
+
+// The transcripts of one live Claude Code session as sources: the session and its sub-agents (what
+// `sessions archive` moves). Same shapes discovery gives them, so ids and source keys match the index.
+function claudeSessionSources(ctx, project, sessionId) {
+  const out = [];
+  if (!SESSION_ID_RE.test(String(sessionId || '')) || !project) return out;
+  const dir = path.join(claudeRoot(ctx), project);
+  let title = null;
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(dir, sessionId + '.meta.json'), 'utf8'));
+    title = meta && meta.title ? meta.title : null;
+  } catch {
+    /* title is optional */
+  }
+  const main = statSource(path.join(dir, sessionId + '.jsonl'), 'claude-local', {
+    app: 'claude',
+    surface: 'cli',
+    idHint: sessionId,
+    title: title,
+  });
+  if (main) out.push(main);
+  const subs = [];
+  scanSubagentDir(path.join(dir, sessionId, 'subagents'), 2, sessionId, 'claude-subagent', 'claude', subs, {
+    visited: 0,
+  });
+  subs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return out.concat(subs);
 }
 
 function claudeSubagentSources(ctx) {
@@ -1604,6 +1754,11 @@ function discover(ctx, opts) {
     .concat(coworkFamily)
     .concat(traycerFamily)
     .concat(qoderSubFamily)
+    .concat(
+      !want || want.has('claude') || want.has('claude-subagent') || want.has('claude (subagent)')
+        ? archiveSources(ctx, { subagents: !opts.excludeSubagents })
+        : [],
+    )
     .concat(opts.foreign === false ? [] : foreignSources(ctx));
   const seen = new Set();
   const candidates = [];
@@ -1699,6 +1854,7 @@ function load(ctx, src, opts) {
   // Claude Code or Kiro IDE transcripts) parse cleanly without hitting V8's string limit.
   const canStream =
     src.kind === 'claude-local' ||
+    src.kind === 'claude-archive' ||
     src.kind === 'claude-subagent' ||
     src.kind === 'qoder-subagent' ||
     src.kind === 'codex-rollout' ||
@@ -1714,7 +1870,12 @@ function load(ctx, src, opts) {
   const warnings = [];
   const input = canStream ? readSourceInput(src.path, opts, warnings) : readText(src.path);
   let conv;
-  if (src.kind === 'claude-local' || src.kind === 'claude-subagent' || src.kind === 'qoder-subagent')
+  if (
+    src.kind === 'claude-local' ||
+    src.kind === 'claude-archive' ||
+    src.kind === 'claude-subagent' ||
+    src.kind === 'qoder-subagent'
+  )
     conv = parseClaudeLocal(input, src, opts);
   else if (src.kind === 'codex-rollout')
     conv = parseCodexRollout(input, src, Object.assign({}, opts, { titles: opts.titles || codexTitles(ctx) }));
@@ -1821,13 +1982,37 @@ function loadPath(ctx, file, opts) {
   const wantSub = opts && opts.subId ? String(opts.subId) : null;
   const wantKey = wantSub ? want + '#' + wantSub : want;
   const srcs = discover(ctx, Object.assign({}, opts, { apps: null }));
-  const src = wantSub ? srcs.find((s) => sourceKey(s) === wantKey) : srcs.find((s) => path.resolve(s.path) === want);
+  // An archived session answers for the live path it came from, and a restored one for its archive path.
+  const live = liveOfArchived(ctx, want);
+  const src = wantSub
+    ? srcs.find((s) => sourceKey(s) === wantKey)
+    : srcs.find((s) => path.resolve(s.path) === want) ||
+      srcs.find((s) => s.aliasPath && path.resolve(s.aliasPath) === want) ||
+      (live ? srcs.find((s) => path.resolve(s.path) === live) : null);
   if (!src) {
     const e = new Error('the source for this conversation is no longer on disk: ' + file);
     e.code = 'CONV_SOURCE_GONE';
     throw e;
   }
   return load(ctx, src, opts);
+}
+
+// The live path an archive file stands for (`<archive>/<key>/<sid>.jsonl.gz` -> `<projects>/<key>/<sid>.jsonl`).
+function liveOfArchived(ctx, file) {
+  const root = archiveRoot(ctx);
+  if (!root || !_gzlines.isGz(file)) return null;
+  const rel = path.relative(path.resolve(root), path.resolve(file));
+  if (!rel || rel.indexOf('..') === 0 || path.isAbsolute(rel)) return null;
+  return path.join(path.resolve(claudeRoot(ctx)), rel.slice(0, -3));
+}
+
+// The archive path a live Claude Code file is kept under while archived (the reverse of liveOfArchived).
+function archivedOfLive(ctx, file) {
+  const root = archiveRoot(ctx);
+  if (!root || !file) return null;
+  const rel = path.relative(path.resolve(claudeRoot(ctx)), path.resolve(file));
+  if (!rel || rel.indexOf('..') === 0 || path.isAbsolute(rel)) return null;
+  return path.join(path.resolve(root), rel + '.gz');
 }
 
 function toParsed(conv) {
@@ -1857,6 +2042,11 @@ export {
   codexRoot,
   kiroRoot,
   claudeSubagentSources,
+  claudeSessionSources,
+  archiveSources,
+  archiveRoot,
+  archivedOfLive,
+  liveOfArchived,
   qoderSubagentSources,
   traycerSources,
   readText,

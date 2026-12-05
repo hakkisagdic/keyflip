@@ -40,6 +40,7 @@ import * as appctl from './platform.js';
 import * as migrate from './migrate.js';
 import * as sync from './sync.js';
 import * as archive from './archive.js';
+import * as convverify from './convverify.js';
 import * as vcs from './vcs.js';
 import * as memorymod from './memory.js';
 import * as _memdir from './memdir.js';
@@ -5355,7 +5356,7 @@ const TOOLS = [
     name: 'keyflip_sessions_archive',
     title: 'Archive (gzip) old transcripts',
     description:
-      "Move Claude Code transcripts out of ~/.claude/projects into keyflip's gzipped archive store (declutters; reversible via keyflip_sessions_unarchive). Give session_id for one, or older_than_days for a bulk sweep. Mutating — ask the user, then confirm=true.",
+      "Move Claude Code transcripts out of ~/.claude/projects into keyflip's gzipped archive store (declutters; reversible via keyflip_sessions_unarchive). A session's live files are removed only when `keyflip conv verify` is green for it (the index holds everything) and its archive reads back identical; otherwise it stays and `kept` says why. Give session_id for one, or older_than_days for a bulk sweep. Mutating — ask the user, then confirm=true.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -5391,19 +5392,27 @@ const TOOLS = [
       let done = 0,
         bytes = 0,
         gz = 0;
+      const kept = [];
+      // One read of the index for all targets (archiving does not change it).
+      const verifyOpts = { index: convverify.openIndex(ctx, {}) };
       try {
         targets.forEach(function (t) {
-          const r = archive.archiveSession(ctx, t.project, t.sessionId);
+          const r = archive.archiveSession(ctx, t.project, t.sessionId, { verify: true, verifyOpts: verifyOpts });
           if (r.ok) {
             done++;
             bytes += r.bytes;
             gz += r.gzBytes;
+          } else {
+            const k = { sessionId: t.sessionId, reason: r.reason };
+            if (r.file) k.file = r.file;
+            if (r.verify) k.gaps = (r.verify.gaps || []).map((g) => ({ id: g.id, kinds: g.kinds }));
+            kept.push(k);
           }
         });
       } finally {
         l.release();
       }
-      return { archived: done, bytes: bytes, gzBytes: gz };
+      return { archived: done, bytes: bytes, gzBytes: gz, kept: kept };
     },
   },
   {
@@ -6269,7 +6278,7 @@ const TOOLS = [
         if (args.archive) {
           const l2 = await lock.acquire(ctx.configDir);
           try {
-            if (archive.archiveSession(ctx, r.project, r.sessionId).ok) archived++;
+            if (archive.archiveSession(ctx, r.project, r.sessionId, { verify: true }).ok) archived++;
           } finally {
             l2.release();
           }

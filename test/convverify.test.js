@@ -1,0 +1,479 @@
+// FAB-2914 D4: the completeness check (`keyflip conv verify`) and archives that stay readable. Before any vendor
+// store is cleaned, the index must provably hold each source: its messages, its images (hash-set fingerprint +
+// image store) and its raw items. `sessions archive` removes a session's live files only when that check is green
+// and the gz reads back identical; the archived `.jsonl.gz` (with its sub-agents and tool-results) stays a source
+// for show, search and images. Synthetic transcripts and images only; a fixture HOME per test.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import zlib from 'zlib';
+import crypto from 'crypto';
+import _child_process from 'child_process';
+import { fileURLToPath } from 'url';
+import * as conversations from '../src/conversations.js';
+import * as gzlines from '../src/gzlines.js';
+import * as archive from '../src/archive.js';
+import * as convverify from '../src/convverify.js';
+import { makeCtx } from './helpers.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
+const PROJECT = '-work-verify';
+const SID = 'abcdef12-0000-4000-8000-0000000d4001';
+const SID2 = 'fedcba98-0000-4000-8000-0000000d4002';
+const AGENT = 'a1b2c3d4e5f6';
+
+function crc32(buf) {
+  let c;
+  let crc = 0xffffffff;
+  for (let n = 0; n < buf.length; n++) {
+    c = (crc ^ buf[n]) & 0xff;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crc = (crc >>> 8) ^ c;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const td = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(td));
+  return Buffer.concat([len, td, crc]);
+}
+function png(w, h, rgb) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const rows = [];
+  for (let y = 0; y < h; y++) {
+    rows.push(Buffer.from([0]));
+    for (let x = 0; x < w; x++) rows.push(Buffer.from(rgb));
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(Buffer.concat(rows))),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+const IMG1 = png(3, 2, [255, 0, 0]);
+const IMG2 = png(4, 4, [0, 0, 255]);
+const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+const imgBlock = (buf) => ({
+  type: 'image',
+  source: { type: 'base64', media_type: 'image/png', data: buf.toString('base64') },
+});
+const lines = (turns) => turns.map((t) => JSON.stringify(t)).join('\n') + '\n';
+const T = (i) => '2026-03-01T10:00:' + String(i).padStart(2, '0') + '.000Z';
+const user = (i, sid, content) => ({
+  type: 'user',
+  timestamp: T(i),
+  cwd: '/work/verify',
+  sessionId: sid,
+  message: { role: 'user', content: content },
+});
+const assistant = (i, sid, content) => ({
+  type: 'assistant',
+  timestamp: T(i),
+  sessionId: sid,
+  message: { role: 'assistant', content: content },
+});
+
+// A session with two images, a tool call whose output only the raw layer keeps, and a sub-agent.
+function mainTranscript() {
+  return lines([
+    user(0, SID, [{ type: 'text', text: 'the lighthouse panel looks wrong' }, imgBlock(IMG1)]),
+    assistant(1, SID, [
+      { type: 'text', text: 'Let me list the beacon files.' },
+      { type: 'tool_use', id: 'toolu_v1', name: 'Bash', input: { command: 'ls beacons' } },
+    ]),
+    user(2, SID, [{ type: 'tool_result', tool_use_id: 'toolu_v1', content: 'zephyrquokka.cfg\nharbor.cfg' }]),
+    assistant(3, SID, [{ type: 'text', text: 'Two beacon files are there.' }]),
+    user(4, SID, [{ type: 'text', text: 'and the lighthouse after the fix' }, imgBlock(IMG2)]),
+    assistant(5, SID, [{ type: 'text', text: 'The panel is clean now.' }]),
+  ]);
+}
+function agentTranscript() {
+  return lines([
+    user(0, SID, [{ type: 'text', text: 'check the marmalade relay settings' }]),
+    assistant(1, SID, [{ type: 'text', text: 'The marmalade relay is set to port 9000.' }]),
+  ]);
+}
+function otherTranscript() {
+  return lines([
+    user(0, SID2, [{ type: 'text', text: 'a separate pelican question' }]),
+    assistant(1, SID2, [{ type: 'text', text: 'A separate pelican answer.' }]),
+  ]);
+}
+
+function projDir(h) {
+  return path.join(h, '.claude', 'projects', PROJECT);
+}
+function mainPath(h) {
+  return path.join(projDir(h), SID + '.jsonl');
+}
+function home() {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-verify-'));
+  const dir = projDir(h);
+  fs.mkdirSync(path.join(dir, SID, 'subagents'), { recursive: true });
+  fs.mkdirSync(path.join(dir, SID, 'tool-results'), { recursive: true });
+  fs.writeFileSync(mainPath(h), mainTranscript());
+  fs.writeFileSync(path.join(dir, SID, 'subagents', 'agent-' + AGENT + '.jsonl'), agentTranscript());
+  fs.writeFileSync(path.join(dir, SID, 'tool-results', 'toolu_v1.txt'), 'saved output: nebulawombat line\n');
+  return h;
+}
+function env(h) {
+  return Object.assign({}, process.env, {
+    HOME: h,
+    USERPROFILE: h,
+    XDG_CONFIG_HOME: path.join(h, '.config'),
+    KEYFLIP_CONFIG_DIR: path.join(h, '.config', 'keyflip'),
+    APPDATA: path.join(h, 'AppData', 'Roaming'),
+    CODEX_HOME: path.join(h, '.codex'),
+    KEYFLIP_TEST_CLAUDE: 'stopped',
+  });
+}
+function run(h, args) {
+  return _child_process.spawnSync(process.execPath, [BIN].concat(args), { encoding: 'utf8', cwd: h, env: env(h) });
+}
+function json(r) {
+  return JSON.parse(r.stdout.trim().split('\n').filter(Boolean).pop());
+}
+function index(h) {
+  const r = run(h, ['conv', 'index', '--no-embed']);
+  assert.strictEqual(r.status, 0, r.stderr + r.stdout);
+  return r;
+}
+function verify(h, extra) {
+  return run(h, ['conv', 'verify', '--json'].concat(extra || []));
+}
+// Every file under a dir, relative, with its bytes.
+function snapshot(dir) {
+  const out = {};
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else out[path.relative(dir, p)] = fs.readFileSync(p).toString('base64');
+    }
+  };
+  walk(dir);
+  return out;
+}
+const archiveDir = (h) => path.join(h, '.config', 'keyflip', 'archive', PROJECT);
+
+// ---- reading gz ----------------------------------------------------------------------------
+
+test('gz lines: in memory and through a temp file give the lines a plain read gives', function () {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-gzlines-'));
+  const body = Array.from({ length: 3000 }, (_, i) => JSON.stringify({ n: i, t: 'çağrı ' + 'x'.repeat(i % 97) })).join(
+    '\n',
+  );
+  const plain = path.join(dir, 's.jsonl');
+  fs.writeFileSync(plain, body + '\n');
+  fs.writeFileSync(plain + '.gz', zlib.gzipSync(Buffer.from(body + '\n')));
+  const read = (file, opts) => {
+    const got = [];
+    conversations.forEachLine(file, (l) => got.push(l), opts);
+    return got;
+  };
+  const want = read(plain);
+  assert.strictEqual(want.length, 3000);
+  assert.deepStrictEqual(read(plain + '.gz'), want, 'in memory');
+  assert.deepStrictEqual(read(plain + '.gz', { gzMemoryBytes: 4096 }), want, 'through a temp file');
+  // The temp dir is gone afterwards.
+  const tmps = () => fs.readdirSync(os.tmpdir()).filter((n) => n.indexOf('keyflip-gz-') === 0).length;
+  const n0 = tmps();
+  read(plain + '.gz', { gzMemoryBytes: 4096 });
+  assert.strictEqual(tmps(), n0);
+  // A line over the cap is skipped and counted, as for a plain file.
+  let over = 0;
+  gzlines.eachBufferLine(Buffer.from('short\n' + 'y'.repeat(50) + '\nlast'), () => {}, {
+    maxLineChars: 10,
+    onOversizedLine: () => over++,
+  });
+  assert.strictEqual(over, 1);
+  fs.writeFileSync(path.join(dir, 'bad.jsonl.gz'), 'not gzip');
+  assert.throws(() => read(path.join(dir, 'bad.jsonl.gz')), /could not decompress/);
+});
+
+test('an archived session is a claude-archive source with the live ids; the live file wins while it exists', function () {
+  const h = home();
+  const ctx = makeCtx({ home: h });
+  const live = conversations.discover(ctx, { apps: ['claude'] });
+  const liveMain = live.find((s) => s.kind === 'claude-local');
+  const liveConv = conversations.load(ctx, liveMain);
+  // Archived but the live file is still there: not listed twice.
+  const gzDir = path.join(ctx.configDir, 'archive', PROJECT);
+  fs.mkdirSync(path.join(gzDir, SID, 'subagents'), { recursive: true });
+  fs.writeFileSync(path.join(gzDir, SID + '.jsonl.gz'), zlib.gzipSync(fs.readFileSync(mainPath(h))));
+  fs.writeFileSync(
+    path.join(gzDir, SID, 'subagents', 'agent-' + AGENT + '.jsonl.gz'),
+    zlib.gzipSync(Buffer.from(agentTranscript())),
+  );
+  assert.strictEqual(
+    conversations.discover(ctx, { apps: ['claude'] }).filter((s) => s.kind === 'claude-archive').length,
+    0,
+  );
+  fs.rmSync(mainPath(h));
+  fs.rmSync(path.join(projDir(h), SID), { recursive: true });
+  const srcs = conversations.discover(ctx, { apps: ['claude'] });
+  const arch = srcs.filter((s) => s.kind === 'claude-archive');
+  assert.strictEqual(arch.length, 2, 'the transcript and its sub-agent');
+  const main = arch.find((s) => s.surface === 'cli');
+  assert.strictEqual(path.resolve(main.aliasPath), path.resolve(mainPath(h)));
+  const conv = conversations.load(ctx, main);
+  assert.strictEqual(conv.id, 'claude:local:' + SID);
+  assert.deepStrictEqual(conv.messages, liveConv.messages, 'the same messages, images included');
+  assert.strictEqual(conv.hash, liveConv.hash);
+  const agent = conversations.load(
+    ctx,
+    arch.find((s) => s.surface === 'subagent'),
+  );
+  assert.strictEqual(agent.id, 'claude:subagent:' + SID + ':' + AGENT);
+  // loadPath answers for the live path the archive stands for.
+  assert.strictEqual(conversations.loadPath(ctx, mainPath(h)).id, conv.id);
+  // --no-subagents leaves the archived sub-agent out.
+  assert.strictEqual(
+    conversations.discover(ctx, { apps: ['claude'], excludeSubagents: true }).filter((s) => s.kind === 'claude-archive')
+      .length,
+    1,
+  );
+});
+
+// ---- K9: conv verify ----------------------------------------------------------------------
+
+test('K9: conv verify is green on a fully indexed home and names a conversation with an added message', function () {
+  const h = home();
+  // Nothing indexed yet: red, every conversation not-indexed.
+  const before = verify(h);
+  assert.strictEqual(before.status, 1);
+  const b = json(before).verify;
+  assert.strictEqual(b.ok, false);
+  assert.ok(b.gaps.some((g) => g.id === 'claude:local:' + SID && g.kinds.includes('not-indexed')));
+  index(h);
+  const clean = verify(h);
+  assert.strictEqual(clean.status, 0, clean.stdout + clean.stderr);
+  const v = json(clean).verify;
+  assert.strictEqual(v.ok, true);
+  assert.strictEqual(v.totals.gaps, 0);
+  assert.strictEqual(v.apps.claude.discovered, 1);
+  assert.strictEqual(v.apps.claude.inIndex, 1);
+  assert.strictEqual(v.apps.claude.inRaw, 1);
+  assert.strictEqual(v.apps['claude (subagent)'].inIndex, 1);
+  assert.strictEqual(v.raw, 'on');
+  // --deep reads every source again and agrees.
+  const deep = verify(h, ['--deep']);
+  assert.strictEqual(deep.status, 0, deep.stdout);
+  assert.strictEqual(json(deep).verify.totals.read, 2);
+  // Human output: a table and a green line.
+  const human = run(h, ['conv', 'verify']);
+  assert.strictEqual(human.status, 0);
+  assert.match(human.stdout, /every discovered source is in the index/);
+  // A message the index has not seen: exit 1, and the conversation is named (never its text).
+  fs.appendFileSync(
+    mainPath(h),
+    lines([
+      user(6, SID, [{ type: 'text', text: 'one more question about the quasarfennel' }]),
+      assistant(7, SID, [{ type: 'text', text: 'Answered.' }]),
+    ]),
+  );
+  const red = verify(h);
+  assert.strictEqual(red.status, 1);
+  const r = json(red).verify;
+  const gap = r.gaps.find((g) => g.id === 'claude:local:' + SID);
+  assert.ok(gap, JSON.stringify(r.gaps));
+  assert.ok(gap.kinds.includes('messages'));
+  assert.deepStrictEqual(gap.messages, { source: 7, index: 5 });
+  assert.ok(!red.stdout.includes('quasarfennel'), 'no content in the report');
+  const redHuman = run(h, ['conv', 'verify']);
+  assert.strictEqual(redHuman.status, 1);
+  assert.match(redHuman.stdout, new RegExp('claude:local:' + SID));
+  assert.ok(!redHuman.stdout.includes('quasarfennel'));
+  // Indexed again: green again.
+  index(h);
+  assert.strictEqual(verify(h).status, 0);
+  // --app filters: another app has nothing discovered, so nothing is missing.
+  const kiro = json(verify(h, ['--app', 'kiro'])).verify;
+  assert.strictEqual(kiro.ok, true);
+  assert.strictEqual(kiro.totals.discovered, 0);
+});
+
+test('K9: verify finds a missing stored image, a missing raw item and a missing chunk file', function () {
+  const h = home();
+  index(h);
+  assert.strictEqual(verify(h).status, 0);
+  const cfg = path.join(h, '.config', 'keyflip');
+  const img = path.join(cfg, 'images', sha(IMG2) + '.png');
+  const kept = fs.readFileSync(img);
+  fs.rmSync(img);
+  let r = json(verify(h)).verify;
+  let gap = r.gaps.find((g) => g.id === 'claude:local:' + SID);
+  assert.ok(gap && gap.kinds.includes('image-store'), JSON.stringify(r.gaps));
+  assert.strictEqual(gap.imagesNotStored, 1);
+  // The same through a full read of the source.
+  r = json(verify(h, ['--deep'])).verify;
+  gap = r.gaps.find((g) => g.id === 'claude:local:' + SID);
+  assert.ok(gap && gap.kinds.includes('image-store'));
+  fs.writeFileSync(img, kept, { mode: 0o600 });
+  assert.strictEqual(verify(h).status, 0);
+  // The raw layer loses its refs for the conversation.
+  const refsDir = path.join(cfg, 'conv-index', 'raw', 'refs');
+  const refs = fs.readdirSync(refsDir).map((n) => path.join(refsDir, n));
+  const saved = refs.map((f) => [f, fs.readFileSync(f)]);
+  refs.forEach((f) => fs.writeFileSync(f, ''));
+  r = json(verify(h)).verify;
+  assert.ok(
+    r.gaps.some((g) => g.kinds.includes('raw')),
+    JSON.stringify(r.gaps),
+  );
+  saved.forEach(([f, b]) => fs.writeFileSync(f, b));
+  assert.strictEqual(verify(h).status, 0);
+  // A chunk file goes.
+  const chunks = path.join(cfg, 'conv-index', 'chunks');
+  const files = fs.readdirSync(chunks).map((n) => path.join(chunks, n));
+  files.forEach((f) => fs.renameSync(f, f + '.away'));
+  r = json(verify(h)).verify;
+  assert.ok(
+    r.gaps.some((g) => g.kinds.includes('chunks')),
+    JSON.stringify(r.gaps),
+  );
+  files.forEach((f) => fs.renameSync(f + '.away', f));
+});
+
+test('K9: a big transcript still being written counts as deferred, not as held', function () {
+  const h = home();
+  index(h);
+  const ctx = makeCtx({ home: h, configDir: path.join(h, '.config', 'keyflip') });
+  const r = convverify.verify(ctx, { apps: ['claude'], liveSkipMb: 0.0001, liveSkipMinutes: 60, nowMs: Date.now() });
+  assert.strictEqual(r.ok, false);
+  const gap = r.gaps.find((g) => g.id === 'claude:local:' + SID);
+  assert.ok(gap && gap.kinds.includes('deferred'));
+  assert.strictEqual(gap.deferred, 'live');
+});
+
+// ---- K10: archive that stays readable, and only when verify is green -------------------------
+
+test('K10: sessions archive -> show, search and images from the archive; unarchive restores it all', function () {
+  const h = home();
+  index(h);
+  const liveBefore = snapshot(projDir(h));
+  const shown = json(run(h, ['conv', 'show', SID.slice(0, 8), '--json'])).conversation;
+  assert.strictEqual(shown.counts.messages, 5);
+  const a = run(h, ['sessions', 'archive', SID, '-y']);
+  assert.strictEqual(a.status, 0, a.stdout + a.stderr);
+  assert.ok(!fs.existsSync(mainPath(h)), 'live transcript removed');
+  assert.ok(!fs.existsSync(path.join(projDir(h), SID)), 'subagents/ and tool-results/ went with it');
+  const ad = archiveDir(h);
+  assert.ok(fs.existsSync(path.join(ad, SID + '.jsonl.gz')));
+  assert.ok(fs.existsSync(path.join(ad, SID, 'subagents', 'agent-' + AGENT + '.jsonl.gz')));
+  assert.ok(fs.existsSync(path.join(ad, SID, 'tool-results', 'toolu_v1.txt.gz')));
+  assert.strictEqual(
+    zlib.gunzipSync(fs.readFileSync(path.join(ad, SID, 'tool-results', 'toolu_v1.txt.gz'))).toString(),
+    'saved output: nebulawombat line\n',
+  );
+  const checkAll = (label) => {
+    const s = run(h, ['conv', 'show', SID.slice(0, 8), '--json']);
+    assert.strictEqual(s.status, 0, label + ': ' + s.stderr);
+    const got = json(s).conversation;
+    assert.strictEqual(got.counts.messages, shown.counts.messages, label);
+    assert.strictEqual(got.fromIndex, undefined, label + ': read from the source (live or archived), not the index');
+    assert.deepStrictEqual(got.messages, shown.messages, label);
+    const out = path.join(h, 'out-' + label) + path.sep;
+    const html = run(h, ['conv', 'show', SID.slice(0, 8), '--format', 'html', '--out', out, '--json']);
+    assert.strictEqual(html.status, 0, label + ': ' + html.stderr);
+    const imgs = (fs.readFileSync(json(html).file, 'utf8').match(/<img [^>]*src="data:image\/png;base64,/g) || [])
+      .length;
+    assert.strictEqual(imgs, 2, label + ': both images open');
+    const hit = json(run(h, ['conv', 'search', 'lighthouse panel', '--lexical', '--json']));
+    assert.ok(
+      hit.hits.some((x) => x.id === 'claude:local:' + SID),
+      label + ': search finds it',
+    );
+    const raw = json(run(h, ['conv', 'search', 'zephyrquokka', '--lexical', '--raw', '--json']));
+    assert.ok(
+      raw.hits.some((x) => x.id === 'claude:local:' + SID && x.layer === 'raw'),
+      label + ': raw search finds the tool output',
+    );
+    const saved = json(run(h, ['conv', 'search', 'nebulawombat', '--lexical', '--raw', '--json']));
+    assert.ok(saved.hits.length > 0, label + ': raw search finds the saved tool-results file');
+    const sub = json(run(h, ['conv', 'search', 'marmalade relay', '--lexical', '--json']));
+    assert.ok(sub.hits.length > 0, label + ': the sub-agent is searchable');
+    const v = verify(h);
+    assert.strictEqual(v.status, 0, label + ': verify ' + v.stdout);
+  };
+  checkAll('archived');
+  // The index reads the archive: the row moves to it, nothing is lost (raw layer included).
+  index(h);
+  checkAll('archived+reindexed');
+  // Unarchive: the live files are back byte for byte, the archive is empty again.
+  const u = run(h, ['sessions', 'unarchive', SID]);
+  assert.strictEqual(u.status, 0, u.stdout + u.stderr);
+  assert.deepStrictEqual(snapshot(projDir(h)), liveBefore);
+  assert.ok(!fs.existsSync(path.join(ad, SID + '.jsonl.gz')));
+  assert.ok(!fs.existsSync(path.join(ad, SID)));
+  checkAll('unarchived');
+  index(h);
+  checkAll('unarchived+reindexed');
+});
+
+test('K10: while verify is red, sessions archive keeps the source and says why', function () {
+  const h = home();
+  index(h);
+  // A session the index has never read.
+  fs.writeFileSync(path.join(projDir(h), SID2 + '.jsonl'), otherTranscript());
+  const live = fs.readFileSync(path.join(projDir(h), SID2 + '.jsonl'));
+  const r = run(h, ['sessions', 'archive', SID2, '-y']);
+  assert.strictEqual(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout + r.stderr, /conv verify is red/);
+  assert.match(r.stdout + r.stderr, new RegExp('claude:local:' + SID2 + ' not-indexed'));
+  assert.ok(fs.readFileSync(path.join(projDir(h), SID2 + '.jsonl')).equals(live), 'source untouched');
+  assert.ok(!fs.existsSync(path.join(archiveDir(h), SID2 + '.jsonl.gz')), 'no archive written');
+  // A grown transcript (a message the index lacks) is kept the same way.
+  fs.appendFileSync(mainPath(h), lines([user(6, SID, [{ type: 'text', text: 'late addition' }])]));
+  const grown = run(h, ['sessions', 'archive', SID, '-y']);
+  assert.strictEqual(grown.status, 1);
+  assert.match(grown.stdout, /messages/);
+  assert.ok(fs.existsSync(mainPath(h)));
+  assert.ok(fs.existsSync(path.join(projDir(h), SID, 'subagents', 'agent-' + AGENT + '.jsonl')));
+  // Indexed: now it archives.
+  index(h);
+  const ok = run(h, ['sessions', 'archive', SID2, '-y', '--json']);
+  assert.strictEqual(ok.status, 0, ok.stdout + ok.stderr);
+  assert.strictEqual(json(ok).archived.count, 1);
+});
+
+test('archiveSession: a red check writes nothing; every gz is read back before a live file goes', function () {
+  const h = home();
+  const ctx = makeCtx({ home: h });
+  const before = snapshot(projDir(h));
+  const red = archive.archiveSession(ctx, PROJECT, SID, { verify: () => ({ ok: false, gaps: [] }) });
+  assert.strictEqual(red.ok, false);
+  assert.strictEqual(red.reason, 'verify-red');
+  assert.deepStrictEqual(snapshot(projDir(h)), before);
+  assert.ok(!fs.existsSync(path.join(ctx.configDir, 'archive')));
+  // Built-in check on an unindexed home: red too.
+  const builtIn = archive.archiveSession(ctx, PROJECT, SID, { verify: true });
+  assert.strictEqual(builtIn.reason, 'verify-red');
+  assert.ok(builtIn.verify.gaps.length >= 2, 'the session and its sub-agent');
+  // Green: the gz files hold exactly the originals.
+  const ok = archive.archiveSession(ctx, PROJECT, SID, { verify: () => ({ ok: true }) });
+  assert.strictEqual(ok.ok, true);
+  assert.strictEqual(ok.files, 3);
+  const gzRoot = path.join(ctx.configDir, 'archive', PROJECT);
+  for (const rel of Object.keys(before)) {
+    const back = zlib.gunzipSync(fs.readFileSync(path.join(gzRoot, rel + '.gz')));
+    assert.strictEqual(back.toString('base64'), before[rel], rel);
+  }
+  // Unarchive refuses to overwrite a different live file that appeared meanwhile.
+  fs.writeFileSync(mainPath(h), 'other bytes\n');
+  const u = archive.unarchiveSession(ctx, PROJECT, SID);
+  assert.strictEqual(u.ok, false);
+  assert.strictEqual(u.reason, 'live-exists');
+  assert.ok(fs.existsSync(path.join(gzRoot, SID + '.jsonl.gz')), 'the archive stays');
+});
