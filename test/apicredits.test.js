@@ -305,7 +305,9 @@ test('readStatus manual: the last reading is the balance, the trend spans the la
 
 test('readStatus manual needs no network and works with an unknown grant (balance only)', async function () {
   const a = acct({ plan: null, entries: [{ at: '2026-10-17T10:00:00.000Z', usd: 50 }] });
-  const r = await api.readStatus(makeCtx(), a, deps({}));
+  // An empty in-memory store: without one, readStatus reaches for the machine's real credential store (the Keychain),
+  // which does not exist where the suite runs without one (the kit gate sandbox) and made this read 'unknown'.
+  const r = await api.readStatus(makeCtx(), a, deps({ store: storeWith(null) }));
   assert.strictEqual(r.status, 'manual');
   assert.strictEqual(r.remaining, 50);
   assert.strictEqual(r.used, null);

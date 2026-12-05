@@ -130,11 +130,13 @@ test(
 test(
   'K4: the fixed-path helper is not rebuilt for the same source and is rebuilt once when the source changes',
   { skip: !darwin },
-  function () {
+  function (t) {
     const d = tmp();
     try {
       const kc = path.join(d, 'k.keychain-db');
-      spawnSync('/usr/bin/security', ['create-keychain', '-p', 'x', kc]);
+      const made = spawnSync('/usr/bin/security', ['create-keychain', '-p', 'x', kc]);
+      // The kit gate sandbox cannot run `security`: the test needs a real throwaway keychain, so it is skipped there.
+      if (made.status !== 0) return t.skip('no throwaway keychain can be created here (security does not run)');
       const env = {
         KEYFLIP_CONFIG_DIR: path.join(d, 'cfg'),
         KEYFLIP_VCS: 'off',

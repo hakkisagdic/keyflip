@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import path from 'path';
-import { makeCtx, writeClaude } from './helpers.js';
+import { makeCtx, writeClaude, tmpdir, homeEnv } from './helpers.js';
 import * as onboard from '../src/onboard.js';
 import * as profiles from '../src/profiles.js';
 import _child_process from 'child_process';
@@ -46,14 +46,22 @@ test('firstNewLogin returns null when signed out', function () {
 
 test('`keyflip setup` refuses when stdin is not a TTY (points at add)', function () {
   const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
-  const r = _child_process.spawnSync(process.execPath, [BIN, 'setup'], { encoding: 'utf8', input: '' });
+  const r = _child_process.spawnSync(process.execPath, [BIN, 'setup'], {
+    encoding: 'utf8',
+    input: '',
+    env: homeEnv(tmpdir()), // a temp HOME: never the real config dir and its lock file
+  });
   assert.notStrictEqual(r.status, 0);
   assert.match(r.stderr, /interactive wizard/);
 });
 
 test('`keyflip onboard` refuses when stdin is not a TTY', function () {
   const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
-  const r = _child_process.spawnSync(process.execPath, [BIN, 'onboard'], { encoding: 'utf8', input: '' });
+  const r = _child_process.spawnSync(process.execPath, [BIN, 'onboard'], {
+    encoding: 'utf8',
+    input: '',
+    env: homeEnv(tmpdir()), // a temp HOME: never the real config dir and its lock file
+  });
   assert.notStrictEqual(r.status, 0);
   assert.match(r.stderr, /interactive wizard/);
 });

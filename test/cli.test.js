@@ -9,6 +9,7 @@ import path from 'path';
 import _child_process from 'child_process';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
+import { fileBackendWithoutKeychain } from './helpers.js';
 import * as cli from '../src/cli.js';
 import * as core from '../src/core.js';
 import * as profiles from '../src/profiles.js';
@@ -142,6 +143,7 @@ test('capture-app works with NO CLI login — creates an app-only account (macOS
   const home = setupHome();
   // CLI fully logged out:
   fs.rmSync(path.join(home, '.claude', '.credentials.json'), { force: true });
+  fileBackendWithoutKeychain(home); // no throwaway keychain (kit sandbox): an empty file reads as logged out
   fs.writeFileSync(path.join(home, '.claude.json'), '{}');
   const appCfgDir = path.join(home, 'Library', 'Application Support', 'Claude');
   fs.mkdirSync(appCfgDir, { recursive: true });

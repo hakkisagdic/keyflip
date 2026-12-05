@@ -6,6 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as agyusage from '../src/agyusage.js';
+import { psSkipReason } from './helpers.js';
 
 const USAGE = {
   status: 'SUCCESS',
@@ -16,7 +17,13 @@ const USAGE = {
         {
           name: 'Gemini Models',
           buckets: [
-            { id: 'g-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.5, reset_time: '2026-01-01T04:00:00Z' },
+            {
+              id: 'g-5h',
+              name: 'Five Hour Limit Remaining',
+              window: '5h',
+              remaining_fraction: 0.5,
+              reset_time: '2026-01-01T04:00:00Z',
+            },
           ],
         },
       ],
@@ -58,38 +65,42 @@ test('agy reading: normal path still parses the usage JSON', async function () {
   assert.strictEqual(res.groups.gemini.windows['5h'].left, 50);
 });
 
-test('agy reading: the child has no controlling terminal and a closed stdin', async function () {
-  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kf-agyout-')), 'seen.txt');
-  const dir = fakeAgy(
-    [
-      'tty=$(ps -o tty= -p $$ | tr -d " ")',
-      'if (: </dev/tty) 2>/dev/null; then dev=opened; else dev=refused; fi',
-      'if read line; then rd=data; else rd=eof; fi',
-      'echo "$tty $dev $rd" > "$FAKE_AGY_OUT"',
-      "cat <<'EOF2'",
-      JSON.stringify(USAGE),
-      'EOF2',
-    ].join('\n'),
-  );
-  process.env.FAKE_AGY_OUT = out;
-  try {
-    const res = await withPath(dir, () => agyusage.readUsage(null, OPTS));
-    assert.strictEqual(res.status, 'ok');
-  } finally {
-    delete process.env.FAKE_AGY_OUT;
-  }
-  const seen = fs.readFileSync(out, 'utf8').trim().split(' ');
-  assert.ok(seen[0] === '??' || seen[0] === '?' || seen[0] === '', 'tty column is ' + seen[0]);
-  assert.strictEqual(seen[1], 'refused');
-  assert.strictEqual(seen[2], 'eof');
-});
+// The fake agy reads its own tty column with `ps`; where ps cannot run (kit gate sandbox) the column is empty and the
+// check would assert on nothing, so the test is skipped there with the reason.
+test(
+  'agy reading: the child has no controlling terminal and a closed stdin',
+  { skip: psSkipReason() },
+  async function () {
+    const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kf-agyout-')), 'seen.txt');
+    const dir = fakeAgy(
+      [
+        'tty=$(ps -o tty= -p $$ | tr -d " ")',
+        'if (: </dev/tty) 2>/dev/null; then dev=opened; else dev=refused; fi',
+        'if read line; then rd=data; else rd=eof; fi',
+        'echo "$tty $dev $rd" > "$FAKE_AGY_OUT"',
+        "cat <<'EOF2'",
+        JSON.stringify(USAGE),
+        'EOF2',
+      ].join('\n'),
+    );
+    process.env.FAKE_AGY_OUT = out;
+    try {
+      const res = await withPath(dir, () => agyusage.readUsage(null, OPTS));
+      assert.strictEqual(res.status, 'ok');
+    } finally {
+      delete process.env.FAKE_AGY_OUT;
+    }
+    const seen = fs.readFileSync(out, 'utf8').trim().split(' ');
+    assert.ok(seen[0] === '??' || seen[0] === '?' || seen[0] === '', 'tty column is ' + seen[0]);
+    assert.strictEqual(seen[1], 'refused');
+    assert.strictEqual(seen[2], 'eof');
+  },
+);
 
 test('agy reading: on timeout the whole process group is gone, the result is unknown', async function () {
   const pids = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kf-agypid-')), 'pids.txt');
   // TERM is ignored by the script and its grandchild, so only the escalation to KILL can end them
-  const dir = fakeAgy(
-    ["trap '' TERM", 'sleep 300 &', 'echo "$$ $!" > "$FAKE_AGY_PIDS"', 'wait'].join('\n'),
-  );
+  const dir = fakeAgy(["trap '' TERM", 'sleep 300 &', 'echo "$$ $!" > "$FAKE_AGY_PIDS"', 'wait'].join('\n'));
   process.env.FAKE_AGY_PIDS = pids;
   let res;
   try {

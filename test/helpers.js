@@ -2,6 +2,7 @@ import assert from 'node:assert';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
+import { spawnSync } from 'child_process';
 import { MemoryStore } from '../src/stores/index.js';
 
 function tmpdir() {
@@ -62,4 +63,52 @@ function assertPrivateMode(file, message) {
   assert.strictEqual(mode, 0o600, label + ' — expected 0600, got 0' + mode.toString(8));
 }
 
-export { tmpdir, makeCtx, writeClaude, assertPrivateMode };
+// The environment for a CLI a test spawns: every home-relative path points into `home`, so the child never reads or
+// writes the real HOME (its config dir, lock files, Claude files) and does not depend on what the machine has.
+function homeEnv(home) {
+  return Object.assign({}, process.env, {
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    KEYFLIP_CONFIG_DIR: path.join(home, '.config', 'keyflip'),
+    APPDATA: path.join(home, 'AppData', 'Roaming'),
+    KEYFLIP_TEST_CLAUDE: 'stopped',
+    KEYFLIP_APP_BUNDLE: path.join(home, 'no-such-Claude.app'),
+  });
+}
+
+// True when this run has a throwaway keychain file (test/setup.js made one). Where it does not (the kit gate
+// sandbox cannot run `security`), a test that needs the Keychain is skipped, and a test that only needs "no
+// login" asks for the file backend instead (see fileBackendFor).
+function hasKeychain() {
+  return process.platform !== 'darwin' || !!process.env.KEYFLIP_KEYCHAIN_FILE;
+}
+
+// An empty credentials file under `home`: the store then uses the file backend and reads "no login", the same
+// answer an empty throwaway keychain gives, but without a Keychain. Only written when the run has no throwaway
+// keychain, so with one the test still exercises the Keychain path.
+function fileBackendWithoutKeychain(home) {
+  if (hasKeychain()) return;
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), '');
+}
+
+// `false` where `ps` runs (every normal shell), else the reason to skip a test that needs it. The kit gate sandbox
+// denies executing `ps` altogether, so a runner cannot verify its pid and a fake that reads its own tty sees nothing.
+function psSkipReason() {
+  if (process.platform === 'win32') return 'ps is not available on Windows';
+  const r = spawnSync('ps', ['-o', 'pid=', '-p', String(process.pid)], { encoding: 'utf8' });
+  const ok = r.status === 0 && new RegExp('\\b' + process.pid + '\\b').test(r.stdout || '');
+  return ok ? false : 'ps cannot be executed here (kit gate sandbox)';
+}
+
+export {
+  tmpdir,
+  makeCtx,
+  writeClaude,
+  assertPrivateMode,
+  homeEnv,
+  hasKeychain,
+  fileBackendWithoutKeychain,
+  psSkipReason,
+};

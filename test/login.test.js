@@ -7,6 +7,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as login from '../src/login.js';
+import { homeEnv } from './helpers.js';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
@@ -81,7 +82,12 @@ test('parseAuthStatus extracts identity fields', function () {
 
 test('`keyflip login` refuses in --json mode (interactive/browser)', function () {
   const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
-  const r = _child_process.spawnSync(process.execPath, [BIN, '--json', 'login'], { encoding: 'utf8', input: '' });
+  // A temp HOME: the refusal must not depend on (or touch) the real config dir and its lock file.
+  const r = _child_process.spawnSync(process.execPath, [BIN, '--json', 'login'], {
+    encoding: 'utf8',
+    input: '',
+    env: homeEnv(tmp()),
+  });
   assert.notStrictEqual(r.status, 0);
   assert.match(r.stdout + r.stderr, /interactive|browser/);
 });

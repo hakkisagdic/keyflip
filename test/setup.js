@@ -12,6 +12,8 @@ import path from 'path';
 
 // realpath: on macOS os.tmpdir() is a symlinked path (/var → /private/var); code that resolves
 // paths would otherwise disagree with the temp home it was handed.
+// Same name in test/final-no-real-spawns.js.
+const NO_KEYCHAIN_MARKER = 'no-throwaway-keychain';
 const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-testrun-'));
 process.env.TMPDIR = root; // POSIX
 process.env.TEMP = root; // Windows
@@ -40,6 +42,18 @@ if (process.platform === 'darwin' && !process.env.KEYFLIP_KEYCHAIN_FILE) {
   const kc = path.join(root, 'suite.keychain-db');
   const made = spawnSync('/usr/bin/security', ['create-keychain', '-p', 'keyflip-test', kc], { stdio: 'ignore' });
   if (made.status === 0) process.env.KEYFLIP_KEYCHAIN_FILE = kc;
+  else if (process.env.KEYFLIP_SPAWN_LOG) {
+    // `security` cannot create a keychain here (the kit gate sandbox does not let it run at all), so no call can be
+    // confined to a throwaway file and every `security` call a test makes is refused by src/spawnguard.js, which
+    // logs it. Leave a marker next to that log so test/final-no-real-spawns.js can tell these refusals (the guard
+    // doing its job, nothing real reached) from the same lines in a run that HAD a throwaway keychain (a test that
+    // forgot to confine itself). A run with a keychain, which is every normal run, gets no marker and stays strict.
+    try {
+      fs.writeFileSync(path.join(path.dirname(process.env.KEYFLIP_SPAWN_LOG), NO_KEYCHAIN_MARKER), '');
+    } catch {
+      /* no marker: the final check stays strict */
+    }
+  }
 }
 
 process.on('exit', function () {
