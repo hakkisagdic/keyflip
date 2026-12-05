@@ -1786,6 +1786,13 @@ keyflip quota --live         # her sağlayıcı: kaynağı ve yaşıyla bir okum
   ve kısa bir rezervasyonla dağıtılır. **rest** durumundaki hesap asla
   seçilmez; okuması olmayan hesap, bilinen her hesap hızına ulaştıktan sonra
   ve tek tek kullanılır.
+- **`keyflip run --account` çıkış kodları.** `75` (EX_TEMPFAIL, sonra yeniden
+  deneyin) hiçbir şeyin başlamadığını söyler: şu an yeri olan hesap yok ya da
+  seçim sırası dolu kaldı (başka başlatmalar seçim kilidini bekleme boyunca
+  tuttu). Bekleme `KEYFLIP_PICK_LOCK_WAIT_MS` ile ayarlanır (varsayılan 60000,
+  1000..300000 aralığına sıkıştırılır; başka bir değer varsayılanı verir).
+  Kilit yalnız `pace-state.json` oku-değiştir-yaz süresince tutulur.
+  `--attach` ile diğer her kod komutun kendisinindir.
 - **İki tür 429.** Biten havuz hesabı dinlendirir, sonraki iş başka hesaba
   gider; dakikalık sınır yalnız o hesapta yeni başlatmaları iki dakika
   yavaşlatır. İkisi de biten işlerin günlüklerinden (ajan okur) ya da

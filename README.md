@@ -1766,6 +1766,12 @@ keyflip quota --live         # every provider: a reading with source and age, or
   are spread through a lock and a short reservation. An account in **rest** is
   never picked; one without a reading is used only after every known account
   is at its rate, one job at a time.
+- **Exit codes of `keyflip run --account`.** `75` (EX_TEMPFAIL, try again
+  later) means nothing was started: no account has room now, or the pick queue
+  stayed full (other starts held the pick lock for the whole wait). The wait is
+  `KEYFLIP_PICK_LOCK_WAIT_MS` (default 60000, clamped to 1000..300000; any
+  other value gives the default). The lock covers only the read-modify-write of
+  `pace-state.json`. With `--attach` every other code is the command's own.
 - **use-it-or-lose-it** (`--strategy use-it-or-lose-it`, or config
   `pace.strategy`). Among the accounts with headroom (not resting, below their
   safe-rate job cap) it picks the one whose weekly window resets soonest, so an

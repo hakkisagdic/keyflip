@@ -19,7 +19,9 @@ const RUN_USAGE = [
   '                   [--fallback <provider>] [--owner …] [--critical] [--attach] -- claude -p "…"',
   "                   (--attach: run it here, on this terminal's stdio, not under the runner; it counts as",
   "                    a running job on that account until it exits; the exit code is the command's,",
-  '                    or 75 when no account has room now)',
+  '                    or 75 when no account has room now or the pick queue stayed full)',
+  '                   (without --attach: exit 75 when the pick queue stayed full, nothing submitted;',
+  '                    the wait is KEYFLIP_PICK_LOCK_WAIT_MS, default 60000, 1000..300000)',
   '                   (a headless Claude Code job on that account, in its own config directory',
   '                    ~/.config/keyflip/accounts/<name>/claude; auto = the pacing model picks;',
   '                    --fallback: when every account rests, a job that needs no Claude runs on that',
@@ -149,6 +151,28 @@ function parseEnvPairs(list) {
   return out;
 }
 
+// The pick lock (pace-pick) stayed held for the whole wait: other starts are queued ahead. Nothing was
+// started or reserved, so this is the same class as "no account has room now": exit 75, ask again later.
+// Any other error passes through unchanged.
+function pickBusy(e) {
+  if (!(e && e.code === 'ELOCKED' && e.resource === 'pace-pick')) return e;
+  const secs = typeof e.waitedMs === 'number' ? Math.round(e.waitedMs / 1000) : null;
+  const err = new Error(
+    'the account pick queue is full right now (other keyflip starts held it' +
+      (secs !== null ? ' for ' + secs + ' s' : '') +
+      '); nothing was started, try again',
+  );
+  // @ts-ignore
+  err.code = 'PICK_BUSY';
+  return err;
+}
+
+// Exit code of a start that failed before the job ran: 75 (EX_TEMPFAIL) when no account has room now or
+// the pick queue is full (a caller may ask again later), else 1.
+function startFailCode(e) {
+  return e && (e.code === 'NO_ACCOUNT' || e.code === 'PICK_BUSY') ? 75 : 1;
+}
+
 // Start a headless job on one Claude account, in that account's own config directory, without
 // switching anything. `--account auto` lets the pacing model pick (and reserves the pick, so starts
 // in the same second spread); a named account is refused while it rests unless --force.
@@ -162,7 +186,12 @@ async function startOnAccount(ctx, f, cmd, deps) {
   let token = null;
   if (f.account === 'auto') {
     pace.strategyOf(ctx, f.strategy); // an unknown --strategy fails before anything is reserved
-    const r = await pace.reserve(ctx, paceDeps);
+    let r;
+    try {
+      r = await pace.reserve(ctx, paceDeps);
+    } catch (e) {
+      throw pickBusy(e);
+    }
     if (!r.account && f.fallback && !f.attach) return startOnFallback(ctx, f, cmd, deps, r.reason);
     if (!r.account) {
       const e = new Error(r.reason);
@@ -422,8 +451,8 @@ async function runCli(ctx, rest, io) {
           r = await startOnAccount(ctx, f, cmd, {});
         } catch (e) {
           io.fail(e.message);
-          // 75 (EX_TEMPFAIL): no account has room now; a caller may ask again later
-          process.exitCode = e && e.code === 'NO_ACCOUNT' ? 75 : 1;
+          // 75 (EX_TEMPFAIL): no account has room now, or the pick queue is full; a caller may ask again later
+          process.exitCode = startFailCode(e);
           return;
         }
         process.exitCode = r.signal
@@ -433,7 +462,18 @@ async function runCli(ctx, rest, io) {
       }
       if (f.attach) throw new Error('--attach needs --account auto|<name>');
       if (f.account) {
-        const r = await startOnAccount(ctx, f, cmd, {});
+        let r;
+        try {
+          r = await startOnAccount(ctx, f, cmd, {});
+        } catch (e) {
+          // The pick queue was full: nothing was submitted, exit 75 so the caller asks again later.
+          if (e && e.code === 'PICK_BUSY') {
+            io.fail(e.message);
+            process.exitCode = 75;
+            return;
+          }
+          throw e;
+        }
         rec = r.job;
         picked = r;
       } else {
@@ -667,4 +707,14 @@ async function ledgerCli(ctx, rest, io) {
   });
 }
 
-export { runCli, ledgerCli, startOnAccount, isRunnerInvocation, exitCodeOf, RUN_USAGE, LEDGER_USAGE };
+export {
+  runCli,
+  ledgerCli,
+  startOnAccount,
+  isRunnerInvocation,
+  exitCodeOf,
+  pickBusy,
+  startFailCode,
+  RUN_USAGE,
+  LEDGER_USAGE,
+};

@@ -25,6 +25,8 @@ keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p 
   app's account only when no other fits. `keyflip pace --strategy use-it-or-lose-it --next 3` previews the picks.
 - `keyflip pools history` shows the share each account left unused at each weekly reset (measure only).
 
+- Exit 75 from `keyflip run --account …` means nothing started (no account has room now, or the pick queue stayed
+  full for `KEYFLIP_PICK_LOCK_WAIT_MS`, default 60 s): ask again later; it is not a configuration error.
 - The job runs under the keyflip runner, in `~/.config/keyflip/accounts/<name>/claude` (that account's own
   official Claude Code config directory). The live login, the desktop app and other terminals stay as they are.
 - This spends the chosen account's quota: ask the user first. MCP: `keyflip_run_start` with `account`
