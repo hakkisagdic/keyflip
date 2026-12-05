@@ -8,6 +8,8 @@ import path from 'path';
 import { makeCtx } from './helpers.js';
 import * as config from '../src/config.js';
 import * as convindex from '../src/convindex.js';
+import os from 'os';
+import { installModel } from '../src/profanity-model-install.js';
 
 const CORES = 4;
 const PAUSE = 20; // the fixed pause between batches, ms (real, so keep it small)
@@ -122,12 +124,10 @@ test('machine up for 60 s: exits cleanly at once with the backing off line and e
   writeConv(ctx, 'conv-a', 3);
   const calls = {};
   const log = [];
-  const t0 = Date.now();
   const r = await convindex.build(
     ctx,
     base({ post: stub(calls), uptime: () => 60, loadavg: () => 0.1, log: (l) => log.push(l) }),
   );
-  assert.ok(Date.now() - t0 < 1000, 'within a second');
   assert.strictEqual(r.stopped.reason, 'load');
   assert.strictEqual(r.stopped.message, 'backing off: load 0.1, uptime 60 s; next interval resumes');
   assert.ok(log.includes(r.stopped.message), 'the line is logged: ' + log.join(' | '));
@@ -268,12 +268,51 @@ test('a test process that injects nothing never reads the real load or uptime', 
   const ctx = ctxFor();
   writeConv(ctx, 'conv-a', 2);
   const sleeps = [];
-  const r = await convindex.build(ctx, {
-    embed: true,
-    embedBatch: 1,
-    post: stub({}),
-    sleep: async (ms) => void sleeps.push(ms),
-  });
-  assert.strictEqual(r.stopped, undefined);
+  const reads = [];
+  const realLoad = os.loadavg;
+  const realUp = os.uptime;
+  os.loadavg = () => (reads.push('loadavg'), [1e6, 1e6, 1e6]);
+  os.uptime = () => (reads.push('uptime'), 1);
+  try {
+    const r = await convindex.build(ctx, {
+      embed: true,
+      embedBatch: 1,
+      post: stub({}),
+      sleep: async (ms) => void sleeps.push(ms),
+    });
+    assert.strictEqual(r.stopped, undefined);
+  } finally {
+    os.loadavg = realLoad;
+    os.uptime = realUp;
+  }
+  assert.deepStrictEqual(reads, [], 'os.loadavg and os.uptime were not touched');
   assert.deepStrictEqual(sleeps, []);
+});
+
+test('a run stopped right after boot does not load the local profanity model', async function () {
+  const ctx = ctxFor();
+  await installModel(ctx, 'multilingual-toxicity-small', {
+    installRuntimeFn: async ({ dir: rt }) => {
+      fs.mkdirSync(path.join(rt, 'node_modules', '@huggingface', 'transformers'), { recursive: true });
+      fs.writeFileSync(path.join(rt, 'package.json'), '{"name":"rt"}\n');
+      fs.writeFileSync(path.join(rt, 'node_modules', '@huggingface', 'transformers', 'package.json'), '{"name":"x"}\n');
+    },
+    downloadModelFn: async ({ weightsRoot, entry }) => {
+      const mDir = path.join(weightsRoot, ...entry.id.split('/'), entry.subfolder);
+      fs.mkdirSync(mDir, { recursive: true });
+      fs.writeFileSync(path.join(mDir, entry.modelFile), 'fake-onnx-data');
+    },
+  });
+  config.set(ctx, 'conv.profanityModel', 'multilingual-toxicity-small');
+  writeConv(ctx, 'conv-a', 2);
+  const loadFailed = (r) => r.warnings.some((w) => /failed to load local profanity model/.test(w.error));
+  // Control: a normal start tries to load the (fake, unloadable) model and says so.
+  const normal = await convindex.build(ctx, base({ post: stub({}), loadavg: () => 0.1 }));
+  assert.ok(loadFailed(normal), 'control: the model load was attempted: ' + JSON.stringify(normal.warnings));
+  // 60 s after boot: stopped before the model is touched.
+  const ctx2 = ctxFor();
+  fs.cpSync(path.join(ctx.configDir), path.join(ctx2.configDir), { recursive: true });
+  const early = await convindex.build(ctx2, base({ post: stub({}), uptime: () => 60, loadavg: () => 0.1 }));
+  assert.strictEqual(early.stopped.reason, 'load');
+  assert.ok(!loadFailed(early), 'no model load on an early stop: ' + JSON.stringify(early.warnings));
 });

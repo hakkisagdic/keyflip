@@ -1510,7 +1510,13 @@ function makeLoadPacer(ctx, opts, guard, pauseMs) {
     typeof opts.loadavg === 'function' ? () => num(opts.loadavg()) : inTestProcess() ? null : () => num(os.loadavg());
   const readUptime =
     typeof opts.uptime === 'function' ? () => num(opts.uptime()) : inTestProcess() ? null : () => num(os.uptime());
-  const cores = opts.cores > 0 ? Number(opts.cores) : Math.max(1, (os.cpus() || []).length);
+  const cores =
+    opts.cores > 0
+      ? Number(opts.cores)
+      : Math.max(
+          1,
+          typeof os.availableParallelism === 'function' ? os.availableParallelism() : (os.cpus() || []).length,
+        );
   const factor = cfgNumber(ctx, opts.maxLoadFactor, 'conv.maxLoadFactor');
   const maxBackoffMs = cfgNumber(ctx, opts.maxBackoffMs, 'conv.maxBackoffMs');
   const giveUpMin = cfgNumber(ctx, opts.loadGiveUpMin, 'conv.loadGiveUpMin');
@@ -1624,6 +1630,23 @@ async function build(ctx, opts) {
 }
 
 async function buildRun(ctx, opts, box) {
+  const wantEmbed = !!(opts.embed || opts.semantic);
+  // The load brake. Its boot-storm check comes first of all: a run right after boot must not even load the local
+  // profanity model (the heaviest start-up step), so the answer is known before anything else is done.
+  const pacer =
+    wantEmbed && !opts.background
+      ? makeLoadPacer(
+          ctx,
+          opts,
+          {
+            assertOk: function () {
+              if (box.guard) box.guard.assertOk();
+            },
+          },
+          embedPauseOf(opts),
+        )
+      : null;
+  const earlyStop = pacer ? pacer.startupStop() : null;
   const profanityEnabled =
     typeof opts.profanityFilter === 'boolean' ? opts.profanityFilter : _config.get(ctx, 'conv.profanityFilter');
   const configuredModel = profanityEnabled
@@ -1656,7 +1679,9 @@ async function buildRun(ctx, opts, box) {
         };
       } else {
         try {
-          activeClassifier = await _profanityModel.loadLocalClassifier(ctx, configuredModel);
+          // On an early stop nothing is scanned, so the model is not loaded; its id and hash still go into the
+          // signature, so the index rows keep describing the model they were written with.
+          activeClassifier = earlyStop ? null : await _profanityModel.loadLocalClassifier(ctx, configuredModel);
           activeModelHash = installed.hash || installed.version || '1';
         } catch (e) {
           modelFallback = true;
@@ -1793,9 +1818,7 @@ async function buildRun(ctx, opts, box) {
     claimed.set(id, srcKey);
     return id;
   }
-  const wantEmbed = !!(opts.embed || opts.semantic);
   const space = wantEmbed ? spaceOf(opts, ctx) : null;
-  const pacer = wantEmbed && !opts.background ? makeLoadPacer(ctx, opts, guard, embedPauseOf(opts)) : null;
   if (pacer) guard.setNote(pacer.note);
   if (wantEmbed && opts.background) {
     // Write lexical chunks synchronously first, then kick off a detached background worker to
@@ -1892,8 +1915,7 @@ async function buildRun(ctx, opts, box) {
   let scanStop = null;
   try {
     // A boot storm: the machine came up minutes ago. Nothing is scanned or embedded; the rows stay as they were.
-    const early = pacer ? pacer.startupStop() : null;
-    if (early) throw new GuardStop(early);
+    if (earlyStop) throw new GuardStop(earlyStop);
     for (const src of sources) {
       done++;
       guard.step('scan', done, sources.length);
