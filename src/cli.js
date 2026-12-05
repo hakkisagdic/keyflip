@@ -9733,7 +9733,12 @@ function convRawText(raw) {
   if (raw.busy) return 'another run is writing it — left for the next run';
   const parts = [
     (raw.rows || 0) + ' conversations · ' + (raw.chunks || 0) + ' chunks · ' + fmtBytes(raw.bytes || 0),
-    (raw.parsed || 0) + ' read · ' + (raw.newItems || 0) + ' new items',
+    (raw.parsed || 0) +
+      ' read' +
+      (raw.shared ? ' (' + raw.shared + ' in the main pass)' : '') +
+      ' · ' +
+      (raw.newItems || 0) +
+      ' new items',
   ];
   if (raw.deferred) parts.push(raw.deferred + ' put off with the main layer');
   if (raw.errors) parts.push(raw.errors + ' could not be read');

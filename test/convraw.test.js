@@ -481,6 +481,122 @@ test('conv.raw off (or --no-raw) leaves the raw layer alone', async function () 
   assert.ok(!fs.existsSync(rawDir(ctx)));
 });
 
+// ---- one read per source --------------------------------------------------------------------
+
+// Opens of the given files while fn runs (the parsers stream a transcript through fs.openSync).
+async function countOpens(files, fn) {
+  const want = new Set(files);
+  const counts = Object.create(null);
+  const orig = fs.openSync;
+  fs.openSync = function (p) {
+    if (want.has(String(p))) counts[p] = (counts[p] || 0) + 1;
+    return orig.apply(this, arguments);
+  };
+  try {
+    await fn();
+  } finally {
+    fs.openSync = orig;
+  }
+  return counts;
+}
+
+function rawSummary(ctx) {
+  const items = rawChunks(ctx)
+    .map((c) => c.ih + ':' + c.p + ':' + c.k + ':' + c.text)
+    .sort();
+  const refs = walkFiles(path.join(rawDir(ctx), 'refs'))
+    .map((f) =>
+      fs
+        .readFileSync(f, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l).h)
+        .sort()
+        .join(','),
+    )
+    .sort();
+  return { items: items, refs: refs };
+}
+
+test('a source the main pass reads is read once: its raw items come from that same read', async function () {
+  const a = ctxFor();
+  seedHome(a, { others: true });
+  const file = path.join(projDir(a.home), SID_A + '.jsonl');
+  let main;
+  const plain = await countOpens([file], async () => {
+    const c = ctxFor();
+    seedHome(c, { others: true });
+    const f = path.join(projDir(c.home), SID_A + '.jsonl');
+    const n = await countOpens([f], () => convindex.build(c, { raw: false }));
+    main = n[f] || 0;
+  });
+  assert.ok(main >= 1 && !plain[file], 'the main pass alone opens the transcript');
+  let r;
+  const opens = await countOpens([file], async () => {
+    r = await convindex.build(a, {});
+  });
+  assert.strictEqual(opens[file], main, 'the raw layer adds no read of a transcript the main pass reads');
+  assert.strictEqual(r.raw.parsed, 4);
+  assert.strictEqual(r.raw.shared, 4, 'all four came from the main pass');
+  assert.ok(!fs.existsSync(path.join(rawDir(a), 'build.lock')), 'the raw lock is released');
+  // The same items as a raw-only read of the same sources (the main layer already indexed, raw built after).
+  const b = ctxFor();
+  seedHome(b, { others: true });
+  await convindex.build(b, { raw: false });
+  const rb = await convindex.build(b, {});
+  assert.strictEqual(rb.raw.parsed, 4);
+  assert.strictEqual(rb.raw.shared, 0, 'unchanged sources: the main pass did not read them');
+  assert.deepStrictEqual(rawSummary(a), rawSummary(b));
+  const rawCtx = convindex.rawCtx(a);
+  const meta = JSON.parse(fs.readFileSync(convindex.metaPath(rawCtx), 'utf8'));
+  for (const rid of Object.keys(meta.sources)) {
+    const row = meta.sources[rid];
+    assert.strictEqual(row.id, rid);
+    if (!row.chunks) continue;
+    assert.strictEqual(fs.statSync(convindex.chunkPath(rawCtx, rid)).size, row.chunkBytes, rid);
+    assert.strictEqual(fs.statSync(convindex.tokenPath(rawCtx, rid)).size, row.tokBytes, rid);
+  }
+  // Only files of committed rows: nothing left under a provisional name.
+  const names = new Set(Object.keys(meta.sources).map((id) => path.basename(convindex.chunkPath(rawCtx, id))));
+  for (const f of fs.readdirSync(path.join(rawDir(a), 'chunks'))) assert.ok(names.has(f), 'stray raw file ' + f);
+});
+
+test('a stop during the main pass keeps the raw items of the sources it read; the next run finishes', async function () {
+  const ctx = ctxFor();
+  seedHome(ctx, { others: true });
+  let stop = false;
+  const r1 = await convindex.build(ctx, {
+    onProgress: (p) => {
+      if (p.phase === 'scan' && p.done >= 3) stop = true;
+    },
+    signalled: () => (stop ? 'SIGTERM' : null),
+  });
+  console.log(
+    'DBG',
+    JSON.stringify({
+      stopped: r1.stopped,
+      raw: r1.raw,
+      indexed: r1.indexed,
+      reused: r1.reused,
+      empty: r1.empty,
+      errors: r1.errors,
+      warnings: r1.warnings,
+    }),
+  );
+  assert.ok(r1.stopped, 'the main pass stopped');
+  assert.ok(r1.raw && r1.raw.shared >= 1, 'the raw items read with the main pass are committed');
+  const rawCtx = convindex.rawCtx(ctx);
+  const meta = JSON.parse(fs.readFileSync(convindex.metaPath(rawCtx), 'utf8'));
+  for (const rid of Object.keys(meta.sources)) {
+    const row = meta.sources[rid];
+    if (row.chunks) assert.strictEqual(fs.statSync(convindex.chunkPath(rawCtx, rid)).size, row.chunkBytes, rid);
+  }
+  assert.ok(!fs.existsSync(path.join(rawDir(ctx), 'build.lock')));
+  const r2 = await convindex.build(ctx, {});
+  assert.ok(!r2.stopped && !r2.raw.stopped);
+  assert.strictEqual(r2.raw.parsed + r2.raw.reused, 4);
+});
+
 // ---- CLI and MCP (K6) ------------------------------------------------------------------------
 
 function env(home) {

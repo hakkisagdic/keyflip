@@ -1878,6 +1878,8 @@ async function build(ctx, opts) {
     if (fresh) stampFreshTokens(ctx);
     return report;
   } finally {
+    // Raw sessions of a run that ended before buildRaw() took them: dropped, and the raw lock released.
+    if (box.rawJoint) box.rawJoint.close();
     if (box.guard) box.guard.end();
     if (onSignal) {
       process.removeListener('SIGTERM', onSignal);
@@ -2303,6 +2305,10 @@ async function buildRun(ctx, opts, box) {
         ? ', ' + Object.keys(scanState.deferred).length + ' put off by earlier runs'
         : ''),
   );
+  // FAB-2914 D2: a source this pass reads hands its raw items over in the same read (see makeRawJoint).
+  const rawOn = typeof opts.raw === 'boolean' ? opts.raw : _config.get(ctx, 'conv.raw') !== false;
+  const rawJoint = rawOn ? makeRawJoint(ctx, opts, guard, profanityMask) : null;
+  box.rawJoint = rawJoint;
   guard.start();
   let done = 0;
   let scanStop = null;
@@ -2403,7 +2409,29 @@ async function buildRun(ctx, opts, box) {
           };
           marked = writeScanState(ctx, scanState);
         }
-        const conv = _images.withStore(imageStore, () => conversations.load(ctx, src, opts));
+        const rawSess = rawJoint ? rawJoint.open(src, srcKey) : null;
+        let conv;
+        try {
+          conv = _images.withStore(imageStore, () =>
+            conversations.load(ctx, src, rawSess ? Object.assign({}, opts, { rawSink: rawSess.sink }) : opts),
+          );
+        } catch (e) {
+          if (rawSess) rawSess.abort();
+          throw e;
+        }
+        if (rawSess) {
+          try {
+            rawJoint.keep(srcKey, rawSess.finish());
+          } catch (e) {
+            // The raw part failed (finish() put its files back): the raw-only pass reads this source again.
+            pushCapped(
+              report.warnings,
+              { path: src.path, app: src.app, error: 'raw layer: ' + ((e && e.message) || String(e)) },
+              report,
+              'warningsDropped',
+            );
+          }
+        }
         if (Array.isArray(conv.warnings) && conv.warnings.length) {
           conv.warnings.forEach((w) => pushCapped(report.warnings, w, report, 'warningsDropped'));
         }
@@ -2886,6 +2914,27 @@ async function buildRun(ctx, opts, box) {
     };
   }
 
+  // FAB-2914 D2: the raw layer is committed last, after the main layer is committed (and embedded): it only holds
+  // sources the main layer already holds, and a stop leaves the main layer whole. After a stopped main pass only
+  // the sessions it finished are committed (nothing is read).
+  const runRaw = async function () {
+    if (!rawOn) report.raw = { skipped: true };
+    else if (!report.stopped || (rawJoint && rawJoint.results.size)) {
+      report.raw = await buildRaw(ctx, {
+        sources: sources,
+        rows: next,
+        skipKeys: deferredKeys,
+        guard: guard,
+        opts: opts,
+        // The word-list mask of this run's filter (the local model, if any, only adds its own verdicts in prepare()).
+        mask: profanityMask,
+        joint: rawJoint,
+        noParse: !!report.stopped,
+      });
+      if (report.raw.stopped) guard.log(report.raw.stopped.message);
+    }
+  };
+
   // Commit all lexical chunk/token writes, removals, and meta.json under meta.lock BEFORE any
   // embedding pass. If meta.lock cannot be acquired within the timeout, abort cleanly without
   // having modified or deleted a single chunk, token, or vector file on disk.
@@ -2907,6 +2956,7 @@ async function buildRun(ctx, opts, box) {
   }
   if (scanStop) {
     report.stats = initialMeta.stats;
+    await runRaw();
     report.peakRssBytes = guard.peakRss();
     return report;
   }
@@ -3129,22 +3179,7 @@ async function buildRun(ctx, opts, box) {
       wr.warnings.forEach((w) => report.warnings.push({ path: _writeindex.dirOf(ctx), app: 'claude', error: w }));
     }
   }
-  // FAB-2914 D2: the raw layer goes last, after the main layer is committed (and embedded): it only reads sources
-  // the main layer already holds, and a stop here leaves the main layer whole.
-  const rawOn = typeof opts.raw === 'boolean' ? opts.raw : _config.get(ctx, 'conv.raw') !== false;
-  if (!rawOn) report.raw = { skipped: true };
-  else if (!report.stopped) {
-    report.raw = await buildRaw(ctx, {
-      sources: sources,
-      rows: next,
-      skipKeys: deferredKeys,
-      guard: guard,
-      opts: opts,
-      // The word-list mask of this run's filter (the local model, if any, only adds its own verdicts in prepare()).
-      mask: profanityMask,
-    });
-    if (report.raw.stopped) guard.log(report.raw.stopped.message);
-  }
+  await runRaw();
   report.peakRssBytes = guard.peakRss();
   return report;
 }
@@ -3354,9 +3389,13 @@ function rawToolResultFiles(src, sink, warnings) {
 
 // Read one source into the raw layer. Appends to the owner's chunk and token files; returns the new row and the
 // staged refs file. Anything thrown (a guard stop, an unreadable source) cuts the files back to the committed size.
-function rawSource(ctx, rctx, t, env) {
-  const { src, row, rr, key } = t;
-  const id = row.id;
+// One source's raw items as a session: `sink` takes the items (from a raw-only read, or from the main pass's own
+// read of the same file), `finish()` appends the rest and stages the refs, `abort()` puts the files back as they
+// were committed. The files are written under `t.fileId` (the committed row's id, or a provisional one for a
+// source with no raw row yet); rawAdopt() moves them under the main row's id.
+function rawOpen(ctx, rctx, t, env) {
+  const { src, rr, key } = t;
+  const id = t.fileId;
   const cFile = chunkPath(rctx, id);
   const tFile = tokenPath(rctx, id);
   const vFile = vocPath(rctx, id);
@@ -3427,7 +3466,7 @@ function rawSource(ctx, rctx, t, env) {
   let lastCheck = Date.now();
   const sink = (it) => {
     items++;
-    if (Date.now() - lastCheck >= 1000) {
+    if (env.guard && Date.now() - lastCheck >= 1000) {
       lastCheck = Date.now();
       env.guard.assertOk();
     }
@@ -3474,61 +3513,208 @@ function rawSource(ctx, rctx, t, env) {
     seen.set(k16, o);
   };
   const warnings = [];
-  try {
-    conversations.load(ctx, src, Object.assign({}, env.loadOpts, { rawSink: sink }));
-    rawToolResultFiles(src, sink, warnings);
-    flush();
-  } catch (e) {
-    lines = [];
-    toks = [];
-    for (const k16 of mine) env.stored.delete(k16);
+  let closed = false;
+  const closeFds = () => {
     if (cFd !== null) {
       fs.closeSync(cFd);
       fs.closeSync(tFd);
       cFd = null;
+      tFd = null;
     }
+  };
+  const tmpRefs = rFile + env.stageSuffix;
+  // Back to the committed state: the appended lines cut, the items this source stored forgotten.
+  const rollback = () => {
+    lines = [];
+    toks = [];
+    for (const k16 of mine) env.stored.delete(k16);
+    closeFds();
     if (base.chunks) {
       if (fileSize(cFile) > base.chunkBytes) fs.truncateSync(cFile, base.chunkBytes);
       if (fileSize(tFile) > base.tokBytes) fs.truncateSync(tFile, base.tokBytes);
     } else {
-      for (const f of [cFile, tFile]) fs.rmSync(f, { force: true });
+      for (const f of [cFile, tFile, vFile]) fs.rmSync(f, { force: true });
     }
-    throw e;
-  } finally {
-    if (cFd !== null) {
-      fs.closeSync(cFd);
-      fs.closeSync(tFd);
+    fs.rmSync(tmpRefs, { force: true });
+  };
+  const abort = () => {
+    if (closed) return;
+    closed = true;
+    rollback();
+  };
+  const finish = () => {
+    if (closed) throw new Error('raw session already closed');
+    try {
+      rawToolResultFiles(src, sink, warnings);
+      flush();
+      closeFds();
+      if (vocab.size !== vocabBefore) _fsutil.atomicWrite(vFile, Array.from(vocab).join('\n'), 0o600);
+      _fsutil.atomicWrite(tmpRefs, refs.length ? refs.map((r) => JSON.stringify(r)).join('\n') + '\n' : '', 0o600);
+    } catch (e) {
+      abort();
+      throw e;
     }
+    closed = true;
+    let dropped = false;
+    return {
+      fileId: id,
+      fromRow: !!t.fromRow,
+      key: key,
+      src: src,
+      fields: {
+        chunks: n,
+        chunkBytes: chunkBytes,
+        tokBytes: tokBytes,
+        bytes: chunkBytes,
+        // The source's items, how many this conversation holds the chunks of, and how many it shares with an owner.
+        counts: { messages: items },
+        items: items,
+        owned: ownedCount,
+        duplicates: duplicates,
+        kinds: kinds,
+        chars: chars,
+        redacted: redacted,
+        hash: 'raw:' + n + ':' + chunkBytes,
+      },
+      refs: { tmp: tmpRefs, dest: rFile },
+      newItems: newItems,
+      mine: mine,
+      warnings: warnings,
+      // A finished read that is not committed after all (its conversation has no main row, or the run stopped).
+      discard: function () {
+        if (dropped) return;
+        dropped = true;
+        rollback();
+      },
+    };
+  };
+  return { sink: sink, finish: finish, abort: abort };
+}
+
+// The committed row of a finished session, its files moved under the main row's id when they were written under
+// another one.
+function rawAdopt(rctx, res, row) {
+  if (res.fileId !== row.id) {
+    for (const f of [chunkPath, tokenPath, vocPath]) {
+      const from = f(rctx, res.fileId);
+      const to = f(rctx, row.id);
+      if (fs.existsSync(from)) fs.renameSync(from, to);
+      else fs.rmSync(to, { force: true });
+    }
+    res.refs.dest = rawRefsPath(rctx, row.id);
   }
-  if (vocab.size !== vocabBefore) _fsutil.atomicWrite(vFile, Array.from(vocab).join('\n'), 0o600);
-  const tmpRefs = rFile + env.stageSuffix;
-  _fsutil.atomicWrite(tmpRefs, refs.length ? refs.map((r) => JSON.stringify(r)).join('\n') + '\n' : '', 0o600);
   const next = Object.assign(
     {
-      id: id,
-      key: key,
+      id: row.id,
+      key: res.key,
       rawScheme: RAW_SCHEME,
-      path: src.path,
-      mtimeMs: src.mtimeMs,
-      size: src.size,
-      chunks: n,
-      chunkBytes: chunkBytes,
-      tokBytes: tokBytes,
-      bytes: chunkBytes,
-      // The source's items, how many this conversation holds the chunks of, and how many it shares with an owner.
-      counts: { messages: items },
-      items: items,
-      owned: ownedCount,
-      duplicates: duplicates,
-      kinds: kinds,
-      chars: chars,
-      redacted: redacted,
-      hash: 'raw:' + n + ':' + chunkBytes,
+      path: res.src.path,
+      mtimeMs: res.src.mtimeMs,
+      size: res.src.size,
     },
+    res.fields,
     rawDisplay(row),
   );
-  if (src.subId) next.subId = src.subId;
-  return { row: next, refs: { tmp: tmpRefs, dest: rFile }, newItems: newItems, mine: mine, warnings: warnings };
+  if (res.src.subId) next.subId = res.src.subId;
+  return next;
+}
+
+// A raw-only read of one source.
+function rawSource(ctx, rctx, t, env) {
+  const sess = rawOpen(ctx, rctx, t, env);
+  try {
+    conversations.load(ctx, t.src, Object.assign({}, env.loadOpts, { rawSink: sess.sink }));
+  } catch (e) {
+    sess.abort();
+    throw e;
+  }
+  return sess.finish();
+}
+
+// The setup every raw writer needs first: private dirs, and the token version stamped before the first append
+// (otherwise the first search would rebuild every sidecar from the chunk files).
+function rawPrepare(rctx) {
+  privateDir(dirOf(rctx));
+  for (const sub of ['chunks', 'tokens', 'refs']) privateDir(path.join(dirOf(rctx), sub));
+  if (!fs.existsSync(metaPath(rctx))) stampFreshTokens(rctx);
+  else ensureTokenVersion(rctx);
+}
+
+function rawEnv(opts, guard, mask) {
+  return {
+    guard: guard,
+    stored: null,
+    stageSuffix: '.stage-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex'),
+    loadOpts: { maxLineChars: opts.maxLineChars, rawOnly: true },
+    scrub: function (text) {
+      const sc = _convscrub.scrubText(text);
+      let redactedHere = 0;
+      Object.keys(sc.counts).forEach((k) => (redactedHere += sc.counts[k]));
+      const masked = typeof mask === 'function' ? mask(sc.text).text : sc.text;
+      return { text: masked, redacted: redactedHere };
+    },
+  };
+}
+
+// The raw layer riding on the main pass: a source the main pass reads anyway hands its raw items to a session in
+// that same read, so the file is read once (half the I/O and no second memory peak). The raw lock is taken at the
+// first such source and held until buildRaw() commits the finished sessions (or close() drops them).
+function makeRawJoint(ctx, opts, guard, mask) {
+  const j = {
+    rctx: rawCtx(ctx),
+    // No guard checks inside the main pass's read: it stops between sources, as it always has.
+    env: Object.assign(rawEnv(opts, guard, mask), { guard: null }),
+    lock: null,
+    busy: false,
+    ready: false,
+    byKey: null,
+    results: new Map(),
+  };
+  j.open = function (src, key) {
+    if (j.busy || !key) return null;
+    if (!j.ready) {
+      rawPrepare(j.rctx);
+      j.lock = acquireRawLock(j.rctx);
+      if (!j.lock) {
+        j.busy = true;
+        return null;
+      }
+      const meta = readMeta(j.rctx) || emptyMeta();
+      j.byKey = new Map();
+      for (const rid of Object.keys(meta.sources)) {
+        const rr = meta.sources[rid];
+        if (rr && rr.key && rr.id === rid) j.byKey.set(rr.key, rr);
+      }
+      j.ready = true;
+    }
+    const rr = j.byKey.get(key) || null;
+    if (rawFresh(j.rctx, rr, src, key)) return null;
+    if (!j.env.stored) j.env.stored = loadRawStored(j.rctx);
+    return rawOpen(
+      ctx,
+      j.rctx,
+      { src: src, rr: rr, key: key, fileId: rr ? rr.id : 'raw-pending:' + key, fromRow: !!rr },
+      j.env,
+    );
+  };
+  j.keep = function (key, res) {
+    const old = j.results.get(key);
+    if (old) old.discard();
+    j.results.set(key, res);
+  };
+  j.discardAll = function () {
+    for (const res of j.results.values()) res.discard();
+    j.results.clear();
+  };
+  j.close = function () {
+    try {
+      j.discardAll();
+    } finally {
+      if (j.lock) releaseRawLock(j.rctx, j.lock);
+      j.lock = null;
+    }
+  };
+  return j;
 }
 
 async function buildRaw(ctx, a) {
@@ -3547,13 +3733,17 @@ async function buildRaw(ctx, a) {
     bytes: 0,
     rows: 0,
   };
-  privateDir(dirOf(rctx));
-  for (const sub of ['chunks', 'tokens', 'refs']) privateDir(path.join(dirOf(rctx), sub));
-  // A fresh raw index: its sidecars are written by this tokenizer, so stamp the version before the first append
-  // (otherwise the first search would rebuild every sidecar from the chunk files).
-  if (!fs.existsSync(metaPath(rctx))) stampFreshTokens(rctx);
-  else ensureTokenVersion(rctx);
-  const lock = acquireRawLock(rctx);
+  // Sessions the main pass finished (it read those sources anyway): committed here, never read again.
+  const joint = a.joint && a.joint.ready ? a.joint : null;
+  out.shared = 0;
+  let lock;
+  if (joint) {
+    lock = joint.lock;
+    joint.lock = null;
+  } else {
+    rawPrepare(rctx);
+    lock = acquireRawLock(rctx);
+  }
   if (!lock) {
     out.busy = true;
     return out;
@@ -3566,11 +3756,16 @@ async function buildRaw(ctx, a) {
     if (k) byKey.set(k, a.rows[id]);
   });
   const todo = [];
+  const adopt = [];
   for (const src of a.sources || []) {
     const key = conversations.sourceKey(src);
     const row = key && byKey.get(key);
     if (!row || !row.id) continue;
     out.sources++;
+    if (joint && joint.results.has(key)) {
+      adopt.push({ src: src, row: row, key: key });
+      continue;
+    }
     const rr = meta.sources[row.id];
     if (rawFresh(rctx, rr, src, key)) {
       next[row.id] = Object.assign({}, rr, rawDisplay(row));
@@ -3581,25 +3776,12 @@ async function buildRaw(ctx, a) {
       out.deferred++;
       continue;
     }
-    todo.push({ src: src, row: row, rr: rr, key: key });
+    if (a.noParse) continue;
+    todo.push({ src: src, row: row, rr: rr, key: key, fileId: row.id });
   }
   // Never-read sources first, oldest first: the same order the main scan uses for its backlog.
   todo.sort((x, y) => (x.rr ? 1 : 0) - (y.rr ? 1 : 0) || (x.src.mtimeMs || 0) - (y.src.mtimeMs || 0));
-  const stageSuffix = '.stage-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
-  const mask = typeof a.mask === 'function' ? a.mask : null;
-  const env = {
-    guard: guard,
-    stored: null,
-    stageSuffix: stageSuffix,
-    loadOpts: { maxLineChars: opts.maxLineChars, rawOnly: true },
-    scrub: function (text) {
-      const sc = _convscrub.scrubText(text);
-      let redactedHere = 0;
-      Object.keys(sc.counts).forEach((k) => (redactedHere += sc.counts[k]));
-      const masked = mask ? mask(sc.text).text : sc.text;
-      return { text: masked, redacted: redactedHere };
-    },
-  };
+  const env = joint ? Object.assign(joint.env, { guard: guard }) : rawEnv(opts, guard, a.mask);
   let staged = [];
   let pendingStored = [];
   let dirty = false;
@@ -3641,11 +3823,48 @@ async function buildRaw(ctx, a) {
     return true;
   };
   let done = 0;
+  const total = adopt.length + todo.length;
+  const record = (res, row) => {
+    next[row.id] = row;
+    staged.push(res.refs);
+    for (const k16 of res.mine) pendingStored.push(k16);
+    out.parsed++;
+    out.items += row.items;
+    out.newItems += res.newItems;
+    if (res.warnings.length) (out.warnings = out.warnings || []).push(...res.warnings.slice(0, 5));
+    dirty = true;
+    sinceCommit++;
+    if (sinceCommit >= RAW_COMMIT_SOURCES || Date.now() - lastCommitMs >= RAW_COMMIT_MS) {
+      if (!commit()) throw new Error('raw meta.json write skipped (meta.lock busy)');
+    }
+  };
   try {
+    for (const t of adopt) {
+      // After a stopped main pass the guard says stop: the finished sessions are committed all the same (no read).
+      if (!a.noParse) {
+        done++;
+        guard.step('raw', done, total);
+        if (opts.onProgress) opts.onProgress({ phase: 'raw', done: done, total: total, id: t.src.path });
+        guard.assertOk();
+      }
+      const res = joint.results.get(t.key);
+      joint.results.delete(t.key);
+      let row;
+      try {
+        row = rawAdopt(rctx, res, t.row);
+      } catch (e) {
+        res.discard();
+        throw e;
+      }
+      // Written under the id the source had before: that row's files moved with it.
+      if (res.fromRow && res.fileId !== t.row.id) delete next[res.fileId];
+      out.shared++;
+      record(res, row);
+    }
     for (const t of todo) {
       done++;
-      guard.step('raw', done, todo.length);
-      if (opts.onProgress) opts.onProgress({ phase: 'raw', done: done, total: todo.length, id: t.src.path });
+      guard.step('raw', done, total);
+      if (opts.onProgress) opts.onProgress({ phase: 'raw', done: done, total: total, id: t.src.path });
       // Let a signal handler run between sources (the sink itself is synchronous).
       await new Promise((resolve) => setImmediate(resolve));
       guard.assertOk();
@@ -3664,18 +3883,7 @@ async function buildRaw(ctx, a) {
         );
         continue;
       }
-      next[t.row.id] = res.row;
-      staged.push(res.refs);
-      for (const k16 of res.mine) pendingStored.push(k16);
-      out.parsed++;
-      out.items += res.row.items;
-      out.newItems += res.newItems;
-      if (res.warnings.length) (out.warnings = out.warnings || []).push(...res.warnings.slice(0, 5));
-      dirty = true;
-      sinceCommit++;
-      if (sinceCommit >= RAW_COMMIT_SOURCES || Date.now() - lastCommitMs >= RAW_COMMIT_MS) {
-        if (!commit()) throw new Error('raw meta.json write skipped (meta.lock busy)');
-      }
+      record(res, rawAdopt(rctx, res, t.row));
     }
   } catch (e) {
     if (e instanceof GuardStop) out.stopped = e.stop;
@@ -3687,7 +3895,12 @@ async function buildRaw(ctx, a) {
         for (const r of staged) fs.rmSync(r.tmp, { force: true });
       }
     } finally {
-      releaseRawLock(rctx, lock);
+      try {
+        // Sessions not committed (no main row, or a stop): back to their committed state while the lock is held.
+        if (joint) joint.discardAll();
+      } finally {
+        releaseRawLock(rctx, lock);
+      }
     }
   }
   const stats = countStats(next);
