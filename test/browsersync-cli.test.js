@@ -315,7 +315,7 @@ test(
             return JSON.stringify(m);
           })
           .join('\n') + '\n',
-      timeout: 20000,
+      timeout: 120000, // a kill cap only: under load the MCP server takes long to answer, and a kill leaves stdout empty
       env: Object.assign({}, process.env, {
         HOME: h.home,
         USERPROFILE: h.home,
@@ -325,6 +325,7 @@ test(
         KEYFLIP_TEST_CLAUDE: 'stopped',
       }),
     });
+    assert.ok(!r.error, 'the MCP child ran to its end: ' + (r.error && r.error.message));
     const after = sh('/usr/bin/pgrep', ['-x', 'Google Chrome']).stdout;
     const by = {};
     r.stdout
