@@ -332,11 +332,43 @@ function evidenceReason(prefix, mark) {
   return parts.join('; ');
 }
 
+// How long a writer waits for the pick lock (pace-pick) before it gives up with ELOCKED. Every
+// `keyflip run --account auto` takes it up to three times (reserve, attach, release), and N starts in the
+// same second on a loaded machine queue behind each other: a fixed 15 s was too short (5 Dec 2026: five
+// lanes opened at once at load ~90 and one start failed). KEYFLIP_PICK_LOCK_WAIT_MS sets it in ms; a
+// number outside 1000..300000 is clamped to that range, anything that is not a whole number of ms (empty,
+// "abc", "-5", "1.5") gives the default. A lock whose holder died is reclaimed at once (lock.js), so a
+// longer wait only matters while a live holder is slow.
+const PICK_LOCK_WAIT_DEFAULT_MS = 60000;
+const PICK_LOCK_WAIT_MIN_MS = 1000;
+const PICK_LOCK_WAIT_MAX_MS = 300000;
+
+function pickLockWaitMs(env) {
+  const raw = (env || process.env).KEYFLIP_PICK_LOCK_WAIT_MS;
+  const v = raw === undefined || raw === null ? '' : String(raw).trim();
+  if (!/^[0-9]+$/.test(v)) return PICK_LOCK_WAIT_DEFAULT_MS;
+  const n = Number(v);
+  if (!isFinite(n)) return PICK_LOCK_WAIT_DEFAULT_MS;
+  return Math.min(PICK_LOCK_WAIT_MAX_MS, Math.max(PICK_LOCK_WAIT_MIN_MS, n));
+}
+
 // Every writer of pace-state.json takes the same lock as the picker, so a reservation or a 429 mark
-// is never lost to a concurrent read-modify-write.
+// is never lost to a concurrent read-modify-write. A wait that runs out throws the lock's ELOCKED error,
+// tagged with the resource and the wait, so `keyflip run --account` can tell "the queue is full now"
+// (try again) from a real failure. deps.lock (tests) replaces lock.js; deps.env replaces process.env.
 async function withStateLock(ctx, fn, deps) {
   const lock = (deps && deps.lock) || (await import('./lock.js'));
-  const held = await lock.acquire(ctx.configDir, { resource: 'pace-pick', timeoutMs: 15000 });
+  const waitMs = pickLockWaitMs(deps && deps.env);
+  let held;
+  try {
+    held = await lock.acquire(ctx.configDir, { resource: 'pace-pick', timeoutMs: waitMs });
+  } catch (e) {
+    if (e && e.code === 'ELOCKED') {
+      e.resource = 'pace-pick';
+      e.waitedMs = waitMs;
+    }
+    throw e;
+  }
   try {
     return await fn();
   } finally {
@@ -1066,18 +1098,63 @@ async function defaultDesktop(ctx) {
   }
 }
 
+function dirMtimeMs(dir) {
+  try {
+    return fs.statSync(dir).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+// The running jobs, read before the pick lock. runner.list reads every job record on disk (finished
+// ones too: about 1,800 files, ~40 ms at load 50 on the owner's machine, 5 Dec 2026), which is most of
+// what the lock was held for. -> { dir, mtimeMs, takenAtMs, jobs } | null
+async function jobsSnapshot(ctx) {
+  let runner;
+  try {
+    runner = await import('./runner.js');
+  } catch {
+    return null;
+  }
+  const dir = path.join(runner.runnerDir(ctx), 'jobs');
+  const takenAtMs = Date.now();
+  const mtimeMs = dirMtimeMs(dir);
+  let jobs;
+  try {
+    jobs = runner.list(ctx, { running: true });
+  } catch {
+    jobs = [];
+  }
+  return { dir: dir, mtimeMs: mtimeMs, takenAtMs: takenAtMs, jobs: jobs };
+}
+
+// Inside the lock: the snapshot is still the truth when no job record was written since it was taken.
+// Every record write is a temp file renamed into the jobs directory (fsutil.atomicWrite), so the
+// directory's mtime moves with each one. A write in the same timestamp tick as the snapshot could hide on
+// a coarse file system, so the snapshot counts only when the last write was at least a second before it.
+// An attached run (`--attach`) writes no job record, so a burst of those keeps the snapshot.
+function snapshotCurrent(snap) {
+  if (!snap) return false;
+  const m = dirMtimeMs(snap.dir);
+  if (m !== snap.mtimeMs) return false;
+  return m === null || m <= snap.takenAtMs - 1000;
+}
+
 // Pick and reserve under one lock, so two `keyflip run --account auto` started in the same second do
-// not both land on the same account. The readings are taken before the lock; the state, the jobs and
-// the pick inside it. The reservation counts as a running job until the runner records the job
-// (release with its id) or startHoldSeconds pass. A pick that finds no account is never silent: one
-// notification (standstill) at most every 30 minutes.
+// not both land on the same account. The readings and the running jobs are taken before the lock; the
+// state and the pick inside it (the jobs are read again inside only when a job record was written since
+// the snapshot). The reservation counts as a running job until the runner records the job (release with
+// its id) or startHoldSeconds pass. A pick that finds no account is never silent: one notification
+// (standstill) at most every 30 minutes. deps.jobs (tests) replaces both reads.
 async function reserve(ctx, deps) {
   deps = deps || {};
   const g = await gather(ctx, deps);
+  const snap = deps.jobs ? null : await jobsSnapshot(ctx);
   const r = await withStateLock(
     ctx,
     async function () {
-      const p = await decide(ctx, g, Object.assign({}, deps, { state: undefined }));
+      const jobs = deps.jobs || (snapshotCurrent(snap) ? snap.jobs : await defaultJobs(ctx));
+      const p = await decide(ctx, g, Object.assign({}, deps, { state: undefined, jobs: jobs }));
       if (!p.next.account)
         return { account: null, reason: p.next.reason, pace: p, notify: claimStandstill(ctx, g.nowMs, deps) };
       const st = pruneState(readState(ctx), g.nowMs, g.settings);
@@ -1284,6 +1361,11 @@ export {
   attach,
   release,
   pruneState,
+  pickLockWaitMs,
+  PICK_LOCK_WAIT_DEFAULT_MS,
+  withStateLock,
+  jobsSnapshot,
+  snapshotCurrent,
   renderText,
   bar,
   countdown,
