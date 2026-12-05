@@ -245,6 +245,27 @@ test('a SIGTERM-like signal stops the scan cleanly and keeps what was scanned', 
   assert.ok(rows >= 3 && rows < 10, 'scanned rows were committed: ' + rows);
 });
 
+test('a real SIGTERM stops a scan of unchanged rows, which never awaits on its own', async function () {
+  const ctx = ctxFor();
+  seed(ctx, 'real-sig-', 6, Date.now() - 86400000);
+  await convindex.build(ctx, {});
+  let n = 0;
+  const r = await convindex.build(ctx, {
+    stopOnSignal: true,
+    onProgress: (p) => {
+      if (p.phase !== 'scan' || ++n !== 2) return;
+      process.kill(process.pid, 'SIGTERM');
+      // Busy for a second: the loop must hand the event loop a turn before the next source.
+      const until = Date.now() + 1100;
+      while (Date.now() < until) {
+        /* busy */
+      }
+    },
+  });
+  assert.ok(r.stopped, 'the run stopped on the signal');
+  assert.match(r.stopped.message, /SIGTERM/);
+});
+
 test('a source a dead run had in hand goes to the back; after three deaths on the same file it is left out', async function () {
   const ctx = ctxFor();
   const base = Date.now() - 5 * 86400000;

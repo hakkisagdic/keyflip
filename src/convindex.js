@@ -2120,6 +2120,7 @@ async function buildRun(ctx, opts, box) {
     const n = _images.wanted(conv.messages).length;
     return n ? { imageScheme: IMAGE_SCHEME, images: n } : { imageScheme: IMAGE_SCHEME };
   };
+  const mayHaveImages = _images.makeImageProbe();
   // A store an adapter refused outright contributes no sources at all, so it can never reach the
   // per-source `catch` below. Fold its reason in here: a database past the read budget counts as a
   // skipped source, while a store that still yielded chats from an unreadable -wal is a warning —
@@ -2300,9 +2301,16 @@ async function buildRun(ctx, opts, box) {
   try {
     // A boot storm: the machine came up minutes ago. Nothing is scanned or embedded; the rows stay as they were.
     if (earlyStop) throw new GuardStop(earlyStop);
+    let lastYieldMs = Date.now();
     for (const src of ordered) {
       done++;
       guard.step('scan', done, sources.length);
+      // A stretch of unchanged rows (or of `--force-images` probes) never awaits, and a signal handler only
+      // runs on the event loop: give it a turn about once a second so SIGTERM/Ctrl-C can stop the run.
+      if (Date.now() - lastYieldMs >= 1000) {
+        await new Promise((resolve) => setImmediate(resolve));
+        lastYieldMs = Date.now();
+      }
       guard.assertOk();
       if (opts.onProgress) opts.onProgress({ phase: 'scan', done: done, total: sources.length, id: src.path });
       const srcKey = conversations.sourceKey(src);
@@ -2323,8 +2331,7 @@ async function buildRun(ctx, opts, box) {
         // the fast path pays for it.
         let staleMemo = null;
         const isImageStale = () => {
-          if (staleMemo === null)
-            staleMemo = !!opts.forceImages && !imageChecked && _images.fileMayHaveImages(src.path);
+          if (staleMemo === null) staleMemo = !!opts.forceImages && !imageChecked && mayHaveImages(src.path);
           return staleMemo;
         };
         if (

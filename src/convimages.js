@@ -651,8 +651,33 @@ function fileMayHaveImages(file) {
   return found;
 }
 
+// fileMayHaveImages once per file version within one run. Several sources can share one file
+// (opencode keeps every session in one database): reading it once per session read the same
+// hundreds of MB thousands of times. The version is the file's own stat: a source row of a shared
+// store carries its session's size and time, not the file's. `reads` counts the real reads.
+function makeImageProbe() {
+  const memo = new Map();
+  const probe = function (file) {
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch {
+      return false;
+    }
+    const key = String(file) + '\0' + st.size + '\0' + st.mtimeMs;
+    if (memo.has(key)) return memo.get(key);
+    probe.reads++;
+    const v = fileMayHaveImages(file);
+    memo.set(key, v);
+    return v;
+  };
+  probe.reads = 0;
+  return probe;
+}
+
 export {
   DEFAULT_MAX_BYTES,
+  makeImageProbe,
   LABEL_RE,
   LABEL_HASH,
   STORE_DIR,

@@ -281,6 +281,21 @@ test('openStore writes each image once, by its full hash, 0600 in a 0700 dir; wi
   assert.ok(secretpaths.SECRET_DIRS.indexOf('images') !== -1, 'never versioned or backed up');
 });
 
+test('the --force-images probe reads a file shared by many sources once per version', function () {
+  const ctx = makeCtx();
+  const shared = path.join(ctx.home, 'shared.db');
+  fs.writeFileSync(shared, 'no image here\n'.repeat(1000));
+  const probe = images.makeImageProbe();
+  for (let i = 0; i < 50; i++) assert.strictEqual(probe(shared), false);
+  assert.strictEqual(probe.reads, 1, 'fifty sessions in one database: one read');
+  fs.writeFileSync(shared, JSON.stringify({ type: 'image' }) + '\n');
+  const later = new Date(Date.now() + 5000);
+  fs.utimesSync(shared, later, later);
+  assert.strictEqual(probe(shared), true, 'a changed file is read again');
+  assert.strictEqual(probe.reads, 2);
+  assert.strictEqual(probe(path.join(ctx.home, 'missing.db')), false);
+});
+
 test('collect reads a stored image when the source no longer holds it', function () {
   const ctx = makeCtx();
   const dir = images.storeDir(ctx.configDir);
