@@ -17,7 +17,12 @@ const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
 const SEC = '/usr/bin/security';
 // Opt-in only (KEYFLIP_E2E_REAL_KEYCHAIN=1): this test creates items in the REAL login Keychain
 // and a freshly built helper then reads them, so macOS asks for the login password on every run.
-const skip = process.platform !== 'darwin' || process.env.KEYFLIP_E2E_REAL_KEYCHAIN !== '1';
+const skip =
+  process.platform !== 'darwin'
+    ? 'macOS-only: Keychain CLI e2e'
+    : process.env.KEYFLIP_E2E_REAL_KEYCHAIN !== '1'
+      ? 'opt-in: set KEYFLIP_E2E_REAL_KEYCHAIN=1 to run'
+      : false;
 
 let KC = null; // the throwaway keychain file of the current test
 

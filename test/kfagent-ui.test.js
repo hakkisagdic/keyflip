@@ -449,7 +449,14 @@ test('OCR: returns available:false on non-darwin or missing swiftc, parses lines
 
 test(
   'OCR smoke (darwin local, skipped by default unless KEYFLIP_RUN_SWIFT_SMOKE=1)',
-  { skip: process.platform !== 'darwin' || process.env.KEYFLIP_RUN_SWIFT_SMOKE !== '1' },
+  {
+    skip:
+      process.platform !== 'darwin'
+        ? 'macOS-only: Vision OCR smoke'
+        : process.env.KEYFLIP_RUN_SWIFT_SMOKE !== '1'
+          ? 'opt-in: set KEYFLIP_RUN_SWIFT_SMOKE=1 to run'
+          : false,
+  },
   async function () {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-ocr-smoke-'));
     try {

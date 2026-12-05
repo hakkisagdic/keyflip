@@ -20,7 +20,7 @@ const POSIX = process.platform !== 'win32';
 // The runner proves a recorded pid is still its own with `ps`. Where `ps` cannot be executed at all (the kit gate
 // sandbox denies it) a runner never reports itself as serving, so the tests that start a real one are skipped
 // there, with the reason in the output, instead of waiting out their timeout.
-const NEEDS_PS = POSIX ? psSkipReason() : true;
+const NEEDS_PS = POSIX ? psSkipReason() : 'POSIX-only: runner process groups';
 
 function sleep(ms) {
   return new Promise(function (r) {
@@ -310,7 +310,7 @@ test('stop signals only the recorded process group, and refuses a reused pid', {
 
 test(
   'critical sections (flag, enter/leave, a lock made by the job tree) are reported by keyflip state',
-  { skip: !POSIX },
+  { skip: !POSIX && 'POSIX-only: runner process groups' },
   async function (t) {
     const ctx = makeCtx();
     const lockDir = path.join(ctx.home, 'locks');
@@ -490,7 +490,7 @@ test('MCP: the runner, ledger and state tools are listed; start and stop need co
 
 test(
   'a stale runner.json (crashed runner, pid reused) does not count as a serving runner',
-  { skip: !POSIX },
+  { skip: !POSIX && 'POSIX-only: runner process groups' },
   async function (t) {
     const ctx = makeCtx();
     const other = ownSleep(t);
@@ -531,7 +531,7 @@ test('a request the runner does not pick up is withdrawn: the queue file (and it
 
 test(
   'stop refuses a group whose leader has exited unless forced, then signals only that group',
-  { skip: !POSIX },
+  { skip: !POSIX && 'POSIX-only: runner process groups' },
   async function (t) {
     const ctx = makeCtx();
     // A leader that leaves a member behind in its own group, then exits.

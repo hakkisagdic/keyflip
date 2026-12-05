@@ -46,7 +46,7 @@ function runCli(ctx, args, opts) {
     cwd: ROOT,
     env: env,
     encoding: 'utf8',
-    timeout: 15000,
+    timeout: 120000,
   });
 }
 

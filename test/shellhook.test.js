@@ -130,13 +130,13 @@ function syntaxOk(shellBin, args, snippet) {
   cp.execFileSync(shellBin, args.concat([f]), { stdio: 'pipe' });
 }
 
-test('bash parses the emitted hook (bash -n)', { skip: !have('bash') }, function () {
+test('bash parses the emitted hook (bash -n)', { skip: !have('bash') && 'bash not installed' }, function () {
   syntaxOk('bash', ['-n'], shellhook.hook('bash'));
 });
-test('zsh parses the emitted hook (zsh -n)', { skip: !have('zsh') }, function () {
+test('zsh parses the emitted hook (zsh -n)', { skip: !have('zsh') && 'zsh not installed' }, function () {
   syntaxOk('zsh', ['-n'], shellhook.hook('zsh'));
 });
-test('fish parses the emitted hook (fish --no-execute)', { skip: !have('fish') }, function () {
+test('fish parses the emitted hook (fish --no-execute)', { skip: !have('fish') && 'fish not installed' }, function () {
   syntaxOk('fish', ['--no-execute'], shellhook.hook('fish'));
 });
 
@@ -233,9 +233,9 @@ function assertBehavior(r, shellName) {
   );
 }
 
-test('bash: emitted hook auto-activates pins and rejects hostile output', { skip: !have('bash') }, function () {
+test('bash: emitted hook auto-activates pins and rejects hostile output', { skip: !have('bash') && 'bash not installed' }, function () {
   assertBehavior(runDrive('bash', 'bash'), 'bash');
 });
-test('zsh: emitted hook auto-activates pins and rejects hostile output', { skip: !have('zsh') }, function () {
+test('zsh: emitted hook auto-activates pins and rejects hostile output', { skip: !have('zsh') && 'zsh not installed' }, function () {
   assertBehavior(runDrive('zsh', 'zsh'), 'zsh');
 });

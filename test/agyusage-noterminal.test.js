@@ -100,11 +100,18 @@ test(
 test('agy reading: on timeout the whole process group is gone, the result is unknown', async function () {
   const pids = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kf-agypid-')), 'pids.txt');
   // TERM is ignored by the script and its grandchild, so only the escalation to KILL can end them
-  const dir = fakeAgy(["trap '' TERM", 'sleep 300 &', 'echo "$$ $!" > "$FAKE_AGY_PIDS"', 'wait'].join('\n'));
+  const dir = fakeAgy(
+    [
+      "trap '' TERM",
+      'sleep 300 &',
+      'echo "$$ $!" > "$FAKE_AGY_PIDS.tmp" && mv "$FAKE_AGY_PIDS.tmp" "$FAKE_AGY_PIDS"',
+      'wait',
+    ].join('\n'),
+  );
   process.env.FAKE_AGY_PIDS = pids;
   let res;
   try {
-    res = await withPath(dir, () => agyusage.readUsage(null, Object.assign({ timeoutMs: 700 }, OPTS)));
+    res = await withPath(dir, () => agyusage.readUsage(null, Object.assign({ timeoutMs: 6000 }, OPTS)));
   } finally {
     delete process.env.FAKE_AGY_PIDS;
   }

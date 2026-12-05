@@ -35,6 +35,16 @@ delete process.env.CLAUDE_CONFIG_DIR;
 // that needs one passes its own file (opts.keysmithConfig / KEYSMITH_CONFIG for a spawned CLI).
 process.env.KEYSMITH_CONFIG = path.join(root, 'no-keysmith', 'config.json');
 
+// Hermetic git: never read the developer's ~/.gitconfig or ~/.config/git/ignore (both are unreadable in the
+// kit gate sandbox and cause git to exit 128 or emit Operation not permitted warnings). An empty file in this
+// private temp root works identically on POSIX and Windows.
+const emptyGitIgnore = path.join(root, 'gitignore');
+const emptyGitConfig = path.join(root, 'gitconfig');
+fs.writeFileSync(emptyGitIgnore, '');
+fs.writeFileSync(emptyGitConfig, '[core]\n\texcludesFile = ' + emptyGitIgnore.replace(/\\/g, '/') + '\n');
+process.env.GIT_CONFIG_GLOBAL = emptyGitConfig;
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+
 // Every `security` call a test (or a CLI a test spawns) makes goes to a THROWAWAY keychain file in this
 // private temp root, never the login Keychain (src/exec.js adds the file; src/spawnguard.js refuses anything
 // else). A test that needs its own passes its own KEYFLIP_KEYCHAIN_FILE.

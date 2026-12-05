@@ -90,7 +90,7 @@ test('K3 corpus invariant: 30 clean and 30 offensive sentences are untouched by 
 
 test(
   'K3 live local model evaluation over 30+30 (60) synthetic Turkish sentences',
-  { skip: process.env.KEYFLIP_TEST_REAL_MODEL !== '1' },
+  { skip: process.env.KEYFLIP_TEST_REAL_MODEL !== '1' ? 'opt-in: set KEYFLIP_TEST_REAL_MODEL=1 to run' : false },
   async function () {
     const modelId = process.env.KEYFLIP_TEST_REAL_MODEL_ID || DEFAULT_MODEL_ID;
     const threshold = process.env.KEYFLIP_TEST_THRESHOLD ? Number(process.env.KEYFLIP_TEST_THRESHOLD) : 0.8;

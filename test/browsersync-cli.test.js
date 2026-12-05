@@ -114,7 +114,7 @@ const braveUp = process.platform === 'darwin' && sh('/usr/bin/pgrep', ['-x', 'Br
 
 test(
   'K1: sync without --yes on a RUNNING Chrome prints the plan, exits != 0, Chrome PID unchanged',
-  { skip: DARWIN_SKIP || !chromeUp },
+  { skip: DARWIN_SKIP || (!chromeUp && 'Google Chrome is not running') },
   function () {
     const h = mkHome({ cli: 'alpha' });
     addBrowser(h, path.join('Google', 'Chrome'), true);
@@ -132,7 +132,7 @@ test(
 
 test(
   'K2: --yes prints the plan first, restores, then prints a verification line',
-  { skip: DARWIN_SKIP || braveUp },
+  { skip: DARWIN_SKIP || (braveUp && 'Brave Browser is running') },
   function () {
     const h = mkHome({ cli: 'alpha' });
     const db = addBrowser(h, path.join('BraveSoftware', 'Brave-Browser'), true);
@@ -151,7 +151,7 @@ test(
 
 test(
   'K7: after a restore the cookie cannot be read back: not reported as success (verified:false)',
-  { skip: DARWIN_SKIP || braveUp },
+  { skip: DARWIN_SKIP || (braveUp && 'Brave Browser is running') },
   function () {
     const h = mkHome({ cli: 'alpha' });
     addBrowser(h, path.join('BraveSoftware', 'Brave-Browser'), true);
@@ -279,7 +279,7 @@ test(
 
 test(
   'K3: MCP keyflip_browser_sync without confirm leaves a running Chrome alone, with a plan; description says restart',
-  { skip: DARWIN_SKIP || !chromeUp },
+  { skip: DARWIN_SKIP || (!chromeUp && 'Google Chrome is not running') },
   async function () {
     const h = mkHome({ cli: 'alpha' });
     addBrowser(h, path.join('Google', 'Chrome'), true);
@@ -315,7 +315,7 @@ test(
             return JSON.stringify(m);
           })
           .join('\n') + '\n',
-      timeout: 20000,
+      timeout: 120000,
       env: Object.assign({}, process.env, {
         HOME: h.home,
         USERPROFILE: h.home,

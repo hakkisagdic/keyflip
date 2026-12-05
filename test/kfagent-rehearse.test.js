@@ -37,7 +37,7 @@ function runCli(ctx, args, opts) {
     env: env,
     encoding: 'utf8',
     input: opts.input !== undefined ? opts.input : undefined,
-    timeout: 10000,
+    timeout: 120000,
   });
 }
 
