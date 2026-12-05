@@ -2,6 +2,7 @@ import assert from 'node:assert';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
+import { spawnSync } from 'child_process';
 import { MemoryStore } from '../src/stores/index.js';
 
 function tmpdir() {
@@ -92,4 +93,22 @@ function fileBackendWithoutKeychain(home) {
   fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), '');
 }
 
-export { tmpdir, makeCtx, writeClaude, assertPrivateMode, homeEnv, hasKeychain, fileBackendWithoutKeychain };
+// `false` where `ps` runs (every normal shell), else the reason to skip a test that needs it. The kit gate sandbox
+// denies executing `ps` altogether, so a runner cannot verify its pid and a fake that reads its own tty sees nothing.
+function psSkipReason() {
+  if (process.platform === 'win32') return 'ps is not available on Windows';
+  const r = spawnSync('ps', ['-o', 'pid=', '-p', String(process.pid)], { encoding: 'utf8' });
+  const ok = r.status === 0 && new RegExp('\\b' + process.pid + '\\b').test(r.stdout || '');
+  return ok ? false : 'ps cannot be executed here (kit gate sandbox)';
+}
+
+export {
+  tmpdir,
+  makeCtx,
+  writeClaude,
+  assertPrivateMode,
+  homeEnv,
+  hasKeychain,
+  fileBackendWithoutKeychain,
+  psSkipReason,
+};

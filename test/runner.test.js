@@ -8,7 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { makeCtx } from './helpers.js';
+import { makeCtx, psSkipReason } from './helpers.js';
 import * as runner from '../src/runner.js';
 import * as ledger from '../src/ledger.js';
 import * as kfstate from '../src/kfstate.js';
@@ -19,16 +19,8 @@ const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin',
 const POSIX = process.platform !== 'win32';
 // The runner proves a recorded pid is still its own with `ps`. Where `ps` cannot be executed at all (the kit gate
 // sandbox denies it) a runner never reports itself as serving, so the tests that start a real one are skipped
-// there, with this reason, instead of waiting out their timeout.
-function psRuns() {
-  const r = spawnSync('ps', ['-o', 'pid=', '-p', String(process.pid)], { encoding: 'utf8' });
-  return r.status === 0 && new RegExp('\\b' + process.pid + '\\b').test(r.stdout || '');
-}
-const NEEDS_PS = !POSIX
-  ? true
-  : psRuns()
-    ? false
-    : 'ps cannot be executed here (kit gate sandbox): a runner cannot verify its pid';
+// there, with the reason in the output, instead of waiting out their timeout.
+const NEEDS_PS = POSIX ? psSkipReason() : true;
 
 function sleep(ms) {
   return new Promise(function (r) {
