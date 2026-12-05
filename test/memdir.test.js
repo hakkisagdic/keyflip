@@ -284,6 +284,27 @@ test('K4: never includes file body or frontmatter description prose in JSON or h
   }
 });
 
+test('missing backticked paths under HOME shorten to ~ and never leak an absolute home path', function () {
+  const home = mkTmp('kf-memdir-shorten-home-');
+  const memDir = path.join(home, 'mem');
+  fs.mkdirSync(memDir, { recursive: true });
+
+  const absMissing = path.join(home, 'synthetic-missing-dir', 'note.md');
+  fs.writeFileSync(path.join(memDir, 'MEMORY.md'), '- [One](one.md)\n', 'utf8');
+  writeTopic(memDir, 'one.md', {
+    name: 'one',
+    description: 'Synthetic shortening topic',
+    type: 'project',
+    body: 'Missing absolute path: `' + absMissing + '`.\n',
+  });
+
+  const res = runCli(home, ['memory', 'check-dir', memDir, '--json']);
+  assert.strictEqual(res.status, 3, res.stderr);
+  const report = JSON.parse(res.stdout);
+  assert.deepStrictEqual(report.missing_paths, [{ file: 'one.md', path: '~/synthetic-missing-dir/note.md' }]);
+  assert.strictEqual(res.stdout.indexOf(home), -1, 'absolute home path leaked into JSON');
+});
+
 test('frontmatter missing_description, untyped tally, top 10 largest files, and home path shortening', function () {
   const home = mkTmp('kf-memdir-meta-home-');
   const memDir = path.join(home, '.claude', 'projects', 'demo', 'memory');
