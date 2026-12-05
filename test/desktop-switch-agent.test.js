@@ -123,6 +123,7 @@ test('a busy session is waited for, bounded: the request stays pending and nothi
       turnWaitSeconds: 30,
       slackSeconds: 0,
       tickMs: 10000,
+      nowMs: Date.now(), // frozen: the bound is the virtual clock below, not a loaded machine's real one
       nowFn: () => clock,
       sleep: async (ms) => {
         clock += ms;

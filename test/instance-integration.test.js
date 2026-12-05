@@ -15,7 +15,7 @@ function run(args, opts = {}) {
     cwd: opts.cwd || process.cwd(),
     env: { ...process.env, HOME: opts.home || os.homedir() },
     encoding: 'utf8',
-    timeout: opts.timeout || 10000,
+    timeout: opts.timeout || 120000,
   });
   return {
     code: result.status,

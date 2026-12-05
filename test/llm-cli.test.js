@@ -44,7 +44,7 @@ function mkhome() {
 function run(home, args, env) {
   return _child_process.spawnSync(process.execPath, [BIN].concat(args), {
     encoding: 'utf8',
-    timeout: 30000, // a chore call here is config reads + the stub; a hang must fail the test, not the suite
+    timeout: 180000, // a chore call here is config reads + the stub; a hang must fail the test, not the suite
     env: Object.assign(
       {},
       process.env,

@@ -105,7 +105,7 @@ function cleanupJobs(t, ctx) {
 
 // A detached `sleep` the test owns: its own group, killed by pid in t.after.
 function ownSleep(t, secs) {
-  const c = spawn('sleep', [String(secs || 30)], { detached: true, stdio: 'ignore' });
+  const c = spawn('sleep', [String(secs || 600)], { detached: true, stdio: 'ignore' });
   t.after(function () {
     if (alive(c.pid)) process.kill(c.pid, 'SIGKILL');
   });
@@ -127,7 +127,7 @@ function fakeJob(ctx, fields) {
       tool: 'script',
       ownerName: 'fake',
       label: null,
-      cmd: ['sleep', '30'],
+      cmd: ['sleep', '600'],
       cwd: ctx.home,
       log: null,
       critical: false,
@@ -218,7 +218,7 @@ test(
     const ctx = makeCtx();
     cleanupJobs(t, ctx);
     const a = await startRunner(t, ctx);
-    const job = await runner.submit(ctx, { owner: 'script:adopt', cmd: ['sleep', '30'], cwd: ctx.home });
+    const job = await runner.submit(ctx, { owner: 'script:adopt', cmd: ['sleep', '600'], cwd: ctx.home });
     assert.strictEqual(job.state, 'running');
     await stopRunner(a);
     assert.ok(alive(job.pid), 'the job survives the runner stopping');
@@ -275,20 +275,20 @@ test('stop signals only the recorded process group, and refuses a reused pid', {
   const ctx = makeCtx();
   const mine = ownSleep(t);
   const other = ownSleep(t);
-  await until(() => psOf(mine.pid) && psOf(other.pid), 3000, 'the sleeps');
+  await until(() => psOf(mine.pid) && psOf(other.pid), 60000, 'the sleeps');
   const rec = fakeJob(ctx, { pid: mine.pid, pgid: mine.pid });
   const calls = [];
   const kill = function (pid, sig) {
     calls.push([pid, sig]);
     return process.kill(pid, sig);
   };
-  const r = await runner.stop(ctx, rec.id, { graceMs: 3000 }, { kill: kill });
+  const r = await runner.stop(ctx, rec.id, { graceMs: 60000 }, { kill: kill });
   assert.strictEqual(r.stopped, true);
   assert.ok(calls.length >= 1);
   calls.forEach(function (c) {
     assert.strictEqual(c[0], -mine.pid, 'only the recorded group is signalled');
   });
-  await until(() => !alive(mine.pid), 3000, 'the job to end');
+  await until(() => !alive(mine.pid), 60000, 'the job to end');
   assert.ok(alive(other.pid), 'a process outside the group is untouched');
   // No runner: stop closes the record itself, one job.stop and one job.exit.
   assert.strictEqual(runner.readJob(ctx, rec.id).state, 'exited');

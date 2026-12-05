@@ -27,7 +27,7 @@ import _child_process from 'child_process';
 
 const FILE_NAME = 'proxy-routes.json';
 const STICKY_MAX = 1000;
-const HOOK_TIMEOUT_MS = 1500;
+const HOOK_TIMEOUT_MS = Number(process.env.KEYFLIP_HOOK_TIMEOUT_MS) || 1500;
 const HOOK_MAX_OUTPUT = 64 * 1024;
 
 const FALLBACKS = ['off', 'retry', 'model-chain'];

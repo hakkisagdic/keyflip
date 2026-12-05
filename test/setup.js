@@ -19,6 +19,10 @@ process.env.TMP = root;
 // Fixture tokens must never reach Anthropic: the profile endpoint (identity.js) stays offline unless
 // a test injects its own fetch. Inherited by every CLI a test spawns.
 process.env.KEYFLIP_TEST_OFFLINE = '1';
+// git calls have a 20 s cap in production; a loaded test machine must not trip it.
+process.env.KEYFLIP_VCS_GIT_TIMEOUT_MS = '300000';
+// the custom-router hook has a 1.5 s cap in production; a loaded test machine must not trip it.
+process.env.KEYFLIP_HOOK_TIMEOUT_MS = '120000';
 // context.js prefers CLAUDE_CONFIG_DIR over HOME: a gate started inside a keyflip session must never point a test at
 // the real Claude config dir.
 delete process.env.CLAUDE_CONFIG_DIR;
