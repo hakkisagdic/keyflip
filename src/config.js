@@ -532,6 +532,12 @@ SCHEMA['daemon.parts'] = {
   default: 'refresh,refresh-due,runner,agent,usage,claude-usage,limit-watch',
   help: 'The parts keyflipd (dev.keyflip.daemon) runs: refresh, refresh-due, runner, agent, usage, limit-watch, conv-index. limit-watch only acts while pace.switchOnLimit is on. conv-index is added at `keyflip daemon start` when its own job was installed.',
 };
+SCHEMA['runner.processType'] = {
+  type: 'enum',
+  values: ['interactive', 'standard', 'background'],
+  default: 'interactive',
+  help: 'launchd ProcessType of the job that carries the runner (dev.keyflip.daemon, or dev.keyflip.runner on its own); every runner job inherits it. standard/background run jobs at a lower priority (PRI 20 or less). Takes effect at the next `keyflip daemon start` / `keyflip run install`; jobs already running keep the old class until they end.',
+};
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
   default: 30,

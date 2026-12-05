@@ -1662,6 +1662,12 @@ keyflip ledger query --since 2h --kind switch
   the job id at once; the job table lives in `runner/jobs/` under the keyflip
   config directory and survives a restart of the runner (live jobs are
   re-adopted).
+- Jobs run in the launchd class of the job that carries the runner
+  (`dev.keyflip.daemon`, or `dev.keyflip.runner` on its own): `Interactive` by
+  default, `keyflip config set runner.processType standard|background` for a
+  lower priority. It applies at the next `keyflip daemon start` / `keyflip run
+  install`; jobs already running keep running in their old class until they
+  end, and `keyflip doctor` shows when the installed class differs.
 - A job is in a **critical section** when it was started with `--critical`, when
   its `--critical-lock` file exists and was made by its process tree (the pid in
   the lock, or created after the job started), or after `run critical enter`.

@@ -1092,7 +1092,11 @@ function buildPlist(c, opts) {
     // Jobs run in their own groups already; this also keeps launchd from reaping anything when the
     // runner itself restarts.
     '    <key>AbandonProcessGroup</key><true/>\n' +
-    '    <key>ProcessType</key><string>Standard</string>\n' +
+    // Every job inherits this class with its whole tree (keyflipd.js PROCESS_TYPES): Interactive by
+    // default, config runner.processType otherwise.
+    '    <key>ProcessType</key><string>' +
+    _keyflipd.plistProcessType(opts.processType) +
+    '</string>\n' +
     '    <key>StandardOutPath</key><string>' +
     log +
     '</string>\n' +
@@ -1131,7 +1135,11 @@ function install(ctx, opts) {
     fs.mkdirSync(path.dirname(serviceLog(ctx.home)), { recursive: true });
     fs.writeFileSync(
       p,
-      buildPlist(c, { home: ctx.home, configDir: ctx.configDir !== defaultDir ? ctx.configDir : null }),
+      buildPlist(c, {
+        home: ctx.home,
+        configDir: ctx.configDir !== defaultDir ? ctx.configDir : null,
+        processType: _keyflipd.processTypeOf(ctx),
+      }),
     );
   } catch (e) {
     return { ok: false, reason: 'write-failed', detail: e.message };
