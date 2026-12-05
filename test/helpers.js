@@ -62,4 +62,34 @@ function assertPrivateMode(file, message) {
   assert.strictEqual(mode, 0o600, label + ' — expected 0600, got 0' + mode.toString(8));
 }
 
-export { tmpdir, makeCtx, writeClaude, assertPrivateMode };
+// The environment for a CLI a test spawns: every home-relative path points into `home`, so the child never reads or
+// writes the real HOME (its config dir, lock files, Claude files) and does not depend on what the machine has.
+function homeEnv(home) {
+  return Object.assign({}, process.env, {
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    KEYFLIP_CONFIG_DIR: path.join(home, '.config', 'keyflip'),
+    APPDATA: path.join(home, 'AppData', 'Roaming'),
+    KEYFLIP_TEST_CLAUDE: 'stopped',
+    KEYFLIP_APP_BUNDLE: path.join(home, 'no-such-Claude.app'),
+  });
+}
+
+// True when this run has a throwaway keychain file (test/setup.js made one). Where it does not (the kit gate
+// sandbox cannot run `security`), a test that needs the Keychain is skipped, and a test that only needs "no
+// login" asks for the file backend instead (see fileBackendFor).
+function hasKeychain() {
+  return process.platform !== 'darwin' || !!process.env.KEYFLIP_KEYCHAIN_FILE;
+}
+
+// An empty credentials file under `home`: the store then uses the file backend and reads "no login", the same
+// answer an empty throwaway keychain gives, but without a Keychain. Only written when the run has no throwaway
+// keychain, so with one the test still exercises the Keychain path.
+function fileBackendWithoutKeychain(home) {
+  if (hasKeychain()) return;
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), '');
+}
+
+export { tmpdir, makeCtx, writeClaude, assertPrivateMode, homeEnv, hasKeychain, fileBackendWithoutKeychain };

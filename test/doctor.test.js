@@ -738,7 +738,13 @@ test('T44: doctor keyflip-on-path: fake shells (-l hit, -i miss) -> warn with fi
   if (process.platform === 'win32') return t.skip('POSIX shells not applicable on Windows');
   const selfbin = await import('../src/selfbin.js');
   const ctx = makeCtx({ platform: 'darwin' });
-  const expectedScript = selfbin.resolveSelf().script;
+  // Resolve with the same fake `which` that finds nothing as the doctor gets below (every non-env call fails), not
+  // the machine's real `which keyflip`: that answer depends on what is installed where the suite runs.
+  const expectedScript = selfbin.resolveSelf({
+    run: function () {
+      return { code: 1, stdout: '' };
+    },
+  }).script;
   assert.ok(expectedScript, 'resolveSelf().script resolved');
 
   // Create a symlink in temp dir pointing to expectedScript to verify realpath comparison too.
