@@ -335,6 +335,34 @@ SCHEMA['conv.maxRunMinutes'] = {
   max: 10080,
   help: 'Wall-clock limit for one `conv index` run in minutes: it saves its progress and exits cleanly, the next run resumes (0 = no limit).',
 };
+SCHEMA['conv.maxLoadFactor'] = {
+  type: 'float',
+  default: 1.5,
+  min: 0,
+  max: 64,
+  help: 'Load brake for `conv index --embed`: above this many times the CPU core count (1-minute load average) each embedding batch is preceded by a growing back-off sleep (0 = no load brake).',
+};
+SCHEMA['conv.maxBackoffMs'] = {
+  type: 'int',
+  default: 60000,
+  min: 0,
+  max: 3600000,
+  help: 'Longest single back-off sleep (ms) of the load brake; the sleep starts at twice the embedding pause and doubles per batch up to this.',
+};
+SCHEMA['conv.loadGiveUpMin'] = {
+  type: 'int',
+  default: 10,
+  min: 0,
+  max: 1440,
+  help: 'When the load stays above twice the load limit for this many minutes, `conv index --embed` saves its progress and exits 0; the next scheduled run resumes (0 = never give up on load).',
+};
+SCHEMA['conv.minUptimeMin'] = {
+  type: 'int',
+  default: 5,
+  min: 0,
+  max: 10080,
+  help: 'A `conv index --embed` run that starts less than this many minutes after the machine booted exits 0 without embedding (a boot storm); the next scheduled run resumes (0 = no check).',
+};
 SCHEMA['conv.profanityFilter'] = {
   type: 'bool',
   default: true,
