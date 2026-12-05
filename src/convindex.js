@@ -1077,6 +1077,97 @@ function readVectorFile(file, dim, count) {
   return buf;
 }
 
+// ---- float16 (FAB-2914 D3: the raw layer's vectors) ------------------------------------------------
+// IEEE 754 half precision, little-endian, two bytes per value: half the disk of float32 for the largest vector
+// store keyflip keeps. Hand-written (Float16Array is not in Node 20): round to nearest, ties to even; overflow
+// saturates to infinity; values under half the smallest subnormal become zero.
+const F16_F32 = new Float32Array(1);
+const F16_U32 = new Uint32Array(F16_F32.buffer);
+let f16Table = null; // the 65 536 half values as float32, built on first decode
+
+function f16Bits(v) {
+  F16_F32[0] = v;
+  const x = F16_U32[0];
+  const sign = (x >>> 16) & 0x8000;
+  const exp = (x >>> 23) & 0xff;
+  let mant = x & 0x7fffff;
+  if (exp === 0xff) return sign | 0x7c00 | (mant ? 0x200 : 0);
+  const e = exp - 112; // rebias 127 -> 15
+  if (e >= 0x1f) return sign | 0x7c00;
+  if (e <= 0) {
+    if (e < -10) return sign;
+    mant |= 0x800000;
+    const shift = 14 - e;
+    let h = mant >>> shift;
+    const rem = mant & ((1 << shift) - 1);
+    const half = 1 << (shift - 1);
+    if (rem > half || (rem === half && h & 1)) h++;
+    return sign | h;
+  }
+  let h = (e << 10) | (mant >>> 13);
+  const rem = mant & 0x1fff;
+  if (rem > 0x1000 || (rem === 0x1000 && h & 1)) h++; // a carry into the exponent is still the right value
+  return sign | h;
+}
+
+function f16Value(h) {
+  const s = h & 0x8000 ? -1 : 1;
+  const e = (h >>> 10) & 0x1f;
+  const m = h & 0x3ff;
+  if (e === 0) return s * m * Math.pow(2, -24);
+  if (e === 0x1f) return m ? NaN : s * Infinity;
+  return s * (1 + m / 1024) * Math.pow(2, e - 15);
+}
+
+// Numbers -> a Buffer of half values.
+function encodeF16(values) {
+  const n = values.length;
+  const buf = Buffer.alloc(n * 2);
+  for (let i = 0; i < n; i++) buf.writeUInt16LE(f16Bits(Number(values[i])), i * 2);
+  return buf;
+}
+
+// A Buffer of half values -> Float32Array (every half value is exact in float32).
+function decodeF16(buf) {
+  if (!f16Table) {
+    f16Table = new Float32Array(65536);
+    for (let h = 0; h < 65536; h++) f16Table[h] = f16Value(h);
+  }
+  const n = buf.length >> 1;
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) out[i] = f16Table[buf[i * 2] | (buf[i * 2 + 1] << 8)];
+  return out;
+}
+
+// The vector file of a row: float32 `.f32` (main layer) or float16 `.f16` (raw layer, `vec.dtype: 'f16'`).
+function vecFileOf(ctx, id, vec) {
+  return vec && vec.dtype === 'f16' ? rawVectorPath(ctx, id) : vectorPath(ctx, id);
+}
+function rawVectorPath(ctx, id) {
+  return path.join(vectorsDir(ctx), keyOf(id) + '.f16');
+}
+
+// A row's vectors as one Float32Array (dim x count), or null when the file is missing or the wrong size. A float32
+// file is viewed in place (the same bytes, the same scores as before); a float16 file is decoded.
+function loadVectors(ctx, id, vec) {
+  if (!vec || !vec.dim) return null;
+  if (vec.dtype === 'f16') {
+    let buf;
+    try {
+      buf = fs.readFileSync(rawVectorPath(ctx, id));
+    } catch {
+      return null;
+    }
+    if (buf.length < vec.dim * vec.count * 2) return null;
+    return decodeF16(buf.subarray(0, vec.dim * vec.count * 2));
+  }
+  const buf = readVectorFile(vectorPath(ctx, id), vec.dim, vec.count);
+  if (!buf) return null;
+  return buf.byteOffset % 4 === 0
+    ? new Float32Array(buf.buffer, buf.byteOffset, vec.dim * vec.count)
+    : new Float32Array(buf);
+}
+
 // Cheap (stat-only) check that a recorded vector really is on disk at the expected size.
 function vectorFileOk(ctx, id, vec) {
   if (!vec || !vec.dim || !vec.count) return false;
@@ -3209,6 +3300,10 @@ const RAW_COMMIT_SOURCES = 50;
 const RAW_COMMIT_MS = 30 * 1000;
 const RAW_FLUSH_BYTES = 1048576;
 const RAW_LOCK_STALE_MS = 2 * 60 * 60 * 1000;
+const RAW_LOCK_POLL_MS = 200;
+// How long a raw build waits for a raw-embedding slice to hand the lock back (a slice is at most
+// RAW_EMBED_SLICE_MS of work and duty sleep, plus one batch in flight).
+const RAW_EMBED_YIELD_MS = 120 * 1000;
 // A saved tool output is read whole up to this size; a bigger one keeps its head (and says so in a warning).
 const RAW_TOOL_RESULT_FILE_MAX = 64 * 1048576;
 
@@ -3225,6 +3320,14 @@ function rawStoredPath(rctx) {
 }
 function rawLockPath(rctx) {
   return path.join(dirOf(rctx), 'build.lock');
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    /* no Atomics.wait: spin is not worth it, the caller just retries sooner */
+  }
 }
 
 function privateDir(dir) {
@@ -3244,11 +3347,18 @@ function fileSize(file) {
   }
 }
 
-// One raw build at a time: two writers appending to one chunk file would interleave.
-function acquireRawLock(rctx) {
+// One raw build at a time: two writers appending to one chunk file would interleave. The raw embedding (FAB-2914 D3)
+// takes the same lock for one work slice at a time (`purpose: 'embed-raw'`, at most RAW_EMBED_SLICE_MS plus one
+// batch); a build that meets such a holder in another process waits for it (`opts.waitEmbedMs`) instead of
+// leaving the raw layer for the next run, so a days-long low-priority fill never starves the hourly raw update.
+function acquireRawLock(rctx, opts) {
+  opts = opts || {};
   const file = rawLockPath(rctx);
   const token = makeLockToken();
-  const body = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token: token }) + '\n';
+  const info = { pid: process.pid, startedAt: new Date().toISOString(), token: token };
+  if (opts.purpose) info.purpose = opts.purpose;
+  const body = JSON.stringify(info) + '\n';
+  const waitUntil = opts.waitEmbedMs > 0 ? Date.now() + opts.waitEmbedMs : 0;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = fs.openSync(file, 'wx', 0o600);
@@ -3266,7 +3376,14 @@ function acquireRawLock(rctx) {
         cur = null;
       }
       const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-      if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS) return null;
+      if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS) {
+        if (cur.purpose === 'embed-raw' && cur.pid !== process.pid && Date.now() < waitUntil) {
+          sleepSync(RAW_LOCK_POLL_MS);
+          attempt = -1; // the holder's slice ends soon: try again from the top
+          continue;
+        }
+        return null;
+      }
       if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) return null;
     }
   }
@@ -3417,7 +3534,10 @@ function rawOpen(ctx, rctx, t, env) {
   const tFile = tokenPath(rctx, id);
   const vFile = vocPath(rctx, id);
   const rFile = rawRefsPath(rctx, id);
+  // FAB-2914 D3: the row's float16 vectors cover a prefix of its chunks; they stay valid while the files only grow.
+  const xFile = rawVectorPath(rctx, id);
   let base = { chunks: 0, chunkBytes: 0, tokBytes: 0, chars: 0, redacted: 0 };
+  let keptVec = null;
   let present = new Set();
   let rewritable = new Set();
   const sameRow = !!rr && rr.key === key && rr.rawScheme === RAW_SCHEME;
@@ -3437,11 +3557,12 @@ function rawOpen(ctx, rctx, t, env) {
       redacted: rr.redacted || 0,
     };
     present = owned;
+    if (rr.vec && rr.vec.dtype === 'f16' && (rr.vec.count || 0) <= base.chunks) keptVec = rr.vec;
   } else {
     // No committed row for this source, or its files are shorter than committed (lost): start the files over,
-    // writing again every item this conversation owned.
+    // writing again every item this conversation owned. Its vectors described the old files: they go too.
     rewritable = owned;
-    for (const f of [cFile, tFile, vFile]) fs.rmSync(f, { force: true });
+    for (const f of [cFile, tFile, vFile, xFile]) fs.rmSync(f, { force: true });
   }
   const vocab = new Set();
   if (base.chunks) {
@@ -3552,7 +3673,7 @@ function rawOpen(ctx, rctx, t, env) {
       if (fileSize(cFile) > base.chunkBytes) fs.truncateSync(cFile, base.chunkBytes);
       if (fileSize(tFile) > base.tokBytes) fs.truncateSync(tFile, base.tokBytes);
     } else {
-      for (const f of [cFile, tFile, vFile]) fs.rmSync(f, { force: true });
+      for (const f of [cFile, tFile, vFile, xFile]) fs.rmSync(f, { force: true });
     }
     fs.rmSync(tmpRefs, { force: true });
   };
@@ -3594,6 +3715,8 @@ function rawOpen(ctx, rctx, t, env) {
         chars: chars,
         redacted: redacted,
         hash: 'raw:' + n + ':' + chunkBytes,
+        // FAB-2914 D3: vectors made for the committed chunks this session appended to (undefined when none).
+        vec: keptVec || undefined,
       },
       refs: { tmp: tmpRefs, dest: rFile },
       newItems: newItems,
@@ -3614,7 +3737,7 @@ function rawOpen(ctx, rctx, t, env) {
 // another one.
 function rawAdopt(rctx, res, row) {
   if (res.fileId !== row.id) {
-    for (const f of [chunkPath, tokenPath, vocPath]) {
+    for (const f of [chunkPath, tokenPath, vocPath, rawVectorPath]) {
       const from = f(rctx, res.fileId);
       const to = f(rctx, row.id);
       if (fs.existsSync(from)) fs.renameSync(from, to);
@@ -3693,7 +3816,7 @@ function makeRawJoint(ctx, opts, guard, mask) {
     if (j.busy || !key) return null;
     if (!j.ready) {
       rawPrepare(j.rctx);
-      j.lock = acquireRawLock(j.rctx);
+      j.lock = acquireRawLock(j.rctx, { waitEmbedMs: RAW_EMBED_YIELD_MS });
       if (!j.lock) {
         j.busy = true;
         return null;
@@ -3761,7 +3884,7 @@ async function buildRaw(ctx, a) {
     joint.lock = null;
   } else {
     rawPrepare(rctx);
-    lock = acquireRawLock(rctx);
+    lock = acquireRawLock(rctx, { waitEmbedMs: RAW_EMBED_YIELD_MS });
   }
   if (!lock) {
     out.busy = true;
@@ -3938,22 +4061,42 @@ async function buildRaw(ctx, a) {
   return out;
 }
 
-// What `conv status` says about the raw layer; null before the first raw build.
-function rawStatus(ctx) {
+// What `conv status` says about the raw layer; null before the first raw build. `space` (the active embedding
+// space) decides which raw vectors count as current (FAB-2914 D3).
+function rawStatus(ctx, space) {
   const rctx = rawCtx(ctx);
   const meta = readMeta(rctx);
   if (!meta) return null;
+  // A running raw embedding commits meta.json every few minutes; its journal has the progress since.
+  const journal = readRawJournal(rctx);
   let items = 0;
   let owned = 0;
   let chars = 0;
   let redacted = 0;
+  let chunks = 0;
+  let vectorChunks = 0;
+  let vectorBytes = 0;
+  let pendingBytes = 0;
+  let model = null;
   Object.keys(meta.sources).forEach((id) => {
     const s = meta.sources[id];
     items += s.items || 0;
     owned += s.owned || 0;
     chars += s.chars || 0;
     redacted += s.redacted || 0;
+    const n = s.chunks || 0;
+    chunks += n;
+    let done = 0;
+    const v = journal.has(id) ? journal.get(id) : s.vec;
+    if (v && v.dtype === 'f16' && v.dim && (!space || v.space === space.hash)) {
+      done = Math.min(n, v.count || 0);
+      vectorBytes += (v.count || 0) * v.dim * 2;
+      if (!model && v.model) model = v.model;
+    }
+    vectorChunks += done;
+    if (n > done) pendingBytes += done ? Math.round(((s.chunkBytes || 0) * (n - done)) / n) : s.chunkBytes || 0;
   });
+  const bg = backgroundStatus(rctx);
   return {
     dir: dirOf(rctx),
     builtAt: meta.builtAt || null,
@@ -3964,7 +4107,620 @@ function rawStatus(ctx) {
     owned: owned,
     chars: chars,
     redacted: redacted,
+    // FAB-2914 D3: the raw layer's own vectors (float16), filled by `conv index --embed-raw`.
+    embedding: {
+      dtype: 'f16',
+      model: model || (space ? space.model : null),
+      chunks: chunks,
+      vectorChunks: vectorChunks,
+      pendingChunks: chunks - vectorChunks,
+      // Chunk lines are JSON (text plus a few fields): ~4 bytes of a line per token is an upper bound.
+      pendingTokensEstimate: Math.ceil(pendingBytes / 4),
+      coverage: chunks ? Math.round((vectorChunks / chunks) * 1000) / 10 : 0,
+      vectorBytes: vectorBytes,
+      paused: rawEmbedPaused(ctx),
+      running: bg.running ? { pid: bg.pid, startedAt: bg.startedAt, duty: bg.duty || null } : null,
+      last: readRawEmbedState(ctx),
+    },
   };
+}
+
+// ---- raw-layer embedding (FAB-2914 D3) -------------------------------------------------------------
+//
+// `conv index --embed-raw` gives the raw layer its own vectors without starving the machine (the GPU is shared by
+// every job on it, and the raw layer is the biggest text keyflip holds):
+//   * it does not start while the main layer has a chunk without a current vector: the main layer goes first;
+//     a long run checks that again every few minutes and stops cleanly when new main chunks are waiting;
+//   * a duty cycle: after each embedding request it sleeps (100 - duty) / duty times the time the request took
+//     (`--duty 25`: at most a quarter of the wall clock on the endpoint), never less than `--embed-pause-ms`; the
+//     load brake (makeLoadPacer: back-off under load, give-up, boot storm) applies on top;
+//   * a pause flag (`conv index --pause` writes `raw/embed.pause`, `--resume` removes it) is checked before every
+//     request and during every sleep: the batch in flight is kept, nothing more is sent, and the run exits 0;
+//   * vectors are float16, appended per conversation in chunk order (`vectors/<key>.f16`, 2 bytes x dim per
+//     chunk); a row's `vec.count` and `vec.off` (the chunk-file offset after that many chunks) say where to go on,
+//     so a stopped or killed run resumes at its next chunk, and vectors past the committed count are cut first;
+//   * it holds the raw build lock one slice at a time (RAW_EMBED_SLICE_MS), commits, and lets go, so the hourly
+//     raw update is never shut out by a fill that takes days.
+const RAW_EMBED_DUTY = 25;
+const RAW_EMBED_SLICE_MS = 30 * 1000;
+const RAW_EMBED_COMMIT_MS = 10 * 60 * 1000;
+const RAW_EMBED_YIELD_GAP_MS = 500;
+const RAW_EMBED_MAIN_CHECK_MS = 5 * 60 * 1000;
+const RAW_EMBED_LOCK_RETRY_MS = 5 * 1000;
+const RAW_EMBED_SLEEP_STEP_MS = 250;
+const RAW_EMBED_READ_BLOCK = 256 * 1024;
+
+function rawEmbedPausePath(ctx) {
+  return path.join(dirOf(rawCtx(ctx)), 'embed.pause');
+}
+function rawEmbedStatePath(ctx) {
+  return path.join(dirOf(rawCtx(ctx)), 'embed-state.json');
+}
+function rawEmbedPaused(ctx) {
+  return fs.existsSync(rawEmbedPausePath(ctx));
+}
+
+// `conv index --pause` (on) / `--resume` (off): the flag a running raw embedding checks before every request.
+function rawEmbedPause(ctx, on) {
+  const file = rawEmbedPausePath(ctx);
+  const was = fs.existsSync(file);
+  if (on && !was) {
+    privateDir(path.dirname(file));
+    _fsutil.atomicWrite(file, JSON.stringify({ at: new Date().toISOString(), pid: process.pid }) + '\n', 0o600);
+  } else if (!on && was) {
+    fs.rmSync(file, { force: true });
+  }
+  return { paused: !!on, changed: was !== !!on, file: file };
+}
+
+function rawJournalPath(rctx) {
+  return path.join(dirOf(rctx), 'vectors.journal.json');
+}
+// The raw vectors made since the last meta.json commit: id -> vec (null = dropped). Empty when there is none.
+function readRawJournal(rctx) {
+  const out = new Map();
+  try {
+    const j = JSON.parse(fs.readFileSync(rawJournalPath(rctx), 'utf8'));
+    Object.keys((j && j.rows) || {}).forEach((id) => out.set(id, j.rows[id] || null));
+  } catch {
+    /* none, or torn: the vectors past the committed count are cut and made again */
+  }
+  return out;
+}
+
+function readRawEmbedState(ctx) {
+  try {
+    return JSON.parse(fs.readFileSync(rawEmbedStatePath(ctx), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function rawDutyOf(v) {
+  const n = Number(v);
+  if (v === undefined || v === null || v === '' || !Number.isFinite(n)) return RAW_EMBED_DUTY;
+  return Math.max(1, Math.min(100, Math.round(n)));
+}
+
+// Up to `max` chunk lines of a raw chunk file from byte `off` (a line start) to `end` (the committed size), each
+// with the offset just past it. Null when the file cannot be read.
+function readRawChunks(file, off, end, max) {
+  const out = [];
+  if (off >= end || max <= 0) return out;
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    let pos = off;
+    let carry = null;
+    while (out.length < max && pos < end) {
+      const len = Math.min(RAW_EMBED_READ_BLOCK, end - pos);
+      const buf = Buffer.alloc(len);
+      const got = fs.readSync(fd, buf, 0, len, pos);
+      if (got <= 0) break;
+      const data = carry ? Buffer.concat([carry, buf.subarray(0, got)]) : buf.subarray(0, got);
+      const dataStart = pos - (carry ? carry.length : 0);
+      pos += got;
+      carry = null;
+      let from = 0;
+      while (out.length < max) {
+        const nl = data.indexOf(10, from);
+        if (nl === -1) break;
+        let c = null;
+        try {
+          c = JSON.parse(data.toString('utf8', from, nl));
+        } catch {
+          c = null;
+        }
+        out.push({ c: c, end: dataStart + nl + 1 });
+        from = nl + 1;
+      }
+      if (out.length < max && from < data.length) carry = Buffer.from(data.subarray(from));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return out;
+}
+
+async function embedRaw(ctx, opts) {
+  opts = opts || {};
+  const box = {};
+  // Same signal contract as build(): SIGTERM or Ctrl-C ends the run at the next check, progress committed.
+  let onSignal = null;
+  if (opts.stopOnSignal) {
+    onSignal = function (sig) {
+      if (box.signalled) process.exit(sig === 'SIGINT' ? 130 : 143);
+      box.signalled = sig;
+    };
+    process.on('SIGTERM', onSignal);
+    process.on('SIGINT', onSignal);
+    opts = Object.assign({}, opts, {
+      signalled: function () {
+        return box.signalled || null;
+      },
+    });
+  }
+  try {
+    return await embedRawRun(ctx, opts);
+  } finally {
+    if (onSignal) {
+      process.removeListener('SIGTERM', onSignal);
+      process.removeListener('SIGINT', onSignal);
+    }
+  }
+}
+
+async function embedRawRun(ctx, opts) {
+  const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
+  const duty = rawDutyOf(opts.duty);
+  const space = spaceOf(opts, ctx);
+  const rctx = rawCtx(ctx);
+  const startedAt = clock();
+  const report = {
+    ok: true,
+    layer: 'raw',
+    duty: duty,
+    model: space.model,
+    host: space.host,
+    dtype: 'f16',
+    embeddedChunks: 0,
+    embeddedChars: 0,
+    requests: 0,
+    workMs: 0,
+    wallMs: 0,
+    complete: false,
+  };
+  const end = function (message) {
+    report.wallMs = clock() - startedAt;
+    report.tokensEstimate = Math.round(report.embeddedChars / 4);
+    if (report.workMs > 0) {
+      report.rate = {
+        tokensPerSecWork: Math.round((report.tokensEstimate / report.workMs) * 1000),
+        tokensPerSecWall: report.wallMs > 0 ? Math.round((report.tokensEstimate / report.wallMs) * 1000) : null,
+      };
+    }
+    if (message) report.message = message;
+    if (fs.existsSync(dirOf(rctx))) {
+      try {
+        _fsutil.atomicWrite(
+          rawEmbedStatePath(ctx),
+          JSON.stringify({
+            at: new Date().toISOString(),
+            duty: duty,
+            model: space.model,
+            embeddedChunks: report.embeddedChunks,
+            requests: report.requests,
+            workMs: report.workMs,
+            wallMs: report.wallMs,
+            complete: report.complete,
+            stopped: report.stopped ? report.stopped.reason : null,
+            waiting: report.waiting ? report.waiting.reason : null,
+            error: report.error || null,
+          }) + '\n',
+          0o600,
+        );
+      } catch {
+        /* the state line in `conv status` is best-effort */
+      }
+    }
+    return report;
+  };
+  if (rawEmbedPaused(ctx)) {
+    report.paused = true;
+    report.stopped = { reason: 'paused', message: 'paused (`keyflip conv index --resume` lifts it)' };
+    return end('raw embedding is paused: nothing sent (`keyflip conv index --resume` lifts it)');
+  }
+  if (!readMeta(rctx)) {
+    report.reason = 'no-raw-layer';
+    return end('no raw layer yet: `keyflip conv index` fills it first');
+  }
+  const mainFirst = function () {
+    const st = status(ctx, opts);
+    if (!(st.pendingChunks > 0)) return null;
+    return {
+      reason: 'main-first',
+      pendingChunks: st.pendingChunks,
+      pendingSources: st.pendingSources,
+      message:
+        'main layer first: ' +
+        st.pendingChunks +
+        ' main chunk(s) in ' +
+        st.pendingSources +
+        ' conversation(s) still need vectors (`keyflip conv index --embed`); the raw layer waits',
+    };
+  };
+  const waiting = mainFirst();
+  if (waiting) {
+    report.waiting = waiting;
+    return end(waiting.message);
+  }
+  const runLock = acquireEmbedLock(rctx, {
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    purpose: 'embed-raw',
+    model: space.model,
+    space: space.hash,
+    duty: duty,
+  });
+  if (!runLock.acquired) {
+    report.busy = true;
+    if (runLock.holder && runLock.holder.pid) report.busyPid = runLock.holder.pid;
+    return end('another raw embedding is running' + (report.busyPid ? ' (pid ' + report.busyPid + ')' : ''));
+  }
+  const guard = makeRunGuard(opts);
+  guard.start();
+  const injectedSleep = typeof opts.sleep === 'function' ? opts.sleep : null;
+  const stopping = () => rawEmbedPaused(ctx) || !!guard.check();
+  // A sleep the pause flag (or a guard stop) cuts short. An injected test sleep is called once with the whole span.
+  const nap = async function (ms) {
+    if (!(ms > 0) || stopping()) return;
+    if (injectedSleep) return injectedSleep(ms);
+    let left = ms;
+    while (left > 0 && !stopping()) {
+      const step = Math.min(left, RAW_EMBED_SLEEP_STEP_MS);
+      await pauseAtLeast(step);
+      left -= step;
+    }
+  };
+  const pauseMs = embedPauseOf(opts);
+  const pacer = makeLoadPacer(ctx, Object.assign({}, opts, { sleep: nap }), guard, pauseMs);
+  guard.setNote(pacer.note);
+  const batchSize = opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
+  const maxChunks = opts.maxChunks > 0 ? Math.floor(Number(opts.maxChunks)) : Infinity;
+  let rlock = null;
+  let meta = null; // the raw meta.json as read, with this run's vector progress applied; kept between slices
+  let metaSig = null; // meta.json's size and mtime when read or written here: another writer changes it
+  let dirty = false;
+  let sliceStart = 0;
+  let lastCommit = clock();
+  let lastMainCheck = clock();
+  let queue = [];
+  let qi = 0;
+  let total = 0;
+  let done = 0;
+  // Vector progress since the last commit (id -> vec, null = dropped), written to a small journal at every slice
+  // end and folded into meta.json only every RAW_EMBED_COMMIT_MS: meta.json is tens of MB on a real index, and
+  // rewriting it every slice for days would write hundreds of GB. A journal left by a run that died is read first.
+  const journal = readRawJournal(rctx);
+  const pausedStop = () => ({
+    reason: 'paused',
+    message: 'paused by `keyflip conv index --pause` at ' + done + '/' + total + ' raw chunks; `--resume` continues',
+  });
+  const sigOf = function () {
+    try {
+      const st = fs.statSync(metaPath(rctx));
+      return st.size + ':' + st.mtimeMs;
+    } catch {
+      return null;
+    }
+  };
+  const saveJournal = function () {
+    if (!journal.size) return;
+    const obj = {};
+    journal.forEach((v, id) => (obj[id] = v));
+    _fsutil.atomicWrite(rawJournalPath(rctx), JSON.stringify({ space: space.hash, rows: obj }) + '\n', 0o600);
+  };
+  const commit = function () {
+    if (!dirty || !meta) return true;
+    meta.embedding = {
+      space: space.hash,
+      model: space.model,
+      host: space.host,
+      remote: space.remote,
+      dtype: 'f16',
+    };
+    if (!writeMeta(rctx, meta, { metaLockTimeoutMs: opts.metaLockTimeoutMs })) return false;
+    metaSig = sigOf();
+    fs.rmSync(rawJournalPath(rctx), { force: true });
+    journal.clear();
+    dirty = false;
+    lastCommit = clock();
+    report.commits = (report.commits || 0) + 1;
+    return true;
+  };
+  // The end of a slice: progress to the journal (and every RAW_EMBED_COMMIT_MS, or at the end, into meta.json),
+  // then the raw build lock is let go.
+  const letGo = function (final) {
+    if (!rlock) return;
+    try {
+      saveJournal();
+      if (dirty && (final || clock() - lastCommit >= RAW_EMBED_COMMIT_MS) && !commit()) {
+        report.error = report.error || 'raw meta.json write skipped (meta.lock busy); progress kept in the journal';
+      }
+    } finally {
+      releaseRawLock(rctx, rlock);
+      rlock = null;
+    }
+  };
+  const setVec = function (id, vec) {
+    const s = meta.sources[id];
+    if (vec) s.vec = vec;
+    else delete s.vec;
+    journal.set(id, vec);
+    dirty = true;
+  };
+  // One row's state for this slice: its vectors checked against the disk, the extra cut, a lost file started over.
+  const rowState = function (id) {
+    const s = meta.sources[id];
+    const xf = rawVectorPath(rctx, id);
+    let v = s.vec && s.vec.dtype === 'f16' && s.vec.space === space.hash && s.vec.dim ? s.vec : null;
+    if (v) {
+      const want = v.dim * (v.count || 0) * 2;
+      const size = fileSize(xf);
+      if (size < want || (v.count || 0) > (s.chunks || 0) || !(v.off >= 0) || v.off > (s.chunkBytes || 0)) v = null;
+      else if (size > want) fs.truncateSync(xf, want);
+    }
+    if (!v) {
+      fs.rmSync(xf, { force: true });
+      if (s.vec) setVec(id, null);
+    }
+    const count = v ? v.count || 0 : 0;
+    const off = v ? v.off || 0 : 0;
+    return { id: id, s: s, file: xf, dim: v ? v.dim : 0, count: count, off: off, readCount: count, readOff: off };
+  };
+  const takeLock = async function () {
+    while (!stopping()) {
+      const l = acquireRawLock(rctx, { purpose: 'embed-raw' });
+      if (l) {
+        const sig = sigOf();
+        if (!meta || sig !== metaSig) {
+          // First slice, or the raw build wrote meta.json since: read it again, this run's progress on top.
+          meta = readMeta(rctx);
+          metaSig = sig;
+          if (!meta) {
+            releaseRawLock(rctx, l);
+            throw new Error('the raw layer meta.json is gone');
+          }
+          journal.forEach((v, id) => {
+            const s = meta.sources[id];
+            if (!s) return;
+            if (v) s.vec = v;
+            else delete s.vec;
+          });
+          if (journal.size) dirty = true;
+        }
+        rlock = l;
+        sliceStart = clock();
+        queue = [];
+        qi = 0;
+        total = 0;
+        done = 0;
+        for (const id of Object.keys(meta.sources)) {
+          const s = meta.sources[id];
+          const n = s && s.chunks ? s.chunks : 0;
+          if (!n) continue;
+          total += n;
+          const v = s.vec;
+          const have = v && v.dtype === 'f16' && v.space === space.hash ? Math.min(n, v.count || 0) : 0;
+          done += have;
+          if (have < n) queue.push(id);
+        }
+        writeEmbedLock(rctx, {
+          pid: process.pid,
+          startedAt: new Date(startedAt).toISOString(),
+          purpose: 'embed-raw',
+          model: space.model,
+          space: space.hash,
+          duty: duty,
+          token: runLock.token,
+          done: done,
+          total: total,
+        });
+        return true;
+      }
+      report.lockWaits = (report.lockWaits || 0) + 1;
+      await nap(RAW_EMBED_LOCK_RETRY_MS);
+    }
+    return false;
+  };
+  let cur = null;
+  // The next batch: chunks in row order, a batch may span rows.
+  const nextBatch = function (want) {
+    const items = [];
+    while (items.length < want) {
+      if (!cur) {
+        if (qi >= queue.length) break;
+        cur = rowState(queue[qi++]);
+      }
+      if (cur.readCount >= (cur.s.chunks || 0)) {
+        cur = null;
+        continue;
+      }
+      const got = readRawChunks(chunkPath(rctx, cur.id), cur.readOff, cur.s.chunkBytes || 0, want - items.length);
+      if (!got || !got.length) {
+        report.errors = (report.errors || 0) + 1;
+        cur = null;
+        continue;
+      }
+      let misaligned = false;
+      for (const g of got) {
+        if (!g.c || g.c.n !== cur.readCount || typeof g.c.text !== 'string') {
+          misaligned = true;
+          break;
+        }
+        items.push({ st: cur, text: g.c.text, end: g.end });
+        cur.readCount++;
+        cur.readOff = g.end;
+      }
+      if (misaligned) {
+        // The chunk file does not line up with its row (a torn or foreign file): leave the row for the raw build
+        // to repair; the items already taken from it are still embedded.
+        report.errors = (report.errors || 0) + 1;
+        pushCapped(
+          (report.errorList = report.errorList || []),
+          { id: cur.id, error: 'chunk file misaligned' },
+          report,
+          'errorsDropped',
+        );
+        cur = null;
+      }
+    }
+    return items;
+  };
+  const append = function (items, vecs) {
+    let i = 0;
+    while (i < items.length) {
+      const st = items[i].st;
+      const bufs = [];
+      let j = i;
+      for (; j < items.length && items[j].st === st; j++) {
+        const v = vecs[j];
+        if (!st.dim) st.dim = v.length;
+        else if (v.length !== st.dim)
+          throw new Error('embedding dimension changed mid-build (' + v.length + ' vs ' + st.dim + ')');
+        // As the float32 writer does: a value that is not a number is stored as 0.
+        bufs.push(encodeF16(v.map((x) => Number(x) || 0)));
+      }
+      privateDir(path.dirname(st.file));
+      fs.appendFileSync(st.file, Buffer.concat(bufs), { mode: 0o600 });
+      st.count += j - i;
+      st.off = items[j - 1].end;
+      setVec(st.id, {
+        space: space.hash,
+        dim: st.dim,
+        count: st.count,
+        off: st.off,
+        model: space.model,
+        host: space.host,
+        remote: space.remote,
+        dtype: 'f16',
+      });
+      i = j;
+    }
+  };
+  try {
+    const early = pacer.startupStop();
+    if (early) throw new GuardStop(early);
+    for (;;) {
+      if (rawEmbedPaused(ctx)) {
+        report.stopped = pausedStop();
+        break;
+      }
+      guard.assertOk();
+      if (report.embeddedChunks >= maxChunks) {
+        report.stopped = {
+          reason: 'limit',
+          message: 'stopped after ' + report.embeddedChunks + ' chunks (--max-chunks)',
+        };
+        break;
+      }
+      if (!rlock) {
+        if (clock() - lastMainCheck >= RAW_EMBED_MAIN_CHECK_MS) {
+          lastMainCheck = clock();
+          const w = mainFirst();
+          if (w) {
+            report.waiting = w;
+            report.stopped = { reason: 'main-first', message: w.message };
+            break;
+          }
+        }
+        if (!(await takeLock())) continue;
+        cur = null;
+      }
+      const items = nextBatch(Math.min(batchSize, maxChunks - report.embeddedChunks));
+      if (!items.length) {
+        report.complete = true;
+        break;
+      }
+      await pacer.beforeBatch();
+      if (rawEmbedPaused(ctx)) {
+        report.stopped = pausedStop();
+        break;
+      }
+      guard.step('embed-raw', done, total);
+      const texts = items.map((it) => safeForEmbedding(it.text, space).slice(0, EMBED_MAX_CHARS));
+      const w0 = clock();
+      let got = null;
+      let lastErr = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          got = await _embed.embed(texts, opts);
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          if (attempt < 3) await nap(1500 * attempt);
+        }
+      }
+      const work = Math.max(0, clock() - w0);
+      report.requests++;
+      report.workMs += work;
+      if (lastErr) throw lastErr;
+      if (!Array.isArray(got) || got.length !== texts.length)
+        throw new Error(
+          'embedding endpoint returned ' + (got ? got.length : 0) + ' vectors for ' + texts.length + ' inputs',
+        );
+      got.forEach((v) => {
+        if (!Array.isArray(v) || !v.length) throw new Error('embedding endpoint returned an empty vector');
+      });
+      append(items, got);
+      report.embeddedChunks += items.length;
+      items.forEach((it) => (report.embeddedChars += it.text.length));
+      done += items.length;
+      if (opts.onProgress) opts.onProgress({ phase: 'embed-raw', done: done, total: total });
+      // The duty share: asleep (100 - duty) / duty times the work, never shorter than the fixed pause.
+      const rest = Math.max(pauseMs, Math.round((work * (100 - duty)) / duty));
+      if (clock() - sliceStart >= RAW_EMBED_SLICE_MS) {
+        letGo(false);
+        await nap(Math.max(rest, RAW_EMBED_YIELD_GAP_MS));
+      } else {
+        await nap(rest);
+      }
+    }
+  } catch (e) {
+    if (e instanceof GuardStop) report.stopped = e.stop;
+    else {
+      report.ok = false;
+      report.error = (e && e.message) || String(e);
+    }
+  } finally {
+    try {
+      letGo(true);
+    } finally {
+      guard.end();
+      releaseEmbedLock(rctx, runLock.token);
+    }
+  }
+  const st = rawStatus(ctx, space);
+  if (st) {
+    report.vectorChunks = st.embedding.vectorChunks;
+    report.chunks = st.embedding.chunks;
+    report.remainingChunks = st.embedding.pendingChunks;
+  }
+  if (report.stopped && report.stopped.reason === 'paused') report.paused = true;
+  return end(
+    report.complete
+      ? 'raw layer fully embedded'
+      : report.stopped
+        ? report.stopped.message
+        : report.error
+          ? 'raw embedding failed: ' + report.error
+          : null,
+  );
 }
 
 // ---- catalog / status ----------------------------------------------------------------------
@@ -4156,7 +4912,7 @@ function status(ctx, opts) {
     profanityMasked: countProfanityMasked(meta.sources),
     profanityModelMasked: countProfanityModelMasked(meta.sources),
     scan: scan,
-    raw: rawStatus(ctx),
+    raw: rawStatus(ctx, activeSpace),
   };
 }
 
@@ -4660,7 +5416,7 @@ async function semantic(ctx, query, opts) {
   // used to spend a network round-trip on every call and then silently rank by BM25 only.
   const hasVectors = keys.some((id) => {
     const s = meta.sources[id];
-    return s && s.vec && s.vec.space === space.hash && s.vec.dim && fs.existsSync(vectorPath(ctx, id));
+    return s && s.vec && s.vec.space === space.hash && s.vec.dim && fs.existsSync(vecFileOf(ctx, id, s.vec));
   });
   if (!hasVectors) {
     return { ok: false, reason: 'no-vectors', hits: [] };
@@ -4687,17 +5443,13 @@ async function semantic(ctx, query, opts) {
   for (const id of keys) {
     const src = meta.sources[id];
     if (!src.vec || src.vec.space !== space.hash || !src.vec.dim) continue;
-    const buf = readVectorFile(vectorPath(ctx, id), src.vec.dim, src.vec.count);
-    if (!buf) continue;
-    covered++;
-    const dim = src.vec.dim;
     // A Float32Array view over the same bytes. The per-element Buffer.readFloatLE call was
     // ~94 million calls for a 120k-chunk index; the view removes them without changing a score
-    // (the float32 bytes are the same, and the arithmetic order is the same).
-    const vecs =
-      buf.byteOffset % 4 === 0
-        ? new Float32Array(buf.buffer, buf.byteOffset, dim * src.vec.count)
-        : new Float32Array(buf);
+    // (the float32 bytes are the same, and the arithmetic order is the same). Raw-layer float16 rows are decoded.
+    const vecs = loadVectors(ctx, id, src.vec);
+    if (!vecs) continue;
+    covered++;
+    const dim = src.vec.dim;
     // The query norm does not depend on the chunk, but it used to be recomputed for every one
     // of the ~120k chunks.
     if (!qCache || qCache.dim !== dim) {
@@ -4786,6 +5538,8 @@ async function semantic(ctx, query, opts) {
       snippet: makeSnippet(c.text, needlesForQuery),
     };
     if (src.parentId) hit.parentId = src.parentId;
+    // A raw-layer chunk names the tool its item came from (FAB-2914 D3: raw vectors).
+    if (c.t) hit.tool = c.t;
     const imgFiles = chunkImageFiles(ctx, c);
     if (imgFiles) hit.imageFiles = imgFiles;
     if (c.h) seenHash.set(c.h, hit);
@@ -4880,6 +5634,15 @@ async function search(ctx, query, opts) {
   return r;
 }
 
+// The raw layer's own ranking: lexical, or (FAB-2914 D3) the asked-for mode once raw vectors exist; a semantic ask
+// with no raw vectors yet falls back to lexical, as the raw layer ranked before it had vectors.
+async function rawRanking(rctx, query, opts, mode) {
+  if (mode === 'lexical') return lexical(rctx, query, opts);
+  const r = await searchMode(rctx, query, opts, mode);
+  if (r.ok) return r;
+  return lexical(rctx, query, opts);
+}
+
 // FAB-2914 D2: `raw` searches the raw layer too. The main layer ranks as it always does; the raw layer is ranked
 // lexically (its vectors come with D3); the two lists are fused by rank (the same RRF constant, equal weights),
 // and every hit names its layer. A conversation may appear once per layer.
@@ -4888,7 +5651,9 @@ async function searchLayers(ctx, query, opts, mode) {
   const wide = Object.assign({}, opts, { raw: false, account: null, limit: Math.max(page, 50) });
   const main = await searchMode(ctx, query, wide, mode);
   const rctx = rawCtx(ctx);
-  const raw = readMeta(rctx) ? lexical(rctx, query, wide) : { ok: true, hits: [], scanned: 0, reason: 'no-raw-layer' };
+  const raw = readMeta(rctx)
+    ? await rawRanking(rctx, query, wide, mode)
+    : { ok: true, hits: [], scanned: 0, reason: 'no-raw-layer' };
   if (!main.ok && main.reason !== 'no-index') return main;
   const scored = new Map();
   const add = (hits, layer) =>
@@ -5075,6 +5840,13 @@ export {
   dirOf,
   rawCtx,
   rawStatus,
+  embedRaw,
+  rawEmbedPause,
+  rawEmbedPausePath,
+  rawVectorPath,
+  encodeF16,
+  decodeF16,
+  RAW_EMBED_DUTY,
   metaPath,
   metaLockPath,
   embedLockPath,

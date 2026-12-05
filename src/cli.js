@@ -9479,6 +9479,8 @@ const CONV_USAGE = [
   '       keyflip conv index [--embed|--no-embed] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
+  '       keyflip conv index --embed-raw [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
+  '       keyflip conv index --pause | --resume   stop a running --embed-raw before its next request / lift the pause (it continues where it left off)',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
   '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
@@ -9532,6 +9534,8 @@ const CONV_VALUE_FLAGS = [
   '--exclude-cwd',
   '--cwd-list',
   '--dedupe-chunks',
+  '--duty',
+  '--max-chunks',
 ];
 
 function convClip(s, n) {
@@ -9763,6 +9767,101 @@ async function convBuild(ctx, rest, embedDefault) {
   });
   report.ms = Date.now() - t0;
   return report;
+}
+// FAB-2914 D3: `conv index --embed-raw` gives the raw layer its float16 vectors at low priority.
+async function convEmbedRaw(ctx, rest) {
+  const duty = convInt(rest, '--duty', _convindex.RAW_EMBED_DUTY, 1, 100);
+  if (!duty.ok) throw new Error(duty.error);
+  const pauseMs = convInt(rest, '--embed-pause-ms', null, 0, 60000);
+  if (!pauseMs.ok) throw new Error(pauseMs.error);
+  const batch = convInt(rest, '--embed-batch', null, 1, 512);
+  if (!batch.ok) throw new Error(batch.error);
+  const maxChunks = convInt(rest, '--max-chunks', null, 1, 100000000);
+  if (!maxChunks.ok) throw new Error(maxChunks.error);
+  const maxRss = convInt(rest, '--max-rss-mb', null, 0, 262144);
+  if (!maxRss.ok) throw new Error(maxRss.error);
+  const maxRun = convInt(rest, '--max-run-min', null, 0, 10080);
+  if (!maxRun.ok) throw new Error(maxRun.error);
+  let lastPct = -1;
+  return _convindex.embedRaw(ctx, {
+    duty: duty.value,
+    embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
+    embedBatch: batch.value != null ? batch.value : _cfg.get(ctx, 'conv.embedBatch'),
+    maxChunks: maxChunks.value,
+    maxRssMb: maxRss.value != null ? maxRss.value : _cfg.get(ctx, 'conv.maxRssMb'),
+    maxRunMinutes: maxRun.value != null ? maxRun.value : _cfg.get(ctx, 'conv.maxRunMinutes'),
+    log: function (line) {
+      print(style.dim(new Date().toISOString() + ' conv index --embed-raw: ' + line));
+    },
+    stopOnSignal: true,
+    onProgress: function (p) {
+      if (JSON_MODE) return;
+      const pct = Math.floor((p.done / Math.max(1, p.total)) * 1000) / 10;
+      if (Math.floor(pct) === lastPct) return;
+      lastPct = Math.floor(pct);
+      print(style.dim('  raw vectors ' + pct + '% (' + p.done + '/' + p.total + ')'));
+    },
+  });
+}
+function convEmbedRawText(r) {
+  const lines = [];
+  if (r.waiting || r.paused || r.busy || r.reason === 'no-raw-layer') {
+    lines.push((r.paused ? style.warn('Raw embedding paused: ') : 'Raw embedding: ') + (r.message || ''));
+  } else {
+    lines.push(
+      'Raw vectors: ' +
+        r.embeddedChunks +
+        ' chunk(s) embedded in ' +
+        r.requests +
+        ' request(s) · duty ' +
+        r.duty +
+        '% · ' +
+        r.model +
+        ' @ ' +
+        r.host +
+        ' · float16',
+    );
+    if (r.chunks != null)
+      lines.push(
+        style.dim(
+          '  ' +
+            r.vectorChunks +
+            '/' +
+            r.chunks +
+            ' raw chunks have vectors · ' +
+            r.remainingChunks +
+            ' left · ' +
+            (r.workMs / 1000).toFixed(1) +
+            's on the endpoint of ' +
+            (r.wallMs / 1000).toFixed(1) +
+            's' +
+            (r.rate ? ' · ~' + r.rate.tokensPerSecWork + ' tok/s while working' : ''),
+        ),
+      );
+    if (r.message) lines.push((r.ok ? style.dim('  ') : style.warn('  ')) + r.message);
+  }
+  return lines.join('\n');
+}
+// FAB-2914 D3: the raw-vector line of `conv status`.
+function convRawVectorsText(e) {
+  let line =
+    'raw vectors: ' +
+    e.vectorChunks +
+    '/' +
+    e.chunks +
+    ' chunks (' +
+    e.coverage +
+    '%) · float16' +
+    (e.model ? ' · ' + e.model : '') +
+    (e.pendingChunks ? ' · ~' + e.pendingTokensEstimate + ' tokens pending' : '');
+  if (e.paused) line += ' · paused (`keyflip conv index --resume`)';
+  else if (e.running)
+    line += ' · running (pid ' + e.running.pid + (e.running.duty ? ', duty ' + e.running.duty + '%' : '') + ')';
+  if (e.last && e.last.at) {
+    const why = e.last.complete ? 'complete' : e.last.waiting || e.last.stopped || (e.last.error ? 'error' : null);
+    line += ' · last run ' + convWhen(e.last.at) + ' ago' + (why ? ' (' + why + ')' : '');
+  }
+  return line;
 }
 // FAB-2914 D2: one line on what the raw layer did in this run.
 function convRawText(raw) {
@@ -10174,6 +10273,7 @@ async function cmdConv(ctx, rest) {
           (st.raw.redacted || 0) +
           ' value(s) scrubbed',
       );
+      if (st.raw.embedding) print('    ' + convRawVectorsText(st.raw.embedding));
     }
     print('  profanity filter: ' + st.profanityFilter + ' · ' + (st.profanityMasked || 0) + ' chunk(s) masked');
     print(
@@ -10255,6 +10355,51 @@ async function cmdConv(ctx, rest) {
   }
 
   if (sub === 'index') {
+    // FAB-2914 D3: the raw layer's low-priority embedding and its pause flag.
+    if (args.indexOf('--pause') !== -1) {
+      const r = _convindex.rawEmbedPause(ctx, true);
+      if (JSON_MODE) return jsonOut({ rawEmbed: { paused: true, changed: r.changed } });
+      print(
+        style.warn('Raw embedding paused') +
+          (r.changed ? '' : ' (it already was)') +
+          ': a running `keyflip conv index --embed-raw` sends no further request and exits; ' +
+          style.bold('keyflip conv index --resume') +
+          ' lifts it.',
+      );
+      return;
+    }
+    if (args.indexOf('--resume') !== -1) {
+      const r = _convindex.rawEmbedPause(ctx, false);
+      if (args.indexOf('--embed-raw') === -1) {
+        const raw = _convindex.rawStatus(ctx, _convindex.spaceOf({}, ctx));
+        const e = raw && raw.embedding;
+        if (JSON_MODE) return jsonOut({ rawEmbed: { paused: false, changed: r.changed, progress: e || null } });
+        print(
+          style.ok('Raw embedding resumed') +
+            (r.changed ? '' : ' (it was not paused)') +
+            ': the next ' +
+            style.bold('keyflip conv index --embed-raw') +
+            ' continues' +
+            (e ? ' at ' + e.vectorChunks + '/' + e.chunks + ' raw chunks.' : '.'),
+        );
+        return;
+      }
+    }
+    if (args.indexOf('--embed-raw') !== -1) {
+      let r;
+      try {
+        r = await convEmbedRaw(ctx, args);
+      } catch (e) {
+        return fail((e && e.message) || String(e));
+      }
+      if (JSON_MODE) {
+        jsonOut(r);
+      } else {
+        print(convEmbedRawText(r));
+      }
+      if (!r.ok) process.exitCode = 1;
+      return;
+    }
     // `--schedule` / `--unschedule` / `--schedule-status` put the index on a timer, so it stays
     // current without a `--watch` loop the user has to remember to keep alive. Same shape as
     // `keyflip refresh --schedule`: a flag, not a subcommand.
