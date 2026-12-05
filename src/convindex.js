@@ -705,11 +705,13 @@ function chunkBody(m, maskFn) {
 
 function chunkConversation(conv, opts) {
   const maskFn = opts && typeof opts.mask === 'function' ? opts.mask : null;
+  // A long conversation is classified in windows of messages; each message then carries its own window's mask.
+  const maskOf = opts && opts.maskOf instanceof Map ? opts.maskOf : null;
   const labelOf = (role) => (role === 'assistant' ? 'Assistant: ' : role === 'user' ? 'User: ' : '');
   const turns = [];
   let cur = null;
   for (const m of conv.messages || []) {
-    const res = chunkBody(m, maskFn);
+    const res = chunkBody(m, (maskOf && maskOf.get(m)) || maskFn);
     if (!res.text) continue;
     const text = labelOf(m.role) + res.text;
     // A user message always starts a turn; so does any message with no turn open (a transcript
@@ -1344,6 +1346,8 @@ function makeRunGuard(opts) {
   const maxRunMin = guardNumber(opts.maxRunMinutes, DEFAULT_MAX_RUN_MIN); // 0 = no time limit
   const progressMs = guardNumber(opts.progressEveryMs, DEFAULT_PROGRESS_MS);
   const log = typeof opts.log === 'function' ? opts.log : null;
+  // SIGTERM (the daemon's timeout) or Ctrl-C: stop like the other limits, so what was scanned is committed.
+  const signalled = typeof opts.signalled === 'function' ? opts.signalled : null;
   const startedAt = clock();
   const state = { phase: 'scan', done: 0, total: 0 };
   let lastLogAt = startedAt;
@@ -1395,7 +1399,19 @@ function makeRunGuard(opts) {
     const now = clock();
     const rss = rssProbe();
     if (rss > peakRss) peakRss = rss;
-    if (maxRssMb > 0 && rss > maxRssMb * 1048576) {
+    const sig = signalled ? signalled() : null;
+    if (sig) {
+      stopped = {
+        reason: 'signal',
+        signal: String(sig),
+        phase: state.phase,
+        done: state.done,
+        total: state.total,
+        rssBytes: rss,
+        elapsedMs: now - startedAt,
+        message: 'stopped by ' + sig + ' at ' + where() + '; progress saved, the next run resumes',
+      };
+    } else if (maxRssMb > 0 && rss > maxRssMb * 1048576) {
       stopped = {
         reason: 'memory',
         phase: state.phase,
@@ -1609,6 +1625,170 @@ function pushCapped(arr, item, report, key) {
   else report[key] = (report[key] || 0) + 1;
 }
 
+// ---- scan state: what a scan put off, kept between runs -------------------------------------
+// The hourly scan used to start from the newest transcripts, which are the big ones still being written. One of
+// them could hold the scan for the whole run (a local profanity model classifying 40 000 sentences of one chat
+// again every time it grew), the daemon killed the run, and the next run started at the same file: thousands of
+// older transcripts were never reached and nothing said so. Now:
+//   - the scan order is: never indexed (oldest first), then changed, then the ones an earlier run put off, then
+//     the unchanged ones (one stat each);
+//   - a big transcript written in the last minutes (conv.liveSkipMb / conv.liveSkipMinutes) waits for a later run;
+//   - a conversation still being classified after conv.maxSourceMinutes is put off, and the verdicts it already
+//     has are kept on disk (`classify/`), so the next run carries on from there instead of starting again;
+//   - the heavy source being parsed is written down first; a run that finds the note of a dead process knows
+//     that source was the one in hand when the run died, moves it to the back and, after KILLED_GIVE_UP deaths
+//     on the same unchanged file, leaves it out until the file changes;
+//   - every run records how many discovered sources are in the index and why the rest are not.
+const SCAN_STATE_FILE = 'scan-state.json';
+const HEAVY_SOURCE_BYTES = 8 * 1048576;
+const KILLED_GIVE_UP = 3;
+const CLASSIFY_CACHE_MIN = 1000; // a conversation with this many classified sentences keeps its verdicts
+const CLASSIFY_SAVE_MS = 30 * 1000;
+const PREPARE_WINDOW = 400; // messages per classifier window
+const MAX_DEFERRED_LIST = 200;
+const DEFERRED_REASONS = ['live', 'slow', 'killed'];
+
+class SourceDeferred extends Error {
+  constructor(reason, message) {
+    super(message || 'source deferred (' + reason + ')');
+    this.name = 'SourceDeferred';
+    this.reason = reason;
+  }
+}
+
+function scanStatePath(ctx) {
+  return path.join(dirOf(ctx), SCAN_STATE_FILE);
+}
+
+function readScanState(ctx) {
+  const empty = { deferred: Object.create(null), current: null, lastRun: null };
+  let j;
+  try {
+    j = JSON.parse(fs.readFileSync(scanStatePath(ctx), 'utf8'));
+  } catch {
+    return empty;
+  }
+  if (!j || typeof j !== 'object') return empty;
+  const deferred = Object.create(null);
+  if (j.deferred && typeof j.deferred === 'object') {
+    Object.keys(j.deferred).forEach((k) => {
+      const d = j.deferred[k];
+      if (d && typeof d === 'object' && DEFERRED_REASONS.indexOf(d.reason) !== -1) deferred[k] = d;
+    });
+  }
+  return {
+    deferred: deferred,
+    current: j.current && typeof j.current === 'object' && j.current.key ? j.current : null,
+    lastRun: j.lastRun && typeof j.lastRun === 'object' ? j.lastRun : null,
+  };
+}
+
+function writeScanState(ctx, state) {
+  try {
+    _fsutil.atomicWrite(
+      scanStatePath(ctx),
+      JSON.stringify({ version: 1, deferred: state.deferred, current: state.current, lastRun: state.lastRun }),
+      0o600,
+    );
+    return true;
+  } catch {
+    return false; // the index itself is fine; only the bookkeeping of what was put off is lost
+  }
+}
+
+function classifyCachePath(ctx, srcKey) {
+  return path.join(dirOf(ctx), 'classify', keyOf('src:' + srcKey) + '.json');
+}
+
+function sentenceHash(text) {
+  return crypto.createHash('sha1').update(String(text)).digest('hex').slice(0, 16);
+}
+
+// Verdicts of the local profanity model for one conversation, by sentence hash (no text is stored).
+function readClassifyCache(file, model, modelHash) {
+  const cache = new Map();
+  let j;
+  try {
+    j = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return cache;
+  }
+  if (!j || j.model !== model || j.modelHash !== modelHash || !j.scores || typeof j.scores !== 'object') return cache;
+  Object.keys(j.scores).forEach((h) => {
+    const v = Number(j.scores[h]);
+    if (Number.isFinite(v)) cache.set(h, v);
+  });
+  return cache;
+}
+
+function writeClassifyCache(file, model, modelHash, cache) {
+  const scores = Object.create(null);
+  cache.forEach((v, h) => {
+    scores[h] = v;
+  });
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    _fsutil.atomicWrite(file, JSON.stringify({ model: model, modelHash: modelHash, scores: scores }), 0o600);
+  } catch {
+    /* only a speed-up for the next run */
+  }
+}
+
+// The profanity filter's sentence classification for a long conversation, a window of messages at a time: the
+// classifier never holds every sentence of a 20 000-message chat at once, and the time budget is checked between
+// windows as well as between classifier batches. A short conversation is prepared in one call, as before.
+async function prepareMasks(filter, conv, windowed) {
+  const msgs = conv.messages || [];
+  if (!windowed || msgs.length <= PREPARE_WINDOW) {
+    const p = await filter.prepare(conv);
+    return { title: p.mask, of: null, mask: p.mask };
+  }
+  const of = new Map();
+  let title = null;
+  for (let i = 0; i < msgs.length; i += PREPARE_WINDOW) {
+    const part = msgs.slice(i, i + PREPARE_WINDOW);
+    const p = await filter.prepare({ title: i === 0 ? conv.title : null, messages: part });
+    if (i === 0) title = p.mask;
+    for (const m of part) of.set(m, p.mask);
+  }
+  return { title: title, of: of, mask: null };
+}
+
+// The order a scan takes the discovered sources in (see above), oldest first within a rank. One exception keeps
+// the id rule of a collision (two transcripts that parse to one id: the newer one owns it, the other gets a derived
+// id): never-indexed sources that will likely share an id (same kind and id hint) are taken together, at the place
+// of the oldest of them, newest first.
+function scanOrder(sources, byKey, deferredLedger) {
+  const rows = sources.map((src, i) => {
+    const k = conversations.sourceKey(src);
+    const prev = byKey[k];
+    let r;
+    if (deferredLedger[k]) r = 2;
+    else if (!prev) r = 0;
+    else if (prev.mtimeMs === src.mtimeMs && prev.size === src.size) r = 3;
+    else r = 1;
+    return { src: src, r: r, i: i, m: src.mtimeMs || 0, g: r === 0 && src.idHint ? src.kind + '|' + src.idHint : null };
+  });
+  const groupAt = new Map();
+  rows.forEach((x) => {
+    if (x.g === null) return;
+    const at = groupAt.get(x.g);
+    if (at === undefined || x.m < at) groupAt.set(x.g, x.m);
+  });
+  rows.forEach((x) => {
+    x.at = x.g === null ? x.m : groupAt.get(x.g);
+  });
+  return rows
+    .sort((a, b) => {
+      if (a.r !== b.r) return a.r - b.r;
+      if (a.at !== b.at) return a.at - b.at;
+      if (a.g !== null && a.g === b.g) return b.m - a.m || a.i - b.i;
+      if (a.g !== b.g) return String(a.g) < String(b.g) ? -1 : 1;
+      return a.m - b.m || a.i - b.i;
+    })
+    .map((x) => x.src);
+}
+
 // ---- build ---------------------------------------------------------------------------------
 
 // Parse every source, compare mtime/size (+ content hash after parse), write changed chunk
@@ -1616,6 +1796,22 @@ function pushCapped(arr, item, report, key) {
 async function build(ctx, opts) {
   opts = opts || {};
   const box = {};
+  // The CLI asks for this: SIGTERM (the daemon's timeout) or Ctrl-C stops the run like its own limits do, so the
+  // conversations scanned so far are committed instead of lost. A second signal exits at once.
+  let onSignal = null;
+  if (opts.stopOnSignal) {
+    onSignal = function (sig) {
+      if (box.signalled) process.exit(sig === 'SIGINT' ? 130 : 143);
+      box.signalled = sig;
+    };
+    process.on('SIGTERM', onSignal);
+    process.on('SIGINT', onSignal);
+    opts = Object.assign({}, opts, {
+      signalled: function () {
+        return box.signalled || null;
+      },
+    });
+  }
   // Sidecars written by an older tokenizer must not be trusted by a reuse decision below. A
   // brand-new index has none, so what this run writes is current and gets the version stamp.
   const fresh = !readMeta(ctx);
@@ -1626,6 +1822,10 @@ async function build(ctx, opts) {
     return report;
   } finally {
     if (box.guard) box.guard.end();
+    if (onSignal) {
+      process.removeListener('SIGTERM', onSignal);
+      process.removeListener('SIGINT', onSignal);
+    }
   }
 }
 
@@ -1710,18 +1910,69 @@ async function buildRun(ctx, opts, box) {
   // The classifier works through every sentence of a conversation in one call, which can take
   // minutes on a long chat: let the run guard speak between small batches, not only between sources.
   box.guard = guard;
+  const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
+  // The conversation being classified: its time budget and the verdicts it already has (by sentence hash), so a
+  // sentence classified once - in this run or an earlier one that was stopped - is never sent to the model again.
+  let cur = null;
+  const sourceBudgetMs =
+    opts.maxSourceMs != null
+      ? guardNumber(opts.maxSourceMs, 0)
+      : guardNumber(
+          opts.maxSourceMinutes != null ? opts.maxSourceMinutes : _config.get(ctx, 'conv.maxSourceMinutes'),
+          0,
+        ) * 60000;
+  function saveClassify(force) {
+    if (!cur || !cur.dirty || !cur.file) return;
+    if (!force && cur.cache.size < CLASSIFY_CACHE_MIN) return;
+    writeClassifyCache(cur.file, activeModelId, activeModelHash, cur.cache);
+    cur.dirty = false;
+    cur.savedAt = clock();
+  }
+  function checkSourceBudget() {
+    if (!cur || !(sourceBudgetMs > 0)) return;
+    const spent = clock() - cur.startedAt;
+    if (spent > sourceBudgetMs) {
+      throw new SourceDeferred(
+        'slow',
+        'still classifying after ' +
+          Math.round(spent / 1000) +
+          's (' +
+          cur.cache.size +
+          ' sentences kept for the next run)',
+      );
+    }
+  }
   const guardedClassifier = activeClassifier
     ? async function (texts) {
         const list = Array.isArray(texts) ? texts : [];
-        if (list.length <= CLASSIFY_GUARD_BATCH) {
-          guard.assertOk();
-          return activeClassifier(list);
+        const out = new Array(list.length);
+        const hashes = cur ? new Array(list.length) : null;
+        const todo = [];
+        for (let i = 0; i < list.length; i++) {
+          if (cur) {
+            const h = sentenceHash(list[i]);
+            hashes[i] = h;
+            if (cur.cache.has(h)) {
+              out[i] = { score: cur.cache.get(h) };
+              continue;
+            }
+          }
+          todo.push(i);
         }
-        const out = [];
-        for (let i = 0; i < list.length; i += CLASSIFY_GUARD_BATCH) {
+        for (let i = 0; i < todo.length; i += CLASSIFY_GUARD_BATCH) {
           guard.assertOk();
-          const part = await activeClassifier(list.slice(i, i + CLASSIFY_GUARD_BATCH));
-          for (const r of part) out.push(r);
+          checkSourceBudget();
+          const idx = todo.slice(i, i + CLASSIFY_GUARD_BATCH);
+          const part = await activeClassifier(idx.map((j) => list[j]));
+          idx.forEach((j, k) => {
+            const r = part && part[k];
+            out[j] = r;
+            if (cur) {
+              cur.cache.set(hashes[j], r && typeof r.score === 'number' && Number.isFinite(r.score) ? r.score : 0);
+              cur.dirty = true;
+            }
+          });
+          if (cur && clock() - cur.savedAt >= CLASSIFY_SAVE_MS) saveClassify(true);
         }
         return out;
       }
@@ -1740,7 +1991,9 @@ async function buildRun(ctx, opts, box) {
   // the user turned conv.keepDeleted off. Off only affects sources that vanish from then on.
   const keepDeleted = typeof opts.keepDeleted === 'boolean' ? opts.keepDeleted : _config.get(ctx, 'conv.keepDeleted');
   const dsOpts = { apps: opts.apps, foreign: opts.foreign, limitSources: opts.limitSources };
+  const discoverStartedAt = Date.now();
   const sources = conversations.discover(ctx, dsOpts);
+  const discoverMs = Date.now() - discoverStartedAt;
   const meta = readMeta(ctx) || emptyMeta();
   // A source is looked up by its sourceKey (`path#subId` for multi-chat DBs, `path` otherwise),
   // not by a computed id: the id is assigned by the parser (Codex may take it from session_meta
@@ -1761,6 +2014,29 @@ async function buildRun(ctx, opts, box) {
   const pendingDeletes = [];
   const pendingBlankIds = [];
   const pendingEnsureTokens = [];
+  // What earlier runs put off, and the heavy source a dead run had in hand (see "scan state" above).
+  const scanState = readScanState(ctx);
+  const left = scanState.current;
+  if (left && Number(left.pid) !== process.pid && !pidAlive(left.pid)) {
+    const old = scanState.deferred[left.key];
+    scanState.deferred[left.key] = {
+      reason: 'killed',
+      size: left.size || 0,
+      mtimeMs: left.mtimeMs || 0,
+      app: left.app || null,
+      at: left.startedAt || null,
+      attempts: ((old && old.reason === 'killed' && old.attempts) || 0) + 1,
+    };
+    scanState.current = null;
+  }
+  const liveSkipBytes =
+    guardNumber(opts.liveSkipMb != null ? opts.liveSkipMb : _config.get(ctx, 'conv.liveSkipMb'), 0) * 1048576;
+  const liveSkipMs =
+    guardNumber(opts.liveSkipMinutes != null ? opts.liveSkipMinutes : _config.get(ctx, 'conv.liveSkipMinutes'), 0) *
+    60000;
+  const deferredKeys = new Set();
+  const unreadableKeys = new Set();
+  const emptyKeys = new Set();
   const report = {
     ok: true,
     candidateSources: sources.length,
@@ -1777,6 +2053,9 @@ async function buildRun(ctx, opts, box) {
     duplicateIds: [],
     errors: [],
     warnings: [],
+    deferred: 0,
+    deferredReasons: {},
+    deferredSources: [],
     embedded: 0,
     embedding: null,
     profanityFilter: profanityEnabled ? 'on' : 'off',
@@ -1800,8 +2079,9 @@ async function buildRun(ctx, opts, box) {
   // the collision is reported, never swallowed.
   const claimed = new Map(); // id -> sourceKey that owns it in this build
   const counted = new Set(); // "id|sourceKey" pairs already reported
+  const preClaimed = new Map(); // id -> sourceKey of the row that already has it (see below)
   function claimId(id, srcKey) {
-    const owner = claimed.get(id);
+    const owner = claimed.get(id) || preClaimed.get(id);
     if (owner && owner !== srcKey) {
       const alt = id + '-' + crypto.createHash('sha1').update(String(srcKey)).digest('hex').slice(0, 8);
       claimed.set(alt, srcKey);
@@ -1817,6 +2097,45 @@ async function buildRun(ctx, opts, box) {
     }
     claimed.set(id, srcKey);
     return id;
+  }
+  // An unchanged conversation in the index keeps its id although the scan now reaches it last: those sources claim
+  // their ids up front, so a newcomer with the same id gets the derived one (and is reported), not them. A changed
+  // one does not (it may turn out empty, and its id then goes to the other transcript, as before).
+  for (const src of sources) {
+    const k = conversations.sourceKey(src);
+    const prev = byKey[k];
+    if (prev && prev.id && prev.mtimeMs === src.mtimeMs && prev.size === src.size && !preClaimed.has(prev.id)) {
+      preClaimed.set(prev.id, k);
+    }
+  }
+  // A source put off in this run keeps the row the index already has for it: deferred is not removed.
+  function deferSource(src, srcKey, prev, reason, detail) {
+    report.deferred++;
+    report.deferredReasons[reason] = (report.deferredReasons[reason] || 0) + 1;
+    if (report.deferredSources.length < MAX_DEFERRED_LIST) {
+      report.deferredSources.push({
+        path: src.path,
+        app: src.app || null,
+        surface: src.surface || null,
+        bytes: src.size || 0,
+        reason: reason,
+        detail: detail || null,
+        hasOlderCopy: !!(prev && prev.id),
+      });
+    }
+    deferredKeys.add(srcKey);
+    const old = scanState.deferred[srcKey];
+    scanState.deferred[srcKey] = {
+      reason: reason,
+      size: src.size || 0,
+      mtimeMs: src.mtimeMs || 0,
+      app: src.app || null,
+      at: new Date(clock()).toISOString(),
+      attempts: reason === 'slow' ? ((old && old.attempts) || 0) + 1 : (old && old.attempts) || 0,
+    };
+    if (prev && prev.id && !next[prev.id] && claimId(prev.id, srcKey) === prev.id) {
+      next[prev.id] = Object.assign({}, prev, accounts.fields(prev));
+    }
   }
   const space = wantEmbed ? spaceOf(opts, ctx) : null;
   if (pacer) guard.setNote(pacer.note);
@@ -1902,13 +2221,22 @@ async function buildRun(ctx, opts, box) {
     }
   }
   const knownBefore = Object.keys(meta.sources).length;
+  const ordered = scanOrder(sources, byKey, scanState.deferred);
+  const notIndexedBefore = sources.filter((src) => !byKey[conversations.sourceKey(src)]).length;
+  guard.log('discover: ' + sources.length + ' sources in ' + Math.round(discoverMs / 1000) + 's');
   guard.log(
     'scan start: ' +
       sources.length +
       ' sources, ' +
       knownBefore +
       ' already indexed' +
-      (knownBefore ? ' (resuming)' : ''),
+      (knownBefore ? ' (resuming)' : '') +
+      ', ' +
+      notIndexedBefore +
+      ' never indexed (oldest first)' +
+      (Object.keys(scanState.deferred).length
+        ? ', ' + Object.keys(scanState.deferred).length + ' put off by earlier runs'
+        : ''),
   );
   guard.start();
   let done = 0;
@@ -1916,13 +2244,15 @@ async function buildRun(ctx, opts, box) {
   try {
     // A boot storm: the machine came up minutes ago. Nothing is scanned or embedded; the rows stay as they were.
     if (earlyStop) throw new GuardStop(earlyStop);
-    for (const src of sources) {
+    for (const src of ordered) {
       done++;
       guard.step('scan', done, sources.length);
       guard.assertOk();
       if (opts.onProgress) opts.onProgress({ phase: 'scan', done: done, total: sources.length, id: src.path });
       const srcKey = conversations.sourceKey(src);
       const prev = byKey[srcKey];
+      let outcome = 'done';
+      let marked = false;
       try {
         // Fast path BEFORE parsing: an unchanged file keeps its id and hash by definition, so a
         // no-op build is a stat() per source instead of re-reading every transcript. A row from
@@ -1957,6 +2287,36 @@ async function buildRun(ctx, opts, box) {
           // A collision: reusing the row would point two paths at ONE chunk file. Fall through
           // to the full parse so this source gets its own chunk file under the new id.
         }
+        // A big transcript still being written waits: it changes again in minutes and would be read in full.
+        if (liveSkipBytes > 0 && (src.size || 0) > liveSkipBytes && clock() - (src.mtimeMs || 0) < liveSkipMs) {
+          outcome = 'deferred';
+          deferSource(src, srcKey, prev, 'live');
+          continue;
+        }
+        // The same unchanged file was in hand when KILLED_GIVE_UP runs died: leave it out until it changes.
+        const led = scanState.deferred[srcKey];
+        if (
+          led &&
+          led.reason === 'killed' &&
+          led.attempts >= KILLED_GIVE_UP &&
+          led.size === src.size &&
+          led.mtimeMs === src.mtimeMs
+        ) {
+          outcome = 'deferred';
+          deferSource(src, srcKey, prev, 'killed', led.attempts + ' runs died while reading it');
+          continue;
+        }
+        if ((src.size || 0) >= HEAVY_SOURCE_BYTES) {
+          scanState.current = {
+            key: srcKey,
+            pid: process.pid,
+            startedAt: new Date(clock()).toISOString(),
+            size: src.size,
+            mtimeMs: src.mtimeMs,
+            app: src.app || null,
+          };
+          marked = writeScanState(ctx, scanState);
+        }
         const conv = conversations.load(ctx, src, opts);
         if (Array.isArray(conv.warnings) && conv.warnings.length) {
           conv.warnings.forEach((w) => pushCapped(report.warnings, w, report, 'warningsDropped'));
@@ -1964,6 +2324,7 @@ async function buildRun(ctx, opts, box) {
         const bytes = conv.messages.reduce((n, m) => n + Buffer.byteLength(m.text || ''), 0);
         if (!conv.messages.length) {
           report.empty++;
+          emptyKeys.add(srcKey);
           if (prev && prev.id && !next[prev.id]) {
             removedIds.add(prev.id);
             pendingDeletes.push(prev.id);
@@ -2042,12 +2403,24 @@ async function buildRun(ctx, opts, box) {
           pendingEnsureTokens.push(id);
           continue;
         }
-        const prepared = profanityFilterObj ? await profanityFilterObj.prepare(conv) : null;
+        if (activeClassifier) {
+          const file = classifyCachePath(ctx, srcKey);
+          cur = {
+            startedAt: clock(),
+            savedAt: clock(),
+            file: file,
+            cache: fs.existsSync(file) ? readClassifyCache(file, activeModelId, activeModelHash) : new Map(),
+            dirty: false,
+          };
+        }
+        const prepared = profanityFilterObj ? await prepareMasks(profanityFilterObj, conv, !!activeClassifier) : null;
         const convMask = prepared ? prepared.mask : profanityMask;
-        const maskedTitle = convMask && conv.title ? convMask(conv.title).text : conv.title;
-        const chunks = chunkConversation(conv, { mask: convMask });
+        const titleMask = prepared ? prepared.title : profanityMask;
+        const maskedTitle = titleMask && conv.title ? titleMask(conv.title).text : conv.title;
+        const chunks = chunkConversation(conv, prepared && prepared.of ? { maskOf: prepared.of } : { mask: convMask });
         if (!chunks.length) {
           report.empty++;
+          emptyKeys.add(srcKey);
           continue;
         }
         const maskedChunks = chunks.maskedChunks || 0;
@@ -2136,14 +2509,35 @@ async function buildRun(ctx, opts, box) {
         sinceScanFlush++;
         if (sinceScanFlush >= scanFlushSources || Date.now() - lastScanFlushMs >= SCAN_FLUSH_MS) flushScan();
       } catch (e) {
-        if (e instanceof GuardStop) throw e;
+        if (e instanceof GuardStop) {
+          outcome = 'stopped';
+          throw e;
+        }
+        if (e instanceof SourceDeferred) {
+          outcome = 'deferred';
+          deferSource(src, srcKey, prev, e.reason, e.message);
+          continue;
+        }
         report.skipped++;
+        unreadableKeys.add(srcKey);
         pushCapped(
           report.errors,
           { path: src.path, app: src.app, error: (e && e.message) || String(e) },
           report,
           'errorsDropped',
         );
+      } finally {
+        // Verdicts of a conversation that was put off or stopped are always kept; a finished one keeps them when
+        // it is long enough to be classified again soon (it grows).
+        if (cur) {
+          saveClassify(outcome !== 'done');
+          cur = null;
+        }
+        if (outcome === 'done') delete scanState.deferred[srcKey];
+        if (marked) {
+          scanState.current = null;
+          writeScanState(ctx, scanState);
+        }
       }
     }
   } catch (e) {
@@ -2233,6 +2627,91 @@ async function buildRun(ctx, opts, box) {
       next[id] = s;
     });
   }
+
+  // How much of what was discovered is in the index, and why the rest is not. A source counts as in the index when
+  // a row points at it (an older copy of a deferred source counts too; `deferred` says it is behind).
+  const rowKeys = new Set();
+  Object.keys(next).forEach((id) => {
+    const k = conversations.sourceKey(next[id]);
+    if (k) rowKeys.add(k);
+  });
+  const coverage = {
+    discovered: report.totalCandidates,
+    scanned: sources.length,
+    inIndex: 0,
+    deferred: deferredKeys.size,
+    missing: 0,
+    missingDeferred: 0,
+    unreadable: 0,
+    empty: 0,
+    notReached: 0,
+    truncated: sources.truncated || 0,
+    byApp: {},
+  };
+  for (const src of sources) {
+    const k = conversations.sourceKey(src);
+    if (rowKeys.has(k)) {
+      coverage.inIndex++;
+      continue;
+    }
+    const why = deferredKeys.has(k)
+      ? 'missingDeferred'
+      : unreadableKeys.has(k)
+        ? 'unreadable'
+        : emptyKeys.has(k)
+          ? 'empty'
+          : 'notReached';
+    coverage[why]++;
+    coverage.missing++;
+    const app = src.surface === 'subagent' ? (src.app || 'other') + ' (subagent)' : src.app || 'other';
+    const row = coverage.byApp[app] || (coverage.byApp[app] = { missing: 0 });
+    row.missing++;
+    row[why] = (row[why] || 0) + 1;
+  }
+  report.coverage = coverage;
+  if (coverage.missing) {
+    guard.log(
+      'not in the index: ' +
+        coverage.missing +
+        ' of ' +
+        sources.length +
+        ' (' +
+        coverage.missingDeferred +
+        ' deferred, ' +
+        coverage.unreadable +
+        ' unreadable, ' +
+        coverage.empty +
+        ' empty, ' +
+        coverage.notReached +
+        ' not reached yet)',
+    );
+  }
+  if (report.deferred) {
+    guard.log(
+      'deferred: ' +
+        report.deferred +
+        ' (' +
+        Object.keys(report.deferredReasons)
+          .map((r) => r + ' ' + report.deferredReasons[r])
+          .join(', ') +
+        ')',
+    );
+  }
+  // Ledger entries of sources that are no longer there go with a full discovery; a filtered one cannot tell.
+  if (!(opts.apps && opts.apps.length) && !opts.limitSources && !sources.truncated) {
+    Object.keys(scanState.deferred).forEach((k) => {
+      if (!discoveredKeys.has(k)) delete scanState.deferred[k];
+    });
+  }
+  scanState.lastRun = {
+    at: new Date(clock()).toISOString(),
+    filter: opts.apps && opts.apps.length ? opts.apps.slice() : null,
+    stopped: scanStop ? scanStop.reason : null,
+    parsed: report.indexed,
+    reused: report.reused,
+    deferredReasons: Object.assign({}, report.deferredReasons),
+    coverage: coverage,
+  };
 
   // Changed conversations were staged while scanning. Stage the missing token sidecars of reused
   // ones now, BEFORE acquiring meta.lock, so that tokenization and disk writes do not hold it; the
@@ -2327,6 +2806,8 @@ async function buildRun(ctx, opts, box) {
     removedIds: removedIds,
     metaLockTimeoutMs: opts.metaLockTimeoutMs,
   });
+  // The ledger of what was put off goes to disk with the index it describes (a failed commit keeps the old one).
+  if (initialWrote) writeScanState(ctx, scanState);
   if (!initialWrote) {
     cleanupStagedFiles();
     report.ok = false;
@@ -2665,10 +3146,12 @@ function status(ctx, opts) {
   const profanityModel =
     profanityFilter === 'on' ? _profanity.normalizeModelId(_config.get(ctx, 'conv.profanityModel')) : 'off';
   const meta = readMeta(ctx);
+  const scan = scanSummary(ctx);
   if (!meta)
     return {
       exists: false,
       dir: dirOf(ctx),
+      scan: scan,
       sources: 0,
       chunks: 0,
       candidateSources: 0,
@@ -2748,6 +3231,40 @@ function status(ctx, opts) {
     profanityModel: profanityModel,
     profanityMasked: countProfanityMasked(meta.sources),
     profanityModelMasked: countProfanityModelMasked(meta.sources),
+    scan: scan,
+  };
+}
+
+// The last scan's coverage and what is still put off, for `conv status`: discovered sources, how many are in the
+// index, and why the others are not. Null before the first scan that wrote it.
+function scanSummary(ctx) {
+  const st = readScanState(ctx);
+  if (!st.lastRun && !Object.keys(st.deferred).length) return null;
+  const pending = { total: 0 };
+  Object.keys(st.deferred).forEach((k) => {
+    const r = st.deferred[k].reason;
+    pending.total++;
+    pending[r] = (pending[r] || 0) + 1;
+  });
+  const run = st.lastRun || {};
+  const cov = run.coverage || {};
+  return {
+    at: run.at || null,
+    filter: run.filter || null,
+    stopped: run.stopped || null,
+    discovered: cov.discovered || 0,
+    scanned: cov.scanned || 0,
+    inIndex: cov.inIndex || 0,
+    missing: cov.missing || 0,
+    deferred: cov.deferred || 0,
+    missingDeferred: cov.missingDeferred || 0,
+    unreadable: cov.unreadable || 0,
+    empty: cov.empty || 0,
+    notReached: cov.notReached || 0,
+    truncated: cov.truncated || 0,
+    byApp: cov.byApp || {},
+    deferredReasons: run.deferredReasons || {},
+    pending: pending,
   };
 }
 
@@ -3555,6 +4072,9 @@ export {
   forget,
   build,
   makeLoadPacer,
+  scanStatePath,
+  readScanState,
+  classifyCachePath,
   catalog,
   status,
   backgroundStatus,

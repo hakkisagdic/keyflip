@@ -9504,6 +9504,8 @@ async function convBuild(ctx, rest, embedDefault) {
       print(style.dim(text));
     },
     background: background,
+    // SIGTERM (the daemon's timeout) or Ctrl-C saves what was scanned; the next run resumes.
+    stopOnSignal: true,
     force: rest.indexOf('--force') !== -1,
     forceImages: rest.indexOf('--force-images') !== -1,
     rebuildProfanity: rest.indexOf('--rebuild-profanity') !== -1,
@@ -9519,6 +9521,25 @@ async function convBuild(ctx, rest, embedDefault) {
   report.ms = Date.now() - t0;
   return report;
 }
+const CONV_DEFER_WHY = {
+  live: 'still being written',
+  slow: 'over the per-conversation time budget, continues next run',
+  killed: 'a run died while reading it',
+};
+function convGapText(c) {
+  const parts = [];
+  if (c.missingDeferred) parts.push(c.missingDeferred + ' deferred');
+  if (c.unreadable) parts.push(c.unreadable + ' unreadable');
+  if (c.empty) parts.push(c.empty + ' empty');
+  if (c.notReached) parts.push(c.notReached + ' not reached yet');
+  return (
+    c.missing +
+    ' of ' +
+    (c.scanned || c.discovered || 0) +
+    ' discovered' +
+    (parts.length ? ' (' + parts.join(', ') + ')' : '')
+  );
+}
 function convReportText(ctx, r) {
   const s = r.stats || {};
   const parts = [
@@ -9529,6 +9550,7 @@ function convReportText(ctx, r) {
     r.empty + ' empty',
     r.skipped + ' skipped',
   ];
+  if (r.deferred) parts.push(r.deferred + ' deferred');
   if (r.rechunk) parts.push(r.rechunk + ' re-chunked (disk disagreed with the index)');
   if (r.errorsDropped || r.warningsDropped) {
     parts.push((r.errorsDropped || 0) + ' error(s) and ' + (r.warningsDropped || 0) + ' warning(s) not listed');
@@ -9553,6 +9575,15 @@ function convReportText(ctx, r) {
   line += '\n' + style.dim(parts.join(' · ') + ' · ' + fmtBytes(s.bytes || 0) + ' · ' + (r.ms / 1000).toFixed(1) + 's');
   if (r.stopped) {
     line += '\n' + style.warn('Stopped early: ' + r.stopped.message);
+  }
+  if (r.deferred) {
+    const why = Object.keys(r.deferredReasons || {})
+      .map((k) => r.deferredReasons[k] + ' ' + (CONV_DEFER_WHY[k] || k))
+      .join(', ');
+    line += '\n' + style.dim('Deferred to a later run: ' + r.deferred + ' (' + why + ')');
+  }
+  if (r.coverage && r.coverage.missing) {
+    line += '\n' + style.dim('Not in the index yet: ' + convGapText(r.coverage));
   }
   if (r.backgroundEmbed && (r.backgroundEmbed.started || r.backgroundEmbed.alreadyRunning)) {
     line +=
@@ -9752,6 +9783,39 @@ async function cmdConv(ctx, rest) {
         ' messages',
     );
     print('  ' + (s.chunks || 0) + ' chunks · ' + fmtBytes(s.bytes || 0));
+    if (st.scan) {
+      const sc = st.scan;
+      print(
+        '  sources (last scan ' +
+          (sc.at ? convWhen(sc.at) + ' ago' : 'unknown') +
+          (sc.filter ? ', --app ' + sc.filter.join(',') : '') +
+          (sc.stopped ? ', stopped: ' + sc.stopped : '') +
+          '): ' +
+          sc.discovered +
+          ' discovered · ' +
+          sc.inIndex +
+          ' in the index · ' +
+          sc.missing +
+          ' not' +
+          (sc.truncated ? ' · ' + sc.truncated + ' over the discovery budget' : ''),
+      );
+      if (sc.missing) print('    ' + style.warn('not in the index: ' + convGapText(sc)));
+      if (sc.pending.total) {
+        print(
+          '    ' +
+            style.dim(
+              'deferred: ' +
+                sc.pending.total +
+                ' (' +
+                Object.keys(sc.pending)
+                  .filter((k) => k !== 'total')
+                  .map((k) => sc.pending[k] + ' ' + (CONV_DEFER_WHY[k] || k))
+                  .join(', ') +
+                ')',
+            ),
+        );
+      }
+    }
     print('  profanity filter: ' + st.profanityFilter + ' · ' + (st.profanityMasked || 0) + ' chunk(s) masked');
     print(
       '  profanity model:  ' +

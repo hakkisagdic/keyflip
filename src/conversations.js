@@ -801,7 +801,7 @@ function parseGeminiTranscript(text, src, opts) {
   const conv = makeConv({
     id: 'gemini:' + (src.idHint || geminiSessionId(src.path)),
     app: 'gemini',
-    surface: 'cli',
+    surface: src.surface || 'cli',
     title: src.title || null,
     cwd: (opts && opts.cwd) || null,
     createdAt: messages.length ? messages[0].ts : null,
@@ -1463,7 +1463,8 @@ function foreignSources(ctx) {
         : crypto.createHash('sha1').update(f.path).digest('hex').slice(0, 12);
     const src = statSource(file, kind, {
       app: f.tool,
-      surface: gemini || commandCode || copilot || grok ? 'cli' : 'local',
+      // Antigravity's ACP server, IDE and root folder write the CLI's transcript layout; the surface says which.
+      surface: gemini ? f.surface || 'cli' : commandCode || copilot || grok ? 'cli' : 'local',
       idHint: idHint,
       tool: f.tool,
       title: title,

@@ -40,7 +40,19 @@ const SESSION_SOURCES = [
     // log/, snapshot/, tool-output/ and repos/ sit beside the session store and hold no chats.
     dirs: [{ base: '.local/share/opencode', match: /\.jsonl?$/, skipDir: /^(log|snapshot|tool-output|repos)$/ }],
   },
-  { tool: 'gemini', dirs: [{ base: '.gemini/antigravity-cli', match: /transcript\.jsonl$/ }] },
+  // Antigravity writes the same `brain/<session>/.system_generated/logs/transcript.jsonl` layout from
+  // each of its front ends: the CLI, the ACP agent server, the IDE and the older root folder. All four
+  // are read; `antigravity-backup` is a copy of the root folder and stays out (it would list every chat
+  // twice). `surface` tells the four apart in `conv list`.
+  {
+    tool: 'gemini',
+    dirs: [
+      { base: '.gemini/antigravity-cli', match: /^transcript\.jsonl$/, surface: 'cli' },
+      { base: '.gemini/antigravity-acp', match: /^transcript\.jsonl$/, surface: 'acp' },
+      { base: '.gemini/antigravity-ide', match: /^transcript\.jsonl$/, surface: 'ide' },
+      { base: '.gemini/antigravity', match: /^transcript\.jsonl$/, surface: 'app' },
+    ],
+  },
   { tool: 'copilot', dirs: [{ base: '.copilot/session-state', match: /^events\.jsonl$/ }] },
   { tool: 'grok', dirs: [{ base: '.grok/sessions', match: /^chat_history\.jsonl$/ }] },
   // Qoder CLI keeps Claude-Code-shaped transcripts at ~/.qoder/projects/<key>/<sessionId>.jsonl
@@ -100,10 +112,12 @@ function walkFind(dir, matchRe, budget, out, skipDirRe, skipFileRe) {
 function discover(ctx) {
   const home = (ctx && ctx.home) || _os.homedir();
   const out = [];
-  const add = function (tool, p) {
+  const add = function (tool, p, surface) {
     try {
       const st = fs.statSync(p);
-      out.push({ tool: tool, path: p, mtime: st.mtime.toISOString() });
+      const row = { tool: tool, path: p, mtime: st.mtime.toISOString() };
+      if (surface) row.surface = surface;
+      out.push(row);
     } catch (e) {
       /* vanished */
     }
@@ -122,7 +136,7 @@ function discover(ctx) {
       const found = [];
       walkFind(path.join(home, d.base), d.match, budget, found, d.skipDir, d.skipFile);
       found.forEach(function (p) {
-        add(src.tool, p);
+        add(src.tool, p, d.surface);
       });
     });
   });

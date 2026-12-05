@@ -335,6 +335,27 @@ SCHEMA['conv.maxRunMinutes'] = {
   max: 10080,
   help: 'Wall-clock limit for one `conv index` run in minutes: it saves its progress and exits cleanly, the next run resumes (0 = no limit).',
 };
+SCHEMA['conv.liveSkipMb'] = {
+  type: 'int',
+  default: 100,
+  min: 0,
+  max: 1048576,
+  help: 'A transcript bigger than this many MB that was written in the last conv.liveSkipMinutes is still being written: `conv index` defers it to a later run and counts it as deferred (0 = never defer).',
+};
+SCHEMA['conv.liveSkipMinutes'] = {
+  type: 'int',
+  default: 10,
+  min: 0,
+  max: 1440,
+  help: 'How recently a big transcript must have been written to count as live for conv.liveSkipMb (minutes).',
+};
+SCHEMA['conv.maxSourceMinutes'] = {
+  type: 'int',
+  default: 10,
+  min: 0,
+  max: 1440,
+  help: 'Time budget for one conversation inside `conv index`: a source still being classified after this many minutes is deferred, its finished part is kept on disk, and the next run continues it (0 = no budget).',
+};
 SCHEMA['conv.maxLoadFactor'] = {
   type: 'float',
   default: 1.5,
