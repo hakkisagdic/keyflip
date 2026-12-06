@@ -13,6 +13,7 @@ import {
   createFilter,
   maskProfanity,
   profanitySignature,
+  trLower,
 } from '../src/profanity.js';
 
 const TURKISH_PROFANITY_CASES = [
@@ -192,4 +193,52 @@ test('user profanity.json supports add and allow overrides and updates profanity
   // Malformed JSON is ignored safely without throwing
   fs.writeFileSync(path.join(dir, 'profanity.json'), '{not-valid-json');
   assert.strictEqual(maskProfanity('bu bok işi', { configDir: dir }).text, 'bu […] işi');
+});
+
+function refLower(s) {
+  return String(s || '')
+    .toLocaleLowerCase('tr-TR')
+    .replace(/\u0307/g, '');
+}
+
+test('trLower matches tr-TR locale output across BMP, tricky words, and random strings', function () {
+  // (a) Every BMP code point as a one-character string
+  for (let cp = 0; cp <= 0xffff; cp++) {
+    const ch = String.fromCharCode(cp);
+    assert.strictEqual(trLower(ch), refLower(ch), 'BMP U+' + cp.toString(16).toUpperCase().padStart(4, '0'));
+  }
+
+  // (b) Specific Turkish, combining-dot, titlecase, Greek final-sigma, and non-string inputs
+  const samples = [
+    'ISPARTA',
+    'İstanbul',
+    'ığdır',
+    'I\u0307',
+    'Iİıi',
+    'ÇAĞRI',
+    'ŞÖYLE',
+    'ǅ',
+    'ΑΣ',
+    '',
+    null,
+    undefined,
+    123,
+  ];
+  for (const sample of samples) {
+    assert.strictEqual(trLower(sample), refLower(sample), 'sample ' + JSON.stringify(sample));
+  }
+
+  // (c) 2,000 deterministic random strings drawn from that alphabet
+  const alphabet = [...new Set(samples.filter((x) => typeof x === 'string' && x.length > 0).join(''))];
+  let seed = 0x20261207;
+  const next = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed;
+  };
+  for (let i = 0; i < 2000; i++) {
+    const len = (next() % 20) + 1;
+    let str = '';
+    for (let j = 0; j < len; j++) str += alphabet[next() % alphabet.length];
+    assert.strictEqual(trLower(str), refLower(str), 'random[' + i + '] ' + JSON.stringify(str));
+  }
 });

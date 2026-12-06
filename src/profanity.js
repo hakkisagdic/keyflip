@@ -55,11 +55,12 @@ const WORD_MEMO_TOKEN_MAX = 48;
 const HAS_LEET_RE = /[013457@$!]/;
 const LETTERS_ONLY_RE = /^\p{L}+$/u;
 const PHRASE_SEP_RE = /\s+/g;
+const TR_LOCALE_LOWER_RE = /[I\u0130]|\u0307/;
 
 function trLower(s) {
-  return String(s || '')
-    .toLocaleLowerCase('tr-TR')
-    .replace(/\u0307/g, '');
+  const t = String(s || '');
+  if (!TR_LOCALE_LOWER_RE.test(t)) return t.toLowerCase();
+  return t.toLocaleLowerCase('tr-TR').replace(/\u0307/g, '');
 }
 
 function foldI(s) {
@@ -690,4 +691,5 @@ export {
   splitSentences,
   classifyOffensive,
   normalizeModelId,
+  trLower,
 };
