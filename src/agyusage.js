@@ -5,7 +5,7 @@
 // into the active capture's meta.json.
 import { spawn } from 'child_process';
 import { withUserBin } from './exec.js';
-import { activeSlug, liveSlug, writeLastUsage } from './antigravity.js';
+import { liveSlug, writeLastUsage } from './antigravity.js';
 
 const AGY_TIMEOUT_MS = 60000;
 

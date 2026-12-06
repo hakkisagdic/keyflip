@@ -88,13 +88,6 @@ function detectActiveOrg(ctx) {
 // "saltysalt", 1003, 16), IV = 16 spaces; password lives in the login Keychain
 // ("Claude Safe Storage"/"Claude Key"). We only use this to identify WHICH
 // account the app is signed into — nothing decrypted is ever written or printed.
-function isV10(b64) {
-  try {
-    return Buffer.from(String(b64), 'base64').slice(0, 3).toString() === 'v10';
-  } catch (e) {
-    return false;
-  }
-}
 // v10 (macOS/Chromium) or v11 (Windows) encrypted-value prefix.
 function isEncBlob(b64) {
   try {
