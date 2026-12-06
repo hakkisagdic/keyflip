@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import { spawn } from 'child_process';
 import * as lock from '../src/lock.js';
+import { pidAlive } from '../src/pid.js';
 import { tmpdir } from './helpers.js';
 
 test('acquire creates the lock and release removes it', async function () {
@@ -85,4 +87,39 @@ test('release() only deletes the lock if it still carries our token (no cross-de
   assert.ok(fs.existsSync(path.join(dir, '.lock')), "another owner's lock survives our release");
   const info = JSON.parse(fs.readFileSync(path.join(dir, '.lock'), 'utf8'));
   assert.strictEqual(info.token, 'someone-else');
+});
+
+// ---- pidAlive ------------------------------------------------------------------------------
+
+test('pidAlive: pid 0, negative, non-integer and missing values are dead', function () {
+  [0, -1, NaN, 1.5, null, undefined, ''].forEach(function (v) {
+    assert.strictEqual(pidAlive(v), false, String(v));
+  });
+});
+
+test('pidAlive: a live pid, as number or decimal string, is alive', function () {
+  assert.strictEqual(pidAlive(process.pid), true);
+  assert.strictEqual(pidAlive(String(process.pid)), true);
+});
+
+test('pidAlive: a pid that just exited is dead', async function () {
+  const child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
+  await new Promise(function (resolve) {
+    child.on('close', resolve);
+  });
+  assert.strictEqual(pidAlive(child.pid), false);
+});
+
+test('pidAlive: EPERM means alive but not ours', function () {
+  const real = process.kill;
+  process.kill = function () {
+    const e = new Error('nope');
+    e.code = 'EPERM';
+    throw e;
+  };
+  try {
+    assert.strictEqual(pidAlive(12345), true);
+  } finally {
+    process.kill = real;
+  }
 });

@@ -26,6 +26,7 @@ import * as selfbin from './selfbin.js';
 import * as _keyflipd from './keyflipd.js';
 import { atomicWrite } from './fsutil.js';
 import { run as execRun } from './exec.js';
+import { pidAlive } from './pid.js';
 
 const LABEL = 'dev.keyflip.agent';
 const STATE_FILE = 'agent-state.json';
@@ -458,14 +459,6 @@ async function writeSummary(ctx, p, out, o) {
 
 // ---- the loop ---------------------------------------------------------------------------------------
 
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return !!e && e.code === 'EPERM';
-  }
-}
 
 /**
  * The loop. opts: once (one tick), intervalMs, signal (AbortSignal, tests), tick (deps for tick).

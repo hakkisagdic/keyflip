@@ -14,6 +14,7 @@ import * as config from './config.js';
 import * as secretscan from './secretscan.js';
 import * as secretpaths from './secretpaths.js';
 import * as fsutil from './fsutil.js';
+import { pidAlive } from './pid.js';
 
 const SCHEMA_VERSION = 1;
 const WRITES_DIR = 'writes';
@@ -161,16 +162,6 @@ function isSecretTarget(targetPath) {
 
 // ---- locking -------------------------------------------------------------------------------
 
-function pidAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return false;
-  try {
-    process.kill(n, 0);
-    return true;
-  } catch (e) {
-    return Boolean(e && e.code === 'EPERM');
-  }
-}
 
 function reclaimLockFile(file, expectedRaw) {
   const claim = file + '.reclaim-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');

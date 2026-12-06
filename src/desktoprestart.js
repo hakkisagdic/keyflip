@@ -33,6 +33,7 @@ import * as _journal from './kfagent/journal.js';
 import * as _ui from './kfagent/ui.js';
 import * as _desktopnotice from './desktopnotice.js';
 import * as _desktopresume from './desktopresume.js';
+import { pidAlive } from './pid.js';
 
 const PENDING_FILE = '.desktop-restart.json';
 // `source` on an account action: the desktop app's own quota raised it (autoswitch.js), so `revalidate`
@@ -91,14 +92,6 @@ function cfg(ctx, key, dflt) {
   }
 }
 
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return !!(e && e.code === 'EPERM');
-  }
-}
 
 // ---- detectors -------------------------------------------------------------------------------
 

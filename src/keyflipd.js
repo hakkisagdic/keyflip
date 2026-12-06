@@ -40,6 +40,7 @@ import * as selfbin from './selfbin.js';
 import * as needshuman from './needshuman.js';
 import { atomicWrite } from './fsutil.js';
 import { run as execRun } from './exec.js';
+import { pidAlive } from './pid.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LABEL = 'dev.keyflip.daemon';
@@ -216,15 +217,6 @@ function foldedReason(ctx, label) {
   );
 }
 
-function pidAlive(pid) {
-  if (!pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return !!e && e.code === 'EPERM';
-  }
-}
 
 /** The parts this daemon runs: daemon.parts, plus the optional ones `daemon start` folded in. */
 function partNames(ctx) {

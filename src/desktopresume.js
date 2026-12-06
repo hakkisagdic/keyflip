@@ -5,6 +5,7 @@ import path from 'path';
 import * as _appsessions from './appsessions.js';
 import * as _guard from './kfagent/guard.js';
 import * as _journal from './kfagent/journal.js';
+import { pidAlive } from './pid.js';
 
 const RESUME_TEXT_KEY = 'resume_prompt';
 const ALLOWED_KEYS = ['sessionId', 'cliSessionId', 'title', 'cwd'];
@@ -172,14 +173,6 @@ function findPromptInputNode(tree) {
   );
 }
 
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return !!(e && e.code === 'EPERM');
-  }
-}
 
 function defaultReadSessionStatus(ctx, session) {
   if (!ctx || !ctx.home || !session) return 'unknown';

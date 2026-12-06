@@ -15,6 +15,7 @@ import * as _config from '../config.js';
 import * as _journal from './journal.js';
 import * as _rules from './rules.js';
 import * as _switchgate from '../switchgate.js';
+import { pidAlive } from '../pid.js';
 
 const STEPS = ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify', 'resume', 'close'];
 
@@ -27,14 +28,6 @@ function cfg(ctx, key, dflt) {
   }
 }
 
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return !!(e && e.code === 'EPERM');
-  }
-}
 
 function sleep(ms) {
   return new Promise(function (resolve) {

@@ -24,6 +24,7 @@ import * as _fsutil from './fsutil.js';
 import * as _config from './config.js';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
+import { pidAlive } from './pid.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -1062,14 +1063,6 @@ function clearCooldowns(ctx, name) {
   });
 }
 
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e && e.code === 'EPERM';
-  }
-}
 
 // Is THIS proxy still the one listening on its recorded port? Guards against PID
 // reuse: a bare pidAlive() could match an unrelated process that inherited the

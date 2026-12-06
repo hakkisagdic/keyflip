@@ -28,6 +28,7 @@ import { redact } from './redact.js';
 import * as ledger from './ledger.js';
 import * as selfbin from './selfbin.js';
 import * as _keyflipd from './keyflipd.js';
+import { pidAlive } from './pid.js';
 
 const TOOLS = ['claude', 'claude-desktop', 'kiro', 'agy', 'qoder', 'cursor', 'codex', 'chatgpt', 'script', 'other'];
 const LABEL = 'dev.keyflip.runner';
@@ -214,15 +215,7 @@ function ledgerJob(ctx, kind, rec, extra) {
 
 // ---- processes --------------------------------------------------------------------------------------
 
-function alive(pid) {
-  if (!(pid > 0)) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return !!(e && e.code === 'EPERM');
-  }
-}
+const alive = pidAlive;
 function groupAlive(pgid) {
   if (!(pgid > 1)) return false;
   try {

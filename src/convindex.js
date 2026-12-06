@@ -36,6 +36,7 @@ import * as _profanityModel from './profanity-model.js';
 import * as _convscrub from './convscrub.js';
 import * as _convraw from './convraw.js';
 import * as _gzlines from './gzlines.js';
+import { pidAlive } from './pid.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -453,16 +454,6 @@ function emptyMeta() {
 
 // ---- background embedding lock & worker ----------------------------------------------------
 
-function pidAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return false;
-  try {
-    process.kill(n, 0);
-    return true;
-  } catch (e) {
-    return e && e.code === 'EPERM';
-  }
-}
 
 function embedLockExpired(raw, staleMs) {
   if (!raw || typeof raw !== 'object') return true;

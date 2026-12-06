@@ -47,6 +47,7 @@ import * as _accountdir from './accountdir.js';
 import * as _dupcred from './dupcred.js';
 import * as _ledger from './ledger.js';
 import { atomicWrite } from './fsutil.js';
+import { pidAlive } from './pid.js';
 
 const RECS = ['take more', 'normal', 'slow down', 'rest', 'unknown'];
 const STRATEGIES = ['pace', 'use-it-or-lose-it'];
@@ -195,14 +196,6 @@ function writeState(ctx, st) {
 
 // An attached run (`keyflip run --account … --attach`) is not a runner job: its reservation carries the
 // process id and counts as a running job for as long as that process lives.
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return !!(e && e.code === 'EPERM');
-  }
-}
 
 function pruneState(st, nowMs, s, alive) {
   const isAlive = alive || pidAlive;

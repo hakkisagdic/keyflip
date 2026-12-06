@@ -24,6 +24,7 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import { atomicWrite } from './fsutil.js';
+import { pidAlive } from './pid.js';
 
 const BACKUP_PREFIX = 'claude-code-sessions-';
 const BACKUPS_TO_KEEP = 5;
@@ -111,15 +112,6 @@ function uniquePath(base) {
   let n = 1;
   while (fs.existsSync(p)) p = base + '.' + n++;
   return p;
-}
-function pidAlive(pid) {
-  if (!pid || !isFinite(pid)) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e && e.code === 'EPERM';
-  }
 }
 
 // Every keyflip instance user-data dir that could carry a Claude store. We read the pid file

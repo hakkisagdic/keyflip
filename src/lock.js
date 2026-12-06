@@ -16,6 +16,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { pidAlive } from './pid.js';
 
 // A guard is held only for a re-read and a remove (microseconds). One whose owner died is reclaimed at
 // once; one held this long by a live pid is presumed stuck (pid reused), like the lock's own staleMs.
@@ -23,14 +24,6 @@ const GUARD_STALE_MS = 5 * 60 * 1000;
 // Guards of guards (a remover that died holding a guard whose own remover died ...) are followed this deep.
 const GUARD_DEPTH = 3;
 
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e && e.code === 'EPERM';
-  } // EPERM = alive but not ours
-}
 
 function delay(ms) {
   return new Promise(function (r) {

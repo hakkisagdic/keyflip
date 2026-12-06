@@ -9,6 +9,7 @@
 import { run } from './exec.js';
 import _fs from 'fs';
 import _path from 'path';
+import { pidAlive } from './pid.js';
 
 let _testStopped = false;
 
@@ -463,14 +464,6 @@ function openClaude(p) {
 // Structured detection of live Claude Code sessions from the PID files Claude
 // itself writes (~/.claude/sessions/<pid>.json) — tells us WHICH instances are
 // running (pid, cwd, entrypoint) with real liveness, unlike ps|grep.
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e && e.code === 'EPERM';
-  }
-}
 function claudeInstances(home) {
   const fs = _fs;
   const path = _path;
