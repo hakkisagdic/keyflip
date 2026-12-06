@@ -6,13 +6,19 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
 import * as core from '../src/core.js';
 import * as dupcred from '../src/dupcred.js';
 import * as pace from '../src/pace.js';
 import * as login from '../src/login.js';
 import * as profiles from '../src/profiles.js';
 import * as ledger from '../src/ledger.js';
-import { makeCtx, writeClaude } from './helpers.js';
+import { FileStore } from '../src/stores/index.js';
+import { makeCtx, writeClaude, homeEnv } from './helpers.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
 
 const NOW = Date.UTC(2026, 11, 4, 20, 0, 0);
 
@@ -28,8 +34,14 @@ function longLived(tok) {
 }
 
 // yahoo owns token Y; freeskynet's saved login is a copy of Y (the state found on 4 Dec 2026).
-function twinsCtx() {
+function twinsCtx(opts) {
   const ctx = makeCtx();
+  if (opts && opts.fileStore) {
+    ctx.store = new FileStore({
+      credsFilePath: ctx.credsFilePath,
+      profileCredDir: path.join(ctx.configDir, 'creds'),
+    });
+  }
   ['yahoo', 'freeskynet', 'other'].forEach(function (n) {
     profiles.write(ctx.configDir, {
       name: n,
@@ -146,4 +158,27 @@ test('the switch dry run is BLOCKED for a duplicate credential, and the desktop 
     { surfaces: { cli: false, app: true, browser: false, only: true } },
   );
   assert.notStrictEqual(app.mode, 'refuse');
+});
+
+test('list --json names the credential owner in duplicateOf without overwriting profile-level duplicates', function () {
+  const ctx = twinsCtx({ fileStore: true });
+  profiles.write(ctx.configDir, {
+    name: 'other-copy',
+    email: 'other@example.com',
+    oauthAccount: { emailAddress: 'other@example.com', accountUuid: 'u-other-copy' },
+  });
+  ctx.store.setProfile('other-copy', longLived('Y'));
+
+  const r = spawnSync(process.execPath, [BIN, 'list', '--json'], {
+    encoding: 'utf8',
+    env: homeEnv(ctx.home),
+  });
+  assert.strictEqual(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  const byName = Object.fromEntries(out.accounts.map((a) => [a.name, a]));
+  assert.strictEqual(byName.freeskynet.duplicateOf, 'yahoo');
+  assert.strictEqual(byName.yahoo.duplicateOf, null);
+  assert.strictEqual(byName.other.duplicateOf, null);
+  assert.strictEqual(byName['other-copy'].duplicateOf, 'other');
+  assert.doesNotMatch(r.stdout, /sk-ant|AbCdEf/, 'no token value in list --json output');
 });

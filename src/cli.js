@@ -19548,6 +19548,12 @@ async function cmdList(ctx, rest) {
 
   const refreshState = oauth.readRefreshState(ctx);
   if (JSON_MODE) {
+    let dupRefusals;
+    try {
+      dupRefusals = _dupcred.refusals(ctx) || {};
+    } catch {
+      dupRefusals = {};
+    }
     jsonOut({
       accounts: list.map(function (e) {
         const web = browserFor(e.name);
@@ -19566,7 +19572,7 @@ async function cmdList(ctx, rest) {
           activeCli: !!e.active,
           activeApp: e.name === appActive,
           enabled: e.enabled !== false,
-          duplicateOf: e.duplicateOf || null,
+          duplicateOf: e.duplicateOf || (dupRefusals[e.name] && dupRefusals[e.name].owner) || null,
           usage: infos ? (infos[e.name] && infos[e.name].usage) || null : undefined,
           usageStatus: infos ? (infos[e.name] && infos[e.name].status) || null : undefined,
           usageReadAt: infos ? (infos[e.name] && infos[e.name].readAt) || null : undefined,
