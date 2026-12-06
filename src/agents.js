@@ -72,7 +72,7 @@ function walk(dir, budget, out) {
   let ents;
   try {
     ents = fs.readdirSync(dir, { withFileTypes: true });
-  } catch (e) {
+  } catch {
     return;
   }
   for (let i = 0; i < ents.length && budget.left > 0; i++) {
@@ -100,7 +100,7 @@ function collectAgentMemory(ctx, opts) {
       let st;
       try {
         st = fs.statSync(abs);
-      } catch (e) {
+      } catch {
         return;
       }
       const files = [];
@@ -112,7 +112,7 @@ function collectAgentMemory(ctx, opts) {
         let content;
         try {
           content = fs.readFileSync(f, 'utf8');
-        } catch (e) {
+        } catch {
           return;
         }
         out.push({ agent: a.id, rel: path.relative(home, f), content: content });
@@ -154,7 +154,7 @@ function mergeAgentMemory(ctx, list, opts) {
       fsutil.atomicWrite(dest, m.content);
       if (exists) overwritten++;
       else added++;
-    } catch (e) {
+    } catch {
       skipped++;
     }
   });
@@ -166,7 +166,7 @@ function presentAgents(ctx) {
     return a.roots.some(function (r) {
       try {
         return fs.existsSync(path.join(ctx.home, r));
-      } catch (e) {
+      } catch {
         return false;
       }
     });
@@ -186,7 +186,7 @@ function installedAgents(ctx) {
     return paths.some(function (r) {
       try {
         return fs.existsSync(path.join(ctx.home, r));
-      } catch (e) {
+      } catch {
         return false;
       }
     });
@@ -213,7 +213,7 @@ function collectAgentConfig(ctx, opts) {
       try {
         if (!fs.statSync(abs).isFile()) return;
         raw = fs.readFileSync(abs, 'utf8');
-      } catch (e) {
+      } catch {
         return;
       }
       const red = secretscan.redactConfig(raw); // count = secrets present, regardless of mode
@@ -263,7 +263,7 @@ function mergeAgentConfig(ctx, list, opts) {
       fsutil.atomicWrite(dest, safe);
       if (exists) overwritten++;
       else added++;
-    } catch (e) {
+    } catch {
       skipped++;
     }
   });
@@ -275,7 +275,7 @@ function presentAgentConfig(ctx) {
     return a.files.some(function (r) {
       try {
         return fs.existsSync(path.join(ctx.home, r));
-      } catch (e) {
+      } catch {
         return false;
       }
     });

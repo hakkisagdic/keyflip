@@ -77,14 +77,14 @@ function redactOutbound(input) {
   let text;
   try {
     text = JSON.stringify(input);
-  } catch (e) {
+  } catch {
     return {};
   }
   const red = secretscan.redactJson(text);
   if (!red) return {};
   try {
     return JSON.parse(red.text);
-  } catch (e) {
+  } catch {
     return {};
   }
 }
@@ -160,7 +160,7 @@ function extractFirstJsonObject(text) {
         const candidate = s.slice(start, i + 1);
         try {
           return JSON.parse(candidate);
-        } catch (e) {
+        } catch {
           return null;
         }
       }
@@ -193,7 +193,7 @@ async function callGemini(apiKey, prompt, deps) {
     timer = setTimeout(function () {
       try {
         ac.abort();
-      } catch (e) {
+      } catch {
         /* noop */
       }
     }, timeoutMs);
@@ -207,7 +207,7 @@ async function callGemini(apiKey, prompt, deps) {
       body: JSON.stringify(body),
       signal: signal,
     });
-  } catch (e) {
+  } catch {
     if (timer) clearTimeout(timer);
     return null; // network error / timeout / abort
   }
@@ -227,7 +227,7 @@ async function callGemini(apiKey, prompt, deps) {
     }
     if (!text) return null;
     return extractFirstJsonObject(text);
-  } catch (e) {
+  } catch {
     return null;
   }
 }
@@ -307,7 +307,7 @@ async function propose(ctx, intent, deps) {
   let modelObj;
   try {
     modelObj = await callGemini(apiKey, prompt, deps);
-  } catch (e) {
+  } catch {
     // callGemini is already fail-closed, but belt-and-suspenders: never throw.
     modelObj = null;
   }

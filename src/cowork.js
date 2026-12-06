@@ -19,7 +19,7 @@ function toIso(t) {
   if (typeof t === 'number') {
     try {
       return new Date(t).toISOString();
-    } catch (e) {
+    } catch {
       return null;
     }
   }
@@ -30,7 +30,7 @@ function readIndex(file) {
   let j;
   try {
     j = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (e) {
+  } catch {
     return null;
   }
   if (!j || !j.sessionId) return null;
@@ -60,7 +60,7 @@ function list(ctx, opts) {
   let accts;
   try {
     accts = fs.readdirSync(root);
-  } catch (e) {
+  } catch {
     return [];
   }
   // Only <accountUuid>/<orgUuid>/ folders hold sessions; the store also has app bookkeeping
@@ -70,7 +70,7 @@ function list(ctx, opts) {
     let orgs;
     try {
       orgs = fs.readdirSync(adir);
-    } catch (e) {
+    } catch {
       return;
     }
     orgs.filter(isAccountDirName).forEach(function (o) {
@@ -78,7 +78,7 @@ function list(ctx, opts) {
       let files;
       try {
         files = fs.readdirSync(odir);
-      } catch (e) {
+      } catch {
         return;
       }
       files.forEach(function (f) {

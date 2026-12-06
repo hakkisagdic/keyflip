@@ -269,7 +269,7 @@ function readUsageCache(ctx) {
         if (e && typeof e === 'object' && !Array.isArray(e)) out[name] = e;
       });
     }
-  } catch (e) {
+  } catch {
     /* missing / corrupt -> nothing known */
   }
   return out;
@@ -454,7 +454,7 @@ function predict(ctx, name, opts) {
   if (!samples) {
     try {
       samples = _history.readUsage(ctx);
-    } catch (e) {
+    } catch {
       samples = [];
     }
     samples = (samples || []).filter(function (s) {
@@ -511,7 +511,7 @@ function readHead(file, maxBytes) {
   let fd;
   try {
     fd = fs.openSync(file, 'r');
-  } catch (e) {
+  } catch {
     return null;
   }
   try {
@@ -525,12 +525,12 @@ function readHead(file, maxBytes) {
       read += n;
     }
     return { text: buf.slice(0, read).toString('utf8'), truncated: size > maxBytes };
-  } catch (e) {
+  } catch {
     return null;
   } finally {
     try {
       fs.closeSync(fd);
-    } catch (e2) {
+    } catch {
       /* ignore */
     }
   }
@@ -560,7 +560,7 @@ function scanUsage(text, bucket, prices) {
       let j;
       try {
         j = JSON.parse(line);
-      } catch (e) {
+      } catch {
         return;
       }
       const m = j && j.message;
@@ -612,7 +612,7 @@ function attribute(ctx, opts) {
   let rows;
   try {
     rows = sessions.list(ctx, { limit: maxSessions });
-  } catch (e) {
+  } catch {
     rows = [];
   }
 
@@ -640,7 +640,7 @@ function attribute(ctx, opts) {
     bucket.sessions++;
     try {
       bucket.messages += transcript.parse(head.text).counts.messages;
-    } catch (e) {
+    } catch {
       /* ignore */
     }
     scanUsage(head.text, bucket, prices);

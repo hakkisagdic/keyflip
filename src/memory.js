@@ -41,7 +41,7 @@ function list(ctx) {
   let files;
   try {
     files = fs.readdirSync(dir);
-  } catch (e) {
+  } catch {
     return [];
   }
   return files
@@ -52,7 +52,7 @@ function list(ctx) {
       let st;
       try {
         st = fs.statSync(path.join(dir, f));
-      } catch (e) {
+      } catch {
         st = {};
       }
       return {
@@ -70,14 +70,14 @@ function list(ctx) {
 function read(ctx, key) {
   try {
     return fs.readFileSync(path.join(store(ctx), safeKey(key) + '.md'), 'utf8');
-  } catch (e) {
+  } catch {
     return null;
   }
 }
 function has(ctx, key) {
   try {
     return fs.existsSync(path.join(store(ctx), safeKey(key) + '.md'));
-  } catch (e) {
+  } catch {
     return false;
   }
 }
@@ -85,7 +85,7 @@ function remove(ctx, key) {
   try {
     fs.rmSync(path.join(store(ctx), safeKey(key) + '.md'), { force: true });
     return true;
-  } catch (e) {
+  } catch {
     return false;
   }
 }

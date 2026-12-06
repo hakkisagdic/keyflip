@@ -63,14 +63,14 @@ function statePath(ctx) {
 function readState(ctx) {
   try {
     return fsutil.readJsonForWrite(statePath(ctx)) || {};
-  } catch (e) {
+  } catch {
     return {};
   }
 }
 function writeState(ctx, obj) {
   try {
     fsutil.atomicWrite(statePath(ctx), JSON.stringify(obj, null, 2), 0o600);
-  } catch (e) {
+  } catch {
     /* best-effort */
   }
 }
@@ -232,7 +232,7 @@ function applyExec(ctx, cmd, opts) {
   if (opts.bus) {
     try {
       publishResult(ctx, opts.bus, cmd, result);
-    } catch (e) {
+    } catch {
       /* best-effort */
     }
   }
@@ -351,7 +351,7 @@ function aggregate(ctx, b, opts) {
     fleet.readFleet(ctx, b).forEach(function (s) {
       nameById[s.machineId] = s.name;
     });
-  } catch (e) {
+  } catch {
     /* names are cosmetic */
   }
   const out = [];
@@ -361,7 +361,7 @@ function aggregate(ctx, b, opts) {
     let expect;
     try {
       expect = resultName(obj.id);
-    } catch (e) {
+    } catch {
       return;
     }
     if (expect !== n) return; // filename must match the claimed id (binding)

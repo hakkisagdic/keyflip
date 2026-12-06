@@ -240,7 +240,7 @@ function unarchiveSession(ctx, project, sessionId) {
   for (const from of restored) {
     try {
       fs.rmSync(from);
-    } catch (e) {
+    } catch {
       /* ignore */
     }
   }
@@ -274,14 +274,14 @@ function listArchived(ctx) {
   let projs;
   try {
     projs = fs.readdirSync(root);
-  } catch (e) {
+  } catch {
     return out;
   }
   projs.forEach(function (p) {
     let files;
     try {
       files = fs.readdirSync(path.join(root, p));
-    } catch (e) {
+    } catch {
       return;
     }
     files.forEach(function (f) {
@@ -289,7 +289,7 @@ function listArchived(ctx) {
       let st;
       try {
         st = fs.statSync(path.join(root, p, f));
-      } catch (e) {
+      } catch {
         return;
       }
       if (!st.isFile()) return;

@@ -167,7 +167,7 @@ function read(ctx) {
     const st = fs.statSync(file);
     if (!st.isFile() || st.size > MAX_CACHE_BYTES) return null;
     return validate(JSON.parse(fs.readFileSync(file, 'utf8')));
-  } catch (e) {
+  } catch {
     return null;
   }
 }
@@ -181,7 +181,7 @@ function overlay(ctx) {
   let st;
   try {
     st = fs.statSync(file);
-  } catch (e) {
+  } catch {
     _memo.delete(file);
     return null;
   }
@@ -261,7 +261,7 @@ async function refresh(ctx, opts) {
   let text;
   try {
     text = await res.text();
-  } catch (e) {
+  } catch {
     return { ok: false, error: 'could not read the response body' };
   }
   if (Buffer.byteLength(text, 'utf8') > MAX_BYTES) {
@@ -274,7 +274,7 @@ async function refresh(ctx, opts) {
   let raw;
   try {
     raw = JSON.parse(text);
-  } catch (e) {
+  } catch {
     return { ok: false, error: 'the response is not JSON' };
   }
   const built = buildRows(raw);
@@ -330,7 +330,7 @@ function clear(ctx) {
     fs.rmSync(cachePath(ctx), { force: true });
     _memo.delete(cachePath(ctx));
     return true;
-  } catch (e) {
+  } catch {
     return false;
   }
 }
