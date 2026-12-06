@@ -1678,8 +1678,9 @@ keyflip ledger query --since 2h --kind switch
   (`dev.keyflip.daemon`, or `dev.keyflip.runner` on its own): `Interactive` by
   default, `keyflip config set runner.processType standard|background` for a
   lower priority. It applies at the next `keyflip daemon start` / `keyflip run
-  install`; jobs already running keep running in their old class until they
-  end, and `keyflip doctor` shows when the installed class differs.
+  install` (both refuse while runner jobs are running unless `--force`); any job
+  that survives keeps running in its old class until it ends, and `keyflip doctor`
+  shows when the installed class differs.
 - A job is in a **critical section** when it was started with `--critical`, when
   its `--critical-lock` file exists and was made by its process tree (the pid in
   the lock, or created after the job started), or after `run critical enter`.

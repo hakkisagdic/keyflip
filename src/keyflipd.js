@@ -859,6 +859,101 @@ function processTypeInPlist(text) {
   return m ? m[1].trim() : null;
 }
 
+const RUNNER_JOB_ID_RE = /^j-\d{8}-\d{6}-[0-9a-f]{6}$/;
+
+function groupAlive(pgid) {
+  if (!(pgid > 1)) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === 'EPERM');
+  }
+}
+
+/**
+ * Live runner jobs from <configDir>/runner/jobs/ without importing runner.js (avoids circular deps).
+ * Used to guard launchd reloads of dev.keyflip.daemon and dev.keyflip.runner.
+ */
+function runningRunnerJobs(ctx, opts) {
+  opts = opts || {};
+  const runnerDir = path.join(ctx.configDir, 'runner');
+  const jobsDir = path.join(runnerDir, 'jobs');
+  let files;
+  try {
+    files = fs.readdirSync(jobsDir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  files.forEach(function (f) {
+    const m = /^(j-[0-9a-f-]+)\.json$/.exec(f);
+    if (!m || !RUNNER_JOB_ID_RE.test(m[1])) return;
+    let rec;
+    try {
+      rec = JSON.parse(fs.readFileSync(path.join(jobsDir, f), 'utf8'));
+    } catch {
+      return;
+    }
+    if (!rec || typeof rec !== 'object' || rec.id !== m[1]) return;
+    if (rec.state === 'running') {
+      const isUp =
+        typeof opts.alive === 'function'
+          ? opts.alive(rec)
+          : (rec.pid > 0 && pidAlive(rec.pid)) || (rec.pgid > 1 && groupAlive(rec.pgid));
+      if (isUp) out.push(rec);
+    } else if (rec.state === 'queued') {
+      if (fs.existsSync(path.join(runnerDir, 'queue', rec.id + '.json'))) out.push(rec);
+    }
+  });
+  out.sort(function (a, b) {
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+  return out;
+}
+
+/** One-line summary of a running runner job for refusal messages. */
+function formatRunningJob(j) {
+  return (
+    j.id +
+    '  ' +
+    j.state +
+    '  ' +
+    (j.owner || '-') +
+    (j.label ? ' [' + j.label + ']' : '') +
+    '  pid=' +
+    (j.pid || '-')
+  );
+}
+
+/** Standard refusal result when reloading launchd while runner jobs are active. */
+function runningJobsRefusal(label, jobs) {
+  return {
+    ok: false,
+    reason: 'running-jobs',
+    detail:
+      jobs.length +
+      ' runner job(s) are currently running; reloading ' +
+      label +
+      ' can drop running jobs. Wait for them to finish or re-run with --force:\n' +
+      jobs
+        .map(function (j) {
+          return '  ' + formatRunningJob(j);
+        })
+        .join('\n'),
+    jobs: jobs.map(function (j) {
+      return {
+        id: j.id,
+        state: j.state,
+        owner: j.owner || null,
+        label: j.label || null,
+        pid: j.pid || null,
+        pgid: j.pgid || null,
+      };
+    }),
+  };
+}
+
 function buildPlist(c, opts) {
   opts = opts || {};
   const prog = [c.exec]
@@ -892,6 +987,9 @@ function buildPlist(c, opts) {
     '    <key>KeepAlive</key><true/>\n' +
     '    <key>ThrottleInterval</key><integer>30</integer>\n' +
     '    <key>ExitTimeOut</key><integer>30</integer>\n' +
+    // keyflipd stops its own parts cleanly on SIGTERM; AbandonProcessGroup keeps launchd from reaping
+    // detached runner jobs when the daemon itself restarts or reloads.
+    '    <key>AbandonProcessGroup</key><true/>\n' +
     // The runner is one of this daemon's parts: its jobs inherit this class (see PROCESS_TYPES).
     '    <key>ProcessType</key><string>' +
     plistProcessType(opts.processType) +
@@ -943,6 +1041,10 @@ function start(ctx, opts) {
   const folded = ((prev && prev.folded) || []).slice();
   const extra = ((prev && prev.extraParts) || []).slice();
   const want = partNames(ctx);
+  if (!opts.force && (want.indexOf('runner') !== -1 || fs.existsSync(plistPath(home)))) {
+    const liveJobs = runningRunnerJobs(ctx, opts);
+    if (liveJobs.length) return runningJobsRefusal(LABEL, liveJobs);
+  }
   const toUnload = [];
   Object.keys(PARTS).forEach(function (name) {
     const part = PARTS[name];
@@ -1200,6 +1302,9 @@ export {
   processTypeOf,
   plistProcessType,
   processTypeInPlist,
+  runningRunnerJobs,
+  formatRunningJob,
+  runningJobsRefusal,
   start,
   stop,
   status,

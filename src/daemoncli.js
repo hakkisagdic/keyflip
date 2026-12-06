@@ -3,7 +3,7 @@ import * as d from './keyflipd.js';
 import * as needshuman from './needshuman.js';
 
 const USAGE = [
-  'usage: keyflip daemon start              install dev.keyflip.daemon and fold the separate jobs into it',
+  'usage: keyflip daemon start [--force]    install dev.keyflip.daemon and fold the separate jobs into it',
   '       keyflip daemon stop               unload it and load the folded jobs again',
   '       keyflip daemon status [--json]    every part, its state and last run; the open "needs human" notices',
   '       keyflip daemon logs [part] [-n N] the daemon log, or one part log (' + Object.keys(d.PARTS).join(', ') + ')',
@@ -44,7 +44,8 @@ async function daemonCli(ctx, rest, io, deps) {
     return;
   }
   if (sub === 'start') {
-    const r = d.start(ctx, deps.launchd || {});
+    const force = rest.indexOf('--force') !== -1;
+    const r = d.start(ctx, Object.assign({}, deps.launchd || {}, force ? { force: true } : {}));
     if (asJson) return out(r);
     if (!r.ok) return io.fail('could not start keyflipd: ' + (r.detail || r.reason));
     io.print('keyflipd installed and loaded: ' + r.label);

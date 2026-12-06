@@ -597,7 +597,7 @@ SCHEMA['runner.processType'] = {
   type: 'enum',
   values: ['interactive', 'standard', 'background'],
   default: 'interactive',
-  help: 'launchd ProcessType of the job that carries the runner (dev.keyflip.daemon, or dev.keyflip.runner on its own); every runner job inherits it. standard/background run jobs at a lower priority (PRI 20 or less). Takes effect at the next `keyflip daemon start` / `keyflip run install`; jobs already running keep the old class until they end.',
+  help: 'launchd ProcessType of the job that carries the runner (dev.keyflip.daemon, or dev.keyflip.runner on its own); every runner job inherits it. standard/background run jobs at a lower priority (PRI 20 or less). Takes effect at the next `keyflip daemon start` / `keyflip run install` (both refuse while runner jobs are running unless --force); any job that survives keeps its old class until it ends.',
 };
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
