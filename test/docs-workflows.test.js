@@ -174,3 +174,16 @@ test('README.tr.md Yayınlama section mirrors publish.yml flow and package.json 
   assert.doesNotMatch(section, /@[a-z0-9._-]+\/keyflip/i);
   assert.match(section, new RegExp('npm publish --access public\\s+#\\s*' + escapeRegExp(pkg.name) + '\\b'));
 });
+
+test('README.md and README.tr.md state the package.json engines.node minimum version', function () {
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  const match = /^>=\s*(\d+)/.exec(String(pkg.engines?.node ?? ''));
+  assert.ok(match, `package.json engines.node must start with ">=<number>", got: ${pkg.engines?.node}`);
+  const expected = `Node.js ≥ ${match[1]}`;
+
+  for (const doc of ['README.md', 'README.tr.md']) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, doc), 'utf8');
+    assert.ok(content.includes(expected), `${doc} must contain "${expected}"`);
+    assert.strictEqual(content.includes('Node.js ≥ 18'), false, `${doc} must not contain "Node.js ≥ 18"`);
+  }
+});
