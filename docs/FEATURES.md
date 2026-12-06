@@ -109,7 +109,6 @@ and commit `keyflip: setup` / `keyflip: onboard` to the config repo), and `refre
 | cli | `keyflip antigravity / agy [...]` | Antigravity CLI capture and switch. | none (refresh tests only touch its strategy entry) | `untested` |
 | cli | `keyflip instance / inst [...]` | APFS-cloned per-account app copies. | instance-integration (12), doctor | `partly-tested` — launch/focus/kill/enable-all untested. One clone (kiro/kiro-2) exists, stopped, with a stale pid. |
 | cli | `keyflip claude-profiles / clp` | Compatibility alias onto instances. | none | `untested` |
-| src | `src/claude-profiles.js` | Older per-account Desktop profile manager. | none | `dead` — nothing imports it. |
 
 ## Conversations, sessions and memory (CLI)
 
