@@ -1,7 +1,8 @@
 // FAB-2914 D4: the completeness check (`keyflip conv verify`). Before a vendor store is ever cleaned, the
 // keyflip index must provably hold what each source holds. For every discovered source this compares what
 // the source holds now with what the index keeps:
-//   * the main index: a row for it, its chunk file intact, the same message count;
+//   * the main index: a row for it, its chunk file intact, the same message count, and (when read
+//     again, e.g. `--deep`) the same message content hash when the row stores one;
 //   * images: the set of image hashes (as a fingerprint) the source holds = the set its chunks name, and
 //     every one of them is a file in the image store;
 //   * the raw layer (when conv.raw is on): every raw item the source yields (tool inputs and outputs,
@@ -11,7 +12,7 @@
 // those records were made from these very bytes. Every other source is read again (read-only: nothing is
 // written to the index, the image store or the source). `deep` reads every source again.
 //
-// The result names conversations by id (and the file's base name) and counts; it never carries text.
+// The result names conversations by id (and the file's base name), counts and short hash prefixes; it never carries text.
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -29,6 +30,7 @@ const GAP_KINDS = [
   'unreadable', // the source could not be read
   'chunks', // the row's chunk file is missing or not the one the row describes
   'messages', // the source holds a different number of messages than the index
+  'content', // the source's content hash differs from the index's stored hash
   'images', // the source's image hashes differ from the ones the index names
   'image-store', // an image the source holds is not in the image store
   'raw', // raw items the raw layer does not hold
@@ -280,6 +282,10 @@ function checkSource(ctx, idx, src, opts) {
   if (msgs !== idxMsgs) {
     kinds.push('messages');
     detail.messages = { source: msgs, index: idxMsgs };
+  }
+  if (typeof row.hash === 'string' && row.hash && typeof conv.hash === 'string' && conv.hash !== row.hash) {
+    kinds.push('content');
+    detail.content = { source: conv.hash.slice(0, 12), index: row.hash.slice(0, 12) };
   }
   const named = chunksOk ? chunkImages(ctx, row.id) : new Map();
   const srcFp = fingerprint(srcImages);

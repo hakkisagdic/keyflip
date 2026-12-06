@@ -144,8 +144,8 @@ function run(h, args) {
 function json(r) {
   return JSON.parse(r.stdout.trim().split('\n').filter(Boolean).pop());
 }
-function index(h) {
-  const r = run(h, ['conv', 'index', '--no-embed']);
+function index(h, extra) {
+  const r = run(h, ['conv', 'index', '--no-embed'].concat(extra || []));
   assert.strictEqual(r.status, 0, r.stderr + r.stdout);
   return r;
 }
@@ -355,6 +355,89 @@ test('K9: a big transcript still being written counts as deferred, not as held',
   const gap = r.gaps.find((g) => g.id === 'claude:local:' + SID);
   assert.ok(gap && gap.kinds.includes('deferred'));
   assert.strictEqual(gap.deferred, 'live');
+});
+
+test('K9: conv verify --deep catches same-size content edits with restored mtime', function () {
+  const h = home();
+  fs.appendFileSync(
+    mainPath(h),
+    lines([
+      user(6, SID, [{ type: 'text', text: 'check the quasarfennel reading' }]),
+      assistant(7, SID, [{ type: 'text', text: 'Reading noted.' }]),
+    ]),
+  );
+  const pinned = new Date('2026-03-01T10:00:00.000Z');
+  fs.utimesSync(mainPath(h), pinned, pinned);
+  index(h);
+  assert.strictEqual(verify(h).status, 0);
+  assert.strictEqual(verify(h, ['--deep']).status, 0);
+
+  const st = fs.statSync(mainPath(h));
+  const orig = fs.readFileSync(mainPath(h), 'utf8');
+  const edited = orig.replace('quasarfennel', 'quasarfennez');
+  assert.strictEqual(Buffer.byteLength(edited, 'utf8'), Buffer.byteLength(orig, 'utf8'));
+  fs.writeFileSync(mainPath(h), edited);
+  fs.utimesSync(mainPath(h), st.atime, st.mtime);
+
+  const stAfter = fs.statSync(mainPath(h));
+  assert.strictEqual(stAfter.size, st.size);
+  assert.strictEqual(stAfter.mtimeMs, st.mtimeMs);
+
+  // Fast path (no --deep) stays unchanged.
+  const fast = verify(h);
+  assert.strictEqual(fast.status, 0);
+  assert.strictEqual(json(fast).verify.ok, true);
+
+  // --deep detects the content hash mismatch without leaking message text.
+  const deep = verify(h, ['--deep']);
+  assert.strictEqual(deep.status, 1, deep.stdout + deep.stderr);
+  const r = json(deep).verify;
+  assert.strictEqual(r.ok, false);
+  const gap = r.gaps.find((g) => g.id === 'claude:local:' + SID);
+  assert.ok(gap, JSON.stringify(r.gaps));
+  assert.ok(gap.kinds.includes('content'), JSON.stringify(gap));
+  assert.ok(gap.content && typeof gap.content.source === 'string' && gap.content.source.length === 12);
+  assert.ok(typeof gap.content.index === 'string' && gap.content.index.length === 12);
+  assert.notStrictEqual(gap.content.source, gap.content.index);
+  assert.ok(!deep.stdout.includes('quasarfennel') && !deep.stdout.includes('quasarfennez'));
+
+  const human = run(h, ['conv', 'verify', '--deep']);
+  assert.strictEqual(human.status, 1);
+  assert.ok(human.stdout.includes('content'));
+  assert.ok(!human.stdout.includes('quasarfennel') && !human.stdout.includes('quasarfennez'));
+
+  // Re-indexing with --force clears the content gap.
+  index(h, ['--force']);
+  const afterForce = verify(h, ['--deep']);
+  assert.strictEqual(afterForce.status, 0, afterForce.stdout + afterForce.stderr);
+  assert.strictEqual(json(afterForce).verify.ok, true);
+});
+
+test('K9: conv verify --deep skips content check for legacy rows without a string hash', function () {
+  const h = home();
+  const pinned = new Date('2026-03-01T10:00:00.000Z');
+  fs.utimesSync(mainPath(h), pinned, pinned);
+  index(h);
+
+  const metaPath = path.join(h, '.config', 'keyflip', 'conv-index', 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  delete meta.sources['claude:local:' + SID].hash;
+  meta.sources['claude:subagent:' + SID + ':' + AGENT].hash = null;
+  fs.writeFileSync(metaPath, JSON.stringify(meta));
+
+  const st = fs.statSync(mainPath(h));
+  const orig = fs.readFileSync(mainPath(h), 'utf8');
+  const edited = orig.replace('lighthouse', 'lighthousz');
+  assert.strictEqual(Buffer.byteLength(edited, 'utf8'), Buffer.byteLength(orig, 'utf8'));
+  fs.writeFileSync(mainPath(h), edited);
+  fs.utimesSync(mainPath(h), st.atime, st.mtime);
+
+  const deep = verify(h, ['--deep']);
+  assert.strictEqual(deep.status, 0, deep.stdout + deep.stderr);
+  const v = json(deep).verify;
+  assert.strictEqual(v.ok, true);
+  assert.strictEqual(v.gaps.length, 0);
+  assert.strictEqual(v.totals.read, 2);
 });
 
 // ---- K10: archive that stays readable, and only when verify is green -------------------------
