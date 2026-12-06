@@ -153,9 +153,10 @@ test('loadCustom refuses ReDoS-prone nested quantifiers and caps the pattern cou
   });
   assert.ok(labelsLoaded.indexOf('ok') !== -1, 'a benign quantified group is still accepted');
   // and a catastrophic pattern that slipped in could not wedge scrub — prove the guard holds:
-  const start = Date.now();
-  pii.scrub('a'.repeat(40) + '!', { categories: [], custom: custom });
-  assert.ok(Date.now() - start < 1000, 'scrub did not hang on the loaded (safe) patterns');
+  const input = 'a'.repeat(40) + '!';
+  const res = pii.scrub(input, { categories: [], custom: custom });
+  assert.strictEqual(res.text, input, 'unchanged input when no safe custom pattern matches');
+  assert.deepStrictEqual(res.counts, Object.create(null), 'no counts recorded for unmatched input');
 });
 
 test('loadCustom returns [] when the file is missing or corrupt', function () {

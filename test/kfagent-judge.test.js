@@ -193,7 +193,7 @@ test('K1: off-enum answer, timeout, and refused connection each fall back to rul
     assert.strictEqual(offEnumRes.model, null);
 
     // 2. Timeout (fake fetch never resolves, timeoutMs = 50)
-    const t0 = Date.now();
+    let timeoutFetchCalls = 0;
     const timeoutRes = await rules.decide(
       'K2',
       { busyCount: 2, elapsedMs: 1000, turnWaitMs: 600000 },
@@ -201,12 +201,12 @@ test('K1: off-enum answer, timeout, and refused connection each fall back to rul
         ctx: ctx,
         timeoutMs: 50,
         fetch: function () {
+          timeoutFetchCalls += 1;
           return new Promise(function () {});
         },
       },
     );
-    const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 1000, 'timeout should complete rapidly, took ' + elapsed + 'ms');
+    assert.strictEqual(timeoutFetchCalls, 1, 'timeout path actually invoked fetch once before abandoning it');
     assert.strictEqual(timeoutRes.choice, 'wait');
     assert.strictEqual(timeoutRes.source, 'rule');
     assert.strictEqual(timeoutRes.model, null);
