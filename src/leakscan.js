@@ -97,13 +97,13 @@ function filterRepoAvailable(runner) {
   try {
     const a = r('git', ['filter-repo', '--version']);
     if (a && a.code === 0) return true;
-  } catch (e) {
+  } catch {
     /* try the standalone name */
   }
   try {
     const b = r('git-filter-repo', ['--version']);
     return !!(b && b.code === 0);
-  } catch (e) {
+  } catch {
     return false;
   }
 }
@@ -338,7 +338,7 @@ function applyScrub(ctx, leaks, opts) {
     };
   try {
     fs.chmodSync(plan.bundle, 0o600);
-  } catch (e) {
+  } catch {
     /* best-effort: the bundle is already outside the repo */
   }
   // 1b. A backup that cannot be read back is not a backup. Prove it before destroying the original.
@@ -387,7 +387,7 @@ function keepsakeAudit(ctx, memory) {
     let raw;
     try {
       raw = fs.readFileSync(r.file, 'utf8');
-    } catch (e) {
+    } catch {
       return;
     }
     const kinds = secretscan.scanLabeled(raw);
@@ -410,7 +410,7 @@ function keepsakeScrub(ctx, memory) {
     let raw;
     try {
       raw = fs.readFileSync(l.file, 'utf8');
-    } catch (e) {
+    } catch {
       return;
     }
     const shaped = secretscan.redactShapes(raw);
@@ -418,7 +418,7 @@ function keepsakeScrub(ctx, memory) {
     try {
       fs.writeFileSync(l.file + '.pre-scrub', raw, { mode: 0o600 });
       fs.writeFileSync(l.file, lined.text, { mode: 0o600 });
-    } catch (e) {
+    } catch {
       return;
     }
     files.push(l.key);
@@ -440,7 +440,7 @@ function keepsakeCopies(ctx, memory) {
   let names;
   try {
     names = fs.readdirSync(dir);
-  } catch (e) {
+  } catch {
     return { dir: dir, files: files };
   }
   names
@@ -452,7 +452,7 @@ function keepsakeCopies(ctx, memory) {
       let bytes = 0;
       try {
         bytes = fs.statSync(path.join(dir, f)).size;
-      } catch (e) {
+      } catch {
         /* keep 0 */
       }
       files.push({ key: key, keepsake: path.join(dir, key + '.md'), copy: path.join(dir, f), bytes: bytes });
@@ -475,7 +475,7 @@ function dropKeepsakeCopies(ctx, memory) {
     let redacted;
     try {
       redacted = fs.readFileSync(f.keepsake, 'utf8');
-    } catch (e) {
+    } catch {
       kept.push({ key: f.key, reason: 'the keepsake itself is gone — the copy is the only version left' });
       return;
     }

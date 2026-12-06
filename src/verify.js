@@ -62,7 +62,7 @@ function tokenCheck(label, blob, opts) {
   let d;
   try {
     d = JSON.parse(blob);
-  } catch (e) {
+  } catch {
     return check(label, 'fail', 'the stored credential is not parseable JSON');
   }
   const o = (d && d.claudeAiOauth) || {};
@@ -126,7 +126,7 @@ function checkCliToken(ctx, name, opts) {
   let blob;
   try {
     blob = store.getProfile(name);
-  } catch (e) {
+  } catch {
     blob = null;
   }
   const c = tokenCheck('cli token (stored)', blob, opts);
@@ -154,7 +154,7 @@ function checkLiveCliToken(ctx, opts) {
   let blob;
   try {
     blob = (opts.store || ctx.store).getLive();
-  } catch (e) {
+  } catch {
     blob = null;
   }
   return tokenCheck('cli token (live)', blob, opts);
@@ -171,7 +171,7 @@ function checkAppTokenCache(ctx, name) {
     appauth.KEYS.forEach(function (k) {
       if (typeof o[k] === 'string' && o[k]) keys.push(k);
     });
-  } catch (e) {
+  } catch {
     return check('app token cache', 'fail', 'app/' + name + '.json is not readable JSON');
   }
   if (!keys.length) return check('app token cache', 'fail', 'capture exists but holds no token key');
@@ -195,7 +195,7 @@ function sessionCookieInfo(dbPath, opts) {
   const tmp = path.join(os.tmpdir(), 'keyflip-verify-' + process.pid + '-' + Date.now() + '.db');
   try {
     fs.copyFileSync(dbPath, tmp);
-  } catch (e) {
+  } catch {
     return null;
   }
   try {
@@ -218,12 +218,12 @@ function sessionCookieInfo(dbPath, opts) {
       if (ms && (best === null || ms > best)) best = ms;
     });
     return { rows: rows, best: best };
-  } catch (e) {
+  } catch {
     return null;
   } finally {
     try {
       fs.rmSync(tmp, { force: true });
-    } catch (e) {
+    } catch {
       /* ignore */
     }
   }
@@ -328,7 +328,7 @@ function checkLive(ctx, name, opts) {
         return null;
       }
     )(ctx);
-  } catch (e) {
+  } catch {
     liveEmail = null;
   }
   const want = profiles.email(ctx.configDir, name);

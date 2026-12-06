@@ -117,7 +117,7 @@ function walkTree(dir, rel, cb, depth) {
   let entries;
   try {
     entries = fs.readdirSync(path.join(dir, rel), { withFileTypes: true });
-  } catch (e) {
+  } catch {
     return;
   }
   entries.forEach(function (e) {
@@ -140,26 +140,26 @@ function readHead(abs, max) {
   let size;
   try {
     size = fs.statSync(abs).size;
-  } catch (e) {
+  } catch {
     return null;
   }
   if (!size) return Buffer.alloc(0);
   let fd;
   try {
     fd = fs.openSync(abs, 'r');
-  } catch (e) {
+  } catch {
     return null;
   }
   try {
     const buf = Buffer.alloc(Math.min(size, max));
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
     return buf.subarray(0, n);
-  } catch (e) {
+  } catch {
     return null;
   } finally {
     try {
       fs.closeSync(fd);
-    } catch (e) {
+    } catch {
       /* */
     }
   }
@@ -216,7 +216,7 @@ function linkProblem(dir) {
     let raw;
     try {
       raw = fs.readlinkSync(abs);
-    } catch (err) {
+    } catch {
       raw = '';
     }
     const resolved = path.resolve(path.dirname(abs), raw);
@@ -271,7 +271,7 @@ function readManifest(ctx) {
         e.targets = { claude: { dir: '.claude/skills', sha256: e.sha256 || null, mode: e.mode || 'copy' } };
     });
     return o;
-  } catch (e) {
+  } catch {
     return {};
   }
 }
@@ -312,7 +312,7 @@ function isDetected(ctx, t) {
   const home = path.join(ctx.home, parentOf(t.dir));
   try {
     return fs.existsSync(home);
-  } catch (e) {
+  } catch {
     return false;
   }
 }
@@ -434,7 +434,7 @@ function writeInstall(ctx, source, prepared, opts) {
         try {
           fs.symlinkSync(fs.realpathSync(d), dest, 'dir');
           mode = 'symlink';
-        } catch (e) {
+        } catch {
           copySkill(d, dest);
         }
       } else {
@@ -512,7 +512,7 @@ async function add(ctx, src, opts) {
     if (resolved.cleanup) {
       try {
         fs.rmSync(resolved.cleanup, { recursive: true, force: true });
-      } catch (e) {
+      } catch {
         /* */
       }
     }
@@ -690,7 +690,7 @@ async function sync(ctx, opts) {
       if (resolved.cleanup) {
         try {
           fs.rmSync(resolved.cleanup, { recursive: true, force: true });
-        } catch (err2) {
+        } catch {
           /* */
         }
       }
@@ -732,7 +732,7 @@ function remove(ctx, name, opts) {
     try {
       fs.rmSync(dest, { recursive: true, force: true });
       removed.push(id);
-    } catch (err) {
+    } catch {
       /* */
     }
     delete e.targets[id];

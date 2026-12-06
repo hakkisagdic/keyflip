@@ -32,7 +32,7 @@ function fingerprint(pubB64) {
       .digest('hex')
       .replace(/(..)/g, '$1:')
       .slice(0, 23);
-  } catch (e) {
+  } catch {
     return '?';
   }
 }
@@ -58,7 +58,7 @@ function decodeBeacon(buf) {
   let j;
   try {
     j = JSON.parse(String(buf));
-  } catch (e) {
+  } catch {
     return null;
   }
   if (!j || j.keyflip !== TAG || !j.id) return null;
@@ -79,20 +79,20 @@ function announce(me, opts) {
     if (timer) clearInterval(timer);
     try {
       sock.close();
-    } catch (e) {
+    } catch {
       /* ignore */
     }
   });
   sock.bind(function () {
     try {
       sock.setBroadcast(true);
-    } catch (e) {
+    } catch {
       /* multicast may be unavailable; the periodic send just no-ops */
     }
     const tick = function () {
       try {
         sock.send(msg, 0, msg.length, MCAST_PORT, MCAST_ADDR);
-      } catch (e) {
+      } catch {
         /* ignore */
       }
     };
@@ -106,7 +106,7 @@ function announce(me, opts) {
       timer = null;
       try {
         sock.close();
-      } catch (e) {
+      } catch {
         /* ignore */
       }
     },
@@ -130,7 +130,7 @@ function discover(opts) {
       done = true;
       try {
         sock.close();
-      } catch (e) {
+      } catch {
         /* ignore */
       }
       resolve(
@@ -149,11 +149,11 @@ function discover(opts) {
       sock.bind(MCAST_PORT, function () {
         try {
           sock.addMembership(MCAST_ADDR);
-        } catch (e) {
+        } catch {
           /* multicast may be unavailable on this interface */
         }
       });
-    } catch (e) {
+    } catch {
       finish();
       return;
     }

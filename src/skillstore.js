@@ -19,7 +19,7 @@ function readManifest(ctx) {
   try {
     const o = JSON.parse(fs.readFileSync(manifestPath(ctx), 'utf8'));
     return o && typeof o === 'object' ? o : {};
-  } catch (e) {
+  } catch {
     return {};
   }
 }
@@ -35,7 +35,7 @@ function findSkillDirs(root, depth) {
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch (e) {
+    } catch {
       return;
     }
     if (
@@ -80,7 +80,7 @@ function installFromDir(ctx, srcRoot, source, opts) {
     }
     try {
       fs.rmSync(target, { recursive: true, force: true });
-    } catch (e) {
+    } catch {
       /* */
     }
     let mode = 'copy';
@@ -88,7 +88,7 @@ function installFromDir(ctx, srcRoot, source, opts) {
       try {
         fs.symlinkSync(fs.realpathSync(d), target, 'dir');
         mode = 'symlink';
-      } catch (e) {
+      } catch {
         fs.cpSync(d, target, { recursive: true });
       }
     } else {
@@ -110,7 +110,7 @@ function extractArchive(file) {
   if (r.code !== 0) {
     try {
       fs.rmSync(tmp, { recursive: true, force: true });
-    } catch (e) {
+    } catch {
       /* */
     }
     throw new Error('could not extract ' + file + ' (need tar): ' + (r.stderr || r.code));
@@ -133,7 +133,7 @@ async function resolveSource(src, opts) {
   // local directory
   try {
     if (fs.statSync(src).isDirectory()) return { root: src, cleanup: null, source: 'dir:' + path.resolve(src) };
-  } catch (e) {
+  } catch {
     /* not a dir */
   }
   // local archive
@@ -158,7 +158,7 @@ async function resolveSource(src, opts) {
     const dir = extractArchive(tmpFile);
     try {
       fs.rmSync(dlDir, { recursive: true, force: true });
-    } catch (e) {
+    } catch {
       /* */
     }
     // codeload wraps everything in <repo>-<ref>/; descend into it (+ subdir)
@@ -168,7 +168,7 @@ async function resolveSource(src, opts) {
         return fs.statSync(path.join(dir, n)).isDirectory();
       });
       if (only.length === 1) inner = path.join(dir, only[0]);
-    } catch (e) {
+    } catch {
       /* */
     }
     if (gh.subdir) {
@@ -178,7 +178,7 @@ async function resolveSource(src, opts) {
       if (inner !== wrapRoot && inner.indexOf(wrapRoot + path.sep) !== 0) {
         try {
           fs.rmSync(dir, { recursive: true, force: true });
-        } catch (e) {
+        } catch {
           /* */
         }
         throw new Error('invalid subdir in ' + src + ' (path traversal)');
@@ -202,7 +202,7 @@ async function add(ctx, src, opts) {
     if (resolved.cleanup) {
       try {
         fs.rmSync(resolved.cleanup, { recursive: true, force: true });
-      } catch (e) {
+      } catch {
         /* */
       }
     }
@@ -223,7 +223,7 @@ function remove(ctx, name) {
   if (!m[name]) throw new Error("'" + name + "' was not installed by keyflip (refusing to remove it)");
   try {
     fs.rmSync(path.join(skillsDir(ctx), name), { recursive: true, force: true });
-  } catch (e) {
+  } catch {
     /* */
   }
   delete m[name];

@@ -161,7 +161,7 @@ function deleteSession(ctx, opts) {
     let st;
     try {
       st = fs.statSync(loc.file);
-    } catch (e) {
+    } catch {
       return { ok: false, reason: 'not-found' };
     }
     try {
@@ -186,7 +186,7 @@ function scrubSession(ctx, opts) {
   let raw;
   try {
     raw = fs.readFileSync(loc.file, 'utf8');
-  } catch (e) {
+  } catch {
     return { ok: false, reason: 'not-found' };
   }
   let pii;
@@ -207,7 +207,7 @@ function scrubSession(ctx, opts) {
     let obj;
     try {
       obj = JSON.parse(line);
-    } catch (e) {
+    } catch {
       return line;
     } // keep un-parseable lines verbatim
     const r = scrubVisible(obj, scrub);
@@ -216,7 +216,7 @@ function scrubSession(ctx, opts) {
     if (!r.total) return line; // no change -> keep original bytes (no reformat churn)
     try {
       return JSON.stringify(obj);
-    } catch (e) {
+    } catch {
       return line;
     }
   });
@@ -255,7 +255,7 @@ function editSession(ctx, opts) {
   let raw;
   try {
     raw = fs.readFileSync(loc.file, 'utf8');
-  } catch (e) {
+  } catch {
     return { ok: false, reason: 'not-found' };
   }
 
@@ -291,7 +291,7 @@ function editSession(ctx, opts) {
     let obj;
     try {
       obj = JSON.parse(events[index]);
-    } catch (e) {
+    } catch {
       return { ok: false, reason: 'unparseable' };
     }
     const replacement = op.replacement === undefined || op.replacement === null ? '[REDACTED]' : String(op.replacement);
@@ -299,7 +299,7 @@ function editSession(ctx, opts) {
     newLines = events.slice();
     try {
       newLines[index] = JSON.stringify(obj);
-    } catch (e) {
+    } catch {
       return { ok: false, reason: 'stringify-failed' };
     }
   }
