@@ -66,14 +66,6 @@ function hasSessionCookie(data) {
   });
 }
 
-function fileHasSessionCookie(file) {
-  try {
-    return hasSessionCookie(fs.readFileSync(file));
-  } catch (e) {
-    return false;
-  }
-}
-
 function parseOauth(blob) {
   if (!blob || typeof blob !== 'string') return null;
   try {
@@ -366,7 +358,6 @@ export {
   surfaceDir,
   stampOf,
   hasSessionCookie,
-  fileHasSessionCookie,
   cliCanRenew,
   cliVerdict,
   backup,

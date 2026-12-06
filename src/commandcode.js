@@ -68,14 +68,6 @@ function configPath(ctx) {
   return path.join(homeDir(ctx), 'config.json');
 }
 
-function mcpPath(ctx) {
-  return path.join(homeDir(ctx), 'mcp.json');
-}
-
-function projectsRoot(ctx) {
-  return path.join(homeDir(ctx), 'projects');
-}
-
 function surfaceRoot(ctx) {
   return path.join(ctx.configDir, 'surfaces', SURFACE);
 }
@@ -640,8 +632,6 @@ export {
   ENV_KEY,
   authPath,
   configPath,
-  mcpPath,
-  projectsRoot,
   surfaceRoot,
   accountDir,
   identityFromAuth,

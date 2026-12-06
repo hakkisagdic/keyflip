@@ -428,5 +428,4 @@ export {
   start,
   isLoopbackHost,
   sweep as _sweep,
-  countBlobs as _countBlobs,
 };

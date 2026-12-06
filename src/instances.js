@@ -692,21 +692,12 @@ function hasInstance(tool, accountSlug) {
   return fs.existsSync(instanceDir(tool, accountSlug));
 }
 
-function ensureInstance(tool, accountSlug) {
-  if (!hasInstance(tool, accountSlug)) {
-    console.log(`[instances] Instance not found for ${tool}/${accountSlug}, creating...`);
-    return createInstance(tool, accountSlug);
-  }
-  return getInstance(tool, accountSlug);
-}
-
 export {
   instancesDir,
   listInstances,
   listAllInstances,
   getInstance,
   createInstance,
-  ensureInstance,
   hasInstance,
   launchInstance,
   focusInstance,

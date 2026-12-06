@@ -23,15 +23,6 @@ function isCredentialKey(k) {
   );
 }
 
-// Return a shallow copy of an env map with credential-shaped keys removed.
-function stripCredentialEnv(env) {
-  const out = {};
-  Object.keys(env || {}).forEach(function (k) {
-    if (!isCredentialKey(k)) out[k] = env[k];
-  });
-  return out;
-}
-
 // Recursive merge: patch wins on scalars/arrays, objects merge. Setting a patch
 // value to null DELETES that key (so a snippet can subtract).
 const PROTO_KEYS = ['__proto__', 'constructor', 'prototype'];
@@ -83,4 +74,4 @@ function setPath(obj, kp, val) {
   else o[last] = val;
 }
 
-export { read, isCredentialKey, stripCredentialEnv, deepMerge, getPath, setPath };
+export { read, isCredentialKey, deepMerge, getPath, setPath };

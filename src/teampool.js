@@ -16,7 +16,6 @@ import { atomicWrite, readJsonForWrite } from './fsutil.js';
 
 const POOL_FORMAT = 'keyflip-pool';
 const POOL_VERSION = 1;
-const ROLES = ['owner', 'member'];
 const ROLE_RANK = { member: 1, owner: 2 }; // owner ⊇ member
 const MAX_ENC_BYTES = 8 * 1024 * 1024; // cap a single pool file (anti-DoS: a hostile huge .enc)
 
@@ -449,5 +448,4 @@ export {
   statePath,
   POOL_FORMAT,
   POOL_VERSION,
-  ROLES,
 };

@@ -2015,10 +2015,6 @@ function archivedOfLive(ctx, file) {
   return path.join(path.resolve(root), rel + '.gz');
 }
 
-function toParsed(conv) {
-  return { messages: conv.messages, cwd: conv.cwd, counts: conv.counts };
-}
-
 export {
   SCHEMA_VERSION,
   MAX_FILE_BYTES,
@@ -2034,7 +2030,6 @@ export {
   get,
   find,
   matchRef,
-  toParsed,
   countsOf,
   codexTitles,
   claudeRoot,

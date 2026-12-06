@@ -65,4 +65,4 @@ function runMigrations(ctx) {
   return ranNow;
 }
 
-export { runMigrations, CURRENT_SCHEMA, MIGRATIONS as _MIGRATIONS };
+export { runMigrations, CURRENT_SCHEMA };
