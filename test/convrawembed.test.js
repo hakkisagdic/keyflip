@@ -527,18 +527,36 @@ function runAsync(h, args, extra) {
 // A stub Ollama on loopback that records when each request arrived.
 async function stubServer() {
   const seen = [];
+  let holdAt = null;
+  const held = [];
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (d) => (body += d));
     req.on('end', () => {
       const parsed = JSON.parse(body);
       seen.push({ at: Date.now(), n: parsed.input.length });
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ embeddings: parsed.input.map(vectorOf) }));
+      const respond = () => {
+        if (res.writableEnded || res.destroyed) return;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ embeddings: parsed.input.map(vectorOf) }));
+      };
+      if (holdAt !== null && seen.length > holdAt) held.push(respond);
+      else respond();
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { server: server, seen: seen, url: 'http://127.0.0.1:' + server.address().port + '/api/embed' };
+  return {
+    server: server,
+    seen: seen,
+    url: 'http://127.0.0.1:' + server.address().port + '/api/embed',
+    holdAfter(n) {
+      holdAt = n;
+    },
+    release() {
+      holdAt = null;
+      while (held.length) held.shift()();
+    },
+  };
 }
 
 test('K8 (CLI): main layer first, then --pause stops a running --embed-raw, status shows it, --resume continues', async function (t) {
@@ -547,7 +565,10 @@ test('K8 (CLI): main layer first, then --pause stops a running --embed-raw, stat
   fs.writeFileSync(path.join(projDir(h), SID + '.jsonl'), lines(sessionRows(SID, 12)));
   fs.writeFileSync(path.join(projDir(h), SID2 + '.jsonl'), lines(sessionRows(SID2, 12)));
   const stubS = await stubServer();
-  t.after(() => new Promise((resolve) => stubS.server.close(resolve)));
+  t.after(() => {
+    stubS.release();
+    return new Promise((resolve) => stubS.server.close(resolve));
+  });
   const env = { KEYFLIP_EMBED_URL: stubS.url };
 
   const lex = run(h, ['conv', 'index', '--no-embed', '--json'], env);
@@ -561,6 +582,7 @@ test('K8 (CLI): main layer first, then --pause stops a running --embed-raw, stat
   assert.strictEqual(main.status, 0, main.stderr);
   const mainRequests = stubS.seen.length;
   stubS.seen.length = 0;
+  stubS.holdAfter(3);
 
   // A slow-paced run: one chunk per request, 150 ms apart.
   const child = spawn(
@@ -589,6 +611,7 @@ test('K8 (CLI): main layer first, then --pause stops a running --embed-raw, stat
     p.on('close', (code) => resolve({ code: code, out: o }));
   });
   assert.strictEqual(pause.code, 0);
+  stubS.release();
   assert.match(pause.out, /paused/i);
   const flagAt = fs.statSync(path.join(h, '.config', 'keyflip', 'conv-index', 'raw', 'embed.pause')).mtimeMs;
   const code = await exited;
