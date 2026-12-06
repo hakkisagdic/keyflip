@@ -303,16 +303,6 @@ async function pullStream(ctx, o) {
   };
 }
 
-// Clean up a temp file from pullStream (idempotent).
-function cleanupTemp(tmpPath) {
-  if (!tmpPath) return;
-  try {
-    fs.rmSync(tmpPath, { force: true });
-  } catch (e) {
-    /* ignore */
-  }
-}
-
 export {
   encrypt,
   decrypt,
@@ -327,6 +317,5 @@ export {
   davGetToFile,
   pushStream,
   pullStream,
-  cleanupTemp,
   VERSION,
 };

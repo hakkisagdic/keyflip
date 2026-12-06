@@ -380,9 +380,6 @@ function searchRow(row, term) {
   if (row.sessionId.toLowerCase().indexOf(t) !== -1) return row.sessionId;
   return findMatch(row.file, term);
 }
-function matchesSearch(row, term) {
-  return !!searchRow(row, term);
-}
 
 // Find one session by id (full or unique prefix).
 function find(ctx, idOrPrefix) {
@@ -1325,7 +1322,6 @@ export {
   rebindConfigPaths,
   searchRow,
   findMatch,
-  matchesSearch,
   compactTranscript,
   liveIds,
   parseResumeIds,

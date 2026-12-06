@@ -118,10 +118,6 @@ function visible(state) {
     );
   });
 }
-function selectedName(state) {
-  const a = visible(state)[state ? state.sel : 0];
-  return (a && a.name) || null;
-}
 function firstNonActive(accounts) {
   for (let i = 0; i < accounts.length; i++) {
     if (!accounts[i].active) return i;
@@ -755,7 +751,6 @@ export {
   run,
   KEYMAP as keymap,
   visible,
-  selectedName,
   normalizeKey,
   loadPrefs,
   savePrefs,
