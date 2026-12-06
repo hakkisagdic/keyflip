@@ -826,12 +826,6 @@ function readChunks(file) {
   return out;
 }
 
-function writeChunks(ctx, id, chunks) {
-  const body = chunks.map((c) => JSON.stringify(c)).join('\n') + '\n';
-  _fsutil.atomicWrite(chunkPath(ctx, id), body, 0o600);
-  return Buffer.byteLength(body);
-}
-
 // The chunk file must be the one this entry describes. Another source can write to the same
 // path when two transcripts claim one id, so the byte size is fingerprinted: a file with a
 // different size is not ours, and the entry must be re-chunked instead of reused.
@@ -901,10 +895,6 @@ function encodeTokenFiles(chunks) {
   const vocab = new Set();
   for (const c of chunks) parts.push(encodeChunkTokens(c.text, vocab).buf);
   return { tok: Buffer.concat(parts), voc: Array.from(vocab).join('\n') };
-}
-
-function encodeTokensBuffer(chunks) {
-  return encodeTokenFiles(chunks).tok;
 }
 
 function writeTokens(ctx, id, chunks) {
@@ -1017,14 +1007,6 @@ function loadVocab(ctx) {
   for (const k of Array.from(vocabMemo.keys())) if (k.startsWith(dir + '\0')) vocabMemo.delete(k);
   vocabMemo.set(memoKey, vocab);
   return vocab;
-}
-
-// First build after an upgrade (or a lost sidecar): derive tokens from the chunk file, no
-// transcript parse needed.
-function ensureTokens(ctx, id) {
-  if (fs.existsSync(tokenPath(ctx, id)) && fs.existsSync(vocPath(ctx, id))) return;
-  const chunks = readChunks(chunkPath(ctx, id));
-  if (chunks.length) writeTokens(ctx, id, chunks);
 }
 
 // ---- embedding space & safety --------------------------------------------------------------
