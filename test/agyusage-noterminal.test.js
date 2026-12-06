@@ -56,6 +56,23 @@ function alive(pid) {
   }
 }
 
+function slow() {
+  const env = process.env.KEYFLIP_TEST_SLOW;
+  if (env !== undefined && env.trim() !== '') {
+    const n = Number(env);
+    if (Number.isInteger(n) && n >= 1) return n;
+  }
+  return Math.min(8, Math.max(1, Math.ceil(os.loadavg()[0] / (os.cpus().length || 1))));
+}
+
+async function waitForFile(filePath, maxMs) {
+  const deadline = Date.now() + maxMs;
+  while (!fs.existsSync(filePath)) {
+    if (Date.now() >= deadline) assert.fail('pids.txt was never written');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
 const OPTS = { writeMeta: false, includeCredits: false };
 
 test('agy reading: normal path still parses the usage JSON', async function () {
@@ -111,12 +128,13 @@ test('agy reading: on timeout the whole process group is gone, the result is unk
   process.env.FAKE_AGY_PIDS = pids;
   let res;
   try {
-    res = await withPath(dir, () => agyusage.readUsage(null, Object.assign({ timeoutMs: 6000 }, OPTS)));
+    res = await withPath(dir, () => agyusage.readUsage(null, Object.assign({ timeoutMs: 6000 * slow() }, OPTS)));
   } finally {
     delete process.env.FAKE_AGY_PIDS;
   }
   assert.strictEqual(res.status, 'unknown');
   assert.match(res.reason, /did not answer within/);
+  await waitForFile(pids, 10_000 * slow());
   const ids = fs.readFileSync(pids, 'utf8').trim().split(' ').map(Number);
   assert.strictEqual(ids.length, 2);
   ids.forEach(function (pid) {
