@@ -436,7 +436,7 @@ function importPackage(payload, opts) {
   try {
     outer = JSON.parse(String(payload));
   } catch (e) {
-    throw new Error('not a keyflip context-sync payload');
+    throw new Error('not a keyflip context-sync payload', { cause: e });
   }
   let envelope;
   if (outer && outer.magic === MAGIC) {
@@ -447,7 +447,7 @@ function importPackage(payload, opts) {
     try {
       envelope = JSON.parse(inner);
     } catch (e) {
-      throw new Error('decrypted payload is not valid JSON');
+      throw new Error('decrypted payload is not valid JSON', { cause: e });
     }
   } else {
     throw new Error('not a keyflip context-sync payload');

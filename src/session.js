@@ -150,7 +150,7 @@ function prepareSession(ctx, name, opts) {
     const d = JSON.parse(blob);
     if (!d || !d.claudeAiOauth) throw 0;
   } catch (e) {
-    throw new Error("profile '" + name + "' credentials are unreadable — re-add the account");
+    throw new Error("profile '" + name + "' credentials are unreadable — re-add the account", { cause: e });
   }
 
   const dir = sessionDir(ctx, name);

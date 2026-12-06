@@ -64,7 +64,7 @@ function applyImport(ctx, envelope, opts) {
       try {
         JSON.parse(t);
       } catch (e) {
-        throw new Error(where + ' credentials are corrupt (invalid JSON)');
+        throw new Error(where + ' credentials are corrupt (invalid JSON)', { cause: e });
       }
     }
   });

@@ -25,7 +25,9 @@ function loadForWrite(p) {
   try {
     return JSON.parse(raw);
   } catch (e) {
-    throw new Error(p + ' exists but is not valid JSON; refusing to overwrite it. Fix or remove it first.');
+    throw new Error(p + ' exists but is not valid JSON; refusing to overwrite it. Fix or remove it first.', {
+      cause: e,
+    });
   }
 }
 

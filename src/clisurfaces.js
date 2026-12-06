@@ -486,7 +486,9 @@ function applyAuthBlob(ctx, surfaceId, raw, opts) {
   try {
     parsed = JSON.parse(raw);
   } catch (e) {
-    throw new Error('stored ' + spec.bundleFile + ' for ' + opts.label + ' is not valid JSON — refusing to write');
+    throw new Error('stored ' + spec.bundleFile + ' for ' + opts.label + ' is not valid JSON — refusing to write', {
+      cause: e,
+    });
   }
   const targetId = genericIdentity(parsed, spec.id);
   if (!targetId) {
@@ -575,7 +577,7 @@ function switchTo(ctx, surfaceId, target, opts) {
   try {
     raw = fs.readFileSync(srcPath, 'utf8');
   } catch (e) {
-    throw new Error('saved account ' + slug + ' has no ' + spec.bundleFile);
+    throw new Error('saved account ' + slug + ' has no ' + spec.bundleFile, { cause: e });
   }
   const r = applyAuthBlob(ctx, surfaceId, raw, {
     label: slug,

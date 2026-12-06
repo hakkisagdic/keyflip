@@ -67,3 +67,18 @@ test('writeConfig is not defeated by a stale temp file (mode enforced)', functio
   claude.writeConfig(p, { a: 2 });
   assert.strictEqual(fs.statSync(p).mode & 0o777, 0o600);
 });
+
+test('loadForWrite preserves the underlying parse error as cause', function () {
+  const p = path.join(tmpdir(), '.claude.json');
+  fs.writeFileSync(p, '{ not valid json');
+  assert.throws(
+    function () {
+      claude.loadForWrite(p);
+    },
+    function (err) {
+      assert.match(err.message, /not valid JSON/);
+      assert.ok(err.cause instanceof SyntaxError);
+      return true;
+    },
+  );
+});

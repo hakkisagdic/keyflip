@@ -222,7 +222,7 @@ function read(ctx, selection) {
       try {
         raw = JSON.parse(fs.readFileSync(file, 'utf8'));
       } catch (e) {
-        throw new Error(file + ' exists but is not valid JSON — fix or remove it before writing to it');
+        throw new Error(file + ' exists but is not valid JSON — fix or remove it before writing to it', { cause: e });
       }
       const t = normalizeThread(raw, exact);
       if (!t) throw new Error(file + ' is not a recognizable thread record');
@@ -369,7 +369,7 @@ function drop(ctx, selection) {
   try {
     fs.rmSync(fileFor(ctx, t.slug), { force: true });
   } catch (e) {
-    throw new Error('could not remove thread ' + t.slug + ': ' + ((e && e.message) || String(e)));
+    throw new Error('could not remove thread ' + t.slug + ': ' + ((e && e.message) || String(e)), { cause: e });
   }
   return t;
 }

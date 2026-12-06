@@ -663,7 +663,7 @@ function parseJson(text) {
   try {
     doc = JSON.parse(text);
   } catch (e) {
-    throw new Error('not valid JSON');
+    throw new Error('not valid JSON', { cause: e });
   }
   return extractMessages(doc);
 }

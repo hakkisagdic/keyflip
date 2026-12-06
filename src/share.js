@@ -70,7 +70,7 @@ function parse(url) {
   try {
     config = JSON.parse(b64urlDecode(params.config || ''));
   } catch (e) {
-    throw new Error('config payload is not valid');
+    throw new Error('config payload is not valid', { cause: e });
   }
   if (!config || typeof config !== 'object' || Array.isArray(config))
     throw new Error('config payload must be a JSON object');

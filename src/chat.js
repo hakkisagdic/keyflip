@@ -116,7 +116,7 @@ function cookieHeader(ctx, opts) {
   try {
     fs.copyFileSync(src, tmp);
   } catch (e) {
-    throw new Error('no desktop Cookies DB at ' + src + ' — sign into the Claude desktop app first');
+    throw new Error('no desktop Cookies DB at ' + src + ' — sign into the Claude desktop app first', { cause: e });
   }
   try {
     const r = runner('sqlite3', [

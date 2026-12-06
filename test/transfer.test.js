@@ -115,3 +115,18 @@ test('CLI export writes a 0600 file and import restores it (spawned)', function 
   assert.strictEqual(im.status, 0, im.stderr);
   assert.match(run(B, ['list']).stdout, /a@x\.com/);
 });
+
+test('import preserves the underlying parse error as cause for corrupt credentials', function () {
+  const dst = makeCtx();
+  const corrupt = { format: 'keyflip-export', version: 1, accounts: [{ name: 'x', cliCredentials: '{"trunc' }] };
+  assert.throws(
+    function () {
+      transfer.applyImport(dst, corrupt);
+    },
+    function (err) {
+      assert.match(err.message, /corrupt/);
+      assert.ok(err.cause instanceof SyntaxError);
+      return true;
+    },
+  );
+});
