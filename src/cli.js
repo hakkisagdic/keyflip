@@ -2420,19 +2420,24 @@ async function cmdAutoswitch(ctx, rest) {
     } catch (e) {
       return fail(e.message);
     }
-    const p = await _asplan.plan(ctx, {
-      assume: assume,
-      fetch: ctx.fetch,
-      nowMs: ctx.nowMs,
-      run: ctx.run,
-      threshold: rest.indexOf('--threshold') !== -1 ? threshold : undefined,
-      strategy: si !== -1 ? strategy : undefined,
-      desktopAccount: ctx.appDataDir
-        ? function (c) {
-            return _desktoprestart.desktopAccountNow(c);
-          }
-        : undefined,
-    });
+    let p;
+    try {
+      p = await _asplan.plan(ctx, {
+        assume: assume,
+        fetch: ctx.fetch,
+        nowMs: ctx.nowMs,
+        run: ctx.run,
+        threshold: rest.indexOf('--threshold') !== -1 ? threshold : undefined,
+        strategy: si !== -1 ? strategy : undefined,
+        desktopAccount: ctx.appDataDir
+          ? function (c) {
+              return _desktoprestart.desktopAccountNow(c);
+            }
+          : undefined,
+      });
+    } catch (e) {
+      return fail(e && e.message ? e.message : String(e));
+    }
     if (JSON_MODE) {
       jsonOut({ autoswitchPlan: p });
       return;

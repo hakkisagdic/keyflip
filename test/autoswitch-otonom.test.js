@@ -3,13 +3,18 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
 import * as autosw from '../src/autoswitch.js';
 import * as asplan from '../src/autoswitchplan.js';
 import * as core from '../src/core.js';
 import * as desktophold from '../src/desktophold.js';
 import * as _mcp from '../src/mcp.js';
 import { makeCtx, writeClaude } from './helpers.js';
+
+const BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 
 const NOW = Date.parse('2026-12-04T19:00:00Z');
 const FRI = '2026-12-07T01:00:00Z'; // the active account: its window resets first
@@ -241,6 +246,9 @@ test('no account with room: stay, never a paid API', async function () {
 
 test('what-if readings: --assume name=pct[@ISO]', async function () {
   assert.deepStrictEqual(asplan.parseAssume(['fri=99']), { fri: { pct: 99 } });
+  assert.deepStrictEqual(asplan.parseAssume(['fri=0']), { fri: { pct: 0 } });
+  assert.deepStrictEqual(asplan.parseAssume(['fri=100']), { fri: { pct: 100 } });
+  assert.deepStrictEqual(asplan.parseAssume(['fri=99.5']), { fri: { pct: 99.5 } });
   assert.deepStrictEqual(asplan.parseAssume(['fri=0@2026-12-14T01:00:00Z']), {
     fri: { pct: 0, resetsAt: '2026-12-14T01:00:00.000Z' },
   });
@@ -250,12 +258,69 @@ test('what-if readings: --assume name=pct[@ISO]', async function () {
   assert.throws(function () {
     asplan.parseAssume(['fri=1@not-a-date']);
   }, /bad reset time/);
+  assert.throws(function () {
+    asplan.parseAssume(['fri=150']);
+  }, /percent must be 0\.\.100/);
+  assert.throws(function () {
+    asplan.parseAssume(['fri=100.1']);
+  }, /percent must be 0\.\.100/);
+  assert.throws(function () {
+    asplan.parseAssume(['fri=-1']);
+  }, /percent must be 0\.\.100/);
   const ctx = pair();
   const f = weeklyFetch({ TF: { pct: 80, resetsAt: FRI }, TS: { pct: 0, resetsAt: SUN } });
   const p = await asplan.plan(ctx, opts(f, { assume: asplan.parseAssume(['fri=99']) }));
   assert.strictEqual(p.decision.action, 'switch');
   assert.strictEqual(p.decision.target, 'sun');
   assert.deepStrictEqual(p.assumed, ['fri']);
+  await assert.rejects(function () {
+    return asplan.plan(ctx, opts(f, { assume: asplan.parseAssume(['nosuch=50']) }));
+  }, /unknown account in --assume: nosuch \(known: fri, sun\)/);
+  await assert.rejects(function () {
+    return asplan.plan(ctx, opts(f, { assume: asplan.parseAssume(['fri=99', 'nosuch=50']) }));
+  }, /unknown account in --assume: nosuch \(known: fri, sun\)/);
+});
+
+test('CLI: keyflip autoswitch plan --assume rejects out-of-range pct and unknown accounts', function () {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-assume-'));
+  try {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), '{}');
+    const runCli = function (args) {
+      return spawnSync(process.execPath, [BIN].concat(args), {
+        encoding: 'utf8',
+        env: Object.assign({}, process.env, {
+          HOME: home,
+          USERPROFILE: home,
+          XDG_CONFIG_HOME: path.join(home, '.config'),
+          KEYFLIP_CONFIG_DIR: path.join(home, '.config', 'keyflip'),
+          APPDATA: path.join(home, 'AppData', 'Roaming'),
+          KEYFLIP_TEST_OFFLINE: '1',
+          KEYFLIP_TEST_CLAUDE: 'stopped',
+          KEYFLIP_APP_BUNDLE: path.join(home, 'no-such-Claude.app'),
+        }),
+      });
+    };
+
+    const r1 = runCli(['autoswitch', 'plan', '--assume', 'nosuch=50']);
+    assert.strictEqual(r1.status, 1);
+    assert.match(r1.stderr, /unknown account/);
+    assert.strictEqual(r1.stdout.trim(), '');
+
+    const r2 = runCli(['autoswitch', 'plan', '--assume', 'nosuch=50', '--json']);
+    assert.strictEqual(r2.status, 1);
+    assert.match(r2.stderr, /unknown account/);
+    const parsed = JSON.parse(r2.stdout);
+    assert.match(parsed.error.message, /unknown account/);
+    assert.strictEqual(parsed.autoswitchPlan, undefined);
+
+    const r3 = runCli(['autoswitch', 'plan', '--assume', 'fri=150']);
+    assert.strictEqual(r3.status, 1);
+    assert.match(r3.stderr, /percent must be 0\.\.100/);
+    assert.strictEqual(r3.stdout.trim(), '');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test('desktop: an early (soonest-reset) move may go to a fuller account; a manual hold still wins', function () {
