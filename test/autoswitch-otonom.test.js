@@ -4,6 +4,9 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
 import * as autosw from '../src/autoswitch.js';
 import * as asplan from '../src/autoswitchplan.js';
 import * as core from '../src/core.js';
@@ -256,6 +259,46 @@ test('what-if readings: --assume name=pct[@ISO]', async function () {
   assert.strictEqual(p.decision.action, 'switch');
   assert.strictEqual(p.decision.target, 'sun');
   assert.deepStrictEqual(p.assumed, ['fri']);
+});
+
+test('--assume: percent is bounded 0..100 and the account must be known', async function () {
+  assert.throws(function () {
+    asplan.parseAssume(['fri=150']);
+  }, /percent must be 0\.\.100/);
+  assert.deepStrictEqual(asplan.parseAssume(['fri=100']), { fri: { pct: 100 } });
+  assert.deepStrictEqual(asplan.parseAssume(['fri=0']), { fri: { pct: 0 } });
+  assert.deepStrictEqual(asplan.parseAssume(['fri=99.5']), { fri: { pct: 99.5 } });
+  const ctx = pair();
+  const f = weeklyFetch({ TF: { pct: 80, resetsAt: FRI }, TS: { pct: 0, resetsAt: SUN } });
+  await assert.rejects(
+    asplan.plan(ctx, opts(f, { assume: asplan.parseAssume(['nosuch=50']) })),
+    function (e) {
+      return /unknown account in --assume: nosuch/.test(e.message) && /known: fri, sun/.test(e.message);
+    },
+  );
+});
+
+test('CLI: autoswitch plan --assume with an unknown account exits 1 and prints no plan', function () {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-assume-'));
+  const r = spawnSync(
+    process.execPath,
+    [path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js'), 'autoswitch', 'plan', '--assume', 'nosuch=50'],
+    {
+      encoding: 'utf8',
+      env: Object.assign({}, process.env, {
+        HOME: home,
+        USERPROFILE: home,
+        XDG_CONFIG_HOME: path.join(home, '.config'),
+        KEYFLIP_CONFIG_DIR: path.join(home, '.config', 'keyflip'),
+        APPDATA: path.join(home, 'AppData', 'Roaming'),
+        KEYFLIP_TEST_OFFLINE: '1',
+        KEYFLIP_TEST_CLAUDE: 'stopped',
+      }),
+    },
+  );
+  assert.strictEqual(r.status, 1);
+  assert.match(r.stderr, /unknown account/);
+  assert.strictEqual(r.stdout.trim(), '');
 });
 
 test('desktop: an early (soonest-reset) move may go to a fuller account; a manual hold still wins', function () {

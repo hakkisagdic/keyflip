@@ -185,7 +185,8 @@ function parseAssume(list) {
   (list || []).forEach(function (s) {
     const m = /^([A-Za-z0-9][A-Za-z0-9._@-]*)=(\d{1,3}(?:\.\d+)?)(?:@(.+))?$/.exec(String(s || '').trim());
     if (!m) throw new Error("bad --assume '" + s + "' — use name=pct or name=pct@2026-12-11T10:00:00Z");
-    const pct = Math.min(100, Math.max(0, parseFloat(m[2])));
+    const pct = parseFloat(m[2]);
+    if (pct > 100) throw new Error("bad --assume '" + s + "' — percent must be 0..100");
     const rec = { pct: pct };
     if (m[3]) {
       const ms = Date.parse(m[3]);
@@ -203,6 +204,16 @@ async function plan(ctx, opts) {
   const pol = policyOf(ctx, opts);
   const assume = opts.assume || {};
   const list = core.listProfiles(ctx);
+  const known = list
+    .map(function (e) {
+      return e.name;
+    })
+    .sort();
+  Object.keys(assume).forEach(function (n) {
+    if (known.indexOf(n) === -1) {
+      throw new Error('unknown account in --assume: ' + n + ' (known: ' + known.join(', ') + ')');
+    }
+  });
   const activeIdx = list.findIndex(function (e) {
     return e.active;
   });
