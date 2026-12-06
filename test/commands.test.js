@@ -3,6 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert';
+import { readFileSync } from 'node:fs';
 import { CATALOG, GROUPS, search, byGroup, get } from '../src/commands.js';
 
 test('CATALOG is non-empty and every entry is well-formed', function () {
@@ -156,4 +157,23 @@ test('the whole dispatch surface is covered (key commands present)', function ()
   // The ChatGPT/Codex adapter is reachable under both names.
   assert.strictEqual(get('chatgpt').name, 'chatgpt');
   assert.strictEqual(get('codex').name, 'chatgpt');
+});
+
+test('every dispatch case in src/cli.js is in the catalog (name or alias)', function () {
+  const src = readFileSync(new URL('../src/cli.js', import.meta.url), 'utf8');
+  const start = src.indexOf('switch (cmd) {');
+  assert.ok(start !== -1, 'found the dispatch switch in src/cli.js');
+  // The dispatch cases are the only 6-space-indented `case '<name>':` lines after the switch opens.
+  const names = new Set();
+  const re = /^ {6}case '([^']+)':/gm;
+  re.lastIndex = start;
+  let m;
+  while ((m = re.exec(src))) names.add(m[1]);
+  assert.ok(names.size > 100, 'extracted the dispatch case names (' + names.size + ')');
+  // Hidden on purpose: the launcher app's entry. Names starting with "__" are internal too.
+  const hidden = new Set(['menu']);
+  const missing = [...names].filter(function (n) {
+    return !hidden.has(n) && n.indexOf('__') !== 0 && !get(n);
+  });
+  assert.deepStrictEqual(missing, [], 'dispatch cases missing from CATALOG: ' + missing.join(', '));
 });

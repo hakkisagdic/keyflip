@@ -156,7 +156,7 @@ and commit `keyflip: setup` / `keyflip: onboard` to the config repo), and `refre
 | cli | `keyflip license` / `keyflip upgrade` | Offline open-core license (gate off unless `KEYFLIP_LICENSING`); self-update. | license (21), update (5) | `partly-tested` |
 | cli | `keyflip reset` / `keyflip uninstall` | Factory reset; remove keyflip. | cli, uninstall (12) | `tested` |
 | cli | `version / help / unknown command` | Version, usage, exit 1 on an unknown word. | cli, instance-integration | `tested` |
-| src | `src/commands.js` CATALOG | 97 commands for the `ui` palette. | commands (12) | `partly-tested` — drifted from dispatch (missing: api, brain, codexbar, antigravity/agy, grok/qwen/kimi/hermes, instance/inst, claude-profiles/clp, enable, disable, launch-cmd); the test spot-checks 13 names. |
+| src | `src/commands.js` CATALOG | 128 commands for the `ui` palette; every dispatch case except the hidden `menu` and `__` cases is a name or alias. | commands (13) | `tested` — a test reads the dispatch cases from src/cli.js and fails when one has no catalog entry. |
 
 ## MCP tools
 
