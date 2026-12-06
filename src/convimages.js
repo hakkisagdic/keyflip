@@ -26,7 +26,6 @@ const DEFAULT_MAX_BYTES = 20 * 1024 * 1024; // per conversation, config `conv.im
 const MAX_DEPTH = 8;
 const MAX_ALT = 80;
 const LABEL_RE = /\[image: [a-z0-9.+-]+\/[a-z0-9.+-]+[^\]\n]*\]/gi;
-const HAS_LABEL_RE = /\[image: [a-z0-9.+-]+\/[a-z0-9.+-]+[^\]\n]*\]/i;
 // Cheap pre-filter for a raw JSONL line: only lines that can hold an image block are parsed.
 const LINE_HINT_RE = /"(?:type|kind)"\s*:\s*"(?:input_)?image"|"inlineData"|"image_url"|"Image"\s*:\s*\{/;
 // The label's hash: the first LABEL_HASH characters of the full sha256 (the store file name).
@@ -195,16 +194,6 @@ function guessType(ref) {
   const e = m[1].toLowerCase();
   const map = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
   return map[e] || 'image/unknown';
-}
-
-// Byte length of a base64 payload without decoding it.
-function b64Size(data) {
-  const s = String(data || '').replace(/\s+/g, '');
-  if (!s) return 0;
-  let pad = 0;
-  if (s.endsWith('==')) pad = 2;
-  else if (s.endsWith('=')) pad = 1;
-  return Math.max(0, Math.floor((s.length * 3) / 4) - pad);
 }
 
 // Width x height from the first bytes of PNG, GIF or JPEG (only when cheap).
@@ -424,10 +413,6 @@ function label(meta) {
 
 function labels(text) {
   return String(text || '').match(LABEL_RE) || [];
-}
-
-function hasLabel(text) {
-  return HAS_LABEL_RE.test(String(text || ''));
 }
 
 // The 16-character hash of every embedded image a text labels, in order, without repeats.
@@ -695,10 +680,8 @@ export {
   blockImage,
   describe,
   dimensions,
-  b64Size,
   label,
   labels,
-  hasLabel,
   fromContent,
   withLabels,
   wanted,
