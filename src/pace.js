@@ -1147,12 +1147,16 @@ async function reserve(ctx, deps) {
     ctx,
     async function () {
       const jobs = deps.jobs || (snapshotCurrent(snap) ? snap.jobs : await defaultJobs(ctx));
-      const p = await decide(ctx, g, Object.assign({}, deps, { state: undefined, jobs: jobs }));
+      // The wait for the pick lock may have been long: take a fresh clock here so decide(), standstill,
+      // state pruning and the new start stamp reflect the time we actually hold the lock. An injected
+      // deps.nowMs (tests) stays as given.
+      const cur = typeof deps.nowMs === 'number' ? g : Object.assign({}, g, { nowMs: Date.now() });
+      const p = await decide(ctx, cur, Object.assign({}, deps, { state: undefined, jobs: jobs }));
       if (!p.next.account)
-        return { account: null, reason: p.next.reason, pace: p, notify: claimStandstill(ctx, g.nowMs, deps) };
-      const st = pruneState(readState(ctx), g.nowMs, g.settings);
-      const token = g.nowMs.toString(36) + '-' + process.pid + '-' + Math.random().toString(36).slice(2, 8);
-      st.starts.push({ account: p.next.account, atMs: g.nowMs, token: token, jobId: null });
+        return { account: null, reason: p.next.reason, pace: p, notify: claimStandstill(ctx, cur.nowMs, deps) };
+      const st = pruneState(readState(ctx), cur.nowMs, cur.settings);
+      const token = cur.nowMs.toString(36) + '-' + process.pid + '-' + Math.random().toString(36).slice(2, 8);
+      st.starts.push({ account: p.next.account, atMs: cur.nowMs, token: token, jobId: null });
       writeState(ctx, st);
       return { account: p.next.account, reason: p.next.reason, token: token, pace: p };
     },

@@ -325,6 +325,28 @@ test('reserve: a job recorded while this start waits for the lock still counts (
   assert.deepStrictEqual(startsLeft(s.ctx), [], 'nothing reserved');
 });
 
+test('reserve: clock is taken again after waiting for the pick lock (start atMs reflects the wait)', async function () {
+  const s = seedCtx(['solo'], 5);
+  const delayed = {
+    acquire: async function (dir, opts) {
+      const target = Date.now() + 150;
+      while (Date.now() < target) await new Promise((r) => setTimeout(r, Math.max(1, target - Date.now())));
+      return lock.acquire(dir, opts);
+    },
+  };
+  const t0 = Date.now();
+  const r = await pace.reserve(s.ctx, { infos: s.infos, history: [], desktopAccount: null, lock: delayed });
+  assert.strictEqual(r.account, 'solo');
+  const starts = startsLeft(s.ctx);
+  assert.strictEqual(starts.length, 1);
+  assert.ok(
+    starts[0].atMs >= t0 + 150,
+    'start atMs (' + starts[0].atMs + ') must be at least t0 + 150 (' + (t0 + 150) + ')',
+  );
+  assert.strictEqual(Date.parse(r.pace.at), starts[0].atMs);
+  await pace.release(s.ctx, r.token, null);
+});
+
 test('reserve: with no job record written since the snapshot, the snapshot is used and still counts its jobs', async function () {
   const s = seedCtx(['solo', 'spare'], 90);
   const base = { infos: s.infos, history: [], desktopAccount: null, nowMs: s.nowMs };
