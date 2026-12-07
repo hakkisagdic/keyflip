@@ -75,7 +75,7 @@ test('migrate export --passphrase-file <f> (no output arg) does NOT overwrite <f
   assert.strictEqual(r.status, 0);
   try {
     fs.rmSync(bundle, { force: true });
-  } catch (e) {
+  } catch {
     /* ignore */
   }
   fs.rmSync(home, { recursive: true, force: true });
@@ -135,7 +135,7 @@ test('migrate export - --json keeps stdout a pure bundle and puts the JSON summa
   const summary = r.stderr.split('\n').find(function (l) {
     try {
       return !!JSON.parse(l).migrateExport;
-    } catch (e) {
+    } catch {
       return false;
     }
   });

@@ -6,7 +6,7 @@ import os from 'os';
 import path from 'path';
 import * as session from '../src/session.js';
 import * as core from '../src/core.js';
-import { makeCtx, writeClaude, tmpdir } from './helpers.js';
+import { makeCtx, writeClaude } from './helpers.js';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);

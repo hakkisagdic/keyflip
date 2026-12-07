@@ -276,22 +276,6 @@ test('K10 passphrase read from /dev/fd/3 pipe; not in argv', { skip: process.pla
   seed(h);
   const f = path.join(h, 'b');
   const SECRET = 'fd3-pass-' + crypto.randomUUID();
-  function runFd(args, input) {
-    const r = spawnSync(process.execPath, [BIN].concat(args), {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
-      input: undefined,
-      env: Object.assign({}, process.env, {
-        HOME: h,
-        USERPROFILE: h,
-        XDG_CONFIG_HOME: path.join(h, '.config'),
-        KEYFLIP_CONFIG_DIR: path.join(h, 'kfcfg'),
-        CLAUDE_CONFIG_DIR: path.join(h, '.claude'),
-        KEYFLIP_TEST_CLAUDE: 'stopped',
-      }),
-    });
-    return r;
-  }
   // spawnSync cannot feed fd 3 directly; use sh with a here-string to fd 3.
   function viaSh(args, home) {
     const cmd = '"$0" "$@" 3<<EOF\n' + SECRET + '\nEOF';
@@ -307,7 +291,6 @@ test('K10 passphrase read from /dev/fd/3 pipe; not in argv', { skip: process.pla
       }),
     });
   }
-  void runFd;
   const e = viaSh(['migrate', 'export', f, '--passphrase-file', '/dev/fd/3'], h);
   assert.strictEqual(e.status, 0, e.stderr + e.stdout);
   assert.ok(fs.readFileSync(f, 'utf8').includes('"encrypted":true'));

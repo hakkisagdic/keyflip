@@ -223,7 +223,7 @@ function fakeQoder(ctx) {
   const file = path.join(ctx.home, '.qoder-cli', 'auth.dat');
   return {
     file,
-    run: (bin, args) => {
+    run: () => {
       let who = null;
       try {
         who = fs.readFileSync(file, 'utf8').trim();

@@ -15,10 +15,10 @@ import { makeCtx, assertPrivateMode } from './helpers.js';
 // A stand-in for pii.js honouring the { text, counts } contract: redacts emails + phones.
 const fakePii = {
   CATEGORIES: ['email', 'phone'],
-  scrub: function (text, opts) {
+  scrub: function (text) {
     const counts = {};
     let out = String(text)
-      .replace(/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/g, function () {
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, function () {
         counts.email = (counts.email || 0) + 1;
         return '[EMAIL]';
       })
@@ -169,7 +169,7 @@ test('scrubSession apply also redacts PII inside assistant thinking blocks (regr
         try {
           JSON.parse(l);
           return true;
-        } catch (e) {
+        } catch {
           return false;
         }
       }),

@@ -34,7 +34,7 @@ test('backup snapshots metadata (not creds), lists, prunes, and restores with a 
   fs.rmSync(profiles.metaPath ? profiles.metaPath(ctx.configDir, 'alice') : path.join(ctx.configDir, 'alice.json'), {
     force: true,
   });
-  const r = backup.restore(ctx, 1);
+  backup.restore(ctx, 1);
   assert.ok(fs.existsSync(path.join(ctx.configDir, 'alice.json'))); // restored
   assert.ok(
     backup.list(ctx).some(function (b) {

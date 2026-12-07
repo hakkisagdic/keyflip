@@ -16,7 +16,7 @@ function have(bin, args) {
   try {
     cp.execFileSync(bin, args || ['--version'], { stdio: 'ignore' });
     return true;
-  } catch (e) {
+  } catch {
     return false;
   }
 }
@@ -76,7 +76,7 @@ test('every shell snippet: validates output, never evals it, quotes the value, e
     // it must consult `keyflip link`
     assert.ok(s.indexOf('keyflip link') !== -1, sh + ': calls keyflip link');
     // it must carry the account-name charset validation (case-glob for posix, regex for fish)
-    assert.ok(/A-Za-z0-9\._-|A-Za-z0-9\.\_-|A-Za-z0-9/.test(s), sh + ': has a charset guard');
+    assert.ok(/A-Za-z0-9\._-|A-Za-z0-9\._-|A-Za-z0-9/.test(s), sh + ': has a charset guard');
     // the exported marker/de-dupe var
     assert.ok(s.indexOf('KEYFLIP_SHELL_ACCOUNT') !== -1, sh + ': exports the marker');
     // SAFETY: the captured link output is NEVER eval'd / sourced.

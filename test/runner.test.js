@@ -311,7 +311,7 @@ test('stop signals only the recorded process group, and refuses a reused pid', {
 test(
   'critical sections (flag, enter/leave, a lock made by the job tree) are reported by keyflip state',
   { skip: !POSIX && 'POSIX-only: runner process groups' },
-  async function (t) {
+  async function () {
     const ctx = makeCtx();
     const lockDir = path.join(ctx.home, 'locks');
     fs.mkdirSync(lockDir);

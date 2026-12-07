@@ -7,7 +7,6 @@ import * as needshuman from '../src/needshuman.js';
 import { makeCtx } from './helpers.js';
 
 const NOW = Date.parse('2026-12-04T10:00:00Z');
-const OAUTH = ['user:inference', 'user:profile'];
 function blobOf(tok, scopes) {
   return JSON.stringify({
     claudeAiOauth: { accessToken: tok, refreshToken: 'r-' + tok, expiresAt: NOW + 3600e3, scopes: scopes },

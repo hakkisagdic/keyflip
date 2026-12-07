@@ -109,7 +109,6 @@ test('the conversation key comes from metadata, then the opt-in header', functio
 });
 
 test('rules: first match wins and every guard is evaluated', function () {
-  const ctx = makeCtx();
   const { routes } = proxyroutes.validate({
     rules: [
       { name: 'opus', when: { model: '*opus*' }, use: { account: 'a' } },
@@ -154,7 +153,6 @@ test('sticky: bounded, expires on TTL, and resets', function () {
 });
 
 test('transforms are bounded: headers, model, and max_tokens is only ever lowered', function () {
-  const ctx = makeCtx();
   const { routes } = proxyroutes.validate({
     transforms: { setHeaders: { 'x-team': 'pay' }, removeHeaders: ['X-DROP'], bodyModel: 'm-cheap', maxTokens: 100 },
   });

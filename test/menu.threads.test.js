@@ -109,10 +109,10 @@ async function keysDrive(ctx, steps) {
 // Everything threads/ holds, byte for byte — the read-only claim is checked against this, not against a
 // hand-picked field: a screen that "only" rewrites one file's mtime is still a mutation.
 function snapshotThreads(ctx) {
-  let names = [];
+  let names;
   try {
     names = fs.readdirSync(threads.dir(ctx));
-  } catch (e) {
+  } catch {
     names = [];
   }
   return (

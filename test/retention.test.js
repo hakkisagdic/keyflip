@@ -55,7 +55,7 @@ function backups(home) {
   const dir = path.join(home, '.config', 'keyflip', 'backups');
   try {
     return fs.readdirSync(dir).filter((n) => n.indexOf('retention-claude-settings-') === 0);
-  } catch (e) {
+  } catch {
     return [];
   }
 }

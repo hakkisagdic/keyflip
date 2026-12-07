@@ -10,7 +10,6 @@ import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
 import * as threads from '../src/threads.js';
-import * as sessions from '../src/sessions.js';
 import * as sessionmap from '../src/sessionmap.js';
 import * as profiles from '../src/profiles.js';
 import * as secretpaths from '../src/secretpaths.js';
@@ -340,7 +339,7 @@ test('accountOf reads the live map: a re-assignment beats the label stored at ad
 test('expand reports a pointer that resolves to NOTHING instead of hiding it', function () {
   const ctx = makeCtx();
   splitWorkspace(ctx);
-  const t = threads.create(ctx, { slug: 'design' });
+  threads.create(ctx, { slug: 'design' });
   threads.addMember(ctx, 'design', { kind: 'session', id: ID_A });
   threads.addMember(ctx, 'design', {
     kind: 'session',
@@ -383,7 +382,7 @@ test('newest picks the most recently written member — that is where the work s
     new Date(900),
     new Date(900),
   );
-  const t = threads.create(ctx, { slug: 'design' });
+  threads.create(ctx, { slug: 'design' });
   threads.addMember(ctx, 'design', { kind: 'session', id: ID_A });
   threads.addMember(ctx, 'design', { kind: 'session', id: ID_B });
   threads.addMember(ctx, 'design', { kind: 'chat', id: CHAT_1, account: 'yahoo' });
@@ -403,7 +402,7 @@ test('timeline merges members chronologically and keeps undated turns as a front
   seed(ctx, '-proj-undated', 'ffffffff-6666-4666-8666-666666666666', '/proj/undated', [
     { role: 'user', text: 'no timestamp at all' },
   ]);
-  const t = threads.create(ctx, { slug: 'design' });
+  threads.create(ctx, { slug: 'design' });
   threads.addMember(ctx, 'design', { kind: 'session', id: ID_B }); // 11:00, 11:02
   threads.addMember(ctx, 'design', { kind: 'session', id: ID_A }); // 09:00, 09:05
   threads.addMember(ctx, 'design', { kind: 'session', id: 'ffffffff-6666-4666-8666-666666666666' });

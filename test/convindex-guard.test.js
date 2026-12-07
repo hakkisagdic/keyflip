@@ -63,7 +63,7 @@ test('K1: the scan commits progress while it runs, not only at the end', async f
     scanFlushSources: 5,
     onProgress: function (p) {
       if (p.phase !== 'scan') return;
-      let rows = 0;
+      let rows;
       try {
         rows = Object.keys(readManifest(ctx).sources).length;
       } catch {

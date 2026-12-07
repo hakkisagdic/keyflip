@@ -17,7 +17,7 @@ const HAS_GIT = (function () {
   try {
     cp.execFileSync('git', ['--version']);
     return true;
-  } catch (e) {
+  } catch {
     return false;
   }
 })();

@@ -69,7 +69,7 @@ if (process.platform === 'darwin' && !process.env.KEYFLIP_KEYCHAIN_FILE) {
 process.on('exit', function () {
   try {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 2 });
-  } catch (e) {
+  } catch {
     /* best effort — a file still held open on Windows is not worth failing the run for */
   }
 });

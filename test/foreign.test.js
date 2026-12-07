@@ -90,7 +90,7 @@ let HAS_SQLITE = false;
 try {
   cp.execFileSync('sqlite3', ['--version'], { stdio: 'ignore' });
   HAS_SQLITE = true;
-} catch (e) {
+} catch {
   HAS_SQLITE = false;
 }
 function mkdb(sql) {

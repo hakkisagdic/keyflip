@@ -91,10 +91,10 @@ test('next rotates to the other account (wrap-around)', function () {
   run(home, ['add']); // alice
   loginAs(home, 'bob@example.com', 'u2', 'TOKEN-2');
   run(home, ['add']); // bob (active)
-  let r = run(home, ['next', '--force']);
+  const r = run(home, ['next', '--force']);
   assert.strictEqual(r.status, 0, r.stderr);
   assert.match(run(home, ['status']).stdout, /alice@example\.com/); // bob -> alice
-  r = run(home, ['next', '--force']);
+  run(home, ['next', '--force']);
   assert.match(run(home, ['status']).stdout, /bob@example\.com/); // alice -> bob (wrap)
 });
 

@@ -11,7 +11,7 @@ function hasSqlite3() {
   try {
     execFileSync('sqlite3', ['--version'], { stdio: 'ignore' });
     return true;
-  } catch (e) {
+  } catch {
     return false;
   }
 }

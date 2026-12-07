@@ -227,7 +227,6 @@ test('a stored row whose account was deleted loses it instead of keeping a dead 
   const ctx = makeCtx();
   profiles.write(ctx.configDir, { name: 'gmail', email: 'g@example.com' });
   writeLog(ctx, ['2026-10-14T09:00:00.000Z active -> gmail']);
-  const acc = convaccounts.attributor(ctx);
   const stored = Object.assign(
     {},
     conv('claude', 'claude:local:' + SID, '2026-10-14T10:00:00.000Z', '2026-10-14T10:30:00.000Z'),
@@ -242,7 +241,6 @@ test('a stored row whose account was deleted loses it instead of keeping a dead 
 
 test('a source-named account survives the rebuild', function () {
   const ctx = makeCtx();
-  const acc = convaccounts.attributor(ctx);
   const parserKnown = {
     app: 'claude',
     id: 'claude:chat:1',

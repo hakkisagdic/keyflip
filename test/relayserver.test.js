@@ -210,7 +210,7 @@ test('oversized PUT is refused (both declared and streamed)', async function () 
       setTimeout(function () {
         try {
           r.end();
-        } catch (e) {
+        } catch {
           /* ignore */
         }
       }, 30);

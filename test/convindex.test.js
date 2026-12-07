@@ -1481,7 +1481,7 @@ test('full build removes stale old-id rows when a transcript re-parses under a n
   // the scan and its path is now owned by the new id. A full build must remove the old id row and its
   // orphaned chunk/vector/token files instead of keeping both rows forever because fs.existsSync(s.path) is true.
   const ctx = ctxFor();
-  const file = writeClaude(ctx, 'renamed-id-chat', [
+  writeClaude(ctx, 'renamed-id-chat', [
     {
       type: 'user',
       timestamp: '2026-10-01T10:00:00Z',

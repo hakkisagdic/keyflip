@@ -780,7 +780,7 @@ test('secrets + doctor + scrub-history: a tolerated finding stops being an alarm
   let hasGit = true;
   try {
     _child_process.execFileSync('git', ['--version']);
-  } catch (e) {
+  } catch {
     hasGit = false;
   }
   if (!hasGit) return t.skip('git not installed');

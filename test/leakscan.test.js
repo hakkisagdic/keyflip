@@ -16,7 +16,7 @@ const HAS_GIT = (function () {
   try {
     cp.execFileSync('git', ['--version']);
     return true;
-  } catch (e) {
+  } catch {
     return false;
   }
 })();
@@ -195,7 +195,7 @@ test('applyScrub really removes the blob, and the RE-SCAN proves it (needs git-f
   fs.rmSync(r.bundle, { force: true });
 });
 
-test('historyLeaks is honest about not being able to run', function (t) {
+test('historyLeaks is honest about not being able to run', function () {
   const ctx = makeCtx(); // a temp home with no .git
   const r = leakscan.historyLeaks(ctx);
   assert.strictEqual(r.ok, false);
@@ -219,7 +219,7 @@ test('historyLeaks caps the walk instead of running forever, and says so', funct
   assert.ok(whole.scanned >= 3);
 });
 
-test('keepsakeAudit names the KIND, keepsakeScrub redacts reversibly and never leaks a value', function (t) {
+test('keepsakeAudit names the KIND, keepsakeScrub redacts reversibly and never leaks a value', function () {
   const ctx = makeCtx();
   memory.save(ctx, 'session-1', '# gotchas\n\nmy key is ' + FAKE_KEY + '\nand a password: hunter2secretvalue\n', {
     source: 'test',
@@ -264,7 +264,7 @@ test('keepsakeAudit names the KIND, keepsakeScrub redacts reversibly and never l
   assert.strictEqual(again.leaks.length, 0, 're-audit is the proof');
 });
 
-test('the un-redacted originals are listed, and dropped only when the keepsake is provably clean', function (t) {
+test('the un-redacted originals are listed, and dropped only when the keepsake is provably clean', function () {
   const ctx = makeCtx();
   assert.deepStrictEqual(leakscan.keepsakeCopies(ctx, memory).files, [], 'no memory dir yet is not an error');
 
@@ -302,7 +302,7 @@ test('the un-redacted originals are listed, and dropped only when the keepsake i
   assert.ok(fs.existsSync(file + '.pre-scrub'), 'an orphaned original is kept, not silently deleted');
 });
 
-test('an empty keepsake store audits clean instead of throwing', function (t) {
+test('an empty keepsake store audits clean instead of throwing', function () {
   const ctx = makeCtx();
   const a = leakscan.keepsakeAudit(ctx, memory);
   assert.strictEqual(a.audited, 0);

@@ -19,7 +19,7 @@ let HAS_SQLITE = false;
 try {
   cp.execFileSync('sqlite3', ['--version'], { stdio: 'ignore' });
   HAS_SQLITE = true;
-} catch (e) {
+} catch {
   HAS_SQLITE = false;
 }
 
@@ -97,7 +97,7 @@ test('GROUND TRUTH: rows that live only in the -wal surface after applyOverlay',
     let wal;
     try {
       wal = fs.readFileSync(dbPath + '-wal');
-    } catch (e) {
+    } catch {
       wal = Buffer.alloc(0);
     }
     if (!wal.length) return t.skip('WAL was checkpointed before we could read it');
@@ -112,14 +112,20 @@ test('GROUND TRUTH: rows that live only in the -wal surface after applyOverlay',
     if (reader) {
       try {
         reader.stdin.end();
-      } catch (e) {}
+      } catch {
+        // reader stdin may already be closed during cleanup
+      }
       try {
         reader.kill();
-      } catch (e) {}
+      } catch {
+        // reader process may have already exited
+      }
     }
     try {
       fs.rmSync(dir, { recursive: true, force: true });
-    } catch (e) {}
+    } catch {
+      // best-effort temp directory cleanup
+    }
   }
 });
 

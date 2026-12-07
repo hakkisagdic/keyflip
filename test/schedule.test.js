@@ -309,7 +309,7 @@ test('ProgramArguments are the full command: a .js bin is run as `node <script> 
   const d = plistArgs(schedule.buildPlist({ job: 'dream', days: 21, run: installed }));
   assert.deepStrictEqual(d, ['/usr/local/bin/keyflip', 'dream', '--apply', '--older-than', '21d']);
   // 2) No installed keyflip (the dev checkout): node + THE SCRIPT + the job. The script must survive.
-  const noKeyflip = function (cmd, args) {
+  const noKeyflip = function (cmd) {
     if (cmd === 'which') return { code: 1, stdout: '' };
     return { code: 0, stdout: '' };
   };

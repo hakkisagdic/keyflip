@@ -59,7 +59,7 @@ test('candidates put the active account first, then healthy others', function ()
 test('a 429 on the active account fails over to the next before any client byte', async function () {
   const ctx = twoAccounts();
   const seen = [];
-  const forward = async function (up, reqInfo) {
+  const forward = async function (up) {
     seen.push(up.authVal);
     if (up.authVal === 'Bearer TB') return { status: 429, headers: {}, body: Buffer.from('rate limited') };
     return {

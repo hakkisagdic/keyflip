@@ -39,7 +39,7 @@ test('Codex: wham/usage gives the weekly window; a limit_reached answer is 100 p
   const seen = [];
   const out = await tu.readCodexAll(ctx, {
     nowMs: NOW,
-    fetch: async (url, o) => (
+    fetch: async (url) => (
       seen.push(url),
       json({
         plan_type: 'pro',
