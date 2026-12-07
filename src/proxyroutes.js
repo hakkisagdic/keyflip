@@ -499,6 +499,11 @@ function runCustomRouter(cmd, payload, opts) {
       const model = j && typeof j.model === 'string' && isModel(j.model) ? j.model : null;
       finish({ account: account, model: model, reason: (j && j.reason) || 'custom router' });
     });
+    if (child.stdin) {
+      child.stdin.on('error', function () {
+        /* ignore stdin write errors (e.g. EPIPE when script exits early); close/error resolves */
+      });
+    }
     try {
       child.stdin.end(JSON.stringify(payload));
     } catch (e) {

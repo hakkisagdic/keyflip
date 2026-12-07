@@ -238,6 +238,23 @@ test('custom router: a script may pick the account/model; bad ones fail soft', a
   assert.match(slow.error, /timed out/);
 });
 
+test('custom router: exiting before reading a large payload fails soft without uncaught EPIPE', async function () {
+  // Exceed the OS pipe buffer (~64 KiB on macOS/Linux) so writing stdin hits EPIPE deterministically
+  // when the router exits immediately without draining stdin.
+  const payload = {
+    accounts: Array.from({ length: 512 }, function (_, i) {
+      return 'acct-' + i + '-' + 'x'.repeat(1024);
+    }),
+  };
+  const exitZero = await proxyroutes.runCustomRouter(hookScript('process.exit(0)'), payload, { timeoutMs: 120000 });
+  assert.strictEqual(typeof exitZero.error, 'string');
+  assert.match(exitZero.error, /printed no JSON/);
+
+  const exitThree = await proxyroutes.runCustomRouter(hookScript('process.exit(3)'), payload, { timeoutMs: 120000 });
+  assert.strictEqual(typeof exitThree.error, 'string');
+  assert.match(exitThree.error, /exited with code 3/);
+});
+
 test('an env override wins over the file, and skipHook never spawns it', async function () {
   const { routes } = proxyroutes.validate({ customRouter: '/from/file.js' });
   const prev = process.env.CUSTOM_ROUTER_PATH;
