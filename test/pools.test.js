@@ -469,3 +469,27 @@ test('codex: the API row wins only for its own pool; another local window is sti
   const rows = await codexRows(ctx);
   assert.deepStrictEqual(rows.map((r) => r.account + '/' + r.pool).sort(), ['acct1/weekly', 'default/5h']);
 });
+
+test('codex: a 5h API reading keeps its pool and beats the local 5h snapshot', async (t) => {
+  const ctx = ctxFor(t);
+  codexLocal(ctx, {
+    primary: { used_percent: 90, window_minutes: 300, resets_at: secs(NOW - 60 * 1000) },
+  });
+  codexCache(ctx, {
+    acct1: {
+      used: 20,
+      left: 80,
+      resetsAt: iso(NOW + 2 * H),
+      readAt: NOW - 5 * 60 * 1000,
+      source: 'codex-api',
+      pool: '5h',
+      live: true,
+    },
+  });
+  const rows = await codexRows(ctx);
+  assert.strictEqual(rows.length, 1, JSON.stringify(rows));
+  assert.strictEqual(rows[0].account, 'acct1');
+  assert.strictEqual(rows[0].pool, '5h');
+  assert.strictEqual(rows[0].used, 20);
+  assert.strictEqual(rows[0].state, 'live');
+});
