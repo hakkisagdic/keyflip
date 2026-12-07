@@ -3,7 +3,6 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
-import path from 'path';
 import * as notify from '../src/notify.js';
 import { makeCtx, assertPrivateMode } from './helpers.js';
 

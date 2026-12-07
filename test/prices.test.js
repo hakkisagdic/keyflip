@@ -3,7 +3,6 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
-import path from 'path';
 import crypto from 'crypto';
 import * as prices from '../src/prices.js';
 import * as cost from '../src/cost.js';

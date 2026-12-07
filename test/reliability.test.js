@@ -37,12 +37,6 @@ function lockedRunner() {
     return { code: 36, stdout: '', stderr: 'keychain locked', timedOut: false };
   };
 }
-function okRunner(value) {
-  return function (cmd, args) {
-    if (args[0] === 'find-generic-password') return { code: 0, stdout: value + '\n', stderr: '' };
-    return { code: 0, stdout: '', stderr: '' };
-  };
-}
 
 test('HybridStore falls back to the file store for profiles when the keychain is locked', function () {
   const home = tmpdir();

@@ -25,7 +25,6 @@
 
 import fs from 'fs';
 import path from 'path';
-import os from 'os';
 import child_process from 'child_process';
 import zlib from 'zlib';
 import * as _usage from './usage.js';

@@ -6,17 +6,6 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 
-// Mock the exec.run function to avoid shell calls
-const mockRun = (cmd, args) => {
-  if (cmd === '/usr/bin/security' && args[0] === 'find-generic-password') {
-    return { code: 0, stdout: '{"refresh_token":"mock_token_123","expires_at":"2026-11-01T00:00:00.000Z"}' };
-  }
-  if (cmd === 'sqlite3') {
-    return { code: 1, stderr: 'sqlite3 not available in tests' };
-  }
-  return { code: 1, stderr: 'mock failure' };
-};
-
 // Import refresh module with mocked dependencies
 const refreshModule = await import('../src/refresh.js');
 const { tick, STRATEGIES } = refreshModule;

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
-import { createStore, MemoryStore, FileStore, KeychainStore } from '../src/stores/index.js';
+import { createStore, MemoryStore, FileStore } from '../src/stores/index.js';
 import { tmpdir } from './helpers.js';
 
 test('FileStore round-trips live and profile credentials', function () {

@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
-import path from 'path';
 import * as router from '../src/router.js';
 import * as provider from '../src/provider.js';
 import * as secretscan from '../src/secretscan.js';
