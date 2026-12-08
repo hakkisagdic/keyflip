@@ -275,10 +275,10 @@ async function send(ctx, event, payload, opts) {
 
   // --- command (argv array, no shell; non-secret JSON on stdin) ---
   if (eventOn && cfg.command) {
-    const runner = opts.run || ctx.run || _exec.run;
+    const runner = opts.run || ctx.run || _exec.runAsync;
     try {
       const body = JSON.stringify({ event: event, payload: safe === undefined ? null : safe, at: at });
-      const r = runner(cfg.command[0], cfg.command.slice(1), body, { timeoutMs: opts.timeoutMs || 5000 });
+      const r = await runner(cfg.command[0], cfg.command.slice(1), body, { timeoutMs: opts.timeoutMs || 5000 });
       const ok = !!(r && r.code === 0);
       channels.push({
         channel: 'command',

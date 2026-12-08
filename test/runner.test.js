@@ -685,16 +685,16 @@ test('FAB-3190: archiveDone moves old finished records to jobs-done and list --a
       .map((id) => id + '.json')
       .sort(),
   );
-  assert.deepStrictEqual(
-    fs.readdirSync(donePath).sort(),
-    oldIds.map((id) => id + '.json').sort(),
-  );
+  assert.deepStrictEqual(fs.readdirSync(donePath).sort(), oldIds.map((id) => id + '.json').sort());
   if (POSIX) {
     assert.strictEqual(fs.statSync(donePath).mode & 0o777, 0o700);
   }
 
   assert.deepStrictEqual(
-    runner.list(ctx, { running: true }).map((j) => j.id).sort(),
+    runner
+      .list(ctx, { running: true })
+      .map((j) => j.id)
+      .sort(),
     runningIds.slice().sort(),
   );
   assert.strictEqual(runner.list(ctx).length, 7);
@@ -1020,5 +1020,25 @@ test('keyflip run service --check exits 1 when runner is down, 0 without --check
     process.exitCode = prevExitCode;
     ac.abort();
     await p;
+  }
+});
+
+test('runCli service --check sets exitCode 1 when no runner is alive, 0/unset without --check', async function () {
+  const ctx = makeCtx();
+  const prevExitCode = process.exitCode;
+  try {
+    process.exitCode = undefined;
+    const rPlain = runIo();
+    await runnercli.runCli(ctx, ['service'], rPlain.io);
+    assert.strictEqual(rPlain.out.failed, null);
+    assert.ok(process.exitCode === undefined || process.exitCode === 0);
+
+    process.exitCode = undefined;
+    const rCheck = runIo();
+    await runnercli.runCli(ctx, ['service', '--check'], rCheck.io);
+    assert.strictEqual(rCheck.out.failed, null);
+    assert.strictEqual(process.exitCode, 1);
+  } finally {
+    process.exitCode = prevExitCode;
   }
 });

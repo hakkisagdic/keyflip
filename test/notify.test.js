@@ -348,7 +348,11 @@ test('command failure records channel error and computes sent from other channel
   assert.deepStrictEqual(r2.channels, [{ channel: 'command', ok: false, reason: 'ENOENT' }]);
 
   // With webhook succeeding, sent stays true even when command fails.
-  notify.setConfig(ctx, { webhook: 'https://hook.example/x', command: ['/usr/local/bin/my-hook'], events: ['job-lost'] });
+  notify.setConfig(ctx, {
+    webhook: 'https://hook.example/x',
+    command: ['/usr/local/bin/my-hook'],
+    events: ['job-lost'],
+  });
   const r3 = await notify.send(
     ctx,
     'job-lost',
@@ -388,4 +392,23 @@ test('MCP keyflip_notify_status and keyflip_notify_set expose command field', as
   await setTool.run(ctx, { command: null, confirm: true });
   const st2 = await statusTool.run(ctx);
   assert.strictEqual(st2.command, null);
+});
+
+test('send awaits an async command runner', async function () {
+  const ctx = makeCtx();
+  notify.setConfig(ctx, { command: ['/usr/local/bin/my-hook'], events: ['job-lost'] });
+  let finished = false;
+  const asyncRun = async function () {
+    await new Promise(function (resolve) {
+      setTimeout(resolve, 25);
+    });
+    finished = true;
+    return { code: 0, stdout: '', stderr: '', error: null, timedOut: false };
+  };
+  const r = await notify.send(ctx, 'job-lost', { count: 1 }, { run: asyncRun });
+  assert.strictEqual(finished, true);
+  assert.strictEqual(r.sent, true);
+  assert.strictEqual(r.channels.length, 1);
+  assert.strictEqual(r.channels[0].channel, 'command');
+  assert.strictEqual(r.channels[0].ok, true);
 });
