@@ -53,6 +53,8 @@ const STABLE_MS = 10 * 60000;
 const STOP_WAIT_MS = 15000;
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
 const KILL_GRACE_MS = 30000;
+const SNAPSHOT_TTL_MS = 15000;
+const SNAPSHOT_KEYS = ['usage', 'pace', 'state'];
 
 const PARTS = {
   refresh: {
@@ -696,6 +698,132 @@ function loopbackOk(req) {
 /** The read-only loopback server. Resolves { server, port, url }. GET only; no route changes anything. */
 function serveUi(ctx, opts) {
   opts = opts || {};
+  const deps = opts.deps || {};
+  const now =
+    typeof opts.now === 'function'
+      ? opts.now
+      : function () {
+          return Date.now();
+        };
+  const rawTtl =
+    opts.snapshotTtlMs != null
+      ? Number(opts.snapshotTtlMs)
+      : Number(cfg(ctx, 'daemon.snapshotTtlMs', SNAPSHOT_TTL_MS));
+  const ttlMs = Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : SNAPSHOT_TTL_MS;
+  const setInt = opts.setInterval || setInterval;
+  const clearInt = opts.clearInterval || clearInterval;
+
+  const cache = {
+    usage: { value: null, at: null, inflight: null, error: null },
+    pace: { value: null, at: null, inflight: null, error: null },
+    state: { value: null, at: null, inflight: null, error: null },
+  };
+  let closed = false;
+  let refreshing = false;
+  let warmTimer = null;
+  let refreshTimer = null;
+
+  function ageOf(snap) {
+    const ms = Math.floor(now() - snap.at);
+    return ms < 0 ? 0 : ms;
+  }
+
+  function isFresh(entry) {
+    return entry.at !== null && now() - entry.at < ttlMs;
+  }
+
+  const stateDeps = Object.assign({}, deps, {
+    pace: async function () {
+      const entry = cache.pace;
+      if (entry.at !== null && (isFresh(entry) || refreshing)) return entry.value;
+      if (refreshing && entry.error) throw entry.error;
+      try {
+        const snap = await ensureFresh('pace');
+        return snap.value;
+      } catch (err) {
+        if (entry.at !== null) return entry.value;
+        throw err;
+      }
+    },
+  });
+
+  const compute = {
+    usage: function () {
+      return usageData(ctx, deps);
+    },
+    pace: async function () {
+      const res = await paceData(ctx, deps);
+      if (res && res.error) throw new Error(res.error);
+      return res;
+    },
+    state: function () {
+      return uiData(ctx, stateDeps);
+    },
+  };
+
+  function startRefresh(key) {
+    const entry = cache[key];
+    if (entry.inflight) return entry.inflight;
+    let raw;
+    try {
+      raw = Promise.resolve(compute[key]());
+    } catch (err) {
+      raw = Promise.reject(err);
+    }
+    const p = raw.then(
+      function (val) {
+        entry.value = val;
+        entry.at = now();
+        entry.error = null;
+        entry.inflight = null;
+        return { value: entry.value, at: entry.at };
+      },
+      function (err) {
+        entry.error = err;
+        entry.inflight = null;
+        throw err;
+      },
+    );
+    entry.inflight = p;
+    p.catch(function () {
+      /* recorded in entry.error; callers awaiting p still observe the rejection */
+    });
+    return p;
+  }
+
+  function ensureFresh(key) {
+    const entry = cache[key];
+    if (isFresh(entry)) return Promise.resolve({ value: entry.value, at: entry.at });
+    return startRefresh(key);
+  }
+
+  function readSnapshot(key) {
+    const entry = cache[key];
+    if (entry.at !== null) {
+      if (!isFresh(entry) && !closed) startRefresh(key);
+      return Promise.resolve({ value: entry.value, at: entry.at });
+    }
+    return startRefresh(key);
+  }
+
+  async function runCycle(force) {
+    if (closed || refreshing) return;
+    refreshing = true;
+    try {
+      for (const key of SNAPSHOT_KEYS) {
+        if (closed) return;
+        try {
+          if (force) await startRefresh(key);
+          else await ensureFresh(key);
+        } catch {
+          /* recorded in cache[key].error */
+        }
+      }
+    } finally {
+      refreshing = false;
+    }
+  }
+
   const server = http.createServer(function (req, res) {
     if (!loopbackOk(req)) {
       res.writeHead(403, { 'content-type': 'text/plain' });
@@ -708,22 +836,49 @@ function serveUi(ctx, opts) {
     const url = String(req.url || '/').split('?')[0];
     const query = new URLSearchParams(String(req.url || '').split('?')[1] || '');
     if (url === '/v1/usage' || url === '/v1/pace') {
-      const send = function (code, type, body) {
-        res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' });
+      const send = function (code, type, body, extraHeaders) {
+        res.writeHead(
+          code,
+          Object.assign({ 'content-type': type, 'cache-control': 'no-store' }, extraHeaders || {}),
+        );
         res.end(body);
       };
       const work =
         url === '/v1/pace'
-          ? paceData(ctx, opts.deps)
-          : usageData(ctx, opts.deps).then(async function (panel) {
-              if (query.get('format') !== 'xbar') return panel;
-              const _panel = await import('./usagepanel.js');
-              return { xbar: _panel.renderXbar(panel, await paceData(ctx, opts.deps)) };
-            });
+          ? readSnapshot('pace').then(function (snap) {
+              return {
+                type: 'application/json',
+                body: JSON.stringify(snap.value),
+                ageMs: ageOf(snap),
+              };
+            })
+          : query.get('format') === 'xbar'
+            ? Promise.all([
+                readSnapshot('usage'),
+                readSnapshot('pace').catch(function () {
+                  return null;
+                }),
+              ]).then(async function (pair) {
+                const usageSnap = pair[0];
+                const paceSnap = pair[1];
+                const _panel = await import('./usagepanel.js');
+                const xbar = _panel.renderXbar(usageSnap.value, paceSnap ? paceSnap.value : {});
+                return {
+                  type: 'text/plain; charset=utf-8',
+                  body: xbar + '\n',
+                  ageMs: paceSnap ? Math.max(ageOf(usageSnap), ageOf(paceSnap)) : ageOf(usageSnap),
+                };
+              })
+            : readSnapshot('usage').then(function (snap) {
+                return {
+                  type: 'application/json',
+                  body: JSON.stringify(snap.value),
+                  ageMs: ageOf(snap),
+                };
+              });
       work
-        .then(function (d) {
-          if (d && typeof d.xbar === 'string') return send(200, 'text/plain; charset=utf-8', d.xbar + '\n');
-          send(200, 'application/json', JSON.stringify(d));
+        .then(function (r) {
+          send(200, r.type, r.body, { 'x-keyflip-snapshot-age-ms': String(r.ageMs) });
         })
         .catch(function () {
           if (!res.headersSent) send(500, 'text/plain', 'failed');
@@ -732,14 +887,22 @@ function serveUi(ctx, opts) {
       return;
     }
     if (url === '/api/state') {
-      uiData(ctx, opts.deps).then(
-        function (d) {
-          res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-          res.end(JSON.stringify(d));
+      readSnapshot('state').then(
+        function (snap) {
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            'cache-control': 'no-store',
+            'x-keyflip-snapshot-age-ms': String(ageOf(snap)),
+          });
+          res.end(JSON.stringify(snap.value));
         },
         function () {
-          res.writeHead(500, { 'content-type': 'text/plain' });
-          res.end('failed');
+          if (!res.headersSent) {
+            res.writeHead(500, { 'content-type': 'text/plain', 'cache-control': 'no-store' });
+            res.end('failed');
+          } else {
+            res.end();
+          }
         },
       );
       return;
@@ -754,10 +917,34 @@ function serveUi(ctx, opts) {
     res.writeHead(404, { 'content-type': 'text/plain' });
     res.end('not found');
   });
+
+  server.on('close', function () {
+    closed = true;
+    if (warmTimer) {
+      clearTimeout(warmTimer);
+      warmTimer = null;
+    }
+    if (refreshTimer) {
+      clearInt(refreshTimer);
+      refreshTimer = null;
+    }
+  });
+
   return new Promise(function (resolve, reject) {
     server.once('error', reject);
     server.listen(opts.port != null ? opts.port : Number(cfg(ctx, 'daemon.port', 47821)), '127.0.0.1', function () {
       const port = server.address().port;
+      if (opts.warm !== false) {
+        warmTimer = setTimeout(function () {
+          warmTimer = null;
+          runCycle(false);
+        }, 0);
+        if (warmTimer && typeof warmTimer.unref === 'function') warmTimer.unref();
+      }
+      refreshTimer = setInt(function () {
+        runCycle(true);
+      }, ttlMs);
+      if (refreshTimer && typeof refreshTimer.unref === 'function') refreshTimer.unref();
       resolve({ server: server, port: port, url: 'http://127.0.0.1:' + port });
     });
   });
