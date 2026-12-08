@@ -1,0 +1,6 @@
+torch
+torchvision
+transformers>=4.57
+qwen-vl-utils>=0.0.14
+pillow
+huggingface_hub
