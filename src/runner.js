@@ -34,8 +34,6 @@ import * as _config from './config.js';
 import * as _notify from './notify.js';
 import { pidAlive } from './pid.js';
 
-if (ledger.KINDS.indexOf('runner.flag') === -1) ledger.KINDS.push('runner.flag');
-
 const TOOLS = ['claude', 'claude-desktop', 'kiro', 'agy', 'qoder', 'cursor', 'codex', 'chatgpt', 'script', 'other'];
 const AGENT_BINARIES = [
   'claude',

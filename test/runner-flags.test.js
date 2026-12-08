@@ -128,6 +128,7 @@ test('1. cwd under ~/.Trash/ or /Volumes/*/.Trashes/ is flagged cwd-in-trash onc
   assert.strictEqual(after.state, 'exited');
   assert.deepStrictEqual(killCalls, [[-41001, 'SIGTERM']], 'stopped via recorded process group');
 
+  assert.ok(ledger.KINDS.indexOf('runner.flag') !== -1, 'runner.flag is in ledger.KINDS');
   const flagEvents = ledger.query(ctx, { job: job.id, kind: 'runner.flag' });
   assert.strictEqual(flagEvents.length, 1);
   assert.strictEqual(flagEvents[0].result, 'cwd-in-trash');
