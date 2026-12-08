@@ -76,6 +76,7 @@ function run(cmd, args, input, opts) {
 }
 
 const MAX_ASYNC_BUFFER = 1024 * 1024;
+const EXIT_CLOSE_GRACE_MS = 100;
 
 function runAsync(cmd, args, input, opts) {
   opts = opts || {};
@@ -86,18 +87,35 @@ function runAsync(cmd, args, input, opts) {
   if (refusal) return Promise.resolve(refusal);
   return new Promise(function (resolve) {
     let settled = false;
-    let timedOut = false;
     let timer = null;
-    function finish(res) {
+    let exitTimer = null;
+    let child = null;
+    function destroyStreams() {
+      if (!child) return;
+      for (const stream of [child.stdout, child.stderr, child.stdin]) {
+        if (stream && !stream.destroyed) {
+          try {
+            stream.destroy();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+    function finish(res, destroy) {
       if (settled) return;
       settled = true;
       if (timer) {
         clearTimeout(timer);
         timer = null;
       }
+      if (exitTimer) {
+        clearTimeout(exitTimer);
+        exitTimer = null;
+      }
+      if (destroy) destroyStreams();
       resolve(res);
     }
-    let child;
     try {
       child = spawn(cmd, args || [], {
         cwd: opts.cwd,
@@ -141,16 +159,41 @@ function runAsync(cmd, args, input, opts) {
     }
     if (opts.timeoutMs > 0) {
       timer = setTimeout(function () {
-        timedOut = true;
         try {
           child.kill('SIGKILL');
         } catch {
           /* already gone */
         }
+        finish(
+          {
+            code: 1,
+            stdout: Buffer.concat(outChunks).toString('utf8'),
+            stderr: Buffer.concat(errChunks).toString('utf8'),
+            error: null,
+            timedOut: true,
+          },
+          true,
+        );
       }, opts.timeoutMs);
     }
     child.on('error', function (error) {
       finish({ code: 1, stdout: '', stderr: '', error: error, timedOut: false });
+    });
+    child.on('exit', function (code) {
+      if (settled || exitTimer) return;
+      const exitCode = typeof code === 'number' ? code : 1;
+      exitTimer = setTimeout(function () {
+        finish(
+          {
+            code: exitCode,
+            stdout: Buffer.concat(outChunks).toString('utf8'),
+            stderr: Buffer.concat(errChunks).toString('utf8'),
+            error: null,
+            timedOut: false,
+          },
+          true,
+        );
+      }, EXIT_CLOSE_GRACE_MS);
     });
     child.on('close', function (code) {
       finish({
@@ -158,7 +201,7 @@ function runAsync(cmd, args, input, opts) {
         stdout: Buffer.concat(outChunks).toString('utf8'),
         stderr: Buffer.concat(errChunks).toString('utf8'),
         error: null,
-        timedOut: timedOut,
+        timedOut: false,
       });
     });
   });

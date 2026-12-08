@@ -50,3 +50,33 @@ test('runAsync resolves with error and code 1 when binary is missing', async fun
   assert.strictEqual(res.timedOut, false);
   assert.ok(res.error instanceof Error, 'error object is returned');
 });
+
+test('runAsync resolves at timeoutMs even when a grandchild holds stdout/stderr open', async function () {
+  const script =
+    "const { spawn } = require('child_process');" +
+    "const gc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: 'inherit', detached: true });" +
+    'gc.unref();' +
+    'setTimeout(() => {}, 10000);';
+  const start = Date.now();
+  const res = await runAsync(process.execPath, ['-e', script], undefined, { timeoutMs: 300 });
+  const elapsed = Date.now() - start;
+  assert.strictEqual(res.timedOut, true);
+  assert.strictEqual(res.code, 1);
+  assert.strictEqual(res.error, null);
+  assert.ok(elapsed < 1500, 'timed out child must resolve under 1.5 s (took ' + elapsed + ' ms)');
+});
+
+test('runAsync resolves shortly after child exit even when a grandchild holds stdout/stderr open', async function () {
+  const script =
+    "const { spawn } = require('child_process');" +
+    "const gc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: 'inherit', detached: true });" +
+    'gc.unref();' +
+    'process.exit(0);';
+  const start = Date.now();
+  const res = await runAsync(process.execPath, ['-e', script], undefined, { timeoutMs: 5000 });
+  const elapsed = Date.now() - start;
+  assert.strictEqual(res.code, 0);
+  assert.strictEqual(res.timedOut, false);
+  assert.strictEqual(res.error, null);
+  assert.ok(elapsed < 1500, 'exited child must resolve under 1.5 s (took ' + elapsed + ' ms)');
+});
