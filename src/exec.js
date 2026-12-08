@@ -1,5 +1,5 @@
-// Tiny synchronous process runner. Never throws; returns a normalized result.
-import { spawnSync } from 'child_process';
+// Tiny process runner (sync and async). Never throws; returns a normalized result.
+import { spawn, spawnSync } from 'child_process';
 import path from 'path';
 import os from 'os';
 import { refuseCommand, active } from './spawnguard.js';
@@ -75,4 +75,136 @@ function run(cmd, args, input, opts) {
   };
 }
 
-export { run, withKeychainFile, withKeychainFileInput, withUserBin };
+const MAX_ASYNC_BUFFER = 1024 * 1024;
+const EXIT_CLOSE_GRACE_MS = 100;
+
+function runAsync(cmd, args, input, opts) {
+  opts = opts || {};
+  input = withKeychainFileInput(cmd, args, input);
+  args = withKeychainFile(cmd, args);
+  // A test run never opens, quits or notifies through a real desktop tool (see spawnguard.js).
+  const refusal = refuseCommand(cmd, args, input, opts);
+  if (refusal) return Promise.resolve(refusal);
+  return new Promise(function (resolve) {
+    let settled = false;
+    let timer = null;
+    let exitTimer = null;
+    let child = null;
+    function destroyStreams() {
+      if (!child) return;
+      for (const stream of [child.stdout, child.stderr, child.stdin]) {
+        if (stream && !stream.destroyed) {
+          try {
+            stream.destroy();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+    function finish(res, destroy) {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (exitTimer) {
+        clearTimeout(exitTimer);
+        exitTimer = null;
+      }
+      if (destroy) destroyStreams();
+      resolve(res);
+    }
+    try {
+      child = spawn(cmd, args || [], {
+        cwd: opts.cwd,
+        env: withUserBin(opts.env),
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      finish({ code: 1, stdout: '', stderr: '', error: error, timedOut: false });
+      return;
+    }
+    const outChunks = [];
+    const errChunks = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    if (child.stdout) {
+      child.stdout.on('data', function (chunk) {
+        if (outBytes >= MAX_ASYNC_BUFFER) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const room = MAX_ASYNC_BUFFER - outBytes;
+        const slice = buf.length > room ? buf.subarray(0, room) : buf;
+        outChunks.push(slice);
+        outBytes += slice.length;
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on('data', function (chunk) {
+        if (errBytes >= MAX_ASYNC_BUFFER) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const room = MAX_ASYNC_BUFFER - errBytes;
+        const slice = buf.length > room ? buf.subarray(0, room) : buf;
+        errChunks.push(slice);
+        errBytes += slice.length;
+      });
+    }
+    if (child.stdin) {
+      child.stdin.on('error', function () {
+        /* ignore EPIPE */
+      });
+      if (typeof input === 'string') child.stdin.end(input, 'utf8');
+      else child.stdin.end();
+    }
+    if (opts.timeoutMs > 0) {
+      timer = setTimeout(function () {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* already gone */
+        }
+        finish(
+          {
+            code: 1,
+            stdout: Buffer.concat(outChunks).toString('utf8'),
+            stderr: Buffer.concat(errChunks).toString('utf8'),
+            error: null,
+            timedOut: true,
+          },
+          true,
+        );
+      }, opts.timeoutMs);
+    }
+    child.on('error', function (error) {
+      finish({ code: 1, stdout: '', stderr: '', error: error, timedOut: false });
+    });
+    child.on('exit', function (code) {
+      if (settled || exitTimer) return;
+      const exitCode = typeof code === 'number' ? code : 1;
+      exitTimer = setTimeout(function () {
+        finish(
+          {
+            code: exitCode,
+            stdout: Buffer.concat(outChunks).toString('utf8'),
+            stderr: Buffer.concat(errChunks).toString('utf8'),
+            error: null,
+            timedOut: false,
+          },
+          true,
+        );
+      }, EXIT_CLOSE_GRACE_MS);
+    });
+    child.on('close', function (code) {
+      finish({
+        code: typeof code === 'number' ? code : 1,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+        error: null,
+        timedOut: false,
+      });
+    });
+  });
+}
+
+export { run, runAsync, withKeychainFile, withKeychainFileInput, withUserBin };

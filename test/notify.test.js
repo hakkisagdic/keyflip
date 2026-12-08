@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import * as notify from '../src/notify.js';
+import * as mcp from '../src/mcp.js';
 import { makeCtx, assertPrivateMode } from './helpers.js';
 
 // A fetch double that records every call and returns a canned response.
@@ -33,7 +34,9 @@ test('getConfig returns safe defaults when no file exists', function () {
   const cfg = notify.getConfig(ctx);
   assert.strictEqual(cfg.webhook, null);
   assert.strictEqual(cfg.desktop, false);
+  assert.strictEqual(cfg.command, null);
   assert.deepStrictEqual(cfg.events, notify.KNOWN_EVENTS);
+  assert.ok(notify.KNOWN_EVENTS.includes('job-lost'));
 });
 
 test('setConfig merges patches without dropping other fields, and persists 0600', function () {
@@ -246,4 +249,166 @@ test('test() reports no-sink when nothing is configured', async function () {
   const r = await notify.test(ctx, { fetch: fetchRecorder() });
   assert.strictEqual(r.sent, false);
   assert.strictEqual(r.reason, 'no-sink');
+});
+
+// ---- command channel ----
+test('command validation accepts 1-8 item absolute-path argv arrays and rejects invalid values', function () {
+  const ctx = makeCtx();
+  const one = notify.setConfig(ctx, { command: ['/usr/local/bin/my-hook'] });
+  assert.deepStrictEqual(one.command, ['/usr/local/bin/my-hook']);
+  assertPrivateMode(notify.notifyPath(ctx));
+
+  const eight = ['/usr/local/bin/my-hook', 'a', 'b', 'c', 'd', 'e', 'f', 'g'];
+  assert.deepStrictEqual(notify.setConfig(ctx, { command: eight }).command, eight);
+  assert.deepStrictEqual(notify.getConfig(ctx).command, eight);
+
+  // Relative paths, empty, >8 items, non-strings, and control chars are rejected (null).
+  [
+    'not-an-array',
+    [],
+    ['./hook.sh'],
+    ['cat'],
+    ['/usr/local/bin/my-hook', '1', '2', '3', '4', '5', '6', '7', '8'],
+    ['/usr/local/bin/my-hook', 42],
+    ['/usr/local/bin/my-hook\nrm'],
+    ['/usr/local/bin/my-hook', 'arg\x00x'],
+    ['/usr/local/bin/my-hook', 'arg\x1b[31m'],
+  ].forEach(function (bad) {
+    assert.strictEqual(notify.setConfig(ctx, { command: bad }).command, null);
+  });
+
+  // Clearing with null keeps other fields intact.
+  notify.setConfig(ctx, { webhook: 'https://hook.example/x', command: ['/usr/local/bin/my-hook', '--flag'] });
+  const cleared = notify.setConfig(ctx, { command: null });
+  assert.strictEqual(cleared.command, null);
+  assert.strictEqual(cleared.webhook, 'https://hook.example/x');
+});
+
+test('send invokes command once with non-secret JSON on stdin when event is enabled', async function () {
+  const ctx = makeCtx();
+  notify.setConfig(ctx, {
+    command: ['/usr/local/bin/my-hook', '--tag', 'runner'],
+    events: ['job-lost'],
+  });
+  const run = runRecorder({ code: 0, stdout: '', stderr: '', error: null });
+  const r = await notify.send(
+    ctx,
+    'job-lost',
+    {
+      message: 'keyflip: 1 job(s) ended while no runner was up; exit status unknown',
+      count: 1,
+      token: 'secret-should-drop',
+      nested: { apiKey: 'ak-drop', ok: 'keep' },
+    },
+    { run: run },
+  );
+  assert.strictEqual(r.sent, true);
+  assert.strictEqual(r.channels.length, 1);
+  assert.strictEqual(r.channels[0].channel, 'command');
+  assert.strictEqual(r.channels[0].ok, true);
+  assert.strictEqual(run.calls.length, 1);
+  assert.strictEqual(run.calls[0].cmd, '/usr/local/bin/my-hook');
+  assert.deepStrictEqual(run.calls[0].args, ['--tag', 'runner']);
+  assert.strictEqual(run.calls[0].opts.timeoutMs, 5000);
+  const body = JSON.parse(run.calls[0].input);
+  assert.strictEqual(body.event, 'job-lost');
+  assert.strictEqual(body.at, ctx.now());
+  assert.strictEqual(body.payload.count, 1);
+  assert.strictEqual(body.payload.nested.ok, 'keep');
+  assert.strictEqual('token' in body.payload, false);
+  assert.strictEqual('apiKey' in body.payload.nested, false);
+  assert.strictEqual(run.calls[0].input.indexOf('secret-should-drop'), -1);
+  assert.strictEqual(run.calls[0].input.indexOf('ak-drop'), -1);
+});
+
+test('send skips command when event is disabled', async function () {
+  const ctx = makeCtx();
+  notify.setConfig(ctx, { command: ['/usr/local/bin/my-hook'], events: ['switch'] });
+  const run = runRecorder({ code: 0 });
+  const r = await notify.send(ctx, 'job-lost', { count: 1 }, { run: run });
+  assert.strictEqual(r.sent, false);
+  assert.strictEqual(r.reason, 'event-disabled');
+  assert.strictEqual(run.calls.length, 0);
+});
+
+test('command failure records channel error and computes sent from other channels', async function () {
+  const ctx = makeCtx();
+  notify.setConfig(ctx, { command: ['/usr/local/bin/my-hook'], events: ['job-lost'] });
+  const failRun = runRecorder({ code: 2, stderr: 'hook failed', error: null });
+  const r1 = await notify.send(ctx, 'job-lost', { count: 1 }, { run: failRun });
+  assert.strictEqual(r1.sent, false);
+  assert.strictEqual(r1.reason, 'delivery-failed');
+  assert.deepStrictEqual(r1.channels, [{ channel: 'command', ok: false, reason: 'hook failed' }]);
+
+  const throwRun = function () {
+    throw new Error('ENOENT');
+  };
+  const r2 = await notify.send(ctx, 'job-lost', { count: 1 }, { run: throwRun });
+  assert.strictEqual(r2.sent, false);
+  assert.deepStrictEqual(r2.channels, [{ channel: 'command', ok: false, reason: 'ENOENT' }]);
+
+  // With webhook succeeding, sent stays true even when command fails.
+  notify.setConfig(ctx, {
+    webhook: 'https://hook.example/x',
+    command: ['/usr/local/bin/my-hook'],
+    events: ['job-lost'],
+  });
+  const r3 = await notify.send(
+    ctx,
+    'job-lost',
+    { count: 1 },
+    { fetch: fetchRecorder({ ok: true, status: 200 }), run: failRun },
+  );
+  assert.strictEqual(r3.sent, true);
+  assert.strictEqual(r3.channels.length, 2);
+  assert.ok(r3.channels.some((c) => c.channel === 'webhook' && c.ok));
+  assert.ok(r3.channels.some((c) => c.channel === 'command' && !c.ok));
+});
+
+test('test() fires through command channel when configured', async function () {
+  const ctx = makeCtx();
+  notify.setConfig(ctx, { command: ['/usr/local/bin/my-hook'], events: ['job-lost'] });
+  const run = runRecorder({ code: 0 });
+  const r = await notify.test(ctx, { run: run });
+  assert.strictEqual(r.sent, true);
+  assert.strictEqual(run.calls.length, 1);
+  assert.strictEqual(JSON.parse(run.calls[0].input).event, 'test');
+});
+
+test('MCP keyflip_notify_status and keyflip_notify_set expose command field', async function () {
+  const ctx = makeCtx();
+  const byName = Object.fromEntries(mcp.TOOLS.map((t) => [t.name, t]));
+  const setTool = byName.keyflip_notify_set;
+  const statusTool = byName.keyflip_notify_status;
+  assert.ok(setTool.inputSchema.properties.command, 'command property exists in MCP schema');
+  assert.deepStrictEqual(setTool.inputSchema.properties.command.type, ['array', 'null']);
+
+  const setRes = await setTool.run(ctx, { command: ['/usr/local/bin/my-hook', '--once'], confirm: true });
+  assert.deepStrictEqual(setRes.notify.command, ['/usr/local/bin/my-hook', '--once']);
+
+  const st1 = await statusTool.run(ctx);
+  assert.deepStrictEqual(st1.command, ['/usr/local/bin/my-hook', '--once']);
+
+  await setTool.run(ctx, { command: null, confirm: true });
+  const st2 = await statusTool.run(ctx);
+  assert.strictEqual(st2.command, null);
+});
+
+test('send awaits an async command runner', async function () {
+  const ctx = makeCtx();
+  notify.setConfig(ctx, { command: ['/usr/local/bin/my-hook'], events: ['job-lost'] });
+  let finished = false;
+  const asyncRun = async function () {
+    await new Promise(function (resolve) {
+      setTimeout(resolve, 25);
+    });
+    finished = true;
+    return { code: 0, stdout: '', stderr: '', error: null, timedOut: false };
+  };
+  const r = await notify.send(ctx, 'job-lost', { count: 1 }, { run: asyncRun });
+  assert.strictEqual(finished, true);
+  assert.strictEqual(r.sent, true);
+  assert.strictEqual(r.channels.length, 1);
+  assert.strictEqual(r.channels[0].channel, 'command');
+  assert.strictEqual(r.channels[0].ok, true);
 });

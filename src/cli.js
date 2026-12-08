@@ -540,7 +540,7 @@ function usage() {
     '  keyflip llm [status|set --provider claude|ollama|openai [--model M] [--base-url U] [--key-env NAME]|test [--timeout ms]|off]   what runs dream/distill/recall, and whose quota it burns (keys are named, never stored)',
   );
   print(
-    '  keyflip notify [status|set --webhook URL --events a,b,c|test|off]   push alerts on quota/switch/fleet-reply',
+    '  keyflip notify [status|set --webhook URL --events a,b,c [--command PATH] [--no-command]|test|off]   push alerts on quota/switch/fleet-reply/job-lost',
   );
   print(
     '  keyflip import-env [<file>] [--dry-run] [--env]   import provider endpoints from a .env file / the environment',
@@ -2954,7 +2954,7 @@ function cmdAuditLog(ctx, rest) {
   });
 }
 
-// Notifications / webhooks on key events (quota / switch / fleet-reply).
+// Notifications / webhooks on key events (quota / switch / fleet-reply / job-lost).
 async function cmdNotify(ctx, rest) {
   const notify = _notify;
   const sub = rest[0];
@@ -2971,27 +2971,67 @@ async function cmdNotify(ctx, rest) {
       '  desktop: ' +
         (cfg.desktop ? 'on' + (ctx.platform === 'darwin' ? '' : style.dim(' (macOS only — inactive here)')) : 'off'),
     );
+    print(
+      '  command: ' +
+        (cfg.command
+          ? cfg.command[0] + style.dim(' (' + cfg.command.length + (cfg.command.length === 1 ? ' item)' : ' items)'))
+          : style.dim('(none)')),
+    );
     print('  events:  ' + (cfg.events.length ? cfg.events.join(', ') : style.dim('(none)')));
     return;
   }
   if (sub === 'set') {
     const patch = {};
-    const wi = args.indexOf('--webhook');
-    if (wi !== -1) patch.webhook = args[wi + 1] || null;
-    const ei = args.indexOf('--events');
-    if (ei !== -1)
-      patch.events = String(args[ei + 1] || '')
-        .split(',')
-        .map(function (s) {
-          return s.trim();
-        })
-        .filter(Boolean);
-    if (args.indexOf('--desktop') !== -1) patch.desktop = true;
-    if (args.indexOf('--no-desktop') !== -1) patch.desktop = false;
+    let hasCmd = false;
+    let cmdPath = null;
+    const cmdArgs = [];
+    let sawCmdArg = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--webhook' || a.indexOf('--webhook=') === 0) {
+        const v = a === '--webhook' ? args[++i] : a.slice('--webhook='.length);
+        patch.webhook = v || null;
+      } else if (a === '--events' || a.indexOf('--events=') === 0) {
+        const v = a === '--events' ? args[++i] : a.slice('--events='.length);
+        patch.events = String(v || '')
+          .split(',')
+          .map(function (s) {
+            return s.trim();
+          })
+          .filter(Boolean);
+      } else if (a === '--desktop') {
+        patch.desktop = true;
+      } else if (a === '--no-desktop') {
+        patch.desktop = false;
+      } else if (a === '--command' || a.indexOf('--command=') === 0) {
+        const v = a === '--command' ? args[++i] : a.slice('--command='.length);
+        if (v === undefined) return fail('--command requires an absolute path');
+        hasCmd = true;
+        cmdPath = v;
+        delete patch.command;
+      } else if (a === '--command-arg' || a.indexOf('--command-arg=') === 0) {
+        const v = a === '--command-arg' ? args[++i] : a.slice('--command-arg='.length);
+        if (v === undefined) return fail('--command-arg requires a value');
+        sawCmdArg = true;
+        cmdArgs.push(v);
+      } else if (a === '--no-command') {
+        hasCmd = false;
+        cmdPath = null;
+        cmdArgs.length = 0;
+        sawCmdArg = false;
+        patch.command = null;
+      }
+    }
+    if (sawCmdArg && !hasCmd) return fail('--command-arg requires --command <absolute-path>');
+    if (hasCmd) patch.command = [cmdPath].concat(cmdArgs);
     if (!Object.keys(patch).length)
-      return fail('nothing to set (use --webhook URL | --events a,b,c | --desktop | --no-desktop)');
+      return fail(
+        'nothing to set (use --webhook URL | --events a,b,c | --desktop | --no-desktop | --command PATH [--command-arg ARG]... | --no-command)',
+      );
     const cfg = notify.setConfig(ctx, patch);
     if (patch.webhook && !cfg.webhook) print(style.warn('⚠ ') + 'webhook ignored — must be an http(s) URL');
+    if (patch.command && !cfg.command)
+      print(style.warn('⚠ ') + 'command ignored — must be an absolute path (1-8 items, no control chars)');
     if (JSON_MODE) {
       jsonOut({ notify: cfg });
       return;
@@ -3000,12 +3040,12 @@ async function cmdNotify(ctx, rest) {
     return cmdNotify(ctx, ['status']);
   }
   if (sub === 'off') {
-    const cfg = notify.setConfig(ctx, { webhook: null, desktop: false });
+    const cfg = notify.setConfig(ctx, { webhook: null, desktop: false, command: null });
     if (JSON_MODE) {
       jsonOut({ notify: cfg });
       return;
     }
-    print(style.ok('✅') + ' notifications off (webhook cleared, desktop disabled).');
+    print(style.ok('✅') + ' notifications off (webhook cleared, desktop disabled, command cleared).');
     return;
   }
   if (sub === 'test') {
@@ -3048,7 +3088,7 @@ async function cmdNotify(ctx, rest) {
     return;
   }
   return fail(
-    'usage: keyflip notify [status | set --webhook URL --events a,b,c [--desktop|--no-desktop] | test | off]',
+    'usage: keyflip notify [status | set --webhook URL --events a,b,c [--desktop|--no-desktop] [--command PATH [--command-arg ARG]...|--no-command] | test | off]',
   );
 }
 

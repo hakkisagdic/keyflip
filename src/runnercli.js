@@ -31,7 +31,7 @@ const RUN_USAGE = [
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S [--force])',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
   '       keyflip run orphans-at-risk [--tool T]      (read-only: what would die if that app quit)',
-  '       keyflip run install [--force]|uninstall|service|serve (the launchd agent ' + runner.LABEL + ')',
+  '       keyflip run install [--force]|uninstall|service [--check]|serve (the launchd agent ' + runner.LABEL + ')',
   '  tools: ' + runner.TOOLS.join(', '),
   '  The job runs under the keyflip runner in its own process group, not under the caller, so it',
   '  survives the caller (and its app) quitting. keyflip run <account> still starts a parallel session.',
@@ -679,6 +679,7 @@ async function runCli(ctx, rest, io, deps) {
             (r.installed === false ? ' — not installed (keyflip run install)' : ''),
         );
       });
+      if (f.check && !r.alive) process.exitCode = 1;
       return;
     }
   }

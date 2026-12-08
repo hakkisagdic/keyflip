@@ -10,6 +10,7 @@ import path from 'path';
 import http from 'http';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
+import * as notify from '../src/notify.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -144,4 +145,46 @@ test('no webhook configured → a switch still succeeds and sends nothing', asyn
   } finally {
     await sink.close();
   }
+});
+
+test('job-lost is in KNOWN_EVENTS and explicit events lists keep their selection', function () {
+  assert.ok(notify.KNOWN_EVENTS.includes('job-lost'));
+  const home = setupHome();
+  const r = run(home, ['notify', 'set', '--events', 'switch', '--json']);
+  assert.strictEqual(r.status, 0, r.stderr);
+  const cfg = JSON.parse(r.stdout).notify;
+  assert.deepStrictEqual(cfg.events, ['switch']);
+});
+
+test('CLI notify set --command, status (omits args), test, and off', function () {
+  const home = setupHome();
+  const set = run(home, [
+    'notify',
+    'set',
+    '--command',
+    process.execPath,
+    '--command-arg',
+    '-e',
+    '--command-arg',
+    'process.exit(0)',
+  ]);
+  assert.strictEqual(set.status, 0, set.stderr);
+  assert.match(set.stdout, /command:\s+/);
+  assert.match(set.stdout, /\(3 items\)/);
+  assert.strictEqual(set.stdout.indexOf('process.exit(0)'), -1, 'status must not print command arguments');
+
+  const st = run(home, ['notify', 'status']);
+  assert.strictEqual(st.status, 0, st.stderr);
+  assert.match(st.stdout, /command:\s+/);
+  assert.strictEqual(st.stdout.indexOf('process.exit(0)'), -1);
+
+  const tst = run(home, ['notify', 'test', '--json']);
+  assert.strictEqual(tst.status, 0, tst.stderr);
+  const parsed = JSON.parse(tst.stdout);
+  assert.strictEqual(parsed.sent, true);
+  assert.deepStrictEqual(parsed.channels, [{ channel: 'command', ok: true }]);
+
+  const off = run(home, ['notify', 'off', '--json']);
+  assert.strictEqual(off.status, 0, off.stderr);
+  assert.strictEqual(JSON.parse(off.stdout).notify.command, null);
 });

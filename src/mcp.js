@@ -4585,23 +4585,24 @@ const TOOLS = [
     name: 'keyflip_notify_status',
     title: 'Notification settings',
     description:
-      "Show keyflip's outbound notification config: webhook URL (if any), enabled events (quota/switch/fleet-reply/…), and whether macOS desktop banners are on. Read-only.",
+      "Show keyflip's outbound notification config: webhook URL (if any), local command hook argv (if any), enabled events (quota/switch/fleet-reply/token-refresh/exception/job-lost), and whether macOS desktop banners are on. Read-only.",
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
       const c = _notify.getConfig(ctx);
-      return { webhook: c.webhook, events: c.events, desktop: c.desktop };
+      return { webhook: c.webhook, events: c.events, desktop: c.desktop, command: c.command };
     },
   },
   {
     name: 'keyflip_notify_set',
     title: 'Configure notifications',
     description:
-      'Set the notification webhook (http(s) only), the enabled event list, and/or the macOS desktop-banner toggle. keyflip POSTs a NON-SECRET summary { event, payload, at } on each enabled event. Pass webhook:null to clear it. Mutating — ask the user, then confirm=true.',
+      'Set the notification webhook (http(s) only), the local command hook (1-8 string argv starting with an absolute path, no shell; stdin receives JSON), the enabled event list, and/or the macOS desktop-banner toggle. keyflip sends a NON-SECRET summary { event, payload, at } on each enabled event. Pass webhook:null or command:null to clear. Mutating — ask the user, then confirm=true.',
     inputSchema: {
       type: 'object',
       properties: {
         webhook: { type: ['string', 'null'] },
+        command: { type: ['array', 'null'], items: { type: 'string' }, minItems: 1, maxItems: 8 },
         events: { type: 'array', items: { type: 'string' } },
         desktop: { type: 'boolean' },
         confirm: confirmProp.confirm,
@@ -4614,6 +4615,7 @@ const TOOLS = [
       needConfirm(args);
       const patch = {};
       if ('webhook' in args) patch.webhook = args.webhook == null ? null : String(args.webhook);
+      if ('command' in args) patch.command = args.command == null ? null : args.command;
       if (Array.isArray(args.events)) patch.events = args.events;
       if (typeof args.desktop === 'boolean') patch.desktop = args.desktop;
       const l = await lock.acquire(ctx.configDir);
@@ -4628,7 +4630,7 @@ const TOOLS = [
     name: 'keyflip_notify_test',
     title: 'Send a test notification',
     description:
-      'Fire a synthetic "test" event through the configured sinks (webhook POST and/or macOS banner) so the user can verify wiring. Outbound side effect — ask the user first, then confirm=true.',
+      'Fire a synthetic "test" event through the configured sinks (webhook POST, command hook, and/or macOS banner) so the user can verify wiring. Outbound side effect — ask the user first, then confirm=true.',
     inputSchema: {
       type: 'object',
       properties: { confirm: confirmProp.confirm },

@@ -425,6 +425,14 @@ function isGroupAlive(pgid, deps) {
   return groupAlive(pgid);
 }
 
+function resolveNotifySend(ctx, deps) {
+  if (deps && typeof deps.notifySend === 'function') return deps.notifySend;
+  if (deps && typeof deps.notify === 'function') return deps.notify;
+  if (deps && deps.notify && typeof deps.notify.send === 'function') return deps.notify.send;
+  if (ctx && ctx.notify && typeof ctx.notify.send === 'function') return ctx.notify.send;
+  return _notify.send;
+}
+
 // ps etime "[[dd-]hh:]mm:ss" -> seconds.
 function etimeSec(s) {
   const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(String(s || '').trim());
@@ -675,6 +683,7 @@ function serve(ctx, opts) {
     delete lastCritical[id];
     delete flagState.lastChecked[id];
     delete flagState.lastOwnerEtime[id];
+    return rec;
   }
 
   function start(req) {
@@ -813,14 +822,38 @@ function serve(ctx, opts) {
 
   // Re-adopt: a job still alive from an earlier runner keeps running and stays tracked; one that died
   // while no runner was up is closed as lost (its exit code is gone with its parent).
+  const lost = [];
   allJobs(ctx).forEach(function (r) {
     if (r.state === 'running') {
       const who = leaderCheck(r, opts.deps);
       if (who === 'same' || who === 'unknown' || (who === 'gone' && isGroupAlive(r.pgid, opts.deps)))
         adopted[r.id] = true;
-      else finish(r.id, null, null, { state: 'lost' }); // gone, or its pid now belongs to another process
+      else {
+        const closed = finish(r.id, null, null, { state: 'lost' }); // gone, or its pid now belongs to another process
+        if (closed && closed.state === 'lost') lost.push(closed);
+      }
     }
   });
+  if (lost.length) {
+    const sendNotify = resolveNotifySend(ctx, opts.deps);
+    const payload = {
+      message: 'keyflip: ' + lost.length + ' job(s) ended while no runner was up; exit status unknown',
+      count: lost.length,
+      jobs: lost.slice(0, 5).map(function (j) {
+        return {
+          id: j.id,
+          owner: j.owner,
+          label: j.label || null,
+          endedAt: j.endedAt || null,
+        };
+      }),
+    };
+    Promise.resolve()
+      .then(function () {
+        return sendNotify(ctx, 'job-lost', payload);
+      })
+      .catch(function () {});
+  }
 
   return new Promise(function (resolve) {
     let stopped = false;
@@ -1405,11 +1438,7 @@ async function applyFlag(ctx, rec, reason, nowMs, maxRunMs, deps, opts) {
     /* notice write is best effort */
   }
   try {
-    const notifySend =
-      (deps && typeof deps.notifySend === 'function' && deps.notifySend) ||
-      (deps && deps.notify && typeof deps.notify.send === 'function' && deps.notify.send) ||
-      (ctx && ctx.notify && typeof ctx.notify.send === 'function' && ctx.notify.send) ||
-      _notify.send;
+    const notifySend = resolveNotifySend(ctx, deps);
     const notifyOpts =
       deps && deps.notifyOpts
         ? deps.notifyOpts
