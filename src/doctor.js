@@ -1061,7 +1061,7 @@ function runnerPriority(ctx, add, opts) {
       ', runner.processType wants ' +
       want +
       ': runner jobs run in the installed class until it is reloaded',
-    host.fix + ' (jobs already running keep running and keep their old class until they end)',
+    host.fix + ' (refuses while runner jobs are running; wait for them to finish or pass --force)',
     extra,
   );
 }

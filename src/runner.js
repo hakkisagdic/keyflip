@@ -1787,6 +1787,10 @@ function install(ctx, opts) {
   const c = selfbin.argvFor(self, ['run', 'serve']);
   const bad = selfbin.problems(c, { fs: opts.fs });
   if (bad.length) return { ok: false, reason: 'unrunnable', detail: bad.join('; ') };
+  if (!opts.force) {
+    const liveJobs = _keyflipd.runningRunnerJobs(ctx, opts);
+    if (liveJobs.length) return _keyflipd.runningJobsRefusal(LABEL, liveJobs);
+  }
   const p = plistPath(ctx.home);
   const defaultDir = path.join(ctx.home || os.homedir(), '.config', 'keyflip');
   try {

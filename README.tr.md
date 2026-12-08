@@ -1680,6 +1680,12 @@ keyflip ledger query --since 2h --kind switch
   olur. Komut iş kimliğini hemen döner; iş tablosu keyflip yapılandırma
   dizininde `runner/jobs/` altında durur ve runner yeniden başlasa da kalır
   (canlı işler yeniden sahiplenilir).
+- İşler koşucuyu taşıyan launchd işinin (`dev.keyflip.daemon`, ya da tek başına
+  `dev.keyflip.runner`) sınıfında çalışır: varsayılan `Interactive`tir; daha
+  düşük öncelik için `keyflip config set runner.processType standard|background`
+  ayarlanır. Değişiklik bir sonraki `keyflip daemon start` / `keyflip run
+  install` ile uygulanır (koşan iş varken her iki komut da `--force`
+  olmadan reddeder); `keyflip doctor` kurulu sınıf beklenden farklıysa gösterir.
 - Bir iş şu durumlarda **kritik bölümdedir**: `--critical` ile başlatıldıysa,
   `--critical-lock` dosyası varsa ve işin süreç ağacınca oluşturulduysa (kilitteki
   pid ya da işin başlangıcından sonra oluşturulmuş olması), ya da

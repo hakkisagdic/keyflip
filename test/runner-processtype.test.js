@@ -12,6 +12,8 @@ import * as runner from '../src/runner.js';
 import * as d from '../src/keyflipd.js';
 import * as config from '../src/config.js';
 import * as doctor from '../src/doctor.js';
+import { daemonCli } from '../src/daemoncli.js';
+import { runCli } from '../src/runnercli.js';
 
 const C = { exec: '/usr/local/bin/node', args: ['/opt/keyflip/bin/keyflip.js', 'run', 'serve'] };
 
@@ -48,8 +50,9 @@ test('runner and daemon plists: Interactive by default, each runner.processType 
     assert.strictEqual(processType(build(C, { home: home, processType: 'standard' })), 'Standard');
     assert.strictEqual(processType(build(C, { home: home, processType: 'background' })), 'Background');
   }
-  // the runner plist still abandons its process group: jobs outlive a reload of the runner
+  // both plists abandon their process group: jobs outlive a reload of the runner or daemon
   assert.match(runner.buildPlist(C, { home: home }), /<key>AbandonProcessGroup<\/key><true\/>/);
+  assert.match(d.buildPlist(C, { home: home }), /<key>AbandonProcessGroup<\/key><true\/>/);
 });
 
 test('run install writes the configured class; the default install is Interactive', function () {
@@ -149,4 +152,171 @@ test('doctor: no runner installed, or not macOS -> no runner priority line', asy
     r.checks.find((x) => x.name === 'runner priority'),
     undefined,
   );
+});
+
+// ---- (d) reload refusal while runner jobs are running -----------------------------------------------
+
+function writeRunningJob(ctx, overrides) {
+  const rec = Object.assign(
+    {
+      version: 1,
+      id: 'j-20261205-100000-abcdef',
+      owner: 'script:gate',
+      tool: 'script',
+      ownerName: 'gate',
+      label: 'build',
+      cmd: ['node', '-e', 'setTimeout(() => {}, 60000)'],
+      cwd: ctx.home,
+      log: path.join(ctx.configDir, 'runner', 'logs', 'j-20261205-100000-abcdef.log'),
+      state: 'running',
+      pid: process.pid,
+      pgid: process.pid,
+      requestedAt: '2026-12-05T10:00:00.000Z',
+      startedAt: '2026-12-05T10:00:00.000Z',
+      startedAtMs: Date.now(),
+    },
+    overrides || {},
+  );
+  const jobsDir = path.join(ctx.configDir, 'runner', 'jobs');
+  fs.mkdirSync(jobsDir, { recursive: true });
+  fs.writeFileSync(path.join(jobsDir, rec.id + '.json'), JSON.stringify(rec, null, 2) + '\n');
+  return rec;
+}
+
+function fakeIo() {
+  const printed = [];
+  const failed = [];
+  return {
+    JSON_MODE: false,
+    printed,
+    failed,
+    print(s) {
+      printed.push(String(s));
+    },
+    fail(s) {
+      failed.push(String(s));
+    },
+    jsonOut(o) {
+      printed.push(JSON.stringify(o));
+    },
+  };
+}
+
+function launchctlCalls(calls) {
+  return calls.filter((c) => /^launchctl\b/.test(c));
+}
+
+test('run install refuses when a runner job is running, lists it, and proceeds with --force', function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const script = fakeScript(ctx);
+  const oldPlist = runner.buildPlist(C, { home: ctx.home, processType: 'standard' });
+  writePlist(ctx.home, runner.LABEL, oldPlist);
+  const job = writeRunningJob(ctx);
+  const calls = [];
+  const opts = { run: fakeLaunchctl(calls), platform: 'darwin', script: script, execPath: process.execPath };
+
+  const blocked = runner.install(ctx, opts);
+  assert.strictEqual(blocked.ok, false);
+  assert.strictEqual(blocked.reason, 'running-jobs');
+  assert.strictEqual(blocked.jobs.length, 1);
+  assert.strictEqual(blocked.jobs[0].id, job.id);
+  assert.strictEqual(blocked.jobs[0].owner, job.owner);
+  assert.strictEqual(blocked.jobs[0].label, job.label);
+  assert.strictEqual(blocked.jobs[0].pid, job.pid);
+  assert.match(blocked.detail, new RegExp(job.id));
+  assert.match(blocked.detail, /script:gate/);
+  assert.match(blocked.detail, /\[build\]/);
+  assert.match(blocked.detail, new RegExp('pid=' + job.pid));
+  assert.match(blocked.detail, /--force/);
+  assert.strictEqual(launchctlCalls(calls).length, 0, 'launchctl must not be called when refused');
+  assert.strictEqual(fs.readFileSync(runner.plistPath(ctx.home), 'utf8'), oldPlist, 'existing plist stays untouched');
+
+  const forced = runner.install(ctx, Object.assign({}, opts, { force: true }));
+  assert.strictEqual(forced.ok, true, JSON.stringify(forced));
+  assert.ok(launchctlCalls(calls).length > 0, 'launchctl runs with --force');
+  assert.strictEqual(processType(fs.readFileSync(runner.plistPath(ctx.home), 'utf8')), 'Interactive');
+});
+
+test('daemon start refuses when a runner job is running, lists it, and proceeds with --force', function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const script = fakeScript(ctx);
+  const oldPlist = d.buildPlist(C, { home: ctx.home, processType: 'standard' });
+  writePlist(ctx.home, d.LABEL, oldPlist);
+  const job = writeRunningJob(ctx, { id: 'j-20261205-100001-123456', label: 'gate-run' });
+  const calls = [];
+  const opts = { run: fakeLaunchctl(calls), platform: 'darwin', script: script, execPath: process.execPath };
+
+  const blocked = d.start(ctx, opts);
+  assert.strictEqual(blocked.ok, false);
+  assert.strictEqual(blocked.reason, 'running-jobs');
+  assert.strictEqual(blocked.jobs.length, 1);
+  assert.strictEqual(blocked.jobs[0].id, job.id);
+  assert.match(blocked.detail, new RegExp(job.id));
+  assert.match(blocked.detail, /script:gate/);
+  assert.match(blocked.detail, /\[gate-run\]/);
+  assert.match(blocked.detail, /--force/);
+  assert.strictEqual(launchctlCalls(calls).length, 0, 'launchctl must not be called when refused');
+  assert.strictEqual(processType(fs.readFileSync(d.plistPath(ctx.home), 'utf8')), 'Standard');
+
+  const forced = d.start(ctx, Object.assign({}, opts, { force: true }));
+  assert.strictEqual(forced.ok, true, JSON.stringify(forced));
+  assert.ok(launchctlCalls(calls).length > 0, 'launchctl runs with --force');
+  const nextPlist = fs.readFileSync(d.plistPath(ctx.home), 'utf8');
+  assert.strictEqual(processType(nextPlist), 'Interactive');
+  assert.match(nextPlist, /<key>AbandonProcessGroup<\/key><true\/>/);
+});
+
+test('stale or exited runner jobs do not block run install or daemon start', function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const script = fakeScript(ctx);
+  writeRunningJob(ctx, { id: 'j-20261205-100002-aaaaaa', state: 'exited', pid: 999998, pgid: null });
+  writeRunningJob(ctx, { id: 'j-20261205-100003-bbbbbb', state: 'running', pid: 999999, pgid: null });
+  const opts = {
+    run: fakeLaunchctl([]),
+    platform: 'darwin',
+    script: script,
+    execPath: process.execPath,
+    alive: () => false,
+  };
+  assert.strictEqual(runner.install(ctx, opts).ok, true);
+  assert.strictEqual(d.start(ctx, opts).ok, true);
+});
+
+test('CLI wiring: daemon start and run install refuse while jobs run and accept --force', async function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const script = fakeScript(ctx);
+  const job = writeRunningJob(ctx);
+  const calls = [];
+  const launchd = { run: fakeLaunchctl(calls), platform: 'darwin', script: script, execPath: process.execPath };
+
+  const io1 = fakeIo();
+  await daemonCli(ctx, ['start'], io1, { launchd });
+  assert.strictEqual(io1.failed.length, 1);
+  assert.match(io1.failed[0], new RegExp(job.id));
+  assert.match(io1.failed[0], /--force/);
+  assert.strictEqual(launchctlCalls(calls).length, 0);
+
+  const io2 = fakeIo();
+  await daemonCli(ctx, ['start', '--force'], io2, { launchd });
+  assert.strictEqual(io2.failed.length, 0);
+  assert.ok(launchctlCalls(calls).length > 0);
+
+  calls.length = 0;
+  const prevExit = process.exitCode;
+  try {
+    const io3 = fakeIo();
+    process.exitCode = 0;
+    await runCli(ctx, ['install'], io3, { launchd });
+    assert.strictEqual(process.exitCode, 1);
+    assert.ok(io3.printed.some((line) => line.includes(job.id) && line.includes('--force')));
+    assert.strictEqual(launchctlCalls(calls).length, 0);
+
+    const io4 = fakeIo();
+    process.exitCode = 0;
+    await runCli(ctx, ['install', '--force'], io4, { launchd });
+    assert.strictEqual(process.exitCode, 0);
+    assert.ok(launchctlCalls(calls).length > 0);
+  } finally {
+    process.exitCode = prevExit;
+  }
 });

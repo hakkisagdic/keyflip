@@ -31,7 +31,7 @@ const RUN_USAGE = [
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S [--force])',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
   '       keyflip run orphans-at-risk [--tool T]      (read-only: what would die if that app quit)',
-  '       keyflip run install|uninstall|service|serve (the launchd agent ' + runner.LABEL + ')',
+  '       keyflip run install [--force]|uninstall|service|serve (the launchd agent ' + runner.LABEL + ')',
   '  tools: ' + runner.TOOLS.join(', '),
   '  The job runs under the keyflip runner in its own process group, not under the caller, so it',
   '  survives the caller (and its app) quitting. keyflip run <account> still starts a parallel session.',
@@ -394,7 +394,7 @@ async function startOnFallback(ctx, f, cmd, deps, why) {
   return { job: rec, account: null, provider: name, reason: 'fallback to provider ' + name + ' — ' + why };
 }
 
-async function runCli(ctx, rest, io) {
+async function runCli(ctx, rest, io, deps) {
   const out = function (obj, human) {
     if (io.JSON_MODE) io.jsonOut(obj);
     else human();
@@ -653,7 +653,8 @@ async function runCli(ctx, rest, io) {
       return;
     }
     case 'install': {
-      const r = runner.install(ctx, {});
+      const installOpts = Object.assign({}, (deps && deps.launchd) || {}, f.force ? { force: true } : {});
+      const r = runner.install(ctx, installOpts);
       out(r, function () {
         if (r.ok) io.print('installed ' + runner.LABEL + ' (' + r.path + '), log: ' + r.log);
         else io.print('not installed: ' + r.reason + (r.detail ? ' — ' + r.detail : ''));
