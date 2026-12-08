@@ -9525,7 +9525,7 @@ const CONV_USAGE = [
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv index --embed-raw [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
-  '       keyflip conv index --pause | --resume   stop a running --embed-raw before its next request / lift the pause (it continues where it left off)',
+  '       keyflip conv index --pause | --resume   pause all GPU embedding (main and raw layers; lexical indexing still runs) / lift the pause',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
   '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
@@ -10026,7 +10026,14 @@ function convReportText(ctx, r) {
               (r.embedding.busyPid ? ' (pid ' + r.embedding.busyPid + ')' : '') +
               ' — skipped duplicate embed work.',
           )
-        : r.embedding.error
+        : r.embedding.paused
+          ? style.warn(
+              'Vectors: ' +
+                (r.embedded ? r.embedded + ' conversation(s) embedded · ' : '') +
+                'embedding paused (keyflip conv index --resume)' +
+                (r.embedding.remainingSources ? ' · ' + r.embedding.remainingSources + ' remaining' : ''),
+            )
+          : r.embedding.error
           ? style.warn('Vectors failed: ' + r.embedding.error)
           : 'Vectors: ' +
             r.embedded +
@@ -10255,6 +10262,7 @@ async function cmdConv(ctx, rest) {
     if (JSON_MODE) return jsonOut(st);
     if (!st.exists) {
       print('No conversation index yet.');
+      if (st.embedPaused) print('  ' + style.warn('embedding: paused') + ' (`keyflip conv index --resume` lifts it)');
       print('  profanity filter: ' + st.profanityFilter);
       print('  profanity model:  ' + (st.profanityModel || 'off'));
       print('  build it: ' + style.bold('keyflip conv index') + '   (add --embed for semantic search)');
@@ -10333,6 +10341,7 @@ async function cmdConv(ctx, rest) {
           ? ' · ' + (st.profanityModelMasked || 0) + ' extra chunk(s) masked'
           : ''),
     );
+    if (st.embedPaused) print('  ' + style.warn('embedding: paused') + ' (`keyflip conv index --resume` lifts it)');
     if (st.embedding) {
       print(
         '  embeddings: ' +
@@ -10405,29 +10414,36 @@ async function cmdConv(ctx, rest) {
   }
 
   if (sub === 'index') {
-    // FAB-2914 D3: the raw layer's low-priority embedding and its pause flag.
+    // FAB-2914 D3 + FAB-3428: pause/resume all GPU embedding (main and raw layers).
     if (args.indexOf('--pause') !== -1) {
-      const r = _convindex.rawEmbedPause(ctx, true);
-      if (JSON_MODE) return jsonOut({ rawEmbed: { paused: true, changed: r.changed } });
+      const r = _convindex.embedPause(ctx, true);
+      if (JSON_MODE)
+        return jsonOut({
+          embed: { paused: true, changed: r.changed },
+          rawEmbed: { paused: true, changed: r.changed },
+        });
       print(
-        style.warn('Raw embedding paused') +
-          (r.changed ? '' : ' (it already was)') +
-          ': a running `keyflip conv index --embed-raw` sends no further request and exits; ' +
-          style.bold('keyflip conv index --resume') +
-          ' lifts it.',
+        style.warn('Embedding paused (main and raw layers)') +
+          ': no request goes to the embedding server; `conv index` keeps the lexical index current. `keyflip conv index --resume` lifts it.',
       );
       return;
     }
     if (args.indexOf('--resume') !== -1) {
-      const r = _convindex.rawEmbedPause(ctx, false);
-      if (args.indexOf('--embed-raw') === -1) {
+      const r = _convindex.embedPause(ctx, false);
+      if (args.indexOf('--embed-raw') === -1 && args.indexOf('--embed') === -1) {
         const raw = _convindex.rawStatus(ctx, _convindex.spaceOf({}, ctx));
         const e = raw && raw.embedding;
-        if (JSON_MODE) return jsonOut({ rawEmbed: { paused: false, changed: r.changed, progress: e || null } });
+        if (JSON_MODE)
+          return jsonOut({
+            embed: { paused: false, changed: r.changed },
+            rawEmbed: { paused: false, changed: r.changed, progress: e || null },
+          });
         print(
-          style.ok('Raw embedding resumed') +
+          style.ok('Embedding resumed') +
             (r.changed ? '' : ' (it was not paused)') +
             ': the next ' +
+            style.bold('keyflip conv index --embed') +
+            ' or ' +
             style.bold('keyflip conv index --embed-raw') +
             ' continues' +
             (e ? ' at ' + e.vectorChunks + '/' + e.chunks + ' raw chunks.' : '.'),

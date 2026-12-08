@@ -425,3 +425,118 @@ test('conv profanity-model CLI: help, status, unknown id, consent refusal, and c
   assert.strictEqual(stJson.profanityModel, 'off');
   assert.strictEqual(stJson.profanityModelMasked, 0);
 });
+
+function runAsync(h, args, extraEnv) {
+  return new Promise((resolve, reject) => {
+    const child = _child_process.spawn(process.execPath, [BIN].concat(args), {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: Object.assign(
+        {},
+        process.env,
+        {
+          HOME: h,
+          USERPROFILE: h,
+          XDG_CONFIG_HOME: path.join(h, '.config'),
+          KEYFLIP_CONFIG_DIR: path.join(h, '.config', 'keyflip'),
+          APPDATA: path.join(h, 'AppData', 'Roaming'),
+          CODEX_HOME: path.join(h, '.codex'),
+          KEYFLIP_TEST_CLAUDE: 'stopped',
+        },
+        extraEnv || {},
+      ),
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => {
+      stdout += d;
+    });
+    child.stderr.on('data', (d) => {
+      stderr += d;
+    });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ status: code, stdout: stdout, stderr: stderr }));
+  });
+}
+
+test('conv index --pause and --resume stop all GPU embedding against a loopback server while lexical keeps running', async function (t) {
+  const h = home();
+  t.after(() => fs.rmSync(h, { recursive: true, force: true }));
+
+  const help = run(h, ['conv', '--help']);
+  assert.strictEqual(help.status, 0);
+  assert.match(help.stdout, /--pause \| --resume.*all GPU embedding/i);
+
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => {
+      body += d;
+    });
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      requests.push(parsed.input.length);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ embeddings: parsed.input.map(() => new Array(8).fill(0.25)) }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const embedUrl = 'http://127.0.0.1:' + server.address().port + '/api/embed';
+
+  const paused = run(h, ['conv', 'index', '--pause']);
+  assert.strictEqual(paused.status, 0, paused.stderr);
+  assert.strictEqual(
+    paused.stdout.trim(),
+    'Embedding paused (main and raw layers): no request goes to the embedding server; `conv index` keeps the lexical index current. `keyflip conv index --resume` lifts it.',
+  );
+
+  const mainFlag = path.join(h, '.config', 'keyflip', 'conv-index', 'embed.pause');
+  const rawFlag = path.join(h, '.config', 'keyflip', 'conv-index', 'raw', 'embed.pause');
+  assert.strictEqual(fs.existsSync(mainFlag), true);
+  assert.strictEqual(fs.existsSync(rawFlag), true);
+
+  const pausedJson = json(run(h, ['conv', 'index', '--pause', '--json']));
+  assert.deepStrictEqual(pausedJson.embed, { paused: true, changed: false });
+  assert.deepStrictEqual(pausedJson.rawEmbed, { paused: true, changed: false });
+
+  const stBefore = run(h, ['conv', 'status'], { KEYFLIP_EMBED_URL: embedUrl });
+  assert.strictEqual(stBefore.status, 0, stBefore.stderr);
+  assert.match(stBefore.stdout, /embedding:\s*paused/);
+
+  const idxPausedJson = json(await runAsync(h, ['conv', 'index', '--embed', '--json'], { KEYFLIP_EMBED_URL: embedUrl }));
+  assert.strictEqual(requests.length, 0, 'no embedding request while paused');
+  assert.strictEqual(idxPausedJson.ok, true);
+  assert.ok(idxPausedJson.indexed >= 1);
+  assert.strictEqual(idxPausedJson.embedded, 0);
+  assert.strictEqual(idxPausedJson.embedding.paused, true);
+
+  const stAfter = run(h, ['conv', 'status'], { KEYFLIP_EMBED_URL: embedUrl });
+  assert.strictEqual(stAfter.status, 0, stAfter.stderr);
+  assert.match(stAfter.stdout, /embedding:\s*paused/);
+  assert.strictEqual(json(run(h, ['conv', 'status', '--json'], { KEYFLIP_EMBED_URL: embedUrl })).embedPaused, true);
+
+  const idxPausedText = await runAsync(h, ['conv', 'index', '--embed'], { KEYFLIP_EMBED_URL: embedUrl });
+  assert.strictEqual(idxPausedText.status, 0, idxPausedText.stderr);
+  assert.strictEqual(requests.length, 0, 'still no embedding request while paused');
+  assert.match(idxPausedText.stdout, /embedding paused \(keyflip conv index --resume\)/);
+
+  const resumedJson = json(run(h, ['conv', 'index', '--resume', '--json']));
+  assert.deepStrictEqual(resumedJson.embed, { paused: false, changed: true });
+  assert.strictEqual(resumedJson.rawEmbed.paused, false);
+  assert.strictEqual(resumedJson.rawEmbed.changed, true);
+  assert.ok('progress' in resumedJson.rawEmbed);
+  assert.strictEqual(fs.existsSync(mainFlag), false);
+  assert.strictEqual(fs.existsSync(rawFlag), false);
+
+  // Also check plain-text --resume preserves the raw progress line.
+  assert.strictEqual(run(h, ['conv', 'index', '--pause']).status, 0);
+  const resumedText = run(h, ['conv', 'index', '--resume']);
+  assert.strictEqual(resumedText.status, 0, resumedText.stderr);
+  assert.match(resumedText.stdout, /resumed/i);
+  assert.match(resumedText.stdout, /raw chunks/);
+
+  const idxResumed = json(await runAsync(h, ['conv', 'index', '--embed', '--json'], { KEYFLIP_EMBED_URL: embedUrl }));
+  assert.ok(requests.length > 0, 'embedding requests resume after --resume');
+  assert.ok(idxResumed.embedded >= 1);
+  assert.ok(!idxResumed.embedding.paused);
+});

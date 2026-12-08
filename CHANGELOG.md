@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`keyflip conv index --pause` / `--resume` now pauses all GPU embedding (main and raw layers) while keeping lexical indexing current (FAB-3428, `src/convindex.js`, `src/cli.js`).** `embedPause` writes/removes both `<index dir>/embed.pause` and `<raw index dir>/embed.pause` (with `rawEmbedPause`/`rawEmbedPaused` kept as thin wrappers); `convindex.build` and detached `--background` workers check `embedPaused` before the embed phase, before each source, and before each batch request, committing finished vectors and exiting `0` with `embedding.paused: true` and `scanState.lastRun.embedPaused: true` while chunks, tokens, and the raw layer still update normally. `conv index --pause`/`--resume --json` keeps `rawEmbed` and adds `embed: { paused, changed }`, text reports print `embedding paused (keyflip conv index --resume)`, and `conv status` shows `embedding: paused`. README text follows later.
+
 - **Split the bundled `keyflip` skill into a short body plus one-level topic references and ship `skills/` in the npm package.** `skills/keyflip/SKILL.md` shrinks from 1,018 lines (83 KB) to under 200 lines / 8 KB (keeping frontmatter, ground rules, consent rules, core status/switch/rate-limit flows, and a routing table) while moving detailed sections verbatim into `skills/keyflip/references/*.md`. Added `"skills/"` to `package.json` `files` so npm installs include the bundled skill.
 
 - `.nvmrc` pins Node 22, the version CI runs.

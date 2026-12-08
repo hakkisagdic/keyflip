@@ -2557,3 +2557,239 @@ test('K7: threshold change triggers --rebuild-profanity and keeps unchanged chun
   assert.strictEqual(reembedded.length, 1, 'only the single newly masked chunk is re-embedded');
   assert.match(reembedded[0], /^User: \[…\] Uzun bağlam b+/);
 });
+
+// ---- unified GPU embedding pause (FAB-3428) -------------------------------------------------
+
+test('FAB-3428: embedPause/embedPaused manage both main and raw embed.pause files with thin raw wrappers', function () {
+  const ctx = ctxFor();
+  const mainFlag = convindex.embedPausePath(ctx);
+  const rawFlag = convindex.rawEmbedPausePath(ctx);
+
+  assert.strictEqual(mainFlag, path.join(convindex.dirOf(ctx), 'embed.pause'));
+  assert.strictEqual(rawFlag, path.join(convindex.dirOf(convindex.rawCtx(ctx)), 'embed.pause'));
+  assert.strictEqual(convindex.embedPaused(ctx), false);
+  assert.strictEqual(convindex.rawEmbedPaused(ctx), false);
+
+  const on1 = convindex.embedPause(ctx, true);
+  assert.deepStrictEqual(on1, { paused: true, changed: true, files: [mainFlag, rawFlag] });
+  assert.strictEqual(fs.existsSync(mainFlag), true);
+  assert.strictEqual(fs.existsSync(rawFlag), true);
+  assert.strictEqual(convindex.embedPaused(ctx), true);
+  assert.strictEqual(convindex.rawEmbedPaused(ctx), true);
+
+  const on2 = convindex.embedPause(ctx, true);
+  assert.deepStrictEqual(on2, { paused: true, changed: false, files: [mainFlag, rawFlag] });
+
+  // Deleting only the main flag leaves raw flag -> still paused; removing raw too -> unpaused.
+  fs.rmSync(mainFlag);
+  assert.strictEqual(convindex.embedPaused(ctx), true);
+  assert.strictEqual(convindex.rawEmbedPaused(ctx), true);
+  fs.rmSync(rawFlag);
+  assert.strictEqual(convindex.embedPaused(ctx), false);
+  assert.strictEqual(convindex.rawEmbedPaused(ctx), false);
+
+  // Set both again and clear via embedPause(ctx, false).
+  convindex.embedPause(ctx, true);
+  const off1 = convindex.embedPause(ctx, false);
+  assert.deepStrictEqual(off1, { paused: false, changed: true, files: [mainFlag, rawFlag] });
+  assert.strictEqual(fs.existsSync(mainFlag), false);
+  assert.strictEqual(fs.existsSync(rawFlag), false);
+  assert.strictEqual(convindex.embedPaused(ctx), false);
+
+  const off2 = convindex.embedPause(ctx, false);
+  assert.deepStrictEqual(off2, { paused: false, changed: false, files: [mainFlag, rawFlag] });
+
+  // rawEmbedPause acts as a thin wrapper toggling both files while keeping `{ paused, changed, file }`.
+  const rawOn = convindex.rawEmbedPause(ctx, true);
+  assert.strictEqual(rawOn.paused, true);
+  assert.strictEqual(rawOn.changed, true);
+  assert.strictEqual(rawOn.file, rawFlag);
+  assert.strictEqual(fs.existsSync(mainFlag), true);
+  assert.strictEqual(fs.existsSync(rawFlag), true);
+
+  const rawOff = convindex.rawEmbedPause(ctx, false);
+  assert.strictEqual(rawOff.paused, false);
+  assert.strictEqual(rawOff.changed, true);
+  assert.strictEqual(rawOff.file, rawFlag);
+  assert.strictEqual(fs.existsSync(mainFlag), false);
+  assert.strictEqual(fs.existsSync(rawFlag), false);
+});
+
+test('FAB-3428: pre-paused build skips embedding with zero requests while keeping lexical and raw indexes current', async function () {
+  const ctx = ctxFor();
+  writeClaude(ctx, 'pause-pre-1', [
+    {
+      type: 'user',
+      timestamp: '2026-10-01T10:00:00Z',
+      message: { role: 'user', content: 'Pre-paused lexical indexing check alpha.' },
+    },
+  ]);
+  writeClaude(ctx, 'pause-pre-2', [
+    {
+      type: 'user',
+      timestamp: '2026-10-02T10:00:00Z',
+      message: { role: 'user', content: 'Pre-paused lexical indexing check beta.' },
+    },
+  ]);
+
+  convindex.embedPause(ctx, true);
+  const counters = { calls: 0 };
+  const report = await convindex.build(ctx, { embed: true, post: stubPost(counters) });
+
+  assert.strictEqual(report.ok, true);
+  assert.strictEqual(report.stopped, undefined);
+  assert.strictEqual(report.indexed, 2);
+  assert.strictEqual(counters.calls, 0);
+  assert.strictEqual(report.embedded, 0);
+  assert.strictEqual(report.embedding.paused, true);
+  assert.strictEqual(report.embedding.remainingSources, 2);
+  assert.ok(report.raw && !report.raw.skipped, 'raw layer still runs while embedding is paused');
+
+  const lex = convindex.lexical(ctx, 'alpha', { limit: 5 });
+  assert.strictEqual(lex.hits.length, 1);
+
+  assert.strictEqual(convindex.readScanState(ctx).lastRun.embedPaused, true);
+  const st = convindex.status(ctx);
+  assert.strictEqual(st.embedPaused, true);
+  assert.strictEqual(st.scan.embedPaused, true);
+});
+
+test('FAB-3428: --background and detached worker honor embedPause without spawning or calling embedder', async function () {
+  const ctx = ctxFor();
+  writeClaude(ctx, 'pause-bg-1', [
+    {
+      type: 'user',
+      timestamp: '2026-10-05T10:00:00Z',
+      message: { role: 'user', content: 'Background pause test conversation.' },
+    },
+  ]);
+
+  convindex.embedPause(ctx, true);
+  let spawnCalled = 0;
+  const fakeSpawn = function () {
+    spawnCalled++;
+    return { pid: process.pid, unref: function () {} };
+  };
+
+  const bgReport = await convindex.build(ctx, {
+    embed: true,
+    background: true,
+    model: 'bge-m3',
+    spawn: fakeSpawn,
+  });
+  assert.strictEqual(bgReport.ok, true);
+  assert.strictEqual(spawnCalled, 0, 'background worker is not spawned while paused');
+  assert.strictEqual(bgReport.backgroundEmbed.started, false);
+  assert.strictEqual(bgReport.backgroundEmbed.paused, true);
+  assert.strictEqual(bgReport.embedding.paused, true);
+  assert.strictEqual(fs.existsSync(convindex.embedLockPath(ctx)), false);
+  assert.strictEqual(convindex.readScanState(ctx).lastRun.embedPaused, true);
+
+  // Simulate a detached worker whose embed.lock was already reserved for process.pid before --pause ran.
+  fs.mkdirSync(convindex.dirOf(ctx), { recursive: true });
+  fs.writeFileSync(
+    convindex.embedLockPath(ctx),
+    JSON.stringify({
+      pid: process.pid,
+      token: 'tok',
+      startedAt: new Date().toISOString(),
+      model: 'bge-m3',
+      space: 'x',
+    }) + '\n',
+  );
+  const counters = { calls: 0 };
+  const workerReport = await convindex.build(ctx, { embed: true, post: stubPost(counters) });
+  assert.strictEqual(counters.calls, 0);
+  assert.strictEqual(workerReport.ok, true);
+  assert.strictEqual(workerReport.embedding.paused, true);
+  assert.strictEqual(fs.existsSync(convindex.embedLockPath(ctx)), false, 'reserved lock released when paused');
+});
+
+test('FAB-3428: mid-phase pause stops between sources, commits finished vectors, and resumes remaining sources', async function () {
+  const ctx = ctxFor();
+  for (let i = 0; i < 3; i++) {
+    writeClaude(ctx, 'mid-src-' + i, [
+      {
+        type: 'user',
+        timestamp: '2026-10-0' + (i + 1) + 'T10:00:00Z',
+        message: { role: 'user', content: 'Mid-phase source ' + i + ' payload.' },
+      },
+    ]);
+  }
+
+  let calls = 0;
+  const r1 = await convindex.build(ctx, {
+    embed: true,
+    post: async function (_url, body) {
+      calls++;
+      if (calls === 1) convindex.embedPause(ctx, true);
+      return { model: body.model, embeddings: body.input.map(() => Array(8).fill(0.5)) };
+    },
+  });
+
+  assert.strictEqual(calls, 1, 'no further requests after embedPause(true)');
+  assert.strictEqual(r1.ok, true);
+  assert.strictEqual(r1.stopped, undefined);
+  assert.strictEqual(r1.embedding.paused, true);
+  assert.strictEqual(r1.embedded, 1);
+  assert.strictEqual(r1.embedding.remainingSources, 2);
+  assert.strictEqual(convindex.readScanState(ctx).lastRun.embedPaused, true);
+
+  const meta1 = readManifest(ctx);
+  const vecRows1 = Object.keys(meta1.sources).filter((id) => meta1.sources[id].vec);
+  assert.strictEqual(vecRows1.length, 1, 'finished source vector is committed');
+  assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, vecRows1[0])), true);
+
+  convindex.embedPause(ctx, false);
+  const r2 = await convindex.build(ctx, {
+    embed: true,
+    post: async function (_url, body) {
+      calls++;
+      return { model: body.model, embeddings: body.input.map(() => Array(8).fill(0.5)) };
+    },
+  });
+  assert.strictEqual(r2.ok, true);
+  assert.ok(!r2.embedding.paused);
+  assert.strictEqual(r2.embedded, 2, 'only the remaining 2 sources are embedded');
+  assert.strictEqual(calls, 3);
+  const meta2 = readManifest(ctx);
+  assert.strictEqual(Object.keys(meta2.sources).filter((id) => meta2.sources[id].vec).length, 3);
+});
+
+test('FAB-3428: mid-phase pause inside a multi-batch source stops before the next batch request', async function () {
+  const ctx = ctxFor();
+  writeClaude(ctx, 'mid-batch-1', [
+    {
+      type: 'user',
+      timestamp: '2026-10-01T10:00:00Z',
+      message: { role: 'user', content: 'Batch zero ' + 'a'.repeat(1200) },
+    },
+    {
+      type: 'user',
+      timestamp: '2026-10-01T10:01:00Z',
+      message: { role: 'user', content: 'Batch one ' + 'b'.repeat(1200) },
+    },
+    {
+      type: 'user',
+      timestamp: '2026-10-01T10:02:00Z',
+      message: { role: 'user', content: 'Batch two ' + 'c'.repeat(1200) },
+    },
+  ]);
+
+  let calls = 0;
+  const r = await convindex.build(ctx, {
+    embed: true,
+    embedBatch: 1,
+    post: async function (_url, body) {
+      calls++;
+      if (calls === 1) convindex.embedPause(ctx, true);
+      return { model: body.model, embeddings: body.input.map(() => Array(8).fill(0.5)) };
+    },
+  });
+
+  assert.strictEqual(calls, 1, 'stopped before batch 2 inside the same source');
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.stopped, undefined);
+  assert.strictEqual(r.embedding.paused, true);
+  assert.strictEqual(r.embedded, 0);
+});
