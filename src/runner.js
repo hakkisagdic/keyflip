@@ -8,11 +8,13 @@
 // and nothing about it is tied to the tool that asked.
 //
 // State, all under <configDir>/runner/ and all 0600:
-//   jobs/<id>.json   one record per job (owner, tool, label, pid, pgid, start, cwd, command, critical
-//                    state, exit code) — survives a restart of the runner, which re-adopts live jobs;
-//   queue/<id>.json  a start request (with the caller's environment) the runner consumes and deletes;
-//   logs/<id>.log    the job's stdout+stderr unless --log names another file;
-//   runner.json      the serving runner's pid.
+//   jobs/<id>.json      one record per live or recent job (owner, tool, label, pid, pgid, start, cwd,
+//                       command, critical, state, exit code) — survives a restart of the runner, which
+//                       re-adopts live jobs;
+//   jobs-done/<id>.json archived finished records older than the keep window;
+//   queue/<id>.json     a start request (with the caller's environment) the runner consumes and deletes;
+//   logs/<id>.log       the job's stdout+stderr unless --log names another file;
+//   runner.json         the serving runner's pid.
 //
 // `stop` signals only the process group recorded at start (after checking the leader is still the
 // process that was started). There is no pattern matching anywhere: pkill/killall are never used.
@@ -28,6 +30,7 @@ import { redact } from './redact.js';
 import * as ledger from './ledger.js';
 import * as selfbin from './selfbin.js';
 import * as _keyflipd from './keyflipd.js';
+import * as _config from './config.js';
 import { pidAlive } from './pid.js';
 
 const TOOLS = ['claude', 'claude-desktop', 'kiro', 'agy', 'qoder', 'cursor', 'codex', 'chatgpt', 'script', 'other'];
@@ -48,6 +51,8 @@ const SUBCOMMANDS = [
 const ID_RE = /^j-\d{8}-\d{6}-[0-9a-f]{6}$/;
 const LIVE = ['queued', 'running'];
 const STALE_REQUEST_MS = 10 * 60 * 1000;
+const DEFAULT_KEEP_DONE_HOURS = 48;
+const ARCHIVE_INTERVAL_MS = 60 * 60 * 1000;
 
 // ---- paths ------------------------------------------------------------------------------------------
 
@@ -56,6 +61,9 @@ function runnerDir(ctx) {
 }
 function jobsDir(ctx) {
   return path.join(runnerDir(ctx), 'jobs');
+}
+function jobsDoneDir(ctx) {
+  return path.join(runnerDir(ctx), 'jobs-done');
 }
 function queueDir(ctx) {
   return path.join(runnerDir(ctx), 'queue');
@@ -72,6 +80,9 @@ function checkId(id) {
 }
 function jobFile(ctx, id) {
   return path.join(jobsDir(ctx), checkId(id) + '.json');
+}
+function jobDoneFile(ctx, id) {
+  return path.join(jobsDoneDir(ctx), checkId(id) + '.json');
 }
 
 function newId(nowMs) {
@@ -118,13 +129,19 @@ function ownerMatches(filter, rec) {
 
 // ---- records ----------------------------------------------------------------------------------------
 
-function readJob(ctx, id) {
+function readJobFile(file, id) {
   try {
-    const j = JSON.parse(fs.readFileSync(jobFile(ctx, id), 'utf8'));
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
     return j && typeof j === 'object' && j.id === id ? j : null;
   } catch {
     return null;
   }
+}
+function readJobLive(ctx, id) {
+  return readJobFile(jobFile(ctx, id), id);
+}
+function readJob(ctx, id) {
+  return readJobFile(jobFile(ctx, id), id) || readJobFile(jobDoneFile(ctx, id), id);
 }
 function writeJob(ctx, rec) {
   atomicWrite(jobFile(ctx, rec.id), JSON.stringify(rec, null, 2) + '\n', 0o600);
@@ -160,7 +177,7 @@ function updateJob(ctx, id, fn) {
   }
   if (!held) throw new Error('job ' + id + ' is busy (its record lock is held); try again');
   try {
-    const rec = readJob(ctx, id);
+    const rec = readJobLive(ctx, id);
     if (!rec) return null;
     const next = fn(rec) || rec;
     return writeJob(ctx, next);
@@ -175,10 +192,10 @@ function updateJob(ctx, id, fn) {
   }
 }
 
-function allJobs(ctx) {
+function readJobsDir(dir) {
   let files;
   try {
-    files = fs.readdirSync(jobsDir(ctx));
+    files = fs.readdirSync(dir);
   } catch {
     return [];
   }
@@ -186,13 +203,137 @@ function allJobs(ctx) {
   files.forEach(function (f) {
     const m = /^(j-[0-9a-f-]+)\.json$/.exec(f);
     if (!m || !ID_RE.test(m[1])) return;
-    const r = readJob(ctx, m[1]);
+    const r = readJobFile(path.join(dir, f), m[1]);
     if (r) out.push(r);
   });
+  return out;
+}
+
+function allJobs(ctx, opts) {
+  const out = readJobsDir(jobsDir(ctx));
+  if (opts && opts.all === true) {
+    const seen = Object.create(null);
+    out.forEach(function (r) {
+      seen[r.id] = true;
+    });
+    readJobsDir(jobsDoneDir(ctx)).forEach(function (r) {
+      if (!seen[r.id]) out.push(r);
+    });
+  }
   out.sort(function (a, b) {
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
   return out;
+}
+
+function keepDoneMs(ctx, opts) {
+  if (opts && typeof opts.keepMs === 'number' && Number.isFinite(opts.keepMs) && opts.keepMs >= 0) {
+    return opts.keepMs;
+  }
+  let hours = null;
+  try {
+    if (_config.hasKey('runner.keepDoneHours')) {
+      const v = _config.get(ctx, 'runner.keepDoneHours');
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) hours = v;
+    }
+  } catch {
+    /* fall through to config.json / default */
+  }
+  if (hours === null && ctx && ctx.configDir) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(_config.configPath(ctx), 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const v = Object.prototype.hasOwnProperty.call(parsed, 'runner.keepDoneHours')
+          ? parsed['runner.keepDoneHours']
+          : null;
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) hours = v;
+      }
+    } catch {
+      /* missing or unreadable config.json -> default */
+    }
+  }
+  if (hours === null) hours = DEFAULT_KEEP_DONE_HOURS;
+  return hours * 3600 * 1000;
+}
+
+function archiveDone(ctx, opts) {
+  opts = opts || {};
+  const nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const keepMs = keepDoneMs(ctx, opts);
+  const dir = jobsDir(ctx);
+  let files;
+  try {
+    files = fs.readdirSync(dir);
+  } catch {
+    return { moved: 0, kept: 0 };
+  }
+  const doneDir = jobsDoneDir(ctx);
+  let doneDirReady = false;
+  let moved = 0;
+  let kept = 0;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const m = /^(j-[0-9a-f-]+)\.json$/.exec(f);
+    if (!m || !ID_RE.test(m[1])) continue;
+    const id = m[1];
+    const src = path.join(dir, f);
+    if (fs.existsSync(src + '.lock')) {
+      kept++;
+      continue;
+    }
+    let raw;
+    try {
+      raw = fs.readFileSync(src, 'utf8');
+    } catch (e) {
+      if (e && e.code === 'ENOENT') continue;
+      kept++;
+      continue;
+    }
+    let rec;
+    try {
+      rec = JSON.parse(raw);
+    } catch {
+      kept++;
+      continue;
+    }
+    if (!rec || typeof rec !== 'object' || rec.id !== id) {
+      kept++;
+      continue;
+    }
+    if (typeof rec.state !== 'string' || !rec.state || LIVE.indexOf(rec.state) !== -1) {
+      kept++;
+      continue;
+    }
+    let doneAtMs = typeof rec.endedAt === 'string' && rec.endedAt ? Date.parse(rec.endedAt) : NaN;
+    if (!Number.isFinite(doneAtMs)) {
+      try {
+        doneAtMs = fs.statSync(src).mtimeMs;
+      } catch (e) {
+        if (e && e.code === 'ENOENT') continue;
+        kept++;
+        continue;
+      }
+    }
+    if (nowMs - doneAtMs <= keepMs) {
+      kept++;
+      continue;
+    }
+    if (fs.existsSync(src + '.lock')) {
+      kept++;
+      continue;
+    }
+    try {
+      if (!doneDirReady) {
+        fs.mkdirSync(doneDir, { recursive: true, mode: 0o700 });
+        doneDirReady = true;
+      }
+      fs.renameSync(src, path.join(doneDir, f));
+      moved++;
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') kept++;
+    }
+  }
+  return { moved: moved, kept: kept };
 }
 
 function ledgerJob(ctx, kind, rec, extra) {
@@ -476,7 +617,7 @@ function serve(ctx, opts) {
   }
 
   function start(req) {
-    const rec = readJob(ctx, req.id);
+    const rec = readJobLive(ctx, req.id);
     if (!rec || rec.state !== 'queued') return;
     // A request nobody picked up in time was already given up by its caller: never start it hours later.
     if (Date.now() - Date.parse(rec.requestedAt || '') > STALE_REQUEST_MS || !(Date.parse(rec.requestedAt || '') > 0)) {
@@ -585,7 +726,7 @@ function serve(ctx, opts) {
 
   function watchAdopted() {
     Object.keys(adopted).forEach(function (id) {
-      const r = readJob(ctx, id);
+      const r = readJobLive(ctx, id);
       if (!r || LIVE.indexOf(r.state) === -1) {
         delete adopted[id];
         return;
@@ -598,7 +739,7 @@ function serve(ctx, opts) {
     Object.keys(children)
       .concat(Object.keys(adopted))
       .forEach(function (id) {
-        const r = readJob(ctx, id);
+        const r = readJobLive(ctx, id);
         if (!r || r.state !== 'running' || !r.criticalLock) return;
         const held = lockHeldBy(r, opts.deps);
         const was = !!lastCritical[id];
@@ -622,12 +763,25 @@ function serve(ctx, opts) {
   return new Promise(function (resolve) {
     let stopped = false;
     let ticks = 0;
+    let lastArchiveMs = 0;
+    const archiveEveryMs =
+      typeof opts.archiveEveryMs === 'number' && opts.archiveEveryMs > 0 ? opts.archiveEveryMs : ARCHIVE_INTERVAL_MS;
     const slowEvery = Math.max(1, Math.round(2000 / pollMs)); // liveness and lock checks every ~2 s
+    const maybeArchive = function () {
+      if (lastArchiveMs && Date.now() - lastArchiveMs < archiveEveryMs) return;
+      lastArchiveMs = Date.now();
+      try {
+        archiveDone(ctx);
+      } catch {
+        /* a failed archive pass must never stop the runner */
+      }
+    };
     const tick = function () {
       drainQueue();
       if (ticks++ % slowEvery !== 0) return;
       watchAdopted();
       watchCritical();
+      maybeArchive();
     };
     tick();
     const iv = setInterval(tick, pollMs);
@@ -791,7 +945,7 @@ function status(ctx, id, deps) {
 
 function list(ctx, filter, deps) {
   filter = filter || {};
-  return allJobs(ctx)
+  return allJobs(ctx, { all: filter.all === true })
     .filter(function (r) {
       if (!ownerMatches(filter.owner, r)) return false;
       if (filter.tool && r.tool !== filter.tool) return false;
@@ -1169,6 +1323,7 @@ export {
   lockHeldBy,
   readJob,
   allJobs,
+  archiveDone,
   runnerState,
   isRunnerProcess,
   leaderCheck,
