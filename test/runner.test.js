@@ -14,6 +14,7 @@ import * as ledger from '../src/ledger.js';
 import * as kfstate from '../src/kfstate.js';
 import * as runnercli from '../src/runnercli.js';
 import * as mcp from '../src/mcp.js';
+import * as notify from '../src/notify.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 const POSIX = process.platform !== 'win32';
@@ -841,4 +842,183 @@ test('FAB-3190: serve() runs archiveDone periodically', async function () {
   }
   assert.ok(fs.existsSync(doneFile));
   assert.strictEqual(fs.existsSync(liveFile), false);
+});
+
+function deadPid() {
+  return spawnSync(process.execPath, ['-e', '']).pid;
+}
+
+test('serve sends a single job-lost notification for multiple dead jobs and caps list at 5', async function () {
+  const ctx = makeCtx();
+  const pids = [deadPid(), deadPid()];
+  const j1 = fakeJob(ctx, {
+    owner: 'kiro:build',
+    label: 'nightly',
+    pid: pids[0],
+    pgid: pids[0],
+    cmd: ['/usr/bin/env', 'SECRET_KEY=leaked'],
+    account: 'alice',
+    accountDir: '/secret/dir',
+  });
+  const j2 = fakeJob(ctx, { owner: 'script:sync', label: null, pid: pids[1], pgid: pids[1] });
+  const calls = [];
+  const ac = new AbortController();
+  const p = runner.serve(ctx, {
+    signal: ac.signal,
+    handleSignals: false,
+    pollMs: 50,
+    deps: {
+      notify: async function (c, ev, payload) {
+        calls.push({ c, ev, payload });
+      },
+    },
+  });
+  await until(() => calls.length === 1, 5000, 'single job-lost notify call');
+  ac.abort();
+  const res = await p;
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].ev, 'job-lost');
+  assert.strictEqual(calls[0].payload.count, 2);
+  assert.match(calls[0].payload.message, /2 job\(s\) ended while no runner was up/);
+  assert.strictEqual(calls[0].payload.jobs.length, 2);
+  assert.deepStrictEqual(Object.keys(calls[0].payload.jobs[0]).sort(), ['endedAt', 'id', 'label', 'owner']);
+  assert.strictEqual(calls[0].payload.jobs[0].id, j1.id);
+  assert.strictEqual(calls[0].payload.jobs[1].id, j2.id);
+  const serialized = JSON.stringify(calls[0].payload);
+  assert.strictEqual(serialized.indexOf('SECRET_KEY'), -1);
+  assert.strictEqual(serialized.indexOf('/secret/dir'), -1);
+  assert.strictEqual(runner.readJob(ctx, j1.id).state, 'lost');
+  assert.strictEqual(runner.readJob(ctx, j2.id).state, 'lost');
+
+  // 7 dead jobs -> count: 7, jobs capped at 5
+  const ctx7 = makeCtx();
+  for (let i = 0; i < 7; i++) {
+    const dp = deadPid();
+    fakeJob(ctx7, { owner: 'script:batch', pid: dp, pgid: dp });
+  }
+  const calls7 = [];
+  const ac7 = new AbortController();
+  const p7 = runner.serve(ctx7, {
+    signal: ac7.signal,
+    handleSignals: false,
+    pollMs: 50,
+    deps: {
+      notify: async function (c, ev, payload) {
+        calls7.push({ ev, payload });
+      },
+    },
+  });
+  await until(() => calls7.length === 1, 5000, 'batch job-lost notify');
+  ac7.abort();
+  await p7;
+  assert.strictEqual(calls7[0].payload.count, 7);
+  assert.strictEqual(calls7[0].payload.jobs.length, 5);
+});
+
+test('serve sends no job-lost notification when there are no lost jobs and survives notify failures', async function () {
+  const ctxEmpty = makeCtx();
+  let called = 0;
+  const acEmpty = new AbortController();
+  const pEmpty = runner.serve(ctxEmpty, {
+    signal: acEmpty.signal,
+    handleSignals: false,
+    pollMs: 50,
+    deps: {
+      notify: async function () {
+        called += 1;
+      },
+    },
+  });
+  await sleep(100);
+  acEmpty.abort();
+  await pEmpty;
+  assert.strictEqual(called, 0);
+
+  // Sync throw and async rejection from notify must not crash serve or block lost state / ledger writes.
+  for (const mode of ['throw', 'reject']) {
+    const ctxErr = makeCtx();
+    const d1 = deadPid();
+    const d2 = deadPid();
+    const j1 = fakeJob(ctxErr, { pid: d1, pgid: d1 });
+    const j2 = fakeJob(ctxErr, { pid: d2, pgid: d2 });
+    const acErr = new AbortController();
+    const pErr = runner.serve(ctxErr, {
+      signal: acErr.signal,
+      handleSignals: false,
+      pollMs: 50,
+      deps: {
+        notify:
+          mode === 'throw'
+            ? function () {
+                throw new Error('sync boom');
+              }
+            : async function () {
+                throw new Error('async boom');
+              },
+      },
+    });
+    await sleep(100);
+    acErr.abort();
+    const res = await pErr;
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(runner.readJob(ctxErr, j1.id).state, 'lost');
+    assert.strictEqual(runner.readJob(ctxErr, j2.id).state, 'lost');
+    assert.deepStrictEqual(jobKinds(ctxErr, j1.id), ['job.exit']);
+    assert.deepStrictEqual(jobKinds(ctxErr, j2.id), ['job.exit']);
+    assert.strictEqual(ledger.query(ctxErr, { job: j1.id })[0].result, 'lost');
+  }
+
+  // Real notify wiring through serve does not break when command/webhook are unconfigured.
+  const ctxReal = makeCtx();
+  notify.setConfig(ctxReal, { events: ['job-lost'] });
+  const dp = deadPid();
+  const j = fakeJob(ctxReal, { pid: dp, pgid: dp });
+  const acReal = new AbortController();
+  const pReal = runner.serve(ctxReal, { signal: acReal.signal, handleSignals: false, pollMs: 50 });
+  await sleep(100);
+  acReal.abort();
+  await pReal;
+  assert.strictEqual(runner.readJob(ctxReal, j.id).state, 'lost');
+});
+
+test('keyflip run service --check exits 1 when runner is down, 0 without --check, and 0 when alive', async function () {
+  const ctx = makeCtx();
+  const downCheck = spawnSync(process.execPath, [BIN, 'run', 'service', '--check'], {
+    env: envFor(ctx),
+    encoding: 'utf8',
+  });
+  assert.strictEqual(downCheck.status, 1, downCheck.stdout + downCheck.stderr);
+  assert.match(downCheck.stdout, /not running/);
+
+  const downJson = spawnSync(process.execPath, [BIN, 'run', 'service', '--check', '--json'], {
+    env: envFor(ctx),
+    encoding: 'utf8',
+  });
+  assert.strictEqual(downJson.status, 1, downJson.stdout + downJson.stderr);
+  const parsed = JSON.parse(downJson.stdout);
+  assert.strictEqual(parsed.runner.alive, false);
+
+  const downPlain = spawnSync(process.execPath, [BIN, 'run', 'service'], {
+    env: envFor(ctx),
+    encoding: 'utf8',
+  });
+  assert.strictEqual(downPlain.status, 0, downPlain.stdout + downPlain.stderr);
+
+  // In-process live runner: service --check leaves exitCode unset (0).
+  const ac = new AbortController();
+  const p = runner.serve(ctx, { signal: ac.signal, handleSignals: false, pollMs: 50 });
+  const prevExitCode = process.exitCode;
+  try {
+    process.exitCode = undefined;
+    const r = runIo();
+    await runnercli.runCli(ctx, ['service', '--check'], r.io);
+    assert.strictEqual(r.out.failed, null);
+    assert.strictEqual(process.exitCode, undefined);
+    assert.match(r.out.printed[0], /serving \(pid /);
+  } finally {
+    process.exitCode = prevExitCode;
+    ac.abort();
+    await p;
+  }
 });

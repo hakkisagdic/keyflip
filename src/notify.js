@@ -1,7 +1,8 @@
 // NOTIFICATIONS / WEBHOOKS on key events (quota breach, account switch, fleet
-// reply) so keyflip isn't purely pull-based. State lives in <configDir>/notify.json
-// = { webhook: url|null, events: [...], desktop: bool }. Delivery is best-effort and
-// out-of-band: a POST to the webhook and/or a macOS `osascript` desktop banner.
+// reply, job lost) so keyflip isn't purely pull-based. State lives in <configDir>/notify.json
+// = { webhook: url|null, events: [...], desktop: bool, command: [absPath, ...]|null }. Delivery is
+// best-effort and out-of-band: a POST to the webhook, a macOS `osascript` desktop banner, and/or
+// a local command hook (argv array without shell, event JSON on stdin).
 // Both `fetch` and the subprocess runner are injectable so tests need no network/OS.
 // SECURITY: a payload is a NON-SECRET summary only. Before anything leaves the
 // machine we defensively strip any key that looks like a token/key/credential/
@@ -22,7 +23,7 @@ try {
 }
 
 // The events keyflip knows how to emit; a user may enable arbitrary extra names.
-const KNOWN_EVENTS = ['quota', 'switch', 'fleet-reply', 'token-refresh', 'exception', 'runner'];
+const KNOWN_EVENTS = ['quota', 'switch', 'fleet-reply', 'token-refresh', 'exception', 'runner', 'job-lost'];
 // A sane event token: alnum start, then [a-z0-9._-], bounded. Keeps the list tidy
 // and render-safe (an event name can reach an osascript string / a JSON body).
 const EVENT_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
@@ -32,6 +33,8 @@ const EVENT_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const SECRET_KEY_RE = /(token|key|credential|password|passphrase|secret|bearer|cookie|auth)/i;
 // eslint-disable-next-line no-control-regex
 const CTRL = /[\x00-\x1f\x7f]/g; // strip control chars (newlines/ANSI ESC) from text we render
+// eslint-disable-next-line no-control-regex
+const CTRL_TEST = /[\x00-\x1f\x7f]/;
 
 function notifyPath(ctx) {
   return path.join(ctx.configDir, 'notify.json');
@@ -64,6 +67,19 @@ function sanitizeWebhook(url) {
   return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
 }
 
+// Local hook command: 1-8 strings, first item an absolute path, no control characters anywhere.
+function sanitizeCommand(cmd) {
+  if (!Array.isArray(cmd) || cmd.length < 1 || cmd.length > 8) return null;
+  const out = [];
+  for (let i = 0; i < cmd.length; i++) {
+    const el = cmd[i];
+    if (typeof el !== 'string' || CTRL_TEST.test(el)) return null;
+    if (i === 0 && !path.isAbsolute(el)) return null;
+    out.push(el);
+  }
+  return out;
+}
+
 // Coerce any raw disk object into the canonical config shape (never throws).
 function normalize(raw) {
   const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
@@ -71,6 +87,7 @@ function normalize(raw) {
     webhook: sanitizeWebhook(r.webhook),
     events: sanitizeEvents(r.events),
     desktop: r.desktop === true,
+    command: sanitizeCommand(r.command),
   };
 }
 
@@ -86,7 +103,7 @@ function getConfig(ctx) {
 }
 
 // Merge a patch into the on-disk config and persist (0600). Recognized keys:
-//   webhook (string | null to clear), events (array), desktop (bool).
+//   webhook (string | null to clear), events (array), desktop (bool), command (array | null to clear).
 // Uses readJsonForWrite so a CORRUPT file THROWS instead of being silently
 // clobbered (a merge must never destroy real config it failed to parse).
 function setConfig(ctx, patch) {
@@ -95,6 +112,7 @@ function setConfig(ctx, patch) {
   if ('webhook' in patch) cur.webhook = patch.webhook == null ? null : sanitizeWebhook(patch.webhook);
   if ('events' in patch) cur.events = sanitizeEvents(patch.events);
   if ('desktop' in patch) cur.desktop = patch.desktop === true;
+  if ('command' in patch) cur.command = patch.command == null ? null : sanitizeCommand(patch.command);
   atomicWrite(notifyPath(ctx), JSON.stringify(cur, null, 2), 0o600);
   return cur;
 }
@@ -255,6 +273,26 @@ async function send(ctx, event, payload, opts) {
     }
   }
 
+  // --- command (argv array, no shell; non-secret JSON on stdin) ---
+  if (eventOn && cfg.command) {
+    const runner = opts.run || ctx.run || _exec.run;
+    try {
+      const body = JSON.stringify({ event: event, payload: safe === undefined ? null : safe, at: at });
+      const r = runner(cfg.command[0], cfg.command.slice(1), body, { timeoutMs: opts.timeoutMs || 5000 });
+      const ok = !!(r && r.code === 0);
+      channels.push({
+        channel: 'command',
+        ok: ok,
+        reason: ok
+          ? undefined
+          : (r && (r.timedOut ? 'timeout' : (r.stderr && r.stderr.trim()) || (r.error && r.error.message))) ||
+            'exit-' + (r && typeof r.code === 'number' ? r.code : 1),
+      });
+    } catch (e) {
+      channels.push({ channel: 'command', ok: false, reason: (e && e.message) || 'command-error' });
+    }
+  }
+
   const sent = channels.some(function (c) {
     return c.ok;
   });
@@ -278,6 +316,7 @@ export {
   isEnabled,
   stripSecrets,
   sanitizeWebhook,
+  sanitizeCommand,
   sanitizeEvents,
   KNOWN_EVENTS,
   notifyPath,
