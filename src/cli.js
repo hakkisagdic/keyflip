@@ -459,7 +459,7 @@ function usage() {
   print(
     '  keyflip qoder [status|list|capture|switch]  QODER slot: `keyflip qoder capture <name>` saves the signed-in account',
   );
-  print('  keyflip antigravity [status|list|capture|switch]  ANTIGRAVITY CLI (Keychain gemini/antigravity):');
+  print('  keyflip antigravity [status|list|capture|switch|remove]  ANTIGRAVITY CLI (Keychain gemini/antigravity):');
   print('                                 capture/save current login, switch accounts, list saved ones');
   print('  keyflip chatgpt [status|list|capture|switch|refresh|backups]  CHATGPT.app + CODEX CLI share ONE');
   print('                                 login (~/.codex/auth.json): capture/switch/remove it, refresh in place');
