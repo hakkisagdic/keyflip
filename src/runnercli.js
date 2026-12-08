@@ -13,7 +13,7 @@ import * as profiles from './profiles.js';
 
 const RUN_USAGE = [
   'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical]',
-  '                   [--cwd D] [--log F] [--label L] [--env KEY=VALUE]... -- <cmd...>',
+  '                   [--cwd D] [--log F] [--label L] [--owner-pid N] [--max-hours N] [--env KEY=VALUE]... -- <cmd...>',
   "                   (an option this command does not know is refused; --env cannot set the job's login or API key)",
   '       keyflip run --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
   '                   [--fallback <provider>] [--owner …] [--critical] [--attach] -- claude -p "…"',
@@ -85,6 +85,13 @@ function parseArgs(args, valued, multi) {
 }
 
 function fmtJob(j) {
+  const flagNames =
+    j.flags && typeof j.flags === 'object'
+      ? Object.keys(j.flags).filter(function (k) {
+          return !!j.flags[k];
+        })
+      : [];
+  const flg = flagNames.length ? ' FLAG(' + flagNames.join(',') + ')' : '';
   const crit = j.inCritical ? ' CRITICAL(' + j.criticalReasons.join(',') + ')' : '';
   const end =
     j.state === 'running' || j.state === 'queued'
@@ -97,6 +104,7 @@ function fmtJob(j) {
     '  ' +
     j.state +
     end +
+    flg +
     crit +
     '  ' +
     j.owner +
@@ -119,6 +127,8 @@ const START_FLAGS = [
   'cwd',
   'log',
   'label',
+  'owner-pid',
+  'max-hours',
   'account',
   'model',
   'fallback',
@@ -259,6 +269,8 @@ async function startOnAccount(ctx, f, cmd, deps) {
       label: f.label || 'account ' + account,
       critical: !!f.critical,
       criticalLock: f['critical-lock'],
+      ownerPid: f['owner-pid'],
+      maxHours: f['max-hours'],
       env: env,
       account: account,
       accountDir: home.dir,
@@ -375,6 +387,8 @@ async function startOnFallback(ctx, f, cmd, deps, why) {
     label: f.label || 'fallback ' + name,
     critical: !!f.critical,
     criticalLock: f['critical-lock'],
+    ownerPid: f['owner-pid'],
+    maxHours: f['max-hours'],
     env: env,
   });
   return { job: rec, account: null, provider: name, reason: 'fallback to provider ' + name + ' — ' + why };
@@ -403,6 +417,8 @@ async function runCli(ctx, rest, io) {
         'cwd',
         'log',
         'label',
+        'owner-pid',
+        'max-hours',
         'tool',
         'tail',
         'timeout',
@@ -486,6 +502,8 @@ async function runCli(ctx, rest, io) {
           label: f.label,
           critical: !!f.critical,
           criticalLock: f['critical-lock'],
+          ownerPid: f['owner-pid'],
+          maxHours: f['max-hours'],
           env: extraEnv ? Object.assign({}, process.env, extraEnv) : undefined,
         });
       }

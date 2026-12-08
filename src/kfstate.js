@@ -2,7 +2,8 @@
 // before it does something that a switch could cut (or before it proposes a switch):
 //   accounts       the active account per tool and surface (slugs, never emails or tokens)
 //   runner         is the job runner serving, and its pid
-//   jobs           running jobs with their critical state; critical = the ids a switch must wait for
+//   jobs           running jobs with their critical state; critical = the ids a switch must wait for;
+//                  flagged = running jobs flagged as orphaned, missing/trashed cwd, or over ceiling
 //   pendingSwitch  a desktop switch that is recorded or in flight: its step, and why it is waiting
 //   gates          switches held at the switch gate: waiting ('waiting for <job> (<lock>) since <t>, up to
 //                  <limit>') and the last one per tool that timed out, naming the job that blocked it
@@ -90,7 +91,7 @@ async function state(ctx, deps) {
   deps = deps || {};
   const jobs = safe(() => runner.list(ctx, { running: true }, deps.proc)) || [];
   const slim = jobs.map(function (j) {
-    return {
+    const item = {
       id: j.id,
       owner: j.owner,
       tool: j.tool,
@@ -103,6 +104,10 @@ async function state(ctx, deps) {
       inCritical: j.inCritical,
       criticalReasons: j.criticalReasons,
     };
+    if (j.flags && typeof j.flags === 'object' && Object.keys(j.flags).length > 0) {
+      item.flags = j.flags;
+    }
+    return item;
   });
   return {
     schemaVersion: 1,
@@ -116,6 +121,13 @@ async function state(ctx, deps) {
       })
       .map(function (j) {
         return { id: j.id, owner: j.owner, reasons: j.criticalReasons };
+      }),
+    flagged: slim
+      .filter(function (j) {
+        return j.flags && Object.keys(j.flags).length > 0;
+      })
+      .map(function (j) {
+        return { id: j.id, owner: j.owner, flags: j.flags, reasons: Object.keys(j.flags) };
       }),
     pendingSwitch: pendingSwitch(ctx, deps),
     gates: safe(() => _switchgate.states(ctx)) || { waiting: [], failed: [] },

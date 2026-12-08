@@ -599,6 +599,12 @@ SCHEMA['runner.processType'] = {
   default: 'interactive',
   help: 'launchd ProcessType of the job that carries the runner (dev.keyflip.daemon, or dev.keyflip.runner on its own); every runner job inherits it. standard/background run jobs at a lower priority (PRI 20 or less). Takes effect at the next `keyflip daemon start` / `keyflip run install`; jobs already running keep the old class until they end.',
 };
+SCHEMA['runner.maxRunHours'] = {
+  type: 'float',
+  default: null,
+  min: 0,
+  help: 'Default wall-clock ceiling (hours) for runner jobs before flagging over-ceiling (0 = no ceiling; null = per-tool table).',
+};
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
   default: 30,
