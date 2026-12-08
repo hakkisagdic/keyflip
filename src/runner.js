@@ -31,9 +31,35 @@ import * as ledger from './ledger.js';
 import * as selfbin from './selfbin.js';
 import * as _keyflipd from './keyflipd.js';
 import * as _config from './config.js';
+import * as _notify from './notify.js';
 import { pidAlive } from './pid.js';
 
+if (ledger.KINDS.indexOf('runner.flag') === -1) ledger.KINDS.push('runner.flag');
+
 const TOOLS = ['claude', 'claude-desktop', 'kiro', 'agy', 'qoder', 'cursor', 'codex', 'chatgpt', 'script', 'other'];
+const AGENT_BINARIES = [
+  'claude',
+  'kiro',
+  'kiro-cli',
+  'agy',
+  'antigravity',
+  'codex',
+  'cursor-agent',
+  'qoder',
+  'opencode',
+];
+const DEFAULT_MAX_RUN_HOURS = {
+  agy: 6,
+  kiro: 6,
+  qoder: 6,
+  codex: 6,
+  cursor: 6,
+  claude: 12,
+  'claude-desktop': 12,
+  chatgpt: 12,
+  script: 24,
+  other: 24,
+};
 const LABEL = 'dev.keyflip.runner';
 const SUBCOMMANDS = [
   'status',
@@ -53,6 +79,9 @@ const LIVE = ['queued', 'running'];
 const STALE_REQUEST_MS = 10 * 60 * 1000;
 const DEFAULT_KEEP_DONE_HOURS = 48;
 const ARCHIVE_INTERVAL_MS = 60 * 60 * 1000;
+const FLAG_CHECK_INTERVAL_MS = 60 * 1000;
+const OWNER_ETIME_INTERVAL_MS = 10 * 60 * 1000;
+const OWNER_REUSE_DRIFT_MS = 5000;
 
 // ---- paths ------------------------------------------------------------------------------------------
 
@@ -70,6 +99,19 @@ function queueDir(ctx) {
 }
 function logsDir(ctx) {
   return path.join(runnerDir(ctx), 'logs');
+}
+function noticesDir(ctx) {
+  return path.join(runnerDir(ctx), 'notices');
+}
+function ownerNoticeBase(owner) {
+  const s = String(owner || 'unknown')
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^\.+/, '_')
+    .slice(0, 120);
+  return s || 'unknown';
+}
+function flagNoticeFile(ctx, owner) {
+  return path.join(noticesDir(ctx), ownerNoticeBase(owner) + '.flags.jsonl');
 }
 function runnerFile(ctx) {
   return path.join(runnerDir(ctx), 'runner.json');
@@ -336,7 +378,7 @@ function archiveDone(ctx, opts) {
   return { moved: moved, kept: kept };
 }
 
-function ledgerJob(ctx, kind, rec, extra) {
+function ledgerJob(ctx, kind, rec, extra, opts) {
   return ledger.append(
     ctx,
     Object.assign(
@@ -351,6 +393,7 @@ function ledgerJob(ctx, kind, rec, extra) {
       },
       extra || {},
     ),
+    opts,
   );
 }
 
@@ -365,6 +408,23 @@ function groupAlive(pgid) {
   } catch (e) {
     return !!(e && e.code === 'EPERM');
   }
+}
+
+function nowMsOf(deps) {
+  if (deps && typeof deps.nowMs === 'function') return deps.nowMs();
+  if (deps && typeof deps.nowMs === 'number' && Number.isFinite(deps.nowMs)) return deps.nowMs;
+  return Date.now();
+}
+
+function isPidAlive(pid, deps) {
+  if (deps && typeof deps.pidAlive === 'function') return !!deps.pidAlive(pid);
+  return alive(pid);
+}
+
+function isGroupAlive(pgid, deps) {
+  if (deps && typeof deps.groupAlive === 'function') return !!deps.groupAlive(pgid);
+  if (deps && typeof deps.pidAlive === 'function') return !!deps.pidAlive(pgid);
+  return groupAlive(pgid);
 }
 
 // ps etime "[[dd-]hh:]mm:ss" -> seconds.
@@ -416,11 +476,11 @@ function procOf(table, pid) {
 // Is the recorded leader still the process the job started?
 //   'same' (alive, same group, started at the recorded time) | 'gone' | 'other' (pid reused) | 'unknown' (no ps)
 function leaderCheck(rec, deps) {
-  if (!alive(rec.pid)) return 'gone';
+  if (!isPidAlive(rec.pid, deps)) return 'gone';
   const p = procOf(processTable(deps), rec.pid);
   if (!p) return 'unknown';
   if (p.pgid !== rec.pgid) return 'other';
-  if (p.ageSec !== null && rec.startedAtMs && Math.abs(Date.now() - p.ageSec * 1000 - rec.startedAtMs) > 5000)
+  if (p.ageSec !== null && rec.startedAtMs && Math.abs(nowMsOf(deps) - p.ageSec * 1000 - rec.startedAtMs) > 5000)
     return 'other';
   return 'same';
 }
@@ -573,6 +633,7 @@ function serve(ctx, opts) {
   const children = {}; // id -> ChildProcess (jobs this runner started; it gets their exit codes)
   const adopted = {}; // id -> true (live jobs from an earlier runner; only liveness is known)
   const lastCritical = {}; // id -> bool, lock-driven transitions
+  const flagState = { lastChecked: {}, lastOwnerEtime: {} };
 
   function finish(id, code, signal, extra) {
     let rec = null;
@@ -614,6 +675,8 @@ function serve(ctx, opts) {
     delete children[id];
     delete adopted[id];
     delete lastCritical[id];
+    delete flagState.lastChecked[id];
+    delete flagState.lastOwnerEtime[id];
   }
 
   function start(req) {
@@ -731,7 +794,7 @@ function serve(ctx, opts) {
         delete adopted[id];
         return;
       }
-      if (!alive(r.pid) && !groupAlive(r.pgid)) finish(id, null, null);
+      if (!isPidAlive(r.pid, opts.deps) && !isGroupAlive(r.pgid, opts.deps)) finish(id, null, null);
     });
   }
 
@@ -755,7 +818,8 @@ function serve(ctx, opts) {
   allJobs(ctx).forEach(function (r) {
     if (r.state === 'running') {
       const who = leaderCheck(r, opts.deps);
-      if (who === 'same' || who === 'unknown' || (who === 'gone' && groupAlive(r.pgid))) adopted[r.id] = true;
+      if (who === 'same' || who === 'unknown' || (who === 'gone' && isGroupAlive(r.pgid, opts.deps)))
+        adopted[r.id] = true;
       else finish(r.id, null, null, { state: 'lost' }); // gone, or its pid now belongs to another process
     }
   });
@@ -767,6 +831,7 @@ function serve(ctx, opts) {
     const archiveEveryMs =
       typeof opts.archiveEveryMs === 'number' && opts.archiveEveryMs > 0 ? opts.archiveEveryMs : ARCHIVE_INTERVAL_MS;
     const slowEvery = Math.max(1, Math.round(2000 / pollMs)); // liveness and lock checks every ~2 s
+    let flagCheckBusy = false;
     const maybeArchive = function () {
       if (lastArchiveMs && Date.now() - lastArchiveMs < archiveEveryMs) return;
       lastArchiveMs = Date.now();
@@ -776,12 +841,27 @@ function serve(ctx, opts) {
         /* a failed archive pass must never stop the runner */
       }
     };
+    const maybeCheckFlags = function () {
+      if (flagCheckBusy) return;
+      flagCheckBusy = true;
+      Promise.resolve()
+        .then(function () {
+          return checkFlags(ctx, flagState, opts);
+        })
+        .catch(function () {
+          /* a failed flag check must never stop the runner */
+        })
+        .finally(function () {
+          flagCheckBusy = false;
+        });
+    };
     const tick = function () {
       drainQueue();
       if (ticks++ % slowEvery !== 0) return;
       watchAdopted();
       watchCritical();
       maybeArchive();
+      maybeCheckFlags();
     };
     tick();
     const iv = setInterval(tick, pollMs);
@@ -819,6 +899,91 @@ function serve(ctx, opts) {
   });
 }
 
+// ---- owner process & ceiling ------------------------------------------------------------------------
+
+function execBasename(command) {
+  const s = String(command || '').trim();
+  if (!s) return '';
+  const tok0 = s.split(/\s+/)[0];
+  const b0 = path.basename(tok0).replace(/^-/, '').toLowerCase();
+  if (AGENT_BINARIES.indexOf(b0) !== -1) return b0;
+  if (s[0] === '/') {
+    const m = /^([^"']+?)(?:\s+-|\s+\/|$)/.exec(s);
+    if (m) {
+      const prefix = m[1].trim();
+      const ws = prefix.search(/\s/);
+      if (ws !== -1 && prefix.indexOf('/', ws) !== -1) {
+        return path.basename(prefix).toLowerCase();
+      }
+    }
+  }
+  return b0;
+}
+
+function isAgentCommand(command) {
+  return AGENT_BINARIES.indexOf(execBasename(command)) !== -1;
+}
+
+function parseOwnerPid(raw, strict) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const s = String(raw).trim();
+  if (/^[1-9]\d*$/.test(s)) return parseInt(s, 10);
+  if (strict) throw new Error('--owner-pid must be a positive integer');
+  return null;
+}
+
+function findOwnerProcess(callerPid, nowMs, explicitPid, deps) {
+  let table;
+  try {
+    table = processTable(deps);
+  } catch {
+    table = [];
+  }
+  if (explicitPid) {
+    const p = procOf(table, explicitPid);
+    return {
+      ownerPid: explicitPid,
+      ownerStartedAtMs: p && p.ageSec !== null ? nowMs - p.ageSec * 1000 : null,
+    };
+  }
+  let pid = callerPid;
+  const seen = Object.create(null);
+  for (let hops = 0; hops < 64 && pid > 0 && !seen[pid]; hops++) {
+    seen[pid] = true;
+    const cur = procOf(table, pid);
+    if (!cur) break;
+    if (isAgentCommand(cur.command)) {
+      return {
+        ownerPid: cur.pid,
+        ownerStartedAtMs: cur.ageSec !== null ? nowMs - cur.ageSec * 1000 : null,
+      };
+    }
+    if (!cur.ppid || cur.ppid === cur.pid || cur.ppid <= 0) break;
+    pid = cur.ppid;
+  }
+  return null;
+}
+
+function resolveMaxRunMs(ctx, tool, maxHoursOpt) {
+  if (maxHoursOpt !== undefined && maxHoursOpt !== null && maxHoursOpt !== '') {
+    const n = typeof maxHoursOpt === 'number' ? maxHoursOpt : Number(String(maxHoursOpt).trim());
+    if (!Number.isFinite(n) || n < 0) throw new Error('--max-hours must be a number >= 0');
+    return Math.round(n * 3600 * 1000);
+  }
+  try {
+    if (_config.hasKey('runner.maxRunHours')) {
+      const v = _config.get(ctx, 'runner.maxRunHours');
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return Math.round(v * 3600 * 1000);
+    }
+  } catch {
+    /* fall through to per-tool table */
+  }
+  const h = Object.prototype.hasOwnProperty.call(DEFAULT_MAX_RUN_HOURS, tool)
+    ? DEFAULT_MAX_RUN_HOURS[tool]
+    : DEFAULT_MAX_RUN_HOURS.other;
+  return h * 3600 * 1000;
+}
+
 // ---- caller side ------------------------------------------------------------------------------------
 
 /**
@@ -830,7 +995,12 @@ async function submit(ctx, spec, opts) {
   const o = parseOwner(spec.owner);
   const cmd = Array.isArray(spec.cmd) ? spec.cmd.map(String) : [];
   if (!cmd.length || !cmd[0]) throw new Error('nothing to run: give the command after --');
-  const rs = opts.assumeRunner ? { alive: true, pid: opts.assumeRunner } : runnerState(ctx);
+  const explicitPid =
+    spec.ownerPid !== undefined && spec.ownerPid !== null && spec.ownerPid !== ''
+      ? parseOwnerPid(spec.ownerPid, true)
+      : parseOwnerPid((opts.env || spec.env || process.env).KEYFLIP_OWNER_PID, false);
+  const maxRunMs = resolveMaxRunMs(ctx, o.tool, spec.maxHours);
+  const rs = opts.assumeRunner ? { alive: true, pid: opts.assumeRunner } : runnerState(ctx, opts.deps);
   if (!rs.alive) {
     const err = new Error(
       'the keyflip runner is not running — start it once with `keyflip run install` (macOS launchd agent ' +
@@ -847,7 +1017,9 @@ async function submit(ctx, spec, opts) {
   } catch {
     throw new Error('--cwd is not a directory: ' + cwd);
   }
-  const nowMs = Date.now();
+  const nowMs = opts.nowMs !== undefined ? opts.nowMs : nowMsOf(opts.deps);
+  const callerPid = typeof spec.callerPid === 'number' ? spec.callerPid : process.pid;
+  const ownerProc = findOwnerProcess(callerPid, nowMs, explicitPid, opts.deps);
   const id = newId(nowMs);
   const rec = {
     version: 1,
@@ -868,7 +1040,8 @@ async function submit(ctx, spec, opts) {
     pid: null,
     pgid: null,
     runnerPid: rs.pid,
-    callerPid: process.pid,
+    callerPid: callerPid,
+    maxRunMs: maxRunMs,
     requestedAt: new Date(nowMs).toISOString(),
     startedAt: null,
     startedAtMs: null,
@@ -877,6 +1050,10 @@ async function submit(ctx, spec, opts) {
     signal: null,
     stopRequested: null,
   };
+  if (ownerProc) {
+    rec.ownerPid = ownerProc.ownerPid;
+    if (ownerProc.ownerStartedAtMs !== null) rec.ownerStartedAtMs = ownerProc.ownerStartedAtMs;
+  }
   fs.mkdirSync(jobsDir(ctx), { recursive: true, mode: 0o700 });
   writeJob(ctx, rec);
   const qfile = path.join(queueDir(ctx), id + '.json');
@@ -928,7 +1105,12 @@ async function submit(ctx, spec, opts) {
 
 function withCritical(rec, deps) {
   const c = criticalOf(rec, deps);
-  const out = Object.assign({}, rec, { critical: !!rec.critical, inCritical: c.critical, criticalReasons: c.reasons });
+  const out = Object.assign({}, rec, {
+    critical: !!rec.critical,
+    inCritical: c.critical,
+    criticalReasons: c.reasons,
+    flags: rec.flags && typeof rec.flags === 'object' ? Object.assign({}, rec.flags) : {},
+  });
   // The command line goes to every tool's model through list/status/MCP: mask secrets in it.
   out.cmd = (rec.cmd || []).map(function (a) {
     return redact(String(a));
@@ -1016,7 +1198,7 @@ async function stop(ctx, id, opts, deps) {
     };
   // The leader is gone but its group still has members: that is this job's group unless the pid was
   // reused and a new group made under it, which cannot be told apart from here. Ask for --force.
-  if (who === 'gone' && groupAlive(rec.pgid) && !opts.forceGroup)
+  if (who === 'gone' && isGroupAlive(rec.pgid, deps) && !opts.forceGroup)
     return {
       stopped: false,
       reason:
@@ -1029,27 +1211,39 @@ async function stop(ctx, id, opts, deps) {
     };
   const signal = opts.signal || 'SIGTERM';
   let result;
-  if (!groupAlive(rec.pgid)) {
+  if (!isGroupAlive(rec.pgid, deps)) {
+    if (opts.stopReason) {
+      try {
+        updateJob(ctx, id, function (r) {
+          r.stopReason = opts.stopReason;
+          return r;
+        });
+      } catch {
+        /* ignore */
+      }
+    }
     result = 'already-gone';
-    ledgerJob(ctx, 'job.stop', rec, { result: result, reason: opts.reason || null });
+    ledgerJob(ctx, 'job.stop', rec, { result: result, reason: opts.reason || null }, { nowMs: nowMsOf(deps) });
   } else {
+    const stopAtMs = nowMsOf(deps);
     const asked = updateJob(ctx, id, function (r) {
-      r.stopRequested = { at: new Date().toISOString(), signal: signal, by: opts.by || null };
+      r.stopRequested = { at: new Date(stopAtMs).toISOString(), signal: signal, by: opts.by || null };
+      if (opts.stopReason) r.stopReason = opts.stopReason;
       return r;
     });
     // One job.stop per stop call, written before the signal so it precedes the job.exit it causes.
-    ledgerJob(ctx, 'job.stop', asked || rec, { result: signal, reason: opts.reason || null });
+    ledgerJob(ctx, 'job.stop', asked || rec, { result: signal, reason: opts.reason || null }, { nowMs: stopAtMs });
     kill(-rec.pgid, signal);
     result = 'signalled';
     const graceMs = opts.graceMs === undefined ? 5000 : opts.graceMs;
     if (graceMs > 0) {
       const until = Date.now() + graceMs;
-      while (groupAlive(rec.pgid) && Date.now() < until) {
+      while (isGroupAlive(rec.pgid, deps) && Date.now() < until) {
         await new Promise(function (r) {
           setTimeout(r, 100);
         });
       }
-      if (!groupAlive(rec.pgid)) result = 'stopped';
+      if (!isGroupAlive(rec.pgid, deps)) result = 'stopped';
       else if (opts.force !== false) {
         kill(-rec.pgid, 'SIGKILL');
         result = 'killed';
@@ -1058,19 +1252,339 @@ async function stop(ctx, id, opts, deps) {
   }
   // No runner left to record the end: close the record here so it does not read "running" forever.
   if (result !== 'signalled' && result !== 'still-running' && !runnerState(ctx, deps).alive) {
+    const closeAtMs = nowMsOf(deps);
     let closed = null;
     updateJob(ctx, id, function (r) {
       if (LIVE.indexOf(r.state) === -1) return r;
       r.state = 'exited';
       r.signal = result === 'killed' ? 'SIGKILL' : signal;
-      r.endedAt = new Date().toISOString();
+      r.endedAt = new Date(closeAtMs).toISOString();
       closed = r;
       return r;
     });
-    if (closed) ledgerJob(ctx, 'job.exit', closed, { result: 'signal:' + closed.signal, reason: 'stopped' });
+    if (closed)
+      ledgerJob(ctx, 'job.exit', closed, { result: 'signal:' + closed.signal, reason: 'stopped' }, { nowMs: closeAtMs });
   }
   const done = result === 'stopped' || result === 'killed' || result === 'already-gone';
   return { stopped: done, result: result, record: readJob(ctx, id) || rec };
+}
+
+// ---- orphan / over-long job flagging ----------------------------------------------------------------
+
+function ownerAgeSec(pid, deps) {
+  deps = deps || {};
+  if (typeof deps.etimeOf === 'function') {
+    const v = deps.etimeOf(pid);
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string') return etimeSec(v);
+    return null;
+  }
+  if (typeof deps.run === 'function') {
+    const r = deps.run('ps', ['-o', 'etime=', '-p', String(pid)]);
+    return r && r.code === 0 ? etimeSec(r.stdout) : null;
+  }
+  if (deps.ps !== undefined) {
+    const v = typeof deps.ps === 'function' ? deps.ps(['-o', 'etime=', '-p', String(pid)]) : deps.ps;
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string') {
+      const direct = etimeSec(v.trim());
+      if (direct !== null) return direct;
+      const p = procOf(processTable({ ps: v }), pid);
+      return p ? p.ageSec : null;
+    }
+    if (Array.isArray(v)) {
+      const p = procOf(v, pid);
+      if (!p) return null;
+      if (typeof p.ageSec === 'number' && Number.isFinite(p.ageSec)) return p.ageSec;
+      return p.etime ? etimeSec(p.etime) : null;
+    }
+    return null;
+  }
+  const r = execRun('ps', ['-o', 'etime=', '-p', String(pid)]);
+  return r && r.code === 0 ? etimeSec(r.stdout) : null;
+}
+
+function isTrashPath(target, home, fsMod) {
+  const resolved = path.resolve(target);
+  if (/^\/Volumes\/[^/]+\/\.Trashes(?:\/|$)/.test(resolved)) return true;
+  const h = home || os.homedir();
+  if (!h) return false;
+  const rawTrash = path.resolve(h, '.Trash');
+  let realTrash = null;
+  try {
+    realTrash = fsMod.realpathSync(rawTrash);
+  } catch {
+    realTrash = null;
+  }
+  if (resolved === rawTrash || resolved.indexOf(rawTrash + path.sep) === 0) return true;
+  if (realTrash && (resolved === realTrash || resolved.indexOf(realTrash + path.sep) === 0)) return true;
+  return false;
+}
+
+function checkCwd(rec, home, fsMod) {
+  if (!rec.cwd) return null;
+  try {
+    const real = fsMod.realpathSync(rec.cwd);
+    if (isTrashPath(real, home, fsMod)) return 'cwd-in-trash';
+    return null;
+  } catch (e) {
+    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) {
+      if (isTrashPath(path.resolve(rec.cwd), home, fsMod)) return 'cwd-in-trash';
+      return 'cwd-missing';
+    }
+    throw e;
+  }
+}
+
+function fmtAge(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return s + 's';
+  const m = Math.round(s / 60);
+  if (m < 60) return m + 'm';
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return rem ? h + 'h' + rem + 'm' : h + 'h';
+}
+
+function flagSummary(rec, reason, ageMs, maxRunMs) {
+  const head = 'keyflip runner: ' + rec.id + ' (' + rec.owner + ') ';
+  if (reason === 'cwd-in-trash') return head + 'cwd is in the Trash - stopped';
+  if (reason === 'cwd-missing') return head + 'cwd no longer exists';
+  if (reason === 'owner-gone') return head + 'owner process is gone';
+  if (reason === 'over-ceiling') {
+    const runH = ageMs !== null ? Math.round(ageMs / 3600000) : 0;
+    const capH = +(maxRunMs / 3600000).toFixed(2);
+    return head + 'running ' + runH + ' h, over its ' + capH + ' h ceiling';
+  }
+  return head + reason;
+}
+
+async function applyFlag(ctx, rec, reason, nowMs, maxRunMs, deps, opts) {
+  opts = opts || {};
+  const isoNow = new Date(nowMs).toISOString();
+  let added = false;
+  let updated = null;
+  updated = updateJob(ctx, rec.id, function (r) {
+    if (r.state !== 'running') return r;
+    if (r.flags && Object.prototype.hasOwnProperty.call(r.flags, reason)) return r;
+    r.flags = Object.assign({}, r.flags || {});
+    r.flags[reason] = isoNow;
+    added = true;
+    return r;
+  });
+  if (!added || !updated) return false;
+  const ageMs = typeof updated.startedAtMs === 'number' ? Math.max(0, nowMs - updated.startedAtMs) : null;
+  const summary = flagSummary(updated, reason, ageMs, maxRunMs);
+  ledgerJob(
+    ctx,
+    'runner.flag',
+    updated,
+    {
+      result: reason,
+      reason: reason + ' cwd=' + (updated.cwd || '-') + ' age=' + (ageMs !== null ? fmtAge(ageMs) : '-'),
+    },
+    { nowMs: nowMs },
+  );
+  try {
+    const file = flagNoticeFile(ctx, updated.owner);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(
+      file,
+      JSON.stringify({
+        at: isoNow,
+        id: updated.id,
+        owner: updated.owner,
+        tool: updated.tool,
+        reason: reason,
+        cwd: updated.cwd || null,
+        ageMs: ageMs,
+        stopped: reason === 'cwd-in-trash',
+        message: summary,
+      }) + '\n',
+      { mode: 0o600 },
+    );
+  } catch {
+    /* notice write is best effort */
+  }
+  try {
+    const notifySend =
+      (deps && typeof deps.notifySend === 'function' && deps.notifySend) ||
+      (deps && deps.notify && typeof deps.notify.send === 'function' && deps.notify.send) ||
+      (ctx && ctx.notify && typeof ctx.notify.send === 'function' && ctx.notify.send) ||
+      _notify.send;
+    const notifyOpts =
+      deps && deps.notifyOpts
+        ? deps.notifyOpts
+        : deps && (deps.fetch || deps.run)
+          ? { fetch: deps.fetch, run: deps.run }
+          : undefined;
+    await notifySend(
+      ctx,
+      'runner',
+      {
+        message: summary,
+        id: updated.id,
+        owner: updated.owner,
+        tool: updated.tool,
+        reason: reason,
+        cwd: updated.cwd || null,
+        ageMs: ageMs,
+        stopped: reason === 'cwd-in-trash',
+      },
+      notifyOpts,
+    );
+  } catch {
+    /* notification is best effort */
+  }
+  if (!opts.deferStop && reason === 'cwd-in-trash') {
+    try {
+      const stopFn = deps && typeof deps.stop === 'function' ? deps.stop : stop;
+      await stopFn(
+        ctx,
+        updated.id,
+        {
+          by: 'runner',
+          reason: 'cwd-in-trash',
+          stopReason: 'cwd-in-trash',
+          graceMs: deps && typeof deps.graceMs === 'number' ? deps.graceMs : undefined,
+        },
+        deps,
+      );
+    } catch {
+      /* stop failure must never crash the runner */
+    }
+  }
+  return true;
+}
+
+async function checkFlags(ctx, state, opts) {
+  state = state || { lastChecked: {}, lastOwnerEtime: {} };
+  if (!state.lastChecked) state.lastChecked = {};
+  if (!state.lastOwnerEtime) state.lastOwnerEtime = {};
+  opts = opts || {};
+  const deps = opts.deps || {};
+  const nowMs = nowMsOf(deps);
+  const checkEveryMs =
+    typeof opts.flagCheckEveryMs === 'number' && opts.flagCheckEveryMs >= 0
+      ? opts.flagCheckEveryMs
+      : FLAG_CHECK_INTERVAL_MS;
+  const etimeEveryMs =
+    typeof opts.ownerEtimeEveryMs === 'number' && opts.ownerEtimeEveryMs >= 0
+      ? opts.ownerEtimeEveryMs
+      : OWNER_ETIME_INTERVAL_MS;
+  const fsMod = deps.fs || fs;
+  const home = deps.home || (ctx && ctx.home) || os.homedir();
+  let running;
+  try {
+    running = allJobs(ctx).filter(function (r) {
+      return r.state === 'running';
+    });
+  } catch {
+    return { checked: 0, flagged: 0 };
+  }
+  const activeIds = Object.create(null);
+  running.forEach(function (r) {
+    activeIds[r.id] = true;
+  });
+  Object.keys(state.lastChecked).forEach(function (id) {
+    if (!activeIds[id]) delete state.lastChecked[id];
+  });
+  Object.keys(state.lastOwnerEtime).forEach(function (id) {
+    if (!activeIds[id]) delete state.lastOwnerEtime[id];
+  });
+  let checked = 0;
+  let flagged = 0;
+  for (let i = 0; i < running.length; i++) {
+    const rec = running[i];
+    if (state.lastChecked[rec.id] !== undefined && nowMs - state.lastChecked[rec.id] < checkEveryMs) continue;
+    state.lastChecked[rec.id] = nowMs;
+    checked++;
+    const existing = rec.flags && typeof rec.flags === 'object' ? rec.flags : {};
+    const reasons = [];
+    try {
+      const cwdReason = checkCwd(rec, home, fsMod);
+      if (cwdReason && !Object.prototype.hasOwnProperty.call(existing, cwdReason)) reasons.push(cwdReason);
+    } catch {
+      /* failed cwd check must never stop the runner */
+    }
+    try {
+      if (
+        typeof rec.ownerPid === 'number' &&
+        rec.ownerPid > 0 &&
+        !Object.prototype.hasOwnProperty.call(existing, 'owner-gone')
+      ) {
+        if (!isPidAlive(rec.ownerPid, deps)) {
+          reasons.push('owner-gone');
+        } else if (typeof rec.ownerStartedAtMs === 'number' && Number.isFinite(rec.ownerStartedAtMs)) {
+          if (
+            state.lastOwnerEtime[rec.id] === undefined ||
+            nowMs - state.lastOwnerEtime[rec.id] >= etimeEveryMs
+          ) {
+            state.lastOwnerEtime[rec.id] = nowMs;
+            const ageSec = ownerAgeSec(rec.ownerPid, deps);
+            if (
+              ageSec !== null &&
+              Math.abs(nowMs - ageSec * 1000 - rec.ownerStartedAtMs) > OWNER_REUSE_DRIFT_MS
+            ) {
+              reasons.push('owner-gone');
+            }
+          }
+        }
+      }
+    } catch {
+      /* failed owner check must never stop the runner */
+    }
+    let maxRunMs = 0;
+    try {
+      maxRunMs =
+        typeof rec.maxRunMs === 'number' && Number.isFinite(rec.maxRunMs)
+          ? rec.maxRunMs
+          : resolveMaxRunMs(ctx, rec.tool);
+      if (
+        !Object.prototype.hasOwnProperty.call(existing, 'over-ceiling') &&
+        maxRunMs > 0 &&
+        typeof rec.startedAtMs === 'number' &&
+        Number.isFinite(rec.startedAtMs) &&
+        nowMs - rec.startedAtMs > maxRunMs
+      ) {
+        reasons.push('over-ceiling');
+      }
+    } catch {
+      /* failed ceiling check must never stop the runner */
+    }
+    let shouldStop = false;
+    for (let k = 0; k < reasons.length; k++) {
+      const reason = reasons[k];
+      try {
+        const applied = await applyFlag(ctx, rec, reason, nowMs, maxRunMs, deps, { deferStop: true });
+        if (applied) {
+          flagged++;
+          if (reason === 'cwd-in-trash') shouldStop = true;
+        }
+      } catch {
+        /* a failed flag write must never stop the runner */
+      }
+    }
+    if (shouldStop) {
+      try {
+        const stopFn = deps && typeof deps.stop === 'function' ? deps.stop : stop;
+        await stopFn(
+          ctx,
+          rec.id,
+          {
+            by: 'runner',
+            reason: 'cwd-in-trash',
+            stopReason: 'cwd-in-trash',
+            graceMs: deps && typeof deps.graceMs === 'number' ? deps.graceMs : undefined,
+          },
+          deps,
+        );
+      } catch {
+        /* stop failure must never stop the runner */
+      }
+    }
+  }
+  return { checked: checked, flagged: flagged };
 }
 
 // `critical enter|leave` — the job says it is (no longer) inside a section a switch must not cut.
@@ -1312,11 +1826,17 @@ function uninstall(ctx, opts) {
 
 export {
   TOOLS,
+  AGENT_BINARIES,
+  DEFAULT_MAX_RUN_HOURS,
   LABEL,
   SUBCOMMANDS,
   APP_BUNDLES,
   runnerDir,
+  flagNoticeFile,
   parseOwner,
+  findOwnerProcess,
+  resolveMaxRunMs,
+  checkFlags,
   processTable,
   etimeSec,
   criticalOf,
