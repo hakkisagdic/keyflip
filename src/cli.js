@@ -9928,7 +9928,7 @@ function convRawText(raw) {
   return text;
 }
 const CONV_DEFER_WHY = {
-  live: 'still being written',
+  live: 'still being written (older run)',
   slow: 'over the per-conversation time budget, continues next run',
   killed: 'a run died while reading it',
 };
@@ -9956,6 +9956,7 @@ function convReportText(ctx, r) {
     r.empty + ' empty',
     r.skipped + ' skipped',
   ];
+  if (r.live) parts.push(r.live + ' live (indexed up to prefix)');
   if (r.deferred) parts.push(r.deferred + ' deferred');
   if (r.rechunk) parts.push(r.rechunk + ' re-chunked (disk disagreed with the index)');
   if (r.errorsDropped || r.warningsDropped) {
@@ -10148,6 +10149,9 @@ function cmdConvVerify(ctx, args, f) {
     .sort()
     .forEach((app) => line(app, r.apps[app]));
   line('total', r.totals);
+  if (r.totals.live) {
+    print(style.dim('  ' + r.totals.live + ' live transcript(s) verified up to their indexed prefix.'));
+  }
   if (r.indexOnly)
     print(style.dim('  ' + r.indexOnly + ' more conversation(s) only the index holds (their source is gone).'));
   if (r.ok) {
@@ -10282,6 +10286,7 @@ async function cmdConv(ctx, rest) {
           ' in the index · ' +
           sc.missing +
           ' not' +
+          (sc.live ? ' · ' + sc.live + ' live' : '') +
           (sc.truncated ? ' · ' + sc.truncated + ' over the discovery budget' : ''),
       );
       if (sc.missing) print('    ' + style.warn('not in the index: ' + convGapText(sc)));

@@ -677,3 +677,105 @@ test('Grok CLI: reads chat_history.jsonl, uses summary.json or decoded parent cw
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('forEachLine with endByte reads only the prefix and skips a torn trailing line when the file grew', function () {
+  const ctx = ctxFor();
+  try {
+    fs.mkdirSync(ctx.home, { recursive: true });
+    const file = path.join(ctx.home, 'lines.jsonl');
+    const l1 = JSON.stringify({ n: 1, text: 'alpha' });
+    const l2 = JSON.stringify({ n: 2, text: 'beta' });
+    const l3 = JSON.stringify({ n: 3, text: 'gamma' });
+    const torn = '{"n":4,"text":"partial';
+    // File has l1\nl2\nl3\ntorn (no trailing newline)
+    const prefix = l1 + '\n' + l2 + '\n';
+    const tornEnd = Buffer.byteLength(prefix + 'half', 'utf8');
+    const fullBody = prefix + l3 + '\n' + torn;
+    fs.writeFileSync(file, fullBody);
+    const fullSize = fs.statSync(file).size;
+
+    const readLines = (opts) => {
+      const got = [];
+      conversations.forEachLine(file, (line) => got.push(line), opts);
+      return got;
+    };
+
+    // No endByte: emits all lines including trailing non-empty line without \n
+    assert.deepStrictEqual(readLines(), [l1, l2, l3, torn]);
+
+    // endByte at exact newline boundary (file is longer than endByte): emits l1 and l2 only
+    assert.deepStrictEqual(readLines({ endByte: Buffer.byteLength(prefix, 'utf8') }), [l1, l2]);
+
+    // endByte inside a line while file is longer than endByte: torn bytes after last \n are NOT emitted
+    assert.deepStrictEqual(readLines({ endByte: tornEnd }), [l1, l2]);
+
+    // endByte === file size: trailing bytes without \n ARE emitted
+    assert.deepStrictEqual(readLines({ endByte: fullSize }), [l1, l2, l3, torn]);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('conversations.load on a Claude local transcript with 20050 messages keeps all messages including the newest', function () {
+  const ctx = ctxFor();
+  try {
+    const dir = path.join(ctx.home, '.claude', 'projects', '-work-proj');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'long-20050.jsonl');
+    const fd = fs.openSync(file, 'w');
+    const total = 20050;
+    for (let i = 0; i < total; i++) {
+      const role = i % 2 === 0 ? 'user' : 'assistant';
+      fs.writeSync(
+        fd,
+        JSON.stringify({
+          type: role,
+          timestamp: '2026-12-01T10:00:00.000Z',
+          message: { role: role, content: 'turn ' + i },
+        }) + '\n',
+      );
+    }
+    fs.closeSync(fd);
+    const src = conversations.discover(ctx, { apps: ['claude'], foreign: false })[0];
+    const conv = conversations.load(ctx, src, {});
+    assert.strictEqual(conv.counts.messages, total);
+    assert.strictEqual(conv.messages.length, total);
+    assert.strictEqual(conv.messages[0].text, 'turn 0');
+    assert.strictEqual(conv.messages[total - 1].text, 'turn ' + (total - 1));
+    assert.strictEqual(conv.capped, undefined);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('conversations.load and makeConv set capped: true when stopped by maxTextBytes', function () {
+  const ctx = ctxFor();
+  try {
+    const file = writeClaude(ctx, 'capped-text', [
+      { type: 'user', message: { role: 'user', content: 'First message over fifty bytes of text content here.' } },
+      { type: 'assistant', message: { role: 'assistant', content: 'Second message over fifty bytes of text content here.' } },
+      { type: 'user', message: { role: 'user', content: 'Third message that must be cut by the text cap.' } },
+    ]);
+    const src = conversations.discover(ctx, { apps: ['claude'], foreign: false })[0];
+    const conv = conversations.load(ctx, src, { maxTextBytes: 110 });
+    assert.strictEqual(conv.capped, true);
+    assert.strictEqual(conv.counts.messages, 2);
+    assert.strictEqual(conv.source.path, file);
+
+    const direct = conversations.makeConv({
+      id: 'test:capped',
+      app: 'claude',
+      messages: [
+        { role: 'user', text: 'First message over fifty bytes of text content here.', ts: null, tools: [] },
+        { role: 'assistant', text: 'Second message over fifty bytes of text content here.', ts: null, tools: [] },
+      ],
+      maxTextBytes: 60,
+      mtimeMs: Date.now(),
+      size: 100,
+    });
+    assert.strictEqual(direct.capped, true);
+    assert.strictEqual(direct.counts.messages, 1);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
