@@ -24,6 +24,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import _child_process from 'child_process';
+import { isValidModelId } from './modelid.js';
 
 const FILE_NAME = 'proxy-routes.json';
 const STICKY_MAX = 1000;
@@ -35,13 +36,9 @@ const TOP_KEYS = ['version', 'fallback', 'sticky', 'modelChain', 'rules', 'trans
 const WHEN_KEYS = ['model', 'path', 'header', 'tokensGt', 'account', 'user'];
 const USE_KEYS = ['account', 'model'];
 const TRANSFORM_KEYS = ['setHeaders', 'removeHeaders', 'bodyModel', 'maxTokens'];
-const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:\/@-]*$/;
 const HEADER_RE = /^[A-Za-z0-9-]{1,64}$/;
 const RESERVED = ['__proto__', 'prototype', 'constructor'];
 
-function isModel(s) {
-  return typeof s === 'string' && s.length >= 1 && s.length <= 200 && MODEL_RE.test(s) && RESERVED.indexOf(s) === -1;
-}
 function isHeaderName(s) {
   return typeof s === 'string' && HEADER_RE.test(s) && RESERVED.indexOf(s.toLowerCase()) === -1;
 }
@@ -125,7 +122,7 @@ function validate(parsed) {
     if (!Array.isArray(parsed.modelChain)) errors.push('modelChain must be an array of model ids');
     else {
       parsed.modelChain.forEach(function (m, i) {
-        if (!isModel(m)) errors.push('modelChain[' + i + '] is not a valid model id');
+        if (!isValidModelId(m)) errors.push('modelChain[' + i + '] is not a valid model id');
         else out.modelChain.push(m);
       });
     }
@@ -170,7 +167,7 @@ function validate(parsed) {
         if (use.account == null && use.model == null) errors.push(at + '.use needs an account and/or a model');
         if (use.account != null && (typeof use.account !== 'string' || !use.account))
           errors.push(at + '.use.account must be an account name');
-        if (use.model != null && !isModel(use.model)) errors.push(at + '.use.model is not a valid model id');
+        if (use.model != null && !isValidModelId(use.model)) errors.push(at + '.use.model is not a valid model id');
         if (
           !errors.some(function (e) {
             return e.indexOf(at + '.') === 0;
@@ -211,7 +208,7 @@ function validate(parsed) {
           });
       }
       if (t.bodyModel != null) {
-        if (!isModel(t.bodyModel)) errors.push('transforms.bodyModel is not a valid model id');
+        if (!isValidModelId(t.bodyModel)) errors.push('transforms.bodyModel is not a valid model id');
         else out.transforms.bodyModel = t.bodyModel;
       }
       if (t.maxTokens != null) {
@@ -496,7 +493,7 @@ function runCustomRouter(cmd, payload, opts) {
         return finish({ error: 'custom router printed no JSON' });
       }
       const account = j && typeof j.account === 'string' ? j.account : null;
-      const model = j && typeof j.model === 'string' && isModel(j.model) ? j.model : null;
+      const model = j && typeof j.model === 'string' && isValidModelId(j.model) ? j.model : null;
       finish({ account: account, model: model, reason: (j && j.reason) || 'custom router' });
     });
     if (child.stdin) {
