@@ -5,6 +5,7 @@
 // does the prompt); links that carry a key are secrets.
 import * as provider from './provider.js';
 import * as profiles from './profiles.js';
+import { safeCause } from './redact.js';
 
 function b64urlEncode(str) {
   return Buffer.from(str, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -70,7 +71,7 @@ function parse(url) {
   try {
     config = JSON.parse(b64urlDecode(params.config || ''));
   } catch (e) {
-    throw new Error('config payload is not valid', { cause: e });
+    throw new Error('config payload is not valid', { cause: safeCause(e) });
   }
   if (!config || typeof config !== 'object' || Array.isArray(config))
     throw new Error('config payload must be a JSON object');

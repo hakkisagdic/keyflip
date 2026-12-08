@@ -19,6 +19,7 @@ import * as _yamlread from './yamlread.js';
 import * as _walmerge from './walmerge.js';
 import * as _transcript from './transcript.js';
 import * as _images from './convimages.js';
+import { safeCause } from './redact.js';
 
 const MAX_FILE_BYTES = 160 * 1024 * 1024;
 const MAX_MESSAGE_CHARS = 200000;
@@ -663,7 +664,7 @@ function parseJson(text) {
   try {
     doc = JSON.parse(text);
   } catch (e) {
-    throw new Error('not valid JSON', { cause: e });
+    throw new Error('not valid JSON', { cause: safeCause(e) });
   }
   return extractMessages(doc);
 }

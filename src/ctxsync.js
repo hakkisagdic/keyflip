@@ -21,6 +21,7 @@ import * as agents from './agents.js';
 import * as _foreign from './foreign.js';
 import * as _exec from './exec.js';
 import * as _sync from './sync.js';
+import { safeCause } from './redact.js';
 
 const SCHEMA_VERSION = 1;
 const MAGIC = 'keyflip-ctxsync';
@@ -436,7 +437,7 @@ function importPackage(payload, opts) {
   try {
     outer = JSON.parse(String(payload));
   } catch (e) {
-    throw new Error('not a keyflip context-sync payload', { cause: e });
+    throw new Error('not a keyflip context-sync payload', { cause: safeCause(e) });
   }
   let envelope;
   if (outer && outer.magic === MAGIC) {
@@ -447,7 +448,7 @@ function importPackage(payload, opts) {
     try {
       envelope = JSON.parse(inner);
     } catch (e) {
-      throw new Error('decrypted payload is not valid JSON', { cause: e });
+      throw new Error('decrypted payload is not valid JSON', { cause: safeCause(e) });
     }
   } else {
     throw new Error('not a keyflip context-sync payload');

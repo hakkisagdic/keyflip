@@ -1,6 +1,7 @@
 // Read/write ~/.claude.json (the account "pointer") safely and cross-platform.
 import fs from 'fs';
 import { atomicWrite } from './fsutil.js';
+import { safeCause } from './redact.js';
 
 // Lenient read: returns null for a missing OR unparseable file. Use for display.
 function readConfig(p) {
@@ -26,7 +27,7 @@ function loadForWrite(p) {
     return JSON.parse(raw);
   } catch (e) {
     throw new Error(p + ' exists but is not valid JSON; refusing to overwrite it. Fix or remove it first.', {
-      cause: e,
+      cause: safeCause(e),
     });
   }
 }

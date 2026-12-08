@@ -160,4 +160,19 @@ function redactDeep(value, depth) {
   return out;
 }
 
-export { redact, redactDeep, registerSecret, clearSecrets, REDACTED };
+// Strip raw input excerpts from SyntaxError (e.g. V8 JSON.parse) before using as an Error
+// cause, keeping only the error name and any position/line-column info. Non-SyntaxErrors pass through.
+function safeCause(e) {
+  if (!(e instanceof SyntaxError) && !(e && typeof e === 'object' && e.name === 'SyntaxError')) {
+    return e;
+  }
+  const name = (typeof e.name === 'string' && e.name) || 'SyntaxError';
+  const msg = typeof e.message === 'string' ? e.message : '';
+  const pos = /\bat position (\d+)\b/.exec(msg);
+  if (pos) return new Error(name + ': invalid JSON (position ' + pos[1] + ')');
+  const lc = /\bline (\d+) column (\d+)\b/.exec(msg);
+  if (lc) return new Error(name + ': invalid JSON (line ' + lc[1] + ' column ' + lc[2] + ')');
+  return new Error(name + ': invalid JSON');
+}
+
+export { redact, redactDeep, registerSecret, clearSecrets, safeCause, REDACTED };
