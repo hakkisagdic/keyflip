@@ -26,7 +26,8 @@ const RUN_USAGE = [
   '                    ~/.config/keyflip/accounts/<name>/claude; auto = the pacing model picks;',
   '                    --fallback: when every account rests, a job that needs no Claude runs on that',
   '                    keyflip provider profile, e.g. the keysmith gateway)',
-  '       keyflip run list [--owner X] [--tool T] [--running]',
+  '       keyflip run list [--owner X] [--tool T] [--running] [--all]',
+  '                        (--all: include archived finished jobs)',
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S [--force])',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
   '       keyflip run orphans-at-risk [--tool T]      (read-only: what would die if that app quit)',
@@ -513,7 +514,7 @@ async function runCli(ctx, rest, io) {
 
   switch (sub) {
     case 'list': {
-      const jobs = runner.list(ctx, { owner: f.owner, tool: f.tool, running: !!f.running });
+      const jobs = runner.list(ctx, { owner: f.owner, tool: f.tool, running: !!f.running, all: !!f.all });
       out({ jobs: jobs, runner: runner.runnerState(ctx) }, function () {
         if (!jobs.length) io.print('no jobs' + (f.running ? ' running' : ''));
         jobs.forEach(function (j) {

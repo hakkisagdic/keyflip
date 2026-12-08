@@ -639,3 +639,206 @@ test(
     assert.ok(JSON.stringify(rec).indexOf('hello42') === -1, 'the value is not recorded');
   },
 );
+
+test('FAB-3190: archiveDone moves old finished records to jobs-done and list --all includes them', async function () {
+  const ctx = makeCtx();
+  const nowMs = Date.UTC(2026, 11, 8, 12, 0, 0);
+  const oldIds = [];
+  for (let i = 0; i < 300; i++) {
+    const rec = fakeJob(ctx, {
+      state: 'exited',
+      exitCode: 0,
+      endedAt: new Date(nowMs - (49 + i) * 3600e3).toISOString(),
+    });
+    oldIds.push(rec.id);
+  }
+  const recentIds = [];
+  for (let i = 0; i < 5; i++) {
+    const rec = fakeJob(ctx, {
+      state: 'exited',
+      exitCode: 0,
+      endedAt: new Date(nowMs - (10 + i) * 60e3).toISOString(),
+    });
+    recentIds.push(rec.id);
+  }
+  const runningIds = [];
+  for (let i = 0; i < 2; i++) {
+    const rec = fakeJob(ctx, {
+      state: 'running',
+      pid: 10000 + i,
+      pgid: 10000 + i,
+      endedAt: null,
+    });
+    runningIds.push(rec.id);
+  }
+
+  const res = runner.archiveDone(ctx, { nowMs: nowMs });
+  assert.deepStrictEqual(res, { moved: 300, kept: 7 });
+
+  const jobsPath = path.join(runner.runnerDir(ctx), 'jobs');
+  const donePath = path.join(runner.runnerDir(ctx), 'jobs-done');
+  assert.deepStrictEqual(
+    fs.readdirSync(jobsPath).sort(),
+    recentIds
+      .concat(runningIds)
+      .map((id) => id + '.json')
+      .sort(),
+  );
+  assert.deepStrictEqual(
+    fs.readdirSync(donePath).sort(),
+    oldIds.map((id) => id + '.json').sort(),
+  );
+  if (POSIX) {
+    assert.strictEqual(fs.statSync(donePath).mode & 0o777, 0o700);
+  }
+
+  assert.deepStrictEqual(
+    runner.list(ctx, { running: true }).map((j) => j.id).sort(),
+    runningIds.slice().sort(),
+  );
+  assert.strictEqual(runner.list(ctx).length, 7);
+  assert.strictEqual(runner.list(ctx, { all: true }).length, 307);
+
+  const r1 = runIo();
+  await runnercli.runCli(ctx, ['list'], r1.io);
+  assert.strictEqual(r1.out.failed, null);
+  assert.strictEqual(r1.out.printed.length, 7);
+
+  const r2 = runIo();
+  await runnercli.runCli(ctx, ['list', '--all'], r2.io);
+  assert.strictEqual(r2.out.failed, null);
+  assert.strictEqual(r2.out.printed.length, 307);
+
+  assert.match(runnercli.RUN_USAGE, /--all/);
+});
+
+test('FAB-3190: single-id lookups read from jobs-done while updateJob stays on jobs/', async function () {
+  const ctx = makeCtx();
+  const nowMs = Date.UTC(2026, 11, 8, 12, 0, 0);
+  const logsDir = path.join(runner.runnerDir(ctx), 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+  const rec = fakeJob(ctx, {
+    state: 'exited',
+    exitCode: 0,
+    endedAt: new Date(nowMs - 72 * 3600e3).toISOString(),
+  });
+  const logFile = path.join(logsDir, rec.id + '.log');
+  fs.writeFileSync(logFile, 'line-1\nline-2\n');
+
+  assert.deepStrictEqual(runner.archiveDone(ctx, { nowMs: nowMs }), { moved: 1, kept: 0 });
+  assert.ok(fs.existsSync(logFile), 'log file stays in logs/');
+
+  const st = runner.status(ctx, rec.id);
+  assert.strictEqual(st.id, rec.id);
+  assert.strictEqual(st.state, 'exited');
+
+  assert.deepStrictEqual(runner.logs(ctx, rec.id), {
+    id: rec.id,
+    file: logFile,
+    lines: ['line-1', 'line-2'],
+  });
+
+  const w = await runner.wait(ctx, rec.id);
+  assert.strictEqual(w.done, true);
+  assert.strictEqual(w.record.id, rec.id);
+
+  const s = await runner.stop(ctx, rec.id);
+  assert.strictEqual(s.stopped, false);
+  assert.strictEqual(s.reason, 'not running (exited)');
+  assert.strictEqual(s.record.id, rec.id);
+  assert.strictEqual(fs.existsSync(path.join(runner.runnerDir(ctx), 'jobs', rec.id + '.json')), false);
+
+  assert.throws(() => runner.critical(ctx, rec.id, true), /no such job/);
+  assert.strictEqual(fs.existsSync(path.join(runner.runnerDir(ctx), 'jobs', rec.id + '.json')), false);
+});
+
+test('FAB-3190: archiveDone skips locked, live, corrupt and recent records, honors keepDoneHours', function () {
+  const ctx = makeCtx();
+  const nowMs = Date.UTC(2026, 11, 8, 12, 0, 0);
+  const jobsPath = path.join(runner.runnerDir(ctx), 'jobs');
+  const donePath = path.join(runner.runnerDir(ctx), 'jobs-done');
+
+  const locked = fakeJob(ctx, {
+    state: 'exited',
+    exitCode: 0,
+    endedAt: new Date(nowMs - 72 * 3600e3).toISOString(),
+  });
+  fs.mkdirSync(path.join(jobsPath, locked.id + '.json.lock'));
+
+  const oldRunning = fakeJob(ctx, {
+    state: 'running',
+    pid: 20001,
+    pgid: 20001,
+    startedAt: new Date(nowMs - 10 * 24 * 3600e3).toISOString(),
+    startedAtMs: nowMs - 10 * 24 * 3600e3,
+    endedAt: null,
+  });
+  const tenDaysAgo = new Date(nowMs - 10 * 24 * 3600e3);
+  fs.utimesSync(path.join(jobsPath, oldRunning.id + '.json'), tenDaysAgo, tenDaysAgo);
+
+  const oldQueued = fakeJob(ctx, {
+    state: 'queued',
+    pid: null,
+    pgid: null,
+    requestedAt: new Date(nowMs - 10 * 24 * 3600e3).toISOString(),
+    endedAt: null,
+  });
+  fs.utimesSync(path.join(jobsPath, oldQueued.id + '.json'), tenDaysAgo, tenDaysAgo);
+
+  const oldMtimeNoEnded = fakeJob(ctx, {
+    state: 'failed',
+    endedAt: null,
+  });
+  const oldMtime = new Date(nowMs - 72 * 3600e3);
+  fs.utimesSync(path.join(jobsPath, oldMtimeNoEnded.id + '.json'), oldMtime, oldMtime);
+
+  const freshMtimeNoEnded = fakeJob(ctx, {
+    state: 'failed',
+    endedAt: null,
+  });
+  const freshMtime = new Date(nowMs - 3600e3);
+  fs.utimesSync(path.join(jobsPath, freshMtimeNoEnded.id + '.json'), freshMtime, freshMtime);
+
+  const corruptId = 'j-20261201-120000-dead00';
+  fs.writeFileSync(path.join(jobsPath, corruptId + '.json'), '{not-valid-json');
+
+  const res = runner.archiveDone(ctx, { nowMs: nowMs });
+  assert.deepStrictEqual(res, { moved: 1, kept: 5 });
+  assert.ok(fs.existsSync(path.join(donePath, oldMtimeNoEnded.id + '.json')));
+  for (const id of [locked.id, oldRunning.id, oldQueued.id, freshMtimeNoEnded.id, corruptId]) {
+    assert.ok(fs.existsSync(path.join(jobsPath, id + '.json')), id + ' stays in jobs/');
+  }
+
+  fs.writeFileSync(path.join(ctx.configDir, 'config.json'), JSON.stringify({ 'runner.keepDoneHours': 12 }));
+  const dayOld = fakeJob(ctx, {
+    state: 'exited',
+    exitCode: 0,
+    endedAt: new Date(nowMs - 24 * 3600e3).toISOString(),
+  });
+  assert.deepStrictEqual(runner.archiveDone(ctx, { nowMs: nowMs, keepMs: 36 * 3600e3 }), { moved: 0, kept: 6 });
+  assert.ok(fs.existsSync(path.join(jobsPath, dayOld.id + '.json')));
+
+  assert.deepStrictEqual(runner.archiveDone(ctx, { nowMs: nowMs }), { moved: 1, kept: 5 });
+  assert.ok(fs.existsSync(path.join(donePath, dayOld.id + '.json')));
+});
+
+test('FAB-3190: serve() runs archiveDone periodically', async function () {
+  const ctx = makeCtx();
+  const old = fakeJob(ctx, {
+    state: 'exited',
+    exitCode: 0,
+    endedAt: new Date(Date.now() - 72 * 3600e3).toISOString(),
+  });
+  const liveFile = path.join(runner.runnerDir(ctx), 'jobs', old.id + '.json');
+  const doneFile = path.join(runner.runnerDir(ctx), 'jobs-done', old.id + '.json');
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal });
+  try {
+    await until(() => fs.existsSync(doneFile) && !fs.existsSync(liveFile), 5000, 'periodic archive');
+  } finally {
+    ac.abort();
+    await srv;
+  }
+  assert.ok(fs.existsSync(doneFile));
+  assert.strictEqual(fs.existsSync(liveFile), false);
+});
