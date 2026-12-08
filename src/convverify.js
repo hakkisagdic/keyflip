@@ -26,7 +26,7 @@ const MAX_GAPS = 500;
 const KILLED_GIVE_UP = 3;
 const GAP_KINDS = [
   'not-indexed', // no row in the index for this source
-  'deferred', // the index put it off (still being written, or runs died reading it)
+  'deferred', // the index put it off (e.g. runs died reading it)
   'unreadable', // the source could not be read
   'chunks', // the row's chunk file is missing or not the one the row describes
   'messages', // the source holds a different number of messages than the index
@@ -49,7 +49,18 @@ function bucketOf(src) {
 }
 
 function emptyCounts() {
-  return { discovered: 0, inIndex: 0, inRaw: 0, deferred: 0, unreadable: 0, empty: 0, read: 0, clean: 0, gaps: 0 };
+  return {
+    discovered: 0,
+    inIndex: 0,
+    inRaw: 0,
+    live: 0,
+    deferred: 0,
+    unreadable: 0,
+    empty: 0,
+    read: 0,
+    clean: 0,
+    gaps: 0,
+  };
 }
 
 // The distinct image hashes the chunks of a row name, with their media types.
@@ -168,8 +179,17 @@ function checkSource(ctx, idx, src, opts) {
       ? null
       : conversations.archivedOfLive(ctx, src.path);
   const row = idx.byKey.get(key) || (alias && idx.byKey.get(alias)) || null;
-  const deferred = idx.scan.deferred[key] || null;
-  const c = { inIndex: !!row, inRaw: false, deferred: !!deferred, unreadable: false, empty: false, read: false };
+  const rawDeferred = idx.scan.deferred[key] || null;
+  const deferred = rawDeferred && rawDeferred.reason !== 'live' ? rawDeferred : null;
+  const c = {
+    inIndex: !!row,
+    inRaw: false,
+    live: false,
+    deferred: !!deferred,
+    unreadable: false,
+    empty: false,
+    read: false,
+  };
   const kinds = [];
   const detail = {};
   let id = row ? row.id : null;
@@ -186,19 +206,28 @@ function checkSource(ctx, idx, src, opts) {
         )
       : null,
   });
-  // The index puts a big transcript that is still being written off; so does this check: it is not held yet.
-  // So is one that runs died reading (the index leaves it until it changes): reading it here could die too.
+  // A source that runs died reading is left alone until it changes: reading it here could die too.
   const gaveUp =
     !!deferred &&
     deferred.reason === 'killed' &&
     deferred.size === src.size &&
     deferred.mtimeMs === src.mtimeMs &&
     (deferred.attempts || 0) >= KILLED_GIVE_UP;
-  if (isLive(ctx, src, opts) || gaveUp) {
+  if (gaveUp) {
     if (!row) kinds.push('not-indexed');
     kinds.push('deferred');
-    detail.deferred = gaveUp ? 'killed' : 'live';
+    detail.deferred = 'killed';
     return done();
+  }
+  const live = isLive(ctx, src, opts);
+  if (live && !row) {
+    kinds.push('not-indexed');
+    return done();
+  }
+  const livePrefix = live && !!row && typeof row.size === 'number' && row.size > 0 && row.size <= (src.size || 0);
+  if (livePrefix) {
+    c.live = true;
+    c.behindBytes = (src.size || 0) - row.size;
   }
   const chunksOk = row && row.chunks > 0 && convindex.chunkBytesOk(ctx, row);
   const unchanged =
@@ -207,7 +236,7 @@ function checkSource(ctx, idx, src, opts) {
     row.size === src.size &&
     row.imageScheme === convindex.IMAGE_SCHEME &&
     (!idx.rawOn || rawRowFresh(idx, rr, src, key));
-  if (!opts.deep && unchanged) {
+  if (!opts.deep && !livePrefix && unchanged) {
     // Checked from the index's own records (they were made from these bytes).
     if (!chunksOk) kinds.push('chunks');
     const want = row.images || 0;
@@ -242,13 +271,15 @@ function checkSource(ctx, idx, src, opts) {
   const items = [];
   let conv;
   try {
-    conv = conversations.load(ctx, src, {
+    const loadOpts = {
       rawSink: idx.rawOn
         ? (it) => {
             items.push(sha256(it.text));
           }
         : undefined,
-    });
+    };
+    if (livePrefix) loadOpts.endByte = row.size;
+    conv = conversations.load(ctx, src, loadOpts);
     if (idx.rawOn) {
       const warnings = [];
       convindex.rawToolResultFiles(src, (it) => items.push(sha256(it.text)), warnings);
@@ -350,6 +381,7 @@ function verify(ctx, opts) {
       t.discovered++;
       if (res.counted.inIndex) t.inIndex++;
       if (res.counted.inRaw) t.inRaw++;
+      if (res.counted.live) t.live++;
       if (res.counted.deferred) t.deferred++;
       if (res.counted.unreadable) t.unreadable++;
       if (res.counted.empty) t.empty++;
@@ -373,4 +405,4 @@ function verify(ctx, opts) {
   return report;
 }
 
-export { GAP_KINDS, MAX_GAPS, verify, openIndex, fingerprint };
+export { GAP_KINDS, MAX_GAPS, verify, openIndex, fingerprint, checkSource };

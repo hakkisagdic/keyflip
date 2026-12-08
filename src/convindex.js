@@ -1754,7 +1754,8 @@ function pushCapped(arr, item, report, key) {
 // older transcripts were never reached and nothing said so. Now:
 //   - the scan order is: never indexed (oldest first), then changed, then the ones an earlier run put off, then
 //     the unchanged ones (one stat each);
-//   - a big transcript written in the last minutes (conv.liveSkipMb / conv.liveSkipMinutes) waits for a later run;
+//   - a big transcript written in the last minutes (conv.liveSkipMb / conv.liveSkipMinutes) is indexed up to its
+//     stable prefix (last complete line within size) and counted as `live`, never deferred;
 //   - a conversation still being classified after conv.maxSourceMinutes is put off, and the verdicts it already
 //     has are kept on disk (`classify/`), so the next run carries on from there instead of starting again;
 //   - the heavy source being parsed is written down first; a run that finds the note of a dead process knows
@@ -2158,6 +2159,8 @@ async function buildRun(ctx, opts, box) {
   const liveSkipMs =
     guardNumber(opts.liveSkipMinutes != null ? opts.liveSkipMinutes : _config.get(ctx, 'conv.liveSkipMinutes'), 0) *
     60000;
+  const isLiveSource = (src) =>
+    liveSkipBytes > 0 && (src.size || 0) > liveSkipBytes && clock() - (src.mtimeMs || 0) < liveSkipMs;
   const deferredKeys = new Set();
   const unreadableKeys = new Set();
   const emptyKeys = new Set();
@@ -2172,6 +2175,7 @@ async function buildRun(ctx, opts, box) {
     removed: 0,
     skipped: 0,
     empty: 0,
+    live: 0,
     rechunk: 0,
     duplicates: 0,
     duplicateIds: [],
@@ -2187,6 +2191,11 @@ async function buildRun(ctx, opts, box) {
     profanityMasked: 0,
     profanityModelMasked: 0,
   };
+  const cappedWarning = (file, app, count) => ({
+    path: file,
+    app: app,
+    error: 'kept the first ' + count + ' messages; the rest are only in the raw layer',
+  });
   if (modelWarning) report.warnings.push(modelWarning);
   // FAB-2914 D1: every image decoded while a source is read is copied once into the image store,
   // so its label keeps resolving to the bytes after the source is gone.
@@ -2394,6 +2403,7 @@ async function buildRun(ctx, opts, box) {
       if (opts.onProgress) opts.onProgress({ phase: 'scan', done: done, total: sources.length, id: src.path });
       const srcKey = conversations.sourceKey(src);
       const prev = byKey[srcKey];
+      const live = isLiveSource(src);
       let outcome = 'done';
       let marked = false;
       try {
@@ -2436,6 +2446,15 @@ async function buildRun(ctx, opts, box) {
               opts.forceImages && !imageChecked ? { imageScheme: IMAGE_SCHEME } : {},
             );
             report.reused++;
+            if (live) report.live++;
+            if (prev.capped) {
+              pushCapped(
+                report.warnings,
+                cappedWarning(prev.path || src.path, prev.app || src.app, (prev.counts && prev.counts.messages) || 0),
+                report,
+                'warningsDropped',
+              );
+            }
             report.profanityMasked += prev.profanityMasked || 0;
             report.profanityModelMasked += prev.profanityModelMasked || 0;
             pendingEnsureTokens.push(prev.id);
@@ -2443,12 +2462,6 @@ async function buildRun(ctx, opts, box) {
           }
           // A collision: reusing the row would point two paths at ONE chunk file. Fall through
           // to the full parse so this source gets its own chunk file under the new id.
-        }
-        // A big transcript still being written waits: it changes again in minutes and would be read in full.
-        if (liveSkipBytes > 0 && (src.size || 0) > liveSkipBytes && clock() - (src.mtimeMs || 0) < liveSkipMs) {
-          outcome = 'deferred';
-          deferSource(src, srcKey, prev, 'live');
-          continue;
         }
         // The same unchanged file was in hand when KILLED_GIVE_UP runs died: leave it out until it changes.
         const led = scanState.deferred[srcKey];
@@ -2511,6 +2524,14 @@ async function buildRun(ctx, opts, box) {
           }
           continue;
         }
+        if (conv.capped) {
+          pushCapped(
+            report.warnings,
+            cappedWarning(src.path, conv.app, (conv.counts && conv.counts.messages) || conv.messages.length),
+            report,
+            'warningsDropped',
+          );
+        }
         const id = claimId(conv.id, srcKey);
         const had = meta.sources[id] || prev;
         // Reuse is only safe when the entry really belongs to THIS id and its chunk file is
@@ -2548,7 +2569,10 @@ async function buildRun(ctx, opts, box) {
             accounts.fields(conv),
             imageFields(conv),
           );
+          if (conv.capped) next[id].capped = true;
+          else delete next[id].capped;
           report.reused++;
+          if (live) report.live++;
           report.profanityMasked += had.profanityMasked || 0;
           report.profanityModelMasked += had.profanityModelMasked || 0;
           pendingEnsureTokens.push(id);
@@ -2578,7 +2602,10 @@ async function buildRun(ctx, opts, box) {
             accounts.fields(conv),
             imageFields(conv),
           );
+          if (conv.capped) next[id].capped = true;
+          else delete next[id].capped;
           report.reused++;
+          if (live) report.live++;
           report.profanityMasked += had.profanityMasked || 0;
           report.profanityModelMasked += had.profanityModelMasked || 0;
           pendingEnsureTokens.push(id);
@@ -2640,7 +2667,10 @@ async function buildRun(ctx, opts, box) {
             accounts.fields(conv),
             imageFields(conv),
           );
+          if (conv.capped) next[id].capped = true;
+          else delete next[id].capped;
           report.reused++;
+          if (live) report.live++;
           report.profanityMasked += maskedChunks;
           report.profanityModelMasked += modelMaskedChunks;
           pendingEnsureTokens.push(id);
@@ -2679,6 +2709,7 @@ async function buildRun(ctx, opts, box) {
         };
         if (conv.parentId) entry.parentId = conv.parentId;
         if (src.subId) entry.subId = src.subId;
+        if (conv.capped) entry.capped = true;
         // Which account worked on it — stated if the user said so, inferred from the switch
         // timeline otherwise (and labelled as an inference).
         Object.assign(entry, accounts.fields(conv), imageFields(conv));
@@ -2686,6 +2717,7 @@ async function buildRun(ctx, opts, box) {
         next[id] = entry;
         report.changed++;
         report.indexed++;
+        if (live) report.live++;
         report.profanityMasked += maskedChunks;
         report.profanityModelMasked += modelMaskedChunks;
         sinceScanFlush++;
@@ -2738,7 +2770,14 @@ async function buildRun(ctx, opts, box) {
     guard.log(scanStop.message);
   } else {
     guard.log(
-      'scan done: ' + sources.length + ' sources · ' + report.indexed + ' parsed · ' + report.reused + ' reused',
+      'scan done: ' +
+        sources.length +
+        ' sources · ' +
+        report.indexed +
+        ' parsed · ' +
+        report.reused +
+        ' reused' +
+        (report.live ? ' · ' + report.live + ' live' : ''),
     );
   }
 
@@ -2892,6 +2931,7 @@ async function buildRun(ctx, opts, box) {
     stopped: scanStop ? scanStop.reason : null,
     parsed: report.indexed,
     reused: report.reused,
+    live: report.live,
     deferredReasons: Object.assign({}, report.deferredReasons),
     coverage: coverage,
   };
@@ -3760,7 +3800,12 @@ function rawEnv(opts, guard, mask) {
     guard: guard,
     stored: null,
     stageSuffix: '.stage-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex'),
-    loadOpts: { maxLineChars: opts.maxLineChars, rawOnly: true },
+    loadOpts: {
+      maxLineChars: opts.maxLineChars,
+      maxMessages: opts.maxMessages,
+      maxTextBytes: opts.maxTextBytes,
+      rawOnly: true,
+    },
     scrub: function (text) {
       const sc = _convscrub.scrubText(text);
       let redactedHere = 0;
@@ -4917,6 +4962,7 @@ function scanSummary(ctx) {
     discovered: cov.discovered || 0,
     scanned: cov.scanned || 0,
     inIndex: cov.inIndex || 0,
+    live: run.live || 0,
     missing: cov.missing || 0,
     deferred: cov.deferred || 0,
     missingDeferred: cov.missingDeferred || 0,

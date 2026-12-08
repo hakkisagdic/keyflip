@@ -347,14 +347,14 @@ SCHEMA['conv.liveSkipMb'] = {
   default: 100,
   min: 0,
   max: 1048576,
-  help: 'A transcript bigger than this many MB that was written in the last conv.liveSkipMinutes is still being written: `conv index` defers it to a later run and counts it as deferred (0 = never defer).',
+  help: 'A transcript bigger than this many MB that was written in the last conv.liveSkipMinutes counts as live in `conv index` and `conv verify`: it is indexed up to its last complete line, never deferred (0 = do not mark sources as live).',
 };
 SCHEMA['conv.liveSkipMinutes'] = {
   type: 'int',
   default: 10,
   min: 0,
   max: 1440,
-  help: 'How recently a big transcript must have been written to count as live for conv.liveSkipMb (minutes).',
+  help: 'How recently a big transcript must have been written to count as live for conv.liveSkipMb reporting in `conv index` and `conv verify` (minutes).',
 };
 SCHEMA['conv.maxSourceMinutes'] = {
   type: 'int',

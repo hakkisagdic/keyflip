@@ -44,7 +44,7 @@ const STREAM_CHUNK_BYTES = 1024 * 1024; // 1 MB read buffer for streaming JSONL
 const MAX_LINE_CHARS = 32 * 1024 * 1024; // guard against a single multi-hundred-MB line without newlines
 const MAX_TEXT_BYTES = 256 * 1024 * 1024; // decompressed / accumulated text cap (zstd & memory guard)
 const MAX_MESSAGE_CHARS = 200000;
-const MAX_MESSAGES = 20000;
+const MAX_MESSAGES = 500000;
 const SOURCE_BUDGET = 50000;
 const PER_APP_BUDGET = 25000;
 
@@ -149,6 +149,9 @@ function convHash(messages) {
 }
 
 function makeConv(fields) {
+  const maxMessages = fields.maxMessages > 0 ? fields.maxMessages : MAX_MESSAGES;
+  const maxTextBytes = fields.maxTextBytes > 0 ? fields.maxTextBytes : MAX_TEXT_BYTES;
+  let capped = !!fields.capped;
   const messages = [];
   let textBytes = 0;
   for (const m of fields.messages || []) {
@@ -163,7 +166,10 @@ function makeConv(fields) {
       item = Object.assign({}, m, { text: cleanMessage(m.text) });
     }
     const b = Buffer.byteLength(item.text || '', 'utf8');
-    if (messages.length >= MAX_MESSAGES || (textBytes > 0 && textBytes + b > MAX_TEXT_BYTES)) break;
+    if (messages.length >= maxMessages || (textBytes > 0 && textBytes + b > maxTextBytes)) {
+      capped = true;
+      break;
+    }
     textBytes += b;
     messages.push(item);
   }
@@ -188,6 +194,7 @@ function makeConv(fields) {
   };
   if (fields.subId) out.source.subId = String(fields.subId);
   if (fields.parentId) out.parentId = safeStr(String(fields.parentId), 200);
+  if (capped) out.capped = true;
   if (fields.warnings && fields.warnings.length) out.warnings = fields.warnings;
   return out;
 }
@@ -234,17 +241,28 @@ function forEachLine(file, onLine, opts) {
   // An archived transcript (FAB-2914 D4): the same lines, decompressed (see gzlines.js).
   if (_gzlines.isGz(file)) {
     const lineOpts = { maxLineChars: maxLineChars, onOversizedLine: onOversized, memoryBytes: opts.gzMemoryBytes };
-    _gzlines.forEachGzLine(file, onLine, lineOpts, (plain, cb) => forEachLine(plain, cb, opts));
+    const plainOpts = { maxLineChars: maxLineChars, onOversizedLine: onOversized };
+    _gzlines.forEachGzLine(file, onLine, lineOpts, (plain, cb) => forEachLine(plain, cb, plainOpts));
     return;
   }
+  const hasEnd = typeof opts.endByte === 'number' && Number.isFinite(opts.endByte) && opts.endByte >= 0;
+  const endByte = hasEnd ? Math.floor(opts.endByte) : Infinity;
   const fd = fs.openSync(file, 'r');
-  const buf = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_BYTES, Math.max(4096, st.size || STREAM_CHUNK_BYTES)));
+  const bufSize = Math.min(
+    STREAM_CHUNK_BYTES,
+    Math.max(4096, (hasEnd ? Math.min(st.size || 0, endByte) : st.size) || STREAM_CHUNK_BYTES),
+  );
+  const buf = Buffer.allocUnsafe(bufSize);
   const dec = new StringDecoder('utf8');
   let rem = '';
   let overflow = false;
+  let readBytes = 0;
   try {
-    let n;
-    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+    while (!hasEnd || readBytes < endByte) {
+      const want = hasEnd ? Math.min(buf.length, endByte - readBytes) : buf.length;
+      const n = fs.readSync(fd, buf, 0, want, null);
+      if (n <= 0) break;
+      readBytes += n;
       const chunk = dec.write(buf.subarray(0, n));
       let nl = chunk.indexOf('\n');
       if (nl === -1) {
@@ -280,17 +298,19 @@ function forEachLine(file, onLine, opts) {
         if (onOversized) onOversized();
       }
     }
-    const tail = dec.end();
-    if (tail && !overflow) {
-      if (rem.length + tail.length > maxLineChars) {
-        rem = '';
-        overflow = true;
-        if (onOversized) onOversized();
-      } else {
-        rem += tail;
+    if (!hasEnd || fs.fstatSync(fd).size === endByte) {
+      const tail = dec.end();
+      if (tail && !overflow) {
+        if (rem.length + tail.length > maxLineChars) {
+          rem = '';
+          overflow = true;
+          if (onOversized) onOversized();
+        } else {
+          rem += tail;
+        }
       }
+      if (!overflow && rem) onLine(rem);
     }
-    if (!overflow && rem) onLine(rem);
   } finally {
     fs.closeSync(fd);
   }
@@ -314,11 +334,16 @@ function readSourceInput(file, opts, warningsOut) {
   if (st.size > MAX_STREAM_BYTES)
     throw new Error('source is larger than ' + Math.round(MAX_STREAM_BYTES / 1048576) + ' MB');
   const maxLineChars = opts && opts.maxLineChars > 0 ? opts.maxLineChars : MAX_LINE_CHARS;
+  const endByte =
+    !_gzlines.isGz(file) && opts && typeof opts.endByte === 'number' && Number.isFinite(opts.endByte) && opts.endByte >= 0
+      ? Math.floor(opts.endByte)
+      : undefined;
   return function (onLine) {
     let oversizedCount = 0;
     forEachLine(file, onLine, {
       maxLineChars: maxLineChars,
       gzMemoryBytes: opts && opts.gzMemoryBytes,
+      endByte: endByte,
       onOversizedLine: function () {
         oversizedCount++;
       },
@@ -432,18 +457,60 @@ function withFallbackTitle(conv, fallback) {
   return conv;
 }
 
+function parseTranscriptWithCap(text, opts) {
+  const maxMessages = opts && opts.maxMessages > 0 ? opts.maxMessages : MAX_MESSAGES;
+  const maxTextBytes = opts && opts.maxTextBytes > 0 ? opts.maxTextBytes : MAX_TEXT_BYTES;
+  const rawOnly = !!(opts && opts.rawOnly);
+  const rawSink = opts && typeof opts.rawSink === 'function' ? opts.rawSink : null;
+  let capped = false;
+  const sink = rawSink
+    ? function (it) {
+        if (it && it.kind === 'beyond-cap') capped = true;
+        rawSink(it);
+      }
+    : undefined;
+  const parser = transcript.createParser({
+    maxMessages: maxMessages,
+    maxTextBytes: maxTextBytes,
+    maxMessageChars: MAX_MESSAGE_CHARS,
+    raw: sink,
+    rawOnly: rawOnly,
+  });
+  const kept = parser.finish().messages;
+  let textBytes = 0;
+  eachLineOf(text, (line) => {
+    const before = kept.length;
+    parser.feedLine(line);
+    if (!rawOnly) {
+      if (kept.length > before) {
+        textBytes += Buffer.byteLength(kept[kept.length - 1].text || '', 'utf8');
+      } else if (
+        !capped &&
+        line &&
+        (kept.length >= maxMessages ||
+          textBytes >= maxTextBytes ||
+          (kept.length > 0 && textBytes + Buffer.byteLength(line, 'utf8') > maxTextBytes))
+      ) {
+        const probe = transcript.parse(line, {
+          maxMessages: 1,
+          maxTextBytes: MAX_TEXT_BYTES,
+          maxMessageChars: MAX_MESSAGE_CHARS,
+        });
+        if (probe.messages.length > 0) capped = true;
+      }
+    }
+  });
+  const parsed = parser.finish();
+  parsed.capped = capped;
+  return parsed;
+}
+
 // ---- Claude Code / Qoder-style message-event JSONL ---------------------------------------
 
 function parseClaudeLocal(text, src, opts) {
   const isSubagent = src.surface === 'subagent';
   const app = (isSubagent && src.app) || 'claude';
-  const parsed = transcript.parse(text, {
-    maxMessages: MAX_MESSAGES,
-    maxTextBytes: MAX_TEXT_BYTES,
-    maxMessageChars: MAX_MESSAGE_CHARS,
-    raw: opts && opts.rawSink,
-    rawOnly: !!(opts && opts.rawOnly),
-  });
+  const parsed = parseTranscriptWithCap(text, opts);
   const messages = parsed.messages
     .filter((m) => {
       if (m.role !== 'user' && m.role !== 'assistant') return false;
@@ -482,6 +549,9 @@ function parseClaudeLocal(text, src, opts) {
     path: src.path,
     mtimeMs: src.mtimeMs,
     size: src.size,
+    capped: parsed.capped,
+    maxMessages: opts && opts.maxMessages,
+    maxTextBytes: opts && opts.maxTextBytes,
   });
   return withFallbackTitle(conv, src.idHint);
 }
@@ -599,11 +669,14 @@ function codexRaw(sink, p, ts, callNames) {
 function parseCodexRollout(text, src, opts) {
   const titles = (opts && opts.titles) || Object.create(null);
   const sink = opts && typeof opts.rawSink === 'function' ? opts.rawSink : null;
+  const maxMessages = opts && opts.maxMessages > 0 ? opts.maxMessages : MAX_MESSAGES;
+  const maxTextBytes = opts && opts.maxTextBytes > 0 ? opts.maxTextBytes : MAX_TEXT_BYTES;
   const callNames = new Map();
   const metas = [];
   const messages = [];
   let textBytes = 0;
   let lastTs = null;
+  let capped = false;
   eachLineOf(text, (line) => {
     if (!line.trim()) return;
     let j;
@@ -618,7 +691,6 @@ function parseCodexRollout(text, src, opts) {
       return;
     }
     if (sink && j.type === 'response_item' && j.payload) codexRaw(sink, j.payload, j.timestamp, callNames);
-    if (messages.length >= MAX_MESSAGES || textBytes >= MAX_TEXT_BYTES) return;
     if (j.type !== 'response_item' || !j.payload || j.payload.type !== 'message') return;
     const role = j.payload.role;
     if (role !== 'user' && role !== 'assistant') return;
@@ -627,6 +699,10 @@ function parseCodexRollout(text, src, opts) {
     const item = { role: role, text: '', ts: j.timestamp || null, tools: [] };
     const body = imageText(raw ? cleanMessage(raw) : '', j.payload.content, item);
     if (!body) return;
+    if (messages.length >= maxMessages || textBytes >= maxTextBytes) {
+      capped = true;
+      return;
+    }
     const prev = messages[messages.length - 1];
     if (prev && prev.role === role && prev.text === body) return; // app + event stream echo
     textBytes += Buffer.byteLength(body, 'utf8');
@@ -652,6 +728,9 @@ function parseCodexRollout(text, src, opts) {
     path: src.path,
     mtimeMs: src.mtimeMs,
     size: src.size,
+    capped: capped,
+    maxMessages: opts && opts.maxMessages,
+    maxTextBytes: opts && opts.maxTextBytes,
   });
   return withFallbackTitle(conv, sessionId);
 }
@@ -703,10 +782,16 @@ function parseKiroCli(text, src, opts) {
   const meta = kiroSiblingMeta(src.path) || {};
   const messages = [];
   const sink = opts && typeof opts.rawSink === 'function' ? opts.rawSink : null;
+  const maxMessages = opts && opts.maxMessages > 0 ? opts.maxMessages : MAX_MESSAGES;
+  const maxTextBytes = opts && opts.maxTextBytes > 0 ? opts.maxTextBytes : MAX_TEXT_BYTES;
   const toolNames = new Map();
   let textBytes = 0;
+  let capped = false;
   eachLineOf(text, (line) => {
-    if (!sink && (messages.length >= MAX_MESSAGES || textBytes >= MAX_TEXT_BYTES)) return;
+    if (!sink && (messages.length >= maxMessages || textBytes >= maxTextBytes)) {
+      if (!capped && line.trim()) capped = true;
+      return;
+    }
     if (!line.trim()) return;
     let j;
     try {
@@ -717,7 +802,10 @@ function parseKiroCli(text, src, opts) {
     const d = j && j.data;
     if (!d) return;
     if (sink) kiroRaw(sink, j, d, toolNames);
-    if (messages.length >= MAX_MESSAGES || textBytes >= MAX_TEXT_BYTES) return;
+    if (messages.length >= maxMessages || textBytes >= maxTextBytes) {
+      if (j.kind === 'Prompt' || j.kind === 'AssistantMessage') capped = true;
+      return;
+    }
     if (j.kind === 'Prompt') {
       const said = cleanMessage(kiroBlocksText(d.content));
       if (said && isInjected(said)) return;
@@ -766,15 +854,20 @@ function parseKiroCli(text, src, opts) {
     path: src.path,
     mtimeMs: src.mtimeMs,
     size: src.size,
+    capped: capped,
+    maxMessages: opts && opts.maxMessages,
+    maxTextBytes: opts && opts.maxTextBytes,
   });
   return withFallbackTitle(conv, src.idHint);
 }
 
 function parseKiroIde(text, src, opts) {
+  const maxMessages = opts && opts.maxMessages > 0 ? opts.maxMessages : MAX_MESSAGES;
+  const maxTextBytes = opts && opts.maxTextBytes > 0 ? opts.maxTextBytes : MAX_TEXT_BYTES;
   const messages = [];
   let textBytes = 0;
+  let capped = false;
   eachLineOf(text, (line) => {
-    if (messages.length >= MAX_MESSAGES || textBytes >= MAX_TEXT_BYTES) return;
     if (!line.trim()) return;
     let j;
     try {
@@ -787,6 +880,10 @@ function parseKiroIde(text, src, opts) {
     if (p.type === 'user') {
       const body = cleanMessage(p.content);
       if (body && !isInjected(body)) {
+        if (messages.length >= maxMessages || textBytes >= maxTextBytes) {
+          capped = true;
+          return;
+        }
         textBytes += Buffer.byteLength(body, 'utf8');
         messages.push({ role: 'user', text: body, ts: j.timestamp || null, tools: [] });
       }
@@ -801,6 +898,10 @@ function parseKiroIde(text, src, opts) {
       }
       const body = cleanMessage(p.content);
       if (body) {
+        if (messages.length >= maxMessages || textBytes >= maxTextBytes) {
+          capped = true;
+          return;
+        }
         textBytes += Buffer.byteLength(body, 'utf8');
         messages.push({ role: 'assistant', text: body, ts: j.timestamp || null, tools: [] });
       }
@@ -819,6 +920,9 @@ function parseKiroIde(text, src, opts) {
     path: src.path,
     mtimeMs: src.mtimeMs,
     size: src.size,
+    capped: capped,
+    maxMessages: opts && opts.maxMessages,
+    maxTextBytes: opts && opts.maxTextBytes,
   });
   return withFallbackTitle(conv, src.idHint);
 }
@@ -857,11 +961,13 @@ function stripGeminiPrompt(text) {
 }
 
 function parseGeminiTranscript(text, src, opts) {
+  const maxMessages = opts && opts.maxMessages > 0 ? opts.maxMessages : MAX_MESSAGES;
+  const maxTextBytes = opts && opts.maxTextBytes > 0 ? opts.maxTextBytes : MAX_TEXT_BYTES;
   const messages = [];
   let textBytes = 0;
   let lastTs = null;
+  let capped = false;
   eachLineOf(text, (line) => {
-    if (messages.length >= MAX_MESSAGES || textBytes >= MAX_TEXT_BYTES) return;
     if (!line.trim()) return;
     let j;
     try {
@@ -888,6 +994,10 @@ function parseGeminiTranscript(text, src, opts) {
     const item = { role: role, text: '', ts: j.created_at || j.timestamp || null, tools: [] };
     const body = imageText(said, j.content, item);
     if (!body) return;
+    if (messages.length >= maxMessages || textBytes >= maxTextBytes) {
+      capped = true;
+      return;
+    }
     textBytes += Buffer.byteLength(body, 'utf8');
     item.text = body;
     messages.push(item);
@@ -905,6 +1015,9 @@ function parseGeminiTranscript(text, src, opts) {
     path: src.path,
     mtimeMs: src.mtimeMs,
     size: src.size,
+    capped: capped,
+    maxMessages: opts && opts.maxMessages,
+    maxTextBytes: opts && opts.maxTextBytes,
   });
   return withFallbackTitle(conv, path.basename(path.dirname(src.path)));
 }
@@ -1091,11 +1204,7 @@ function parseVscodeChat(input, src, opts) {
 }
 
 function parseCoworkAudit(input, src, opts) {
-  const parsed = transcript.parse(input, {
-    maxMessages: MAX_MESSAGES,
-    maxTextBytes: MAX_TEXT_BYTES,
-    maxMessageChars: MAX_MESSAGE_CHARS,
-  });
+  const parsed = parseTranscriptWithCap(input, opts);
   const messages = normalizeMessages(
     (parsed.messages || []).filter((m) => m.role === 'user' || m.role === 'assistant'),
   );
@@ -1114,6 +1223,9 @@ function parseCoworkAudit(input, src, opts) {
     path: src.path,
     mtimeMs: src.mtimeMs,
     size: src.size,
+    capped: parsed.capped,
+    maxMessages: opts && opts.maxMessages,
+    maxTextBytes: opts && opts.maxTextBytes,
   });
   return withFallbackTitle(conv, sid);
 }
@@ -1868,7 +1980,13 @@ function load(ctx, src, opts) {
     src.kind === 'traycer-chat' ||
     (src.kind === 'foreign' && /\.(jsonl|md)$/i.test(src.path));
   const warnings = [];
-  const input = canStream ? readSourceInput(src.path, opts, warnings) : readText(src.path);
+  const streamOpts =
+    opts && opts.endByte !== undefined
+      ? opts
+      : src && typeof src.size === 'number' && src.size > 0
+        ? Object.assign({}, opts, { endByte: src.size })
+        : opts;
+  const input = canStream ? readSourceInput(src.path, streamOpts, warnings) : readText(src.path);
   let conv;
   if (
     src.kind === 'claude-local' ||

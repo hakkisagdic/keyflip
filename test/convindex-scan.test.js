@@ -1,8 +1,8 @@
-// The scan must never hang on one transcript and must not hide what it left out (FAB-2914 D0): a big transcript
-// still being written waits for a later run, never-indexed sources go first (oldest first), progress survives a
-// stopped or killed run, a slow conversation is put off with its finished part kept, a huge transcript is read as
-// a stream, Antigravity's ACP / IDE / root transcripts are discovered, and `conv status` shows the gap.
-// Synthetic transcripts only.
+// The scan must never hang on one transcript and must not hide what it left out (FAB-2914 D0 / FAB-3389): a big
+// transcript still being written is indexed up to its stable prefix and counted as `live` (never deferred),
+// never-indexed sources go first (oldest first), progress survives a stopped or killed run, a slow conversation is
+// put off with its finished part kept, a huge transcript is read as a stream, Antigravity's ACP / IDE / root
+// transcripts are discovered, and `conv status` shows the gap. Synthetic transcripts only.
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
@@ -94,85 +94,138 @@ function runCli(ctx, args) {
   });
 }
 
-test('K1: 200 never-indexed sources go in, a 300 MB transcript still being written is deferred and counted', async function () {
+test('K1: 200 never-indexed sources and a live transcript are all indexed (live counted, never deferred, legacy ledger cleared)', async function () {
   const ctx = ctxFor();
   seed(ctx, 'old-', 200, Date.now() - 30 * 86400000);
-  const giant = liveGiant(ctx, 'live-giant', 300);
-  const t0 = Date.now();
-  const r = await convindex.build(ctx, {});
-  const ms = Date.now() - t0;
+  const liveFile = writeClaude(ctx, 'live-active', ['Live question one', 'Live answer one']);
+  // Seed a legacy 'live' ledger entry from an older scan-state.json to verify it still reads and gets cleared.
+  fs.mkdirSync(convindex.dirOf(ctx), { recursive: true });
+  fs.writeFileSync(
+    convindex.scanStatePath(ctx),
+    JSON.stringify({
+      version: 1,
+      deferred: {
+        [path.resolve(liveFile)]: { reason: 'live', size: fs.statSync(liveFile).size, mtimeMs: Date.now() },
+      },
+      current: null,
+      lastRun: null,
+    }),
+  );
+  assert.strictEqual(convindex.readScanState(ctx).deferred[path.resolve(liveFile)].reason, 'live');
+
+  const r = await convindex.build(ctx, { liveSkipMb: 0.00001, liveSkipMinutes: 60 });
   assert.strictEqual(r.ok, true);
   assert.strictEqual(r.stopped, undefined);
-  assert.strictEqual(r.indexed, 200, 'every never-indexed source went in');
-  assert.strictEqual(r.deferred, 1);
-  assert.deepStrictEqual(r.deferredReasons, { live: 1 });
-  assert.strictEqual(r.deferredSources[0].path, giant);
-  assert.strictEqual(r.deferredSources[0].reason, 'live');
-  assert.ok(ms < 60000, 'the run did not read the giant (' + ms + ' ms)');
-  assert.strictEqual(r.coverage.inIndex, 200);
-  assert.strictEqual(r.coverage.missing, 1);
-  assert.strictEqual(r.coverage.missingDeferred, 1);
-  assert.strictEqual(Object.keys(readManifest(ctx).sources).length, 200);
+  assert.strictEqual(r.indexed, 201, 'all sources including the live one went in');
+  assert.strictEqual(r.deferred, 0);
+  assert.deepStrictEqual(r.deferredReasons, {});
+  assert.strictEqual(r.live, 1);
+  assert.strictEqual(r.coverage.inIndex, 201);
+  assert.strictEqual(r.coverage.missing, 0);
+  assert.strictEqual(Object.keys(readManifest(ctx).sources).length, 201);
 
-  // status says so too, from the persisted scan state
+  const state = convindex.readScanState(ctx);
+  assert.strictEqual(state.deferred[path.resolve(liveFile)], undefined, 'legacy live ledger entry was cleared');
+  assert.strictEqual(state.lastRun.live, 1);
   const st = convindex.status(ctx);
   assert.strictEqual(st.scan.discovered, 201);
-  assert.strictEqual(st.scan.inIndex, 200);
-  assert.strictEqual(st.scan.missing, 1);
-  assert.strictEqual(st.scan.missingDeferred, 1);
-  assert.deepStrictEqual(st.scan.pending, { total: 1, live: 1 });
-  const ledger = convindex.readScanState(ctx).deferred[path.resolve(giant)];
-  assert.strictEqual(ledger.reason, 'live');
+  assert.strictEqual(st.scan.inIndex, 201);
+  assert.strictEqual(st.scan.live, 1);
+  assert.strictEqual(st.scan.missing, 0);
 });
 
-test('K1 (CLI): `conv index --no-embed` prints the deferred line and `conv status` the gap', function () {
+test('K1 (CLI): `conv index --no-embed` indexes a live >1 MB transcript and reports `1 live` without deferring', function () {
   const ctx = ctxFor();
   seed(ctx, 'cli-', 5, Date.now() - 86400000);
-  liveGiant(ctx, 'live-cli', 150);
+  const bigTurns = [];
+  const pad = 'z'.repeat(12000);
+  for (let i = 0; i < 100; i++) bigTurns.push('Live CLI turn ' + i + ' ' + pad);
+  const liveFile = writeClaude(ctx, 'live-cli', bigTurns);
+  assert.ok(fs.statSync(liveFile).size > MB);
+  config.set(ctx, 'conv.liveSkipMb', '1');
   const idx = runCli(ctx, ['conv', 'index', '--no-embed']);
   assert.strictEqual(idx.status, 0, idx.stderr);
-  assert.match(idx.stdout, /1 deferred/);
-  assert.match(idx.stdout, /Deferred to a later run: 1 \(1 still being written\)/);
-  assert.match(idx.stdout, /Not in the index yet: 1 of 6 discovered \(1 deferred\)/);
+  assert.match(idx.stdout, /1 live/);
+  assert.doesNotMatch(idx.stdout, /Deferred to a later run/);
   const st = runCli(ctx, ['conv', 'status']);
   assert.strictEqual(st.status, 0, st.stderr);
-  assert.match(st.stdout, /6 discovered · 5 in the index · 1 not/);
-  assert.match(st.stdout, /not in the index: 1 of 6 discovered \(1 deferred\)/);
-  assert.match(st.stdout, /deferred: 1 \(1 still being written\)/);
+  assert.match(st.stdout, /6 discovered · 6 in the index · 0 not · 1 live/);
   const js = runCli(ctx, ['conv', 'status', '--json']);
   assert.strictEqual(js.status, 0, js.stderr);
   const doc = JSON.parse(js.stdout);
-  assert.strictEqual(doc.scan.missingDeferred, 1);
-  assert.strictEqual(doc.scan.inIndex, 5);
+  assert.strictEqual(doc.scan.live, 1);
+  assert.strictEqual(doc.scan.inIndex, 6);
+  assert.strictEqual(doc.scan.missing, 0);
 });
 
-test('a deferred transcript that is already in the index keeps its row', async function () {
+test('live transcript growth: appends whole lines, ignores torn half-line, and keeps prior chunkHashes as a prefix', async function () {
+  const ctx = ctxFor();
+  const q1 = 'Initial live question ' + 'a'.repeat(800);
+  const a1 = 'Initial live answer ' + 'b'.repeat(800);
+  const file = writeClaude(ctx, 'grows', [q1, a1]);
+  const r1 = await convindex.build(ctx, { liveSkipMb: 0.0001, liveSkipMinutes: 60 });
+  assert.strictEqual(r1.deferred, 0);
+  assert.strictEqual(r1.live, 1);
+  assert.strictEqual(r1.indexed, 1);
+  const row1 = readManifest(ctx).sources['claude:local:grows'];
+  assert.ok(row1);
+  assert.strictEqual(row1.counts.messages, 2);
+  const oldHashes = row1.chunkHashes.slice();
+  assert.ok(oldHashes.length >= 1);
+
+  // Append two complete JSONL message lines plus a torn half line without trailing newline.
+  const q2 = 'Appended live question ' + 'c'.repeat(800);
+  const a2 = 'Appended live answer ' + 'd'.repeat(800);
+  fs.appendFileSync(
+    file,
+    JSON.stringify({ type: 'user', message: { role: 'user', content: q2 } }) +
+      '\n' +
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: a2 } }) +
+      '\n' +
+      '{"type":"user","message":{"role":"user","content":"tornhalfmarker',
+  );
+  const r2 = await convindex.build(ctx, { liveSkipMb: 0.0001, liveSkipMinutes: 60 });
+  assert.strictEqual(r2.deferred, 0);
+  assert.strictEqual(r2.live, 1);
+  assert.strictEqual(r2.indexed, 1);
+  const row2 = readManifest(ctx).sources['claude:local:grows'];
+  assert.strictEqual(row2.counts.messages, 4);
+  assert.deepStrictEqual(row2.chunkHashes.slice(0, oldHashes.length), oldHashes);
+  const chunkText = fs.readFileSync(convindex.chunkPath(ctx, 'claude:local:grows'), 'utf8');
+  assert.ok(chunkText.includes('Appended live answer'));
+  assert.ok(!chunkText.includes('tornhalfmarker'));
+
+  // liveSkipMb: 0 disables the live counter while keeping the transcript indexed.
+  const r3 = await convindex.build(ctx, { liveSkipMb: 0 });
+  assert.strictEqual(r3.deferred, 0);
+  assert.strictEqual(r3.live, 0);
+  assert.strictEqual(r3.reused, 1);
+});
+
+test('a capped conversation records capped: true in manifest and adds a warning to the index report', async function () {
   const ctx = ctxFor();
   const file = writeClaude(
     ctx,
-    'grows',
-    ['First question about the grower', 'First answer'],
+    'capped-src',
+    [
+      'First turn over fifty bytes of message text content here.',
+      'Second turn over fifty bytes of message text content here.',
+      'Third turn dropped by the text cap here.',
+    ],
     new Date(Date.now() - 86400000),
   );
-  await convindex.build(ctx, {});
-  assert.ok(readManifest(ctx).sources['claude:local:grows']);
-  // it grows past the live limit and is being written right now
-  fs.appendFileSync(file, JSON.stringify({ type: 'user', message: { role: 'user', content: 'more' } }) + '\n');
-  const r = await convindex.build(ctx, { liveSkipMb: 0.0001 });
-  assert.strictEqual(r.deferred, 1);
-  assert.strictEqual(r.removed, 0);
-  assert.ok(readManifest(ctx).sources['claude:local:grows'], 'the older copy stays searchable');
-  assert.strictEqual(r.coverage.inIndex, 1);
-  assert.strictEqual(r.coverage.deferred, 1);
-  assert.strictEqual(r.coverage.missing, 0);
-  // conv.liveSkipMb 0 turns the rule off
-  const r2 = await convindex.build(ctx, { liveSkipMb: 0 });
-  assert.strictEqual(r2.deferred, 0);
-  assert.strictEqual(r2.indexed, 1);
-  assert.strictEqual(
-    Object.keys(convindex.readScanState(ctx).deferred).length,
-    0,
-    'the ledger forgets it once it is in',
+  const r = await convindex.build(ctx, { maxTextBytes: 120 });
+  assert.strictEqual(r.indexed, 1);
+  const row = readManifest(ctx).sources['claude:local:capped-src'];
+  assert.strictEqual(row.capped, true);
+  assert.ok(
+    r.warnings.some(
+      (w) =>
+        w.path === file &&
+        w.app === 'claude' &&
+        w.error === 'kept the first ' + row.counts.messages + ' messages; the rest are only in the raw layer',
+    ),
+    JSON.stringify(r.warnings),
   );
 });
 

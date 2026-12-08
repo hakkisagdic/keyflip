@@ -346,15 +346,58 @@ test('K9: verify finds a missing stored image, a missing raw item and a missing 
   files.forEach((f) => fs.renameSync(f + '.away', f));
 });
 
-test('K9: a big transcript still being written counts as deferred, not as held', function () {
+test('K9: a live transcript verifies against its indexed prefix, reports behindBytes, and catches prefix edits without deferring', function () {
+  // 1. Live source whose indexed prefix matches after new lines were appended -> clean, live = 1, behindBytes > 0
   const h = home();
   index(h);
   const ctx = makeCtx({ home: h, configDir: path.join(h, '.config', 'keyflip') });
-  const r = convverify.verify(ctx, { apps: ['claude'], liveSkipMb: 0.0001, liveSkipMinutes: 60, nowMs: Date.now() });
-  assert.strictEqual(r.ok, false);
-  const gap = r.gaps.find((g) => g.id === 'claude:local:' + SID);
-  assert.ok(gap && gap.kinds.includes('deferred'));
-  assert.strictEqual(gap.deferred, 'live');
+  const beforeSize = fs.statSync(mainPath(h)).size;
+  const appended = lines([
+    user(6, SID, [{ type: 'text', text: 'appended live turn after index' }]),
+    assistant(7, SID, [{ type: 'text', text: 'Appended live answer.' }]),
+  ]);
+  fs.appendFileSync(mainPath(h), appended);
+  const afterSize = fs.statSync(mainPath(h)).size;
+  const verifyOpts = { apps: ['claude'], excludeSubagents: true, liveSkipMb: 0.0001, liveSkipMinutes: 60, nowMs: Date.now() };
+  const r = convverify.verify(ctx, verifyOpts);
+  assert.strictEqual(r.ok, true, JSON.stringify(r.gaps));
+  assert.strictEqual(r.gaps.length, 0);
+  assert.strictEqual(r.totals.live, 1);
+  assert.strictEqual(r.apps.claude.live, 1);
+  assert.strictEqual(r.totals.deferred, 0);
+
+  const src = conversations.discover(ctx, { apps: ['claude'], excludeSubagents: true })[0];
+  const checked = convverify.checkSource(ctx, convverify.openIndex(ctx, {}), src, verifyOpts);
+  assert.strictEqual(checked.gap, null);
+  assert.strictEqual(checked.counted.live, true);
+  assert.strictEqual(checked.counted.behindBytes, afterSize - beforeSize);
+
+  // 2. Live source whose indexed prefix was modified afterwards -> content gap, not deferred
+  const edited = fs.readFileSync(mainPath(h), 'utf8').replace('lighthouse', 'lighthousz');
+  fs.writeFileSync(mainPath(h), edited);
+  const rEdited = convverify.verify(ctx, verifyOpts);
+  assert.strictEqual(rEdited.ok, false);
+  const editedGap = rEdited.gaps.find((g) => g.id === 'claude:local:' + SID);
+  assert.ok(editedGap && editedGap.kinds.includes('content'), JSON.stringify(editedGap));
+  assert.ok(!editedGap.kinds.includes('deferred'));
+
+  // 3. Live source that shrank (row.size > src.size) -> normal path, live = 0, gap reported
+  fs.writeFileSync(mainPath(h), lines([user(0, SID, [{ type: 'text', text: 'shrunk live file' }])]));
+  const rShrank = convverify.verify(ctx, verifyOpts);
+  assert.strictEqual(rShrank.ok, false);
+  assert.strictEqual(rShrank.totals.live, 0);
+  const shrankGap = rShrank.gaps.find((g) => g.id === 'claude:local:' + SID);
+  assert.ok(shrankGap && shrankGap.kinds.includes('messages'), JSON.stringify(shrankGap));
+
+  // 4. Unindexed live source -> not-indexed without deferred
+  const h2 = home();
+  const ctx2 = makeCtx({ home: h2, configDir: path.join(h2, '.config', 'keyflip') });
+  const rUnindexed = convverify.verify(ctx2, verifyOpts);
+  assert.strictEqual(rUnindexed.ok, false);
+  const missingGap = rUnindexed.gaps.find((g) => g.id === 'claude:local:' + SID);
+  assert.ok(missingGap && missingGap.kinds.includes('not-indexed'), JSON.stringify(missingGap));
+  assert.ok(!missingGap.kinds.includes('deferred'));
+  assert.strictEqual(missingGap.deferred, undefined);
 });
 
 test('K9: conv verify --deep catches same-size content edits with restored mtime', function () {
