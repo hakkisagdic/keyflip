@@ -602,6 +602,9 @@ function releaseEmbedLock(ctx, expectedToken) {
 // injectable `opts.spawn` stub is supplied.
 function spawnBackgroundEmbed(ctx, opts) {
   opts = opts || {};
+  if (embedPaused(ctx)) {
+    return { started: false, paused: true, reason: 'paused' };
+  }
   const spawnFn = typeof opts.spawn === 'function' ? opts.spawn : null;
   if (
     !spawnFn &&
@@ -1228,16 +1231,24 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
   const batchSize =
     opts && opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
   const pauseMs = embedPauseOf(opts);
+  const pausedStop = () => ({
+    reason: 'paused',
+    phase: 'embed',
+    message: 'embedding paused (keyflip conv index --resume)',
+  });
   const fresh = [];
   for (let i = 0; i < need.length; i += batchSize) {
     if (guard) guard.assertOk();
+    if (embedPaused(ctx)) throw new GuardStop(pausedStop());
     if (pacer) await pacer.beforeBatch();
+    if (embedPaused(ctx)) throw new GuardStop(pausedStop());
     const batch = need.slice(i, i + batchSize).map((c) => safeForEmbedding(c.text, space).slice(0, EMBED_MAX_CHARS));
     // A flaky local endpoint (busy model, restarted Ollama) must cost a retry, not the whole
     // run: embedSource throws only after 3 tries, and the caller skips just this source.
     let got = null;
     let lastErr = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
+      if (embedPaused(ctx)) throw new GuardStop(pausedStop());
       try {
         got = await _embed.embed(batch, opts);
         lastErr = null;
@@ -1265,7 +1276,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
         done: reusedCount + Math.min(i + batchSize, need.length),
         total: chunks.length,
       });
-    if (pauseMs > 0) await pauseAtLeast(pauseMs);
+    if (pauseMs > 0 && !embedPaused(ctx)) await pauseAtLeast(pauseMs);
   }
   if (!dim || fresh.length !== needIndices.length) return null;
   const outBuf = Buffer.alloc(chunks.length * dim * 4);
@@ -2286,6 +2297,26 @@ async function buildRun(ctx, opts, box) {
     const lexReport = await build(ctx, Object.assign({}, opts, { embed: false, semantic: false, background: false }));
     const bg = spawnBackgroundEmbed(ctx, opts);
     lexReport.backgroundEmbed = bg;
+    if (bg && bg.paused) {
+      const st = status(ctx, opts);
+      lexReport.embedding = {
+        space: space.hash,
+        model: space.model,
+        host: space.host,
+        remote: space.remote,
+        error: null,
+        sources: 0,
+        chunks: 0,
+        reembeddedChunks: 0,
+        remainingSources: st.pendingSources || 0,
+        paused: true,
+      };
+      const curScan = readScanState(ctx);
+      if (curScan.lastRun) {
+        curScan.lastRun.embedPaused = true;
+        writeScanState(ctx, curScan);
+      }
+    }
     return lexReport;
   }
   // WHICH ACCOUNT worked on each conversation. The switch timelines and the account lists are
@@ -3095,156 +3126,179 @@ async function buildRun(ctx, opts, box) {
     const toEmbed = candidates.slice(0, maxEmbed);
     report.embedding.remainingSources = Math.max(0, candidates.length - toEmbed.length);
 
-    const lockStartedAt = (ctx.now && ctx.now()) || new Date().toISOString();
-    const lockRes =
-      toEmbed.length > 0
-        ? acquireEmbedLock(ctx, {
-            pid: process.pid,
-            startedAt: lockStartedAt,
-            model: space.model,
-            space: space.hash,
-            done: 0,
-            total: candidates.length,
-          })
-        : { acquired: false, skipped: true };
-    if (toEmbed.length > 0 && !lockRes.acquired) {
-      // Another embed writer (background worker or concurrent tick) holds embed.lock:
-      // do not duplicate embedding work, and never overwrite or delete its lock.
-      report.embedding.busy = true;
-      report.embedding.busyPid = (lockRes.holder && lockRes.holder.pid) || null;
+    if (embedPaused(ctx)) {
+      releaseEmbedLock(ctx);
+      report.embedding.paused = true;
       report.embedding.remainingSources = candidates.length;
-    } else if (toEmbed.length > 0) {
-      didEmbedPass = true;
-      embedBaseline = new Map();
-      Object.keys(initialMeta.sources).forEach((id) => {
-        const s = initialMeta.sources[id];
-        if (s) embedBaseline.set(id, String(s.hash || '') + ':' + String(s.chunkBytes || 0));
-      });
-      let embedDone = 0;
-      let consecutiveFails = 0;
-      let sinceFlush = 0;
-      let lastFlushMs = Date.now();
-      guard.log('embed start: ' + toEmbed.length + ' of ' + candidates.length + ' conversations');
-      try {
-        for (const id of toEmbed) {
-          const entry = next[id];
-          embedDone++;
-          guard.step('embed', embedDone, toEmbed.length);
-          const embedHalt = guard.check();
-          if (embedHalt) {
-            report.stopped = embedHalt;
-            guard.log(embedHalt.message);
-            break;
-          }
-          if (opts.onProgress) opts.onProgress({ phase: 'embed', done: embedDone, total: toEmbed.length, id: id });
-          const chunks = readChunks(chunkPath(ctx, id));
-          const diskHashes = chunks.map((c) => c.h);
-          const hashesMatch =
-            chunks.length === (entry.chunks || 0) &&
-            Array.isArray(entry.chunkHashes) &&
-            entry.chunkHashes.length === diskHashes.length &&
-            diskHashes.every((h, idx) => h === entry.chunkHashes[idx]);
-          // Metadata must never outrun the disk. A missing/torn chunk file — or a chunk file
-          // rewritten by a concurrent lexical build while this embed pass was running — must
-          // reconcile to the actual chunks on disk before embedding.
-          if (!hashesMatch) {
-            const diskMeta = readMeta(ctx);
-            const diskEntry = diskMeta && diskMeta.sources && diskMeta.sources[id];
-            if (diskEntry && diskEntry.hash && diskEntry.hash !== entry.hash) {
-              // A concurrent lexical build updated this conversation on disk: adopt its row
-              // and skip embedding stale hashes so prefix reuse can never mismatch.
-              next[id] = diskEntry;
-              continue;
-            }
-            entry.chunks = chunks.length;
-            entry.chunkHashes = diskHashes;
-            entry.hash = null;
-            entry.vec = null;
-            try {
-              fs.rmSync(vectorPath(ctx, id), { force: true }); // stale: it described other chunks
-            } catch {
-              /* best-effort */
-            }
-            if (chunks.length) writeTokens(ctx, id, chunks);
-            else dropTokens(ctx, id);
-            report.rechunk = (report.rechunk || 0) + 1;
-          }
-          try {
-            const prev = Object.assign({}, entry, {
-              vec: entry._oldVec || entry.vec,
-              chunkHashes: entry._oldHashes || entry.chunkHashes,
-            });
-            const vec = await embedSource(ctx, id, chunks, prev, space, opts, guard, pacer);
-            if (vec) {
-              const newlyEmbedded = typeof vec._embeddedChunks === 'number' ? vec._embeddedChunks : chunks.length;
-              delete vec._embeddedChunks;
-              // Re-check that a concurrent lexical build did not rewrite the chunk file while
-              // the HTTP embedding call was awaiting. If the chunk hashes on disk changed mid-call,
-              // discard this vector so it is never paired with mismatched chunkHashes.
-              const afterChunks = readChunks(chunkPath(ctx, id));
-              const stillMatches =
-                afterChunks.length === diskHashes.length && afterChunks.every((c, idx) => c.h === diskHashes[idx]);
-              if (!stillMatches) {
-                try {
-                  fs.rmSync(vectorPath(ctx, id), { force: true });
-                } catch {
-                  /* best-effort */
-                }
-                const diskMeta = readMeta(ctx);
-                if (diskMeta && diskMeta.sources && diskMeta.sources[id]) {
-                  next[id] = diskMeta.sources[id];
-                } else {
-                  entry.vec = null;
-                }
-                continue;
-              }
-              entry.vec = vec;
-              report.embedded++;
-              report.embedding.sources++;
-              report.embedding.chunks += chunks.length;
-              report.embedding.reembeddedChunks += newlyEmbedded;
-              sinceFlush++;
-              const nowMs = Date.now();
-              if (sinceFlush >= EMBED_CHECKPOINT_SOURCES || nowMs - lastFlushMs >= EMBED_CHECKPOINT_MS) {
-                writeMeta(ctx, snapshotMeta(), {
-                  checkpoint: true,
-                  baseline: embedBaseline,
-                  removedIds: removedIds,
-                  metaLockTimeoutMs: opts.metaLockTimeoutMs,
-                });
-                writeEmbedLock(ctx, {
-                  pid: process.pid,
-                  token: lockRes.token,
-                  startedAt: lockStartedAt,
-                  model: space.model,
-                  space: space.hash,
-                  done: embedDone,
-                  total: candidates.length,
-                });
-                sinceFlush = 0;
-                lastFlushMs = nowMs;
-              }
-            }
-          } catch (e) {
-            if (e instanceof GuardStop) {
-              report.stopped = e.stop;
-              guard.log(e.stop.message);
+      guard.log('embedding paused (keyflip conv index --resume)');
+    } else {
+      const lockStartedAt = (ctx.now && ctx.now()) || new Date().toISOString();
+      const lockRes =
+        toEmbed.length > 0
+          ? acquireEmbedLock(ctx, {
+              pid: process.pid,
+              startedAt: lockStartedAt,
+              model: space.model,
+              space: space.hash,
+              done: 0,
+              total: candidates.length,
+            })
+          : { acquired: false, skipped: true };
+      if (toEmbed.length > 0 && !lockRes.acquired) {
+        // Another embed writer (background worker or concurrent tick) holds embed.lock:
+        // do not duplicate embedding work, and never overwrite or delete its lock.
+        report.embedding.busy = true;
+        report.embedding.busyPid = (lockRes.holder && lockRes.holder.pid) || null;
+        report.embedding.remainingSources = candidates.length;
+      } else if (toEmbed.length > 0) {
+        didEmbedPass = true;
+        embedBaseline = new Map();
+        Object.keys(initialMeta.sources).forEach((id) => {
+          const s = initialMeta.sources[id];
+          if (s) embedBaseline.set(id, String(s.hash || '') + ':' + String(s.chunkBytes || 0));
+        });
+        let embedDone = 0;
+        let consecutiveFails = 0;
+        let sinceFlush = 0;
+        let lastFlushMs = Date.now();
+        guard.log('embed start: ' + toEmbed.length + ' of ' + candidates.length + ' conversations');
+        try {
+          for (const id of toEmbed) {
+            if (embedPaused(ctx)) {
+              report.embedding.paused = true;
+              report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+              guard.log('embedding paused (keyflip conv index --resume)');
               break;
             }
-            // One unreadable source must not abandon the sources behind it. Only a streak of
-            // consecutive failures means the endpoint is down: then stop hammering it.
-            consecutiveFails++;
-            report.embedding.errors = (report.embedding.errors || 0) + 1;
-            report.embedding.error = (e && e.message) || String(e);
-            report.ok = false; // embedding is incomplete even if the chunks are fine
-            if (consecutiveFails >= 3) break; // the endpoint is down: stop hammering it
-            continue;
+            const entry = next[id];
+            embedDone++;
+            guard.step('embed', embedDone, toEmbed.length);
+            const embedHalt = guard.check();
+            if (embedHalt) {
+              report.stopped = embedHalt;
+              guard.log(embedHalt.message);
+              break;
+            }
+            if (opts.onProgress) opts.onProgress({ phase: 'embed', done: embedDone, total: toEmbed.length, id: id });
+            const chunks = readChunks(chunkPath(ctx, id));
+            const diskHashes = chunks.map((c) => c.h);
+            const hashesMatch =
+              chunks.length === (entry.chunks || 0) &&
+              Array.isArray(entry.chunkHashes) &&
+              entry.chunkHashes.length === diskHashes.length &&
+              diskHashes.every((h, idx) => h === entry.chunkHashes[idx]);
+            // Metadata must never outrun the disk. A missing/torn chunk file — or a chunk file
+            // rewritten by a concurrent lexical build while this embed pass was running — must
+            // reconcile to the actual chunks on disk before embedding.
+            if (!hashesMatch) {
+              const diskMeta = readMeta(ctx);
+              const diskEntry = diskMeta && diskMeta.sources && diskMeta.sources[id];
+              if (diskEntry && diskEntry.hash && diskEntry.hash !== entry.hash) {
+                // A concurrent lexical build updated this conversation on disk: adopt its row
+                // and skip embedding stale hashes so prefix reuse can never mismatch.
+                next[id] = diskEntry;
+                continue;
+              }
+              entry.chunks = chunks.length;
+              entry.chunkHashes = diskHashes;
+              entry.hash = null;
+              entry.vec = null;
+              try {
+                fs.rmSync(vectorPath(ctx, id), { force: true }); // stale: it described other chunks
+              } catch {
+                /* best-effort */
+              }
+              if (chunks.length) writeTokens(ctx, id, chunks);
+              else dropTokens(ctx, id);
+              report.rechunk = (report.rechunk || 0) + 1;
+            }
+            try {
+              const prev = Object.assign({}, entry, {
+                vec: entry._oldVec || entry.vec,
+                chunkHashes: entry._oldHashes || entry.chunkHashes,
+              });
+              const vec = await embedSource(ctx, id, chunks, prev, space, opts, guard, pacer);
+              if (vec) {
+                const newlyEmbedded = typeof vec._embeddedChunks === 'number' ? vec._embeddedChunks : chunks.length;
+                delete vec._embeddedChunks;
+                // Re-check that a concurrent lexical build did not rewrite the chunk file while
+                // the HTTP embedding call was awaiting. If the chunk hashes on disk changed mid-call,
+                // discard this vector so it is never paired with mismatched chunkHashes.
+                const afterChunks = readChunks(chunkPath(ctx, id));
+                const stillMatches =
+                  afterChunks.length === diskHashes.length && afterChunks.every((c, idx) => c.h === diskHashes[idx]);
+                if (!stillMatches) {
+                  try {
+                    fs.rmSync(vectorPath(ctx, id), { force: true });
+                  } catch {
+                    /* best-effort */
+                  }
+                  const diskMeta = readMeta(ctx);
+                  if (diskMeta && diskMeta.sources && diskMeta.sources[id]) {
+                    next[id] = diskMeta.sources[id];
+                  } else {
+                    entry.vec = null;
+                  }
+                  continue;
+                }
+                entry.vec = vec;
+                report.embedded++;
+                report.embedding.sources++;
+                report.embedding.chunks += chunks.length;
+                report.embedding.reembeddedChunks += newlyEmbedded;
+                sinceFlush++;
+                const nowMs = Date.now();
+                if (sinceFlush >= EMBED_CHECKPOINT_SOURCES || nowMs - lastFlushMs >= EMBED_CHECKPOINT_MS) {
+                  writeMeta(ctx, snapshotMeta(), {
+                    checkpoint: true,
+                    baseline: embedBaseline,
+                    removedIds: removedIds,
+                    metaLockTimeoutMs: opts.metaLockTimeoutMs,
+                  });
+                  writeEmbedLock(ctx, {
+                    pid: process.pid,
+                    token: lockRes.token,
+                    startedAt: lockStartedAt,
+                    model: space.model,
+                    space: space.hash,
+                    done: embedDone,
+                    total: candidates.length,
+                  });
+                  sinceFlush = 0;
+                  lastFlushMs = nowMs;
+                }
+              }
+            } catch (e) {
+              if (e instanceof GuardStop) {
+                if (e.stop && e.stop.reason === 'paused') {
+                  report.embedding.paused = true;
+                  report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+                  guard.log(e.stop.message);
+                } else {
+                  report.stopped = e.stop;
+                  guard.log(e.stop.message);
+                }
+                break;
+              }
+              // One unreadable source must not abandon the sources behind it. Only a streak of
+              // consecutive failures means the endpoint is down: then stop hammering it.
+              consecutiveFails++;
+              report.embedding.errors = (report.embedding.errors || 0) + 1;
+              report.embedding.error = (e && e.message) || String(e);
+              report.ok = false; // embedding is incomplete even if the chunks are fine
+              if (consecutiveFails >= 3) break; // the endpoint is down: stop hammering it
+              continue;
+            }
+            consecutiveFails = 0;
           }
-          consecutiveFails = 0;
+        } finally {
+          releaseEmbedLock(ctx, lockRes.token);
         }
-      } finally {
-        releaseEmbedLock(ctx, lockRes.token);
       }
+    }
+    if (report.embedding && report.embedding.paused) {
+      scanState.lastRun.embedPaused = true;
+      writeScanState(ctx, scanState);
     }
   }
   Object.keys(next).forEach((id) => {
@@ -4152,7 +4206,7 @@ function rawStatus(ctx, space) {
 //   * a duty cycle: after each embedding request it sleeps (100 - duty) / duty times the time the request took
 //     (`--duty 25`: at most a quarter of the wall clock on the endpoint), never less than `--embed-pause-ms`; the
 //     load brake (makeLoadPacer: back-off under load, give-up, boot storm) applies on top;
-//   * a pause flag (`conv index --pause` writes `raw/embed.pause`, `--resume` removes it) is checked before every
+//   * a pause flag (`conv index --pause` writes both `embed.pause` and `raw/embed.pause`, `--resume` removes both) is checked before every
 //     request and during every sleep: the batch in flight is kept, nothing more is sent, and the run exits 0;
 //   * vectors are float16, appended per conversation in chunk order (`vectors/<key>.f16`, 2 bytes x dim per
 //     chunk); a row's `vec.count` and `vec.off` (the chunk-file offset after that many chunks) say where to go on,
@@ -4168,27 +4222,43 @@ const RAW_EMBED_LOCK_RETRY_MS = 5 * 1000;
 const RAW_EMBED_SLEEP_STEP_MS = 250;
 const RAW_EMBED_READ_BLOCK = 256 * 1024;
 
+function embedPausePath(ctx) {
+  return path.join(dirOf(ctx), 'embed.pause');
+}
 function rawEmbedPausePath(ctx) {
   return path.join(dirOf(rawCtx(ctx)), 'embed.pause');
 }
 function rawEmbedStatePath(ctx) {
   return path.join(dirOf(rawCtx(ctx)), 'embed-state.json');
 }
+function embedPaused(ctx) {
+  return fs.existsSync(embedPausePath(ctx)) || fs.existsSync(rawEmbedPausePath(ctx));
+}
 function rawEmbedPaused(ctx) {
-  return fs.existsSync(rawEmbedPausePath(ctx));
+  return embedPaused(ctx);
 }
 
-// `conv index --pause` (on) / `--resume` (off): the flag a running raw embedding checks before every request.
-function rawEmbedPause(ctx, on) {
-  const file = rawEmbedPausePath(ctx);
-  const was = fs.existsSync(file);
-  if (on && !was) {
-    privateDir(path.dirname(file));
-    _fsutil.atomicWrite(file, JSON.stringify({ at: new Date().toISOString(), pid: process.pid }) + '\n', 0o600);
-  } else if (!on && was) {
-    fs.rmSync(file, { force: true });
+// `conv index --pause` (on) / `--resume` (off): one flag for all GPU embedding (main and raw layers).
+function embedPause(ctx, on) {
+  const files = [embedPausePath(ctx), rawEmbedPausePath(ctx)];
+  const body = on ? JSON.stringify({ at: new Date().toISOString(), pid: process.pid }) + '\n' : null;
+  let changed = false;
+  for (const file of files) {
+    const was = fs.existsSync(file);
+    if (on && !was) {
+      privateDir(path.dirname(file));
+      _fsutil.atomicWrite(file, body, 0o600);
+      changed = true;
+    } else if (!on && was) {
+      fs.rmSync(file, { force: true });
+      changed = true;
+    }
   }
-  return { paused: !!on, changed: was !== !!on, file: file };
+  return { paused: !!on, changed: changed, files: files };
+}
+function rawEmbedPause(ctx, on) {
+  const r = embedPause(ctx, on);
+  return { paused: r.paused, changed: r.changed, file: rawEmbedPausePath(ctx), files: r.files };
 }
 
 function rawJournalPath(rctx) {
@@ -4857,6 +4927,7 @@ function status(ctx, opts) {
     return {
       exists: false,
       dir: dirOf(ctx),
+      embedPaused: embedPaused(ctx),
       scan: scan,
       sources: 0,
       chunks: 0,
@@ -4918,6 +4989,7 @@ function status(ctx, opts) {
     exists: true,
     dir: dirOf(ctx),
     builtAt: meta.builtAt,
+    embedPaused: embedPaused(ctx),
     candidateSources: meta.candidateSources != null ? meta.candidateSources : meta.stats ? meta.stats.sources : 0,
     truncated: meta.truncated || 0,
     stats: meta.stats,
@@ -4959,6 +5031,7 @@ function scanSummary(ctx) {
     at: run.at || null,
     filter: run.filter || null,
     stopped: run.stopped || null,
+    embedPaused: !!run.embedPaused,
     discovered: cov.discovered || 0,
     scanned: cov.scanned || 0,
     inIndex: cov.inIndex || 0,
@@ -5868,7 +5941,11 @@ export {
   rawCtx,
   rawStatus,
   embedRaw,
+  embedPause,
+  embedPaused,
+  embedPausePath,
   rawEmbedPause,
+  rawEmbedPaused,
   rawEmbedPausePath,
   rawVectorPath,
   encodeF16,
