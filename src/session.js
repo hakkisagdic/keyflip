@@ -20,6 +20,7 @@ import * as profiles from './profiles.js';
 import * as _capturekeep from './capturekeep.js';
 import * as claudeCfg from './claude.js';
 import { atomicWrite } from './fsutil.js';
+import { safeCause } from './redact.js';
 
 const SHARED_ITEMS = ['settings.json', 'keybindings.json', 'CLAUDE.md', 'skills', 'commands', 'agents'];
 const SHARE_MANIFEST = '.keyflip-shared.json';
@@ -150,7 +151,7 @@ function prepareSession(ctx, name, opts) {
     const d = JSON.parse(blob);
     if (!d || !d.claudeAiOauth) throw 0;
   } catch (e) {
-    throw new Error("profile '" + name + "' credentials are unreadable — re-add the account", { cause: e });
+    throw new Error("profile '" + name + "' credentials are unreadable — re-add the account", { cause: safeCause(e) });
   }
 
   const dir = sessionDir(ctx, name);

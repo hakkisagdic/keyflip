@@ -4,6 +4,7 @@
 // EXCLUDED: they're encrypted with a machine-specific safeStorage key and cannot
 // work on another machine (re-run `keyflip add` there instead).
 import * as profiles from './profiles.js';
+import { safeCause } from './redact.js';
 
 const FORMAT = 'keyflip-export';
 const VERSION = 1;
@@ -64,7 +65,7 @@ function applyImport(ctx, envelope, opts) {
       try {
         JSON.parse(t);
       } catch (e) {
-        throw new Error(where + ' credentials are corrupt (invalid JSON)', { cause: e });
+        throw new Error(where + ' credentials are corrupt (invalid JSON)', { cause: safeCause(e) });
       }
     }
   });

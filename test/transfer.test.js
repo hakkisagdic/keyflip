@@ -3,6 +3,7 @@ import assert from 'node:assert';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import util from 'util';
 import * as transfer from '../src/transfer.js';
 import * as core from '../src/core.js';
 import { makeCtx, writeClaude } from './helpers.js';
@@ -125,7 +126,29 @@ test('import preserves the underlying parse error as cause for corrupt credentia
     },
     function (err) {
       assert.match(err.message, /corrupt/);
-      assert.ok(err.cause instanceof SyntaxError);
+      assert.ok(err.cause instanceof Error);
+      assert.match(err.cause.message, /^SyntaxError/);
+      return true;
+    },
+  );
+});
+
+test('import cause never leaks credential excerpts in util.inspect', function () {
+  const dst = makeCtx();
+  const corrupt = {
+    format: 'keyflip-export',
+    version: 1,
+    accounts: [{ name: 'x', cliCredentials: '{"accessToken":"zzplaceholderQQ1234","x":}' }],
+  };
+  assert.throws(
+    function () {
+      transfer.applyImport(dst, corrupt);
+    },
+    function (err) {
+      assert.strictEqual(err.message, 'account #1 credentials are corrupt (invalid JSON)');
+      assert.ok(err.cause instanceof Error);
+      assert.match(err.cause.message, /^SyntaxError/);
+      assert.strictEqual(util.inspect(err, { depth: 5 }).indexOf('QQ1234'), -1);
       return true;
     },
   );

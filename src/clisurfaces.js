@@ -16,6 +16,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import * as fsutil from './fsutil.js';
+import { safeCause } from './redact.js';
 
 const MAX_BACKUPS = 10;
 // eslint-disable-next-line no-control-regex
@@ -487,7 +488,7 @@ function applyAuthBlob(ctx, surfaceId, raw, opts) {
     parsed = JSON.parse(raw);
   } catch (e) {
     throw new Error('stored ' + spec.bundleFile + ' for ' + opts.label + ' is not valid JSON — refusing to write', {
-      cause: e,
+      cause: safeCause(e),
     });
   }
   const targetId = genericIdentity(parsed, spec.id);
@@ -577,7 +578,7 @@ function switchTo(ctx, surfaceId, target, opts) {
   try {
     raw = fs.readFileSync(srcPath, 'utf8');
   } catch (e) {
-    throw new Error('saved account ' + slug + ' has no ' + spec.bundleFile, { cause: e });
+    throw new Error('saved account ' + slug + ' has no ' + spec.bundleFile, { cause: safeCause(e) });
   }
   const r = applyAuthBlob(ctx, surfaceId, raw, {
     label: slug,

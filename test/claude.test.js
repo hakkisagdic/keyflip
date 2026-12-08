@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import util from 'util';
 import * as claude from '../src/claude.js';
 import { tmpdir } from './helpers.js';
 
@@ -77,7 +78,24 @@ test('loadForWrite preserves the underlying parse error as cause', function () {
     },
     function (err) {
       assert.match(err.message, /not valid JSON/);
-      assert.ok(err.cause instanceof SyntaxError);
+      assert.ok(err.cause instanceof Error);
+      assert.match(err.cause.message, /^SyntaxError/);
+      return true;
+    },
+  );
+});
+
+test('loadForWrite cause never leaks config content in util.inspect', function () {
+  const p = path.join(tmpdir(), '.claude.json');
+  fs.writeFileSync(p, '{ "email": "someone@example.com", ');
+  assert.throws(
+    function () {
+      claude.loadForWrite(p);
+    },
+    function (err) {
+      assert.ok(err.cause instanceof Error);
+      assert.match(err.cause.message, /^SyntaxError/);
+      assert.strictEqual(util.inspect(err).indexOf('example.com'), -1);
       return true;
     },
   );

@@ -27,6 +27,7 @@ import * as _images from './convimages.js';
 import * as fsutil from './fsutil.js';
 import * as config from './config.js';
 import * as vcs from './vcs.js';
+import { safeCause } from './redact.js';
 
 const SCHEMA_VERSION = 1;
 const DIR_NAME = 'threads';
@@ -222,7 +223,9 @@ function read(ctx, selection) {
       try {
         raw = JSON.parse(fs.readFileSync(file, 'utf8'));
       } catch (e) {
-        throw new Error(file + ' exists but is not valid JSON — fix or remove it before writing to it', { cause: e });
+        throw new Error(file + ' exists but is not valid JSON — fix or remove it before writing to it', {
+          cause: safeCause(e),
+        });
       }
       const t = normalizeThread(raw, exact);
       if (!t) throw new Error(file + ' is not a recognizable thread record');
