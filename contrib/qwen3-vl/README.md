@@ -70,7 +70,7 @@ Add `--images DIR` to measure image throughput, or `--url http://127.0.0.1:11435
 
 ## Running Tests
 
-The unit test suite uses only the Python standard library and runs against `--fake` mode without `torch`:
+The unit test suite uses only the Python standard library and exercises both `--fake` mode and the real model-loading path (using stdlib stubs without importing `torch`):
 
 ```bash
 python3 -m unittest discover -s contrib/qwen3-vl -p 'test_*.py' -v

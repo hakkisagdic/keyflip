@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
 import json
 import math
@@ -11,7 +12,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 import zlib
@@ -404,7 +407,7 @@ class QwenServerTests(unittest.TestCase):
         self.assertTrue(server.is_loopback_host("localhost"))
         self.assertFalse(server.is_loopback_host("0.0.0.0"))
         self.assertFalse(server.is_loopback_host("::"))
-        self.assertFalse(server.is_loopback_host("192.168.1.5"))
+        self.assertFalse(server.is_loopback_host("192.0.2.5"))
 
         proc = subprocess.run(
             [sys.executable, "-B", str(CONTRIB_DIR / "server.py"), "--fake", "--host", "0.0.0.0", "--port", "0"],
@@ -472,6 +475,283 @@ class QwenServerTests(unittest.TestCase):
             overlap = payload["compare_dims"]["mean_top10_overlap"]
             self.assertAlmostEqual(overlap["64"], 1.0, places=5)
             self.assertIn("32", overlap)
+
+
+class _StubDevice:
+    def __init__(self, spec: object) -> None:
+        self.type = str(spec)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _StubDevice):
+            return self.type == other.type
+        return False
+
+    def __repr__(self) -> str:
+        return f"device(type={self.type!r})"
+
+
+def _make_stub_torch(*, mps_available: bool = True, cuda_available: bool = False) -> types.ModuleType:
+    stub = types.ModuleType("torch")
+    stub.bfloat16 = "bfloat16"
+    stub.float16 = "float16"
+    stub.float32 = "float32"
+    stub.device = _StubDevice
+    stub.inference_mode = contextlib.nullcontext
+    stub.backends = types.SimpleNamespace(
+        mps=types.SimpleNamespace(is_available=lambda: mps_available)
+    )
+    stub.cuda = types.SimpleNamespace(is_available=lambda: cuda_available)
+    nn_mod = types.ModuleType("torch.nn")
+    nn_mod.Module = type("Module", (), {})
+    stub.nn = nn_mod
+    return stub
+
+
+class QwenServerRealPathTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._saved_modules = {
+            name: sys.modules.get(name) for name in ("torch", "torch.nn")
+        }
+        self._saved_sys_path = sys.path[:]
+        self._saved_hf_offline = os.environ.get("HF_HUB_OFFLINE")
+        self._servers: list[tuple[server.QwenHTTPServer, threading.Thread]] = []
+
+    def tearDown(self) -> None:
+        while self._servers:
+            httpd, thread = self._servers.pop()
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+        for name, mod in self._saved_modules.items():
+            if mod is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = mod
+        sys.path[:] = self._saved_sys_path
+        if self._saved_hf_offline is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = self._saved_hf_offline
+
+    def test_real_model_path_embed_and_rerank(self) -> None:
+        stub_torch = _make_stub_torch(mps_available=True, cuda_available=False)
+        sys.modules["torch"] = stub_torch
+        sys.modules["torch.nn"] = stub_torch.nn
+
+        embed_script = """import torch
+
+
+class StubModule(torch.nn.Module):
+    def __init__(self):
+        self.to_calls = []
+        self.eval_calls = 0
+
+    def to(self, *args, **kwargs):
+        self.to_calls.append((args, kwargs))
+        return self
+
+    def eval(self):
+        self.eval_calls += 1
+        return self
+
+
+_UNSET = object()
+
+
+class Qwen3VLEmbedder:
+    def __init__(self, model_name_or_path, max_length=_UNSET, **kwargs):
+        self.model_name_or_path = model_name_or_path
+        self.received_kwargs = dict(kwargs)
+        if max_length is not _UNSET:
+            self.received_kwargs["max_length"] = max_length
+        self.model = StubModule()
+
+    def process(self, inputs, normalize=True):
+        rows = []
+        for idx, _ in enumerate(inputs):
+            rows.append([
+                float(idx + 1),
+                float(idx + 2),
+                0.5,
+                -0.5,
+                1.0,
+                2.0,
+                -1.0,
+                0.25,
+            ])
+        return rows
+"""
+        rerank_script = """import torch
+
+
+class StubModule(torch.nn.Module):
+    def __init__(self):
+        self.to_calls = []
+        self.eval_calls = 0
+
+    def to(self, *args, **kwargs):
+        self.to_calls.append((args, kwargs))
+        return self
+
+    def eval(self):
+        self.eval_calls += 1
+        return self
+
+
+_UNSET = object()
+
+
+class Qwen3VLReranker:
+    def __init__(self, model_name_or_path, max_length=_UNSET, **kwargs):
+        self.model_name_or_path = model_name_or_path
+        self.received_kwargs = dict(kwargs)
+        if max_length is not _UNSET:
+            self.received_kwargs["max_length"] = max_length
+        self.device = torch.device("cpu")
+        self.model = StubModule()
+        self.score_linear = StubModule()
+
+    def process(self, payload):
+        return [float(len(doc.get("text", ""))) for doc in payload["documents"]]
+"""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snapshot_dir = Path(tmpdir)
+            scripts_dir = snapshot_dir / "scripts"
+            scripts_dir.mkdir(parents=True)
+            (scripts_dir / "qwen3_vl_embedding.py").write_text(embed_script, encoding="utf-8")
+            (scripts_dir / "qwen3_vl_reranker.py").write_text(rerank_script, encoding="utf-8")
+
+            args = server.build_arg_parser().parse_args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--embed-model",
+                str(snapshot_dir),
+                "--rerank-model",
+                str(snapshot_dir),
+                "--max-length",
+                "2048",
+            ])
+            config = server.ServerConfig(
+                host=args.host,
+                port=args.port,
+                embed_model=args.embed_model,
+                rerank_model=args.rerank_model,
+                device=args.device,
+                dtype=args.dtype,
+                max_batch=args.max_batch,
+                max_length=args.max_length,
+                allow_dirs=list(args.allow_dirs),
+                allow_remote=bool(args.allow_remote),
+                fake=bool(args.fake),
+            )
+            logs: list[str] = []
+            httpd = server.create_server(config, log_fn=logs.append)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            self._servers.append((httpd, thread))
+            port = int(httpd.server_address[1])
+
+            status, embed_resp = request_json(
+                port, "POST", "/api/embed", {"input": ["first", "second"]}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(embed_resp["dims"], 8)
+            expected_row0 = [1.0, 2.0, 0.5, -0.5, 1.0, 2.0, -1.0, 0.25]
+            expected_row1 = [2.0, 3.0, 0.5, -0.5, 1.0, 2.0, -1.0, 0.25]
+            self.assertEqual(embed_resp["embeddings"], [expected_row0, expected_row1])
+
+            # Production MIN_DIMENSIONS is 32; lower temporarily to verify dimensions=4 truncation.
+            with mock.patch.object(server, "MIN_DIMENSIONS", 1):
+                status, trunc_resp = request_json(
+                    port, "POST", "/api/embed", {"input": ["first"], "dimensions": 4}
+                )
+            self.assertEqual(status, 200)
+            self.assertEqual(trunc_resp["dims"], 4)
+            trunc_vec = trunc_resp["embeddings"][0]
+            self.assertEqual(len(trunc_vec), 4)
+            self.assertAlmostEqual(l2_norm(trunc_vec), 1.0, places=6)
+            expected_trunc = server.l2_normalize(expected_row0[:4])
+            for got, exp in zip(trunc_vec, expected_trunc):
+                self.assertAlmostEqual(got, exp, places=6)
+
+            embedder = httpd.runtime._embedder
+            self.assertIsNotNone(embedder)
+            self.assertEqual(embedder.model_name_or_path, str(snapshot_dir))
+            self.assertEqual(set(embedder.received_kwargs.keys()), {"max_length", "dtype"})
+            self.assertEqual(embedder.received_kwargs["max_length"], 2048)
+            self.assertIs(embedder.received_kwargs["dtype"], stub_torch.bfloat16)
+            self.assertNotIn("device", embedder.received_kwargs)
+            self.assertNotIn("torch_dtype", embedder.received_kwargs)
+            self.assertEqual(
+                embedder.model.to_calls,
+                [((), {"device": "mps", "dtype": stub_torch.bfloat16})],
+            )
+            self.assertEqual(embedder.model.eval_calls, 1)
+
+            docs = ["short", "longest document here", "medium text", "tiny"]
+            status, rerank_resp = request_json(
+                port, "POST", "/api/rerank", {"query": "q", "documents": docs}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                rerank_resp["results"],
+                [
+                    {"index": 1, "relevance_score": 21.0},
+                    {"index": 2, "relevance_score": 11.0},
+                    {"index": 0, "relevance_score": 5.0},
+                    {"index": 3, "relevance_score": 4.0},
+                ],
+            )
+
+            status, top2_resp = request_json(
+                port,
+                "POST",
+                "/api/rerank",
+                {"query": "q", "documents": docs, "top_n": 2},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                top2_resp["results"],
+                [
+                    {"index": 1, "relevance_score": 21.0},
+                    {"index": 2, "relevance_score": 11.0},
+                ],
+            )
+
+            reranker = httpd.runtime._reranker
+            self.assertIsNotNone(reranker)
+            self.assertEqual(reranker.model_name_or_path, str(snapshot_dir))
+            self.assertEqual(set(reranker.received_kwargs.keys()), {"max_length", "dtype"})
+            self.assertEqual(reranker.received_kwargs["max_length"], 2048)
+            self.assertIs(reranker.received_kwargs["dtype"], stub_torch.bfloat16)
+            self.assertNotIn("device", reranker.received_kwargs)
+            self.assertNotIn("torch_dtype", reranker.received_kwargs)
+            self.assertEqual(
+                reranker.model.to_calls,
+                [((), {"device": "mps", "dtype": stub_torch.bfloat16})],
+            )
+            self.assertEqual(reranker.model.eval_calls, 1)
+            self.assertEqual(
+                reranker.score_linear.to_calls,
+                [((), {"device": "mps", "dtype": stub_torch.bfloat16})],
+            )
+            self.assertEqual(reranker.score_linear.eval_calls, 1)
+            self.assertEqual(reranker.device, stub_torch.device("mps"))
+
+    def test_filter_init_kwargs_without_var_keyword(self) -> None:
+        class StrictWrapper:
+            def __init__(self, model_name_or_path: str, dtype: object = None) -> None:
+                self.model_name_or_path = model_name_or_path
+                self.dtype = dtype
+
+        filtered = server._filter_init_kwargs(
+            StrictWrapper,
+            {"model_name_or_path": "/snap", "max_length": 1024, "dtype": "bfloat16"},
+        )
+        self.assertEqual(filtered, {"model_name_or_path": "/snap", "dtype": "bfloat16"})
 
 
 if __name__ == "__main__":

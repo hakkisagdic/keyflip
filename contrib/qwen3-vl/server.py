@@ -239,6 +239,31 @@ def _filter_init_kwargs(cls: type[Any], candidates: dict[str, Any]) -> dict[str,
     return {k: v for k, v in candidates.items() if k in params and v is not None}
 
 
+def _move_wrapper_to_device(wrapper: Any, device: str, dtype: Any) -> None:
+    """Move every nn.Module attribute on a model wrapper to device/dtype and set eval mode."""
+    import torch
+
+    seen: set[int] = set()
+    candidates: list[Any] = []
+    if hasattr(wrapper, "__dict__"):
+        candidates.extend(vars(wrapper).values())
+    for name in ("model", "score_linear"):
+        val = getattr(wrapper, name, None)
+        if val is not None:
+            candidates.append(val)
+
+    for val in candidates:
+        if id(val) in seen:
+            continue
+        if isinstance(val, torch.nn.Module):
+            seen.add(id(val))
+            val.to(device=device, dtype=dtype)
+            val.eval()
+
+    if hasattr(wrapper, "device"):
+        wrapper.device = torch.device(device)
+
+
 class ModelRuntime:
     """Lazy-loading runtime for Qwen3-VL embedding and reranking, or deterministic fake mode."""
 
@@ -336,16 +361,11 @@ class ModelRuntime:
             {
                 "model_name_or_path": str(snapshot_dir),
                 "max_length": self.config.max_length,
-                "torch_dtype": torch_dtype,
                 "dtype": torch_dtype,
-                "device": device,
             },
         )
         embedder = cls(**kwargs)
-        model = getattr(embedder, "model", None)
-        if model is not None and hasattr(model, "to"):
-            model.to(device=device, dtype=torch_dtype)
-            model.eval()
+        _move_wrapper_to_device(embedder, device, torch_dtype)
         self._embedder = embedder
         self._embed_loaded = True
         return embedder
@@ -386,16 +406,11 @@ class ModelRuntime:
             {
                 "model_name_or_path": str(snapshot_dir),
                 "max_length": self.config.max_length,
-                "torch_dtype": torch_dtype,
                 "dtype": torch_dtype,
-                "device": device,
             },
         )
         reranker = cls(**kwargs)
-        model = getattr(reranker, "model", None)
-        if model is not None and hasattr(model, "to"):
-            model.to(device=device, dtype=torch_dtype)
-            model.eval()
+        _move_wrapper_to_device(reranker, device, torch_dtype)
         self._reranker = reranker
         self._rerank_loaded = True
         return reranker
