@@ -779,3 +779,47 @@ test('conversations.load and makeConv set capped: true when stopped by maxTextBy
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('FAB-3522: conv.sourceBudget 0 keeps all 60 sources; 50 caps with per-app fairness', async function () {
+  const config = await import('../src/config.js');
+  const ctx = ctxFor();
+  try {
+    const kiroDir = path.join(ctx.home, '.kiro', 'sessions', 'cli');
+    fs.mkdirSync(kiroDir, { recursive: true });
+    const baseMs = Date.UTC(2026, 10, 1, 12, 0, 0);
+    for (let i = 0; i < 50; i++) {
+      const file = writeClaude(ctx, 'c-' + String(i).padStart(2, '0'), [
+        { type: 'user', message: { role: 'user', content: 'claude ' + i } },
+      ]);
+      const t = new Date(baseMs - i * 1000);
+      fs.utimesSync(file, t, t);
+    }
+    for (let i = 0; i < 10; i++) {
+      const file = path.join(kiroDir, 'k-' + String(i).padStart(2, '0') + '.jsonl');
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ kind: 'Prompt', data: { content: [{ kind: 'text', data: 'kiro ' + i }] } }) + '\n',
+      );
+      const t = new Date(baseMs - (100 + i) * 1000);
+      fs.utimesSync(file, t, t);
+    }
+
+    assert.strictEqual(conversations.SOURCE_BUDGET, undefined);
+    assert.strictEqual(config.get(ctx, 'conv.sourceBudget'), 0);
+
+    const uncapped = conversations.discover(ctx, {});
+    assert.strictEqual(uncapped.length, 60);
+    assert.strictEqual(uncapped.totalCandidates, 60);
+    assert.strictEqual(uncapped.truncated, 0);
+
+    config.set(ctx, 'conv.sourceBudget', '50');
+    const capped = conversations.discover(ctx, {});
+    assert.strictEqual(capped.length, 50);
+    assert.strictEqual(capped.totalCandidates, 60);
+    assert.strictEqual(capped.truncated, 10);
+    assert.ok(capped.some((s) => s.app === 'kiro'), 'per-app fairness reserves slots for kiro');
+    assert.ok(capped.some((s) => s.app === 'claude'));
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});

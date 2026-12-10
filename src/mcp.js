@@ -2166,7 +2166,7 @@ const TOOLS = [
     name: 'keyflip_conv_status',
     title: 'Conversation index status',
     description:
-      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, vector coverage, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
+      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, vector coverage, rolling embedRate/embedEta, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {

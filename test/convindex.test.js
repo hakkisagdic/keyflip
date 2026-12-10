@@ -2793,3 +2793,192 @@ test('FAB-3428: mid-phase pause inside a multi-batch source stops before the nex
   assert.strictEqual(r.embedding.paused, true);
   assert.strictEqual(r.embedded, 0);
 });
+
+test('FAB-3522: embedOnly skips discover, embeds pending rows oldest-first, and stops at 0 remaining', async function () {
+  const ctx = ctxFor();
+  writeClaude(ctx, 'old-1', [
+    { type: 'user', timestamp: '2026-10-01T10:00:00Z', message: { role: 'user', content: 'Oldest chat one.' } },
+  ]);
+  writeClaude(ctx, 'mid-2', [
+    { type: 'user', timestamp: '2026-10-02T10:00:00Z', message: { role: 'user', content: 'Middle chat two.' } },
+  ]);
+  writeClaude(ctx, 'new-3', [
+    { type: 'user', timestamp: '2026-10-03T10:00:00Z', message: { role: 'user', content: 'Newest chat three.' } },
+  ]);
+
+  const lex = await convindex.build(ctx, { embed: false });
+  assert.strictEqual(lex.indexed, 3);
+
+  await assert.rejects(
+    () => convindex.build(ctx, { embedOnly: true, embed: false }),
+    /--embed-only cannot be combined with --no-embed/,
+  );
+
+  const seen = [];
+  const fakePost = async function (_url, body) {
+    seen.push(body.input[0]);
+    return { model: body.model, embeddings: body.input.map(() => Array(8).fill(0.5)) };
+  };
+  const failDiscover = function () {
+    throw new Error('discover must not be called in embedOnly mode');
+  };
+
+  // Paused state stops embedOnly before any embed call and does not call discover.
+  convindex.embedPause(ctx, true);
+  const pausedRes = await convindex.build(ctx, {
+    embedOnly: true,
+    discover: failDiscover,
+    post: fakePost,
+  });
+  assert.strictEqual(pausedRes.ok, true);
+  assert.strictEqual(pausedRes.embedding.paused, true);
+  assert.strictEqual(pausedRes.embedding.remainingSources, 3);
+  assert.strictEqual(seen.length, 0);
+  convindex.embedPause(ctx, false);
+
+  const r1 = await convindex.build(ctx, {
+    embedOnly: true,
+    maxEmbedSources: 2,
+    discover: failDiscover,
+    post: fakePost,
+  });
+  assert.strictEqual(r1.ok, true);
+  assert.strictEqual(r1.embedOnly, true);
+  assert.strictEqual(r1.embedded, 2);
+  assert.strictEqual(r1.embedding.remainingSources, 1);
+  assert.match(seen[0], /Oldest chat one/);
+  assert.match(seen[1], /Middle chat two/);
+  assert.strictEqual(fs.existsSync(convindex.embedRatePath(ctx)), true);
+
+  const r2 = await convindex.build(ctx, {
+    embedOnly: true,
+    discover: failDiscover,
+    post: fakePost,
+  });
+  assert.strictEqual(r2.ok, true);
+  assert.strictEqual(r2.embedded, 1);
+  assert.strictEqual(r2.embedding.remainingSources, 0);
+  assert.match(seen[2], /Newest chat three/);
+
+  const callsBefore = seen.length;
+  const r3 = await convindex.build(ctx, {
+    embedOnly: true,
+    discover: failDiscover,
+    post: fakePost,
+  });
+  assert.strictEqual(r3.ok, true);
+  assert.strictEqual(r3.embedded, 0);
+  assert.strictEqual(r3.embedding.remainingSources, 0);
+  assert.strictEqual(seen.length, callsBefore, 'nothing pending sends no embed requests');
+});
+
+test('FAB-3522: main build.lock skips concurrent run and takes over a stale lock from a dead pid', async function () {
+  const ctx = ctxFor();
+  writeClaude(ctx, 'lock-chat', [
+    { type: 'user', timestamp: '2026-10-01T10:00:00Z', message: { role: 'user', content: 'Lock test chat.' } },
+  ]);
+
+  const child = cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+  const childExited = new Promise((resolve) => child.on('exit', resolve));
+  const lockFile = convindex.buildLockPath(ctx);
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  const livePayload = JSON.stringify({
+    pid: child.pid,
+    startedAt: new Date().toISOString(), // after the last boot, or the lock counts as stale
+    token: 'live-holder-token',
+  });
+  fs.writeFileSync(lockFile, livePayload + '\n');
+
+  try {
+    const busyRes = await convindex.build(ctx, {
+      discover: function () {
+        throw new Error('discover must not run while build.lock is held');
+      },
+    });
+    assert.strictEqual(busyRes.ok, true);
+    assert.strictEqual(busyRes.busy, true);
+    assert.strictEqual(busyRes.busyPid, child.pid);
+    assert.strictEqual(
+      busyRes.message,
+      'another conv index run is in progress (pid ' + child.pid + '); this one did nothing',
+    );
+    assert.strictEqual(fs.existsSync(lockFile), true, 'live build.lock is preserved');
+  } finally {
+    child.kill('SIGKILL');
+    await childExited;
+  }
+
+  // Now child.pid is dead: the stale lock must be reclaimed and the build must run.
+  const takenOver = await convindex.build(ctx, { embed: false });
+  assert.strictEqual(takenOver.ok, true);
+  assert.ok(!takenOver.busy);
+  assert.strictEqual(takenOver.indexed, 1);
+  assert.strictEqual(fs.existsSync(lockFile), false, 'build.lock is released on finish');
+});
+
+test('FAB-3522: status() computes rolling embedRate, embedEta, and caps embed-rate.jsonl size', async function () {
+  const ctx = ctxFor();
+  writeClaude(ctx, 'rate-1', [
+    { type: 'user', timestamp: '2026-10-01T10:00:00Z', message: { role: 'user', content: 'Rate chat one.' } },
+  ]);
+  writeClaude(ctx, 'rate-2', [
+    { type: 'user', timestamp: '2026-10-02T10:00:00Z', message: { role: 'user', content: 'Rate chat two.' } },
+  ]);
+  writeClaude(ctx, 'rate-3', [
+    { type: 'user', timestamp: '2026-10-03T10:00:00Z', message: { role: 'user', content: 'Rate chat three.' } },
+  ]);
+
+  let now = Date.UTC(2026, 11, 10, 12, 0, 0);
+  await convindex.build(ctx, {
+    embed: true,
+    maxEmbedSources: 1,
+    clock: () => now,
+    post: async function (_url, body) {
+      return { model: body.model, embeddings: body.input.map(() => Array(8).fill(0.5)) };
+    },
+  });
+
+  // 1 chunk embedded at t = 12:00, 2 chunks pending => rate = 1/hr, ETA = +2h.
+  const st1 = convindex.status(ctx, { clock: () => now + 60000 });
+  assert.strictEqual(st1.embedRate, 1);
+  assert.strictEqual(st1.pendingChunks, 2);
+  assert.strictEqual(st1.embedEta, new Date(now + 60000 + 2 * 3600000).toISOString());
+
+  // Past the 60-minute window: rate drops to 0 and ETA becomes null.
+  const stOld = convindex.status(ctx, { clock: () => now + 61 * 60000 });
+  assert.strictEqual(stOld.embedRate, 0);
+  assert.strictEqual(stOld.embedEta, null);
+
+  // Compaction keeps embed-rate.jsonl capped at <= 64 KB even after thousands of lines.
+  const rateFile = convindex.embedRatePath(ctx);
+  const bigLines = [];
+  for (let i = 0; i < 3000; i++) {
+    bigLines.push(JSON.stringify({ t: now + i, n: 1 }));
+  }
+  fs.writeFileSync(rateFile, bigLines.join('\n') + '\n');
+  assert.ok(fs.statSync(rateFile).size > 64 * 1024);
+  await convindex.build(ctx, {
+    embedOnly: true,
+    maxEmbedSources: 1,
+    clock: () => now + 3000,
+    post: async function (_url, body) {
+      return { model: body.model, embeddings: body.input.map(() => Array(8).fill(0.5)) };
+    },
+  });
+  assert.ok(fs.statSync(rateFile).size <= 64 * 1024, 'embed-rate.jsonl stays within 64 KB cap');
+});
+
+test('FAB-3522: a build.lock written before the last boot is stale even when its pid is alive again', function () {
+  const now = Date.parse('2026-12-10T18:00:00Z');
+  const uptimeSec = 3600; // booted at 17:00
+  const before = { pid: 4242, startedAt: '2026-12-10T14:00:00Z' };
+  const after = { pid: 4242, startedAt: '2026-12-10T17:30:00Z' };
+  assert.strictEqual(convindex._buildLockPredatesBoot(before, now, uptimeSec), true);
+  assert.strictEqual(convindex._buildLockPredatesBoot(after, now, uptimeSec), false);
+  assert.strictEqual(
+    convindex._buildLockPredatesBoot({ pid: 1, startedAt: Date.parse('2026-12-10T14:00:00Z') }, now, uptimeSec),
+    true,
+  );
+  assert.strictEqual(convindex._buildLockPredatesBoot({ pid: 1 }, now, uptimeSec), false, 'no time: keep');
+  assert.strictEqual(convindex._buildLockPredatesBoot(before, now, 0), false, 'no uptime: keep');
+});

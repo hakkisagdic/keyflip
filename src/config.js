@@ -363,12 +363,21 @@ SCHEMA['conv.maxSourceMinutes'] = {
   max: 1440,
   help: 'Time budget for one conversation inside `conv index`: a source still being classified after this many minutes is deferred, its finished part is kept on disk, and the next run continues it (0 = no budget).',
 };
+SCHEMA['conv.sourceBudget'] = {
+  type: 'int',
+  default: 0,
+  min: 0,
+  max: 10000000,
+  help: 'Maximum conversation sources kept per discovery pass (0 = no cap).',
+};
 SCHEMA['conv.maxLoadFactor'] = {
   type: 'float',
-  default: 1.5,
+  default: 0,
   min: 0,
   max: 64,
-  help: 'Load brake for `conv index --embed`: above this many times the CPU core count (1-minute load average) each embedding batch is preceded by a growing back-off sleep (0 = no load brake).',
+  help:
+    'Load brake for `conv index --embed`: above this many times the CPU core count (1-minute load average) each embedding batch is preceded by a growing back-off sleep (0 = off). ' +
+    'The 1-minute load average counts every runnable process, so on a machine running many agents it does not measure what the GPU embedding costs; the memory guard (conv.maxRssMb) and the embedding pause stay.',
 };
 SCHEMA['conv.maxBackoffMs'] = {
   type: 'int',
