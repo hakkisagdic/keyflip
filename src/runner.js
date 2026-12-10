@@ -14,6 +14,7 @@
 //   jobs-done/<id>.json archived finished records older than the keep window;
 //   queue/<id>.json     a start request (with the caller's environment) the runner consumes and deletes;
 //   logs/<id>.log       the job's stdout+stderr unless --log names another file;
+//   exits/<id>.exit     the job's exit code written by its shell wrapper (read on adoption, then deleted);
 //   runner.json         the serving runner's pid.
 //
 // `stop` signals only the process group recorded at start (after checking the leader is still the
@@ -79,6 +80,19 @@ const ARCHIVE_INTERVAL_MS = 60 * 60 * 1000;
 const FLAG_CHECK_INTERVAL_MS = 60 * 1000;
 const OWNER_ETIME_INTERVAL_MS = 10 * 60 * 1000;
 const OWNER_REUSE_DRIFT_MS = 5000;
+const WRAPPER_SHELL = '/bin/sh';
+const WRAPPER_ARG0 = 'keyflip-job';
+const WRAPPER_SCRIPT = [
+  'f=$1',
+  'shift',
+  "trap ':' TERM INT HUP",
+  '"$@"',
+  'rc=$?',
+  '(umask 077; t="$f.tmp.$$"; printf "%s\\n" "$rc" > "$t" && ' +
+    'PATH="${PATH:+$PATH:}/bin:/usr/bin" mv -f -- "$t" "$f" || ' +
+    'PATH="${PATH:+$PATH:}/bin:/usr/bin" rm -f -- "$t") 2>/dev/null || true',
+  'exit "$rc"',
+].join('; ');
 
 // ---- paths ------------------------------------------------------------------------------------------
 
@@ -96,6 +110,9 @@ function queueDir(ctx) {
 }
 function logsDir(ctx) {
   return path.join(runnerDir(ctx), 'logs');
+}
+function exitsDir(ctx) {
+  return path.join(runnerDir(ctx), 'exits');
 }
 function noticesDir(ctx) {
   return path.join(runnerDir(ctx), 'notices');
@@ -122,6 +139,36 @@ function jobFile(ctx, id) {
 }
 function jobDoneFile(ctx, id) {
   return path.join(jobsDoneDir(ctx), checkId(id) + '.json');
+}
+function exitFile(ctx, id) {
+  return path.join(exitsDir(ctx), checkId(id) + '.exit');
+}
+function wrapperArgv(ef, cmd) {
+  return ['-c', WRAPPER_SCRIPT, WRAPPER_ARG0, ef].concat(cmd);
+}
+function exitFileOf(ctx, rec) {
+  if (rec && typeof rec.exitFile === 'string' && rec.exitFile) return rec.exitFile;
+  if (rec && typeof rec.id === 'string' && ID_RE.test(rec.id)) return exitFile(ctx, rec.id);
+  return null;
+}
+function readExitFile(filePath) {
+  if (!filePath) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    if (!raw || raw.length > 16 || !/^\d+$/.test(raw)) return null;
+    const n = parseInt(raw, 10);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+function removeExitFile(filePath) {
+  if (!filePath) return;
+  try {
+    fs.rmSync(filePath, { force: true });
+  } catch {
+    /* best effort */
+  }
 }
 
 function newId(nowMs) {
@@ -661,6 +708,7 @@ function serve(ctx, opts) {
   fs.mkdirSync(queueDir(ctx), { recursive: true, mode: 0o700 });
   fs.mkdirSync(jobsDir(ctx), { recursive: true, mode: 0o700 });
   fs.mkdirSync(logsDir(ctx), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(exitsDir(ctx), { recursive: true, mode: 0o700 });
   const bootMs = Date.now();
   atomicWrite(
     runnerFile(ctx),
@@ -675,14 +723,24 @@ function serve(ctx, opts) {
 
   function finish(id, code, signal, extra) {
     let rec = null;
+    let efToRemove = null;
+    const isChild = Object.prototype.hasOwnProperty.call(children, id);
     // The runner must survive a record it cannot write (the job's end is then re-read on adoption).
     try {
       updateJob(ctx, id, function (r) {
         if (LIVE.indexOf(r.state) === -1) return r; // stop() already closed it (runner was down then)
-        r.state = extra && extra.state ? extra.state : 'exited';
-        r.exitCode = typeof code === 'number' ? code : null;
-        r.signal = signal || null;
-        // An adopted job's end is seen, not reported: its exit status went to the runner that started it.
+        efToRemove = exitFileOf(ctx, r);
+        const state = extra && extra.state ? extra.state : 'exited';
+        let exitCode = typeof code === 'number' ? code : null;
+        const sig = signal || null;
+        if (!isChild && state === 'exited' && exitCode === null && !sig && !(extra && extra.error)) {
+          const fromFile = readExitFile(efToRemove);
+          if (fromFile !== null) exitCode = fromFile;
+        }
+        r.state = state;
+        r.exitCode = exitCode;
+        r.signal = sig;
+        // An adopted job's end is seen, not reported: without a readable exit file its exit status is unknown.
         if (r.state === 'exited' && r.exitCode === null && !r.signal) r.exitUnknown = true;
         r.endedAt = new Date().toISOString();
         if (extra && extra.error) r.error = extra.error;
@@ -693,17 +751,18 @@ function serve(ctx, opts) {
       rec = null;
     }
     if (rec) {
+      removeExitFile(efToRemove);
       const result =
         rec.state === 'failed'
           ? 'failed'
           : rec.state === 'lost'
             ? 'lost'
-            : signal
-              ? 'signal:' + signal
-              : code === 0
+            : rec.signal
+              ? 'signal:' + rec.signal
+              : rec.exitCode === 0
                 ? 'ok'
-                : typeof code === 'number'
-                  ? 'exit:' + code
+                : typeof rec.exitCode === 'number'
+                  ? 'exit:' + rec.exitCode
                   : 'exit:unknown';
       ledgerJob(ctx, 'job.exit', rec, {
         result: result,
@@ -748,17 +807,19 @@ function serve(ctx, opts) {
       }
     }
     const logFile = rec.log || path.join(logsDir(ctx), rec.id + '.log');
+    const ef = rec.exitFile || exitFile(ctx, rec.id);
     let out = null;
     let child = null;
     let err = null;
     try {
       fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.mkdirSync(path.dirname(ef), { recursive: true, mode: 0o700 });
       out = fs.openSync(logFile, 'a', 0o600);
       const env = Object.assign({}, req.env || process.env, {
         KEYFLIP_JOB_ID: rec.id,
         KEYFLIP_JOB_OWNER: rec.owner,
       });
-      child = spawnFn(rec.cmd[0], rec.cmd.slice(1), {
+      child = spawnFn(WRAPPER_SHELL, wrapperArgv(ef, rec.cmd), {
         cwd: rec.cwd,
         env: env,
         detached: true, // setsid: its own session and process group, never the caller's
@@ -806,6 +867,7 @@ function serve(ctx, opts) {
         r.startedAt = new Date(startedAtMs).toISOString();
         r.startedAtMs = startedAtMs;
         r.log = logFile;
+        r.exitFile = ef;
         if (parentJob) r.parentJob = parentJob;
         return r;
       });
@@ -968,7 +1030,9 @@ function serve(ctx, opts) {
       const who = leaderCheck(r, opts.deps);
       if (who === 'same' || who === 'unknown' || (who === 'gone' && isGroupAlive(r.pgid, opts.deps)))
         adopted[r.id] = true;
-      else {
+      else if (readExitFile(exitFileOf(ctx, r)) !== null) {
+        finish(r.id, null, null);
+      } else {
         const closed = finish(r.id, null, null, { state: 'lost' }); // gone, or its pid now belongs to another process
         if (closed && closed.state === 'lost') lost.push(closed);
       }
@@ -1213,6 +1277,7 @@ async function submit(ctx, spec, opts) {
     cmd: cmd,
     cwd: cwd,
     log: spec.log ? path.resolve(cwd, String(spec.log)) : path.join(logsDir(ctx), id + '.log'),
+    exitFile: exitFile(ctx, id),
     critical: !!spec.critical,
     criticalLock: spec.criticalLock ? path.resolve(cwd, String(spec.criticalLock)) : null,
     criticalSelf: false,
@@ -2036,6 +2101,11 @@ function uninstall(ctx, opts) {
 }
 
 export {
+  WRAPPER_SHELL,
+  WRAPPER_SCRIPT,
+  wrapperArgv,
+  exitsDir,
+  exitFile,
   TOOLS,
   AGENT_BINARIES,
   DEFAULT_MAX_RUN_HOURS,

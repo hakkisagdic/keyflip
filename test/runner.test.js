@@ -206,7 +206,8 @@ test(
       5000,
       'the runner to record the exit',
     );
-    assert.strictEqual(done.signal, 'SIGTERM');
+    assert.strictEqual(done.exitCode, 143);
+    assert.strictEqual(done.signal, null);
     // finish() sets the record state first and appends job.exit just after: wait for the event, never read once.
     await until(() => jobKinds(ctx, job.id).includes('job.exit'), 3000, 'the job.exit event');
     assert.deepStrictEqual(jobKinds(ctx, job.id), ['job.start', 'job.stop', 'job.exit'], 'one event per job step');
@@ -270,8 +271,11 @@ test(
       20000,
       'the adopted exit',
     );
-    assert.strictEqual(ended.exitUnknown, true, 'an adopted job has no exit status to report');
-    assert.strictEqual(runnercli.exitCodeOf(ended), 1, 'so wait does not call it a success');
+    assert.strictEqual(ended.exitCode, 143, 'an adopted job keeps its exit code via the exit file');
+    assert.strictEqual(ended.signal, null);
+    assert.strictEqual(ended.exitUnknown, undefined);
+    assert.strictEqual(runnercli.exitCodeOf(ended), 143, 'wait reports 128 + SIGTERM');
+    assert.strictEqual(fs.existsSync(ended.exitFile), false, 'exit file is removed after finish');
     await until(() => jobKinds(ctx, job.id).includes('job.exit'), 20000, 'the adopted job.exit event');
     assert.deepStrictEqual(jobKinds(ctx, job.id), ['job.start', 'job.stop', 'job.exit']);
     await stopRunner(b);
@@ -1691,6 +1695,246 @@ test('FAB-3535 AC10: adopted running jobs from an earlier runner count against r
       5000,
       'waiting job starts once adopted job exits',
     );
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});
+
+// ---- FAB-3562: adopted runner job exit codes -----------------------------------------------------
+
+test(
+  'FAB-3562 AC1: POSIX wrapper writes 0, 1, 7 (mode 0600) for true, false, sh -c exit 7 and exits with the same code',
+  { skip: !POSIX && 'POSIX-only: /bin/sh wrapper' },
+  function () {
+    const ctx = makeCtx();
+    const dir = path.join(ctx.home, 'wrap-ac1');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+
+    const cases = [
+      { name: 'true', cmd: ['true'], expected: 0 },
+      { name: 'false', cmd: ['false'], expected: 1 },
+      { name: 'exit7', cmd: ['/bin/sh', '-c', 'exit 7'], expected: 7 },
+    ];
+    for (const c of cases) {
+      const ef = path.join(dir, c.name + '.exit');
+      const r = spawnSync(runner.WRAPPER_SHELL, runner.wrapperArgv(ef, c.cmd), { encoding: 'utf8' });
+      assert.strictEqual(r.status, c.expected, c.name + ' exit status');
+      assert.strictEqual(r.signal, null, c.name + ' signal');
+      assert.strictEqual(fs.readFileSync(ef, 'utf8').trim(), String(c.expected), c.name + ' exit file');
+      assert.strictEqual(fs.statSync(ef).mode & 0o777, 0o600, c.name + ' exit file mode');
+    }
+
+    // Also works when PATH is empty in the job environment.
+    const emptyPathEf = path.join(dir, 'empty-path.exit');
+    const emptyPathCmd = fs.existsSync('/usr/bin/true') ? ['/usr/bin/true'] : ['/bin/sh', '-c', 'exit 0'];
+    const rEmpty = spawnSync(runner.WRAPPER_SHELL, runner.wrapperArgv(emptyPathEf, emptyPathCmd), {
+      env: {},
+      encoding: 'utf8',
+    });
+    assert.strictEqual(rEmpty.status, 0);
+    assert.strictEqual(fs.readFileSync(emptyPathEf, 'utf8').trim(), '0');
+
+    // No temp files left behind.
+    const leftovers = fs.readdirSync(dir).filter((f) => f.includes('.tmp.'));
+    assert.deepStrictEqual(leftovers, []);
+  },
+);
+
+test(
+  'FAB-3562 AC2: command killed by SIGTERM sent to its group dies promptly and wrapper writes 143',
+  { skip: !POSIX && 'POSIX-only: /bin/sh wrapper' },
+  async function (t) {
+    const ctx = makeCtx();
+    const dir = path.join(ctx.home, 'wrap-ac2');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const ef = path.join(dir, 'sigterm.exit');
+
+    const child = spawn(runner.WRAPPER_SHELL, runner.wrapperArgv(ef, ['sleep', '30']), {
+      detached: true,
+      stdio: 'ignore',
+    });
+    t.after(function () {
+      if (child.pid && groupAlive(child.pid)) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          /* already gone */
+        }
+      }
+    });
+
+    const exited = new Promise(function (resolve, reject) {
+      const timer = setTimeout(function () {
+        reject(new Error('timed out waiting for wrapped sleep to die on SIGTERM'));
+      }, 5000);
+      child.once('exit', function (code, signal) {
+        clearTimeout(timer);
+        resolve({ code: code, signal: signal });
+      });
+    });
+
+    await sleep(150);
+    process.kill(-child.pid, 'SIGTERM');
+    const res = await exited;
+
+    assert.strictEqual(res.code, 143);
+    assert.strictEqual(res.signal, null);
+    assert.strictEqual(groupAlive(child.pid), false, 'process group died');
+    assert.strictEqual(fs.readFileSync(ef, 'utf8').trim(), '143');
+    assert.strictEqual(fs.statSync(ef).mode & 0o777, 0o600);
+  },
+);
+
+test('FAB-3562 AC3/AC4: fresh serve() finishes adopted jobs with exitFile code (incl. 128+n), removes exitFile, falls back to exitUnknown when missing/corrupt', async function () {
+  const ctx = makeCtx();
+  const exits = runner.exitsDir(ctx);
+  fs.mkdirSync(exits, { recursive: true, mode: 0o700 });
+
+  const nowMs = Date.UTC(2026, 11, 10, 19, 46, 0);
+  const alivePids = new Set([45001, 45002, 45003, 45004]);
+  const j3 = fakeJob(ctx, { state: 'running', pid: 45001, pgid: 45001, startedAtMs: nowMs - 10000 });
+  const jSig = fakeJob(ctx, { state: 'running', pid: 45002, pgid: 45002, startedAtMs: nowMs - 10000 });
+  const jMissing = fakeJob(ctx, { state: 'running', pid: 45003, pgid: 45003, startedAtMs: nowMs - 10000 });
+  const jCorrupt = fakeJob(ctx, { state: 'running', pid: 45004, pgid: 45004, startedAtMs: nowMs - 10000 });
+  const jGoneWithFile = fakeJob(ctx, { state: 'running', pid: 45005, pgid: 45005, startedAtMs: nowMs - 10000 });
+
+  j3.exitFile = runner.exitFile(ctx, j3.id);
+  jSig.exitFile = runner.exitFile(ctx, jSig.id);
+  jMissing.exitFile = runner.exitFile(ctx, jMissing.id);
+  jCorrupt.exitFile = runner.exitFile(ctx, jCorrupt.id);
+  jGoneWithFile.exitFile = runner.exitFile(ctx, jGoneWithFile.id);
+  for (const j of [j3, jSig, jMissing, jCorrupt, jGoneWithFile]) {
+    fs.writeFileSync(path.join(runner.runnerDir(ctx), 'jobs', j.id + '.json'), JSON.stringify(j));
+  }
+
+  fs.writeFileSync(j3.exitFile, '3\n', { mode: 0o600 });
+  fs.writeFileSync(jSig.exitFile, '143\n', { mode: 0o600 });
+  fs.writeFileSync(jCorrupt.exitFile, 'garbage\n', { mode: 0o600 });
+  fs.writeFileSync(jGoneWithFile.exitFile, '3\n', { mode: 0o600 });
+
+  const notifies = [];
+  const fake = makeFakeSpawn();
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, {
+    pollMs: 25,
+    handleSignals: false,
+    signal: ac.signal,
+    spawn: fake.spawn,
+    deps: {
+      nowMs: () => nowMs,
+      pidAlive: (pid) => alivePids.has(pid),
+      groupAlive: (pgid) => alivePids.has(pgid),
+      ps: () =>
+        Array.from(alivePids).map((pid) => ({
+          pid: pid,
+          ppid: 1,
+          pgid: pid,
+          etime: '00:10',
+          ageSec: 10,
+          command: 'sh',
+        })),
+      notify: async function (_c, ev, payload) {
+        notifies.push({ ev: ev, payload: payload });
+      },
+    },
+  });
+
+  try {
+    const goneRec = await until(
+      () => {
+        const r = runner.readJob(ctx, jGoneWithFile.id);
+        return r && r.state === 'exited' ? r : null;
+      },
+      3000,
+      'gone job with exitFile to finish as exited',
+    );
+    assert.strictEqual(goneRec.exitCode, 3);
+    assert.strictEqual(goneRec.signal, null);
+    assert.strictEqual(goneRec.exitUnknown, undefined);
+    assert.strictEqual(fs.existsSync(jGoneWithFile.exitFile), false, 'gone job exit file removed');
+    assert.strictEqual(notifies.length, 0, 'no job-lost notify when exitFile recovered the exit code');
+
+    alivePids.clear();
+
+    for (const id of [j3.id, jSig.id, jMissing.id, jCorrupt.id]) {
+      await until(() => runner.readJob(ctx, id).state === 'exited', 5000, id + ' to finish');
+    }
+
+    const r3 = runner.readJob(ctx, j3.id);
+    assert.strictEqual(r3.exitCode, 3);
+    assert.strictEqual(r3.signal, null);
+    assert.strictEqual(r3.exitUnknown, undefined);
+    assert.strictEqual(fs.existsSync(j3.exitFile), false, 'j3 exit file removed');
+    await until(() => jobKinds(ctx, j3.id).includes('job.exit'), 3000, 'j3 job.exit');
+    assert.strictEqual(ledger.query(ctx, { job: j3.id, kind: 'job.exit' })[0].result, 'exit:3');
+
+    const rSig = runner.readJob(ctx, jSig.id);
+    assert.strictEqual(rSig.exitCode, 143);
+    assert.strictEqual(rSig.signal, null);
+    assert.strictEqual(rSig.exitUnknown, undefined);
+    assert.strictEqual(runnercli.exitCodeOf(rSig), 143);
+    assert.strictEqual(fs.existsSync(jSig.exitFile), false, 'jSig exit file removed');
+    await until(() => jobKinds(ctx, jSig.id).includes('job.exit'), 3000, 'jSig job.exit');
+    assert.strictEqual(ledger.query(ctx, { job: jSig.id, kind: 'job.exit' })[0].result, 'exit:143');
+
+    const rMissing = runner.readJob(ctx, jMissing.id);
+    assert.strictEqual(rMissing.exitCode, null);
+    assert.strictEqual(rMissing.signal, null);
+    assert.strictEqual(rMissing.exitUnknown, true);
+    await until(() => jobKinds(ctx, jMissing.id).includes('job.exit'), 3000, 'jMissing job.exit');
+    assert.strictEqual(ledger.query(ctx, { job: jMissing.id, kind: 'job.exit' })[0].result, 'exit:unknown');
+
+    const rCorrupt = runner.readJob(ctx, jCorrupt.id);
+    assert.strictEqual(rCorrupt.exitCode, null);
+    assert.strictEqual(rCorrupt.signal, null);
+    assert.strictEqual(rCorrupt.exitUnknown, true);
+    assert.strictEqual(fs.existsSync(jCorrupt.exitFile), false, 'corrupt exit file removed after finish');
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});
+
+test('FAB-3562 AC4/AC5: serve() spawns via /bin/sh wrapper, records exitFile, keeps exit event as source of truth, removes exitFile', async function () {
+  const ctx = makeCtx();
+  const fake = makeFakeSpawn();
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal, spawn: fake.spawn });
+  try {
+    const job = await runner.submit(ctx, { owner: 'script:wrap', cmd: ['echo', 'hello', '--flag'], cwd: ctx.home, env: {} });
+    assert.strictEqual(job.state, 'running');
+    assert.strictEqual(job.exitFile, runner.exitFile(ctx, job.id));
+    if (POSIX) {
+      assert.strictEqual(fs.statSync(runner.exitsDir(ctx)).mode & 0o777, 0o700);
+    }
+    assert.strictEqual(fake.spawned.length, 1);
+    assert.deepStrictEqual(fake.spawned[0].cmd, [
+      runner.WRAPPER_SHELL,
+      '-c',
+      runner.WRAPPER_SCRIPT,
+      'keyflip-job',
+      job.exitFile,
+      'echo',
+      'hello',
+      '--flag',
+    ]);
+
+    // Write a different value to exitFile to prove child 'exit' event remains source of truth for own children.
+    fs.writeFileSync(job.exitFile, '99\n', { mode: 0o600 });
+    fake.exitPid(job.pid, 0);
+    const ended = await until(
+      () => {
+        const r = runner.readJob(ctx, job.id);
+        return r && r.state === 'exited' ? r : null;
+      },
+      3000,
+      'own child job to exit',
+    );
+    assert.strictEqual(ended.exitCode, 0);
+    assert.strictEqual(ended.signal, null);
+    assert.strictEqual(ended.exitUnknown, undefined);
+    assert.strictEqual(fs.existsSync(job.exitFile), false, 'exit file removed after own child finishes');
   } finally {
     ac.abort();
     await srv;
