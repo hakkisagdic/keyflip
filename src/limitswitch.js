@@ -23,10 +23,12 @@ import * as pace from './pace.js';
 import * as accountdir from './accountdir.js';
 import * as ledger from './ledger.js';
 import * as limitsignal from './limitsignal.js';
+import * as lock from './lock.js';
 import * as sessions from './sessions.js';
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MAX_SCAN = 512 * 1024;
+const HOOK_LOCK_BUDGET_MS = 2000;
 
 // ---- detection ---------------------------------------------------------------------------------------
 
@@ -320,14 +322,33 @@ async function switchInPlace(ctx, o, deps) {
     : detect(o.text, { nowMs: nowMs });
   if (!d.limit) return { ok: false, switched: false, reason: 'no usage-limit answer' };
   if (o.account) {
-    const n = await pace.noteLimit(ctx, o.account, 'quota', {
-      untilMs: d.untilMs || undefined,
-      source: o.source || 'limit-hook',
-      matched: d.matched,
-      sessionId: o.sessionId,
-      entrypoint: o.entrypoint,
-      nowMs: nowMs,
-    });
+    const source = o.source || 'limit-hook';
+    const hasBudget = typeof deps.lockTimeoutMs === 'number' || source === 'limit-hook';
+    const budgetMs = typeof deps.lockTimeoutMs === 'number' ? deps.lockTimeoutMs : HOOK_LOCK_BUDGET_MS;
+    if (hasBudget) {
+      const acquireFn = (deps.lock && deps.lock.acquire) || lock.acquire;
+      try {
+        const probe = await acquireFn(ctx.configDir, { resource: 'pace-pick', timeoutMs: budgetMs });
+        probe.release();
+      } catch (e) {
+        if (lock.isBusy(e)) return { ok: false, switched: false, deferred: true, reason: 'deferred: lock busy' };
+        throw e;
+      }
+    }
+    let n;
+    try {
+      n = await pace.noteLimit(ctx, o.account, 'quota', {
+        untilMs: d.untilMs || undefined,
+        source: source,
+        matched: d.matched,
+        sessionId: o.sessionId,
+        entrypoint: o.entrypoint,
+        nowMs: nowMs,
+      });
+    } catch (e) {
+      if (lock.isBusy(e)) return { ok: false, switched: false, deferred: true, reason: 'deferred: lock busy' };
+      throw e;
+    }
     ledger.append(ctx, {
       kind: 'pace.limit',
       tool: 'claude',
@@ -487,6 +508,9 @@ async function watch(ctx, o, deps) {
     },
     Object.assign({}, deps, { nowMs: nowMs, activeAccount: live }),
   );
+  if (r && r.deferred) {
+    return Object.assign({ state: 'deferred', from: live, proof: proof }, r);
+  }
   const next = { lastHitAt: hit.at };
   if (!r.switched) {
     next.lastTryAt = nowMs;
@@ -500,4 +524,16 @@ async function watch(ctx, o, deps) {
   return Object.assign({ state: r.switched ? 'switched' : 'stuck', from: live, proof: proof }, r);
 }
 
-export { watch, detect, readSince, enabled, rank, pickNext, transferSession, switchHeadless, switchInPlace, QUOTA_RES };
+export {
+  watch,
+  detect,
+  readSince,
+  enabled,
+  rank,
+  pickNext,
+  transferSession,
+  switchHeadless,
+  switchInPlace,
+  QUOTA_RES,
+  HOOK_LOCK_BUDGET_MS,
+};

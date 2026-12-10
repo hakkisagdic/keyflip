@@ -5,8 +5,24 @@ import path from 'path';
 import * as pace from './pace.js';
 import * as sup from './kfsupervisor.js';
 import * as ledger from './ledger.js';
+import * as lock from './lock.js';
 import * as profiles from './profiles.js';
 import * as accountdir from './accountdir.js';
+
+const HOOK_LOCK_BUDGET_MS = 2000;
+
+function hookLockWaitMs(deps, env) {
+  if (deps && typeof deps.lockTimeoutMs === 'number' && isFinite(deps.lockTimeoutMs) && deps.lockTimeoutMs >= 0) {
+    return deps.lockTimeoutMs;
+  }
+  const raw = (env || process.env).KEYFLIP_HOOK_LOCK_WAIT_MS;
+  const v = raw === undefined || raw === null ? '' : String(raw).trim();
+  if (/^[0-9]+$/.test(v)) {
+    const n = Number(v);
+    if (isFinite(n)) return Math.min(10000, Math.max(50, n));
+  }
+  return HOOK_LOCK_BUDGET_MS;
+}
 
 const PACE_USAGE = [
   'usage: keyflip pace [--json] [--cached] [--model M] [--pools] [--strategy pace|use-it-or-lose-it] [--next N]',
@@ -122,23 +138,40 @@ async function hook(ctx, event, io, deps) {
     // surface. Without it a wrong mark cannot be traced afterwards.
     const sessionId = data && typeof data.session_id === 'string' ? data.session_id : null;
     const entrypoint = env.CLAUDE_CODE_ENTRYPOINT;
+    const budgetMs = hookLockWaitMs(deps, env);
+    const errOut = deps.stderr || process.stderr;
     // Run-to-limit mode: a spent pool swaps the live CLI login to the next account right here, so the
     // next turn of this session (and of every session on the live login) continues on it.
     const ls = await import('./limitswitch.js');
     if (kind === 'quota' && ls.enabled(ctx, env)) {
-      await ls.switchInPlace(
+      const r = await ls.switchInPlace(
         ctx,
         { account: account, text: text, entrypoint: entrypoint, sessionId: sessionId },
-        deps.limit || {},
+        Object.assign({ lockTimeoutMs: budgetMs }, deps.limit || {}),
       );
+      if (r && r.deferred) {
+        errOut.write('keyflip pace hook stop-failure: ' + (r.reason || 'deferred: lock busy') + '\n');
+      }
       return;
     }
-    const n = await pace.noteLimit(ctx, account, kind, {
-      source: 'hook',
-      matched: pace.evidenceLine(text, m.index, m.text),
-      sessionId: sessionId,
-      entrypoint: entrypoint,
-    });
+    const acquireFn = (deps.lock && deps.lock.acquire) || lock.acquire;
+    let n;
+    try {
+      const probe = await acquireFn(ctx.configDir, { resource: 'pace-pick', timeoutMs: budgetMs });
+      probe.release();
+      n = await pace.noteLimit(ctx, account, kind, {
+        source: 'hook',
+        matched: pace.evidenceLine(text, m.index, m.text),
+        sessionId: sessionId,
+        entrypoint: entrypoint,
+      });
+    } catch (e) {
+      if (lock.isBusy(e)) {
+        errOut.write('keyflip pace hook stop-failure: deferred: lock busy\n');
+        return;
+      }
+      throw e;
+    }
     ledger.append(ctx, {
       kind: 'pace.limit',
       tool: 'claude',
@@ -164,7 +197,10 @@ async function paceCli(ctx, rest, io, deps) {
   if (rest[0] === 'hook') {
     try {
       return await hook(ctx, rest[1], io, deps);
-    } catch {
+    } catch (e) {
+      if (lock.isBusy(e)) {
+        (deps.stderr || process.stderr).write('keyflip pace hook: deferred: lock busy\n');
+      }
       return; // a hook never breaks the session
     }
   }
@@ -178,6 +214,11 @@ async function paceCli(ctx, rest, io, deps) {
     try {
       r = await pace.clearMarks(ctx, all ? null : account, deps.clear || {});
     } catch (e) {
+      if (lock.isBusy(e)) {
+        io.fail(lock.busyMessage('pace clear', e));
+        process.exitCode = lock.EXIT_TEMPFAIL;
+        return;
+      }
       return io.fail(e.message);
     }
     ledger.append(ctx, {
@@ -221,8 +262,13 @@ async function paceCli(ctx, rest, io, deps) {
     if (!profiles.exists(ctx.configDir, account)) return io.fail("no saved account '" + account + "'");
     let r;
     try {
-      r = await pace.noteLimit(ctx, account, kind, { source: 'cli' });
+      r = await pace.noteLimit(ctx, account, kind, Object.assign({ source: 'cli' }, deps.note || {}));
     } catch (e) {
+      if (lock.isBusy(e)) {
+        io.fail(lock.busyMessage('pace note', e));
+        process.exitCode = lock.EXIT_TEMPFAIL;
+        return;
+      }
       return io.fail(e.message);
     }
     ledger.append(ctx, {
