@@ -676,6 +676,20 @@ SCHEMA['proxy.maxWaitSeconds'] = {
   max: 120,
   help: 'Longest Retry-After the proxy will WAIT out and retry the same account before failing over (0 = always fail over).',
 };
+SCHEMA['proxy.maxParkSeconds'] = {
+  type: 'int',
+  default: 1800,
+  min: 0,
+  max: 86400,
+  help: 'Maximum seconds an upstream Retry-After may park an account for non-auth/non-billing errors (0 = no cap beyond the 24 h limit).',
+};
+SCHEMA['proxy.parkProbeMinutes'] = {
+  type: 'int',
+  default: 15,
+  min: 1,
+  max: 1440,
+  help: 'Minutes a quota or throttled proxy park must age before a newer cached usage reading with room releases it early.',
+};
 SCHEMA['proxy.debugHeaders'] = {
   type: 'bool',
   default: true,

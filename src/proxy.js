@@ -22,6 +22,8 @@ import * as _profiles from './profiles.js';
 import * as _settings from './settings.js';
 import * as _fsutil from './fsutil.js';
 import * as _config from './config.js';
+import * as ledger from './ledger.js';
+import * as _pace from './pace.js';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
 import { pidAlive } from './pid.js';
@@ -30,6 +32,9 @@ const __dirname = path.dirname(__filename);
 
 const DEFAULT_PORT = 8787;
 const MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 3600 * 1000;
+const UNCAP_COOLDOWN_KINDS = new Set(['auth', 'billing']);
+const RELEASE_PARK_KINDS = new Set(['quota', 'throttled']);
 const RETRYABLE = function (s) {
   return s === 401 || s === 403 || s === 408 || s === 429 || (s >= 500 && s <= 599);
 };
@@ -119,21 +124,80 @@ function cfgString(ctx, key) {
   }
 }
 
+function maxParkMs(ctx, kind) {
+  if (UNCAP_COOLDOWN_KINDS.has(kind)) return 0;
+  const s = cfgInt(ctx, 'proxy.maxParkSeconds');
+  return typeof s === 'number' && s > 0 ? s * 1000 : 0;
+}
+
+function parkLedger(ctx, info, nowMs) {
+  const retryPart = typeof info.retryAfterMs === 'number' ? String(info.retryAfterMs) : 'none';
+  const reason =
+    'kind=' +
+    info.kind +
+    ' action=' +
+    info.action +
+    ' retryAfterMs=' +
+    retryPart +
+    ' parkedMs=' +
+    info.parkedMs +
+    (info.reason ? ' reason=' + info.reason : '');
+  ledger.append(
+    ctx,
+    {
+      kind: 'proxy.park',
+      tool: 'claude',
+      surface: 'proxy',
+      account: info.account,
+      result: info.action,
+      reason: reason,
+    },
+    { nowMs: nowMs },
+  );
+}
+
 // How long to park an account for this error kind. An upstream Retry-After that
-// is LONGER than our baseline wins (it is authoritative); a shorter one never
-// releases an account early. 0 in config disables parking for that kind.
+// is LONGER than our baseline wins (it is authoritative), capped by
+// proxy.maxParkSeconds (except auth/billing whose cooldown comes from config);
+// a shorter one never releases an account early. 0 in config disables parking
+// for that kind.
 function cooldownMsFor(ctx, kind, retryAfter) {
   const suffix = COOLDOWN_SUFFIX[kind];
   if (!suffix) return 0;
   let ms = cfgInt(ctx, 'proxy.cooldown' + suffix + 'Seconds') * 1000;
-  if (retryAfter != null && retryAfter > ms) ms = retryAfter;
+  const capMs = maxParkMs(ctx, kind);
+  if (retryAfter != null) {
+    const effective = capMs > 0 ? Math.min(retryAfter, capMs) : retryAfter;
+    if (effective > ms) ms = effective;
+  }
   return Math.min(ms, MAX_COOLDOWN_MS);
 }
 
-function park(ctx, name, kind, retryAfter) {
+function park(ctx, name, kind, retryAfter, nowMs) {
   const ms = cooldownMsFor(ctx, kind, retryAfter);
   if (!ms) return 0;
-  return breaker.markCooldown(ctx, name, ms, kind);
+  const atMs = nowMs !== undefined ? nowMs : Date.now();
+  const markOpts = { nowMs: atMs };
+  if (typeof retryAfter === 'number' && isFinite(retryAfter) && retryAfter > 0) {
+    markOpts.retryAfterMs = retryAfter;
+  }
+  const until = breaker.markCooldown(ctx, name, ms, kind, markOpts);
+  const capMs = maxParkMs(ctx, kind);
+  if (capMs > 0 && typeof retryAfter === 'number' && isFinite(retryAfter) && retryAfter > ms) {
+    parkLedger(
+      ctx,
+      {
+        account: name,
+        kind: kind,
+        action: 'capped',
+        retryAfterMs: retryAfter,
+        parkedMs: ms,
+        reason: 'retry-after capped at proxy.maxParkSeconds',
+      },
+      atMs,
+    );
+  }
+  return until;
 }
 
 function maxWaitMs(ctx) {
@@ -237,6 +301,70 @@ function tierFilterEnabled(ctx) {
   }
 }
 
+function msOf(v) {
+  if (typeof v === 'number' && isFinite(v)) return v;
+  if (typeof v === 'string') {
+    const t = Date.parse(v);
+    return isFinite(t) ? t : null;
+  }
+  return null;
+}
+
+function parseCachedReading(entry, nowMs) {
+  if (!entry || typeof entry !== 'object') return null;
+  if (typeof entry.used === 'number' && isFinite(entry.used)) {
+    const readAtMs = msOf(entry.readAt !== undefined ? entry.readAt : entry.at);
+    if (readAtMs === null) return null;
+    return {
+      used: entry.used,
+      fiveHour: typeof entry.fiveHour === 'number' && isFinite(entry.fiveHour) ? entry.fiveHour : null,
+      pools: Array.isArray(entry.pools) ? entry.pools : [],
+      readAtMs: readAtMs,
+    };
+  }
+  let u = entry.usage || null;
+  let readAtMs = u ? msOf(entry.readAt !== undefined ? entry.readAt : entry.at) : null;
+  if (!u && entry.lastGood && typeof entry.lastGoodAt === 'number' && nowMs - entry.lastGoodAt < HOUR_MS) {
+    u = entry.lastGood;
+    readAtMs = entry.lastGoodAt;
+  }
+  if (!u || readAtMs === null) return null;
+  const wins = usage.windowsOf(u);
+  const wk = wins.filter(function (w) {
+    return w.name === 'weekly';
+  })[0];
+  if (!wk) return null;
+  const fh = wins.filter(function (w) {
+    return w.name === '5h';
+  })[0];
+  return {
+    used: wk.pct,
+    fiveHour: fh ? fh.pct : null,
+    pools: wins
+      .filter(function (w) {
+        return w.name.indexOf('weekly:') === 0;
+      })
+      .map(function (w) {
+        return { pool: w.name, used: w.pct };
+      }),
+    readAtMs: readAtMs,
+  };
+}
+
+function readingShowsRoom(reading, parkedAtMs, hardStopPct, model) {
+  if (!reading || reading.used == null || reading.readAtMs == null || parkedAtMs == null) return false;
+  if (reading.readAtMs <= parkedAtMs) return false;
+  if (reading.used >= hardStopPct) return false;
+  if (typeof reading.fiveHour === 'number' && reading.fiveHour >= hardStopPct) return false;
+  if (model) {
+    const overModel = (reading.pools || []).some(function (p) {
+      return _pace.poolGatesModel(p.pool, model) && typeof p.used === 'number' && p.used >= hardStopPct;
+    });
+    if (overModel) return false;
+  }
+  return true;
+}
+
 // Every account that holds a credential, with its breaker state, tier and (when
 // a model is given) whether that tier can serve it. Ordered per rank(); callers
 // decide what to drop. opts.model turns tier filtering and model-scoped cooldowns on.
@@ -256,6 +384,10 @@ function candidateRows(ctx, opts) {
   // not apply, because the endpoint serves whatever its key is allowed to.
   const filterModel = opts.model && !providerActive && tierFilterEnabled(ctx) ? opts.model : null;
   const reqFamily = opts.model ? tiers.familyOf(opts.model) : null;
+  const probeCfg = cfgInt(ctx, 'proxy.parkProbeMinutes');
+  const probeMs = (typeof probeCfg === 'number' && probeCfg > 0 ? probeCfg : 15) * 60 * 1000;
+  let cachedMap = null;
+  let hardStopPct = null;
   const rows = [];
   core.listProfiles(ctx).forEach(function (e) {
     if (!opts.includeDisabled && e.enabled === false) return;
@@ -270,7 +402,40 @@ function candidateRows(ctx, opts) {
       hasKey = !!blob;
     }
     if (!hasKey) return;
-    const cd = breaker.cooldownOf(ctx, e.name, { nowMs: nowMs });
+    let cd = breaker.cooldownOf(ctx, e.name, { nowMs: nowMs });
+    if (!opts.readOnly && cd.active && RELEASE_PARK_KINDS.has(cd.kind) && cd.at !== null && nowMs - cd.at >= probeMs) {
+      let rawEntry = null;
+      if (typeof opts.readUsage === 'function') {
+        try {
+          rawEntry = opts.readUsage(e.name, ctx);
+        } catch {
+          rawEntry = null;
+        }
+      } else {
+        if (cachedMap === null) cachedMap = _cost.readUsageCache(ctx);
+        rawEntry = cachedMap[e.name] || null;
+      }
+      const reading = parseCachedReading(rawEntry, nowMs);
+      if (reading) {
+        if (hardStopPct === null) hardStopPct = _pace.settings(ctx, { env: opts.env }).hardStopPct;
+        if (readingShowsRoom(reading, cd.at, hardStopPct, opts.model)) {
+          breaker.markCooldown(ctx, e.name, 0, null, { nowMs: nowMs });
+          parkLedger(
+            ctx,
+            {
+              account: e.name,
+              kind: cd.kind,
+              action: 'released',
+              retryAfterMs: cd.retryAfterMs,
+              parkedMs: Math.max(0, nowMs - cd.at),
+              reason: 'newer usage reading below stop line',
+            },
+            nowMs,
+          );
+          cd = { active: false, remainingMs: 0, until: 0, kind: null, at: null, retryAfterMs: null };
+        }
+      }
+    }
     const mcd = reqFamily ? breaker.modelCooldownOf(ctx, e.name, reqFamily, { nowMs: nowMs }) : { active: false };
     const effectiveCoolingMs = Math.max(cd.active ? cd.remainingMs : 0, mcd.active ? mcd.remainingMs : 0);
     const effectiveKind = cd.active ? cd.kind : mcd.active ? mcd.kind : null;
@@ -345,7 +510,7 @@ function candidates(ctx, opts) {
 // filtering is off, no model was given, or every account is eligible.
 function tierBlocked(ctx, opts) {
   opts = opts || {};
-  return candidateRows(ctx, opts)
+  return candidateRows(ctx, Object.assign({}, opts, { readOnly: true }))
     .filter(function (r) {
       return r.eligible === false;
     })
@@ -558,7 +723,12 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
   const routed = proxyroutes.applyTransforms(reqInfo, routes);
   let upstreamReq = routed.info;
 
-  const list = candidates(ctx, { nowMs: clock(), model: facts.model });
+  const list = candidates(ctx, {
+    nowMs: clock(),
+    model: facts.model,
+    readUsage: opts.readUsage,
+    env: opts.env,
+  });
   if (!list.length) {
     // Distinguish "every plan refuses this model" from "nothing available".
     const blocked = tierBlocked(ctx, { nowMs: clock(), model: facts.model });
@@ -618,8 +788,9 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
       try {
         resp = await forward(up, upstreamReq);
       } catch (e) {
-        breaker.recordFailure(ctx, acct);
-        park(ctx, acct, 'server', null);
+        const atMs = clock();
+        breaker.recordFailure(ctx, acct, { nowMs: atMs });
+        park(ctx, acct, 'server', null, atMs);
         lastErr = (e && e.message) || 'network';
         failed.push(acct);
         break;
@@ -651,8 +822,9 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
       // #3: billing / credit / org-disabled is NOT a rate limit — failing over
       // would only hide a payment problem behind another account's quota.
       if (kind === 'billing') {
-        breaker.recordFailure(ctx, acct);
-        park(ctx, acct, kind, retryAfter);
+        const atMs = clock();
+        breaker.recordFailure(ctx, acct, { nowMs: atMs });
+        park(ctx, acct, kind, retryAfter, atMs);
         return commit(ctx, resp, clientRes, {
           acct: acct,
           attempts: attempts,
@@ -662,6 +834,7 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
           bodyOverride: peeked ? body : null,
           model: currentModel,
           route: decision.reason,
+          nowMs: atMs,
         });
       }
       // Traycer per-problem routing (`model_unavailable`) + `model-chain`:
@@ -694,8 +867,9 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
       }
       // Retry to the next account only while nothing has been sent to the client.
       if (RETRYABLE(resp.status) && canFailover) {
-        breaker.recordFailure(ctx, acct);
-        park(ctx, acct, kind, retryAfter);
+        const atMs = clock();
+        breaker.recordFailure(ctx, acct, { nowMs: atMs });
+        park(ctx, acct, kind, retryAfter, atMs);
         failed.push(acct);
         history.recordEvent(ctx, {
           kind: 'proxy-failover',
@@ -711,11 +885,12 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
       // that is still a FAILURE for this account's breaker (never a success),
       // otherwise a persistently rate-limited/expired sole account could never
       // trip open.
+      const atMs = clock();
       if (RETRYABLE(resp.status)) {
-        breaker.recordFailure(ctx, acct);
-        park(ctx, acct, kind, retryAfter);
+        breaker.recordFailure(ctx, acct, { nowMs: atMs });
+        park(ctx, acct, kind, retryAfter, atMs);
       } else {
-        breaker.recordSuccess(ctx, acct);
+        breaker.recordSuccess(ctx, acct, { nowMs: atMs });
         remember(acct);
       }
       return commit(ctx, resp, clientRes, {
@@ -727,6 +902,7 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
         bodyOverride: peeked ? body : null,
         model: currentModel,
         route: decision.reason,
+        nowMs: atMs,
       });
     }
   }
@@ -747,7 +923,7 @@ function commit(ctx, resp, clientRes, info) {
     if (info.kind && info.kind !== 'none') headers['x-keyflip-error-class'] = info.kind;
     if (info.model) headers['x-keyflip-model'] = headerSafe(info.model);
     if (info.route) headers['x-keyflip-route'] = headerSafe(info.route);
-    const cd = breaker.cooldownOf(ctx, info.acct);
+    const cd = breaker.cooldownOf(ctx, info.acct, { nowMs: info.nowMs });
     if (cd.active) headers['x-keyflip-cooldown'] = String(Math.ceil(cd.remainingMs / 1000));
   }
   const payload = info.bodyOverride != null ? info.bodyOverride : resp.body;
@@ -932,7 +1108,7 @@ function routeState(ctx) {
   } catch (e) {
     providerActive = false;
   }
-  const rows = candidateRows(ctx, { nowMs: nowMs });
+  const rows = candidateRows(ctx, { nowMs: nowMs, readOnly: true });
   const accounts = rows.map(function (r) {
     return {
       name: r.name,
@@ -950,7 +1126,7 @@ function routeState(ctx) {
       tierKnown: r.tier.known,
     };
   });
-  const cands = candidates(ctx, { nowMs: nowMs });
+  const cands = candidates(ctx, { nowMs: nowMs, readOnly: true });
   return {
     order: cands.map(function (r) {
       return r.name;
@@ -966,6 +1142,8 @@ function routeState(ctx) {
       priority: prio,
       providerActive: providerActive,
       maxWaitSeconds: cfgInt(ctx, 'proxy.maxWaitSeconds'),
+      maxParkSeconds: cfgInt(ctx, 'proxy.maxParkSeconds'),
+      parkProbeMinutes: cfgInt(ctx, 'proxy.parkProbeMinutes'),
       debugHeaders: debugEnabled(ctx),
       tierFilter: tierFilterEnabled(ctx),
       cooldownSeconds: {
@@ -995,7 +1173,7 @@ async function explain(ctx, sel, opts) {
     headers: sel.headers || {},
     user: sel.user || null,
   };
-  const list = candidates(ctx, { nowMs: nowMs, model: facts.model });
+  const list = candidates(ctx, { nowMs: nowMs, model: facts.model, readOnly: true });
   const skipped = tierBlocked(ctx, { nowMs: nowMs, model: facts.model });
   const decision = await proxyroutes.decide(live.routes, facts, {
     accounts: list.map(function (r) {
@@ -1029,7 +1207,7 @@ function tierState(ctx) {
   return {
     at: new Date().toISOString(),
     filter: tierFilterEnabled(ctx),
-    accounts: candidateRows(ctx, {}).map(function (r) {
+    accounts: candidateRows(ctx, { readOnly: true }).map(function (r) {
       return {
         name: r.name,
         active: r.active,

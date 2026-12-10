@@ -8,6 +8,7 @@ import * as breaker from '../src/breaker.js';
 import * as config from '../src/config.js';
 import * as core from '../src/core.js';
 import * as profiles from '../src/profiles.js';
+import * as ledger from '../src/ledger.js';
 import { makeCtx, writeClaude } from './helpers.js';
 import _http from 'http';
 
@@ -785,4 +786,277 @@ test('classify detects model_unavailable on 400/404 model not found errors', fun
     ),
     'none',
   );
+});
+
+// ---- proxy park cap (FAB-2529) and early release on fresh reading (FAB-2528) ----
+
+const T0 = Date.parse('2026-12-05T10:00:00Z');
+const MIN = 60 * 1000;
+const HOUR = 60 * MIN;
+
+test('proxy.maxParkSeconds and proxy.parkProbeMinutes config keys have expected defaults and bounds', function () {
+  const ctx = makeCtx();
+  const desc = config.describe();
+  assert.strictEqual(desc['proxy.maxParkSeconds'].type, 'int');
+  assert.strictEqual(desc['proxy.maxParkSeconds'].default, 1800);
+  assert.strictEqual(desc['proxy.maxParkSeconds'].min, 0);
+  assert.strictEqual(desc['proxy.maxParkSeconds'].max, 86400);
+  assert.ok(desc['proxy.maxParkSeconds'].help.length > 0);
+  assert.strictEqual(config.get(ctx, 'proxy.maxParkSeconds'), 1800);
+
+  assert.strictEqual(desc['proxy.parkProbeMinutes'].type, 'int');
+  assert.strictEqual(desc['proxy.parkProbeMinutes'].default, 15);
+  assert.strictEqual(desc['proxy.parkProbeMinutes'].min, 1);
+  assert.strictEqual(desc['proxy.parkProbeMinutes'].max, 1440);
+  assert.ok(desc['proxy.parkProbeMinutes'].help.length > 0);
+  assert.strictEqual(config.get(ctx, 'proxy.parkProbeMinutes'), 15);
+});
+
+test('a 429 with a 6 h Retry-After parks for 30 min (default cap), keeps retryAfterMs, and logs proxy.park capped', async function () {
+  const ctx = twoAccounts(); // b active, then a
+  const secretToken = 'sk-ant-oat01-SecretToken1234567890';
+  const out = await send(
+    ctx,
+    async function (up) {
+      if (up.authVal === 'Bearer TB') {
+        return {
+          status: 429,
+          headers: { 'retry-after': '21600', 'x-secret': 'topsecret' },
+          body: Buffer.from('rate limited ' + secretToken),
+        };
+      }
+      return ok('{"ok":true}');
+    },
+    {
+      now: function () {
+        return T0;
+      },
+    },
+  );
+  assert.strictEqual(out.res.statusCode, 200);
+  assert.strictEqual(out.r.account, 'a');
+
+  const raw = breaker.readAll(ctx).b;
+  assert.strictEqual(raw.cooldownAt, T0);
+  assert.strictEqual(raw.cooldownUntil, T0 + 30 * MIN);
+  assert.strictEqual(raw.retryAfterMs, 6 * HOUR);
+
+  const cd = breaker.cooldownOf(ctx, 'b', { nowMs: T0 });
+  assert.strictEqual(cd.active, true);
+  assert.strictEqual(cd.remainingMs, 30 * MIN);
+  assert.strictEqual(cd.at, T0);
+  assert.strictEqual(cd.retryAfterMs, 6 * HOUR);
+
+  const evs = ledger.query(ctx, { kind: 'proxy.park', nowMs: T0 });
+  assert.strictEqual(evs.length, 1);
+  assert.strictEqual(evs[0].account, 'b');
+  assert.strictEqual(evs[0].surface, 'proxy');
+  assert.strictEqual(evs[0].result, 'capped');
+  assert.match(evs[0].reason, /kind=throttled/);
+  assert.match(evs[0].reason, /action=capped/);
+  assert.match(evs[0].reason, /retryAfterMs=21600000/);
+  assert.match(evs[0].reason, /parkedMs=1800000/);
+  const serialized = JSON.stringify(evs[0]);
+  assert.ok(serialized.indexOf(secretToken) === -1);
+  assert.ok(serialized.indexOf('topsecret') === -1);
+  assert.ok(serialized.indexOf('rate limited') === -1);
+});
+
+test('proxy.maxParkSeconds 0 keeps the 6 h park, and auth/billing cooldowns stay uncapped', async function () {
+  const ctx = twoAccounts();
+  config.set(ctx, 'proxy.maxParkSeconds', 0);
+  const out = await send(
+    ctx,
+    async function (up) {
+      if (up.authVal === 'Bearer TB') {
+        return { status: 429, headers: { 'retry-after': '21600' }, body: Buffer.from('busy') };
+      }
+      return ok('{"ok":true}');
+    },
+    {
+      now: function () {
+        return T0;
+      },
+    },
+  );
+  assert.strictEqual(out.res.statusCode, 200);
+  const cd = breaker.cooldownOf(ctx, 'b', { nowMs: T0 });
+  assert.strictEqual(cd.remainingMs, 6 * HOUR);
+  assert.strictEqual(cd.retryAfterMs, 6 * HOUR);
+  assert.strictEqual(ledger.query(ctx, { kind: 'proxy.park', nowMs: T0 }).length, 0);
+
+  config.set(ctx, 'proxy.maxParkSeconds', 60);
+  assert.strictEqual(proxy.cooldownMsFor(ctx, 'auth', null), 900 * 1000);
+  assert.strictEqual(proxy.cooldownMsFor(ctx, 'billing', 6 * HOUR), 6 * HOUR);
+  assert.strictEqual(proxy.cooldownMsFor(ctx, 'overloaded', 6 * HOUR), 60 * 1000);
+});
+
+test('quota and throttled parks release after 15 min on a newer reading with room; auth/billing do not', async function () {
+  const ctx = twoAccounts(); // b active, then a
+  breaker.markCooldown(ctx, 'b', 4 * HOUR, 'quota', { nowMs: T0 });
+  const readUsage = function () {
+    return { status: 'ok', usage: { sevenDay: { pct: 20 }, fiveHour: { pct: 15 } }, readAt: T0 + 5 * MIN };
+  };
+
+  // Before 15 min: b stays parked and no event is written.
+  const before = proxy.candidates(ctx, { nowMs: T0 + 10 * MIN, readUsage: readUsage, env: {} });
+  assert.deepStrictEqual(names(before), ['a']);
+  assert.strictEqual(breaker.cooldownOf(ctx, 'b', { nowMs: T0 + 10 * MIN }).active, true);
+  assert.strictEqual(ledger.query(ctx, { kind: 'proxy.park', nowMs: T0 + 10 * MIN }).length, 0);
+
+  // After 15 min: next pick releases b and routes to b.
+  const seen = [];
+  const out = await send(
+    ctx,
+    async function (up) {
+      seen.push(up.authVal);
+      return ok('{"ok":true}');
+    },
+    {
+      now: function () {
+        return T0 + 16 * MIN;
+      },
+      readUsage: readUsage,
+      env: {},
+    },
+  );
+  assert.deepStrictEqual(seen, ['Bearer TB']);
+  assert.strictEqual(out.r.account, 'b');
+  assert.strictEqual(breaker.cooldownOf(ctx, 'b', { nowMs: T0 + 16 * MIN }).active, false);
+
+  const evs = ledger.query(ctx, { kind: 'proxy.park', nowMs: T0 + 16 * MIN });
+  assert.strictEqual(evs.length, 1);
+  assert.strictEqual(evs[0].account, 'b');
+  assert.strictEqual(evs[0].result, 'released');
+  assert.match(evs[0].reason, /kind=quota/);
+  assert.match(evs[0].reason, /action=released/);
+  assert.match(evs[0].reason, /parkedMs=960000/);
+
+  // Throttled park with retryAfterMs is also released after 15 min.
+  const t2 = T0 + HOUR;
+  breaker.markCooldown(ctx, 'b', 30 * MIN, 'throttled', { nowMs: t2, retryAfterMs: 6 * HOUR });
+  const releasedThrottled = proxy.candidates(ctx, {
+    nowMs: t2 + 16 * MIN,
+    readUsage: function () {
+      return { status: 'ok', usage: { sevenDay: { pct: 20 }, fiveHour: { pct: 15 } }, readAt: t2 + 5 * MIN };
+    },
+    env: {},
+  });
+  assert.deepStrictEqual(names(releasedThrottled), ['b', 'a']);
+  const evs2 = ledger.query(ctx, { kind: 'proxy.park', nowMs: t2 + 16 * MIN });
+  assert.strictEqual(evs2.length, 2);
+  assert.match(evs2[1].reason, /kind=throttled/);
+  assert.match(evs2[1].reason, /retryAfterMs=21600000/);
+
+  // auth and billing parks are never released early by a fresh reading.
+  const t3 = T0 + 2 * HOUR;
+  breaker.markCooldown(ctx, 'b', 2 * HOUR, 'auth', { nowMs: t3 });
+  assert.deepStrictEqual(
+    names(
+      proxy.candidates(ctx, {
+        nowMs: t3 + 20 * MIN,
+        readUsage: function () {
+          return { status: 'ok', usage: { sevenDay: { pct: 5 } }, readAt: t3 + 5 * MIN };
+        },
+        env: {},
+      }),
+    ),
+    ['a'],
+  );
+  breaker.markCooldown(ctx, 'b', 0, null, { nowMs: t3 + 20 * MIN });
+  breaker.markCooldown(ctx, 'b', 2 * HOUR, 'billing', { nowMs: t3 });
+  assert.deepStrictEqual(
+    names(
+      proxy.candidates(ctx, {
+        nowMs: t3 + 20 * MIN,
+        readUsage: function () {
+          return { status: 'ok', usage: { sevenDay: { pct: 5 } }, readAt: t3 + 5 * MIN };
+        },
+        env: {},
+      }),
+    ),
+    ['a'],
+  );
+});
+
+test('default .usage-cache.json reader releases a quota park when readUsage is omitted', function () {
+  const ctx = twoAccounts();
+  breaker.markCooldown(ctx, 'b', 4 * HOUR, 'quota', { nowMs: T0 });
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.usage-cache.json'),
+    JSON.stringify({
+      b: {
+        status: 'ok',
+        at: T0 + 5 * MIN,
+        usage: { sevenDay: { pct: 10 }, fiveHour: { pct: 10 } },
+      },
+    }),
+  );
+  const cands = proxy.candidates(ctx, { nowMs: T0 + 16 * MIN, env: {} });
+  assert.deepStrictEqual(names(cands), ['b', 'a']);
+  assert.strictEqual(breaker.cooldownOf(ctx, 'b', { nowMs: T0 + 16 * MIN }).active, false);
+});
+
+test('a reading before the park, at the stop line, or missing never releases the park', function () {
+  const ctx = twoAccounts();
+  breaker.markCooldown(ctx, 'b', 4 * HOUR, 'quota', { nowMs: T0 });
+
+  // Reading taken BEFORE the park (or AT the exact park timestamp) never releases.
+  for (const readAt of [T0 - 5 * MIN, T0]) {
+    const cands = proxy.candidates(ctx, {
+      nowMs: T0 + 20 * MIN,
+      readUsage: function () {
+        return { status: 'ok', usage: { sevenDay: { pct: 10 }, fiveHour: { pct: 10 } }, readAt: readAt };
+      },
+      env: {},
+    });
+    assert.deepStrictEqual(names(cands), ['a']);
+  }
+
+  // Reading AFTER the park at weekly stop line (98), 5h stop line (100), or gated model pool (weekly:opus 100).
+  for (const usageObj of [
+    { sevenDay: { pct: 98 }, fiveHour: { pct: 10 } },
+    { sevenDay: { pct: 10 }, fiveHour: { pct: 100 } },
+    { sevenDay: { pct: 10 }, fiveHour: { pct: 10 }, sevenDayOpus: { pct: 100 } },
+  ]) {
+    const cands = proxy.candidates(ctx, {
+      nowMs: T0 + 20 * MIN,
+      model: 'claude-opus-4-6',
+      readUsage: function () {
+        return { status: 'ok', usage: usageObj, readAt: T0 + 5 * MIN };
+      },
+      env: {},
+    });
+    assert.deepStrictEqual(names(cands), ['a']);
+  }
+
+  // Missing / unreadable / throwing usage reader keeps the park until its end.
+  for (const badReader of [
+    function () {
+      return null;
+    },
+    function () {
+      return { status: 'unsupported', usage: null };
+    },
+    function () {
+      throw new Error('cache unreadable');
+    },
+  ]) {
+    const cands = proxy.candidates(ctx, { nowMs: T0 + 20 * MIN, readUsage: badReader, env: {} });
+    assert.deepStrictEqual(names(cands), ['a']);
+  }
+
+  assert.strictEqual(breaker.cooldownOf(ctx, 'b', { nowMs: T0 + 20 * MIN }).active, true);
+  assert.strictEqual(ledger.query(ctx, { kind: 'proxy.park', nowMs: T0 + 20 * MIN }).length, 0);
+  // Once the park's own end passes, it expires naturally.
+  assert.deepStrictEqual(names(proxy.candidates(ctx, { nowMs: T0 + 4 * HOUR + 1, env: {} })), ['b', 'a']);
+});
+
+test('markCooldown never shortens an existing cooldown on a new 429', function () {
+  const ctx = twoAccounts();
+  breaker.markCooldown(ctx, 'b', 30 * MIN, 'throttled', { nowMs: T0, retryAfterMs: 6 * HOUR });
+  breaker.markCooldown(ctx, 'b', 60 * 1000, 'throttled', { nowMs: T0 + 1000 });
+  const cd = breaker.cooldownOf(ctx, 'b', { nowMs: T0 + 1000 });
+  assert.strictEqual(cd.until, T0 + 30 * MIN);
+  assert.strictEqual(cd.retryAfterMs, 6 * HOUR);
 });

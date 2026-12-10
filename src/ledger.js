@@ -46,6 +46,7 @@ const KINDS = [
   'daemon.stop',
   'daemon.part',
   'agent.summary',
+  'proxy.park',
 ];
 const FIELDS = ['ts', 'kind', 'tool', 'account', 'surface', 'owner', 'job_id', 'pid', 'result', 'reason'];
 const KEEP_MONTHS = 12;
