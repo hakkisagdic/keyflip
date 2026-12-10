@@ -1702,6 +1702,51 @@ test('MCP: keyflip_enable, keyflip_disable, keyflip_launch_cmd, and keyflip_cli_
     confirm: true,
   });
   assert.strictEqual(rem.removed.removed, 'moon');
+
+  // Verify droid/amp/kilocode in launch_cmd, cli_surface tools, and migrate_export agent_ids schema
+  const droidLaunch = await toolByName('keyflip_launch_cmd').run(ctx, { account: 'work', surface: 'droid' });
+  assert.strictEqual(droidLaunch.configEnv, 'FACTORY_HOME');
+  const ampLaunch = await toolByName('keyflip_launch_cmd').run(ctx, { account: 'work', surface: 'amp' });
+  assert.strictEqual(ampLaunch.configEnv, 'AMP_HOME');
+  const kiloLaunch = await toolByName('keyflip_launch_cmd').run(ctx, { account: 'work', surface: 'kilocode' });
+  assert.strictEqual(kiloLaunch.configEnv, 'KILOCODE_HOME');
+
+  [
+    'keyflip_cli_surface',
+    'keyflip_cli_surface_capture',
+    'keyflip_cli_surface_switch',
+    'keyflip_cli_surface_remove',
+  ].forEach(function (name) {
+    const surfaceEnum = toolByName(name).inputSchema.properties.surface.enum;
+    assert.ok(
+      surfaceEnum.includes('droid') && surfaceEnum.includes('amp') && surfaceEnum.includes('kilocode'),
+      name + ' enum includes droid/amp/kilocode',
+    );
+  });
+
+  const migSchema = toolByName('keyflip_migrate_export').inputSchema.properties.agent_ids.items.enum;
+  assert.ok(
+    migSchema.includes('droid') &&
+      migSchema.includes('amp') &&
+      migSchema.includes('kilocode') &&
+      migSchema.includes('windsurf') &&
+      migSchema.includes('kiro'),
+  );
+
+  fs.mkdirSync(path.join(ctx.home, '.factory'), { recursive: true });
+  fs.writeFileSync(
+    path.join(ctx.home, '.factory', 'auth.json'),
+    JSON.stringify({ token: 'droid-SECRET', email: 'dev@factory.ai' }),
+  );
+  const capDroid = await toolByName('keyflip_cli_surface_capture').run(ctx, {
+    surface: 'droid',
+    name: 'factory-dev',
+    confirm: true,
+  });
+  assert.strictEqual(capDroid.account.slug, 'factory-dev');
+  const stDroid = await toolByName('keyflip_cli_surface').run(ctx, { surface: 'droid' });
+  assert.strictEqual(stDroid.signedIn, true);
+  assert.doesNotMatch(JSON.stringify(stDroid), /droid-SECRET/);
 });
 
 test('MCP keyflip_browser_sync: described as a restart, and without confirm it touches nothing', async function () {
