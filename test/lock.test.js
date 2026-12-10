@@ -3,9 +3,13 @@ import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
+import { fileURLToPath } from 'url';
 import * as lock from '../src/lock.js';
+import * as profiles from '../src/profiles.js';
 import { pidAlive } from '../src/pid.js';
-import { tmpdir } from './helpers.js';
+import { tmpdir, makeCtx, homeEnv } from './helpers.js';
+
+const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 
 test('acquire creates the lock and release removes it', async function () {
   const dir = tmpdir();
@@ -122,4 +126,77 @@ test('pidAlive: EPERM means alive but not ours', function () {
   } finally {
     process.kill = real;
   }
+});
+
+test('isBusy and busyMessage format ELOCKED cleanly', function () {
+  assert.strictEqual(lock.EXIT_TEMPFAIL, 75);
+  assert.strictEqual(lock.isBusy(null), false);
+  assert.strictEqual(lock.isBusy(new Error('boom')), false);
+  const err = new Error('locked');
+  // @ts-ignore
+  err.code = 'ELOCKED';
+  // @ts-ignore
+  err.waitedMs = 60000;
+  assert.strictEqual(lock.isBusy(err), true);
+  const msg = lock.busyMessage('pace note', err);
+  assert.strictEqual(msg, 'pace note is busy (another keyflip held the lock for 60 s); nothing was changed, try again');
+  assert.ok(!/\n/.test(msg));
+  assert.strictEqual(
+    lock.busyMessage('parallel session', err, { waitedMs: 200 }),
+    'parallel session is busy (another keyflip held the lock for 0.2 s); nothing was changed, try again',
+  );
+  // @ts-ignore
+  delete err.waitedMs;
+  assert.strictEqual(
+    lock.busyMessage('pace clear', err),
+    'pace clear is busy (another keyflip held the lock); nothing was changed, try again',
+  );
+});
+
+test('keyflip run <account> with the general lock held exits 75 and starts nothing', async function () {
+  const home = tmpdir();
+  const ctx = makeCtx({ home: home });
+  const cred = JSON.stringify({
+    claudeAiOauth: { accessToken: 'at-alice', refreshToken: 'rt-alice', expiresAt: Date.now() + 86400000 },
+  });
+  fs.mkdirSync(ctx.claudeDir, { recursive: true });
+  fs.writeFileSync(ctx.credsFilePath, cred, { mode: 0o600 });
+  fs.mkdirSync(path.join(ctx.configDir, 'creds'), { recursive: true });
+  profiles.write(ctx.configDir, { name: 'alice', oauthAccount: { emailAddress: 'alice@example.test' } });
+  fs.writeFileSync(path.join(ctx.configDir, 'creds', 'alice.cred'), cred, { mode: 0o600 });
+
+  const marker = path.join(home, 'claude-ran');
+  const fakeBin = path.join(home, 'fake-claude.sh');
+  fs.writeFileSync(fakeBin, '#!/bin/sh\ntouch ' + JSON.stringify(marker) + '\n', { mode: 0o755 });
+
+  const held = await lock.acquire(ctx.configDir);
+  let res;
+  try {
+    res = await new Promise(function (resolve) {
+      const env = Object.assign(homeEnv(home), {
+        KEYFLIP_VCS: 'off',
+        KEYFLIP_TEST_OFFLINE: '1',
+        KEYFLIP_RUN_LOCK_WAIT_MS: '200',
+        KEYFLIP_CLAUDE_BIN: fakeBin,
+      });
+      const child = spawn(process.execPath, [BIN, 'run', 'alice', '-y', '--', '--version'], {
+        cwd: home,
+        env: env,
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d));
+      child.stderr.on('data', (d) => (stderr += d));
+      child.on('exit', (status) => resolve({ status: status, stdout: stdout, stderr: stderr }));
+    });
+  } finally {
+    held.release();
+  }
+
+  assert.strictEqual(res.status, 75, 'expected exit 75, got ' + res.status + ' / ' + res.stderr);
+  const lines = res.stderr.trim().split('\n');
+  assert.strictEqual(lines.length, 1, 'one stderr line: ' + JSON.stringify(res.stderr));
+  assert.match(lines[0], /parallel session is busy \(another keyflip held the lock for .* s\); nothing was changed, try again/);
+  assert.ok(!fs.existsSync(marker), 'claude binary was never started');
+  assert.ok(!fs.existsSync(path.join(ctx.configDir, 'sessions', 'alice')), 'session dir was never created');
 });

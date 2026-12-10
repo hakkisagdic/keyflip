@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
 import * as usage from '../src/usage.js';
-import { makeCtx } from './helpers.js';
+import * as lock from '../src/lock.js';
+import { makeCtx, writeClaude } from './helpers.js';
 import * as _config from '../src/config.js';
+import * as profiles from '../src/profiles.js';
+import * as identity from '../src/identity.js';
 
 function apiFetch(fiveHour, sevenDay, calls) {
   return async function (url, opts) {
@@ -119,8 +124,13 @@ test('a 429 (endpoint throttle) surfaces as throttled/unknown — never auto-ski
 
 test('the active account uses the LIVE credential for usage (liveFor)', async function () {
   const ctx = makeCtx();
-  ctx.store.setLive(blobWithToken('LIVE-TOK'));
-  ctx.store.setProfile('me', blobWithToken('STALE-TOK'));
+  profiles.write(ctx.configDir, {
+    name: 'me',
+    email: 'me@example.test',
+    oauthAccount: { emailAddress: 'me@example.test', accountUuid: 'acct-me' },
+  });
+  ctx.store.setLive(JSON.stringify({ claudeAiOauth: { accessToken: 'LIVE-TOK', refreshToken: 'RT-ME' } }));
+  ctx.store.setProfile('me', JSON.stringify({ claudeAiOauth: { accessToken: 'STALE-TOK', refreshToken: 'RT-ME' } }));
   const seen = [];
   const f = async function (url, opts) {
     seen.push(opts.headers.Authorization);
@@ -214,4 +224,147 @@ test('usageForProfiles retains lastGood across transient 429/error but clears on
   });
   assert.strictEqual(r3.a.status, 'expired');
   assert.strictEqual(r3.a.lastGood, null, 'lastGood cleared on 401');
+});
+
+test('usageForProfiles degrades to pending with lastGood preserved when usage lock is held', async function () {
+  const ctx = makeCtx();
+  ctx.store.setProfile('a', blobWithToken('TOK-A'));
+  const NOW = 1800000000000;
+  let fetchCalls = 0;
+
+  const r1 = await usage.usageForProfiles(ctx, ['a'], {
+    fetch: apiFetch(25, 10),
+    nowMs: NOW,
+    cacheTtlMs: 1000,
+  });
+  assert.strictEqual(r1.a.status, 'ok');
+
+  const held = await lock.acquire(ctx.configDir, { resource: 'usage' });
+  let r2;
+  try {
+    r2 = await usage.usageForProfiles(ctx, ['a'], {
+      fetch: async function () {
+        fetchCalls++;
+        return { ok: true, json: async () => ({ five_hour: { utilization: 99 } }) };
+      },
+      nowMs: NOW + 5000,
+      cacheTtlMs: 1000,
+      lockTimeoutMs: 150,
+    });
+  } finally {
+    held.release();
+  }
+
+  assert.strictEqual(fetchCalls, 0, 'does not poll without the usage lock');
+  assert.strictEqual(r2.a.status, 'pending');
+  assert.strictEqual(r2.a.usage, null);
+  assert.ok(r2.a.lastGood, 'lastGood preserved on lock timeout');
+  assert.strictEqual(usage.headroom(r2.a.lastGood), 75);
+});
+
+test('liveFor label-mismatch: live token = beta, label = alpha -> alpha gets label-mismatch and never caches beta reading', async function () {
+  const NOW = 1800000000000;
+  for (const alphaHasCopy of [false, true]) {
+    const ctx = makeCtx();
+    profiles.write(ctx.configDir, {
+      name: 'alpha',
+      email: 'alpha@example.test',
+      oauthAccount: { emailAddress: 'alpha@example.test', accountUuid: 'acct-alpha' },
+    });
+    profiles.write(ctx.configDir, {
+      name: 'beta',
+      email: 'beta@example.test',
+      oauthAccount: { emailAddress: 'beta@example.test', accountUuid: 'acct-beta' },
+    });
+    const betaBlob = JSON.stringify({
+      claudeAiOauth: { accessToken: 'TOK-BETA', refreshToken: 'RT-BETA', scopes: ['user:inference'] },
+    });
+    ctx.store.setProfile('beta', betaBlob);
+    identity.noteSaved(ctx, 'beta', betaBlob);
+    ctx.store.setLive(betaBlob);
+    if (alphaHasCopy) ctx.store.setProfile('alpha', betaBlob);
+    writeClaude(ctx, { oauthAccount: { emailAddress: 'alpha@example.test', accountUuid: 'acct-alpha' } });
+
+    const seen = [];
+    const f = async function (url, opts) {
+      seen.push(opts.headers.Authorization);
+      return {
+        ok: true,
+        status: 200,
+        json: async function () {
+          return { five_hour: { utilization: 10 }, seven_day: { utilization: 5 } };
+        },
+      };
+    };
+
+    const res = await usage.usageForProfiles(ctx, ['alpha', 'beta'], {
+      fetch: f,
+      nowMs: NOW,
+      liveFor: 'alpha',
+      lock: false,
+    });
+    assert.strictEqual(res.alpha.status, 'label-mismatch');
+    assert.strictEqual(res.alpha.reason, 'unreadable (label does not match the live login)');
+    assert.strictEqual(res.alpha.usage, null);
+    assert.strictEqual(res.alpha.headroom, null);
+    assert.strictEqual(res.alpha.lastGood, null);
+    assert.strictEqual(res.beta.status, 'ok');
+    assert.strictEqual(res.beta.usage.sevenDay.pct, 5);
+    assert.deepStrictEqual(seen, ['Bearer TOK-BETA'], 'fetch only called for beta, never for alpha');
+
+    const cache = JSON.parse(fs.readFileSync(path.join(ctx.configDir, '.usage-cache.json'), 'utf8'));
+    assert.strictEqual('alpha' in cache, false, 'no cache entry stored under alpha');
+    assert.strictEqual(cache.beta.fp, usage.tokenFp('TOK-BETA'));
+  }
+});
+
+test('usageForProfiles drops a cached reading for alpha whose fp belongs to beta (never served, never lastGood)', async function () {
+  const ctx = makeCtx();
+  const NOW = 1800000000000;
+  profiles.write(ctx.configDir, {
+    name: 'alpha',
+    email: 'alpha@example.test',
+    oauthAccount: { emailAddress: 'alpha@example.test', accountUuid: 'acct-alpha' },
+  });
+  profiles.write(ctx.configDir, {
+    name: 'beta',
+    email: 'beta@example.test',
+    oauthAccount: { emailAddress: 'beta@example.test', accountUuid: 'acct-beta' },
+  });
+  ctx.store.setProfile('alpha', blobWithToken('TOK-ALPHA-DEAD'));
+  ctx.store.setProfile('beta', blobWithToken('TOK-BETA'));
+  const betaReading = usage.parseUsage({
+    five_hour: { utilization: 2, resets_at: '2026-12-14T01:00:00Z' },
+    seven_day: { utilization: 4, resets_at: '2026-12-14T01:00:00Z' },
+  });
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.usage-cache.json'),
+    JSON.stringify({
+      alpha: {
+        at: NOW - 5000,
+        status: 'ok',
+        source: 'headers',
+        fp: usage.tokenFp('TOK-BETA'),
+        usage: betaReading,
+        lastGood: betaReading,
+        lastGoodAt: NOW - 5000,
+      },
+    }),
+  );
+
+  let calls = 0;
+  const f429 = async function () {
+    calls++;
+    return { ok: false, status: 429, headers: { get: () => null } };
+  };
+  const res = await usage.usageForProfiles(ctx, ['alpha'], {
+    fetch: f429,
+    nowMs: NOW,
+    cacheTtlMs: 60000,
+    lock: false,
+  });
+  assert.strictEqual(calls, 1, 'poisoned cache entry was dropped, so alpha was re-checked');
+  assert.strictEqual(res.alpha.usage, null);
+  assert.strictEqual(res.alpha.lastGood, null, 'foreign entry must not survive as lastGood');
+  assert.strictEqual(usage.cachedUsedPct(ctx, 'alpha', NOW), null);
 });

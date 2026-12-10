@@ -6,6 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as bs from '../src/browserswitch.js';
+import * as browser from '../src/browser.js';
 
 const ORG = { gmail: 'org-gmail', yahoo: 'org-yahoo' };
 
@@ -319,4 +320,279 @@ test('status() shows Chrome account and "not rotated" (never on the gateway)', f
   const stOut = bs.status({ platform: 'darwin', configDir: dir, home: dir }, { browser: out.br });
   assert.strictEqual(stOut.chrome.signedIn, false);
   assert.strictEqual(stOut.summary, 'Chrome: not signed in (not rotated)');
+});
+
+test('align() with verify returning 403 skips browser as stale-session and marks snapshot stale without deleting it', async function () {
+  const dir = configDir();
+  const snapDir = path.join(dir, 'browser-sessions');
+  fs.mkdirSync(snapDir, { recursive: true });
+  fs.writeFileSync(path.join(snapDir, 'gmail__chrome.sql'), 'SQL-GMAIL');
+  let restored = false;
+  const f = fakeBrowser({
+    running: false,
+    jar: signedInAs('yahoo'),
+    snapshots: { gmail: 'SQL-GMAIL' },
+  });
+  const origRead = f.br.readClaudeCookies;
+  f.br.readClaudeCookies = function () {
+    return restored ? signedInAs('gmail') : origRead();
+  };
+  const origRestore = f.br.restoreClaudeCookies;
+  f.br.restoreClaudeCookies = function (bb, sql) {
+    restored = true;
+    return origRestore(bb, sql);
+  };
+
+  let verifyCalls = 0;
+  const res = await bs.align({ platform: 'darwin', configDir: dir, home: dir }, 'gmail', {
+    browser: f.br,
+    run: f.run,
+    sleep: noSleep,
+    verify: async function () {
+      verifyCalls++;
+      throw Object.assign(new Error('403 Forbidden'), { status: 403 });
+    },
+  });
+  assert.strictEqual(verifyCalls, 1);
+  assert.deepStrictEqual(res.synced, []);
+  assert.deepStrictEqual(res.skipped, [{ browser: 'Chrome', reason: 'stale-session' }]);
+  assert.deepStrictEqual(res.unverified, []);
+
+  assert.ok(fs.existsSync(path.join(snapDir, 'gmail__chrome.sql')), 'snapshot SQL is preserved');
+  const meta = browser.readSessionMeta(dir, 'gmail', 'chrome');
+  assert.ok(meta && meta.stale === true, 'snapshot marked stale in sidecar');
+  assert.strictEqual(meta.reason, 'stale-session');
+  const rawMeta = fs.readFileSync(browser.sessionMetaPath(dir, 'gmail', 'chrome'), 'utf8');
+  assert.ok(!rawMeta.includes('sk-redacted') && !rawMeta.includes('gmail@example.com') && !rawMeta.includes(ORG.gmail));
+
+  // Next switch from yahoo sees stale sidecar and skips immediately without restoring again.
+  restored = false;
+  f.calls.restored.length = 0;
+  const r2 = await bs.align({ platform: 'darwin', configDir: dir, home: dir }, 'gmail', {
+    browser: f.br,
+    run: f.run,
+    sleep: noSleep,
+    verify: async function () {
+      throw new Error('should not be called for already-stale snapshot');
+    },
+  });
+  assert.deepStrictEqual(r2.skipped, [{ browser: 'Chrome', reason: 'stale-session' }]);
+  assert.deepStrictEqual(f.calls.restored, []);
+
+  // Re-capturing the session clears the stale sidecar.
+  const tmpCookieDb = path.join(dir, 'Cookies');
+  fs.writeFileSync(tmpCookieDb, 'sqlite');
+  const saved = browser.saveSession(
+    dir,
+    'gmail',
+    { id: 'chrome', name: 'Chrome', cookies: tmpCookieDb },
+    {
+      run: function () {
+        return { code: 0, stdout: "INSERT INTO cookies VALUES('claude.ai','sessionKey',X'aa');" };
+      },
+    },
+  );
+  assert.strictEqual(saved, true);
+  assert.strictEqual(browser.readSessionMeta(dir, 'gmail', 'chrome'), null);
+});
+
+test('align() with verify returning /login redirect marks snapshot stale-session', async function () {
+  const dir = configDir();
+  const f = fakeBrowser({
+    running: false,
+    jar: signedInAs('yahoo'),
+    snapshots: { gmail: 'SQL-GMAIL' },
+  });
+  let restored = false;
+  f.br.readClaudeCookies = function () {
+    return restored ? signedInAs('gmail') : signedInAs('yahoo');
+  };
+  const origRestore = f.br.restoreClaudeCookies;
+  f.br.restoreClaudeCookies = function (bb, sql) {
+    restored = true;
+    return origRestore(bb, sql);
+  };
+  const res = await bs.align({ platform: 'darwin', configDir: dir, home: dir }, 'gmail', {
+    browser: f.br,
+    run: f.run,
+    sleep: noSleep,
+    fetch: async function () {
+      return {
+        status: 302,
+        ok: false,
+        headers: {
+          get: function (h) {
+            return h.toLowerCase() === 'location' ? 'https://claude.ai/login' : null;
+          },
+        },
+      };
+    },
+  });
+  assert.deepStrictEqual(res.synced, []);
+  assert.deepStrictEqual(res.skipped, [{ browser: 'Chrome', reason: 'stale-session' }]);
+  assert.strictEqual(browser.readSessionMeta(dir, 'gmail', 'chrome').stale, true);
+});
+
+test('align() with good snapshot verifies via default chat.api path and stays in synced', async function () {
+  const dir = configDir();
+  const f = fakeBrowser({
+    running: true,
+    jar: signedInAs('yahoo'),
+    snapshots: { gmail: 'SQL-GMAIL' },
+  });
+  let restored = false;
+  f.br.readClaudeCookies = function () {
+    return restored ? signedInAs('gmail') : signedInAs('yahoo');
+  };
+  const origRestore = f.br.restoreClaudeCookies;
+  f.br.restoreClaudeCookies = function (bb, sql) {
+    restored = true;
+    return origRestore(bb, sql);
+  };
+  const seen = [];
+  const res = await bs.align({ platform: 'darwin', configDir: dir, home: dir }, 'gmail', {
+    browser: f.br,
+    run: f.run,
+    sleep: noSleep,
+    explicit: true,
+    fetch: async function (url, init) {
+      seen.push({ url: url, cookie: init && init.headers && init.headers.cookie, redirect: init && init.redirect });
+      return {
+        status: 200,
+        ok: true,
+        json: async function () {
+          return [{ uuid: ORG.gmail, name: 'Gmail Org' }];
+        },
+      };
+    },
+  });
+  assert.deepStrictEqual(res.synced, ['Chrome']);
+  assert.deepStrictEqual(res.skipped, []);
+  assert.deepStrictEqual(res.unverified, []);
+  assert.strictEqual(seen.length, 1);
+  assert.strictEqual(seen[0].url, 'https://claude.ai/api/organizations');
+  assert.strictEqual(seen[0].redirect, 'manual');
+  assert.strictEqual(browser.readSessionMeta(dir, 'gmail', 'chrome'), null);
+});
+
+test('align() with wrong org puts browser in skipped with wrong-org and marks snapshot stale', async function () {
+  const dir = configDir();
+  const f = fakeBrowser({
+    running: false,
+    jar: signedInAs('yahoo'),
+    snapshots: { gmail: 'SQL-GMAIL' },
+  });
+  let restored = false;
+  f.br.readClaudeCookies = function () {
+    return restored ? signedInAs('gmail') : signedInAs('yahoo');
+  };
+  const origRestore = f.br.restoreClaudeCookies;
+  f.br.restoreClaudeCookies = function (bb, sql) {
+    restored = true;
+    return origRestore(bb, sql);
+  };
+  const res = await bs.align({ platform: 'darwin', configDir: dir, home: dir }, 'gmail', {
+    browser: f.br,
+    run: f.run,
+    sleep: noSleep,
+    verify: async function () {
+      return [{ uuid: ORG.yahoo, name: 'Wrong Org' }];
+    },
+  });
+  assert.deepStrictEqual(res.synced, []);
+  assert.deepStrictEqual(res.skipped, [{ browser: 'Chrome', reason: 'wrong-org' }]);
+  assert.deepStrictEqual(res.unverified, []);
+  const meta = browser.readSessionMeta(dir, 'gmail', 'chrome');
+  assert.strictEqual(meta.stale, true);
+  assert.strictEqual(meta.reason, 'wrong-org');
+});
+
+test('align() on network error or timeout records unverified without marking snapshot stale', async function () {
+  const dir = configDir();
+  const f = fakeBrowser({
+    running: false,
+    jar: signedInAs('yahoo'),
+    snapshots: { gmail: 'SQL-GMAIL' },
+  });
+  let restored = false;
+  f.br.readClaudeCookies = function () {
+    return restored ? signedInAs('gmail') : signedInAs('yahoo');
+  };
+  const origRestore = f.br.restoreClaudeCookies;
+  f.br.restoreClaudeCookies = function (bb, sql) {
+    restored = true;
+    return origRestore(bb, sql);
+  };
+  const res = await bs.align({ platform: 'darwin', configDir: dir, home: dir }, 'gmail', {
+    browser: f.br,
+    run: f.run,
+    sleep: noSleep,
+    verify: async function () {
+      throw new TypeError('fetch failed');
+    },
+  });
+  assert.deepStrictEqual(res.synced, []);
+  assert.deepStrictEqual(res.skipped, []);
+  assert.deepStrictEqual(res.unverified, [{ browser: 'Chrome', reason: 'network-error' }]);
+  assert.strictEqual(browser.readSessionMeta(dir, 'gmail', 'chrome'), null);
+});
+
+test('status() with a jar that has no sessionKey reports signedIn:false and "not signed in"', async function () {
+  const dir = configDir();
+  const jarNoSession = { cookie: 'lastActiveOrg=' + ORG.yahoo + '; __cf_bm=noise', org: ORG.yahoo };
+  const f = fakeBrowser({ running: false, jar: jarNoSession, snapshots: {} });
+  let verifyCalled = false;
+  const st = await bs.status(
+    { platform: 'darwin', configDir: dir, home: dir },
+    {
+      browser: f.br,
+      verify: async function () {
+        verifyCalled = true;
+        return [{ uuid: ORG.yahoo }];
+      },
+    },
+  );
+  assert.strictEqual(verifyCalled, false);
+  assert.strictEqual(st.chrome.signedIn, false);
+  assert.strictEqual(st.chrome.org, null);
+  assert.strictEqual(st.chrome.label, 'not signed in');
+  assert.strictEqual(st.chrome.verified, null);
+  assert.strictEqual(st.summary, 'Chrome: not signed in (not rotated)');
+});
+
+test('status() with verify sets verified true, false, or null per browser', async function () {
+  const dir = configDir();
+  const f = fakeBrowser({ running: false, jar: signedInAs('yahoo'), snapshots: {} });
+  const okSt = await bs.status(
+    { platform: 'darwin', configDir: dir, home: dir },
+    {
+      browser: f.br,
+      verify: async function () {
+        return [{ uuid: ORG.yahoo }];
+      },
+    },
+  );
+  assert.strictEqual(okSt.chrome.verified, true);
+
+  const staleSt = await bs.status(
+    { platform: 'darwin', configDir: dir, home: dir },
+    {
+      browser: f.br,
+      verify: async function () {
+        throw Object.assign(new Error('403'), { status: 403 });
+      },
+    },
+  );
+  assert.strictEqual(staleSt.chrome.verified, false);
+
+  const errSt = await bs.status(
+    { platform: 'darwin', configDir: dir, home: dir },
+    {
+      browser: f.br,
+      verify: async function () {
+        throw new Error('ECONNRESET');
+      },
+    },
+  );
+  assert.strictEqual(errSt.chrome.verified, null);
 });

@@ -7,6 +7,8 @@ import * as tu from '../src/toolusage.js';
 import * as qt from '../src/quotatable.js';
 import * as ts from '../src/toolswitch.js';
 import * as profiles from '../src/profiles.js';
+import * as needshuman from '../src/needshuman.js';
+import * as ledger from '../src/ledger.js';
 
 const NOW = Date.parse('2026-12-04T10:00:00Z');
 const json = (b, status = 200) => ({ ok: status < 400, status, json: async () => b });
@@ -142,4 +144,385 @@ test('tool-usage.json is not an account', () => {
   const ctx = makeCtx();
   profiles.write(ctx.configDir, { name: 'tool-usage' });
   assert.deepStrictEqual(profiles.list(ctx.configDir), []);
+});
+
+function writeCopilotCfg(ctx, objOrText) {
+  const dir = path.join(ctx.home, '.copilot');
+  fs.mkdirSync(dir, { recursive: true });
+  const content = typeof objOrText === 'string' ? objOrText : JSON.stringify(objOrText, null, 2);
+  fs.writeFileSync(path.join(dir, 'config.json'), content, { mode: 0o600 });
+}
+
+test('copilotLogin reads lastLoggedInUser from commented JSON without leaking other fields', () => {
+  const ctx = makeCtx();
+  writeCopilotCfg(
+    ctx,
+    [
+      '// Copilot CLI config header',
+      '{',
+      '  // another comment line',
+      '  "extra_sentinel": "do-not-leak-98765",',
+      '  "lastLoggedInUser": {',
+      '    "host": "https://github.com", // inline comment after URL',
+      '    "login": "octodev"',
+      '  },',
+      '  "telemetry": false',
+      '}',
+    ].join('\n'),
+  );
+  const res = tu.copilotLogin(ctx, {});
+  assert.deepStrictEqual(res, { login: 'octodev', host: 'https://github.com' });
+  assert.strictEqual(JSON.stringify(res).includes('do-not-leak-98765'), false);
+
+  const injected = tu.copilotLogin(makeCtx(), {
+    readFile: () => '// injected\n{"lastLoggedInUser":{"login":"otherdev","host":"https://ghe.example.com"}}',
+  });
+  assert.deepStrictEqual(injected, { login: 'otherdev', host: 'https://ghe.example.com' });
+
+  const missingCtx = makeCtx();
+  assert.strictEqual(tu.copilotLogin(missingCtx, {}), null);
+  writeCopilotCfg(missingCtx, '{"extra_sentinel":"do-not-leak-98765"}');
+  assert.strictEqual(tu.copilotLogin(missingCtx, {}), null);
+});
+
+test('Copilot token order: env wins, then keychain for signed-in login, then gh only when login matches', async () => {
+  const ctx = makeCtx();
+  writeCopilotCfg(ctx, {
+    extra_sentinel: 'do-not-leak-98765',
+    lastLoggedInUser: { host: 'https://github.com', login: 'octodev' },
+  });
+
+  // 1. Env GITHUB_COPILOT_TOKEN wins over keychain and gh
+  const seenAuth = [];
+  let kcCalls = 0;
+  let ghCalls = 0;
+  const rEnv = await tu.readCopilot(ctx, {
+    env: { GITHUB_COPILOT_TOKEN: 'fake-env-tok' },
+    keychain: () => {
+      kcCalls++;
+      return 'fake-kc-tok';
+    },
+    run: () => {
+      ghCalls++;
+      return { code: 0, stdout: 'fake-gh-tok' };
+    },
+    fetch: async (_url, init) => {
+      seenAuth.push(init.headers.Authorization);
+      return json({
+        copilot_plan: 'pro',
+        quota_reset_date: '2027-01-01',
+        quota_snapshots: { premium_interactions: { percent_remaining: 75, unlimited: false } },
+      });
+    },
+  });
+  assert.strictEqual(seenAuth[0], 'token fake-env-tok');
+  assert.strictEqual(kcCalls, 0);
+  assert.strictEqual(ghCalls, 0);
+  assert.strictEqual(rEnv.login, 'octodev');
+  assert.strictEqual(rEnv.used, 25);
+
+  // 2. Keychain wins over gh when env is unset
+  seenAuth.length = 0;
+  const rKc = await tu.readCopilot(ctx, {
+    env: {},
+    keychain: (user) => {
+      assert.strictEqual(user.login, 'octodev');
+      return 'fake-kc-tok';
+    },
+    run: () => {
+      ghCalls++;
+      return { code: 0, stdout: 'fake-gh-tok' };
+    },
+    fetch: async (_url, init) => {
+      seenAuth.push(init.headers.Authorization);
+      return json({
+        copilot_plan: 'pro',
+        quota_reset_date: '2027-01-01',
+        quota_snapshots: { premium_interactions: { percent_remaining: 60, unlimited: false } },
+      });
+    },
+  });
+  assert.strictEqual(seenAuth[0], 'token fake-kc-tok');
+  assert.strictEqual(ghCalls, 0);
+  assert.strictEqual(rKc.used, 40);
+
+  // 3. macOS security CLI fallback (opt-in: KEYFLIP_COPILOT_KEYCHAIN=1, the item's secret read prompts the owner):
+  // inspects metadata without -w, reads -w only for matching account
+  const secCalls = [];
+  const rMacOk = await tu.readCopilot(ctx, {
+    env: { KEYFLIP_COPILOT_KEYCHAIN: '1' },
+    platform: 'darwin',
+    run: (cmd, args) => {
+      secCalls.push([cmd, args]);
+      if (cmd === '/usr/bin/security' && args.indexOf('-w') === -1) {
+        return {
+          code: 0,
+          stdout: 'keychain: "/tmp/login.keychain-db"\n    "acct"<blob>="https://github.com:octodev"\n',
+        };
+      }
+      if (
+        cmd === '/usr/bin/security' &&
+        args.indexOf('-w') !== -1 &&
+        args.indexOf('https://github.com:octodev') !== -1
+      ) {
+        return { code: 0, stdout: 'fake-sec-tok\n' };
+      }
+      return { code: 1, stdout: '', stderr: 'not found' };
+    },
+    fetch: async (_url, init) => {
+      assert.strictEqual(init.headers.Authorization, 'token fake-sec-tok');
+      return json({
+        copilot_plan: 'pro',
+        quota_reset_date: '2027-01-01',
+        quota_snapshots: { premium_interactions: { percent_remaining: 80, unlimited: false } },
+      });
+    },
+  });
+  assert.strictEqual(rMacOk.used, 20);
+  assert.strictEqual(secCalls[0][1].indexOf('-w'), -1, 'first security lookup must not pass -w');
+  assert.ok(secCalls[1][1].indexOf('-w') !== -1);
+
+  // When keychain holds a different user's item, do NOT read its password with -w
+  const mismatchCalls = [];
+  await tu.readCopilot(ctx, {
+    env: {},
+    platform: 'darwin',
+    raise: false,
+    run: (cmd, args) => {
+      mismatchCalls.push([cmd, args]);
+      if (cmd === '/usr/bin/security' && args.indexOf('-w') === -1) {
+        const aIdx = args.indexOf('-a');
+        if (aIdx === -1 || args[aIdx + 1] === 'https://github.com:otherdev') {
+          return {
+            code: 0,
+            stdout: '    "acct"<blob>="https://github.com:otherdev"\n',
+          };
+        }
+        return { code: 44, stdout: '', stderr: 'not found' };
+      }
+      return { code: 44, stdout: '', stderr: 'not found' };
+    },
+    fetch: async () => assert.fail('must not fetch without token'),
+  });
+  assert.strictEqual(
+    mismatchCalls.some((c) => c[0] === '/usr/bin/security' && c[1].indexOf('-w') !== -1),
+    false,
+    'must never pass -w for another user keychain item',
+  );
+
+  // 4. gh fallback: used ONLY when gh api user reports the same login
+  seenAuth.length = 0;
+  const rGhSame = await tu.readCopilot(ctx, {
+    env: {},
+    keychain: () => null,
+    run: (cmd, args) => {
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'user') {
+        return { code: 0, stdout: JSON.stringify({ login: 'octodev' }) };
+      }
+      if (cmd === 'gh' && args[0] === 'auth' && args[1] === 'token') {
+        return { code: 0, stdout: 'fake-gh-tok\n' };
+      }
+      return { code: 1, stdout: '' };
+    },
+    fetch: async (_url, init) => {
+      seenAuth.push(init.headers.Authorization);
+      return json({
+        copilot_plan: 'pro',
+        quota_reset_date: '2027-01-01',
+        quota_snapshots: { premium_interactions: { percent_remaining: 50, unlimited: false } },
+      });
+    },
+  });
+  assert.strictEqual(seenAuth[0], 'token fake-gh-tok');
+  assert.strictEqual(rGhSame.used, 50);
+
+  // 5. gh signed in as another account -> refused, gh auth token and fetch not called
+  const rGhOther = await tu.readCopilot(ctx, {
+    env: {},
+    keychain: () => null,
+    run: (cmd, args) => {
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'user') {
+        return { code: 0, stdout: JSON.stringify({ login: 'otherdev' }) };
+      }
+      if (cmd === 'gh' && args[0] === 'auth' && args[1] === 'token') {
+        assert.fail('must not read gh auth token for another user');
+      }
+      return { code: 1, stdout: '' };
+    },
+    fetch: async () => assert.fail('must not fetch when gh is signed in as another user'),
+  });
+  assert.strictEqual(rGhOther.used, null);
+  assert.strictEqual(rGhOther.reason, 'the gh CLI is signed in as another account');
+});
+
+test('Copilot 200 response reads credits snapshot only when present', async () => {
+  const ctx = makeCtx();
+  writeCopilotCfg(ctx, { lastLoggedInUser: { host: 'https://github.com', login: 'octodev' } });
+
+  const noCred = await tu.readCopilot(ctx, {
+    env: {},
+    keychain: () => 'fake-kc-tok',
+    fetch: async () =>
+      json({
+        copilot_plan: 'pro',
+        quota_reset_date: '2027-01-01',
+        quota_snapshots: { premium_interactions: { percent_remaining: 70, unlimited: false } },
+      }),
+  });
+  assert.strictEqual(noCred.used, 30);
+  assert.strictEqual(noCred.left, 70);
+  assert.strictEqual(noCred.credits, undefined);
+
+  const withCred = await tu.readCopilot(ctx, {
+    env: {},
+    keychain: () => 'fake-kc-tok',
+    fetch: async () =>
+      json({
+        copilot_plan: 'pro_plus',
+        quota_reset_date: '2027-01-01',
+        quota_snapshots: {
+          premium_interactions: { percent_remaining: 80, unlimited: false },
+          ai_credits: { entitlement: 500, remaining: 320, unlimited: false },
+        },
+      }),
+  });
+  assert.strictEqual(withCred.used, 20);
+  assert.deepStrictEqual(withCred.credits, {
+    used: 180,
+    left: 320,
+    entitlement: 500,
+    resetsAt: '2027-01-01T00:00:00.000Z',
+  });
+});
+
+test('Copilot signed-out alarm: missing lastLoggedInUser, missing keychain token, and 401 raise one notice/day and clear on 200', async () => {
+  // Case A: missing lastLoggedInUser
+  const ctxA = makeCtx();
+  writeCopilotCfg(ctxA, {
+    extra_sentinel: 'do-not-leak-98765',
+    telemetry: false,
+  });
+  await tu.refreshAll(ctxA, {
+    only: ['copilot'],
+    nowMs: NOW,
+    env: {},
+    fetch: async () => assert.fail('must not fetch when lastLoggedInUser is missing'),
+  });
+  let cacheA = tu.readCache(ctxA);
+  assert.strictEqual(cacheA.copilot.used, null);
+  assert.strictEqual(cacheA.copilot.signedOut, true);
+  assert.strictEqual(cacheA.copilot.reason, 'signed out: run `copilot login`');
+  assert.strictEqual(needshuman.list(ctxA).length, 1);
+  assert.strictEqual(needshuman.list(ctxA)[0].fix, 'copilot login');
+  assert.strictEqual(JSON.stringify(cacheA).includes('do-not-leak-98765'), false);
+  assert.strictEqual(JSON.stringify(needshuman.list(ctxA)).includes('do-not-leak-98765'), false);
+
+  // Case B: missing keychain token for signed-in login
+  const ctxB = makeCtx();
+  writeCopilotCfg(ctxB, { lastLoggedInUser: { host: 'https://github.com', login: 'octodev' } });
+  await tu.refreshAll(ctxB, {
+    only: ['copilot'],
+    nowMs: NOW,
+    env: {},
+    keychain: () => null,
+    run: () => ({ code: 1, stdout: '' }),
+    fetch: async () => assert.fail('must not fetch without token'),
+  });
+  const cacheB = tu.readCache(ctxB);
+  assert.strictEqual(cacheB.copilot.login, 'octodev');
+  assert.strictEqual(cacheB.copilot.used, null);
+  assert.strictEqual(cacheB.copilot.signedOut, true);
+  assert.strictEqual(cacheB.copilot.reason, 'signed out: run `copilot login`');
+  assert.strictEqual(needshuman.list(ctxB).length, 1);
+
+  // Case C: 401 clears any prior cached reading, raises 1 notice (not 2 same day), clears on 200
+  const ctxC = makeCtx();
+  writeCopilotCfg(ctxC, {
+    extra_sentinel: 'do-not-leak-98765',
+    lastLoggedInUser: { host: 'https://github.com', login: 'octodev' },
+  });
+  await tu.refreshAll(ctxC, {
+    only: ['copilot'],
+    nowMs: NOW - 60000,
+    env: {},
+    keychain: () => 'fake-kc-tok',
+    fetch: async () =>
+      json({
+        copilot_plan: 'pro',
+        quota_reset_date: '2027-01-01',
+        quota_snapshots: { premium_interactions: { percent_remaining: 90, unlimited: false } },
+      }),
+  });
+  assert.strictEqual(tu.readCache(ctxC).copilot.used, 10);
+
+  await tu.refreshAll(ctxC, {
+    only: ['copilot'],
+    nowMs: NOW,
+    env: {},
+    keychain: () => 'fake-kc-tok',
+    fetch: async () => json({ message: 'Bad credentials' }, 401),
+  });
+  await tu.refreshAll(ctxC, {
+    only: ['copilot'],
+    nowMs: NOW + 60000,
+    env: {},
+    keychain: () => 'fake-kc-tok',
+    fetch: async () => json({ message: 'Bad credentials' }, 401),
+  });
+  const cacheC = tu.readCache(ctxC);
+  assert.strictEqual(cacheC.copilot.used, null);
+  assert.strictEqual(cacheC.copilot.signedOut, true);
+  assert.strictEqual(cacheC.copilot.reason, 'signed out: run `copilot login`');
+  const openNotices = needshuman.list(ctxC);
+  assert.strictEqual(openNotices.length, 1);
+  assert.strictEqual(openNotices[0].account, 'octodev');
+  assert.strictEqual(openNotices[0].fix, 'copilot login');
+  assert.strictEqual(openNotices[0].count, 2);
+  assert.strictEqual(ledger.query(ctxC, { kind: 'needs-human' }).length, 1);
+
+  // 200 clears the notice and restores the reading
+  await tu.refreshAll(ctxC, {
+    only: ['copilot'],
+    nowMs: NOW + 120000,
+    env: {},
+    keychain: () => 'fake-kc-tok',
+    fetch: async () =>
+      json({
+        copilot_plan: 'pro',
+        quota_reset_date: '2027-01-01',
+        quota_snapshots: { premium_interactions: { percent_remaining: 88, unlimited: false } },
+      }),
+  });
+  assert.strictEqual(needshuman.list(ctxC).length, 0);
+  const restored = tu.readCache(ctxC);
+  assert.strictEqual(restored.copilot.used, 12);
+  assert.strictEqual(restored.copilot.signedOut, undefined);
+});
+
+test('Copilot: without opt-in the Keychain secret is never read (no -w), gh is used when it is the same login', async () => {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || '/tmp'), 'kf-cop-optin-'));
+  fs.mkdirSync(path.join(home, '.copilot'));
+  fs.writeFileSync(
+    path.join(home, '.copilot', 'config.json'),
+    '// comment\n{"lastLoggedInUser":{"host":"https://github.com","login":"octodev"}}\n',
+  );
+  const calls = [];
+  const ctx = { home: home };
+  const r = await tu.readCopilot(ctx, {
+    env: {},
+    platform: 'darwin',
+    raise: false,
+    run: (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === 'gh' && args[0] === 'api') return { code: 0, stdout: '{"login":"octodev"}' };
+      if (cmd === 'gh' && args[0] === 'auth') return { code: 0, stdout: 'fake-gh-tok\n' };
+      return { code: 44, stdout: '' };
+    },
+    fetch: async (url, init) => {
+      assert.strictEqual(init.headers.Authorization, 'token fake-gh-tok');
+      return json({ quota_snapshots: { premium_interactions: { percent_remaining: 70, unlimited: false } } });
+    },
+  });
+  assert.strictEqual(r.used, 30);
+  assert.ok(!calls.some((c) => c[0] === '/usr/bin/security' && c[1].indexOf('-w') !== -1), 'no -w read');
 });

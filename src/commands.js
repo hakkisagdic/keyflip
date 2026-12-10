@@ -694,7 +694,7 @@ const CATALOG = [
   {
     name: 'codexbar',
     group: 'cost',
-    safe: false,
+    safe: true,
     usage: 'keyflip codexbar',
     desc: 'Bridge to a locally-installed CodexBar usage monitor (aligns tracked providers; reads no secrets).',
   },

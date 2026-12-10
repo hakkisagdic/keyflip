@@ -56,7 +56,7 @@ function vectorFiles(ctx) {
 
 function base(over) {
   return Object.assign(
-    { embed: true, embedBatch: 1, embedPauseMs: PAUSE, cores: CORES, uptime: () => 100000 },
+    { embed: true, embedBatch: 1, embedPauseMs: PAUSE, cores: CORES, uptime: () => 100000, maxLoadFactor: 1.5 },
     over || {},
   );
 }
@@ -98,7 +98,13 @@ test('the back-off is capped by conv.maxBackoffMs and starts over after one calm
   const sleeps = [];
   const pacer = convindex.makeLoadPacer(
     ctx,
-    { cores: CORES, loadavg: () => loads.shift(), maxBackoffMs: 100, sleep: async (ms) => void sleeps.push(ms) },
+    {
+      cores: CORES,
+      loadavg: () => loads.shift(),
+      maxBackoffMs: 100,
+      maxLoadFactor: 1.5,
+      sleep: async (ms) => void sleeps.push(ms),
+    },
     { assertOk() {} },
     20,
   );
@@ -111,7 +117,7 @@ test('with no fixed pause the back-off still starts from a floor, never a busy l
   const sleeps = [];
   const pacer = convindex.makeLoadPacer(
     ctx,
-    { cores: CORES, loadavg: () => CORES * 3, sleep: async (ms) => void sleeps.push(ms) },
+    { cores: CORES, loadavg: () => CORES * 3, maxLoadFactor: 1.5, sleep: async (ms) => void sleeps.push(ms) },
     { assertOk() {} },
     0,
   );
@@ -192,6 +198,7 @@ test('a calm reading in between breaks the stretch: no give-up', async function 
     {
       cores: CORES,
       loadavg: () => loads.shift(),
+      maxLoadFactor: 1.5,
       clock: () => now,
       sleep: async () => {
         now += 6 * 60000;
@@ -209,6 +216,7 @@ test('a calm reading in between breaks the stretch: no give-up', async function 
     {
       cores: CORES,
       loadavg: () => CORES * 10,
+      maxLoadFactor: 1.5,
       clock: () => now,
       sleep: async () => {
         now += 6 * 60000;
@@ -247,21 +255,50 @@ test('the progress line carries the load and the pause in use', async function (
   assert.ok(line, 'a progress line with load and pause: ' + log.join(' | '));
 });
 
-test('the brake is configurable and every key has a default', function () {
+test('the brake is configurable and defaults to off (0)', async function () {
   const ctx = ctxFor();
-  assert.strictEqual(config.get(ctx, 'conv.maxLoadFactor'), 1.5);
+  assert.strictEqual(config.get(ctx, 'conv.maxLoadFactor'), 0);
   assert.strictEqual(config.get(ctx, 'conv.maxBackoffMs'), 60000);
   assert.strictEqual(config.get(ctx, 'conv.loadGiveUpMin'), 10);
   assert.strictEqual(config.get(ctx, 'conv.minUptimeMin'), 5);
-  assert.strictEqual(config.set(ctx, 'conv.maxLoadFactor', '0'), 0);
-  const sleeps = [];
+
+  writeConv(ctx, 'conv-high-load', 2);
+  const sleepsOff = [];
+  const noBrake = await convindex.build(ctx, {
+    embed: true,
+    embedBatch: 1,
+    embedPauseMs: PAUSE,
+    cores: CORES,
+    uptime: () => 100000,
+    post: stub({}),
+    loadavg: () => CORES * 100,
+    sleep: async (ms) => void sleepsOff.push(ms),
+  });
+  assert.strictEqual(noBrake.stopped, undefined);
+  assert.strictEqual(noBrake.embedded, 1);
+  assert.deepStrictEqual(sleepsOff, [], 'default maxLoadFactor 0 does not brake even under extreme load');
+
+  assert.strictEqual(config.set(ctx, 'conv.maxLoadFactor', '1.5'), 1.5);
+  const sleepsOn = [];
   const pacer = convindex.makeLoadPacer(
     ctx,
-    { cores: CORES, loadavg: () => 1000, sleep: async (ms) => void sleeps.push(ms) },
+    { cores: CORES, loadavg: () => CORES * 3, sleep: async (ms) => void sleepsOn.push(ms) },
     { assertOk() {} },
     20,
   );
-  return pacer.beforeBatch().then(() => assert.deepStrictEqual(sleeps, [], 'factor 0 switches the brake off'));
+  await pacer.beforeBatch();
+  assert.strictEqual(sleepsOn.length, 1, 'explicit maxLoadFactor brakes as before');
+
+  assert.strictEqual(config.set(ctx, 'conv.maxLoadFactor', '0'), 0);
+  const sleepsReset = [];
+  const pacerOff = convindex.makeLoadPacer(
+    ctx,
+    { cores: CORES, loadavg: () => 1000, sleep: async (ms) => void sleepsReset.push(ms) },
+    { assertOk() {} },
+    20,
+  );
+  await pacerOff.beforeBatch();
+  assert.deepStrictEqual(sleepsReset, [], 'factor 0 switches the brake off');
 });
 
 test('a test process that injects nothing never reads the real load or uptime', async function () {

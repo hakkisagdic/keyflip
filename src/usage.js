@@ -11,6 +11,9 @@ import * as _history from './history.js';
 import * as _tiers from './tiers.js';
 import * as _lock from './lock.js';
 import * as _oauth from './oauth.js';
+import * as _identity from './identity.js';
+import * as _profiles from './profiles.js';
+import * as _longtoken from './longtoken.js';
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const OAUTH_BETA_HEADER = 'oauth-2025-04-20';
@@ -368,8 +371,110 @@ function cachePath(ctx) {
 // throttles the token. Kept apart from the per-account cache, whose keys other readers treat as
 // account names. Keys are truncated SHA-256 fingerprints — never a token.
 const THROTTLE_FILE = '.usage-throttle.json';
+const LABEL_MISMATCH_REASON = 'unreadable (label does not match the live login)';
 function tokenFp(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 24);
+}
+function fpMatches(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  if (a === b) return true;
+  return a.length >= 16 && b.length >= 16 && (a.startsWith(b) || b.startsWith(a));
+}
+function resolveLiveIdentity(ctx, opts, nowMs) {
+  if (opts && opts.liveIdentity !== undefined) {
+    return typeof opts.liveIdentity === 'function' ? opts.liveIdentity(ctx) : opts.liveIdentity;
+  }
+  try {
+    return _identity.liveSync(ctx, { nowMs: nowMs });
+  } catch {
+    return null;
+  }
+}
+function liveBelongsTo(liveId, name) {
+  return Boolean(liveId && liveId.source && liveId.source !== 'label' && liveId.name === name);
+}
+function liveIsOtherAccount(liveId, name) {
+  return Boolean(
+    liveId &&
+    liveId.source &&
+    liveId.source !== 'label' &&
+    (liveId.unsaved || (liveId.name && liveId.name !== name)),
+  );
+}
+function slotHoldsFp(ctx, slot, efp) {
+  if (!ctx || !ctx.store || typeof ctx.store.getProfile !== 'function') return false;
+  try {
+    const b = ctx.store.getProfile(slot);
+    const t = b ? accessTokenOf(b) : null;
+    return Boolean(t && fpMatches(efp, tokenFp(t)));
+  } catch {
+    return false;
+  }
+}
+function profileHoldsFp(ctx, acct, efp) {
+  return slotHoldsFp(ctx, acct, efp) || slotHoldsFp(ctx, _longtoken.storeName(acct), efp);
+}
+function isForeignCacheEntry(ctx, name, entry, opts) {
+  opts = opts || {};
+  if (!entry || typeof entry !== 'object') return false;
+  const efp =
+    (typeof entry.fp === 'string' && entry.fp) ||
+    (typeof entry.readingFp === 'string' && entry.readingFp) ||
+    null;
+  if (!efp) return false;
+
+  let liveFp = opts.liveFp || null;
+  if (!liveFp && ctx && ctx.store && typeof ctx.store.getLive === 'function') {
+    try {
+      const liveBlob = ctx.store.getLive();
+      const liveTok = liveBlob ? accessTokenOf(liveBlob) : null;
+      if (liveTok) liveFp = tokenFp(liveTok);
+    } catch {
+      liveFp = null;
+    }
+  }
+  const liveId = opts.liveId !== undefined ? opts.liveId : resolveLiveIdentity(ctx, opts, opts.nowMs);
+  if (liveFp && fpMatches(efp, liveFp) && liveIsOtherAccount(liveId, name)) return true;
+
+  if (ctx && ctx.configDir) {
+    try {
+      const idCache = JSON.parse(fs.readFileSync(path.join(ctx.configDir, _identity.CACHE_FILE), 'utf8'));
+      if (idCache && typeof idCache === 'object' && !Array.isArray(idCache)) {
+        const keys = Object.keys(idCache);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (!fpMatches(efp, k)) continue;
+          const hit = idCache[k];
+          if (!hit || typeof hit !== 'object') continue;
+          if (hit.source === 'token-profile' && (hit.unsaved || (hit.name && hit.name !== name))) return true;
+          if (hit.name && hit.name !== name && hit.source !== 'token-profile') {
+            if (!profileHoldsFp(ctx, name, efp)) return true;
+          }
+        }
+      }
+    } catch {
+      /* no identity cache */
+    }
+  }
+
+  if (ctx && ctx.configDir && ctx.store) {
+    let all = [];
+    try {
+      all = _profiles.list(ctx.configDir);
+    } catch {
+      all = [];
+    }
+    const nameHasLong = slotHoldsFp(ctx, _longtoken.storeName(name), efp);
+    const nameHasAny = slotHoldsFp(ctx, name, efp) || nameHasLong;
+    for (let i = 0; i < all.length; i++) {
+      const other = all[i];
+      if (other === name) continue;
+      if (slotHoldsFp(ctx, _longtoken.storeName(other), efp) && !nameHasLong) return true;
+      if (slotHoldsFp(ctx, other, efp) && !nameHasAny) return true;
+    }
+  }
+
+  return false;
 }
 function readThrottles(ctx) {
   const t = Object.create(null);
@@ -443,6 +548,8 @@ function rowFromCache(c, nowMs) {
     readAt: usageNow ? c.at : null,
   };
   if (c.source && usageNow) row.source = c.source;
+  if (c.appLive === true && usageNow) row.appLive = true;
+  if (!usageNow && typeof c.reason === 'string' && c.reason) row.reason = c.reason;
   if (c.throttle && typeof c.throttle.until === 'number' && nowMs < c.throttle.until) row.retryAt = c.throttle.until;
   return row;
 }
@@ -469,16 +576,31 @@ async function fallbackReading(ctx, name, blob, opts, nowMs) {
   try {
     const src = await import('./claudesources.js');
     if (!src.enabled(ctx)) return null;
-    const injected = opts.fetch && !opts.webFetch && !opts.probeFetch && !opts.findSession;
+    const injected = opts.fetch && !opts.webFetch && !opts.probeFetch && !opts.findSession && !opts.desktopFetch;
     if (injected || opts.sources === false) return null;
     const r = await src.readFallback(ctx, name, blob, {
       nowMs: nowMs,
+      fetch: opts.fetch,
+      desktopFetch: opts.desktopFetch,
       webFetch: opts.webFetch,
       probeFetch: opts.probeFetch,
       findSession: opts.findSession,
+      safeStoragePassword: opts.safeStoragePassword,
+      liveIdentity: opts.liveIdentity,
       force: opts.forceSources === true,
     });
-    return Object.assign({ tried: true }, r && r.usage ? r : { usage: null });
+    return Object.assign(
+      { tried: true },
+      r && r.usage
+        ? r
+        : {
+            usage: null,
+            reason: (r && r.reason) || null,
+            dead: !!(r && r.dead),
+            duplicateOf: (r && r.duplicateOf) || null,
+            labelMismatch: !!(r && r.labelMismatch),
+          },
+    );
   } catch (e) {
     return null;
   }
@@ -500,17 +622,51 @@ async function usageForProfiles(ctx, names, opts) {
   const ttl = opts.cacheTtlMs !== undefined ? opts.cacheTtlMs : cfgTtlMs(ctx);
   const out = {};
 
-  // The credential this name would be read with now (live for the active account, else the saved one).
-  // name -> the Keychain error met while reading its credential (the login may be there: unreadable).
+  const liveId = resolveLiveIdentity(ctx, opts, nowMs);
+  let liveBlob = null;
+  let liveFp = null;
+  try {
+    liveBlob = ctx.store.getLive();
+    const lt = liveBlob ? accessTokenOf(liveBlob) : null;
+    if (lt) liveFp = tokenFp(lt);
+  } catch {
+    liveBlob = null;
+    liveFp = null;
+  }
+
+  // The live credential may be read for `name` when liveSync confirms it is name's, or when liveSync knows only the
+  // label (a freshly refreshed token is saved nowhere yet) and no OTHER saved account holds that token. Never when
+  // liveSync says it is another account's (the label-mismatch case).
+  let liveOtherHolder;
+  function liveHeldByOther(name) {
+    if (liveOtherHolder === undefined) {
+      liveOtherHolder = null;
+      if (liveFp && ctx.configDir) {
+        let all = [];
+        try {
+          all = _profiles.list(ctx.configDir);
+        } catch {
+          all = [];
+        }
+        for (let i = 0; i < all.length && !liveOtherHolder; i++) {
+          if (profileHoldsFp(ctx, all[i], liveFp)) liveOtherHolder = all[i];
+        }
+      }
+    }
+    return Boolean(liveOtherHolder && liveOtherHolder !== name);
+  }
+  function liveUsableFor(name) {
+    if (!(opts.liveFor && opts.liveFor === name) || !liveBlob) return false;
+    if (liveBelongsTo(liveId, name)) return true;
+    return !liveIsOtherAccount(liveId, name) && !liveHeldByOther(name);
+  }
+  // The credential this name would be read with now (live per liveUsableFor, else the saved one).
+  // name -> the Keychain error met while reading its credential.
   const storeFaults = {};
   function currentBlob(name) {
     let blob = null;
-    if (opts.liveFor && opts.liveFor === name) {
-      try {
-        blob = ctx.store.getLive();
-      } catch (e) {
-        blob = null;
-      }
+    if (liveUsableFor(name)) {
+      blob = liveBlob;
     }
     if (!blob) {
       try {
@@ -534,9 +690,15 @@ async function usageForProfiles(ctx, names, opts) {
     return !quietUntil(readThrottles(ctx)[fp], nowMs); // an older entry without a fingerprint
   }
 
+  let cacheDirty = false;
   function serveFromCache(cache, name) {
-    if (opts.forceSources === true) return false;
     const c = cache[name];
+    if (c && isForeignCacheEntry(ctx, name, c, { nowMs: nowMs, liveId: liveId, liveFp: liveFp })) {
+      delete cache[name];
+      cacheDirty = true;
+      return false;
+    }
+    if (opts.forceSources === true) return false;
     let st = cacheState(c, nowMs, ttl);
     if ((st === 'quiet' || (st === 'fresh' && c.status === 'unsupported')) && credentialChanged(name, c)) st = 'stale';
     if (st === 'fresh') {
@@ -574,7 +736,9 @@ async function usageForProfiles(ctx, names, opts) {
     } catch (e) {
       held = null;
       todo.forEach(function (name) {
-        const c = cache[name];
+        const rawC = cache[name];
+        const c =
+          rawC && !isForeignCacheEntry(ctx, name, rawC, { nowMs: nowMs, liveId: liveId, liveFp: liveFp }) ? rawC : null;
         const prevGood = (c && (c.usage || c.lastGood)) || null;
         out[name] = {
           status: 'pending',
@@ -592,6 +756,7 @@ async function usageForProfiles(ctx, names, opts) {
     // far-future miss and poll a second time. An injected clock stays as given.
     if (opts.nowMs === undefined) nowMs = Date.now();
     cache = readCache(ctx);
+    cacheDirty = false;
     todo = todo.filter(function (n) {
       return !serveFromCache(cache, n);
     });
@@ -602,16 +767,22 @@ async function usageForProfiles(ctx, names, opts) {
   try {
     for (let i = 0; i < todo.length; i++) {
       const name = todo[i];
-      const c = cache[name];
+      let c = cache[name];
+      if (c && isForeignCacheEntry(ctx, name, c, { nowMs: nowMs, liveId: liveId, liveFp: liveFp })) {
+        delete cache[name];
+        c = undefined;
+        cacheDirty = true;
+      }
       const prevGood = (c && (c.usage || c.lastGood)) || null;
       const prevGoodAt = c ? (c.usage ? c.at : typeof c.lastGoodAt === 'number' ? c.lastGoodAt : null) : null;
       let throttle = null;
       let unsupportedFp = null;
+      let readingFp = null;
       let cacheSource = null;
+      let cacheAppLive = false;
       let fbTried = false;
       let cacheReadAt = null;
-      // For the ACTIVE account prefer the LIVE credential — Claude keeps it fresh,
-      // while the stored snapshot may hold an already-expired access token.
+      // For the ACTIVE account prefer the LIVE credential only when liveSync says it belongs to it.
       const blob = currentBlob(name);
       if (!blob && storeFaults[name]) {
         // The Keychain could not be read: not "no login". Keep the last good reading and leave the
@@ -628,6 +799,18 @@ async function usageForProfiles(ctx, names, opts) {
         continue;
       }
       if (!blob) {
+        if (opts.liveFor && opts.liveFor === name && liveIsOtherAccount(liveId, name)) {
+          out[name] = {
+            status: 'label-mismatch',
+            reason: LABEL_MISMATCH_REASON,
+            usage: null,
+            headroom: null,
+            lastGood: null,
+            lastGoodAt: null,
+            limitedScopes: [],
+          };
+          continue;
+        }
         out[name] = {
           status: 'no-creds',
           usage: null,
@@ -649,6 +832,19 @@ async function usageForProfiles(ctx, names, opts) {
           };
         } else {
           let tfp = tokenFp(token);
+          if (liveFp && tfp === liveFp && liveIsOtherAccount(liveId, name)) {
+            out[name] = {
+              status: 'label-mismatch',
+              reason: LABEL_MISMATCH_REASON,
+              usage: null,
+              headroom: null,
+              lastGood: null,
+              lastGoodAt: null,
+              limitedScopes: [],
+            };
+            continue;
+          }
+          readingFp = tfp;
           const tUntil = quietUntil(tthrottle[tfp], nowMs);
           // This TOKEN is inside a 429 window opened under another name: do not ask.
           let r = tUntil
@@ -658,7 +854,7 @@ async function usageForProfiles(ctx, names, opts) {
           // refresh that one account via the shared core and retry the usage read once.
           if (
             (r.httpStatus === 401 || r.httpStatus === 403) &&
-            !(opts.liveFor && opts.liveFor === name) &&
+            !liveUsableFor(name) &&
             _oauth.isDue(blob, nowMs, _oauth.leadMinutesOf(ctx, opts))
           ) {
             const refreshFn = typeof opts.refreshAccount === 'function' ? opts.refreshAccount : _oauth.refreshAccount;
@@ -695,6 +891,7 @@ async function usageForProfiles(ctx, names, opts) {
                 (refRes && typeof refRes.accessToken === 'string' ? refRes.accessToken : null);
               if (newToken && newToken !== token) {
                 tfp = tokenFp(newToken);
+                readingFp = tfp;
                 r = await fetchUsageDetailed(newToken, Object.assign({}, opts, { nowMs: nowMs }));
               }
             }
@@ -719,8 +916,8 @@ async function usageForProfiles(ctx, names, opts) {
             fb = await fallbackReading(ctx, name, blob, opts, nowMs);
           fbTried = !!(fb && fb.tried);
           if (fb && fb.usage) {
-            // The endpoint refuses this sign-in, but another source read it (saved claude.ai session, or the
-            // rate-limit headers of one tiny call): the same reading shape, with its source and age.
+            // The endpoint refuses this sign-in, but another source read it (desktop app, saved claude.ai session,
+            // or the rate-limit headers of one tiny call): the same reading shape, with its source and age.
             out[name] = {
               status: 'ok',
               usage: fb.usage,
@@ -731,8 +928,13 @@ async function usageForProfiles(ctx, names, opts) {
               readAt: fb.readAt,
               source: fb.source,
             };
+            if (fb.appLive === true) {
+              out[name].appLive = true;
+              cacheAppLive = true;
+            }
             cacheSource = fb.source;
             cacheReadAt = fb.readAt;
+            readingFp = fb.fp || (fb.source === 'headers' ? tfp : null);
           } else if (r.httpStatus === 'quiet') {
             const tw = tthrottle[tfp];
             throttle = { until: tUntil, strikes: tw.strikes || 1, retryAfterMs: tw.retryAfterMs || null, fp: tfp };
@@ -767,7 +969,7 @@ async function usageForProfiles(ctx, names, opts) {
               status: 'unsupported',
               note: UNSUPPORTED_NOTE,
               httpStatus: r.httpStatus,
-              reason: r.reason || null,
+              reason: r.reason || (fb && fb.reason) || null,
               usage: null,
               headroom: null,
               lastGood: null,
@@ -784,6 +986,7 @@ async function usageForProfiles(ctx, names, opts) {
               lastGoodAt: null,
               limitedScopes: [],
             };
+            if (fb && fb.reason) out[name].reason = fb.reason;
           }
           // 429 here means the USAGE ENDPOINT throttled this token — it does NOT
           // prove the account's inference is rate-limited (verified live: a 429
@@ -823,6 +1026,7 @@ async function usageForProfiles(ctx, names, opts) {
           }
         }
       }
+      cacheDirty = true;
       cache[name] = {
         at: nowMs,
         status: out[name].status,
@@ -834,6 +1038,9 @@ async function usageForProfiles(ctx, names, opts) {
         cache[name].source = cacheSource;
         cache[name].readAt = cacheReadAt;
       }
+      if (cacheAppLive) cache[name].appLive = true;
+      if (readingFp) cache[name].fp = readingFp;
+      if (typeof out[name].reason === 'string' && out[name].reason) cache[name].reason = out[name].reason;
       if (throttle) cache[name].throttle = throttle;
       if (unsupportedFp) {
         cache[name].fp = unsupportedFp;
@@ -849,10 +1056,12 @@ async function usageForProfiles(ctx, names, opts) {
         }
       }
     }
-    try {
-      atomicWrite(cachePath(ctx), JSON.stringify(cache), 0o600);
-    } catch (e) {
-      /* best effort */
+    if (cacheDirty) {
+      try {
+        atomicWrite(cachePath(ctx), JSON.stringify(cache), 0o600);
+      } catch (e) {
+        /* best effort */
+      }
     }
     if (tthrottleDirty) writeThrottles(ctx, tthrottle, nowMs);
   } finally {
@@ -892,6 +1101,7 @@ function cachedUsedPct(ctx, name, nowMs, maxStaleMs) {
     const c = readCache(ctx)[name];
     if (!c || typeof c !== 'object') return null;
     const now = nowMs !== undefined ? nowMs : Date.now();
+    if (isForeignCacheEntry(ctx, name, c, { nowMs: now })) return null;
     const stale = maxStaleMs !== undefined ? maxStaleMs : 900 * 1000;
     // An old reading is no reading: it must never block a move on numbers that have since changed.
     if (typeof c.at !== 'number' || c.at > now || now - c.at > stale) return null;
@@ -1004,6 +1214,9 @@ export {
   throttleWindowMs,
   effectiveHeadroom,
   cachedUsedPct,
+  tokenFp,
+  isForeignCacheEntry,
+  LABEL_MISMATCH_REASON,
   USAGE_URL,
   THROTTLE_BASE_MS,
   THROTTLE_MAX_MS,

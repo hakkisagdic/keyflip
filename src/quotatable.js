@@ -42,6 +42,7 @@ const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 
 // Why a Claude account has no reading, in words a person can act on (never a guess at the numbers).
 const CLAUDE_STATUS_REASONS = {
+  'label-mismatch': _usage.LABEL_MISMATCH_REASON,
   'no-token':
     'the saved CLI login holds no OAuth access token (a long-lived token is inference-only and cannot read usage); `keyflip quota --live` tries the saved claude.ai browser session, else sign in fully once (keyflip add while signed in to it)',
   unsupported:
@@ -121,10 +122,14 @@ function normalizeTool(tool) {
   return t;
 }
 
+function isHiddenClaudePool(tool, pool) {
+  return tool === 'claude' && pool === '5h';
+}
+
 function isKnownPool(tool, pool) {
   if (typeof pool !== 'string' || !pool) return false;
   if (tool === 'claude') {
-    return pool === '5h' || pool === 'weekly' || /^weekly:[a-z0-9-]+$/.test(pool);
+    return pool === 'weekly' || /^weekly:[a-z0-9-]+$/.test(pool);
   }
   if (tool === 'antigravity') {
     return pool === 'gemini' || pool === 'claude_gpt' || pool === 'credits';
@@ -437,6 +442,9 @@ function makeRow(fields) {
         ? Math.max(0, Math.round(fields.ageSeconds))
         : null,
   };
+  if (fields.appLive === true) {
+    row.appLive = true;
+  }
   if (used === null && fields.reason) {
     row.reason = String(fields.reason);
   }
@@ -487,7 +495,7 @@ function sourceNote(ctx, rawName, deps) {
     const e = st && st[rawName];
     if (!e) return '';
     const parts = [];
-    if (e.dead) parts.push('the login is dead: run `keyflip login ' + rawName + '`');
+    if (e.dead) parts.push('login dead: run `keyflip login ' + rawName + '`');
     else if (e.duplicateOf)
       parts.push('its saved CLI login is the same token as ' + e.duplicateOf + ': run `keyflip login ' + rawName + '`');
     if (e.lastReason && !e.dead && !e.duplicateOf) parts.push(e.lastReason);
@@ -610,6 +618,7 @@ async function buildRows(ctx, deps) {
   }
 
   let claudeCache = null;
+  let liveInfos = null;
   let claudeErr = null;
   if (claudeAccounts.length > 0 || typeof deps.readClaudeUsage === 'function') {
     if (typeof deps.readClaudeUsage === 'function') {
@@ -619,11 +628,21 @@ async function buildRows(ctx, deps) {
         claudeErr = sanitizeReason((e && e.message) || e, ctx);
       }
     } else {
-      // --live: run the whole ladder first, so a login the usage endpoint refuses is read from the saved
-      // claude.ai session or the rate-limit headers, and the cache below carries the source
+      // --live: run the whole ladder first, so a login the usage endpoint refuses is read from the desktop
+      // app, saved claude.ai session or the rate-limit headers, and the cache below carries the source
       if (deps.live && ctx && ctx.store) {
         try {
-          await _usage.usageForProfiles(ctx, claudeAccounts, {});
+          liveInfos = await _usage.usageForProfiles(ctx, claudeAccounts, {
+            fetch: deps.fetch,
+            desktopFetch: deps.desktopFetch,
+            webFetch: deps.webFetch,
+            probeFetch: deps.probeFetch,
+            findSession: deps.findSession,
+            safeStoragePassword: deps.safeStoragePassword,
+            liveIdentity: deps.liveIdentity,
+            liveFor: deps.liveFor,
+            nowMs: nowMs,
+          });
         } catch {
           /* the cache read below still answers */
         }
@@ -638,7 +657,7 @@ async function buildRows(ctx, deps) {
       makeRow({
         tool: 'claude',
         account: acctName,
-        pool: '5h',
+        pool: 'weekly',
         used: null,
         left: null,
         unit: 'pct',
@@ -651,18 +670,31 @@ async function buildRows(ctx, deps) {
   } else {
     claudeAccounts.forEach(function (rawName) {
       const account = sanitizeAccount(rawName, ctx);
-      const entry = claudeCache && claudeCache[rawName];
+      let entry = claudeCache && claudeCache[rawName];
+      if (entry && _usage.isForeignCacheEntry(ctx, rawName, entry, { nowMs: nowMs, liveIdentity: deps.liveIdentity })) {
+        entry = {
+          status: 'label-mismatch',
+          reason: _usage.LABEL_MISMATCH_REASON,
+          usage: null,
+          lastGood: null,
+        };
+      }
+      if (!entry && liveInfos && liveInfos[rawName]) {
+        entry = liveInfos[rawName];
+      }
       const resetFallback = cachedResetFor(ctx, rawName, resetMap, nowMs);
       const hasLiveUsage = !!(entry && entry.status === 'ok' && entry.usage);
       const usageObj = entry ? entry.usage || entry.lastGood || null : null;
       const atMs = entry
         ? hasLiveUsage && typeof entry.at === 'number'
           ? entry.at
-          : typeof entry.lastGoodAt === 'number'
-            ? entry.lastGoodAt
-            : typeof entry.at === 'number'
-              ? entry.at
-              : null
+          : hasLiveUsage && typeof entry.readAt === 'number'
+            ? entry.readAt
+            : typeof entry.lastGoodAt === 'number'
+              ? entry.lastGoodAt
+              : typeof entry.at === 'number'
+                ? entry.at
+                : null
         : null;
       // a reading the saved browser session or the rate-limit headers gave (claudesources.js) keeps its
       // own source, and is fresh for as long as that source is not asked again
@@ -677,7 +709,9 @@ async function buildRows(ctx, deps) {
         nowMs >= atMs
       );
       const defaultSrc = isFresh ? viaSrc || 'live' : 'last-known';
-      const wins = usageObj ? _usage.windowsOf(usageObj) : [];
+      const wins = (usageObj ? _usage.windowsOf(usageObj) : []).filter(function (w) {
+        return !isHiddenClaudePool('claude', w.name);
+      });
 
       if (wins.length) {
         wins.forEach(function (w) {
@@ -704,61 +738,93 @@ async function buildRows(ctx, deps) {
               unit: 'pct',
               resetsAt: resetsAt,
               source: src,
+              appLive: !!(hasLiveUsage && src === 'app-oauth' && entry.appLive === true),
               ageSeconds: ageSecondsOf(atMs, nowMs),
             }),
           );
         });
-        // Also surface any active recorded pools for this account not present in wins (e.g. weekly recorded when only 5h cached)
+        // Also surface any active recorded pools for this account not present in wins
         Object.keys(recordsMap).forEach(function (k) {
           if (consumedRecords[k]) return;
           const rec = recordsMap[k];
-          if (rec.tool === 'claude' && rec.account === rawName && isActiveRecord(rec, nowMs)) {
-            consumedRecords[k] = true;
-            rows.push(rowFromRecord(rec, nowMs, ctx));
+          if (rec.tool === 'claude' && rec.account === rawName) {
+            if (isHiddenClaudePool(rec.tool, rec.pool)) {
+              consumedRecords[k] = true;
+              return;
+            }
+            if (isActiveRecord(rec, nowMs)) {
+              consumedRecords[k] = true;
+              rows.push(rowFromRecord(rec, nowMs, ctx));
+            }
           }
         });
       } else {
         let hadRecord = false;
         Object.keys(recordsMap).forEach(function (k) {
           const rec = recordsMap[k];
-          if (rec.tool === 'claude' && rec.account === rawName && isActiveRecord(rec, nowMs)) {
-            consumedRecords[k] = true;
-            hadRecord = true;
-            rows.push(rowFromRecord(rec, nowMs, ctx));
+          if (rec.tool === 'claude' && rec.account === rawName) {
+            if (isHiddenClaudePool(rec.tool, rec.pool)) {
+              consumedRecords[k] = true;
+              return;
+            }
+            if (isActiveRecord(rec, nowMs)) {
+              consumedRecords[k] = true;
+              hadRecord = true;
+              rows.push(rowFromRecord(rec, nowMs, ctx));
+            }
           }
         });
         // the in-app limit message (limit-watch's own source) for the account the CLI is on
         const hit = hadRecord ? null : limitHitFor(ctx, rawName, deps, nowMs);
         if (hit) {
           hadRecord = true;
-          rows.push(
-            makeRow({
-              tool: 'claude',
-              account: account,
-              pool: hit.kind === 'five_hour' ? '5h' : 'weekly',
-              used: 100,
-              left: 0,
-              unit: 'pct',
-              resetsAt: isoOrNull(hit.resetsAt),
-              source: 'limit-message',
-              ageSeconds: ageSecondsOf(Date.parse(hit.at), nowMs),
-            }),
-          );
+          const resetIso = isoOrNull(hit.resetsAt);
+          if (hit.kind === 'five_hour') {
+            rows.push(
+              makeRow({
+                tool: 'claude',
+                account: account,
+                pool: 'weekly',
+                used: null,
+                left: null,
+                unit: 'pct',
+                resetsAt: resetIso,
+                source: 'limit-message',
+                ageSeconds: ageSecondsOf(Date.parse(hit.at), nowMs),
+                reason: resetIso ? '5-hour limit reached until ' + resetIso : '5-hour limit reached',
+              }),
+            );
+          } else {
+            rows.push(
+              makeRow({
+                tool: 'claude',
+                account: account,
+                pool: 'weekly',
+                used: 100,
+                left: 0,
+                unit: 'pct',
+                resetsAt: resetIso,
+                source: 'limit-message',
+                ageSeconds: ageSecondsOf(Date.parse(hit.at), nowMs),
+              }),
+            );
+          }
         }
         if (!hadRecord) {
           const fbNote = sourceNote(ctx, rawName, deps);
           const reason =
+            (entry && typeof entry.reason === 'string' && entry.reason) ||
             (entry && entry.reason && (entry.reason.message || entry.reason.type)) ||
             (entry && entry.note) ||
             (entry && CLAUDE_STATUS_REASONS[entry.status]) ||
-            (entry && entry.status) ||
+            (entry && entry.status && entry.status !== 'ok' ? entry.status : null) ||
             'no cached reading';
           const full = fbNote ? reason + '; ' + fbNote : reason;
           rows.push(
             makeRow({
               tool: 'claude',
               account: account,
-              pool: '5h',
+              pool: 'weekly',
               used: null,
               left: null,
               unit: 'pct',
@@ -1151,7 +1217,9 @@ async function buildRows(ctx, deps) {
       } catch (e) {
         res = { usage: null, reason: (e && e.message) || 'failed' };
       }
-      const wins = res && res.usage ? _usage.windowsOf(res.usage) : [];
+      const wins = (res && res.usage ? _usage.windowsOf(res.usage) : []).filter(function (w) {
+        return !isHiddenClaudePool('claude', w.name);
+      });
       if (!wins.length) {
         r.reason = sanitizeReason(r.reason + '; browser session: ' + ((res && res.reason) || 'no reading'), ctx);
         continue;
@@ -1217,7 +1285,128 @@ async function buildRows(ctx, deps) {
     Object.keys(tu.codex || {}).forEach((slug) =>
       put('codex', sanitizeAccount(slug, ctx), (tu.codex[slug] && tu.codex[slug].pool) || 'weekly', tu.codex[slug]),
     );
-    put('copilot', 'default', 'premium', tu.copilot);
+    // Copilot row contract (read by `keyflip run` Copilot driver, FAB-3526):
+    // `keyflip quota --json` rows with tool: 'copilot', account: <login>,
+    // pool: 'premium' | 'credits', used, left, resetsAt, reason (when used is null).
+    {
+      const cEntry = tu.copilot && typeof tu.copilot === 'object' ? tu.copilot : null;
+      const cEnv = (deps && deps.env) || process.env;
+      const hasCopilotCfg = _toolusage.copilotConfigPresent(ctx, deps);
+      const cUser = _toolusage.copilotLogin(ctx, deps);
+      const cLogin = (cUser && cUser.login) || (cEntry && cEntry.login) || null;
+      const cSignedOut = Boolean((cEntry && cEntry.signedOut) || (hasCopilotCfg && !cUser && !cEnv.GITHUB_COPILOT_TOKEN));
+      const cAccount = sanitizeAccount(cLogin || (cSignedOut ? '-' : 'default'), ctx);
+      const pushCredits = function (cred, src, age, fallbackReset) {
+        if (
+          !cred ||
+          typeof cred !== 'object' ||
+          (!(typeof cred.used === 'number' && Number.isFinite(cred.used)) &&
+            !(typeof cred.left === 'number' && Number.isFinite(cred.left)))
+        )
+          return;
+        const credReset = cred.resetsAt && Date.parse(cred.resetsAt) <= nowMs;
+        const credRow = makeRow({
+          tool: 'copilot',
+          account: cAccount,
+          pool: 'credits',
+          used: credReset ? null : cred.used,
+          left: credReset ? null : cred.left,
+          unit: 'credits',
+          resetsAt: credReset ? null : cred.resetsAt || fallbackReset || null,
+          source: src,
+          ageSeconds: age,
+          reason: credReset ? 'the window reset after this reading' : undefined,
+        });
+        if (cEntry && cEntry.plan) credRow.plan = String(cEntry.plan);
+        rows.push(credRow);
+      };
+      if (cSignedOut) {
+        for (let i = rows.length - 1; i >= 0; i--) {
+          if (rows[i].tool === 'copilot') rows.splice(i, 1);
+        }
+        rows.push(
+          makeRow({
+            tool: 'copilot',
+            account: cAccount,
+            pool: 'premium',
+            used: null,
+            left: null,
+            unit: 'pct',
+            resetsAt: null,
+            source: 'last-known',
+            ageSeconds: cEntry ? ageSecondsOf(cEntry.readAt, nowMs) : null,
+            reason: sanitizeReason((cEntry && cEntry.reason) || _toolusage.COPILOT_SIGNED_OUT, ctx),
+          }),
+        );
+      } else if (cEntry && typeof cEntry.used === 'number') {
+        const cAge = ageSecondsOf(cEntry.readAt, nowMs);
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const r = rows[i];
+          if (
+            r.tool === 'copilot' &&
+            (r.used === null || r.account === cAccount) &&
+            (r.used === null || r.ageSeconds === null || r.ageSeconds >= (cAge === null ? 0 : cAge))
+          ) {
+            rows.splice(i, 1);
+          }
+        }
+        if (!rows.some((r) => r.tool === 'copilot' && r.account === cAccount && typeof r.used === 'number')) {
+          const cReset = cEntry.resetsAt && Date.parse(cEntry.resetsAt) <= nowMs;
+          const cSrc = cAge !== null && cAge * 1000 <= 15 * 60 * 1000 ? 'live' : 'last-known';
+          const premRow = makeRow({
+            tool: 'copilot',
+            account: cAccount,
+            pool: 'premium',
+            used: cReset ? null : cEntry.used,
+            left: cReset ? null : cEntry.left,
+            unit: 'pct',
+            resetsAt: cReset ? null : cEntry.resetsAt,
+            source: cSrc,
+            ageSeconds: cAge,
+            reason: cReset ? 'the window reset after this reading' : undefined,
+          });
+          if (cEntry.plan) premRow.plan = String(cEntry.plan);
+          rows.push(premRow);
+          pushCredits(cEntry.credits, cSrc, cAge, cEntry.resetsAt);
+        }
+      } else if (cEntry && cEntry.reason && (cLogin || cEntry.plan || cEntry.credits)) {
+        if (!rows.some((r) => r.tool === 'copilot')) {
+          const cAge = ageSecondsOf(cEntry.readAt, nowMs);
+          const cSrc = cAge !== null && cAge * 1000 <= 15 * 60 * 1000 ? 'live' : 'last-known';
+          const premRow = makeRow({
+            tool: 'copilot',
+            account: cAccount,
+            pool: 'premium',
+            used: null,
+            left: null,
+            unit: 'pct',
+            resetsAt: null,
+            source: cSrc,
+            ageSeconds: cAge,
+            reason: sanitizeReason(cEntry.reason, ctx),
+          });
+          if (cEntry.plan) premRow.plan = String(cEntry.plan);
+          rows.push(premRow);
+          pushCredits(cEntry.credits, cSrc, cAge, null);
+        }
+      } else if (deps.coverage !== false && cLogin && !rows.some((r) => r.tool === 'copilot')) {
+        const why = typeof deps.explain === 'function' ? deps.explain : explainMissing;
+        rows.push(
+          makeRow({
+            tool: 'copilot',
+            account: cAccount,
+            pool: 'premium',
+            used: null,
+            left: null,
+            unit: 'pct',
+            resetsAt: null,
+            source: 'last-known',
+            ageSeconds: null,
+            reason: sanitizeReason(why(ctx, 'copilot', deps) || 'no reader for this provider', ctx),
+          }),
+        );
+      }
+    }
   }
 
   // ---- 4c. Kiro: the usage the Kiro IDE logged last (the same account limit the CLI spends) ----
@@ -1288,6 +1477,7 @@ async function buildRows(ctx, deps) {
     .forEach(function (k) {
       if (consumedRecords[k]) return;
       const rec = recordsMap[k];
+      if (isHiddenClaudePool(rec.tool, rec.pool)) return;
       if (!isActiveRecord(rec, nowMs)) return;
       rows.push(rowFromRecord(rec, nowMs, ctx));
     });
@@ -1345,7 +1535,8 @@ function renderText(rows) {
       const resetStr = fmtResetUtc(r.resetsAt);
       const resetPart = resetStr ? ', resets ' + resetStr : '';
       const ageStr = fmtAge(r.ageSeconds);
-      const metaParts = [r.source];
+      const srcLabel = r.source === 'app-oauth' && r.appLive ? 'desktop app (live)' : r.source;
+      const metaParts = [srcLabel];
       if (ageStr) metaParts.push(ageStr);
       if (r.used === null && r.reason) metaParts.push(r.reason);
       return head + usagePart + resetPart + ' (' + metaParts.join(', ') + ')';
@@ -1428,13 +1619,15 @@ async function readClaudeSources(ctx, opts) {
     accounts: names.map(function (n) {
       const i = infos[n] || {};
       const wins = i.usage ? _usage.windowsOf(i.usage) : [];
-      return {
+      const row = {
         account: n,
         status: i.status || 'unknown',
         source: i.usage ? i.source || 'oauth' : null,
         ageSeconds: typeof i.readAt === 'number' ? Math.max(0, Math.round((nowMs - i.readAt) / 1000)) : null,
         windows: wins.map((w) => ({ name: w.name, used: Number(w.pct.toFixed(2)), resetsAt: w.resetsAt || null })),
       };
+      if (i.usage && i.appLive === true) row.appLive = true;
+      return row;
     }),
     ownerSteps: steps.map((s) => ({ name: s.name, kind: s.kind, text: s.text, fix: s.fix })),
   };
@@ -1490,7 +1683,7 @@ async function runCli(ctx, rest, io) {
         (a.windows.length
           ? a.windows.map((w) => w.name + ' ' + w.used + '% used').join(', ') +
             ' (' +
-            a.source +
+            (a.source === 'app-oauth' && a.appLive ? 'desktop app (live)' : a.source) +
             ', ' +
             a.ageSeconds +
             's)'

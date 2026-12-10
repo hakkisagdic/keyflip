@@ -7,11 +7,11 @@ import * as _config from './config.js';
 import { atomicWrite } from './fsutil.js';
 import * as _journal from './kfagent/journal.js';
 import * as _selfbin from './selfbin.js';
+import * as backuprotate from './backuprotate.js';
 
 const HOOK_MARKER = 'keyflip-desktop-notice';
 const HOOK_EVENTS = ['PostToolUse', 'UserPromptSubmit'];
 const SETTINGS_BACKUP_PREFIX = 'claude-settings-';
-const BACKUPS_TO_KEEP = 5;
 const DEFAULT_TURN_WAIT_SECONDS = 600;
 
 function noticeDir(ctx) {
@@ -181,18 +181,15 @@ function readSettingsStrict(filePath) {
   return { exists: true, data: parsed, raw: raw, mode: mode };
 }
 
-function pruneSettingsBackups(configDir, keep) {
+function pruneSettingsBackups(ctx, keep, opts) {
   try {
-    const bdir = path.join(configDir, 'backups');
-    const entries = fs
-      .readdirSync(bdir)
-      .filter(function (n) {
-        return n.indexOf(SETTINGS_BACKUP_PREFIX) === 0;
-      })
-      .sort();
-    for (let i = 0; i < entries.length - keep; i++) {
-      fs.rmSync(path.join(bdir, entries[i]), { force: true });
-    }
+    const bdir = path.join(ctx.configDir, 'backups');
+    const entries = backuprotate.collectEntries(bdir, function (n) {
+      return n.indexOf(SETTINGS_BACKUP_PREFIX) === 0;
+    });
+    const rotateOpts = Object.assign({}, opts || {});
+    if (keep !== undefined) rotateOpts.keep = keep;
+    backuprotate.rotate(ctx, entries, rotateOpts);
   } catch {
     /* best effort */
   }
@@ -208,7 +205,7 @@ function backupSettingsFile(ctx, raw) {
     dest = path.join(bdir, SETTINGS_BACKUP_PREFIX + ts + '.' + n++ + '.json');
   }
   atomicWrite(dest, raw, 0o600);
-  pruneSettingsBackups(ctx.configDir, BACKUPS_TO_KEEP);
+  pruneSettingsBackups(ctx);
   return dest;
 }
 

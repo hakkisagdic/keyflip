@@ -225,4 +225,35 @@ async function acquire(configDir, opts) {
   }
 }
 
-export { acquire, pidAlive as _pidAlive, guardFor as _guardFor };
+const EXIT_TEMPFAIL = 75;
+
+function isBusy(err) {
+  return !!(err && err.code === 'ELOCKED');
+}
+
+function busyMessage(what, err, opts) {
+  opts = opts || {};
+  const ms =
+    typeof opts.waitedMs === 'number'
+      ? opts.waitedMs
+      : err && typeof err.waitedMs === 'number'
+        ? err.waitedMs
+        : null;
+  const secs =
+    ms !== null && isFinite(ms) && ms >= 0
+      ? ms > 0 && ms < 1000
+        ? Number((ms / 1000).toFixed(1))
+        : Math.round(ms / 1000)
+      : null;
+  const action = opts.action || 'changed';
+  return (
+    what +
+    ' is busy (another keyflip held the lock' +
+    (secs !== null ? ' for ' + secs + ' s' : '') +
+    '); nothing was ' +
+    action +
+    ', try again'
+  );
+}
+
+export { acquire, EXIT_TEMPFAIL, isBusy, busyMessage, pidAlive as _pidAlive, guardFor as _guardFor };

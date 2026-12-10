@@ -9,6 +9,9 @@ import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
+import { makeCtx } from './helpers.js';
+import * as browser from '../src/browser.js';
+import * as cli from '../src/cli.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 const SECRET = 'FIXTURE-COOKIE-VALUE-9f3a';
@@ -348,3 +351,238 @@ test(
     if (process.env.KF_DEBUG) console.log(JSON.stringify(by[3]).slice(0, 600));
   },
 );
+
+// ---- FAB-2284: hermetic CLI tests with stubbed browser + verify (no network, no real browser) ----
+
+async function runCliInProcess(argv, ctx) {
+  const outChunks = [];
+  const errChunks = [];
+  const origOut = process.stdout.write.bind(process.stdout);
+  const origErr = process.stderr.write.bind(process.stderr);
+  const prevExit = process.exitCode;
+  process.stdout.write = function (c, enc, cb) {
+    if (typeof c === 'string') {
+      outChunks.push(c);
+      if (typeof enc === 'function') enc();
+      else if (typeof cb === 'function') cb();
+      return true;
+    }
+    return origOut(c, enc, cb);
+  };
+  process.stderr.write = function (c, enc, cb) {
+    if (typeof c === 'string') {
+      errChunks.push(c);
+      if (typeof enc === 'function') enc();
+      else if (typeof cb === 'function') cb();
+      return true;
+    }
+    return origErr(c, enc, cb);
+  };
+  process.exitCode = 0;
+  let exitCode;
+  try {
+    await cli.main(argv, ctx);
+    exitCode = process.exitCode || 0;
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+    process.exitCode = prevExit;
+  }
+  return {
+    stdout: outChunks.join(''),
+    stderr: errChunks.join(''),
+    exitCode: exitCode,
+  };
+}
+
+function makeCliBrowserCtx(o) {
+  o = o || {};
+  const ctx = makeCtx({ platform: 'darwin' });
+  fs.mkdirSync(ctx.claudeDir, { recursive: true });
+  fs.writeFileSync(path.join(ctx.claudeDir, '.credentials.json'), '{"live":"x"}');
+  ['gmail', 'yahoo'].forEach(function (n) {
+    const org = n === 'gmail' ? '11111111-1111-4111-8111-111111111111' : '22222222-2222-4222-8222-222222222222';
+    fs.writeFileSync(
+      path.join(ctx.configDir, n + '.json'),
+      JSON.stringify({
+        name: n,
+        email: n + '@example.com',
+        oauthAccount: { emailAddress: n + '@example.com', organizationUuid: org },
+      }),
+    );
+  });
+  const orgMap = {
+    gmail: '11111111-1111-4111-8111-111111111111',
+    yahoo: '22222222-2222-4222-8222-222222222222',
+  };
+  const snapDir = path.join(ctx.configDir, 'browser-sessions');
+  fs.mkdirSync(snapDir, { recursive: true });
+  fs.writeFileSync(path.join(snapDir, 'yahoo__chrome.sql'), "INSERT INTO cookies VALUES('yahoo');\n");
+  let liveJar =
+    o.jar !== undefined
+      ? o.jar
+      : { cookie: 'sessionKey=' + SECRET + '; lastActiveOrg=' + orgMap.gmail, org: orgMap.gmail };
+  const b = { id: 'chrome', name: 'Chrome', proc: 'Google Chrome', cookies: path.join(ctx.home, 'Cookies') };
+  ctx.browser = {
+    supported: function () {
+      return true;
+    },
+    installed: function () {
+      return [b];
+    },
+    readClaudeCookies: function () {
+      return liveJar;
+    },
+    loadSession: function (dir, name, brEntry) {
+      try {
+        return fs.readFileSync(browser.sessionStorePath(dir, name, brEntry.id), 'utf8');
+      } catch {
+        return null;
+      }
+    },
+    readSessionMeta: browser.readSessionMeta,
+    markSessionStale: browser.markSessionStale,
+    isRunning: function () {
+      return false;
+    },
+    quit: function () {},
+    reopen: function () {},
+    saveSession: function () {
+      return true;
+    },
+    restoreClaudeCookies: function () {
+      liveJar = { cookie: 'sessionKey=' + SECRET + '; lastActiveOrg=' + orgMap.yahoo, org: orgMap.yahoo };
+      return { ok: true };
+    },
+  };
+  ctx.run = function (cmd, args) {
+    if (cmd === 'claude' && args && args[0] === 'auth') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({ loggedIn: true, email: 'yahoo@example.com', orgId: orgMap.yahoo }),
+        stderr: '',
+      };
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  ctx.sleep = async function () {};
+  ctx.verifyBrowser = o.verify;
+  return { ctx: ctx, orgMap: orgMap };
+}
+
+function assertNoBrowserLeaks(text, orgMap) {
+  assert.ok(!text.includes(SECRET), 'cookie value leaked');
+  assert.ok(!/sessionKey=/i.test(text), 'sessionKey= leaked');
+  assert.ok(!text.includes('yahoo@example.com'), 'full email leaked: ' + text);
+  assert.ok(!text.includes('gmail@example.com'), 'full email leaked: ' + text);
+  assert.ok(!text.includes(orgMap.yahoo), 'yahoo org uuid leaked');
+  assert.ok(!text.includes(orgMap.gmail), 'gmail org uuid leaked');
+}
+
+test('CLI --only browser with stale 403 snapshot exits 1, prints FAIL fresh-login line, marks stale, leaks nothing', async function () {
+  const { ctx, orgMap } = makeCliBrowserCtx({
+    verify: async function () {
+      throw Object.assign(new Error('403 Forbidden'), { status: 403 });
+    },
+  });
+  const r = await runCliInProcess(['yahoo', '--only', 'browser'], ctx);
+  const out = r.stdout + r.stderr;
+  assert.strictEqual(r.exitCode, 1);
+  assert.match(out, /FAIL.*Chrome/i);
+  assert.match(out, /fresh login needed: open claude\.ai in Chrome and sign in, then `keyflip browser sync`/);
+  assert.ok(!/Browser claude\.ai is on:/.test(out), 'must not claim success');
+  const meta = browser.readSessionMeta(ctx.configDir, 'yahoo', 'chrome');
+  assert.ok(meta && meta.stale === true);
+  assertNoBrowserLeaks(out, orgMap);
+});
+
+test('CLI --only browser with valid snapshot prints "Browser claude.ai is on:" with domain only and exits 0', async function () {
+  const { ctx, orgMap } = makeCliBrowserCtx({
+    verify: async function () {
+      return [{ uuid: orgMap.yahoo }];
+    },
+  });
+  const r = await runCliInProcess(['yahoo', '--only', 'browser'], ctx);
+  const out = r.stdout + r.stderr;
+  assert.strictEqual(r.exitCode, 0);
+  assert.match(out, /Browser claude\.ai is on:.*@example\.com/);
+  assertNoBrowserLeaks(out, orgMap);
+});
+
+test('CLI --only browser with wrong org exits 1, prints FAIL fresh-login line, does not print "is on"', async function () {
+  const { ctx, orgMap } = makeCliBrowserCtx({
+    verify: async function () {
+      return [{ uuid: orgMap.gmail }];
+    },
+  });
+  const r = await runCliInProcess(['yahoo', '--only', 'browser'], ctx);
+  const out = r.stdout + r.stderr;
+  assert.strictEqual(r.exitCode, 1);
+  assert.match(out, /FAIL.*Chrome/i);
+  assert.match(out, /fresh login needed: open claude\.ai in Chrome and sign in, then `keyflip browser sync`/);
+  assert.ok(!/Browser claude\.ai is on:/.test(out));
+  assert.strictEqual(browser.readSessionMeta(ctx.configDir, 'yahoo', 'chrome').reason, 'wrong-org');
+  assertNoBrowserLeaks(out, orgMap);
+});
+
+test('CLI --only browser with network error prints warning, keeps exit code 0, does not print "is on"', async function () {
+  const { ctx, orgMap } = makeCliBrowserCtx({
+    verify: async function () {
+      throw new TypeError('network down');
+    },
+  });
+  const r = await runCliInProcess(['yahoo', '--only', 'browser'], ctx);
+  const out = r.stdout + r.stderr;
+  assert.strictEqual(r.exitCode, 0);
+  assert.match(out, /could not verify/i);
+  assert.ok(!/Browser claude\.ai is on:/.test(out));
+  assert.strictEqual(browser.readSessionMeta(ctx.configDir, 'yahoo', 'chrome'), null);
+  assertNoBrowserLeaks(out, orgMap);
+});
+
+test('CLI browser status: jar without sessionKey is "not signed in"; --json skips verify unless --check', async function () {
+  let verifyCalls = 0;
+  const noSession = makeCliBrowserCtx({
+    jar: { cookie: 'lastActiveOrg=22222222-2222-4222-8222-222222222222', org: '22222222-2222-4222-8222-222222222222' },
+    verify: async function () {
+      verifyCalls++;
+      return [{ uuid: '22222222-2222-4222-8222-222222222222' }];
+    },
+  });
+  const rNoSess = await runCliInProcess(['--json', 'browser', 'status', '--check'], noSession.ctx);
+  assert.strictEqual(rNoSess.exitCode, 0);
+  assert.strictEqual(verifyCalls, 0);
+  const jNoSess = JSON.parse(rNoSess.stdout.trim().split('\n').pop());
+  assert.strictEqual(jNoSess.browsers[0].signedIn, false);
+  assert.strictEqual(jNoSess.browsers[0].label, 'not signed in');
+  assert.strictEqual(jNoSess.browsers[0].verified, null);
+
+  const rNoSessHuman = await runCliInProcess(['browser', 'status'], noSession.ctx);
+  assert.match(rNoSessHuman.stdout, /Chrome:\s*not signed in/);
+  assert.ok(!/matches active/.test(rNoSessHuman.stdout));
+
+  // Signed-in jar: --json defaults to verified: null without calling verify; --check enables it.
+  let signedVerifyCalls = 0;
+  const signed = makeCliBrowserCtx({
+    verify: async function () {
+      signedVerifyCalls++;
+      return [{ uuid: '11111111-1111-4111-8111-111111111111' }];
+    },
+  });
+  const rJsonOff = await runCliInProcess(['--json', 'browser', 'status'], signed.ctx);
+  assert.strictEqual(signedVerifyCalls, 0);
+  const jOff = JSON.parse(rJsonOff.stdout.trim().split('\n').pop());
+  assert.strictEqual(jOff.browsers[0].signedIn, true);
+  assert.strictEqual(jOff.browsers[0].verified, null);
+
+  const rJsonOn = await runCliInProcess(['--json', 'browser', 'status', '--check'], signed.ctx);
+  assert.strictEqual(signedVerifyCalls, 1);
+  const jOn = JSON.parse(rJsonOn.stdout.trim().split('\n').pop());
+  assert.strictEqual(jOn.browsers[0].verified, true);
+  assert.ok(!JSON.stringify(jOn.browsers).includes(signed.orgMap.gmail), 'no org uuid in browser json');
+  assert.ok(!JSON.stringify(jOn.browsers).includes('gmail@example.com'), 'no full email in browser json');
+
+  const rHuman = await runCliInProcess(['browser', 'status'], signed.ctx);
+  assert.strictEqual(signedVerifyCalls, 2, 'human output verifies by default');
+  assert.match(rHuman.stdout, /verified/);
+});

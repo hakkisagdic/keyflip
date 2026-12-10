@@ -191,7 +191,139 @@ function accountUuidOf(ctx, name) {
     return null;
   }
 }
-// -> [{ token, scopes: 'profile'|'inference', expiresAt }] of the account's own desktop-app logins
+function resolveDesktopPassword(ctx, opts, nowMs) {
+  if (opts && opts.safeStoragePassword !== undefined) {
+    return { win32: false, pw: opts.safeStoragePassword, note: opts.safeStoragePassword ? null : 'the desktop Safe Storage key was unavailable' };
+  }
+  if (ctx && Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')) {
+    return { win32: false, pw: ctx.safeStoragePassword, note: ctx.safeStoragePassword ? null : 'the desktop Safe Storage key was unavailable' };
+  }
+  if (process.env.KEYFLIP_SAFE_STORAGE_PW) {
+    return { win32: false, pw: process.env.KEYFLIP_SAFE_STORAGE_PW, note: null };
+  }
+  if (ctx && ctx.platform === 'win32') {
+    return { win32: true, pw: null, note: null };
+  }
+  const st = readState(ctx);
+  const last = st._desktopKey && st._desktopKey.deniedAt;
+  if (typeof last === 'number' && nowMs - last < DESKTOP_KEY_RETRY_MS) {
+    return { win32: false, pw: null, note: 'the desktop Safe Storage key was unavailable (asked again later)' };
+  }
+  const r =
+    ctx && ctx.platform === 'linux'
+      ? spawnSync('secret-tool', ['lookup', 'application', 'Claude'], { encoding: 'utf8', timeout: 5000 })
+      : spawnSync('/usr/bin/security', ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'], {
+          encoding: 'utf8',
+          timeout: 5000,
+        });
+  if (r.status !== 0 || !r.stdout) {
+    st._desktopKey = { deniedAt: nowMs };
+    writeState(ctx, st);
+    return { win32: false, pw: null, note: 'the desktop Safe Storage key was unavailable' };
+  }
+  return { win32: false, pw: r.stdout.replace(/\r?\n$/, ''), note: null };
+}
+function extractAccountTokens(cache, uuid) {
+  const out = [];
+  if (!cache || typeof cache !== 'object' || !uuid) return out;
+  Object.keys(cache).forEach(function (k) {
+    if (k.indexOf(uuid) === -1) return;
+    const v = cache[k];
+    if (!v || !v.token) return;
+    out.push({
+      token: v.token,
+      scopes: /:user:profile$/.test(k) ? 'profile' : 'inference',
+      expiresAt: typeof v.expiresAt === 'number' ? v.expiresAt : null,
+    });
+  });
+  return out;
+}
+function desktopSignedInTo(appCtx, name, uuid) {
+  let active = null;
+  try {
+    active = _appauth.activeProfileName(appCtx);
+  } catch {
+    active = null;
+  }
+  if (active) {
+    return active === name
+      ? { ok: true, note: null }
+      : { ok: false, note: 'the desktop app is signed in to another account (' + active + ')' };
+  }
+  let det = null;
+  try {
+    det = _appauth.detectAppAccount(appCtx);
+  } catch {
+    det = null;
+  }
+  if (!det) return { ok: false, note: 'no desktop app config' };
+  if (
+    det.reason === 'no-desktop-config' ||
+    det.reason === 'no-token-cache' ||
+    det.reason === 'keychain-locked' ||
+    det.reason === 'decrypt-failed'
+  ) {
+    return { ok: false, note: 'the desktop config could not be read (' + det.reason + ')' };
+  }
+  let meta = null;
+  try {
+    meta = _profiles.read(appCtx.configDir, name);
+  } catch {
+    meta = null;
+  }
+  const oa = (meta && meta.oauthAccount) || {};
+  const myEmail = (meta && meta.email) || oa.emailAddress || null;
+  if (det.account && uuid && det.account !== uuid) {
+    return { ok: false, note: 'the desktop app is signed in to another account' };
+  }
+  if (det.org && oa.organizationUuid && det.org !== oa.organizationUuid) {
+    return { ok: false, note: 'the desktop app is signed in to another account' };
+  }
+  if (det.email && myEmail && !_appauth.sameAccountEmail(myEmail, det.email)) {
+    return { ok: false, note: 'the desktop app is signed in to another account' };
+  }
+  if (
+    det.account === uuid ||
+    (det.org && oa.organizationUuid && det.org === oa.organizationUuid) ||
+    (det.email && myEmail && _appauth.sameAccountEmail(myEmail, det.email)) ||
+    (Array.isArray(det.tokenUuids) && det.tokenUuids.indexOf(uuid) !== -1) ||
+    (det.org === null && det.account === null && det.email === null)
+  ) {
+    return { ok: true, note: null };
+  }
+  return { ok: false, note: 'the desktop app is signed in to another account' };
+}
+// -> [{ token, scopes: 'profile'|'inference', expiresAt }] from the desktop app's LIVE config.json
+// when the app is currently signed in to `name`. Read-only: never writes config.json, never logs tokens.
+function desktopLiveTokens(ctx, name, opts) {
+  opts = opts || {};
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const uuid = accountUuidOf(ctx, name);
+  if (!uuid) return { tokens: [], note: 'no account id saved for it' };
+  const cp = _appauth.configPath(ctx);
+  if (!cp) return { tokens: [], note: 'no desktop app config' };
+  let cfg = null;
+  try {
+    cfg = JSON.parse(fs.readFileSync(cp, 'utf8'));
+  } catch {
+    return { tokens: [], note: 'no desktop app config' };
+  }
+  if (!cfg || (!cfg['oauth:tokenCacheV2'] && !cfg['oauth:tokenCache'])) {
+    return { tokens: [], note: 'the desktop config holds no token cache' };
+  }
+  const pwRes = resolveDesktopPassword(ctx, opts, nowMs);
+  if (!pwRes.win32 && !pwRes.pw) return { tokens: [], note: pwRes.note };
+  const appCtx = pwRes.win32 ? ctx : Object.assign({}, ctx, { safeStoragePassword: pwRes.pw });
+  const signed = desktopSignedInTo(appCtx, name, uuid);
+  if (!signed.ok) return { tokens: [], note: signed.note };
+  const liveCache = _appauth.readLiveTokenCache(appCtx);
+  if (!liveCache.cache) return { tokens: [], note: liveCache.note };
+  const out = extractAccountTokens(liveCache.cache, uuid);
+  return out.length
+    ? { tokens: out, live: true }
+    : { tokens: [], note: 'the desktop live config holds no token for this account' };
+}
+// -> [{ token, scopes: 'profile'|'inference', expiresAt }] of the account's own saved desktop-app logins
 function desktopTokens(ctx, name, opts) {
   opts = opts || {};
   const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
@@ -203,62 +335,54 @@ function desktopTokens(ctx, name, opts) {
   } catch {
     return { tokens: [], note: 'no desktop capture' };
   }
-  const blob = capture && capture['oauth:tokenCacheV2'];
+  const blob = capture && (capture['oauth:tokenCacheV2'] || capture['oauth:tokenCache']);
   if (!blob) return { tokens: [], note: 'the capture holds no token cache' };
-  let pw = opts.safeStoragePassword;
-  if (pw === undefined) {
-    const st = readState(ctx);
-    const last = st._desktopKey && st._desktopKey.deniedAt;
-    if (typeof last === 'number' && nowMs - last < DESKTOP_KEY_RETRY_MS)
-      return { tokens: [], note: 'the desktop Safe Storage key was unavailable (asked again later)' };
-    const r = spawnSync(
-      '/usr/bin/security',
-      ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'],
-      {
-        encoding: 'utf8',
-        timeout: 5000,
-      },
-    );
-    if (r.status !== 0) {
-      st._desktopKey = { deniedAt: nowMs };
-      writeState(ctx, st);
-      return { tokens: [], note: 'the desktop Safe Storage key was unavailable' };
-    }
-    pw = r.stdout.replace(/\r?\n$/, '');
-  }
+  const pwRes = resolveDesktopPassword(ctx, opts, nowMs);
+  if (!pwRes.win32 && !pwRes.pw) return { tokens: [], note: pwRes.note };
   let cache = null;
   try {
-    cache = JSON.parse(_appauth.decryptBlob(blob, pw));
+    const plain = pwRes.win32 ? _appauth.decryptAppBlobWin(ctx, blob) : _appauth.decryptBlob(blob, pwRes.pw);
+    cache = plain ? JSON.parse(plain) : null;
   } catch {
     cache = null;
   }
   if (!cache) return { tokens: [], note: 'the capture could not be decrypted' };
-  const out = [];
-  Object.keys(cache).forEach(function (k) {
-    if (k.indexOf(uuid) === -1) return;
-    const v = cache[k];
-    if (!v || !v.token) return;
-    out.push({
-      token: v.token,
-      scopes: /:user:profile$/.test(k) ? 'profile' : 'inference',
-      expiresAt: typeof v.expiresAt === 'number' ? v.expiresAt : null,
-    });
-  });
+  const out = extractAccountTokens(cache, uuid);
   return out.length
     ? { tokens: out }
     : { tokens: [], note: "the capture holds another account's login, not this one's" };
 }
 
 // The usage endpoint with a desktop-app token that has the profile scope (the way /usage reads).
+// Prefers the desktop app's LIVE config token cache when signed in to `name`; falls back to the saved capture.
 async function readViaDesktop(ctx, name, opts, nowMs) {
+  const doFetch = opts.desktopFetch || opts.fetch || null;
+  const pickProfile = function (tokens) {
+    return tokens.filter(function (t) {
+      return t.scopes === 'profile' && (t.expiresAt === null || t.expiresAt > nowMs);
+    })[0];
+  };
+  let liveReason = null;
+  const live = desktopLiveTokens(ctx, name, { nowMs: nowMs, safeStoragePassword: opts.safeStoragePassword });
+  const liveProfile = pickProfile(live.tokens);
+  if (liveProfile) {
+    const r = await _usage.fetchUsageDetailed(liveProfile.token, { fetch: doFetch, nowMs: nowMs });
+    if (r.usage) return { usage: r.usage, appLive: true, fp: _usage.tokenFp(liveProfile.token) };
+    liveReason = 'desktop token refused (HTTP ' + (r.httpStatus || '?') + ')';
+  }
   const d = desktopTokens(ctx, name, { nowMs: nowMs, safeStoragePassword: opts.safeStoragePassword });
-  const profile = d.tokens.filter((t) => t.scopes === 'profile' && (t.expiresAt === null || t.expiresAt > nowMs))[0];
-  if (!profile) return { usage: null, reason: d.note || 'no live profile-scoped desktop token' };
-  const r = await _usage.fetchUsageDetailed(profile.token, { fetch: opts.desktopFetch, nowMs: nowMs });
-  if (r.usage) return { usage: r.usage };
+  const profile = pickProfile(d.tokens);
+  if (!profile) {
+    return { usage: null, reason: liveReason || d.note || live.note || 'no live profile-scoped desktop token' };
+  }
+  if (liveProfile && profile.token === liveProfile.token) {
+    return { usage: null, reason: liveReason };
+  }
+  const r = await _usage.fetchUsageDetailed(profile.token, { fetch: doFetch, nowMs: nowMs });
+  if (r.usage) return { usage: r.usage, appLive: false, fp: _usage.tokenFp(profile.token) };
   return {
     usage: null,
-    reason: 'the desktop token was refused by the usage endpoint (HTTP ' + (r.httpStatus || '?') + ')',
+    reason: 'desktop token refused (HTTP ' + (r.httpStatus || '?') + ')',
   };
 }
 
@@ -283,6 +407,16 @@ function credentialProof(ctx, name, blob, opts) {
         ? 'expired ' + new Date(exp).toISOString() + (o.refreshToken ? ', refresh token held' : ', no refresh token')
         : 'unexpired',
   });
+  const dl = desktopLiveTokens(ctx, name, { nowMs: nowMs, safeStoragePassword: opts.safeStoragePassword });
+  rows.push({
+    source: 'desktop app live config',
+    state: dl.tokens.length
+      ? dl.tokens.length +
+        ' own token(s), ' +
+        dl.tokens.filter((t) => t.expiresAt === null || t.expiresAt > nowMs).length +
+        ' unexpired'
+      : dl.note || 'none',
+  });
   const d = desktopTokens(ctx, name, { nowMs: nowMs, safeStoragePassword: opts.safeStoragePassword });
   rows.push({
     source: 'desktop app capture',
@@ -294,6 +428,29 @@ function credentialProof(ctx, name, blob, opts) {
       : d.note || 'none',
   });
   return rows;
+}
+
+function isForeignLiveToken(ctx, name, token, opts) {
+  if (!token || !ctx || !ctx.store || typeof ctx.store.getLive !== 'function') return false;
+  let liveTok = null;
+  try {
+    const liveBlob = ctx.store.getLive();
+    liveTok = liveBlob ? tokenOfBlob(liveBlob) : null;
+  } catch {
+    liveTok = null;
+  }
+  if (!liveTok || fp(liveTok) !== fp(token)) return false;
+  let id = null;
+  if (opts && opts.liveIdentity !== undefined) {
+    id = typeof opts.liveIdentity === 'function' ? opts.liveIdentity(ctx) : opts.liveIdentity;
+  } else {
+    try {
+      id = _identity.liveSync(ctx, { nowMs: opts && opts.nowMs });
+    } catch {
+      id = null;
+    }
+  }
+  return Boolean(id && id.source && id.source !== 'label' && (id.unsaved || (id.name && id.name !== name)));
 }
 
 // ---- shared tokens -----------------------------------------------------------------------------------
@@ -408,7 +565,22 @@ async function readFallback(ctx, name, blob, opts) {
     entry.tries = {};
   }
   entry.fp = tfp;
+  const cachedFp = entry.readingFp || (entry.source === 'headers' ? entry.fp : null);
+  if (
+    entry.usage &&
+    cachedFp &&
+    _usage.isForeignCacheEntry(ctx, name, { fp: cachedFp }, { nowMs: nowMs, liveIdentity: opts.liveIdentity })
+  ) {
+    delete entry.usage;
+    delete entry.source;
+    delete entry.at;
+    delete entry.appLive;
+    delete entry.readingFp;
+    st[name] = entry;
+    writeState(ctx, st);
+  }
   const reasons = [];
+  let labelMismatch = false;
   const keep = function (res) {
     st[name] = entry;
     writeState(ctx, st);
@@ -416,10 +588,13 @@ async function readFallback(ctx, name, blob, opts) {
   };
 
   if (entry.usage && !opts.force && entry.source && nowMs >= entry.at && nowMs - entry.at < INTERVAL_MS[entry.source]) {
-    return { usage: entry.usage, source: entry.source, readAt: entry.at, cached: true };
+    const hit = { usage: entry.usage, source: entry.source, readAt: entry.at, cached: true };
+    if (entry.source === 'app-oauth' && entry.appLive === true) hit.appLive = true;
+    if (entry.readingFp) hit.fp = entry.readingFp;
+    return hit;
   }
 
-  // 0. the desktop app's own profile-scoped login: the same call /usage makes
+  // 0. the desktop app's own profile-scoped login: live config first, then saved capture
   if (opts.desktop !== false) {
     const t = entry.tries['app-oauth'];
     if (t && t.until > nowMs && !opts.force)
@@ -435,8 +610,15 @@ async function readFallback(ctx, name, blob, opts) {
         entry.usage = r.usage;
         entry.source = 'app-oauth';
         entry.at = nowMs;
+        if (r.appLive === true) entry.appLive = true;
+        else delete entry.appLive;
+        if (r.fp) entry.readingFp = r.fp;
+        else delete entry.readingFp;
         delete entry.tries['app-oauth'];
-        return keep({ usage: r.usage, source: 'app-oauth', readAt: nowMs, cached: false });
+        const res = { usage: r.usage, source: 'app-oauth', readAt: nowMs, cached: false };
+        if (r.appLive === true) res.appLive = true;
+        if (r.fp) res.fp = r.fp;
+        return keep(res);
       }
       entry.tries['app-oauth'] = backoffUntil(entry, 'app-oauth', nowMs, null);
       reasons.push('desktop token: ' + r.reason);
@@ -463,6 +645,8 @@ async function readFallback(ctx, name, blob, opts) {
         entry.usage = r.usage;
         entry.source = 'web';
         entry.at = nowMs;
+        delete entry.appLive;
+        delete entry.readingFp;
         delete entry.tries.web;
         return keep({ usage: r.usage, source: 'web', readAt: nowMs, cached: false });
       }
@@ -473,38 +657,49 @@ async function readFallback(ctx, name, blob, opts) {
 
   // 2. the rate-limit headers, only for the account the token really belongs to
   if (opts.headers !== false && token) {
-    const sh = sharedToken(ctx, name, token, opts);
-    if (sh.owner !== name) {
-      entry.duplicateOf = sh.owner;
-      reasons.push(
-        'its saved CLI login is the same token as ' +
-          sh.owner +
-          ', so the headers belong to that account (sign in as this one: keyflip login ' +
-          name +
-          ')',
-      );
+    if (isForeignLiveToken(ctx, name, token, Object.assign({}, opts, { nowMs: nowMs }))) {
+      labelMismatch = true;
+      reasons.push(_usage.LABEL_MISMATCH_REASON);
     } else {
-      delete entry.duplicateOf;
-      const t = entry.tries.headers;
-      if (t && t.until > nowMs && !opts.force)
-        reasons.push('headers: retried after ' + new Date(t.until).toISOString());
-      else {
-        const r = await probeHeaders(token, Object.assign({}, opts, { nowMs: nowMs }));
-        if (r.usage) {
-          entry.usage = r.usage;
-          entry.source = 'headers';
-          entry.at = nowMs;
-          delete entry.tries.headers;
-          delete entry.dead;
-          return keep({ usage: r.usage, source: 'headers', readAt: nowMs, cached: false });
+      const sh = sharedToken(ctx, name, token, opts);
+      if (sh.owner !== name) {
+        entry.duplicateOf = sh.owner;
+        reasons.push(
+          'its saved CLI login is the same token as ' +
+            sh.owner +
+            ', so the headers belong to that account (sign in as this one: keyflip login ' +
+            name +
+            ')',
+        );
+      } else {
+        delete entry.duplicateOf;
+        const t = entry.tries.headers;
+        if (t && t.until > nowMs && !opts.force)
+          reasons.push('headers: retried after ' + new Date(t.until).toISOString());
+        else {
+          const r = await probeHeaders(token, Object.assign({}, opts, { nowMs: nowMs }));
+          if (r.usage) {
+            entry.usage = r.usage;
+            entry.source = 'headers';
+            entry.at = nowMs;
+            delete entry.appLive;
+            entry.readingFp = _usage.tokenFp(token);
+            delete entry.tries.headers;
+            delete entry.dead;
+            return keep({ usage: r.usage, source: 'headers', readAt: nowMs, cached: false, fp: entry.readingFp });
+          }
+          entry.tries.headers = backoffUntil(entry, 'headers', nowMs, r.retryAfterMs);
+          if (r.dead) entry.dead = true;
+          reasons.push('headers: ' + r.reason);
         }
-        entry.tries.headers = backoffUntil(entry, 'headers', nowMs, r.retryAfterMs);
-        if (r.dead) entry.dead = true;
-        reasons.push('headers: ' + r.reason);
       }
     }
   }
-  const out = { usage: null, reason: reasons.join('; ') || 'no fallback source available' };
+  const out = {
+    usage: null,
+    reason: labelMismatch ? _usage.LABEL_MISMATCH_REASON : reasons.join('; ') || 'no fallback source available',
+  };
+  if (labelMismatch) out.labelMismatch = true;
   entry.lastReason = out.reason;
   try {
     entry.proof = { at: nowMs, credentials: credentialProof(ctx, name, blob, opts) };
@@ -635,6 +830,7 @@ export {
   PROBE_MODEL,
   readFallback,
   desktopTokens,
+  desktopLiveTokens,
   credentialProof,
   probeHeaders,
   usageFromHeaders,

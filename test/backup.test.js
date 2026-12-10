@@ -36,3 +36,34 @@ test('a backup carries metadata but NEVER a secret dir or an auth.json', functio
   assert.strictEqual(files.indexOf('app/me.cookies'), -1, 'app cookies are NEVER copied');
   assert.strictEqual(files.indexOf('auth.json'), -1, 'a loose auth.json is NEVER copied');
 });
+
+test('backup.prune keeps newest 3 old backups, moves older ones to Trash, and lets young extras wait', function () {
+  const DAY = 24 * 60 * 60 * 1000;
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+  const ctx = makeCtx({ platform: 'darwin', nowMs: nowMs });
+  fs.writeFileSync(path.join(ctx.configDir, 'accounts.json'), '[]');
+
+  let n = 0;
+  ctx.now = function () {
+    return '2026-07-02T09:00:0' + n++ + '.000Z';
+  };
+  for (let i = 0; i < 5; i++) {
+    const snap = backup.create(ctx, { keep: Infinity });
+    const mt = new Date(nowMs - (15 - i) * DAY);
+    fs.utimesSync(snap.path, mt, mt);
+  }
+  const trashed = backup.prune(ctx);
+  assert.strictEqual(trashed, 2);
+  assert.strictEqual(backup.list(ctx).length, 3);
+  assert.strictEqual(fs.readdirSync(path.join(ctx.home, '.Trash')).length, 2);
+
+  // Three recent kept backups plus two fresh extras (< 7d) stay waiting.
+  backup.list(ctx).forEach(function (b) {
+    const mt = new Date(nowMs - 2 * DAY);
+    fs.utimesSync(b.path, mt, mt);
+  });
+  backup.create(ctx, { keep: Infinity });
+  backup.create(ctx, { keep: Infinity });
+  assert.strictEqual(backup.prune(ctx), 0);
+  assert.strictEqual(backup.list(ctx).length, 5);
+});

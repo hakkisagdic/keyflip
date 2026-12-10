@@ -164,8 +164,9 @@ function keychainText(e) {
 function notRunnableReason(r) {
   if (r.deadReason) return r.deadReason;
   if (r.duplicate) return r.duplicate;
-  if (r.unreadable)
-    return r.account + ': keychain unreadable, the saved login could not be read (' + r.unreadable + ')';
+  // pace rows carry the Keychain fault in `keychainUnreadable`; their `unreadable` is the no-reading reason
+  const ku = Object.prototype.hasOwnProperty.call(r, 'keychainUnreadable') ? r.keychainUnreadable : r.unreadable;
+  if (ku) return r.account + ': keychain unreadable, the saved login could not be read (' + ku + ')';
   return r.account + ': no saved CLI login';
 }
 

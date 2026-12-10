@@ -247,6 +247,7 @@ test('the load brake governs the raw embedding too', async function () {
     embedBatch: 4,
     embedPauseMs: 10,
     cores: 4,
+    maxLoadFactor: 1.5, // the brake is off by default (FAB-3522); this test turns it on
     loadavg: () => 4 * 3, // twice the 1.5 x cores limit: back off, never give up within the run
     loadGiveUpMin: 0,
     sleep: async (ms) => void sleeps.push(ms),

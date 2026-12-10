@@ -206,19 +206,38 @@ async function api(path_, cookie, opts) {
   opts = opts || {};
   const doFetch = opts.fetch || (typeof fetch !== 'undefined' ? fetch : null);
   if (!doFetch) throw new Error('no fetch available');
-  const res = await doFetch('https://claude.ai' + path_, {
+  const fetchOpts = {
     headers: headers(cookie),
     signal:
       typeof AbortSignal !== 'undefined' && AbortSignal.timeout
         ? AbortSignal.timeout(opts.timeoutMs || 15000)
         : undefined,
-  });
+  };
+  if (opts.redirect) fetchOpts.redirect = opts.redirect;
+  const res = await doFetch('https://claude.ai' + path_, fetchOpts);
+  if (res.status >= 300 && res.status < 400) {
+    const loc =
+      res.headers && typeof res.headers.get === 'function' ? String(res.headers.get('location') || '') : '';
+    if (/\/login(?:[/?#]|$)/.test(loc)) {
+      throw Object.assign(new Error('claude.ai redirected to /login'), { status: res.status, code: 'login-redirect' });
+    }
+  }
+  if (res.redirected && typeof res.url === 'string' && /\/login(?:[/?#]|$)/.test(res.url)) {
+    throw Object.assign(new Error('claude.ai redirected to /login'), {
+      status: res.status || 302,
+      code: 'login-redirect',
+    });
+  }
   if (res.status === 403)
-    throw new Error(
-      'claude.ai returned 403 — the Cloudflare clearance cookie is stale; open the Claude desktop app (or claude.ai) once, then retry',
+    throw Object.assign(
+      new Error(
+        'claude.ai returned 403 — the Cloudflare clearance cookie is stale; open the Claude desktop app (or claude.ai) once, then retry',
+      ),
+      { status: 403 },
     );
-  if (res.status === 401) throw new Error('claude.ai returned 401 — the session is not authenticated');
-  if (!res.ok) throw new Error('claude.ai API ' + path_ + ' -> HTTP ' + res.status);
+  if (res.status === 401)
+    throw Object.assign(new Error('claude.ai returned 401 — the session is not authenticated'), { status: 401 });
+  if (!res.ok) throw Object.assign(new Error('claude.ai API ' + path_ + ' -> HTTP ' + res.status), { status: res.status });
   return res.json();
 }
 
@@ -485,6 +504,7 @@ export {
   decryptCookie,
   sqliteRoArg,
   activeOrg,
+  api,
   headers,
   listLocal,
   getLocal,

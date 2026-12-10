@@ -248,3 +248,34 @@ test('the switch labels never carry an e-mail address', async function () {
     assert.match(e.message, /from \[EMAIL\] to beta \(app quota\)/);
   });
 });
+
+test('installHook rotates old settings backups to Trash (keeps 3) and lets young extras wait', async function () {
+  await withTempCtx(async function (ctx) {
+    ctx.platform = 'darwin';
+    const bdir = path.join(ctx.configDir, 'backups');
+    fs.mkdirSync(bdir, { recursive: true });
+    fs.mkdirSync(path.dirname(ctx.claudeSettingsPath), { recursive: true });
+    fs.writeFileSync(ctx.claudeSettingsPath, JSON.stringify({ model: 'opus' }), { mode: 0o600 });
+
+    const DAY = 24 * 60 * 60 * 1000;
+    const nowMs = Date.now();
+    for (let i = 1; i <= 5; i++) {
+      const p = path.join(bdir, 'claude-settings-2026-01-0' + i + 'T00-00-00-000Z.json');
+      fs.writeFileSync(p, '{}');
+      const mt = new Date(nowMs - (15 - i) * DAY);
+      fs.utimesSync(p, mt, mt);
+    }
+
+    desktopnotice.installHook(ctx, { command: 'keyflip hook desktop-notice --marker keyflip-desktop-notice' });
+    assert.strictEqual(fs.readdirSync(bdir).length, 3);
+    assert.strictEqual(fs.readdirSync(path.join(ctx.home, '.Trash')).length, 3);
+
+    // When all 3 kept backups are young (<7d), a 4th fresh backup waits alongside them.
+    fs.readdirSync(bdir).forEach(function (n) {
+      const mt = new Date(nowMs - 2 * DAY);
+      fs.utimesSync(path.join(bdir, n), mt, mt);
+    });
+    desktopnotice.installHook(ctx, { command: 'keyflip hook desktop-notice --marker keyflip-desktop-notice' });
+    assert.strictEqual(fs.readdirSync(bdir).length, 4);
+  });
+});

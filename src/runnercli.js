@@ -12,7 +12,7 @@ import * as accountdir from './accountdir.js';
 import * as profiles from './profiles.js';
 
 const RUN_USAGE = [
-  'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical]',
+  'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical] [--light]',
   '                   [--cwd D] [--log F] [--label L] [--owner-pid N] [--max-hours N] [--env KEY=VALUE]... -- <cmd...>',
   "                   (an option this command does not know is refused; --env cannot set the job's login or API key)",
   '       keyflip run --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
@@ -93,8 +93,13 @@ function fmtJob(j) {
       : [];
   const flg = flagNames.length ? ' FLAG(' + flagNames.join(',') + ')' : '';
   const crit = j.inCritical ? ' CRITICAL(' + j.criticalReasons.join(',') + ')' : '';
+  let stateStr = j.state;
+  if (j.state === 'waiting') {
+    const sinceMs = Date.parse(j.waitingSince || j.requestedAt || '');
+    if (Number.isFinite(sinceMs)) stateStr += ' (' + runner.fmtAge(Math.max(0, Date.now() - sinceMs)) + ')';
+  }
   const end =
-    j.state === 'running' || j.state === 'queued'
+    j.state === 'running' || j.state === 'queued' || j.state === 'waiting'
       ? ''
       : ' exit=' +
         (j.exitCode === null || j.exitCode === undefined ? '-' : j.exitCode) +
@@ -102,7 +107,7 @@ function fmtJob(j) {
   return (
     j.id +
     '  ' +
-    j.state +
+    stateStr +
     end +
     flg +
     crit +
@@ -115,7 +120,7 @@ function fmtJob(j) {
     ' pgid=' +
     (j.pgid || '-') +
     '  ' +
-    (j.startedAt || j.requestedAt || '')
+    (j.startedAt || j.waitingSince || j.requestedAt || '')
   );
 }
 
@@ -135,6 +140,7 @@ const START_FLAGS = [
   'strategy',
   'env',
   'critical',
+  'light',
   'attach',
   'force',
   'json',
@@ -269,6 +275,7 @@ async function startOnAccount(ctx, f, cmd, deps) {
       label: f.label || 'account ' + account,
       critical: !!f.critical,
       criticalLock: f['critical-lock'],
+      light: !!f.light,
       ownerPid: f['owner-pid'],
       maxHours: f['max-hours'],
       env: env,
@@ -387,6 +394,7 @@ async function startOnFallback(ctx, f, cmd, deps, why) {
     label: f.label || 'fallback ' + name,
     critical: !!f.critical,
     criticalLock: f['critical-lock'],
+    light: !!f.light,
     ownerPid: f['owner-pid'],
     maxHours: f['max-hours'],
     env: env,
@@ -502,6 +510,7 @@ async function runCli(ctx, rest, io, deps) {
           label: f.label,
           critical: !!f.critical,
           criticalLock: f['critical-lock'],
+          light: !!f.light,
           ownerPid: f['owner-pid'],
           maxHours: f['max-hours'],
           env: extraEnv ? Object.assign({}, process.env, extraEnv) : undefined,
@@ -520,9 +529,15 @@ async function runCli(ctx, rest, io, deps) {
             picked.reason +
             ')',
         );
-      io.print(
-        '  ' + rec.state + ' under the runner' + (rec.pid ? ' (pid ' + rec.pid + ', group ' + rec.pgid + ')' : ''),
-      );
+      if (rec.state === 'waiting') {
+        const slots = runner.slotsSummary(ctx);
+        const ahead = runner.waitingAhead(ctx, rec.id);
+        io.print('  waiting for a runner slot (' + slots.used + '/' + slots.max + ' busy, ' + ahead + ' ahead)');
+      } else {
+        io.print(
+          '  ' + rec.state + ' under the runner' + (rec.pid ? ' (pid ' + rec.pid + ', group ' + rec.pgid + ')' : ''),
+        );
+      }
       io.print('  log: ' + rec.log);
       io.print('  keyflip run status ' + rec.id + '   ·   keyflip run stop ' + rec.id);
     });
@@ -533,7 +548,11 @@ async function runCli(ctx, rest, io, deps) {
   switch (sub) {
     case 'list': {
       const jobs = runner.list(ctx, { owner: f.owner, tool: f.tool, running: !!f.running, all: !!f.all });
-      out({ jobs: jobs, runner: runner.runnerState(ctx) }, function () {
+      const rs = runner.runnerState(ctx);
+      out({ jobs: jobs, runner: rs }, function () {
+        if (rs.slots && rs.slots.max > 0) {
+          io.print('slots: ' + rs.slots.used + '/' + rs.slots.max + ' busy, ' + rs.slots.waiting + ' waiting');
+        }
         if (!jobs.length) io.print('no jobs' + (f.running ? ' running' : ''));
         jobs.forEach(function (j) {
           io.print(fmtJob(j));
@@ -554,6 +573,9 @@ async function runCli(ctx, rest, io, deps) {
         io.print('  tool: ' + j.tool + '   cwd: ' + j.cwd);
         io.print('  command: ' + j.cmd.join(' '));
         io.print('  log: ' + j.log);
+        if (j.parentJob) io.print('  parent job: ' + j.parentJob);
+        if (j.light) io.print('  light: true');
+        if (j.waitingSince) io.print('  waiting since: ' + j.waitingSince);
         if (j.criticalLock) io.print('  critical lock: ' + j.criticalLock);
       });
       return;
@@ -581,7 +603,7 @@ async function runCli(ctx, rest, io, deps) {
       }
       out(w, function () {
         io.print(fmtJob(w.record));
-        if (!w.done) io.print('  still running after the timeout');
+        if (!w.done) io.print('  still ' + (w.record.state === 'waiting' ? 'waiting' : 'running') + ' after the timeout');
       });
       // A job killed by a signal, lost, failed or ended with an unknown status is never a success.
       process.exitCode = w.done ? exitCodeOf(w.record) : 124;

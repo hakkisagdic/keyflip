@@ -100,7 +100,7 @@ test('K1: 3 Claude accounts + 2 agy pools print used before left on every row an
         at: nowMs - 60000,
         status: 'ok',
         usage: {
-          windows: [{ name: '5h', pct: 50, resetsAt: '2026-12-04T16:00:00.000Z', limiting: true }],
+          windows: [{ name: 'weekly', pct: 50, resetsAt: '2026-12-11T16:00:00.000Z', limiting: true }],
         },
       },
     }),
@@ -129,9 +129,10 @@ test('K1: 3 Claude accounts + 2 agy pools print used before left on every row an
   );
 
   const rows = await quotatable.buildRows(ctx, { nowMs: nowMs });
-  assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-a' && r.pool === '5h' && r.used === 3));
+  assert.strictEqual(rows.some((r) => r.tool === 'claude' && r.pool === '5h'), false);
+  assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-a' && r.pool === 'weekly' && r.used === 25));
   assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-b' && r.pool === 'weekly' && r.used === 100));
-  assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-c' && r.pool === '5h' && r.used === 50));
+  assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-c' && r.pool === 'weekly' && r.used === 50));
   assert.ok(rows.some((r) => r.tool === 'antigravity' && r.pool === 'gemini' && r.used === 12 && r.left === 88));
   assert.ok(rows.some((r) => r.tool === 'antigravity' && r.pool === 'claude_gpt' && r.used === 60 && r.left === 40));
 
@@ -240,7 +241,7 @@ test('K3: keyflip quota --json returns valid JSON with full schema and zero emai
       'acct-a': {
         at: Date.now() - 60000,
         status: 'ok',
-        usage: { windows: [{ name: '5h', pct: 15, resetsAt: '2026-12-04T15:00:00.000Z', limiting: true }] },
+        usage: { windows: [{ name: 'weekly', pct: 15, resetsAt: '2026-12-11T15:00:00.000Z', limiting: true }] },
       },
     }),
     { mode: 0o600 },
@@ -295,7 +296,7 @@ test('K6: quota record writes 0600, updates quota --json, records ui-only-quota 
     {
       tool: 'claude',
       account: 'acct-a',
-      pool: '5h',
+      pool: 'weekly:sonnet',
       used: 55,
       resetsAt: '2026-12-04T15:00:00.000Z',
       source: 'ui',
@@ -310,12 +311,13 @@ test('K6: quota record writes 0600, updates quota --json, records ui-only-quota 
 
   // Recorded value older than its reset time is ignored
   const afterReset = await quotatable.buildRows(ctx, { nowMs: Date.parse('2026-12-04T16:00:00.000Z') });
-  const staleRow = afterReset.find((r) => r.tool === 'claude' && r.account === 'acct-a' && r.pool === '5h');
+  const staleRow = afterReset.find((r) => r.tool === 'claude' && r.account === 'acct-a' && r.pool === 'weekly:sonnet');
   assert.ok(!staleRow || staleRow.source !== 'ui', 'expired ui record must be ignored');
 
   // Invalid inputs exit non-zero and write nothing new
   const beforeFile = fs.readFileSync(quotatable.recordsPath(ctx), 'utf8');
   const badCases = [
+    ['quota', 'record', 'claude', 'acct-a', '5h', '--used', '10', '--source', 'manual'],
     ['quota', 'record', 'claude', 'acct-a', 'bad-pool', '--used', '10', '--source', 'manual'],
     ['quota', 'record', 'claude', 'acct-a', 'weekly', '--used', 'abc', '--source', 'manual'],
     ['quota', 'record', 'claude', 'unknown-acct', 'weekly', '--used', '10', '--source', 'manual'],
@@ -459,4 +461,440 @@ test('quota --json without a desktop app has no desktopApp key (existing shape u
   const out = [];
   await quotatable.runCli(ctx, [], { JSON_MODE: true, jsonOut: (o) => out.push(o) });
   assert.deepStrictEqual(Object.keys(out[0]), ['rows']);
+});
+
+// ---- FAB-653: no 5-hour Claude rows in the quota table ----------------------------------------
+
+test('quota: a Claude reading with 5h, weekly, and weekly:<model> emits weekly and weekly:<model> only', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+  seedClaudeAccounts(ctx, ['acct-a', 'acct-web']);
+
+  const rows = await quotatable.buildRows(ctx, {
+    nowMs: nowMs,
+    coverage: false,
+    limitHit: false,
+    readApiCredits: async () => [],
+    readAgy: async () => [],
+    readProviders: async () => [],
+    readClaudeUsage: async () => ({
+      'acct-a': {
+        at: nowMs - 30000,
+        status: 'ok',
+        usage: {
+          windows: [
+            { name: '5h', pct: 45, resetsAt: '2026-12-04T16:00:00.000Z', limiting: true },
+            { name: 'weekly', pct: 20, resetsAt: '2026-12-10T00:00:00.000Z', limiting: true },
+            { name: 'weekly:opus', pct: 12, resetsAt: '2026-12-10T00:00:00.000Z', limiting: false },
+          ],
+        },
+      },
+      'acct-web': { at: nowMs - 30000, status: 'no-token', usage: null },
+    }),
+    webUsage: async (_c, name) => {
+      if (name !== 'acct-web') return { usage: null };
+      return {
+        usage: {
+          windows: [
+            { name: '5h', pct: 80, resetsAt: '2026-12-04T15:00:00.000Z' },
+            { name: 'weekly', pct: 33, resetsAt: '2026-12-09T00:00:00.000Z' },
+          ],
+        },
+      };
+    },
+    records: {
+      'claude\x00acct-a\x005h': {
+        tool: 'claude',
+        account: 'acct-a',
+        pool: '5h',
+        used: 99,
+        left: 1,
+        unit: 'pct',
+        resetsAt: '2026-12-04T17:00:00.000Z',
+        source: 'manual',
+        recordedAt: new Date(nowMs).toISOString(),
+      },
+    },
+  });
+
+  const claudeRows = rows.filter((r) => r.tool === 'claude');
+  assert.strictEqual(claudeRows.some((r) => r.pool === '5h'), false);
+  assert.deepStrictEqual(
+    claudeRows.map((r) => [r.account, r.pool, r.used]),
+    [
+      ['acct-a', 'weekly', 20],
+      ['acct-a', 'weekly:opus', 12],
+      ['acct-web', 'weekly', 33],
+    ],
+  );
+});
+
+test('quota: failed or missing Claude readings emit placeholder rows with pool weekly', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+  seedClaudeAccounts(ctx, ['acct-a', 'acct-5h-only']);
+
+  const failedRows = await quotatable.buildRows(ctx, {
+    nowMs: nowMs,
+    coverage: false,
+    readApiCredits: async () => [],
+    readAgy: async () => [],
+    readProviders: async () => [],
+    readClaudeUsage: async () => {
+      throw new Error('endpoint down');
+    },
+  });
+  assert.strictEqual(failedRows.length, 1);
+  assert.strictEqual(failedRows[0].tool, 'claude');
+  assert.strictEqual(failedRows[0].pool, 'weekly');
+  assert.strictEqual(failedRows[0].used, null);
+  assert.strictEqual(failedRows[0].left, null);
+  assert.match(failedRows[0].reason, /endpoint down/);
+
+  const missingRows = await quotatable.buildRows(ctx, {
+    nowMs: nowMs,
+    coverage: false,
+    limitHit: false,
+    readApiCredits: async () => [],
+    readAgy: async () => [],
+    readProviders: async () => [],
+    readClaudeUsage: async () => ({
+      'acct-a': { at: nowMs - 1000, status: 'no-creds', usage: null },
+      'acct-5h-only': {
+        at: nowMs - 1000,
+        status: 'ok',
+        usage: { windows: [{ name: '5h', pct: 60, resetsAt: '2026-12-04T16:00:00.000Z' }] },
+      },
+    }),
+  });
+  assert.strictEqual(missingRows.some((r) => r.tool === 'claude' && r.pool === '5h'), false);
+  const aRow = missingRows.find((r) => r.account === 'acct-a');
+  const only5hRow = missingRows.find((r) => r.account === 'acct-5h-only');
+  assert.strictEqual(aRow.pool, 'weekly');
+  assert.strictEqual(aRow.used, null);
+  assert.match(aRow.reason, /no saved CLI login/);
+  assert.strictEqual(only5hRow.pool, 'weekly');
+  assert.strictEqual(only5hRow.used, null);
+  assert.strictEqual(only5hRow.reason, 'no cached reading');
+});
+
+test('quota: a 5-hour limit message with no weekly record emits one weekly row with used null and reason', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+  seedClaudeAccounts(ctx, ['acct-a', 'acct-b']);
+
+  const rows = await quotatable.buildRows(ctx, {
+    nowMs: nowMs,
+    coverage: false,
+    readApiCredits: async () => [],
+    readAgy: async () => [],
+    readProviders: async () => [],
+    readClaudeUsage: async () => ({}),
+    limitHit: (_c, name) => {
+      if (name === 'acct-a') {
+        return {
+          kind: 'five_hour',
+          at: '2026-12-04T11:55:00.000Z',
+          resetsAt: '2026-12-04T17:00:00.000Z',
+        };
+      }
+      return {
+        kind: 'five_hour',
+        at: '2026-12-04T11:55:00.000Z',
+        resetsAt: null,
+      };
+    },
+  });
+
+  assert.strictEqual(rows.some((r) => r.tool === 'claude' && r.pool === '5h'), false);
+  const a = rows.find((r) => r.account === 'acct-a');
+  const b = rows.find((r) => r.account === 'acct-b');
+  assert.strictEqual(a.pool, 'weekly');
+  assert.strictEqual(a.used, null);
+  assert.strictEqual(a.left, null);
+  assert.strictEqual(a.source, 'limit-message');
+  assert.strictEqual(a.resetsAt, '2026-12-04T17:00:00.000Z');
+  assert.strictEqual(a.reason, '5-hour limit reached until 2026-12-04T17:00:00.000Z');
+
+  assert.strictEqual(b.pool, 'weekly');
+  assert.strictEqual(b.used, null);
+  assert.strictEqual(b.left, null);
+  assert.strictEqual(b.source, 'limit-message');
+  assert.strictEqual(b.resetsAt, null);
+  assert.strictEqual(b.reason, '5-hour limit reached');
+});
+
+test('quota: a 5-hour limit message is dropped when a weekly record or reading already exists', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+  seedClaudeAccounts(ctx, ['acct-rec', 'acct-read']);
+
+  await quotatable.recordQuota(
+    ctx,
+    {
+      tool: 'claude',
+      account: 'acct-rec',
+      pool: 'weekly',
+      used: 42,
+      resetsAt: '2026-12-10T00:00:00.000Z',
+      source: 'manual',
+    },
+    { nowMs: nowMs, notify: false },
+  );
+
+  const rows = await quotatable.buildRows(ctx, {
+    nowMs: nowMs,
+    coverage: false,
+    readApiCredits: async () => [],
+    readAgy: async () => [],
+    readProviders: async () => [],
+    readClaudeUsage: async () => ({
+      'acct-read': {
+        at: nowMs - 10000,
+        status: 'ok',
+        usage: { windows: [{ name: 'weekly', pct: 18, resetsAt: '2026-12-10T00:00:00.000Z' }] },
+      },
+    }),
+    limitHit: () => ({
+      kind: 'five_hour',
+      at: '2026-12-04T11:55:00.000Z',
+      resetsAt: '2026-12-04T17:00:00.000Z',
+    }),
+  });
+
+  const recRows = rows.filter((r) => r.tool === 'claude' && r.account === 'acct-rec');
+  const readRows = rows.filter((r) => r.tool === 'claude' && r.account === 'acct-read');
+  assert.strictEqual(recRows.length, 1);
+  assert.strictEqual(recRows[0].pool, 'weekly');
+  assert.strictEqual(recRows[0].used, 42);
+  assert.strictEqual(recRows[0].source, 'manual');
+
+  assert.strictEqual(readRows.length, 1);
+  assert.strictEqual(readRows[0].pool, 'weekly');
+  assert.strictEqual(readRows[0].used, 18);
+  assert.strictEqual(readRows[0].source, 'live');
+});
+
+test('quota: non-Claude tools keep their 5h pool in buildRows and recordQuota', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+
+  await quotatable.recordQuota(
+    ctx,
+    {
+      tool: 'codex',
+      account: 'acct-1',
+      pool: '5h',
+      used: 30,
+      resetsAt: '2026-12-04T17:00:00.000Z',
+      source: 'manual',
+    },
+    { nowMs: nowMs, notify: false },
+  );
+
+  const rows = await quotatable.buildRows(ctx, {
+    nowMs: nowMs,
+    coverage: false,
+    claudeAccounts: [],
+    readApiCredits: async () => [],
+    readAgy: async () => [],
+    readProviders: async () => [
+      {
+        id: 'codex',
+        account: 'default',
+        present: true,
+        status: 'ok',
+        readAt: new Date(nowMs - 5000).toISOString(),
+        windows: [{ name: '5h', usedPct: 14, resetsAt: '2026-12-04T16:00:00.000Z' }],
+      },
+    ],
+  });
+
+  const recRow = rows.find((r) => r.tool === 'codex' && r.account === 'acct-1' && r.pool === '5h');
+  const provRow = rows.find((r) => r.tool === 'codex' && r.account === 'default' && r.pool === '5h');
+  assert.ok(recRow && recRow.used === 30 && recRow.source === 'manual');
+  assert.ok(provRow && provRow.used === 14 && provRow.source === 'live');
+});
+
+test('quota: desktop app (live) renders source label and poisoned/label-mismatch rows show used: null with reason', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+  const usageMod = await import('../src/usage.js');
+  seedClaudeAccounts(ctx, ['alpha', 'beta']);
+  ctx.store.setProfile('beta', JSON.stringify({ claudeAiOauth: { accessToken: 'tok-beta' } }));
+
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.usage-cache.json'),
+    JSON.stringify({
+      alpha: {
+        at: nowMs - 30000,
+        status: 'ok',
+        source: 'app-oauth',
+        appLive: true,
+        usage: {
+          windows: [{ name: 'weekly', pct: 42, resetsAt: '2026-12-15T00:00:00.000Z', limiting: true }],
+        },
+      },
+      beta: {
+        at: nowMs - 30000,
+        status: 'ok',
+        source: 'headers',
+        fp: usageMod.tokenFp('tok-beta'),
+        usage: {
+          windows: [{ name: 'weekly', pct: 5, resetsAt: '2026-12-14T00:59:59.000Z', limiting: true }],
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+
+  const rowsLive = await quotatable.buildRows(ctx, { nowMs: nowMs, coverage: false });
+  const alphaRow = rowsLive.find((r) => r.tool === 'claude' && r.account === 'alpha' && r.pool === 'weekly');
+  assert.strictEqual(alphaRow.source, 'app-oauth');
+  assert.strictEqual(alphaRow.appLive, true);
+  assert.strictEqual(alphaRow.used, 42);
+  assert.match(quotatable.renderText(rowsLive), /desktop app \(live\)/);
+
+  // Now simulate alpha holding a poisoned cache entry written with beta's token fingerprint.
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.usage-cache.json'),
+    JSON.stringify({
+      alpha: {
+        at: nowMs - 30000,
+        status: 'ok',
+        source: 'headers',
+        fp: usageMod.tokenFp('tok-beta'),
+        usage: {
+          windows: [{ name: 'weekly', pct: 4, resetsAt: '2026-12-14T01:00:00.000Z', limiting: true }],
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const rowsPoison = await quotatable.buildRows(ctx, { nowMs: nowMs, coverage: false });
+  const poisonAlpha = rowsPoison.find((r) => r.tool === 'claude' && r.account === 'alpha');
+  assert.strictEqual(poisonAlpha.used, null);
+  assert.strictEqual(poisonAlpha.left, null);
+  assert.strictEqual(poisonAlpha.reason, 'unreadable (label does not match the live login)');
+});
+
+// ---- Copilot CLI account, credits pool, and signed-out rows (FAB-3529) -----------------------
+
+test('quota: Copilot row names the account from tool-usage cache / config and adds credits only when present', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+  const copDir = path.join(ctx.home, '.copilot');
+  fs.mkdirSync(copDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(copDir, 'config.json'),
+    '// comment\n{"extra_sentinel":"do-not-leak-98765","lastLoggedInUser":{"host":"https://github.com","login":"octodev"}}\n',
+  );
+
+  // Without credits snapshot: only premium row, no credits row
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'tool-usage.json'),
+    JSON.stringify({
+      copilot: {
+        login: 'octodev',
+        used: 25,
+        left: 75,
+        resetsAt: '2027-01-01T00:00:00.000Z',
+        plan: 'pro',
+        readAt: nowMs - 60000,
+        source: 'copilot-api',
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const rowsNoCred = await quotatable.buildRows(ctx, { nowMs: nowMs, coverage: false });
+  const copRowsNoCred = rowsNoCred.filter((r) => r.tool === 'copilot');
+  assert.strictEqual(copRowsNoCred.length, 1);
+  assert.strictEqual(copRowsNoCred[0].account, 'octodev');
+  assert.strictEqual(copRowsNoCred[0].pool, 'premium');
+  assert.strictEqual(copRowsNoCred[0].used, 25);
+  assert.strictEqual(copRowsNoCred[0].left, 75);
+  assert.strictEqual(copRowsNoCred[0].resetsAt, '2027-01-01T00:00:00.000Z');
+  assert.strictEqual(JSON.stringify(rowsNoCred).includes('do-not-leak-98765'), false);
+
+  // With credits snapshot: both premium and credits rows
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'tool-usage.json'),
+    JSON.stringify({
+      copilot: {
+        login: 'octodev',
+        used: 25,
+        left: 75,
+        resetsAt: '2027-01-01T00:00:00.000Z',
+        plan: 'pro_plus',
+        credits: {
+          used: 180,
+          left: 320,
+          entitlement: 500,
+          resetsAt: '2027-01-01T00:00:00.000Z',
+        },
+        readAt: nowMs - 60000,
+        source: 'copilot-api',
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const rowsWithCred = await quotatable.buildRows(ctx, { nowMs: nowMs, coverage: false });
+  const prem = rowsWithCred.find((r) => r.tool === 'copilot' && r.pool === 'premium');
+  const cred = rowsWithCred.find((r) => r.tool === 'copilot' && r.pool === 'credits');
+  assert.ok(prem && cred);
+  assert.strictEqual(prem.account, 'octodev');
+  assert.strictEqual(cred.account, 'octodev');
+  assert.strictEqual(cred.unit, 'credits');
+  assert.strictEqual(cred.used, 180);
+  assert.strictEqual(cred.left, 320);
+  assert.strictEqual(cred.resetsAt, '2027-01-01T00:00:00.000Z');
+});
+
+test('quota: Copilot signed-out state emits used:null with signed out reason', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+  const copDir = path.join(ctx.home, '.copilot');
+  fs.mkdirSync(copDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(copDir, 'config.json'),
+    '// signed out config\n{"extra_sentinel":"do-not-leak-98765"}\n',
+  );
+  const rowsMissingUser = await quotatable.buildRows(ctx, { nowMs: nowMs, env: {} });
+  const copA = rowsMissingUser.find((r) => r.tool === 'copilot');
+  assert.ok(copA);
+  assert.strictEqual(copA.pool, 'premium');
+  assert.strictEqual(copA.used, null);
+  assert.strictEqual(copA.left, null);
+  assert.strictEqual(copA.reason, 'signed out: run `copilot login`');
+
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'tool-usage.json'),
+    JSON.stringify({
+      copilot: {
+        login: 'octodev',
+        used: null,
+        left: null,
+        signedOut: true,
+        readAt: nowMs - 30000,
+        source: 'copilot-api',
+        reason: 'signed out: run `copilot login`',
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const rowsCachedOut = await quotatable.buildRows(ctx, { nowMs: nowMs, env: {} });
+  const copB = rowsCachedOut.find((r) => r.tool === 'copilot');
+  assert.ok(copB);
+  assert.strictEqual(copB.account, 'octodev');
+  assert.strictEqual(copB.pool, 'premium');
+  assert.strictEqual(copB.used, null);
+  assert.strictEqual(copB.reason, 'signed out: run `copilot login`');
 });

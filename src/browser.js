@@ -398,6 +398,39 @@ function clearClaudeCookies(b, opts) {
 function sessionStorePath(configDir, name, browserId) {
   return path.join(configDir, 'browser-sessions', name + '__' + browserId + '.sql');
 }
+function sessionMetaPath(configDir, name, browserId) {
+  return path.join(configDir, 'browser-sessions', name + '__' + browserId + '.meta.json');
+}
+function readSessionMeta(configDir, name, b) {
+  const id = typeof b === 'string' ? b : b && b.id;
+  if (!configDir || !name || !id) return null;
+  try {
+    return JSON.parse(fs.readFileSync(sessionMetaPath(configDir, name, id), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+function markSessionStale(configDir, name, b, reason) {
+  const id = typeof b === 'string' ? b : b && b.id;
+  if (!configDir || !name || !id) return false;
+  const p = sessionMetaPath(configDir, name, id);
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(
+      p,
+      JSON.stringify({ stale: true, reason: reason || 'stale-session', at: new Date().toISOString() }) + '\n',
+      { mode: 0o600 },
+    );
+    try {
+      fs.chmodSync(p, 0o600);
+    } catch {
+      /* non-POSIX FS */
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 // Snapshot the account's current browser session and stash it (best-effort).
 // Never lose a good login: rows without the sessionKey cookie never replace a saved session that has
 // one, and a different previous session goes to a dated backup first (capturekeep.js).
@@ -427,6 +460,11 @@ function saveSession(configDir, name, b, opts) {
     } catch (e) {
       /* non-POSIX FS */
     } // tighten a pre-existing loose file
+    try {
+      fs.rmSync(sessionMetaPath(configDir, name, b.id), { force: true });
+    } catch {
+      /* ignore */
+    }
     return true;
   } catch (e) {
     return false;
@@ -445,6 +483,9 @@ export {
   catalog,
   installed,
   sessionStorePath,
+  sessionMetaPath,
+  readSessionMeta,
+  markSessionStale,
   saveSession,
   loadSession,
   safeKey,

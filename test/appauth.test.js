@@ -444,3 +444,31 @@ test('liveAppSession: no jar at all is not signed in, and never throws', functio
   assert.strictEqual(r.reason, 'no-cookie-db');
   assert.strictEqual(appauth.liveAppSession({ platform: 'linux' }, {}).signedIn, false, 'no appDataDir');
 });
+
+test('readLiveTokenCache decrypts v10 config cache read-only and reports missing/locked/corrupt states', function () {
+  const s = setup();
+  const payload = JSON.stringify({ 'acct-alpha:org-alpha:user:profile': { token: 'DT-LIVE-1', expiresAt: 2000000 } });
+  const cfgText = JSON.stringify({ 'oauth:tokenCacheV2': encryptV10(payload, 'pw-live'), keep: 'yes' });
+  fs.writeFileSync(s.cfg, cfgText);
+  s.ctx.safeStoragePassword = 'pw-live';
+
+  const ok = appauth.readLiveTokenCache(s.ctx);
+  assert.strictEqual(ok.note, null);
+  assert.strictEqual(ok.cache['acct-alpha:org-alpha:user:profile'].token, 'DT-LIVE-1');
+  assert.strictEqual(fs.readFileSync(s.cfg, 'utf8'), cfgText, 'config.json stays untouched');
+
+  s.ctx.safeStoragePassword = null;
+  const locked = appauth.readLiveTokenCache(s.ctx);
+  assert.strictEqual(locked.cache, null);
+  assert.match(locked.note, /Safe Storage key/);
+
+  s.ctx.safeStoragePassword = 'wrong';
+  const badPw = appauth.readLiveTokenCache(s.ctx);
+  assert.strictEqual(badPw.cache, null);
+  assert.match(badPw.note, /decrypted/);
+
+  fs.writeFileSync(s.cfg, JSON.stringify({ keep: 'yes' }));
+  const empty = appauth.readLiveTokenCache(s.ctx);
+  assert.strictEqual(empty.cache, null);
+  assert.match(empty.note, /no token cache/);
+});

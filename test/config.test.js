@@ -524,3 +524,175 @@ test('K8 CLI: keyflip config set desktop.agent true -> get returns true; negativ
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('runner.keepDoneHours is a non-negative number (default 48) and rejects negative or non-number input', function () {
+  const ctx = makeCtx();
+  try {
+    const d = config.describe()['runner.keepDoneHours'];
+    assert.strictEqual(d.type, 'float');
+    assert.strictEqual(d.default, 48);
+    assert.strictEqual(d.min, 0);
+    assert.ok(typeof d.help === 'string' && d.help.length > 0);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+
+    assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', 24), 24);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 24);
+    assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', '24'), 24);
+    assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', 0), 0);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 0);
+    assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', '1.5'), 1.5);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 1.5);
+
+    ['-1', -1, '-0.5'].forEach(function (bad) {
+      assert.throws(function () {
+        config.set(ctx, 'runner.keepDoneHours', bad);
+      }, /must be >= 0/);
+    });
+    ['abc', 'NaN', 'Infinity', ''].forEach(function (bad) {
+      assert.throws(function () {
+        config.set(ctx, 'runner.keepDoneHours', bad);
+      }, /expected a number/);
+    });
+    assert.throws(function () {
+      config.set(ctx, 'runner.keepDoneHours', null);
+    }, /a value is required/);
+    assert.throws(function () {
+      config.set(ctx, 'runner.keepDoneHours', undefined);
+    }, /a value is required/);
+
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.keepDoneHours': -5 }));
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.keepDoneHours': 'bogus' }));
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+
+    config.set(ctx, 'runner.keepDoneHours', 24);
+    assert.strictEqual(config.unset(ctx, 'runner.keepDoneHours'), true);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('FAB-3522: conv.sourceBudget and conv.maxLoadFactor defaults and bounds', function () {
+  const ctx = makeCtx();
+  try {
+    const d = config.describe();
+    assert.strictEqual(d['conv.sourceBudget'].type, 'int');
+    assert.strictEqual(d['conv.sourceBudget'].default, 0);
+    assert.strictEqual(d['conv.sourceBudget'].min, 0);
+    assert.strictEqual(d['conv.sourceBudget'].max, 10000000);
+    assert.strictEqual(config.get(ctx, 'conv.sourceBudget'), 0);
+    assert.strictEqual(config.set(ctx, 'conv.sourceBudget', '50'), 50);
+    assert.strictEqual(config.set(ctx, 'conv.sourceBudget', '0'), 0);
+    assert.throws(function () {
+      config.set(ctx, 'conv.sourceBudget', '-1');
+    }, /must be >= 0/);
+    assert.throws(function () {
+      config.set(ctx, 'conv.sourceBudget', '10000001');
+    }, /must be <= 10000000/);
+
+    assert.strictEqual(d['conv.maxLoadFactor'].type, 'float');
+    assert.strictEqual(d['conv.maxLoadFactor'].default, 0);
+    assert.strictEqual(config.get(ctx, 'conv.maxLoadFactor'), 0);
+    assert.match(d['conv.maxLoadFactor'].help, /GPU embedding/i);
+    assert.match(d['conv.maxLoadFactor'].help, /runnable process/i);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('FAB-3535: runner.maxJobs defaults to 0, bounds 0..512, rejects -1 and 513', function () {
+  const ctx = makeCtx();
+  try {
+    const d = config.describe()['runner.maxJobs'];
+    assert.strictEqual(d.type, 'int');
+    assert.strictEqual(d.default, 0);
+    assert.strictEqual(d.min, 0);
+    assert.strictEqual(d.max, 512);
+    assert.match(d.help, /light/i);
+    assert.match(d.help, /next pass/i);
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 0);
+
+    assert.strictEqual(config.set(ctx, 'runner.maxJobs', 0), 0);
+    assert.strictEqual(config.set(ctx, 'runner.maxJobs', '8'), 8);
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 8);
+    assert.strictEqual(config.set(ctx, 'runner.maxJobs', 512), 512);
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 512);
+
+    ['-1', -1].forEach(function (bad) {
+      assert.throws(function () {
+        config.set(ctx, 'runner.maxJobs', bad);
+      }, /must be >= 0/);
+    });
+    ['513', 513].forEach(function (bad) {
+      assert.throws(function () {
+        config.set(ctx, 'runner.maxJobs', bad);
+      }, /must be <= 512/);
+    });
+    ['1.5', 'abc', ''].forEach(function (bad) {
+      assert.throws(function () {
+        config.set(ctx, 'runner.maxJobs', bad);
+      }, /expected an integer/);
+    });
+    assert.throws(function () {
+      config.set(ctx, 'runner.maxJobs', null);
+    }, /a value is required/);
+    assert.throws(function () {
+      config.set(ctx, 'runner.maxJobs', undefined);
+    }, /a value is required/);
+
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.maxJobs': -1 }));
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 0);
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.maxJobs': 513 }));
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 0);
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.maxJobs': 'bogus' }));
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 0);
+
+    config.set(ctx, 'runner.maxJobs', 4);
+    assert.strictEqual(config.unset(ctx, 'runner.maxJobs'), true);
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 0);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('backups.keep and backups.trashAfterDays enforce schema defaults and bounds', function () {
+  const ctx = makeCtx();
+  try {
+    const desc = config.describe();
+    assert.strictEqual(desc['backups.keep'].type, 'int');
+    assert.strictEqual(desc['backups.keep'].default, 3);
+    assert.strictEqual(desc['backups.keep'].min, 1);
+    assert.strictEqual(desc['backups.keep'].max, 100);
+    assert.ok(desc['backups.keep'].help.length > 0);
+
+    assert.strictEqual(desc['backups.trashAfterDays'].type, 'float');
+    assert.strictEqual(desc['backups.trashAfterDays'].default, 7);
+    assert.strictEqual(desc['backups.trashAfterDays'].min, 0);
+    assert.strictEqual(desc['backups.trashAfterDays'].max, 365);
+    assert.ok(desc['backups.trashAfterDays'].help.length > 0);
+
+    assert.strictEqual(config.get(ctx, 'backups.keep'), 3);
+    assert.strictEqual(config.get(ctx, 'backups.trashAfterDays'), 7);
+
+    assert.strictEqual(config.set(ctx, 'backups.keep', '5'), 5);
+    assert.strictEqual(config.get(ctx, 'backups.keep'), 5);
+    assert.throws(() => config.set(ctx, 'backups.keep', 0), /must be >= 1/);
+    assert.throws(() => config.set(ctx, 'backups.keep', 101), /must be <= 100/);
+    assert.throws(() => config.set(ctx, 'backups.keep', '1.5'), /expected an integer/);
+    assert.throws(() => config.set(ctx, 'backups.keep', 'abc'), /expected an integer/);
+    assert.strictEqual(config.unset(ctx, 'backups.keep'), true);
+    assert.strictEqual(config.get(ctx, 'backups.keep'), 3);
+
+    assert.strictEqual(config.set(ctx, 'backups.trashAfterDays', '0'), 0);
+    assert.strictEqual(config.set(ctx, 'backups.trashAfterDays', '1.5'), 1.5);
+    assert.strictEqual(config.set(ctx, 'backups.trashAfterDays', 365), 365);
+    assert.throws(() => config.set(ctx, 'backups.trashAfterDays', -1), /must be >= 0/);
+    assert.throws(() => config.set(ctx, 'backups.trashAfterDays', 366), /must be <= 365/);
+    assert.throws(() => config.set(ctx, 'backups.trashAfterDays', 'abc'), /expected a number/);
+    assert.strictEqual(config.unset(ctx, 'backups.trashAfterDays'), true);
+    assert.strictEqual(config.get(ctx, 'backups.trashAfterDays'), 7);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});

@@ -14,6 +14,7 @@
 //   jobs-done/<id>.json archived finished records older than the keep window;
 //   queue/<id>.json     a start request (with the caller's environment) the runner consumes and deletes;
 //   logs/<id>.log       the job's stdout+stderr unless --log names another file;
+//   exits/<id>.exit     the job's exit code written by its shell wrapper (read on adoption, then deleted);
 //   runner.json         the serving runner's pid.
 //
 // `stop` signals only the process group recorded at start (after checking the leader is still the
@@ -73,13 +74,25 @@ const SUBCOMMANDS = [
   'service',
 ];
 const ID_RE = /^j-\d{8}-\d{6}-[0-9a-f]{6}$/;
-const LIVE = ['queued', 'running'];
+const LIVE = ['queued', 'waiting', 'running'];
 const STALE_REQUEST_MS = 10 * 60 * 1000;
-const DEFAULT_KEEP_DONE_HOURS = 48;
 const ARCHIVE_INTERVAL_MS = 60 * 60 * 1000;
 const FLAG_CHECK_INTERVAL_MS = 60 * 1000;
 const OWNER_ETIME_INTERVAL_MS = 10 * 60 * 1000;
 const OWNER_REUSE_DRIFT_MS = 5000;
+const WRAPPER_SHELL = '/bin/sh';
+const WRAPPER_ARG0 = 'keyflip-job';
+const WRAPPER_SCRIPT = [
+  'f=$1',
+  'shift',
+  "trap ':' TERM INT HUP",
+  '"$@"',
+  'rc=$?',
+  '(umask 077; t="$f.tmp.$$"; printf "%s\\n" "$rc" > "$t" && ' +
+    'PATH="${PATH:+$PATH:}/bin:/usr/bin" mv -f -- "$t" "$f" || ' +
+    'PATH="${PATH:+$PATH:}/bin:/usr/bin" rm -f -- "$t") 2>/dev/null || true',
+  'exit "$rc"',
+].join('; ');
 
 // ---- paths ------------------------------------------------------------------------------------------
 
@@ -97,6 +110,9 @@ function queueDir(ctx) {
 }
 function logsDir(ctx) {
   return path.join(runnerDir(ctx), 'logs');
+}
+function exitsDir(ctx) {
+  return path.join(runnerDir(ctx), 'exits');
 }
 function noticesDir(ctx) {
   return path.join(runnerDir(ctx), 'notices');
@@ -123,6 +139,36 @@ function jobFile(ctx, id) {
 }
 function jobDoneFile(ctx, id) {
   return path.join(jobsDoneDir(ctx), checkId(id) + '.json');
+}
+function exitFile(ctx, id) {
+  return path.join(exitsDir(ctx), checkId(id) + '.exit');
+}
+function wrapperArgv(ef, cmd) {
+  return ['-c', WRAPPER_SCRIPT, WRAPPER_ARG0, ef].concat(cmd);
+}
+function exitFileOf(ctx, rec) {
+  if (rec && typeof rec.exitFile === 'string' && rec.exitFile) return rec.exitFile;
+  if (rec && typeof rec.id === 'string' && ID_RE.test(rec.id)) return exitFile(ctx, rec.id);
+  return null;
+}
+function readExitFile(filePath) {
+  if (!filePath) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    if (!raw || raw.length > 16 || !/^\d+$/.test(raw)) return null;
+    const n = parseInt(raw, 10);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+function removeExitFile(filePath) {
+  if (!filePath) return;
+  try {
+    fs.rmSync(filePath, { force: true });
+  } catch {
+    /* best effort */
+  }
 }
 
 function newId(nowMs) {
@@ -266,34 +312,66 @@ function allJobs(ctx, opts) {
   return out;
 }
 
+function maxJobsOf(ctx) {
+  try {
+    const v = _config.get(ctx, 'runner.maxJobs');
+    return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function countsAgainstCeiling(rec) {
+  return !!rec && !rec.light && !rec.parentJob;
+}
+
+function resolveParentJob(ctx, req, rec) {
+  if (rec && rec.parentJob) return rec.parentJob;
+  const raw = req && req.env && typeof req.env.KEYFLIP_JOB_ID === 'string' ? req.env.KEYFLIP_JOB_ID.trim() : '';
+  if (!raw || raw === (rec && rec.id) || !ID_RE.test(raw)) return null;
+  const parent = readJobLive(ctx, raw);
+  if (!parent || LIVE.indexOf(parent.state) === -1) return null;
+  return raw;
+}
+
+function compareRequestOrder(a, b) {
+  const ta = Date.parse((a && a.requestedAt) || '');
+  const tb = Date.parse((b && b.requestedAt) || '');
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+  const ia = (a && a.id) || '';
+  const ib = (b && b.id) || '';
+  return ia < ib ? -1 : ia > ib ? 1 : 0;
+}
+
+function slotsSummary(ctx) {
+  const max = maxJobsOf(ctx);
+  const jobs = allJobs(ctx);
+  let used = 0;
+  let waiting = 0;
+  for (let i = 0; i < jobs.length; i++) {
+    const r = jobs[i];
+    if (r.state === 'running' && countsAgainstCeiling(r)) used++;
+    else if (r.state === 'waiting') waiting++;
+  }
+  return { max: max, used: used, waiting: waiting };
+}
+
+function waitingAhead(ctx, id) {
+  const waiting = allJobs(ctx).filter(function (r) {
+    return r.state === 'waiting';
+  });
+  waiting.sort(compareRequestOrder);
+  for (let i = 0; i < waiting.length; i++) {
+    if (waiting[i].id === id) return i;
+  }
+  return waiting.length;
+}
+
 function keepDoneMs(ctx, opts) {
   if (opts && typeof opts.keepMs === 'number' && Number.isFinite(opts.keepMs) && opts.keepMs >= 0) {
     return opts.keepMs;
   }
-  let hours = null;
-  try {
-    if (_config.hasKey('runner.keepDoneHours')) {
-      const v = _config.get(ctx, 'runner.keepDoneHours');
-      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) hours = v;
-    }
-  } catch {
-    /* fall through to config.json / default */
-  }
-  if (hours === null && ctx && ctx.configDir) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(_config.configPath(ctx), 'utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const v = Object.prototype.hasOwnProperty.call(parsed, 'runner.keepDoneHours')
-          ? parsed['runner.keepDoneHours']
-          : null;
-        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) hours = v;
-      }
-    } catch {
-      /* missing or unreadable config.json -> default */
-    }
-  }
-  if (hours === null) hours = DEFAULT_KEEP_DONE_HOURS;
-  return hours * 3600 * 1000;
+  return _config.get(ctx, 'runner.keepDoneHours') * 3600 * 1000;
 }
 
 function archiveDone(ctx, opts) {
@@ -611,6 +689,7 @@ function runnerState(ctx, deps) {
     startedAt: up ? r.startedAt || null : null,
     label: LABEL,
     installed: ctx.platform === 'darwin' || process.platform === 'darwin' ? fs.existsSync(plistPath(ctx.home)) : null,
+    slots: slotsSummary(ctx),
   };
 }
 
@@ -629,6 +708,7 @@ function serve(ctx, opts) {
   fs.mkdirSync(queueDir(ctx), { recursive: true, mode: 0o700 });
   fs.mkdirSync(jobsDir(ctx), { recursive: true, mode: 0o700 });
   fs.mkdirSync(logsDir(ctx), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(exitsDir(ctx), { recursive: true, mode: 0o700 });
   const bootMs = Date.now();
   atomicWrite(
     runnerFile(ctx),
@@ -643,14 +723,24 @@ function serve(ctx, opts) {
 
   function finish(id, code, signal, extra) {
     let rec = null;
+    let efToRemove = null;
+    const isChild = Object.prototype.hasOwnProperty.call(children, id);
     // The runner must survive a record it cannot write (the job's end is then re-read on adoption).
     try {
       updateJob(ctx, id, function (r) {
         if (LIVE.indexOf(r.state) === -1) return r; // stop() already closed it (runner was down then)
-        r.state = extra && extra.state ? extra.state : 'exited';
-        r.exitCode = typeof code === 'number' ? code : null;
-        r.signal = signal || null;
-        // An adopted job's end is seen, not reported: its exit status went to the runner that started it.
+        efToRemove = exitFileOf(ctx, r);
+        const state = extra && extra.state ? extra.state : 'exited';
+        let exitCode = typeof code === 'number' ? code : null;
+        const sig = signal || null;
+        if (!isChild && state === 'exited' && exitCode === null && !sig && !(extra && extra.error)) {
+          const fromFile = readExitFile(efToRemove);
+          if (fromFile !== null) exitCode = fromFile;
+        }
+        r.state = state;
+        r.exitCode = exitCode;
+        r.signal = sig;
+        // An adopted job's end is seen, not reported: without a readable exit file its exit status is unknown.
         if (r.state === 'exited' && r.exitCode === null && !r.signal) r.exitUnknown = true;
         r.endedAt = new Date().toISOString();
         if (extra && extra.error) r.error = extra.error;
@@ -661,17 +751,18 @@ function serve(ctx, opts) {
       rec = null;
     }
     if (rec) {
+      removeExitFile(efToRemove);
       const result =
         rec.state === 'failed'
           ? 'failed'
           : rec.state === 'lost'
             ? 'lost'
-            : signal
-              ? 'signal:' + signal
-              : code === 0
+            : rec.signal
+              ? 'signal:' + rec.signal
+              : rec.exitCode === 0
                 ? 'ok'
-                : typeof code === 'number'
-                  ? 'exit:' + code
+                : typeof rec.exitCode === 'number'
+                  ? 'exit:' + rec.exitCode
                   : 'exit:unknown';
       ledgerJob(ctx, 'job.exit', rec, {
         result: result,
@@ -686,29 +777,49 @@ function serve(ctx, opts) {
     return rec;
   }
 
-  function start(req) {
-    const rec = readJobLive(ctx, req.id);
-    if (!rec || rec.state !== 'queued') return;
-    // A request nobody picked up in time was already given up by its caller: never start it hours later.
-    if (Date.now() - Date.parse(rec.requestedAt || '') > STALE_REQUEST_MS || !(Date.parse(rec.requestedAt || '') > 0)) {
-      finish(rec.id, null, null, {
-        state: 'failed',
-        error: 'stale request: the runner was not serving when it was made',
+  function countedRunning() {
+    const seen = Object.create(null);
+    let n = 0;
+    Object.keys(children)
+      .concat(Object.keys(adopted))
+      .forEach(function (id) {
+        if (seen[id]) return;
+        seen[id] = true;
+        const r = readJobLive(ctx, id);
+        if (r && r.state === 'running' && countsAgainstCeiling(r)) n++;
       });
-      return;
+    return n;
+  }
+
+  function start(req, parentJob) {
+    const rec = readJobLive(ctx, req.id);
+    if (!rec || (rec.state !== 'queued' && rec.state !== 'waiting')) return false;
+    // A request nobody picked up in time was already given up by its caller: never start it hours later.
+    // Waiting jobs were already accepted by a runner and are never failed as stale.
+    if (rec.state === 'queued') {
+      const reqMs = Date.parse(rec.requestedAt || '');
+      if (!(reqMs > 0) || nowMsOf(opts.deps) - reqMs > STALE_REQUEST_MS) {
+        finish(rec.id, null, null, {
+          state: 'failed',
+          error: 'stale request: the runner was not serving when it was made',
+        });
+        return false;
+      }
     }
     const logFile = rec.log || path.join(logsDir(ctx), rec.id + '.log');
+    const ef = rec.exitFile || exitFile(ctx, rec.id);
     let out = null;
     let child = null;
     let err = null;
     try {
       fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.mkdirSync(path.dirname(ef), { recursive: true, mode: 0o700 });
       out = fs.openSync(logFile, 'a', 0o600);
       const env = Object.assign({}, req.env || process.env, {
         KEYFLIP_JOB_ID: rec.id,
         KEYFLIP_JOB_OWNER: rec.owner,
       });
-      child = spawnFn(rec.cmd[0], rec.cmd.slice(1), {
+      child = spawnFn(WRAPPER_SHELL, wrapperArgv(ef, rec.cmd), {
         cwd: rec.cwd,
         env: env,
         detached: true, // setsid: its own session and process group, never the caller's
@@ -735,7 +846,7 @@ function serve(ctx, opts) {
       };
       if (child && typeof child.once === 'function' && !err) child.once('error', fail);
       else fail(null);
-      return;
+      return false;
     }
     children[rec.id] = child;
     // Listeners first: whatever happens to the record below, the exit is still seen.
@@ -745,7 +856,7 @@ function serve(ctx, opts) {
     child.on('exit', function (code, signal) {
       finish(rec.id, code, signal);
     });
-    const startedAtMs = Date.now();
+    const startedAtMs = nowMsOf(opts.deps);
     let started;
     try {
       started = updateJob(ctx, rec.id, function (r) {
@@ -756,16 +867,25 @@ function serve(ctx, opts) {
         r.startedAt = new Date(startedAtMs).toISOString();
         r.startedAtMs = startedAtMs;
         r.log = logFile;
+        r.exitFile = ef;
+        if (parentJob) r.parentJob = parentJob;
         return r;
       });
     } catch {
       started = null;
     }
     if (started)
-      ledgerJob(ctx, 'job.start', started, {
-        result: 'started',
-        reason: started.critical ? 'critical' : started.label || null,
-      });
+      ledgerJob(
+        ctx,
+        'job.start',
+        started,
+        {
+          result: 'started',
+          reason: started.critical ? 'critical' : started.label || null,
+        },
+        { nowMs: startedAtMs },
+      );
+    return true;
   }
 
   function drainQueue() {
@@ -777,21 +897,103 @@ function serve(ctx, opts) {
     } catch {
       return;
     }
+    if (!files.length) return;
+    const entries = [];
     files.sort().forEach(function (f) {
       const p = path.join(queueDir(ctx), f);
+      let raw;
+      try {
+        raw = fs.readFileSync(p, 'utf8');
+      } catch (e) {
+        if (e && e.code === 'ENOENT') return;
+        return;
+      }
       let req;
       try {
-        req = JSON.parse(fs.readFileSync(p, 'utf8'));
+        req = JSON.parse(raw);
       } catch {
         req = null;
       }
+      if (!req || typeof req.id !== 'string' || !ID_RE.test(req.id)) {
+        try {
+          fs.rmSync(p, { force: true });
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      const rec = readJobLive(ctx, req.id);
+      if (!rec || (rec.state !== 'queued' && rec.state !== 'waiting')) {
+        try {
+          fs.rmSync(p, { force: true });
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      entries.push({ path: p, req: req, rec: rec });
+    });
+    entries.sort(function (a, b) {
+      return compareRequestOrder(a.rec, b.rec);
+    });
+    const max = maxJobsOf(ctx);
+    let used = max > 0 ? countedRunning() : 0;
+    const nowMs = nowMsOf(opts.deps);
+    for (let i = 0; i < entries.length; i++) {
+      const ent = entries[i];
+      const rec = ent.rec;
+      if (rec.state === 'queued') {
+        const reqMs = Date.parse(rec.requestedAt || '');
+        if (!(reqMs > 0) || nowMs - reqMs > STALE_REQUEST_MS) {
+          try {
+            fs.rmSync(ent.path, { force: true });
+          } catch {
+            /* ignore */
+          }
+          finish(rec.id, null, null, {
+            state: 'failed',
+            error: 'stale request: the runner was not serving when it was made',
+          });
+          continue;
+        }
+      }
+      const parentJob = resolveParentJob(ctx, ent.req, rec);
+      const counts = !rec.light && !parentJob;
+      if (counts && max > 0 && used >= max) {
+        if (rec.state === 'queued') {
+          const waitAtMs = nowMsOf(opts.deps);
+          let transitioned = false;
+          let waited = null;
+          try {
+            waited = updateJob(ctx, rec.id, function (r) {
+              if (r.state !== 'queued') return r;
+              r.state = 'waiting';
+              r.waitingSince = new Date(waitAtMs).toISOString();
+              transitioned = true;
+              return r;
+            });
+          } catch {
+            waited = null;
+          }
+          if (transitioned && waited) {
+            ledgerJob(
+              ctx,
+              'job.wait',
+              waited,
+              { result: 'waiting', reason: 'slots ' + used + '/' + max + ' busy' },
+              { nowMs: waitAtMs },
+            );
+          }
+        }
+        continue;
+      }
       try {
-        fs.rmSync(p, { force: true }); // the caller's environment is on disk only until it is read
+        fs.rmSync(ent.path, { force: true }); // the caller's environment is on disk only until it is read
       } catch {
         /* ignore */
       }
-      if (req && typeof req.id === 'string' && ID_RE.test(req.id)) start(req);
-    });
+      if (start(ent.req, parentJob) && counts) used++;
+    }
   }
 
   function watchAdopted() {
@@ -828,9 +1030,19 @@ function serve(ctx, opts) {
       const who = leaderCheck(r, opts.deps);
       if (who === 'same' || who === 'unknown' || (who === 'gone' && isGroupAlive(r.pgid, opts.deps)))
         adopted[r.id] = true;
-      else {
+      else if (readExitFile(exitFileOf(ctx, r)) !== null) {
+        finish(r.id, null, null);
+      } else {
         const closed = finish(r.id, null, null, { state: 'lost' }); // gone, or its pid now belongs to another process
         if (closed && closed.state === 'lost') lost.push(closed);
+      }
+    } else if (r.state === 'waiting') {
+      const qfile = path.join(queueDir(ctx), r.id + '.json');
+      if (!fs.existsSync(qfile)) {
+        finish(r.id, null, null, {
+          state: 'failed',
+          error: 'lost while waiting for a slot (request file missing)',
+        });
       }
     }
   });
@@ -887,9 +1099,10 @@ function serve(ctx, opts) {
         });
     };
     const tick = function () {
+      const isSlow = ticks++ % slowEvery === 0;
+      if (isSlow) watchAdopted();
       drainQueue();
-      if (ticks++ % slowEvery !== 0) return;
-      watchAdopted();
+      if (!isSlow) return;
       watchCritical();
       maybeArchive();
       maybeCheckFlags();
@@ -1064,9 +1277,13 @@ async function submit(ctx, spec, opts) {
     cmd: cmd,
     cwd: cwd,
     log: spec.log ? path.resolve(cwd, String(spec.log)) : path.join(logsDir(ctx), id + '.log'),
+    exitFile: exitFile(ctx, id),
     critical: !!spec.critical,
     criticalLock: spec.criticalLock ? path.resolve(cwd, String(spec.criticalLock)) : null,
     criticalSelf: false,
+    light: !!spec.light,
+    parentJob: null,
+    waitingSince: null,
     state: 'queued',
     pid: null,
     pgid: null,
@@ -1103,32 +1320,27 @@ async function submit(ctx, spec, opts) {
   };
   let cur = await poll(waitMs);
   if (cur && cur.state === 'queued') {
-    // Not picked up: take the request (and the environment in it) back off the disk. If the rename fails
-    // the runner has just taken it, so give it a moment to record the start.
-    const taken = qfile + '.withdrawn-' + process.pid;
-    let withdrawn;
-    try {
-      fs.renameSync(qfile, taken);
-      withdrawn = true;
-      fs.rmSync(taken, { force: true });
-    } catch {
-      withdrawn = false;
-    }
-    if (withdrawn) {
-      const after = updateJob(ctx, id, function (r) {
-        if (r.state === 'queued') {
-          r.state = 'failed';
-          r.error = 'the runner did not pick the job up within ' + Math.round(waitMs / 1000) + ' s';
-          r.endedAt = new Date().toISOString();
-        }
-        return r;
-      });
-      // The runner may have started it between our last look and the withdrawal: then it is running.
-      if (after && after.state !== 'failed') return after;
+    // Not picked up: only withdraw if the runner did not already move it to waiting or running.
+    let withdrew = false;
+    const after = updateJob(ctx, id, function (r) {
+      if (r.state !== 'queued') return r;
+      r.state = 'failed';
+      r.error = 'the runner did not pick the job up within ' + Math.round(waitMs / 1000) + ' s';
+      r.endedAt = new Date().toISOString();
+      withdrew = true;
+      return r;
+    });
+    if (withdrew) {
+      try {
+        fs.rmSync(qfile, { force: true });
+      } catch {
+        /* ignore */
+      }
       throw new Error(
         'the keyflip runner did not pick the job up within ' + Math.round(waitMs / 1000) + ' s; nothing was started',
       );
     }
+    if (after && after.state !== 'queued') return after;
     cur = await poll(5000);
   }
   return cur || rec;
@@ -1140,6 +1352,9 @@ function withCritical(rec, deps) {
     critical: !!rec.critical,
     inCritical: c.critical,
     criticalReasons: c.reasons,
+    light: !!rec.light,
+    parentJob: rec.parentJob || null,
+    waitingSince: rec.waitingSince || null,
     flags: rec.flags && typeof rec.flags === 'object' ? Object.assign({}, rec.flags) : {},
   });
   // The command line goes to every tool's model through list/status/MCP: mask secrets in it.
@@ -1212,8 +1427,38 @@ async function wait(ctx, id, opts) {
  */
 async function stop(ctx, id, opts, deps) {
   opts = opts || {};
-  const rec = readJob(ctx, checkId(id));
+  let rec = readJob(ctx, checkId(id));
   if (!rec) throw new Error('no such job: ' + id);
+  if (rec.state === 'waiting') {
+    const stopAtMs = nowMsOf(deps);
+    let closed = null;
+    const updated = updateJob(ctx, id, function (r) {
+      if (r.state !== 'waiting') return r;
+      r.stopRequested = { at: new Date(stopAtMs).toISOString(), signal: null, by: opts.by || null };
+      if (opts.stopReason) r.stopReason = opts.stopReason;
+      r.state = 'exited';
+      r.exitCode = null;
+      r.signal = null;
+      r.endedAt = new Date(stopAtMs).toISOString();
+      closed = r;
+      return r;
+    });
+    if (closed) {
+      try {
+        fs.rmSync(path.join(queueDir(ctx), id + '.json'), { force: true });
+      } catch {
+        /* ignore */
+      }
+      ledgerJob(ctx, 'job.stop', closed, { result: 'cancelled', reason: opts.reason || 'waiting' }, { nowMs: stopAtMs });
+      ledgerJob(ctx, 'job.exit', closed, { result: 'stopped', reason: 'stopped' }, { nowMs: stopAtMs });
+      return { stopped: true, result: 'stopped', record: closed };
+    }
+    const cur = updated || readJob(ctx, id) || rec;
+    if (cur.state !== 'running') {
+      return { stopped: false, reason: 'not running (' + cur.state + ')', record: cur };
+    }
+    rec = cur;
+  }
   if (rec.state !== 'running' || !(rec.pgid > 1)) {
     return { stopped: false, reason: 'not running (' + rec.state + ')', record: rec };
   }
@@ -1856,6 +2101,11 @@ function uninstall(ctx, opts) {
 }
 
 export {
+  WRAPPER_SHELL,
+  WRAPPER_SCRIPT,
+  wrapperArgv,
+  exitsDir,
+  exitFile,
   TOOLS,
   AGENT_BINARIES,
   DEFAULT_MAX_RUN_HOURS,
@@ -1876,6 +2126,9 @@ export {
   allJobs,
   archiveDone,
   runnerState,
+  slotsSummary,
+  waitingAhead,
+  fmtAge,
   isRunnerProcess,
   leaderCheck,
   serve,

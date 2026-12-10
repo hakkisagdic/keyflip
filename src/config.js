@@ -363,12 +363,21 @@ SCHEMA['conv.maxSourceMinutes'] = {
   max: 1440,
   help: 'Time budget for one conversation inside `conv index`: a source still being classified after this many minutes is deferred, its finished part is kept on disk, and the next run continues it (0 = no budget).',
 };
+SCHEMA['conv.sourceBudget'] = {
+  type: 'int',
+  default: 0,
+  min: 0,
+  max: 10000000,
+  help: 'Maximum conversation sources kept per discovery pass (0 = no cap).',
+};
 SCHEMA['conv.maxLoadFactor'] = {
   type: 'float',
-  default: 1.5,
+  default: 0,
   min: 0,
   max: 64,
-  help: 'Load brake for `conv index --embed`: above this many times the CPU core count (1-minute load average) each embedding batch is preceded by a growing back-off sleep (0 = no load brake).',
+  help:
+    'Load brake for `conv index --embed`: above this many times the CPU core count (1-minute load average) each embedding batch is preceded by a growing back-off sleep (0 = off). ' +
+    'The 1-minute load average counts every runnable process, so on a machine running many agents it does not measure what the GPU embedding costs; the memory guard (conv.maxRssMb) and the embedding pause stay.',
 };
 SCHEMA['conv.maxBackoffMs'] = {
   type: 'int',
@@ -605,6 +614,19 @@ SCHEMA['runner.maxRunHours'] = {
   min: 0,
   help: 'Default wall-clock ceiling (hours) for runner jobs before flagging over-ceiling (0 = no ceiling; null = per-tool table).',
 };
+SCHEMA['runner.keepDoneHours'] = {
+  type: 'float',
+  default: 48,
+  min: 0,
+  help: 'Hours a finished runner job record stays in `keyflip run list` before it moves to jobs-done/ (0 = archive at once).',
+};
+SCHEMA['runner.maxJobs'] = {
+  type: 'int',
+  default: 0,
+  min: 0,
+  max: 512,
+  help: "Maximum concurrent top-level runner jobs (0 = no ceiling; max 512). Counts running jobs that are neither nested (submitted with KEYFLIP_JOB_ID of a live job) nor --light; excess jobs wait for a slot. Takes effect on the runner's next pass, no restart.",
+};
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
   default: 30,
@@ -744,6 +766,20 @@ SCHEMA['proxy.cooldownServerSeconds'] = {
   min: 0,
   max: 3600,
   help: 'Park an account after a 5xx server error this long.',
+};
+SCHEMA['backups.keep'] = {
+  type: 'int',
+  default: 3,
+  min: 1,
+  max: 100,
+  help: 'Newest backups kept per kind before older copies become eligible for the Trash.',
+};
+SCHEMA['backups.trashAfterDays'] = {
+  type: 'float',
+  default: 7,
+  min: 0,
+  max: 365,
+  help: 'Days an extra backup beyond backups.keep waits before moving to the Trash (0 = move immediately).',
 };
 
 function configPath(ctx) {

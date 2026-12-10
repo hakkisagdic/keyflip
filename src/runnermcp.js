@@ -143,6 +143,11 @@ const mcpTools = [
             'Run a headless Claude Code job on this saved account ("auto": the pacing model picks), in that account\'s own config directory; nothing is switched. owner may then be omitted.',
         },
         model: { type: 'string', description: 'With account: also hold that model pool against the stop.' },
+        light: {
+          type: 'boolean',
+          description:
+            'Light job (waiter/watcher using no CPU): starts at once and does not count against runner.maxJobs.',
+        },
         confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
       },
       required: ['command', 'confirm'],
@@ -165,6 +170,7 @@ const mcpTools = [
             critical: args.critical === true,
             'critical-lock': args.criticalLock,
             model: args.model,
+            light: args.light === true,
           },
           (args.command || []).map(String),
           {},
@@ -180,6 +186,7 @@ const mcpTools = [
         log: args.log,
         critical: args.critical === true,
         criticalLock: args.criticalLock,
+        light: args.light === true,
       });
       return { job: rec };
     },

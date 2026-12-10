@@ -1044,3 +1044,39 @@ test('pick: in run-to-limit mode the safe rate does not cap the jobs on an accou
   assert.strictEqual(off.runToLimit, false);
   assert.strictEqual(pace.pick([row], { a: 1 }, { settings: off, nowMs: NOW }).account, null);
 });
+
+test('pace: unreadable account shows used: null, left: null, and unreadable: <reason> in JSON and text', async function () {
+  const ctx = seed(['alpha', 'beta']);
+  const betaBlob = JSON.stringify({
+    claudeAiOauth: { accessToken: 'tok-beta', refreshToken: 'rt-beta', expiresAt: NOW + DAY },
+  });
+  ctx.store.setProfile('beta', betaBlob);
+  ctx.store.setProfile('alpha', betaBlob);
+  ctx.store.setLive(betaBlob);
+  const p = await pace.pace(ctx, {
+    nowMs: NOW,
+    liveFor: 'alpha',
+    liveIdentity: { name: 'beta', source: 'token-match', mismatch: true },
+    fetch: async function (url, opts) {
+      if (opts.headers.Authorization === 'Bearer tok-beta') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ seven_day: { utilization: 5, resets_at: new Date(NOW + 2 * DAY).toISOString() } }),
+        };
+      }
+      throw new Error('unexpected token');
+    },
+    history: [],
+    jobs: [],
+    desktopAccount: null,
+  });
+  const alpha = p.accounts.find((r) => r.account === 'alpha');
+  const beta = p.accounts.find((r) => r.account === 'beta');
+  assert.strictEqual(alpha.used, null);
+  assert.strictEqual(alpha.left, null);
+  assert.strictEqual(alpha.unreadable, 'unreadable (label does not match the live login)');
+  assert.strictEqual(beta.used, 5);
+  assert.strictEqual(beta.left, 95);
+  assert.match(pace.renderText(p), /unreadable: unreadable \(label does not match the live login\)/);
+});

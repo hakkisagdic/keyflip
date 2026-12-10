@@ -1489,6 +1489,8 @@ test('MCP conversation tools: read-only tools never build, index needs confirm',
   assert.strictEqual(st.profanityMasked, 0);
   assert.strictEqual(st.profanityModel, 'off');
   assert.strictEqual(st.profanityModelMasked, 0);
+  assert.strictEqual(typeof st.embedRate, 'number');
+  assert.strictEqual(st.embedEta, null);
 });
 
 test('MCP: a deleted source is shown from the index with fromIndex, and there is no forget tool', async function () {
@@ -1814,7 +1816,7 @@ test('K5: keyflip_quota and keyflip_exceptions are read-only and mutate no file 
       'acct-a': {
         at: Date.now() - 30000,
         status: 'ok',
-        usage: { windows: [{ name: '5h', pct: 12, resetsAt: '2026-12-05T10:00:00.000Z', limiting: true }] },
+        usage: { windows: [{ name: 'weekly', pct: 12, resetsAt: '2026-12-05T10:00:00.000Z', limiting: true }] },
       },
     }),
     { mode: 0o600 },
@@ -1882,7 +1884,7 @@ test('K5: keyflip_quota and keyflip_exceptions are read-only and mutate no file 
       'acct-a': {
         at: Date.now() - 30000,
         status: 'ok',
-        usage: { windows: [{ name: '5h', pct: 22, resetsAt: '2026-12-05T10:00:00.000Z', limiting: true }] },
+        usage: { windows: [{ name: 'weekly', pct: 22, resetsAt: '2026-12-05T10:00:00.000Z', limiting: true }] },
       },
     }),
     { mode: 0o600 },

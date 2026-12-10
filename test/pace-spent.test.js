@@ -5,13 +5,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
-import { makeCtx } from './helpers.js';
+import path from 'path';
+import { spawn } from 'child_process';
+import { fileURLToPath } from 'url';
+import { makeCtx, homeEnv } from './helpers.js';
+import * as lock from '../src/lock.js';
 import * as pace from '../src/pace.js';
 import * as pacecli from '../src/pacecli.js';
 import * as profiles from '../src/profiles.js';
 import * as ledger from '../src/ledger.js';
 import * as ls from '../src/limitswitch.js';
 import * as notify from '../src/notify.js';
+
+const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 
 const T0 = Date.parse('2026-12-04T20:44:00Z');
 const MIN = 60 * 1000;
@@ -345,4 +351,122 @@ test('no silent standstill: without notify configured the pick still answers and
     ),
   );
   assert.strictEqual(r2.account, null);
+});
+
+function seedCliHome(names) {
+  const ctx = makeCtx();
+  fs.mkdirSync(ctx.claudeDir, { recursive: true });
+  fs.writeFileSync(ctx.credsFilePath, blob('live'), { mode: 0o600 });
+  fs.mkdirSync(path.join(ctx.configDir, 'creds'), { recursive: true });
+  names.forEach(function (n) {
+    profiles.write(ctx.configDir, { name: n, oauthAccount: { emailAddress: n + '@example.test' } });
+    fs.writeFileSync(path.join(ctx.configDir, 'creds', n + '.cred'), blob(n), { mode: 0o600 });
+  });
+  return ctx;
+}
+
+function runCliSubprocess(home, args, extraEnv, stdinText) {
+  return new Promise(function (resolve) {
+    const env = Object.assign(homeEnv(home), { KEYFLIP_VCS: 'off', KEYFLIP_TEST_OFFLINE: '1' }, extraEnv || {});
+    const child = spawn(process.execPath, [BIN].concat(args), { cwd: home, env: env });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    child.on('exit', (status) => resolve({ status: status, stdout: stdout, stderr: stderr }));
+    if (stdinText !== undefined) child.stdin.end(stdinText);
+    else child.stdin.end();
+  });
+}
+
+test('pace note and pace clear with pace-pick lock held exit 75, print one line, and leave state unchanged', async function () {
+  const ctx = seedCliHome(['alice', 'bob']);
+  await pace.noteLimit(ctx, 'bob', 'quota', { nowMs: T0, untilMs: UNTIL, source: 'cli' });
+  const beforeState = fs.readFileSync(pace.statePath(ctx), 'utf8');
+  const beforeLedger = ledger.query(ctx, { since: '24h' }).length;
+
+  const held = await lock.acquire(ctx.configDir, { resource: 'pace-pick' });
+  let noteRes;
+  let clearRes;
+  try {
+    const env = { KEYFLIP_PICK_LOCK_WAIT_MS: '1000' };
+    noteRes = await runCliSubprocess(ctx.home, ['pace', 'note', 'alice', 'quota'], env);
+    clearRes = await runCliSubprocess(ctx.home, ['pace', 'clear', 'bob'], env);
+  } finally {
+    held.release();
+  }
+
+  assert.strictEqual(noteRes.status, 75, 'pace note exit 75, got ' + noteRes.status + ' / ' + noteRes.stderr);
+  const noteLines = noteRes.stderr.trim().split('\n');
+  assert.strictEqual(noteLines.length, 1);
+  assert.match(noteLines[0], /pace note is busy \(another keyflip held the lock for 1 s\); nothing was changed, try again/);
+
+  assert.strictEqual(clearRes.status, 75, 'pace clear exit 75, got ' + clearRes.status + ' / ' + clearRes.stderr);
+  const clearLines = clearRes.stderr.trim().split('\n');
+  assert.strictEqual(clearLines.length, 1);
+  assert.match(clearLines[0], /pace clear is busy \(another keyflip held the lock for 1 s\); nothing was changed, try again/);
+
+  assert.strictEqual(fs.readFileSync(pace.statePath(ctx), 'utf8'), beforeState, 'pace-state.json is unchanged');
+  assert.strictEqual(ledger.query(ctx, { since: '24h' }).length, beforeLedger, 'no ledger event written');
+});
+
+test('hook stop-failure with pace-pick lock held returns within its budget, exits 0, logs deferred, writes nothing', async function () {
+  const ctx = seedCliHome(['alice']);
+  const payload = JSON.stringify({
+    hook_event_name: 'StopFailure',
+    session_id: 'sess-busy',
+    error: "You've hit your weekly limit",
+  });
+  const baseStart = Date.now();
+  const baseRes = await runCliSubprocess(ctx.home, ['--version']);
+  const baseline = Date.now() - baseStart;
+  assert.strictEqual(
+    baseRes.status,
+    0,
+    '--version baseline must exit 0, got ' + baseRes.status + ' / ' + baseRes.stderr,
+  );
+
+  const budgetMs = 200;
+  const held = await lock.acquire(ctx.configDir, { resource: 'pace-pick' });
+  const tStart = Date.now();
+  let res;
+  try {
+    res = await runCliSubprocess(
+      ctx.home,
+      ['pace', 'hook', 'stop-failure'],
+      { KEYFLIP_ACCOUNT: 'alice', KEYFLIP_HOOK_LOCK_WAIT_MS: String(budgetMs) },
+      payload,
+    );
+  } finally {
+    held.release();
+  }
+  const elapsed = Date.now() - tStart;
+  assert.strictEqual(res.status, 0, 'hook must exit 0, got ' + res.status + ' / ' + res.stderr);
+  assert.ok(
+    elapsed < baseline * 3 + 3000,
+    'returned within relative budget, took ' + elapsed + 'ms (baseline ' + baseline + 'ms)',
+  );
+  assert.match(res.stderr, /deferred: lock busy/);
+  const waitMatch = res.stderr.match(/deferred: lock busy \(waited (\d+) ms\)/);
+  assert.ok(waitMatch, 'stderr includes lock wait duration, got: ' + res.stderr);
+  const waitedMs = Number(waitMatch[1]);
+  assert.ok(
+    waitedMs <= budgetMs + 1500,
+    'lock wait stayed within hook budget (' + budgetMs + 'ms + 1500ms), waited ' + waitedMs + 'ms',
+  );
+  assert.strictEqual(pace.readState(ctx).spent.alice, undefined, 'no mark written');
+  assert.strictEqual(ledger.query(ctx, { kind: 'pace.limit' }).length, 0, 'no ledger entry written');
+});
+
+test('race: two concurrent pace note CLI calls started together both succeed', async function () {
+  const ctx = seedCliHome(['alice', 'bob']);
+  const [r1, r2] = await Promise.all([
+    runCliSubprocess(ctx.home, ['pace', 'note', 'alice', 'quota']),
+    runCliSubprocess(ctx.home, ['pace', 'note', 'bob', 'rate']),
+  ]);
+  assert.strictEqual(r1.status, 0, 'first pace note failed: ' + r1.stderr);
+  assert.strictEqual(r2.status, 0, 'second pace note failed: ' + r2.stderr);
+  const st = pace.readState(ctx);
+  assert.ok(st.spent.alice, 'alice quota mark recorded');
+  assert.ok(st.rate.bob, 'bob rate mark recorded');
 });

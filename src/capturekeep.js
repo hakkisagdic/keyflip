@@ -18,8 +18,9 @@
 // versioned state repo (vcs.js). Nothing here prints or logs a value.
 import fs from 'fs';
 import path from 'path';
+import * as backuprotate from './backuprotate.js';
 
-const KEEP = 5;
+const KEEP = 3;
 const SURFACES = ['app', 'cli', 'browser'];
 const SESSION_MARKERS = ['sessionKey'];
 
@@ -133,7 +134,7 @@ function backup(ctx, account, surface, files) {
     }
     return null;
   }
-  prune(ctx, account, surface, KEEP);
+  prune(ctx, account, surface);
   return dir;
 }
 
@@ -153,15 +154,13 @@ function listStamps(ctx, account, surface) {
   }
 }
 
-function prune(ctx, account, surface, keep) {
-  const stamps = listStamps(ctx, account, surface);
-  for (let i = 0; i < stamps.length - keep; i++) {
-    try {
-      fs.rmSync(path.join(surfaceDir(ctx, account, surface), stamps[i]), { recursive: true, force: true });
-    } catch (e) {
-      /* ignore */
-    }
-  }
+function prune(ctx, account, surface, keep, opts) {
+  const entries = backuprotate.collectEntries(surfaceDir(ctx, account, surface), function (_name, dirent) {
+    return dirent.isDirectory();
+  });
+  const rotateOpts = Object.assign({}, opts || {});
+  if (keep !== undefined) rotateOpts.keep = keep;
+  return backuprotate.rotate(ctx, entries, rotateOpts);
 }
 
 // Newest first: [{ stamp, dir, files: [names] }]. Never returns a content.

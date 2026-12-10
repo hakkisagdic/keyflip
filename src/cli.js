@@ -459,7 +459,7 @@ function usage() {
   print(
     '  keyflip qoder [status|list|capture|switch]  QODER slot: `keyflip qoder capture <name>` saves the signed-in account',
   );
-  print('  keyflip antigravity [status|list|capture|switch]  ANTIGRAVITY CLI (Keychain gemini/antigravity):');
+  print('  keyflip antigravity [status|list|capture|switch|remove]  ANTIGRAVITY CLI (Keychain gemini/antigravity):');
   print('                                 capture/save current login, switch accounts, list saved ones');
   print('  keyflip chatgpt [status|list|capture|switch|refresh|backups]  CHATGPT.app + CODEX CLI share ONE');
   print('                                 login (~/.codex/auth.json): capture/switch/remove it, refresh in place');
@@ -920,38 +920,62 @@ async function cmdSwitch(ctx, rest) {
 
   // The browser leg, shared by every branch below (see browserswitch.js).
   async function browserLeg() {
-    if (!_browser.supported(ctx.platform)) return null;
+    const br = ctx.browser || _browser;
+    const supported =
+      br && typeof br.supported === 'function' ? br.supported(ctx.platform) : _browser.supported(ctx.platform);
+    if (!supported) return null;
     try {
-      const res = await _browserswitch.align(ctx, name, { explicit: explicitBrowser });
+      const res = await _browserswitch.align(ctx, name, {
+        explicit: explicitBrowser,
+        browser: ctx.browser,
+        verify: ctx.verifyBrowser !== undefined ? ctx.verifyBrowser : ctx.verify,
+        fetch: ctx.fetch,
+        run: ctx.run,
+        sleep: ctx.sleep,
+        restoresTabs: ctx.restoresTabs,
+      });
       if (!JSON_MODE) printBrowserLeg(name, em, res);
+      if (hasBrowserAuthFailure(res) && !process.exitCode) process.exitCode = 1;
       return res;
     } catch (e) {
       return null; // best-effort — never fail a switch on the browser leg
     }
   }
   const browserJson = function (res) {
-    return res ? { synced: res.synced, already: res.already, skipped: res.skipped } : undefined;
+    return res
+      ? { synced: res.synced, already: res.already, skipped: res.skipped, unverified: res.unverified || [] }
+      : undefined;
   };
 
   // --only browser: nothing but the browser's claude.ai session moves.
   if (surfaces.only && !surfaces.cli && !surfaces.app) {
     const res = await browserLeg();
-    if (!res || !(res.synced.length || res.already.length)) {
-      if (!_browser.supported(ctx.platform))
-        return fail('browser session switching is supported on macOS and Windows only for now.');
+    const verified = res ? (res.synced || []).concat(res.already || []) : [];
+    const unverified = res && Array.isArray(res.unverified) ? res.unverified : [];
+    const authFailed = hasBrowserAuthFailure(res);
+    const br = ctx.browser || _browser;
+    const supported =
+      br && typeof br.supported === 'function' ? br.supported(ctx.platform) : _browser.supported(ctx.platform);
+    if (!res || (!verified.length && !unverified.length)) {
+      if (!supported) return fail('browser session switching is supported on macOS and Windows only for now.');
       if (res && !res.skipped.length)
         print('No Chromium browser with a claude.ai cookie jar was found — nothing to switch.');
       jsonOut({ switched: null, browser: browserJson(res) });
       process.exitCode = 1;
       return 1;
     }
-    print(style.ok('✅') + ' Browser claude.ai is on: ' + (em || name));
+    if (verified.length)
+      print(style.ok('✅') + ' Browser claude.ai is on: ' + emailDomainLabel(name, em) + ' (' + verified.join(', ') + ')');
     jsonOut({
-      switched: { name: name, email: em || null },
+      switched: verified.length ? { name: name, domain: emailDomain(em) || null } : null,
       cliSwitched: false,
       appSwitched: false,
       browser: browserJson(res),
     });
+    if (authFailed) {
+      if (!process.exitCode) process.exitCode = 1;
+      return 1;
+    }
     return;
   }
 
@@ -1153,7 +1177,7 @@ async function cmdSwitch(ctx, rest) {
           if (wantOrg)
             browser.installed(ctx.home, { platform: ctx.platform }).forEach(function (b) {
               const ck = browser.readClaudeCookies(b, {});
-              if (ck && ck.org && ck.org !== wantOrg) {
+              if (_browserswitch.signedIn(ck) && ck.org && ck.org !== wantOrg) {
                 print(
                   '  ' +
                     style.warn('⚠') +
@@ -1859,7 +1883,9 @@ async function cmdFailover(ctx, rest) {
     const cliSurf = st ? st.surface || 'cli-launcher' : cliTarget === 'settings' ? 'cli-settings' : 'cli-launcher';
     const chromeSummary =
       bsSt && bsSt.chrome
-        ? bsSt.chrome.label + ' — not rotated; not on the gateway (cannot use it)'
+        ? (bsSt.chrome.signedIn
+            ? emailDomainLabel(bsSt.chrome.account, bsSt.chrome.email)
+            : 'not signed in') + ' — not rotated; not on the gateway (cannot use it)'
         : 'not rotated; not on the gateway (cannot use it)';
     const surfaces = {
       cli: cliSurf,
@@ -9521,7 +9547,7 @@ const CONV_USAGE = [
   '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw]',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
-  '       keyflip conv index [--embed|--no-embed] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
+  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv index --embed-raw [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
@@ -9773,8 +9799,16 @@ async function convBuild(ctx, rest, embedDefault) {
   if (!maxRss.ok) throw new Error(maxRss.error);
   const maxRun = convInt(rest, '--max-run-min', null, 0, 10080);
   if (!maxRun.ok) throw new Error(maxRun.error);
-  const embed =
-    embedDefault != null ? embedDefault : rest.indexOf('--no-embed') !== -1 ? false : rest.indexOf('--embed') !== -1;
+  const embedOnly = rest.indexOf('--embed-only') !== -1;
+  const noEmbed = rest.indexOf('--no-embed') !== -1;
+  if (embedOnly && noEmbed) throw new Error('--embed-only cannot be combined with --no-embed');
+  const embed = embedOnly
+    ? true
+    : embedDefault != null
+      ? embedDefault
+      : noEmbed
+        ? false
+        : rest.indexOf('--embed') !== -1;
   const background = rest.indexOf('--background') !== -1 && rest.indexOf('--foreground') === -1;
   const t0 = Date.now();
   let lastPct = -1;
@@ -9782,6 +9816,7 @@ async function convBuild(ctx, rest, embedDefault) {
     apps: f.apps,
     limitSources: ls.value,
     embed: embed,
+    embedOnly: embedOnly,
     embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
     embedBatch: batch.value != null ? batch.value : _cfg.get(ctx, 'conv.embedBatch'),
     maxEmbedSources: maxEmbed.value,
@@ -9946,7 +9981,60 @@ function convGapText(c) {
     (parts.length ? ' (' + parts.join(', ') + ')' : '')
   );
 }
+function convVectorsLine(r, alwaysShowRemaining) {
+  if (r.backgroundEmbed && (r.backgroundEmbed.started || r.backgroundEmbed.alreadyRunning)) {
+    return style.dim(
+      'Vectors: regenerating incrementally in the background (pid ' +
+        r.backgroundEmbed.pid +
+        ' · ' +
+        (r.backgroundEmbed.model || 'bge-m3') +
+        ') — check progress with `keyflip conv status`.',
+    );
+  }
+  if (!r.embedding) return null;
+  if (r.embedding.busy) {
+    return style.dim(
+      'Vectors: another embedding pass is already running' +
+        (r.embedding.busyPid ? ' (pid ' + r.embedding.busyPid + ')' : '') +
+        ' — skipped duplicate embed work.',
+    );
+  }
+  if (r.embedding.paused) {
+    return style.warn(
+      'Vectors: ' +
+        (r.embedded ? r.embedded + ' conversation(s) embedded · ' : '') +
+        'embedding paused (keyflip conv index --resume)' +
+        (alwaysShowRemaining || r.embedding.remainingSources
+          ? ' · ' + (r.embedding.remainingSources || 0) + ' remaining'
+          : ''),
+    );
+  }
+  if (r.embedding.error) {
+    return style.warn('Vectors failed: ' + r.embedding.error);
+  }
+  return (
+    'Vectors: ' +
+    r.embedded +
+    ' conversation(s) embedded · ' +
+    r.embedding.model +
+    ' @ ' +
+    r.embedding.host +
+    (alwaysShowRemaining || r.embedding.remainingSources
+      ? ' · ' + (r.embedding.remainingSources || 0) + ' remaining'
+      : '')
+  );
+}
 function convReportText(ctx, r) {
+  if (r.busy) {
+    return r.message || 'another conv index run is in progress (pid ' + (r.busyPid || '?') + '); this one did nothing';
+  }
+  if (r.embedOnly) {
+    const lines = [];
+    if (r.stopped) lines.push(style.warn('Stopped early: ' + r.stopped.message));
+    const vecLine = convVectorsLine(r, true);
+    if (vecLine) lines.push(vecLine);
+    return lines.join('\n');
+  }
   const s = r.stats || {};
   const parts = [
     r.indexed + ' parsed',
@@ -10007,41 +10095,9 @@ function convReportText(ctx, r) {
   if (r.coverage && r.coverage.missing) {
     line += '\n' + style.dim('Not in the index yet: ' + convGapText(r.coverage));
   }
-  if (r.backgroundEmbed && (r.backgroundEmbed.started || r.backgroundEmbed.alreadyRunning)) {
-    line +=
-      '\n' +
-      style.dim(
-        'Vectors: regenerating incrementally in the background (pid ' +
-          r.backgroundEmbed.pid +
-          ' · ' +
-          (r.backgroundEmbed.model || 'bge-m3') +
-          ') — check progress with `keyflip conv status`.',
-      );
-  } else if (r.embedding) {
-    line +=
-      '\n' +
-      (r.embedding.busy
-        ? style.dim(
-            'Vectors: another embedding pass is already running' +
-              (r.embedding.busyPid ? ' (pid ' + r.embedding.busyPid + ')' : '') +
-              ' — skipped duplicate embed work.',
-          )
-        : r.embedding.paused
-          ? style.warn(
-              'Vectors: ' +
-                (r.embedded ? r.embedded + ' conversation(s) embedded · ' : '') +
-                'embedding paused (keyflip conv index --resume)' +
-                (r.embedding.remainingSources ? ' · ' + r.embedding.remainingSources + ' remaining' : ''),
-            )
-          : r.embedding.error
-          ? style.warn('Vectors failed: ' + r.embedding.error)
-          : 'Vectors: ' +
-            r.embedded +
-            ' conversation(s) embedded · ' +
-            r.embedding.model +
-            ' @ ' +
-            r.embedding.host +
-            (r.embedding.remainingSources ? ' · ' + r.embedding.remainingSources + ' remaining' : ''));
+  const vecLine = convVectorsLine(r, false);
+  if (vecLine) {
+    line += '\n' + vecLine;
   } else {
     // Embed-less passes must not claim there are no vectors at all: the previous embedding
     // survives, only chunks born in THIS pass are missing theirs.
@@ -10388,8 +10444,13 @@ async function cmdConv(ctx, rest) {
           st.pendingSources +
           ' conversation(s) (~' +
           st.pendingTokensEstimate +
-          ' tokens)',
+          ' tokens)' +
+          (st.embedRate > 0
+            ? ' · rate ' + st.embedRate + ' chunks/h' + (st.embedEta ? ' · ETA ' + st.embedEta : '')
+            : ' · rate 0 chunks/h'),
       );
+    } else if (st.embedRate > 0) {
+      print('  embed rate: ' + st.embedRate + ' chunks/h (last 60 min)');
     }
     if (s.byApp) {
       print('  by app:');
@@ -10430,7 +10491,7 @@ async function cmdConv(ctx, rest) {
     }
     if (args.indexOf('--resume') !== -1) {
       const r = _convindex.embedPause(ctx, false);
-      if (args.indexOf('--embed-raw') === -1 && args.indexOf('--embed') === -1) {
+      if (args.indexOf('--embed-raw') === -1 && args.indexOf('--embed') === -1 && args.indexOf('--embed-only') === -1) {
         const raw = _convindex.rawStatus(ctx, _convindex.spaceOf({}, ctx));
         const e = raw && raw.embedding;
         if (JSON_MODE)
@@ -14765,10 +14826,36 @@ async function cmdRun(ctx, rest) {
     }
   }
 
+  const rawWait = String(process.env.KEYFLIP_RUN_LOCK_WAIT_MS || '').trim();
+  const parsedWait = /^[0-9]+$/.test(rawWait) ? Number(rawWait) : NaN;
+  const waitMs =
+    isFinite(parsedWait) && rawWait !== '' ? Math.min(300000, Math.max(50, parsedWait)) : 30000;
   let dir;
-  await withLock(ctx, function () {
+  let prepLock;
+  try {
+    prepLock = await lock.acquire(ctx.configDir, { timeoutMs: waitMs });
+  } catch (e) {
+    if (lock.isBusy(e)) {
+      fail(lock.busyMessage('parallel session', e, { waitedMs: waitMs }));
+      process.exitCode = lock.EXIT_TEMPFAIL;
+      return;
+    }
+    throw e;
+  }
+  let prepOk = false;
+  try {
     dir = session.prepareSession(ctx, name, { share: !noShare, shareHistory: shareHistory });
-  });
+    prepOk = true;
+  } finally {
+    prepLock.release();
+    if (prepOk) {
+      try {
+        _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
+      } catch {
+        /* never break a mutation on versioning */
+      }
+    }
+  }
   const se = session.sessionEnv(ctx, dir);
   se.scrubbed.forEach(function (k) {
     print('  ⚠️ ignoring ' + k + ' for this session (it would override the account).');
@@ -14777,9 +14864,37 @@ async function cmdRun(ctx, rest) {
   logmod.log('run session: ' + name);
   const bin = process.env.KEYFLIP_CLAUDE_BIN || 'claude';
   const r = _child_process.spawnSync(bin, fwd, { stdio: 'inherit', env: se.env });
-  await withLock(ctx, function () {
-    if (session.syncBack(ctx, name)) print('  ↳ session token rotated — saved back to the profile.');
-  });
+  let syncLock = null;
+  try {
+    syncLock = await lock.acquire(ctx.configDir, { timeoutMs: waitMs });
+  } catch (e) {
+    if (lock.isBusy(e)) {
+      process.stderr.write(
+        style.warn('⚠️  ') +
+          'could not sync session token back (' +
+          lock.busyMessage('profile sync', e, { waitedMs: waitMs }) +
+          ')\n',
+      );
+    } else {
+      throw e;
+    }
+  }
+  if (syncLock) {
+    let syncOk = false;
+    try {
+      if (session.syncBack(ctx, name)) print('  ↳ session token rotated — saved back to the profile.');
+      syncOk = true;
+    } finally {
+      syncLock.release();
+      if (syncOk) {
+        try {
+          _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
+        } catch {
+          /* never break a mutation on versioning */
+        }
+      }
+    }
+  }
   if (r.error) return fail('could not launch ' + bin + ': ' + r.error.message);
   process.exitCode = typeof r.status === 'number' ? r.status : 1;
 }
@@ -16224,6 +16339,35 @@ async function cmdOnboard(ctx, rest) {
   jsonOut({ onboard: true, added: count, providers: providers });
 }
 
+function emailDomain(em) {
+  const s = String(em || '').trim();
+  const at = s.lastIndexOf('@');
+  return at !== -1 && at < s.length - 1 ? s.slice(at + 1) : '';
+}
+
+function emailDomainLabel(name, em) {
+  const domain = emailDomain(em);
+  const rawName = String(name || '').trim();
+  const nameDom = emailDomain(rawName);
+  const safeName = nameDom ? '@' + nameDom : rawName;
+  if (safeName && domain) {
+    if (safeName === '@' + domain) return safeName;
+    return safeName + ' (@' + domain + ')';
+  }
+  if (domain) return '@' + domain;
+  return safeName || 'this account';
+}
+
+function hasBrowserAuthFailure(res) {
+  return !!(
+    res &&
+    Array.isArray(res.skipped) &&
+    res.skipped.some(function (s) {
+      return s && (s.reason === 'stale-session' || s.reason === 'wrong-org');
+    })
+  );
+}
+
 // Print the browser leg of a switch (browserswitch.align). Every browser that did NOT end up on the
 // target is named with the reason and the one command that finishes it — the whole point of an
 // all-surfaces switch is that nothing is left on the old account without saying so.
@@ -16243,11 +16387,29 @@ function printBrowserLeg(name, em, res) {
   if (res.already.length)
     print('  ' + style.dim('↳ ' + res.already.join(', ') + ' claude.ai is already on this account.'));
   res.skipped.forEach(function (s) {
+    if (s.reason === 'stale-session' || s.reason === 'wrong-org') {
+      const detail =
+        s.reason === 'wrong-org'
+          ? 'restored session belongs to a different account'
+          : 'saved claude.ai session was rejected by claude.ai (stale)';
+      print(
+        '  ' +
+          style.err('✗') +
+          ' FAIL ' +
+          s.browser +
+          ': ' +
+          detail +
+          ' — fresh login needed: open claude.ai in ' +
+          s.browser +
+          ' and sign in, then `keyflip browser sync`.',
+      );
+      return;
+    }
     let why;
     if (s.reason === 'no-snapshot')
       why =
         'no saved claude.ai session for this account — sign in there once as ' +
-        (em || name) +
+        emailDomainLabel(name, em) +
         ', then `keyflip browser capture ' +
         name +
         '`';
@@ -16260,6 +16422,17 @@ function printBrowserLeg(name, em, res) {
       why = 'it did not close — quit it, then `keyflip ' + name + ' --only browser`';
     else why = 'its claude.ai session could not be written (' + s.reason + ')';
     print('  ' + style.warn('⏭') + ' browser ' + s.browser + ' NOT switched: ' + why + '.');
+  });
+  (res.unverified || []).forEach(function (u) {
+    print(
+      '  ' +
+        style.warn('⚠') +
+        ' ' +
+        u.browser +
+        ': could not verify the claude.ai session (' +
+        (u.reason || 'network-error') +
+        ') — not counting as verified.',
+    );
   });
 }
 
@@ -16379,8 +16552,11 @@ function browserCapture(ctx, name, opts) {
 // the "Claude browser" extension refuses to connect.
 async function cmdBrowser(ctx, rest) {
   logmod.log('browser invoked');
-  const browser = _browser;
-  if (!browser.supported(ctx.platform))
+  const browser = ctx.browser || _browser;
+  const runCmd = ctx.run || exec.run;
+  const supported =
+    typeof browser.supported === 'function' ? browser.supported(ctx.platform) : _browser.supported(ctx.platform);
+  if (!supported)
     return fail(
       'browser session management is supported on macOS and Windows only for now (Linux cookie decryption is not wired up yet).',
     );
@@ -16403,19 +16579,10 @@ async function cmdBrowser(ctx, rest) {
   // The account the native-messaging host (and thus the extension) must match.
   let activeOrg = null,
     activeLabel = null;
-  const st = loginmod.parseAuthStatus(exec.run('claude', ['auth', 'status'], undefined, { timeoutMs: 8000 }).stdout);
+  const st = loginmod.parseAuthStatus(runCmd('claude', ['auth', 'status'], undefined, { timeoutMs: 8000 }).stdout);
   if (st) {
     activeOrg = st.orgId;
     activeLabel = st.email;
-  }
-  function labelForOrg(org) {
-    if (!org) return null;
-    let lbl = null;
-    profiles.list(ctx.configDir).forEach(function (n) {
-      const m = profiles.read(ctx.configDir, n);
-      if (m && m.oauthAccount && m.oauthAccount.organizationUuid === org) lbl = m.email || n;
-    });
-    return lbl;
   }
 
   // The two surfaces the extension can follow, and the saved account each is on right now.
@@ -16465,6 +16632,15 @@ async function cmdBrowser(ctx, rest) {
   };
 
   if (sub === 'status') {
+    const doCheck = rest.indexOf('--no-check') !== -1 ? false : rest.indexOf('--check') !== -1 ? true : !JSON_MODE;
+    const bsSt = await _browserswitch.status(ctx, {
+      browser: browser,
+      installed: list,
+      run: ctx.run,
+      fetch: ctx.fetch,
+      verify: doCheck ? ctx.verifyBrowser || ctx.verify || true : false,
+    });
+    const tOrg = surfaces.target.name ? _browserplan.orgOf(ctx, surfaces.target.name) : activeOrg;
     print('CLI account:     ' + style.bold(shown(cliName) || activeLabel || 'unknown'));
     print(
       'Desktop account: ' +
@@ -16484,27 +16660,35 @@ async function cmdBrowser(ctx, rest) {
         ')',
     );
     let anyMismatch = false;
-    list.forEach(function (b) {
-      const ck = browser.readClaudeCookies(b, {});
-      if (!ck) {
-        print(
-          '  ' + b.name + ': ' + style.dim('not signed into claude.ai (or cookies unreadable — app-bound encryption?)'),
-        );
+    const rows = (bsSt && bsSt.browsers) || [];
+    rows.forEach(function (row) {
+      if (!row.signedIn) {
+        print('  ' + row.name + ': ' + style.dim('not signed in'));
         return;
       }
-      const lbl = labelForOrg(ck.org) || (ck.org ? ck.org.slice(0, 8) + '…' : 'unknown');
-      const tOrg = surfaces.target.name ? _browserplan.orgOf(ctx, surfaces.target.name) : activeOrg;
-      const match = ck.org && tOrg && ck.org === tOrg;
-      if (!match) anyMismatch = true;
+      const lbl = row.account ? emailDomainLabel(row.account, row.email) : 'signed in';
+      const match = !!(row.org && tOrg && row.org === tOrg);
+      if (!match || row.verified === false) anyMismatch = true;
+      const verTag = !doCheck
+        ? ''
+        : row.verified === true
+          ? '  ' + style.ok('verified')
+          : row.verified === false
+            ? '  ' + style.err('stale session')
+            : '  ' + style.warn('unverified');
       print(
         '  ' +
-          b.name +
+          row.name +
           ': claude.ai = ' +
           style.bold(lbl) +
-          '  (not rotated)  ' +
-          (match
-            ? style.ok('✓ matches active')
-            : style.warn('⚠ MISMATCH — the Claude browser extension will not connect')),
+          '  (not rotated)' +
+          verTag +
+          '  ' +
+          (row.verified === false
+            ? style.err('✗ FAIL — fresh login needed')
+            : match
+              ? style.ok('✓ matches active')
+              : style.warn('⚠ MISMATCH — the Claude browser extension will not connect')),
       );
     });
     if (anyMismatch)
@@ -16512,7 +16696,7 @@ async function cmdBrowser(ctx, rest) {
         '\nFix: ' +
           style.bold('keyflip browser logout') +
           ' (clears the browser claude.ai session), then open claude.ai and sign in as ' +
-          (activeLabel || 'the active account') +
+          emailDomainLabel(cliName, activeLabel) +
           '.',
       );
     jsonOut({
@@ -16525,19 +16709,17 @@ async function cmdBrowser(ctx, rest) {
       targetSurface: surfaces.target.surface,
       rotated: false,
       note: 'not rotated',
-      browsers: list.map(function (b) {
-        const ck = browser.readClaudeCookies(b, {});
+      browsers: rows.map(function (row) {
         return {
-          id: b.id,
-          org: ck && ck.org,
-          account: ck && ck.org ? _browserswitch.orgOwner(ctx.configDir, ck.org) || null : null,
+          id: row.id,
+          name: row.name,
+          signedIn: row.signedIn,
+          label: row.signedIn ? (row.account ? emailDomainLabel(row.account, row.email) : 'signed in') : 'not signed in',
+          account: row.account,
+          verified: row.verified,
           rotated: false,
           note: 'not rotated',
-          match: !!(
-            ck &&
-            ck.org &&
-            ck.org === (surfaces.target.name ? _browserplan.orgOf(ctx, surfaces.target.name) : activeOrg)
-          ),
+          match: !!(row.signedIn && row.org && tOrg && row.org === tOrg && row.verified !== false),
         };
       }),
     });
@@ -16724,7 +16906,7 @@ async function cmdBrowser(ctx, rest) {
     return;
   }
   return fail(
-    'usage: keyflip browser [status|logout|capture [<name>|--account <name>]|sync [<name>] [--for cli|desktop|<name>] [--yes]] [--browser chrome|brave|edge|arc] [--force]',
+    'usage: keyflip browser [status [--check]|logout|capture [<name>|--account <name>]|sync [<name>] [--for cli|desktop|<name>] [--yes]] [--browser chrome|brave|edge|arc] [--force]',
   );
 }
 
@@ -19593,7 +19775,7 @@ async function cmdList(ctx, rest) {
           if (browser.loadSession(ctx.configDir, n, b)) browserSaved[n] = true;
         });
         const ck = browser.readClaudeCookies(b, {});
-        if (ck && ck.org) {
+        if (_browserswitch.signedIn(ck) && ck && ck.org) {
           (browserOrgs[ck.org] = browserOrgs[ck.org] || []).push(b.name);
         }
       });
