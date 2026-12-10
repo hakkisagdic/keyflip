@@ -54,6 +54,7 @@ const STOP_WAIT_MS = 15000;
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
 const KILL_GRACE_MS = 30000;
 const SNAPSHOT_TTL_MS = 15000;
+const SNAPSHOT_IDLE_MINUTES = 5;
 const SNAPSHOT_KEYS = ['usage', 'pace', 'state'];
 
 const PARTS = {
@@ -710,6 +711,11 @@ function serveUi(ctx, opts) {
       ? Number(opts.snapshotTtlMs)
       : Number(cfg(ctx, 'daemon.snapshotTtlMs', SNAPSHOT_TTL_MS));
   const ttlMs = Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : SNAPSHOT_TTL_MS;
+  const rawIdleMs =
+    opts.snapshotIdleMs != null
+      ? Number(opts.snapshotIdleMs)
+      : Number(cfg(ctx, 'daemon.snapshotIdleMinutes', SNAPSHOT_IDLE_MINUTES)) * 60000;
+  const idleMs = Number.isFinite(rawIdleMs) && rawIdleMs > 0 ? rawIdleMs : SNAPSHOT_IDLE_MINUTES * 60000;
   const setInt = opts.setInterval || setInterval;
   const clearInt = opts.clearInterval || clearInterval;
 
@@ -719,6 +725,7 @@ function serveUi(ctx, opts) {
     state: { value: null, at: null, inflight: null, error: null },
   };
   let closed = false;
+  let lastRequestAt = now();
   let refreshing = false;
   let warmTimer = null;
   let refreshTimer = null;
@@ -730,6 +737,10 @@ function serveUi(ctx, opts) {
 
   function isFresh(entry) {
     return entry.at !== null && now() - entry.at < ttlMs;
+  }
+
+  function isIdle() {
+    return now() - lastRequestAt >= idleMs;
   }
 
   const stateDeps = Object.assign({}, deps, {
@@ -836,6 +847,7 @@ function serveUi(ctx, opts) {
     const url = String(req.url || '/').split('?')[0];
     const query = new URLSearchParams(String(req.url || '').split('?')[1] || '');
     if (url === '/v1/usage' || url === '/v1/pace') {
+      lastRequestAt = now();
       const send = function (code, type, body, extraHeaders) {
         res.writeHead(
           code,
@@ -887,6 +899,7 @@ function serveUi(ctx, opts) {
       return;
     }
     if (url === '/api/state') {
+      lastRequestAt = now();
       readSnapshot('state').then(
         function (snap) {
           res.writeHead(200, {
@@ -942,7 +955,8 @@ function serveUi(ctx, opts) {
         if (warmTimer && typeof warmTimer.unref === 'function') warmTimer.unref();
       }
       refreshTimer = setInt(function () {
-        runCycle(true);
+        if (closed || isIdle()) return;
+        return runCycle(true);
       }, ttlMs);
       if (refreshTimer && typeof refreshTimer.unref === 'function') refreshTimer.unref();
       resolve({ server: server, port: port, url: 'http://127.0.0.1:' + port });
