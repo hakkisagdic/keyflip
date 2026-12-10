@@ -15,6 +15,7 @@ import * as kfstate from '../src/kfstate.js';
 import * as runnercli from '../src/runnercli.js';
 import * as mcp from '../src/mcp.js';
 import * as notify from '../src/notify.js';
+import * as config from '../src/config.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 const POSIX = process.platform !== 'win32';
@@ -1041,4 +1042,60 @@ test('runCli service --check sets exitCode 1 when no runner is alive, 0/unset wi
   } finally {
     process.exitCode = prevExitCode;
   }
+});
+
+test('FAB-3317: runner.keepDoneHours config key governs archiveDone and defaults to 48 h', function () {
+  const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);
+
+  // Default 48 h applies when no value is set.
+  const ctxDefault = makeCtx();
+  const doneDefault = path.join(runner.runnerDir(ctxDefault), 'jobs-done');
+  const jobsDefault = path.join(runner.runnerDir(ctxDefault), 'jobs');
+  const rec50h = fakeJob(ctxDefault, {
+    state: 'exited',
+    exitCode: 0,
+    endedAt: new Date(nowMs - 50 * 3600e3).toISOString(),
+  });
+  const rec40h = fakeJob(ctxDefault, {
+    state: 'exited',
+    exitCode: 0,
+    endedAt: new Date(nowMs - 40 * 3600e3).toISOString(),
+  });
+  assert.deepStrictEqual(runner.archiveDone(ctxDefault, { nowMs: nowMs }), { moved: 1, kept: 1 });
+  assert.ok(fs.existsSync(path.join(doneDefault, rec50h.id + '.json')));
+  assert.ok(fs.existsSync(path.join(jobsDefault, rec40h.id + '.json')));
+
+  // config.set(ctx, 'runner.keepDoneHours', 24) moves 30 h old record and keeps 20 h old record.
+  const ctx = makeCtx();
+  const doneDir = path.join(runner.runnerDir(ctx), 'jobs-done');
+  const jobsDir = path.join(runner.runnerDir(ctx), 'jobs');
+  assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', 24), 24);
+  const rec30h = fakeJob(ctx, {
+    state: 'exited',
+    exitCode: 0,
+    endedAt: new Date(nowMs - 30 * 3600e3).toISOString(),
+  });
+  const rec20h = fakeJob(ctx, {
+    state: 'exited',
+    exitCode: 0,
+    endedAt: new Date(nowMs - 20 * 3600e3).toISOString(),
+  });
+  assert.deepStrictEqual(runner.archiveDone(ctx, { nowMs: nowMs }), { moved: 1, kept: 1 });
+  assert.ok(fs.existsSync(path.join(doneDir, rec30h.id + '.json')));
+  assert.ok(fs.existsSync(path.join(jobsDir, rec20h.id + '.json')));
+
+  // 0 archives finished records immediately.
+  assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', 0), 0);
+  const recRecent = fakeJob(ctx, {
+    state: 'exited',
+    exitCode: 0,
+    endedAt: new Date(nowMs - 1000).toISOString(),
+  });
+  assert.deepStrictEqual(runner.archiveDone(ctx, { nowMs: nowMs }), { moved: 2, kept: 0 });
+  assert.ok(fs.existsSync(path.join(doneDir, rec20h.id + '.json')));
+  assert.ok(fs.existsSync(path.join(doneDir, recRecent.id + '.json')));
+
+  // Negative and non-number values are refused by config.set.
+  assert.throws(() => config.set(ctx, 'runner.keepDoneHours', -1), /must be >= 0/);
+  assert.throws(() => config.set(ctx, 'runner.keepDoneHours', 'not-a-number'), /expected a number/);
 });
