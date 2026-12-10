@@ -696,3 +696,48 @@ test('backups.keep and backups.trashAfterDays enforce schema defaults and bounds
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('FAB-3570: runner.lightPatterns defaults to empty string, round-trips via API and CLI, rejects control chars', function () {
+  const ctx = makeCtx();
+  try {
+    const d = config.describe()['runner.lightPatterns'];
+    assert.strictEqual(d.type, 'string');
+    assert.strictEqual(d.default, '');
+    assert.match(d.help, /comma-separated patterns/i);
+    assert.match(d.help, /runner\.maxJobs/);
+    assert.match(d.help, /--light/);
+    assert.strictEqual(config.get(ctx, 'runner.lightPatterns'), '');
+
+    const sample = '*-bekci.sh,wake-watch.sh,bekle-dosya.sh,first:sleep';
+    assert.strictEqual(config.set(ctx, 'runner.lightPatterns', sample), sample);
+    assert.strictEqual(config.get(ctx, 'runner.lightPatterns'), sample);
+    assert.strictEqual(config.unset(ctx, 'runner.lightPatterns'), true);
+    assert.strictEqual(config.get(ctx, 'runner.lightPatterns'), '');
+
+    assert.throws(function () {
+      config.set(ctx, 'runner.lightPatterns', 'a\nb');
+    }, /control characters/);
+
+    const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
+    const env = Object.assign({}, process.env, {
+      HOME: ctx.home,
+      XDG_CONFIG_HOME: path.join(ctx.home, '.config'),
+      KEYFLIP_CONFIG_DIR: ctx.configDir,
+      KEYFLIP_TEST_OFFLINE: '1',
+    });
+    const cliVal = '*-bekci.sh,first:sleep';
+    const setRes = spawnSync(process.execPath, [BIN, 'config', 'set', 'runner.lightPatterns', cliVal], {
+      encoding: 'utf8',
+      env: env,
+    });
+    assert.strictEqual(setRes.status, 0, setRes.stderr);
+    const getRes = spawnSync(process.execPath, [BIN, 'config', 'get', 'runner.lightPatterns'], {
+      encoding: 'utf8',
+      env: env,
+    });
+    assert.strictEqual(getRes.status, 0, getRes.stderr);
+    assert.ok(getRes.stdout.includes(cliVal), getRes.stdout);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});

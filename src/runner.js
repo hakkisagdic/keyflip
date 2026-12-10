@@ -321,6 +321,170 @@ function maxJobsOf(ctx) {
   }
 }
 
+const SHELL_NAMES = ['sh', 'bash', 'zsh'];
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const CD_PREFIX_RE = /^\s*cd(?:\s+(?:--|-L|-P))*\s+(?:'[^']*'|"[^"]*"|[^\s;&|()]+)\s*(?:&&|;)\s*/;
+
+function stripSurroundingQuotes(s) {
+  return String(s || '').replace(/^['"]+|['"]+$/g, '');
+}
+
+function globMatch(pattern, text) {
+  let pi = 0;
+  let ti = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (ti < text.length) {
+    if (pi < pattern.length && (pattern[pi] === '?' || pattern[pi] === text[ti])) {
+      pi++;
+      ti++;
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starIdx = pi;
+      matchIdx = ti;
+      pi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === '*') pi++;
+  return pi === pattern.length;
+}
+
+function skipEnvPrefix(tokens, startIdx) {
+  let i = startIdx || 0;
+  if (i >= tokens.length) return i;
+  const first = stripSurroundingQuotes(tokens[i]);
+  if (first === 'env' || first === '/usr/bin/env' || path.basename(first) === 'env') {
+    i++;
+    while (i < tokens.length) {
+      const tok = stripSurroundingQuotes(tokens[i]);
+      if (tok === '--') {
+        i++;
+        break;
+      }
+      if (tok === '-u' || tok === '--unset') {
+        i += 2;
+        continue;
+      }
+      if (/^-[i0v]+$/.test(tok)) {
+        i++;
+        continue;
+      }
+      if (ENV_ASSIGN_RE.test(tok)) {
+        i++;
+        continue;
+      }
+      break;
+    }
+    return i;
+  }
+  while (i < tokens.length && ENV_ASSIGN_RE.test(stripSurroundingQuotes(tokens[i]))) i++;
+  return i;
+}
+
+function firstProgramFromScript(script) {
+  let s = String(script || '').trim();
+  if (!s) return null;
+  while (CD_PREFIX_RE.test(s)) {
+    s = s.replace(CD_PREFIX_RE, '').trim();
+  }
+  const firstChunk = s.split(/[;&|()]/)[0].trim();
+  if (!firstChunk) return null;
+  const tokens = firstChunk.match(/'[^']*'|"[^"]*"|\S+/g) || [];
+  const idx = skipEnvPrefix(tokens, 0);
+  if (idx >= tokens.length) return null;
+  const raw = stripSurroundingQuotes(tokens[idx]);
+  if (!raw) return null;
+  return { raw: raw, base: path.basename(raw) };
+}
+
+function firstProgramOf(cmd) {
+  if (typeof cmd === 'string') return firstProgramFromScript(cmd);
+  if (!Array.isArray(cmd) || !cmd.length) return null;
+  const argv = cmd.map(String);
+  const idx = skipEnvPrefix(argv, 0);
+  if (idx >= argv.length) return null;
+  const raw = stripSurroundingQuotes(argv[idx]);
+  if (!raw) return null;
+  const base = path.basename(raw);
+  if (SHELL_NAMES.indexOf(base) !== -1) {
+    let j = idx + 1;
+    while (j < argv.length) {
+      const arg = argv[j];
+      if (arg === '-c' || /^-[a-zA-Z]*c$/.test(arg)) {
+        return j + 1 < argv.length ? firstProgramFromScript(argv[j + 1]) : null;
+      }
+      if (arg === '-o' || arg === '+o') {
+        j += 2;
+        continue;
+      }
+      if (/^-[a-zA-Z]+$/.test(arg)) {
+        j++;
+        continue;
+      }
+      break;
+    }
+  }
+  return { raw: raw, base: base };
+}
+
+function lightPatternMatch(cmd, patterns) {
+  if (typeof patterns !== 'string' || !patterns) return null;
+  const list = patterns
+    .split(',')
+    .map(function (p) {
+      return p.trim();
+    })
+    .filter(Boolean);
+  if (!list.length) return null;
+  const joined = Array.isArray(cmd) ? cmd.map(String).join(' ') : typeof cmd === 'string' ? cmd : '';
+  if (!joined.trim()) return null;
+  let basenames = null;
+  let firstProg;
+  let firstComputed = false;
+  for (let i = 0; i < list.length; i++) {
+    const pat = list[i];
+    if (pat.indexOf('first:') === 0) {
+      const target = pat.slice(6).trim();
+      if (!target) continue;
+      if (!firstComputed) {
+        firstProg = firstProgramOf(cmd);
+        firstComputed = true;
+      }
+      if (!firstProg) continue;
+      if (target.indexOf('/') !== -1 ? firstProg.raw === target : firstProg.base === target) return pat;
+    } else {
+      if (basenames === null) {
+        basenames = joined
+          .split(/[\s;&|()]+/)
+          .map(stripSurroundingQuotes)
+          .filter(Boolean)
+          .map(function (w) {
+            return path.basename(w);
+          })
+          .filter(Boolean);
+      }
+      for (let j = 0; j < basenames.length; j++) {
+        if (globMatch(pat, basenames[j])) return pat;
+      }
+    }
+  }
+  return null;
+}
+
+function lightPatternsOf(ctx) {
+  try {
+    const v = _config.get(ctx, 'runner.lightPatterns');
+    return typeof v === 'string' ? v : '';
+  } catch {
+    return '';
+  }
+}
+
 function countsAgainstCeiling(rec) {
   return !!rec && !rec.light && !rec.parentJob;
 }
@@ -1264,6 +1428,8 @@ async function submit(ctx, spec, opts) {
   const nowMs = opts.nowMs !== undefined ? opts.nowMs : nowMsOf(opts.deps);
   const callerPid = typeof spec.callerPid === 'number' ? spec.callerPid : process.pid;
   const ownerProc = findOwnerProcess(callerPid, nowMs, explicitPid, opts.deps);
+  const explicitLight = !!spec.light;
+  const matchedLightPattern = explicitLight ? null : lightPatternMatch(cmd, lightPatternsOf(ctx));
   const id = newId(nowMs);
   const rec = {
     version: 1,
@@ -1281,7 +1447,8 @@ async function submit(ctx, spec, opts) {
     critical: !!spec.critical,
     criticalLock: spec.criticalLock ? path.resolve(cwd, String(spec.criticalLock)) : null,
     criticalSelf: false,
-    light: !!spec.light,
+    light: explicitLight || !!matchedLightPattern,
+    lightBy: matchedLightPattern ? 'pattern:' + matchedLightPattern : null,
     parentJob: null,
     waitingSince: null,
     state: 'queued',
@@ -1353,6 +1520,7 @@ function withCritical(rec, deps) {
     inCritical: c.critical,
     criticalReasons: c.reasons,
     light: !!rec.light,
+    lightBy: rec.lightBy || null,
     parentJob: rec.parentJob || null,
     waitingSince: rec.waitingSince || null,
     flags: rec.flags && typeof rec.flags === 'object' ? Object.assign({}, rec.flags) : {},
@@ -2128,6 +2296,7 @@ export {
   runnerState,
   slotsSummary,
   waitingAhead,
+  lightPatternMatch,
   fmtAge,
   isRunnerProcess,
   leaderCheck,

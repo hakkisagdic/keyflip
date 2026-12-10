@@ -1940,3 +1940,151 @@ test('FAB-3562 AC4/AC5: serve() spawns via /bin/sh wrapper, records exitFile, ke
     await srv;
   }
 });
+
+// ---- FAB-3570: runner.lightPatterns ------------------------------------------------------------------
+
+test('FAB-3570 AC1: lightPatternMatch matches plain globs and first:<name> across wrapped commands', function () {
+  const pats = '*-bekci.sh,wake-watch.sh,bekle-dosya.sh,first:sleep';
+  assert.strictEqual(
+    runner.lightPatternMatch(
+      ['/usr/bin/env', 'PATH=/usr/bin:/bin', '/bin/zsh', '-c', 'cd ~/Projects/x; zsh .fleet/mac/wake-watch.sh'],
+      pats,
+    ),
+    'wake-watch.sh',
+  );
+  assert.strictEqual(
+    runner.lightPatternMatch(['bash', '/h/s2/fabrika/owner-ok-bekci.sh'], pats),
+    '*-bekci.sh',
+  );
+  assert.strictEqual(runner.lightPatternMatch(['fider-bekci.sh'], pats), '*-bekci.sh');
+  assert.strictEqual(
+    runner.lightPatternMatch(['/bin/zsh', '-c', 'bash /h/bekle-dosya.sh 3600 /x'], pats),
+    'bekle-dosya.sh',
+  );
+  assert.strictEqual(runner.lightPatternMatch(['sleep', '60'], pats), 'first:sleep');
+  assert.strictEqual(runner.lightPatternMatch(['/bin/zsh', '-c', 'sleep 600'], pats), 'first:sleep');
+  assert.strictEqual(runner.lightPatternMatch(['/bin/zsh', '-c', 'cd /x && sleep 5; ls'], pats), 'first:sleep');
+  assert.strictEqual(
+    runner.lightPatternMatch(['/usr/bin/env', 'FOO=1', '/bin/bash', '-c', 'cd /x; sleep 5'], pats),
+    'first:sleep',
+  );
+  assert.strictEqual(runner.lightPatternMatch(['/bin/zsh', '-c', 'make test; sleep 5'], pats), null);
+  assert.strictEqual(runner.lightPatternMatch(['node', 'bekci.js'], pats), null);
+  assert.strictEqual(runner.lightPatternMatch(['sleep', '60'], ''), null);
+  assert.strictEqual(runner.lightPatternMatch(['sleep', '60'], ' , '), null);
+
+  assert.strictEqual(runner.lightPatternMatch(['abc.sh'], 'a?c.sh'), 'a?c.sh');
+  assert.strictEqual(runner.lightPatternMatch(['ac.sh'], 'a?c.sh'), null);
+  assert.strictEqual(runner.lightPatternMatch(['wake-watchXsh'], 'wake-watch.sh'), null);
+  assert.strictEqual(
+    runner.lightPatternMatch(['/bin/zsh', '-c', 'bash "/h/owner-ok-bekci.sh"'], pats),
+    '*-bekci.sh',
+  );
+});
+
+test('FAB-3570 AC2/AC3: pattern-matched submit sets light/lightBy, bypasses full ceiling, --light keeps lightBy null, non-matching waits', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 1);
+  config.set(ctx, 'runner.lightPatterns', '*-bekci.sh,wake-watch.sh,bekle-dosya.sh,first:sleep');
+  const fake = makeFakeSpawn();
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal, spawn: fake.spawn });
+  try {
+    const t0 = Date.now();
+    // Non-matching job fills the 1/1 ceiling.
+    const heavy = await runner.submit(
+      ctx,
+      { owner: 'script:heavy', cmd: ['node', 'build.js'], cwd: ctx.home, env: {} },
+      { nowMs: t0 },
+    );
+    assert.strictEqual(heavy.state, 'running');
+    assert.strictEqual(heavy.light, false);
+    assert.strictEqual(heavy.lightBy, null);
+    assert.strictEqual(runner.slotsSummary(ctx).used, 1);
+
+    // Pattern-matched job without --light starts at once and does not consume a slot.
+    const watchJob = await runner.submit(
+      ctx,
+      {
+        owner: 'script:watch',
+        cmd: ['/usr/bin/env', 'PATH=/usr/bin', '/bin/zsh', '-c', 'cd ~/Projects/x; zsh .fleet/mac/wake-watch.sh'],
+        cwd: ctx.home,
+        env: {},
+      },
+      { nowMs: t0 + 10 },
+    );
+    assert.strictEqual(watchJob.state, 'running');
+    assert.strictEqual(watchJob.light, true);
+    assert.strictEqual(watchJob.lightBy, 'pattern:wake-watch.sh');
+    assert.strictEqual(runner.slotsSummary(ctx).used, 1);
+    assert.strictEqual(runner.status(ctx, watchJob.id).lightBy, 'pattern:wake-watch.sh');
+
+    // first:sleep pattern also starts immediately without --light.
+    const sleepJob = await runner.submit(
+      ctx,
+      { owner: 'script:sleep', cmd: ['/bin/zsh', '-c', 'cd /x && sleep 5; ls'], cwd: ctx.home, env: {} },
+      { nowMs: t0 + 20 },
+    );
+    assert.strictEqual(sleepJob.state, 'running');
+    assert.strictEqual(sleepJob.light, true);
+    assert.strictEqual(sleepJob.lightBy, 'pattern:first:sleep');
+    assert.strictEqual(runner.slotsSummary(ctx).used, 1);
+
+    // Explicit light: true / --light keeps lightBy: null even when cmd matches a pattern.
+    const explicitLight = await runner.submit(
+      ctx,
+      { owner: 'script:explicit', cmd: ['sleep', '10'], cwd: ctx.home, light: true, env: {} },
+      { nowMs: t0 + 30 },
+    );
+    assert.strictEqual(explicitLight.state, 'running');
+    assert.strictEqual(explicitLight.light, true);
+    assert.strictEqual(explicitLight.lightBy, null);
+
+    const cliOut = runIo();
+    await runnercli.runCli(ctx, ['--owner', 'script:cli-light', '--light', '--cwd', ctx.home, '--', 'sleep', '10'], cliOut.io);
+    assert.strictEqual(cliOut.out.failed, null);
+    const cliJob = runner.readJob(ctx, cliOut.out.printed[0]);
+    assert.strictEqual(cliJob.state, 'running');
+    assert.strictEqual(cliJob.light, true);
+    assert.strictEqual(cliJob.lightBy, null);
+
+    // Non-matching job stays counted and waits behind the full ceiling.
+    const nonMatching = await runner.submit(
+      ctx,
+      { owner: 'script:nonmatch', cmd: ['node', 'bekci.js'], cwd: ctx.home, env: {} },
+      { nowMs: t0 + 40 },
+    );
+    assert.strictEqual(nonMatching.state, 'waiting');
+    assert.strictEqual(nonMatching.light, false);
+    assert.strictEqual(nonMatching.lightBy, null);
+
+    // Decided once at submit: clearing runner.lightPatterns leaves existing jobs light and applies only to new submits.
+    config.set(ctx, 'runner.lightPatterns', '');
+    const oldWatch = runner.readJob(ctx, watchJob.id);
+    assert.strictEqual(oldWatch.light, true);
+    assert.strictEqual(oldWatch.lightBy, 'pattern:wake-watch.sh');
+
+    const newWatch = await runner.submit(
+      ctx,
+      { owner: 'script:after-clear', cmd: ['wake-watch.sh'], cwd: ctx.home, env: {} },
+      { nowMs: t0 + 50 },
+    );
+    assert.strictEqual(newWatch.state, 'waiting');
+    assert.strictEqual(newWatch.light, false);
+    assert.strictEqual(newWatch.lightBy, null);
+
+    // Config read error degrades to no patterns without throwing.
+    fs.writeFileSync(path.join(ctx.configDir, 'config.json'), '{bad');
+    const corruptCfgJob = await runner.submit(
+      ctx,
+      { owner: 'script:corrupt-cfg', cmd: ['wake-watch.sh'], cwd: ctx.home, env: {} },
+      { nowMs: t0 + 60 },
+    );
+    assert.strictEqual(corruptCfgJob.state, 'running');
+    assert.strictEqual(corruptCfgJob.light, false);
+    assert.strictEqual(corruptCfgJob.lightBy, null);
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});

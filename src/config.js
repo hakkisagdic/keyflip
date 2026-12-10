@@ -627,6 +627,11 @@ SCHEMA['runner.maxJobs'] = {
   max: 512,
   help: "Maximum concurrent top-level runner jobs (0 = no ceiling; max 512). Counts running jobs that are neither nested (submitted with KEYFLIP_JOB_ID of a live job) nor --light; excess jobs wait for a slot. Takes effect on the runner's next pass, no restart.",
 };
+SCHEMA['runner.lightPatterns'] = {
+  type: 'string',
+  default: '',
+  help: 'Comma-separated patterns; a job whose command matches one is light (does not count against runner.maxJobs) even without --light. Takes effect for jobs submitted after the change.',
+};
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
   default: 30,
