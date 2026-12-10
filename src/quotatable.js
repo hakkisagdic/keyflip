@@ -121,10 +121,14 @@ function normalizeTool(tool) {
   return t;
 }
 
+function isHiddenClaudePool(tool, pool) {
+  return tool === 'claude' && pool === '5h';
+}
+
 function isKnownPool(tool, pool) {
   if (typeof pool !== 'string' || !pool) return false;
   if (tool === 'claude') {
-    return pool === '5h' || pool === 'weekly' || /^weekly:[a-z0-9-]+$/.test(pool);
+    return pool === 'weekly' || /^weekly:[a-z0-9-]+$/.test(pool);
   }
   if (tool === 'antigravity') {
     return pool === 'gemini' || pool === 'claude_gpt' || pool === 'credits';
@@ -638,7 +642,7 @@ async function buildRows(ctx, deps) {
       makeRow({
         tool: 'claude',
         account: acctName,
-        pool: '5h',
+        pool: 'weekly',
         used: null,
         left: null,
         unit: 'pct',
@@ -677,7 +681,9 @@ async function buildRows(ctx, deps) {
         nowMs >= atMs
       );
       const defaultSrc = isFresh ? viaSrc || 'live' : 'last-known';
-      const wins = usageObj ? _usage.windowsOf(usageObj) : [];
+      const wins = (usageObj ? _usage.windowsOf(usageObj) : []).filter(function (w) {
+        return !isHiddenClaudePool('claude', w.name);
+      });
 
       if (wins.length) {
         wins.forEach(function (w) {
@@ -708,42 +714,72 @@ async function buildRows(ctx, deps) {
             }),
           );
         });
-        // Also surface any active recorded pools for this account not present in wins (e.g. weekly recorded when only 5h cached)
+        // Also surface any active recorded pools for this account not present in wins
         Object.keys(recordsMap).forEach(function (k) {
           if (consumedRecords[k]) return;
           const rec = recordsMap[k];
-          if (rec.tool === 'claude' && rec.account === rawName && isActiveRecord(rec, nowMs)) {
-            consumedRecords[k] = true;
-            rows.push(rowFromRecord(rec, nowMs, ctx));
+          if (rec.tool === 'claude' && rec.account === rawName) {
+            if (isHiddenClaudePool(rec.tool, rec.pool)) {
+              consumedRecords[k] = true;
+              return;
+            }
+            if (isActiveRecord(rec, nowMs)) {
+              consumedRecords[k] = true;
+              rows.push(rowFromRecord(rec, nowMs, ctx));
+            }
           }
         });
       } else {
         let hadRecord = false;
         Object.keys(recordsMap).forEach(function (k) {
           const rec = recordsMap[k];
-          if (rec.tool === 'claude' && rec.account === rawName && isActiveRecord(rec, nowMs)) {
-            consumedRecords[k] = true;
-            hadRecord = true;
-            rows.push(rowFromRecord(rec, nowMs, ctx));
+          if (rec.tool === 'claude' && rec.account === rawName) {
+            if (isHiddenClaudePool(rec.tool, rec.pool)) {
+              consumedRecords[k] = true;
+              return;
+            }
+            if (isActiveRecord(rec, nowMs)) {
+              consumedRecords[k] = true;
+              hadRecord = true;
+              rows.push(rowFromRecord(rec, nowMs, ctx));
+            }
           }
         });
         // the in-app limit message (limit-watch's own source) for the account the CLI is on
         const hit = hadRecord ? null : limitHitFor(ctx, rawName, deps, nowMs);
         if (hit) {
           hadRecord = true;
-          rows.push(
-            makeRow({
-              tool: 'claude',
-              account: account,
-              pool: hit.kind === 'five_hour' ? '5h' : 'weekly',
-              used: 100,
-              left: 0,
-              unit: 'pct',
-              resetsAt: isoOrNull(hit.resetsAt),
-              source: 'limit-message',
-              ageSeconds: ageSecondsOf(Date.parse(hit.at), nowMs),
-            }),
-          );
+          const resetIso = isoOrNull(hit.resetsAt);
+          if (hit.kind === 'five_hour') {
+            rows.push(
+              makeRow({
+                tool: 'claude',
+                account: account,
+                pool: 'weekly',
+                used: null,
+                left: null,
+                unit: 'pct',
+                resetsAt: resetIso,
+                source: 'limit-message',
+                ageSeconds: ageSecondsOf(Date.parse(hit.at), nowMs),
+                reason: resetIso ? '5-hour limit reached until ' + resetIso : '5-hour limit reached',
+              }),
+            );
+          } else {
+            rows.push(
+              makeRow({
+                tool: 'claude',
+                account: account,
+                pool: 'weekly',
+                used: 100,
+                left: 0,
+                unit: 'pct',
+                resetsAt: resetIso,
+                source: 'limit-message',
+                ageSeconds: ageSecondsOf(Date.parse(hit.at), nowMs),
+              }),
+            );
+          }
         }
         if (!hadRecord) {
           const fbNote = sourceNote(ctx, rawName, deps);
@@ -751,14 +787,14 @@ async function buildRows(ctx, deps) {
             (entry && entry.reason && (entry.reason.message || entry.reason.type)) ||
             (entry && entry.note) ||
             (entry && CLAUDE_STATUS_REASONS[entry.status]) ||
-            (entry && entry.status) ||
+            (entry && entry.status && entry.status !== 'ok' ? entry.status : null) ||
             'no cached reading';
           const full = fbNote ? reason + '; ' + fbNote : reason;
           rows.push(
             makeRow({
               tool: 'claude',
               account: account,
-              pool: '5h',
+              pool: 'weekly',
               used: null,
               left: null,
               unit: 'pct',
@@ -1151,7 +1187,9 @@ async function buildRows(ctx, deps) {
       } catch (e) {
         res = { usage: null, reason: (e && e.message) || 'failed' };
       }
-      const wins = res && res.usage ? _usage.windowsOf(res.usage) : [];
+      const wins = (res && res.usage ? _usage.windowsOf(res.usage) : []).filter(function (w) {
+        return !isHiddenClaudePool('claude', w.name);
+      });
       if (!wins.length) {
         r.reason = sanitizeReason(r.reason + '; browser session: ' + ((res && res.reason) || 'no reading'), ctx);
         continue;
@@ -1288,6 +1326,7 @@ async function buildRows(ctx, deps) {
     .forEach(function (k) {
       if (consumedRecords[k]) return;
       const rec = recordsMap[k];
+      if (isHiddenClaudePool(rec.tool, rec.pool)) return;
       if (!isActiveRecord(rec, nowMs)) return;
       rows.push(rowFromRecord(rec, nowMs, ctx));
     });
