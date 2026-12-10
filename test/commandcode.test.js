@@ -262,8 +262,9 @@ test('backups: listed newest-first, restorable by index and prefix', function ()
   assert.strictEqual(plan.dryRun, true);
 });
 
-test('backups: retention keeps only the newest BACKUP_KEEP files', function () {
+test('backups: retention keeps newest 3, trashes extras older than 7 days, and lets young extras wait', function () {
   const ctx = ctxFor();
+  ctx.platform = 'darwin';
   let n = 0;
   const now = function () {
     n += 1;
@@ -274,10 +275,19 @@ test('backups: retention keeps only the newest BACKUP_KEEP files', function () {
   writeLive(ctx, authFor('beta'));
   cc.capture(ctx, { now: now });
 
-  // Each switch backs up what is live. Alternate between the two captures.
-  for (let i = 0; i < 12; i += 1) cc.switchTo(ctx, i % 2 === 0 ? 'alpha' : 'beta', { now: now });
-  const backups = cc.listBackups(ctx);
-  assert.strictEqual(backups.length, 10);
+  // Fresh backups (< 7 days old) all wait instead of being deleted right away.
+  for (let i = 0; i < 5; i += 1) cc.switchTo(ctx, i % 2 === 0 ? 'alpha' : 'beta', { now: now });
+  assert.strictEqual(cc.listBackups(ctx).length, 5);
+
+  // Age all existing backups past 7 days; the next switch keeps the newest 3 and trashes the older ones.
+  const DAY = 24 * 60 * 60 * 1000;
+  const oldTime = new Date(Date.now() - 10 * DAY);
+  cc.listBackups(ctx).forEach(function (b) {
+    fs.utimesSync(b.path, oldTime, oldTime);
+  });
+  cc.switchTo(ctx, 'beta', { now: now });
+  assert.strictEqual(cc.listBackups(ctx).length, 3);
+  assert.strictEqual(fs.readdirSync(path.join(ctx.home, '.Trash')).length, 3);
 
   // Removing the live file mid-way must not break backup creation.
   const r = cc.restoreBackup(ctx, '1', { now: now });

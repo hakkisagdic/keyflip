@@ -473,3 +473,37 @@ test('mergeMemory rejects config-injection and absolute/nested traversal, only r
   assert.strictEqual(fs.readFileSync(path.join(dst.claudeDir, 'CLAUDE.md'), 'utf8'), 'REAL\n');
   assert.strictEqual(fs.readFileSync(path.join(dst.claudeDir, 'projects', '-p', 'memory', 'note.md'), 'utf8'), 'OK\n');
 });
+
+test('createImportBackup rotates old migrate-backups to Trash (keeps 3) and lets young extras wait', function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const root = path.join(ctx.configDir, 'migrate-backups');
+  fs.mkdirSync(root, { recursive: true });
+  const DAY = 24 * 60 * 60 * 1000;
+  const nowMs = Date.now();
+  for (let i = 1; i <= 5; i++) {
+    const p = path.join(root, '2026010' + i + 'T000000');
+    fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'a.txt'), String(i));
+    const mt = new Date(nowMs - (15 - i) * DAY);
+    fs.utimesSync(p, mt, mt);
+  }
+  ctx.now = function () {
+    return '2026-12-10T12:00:00.000Z';
+  };
+  const bk = migrate.createImportBackup(ctx, {});
+  bk.start({ accounts: [], providers: [], memory: [], transcripts: [], config: {} });
+  assert.strictEqual(fs.readdirSync(root).length, 3);
+  assert.strictEqual(fs.readdirSync(path.join(ctx.home, '.Trash')).length, 3);
+
+  // When all 3 kept backups are young (<7d), a 4th fresh backup waits alongside them.
+  fs.readdirSync(root).forEach(function (n) {
+    const mt = new Date(nowMs - 2 * DAY);
+    fs.utimesSync(path.join(root, n), mt, mt);
+  });
+  ctx.now = function () {
+    return '2026-12-10T12:01:00.000Z';
+  };
+  const bk2 = migrate.createImportBackup(ctx, {});
+  bk2.start({ accounts: [], providers: [], memory: [], transcripts: [], config: {} });
+  assert.strictEqual(fs.readdirSync(root).length, 4);
+});

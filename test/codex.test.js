@@ -21,6 +21,7 @@ import {
   removeCapture,
   status,
   switchTo,
+  pruneAuthBackups,
   listBackups,
   resolveBackup,
   restoreBackup,
@@ -519,4 +520,35 @@ test('chatgpt/codex are recognized CLI commands with an empty, secret-free statu
   }
   const l = runCli(home, ['chatgpt', 'list', '--json']);
   assert.deepStrictEqual(JSON.parse(l.stdout.trim().split('\n').pop()).accounts, []);
+});
+
+test('pruneAuthBackups keeps newest 3 old backups, moves older ones to Trash, and lets young extras wait', function () {
+  const DAY = 24 * 60 * 60 * 1000;
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+  const ctx = makeCtx({ platform: 'darwin', nowMs: nowMs });
+  const bdir = path.join(ctx.configDir, 'backups');
+  fs.mkdirSync(bdir, { recursive: true });
+  for (let i = 1; i <= 5; i++) {
+    const p = path.join(bdir, 'codex-auth-2026010' + i + 'T000000.json');
+    fs.writeFileSync(p, JSON.stringify(authFor('a' + i + '@example.com')), { mode: 0o600 });
+    const mt = new Date(nowMs - (15 - i) * DAY);
+    fs.utimesSync(p, mt, mt);
+  }
+  assert.strictEqual(pruneAuthBackups(ctx), 2);
+  assert.strictEqual(listBackups(ctx).length, 3);
+  assert.strictEqual(fs.readdirSync(path.join(ctx.home, '.Trash')).length, 2);
+
+  // Three recent kept backups (< 7d) plus two young extras (2 days old) stay waiting.
+  listBackups(ctx).forEach(function (b) {
+    const mt = new Date(nowMs - 1 * DAY);
+    fs.utimesSync(b.path, mt, mt);
+  });
+  for (let j = 6; j <= 7; j++) {
+    const p = path.join(bdir, 'codex-auth-2026120' + j + 'T000000.json');
+    fs.writeFileSync(p, JSON.stringify(authFor('a' + j + '@example.com')), { mode: 0o600 });
+    const mt = new Date(nowMs - 2 * DAY);
+    fs.utimesSync(p, mt, mt);
+  }
+  assert.strictEqual(pruneAuthBackups(ctx), 0);
+  assert.strictEqual(listBackups(ctx).length, 5);
 });

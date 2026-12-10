@@ -751,6 +751,20 @@ SCHEMA['proxy.cooldownServerSeconds'] = {
   max: 3600,
   help: 'Park an account after a 5xx server error this long.',
 };
+SCHEMA['backups.keep'] = {
+  type: 'int',
+  default: 3,
+  min: 1,
+  max: 100,
+  help: 'Newest backups kept per kind before older copies become eligible for the Trash.',
+};
+SCHEMA['backups.trashAfterDays'] = {
+  type: 'float',
+  default: 7,
+  min: 0,
+  max: 365,
+  help: 'Days an extra backup beyond backups.keep waits before moving to the Trash (0 = move immediately).',
+};
 
 function configPath(ctx) {
   return path.join(ctx.configDir, NAME + '.json');

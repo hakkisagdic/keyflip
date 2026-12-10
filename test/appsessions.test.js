@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
-import { consolidate, mergeStore, pruneBackups } from '../src/appsessions.js';
+import { consolidate, mergeStore, pruneBackups, undoMerge } from '../src/appsessions.js';
 // backup behavior is a per-store concern -> test it on mergeStore directly.
 function mergeCode(ctx) {
   return mergeStore(ctx, 'claude-code-sessions', 'claude-code-sessions-');
@@ -69,11 +69,69 @@ test('consolidate dedupes by cliSessionId (no duplicate pointers)', function () 
   assert.ok(!fs.existsSync(path.join(s.store, s.A, s.OA, 'local_9.json')), 'no duplicate cs1 pointer added to A');
 });
 
-test('consolidate backs up the store when it merges', function () {
+test('consolidate writes an undo journal instead of copying the whole store', function () {
   const s = setup();
   const r = mergeCode(s.ctx);
-  assert.ok(r.backup && fs.existsSync(r.backup), 'backup created');
-  assert.ok(fs.existsSync(path.join(r.backup, s.A, s.OA, 'local_1.json')), 'backup has originals');
+  assert.ok(r.backup && fs.existsSync(r.backup), 'undo journal created');
+  assert.ok(r.backup.endsWith('.json') && fs.statSync(r.backup).isFile(), 'backup is a JSON journal, not a store dir');
+  const journal = JSON.parse(fs.readFileSync(r.backup, 'utf8'));
+  assert.strictEqual(journal.kind, 'appsessions-merge-journal');
+  assert.strictEqual(journal.store, s.store);
+  assert.deepStrictEqual(journal.overwritten, []);
+  const added = journal.added.map((p) => p.split(/[\\/]/).join('/')).sort();
+  assert.deepStrictEqual(added, [s.A + '/' + s.OA + '/local_2.json', s.B + '/' + s.OB + '/local_1.json'].sort());
+});
+
+test('undoMerge moves added paths to Trash and keeps original files', function () {
+  const s = setup();
+  const r = mergeCode(s.ctx);
+  assert.ok(fs.existsSync(path.join(s.store, s.A, s.OA, 'local_2.json')));
+  assert.ok(fs.existsSync(path.join(s.store, s.B, s.OB, 'local_1.json')));
+
+  const u = undoMerge(s.ctx, r.backup);
+  assert.strictEqual(u.ok, true);
+  assert.strictEqual(u.kind, 'journal');
+  assert.strictEqual(u.removed.length, 2);
+  assert.ok(!fs.existsSync(path.join(s.store, s.A, s.OA, 'local_2.json')), 'added copy removed from A');
+  assert.ok(!fs.existsSync(path.join(s.store, s.B, s.OB, 'local_1.json')), 'added copy removed from B');
+  assert.ok(fs.existsSync(path.join(s.store, s.A, s.OA, 'local_1.json')), 'original in A kept');
+  assert.ok(fs.existsSync(path.join(s.store, s.B, s.OB, 'local_2.json')), 'original in B kept');
+  assert.strictEqual(fs.readdirSync(path.join(s.ctx.home, '.Trash')).length, 2);
+});
+
+test('undoMerge restores overwritten journal entries and legacy backup directories', function () {
+  const s = setup();
+  const targetRel = path.join(s.A, s.OA, 'local_1.json');
+  const targetAbs = path.join(s.store, targetRel);
+  const savedCopy = path.join(s.ctx.configDir, 'backups', '.overwritten', 'manual', targetRel);
+  fs.mkdirSync(path.dirname(savedCopy), { recursive: true });
+  fs.writeFileSync(savedCopy, '{"sessionId":"local_1","cliSessionId":"cs1","title":"before"}');
+  fs.writeFileSync(targetAbs, '{"sessionId":"local_1","cliSessionId":"cs1","title":"after"}');
+  const journalPath = path.join(s.ctx.configDir, 'backups', 'claude-code-sessions-manual.json');
+  fs.writeFileSync(
+    journalPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      kind: 'appsessions-merge-journal',
+      store: s.store,
+      added: [],
+      overwritten: [{ rel: targetRel, backup: savedCopy }],
+    }),
+  );
+
+  const u1 = undoMerge(s.ctx, journalPath);
+  assert.strictEqual(u1.ok, true);
+  assert.deepStrictEqual(u1.restored, [targetRel]);
+  assert.strictEqual(JSON.parse(fs.readFileSync(targetAbs, 'utf8')).title, 'before');
+
+  // Legacy full-copy directory backup still restores.
+  const legacyDir = path.join(s.ctx.configDir, 'backups', 'claude-code-sessions-2026-01-01T00-00-00');
+  fs.mkdirSync(path.join(legacyDir, s.A, s.OA), { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, s.A, s.OA, 'local_1.json'), '{"title":"legacy"}');
+  const u2 = undoMerge(s.ctx, legacyDir);
+  assert.strictEqual(u2.ok, true);
+  assert.strictEqual(u2.kind, 'legacy-dir');
+  assert.strictEqual(JSON.parse(fs.readFileSync(targetAbs, 'utf8')).title, 'legacy');
 });
 
 test('consolidate does not back up when there is nothing to merge', function () {
@@ -103,15 +161,48 @@ test('consolidate is a no-op when there is no app store (non-macOS)', function (
   assert.strictEqual(r.merged, 0);
 });
 
-test('pruneBackups keeps only the last N backups', function () {
-  const dir = tmpdir();
+test('pruneBackups keeps newest 3 old entries, trashes older ones, and lets young extras wait', function () {
+  const home = tmpdir();
+  const dir = path.join(home, '.config', 'keyflip');
   const bdir = path.join(dir, 'backups');
   fs.mkdirSync(bdir, { recursive: true });
-  for (let i = 1; i <= 8; i++) fs.mkdirSync(path.join(bdir, 'claude-code-sessions-2026-01-0' + i + 'T00-00-00'));
-  pruneBackups(dir, 5);
-  const left = fs.readdirSync(bdir).sort();
-  assert.strictEqual(left.length, 5);
-  assert.strictEqual(left[0], 'claude-code-sessions-2026-01-04T00-00-00');
+  const ctx = { home: home, platform: 'darwin', configDir: dir };
+  const DAY = 24 * 60 * 60 * 1000;
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+
+  // Mix of legacy directories and new .json journals, all older than 7 days.
+  for (let i = 1; i <= 5; i++) {
+    const p =
+      i <= 2
+        ? path.join(bdir, 'claude-code-sessions-2026-01-0' + i + 'T00-00-00')
+        : path.join(bdir, 'claude-code-sessions-2026-01-0' + i + 'T00-00-00.json');
+    if (i <= 2) fs.mkdirSync(p);
+    else fs.writeFileSync(p, '{}');
+    const mt = new Date(nowMs - (15 - i) * DAY);
+    fs.utimesSync(p, mt, mt);
+  }
+  const r1 = pruneBackups(ctx, 3, 'claude-code-sessions-', { nowMs: nowMs });
+  assert.strictEqual(r1.kept.length, 3);
+  assert.strictEqual(r1.trashed.length, 2);
+  assert.strictEqual(fs.readdirSync(bdir).length, 3);
+  assert.strictEqual(fs.readdirSync(path.join(home, '.Trash')).length, 2);
+
+  // Three recent kept backups (< 7d) plus two young extras (2 days old) stay waiting.
+  fs.readdirSync(bdir).forEach(function (n) {
+    const mt = new Date(nowMs - 1 * DAY);
+    fs.utimesSync(path.join(bdir, n), mt, mt);
+  });
+  for (let j = 6; j <= 7; j++) {
+    const yp = path.join(bdir, 'claude-code-sessions-2026-12-0' + j + 'T00-00-00.json');
+    fs.writeFileSync(yp, '{}');
+    const mt = new Date(nowMs - 2 * DAY);
+    fs.utimesSync(yp, mt, mt);
+  }
+  const r2 = pruneBackups(ctx, 3, 'claude-code-sessions-', { nowMs: nowMs });
+  assert.strictEqual(r2.kept.length, 3);
+  assert.strictEqual(r2.waiting.length, 2);
+  assert.strictEqual(r2.trashed.length, 0);
+  assert.strictEqual(fs.readdirSync(bdir).length, 5);
 });
 
 test('consolidate ignores folders that are not accounts (skills-plugin)', function () {

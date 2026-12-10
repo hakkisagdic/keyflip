@@ -25,6 +25,7 @@ import { run as defaultRun } from './exec.js';
 import { atomicWrite, writeJsonStable } from './fsutil.js';
 import * as profiles from './profiles.js';
 import * as _log from './log.js';
+import * as backuprotate from './backuprotate.js';
 
 const SURFACE = 'codex';
 const TOKEN_URL = 'https://auth.openai.com/oauth/token';
@@ -32,7 +33,6 @@ const TOKEN_URL = 'https://auth.openai.com/oauth/token';
 const CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 const REFRESH_THRESHOLD_MS = 24 * 60 * 60 * 1000; // refresh when < 24h of access token left
 const PROCESS_NAMES = ['ChatGPT', 'Codex', 'codex', 'codex-cli'];
-const AUTH_BACKUPS_TO_KEEP = 10;
 
 function err(message, code) {
   const e = /** @type {any} */ (new Error(message));
@@ -585,29 +585,14 @@ function backupLiveAuth(ctx, live, deps) {
   return dest;
 }
 
-function pruneAuthBackups(ctx, keep) {
-  keep = keep === undefined ? AUTH_BACKUPS_TO_KEEP : keep;
+function pruneAuthBackups(ctx, keep, opts) {
   const dir = path.join(ctx.configDir, 'backups');
-  let names;
-  try {
-    names = fs.readdirSync(dir);
-  } catch (e) {
-    return 0;
-  }
-  const all = names
-    .filter(function (n) {
-      return /^codex-auth-.*\.json$/.test(n);
-    })
-    .sort()
-    .reverse();
-  all.slice(keep).forEach(function (n) {
-    try {
-      fs.rmSync(path.join(dir, n), { force: true });
-    } catch (e) {
-      /* ignore */
-    }
+  const entries = backuprotate.collectEntries(dir, function (n) {
+    return /^codex-auth-.*\.json$/.test(n);
   });
-  return Math.max(0, all.length - keep);
+  const rotateOpts = Object.assign({}, opts || {});
+  if (keep !== undefined) rotateOpts.keep = keep;
+  return backuprotate.rotate(ctx, entries, rotateOpts).trashed.length;
 }
 
 // Every auth.json snapshot written before a switch/refresh, newest first. Identity only —

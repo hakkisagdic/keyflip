@@ -572,3 +572,44 @@ test('runner.keepDoneHours is a non-negative number (default 48) and rejects neg
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('backups.keep and backups.trashAfterDays enforce schema defaults and bounds', function () {
+  const ctx = makeCtx();
+  try {
+    const desc = config.describe();
+    assert.strictEqual(desc['backups.keep'].type, 'int');
+    assert.strictEqual(desc['backups.keep'].default, 3);
+    assert.strictEqual(desc['backups.keep'].min, 1);
+    assert.strictEqual(desc['backups.keep'].max, 100);
+    assert.ok(desc['backups.keep'].help.length > 0);
+
+    assert.strictEqual(desc['backups.trashAfterDays'].type, 'float');
+    assert.strictEqual(desc['backups.trashAfterDays'].default, 7);
+    assert.strictEqual(desc['backups.trashAfterDays'].min, 0);
+    assert.strictEqual(desc['backups.trashAfterDays'].max, 365);
+    assert.ok(desc['backups.trashAfterDays'].help.length > 0);
+
+    assert.strictEqual(config.get(ctx, 'backups.keep'), 3);
+    assert.strictEqual(config.get(ctx, 'backups.trashAfterDays'), 7);
+
+    assert.strictEqual(config.set(ctx, 'backups.keep', '5'), 5);
+    assert.strictEqual(config.get(ctx, 'backups.keep'), 5);
+    assert.throws(() => config.set(ctx, 'backups.keep', 0), /must be >= 1/);
+    assert.throws(() => config.set(ctx, 'backups.keep', 101), /must be <= 100/);
+    assert.throws(() => config.set(ctx, 'backups.keep', '1.5'), /expected an integer/);
+    assert.throws(() => config.set(ctx, 'backups.keep', 'abc'), /expected an integer/);
+    assert.strictEqual(config.unset(ctx, 'backups.keep'), true);
+    assert.strictEqual(config.get(ctx, 'backups.keep'), 3);
+
+    assert.strictEqual(config.set(ctx, 'backups.trashAfterDays', '0'), 0);
+    assert.strictEqual(config.set(ctx, 'backups.trashAfterDays', '1.5'), 1.5);
+    assert.strictEqual(config.set(ctx, 'backups.trashAfterDays', 365), 365);
+    assert.throws(() => config.set(ctx, 'backups.trashAfterDays', -1), /must be >= 0/);
+    assert.throws(() => config.set(ctx, 'backups.trashAfterDays', 366), /must be <= 365/);
+    assert.throws(() => config.set(ctx, 'backups.trashAfterDays', 'abc'), /expected a number/);
+    assert.strictEqual(config.unset(ctx, 'backups.trashAfterDays'), true);
+    assert.strictEqual(config.get(ctx, 'backups.trashAfterDays'), 7);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
