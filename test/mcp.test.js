@@ -1481,6 +1481,10 @@ test('MCP conversation tools: read-only tools never build, index needs confirm',
   assert.ok(r.indexed >= 1);
   assert.ok(r.stats.sources >= 1);
   assert.strictEqual(r.coverage, 0);
+  assert.strictEqual(r.staleVectorSources, 0);
+  assert.strictEqual(r.staleVectorChunks, 0);
+  assert.strictEqual(r.staleModel, null);
+  assert.strictEqual(r.backgroundEmbed, null);
 
   const statusRes = await mcpSession(home, [call(1, 'keyflip_conv_status', {})], [1]);
   const st = statusRes[1].result.structuredContent;
