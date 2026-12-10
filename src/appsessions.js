@@ -23,11 +23,11 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
-import { atomicWrite } from './fsutil.js';
+import { atomicWrite, safeDestUnder } from './fsutil.js';
 import { pidAlive } from './pid.js';
+import * as backuprotate from './backuprotate.js';
 
 const BACKUP_PREFIX = 'claude-code-sessions-';
-const BACKUPS_TO_KEEP = 5;
 
 function listDirs(p) {
   try {
@@ -90,27 +90,33 @@ function copyTree(src, dest) {
     fs.copyFileSync(src, dest);
   }
 }
-function pruneBackups(configDir, keep, prefix) {
+function pruneBackups(ctxOrConfigDir, keep, prefix, opts) {
   prefix = prefix || BACKUP_PREFIX;
   try {
-    const bdir = path.join(configDir, 'backups');
-    const entries = fs
-      .readdirSync(bdir)
-      .filter(function (n) {
-        return n.indexOf(prefix) === 0;
-      })
-      .sort();
-    for (let i = 0; i < entries.length - keep; i++) {
-      fs.rmSync(path.join(bdir, entries[i]), { recursive: true, force: true });
-    }
+    const ctx = typeof ctxOrConfigDir === 'string' ? { configDir: ctxOrConfigDir } : ctxOrConfigDir;
+    if (!ctx || !ctx.configDir) return { kept: [], trashed: [], waiting: [] };
+    const bdir = path.join(ctx.configDir, 'backups');
+    const entries = backuprotate.collectEntries(bdir, function (n) {
+      return n.indexOf(prefix) === 0;
+    });
+    const rotateOpts = Object.assign({}, opts || {});
+    if (keep !== undefined) rotateOpts.keep = keep;
+    return backuprotate.rotate(ctx, entries, rotateOpts);
   } catch (e) {
     /* ignore */
+    return { kept: [], trashed: [], waiting: [] };
   }
 }
 function uniquePath(base) {
   let p = base;
   let n = 1;
   while (fs.existsSync(p)) p = base + '.' + n++;
+  return p;
+}
+function uniqueJournalPath(base) {
+  let p = base + '.json';
+  let n = 1;
+  while (fs.existsSync(p)) p = base + '.' + n++ + '.json';
   return p;
 }
 
@@ -192,7 +198,6 @@ function destinationFor(dir, entry) {
 // Records that change are backed up first (backups/session-fields-<stamp>/), and the counts are reported.
 const ARCHIVE_IDX = 'archived-sessions.idx';
 const FIELD_BACKUP_PREFIX = 'session-fields-';
-const FIELD_BACKUPS_TO_KEEP = 10;
 const TITLE_FIELDS = ['title', 'titleSource', 'previousTitles'];
 
 function readRecord(file) {
@@ -390,7 +395,7 @@ function applyFieldMerge(ctx, fp) {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.copyFileSync(t.path, dest);
     });
-    pruneBackups(ctx.configDir, FIELD_BACKUPS_TO_KEEP, FIELD_BACKUP_PREFIX);
+    pruneBackups(ctx, undefined, FIELD_BACKUP_PREFIX);
   } catch (e) {
     // No backup, no write: a record is never changed without its copy kept first.
     return { written: 0, backup: null, error: 'backup failed: ' + ((e && e.message) || e) };
@@ -635,39 +640,71 @@ function mergeStore(ctx, storeName, backupPrefix, opts) {
     );
   }
 
-  // Back up each store ONCE (only when we will change it), keep only the last few. The base app
-  // keeps the historical name; a clone's backup names its tool/slug so two roots in the same
-  // second never collide.
+  // The merge only adds missing session files (`destinationFor` guarantees the target path does not
+  // exist; field/archive-index edits are already backed up by `applyFieldMerge`). Write a compact
+  // undo journal per store listing added relative paths (plus any defensive overwrite copy) instead
+  // of duplicating the whole store tree.
   const backups = []; // [{ store, path }]
   const storesToBackup = [];
+  const planByStore = Object.create(null);
   plan.forEach(function (p) {
-    if (storesToBackup.indexOf(p.store) === -1) storesToBackup.push(p.store);
+    if (storesToBackup.indexOf(p.store) === -1) {
+      storesToBackup.push(p.store);
+      planByStore[p.store] = [];
+    }
+    planByStore[p.store].push(p);
   });
+
+  let merged = 0;
   storesToBackup.forEach(function (store) {
     const root = stores.filter(function (s) {
       return s.store === store;
     })[0].root;
-    try {
-      const ts = String(ctx.now()).replace(/[:.]/g, '-');
-      const label = root.label ? 'instance-' + safeId(root.label.replace('/', '-')) + '-' : '';
-      const backup = uniquePath(path.join(ctx.configDir, 'backups', backupPrefix + label + ts));
-      copyTree(store, backup);
-      backups.push({ store: store, path: backup });
-      pruneBackups(ctx.configDir, BACKUPS_TO_KEEP, backupPrefix);
-    } catch (e) {
-      /* a failed backup must not abort the add-only merge */
-    }
-  });
+    const ts = String(ctx.now()).replace(/[:.]/g, '-');
+    const label = root.label ? 'instance-' + safeId(root.label.replace('/', '-')) + '-' : '';
+    const journalPath = uniqueJournalPath(path.join(ctx.configDir, 'backups', backupPrefix + label + ts));
+    const journalStem = path.basename(journalPath, '.json');
+    const added = [];
+    const overwritten = [];
 
-  let merged = 0;
-  plan.forEach(function (p) {
-    try {
-      // The merged record when the field merge changed it, else the source copy as it is.
-      if (p.rec) fs.writeFileSync(p.to, JSON.stringify(p.rec));
-      else fs.copyFileSync(p.from, p.to);
-      merged += 1;
-    } catch (e) {
-      /* skip */
+    planByStore[store].forEach(function (p) {
+      const rel = path.relative(store, p.to);
+      try {
+        let savedBackup = null;
+        if (fs.existsSync(p.to)) {
+          savedBackup = path.join(ctx.configDir, 'backups', '.overwritten', journalStem, rel);
+          fs.mkdirSync(path.dirname(savedBackup), { recursive: true });
+          fs.copyFileSync(p.to, savedBackup);
+        }
+        // The merged record when the field merge changed it, else the source copy as it is.
+        if (p.rec) fs.writeFileSync(p.to, JSON.stringify(p.rec));
+        else fs.copyFileSync(p.from, p.to);
+        merged += 1;
+        if (savedBackup) overwritten.push({ rel: rel, backup: savedBackup });
+        else added.push(rel);
+      } catch (e) {
+        /* skip */
+      }
+    });
+
+    if (added.length || overwritten.length) {
+      try {
+        const journal = {
+          schemaVersion: 1,
+          kind: 'appsessions-merge-journal',
+          store: store,
+          storeName: storeName,
+          instance: root.label || null,
+          createdAt: String(ctx.now()),
+          added: added,
+          overwritten: overwritten,
+        };
+        atomicWrite(journalPath, JSON.stringify(journal, null, 2) + '\n', 0o600);
+        backups.push({ store: store, path: journalPath });
+        pruneBackups(ctx, undefined, backupPrefix);
+      } catch (e) {
+        /* a failed journal write must not abort the merge summary */
+      }
     }
   });
   // New copies of archived sessions: listed in their new folder's archive index as well.
@@ -778,9 +815,93 @@ function consolidate(ctx, opts) {
   };
 }
 
+// Undo a previous `mergeStore` using either a new `.json` undo journal (moves added paths to
+// the Trash and restores any overwritten copy) or a legacy full-copy backup directory.
+function undoMerge(ctx, backupPath, opts) {
+  opts = opts || {};
+  let st;
+  try {
+    st = fs.lstatSync(backupPath);
+  } catch (e) {
+    return { ok: false, kind: 'missing', reason: 'backup not found: ' + backupPath };
+  }
+  if (st.isDirectory()) {
+    let targetStore = opts.store || null;
+    if (!targetStore && ctx && ctx.appDataDir) {
+      const name = path.basename(backupPath);
+      if (name.indexOf('cowork-sessions-') === 0) targetStore = path.join(ctx.appDataDir, 'local-agent-mode-sessions');
+      else if (name.indexOf(BACKUP_PREFIX) === 0) targetStore = path.join(ctx.appDataDir, 'claude-code-sessions');
+    }
+    if (!targetStore) return { ok: false, kind: 'legacy-dir', reason: 'target store path required' };
+    copyTree(backupPath, targetStore);
+    return { ok: true, kind: 'legacy-dir', store: targetStore, restoredFrom: backupPath };
+  }
+  let journal;
+  try {
+    journal = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
+  } catch (e) {
+    return { ok: false, kind: 'journal', reason: 'invalid undo journal: ' + (e && e.message ? e.message : e) };
+  }
+  if (!journal || typeof journal !== 'object' || !Array.isArray(journal.added)) {
+    return { ok: false, kind: 'journal', reason: 'malformed undo journal' };
+  }
+  const store = opts.store || journal.store;
+  if (!store || typeof store !== 'string') {
+    return { ok: false, kind: 'journal', reason: 'missing target store in journal' };
+  }
+  const removed = [];
+  const restored = [];
+  const missing = [];
+  const errors = [];
+  journal.added.forEach(function (rel) {
+    if (typeof rel !== 'string' || !rel) return;
+    const abs = path.resolve(store, rel);
+    if (!safeDestUnder(store, abs).ok) {
+      errors.push({ rel: rel, error: 'unsafe path' });
+      return;
+    }
+    if (!fs.existsSync(abs)) {
+      missing.push(rel);
+      return;
+    }
+    const r = backuprotate.toTrash(ctx, abs, opts);
+    if (r.moved) removed.push(rel);
+    else errors.push({ rel: rel, error: r.error || 'trash failed' });
+  });
+  (journal.overwritten || []).forEach(function (item) {
+    if (!item || typeof item.rel !== 'string' || !item.rel) return;
+    const abs = path.resolve(store, item.rel);
+    if (!safeDestUnder(store, abs).ok) {
+      errors.push({ rel: item.rel, error: 'unsafe path' });
+      return;
+    }
+    if (!item.backup || !fs.existsSync(item.backup)) {
+      errors.push({ rel: item.rel, error: 'overwritten backup missing' });
+      return;
+    }
+    try {
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.copyFileSync(item.backup, abs);
+      restored.push(item.rel);
+    } catch (e) {
+      errors.push({ rel: item.rel, error: e && e.message ? e.message : String(e) });
+    }
+  });
+  return {
+    ok: errors.length === 0,
+    kind: 'journal',
+    store: store,
+    removed: removed,
+    restored: restored,
+    missing: missing,
+    errors: errors,
+  };
+}
+
 export {
   consolidate,
   mergeStore,
+  undoMerge,
   planFieldMerge,
   titleNewer,
   ARCHIVE_IDX,

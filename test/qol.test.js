@@ -43,16 +43,21 @@ test('backup snapshots metadata (not creds), lists, prunes, and restores with a 
   ); // safety backup taken
 });
 
-test('backup prune keeps only the newest N', function () {
-  const ctx = makeCtx();
+test('backup prune keeps only the newest N aged backups and moves older ones to Trash', function () {
+  const ctx = makeCtx({ platform: 'darwin' });
   profiles.write(ctx.configDir, { name: 'a', email: 'a@x.com' });
   let n = 0;
   ctx.now = function () {
     return '2026-07-02T10:00:' + String(n++).padStart(2, '0') + '.000Z';
   };
-  for (let i = 0; i < 5; i++) backup.create(ctx, { keep: 100 });
+  const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+  for (let i = 0; i < 5; i++) {
+    const snap = backup.create(ctx, { keep: 100 });
+    fs.utimesSync(snap.path, oldTime, oldTime);
+  }
   backup.prune(ctx, 2);
   assert.strictEqual(backup.list(ctx).length, 2);
+  assert.strictEqual(fs.readdirSync(path.join(ctx.home, '.Trash')).length, 3);
 });
 
 // ---- #11 share ----

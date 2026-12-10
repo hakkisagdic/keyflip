@@ -6,8 +6,9 @@
 import fs from 'fs';
 import path from 'path';
 import * as secretpaths from './secretpaths.js';
+import * as backuprotate from './backuprotate.js';
 
-const DEFAULT_KEEP = 10;
+const DEFAULT_KEEP = 3;
 // Dirs never backed up: the shared SECRET set (creds/app/browser-sessions/pre-sync-backups)
 // plus backup's own volatile/self-referential dirs.
 // 'archive' = archived chat transcripts (gzip). They are neither metadata nor secret-free, so a
@@ -84,8 +85,7 @@ function create(ctx, opts) {
   const files = copyInto(ctx.configDir, dest);
   // keep:Infinity skips pruning (used by the pre-restore safety snapshot so it
   // can never evict the very backup being restored).
-  const keep = opts.keep !== undefined ? opts.keep : DEFAULT_KEEP;
-  if (keep !== Infinity) prune(ctx, keep);
+  if (opts.keep !== Infinity) prune(ctx, opts.keep);
   return { name: name, path: dest, files: files, sizeBytes: dirSize(dest) };
 }
 
@@ -114,17 +114,13 @@ function list(ctx) {
     });
 }
 
-function prune(ctx, keep) {
-  if (keep === undefined) keep = DEFAULT_KEEP;
-  const all = list(ctx); // newest first
-  all.slice(keep).forEach(function (b) {
-    try {
-      fs.rmSync(b.path, { recursive: true, force: true });
-    } catch (e) {
-      /* */
-    }
+function prune(ctx, keep, opts) {
+  const entries = backuprotate.collectEntries(backupsDir(ctx), function (n) {
+    return n.indexOf('backup-') === 0;
   });
-  return all.length - Math.min(all.length, keep);
+  const rotateOpts = Object.assign({}, opts || {});
+  if (keep !== undefined) rotateOpts.keep = keep;
+  return backuprotate.rotate(ctx, entries, rotateOpts).trashed.length;
 }
 
 // Restore a backup by name or 1-based index (as shown by list). Takes a safety

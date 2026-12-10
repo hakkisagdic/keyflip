@@ -19,6 +19,7 @@ import * as _sync from './sync.js';
 import * as _agents from './agents.js';
 import * as profiles from './profiles.js';
 import * as _backup from './backup.js';
+import * as backuprotate from './backuprotate.js';
 import * as container from './migrate-container.js';
 
 const atomicWrite = fsutil.atomicWrite;
@@ -687,8 +688,6 @@ function importTargets(ctx, bundle) {
   return files;
 }
 
-const BACKUP_KEEP = 10;
-
 // A private (0700) copy of every existing file the import could touch, credential files
 // included, made BEFORE the first write. backup.js only keeps non-secret metadata, so the
 // stamp/retention helpers are reused and the copy itself is done here.
@@ -711,19 +710,7 @@ function createImportBackup(ctx, bopts) {
     } catch (e) {
       /* non-POSIX FS */
     }
-    let all = [];
-    try {
-      all = fs.readdirSync(root).sort().reverse();
-    } catch (e) {
-      all = [];
-    }
-    all.slice(BACKUP_KEEP).forEach(function (old) {
-      try {
-        fs.rmSync(path.join(root, old), { recursive: true, force: true });
-      } catch (e) {
-        /* best effort */
-      }
-    });
+    backuprotate.rotate(ctx, backuprotate.collectEntries(root));
   }
   function copy(abs) {
     let st;

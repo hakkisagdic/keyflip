@@ -115,22 +115,33 @@ test('a first desktop capture without sessionKey is still saved as incomplete (n
   assert.strictEqual(r.cookies, 'incomplete');
 });
 
-test('overwriting a desktop capture keeps the previous one in a dated backup (last 5)', function () {
-  const ctx = clockCtx();
-  for (let i = 0; i < 8; i++) {
+test('overwriting a desktop capture keeps the previous one in a dated backup (keeps 3 aged, young wait)', function () {
+  const ctx = clockCtx({ platform: 'darwin' });
+  for (let i = 0; i < 6; i++) {
     appLogin(ctx, 'T' + i, 'sessionKey C' + i);
     assert.strictEqual(appauth.snapshotToProfile(ctx, 'acct').cookies, 'ok');
   }
+  // All 5 backups are young (< 7 days), so all 5 wait.
   const b = capturekeep.list(ctx, 'acct', 'app');
-  assert.strictEqual(b.length, capturekeep.KEEP);
+  assert.strictEqual(b.length, 5);
   assert.deepStrictEqual(b[0].files, ['app.json', 'cookies']);
   // newest backup = the capture before the current one
-  assert.strictEqual(fs.readFileSync(path.join(b[0].dir, 'cookies'), 'utf8'), 'sessionKey C6');
+  assert.strictEqual(fs.readFileSync(path.join(b[0].dir, 'cookies'), 'utf8'), 'sessionKey C4');
   const mode = fs.statSync(path.join(b[0].dir, 'cookies')).mode & 0o777;
   if (process.platform !== 'win32') assert.strictEqual(mode, 0o600);
   // an identical re-capture adds no backup
   appauth.snapshotToProfile(ctx, 'acct');
   assert.strictEqual(capturekeep.list(ctx, 'acct', 'app')[0].stamp, b[0].stamp);
+
+  // Once backups age past 7 days, pruning keeps capturekeep.KEEP (3) and moves older ones to Trash.
+  const oldTime = new Date(Date.now() - 10 * DAY);
+  b.forEach(function (entry) {
+    fs.utimesSync(entry.dir, oldTime, oldTime);
+  });
+  appLogin(ctx, 'T6', 'sessionKey C6');
+  assert.strictEqual(appauth.snapshotToProfile(ctx, 'acct').cookies, 'ok');
+  assert.strictEqual(capturekeep.list(ctx, 'acct', 'app').length, capturekeep.KEEP);
+  assert.strictEqual(fs.readdirSync(path.join(ctx.home, '.Trash')).length, 3);
 });
 
 // ---- 2. restore-capture brings back the backup ----------------------------------------------------
@@ -498,14 +509,15 @@ test('CLI: keyflip health --json lists every provider', function () {
 
 // ---- review round 1 regressions ------------------------------------------------------------------
 
-test('restoring the OLDEST backup while 5 are kept does not prune it away first', function () {
-  const ctx = clockCtx();
-  for (let i = 0; i < 6; i++) {
+test('restoring the OLDEST backup while 3 are kept does not prune it away first', function () {
+  const ctx = clockCtx({ platform: 'darwin' });
+  fs.writeFileSync(path.join(ctx.configDir, 'config.json'), JSON.stringify({ 'backups.trashAfterDays': 0 }));
+  for (let i = 0; i < 4; i++) {
     appLogin(ctx, 'T' + i, 'sessionKey C' + i);
     appauth.snapshotToProfile(ctx, 'acct');
   }
   const all = capturekeep.list(ctx, 'acct', 'app');
-  assert.strictEqual(all.length, 5);
+  assert.strictEqual(all.length, 3);
   const oldest = all[all.length - 1];
   const want = fs.readFileSync(path.join(oldest.dir, 'cookies'), 'utf8');
   const r = capturekeep.restore(ctx, 'acct', 'app', { from: oldest.stamp });

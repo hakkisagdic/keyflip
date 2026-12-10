@@ -23,11 +23,11 @@ import { run as defaultRun } from './exec.js';
 import { atomicWrite, writeJsonStable } from './fsutil.js';
 import * as profiles from './profiles.js';
 import * as _log from './log.js';
+import * as backuprotate from './backuprotate.js';
 
 const SURFACE = 'command-code';
 const ENV_KEY = 'COMMAND_CODE_API_KEY';
 const DIR_NAME = '.commandcode';
-const BACKUP_KEEP = 10;
 
 function err(message, code) {
   const e = /** @type {any} */ (new Error(message));
@@ -429,14 +429,10 @@ function backupLive(ctx, live, deps) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const dest = path.join(dir, stamp + '-auth.json');
   atomicWrite(dest, live.raw, 0o600);
-  const all = listBackups(ctx);
-  all.slice(BACKUP_KEEP).forEach(function (b) {
-    try {
-      fs.rmSync(b.path, { force: true });
-    } catch {
-      /* keep the rest */
-    }
+  const entries = backuprotate.collectEntries(dir, function (n) {
+    return /-auth\.json$/.test(n);
   });
+  backuprotate.rotate(ctx, entries);
   return dest;
 }
 
