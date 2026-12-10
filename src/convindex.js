@@ -2097,7 +2097,15 @@ async function build(ctx, opts) {
   if (opts.embedOnly && opts.embed === false) {
     throw new Error('--embed-only cannot be combined with --no-embed');
   }
-  const buildLock = acquireBuildLock(ctx);
+  let buildLock = acquireBuildLock(ctx);
+  // A `--background` worker is spawned by a run that still holds the lock for a moment: wait for the parent
+  // to let go (up to 15 s) instead of doing nothing.
+  for (let i = 0; i < 30 && !buildLock.acquired && buildLock.holder && buildLock.holder.pid === process.ppid; i++) {
+    await new Promise(function (r) {
+      setTimeout(r, 500);
+    });
+    buildLock = acquireBuildLock(ctx);
+  }
   if (!buildLock.acquired) {
     const holder = buildLock.holder || {};
     const holderPid = holder.pid || '?';
