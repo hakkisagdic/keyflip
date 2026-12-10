@@ -437,3 +437,283 @@ test('snapshot lifecycle: warms sequentially, serves xbar and state from cache, 
   assert.strictEqual(unrefCalled, true);
   assert.strictEqual(clearCalled, true);
 });
+
+test('snapshot idle gating: stops periodic refresh after idle window with no requests and clears timers on close', async function () {
+  const ctx = makeCtx();
+  let clock = 10000;
+  let panelCalls = 0;
+  let paceCalls = 0;
+  let quotaCalls = 0;
+  const warmDone = deferred();
+  let tickFn = null;
+  let unrefCalled = false;
+  let clearCalled = false;
+
+  const ui = await d.serveUi(ctx, {
+    port: 0,
+    snapshotTtlMs: 15000,
+    snapshotIdleMs: 60000,
+    now: function () {
+      return clock;
+    },
+    setInterval: function (fn) {
+      tickFn = fn;
+      return {
+        unref: function () {
+          unrefCalled = true;
+        },
+      };
+    },
+    clearInterval: function () {
+      clearCalled = true;
+    },
+    deps: {
+      panel: async function () {
+        panelCalls++;
+        return samplePanel('p-' + panelCalls);
+      },
+      pace: async function () {
+        paceCalls++;
+        return samplePace(20);
+      },
+      quota: async function () {
+        quotaCalls++;
+        if (quotaCalls === 1) warmDone.resolve();
+        return [];
+      },
+      loginNotices: function () {
+        return [];
+      },
+    },
+  });
+
+  try {
+    await warmDone.promise;
+    await new Promise(function (r) {
+      setImmediate(r);
+    });
+    assert.strictEqual(panelCalls, 1);
+    assert.strictEqual(paceCalls, 1);
+    assert.strictEqual(quotaCalls, 1);
+    assert.strictEqual(typeof tickFn, 'function');
+
+    clock += 15000;
+    await tickFn();
+    assert.strictEqual(panelCalls, 2);
+    assert.strictEqual(paceCalls, 2);
+    assert.strictEqual(quotaCalls, 2);
+
+    clock += 60000;
+    for (let i = 0; i < 5; i++) {
+      await tickFn();
+      clock += 15000;
+    }
+    assert.strictEqual(panelCalls, 2);
+    assert.strictEqual(paceCalls, 2);
+    assert.strictEqual(quotaCalls, 2);
+
+    const rootRes = await get(ui.url + '/');
+    assert.strictEqual(rootRes.status, 200);
+    const notFoundRes = await get(ui.url + '/unknown');
+    assert.strictEqual(notFoundRes.status, 404);
+    await tickFn();
+    assert.strictEqual(panelCalls, 2);
+    assert.strictEqual(paceCalls, 2);
+    assert.strictEqual(quotaCalls, 2);
+  } finally {
+    await new Promise(function (r) {
+      ui.server.close(r);
+    });
+  }
+  assert.strictEqual(unrefCalled, true);
+  assert.strictEqual(clearCalled, true);
+});
+
+test('snapshot idle wake-up: serves stale body immediately after idle, starts one refresh, and resumes periodic ticks', async function () {
+  const ctx = makeCtx();
+  let clock = 10000;
+  let panelCalls = 0;
+  let paceCalls = 0;
+  let quotaCalls = 0;
+  const warmDone = deferred();
+  const d2 = deferred();
+  let tickFn = null;
+  let clearCalled = false;
+
+  const ui = await d.serveUi(ctx, {
+    port: 0,
+    snapshotTtlMs: 15000,
+    snapshotIdleMs: 60000,
+    now: function () {
+      return clock;
+    },
+    setInterval: function (fn) {
+      tickFn = fn;
+      return { unref: function () {} };
+    },
+    clearInterval: function () {
+      clearCalled = true;
+    },
+    deps: {
+      panel: function () {
+        panelCalls++;
+        if (panelCalls === 1) return Promise.resolve(samplePanel('v1'));
+        if (panelCalls === 2) return d2.promise;
+        return Promise.resolve(samplePanel('v' + panelCalls));
+      },
+      pace: async function () {
+        paceCalls++;
+        return samplePace(15);
+      },
+      quota: async function () {
+        quotaCalls++;
+        if (quotaCalls === 1) warmDone.resolve();
+        return [];
+      },
+      loginNotices: function () {
+        return [];
+      },
+    },
+  });
+
+  try {
+    await warmDone.promise;
+    await new Promise(function (r) {
+      setImmediate(r);
+    });
+    assert.strictEqual(panelCalls, 1);
+    assert.strictEqual(paceCalls, 1);
+    assert.strictEqual(quotaCalls, 1);
+
+    clock += 120000;
+    await tickFn();
+    await tickFn();
+    await tickFn();
+    assert.strictEqual(panelCalls, 1);
+    assert.strictEqual(paceCalls, 1);
+    assert.strictEqual(quotaCalls, 1);
+
+    const res = await get(ui.url + '/v1/usage');
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(JSON.parse(res.body).tag, 'v1');
+    assert.strictEqual(res.headers['x-keyflip-snapshot-age-ms'], '120000');
+    assert.strictEqual(panelCalls, 2);
+    assert.strictEqual(paceCalls, 1);
+    assert.strictEqual(quotaCalls, 1);
+
+    d2.resolve(samplePanel('v2'));
+    await new Promise(function (r) {
+      setImmediate(r);
+    });
+
+    clock += 15000;
+    await tickFn();
+    assert.strictEqual(panelCalls, 3);
+    assert.strictEqual(paceCalls, 2);
+    assert.strictEqual(quotaCalls, 2);
+
+    clock += 5000;
+    const stateRes = await get(ui.url + '/api/state');
+    assert.strictEqual(stateRes.status, 200);
+    await new Promise(function (r) {
+      setImmediate(r);
+    });
+    assert.strictEqual(panelCalls, 3);
+    assert.strictEqual(paceCalls, 2);
+    assert.strictEqual(quotaCalls, 2);
+    clock += 45000;
+    await tickFn();
+    assert.strictEqual(panelCalls, 4);
+    assert.strictEqual(paceCalls, 3);
+    assert.strictEqual(quotaCalls, 3);
+
+    clock += 5000;
+    const paceRes = await get(ui.url + '/v1/pace');
+    assert.strictEqual(paceRes.status, 200);
+    await new Promise(function (r) {
+      setImmediate(r);
+    });
+    assert.strictEqual(panelCalls, 4);
+    assert.strictEqual(paceCalls, 3);
+    assert.strictEqual(quotaCalls, 3);
+    clock += 45000;
+    await tickFn();
+    assert.strictEqual(panelCalls, 5);
+    assert.strictEqual(paceCalls, 4);
+    assert.strictEqual(quotaCalls, 4);
+
+    clock += 60000;
+    await tickFn();
+    await tickFn();
+    await tickFn();
+    assert.strictEqual(panelCalls, 5);
+    assert.strictEqual(paceCalls, 4);
+    assert.strictEqual(quotaCalls, 4);
+  } finally {
+    d2.resolve(samplePanel('cleanup'));
+    await new Promise(function (r) {
+      ui.server.close(r);
+    });
+  }
+  assert.strictEqual(clearCalled, true);
+});
+
+test('snapshot idle default window and cold cache: defaults to 5 minutes and computes on demand when cold', async function () {
+  const ctx = makeCtx();
+  let clock = 50000;
+  let panelCalls = 0;
+  let tickFn = null;
+
+  const ui = await d.serveUi(ctx, {
+    port: 0,
+    warm: false,
+    snapshotTtlMs: 15000,
+    now: function () {
+      return clock;
+    },
+    setInterval: function (fn) {
+      tickFn = fn;
+      return { unref: function () {} };
+    },
+    clearInterval: function () {},
+    deps: {
+      panel: async function () {
+        panelCalls++;
+        return samplePanel('cold-' + panelCalls);
+      },
+      pace: async function () {
+        return samplePace(10);
+      },
+      quota: async function () {
+        return [];
+      },
+      loginNotices: function () {
+        return [];
+      },
+    },
+  });
+
+  try {
+    clock += 5 * 60000;
+    await tickFn();
+    assert.strictEqual(panelCalls, 0);
+
+    const res = await get(ui.url + '/v1/usage');
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(JSON.parse(res.body).tag, 'cold-1');
+    assert.strictEqual(res.headers['x-keyflip-snapshot-age-ms'], '0');
+    assert.strictEqual(panelCalls, 1);
+
+    clock += 4 * 60000 + 59000;
+    await tickFn();
+    assert.strictEqual(panelCalls, 2);
+
+    clock += 1000;
+    await tickFn();
+    assert.strictEqual(panelCalls, 2);
+  } finally {
+    await new Promise(function (r) {
+      ui.server.close(r);
+    });
+  }
+});
