@@ -19,6 +19,7 @@
 import fs from 'fs';
 import path from 'path';
 import * as _browser from './browser.js';
+import * as _chat from './chat.js';
 import * as profiles from './profiles.js';
 import { run as _run } from './exec.js';
 
@@ -49,7 +50,111 @@ function restoresTabs(b, opts) {
 }
 
 function signedIn(ck) {
-  return !!(ck && ck.cookie && /(?:^|;\s*)sessionKey=/.test(ck.cookie));
+  return !!(ck && ck.cookie && /(?:^|;\s*)sessionKey(?:V3)?=[^;\s]+/.test(ck.cookie));
+}
+
+const DEFAULT_VERIFY_TIMEOUT_MS = 5000;
+
+async function verifySession(cookie, wantOrg, opts) {
+  opts = opts || {};
+  const res = await _chat.api('/api/organizations', cookie, {
+    fetch: opts.fetch,
+    timeoutMs: opts.timeoutMs || DEFAULT_VERIFY_TIMEOUT_MS,
+    redirect: 'manual',
+  });
+  if (!Array.isArray(res)) {
+    throw Object.assign(new Error('unexpected /api/organizations response'), { code: 'invalid-response' });
+  }
+  return res;
+}
+
+function classifyVerifyResult(res, err, wantOrg) {
+  if (err) {
+    const msg = String(err.message || '');
+    if (
+      err.status === 401 ||
+      err.status === 403 ||
+      err.code === 'login-redirect' ||
+      /\b(401|403)\b/.test(msg) ||
+      /\/login(?:[/?#]|$)/i.test(msg)
+    ) {
+      return { outcome: 'stale-session', reason: 'stale-session' };
+    }
+    if (
+      err.name === 'TimeoutError' ||
+      err.name === 'AbortError' ||
+      err.code === 'ETIMEDOUT' ||
+      /timeout|timed out|aborted/i.test(msg)
+    ) {
+      return { outcome: 'unverified', reason: 'timeout' };
+    }
+    if (typeof err.status === 'number') {
+      return { outcome: 'unverified', reason: 'http-' + err.status };
+    }
+    if (err.code === 'invalid-response') {
+      return { outcome: 'unverified', reason: 'invalid-response' };
+    }
+    return { outcome: 'unverified', reason: 'network-error' };
+  }
+
+  function checkOrgs(arr) {
+    const uuids = arr
+      .map(function (o) {
+        return o && (typeof o === 'string' ? o : o.uuid);
+      })
+      .filter(Boolean);
+    if (!uuids.length) return { outcome: 'stale-session', reason: 'stale-session' };
+    if (wantOrg) {
+      return uuids.indexOf(wantOrg) !== -1
+        ? { outcome: 'ok' }
+        : { outcome: 'wrong-org', reason: 'wrong-org' };
+    }
+    return { outcome: 'ok' };
+  }
+
+  if (Array.isArray(res)) return checkOrgs(res);
+
+  if (res && typeof res === 'object') {
+    if (
+      res.status === 401 ||
+      res.status === 403 ||
+      res.reason === 'stale-session' ||
+      (typeof res.redirect === 'string' && /\/login(?:[/?#]|$)/.test(res.redirect))
+    ) {
+      return { outcome: 'stale-session', reason: 'stale-session' };
+    }
+    if (res.reason === 'wrong-org') return { outcome: 'wrong-org', reason: 'wrong-org' };
+    if (res.outcome === 'unverified' || res.reason === 'timeout' || res.reason === 'network-error') {
+      return { outcome: 'unverified', reason: res.reason || 'network-error' };
+    }
+    if (Array.isArray(res.orgs)) return checkOrgs(res.orgs);
+    if (res.ok === true) {
+      if (wantOrg && res.org && res.org !== wantOrg) return { outcome: 'wrong-org', reason: 'wrong-org' };
+      return { outcome: 'ok' };
+    }
+    if (res.ok === false) {
+      if (res.org && wantOrg && res.org !== wantOrg) return { outcome: 'wrong-org', reason: 'wrong-org' };
+      return {
+        outcome: 'unverified',
+        reason: res.reason || (typeof res.status === 'number' ? 'http-' + res.status : 'verify-failed'),
+      };
+    }
+    if (res.org) {
+      if (wantOrg && res.org !== wantOrg) return { outcome: 'wrong-org', reason: 'wrong-org' };
+      return { outcome: 'ok' };
+    }
+  }
+
+  return { outcome: 'unverified', reason: 'verify-failed' };
+}
+
+async function runVerify(verifyFn, cookie, wantOrg, opts) {
+  try {
+    const res = await verifyFn(cookie, wantOrg, opts);
+    return classifyVerifyResult(res, null, wantOrg);
+  } catch (err) {
+    return classifyVerifyResult(null, err, wantOrg);
+  }
 }
 
 // The saved profile that owns a claude.ai org, or '' when none does.
@@ -72,6 +177,7 @@ function decide(s) {
   s = s || {};
   if (s.onTarget) return { action: 'already' };
   if (!s.hasSnapshot) return { action: 'skip', reason: 'no-snapshot' };
+  if (s.snapshotStale) return { action: 'skip', reason: s.staleReason || 'stale-session' };
   if (s.running && !s.restoresTabs && !s.explicit) return { action: 'skip', reason: 'would-lose-tabs' };
   return { action: 'sync', quit: !!s.running };
 }
@@ -85,10 +191,16 @@ function inspect(ctx, name, b, wantOrg, br, opts) {
     ck = null;
   }
   const sql = br.loadSession(ctx.configDir, name, b);
+  const readMeta = typeof br.readSessionMeta === 'function' ? br.readSessionMeta : _browser.readSessionMeta;
+  const meta = sql ? readMeta(ctx.configDir, name, b) : null;
+  const snapshotStale = !!(meta && meta.stale);
+  const staleReason = snapshotStale && meta.reason === 'wrong-org' ? 'wrong-org' : 'stale-session';
   const running = !!br.isRunning(b, opts.run);
   const d = decide({
     onTarget: !!(wantOrg && ck && ck.org === wantOrg && signedIn(ck)),
     hasSnapshot: !!sql,
+    snapshotStale: snapshotStale,
+    staleReason: staleReason,
     running: running,
     restoresTabs: opts.restoresTabs ? opts.restoresTabs(b) : restoresTabs(b),
     explicit: !!opts.explicit,
@@ -122,7 +234,7 @@ function preview(ctx, name, opts) {
 }
 
 // Execute the browser leg for `name`. Returns
-//   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }] }
+//   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }] }
 async function align(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
@@ -134,14 +246,17 @@ async function align(ctx, name, opts) {
         setTimeout(r, ms);
       });
     };
-  const out = { synced: [], already: [], skipped: [], preserved: [] };
-  if (!isSupportedPlatform(br, ctx.platform) && !opts.anyPlatform) return out;
+  if (!isSupportedPlatform(br, ctx.platform) && !opts.anyPlatform) {
+    return { synced: [], already: [], skipped: [], preserved: [] };
+  }
+  const out = { synced: [], already: [], skipped: [], preserved: [], unverified: [] };
   const wantOrg = targetOrg(ctx, name);
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
   // Several profiles of the SAME browser share one process: quit it once, restore every profile,
   // and reopen once at the end — otherwise profile #2 would quit the browser profile #1 reopened.
   const quitDone = {};
   const reopen = {};
+  const restored = [];
   for (let i = 0; i < list.length; i++) {
     const b = list[i];
     const s = inspect(ctx, name, b, wantOrg, br, opts);
@@ -187,7 +302,7 @@ async function align(ctx, name, opts) {
       }
     }
     const r = br.restoreClaudeCookies(b, sql, { force: true, run: run });
-    if (r && r.ok) out.synced.push(b.name);
+    if (r && r.ok) restored.push(b);
     else out.skipped.push({ browser: b.name, reason: 'restore-failed' });
   }
   Object.keys(reopen).forEach(function (proc) {
@@ -196,6 +311,51 @@ async function align(ctx, name, opts) {
     else if (ctx.platform === 'win32') run('cmd', ['/c', 'start', '', proc]);
     else run('open', ['-a', proc]);
   });
+  const shouldVerify =
+    opts.verify !== false &&
+    (typeof opts.verify === 'function' ||
+      opts.verify === true ||
+      typeof opts.fetch === 'function' ||
+      process.env.KEYFLIP_TEST_OFFLINE !== '1');
+  if (!shouldVerify) {
+    restored.forEach(function (b) {
+      out.synced.push(b.name);
+    });
+    return out;
+  }
+  const verifyFn = typeof opts.verify === 'function' ? opts.verify : verifySession;
+  const markStale = typeof br.markSessionStale === 'function' ? br.markSessionStale : _browser.markSessionStale;
+  for (let i = 0; i < restored.length; i++) {
+    const b = restored[i];
+    let afterCk = null;
+    try {
+      afterCk = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: run });
+    } catch {
+      afterCk = null;
+    }
+    if (!afterCk || !afterCk.cookie) {
+      out.unverified.push({ browser: b.name, reason: 'cookies-unreadable' });
+      continue;
+    }
+    if (!signedIn(afterCk)) {
+      out.skipped.push({ browser: b.name, reason: 'stale-session' });
+      markStale(ctx.configDir, name, b, 'stale-session');
+      continue;
+    }
+    const verdict = await runVerify(verifyFn, afterCk.cookie, wantOrg, {
+      browser: b,
+      fetch: opts.fetch,
+      timeoutMs: opts.timeoutMs || DEFAULT_VERIFY_TIMEOUT_MS,
+    });
+    if (verdict.outcome === 'ok') {
+      out.synced.push(b.name);
+    } else if (verdict.outcome === 'stale-session' || verdict.outcome === 'wrong-org') {
+      out.skipped.push({ browser: b.name, reason: verdict.outcome });
+      markStale(ctx.configDir, name, b, verdict.outcome);
+    } else {
+      out.unverified.push({ browser: b.name, reason: verdict.reason || 'network-error' });
+    }
+  }
   return out;
 }
 
@@ -205,7 +365,7 @@ function status(ctx, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
   if (!isSupportedPlatform(br, ctx.platform) && !opts.anyPlatform) {
-    return {
+    const unsupported = {
       supported: false,
       rotated: false,
       note: 'not rotated',
@@ -214,8 +374,10 @@ function status(ctx, opts) {
       browsers: [],
       summary: 'Chrome: not rotated',
     };
+    return opts.verify ? Promise.resolve(unsupported) : unsupported;
   }
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
+  const cookiesByRow = [];
   const rows = list.map(function (b) {
     let ck = null;
     try {
@@ -223,8 +385,9 @@ function status(ctx, opts) {
     } catch {
       ck = null;
     }
+    cookiesByRow.push(ck);
     const isSigned = signedIn(ck);
-    const org = (ck && ck.org) || null;
+    const org = isSigned && ck && ck.org ? ck.org : null;
     const acct = isSigned && org ? orgOwner(ctx.configDir, org) || null : null;
     const email = acct ? profiles.email(ctx.configDir, acct) || null : null;
     const label = acct ? email || acct : isSigned ? (org ? org.slice(0, 8) + '…' : 'signed in') : 'not signed in';
@@ -236,25 +399,66 @@ function status(ctx, opts) {
       account: acct,
       email: email,
       label: label,
+      verified: null,
       rotated: false,
       note: 'not rotated',
     };
   });
-  const chrome =
-    rows.find(function (r) {
-      return r.id === 'chrome' || /^chrome/i.test(r.id);
-    }) ||
-    rows[0] ||
-    null;
-  return {
-    supported: true,
-    rotated: false,
-    note: 'not rotated',
-    gateway: 'not on the gateway (cannot use it)',
-    chrome: chrome,
-    browsers: rows,
-    summary: chrome ? chrome.name + ': ' + chrome.label + ' (not rotated)' : 'Chrome: not rotated',
-  };
+  function finish() {
+    const chrome =
+      rows.find(function (r) {
+        return r.id === 'chrome' || /^chrome/i.test(r.id);
+      }) ||
+      rows[0] ||
+      null;
+    return {
+      supported: true,
+      rotated: false,
+      note: 'not rotated',
+      gateway: 'not on the gateway (cannot use it)',
+      chrome: chrome,
+      browsers: rows,
+      summary: chrome ? chrome.name + ': ' + chrome.label + ' (not rotated)' : 'Chrome: not rotated',
+    };
+  }
+  if (!opts.verify) return finish();
+  const verifyFn =
+    typeof opts.verify === 'function'
+      ? opts.verify
+      : typeof opts.fetch === 'function' || process.env.KEYFLIP_TEST_OFFLINE !== '1'
+        ? verifySession
+        : null;
+  if (!verifyFn) return Promise.resolve(finish());
+  return (async function () {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const ck = cookiesByRow[i];
+      if (!row.signedIn || !ck || !ck.cookie) {
+        row.verified = null;
+        continue;
+      }
+      const verdict = await runVerify(verifyFn, ck.cookie, row.org, {
+        browser: list[i],
+        fetch: opts.fetch,
+        timeoutMs: opts.timeoutMs || DEFAULT_VERIFY_TIMEOUT_MS,
+      });
+      if (verdict.outcome === 'ok') row.verified = true;
+      else if (verdict.outcome === 'stale-session' || verdict.outcome === 'wrong-org') row.verified = false;
+      else row.verified = null;
+    }
+    return finish();
+  })();
 }
 
-export { align, preview, status, decide, restoresTabs, profileDirOf, signedIn, orgOwner };
+export {
+  align,
+  preview,
+  status,
+  decide,
+  restoresTabs,
+  profileDirOf,
+  signedIn,
+  orgOwner,
+  verifySession,
+  classifyVerifyResult,
+};
