@@ -144,18 +144,22 @@ async function hook(ctx, event, io, deps) {
     // next turn of this session (and of every session on the live login) continues on it.
     const ls = await import('./limitswitch.js');
     if (kind === 'quota' && ls.enabled(ctx, env)) {
+      const waitStart = Date.now();
       const r = await ls.switchInPlace(
         ctx,
         { account: account, text: text, entrypoint: entrypoint, sessionId: sessionId },
         Object.assign({ lockTimeoutMs: budgetMs }, deps.limit || {}),
       );
       if (r && r.deferred) {
-        errOut.write('keyflip pace hook stop-failure: ' + (r.reason || 'deferred: lock busy') + '\n');
+        const waitedMs = Math.max(0, Date.now() - waitStart);
+        const reason = r.reason || 'deferred: lock busy';
+        errOut.write('keyflip pace hook stop-failure: ' + reason + ' (waited ' + waitedMs + ' ms)\n');
       }
       return;
     }
     const acquireFn = (deps.lock && deps.lock.acquire) || lock.acquire;
     let n;
+    const waitStart = Date.now();
     try {
       const probe = await acquireFn(ctx.configDir, { resource: 'pace-pick', timeoutMs: budgetMs });
       probe.release();
@@ -167,7 +171,8 @@ async function hook(ctx, event, io, deps) {
       });
     } catch (e) {
       if (lock.isBusy(e)) {
-        errOut.write('keyflip pace hook stop-failure: deferred: lock busy\n');
+        const waitedMs = Math.max(0, Date.now() - waitStart);
+        errOut.write('keyflip pace hook stop-failure: deferred: lock busy (waited ' + waitedMs + ' ms)\n');
         return;
       }
       throw e;
