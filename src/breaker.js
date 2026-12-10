@@ -50,11 +50,19 @@ function markCooldown(ctx, name, ms, kind, opts) {
   if (!ms) {
     delete e.cooldownUntil;
     delete e.cooldownKind;
+    delete e.cooldownAt;
+    delete e.retryAfterMs;
   } else if (!e.cooldownUntil || until > e.cooldownUntil) {
     // never SHORTEN an existing cooldown (a later short Retry-After must not
     // release an account another response has already parked for longer)
     e.cooldownUntil = until;
     e.cooldownKind = String(kind || 'throttled');
+    e.cooldownAt = now;
+    if (typeof opts.retryAfterMs === 'number' && isFinite(opts.retryAfterMs) && opts.retryAfterMs > 0) {
+      e.retryAfterMs = opts.retryAfterMs;
+    } else {
+      delete e.retryAfterMs;
+    }
   }
   writeAll(ctx, all);
   return e.cooldownUntil || 0;
@@ -109,13 +117,18 @@ function cooldownOf(ctx, name, opts) {
   opts = opts || {};
   const now = opts.nowMs !== undefined ? opts.nowMs : Date.now();
   const e = readAll(ctx)[name];
-  if (!e || !e.cooldownUntil) return { active: false, remainingMs: 0, until: 0, kind: null };
+  if (!e || !e.cooldownUntil) {
+    return { active: false, remainingMs: 0, until: 0, kind: null, at: null, retryAfterMs: null };
+  }
   const remainingMs = Math.max(0, e.cooldownUntil - now);
   return {
     active: remainingMs > 0,
     remainingMs: remainingMs,
     until: e.cooldownUntil,
     kind: remainingMs > 0 ? e.cooldownKind || 'throttled' : null,
+    at: typeof e.cooldownAt === 'number' && isFinite(e.cooldownAt) ? e.cooldownAt : null,
+    retryAfterMs:
+      remainingMs > 0 && typeof e.retryAfterMs === 'number' && isFinite(e.retryAfterMs) ? e.retryAfterMs : null,
   };
 }
 
@@ -125,6 +138,8 @@ function clearCooldown(ctx, name) {
   const had = !!(all[name].cooldownUntil || (all[name].modelCooldowns && Object.keys(all[name].modelCooldowns).length));
   delete all[name].cooldownUntil;
   delete all[name].cooldownKind;
+  delete all[name].cooldownAt;
+  delete all[name].retryAfterMs;
   delete all[name].modelCooldowns;
   if (!all[name].state || all[name].state === 'closed') {
     // a closed entry with nothing else recorded is noise — drop it entirely
