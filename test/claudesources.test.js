@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
 import * as cs from '../src/claudesources.js';
 import * as usage from '../src/usage.js';
+import * as appauth from '../src/appauth.js';
 import * as profiles from '../src/profiles.js';
 import * as needshuman from '../src/needshuman.js';
-import { makeCtx } from './helpers.js';
+import { makeCtx, writeClaude } from './helpers.js';
 
 const NOW = Date.parse('2026-12-04T10:00:00Z');
 function blobOf(tok, scopes) {
@@ -184,4 +188,205 @@ test('state files of keyflip itself are never accounts', function () {
     profiles.write(ctx.configDir, { name: n }),
   );
   assert.deepStrictEqual(profiles.list(ctx.configDir), ['solo']);
+});
+
+function encryptV10(text, password) {
+  const key = crypto.pbkdf2Sync(password, 'saltysalt', 1003, 16, 'sha1');
+  const c = crypto.createCipheriv('aes-128-cbc', key, Buffer.alloc(16, 0x20));
+  return Buffer.concat([Buffer.from('v10'), c.update(text, 'utf8'), c.final()]).toString('base64');
+}
+
+test('readFallback: headers probe is not called for alpha when live token belongs to beta (label = alpha)', async function () {
+  const ctx = makeCtx();
+  addAccount(ctx, 'alpha', 'tok-beta');
+  addAccount(ctx, 'beta', 'tok-beta');
+  ctx.store.setLive(blobOf('tok-beta', ['user:inference']));
+  writeClaude(ctx, { oauthAccount: { emailAddress: 'alpha@example.test', accountUuid: 'acct-alpha' } });
+  let probes = 0;
+  const probeFetch = async function () {
+    probes++;
+    return answer(200, UNIFIED);
+  };
+  const r = await cs.readFallback(ctx, 'alpha', ctx.store.getProfile('alpha'), {
+    nowMs: NOW,
+    probeFetch,
+    liveIdentity: { name: 'beta', source: 'token-match', mismatch: true },
+    ...noSession,
+  });
+  assert.strictEqual(probes, 0, 'probeFetch must not be called for alpha');
+  assert.strictEqual(r.usage, null);
+  assert.strictEqual(r.labelMismatch, true);
+  assert.strictEqual(r.reason, 'unreadable (label does not match the live login)');
+});
+
+test('readFallback: cached reading in usage-sources.json whose fp is beta token is dropped, not served or lastGood', async function () {
+  const ctx = makeCtx();
+  addAccount(ctx, 'alpha', 'tok-alpha');
+  addAccount(ctx, 'beta', 'tok-beta');
+  const betaUsage = usage.parseUsage({ five_hour: { utilization: 2 }, seven_day: { utilization: 4 } });
+  fs.writeFileSync(
+    path.join(ctx.configDir, cs.FILE),
+    JSON.stringify({
+      alpha: {
+        fp: usage.tokenFp('tok-alpha'),
+        readingFp: usage.tokenFp('tok-beta'),
+        source: 'headers',
+        at: NOW - 1000,
+        usage: betaUsage,
+      },
+    }),
+  );
+  const r = await cs.readFallback(ctx, 'alpha', ctx.store.getProfile('alpha'), {
+    nowMs: NOW,
+    probeFetch: async () => answer(500, {}),
+    ...noSession,
+  });
+  assert.strictEqual(r.usage, null);
+  assert.strictEqual(r.lastGood, undefined, 'foreign cached reading must not become lastGood');
+});
+
+test('readFallback: desktop live config reads alpha (source app-oauth, appLive true) even when capture holds another account', async function () {
+  const ctx = makeCtx({ appDataDir: true, platform: 'darwin' });
+  profiles.write(ctx.configDir, {
+    name: 'alpha',
+    email: 'alpha@example.test',
+    oauthAccount: {
+      emailAddress: 'alpha@example.test',
+      accountUuid: '11111111-1111-1111-1111-111111111111',
+      organizationUuid: '22222222-2222-2222-2222-222222222222',
+    },
+  });
+  ctx.store.setProfile('alpha', blobOf('tok-alpha-dead', ['user:inference']));
+  fs.mkdirSync(ctx.appDataDir, { recursive: true });
+  fs.mkdirSync(path.dirname(appauth.profilePath(ctx, 'alpha')), { recursive: true });
+  const pw = 'safe-pw-test';
+
+  // Saved capture holds ANOTHER account's tokens.
+  const wrongCap = {
+    'oauth:tokenCacheV2': encryptV10(
+      JSON.stringify({
+        '99999999-9999-9999-9999-999999999999:88888888-8888-8888-8888-888888888888:user:profile': {
+          token: 'DT-OTHER',
+          expiresAt: NOW + 3600e3,
+        },
+      }),
+      pw,
+    ),
+  };
+  fs.writeFileSync(appauth.profilePath(ctx, 'alpha'), JSON.stringify(wrongCap));
+
+  // Live desktop config holds alpha's own user:profile token.
+  const liveCfg = {
+    'dxt:allowlistLastUpdated:22222222-2222-2222-2222-222222222222': '2026-12-10T10:00:00Z',
+    'oauth:tokenCacheV2': encryptV10(
+      JSON.stringify({
+        '11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222:user:profile': {
+          token: 'DT-ALPHA-LIVE',
+          expiresAt: NOW + 3600e3,
+        },
+      }),
+      pw,
+    ),
+  };
+  const liveCfgText = JSON.stringify(liveCfg);
+  fs.writeFileSync(appauth.configPath(ctx), liveCfgText);
+
+  const seenAuth = [];
+  const desktopFetch = async function (url, opts) {
+    seenAuth.push(opts.headers.Authorization);
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({
+        five_hour: { utilization: 12, resets_at: '2026-12-10T15:00:00Z' },
+        seven_day: { utilization: 68, resets_at: '2026-12-15T00:00:00Z' },
+      }),
+    };
+  };
+
+  const out = await usage.usageForProfiles(ctx, ['alpha'], {
+    fetch: refuse403,
+    desktopFetch,
+    safeStoragePassword: pw,
+    findSession: () => null,
+    lock: false,
+    nowMs: NOW,
+  });
+  assert.deepStrictEqual(seenAuth, ['Bearer DT-ALPHA-LIVE']);
+  assert.strictEqual(out.alpha.status, 'ok');
+  assert.strictEqual(out.alpha.source, 'app-oauth');
+  assert.strictEqual(out.alpha.appLive, true);
+  assert.strictEqual(out.alpha.usage.sevenDay.pct, 68);
+  assert.strictEqual(fs.readFileSync(appauth.configPath(ctx), 'utf8'), liveCfgText, 'live config stays read-only');
+});
+
+test('readFallback: when desktop live token is absent or expired, falls back to the saved capture', async function () {
+  const ctx = makeCtx({ appDataDir: true, platform: 'darwin' });
+  profiles.write(ctx.configDir, {
+    name: 'alpha',
+    email: 'alpha@example.test',
+    oauthAccount: {
+      emailAddress: 'alpha@example.test',
+      accountUuid: '11111111-1111-1111-1111-111111111111',
+      organizationUuid: '22222222-2222-2222-2222-222222222222',
+    },
+  });
+  ctx.store.setProfile('alpha', blobOf('tok-alpha-dead', ['user:inference']));
+  fs.mkdirSync(ctx.appDataDir, { recursive: true });
+  fs.mkdirSync(path.dirname(appauth.profilePath(ctx, 'alpha')), { recursive: true });
+  const pw = 'safe-pw-test';
+
+  // Live config has an EXPIRED token for alpha.
+  fs.writeFileSync(
+    appauth.configPath(ctx),
+    JSON.stringify({
+      'dxt:allowlistLastUpdated:22222222-2222-2222-2222-222222222222': '2026-12-10T10:00:00Z',
+      'oauth:tokenCacheV2': encryptV10(
+        JSON.stringify({
+          '11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222:user:profile': {
+            token: 'DT-EXPIRED',
+            expiresAt: NOW - 1000,
+          },
+        }),
+        pw,
+      ),
+    }),
+  );
+  // Saved capture holds a valid token for alpha.
+  fs.writeFileSync(
+    appauth.profilePath(ctx, 'alpha'),
+    JSON.stringify({
+      'oauth:tokenCacheV2': encryptV10(
+        JSON.stringify({
+          '11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222:user:profile': {
+            token: 'DT-CAPTURE',
+            expiresAt: NOW + 3600e3,
+          },
+        }),
+        pw,
+      ),
+    }),
+  );
+
+  const seenAuth = [];
+  const r = await cs.readFallback(ctx, 'alpha', ctx.store.getProfile('alpha'), {
+    nowMs: NOW,
+    safeStoragePassword: pw,
+    desktopFetch: async function (url, opts) {
+      seenAuth.push(opts.headers.Authorization);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({ seven_day: { utilization: 33, resets_at: '2026-12-15T00:00:00Z' } }),
+      };
+    },
+    probeFetch: async () => assert.fail('probe not needed'),
+    ...noSession,
+  });
+  assert.deepStrictEqual(seenAuth, ['Bearer DT-CAPTURE']);
+  assert.strictEqual(r.source, 'app-oauth');
+  assert.strictEqual(r.appLive, undefined);
+  assert.strictEqual(r.usage.sevenDay.pct, 33);
 });

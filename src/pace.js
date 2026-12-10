@@ -46,6 +46,7 @@ import * as _history from './history.js';
 import * as _accountdir from './accountdir.js';
 import * as _dupcred from './dupcred.js';
 import * as _ledger from './ledger.js';
+import * as _claudesources from './claudesources.js';
 import { atomicWrite } from './fsutil.js';
 import { pidAlive } from './pid.js';
 
@@ -507,21 +508,29 @@ async function readAccounts(ctx, opts) {
       names.forEach(function (n) {
         const e = c[n];
         if (!e) return;
+        if (_usage.isForeignCacheEntry(ctx, n, e, { nowMs: nowMs, liveIdentity: opts.liveIdentity })) return;
         infos[n] = {
           status: e.status,
           usage: e.usage || null,
           lastGood: e.usage || e.lastGood || null,
           lastGoodAt: e.usage ? e.at : e.lastGoodAt,
           readAt: e.usage ? e.at : null,
+          source: e.source || null,
+          appLive: e.appLive === true,
+          reason: typeof e.reason === 'string' ? e.reason : null,
           cached: true,
         };
       });
     } else {
       infos = await _usage.usageForProfiles(ctx, names, {
         fetch: opts.fetch,
+        desktopFetch: opts.desktopFetch,
         probeFetch: opts.probeFetch,
         webFetch: opts.webFetch,
         findSession: opts.findSession,
+        safeStoragePassword: opts.safeStoragePassword,
+        liveIdentity: opts.liveIdentity,
+        liveFor: opts.liveFor,
         nowMs: nowMs,
         recordHistory: opts.recordHistory !== false,
       });
@@ -532,6 +541,12 @@ async function readAccounts(ctx, opts) {
     resets = opts.resets || _resetread.readCache(ctx);
   } catch {
     resets = {};
+  }
+  let csState = {};
+  try {
+    csState = opts.sourcesState || _claudesources.readState(ctx);
+  } catch {
+    csState = {};
   }
   let dups = null; // name -> duplicate-credential refusal (dupcred.refusals), read once
   return names.map(function (name) {
@@ -580,15 +595,51 @@ async function readAccounts(ctx, opts) {
       }
       duplicate = dups[name] ? name + ': ' + dups[name].reason : null;
     }
-    return {
+    const used = wk ? round(wk.pct) : null;
+    const left = used === null ? null : round(Math.max(0, 100 - used));
+    let unreadableReason = null;
+    if (used === null) {
+      const csEntry = csState && csState[name];
+      if (ls.unreadable) unreadableReason = ls.unreadable;
+      else if (info && info.status === 'label-mismatch') {
+        unreadableReason = info.reason || _usage.LABEL_MISMATCH_REASON;
+      } else if (info && typeof info.reason === 'string' && info.reason) {
+        unreadableReason = info.reason;
+      } else if (deadReason) {
+        unreadableReason = 'login dead: run `keyflip login ' + name + '`';
+      } else if (csEntry && csEntry.dead) {
+        unreadableReason = 'login dead: run `keyflip login ' + name + '`';
+      } else if (csEntry && csEntry.duplicateOf) {
+        unreadableReason =
+          'saved CLI login is the same token as ' + csEntry.duplicateOf + ': run `keyflip login ' + name + '`';
+      } else if (csEntry && csEntry.lastReason) {
+        unreadableReason = csEntry.lastReason;
+      } else if (login === 'long-lived') {
+        unreadableReason = 'long-lived token, usage unreadable';
+      } else if (info && info.reason && typeof info.reason === 'object' && (info.reason.message || info.reason.type)) {
+        unreadableReason = info.reason.message || info.reason.type;
+      } else {
+        const st = info && info.status;
+        if (st === 'expired') unreadableReason = 'login dead: run `keyflip login ' + name + '`';
+        else if (st === 'no-creds') unreadableReason = 'no saved CLI login';
+        else if (st === 'no-token') unreadableReason = 'no OAuth access token';
+        else if (st === 'unsupported') unreadableReason = 'unsupported for this sign-in kind';
+        else if (st === 'throttled') unreadableReason = 'usage endpoint rate-limited';
+        else if (st === 'keychain-unreadable') unreadableReason = (info && info.error) || 'keychain unreadable';
+        else unreadableReason = st || 'no usage reading';
+      }
+    }
+    const row = {
       account: name,
       runnable: opts.runnable ? opts.runnable(name) : login !== null && !deadReason && !duplicate,
       deadReason: deadReason || null,
       duplicate: duplicate,
-      unreadable: ls.unreadable || null,
+      unreadable: used === null ? unreadableReason : ls.unreadable || null,
+      keychainUnreadable: ls.unreadable || null,
       login: login,
       status: (info && info.status) || 'no reading',
-      used: wk ? round(wk.pct) : null,
+      used: used,
+      left: left,
       fiveHour: fh ? round(fh.pct) : null,
       fiveHourResetsAt: fh && fh.resetsAt ? fh.resetsAt : null,
       resetsAt: resetsAt,
@@ -603,6 +654,8 @@ async function readAccounts(ctx, opts) {
       readAt: readAt ? new Date(readAt).toISOString() : null,
       source: source,
     };
+    if (info && info.appLive === true) row.appLive = true;
+    return row;
   });
 }
 
@@ -679,6 +732,7 @@ function paceOne(r, o, s) {
     deadReason: r.deadReason || null,
     duplicate: r.duplicate || null,
     unreadable: r.unreadable || null,
+    keychainUnreadable: r.keychainUnreadable !== undefined ? r.keychainUnreadable : r.unreadable || null,
     login: r.login || null,
     used: r.used,
     left: r.used === null ? null : round(Math.max(0, 100 - r.used)),
@@ -712,9 +766,10 @@ function paceOne(r, o, s) {
   if (r.used === null || r.used === undefined) {
     // A one-year token carries no profile scope, so its usage endpoint cannot be read: say that.
     row.reason =
-      r.login === 'long-lived'
+      r.unreadable ||
+      (r.login === 'long-lived'
         ? 'long-lived token, usage unreadable'
-        : 'no usage reading (' + (r.status || 'unknown') + ')';
+        : 'no usage reading (' + (r.status || 'unknown') + ')');
     if (mark && mark.rests) {
       row.recommendation = 'rest';
       row.reason = mark.why;
@@ -842,7 +897,14 @@ function pick(rows, load, opts) {
   let best = null;
   let bestScore = -Infinity;
   rows.forEach(function (r) {
-    if (!r.runnable) return skipped.push(_accountdir.notRunnableReason(r));
+    if (!r.runnable)
+      return skipped.push(
+        _accountdir.notRunnableReason(
+          Object.prototype.hasOwnProperty.call(r, 'keychainUnreadable')
+            ? Object.assign({}, r, { unreadable: r.keychainUnreadable })
+            : r,
+        ),
+      );
     if (r.recommendation === 'rest') return skipped.push(r.account + ': rest (' + r.reason + ')');
     if (r.recommendation === 'unknown') return;
     const rate = st.rate && st.rate[r.account];
@@ -888,7 +950,14 @@ function eligible(rows, load, opts) {
   const ok = [];
   const skipped = [];
   rows.forEach(function (r) {
-    if (!r.runnable) return skipped.push(_accountdir.notRunnableReason(r));
+    if (!r.runnable)
+      return skipped.push(
+        _accountdir.notRunnableReason(
+          Object.prototype.hasOwnProperty.call(r, 'keychainUnreadable')
+            ? Object.assign({}, r, { unreadable: r.keychainUnreadable })
+            : r,
+        ),
+      );
     if (r.recommendation === 'rest') return skipped.push(r.account + ': rest (' + r.reason + ')');
     if (r.recommendation === 'unknown') return;
     const rate = st.rate && st.rate[r.account];
@@ -1279,14 +1348,17 @@ function renderText(p, opts) {
   opts = opts || {};
   const lines = [];
   p.accounts.forEach(function (r) {
-    const used = r.used === null ? '  ?' : String(Math.round(r.used)).padStart(3);
+    const usedCol =
+      r.used === null
+        ? 'unreadable: ' + (r.unreadable || r.reason || 'no reading')
+        : String(Math.round(r.used)).padStart(3) + '% used';
     lines.push(
       r.account.padEnd(16) +
         ' ' +
         bar(r.used, 20) +
         ' ' +
-        used +
-        '% used  reset in ' +
+        usedCol +
+        '  reset in ' +
         countdown(r.hoursToReset).padEnd(8) +
         ' burn ' +
         (r.burnPerHour === null ? '?' : r.burnPerHour + '%/h') +

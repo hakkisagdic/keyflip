@@ -460,3 +460,66 @@ test('quota --json without a desktop app has no desktopApp key (existing shape u
   await quotatable.runCli(ctx, [], { JSON_MODE: true, jsonOut: (o) => out.push(o) });
   assert.deepStrictEqual(Object.keys(out[0]), ['rows']);
 });
+
+test('quota: desktop app (live) renders source label and poisoned/label-mismatch rows show used: null with reason', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+  const usageMod = await import('../src/usage.js');
+  seedClaudeAccounts(ctx, ['alpha', 'beta']);
+  ctx.store.setProfile('beta', JSON.stringify({ claudeAiOauth: { accessToken: 'tok-beta' } }));
+
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.usage-cache.json'),
+    JSON.stringify({
+      alpha: {
+        at: nowMs - 30000,
+        status: 'ok',
+        source: 'app-oauth',
+        appLive: true,
+        usage: {
+          windows: [{ name: 'weekly', pct: 42, resetsAt: '2026-12-15T00:00:00.000Z', limiting: true }],
+        },
+      },
+      beta: {
+        at: nowMs - 30000,
+        status: 'ok',
+        source: 'headers',
+        fp: usageMod.tokenFp('tok-beta'),
+        usage: {
+          windows: [{ name: 'weekly', pct: 5, resetsAt: '2026-12-14T00:59:59.000Z', limiting: true }],
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+
+  const rowsLive = await quotatable.buildRows(ctx, { nowMs: nowMs, coverage: false });
+  const alphaRow = rowsLive.find((r) => r.tool === 'claude' && r.account === 'alpha' && r.pool === 'weekly');
+  assert.strictEqual(alphaRow.source, 'app-oauth');
+  assert.strictEqual(alphaRow.appLive, true);
+  assert.strictEqual(alphaRow.used, 42);
+  assert.match(quotatable.renderText(rowsLive), /desktop app \(live\)/);
+
+  // Now simulate alpha holding a poisoned cache entry written with beta's token fingerprint.
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.usage-cache.json'),
+    JSON.stringify({
+      alpha: {
+        at: nowMs - 30000,
+        status: 'ok',
+        source: 'headers',
+        fp: usageMod.tokenFp('tok-beta'),
+        usage: {
+          windows: [{ name: 'weekly', pct: 4, resetsAt: '2026-12-14T01:00:00.000Z', limiting: true }],
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const rowsPoison = await quotatable.buildRows(ctx, { nowMs: nowMs, coverage: false });
+  const poisonAlpha = rowsPoison.find((r) => r.tool === 'claude' && r.account === 'alpha');
+  assert.strictEqual(poisonAlpha.used, null);
+  assert.strictEqual(poisonAlpha.left, null);
+  assert.strictEqual(poisonAlpha.reason, 'unreadable (label does not match the live login)');
+});
