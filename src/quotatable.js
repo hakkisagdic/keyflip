@@ -42,6 +42,7 @@ const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 
 // Why a Claude account has no reading, in words a person can act on (never a guess at the numbers).
 const CLAUDE_STATUS_REASONS = {
+  'label-mismatch': _usage.LABEL_MISMATCH_REASON,
   'no-token':
     'the saved CLI login holds no OAuth access token (a long-lived token is inference-only and cannot read usage); `keyflip quota --live` tries the saved claude.ai browser session, else sign in fully once (keyflip add while signed in to it)',
   unsupported:
@@ -441,6 +442,9 @@ function makeRow(fields) {
         ? Math.max(0, Math.round(fields.ageSeconds))
         : null,
   };
+  if (fields.appLive === true) {
+    row.appLive = true;
+  }
   if (used === null && fields.reason) {
     row.reason = String(fields.reason);
   }
@@ -491,7 +495,7 @@ function sourceNote(ctx, rawName, deps) {
     const e = st && st[rawName];
     if (!e) return '';
     const parts = [];
-    if (e.dead) parts.push('the login is dead: run `keyflip login ' + rawName + '`');
+    if (e.dead) parts.push('login dead: run `keyflip login ' + rawName + '`');
     else if (e.duplicateOf)
       parts.push('its saved CLI login is the same token as ' + e.duplicateOf + ': run `keyflip login ' + rawName + '`');
     if (e.lastReason && !e.dead && !e.duplicateOf) parts.push(e.lastReason);
@@ -614,6 +618,7 @@ async function buildRows(ctx, deps) {
   }
 
   let claudeCache = null;
+  let liveInfos = null;
   let claudeErr = null;
   if (claudeAccounts.length > 0 || typeof deps.readClaudeUsage === 'function') {
     if (typeof deps.readClaudeUsage === 'function') {
@@ -623,11 +628,21 @@ async function buildRows(ctx, deps) {
         claudeErr = sanitizeReason((e && e.message) || e, ctx);
       }
     } else {
-      // --live: run the whole ladder first, so a login the usage endpoint refuses is read from the saved
-      // claude.ai session or the rate-limit headers, and the cache below carries the source
+      // --live: run the whole ladder first, so a login the usage endpoint refuses is read from the desktop
+      // app, saved claude.ai session or the rate-limit headers, and the cache below carries the source
       if (deps.live && ctx && ctx.store) {
         try {
-          await _usage.usageForProfiles(ctx, claudeAccounts, {});
+          liveInfos = await _usage.usageForProfiles(ctx, claudeAccounts, {
+            fetch: deps.fetch,
+            desktopFetch: deps.desktopFetch,
+            webFetch: deps.webFetch,
+            probeFetch: deps.probeFetch,
+            findSession: deps.findSession,
+            safeStoragePassword: deps.safeStoragePassword,
+            liveIdentity: deps.liveIdentity,
+            liveFor: deps.liveFor,
+            nowMs: nowMs,
+          });
         } catch {
           /* the cache read below still answers */
         }
@@ -655,18 +670,31 @@ async function buildRows(ctx, deps) {
   } else {
     claudeAccounts.forEach(function (rawName) {
       const account = sanitizeAccount(rawName, ctx);
-      const entry = claudeCache && claudeCache[rawName];
+      let entry = claudeCache && claudeCache[rawName];
+      if (entry && _usage.isForeignCacheEntry(ctx, rawName, entry, { nowMs: nowMs, liveIdentity: deps.liveIdentity })) {
+        entry = {
+          status: 'label-mismatch',
+          reason: _usage.LABEL_MISMATCH_REASON,
+          usage: null,
+          lastGood: null,
+        };
+      }
+      if (!entry && liveInfos && liveInfos[rawName]) {
+        entry = liveInfos[rawName];
+      }
       const resetFallback = cachedResetFor(ctx, rawName, resetMap, nowMs);
       const hasLiveUsage = !!(entry && entry.status === 'ok' && entry.usage);
       const usageObj = entry ? entry.usage || entry.lastGood || null : null;
       const atMs = entry
         ? hasLiveUsage && typeof entry.at === 'number'
           ? entry.at
-          : typeof entry.lastGoodAt === 'number'
-            ? entry.lastGoodAt
-            : typeof entry.at === 'number'
-              ? entry.at
-              : null
+          : hasLiveUsage && typeof entry.readAt === 'number'
+            ? entry.readAt
+            : typeof entry.lastGoodAt === 'number'
+              ? entry.lastGoodAt
+              : typeof entry.at === 'number'
+                ? entry.at
+                : null
         : null;
       // a reading the saved browser session or the rate-limit headers gave (claudesources.js) keeps its
       // own source, and is fresh for as long as that source is not asked again
@@ -710,6 +738,7 @@ async function buildRows(ctx, deps) {
               unit: 'pct',
               resetsAt: resetsAt,
               source: src,
+              appLive: !!(hasLiveUsage && src === 'app-oauth' && entry.appLive === true),
               ageSeconds: ageSecondsOf(atMs, nowMs),
             }),
           );
@@ -784,6 +813,7 @@ async function buildRows(ctx, deps) {
         if (!hadRecord) {
           const fbNote = sourceNote(ctx, rawName, deps);
           const reason =
+            (entry && typeof entry.reason === 'string' && entry.reason) ||
             (entry && entry.reason && (entry.reason.message || entry.reason.type)) ||
             (entry && entry.note) ||
             (entry && CLAUDE_STATUS_REASONS[entry.status]) ||
@@ -1384,7 +1414,8 @@ function renderText(rows) {
       const resetStr = fmtResetUtc(r.resetsAt);
       const resetPart = resetStr ? ', resets ' + resetStr : '';
       const ageStr = fmtAge(r.ageSeconds);
-      const metaParts = [r.source];
+      const srcLabel = r.source === 'app-oauth' && r.appLive ? 'desktop app (live)' : r.source;
+      const metaParts = [srcLabel];
       if (ageStr) metaParts.push(ageStr);
       if (r.used === null && r.reason) metaParts.push(r.reason);
       return head + usagePart + resetPart + ' (' + metaParts.join(', ') + ')';
@@ -1467,13 +1498,15 @@ async function readClaudeSources(ctx, opts) {
     accounts: names.map(function (n) {
       const i = infos[n] || {};
       const wins = i.usage ? _usage.windowsOf(i.usage) : [];
-      return {
+      const row = {
         account: n,
         status: i.status || 'unknown',
         source: i.usage ? i.source || 'oauth' : null,
         ageSeconds: typeof i.readAt === 'number' ? Math.max(0, Math.round((nowMs - i.readAt) / 1000)) : null,
         windows: wins.map((w) => ({ name: w.name, used: Number(w.pct.toFixed(2)), resetsAt: w.resetsAt || null })),
       };
+      if (i.usage && i.appLive === true) row.appLive = true;
+      return row;
     }),
     ownerSteps: steps.map((s) => ({ name: s.name, kind: s.kind, text: s.text, fix: s.fix })),
   };
@@ -1529,7 +1562,7 @@ async function runCli(ctx, rest, io) {
         (a.windows.length
           ? a.windows.map((w) => w.name + ' ' + w.used + '% used').join(', ') +
             ' (' +
-            a.source +
+            (a.source === 'app-oauth' && a.appLive ? 'desktop app (live)' : a.source) +
             ', ' +
             a.ageSeconds +
             's)'

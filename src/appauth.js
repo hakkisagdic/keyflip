@@ -835,6 +835,36 @@ function activeProfileName(ctx) {
   return null;
 }
 
+// Read-only decrypt of the desktop app's live config token cache (oauth:tokenCacheV2, then
+// oauth:tokenCache). Never writes config.json, never logs or prints any token or password.
+// -> { cache: object|null, note: string|null }
+function readLiveTokenCache(ctx) {
+  const cp = configPath(ctx);
+  if (!cp) return { cache: null, note: 'no desktop app config' };
+  const cfg = readJSON(cp);
+  if (!cfg) return { cache: null, note: 'no desktop app config' };
+  let blob = null;
+  if (typeof cfg['oauth:tokenCacheV2'] === 'string' && cfg['oauth:tokenCacheV2']) blob = cfg['oauth:tokenCacheV2'];
+  else if (typeof cfg['oauth:tokenCache'] === 'string' && cfg['oauth:tokenCache']) blob = cfg['oauth:tokenCache'];
+  if (!blob) return { cache: null, note: 'the desktop config holds no token cache' };
+  let text = null;
+  if (ctx && ctx.platform === 'win32') {
+    text = decryptAppBlobWin(ctx, blob);
+  } else {
+    const pw = getSafeStoragePassword(ctx);
+    if (!pw) return { cache: null, note: 'the desktop Safe Storage key was unavailable' };
+    text = decryptBlob(blob, pw);
+  }
+  if (!text) return { cache: null, note: 'the desktop token cache could not be decrypted' };
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return { cache: parsed, note: null };
+    return { cache: null, note: 'the desktop token cache could not be parsed' };
+  } catch {
+    return { cache: null, note: 'the desktop token cache could not be parsed' };
+  }
+}
+
 export {
   sameAccountEmail,
   profileForOrg,
@@ -842,6 +872,7 @@ export {
   applyFromProfile,
   signOutApp,
   activeProfileName,
+  readLiveTokenCache,
   hasProfile,
   detectActiveOrg,
   detectAppAccount,
