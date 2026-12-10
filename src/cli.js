@@ -14791,10 +14791,36 @@ async function cmdRun(ctx, rest) {
     }
   }
 
+  const rawWait = String(process.env.KEYFLIP_RUN_LOCK_WAIT_MS || '').trim();
+  const parsedWait = /^[0-9]+$/.test(rawWait) ? Number(rawWait) : NaN;
+  const waitMs =
+    isFinite(parsedWait) && rawWait !== '' ? Math.min(300000, Math.max(50, parsedWait)) : 30000;
   let dir;
-  await withLock(ctx, function () {
+  let prepLock;
+  try {
+    prepLock = await lock.acquire(ctx.configDir, { timeoutMs: waitMs });
+  } catch (e) {
+    if (lock.isBusy(e)) {
+      fail(lock.busyMessage('parallel session', e, { waitedMs: waitMs }));
+      process.exitCode = lock.EXIT_TEMPFAIL;
+      return;
+    }
+    throw e;
+  }
+  let prepOk = false;
+  try {
     dir = session.prepareSession(ctx, name, { share: !noShare, shareHistory: shareHistory });
-  });
+    prepOk = true;
+  } finally {
+    prepLock.release();
+    if (prepOk) {
+      try {
+        _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
+      } catch {
+        /* never break a mutation on versioning */
+      }
+    }
+  }
   const se = session.sessionEnv(ctx, dir);
   se.scrubbed.forEach(function (k) {
     print('  ⚠️ ignoring ' + k + ' for this session (it would override the account).');
@@ -14803,9 +14829,37 @@ async function cmdRun(ctx, rest) {
   logmod.log('run session: ' + name);
   const bin = process.env.KEYFLIP_CLAUDE_BIN || 'claude';
   const r = _child_process.spawnSync(bin, fwd, { stdio: 'inherit', env: se.env });
-  await withLock(ctx, function () {
-    if (session.syncBack(ctx, name)) print('  ↳ session token rotated — saved back to the profile.');
-  });
+  let syncLock = null;
+  try {
+    syncLock = await lock.acquire(ctx.configDir, { timeoutMs: waitMs });
+  } catch (e) {
+    if (lock.isBusy(e)) {
+      process.stderr.write(
+        style.warn('⚠️  ') +
+          'could not sync session token back (' +
+          lock.busyMessage('profile sync', e, { waitedMs: waitMs }) +
+          ')\n',
+      );
+    } else {
+      throw e;
+    }
+  }
+  if (syncLock) {
+    let syncOk = false;
+    try {
+      if (session.syncBack(ctx, name)) print('  ↳ session token rotated — saved back to the profile.');
+      syncOk = true;
+    } finally {
+      syncLock.release();
+      if (syncOk) {
+        try {
+          _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
+        } catch {
+          /* never break a mutation on versioning */
+        }
+      }
+    }
+  }
   if (r.error) return fail('could not launch ' + bin + ': ' + r.error.message);
   process.exitCode = typeof r.status === 'number' ? r.status : 1;
 }

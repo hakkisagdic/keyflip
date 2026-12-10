@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { makeCtx } from './helpers.js';
 import * as ls from '../src/limitswitch.js';
+import * as lock from '../src/lock.js';
 import * as pace from '../src/pace.js';
 import * as pacecli from '../src/pacecli.js';
 import * as profiles from '../src/profiles.js';
@@ -282,5 +283,74 @@ test('watch: a live reading at 100 % counts as exhausted; 99 % does not', async 
     }),
   );
   assert.strictEqual(at100.state, 'switched');
+  assert.deepStrictEqual(calls, ['late']);
+});
+
+test('switchInPlace and stop-failure hook defer cleanly when pace-pick lock is held; watch retries on next tick', async function () {
+  const ctx = seed(NAMES);
+  const calls = [];
+  const baseDeps = Object.assign(deps(), {
+    activeAccount: 'spent',
+    performSwitch: (c, n) => calls.push(n),
+    limitSignal: async () => ({
+      at: new Date(NOW - 60000).toISOString(),
+      resetsAt: new Date(NOW + DAY).toISOString(),
+      kind: 'seven_day',
+    }),
+  });
+
+  const held = await lock.acquire(ctx.configDir, { resource: 'pace-pick' });
+  try {
+    const t0 = Date.now();
+    const r = await ls.switchInPlace(
+      ctx,
+      { account: 'spent', text: "You've hit your weekly limit" },
+      Object.assign({}, baseDeps, { lockTimeoutMs: 150 }),
+    );
+    assert.ok(Date.now() - t0 < 3000, 'bounded by hook lock budget');
+    assert.deepStrictEqual(r, { ok: false, switched: false, deferred: true, reason: 'deferred: lock busy' });
+    assert.deepStrictEqual(calls, []);
+    assert.deepStrictEqual(pace.readState(ctx).spent, {});
+    assert.strictEqual(ledger.query(ctx, { since: '24h' }).length, 0);
+
+    let failed = null;
+    const io = {
+      print() {},
+      fail: (m) => {
+        failed = m;
+      },
+    };
+    const stderrBuf = [];
+    const stderr = { write: (s) => stderrBuf.push(String(s)) };
+    const stdin = JSON.stringify({ hook_event_name: 'StopFailure', error: "You've hit your weekly limit" });
+    const prevExit = process.exitCode;
+    try {
+      process.exitCode = undefined;
+      await pacecli.paceCli(ctx, ['hook', 'stop-failure'], io, {
+        env: { KEYFLIP_ACCOUNT: 'spent', KEYFLIP_SWITCH_ON_LIMIT: '1' },
+        stdin: stdin,
+        lockTimeoutMs: 150,
+        stderr: stderr,
+        limit: baseDeps,
+      });
+      assert.strictEqual(process.exitCode, undefined, 'hook keeps exit 0');
+    } finally {
+      process.exitCode = prevExit;
+    }
+    assert.strictEqual(failed, null);
+    assert.match(stderrBuf.join(''), /deferred: lock busy/);
+    assert.deepStrictEqual(calls, []);
+    assert.deepStrictEqual(pace.readState(ctx).spent, {});
+
+    const wr = await ls.watch(ctx, { nowMs: NOW, force: true }, Object.assign({}, baseDeps, { lockTimeoutMs: 150 }));
+    assert.strictEqual(wr.state, 'deferred');
+    assert.strictEqual(wr.deferred, true);
+    assert.ok(!fs.existsSync(path.join(ctx.configDir, 'limit-watch.json')), 'missed mark not marked handled');
+  } finally {
+    held.release();
+  }
+
+  const wr2 = await ls.watch(ctx, { nowMs: NOW, force: true }, baseDeps);
+  assert.strictEqual(wr2.state, 'switched');
   assert.deepStrictEqual(calls, ['late']);
 });

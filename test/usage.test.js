@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import * as usage from '../src/usage.js';
+import * as lock from '../src/lock.js';
 import { makeCtx } from './helpers.js';
 import * as _config from '../src/config.js';
 
@@ -214,4 +215,40 @@ test('usageForProfiles retains lastGood across transient 429/error but clears on
   });
   assert.strictEqual(r3.a.status, 'expired');
   assert.strictEqual(r3.a.lastGood, null, 'lastGood cleared on 401');
+});
+
+test('usageForProfiles degrades to pending with lastGood preserved when usage lock is held', async function () {
+  const ctx = makeCtx();
+  ctx.store.setProfile('a', blobWithToken('TOK-A'));
+  const NOW = 1800000000000;
+  let fetchCalls = 0;
+
+  const r1 = await usage.usageForProfiles(ctx, ['a'], {
+    fetch: apiFetch(25, 10),
+    nowMs: NOW,
+    cacheTtlMs: 1000,
+  });
+  assert.strictEqual(r1.a.status, 'ok');
+
+  const held = await lock.acquire(ctx.configDir, { resource: 'usage' });
+  let r2;
+  try {
+    r2 = await usage.usageForProfiles(ctx, ['a'], {
+      fetch: async function () {
+        fetchCalls++;
+        return { ok: true, json: async () => ({ five_hour: { utilization: 99 } }) };
+      },
+      nowMs: NOW + 5000,
+      cacheTtlMs: 1000,
+      lockTimeoutMs: 150,
+    });
+  } finally {
+    held.release();
+  }
+
+  assert.strictEqual(fetchCalls, 0, 'does not poll without the usage lock');
+  assert.strictEqual(r2.a.status, 'pending');
+  assert.strictEqual(r2.a.usage, null);
+  assert.ok(r2.a.lastGood, 'lastGood preserved on lock timeout');
+  assert.strictEqual(usage.headroom(r2.a.lastGood), 75);
 });
