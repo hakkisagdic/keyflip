@@ -1975,7 +1975,11 @@ const TOOLS = [
           'no conversation index yet: ask the user, then call keyflip_conv_index with confirm=true (or run `keyflip conv index`) — this tool never builds one on its own',
         );
       }
-      if (mode !== 'lexical' && !st.vectorChunks) {
+      const activeSp = (st.spaces || []).find(function (sp) {
+        return sp.searchActive;
+      });
+      const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
+      if (mode !== 'lexical' && !activeVecChunks) {
         if (mode === 'semantic')
           throw new Error(
             'no embeddings yet: mode=semantic needs keyflip_conv_index with embed=true, or use mode=lexical',
@@ -2007,6 +2011,7 @@ const TOOLS = [
       return {
         query: q,
         mode: r.mode || (r.semanticCoverage ? 'hybrid' : 'lexical'),
+        space: r.space || null,
         count: r.hits.length,
         collapsed: r.collapsed || 0,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
@@ -2081,7 +2086,11 @@ const TOOLS = [
           'no conversation index yet: ask the user, then call keyflip_conv_index with confirm=true (or run `keyflip conv index`)',
         );
       }
-      if (mode === 'semantic' && !st.vectorChunks)
+      const activeSp = (st.spaces || []).find(function (sp) {
+        return sp.searchActive;
+      });
+      const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
+      if (mode === 'semantic' && !activeVecChunks)
         throw new Error('no embeddings yet: pass embed=true to keyflip_conv_index, or use mode=lexical');
       const f = convFilters(args);
       const r = await _convindex.search(ctx, q, {
@@ -2108,6 +2117,7 @@ const TOOLS = [
       return {
         query: q,
         mode: r.mode || (r.semanticCoverage ? 'hybrid' : 'lexical'),
+        space: r.space || null,
         sources: (r.hits || []).map(function (h) {
           const s = { id: h.id, app: h.app || null, title: h.title, updatedAt: h.updatedAt || null, score: h.score };
           if (h.imageFiles) s.images = convImageRefs(ctx, h.imageFiles);
@@ -2166,7 +2176,7 @@ const TOOLS = [
     name: 'keyflip_conv_status',
     title: 'Conversation index status',
     description:
-      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, vector coverage, rolling embedRate/embedEta, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
+      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {

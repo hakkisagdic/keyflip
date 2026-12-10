@@ -73,6 +73,8 @@ const META_LOCK_STALE_MS = 30 * 1000;
 const META_LOCK_WAIT_MS = 5 * 1000;
 const EMBED_RATE_WINDOW_MS = 60 * 60 * 1000;
 const EMBED_RATE_MAX_BYTES = 64 * 1024;
+const DEFAULT_QWEN_QUERY_INSTRUCTION =
+  'Given a search query, retrieve relevant passages from past conversations that answer it.';
 
 // Rank fusion between the lexical (BM25) list and the semantic (vector) list.
 //
@@ -109,8 +111,32 @@ function buildLockPath(ctx) {
 function embedLockPath(ctx) {
   return path.join(dirOf(ctx), 'embed.lock');
 }
-function embedRatePath(ctx) {
-  return path.join(dirOf(ctx), 'embed-rate.jsonl');
+function embedRatePath(ctx, spaceHash) {
+  return spaceHash ? spaceRatePath(ctx, spaceHash) : path.join(dirOf(ctx), 'embed-rate.jsonl');
+}
+function spacesDir(ctx) {
+  return path.join(dirOf(ctx), 'spaces');
+}
+function spaceDir(ctx, hash) {
+  return path.join(spacesDir(ctx), hash);
+}
+function spaceVectorsDir(ctx, hash) {
+  return path.join(spaceDir(ctx, hash), 'vectors');
+}
+function spaceVectorPath(ctx, hash, id, dtype) {
+  return path.join(spaceVectorsDir(ctx, hash), keyOf(id) + (dtype === 'f16' ? '.f16' : '.f32'));
+}
+function spaceVecPath(ctx, hash) {
+  return path.join(spaceDir(ctx, hash), 'vec.json');
+}
+function spaceVecLockPath(ctx, hash) {
+  return path.join(spaceDir(ctx, hash), 'vec.lock');
+}
+function spaceRatePath(ctx, hash) {
+  return path.join(spaceDir(ctx, hash), 'embed-rate.jsonl');
+}
+function spaceRawJournalPath(rctx, hash) {
+  return path.join(spaceDir(rctx, hash), 'embed.journal');
 }
 function chunksDir(ctx) {
   return path.join(dirOf(ctx), 'chunks');
@@ -195,7 +221,48 @@ function reclaimLockFile(file, expectedRaw) {
   }
 }
 
-function withMetaLock(ctx, opts, fn) {
+function privateDir(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    /* best-effort (Windows) */
+  }
+}
+
+function ensureSpaceDirs(lctx, hash) {
+  privateDir(dirOf(lctx));
+  privateDir(spacesDir(lctx));
+  privateDir(spaceDir(lctx, hash));
+  privateDir(spaceVectorsDir(lctx, hash));
+}
+
+function listSpaceDirs(lctx) {
+  let entries;
+  try {
+    entries = fs.readdirSync(spacesDir(lctx), { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((d) => d.isDirectory() && /^[0-9a-f]{16}$/.test(d.name))
+    .map((d) => d.name)
+    .sort();
+}
+
+function readSpaceVec(lctx, hash) {
+  try {
+    const doc = JSON.parse(fs.readFileSync(spaceVecPath(lctx, hash), 'utf8'));
+    if (doc && typeof doc === 'object' && doc.rows && typeof doc.rows === 'object' && !Array.isArray(doc.rows)) {
+      return doc;
+    }
+  } catch {
+    /* no space vec.json yet */
+  }
+  return null;
+}
+
+function withLockFile(file, opts, fn) {
   if (typeof opts === 'function') {
     fn = opts;
     opts = {};
@@ -203,15 +270,15 @@ function withMetaLock(ctx, opts, fn) {
   opts = opts || {};
   const waitMs = typeof opts.timeoutMs === 'number' && opts.timeoutMs >= 0 ? opts.timeoutMs : META_LOCK_WAIT_MS;
   const deadline = Date.now() + waitMs;
-  const file = metaLockPath(ctx);
+  const dir = path.dirname(file);
   try {
-    fs.mkdirSync(dirOf(ctx), { recursive: true });
+    fs.mkdirSync(dir, { recursive: true });
   } catch {
     /* best-effort */
   }
   const token = makeLockToken();
   const startedMs = Date.now();
-  function refreshMetaLock() {
+  function refreshLock() {
     try {
       const now = Date.now();
       _fsutil.atomicWrite(
@@ -245,7 +312,7 @@ function withMetaLock(ctx, opts, fn) {
       if (!e || e.code !== 'EEXIST') {
         if (Date.now() >= deadline) break;
         try {
-          fs.mkdirSync(dirOf(ctx), { recursive: true });
+          fs.mkdirSync(dir, { recursive: true });
         } catch {
           /* ignore */
         }
@@ -276,11 +343,11 @@ function withMetaLock(ctx, opts, fn) {
       }
     }
   }
-  // Never run the critical section unlocked: if meta.lock could not be acquired within the
-  // deadline, skip the write rather than risking a lockless overwrite of meta.json.
+  // Never run the critical section unlocked: if the lock could not be acquired within the
+  // deadline, skip the write rather than risking a lockless overwrite.
   if (!acquired) return { acquired: false, skipped: true };
   try {
-    return { acquired: true, value: fn(refreshMetaLock) };
+    return { acquired: true, value: fn(refreshLock) };
   } finally {
     let rawText = null;
     try {
@@ -291,6 +358,17 @@ function withMetaLock(ctx, opts, fn) {
       /* ignore */
     }
   }
+}
+
+function withMetaLock(ctx, opts, fn) {
+  return withLockFile(metaLockPath(ctx), opts, fn);
+}
+
+function withSpaceVecLock(lctx, hash, opts, fn) {
+  privateDir(dirOf(lctx));
+  privateDir(spacesDir(lctx));
+  privateDir(spaceDir(lctx, hash));
+  return withLockFile(spaceVecLockPath(lctx, hash), opts, fn);
 }
 
 function countStats(sources) {
@@ -425,22 +503,24 @@ function metaReplacer(k, v) {
 // meta.json as `JSON.stringify(meta, replacer, 2) + '\n'` would write it, byte for byte, but one
 // source row at a time: with tens of thousands of rows the one-shot stringify allocated several
 // times the file's size at once, which is exactly the spike the memory guard trips over.
-function* metaPieces(meta) {
+function* streamMapFieldPieces(doc, mapKey, replacer) {
   const indent = (text, pad) => text.replace(/\n/g, '\n' + pad);
+  const useReplacer = typeof replacer === 'function' ? replacer : null;
   let first = true;
   yield '{';
-  for (const k of Object.keys(meta)) {
-    const v = metaReplacer(k, meta[k]);
+  for (const k of Object.keys(doc)) {
+    const v = useReplacer ? useReplacer(k, doc[k]) : doc[k];
     if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
     yield (first ? '\n  ' : ',\n  ') + JSON.stringify(k) + ': ';
     first = false;
-    if (k !== 'sources' || !v || typeof v !== 'object' || Array.isArray(v)) {
-      yield indent(JSON.stringify(v, metaReplacer, 2), '  ');
+    if (k !== mapKey || !v || typeof v !== 'object' || Array.isArray(v)) {
+      yield indent(JSON.stringify(v, useReplacer, 2), '  ');
       continue;
     }
     let opened = false;
     for (const id of Object.keys(v)) {
-      const rowText = JSON.stringify(metaReplacer(id, v[id]), metaReplacer, 2);
+      const val = useReplacer ? useReplacer(id, v[id]) : v[id];
+      const rowText = JSON.stringify(val, useReplacer, 2);
       if (rowText === undefined) continue;
       yield (opened ? ',\n    ' : '{\n    ') + JSON.stringify(id) + ': ' + indent(rowText, '    ');
       opened = true;
@@ -448,6 +528,69 @@ function* metaPieces(meta) {
     yield opened ? '\n  }' : '{}';
   }
   yield first ? '}\n' : '\n}\n';
+}
+
+function metaPieces(meta) {
+  return streamMapFieldPieces(meta, 'sources', metaReplacer);
+}
+
+function spaceVecPieces(doc) {
+  return streamMapFieldPieces(doc, 'rows', null);
+}
+
+function writeSpaceVec(lctx, hash, spaceInfo, updates, opts) {
+  opts = opts || {};
+  ensureSpaceDirs(lctx, hash);
+  const lockRes = withSpaceVecLock(lctx, hash, { timeoutMs: opts.timeoutMs }, function () {
+    const existing = readSpaceVec(lctx, hash);
+    const doc = existing || {
+      space: hash,
+      model: (spaceInfo && spaceInfo.model) || '',
+      host: (spaceInfo && spaceInfo.host) || '',
+      url: (spaceInfo && spaceInfo.url) || '',
+      dims: (spaceInfo && spaceInfo.dims) || 0,
+      remote: !!(spaceInfo && spaceInfo.remote),
+      rows: Object.create(null),
+    };
+    if (spaceInfo) {
+      if (spaceInfo.model) doc.model = spaceInfo.model;
+      if (spaceInfo.host) doc.host = spaceInfo.host;
+      if (spaceInfo.url) doc.url = spaceInfo.url;
+      if (typeof spaceInfo.dims === 'number') doc.dims = spaceInfo.dims;
+      if (typeof spaceInfo.remote === 'boolean') doc.remote = spaceInfo.remote;
+      if (spaceInfo.dtype) doc.dtype = spaceInfo.dtype;
+    }
+    if (updates instanceof Map) {
+      updates.forEach((val, id) => {
+        if (val === null) delete doc.rows[id];
+        else if (val !== undefined) doc.rows[id] = val;
+      });
+    } else if (updates && typeof updates === 'object') {
+      Object.keys(updates).forEach((id) => {
+        const val = updates[id];
+        if (val === null) delete doc.rows[id];
+        else if (val !== undefined) doc.rows[id] = val;
+      });
+    }
+    _fsutil.atomicWriteChunks(spaceVecPath(lctx, hash), spaceVecPieces(doc), 0o600);
+  });
+  return lockRes.acquired;
+}
+
+// TODO(FAB-3557): when rescrub drops a source's vectors, call dropSourceVectorsAllSpaces() so every space store is cleared.
+function dropSourceVectorsAllSpaces(lctx, id) {
+  for (const hash of listSpaceDirs(lctx)) {
+    try {
+      fs.rmSync(spaceVectorPath(lctx, hash, id, 'f32'), { force: true });
+      fs.rmSync(spaceVectorPath(lctx, hash, id, 'f16'), { force: true });
+    } catch {
+      /* best-effort */
+    }
+    const doc = readSpaceVec(lctx, hash);
+    if (doc && doc.rows && Object.prototype.hasOwnProperty.call(doc.rows, id)) {
+      writeSpaceVec(lctx, hash, null, new Map([[id, null]]));
+    }
+  }
 }
 
 function emptyMeta() {
@@ -692,12 +835,12 @@ function releaseBuildLock(ctx, expectedToken) {
   }
 }
 
-function recordEmbedBatch(ctx, count, nowMs) {
+function recordEmbedBatch(ctx, count, nowMs, spaceHash) {
   if (!(count > 0)) return;
   const t = typeof nowMs === 'number' && Number.isFinite(nowMs) ? Math.floor(nowMs) : Date.now();
   const n = Math.floor(count);
   const line = JSON.stringify({ t: t, n: n }) + '\n';
-  const file = embedRatePath(ctx);
+  const file = embedRatePath(ctx, spaceHash);
   try {
     let size = -1;
     try {
@@ -706,7 +849,8 @@ function recordEmbedBatch(ctx, count, nowMs) {
       size = -1;
     }
     if (size < 0 || size + Buffer.byteLength(line) <= EMBED_RATE_MAX_BYTES) {
-      fs.mkdirSync(dirOf(ctx), { recursive: true });
+      if (spaceHash) ensureSpaceDirs(ctx, spaceHash);
+      else fs.mkdirSync(dirOf(ctx), { recursive: true });
       fs.appendFileSync(file, line, { encoding: 'utf8', mode: 0o600 });
       return;
     }
@@ -736,12 +880,12 @@ function recordEmbedBatch(ctx, count, nowMs) {
   }
 }
 
-function readEmbedRate(ctx, nowMs) {
+function readEmbedRate(ctx, nowMs, spaceHash) {
   const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
   const cutoff = now - EMBED_RATE_WINDOW_MS;
   let raw;
   try {
-    raw = fs.readFileSync(embedRatePath(ctx), 'utf8');
+    raw = fs.readFileSync(embedRatePath(ctx, spaceHash), 'utf8');
   } catch {
     return 0;
   }
@@ -1178,27 +1322,108 @@ function isLoopback(url) {
   }
 }
 
-function spaceOf(opts, ctx) {
-  const env = (ctx && ctx.env) || process.env || {};
-  const url = (opts && opts.url) || env.KEYFLIP_EMBED_URL || _embed.defaultUrl();
-  const model = (opts && opts.model) || env.KEYFLIP_EMBED_MODEL || _embed.defaultModel();
+function cfgGet(ctx, key, fallback) {
+  if (!ctx || !ctx.configDir) return fallback;
+  try {
+    return _config.get(ctx, key);
+  } catch {
+    return fallback;
+  }
+}
+
+function queryInstructionFor(ctx, model, opts) {
+  if (opts && typeof opts.queryInstruction === 'string' && opts.queryInstruction.length > 0) {
+    return opts.queryInstruction;
+  }
+  const cfgInst = cfgGet(ctx, 'conv.queryInstruction', '');
+  if (typeof cfgInst === 'string' && cfgInst.length > 0) return cfgInst;
+  if (String(model || '').indexOf('Qwen3-VL-Embedding') !== -1) return DEFAULT_QWEN_QUERY_INSTRUCTION;
+  return '';
+}
+
+function spaceHashFor(url, model, dims) {
+  const hashInput = dims > 0 ? String(url) + '\0' + String(model) + '\0' + String(dims) : String(url) + '\0' + String(model);
+  return crypto.createHash('sha1').update(hashInput).digest('hex').slice(0, 16);
+}
+
+function hostOfUrl(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return 'invalid';
+  }
+}
+
+function buildSpaceOf(ctx, opts) {
+  const hasCtxEnv = !!(ctx && ctx.env);
+  const env = hasCtxEnv ? ctx.env : process.env || {};
+  const url =
+    (opts && opts.url) ||
+    env.KEYFLIP_EMBED_URL ||
+    cfgGet(ctx, 'conv.embedUrl', '') ||
+    (hasCtxEnv ? _embed.DEFAULT_URL : _embed.defaultUrl());
+  const model =
+    (opts && opts.model) ||
+    env.KEYFLIP_EMBED_MODEL ||
+    cfgGet(ctx, 'conv.embedModel', '') ||
+    (hasCtxEnv ? _embed.DEFAULT_MODEL : _embed.defaultModel());
+  const rawDims =
+    opts && typeof opts.dims === 'number'
+      ? opts.dims
+      : opts && typeof opts.dimensions === 'number'
+        ? opts.dimensions
+        : cfgGet(ctx, 'conv.embedDims', 0);
+  const dims = Number.isInteger(rawDims) && rawDims > 0 ? rawDims : 0;
   return {
-    hash: crypto
-      .createHash('sha1')
-      .update(url + '\0' + model)
-      .digest('hex')
-      .slice(0, 16),
+    hash: spaceHashFor(url, model, dims),
+    url: url,
     urlHash: crypto.createHash('sha1').update(url).digest('hex').slice(0, 12),
-    host: (function () {
-      try {
-        return new URL(url).host;
-      } catch {
-        return 'invalid';
-      }
-    })(),
+    host: hostOfUrl(url),
     model: model,
+    dims: dims,
     remote: !isLoopback(url),
+    queryInstruction: queryInstructionFor(ctx, model, opts),
   };
+}
+
+function spaceOf(opts, ctx) {
+  return buildSpaceOf(ctx, opts);
+}
+
+function legacySpaceHashOf(lctx, meta, fallbackMeta) {
+  if (meta && meta.embedding && meta.embedding.space) return meta.embedding.space;
+  if (meta && meta.sources) {
+    for (const id of Object.keys(meta.sources)) {
+      const s = meta.sources[id];
+      if (s && s.vec && s.vec.space) return s.vec.space;
+    }
+  }
+  if (fallbackMeta && fallbackMeta.embedding && fallbackMeta.embedding.space) return fallbackMeta.embedding.space;
+  return null;
+}
+
+function isLegacyBuildTarget(lctx, meta, space, fallbackMeta) {
+  if (fs.existsSync(spaceVecPath(lctx, space.hash))) return false;
+  const leg = legacySpaceHashOf(lctx, meta, fallbackMeta);
+  return !leg || leg === space.hash;
+}
+
+function resolveLegacySpaceUrl(emb, buildSpace) {
+  if (emb && emb.url) return emb.url;
+  if (emb && buildSpace && emb.space === buildSpace.hash && buildSpace.url) return buildSpace.url;
+  const model = (emb && emb.model) || _embed.DEFAULT_MODEL;
+  const dims = (emb && emb.dims) || 0;
+  const candidates = [_embed.DEFAULT_URL];
+  if (emb && emb.host && emb.host !== 'invalid') {
+    candidates.push('http://' + emb.host + '/api/embed', 'https://' + emb.host + '/api/embed');
+  }
+  for (const cand of candidates) {
+    if (emb && emb.space && spaceHashFor(cand, model, dims) === emb.space) return cand;
+  }
+  if (emb && emb.host && emb.host !== 'invalid') {
+    return (emb.remote ? 'https://' : 'http://') + emb.host + '/api/embed';
+  }
+  return _embed.DEFAULT_URL;
 }
 
 function safeForEmbedding(text, space) {
@@ -1318,6 +1543,37 @@ function vectorFileOk(ctx, id, vec) {
   }
 }
 
+function spaceVectorFileOk(lctx, hash, id, row, dtype) {
+  if (!row || !row.dim || !row.count) return false;
+  const bpe = dtype === 'f16' ? 2 : 4;
+  try {
+    const sz = fs.statSync(spaceVectorPath(lctx, hash, id, dtype)).size;
+    return dtype === 'f16' ? sz >= row.dim * row.count * bpe : sz === row.dim * row.count * bpe;
+  } catch {
+    return false;
+  }
+}
+
+function loadSpaceVectors(lctx, hash, id, row, dtype) {
+  if (!row || !row.dim || !row.count) return null;
+  const file = spaceVectorPath(lctx, hash, id, dtype);
+  if (dtype === 'f16') {
+    let buf;
+    try {
+      buf = fs.readFileSync(file);
+    } catch {
+      return null;
+    }
+    if (buf.length < row.dim * row.count * 2) return null;
+    return decodeF16(buf.subarray(0, row.dim * row.count * 2));
+  }
+  const buf = readVectorFile(file, row.dim, row.count);
+  if (!buf) return null;
+  return buf.byteOffset % 4 === 0
+    ? new Float32Array(buf.buffer, buf.byteOffset, row.dim * row.count)
+    : new Float32Array(buf);
+}
+
 async function pauseAtLeast(ms) {
   const wallStart = Date.now();
   const monoTarget = performance.now() + ms;
@@ -1335,12 +1591,15 @@ function embedPauseOf(opts) {
   return opts && opts.embedPauseMs > 0 ? Math.max(0, Math.min(60000, Math.floor(Number(opts.embedPauseMs)))) : 0;
 }
 
-async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
+async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, target) {
   // A source with no chunks on disk has nothing to embed. Never record it as vectorized:
   // doing so used to leave a 0-byte vector file and a meta row claiming "embedded", which
   // hid the real problem (missing/torn chunk file) behind a healthy-looking count.
   if (!chunks.length) return null;
-  const file = vectorPath(ctx, id);
+  const isLegacy = !target || target.isLegacy !== false;
+  const spaceHash = isLegacy ? null : target.spaceHash || space.hash;
+  if (!isLegacy) ensureSpaceDirs(ctx, spaceHash);
+  const file = isLegacy ? vectorPath(ctx, id) : spaceVectorPath(ctx, spaceHash, id, 'f32');
   const slotBufs = new Array(chunks.length);
   const needIndices = [];
   let dim = (prev && prev.vec && prev.vec.dim) || 0;
@@ -1400,6 +1659,13 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
     phase: 'embed',
     message: 'embedding paused (keyflip conv index --resume)',
   });
+  const docEmbedOpts = {
+    url: space.url,
+    model: space.model,
+    post: opts && opts.post,
+    timeoutMs: opts && opts.timeoutMs,
+  };
+  if (space.dims > 0) docEmbedOpts.dimensions = space.dims;
   const fresh = [];
   for (let i = 0; i < need.length; i += batchSize) {
     if (guard) guard.assertOk();
@@ -1414,7 +1680,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
     for (let attempt = 1; attempt <= 3; attempt++) {
       if (embedPaused(ctx)) throw new GuardStop(pausedStop());
       try {
-        got = await _embed.embed(batch, opts);
+        got = await _embed.embed(batch, docEmbedOpts);
         lastErr = null;
         break;
       } catch (e) {
@@ -1434,7 +1700,12 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
         throw new Error('embedding dimension changed mid-build (' + v.length + ' vs ' + dim + ')');
       fresh.push(v);
     });
-    recordEmbedBatch(ctx, batch.length, opts && typeof opts.clock === 'function' ? opts.clock() : Date.now());
+    recordEmbedBatch(
+      ctx,
+      batch.length,
+      opts && typeof opts.clock === 'function' ? opts.clock() : Date.now(),
+      isLegacy ? null : spaceHash,
+    );
     if (opts && opts.onProgress)
       opts.onProgress({
         phase: 'embed-chunks',
@@ -1597,6 +1868,7 @@ function forget(ctx, ref, opts) {
     e.code = 'CONV_INDEX_BUSY';
     throw e;
   }
+  dropSourceVectorsAllSpaces(ctx, id);
   plan.removed = true;
   return plan;
 }
@@ -2180,6 +2452,7 @@ async function runEmbedPhase({
   next,
   baselineSources,
   space,
+  isLegacy,
   guard,
   pacer,
   report,
@@ -2195,12 +2468,25 @@ async function runEmbedPhase({
     model: space.model,
     host: space.host,
     remote: space.remote,
+    dims: space.dims || 0,
+    isLegacy: !!isLegacy,
     error: null,
     sources: 0,
     chunks: 0,
     reembeddedChunks: 0,
     remainingSources: 0,
   };
+  const spaceDoc = isLegacy ? null : readSpaceVec(ctx, space.hash);
+  const spaceRows = spaceDoc && spaceDoc.rows ? spaceDoc.rows : Object.create(null);
+  const pendingSpaceUpdates = new Map();
+  function flushSpaceUpdates() {
+    if (isLegacy || !pendingSpaceUpdates.size) return true;
+    const ok = writeSpaceVec(ctx, space.hash, space, pendingSpaceUpdates, {
+      timeoutMs: opts.metaLockTimeoutMs,
+    });
+    if (ok) pendingSpaceUpdates.clear();
+    return ok;
+  }
   // Normal builds embed newest first so active chats become searchable right away; `--embed-only`
   // works through existing pending rows oldest first.
   const candidates = Object.keys(next)
@@ -2211,8 +2497,19 @@ async function runEmbedPhase({
         if (!(entry.chunks > 0)) return false;
         if (opts.apps && opts.apps.length && !matchesApps(entry, opts.apps)) return false;
       }
-      const needVec = !entry.vec || entry.vec.space !== space.hash || entry.vec.count !== entry.chunks;
-      return needVec || !vectorFileOk(ctx, id, entry.vec);
+      if (isLegacy) {
+        const needVec = !entry.vec || entry.vec.space !== space.hash || entry.vec.count !== entry.chunks;
+        return needVec || !vectorFileOk(ctx, id, entry.vec);
+      }
+      const sRow = spaceRows[id];
+      const hashesOk =
+        sRow &&
+        Array.isArray(sRow.chunkHashes) &&
+        Array.isArray(entry.chunkHashes) &&
+        sRow.chunkHashes.length === entry.chunkHashes.length &&
+        sRow.chunkHashes.every((h, idx) => h === entry.chunkHashes[idx]);
+      const needVec = !sRow || sRow.count !== entry.chunks || !hashesOk;
+      return needVec || !spaceVectorFileOk(ctx, space.hash, id, sRow, 'f32');
     })
     .sort((a, b) => {
       if (oldestFirst) {
@@ -2303,22 +2600,41 @@ async function runEmbedPhase({
             entry.chunks = chunks.length;
             entry.chunkHashes = diskHashes;
             entry.hash = null;
-            entry.vec = null;
-            try {
-              fs.rmSync(vectorPath(ctx, id), { force: true }); // stale: it described other chunks
-            } catch {
-              /* best-effort */
+            if (isLegacy) {
+              entry.vec = null;
+              try {
+                fs.rmSync(vectorPath(ctx, id), { force: true }); // stale: it described other chunks
+              } catch {
+                /* best-effort */
+              }
+            } else {
+              try {
+                fs.rmSync(spaceVectorPath(ctx, space.hash, id, 'f32'), { force: true });
+              } catch {
+                /* best-effort */
+              }
+              delete spaceRows[id];
+              pendingSpaceUpdates.set(id, null);
             }
             if (chunks.length) writeTokens(ctx, id, chunks);
             else dropTokens(ctx, id);
             report.rechunk = (report.rechunk || 0) + 1;
           }
           try {
-            const prev = Object.assign({}, entry, {
-              vec: entry._oldVec || entry.vec,
-              chunkHashes: entry._oldHashes || entry.chunkHashes,
+            const sRow = isLegacy ? null : spaceRows[id];
+            const prev = isLegacy
+              ? Object.assign({}, entry, {
+                  vec: entry._oldVec || entry.vec,
+                  chunkHashes: entry._oldHashes || entry.chunkHashes,
+                })
+              : {
+                  vec: sRow ? { space: space.hash, dim: sRow.dim, count: sRow.count } : null,
+                  chunkHashes: sRow ? sRow.chunkHashes : null,
+                };
+            const vec = await embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, {
+              isLegacy: isLegacy,
+              spaceHash: space.hash,
             });
-            const vec = await embedSource(ctx, id, chunks, prev, space, opts, guard, pacer);
             if (vec) {
               const newlyEmbedded = typeof vec._embeddedChunks === 'number' ? vec._embeddedChunks : chunks.length;
               delete vec._embeddedChunks;
@@ -2329,20 +2645,39 @@ async function runEmbedPhase({
               const stillMatches =
                 afterChunks.length === diskHashes.length && afterChunks.every((c, idx) => c.h === diskHashes[idx]);
               if (!stillMatches) {
-                try {
-                  fs.rmSync(vectorPath(ctx, id), { force: true });
-                } catch {
-                  /* best-effort */
-                }
-                const diskMeta = readMeta(ctx);
-                if (diskMeta && diskMeta.sources && diskMeta.sources[id]) {
-                  next[id] = diskMeta.sources[id];
+                if (isLegacy) {
+                  try {
+                    fs.rmSync(vectorPath(ctx, id), { force: true });
+                  } catch {
+                    /* best-effort */
+                  }
+                  const diskMeta = readMeta(ctx);
+                  if (diskMeta && diskMeta.sources && diskMeta.sources[id]) {
+                    next[id] = diskMeta.sources[id];
+                  } else {
+                    entry.vec = null;
+                  }
                 } else {
-                  entry.vec = null;
+                  try {
+                    fs.rmSync(spaceVectorPath(ctx, space.hash, id, 'f32'), { force: true });
+                  } catch {
+                    /* best-effort */
+                  }
                 }
                 continue;
               }
-              entry.vec = vec;
+              if (isLegacy) {
+                entry.vec = vec;
+              } else {
+                const spaceRow = {
+                  dim: vec.dim,
+                  count: vec.count,
+                  chunkHashes: diskHashes,
+                  at: (ctx.now && ctx.now()) || new Date().toISOString(),
+                };
+                spaceRows[id] = spaceRow;
+                pendingSpaceUpdates.set(id, spaceRow);
+              }
               report.embedded++;
               report.embedding.sources++;
               report.embedding.chunks += chunks.length;
@@ -2350,12 +2685,16 @@ async function runEmbedPhase({
               sinceFlush++;
               const nowMs = Date.now();
               if (sinceFlush >= EMBED_CHECKPOINT_SOURCES || nowMs - lastFlushMs >= EMBED_CHECKPOINT_MS) {
-                writeMeta(ctx, snapshotMeta(), {
-                  checkpoint: true,
-                  baseline: embedBaseline,
-                  removedIds: removedIds,
-                  metaLockTimeoutMs: opts.metaLockTimeoutMs,
-                });
+                if (isLegacy) {
+                  writeMeta(ctx, snapshotMeta(), {
+                    checkpoint: true,
+                    baseline: embedBaseline,
+                    removedIds: removedIds,
+                    metaLockTimeoutMs: opts.metaLockTimeoutMs,
+                  });
+                } else {
+                  flushSpaceUpdates();
+                }
                 writeEmbedLock(ctx, {
                   pid: process.pid,
                   token: lockRes.token,
@@ -2393,6 +2732,12 @@ async function runEmbedPhase({
           consecutiveFails = 0;
         }
       } finally {
+        if (!isLegacy && pendingSpaceUpdates.size && !flushSpaceUpdates()) {
+          report.ok = false;
+          const lockErr = 'vec.json write skipped (vec.lock busy)';
+          report.errors.push({ path: spaceVecPath(ctx, space.hash), app: 'conv-index', error: lockErr });
+          if (report.embedding && !report.embedding.error) report.embedding.error = lockErr;
+        }
         releaseEmbedLock(ctx, lockRes.token);
       }
       if (!report.embedding.paused) {
@@ -2403,7 +2748,7 @@ async function runEmbedPhase({
   if (report.embedding && report.embedding.paused && typeof writeScanPaused === 'function') {
     writeScanPaused();
   }
-  return { didEmbedPass: didEmbedPass, embedBaseline: embedBaseline };
+  return { didEmbedPass: didEmbedPass, embedBaseline: embedBaseline, isLegacy: isLegacy };
 }
 
 async function buildRun(ctx, opts, box) {
@@ -2535,18 +2880,22 @@ async function buildRun(ctx, opts, box) {
     Object.keys(meta.sources).forEach((id) => {
       if (meta.sources[id]) next[id] = Object.assign({}, meta.sources[id]);
     });
+    const isLegacy = isLegacyBuildTarget(ctx, meta, space);
     const removedIds = new Set();
     const snapshotMeta = () => ({
       schemaVersion: SCHEMA_VERSION,
       builtAt: meta.builtAt || (ctx.now && ctx.now()) || new Date().toISOString(),
-      embedding: report.embedding
-        ? {
-            space: report.embedding.space,
-            model: report.embedding.model,
-            host: report.embedding.host,
-            remote: report.embedding.remote,
-          }
-        : meta.embedding || null,
+      embedding:
+        isLegacy && report.embedding
+          ? {
+              space: report.embedding.space,
+              model: report.embedding.model,
+              host: report.embedding.host,
+              remote: report.embedding.remote,
+              url: space.url,
+              dims: space.dims || 0,
+            }
+          : meta.embedding || null,
       candidateSources: meta.candidateSources != null ? meta.candidateSources : Object.keys(next).length,
       truncated: meta.truncated || 0,
       profanitySig: meta.profanitySig || null,
@@ -2563,6 +2912,7 @@ async function buildRun(ctx, opts, box) {
       next: next,
       baselineSources: meta.sources,
       space: space,
+      isLegacy: isLegacy,
       guard: guard,
       pacer: pacer,
       report: report,
@@ -2582,7 +2932,7 @@ async function buildRun(ctx, opts, box) {
       delete next[id]._oldVec;
     });
     const built = snapshotMeta();
-    if (didEmbedPass) {
+    if (didEmbedPass && isLegacy) {
       const finalWrote = writeMeta(ctx, built, {
         checkpoint: true,
         baseline: embedBaseline,
@@ -2912,7 +3262,8 @@ async function buildRun(ctx, opts, box) {
       next[prev.id] = Object.assign({}, prev, accounts.fields(prev));
     }
   }
-  const space = wantEmbed ? spaceOf(opts, ctx) : null;
+  const space = wantEmbed ? buildSpaceOf(ctx, opts) : null;
+  const isLegacy = space ? isLegacyBuildTarget(ctx, meta, space) : false;
   if (pacer) guard.setNote(pacer.note);
   if (wantEmbed && opts.background) {
     // Write lexical chunks synchronously first, then kick off a detached background worker to
@@ -3649,14 +4000,17 @@ async function buildRun(ctx, opts, box) {
     return {
       schemaVersion: SCHEMA_VERSION,
       builtAt: (ctx.now && ctx.now()) || new Date().toISOString(),
-      embedding: report.embedding
-        ? {
-            space: report.embedding.space,
-            model: report.embedding.model,
-            host: report.embedding.host,
-            remote: report.embedding.remote,
-          }
-        : meta.embedding || null,
+      embedding:
+        isLegacy && report.embedding
+          ? {
+              space: report.embedding.space,
+              model: report.embedding.model,
+              host: report.embedding.host,
+              remote: report.embedding.remote,
+              url: space.url,
+              dims: space.dims || 0,
+            }
+          : meta.embedding || null,
       candidateSources:
         !(opts.apps && opts.apps.length) && !opts.limitSources
           ? sources.length
@@ -3705,7 +4059,15 @@ async function buildRun(ctx, opts, box) {
     metaLockTimeoutMs: opts.metaLockTimeoutMs,
   });
   // The ledger of what was put off goes to disk with the index it describes (a failed commit keeps the old one).
-  if (initialWrote) writeScanState(ctx, scanState);
+  if (initialWrote) {
+    writeScanState(ctx, scanState);
+    for (const id of pendingDeletes) {
+      if (!next[id]) dropSourceVectorsAllSpaces(ctx, id);
+    }
+    for (const id of pendingBlankIds) {
+      dropSourceVectorsAllSpaces(ctx, id);
+    }
+  }
   if (!initialWrote) {
     cleanupStagedFiles();
     report.ok = false;
@@ -3729,6 +4091,7 @@ async function buildRun(ctx, opts, box) {
       next: next,
       baselineSources: initialMeta.sources,
       space: space,
+      isLegacy: isLegacy,
       guard: guard,
       pacer: pacer,
       report: report,
@@ -3749,7 +4112,7 @@ async function buildRun(ctx, opts, box) {
   });
 
   const built = snapshotMeta();
-  if (didEmbedPass) {
+  if (didEmbedPass && isLegacy) {
     const finalWrote = writeMeta(ctx, built, {
       checkpoint: true,
       baseline: embedBaseline,
@@ -3839,14 +4202,7 @@ function sleepSync(ms) {
   }
 }
 
-function privateDir(dir) {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    fs.chmodSync(dir, 0o700);
-  } catch {
-    /* best-effort (Windows) */
-  }
-}
+// privateDir is defined above with the space/lock helpers.
 
 function fileSize(file) {
   try {
@@ -4072,6 +4428,7 @@ function rawOpen(ctx, rctx, t, env) {
     // writing again every item this conversation owned. Its vectors described the old files: they go too.
     rewritable = owned;
     for (const f of [cFile, tFile, vFile, xFile]) fs.rmSync(f, { force: true });
+    dropSourceVectorsAllSpaces(rctx, id);
   }
   const vocab = new Set();
   if (base.chunks) {
@@ -4575,42 +4932,437 @@ async function buildRaw(ctx, a) {
   return out;
 }
 
-// What `conv status` says about the raw layer; null before the first raw build. `space` (the active embedding
-// space) decides which raw vectors count as current (FAB-2914 D3).
-function rawStatus(ctx, space) {
+function dirFilesBytes(dir) {
+  let total = 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const e of entries) {
+    if (!e.isFile()) continue;
+    try {
+      total += fs.statSync(path.join(dir, e.name)).size;
+    } catch {
+      /* best-effort */
+    }
+  }
+  return total;
+}
+
+function spaceDiskBytes(lctx, hash) {
+  let total = dirFilesBytes(spaceVectorsDir(lctx, hash));
+  for (const f of [spaceVecPath(lctx, hash), spaceRatePath(lctx, hash), spaceRawJournalPath(lctx, hash)]) {
+    try {
+      total += fs.statSync(f).size;
+    } catch {
+      /* optional file */
+    }
+  }
+  return total;
+}
+
+function inspectLayerSpaces(lctx, meta, buildSpace, opts) {
+  opts = opts || {};
+  const isRaw = opts.layer === 'raw';
+  const includeBytes = opts.includeBytes !== false;
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const sources = (meta && meta.sources) || {};
+  const sourceIds = Object.keys(sources);
+  let totalChunks = 0;
+  let totalBytes = 0;
+  for (const id of sourceIds) {
+    const s = sources[id];
+    totalChunks += (s && s.chunks) || 0;
+    totalBytes += (s && s.bytes) || 0;
+  }
+
+  function pendingFor(coveredById) {
+    let pendingSources = 0;
+    let pendingChunks = 0;
+    let pendingTokensEstimate = 0;
+    for (const id of sourceIds) {
+      const s = sources[id];
+      const n = (s && s.chunks) || 0;
+      const cov = coveredById.get(id) || 0;
+      const missing = Math.max(0, n - cov);
+      if (missing > 0) {
+        pendingSources++;
+        pendingChunks += missing;
+        const sb = isRaw ? s.chunkBytes || 0 : s.bytes || 0;
+        const pb = cov === 0 ? sb : n > 0 ? Math.round((sb * missing) / n) : 0;
+        pendingTokensEstimate += isRaw ? Math.ceil(pb / 4) : Math.max(missing, Math.ceil(pb / 4));
+      }
+    }
+    return { pendingSources, pendingChunks, pendingTokensEstimate };
+  }
+
+  const list = [];
+  const byHash = new Map();
+  let legacyEntry = null;
+  let staleLegacySources = 0;
+  let staleLegacyChunks = 0;
+  let staleLegacyModel = null;
+
+  // 1) Legacy store (`vectors/` + `meta.sources[id].vec`)
+  const legEmb = meta && meta.embedding && meta.embedding.space ? meta.embedding : null;
+  const legJournal = isRaw ? readRawJournal(lctx) : null;
+  let legSources = 0;
+  let legChunks = 0;
+  let legDim = 0;
+  let legVecBytes = 0;
+  let legFirstVec = null;
+  const legCov = new Map();
+  for (const id of sourceIds) {
+    const s = sources[id];
+    const n = (s && s.chunks) || 0;
+    if (isRaw) {
+      const v = legJournal && legJournal.has(id) ? legJournal.get(id) : s && s.vec;
+      if (v && v.dtype === 'f16' && v.dim) {
+        if (!legEmb || v.space === legEmb.space) {
+          const cov = Math.min(n, v.count || 0);
+          legSources++;
+          legChunks += cov;
+          legCov.set(id, cov);
+          if (!legDim) legDim = v.dim;
+          legVecBytes += (v.count || 0) * v.dim * 2;
+          if (!legFirstVec) legFirstVec = v;
+        } else {
+          staleLegacySources++;
+          staleLegacyChunks += v.count || 0;
+          if (!staleLegacyModel && v.model) staleLegacyModel = v.model;
+        }
+      }
+    } else if (s && s.vec && vectorFileOk(lctx, id, s.vec)) {
+      if (!legEmb || s.vec.space === legEmb.space) {
+        const cov = Math.min(n, s.vec.count || 0);
+        legSources++;
+        legChunks += s.vec.count || 0;
+        legCov.set(id, cov);
+        if (!legDim) legDim = s.vec.dim || 0;
+        legVecBytes += (s.vec.count || 0) * (s.vec.dim || 0) * 4;
+        if (!legFirstVec) legFirstVec = s.vec;
+      } else {
+        staleLegacySources++;
+        staleLegacyChunks += s.vec.count || 0;
+        if (!staleLegacyModel && s.vec.model) staleLegacyModel = s.vec.model;
+      }
+    }
+  }
+  const legRef = legEmb || legFirstVec;
+  if (legRef) {
+    const legHash = legRef.space;
+    const legIsBuild = !!buildSpace && legHash === buildSpace.hash && !fs.existsSync(spaceVecPath(lctx, legHash));
+    const legUrl = resolveLegacySpaceUrl(legRef, legIsBuild ? buildSpace : null);
+    const legPend = pendingFor(legCov);
+    const legRate = !isRaw && legIsBuild ? readEmbedRate(lctx, nowMs, null) : 0;
+    let legEta = null;
+    if (legIsBuild && legPend.pendingChunks > 0 && legRate > 0) {
+      const etaMs = nowMs + Math.round((legPend.pendingChunks / legRate) * EMBED_RATE_WINDOW_MS);
+      if (Number.isFinite(etaMs) && etaMs < 8.64e15) legEta = new Date(etaMs).toISOString();
+    }
+    legacyEntry = {
+      space: legHash,
+      kind: 'legacy',
+      store: isRaw ? 'raw/vectors/' : 'vectors/',
+      model: legRef.model || (legIsBuild ? buildSpace.model : null),
+      host: legRef.host || hostOfUrl(legUrl),
+      url: legUrl,
+      remote: typeof legRef.remote === 'boolean' ? legRef.remote : !isLoopback(legUrl),
+      dims: legDim || legRef.dims || (legIsBuild ? buildSpace.dims : 0) || null,
+      requestedDims: legRef.dims || (legIsBuild ? buildSpace.dims : 0) || 0,
+      embeddedSources: legSources,
+      embeddedChunks: legChunks,
+      totalChunks: totalChunks,
+      coverage: totalChunks ? Math.round((legChunks / totalChunks) * 1000) / 10 : 0,
+      pendingSources: legPend.pendingSources,
+      pendingChunks: legPend.pendingChunks,
+      pendingTokensEstimate: legPend.pendingTokensEstimate,
+      bytes: includeBytes ? dirFilesBytes(vectorsDir(lctx)) : legVecBytes,
+      vectorBytes: legVecBytes,
+      isLegacy: true,
+      isBuild: legIsBuild,
+      ...(isRaw ? { dtype: 'f16' } : {}),
+    };
+    if (!isRaw && legIsBuild) {
+      legacyEntry.embedRate = legRate;
+      legacyEntry.embedEta = legEta;
+    }
+    list.push(legacyEntry);
+    byHash.set(legHash, legacyEntry);
+  }
+
+  // 2) Named per-space stores (`spaces/<hash16>/`)
+  for (const hash of listSpaceDirs(lctx)) {
+    const doc = readSpaceVec(lctx, hash);
+    const spJournal = isRaw ? readRawJournal(lctx, hash) : null;
+    if (!doc && (!spJournal || !spJournal.size)) continue;
+    const spRows = Object.assign(Object.create(null), (doc && doc.rows) || {});
+    if (spJournal) {
+      spJournal.forEach((v, id) => {
+        if (v) spRows[id] = v;
+        else delete spRows[id];
+      });
+    }
+    let spSources = 0;
+    let spChunks = 0;
+    let spDim = 0;
+    let spVecBytes = 0;
+    const spCov = new Map();
+    for (const id of sourceIds) {
+      const s = sources[id];
+      const n = (s && s.chunks) || 0;
+      const r = spRows[id];
+      if (!r || !r.dim) continue;
+      if (isRaw) {
+        const hasLive = spJournal && spJournal.has(id);
+        if (!hasLive && !spaceVectorFileOk(lctx, hash, id, r, 'f16')) continue;
+        const cov = Math.min(n, r.count || 0);
+        spSources++;
+        spChunks += cov;
+        spCov.set(id, cov);
+        if (!spDim) spDim = r.dim;
+        spVecBytes += (r.count || 0) * r.dim * 2;
+      } else {
+        if (!spaceVectorFileOk(lctx, hash, id, r, 'f32')) continue;
+        const hashesMatch =
+          Array.isArray(r.chunkHashes) &&
+          Array.isArray(s.chunkHashes) &&
+          r.chunkHashes.length === s.chunkHashes.length &&
+          r.chunkHashes.every((h, idx) => h === s.chunkHashes[idx]);
+        if (!hashesMatch) continue;
+        const cov = Math.min(n, r.count || 0);
+        spSources++;
+        spChunks += r.count || 0;
+        spCov.set(id, cov);
+        if (!spDim) spDim = r.dim;
+        spVecBytes += (r.count || 0) * r.dim * 4;
+      }
+    }
+    const isBuild = !!buildSpace && hash === buildSpace.hash;
+    const spUrl = (doc && doc.url) || (isBuild ? buildSpace.url : '');
+    const spModel = (doc && doc.model) || (isBuild ? buildSpace.model : null);
+    const spHost = (doc && doc.host) || (spUrl ? hostOfUrl(spUrl) : null);
+    const spPend = pendingFor(spCov);
+    const spRate = !isRaw && isBuild ? readEmbedRate(lctx, nowMs, hash) : 0;
+    let spEta = null;
+    if (isBuild && spPend.pendingChunks > 0 && spRate > 0) {
+      const etaMs = nowMs + Math.round((spPend.pendingChunks / spRate) * EMBED_RATE_WINDOW_MS);
+      if (Number.isFinite(etaMs) && etaMs < 8.64e15) spEta = new Date(etaMs).toISOString();
+    }
+    const entry = {
+      space: hash,
+      kind: 'space',
+      store: (isRaw ? 'raw/spaces/' : 'spaces/') + hash + '/',
+      model: spModel,
+      host: spHost,
+      url: spUrl,
+      remote: doc && typeof doc.remote === 'boolean' ? doc.remote : spUrl ? !isLoopback(spUrl) : false,
+      dims: spDim || (doc && doc.dims) || (isBuild ? buildSpace.dims : 0) || null,
+      requestedDims: (doc && doc.dims) || (isBuild ? buildSpace.dims : 0) || 0,
+      embeddedSources: spSources,
+      embeddedChunks: spChunks,
+      totalChunks: totalChunks,
+      coverage: totalChunks ? Math.round((spChunks / totalChunks) * 1000) / 10 : 0,
+      pendingSources: spPend.pendingSources,
+      pendingChunks: spPend.pendingChunks,
+      pendingTokensEstimate: spPend.pendingTokensEstimate,
+      bytes: includeBytes ? spaceDiskBytes(lctx, hash) : spVecBytes,
+      vectorBytes: spVecBytes,
+      isLegacy: false,
+      isBuild: isBuild,
+      ...(isRaw ? { dtype: 'f16' } : {}),
+    };
+    if (!isRaw && isBuild) {
+      entry.embedRate = spRate;
+      entry.embedEta = spEta;
+    }
+    list.push(entry);
+    byHash.set(hash, entry);
+  }
+
+  // 3) Include the configured build space if it has no files yet and another space exists (or caller asked).
+  let buildEntry = buildSpace ? byHash.get(buildSpace.hash) || null : null;
+  if (buildSpace && !buildEntry && (list.length > 0 || opts.includeEmptyBuild)) {
+    const emptyCov = new Map();
+    const pend = pendingFor(emptyCov);
+    const rate = !isRaw ? readEmbedRate(lctx, nowMs, legacyEntry ? buildSpace.hash : null) : 0;
+    let eta = null;
+    if (pend.pendingChunks > 0 && rate > 0) {
+      const etaMs = nowMs + Math.round((pend.pendingChunks / rate) * EMBED_RATE_WINDOW_MS);
+      if (Number.isFinite(etaMs) && etaMs < 8.64e15) eta = new Date(etaMs).toISOString();
+    }
+    buildEntry = {
+      space: buildSpace.hash,
+      kind: legacyEntry ? 'space' : 'legacy',
+      store: legacyEntry
+        ? (isRaw ? 'raw/spaces/' : 'spaces/') + buildSpace.hash + '/'
+        : isRaw
+          ? 'raw/vectors/'
+          : 'vectors/',
+      model: buildSpace.model,
+      host: buildSpace.host,
+      url: buildSpace.url,
+      remote: buildSpace.remote,
+      dims: buildSpace.dims || null,
+      requestedDims: buildSpace.dims || 0,
+      embeddedSources: 0,
+      embeddedChunks: 0,
+      totalChunks: totalChunks,
+      coverage: 0,
+      pendingSources: pend.pendingSources,
+      pendingChunks: pend.pendingChunks,
+      pendingTokensEstimate: pend.pendingTokensEstimate,
+      bytes: 0,
+      vectorBytes: 0,
+      isLegacy: !legacyEntry,
+      isBuild: true,
+      ...(isRaw ? { dtype: 'f16' } : { embedRate: rate, embedEta: eta }),
+    };
+    if (list.length > 0 || opts.includeEmptyBuild) {
+      list.push(buildEntry);
+      byHash.set(buildSpace.hash, buildEntry);
+    }
+  }
+
+  return {
+    legacy: legacyEntry,
+    build: buildEntry,
+    list: list,
+    totalChunks: totalChunks,
+    totalBytes: totalBytes,
+    totalSources: sourceIds.length,
+    staleLegacySources: staleLegacySources,
+    staleLegacyChunks: staleLegacyChunks,
+    staleLegacyModel: staleLegacyModel,
+  };
+}
+
+function resolveSearchSpace(ctx, opts) {
+  opts = opts || {};
+  const meta = readMeta(ctx);
+  const build = buildSpaceOf(ctx, opts);
+  const policy = opts.searchSpace || cfgGet(ctx, 'conv.searchSpace', 'auto');
+  if (!meta) {
+    return Object.assign({}, build, {
+      requestedDims: build.dims || 0,
+      isLegacy: true,
+      policy: policy,
+      embeddedChunks: 0,
+    });
+  }
+  const insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+  const leg = insp.legacy;
+  const bld = insp.build;
+  let picked = null;
+  if (leg && leg.space === build.hash) {
+    picked = Object.assign({}, leg, {
+      url: build.url,
+      model: build.model,
+      host: build.host,
+      remote: build.remote,
+      dims: leg.dims || build.dims || 0,
+      requestedDims: build.dims || 0,
+      isLegacy: true,
+    });
+  } else if (policy === 'legacy') {
+    picked = leg;
+  } else if (policy === 'build') {
+    picked =
+      bld ||
+      Object.assign({}, build, {
+        requestedDims: build.dims || 0,
+        isLegacy: !leg,
+        embeddedChunks: 0,
+      });
+  } else {
+    // 'auto': pick whichever store has more embedded main-layer chunks; ties go to legacy.
+    const legChunks = leg ? leg.embeddedChunks : 0;
+    const bldChunks = bld ? bld.embeddedChunks : 0;
+    if (bld && bldChunks > legChunks) {
+      picked = bld;
+    } else if (leg) {
+      picked = leg;
+    } else {
+      picked =
+        bld ||
+        Object.assign({}, build, {
+          requestedDims: build.dims || 0,
+          isLegacy: true,
+          embeddedChunks: 0,
+        });
+    }
+  }
+  if (!picked) return null;
+  const model = picked.model || build.model;
+  const url = picked.url || build.url;
+  return {
+    hash: picked.space || picked.hash || build.hash,
+    url: url,
+    host: picked.host || hostOfUrl(url),
+    model: model,
+    remote: typeof picked.remote === 'boolean' ? picked.remote : !isLoopback(url),
+    dims: picked.dims || 0,
+    requestedDims: picked.requestedDims || 0,
+    queryInstruction: queryInstructionFor(ctx, model, opts),
+    isLegacy: !!picked.isLegacy,
+    policy: policy,
+    embeddedChunks: picked.embeddedChunks || 0,
+  };
+}
+
+// What `conv status` says about the raw layer; null before the first raw build. `space` (the active build
+// embedding space) decides which raw vectors belong to the build space (FAB-2914 D3 / FAB-3634).
+function rawStatus(ctx, space, searchSpace) {
   const rctx = rawCtx(ctx);
   const meta = readMeta(rctx);
   if (!meta) return null;
-  // A running raw embedding commits meta.json every few minutes; its journal has the progress since.
-  const journal = readRawJournal(rctx);
+  const build = space || buildSpaceOf(ctx, {});
+  const insp = inspectLayerSpaces(rctx, meta, build, {
+    layer: 'raw',
+    includeBytes: true,
+    includeEmptyBuild: true,
+  });
   let items = 0;
   let owned = 0;
   let chars = 0;
   let redacted = 0;
-  let chunks = 0;
-  let vectorChunks = 0;
-  let vectorBytes = 0;
-  let pendingBytes = 0;
-  let model = null;
   Object.keys(meta.sources).forEach((id) => {
     const s = meta.sources[id];
     items += s.items || 0;
     owned += s.owned || 0;
     chars += s.chars || 0;
     redacted += s.redacted || 0;
-    const n = s.chunks || 0;
-    chunks += n;
-    let done = 0;
-    const v = journal.has(id) ? journal.get(id) : s.vec;
-    if (v && v.dtype === 'f16' && v.dim && (!space || v.space === space.hash)) {
-      done = Math.min(n, v.count || 0);
-      vectorBytes += (v.count || 0) * v.dim * 2;
-      if (!model && v.model) model = v.model;
-    }
-    vectorChunks += done;
-    if (n > done) pendingBytes += done ? Math.round(((s.chunkBytes || 0) * (n - done)) / n) : s.chunkBytes || 0;
   });
+  const activeRaw = insp.build;
+  const chunks = insp.totalChunks;
+  const vectorChunks = activeRaw ? activeRaw.embeddedChunks : 0;
+  const vectorBytes = activeRaw ? activeRaw.vectorBytes || 0 : 0;
+  const pendingChunks = Math.max(0, chunks - vectorChunks);
+  const pendingTokensEstimate = activeRaw ? activeRaw.pendingTokensEstimate : 0;
   const bg = backgroundStatus(rctx);
+  const activeSearchHash = searchSpace ? searchSpace.hash : null;
+  const rawAnyOnDisk = insp.list.some((sp) => sp.embeddedChunks > 0 || sp.bytes > 0) || !!meta.embedding;
+  const spacesOut = rawAnyOnDisk
+    ? insp.list.map((sp) => ({
+        space: sp.space,
+        kind: sp.kind,
+        store: sp.store,
+        dtype: 'f16',
+        model: sp.model,
+        host: sp.host,
+        dims: sp.dims,
+        embeddedSources: sp.embeddedSources,
+        embeddedChunks: sp.embeddedChunks,
+        totalChunks: sp.totalChunks,
+        coverage: sp.coverage,
+        bytes: sp.bytes,
+        isBuild: sp.isBuild,
+        isLegacy: sp.isLegacy,
+        searchActive: !!(activeSearchHash && sp.space === activeSearchHash),
+      }))
+    : [];
   return {
     dir: dirOf(rctx),
     builtAt: meta.builtAt || null,
@@ -4621,15 +5373,18 @@ function rawStatus(ctx, space) {
     owned: owned,
     chars: chars,
     redacted: redacted,
+    spaces: spacesOut,
     // FAB-2914 D3: the raw layer's own vectors (float16), filled by `conv index --embed-raw`.
     embedding: {
       dtype: 'f16',
-      model: model || (space ? space.model : null),
+      space: build.hash,
+      model: (activeRaw && activeRaw.model) || build.model,
+      host: (activeRaw && activeRaw.host) || build.host,
+      dims: (activeRaw && activeRaw.dims) || build.dims || null,
       chunks: chunks,
       vectorChunks: vectorChunks,
-      pendingChunks: chunks - vectorChunks,
-      // Chunk lines are JSON (text plus a few fields): ~4 bytes of a line per token is an upper bound.
-      pendingTokensEstimate: Math.ceil(pendingBytes / 4),
+      pendingChunks: pendingChunks,
+      pendingTokensEstimate: pendingTokensEstimate,
       coverage: chunks ? Math.round((vectorChunks / chunks) * 1000) / 10 : 0,
       vectorBytes: vectorBytes,
       paused: rawEmbedPaused(ctx),
@@ -4707,10 +5462,11 @@ function rawJournalPath(rctx) {
   return path.join(dirOf(rctx), 'vectors.journal.json');
 }
 // The raw vectors made since the last meta.json commit: id -> vec (null = dropped). Empty when there is none.
-function readRawJournal(rctx) {
+function readRawJournal(rctx, spaceHash) {
   const out = new Map();
   try {
-    const j = JSON.parse(fs.readFileSync(rawJournalPath(rctx), 'utf8'));
+    const file = spaceHash ? spaceRawJournalPath(rctx, spaceHash) : rawJournalPath(rctx);
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
     Object.keys((j && j.rows) || {}).forEach((id) => out.set(id, j.rows[id] || null));
   } catch {
     /* none, or torn: the vectors past the committed count are cut and made again */
@@ -4807,15 +5563,17 @@ async function embedRaw(ctx, opts) {
 async function embedRawRun(ctx, opts) {
   const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
   const duty = rawDutyOf(opts.duty);
-  const space = spaceOf(opts, ctx);
+  const space = buildSpaceOf(ctx, opts);
   const rctx = rawCtx(ctx);
   const startedAt = clock();
   const report = {
     ok: true,
     layer: 'raw',
     duty: duty,
+    space: space.hash,
     model: space.model,
     host: space.host,
+    dims: space.dims || 0,
     dtype: 'f16',
     embeddedChunks: 0,
     embeddedChars: 0,
@@ -4864,10 +5622,13 @@ async function embedRawRun(ctx, opts) {
     report.stopped = { reason: 'paused', message: 'paused (`keyflip conv index --resume` lifts it)' };
     return end('raw embedding is paused: nothing sent (`keyflip conv index --resume` lifts it)');
   }
-  if (!readMeta(rctx)) {
+  const rawMetaInit = readMeta(rctx);
+  if (!rawMetaInit) {
     report.reason = 'no-raw-layer';
     return end('no raw layer yet: `keyflip conv index` fills it first');
   }
+  const isLegacy = isLegacyBuildTarget(rctx, rawMetaInit, space, readMeta(ctx));
+  report.isLegacy = isLegacy;
   const mainFirst = function () {
     const st = status(ctx, opts);
     if (!(st.pendingChunks > 0)) return null;
@@ -4933,9 +5694,10 @@ async function embedRawRun(ctx, opts) {
   let total = 0;
   let done = 0;
   // Vector progress since the last commit (id -> vec, null = dropped), written to a small journal at every slice
-  // end and folded into meta.json only every RAW_EMBED_COMMIT_MS: meta.json is tens of MB on a real index, and
-  // rewriting it every slice for days would write hundreds of GB. A journal left by a run that died is read first.
-  const journal = readRawJournal(rctx);
+  // end and folded into meta.json (legacy) or spaces/<hash>/vec.json (non-legacy) only every RAW_EMBED_COMMIT_MS.
+  const journalFile = isLegacy ? rawJournalPath(rctx) : spaceRawJournalPath(rctx, space.hash);
+  const journal = readRawJournal(rctx, isLegacy ? null : space.hash);
+  let spaceRows = null;
   const pausedStop = () => ({
     reason: 'paused',
     message: 'paused by `keyflip conv index --pause` at ' + done + '/' + total + ' raw chunks; `--resume` continues',
@@ -4952,34 +5714,50 @@ async function embedRawRun(ctx, opts) {
     if (!journal.size) return;
     const obj = {};
     journal.forEach((v, id) => (obj[id] = v));
-    _fsutil.atomicWrite(rawJournalPath(rctx), JSON.stringify({ space: space.hash, rows: obj }) + '\n', 0o600);
+    if (!isLegacy) ensureSpaceDirs(rctx, space.hash);
+    _fsutil.atomicWrite(journalFile, JSON.stringify({ space: space.hash, rows: obj }) + '\n', 0o600);
   };
   const commit = function () {
     if (!dirty || !meta) return true;
-    meta.embedding = {
-      space: space.hash,
-      model: space.model,
-      host: space.host,
-      remote: space.remote,
-      dtype: 'f16',
-    };
-    if (!writeMeta(rctx, meta, { metaLockTimeoutMs: opts.metaLockTimeoutMs })) return false;
-    metaSig = sigOf();
-    fs.rmSync(rawJournalPath(rctx), { force: true });
+    if (isLegacy) {
+      meta.embedding = {
+        space: space.hash,
+        model: space.model,
+        host: space.host,
+        remote: space.remote,
+        url: space.url,
+        dims: space.dims || 0,
+        dtype: 'f16',
+      };
+      if (!writeMeta(rctx, meta, { metaLockTimeoutMs: opts.metaLockTimeoutMs })) return false;
+      metaSig = sigOf();
+    } else {
+      const ok = writeSpaceVec(
+        rctx,
+        space.hash,
+        Object.assign({}, space, { dtype: 'f16' }),
+        journal,
+        { timeoutMs: opts.metaLockTimeoutMs },
+      );
+      if (!ok) return false;
+    }
+    fs.rmSync(journalFile, { force: true });
     journal.clear();
     dirty = false;
     lastCommit = clock();
     report.commits = (report.commits || 0) + 1;
     return true;
   };
-  // The end of a slice: progress to the journal (and every RAW_EMBED_COMMIT_MS, or at the end, into meta.json),
+  // The end of a slice: progress to the journal (and every RAW_EMBED_COMMIT_MS, or at the end, into meta/vec.json),
   // then the raw build lock is let go.
   const letGo = function (final) {
     if (!rlock) return;
     try {
       saveJournal();
       if (dirty && (final || clock() - lastCommit >= RAW_EMBED_COMMIT_MS) && !commit()) {
-        report.error = report.error || 'raw meta.json write skipped (meta.lock busy); progress kept in the journal';
+        report.error =
+          report.error ||
+          (isLegacy ? 'raw meta.json' : 'raw space vec.json') + ' write skipped (lock busy); progress kept in the journal';
       }
     } finally {
       releaseRawLock(rctx, rlock);
@@ -4987,17 +5765,28 @@ async function embedRawRun(ctx, opts) {
     }
   };
   const setVec = function (id, vec) {
-    const s = meta.sources[id];
-    if (vec) s.vec = vec;
-    else delete s.vec;
+    if (isLegacy) {
+      const s = meta.sources[id];
+      if (vec) s.vec = vec;
+      else delete s.vec;
+    } else if (spaceRows) {
+      if (vec) spaceRows[id] = vec;
+      else delete spaceRows[id];
+    }
     journal.set(id, vec);
     dirty = true;
   };
   // One row's state for this slice: its vectors checked against the disk, the extra cut, a lost file started over.
   const rowState = function (id) {
     const s = meta.sources[id];
-    const xf = rawVectorPath(rctx, id);
-    let v = s.vec && s.vec.dtype === 'f16' && s.vec.space === space.hash && s.vec.dim ? s.vec : null;
+    const xf = isLegacy ? rawVectorPath(rctx, id) : spaceVectorPath(rctx, space.hash, id, 'f16');
+    const curVec = isLegacy ? s.vec : spaceRows && spaceRows[id];
+    let v =
+      curVec &&
+      (isLegacy ? curVec.dtype === 'f16' && curVec.space === space.hash : !curVec.space || curVec.space === space.hash) &&
+      curVec.dim
+        ? curVec
+        : null;
     if (v) {
       const want = v.dim * (v.count || 0) * 2;
       const size = fileSize(xf);
@@ -5006,7 +5795,7 @@ async function embedRawRun(ctx, opts) {
     }
     if (!v) {
       fs.rmSync(xf, { force: true });
-      if (s.vec) setVec(id, null);
+      if (curVec) setVec(id, null);
     }
     const count = v ? v.count || 0 : 0;
     const off = v ? v.off || 0 : 0;
@@ -5025,12 +5814,22 @@ async function embedRawRun(ctx, opts) {
             releaseRawLock(rctx, l);
             throw new Error('the raw layer meta.json is gone');
           }
-          journal.forEach((v, id) => {
-            const s = meta.sources[id];
-            if (!s) return;
-            if (v) s.vec = v;
-            else delete s.vec;
-          });
+          if (isLegacy) {
+            journal.forEach((v, id) => {
+              const s = meta.sources[id];
+              if (!s) return;
+              if (v) s.vec = v;
+              else delete s.vec;
+            });
+          } else {
+            const spDoc = readSpaceVec(rctx, space.hash);
+            spaceRows = Object.assign(Object.create(null), (spDoc && spDoc.rows) || {});
+            journal.forEach((v, id) => {
+              if (!meta.sources[id]) return;
+              if (v) spaceRows[id] = v;
+              else delete spaceRows[id];
+            });
+          }
           if (journal.size) dirty = true;
         }
         rlock = l;
@@ -5044,8 +5843,9 @@ async function embedRawRun(ctx, opts) {
           const n = s && s.chunks ? s.chunks : 0;
           if (!n) continue;
           total += n;
-          const v = s.vec;
-          const have = v && v.dtype === 'f16' && v.space === space.hash ? Math.min(n, v.count || 0) : 0;
+          const v = isLegacy ? s.vec : spaceRows && spaceRows[id];
+          const have =
+            v && (!isLegacy || v.dtype === 'f16') && (!v.space || v.space === space.hash) ? Math.min(n, v.count || 0) : 0;
           done += have;
           if (have < n && !skipped.has(id)) queue.push(id);
         }
@@ -5133,7 +5933,7 @@ async function embedRawRun(ctx, opts) {
       fs.appendFileSync(st.file, Buffer.concat(bufs), { mode: 0o600 });
       st.count += j - i;
       st.off = items[j - 1].end;
-      setVec(st.id, {
+      const vecRec = {
         space: space.hash,
         dim: st.dim,
         count: st.count,
@@ -5142,7 +5942,9 @@ async function embedRawRun(ctx, opts) {
         host: space.host,
         remote: space.remote,
         dtype: 'f16',
-      });
+      };
+      if (!isLegacy) vecRec.at = new Date().toISOString();
+      setVec(st.id, vecRec);
       i = j;
     }
   };
@@ -5191,9 +5993,16 @@ async function embedRawRun(ctx, opts) {
       const w0 = clock();
       let got = null;
       let lastErr = null;
+      const rawEmbedOpts = {
+        url: space.url,
+        model: space.model,
+        post: opts.post,
+        timeoutMs: opts.timeoutMs,
+      };
+      if (space.dims > 0) rawEmbedOpts.dimensions = space.dims;
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          got = await _embed.embed(texts, opts);
+          got = await _embed.embed(texts, rawEmbedOpts);
           lastErr = null;
           break;
         } catch (e) {
@@ -5372,6 +6181,7 @@ function status(ctx, opts) {
     profanityFilter === 'on' ? _profanity.normalizeModelId(_config.get(ctx, 'conv.profanityModel')) : 'off';
   const meta = readMeta(ctx);
   const scan = scanSummary(ctx);
+  const policy = (opts && opts.searchSpace) || cfgGet(ctx, 'conv.searchSpace', 'auto');
   if (!meta)
     return {
       exists: false,
@@ -5387,61 +6197,75 @@ function status(ctx, opts) {
       pendingTokensEstimate: 0,
       embedRate: 0,
       embedEta: null,
+      searchSpace: { policy: policy, active: null, model: null, host: null, dims: null, kind: null },
+      spaces: [],
       profanityFilter: profanityFilter,
       profanityModel: profanityModel,
       profanityMasked: 0,
       profanityModelMasked: 0,
     };
-  const activeSpace = spaceOf(opts, ctx);
-  let vectorSources = 0;
-  let vectorChunks = 0;
-  let staleVectorSources = 0;
-  let staleVectorChunks = 0;
-  let staleModel = null;
-  let pendingSources = 0;
-  let pendingChunks = 0;
-  let pendingTokensEstimate = 0;
-  Object.keys(meta.sources).forEach((id) => {
-    const s = meta.sources[id];
-    const totalChunks = s.chunks || 0;
-    let coveredChunks = 0;
-    if (s.vec && vectorFileOk(ctx, id, s.vec)) {
-      if (s.vec.space === activeSpace.hash) {
-        vectorSources++;
-        vectorChunks += s.vec.count || 0;
-        coveredChunks = Math.min(totalChunks, s.vec.count || 0);
-      } else {
-        staleVectorSources++;
-        staleVectorChunks += s.vec.count || 0;
-        if (!staleModel && s.vec.model) staleModel = s.vec.model;
-      }
-    }
-    const missing = Math.max(0, totalChunks - coveredChunks);
-    if (missing > 0) {
-      pendingSources++;
-      pendingChunks += missing;
-      const totalBytes = s.bytes || 0;
-      const pendingBytes =
-        coveredChunks === 0 ? totalBytes : totalChunks > 0 ? Math.round((totalBytes * missing) / totalChunks) : 0;
-      pendingTokensEstimate += Math.max(missing, Math.ceil(pendingBytes / 4));
-    }
+  const activeSpace = buildSpaceOf(ctx, opts);
+  const chosenSearch = resolveSearchSpace(ctx, opts);
+  const insp = inspectLayerSpaces(ctx, meta, activeSpace, {
+    layer: 'main',
+    includeBytes: true,
+    includeEmptyBuild: true,
+    nowMs: nowMs,
   });
+  const buildEntry = insp.build;
+  const vectorSources = buildEntry ? buildEntry.embeddedSources : 0;
+  const vectorChunks = buildEntry ? buildEntry.embeddedChunks : 0;
+  const pendingSources = buildEntry ? buildEntry.pendingSources : insp.totalSources;
+  const pendingChunks = buildEntry ? buildEntry.pendingChunks : insp.totalChunks;
+  const pendingTokensEstimate = buildEntry ? buildEntry.pendingTokensEstimate : 0;
+  const leg = insp.legacy;
+  const legacyDiffers = !!leg && leg.space !== activeSpace.hash;
+  const staleVectorSources = legacyDiffers ? leg.embeddedSources : insp.staleLegacySources;
+  const staleVectorChunks = legacyDiffers ? leg.embeddedChunks : insp.staleLegacyChunks;
+  const staleModel = legacyDiffers
+    ? leg.model
+    : insp.staleLegacyModel || (meta.embedding && meta.embedding.space !== activeSpace.hash ? meta.embedding.model : null);
+
   const bg = backgroundStatus(ctx);
-  const effectiveEmbedding =
-    vectorChunks > 0 || staleVectorChunks > 0 || meta.embedding
-      ? {
-          space: activeSpace.hash,
-          model: activeSpace.model,
-          host: activeSpace.host,
-          remote: activeSpace.remote,
+  const anyOnDisk = insp.list.some((sp) => sp.embeddedChunks > 0 || sp.bytes > 0) || !!meta.embedding;
+  const effectiveEmbedding = anyOnDisk
+    ? {
+        space: activeSpace.hash,
+        model: activeSpace.model,
+        host: activeSpace.host,
+        remote: activeSpace.remote,
+        dims: activeSpace.dims || (buildEntry && buildEntry.dims) || 0,
+      }
+    : null;
+  const embedRate = buildEntry && typeof buildEntry.embedRate === 'number' ? buildEntry.embedRate : 0;
+  const embedEta = buildEntry ? buildEntry.embedEta || null : null;
+  const activeSearchHash = chosenSearch ? chosenSearch.hash : null;
+  const spacesOut = anyOnDisk
+    ? insp.list.map((sp) => {
+        const row = {
+          space: sp.space,
+          kind: sp.kind,
+          store: sp.store,
+          model: sp.model,
+          host: sp.host,
+          dims: sp.dims,
+          embeddedSources: sp.embeddedSources,
+          embeddedChunks: sp.embeddedChunks,
+          totalChunks: sp.totalChunks,
+          coverage: sp.coverage,
+          bytes: sp.bytes,
+          isBuild: sp.isBuild,
+          isLegacy: sp.isLegacy,
+          searchActive: !!(activeSearchHash && sp.space === activeSearchHash),
+        };
+        if (sp.isBuild) {
+          row.embedRate = sp.embedRate != null ? sp.embedRate : 0;
+          row.embedEta = sp.embedEta || null;
         }
-      : null;
-  const embedRate = readEmbedRate(ctx, nowMs);
-  let embedEta = null;
-  if (pendingChunks > 0 && embedRate > 0) {
-    const etaMs = nowMs + Math.round((pendingChunks / embedRate) * EMBED_RATE_WINDOW_MS);
-    if (Number.isFinite(etaMs) && etaMs < 8.64e15) embedEta = new Date(etaMs).toISOString();
-  }
+        return row;
+      })
+    : [];
+  const activeRow = spacesOut.find((sp) => sp.searchActive) || null;
   return {
     exists: true,
     dir: dirOf(ctx),
@@ -5461,15 +6285,40 @@ function status(ctx, opts) {
     coverage: meta.stats && meta.stats.chunks ? Math.round((vectorChunks / meta.stats.chunks) * 1000) / 10 : 0,
     staleVectorSources: staleVectorSources,
     staleVectorChunks: staleVectorChunks,
-    staleModel:
-      staleModel || (meta.embedding && meta.embedding.space !== activeSpace.hash ? meta.embedding.model : null),
+    staleModel: staleModel,
+    searchSpace: {
+      policy: policy,
+      active: activeRow ? activeRow.space : chosenSearch ? chosenSearch.hash : null,
+      model: activeRow ? activeRow.model : chosenSearch ? chosenSearch.model : null,
+      host: activeRow ? activeRow.host : chosenSearch ? chosenSearch.host : null,
+      dims: activeRow ? activeRow.dims : chosenSearch && chosenSearch.dims ? chosenSearch.dims : null,
+      kind: activeRow ? activeRow.kind : chosenSearch ? (chosenSearch.isLegacy ? 'legacy' : 'space') : null,
+    },
+    spaces: spacesOut,
     backgroundEmbed: bg.running ? bg : null,
     profanityFilter: profanityFilter,
     profanityModel: profanityModel,
     profanityMasked: countProfanityMasked(meta.sources),
     profanityModelMasked: countProfanityModelMasked(meta.sources),
     scan: scan,
-    raw: rawStatus(ctx, activeSpace),
+    raw: rawStatus(ctx, activeSpace, chosenSearch),
+  };
+}
+
+function listSpaces(ctx, opts) {
+  const st = status(ctx, opts);
+  const main = st.spaces || [];
+  const raw = (st.raw && st.raw.spaces) || [];
+  let totalBytes = 0;
+  for (const s of main) totalBytes += s.bytes || 0;
+  for (const s of raw) totalBytes += s.bytes || 0;
+  return {
+    exists: st.exists,
+    dir: st.dir,
+    searchSpace: st.searchSpace,
+    main: main,
+    raw: raw,
+    totalBytes: totalBytes,
   };
 }
 
@@ -5969,20 +6818,52 @@ async function semantic(ctx, query, opts) {
   opts = opts || {};
   const meta = readMeta(ctx);
   if (!meta) return { ok: false, reason: 'no-index', hits: [] };
-  const space = spaceOf(opts, ctx);
+  const chosen = (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
+  if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
   const keys = activeSources(ctx, meta, opts);
+  const legHash = legacySpaceHashOf(ctx, meta);
+  const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(ctx, chosen.hash));
+  const isRaw = meta.layer === 'raw';
+  const spaceDoc = inLegacy ? null : readSpaceVec(ctx, chosen.hash);
+  const spJournal = !inLegacy && isRaw ? readRawJournal(ctx, chosen.hash) : null;
+  const spRows = !inLegacy ? Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {}) : null;
+  if (spJournal) {
+    spJournal.forEach((v, id) => {
+      if (v) spRows[id] = v;
+      else delete spRows[id];
+    });
+  }
   // Do not ask the embedding endpoint for a query vector when no source has one: hybrid search
   // used to spend a network round-trip on every call and then silently rank by BM25 only.
   const hasVectors = keys.some((id) => {
     const s = meta.sources[id];
-    return s && s.vec && s.vec.space === space.hash && s.vec.dim && fs.existsSync(vecFileOf(ctx, id, s.vec));
+    if (!s) return false;
+    if (inLegacy) {
+      return !!(s.vec && s.vec.space === chosen.hash && s.vec.dim && fs.existsSync(vecFileOf(ctx, id, s.vec)));
+    }
+    const r = spRows[id];
+    if (!r || !r.dim || !r.count) return false;
+    if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(s.chunkHashes)) {
+      const same =
+        r.chunkHashes.length === s.chunkHashes.length && r.chunkHashes.every((h, idx) => h === s.chunkHashes[idx]);
+      if (!same) return false;
+    }
+    return spaceVectorFileOk(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
   });
   if (!hasVectors) {
     return { ok: false, reason: 'no-vectors', hits: [] };
   }
   let qv;
   try {
-    const got = await _embed.embed([safeForEmbedding(query, space)], opts);
+    const qEmbedOpts = {
+      url: chosen.url,
+      model: chosen.model,
+      post: opts.post,
+      timeoutMs: opts.timeoutMs,
+    };
+    if (chosen.requestedDims > 0) qEmbedOpts.dimensions = chosen.requestedDims;
+    if (chosen.queryInstruction) qEmbedOpts.instruction = chosen.queryInstruction;
+    const got = await _embed.embed([safeForEmbedding(query, chosen)], qEmbedOpts);
     qv = got && got[0];
   } catch (e) {
     return { ok: false, reason: 'embed-failed', detail: (e && e.message) || String(e), hits: [] };
@@ -5998,17 +6879,36 @@ async function semantic(ctx, query, opts) {
   const heap = [];
   let seq = 0;
   let covered = 0;
+  let observedDim = 0;
   let qCache = null; // { dim, q, norm } — the query, padded and normalized once per dimension
   for (const id of keys) {
     const src = meta.sources[id];
-    if (!src.vec || src.vec.space !== space.hash || !src.vec.dim) continue;
-    // A Float32Array view over the same bytes. The per-element Buffer.readFloatLE call was
-    // ~94 million calls for a 120k-chunk index; the view removes them without changing a score
-    // (the float32 bytes are the same, and the arithmetic order is the same). Raw-layer float16 rows are decoded.
-    const vecs = loadVectors(ctx, id, src.vec);
+    let dim = 0;
+    let count = 0;
+    let vecs = null;
+    if (inLegacy) {
+      if (!src.vec || src.vec.space !== chosen.hash || !src.vec.dim) continue;
+      // A Float32Array view over the same bytes. The per-element Buffer.readFloatLE call was
+      // ~94 million calls for a 120k-chunk index; the view removes them without changing a score
+      // (the float32 bytes are the same, and the arithmetic order is the same). Raw-layer float16 rows are decoded.
+      vecs = loadVectors(ctx, id, src.vec);
+      dim = src.vec.dim;
+      count = src.vec.count;
+    } else {
+      const r = spRows[id];
+      if (!r || !r.dim || !r.count) continue;
+      if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(src.chunkHashes)) {
+        const same =
+          r.chunkHashes.length === src.chunkHashes.length && r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
+        if (!same) continue;
+      }
+      vecs = loadSpaceVectors(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
+      dim = r.dim;
+      count = r.count;
+    }
     if (!vecs) continue;
+    if (!observedDim) observedDim = dim;
     covered++;
-    const dim = src.vec.dim;
     // The query norm does not depend on the chunk, but it used to be recomputed for every one
     // of the ~120k chunks.
     if (!qCache || qCache.dim !== dim) {
@@ -6023,7 +6923,7 @@ async function semantic(ctx, query, opts) {
     }
     const q = qCache.q;
     const qn = qCache.norm;
-    for (let i = 0; i < src.vec.count; i++) {
+    for (let i = 0; i < count; i++) {
       let dot = 0,
         na = 0;
       const base = i * dim;
@@ -6110,7 +7010,8 @@ async function semantic(ctx, query, opts) {
     hits: hits,
     collapsed: collapsed,
     coverage: { sources: covered, total: keys.length },
-    model: space.model,
+    model: chosen.model,
+    space: { model: chosen.model, dims: observedDim || qv.length || chosen.dims || null },
   };
 }
 
@@ -6207,7 +7108,13 @@ async function rawRanking(rctx, query, opts, mode) {
 // and every hit names its layer. A conversation may appear once per layer.
 async function searchLayers(ctx, query, opts, mode) {
   const page = opts.limit || 10;
-  const wide = Object.assign({}, opts, { raw: false, account: null, limit: Math.max(page, 50) });
+  const resolved = mode === 'lexical' ? null : (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
+  const wide = Object.assign({}, opts, {
+    raw: false,
+    account: null,
+    limit: Math.max(page, 50),
+    ...(resolved ? { _resolvedSpace: resolved } : {}),
+  });
   const main = await searchMode(ctx, query, wide, mode);
   const rctx = rawCtx(ctx);
   const raw = readMeta(rctx)
@@ -6244,6 +7151,7 @@ async function searchLayers(ctx, query, opts, mode) {
     layers: ['main', 'raw'],
     raw: { scanned: raw.scanned || 0, hits: (raw.hits || []).length, reason: raw.reason || null },
   });
+  if (!out.space && raw.space) out.space = raw.space;
   if (!main.ok) out.mainReason = main.reason;
   return out;
 }
@@ -6305,6 +7213,7 @@ async function searchMode(ctx, query, opts, mode) {
       mode: 'hybrid',
       collapsed: (lex.collapsed || 0) + (sem.collapsed || 0) + (fused.collapsed || 0),
       semanticCoverage: sem.coverage,
+      space: sem.space || null,
     };
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
     return out;
@@ -6445,6 +7354,18 @@ export {
   contextPack,
   expandHit,
   spaceOf,
+  buildSpaceOf,
+  queryInstructionFor,
+  DEFAULT_QWEN_QUERY_INSTRUCTION,
+  resolveSearchSpace,
+  listSpaces,
+  spacesDir,
+  spaceDir,
+  spaceVecPath,
+  spaceVectorPath,
+  spaceVecLockPath,
+  readSpaceVec,
+  dropSourceVectorsAllSpaces,
   safeForEmbedding,
   isLoopback,
 };
