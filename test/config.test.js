@@ -697,6 +697,52 @@ test('backups.keep and backups.trashAfterDays enforce schema defaults and bounds
   }
 });
 
+test('conv.embedGateCmd and conv.embedGateEveryS defaults and bounds', function () {
+  const ctx = makeCtx();
+  try {
+    const desc = config.describe();
+    assert.strictEqual(desc['conv.embedGateCmd'].type, 'string');
+    assert.strictEqual(desc['conv.embedGateCmd'].default, '');
+    assert.match(desc['conv.embedGateCmd'].help, /exit 0/i);
+    assert.match(desc['conv.embedGateCmd'].help, /exit 1/i);
+
+    assert.strictEqual(desc['conv.embedGateEveryS'].type, 'int');
+    assert.strictEqual(desc['conv.embedGateEveryS'].default, 60);
+    assert.strictEqual(desc['conv.embedGateEveryS'].min, 10);
+    assert.strictEqual(desc['conv.embedGateEveryS'].max, 3600);
+    assert.ok(desc['conv.embedGateEveryS'].help.length > 0);
+
+    assert.strictEqual(config.get(ctx, 'conv.embedGateCmd'), '');
+    assert.strictEqual(config.get(ctx, 'conv.embedGateEveryS'), 60);
+
+    assert.strictEqual(config.set(ctx, 'conv.embedGateCmd', '/usr/local/bin/check-swap'), '/usr/local/bin/check-swap');
+    assert.strictEqual(config.get(ctx, 'conv.embedGateCmd'), '/usr/local/bin/check-swap');
+    assert.strictEqual(config.set(ctx, 'conv.embedGateCmd', ''), '');
+    assert.strictEqual(config.set(ctx, 'conv.embedGateCmd', '/usr/local/bin/check-swap'), '/usr/local/bin/check-swap');
+    assert.strictEqual(config.unset(ctx, 'conv.embedGateCmd'), true);
+    assert.strictEqual(config.get(ctx, 'conv.embedGateCmd'), '');
+    assert.throws(() => config.set(ctx, 'conv.embedGateCmd', 'bad\ncmd'), /control characters/);
+
+    assert.strictEqual(config.set(ctx, 'conv.embedGateEveryS', '10'), 10);
+    assert.strictEqual(config.set(ctx, 'conv.embedGateEveryS', 60), 60);
+    assert.strictEqual(config.set(ctx, 'conv.embedGateEveryS', '3600'), 3600);
+    assert.strictEqual(config.unset(ctx, 'conv.embedGateEveryS'), true);
+    assert.strictEqual(config.get(ctx, 'conv.embedGateEveryS'), 60);
+
+    assert.throws(() => config.set(ctx, 'conv.embedGateEveryS', '9'), /must be >= 10/);
+    assert.throws(() => config.set(ctx, 'conv.embedGateEveryS', '3601'), /must be <= 3600/);
+    assert.throws(() => config.set(ctx, 'conv.embedGateEveryS', '10.5'), /expected an integer/);
+    assert.throws(() => config.set(ctx, 'conv.embedGateEveryS', 'abc'), /expected an integer/);
+
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'conv.embedGateEveryS': 5 }));
+    assert.strictEqual(config.get(ctx, 'conv.embedGateEveryS'), 60);
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'conv.embedGateEveryS': 9999 }));
+    assert.strictEqual(config.get(ctx, 'conv.embedGateEveryS'), 60);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
 test('FAB-3570: runner.lightPatterns defaults to empty string, round-trips via API and CLI, rejects control chars', function () {
   const ctx = makeCtx();
   try {

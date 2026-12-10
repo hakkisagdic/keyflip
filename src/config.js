@@ -400,6 +400,18 @@ SCHEMA['conv.minUptimeMin'] = {
   max: 10080,
   help: 'A `conv index --embed` run that starts less than this many minutes after the machine booted exits 0 without embedding (a boot storm); the next scheduled run resumes (0 = no check).',
 };
+SCHEMA['conv.embedGateCmd'] = {
+  type: 'string',
+  default: '',
+  help: 'Shell command run before embedding work: exit 0 = go, exit 1 = wait and ask again, any other result = go (noted once). Empty = off.',
+};
+SCHEMA['conv.embedGateEveryS'] = {
+  type: 'int',
+  default: 60,
+  min: 10,
+  max: 3600,
+  help: 'How often (seconds) conv.embedGateCmd is asked during an embedding pass and while waiting.',
+};
 SCHEMA['conv.profanityFilter'] = {
   type: 'bool',
   default: true,
