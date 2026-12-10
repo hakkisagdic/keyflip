@@ -118,6 +118,13 @@ test('safe is true for read-only commands and false for mutating ones', function
   assert.strictEqual(get('reset').safe, false);
 });
 
+test('codexbar is read-only (safe) and antigravity help lists remove (FAB-3360)', function () {
+  assert.strictEqual(get('codexbar').safe, true, 'the bridge only reads its provider list');
+  assert.match(get('antigravity').usage, /\bremove\b/);
+  const src = readFileSync(new URL('../src/cli.js', import.meta.url), 'utf8');
+  assert.match(src, /keyflip antigravity \[status\|list\|capture\|switch\|remove\] {2}ANTIGRAVITY CLI/);
+});
+
 test('byGroup buckets entries by group, ordered by GROUPS', function () {
   const grouped = byGroup();
   const keys = Object.keys(grouped);
