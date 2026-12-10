@@ -1792,6 +1792,9 @@ function makeRunGuard(opts) {
 // Tests inject opts.loadavg / opts.uptime (and opts.cores, opts.sleep, opts.clock). Without an injection a test
 // process reads neither (a loaded test machine must not slow the suite); a real run reads `os`.
 const LOAD_FALLBACK_BASE_MS = 500;
+const GATE_TIMEOUT_MS = 30 * 1000;
+const GATE_STDERR_MAX = 4096;
+const GATE_SLEEP_STEP_MS = 1000;
 
 function inTestProcess() {
   return process.env.KEYFLIP_TEST_OFFLINE === '1' || !!process.env.NODE_TEST_CONTEXT;
@@ -1810,6 +1813,109 @@ function fmtLoad(n) {
 
 function fmtUptime(sec) {
   return sec == null ? 'n/a' : Math.round(sec) < 120 ? Math.round(sec) + ' s' : Math.round(sec / 60) + ' min';
+}
+
+function firstStderrLine(stderr) {
+  if (!stderr) return '';
+  const lines = String(stderr).split(/\r?\n/);
+  for (const raw of lines) {
+    // eslint-disable-next-line no-control-regex
+    const clean = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    if (clean) return clean.slice(0, 300);
+  }
+  return '';
+}
+
+function gateFailWhy(res, code) {
+  const detail = firstStderrLine(res && res.stderr);
+  if (res && res.timedOut) return 'timed out after 30 s' + (detail ? ': ' + detail : '');
+  if (res && res.error) return ((res.error && res.error.message) || String(res.error)).slice(0, 300);
+  if (res && res.signal) return 'signal ' + res.signal + (detail ? ': ' + detail : '');
+  if (code !== null) return 'exit ' + code + (detail ? ': ' + detail : '');
+  return 'exit unknown' + (detail ? ': ' + detail : '');
+}
+
+function spawnGateCmd(cmd) {
+  return new Promise(function (resolve) {
+    const shell = process.platform === 'win32' ? 'cmd' : '/bin/sh';
+    const args = process.platform === 'win32' ? ['/c', cmd] : ['-c', cmd];
+    let settled = false;
+    let timedOut = false;
+    const chunks = [];
+    let bytes = 0;
+    let child = null;
+    let timer = null;
+    let killTimer = null;
+
+    function finish(res) {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve(res);
+    }
+
+    try {
+      child = childProcess.spawn(shell, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    } catch (e) {
+      finish({ code: null, stderr: '', signal: null, timedOut: false, error: e });
+      return;
+    }
+
+    if (child.stderr) {
+      child.stderr.on('data', function (buf) {
+        if (bytes >= GATE_STDERR_MAX) return;
+        const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf));
+        const take = b.subarray(0, GATE_STDERR_MAX - bytes);
+        chunks.push(take);
+        bytes += take.length;
+      });
+    }
+
+    timer = setTimeout(function () {
+      timedOut = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* process may already have exited */
+      }
+      killTimer = setTimeout(function () {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* best-effort */
+        }
+        finish({
+          code: null,
+          stderr: Buffer.concat(chunks).toString('utf8'),
+          signal: null,
+          timedOut: true,
+          error: null,
+        });
+      }, 2000);
+      if (killTimer.unref) killTimer.unref();
+    }, GATE_TIMEOUT_MS);
+    if (timer.unref) timer.unref();
+
+    child.on('error', function (e) {
+      finish({
+        code: null,
+        stderr: Buffer.concat(chunks).toString('utf8'),
+        signal: null,
+        timedOut: timedOut,
+        error: e,
+      });
+    });
+    child.on('close', function (code, signal) {
+      finish({
+        code: typeof code === 'number' ? code : null,
+        stderr: Buffer.concat(chunks).toString('utf8'),
+        signal: signal || null,
+        timedOut: timedOut,
+        error: null,
+      });
+    });
+  });
 }
 
 function makeLoadPacer(ctx, opts, guard, pauseMs) {
@@ -1835,12 +1941,126 @@ function makeLoadPacer(ctx, opts, guard, pauseMs) {
   const maxBackoffMs = cfgNumber(ctx, opts.maxBackoffMs, 'conv.maxBackoffMs');
   const giveUpMin = cfgNumber(ctx, opts.loadGiveUpMin, 'conv.loadGiveUpMin');
   const minUptimeMin = cfgNumber(ctx, opts.minUptimeMin, 'conv.minUptimeMin');
+  const rawGateCmd =
+    typeof opts.embedGateCmd === 'string' ? opts.embedGateCmd : String(_config.get(ctx, 'conv.embedGateCmd') || '');
+  const gateCmd = rawGateCmd.trim();
+  const gateEveryS =
+    opts.embedGateEveryS !== undefined &&
+    opts.embedGateEveryS !== null &&
+    opts.embedGateEveryS !== '' &&
+    Number.isFinite(Number(opts.embedGateEveryS)) &&
+    Number(opts.embedGateEveryS) > 0
+      ? Number(opts.embedGateEveryS)
+      : Number(_config.get(ctx, 'conv.embedGateEveryS'));
+  const gateEveryMs = Math.round(gateEveryS * 1000);
+  const runGate = !gateCmd ? null : typeof opts.gateRun === 'function' ? opts.gateRun : inTestProcess() ? null : spawnGateCmd;
   const limit = factor * cores;
   const baseMs = pauseMs > 0 ? pauseMs : LOAD_FALLBACK_BASE_MS;
   let step = 0; // consecutive batches that met a load above the limit
   let highSince = null; // when the load first went above twice the limit, in this unbroken stretch
   let lastLoad = null;
   let lastSleepMs = 0;
+  let lastGateCheckAt = null;
+  let gateWarned = false;
+  const warnings = [];
+
+  function logLine(line) {
+    if (guard && typeof guard.log === 'function') {
+      guard.log(line);
+    } else if (typeof opts.log === 'function') {
+      try {
+        opts.log(line);
+      } catch {
+        /* a broken logger must never stop the build */
+      }
+    }
+  }
+
+  function warnGateOnce(why) {
+    if (gateWarned) return;
+    gateWarned = true;
+    const msg = 'embedding gate command failed (' + why + '); not waiting';
+    warnings.push(msg);
+    logLine(msg);
+    if (guard && typeof guard.warn === 'function') {
+      guard.warn(msg);
+    } else if (typeof opts.onWarn === 'function') {
+      try {
+        opts.onWarn(msg);
+      } catch {
+        /* best-effort */
+      }
+    }
+  }
+
+  function pausedStop() {
+    return {
+      reason: 'paused',
+      phase: 'embed',
+      message: 'embedding paused (keyflip conv index --resume)',
+    };
+  }
+
+  async function sleepGate(ms) {
+    if (!(ms > 0)) return;
+    if (typeof opts.sleep === 'function') {
+      await opts.sleep(ms);
+      return;
+    }
+    let left = ms;
+    while (left > 0) {
+      const chunk = Math.min(left, GATE_SLEEP_STEP_MS);
+      await pauseAtLeast(chunk);
+      left -= chunk;
+      guard.assertOk();
+      if (embedPaused(ctx)) throw new GuardStop(pausedStop());
+    }
+  }
+
+  async function checkGate() {
+    if (!runGate) return;
+    const now0 = clock();
+    if (lastGateCheckAt !== null && now0 >= lastGateCheckAt && now0 - lastGateCheckAt < gateEveryMs) return;
+    let waitedSince = null;
+    let lastWaitReason = null;
+    for (;;) {
+      guard.assertOk();
+      if (embedPaused(ctx)) throw new GuardStop(pausedStop());
+      let res = null;
+      try {
+        res = await runGate(gateCmd);
+      } catch (e) {
+        res = { code: null, stderr: '', error: e, timedOut: false };
+      }
+      guard.assertOk();
+      if (embedPaused(ctx)) throw new GuardStop(pausedStop());
+      const code = res && typeof res.code === 'number' ? res.code : null;
+      const failed = !!(res && (res.timedOut || res.error)) || (code !== 0 && code !== 1);
+      if (code === 0 && !failed) {
+        const now = clock();
+        lastGateCheckAt = now;
+        if (waitedSince !== null) {
+          logLine('embedding resumes after ' + Math.max(0, Math.round((now - waitedSince) / 1000)) + ' s');
+        }
+        return;
+      }
+      if (code === 1 && !failed) {
+        const reason = firstStderrLine(res && res.stderr) || 'gate command exited 1';
+        if (waitedSince === null) waitedSince = clock();
+        if (reason !== lastWaitReason) {
+          logLine('embedding waits: ' + reason);
+          lastWaitReason = reason;
+        }
+        await sleepGate(gateEveryMs);
+        guard.assertOk();
+        if (embedPaused(ctx)) throw new GuardStop(pausedStop());
+        continue;
+      }
+      lastGateCheckAt = clock();
+      warnGateOnce(gateFailWhy(res, code));
+      return;
+    }
+  }
 
   function stopObj(load, uptimeSec, extra) {
     return Object.assign(
@@ -1855,6 +2075,7 @@ function makeLoadPacer(ctx, opts, guard, pauseMs) {
   }
   return {
     limit: limit,
+    warnings: warnings,
     // The boot-storm check, once, before any work: a stop object or null.
     startupStop: function () {
       if (!(minUptimeMin > 0) || !readUptime) return null;
@@ -1864,6 +2085,7 @@ function makeLoadPacer(ctx, opts, guard, pauseMs) {
     },
     // Called before each embedding batch.
     beforeBatch: async function () {
+      await checkGate();
       if (!(factor > 0) || !readLoad) return;
       const load = readLoad();
       if (load == null) return;
@@ -2420,6 +2642,14 @@ async function buildRun(ctx, opts, box) {
             assertOk: function () {
               if (box.guard) box.guard.assertOk();
             },
+            log: function (line) {
+              if (box.guard) box.guard.log(line);
+            },
+            warn: function (msg) {
+              if (box.report && Array.isArray(box.report.warnings)) {
+                box.report.warnings.push({ app: 'embed-gate', error: msg });
+              }
+            },
           },
           embedPauseOf(opts),
         )
@@ -2510,6 +2740,7 @@ async function buildRun(ctx, opts, box) {
       profanityModelMasked: meta ? countProfanityModelMasked(meta.sources) : 0,
       stats: (meta && meta.stats) || emptyMeta().stats,
     };
+    box.report = report;
     if (earlyStop) {
       report.stopped = earlyStop;
       guard.log(earlyStop.message);
@@ -2825,6 +3056,7 @@ async function buildRun(ctx, opts, box) {
     profanityMasked: 0,
     profanityModelMasked: 0,
   };
+  box.report = report;
   const cappedWarning = (file, app, count) => ({
     path: file,
     app: app,
@@ -4917,7 +5149,16 @@ async function embedRawRun(ctx, opts) {
     }
   };
   const pauseMs = embedPauseOf(opts);
-  const pacer = makeLoadPacer(ctx, Object.assign({}, opts, { sleep: nap }), guard, pauseMs);
+  const pacer = makeLoadPacer(
+    ctx,
+    Object.assign({}, opts, { sleep: nap }),
+    Object.assign({}, guard, {
+      warn: function (msg) {
+        (report.warnings = report.warnings || []).push({ app: 'embed-gate', error: msg });
+      },
+    }),
+    pauseMs,
+  );
   guard.setNote(pacer.note);
   const batchSize = opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
   const maxChunks = opts.maxChunks > 0 ? Math.floor(Number(opts.maxChunks)) : Infinity;

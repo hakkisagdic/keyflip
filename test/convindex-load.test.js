@@ -353,3 +353,303 @@ test('a run stopped right after boot does not load the local profanity model', a
   assert.strictEqual(early.stopped.reason, 'load');
   assert.ok(!loadFailed(early), 'no model load on an early stop: ' + JSON.stringify(early.warnings));
 });
+
+test('embed gate: exit 0 goes straight on with no waits, warnings, or gate logs', async function () {
+  const ctx = ctxFor();
+  config.set(ctx, 'conv.embedGateCmd', 'check-swap');
+  writeConv(ctx, 'conv-a', 2);
+  const calls = {};
+  const sleeps = [];
+  const log = [];
+  let gateCalls = 0;
+  const r = await convindex.build(ctx, {
+    embed: true,
+    embedBatch: 1,
+    embedPauseMs: 0,
+    uptime: () => 100000,
+    post: stub(calls),
+    sleep: async (ms) => void sleeps.push(ms),
+    log: (l) => log.push(l),
+    gateRun: async (cmd) => {
+      gateCalls++;
+      assert.strictEqual(cmd, 'check-swap');
+      return { code: 0, stderr: '' };
+    },
+  });
+  assert.strictEqual(r.stopped, undefined);
+  assert.strictEqual(r.embedded, 1);
+  assert.strictEqual(calls.calls, 2);
+  assert.strictEqual(gateCalls, 1);
+  assert.deepStrictEqual(sleeps, []);
+  assert.deepStrictEqual(r.warnings, []);
+  assert.ok(!log.some((l) => /embedding waits|embedding resumes|embedding gate/.test(l)), log.join(' | '));
+});
+
+test('embed gate: exit 1 twice then 0 on --embed-only waits, logs waits and resume, then embeds', async function () {
+  const ctx = ctxFor();
+  writeConv(ctx, 'conv-a', 2);
+  const lex = await convindex.build(ctx, { embed: false });
+  assert.strictEqual(lex.indexed, 1);
+
+  config.set(ctx, 'conv.embedGateCmd', 'check-swap');
+  config.set(ctx, 'conv.embedGateEveryS', '30');
+
+  let now = 1_000_000;
+  const sleeps = [];
+  const log = [];
+  const calls = {};
+  const responses = [
+    { code: 1, stderr: 'swap 45 GB and growing\nextra line\n' },
+    { code: 1, stderr: 'swap 45 GB and growing\nanother line\n' },
+    { code: 0, stderr: '' },
+  ];
+  const r = await convindex.build(ctx, {
+    embedOnly: true,
+    embedBatch: 1,
+    embedPauseMs: PAUSE,
+    uptime: () => 100000,
+    clock: () => now,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      now += ms;
+    },
+    post: stub(calls),
+    log: (l) => log.push(l),
+    gateRun: async () => responses.shift() || { code: 0, stderr: '' },
+  });
+  assert.strictEqual(r.stopped, undefined);
+  assert.strictEqual(r.embedded, 1);
+  assert.strictEqual(calls.calls, 2);
+  assert.deepStrictEqual(sleeps, [30000, 30000]);
+  assert.deepStrictEqual(r.warnings, []);
+  const waitLines = log.filter((l) => /^embedding waits: /.test(l));
+  assert.deepStrictEqual(waitLines, ['embedding waits: swap 45 GB and growing']);
+  const resumeLines = log.filter((l) => /^embedding resumes after /.test(l));
+  assert.deepStrictEqual(resumeLines, ['embedding resumes after 60 s']);
+
+  // A changed wait reason during a wait logs the new reason once.
+  const ctx2 = ctxFor();
+  config.set(ctx2, 'conv.embedGateCmd', 'check-swap');
+  config.set(ctx2, 'conv.embedGateEveryS', '15');
+  const log2 = [];
+  let now2 = 0;
+  const seq = [
+    { code: 1, stderr: 'swap growing' },
+    { code: 1, stderr: 'swap growing' },
+    { code: 1, stderr: 'disk space low' },
+    { code: 0, stderr: '' },
+  ];
+  const pacer = convindex.makeLoadPacer(
+    ctx2,
+    {
+      clock: () => now2,
+      sleep: async (ms) => {
+        now2 += ms;
+      },
+      gateRun: async () => seq.shift(),
+    },
+    { assertOk() {}, log: (l) => log2.push(l) },
+    0,
+  );
+  await pacer.beforeBatch();
+  assert.deepStrictEqual(log2, [
+    'embedding waits: swap growing',
+    'embedding waits: disk space low',
+    'embedding resumes after 45 s',
+  ]);
+});
+
+test('embed gate: exit 2, timeout, or spawn error goes on with one warning per run', async function () {
+  const ctx = ctxFor();
+  config.set(ctx, 'conv.embedGateCmd', 'check-swap');
+  config.set(ctx, 'conv.embedGateEveryS', '10');
+  writeConv(ctx, 'conv-a', 3);
+
+  let now = 1000;
+  const sleeps = [];
+  const log = [];
+  let gateCalls = 0;
+  const r = await convindex.build(ctx, {
+    embed: true,
+    embedBatch: 1,
+    embedPauseMs: 0,
+    uptime: () => 100000,
+    clock: () => now,
+    sleep: async (ms) => void sleeps.push(ms),
+    log: (l) => log.push(l),
+    post: async (url, body) => {
+      now += 15000;
+      return stub({})(url, body);
+    },
+    gateRun: async () => {
+      gateCalls++;
+      return { code: 2, stderr: 'bad flag\nmore\n' };
+    },
+  });
+  assert.strictEqual(r.stopped, undefined);
+  assert.strictEqual(r.embedded, 1);
+  assert.strictEqual(gateCalls, 3);
+  assert.deepStrictEqual(sleeps, []);
+  assert.strictEqual(r.warnings.length, 1);
+  assert.strictEqual(r.warnings[0].error, 'embedding gate command failed (exit 2: bad flag); not waiting');
+
+  // Timeout and spawn error via makeLoadPacer each warn once and do not wait.
+  for (const runner of [
+    async () => ({ code: null, timedOut: true, stderr: '' }),
+    async () => {
+      throw new Error('ENOENT: missing gate');
+    },
+  ]) {
+    const pCtx = ctxFor();
+    config.set(pCtx, 'conv.embedGateCmd', 'check-swap');
+    config.set(pCtx, 'conv.embedGateEveryS', '10');
+    let pNow = 0;
+    const pSleeps = [];
+    const warns = [];
+    const pacer = convindex.makeLoadPacer(
+      pCtx,
+      {
+        clock: () => pNow,
+        sleep: async (ms) => void pSleeps.push(ms),
+        gateRun: runner,
+      },
+      { assertOk() {}, warn: (m) => warns.push(m) },
+      0,
+    );
+    await pacer.beforeBatch();
+    pNow += 20000;
+    await pacer.beforeBatch();
+    assert.deepStrictEqual(pSleeps, []);
+    assert.strictEqual(warns.length, 1);
+    assert.match(warns[0], /^embedding gate command failed \(.+\); not waiting$/);
+  }
+});
+
+test('embed gate: guard stop during a wait saves progress and ends cleanly; pause file stops wait', async function () {
+  const ctx = ctxFor();
+  config.set(ctx, 'conv.embedGateCmd', 'check-swap');
+  config.set(ctx, 'conv.embedGateEveryS', '60');
+  writeConv(ctx, 'conv-old', 1, '01');
+  writeConv(ctx, 'conv-new', 1, '02');
+
+  let now = 1_000_000;
+  let gateCalls = 0;
+  const r = await convindex.build(ctx, {
+    embed: true,
+    embedBatch: 1,
+    embedPauseMs: 0,
+    maxRunMinutes: 2,
+    uptime: () => 100000,
+    clock: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    post: async (url, body) => {
+      now += 70000;
+      return stub({})(url, body);
+    },
+    gateRun: async () => {
+      gateCalls++;
+      return gateCalls === 1 ? { code: 0, stderr: '' } : { code: 1, stderr: 'swap high' };
+    },
+  });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.stopped && r.stopped.reason, 'time');
+  assert.strictEqual(r.embedded, 1, 'conv-new keeps its vectors');
+  const meta = JSON.parse(fs.readFileSync(convindex.metaPath(ctx), 'utf8'));
+  const withVec = Object.values(meta.sources).filter((s) => s.vec && s.vec.count > 0);
+  assert.strictEqual(withVec.length, 1);
+
+  // Pause file written during a gate wait stops embedding cleanly without sending batches.
+  const pCtx = ctxFor();
+  config.set(pCtx, 'conv.embedGateCmd', 'check-swap');
+  config.set(pCtx, 'conv.embedGateEveryS', '60');
+  writeConv(pCtx, 'conv-a', 1);
+  const calls = {};
+  let pGateCalls = 0;
+  const pausedRun = await convindex.build(pCtx, {
+    embed: true,
+    embedBatch: 1,
+    embedPauseMs: 0,
+    uptime: () => 100000,
+    post: stub(calls),
+    sleep: async () => {
+      convindex.embedPause(pCtx, true);
+    },
+    gateRun: async () => {
+      pGateCalls++;
+      return { code: 1, stderr: 'swap high' };
+    },
+  });
+  assert.strictEqual(pGateCalls, 1);
+  assert.strictEqual(calls.calls, undefined);
+  assert.strictEqual(pausedRun.stopped, undefined);
+  assert.strictEqual(pausedRun.embedding && pausedRun.embedding.paused, true);
+});
+
+test('embed gate: asked at most once per interval between batches (including clock starting at 0)', async function () {
+  const ctx = ctxFor();
+  config.set(ctx, 'conv.embedGateCmd', 'check-swap');
+  config.set(ctx, 'conv.embedGateEveryS', '60');
+  writeConv(ctx, 'conv-a', 4);
+
+  let now = 0;
+  let gateCalls = 0;
+  const calls = {};
+  const r = await convindex.build(ctx, {
+    embed: true,
+    embedBatch: 1,
+    embedPauseMs: 0,
+    uptime: () => 100000,
+    clock: () => now,
+    post: async (url, body) => {
+      const res = await stub(calls)(url, body);
+      now += 25000;
+      return res;
+    },
+    gateRun: async () => {
+      gateCalls++;
+      return { code: 0, stderr: '' };
+    },
+  });
+  assert.strictEqual(r.stopped, undefined);
+  assert.strictEqual(calls.calls, 4);
+  assert.strictEqual(gateCalls, 2, 'asked at t=0 and t=75000 ms, skipped at t=25000 and t=50000');
+});
+
+test('embed gate: empty command never calls gateRun; test process without gateRun never spawns', async function () {
+  for (const cmd of ['', '   ']) {
+    const ctx = ctxFor();
+    if (cmd) config.set(ctx, 'conv.embedGateCmd', cmd);
+    writeConv(ctx, 'conv-a', 2);
+    const r = await convindex.build(ctx, {
+      embed: true,
+      embedBatch: 1,
+      embedPauseMs: 0,
+      uptime: () => 100000,
+      post: stub({}),
+      gateRun: async () => {
+        throw new Error('empty gate command must never call gateRun');
+      },
+    });
+    assert.strictEqual(r.stopped, undefined);
+    assert.strictEqual(r.embedded, 1);
+  }
+
+  const ctx2 = ctxFor();
+  config.set(ctx2, 'conv.embedGateCmd', 'exit 1');
+  writeConv(ctx2, 'conv-a', 2);
+  const sleeps = [];
+  const r2 = await convindex.build(ctx2, {
+    embed: true,
+    embedBatch: 1,
+    embedPauseMs: 0,
+    uptime: () => 100000,
+    post: stub({}),
+    sleep: async (ms) => void sleeps.push(ms),
+  });
+  assert.strictEqual(r2.stopped, undefined);
+  assert.strictEqual(r2.embedded, 1);
+  assert.deepStrictEqual(sleeps, []);
+  assert.deepStrictEqual(r2.warnings, []);
+});
