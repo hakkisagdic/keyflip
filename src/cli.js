@@ -9521,7 +9521,7 @@ const CONV_USAGE = [
   '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw]',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
-  '       keyflip conv index [--embed|--no-embed] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
+  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv index --embed-raw [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
@@ -9773,8 +9773,16 @@ async function convBuild(ctx, rest, embedDefault) {
   if (!maxRss.ok) throw new Error(maxRss.error);
   const maxRun = convInt(rest, '--max-run-min', null, 0, 10080);
   if (!maxRun.ok) throw new Error(maxRun.error);
-  const embed =
-    embedDefault != null ? embedDefault : rest.indexOf('--no-embed') !== -1 ? false : rest.indexOf('--embed') !== -1;
+  const embedOnly = rest.indexOf('--embed-only') !== -1;
+  const noEmbed = rest.indexOf('--no-embed') !== -1;
+  if (embedOnly && noEmbed) throw new Error('--embed-only cannot be combined with --no-embed');
+  const embed = embedOnly
+    ? true
+    : embedDefault != null
+      ? embedDefault
+      : noEmbed
+        ? false
+        : rest.indexOf('--embed') !== -1;
   const background = rest.indexOf('--background') !== -1 && rest.indexOf('--foreground') === -1;
   const t0 = Date.now();
   let lastPct = -1;
@@ -9782,6 +9790,7 @@ async function convBuild(ctx, rest, embedDefault) {
     apps: f.apps,
     limitSources: ls.value,
     embed: embed,
+    embedOnly: embedOnly,
     embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
     embedBatch: batch.value != null ? batch.value : _cfg.get(ctx, 'conv.embedBatch'),
     maxEmbedSources: maxEmbed.value,
@@ -9946,7 +9955,60 @@ function convGapText(c) {
     (parts.length ? ' (' + parts.join(', ') + ')' : '')
   );
 }
+function convVectorsLine(r, alwaysShowRemaining) {
+  if (r.backgroundEmbed && (r.backgroundEmbed.started || r.backgroundEmbed.alreadyRunning)) {
+    return style.dim(
+      'Vectors: regenerating incrementally in the background (pid ' +
+        r.backgroundEmbed.pid +
+        ' · ' +
+        (r.backgroundEmbed.model || 'bge-m3') +
+        ') — check progress with `keyflip conv status`.',
+    );
+  }
+  if (!r.embedding) return null;
+  if (r.embedding.busy) {
+    return style.dim(
+      'Vectors: another embedding pass is already running' +
+        (r.embedding.busyPid ? ' (pid ' + r.embedding.busyPid + ')' : '') +
+        ' — skipped duplicate embed work.',
+    );
+  }
+  if (r.embedding.paused) {
+    return style.warn(
+      'Vectors: ' +
+        (r.embedded ? r.embedded + ' conversation(s) embedded · ' : '') +
+        'embedding paused (keyflip conv index --resume)' +
+        (alwaysShowRemaining || r.embedding.remainingSources
+          ? ' · ' + (r.embedding.remainingSources || 0) + ' remaining'
+          : ''),
+    );
+  }
+  if (r.embedding.error) {
+    return style.warn('Vectors failed: ' + r.embedding.error);
+  }
+  return (
+    'Vectors: ' +
+    r.embedded +
+    ' conversation(s) embedded · ' +
+    r.embedding.model +
+    ' @ ' +
+    r.embedding.host +
+    (alwaysShowRemaining || r.embedding.remainingSources
+      ? ' · ' + (r.embedding.remainingSources || 0) + ' remaining'
+      : '')
+  );
+}
 function convReportText(ctx, r) {
+  if (r.busy) {
+    return r.message || 'another conv index run is in progress (pid ' + (r.busyPid || '?') + '); this one did nothing';
+  }
+  if (r.embedOnly) {
+    const lines = [];
+    if (r.stopped) lines.push(style.warn('Stopped early: ' + r.stopped.message));
+    const vecLine = convVectorsLine(r, true);
+    if (vecLine) lines.push(vecLine);
+    return lines.join('\n');
+  }
   const s = r.stats || {};
   const parts = [
     r.indexed + ' parsed',
@@ -10007,41 +10069,9 @@ function convReportText(ctx, r) {
   if (r.coverage && r.coverage.missing) {
     line += '\n' + style.dim('Not in the index yet: ' + convGapText(r.coverage));
   }
-  if (r.backgroundEmbed && (r.backgroundEmbed.started || r.backgroundEmbed.alreadyRunning)) {
-    line +=
-      '\n' +
-      style.dim(
-        'Vectors: regenerating incrementally in the background (pid ' +
-          r.backgroundEmbed.pid +
-          ' · ' +
-          (r.backgroundEmbed.model || 'bge-m3') +
-          ') — check progress with `keyflip conv status`.',
-      );
-  } else if (r.embedding) {
-    line +=
-      '\n' +
-      (r.embedding.busy
-        ? style.dim(
-            'Vectors: another embedding pass is already running' +
-              (r.embedding.busyPid ? ' (pid ' + r.embedding.busyPid + ')' : '') +
-              ' — skipped duplicate embed work.',
-          )
-        : r.embedding.paused
-          ? style.warn(
-              'Vectors: ' +
-                (r.embedded ? r.embedded + ' conversation(s) embedded · ' : '') +
-                'embedding paused (keyflip conv index --resume)' +
-                (r.embedding.remainingSources ? ' · ' + r.embedding.remainingSources + ' remaining' : ''),
-            )
-          : r.embedding.error
-          ? style.warn('Vectors failed: ' + r.embedding.error)
-          : 'Vectors: ' +
-            r.embedded +
-            ' conversation(s) embedded · ' +
-            r.embedding.model +
-            ' @ ' +
-            r.embedding.host +
-            (r.embedding.remainingSources ? ' · ' + r.embedding.remainingSources + ' remaining' : ''));
+  const vecLine = convVectorsLine(r, false);
+  if (vecLine) {
+    line += '\n' + vecLine;
   } else {
     // Embed-less passes must not claim there are no vectors at all: the previous embedding
     // survives, only chunks born in THIS pass are missing theirs.
@@ -10388,8 +10418,13 @@ async function cmdConv(ctx, rest) {
           st.pendingSources +
           ' conversation(s) (~' +
           st.pendingTokensEstimate +
-          ' tokens)',
+          ' tokens)' +
+          (st.embedRate > 0
+            ? ' · rate ' + st.embedRate + ' chunks/h' + (st.embedEta ? ' · ETA ' + st.embedEta : '')
+            : ' · rate 0 chunks/h'),
       );
+    } else if (st.embedRate > 0) {
+      print('  embed rate: ' + st.embedRate + ' chunks/h (last 60 min)');
     }
     if (s.byApp) {
       print('  by app:');
@@ -10430,7 +10465,7 @@ async function cmdConv(ctx, rest) {
     }
     if (args.indexOf('--resume') !== -1) {
       const r = _convindex.embedPause(ctx, false);
-      if (args.indexOf('--embed-raw') === -1 && args.indexOf('--embed') === -1) {
+      if (args.indexOf('--embed-raw') === -1 && args.indexOf('--embed') === -1 && args.indexOf('--embed-only') === -1) {
         const raw = _convindex.rawStatus(ctx, _convindex.spaceOf({}, ctx));
         const e = raw && raw.embedding;
         if (JSON_MODE)

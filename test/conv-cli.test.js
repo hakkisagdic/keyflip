@@ -540,3 +540,92 @@ test('conv index --pause and --resume stop all GPU embedding against a loopback 
   assert.ok(idxResumed.embedded >= 1);
   assert.ok(!idxResumed.embedding.paused);
 });
+
+test('FAB-3522 CLI: --embed-only, conflict with --no-embed, build.lock contention, and status embedRate/ETA', async function (t) {
+  const h = home();
+  t.after(() => fs.rmSync(h, { recursive: true, force: true }));
+  const dir = path.join(h, '.claude', 'projects', '-work-proj');
+  fs.writeFileSync(
+    path.join(dir, 'sess-second.jsonl'),
+    JSON.stringify({
+      type: 'user',
+      timestamp: '2026-01-02T10:00:00.000Z',
+      message: { role: 'user', content: 'Second conversation for embed-only CLI test.' },
+    }) + '\n',
+  );
+
+  // Reject --embed-only together with --no-embed
+  const badFlags = run(h, ['conv', 'index', '--embed-only', '--no-embed']);
+  assert.notStrictEqual(badFlags.status, 0);
+  assert.match(badFlags.stderr + badFlags.stdout, /--embed-only.*--no-embed/);
+
+  // Build lexical index only
+  const lex = run(h, ['conv', 'index', '--no-embed', '--json']);
+  assert.strictEqual(lex.status, 0, lex.stderr);
+  assert.strictEqual(json(lex).stats.sources, 2);
+
+  // Loopback embedder
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => {
+      body += d;
+    });
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ embeddings: parsed.input.map(() => new Array(8).fill(0.5)) }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const embedUrl = 'http://127.0.0.1:' + server.address().port + '/api/embed';
+
+  // Partial embed-only (1 of 2) -> status shows embedRate > 0 and embedEta
+  const partial = await runAsync(h, ['conv', 'index', '--embed-only', '--max-embed', '1'], {
+    KEYFLIP_EMBED_URL: embedUrl,
+  });
+  assert.strictEqual(partial.status, 0, partial.stderr);
+  assert.match(partial.stdout, /Vectors: 1 conversation\(s\) embedded .* · 1 remaining/);
+
+  const stJson = json(run(h, ['conv', 'status', '--json'], { KEYFLIP_EMBED_URL: embedUrl }));
+  assert.strictEqual(stJson.embedRate, 1);
+  assert.ok(typeof stJson.embedEta === 'string' && !Number.isNaN(Date.parse(stJson.embedEta)));
+
+  const stText = run(h, ['conv', 'status'], { KEYFLIP_EMBED_URL: embedUrl });
+  assert.strictEqual(stText.status, 0, stText.stderr);
+  assert.match(stText.stdout, /rate 1 chunks\/h · ETA /);
+
+  // Finish remaining via --embed-only, then verify second pass prints 0 remaining
+  const finish = await runAsync(h, ['conv', 'index', '--embed-only'], { KEYFLIP_EMBED_URL: embedUrl });
+  assert.strictEqual(finish.status, 0, finish.stderr);
+  assert.match(finish.stdout, /Vectors: 1 conversation\(s\) embedded .* · 0 remaining/);
+
+  const idle = await runAsync(h, ['conv', 'index', '--embed-only'], { KEYFLIP_EMBED_URL: embedUrl });
+  assert.strictEqual(idle.status, 0, idle.stderr);
+  assert.match(idle.stdout, /Vectors: 0 conversation\(s\) embedded .* · 0 remaining/);
+
+  // Concurrent main build exits 0 immediately while build.lock is held by a live pid
+  const lockFile = path.join(h, '.config', 'keyflip', 'conv-index', 'build.lock');
+  const holder = _child_process.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+  const holderExited = new Promise((resolve) => holder.on('exit', resolve));
+  fs.writeFileSync(
+    lockFile,
+    JSON.stringify({ pid: holder.pid, startedAt: new Date().toISOString(), token: 'cli-lock-holder' }) + '\n',
+  );
+  try {
+    const busy = await runAsync(h, ['conv', 'index']);
+    assert.strictEqual(busy.status, 0, busy.stderr);
+    assert.strictEqual(
+      busy.stdout.trim(),
+      'another conv index run is in progress (pid ' + holder.pid + '); this one did nothing',
+    );
+  } finally {
+    holder.kill('SIGKILL');
+    await holderExited;
+  }
+
+  // Stale lock (dead pid) is taken over
+  const afterStale = run(h, ['conv', 'index', '--no-embed', '--json']);
+  assert.strictEqual(afterStale.status, 0, afterStale.stderr);
+  assert.ok(!json(afterStale).busy);
+});

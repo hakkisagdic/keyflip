@@ -26,6 +26,7 @@ import zlib from 'zlib';
 import { StringDecoder } from 'string_decoder';
 import { run } from './exec.js';
 import * as transcript from './transcript.js';
+import * as _config from './config.js';
 import * as _images from './convimages.js';
 import * as _raw from './convraw.js';
 import * as foreign from './foreign.js';
@@ -45,7 +46,6 @@ const MAX_LINE_CHARS = 32 * 1024 * 1024; // guard against a single multi-hundred
 const MAX_TEXT_BYTES = 256 * 1024 * 1024; // decompressed / accumulated text cap (zstd & memory guard)
 const MAX_MESSAGE_CHARS = 200000;
 const MAX_MESSAGES = 500000;
-const SOURCE_BUDGET = 50000;
 const PER_APP_BUDGET = 25000;
 
 function sourceKey(x) {
@@ -1887,7 +1887,9 @@ function discover(ctx, opts) {
   // Sort newest-first BEFORE capping so a tool discovered late or a huge Kiro backlog never
   // starves newer chats across other tools.
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const perAppCap = opts.perAppBudget > 0 ? opts.perAppBudget : PER_APP_BUDGET;
+  const cfgBudget = ctx && ctx.configDir ? _config.get(ctx, 'conv.sourceBudget') : 0;
+  const budget = opts.limitSources || opts.sourceBudget || cfgBudget || 0;
+  const perAppCap = opts.perAppBudget > 0 ? opts.perAppBudget : budget > 0 ? PER_APP_BUDGET : Infinity;
   const appCounts = Object.create(null);
   const appAllowed = [];
   for (const src of candidates) {
@@ -1897,9 +1899,8 @@ function discover(ctx, opts) {
     appCounts[app] = n + 1;
     appAllowed.push(src);
   }
-  const budget = opts.limitSources || opts.sourceBudget || SOURCE_BUDGET;
   let out;
-  if (appAllowed.length <= budget) {
+  if (!(budget > 0) || appAllowed.length <= budget) {
     out = appAllowed;
   } else {
     const byApp = new Map();
@@ -2138,7 +2139,6 @@ export {
   MAX_FILE_BYTES,
   MAX_STREAM_BYTES,
   MAX_MESSAGE_CHARS,
-  SOURCE_BUDGET,
   PER_APP_BUDGET,
   sourceKey,
   discover,

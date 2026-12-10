@@ -524,3 +524,31 @@ test('K8 CLI: keyflip config set desktop.agent true -> get returns true; negativ
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('FAB-3522: conv.sourceBudget and conv.maxLoadFactor defaults and bounds', function () {
+  const ctx = makeCtx();
+  try {
+    const d = config.describe();
+    assert.strictEqual(d['conv.sourceBudget'].type, 'int');
+    assert.strictEqual(d['conv.sourceBudget'].default, 0);
+    assert.strictEqual(d['conv.sourceBudget'].min, 0);
+    assert.strictEqual(d['conv.sourceBudget'].max, 10000000);
+    assert.strictEqual(config.get(ctx, 'conv.sourceBudget'), 0);
+    assert.strictEqual(config.set(ctx, 'conv.sourceBudget', '50'), 50);
+    assert.strictEqual(config.set(ctx, 'conv.sourceBudget', '0'), 0);
+    assert.throws(function () {
+      config.set(ctx, 'conv.sourceBudget', '-1');
+    }, /must be >= 0/);
+    assert.throws(function () {
+      config.set(ctx, 'conv.sourceBudget', '10000001');
+    }, /must be <= 10000000/);
+
+    assert.strictEqual(d['conv.maxLoadFactor'].type, 'float');
+    assert.strictEqual(d['conv.maxLoadFactor'].default, 0);
+    assert.strictEqual(config.get(ctx, 'conv.maxLoadFactor'), 0);
+    assert.match(d['conv.maxLoadFactor'].help, /GPU embedding/i);
+    assert.match(d['conv.maxLoadFactor'].help, /runnable process/i);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
