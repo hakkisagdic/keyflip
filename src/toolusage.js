@@ -328,7 +328,9 @@ async function callInjectedKeychain(kc, user) {
 
 function findCopilotSecurityAccount(user, deps) {
   const run = (deps && deps.run) || execRun;
-  const meta = run('/usr/bin/security', ['find-generic-password', '-s', COPILOT_SERVICE], undefined, { timeoutMs: 5000 });
+  const meta = run('/usr/bin/security', ['find-generic-password', '-s', COPILOT_SERVICE], undefined, {
+    timeoutMs: 5000,
+  });
   if (!meta || meta.code !== 0) return null;
   const seenAcct = parseSecurityAccount(meta.stdout);
   if (seenAcct && copilotKeychainAccountMatch(seenAcct, user)) return seenAcct;
@@ -355,12 +357,9 @@ async function copilotKeychainToken(ctx, user, deps) {
   const acct = findCopilotSecurityAccount(user, deps);
   if (!acct) return { found: false, token: null };
   const run = (deps && deps.run) || execRun;
-  const r = run(
-    '/usr/bin/security',
-    ['find-generic-password', '-s', COPILOT_SERVICE, '-a', acct, '-w'],
-    undefined,
-    { timeoutMs: 5000 },
-  );
+  const r = run('/usr/bin/security', ['find-generic-password', '-s', COPILOT_SERVICE, '-a', acct, '-w'], undefined, {
+    timeoutMs: 5000,
+  });
   if (r && r.code === 0 && r.stdout && r.stdout.trim()) {
     return { found: true, token: registerSecret(String(r.stdout).trim()) };
   }
@@ -397,7 +396,10 @@ async function copilotToken(ctx, user, deps) {
     return { token: registerSecret(String(deps.copilotToken).trim()), source: 'deps' };
   }
   if (user && user.login) {
-    const kc = await copilotKeychainToken(ctx, user, deps);
+    // The copilot-cli Keychain item trusts only the Copilot binary: reading its secret with `security -w` puts a
+    // Keychain dialog on the owner's screen at every refresh. Only on request (or an injected reader in tests).
+    const kcAllowed = (deps && deps.keychain !== undefined) || env.KEYFLIP_COPILOT_KEYCHAIN === '1';
+    const kc = kcAllowed ? await copilotKeychainToken(ctx, user, deps) : { found: false, token: null };
     if (kc.found && kc.token) return { token: kc.token, source: 'keychain' };
     const run = (deps && deps.run) || execRun;
     try {
@@ -513,6 +515,14 @@ async function readCopilot(ctx, deps) {
   const tok = await copilotToken(ctx, user, deps);
   if (!tok.token) {
     if (tok.ghMismatch) return { login: login, used: null, reason: tok.reason };
+    // Signed in (its Keychain item is there, read without its secret) but no token keyflip may use: not signed out.
+    if (user && (await copilotKeychainHasToken(ctx, user, deps)) === true) {
+      return {
+        login: login,
+        used: null,
+        reason: 'premium quota unreadable: sign the gh CLI in as this account or set GITHUB_COPILOT_TOKEN',
+      };
+    }
     if (user || copilotConfigPresent(ctx, deps) || copilotDirPresent(ctx, deps)) {
       syncCopilotNotice(ctx, true, login, deps, nowMs);
       return { login: login, used: null, signedOut: true, reason: COPILOT_SIGNED_OUT };
@@ -657,7 +667,8 @@ async function refreshAll(ctx, deps) {
       const kept = keep(prevCop, curCop, 'copilot-api');
       const login = curCop && curCop.login !== undefined ? curCop.login : (prevCop && prevCop.login) || null;
       if (login) kept.login = login;
-      const credits = (curCop && curCop.credits) || (!(curCop && curCop.used !== undefined) && prevCop && prevCop.credits);
+      const credits =
+        (curCop && curCop.credits) || (!(curCop && curCop.used !== undefined) && prevCop && prevCop.credits);
       if (credits) kept.credits = credits;
       if (curCop && curCop.plan && !kept.plan) kept.plan = curCop.plan;
       cache.copilot = kept;

@@ -149,8 +149,7 @@ test('tool-usage.json is not an account', () => {
 function writeCopilotCfg(ctx, objOrText) {
   const dir = path.join(ctx.home, '.copilot');
   fs.mkdirSync(dir, { recursive: true });
-  const content =
-    typeof objOrText === 'string' ? objOrText : JSON.stringify(objOrText, null, 2);
+  const content = typeof objOrText === 'string' ? objOrText : JSON.stringify(objOrText, null, 2);
   fs.writeFileSync(path.join(dir, 'config.json'), content, { mode: 0o600 });
 }
 
@@ -247,10 +246,11 @@ test('Copilot token order: env wins, then keychain for signed-in login, then gh 
   assert.strictEqual(ghCalls, 0);
   assert.strictEqual(rKc.used, 40);
 
-  // 3. macOS security CLI fallback: inspects metadata without -w, reads -w only for matching account
+  // 3. macOS security CLI fallback (opt-in: KEYFLIP_COPILOT_KEYCHAIN=1, the item's secret read prompts the owner):
+  // inspects metadata without -w, reads -w only for matching account
   const secCalls = [];
   const rMacOk = await tu.readCopilot(ctx, {
-    env: {},
+    env: { KEYFLIP_COPILOT_KEYCHAIN: '1' },
     platform: 'darwin',
     run: (cmd, args) => {
       secCalls.push([cmd, args]);
@@ -260,7 +260,11 @@ test('Copilot token order: env wins, then keychain for signed-in login, then gh 
           stdout: 'keychain: "/tmp/login.keychain-db"\n    "acct"<blob>="https://github.com:octodev"\n',
         };
       }
-      if (cmd === '/usr/bin/security' && args.indexOf('-w') !== -1 && args.indexOf('https://github.com:octodev') !== -1) {
+      if (
+        cmd === '/usr/bin/security' &&
+        args.indexOf('-w') !== -1 &&
+        args.indexOf('https://github.com:octodev') !== -1
+      ) {
         return { code: 0, stdout: 'fake-sec-tok\n' };
       }
       return { code: 1, stdout: '', stderr: 'not found' };
@@ -493,4 +497,32 @@ test('Copilot signed-out alarm: missing lastLoggedInUser, missing keychain token
   const restored = tu.readCache(ctxC);
   assert.strictEqual(restored.copilot.used, 12);
   assert.strictEqual(restored.copilot.signedOut, undefined);
+});
+
+test('Copilot: without opt-in the Keychain secret is never read (no -w), gh is used when it is the same login', async () => {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || '/tmp'), 'kf-cop-optin-'));
+  fs.mkdirSync(path.join(home, '.copilot'));
+  fs.writeFileSync(
+    path.join(home, '.copilot', 'config.json'),
+    '// comment\n{"lastLoggedInUser":{"host":"https://github.com","login":"octodev"}}\n',
+  );
+  const calls = [];
+  const ctx = { home: home };
+  const r = await tu.readCopilot(ctx, {
+    env: {},
+    platform: 'darwin',
+    raise: false,
+    run: (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === 'gh' && args[0] === 'api') return { code: 0, stdout: '{"login":"octodev"}' };
+      if (cmd === 'gh' && args[0] === 'auth') return { code: 0, stdout: 'fake-gh-tok\n' };
+      return { code: 44, stdout: '' };
+    },
+    fetch: async (url, init) => {
+      assert.strictEqual(init.headers.Authorization, 'token fake-gh-tok');
+      return json({ quota_snapshots: { premium_interactions: { percent_remaining: 70, unlimited: false } } });
+    },
+  });
+  assert.strictEqual(r.used, 30);
+  assert.ok(!calls.some((c) => c[0] === '/usr/bin/security' && c[1].indexOf('-w') !== -1), 'no -w read');
 });
