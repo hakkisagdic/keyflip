@@ -76,13 +76,7 @@ const CURL_HEADER_NAMES = [
 const CURL_AUTH_SCHEMES = [ci('bearer'), ci('basic'), ci('token'), ci('apikey'), ci('digest')].join('|');
 const CURL_HDR_PREFIX = '(?:^|[\\s;|&(])(?:-H[ \\t]{1,8}|--header(?:=|[ \\t]{1,8}))';
 const CURL_HDR_VAL_GUARD =
-  '(?!(?:(?:' +
-  CURL_AUTH_SCHEMES +
-  ')[ \\t]{1,8})?(?:[$<[«]|' +
-  ci('your') +
-  '[-_]|' +
-  ci('changeme') +
-  '))';
+  '(?!(?:(?:' + CURL_AUTH_SCHEMES + ')[ \\t]{1,8})?(?:[$<[«]|' + ci('your') + '[-_]|' + ci('changeme') + '))';
 const CURL_AUTH_HEADER_RE = new RegExp(
   '(?<=' +
     CURL_HDR_PREFIX +
@@ -96,7 +90,7 @@ const CURL_AUTH_HEADER_RE = new RegExp(
     CURL_HDR_PREFIX +
     "'(?:" +
     CURL_HEADER_NAMES +
-    ")[ \\t]{0,4}:[ \\t]{0,8})" +
+    ')[ \\t]{0,4}:[ \\t]{0,8})' +
     CURL_HDR_VAL_GUARD +
     "[^ \\t'\\r\\n][^'\\r\\n]*",
 );
@@ -321,42 +315,50 @@ function looksSecret(val) {
 }
 
 /**
- * Replace every known secret shape in a string with the REDACTED marker.
+ * Replace every known secret shape in a string with the REDACTED marker (or `opts.marker`).
+ * Delegates to `maskSecrets` with `includeGenericHex: true` by default so callers honour
+ * `p.validate` while keeping existing long-hex redaction behaviour.
  * @param {string | null | undefined} s - Input text.
+ * @param {{ marker?: string, includeGenericHex?: boolean, patterns?: SecretPattern[] }} [opts] - Redaction options.
  * @returns {RedactResult} The redacted text and count of replacements.
  */
-function redactShapes(s) {
-  let out = String(s == null ? '' : s);
-  let count = 0;
-  for (const p of SECRET_PATTERNS) {
-    out = out.replace(new RegExp(p.re.source, 'g'), function (match) {
-      if (p.validate && !p.validate(match)) return match;
-      count++;
-      return REDACTED;
-    });
-  }
-  return { text: out, count: count };
+function redactShapes(s, opts) {
+  const options = opts || {};
+  const res = maskSecrets(s, {
+    marker: options.marker !== undefined ? options.marker : REDACTED,
+    includeGenericHex: options.includeGenericHex !== undefined ? !!options.includeGenericHex : true,
+    patterns: options.patterns,
+  });
+  return { text: res.text, count: res.count };
 }
 
 /**
  * Mask secret shapes in free text (skipping prose false positives such as bare 40-hex SHAs
  * unless `opts.includeGenericHex` is true).
  * @param {string | null | undefined} text - Input text.
- * @param {{ marker?: string, includeGenericHex?: boolean }} [opts] - Masking options.
+ * @param {{ marker?: string, includeGenericHex?: boolean, patterns?: SecretPattern[] }} [opts] - Masking options.
  * @returns {MaskSecretsResult} Masked text, total count, and counts per pattern label.
  */
 function maskSecrets(text, opts) {
   const options = opts || {};
-  const marker = options.marker || SECRET_MARKER;
+  const marker = options.marker !== undefined ? options.marker : SECRET_MARKER;
   const includeGenericHex = !!options.includeGenericHex;
+  const patterns = Array.isArray(options.patterns) ? options.patterns : SECRET_PATTERNS;
   let out = String(text == null ? '' : text);
   let count = 0;
   /** @type {Record<string, number>} */
   const byLabel = {};
   if (!out) return { text: out, count: 0, byLabel: byLabel };
-  for (const p of SECRET_PATTERNS) {
+  for (const p of patterns) {
+    if (!p || !p.re) continue;
     if (p.proseSkip && !includeGenericHex) continue;
-    out = out.replace(new RegExp(p.re.source, 'g'), function (match) {
+    let re;
+    try {
+      re = new RegExp(p.re.source, 'g');
+    } catch {
+      continue;
+    }
+    out = out.replace(re, function (match) {
       if (p.validate && !p.validate(match)) return match;
       count++;
       const label = p.label || 'unnamed-secret';

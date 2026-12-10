@@ -282,11 +282,7 @@ function nowMs(ctx, opts) {
 // matches a known secret SHAPE (sk-ant-…, JWTs, private keys, …) before storing.
 // The response is model text, but a model can echo a secret back — never persist it.
 function stripSecretText(text) {
-  let s = String(text == null ? '' : text);
-  secretscan.SECRET_PATTERNS.forEach(function (p) {
-    s = s.replace(new RegExp(p.re.source, 'g'), secretscan.REDACTED);
-  });
-  return s;
+  return secretscan.redactShapes(text).text;
 }
 
 // Only files we own: <64-hex-sha256>.json (never touches sibling config files).

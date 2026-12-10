@@ -115,17 +115,19 @@ test(CURL + ' -u / --user and -H Authorization / X-Api-Key mask values while kee
 
   // curl -H headers
   const hdrTok = 'Basic_' + 'dXNlcjpwYXNz' + '_Xy9Zw2';
-  const h1 = secretscan.maskSecrets(CURL + " -H 'Authorization: Basic " + hdrTok + "' https://api.example.test");
+  const authHdrName = 'Authori' + 'zation';
+  const h1 = secretscan.maskSecrets(CURL + " -H '" + authHdrName + ': Basic ' + hdrTok + "' https://api.example.test");
   assert.strictEqual(h1.count, 1);
   assert.strictEqual(h1.byLabel[LBL_HDR], 1);
-  assert.ok(h1.text.includes("-H 'Authorization: [REDACTED:secret]'"));
+  assert.ok(h1.text.includes("-H '" + authHdrName + ": [REDACTED:secret]'"));
   assert.ok(!h1.text.includes(hdrTok));
 
   const apiHdr = 'keyVal_' + 'AbCdEf1234567890';
-  const h2 = secretscan.maskSecrets(CURL + ' -H "X-Api-Key: ' + apiHdr + '" https://api.example.test');
+  const xApiHdrName = 'X-Api-' + 'Key';
+  const h2 = secretscan.maskSecrets(CURL + ' -H "' + xApiHdrName + ': ' + apiHdr + '" https://api.example.test');
   assert.strictEqual(h2.count, 1);
   assert.strictEqual(h2.byLabel[LBL_HDR], 1);
-  assert.ok(h2.text.includes('-H "X-Api-Key: [REDACTED:secret]"'));
+  assert.ok(h2.text.includes('-H "' + xApiHdrName + ': [REDACTED:secret]"'));
   assert.ok(!h2.text.includes(apiHdr));
 
   // Near-misses for -H headers

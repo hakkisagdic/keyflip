@@ -196,13 +196,32 @@ test('cacheGet respects the TTL (default 24h) using the injectable clock', funct
 
 test('secrets in the response are stripped before they touch disk', function () {
   const ctx = makeCtx();
-  const leaky = 'here is your key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 keep it safe';
+  const tok = 'sk-ant-' + 'api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  const leaky = 'here is your key ' + tok + ' keep it safe';
   router.cachePut(ctx, { model: 'M', prompt: 'p', response: leaky });
   const raw = fs.readFileSync(router.cacheFile(ctx, 'M', 'p'), 'utf8');
-  assert.doesNotMatch(raw, /sk-ant-api03/); // the token is gone from disk
+  assert.strictEqual(raw.includes(tok), false); // the token is gone from disk
   assert.match(raw, new RegExp(secretscan.REDACTED)); // replaced with the redaction marker
   const hit = router.cacheGet(ctx, { model: 'M', prompt: 'p' });
-  assert.doesNotMatch(hit.response, /sk-ant-api03/);
+  assert.strictEqual(hit.response.includes(tok), false);
+});
+
+test('router cache redaction honours SECRET_PATTERNS validate', function () {
+  const ctx = makeCtx();
+  const hiEntropy = 'Q9xK' + '7mZpL2vR8nW4cB6y';
+  const lowTok = 'token: ' + 'a'.repeat(20);
+  const envRef = 'api_' + 'key=${OPENAI_API_KEY}';
+  const realAssign = 'api_' + 'key=' + hiEntropy;
+  router.cachePut(ctx, { model: 'M', prompt: 'val', response: lowTok + ' ' + envRef + ' ' + realAssign });
+  const raw = fs.readFileSync(router.cacheFile(ctx, 'M', 'val'), 'utf8');
+  assert.ok(raw.includes(lowTok), 'low-entropy token must stay unmasked');
+  assert.ok(raw.includes(envRef), 'env-ref assignment must stay unmasked');
+  assert.strictEqual(raw.includes(hiEntropy), false, 'high-entropy assignment must be masked');
+  const hit = router.cacheGet(ctx, { model: 'M', prompt: 'val' });
+  assert.ok(hit.response.includes(lowTok));
+  assert.ok(hit.response.includes(envRef));
+  assert.strictEqual(hit.response.includes(hiEntropy), false);
+  assert.ok(hit.response.includes(secretscan.REDACTED));
 });
 
 test('the raw prompt is NEVER written to disk (only its hash)', function () {

@@ -1450,10 +1450,7 @@ test('when meta.lock cannot be acquired, build() returns ok:false with an explic
 
   const metaLockFile = path.join(ctx.configDir, 'conv-index', 'meta.lock');
   const holderPid = process.ppid && process.ppid !== process.pid ? process.ppid : process.pid;
-  fs.writeFileSync(
-    metaLockFile,
-    JSON.stringify({ pid: holderPid, at: Date.now(), token: 'held-during-destructive-ops' }) + '\n',
-  );
+  fs.writeFileSync(metaLockFile, JSON.stringify({ pid: holderPid, at: Date.now(), token: 'lock-tok-1' }) + '\n');
   try {
     const failedReport = await convindex.build(ctx, { metaLockTimeoutMs: 50 });
     assert.strictEqual(failedReport.ok, false, 'build() must return ok:false when meta.lock cannot be acquired');
@@ -3251,4 +3248,259 @@ test('FAB-3557: rescrub honors build.lock and resumes after a mid-run stop', asy
   assert.strictEqual(finished.stopped, null);
   assert.strictEqual(finished.filesChanged, 1);
   assert.strictEqual(convindex.status(ctx).rescrub, null);
+});
+
+function seedDirtyLayerFiles(layerCtx, opts) {
+  const isRaw = !!opts.isRaw;
+  const count = opts.count;
+  const prefix = opts.prefix || 'src';
+  const indexDir = convindex.dirOf(layerCtx);
+  fs.mkdirSync(path.join(indexDir, 'chunks'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(indexDir, 'tokens'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(indexDir, 'vectors'), { recursive: true, mode: 0o700 });
+  const sources = Object.create(null);
+  const ids = [];
+  const secrets = [];
+  for (let i = 0; i < count; i++) {
+    const id = 'claude:local:' + prefix + '-' + String(i).padStart(4, '0');
+    const tok = 'hf' + '_' + 'BatchTok' + String(i).padStart(4, '0') + 'AbCdEfGhIjKlMnOpQrStUv';
+    const text = 'Chunk ' + i + ' carries ' + tok + ' keepword' + i;
+    const h = crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
+    const chunkLine = JSON.stringify({ i: 0, ts: '2026-12-01T10:00:00Z', len: 5, h: h, text: text }) + '\n';
+    const cPath = convindex.chunkPath(layerCtx, id);
+    fs.writeFileSync(cPath, chunkLine, { mode: 0o600 });
+    const tPath = convindex.tokenPath(layerCtx, id);
+    const vPath = path.join(indexDir, 'tokens', convindex.keyOf(id) + '.voc');
+    fs.writeFileSync(tPath, Buffer.alloc(16, 1), { mode: 0o600 });
+    fs.writeFileSync(vPath, 'keepword' + i + '\n', { mode: 0o600 });
+    const vecFile = isRaw ? convindex.rawVectorPath(layerCtx, id) : convindex.vectorPath(layerCtx, id);
+    fs.writeFileSync(vecFile, Buffer.alloc(16, 2), { mode: 0o600 });
+    const cBytes = Buffer.byteLength(chunkLine);
+    sources[id] = isRaw
+      ? {
+          id: id,
+          app: 'claude',
+          chunks: 1,
+          chunkBytes: cBytes,
+          tokBytes: 16,
+          bytes: cBytes,
+          hash: 'raw:1:' + cBytes,
+          redacted: 0,
+          vec: { space: 'sp1', count: 1 },
+        }
+      : {
+          id: id,
+          app: 'claude',
+          title: 'Clean title ' + i,
+          chunks: 1,
+          chunkBytes: cBytes,
+          chunkHashes: [h],
+          bytes: cBytes,
+          vec: { space: 'sp1', count: 1 },
+        };
+    ids.push(id);
+    secrets.push(tok);
+  }
+  const meta = {
+    schemaVersion: convindex.SCHEMA_VERSION,
+    builtAt: '2026-12-01T10:00:00Z',
+    embedding: { space: 'sp1', model: 'test-model' },
+    stats: { sources: count, chunks: count, messages: count, bytes: 0 },
+    sources: sources,
+  };
+  fs.writeFileSync(convindex.metaPath(layerCtx), JSON.stringify(meta, null, 2) + '\n', { mode: 0o600 });
+  return { ids: ids, secrets: secrets };
+}
+
+function assertLayerMatchesDisk(layerCtx, isRaw, ids) {
+  const m = convindex.readMeta(layerCtx);
+  assert.ok(m && m.sources);
+  for (const id of ids) {
+    const row = m.sources[id];
+    assert.ok(row, 'missing meta row for ' + id);
+    const cFile = convindex.chunkPath(layerCtx, id);
+    assert.strictEqual(row.chunkBytes, fs.statSync(cFile).size, 'chunkBytes mismatch for ' + id);
+    const parsed = convindex.readChunks(cFile);
+    const expectedHashes = parsed.map((c) =>
+      crypto.createHash('sha1').update(String(c.text)).digest('hex').slice(0, 16),
+    );
+    assert.deepStrictEqual(
+      parsed.map((c) => c.h),
+      expectedHashes,
+      'chunk line hashes mismatch for ' + id,
+    );
+    if (!isRaw) {
+      assert.deepStrictEqual(row.chunkHashes, expectedHashes, 'meta chunkHashes mismatch for ' + id);
+    } else {
+      assert.strictEqual(
+        row.tokBytes,
+        fs.statSync(convindex.tokenPath(layerCtx, id)).size,
+        'raw tokBytes mismatch for ' + id,
+      );
+    }
+  }
+}
+
+test('FAB-3557: rescrub batches meta.json writes across 450 changed files and respects byte cap', async function () {
+  const ctx = ctxFor();
+  const seeded = seedDirtyLayerFiles(ctx, { isRaw: false, count: 450, prefix: 'batch' });
+
+  let metaWrites = 0;
+  const res = await convindex.rescrub(ctx, {
+    metaWriter: function (_file, _meta, doWrite) {
+      metaWrites++;
+      doWrite();
+    },
+  });
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(res.filesScanned, 450);
+  assert.strictEqual(res.filesChanged, 450);
+  assert.strictEqual(res.valuesMasked, 450);
+  assert.strictEqual(res.vectorsDropped, 450);
+  assert.ok(metaWrites <= 4, 'expected <= 4 meta.json writes for 450 files, got ' + metaWrites);
+  assert.strictEqual(metaWrites, 3, '200 + 200 + 50 => 3 batched meta.json writes');
+  assertLayerMatchesDisk(ctx, false, seeded.ids);
+  for (let i = 0; i < seeded.ids.length; i++) {
+    assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, seeded.ids[i])), false);
+    const body = fs.readFileSync(convindex.chunkPath(ctx, seeded.ids[i]), 'utf8');
+    assert.strictEqual(body.includes(seeded.secrets[i]), false);
+    assert.strictEqual(body.includes('[REDACTED:secret]'), true);
+  }
+  const state = JSON.parse(fs.readFileSync(convindex.rescrubStatePath(ctx), 'utf8'));
+  assert.strictEqual(state.status, 'done');
+
+  // Byte-cap early flush: small batchMaxBytes forces multiple flushes even when batchFiles is large.
+  const ctxBytes = ctxFor();
+  seedDirtyLayerFiles(ctxBytes, { isRaw: false, count: 6, prefix: 'bytecap' });
+  let capWrites = 0;
+  const capRes = await convindex.rescrub(ctxBytes, {
+    batchFiles: 200,
+    batchMaxBytes: 300,
+    metaWriter: function (_file, _meta, doWrite) {
+      capWrites++;
+      doWrite();
+    },
+  });
+  assert.strictEqual(capRes.ok, true);
+  assert.strictEqual(capRes.filesChanged, 6);
+  assert.ok(capWrites >= 3, 'byte cap must trigger early flushes, got ' + capWrites);
+});
+
+test('FAB-3557: rescrub stop after first flush keeps main + raw meta rows consistent and second run completes', async function () {
+  // Case A: stop after first main-layer flush, with both main (5) and raw (5) dirty files.
+  const ctx = ctxFor();
+  const rctx = convindex.rawCtx(ctx);
+  const mainSeed = seedDirtyLayerFiles(ctx, { isRaw: false, count: 5, prefix: 'mstop' });
+  const rawSeed = seedDirtyLayerFiles(rctx, { isRaw: true, count: 5, prefix: 'rstop' });
+
+  let mainWrites = 0;
+  let stopNow = false;
+  const partialMain = await convindex.rescrub(ctx, {
+    batchFiles: 2,
+    signalled: function () {
+      return stopNow ? 'SIGTERM' : null;
+    },
+    metaWriter: function (_file, _meta, doWrite) {
+      doWrite();
+      mainWrites++;
+      if (mainWrites === 1) stopNow = true;
+    },
+  });
+  assert.strictEqual(partialMain.ok, true);
+  assert.ok(partialMain.stopped && partialMain.stopped.reason === 'signal');
+  assert.strictEqual(partialMain.filesChanged, 2);
+  assert.strictEqual(convindex.status(ctx).rescrub.status, 'partial');
+  assertLayerMatchesDisk(ctx, false, mainSeed.ids);
+  assertLayerMatchesDisk(rctx, true, rawSeed.ids);
+  // First 2 main files (in keyOf(id) filename order) masked & vectors dropped; remaining 3 untouched.
+  const orderedMain = mainSeed.ids
+    .map((id, idx) => ({ id: id, secret: mainSeed.secrets[idx], stem: convindex.keyOf(id) }))
+    .sort((a, b) => (a.stem < b.stem ? -1 : a.stem > b.stem ? 1 : 0));
+  for (let i = 0; i < 2; i++) {
+    assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, orderedMain[i].id)), false);
+    assert.strictEqual(
+      fs.readFileSync(convindex.chunkPath(ctx, orderedMain[i].id), 'utf8').includes(orderedMain[i].secret),
+      false,
+    );
+  }
+  for (let i = 2; i < 5; i++) {
+    assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, orderedMain[i].id)), true);
+    assert.strictEqual(
+      fs.readFileSync(convindex.chunkPath(ctx, orderedMain[i].id), 'utf8').includes(orderedMain[i].secret),
+      true,
+    );
+  }
+
+  const finishedA = await convindex.rescrub(ctx, { batchFiles: 2 });
+  assert.strictEqual(finishedA.ok, true);
+  assert.strictEqual(finishedA.stopped, null);
+  assert.strictEqual(finishedA.layers.main.filesChanged, 3);
+  assert.strictEqual(finishedA.layers.raw.filesChanged, 5);
+  assert.strictEqual(convindex.status(ctx).rescrub, null);
+  assertLayerMatchesDisk(ctx, false, mainSeed.ids);
+  assertLayerMatchesDisk(rctx, true, rawSeed.ids);
+
+  // Case B: stop after first raw-layer flush verifies raw tokBytes/chunkBytes stay consistent.
+  const ctxRawStop = ctxFor();
+  const rctxRawStop = convindex.rawCtx(ctxRawStop);
+  const rawOnlySeed = seedDirtyLayerFiles(rctxRawStop, { isRaw: true, count: 5, prefix: 'rawonly' });
+  let rawWrites = 0;
+  let stopRaw = false;
+  const partialRaw = await convindex.rescrub(ctxRawStop, {
+    batchFiles: 2,
+    signalled: function () {
+      return stopRaw ? 'SIGTERM' : null;
+    },
+    metaWriter: function (_file, _meta, doWrite) {
+      doWrite();
+      rawWrites++;
+      if (rawWrites === 1) stopRaw = true;
+    },
+  });
+  assert.strictEqual(partialRaw.ok, true);
+  assert.ok(partialRaw.stopped && partialRaw.stopped.reason === 'signal');
+  assert.strictEqual(partialRaw.layers.raw.filesChanged, 2);
+  assert.strictEqual(convindex.status(ctxRawStop).rescrub.status, 'partial');
+  assertLayerMatchesDisk(rctxRawStop, true, rawOnlySeed.ids);
+
+  const finishedB = await convindex.rescrub(ctxRawStop, { batchFiles: 2 });
+  assert.strictEqual(finishedB.ok, true);
+  assert.strictEqual(finishedB.stopped, null);
+  assert.strictEqual(finishedB.layers.raw.filesChanged, 3);
+  assert.strictEqual(convindex.status(ctxRawStop).rescrub, null);
+  assertLayerMatchesDisk(rctxRawStop, true, rawOnlySeed.ids);
+});
+
+test('FAB-3557: rescrub dry-run writes nothing across main and raw layers', async function () {
+  const ctx = ctxFor();
+  const rctx = convindex.rawCtx(ctx);
+  const mainSeed = seedDirtyLayerFiles(ctx, { isRaw: false, count: 3, prefix: 'drym' });
+  const rawSeed = seedDirtyLayerFiles(rctx, { isRaw: true, count: 2, prefix: 'dryr' });
+
+  const mainMetaBefore = fs.readFileSync(convindex.metaPath(ctx), 'utf8');
+  const rawMetaBefore = fs.readFileSync(convindex.metaPath(rctx), 'utf8');
+  const mainChunkBefore = fs.readFileSync(convindex.chunkPath(ctx, mainSeed.ids[0]), 'utf8');
+  const rawChunkBefore = fs.readFileSync(convindex.chunkPath(rctx, rawSeed.ids[0]), 'utf8');
+
+  let metaWrites = 0;
+  const dry = await convindex.rescrub(ctx, {
+    dryRun: true,
+    metaWriter: function (_file, _meta, doWrite) {
+      metaWrites++;
+      doWrite();
+    },
+  });
+  assert.strictEqual(dry.ok, true);
+  assert.strictEqual(dry.dryRun, true);
+  assert.strictEqual(dry.filesChanged, 5);
+  assert.strictEqual(dry.valuesMasked, 5);
+  assert.strictEqual(dry.vectorsDropped, 5);
+  assert.strictEqual(metaWrites, 0);
+  assert.strictEqual(fs.existsSync(convindex.rescrubStatePath(ctx)), false);
+  assert.strictEqual(fs.readFileSync(convindex.metaPath(ctx), 'utf8'), mainMetaBefore);
+  assert.strictEqual(fs.readFileSync(convindex.metaPath(rctx), 'utf8'), rawMetaBefore);
+  assert.strictEqual(fs.readFileSync(convindex.chunkPath(ctx, mainSeed.ids[0]), 'utf8'), mainChunkBefore);
+  assert.strictEqual(fs.readFileSync(convindex.chunkPath(rctx, rawSeed.ids[0]), 'utf8'), rawChunkBefore);
+  assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, mainSeed.ids[0])), true);
+  assert.strictEqual(fs.existsSync(convindex.rawVectorPath(rctx, rawSeed.ids[0])), true);
 });

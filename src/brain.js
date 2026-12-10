@@ -66,11 +66,7 @@ function redactOutbound(input) {
       const red = secretscan.redactJson(input);
       if (red && typeof red.text === 'string') return red.text;
     }
-    let out = input;
-    secretscan.SECRET_PATTERNS.forEach(function (p) {
-      out = out.replace(new RegExp(p.re.source, 'g'), secretscan.REDACTED);
-    });
-    return out;
+    return secretscan.redactShapes(input).text;
   }
   // Object / array: JSON round-trip through the deep redactor. If it somehow
   // isn't JSON-serializable, fail closed to an empty object rather than leak.

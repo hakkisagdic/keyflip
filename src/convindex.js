@@ -5398,12 +5398,25 @@ function clearVocabMemo(ctx) {
   }
 }
 
+const RESCRUB_BATCH_FILES = 200;
+const RESCRUB_BATCH_MS = 60 * 1000;
+const RESCRUB_BATCH_MAX_BYTES = 256 * 1024 * 1024;
+
 // Re-mask already-indexed main and raw chunk files using the current secret patterns.
-// Holds the main build lock; per-file updates happen under meta.lock so an interrupted run
-// keeps every committed file intact and a subsequent run finishes the rest.
+// Holds the main build lock; collects changed files in memory and flushes in batches under
+// meta.lock (every 200 files, 60 s, or 256 MB) so chunk files, sidecars, vector drops, and
+// meta.json updates commit together without rewriting meta.json per file.
 async function rescrub(ctx, opts) {
   opts = opts || {};
   const dryRun = !!opts.dryRun;
+  const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
+  const batchFiles = opts.batchFiles > 0 ? Math.floor(opts.batchFiles) : RESCRUB_BATCH_FILES;
+  const batchMs =
+    opts.batchMs != null && Number.isFinite(Number(opts.batchMs)) && Number(opts.batchMs) >= 0
+      ? Number(opts.batchMs)
+      : RESCRUB_BATCH_MS;
+  const batchMaxBytes = opts.batchMaxBytes > 0 ? Math.floor(opts.batchMaxBytes) : RESCRUB_BATCH_MAX_BYTES;
+  const metaWriter = typeof opts.metaWriter === 'function' ? opts.metaWriter : null;
   let buildLock = acquireBuildLock(ctx);
   for (let i = 0; i < 30 && !buildLock.acquired && buildLock.holder && buildLock.holder.pid === process.ppid; i++) {
     await new Promise(function (r) {
@@ -5499,11 +5512,130 @@ async function rescrub(ctx, opts) {
         }
       }
       const journal = isRaw ? readRawJournal(layerCtx) : null;
+      let pending = [];
+      let pendingBytes = 0;
+      let batchStartedAt = 0;
+
+      function flushBatch() {
+        if (dryRun || pending.length === 0) {
+          pending = [];
+          pendingBytes = 0;
+          batchStartedAt = 0;
+          return true;
+        }
+        const batch = pending;
+        pending = [];
+        pendingBytes = 0;
+        batchStartedAt = 0;
+        const lockRes = withMetaLock(layerCtx, { timeoutMs: opts.metaLockTimeoutMs }, function (refreshMetaLock) {
+          const anyFileMasked = batch.some((it) => it.fileMasked > 0);
+          if (anyFileMasked) {
+            fs.mkdirSync(tokensDir(layerCtx), { recursive: true, mode: 0o700 });
+          }
+          for (let bi = 0; bi < batch.length; bi++) {
+            if (bi > 0 && bi % 50 === 0) refreshMetaLock();
+            const item = batch[bi];
+            if (item.fileMasked > 0 && item.newBody != null && item.tokFiles) {
+              _fsutil.atomicWrite(item.filePath, item.newBody, 0o600);
+              _fsutil.atomicWrite(item.tokFile, item.tokFiles.tok, 0o600);
+              _fsutil.atomicWrite(item.vocFile, item.tokFiles.voc, 0o600);
+              try {
+                fs.rmSync(item.vecFile, { force: true });
+              } catch {
+                /* best-effort */
+              }
+            }
+          }
+          const diskMeta = readMeta(layerCtx);
+          let rawJournal = null;
+          let journalDirty = false;
+          const jFile = isRaw ? rawJournalPath(layerCtx) : null;
+          if (isRaw && jFile && fs.existsSync(jFile)) {
+            try {
+              rawJournal = JSON.parse(fs.readFileSync(jFile, 'utf8'));
+            } catch {
+              rawJournal = null;
+            }
+          }
+          let metaDirty = false;
+          if (diskMeta && diskMeta.sources) {
+            for (const item of batch) {
+              if (!item.id || !diskMeta.sources[item.id]) continue;
+              const diskRow = diskMeta.sources[item.id];
+              if (diskRow.title) diskRow.title = maskMainSecrets(diskRow.title).text;
+              if (item.fileMasked > 0) {
+                if (!isRaw) {
+                  diskRow.chunks = item.newChunkCount;
+                  diskRow.chunkBytes = item.newChunkBytes;
+                  diskRow.chunkHashes = item.newChunkHashes;
+                  diskRow.vec = null;
+                } else {
+                  diskRow.chunks = item.newChunkCount;
+                  diskRow.chunkBytes = item.newChunkBytes;
+                  diskRow.tokBytes = item.newTokBytes;
+                  diskRow.bytes = item.newChunkBytes;
+                  diskRow.hash = 'raw:' + item.newChunkCount + ':' + item.newChunkBytes;
+                  diskRow.redacted = (diskRow.redacted || 0) + item.fileMasked;
+                  delete diskRow.vec;
+                  if (rawJournal && rawJournal.rows && Object.prototype.hasOwnProperty.call(rawJournal.rows, item.id)) {
+                    delete rawJournal.rows[item.id];
+                    journalDirty = true;
+                  }
+                }
+              }
+              metaDirty = true;
+            }
+          }
+          if (isRaw && journalDirty && jFile && rawJournal) {
+            try {
+              if (Object.keys(rawJournal.rows).length)
+                _fsutil.atomicWrite(jFile, JSON.stringify(rawJournal) + '\n', 0o600);
+              else fs.rmSync(jFile, { force: true });
+            } catch {
+              /* best-effort */
+            }
+          }
+          if (diskMeta && metaDirty) {
+            diskMeta.stats = countStats(diskMeta.sources);
+            const doWrite = () => _fsutil.atomicWriteChunks(metaPath(layerCtx), metaPieces(diskMeta), 0o600);
+            if (metaWriter) metaWriter(metaPath(layerCtx), diskMeta, doWrite);
+            else doWrite();
+          }
+          try {
+            fs.rmSync(vocabCachePath(layerCtx), { force: true });
+          } catch {
+            /* best-effort */
+          }
+          return { anyFileMasked: anyFileMasked };
+        });
+        if (!lockRes.acquired) {
+          report.ok = false;
+          report.errors.push({
+            layer: isRaw ? 'raw' : 'main',
+            error: 'meta.json write skipped (meta.lock busy)',
+            count: batch.length,
+          });
+          return false;
+        }
+        if (lockRes.value && lockRes.value.anyFileMasked) clearVocabMemo(layerCtx);
+        for (const item of batch) {
+          layerReport.filesChanged++;
+          layerReport.chunksChanged += item.fileChunksChanged;
+          layerReport.valuesMasked += item.maskedHere;
+          layerReport.vectorsDropped += item.dropCount;
+          for (const lbl of Object.keys(item.labelCounts)) addLabel(lbl, item.labelCounts[lbl]);
+        }
+        return true;
+      }
+
       let lastYieldMs = Date.now();
       for (let idx = 0; idx < names.length; idx++) {
         if (idx > 0 && (idx % 50 === 0 || Date.now() - lastYieldMs >= 200)) {
           await new Promise((resolve) => setImmediate(resolve));
           lastYieldMs = Date.now();
+        }
+        if (!dryRun && pending.length > 0 && batchMs > 0 && clock() - batchStartedAt >= batchMs) {
+          flushBatch();
         }
         guard.step(isRaw ? 'rescrub-raw' : 'rescrub', idx + 1, names.length);
         const halt = guard.check();
@@ -5551,17 +5683,14 @@ async function rescrub(ctx, opts) {
         const effVec = jVec || (row && row.vec) || null;
         const dropCount = fileMasked > 0 ? (effVec && effVec.count > 0 ? effVec.count : vecFileBytes > 0 ? 1 : 0) : 0;
         const maskedHere = fileMasked > 0 ? fileMasked : titleMasked ? titleMasked.count : 0;
+        const labelCounts = fileMasked > 0 ? fileByLabel : titleMasked ? titleMasked.byLabel : Object.create(null);
 
         if (dryRun) {
           layerReport.filesChanged++;
           layerReport.chunksChanged += fileChunksChanged;
           layerReport.valuesMasked += maskedHere;
           layerReport.vectorsDropped += dropCount;
-          if (fileMasked > 0) {
-            for (const lbl of Object.keys(fileByLabel)) addLabel(lbl, fileByLabel[lbl]);
-          } else if (titleMasked) {
-            for (const lbl of Object.keys(titleMasked.byLabel)) addLabel(lbl, titleMasked.byLabel[lbl]);
-          }
+          for (const lbl of Object.keys(labelCounts)) addLabel(lbl, labelCounts[lbl]);
           continue;
         }
 
@@ -5569,78 +5698,43 @@ async function rescrub(ctx, opts) {
         const newChunkBytes = newBody != null ? Buffer.byteLength(newBody) : 0;
         const tokFiles = fileMasked > 0 ? encodeTokenFiles(chunks) : null;
         const newTokBytes = tokFiles ? tokFiles.tok.length : 0;
-        const tokFile = path.join(tokensDir(layerCtx), stem + '.t32');
-        const vocFile = path.join(tokensDir(layerCtx), stem + '.voc');
-
-        const lockRes = withMetaLock(layerCtx, { timeoutMs: opts.metaLockTimeoutMs }, function () {
-          if (fileMasked > 0 && newBody != null && tokFiles) {
-            _fsutil.atomicWrite(filePath, newBody, 0o600);
-            fs.mkdirSync(tokensDir(layerCtx), { recursive: true, mode: 0o700 });
-            _fsutil.atomicWrite(tokFile, tokFiles.tok, 0o600);
-            _fsutil.atomicWrite(vocFile, tokFiles.voc, 0o600);
-            try {
-              fs.rmSync(vecFile, { force: true });
-            } catch {
-              /* best-effort */
-            }
-          }
-          const diskMeta = readMeta(layerCtx);
-          if (diskMeta && diskMeta.sources && id && diskMeta.sources[id]) {
-            const diskRow = diskMeta.sources[id];
-            if (diskRow.title) diskRow.title = maskMainSecrets(diskRow.title).text;
-            if (fileMasked > 0) {
-              if (!isRaw) {
-                diskRow.chunks = chunks.length;
-                diskRow.chunkBytes = newChunkBytes;
-                diskRow.chunkHashes = chunks.map((c) => c.h);
-                diskRow.vec = null;
-              } else {
-                diskRow.chunks = chunks.length;
-                diskRow.chunkBytes = newChunkBytes;
-                diskRow.tokBytes = newTokBytes;
-                diskRow.bytes = newChunkBytes;
-                diskRow.hash = 'raw:' + chunks.length + ':' + newChunkBytes;
-                diskRow.redacted = (diskRow.redacted || 0) + fileMasked;
-                delete diskRow.vec;
-                const jFile = rawJournalPath(layerCtx);
-                if (fs.existsSync(jFile)) {
-                  try {
-                    const j = JSON.parse(fs.readFileSync(jFile, 'utf8'));
-                    if (j && j.rows && Object.prototype.hasOwnProperty.call(j.rows, id)) {
-                      delete j.rows[id];
-                      if (Object.keys(j.rows).length) _fsutil.atomicWrite(jFile, JSON.stringify(j) + '\n', 0o600);
-                      else fs.rmSync(jFile, { force: true });
-                    }
-                  } catch {
-                    /* best-effort */
-                  }
-                }
-              }
-            }
-            diskMeta.stats = countStats(diskMeta.sources);
-            _fsutil.atomicWriteChunks(metaPath(layerCtx), metaPieces(diskMeta), 0o600);
-          }
-          try {
-            fs.rmSync(vocabCachePath(layerCtx), { force: true });
-          } catch {
-            /* best-effort */
-          }
-        });
-        if (!lockRes.acquired) {
-          report.ok = false;
-          report.errors.push({ layer: isRaw ? 'raw' : 'main', error: 'meta.json write skipped (meta.lock busy)' });
-          continue;
+        const newChunkHashes = !isRaw && fileMasked > 0 ? chunks.map((c) => c.h) : null;
+        const itemBytes = newChunkBytes + (tokFiles ? tokFiles.tok.length + tokFiles.voc.length : 0);
+        const item = {
+          id: id,
+          filePath: filePath,
+          tokFile: path.join(tokensDir(layerCtx), stem + '.t32'),
+          vocFile: path.join(tokensDir(layerCtx), stem + '.voc'),
+          vecFile: vecFile,
+          newBody: newBody,
+          tokFiles: tokFiles,
+          newChunkCount: chunks.length,
+          newChunkBytes: newChunkBytes,
+          newTokBytes: newTokBytes,
+          newChunkHashes: newChunkHashes,
+          fileMasked: fileMasked,
+          fileChunksChanged: fileChunksChanged,
+          maskedHere: maskedHere,
+          dropCount: dropCount,
+          labelCounts: labelCounts,
+          bytes: itemBytes,
+        };
+        if (pending.length > 0 && pendingBytes + item.bytes > batchMaxBytes) {
+          flushBatch();
         }
-        if (fileMasked > 0) clearVocabMemo(layerCtx);
-        layerReport.filesChanged++;
-        layerReport.chunksChanged += fileChunksChanged;
-        layerReport.valuesMasked += maskedHere;
-        layerReport.vectorsDropped += dropCount;
-        if (fileMasked > 0) {
-          for (const lbl of Object.keys(fileByLabel)) addLabel(lbl, fileByLabel[lbl]);
-        } else if (titleMasked) {
-          for (const lbl of Object.keys(titleMasked.byLabel)) addLabel(lbl, titleMasked.byLabel[lbl]);
+        if (pending.length === 0) batchStartedAt = clock();
+        pending.push(item);
+        pendingBytes += item.bytes;
+        if (
+          pending.length >= batchFiles ||
+          pendingBytes >= batchMaxBytes ||
+          (batchMs > 0 && clock() - batchStartedAt >= batchMs)
+        ) {
+          flushBatch();
         }
+      }
+      if (!dryRun && pending.length > 0) {
+        flushBatch();
       }
     } finally {
       if (rlock) releaseRawLock(layerCtx, rlock);
