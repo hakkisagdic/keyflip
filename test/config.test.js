@@ -696,3 +696,94 @@ test('backups.keep and backups.trashAfterDays enforce schema defaults and bounds
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('conv.embedGateCmd and conv.embedGateEveryS defaults and bounds', function () {
+  const ctx = makeCtx();
+  try {
+    const desc = config.describe();
+    assert.strictEqual(desc['conv.embedGateCmd'].type, 'string');
+    assert.strictEqual(desc['conv.embedGateCmd'].default, '');
+    assert.match(desc['conv.embedGateCmd'].help, /exit 0/i);
+    assert.match(desc['conv.embedGateCmd'].help, /exit 1/i);
+
+    assert.strictEqual(desc['conv.embedGateEveryS'].type, 'int');
+    assert.strictEqual(desc['conv.embedGateEveryS'].default, 60);
+    assert.strictEqual(desc['conv.embedGateEveryS'].min, 10);
+    assert.strictEqual(desc['conv.embedGateEveryS'].max, 3600);
+    assert.ok(desc['conv.embedGateEveryS'].help.length > 0);
+
+    assert.strictEqual(config.get(ctx, 'conv.embedGateCmd'), '');
+    assert.strictEqual(config.get(ctx, 'conv.embedGateEveryS'), 60);
+
+    assert.strictEqual(config.set(ctx, 'conv.embedGateCmd', '/usr/local/bin/check-swap'), '/usr/local/bin/check-swap');
+    assert.strictEqual(config.get(ctx, 'conv.embedGateCmd'), '/usr/local/bin/check-swap');
+    assert.strictEqual(config.set(ctx, 'conv.embedGateCmd', ''), '');
+    assert.strictEqual(config.set(ctx, 'conv.embedGateCmd', '/usr/local/bin/check-swap'), '/usr/local/bin/check-swap');
+    assert.strictEqual(config.unset(ctx, 'conv.embedGateCmd'), true);
+    assert.strictEqual(config.get(ctx, 'conv.embedGateCmd'), '');
+    assert.throws(() => config.set(ctx, 'conv.embedGateCmd', 'bad\ncmd'), /control characters/);
+
+    assert.strictEqual(config.set(ctx, 'conv.embedGateEveryS', '10'), 10);
+    assert.strictEqual(config.set(ctx, 'conv.embedGateEveryS', 60), 60);
+    assert.strictEqual(config.set(ctx, 'conv.embedGateEveryS', '3600'), 3600);
+    assert.strictEqual(config.unset(ctx, 'conv.embedGateEveryS'), true);
+    assert.strictEqual(config.get(ctx, 'conv.embedGateEveryS'), 60);
+
+    assert.throws(() => config.set(ctx, 'conv.embedGateEveryS', '9'), /must be >= 10/);
+    assert.throws(() => config.set(ctx, 'conv.embedGateEveryS', '3601'), /must be <= 3600/);
+    assert.throws(() => config.set(ctx, 'conv.embedGateEveryS', '10.5'), /expected an integer/);
+    assert.throws(() => config.set(ctx, 'conv.embedGateEveryS', 'abc'), /expected an integer/);
+
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'conv.embedGateEveryS': 5 }));
+    assert.strictEqual(config.get(ctx, 'conv.embedGateEveryS'), 60);
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'conv.embedGateEveryS': 9999 }));
+    assert.strictEqual(config.get(ctx, 'conv.embedGateEveryS'), 60);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('FAB-3570: runner.lightPatterns defaults to empty string, round-trips via API and CLI, rejects control chars', function () {
+  const ctx = makeCtx();
+  try {
+    const d = config.describe()['runner.lightPatterns'];
+    assert.strictEqual(d.type, 'string');
+    assert.strictEqual(d.default, '');
+    assert.match(d.help, /comma-separated patterns/i);
+    assert.match(d.help, /runner\.maxJobs/);
+    assert.match(d.help, /--light/);
+    assert.strictEqual(config.get(ctx, 'runner.lightPatterns'), '');
+
+    const sample = '*-bekci.sh,wake-watch.sh,bekle-dosya.sh,first:sleep';
+    assert.strictEqual(config.set(ctx, 'runner.lightPatterns', sample), sample);
+    assert.strictEqual(config.get(ctx, 'runner.lightPatterns'), sample);
+    assert.strictEqual(config.unset(ctx, 'runner.lightPatterns'), true);
+    assert.strictEqual(config.get(ctx, 'runner.lightPatterns'), '');
+
+    assert.throws(function () {
+      config.set(ctx, 'runner.lightPatterns', 'a\nb');
+    }, /control characters/);
+
+    const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
+    const env = Object.assign({}, process.env, {
+      HOME: ctx.home,
+      XDG_CONFIG_HOME: path.join(ctx.home, '.config'),
+      KEYFLIP_CONFIG_DIR: ctx.configDir,
+      KEYFLIP_TEST_OFFLINE: '1',
+    });
+    const cliVal = '*-bekci.sh,first:sleep';
+    const setRes = spawnSync(process.execPath, [BIN, 'config', 'set', 'runner.lightPatterns', cliVal], {
+      encoding: 'utf8',
+      env: env,
+    });
+    assert.strictEqual(setRes.status, 0, setRes.stderr);
+    const getRes = spawnSync(process.execPath, [BIN, 'config', 'get', 'runner.lightPatterns'], {
+      encoding: 'utf8',
+      env: env,
+    });
+    assert.strictEqual(getRes.status, 0, getRes.stderr);
+    assert.ok(getRes.stdout.includes(cliVal), getRes.stdout);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
