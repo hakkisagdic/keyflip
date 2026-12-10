@@ -1769,7 +1769,7 @@ test('K5: keyflip_quota and keyflip_exceptions are read-only and mutate no file 
       'acct-a': {
         at: Date.now() - 30000,
         status: 'ok',
-        usage: { windows: [{ name: '5h', pct: 12, resetsAt: '2026-12-05T10:00:00.000Z', limiting: true }] },
+        usage: { windows: [{ name: 'weekly', pct: 12, resetsAt: '2026-12-05T10:00:00.000Z', limiting: true }] },
       },
     }),
     { mode: 0o600 },
@@ -1837,7 +1837,7 @@ test('K5: keyflip_quota and keyflip_exceptions are read-only and mutate no file 
       'acct-a': {
         at: Date.now() - 30000,
         status: 'ok',
-        usage: { windows: [{ name: '5h', pct: 22, resetsAt: '2026-12-05T10:00:00.000Z', limiting: true }] },
+        usage: { windows: [{ name: 'weekly', pct: 22, resetsAt: '2026-12-05T10:00:00.000Z', limiting: true }] },
       },
     }),
     { mode: 0o600 },
