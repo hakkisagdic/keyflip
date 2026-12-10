@@ -462,7 +462,6 @@ function emptyMeta() {
 
 // ---- background embedding lock & worker ----------------------------------------------------
 
-
 function embedLockExpired(raw, staleMs) {
   if (!raw || typeof raw !== 'object') return true;
   const maxAge = staleMs > 0 ? staleMs : EMBED_LOCK_STALE_MS;
@@ -649,7 +648,13 @@ function acquireBuildLock(ctx) {
       if (cur && cur.pid === process.pid) {
         return { acquired: true, owned: false, token: cur.token || null };
       }
-      if (cur && Number.isInteger(cur.pid) && cur.pid > 1 && pidAlive(cur.pid)) {
+      if (
+        cur &&
+        Number.isInteger(cur.pid) &&
+        cur.pid > 1 &&
+        pidAlive(cur.pid) &&
+        !buildLockPredatesBoot(cur, Date.now(), os.uptime())
+      ) {
         return { acquired: false, holder: cur };
       }
       if (rawText === null) continue;
@@ -663,6 +668,15 @@ function acquireBuildLock(ctx) {
     /* best-effort */
   }
   return { acquired: false, holder: holder };
+}
+
+// A lock written before the machine last booted is stale even when its pid is alive again: after a restart the
+// pid may belong to an unrelated process, and the index would never run. Pure: (lock, now ms, uptime s) -> bool.
+function buildLockPredatesBoot(cur, nowMs, uptimeSec) {
+  const v = cur ? cur.startedAt : null;
+  const started = typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : NaN;
+  if (!Number.isFinite(started) || !Number.isFinite(uptimeSec) || uptimeSec <= 0) return false;
+  return started < nowMs - uptimeSec * 1000 - 60 * 1000;
 }
 
 function releaseBuildLock(ctx, expectedToken) {
@@ -2569,7 +2583,11 @@ async function buildRun(ctx, opts, box) {
       });
       if (!finalWrote) {
         report.ok = false;
-        report.errors.push({ path: metaPath(ctx), app: 'conv-index', error: 'meta.json write skipped (meta.lock busy)' });
+        report.errors.push({
+          path: metaPath(ctx),
+          app: 'conv-index',
+          error: 'meta.json write skipped (meta.lock busy)',
+        });
         if (report.embedding && !report.embedding.error) {
           report.embedding.error = 'meta.json write skipped (meta.lock busy)';
         }
@@ -6389,6 +6407,7 @@ export {
   buildLockPath,
   embedLockPath,
   embedRatePath,
+  buildLockPredatesBoot as _buildLockPredatesBoot,
   chunkPath,
   vectorPath,
   tokenPath,

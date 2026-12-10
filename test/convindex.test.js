@@ -2884,7 +2884,7 @@ test('FAB-3522: main build.lock skips concurrent run and takes over a stale lock
   fs.mkdirSync(path.dirname(lockFile), { recursive: true });
   const livePayload = JSON.stringify({
     pid: child.pid,
-    startedAt: '2026-12-10T10:00:00.000Z',
+    startedAt: new Date().toISOString(), // after the last boot, or the lock counts as stale
     token: 'live-holder-token',
   });
   fs.writeFileSync(lockFile, livePayload + '\n');
@@ -2966,4 +2966,19 @@ test('FAB-3522: status() computes rolling embedRate, embedEta, and caps embed-ra
     },
   });
   assert.ok(fs.statSync(rateFile).size <= 64 * 1024, 'embed-rate.jsonl stays within 64 KB cap');
+});
+
+test('FAB-3522: a build.lock written before the last boot is stale even when its pid is alive again', function () {
+  const now = Date.parse('2026-12-10T18:00:00Z');
+  const uptimeSec = 3600; // booted at 17:00
+  const before = { pid: 4242, startedAt: '2026-12-10T14:00:00Z' };
+  const after = { pid: 4242, startedAt: '2026-12-10T17:30:00Z' };
+  assert.strictEqual(convindex._buildLockPredatesBoot(before, now, uptimeSec), true);
+  assert.strictEqual(convindex._buildLockPredatesBoot(after, now, uptimeSec), false);
+  assert.strictEqual(
+    convindex._buildLockPredatesBoot({ pid: 1, startedAt: Date.parse('2026-12-10T14:00:00Z') }, now, uptimeSec),
+    true,
+  );
+  assert.strictEqual(convindex._buildLockPredatesBoot({ pid: 1 }, now, uptimeSec), false, 'no time: keep');
+  assert.strictEqual(convindex._buildLockPredatesBoot(before, now, 0), false, 'no uptime: keep');
 });
