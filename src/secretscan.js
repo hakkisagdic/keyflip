@@ -14,17 +14,161 @@
 // secret is a leak. Paths to secret FILES live in secretpaths.js — different concern.
 
 /**
- * @typedef {{ re: RegExp }} SecretPattern
+ * @typedef {{ label: string, re: RegExp, validate?: (match: string) => boolean, proseSkip?: boolean }} SecretPattern
  */
 
 /**
  * @typedef {{ text: string, count: number }} RedactResult
  */
 
+/**
+ * @typedef {{ text: string, count: number, byLabel: Record<string, number> }} MaskSecretsResult
+ */
+
 const REDACTED = '«keyflip_redacted»';
+const SECRET_MARKER = '[REDACTED:secret]';
+
+/**
+ * Build a case-insensitive regex fragment using character classes so callers that compile
+ * `new RegExp(p.re.source, 'g')` without `p.re.flags` stay case-insensitive.
+ * @param {string} word - ASCII letters to expand.
+ * @returns {string}
+ */
+function ci(word) {
+  return String(word).replace(/[A-Za-z]/g, function (c) {
+    return '[' + c.toUpperCase() + c.toLowerCase() + ']';
+  });
+}
+
+/**
+ * Compute Shannon entropy (bits per character) of a string.
+ * @param {string | null | undefined} s
+ * @returns {number}
+ */
+function shannonEntropy(s) {
+  const str = String(s == null ? '' : s);
+  const len = str.length;
+  if (!len) return 0;
+  /** @type {Record<string, number>} */
+  const freq = Object.create(null);
+  for (let i = 0; i < len; i++) {
+    const ch = str.charAt(i);
+    freq[ch] = (freq[ch] || 0) + 1;
+  }
+  let h = 0;
+  for (const ch of Object.keys(freq)) {
+    const p = freq[ch] / len;
+    h -= p * Math.log2(p);
+  }
+  return h;
+}
+
+const CURL_HEADER_NAMES = [
+  ci('authorization'),
+  ci('proxy') + '-' + ci('authorization'),
+  ci('x') + '-' + ci('api') + '-' + ci('key'),
+  ci('api') + '-' + ci('key'),
+  ci('x') + '-' + ci('auth') + '-' + ci('token'),
+  ci('x') + '-' + ci('access') + '-' + ci('token'),
+  ci('x') + '-' + ci('secret') + '-' + ci('key'),
+  ci('x') + '-' + ci('api') + '-' + ci('token'),
+].join('|');
+const CURL_AUTH_SCHEMES = [ci('bearer'), ci('basic'), ci('token'), ci('apikey'), ci('digest')].join('|');
+const CURL_HDR_PREFIX = '(?:^|[\\s;|&(])(?:-H[ \\t]{1,8}|--header(?:=|[ \\t]{1,8}))';
+const CURL_HDR_VAL_GUARD =
+  '(?!(?:(?:' +
+  CURL_AUTH_SCHEMES +
+  ')[ \\t]{1,8})?(?:[$<[«]|' +
+  ci('your') +
+  '[-_]|' +
+  ci('changeme') +
+  '))';
+const CURL_AUTH_HEADER_RE = new RegExp(
+  '(?<=' +
+    CURL_HDR_PREFIX +
+    '"(?:' +
+    CURL_HEADER_NAMES +
+    ')[ \\t]{0,4}:[ \\t]{0,8})' +
+    CURL_HDR_VAL_GUARD +
+    '[^ \\t"\\r\\n][^"\\r\\n]*' +
+    '|' +
+    '(?<=' +
+    CURL_HDR_PREFIX +
+    "'(?:" +
+    CURL_HEADER_NAMES +
+    ")[ \\t]{0,4}:[ \\t]{0,8})" +
+    CURL_HDR_VAL_GUARD +
+    "[^ \\t'\\r\\n][^'\\r\\n]*",
+);
+
+const GENERIC_KEY_PARTS = [
+  ci('api') + '[_-]?' + ci('key'),
+  ci('access') + '[_-]?' + ci('key'),
+  ci('client') + '[_-]?' + ci('secret'),
+  ci('private') + '[_-]?' + ci('key'),
+  ci('signing') + '[_-]?' + ci('key'),
+  ci('secret'),
+  ci('token'),
+  ci('pass') + '(?:' + ci('word') + '|' + ci('wd') + '|' + ci('phrase') + ')',
+  ci('auth'),
+  ci('credential'),
+].join('|');
+const SAFE_KEY_SUFFIX = [
+  ci('url'),
+  ci('uri'),
+  ci('type'),
+  ci('name'),
+  ci('path'),
+  ci('file'),
+  ci('dir'),
+  ci('id'),
+  ci('mode'),
+  ci('scheme'),
+  ci('method'),
+  ci('provider'),
+  ci('count'),
+  ci('limit'),
+  ci('budget'),
+  ci('usage'),
+  ci('label'),
+  ci('prefix'),
+  ci('suffix'),
+  ci('format'),
+  ci('length'),
+  ci('size'),
+  ci('status'),
+  ci('state'),
+  ci('error'),
+  ci('message'),
+  ci('reason'),
+  ci('env'),
+  ci('var'),
+].join('|');
+const GENERIC_API_KEY_RE = new RegExp(
+  '(?<=(?:^|[^A-Za-z0-9_])["\']?[A-Za-z0-9_.-]{0,32}(?:' +
+    GENERIC_KEY_PARTS +
+    ')[A-Za-z0-9_.-]{0,16}(?<!(?:_|-|[a-z])(?:' +
+    SAFE_KEY_SUFFIX +
+    '))["\']?[ \\t]{0,8}(?:=>|:=|(?<![=!<>])=(?!=)|(?<!:):(?!:))[ \\t]{0,8}["\']?)' +
+    '(?!' +
+    ci('process') +
+    '\\.' +
+    ci('env') +
+    '\\.|' +
+    ci('your') +
+    '[-_]|' +
+    ci('changeme') +
+    '|' +
+    ci('xxx') +
+    '+|' +
+    ci('https') +
+    '?://)' +
+    '[A-Za-z0-9_.~+/-]{16,}={0,2}(?![A-Za-z0-9_.~+/-])',
+);
 
 // Known secret SHAPES. Each entry is { label, re }, consumed as new RegExp(re.source, 'g').
 // `label` exists so a REPORT can name the KIND of secret without ever quoting its value.
+/** @type {SecretPattern[]} */
 const SECRET_PATTERNS = [
   {
     label: 'private-key-block',
@@ -43,9 +187,59 @@ const SECRET_PATTERNS = [
   { label: 'slack-token', re: /xox[baprs]-[0-9A-Za-z-]{10,}/ }, // Slack token
   { label: 'npm-token', re: /npm_[A-Za-z0-9]{36}/ }, // npm token
   { label: 'digitalocean-token', re: /dop_v1_[a-f0-9]{64}/ }, // DigitalOcean token
+  { label: 'huggingface-access-token', re: /\bhf_[A-Za-z0-9]{30,}/ }, // Hugging Face access token
+  { label: 'keysmith-api-key', re: /\bks_[A-Za-z0-9_-]{20,}/ }, // keysmith API key
+  { label: 'sourcegraph-access-token', re: /\bsgp_[A-Za-z0-9_-]{20,}/ }, // Sourcegraph token (prefix required)
+  { label: 'cloudflare-origin-ca-key', re: /\bv1\.0-[0-9a-fA-F]{24,}-[0-9a-fA-F]{100,}\b/ }, // Cloudflare Origin CA key
   { label: 'jwt', re: /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/ }, // JWT (header.payload.sig)
+  {
+    label: 'curl-auth-user',
+    re: /(?<=(?:^|[\s;|&(])(?:-u[ \t]{1,8}|--user(?:=|[ \t]{1,8}))['"]?)(?![$<[«])[^\s'":]+:[^\s'"]+/,
+    validate: function (match) {
+      if (/^https?:\/\//i.test(match)) return false;
+      const idx = match.indexOf(':');
+      if (idx <= 0 || idx === match.length - 1) return false;
+      const user = match.slice(0, idx);
+      const pass = match.slice(idx + 1);
+      if (/^\d+$/.test(user) && /^\d+$/.test(pass)) return false;
+      if (user.includes('/')) return false;
+      if (pass.includes('$')) return false;
+      if (isEnvRefOrEmpty(pass) || isEnvRefOrEmpty(match)) return false;
+      return true;
+    },
+  }, // curl -u / --user credentials
+  {
+    label: 'curl-auth-header',
+    re: CURL_AUTH_HEADER_RE,
+    validate: function (match) {
+      const trimmed = match.trim();
+      const val = trimmed.replace(/^(?:Bearer|Basic|Token|ApiKey|Digest)\s+/i, '').trim();
+      if (val.length < 6) return false;
+      if (isEnvRefOrEmpty(trimmed) || isEnvRefOrEmpty(val)) return false;
+      if (val.includes('$') || /^<[^>]*>$/.test(val)) return false;
+      return true;
+    },
+  }, // curl -H Authorization / X-Api-Key header values
   { label: 'bearer-token', re: /\b[Bb]earer\s+[A-Za-z0-9._~+/-]{20,}=*/ }, // Authorization: Bearer <token>
-  { label: 'long-hex-secret', re: /\b[0-9a-fA-F]{40,}\b/ }, // long hex secret (sha/hmac/hex token)
+  {
+    label: 'generic-api-key',
+    re: GENERIC_API_KEY_RE,
+    validate: function (match) {
+      if (match.length < 16) return false;
+      if (isEnvRefOrEmpty(match)) return false;
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(match)) return false;
+      if (/^(?:\/|~\/|\.\.?\/)/.test(match)) return false;
+      if (
+        match.includes('/') &&
+        /\.(?:js|mjs|cjs|ts|tsx|jsx|json|jsonl|md|yml|yaml|env|py|go|rs|sh|txt|html|css|sql|log)$/i.test(match)
+      ) {
+        return false;
+      }
+      if (shannonEntropy(match) < 3.5) return false;
+      return true;
+    },
+  }, // Generic credential assignment (key=val, entropy >= 3.5)
+  { label: 'long-hex-secret', re: /\b[0-9a-fA-F]{40,}\b/, proseSkip: true }, // long hex secret (sha/hmac/hex token)
 ];
 
 const CRED_KEY =
@@ -81,11 +275,14 @@ function isEnvRefOrEmpty(val) {
     .trim();
   if (v === '') return true;
   if (v === REDACTED) return true;
+  if (/^\[REDACTED(?::[^\]]*)?\]$/.test(v)) return true;
   if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(v)) return true; // $FOO / ${FOO}
   if (/^%[A-Za-z0-9_]+%$/.test(v)) return true; // %FOO% (windows)
   if (/^process\.env\.[A-Za-z_][A-Za-z0-9_]*$/.test(v)) return true;
   if (/^<[^>]*>$/.test(v)) return true; // <your-key-here>
-  if (/^(null|undefined|none|changeme|todo|x{3,}|\*{3,}|\.{3,})$/i.test(v)) return true;
+  if (/^your[-_]/i.test(v)) return true; // your-token / your_api_key
+  if (/^(null|undefined|none|todo|x{3,}|\*{3,}|\.{3,})$/i.test(v)) return true;
+  if (/^changeme(?:[-_].*)?$/i.test(v)) return true;
   return false;
 }
 
@@ -100,7 +297,15 @@ function looksSecret(val) {
   if (v.length < 12) return false;
   if (isEnvRefOrEmpty(v)) return false;
   for (const p of SECRET_PATTERNS) {
-    if (new RegExp(p.re.source).test(v)) return true;
+    let m;
+    const re = new RegExp(p.re.source, 'g');
+    while ((m = re.exec(v)) !== null) {
+      if (m[0] === '') {
+        re.lastIndex++;
+        continue;
+      }
+      if (!p.validate || p.validate(m[0])) return true;
+    }
   }
   // entropy heuristic: one unbroken token, long, mixed classes or clearly base64/hex.
   if (/\s/.test(v)) return false;
@@ -124,12 +329,42 @@ function redactShapes(s) {
   let out = String(s == null ? '' : s);
   let count = 0;
   for (const p of SECRET_PATTERNS) {
-    out = out.replace(new RegExp(p.re.source, 'g'), function () {
+    out = out.replace(new RegExp(p.re.source, 'g'), function (match) {
+      if (p.validate && !p.validate(match)) return match;
       count++;
       return REDACTED;
     });
   }
   return { text: out, count: count };
+}
+
+/**
+ * Mask secret shapes in free text (skipping prose false positives such as bare 40-hex SHAs
+ * unless `opts.includeGenericHex` is true).
+ * @param {string | null | undefined} text - Input text.
+ * @param {{ marker?: string, includeGenericHex?: boolean }} [opts] - Masking options.
+ * @returns {MaskSecretsResult} Masked text, total count, and counts per pattern label.
+ */
+function maskSecrets(text, opts) {
+  const options = opts || {};
+  const marker = options.marker || SECRET_MARKER;
+  const includeGenericHex = !!options.includeGenericHex;
+  let out = String(text == null ? '' : text);
+  let count = 0;
+  /** @type {Record<string, number>} */
+  const byLabel = {};
+  if (!out) return { text: out, count: 0, byLabel: byLabel };
+  for (const p of SECRET_PATTERNS) {
+    if (p.proseSkip && !includeGenericHex) continue;
+    out = out.replace(new RegExp(p.re.source, 'g'), function (match) {
+      if (p.validate && !p.validate(match)) return match;
+      count++;
+      const label = p.label || 'unnamed-secret';
+      byLabel[label] = (byLabel[label] || 0) + 1;
+      return marker;
+    });
+  }
+  return { text: out, count: count, byLabel: byLabel };
 }
 
 /**
@@ -143,7 +378,13 @@ function scanText(text) {
   for (const p of SECRET_PATTERNS) {
     let m;
     const re = new RegExp(p.re.source, 'g');
-    while ((m = re.exec(s)) !== null) matches.push(m[0]);
+    while ((m = re.exec(s)) !== null) {
+      if (m[0] === '') {
+        re.lastIndex++;
+        continue;
+      }
+      if (!p.validate || p.validate(m[0])) matches.push(m[0]);
+    }
   }
   return matches;
 }
@@ -158,8 +399,18 @@ function scanLabeled(text) {
   const s = String(text == null ? '' : text);
   const found = new Set();
   for (const p of SECRET_PATTERNS) {
+    let m;
     const re = new RegExp(p.re.source, 'g');
-    if (re.test(s)) found.add(p.label || 'unnamed-secret');
+    while ((m = re.exec(s)) !== null) {
+      if (m[0] === '') {
+        re.lastIndex++;
+        continue;
+      }
+      if (!p.validate || p.validate(m[0])) {
+        found.add(p.label || 'unnamed-secret');
+        break;
+      }
+    }
   }
   return Array.from(found).sort();
 }
@@ -264,13 +515,16 @@ function redactConfig(text) {
 
 export {
   REDACTED,
+  SECRET_MARKER,
   SECRET_PATTERNS,
+  shannonEntropy,
   isCredentialKey,
   isEnvRefOrEmpty,
   looksSecret,
   scanText,
   scanLabeled,
   redactShapes,
+  maskSecrets,
   redactValue,
   redactLines,
   redactJson,
