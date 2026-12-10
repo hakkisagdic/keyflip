@@ -1285,7 +1285,128 @@ async function buildRows(ctx, deps) {
     Object.keys(tu.codex || {}).forEach((slug) =>
       put('codex', sanitizeAccount(slug, ctx), (tu.codex[slug] && tu.codex[slug].pool) || 'weekly', tu.codex[slug]),
     );
-    put('copilot', 'default', 'premium', tu.copilot);
+    // Copilot row contract (read by `keyflip run` Copilot driver, FAB-3526):
+    // `keyflip quota --json` rows with tool: 'copilot', account: <login>,
+    // pool: 'premium' | 'credits', used, left, resetsAt, reason (when used is null).
+    {
+      const cEntry = tu.copilot && typeof tu.copilot === 'object' ? tu.copilot : null;
+      const cEnv = (deps && deps.env) || process.env;
+      const hasCopilotCfg = _toolusage.copilotConfigPresent(ctx, deps);
+      const cUser = _toolusage.copilotLogin(ctx, deps);
+      const cLogin = (cUser && cUser.login) || (cEntry && cEntry.login) || null;
+      const cSignedOut = Boolean((cEntry && cEntry.signedOut) || (hasCopilotCfg && !cUser && !cEnv.GITHUB_COPILOT_TOKEN));
+      const cAccount = sanitizeAccount(cLogin || (cSignedOut ? '-' : 'default'), ctx);
+      const pushCredits = function (cred, src, age, fallbackReset) {
+        if (
+          !cred ||
+          typeof cred !== 'object' ||
+          (!(typeof cred.used === 'number' && Number.isFinite(cred.used)) &&
+            !(typeof cred.left === 'number' && Number.isFinite(cred.left)))
+        )
+          return;
+        const credReset = cred.resetsAt && Date.parse(cred.resetsAt) <= nowMs;
+        const credRow = makeRow({
+          tool: 'copilot',
+          account: cAccount,
+          pool: 'credits',
+          used: credReset ? null : cred.used,
+          left: credReset ? null : cred.left,
+          unit: 'credits',
+          resetsAt: credReset ? null : cred.resetsAt || fallbackReset || null,
+          source: src,
+          ageSeconds: age,
+          reason: credReset ? 'the window reset after this reading' : undefined,
+        });
+        if (cEntry && cEntry.plan) credRow.plan = String(cEntry.plan);
+        rows.push(credRow);
+      };
+      if (cSignedOut) {
+        for (let i = rows.length - 1; i >= 0; i--) {
+          if (rows[i].tool === 'copilot') rows.splice(i, 1);
+        }
+        rows.push(
+          makeRow({
+            tool: 'copilot',
+            account: cAccount,
+            pool: 'premium',
+            used: null,
+            left: null,
+            unit: 'pct',
+            resetsAt: null,
+            source: 'last-known',
+            ageSeconds: cEntry ? ageSecondsOf(cEntry.readAt, nowMs) : null,
+            reason: sanitizeReason((cEntry && cEntry.reason) || _toolusage.COPILOT_SIGNED_OUT, ctx),
+          }),
+        );
+      } else if (cEntry && typeof cEntry.used === 'number') {
+        const cAge = ageSecondsOf(cEntry.readAt, nowMs);
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const r = rows[i];
+          if (
+            r.tool === 'copilot' &&
+            (r.used === null || r.account === cAccount) &&
+            (r.used === null || r.ageSeconds === null || r.ageSeconds >= (cAge === null ? 0 : cAge))
+          ) {
+            rows.splice(i, 1);
+          }
+        }
+        if (!rows.some((r) => r.tool === 'copilot' && r.account === cAccount && typeof r.used === 'number')) {
+          const cReset = cEntry.resetsAt && Date.parse(cEntry.resetsAt) <= nowMs;
+          const cSrc = cAge !== null && cAge * 1000 <= 15 * 60 * 1000 ? 'live' : 'last-known';
+          const premRow = makeRow({
+            tool: 'copilot',
+            account: cAccount,
+            pool: 'premium',
+            used: cReset ? null : cEntry.used,
+            left: cReset ? null : cEntry.left,
+            unit: 'pct',
+            resetsAt: cReset ? null : cEntry.resetsAt,
+            source: cSrc,
+            ageSeconds: cAge,
+            reason: cReset ? 'the window reset after this reading' : undefined,
+          });
+          if (cEntry.plan) premRow.plan = String(cEntry.plan);
+          rows.push(premRow);
+          pushCredits(cEntry.credits, cSrc, cAge, cEntry.resetsAt);
+        }
+      } else if (cEntry && cEntry.reason && (cLogin || cEntry.plan || cEntry.credits)) {
+        if (!rows.some((r) => r.tool === 'copilot')) {
+          const cAge = ageSecondsOf(cEntry.readAt, nowMs);
+          const cSrc = cAge !== null && cAge * 1000 <= 15 * 60 * 1000 ? 'live' : 'last-known';
+          const premRow = makeRow({
+            tool: 'copilot',
+            account: cAccount,
+            pool: 'premium',
+            used: null,
+            left: null,
+            unit: 'pct',
+            resetsAt: null,
+            source: cSrc,
+            ageSeconds: cAge,
+            reason: sanitizeReason(cEntry.reason, ctx),
+          });
+          if (cEntry.plan) premRow.plan = String(cEntry.plan);
+          rows.push(premRow);
+          pushCredits(cEntry.credits, cSrc, cAge, null);
+        }
+      } else if (deps.coverage !== false && cLogin && !rows.some((r) => r.tool === 'copilot')) {
+        const why = typeof deps.explain === 'function' ? deps.explain : explainMissing;
+        rows.push(
+          makeRow({
+            tool: 'copilot',
+            account: cAccount,
+            pool: 'premium',
+            used: null,
+            left: null,
+            unit: 'pct',
+            resetsAt: null,
+            source: 'last-known',
+            ageSeconds: null,
+            reason: sanitizeReason(why(ctx, 'copilot', deps) || 'no reader for this provider', ctx),
+          }),
+        );
+      }
+    }
   }
 
   // ---- 4c. Kiro: the usage the Kiro IDE logged last (the same account limit the CLI spends) ----

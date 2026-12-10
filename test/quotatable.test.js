@@ -783,3 +783,118 @@ test('quota: desktop app (live) renders source label and poisoned/label-mismatch
   assert.strictEqual(poisonAlpha.left, null);
   assert.strictEqual(poisonAlpha.reason, 'unreadable (label does not match the live login)');
 });
+
+// ---- Copilot CLI account, credits pool, and signed-out rows (FAB-3529) -----------------------
+
+test('quota: Copilot row names the account from tool-usage cache / config and adds credits only when present', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+  const copDir = path.join(ctx.home, '.copilot');
+  fs.mkdirSync(copDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(copDir, 'config.json'),
+    '// comment\n{"extra_sentinel":"do-not-leak-98765","lastLoggedInUser":{"host":"https://github.com","login":"octodev"}}\n',
+  );
+
+  // Without credits snapshot: only premium row, no credits row
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'tool-usage.json'),
+    JSON.stringify({
+      copilot: {
+        login: 'octodev',
+        used: 25,
+        left: 75,
+        resetsAt: '2027-01-01T00:00:00.000Z',
+        plan: 'pro',
+        readAt: nowMs - 60000,
+        source: 'copilot-api',
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const rowsNoCred = await quotatable.buildRows(ctx, { nowMs: nowMs, coverage: false });
+  const copRowsNoCred = rowsNoCred.filter((r) => r.tool === 'copilot');
+  assert.strictEqual(copRowsNoCred.length, 1);
+  assert.strictEqual(copRowsNoCred[0].account, 'octodev');
+  assert.strictEqual(copRowsNoCred[0].pool, 'premium');
+  assert.strictEqual(copRowsNoCred[0].used, 25);
+  assert.strictEqual(copRowsNoCred[0].left, 75);
+  assert.strictEqual(copRowsNoCred[0].resetsAt, '2027-01-01T00:00:00.000Z');
+  assert.strictEqual(JSON.stringify(rowsNoCred).includes('do-not-leak-98765'), false);
+
+  // With credits snapshot: both premium and credits rows
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'tool-usage.json'),
+    JSON.stringify({
+      copilot: {
+        login: 'octodev',
+        used: 25,
+        left: 75,
+        resetsAt: '2027-01-01T00:00:00.000Z',
+        plan: 'pro_plus',
+        credits: {
+          used: 180,
+          left: 320,
+          entitlement: 500,
+          resetsAt: '2027-01-01T00:00:00.000Z',
+        },
+        readAt: nowMs - 60000,
+        source: 'copilot-api',
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const rowsWithCred = await quotatable.buildRows(ctx, { nowMs: nowMs, coverage: false });
+  const prem = rowsWithCred.find((r) => r.tool === 'copilot' && r.pool === 'premium');
+  const cred = rowsWithCred.find((r) => r.tool === 'copilot' && r.pool === 'credits');
+  assert.ok(prem && cred);
+  assert.strictEqual(prem.account, 'octodev');
+  assert.strictEqual(cred.account, 'octodev');
+  assert.strictEqual(cred.unit, 'credits');
+  assert.strictEqual(cred.used, 180);
+  assert.strictEqual(cred.left, 320);
+  assert.strictEqual(cred.resetsAt, '2027-01-01T00:00:00.000Z');
+});
+
+test('quota: Copilot signed-out state emits used:null with signed out reason', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+  const copDir = path.join(ctx.home, '.copilot');
+  fs.mkdirSync(copDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(copDir, 'config.json'),
+    '// signed out config\n{"extra_sentinel":"do-not-leak-98765"}\n',
+  );
+  const rowsMissingUser = await quotatable.buildRows(ctx, { nowMs: nowMs, env: {} });
+  const copA = rowsMissingUser.find((r) => r.tool === 'copilot');
+  assert.ok(copA);
+  assert.strictEqual(copA.pool, 'premium');
+  assert.strictEqual(copA.used, null);
+  assert.strictEqual(copA.left, null);
+  assert.strictEqual(copA.reason, 'signed out: run `copilot login`');
+
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'tool-usage.json'),
+    JSON.stringify({
+      copilot: {
+        login: 'octodev',
+        used: null,
+        left: null,
+        signedOut: true,
+        readAt: nowMs - 30000,
+        source: 'copilot-api',
+        reason: 'signed out: run `copilot login`',
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const rowsCachedOut = await quotatable.buildRows(ctx, { nowMs: nowMs, env: {} });
+  const copB = rowsCachedOut.find((r) => r.tool === 'copilot');
+  assert.ok(copB);
+  assert.strictEqual(copB.account, 'octodev');
+  assert.strictEqual(copB.pool, 'premium');
+  assert.strictEqual(copB.used, null);
+  assert.strictEqual(copB.reason, 'signed out: run `copilot login`');
+});

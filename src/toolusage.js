@@ -7,17 +7,22 @@
 //            shows): weekly used_percent and reset. Live account and every capture whose token is still valid;
 //            a token is never refreshed here (a rotation would be an unasked login change).
 //   Copilot  GET api.github.com/copilot_internal/user with a GitHub token (GITHUB_COPILOT_TOKEN, else
-//            `gh auth token` when the gh CLI is signed in): premium-request quota and its reset.
+//            the `copilot-cli` Keychain item for ~/.copilot/config.json `lastLoggedInUser`, else
+//            `gh auth token` when `gh api user` matches the same login): premium-request quota,
+//            optional AI credits snapshot, and reset.
 //
 // Every entry: { used (%), left (%), resetsAt, readAt, source, plan?, reason? }. Failures keep the previous reading
 // (marked by its age) and write a reason; nothing here switches anything.
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { atomicWrite } from './fsutil.js';
 import * as kiro from './kiro.js';
 import * as codex from './codex.js';
 import * as antigravity from './antigravity.js';
 import * as agyusage from './agyusage.js';
+import * as needshuman from './needshuman.js';
+import { registerSecret } from './redact.js';
 import { run as execRun } from './exec.js';
 
 const FILE = 'tool-usage.json';
@@ -164,45 +169,408 @@ async function readCodexAll(ctx, deps) {
 }
 
 // ---- Copilot ----
-async function copilotToken(deps) {
-  if (process.env.GITHUB_COPILOT_TOKEN) return process.env.GITHUB_COPILOT_TOKEN;
-  if (deps.copilotToken) return deps.copilotToken;
+const COPILOT_SERVICE = 'copilot-cli';
+const COPILOT_SIGNED_OUT = 'signed out: run `copilot login`';
+const COPILOT_NOTICE_SOURCE = 'copilot-login';
+const COPILOT_NOTICE_KIND = 'logged-out';
+const COPILOT_NOTICE_FIX = 'copilot login';
+
+function safeIso(v) {
+  if (!v) return null;
+  const ms = Date.parse(String(v));
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function stripJsonLineComments(text) {
+  return String(text || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*/g, function (m) {
+      return m[0] === '"' ? m : '';
+    });
+}
+
+function copilotHome(ctx, deps) {
+  return (deps && deps.home) || (ctx && ctx.home) || os.homedir();
+}
+
+function copilotConfigPath(ctx, deps) {
+  return path.join(copilotHome(ctx, deps), '.copilot', 'config.json');
+}
+
+function copilotConfigPresent(ctx, deps) {
+  const file = copilotConfigPath(ctx, deps);
+  if (deps && typeof deps.readFile === 'function') {
+    try {
+      return typeof deps.readFile(file) === 'string';
+    } catch {
+      return false;
+    }
+  }
   try {
-    const r = (deps.run || execRun)('gh', ['auth', 'token'], undefined, { timeoutMs: 8000 });
-    if (r && r.code === 0 && r.stdout) return String(r.stdout).trim();
+    return fs.existsSync(file);
   } catch {
-    /* none */
+    return false;
+  }
+}
+
+function copilotDirPresent(ctx, deps) {
+  try {
+    return fs.existsSync(path.join(copilotHome(ctx, deps), '.copilot'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read the Copilot CLI signed-in user from ~/.copilot/config.json (`lastLoggedInUser` only).
+ * -> { login, host } | null
+ */
+function copilotLogin(ctx, deps) {
+  const file = copilotConfigPath(ctx, deps);
+  let raw;
+  try {
+    raw = deps && typeof deps.readFile === 'function' ? deps.readFile(file) : fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(stripJsonLineComments(raw));
+    const u = parsed && typeof parsed === 'object' ? parsed.lastLoggedInUser : null;
+    if (!u || typeof u !== 'object' || Array.isArray(u)) return null;
+    const login = typeof u.login === 'string' ? u.login.trim() : '';
+    if (!login) return null;
+    const host = typeof u.host === 'string' && u.host.trim() ? u.host.trim() : null;
+    return { login: login, host: host };
+  } catch {
+    return null;
+  }
+}
+
+function normalizeHost(h) {
+  return String(h || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+function parseSecurityAccount(stdout) {
+  const s = String(stdout || '');
+  const m = /"acct"<blob>="([^"]*)"/.exec(s);
+  if (m) return m[1];
+  const h = /"acct"<blob>=0x([0-9A-Fa-f]+)/.exec(s);
+  if (h) {
+    try {
+      return Buffer.from(h[1], 'hex').toString('utf8').replace(/\0+$/, '');
+    } catch {
+      return null;
+    }
   }
   return null;
 }
+
+function copilotKeychainAccountMatch(acct, user) {
+  if (!acct || !user || !user.login) return false;
+  const a = String(acct).trim();
+  const loginLower = user.login.toLowerCase();
+  if (a.toLowerCase() === loginLower) return true;
+  const idx = a.lastIndexOf(':');
+  if (idx === -1) return false;
+  const acctLogin = a
+    .slice(idx + 1)
+    .trim()
+    .toLowerCase();
+  if (acctLogin !== loginLower) return false;
+  if (!user.host) return true;
+  return normalizeHost(a.slice(0, idx)) === normalizeHost(user.host);
+}
+
+function copilotAccountCandidates(user, seenAcct) {
+  const out = [];
+  const push = function (v) {
+    if (v && out.indexOf(v) === -1) out.push(v);
+  };
+  if (seenAcct && copilotKeychainAccountMatch(seenAcct, user)) {
+    push(seenAcct);
+    const idx = seenAcct.lastIndexOf(':');
+    if (idx !== -1) push(seenAcct.slice(0, idx + 1) + user.login);
+  }
+  if (user && user.host) {
+    const rawHost = String(user.host).trim().replace(/\/+$/, '');
+    const bareHost = normalizeHost(rawHost);
+    if (rawHost) push(rawHost + ':' + user.login);
+    if (bareHost) push(bareHost + ':' + user.login);
+  }
+  if (user && user.login) push(user.login);
+  return out;
+}
+
+function normalizeKeychainResult(v) {
+  if (typeof v === 'string') {
+    const t = v.trim();
+    return t ? { found: true, token: registerSecret(t) } : { found: false, token: null };
+  }
+  if (v && typeof v === 'object') {
+    const tok = typeof v.token === 'string' ? v.token.trim() : '';
+    if (v.found && tok) return { found: true, token: registerSecret(tok) };
+    if (v.found) return { found: true, token: null };
+  }
+  return { found: false, token: null };
+}
+
+async function callInjectedKeychain(kc, user) {
+  if (typeof kc === 'function') return normalizeKeychainResult(await kc(user));
+  if (kc && typeof kc.read === 'function') return normalizeKeychainResult(await kc.read(user));
+  if (kc && typeof kc.get === 'function') return normalizeKeychainResult(await kc.get(COPILOT_SERVICE, user));
+  return { found: false, token: null };
+}
+
+function findCopilotSecurityAccount(user, deps) {
+  const run = (deps && deps.run) || execRun;
+  const meta = run('/usr/bin/security', ['find-generic-password', '-s', COPILOT_SERVICE], undefined, {
+    timeoutMs: 5000,
+  });
+  if (!meta || meta.code !== 0) return null;
+  const seenAcct = parseSecurityAccount(meta.stdout);
+  if (seenAcct && copilotKeychainAccountMatch(seenAcct, user)) return seenAcct;
+  const cands = copilotAccountCandidates(user, seenAcct);
+  for (let i = 0; i < cands.length; i++) {
+    const probe = run(
+      '/usr/bin/security',
+      ['find-generic-password', '-s', COPILOT_SERVICE, '-a', cands[i]],
+      undefined,
+      { timeoutMs: 5000 },
+    );
+    if (probe && probe.code === 0) return cands[i];
+  }
+  return null;
+}
+
+async function copilotKeychainToken(ctx, user, deps) {
+  if (!user || !user.login) return { found: false, token: null };
+  if (deps && deps.keychain !== undefined) {
+    return deps.keychain ? callInjectedKeychain(deps.keychain, user) : { found: false, token: null };
+  }
+  const plat = (deps && deps.platform) || (ctx && ctx.platform) || process.platform;
+  if (plat !== 'darwin') return { found: false, token: null };
+  const acct = findCopilotSecurityAccount(user, deps);
+  if (!acct) return { found: false, token: null };
+  const run = (deps && deps.run) || execRun;
+  const r = run('/usr/bin/security', ['find-generic-password', '-s', COPILOT_SERVICE, '-a', acct, '-w'], undefined, {
+    timeoutMs: 5000,
+  });
+  if (r && r.code === 0 && r.stdout && r.stdout.trim()) {
+    return { found: true, token: registerSecret(String(r.stdout).trim()) };
+  }
+  return { found: false, token: null };
+}
+
+async function copilotKeychainHasToken(ctx, user, deps) {
+  if (!user || !user.login) return false;
+  if (deps && deps.keychain !== undefined) {
+    if (!deps.keychain) return false;
+    const res = await callInjectedKeychain(deps.keychain, user);
+    return Boolean(res.found);
+  }
+  const plat = (deps && deps.platform) || (ctx && ctx.platform) || process.platform;
+  if (plat !== 'darwin') return null;
+  return findCopilotSecurityAccount(user, deps) !== null;
+}
+
+function parseGhUserLogin(stdout) {
+  try {
+    const j = JSON.parse(String(stdout || ''));
+    return j && typeof j.login === 'string' && j.login.trim() ? j.login.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function copilotToken(ctx, user, deps) {
+  const env = (deps && deps.env) || process.env;
+  if (env.GITHUB_COPILOT_TOKEN && String(env.GITHUB_COPILOT_TOKEN).trim()) {
+    return { token: registerSecret(String(env.GITHUB_COPILOT_TOKEN).trim()), source: 'env' };
+  }
+  if (deps && deps.copilotToken) {
+    return { token: registerSecret(String(deps.copilotToken).trim()), source: 'deps' };
+  }
+  if (user && user.login) {
+    // The copilot-cli Keychain item trusts only the Copilot binary: reading its secret with `security -w` puts a
+    // Keychain dialog on the owner's screen at every refresh. Only on request (or an injected reader in tests).
+    const kcAllowed = (deps && deps.keychain !== undefined) || env.KEYFLIP_COPILOT_KEYCHAIN === '1';
+    const kc = kcAllowed ? await copilotKeychainToken(ctx, user, deps) : { found: false, token: null };
+    if (kc.found && kc.token) return { token: kc.token, source: 'keychain' };
+    const run = (deps && deps.run) || execRun;
+    try {
+      const who = run('gh', ['api', 'user'], undefined, { timeoutMs: 8000 });
+      const ghLogin = who && who.code === 0 ? parseGhUserLogin(who.stdout) : null;
+      if (ghLogin) {
+        if (ghLogin.toLowerCase() !== user.login.toLowerCase()) {
+          return { token: null, reason: 'the gh CLI is signed in as another account', ghMismatch: true };
+        }
+        const r = run('gh', ['auth', 'token'], undefined, { timeoutMs: 8000 });
+        if (r && r.code === 0 && r.stdout && r.stdout.trim()) {
+          return { token: registerSecret(String(r.stdout).trim()), source: 'gh' };
+        }
+      }
+    } catch {
+      /* none */
+    }
+  }
+  return { token: null, reason: null, ghMismatch: false };
+}
+
+function syncCopilotNotice(ctx, signedOut, login, deps, nowMs) {
+  if (!ctx || !ctx.configDir || (deps && deps.raise === false)) return;
+  try {
+    if (signedOut) {
+      const key = COPILOT_NOTICE_SOURCE + '/' + (login || '-') + '/' + COPILOT_NOTICE_KIND;
+      needshuman.list(ctx).forEach(function (n) {
+        if (/^copilot-login\//.test(n.key) && n.key !== key) needshuman.clear(ctx, n.key);
+      });
+      needshuman.raise(
+        ctx,
+        {
+          key: key,
+          source: COPILOT_NOTICE_SOURCE,
+          kind: COPILOT_NOTICE_KIND,
+          account: login || null,
+          text: 'GitHub Copilot CLI' + (login ? ' (' + login + ')' : '') + ' is ' + COPILOT_SIGNED_OUT,
+          fix: COPILOT_NOTICE_FIX,
+        },
+        { nowMs: nowMs },
+      );
+    } else {
+      needshuman.list(ctx).forEach(function (n) {
+        if (/^copilot-login\//.test(n.key)) needshuman.clear(ctx, n.key);
+      });
+    }
+  } catch {
+    /* best effort */
+  }
+}
+
+function extractCopilotCredits(body) {
+  if (!body || typeof body !== 'object') return null;
+  const resetsAt = safeIso(body.quota_reset_date);
+  const parseSnap = function (snap) {
+    if (!snap || typeof snap !== 'object' || snap.unlimited) return null;
+    const ent = num(snap.entitlement) ?? num(snap.limit) ?? num(snap.total);
+    const rem = num(snap.remaining) ?? num(snap.left);
+    const usedRaw = num(snap.used);
+    if (ent === null && rem === null) return null;
+    let left = rem;
+    let used = usedRaw;
+    if (left === null && ent !== null && used !== null) left = Math.max(0, ent - used);
+    if (used === null && ent !== null && left !== null) used = Math.max(0, ent - left);
+    if (used === null && left === null) return null;
+    return {
+      used: used !== null ? Math.round(used) : null,
+      left: left !== null ? Math.round(left) : null,
+      entitlement: ent !== null ? Math.round(ent) : null,
+      resetsAt: safeIso(snap.quota_reset_date) || resetsAt,
+    };
+  };
+  const snaps = body.quota_snapshots;
+  if (snaps && typeof snaps === 'object') {
+    for (const k of Object.keys(snaps)) {
+      if (!/credit/i.test(k)) continue;
+      const parsed = parseSnap(snaps[k]);
+      if (parsed) return parsed;
+    }
+  }
+  for (const k of Object.keys(body)) {
+    if (k === 'quota_snapshots' || !/credit/i.test(k)) continue;
+    const v = body[k];
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const parsed = parseSnap(v);
+      if (parsed) return parsed;
+    }
+  }
+  let topEnt = null;
+  let topRem = null;
+  let topUsed = null;
+  for (const k of Object.keys(body)) {
+    if (!/credit/i.test(k)) continue;
+    const n = num(body[k]);
+    if (n === null) continue;
+    if (/remaining|left/i.test(k)) topRem = n;
+    else if (/used/i.test(k)) topUsed = n;
+    else if (/entitlement|limit|total|quota/i.test(k)) topEnt = n;
+  }
+  if (topEnt !== null || topRem !== null) {
+    return parseSnap({ entitlement: topEnt, remaining: topRem, used: topUsed });
+  }
+  return null;
+}
+
 async function readCopilot(ctx, deps) {
   deps = deps || {};
   const doFetch = fetchOf(deps);
   if (!doFetch) return { reason: 'offline' };
-  const token = await copilotToken(deps);
-  if (!token) return { reason: 'no GitHub token (set GITHUB_COPILOT_TOKEN or sign the gh CLI in: gh auth login)' };
+  const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
+  const user = copilotLogin(ctx, deps);
+  const login = user ? user.login : null;
+  const tok = await copilotToken(ctx, user, deps);
+  if (!tok.token) {
+    if (tok.ghMismatch) return { login: login, used: null, reason: tok.reason };
+    // Signed in (its Keychain item is there, read without its secret) but no token keyflip may use: not signed out.
+    if (user && (await copilotKeychainHasToken(ctx, user, deps)) === true) {
+      return {
+        login: login,
+        used: null,
+        reason: 'premium quota unreadable: sign the gh CLI in as this account or set GITHUB_COPILOT_TOKEN',
+      };
+    }
+    if (user || copilotConfigPresent(ctx, deps) || copilotDirPresent(ctx, deps)) {
+      syncCopilotNotice(ctx, true, login, deps, nowMs);
+      return { login: login, used: null, signedOut: true, reason: COPILOT_SIGNED_OUT };
+    }
+    return { login: null, reason: 'no GitHub token (set GITHUB_COPILOT_TOKEN or sign in with `copilot login`)' };
+  }
   const r = await getJson(doFetch, 'https://api.github.com/copilot_internal/user', {
-    Authorization: 'token ' + token,
+    Authorization: 'token ' + tok.token,
     'user-agent': 'keyflip-usage',
     accept: 'application/json',
   });
-  if (!r.body) return { reason: 'the Copilot usage call answered HTTP ' + (r.status || '?') };
+  if (!r.body) {
+    if (r.status === 401 || r.status === 403) {
+      syncCopilotNotice(ctx, true, login, deps, nowMs);
+      return { login: login, used: null, signedOut: true, reason: COPILOT_SIGNED_OUT };
+    }
+    return { login: login, reason: 'the Copilot usage call answered HTTP ' + (r.status || '?') };
+  }
+  const resolvedLogin = login || (typeof r.body.login === 'string' && r.body.login.trim()) || null;
+  syncCopilotNotice(ctx, false, resolvedLogin, deps, nowMs);
+  const credits = extractCopilotCredits(r.body);
   const q =
     (r.body.quota_snapshots &&
       (r.body.quota_snapshots.premium_interactions || r.body.quota_snapshots.premium_models)) ||
     null;
-  if (!q || q.unlimited || num(q.percent_remaining) === null)
-    return {
+  let pctLeft = q ? num(q.percent_remaining) : null;
+  if (q && pctLeft === null && num(q.remaining) !== null && num(q.entitlement) > 0) {
+    pctLeft = (q.remaining / q.entitlement) * 100;
+  }
+  if (!q || q.unlimited || pctLeft === null) {
+    const out = {
+      login: resolvedLogin,
       reason: q && q.unlimited ? 'the plan has unlimited premium requests' : 'the answer carried no premium quota',
       plan: r.body.copilot_plan || null,
     };
-  const left = Number(q.percent_remaining.toFixed(2));
-  return {
+    if (credits) out.credits = credits;
+    return out;
+  }
+  const left = Number(pctLeft.toFixed(2));
+  const out = {
+    login: resolvedLogin,
     used: Number((100 - left).toFixed(2)),
     left: left,
-    resetsAt: r.body.quota_reset_date ? new Date(r.body.quota_reset_date).toISOString() : null,
+    resetsAt: safeIso(r.body.quota_reset_date),
     plan: r.body.copilot_plan || null,
   };
+  if (credits) out.credits = credits;
+  return out;
 }
 
 const AGY_FRESH_MS = 10 * 60 * 1000;
@@ -280,12 +648,32 @@ async function refreshAll(ctx, deps) {
         (cache.codex[slug] = Object.assign(keep(cache.codex[slug], all[slug], 'codex-api'), { live: all[slug].live })),
     );
   }
-  if (which.indexOf('copilot') !== -1)
-    cache.copilot = keep(
-      cache.copilot,
-      await readCopilot(ctx, deps).catch((e) => ({ reason: String(e.message || e) })),
-      'copilot-api',
-    );
+  if (which.indexOf('copilot') !== -1) {
+    const prevCop = cache.copilot;
+    const curCop = await readCopilot(ctx, Object.assign({}, deps, { nowMs: nowMs })).catch((e) => ({
+      reason: String(e.message || e),
+    }));
+    if (curCop && curCop.signedOut) {
+      cache.copilot = {
+        login: curCop.login !== undefined ? curCop.login : (prevCop && prevCop.login) || null,
+        used: null,
+        left: null,
+        signedOut: true,
+        readAt: nowMs,
+        source: 'copilot-api',
+        reason: curCop.reason,
+      };
+    } else {
+      const kept = keep(prevCop, curCop, 'copilot-api');
+      const login = curCop && curCop.login !== undefined ? curCop.login : (prevCop && prevCop.login) || null;
+      if (login) kept.login = login;
+      const credits =
+        (curCop && curCop.credits) || (!(curCop && curCop.used !== undefined) && prevCop && prevCop.credits);
+      if (credits) kept.credits = credits;
+      if (curCop && curCop.plan && !kept.plan) kept.plan = curCop.plan;
+      cache.copilot = kept;
+    }
+  }
   if (which.indexOf('agy') !== -1) {
     const a = await readAgy(ctx, deps).catch((e) => ({ slug: null, status: 'error', reason: String(e.message || e) }));
     cache.agy = Object.assign({ checkedAt: nowMs }, a);
@@ -294,4 +682,18 @@ async function refreshAll(ctx, deps) {
   return cache;
 }
 
-export { FILE, readCache, refreshAll, readAgy, readKiro, readCodexAll, readCopilot, parseKiro };
+export {
+  FILE,
+  COPILOT_SIGNED_OUT,
+  readCache,
+  refreshAll,
+  readAgy,
+  readKiro,
+  readCodexAll,
+  readCopilot,
+  copilotLogin,
+  copilotConfigPresent,
+  copilotKeychainHasToken,
+  extractCopilotCredits,
+  parseKiro,
+};
