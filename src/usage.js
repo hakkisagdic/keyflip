@@ -634,12 +634,38 @@ async function usageForProfiles(ctx, names, opts) {
     liveFp = null;
   }
 
-  // The credential this name would be read with now (live only when liveSync confirms it is name's,
-  // else the saved one). name -> the Keychain error met while reading its credential.
+  // The live credential may be read for `name` when liveSync confirms it is name's, or when liveSync knows only the
+  // label (a freshly refreshed token is saved nowhere yet) and no OTHER saved account holds that token. Never when
+  // liveSync says it is another account's (the label-mismatch case).
+  let liveOtherHolder;
+  function liveHeldByOther(name) {
+    if (liveOtherHolder === undefined) {
+      liveOtherHolder = null;
+      if (liveFp && ctx.configDir) {
+        let all = [];
+        try {
+          all = _profiles.list(ctx.configDir);
+        } catch {
+          all = [];
+        }
+        for (let i = 0; i < all.length && !liveOtherHolder; i++) {
+          if (profileHoldsFp(ctx, all[i], liveFp)) liveOtherHolder = all[i];
+        }
+      }
+    }
+    return Boolean(liveOtherHolder && liveOtherHolder !== name);
+  }
+  function liveUsableFor(name) {
+    if (!(opts.liveFor && opts.liveFor === name) || !liveBlob) return false;
+    if (liveBelongsTo(liveId, name)) return true;
+    return !liveIsOtherAccount(liveId, name) && !liveHeldByOther(name);
+  }
+  // The credential this name would be read with now (live per liveUsableFor, else the saved one).
+  // name -> the Keychain error met while reading its credential.
   const storeFaults = {};
   function currentBlob(name) {
     let blob = null;
-    if (opts.liveFor && opts.liveFor === name && liveBelongsTo(liveId, name)) {
+    if (liveUsableFor(name)) {
       blob = liveBlob;
     }
     if (!blob) {
@@ -828,7 +854,7 @@ async function usageForProfiles(ctx, names, opts) {
           // refresh that one account via the shared core and retry the usage read once.
           if (
             (r.httpStatus === 401 || r.httpStatus === 403) &&
-            !(opts.liveFor && opts.liveFor === name && liveBelongsTo(liveId, name)) &&
+            !liveUsableFor(name) &&
             _oauth.isDue(blob, nowMs, _oauth.leadMinutesOf(ctx, opts))
           ) {
             const refreshFn = typeof opts.refreshAccount === 'function' ? opts.refreshAccount : _oauth.refreshAccount;
