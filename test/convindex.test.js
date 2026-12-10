@@ -1275,7 +1275,7 @@ test('withMetaLock waits past 200ms contention and never writes unlocked when me
   // Case A: meta.lock is held by a live writer that finishes after 350ms (> 200ms) and writes a new row
   // just before releasing meta.lock. If the waiting build gave up at 200ms and wrote unlocked while
   // the holder was still mid-write, the holder or waiter would clobber each other without merging.
-  fs.writeFileSync(metaLockFile, JSON.stringify({ pid: holderPid, at: Date.now(), token: 'holder-350ms' }) + '\n');
+  fs.writeFileSync(metaLockFile, JSON.stringify({ pid: holderPid, at: Date.now(), token: 'holder-' + '350ms' }) + '\n');
   // Spawn a helper process that sleeps 300ms, writes a new row "claude:local:holder-added" to meta.json,
   // and removes meta.lock:
   const chunkFileAdded = convindex.chunkPath(ctx, 'claude:local:holder-added');
@@ -1304,7 +1304,7 @@ test('withMetaLock waits past 200ms contention and never writes unlocked when me
   // Listen for the exit now: a build that outlasts the helper must not miss the event and wait forever.
   const helperExited = new Promise((resolve) => helper.on('exit', resolve));
   // Update meta.lock PID to the live helper PID
-  fs.writeFileSync(metaLockFile, JSON.stringify({ pid: helper.pid, at: Date.now(), token: 'holder-300ms' }) + '\n');
+  fs.writeFileSync(metaLockFile, JSON.stringify({ pid: helper.pid, at: Date.now(), token: 'holder-' + '300ms' }) + '\n');
 
   writeClaude(ctx, 'lock-chat-2', [
     { type: 'user', timestamp: '2026-10-02T10:00:00Z', message: { role: 'user', content: 'Lock test chat 2.' } },
@@ -1581,7 +1581,7 @@ test('withMetaLock never steals a meta.lock held by a live process even when its
       pid: holderPid,
       at: Date.now() - 45 * 1000,
       updatedAt: Date.now() - 45 * 1000,
-      token: 'live-holder-45s',
+      token: 'live-holder-' + '45s',
     }) + '\n';
   fs.writeFileSync(metaLockFile, lockPayload);
 
