@@ -591,3 +591,76 @@ test('the renewal pass builds its table without asking the Keychain for the app 
   });
   assert.strictEqual(seen, null);
 });
+
+// ---- Copilot CLI login health (FAB-3529) -----------------------------------------------------------
+
+test('health reports Copilot CLI account when signed in, and logged-out when missing user, keychain token, or 401', async function () {
+  const ctx = clockCtx({ appDataDir: undefined });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-health-cop-'));
+  const copDir = path.join(home, '.copilot');
+  fs.mkdirSync(copDir, { recursive: true });
+
+  // 1. Signed in with config.json + keychain token present
+  fs.writeFileSync(
+    path.join(copDir, 'config.json'),
+    '// copilot config\n{"extra_sentinel":"do-not-leak-98765","lastLoggedInUser":{"host":"https://github.com","login":"octodev"}}\n',
+  );
+  const hOk = await loginhealth.collect(
+    ctx,
+    quietProbes({
+      home: home,
+      keychain: () => 'fake-kc-tok',
+    }),
+  );
+  const rOk = hOk.rows.find((r) => r.provider === 'copilot');
+  assert.strictEqual(rOk.account, 'octodev');
+  assert.strictEqual(rOk.status, 'unknown');
+  assert.strictEqual(rOk.needsHumanWithin72h, false);
+  assert.strictEqual(JSON.stringify(hOk).includes('do-not-leak-98765'), false);
+
+  // 2. Missing keychain token -> logged-out
+  const hNoKc = await loginhealth.collect(
+    ctx,
+    quietProbes({
+      home: home,
+      keychain: () => null,
+    }),
+  );
+  const rNoKc = hNoKc.rows.find((r) => r.provider === 'copilot');
+  assert.strictEqual(rNoKc.account, 'octodev');
+  assert.strictEqual(rNoKc.status, 'logged-out');
+  assert.strictEqual(rNoKc.needsHumanWithin72h, true);
+  assert.strictEqual(rNoKc.next, 'copilot login');
+  assert.strictEqual(rNoKc.reason, 'signed out: run `copilot login`');
+  assert.ok(hNoKc.notices.some((n) => n.provider === 'copilot' && n.account === 'octodev' && n.fix === 'copilot login'));
+
+  // 3. Cached 401 -> logged-out even if keychain has a stale token
+  const hCached401 = await loginhealth.collect(
+    ctx,
+    quietProbes({
+      home: home,
+      keychain: () => 'fake-kc-tok',
+      toolUsage: {
+        copilot: {
+          login: 'octodev',
+          used: null,
+          signedOut: true,
+          reason: 'signed out: run `copilot login`',
+        },
+      },
+    }),
+  );
+  const r401 = hCached401.rows.find((r) => r.provider === 'copilot');
+  assert.strictEqual(r401.account, 'octodev');
+  assert.strictEqual(r401.status, 'logged-out');
+  assert.strictEqual(r401.needsHumanWithin72h, true);
+  assert.strictEqual(r401.next, 'copilot login');
+
+  // 4. Missing lastLoggedInUser in config.json -> logged-out
+  fs.writeFileSync(path.join(copDir, 'config.json'), '// signed out\n{"telemetry":false}\n');
+  const hNoUser = await loginhealth.collect(ctx, quietProbes({ home: home }));
+  const rNoUser = hNoUser.rows.find((r) => r.provider === 'copilot');
+  assert.strictEqual(rNoUser.status, 'logged-out');
+  assert.strictEqual(rNoUser.needsHumanWithin72h, true);
+  assert.strictEqual(rNoUser.next, 'copilot login');
+});

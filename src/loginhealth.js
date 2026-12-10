@@ -23,6 +23,7 @@ import os from 'os';
 import path from 'path';
 import * as profiles from './profiles.js';
 import * as history from './history.js';
+import * as toolusage from './toolusage.js';
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -143,7 +144,7 @@ function settle(r, nowMs) {
     r.needsHumanWithin72h = false;
     return r;
   }
-  if (r.status === 'needs-human') {
+  if (r.status === 'needs-human' || r.status === 'logged-out') {
     r.needsHumanWithin72h = true;
     if (!r.humanBy) r.humanBy = iso(nowMs);
     return r;
@@ -717,7 +718,7 @@ function geminiRows(ctx, deps, nowMs) {
   return out;
 }
 
-function copilotRows(ctx, deps) {
+async function copilotRows(ctx, deps) {
   const home = homeOf(ctx, deps);
   const env = deps.env || process.env;
   if (env.GITHUB_COPILOT_TOKEN)
@@ -728,6 +729,58 @@ function copilotRows(ctx, deps) {
         reason: 'GITHUB_COPILOT_TOKEN is set',
       }),
     ];
+  /** @type {any} */
+  const tu =
+    deps.toolUsage !== undefined ? deps.toolUsage || {} : ctx && ctx.configDir ? toolusage.readCache(ctx) : {};
+  const cached = tu && tu.copilot && typeof tu.copilot === 'object' ? tu.copilot : null;
+  const copilotDeps = Object.assign({}, deps, { home: home });
+  const hasConfig = toolusage.copilotConfigPresent(ctx, copilotDeps);
+  const user = toolusage.copilotLogin(ctx, copilotDeps);
+  const acct = (user && user.login) || (cached && cached.login) || '-';
+  if (cached && cached.signedOut) {
+    return [
+      row('copilot', acct, 'cli', {
+        kind: 'oauth',
+        status: 'logged-out',
+        renewal: 'human',
+        reason: cached.reason || toolusage.COPILOT_SIGNED_OUT,
+        next: 'copilot login',
+      }),
+    ];
+  }
+  if (hasConfig) {
+    if (!user) {
+      return [
+        row('copilot', '-', 'cli', {
+          kind: 'oauth',
+          status: 'logged-out',
+          renewal: 'human',
+          reason: toolusage.COPILOT_SIGNED_OUT,
+          next: 'copilot login',
+        }),
+      ];
+    }
+    const hasKc = await toolusage.copilotKeychainHasToken(ctx, user, copilotDeps);
+    if (hasKc === false) {
+      return [
+        row('copilot', user.login, 'cli', {
+          kind: 'oauth',
+          status: 'logged-out',
+          renewal: 'human',
+          reason: toolusage.COPILOT_SIGNED_OUT,
+          next: 'copilot login',
+        }),
+      ];
+    }
+    return [
+      row('copilot', user.login, 'cli', {
+        kind: 'oauth',
+        status: 'unknown',
+        reason: 'Copilot keeps its GitHub sign-in in its own store; keyflip cannot read when it ends',
+        next: 'if Copilot asks, sign in once; then: keyflip health',
+      }),
+    ];
+  }
   if (exists(path.join(home, '.copilot')) || exists(path.join(home, '.config', 'github-copilot')))
     return [
       row('copilot', '-', 'cli', {
@@ -881,7 +934,7 @@ async function collect(ctx, opts) {
   rows = rows.concat(antigravityRows(ctx, deps, nowMs));
   rows = rows.concat(codexRows(ctx, deps));
   rows = rows.concat(geminiRows(ctx, deps, nowMs));
-  rows = rows.concat(copilotRows(ctx, deps));
+  rows = rows.concat(await copilotRows(ctx, deps));
   rows = rows.concat(qoderRows(ctx, deps));
   rows = rows.concat(keysmithRows(ctx, deps));
   rows.forEach(function (r) {
