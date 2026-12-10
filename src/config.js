@@ -620,6 +620,13 @@ SCHEMA['runner.keepDoneHours'] = {
   min: 0,
   help: 'Hours a finished runner job record stays in `keyflip run list` before it moves to jobs-done/ (0 = archive at once).',
 };
+SCHEMA['runner.maxJobs'] = {
+  type: 'int',
+  default: 0,
+  min: 0,
+  max: 512,
+  help: "Maximum concurrent top-level runner jobs (0 = no ceiling; max 512). Counts running jobs that are neither nested (submitted with KEYFLIP_JOB_ID of a live job) nor --light; excess jobs wait for a slot. Takes effect on the runner's next pass, no restart.",
+};
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
   default: 30,

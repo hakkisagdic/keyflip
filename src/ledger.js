@@ -20,6 +20,7 @@ import * as profiles from './profiles.js';
 
 const KINDS = [
   'job.start',
+  'job.wait',
   'job.exit',
   'job.stop',
   'job.critical.enter',

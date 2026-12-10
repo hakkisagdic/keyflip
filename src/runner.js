@@ -73,7 +73,7 @@ const SUBCOMMANDS = [
   'service',
 ];
 const ID_RE = /^j-\d{8}-\d{6}-[0-9a-f]{6}$/;
-const LIVE = ['queued', 'running'];
+const LIVE = ['queued', 'waiting', 'running'];
 const STALE_REQUEST_MS = 10 * 60 * 1000;
 const ARCHIVE_INTERVAL_MS = 60 * 60 * 1000;
 const FLAG_CHECK_INTERVAL_MS = 60 * 1000;
@@ -263,6 +263,61 @@ function allJobs(ctx, opts) {
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
   return out;
+}
+
+function maxJobsOf(ctx) {
+  try {
+    const v = _config.get(ctx, 'runner.maxJobs');
+    return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function countsAgainstCeiling(rec) {
+  return !!rec && !rec.light && !rec.parentJob;
+}
+
+function resolveParentJob(ctx, req, rec) {
+  if (rec && rec.parentJob) return rec.parentJob;
+  const raw = req && req.env && typeof req.env.KEYFLIP_JOB_ID === 'string' ? req.env.KEYFLIP_JOB_ID.trim() : '';
+  if (!raw || raw === (rec && rec.id) || !ID_RE.test(raw)) return null;
+  const parent = readJobLive(ctx, raw);
+  if (!parent || LIVE.indexOf(parent.state) === -1) return null;
+  return raw;
+}
+
+function compareRequestOrder(a, b) {
+  const ta = Date.parse((a && a.requestedAt) || '');
+  const tb = Date.parse((b && b.requestedAt) || '');
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+  const ia = (a && a.id) || '';
+  const ib = (b && b.id) || '';
+  return ia < ib ? -1 : ia > ib ? 1 : 0;
+}
+
+function slotsSummary(ctx) {
+  const max = maxJobsOf(ctx);
+  const jobs = allJobs(ctx);
+  let used = 0;
+  let waiting = 0;
+  for (let i = 0; i < jobs.length; i++) {
+    const r = jobs[i];
+    if (r.state === 'running' && countsAgainstCeiling(r)) used++;
+    else if (r.state === 'waiting') waiting++;
+  }
+  return { max: max, used: used, waiting: waiting };
+}
+
+function waitingAhead(ctx, id) {
+  const waiting = allJobs(ctx).filter(function (r) {
+    return r.state === 'waiting';
+  });
+  waiting.sort(compareRequestOrder);
+  for (let i = 0; i < waiting.length; i++) {
+    if (waiting[i].id === id) return i;
+  }
+  return waiting.length;
 }
 
 function keepDoneMs(ctx, opts) {
@@ -587,6 +642,7 @@ function runnerState(ctx, deps) {
     startedAt: up ? r.startedAt || null : null,
     label: LABEL,
     installed: ctx.platform === 'darwin' || process.platform === 'darwin' ? fs.existsSync(plistPath(ctx.home)) : null,
+    slots: slotsSummary(ctx),
   };
 }
 
@@ -662,16 +718,34 @@ function serve(ctx, opts) {
     return rec;
   }
 
-  function start(req) {
-    const rec = readJobLive(ctx, req.id);
-    if (!rec || rec.state !== 'queued') return;
-    // A request nobody picked up in time was already given up by its caller: never start it hours later.
-    if (Date.now() - Date.parse(rec.requestedAt || '') > STALE_REQUEST_MS || !(Date.parse(rec.requestedAt || '') > 0)) {
-      finish(rec.id, null, null, {
-        state: 'failed',
-        error: 'stale request: the runner was not serving when it was made',
+  function countedRunning() {
+    const seen = Object.create(null);
+    let n = 0;
+    Object.keys(children)
+      .concat(Object.keys(adopted))
+      .forEach(function (id) {
+        if (seen[id]) return;
+        seen[id] = true;
+        const r = readJobLive(ctx, id);
+        if (r && r.state === 'running' && countsAgainstCeiling(r)) n++;
       });
-      return;
+    return n;
+  }
+
+  function start(req, parentJob) {
+    const rec = readJobLive(ctx, req.id);
+    if (!rec || (rec.state !== 'queued' && rec.state !== 'waiting')) return false;
+    // A request nobody picked up in time was already given up by its caller: never start it hours later.
+    // Waiting jobs were already accepted by a runner and are never failed as stale.
+    if (rec.state === 'queued') {
+      const reqMs = Date.parse(rec.requestedAt || '');
+      if (!(reqMs > 0) || nowMsOf(opts.deps) - reqMs > STALE_REQUEST_MS) {
+        finish(rec.id, null, null, {
+          state: 'failed',
+          error: 'stale request: the runner was not serving when it was made',
+        });
+        return false;
+      }
     }
     const logFile = rec.log || path.join(logsDir(ctx), rec.id + '.log');
     let out = null;
@@ -711,7 +785,7 @@ function serve(ctx, opts) {
       };
       if (child && typeof child.once === 'function' && !err) child.once('error', fail);
       else fail(null);
-      return;
+      return false;
     }
     children[rec.id] = child;
     // Listeners first: whatever happens to the record below, the exit is still seen.
@@ -721,7 +795,7 @@ function serve(ctx, opts) {
     child.on('exit', function (code, signal) {
       finish(rec.id, code, signal);
     });
-    const startedAtMs = Date.now();
+    const startedAtMs = nowMsOf(opts.deps);
     let started;
     try {
       started = updateJob(ctx, rec.id, function (r) {
@@ -732,16 +806,24 @@ function serve(ctx, opts) {
         r.startedAt = new Date(startedAtMs).toISOString();
         r.startedAtMs = startedAtMs;
         r.log = logFile;
+        if (parentJob) r.parentJob = parentJob;
         return r;
       });
     } catch {
       started = null;
     }
     if (started)
-      ledgerJob(ctx, 'job.start', started, {
-        result: 'started',
-        reason: started.critical ? 'critical' : started.label || null,
-      });
+      ledgerJob(
+        ctx,
+        'job.start',
+        started,
+        {
+          result: 'started',
+          reason: started.critical ? 'critical' : started.label || null,
+        },
+        { nowMs: startedAtMs },
+      );
+    return true;
   }
 
   function drainQueue() {
@@ -753,21 +835,103 @@ function serve(ctx, opts) {
     } catch {
       return;
     }
+    if (!files.length) return;
+    const entries = [];
     files.sort().forEach(function (f) {
       const p = path.join(queueDir(ctx), f);
+      let raw;
+      try {
+        raw = fs.readFileSync(p, 'utf8');
+      } catch (e) {
+        if (e && e.code === 'ENOENT') return;
+        return;
+      }
       let req;
       try {
-        req = JSON.parse(fs.readFileSync(p, 'utf8'));
+        req = JSON.parse(raw);
       } catch {
         req = null;
       }
+      if (!req || typeof req.id !== 'string' || !ID_RE.test(req.id)) {
+        try {
+          fs.rmSync(p, { force: true });
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      const rec = readJobLive(ctx, req.id);
+      if (!rec || (rec.state !== 'queued' && rec.state !== 'waiting')) {
+        try {
+          fs.rmSync(p, { force: true });
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      entries.push({ path: p, req: req, rec: rec });
+    });
+    entries.sort(function (a, b) {
+      return compareRequestOrder(a.rec, b.rec);
+    });
+    const max = maxJobsOf(ctx);
+    let used = max > 0 ? countedRunning() : 0;
+    const nowMs = nowMsOf(opts.deps);
+    for (let i = 0; i < entries.length; i++) {
+      const ent = entries[i];
+      const rec = ent.rec;
+      if (rec.state === 'queued') {
+        const reqMs = Date.parse(rec.requestedAt || '');
+        if (!(reqMs > 0) || nowMs - reqMs > STALE_REQUEST_MS) {
+          try {
+            fs.rmSync(ent.path, { force: true });
+          } catch {
+            /* ignore */
+          }
+          finish(rec.id, null, null, {
+            state: 'failed',
+            error: 'stale request: the runner was not serving when it was made',
+          });
+          continue;
+        }
+      }
+      const parentJob = resolveParentJob(ctx, ent.req, rec);
+      const counts = !rec.light && !parentJob;
+      if (counts && max > 0 && used >= max) {
+        if (rec.state === 'queued') {
+          const waitAtMs = nowMsOf(opts.deps);
+          let transitioned = false;
+          let waited = null;
+          try {
+            waited = updateJob(ctx, rec.id, function (r) {
+              if (r.state !== 'queued') return r;
+              r.state = 'waiting';
+              r.waitingSince = new Date(waitAtMs).toISOString();
+              transitioned = true;
+              return r;
+            });
+          } catch {
+            waited = null;
+          }
+          if (transitioned && waited) {
+            ledgerJob(
+              ctx,
+              'job.wait',
+              waited,
+              { result: 'waiting', reason: 'slots ' + used + '/' + max + ' busy' },
+              { nowMs: waitAtMs },
+            );
+          }
+        }
+        continue;
+      }
       try {
-        fs.rmSync(p, { force: true }); // the caller's environment is on disk only until it is read
+        fs.rmSync(ent.path, { force: true }); // the caller's environment is on disk only until it is read
       } catch {
         /* ignore */
       }
-      if (req && typeof req.id === 'string' && ID_RE.test(req.id)) start(req);
-    });
+      if (start(ent.req, parentJob) && counts) used++;
+    }
   }
 
   function watchAdopted() {
@@ -807,6 +971,14 @@ function serve(ctx, opts) {
       else {
         const closed = finish(r.id, null, null, { state: 'lost' }); // gone, or its pid now belongs to another process
         if (closed && closed.state === 'lost') lost.push(closed);
+      }
+    } else if (r.state === 'waiting') {
+      const qfile = path.join(queueDir(ctx), r.id + '.json');
+      if (!fs.existsSync(qfile)) {
+        finish(r.id, null, null, {
+          state: 'failed',
+          error: 'lost while waiting for a slot (request file missing)',
+        });
       }
     }
   });
@@ -863,9 +1035,10 @@ function serve(ctx, opts) {
         });
     };
     const tick = function () {
+      const isSlow = ticks++ % slowEvery === 0;
+      if (isSlow) watchAdopted();
       drainQueue();
-      if (ticks++ % slowEvery !== 0) return;
-      watchAdopted();
+      if (!isSlow) return;
       watchCritical();
       maybeArchive();
       maybeCheckFlags();
@@ -1043,6 +1216,9 @@ async function submit(ctx, spec, opts) {
     critical: !!spec.critical,
     criticalLock: spec.criticalLock ? path.resolve(cwd, String(spec.criticalLock)) : null,
     criticalSelf: false,
+    light: !!spec.light,
+    parentJob: null,
+    waitingSince: null,
     state: 'queued',
     pid: null,
     pgid: null,
@@ -1079,32 +1255,27 @@ async function submit(ctx, spec, opts) {
   };
   let cur = await poll(waitMs);
   if (cur && cur.state === 'queued') {
-    // Not picked up: take the request (and the environment in it) back off the disk. If the rename fails
-    // the runner has just taken it, so give it a moment to record the start.
-    const taken = qfile + '.withdrawn-' + process.pid;
-    let withdrawn;
-    try {
-      fs.renameSync(qfile, taken);
-      withdrawn = true;
-      fs.rmSync(taken, { force: true });
-    } catch {
-      withdrawn = false;
-    }
-    if (withdrawn) {
-      const after = updateJob(ctx, id, function (r) {
-        if (r.state === 'queued') {
-          r.state = 'failed';
-          r.error = 'the runner did not pick the job up within ' + Math.round(waitMs / 1000) + ' s';
-          r.endedAt = new Date().toISOString();
-        }
-        return r;
-      });
-      // The runner may have started it between our last look and the withdrawal: then it is running.
-      if (after && after.state !== 'failed') return after;
+    // Not picked up: only withdraw if the runner did not already move it to waiting or running.
+    let withdrew = false;
+    const after = updateJob(ctx, id, function (r) {
+      if (r.state !== 'queued') return r;
+      r.state = 'failed';
+      r.error = 'the runner did not pick the job up within ' + Math.round(waitMs / 1000) + ' s';
+      r.endedAt = new Date().toISOString();
+      withdrew = true;
+      return r;
+    });
+    if (withdrew) {
+      try {
+        fs.rmSync(qfile, { force: true });
+      } catch {
+        /* ignore */
+      }
       throw new Error(
         'the keyflip runner did not pick the job up within ' + Math.round(waitMs / 1000) + ' s; nothing was started',
       );
     }
+    if (after && after.state !== 'queued') return after;
     cur = await poll(5000);
   }
   return cur || rec;
@@ -1116,6 +1287,9 @@ function withCritical(rec, deps) {
     critical: !!rec.critical,
     inCritical: c.critical,
     criticalReasons: c.reasons,
+    light: !!rec.light,
+    parentJob: rec.parentJob || null,
+    waitingSince: rec.waitingSince || null,
     flags: rec.flags && typeof rec.flags === 'object' ? Object.assign({}, rec.flags) : {},
   });
   // The command line goes to every tool's model through list/status/MCP: mask secrets in it.
@@ -1188,8 +1362,38 @@ async function wait(ctx, id, opts) {
  */
 async function stop(ctx, id, opts, deps) {
   opts = opts || {};
-  const rec = readJob(ctx, checkId(id));
+  let rec = readJob(ctx, checkId(id));
   if (!rec) throw new Error('no such job: ' + id);
+  if (rec.state === 'waiting') {
+    const stopAtMs = nowMsOf(deps);
+    let closed = null;
+    const updated = updateJob(ctx, id, function (r) {
+      if (r.state !== 'waiting') return r;
+      r.stopRequested = { at: new Date(stopAtMs).toISOString(), signal: null, by: opts.by || null };
+      if (opts.stopReason) r.stopReason = opts.stopReason;
+      r.state = 'exited';
+      r.exitCode = null;
+      r.signal = null;
+      r.endedAt = new Date(stopAtMs).toISOString();
+      closed = r;
+      return r;
+    });
+    if (closed) {
+      try {
+        fs.rmSync(path.join(queueDir(ctx), id + '.json'), { force: true });
+      } catch {
+        /* ignore */
+      }
+      ledgerJob(ctx, 'job.stop', closed, { result: 'cancelled', reason: opts.reason || 'waiting' }, { nowMs: stopAtMs });
+      ledgerJob(ctx, 'job.exit', closed, { result: 'stopped', reason: 'stopped' }, { nowMs: stopAtMs });
+      return { stopped: true, result: 'stopped', record: closed };
+    }
+    const cur = updated || readJob(ctx, id) || rec;
+    if (cur.state !== 'running') {
+      return { stopped: false, reason: 'not running (' + cur.state + ')', record: cur };
+    }
+    rec = cur;
+  }
   if (rec.state !== 'running' || !(rec.pgid > 1)) {
     return { stopped: false, reason: 'not running (' + rec.state + ')', record: rec };
   }
@@ -1852,6 +2056,9 @@ export {
   allJobs,
   archiveDone,
   runnerState,
+  slotsSummary,
+  waitingAhead,
+  fmtAge,
   isRunnerProcess,
   leaderCheck,
   serve,
