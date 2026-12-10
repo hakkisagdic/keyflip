@@ -417,6 +417,16 @@ test('hook stop-failure with pace-pick lock held returns within its budget, exit
     session_id: 'sess-busy',
     error: "You've hit your weekly limit",
   });
+  const baseStart = Date.now();
+  const baseRes = await runCliSubprocess(ctx.home, ['--version']);
+  const baseline = Date.now() - baseStart;
+  assert.strictEqual(
+    baseRes.status,
+    0,
+    '--version baseline must exit 0, got ' + baseRes.status + ' / ' + baseRes.stderr,
+  );
+
+  const budgetMs = 200;
   const held = await lock.acquire(ctx.configDir, { resource: 'pace-pick' });
   const tStart = Date.now();
   let res;
@@ -424,7 +434,7 @@ test('hook stop-failure with pace-pick lock held returns within its budget, exit
     res = await runCliSubprocess(
       ctx.home,
       ['pace', 'hook', 'stop-failure'],
-      { KEYFLIP_ACCOUNT: 'alice', KEYFLIP_HOOK_LOCK_WAIT_MS: '200' },
+      { KEYFLIP_ACCOUNT: 'alice', KEYFLIP_HOOK_LOCK_WAIT_MS: String(budgetMs) },
       payload,
     );
   } finally {
@@ -432,8 +442,18 @@ test('hook stop-failure with pace-pick lock held returns within its budget, exit
   }
   const elapsed = Date.now() - tStart;
   assert.strictEqual(res.status, 0, 'hook must exit 0, got ' + res.status + ' / ' + res.stderr);
-  assert.ok(elapsed < 5000, 'returned within hook budget, took ' + elapsed + 'ms');
+  assert.ok(
+    elapsed < baseline * 3 + 3000,
+    'returned within relative budget, took ' + elapsed + 'ms (baseline ' + baseline + 'ms)',
+  );
   assert.match(res.stderr, /deferred: lock busy/);
+  const waitMatch = res.stderr.match(/deferred: lock busy \(waited (\d+) ms\)/);
+  assert.ok(waitMatch, 'stderr includes lock wait duration, got: ' + res.stderr);
+  const waitedMs = Number(waitMatch[1]);
+  assert.ok(
+    waitedMs <= budgetMs + 1500,
+    'lock wait stayed within hook budget (' + budgetMs + 'ms + 1500ms), waited ' + waitedMs + 'ms',
+  );
   assert.strictEqual(pace.readState(ctx).spent.alice, undefined, 'no mark written');
   assert.strictEqual(ledger.query(ctx, { kind: 'pace.limit' }).length, 0, 'no ledger entry written');
 });
