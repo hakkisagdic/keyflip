@@ -605,6 +605,12 @@ SCHEMA['runner.maxRunHours'] = {
   min: 0,
   help: 'Default wall-clock ceiling (hours) for runner jobs before flagging over-ceiling (0 = no ceiling; null = per-tool table).',
 };
+SCHEMA['runner.keepDoneHours'] = {
+  type: 'float',
+  default: 48,
+  min: 0,
+  help: 'Hours a finished runner job record stays in `keyflip run list` before it moves to jobs-done/ (0 = archive at once).',
+};
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
   default: 30,

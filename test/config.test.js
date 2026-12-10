@@ -524,3 +524,51 @@ test('K8 CLI: keyflip config set desktop.agent true -> get returns true; negativ
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('runner.keepDoneHours is a non-negative number (default 48) and rejects negative or non-number input', function () {
+  const ctx = makeCtx();
+  try {
+    const d = config.describe()['runner.keepDoneHours'];
+    assert.strictEqual(d.type, 'float');
+    assert.strictEqual(d.default, 48);
+    assert.strictEqual(d.min, 0);
+    assert.ok(typeof d.help === 'string' && d.help.length > 0);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+
+    assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', 24), 24);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 24);
+    assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', '24'), 24);
+    assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', 0), 0);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 0);
+    assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', '1.5'), 1.5);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 1.5);
+
+    ['-1', -1, '-0.5'].forEach(function (bad) {
+      assert.throws(function () {
+        config.set(ctx, 'runner.keepDoneHours', bad);
+      }, /must be >= 0/);
+    });
+    ['abc', 'NaN', 'Infinity', ''].forEach(function (bad) {
+      assert.throws(function () {
+        config.set(ctx, 'runner.keepDoneHours', bad);
+      }, /expected a number/);
+    });
+    assert.throws(function () {
+      config.set(ctx, 'runner.keepDoneHours', null);
+    }, /a value is required/);
+    assert.throws(function () {
+      config.set(ctx, 'runner.keepDoneHours', undefined);
+    }, /a value is required/);
+
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.keepDoneHours': -5 }));
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.keepDoneHours': 'bogus' }));
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+
+    config.set(ctx, 'runner.keepDoneHours', 24);
+    assert.strictEqual(config.unset(ctx, 'runner.keepDoneHours'), true);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});

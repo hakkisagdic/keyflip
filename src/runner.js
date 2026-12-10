@@ -75,7 +75,6 @@ const SUBCOMMANDS = [
 const ID_RE = /^j-\d{8}-\d{6}-[0-9a-f]{6}$/;
 const LIVE = ['queued', 'running'];
 const STALE_REQUEST_MS = 10 * 60 * 1000;
-const DEFAULT_KEEP_DONE_HOURS = 48;
 const ARCHIVE_INTERVAL_MS = 60 * 60 * 1000;
 const FLAG_CHECK_INTERVAL_MS = 60 * 1000;
 const OWNER_ETIME_INTERVAL_MS = 10 * 60 * 1000;
@@ -270,30 +269,7 @@ function keepDoneMs(ctx, opts) {
   if (opts && typeof opts.keepMs === 'number' && Number.isFinite(opts.keepMs) && opts.keepMs >= 0) {
     return opts.keepMs;
   }
-  let hours = null;
-  try {
-    if (_config.hasKey('runner.keepDoneHours')) {
-      const v = _config.get(ctx, 'runner.keepDoneHours');
-      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) hours = v;
-    }
-  } catch {
-    /* fall through to config.json / default */
-  }
-  if (hours === null && ctx && ctx.configDir) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(_config.configPath(ctx), 'utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const v = Object.prototype.hasOwnProperty.call(parsed, 'runner.keepDoneHours')
-          ? parsed['runner.keepDoneHours']
-          : null;
-        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) hours = v;
-      }
-    } catch {
-      /* missing or unreadable config.json -> default */
-    }
-  }
-  if (hours === null) hours = DEFAULT_KEEP_DONE_HOURS;
-  return hours * 3600 * 1000;
+  return _config.get(ctx, 'runner.keepDoneHours') * 3600 * 1000;
 }
 
 function archiveDone(ctx, opts) {
