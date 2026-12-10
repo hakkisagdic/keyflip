@@ -572,3 +572,58 @@ test('runner.keepDoneHours is a non-negative number (default 48) and rejects neg
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('FAB-3535: runner.maxJobs defaults to 0, bounds 0..512, rejects -1 and 513', function () {
+  const ctx = makeCtx();
+  try {
+    const d = config.describe()['runner.maxJobs'];
+    assert.strictEqual(d.type, 'int');
+    assert.strictEqual(d.default, 0);
+    assert.strictEqual(d.min, 0);
+    assert.strictEqual(d.max, 512);
+    assert.match(d.help, /light/i);
+    assert.match(d.help, /next pass/i);
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 0);
+
+    assert.strictEqual(config.set(ctx, 'runner.maxJobs', 0), 0);
+    assert.strictEqual(config.set(ctx, 'runner.maxJobs', '8'), 8);
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 8);
+    assert.strictEqual(config.set(ctx, 'runner.maxJobs', 512), 512);
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 512);
+
+    ['-1', -1].forEach(function (bad) {
+      assert.throws(function () {
+        config.set(ctx, 'runner.maxJobs', bad);
+      }, /must be >= 0/);
+    });
+    ['513', 513].forEach(function (bad) {
+      assert.throws(function () {
+        config.set(ctx, 'runner.maxJobs', bad);
+      }, /must be <= 512/);
+    });
+    ['1.5', 'abc', ''].forEach(function (bad) {
+      assert.throws(function () {
+        config.set(ctx, 'runner.maxJobs', bad);
+      }, /expected an integer/);
+    });
+    assert.throws(function () {
+      config.set(ctx, 'runner.maxJobs', null);
+    }, /a value is required/);
+    assert.throws(function () {
+      config.set(ctx, 'runner.maxJobs', undefined);
+    }, /a value is required/);
+
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.maxJobs': -1 }));
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 0);
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.maxJobs': 513 }));
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 0);
+    fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.maxJobs': 'bogus' }));
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 0);
+
+    config.set(ctx, 'runner.maxJobs', 4);
+    assert.strictEqual(config.unset(ctx, 'runner.maxJobs'), true);
+    assert.strictEqual(config.get(ctx, 'runner.maxJobs'), 0);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
