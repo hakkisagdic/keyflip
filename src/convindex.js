@@ -28,6 +28,7 @@ import * as _convaccounts from './convaccounts.js';
 import * as _bm25 from './bm25.js';
 import * as _embed from './embed.js';
 import * as _secretscan from './secretscan.js';
+import * as _convmask from './convmask.js';
 import * as _fsutil from './fsutil.js';
 import * as _writeindex from './writeindex.js';
 import * as _config from './config.js';
@@ -1486,7 +1487,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
 // Rebuild a conversation from the stored row and chunk text, for a source whose file is gone.
 // Lossy by nature (chunks hold turns, tool results are not indexed, profanity stays masked), so
 // the result carries `fromIndex: true` and every renderer says "shown from the index".
-function loadFromIndex(ctx, id) {
+function loadFromIndex(ctx, id, opts) {
   const meta = readMeta(ctx);
   const row = meta && meta.sources && meta.sources[id];
   if (!row) {
@@ -1560,7 +1561,9 @@ function loadFromIndex(ctx, id) {
   ['parentId', 'account', 'accountSource', 'accountConfidence', 'accountWhy', 'parserAccount'].forEach((k) => {
     if (row[k] != null) conv[k] = row[k];
   });
-  return conv;
+  const masked = _convmask.maskConversation(conv);
+  if (opts && opts.stats) opts.stats.masked = (opts.stats.masked || 0) + masked.count;
+  return masked.conv;
 }
 
 // The only way to remove an indexed conversation on purpose. Without `confirm` it changes
@@ -6571,6 +6574,7 @@ function lexical(ctx, query, opts) {
   // wastes a slot: the duplicate is folded into the first hit's `alsoIn` instead of printed.
   const seenHash = new Map();
   let collapsed = 0;
+  let totalMasked = 0;
   for (const h of scored) {
     if (hits.length >= page) break;
     const used = seen[h.id] || 0;
@@ -6590,11 +6594,16 @@ function lexical(ctx, query, opts) {
     }
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
+    const maskedBody = _convmask.maskConvOutput(c.text);
+    const maskedTitle = _convmask.maskConvOutput(src.title || '');
+    const hitMasked = maskedBody.count + maskedTitle.count;
+    totalMasked += hitMasked;
+    if (opts._maskMap instanceof Map) opts._maskMap.set((opts._layer || 'main') + '\0' + h.id + '\0' + c.n, hitMasked);
     const hit = {
       id: h.id,
       app: src.app,
       surface: src.surface || null,
-      title: src.title,
+      title: maskedTitle.text,
       cwd: src.cwd,
       updatedAt: src.updatedAt,
       account: src.account || null,
@@ -6605,7 +6614,7 @@ function lexical(ctx, query, opts) {
       score: h.score,
       chunkHash: c.h || null,
       alsoIn: [],
-      snippet: makeSnippet(c.text, need),
+      snippet: makeSnippet(maskedBody.text, need),
     };
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk (FAB-2914 D2) names the tool its item came from.
@@ -6615,7 +6624,7 @@ function lexical(ctx, query, opts) {
     if (c.h) seenHash.set(c.h, hit);
     hits.push(hit);
   }
-  const result = { ok: true, hits: hits, scanned: totalDocs, collapsed: collapsed };
+  const result = { ok: true, hits: hits, scanned: totalDocs, collapsed: collapsed, masked: totalMasked };
   if (fuzzy) result.fuzzy = fuzzy;
   return result;
 }
@@ -6764,6 +6773,7 @@ async function semantic(ctx, query, opts) {
   // scores identically, so the page would otherwise repeat itself.
   const seenHash = new Map();
   let collapsed = 0;
+  let totalMasked = 0;
   for (const h of scored) {
     if (hits.length >= page) break;
     const used = seen[h.id] || 0;
@@ -6783,11 +6793,16 @@ async function semantic(ctx, query, opts) {
     }
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
+    const maskedBody = _convmask.maskConvOutput(c.text);
+    const maskedTitle = _convmask.maskConvOutput(src.title || '');
+    const hitMasked = maskedBody.count + maskedTitle.count;
+    totalMasked += hitMasked;
+    if (opts._maskMap instanceof Map) opts._maskMap.set((opts._layer || 'main') + '\0' + h.id + '\0' + c.n, hitMasked);
     const hit = {
       id: h.id,
       app: src.app,
       surface: src.surface || null,
-      title: src.title,
+      title: maskedTitle.text,
       cwd: src.cwd,
       updatedAt: src.updatedAt,
       account: src.account || null,
@@ -6798,7 +6813,7 @@ async function semantic(ctx, query, opts) {
       score: h.score,
       chunkHash: c.h || null,
       alsoIn: [],
-      snippet: makeSnippet(c.text, needlesForQuery),
+      snippet: makeSnippet(maskedBody.text, needlesForQuery),
     };
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk names the tool its item came from (FAB-2914 D3: raw vectors).
@@ -6813,6 +6828,7 @@ async function semantic(ctx, query, opts) {
     mode: 'semantic',
     hits: hits,
     collapsed: collapsed,
+    masked: totalMasked,
     coverage: { sources: covered, total: keys.length },
     model: space.model,
   };
@@ -6887,14 +6903,18 @@ function chunkImageFiles(ctx, c) {
 async function search(ctx, query, opts) {
   opts = opts || {};
   const mode = opts.mode || (opts.semantic ? 'semantic' : 'lexical');
-  if (opts.hasImage) return searchImages(ctx, query, opts, mode);
-  const r = opts.raw ? await searchLayers(ctx, query, opts, mode) : await searchMode(ctx, query, opts, mode);
-  if (!opts.account || !r || !r.hits) return r;
-  // activeSources() already narrows candidate sources to opts.account so the page fills up to
-  // opts.limit; keep the hit-level filter and accountFiltered marker for callers.
-  r.hits = r.hits.filter((h) => matchesAccount(h, opts.account));
-  r.accountFiltered = opts.account;
-  return r;
+  const maskMap = opts._maskMap instanceof Map ? opts._maskMap : new Map();
+  const iopts = Object.assign({}, opts, { _maskMap: maskMap });
+  if (iopts.hasImage) return searchImages(ctx, query, iopts, mode);
+  const r = iopts.raw ? await searchLayers(ctx, query, iopts, mode) : await searchMode(ctx, query, iopts, mode);
+  if (!r || !r.hits) return r;
+  if (iopts.account) {
+    // activeSources() already narrows candidate sources to opts.account so the page fills up to
+    // opts.limit; keep the hit-level filter and accountFiltered marker for callers.
+    r.hits = r.hits.filter((h) => matchesAccount(h, iopts.account));
+    r.accountFiltered = iopts.account;
+  }
+  return _convmask.maskSearchResult(r, maskMap);
 }
 
 // The raw layer's own ranking: lexical, or (FAB-2914 D3) the asked-for mode once raw vectors exist; a semantic ask
@@ -6912,10 +6932,10 @@ async function rawRanking(rctx, query, opts, mode) {
 async function searchLayers(ctx, query, opts, mode) {
   const page = opts.limit || 10;
   const wide = Object.assign({}, opts, { raw: false, account: null, limit: Math.max(page, 50) });
-  const main = await searchMode(ctx, query, wide, mode);
+  const main = await searchMode(ctx, query, Object.assign({}, wide, { _layer: 'main' }), mode);
   const rctx = rawCtx(ctx);
   const raw = readMeta(rctx)
-    ? await rawRanking(rctx, query, wide, mode)
+    ? await rawRanking(rctx, query, Object.assign({}, wide, { _layer: 'raw' }), mode)
     : { ok: true, hits: [], scanned: 0, reason: 'no-raw-layer' };
   if (!main.ok && main.reason !== 'no-index') return main;
   const scored = new Map();
@@ -6970,7 +6990,10 @@ async function searchImages(ctx, query, opts, mode) {
     kept.push(Object.assign({}, h, { images: ls }));
     if (kept.length >= limit) break;
   }
-  return Object.assign({}, r, { hits: kept, hasImage: true, mode: r.mode || mode });
+  return _convmask.maskSearchResult(
+    Object.assign({}, r, { hits: kept, hasImage: true, mode: r.mode || mode }),
+    opts._maskMap,
+  );
 }
 
 async function searchMode(ctx, query, opts, mode) {
@@ -7025,7 +7048,7 @@ function expandHit(ctx, hit, opts) {
   const meta = readMeta(lctx);
   if (!meta || !meta.sources[hit.id]) return null;
   const chunks = readChunks(chunkPath(lctx, hit.id));
-  const span = Math.max(0, Number(opts.expand) || 0);
+  const span = Math.max(0, Number(opts && opts.expand) || 0);
   let from = Math.max(0, hit.chunk - span);
   let to = Math.min(chunks.length - 1, hit.chunk + span);
   if (from > to || !chunks[hit.chunk]) return null;
@@ -7035,8 +7058,22 @@ function expandHit(ctx, hit, opts) {
     while (to > hit.chunk && chunks[to].ih !== ih) to--;
   }
   const parts = [];
-  for (let i = from; i <= to; i++) parts.push(chunks[i].text);
-  const out = { source: meta.sources[hit.id], text: parts.join('\n\n'), from: from, to: to };
+  let maskedCount = 0;
+  for (let i = from; i <= to; i++) {
+    const mr = _convmask.maskConvOutput(chunks[i].text);
+    maskedCount += mr.count;
+    parts.push(mr.text);
+  }
+  const src = meta.sources[hit.id];
+  const titleRes = _convmask.maskConvOutput(src.title || '');
+  maskedCount += titleRes.count;
+  if (opts && opts.stats) opts.stats.masked = (opts.stats.masked || 0) + maskedCount;
+  const out = {
+    source: Object.assign({}, src, { title: titleRes.text }),
+    text: parts.join('\n\n'),
+    from: from,
+    to: to,
+  };
   if (raw) {
     out.layer = 'raw';
     out.kind = chunks[hit.chunk].k || null;
@@ -7050,17 +7087,20 @@ function contextPack(ctx, query, hits, opts) {
   opts = opts || {};
   const budget = Number(opts.budget) || 12000;
   const expand = opts.expand == null ? 1 : Number(opts.expand);
+  const stats = opts.stats || { masked: 0 };
+  const qRes = _convmask.maskConvOutput(query);
+  stats.masked = (stats.masked || 0) + qRes.count;
   const lines = [
     '# Conversation context',
     '',
-    'Query: ' + query,
+    'Query: ' + qRes.text,
     'Retrieved from ' + (hits.length || 0) + ' local conversation chunks. Read-only; no conversation was uploaded.',
     '',
   ];
   let used = lines.join('\n').length;
   let n = 0;
   for (const hit of hits) {
-    const ex = expandHit(ctx, hit, { expand: expand });
+    const ex = expandHit(ctx, hit, { expand: expand, stats: stats });
     if (!ex) continue;
     const s = ex.source;
     const appLabel = s.app + (s.surface === 'subagent' ? ' (subagent)' : '');
@@ -7084,6 +7124,8 @@ function contextPack(ctx, query, hits, opts) {
   if (!n) lines.push('_No matching chunks._');
   return lines.join('\n');
 }
+
+const maskConvOutput = _convmask.maskConvOutput;
 
 export {
   metaPieces,
@@ -7153,4 +7195,5 @@ export {
   spaceOf,
   safeForEmbedding,
   isLoopback,
+  maskConvOutput,
 };

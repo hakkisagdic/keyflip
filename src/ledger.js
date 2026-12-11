@@ -26,6 +26,7 @@ const KINDS = [
   'job.critical.enter',
   'job.critical.leave',
   'runner.flag',
+  'run.priority',
   'switch.request',
   'switch.wait',
   'switch.quit',

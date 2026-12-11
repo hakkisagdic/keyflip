@@ -121,6 +121,7 @@ import * as _convindex from './convindex.js';
 import * as _convwrites from './convwrites.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
+import * as _convmask from './convmask.js';
 import * as _images from './convimages.js';
 import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
@@ -303,7 +304,7 @@ function convFilters(args) {
   };
 }
 // Resolve an id/prefix/title from the index manifest (cheap) and load the real conversation.
-function convByRef(ctx, ref) {
+function convByRef(ctx, ref, stats) {
   const cat = _convindex.catalog(ctx, {});
   const m = _conversations.matchRef(cat.conversations, ref);
   if (!m.match) {
@@ -321,7 +322,9 @@ function convByRef(ctx, ref) {
       : _conversations.get(ctx, m.match.id, {});
   } catch (err) {
     // The source file was deleted: the index still holds the text.
-    if (err && err.code === 'CONV_SOURCE_GONE' && m.match.id) return _convindex.loadFromIndex(ctx, m.match.id);
+    if (err && err.code === 'CONV_SOURCE_GONE' && m.match.id) {
+      return _convindex.loadFromIndex(ctx, m.match.id, stats ? { stats: stats } : undefined);
+    }
     throw err;
   }
 }
@@ -1902,7 +1905,11 @@ const TOOLS = [
     },
     annotations: RO,
     run: async function (ctx, args) {
-      const conv = convByRef(ctx, String(args.id));
+      const loadStats = { masked: 0 };
+      const loaded = convByRef(ctx, String(args.id), loadStats);
+      const mc = _convmask.maskConversation(loaded);
+      const conv = mc.conv;
+      const maskedTotal = loadStats.masked + mc.count;
       const format = args.format === 'html' ? 'html' : args.format === 'json' ? 'json' : 'md';
       const r = _convexport.render(conv, {
         format: format,
@@ -1929,7 +1936,8 @@ const TOOLS = [
         counts: conv.counts,
         fromIndex: conv.fromIndex === true,
         format: format,
-        redacted: r.redacted || 0,
+        redacted: maskedTotal + (r.redacted || 0),
+        masked: maskedTotal,
         truncated: truncated,
         content: truncated ? r.content.slice(0, cap) + '\n…[truncated by keyflip]' : r.content,
       };
@@ -2009,6 +2017,7 @@ const TOOLS = [
         mode: r.mode || (r.semanticCoverage ? 'hybrid' : 'lexical'),
         count: r.hits.length,
         collapsed: r.collapsed || 0,
+        masked: r.masked || 0,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
         hits: r.hits.map(function (h) {
           const snip = convRedactText(h.snippet || '', args);
@@ -2100,9 +2109,11 @@ const TOOLS = [
             : 'search failed: ' + (r.reason || 'unknown'),
         );
       }
+      const packStats = { masked: 0 };
       const pack = _convindex.contextPack(ctx, q, r.hits || [], {
         budget: Math.max(500, Math.min(200000, Number(args.budget) || 12000)),
         expand: Math.max(0, Math.min(5, args.expand == null ? 1 : Number(args.expand))),
+        stats: packStats,
       });
       const red = convRedactText(pack, args);
       return {
@@ -2114,7 +2125,8 @@ const TOOLS = [
           if (h.layer) s.layer = h.layer;
           return s;
         }),
-        redacted: red.count || 0,
+        redacted: packStats.masked + (red.count || 0),
+        masked: packStats.masked,
         chars: red.text.length,
         context: red.text,
         warning: r.semanticError

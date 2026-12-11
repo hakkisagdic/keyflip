@@ -9,7 +9,7 @@ import path from 'path';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
 import * as convwrites from '../src/convwrites.js';
-import { makeCtx } from './helpers.js';
+import { makeCtx, slow } from './helpers.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -475,7 +475,7 @@ function mcpSession(home, messages, expectIds) {
     const timer = setTimeout(function () {
       child.kill();
       reject(new Error('mcp session timed out; got: ' + Object.keys(got)));
-    }, 20000);
+    }, 20000 * slow());
     child.stdout.on('data', function (d) {
       buf += d;
       let nl;

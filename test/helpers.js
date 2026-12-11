@@ -102,6 +102,23 @@ function psSkipReason() {
   return ok ? false : 'ps cannot be executed here (kit gate sandbox)';
 }
 
+// Multiplier for short fixed test deadlines on a loaded machine, 1..8. KEYFLIP_TEST_SLOW (integer >= 1) decides first,
+// then FAB_TIMEOUT_SCALE (number >= 1, rounded up), else the 1-minute load average per cpu, rounded up.
+function slow() {
+  const clamp = (n) => Math.min(8, Math.max(1, n));
+  const own = process.env.KEYFLIP_TEST_SLOW;
+  if (own !== undefined && own.trim() !== '') {
+    const n = Number(own);
+    if (Number.isInteger(n) && n >= 1) return clamp(n);
+  }
+  const scale = process.env.FAB_TIMEOUT_SCALE;
+  if (scale !== undefined && scale.trim() !== '') {
+    const n = Number(scale);
+    if (Number.isFinite(n) && n >= 1) return clamp(Math.ceil(n));
+  }
+  return clamp(Math.ceil(os.loadavg()[0] / (os.cpus().length || 1)));
+}
+
 export {
   tmpdir,
   makeCtx,
@@ -111,4 +128,5 @@ export {
   hasKeychain,
   fileBackendWithoutKeychain,
   psSkipReason,
+  slow,
 };
