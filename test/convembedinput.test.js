@@ -706,12 +706,12 @@ test('FAB-3646 --embed-raw batches raw meta.json rescrub writes on checkpoint ca
   const ids = Object.keys(rawMetaBefore.sources).sort();
   assert.strictEqual(ids.length, batchTotal);
 
-  const secretId = 'claude:local:sess-batch-07';
+  const dirtyId = 'claude:local:sess-batch-07';
   const cleanId = 'claude:local:sess-batch-00';
   const space = convindex.buildSpaceOf(ctx, {});
 
-  // Inject a secret into secretId's raw chunk file and attach a sentinel .f16 vector so it appears embedded.
-  const secretChunkFile = convindex.chunkPath(rctx, secretId);
+  // Inject a secret into dirtyId's raw chunk file and attach a sentinel .f16 vector so it appears embedded.
+  const secretChunkFile = convindex.chunkPath(rctx, dirtyId);
   const secretChunks = convindex.readChunks(secretChunkFile);
   assert.ok(secretChunks.length > 0);
   secretChunks[0].text = 'BATCH_SECRET_TAG leaked token ' + gh + ' inside raw chunk';
@@ -719,13 +719,13 @@ test('FAB-3646 --embed-raw batches raw meta.json rescrub writes on checkpoint ca
   const injectedBytes = Buffer.byteLength(injectedBody);
   fs.writeFileSync(secretChunkFile, injectedBody, { mode: 0o600 });
 
-  const secretVecFile = convindex.rawVectorPath(rctx, secretId);
+  const secretVecFile = convindex.rawVectorPath(rctx, dirtyId);
   fs.mkdirSync(path.dirname(secretVecFile), { recursive: true, mode: 0o700 });
   const sentinelFloats = new Array(secretChunks.length * DIM).fill(0.5);
   const sentinelBuf = convindex.encodeF16(sentinelFloats);
   fs.writeFileSync(secretVecFile, sentinelBuf, { mode: 0o600 });
 
-  const secretRow = rawMetaBefore.sources[secretId];
+  const secretRow = rawMetaBefore.sources[dirtyId];
   secretRow.chunkBytes = injectedBytes;
   secretRow.bytes = injectedBytes;
   secretRow.hash = 'raw:' + secretChunks.length + ':' + injectedBytes;
@@ -795,7 +795,7 @@ test('FAB-3646 --embed-raw batches raw meta.json rescrub writes on checkpoint ca
   const secretTextAfter = secretChunksAfter.map((c) => c.text).join('\n');
   assert.ok(!secretTextAfter.includes(gh));
   assert.ok(secretTextAfter.includes(secretscan.SECRET_MARKER));
-  const secretRowAfter = rawMetaAfter.sources[secretId];
+  const secretRowAfter = rawMetaAfter.sources[dirtyId];
   assert.strictEqual(secretRowAfter.chunkBytes, fs.statSync(secretChunkFile).size);
   assert.strictEqual(secretRowAfter.hash, 'raw:' + secretChunksAfter.length + ':' + secretRowAfter.chunkBytes);
   assert.ok((secretRowAfter.redacted || 0) >= 1);
