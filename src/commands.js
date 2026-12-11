@@ -183,6 +183,27 @@ const CATALOG = [
     desc: 'Hermes Agent login: capture it, switch between saved accounts, restore or remove one.',
   },
   {
+    name: 'droid',
+    group: 'accounts',
+    safe: false,
+    usage: 'keyflip droid [status|capture [name]|switch <name|n>|restore|remove <name>]',
+    desc: 'Factory Droid login: capture it, switch between saved accounts, restore or remove one.',
+  },
+  {
+    name: 'amp',
+    group: 'accounts',
+    safe: false,
+    usage: 'keyflip amp [status|capture [name]|switch <name|n>|restore|remove <name>]',
+    desc: 'Sourcegraph Amp login: capture it, switch between saved accounts, restore or remove one.',
+  },
+  {
+    name: 'kilocode',
+    group: 'accounts',
+    safe: false,
+    usage: 'keyflip kilocode [status|capture [name]|switch <name|n>|restore|remove <name>]',
+    desc: 'Kilo Code login: capture it, switch between saved accounts, restore or remove one.',
+  },
+  {
     name: 'enable',
     group: 'accounts',
     safe: false,
@@ -202,7 +223,7 @@ const CATALOG = [
     safe: false,
     aliases: ['launch-command'],
     usage:
-      'keyflip launch-cmd <name|number> [--surface claude|codex|grok|command-code] [--shell posix|powershell] [--prepare]',
+      'keyflip launch-cmd <name|number> [--surface claude|codex|grok|qwen|kimi|hermes|droid|amp|kilocode|command-code] [--shell posix|powershell] [--prepare]',
     desc: 'Print the command that launches a tool as that account.',
   },
   {

@@ -7,6 +7,7 @@ import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { makeCtx, psSkipReason, slow } from './helpers.js';
 import * as runner from '../src/runner.js';
+import * as ledger from '../src/ledger.js';
 import * as runnercli from '../src/runnercli.js';
 import * as mcp from '../src/mcp.js';
 import * as config from '../src/config.js';
@@ -144,16 +145,19 @@ function spawnCli(t, args, env, opts) {
       stderr += String(d);
     });
     let closed = false;
-    const timer = setTimeout(function () {
-      if (!closed) {
-        try {
-          if (opts.detached && child.pid) process.kill(-child.pid, 'SIGKILL');
-          else child.kill('SIGKILL');
-        } catch {
-          /* ignore */
+    const timer = setTimeout(
+      function () {
+        if (!closed) {
+          try {
+            if (opts.detached && child.pid) process.kill(-child.pid, 'SIGKILL');
+            else child.kill('SIGKILL');
+          } catch {
+            /* ignore */
+          }
         }
-      }
-    }, opts.timeoutMs || 10000 * slow());
+      },
+      opts.timeoutMs || 10000 * slow(),
+    );
     t.after(function () {
       clearTimeout(timer);
       if (!closed && child.pid) {
@@ -244,7 +248,7 @@ test('FAB-3830 acceptance: ceiling full, five detached submits return fast, stay
       ids.push(id);
       const validWaitLine =
         lines[1] === '  waiting for the runner to take it (detached)' ||
-        /^  waiting for a runner slot \(1\/1 busy, \d+ ahead\)$/.test(lines[1]);
+        /^ {2}waiting for a runner slot \(1\/1 busy, \d+ ahead\)$/.test(lines[1]);
       assert.ok(validWaitLine, 'unexpected waiting line: ' + lines[1]);
       const rec = runner.readJob(ctx, id);
       assert.ok(rec, 'job record must exist');
@@ -387,66 +391,70 @@ test(
   },
 );
 
-test('FAB-3830 acceptance (real runner): five detached submits drain in order and run wait exits with each code', { skip: NEEDS_PS }, async function (t) {
-  const ctx = makeCtx();
-  cleanupJobs(t, ctx);
-  config.set(ctx, 'runner.maxJobs', 1);
-  await startRunner(t, ctx);
+test(
+  'FAB-3830 acceptance (real runner): five detached submits drain in order and run wait exits with each code',
+  { skip: NEEDS_PS },
+  async function (t) {
+    const ctx = makeCtx();
+    cleanupJobs(t, ctx);
+    config.set(ctx, 'runner.maxJobs', 1);
+    await startRunner(t, ctx);
 
-  const holder = await runner.submit(ctx, {
-    owner: 'script:real-holder',
-    cmd: ['sleep', '60'],
-    cwd: ctx.home,
-    env: {},
-  });
-  assert.strictEqual(holder.state, 'running');
+    const holder = await runner.submit(ctx, {
+      owner: 'script:real-holder',
+      cmd: ['sleep', '60'],
+      cwd: ctx.home,
+      env: {},
+    });
+    assert.strictEqual(holder.state, 'running');
 
-  const codes = [0, 2, 3, 4, 5];
-  const ids = [];
-  const limitMs = 2000 * slow();
-  for (let i = 0; i < codes.length; i++) {
-    const t0 = Date.now();
-    const res = await spawnCli(
-      t,
-      [
-        'run',
-        '--owner',
-        'script:real-' + i,
-        '--detach',
-        '--cwd',
-        ctx.home,
-        '--',
-        '/bin/sh',
-        '-c',
-        'exit ' + codes[i],
-      ],
-      envFor(ctx),
-      { detached: true },
-    );
-    const elapsed = Date.now() - t0;
-    assert.strictEqual(res.code, 0, res.stderr);
-    assert.ok(elapsed < limitMs, 'real detached submit ' + i + ' took ' + elapsed + 'ms');
-    assert.strictEqual(alive(res.pid), false);
-    assert.strictEqual(groupAlive(res.pid), false);
-    const lines = res.stdout.trimEnd().split('\n');
-    assert.match(lines[0], /^j-\d{8}-\d{6}-[0-9a-f]{6}$/);
-    assert.ok(lines[1].indexOf('  waiting for ') === 0);
-    assert.ok(fs.existsSync(runner.queueFile(ctx, lines[0])));
-    ids.push(lines[0]);
-  }
+    const codes = [0, 2, 3, 4, 5];
+    const ids = [];
+    const limitMs = 2000 * slow();
+    for (let i = 0; i < codes.length; i++) {
+      const t0 = Date.now();
+      const res = await spawnCli(
+        t,
+        [
+          'run',
+          '--owner',
+          'script:real-' + i,
+          '--detach',
+          '--cwd',
+          ctx.home,
+          '--',
+          '/bin/sh',
+          '-c',
+          'exit ' + codes[i],
+        ],
+        envFor(ctx),
+        { detached: true },
+      );
+      const elapsed = Date.now() - t0;
+      assert.strictEqual(res.code, 0, res.stderr);
+      assert.ok(elapsed < limitMs, 'real detached submit ' + i + ' took ' + elapsed + 'ms');
+      assert.strictEqual(alive(res.pid), false);
+      assert.strictEqual(groupAlive(res.pid), false);
+      const lines = res.stdout.trimEnd().split('\n');
+      assert.match(lines[0], /^j-\d{8}-\d{6}-[0-9a-f]{6}$/);
+      assert.ok(lines[1].indexOf('  waiting for ') === 0);
+      assert.ok(fs.existsSync(runner.queueFile(ctx, lines[0])));
+      ids.push(lines[0]);
+    }
 
-  await runner.stop(ctx, holder.id);
+    await runner.stop(ctx, holder.id);
 
-  for (let i = 0; i < ids.length; i++) {
-    const waitRes = await spawnCli(t, ['run', 'wait', ids[i], '--poll-ms', '100'], envFor(ctx));
-    assert.strictEqual(waitRes.code, codes[i], 'real run wait exit code for ' + ids[i]);
-  }
+    for (let i = 0; i < ids.length; i++) {
+      const waitRes = await spawnCli(t, ['run', 'wait', ids[i], '--poll-ms', '100'], envFor(ctx));
+      assert.strictEqual(waitRes.code, codes[i], 'real run wait exit code for ' + ids[i]);
+    }
 
-  const starts = ids.map((id) => runner.readJob(ctx, id).startedAtMs);
-  for (let i = 1; i < starts.length; i++) {
-    assert.ok(starts[i] >= starts[i - 1], 'jobs must start in FIFO order');
-  }
-});
+    const starts = ids.map((id) => runner.readJob(ctx, id).startedAtMs);
+    for (let i = 1; i < starts.length; i++) {
+      assert.ok(starts[i] >= starts[i - 1], 'jobs must start in FIFO order');
+    }
+  },
+);
 
 test('FAB-3830: detached submit when no runner is up stays queued, prints runner-down notice, exits 0, and starts when runner comes up', async function () {
   const ctx = makeCtx();
@@ -521,11 +529,7 @@ test('FAB-3830: KEYFLIP_RUN_DETACH=1 and flag precedence (--detach / --no-detach
 
     // --no-detach overrides KEYFLIP_RUN_DETACH=1 -> fails because runner is down.
     const noDet = runIo();
-    await runnercli.runCli(
-      ctx,
-      ['--owner', 'script:nodet', '--no-detach', '--cwd', ctx.home, '--', 'true'],
-      noDet.io,
-    );
+    await runnercli.runCli(ctx, ['--owner', 'script:nodet', '--no-detach', '--cwd', ctx.home, '--', 'true'], noDet.io);
     assert.match(noDet.out.failed, /the keyflip runner is not running/);
 
     // --detach overrides KEYFLIP_RUN_DETACH=0 -> detached.
@@ -705,4 +709,42 @@ test('FAB-3830: RUN_USAGE documents --detach, KEYFLIP_RUN_DETACH=1, and --poll-m
   assert.match(runnercli.RUN_USAGE, /--detach/);
   assert.match(runnercli.RUN_USAGE, /KEYFLIP_RUN_DETACH=1/);
   assert.match(runnercli.RUN_USAGE, /--poll-ms/);
+});
+
+test('FAB-3830 + FAB-3819: a detached high submit needs a reason and writes why= to the run.priority event', async function () {
+  const ctx = makeCtx();
+  const refused = runIo();
+  await runnercli.runCli(
+    ctx,
+    ['--owner', 'script:hi', '--detach', '--priority', 'high', '--cwd', ctx.home, '--', 'true'],
+    refused.io,
+  );
+  assert.ok(refused.out.failed, 'high without a reason is refused');
+  assert.match(String(refused.out.failed), /reason is required/);
+  assert.deepStrictEqual(ledger.query(ctx, { kind: 'run.priority' }), []);
+
+  const ok = runIo();
+  await runnercli.runCli(
+    ctx,
+    [
+      '--owner',
+      'script:hi',
+      '--detach',
+      '--priority',
+      'high',
+      '--reason',
+      'crash fix',
+      '--cwd',
+      ctx.home,
+      '--',
+      'true',
+    ],
+    ok.io,
+  );
+  assert.strictEqual(ok.out.failed, null);
+  const id = ok.out.printed[0];
+  assert.strictEqual(runner.readJob(ctx, id).priorityReason, 'crash fix');
+  const evs = ledger.query(ctx, { job: id, kind: 'run.priority' });
+  assert.strictEqual(evs.length, 1);
+  assert.match(String(evs[0].reason), /why=crash fix/);
 });

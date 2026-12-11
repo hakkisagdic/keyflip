@@ -4185,7 +4185,7 @@ function cmdConfig(ctx, rest) {
             ', default ' +
             JSON.stringify(s.default) +
             (s.values ? ', one of: ' + s.values.join('|') : '') +
-            (typeof s.min === 'number' ? ', ' + s.min + '..' + s.max : '');
+            (typeof s.min === 'number' ? ', ' + (s.allowZero ? '0 or ' : '') + s.min + '..' + s.max : '');
           print(style.bold(key) + ' = ' + JSON.stringify(eff[key]) + '  ' + style.dim('(' + meta + ')'));
           print('    ' + style.dim(s.help));
         });
@@ -9551,6 +9551,7 @@ const CONV_USAGE = [
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
   '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
+  '       keyflip conv index --spaces [--json]   list vector spaces on disk (main and raw layers) with size and coverage',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv index --embed-raw [--alongside-main] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
   '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
@@ -10397,6 +10398,30 @@ async function cmdConv(ctx, rest) {
           ' value(s) scrubbed',
       );
       if (st.raw.embedding) print('    ' + convRawVectorsText(st.raw.embedding));
+      if (st.raw.spaces && st.raw.spaces.length) {
+        st.raw.spaces.forEach(function (sp) {
+          const tags = [];
+          if (sp.searchActive) tags.push('search');
+          if (sp.isBuild) tags.push('build');
+          if (sp.isLegacy) tags.push('legacy');
+          print(
+            '    raw space ' +
+              (sp.model || '?') +
+              ' @ ' +
+              (sp.host || '?') +
+              (sp.dims ? ' (dim ' + sp.dims + ')' : '') +
+              ' · ' +
+              sp.embeddedChunks +
+              '/' +
+              sp.totalChunks +
+              ' chunks (' +
+              sp.coverage +
+              '%) · float16 · ' +
+              fmtBytes(sp.bytes || 0) +
+              (tags.length ? ' [' + tags.join(', ') + ']' : ''),
+          );
+        });
+      }
     }
     print('  profanity filter: ' + st.profanityFilter + ' · ' + (st.profanityMasked || 0) + ' chunk(s) masked');
     print(
@@ -10470,6 +10495,40 @@ async function cmdConv(ctx, rest) {
     } else if (st.embedRate > 0) {
       print('  embed rate: ' + st.embedRate + ' chunks/h (last 60 min)');
     }
+    if (st.spaces && st.spaces.length) {
+      print(
+        '  spaces (search policy: ' +
+          ((st.searchSpace && st.searchSpace.policy) || 'auto') +
+          (st.searchSpace && st.searchSpace.model ? ', active: ' + st.searchSpace.model : '') +
+          '):',
+      );
+      st.spaces.forEach(function (sp) {
+        const tags = [];
+        if (sp.searchActive) tags.push('search');
+        if (sp.isBuild) tags.push('build');
+        if (sp.isLegacy) tags.push('legacy');
+        let line =
+          '    ' +
+          (sp.model || '?') +
+          ' @ ' +
+          (sp.host || '?') +
+          (sp.dims ? ' (dim ' + sp.dims + ')' : '') +
+          ' · ' +
+          sp.embeddedChunks +
+          '/' +
+          sp.totalChunks +
+          ' chunks (' +
+          sp.coverage +
+          '%) · ' +
+          fmtBytes(sp.bytes || 0) +
+          (tags.length ? ' [' + tags.join(', ') + ']' : '');
+        if (sp.isBuild) {
+          line += ' · rate ' + (sp.embedRate || 0) + ' chunks/h';
+          if (sp.embedEta) line += ' · ETA ' + sp.embedEta;
+        }
+        print(line);
+      });
+    }
     if (s.byApp) {
       print('  by app:');
       const appKeys = Object.keys(s.byApp).sort();
@@ -10493,6 +10552,49 @@ async function cmdConv(ctx, rest) {
   }
 
   if (sub === 'index') {
+    if (args.indexOf('--spaces') !== -1) {
+      const res = _convindex.listSpaces(ctx);
+      if (JSON_MODE) return jsonOut(res);
+      if (!res.exists) {
+        print('No conversation index yet.');
+        return;
+      }
+      const printLayer = function (label, rows) {
+        print(label + ':');
+        if (!rows || !rows.length) {
+          print('  (none)');
+          return;
+        }
+        rows.forEach(function (sp) {
+          const tags = [];
+          if (sp.searchActive) tags.push('search');
+          if (sp.isBuild) tags.push('build');
+          if (sp.isLegacy) tags.push('legacy');
+          print(
+            '  ' +
+              (sp.store || sp.space) +
+              ' · ' +
+              (sp.model || '?') +
+              ' @ ' +
+              (sp.host || '?') +
+              (sp.dims ? ' (dim ' + sp.dims + ')' : '') +
+              ' · ' +
+              sp.embeddedChunks +
+              '/' +
+              sp.totalChunks +
+              ' chunks (' +
+              sp.coverage +
+              '%) · ' +
+              fmtBytes(sp.bytes || 0) +
+              (tags.length ? ' [' + tags.join(', ') + ']' : ''),
+          );
+        });
+      };
+      printLayer('Main vector spaces', res.main);
+      printLayer('Raw vector spaces', res.raw);
+      print('Total vector disk usage: ' + fmtBytes(res.totalBytes || 0));
+      return;
+    }
     // FAB-2914 D3 + FAB-3428: pause/resume all GPU embedding (main and raw layers).
     if (args.indexOf('--pause') !== -1) {
       const r = _convindex.embedPause(ctx, true);
@@ -10855,6 +10957,10 @@ async function cmdConv(ctx, rest) {
     if (!query) return fail(CONV_USAGE);
     const mode = convMode(args) || 'hybrid';
     const st = _convindex.status(ctx);
+    const activeSp = (st.spaces || []).find(function (sp) {
+      return sp.searchActive;
+    });
+    const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
     if (!st.exists) {
       print(style.dim('· no index yet — building it once before searching.'));
       try {
@@ -10862,7 +10968,7 @@ async function cmdConv(ctx, rest) {
       } catch (e) {
         return fail((e && e.message) || String(e));
       }
-    } else if ((mode === 'semantic' || mode === 'hybrid') && !st.vectorChunks) {
+    } else if ((mode === 'semantic' || mode === 'hybrid') && !activeVecChunks) {
       if (st.staleVectorChunks) {
         const targetModel = (st.embedding && st.embedding.model) || 'bge-m3';
         const bgRunning = st.backgroundEmbed && st.backgroundEmbed.running;
@@ -10944,6 +11050,7 @@ async function cmdConv(ctx, rest) {
         return jsonOut({
           query: query,
           mode: r.mode || mode,
+          space: r.space || null,
           hits: r.hits || [],
           context: pack,
           masked: packStats.masked,
@@ -10956,6 +11063,7 @@ async function cmdConv(ctx, rest) {
       return jsonOut({
         query: query,
         mode: r.mode || mode,
+        space: r.space || null,
         hits: r.hits,
         collapsed: r.collapsed || 0,
         masked: r.masked || 0,
@@ -17609,7 +17717,7 @@ function cmdCommandCode(ctx, rest) {
   );
 }
 
-// `keyflip <grok|qwen|kimi|hermes> [status|list|capture|switch|backups|restore|remove]` —
+// `keyflip <grok|qwen|kimi|hermes|droid|amp|kilocode> [status|list|capture|switch|backups|restore|remove]` —
 // unified account capture & switch adapter for supported JSON-backed CLI surfaces.
 function cmdCliSurface(ctx, surfaceId, rest) {
   logmod.log(surfaceId + ' invoked');
@@ -20197,7 +20305,7 @@ function cmdLaunchCmd(ctx, rest) {
   const arg = positional[0];
   if (!arg)
     return fail(
-      'usage: keyflip launch-cmd <name|number> [--surface claude|codex|grok|command-code] [--shell posix|powershell] [--prepare]',
+      'usage: keyflip launch-cmd <name|number> [--surface claude|codex|grok|qwen|kimi|hermes|droid|amp|kilocode|command-code] [--shell posix|powershell] [--prepare]',
     );
   const resolved = core.resolveProfile(ctx, arg) || arg;
   let out;
@@ -20855,6 +20963,9 @@ async function dispatch(ctx, cmd, rest) {
       case 'qwen':
       case 'kimi':
       case 'hermes':
+      case 'droid':
+      case 'amp':
+      case 'kilocode':
         return ['capture', 'save', 'switch', 'use', 'restore', 'remove', 'rm'].indexOf(rest[0]) !== -1
           ? withLock(ctx, function () {
               return cmdCliSurface(ctx, cmd, rest);

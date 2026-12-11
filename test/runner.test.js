@@ -2149,12 +2149,12 @@ test('FAB-3662: priority ordering (high > normal > low) with FIFO tie-breaking a
     );
     const jHigh1 = await runner.submit(
       ctx,
-      { owner: 'script:high1', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'high', env: {} },
+      { owner: 'script:high1', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'high', reason: 'urgent batch 1', env: {} },
       { nowMs: t0 + 40 },
     );
     const jHigh2 = await runner.submit(
       ctx,
-      { owner: 'script:high2', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'high', env: {} },
+      { owner: 'script:high2', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'high', reason: 'urgent batch 2', env: {} },
       { nowMs: t0 + 50 },
     );
 
@@ -2180,7 +2180,7 @@ test('FAB-3662: priority ordering (high > normal > low) with FIFO tie-breaking a
     const high1Evs = ledger.query(ctx, { job: jHigh1.id, kind: 'run.priority' });
     assert.strictEqual(high1Evs.length, 1);
     assert.strictEqual(high1Evs[0].result, 'none->high');
-    assert.match(high1Evs[0].reason, /from=none to=high by=script:high1/);
+    assert.match(high1Evs[0].reason, /from=none to=high by=script:high1 why=urgent batch 1/);
     assert.strictEqual(ledger.query(ctx, { job: jNorm1.id, kind: 'run.priority' }).length, 0);
     assert.strictEqual(ledger.query(ctx, { job: jLow.id, kind: 'run.priority' }).length, 0);
 
@@ -2244,7 +2244,11 @@ test('FAB-3662: run prio promotes/demotes waiting and queued jobs, writes ledger
 
     // Promote w2 via CLI with explicit --by.
     const cliPrio = runIo();
-    await runnercli.runCli(ctx, ['prio', w2.id, 'high', '--by', 'claude:boss'], cliPrio.io);
+    await runnercli.runCli(
+      ctx,
+      ['prio', w2.id, 'high', '--by', 'claude:boss', '--reason', 'unblock release'],
+      cliPrio.io,
+    );
     assert.strictEqual(cliPrio.out.failed, null);
     assert.match(cliPrio.out.printed[0], /priority normal -> high \(by claude:boss\)/);
     assert.strictEqual(runner.waitingAhead(ctx, w2.id), 0);
@@ -2254,7 +2258,7 @@ test('FAB-3662: run prio promotes/demotes waiting and queued jobs, writes ledger
     assert.strictEqual(w2Evs.length, 1);
     assert.strictEqual(w2Evs[0].job_id, w2.id);
     assert.strictEqual(w2Evs[0].result, 'normal->high');
-    assert.strictEqual(w2Evs[0].reason, 'from=normal to=high by=claude:boss');
+    assert.strictEqual(w2Evs[0].reason, 'from=normal to=high by=claude:boss why=unblock release');
 
     // Demoting w2 back to low via MCP uses KEYFLIP_RUN_OWNER default when `by` is omitted.
     process.env.KEYFLIP_RUN_OWNER = 'kiro:triage';
@@ -2284,7 +2288,10 @@ test('FAB-3662: run prio promotes/demotes waiting and queued jobs, writes ledger
       jsonrpc: '2.0',
       id: 42,
       method: 'tools/call',
-      params: { name: 'keyflip_run_prio', arguments: { id: w2.id, priority: 'high', confirm: true } },
+      params: {
+        name: 'keyflip_run_prio',
+        arguments: { id: w2.id, priority: 'high', reason: 'promote again', confirm: true },
+      },
     });
     assert.strictEqual(promoteAgain.result.isError, false);
     assert.strictEqual(promoteAgain.result.structuredContent.by, 'script:w2');
@@ -2299,19 +2306,19 @@ test('FAB-3662: run prio promotes/demotes waiting and queued jobs, writes ledger
       startedAtMs: null,
       requestedAt: new Date(t0 + 30).toISOString(),
     });
-    const qRes = runner.prio(ctx, queuedOnly.id, 'high', { by: 'script:ops' });
+    const qRes = runner.prio(ctx, queuedOnly.id, 'high', { by: 'script:ops', reason: 'queued boost' });
     assert.strictEqual(qRes.job.priority, 'high');
     assert.strictEqual(qRes.from, 'normal');
 
     // Refused on running job.
-    assert.throws(() => runner.prio(ctx, running.id, 'high'), /state is running/);
+    assert.throws(() => runner.prio(ctx, running.id, 'high', { reason: 'urgent' }), /state is running/);
     const cliRunErr = runIo();
-    await runnercli.runCli(ctx, ['prio', running.id, 'high'], cliRunErr.io);
+    await runnercli.runCli(ctx, ['prio', running.id, 'high', '--reason', 'urgent'], cliRunErr.io);
     assert.match(cliRunErr.out.failed, /state is running/);
 
     // Refused on exited and archived jobs.
     const doneJob = fakeJob(ctx, { state: 'exited', exitCode: 0, endedAt: new Date(t0 - 1000).toISOString() });
-    assert.throws(() => runner.prio(ctx, doneJob.id, 'high'), /state is exited/);
+    assert.throws(() => runner.prio(ctx, doneJob.id, 'high', { reason: 'urgent' }), /state is exited/);
 
     const archivedJob = fakeJob(ctx, {
       state: 'exited',
@@ -2319,7 +2326,7 @@ test('FAB-3662: run prio promotes/demotes waiting and queued jobs, writes ledger
       endedAt: new Date(t0 - 60 * 3600e3).toISOString(),
     });
     runner.archiveDone(ctx, { nowMs: t0, keepMs: 3600e3 });
-    assert.throws(() => runner.prio(ctx, archivedJob.id, 'high'), /state is exited/);
+    assert.throws(() => runner.prio(ctx, archivedJob.id, 'high', { reason: 'urgent' }), /state is exited/);
 
     // Free running's slot -> w2 starts before w1.
     fake.exitPid(running.pid, 0);
@@ -2439,7 +2446,7 @@ test('FAB-3662: validation, CLI/MCP display, waitingAhead message, and ceiling/n
     // High-priority job fills the 1/1 slot when started on an empty ceiling.
     const runningHigh = await runner.submit(
       ctx,
-      { owner: 'script:run-high', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'high', env: {} },
+      { owner: 'script:run-high', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'high', reason: 'fill slot', env: {} },
       { nowMs: t0 },
     );
     assert.strictEqual(runningHigh.state, 'running');
@@ -2457,7 +2464,19 @@ test('FAB-3662: validation, CLI/MCP display, waitingAhead message, and ceiling/n
     const cliHigh = runIo();
     await runnercli.runCli(
       ctx,
-      ['--owner', 'script:cli-high', '--priority', 'high', '--cwd', ctx.home, '--', 'sleep', '60'],
+      [
+        '--owner',
+        'script:cli-high',
+        '--priority',
+        'high',
+        '--reason',
+        'jump queue',
+        '--cwd',
+        ctx.home,
+        '--',
+        'sleep',
+        '60',
+      ],
       cliHigh.io,
     );
     assert.strictEqual(cliHigh.out.failed, null);

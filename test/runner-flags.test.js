@@ -6,7 +6,7 @@ import assert from 'node:assert';
 import EventEmitter from 'events';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx } from './helpers.js';
+import { makeCtx, slow } from './helpers.js';
 import * as runner from '../src/runner.js';
 import * as runnercli from '../src/runnercli.js';
 import * as ledger from '../src/ledger.js';
@@ -714,39 +714,58 @@ test('FAB-3801: waitingAhead reads the queue, a parked job carries its slot coun
     return c;
   };
   const alive = { pidAlive: () => true, groupAlive: () => true, ps: [] };
-  // pollMs 5 s: only the queue watcher can pick a request up within the timings below.
+  // The queue watcher is injected: real file events can lag by many seconds on a loaded machine (that made this
+  // test flaky). The tick is 60 s, so only the watcher callback can pick a request up within the bound below.
+  let onEvent = null;
+  let closed = false;
+  const fakeWatch = function (_dir, cb) {
+    onEvent = cb;
+    return {
+      close() {
+        closed = true;
+      },
+    };
+  };
   const srv = runner.serve(ctx, {
-    pollMs: 5000,
+    pollMs: 60000,
     handleSignals: false,
     signal: ac.signal,
     spawn: fakeSpawn,
     deps: alive,
+    watch: fakeWatch,
   });
+  const pump = setInterval(function () {
+    if (onEvent) onEvent('rename', 'request');
+  }, 50);
+  const k = slow();
   try {
+    assert.strictEqual(typeof onEvent, 'function', 'serve armed the queue watcher');
     const t = Date.now();
     const first = await runner.submit(
       ctx,
       { owner: 'claude:a', cmd: ['sleep', '60'], cwd: ctx.home },
-      { deps: alive, waitMs: 4000 },
+      { deps: alive, waitMs: 4000 * k },
     );
     assert.strictEqual(first.state, 'running');
     const second = await runner.submit(
       ctx,
       { owner: 'claude:b', cmd: ['sleep', '60'], cwd: ctx.home },
-      { deps: alive, waitMs: 4000 },
+      { deps: alive, waitMs: 4000 * k },
     );
     const third = await runner.submit(
       ctx,
       { owner: 'claude:c', cmd: ['sleep', '60'], cwd: ctx.home },
-      { deps: alive, waitMs: 4000 },
+      { deps: alive, waitMs: 4000 * k },
     );
-    assert.ok(Date.now() - t < 3500, 'picked up by the queue watcher, not the 5 s tick: ' + (Date.now() - t) + ' ms');
+    assert.ok(Date.now() - t < 3500 * k, 'picked up through the queue watcher: ' + (Date.now() - t) + ' ms');
     assert.strictEqual(second.state, 'waiting');
     assert.deepStrictEqual(second.waitSlots, { used: 1, max: 1 });
     assert.strictEqual(runner.waitingAhead(ctx, second.id), 0);
     assert.strictEqual(runner.waitingAhead(ctx, third.id), 1);
   } finally {
+    clearInterval(pump);
     ac.abort();
     await srv;
   }
+  assert.ok(closed, 'the watcher is closed when the runner stops');
 });
