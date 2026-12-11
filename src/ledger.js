@@ -22,7 +22,6 @@ const KINDS = [
   'job.start',
   'job.wait',
   'job.exit',
-  'job.class',
   'job.stop',
   'job.critical.enter',
   'job.critical.leave',
@@ -56,6 +55,8 @@ const KINDS = [
   'proxy.park',
   'mcp.staleDelegate',
   'ane.fallback',
+  'pool.parked',
+  'pool.reset',
 ];
 const FIELDS = ['ts', 'kind', 'tool', 'account', 'surface', 'owner', 'job_id', 'pid', 'result', 'reason'];
 const KEEP_MONTHS = 12;

@@ -169,10 +169,12 @@ function detect(text, opts) {
   const s = text == null ? '' : String(text);
   opts = opts || {};
   const requested = Array.isArray(opts.categories) ? opts.categories : DEFAULT_CATEGORIES;
+  const includeGenericHex = opts.includeGenericHex !== false;
   const matches = [];
   requested.forEach(function (cat) {
     if (cat === 'secret') {
       secretscan.SECRET_PATTERNS.forEach(function (p) {
+        if (p.proseSkip && !includeGenericHex) return;
         Array.prototype.push.apply(matches, collect(s, p.re, 'secret', p.validate));
       });
     } else if (BUILTIN[cat]) {
@@ -211,12 +213,14 @@ function resolve(matches) {
   return kept;
 }
 
-function apply(text, kept) {
+function apply(text, kept, marker) {
   let out = '';
   let pos = 0;
+  const makeMarker = typeof marker === 'function' ? marker : null;
   for (let i = 0; i < kept.length; i++) {
     const m = kept[i];
-    out += text.slice(pos, m.start) + '[REDACTED:' + m.label + ']';
+    const rep = makeMarker ? makeMarker(m.label) : '[REDACTED:' + m.label + ']';
+    out += text.slice(pos, m.start) + rep;
     pos = m.end;
   }
   return out + text.slice(pos);
@@ -224,19 +228,50 @@ function apply(text, kept) {
 
 // redactString(text, matches) -> redacted string. Handles overlap resolution; stable, greppable
 // '[REDACTED:<label>]' markers. Exposed so callers can redact spans they gathered elsewhere.
-function redactString(text, matches) {
+function redactString(text, matches, marker) {
   const s = text == null ? '' : String(text);
-  return apply(s, resolve(matches || []));
+  return apply(s, resolve(matches || []), marker);
 }
 
 // scrub(text, opts) -> { text, counts:{<label>:n} }. Detects every enabled category + custom,
-// resolves overlaps, and replaces each surviving span with '[REDACTED:<label>]'.
+// resolves overlaps, and replaces each surviving span with '[REDACTED:<label>]' (or opts.marker(label)).
 function scrub(text, opts) {
   const s = text == null ? '' : String(text);
   const kept = resolve(detect(s, opts));
   const counts = Object.create(null);
   for (let i = 0; i < kept.length; i++) counts[kept[i].label] = (counts[kept[i].label] || 0) + 1;
-  return { text: apply(s, kept), counts: counts };
+  return { text: apply(s, kept, opts && opts.marker), counts: counts };
+}
+
+function embedMarker(label) {
+  if (label === 'secret') return secretscan.SECRET_MARKER;
+  return (
+    '[' +
+    String(label)
+      .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+      .replace(/[^A-Za-z0-9]+/g, '_')
+      .toUpperCase() +
+    ']'
+  );
+}
+
+function customTerms(terms) {
+  const rawList = Array.isArray(terms)
+    ? terms
+    : typeof terms === 'string'
+      ? terms.split(',')
+      : [];
+  const out = [];
+  for (let i = 0; i < rawList.length && out.length < MAX_CUSTOM; i++) {
+    const term = rawList[i] == null ? '' : String(rawList[i]).trim();
+    if (!term) continue;
+    const body = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    out.push({
+      label: 'custom',
+      re: new RegExp('(?<![\\p{L}\\p{N}_])' + body + '(?![\\p{L}\\p{N}_])', 'giu'),
+    });
+  }
+  return out;
 }
 
 // ---- User-extensible custom patterns ----------------------------------------------------
@@ -380,6 +415,8 @@ export {
   detect,
   scrub,
   redactString,
+  embedMarker,
+  customTerms,
   loadCustom,
   scrubViaLLM,
   validateTckn,

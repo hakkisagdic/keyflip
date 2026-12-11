@@ -10,6 +10,7 @@
 // and every stored value is re-validated against the SCHEMA on read.
 import path from 'path';
 import { atomicWrite, readJsonForWrite } from './fsutil.js';
+import { DEFAULT_CATEGORIES as PII_DEFAULT_CATEGORIES } from './pii.js';
 
 const NAME = 'config'; // <configDir>/config.json — also profiles.RESERVED_FILES
 const MAX_STRING = 1024; // cap a string value (anti-DoS / anti-garbage)
@@ -487,6 +488,22 @@ SCHEMA['conv.queryInstruction'] = {
   default: '',
   help: 'Instruction sent with query embeddings only (never with documents). Empty uses the Qwen3-VL retrieval prompt when the model id contains Qwen3-VL-Embedding, otherwise none.',
 };
+SCHEMA['conv.embedMaskPii'] = {
+  type: 'enum',
+  values: ['auto', 'on', 'off'],
+  default: 'auto',
+  help: 'Mask personal data in text sent to an embedding endpoint: auto (on for non-loopback endpoints, off for loopback), on, or off.',
+};
+SCHEMA['conv.embedPiiCategories'] = {
+  type: 'string',
+  default: PII_DEFAULT_CATEGORIES.concat(['address']).join(','),
+  help: 'Comma-separated PII categories masked before embedding when conv.embedMaskPii is active (default: all pii.DEFAULT_CATEGORIES plus address).',
+};
+SCHEMA['conv.piiCustom'] = {
+  type: 'string',
+  default: '',
+  help: 'Comma-separated extra terms (such as person or company names) masked whole-word, case-insensitively before embedding when personal-data masking is active (empty = none). Person and company names are only masked when listed here.',
+};
 SCHEMA['ui.color'] = { type: 'bool', default: true, help: 'Colorize CLI output.' };
 SCHEMA['usage.cacheTtlSeconds'] = {
   type: 'int',
@@ -687,20 +704,6 @@ SCHEMA['runner.maxJobs'] = {
   max: 512,
   help: "Maximum concurrent top-level runner jobs (0 = no ceiling; max 512). Counts running jobs that are neither nested (submitted with KEYFLIP_JOB_ID of a live job) nor --light; excess jobs wait for a slot. Takes effect on the runner's next pass, no restart.",
 };
-SCHEMA['runner.idleMinutes'] = {
-  type: 'float',
-  default: 15,
-  min: 0.01,
-  max: 1440,
-  help: 'Minutes over which a running job process group must use less than runner.idleCpuSec CPU seconds to become light. Takes effect on the next scheduling pass; never stops a job.',
-};
-SCHEMA['runner.idleCpuSec'] = {
-  type: 'float',
-  default: 2,
-  min: 0,
-  max: 86400,
-  help: 'CPU seconds used by a whole running job process group during runner.idleMinutes: below this it becomes light (lightBy idle); above this an idle-light job counts against runner.maxJobs again.',
-};
 SCHEMA['runner.lightPatterns'] = {
   type: 'string',
   default: '',
@@ -887,22 +890,128 @@ SCHEMA['mcp.staleDelegateTimeoutSec'] = {
   max: 900,
   help: 'Seconds a stale `keyflip mcp` server waits for a delegated `keyflip mcp call` child before killing it and returning a retry error.',
 };
+SCHEMA['pools.copilotMonthlyLimit'] = {
+  type: 'int',
+  default: 0,
+  min: 0,
+  max: 100000,
+  help: 'Monthly GitHub Copilot premium request limit for keyflip pools (0 = unknown, range 0..100000).',
+};
+SCHEMA['pools.parkPatterns'] = {
+  type: 'patternMap',
+  default: {},
+  help: 'Extra case-insensitive literal substrings per pool source (pools.parkPatterns.<source>, JSON string array) that trigger `keyflip pools park --detect`.',
+};
+
+const PARK_PATTERNS_PREFIX = 'pools.parkPatterns.';
+const PARK_SOURCE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const PROTO_KEYS = ['__proto__', 'constructor', 'prototype'];
+const MAX_PARK_PATTERNS = 50;
+
+function parkPatternSource(key) {
+  if (typeof key !== 'string' || !key.startsWith(PARK_PATTERNS_PREFIX)) return null;
+  const src = key.slice(PARK_PATTERNS_PREFIX.length);
+  if (!PARK_SOURCE_RE.test(src) || PROTO_KEYS.indexOf(src) !== -1) return null;
+  return src;
+}
+
+function validateStringArray(arr) {
+  if (!Array.isArray(arr) || arr.length > MAX_PARK_PATTERNS) return false;
+  for (let i = 0; i < arr.length; i++) {
+    const s = arr[i];
+    if (typeof s !== 'string' || s.length === 0 || s.length > MAX_STRING || CTRL.test(s)) return false;
+  }
+  return true;
+}
+
+function coerceStringArray(raw) {
+  let arr;
+  if (Array.isArray(raw)) {
+    arr = raw;
+  } else if (typeof raw === 'string') {
+    try {
+      arr = JSON.parse(raw);
+    } catch {
+      throw new Error('expected a JSON array of strings');
+    }
+    if (!Array.isArray(arr)) throw new Error('expected a JSON array of strings');
+  } else {
+    throw new Error('expected an array of strings');
+  }
+  if (arr.length > MAX_PARK_PATTERNS) throw new Error('too many patterns (max ' + MAX_PARK_PATTERNS + ')');
+  const out = [];
+  for (let i = 0; i < arr.length; i++) {
+    const s = arr[i];
+    if (typeof s !== 'string' || s.length === 0) throw new Error('patterns must be non-empty strings');
+    if (s.length > MAX_STRING) throw new Error('pattern too long (max ' + MAX_STRING + ' chars)');
+    if (CTRL.test(s)) throw new Error('value contains control characters');
+    out.push(s);
+  }
+  return out;
+}
+
+function clonePatternMap(obj) {
+  const out = {};
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+  Object.keys(obj)
+    .sort()
+    .forEach(function (k) {
+      if (PROTO_KEYS.indexOf(k) !== -1) return;
+      if (Array.isArray(obj[k])) out[k] = obj[k].slice();
+    });
+  return out;
+}
+
+function coercePatternMap(raw) {
+  let obj;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw;
+  } else if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      throw new Error('expected a JSON object mapping source names to string arrays');
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      throw new Error('expected a JSON object mapping source names to string arrays');
+    }
+  } else {
+    throw new Error('expected a JSON object mapping source names to string arrays');
+  }
+  const out = {};
+  Object.keys(obj)
+    .sort()
+    .forEach(function (k) {
+      if (!PARK_SOURCE_RE.test(k) || PROTO_KEYS.indexOf(k) !== -1) {
+        throw new Error("invalid pool source name: '" + k + "'");
+      }
+      out[k] = coerceStringArray(obj[k]);
+    });
+  return out;
+}
 
 function configPath(ctx) {
   return path.join(ctx.configDir, NAME + '.json');
 }
 function hasKey(key) {
-  return typeof key === 'string' && Object.prototype.hasOwnProperty.call(SCHEMA, key);
+  return (
+    (typeof key === 'string' && Object.prototype.hasOwnProperty.call(SCHEMA, key)) || parkPatternSource(key) !== null
+  );
 }
 function schemaFor(key) {
-  if (!hasKey(key)) throw new Error("unknown config key: '" + key + "' (see: keyflip config list)");
-  return SCHEMA[key];
+  if (typeof key === 'string' && Object.prototype.hasOwnProperty.call(SCHEMA, key)) return SCHEMA[key];
+  if (parkPatternSource(key) !== null) {
+    return { type: 'stringArray', default: [], help: SCHEMA['pools.parkPatterns'].help };
+  }
+  throw new Error("unknown config key: '" + key + "' (see: keyflip config list)");
 }
 
 // Coerce a raw CLI STRING (or a native scalar) to the schema's typed value, or
 // throw a human message. This is the single validation gate every write passes.
 function coerce(schema, raw) {
   if (raw === null || raw === undefined) throw new Error('a value is required');
+  if (schema.type === 'stringArray') return coerceStringArray(raw);
+  if (schema.type === 'patternMap') return coercePatternMap(raw);
   const s = String(raw);
   if (schema.type === 'bool') {
     const t = s.trim().toLowerCase();
@@ -963,6 +1072,13 @@ function isValidStored(schema, value) {
     return true;
   }
   if (schema.type === 'enum') return typeof value === 'string' && (schema.values || []).indexOf(value) !== -1;
+  if (schema.type === 'stringArray') return validateStringArray(value);
+  if (schema.type === 'patternMap') {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    return Object.keys(value).every(function (k) {
+      return PARK_SOURCE_RE.test(k) && PROTO_KEYS.indexOf(k) === -1 && validateStringArray(value[k]);
+    });
+  }
   return typeof value === 'string' && value.length <= MAX_STRING && !CTRL.test(value);
 }
 
@@ -972,8 +1088,18 @@ function normalize(parsed) {
   const out = Object.create(null);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
   Object.keys(parsed).forEach(function (key) {
-    if (!hasKey(key)) return; // unknown key — never trusted
-    if (isValidStored(SCHEMA[key], parsed[key])) out[key] = parsed[key];
+    if (Object.prototype.hasOwnProperty.call(SCHEMA, key)) {
+      if (isValidStored(SCHEMA[key], parsed[key])) {
+        out[key] = SCHEMA[key].type === 'patternMap' ? clonePatternMap(parsed[key]) : parsed[key];
+      }
+      return;
+    }
+    const src = parkPatternSource(key);
+    if (src !== null && validateStringArray(parsed[key])) {
+      const merged = clonePatternMap(out['pools.parkPatterns']);
+      merged[src] = parsed[key].slice();
+      out['pools.parkPatterns'] = merged;
+    }
   });
   return out;
 }
@@ -1008,8 +1134,17 @@ function save(ctx, map) {
 
 // get(ctx, key) -> the stored value if present (and valid), else the schema default.
 function get(ctx, key) {
+  const src = parkPatternSource(key);
+  if (src !== null) {
+    const map = readAll(ctx);
+    const pm = map['pools.parkPatterns'];
+    return pm && Object.prototype.hasOwnProperty.call(pm, src) ? pm[src].slice() : [];
+  }
   const schema = schemaFor(key);
   const map = readAll(ctx);
+  if (schema.type === 'patternMap') {
+    return Object.prototype.hasOwnProperty.call(map, key) ? clonePatternMap(map[key]) : clonePatternMap(schema.default);
+  }
   return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : schema.default;
 }
 
@@ -1019,7 +1154,14 @@ function getAll(ctx) {
   const map = readAll(ctx);
   const out = Object.create(null);
   Object.keys(SCHEMA).forEach(function (key) {
-    out[key] = Object.prototype.hasOwnProperty.call(map, key) ? map[key] : SCHEMA[key].default;
+    const s = SCHEMA[key];
+    if (s.type === 'patternMap') {
+      out[key] = Object.prototype.hasOwnProperty.call(map, key)
+        ? clonePatternMap(map[key])
+        : clonePatternMap(s.default);
+    } else {
+      out[key] = Object.prototype.hasOwnProperty.call(map, key) ? map[key] : s.default;
+    }
   });
   return out;
 }
@@ -1027,17 +1169,41 @@ function getAll(ctx) {
 // set(ctx, key, rawValue) -> validate + coerce against the SCHEMA, persist, and
 // return the coerced typed value. Rejects unknown key / bad type / out-of-range.
 function set(ctx, key, rawValue) {
+  const src = parkPatternSource(key);
+  if (src !== null) {
+    const value = coerceStringArray(rawValue);
+    const map = loadForWrite(ctx); // throws (no write) if the file is corrupt
+    const next = clonePatternMap(map['pools.parkPatterns']);
+    next[src] = value.slice();
+    map['pools.parkPatterns'] = clonePatternMap(next);
+    save(ctx, map);
+    return value.slice();
+  }
   const schema = schemaFor(key);
   const value = coerce(schema, rawValue);
   const map = loadForWrite(ctx); // throws (no write) if the file is corrupt
-  map[key] = value;
+  map[key] = schema.type === 'patternMap' ? clonePatternMap(value) : value;
   save(ctx, map);
-  return value;
+  return schema.type === 'patternMap' ? clonePatternMap(value) : value;
 }
 
 // unset(ctx, key) -> remove the override so the key reverts to its default.
 // Returns whether an override was actually present. Rejects unknown key.
 function unset(ctx, key) {
+  const src = parkPatternSource(key);
+  if (src !== null) {
+    const map = loadForWrite(ctx);
+    const pm = map['pools.parkPatterns'];
+    const had = !!(pm && Object.prototype.hasOwnProperty.call(pm, src));
+    if (had) {
+      const next = clonePatternMap(pm);
+      delete next[src];
+      if (Object.keys(next).length) map['pools.parkPatterns'] = next;
+      else delete map['pools.parkPatterns'];
+      save(ctx, map);
+    }
+    return had;
+  }
   schemaFor(key);
   const map = loadForWrite(ctx);
   const had = Object.prototype.hasOwnProperty.call(map, key);
@@ -1054,7 +1220,11 @@ function describe() {
   const out = Object.create(null);
   Object.keys(SCHEMA).forEach(function (key) {
     const s = SCHEMA[key];
-    const d = { type: s.type, default: s.default, help: s.help };
+    const d = {
+      type: s.type,
+      default: s.type === 'patternMap' ? clonePatternMap(s.default) : s.default,
+      help: s.help,
+    };
     if (typeof s.min === 'number') d.min = s.min;
     if (typeof s.max === 'number') d.max = s.max;
     if (s.allowZero) d.allowZero = true;

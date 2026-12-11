@@ -1663,7 +1663,6 @@ keyflip run --owner kiro:nightly --label build --cwd ~/src/app -- make release
 keyflip run --owner script:train --critical-lock ~/.local/state/train.lock -- ./train.sh
 keyflip run list --running              # owner, tool, label, pid, group, start, cwd, command, critical
 keyflip run status|logs|wait|stop <id>  # stop signals only the job's recorded process group
-keyflip run light|unlight <id>           # change slot accounting in place; no restart
 keyflip run critical enter|leave        # inside a job ($KEYFLIP_JOB_ID): "do not cut me now"
 keyflip run orphans-at-risk --tool claude-desktop   # read-only: what dies if that app quits
 keyflip state --json                    # what is going on now (accounts, jobs, critical, pending switch)
@@ -1682,15 +1681,6 @@ keyflip ledger query --since 2h --kind switch
   install` (both refuse while runner jobs are running unless `--force`); any job
   that survives keeps running in its old class until it ends, and `keyflip doctor`
   shows when the installed class differs.
-- `--light` and `runner.lightPatterns` classify a job at submit so it does not consume a
-  `runner.maxJobs` slot. `run light <id>` and `run unlight <id>` change that accounting for a
-  running job on the next scheduling pass, keeping its id and pid; `run list` shows `lightBy`.
-- A counted job becomes `lightBy=idle` with the `idle-light` flag when its whole process group
-  uses less than `runner.idleCpuSec` (default 2) CPU seconds during `runner.idleMinutes` (default
-  15). More CPU than that over a sampling window makes an idle-light job counted again. Its slot
-  may temporarily exceed the ceiling; waiting jobs start only when usage is below it. Idle
-  accounting never stops or pauses a job. `owner-gone` only records that the starter process is
-  gone: the session may still be alive and it never by itself stops or re-classifies the job.
 - A job is in a **critical section** when it was started with `--critical`, when
   its `--critical-lock` file exists and was made by its process tree (the pid in
   the lock, or created after the job started), or after `run critical enter`.

@@ -890,7 +890,9 @@ test('FAB-3870: same-space rule checks median >= 0.9999 and min >= 0.995 with n/
   const cosinesPass = [0.996, 0.99992, 0.99995, 0.99996, 0.99998];
   const passPost = async (url, body) => ({
     model: body.model,
-    embeddings: body.input.map((t, i) => (url === transportUrl ? vecWithCosine(unitVec(t), cosinesPass[i]) : unitVec(t))),
+    embeddings: body.input.map((t, i) =>
+      url === transportUrl ? vecWithCosine(unitVec(t), cosinesPass[i]) : unitVec(t),
+    ),
   });
   const passRes = await convindex.verifySameSpace(samples, space, { embedUrl: transportUrl, post: passPost });
   assert.strictEqual(passRes.ok, true, passRes.error);
@@ -928,7 +930,10 @@ test('FAB-3870: same-space rule checks median >= 0.9999 and min >= 0.995 with n/
       url === transportUrl ? vecWithCosine(unitVec(t), cosinesLowMin[i % cosinesLowMin.length]) : unitVec(t),
     ),
   });
-  const refusedBuild = await convindex.build(ctx, fastOpts({ embedOnly: true, embedUrl: transportUrl, post: lowMinPost }));
+  const refusedBuild = await convindex.build(
+    ctx,
+    fastOpts({ embedOnly: true, embedUrl: transportUrl, post: lowMinPost }),
+  );
   assert.strictEqual(refusedBuild.ok, false);
   assert.strictEqual(refusedBuild.embedded, 0);
   assert.strictEqual(refusedBuild.embedding.sameSpaceCheck.reason, 'cosine-too-low');
@@ -947,7 +952,10 @@ test('FAB-3870: same-space rule checks median >= 0.9999 and min >= 0.995 with n/
       url === transportUrl ? vecWithCosine(unitVec(t), cosinesPass[i % cosinesPass.length]) : unitVec(t),
     ),
   });
-  const okBuild = await convindex.build(ctxPass, fastOpts({ embedOnly: true, embedUrl: transportUrl, post: passBuildPost }));
+  const okBuild = await convindex.build(
+    ctxPass,
+    fastOpts({ embedOnly: true, embedUrl: transportUrl, post: passBuildPost }),
+  );
   assert.strictEqual(okBuild.ok, true, okBuild.embedding && okBuild.embedding.error);
   assert.strictEqual(okBuild.embedded, 3);
   assert.ok(okBuild.embedding.sameSpaceCheck.median >= 0.9999);
@@ -1320,4 +1328,512 @@ test('FAB-3870: embed-url-stats.json accumulates counts (0600, no URL/text) and 
     await spaceSrv.close();
     await badSrv.close();
   }
+});
+
+test('FAB-3870 + FAB-3646: check-time fallback from remote --embed-url re-prepares chunks for loopback space URL (main and raw)', async function () {
+  const ctx = ctxFor();
+  const spaceUrl = 'http://127.0.0.1:11434/api/embed';
+  const remoteUrl = 'https://remote-ane.example/api/embed';
+
+  writeClaude(ctx, 'sess-clean', [
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:01:00.000Z',
+      cwd: '/work/ane',
+      sessionId: 'sess-clean',
+      message: { role: 'user', content: 'Clean question from alice@example.com for AliceClient about build' },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-12-01T10:01:01.000Z',
+      sessionId: 'sess-clean',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Checking output.' },
+          { type: 'tool_use', id: 'toolu_c1', name: 'Bash', input: { command: 'echo AliceClient ok' } },
+        ],
+      },
+    },
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:01:02.000Z',
+      sessionId: 'sess-clean',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_c1', content: 'raw AliceClient clean tool output' }],
+      },
+    },
+  ]);
+  writeClaude(ctx, 'sess-dirty', [
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:02:00.000Z',
+      cwd: '/work/ane',
+      sessionId: 'sess-dirty',
+      message: { role: 'user', content: 'Question with DIRTY_MARKER inside main and raw' },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-12-01T10:02:01.000Z',
+      sessionId: 'sess-dirty',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Working.' },
+          { type: 'tool_use', id: 'toolu_d1', name: 'Bash', input: { command: 'echo DIRTY_MARKER' } },
+        ],
+      },
+    },
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:02:02.000Z',
+      sessionId: 'sess-dirty',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_d1', content: 'DIRTY_MARKER inside raw tool output' }],
+      },
+    },
+  ]);
+
+  const stubResidual = (text) =>
+    String(text).includes('DIRTY_MARKER')
+      ? { clean: false, count: 1, byCategory: { secret: 1 } }
+      : { clean: true, count: 0, byCategory: {} };
+
+  config.set(ctx, 'conv.embedUrl', spaceUrl);
+  config.set(ctx, 'conv.piiCustom', 'AliceClient');
+  await convindex.build(ctx, fastOpts({ embed: false }));
+
+  const remoteSeenMain = [];
+  const spaceSeenMain = [];
+  const mainPost = async (url, body) => {
+    if (url === remoteUrl) {
+      remoteSeenMain.push(body.input);
+      return { model: body.model, embeddings: body.input.map((t) => rotatedVec(t)) };
+    }
+    if (url === spaceUrl) {
+      spaceSeenMain.push(body.input);
+      return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+    }
+    throw new Error('unexpected url: ' + url);
+  };
+
+  const rMain = await convindex.build(
+    ctx,
+    fastOpts({
+      embedOnly: true,
+      embedUrl: remoteUrl,
+      embedUrlFallback: true,
+      post: mainPost,
+      residualCheck: stubResidual,
+      sleep: async () => {},
+    }),
+  );
+  assert.strictEqual(rMain.ok, true, rMain.embedding && rMain.embedding.error);
+  assert.strictEqual(rMain.embedded, 2);
+  assert.strictEqual(rMain.embedding.fallback.reason, 'low-cosine');
+  assert.deepStrictEqual(rMain.embedRefused, {});
+
+  assert.strictEqual(remoteSeenMain.length, 1, 'remote receives only the preflight sample');
+  const remoteMainText = remoteSeenMain.flat().join('\n');
+  assert.ok(remoteMainText.includes('[EMAIL]'), 'remote preflight masks email PII');
+  assert.ok(remoteMainText.includes('[CUSTOM]'), 'remote preflight masks custom PII');
+  assert.ok(!remoteMainText.includes('alice@example.com'), 'remote never receives raw email');
+  assert.ok(!remoteMainText.includes('AliceClient'), 'remote never receives raw custom PII');
+  assert.ok(!remoteMainText.includes('DIRTY_MARKER'), 'remote never receives dirty chunk');
+
+  const spaceMainFallbackText = spaceSeenMain.slice(1).flat().join('\n');
+  assert.ok(spaceMainFallbackText.includes('alice@example.com'), 'loopback fallback keeps raw email');
+  assert.ok(spaceMainFallbackText.includes('AliceClient'), 'loopback fallback keeps custom PII');
+  assert.ok(spaceMainFallbackText.includes('DIRTY_MARKER'), 'loopback fallback embeds dirty chunk');
+
+  const remoteSeenRaw = [];
+  const spaceSeenRaw = [];
+  const rawPost = async (url, body) => {
+    if (url === remoteUrl) {
+      remoteSeenRaw.push(body.input);
+      return { model: body.model, embeddings: body.input.map((t) => rotatedVec(t)) };
+    }
+    if (url === spaceUrl) {
+      spaceSeenRaw.push(body.input);
+      return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+    }
+    throw new Error('unexpected url: ' + url);
+  };
+
+  const rRaw = await convindex.embedRaw(
+    ctx,
+    fastOpts({
+      alongsideMain: true,
+      embedUrl: remoteUrl,
+      embedUrlFallback: true,
+      duty: 100,
+      post: rawPost,
+      residualCheck: stubResidual,
+      sleep: async () => {},
+    }),
+  );
+  assert.strictEqual(rRaw.ok, true, rRaw.error);
+  assert.strictEqual(rRaw.complete, true);
+  assert.strictEqual(rRaw.fallback.reason, 'low-cosine');
+  assert.deepStrictEqual(rRaw.embedRefused, {});
+
+  assert.strictEqual(remoteSeenRaw.length, 1, 'raw remote receives only the preflight sample');
+  const remoteRawText = remoteSeenRaw.flat().join('\n');
+  assert.ok(remoteRawText.includes('[CUSTOM]'), 'raw remote preflight masks custom PII');
+  assert.ok(!remoteRawText.includes('AliceClient'), 'raw remote never receives raw custom PII');
+  assert.ok(!remoteRawText.includes('DIRTY_MARKER'), 'raw remote never receives dirty chunk');
+
+  const spaceRawFallbackText = spaceSeenRaw.slice(1).flat().join('\n');
+  assert.ok(spaceRawFallbackText.includes('AliceClient'), 'raw loopback fallback keeps custom PII');
+  assert.ok(spaceRawFallbackText.includes('DIRTY_MARKER'), 'raw loopback fallback embeds dirty chunk');
+
+  const evs = ledger.query(ctx, { kind: 'ane.fallback' });
+  assert.strictEqual(evs.length, 2);
+  assert.match(evs[0].reason, /cause=low-cosine/);
+  assert.match(evs[1].reason, /cause=low-cosine/);
+});
+
+test('FAB-3870 + FAB-3646: mid-run failure on remote --embed-url refuses dirty chunks before fallback and re-prepares remaining chunks for loopback space URL', async function () {
+  const ctx = ctxFor();
+  const spaceUrl = 'http://127.0.0.1:11434/api/embed';
+  const remoteUrl = 'https://remote-ane.example/api/embed';
+
+  // Ascending JSONL timestamps (10:01..10:04) so main (oldestFirst) visits 1 -> 2 -> 3 -> 4,
+  // and descending file mtimes so raw (discoverSources mtime-desc) also visits 1 -> 2 -> 3 -> 4.
+  const f1 = writeClaude(ctx, 'sess-1', [
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:01:00.000Z',
+      cwd: '/work/ane',
+      sessionId: 'sess-1',
+      message: { role: 'user', content: 'sess1_tag clean alice1@example.com AliceClient' },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-12-01T10:01:01.000Z',
+      sessionId: 'sess-1',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'echo sess1_tag AliceClient' } }],
+      },
+    },
+  ]);
+  const f2 = writeClaude(ctx, 'sess-2', [
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:02:00.000Z',
+      cwd: '/work/ane',
+      sessionId: 'sess-2',
+      message: { role: 'user', content: 'sess2_tag DIRTY_BEFORE payload' },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-12-01T10:02:01.000Z',
+      sessionId: 'sess-2',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_2', name: 'Bash', input: { command: 'echo sess2_tag DIRTY_BEFORE' } }],
+      },
+    },
+  ]);
+  const f3 = writeClaude(ctx, 'sess-3', [
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:03:00.000Z',
+      cwd: '/work/ane',
+      sessionId: 'sess-3',
+      message: { role: 'user', content: 'sess3_tag clean alice3@example.com AliceClient' },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-12-01T10:03:01.000Z',
+      sessionId: 'sess-3',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_3', name: 'Bash', input: { command: 'echo sess3_tag AliceClient' } }],
+      },
+    },
+  ]);
+  const f4 = writeClaude(ctx, 'sess-4', [
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:04:00.000Z',
+      cwd: '/work/ane',
+      sessionId: 'sess-4',
+      message: { role: 'user', content: 'sess4_tag alice4@example.com AliceClient DIRTY_AFTER' },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-12-01T10:04:01.000Z',
+      sessionId: 'sess-4',
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_4',
+            name: 'Bash',
+            input: { command: 'echo sess4_tag AliceClient DIRTY_AFTER' },
+          },
+        ],
+      },
+    },
+  ]);
+  const baseSec = 1764583000;
+  fs.utimesSync(f1, baseSec + 40, baseSec + 40);
+  fs.utimesSync(f2, baseSec + 30, baseSec + 30);
+  fs.utimesSync(f3, baseSec + 20, baseSec + 20);
+  fs.utimesSync(f4, baseSec + 10, baseSec + 10);
+
+  const stubResidual = (text) =>
+    String(text).includes('DIRTY_BEFORE') || String(text).includes('DIRTY_AFTER')
+      ? { clean: false, count: 1, byCategory: { secret: 1 } }
+      : { clean: true, count: 0, byCategory: {} };
+
+  config.set(ctx, 'conv.embedUrl', spaceUrl);
+  config.set(ctx, 'conv.piiCustom', 'AliceClient');
+  await convindex.build(ctx, fastOpts({ embed: false }));
+
+  const makeLayerPost = () => {
+    let remoteCalls = 0;
+    const remoteInputs = [];
+    const spaceInputs = [];
+    const post = async (url, body) => {
+      if (url === spaceUrl) {
+        spaceInputs.push(body.input);
+        return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+      }
+      if (url === remoteUrl) {
+        remoteCalls++;
+        remoteInputs.push(body.input);
+        if (remoteCalls > 1 && body.input.some((t) => t.includes('sess3_tag'))) {
+          throw new Error('remote transport dropped mid-run');
+        }
+        return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+      }
+      throw new Error('unexpected url: ' + url);
+    };
+    return { post, remoteInputs, spaceInputs };
+  };
+
+  // Main layer
+  const mainStub = makeLayerPost();
+  const rMain = await convindex.build(
+    ctx,
+    fastOpts({
+      embedOnly: true,
+      embedUrl: remoteUrl,
+      embedUrlFallback: true,
+      post: mainStub.post,
+      residualCheck: stubResidual,
+      sleep: async () => {},
+    }),
+  );
+  assert.strictEqual(rMain.ok, true, rMain.embedding && rMain.embedding.error);
+  assert.strictEqual(rMain.embedded, 3);
+  assert.strictEqual(rMain.embedRefused.secret, 1);
+  assert.strictEqual(rMain.embedding.fallback.reason, 'transport-error');
+  assert.strictEqual(rMain.embedding.fallback.phase, 'mid-run');
+
+  const mainRemoteAll = mainStub.remoteInputs.flat().join('\n');
+  assert.ok(mainRemoteAll.includes('[EMAIL]'), 'remote receives masked email before fallback');
+  assert.ok(mainRemoteAll.includes('[CUSTOM]'), 'remote receives masked custom PII before fallback');
+  assert.ok(!mainRemoteAll.includes('@example.com'), 'remote never receives raw email');
+  assert.ok(!mainRemoteAll.includes('AliceClient'), 'remote never receives raw custom PII');
+  assert.ok(!mainRemoteAll.includes('DIRTY_BEFORE'), 'remote never receives dirty chunk refused pre-fallback');
+  assert.ok(!mainRemoteAll.includes('DIRTY_AFTER'), 'remote never receives dirty chunk');
+
+  const mainSpaceFallback = mainStub.spaceInputs.slice(1).flat().join('\n');
+  assert.ok(mainSpaceFallback.includes('alice3@example.com'), 'fallback re-prepares sess-3 for loopback');
+  assert.ok(mainSpaceFallback.includes('alice4@example.com'), 'fallback prepares sess-4 for loopback');
+  assert.ok(mainSpaceFallback.includes('AliceClient'), 'fallback keeps custom PII for loopback');
+  assert.ok(mainSpaceFallback.includes('DIRTY_AFTER'), 'fallback embeds dirty sess-4 via loopback');
+
+  // Raw layer (embedBatch: 1 so each chunk is embedded individually)
+  const rawStub = makeLayerPost();
+  const rRaw = await convindex.embedRaw(
+    ctx,
+    fastOpts({
+      alongsideMain: true,
+      embedUrl: remoteUrl,
+      embedUrlFallback: true,
+      embedBatch: 1,
+      duty: 100,
+      post: rawStub.post,
+      residualCheck: stubResidual,
+      sleep: async () => {},
+    }),
+  );
+  assert.strictEqual(rRaw.ok, true, rRaw.error);
+  assert.strictEqual(rRaw.complete, false);
+  assert.strictEqual(rRaw.embedRefused.secret, 1);
+  assert.strictEqual(rRaw.fallback.reason, 'transport-error');
+  assert.strictEqual(rRaw.fallback.phase, 'mid-run');
+
+  const rawRemoteAll = rawStub.remoteInputs.flat().join('\n');
+  assert.ok(rawRemoteAll.includes('[CUSTOM]'), 'raw remote receives masked custom PII before fallback');
+  assert.ok(!rawRemoteAll.includes('AliceClient'), 'raw remote never receives raw custom PII');
+  assert.ok(!rawRemoteAll.includes('DIRTY_BEFORE'));
+  assert.ok(!rawRemoteAll.includes('DIRTY_AFTER'));
+
+  const rawSpaceFallback = rawStub.spaceInputs.slice(1).flat().join('\n');
+  assert.ok(rawSpaceFallback.includes('sess3_tag'), 'raw fallback embeds sess-3');
+  assert.ok(rawSpaceFallback.includes('AliceClient'), 'raw fallback keeps custom PII for loopback');
+  assert.ok(rawSpaceFallback.includes('DIRTY_AFTER'), 'raw fallback embeds dirty sess-4 via loopback');
+
+  const evs = ledger.query(ctx, { kind: 'ane.fallback' });
+  assert.strictEqual(evs.length, 2);
+  assert.strictEqual(evs[0].surface, 'conv-embed');
+  assert.strictEqual(evs[1].surface, 'conv-embed-raw');
+});
+
+test('FAB-3870 + FAB-3646: mid-run fallback from loopback --embed-url to remote space URL masks PII and refuses dirty chunks', async function () {
+  const ctx = ctxFor();
+  const remoteSpaceUrl = 'https://remote-space.example/api/embed';
+  const localTransportUrl = 'http://127.0.0.1:11435/api/embed';
+
+  const fa = writeClaude(ctx, 'sess-a', [
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:01:00.000Z',
+      cwd: '/work/ane',
+      sessionId: 'sess-a',
+      message: { role: 'user', content: 'sessA clean first_tag' },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-12-01T10:01:01.000Z',
+      sessionId: 'sess-a',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_a', name: 'Bash', input: { command: 'echo sessA clean' } }],
+      },
+    },
+  ]);
+  const fb = writeClaude(ctx, 'sess-b', [
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:02:00.000Z',
+      cwd: '/work/ane',
+      sessionId: 'sess-b',
+      message: { role: 'user', content: 'sessB DIRTY_MARKER second_tag' },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-12-01T10:02:01.000Z',
+      sessionId: 'sess-b',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_b', name: 'Bash', input: { command: 'echo sessB DIRTY_MARKER' } }],
+      },
+    },
+  ]);
+  const fc = writeClaude(ctx, 'sess-c', [
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:03:00.000Z',
+      cwd: '/work/ane',
+      sessionId: 'sess-c',
+      message: { role: 'user', content: 'sessC clean alice_c@example.com AliceClient third_tag' },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-12-01T10:03:01.000Z',
+      sessionId: 'sess-c',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_c', name: 'Bash', input: { command: 'echo sessC AliceClient' } }],
+      },
+    },
+  ]);
+  const baseSec3 = 1764583000;
+  fs.utimesSync(fa, baseSec3 + 30, baseSec3 + 30);
+  fs.utimesSync(fb, baseSec3 + 20, baseSec3 + 20);
+  fs.utimesSync(fc, baseSec3 + 10, baseSec3 + 10);
+
+  const stubResidual = (text) =>
+    String(text).includes('DIRTY_MARKER')
+      ? { clean: false, count: 1, byCategory: { secret: 1 } }
+      : { clean: true, count: 0, byCategory: {} };
+
+  config.set(ctx, 'conv.embedUrl', remoteSpaceUrl);
+  config.set(ctx, 'conv.piiCustom', 'AliceClient');
+  await convindex.build(ctx, fastOpts({ embed: false }));
+
+  const makePost = () => {
+    let localCalls = 0;
+    const remoteSpaceInputs = [];
+    const post = async (url, body) => {
+      if (url === remoteSpaceUrl) {
+        remoteSpaceInputs.push(body.input);
+        return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+      }
+      if (url === localTransportUrl) {
+        localCalls++;
+        if (localCalls > 1 && body.input.some((t) => t.includes('sessB'))) {
+          throw new Error('local worker crashed on sessB');
+        }
+        return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+      }
+      throw new Error('unexpected url: ' + url);
+    };
+    return { post, remoteSpaceInputs };
+  };
+
+  const mainStub = makePost();
+  const rMain = await convindex.build(
+    ctx,
+    fastOpts({
+      embedOnly: true,
+      embedUrl: localTransportUrl,
+      embedUrlFallback: true,
+      post: mainStub.post,
+      residualCheck: stubResidual,
+      sleep: async () => {},
+    }),
+  );
+  assert.strictEqual(rMain.ok, true, rMain.embedding && rMain.embedding.error);
+  assert.strictEqual(rMain.embedded, 2, 'clean sess-a and sess-c embedded; dirty sess-b refused');
+  assert.strictEqual(rMain.embedRefused.secret, 1);
+  assert.strictEqual(rMain.embedding.fallback.reason, 'transport-error');
+  assert.strictEqual(rMain.embedding.fallback.phase, 'mid-run');
+
+  const mainRemoteText = mainStub.remoteSpaceInputs.slice(1).flat().join('\n');
+  assert.ok(!mainRemoteText.includes('DIRTY_MARKER'), 'dirty chunk must never reach remote space URL on fallback');
+  assert.ok(!mainRemoteText.includes('alice_c@example.com'), 'email must be masked for remote space URL');
+  assert.ok(!mainRemoteText.includes('AliceClient'), 'custom PII must be masked for remote space URL');
+  assert.ok(mainRemoteText.includes('sessC'));
+  assert.ok(mainRemoteText.includes('[EMAIL]'));
+  assert.ok(mainRemoteText.includes('[CUSTOM]'));
+
+  const rawStub = makePost();
+  const rRaw = await convindex.embedRaw(
+    ctx,
+    fastOpts({
+      alongsideMain: true,
+      embedUrl: localTransportUrl,
+      embedUrlFallback: true,
+      embedBatch: 1,
+      duty: 100,
+      post: rawStub.post,
+      residualCheck: stubResidual,
+      sleep: async () => {},
+    }),
+  );
+  assert.strictEqual(rRaw.ok, true, rRaw.error);
+  assert.strictEqual(rRaw.complete, false);
+  assert.strictEqual(rRaw.embedRefused.secret, 1);
+  assert.strictEqual(rRaw.fallback.reason, 'transport-error');
+  assert.strictEqual(rRaw.fallback.phase, 'mid-run');
+
+  const rawRemoteText = rawStub.remoteSpaceInputs.slice(1).flat().join('\n');
+  assert.ok(!rawRemoteText.includes('DIRTY_MARKER'), 'dirty raw chunk must never reach remote space URL on fallback');
+  assert.ok(!rawRemoteText.includes('AliceClient'), 'raw custom PII must be masked for remote space URL');
+  assert.ok(rawRemoteText.includes('sessC'));
+  assert.ok(rawRemoteText.includes('[CUSTOM]'));
+
+  const evs = ledger.query(ctx, { kind: 'ane.fallback' });
+  assert.strictEqual(evs.length, 2);
 });
