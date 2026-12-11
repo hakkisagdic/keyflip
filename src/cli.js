@@ -9709,7 +9709,7 @@ const CONV_USAGE = [
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
   '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
-  '       keyflip conv index --audit-embed-input [--layer main|raw] [--remote] [--sample N] [--json]   count secrets/PII masked and residual/gitleaks hits in embedding input (never prints text)',
+  '       keyflip conv index --audit-embed-input [--layer main|raw] [--remote] [--sample N] [--gitleaks-findings] [--json]   count secrets/PII masked and residual/gitleaks hits in embedding input (never prints text)',
   '                                     limits: person/company names are only masked when listed in conv.piiCustom; free-text secrets with no recognisable shape can still pass',
   '       keyflip conv index --pause | --resume   pause all GPU embedding (main and raw layers; lexical indexing still runs) / lift the pause',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
@@ -10987,6 +10987,11 @@ async function cmdConv(ctx, rest) {
           layer: layer,
           remote: remote,
           sample: sample.value,
+          gitleaksFindings: args.indexOf('--gitleaks-findings') !== -1,
+          onProgress: (p) =>
+            process.stderr.write(
+              'audit progress: ' + p.chunksChecked + ' chunks, ' + p.dirty + ' not clean, ' + p.gitleaks + ' gitleaks\n',
+            ),
         });
       } catch (e) {
         return fail((e && e.message) || String(e));
@@ -11033,6 +11038,24 @@ async function cmdConv(ctx, rest) {
                 (ruleKeys.length ? ' (' + ruleKeys.map((k) => k + '=' + r.gitleaks.byRule[k]).join(', ') + ')' : ''),
             ),
           );
+          (r.gitleaks.findings || []).forEach((f) => {
+            lines.push(
+              style.dim(
+                '    ' +
+                  f.ruleId +
+                  ' chunk=' +
+                  f.chunkId +
+                  ' key=' +
+                  (f.keyName || '-') +
+                  ' shape=' +
+                  f.shape +
+                  ' marker=' +
+                  (f.nearMarker ? 'yes' : 'no') +
+                  ' x' +
+                  f.count,
+              ),
+            );
+          });
         }
         lines.push(
           style.dim(

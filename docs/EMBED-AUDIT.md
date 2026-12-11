@@ -1,0 +1,38 @@
+# Embedding-input audit (`keyflip conv index --audit-embed-input`)
+
+The audit shows the exact text `embedInput()` would send to an embedding endpoint, after masking, and counts what
+is still wrong with it. It never prints chunk text.
+
+```
+keyflip conv index --audit-embed-input --layer raw --remote --json
+keyflip conv index --audit-embed-input --layer raw --remote --gitleaks-findings --json
+```
+
+- `--layer main|raw`: the layer to read. `--remote` simulates a non-loopback endpoint (PII masking on, dirty text refused).
+- `--sample N`: stop after N chunks. Leave it out to check the whole layer.
+- `--gitleaks-findings`: add a `gitleaks.findings` list. One row per rule, chunk, key name, shape and marker with a count.
+
+## Whole-layer runs
+
+The audit streams the chunk files one at a time. Masked text goes into batch files of about 8 MB in a 0700 temp
+directory; gitleaks (with `--redact`) runs on each batch, the file is deleted straight away, and the findings are
+reduced to the safe fields below. Memory and disk stay bounded, no raw gitleaks report is kept, and a progress line goes
+to stderr every five minutes. A stopped run leaves nothing behind; start it again from the beginning.
+
+## What a finding row holds
+
+| field | meaning |
+| --- | --- |
+| `ruleId` | the gitleaks rule, for example `generic-api-key` or `private-key` |
+| `chunkId` | `<conversation file>#<chunk number>` |
+| `keyName` | the name left of the assignment (`OPENAI_API_KEY`, `apiKey`), or `null` |
+| `shape` | one of `pem`, `sk-`, `ghp_`, `AKIA`, `xox`, `uuid`, `hex32`, `base64`, `other` |
+| `nearMarker` | a FAKE, EXAMPLE or placeholder marker sits within 80 characters |
+| `count` | how many findings share these fields |
+
+The value, any part of it, its length and any digest never appear. The output is safe to paste.
+
+## Pattern version
+
+`secretscan.PATTERN_VERSION` (now 3) is stored with every raw row. Rows with an older version are re-scrubbed in place
+before `--embed-raw` embeds them, so a new pattern reaches stored rows with no extra step.

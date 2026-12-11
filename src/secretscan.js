@@ -28,7 +28,7 @@
 const REDACTED = '«keyflip_redacted»';
 const SECRET_MARKER = '[REDACTED:secret]';
 /** @type {number} */
-const PATTERN_VERSION = 2; // Bump whenever SECRET_PATTERNS changes.
+const PATTERN_VERSION = 3; // Bump whenever SECRET_PATTERNS changes.
 
 /**
  * Build a case-insensitive regex fragment using character classes so callers that compile
@@ -170,6 +170,17 @@ const SECRET_PATTERNS = [
     label: 'private-key-block',
     re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
   }, // PEM private key block
+  {
+    // FAB-4806: a block split by a chunk boundary. (a) BEGIN header without END: header plus the base64 body that follows.
+    // Runs after the complete-block pattern, so a complete block is already masked and cannot match here.
+    label: 'private-key-header',
+    re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----(?:\s+(?:Proc-Type:[^\n]*|DEK-Info:[^\n]*|[A-Za-z0-9+/=]{16,}))*/,
+  },
+  {
+    // (b) the tail: base64 body lines that end in an END line whose BEGIN is in another chunk.
+    label: 'private-key-tail',
+    re: /(?<![^\n])(?:[A-Za-z0-9+/=]{16,}[ \t]*\r?\n)*[A-Za-z0-9+/=]*-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
+  },
   { label: 'anthropic-api-key', re: /sk-ant-[A-Za-z0-9_-]{16,}/ }, // Anthropic API key (incl. sk-ant-api03-…, admin)
   { label: 'openai-style-key', re: /sk-(?:proj|live|test)?-?[A-Za-z0-9]{20,}/ }, // OpenAI / Stripe-ish sk- keys
   { label: 'stripe-restricted-key', re: /rk_(?:live|test)_[A-Za-z0-9]{16,}/ }, // Stripe restricted key
@@ -235,6 +246,22 @@ const SECRET_PATTERNS = [
       return true;
     },
   }, // Generic credential assignment (key=val, entropy >= 3.5)
+  {
+    // FAB-4806: the ground gitleaks' generic-api-key rule covers beyond 'generic-api-key' above: the bare keyword
+    // `key`/`access`/`creds`, the separators `||`, `?=` and `>`, a newline or quote run before the value, and values
+    // of 10 to 15 characters. Only the value is matched; the entropy floor (3.5 bits) keeps prose and words out.
+    label: 'generic-assigned-secret',
+    re: /(?<=(?:access|auth|api|credentials?|creds|key|passw(?:or)?d|secret|token)[ \t\w.-]{0,20}["'\s]{0,3}(?:=>|:=|\|\||\?=|[=:>])[`'"\s=]{0,5})[A-Za-z0-9_.=-]{10,150}/i,
+    validate: function (match) {
+      if (/redacted|placeholder|changeme|your[_-]/i.test(match)) return false;
+      if (!/[0-9]/.test(match) || !/[A-Za-z]/.test(match)) return false;
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(match)) return false;
+      if (/\.(?:js|mjs|cjs|ts|tsx|jsx|json|jsonl|md|yml|yaml|env|py|go|rs|sh|txt|html|css|sql|log)$/i.test(match)) {
+        return false;
+      }
+      return shannonEntropy(match) >= 3.5;
+    },
+  }, // Wide generic credential assignment (entropy >= 3.5)
   { label: 'long-hex-secret', re: /\b[0-9a-fA-F]{40,}\b/, proseSkip: true }, // long hex secret (sha/hmac/hex token)
 ];
 
