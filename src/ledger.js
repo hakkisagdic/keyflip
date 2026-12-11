@@ -22,7 +22,6 @@ const KINDS = [
   'job.start',
   'job.wait',
   'job.exit',
-  'job.class',
   'job.stop',
   'job.critical.enter',
   'job.critical.leave',

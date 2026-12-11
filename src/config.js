@@ -704,20 +704,6 @@ SCHEMA['runner.maxJobs'] = {
   max: 512,
   help: "Maximum concurrent top-level runner jobs (0 = no ceiling; max 512). Counts running jobs that are neither nested (submitted with KEYFLIP_JOB_ID of a live job) nor --light; excess jobs wait for a slot. Takes effect on the runner's next pass, no restart.",
 };
-SCHEMA['runner.idleMinutes'] = {
-  type: 'float',
-  default: 15,
-  min: 0.01,
-  max: 1440,
-  help: 'Minutes over which a running job process group must use less than runner.idleCpuSec CPU seconds to become light. Takes effect on the next scheduling pass; never stops a job.',
-};
-SCHEMA['runner.idleCpuSec'] = {
-  type: 'float',
-  default: 2,
-  min: 0,
-  max: 86400,
-  help: 'CPU seconds used by a whole running job process group during runner.idleMinutes: below this it becomes light (lightBy idle); above this an idle-light job counts against runner.maxJobs again.',
-};
 SCHEMA['runner.lightPatterns'] = {
   type: 'string',
   default: '',
