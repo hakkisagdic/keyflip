@@ -9,10 +9,14 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { spawn as defaultSpawn } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const DEFAULT_PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_CHECK_INTERVAL_MS = 30000;
+const DEFAULT_DELEGATE_TIMEOUT_SEC = 120;
+const DELEGATE_TIMEOUT_MSG = 'keyflip could not answer in time with the updated code; retry the call';
+const DELEGATE_ERROR_MSG = 'keyflip is being updated on disk; retry the call in a moment';
 const CODE_DIRS = ['src', 'bin'];
 
 // Every MCP tool that returns or writes conversation, chunk, message, or keepsake text.
@@ -111,6 +115,7 @@ function createTracker(opts) {
   let startFingerprint = opts.disabled ? null : fingerprintTree(rootDir, { fs: fsApi });
   let stale = false;
   let staleSince = null;
+  let delegated = 0;
 
   function check(mode) {
     if (mode === 'off') {
@@ -145,18 +150,193 @@ function createTracker(opts) {
   }
 
   return {
+    rootDir: rootDir,
     startedAt: startedAt,
     check: check,
     status: status,
+    recordDelegation: function () {
+      delegated += 1;
+      return delegated;
+    },
+    delegatedCount: function () {
+      return delegated;
+    },
   };
+}
+
+function binPathFor(tracker) {
+  return path.join((tracker && tracker.rootDir) || DEFAULT_PACKAGE_ROOT, 'bin', 'keyflip.js');
+}
+
+function killChildPid(child, pid, signal, killFn) {
+  try {
+    if (typeof killFn === 'function') {
+      if (pid) killFn(pid, signal);
+    } else if (child && typeof child.kill === 'function') {
+      child.kill(signal);
+    } else if (typeof pid === 'number' && pid > 0) {
+      process.kill(pid, signal);
+    }
+  } catch {
+    /* ESRCH / already exited */
+  }
+}
+
+function parseChildResult(stdout) {
+  const trimmed = String(stdout || '').trim();
+  if (!trimmed || trimmed.indexOf('\n') !== -1) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.ok !== 'boolean') {
+    return null;
+  }
+  if (parsed.ok === true) {
+    return Array.isArray(parsed.content) ? parsed : null;
+  }
+  return typeof parsed.error === 'string' ? parsed : null;
+}
+
+/**
+ * Delegate one MCP tool call to a short-lived `keyflip mcp call` child process running the current
+ * code on disk. Tool name and arguments travel only via stdin JSON (never argv).
+ */
+function delegateCall(toolName, args, opts) {
+  opts = opts || {};
+  const spawnFn = opts.spawn || defaultSpawn;
+  const nowMs =
+    typeof opts.nowMs === 'function'
+      ? opts.nowMs
+      : function () {
+          return Date.now();
+        };
+  const timeoutMs =
+    typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_DELEGATE_TIMEOUT_SEC * 1000;
+  const graceKillMs = typeof opts.graceKillMs === 'number' && opts.graceKillMs >= 0 ? opts.graceKillMs : 2000;
+  const binPath = opts.binPath || binPathFor(null);
+  const childEnv = Object.assign({}, opts.env || process.env, { KEYFLIP_MCP_CHILD: '1' });
+  const startedMs = nowMs();
+
+  return new Promise(function (resolve) {
+    let child;
+    try {
+      child = spawnFn(process.execPath, [binPath, 'mcp', 'call'], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: childEnv,
+      });
+    } catch {
+      resolve({ outcome: 'error', pid: null, durationMs: Math.max(0, nowMs() - startedMs) });
+      return;
+    }
+
+    const pid = child && typeof child.pid === 'number' && child.pid > 0 ? child.pid : null;
+    const activeChildren = opts.activeChildren;
+    const entry = activeChildren
+      ? {
+          pid: pid,
+          kill: function (sig) {
+            killChildPid(child, pid, sig || 'SIGTERM', opts.kill);
+          },
+        }
+      : null;
+    if (activeChildren && entry) activeChildren.add(entry);
+
+    let settled = false;
+    let stdout = '';
+    let timer = null;
+    let graceTimer = null;
+
+    function cleanup() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      if (activeChildren && entry) activeChildren.delete(entry);
+    }
+
+    function finish(res) {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    }
+
+    if (child.stdout) {
+      child.stdout.on('data', function (chunk) {
+        stdout += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on('data', function () {
+        /* drain stderr so child never blocks on pipe buffer */
+      });
+    }
+
+    timer = setTimeout(function () {
+      timer = null;
+      if (activeChildren && entry) activeChildren.delete(entry);
+      killChildPid(child, pid, 'SIGTERM', opts.kill);
+      graceTimer = setTimeout(function () {
+        graceTimer = null;
+        killChildPid(child, pid, 'SIGKILL', opts.kill);
+      }, graceKillMs);
+      if (typeof graceTimer.unref === 'function') graceTimer.unref();
+      finish({ outcome: 'timeout', pid: pid, durationMs: Math.max(0, nowMs() - startedMs) });
+    }, timeoutMs);
+
+    child.on('error', function () {
+      cleanup();
+      finish({ outcome: 'error', pid: pid, durationMs: Math.max(0, nowMs() - startedMs) });
+    });
+
+    child.on('close', function (code) {
+      cleanup();
+      if (settled) return;
+      const durationMs = Math.max(0, nowMs() - startedMs);
+      if (code !== 0) {
+        finish({ outcome: 'error', pid: pid, durationMs: durationMs });
+        return;
+      }
+      const parsed = parseChildResult(stdout);
+      if (!parsed) {
+        finish({ outcome: 'error', pid: pid, durationMs: durationMs });
+        return;
+      }
+      finish({ outcome: 'ok', parsed: parsed, pid: pid, durationMs: durationMs });
+    });
+
+    if (child.stdin) {
+      child.stdin.on('error', function () {
+        /* ignore EPIPE if child exited early */
+      });
+      try {
+        child.stdin.write(JSON.stringify({ tool: toolName, arguments: args || {} }) + '\n');
+        child.stdin.end();
+      } catch {
+        /* close/error handler will settle */
+      }
+    }
+  });
 }
 
 export {
   DEFAULT_PACKAGE_ROOT,
   DEFAULT_CHECK_INTERVAL_MS,
+  DEFAULT_DELEGATE_TIMEOUT_SEC,
+  DELEGATE_TIMEOUT_MSG,
+  DELEGATE_ERROR_MSG,
   CONV_TEXT_TOOLS,
   isConvTextTool,
   fingerprintTree,
   staleNotice,
   createTracker,
+  binPathFor,
+  killChildPid,
+  delegateCall,
 };

@@ -129,6 +129,7 @@ import * as _runnermcp from './runnermcp.js';
 import * as _pools from './pools.js';
 import * as _switchgate from './switchgate.js';
 import * as _mcpstale from './mcpstale.js';
+import * as _ledger from './ledger.js';
 
 // Mutating tools all gate on confirm:true — the agent must ask the user first.
 function needConfirm(args) {
@@ -168,10 +169,22 @@ const MODULE_STARTED_AT_MS = Date.now();
 let _defaultStaleTracker = null;
 
 function readStaleMode(ctx) {
+  if (process.env.KEYFLIP_MCP_CHILD === '1') return 'off';
   try {
     return _config.get(ctx, 'mcp.staleCode');
   } catch {
-    return 'refuse';
+    return 'delegate';
+  }
+}
+
+function readDelegateTimeoutMs(ctx, opts) {
+  if (opts && typeof opts.delegateTimeoutMs === 'number' && opts.delegateTimeoutMs > 0) {
+    return opts.delegateTimeoutMs;
+  }
+  try {
+    return _config.get(ctx, 'mcp.staleDelegateTimeoutSec') * 1000;
+  } catch {
+    return _mcpstale.DEFAULT_DELEGATE_TIMEOUT_SEC * 1000;
   }
 }
 
@@ -402,7 +415,7 @@ const TOOLS = [
     name: 'keyflip_status',
     title: 'Active Claude account',
     description:
-      'Which Claude account is active on each surface (Claude Code CLI and the desktop app), plus `mcpServer` ({ startedAt, stale, staleSince }) freshness metadata. The CLI account is identified by its live token (identitySource token-cache / token-match / token-profile); the ~/.claude.json label is only a fallback (identitySource label), and labelMismatch=true means the label names another account. Read-only.',
+      'Which Claude account is active on each surface (Claude Code CLI and the desktop app), plus `mcpServer` ({ startedAt, stale, staleSince, delegated? }) freshness metadata. The CLI account is identified by its live token (identitySource token-cache / token-match / token-profile); the ~/.claude.json label is only a fallback (identitySource label), and labelMismatch=true means the label names another account. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     run: async function (ctx, _args, deps) {
@@ -7484,6 +7497,154 @@ function toolDescriptor(t) {
   };
 }
 
+async function executeTool(ctx, tool, args, deps) {
+  // Paywall gate (NO-OP unless KEYFLIP_LICENSING is enabled): map the tool to its tier + block if insufficient.
+  _license.requireForName(ctx, tool.name);
+  return tool.name === 'keyflip_status' ? await tool.run(ctx, args, deps) : await tool.run(ctx, args);
+}
+
+function rewriteDelegatedStatus(parsed, parentMcpServer) {
+  const nextContent = Array.isArray(parsed.content)
+    ? parsed.content.map(function (item) {
+        return item && typeof item === 'object' ? Object.assign({}, item) : item;
+      })
+    : [];
+  let parsedBody;
+  for (let i = 0; i < nextContent.length; i++) {
+    const item = nextContent[i];
+    if (item && item.type === 'text' && typeof item.text === 'string') {
+      try {
+        const obj = JSON.parse(item.text);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          obj.mcpServer = parentMcpServer;
+          item.text = JSON.stringify(obj, null, 2);
+          parsedBody = obj;
+          break;
+        }
+      } catch {
+        /* ignore non-JSON text item */
+      }
+    }
+  }
+  let structuredContent;
+  if (
+    parsed.structuredContent &&
+    typeof parsed.structuredContent === 'object' &&
+    !Array.isArray(parsed.structuredContent)
+  ) {
+    structuredContent = Object.assign({}, parsed.structuredContent, { mcpServer: parentMcpServer });
+  } else if (parsedBody !== undefined) {
+    structuredContent = parsedBody;
+  }
+  const out = { content: nextContent, isError: false };
+  if (structuredContent !== undefined) out.structuredContent = structuredContent;
+  return out;
+}
+
+function readAllUtf8(stream) {
+  return new Promise(function (resolve, reject) {
+    let data = '';
+    stream.on('data', function (chunk) {
+      data += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    });
+    stream.on('end', function () {
+      resolve(data);
+    });
+    stream.on('error', reject);
+  });
+}
+
+/**
+ * Single-call child entry point for `keyflip mcp call`. Reads `{ tool, arguments }` from stdin,
+ * runs the tool directly with stale checking and delegation disabled, and writes one JSON line
+ * to stdout. Any stray stdout writes while running the tool are redirected to stderr.
+ */
+async function callFromStdin(ctx, io) {
+  io = io || {};
+  const input = io.input || process.stdin;
+  const output = io.output || process.stdout;
+  const usingProcessStdout = output === process.stdout;
+  const origStdoutWrite = process.stdout.write;
+  const realStdoutWrite = usingProcessStdout
+    ? origStdoutWrite.bind(process.stdout)
+    : function (chunk) {
+        return output.write(chunk);
+      };
+
+  function writeLine(payload) {
+    realStdoutWrite(JSON.stringify(payload) + '\n');
+  }
+
+  if (usingProcessStdout) {
+    process.stdout.write = process.stderr.write.bind(process.stderr);
+  }
+  try {
+    let raw;
+    try {
+      raw = await readAllUtf8(input);
+    } catch (e) {
+      writeLine({ ok: false, error: (e && e.message) || String(e), isError: true });
+      if (!io.output) process.exitCode = 1;
+      return 1;
+    }
+
+    let req;
+    try {
+      req = JSON.parse(String(raw || '').trim());
+    } catch {
+      req = null;
+    }
+    const validArgs =
+      req &&
+      typeof req === 'object' &&
+      !Array.isArray(req) &&
+      typeof req.tool === 'string' &&
+      req.tool.length > 0 &&
+      (req.arguments === undefined ||
+        (req.arguments !== null && typeof req.arguments === 'object' && !Array.isArray(req.arguments)));
+    if (!validArgs) {
+      writeLine({
+        ok: false,
+        error: 'invalid request: expected JSON object { "tool": "<name>", "arguments": {...} }',
+        isError: true,
+      });
+      if (!io.output) process.exitCode = 1;
+      return 1;
+    }
+
+    const tool = TOOLS.filter(function (t) {
+      return t.name === req.tool;
+    })[0];
+    if (!tool) {
+      writeLine({ ok: false, error: 'unknown tool: ' + req.tool, isError: true });
+      return 0;
+    }
+
+    const disabledTracker = _mcpstale.createTracker({ disabled: true, startedAtMs: MODULE_STARTED_AT_MS });
+    try {
+      const result = await executeTool(ctx, tool, req.arguments || {}, { staleTracker: disabledTracker });
+      writeLine({
+        ok: true,
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        structuredContent: result,
+        isError: false,
+      });
+      return 0;
+    } catch (e) {
+      writeLine({
+        ok: false,
+        error: (e && e.message) || String(e),
+        isError: true,
+      });
+      return 0;
+    }
+  } finally {
+    if (usingProcessStdout) {
+      process.stdout.write = origStdoutWrite;
+    }
+  }
+}
+
 async function handle(ctx, msg, opts) {
   // A message without an id is a NOTIFICATION — the spec forbids replying to it,
   // whatever its method. Process nothing that needs a response and stay silent.
@@ -7522,13 +7683,78 @@ async function handle(ctx, msg, opts) {
       return respond({ tools: TOOLS.map(toolDescriptor) });
     case 'tools/call': {
       const params = msg.params || {};
-      const tool = TOOLS.filter(function (t) {
-        return t.name === params.name;
-      })[0];
-      if (!tool) return rpcError(-32602, 'unknown tool: ' + params.name);
+      const toolName = params.name;
+      if (typeof toolName !== 'string' || !toolName) {
+        return rpcError(-32602, 'unknown tool: ' + toolName);
+      }
       const staleMode = readStaleMode(ctx);
       const tracker = (opts && opts.staleTracker) || getDefaultTracker(staleMode === 'off');
       const staleState = tracker.check(staleMode);
+
+      if (staleState.stale && staleMode === 'delegate') {
+        const delegatedCount = typeof tracker.recordDelegation === 'function' ? tracker.recordDelegation() : 1;
+        const delRes = await _mcpstale.delegateCall(toolName, params.arguments || {}, {
+          binPath: _mcpstale.binPathFor(tracker),
+          spawn: opts && opts.spawn,
+          env: opts && opts.env,
+          timeoutMs: readDelegateTimeoutMs(ctx, opts),
+          graceKillMs: opts && opts.graceKillMs,
+          nowMs: opts && opts.nowMs,
+          kill: opts && opts.kill,
+          activeChildren: opts && opts.activeChildren,
+        });
+        _ledger.append(
+          ctx,
+          {
+            kind: 'mcp.staleDelegate',
+            tool: toolName,
+            surface: 'mcp',
+            pid: delRes.pid || undefined,
+            result: delRes.outcome,
+            reason: 'durationMs=' + Math.max(0, Math.round(delRes.durationMs)),
+          },
+          opts && typeof opts.nowMs === 'function' ? { nowMs: opts.nowMs() } : undefined,
+        );
+        if (delRes.outcome === 'timeout') {
+          return respond({
+            content: [{ type: 'text', text: _mcpstale.DELEGATE_TIMEOUT_MSG }],
+            isError: true,
+          });
+        }
+        if (delRes.outcome !== 'ok') {
+          return respond({
+            content: [{ type: 'text', text: _mcpstale.DELEGATE_ERROR_MSG }],
+            isError: true,
+          });
+        }
+        const parsed = delRes.parsed;
+        if (parsed.ok === false) {
+          if (typeof parsed.error === 'string' && parsed.error.indexOf('unknown tool: ') === 0) {
+            return rpcError(-32602, parsed.error);
+          }
+          return respond({
+            content: [{ type: 'text', text: parsed.error }],
+            isError: true,
+          });
+        }
+        if (toolName === 'keyflip_status' && !parsed.isError) {
+          const parentMcpServer = {
+            startedAt: staleState.startedAt,
+            stale: staleState.stale,
+            staleSince: staleState.staleSince,
+            delegated: delegatedCount,
+          };
+          return respond(rewriteDelegatedStatus(parsed, parentMcpServer));
+        }
+        const out = { content: parsed.content, isError: Boolean(parsed.isError) };
+        if (parsed.structuredContent !== undefined) out.structuredContent = parsed.structuredContent;
+        return respond(out);
+      }
+
+      const tool = TOOLS.filter(function (t) {
+        return t.name === toolName;
+      })[0];
+      if (!tool) return rpcError(-32602, 'unknown tool: ' + toolName);
       const notice = staleState.stale ? _mcpstale.staleNotice(staleState.startedAt) : null;
       if (notice && staleMode !== 'warn' && _mcpstale.isConvTextTool(tool.name)) {
         return respond({
@@ -7537,12 +7763,7 @@ async function handle(ctx, msg, opts) {
         });
       }
       try {
-        // Paywall gate (NO-OP unless KEYFLIP_LICENSING is enabled): map the tool to its tier + block if insufficient.
-        _license.requireForName(ctx, tool.name);
-        const result =
-          tool.name === 'keyflip_status'
-            ? await tool.run(ctx, params.arguments || {}, { staleTracker: tracker })
-            : await tool.run(ctx, params.arguments || {});
+        const result = await executeTool(ctx, tool, params.arguments || {}, { staleTracker: tracker });
         const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];
         if (notice) content.unshift({ type: 'text', text: notice });
         return respond({
@@ -7596,8 +7817,46 @@ function serve(ctx, io) {
       intervalMs: io.staleIntervalMs,
       fs: io.fs,
     });
-  const callOpts = { staleTracker: staleTracker };
+  const activeChildren = new Set();
+  const callOpts = {
+    staleTracker: staleTracker,
+    spawn: io.spawn,
+    env: io.env,
+    nowMs: io.nowMs,
+    delegateTimeoutMs: io.delegateTimeoutMs,
+    graceKillMs: io.graceKillMs,
+    kill: io.kill,
+    activeChildren: activeChildren,
+  };
   const rl = readline.createInterface({ input: input, terminal: false });
+  function killActiveChildren() {
+    activeChildren.forEach(function (entry) {
+      entry.kill('SIGTERM');
+    });
+  }
+  const onAbort = function () {
+    killActiveChildren();
+    rl.close();
+  };
+  const onSig = function (sig) {
+    killActiveChildren();
+    rl.close();
+    process.removeListener('SIGTERM', onSig);
+    process.removeListener('SIGINT', onSig);
+    try {
+      process.kill(process.pid, sig);
+    } catch {
+      /* ignore */
+    }
+  };
+  if (io.signal && typeof io.signal.addEventListener === 'function') {
+    if (io.signal.aborted) onAbort();
+    else io.signal.addEventListener('abort', onAbort, { once: true });
+  }
+  if (!io.input) {
+    process.on('SIGTERM', onSig);
+    process.on('SIGINT', onSig);
+  }
   let chain = Promise.resolve();
   // Safe write: a broken stdout must not throw into the queue and poison it.
   const send = function (obj) {
@@ -7637,9 +7896,19 @@ function serve(ctx, io) {
   });
   return new Promise(function (resolve) {
     rl.on('close', function () {
-      chain.then(resolve, resolve);
+      function done() {
+        if (io.signal && typeof io.signal.removeEventListener === 'function') {
+          io.signal.removeEventListener('abort', onAbort);
+        }
+        if (!io.input) {
+          process.removeListener('SIGTERM', onSig);
+          process.removeListener('SIGINT', onSig);
+        }
+        resolve();
+      }
+      chain.then(done, done);
     });
   });
 }
 
-export { serve, handle, TOOLS, PROTOCOL_VERSION };
+export { serve, handle, callFromStdin, TOOLS, PROTOCOL_VERSION };
