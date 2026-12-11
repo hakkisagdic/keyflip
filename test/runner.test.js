@@ -2797,12 +2797,37 @@ test('FAB-3651 review: run light on an idle-demoted job pins it as manual, so a 
     assert.strictEqual(classes.length, 2);
     assert.strictEqual(classes[1].reason, 'manual');
 
-    nowMs += 60 * 1000;
-    cpuSec[holder.pid] = 110;
-    await until(() => captured[holder.pid] === 110, 3000, 'busy CPU sample after the pin');
+    // A pinned job is no longer measured: an idle pass over it with a busy CPU reading makes no ps call and counts
+    // nothing (checked directly, so the result does not depend on the serve loop's timing under load).
     nowMs += 60 * 1000;
     cpuSec[holder.pid] = 120;
-    await until(() => captured[holder.pid] === 120, 3000, 'second busy CPU sample after the pin');
+    let psCalls = 0;
+    const pass = await runner.checkIdle(
+      ctx,
+      {},
+      {
+        ids: [holder.id],
+        deps: {
+          nowMs: () => nowMs,
+          ps: () => {
+            psCalls++;
+            return [
+              {
+                pid: holder.pid,
+                ppid: 1,
+                pgid: holder.pid,
+                etime: '1:00:00',
+                ageSec: 3600,
+                cpuSec: 120,
+                command: 'sleep',
+              },
+            ];
+          },
+        },
+      },
+    );
+    assert.deepStrictEqual(pass, { demoted: 0, counted: 0 });
+    assert.strictEqual(psCalls, 0);
     const after = runner.readJob(ctx, holder.id);
     assert.strictEqual(after.light, true, 'a manually pinned job is not counted again by CPU');
     assert.strictEqual(after.lightBy, 'manual');
