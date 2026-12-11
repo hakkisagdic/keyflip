@@ -2742,6 +2742,76 @@ test('FAB-3651 AC1: fake process CPU demotes an idle group, admits a waiter, and
   }
 });
 
+test('FAB-3651 review: run light on an idle-demoted job pins it as manual, so a CPU burst does not count it again', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 1);
+  config.set(ctx, 'runner.idleMinutes', 15);
+  config.set(ctx, 'runner.idleCpuSec', 2);
+  const fake = makeFakeSpawn();
+  let nowMs = Date.UTC(2026, 11, 11, 12, 0, 0);
+  const cpuSec = Object.create(null);
+  const captured = Object.create(null);
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, {
+    pollMs: 25,
+    idleSampleEveryMs: 0,
+    handleSignals: false,
+    signal: ac.signal,
+    spawn: fake.spawn,
+    deps: {
+      nowMs: () => nowMs,
+      pidAlive: (pid) => !!cpuSec[pid],
+      groupAlive: (pgid) => !!cpuSec[pgid],
+      ps: () =>
+        fake.spawned.map((c) => {
+          if (typeof cpuSec[c.pid] === 'number') captured[c.pid] = cpuSec[c.pid];
+          return {
+            pid: c.pid,
+            ppid: 1,
+            pgid: c.pid,
+            etime: '1:00:00',
+            ageSec: 3600,
+            cpuSec: cpuSec[c.pid],
+            command: 'sleep',
+          };
+        }),
+    },
+  });
+  try {
+    const holder = await runner.submit(
+      ctx,
+      { owner: 'script:idle', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: nowMs, waitMs: 2000 },
+    );
+    cpuSec[holder.pid] = 100;
+    await until(() => captured[holder.pid] === 100, 3000, 'initial cumulative CPU sample');
+    nowMs += 15 * 60 * 1000;
+    cpuSec[holder.pid] = 101.9;
+    await until(() => runner.readJob(ctx, holder.id).lightBy === 'idle', 3000, 'idle demotion');
+
+    const pinned = runner.setLight(ctx, holder.id, true);
+    assert.strictEqual(pinned.light, true);
+    assert.strictEqual(pinned.lightBy, 'manual');
+    assert.strictEqual(pinned.flags['idle-light'], undefined);
+    const classes = ledger.query(ctx, { job: holder.id, kind: 'job.class' });
+    assert.strictEqual(classes.length, 2);
+    assert.strictEqual(classes[1].reason, 'manual');
+
+    nowMs += 60 * 1000;
+    cpuSec[holder.pid] = 110;
+    await until(() => captured[holder.pid] === 110, 3000, 'busy CPU sample after the pin');
+    nowMs += 60 * 1000;
+    cpuSec[holder.pid] = 120;
+    await until(() => captured[holder.pid] === 120, 3000, 'second busy CPU sample after the pin');
+    const after = runner.readJob(ctx, holder.id);
+    assert.strictEqual(after.light, true, 'a manually pinned job is not counted again by CPU');
+    assert.strictEqual(after.lightBy, 'manual');
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});
+
 test('FAB-3651 AC1: a busy group is never demoted and an incomplete or unavailable CPU window stays counted', async function () {
   const ctx = makeCtx();
   config.set(ctx, 'runner.idleMinutes', 15);
@@ -3320,10 +3390,14 @@ test('FAB-3895: checkIdle and checkFlags share one narrow async ps call within t
     },
   });
   try {
-    await until(() => {
-      const r = runner.readJob(ctx, job.id);
-      return r && r.orphanStopAt;
-    }, 3000, 'checkFlags scheduled orphanStopAt using shared ps table');
+    await until(
+      () => {
+        const r = runner.readJob(ctx, job.id);
+        return r && r.orphanStopAt;
+      },
+      3000,
+      'checkFlags scheduled orphanStopAt using shared ps table',
+    );
     await sleep(60);
     assert.strictEqual(psCalls, 1, 'checkIdle and checkFlags shared a single ps call in the same minute');
   } finally {

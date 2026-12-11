@@ -564,11 +564,14 @@ function flagIdleLight(rec, deps) {
 }
 
 function reclassRunning(ctx, id, light, by, deps, opts) {
-  let rec = null;
   let changed = false;
+  let rec;
   try {
     rec = updateJob(ctx, id, function (r) {
-      if (r.state !== 'running' || !!r.light === light) return r;
+      // `run light` on a job the runner made light for idleness pins it: lightBy becomes manual, so a later CPU burst
+      // does not count it again.
+      const pinIdle = light && by === 'manual' && r.light && r.lightBy === 'idle';
+      if (r.state !== 'running' || (!!r.light === light && !pinIdle)) return r;
       if (opts && opts.onlyIfIdleLight && r.lightBy !== 'idle') return r;
       r.light = light;
       r.lightBy = by;
@@ -2469,11 +2472,7 @@ async function fetchCpuSampleRaw(deps, timeoutMs, signal) {
       return sampleFromValue(raced.value, false);
     }
     const runFn =
-      typeof deps.runAsync === 'function'
-        ? deps.runAsync
-        : typeof deps.run === 'function'
-          ? deps.run
-          : execRunAsync;
+      typeof deps.runAsync === 'function' ? deps.runAsync : typeof deps.run === 'function' ? deps.run : execRunAsync;
     const raw = runFn('ps', CPU_PS_ARGS.slice(), undefined, { timeoutMs: timeoutMs });
     const raced = await raceTimeout(raw, timeoutMs, signal);
     if (raced.timedOut) return null;
