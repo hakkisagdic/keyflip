@@ -714,17 +714,32 @@ test('FAB-3801: waitingAhead reads the queue, a parked job carries its slot coun
     return c;
   };
   const alive = { pidAlive: () => true, groupAlive: () => true, ps: [] };
-  // pollMs 5 s: only the queue watcher can pick a request up within the timings below. All three timings scale
-  // together with the machine's load (FAB-3681), so the test still tells the watcher from the tick when it is busy.
-  const k = slow();
+  // The queue watcher is injected: real file events can lag by many seconds on a loaded machine (that made this
+  // test flaky). The tick is 60 s, so only the watcher callback can pick a request up within the bound below.
+  let onEvent = null;
+  let closed = false;
+  const fakeWatch = function (_dir, cb) {
+    onEvent = cb;
+    return {
+      close() {
+        closed = true;
+      },
+    };
+  };
   const srv = runner.serve(ctx, {
-    pollMs: 5000 * k,
+    pollMs: 60000,
     handleSignals: false,
     signal: ac.signal,
     spawn: fakeSpawn,
     deps: alive,
+    watch: fakeWatch,
   });
+  const pump = setInterval(function () {
+    if (onEvent) onEvent('rename', 'request');
+  }, 50);
+  const k = slow();
   try {
+    assert.strictEqual(typeof onEvent, 'function', 'serve armed the queue watcher');
     const t = Date.now();
     const first = await runner.submit(
       ctx,
@@ -742,16 +757,15 @@ test('FAB-3801: waitingAhead reads the queue, a parked job carries its slot coun
       { owner: 'claude:c', cmd: ['sleep', '60'], cwd: ctx.home },
       { deps: alive, waitMs: 4000 * k },
     );
-    assert.ok(
-      Date.now() - t < 3500 * k,
-      'picked up by the queue watcher, not the ' + 5 * k + ' s tick: ' + (Date.now() - t) + ' ms',
-    );
+    assert.ok(Date.now() - t < 3500 * k, 'picked up through the queue watcher: ' + (Date.now() - t) + ' ms');
     assert.strictEqual(second.state, 'waiting');
     assert.deepStrictEqual(second.waitSlots, { used: 1, max: 1 });
     assert.strictEqual(runner.waitingAhead(ctx, second.id), 0);
     assert.strictEqual(runner.waitingAhead(ctx, third.id), 1);
   } finally {
+    clearInterval(pump);
     ac.abort();
     await srv;
   }
+  assert.ok(closed, 'the watcher is closed when the runner stops');
 });

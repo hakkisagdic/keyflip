@@ -1382,7 +1382,10 @@ function serve(ctx, opts) {
     const iv = setInterval(tick, pollMs);
     let watcher = null;
     try {
-      watcher = fs.watch(queueDir(ctx), function () {
+      // opts.watch: test seam (same signature as fs.watch); file events can lag by many seconds on a loaded
+      // machine, and the tick still drains the queue when they do.
+      const watchFn = typeof opts.watch === 'function' ? opts.watch : fs.watch;
+      watcher = watchFn(queueDir(ctx), function () {
         // One drain for a burst of events (a request is a temp write plus a rename; the runner's own removals
         // fire too).
         queueDirty = true;
