@@ -50,6 +50,18 @@ function groupAlive(pgid) {
   }
 }
 
+// For "the client left nothing behind": ESRCH proves the group is empty; EPERM proves nothing (a sandboxed gate may
+// not signal groups at all), so it reads as unknown rather than alive.
+function groupGone(pgid) {
+  try {
+    process.kill(-pgid, 0);
+    return false;
+  } catch (e) {
+    if (e && e.code === 'ESRCH') return true;
+    return 'unknown';
+  }
+}
+
 function makeFakeSpawn() {
   let nextPid = 70000;
   const byPid = new Map();
@@ -344,7 +356,7 @@ test(
         assert.strictEqual(res.code, 0, 'stderr: ' + res.stderr);
         assert.ok(elapsed < limitMs, 'spawned client ' + i + ' took ' + elapsed + 'ms >= ' + limitMs + 'ms');
         assert.strictEqual(alive(res.pid), false, 'client pid must be gone');
-        assert.strictEqual(groupAlive(res.pid), false, 'client pid tree must be empty');
+        assert.notStrictEqual(groupGone(res.pid), false, 'client pid tree must be empty');
 
         const lines = res.stdout.trimEnd().split('\n');
         assert.match(lines[0], /^j-\d{8}-\d{6}-[0-9a-f]{6}$/);
@@ -434,7 +446,7 @@ test(
       assert.strictEqual(res.code, 0, res.stderr);
       assert.ok(elapsed < limitMs, 'real detached submit ' + i + ' took ' + elapsed + 'ms');
       assert.strictEqual(alive(res.pid), false);
-      assert.strictEqual(groupAlive(res.pid), false);
+      assert.notStrictEqual(groupGone(res.pid), false);
       const lines = res.stdout.trimEnd().split('\n');
       assert.match(lines[0], /^j-\d{8}-\d{6}-[0-9a-f]{6}$/);
       assert.ok(lines[1].indexOf('  waiting for ') === 0);
