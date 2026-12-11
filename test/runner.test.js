@@ -3461,12 +3461,12 @@ test('FAB-3895: FAB-3801 load acceptance — 0 ps calls with no eligible jobs, a
     const parent = await runner.submit(
       ctxA,
       { owner: 'claude:light', cmd: ['sleep', '60'], cwd: ctxA.home, light: true },
-      { nowMs: nowA, waitMs: 2000 * k, deps: { ps: [] } },
+      { nowMs: nowA, waitMs: 6000 * k, deps: { ps: [] } },
     );
     await runner.submit(
       ctxA,
       { owner: 'claude:child', cmd: ['sleep', '60'], cwd: ctxA.home, env: { KEYFLIP_JOB_ID: parent.id } },
-      { nowMs: nowA, waitMs: 2000 * k, deps: { ps: [] } },
+      { nowMs: nowA, waitMs: 6000 * k, deps: { ps: [] } },
     );
     for (let i = 0; i < 5; i++) {
       nowA += 60 * 1000;

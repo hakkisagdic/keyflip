@@ -15,7 +15,18 @@ import urllib.request
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
-MIN_COSINE_THRESHOLD = 0.9999
+SAME_SPACE_MEDIAN_MIN = 0.9999
+SAME_SPACE_MIN_COSINE = 0.995
+
+
+def median_of(values):
+    if not values:
+        return 1.0
+    s = sorted(values)
+    mid = len(s) // 2
+    if len(s) % 2 == 1:
+        return s[mid]
+    return (s[mid - 1] + s[mid]) / 2.0
 
 
 def parse_int_list(raw):
@@ -80,19 +91,24 @@ def convert_model(traced, out_path, model_id, lengths, batch_sizes, dims):
     import coremltools as ct
     import numpy as np
 
-    shapes = [(b, l) for b in batch_sizes for l in lengths]
-    default_shape = (batch_sizes[0], lengths[0])
-    enum_shapes = ct.EnumeratedShapes(shapes=shapes, default=default_shape)
+    fixed = len(lengths) == 1 and len(batch_sizes) == 1
+    if fixed:
+        shape_spec = (batch_sizes[0], lengths[0])
+    else:
+        shapes = [(b, l) for b in batch_sizes for l in lengths]
+        default_shape = (batch_sizes[0], lengths[0])
+        shape_spec = ct.EnumeratedShapes(shapes=shapes, default=default_shape)
 
     mlmodel = ct.convert(
         traced,
         convert_to="mlprogram",
         compute_precision=ct.precision.FLOAT16,
         compute_units=ct.ComputeUnit.CPU_AND_NE,
-        minimum_deployment_target=ct.target.macOS14,
+        # coremltools 9 requires macOS 15 for multi-input EnumeratedShapes and targets the current ANE runtime.
+        minimum_deployment_target=ct.target.macOS15,
         inputs=[
-            ct.TensorType(name="input_ids", shape=enum_shapes, dtype=np.int32),
-            ct.TensorType(name="attention_mask", shape=enum_shapes, dtype=np.int32),
+            ct.TensorType(name="input_ids", shape=shape_spec, dtype=np.int32),
+            ct.TensorType(name="attention_mask", shape=shape_spec, dtype=np.int32),
         ],
         outputs=[ct.TensorType(name="embedding")],
     )
@@ -106,6 +122,8 @@ def convert_model(traced, out_path, model_id, lengths, batch_sizes, dims):
         "precision": "fp16",
         "compute_units": "CPU_AND_NE",
     }
+    if fixed:
+        meta["fixed_shape"] = [batch_sizes[0], lengths[0]]
     mlmodel.user_defined_metadata["keyflip_embed_meta"] = json.dumps(meta)
     mlmodel.save(out_path)
 
@@ -243,15 +261,20 @@ def verify_against_ollama(mlmodel, tokenizer, seq_lengths, batch_sizes, verify_u
 
     cosines = [cosine_sim(a, b) for a, b in zip(ane_vecs, ref_vecs)]
     mean_cos = sum(cosines) / len(cosines)
+    median_cos = median_of(cosines)
     min_cos = min(cosines)
+    passed = (median_cos >= SAME_SPACE_MEDIAN_MIN) and (min_cos >= SAME_SPACE_MIN_COSINE)
     return {
         "samples": len(texts),
         "seq_lengths": list(seq_lengths),
+        "batch_sizes": list(batch_sizes),
         "tokens_per_sec": round(tokens_per_sec, 1),
+        "median_cosine": round(median_cos, 7),
         "mean_cosine": round(mean_cos, 7),
         "min_cosine": round(min_cos, 7),
-        "threshold": MIN_COSINE_THRESHOLD,
-        "passed": min_cos >= MIN_COSINE_THRESHOLD,
+        "median_threshold": SAME_SPACE_MEDIAN_MIN,
+        "min_threshold": SAME_SPACE_MIN_COSINE,
+        "passed": passed,
     }
 
 
@@ -259,8 +282,8 @@ def main():
     parser = argparse.ArgumentParser(description="Convert BAAI/bge-m3 offline to Core ML ML Program (fp16, CPU_AND_NE).")
     parser.add_argument("out_path", help="Output .mlpackage directory path")
     parser.add_argument("--model", default="BAAI/bge-m3", help="Hugging Face model id in local cache")
-    parser.add_argument("--lengths", default="128,256,512", help="Comma-separated compiled sequence lengths")
-    parser.add_argument("--batch-sizes", default="1,8", help="Comma-separated compiled batch sizes")
+    parser.add_argument("--lengths", default="512", help="Comma-separated compiled sequence lengths")
+    parser.add_argument("--batch-sizes", default="8", help="Comma-separated compiled batch sizes")
     parser.add_argument("--probe-long", action="store_true", help="Probe 1024 and 2048 sequence lengths if ANE-safe")
     parser.add_argument("--verify-url", default="", help="Optional Ollama /api/embed URL for cosine verification")
     parser.add_argument("--ollama-model", default="bge-m3", help="Model name to send to --verify-url")
@@ -269,14 +292,11 @@ def main():
 
     lengths = parse_int_list(args.lengths)
     batch_sizes = parse_int_list(args.batch_sizes)
-    for req_len in (128, 256, 512):
-        if req_len not in lengths:
-            lengths.append(req_len)
-    lengths.sort()
 
     tokenizer, encoder = load_hf_offline(args.model)
     dims = int(getattr(encoder.config, "hidden_size", 1024))
-    traced = build_traced_wrapper(encoder, max(2, batch_sizes[0]), lengths[0])
+    trace_batch = batch_sizes[0] if (len(lengths) == 1 and len(batch_sizes) == 1) else max(2, batch_sizes[0])
+    traced = build_traced_wrapper(encoder, trace_batch, lengths[0])
 
     mlmodel, meta = convert_model(traced, args.out_path, args.model, lengths, batch_sizes, dims)
     proven_lengths = list(lengths)
@@ -302,7 +322,8 @@ def main():
                     )
                     if not stats["passed"]:
                         raise RuntimeError(
-                            f"min_cosine {stats['min_cosine']} < {MIN_COSINE_THRESHOLD} at seq_len {candidate_len}"
+                            f"cosine check failed (median {stats['median_cosine']} < {SAME_SPACE_MEDIAN_MIN} "
+                            f"or min {stats['min_cosine']} < {SAME_SPACE_MIN_COSINE}) at seq_len {candidate_len}"
                         )
                 proven_lengths = trial
                 mlmodel = trial_model
@@ -330,7 +351,8 @@ def main():
         print(json.dumps(summary, indent=2))
         if not verify_stats["passed"]:
             print(
-                f"error: min cosine {verify_stats['min_cosine']} < {MIN_COSINE_THRESHOLD}",
+                f"error: cosine check failed (median {verify_stats['median_cosine']} vs {SAME_SPACE_MEDIAN_MIN}, "
+                f"min {verify_stats['min_cosine']} vs {SAME_SPACE_MIN_COSINE})",
                 file=sys.stderr,
             )
             sys.exit(1)

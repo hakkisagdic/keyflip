@@ -10,6 +10,7 @@ const lib = require('./lib');
 let statusItem = null;
 let outChannel = null; // created once, reused (creating one per call would leak channels)
 let accountsProvider = null; // the sidebar tree of accounts
+let sessionsProvider = null; // the sidebar tree of sessions for the current workspace
 
 // Sidebar tree: one row per saved account (active flagged), click a row to switch to it.
 function AccountsProvider() {
@@ -29,6 +30,46 @@ function AccountsProvider() {
     getChildren: async function () {
       try { return lib.accountTreeItems(await runJson(['list'])); }
       catch (e) { return []; }
+    },
+  };
+}
+
+function workspaceCwd() {
+  const folders = vscode.workspace.workspaceFolders || [];
+  return folders.length ? folders[0].uri.fsPath : null;
+}
+
+// Sidebar tree: Claude Code sessions recorded for the current workspace folder (metadata only).
+function SessionsProvider() {
+  const emitter = new vscode.EventEmitter();
+  return {
+    onDidChangeTreeData: emitter.event,
+    refresh: function () {
+      emitter.fire();
+    },
+    getTreeItem: function (row) {
+      const item = new vscode.TreeItem(row.label);
+      if (row.id) item.id = row.id;
+      item.description = row.description;
+      item.tooltip = row.tooltip;
+      item.iconPath = new vscode.ThemeIcon(row.orphan ? 'warning' : row.live ? 'pulse' : 'comment-discussion');
+      item.contextValue = 'keyflipSession';
+      return item;
+    },
+    getChildren: function () {
+      const cwd = workspaceCwd();
+      if (!cwd) return Promise.resolve([]);
+      return new Promise(function (resolve) {
+        cp.execFile(
+          keyflipBin(),
+          ['sessions', '--here', '--json'],
+          { cwd: cwd, timeout: 20000 },
+          function (err, stdout) {
+            if (err) return resolve([]);
+            resolve(lib.sessionTreeItems(lib.parseJson(stdout)));
+          },
+        );
+      });
     },
   };
 }
@@ -74,6 +115,7 @@ async function refreshStatus() {
   }
   statusItem.show();
   if (accountsProvider) accountsProvider.refresh();
+  if (sessionsProvider) sessionsProvider.refresh();
 }
 
 async function switchAccount() {
@@ -174,11 +216,29 @@ function activate(context) {
   context.subscriptions.push(vscode.commands.registerCommand('keyflip.switchTo', function (name, display) { return performSwitch(name, display); }));
   context.subscriptions.push(vscode.commands.registerCommand('keyflip.rebind', rebindSession));
   context.subscriptions.push(vscode.commands.registerCommand('keyflip.refresh', refreshStatus));
+  context.subscriptions.push(
+    vscode.commands.registerCommand('keyflip.refreshSessions', function () {
+      if (sessionsProvider) sessionsProvider.refresh();
+    }),
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand('keyflip.rebindSession', function () {
+      return vscode.commands.executeCommand('keyflip.rebind');
+    }),
+  );
   context.subscriptions.push(vscode.commands.registerCommand('keyflip.dashboard', openDashboard));
   context.subscriptions.push(vscode.commands.registerCommand('keyflip.status', function () { return showStatus(context); }));
   // Sidebar tree of accounts (Explorer view).
   accountsProvider = AccountsProvider();
   context.subscriptions.push(vscode.window.registerTreeDataProvider('keyflipAccounts', accountsProvider));
+  // Sidebar tree of Claude sessions for the active workspace folder (Explorer view).
+  sessionsProvider = SessionsProvider();
+  context.subscriptions.push(vscode.window.registerTreeDataProvider('keyflipSessions', sessionsProvider));
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(function () {
+      if (sessionsProvider) sessionsProvider.refresh();
+    }),
+  );
   refreshStatus();
   const timer = setInterval(refreshStatus, 60000);
   context.subscriptions.push({ dispose: function () { clearInterval(timer); } });

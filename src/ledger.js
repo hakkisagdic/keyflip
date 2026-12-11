@@ -57,6 +57,7 @@ const KINDS = [
   'agent.summary',
   'proxy.park',
   'mcp.staleDelegate',
+  'ane.fallback',
   'pool.parked',
   'pool.reset',
 ];

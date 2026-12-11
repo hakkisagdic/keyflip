@@ -2231,7 +2231,7 @@ const TOOLS = [
     name: 'keyflip_conv_status',
     title: 'Conversation index status',
     description:
-      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
+      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), embedUrlStats, searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -2313,6 +2313,11 @@ const TOOLS = [
           type: 'string',
           description:
             'Per-run transport embedding URL for embed_only runs (verified against the space URL before writing; keeps the configured space hash).',
+        },
+        embed_url_fallback: {
+          type: 'boolean',
+          description:
+            'When embed_url fails the same-space check or errors during the run, fall back to the configured space URL instead of failing (requires embed_url).',
         },
         shard: {
           type: 'string',
@@ -2406,9 +2411,11 @@ const TOOLS = [
       const embedOnly = !!args.embed_only;
       const embed = embedOnly || !!args.embed;
       const embedUrl = args.embed_url ? String(args.embed_url) : null;
+      const embedUrlFallback = !!args.embed_url_fallback;
       const shard = args.shard ? String(args.shard) : null;
       const holdFiles = Array.isArray(args.hold_files) ? args.hold_files.map(String) : [];
       if ((embedUrl || shard) && !embedOnly) throw new Error('embed_url and shard require embed_only=true');
+      if (embedUrlFallback && !embedUrl) throw new Error('embed_url_fallback requires embed_url');
       if (holdFiles.length && !embed) throw new Error('hold_files requires embed=true or embed_only=true');
       const report = await _convindex.build(ctx, {
         apps: f.apps,
@@ -2416,6 +2423,7 @@ const TOOLS = [
         embed: embed,
         embedOnly: embedOnly,
         embedUrl: embedUrl,
+        embedUrlFallback: embedUrlFallback,
         shard: shard,
         holdFiles: holdFiles,
         embedPauseMs: pauseMs,

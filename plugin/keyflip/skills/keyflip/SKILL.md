@@ -45,7 +45,7 @@ keyflip list --json            # accounts + cliCaptured/appCaptured/activeCli/ac
 keyflip list --usage --json    # + usage {fiveHour:{pct},sevenDay:{pct}}, usageStatus, headroomPct
 ```
 
-For `usageStatus` sentinels, `headroomPct`, and desktop-app live-session vs saved-capture caveats (including post-update sign-out), read [references/status.md](references/status.md).
+Details (`usageStatus`, `headroomPct`, desktop capture caveats): [references/status.md](references/status.md).
 
 ## Switching (get consent first)
 
@@ -62,7 +62,9 @@ Inside an active Claude Code conversation, prefer `--force` (in-place): the
 session continues on the new account without closing anything. Use `--restart`
 only when the user also wants the desktop app moved — it closes the app.
 
-Always run `keyflip <name> --dry-run` (MCP: `keyflip_switch_plan`) before asking for consent, and check `verified` in the result afterward. For `--only`, `--browser`, `--rollback-on-fail`, `next-available`, Desktop↔CLI tug-of-war, and `--restart` read-back details, read [references/switching.md](references/switching.md).
+Run `keyflip <name> --dry-run` (MCP: `keyflip_switch_plan`) before asking for consent and check `verified` afterward. Flags, tug-of-war, and read-back: [references/switching.md](references/switching.md).
+
+Alfred launcher: `keyflip launcher alfred [--query <text>]` (read-only JSON) and `--run <name>` / `--next` (in-place switch, never closes apps).
 
 ## When the user hits a rate limit
 
