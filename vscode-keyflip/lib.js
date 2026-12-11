@@ -76,4 +76,108 @@ function mismatch(status) {
   return !!(cli && app && cli !== app);
 }
 
-module.exports = { parseJson: parseJson, quotaLabel: quotaLabel, statusView: statusView, accountItems: accountItems, accountTreeItems: accountTreeItems, mismatch: mismatch };
+// Strip HTML/XML tags, Markdown links/emphasis/headings, newlines, and control chars so a
+// session title renders safely as a single plain line in the VS Code tree.
+function sanitizeLabel(text) {
+  if (typeof text !== 'string') return '';
+  let s = text
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[`*_~]+/g, function (m, offset, str) {
+      if (
+        m === '_' &&
+        offset > 0 &&
+        offset + 1 < str.length &&
+        /\w/.test(str[offset - 1]) &&
+        /\w/.test(str[offset + 1])
+      ) {
+        return '_';
+      }
+      return '';
+    })
+    .replace(/^\s*#+\s*/gm, '');
+  let clean = '';
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    clean += code < 32 || code === 127 ? ' ' : s[i];
+  }
+  s = clean.replace(/\s+/g, ' ').trim();
+  return s.length > 120 ? s.slice(0, 119) + '…' : s;
+}
+
+function relativeTime(iso, nowMs) {
+  if (typeof iso !== 'string' || !iso) return '';
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return '';
+  const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const diffSec = Math.max(0, Math.floor((now - ms) / 1000));
+  if (diffSec < 60) return 'just now';
+  if (diffSec < 3600) return Math.floor(diffSec / 60) + 'm ago';
+  if (diffSec < 86400) return Math.floor(diffSec / 3600) + 'h ago';
+  if (diffSec < 86400 * 30) return Math.floor(diffSec / 86400) + 'd ago';
+  if (diffSec < 86400 * 365) return Math.floor(diffSec / (86400 * 30)) + 'mo ago';
+  return Math.floor(diffSec / (86400 * 365)) + 'y ago';
+}
+
+function formatSize(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return Math.round(bytes) + ' B';
+  if (bytes < 1024 * 1024) {
+    return (bytes < 10 * 1024 ? (bytes / 1024).toFixed(1) : String(Math.round(bytes / 1024))) + ' KB';
+  }
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+// Tree-view rows from `keyflip sessions --here --json` — metadata only (never conversation preview).
+function sessionTreeItems(data, nowMs) {
+  if (!data || !Array.isArray(data.sessions)) return [];
+  return data.sessions
+    .filter(function (s) {
+      return !!(s && typeof s === 'object');
+    })
+    .map(function (s) {
+      const id = typeof s.sessionId === 'string' ? s.sessionId.trim() : '';
+      const shortId = id ? id.slice(0, 8) : '(unknown)';
+      const cleanTitle = sanitizeLabel(s.title);
+      const label = cleanTitle || shortId;
+      const rel = relativeTime(s.mtime, nowMs);
+      const size = formatSize(s.sizeBytes);
+      const descParts = [];
+      if (rel) descParts.push(rel);
+      if (size) descParts.push(size);
+      const description = descParts.join(' · ');
+      const tooltipLines = [];
+      if (cleanTitle) {
+        tooltipLines.push(cleanTitle);
+        if (id) tooltipLines.push('Session: ' + id);
+      } else {
+        tooltipLines.push('Session: ' + (id || '(unknown)'));
+      }
+      if (typeof s.cwd === 'string' && s.cwd) tooltipLines.push('Folder: ' + s.cwd);
+      if (typeof s.mtime === 'string' && s.mtime) {
+        tooltipLines.push('Updated: ' + s.mtime + (rel ? ' (' + rel + ')' : ''));
+      }
+      if (size) tooltipLines.push('Size: ' + size);
+      if (s.orphan) tooltipLines.push('Status: folder missing (use Rebind to this folder)');
+      else if (s.staleCwd) tooltipLines.push('Status: live (stale folder path)');
+      else if (s.live) tooltipLines.push('Status: live' + (s.liveReason ? ' (' + s.liveReason + ')' : ''));
+      return {
+        id: id,
+        label: label,
+        description: description,
+        tooltip: tooltipLines.join('\n'),
+        orphan: !!s.orphan,
+        live: !!s.live,
+      };
+    });
+}
+
+module.exports = {
+  parseJson: parseJson,
+  quotaLabel: quotaLabel,
+  statusView: statusView,
+  accountItems: accountItems,
+  accountTreeItems: accountTreeItems,
+  mismatch: mismatch,
+  sessionTreeItems: sessionTreeItems,
+};

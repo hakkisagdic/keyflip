@@ -113,3 +113,127 @@ test('mismatch: true only when app and CLI are on DIFFERENT known accounts', fun
   assert.strictEqual(lib.mismatch({ app: { email: 'b@x.com' } }), false, 'no cli -> no mismatch');
   assert.strictEqual(lib.mismatch(null), false);
 });
+
+test('sessionTreeItems: empty and nullish inputs -> []', function () {
+  assert.deepStrictEqual(lib.sessionTreeItems({ sessions: [] }), []);
+  assert.deepStrictEqual(lib.sessionTreeItems({}), []);
+  assert.deepStrictEqual(lib.sessionTreeItems(null), []);
+  assert.deepStrictEqual(lib.sessionTreeItems(undefined), []);
+});
+
+test('sessionTreeItems: falls back to short session id when title is missing and never leaks preview', function () {
+  const nowMs = Date.parse('2026-12-11T12:00:00.000Z');
+  const rows = lib.sessionTreeItems(
+    {
+      schemaVersion: 1,
+      sessions: [
+        {
+          sessionId: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890',
+          cwd: '/workspace/demo',
+          mtime: '2026-12-11T10:00:00.000Z',
+          sizeBytes: 12288,
+          preview: 'PRIVATE CONVERSATION TEXT',
+          match: 'PRIVATE MATCH TEXT',
+          orphan: false,
+          live: false,
+          liveReason: null,
+          staleCwd: false,
+          recentlyWritten: false,
+        },
+      ],
+    },
+    nowMs,
+  );
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0].id, 'a1b2c3d4-e5f6-7890-abcd-ef1234567890');
+  assert.strictEqual(rows[0].label, 'a1b2c3d4');
+  assert.strictEqual(rows[0].description, '2h ago · 12 KB');
+  assert.ok(rows[0].tooltip.indexOf('a1b2c3d4-e5f6-7890-abcd-ef1234567890') !== -1);
+  assert.ok(rows[0].tooltip.indexOf('/workspace/demo') !== -1);
+  const serialized = JSON.stringify(rows[0]);
+  assert.strictEqual(serialized.indexOf('PRIVATE CONVERSATION TEXT'), -1);
+  assert.strictEqual(serialized.indexOf('PRIVATE MATCH TEXT'), -1);
+});
+
+test('sessionTreeItems: uses title when present and strips newlines and markup to a single plain line', function () {
+  const nowMs = Date.parse('2026-12-11T12:00:00.000Z');
+  const rows = lib.sessionTreeItems(
+    {
+      schemaVersion: 1,
+      sessions: [
+        {
+          sessionId: '12345678-0000-0000-0000-000000000000',
+          title: '  # <b>Deploy</b>\n<i>API</i>\r\n[docs](https://example.com) `v2` **fix**  ',
+          cwd: '/workspace/api',
+          mtime: '2026-12-11T11:55:00.000Z',
+          sizeBytes: 2048,
+          preview: 'SECRET BODY',
+        },
+        {
+          sessionId: '87654321-0000-0000-0000-000000000000',
+          title: '<div> \n </div>',
+          cwd: '/workspace/empty-title',
+          mtime: '2026-12-11T11:59:30.000Z',
+          sizeBytes: 512,
+          preview: 'ANOTHER SECRET',
+        },
+      ],
+    },
+    nowMs,
+  );
+  assert.strictEqual(rows.length, 2);
+  assert.strictEqual(rows[0].label, 'Deploy API docs v2 fix');
+  assert.strictEqual(/[\r\n<>`]|\*\*/.test(rows[0].label), false);
+  assert.strictEqual(JSON.stringify(rows[0]).indexOf('SECRET BODY'), -1);
+  assert.strictEqual(rows[1].label, '87654321');
+  assert.strictEqual(JSON.stringify(rows[1]).indexOf('ANOTHER SECRET'), -1);
+});
+
+test('sessionTreeItems: formats relative times, byte sizes, and live/orphan status in tooltip', function () {
+  const nowMs = Date.parse('2026-12-11T12:00:00.000Z');
+  const rows = lib.sessionTreeItems(
+    {
+      schemaVersion: 1,
+      sessions: [
+        {
+          sessionId: 'justnow1-0000-0000-0000-000000000000',
+          cwd: '/workspace/a',
+          mtime: '2026-12-11T11:59:45.000Z',
+          sizeBytes: 512,
+          orphan: false,
+          live: true,
+          liveReason: 'running',
+        },
+        {
+          sessionId: 'fiveMin1-0000-0000-0000-000000000000',
+          cwd: '/workspace/b',
+          mtime: '2026-12-11T11:55:00.000Z',
+          sizeBytes: 1536,
+          orphan: true,
+          live: false,
+        },
+        {
+          sessionId: 'threeDay-0000-0000-0000-000000000000',
+          cwd: '/workspace/c',
+          mtime: '2026-12-08T12:00:00.000Z',
+          sizeBytes: Math.round(2.5 * 1024 * 1024),
+          orphan: false,
+          live: false,
+        },
+      ],
+    },
+    nowMs,
+  );
+  assert.strictEqual(rows.length, 3);
+  assert.strictEqual(rows[0].description, 'just now · 512 B');
+  assert.strictEqual(rows[0].live, true);
+  assert.strictEqual(rows[0].orphan, false);
+  assert.ok(rows[0].tooltip.indexOf('Status: live (running)') !== -1);
+
+  assert.strictEqual(rows[1].description, '5m ago · 1.5 KB');
+  assert.strictEqual(rows[1].orphan, true);
+  assert.strictEqual(rows[1].live, false);
+  assert.ok(rows[1].tooltip.indexOf('Status: folder missing (use Rebind to this folder)') !== -1);
+
+  assert.strictEqual(rows[2].description, '3d ago · 2.5 MB');
+});
