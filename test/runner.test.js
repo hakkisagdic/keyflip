@@ -2742,7 +2742,7 @@ test('FAB-3651 AC1: fake process CPU demotes an idle group, admits a waiter, and
   }
 });
 
-test('FAB-3651 AC1: a busy group is never demoted and an incomplete or unavailable CPU window stays counted', function () {
+test('FAB-3651 AC1: a busy group is never demoted and an incomplete or unavailable CPU window stays counted', async function () {
   const ctx = makeCtx();
   config.set(ctx, 'runner.idleMinutes', 15);
   config.set(ctx, 'runner.idleCpuSec', 2);
@@ -2753,24 +2753,24 @@ test('FAB-3651 AC1: a busy group is never demoted and an incomplete or unavailab
   const state = {};
   const opts = { deps: { nowMs: () => nowMs, ps: () => table }, idleSampleEveryMs: 0 };
 
-  runner.checkIdle(ctx, state, opts);
+  await runner.checkIdle(ctx, state, opts);
   nowMs += 16 * 60 * 1000;
   table[0].cpuSec = 101.9;
   child.cpuSec = 10;
-  runner.checkIdle(ctx, state, opts);
+  await runner.checkIdle(ctx, state, opts);
   assert.ok(!runner.readJob(ctx, busy.id).light, 'group CPU sums all its processes');
 
   nowMs += 15 * 60 * 1000;
-  runner.checkIdle(ctx, state, opts);
+  await runner.checkIdle(ctx, state, opts);
   assert.strictEqual(runner.readJob(ctx, busy.id).light, true);
   nowMs += 15 * 60 * 1000;
   table[0].cpuSec = 112;
-  runner.checkIdle(ctx, state, opts);
+  await runner.checkIdle(ctx, state, opts);
   assert.strictEqual(runner.readJob(ctx, busy.id).light, false);
 
   table = [];
   nowMs += 60 * 60 * 1000;
-  runner.checkIdle(ctx, state, opts);
+  await runner.checkIdle(ctx, state, opts);
   assert.ok(!runner.readJob(ctx, busy.id).light, 'missing CPU evidence never means idle');
 });
 
@@ -2793,7 +2793,7 @@ test('FAB-3651 AC1: the CPU column of macOS ps (fractional seconds) is read', fu
   );
 });
 
-test('FAB-3651 AC1: sampled every minute like the runner, a waiter is demoted after the window and a slow worker is not', function () {
+test('FAB-3651 AC1: sampled every minute like the runner, a waiter is demoted after the window and a slow worker is not', async function () {
   const ctx = makeCtx();
   config.set(ctx, 'runner.idleMinutes', 15);
   config.set(ctx, 'runner.idleCpuSec', 2);
@@ -2806,18 +2806,18 @@ test('FAB-3651 AC1: sampled every minute like the runner, a waiter is demoted af
   ];
   const state = {};
   const opts = { deps: { nowMs: () => nowMs, ps: () => table } }; // the runner's own 60 s sampling interval
-  runner.checkIdle(ctx, state, opts);
+  await runner.checkIdle(ctx, state, opts);
   for (let minute = 1; minute <= 14; minute++) {
     nowMs += 60 * 1000;
     table[0].cpuSec += 0.1; // 1.5 s over 15 minutes: idle
     table[1].cpuSec += 0.2; // 3 s over 15 minutes: busy
-    runner.checkIdle(ctx, state, opts);
+    await runner.checkIdle(ctx, state, opts);
     assert.ok(!runner.readJob(ctx, waiter.id).light, 'not demoted before the window is full (minute ' + minute + ')');
   }
   nowMs += 60 * 1000;
   table[0].cpuSec += 0.1;
   table[1].cpuSec += 0.2;
-  runner.checkIdle(ctx, state, opts);
+  await runner.checkIdle(ctx, state, opts);
   assert.strictEqual(
     runner.readJob(ctx, waiter.id).light,
     true,
@@ -2827,7 +2827,637 @@ test('FAB-3651 AC1: sampled every minute like the runner, a waiter is demoted af
   for (let minute = 1; minute <= 30; minute++) {
     nowMs += 60 * 1000;
     table[1].cpuSec += 0.2;
-    runner.checkIdle(ctx, state, opts);
+    await runner.checkIdle(ctx, state, opts);
   }
   assert.ok(!runner.readJob(ctx, worker.id).light, 'a worker using 3 s per 15 minutes stays counted');
+});
+
+// ---- FAB-3895: non-blocking async checkIdle, tracked-id scoping, parsePs modes, queueDirty ----------
+
+test('FAB-3895: async ps does not block serve() pickup and hung ps is abandoned after timeout', async function () {
+  const k = slow();
+  // Part A: 3 s async ps leaves serve() pickup responsive within 500 ms * slow().
+  const ctxA = makeCtx();
+  config.set(ctxA, 'runner.idleMinutes', 15);
+  config.set(ctxA, 'runner.idleCpuSec', 2);
+  const fakeA = makeFakeSpawn();
+  let nowA = Date.UTC(2026, 11, 11, 13, 0, 0);
+  const psArgsSeen = [];
+  const timers = [];
+  let pendingPs = 0;
+  const acA = new AbortController();
+  const srvA = runner.serve(ctxA, {
+    pollMs: 25,
+    idleSampleEveryMs: 0,
+    handleSignals: false,
+    signal: acA.signal,
+    spawn: fakeA.spawn,
+    deps: {
+      nowMs: () => nowA,
+      pidAlive: () => true,
+      groupAlive: () => true,
+      ps: (args) => {
+        psArgsSeen.push(args);
+        pendingPs++;
+        return new Promise((resolve) => {
+          const t = setTimeout(() => {
+            pendingPs--;
+            resolve(
+              fakeA.spawned.map((c) => ({
+                pid: c.pid,
+                ppid: 1,
+                pgid: c.pid,
+                cpuSec: 5,
+              })),
+            );
+          }, 3000);
+          if (typeof t.unref === 'function') t.unref();
+          timers.push(t);
+        });
+      },
+    },
+  });
+  try {
+    const first = await runner.submit(
+      ctxA,
+      { owner: 'script:holder', cmd: ['sleep', '60'], cwd: ctxA.home, env: {} },
+      { nowMs: nowA, waitMs: 2000 * k, deps: { ps: [] } },
+    );
+    assert.strictEqual(first.state, 'running');
+    await until(() => psArgsSeen.length >= 1, 2000, 'checkIdle started narrow async ps');
+    assert.deepStrictEqual(psArgsSeen[0], ['-ax', '-o', 'pid=,pgid=,time=']);
+    assert.ok(pendingPs >= 1, 'slow async ps is still outstanding');
+
+    const tPickup = Date.now();
+    const second = await runner.submit(
+      ctxA,
+      { owner: 'script:queued', cmd: ['sleep', '60'], cwd: ctxA.home, env: {} },
+      { nowMs: nowA, waitMs: 500 * k, deps: { ps: [] } },
+    );
+    const pickupMs = Date.now() - tPickup;
+    assert.strictEqual(second.state, 'running');
+    assert.ok(pickupMs < 500 * k, 'queued job picked up within 500 ms * slow(), took ' + pickupMs + ' ms');
+    assert.ok(pendingPs >= 1, 'pickup finished while slow async ps was still pending');
+  } finally {
+    timers.forEach(clearTimeout);
+    acA.abort();
+    await srvA;
+  }
+
+  // Part B: a ps that never answers is abandoned after timeout, nothing is demoted, and the next pass runs.
+  const ctxB = makeCtx();
+  config.set(ctxB, 'runner.idleMinutes', 15);
+  config.set(ctxB, 'runner.idleCpuSec', 2);
+  const fakeB = makeFakeSpawn();
+  let nowB = Date.UTC(2026, 11, 11, 13, 0, 0);
+  let callsB = 0;
+  let holderPid = null;
+  const acB = new AbortController();
+  const srvB = runner.serve(ctxB, {
+    pollMs: 25,
+    idleSampleEveryMs: 0,
+    idlePsTimeoutMs: 120 * k,
+    handleSignals: false,
+    signal: acB.signal,
+    spawn: fakeB.spawn,
+    deps: {
+      nowMs: () => nowB,
+      pidAlive: () => true,
+      groupAlive: () => true,
+      ps: () => {
+        callsB++;
+        if (callsB === 1) return new Promise(() => {});
+        return holderPid ? [{ pid: holderPid, pgid: holderPid, cpuSec: 10 }] : [];
+      },
+    },
+  });
+  try {
+    const holder = await runner.submit(
+      ctxB,
+      { owner: 'script:hang-test', cmd: ['sleep', '60'], cwd: ctxB.home, env: {} },
+      { nowMs: nowB, waitMs: 2000 * k, deps: { ps: [] } },
+    );
+    holderPid = holder.pid;
+    await until(() => callsB >= 2, 3000, 'next idle pass ran after hung ps timed out');
+    assert.ok(!runner.readJob(ctxB, holder.id).light, 'timeout pass never demotes');
+    // Wait one tick for pass 2 baseline to settle, then advance past idleMinutes so pass 3 demotes.
+    await sleep(60);
+    nowB += 15 * 60 * 1000;
+    const demoted = await until(
+      () => {
+        const r = runner.readJob(ctxB, holder.id);
+        return r && r.light ? r : null;
+      },
+      3000,
+      'subsequent idle pass after timeout demotes normally',
+    );
+    assert.strictEqual(demoted.lightBy, 'idle');
+  } finally {
+    acB.abort();
+    await srvB;
+  }
+});
+
+test('FAB-3895: checkIdle makes zero ps calls across passes when no eligible job exists', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.lightPatterns', 'wake-watch.sh');
+  const fake = makeFakeSpawn();
+  let nowMs = Date.UTC(2026, 11, 11, 14, 0, 0);
+  let psCalls = 0;
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, {
+    pollMs: 25,
+    idleSampleEveryMs: 60 * 1000,
+    handleSignals: false,
+    signal: ac.signal,
+    spawn: fake.spawn,
+    deps: {
+      nowMs: () => nowMs,
+      pidAlive: () => true,
+      groupAlive: () => true,
+      ps: () => {
+        psCalls++;
+        return [];
+      },
+    },
+  });
+  try {
+    const lightJob = await runner.submit(
+      ctx,
+      { owner: 'script:explicit-light', cmd: ['sleep', '60'], cwd: ctx.home, light: true, env: {} },
+      { nowMs: nowMs, deps: { ps: [] } },
+    );
+    await runner.submit(
+      ctx,
+      { owner: 'script:pattern-light', cmd: ['wake-watch.sh'], cwd: ctx.home, env: {} },
+      { nowMs: nowMs, deps: { ps: [] } },
+    );
+    await runner.submit(
+      ctx,
+      { owner: 'script:nested-child', cmd: ['sleep', '60'], cwd: ctx.home, env: { KEYFLIP_JOB_ID: lightJob.id } },
+      { nowMs: nowMs, deps: { ps: [] } },
+    );
+    for (let pass = 0; pass < 5; pass++) {
+      nowMs += 60 * 1000;
+      await sleep(40);
+    }
+    assert.strictEqual(psCalls, 0, 'serve() made zero ps calls with no eligible jobs');
+  } finally {
+    ac.abort();
+    await srv;
+  }
+
+  // Also check direct checkIdle() calls with 0 running jobs and ineligible jobs over multiple passes.
+  const state = {};
+  for (let pass = 0; pass < 5; pass++) {
+    nowMs += 60 * 1000;
+    const res = await runner.checkIdle(ctx, state, {
+      deps: {
+        nowMs: () => nowMs,
+        ps: () => {
+          psCalls++;
+          return [];
+        },
+      },
+    });
+    assert.deepStrictEqual(res, { demoted: 0, counted: 0 });
+  }
+  assert.strictEqual(psCalls, 0, 'direct checkIdle() made zero ps calls across 5 passes');
+});
+
+test('FAB-3895: checkIdle reads only tracked ids and never calls allJobs from serve()', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.idleMinutes', 15);
+  config.set(ctx, 'runner.idleCpuSec', 2);
+  const fake = makeFakeSpawn();
+  let nowMs = Date.UTC(2026, 11, 11, 15, 0, 0);
+  let allJobsSpyCalls = 0;
+  let trackedPid = null;
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, {
+    pollMs: 25,
+    idleSampleEveryMs: 60 * 1000,
+    archiveEveryMs: 60 * 60 * 1000,
+    handleSignals: false,
+    signal: ac.signal,
+    spawn: fake.spawn,
+    deps: {
+      nowMs: () => nowMs,
+      pidAlive: () => true,
+      groupAlive: () => true,
+      allJobs: () => {
+        allJobsSpyCalls++;
+        return [];
+      },
+      ps: () => {
+        const rows = [{ pid: 49999, pgid: 49999, cpuSec: 1 }];
+        if (trackedPid) rows.push({ pid: trackedPid, pgid: trackedPid, cpuSec: 1 });
+        return rows;
+      },
+    },
+  });
+
+  const jobsPath = path.join(runner.runnerDir(ctx), 'jobs');
+  const untracked = fakeJob(ctx, { pid: 49999, pgid: 49999, parentJob: null });
+  const origReaddirSync = fs.readdirSync;
+  let jobsDirReads = 0;
+  try {
+    const tracked = await runner.submit(
+      ctx,
+      { owner: 'script:tracked', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: nowMs, deps: { ps: [] } },
+    );
+    trackedPid = tracked.pid;
+
+    fs.readdirSync = function (p, ...rest) {
+      if (path.resolve(String(p)) === path.resolve(jobsPath)) jobsDirReads++;
+      return origReaddirSync.call(this, p, ...rest);
+    };
+
+    for (let m = 0; m < 17; m++) {
+      nowMs += 60 * 1000;
+      await sleep(35);
+    }
+    const trackedAfter = await until(
+      () => {
+        const r = runner.readJob(ctx, tracked.id);
+        return r && r.light ? r : null;
+      },
+      3000,
+      'tracked job demoted by checkIdle',
+    );
+    assert.strictEqual(trackedAfter.lightBy, 'idle');
+    assert.ok(!runner.readJob(ctx, untracked.id).light, 'untracked job on disk was never read or demoted');
+    assert.strictEqual(jobsDirReads, 0, 'serve() never scanned jobs/ via allJobs after startup');
+    assert.strictEqual(allJobsSpyCalls, 0);
+  } finally {
+    fs.readdirSync = origReaddirSync;
+    ac.abort();
+    await srv;
+  }
+
+  // Direct checkIdle with opts.ids never calls deps.allJobs and ignores untracked records.
+  const direct = await runner.checkIdle(
+    ctx,
+    {},
+    {
+      ids: [untracked.id],
+      idleSampleEveryMs: 0,
+      deps: {
+        nowMs: () => nowMs,
+        allJobs: () => {
+          allJobsSpyCalls++;
+          return [];
+        },
+        ps: () => [{ pid: 49999, pgid: 49999, cpuSec: 1 }],
+      },
+    },
+  );
+  assert.deepStrictEqual(direct, { demoted: 0, counted: 0 });
+  assert.strictEqual(allJobsSpyCalls, 0);
+});
+
+test('FAB-3895: parsePs handles empty commands, "-" time, and time-like commands in procRow mode', function () {
+  // hasCpu = true: empty command with no trailing whitespace and '-' time placeholder
+  const withCpu = runner.parsePs(
+    [
+      '  4101     1  4101   01:00:00   265:29.33',
+      '  4102     1  4102   01:00:00   - <defunct>',
+      '  4103     1  4103   01:00:00   -',
+      '  4104     1  4104   01:00:00   0:05.00   ',
+    ].join('\n'),
+    true,
+  );
+  assert.deepStrictEqual(
+    withCpu.map((p) => [p.pid, p.cpuSec, p.command]),
+    [
+      [4101, 265 * 60 + 29.33, ''],
+      [4102, null, '<defunct>'],
+      [4103, null, ''],
+      [4104, 5, ''],
+    ],
+  );
+
+  // hasCpu = false and procRow: command starting with a time-like token keeps its full command
+  const noCpu = runner.parsePs(
+    ['  203   202   202   00:01 12:00 worker --flag', '  204   202   202   00:01 1-02:03 worker'].join('\n'),
+    false,
+  );
+  assert.deepStrictEqual(
+    noCpu.map((p) => [p.pid, p.cpuSec, p.command]),
+    [
+      [203, null, '12:00 worker --flag'],
+      [204, null, '1-02:03 worker'],
+    ],
+  );
+
+  const row = runner.procRow(203, {
+    run: () => ({ code: 0, stdout: '  203   202   202   00:01 12:00 worker --flag\n' }),
+  });
+  assert.strictEqual(row.cpuSec, null);
+  assert.strictEqual(row.command, '12:00 worker --flag');
+
+  // processTable's own ps call uses hasCpu = true positionally
+  const procTableRows = runner.processTable({
+    run: () => ({
+      code: 0,
+      stdout: '  5101     1  5101   00:10   0:01.25\n  5102     1  5102   00:10   - <defunct>\n',
+    }),
+  });
+  assert.strictEqual(procTableRows[0].cpuSec, 1.25);
+  assert.strictEqual(procTableRows[0].command, '');
+  assert.strictEqual(procTableRows[1].cpuSec, null);
+  assert.strictEqual(procTableRows[1].command, '<defunct>');
+
+  // Auto-detect for raw deps.ps string: empty command at EOL and strict cpuTimeSec pattern
+  const autoRows = runner.processTable({
+    ps: [
+      '  6101     1  6101   00:10   0:05.25',
+      '  6102     1  6102   00:10   1-02:03 worker',
+      '  6103     1  6103   00:10   1-02:03:04 worker',
+    ].join('\n'),
+  });
+  assert.deepStrictEqual(
+    autoRows.map((p) => [p.pid, p.cpuSec, p.command]),
+    [
+      [6101, 5.25, ''],
+      [6102, null, '1-02:03 worker'],
+      [6103, 93784, 'worker'],
+    ],
+  );
+});
+
+test('FAB-3895: demotion drains the queue on completion while re-count does not', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 1);
+  config.set(ctx, 'runner.idleMinutes', 15);
+  config.set(ctx, 'runner.idleCpuSec', 2);
+  const fake = makeFakeSpawn();
+  let nowMs = Date.UTC(2026, 11, 11, 16, 0, 0);
+  const cpuSec = Object.create(null);
+  let onWatch = null;
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, {
+    pollMs: 25,
+    slowEveryMs: 60 * 1000,
+    idleSampleEveryMs: 60 * 1000,
+    handleSignals: false,
+    signal: ac.signal,
+    spawn: fake.spawn,
+    watch: function (_dir, cb) {
+      onWatch = cb;
+      return { close() {} };
+    },
+    deps: {
+      nowMs: () => nowMs,
+      pidAlive: () => true,
+      groupAlive: () => true,
+      ps: () =>
+        fake.spawned
+          .filter((c) => typeof cpuSec[c.pid] === 'number')
+          .map((c) => ({ pid: c.pid, pgid: c.pid, cpuSec: cpuSec[c.pid] })),
+    },
+  });
+
+  const qPath = path.join(runner.runnerDir(ctx), 'queue');
+  const origReaddirSync = fs.readdirSync;
+  let queueReads = 0;
+  const pump = setInterval(() => {
+    if (onWatch) onWatch('rename', 'request');
+  }, 25);
+  try {
+    const holder = await runner.submit(
+      ctx,
+      { owner: 'script:holder', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: nowMs, deps: { ps: [] } },
+    );
+    cpuSec[holder.pid] = 100;
+    const waiter = await runner.submit(
+      ctx,
+      { owner: 'script:waiter', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: nowMs, waitMs: 100, deps: { ps: [] } },
+    );
+    assert.strictEqual(waiter.state, 'waiting');
+    await until(() => queueHas(ctx, waiter.id), 3000, 'waiter queued');
+    clearInterval(pump);
+
+    // Baseline at t0, then advance past 15 min: demotion drains the queue immediately (not waiting 60 s for slow tick).
+    nowMs += 60 * 1000;
+    await sleep(60);
+    nowMs += 15 * 60 * 1000;
+    cpuSec[holder.pid] = 101;
+    await until(
+      () => {
+        const h = runner.readJob(ctx, holder.id);
+        const w = runner.readJob(ctx, waiter.id);
+        return h && h.light && w && w.state === 'running';
+      },
+      2000,
+      'demotion drained the queue and started the waiter',
+    );
+
+    // Re-count: spike CPU and spy on queueDir readdirSync to verify drainQueue() is NOT called.
+    fs.readdirSync = function (p, ...rest) {
+      if (path.resolve(String(p)) === path.resolve(qPath)) queueReads++;
+      return origReaddirSync.call(this, p, ...rest);
+    };
+    nowMs += 60 * 1000;
+    cpuSec[holder.pid] = 110;
+    await until(() => !runner.readJob(ctx, holder.id).light, 2000, 'busy holder re-counted');
+    await sleep(60);
+    assert.strictEqual(queueReads, 0, 're-count must not trigger drainQueue()');
+  } finally {
+    clearInterval(pump);
+    fs.readdirSync = origReaddirSync;
+    ac.abort();
+    await srv;
+  }
+});
+
+test('FAB-3895: checkIdle and checkFlags share one narrow async ps call within the same minute', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.idleMinutes', 15);
+  config.set(ctx, 'runner.idleCpuSec', 2);
+  config.set(ctx, 'runner.orphanIdleMin', 15);
+  const tStart = Date.UTC(2026, 11, 11, 17, 0, 0);
+  const nowMs = tStart + 20 * 60 * 1000;
+  const logFile = path.join(runner.runnerDir(ctx), 'logs', 'shared.log');
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  fs.writeFileSync(logFile, 'idle\n');
+  const job = fakeJob(ctx, {
+    owner: 'claude:shared',
+    pid: 57001,
+    pgid: 57001,
+    log: logFile,
+    startedAtMs: tStart,
+    startedAt: new Date(tStart).toISOString(),
+    flags: { 'owner-gone': new Date(tStart + 60000).toISOString() },
+  });
+
+  let psCalls = 0;
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, {
+    pollMs: 25,
+    handleSignals: false,
+    signal: ac.signal,
+    deps: {
+      nowMs: () => nowMs,
+      pidAlive: () => true,
+      groupAlive: () => true,
+      fs: {
+        realpathSync: (p) => p,
+        statSync: () => ({ size: 5, mtimeMs: tStart }),
+      },
+      notifySend: async () => ({ sent: true }),
+      ps: async (args) => {
+        if (Array.isArray(args) && args.indexOf('pid=,pgid=,time=') !== -1) {
+          psCalls++;
+          await sleep(30);
+          return [{ pid: 57001, pgid: 57001, cpuSec: 0.5 }];
+        }
+        return [{ pid: 57001, ppid: 1, pgid: 57001, etime: '20:00', ageSec: 1200, command: 'node' }];
+      },
+    },
+  });
+  try {
+    await until(() => {
+      const r = runner.readJob(ctx, job.id);
+      return r && r.orphanStopAt;
+    }, 3000, 'checkFlags scheduled orphanStopAt using shared ps table');
+    await sleep(60);
+    assert.strictEqual(psCalls, 1, 'checkIdle and checkFlags shared a single ps call in the same minute');
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});
+
+test('FAB-3895: FAB-3801 load acceptance — 0 ps calls with no eligible jobs, and timeout + watcher pickup under slow ps', async function () {
+  const k = slow();
+
+  // (a) With no eligible running job, over 5 idle passes the runner calls ps zero times.
+  const ctxA = makeCtx();
+  let nowA = Date.UTC(2026, 11, 11, 18, 0, 0);
+  let psCallsA = 0;
+  const fakeA = makeFakeSpawn();
+  const acA = new AbortController();
+  const srvA = runner.serve(ctxA, {
+    pollMs: 25,
+    slowEveryMs: 60 * 1000,
+    idleSampleEveryMs: 60 * 1000,
+    handleSignals: false,
+    signal: acA.signal,
+    spawn: fakeA.spawn,
+    deps: {
+      nowMs: () => nowA,
+      pidAlive: () => true,
+      groupAlive: () => true,
+      ps: () => {
+        psCallsA++;
+        return [];
+      },
+    },
+  });
+  try {
+    const parent = await runner.submit(
+      ctxA,
+      { owner: 'claude:light', cmd: ['sleep', '60'], cwd: ctxA.home, light: true },
+      { nowMs: nowA, waitMs: 2000 * k, deps: { ps: [] } },
+    );
+    await runner.submit(
+      ctxA,
+      { owner: 'claude:child', cmd: ['sleep', '60'], cwd: ctxA.home, env: { KEYFLIP_JOB_ID: parent.id } },
+      { nowMs: nowA, waitMs: 2000 * k, deps: { ps: [] } },
+    );
+    for (let i = 0; i < 5; i++) {
+      nowA += 60 * 1000;
+      await sleep(35);
+    }
+    assert.strictEqual(psCallsA, 0, '5 idle passes with no eligible jobs made 0 ps calls');
+  } finally {
+    acA.abort();
+    await srvA;
+  }
+
+  // (b) With eligible jobs and a ps exceeding the timeout, pass ends at timeout, nothing demotes,
+  //     and a queued job is picked up via the queue watcher while ps is outstanding.
+  const ctxB = makeCtx();
+  config.set(ctxB, 'runner.idleMinutes', 15);
+  config.set(ctxB, 'runner.idleCpuSec', 2);
+  const tStart = Date.UTC(2026, 11, 11, 18, 0, 0);
+  const nowB = tStart + 20 * 60 * 1000;
+  const eligible = fakeJob(ctxB, {
+    owner: 'claude:eligible',
+    pid: 58001,
+    pgid: 58001,
+    startedAtMs: tStart,
+    startedAt: new Date(tStart).toISOString(),
+  });
+  const fakeB = makeFakeSpawn();
+  let onEvent = null;
+  const fakeWatch = function (_dir, cb) {
+    onEvent = cb;
+    return { close() {} };
+  };
+  let psStartedAt = 0;
+  let psSettled = false;
+  let psResolvedAt = 0;
+  const timers = [];
+  const acB = new AbortController();
+  const srvB = runner.serve(ctxB, {
+    pollMs: 60000,
+    idleSampleEveryMs: 60000,
+    idlePsTimeoutMs: 200 * k,
+    handleSignals: false,
+    signal: acB.signal,
+    spawn: fakeB.spawn,
+    watch: fakeWatch,
+    deps: {
+      nowMs: () => nowB,
+      pidAlive: () => true,
+      groupAlive: () => true,
+      ps: (args) => {
+        if (Array.isArray(args) && args.indexOf('pid=,pgid=,time=') !== -1) {
+          psStartedAt = Date.now();
+          return new Promise((resolve) => {
+            const t = setTimeout(() => {
+              psSettled = true;
+              psResolvedAt = Date.now();
+              resolve([{ pid: eligible.pid, pgid: eligible.pgid, cpuSec: 0 }]);
+            }, 1500 * k);
+            if (typeof t.unref === 'function') t.unref();
+            timers.push(t);
+          });
+        }
+        return [{ pid: eligible.pid, ppid: 1, pgid: eligible.pgid, etime: '20:00', ageSec: 1200, command: 'sleep' }];
+      },
+    },
+  });
+  const pump = setInterval(() => {
+    if (onEvent) onEvent('rename', 'request');
+  }, 25);
+  try {
+    await until(() => psStartedAt > 0, 2000, 'idle check started slow ps');
+    assert.strictEqual(psSettled, false, 'slow ps is outstanding');
+    const tPickup = Date.now();
+    const queued = await runner.submit(
+      ctxB,
+      { owner: 'claude:watcher-fast', cmd: ['sleep', '60'], cwd: ctxB.home },
+      { nowMs: nowB, waitMs: 1000 * k, deps: { ps: [] } },
+    );
+    assert.strictEqual(queued.state, 'running');
+    assert.ok(Date.now() - tPickup < 500 * k, 'queued job picked up via watcher while ps was outstanding');
+    assert.strictEqual(psSettled, false, 'pickup completed before slow ps settled');
+
+    // Wait past the 200*k timeout (still well before 1500*k): nothing was demoted.
+    await sleep(300 * k);
+    assert.strictEqual(psSettled, false, 'idle pass timed out before 1500 ms * slow() ps resolved');
+    assert.ok(!runner.readJob(ctxB, eligible.id).light, 'timed-out pass demoted nothing');
+    assert.strictEqual(psResolvedAt, 0);
+  } finally {
+    clearInterval(pump);
+    timers.forEach(clearTimeout);
+    acB.abort();
+    await srvB;
+  }
 });
