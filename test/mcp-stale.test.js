@@ -130,6 +130,7 @@ test('stale server after touching mtime and advancing clock past 30 s: notice on
     fs.rmSync(ctx.home, { recursive: true, force: true });
   });
   seedConvFixture(ctx);
+  _config.set(ctx, 'mcp.staleCode', 'refuse');
 
   let now = Date.UTC(2026, 11, 11, 8, 0, 0);
   const tracker = _mcpstale.createTracker({
@@ -346,14 +347,14 @@ test('mcp.staleCode config validation rejects invalid values via API and CLI', f
     fs.rmSync(ctx.home, { recursive: true, force: true });
   });
 
-  assert.strictEqual(_config.get(ctx, 'mcp.staleCode'), 'refuse');
+  assert.strictEqual(_config.get(ctx, 'mcp.staleCode'), 'delegate');
   const desc = _config.describe()['mcp.staleCode'];
   assert.strictEqual(desc.type, 'enum');
-  assert.deepStrictEqual(desc.values, ['refuse', 'warn', 'off']);
-  assert.strictEqual(desc.default, 'refuse');
+  assert.deepStrictEqual(desc.values, ['delegate', 'refuse', 'warn', 'off']);
+  assert.strictEqual(desc.default, 'delegate');
   assert.ok(typeof desc.help === 'string' && desc.help.length > 0);
 
-  ['refuse', 'warn', 'off'].forEach(function (v) {
+  ['delegate', 'refuse', 'warn', 'off'].forEach(function (v) {
     assert.strictEqual(_config.set(ctx, 'mcp.staleCode', v), v);
     assert.strictEqual(_config.get(ctx, 'mcp.staleCode'), v);
   });
@@ -361,7 +362,7 @@ test('mcp.staleCode config validation rejects invalid values via API and CLI', f
   ['bogus', 'true', '', 'WARN', 'always'].forEach(function (bad) {
     assert.throws(function () {
       _config.set(ctx, 'mcp.staleCode', bad);
-    }, /must be one of: refuse, warn, off/);
+    }, /must be one of: delegate, refuse, warn, off/);
   });
 
   const badCli = spawnSync(process.execPath, [BIN, 'config', 'set', 'mcp.staleCode', 'bogus'], {
@@ -370,7 +371,7 @@ test('mcp.staleCode config validation rejects invalid values via API and CLI', f
     timeout: 10000 * slow(),
   });
   assert.notStrictEqual(badCli.status, 0);
-  assert.match((badCli.stderr || '') + (badCli.stdout || ''), /must be one of: refuse, warn, off/);
+  assert.match((badCli.stderr || '') + (badCli.stdout || ''), /must be one of: delegate, refuse, warn, off/);
 });
 
 test('mcp.serve() end-to-end detects code change on temp root and refuses conv tools', async function (t) {
@@ -380,6 +381,7 @@ test('mcp.serve() end-to-end detects code change on temp root and refuses conv t
     fs.rmSync(ctx.home, { recursive: true, force: true });
   });
   seedConvFixture(ctx);
+  _config.set(ctx, 'mcp.staleCode', 'refuse');
 
   let now = Date.UTC(2026, 11, 11, 12, 0, 0);
   const input = new PassThrough();

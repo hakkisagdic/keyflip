@@ -862,9 +862,16 @@ SCHEMA['backups.trashAfterDays'] = {
 };
 SCHEMA['mcp.staleCode'] = {
   type: 'enum',
-  values: ['refuse', 'warn', 'off'],
-  default: 'refuse',
-  help: 'How `keyflip mcp` handles code changes on disk after server start: refuse (warn on all tools and refuse conversation-text tools), warn (warn on all tools, still run), or off (disable the check).',
+  values: ['delegate', 'refuse', 'warn', 'off'],
+  default: 'delegate',
+  help: 'How `keyflip mcp` handles code changes on disk after server start: delegate (run each tool call through the current code on disk via `keyflip mcp call`), refuse (warn on all tools and refuse conversation-text tools), warn (warn on all tools, still run), or off (disable the check).',
+};
+SCHEMA['mcp.staleDelegateTimeoutSec'] = {
+  type: 'int',
+  default: 120,
+  min: 5,
+  max: 900,
+  help: 'Seconds a stale `keyflip mcp` server waits for a delegated `keyflip mcp call` child before killing it and returning a retry error.',
 };
 
 function configPath(ctx) {

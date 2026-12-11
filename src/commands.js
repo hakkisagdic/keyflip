@@ -866,8 +866,8 @@ const CATALOG = [
     name: 'mcp',
     group: 'agents',
     safe: false,
-    usage: 'keyflip mcp [--setup|--register]',
-    desc: 'MCP server over stdio for agents (--setup shows the config).',
+    usage: 'keyflip mcp [--setup|--register|call]',
+    desc: 'MCP server over stdio for agents (--setup shows the config; call runs one tool from stdin JSON).',
   },
   {
     name: 'install-skill',

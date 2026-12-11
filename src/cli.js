@@ -4464,6 +4464,9 @@ function cmdSurfaces(ctx, rest) {
 
 // MCP server (stdio) so agents can inspect/switch accounts themselves.
 async function cmdMcp(ctx, rest) {
+  if (rest[0] === 'call') {
+    return mcp.callFromStdin(ctx);
+  }
   if (rest.indexOf('--register') !== -1) {
     // Write keyflip's own server entry (absolute node + script paths) into the registry and enable
     // it on every Anthropic surface whose config exists. Idempotent; other servers are untouched.
@@ -4498,7 +4501,9 @@ async function cmdMcp(ctx, rest) {
     print('plane (fleet_status/switch/send_account/collect/keys/trust), other-agent memory (agents),');
     print('diagnostics (doctor/usage_history), backup, skills, and the failover proxy.');
     print('Mutating tools require confirm=true — the agent is instructed to ask the user first.');
-    print('Stale-code guard: keyflip config set mcp.staleCode refuse|warn|off (default refuse).');
+    print(
+      'Stale-code guard: keyflip config set mcp.staleCode delegate|refuse|warn|off (default delegate; timeout mcp.staleDelegateTimeoutSec; delegates via `keyflip mcp call`).',
+    );
     return;
   }
   logmod.log('mcp server started');
