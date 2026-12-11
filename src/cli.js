@@ -170,6 +170,7 @@ import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
+import * as _convmask from './convmask.js';
 import * as _convscrub from './convscrub.js';
 import * as _profanity from './profanity.js';
 import * as _profanityModel from './profanity-model.js';
@@ -9683,7 +9684,7 @@ function convRedact(rest) {
 }
 // Resolve an id/prefix/title to a loaded conversation. The catalog is a manifest read when the
 // index exists, so the common path parses exactly one transcript.
-function convLoad(ctx, ref) {
+function convLoad(ctx, ref, stats) {
   const cat = _convindex.catalog(ctx, {});
   const m = _conversations.matchRef(cat.conversations, ref);
   if (!m.match) {
@@ -9701,7 +9702,9 @@ function convLoad(ctx, ref) {
     return _conversations.get(ctx, ref);
   } catch (e) {
     // The source file was deleted: the index still holds the text.
-    if (e && e.code === 'CONV_SOURCE_GONE' && m.match.id) return _convindex.loadFromIndex(ctx, m.match.id);
+    if (e && e.code === 'CONV_SOURCE_GONE' && m.match.id) {
+      return _convindex.loadFromIndex(ctx, m.match.id, stats ? { stats: stats } : undefined);
+    }
     throw e;
   }
 }
@@ -10931,11 +10934,21 @@ async function cmdConv(ctx, rest) {
       if (!budget.ok) return fail(budget.error);
       const expand = convInt(args, '--expand', 1, 0, 5);
       if (!expand.ok) return fail(expand.error);
+      const packStats = { masked: 0 };
       const pack = _convindex.contextPack(ctx, query, r.hits || [], {
         budget: budget.value,
         expand: expand.value,
+        stats: packStats,
       });
-      if (JSON_MODE) return jsonOut({ query: query, mode: r.mode || mode, hits: r.hits || [], context: pack });
+      if (JSON_MODE) {
+        return jsonOut({
+          query: query,
+          mode: r.mode || mode,
+          hits: r.hits || [],
+          context: pack,
+          masked: packStats.masked,
+        });
+      }
       process.stdout.write(pack.slice(-1) === '\n' ? pack : pack + '\n');
       return;
     }
@@ -10945,6 +10958,7 @@ async function cmdConv(ctx, rest) {
         mode: r.mode || mode,
         hits: r.hits,
         collapsed: r.collapsed || 0,
+        masked: r.masked || 0,
         coverage: r.semanticCoverage || r.coverage || null,
         semanticError: r.semanticError || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
@@ -10956,12 +10970,16 @@ async function cmdConv(ctx, rest) {
   if (sub === 'show' || sub === 'get') {
     const ref = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!ref) return fail(CONV_USAGE);
+    const loadStats = { masked: 0 };
     let conv;
     try {
-      conv = convLoad(ctx, ref);
+      conv = convLoad(ctx, ref, loadStats);
     } catch (e) {
       return convFailLoad(e);
     }
+    const maskedConv = _convmask.maskConversation(conv);
+    conv = maskedConv.conv;
+    const maskedCount = loadStats.masked + maskedConv.count;
     const format = flagVal(args, '--format');
     const out = flagVal(args, '--out');
     if (format || out) {
@@ -10981,6 +10999,10 @@ async function cmdConv(ctx, rest) {
           });
         } catch (e) {
           return fail((e && e.message) || String(e));
+        }
+        if (maskedCount > 0) {
+          res.redacted = (res.redacted || 0) + maskedCount;
+          res.masked = maskedCount;
         }
         if (JSON_MODE) return jsonOut(res);
         print(
@@ -11007,7 +11029,7 @@ async function cmdConv(ctx, rest) {
       process.stdout.write(rendered.content.slice(-1) === '\n' ? rendered.content : rendered.content + '\n');
       return;
     }
-    if (JSON_MODE) return jsonOut({ conversation: conv });
+    if (JSON_MODE) return jsonOut({ conversation: conv, masked: maskedCount });
     const head = [
       conv.app,
       conv.surface,

@@ -13,6 +13,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import * as _secretscan from './secretscan.js';
+import * as _convmask from './convmask.js';
 import * as _fsutil from './fsutil.js';
 import * as _images from './convimages.js';
 import * as _transcript from './transcript.js';
@@ -129,14 +130,17 @@ function redactConversation(conv, opts) {
   opts = opts || {};
   if (opts.redact === false) return { conv: conv, redacted: 0 };
   let count = 0;
+  const titleRes = _convmask.maskConvOutput(String(conv.title || ''));
+  count += titleRes.count;
   const messages = (conv.messages || []).map((m) => {
     const t = _secretscan.redactLines(String(m.text || ''));
-    count += t.count;
-    const out = { role: m.role, text: t.text, ts: m.ts || null, tools: m.tools || [] };
+    const masked = _convmask.maskConvOutput(t.text);
+    count += t.count + masked.count;
+    const out = { role: m.role, text: masked.text, ts: m.ts || null, tools: m.tools || [] };
     if (m.images && m.images.length) out.images = m.images;
     return out;
   });
-  return { conv: Object.assign({}, conv, { messages: messages }), redacted: count };
+  return { conv: Object.assign({}, conv, { title: titleRes.text, messages: messages }), redacted: count };
 }
 
 function yaml(v) {
