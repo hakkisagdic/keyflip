@@ -2111,15 +2111,6 @@ test('FAB-3570 AC2/AC3: pattern-matched submit sets light/lightBy, bypasses full
 
 // ---- FAB-3662: runner job priority (high | normal | low) ------------------------------------------
 
-function slow() {
-  const env = process.env.KEYFLIP_TEST_SLOW;
-  if (env !== undefined && env.trim() !== '') {
-    const n = Number(env);
-    if (Number.isInteger(n) && n >= 1) return n;
-  }
-  return Math.min(8, Math.max(1, Math.ceil(os.loadavg()[0] / (os.cpus().length || 1))));
-}
-
 function readQueueReq(ctx, id) {
   return JSON.parse(fs.readFileSync(path.join(runner.runnerDir(ctx), 'queue', id + '.json'), 'utf8'));
 }
