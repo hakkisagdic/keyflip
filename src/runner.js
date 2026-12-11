@@ -25,7 +25,7 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { spawn as nodeSpawn } from 'child_process';
-import { run as execRun } from './exec.js';
+import { run as execRun, runAsync as execRunAsync } from './exec.js';
 import { atomicWrite } from './fsutil.js';
 import { redact } from './redact.js';
 import * as ledger from './ledger.js';
@@ -70,6 +70,8 @@ const SUBCOMMANDS = [
   'logs',
   'wait',
   'stop',
+  'light',
+  'unlight',
   'list',
   'prio',
   'critical',
@@ -89,6 +91,9 @@ const ARCHIVE_INTERVAL_MS = 60 * 60 * 1000;
 const FLAG_CHECK_INTERVAL_MS = 60 * 1000;
 const OWNER_ETIME_INTERVAL_MS = 10 * 60 * 1000;
 const OWNER_REUSE_DRIFT_MS = 5000;
+const IDLE_SAMPLE_INTERVAL_MS = 60 * 1000;
+const CPU_PS_ARGS = ['-ax', '-o', 'pid=,pgid=,time='];
+const CPU_PS_TIMEOUT_MS = 20 * 1000;
 const ORPHAN_IDLE_CPU_SEC = 5;
 const WRAPPER_SHELL = '/bin/sh';
 const WRAPPER_ARG0 = 'keyflip-job';
@@ -520,6 +525,182 @@ function countsAgainstCeiling(rec) {
   return !!rec && !rec.light && !rec.parentJob;
 }
 
+function idleSettings(ctx) {
+  let minutes = 15;
+  let cpuSec = 2;
+  try {
+    const m = _config.get(ctx, 'runner.idleMinutes');
+    if (typeof m === 'number' && Number.isFinite(m) && m > 0) minutes = m;
+  } catch {
+    /* defaults make a corrupt config explicit in name/value but never disable accounting */
+  }
+  try {
+    const c = _config.get(ctx, 'runner.idleCpuSec');
+    if (typeof c === 'number' && Number.isFinite(c) && c >= 0) cpuSec = c;
+  } catch {
+    /* same conservative window; no process is stopped either way */
+  }
+  return { minutes: minutes, cpuSec: cpuSec, windowMs: minutes * 60 * 1000 };
+}
+
+function groupCpuOf(table, rec) {
+  let total = 0;
+  let members = 0;
+  for (let i = 0; i < table.length; i++) {
+    const p = table[i];
+    if (rec.pgid ? p.pgid === rec.pgid : p.pid === rec.pid) {
+      if (!(typeof p.cpuSec === 'number' && Number.isFinite(p.cpuSec) && p.cpuSec >= 0)) return null;
+      members++;
+      total += p.cpuSec;
+    }
+  }
+  return members ? { total: total, members: members } : null;
+}
+
+function flagIdleLight(rec, deps) {
+  const flags = rec.flags && typeof rec.flags === 'object' && !Array.isArray(rec.flags) ? rec.flags : {};
+  flags['idle-light'] = new Date(nowMsOf(deps)).toISOString();
+  rec.flags = flags;
+}
+
+function reclassRunning(ctx, id, light, by, deps, opts) {
+  let changed = false;
+  let rec;
+  try {
+    rec = updateJob(ctx, id, function (r) {
+      // `run light` on a job the runner made light for idleness pins it: lightBy becomes manual, so a later CPU burst
+      // does not count it again.
+      const pinIdle = light && by === 'manual' && r.light && r.lightBy === 'idle';
+      if (r.state !== 'running' || (!!r.light === light && !pinIdle)) return r;
+      if (opts && opts.onlyIfIdleLight && r.lightBy !== 'idle') return r;
+      r.light = light;
+      r.lightBy = by;
+      if (by === 'idle') flagIdleLight(r, deps);
+      else if (r.flags && typeof r.flags === 'object' && !Array.isArray(r.flags)) delete r.flags['idle-light'];
+      changed = true;
+      return r;
+    });
+  } catch {
+    return null;
+  }
+  if (!rec || !changed) return rec;
+  ledgerJob(ctx, 'job.class', rec, { result: light ? 'light' : 'counted', reason: by }, optsForLedger(deps));
+  return rec;
+}
+
+function optsForLedger(deps) {
+  return deps ? { nowMs: nowMsOf(deps) } : undefined;
+}
+
+async function checkIdle(ctx, state, opts) {
+  state = state || {};
+  opts = opts || {};
+  const deps = opts.deps || {};
+  if (opts.signal && opts.signal.aborted) return { demoted: 0, counted: 0 };
+  const nowMs = nowMsOf(deps);
+  if (typeof state.lastIdleAt === 'number' && nowMs >= state.lastIdleAt) {
+    const everyMs =
+      typeof opts.idleSampleEveryMs === 'number' && opts.idleSampleEveryMs >= 0
+        ? opts.idleSampleEveryMs
+        : IDLE_SAMPLE_INTERVAL_MS;
+    if (nowMs - state.lastIdleAt < everyMs) return { demoted: 0, counted: 0 };
+  }
+  state.lastIdleAt = nowMs;
+  if (!state.idle) state.idle = Object.create(null);
+  let running;
+  try {
+    const recs = Array.isArray(opts.ids)
+      ? opts.ids
+          .map(function (id) {
+            return ID_RE.test(String(id)) ? readJobLive(ctx, String(id)) : null;
+          })
+          .filter(Boolean)
+      : (typeof deps.allJobs === 'function' ? deps.allJobs : allJobs)(ctx);
+    running = recs.filter(function (r) {
+      return r.state === 'running';
+    });
+  } catch {
+    return { demoted: 0, counted: 0 };
+  }
+  const activeIds = Object.create(null);
+  const eligible = [];
+  for (let i = 0; i < running.length; i++) {
+    const rec = running[i];
+    activeIds[rec.id] = true;
+    // Only an automatic idle classification may be reversed automatically. --light, a pattern and a
+    // manual `run light` are explicit scheduling decisions; measuring them must never undo them.
+    if (rec.parentJob || (rec.light && rec.lightBy !== 'idle')) {
+      delete state.idle[rec.id];
+      continue;
+    }
+    eligible.push(rec);
+  }
+  Object.keys(state.idle).forEach(function (id) {
+    if (!activeIds[id]) delete state.idle[id];
+  });
+  if (!eligible.length) return { demoted: 0, counted: 0 };
+  let table;
+  try {
+    table = await readCpuRowsAsync(deps, opts);
+  } catch {
+    return { demoted: 0, counted: 0 };
+  }
+  if (!table || (opts.signal && opts.signal.aborted)) return { demoted: 0, counted: 0 };
+  const settings = idleSettings(ctx);
+  let demoted = 0;
+  let counted = 0;
+  for (let i = 0; i < eligible.length; i++) {
+    const rec = eligible[i];
+    const groupCpu = groupCpuOf(table, rec);
+    let sample = state.idle[rec.id];
+    if (!groupCpu) {
+      // No evidence is not an idle waiter. Keep the baseline: a brief ps failure must not become a
+      // CPU burst later, or erase a long low-CPU interval before it.
+      continue;
+    }
+    const cpuSec = groupCpu.total;
+    if (
+      sample &&
+      (cpuSec < sample.cpuSec ||
+        sample.pid !== rec.pid ||
+        sample.pgid !== rec.pgid ||
+        sample.members !== groupCpu.members)
+    )
+      sample = null;
+    // The baseline is the start of the current window: it is kept across the minute-by-minute passes until the
+    // window is full or the group used more than the threshold, so a 15-minute window is measured over 15
+    // minutes and not over the last pass alone.
+    const fresh = { pid: rec.pid, pgid: rec.pgid, members: groupCpu.members, atMs: nowMs, cpuSec: cpuSec };
+    if (!sample) {
+      state.idle[rec.id] = fresh;
+      continue;
+    }
+    const elapsedMs = nowMs - sample.atMs;
+    const usedSec = cpuSec - sample.cpuSec;
+    if (usedSec < 0 || elapsedMs < 0) {
+      state.idle[rec.id] = fresh;
+      continue;
+    }
+    if (rec.light) {
+      // idle-light: counted again as soon as it used more than the threshold within one window
+      if (usedSec > settings.cpuSec) {
+        const changed = reclassRunning(ctx, rec.id, false, null, deps, { onlyIfIdleLight: true });
+        if (changed && !changed.light) counted++;
+        state.idle[rec.id] = fresh;
+      } else if (elapsedMs >= settings.windowMs) {
+        state.idle[rec.id] = fresh;
+      }
+    } else if (usedSec >= settings.cpuSec) {
+      state.idle[rec.id] = fresh; // busy in this window: a new window starts now
+    } else if (elapsedMs >= settings.windowMs) {
+      const changed = reclassRunning(ctx, rec.id, true, 'idle', deps);
+      if (changed && changed.light) demoted++;
+      state.idle[rec.id] = fresh;
+    }
+  }
+  return { demoted: demoted, counted: counted };
+}
+
 function resolveParentJob(ctx, req, rec) {
   if (rec && rec.parentJob) return rec.parentJob;
   const raw = req && req.env && typeof req.env.KEYFLIP_JOB_ID === 'string' ? req.env.KEYFLIP_JOB_ID.trim() : '';
@@ -778,11 +959,12 @@ function etimeSec(s) {
   );
 }
 
-// The process table: [{ pid, ppid, pgid, etime, ageSec, command }]. deps.ps may hand in the raw text
-// (tests) or a ready array.
+// The process table: [{ pid, ppid, pgid, etime, ageSec, cpuSec, command }]. deps.ps may hand in the raw
+// text (tests) or a ready array. CPU time is cumulative user + system seconds of the process.
 function processTable(deps) {
   deps = deps || {};
   let text;
+  let hasCpu;
   if (Array.isArray(deps.ps)) return deps.ps;
   if (typeof deps.ps === 'function') {
     const v = deps.ps();
@@ -791,26 +973,64 @@ function processTable(deps) {
   } else if (typeof deps.ps === 'string') {
     text = deps.ps;
   } else {
-    const r = (deps.run || execRun)('ps', ['-axww', '-o', 'pid=,ppid=,pgid=,etime=,command=']);
+    const r = (deps.run || execRun)('ps', ['-axww', '-o', 'pid=,ppid=,pgid=,etime=,time=,command=']);
     text = r && r.code === 0 ? r.stdout : '';
+    hasCpu = true;
   }
-  return parsePs(text);
+  return parsePs(text, hasCpu);
 }
 
-function parsePs(text) {
+function parsePs(text, hasCpu) {
   const out = [];
   String(text || '')
-    .split('\n')
+    .split(/\r?\n/)
     .forEach(function (line) {
-      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-      if (!m) return;
+      let pid;
+      let ppid;
+      let pgid;
+      let etime;
+      let cpuSec;
+      let command;
+      if (hasCpu === true) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
+        if (!m) return;
+        pid = parseInt(m[1], 10);
+        ppid = parseInt(m[2], 10);
+        pgid = parseInt(m[3], 10);
+        etime = m[4];
+        cpuSec = cpuTimeSec(m[5]);
+        command = m[6] !== undefined ? m[6] : '';
+      } else if (hasCpu === false) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
+        if (!m) return;
+        pid = parseInt(m[1], 10);
+        ppid = parseInt(m[2], 10);
+        pgid = parseInt(m[3], 10);
+        etime = m[4];
+        cpuSec = null;
+        command = m[5] !== undefined ? m[5] : '';
+      } else {
+        // Auto-detect only for raw string deps.ps: exact cpuTimeSec pattern allowing end-of-line.
+        const m =
+          /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)(?:\s+((?:(?:\d+-)?\d+:)?\d+:\d+(?:\.\d+)?)(?:\s+(.*)|$)|\s+(.*))?$/.exec(
+            line,
+          );
+        if (!m) return;
+        pid = parseInt(m[1], 10);
+        ppid = parseInt(m[2], 10);
+        pgid = parseInt(m[3], 10);
+        etime = m[4];
+        cpuSec = m[5] ? cpuTimeSec(m[5]) : null;
+        command = m[6] !== undefined ? m[6] : m[7] !== undefined ? m[7] : '';
+      }
       out.push({
-        pid: parseInt(m[1], 10),
-        ppid: parseInt(m[2], 10),
-        pgid: parseInt(m[3], 10),
-        etime: m[4],
-        ageSec: etimeSec(m[4]),
-        command: m[5],
+        pid: pid,
+        ppid: ppid,
+        pgid: pgid,
+        etime: etime,
+        ageSec: etimeSec(etime),
+        cpuSec: cpuSec,
+        command: command,
       });
     });
   return out;
@@ -822,7 +1042,7 @@ function procRow(pid, deps) {
   deps = deps || {};
   if (deps.ps !== undefined) return procOf(processTable(deps), pid);
   const r = (deps.run || execRun)('ps', ['-ww', '-o', 'pid=,ppid=,pgid=,etime=,command=', '-p', String(pid)]);
-  return procOf(parsePs(r && r.code === 0 ? r.stdout : ''), pid);
+  return procOf(parsePs(r && r.code === 0 ? r.stdout : '', false), pid);
 }
 
 function procOf(table, pid) {
@@ -1003,6 +1223,7 @@ function serve(ctx, opts) {
   const adopted = {}; // id -> true (live jobs from an earlier runner; only liveness is known)
   const lastCritical = {}; // id -> bool, lock-driven transitions
   const flagState = { lastChecked: {}, lastOwnerEtime: {}, orphan: {} };
+  const idleState = {};
 
   function finish(id, code, signal, extra) {
     let rec = null;
@@ -1059,6 +1280,7 @@ function serve(ctx, opts) {
     delete flagState.lastChecked[id];
     delete flagState.lastOwnerEtime[id];
     delete flagState.orphan[id];
+    if (idleState.idle) delete idleState.idle[id];
     return rec;
   }
 
@@ -1360,8 +1582,12 @@ function serve(ctx, opts) {
     let lastArchiveMs = 0;
     const archiveEveryMs =
       typeof opts.archiveEveryMs === 'number' && opts.archiveEveryMs > 0 ? opts.archiveEveryMs : ARCHIVE_INTERVAL_MS;
-    const slowEvery = Math.max(1, Math.round(2000 / pollMs)); // liveness and lock checks every ~2 s
+    const slowEveryMs = typeof opts.slowEveryMs === 'number' && opts.slowEveryMs > 0 ? opts.slowEveryMs : 2000;
+    const slowEvery = Math.max(1, Math.round(slowEveryMs / pollMs)); // liveness and lock checks every ~2 s
     let flagCheckBusy = false;
+    let idleCheckBusy = false;
+    const cpuSampleCache = { atMs: null, sample: null, inflight: null };
+    const stopAc = new AbortController();
     const maybeArchive = function () {
       if (lastArchiveMs && Date.now() - lastArchiveMs < archiveEveryMs) return;
       lastArchiveMs = Date.now();
@@ -1382,11 +1608,15 @@ function serve(ctx, opts) {
         });
     };
     const maybeCheckFlags = function () {
-      if (flagCheckBusy) return;
+      if (flagCheckBusy || stopped) return;
       flagCheckBusy = true;
       Promise.resolve()
         .then(function () {
-          return checkFlags(ctx, flagState, Object.assign({}, opts, { ids: trackedIds() }));
+          return checkFlags(
+            ctx,
+            flagState,
+            Object.assign({}, opts, { ids: trackedIds(), cpuCache: cpuSampleCache, signal: stopAc.signal }),
+          );
         })
         .catch(function () {
           /* a failed flag check must never stop the runner */
@@ -1395,11 +1625,49 @@ function serve(ctx, opts) {
           flagCheckBusy = false;
         });
     };
+    const maybeCheckIdle = function () {
+      if (idleCheckBusy || stopped) return;
+      const nowMs = nowMsOf(opts.deps);
+      const everyMs =
+        typeof opts.idleSampleEveryMs === 'number' && opts.idleSampleEveryMs >= 0
+          ? opts.idleSampleEveryMs
+          : IDLE_SAMPLE_INTERVAL_MS;
+      if (
+        typeof idleState.lastIdleAt === 'number' &&
+        nowMs >= idleState.lastIdleAt &&
+        nowMs - idleState.lastIdleAt < everyMs
+      ) {
+        return;
+      }
+      idleCheckBusy = true;
+      Promise.resolve()
+        .then(function () {
+          return checkIdle(
+            ctx,
+            idleState,
+            Object.assign({}, opts, { ids: trackedIds(), cpuCache: cpuSampleCache, signal: stopAc.signal }),
+          );
+        })
+        .then(function (idle) {
+          if (stopped) return;
+          if (idle && idle.demoted > 0) {
+            queueDirty = true;
+            drainQueue();
+          }
+        })
+        .catch(function () {
+          /* an unreadable process table or config never stops the runner */
+        })
+        .finally(function () {
+          idleCheckBusy = false;
+        });
+    };
     let drainSoon = false;
     const tick = function () {
       const isSlow = ticks++ % slowEvery === 0;
       if (isSlow) watchAdopted();
       if (isSlow || queueDirty) drainQueue();
+      maybeCheckIdle();
       if (!isSlow) return;
       watchCritical();
       maybeArchive();
@@ -1429,6 +1697,7 @@ function serve(ctx, opts) {
     const stop = function () {
       if (stopped) return;
       stopped = true;
+      stopAc.abort();
       clearInterval(iv);
       if (watcher) watcher.close();
       const cur = readRunner(ctx);
@@ -2042,22 +2311,47 @@ function cpuTimeSec(s) {
   return (days * 24 + hours) * 3600 + mins * 60 + secs;
 }
 
-// Parse `ps -ax -o pid=,pgid=,time=` text into a null-prototype { [pgid]: totalCpuSec } map.
-function parsePsCpu(text) {
-  const map = Object.create(null);
-  let count = 0;
+// Parse `ps -ax -o pid=,pgid=,time=` text into [{ pid, pgid, cpuSec }].
+function parsePsCpuRows(text) {
+  const rows = [];
   String(text || '')
-    .split('\n')
+    .split(/\r?\n/)
     .forEach(function (line) {
       const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
       if (!m) return;
+      const pid = parseInt(m[1], 10);
       const pgid = parseInt(m[2], 10);
-      const sec = cpuTimeSec(m[3]);
-      if (!(pgid > 0) || sec === null) return;
-      map[pgid] = (map[pgid] || 0) + sec;
-      count++;
+      if (!(pgid > 0)) return;
+      rows.push({ pid: pid, pgid: pgid, cpuSec: cpuTimeSec(m[3]) });
     });
-  return count > 0 ? map : null;
+  return rows;
+}
+
+// Parse `ps -ax -o pid=,pgid=,time=` text into a null-prototype { [pgid]: totalCpuSec } map.
+function parsePsCpu(text) {
+  return sumCpuRows(parsePsCpuRows(text));
+}
+
+function normalizeCpuRows(rows) {
+  if (!Array.isArray(rows)) return null;
+  const out = [];
+  for (let i = 0; i < rows.length; i++) {
+    const p = rows[i];
+    if (!p || typeof p !== 'object') continue;
+    const pid = typeof p.pid === 'number' ? p.pid : parseInt(String(p.pid || ''), 10);
+    const pgid = typeof p.pgid === 'number' ? p.pgid : parseInt(String(p.pgid || ''), 10);
+    let sec = null;
+    if (typeof p.cpuSec === 'number' && Number.isFinite(p.cpuSec) && p.cpuSec >= 0) sec = p.cpuSec;
+    else if (p.time !== undefined) sec = cpuTimeSec(p.time);
+    out.push({ pid: Number.isFinite(pid) ? pid : 0, pgid: Number.isFinite(pgid) ? pgid : 0, cpuSec: sec });
+  }
+  return out;
+}
+
+function parseCpuTextToRows(text) {
+  const rows = parsePsCpuRows(text);
+  if (rows.length > 0 || String(text || '').trim() === '') return rows;
+  return parsePs(text);
 }
 
 function sumCpuRows(rows) {
@@ -2079,37 +2373,171 @@ function sumCpuRows(rows) {
   return count > 0 ? map : null;
 }
 
-function groupCpuTable(deps) {
+function cpuPsTimeoutMsOf(opts, deps) {
+  if (
+    opts &&
+    typeof opts.idlePsTimeoutMs === 'number' &&
+    Number.isFinite(opts.idlePsTimeoutMs) &&
+    opts.idlePsTimeoutMs > 0
+  ) {
+    return opts.idlePsTimeoutMs;
+  }
+  if (deps && typeof deps.psTimeoutMs === 'number' && Number.isFinite(deps.psTimeoutMs) && deps.psTimeoutMs > 0) {
+    return deps.psTimeoutMs;
+  }
+  return CPU_PS_TIMEOUT_MS;
+}
+
+function cpuCacheTtlMs(opts) {
+  const idleEvery =
+    opts && typeof opts.idleSampleEveryMs === 'number' && opts.idleSampleEveryMs >= 0
+      ? opts.idleSampleEveryMs
+      : IDLE_SAMPLE_INTERVAL_MS;
+  const flagEvery =
+    opts && typeof opts.flagCheckEveryMs === 'number' && opts.flagCheckEveryMs >= 0
+      ? opts.flagCheckEveryMs
+      : FLAG_CHECK_INTERVAL_MS;
+  const base = Math.min(idleEvery, flagEvery);
+  if (base <= 0) return 0;
+  return Math.max(0, base - Math.min(5000, Math.floor(base / 4)));
+}
+
+function raceTimeout(valueOrPromise, timeoutMs, signal) {
+  if (!valueOrPromise || typeof valueOrPromise.then !== 'function') {
+    return { timedOut: false, value: valueOrPromise };
+  }
+  if (signal && signal.aborted) {
+    return Promise.resolve({ timedOut: true, value: null });
+  }
+  return new Promise(function (resolve) {
+    let settled = false;
+    let timer = null;
+    function onAbort() {
+      finish({ timedOut: true, value: null });
+    }
+    function finish(res) {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+      resolve(res);
+    }
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      timer = setTimeout(function () {
+        finish({ timedOut: true, value: null });
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+    Promise.resolve(valueOrPromise).then(
+      function (val) {
+        finish({ timedOut: false, value: val });
+      },
+      function () {
+        finish({ timedOut: true, value: null });
+      },
+    );
+  });
+}
+
+function sampleFromValue(v, allowObjectMap) {
+  if (Array.isArray(v)) return { rows: normalizeCpuRows(v), map: null };
+  if (typeof v === 'string') return { rows: parseCpuTextToRows(v), map: null };
+  if (allowObjectMap && v && typeof v === 'object') return { rows: null, map: v };
+  return null;
+}
+
+async function fetchCpuSampleRaw(deps, timeoutMs, signal) {
+  try {
+    if (deps.psCpu !== undefined) {
+      const raw =
+        typeof deps.psCpu === 'function'
+          ? deps.psCpu(CPU_PS_ARGS.slice(), { timeoutMs: timeoutMs, signal: signal })
+          : deps.psCpu;
+      const raced = await raceTimeout(raw, timeoutMs, signal);
+      if (raced.timedOut) return null;
+      return sampleFromValue(raced.value, true);
+    }
+    if (deps.ps !== undefined) {
+      const raw = typeof deps.ps === 'function' ? deps.ps(CPU_PS_ARGS.slice()) : deps.ps;
+      const raced = await raceTimeout(raw, timeoutMs, signal);
+      if (raced.timedOut) return null;
+      return sampleFromValue(raced.value, false);
+    }
+    const runFn =
+      typeof deps.runAsync === 'function' ? deps.runAsync : typeof deps.run === 'function' ? deps.run : execRunAsync;
+    const raw = runFn('ps', CPU_PS_ARGS.slice(), undefined, { timeoutMs: timeoutMs });
+    const raced = await raceTimeout(raw, timeoutMs, signal);
+    if (raced.timedOut) return null;
+    const res = raced.value;
+    if (!res || res.timedOut || res.code !== 0) return null;
+    return { rows: parsePsCpuRows(res.stdout), map: null };
+  } catch {
+    return null;
+  }
+}
+
+async function readCpuSampleAsync(deps, opts) {
   deps = deps || {};
+  opts = opts || {};
+  const nowMs = nowMsOf(deps);
+  const timeoutMs = cpuPsTimeoutMsOf(opts, deps);
+  const signal = opts.signal || null;
+  const cache = opts.cpuCache || null;
+  const ttlMs = cache ? cpuCacheTtlMs(opts) : 0;
+  if (cache && ttlMs > 0) {
+    if (cache.sample && typeof cache.atMs === 'number' && nowMs >= cache.atMs && nowMs - cache.atMs < ttlMs) {
+      return cache.sample;
+    }
+    if (cache.inflight && nowMs >= cache.inflight.atMs && nowMs - cache.inflight.atMs < ttlMs) {
+      return await cache.inflight.promise;
+    }
+    const p = fetchCpuSampleRaw(deps, timeoutMs, signal);
+    cache.inflight = { atMs: nowMs, promise: p };
+    try {
+      const sample = await p;
+      if (sample) {
+        cache.sample = sample;
+        cache.atMs = nowMs;
+      }
+      return sample;
+    } finally {
+      if (cache.inflight && cache.inflight.promise === p) cache.inflight = null;
+    }
+  }
+  return await fetchCpuSampleRaw(deps, timeoutMs, signal);
+}
+
+async function readCpuRowsAsync(deps, opts) {
+  const sample = await readCpuSampleAsync(deps, opts);
+  return sample && Array.isArray(sample.rows) ? sample.rows : null;
+}
+
+async function groupCpuTableAsync(deps, opts) {
+  deps = deps || {};
+  opts = opts || {};
   try {
     if (deps.groupCpu !== undefined) {
-      const v = typeof deps.groupCpu === 'function' ? deps.groupCpu() : deps.groupCpu;
+      const raw = typeof deps.groupCpu === 'function' ? deps.groupCpu() : deps.groupCpu;
+      const raced = await raceTimeout(raw, cpuPsTimeoutMsOf(opts, deps), opts.signal || null);
+      if (raced.timedOut) return null;
+      const v = raced.value;
       if (v && typeof v === 'object' && !Array.isArray(v)) return v;
       if (Array.isArray(v)) return sumCpuRows(v);
       if (typeof v === 'string') return parsePsCpu(v);
       return null;
     }
-    if (deps.psCpu !== undefined) {
-      const v = typeof deps.psCpu === 'function' ? deps.psCpu(['-ax', '-o', 'pid=,pgid=,time=']) : deps.psCpu;
-      if (Array.isArray(v)) return sumCpuRows(v);
-      if (typeof v === 'string') return parsePsCpu(v);
-      if (v && typeof v === 'object') return v;
-      return null;
-    }
-    if (typeof deps.ps === 'function') {
-      const v = deps.ps(['-ax', '-o', 'pid=,pgid=,time=']);
-      if (Array.isArray(v)) return sumCpuRows(v);
-      if (typeof v === 'string') return parsePsCpu(v);
-      return null;
-    }
-    if (Array.isArray(deps.ps)) {
-      return sumCpuRows(deps.ps);
-    }
-    if (typeof deps.ps === 'string') {
-      return parsePsCpu(deps.ps);
-    }
-    const r = (deps.run || execRun)('ps', ['-ax', '-o', 'pid=,pgid=,time=']);
-    return r && r.code === 0 ? parsePsCpu(r.stdout) : null;
+    const sample = await readCpuSampleAsync(deps, opts);
+    if (!sample) return null;
+    if (sample.map) return sample.map;
+    return sample.rows ? sumCpuRows(sample.rows) : null;
   } catch {
     return null;
   }
@@ -2327,7 +2755,7 @@ async function checkOrphanIdleJob(ctx, rec, state, nowMs, idleMin, graceMin, fsM
     if (logChanged || !logIdle) activeReasons.push('log');
     if (inCritical) activeReasons.push('critical');
     if (!activeReasons.length) {
-      const cpuSec = getGroupCpu(rec.pgid);
+      const cpuSec = await getGroupCpu(rec.pgid);
       if (cpuSec === null) return;
       recordCpuSample(entry, nowMs, cpuSec, idleWindowMs);
       if (!isGroupCpuIdle(entry, nowMs, idleWindowMs, cpuSec, entry.idleStartCpuSec)) {
@@ -2455,7 +2883,7 @@ async function checkOrphanIdleJob(ctx, rec, state, nowMs, idleMin, graceMin, fsM
   }
 
   if (inCritical) return;
-  const cpuSec = getGroupCpu(rec.pgid);
+  const cpuSec = await getGroupCpu(rec.pgid);
   if (cpuSec === null) return;
   recordCpuSample(entry, nowMs, cpuSec, idleWindowMs);
   if (!logIdle || !isGroupCpuIdle(entry, nowMs, idleWindowMs, cpuSec, null)) return;
@@ -2543,10 +2971,10 @@ async function checkFlags(ctx, state, opts) {
   const graceMin = orphanGraceMinOf(ctx);
   let cpuTableLoaded = false;
   let cpuTable = null;
-  const getGroupCpu = function (pgid) {
+  const getGroupCpu = async function (pgid) {
     if (!cpuTableLoaded) {
       cpuTableLoaded = true;
-      cpuTable = groupCpuTable(deps);
+      cpuTable = await groupCpuTableAsync(deps, opts);
     }
     if (!cpuTable || !(pgid > 0)) return null;
     return Object.prototype.hasOwnProperty.call(cpuTable, pgid) ? cpuTable[pgid] : null;
@@ -2679,6 +3107,16 @@ async function checkFlags(ctx, state, opts) {
     }
   }
   return { checked: checked, flagged: flagged };
+}
+
+function setLight(ctx, id, light, deps) {
+  const current = readJob(ctx, checkId(id));
+  if (!current) throw new Error('no such job: ' + id);
+  if (current.state !== 'running') throw new Error('job ' + id + ' is not running (' + current.state + ')');
+  const rec = reclassRunning(ctx, id, !!light, light ? 'manual' : null, deps);
+  if (!rec || rec.state !== 'running')
+    throw new Error('job ' + id + ' ended while its class was being changed; nothing was restarted');
+  return rec;
 }
 
 // `critical enter|leave` — the job says it is (no longer) inside a section a switch must not cut.
@@ -2993,10 +3431,14 @@ export {
   findOwnerProcess,
   resolveMaxRunMs,
   checkFlags,
-  cpuTimeSec,
+  checkIdle,
+  setLight,
+  parsePs,
+  procRow,
   parsePsCpu,
   processTable,
   etimeSec,
+  cpuTimeSec,
   criticalOf,
   lockHeldBy,
   readJob,
