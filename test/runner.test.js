@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import { EventEmitter } from 'events';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -463,6 +464,7 @@ test('MCP: the runner, ledger and state tools are listed; start and stop need co
     'keyflip_state',
     'keyflip_run_start',
     'keyflip_run_stop',
+    'keyflip_run_prio',
   ].forEach(function (n) {
     assert.ok(names.indexOf(n) !== -1, n + ' is listed');
   });
@@ -470,7 +472,7 @@ test('MCP: the runner, ledger and state tools are listed; start and stop need co
   ['keyflip_run_list', 'keyflip_run_status', 'keyflip_ledger_query', 'keyflip_state'].forEach(function (n) {
     assert.strictEqual(byName(n).annotations.readOnlyHint, true, n + ' is read-only');
   });
-  for (const n of ['keyflip_run_start', 'keyflip_run_stop']) {
+  for (const n of ['keyflip_run_start', 'keyflip_run_stop', 'keyflip_run_prio']) {
     assert.strictEqual(byName(n).annotations.readOnlyHint, false);
     const r = await mcp.handle(ctx, {
       jsonrpc: '2.0',
@@ -479,7 +481,11 @@ test('MCP: the runner, ledger and state tools are listed; start and stop need co
       params: {
         name: n,
         arguments:
-          n === 'keyflip_run_start' ? { owner: 'agy:x', command: ['true'] } : { id: 'j-20261201-120000-abcdef' },
+          n === 'keyflip_run_start'
+            ? { owner: 'agy:x', command: ['true'] }
+            : n === 'keyflip_run_prio'
+              ? { id: 'j-20261201-120000-abcdef', priority: 'high' }
+              : { id: 'j-20261201-120000-abcdef' },
       },
     });
     assert.strictEqual(r.result.isError, true);
@@ -2083,6 +2089,414 @@ test('FAB-3570 AC2/AC3: pattern-matched submit sets light/lightBy, bypasses full
     assert.strictEqual(corruptCfgJob.state, 'running');
     assert.strictEqual(corruptCfgJob.light, false);
     assert.strictEqual(corruptCfgJob.lightBy, null);
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});
+
+// ---- FAB-3662: runner job priority (high | normal | low) ------------------------------------------
+
+function slow() {
+  const env = process.env.KEYFLIP_TEST_SLOW;
+  if (env !== undefined && env.trim() !== '') {
+    const n = Number(env);
+    if (Number.isInteger(n) && n >= 1) return n;
+  }
+  return Math.min(8, Math.max(1, Math.ceil(os.loadavg()[0] / (os.cpus().length || 1))));
+}
+
+function readQueueReq(ctx, id) {
+  return JSON.parse(fs.readFileSync(path.join(runner.runnerDir(ctx), 'queue', id + '.json'), 'utf8'));
+}
+
+test('FAB-3662: priority ordering (high > normal > low) with FIFO tie-breaking and queue file field', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 1);
+  const fake = makeFakeSpawn();
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal, spawn: fake.spawn });
+  const deadline = 10000 * slow();
+  try {
+    const t0 = Date.now();
+    const holder = await runner.submit(
+      ctx,
+      { owner: 'script:holder', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: t0 },
+    );
+    assert.strictEqual(holder.state, 'running');
+    assert.strictEqual(holder.priority, 'normal');
+
+    const jLow = await runner.submit(
+      ctx,
+      { owner: 'script:low', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'low', env: {} },
+      { nowMs: t0 + 10 },
+    );
+    const jNorm1 = await runner.submit(
+      ctx,
+      { owner: 'script:norm1', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: t0 + 20 },
+    );
+    const jNorm2 = await runner.submit(
+      ctx,
+      { owner: 'script:norm2', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'normal', env: {} },
+      { nowMs: t0 + 30 },
+    );
+    const jHigh1 = await runner.submit(
+      ctx,
+      { owner: 'script:high1', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'high', env: {} },
+      { nowMs: t0 + 40 },
+    );
+    const jHigh2 = await runner.submit(
+      ctx,
+      { owner: 'script:high2', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'high', env: {} },
+      { nowMs: t0 + 50 },
+    );
+
+    assert.strictEqual(jLow.state, 'waiting');
+    assert.strictEqual(jNorm1.state, 'waiting');
+    assert.strictEqual(jNorm2.state, 'waiting');
+    assert.strictEqual(jHigh1.state, 'waiting');
+    assert.strictEqual(jHigh2.state, 'waiting');
+
+    // queue/<id>.json carries priority.
+    assert.strictEqual(readQueueReq(ctx, jLow.id).priority, 'low');
+    assert.strictEqual(readQueueReq(ctx, jNorm1.id).priority, 'normal');
+    assert.strictEqual(readQueueReq(ctx, jHigh1.id).priority, 'high');
+
+    // waitingAhead follows priority first, then arrival order.
+    assert.strictEqual(runner.waitingAhead(ctx, jHigh1.id), 0);
+    assert.strictEqual(runner.waitingAhead(ctx, jHigh2.id), 1);
+    assert.strictEqual(runner.waitingAhead(ctx, jNorm1.id), 2);
+    assert.strictEqual(runner.waitingAhead(ctx, jNorm2.id), 3);
+    assert.strictEqual(runner.waitingAhead(ctx, jLow.id), 4);
+
+    // High starts write one run.priority ledger event; normal/low do not.
+    const high1Evs = ledger.query(ctx, { job: jHigh1.id, kind: 'run.priority' });
+    assert.strictEqual(high1Evs.length, 1);
+    assert.strictEqual(high1Evs[0].result, 'none->high');
+    assert.match(high1Evs[0].reason, /from=none to=high by=script:high1/);
+    assert.strictEqual(ledger.query(ctx, { job: jNorm1.id, kind: 'run.priority' }).length, 0);
+    assert.strictEqual(ledger.query(ctx, { job: jLow.id, kind: 'run.priority' }).length, 0);
+
+    // Release slots one at a time and verify exact start order: high1 -> high2 -> norm1 -> norm2 -> low.
+    const expectedOrder = [jHigh1, jHigh2, jNorm1, jNorm2, jLow];
+    let currentRunningPid = holder.pid;
+    for (let i = 0; i < expectedOrder.length; i++) {
+      const nextJob = expectedOrder[i];
+      fake.exitPid(currentRunningPid, 0);
+      const started = await until(
+        () => {
+          const r = runner.readJob(ctx, nextJob.id);
+          return r && r.state === 'running' ? r : null;
+        },
+        deadline,
+        nextJob.owner + ' to start next',
+      );
+      for (let k = i + 1; k < expectedOrder.length; k++) {
+        assert.strictEqual(
+          runner.readJob(ctx, expectedOrder[k].id).state,
+          'waiting',
+          expectedOrder[k].owner + ' stays waiting while ' + nextJob.owner + ' holds slot',
+        );
+      }
+      currentRunningPid = started.pid;
+    }
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});
+
+test('FAB-3662: run prio promotes/demotes waiting and queued jobs, writes ledger audit, resolves --by, refuses running/finished', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 1);
+  const fake = makeFakeSpawn();
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal, spawn: fake.spawn });
+  const deadline = 10000 * slow();
+  const prevOwnerEnv = process.env.KEYFLIP_RUN_OWNER;
+  delete process.env.KEYFLIP_RUN_OWNER;
+  try {
+    const t0 = Date.now();
+    const running = await runner.submit(
+      ctx,
+      { owner: 'script:running', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: t0 },
+    );
+    const w1 = await runner.submit(
+      ctx,
+      { owner: 'script:w1', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: t0 + 10 },
+    );
+    const w2 = await runner.submit(
+      ctx,
+      { owner: 'script:w2', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: t0 + 20 },
+    );
+    assert.strictEqual(runner.waitingAhead(ctx, w1.id), 0);
+    assert.strictEqual(runner.waitingAhead(ctx, w2.id), 1);
+
+    // Promote w2 via CLI with explicit --by.
+    const cliPrio = runIo();
+    await runnercli.runCli(ctx, ['prio', w2.id, 'high', '--by', 'claude:boss'], cliPrio.io);
+    assert.strictEqual(cliPrio.out.failed, null);
+    assert.match(cliPrio.out.printed[0], /priority normal -> high \(by claude:boss\)/);
+    assert.strictEqual(runner.waitingAhead(ctx, w2.id), 0);
+    assert.strictEqual(runner.waitingAhead(ctx, w1.id), 1);
+
+    const w2Evs = ledger.query(ctx, { job: w2.id, kind: 'run.priority' });
+    assert.strictEqual(w2Evs.length, 1);
+    assert.strictEqual(w2Evs[0].job_id, w2.id);
+    assert.strictEqual(w2Evs[0].result, 'normal->high');
+    assert.strictEqual(w2Evs[0].reason, 'from=normal to=high by=claude:boss');
+
+    // Demoting w2 back to low via MCP uses KEYFLIP_RUN_OWNER default when `by` is omitted.
+    process.env.KEYFLIP_RUN_OWNER = 'kiro:triage';
+    const mcpDemote = await mcp.handle(ctx, {
+      jsonrpc: '2.0',
+      id: 41,
+      method: 'tools/call',
+      params: { name: 'keyflip_run_prio', arguments: { id: w2.id, priority: 'low', confirm: true } },
+    });
+    assert.strictEqual(mcpDemote.result.isError, false);
+    assert.strictEqual(mcpDemote.result.structuredContent.from, 'high');
+    assert.strictEqual(mcpDemote.result.structuredContent.to, 'low');
+    assert.strictEqual(mcpDemote.result.structuredContent.by, 'kiro:triage');
+    assert.strictEqual(runner.waitingAhead(ctx, w1.id), 0);
+    assert.strictEqual(runner.waitingAhead(ctx, w2.id), 1);
+
+    // Without KEYFLIP_RUN_OWNER and without --by, falls back to the job's owner; same normal->normal writes no event.
+    delete process.env.KEYFLIP_RUN_OWNER;
+    const beforeW1Count = ledger.query(ctx, { job: w1.id, kind: 'run.priority' }).length;
+    const sameRes = runner.prio(ctx, w1.id, 'normal');
+    assert.strictEqual(sameRes.by, 'script:w1');
+    assert.strictEqual(sameRes.changed, false);
+    assert.strictEqual(ledger.query(ctx, { job: w1.id, kind: 'run.priority' }).length, beforeW1Count);
+
+    // Promote w2 again so w2 starts before w1 when running exits.
+    const promoteAgain = await mcp.handle(ctx, {
+      jsonrpc: '2.0',
+      id: 42,
+      method: 'tools/call',
+      params: { name: 'keyflip_run_prio', arguments: { id: w2.id, priority: 'high', confirm: true } },
+    });
+    assert.strictEqual(promoteAgain.result.isError, false);
+    assert.strictEqual(promoteAgain.result.structuredContent.by, 'script:w2');
+    assert.strictEqual(runner.waitingAhead(ctx, w2.id), 0);
+
+    // Queued job (written on disk, not yet picked up) can also have its priority changed.
+    const queuedOnly = fakeJob(ctx, {
+      state: 'queued',
+      pid: null,
+      pgid: null,
+      startedAt: null,
+      startedAtMs: null,
+      requestedAt: new Date(t0 + 30).toISOString(),
+    });
+    const qRes = runner.prio(ctx, queuedOnly.id, 'high', { by: 'script:ops' });
+    assert.strictEqual(qRes.job.priority, 'high');
+    assert.strictEqual(qRes.from, 'normal');
+
+    // Refused on running job.
+    assert.throws(() => runner.prio(ctx, running.id, 'high'), /state is running/);
+    const cliRunErr = runIo();
+    await runnercli.runCli(ctx, ['prio', running.id, 'high'], cliRunErr.io);
+    assert.match(cliRunErr.out.failed, /state is running/);
+
+    // Refused on exited and archived jobs.
+    const doneJob = fakeJob(ctx, { state: 'exited', exitCode: 0, endedAt: new Date(t0 - 1000).toISOString() });
+    assert.throws(() => runner.prio(ctx, doneJob.id, 'high'), /state is exited/);
+
+    const archivedJob = fakeJob(ctx, { state: 'exited', exitCode: 0, endedAt: new Date(t0 - 60 * 3600e3).toISOString() });
+    runner.archiveDone(ctx, { nowMs: t0, keepMs: 3600e3 });
+    assert.throws(() => runner.prio(ctx, archivedJob.id, 'high'), /state is exited/);
+
+    // Free running's slot -> w2 starts before w1.
+    fake.exitPid(running.pid, 0);
+    await until(() => runner.readJob(ctx, w2.id).state === 'running', deadline, 'promoted w2 starts first');
+    assert.strictEqual(runner.readJob(ctx, w1.id).state, 'waiting');
+  } finally {
+    if (prevOwnerEnv === undefined) delete process.env.KEYFLIP_RUN_OWNER;
+    else process.env.KEYFLIP_RUN_OWNER = prevOwnerEnv;
+    ac.abort();
+    await srv;
+  }
+});
+
+test('FAB-3662: legacy record without priority is treated as normal in status, list, and ordering', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 1);
+  const t0 = Date.UTC(2026, 11, 11, 1, 0, 0);
+
+  const holder = fakeJob(ctx, {
+    state: 'running',
+    pid: 46001,
+    pgid: 46001,
+    startedAt: new Date(t0 - 1000).toISOString(),
+    startedAtMs: t0 - 1000,
+  });
+  const legacyWait = fakeJob(ctx, {
+    owner: 'script:legacy',
+    state: 'waiting',
+    pid: null,
+    pgid: null,
+    startedAt: null,
+    startedAtMs: null,
+    requestedAt: new Date(t0).toISOString(),
+    waitingSince: new Date(t0).toISOString(),
+  });
+  const lowWait = fakeJob(ctx, {
+    owner: 'script:low',
+    state: 'waiting',
+    priority: 'low',
+    pid: null,
+    pgid: null,
+    startedAt: null,
+    startedAtMs: null,
+    requestedAt: new Date(t0 - 500).toISOString(),
+    waitingSince: new Date(t0 - 500).toISOString(),
+  });
+  const highWait = fakeJob(ctx, {
+    owner: 'script:high',
+    state: 'waiting',
+    priority: 'high',
+    pid: null,
+    pgid: null,
+    startedAt: null,
+    startedAtMs: null,
+    requestedAt: new Date(t0 + 500).toISOString(),
+    waitingSince: new Date(t0 + 500).toISOString(),
+  });
+
+  // Ensure the legacy record file truly omits `priority`.
+  const legacyPath = path.join(runner.runnerDir(ctx), 'jobs', legacyWait.id + '.json');
+  const legacyRaw = JSON.parse(fs.readFileSync(legacyPath, 'utf8'));
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(legacyRaw, 'priority'), false);
+
+  assert.strictEqual(runner.status(ctx, legacyWait.id).priority, 'normal');
+  assert.strictEqual(runner.status(ctx, holder.id).priority, 'normal');
+  assert.strictEqual(runner.waitingAhead(ctx, highWait.id), 0);
+  assert.strictEqual(runner.waitingAhead(ctx, legacyWait.id), 1);
+  assert.strictEqual(runner.waitingAhead(ctx, lowWait.id), 2);
+
+  const listJson = runJsonIo();
+  await runnercli.runCli(ctx, ['list', '--json'], listJson.io);
+  assert.strictEqual(listJson.out.json.jobs.find((j) => j.id === legacyWait.id).priority, 'normal');
+});
+
+test('FAB-3662: validation, CLI/MCP display, waitingAhead message, and ceiling/non-preemption invariants', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 1);
+  const fake = makeFakeSpawn();
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal, spawn: fake.spawn });
+  try {
+    const t0 = Date.now();
+    // Invalid priorities are refused by CLI, submit(), and MCP.
+    const bogusCli = runIo();
+    await runnercli.runCli(
+      ctx,
+      ['--owner', 'script:bad', '--priority', 'bogus', '--cwd', ctx.home, '--', 'true'],
+      bogusCli.io,
+    );
+    assert.match(bogusCli.out.failed, /invalid priority 'bogus'/);
+    assert.match(bogusCli.out.failed, /usage: keyflip run/);
+
+    await assert.rejects(
+      runner.submit(ctx, { owner: 'script:bad2', cmd: ['true'], cwd: ctx.home, priority: 'urgent', env: {} }),
+      /invalid priority 'urgent'/,
+    );
+
+    const bogusMcp = await mcp.handle(ctx, {
+      jsonrpc: '2.0',
+      id: 50,
+      method: 'tools/call',
+      params: {
+        name: 'keyflip_run_start',
+        arguments: { owner: 'script:bad-mcp', command: ['true'], cwd: ctx.home, priority: 'bogus', confirm: true },
+      },
+    });
+    assert.strictEqual(bogusMcp.result.isError, true);
+    assert.match(bogusMcp.result.content[0].text, /invalid priority/);
+
+    // High-priority job fills the 1/1 slot when started on an empty ceiling.
+    const runningHigh = await runner.submit(
+      ctx,
+      { owner: 'script:run-high', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'high', env: {} },
+      { nowMs: t0 },
+    );
+    assert.strictEqual(runningHigh.state, 'running');
+    assert.strictEqual(runningHigh.priority, 'high');
+
+    // Submitting a normal job and then a high job: neither exceeds maxJobs=1 nor preempts runningHigh;
+    // CLI high job reports 0 ahead because it jumps ahead of the normal waiter.
+    const normalWaiter = await runner.submit(
+      ctx,
+      { owner: 'script:norm-wait', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: t0 + 10 },
+    );
+    assert.strictEqual(normalWaiter.state, 'waiting');
+
+    const cliHigh = runIo();
+    await runnercli.runCli(
+      ctx,
+      ['--owner', 'script:cli-high', '--priority', 'high', '--cwd', ctx.home, '--', 'sleep', '60'],
+      cliHigh.io,
+    );
+    assert.strictEqual(cliHigh.out.failed, null);
+    const cliHighId = cliHigh.out.printed[0];
+    assert.strictEqual(cliHigh.out.printed[1], '  waiting for a runner slot (1/1 busy, 0 ahead)');
+    assert.strictEqual(runner.slotsSummary(ctx).used, 1, 'priority never exceeds runner.maxJobs');
+    assert.strictEqual(runner.readJob(ctx, runningHigh.id).state, 'running', 'priority never preempts running job');
+
+    // MCP keyflip_run_start passes priority: 'low' through.
+    const mcpLow = await mcp.handle(ctx, {
+      jsonrpc: '2.0',
+      id: 51,
+      method: 'tools/call',
+      params: {
+        name: 'keyflip_run_start',
+        arguments: { owner: 'script:mcp-low', command: ['sleep', '60'], cwd: ctx.home, priority: 'low', confirm: true },
+      },
+    });
+    assert.strictEqual(mcpLow.result.isError, false);
+    const mcpLowJob = mcpLow.result.structuredContent.job;
+    assert.strictEqual(mcpLowJob.state, 'waiting');
+    assert.strictEqual(mcpLowJob.priority, 'low');
+
+    // run list displays prio=high / prio=low on running/waiting jobs and omits prio=normal.
+    const listText = runIo();
+    await runnercli.runCli(ctx, ['list'], listText.io);
+    const runLine = listText.out.printed.find((l) => l.indexOf(runningHigh.id) !== -1);
+    const highLine = listText.out.printed.find((l) => l.indexOf(cliHighId) !== -1);
+    const normLine = listText.out.printed.find((l) => l.indexOf(normalWaiter.id) !== -1);
+    const lowLine = listText.out.printed.find((l) => l.indexOf(mcpLowJob.id) !== -1);
+    assert.match(runLine, /\brunning prio=high\b/);
+    assert.match(highLine, /\bwaiting \([^)]+\) prio=high\b/);
+    assert.strictEqual(normLine.indexOf('prio='), -1);
+    assert.match(lowLine, /\bwaiting \([^)]+\) prio=low\b/);
+
+    // run status and --json include priority.
+    const statusText = runIo();
+    await runnercli.runCli(ctx, ['status', cliHighId], statusText.io);
+    assert.ok(statusText.out.printed.includes('  priority: high'));
+
+    const statusJson = runJsonIo();
+    await runnercli.runCli(ctx, ['status', mcpLowJob.id, '--json'], statusJson.io);
+    assert.strictEqual(statusJson.out.json.job.priority, 'low');
+
+    const listJson = runJsonIo();
+    await runnercli.runCli(ctx, ['list', '--json'], listJson.io);
+    assert.strictEqual(listJson.out.json.jobs.find((j) => j.id === cliHighId).priority, 'high');
+    assert.strictEqual(listJson.out.json.jobs.find((j) => j.id === normalWaiter.id).priority, 'normal');
+    assert.strictEqual(listJson.out.json.jobs.find((j) => j.id === mcpLowJob.id).priority, 'low');
+
+    // Help text mentions --priority and run prio.
+    const helpIo = runIo();
+    await runnercli.runCli(ctx, ['--help'], helpIo.io);
+    assert.match(helpIo.out.printed[0], /--priority high\|normal\|low/);
+    assert.match(helpIo.out.printed[0], /keyflip run prio <id> <high\|normal\|low>/);
   } finally {
     ac.abort();
     await srv;
