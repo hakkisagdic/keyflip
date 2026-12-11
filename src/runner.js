@@ -60,6 +60,10 @@ const DEFAULT_MAX_RUN_HOURS = {
   other: 24,
 };
 const LABEL = 'dev.keyflip.runner';
+const RUNNER_DOWN_MESSAGE =
+  'the keyflip runner is not running — start it once with `keyflip run install` (macOS launchd agent ' +
+  LABEL +
+  ') or keep `keyflip run serve` running under your service manager';
 const SUBCOMMANDS = [
   'status',
   'logs',
@@ -139,6 +143,9 @@ function checkId(id) {
 }
 function jobFile(ctx, id) {
   return path.join(jobsDir(ctx), checkId(id) + '.json');
+}
+function queueFile(ctx, id) {
+  return path.join(queueDir(ctx), checkId(id) + '.json');
 }
 function jobDoneFile(ctx, id) {
   return path.join(jobsDoneDir(ctx), checkId(id) + '.json');
@@ -1523,13 +1530,16 @@ async function submit(ctx, spec, opts) {
       ? parseOwnerPid(spec.ownerPid, true)
       : parseOwnerPid((opts.env || spec.env || process.env).KEYFLIP_OWNER_PID, false);
   const maxRunMs = resolveMaxRunMs(ctx, o.tool, spec.maxHours);
+  const detachEnv = opts.env || process.env;
+  const detach =
+    spec.detach !== undefined
+      ? !!spec.detach
+      : opts.detach !== undefined
+        ? !!opts.detach
+        : String((detachEnv && detachEnv.KEYFLIP_RUN_DETACH) || '').trim() === '1';
   const rs = opts.assumeRunner ? { alive: true, pid: opts.assumeRunner } : runnerUp(ctx, opts.deps);
-  if (!rs.alive) {
-    const err = new Error(
-      'the keyflip runner is not running — start it once with `keyflip run install` (macOS launchd agent ' +
-        LABEL +
-        ') or keep `keyflip run serve` running under your service manager',
-    );
+  if (!rs.alive && !detach) {
+    const err = new Error(RUNNER_DOWN_MESSAGE);
     // @ts-ignore
     err.code = 'RUNNER_DOWN';
     throw err;
@@ -1570,7 +1580,7 @@ async function submit(ctx, spec, opts) {
     state: 'queued',
     pid: null,
     pgid: null,
-    runnerPid: rs.pid,
+    runnerPid: rs.alive ? rs.pid : null,
     callerPid: callerPid,
     maxRunMs: maxRunMs,
     requestedAt: new Date(nowMs).toISOString(),
@@ -1586,9 +1596,23 @@ async function submit(ctx, spec, opts) {
     if (ownerProc.ownerStartedAtMs !== null) rec.ownerStartedAtMs = ownerProc.ownerStartedAtMs;
   }
   fs.mkdirSync(jobsDir(ctx), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(queueDir(ctx), { recursive: true, mode: 0o700 });
   writeJob(ctx, rec);
-  const qfile = path.join(queueDir(ctx), id + '.json');
+  const qfile = queueFile(ctx, id);
   atomicWrite(qfile, JSON.stringify({ id: id, priority: priority, env: spec.env || process.env }) + '\n', 0o600);
+  if (detach) {
+    if (priority === 'high') {
+      const by = resolveBy(spec.by, opts.env || spec.env || process.env, o.owner);
+      ledgerJob(
+        ctx,
+        'run.priority',
+        rec,
+        { result: 'none->high', reason: 'from=none to=high by=' + (by || '-') },
+        { nowMs: nowMs },
+      );
+    }
+    return readJobLive(ctx, id) || rec;
+  }
   const waitMs = opts.waitMs === undefined ? 10000 : opts.waitMs;
   const poll = async function (ms) {
     const until = Date.now() + ms;
@@ -2467,10 +2491,13 @@ export {
   AGENT_BINARIES,
   DEFAULT_MAX_RUN_HOURS,
   LABEL,
+  RUNNER_DOWN_MESSAGE,
   SUBCOMMANDS,
   PRIORITIES,
   APP_BUNDLES,
   runnerDir,
+  jobFile,
+  queueFile,
   flagNoticeFile,
   parseOwner,
   normalizePriority,
@@ -2490,6 +2517,7 @@ export {
   waitingAhead,
   lightPatternMatch,
   fmtAge,
+  runnerUp,
   isRunnerProcess,
   leaderCheck,
   serve,

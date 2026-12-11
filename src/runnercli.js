@@ -13,12 +13,13 @@ import * as profiles from './profiles.js';
 
 const RUN_USAGE = [
   'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical] [--light]',
-  '                   [--priority high|normal|low] [--cwd D] [--log F] [--label L] [--owner-pid N]',
-  '                   [--max-hours N] [--env KEY=VALUE]... -- <cmd...>',
+  '                   [--priority high|normal|low] [--detach] [--cwd D] [--log F] [--label L]',
+  '                   [--owner-pid N] [--max-hours N] [--env KEY=VALUE]... -- <cmd...>',
   "                   (an option this command does not know is refused; --env cannot set the job's login or API key)",
+  '                   (--detach / KEYFLIP_RUN_DETACH=1: return once queued without waiting for the runner to take it)',
   '       keyflip run --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
   '                   [--fallback <provider>] [--owner …] [--critical] [--light] [--priority high|normal|low]',
-  '                   [--attach] -- claude -p "…"',
+  '                   [--detach] [--attach] -- claude -p "…"',
   "                   (--attach: run it here, on this terminal's stdio, not under the runner; it counts as",
   "                    a running job on that account until it exits; the exit code is the command's,",
   '                    or 75 when no account has room now or the pick queue stayed full)',
@@ -30,7 +31,7 @@ const RUN_USAGE = [
   '                    keyflip provider profile, e.g. the keysmith gateway)',
   '       keyflip run list [--owner X] [--tool T] [--running] [--all]',
   '                        (--all: include archived finished jobs)',
-  '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S [--force])',
+  '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S --poll-ms N; stop --signal S --grace S [--force])',
   '       keyflip run prio <id> <high|normal|low> [--by <tool>:<name>]',
   '                                                   (change a waiting/queued job priority)',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
@@ -151,11 +152,37 @@ const START_FLAGS = [
   'critical',
   'light',
   'priority',
+  'detach',
+  'no-detach',
   'attach',
   'force',
   'json',
   'help',
 ];
+const WAIT_POLL_DEFAULT_MS = 500;
+const WAIT_POLL_MIN_MS = 100;
+const WAIT_POLL_MAX_MS = 60000;
+
+function parsePollMs(raw) {
+  const s = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error('--poll-ms must be an integer between ' + WAIT_POLL_MIN_MS + ' and ' + WAIT_POLL_MAX_MS);
+  }
+  const n = parseInt(s, 10);
+  if (n < WAIT_POLL_MIN_MS || n > WAIT_POLL_MAX_MS) {
+    throw new Error(
+      '--poll-ms must be an integer between ' + WAIT_POLL_MIN_MS + ' and ' + WAIT_POLL_MAX_MS + ' (got ' + n + ')',
+    );
+  }
+  return n;
+}
+
+function resolveDetach(flags, env) {
+  if (flags && flags.detach) return true;
+  if (flags && flags['no-detach']) return false;
+  const e = env || process.env;
+  return String((e && e.KEYFLIP_RUN_DETACH) || '').trim() === '1';
+}
 // Names that would swap the job's login or put it on the paid API: not settable by --env (the account the
 // job runs on is chosen by --account, the pacing model, or the runner, never by an environment override).
 const FORBIDDEN_ENV =
@@ -293,6 +320,7 @@ async function startOnAccount(ctx, f, cmd, deps) {
       env: env,
       account: account,
       accountDir: home.dir,
+      ...(f.detach !== undefined ? { detach: !!f.detach } : {}),
     });
   } catch (e) {
     await pace.release(ctx, token, null);
@@ -411,6 +439,7 @@ async function startOnFallback(ctx, f, cmd, deps, why) {
     ownerPid: f['owner-pid'],
     maxHours: f['max-hours'],
     env: env,
+    ...(f.detach !== undefined ? { detach: !!f.detach } : {}),
   });
   return { job: rec, account: null, provider: name, reason: 'fallback to provider ' + name + ' — ' + why };
 }
@@ -452,6 +481,7 @@ async function runCli(ctx, rest, io, deps) {
         'priority',
         'by',
         'env',
+        'poll-ms',
       ],
       ['env'],
     );
@@ -489,6 +519,9 @@ async function runCli(ctx, rest, io, deps) {
 
   if (!sub) {
     if (!cmd.length) return io.fail('nothing to run: put the command after --\n' + RUN_USAGE);
+    if (f.detach && f['no-detach']) return io.fail('cannot pass both --detach and --no-detach\n' + RUN_USAGE);
+    const detach = resolveDetach(f, process.env);
+    if (f.attach && detach && f.detach) return io.fail('--attach and --detach cannot be used together\n' + RUN_USAGE);
     let rec;
     let picked = null;
     try {
@@ -511,7 +544,7 @@ async function runCli(ctx, rest, io, deps) {
       if (f.account) {
         let r;
         try {
-          r = await startOnAccount(ctx, f, cmd, {});
+          r = await startOnAccount(ctx, Object.assign({}, f, { detach: detach }), cmd, {});
         } catch (e) {
           // The pick queue was full: nothing was submitted, exit 75 so the caller asks again later.
           if (e && e.code === 'PICK_BUSY') {
@@ -534,6 +567,7 @@ async function runCli(ctx, rest, io, deps) {
           criticalLock: f['critical-lock'],
           light: !!f.light,
           priority: f.priority,
+          detach: detach,
           ownerPid: f['owner-pid'],
           maxHours: f['max-hours'],
           env: extraEnv ? Object.assign({}, process.env, extraEnv) : undefined,
@@ -542,7 +576,18 @@ async function runCli(ctx, rest, io, deps) {
     } catch (e) {
       return io.fail(e.message);
     }
-    out(picked ? { job: rec, account: picked.account, reason: picked.reason } : { job: rec }, function () {
+    const runnerDown = detach && rec.runnerPid === null;
+    const payload = picked ? { job: rec, account: picked.account, reason: picked.reason } : { job: rec };
+    if (detach) {
+      payload.detached = true;
+      payload.recordPath = runner.jobFile(ctx, rec.id);
+      payload.queuePath = runner.queueFile(ctx, rec.id);
+      if (runnerDown) {
+        payload.runnerAlive = false;
+        payload.warning = runner.RUNNER_DOWN_MESSAGE;
+      }
+    }
+    out(payload, function () {
       io.print(rec.id);
       if (picked)
         io.print(
@@ -558,6 +603,8 @@ async function runCli(ctx, rest, io, deps) {
           rec.waitSlots && typeof rec.waitSlots.used === 'number' ? rec.waitSlots : runner.slotsSummary(ctx);
         const ahead = runner.waitingAhead(ctx, rec.id);
         io.print('  waiting for a runner slot (' + slots.used + '/' + slots.max + ' busy, ' + ahead + ' ahead)');
+      } else if (detach) {
+        io.print('  waiting for the runner to take it (detached)');
       } else {
         io.print(
           '  ' + rec.state + ' under the runner' + (rec.pid ? ' (pid ' + rec.pid + ', group ' + rec.pgid + ')' : ''),
@@ -565,6 +612,9 @@ async function runCli(ctx, rest, io, deps) {
       }
       io.print('  log: ' + rec.log);
       io.print('  keyflip run status ' + rec.id + '   ·   keyflip run stop ' + rec.id);
+      if (runnerDown) {
+        io.print('  ' + runner.RUNNER_DOWN_MESSAGE);
+      }
     });
     if (rec.state === 'failed') process.exitCode = 1;
     return;
@@ -620,10 +670,21 @@ async function runCli(ctx, rest, io, deps) {
       return;
     }
     case 'wait': {
-      if (!p.pos[0]) return io.fail('usage: keyflip run wait <id> [--timeout S]');
+      if (!p.pos[0]) return io.fail('usage: keyflip run wait <id> [--timeout S] [--poll-ms N]');
+      let pollMs = WAIT_POLL_DEFAULT_MS;
+      if (f['poll-ms'] !== undefined) {
+        try {
+          pollMs = parsePollMs(f['poll-ms']);
+        } catch (e) {
+          return io.fail(e.message);
+        }
+      }
       let w;
       try {
-        w = await runner.wait(ctx, p.pos[0], { timeoutMs: f.timeout ? parseFloat(f.timeout) * 1000 : 0 });
+        w = await runner.wait(ctx, p.pos[0], {
+          timeoutMs: f.timeout ? parseFloat(f.timeout) * 1000 : 0,
+          pollMs: pollMs,
+        });
       } catch (e) {
         return io.fail(e.message);
       }
@@ -808,6 +869,8 @@ export {
   startOnAccount,
   isRunnerInvocation,
   exitCodeOf,
+  parsePollMs,
+  resolveDetach,
   pickBusy,
   startFailCode,
   RUN_USAGE,
