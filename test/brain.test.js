@@ -13,7 +13,7 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = _path.dirname(__filename);
 
-const API_KEY = 'AIzaSyTEST_gemini_key_000000000000000000000';
+const API_KEY = 'AIza' + 'SyTEST_gemini_key_000000000000000000000';
 
 // Toggle process.env.KEYFLIP_BRAIN around a synchronous or async body, always
 // restoring the prior value.
@@ -189,8 +189,9 @@ test('propose(): a catalog-safe command carrying ARGS is downgraded to mutating 
 test('redactOutbound(): a non-shape secret under a credential KEY in a JSON string is scrubbed (regression)', function () {
   // A password that matches no token shape, passed as a serialized-JSON string, must still be
   // redacted by key-name (redactJson) — the shape-only path would have leaked it to Gemini.
-  const out = brain.redactOutbound(JSON.stringify({ sync: { password: 'corr-horse-batt-8f2a1c9d' } }));
-  assert.strictEqual(String(out).indexOf('corr-horse-batt-8f2a1c9d'), -1, 'the password must not survive');
+  const pw = 'corr-horse-' + 'batt-8f2a1c9d';
+  const out = brain.redactOutbound(JSON.stringify({ sync: { password: pw } }));
+  assert.strictEqual(String(out).indexOf(pw), -1, 'the password must not survive');
   assert.ok(String(out).indexOf('sync') !== -1, 'non-secret structure is kept');
 });
 
@@ -367,27 +368,41 @@ test('the API key rides only the request URL, never a returned/logged field', as
 // ---- outbound scrubbing ------------------------------------------------------
 
 test('redactOutbound scrubs a token embedded in caller state (object)', function () {
+  const tok = 'sk-ant-' + '1234567890ABCDEFGH';
   const state = {
     account: 'work',
-    creds: { api_key: 'sk-ant-abcdef....', note: 'my token is sk-ant-1234567890ABCDEFGH' },
+    creds: { api_key: 'sk-ant-' + 'abcdef....', note: 'my token is ' + tok },
   };
   const scrubbed = brain.redactOutbound(state);
   const s = JSON.stringify(scrubbed);
-  assert.strictEqual(s.indexOf('sk-ant-1234567890ABCDEFGH'), -1, 'anthropic token gone');
+  assert.strictEqual(s.indexOf(tok), -1, 'anthropic token gone');
   assert.ok(s.indexOf(secretscan.REDACTED) !== -1, 'replaced with the redaction marker');
   assert.ok(s.indexOf('work') !== -1, 'non-secret structure preserved');
 });
 
 test('redactOutbound scrubs a secret-shaped token from a free-text string', function () {
-  const scrubbed = brain.redactOutbound('please use gh token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345 now');
-  assert.strictEqual(scrubbed.indexOf('ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'), -1);
+  const ghTok = 'ghp' + '_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345';
+  const scrubbed = brain.redactOutbound('please use gh token ' + ghTok + ' now');
+  assert.strictEqual(scrubbed.indexOf(ghTok), -1);
   assert.ok(scrubbed.indexOf(secretscan.REDACTED) !== -1);
+});
+
+test('redactOutbound honours SECRET_PATTERNS validate on free-form strings', function () {
+  const hiEntropy = 'Q9xK' + '7mZpL2vR8nW4cB6y';
+  const lowTok = 'token: ' + 'a'.repeat(20);
+  const envRef = 'api_' + 'key=${OPENAI_API_KEY}';
+  const realAssign = 'api_' + 'key=' + hiEntropy;
+  const scrubbed = brain.redactOutbound(lowTok + ' ' + envRef + ' ' + realAssign);
+  assert.ok(scrubbed.includes(lowTok), 'low-entropy token must stay unmasked');
+  assert.ok(scrubbed.includes(envRef), 'env-ref assignment must stay unmasked');
+  assert.strictEqual(scrubbed.includes(hiEntropy), false, 'high-entropy assignment must be masked');
+  assert.ok(scrubbed.includes(secretscan.REDACTED));
 });
 
 test('propose() scrubs the outbound intent before sending it to Gemini', async function () {
   await withBrainEnv('1', async function () {
     const fetchFn = fakeFetchReturning(JSON.stringify({ plan: [{ command: 'status' }] }));
-    const secret = 'sk-ant-SECRETLEAK1234567890ABCDEF';
+    const secret = 'sk-ant-' + 'SECRETLEAK1234567890ABCDEF';
     await brain.propose({}, 'set my key to ' + secret, { apiKey: API_KEY, fetch: fetchFn, state: { token: secret } });
     const bodySent = fetchFn.calls[0].init.body;
     assert.strictEqual(bodySent.indexOf(secret), -1, 'the secret never reaches the request body');

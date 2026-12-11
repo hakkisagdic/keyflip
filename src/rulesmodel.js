@@ -104,17 +104,9 @@ function toolLabel(tool) {
 // line-based pass catches credential-KEYED lines (`api_key: …`) even when the value isn't a known
 // shape. ${VAR}/$VAR/%VAR% references and placeholders are preserved (they are not secrets).
 function redactText(text) {
-  let s = String(text == null ? '' : text);
-  let count = 0;
-  secretscan.SECRET_PATTERNS.forEach(function (p) {
-    const re = new RegExp(p.re.source, 'g');
-    s = s.replace(re, function () {
-      count++;
-      return secretscan.REDACTED;
-    });
-  });
-  const lined = secretscan.redactLines(s); // credential-keyed lines whose value isn't a token shape
-  return { text: lined.text, count: count + lined.count };
+  const shaped = secretscan.redactShapes(text);
+  const lined = secretscan.redactLines(shaped.text); // credential-keyed lines whose value isn't a token shape
+  return { text: lined.text, count: shaped.count + lined.count };
 }
 
 // ---- source collection --------------------------------------------------------------------------

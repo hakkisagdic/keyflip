@@ -64,8 +64,10 @@ const EMBED_BATCH = 32;
 const EMBED_MAX_CHARS = 6000;
 // Flush meta.json periodically while embedding so an interrupted or background pass makes
 // every completed conversation immediately searchable instead of waiting for all 2k sources.
-const EMBED_CHECKPOINT_SOURCES = 10;
-const EMBED_CHECKPOINT_MS = 15000;
+// How often an embedding run refreshes embed.lock (progress for `conv status`, liveness). The meta.json
+// checkpoint cadence is separate and configurable (conv.embedCheckpointSources / conv.embedCheckpointSec): on a
+// large index one meta.json write is tens of MB and takes seconds, so it must not follow every conversation.
+const EMBED_LOCK_REFRESH_MS = 15000;
 // A lock whose heartbeat (`updatedAt` / `startedAt`) has not advanced in 2 hours is treated as
 // abandoned even if its PID was later reused by the OS for an unrelated process.
 const EMBED_LOCK_STALE_MS = 2 * 60 * 60 * 1000;
@@ -856,16 +858,24 @@ function splitLong(text) {
 // that keeps it in the message text) is kept — an error string or a path is exactly what someone
 // searches for — but only its head, labelled, so one `cat` cannot fill several chunks with bytes
 // nobody meant to search. The full text stays in the transcript and every export.
+function maskMainSecrets(text) {
+  return _secretscan.maskSecrets(text, { marker: _secretscan.SECRET_MARKER });
+}
+
 function chunkBody(m, maskFn) {
   const raw = String(m.text || '').trim();
-  if (!raw) return { text: '', masked: false, modelMasked: false };
+  if (!raw) return { text: '', masked: false, modelMasked: false, secretsMasked: 0 };
   const maskedRes = maskFn ? maskFn(raw) : { text: raw, count: 0 };
-  const body = maskedRes.text;
+  const secRes = maskMainSecrets(maskedRes.text);
+  const body = secRes.text;
   const masked = maskedRes.count > 0;
   const modelMasked = (maskedRes.modelCount || 0) > 0;
-  if (!body || m.machine !== true) return { text: body, masked: masked, modelMasked: modelMasked };
+  const secretsMasked = secRes.count || 0;
+  if (!body || m.machine !== true) {
+    return { text: body, masked: masked, modelMasked: modelMasked, secretsMasked: secretsMasked };
+  }
   const head = body.length > MACHINE_CAP ? body.slice(0, MACHINE_CAP).trimEnd() + ' …' : body;
-  return { text: 'Tool output: ' + head, masked: masked, modelMasked: modelMasked };
+  return { text: 'Tool output: ' + head, masked: masked, modelMasked: modelMasked, secretsMasked: secretsMasked };
 }
 
 function chunkConversation(conv, opts) {
@@ -875,8 +885,10 @@ function chunkConversation(conv, opts) {
   const labelOf = (role) => (role === 'assistant' ? 'Assistant: ' : role === 'user' ? 'User: ' : '');
   const turns = [];
   let cur = null;
+  let secretsMasked = 0;
   for (const m of conv.messages || []) {
     const res = chunkBody(m, (maskOf && maskOf.get(m)) || maskFn);
+    secretsMasked += res.secretsMasked || 0;
     if (!res.text) continue;
     const text = labelOf(m.role) + res.text;
     // A user message always starts a turn; so does any message with no turn open (a transcript
@@ -961,6 +973,7 @@ function chunkConversation(conv, opts) {
   });
   Object.defineProperty(mapped, 'maskedChunks', { value: maskedChunks, enumerable: false });
   Object.defineProperty(mapped, 'modelMaskedChunks', { value: modelMaskedChunks, enumerable: false });
+  Object.defineProperty(mapped, 'secretsMasked', { value: secretsMasked, enumerable: false });
   return mapped;
 }
 
@@ -2363,6 +2376,7 @@ async function build(ctx, opts) {
       deferredSources: [],
       embedded: 0,
       embedding: null,
+      secretsMasked: 0,
     };
   }
   const box = {};
@@ -2490,6 +2504,11 @@ async function runEmbedPhase({
       let consecutiveFails = 0;
       let sinceFlush = 0;
       let lastFlushMs = Date.now();
+      let lastLockMs = Date.now();
+      const ckSourcesCfg = cfgNumber(ctx, opts.embedCheckpointSources, 'conv.embedCheckpointSources');
+      const ckSecCfg = cfgNumber(ctx, opts.embedCheckpointSec, 'conv.embedCheckpointSec');
+      const ckSources = Number.isFinite(ckSourcesCfg) && ckSourcesCfg >= 1 ? Math.floor(ckSourcesCfg) : 200;
+      const ckMs = (Number.isFinite(ckSecCfg) && ckSecCfg >= 1 ? ckSecCfg : 300) * 1000;
       guard.log('embed start: ' + toEmbed.length + ' of ' + candidates.length + ' conversations');
       try {
         for (const id of toEmbed) {
@@ -2576,14 +2595,22 @@ async function runEmbedPhase({
               report.embedding.chunks += chunks.length;
               report.embedding.reembeddedChunks += newlyEmbedded;
               sinceFlush++;
-              const nowMs = Date.now();
-              if (sinceFlush >= EMBED_CHECKPOINT_SOURCES || nowMs - lastFlushMs >= EMBED_CHECKPOINT_MS) {
+              let flushed = false;
+              if (sinceFlush >= ckSources || Date.now() - lastFlushMs >= ckMs) {
                 writeMeta(ctx, snapshotMeta(), {
                   checkpoint: true,
                   baseline: embedBaseline,
                   removedIds: removedIds,
                   metaLockTimeoutMs: opts.metaLockTimeoutMs,
                 });
+                if (opts.onCheckpoint) opts.onCheckpoint(); // test seam: runs as part of the write
+                sinceFlush = 0;
+                // Count the interval from the END of the write: a write slower than the interval must not make
+                // the very next conversation due again (that rewrote meta.json after every conversation).
+                lastFlushMs = Date.now();
+                flushed = true;
+              }
+              if (flushed || Date.now() - lastLockMs >= EMBED_LOCK_REFRESH_MS) {
                 writeEmbedLock(ctx, {
                   pid: process.pid,
                   token: lockRes.token,
@@ -2593,8 +2620,7 @@ async function runEmbedPhase({
                   done: embedDone,
                   total: candidates.length,
                 });
-                sinceFlush = 0;
-                lastFlushMs = nowMs;
+                lastLockMs = Date.now();
               }
             }
           } catch (e) {
@@ -2692,6 +2718,7 @@ async function buildRun(ctx, opts, box) {
         embedded: 0,
         embedding: null,
         backgroundEmbed: bg,
+        secretsMasked: 0,
       };
       if (bg && bg.paused) {
         const st = status(ctx, opts);
@@ -2744,6 +2771,7 @@ async function buildRun(ctx, opts, box) {
       profanityModel: _profanity.normalizeModelId(_config.get(ctx, 'conv.profanityModel')),
       profanityMasked: meta ? countProfanityMasked(meta.sources) : 0,
       profanityModelMasked: meta ? countProfanityModelMasked(meta.sources) : 0,
+      secretsMasked: 0,
       stats: (meta && meta.stats) || emptyMeta().stats,
     };
     box.report = report;
@@ -3061,6 +3089,7 @@ async function buildRun(ctx, opts, box) {
     profanityModel: activeModelId,
     profanityMasked: 0,
     profanityModelMasked: 0,
+    secretsMasked: 0,
   };
   box.report = report;
   const cappedWarning = (file, app, count) => ({
@@ -3470,12 +3499,13 @@ async function buildRun(ctx, opts, box) {
           pendingEnsureTokens.push(id);
           continue;
         }
-        const reusedTitle =
+        const rawReusedTitle =
           had && had.title != null
             ? had.title
             : profanityMask && conv.title
               ? profanityMask(conv.title).text
               : conv.title;
+        const reusedTitle = rawReusedTitle ? maskMainSecrets(rawReusedTitle).text : rawReusedTitle;
         if (!opts.force && !rebuildProfanity && hadSigOk && sameEntry && had.hash === conv.hash) {
           next[id] = Object.assign(
             {},
@@ -3516,7 +3546,8 @@ async function buildRun(ctx, opts, box) {
         const prepared = profanityFilterObj ? await prepareMasks(profanityFilterObj, conv, !!activeClassifier) : null;
         const convMask = prepared ? prepared.mask : profanityMask;
         const titleMask = prepared ? prepared.title : profanityMask;
-        const maskedTitle = titleMask && conv.title ? titleMask(conv.title).text : conv.title;
+        const rawMaskedTitle = titleMask && conv.title ? titleMask(conv.title).text : conv.title;
+        const maskedTitle = rawMaskedTitle ? maskMainSecrets(rawMaskedTitle).text : rawMaskedTitle;
         const chunks = chunkConversation(conv, prepared && prepared.of ? { maskOf: prepared.of } : { mask: convMask });
         if (!chunks.length) {
           report.empty++;
@@ -3612,6 +3643,7 @@ async function buildRun(ctx, opts, box) {
         if (live) report.live++;
         report.profanityMasked += maskedChunks;
         report.profanityModelMasked += modelMaskedChunks;
+        report.secretsMasked += chunks.secretsMasked || 0;
         sinceScanFlush++;
         if (sinceScanFlush >= scanFlushSources || Date.now() - lastScanFlushMs >= SCAN_FLUSH_MS) flushScan();
       } catch (e) {
@@ -5106,7 +5138,20 @@ async function embedRawRun(ctx, opts) {
     report.reason = 'no-raw-layer';
     return end('no raw layer yet: `keyflip conv index` fills it first');
   }
+  // conv.rawWaitsForMain (default on) or `--alongside-main` for one run: the raw layer may embed while the main
+  // layer still has pending chunks (separate locks and stores; the owner wants both layers at once).
+  const alongsideMain =
+    opts.alongsideMain === true ||
+    (opts.alongsideMain !== false &&
+      (function () {
+        try {
+          return _config.get(ctx, 'conv.rawWaitsForMain') === false;
+        } catch {
+          return false;
+        }
+      })());
   const mainFirst = function () {
+    if (alongsideMain) return null;
     const st = status(ctx, opts);
     if (!(st.pendingChunks > 0)) return null;
     return {
@@ -5606,6 +5651,413 @@ function catalog(ctx, opts) {
   return { indexed: false, builtAt: null, conversations: rows, stats: null, errors: r.errors };
 }
 
+function rescrubStatePath(ctx) {
+  return path.join(dirOf(ctx), 'rescrub-state.json');
+}
+
+function readRescrubState(ctx) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(rescrubStatePath(ctx), 'utf8'));
+    if (raw && typeof raw === 'object') return raw;
+  } catch {
+    /* no rescrub state */
+  }
+  return null;
+}
+
+function clearVocabMemo(ctx) {
+  const prefix = dirOf(ctx) + '\0';
+  for (const k of Array.from(vocabMemo.keys())) {
+    if (k.startsWith(prefix)) vocabMemo.delete(k);
+  }
+}
+
+const RESCRUB_BATCH_FILES = 200;
+const RESCRUB_BATCH_MS = 60 * 1000;
+const RESCRUB_BATCH_MAX_BYTES = 256 * 1024 * 1024;
+
+// Re-mask already-indexed main and raw chunk files using the current secret patterns.
+// Holds the main build lock; collects changed files in memory and flushes in batches under
+// meta.lock (every 200 files, 60 s, or 256 MB) so chunk files, sidecars, vector drops, and
+// meta.json updates commit together without rewriting meta.json per file.
+async function rescrub(ctx, opts) {
+  opts = opts || {};
+  const dryRun = !!opts.dryRun;
+  const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
+  const batchFiles = opts.batchFiles > 0 ? Math.floor(opts.batchFiles) : RESCRUB_BATCH_FILES;
+  const batchMs =
+    opts.batchMs != null && Number.isFinite(Number(opts.batchMs)) && Number(opts.batchMs) >= 0
+      ? Number(opts.batchMs)
+      : RESCRUB_BATCH_MS;
+  const batchMaxBytes = opts.batchMaxBytes > 0 ? Math.floor(opts.batchMaxBytes) : RESCRUB_BATCH_MAX_BYTES;
+  const metaWriter = typeof opts.metaWriter === 'function' ? opts.metaWriter : null;
+  let buildLock = acquireBuildLock(ctx);
+  for (let i = 0; i < 30 && !buildLock.acquired && buildLock.holder && buildLock.holder.pid === process.ppid; i++) {
+    await new Promise(function (r) {
+      setTimeout(r, 500);
+    });
+    buildLock = acquireBuildLock(ctx);
+  }
+  const makeLayerReport = () => ({
+    filesScanned: 0,
+    filesChanged: 0,
+    chunksChanged: 0,
+    valuesMasked: 0,
+    vectorsDropped: 0,
+  });
+  const report = {
+    ok: true,
+    rescrub: true,
+    dryRun: dryRun,
+    filesScanned: 0,
+    filesChanged: 0,
+    chunksChanged: 0,
+    valuesMasked: 0,
+    byLabel: {},
+    vectorsDropped: 0,
+    layers: {
+      main: makeLayerReport(),
+      raw: makeLayerReport(),
+    },
+    stopped: null,
+    errors: [],
+  };
+  if (!buildLock.acquired) {
+    const holder = buildLock.holder || {};
+    const holderPid = holder.pid || '?';
+    report.busy = true;
+    report.busyPid = holder.pid || null;
+    report.busyStartedAt = holder.startedAt || null;
+    report.message = 'another conv index run is in progress (pid ' + holderPid + '); this one did nothing';
+    return report;
+  }
+  const box = {};
+  let onSignal = null;
+  if (opts.stopOnSignal) {
+    onSignal = function (sig) {
+      if (box.signalled) process.exit(sig === 'SIGINT' ? 130 : 143);
+      box.signalled = sig;
+    };
+    process.on('SIGTERM', onSignal);
+    process.on('SIGINT', onSignal);
+    opts = Object.assign({}, opts, {
+      signalled: function () {
+        return box.signalled || null;
+      },
+    });
+  }
+  const guard = makeRunGuard(Object.assign({}, opts, { log: typeof opts.log === 'function' ? opts.log : null }));
+  box.guard = guard;
+  guard.start();
+
+  const addLabel = (lbl, n) => {
+    report.byLabel[lbl] = (report.byLabel[lbl] || 0) + n;
+  };
+
+  async function rescrubLayer(layerCtx, isRaw) {
+    const cDir = chunksDir(layerCtx);
+    if (!fs.existsSync(cDir)) return;
+    const layerReport = isRaw ? report.layers.raw : report.layers.main;
+    let names;
+    try {
+      names = fs
+        .readdirSync(cDir)
+        .filter((f) => f.endsWith('.jsonl'))
+        .sort();
+    } catch {
+      return;
+    }
+    if (!names.length) return;
+    let rlock = null;
+    if (isRaw && !dryRun) {
+      rlock = acquireRawLock(layerCtx, { waitEmbedMs: RAW_EMBED_YIELD_MS });
+      if (!rlock) {
+        report.ok = false;
+        report.errors.push({ layer: 'raw', error: 'another raw build or embedding is running' });
+        return;
+      }
+    }
+    try {
+      const meta = readMeta(layerCtx);
+      const idByStem = new Map();
+      if (meta && meta.sources) {
+        for (const id of Object.keys(meta.sources)) {
+          idByStem.set(keyOf(id), id);
+        }
+      }
+      const journal = isRaw ? readRawJournal(layerCtx) : null;
+      let pending = [];
+      let pendingBytes = 0;
+      let batchStartedAt = 0;
+
+      function flushBatch() {
+        if (dryRun || pending.length === 0) {
+          pending = [];
+          pendingBytes = 0;
+          batchStartedAt = 0;
+          return true;
+        }
+        const batch = pending;
+        pending = [];
+        pendingBytes = 0;
+        batchStartedAt = 0;
+        const lockRes = withMetaLock(layerCtx, { timeoutMs: opts.metaLockTimeoutMs }, function (refreshMetaLock) {
+          const anyFileMasked = batch.some((it) => it.fileMasked > 0);
+          if (anyFileMasked) {
+            fs.mkdirSync(tokensDir(layerCtx), { recursive: true, mode: 0o700 });
+          }
+          for (let bi = 0; bi < batch.length; bi++) {
+            if (bi > 0 && bi % 50 === 0) refreshMetaLock();
+            const item = batch[bi];
+            if (item.fileMasked > 0 && item.newBody != null && item.tokFiles) {
+              _fsutil.atomicWrite(item.filePath, item.newBody, 0o600);
+              _fsutil.atomicWrite(item.tokFile, item.tokFiles.tok, 0o600);
+              _fsutil.atomicWrite(item.vocFile, item.tokFiles.voc, 0o600);
+              try {
+                fs.rmSync(item.vecFile, { force: true });
+              } catch {
+                /* best-effort */
+              }
+            }
+          }
+          const diskMeta = readMeta(layerCtx);
+          let rawJournal = null;
+          let journalDirty = false;
+          const jFile = isRaw ? rawJournalPath(layerCtx) : null;
+          if (isRaw && jFile && fs.existsSync(jFile)) {
+            try {
+              rawJournal = JSON.parse(fs.readFileSync(jFile, 'utf8'));
+            } catch {
+              rawJournal = null;
+            }
+          }
+          let metaDirty = false;
+          if (diskMeta && diskMeta.sources) {
+            for (const item of batch) {
+              if (!item.id || !diskMeta.sources[item.id]) continue;
+              const diskRow = diskMeta.sources[item.id];
+              if (diskRow.title) diskRow.title = maskMainSecrets(diskRow.title).text;
+              if (item.fileMasked > 0) {
+                if (!isRaw) {
+                  diskRow.chunks = item.newChunkCount;
+                  diskRow.chunkBytes = item.newChunkBytes;
+                  diskRow.chunkHashes = item.newChunkHashes;
+                  diskRow.vec = null;
+                } else {
+                  diskRow.chunks = item.newChunkCount;
+                  diskRow.chunkBytes = item.newChunkBytes;
+                  diskRow.tokBytes = item.newTokBytes;
+                  diskRow.bytes = item.newChunkBytes;
+                  diskRow.hash = 'raw:' + item.newChunkCount + ':' + item.newChunkBytes;
+                  diskRow.redacted = (diskRow.redacted || 0) + item.fileMasked;
+                  delete diskRow.vec;
+                  if (rawJournal && rawJournal.rows && Object.prototype.hasOwnProperty.call(rawJournal.rows, item.id)) {
+                    delete rawJournal.rows[item.id];
+                    journalDirty = true;
+                  }
+                }
+              }
+              metaDirty = true;
+            }
+          }
+          if (isRaw && journalDirty && jFile && rawJournal) {
+            try {
+              if (Object.keys(rawJournal.rows).length)
+                _fsutil.atomicWrite(jFile, JSON.stringify(rawJournal) + '\n', 0o600);
+              else fs.rmSync(jFile, { force: true });
+            } catch {
+              /* best-effort */
+            }
+          }
+          if (diskMeta && metaDirty) {
+            diskMeta.stats = countStats(diskMeta.sources);
+            const doWrite = () => _fsutil.atomicWriteChunks(metaPath(layerCtx), metaPieces(diskMeta), 0o600);
+            if (metaWriter) metaWriter(metaPath(layerCtx), diskMeta, doWrite);
+            else doWrite();
+          }
+          try {
+            fs.rmSync(vocabCachePath(layerCtx), { force: true });
+          } catch {
+            /* best-effort */
+          }
+          return { anyFileMasked: anyFileMasked };
+        });
+        if (!lockRes.acquired) {
+          report.ok = false;
+          report.errors.push({
+            layer: isRaw ? 'raw' : 'main',
+            error: 'meta.json write skipped (meta.lock busy)',
+            count: batch.length,
+          });
+          return false;
+        }
+        if (lockRes.value && lockRes.value.anyFileMasked) clearVocabMemo(layerCtx);
+        for (const item of batch) {
+          layerReport.filesChanged++;
+          layerReport.chunksChanged += item.fileChunksChanged;
+          layerReport.valuesMasked += item.maskedHere;
+          layerReport.vectorsDropped += item.dropCount;
+          for (const lbl of Object.keys(item.labelCounts)) addLabel(lbl, item.labelCounts[lbl]);
+        }
+        return true;
+      }
+
+      let lastYieldMs = Date.now();
+      for (let idx = 0; idx < names.length; idx++) {
+        if (idx > 0 && (idx % 50 === 0 || Date.now() - lastYieldMs >= 200)) {
+          await new Promise((resolve) => setImmediate(resolve));
+          lastYieldMs = Date.now();
+        }
+        if (!dryRun && pending.length > 0 && batchMs > 0 && clock() - batchStartedAt >= batchMs) {
+          flushBatch();
+        }
+        guard.step(isRaw ? 'rescrub-raw' : 'rescrub', idx + 1, names.length);
+        const halt = guard.check();
+        if (halt) {
+          report.stopped = halt;
+          guard.log(halt.message);
+          break;
+        }
+        const name = names[idx];
+        const stem = name.slice(0, -6);
+        const filePath = path.join(cDir, name);
+        const id = idByStem.get(stem) || null;
+        const row = id && meta && meta.sources ? meta.sources[id] : null;
+        report.filesScanned++;
+        layerReport.filesScanned++;
+        const chunks = readChunks(filePath);
+        let fileMasked = 0;
+        let fileChunksChanged = 0;
+        const fileByLabel = Object.create(null);
+        for (const c of chunks) {
+          const res = maskMainSecrets(c.text);
+          if (res.count > 0 && res.text !== c.text) {
+            c.text = res.text;
+            c.h = hashText(res.text);
+            c.len = _bm25.tokenize(res.text).length;
+            fileMasked += res.count;
+            fileChunksChanged++;
+            for (const lbl of Object.keys(res.byLabel)) {
+              fileByLabel[lbl] = (fileByLabel[lbl] || 0) + res.byLabel[lbl];
+            }
+          }
+        }
+        const titleMasked = row && row.title ? maskMainSecrets(row.title) : null;
+        const titleChanged = !!(titleMasked && titleMasked.count > 0 && titleMasked.text !== row.title);
+        if (fileMasked === 0 && !titleChanged) continue;
+
+        const vecFile = path.join(vectorsDir(layerCtx), stem + (isRaw ? '.f16' : '.f32'));
+        let vecFileBytes = 0;
+        try {
+          vecFileBytes = fs.statSync(vecFile).size;
+        } catch {
+          vecFileBytes = 0;
+        }
+        const jVec = isRaw && journal && id && journal.has(id) ? journal.get(id) : null;
+        const effVec = jVec || (row && row.vec) || null;
+        const dropCount = fileMasked > 0 ? (effVec && effVec.count > 0 ? effVec.count : vecFileBytes > 0 ? 1 : 0) : 0;
+        const maskedHere = fileMasked > 0 ? fileMasked : titleMasked ? titleMasked.count : 0;
+        const labelCounts = fileMasked > 0 ? fileByLabel : titleMasked ? titleMasked.byLabel : Object.create(null);
+
+        if (dryRun) {
+          layerReport.filesChanged++;
+          layerReport.chunksChanged += fileChunksChanged;
+          layerReport.valuesMasked += maskedHere;
+          layerReport.vectorsDropped += dropCount;
+          for (const lbl of Object.keys(labelCounts)) addLabel(lbl, labelCounts[lbl]);
+          continue;
+        }
+
+        const newBody = fileMasked > 0 ? chunks.map((c) => JSON.stringify(c)).join('\n') + '\n' : null;
+        const newChunkBytes = newBody != null ? Buffer.byteLength(newBody) : 0;
+        const tokFiles = fileMasked > 0 ? encodeTokenFiles(chunks) : null;
+        const newTokBytes = tokFiles ? tokFiles.tok.length : 0;
+        const newChunkHashes = !isRaw && fileMasked > 0 ? chunks.map((c) => c.h) : null;
+        const itemBytes = newChunkBytes + (tokFiles ? tokFiles.tok.length + tokFiles.voc.length : 0);
+        const item = {
+          id: id,
+          filePath: filePath,
+          tokFile: path.join(tokensDir(layerCtx), stem + '.t32'),
+          vocFile: path.join(tokensDir(layerCtx), stem + '.voc'),
+          vecFile: vecFile,
+          newBody: newBody,
+          tokFiles: tokFiles,
+          newChunkCount: chunks.length,
+          newChunkBytes: newChunkBytes,
+          newTokBytes: newTokBytes,
+          newChunkHashes: newChunkHashes,
+          fileMasked: fileMasked,
+          fileChunksChanged: fileChunksChanged,
+          maskedHere: maskedHere,
+          dropCount: dropCount,
+          labelCounts: labelCounts,
+          bytes: itemBytes,
+        };
+        if (pending.length > 0 && pendingBytes + item.bytes > batchMaxBytes) {
+          flushBatch();
+        }
+        if (pending.length === 0) batchStartedAt = clock();
+        pending.push(item);
+        pendingBytes += item.bytes;
+        if (
+          pending.length >= batchFiles ||
+          pendingBytes >= batchMaxBytes ||
+          (batchMs > 0 && clock() - batchStartedAt >= batchMs)
+        ) {
+          flushBatch();
+        }
+      }
+      if (!dryRun && pending.length > 0) {
+        flushBatch();
+      }
+    } finally {
+      if (rlock) releaseRawLock(layerCtx, rlock);
+    }
+  }
+
+  try {
+    await rescrubLayer(ctx, false);
+    if (!report.stopped) {
+      await rescrubLayer(rawCtx(ctx), true);
+    }
+    report.filesChanged = report.layers.main.filesChanged + report.layers.raw.filesChanged;
+    report.chunksChanged = report.layers.main.chunksChanged + report.layers.raw.chunksChanged;
+    report.valuesMasked = report.layers.main.valuesMasked + report.layers.raw.valuesMasked;
+    report.vectorsDropped = report.layers.main.vectorsDropped + report.layers.raw.vectorsDropped;
+    const sortedLabels = {};
+    for (const k of Object.keys(report.byLabel).sort()) sortedLabels[k] = report.byLabel[k];
+    report.byLabel = sortedLabels;
+    if (!dryRun && fs.existsSync(dirOf(ctx))) {
+      try {
+        _fsutil.atomicWrite(
+          rescrubStatePath(ctx),
+          JSON.stringify({
+            status: report.stopped ? 'partial' : 'done',
+            at: (ctx.now && ctx.now()) || new Date().toISOString(),
+            stopped: report.stopped ? report.stopped.reason : null,
+            filesScanned: report.filesScanned,
+            filesChanged: report.filesChanged,
+            valuesMasked: report.valuesMasked,
+            vectorsDropped: report.vectorsDropped,
+          }) + '\n',
+          0o600,
+        );
+      } catch {
+        /* best-effort */
+      }
+    }
+    report.peakRssBytes = guard.peakRss();
+    return report;
+  } finally {
+    guard.end();
+    if (onSignal) {
+      process.removeListener('SIGTERM', onSignal);
+      process.removeListener('SIGINT', onSignal);
+    }
+    if (buildLock.owned) releaseBuildLock(ctx, buildLock.token);
+  }
+}
+
 function status(ctx, opts) {
   const clockMs =
     opts && typeof opts.clock === 'function'
@@ -5619,12 +6071,15 @@ function status(ctx, opts) {
     profanityFilter === 'on' ? _profanity.normalizeModelId(_config.get(ctx, 'conv.profanityModel')) : 'off';
   const meta = readMeta(ctx);
   const scan = scanSummary(ctx);
+  const rescrubState = readRescrubState(ctx);
+  const pendingRescrub = rescrubState && rescrubState.status === 'partial' ? rescrubState : null;
   if (!meta)
     return {
       exists: false,
       dir: dirOf(ctx),
       embedPaused: embedPaused(ctx),
       scan: scan,
+      rescrub: pendingRescrub,
       sources: 0,
       chunks: 0,
       candidateSources: 0,
@@ -5715,6 +6170,7 @@ function status(ctx, opts) {
     profanityModel: profanityModel,
     profanityMasked: countProfanityMasked(meta.sources),
     profanityModelMasked: countProfanityModelMasked(meta.sources),
+    rescrub: pendingRescrub,
     scan: scan,
     raw: rawStatus(ctx, activeSpace),
   };
@@ -6673,6 +7129,8 @@ export {
   loadFromIndex,
   forget,
   build,
+  rescrub,
+  rescrubStatePath,
   makeLoadPacer,
   scanStatePath,
   readScanState,

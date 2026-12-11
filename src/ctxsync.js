@@ -113,14 +113,9 @@ function normalizePolicy(policy) {
 // Redact any secret-shaped token found INSIDE a free-text string, leaving the surrounding prose
 // intact. Counts each redaction so callers can report "N secrets stripped".
 function redactText(s, counter) {
-  let out = String(s == null ? '' : s);
-  secretscan.SECRET_PATTERNS.forEach(function (p) {
-    out = out.replace(new RegExp(p.re.source, 'g'), function () {
-      if (counter) counter.n++;
-      return secretscan.REDACTED;
-    });
-  });
-  return out;
+  const r = secretscan.redactShapes(s);
+  if (counter) counter.n += r.count;
+  return r.text;
 }
 // Deep-rebuild a value with every string secret-scanned. A credential-KEYED value (e.g. a field
 // literally named `token`) whose value isn't an env-ref/placeholder is dropped wholesale. The
