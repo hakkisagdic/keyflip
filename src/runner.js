@@ -89,6 +89,7 @@ const ARCHIVE_INTERVAL_MS = 60 * 60 * 1000;
 const FLAG_CHECK_INTERVAL_MS = 60 * 1000;
 const OWNER_ETIME_INTERVAL_MS = 10 * 60 * 1000;
 const OWNER_REUSE_DRIFT_MS = 5000;
+const ORPHAN_IDLE_CPU_SEC = 5;
 const WRAPPER_SHELL = '/bin/sh';
 const WRAPPER_ARG0 = 'keyflip-job';
 const WRAPPER_SCRIPT = [
@@ -330,6 +331,24 @@ function maxJobsOf(ctx) {
     return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : 0;
   } catch {
     return 0;
+  }
+}
+
+function orphanIdleMinOf(ctx) {
+  try {
+    const v = _config.get(ctx, 'runner.orphanIdleMin');
+    return typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : 120;
+  } catch {
+    return 120;
+  }
+}
+
+function orphanGraceMinOf(ctx) {
+  try {
+    const v = _config.get(ctx, 'runner.orphanGraceMin');
+    return typeof v === 'number' && Number.isInteger(v) && v >= 1 ? v : 10;
+  } catch {
+    return 10;
   }
 }
 
@@ -983,7 +1002,7 @@ function serve(ctx, opts) {
   const children = {}; // id -> ChildProcess (jobs this runner started; it gets their exit codes)
   const adopted = {}; // id -> true (live jobs from an earlier runner; only liveness is known)
   const lastCritical = {}; // id -> bool, lock-driven transitions
-  const flagState = { lastChecked: {}, lastOwnerEtime: {} };
+  const flagState = { lastChecked: {}, lastOwnerEtime: {}, orphan: {} };
 
   function finish(id, code, signal, extra) {
     let rec = null;
@@ -1039,6 +1058,7 @@ function serve(ctx, opts) {
     delete lastCritical[id];
     delete flagState.lastChecked[id];
     delete flagState.lastOwnerEtime[id];
+    delete flagState.orphan[id];
     return rec;
   }
 
@@ -1604,6 +1624,8 @@ async function submit(ctx, spec, opts) {
     priorityReason: priorityReason,
     parentJob: null,
     waitingSince: null,
+    orphanIdleSince: null,
+    orphanStopAt: null,
     state: 'queued',
     pid: null,
     pgid: null,
@@ -1714,6 +1736,8 @@ function withCritical(rec, deps) {
     priorityReason: rec.priorityReason ? redact(String(rec.priorityReason)) : null,
     parentJob: rec.parentJob || null,
     waitingSince: rec.waitingSince || null,
+    orphanIdleSince: rec.orphanIdleSince || null,
+    orphanStopAt: rec.orphanStopAt || null,
     flags: rec.flags && typeof rec.flags === 'object' ? Object.assign({}, rec.flags) : {},
   });
   // The command line goes to every tool's model through list/status/MCP: mask secrets in it.
@@ -2006,6 +2030,186 @@ function flagSummary(rec, reason, ageMs, maxRunMs) {
   return head + reason;
 }
 
+// ps CPU time "[[dd-]hh:]mm:ss[.ff]" -> seconds.
+function cpuTimeSec(s) {
+  const m = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+(?:\.\d+)?)$/.exec(String(s || '').trim());
+  if (!m) return null;
+  const days = parseInt(m[1] || '0', 10);
+  const hours = parseInt(m[2] || '0', 10);
+  const mins = parseInt(m[3], 10);
+  const secs = parseFloat(m[4]);
+  if (!Number.isFinite(secs)) return null;
+  return (days * 24 + hours) * 3600 + mins * 60 + secs;
+}
+
+// Parse `ps -ax -o pid=,pgid=,time=` text into a null-prototype { [pgid]: totalCpuSec } map.
+function parsePsCpu(text) {
+  const map = Object.create(null);
+  let count = 0;
+  String(text || '')
+    .split('\n')
+    .forEach(function (line) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
+      if (!m) return;
+      const pgid = parseInt(m[2], 10);
+      const sec = cpuTimeSec(m[3]);
+      if (!(pgid > 0) || sec === null) return;
+      map[pgid] = (map[pgid] || 0) + sec;
+      count++;
+    });
+  return count > 0 ? map : null;
+}
+
+function sumCpuRows(rows) {
+  if (!Array.isArray(rows)) return null;
+  const map = Object.create(null);
+  let count = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const p = rows[i];
+    if (!p || typeof p !== 'object') continue;
+    const pgid = typeof p.pgid === 'number' ? p.pgid : parseInt(String(p.pgid || ''), 10);
+    if (!(pgid > 0)) continue;
+    let sec = null;
+    if (typeof p.cpuSec === 'number' && Number.isFinite(p.cpuSec) && p.cpuSec >= 0) sec = p.cpuSec;
+    else if (p.time !== undefined) sec = cpuTimeSec(p.time);
+    if (sec === null) continue;
+    map[pgid] = (map[pgid] || 0) + sec;
+    count++;
+  }
+  return count > 0 ? map : null;
+}
+
+function groupCpuTable(deps) {
+  deps = deps || {};
+  try {
+    if (deps.groupCpu !== undefined) {
+      const v = typeof deps.groupCpu === 'function' ? deps.groupCpu() : deps.groupCpu;
+      if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+      if (Array.isArray(v)) return sumCpuRows(v);
+      if (typeof v === 'string') return parsePsCpu(v);
+      return null;
+    }
+    if (deps.psCpu !== undefined) {
+      const v = typeof deps.psCpu === 'function' ? deps.psCpu(['-ax', '-o', 'pid=,pgid=,time=']) : deps.psCpu;
+      if (Array.isArray(v)) return sumCpuRows(v);
+      if (typeof v === 'string') return parsePsCpu(v);
+      if (v && typeof v === 'object') return v;
+      return null;
+    }
+    if (typeof deps.ps === 'function') {
+      const v = deps.ps(['-ax', '-o', 'pid=,pgid=,time=']);
+      if (Array.isArray(v)) return sumCpuRows(v);
+      if (typeof v === 'string') return parsePsCpu(v);
+      return null;
+    }
+    if (Array.isArray(deps.ps)) {
+      return sumCpuRows(deps.ps);
+    }
+    if (typeof deps.ps === 'string') {
+      return parsePsCpu(deps.ps);
+    }
+    const r = (deps.run || execRun)('ps', ['-ax', '-o', 'pid=,pgid=,time=']);
+    return r && r.code === 0 ? parsePsCpu(r.stdout) : null;
+  } catch {
+    return null;
+  }
+}
+
+function statJobLog(rec, fsMod) {
+  if (!rec || !rec.log) return null;
+  const statFn = fsMod && typeof fsMod.statSync === 'function' ? fsMod.statSync : fs.statSync;
+  try {
+    const st = statFn(rec.log);
+    if (!st || typeof st.size !== 'number' || typeof st.mtimeMs !== 'number') return null;
+    return { size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function isJobInCritical(rec, deps) {
+  if (!rec || rec.state !== 'running') return false;
+  if (rec.critical || rec.criticalSelf) return true;
+  if (rec.criticalLock) {
+    try {
+      return !!lockHeldBy(rec, deps);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function sendRunnerNotice(ctx, rec, noticeObj, notifyPayload, deps) {
+  try {
+    const file = flagNoticeFile(ctx, rec.owner);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(file, JSON.stringify(noticeObj) + '\n', { mode: 0o600 });
+  } catch {
+    /* notice write is best effort */
+  }
+  try {
+    const notifySend = resolveNotifySend(ctx, deps);
+    const notifyOpts =
+      deps && deps.notifyOpts
+        ? deps.notifyOpts
+        : deps && (deps.fetch || deps.run)
+          ? { fetch: deps.fetch, run: deps.run }
+          : undefined;
+    await notifySend(ctx, 'runner', notifyPayload, notifyOpts);
+  } catch {
+    /* notification is best effort */
+  }
+}
+
+function recordCpuSample(entry, nowMs, cpuSec, windowMs) {
+  if (!Array.isArray(entry.cpuSamples)) entry.cpuSamples = [];
+  const samples = entry.cpuSamples;
+  const last = samples.length ? samples[samples.length - 1] : null;
+  if (last && last.atMs === nowMs) {
+    last.cpuSec = cpuSec;
+  } else if (
+    samples.length >= 2 &&
+    samples[samples.length - 1].cpuSec === cpuSec &&
+    samples[samples.length - 2].cpuSec === cpuSec
+  ) {
+    samples[samples.length - 1].atMs = nowMs;
+  } else {
+    samples.push({ atMs: nowMs, cpuSec: cpuSec });
+  }
+  const cutoff = nowMs - windowMs;
+  let anchorIdx = -1;
+  for (let i = samples.length - 1; i >= 0; i--) {
+    if (samples[i].atMs <= cutoff) {
+      anchorIdx = i;
+      break;
+    }
+  }
+  if (anchorIdx > 0) samples.splice(0, anchorIdx);
+}
+
+function isGroupCpuIdle(entry, nowMs, windowMs, currentCpuSec, graceBaselineCpuSec) {
+  if (
+    typeof graceBaselineCpuSec === 'number' &&
+    Number.isFinite(graceBaselineCpuSec) &&
+    Math.max(0, currentCpuSec - graceBaselineCpuSec) >= ORPHAN_IDLE_CPU_SEC
+  ) {
+    return false;
+  }
+  if (currentCpuSec < ORPHAN_IDLE_CPU_SEC) return true;
+  const samples = Array.isArray(entry.cpuSamples) ? entry.cpuSamples : [];
+  const cutoff = nowMs - windowMs;
+  let ref = null;
+  for (let i = samples.length - 1; i >= 0; i--) {
+    if (samples[i].atMs <= cutoff) {
+      ref = samples[i];
+      break;
+    }
+  }
+  if (ref) return Math.max(0, currentCpuSec - ref.cpuSec) < ORPHAN_IDLE_CPU_SEC;
+  return false;
+}
+
 async function applyFlag(ctx, rec, reason, nowMs, maxRunMs, deps, opts) {
   opts = opts || {};
   const isoNow = new Date(nowMs).toISOString();
@@ -2032,53 +2236,32 @@ async function applyFlag(ctx, rec, reason, nowMs, maxRunMs, deps, opts) {
     },
     { nowMs: nowMs },
   );
-  try {
-    const file = flagNoticeFile(ctx, updated.owner);
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.appendFileSync(
-      file,
-      JSON.stringify({
-        at: isoNow,
-        id: updated.id,
-        owner: updated.owner,
-        tool: updated.tool,
-        reason: reason,
-        cwd: updated.cwd || null,
-        ageMs: ageMs,
-        stopped: reason === 'cwd-in-trash',
-        message: summary,
-      }) + '\n',
-      { mode: 0o600 },
-    );
-  } catch {
-    /* notice write is best effort */
-  }
-  try {
-    const notifySend = resolveNotifySend(ctx, deps);
-    const notifyOpts =
-      deps && deps.notifyOpts
-        ? deps.notifyOpts
-        : deps && (deps.fetch || deps.run)
-          ? { fetch: deps.fetch, run: deps.run }
-          : undefined;
-    await notifySend(
-      ctx,
-      'runner',
-      {
-        message: summary,
-        id: updated.id,
-        owner: updated.owner,
-        tool: updated.tool,
-        reason: reason,
-        cwd: updated.cwd || null,
-        ageMs: ageMs,
-        stopped: reason === 'cwd-in-trash',
-      },
-      notifyOpts,
-    );
-  } catch {
-    /* notification is best effort */
-  }
+  await sendRunnerNotice(
+    ctx,
+    updated,
+    {
+      at: isoNow,
+      id: updated.id,
+      owner: updated.owner,
+      tool: updated.tool,
+      reason: reason,
+      cwd: updated.cwd || null,
+      ageMs: ageMs,
+      stopped: reason === 'cwd-in-trash',
+      message: summary,
+    },
+    {
+      message: summary,
+      id: updated.id,
+      owner: updated.owner,
+      tool: updated.tool,
+      reason: reason,
+      cwd: updated.cwd || null,
+      ageMs: ageMs,
+      stopped: reason === 'cwd-in-trash',
+    },
+    deps,
+  );
   if (!opts.deferStop && reason === 'cwd-in-trash') {
     try {
       const stopFn = deps && typeof deps.stop === 'function' ? deps.stop : stop;
@@ -2100,10 +2283,249 @@ async function applyFlag(ctx, rec, reason, nowMs, maxRunMs, deps, opts) {
   return true;
 }
 
+async function checkOrphanIdleJob(ctx, rec, state, nowMs, idleMin, graceMin, fsMod, getGroupCpu, deps) {
+  const logStat = statJobLog(rec, fsMod);
+  if (!logStat) return;
+
+  let entry = state.orphan[rec.id];
+  let logChanged = false;
+  let logGrew = false;
+  if (!entry) {
+    entry = {
+      logSize: logStat.size,
+      logMtimeMs: logStat.mtimeMs,
+      logLastChangedAtMs: Math.min(logStat.mtimeMs, nowMs),
+      lastSeenAtMs: nowMs,
+      cpuSamples: [],
+      idleStartCpuSec: null,
+      busyNotified: !!rec.orphanBusyAt,
+    };
+    state.orphan[rec.id] = entry;
+  } else {
+    logChanged = logStat.size !== entry.logSize || logStat.mtimeMs !== entry.logMtimeMs;
+    logGrew = logStat.size > entry.logSize || logStat.mtimeMs > entry.logMtimeMs;
+    if (logChanged) {
+      entry.logLastChangedAtMs =
+        logStat.mtimeMs !== entry.logMtimeMs && logStat.mtimeMs >= entry.lastSeenAtMs && logStat.mtimeMs <= nowMs
+          ? logStat.mtimeMs
+          : nowMs;
+      entry.logSize = logStat.size;
+      entry.logMtimeMs = logStat.mtimeMs;
+    }
+    entry.lastSeenAtMs = nowMs;
+  }
+
+  const idleWindowMs = idleMin * 60 * 1000;
+  const logIdleMs = Math.max(0, nowMs - entry.logLastChangedAtMs);
+  const logIdle = !logChanged && logIdleMs >= idleWindowMs;
+  const inCritical = isJobInCritical(rec, deps);
+  const isoNow = new Date(nowMs).toISOString();
+  const stopAtMs = rec.orphanStopAt ? Date.parse(rec.orphanStopAt) : NaN;
+
+  if (Number.isFinite(stopAtMs)) {
+    const activeReasons = [];
+    if (logChanged || !logIdle) activeReasons.push('log');
+    if (inCritical) activeReasons.push('critical');
+    if (!activeReasons.length) {
+      const cpuSec = getGroupCpu(rec.pgid);
+      if (cpuSec === null) return;
+      recordCpuSample(entry, nowMs, cpuSec, idleWindowMs);
+      if (!isGroupCpuIdle(entry, nowMs, idleWindowMs, cpuSec, entry.idleStartCpuSec)) {
+        activeReasons.push('cpu');
+      }
+    }
+    if (activeReasons.length > 0) {
+      const cleared = updateJob(ctx, rec.id, function (r) {
+        if (r.state !== 'running') return r;
+        r.orphanIdleSince = null;
+        r.orphanStopAt = null;
+        return r;
+      });
+      entry.idleStartCpuSec = null;
+      if (cleared) {
+        ledgerJob(
+          ctx,
+          'job.orphan-active',
+          cleared,
+          { result: 'active', reason: 'activity=' + activeReasons.join(',') },
+          { nowMs: nowMs },
+        );
+      }
+      return;
+    }
+    if (nowMs >= stopAtMs) {
+      const stopFn = deps && typeof deps.stop === 'function' ? deps.stop : stop;
+      const stopRes = await stopFn(
+        ctx,
+        rec.id,
+        {
+          by: 'runner',
+          reason: 'orphan-idle',
+          stopReason: 'orphan-idle',
+          graceMs: deps && typeof deps.graceMs === 'number' ? deps.graceMs : undefined,
+        },
+        deps,
+      );
+      if (stopRes && (stopRes.stopped || stopRes.result === 'signalled')) {
+        const stoppedRec = stopRes.record || rec;
+        const msg =
+          'keyflip runner: ' +
+          stoppedRec.id +
+          ' (' +
+          stoppedRec.owner +
+          ') stopped as owner-gone and idle (orphan-idle)';
+        ledgerJob(
+          ctx,
+          'job.orphan-stop',
+          stoppedRec,
+          { result: stopRes.result || 'stopped', reason: 'orphan-idle' },
+          { nowMs: nowMs },
+        );
+        await sendRunnerNotice(
+          ctx,
+          stoppedRec,
+          {
+            at: isoNow,
+            id: stoppedRec.id,
+            owner: stoppedRec.owner,
+            tool: stoppedRec.tool,
+            reason: 'orphan-stop',
+            cwd: stoppedRec.cwd || null,
+            stopped: true,
+            message: msg,
+          },
+          {
+            message: msg,
+            id: stoppedRec.id,
+            owner: stoppedRec.owner,
+            tool: stoppedRec.tool,
+            reason: 'orphan-stop',
+            cwd: stoppedRec.cwd || null,
+            stopped: true,
+          },
+          deps,
+        );
+      }
+    }
+    return;
+  }
+
+  if (logGrew) {
+    if (!entry.busyNotified && !rec.orphanBusyAt) {
+      entry.busyNotified = true;
+      const marked = updateJob(ctx, rec.id, function (r) {
+        if (r.state !== 'running' || r.orphanBusyAt) return r;
+        r.orphanBusyAt = isoNow;
+        return r;
+      });
+      const targetRec = marked || rec;
+      const msg =
+        'keyflip runner: ' +
+        targetRec.id +
+        ' (' +
+        targetRec.owner +
+        ') owner process is gone, log is still growing; keeping job running';
+      ledgerJob(ctx, 'job.orphan-busy', targetRec, { result: 'busy', reason: 'log-growing' }, { nowMs: nowMs });
+      await sendRunnerNotice(
+        ctx,
+        targetRec,
+        {
+          at: isoNow,
+          id: targetRec.id,
+          owner: targetRec.owner,
+          tool: targetRec.tool,
+          reason: 'orphan-busy',
+          cwd: targetRec.cwd || null,
+          stopped: false,
+          message: msg,
+        },
+        {
+          message: msg,
+          id: targetRec.id,
+          owner: targetRec.owner,
+          tool: targetRec.tool,
+          reason: 'orphan-busy',
+          cwd: targetRec.cwd || null,
+          stopped: false,
+        },
+        deps,
+      );
+    }
+    return;
+  }
+
+  if (inCritical) return;
+  const cpuSec = getGroupCpu(rec.pgid);
+  if (cpuSec === null) return;
+  recordCpuSample(entry, nowMs, cpuSec, idleWindowMs);
+  if (!logIdle || !isGroupCpuIdle(entry, nowMs, idleWindowMs, cpuSec, null)) return;
+
+  const idleMinutes = Math.floor(logIdleMs / 60000);
+  const stopAtIso = new Date(nowMs + graceMin * 60 * 1000).toISOString();
+  let scheduled = false;
+  const updated = updateJob(ctx, rec.id, function (r) {
+    if (r.state !== 'running' || r.orphanStopAt) return r;
+    r.orphanIdleSince = isoNow;
+    r.orphanStopAt = stopAtIso;
+    scheduled = true;
+    return r;
+  });
+  if (!scheduled || !updated) return;
+  entry.idleStartCpuSec = cpuSec;
+  const msg =
+    'keyflip runner: ' +
+    updated.id +
+    ' (' +
+    updated.owner +
+    ') owner is gone and job is idle (' +
+    idleMinutes +
+    'm); will stop in ' +
+    graceMin +
+    ' min unless activity returns';
+  ledgerJob(
+    ctx,
+    'job.orphan-idle',
+    updated,
+    { result: 'scheduled', reason: 'idle=' + idleMinutes + 'm grace=' + graceMin + 'm stopAt=' + stopAtIso },
+    { nowMs: nowMs },
+  );
+  await sendRunnerNotice(
+    ctx,
+    updated,
+    {
+      at: isoNow,
+      id: updated.id,
+      owner: updated.owner,
+      tool: updated.tool,
+      reason: 'orphan-idle',
+      idleMinutes: idleMinutes,
+      orphanIdleSince: isoNow,
+      orphanStopAt: stopAtIso,
+      cwd: updated.cwd || null,
+      stopped: false,
+      message: msg,
+    },
+    {
+      message: msg,
+      id: updated.id,
+      owner: updated.owner,
+      tool: updated.tool,
+      reason: 'orphan-idle',
+      idleMinutes: idleMinutes,
+      orphanIdleSince: isoNow,
+      orphanStopAt: stopAtIso,
+      cwd: updated.cwd || null,
+      stopped: false,
+    },
+    deps,
+  );
+}
+
 async function checkFlags(ctx, state, opts) {
-  state = state || { lastChecked: {}, lastOwnerEtime: {} };
+  state = state || { lastChecked: {}, lastOwnerEtime: {}, orphan: {} };
   if (!state.lastChecked) state.lastChecked = {};
   if (!state.lastOwnerEtime) state.lastOwnerEtime = {};
+  if (!state.orphan) state.orphan = {};
   opts = opts || {};
   const deps = opts.deps || {};
   const nowMs = nowMsOf(deps);
@@ -2117,6 +2539,18 @@ async function checkFlags(ctx, state, opts) {
       : OWNER_ETIME_INTERVAL_MS;
   const fsMod = deps.fs || fs;
   const home = deps.home || (ctx && ctx.home) || os.homedir();
+  const idleMin = orphanIdleMinOf(ctx);
+  const graceMin = orphanGraceMinOf(ctx);
+  let cpuTableLoaded = false;
+  let cpuTable = null;
+  const getGroupCpu = function (pgid) {
+    if (!cpuTableLoaded) {
+      cpuTableLoaded = true;
+      cpuTable = groupCpuTable(deps);
+    }
+    if (!cpuTable || !(pgid > 0)) return null;
+    return Object.prototype.hasOwnProperty.call(cpuTable, pgid) ? cpuTable[pgid] : null;
+  };
   let running;
   try {
     // The runner passes the jobs it tracks (opts.ids): reading every record in jobs/ (1700 at 48 h of history)
@@ -2143,6 +2577,9 @@ async function checkFlags(ctx, state, opts) {
   });
   Object.keys(state.lastOwnerEtime).forEach(function (id) {
     if (!activeIds[id]) delete state.lastOwnerEtime[id];
+  });
+  Object.keys(state.orphan).forEach(function (id) {
+    if (!activeIds[id]) delete state.orphan[id];
   });
   let checked = 0;
   let flagged = 0;
@@ -2227,6 +2664,17 @@ async function checkFlags(ctx, state, opts) {
         );
       } catch {
         /* stop failure must never stop the runner */
+      }
+      continue;
+    }
+    if (idleMin > 0) {
+      try {
+        const curRec = reasons.length ? readJobLive(ctx, rec.id) : rec;
+        if (curRec && curRec.state === 'running' && curRec.flags && curRec.flags['owner-gone']) {
+          await checkOrphanIdleJob(ctx, curRec, state, nowMs, idleMin, graceMin, fsMod, getGroupCpu, deps);
+        }
+      } catch {
+        /* failed orphan-idle check must never stop the runner */
       }
     }
   }
@@ -2545,6 +2993,8 @@ export {
   findOwnerProcess,
   resolveMaxRunMs,
   checkFlags,
+  cpuTimeSec,
+  parsePsCpu,
   processTable,
   etimeSec,
   criticalOf,

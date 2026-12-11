@@ -692,6 +692,20 @@ SCHEMA['runner.lightPatterns'] = {
   default: '',
   help: 'Comma-separated patterns; a job whose command matches one is light (does not count against runner.maxJobs) even without --light. Takes effect for jobs submitted after the change.',
 };
+SCHEMA['runner.orphanIdleMin'] = {
+  type: 'int',
+  default: 120,
+  min: 0,
+  max: 10080,
+  help: 'Minutes an owner-gone runner job may stay silent (unchanged log and <5 s group CPU, outside a critical section) before scheduling an idle stop (0 = feature off).',
+};
+SCHEMA['runner.orphanGraceMin'] = {
+  type: 'int',
+  default: 10,
+  min: 1,
+  max: 240,
+  help: 'Grace minutes after an owner-gone job is noticed idle before the runner stops its process group if no activity returns.',
+};
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
   default: 30,
