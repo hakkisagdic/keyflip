@@ -784,7 +784,9 @@ function nextMonthlyResetIso(nowMs) {
 
 function sanitizeShortText(s, maxLen, home) {
   if (s === null || s === undefined) return '';
-  const collapsed = String(s).replace(/[\r\n\t]+/g, ' ').trim();
+  const collapsed = String(s)
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim();
   if (!collapsed) return '';
   const homeClean = _journal.sanitizeText(collapsed, home);
   const scrubbed = _ledger.scrub(homeClean, null, maxLen || 200);
@@ -906,7 +908,8 @@ async function readCopilot(ctx, nowMs, deps) {
   usageDoc.usageItems.forEach(function (item) {
     if (!isCopilotUsageItem(item)) return;
     if (!itemMatchesMonth(item, curYear, curMonth, curYm)) return;
-    if (typeof item.grossQuantity !== 'number' || !Number.isFinite(item.grossQuantity) || item.grossQuantity < 0) return;
+    if (typeof item.grossQuantity !== 'number' || !Number.isFinite(item.grossQuantity) || item.grossQuantity < 0)
+      return;
     sum += item.grossQuantity;
     matched += 1;
   });
@@ -955,7 +958,13 @@ function splitPoolKey(rawKey) {
   const source = s.slice(0, idx);
   const account = s.slice(idx + 1);
   if (!POOL_SOURCE_RE.test(source) || PROTO_KEYS.indexOf(source) !== -1) return null;
-  if (!account || account.length > 80 || PROTO_KEYS.indexOf(account) !== -1 || /\s/.test(account) || CTRL_RE.test(account)) {
+  if (
+    !account ||
+    account.length > 80 ||
+    PROTO_KEYS.indexOf(account) !== -1 ||
+    /\s/.test(account) ||
+    CTRL_RE.test(account)
+  ) {
     return null;
   }
   return { key: source + ':' + account, source: source, account: account };
@@ -1172,7 +1181,8 @@ async function detectAndPark(ctx, opts, deps) {
   const by = validateBy(opts.by);
   const until = resolveUntil(parsed, opts.until, nowMs);
   const buf = Buffer.isBuffer(opts.input) ? opts.input : Buffer.from(String(opts.input || ''), 'utf8');
-  const capped = (buf.length > DETECT_MAX_BYTES ? buf.subarray(0, DETECT_MAX_BYTES) : buf).toString('utf8');
+  // A quota refusal is printed at the end of a coder's output: keep the last DETECT_MAX_BYTES, not the first.
+  const capped = (buf.length > DETECT_MAX_BYTES ? buf.subarray(buf.length - DETECT_MAX_BYTES) : buf).toString('utf8');
   const m = matchParkPattern(ctx, parsed.source, capped);
   if (!m.matched) {
     return { matched: false, parked: false, alreadyParked: false, key: parsed.key };
@@ -1713,19 +1723,24 @@ function parseCliArgs(args) {
 }
 
 function readStdinCapped(stream, maxBytes) {
+  // Drains the whole stream (the writer never sees a broken pipe) and keeps only its last maxBytes, where a coder's
+  // quota refusal is printed.
   return new Promise(function (resolve, reject) {
-    const chunks = [];
+    let chunks = [];
     let total = 0;
     stream.on('data', function (chunk) {
-      if (total >= maxBytes) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      const room = maxBytes - total;
-      const slice = buf.length > room ? buf.subarray(0, room) : buf;
-      chunks.push(slice);
-      total += slice.length;
+      chunks.push(buf);
+      total += buf.length;
+      if (total > 2 * maxBytes) {
+        const all = Buffer.concat(chunks);
+        chunks = [all.subarray(all.length - maxBytes)];
+        total = maxBytes;
+      }
     });
     stream.on('end', function () {
-      resolve(Buffer.concat(chunks).toString('utf8'));
+      const all = Buffer.concat(chunks);
+      resolve((all.length > maxBytes ? all.subarray(all.length - maxBytes) : all).toString('utf8'));
     });
     stream.on('error', reject);
   });
@@ -1873,8 +1888,15 @@ const mcpTools = [
     inputSchema: {
       type: 'object',
       properties: {
-        key: { type: 'string', description: 'Pool key (<source> or <source>:<account>, e.g. "copilot" or "claude:work").' },
-        until: { type: 'string', description: 'ISO timestamp when the park expires (optional for copilot; required for other keys when parking).' },
+        key: {
+          type: 'string',
+          description: 'Pool key (<source> or <source>:<account>, e.g. "copilot" or "claude:work").',
+        },
+        until: {
+          type: 'string',
+          description:
+            'ISO timestamp when the park expires (optional for copilot; required for other keys when parking).',
+        },
         reason: { type: 'string', description: 'Short non-secret reason for parking.' },
         unpark: { type: 'boolean', description: 'When true, remove the parked mark instead of parking.' },
         by: { type: 'string', description: 'Actor label recorded on the park and ledger event (defaults to "mcp").' },

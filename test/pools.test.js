@@ -536,7 +536,13 @@ test('copilot reader: gh missing or not logged in yields unknown with reason and
     readers: Object.assign({}, none, {
       copilot: (c, nowMs, deps) => pools.readCopilot(c, nowMs, deps),
     }),
-    gh: async () => ({ code: 1, stdout: '', stderr: 'To get started with GitHub CLI, please run: gh auth login', error: null, timedOut: false }),
+    gh: async () => ({
+      code: 1,
+      stdout: '',
+      stderr: 'To get started with GitHub CLI, please run: gh auth login',
+      error: null,
+      timedOut: false,
+    }),
   });
   assert.strictEqual(unauthSnap.pools[0].state, 'unknown');
   assert.match(unauthSnap.pools[0].reason, /not logged in/);
@@ -618,7 +624,11 @@ test('park, unpark, parked --json round trip and pools --json parked state', asy
   await assert.rejects(() => pools.parkPool(ctx, { key: 'kiro', by: 'script:pick' }, { nowMs: NOW }), /--until/);
 
   // Copilot defaults --until to next monthly reset
-  const p1 = await pools.parkPool(ctx, { key: 'copilot', reason: 'monthly limit hit', by: 'script:pick' }, { nowMs: NOW });
+  const p1 = await pools.parkPool(
+    ctx,
+    { key: 'copilot', reason: 'monthly limit hit', by: 'script:pick' },
+    { nowMs: NOW },
+  );
   assert.strictEqual(p1.key, 'copilot');
   assert.strictEqual(p1.entry.until, '2027-01-01T00:00:00.000Z');
   assertPrivateMode(pools.parkedPathForTest(ctx));
@@ -764,11 +774,15 @@ test('park --detect: matches built-in and literal custom patterns, exits 1 on mi
   assert.strictEqual(literalHit.matched, true);
   assert.strictEqual(literalHit.patternIndex, 0);
 
-  // 1 MB cap: pattern past 1 MiB is ignored
-  const overCap = 'x'.repeat(1024 * 1024 + 32) + 'You have exceeded your monthly quota';
+  // 1 MB cap keeps the END of the output, where a coder prints its quota refusal.
+  const tailHit = 'x'.repeat(1024 * 1024 + 32) + 'You have exceeded your monthly quota';
+  const atEnd = await pools.detectAndPark(ctx, { key: 'copilot', by: 'script:runner', input: tailHit }, { nowMs: NOW });
+  assert.strictEqual(atEnd.matched, true);
+  // ...and a match only before the last 1 MiB is outside the window.
+  const headOnly = 'You have exceeded your monthly quota' + 'x'.repeat(1024 * 1024 + 32);
   const capped = await pools.detectAndPark(
     ctx,
-    { key: 'codex', until: '2027-01-01T00:00:00Z', by: 'script:runner', input: overCap },
+    { key: 'copilot', by: 'script:runner', input: headOnly },
     { nowMs: NOW },
   );
   assert.strictEqual(capped.matched, false);
