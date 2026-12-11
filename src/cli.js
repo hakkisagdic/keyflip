@@ -965,7 +965,9 @@ async function cmdSwitch(ctx, rest) {
       return 1;
     }
     if (verified.length)
-      print(style.ok('✅') + ' Browser claude.ai is on: ' + emailDomainLabel(name, em) + ' (' + verified.join(', ') + ')');
+      print(
+        style.ok('✅') + ' Browser claude.ai is on: ' + emailDomainLabel(name, em) + ' (' + verified.join(', ') + ')',
+      );
     jsonOut({
       switched: verified.length ? { name: name, domain: emailDomain(em) || null } : null,
       cliSwitched: false,
@@ -1883,9 +1885,8 @@ async function cmdFailover(ctx, rest) {
     const cliSurf = st ? st.surface || 'cli-launcher' : cliTarget === 'settings' ? 'cli-settings' : 'cli-launcher';
     const chromeSummary =
       bsSt && bsSt.chrome
-        ? (bsSt.chrome.signedIn
-            ? emailDomainLabel(bsSt.chrome.account, bsSt.chrome.email)
-            : 'not signed in') + ' — not rotated; not on the gateway (cannot use it)'
+        ? (bsSt.chrome.signedIn ? emailDomainLabel(bsSt.chrome.account, bsSt.chrome.email) : 'not signed in') +
+          ' — not rotated; not on the gateway (cannot use it)'
         : 'not rotated; not on the gateway (cannot use it)';
     const surfaces = {
       cli: cliSurf,
@@ -9550,7 +9551,7 @@ const CONV_USAGE = [
   '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
-  '       keyflip conv index --embed-raw [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
+  '       keyflip conv index --embed-raw [--alongside-main] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
   '       keyflip conv index --pause | --resume   pause all GPU embedding (main and raw layers; lexical indexing still runs) / lift the pause',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
   '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
@@ -9865,6 +9866,7 @@ async function convEmbedRaw(ctx, rest) {
   let lastPct = -1;
   return _convindex.embedRaw(ctx, {
     duty: duty.value,
+    alongsideMain: rest.indexOf('--alongside-main') !== -1 ? true : undefined,
     embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
     embedBatch: batch.value != null ? batch.value : _cfg.get(ctx, 'conv.embedBatch'),
     maxChunks: maxChunks.value,
@@ -14828,8 +14830,7 @@ async function cmdRun(ctx, rest) {
 
   const rawWait = String(process.env.KEYFLIP_RUN_LOCK_WAIT_MS || '').trim();
   const parsedWait = /^[0-9]+$/.test(rawWait) ? Number(rawWait) : NaN;
-  const waitMs =
-    isFinite(parsedWait) && rawWait !== '' ? Math.min(300000, Math.max(50, parsedWait)) : 30000;
+  const waitMs = isFinite(parsedWait) && rawWait !== '' ? Math.min(300000, Math.max(50, parsedWait)) : 30000;
   let dir;
   let prepLock;
   try {
@@ -16714,7 +16715,11 @@ async function cmdBrowser(ctx, rest) {
           id: row.id,
           name: row.name,
           signedIn: row.signedIn,
-          label: row.signedIn ? (row.account ? emailDomainLabel(row.account, row.email) : 'signed in') : 'not signed in',
+          label: row.signedIn
+            ? row.account
+              ? emailDomainLabel(row.account, row.email)
+              : 'signed in'
+            : 'not signed in',
           account: row.account,
           verified: row.verified,
           rotated: false,
