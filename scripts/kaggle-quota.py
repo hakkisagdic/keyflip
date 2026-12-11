@@ -21,12 +21,7 @@ def main():
 
         api = KaggleApi()
         api.authenticate()
-        try:
-            from kagglesdk.kernels.types.kernels_api_service import ApiGetAcceleratorQuotaStatisticsRequest
-        except ImportError:  # layout differs between kagglesdk versions
-            from kagglesdk.kernels.types.kernels_api_service import (  # type: ignore
-                ApiGetAcceleratorQuotaStatisticsRequest,
-            )
+        from kagglesdk.kernels.types.kernels_api_service import ApiGetAcceleratorQuotaStatisticsRequest
         with api.build_kaggle_client() as kaggle:
             res = kaggle.kernels.kernels_api_client.get_accelerator_quota_statistics(
                 ApiGetAcceleratorQuotaStatisticsRequest()
