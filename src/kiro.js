@@ -1187,10 +1187,12 @@ function summaryOfRawIde(ide, atIso) {
 }
 
 function status(ctx, deps) {
+  const env = (deps && deps.env) || process.env;
   const canReadKeychain =
-    !!(deps && (typeof deps.run === 'function' || deps.readKeychain === true || deps.allowKeychainPrompt === true)) ||
-    process.env.KEYFLIP_KIRO_KEYCHAIN === '1' ||
-    process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+    !!(deps && (deps.readKeychain === true || deps.allowKeychainPrompt === true)) ||
+    !!(ctx && ctx.allowKeychainPrompt === true) ||
+    env.KEYFLIP_KIRO_KEYCHAIN === '1' ||
+    env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
   deps = depsOf(deps);
   const at = nowIso(ctx, deps);
   const liveWho = readWhoami(ctx, deps);

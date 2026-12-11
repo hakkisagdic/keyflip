@@ -182,10 +182,22 @@ function decide(s) {
   return { action: 'sync', quit: !!s.running };
 }
 
+function canReadBrowserKeychain(ctx, opts) {
+  if (ctx && ctx.platform !== 'darwin') return true;
+  const env = (opts && opts.env) || process.env;
+  return !!(
+    (opts && (opts.readKeychain === true || opts.allowKeychainPrompt === true)) ||
+    (ctx && ctx.allowKeychainPrompt === true) ||
+    env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1'
+  );
+}
+
 // Read ONE browser's state for `name` (read-only) and decide what the leg would do with it.
 function inspect(ctx, name, b, wantOrg, br, opts) {
   let ck = null;
-  if (!(opts.noKeychainPrompt === true && ctx.platform === 'darwin' && !opts.run && !opts.browser)) {
+  const hasFakeBrowser = !!(opts.browser && opts.browser !== _browser);
+  const skipKeychain = opts.noKeychainPrompt === true && !canReadBrowserKeychain(ctx, opts) && !hasFakeBrowser;
+  if (!skipKeychain) {
     try {
       ck = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: opts.run });
     } catch (e) {
@@ -227,10 +239,11 @@ function preview(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
   if (!isSupportedPlatform(br, ctx.platform) && !opts.anyPlatform) return [];
+  const effOpts = opts.noKeychainPrompt === undefined ? Object.assign({}, opts, { noKeychainPrompt: true }) : opts;
   const wantOrg = targetOrg(ctx, name);
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
   return list.map(function (b) {
-    const s = inspect(ctx, name, b, wantOrg, br, opts);
+    const s = inspect(ctx, name, b, wantOrg, br, effOpts);
     return Object.assign({ browser: b.name }, s.d);
   });
 }
@@ -379,8 +392,26 @@ function status(ctx, opts) {
     return opts.verify ? Promise.resolve(unsupported) : unsupported;
   }
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
+  const hasFakeBrowser = !!(opts.browser && opts.browser !== _browser);
+  const allowRead = canReadBrowserKeychain(ctx, opts) || (hasFakeBrowser && opts.noKeychainPrompt !== true);
   const cookiesByRow = [];
   const rows = list.map(function (b) {
+    if (!allowRead) {
+      cookiesByRow.push(null);
+      return {
+        id: b.id,
+        name: b.name,
+        signedIn: null,
+        org: null,
+        account: null,
+        email: null,
+        label: 'unknown (keychain skipped)',
+        verified: null,
+        rotated: false,
+        note: 'not rotated',
+        keychainSkipped: true,
+      };
+    }
     let ck = null;
     try {
       ck = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: opts.run });

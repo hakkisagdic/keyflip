@@ -1171,7 +1171,11 @@ async function cmdSwitch(ctx, rest) {
     // bridge won't connect across accounts.
     let browserRes = null;
     if (surfaces.browser) browserRes = await browserLeg();
-    else if (!JSON_MODE && _browser.supported(ctx.platform)) {
+    else if (
+      !JSON_MODE &&
+      _browser.supported(ctx.platform) &&
+      (ctx.platform !== 'darwin' || process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1')
+    ) {
       try {
         {
           const browser = _browser;
@@ -1876,7 +1880,8 @@ async function cmdFailover(ctx, rest) {
     const ready = await _failover.gatewayReady(ctx, { plan: p, fetch: ctx.fetch });
     const exh = _failover.exhausted(ctx);
     const cleanupPending = _failover.cleanupPending(ctx);
-    const bsSt = _browserswitch.status(ctx, { run: ctx.run });
+    const readKeychain = Array.isArray(rest) && rest.indexOf('--read-keychain') !== -1;
+    const bsSt = _browserswitch.status(ctx, { run: ctx.run, readKeychain: readKeychain, noKeychainPrompt: !readKeychain });
     let cliTarget = 'launcher';
     try {
       cliTarget = _cfg.get(ctx, 'failover.cliTarget') || 'launcher';
@@ -1886,8 +1891,11 @@ async function cmdFailover(ctx, rest) {
     const cliSurf = st ? st.surface || 'cli-launcher' : cliTarget === 'settings' ? 'cli-settings' : 'cli-launcher';
     const chromeSummary =
       bsSt && bsSt.chrome
-        ? (bsSt.chrome.signedIn ? emailDomainLabel(bsSt.chrome.account, bsSt.chrome.email) : 'not signed in') +
-          ' — not rotated; not on the gateway (cannot use it)'
+        ? (bsSt.chrome.keychainSkipped
+            ? 'unknown (keychain skipped)'
+            : bsSt.chrome.signedIn
+              ? emailDomainLabel(bsSt.chrome.account, bsSt.chrome.email)
+              : 'not signed in') + ' — not rotated; not on the gateway (cannot use it)'
         : 'not rotated; not on the gateway (cannot use it)';
     const surfaces = {
       cli: cliSurf,
@@ -15534,9 +15542,10 @@ async function cmdStatus(ctx, rest) {
       desktopSurface = null;
     }
   }
+  const readKeychain = rest.indexOf('--read-keychain') !== -1;
   let browserSt = null;
   try {
-    browserSt = _browserswitch.status(ctx, { run: ctx.run });
+    browserSt = _browserswitch.status(ctx, { run: ctx.run, readKeychain: readKeychain, noKeychainPrompt: !readKeychain });
   } catch {
     browserSt = null;
   }
@@ -15582,6 +15591,7 @@ async function cmdStatus(ctx, rest) {
             account: browserSt.chrome.account,
             email: browserSt.chrome.email,
             signedIn: browserSt.chrome.signedIn,
+            keychainSkipped: browserSt.chrome.keychainSkipped || undefined,
             rotated: false,
             note: 'not rotated',
           }
@@ -17024,6 +17034,7 @@ async function cmdBrowser(ctx, rest) {
       installed: list,
       run: ctx.run,
       fetch: ctx.fetch,
+      readKeychain: true,
       verify: doCheck ? ctx.verifyBrowser || ctx.verify || true : false,
     });
     const tOrg = surfaces.target.name ? _browserplan.orgOf(ctx, surfaces.target.name) : activeOrg;
@@ -17500,7 +17511,7 @@ async function cmdKiro(ctx, rest) {
   if (cliOnly && ideOnly) return fail('choose one of --cli-only or --ide-only, not both.');
 
   if (sub === 'status' || sub === 'show') {
-    const st = _kiro.status(ctx, { readKeychain: has('--read-keychain') });
+    const st = _kiro.status(ctx, { readKeychain: has('--read-keychain'), run: ctx.run });
     print(style.bold('Kiro live session'));
     if (st.live.cli) {
       print('  CLI  ' + style.bold(st.live.email || 'logged in (email unknown)') + '  ' + kiroSurfaceLine(st.live.cli));
@@ -18191,7 +18202,7 @@ async function cmdAntigravity(ctx, rest) {
   const dryRun = has('--dry-run');
 
   if (sub === 'status' || sub === 'show') {
-    const st = await _antigravity.status(ctx, { readKeychain: has('--read-keychain') });
+    const st = await _antigravity.status(ctx, { readKeychain: has('--read-keychain'), run: ctx.run });
     print(style.bold('Antigravity live session'));
     if (st.signedIn) {
       print(

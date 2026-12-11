@@ -191,8 +191,8 @@ async function webUsage(ctx, name, opts) {
   if (
     plat === 'darwin' &&
     !opts.findSession &&
-    !opts.run &&
     opts.allowKeychainPrompt !== true &&
+    !(ctx && ctx.allowKeychainPrompt === true) &&
     process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1'
   ) {
     return { usage: null, reason: 'browser Safe Storage Keychain read skipped (avoids macOS Keychain prompt)' };

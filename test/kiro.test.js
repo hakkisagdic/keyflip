@@ -416,7 +416,17 @@ test('status exposes expiries and never token material', function () {
   const fx = fixture('live@example.com');
   seedLive(ctx, state, fx);
   kiro.captureAccount(ctx, depsFor(state));
-  const st = kiro.status(ctx, depsFor(state));
+
+  const callsBeforeStatus = state.calls.length;
+  const stDefault = kiro.status(ctx, depsFor(state, { env: {} }));
+  const defaultSecCalls = state.calls
+    .slice(callsBeforeStatus)
+    .filter((c) => c.cmd === '/usr/bin/security' && Array.isArray(c.args) && c.args.includes('-w'));
+  assert.deepStrictEqual(defaultSecCalls, [], 'default status with injected run must not pass -w');
+  assert.strictEqual(stDefault.live.cli.keychainSkipped, true);
+  assert.strictEqual(stDefault.live.cli.expiresAt, null);
+
+  const st = kiro.status(ctx, depsFor(state, { readKeychain: true }));
   assert.strictEqual(st.live.email, 'live@example.com');
   assert.strictEqual(st.live.cli.expiresAt, '2026-11-01T00:00:00.000Z');
   assert.strictEqual(st.live.ide.hash, fx.hash);

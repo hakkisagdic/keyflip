@@ -205,3 +205,39 @@ test(
     assert.notStrictEqual(left[0], first);
   },
 );
+
+test('status() on darwin with no keychain adapter threads opts.run for attribute probe and returns keychainSkipped: true', async function () {
+  const ctx = makeCtx();
+  const base = path.join(ctx.configDir, 'surfaces', 'antigravity');
+  fs.mkdirSync(path.join(base, 'alpha'), { recursive: true });
+  fs.writeFileSync(
+    path.join(base, 'alpha', 'meta.json'),
+    JSON.stringify({ email: 'alpha@example.com', capturedAt: '2026-12-01T00:00:00Z' }),
+  );
+  fs.writeFileSync(path.join(base, 'active.json'), JSON.stringify({ activeSlug: 'alpha' }));
+
+  const seen = [];
+  const presentRun = function (cmd, args) {
+    seen.push({ cmd, args: args || [] });
+    if (Array.isArray(args) && (args.includes('-w') || args.includes('-g'))) {
+      throw new Error('unexpected -w/-g call in antigravity.status default path');
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+
+  const stPresent = await antigravity.status(ctx, { platform: 'darwin', env: {}, run: presentRun });
+  assert.strictEqual(stPresent.keychainSkipped, true);
+  assert.strictEqual(stPresent.signedIn, true);
+  assert.strictEqual(stPresent.slug, 'alpha');
+  assert.strictEqual(stPresent.email, 'alpha@example.com');
+  assert.strictEqual(seen.length, 1);
+  assert.strictEqual(seen[0].cmd, '/usr/bin/security');
+  assert.ok(!seen[0].args.includes('-w'));
+
+  const missingRun = function () {
+    return { code: 44, stdout: '', stderr: 'not found' };
+  };
+  const stMissing = await antigravity.status(ctx, { platform: 'darwin', env: {}, run: missingRun });
+  assert.strictEqual(stMissing.keychainSkipped, true);
+  assert.strictEqual(stMissing.signedIn, false);
+});

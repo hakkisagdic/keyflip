@@ -76,7 +76,8 @@ async function readKiro(ctx, deps) {
   const env = (deps && deps.env) || process.env;
   const plat = (deps && deps.platform) || (ctx && ctx.platform) || process.platform;
   const kcAllowed =
-    !!(deps && (typeof deps.run === 'function' || deps.readKeychain === true || deps.allowKeychainPrompt === true)) ||
+    !!(deps && (deps.readKeychain === true || deps.allowKeychainPrompt === true)) ||
+    !!(ctx && ctx.allowKeychainPrompt === true) ||
     env.KEYFLIP_KIRO_KEYCHAIN === '1' ||
     env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
   if (!kcAllowed && plat === 'darwin') {
