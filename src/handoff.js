@@ -133,13 +133,20 @@ function redactText(s, scan) {
   } catch (e) {
     /* line pass is best-effort */
   }
-  const pats = scan.SECRET_PATTERNS || [];
-  for (let i = 0; i < pats.length; i++) {
-    try {
-      out = out.replace(new RegExp(pats[i].re.source, 'g'), scan.REDACTED);
-    } catch (e) {
-      /* skip a bad pattern */
+  try {
+    if (typeof scan.redactShapes === 'function') {
+      out = scan.redactShapes(out, { marker: scan.REDACTED, includeGenericHex: true }).text;
+    } else if (typeof scan.maskSecrets === 'function') {
+      out = scan.maskSecrets(out, { marker: scan.REDACTED, includeGenericHex: true }).text;
+    } else {
+      out = _secretscan.maskSecrets(out, {
+        marker: scan.REDACTED || _secretscan.REDACTED,
+        includeGenericHex: true,
+        patterns: scan.SECRET_PATTERNS || [],
+      }).text;
     }
+  } catch (e) {
+    /* shape pass is best-effort */
   }
   return out;
 }

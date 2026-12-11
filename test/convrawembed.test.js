@@ -12,6 +12,7 @@ import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { makeCtx } from './helpers.js';
 import * as convindex from '../src/convindex.js';
+import * as config from '../src/config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
@@ -142,6 +143,28 @@ test('K8: --embed-raw does not start while the main layer has pending chunks', a
   assert.ok(r.waiting.pendingChunks > 0);
   assert.match(r.message, /main layer first/);
   assert.deepStrictEqual(rawVecFiles(ctx), {}, 'no raw vector written');
+});
+
+test('FAB-3657: --alongside-main (or conv.rawWaitsForMain off) embeds the raw layer while main is pending', async function () {
+  const ctx = ctxFor();
+  seed(ctx.home);
+  await convindex.build(ctx, {}); // lexical only: every main chunk is pending
+  assert.ok(convindex.status(ctx).pendingChunks > 0);
+  const c1 = {};
+  const r1 = await convindex.embedRaw(ctx, fast({ post: stub(c1), alongsideMain: true }));
+  assert.ok(!r1.waiting, 'no main-first wait with alongsideMain: ' + JSON.stringify(r1.waiting || null));
+  assert.ok((c1.calls || 0) > 0, 'raw chunks were sent to the endpoint');
+  assert.ok(Object.keys(rawVecFiles(ctx)).length > 0, 'raw vectors written');
+  assert.ok(convindex.status(ctx).pendingChunks > 0, 'the main layer is still pending');
+
+  const ctx2 = ctxFor();
+  seed(ctx2.home);
+  await convindex.build(ctx2, {});
+  config.set(ctx2, 'conv.rawWaitsForMain', 'false');
+  const c2 = {};
+  const r2 = await convindex.embedRaw(ctx2, fast({ post: stub(c2) }));
+  assert.ok(!r2.waiting, 'config off lifts the main-first wait');
+  assert.ok((c2.calls || 0) > 0);
 });
 
 test('K8: once the main layer is embedded, --embed-raw embeds every raw chunk as float16', async function () {

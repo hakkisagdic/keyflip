@@ -629,3 +629,128 @@ test('FAB-3522 CLI: --embed-only, conflict with --no-embed, build.lock contentio
   assert.strictEqual(afterStale.status, 0, afterStale.stderr);
   assert.ok(!json(afterStale).busy);
 });
+
+test('FAB-3557 CLI: main-layer secret masking summary, conv index --rescrub, --embed-only, and conv search', async function (t) {
+  const h = home();
+  t.after(() => fs.rmSync(h, { recursive: true, force: true }));
+
+  const help = run(h, ['conv', '--help']);
+  assert.strictEqual(help.status, 0);
+  assert.match(help.stdout + help.stderr, /--rescrub/);
+
+  // Clean index: summary must NOT show "secret(s) masked" when 0.
+  const cleanIdx = run(h, ['conv', 'index', '--no-embed']);
+  assert.strictEqual(cleanIdx.status, 0, cleanIdx.stderr);
+  assert.doesNotMatch(cleanIdx.stdout, /secret\(s\) masked/);
+
+  // New conversation with a fake token in transcript -> main index masks it and prints count.
+  const fakeOnIngest = 'ks' + '_' + 'IngestCliToken1234567890AbCd';
+  const dir = path.join(h, '.claude', 'projects', '-work-proj');
+  fs.writeFileSync(
+    path.join(dir, 'sess-ingest-secret.jsonl'),
+    JSON.stringify({
+      type: 'user',
+      timestamp: '2026-12-01T10:00:00.000Z',
+      cwd: '/work/proj',
+      message: { role: 'user', content: 'Configured ' + fakeOnIngest + ' for test.' },
+    }) + '\n',
+  );
+  const maskedIdx = run(h, ['conv', 'index', '--no-embed']);
+  assert.strictEqual(maskedIdx.status, 0, maskedIdx.stderr);
+  assert.match(maskedIdx.stdout, /1 secret\(s\) masked/);
+
+  // Plant fake tokens in an already-indexed main chunk and raw chunk, then embed with a local mock server.
+  const fakeMain = 'hf' + '_' + 'CliRescrubMain1234567890AbCdEf';
+  const fakeRaw = 'sgp' + '_' + '1122334455667788_0123456789abcdef0123456789abcdef01234567';
+  fs.writeFileSync(
+    path.join(dir, 'sess-planted.jsonl'),
+    [
+      {
+        type: 'user',
+        timestamp: '2026-12-01T11:00:00.000Z',
+        cwd: '/work/proj',
+        message: { role: 'user', content: 'Planted main marker CLI_PLANT_MAIN_SLOT' },
+      },
+      {
+        type: 'assistant',
+        timestamp: '2026-12-01T11:00:01.000Z',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'Working.' },
+            { type: 'tool_use', id: 'tu-cli-1', name: 'Bash', input: { command: 'echo CLI_PLANT_RAW_SLOT' } },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        timestamp: '2026-12-01T11:00:02.000Z',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'tu-cli-1', content: 'CLI_PLANT_RAW_SLOT' }],
+        },
+      },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+  );
+
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => {
+      body += d;
+    });
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ embeddings: parsed.input.map(() => new Array(8).fill(0.5)) }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const embedUrl = 'http://127.0.0.1:' + server.address().port + '/api/embed';
+
+  const initBuild = await runAsync(h, ['conv', 'index', '--embed'], { KEYFLIP_EMBED_URL: embedUrl });
+  assert.strictEqual(initBuild.status, 0, initBuild.stderr);
+
+  const idxRoot = path.join(h, '.config', 'keyflip', 'conv-index');
+  const patchPlanted = (baseDir, from, to) => {
+    const cDir = path.join(baseDir, 'chunks');
+    for (const f of fs.readdirSync(cDir)) {
+      if (!f.endsWith('.jsonl')) continue;
+      const p = path.join(cDir, f);
+      const raw = fs.readFileSync(p, 'utf8');
+      if (raw.includes(from)) fs.writeFileSync(p, raw.split(from).join(to), { mode: 0o600 });
+    }
+  };
+  patchPlanted(idxRoot, 'CLI_PLANT_MAIN_SLOT', fakeMain);
+  patchPlanted(path.join(idxRoot, 'raw'), 'CLI_PLANT_RAW_SLOT', fakeRaw);
+
+  // Dry-run prints counts only and leaves planted tokens intact.
+  const dry = run(h, ['conv', 'index', '--rescrub', '--dry-run', '--json']);
+  assert.strictEqual(dry.status, 0, dry.stderr);
+  const dryJson = json(dry);
+  assert.strictEqual(dryJson.dryRun, true);
+  assert.strictEqual(dryJson.filesChanged, 2);
+  assert.ok(dryJson.valuesMasked >= 2);
+  assert.ok(!dry.stdout.includes(fakeMain) && !dry.stderr.includes(fakeMain));
+  assert.ok(!dry.stdout.includes(fakeRaw) && !dry.stderr.includes(fakeRaw));
+
+  // Real rescrub (text output) masks both and drops vectors.
+  const rescrubText = run(h, ['conv', 'index', '--rescrub']);
+  assert.strictEqual(rescrubText.status, 0, rescrubText.stderr);
+  assert.match(rescrubText.stdout, /Rescrub: \d+ file\(s\) scanned · 2 file\(s\) changed/);
+  assert.ok(!rescrubText.stdout.includes(fakeMain) && !rescrubText.stderr.includes(fakeMain));
+  assert.ok(!rescrubText.stdout.includes(fakeRaw) && !rescrubText.stderr.includes(fakeRaw));
+
+  // Re-embed changed source via --embed-only.
+  const reEmbed = await runAsync(h, ['conv', 'index', '--embed-only', '--json'], { KEYFLIP_EMBED_URL: embedUrl });
+  assert.strictEqual(reEmbed.status, 0, reEmbed.stderr);
+  assert.strictEqual(json(reEmbed).embedded, 1);
+
+  // Search no longer returns the planted values in main or raw.
+  const searchMain = json(run(h, ['conv', 'search', fakeMain, '--lexical', '--json']));
+  assert.strictEqual(searchMain.hits.length, 0);
+  const searchRaw = json(run(h, ['conv', 'search', fakeRaw, '--lexical', '--raw', '--json']));
+  assert.strictEqual(searchRaw.hits.length, 0);
+});

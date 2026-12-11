@@ -120,11 +120,8 @@ function genUuid() {
 function redactText(s) {
   const s0 = str(s);
   if (!s0) return s0;
-  let out = secretscan.redactLines(s0).text;
-  secretscan.SECRET_PATTERNS.forEach(function (p) {
-    out = out.replace(new RegExp(p.re.source, 'g'), secretscan.REDACTED);
-  });
-  return out;
+  const out = secretscan.redactLines(s0).text;
+  return secretscan.redactShapes(out).text;
 }
 // Redact every string leaf of a value; prototype-pollution safe (drops __proto__/constructor keys).
 function redactDeep(v) {

@@ -533,6 +533,79 @@ test('a source that keeps failing is skipped, the rest still embed', async funct
   assert.strictEqual(hits.hits.length, 1);
 });
 
+// FAB-3657: meta.json checkpoints of an embedding run follow conv.embedCheckpointSources / conv.embedCheckpointSec,
+// and the interval is counted from the end of the write (a slow write used to make every conversation due again).
+function seedMany(ctx, n) {
+  for (let i = 0; i < n; i++) {
+    writeClaude(ctx, 'ck-' + String(i).padStart(3, '0'), [
+      { type: 'user', message: { role: 'user', content: 'Checkpoint cadence conversation number ' + i + ' alpha.' } },
+      { type: 'assistant', message: { role: 'assistant', content: 'Answer ' + i + '.' } },
+    ]);
+  }
+}
+function blockMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+test('FAB-3657: embedding checkpoints follow embedCheckpointSources, and none mid-run with a large cadence', async function () {
+  const ctx = ctxFor();
+  seedMany(ctx, 12);
+  await convindex.build(ctx, {});
+  let checkpoints = 0;
+  const r = await convindex.build(ctx, {
+    embedOnly: true,
+    post: stubPost({}),
+    embedCheckpointSources: 5,
+    embedCheckpointSec: 3600,
+    onCheckpoint: () => checkpoints++,
+  });
+  assert.strictEqual(r.embedding.sources, 12, JSON.stringify(r.embedding));
+  assert.strictEqual(checkpoints, 2, 'after 5 and 10 conversations');
+  assert.strictEqual(convindex.status(ctx).pendingChunks, 0, 'the final write records every vector');
+
+  const ctx2 = ctxFor();
+  seedMany(ctx2, 12);
+  await convindex.build(ctx2, {});
+  let none = 0;
+  await convindex.build(ctx2, {
+    embedOnly: true,
+    post: stubPost({}),
+    embedCheckpointSources: 1000,
+    embedCheckpointSec: 3600,
+    onCheckpoint: () => none++,
+  });
+  assert.strictEqual(none, 0, 'no mid-run checkpoint');
+  assert.strictEqual(convindex.status(ctx2).pendingChunks, 0);
+});
+
+test('FAB-3657: a checkpoint slower than embedCheckpointSec does not make the next conversation due again', async function () {
+  const ctx = ctxFor();
+  seedMany(ctx, 4);
+  await convindex.build(ctx, {});
+  let checkpoints = 0;
+  await convindex.build(ctx, {
+    embedOnly: true,
+    post: stubPost({}),
+    embedCheckpointSources: 2,
+    embedCheckpointSec: 1,
+    onCheckpoint: () => {
+      checkpoints++;
+      blockMs(1200); // the "write" takes longer than the 1 s interval
+    },
+  });
+  assert.strictEqual(checkpoints, 2, 'after conversations 2 and 4 only, not after 3');
+});
+
+test('FAB-3657: checkpoint cadence keys validate their range', function () {
+  const ctx = ctxFor();
+  assert.throws(() => config.set(ctx, 'conv.embedCheckpointSec', '0'), />= 1/);
+  assert.throws(() => config.set(ctx, 'conv.embedCheckpointSec', '3601'), /<= 3600/);
+  assert.throws(() => config.set(ctx, 'conv.embedCheckpointSources', '0'), />= 1/);
+  config.set(ctx, 'conv.embedCheckpointSources', '500');
+  assert.strictEqual(config.get(ctx, 'conv.embedCheckpointSources'), 500);
+  assert.strictEqual(config.get(ctx, 'conv.rawWaitsForMain'), true);
+});
+
 test('semantic search reports mode=semantic and no-vectors before touching an endpoint', async function () {
   const ctx = ctxFor();
   writeClaude(ctx, 'db-1', [{ type: 'user', message: { role: 'user', content: 'alpha beta gamma' } }]);
@@ -1246,7 +1319,7 @@ test('withMetaLock waits past 200ms contention and never writes unlocked when me
   // Case A: meta.lock is held by a live writer that finishes after 350ms (> 200ms) and writes a new row
   // just before releasing meta.lock. If the waiting build gave up at 200ms and wrote unlocked while
   // the holder was still mid-write, the holder or waiter would clobber each other without merging.
-  fs.writeFileSync(metaLockFile, JSON.stringify({ pid: holderPid, at: Date.now(), token: 'holder-350ms' }) + '\n');
+  fs.writeFileSync(metaLockFile, JSON.stringify({ pid: holderPid, at: Date.now(), token: 'holder-' + '350ms' }) + '\n');
   // Spawn a helper process that sleeps 300ms, writes a new row "claude:local:holder-added" to meta.json,
   // and removes meta.lock:
   const chunkFileAdded = convindex.chunkPath(ctx, 'claude:local:holder-added');
@@ -1275,7 +1348,10 @@ test('withMetaLock waits past 200ms contention and never writes unlocked when me
   // Listen for the exit now: a build that outlasts the helper must not miss the event and wait forever.
   const helperExited = new Promise((resolve) => helper.on('exit', resolve));
   // Update meta.lock PID to the live helper PID
-  fs.writeFileSync(metaLockFile, JSON.stringify({ pid: helper.pid, at: Date.now(), token: 'holder-300ms' }) + '\n');
+  fs.writeFileSync(
+    metaLockFile,
+    JSON.stringify({ pid: helper.pid, at: Date.now(), token: 'holder-' + '300ms' }) + '\n',
+  );
 
   writeClaude(ctx, 'lock-chat-2', [
     { type: 'user', timestamp: '2026-10-02T10:00:00Z', message: { role: 'user', content: 'Lock test chat 2.' } },
@@ -1447,10 +1523,7 @@ test('when meta.lock cannot be acquired, build() returns ok:false with an explic
 
   const metaLockFile = path.join(ctx.configDir, 'conv-index', 'meta.lock');
   const holderPid = process.ppid && process.ppid !== process.pid ? process.ppid : process.pid;
-  fs.writeFileSync(
-    metaLockFile,
-    JSON.stringify({ pid: holderPid, at: Date.now(), token: 'held-during-destructive-ops' }) + '\n',
-  );
+  fs.writeFileSync(metaLockFile, JSON.stringify({ pid: holderPid, at: Date.now(), token: 'lock-tok-1' }) + '\n');
   try {
     const failedReport = await convindex.build(ctx, { metaLockTimeoutMs: 50 });
     assert.strictEqual(failedReport.ok, false, 'build() must return ok:false when meta.lock cannot be acquired');
@@ -1552,7 +1625,7 @@ test('withMetaLock never steals a meta.lock held by a live process even when its
       pid: holderPid,
       at: Date.now() - 45 * 1000,
       updatedAt: Date.now() - 45 * 1000,
-      token: 'live-holder-45s',
+      token: 'live-holder-' + '45s',
     }) + '\n';
   fs.writeFileSync(metaLockFile, lockPayload);
 
@@ -2981,4 +3054,526 @@ test('FAB-3522: a build.lock written before the last boot is stale even when its
   );
   assert.strictEqual(convindex._buildLockPredatesBoot({ pid: 1 }, now, uptimeSec), false, 'no time: keep');
   assert.strictEqual(convindex._buildLockPredatesBoot(before, now, 0), false, 'no uptime: keep');
+});
+
+test('FAB-3557: main-layer chunking masks secrets, keeps PII/git SHAs, and reports secretsMasked', async function () {
+  const ctx = ctxFor();
+  const fakeHf = 'hf' + '_' + 'AbCdEfGhIjKlMnOpQrStUvWxYz1234567890';
+  const fakeKs = 'ks' + '_' + 'AbCdEf1234567890GhIjKlMn';
+  const sha40 = '1234567890abcdef' + '1234567890abcdef12345678';
+  const email = 'dev.search@example.test';
+  const phone = '+14155550199';
+  const ipv4 = '10.20.30.40';
+
+  writeClaude(ctx, 'secret-main', [
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:00:00Z',
+      message: {
+        role: 'user',
+        content: 'Use ' + fakeHf + ' for commit ' + sha40 + ' and mail ' + email + ' or ' + phone + ' at ' + ipv4,
+      },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-12-01T10:00:05Z',
+      message: {
+        role: 'assistant',
+        content: 'Configured ' + fakeKs + ' safely.',
+      },
+    },
+  ]);
+
+  const chunks = convindex.chunkConversation({
+    messages: [
+      { role: 'user', machine: true, text: 'STDOUT secret ' + fakeHf + ' git ' + sha40 },
+      { role: 'assistant', text: 'OK' },
+    ],
+  });
+  assert.strictEqual(chunks.secretsMasked, 1);
+  assert.ok(!chunks[0].text.includes(fakeHf));
+  assert.ok(chunks[0].text.includes('[REDACTED:secret]'));
+  assert.ok(chunks[0].text.includes(sha40));
+
+  const r = await convindex.build(ctx, { embed: false });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.secretsMasked, 2);
+
+  const meta = convindex.readMeta(ctx);
+  const row = meta.sources['claude:local:secret-main'];
+  assert.ok(row);
+  assert.ok(!String(row.title).includes(fakeHf), 'title in meta must not leak secret');
+  const rawChunkFile = fs.readFileSync(convindex.chunkPath(ctx, row.id), 'utf8');
+  assert.ok(!rawChunkFile.includes(fakeHf));
+  assert.ok(!rawChunkFile.includes(fakeKs));
+  assert.ok(rawChunkFile.includes('[REDACTED:secret]'));
+  assert.ok(rawChunkFile.includes(sha40));
+  assert.ok(rawChunkFile.includes(email));
+  assert.ok(rawChunkFile.includes(phone));
+  assert.ok(rawChunkFile.includes(ipv4));
+
+  assert.strictEqual((await convindex.search(ctx, fakeHf, { mode: 'lexical' })).hits.length, 0);
+  assert.strictEqual((await convindex.search(ctx, sha40, { mode: 'lexical' })).hits.length, 1);
+  assert.strictEqual((await convindex.search(ctx, email, { mode: 'lexical' })).hits.length, 1);
+});
+
+test('FAB-3557: rescrub re-masks main + raw chunks, updates meta/sidecars, drops & re-embeds vectors, and keeps clean reuse', async function () {
+  const ctx = ctxFor();
+  const fakeMain = 'hf' + '_' + 'PlantMainToken1234567890AbCdEfGhIj';
+  const fakeRaw = 'sgp' + '_' + 'a1b2c3d4e5f60718_0123456789abcdef0123456789abcdef01234567';
+  const mainPlaceholder = 'MAIN_PLANT_TOKEN_SLOT_UNMASKED';
+  const rawPlaceholder = 'RAW_PLANT_TOKEN_SLOT_UNMASKED';
+
+  writeClaude(ctx, 'clean-conv', [
+    { type: 'user', timestamp: '2026-12-01T09:00:00Z', message: { role: 'user', content: 'Clean alpha topic.' } },
+    { type: 'assistant', timestamp: '2026-12-01T09:00:02Z', message: { role: 'assistant', content: 'Clean answer.' } },
+  ]);
+  writeClaude(ctx, 'dirty-conv', [
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:00:00Z',
+      message: { role: 'user', content: 'Deploy zenithproject with ' + mainPlaceholder },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-12-01T10:00:02Z',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Running command now.' },
+          { type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'echo ' + rawPlaceholder } },
+        ],
+      },
+    },
+    {
+      type: 'user',
+      timestamp: '2026-12-01T10:00:03Z',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'done ' + rawPlaceholder }],
+      },
+    },
+  ]);
+
+  const seenEmbed = [];
+  const fakePost = async function (_url, body) {
+    for (const t of body.input) seenEmbed.push(t);
+    return { model: body.model, embeddings: body.input.map(() => [0.5, 0.25, 0.125, 0.75]) };
+  };
+  const built = await convindex.build(ctx, { embed: true, post: fakePost });
+  assert.strictEqual(built.ok, true);
+  assert.strictEqual(built.embedded, 2);
+  const rawEmb = await convindex.embedRaw(ctx, { duty: 100, embedPauseMs: 0, post: fakePost });
+  assert.strictEqual(rawEmb.ok, true);
+  assert.ok(rawEmb.embeddedChunks >= 1);
+
+  // Simulate an older index that already had unmasked tokens stored in main & raw chunks.
+  const dirtyId = 'claude:local:dirty-conv';
+  const cleanId = 'claude:local:clean-conv';
+  const rctx = convindex.rawCtx(ctx);
+  const patchChunkFile = (layerCtx, id, from, to) => {
+    const file = convindex.chunkPath(layerCtx, id);
+    const updated = fs.readFileSync(file, 'utf8').split(from).join(to);
+    fs.writeFileSync(file, updated, { mode: 0o600 });
+    const rows = convindex.readChunks(file);
+    const m = convindex.readMeta(layerCtx);
+    m.sources[id].chunkBytes = fs.statSync(file).size;
+    if (m.sources[id].chunkHashes) m.sources[id].chunkHashes = rows.map((c) => c.h);
+    if (m.sources[id].hash && String(m.sources[id].hash).startsWith('raw:')) {
+      m.sources[id].hash = 'raw:' + rows.length + ':' + m.sources[id].chunkBytes;
+    }
+    fs.writeFileSync(convindex.metaPath(layerCtx), JSON.stringify(m, null, 2) + '\n', { mode: 0o600 });
+  };
+  patchChunkFile(ctx, dirtyId, mainPlaceholder, fakeMain);
+  patchChunkFile(rctx, dirtyId, rawPlaceholder, fakeRaw);
+
+  const cleanMainChunkBefore = fs.readFileSync(convindex.chunkPath(ctx, cleanId), 'utf8');
+  const cleanVecBefore = fs.statSync(convindex.vectorPath(ctx, cleanId)).mtimeMs;
+
+  // 1. Dry-run: counts only, no leaks, nothing modified on disk.
+  const dry = await convindex.rescrub(ctx, { dryRun: true });
+  assert.strictEqual(dry.ok, true);
+  assert.strictEqual(dry.dryRun, true);
+  assert.strictEqual(dry.filesScanned, 3);
+  assert.strictEqual(dry.filesChanged, 2);
+  assert.ok(dry.valuesMasked >= 2);
+  assert.ok(dry.vectorsDropped >= 2);
+  assert.strictEqual(dry.byLabel['huggingface-access-token'], 1);
+  assert.ok(dry.byLabel['sourcegraph-access-token'] >= 1);
+  assert.strictEqual(JSON.stringify(dry).includes(fakeMain), false);
+  assert.strictEqual(JSON.stringify(dry).includes(fakeRaw), false);
+  assert.strictEqual(JSON.stringify(dry).includes('zenithproject'), false);
+  assert.ok(fs.readFileSync(convindex.chunkPath(ctx, dirtyId), 'utf8').includes(fakeMain));
+
+  // 2. Real rescrub: masks both layers, rebuilds sidecars, updates meta, drops vectors of changed source only.
+  const res = await convindex.rescrub(ctx, {});
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(res.filesChanged, 2);
+  assert.ok(res.vectorsDropped >= 2);
+  assert.strictEqual(fs.readFileSync(convindex.chunkPath(ctx, cleanId), 'utf8'), cleanMainChunkBefore);
+  assert.strictEqual(fs.statSync(convindex.vectorPath(ctx, cleanId)).mtimeMs, cleanVecBefore);
+  assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, dirtyId)), false);
+  assert.strictEqual(fs.existsSync(convindex.rawVectorPath(rctx, dirtyId)), false);
+
+  const mainFileAfter = fs.readFileSync(convindex.chunkPath(ctx, dirtyId), 'utf8');
+  const rawFileAfter = fs.readFileSync(convindex.chunkPath(rctx, dirtyId), 'utf8');
+  assert.ok(!mainFileAfter.includes(fakeMain));
+  assert.ok(!rawFileAfter.includes(fakeRaw));
+  assert.strictEqual(fs.statSync(convindex.chunkPath(ctx, dirtyId)).mode & 0o777, 0o600);
+  assert.strictEqual(fs.statSync(convindex.chunkPath(rctx, dirtyId)).mode & 0o777, 0o600);
+
+  const mainMetaAfter = convindex.readMeta(ctx);
+  const rawMetaAfter = convindex.readMeta(rctx);
+  assert.strictEqual(mainMetaAfter.sources[dirtyId].vec, null);
+  assert.strictEqual(mainMetaAfter.sources[dirtyId].chunkBytes, fs.statSync(convindex.chunkPath(ctx, dirtyId)).size);
+  assert.strictEqual(rawMetaAfter.sources[dirtyId].vec, undefined);
+  assert.strictEqual(rawMetaAfter.sources[dirtyId].chunkBytes, fs.statSync(convindex.chunkPath(rctx, dirtyId)).size);
+  assert.strictEqual(rawMetaAfter.sources[dirtyId].tokBytes, fs.statSync(convindex.tokenPath(rctx, dirtyId)).size);
+
+  // 3. Subsequent normal build must reuse both main and raw rows cleanly without truncating or rechunking.
+  const nextBuild = await convindex.build(ctx, { embed: false });
+  assert.strictEqual(nextBuild.ok, true);
+  assert.strictEqual(nextBuild.reused, 2);
+  assert.strictEqual(nextBuild.changed, 0);
+  assert.strictEqual(nextBuild.rechunk, 0);
+  assert.strictEqual(nextBuild.raw.parsed, 0);
+  assert.ok(nextBuild.raw.reused >= 1);
+
+  // 4. Next embed-only re-embeds only the changed source with masked text.
+  seenEmbed.length = 0;
+  const reEmbed = await convindex.build(ctx, { embedOnly: true, post: fakePost });
+  assert.strictEqual(reEmbed.ok, true);
+  assert.strictEqual(reEmbed.embedded, 1);
+  assert.strictEqual(
+    seenEmbed.some((t) => t.includes(fakeMain)),
+    false,
+  );
+  assert.strictEqual(
+    seenEmbed.some((t) => t.includes('[REDACTED:secret]')),
+    true,
+  );
+
+  // 5. Search no longer finds the planted tokens, while normal terms still match.
+  assert.strictEqual((await convindex.search(ctx, fakeMain, { mode: 'lexical' })).hits.length, 0);
+  assert.strictEqual((await convindex.search(ctx, fakeRaw, { mode: 'lexical', raw: true })).hits.length, 0);
+  assert.strictEqual((await convindex.search(ctx, 'zenithproject', { mode: 'lexical' })).hits.length, 1);
+
+  // 6. Second rescrub is a no-op.
+  const noop = await convindex.rescrub(ctx, {});
+  assert.strictEqual(noop.ok, true);
+  assert.strictEqual(noop.filesChanged, 0);
+  assert.strictEqual(noop.valuesMasked, 0);
+  assert.strictEqual(noop.vectorsDropped, 0);
+});
+
+test('FAB-3557: rescrub honors build.lock and resumes after a mid-run stop', async function () {
+  const ctx = ctxFor();
+  const fakeA = 'hf' + '_' + 'StopFirstToken1234567890AbCdEfGh';
+  const fakeB = 'hf' + '_' + 'StopSecondToken1234567890AbCdEfG';
+  writeClaude(ctx, 'stop-a', [
+    { type: 'user', timestamp: '2026-12-01T10:00:00Z', message: { role: 'user', content: 'first STOP_SLOT_A' } },
+  ]);
+  writeClaude(ctx, 'stop-b', [
+    { type: 'user', timestamp: '2026-12-01T10:01:00Z', message: { role: 'user', content: 'second STOP_SLOT_B' } },
+  ]);
+  await convindex.build(ctx, { embed: false });
+  for (const [id, slot, tok] of [
+    ['claude:local:stop-a', 'STOP_SLOT_A', fakeA],
+    ['claude:local:stop-b', 'STOP_SLOT_B', fakeB],
+  ]) {
+    const f = convindex.chunkPath(ctx, id);
+    fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(slot, tok), { mode: 0o600 });
+  }
+
+  // build.lock held -> busy
+  const child = cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+  const childExited = new Promise((resolve) => child.on('exit', resolve));
+  const lockFile = convindex.buildLockPath(ctx);
+  fs.writeFileSync(
+    lockFile,
+    JSON.stringify({ pid: child.pid, startedAt: new Date().toISOString(), token: 'rescrub-lock-test' }) + '\n',
+  );
+  try {
+    const busy = await convindex.rescrub(ctx, {});
+    assert.strictEqual(busy.busy, true);
+    assert.match(busy.message, /another conv index run is in progress/);
+  } finally {
+    child.kill('SIGKILL');
+    await childExited;
+  }
+
+  // Stop after 1st file is checked via signalled()
+  let checks = 0;
+  const partial = await convindex.rescrub(ctx, {
+    signalled: function () {
+      checks++;
+      return checks >= 2 ? 'SIGTERM' : null;
+    },
+  });
+  assert.strictEqual(partial.ok, true);
+  assert.ok(partial.stopped && partial.stopped.reason === 'signal');
+  assert.strictEqual(partial.filesChanged, 1);
+  assert.ok(convindex.status(ctx).rescrub && convindex.status(ctx).rescrub.status === 'partial');
+
+  // Re-run finishes the remaining file and clears the partial status.
+  const finished = await convindex.rescrub(ctx, {});
+  assert.strictEqual(finished.ok, true);
+  assert.strictEqual(finished.stopped, null);
+  assert.strictEqual(finished.filesChanged, 1);
+  assert.strictEqual(convindex.status(ctx).rescrub, null);
+});
+
+function seedDirtyLayerFiles(layerCtx, opts) {
+  const isRaw = !!opts.isRaw;
+  const count = opts.count;
+  const prefix = opts.prefix || 'src';
+  const indexDir = convindex.dirOf(layerCtx);
+  fs.mkdirSync(path.join(indexDir, 'chunks'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(indexDir, 'tokens'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(indexDir, 'vectors'), { recursive: true, mode: 0o700 });
+  const sources = Object.create(null);
+  const ids = [];
+  const secrets = [];
+  for (let i = 0; i < count; i++) {
+    const id = 'claude:local:' + prefix + '-' + String(i).padStart(4, '0');
+    const tok = 'hf' + '_' + 'BatchTok' + String(i).padStart(4, '0') + 'AbCdEfGhIjKlMnOpQrStUv';
+    const text = 'Chunk ' + i + ' carries ' + tok + ' keepword' + i;
+    const h = crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
+    const chunkLine = JSON.stringify({ i: 0, ts: '2026-12-01T10:00:00Z', len: 5, h: h, text: text }) + '\n';
+    const cPath = convindex.chunkPath(layerCtx, id);
+    fs.writeFileSync(cPath, chunkLine, { mode: 0o600 });
+    const tPath = convindex.tokenPath(layerCtx, id);
+    const vPath = path.join(indexDir, 'tokens', convindex.keyOf(id) + '.voc');
+    fs.writeFileSync(tPath, Buffer.alloc(16, 1), { mode: 0o600 });
+    fs.writeFileSync(vPath, 'keepword' + i + '\n', { mode: 0o600 });
+    const vecFile = isRaw ? convindex.rawVectorPath(layerCtx, id) : convindex.vectorPath(layerCtx, id);
+    fs.writeFileSync(vecFile, Buffer.alloc(16, 2), { mode: 0o600 });
+    const cBytes = Buffer.byteLength(chunkLine);
+    sources[id] = isRaw
+      ? {
+          id: id,
+          app: 'claude',
+          chunks: 1,
+          chunkBytes: cBytes,
+          tokBytes: 16,
+          bytes: cBytes,
+          hash: 'raw:1:' + cBytes,
+          redacted: 0,
+          vec: { space: 'sp1', count: 1 },
+        }
+      : {
+          id: id,
+          app: 'claude',
+          title: 'Clean title ' + i,
+          chunks: 1,
+          chunkBytes: cBytes,
+          chunkHashes: [h],
+          bytes: cBytes,
+          vec: { space: 'sp1', count: 1 },
+        };
+    ids.push(id);
+    secrets.push(tok);
+  }
+  const meta = {
+    schemaVersion: convindex.SCHEMA_VERSION,
+    builtAt: '2026-12-01T10:00:00Z',
+    embedding: { space: 'sp1', model: 'test-model' },
+    stats: { sources: count, chunks: count, messages: count, bytes: 0 },
+    sources: sources,
+  };
+  fs.writeFileSync(convindex.metaPath(layerCtx), JSON.stringify(meta, null, 2) + '\n', { mode: 0o600 });
+  return { ids: ids, secrets: secrets };
+}
+
+function assertLayerMatchesDisk(layerCtx, isRaw, ids) {
+  const m = convindex.readMeta(layerCtx);
+  assert.ok(m && m.sources);
+  for (const id of ids) {
+    const row = m.sources[id];
+    assert.ok(row, 'missing meta row for ' + id);
+    const cFile = convindex.chunkPath(layerCtx, id);
+    assert.strictEqual(row.chunkBytes, fs.statSync(cFile).size, 'chunkBytes mismatch for ' + id);
+    const parsed = convindex.readChunks(cFile);
+    const expectedHashes = parsed.map((c) =>
+      crypto.createHash('sha1').update(String(c.text)).digest('hex').slice(0, 16),
+    );
+    assert.deepStrictEqual(
+      parsed.map((c) => c.h),
+      expectedHashes,
+      'chunk line hashes mismatch for ' + id,
+    );
+    if (!isRaw) {
+      assert.deepStrictEqual(row.chunkHashes, expectedHashes, 'meta chunkHashes mismatch for ' + id);
+    } else {
+      assert.strictEqual(
+        row.tokBytes,
+        fs.statSync(convindex.tokenPath(layerCtx, id)).size,
+        'raw tokBytes mismatch for ' + id,
+      );
+    }
+  }
+}
+
+test('FAB-3557: rescrub batches meta.json writes across 450 changed files and respects byte cap', async function () {
+  const ctx = ctxFor();
+  const seeded = seedDirtyLayerFiles(ctx, { isRaw: false, count: 450, prefix: 'batch' });
+
+  let metaWrites = 0;
+  const res = await convindex.rescrub(ctx, {
+    metaWriter: function (_file, _meta, doWrite) {
+      metaWrites++;
+      doWrite();
+    },
+  });
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(res.filesScanned, 450);
+  assert.strictEqual(res.filesChanged, 450);
+  assert.strictEqual(res.valuesMasked, 450);
+  assert.strictEqual(res.vectorsDropped, 450);
+  assert.ok(metaWrites <= 4, 'expected <= 4 meta.json writes for 450 files, got ' + metaWrites);
+  assert.strictEqual(metaWrites, 3, '200 + 200 + 50 => 3 batched meta.json writes');
+  assertLayerMatchesDisk(ctx, false, seeded.ids);
+  for (let i = 0; i < seeded.ids.length; i++) {
+    assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, seeded.ids[i])), false);
+    const body = fs.readFileSync(convindex.chunkPath(ctx, seeded.ids[i]), 'utf8');
+    assert.strictEqual(body.includes(seeded.secrets[i]), false);
+    assert.strictEqual(body.includes('[REDACTED:secret]'), true);
+  }
+  const state = JSON.parse(fs.readFileSync(convindex.rescrubStatePath(ctx), 'utf8'));
+  assert.strictEqual(state.status, 'done');
+
+  // Byte-cap early flush: small batchMaxBytes forces multiple flushes even when batchFiles is large.
+  const ctxBytes = ctxFor();
+  seedDirtyLayerFiles(ctxBytes, { isRaw: false, count: 6, prefix: 'bytecap' });
+  let capWrites = 0;
+  const capRes = await convindex.rescrub(ctxBytes, {
+    batchFiles: 200,
+    batchMaxBytes: 300,
+    metaWriter: function (_file, _meta, doWrite) {
+      capWrites++;
+      doWrite();
+    },
+  });
+  assert.strictEqual(capRes.ok, true);
+  assert.strictEqual(capRes.filesChanged, 6);
+  assert.ok(capWrites >= 3, 'byte cap must trigger early flushes, got ' + capWrites);
+});
+
+test('FAB-3557: rescrub stop after first flush keeps main + raw meta rows consistent and second run completes', async function () {
+  // Case A: stop after first main-layer flush, with both main (5) and raw (5) dirty files.
+  const ctx = ctxFor();
+  const rctx = convindex.rawCtx(ctx);
+  const mainSeed = seedDirtyLayerFiles(ctx, { isRaw: false, count: 5, prefix: 'mstop' });
+  const rawSeed = seedDirtyLayerFiles(rctx, { isRaw: true, count: 5, prefix: 'rstop' });
+
+  let mainWrites = 0;
+  let stopNow = false;
+  const partialMain = await convindex.rescrub(ctx, {
+    batchFiles: 2,
+    signalled: function () {
+      return stopNow ? 'SIGTERM' : null;
+    },
+    metaWriter: function (_file, _meta, doWrite) {
+      doWrite();
+      mainWrites++;
+      if (mainWrites === 1) stopNow = true;
+    },
+  });
+  assert.strictEqual(partialMain.ok, true);
+  assert.ok(partialMain.stopped && partialMain.stopped.reason === 'signal');
+  assert.strictEqual(partialMain.filesChanged, 2);
+  assert.strictEqual(convindex.status(ctx).rescrub.status, 'partial');
+  assertLayerMatchesDisk(ctx, false, mainSeed.ids);
+  assertLayerMatchesDisk(rctx, true, rawSeed.ids);
+  // First 2 main files (in keyOf(id) filename order) masked & vectors dropped; remaining 3 untouched.
+  const orderedMain = mainSeed.ids
+    .map((id, idx) => ({ id: id, secret: mainSeed.secrets[idx], stem: convindex.keyOf(id) }))
+    .sort((a, b) => (a.stem < b.stem ? -1 : a.stem > b.stem ? 1 : 0));
+  for (let i = 0; i < 2; i++) {
+    assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, orderedMain[i].id)), false);
+    assert.strictEqual(
+      fs.readFileSync(convindex.chunkPath(ctx, orderedMain[i].id), 'utf8').includes(orderedMain[i].secret),
+      false,
+    );
+  }
+  for (let i = 2; i < 5; i++) {
+    assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, orderedMain[i].id)), true);
+    assert.strictEqual(
+      fs.readFileSync(convindex.chunkPath(ctx, orderedMain[i].id), 'utf8').includes(orderedMain[i].secret),
+      true,
+    );
+  }
+
+  const finishedA = await convindex.rescrub(ctx, { batchFiles: 2 });
+  assert.strictEqual(finishedA.ok, true);
+  assert.strictEqual(finishedA.stopped, null);
+  assert.strictEqual(finishedA.layers.main.filesChanged, 3);
+  assert.strictEqual(finishedA.layers.raw.filesChanged, 5);
+  assert.strictEqual(convindex.status(ctx).rescrub, null);
+  assertLayerMatchesDisk(ctx, false, mainSeed.ids);
+  assertLayerMatchesDisk(rctx, true, rawSeed.ids);
+
+  // Case B: stop after first raw-layer flush verifies raw tokBytes/chunkBytes stay consistent.
+  const ctxRawStop = ctxFor();
+  const rctxRawStop = convindex.rawCtx(ctxRawStop);
+  const rawOnlySeed = seedDirtyLayerFiles(rctxRawStop, { isRaw: true, count: 5, prefix: 'rawonly' });
+  let rawWrites = 0;
+  let stopRaw = false;
+  const partialRaw = await convindex.rescrub(ctxRawStop, {
+    batchFiles: 2,
+    signalled: function () {
+      return stopRaw ? 'SIGTERM' : null;
+    },
+    metaWriter: function (_file, _meta, doWrite) {
+      doWrite();
+      rawWrites++;
+      if (rawWrites === 1) stopRaw = true;
+    },
+  });
+  assert.strictEqual(partialRaw.ok, true);
+  assert.ok(partialRaw.stopped && partialRaw.stopped.reason === 'signal');
+  assert.strictEqual(partialRaw.layers.raw.filesChanged, 2);
+  assert.strictEqual(convindex.status(ctxRawStop).rescrub.status, 'partial');
+  assertLayerMatchesDisk(rctxRawStop, true, rawOnlySeed.ids);
+
+  const finishedB = await convindex.rescrub(ctxRawStop, { batchFiles: 2 });
+  assert.strictEqual(finishedB.ok, true);
+  assert.strictEqual(finishedB.stopped, null);
+  assert.strictEqual(finishedB.layers.raw.filesChanged, 3);
+  assert.strictEqual(convindex.status(ctxRawStop).rescrub, null);
+  assertLayerMatchesDisk(rctxRawStop, true, rawOnlySeed.ids);
+});
+
+test('FAB-3557: rescrub dry-run writes nothing across main and raw layers', async function () {
+  const ctx = ctxFor();
+  const rctx = convindex.rawCtx(ctx);
+  const mainSeed = seedDirtyLayerFiles(ctx, { isRaw: false, count: 3, prefix: 'drym' });
+  const rawSeed = seedDirtyLayerFiles(rctx, { isRaw: true, count: 2, prefix: 'dryr' });
+
+  const mainMetaBefore = fs.readFileSync(convindex.metaPath(ctx), 'utf8');
+  const rawMetaBefore = fs.readFileSync(convindex.metaPath(rctx), 'utf8');
+  const mainChunkBefore = fs.readFileSync(convindex.chunkPath(ctx, mainSeed.ids[0]), 'utf8');
+  const rawChunkBefore = fs.readFileSync(convindex.chunkPath(rctx, rawSeed.ids[0]), 'utf8');
+
+  let metaWrites = 0;
+  const dry = await convindex.rescrub(ctx, {
+    dryRun: true,
+    metaWriter: function (_file, _meta, doWrite) {
+      metaWrites++;
+      doWrite();
+    },
+  });
+  assert.strictEqual(dry.ok, true);
+  assert.strictEqual(dry.dryRun, true);
+  assert.strictEqual(dry.filesChanged, 5);
+  assert.strictEqual(dry.valuesMasked, 5);
+  assert.strictEqual(dry.vectorsDropped, 5);
+  assert.strictEqual(metaWrites, 0);
+  assert.strictEqual(fs.existsSync(convindex.rescrubStatePath(ctx)), false);
+  assert.strictEqual(fs.readFileSync(convindex.metaPath(ctx), 'utf8'), mainMetaBefore);
+  assert.strictEqual(fs.readFileSync(convindex.metaPath(rctx), 'utf8'), rawMetaBefore);
+  assert.strictEqual(fs.readFileSync(convindex.chunkPath(ctx, mainSeed.ids[0]), 'utf8'), mainChunkBefore);
+  assert.strictEqual(fs.readFileSync(convindex.chunkPath(rctx, rawSeed.ids[0]), 'utf8'), rawChunkBefore);
+  assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, mainSeed.ids[0])), true);
+  assert.strictEqual(fs.existsSync(convindex.rawVectorPath(rctx, rawSeed.ids[0])), true);
 });
