@@ -2188,7 +2188,7 @@ const TOOLS = [
     name: 'keyflip_conv_status',
     title: 'Conversation index status',
     description:
-      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
+      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -2262,6 +2262,23 @@ const TOOLS = [
       type: 'object',
       properties: {
         embed: { type: 'boolean', description: 'Also compute embeddings (needed for semantic/hybrid).' },
+        embed_only: {
+          type: 'boolean',
+          description: 'Skip discovery/scan and embed only pending rows already in meta.json.',
+        },
+        embed_url: {
+          type: 'string',
+          description: 'Per-run transport embedding URL for embed_only runs (verified against the space URL before writing; keeps the configured space hash).',
+        },
+        shard: {
+          type: 'string',
+          description: 'Partition pending sources across workers as k/n (1 <= k <= n <= 16) for embed_only runs.',
+        },
+        hold_files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Pause embedding while any named hold file exists.',
+        },
         background: {
           type: 'boolean',
           description: 'When embed=true, regenerate vectors incrementally in a detached background worker.',
@@ -2308,10 +2325,21 @@ const TOOLS = [
           : _config.get(ctx, 'conv.embedBatch');
       const maxEmbed =
         args.max_embed != null ? Math.max(1, Math.min(100000, Math.floor(Number(args.max_embed) || 1))) : null;
+      const embedOnly = !!args.embed_only;
+      const embed = embedOnly || !!args.embed;
+      const embedUrl = args.embed_url ? String(args.embed_url) : null;
+      const shard = args.shard ? String(args.shard) : null;
+      const holdFiles = Array.isArray(args.hold_files) ? args.hold_files.map(String) : [];
+      if ((embedUrl || shard) && !embedOnly) throw new Error('embed_url and shard require embed_only=true');
+      if (holdFiles.length && !embed) throw new Error('hold_files requires embed=true or embed_only=true');
       const report = await _convindex.build(ctx, {
         apps: f.apps,
         limitSources: ls,
-        embed: !!args.embed,
+        embed: embed,
+        embedOnly: embedOnly,
+        embedUrl: embedUrl,
+        shard: shard,
+        holdFiles: holdFiles,
         embedPauseMs: pauseMs,
         embedBatch: batch,
         maxEmbedSources: maxEmbed,
@@ -2322,6 +2350,7 @@ const TOOLS = [
       const st = _convindex.status(ctx);
       return {
         ok: report.ok,
+        embedOnly: !!report.embedOnly,
         candidateSources: report.candidateSources,
         truncated: report.truncated || 0,
         indexed: report.indexed,
@@ -2341,6 +2370,7 @@ const TOOLS = [
         staleVectorChunks: st.staleVectorChunks || 0,
         staleModel: st.staleModel || null,
         backgroundEmbed: report.backgroundEmbed || st.backgroundEmbed || null,
+        embedShards: st.embedShards || [],
         pendingSources: st.pendingSources || 0,
         pendingChunks: st.pendingChunks || 0,
         pendingTokensEstimate: st.pendingTokensEstimate || 0,
