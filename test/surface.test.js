@@ -45,7 +45,7 @@ test('SURFACES covers the registered CLI/IDE tools, each with the required shape
     assert.ok(['file', 'keychain', 'env'].indexOf(s.kind) !== -1, s.id + ' kind');
     assert.strictEqual(typeof s.detect, 'function');
     assert.strictEqual(typeof s.list, 'function');
-    const switchableIds = ['command-code', 'grok', 'qwen', 'kimi', 'hermes'];
+    const switchableIds = ['command-code', 'grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode'];
     assert.strictEqual(s.switchable, switchableIds.indexOf(s.id) !== -1, s.id + ' switchable');
   });
   assert.match(surface.get('command-code').switchHint, /keyflip commandcode/);
@@ -80,7 +80,11 @@ test('pristine home -> every surface present:false, no active account, not switc
     assert.strictEqual(s.activeAccount, null, s.id);
     assert.deepStrictEqual(s.accounts, [], s.id);
     // Switchability is a property of the adapter, not of presence.
-    assert.strictEqual(s.switchable, ['command-code', 'grok', 'qwen', 'kimi', 'hermes'].indexOf(s.id) !== -1, s.id);
+    assert.strictEqual(
+      s.switchable,
+      ['command-code', 'grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode'].indexOf(s.id) !== -1,
+      s.id,
+    );
     assert.strictEqual(s.note, 'not detected', s.id);
   });
 });
@@ -259,6 +263,7 @@ test('keyflip_surfaces MCP tool is read-only and returns detection with no secre
   assert.strictEqual(tool.name, 'keyflip_surfaces');
   assert.strictEqual(tool.annotations.readOnlyHint, true);
   assert.strictEqual(tool.annotations.destructiveHint, false);
+  assert.match(surface.mcpTools[0].description, /Droid, Amp, and Kilo Code accounts are switched/);
   const out = await tool.run(ctx, {});
   assert.ok(Array.isArray(out.surfaces));
   const g = out.surfaces.filter(function (s) {
@@ -268,9 +273,10 @@ test('keyflip_surfaces MCP tool is read-only and returns detection with no secre
   assert.doesNotMatch(JSON.stringify(out), /sk-SECRET/);
 });
 
-// ---- clisurfaces adapter (grok, qwen, kimi, hermes) ----
-test('clisurfaces: capture, switchTo, backups, restore, remove across grok/qwen/kimi/hermes', function () {
+// ---- clisurfaces adapter (grok, qwen, kimi, hermes, droid, amp, kilocode) ----
+test('clisurfaces: capture, switchTo, backups, restore, remove across grok/qwen/kimi/hermes/droid/amp/kilocode', function () {
   const ctx = makeCtx();
+  assert.deepStrictEqual(clisurfaces.SUPPORTED_IDS, ['grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode']);
   // Seed Grok account A
   write(ctx, '.grok/settings.json', JSON.stringify({ apiKey: 'xai-SECRET-A', email: 'alice@x.ai', userId: 'u-alice' }));
   const capA = clisurfaces.capture(ctx, 'grok', { name: 'alice' });
@@ -305,6 +311,114 @@ test('clisurfaces: capture, switchTo, backups, restore, remove across grok/qwen/
 
   const rem = clisurfaces.removeAccount(ctx, 'grok', 'alice', { force: true });
   assert.strictEqual(rem.removed, 'alice');
+});
+
+test('clisurfaces: droid, amp, and kilocode capture, switch between two accounts, backups, 0600 modes, and no secret leak', function () {
+  const cases = [
+    {
+      id: 'droid',
+      rel: '.factory/auth.json',
+      bundle: 'auth.json',
+      a: { token: 'droid-SECRET-A', email: 'alice@factory.ai', userId: 'u-droid-a' },
+      b: { token: 'droid-SECRET-B', email: 'bob@factory.ai', userId: 'u-droid-b' },
+    },
+    {
+      id: 'amp',
+      rel: '.local/share/amp/secrets.json',
+      bundle: 'secrets.json',
+      a: { apiKey: 'amp-SECRET-A', userName: 'amp-alice', userId: 'u-amp-a' },
+      b: { apiKey: 'amp-SECRET-B', userName: 'amp-bob', userId: 'u-amp-b' },
+    },
+    {
+      id: 'kilocode',
+      rel: '.kilocode/config.json',
+      bundle: 'config.json',
+      a: { token: 'kilo-SECRET-A', email: 'alice@kilo.dev', userId: 'u-kilo-a' },
+      b: { token: 'kilo-SECRET-B', email: 'bob@kilo.dev', userId: 'u-kilo-b' },
+    },
+  ];
+  cases.forEach(function (c) {
+    const ctx = makeCtx();
+    const livePath = write(ctx, c.rel, JSON.stringify(c.a));
+    const capA = clisurfaces.capture(ctx, c.id, { name: 'acct-a' });
+    assert.strictEqual(capA.slug, 'acct-a', c.id);
+    assert.doesNotMatch(JSON.stringify(capA.meta), /SECRET/, c.id + ' meta has no secret');
+    if (process.platform !== 'win32') {
+      assert.strictEqual(fs.statSync(path.join(capA.dir, c.bundle)).mode & 0o777, 0o600, c.id + ' bundle mode');
+      assert.strictEqual(fs.statSync(path.join(capA.dir, 'meta.json')).mode & 0o777, 0o600, c.id + ' meta mode');
+    }
+
+    write(ctx, c.rel, JSON.stringify(c.b));
+    const capB = clisurfaces.capture(ctx, c.id, { name: 'acct-b' });
+    assert.strictEqual(capB.slug, 'acct-b', c.id);
+    assert.strictEqual(clisurfaces.status(ctx, c.id).activeAccount, 'acct-b', c.id);
+
+    const sw = clisurfaces.switchTo(ctx, c.id, 'acct-a', {});
+    assert.strictEqual(sw.switched, true, c.id);
+    assert.strictEqual(sw.verified, true, c.id);
+    assert.ok(sw.backup && fs.existsSync(sw.backup), c.id + ' backup kept');
+    assert.strictEqual(JSON.parse(fs.readFileSync(livePath, 'utf8')).userId, c.a.userId, c.id + ' live updated');
+    if (process.platform !== 'win32') {
+      assert.strictEqual(fs.statSync(livePath).mode & 0o777, 0o600, c.id + ' live 0600');
+      assert.strictEqual(fs.statSync(sw.backup).mode & 0o777, 0o600, c.id + ' backup 0600');
+    }
+    assert.ok(clisurfaces.listBackups(ctx, c.id).length >= 1, c.id + ' listBackups');
+
+    const st = clisurfaces.status(ctx, c.id);
+    assert.strictEqual(st.signedIn, true, c.id);
+    assert.strictEqual(st.activeAccount, 'acct-a', c.id);
+    assert.strictEqual(st.accounts.length, 2, c.id);
+    assert.doesNotMatch(JSON.stringify(st), /SECRET/, c.id + ' status no secret');
+
+    const det = surface.detectOne(ctx, c.id);
+    assert.strictEqual(det.present, true, c.id);
+    assert.strictEqual(det.switchable, true, c.id);
+    assert.strictEqual(det.captures, 2, c.id);
+    assert.match(det.note, new RegExp('switchable: keyflip ' + c.id), c.id);
+    assert.doesNotMatch(JSON.stringify(det), /SECRET/, c.id + ' detect no secret');
+
+    assert.throws(function () {
+      surface.switch(ctx, c.id, 'acct-a');
+    }, new RegExp('keyflip ' + c.id + ' switch'));
+  });
+});
+
+test('clisurfaces: uninstalled droid, amp, and kilocode report not detected and refuse switch/capture clearly', function () {
+  const ctx = makeCtx();
+  ['droid', 'amp', 'kilocode'].forEach(function (id) {
+    const det = surface.detectOne(ctx, id);
+    assert.strictEqual(det.present, false, id);
+    assert.strictEqual(det.note, 'not detected', id);
+
+    const st = clisurfaces.status(ctx, id);
+    assert.strictEqual(st.present, false, id);
+    assert.strictEqual(st.signedIn, false, id);
+    assert.strictEqual(st.activeAccount, null, id);
+    assert.deepStrictEqual(st.accounts, [], id);
+
+    assert.throws(function () {
+      clisurfaces.capture(ctx, id, {});
+    }, /no .* login at/);
+    assert.throws(function () {
+      clisurfaces.switchTo(ctx, id, 'acct-a', {});
+    }, /no .* accounts saved yet/);
+  });
+
+  const env = Object.assign({}, process.env, {
+    HOME: ctx.home,
+    USERPROFILE: ctx.home,
+    XDG_CONFIG_HOME: path.join(ctx.home, '.config'),
+    KEYFLIP_CONFIG_DIR: ctx.configDir,
+    APPDATA: path.join(ctx.home, 'AppData', 'Roaming'),
+    KEYFLIP_VCS: 'off',
+  });
+  const stRes = spawnSync(process.execPath, [BIN, 'droid', 'status'], { encoding: 'utf8', env: env });
+  assert.strictEqual(stRes.status, 0, stRes.stderr);
+  assert.match(stRes.stdout, /signed out/);
+
+  const swRes = spawnSync(process.execPath, [BIN, 'droid', 'switch', 'acct-a'], { encoding: 'utf8', env: env });
+  assert.notStrictEqual(swRes.status, 0);
+  assert.match(swRes.stderr, /no Factory Droid accounts saved yet/);
 });
 
 test('K4: gemini and codex expose switchVia, numeric capture counts, and surfaces --json includes them', function () {

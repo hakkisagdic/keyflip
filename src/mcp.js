@@ -121,12 +121,15 @@ import * as _convindex from './convindex.js';
 import * as _convwrites from './convwrites.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
+import * as _convmask from './convmask.js';
 import * as _images from './convimages.js';
 import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnermcp from './runnermcp.js';
 import * as _pools from './pools.js';
 import * as _switchgate from './switchgate.js';
+import * as _mcpstale from './mcpstale.js';
+import * as _ledger from './ledger.js';
 
 // Mutating tools all gate on confirm:true — the agent must ask the user first.
 function needConfirm(args) {
@@ -160,6 +163,39 @@ try {
   VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 } catch (e) {
   /* ignore */
+}
+
+const MODULE_STARTED_AT_MS = Date.now();
+let _defaultStaleTracker = null;
+
+function readStaleMode(ctx) {
+  if (process.env.KEYFLIP_MCP_CHILD === '1') return 'off';
+  try {
+    return _config.get(ctx, 'mcp.staleCode');
+  } catch {
+    return 'delegate';
+  }
+}
+
+function readDelegateTimeoutMs(ctx, opts) {
+  if (opts && typeof opts.delegateTimeoutMs === 'number' && opts.delegateTimeoutMs > 0) {
+    return opts.delegateTimeoutMs;
+  }
+  try {
+    return _config.get(ctx, 'mcp.staleDelegateTimeoutSec') * 1000;
+  } catch {
+    return _mcpstale.DEFAULT_DELEGATE_TIMEOUT_SEC * 1000;
+  }
+}
+
+function getDefaultTracker(disabled) {
+  if (!_defaultStaleTracker) {
+    _defaultStaleTracker = _mcpstale.createTracker({
+      disabled: !!disabled,
+      startedAtMs: MODULE_STARTED_AT_MS,
+    });
+  }
+  return _defaultStaleTracker;
 }
 
 // ---- tool implementations ----------------------------------------------------
@@ -303,7 +339,7 @@ function convFilters(args) {
   };
 }
 // Resolve an id/prefix/title from the index manifest (cheap) and load the real conversation.
-function convByRef(ctx, ref) {
+function convByRef(ctx, ref, stats) {
   const cat = _convindex.catalog(ctx, {});
   const m = _conversations.matchRef(cat.conversations, ref);
   if (!m.match) {
@@ -321,7 +357,9 @@ function convByRef(ctx, ref) {
       : _conversations.get(ctx, m.match.id, {});
   } catch (err) {
     // The source file was deleted: the index still holds the text.
-    if (err && err.code === 'CONV_SOURCE_GONE' && m.match.id) return _convindex.loadFromIndex(ctx, m.match.id);
+    if (err && err.code === 'CONV_SOURCE_GONE' && m.match.id) {
+      return _convindex.loadFromIndex(ctx, m.match.id, stats ? { stats: stats } : undefined);
+    }
     throw err;
   }
 }
@@ -377,10 +415,10 @@ const TOOLS = [
     name: 'keyflip_status',
     title: 'Active Claude account',
     description:
-      'Which Claude account is active on each surface (Claude Code CLI and the desktop app). The CLI account is identified by its live token (identitySource token-cache / token-match / token-profile); the ~/.claude.json label is only a fallback (identitySource label), and labelMismatch=true means the label names another account. Read-only.',
+      'Which Claude account is active on each surface (Claude Code CLI and the desktop app), plus `mcpServer` ({ startedAt, stale, staleSince, delegated? }) freshness metadata. The CLI account is identified by its live token (identitySource token-cache / token-match / token-profile); the ~/.claude.json label is only a fallback (identitySource label), and labelMismatch=true means the label names another account. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-    run: async function (ctx) {
+    run: async function (ctx, _args, deps) {
       const appName = ctx.appDataDir ? appauth.activeProfileName(ctx) : null;
       // The CLI account is the one the live TOKEN belongs to; the ~/.claude.json label is a fallback.
       let id = null;
@@ -391,6 +429,9 @@ const TOOLS = [
       }
       const email = (id && id.email) || core.currentEmail(ctx) || null;
       const tok = oauth.tokenStatusForAccount(ctx, (id && id.name) || null, { isLive: true });
+      const mode = readStaleMode(ctx);
+      const tracker = (deps && deps.staleTracker) || getDefaultTracker(mode === 'off');
+      const mcpServer = tracker.status(mode);
       return {
         cli: email
           ? {
@@ -409,6 +450,11 @@ const TOOLS = [
         tokenKind: tok.tokenKind,
         lastRefresh: tok.lastRefresh,
         app: appName ? { name: appName, email: profiles.email(ctx.configDir, appName) || null } : null,
+        mcpServer: {
+          startedAt: mcpServer.startedAt,
+          stale: mcpServer.stale,
+          staleSince: mcpServer.staleSince,
+        },
       };
     },
   },
@@ -1365,14 +1411,14 @@ const TOOLS = [
     name: 'keyflip_launch_cmd',
     title: 'Generate isolated CLI launch command',
     description:
-      'Build a copy-pasteable shell command that launches a CLI surface (claude, codex, grok, qwen, kimi, hermes, command-code) with isolated profile environment variables (CLAUDE_CONFIG_DIR, CODEX_HOME, GROK_HOME, etc.). Read-only.',
+      'Build a copy-pasteable shell command that launches a CLI surface (claude, codex, grok, qwen, kimi, hermes, droid, amp, kilocode, command-code) with isolated profile environment variables (CLAUDE_CONFIG_DIR, CODEX_HOME, GROK_HOME, FACTORY_HOME, AMP_HOME, KILOCODE_HOME, etc.). Read-only.',
     inputSchema: {
       type: 'object',
       properties: {
         account: { type: 'string', description: 'Profile/account name.' },
         surface: {
           type: 'string',
-          enum: ['claude', 'codex', 'grok', 'qwen', 'kimi', 'hermes', 'command-code'],
+          enum: ['claude', 'codex', 'grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode', 'command-code'],
           description: 'CLI surface to launch (default: claude).',
         },
         args: {
@@ -1400,16 +1446,16 @@ const TOOLS = [
   },
   {
     name: 'keyflip_cli_surface',
-    title: 'Grok / Qwen / Kimi / Hermes CLI account status',
+    title: 'Grok / Qwen / Kimi / Hermes / Droid / Amp / Kilo Code CLI account status',
     description:
-      'Report the live login and saved captures for Grok CLI (~/.grok/settings.json), Qwen Code (~/.qwen/oauth_creds.json), Kimi CLI (~/.kimi/credentials.json), or Hermes Agent (~/.hermes/auth.json). Omit surface to inspect all four. Read-only; never returns secret values.',
+      'Report the live login and saved captures for Grok CLI (~/.grok/settings.json), Qwen Code (~/.qwen/oauth_creds.json), Kimi CLI (~/.kimi/credentials.json), Hermes Agent (~/.hermes/auth.json), Factory Droid (~/.factory/auth.json), Sourcegraph Amp (~/.local/share/amp/secrets.json), or Kilo Code (~/.kilocode/config.json). Omit surface to inspect all supported CLI surfaces. Read-only; never returns secret values.',
     inputSchema: {
       type: 'object',
       properties: {
         surface: {
           type: 'string',
-          enum: ['grok', 'qwen', 'kimi', 'hermes'],
-          description: 'CLI surface id (omit to inspect all four).',
+          enum: ['grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode'],
+          description: 'CLI surface id (omit to inspect all supported surfaces).',
         },
       },
       additionalProperties: false,
@@ -1428,13 +1474,13 @@ const TOOLS = [
   },
   {
     name: 'keyflip_cli_surface_capture',
-    title: 'Save live Grok / Qwen / Kimi / Hermes CLI login',
+    title: 'Save live Grok / Qwen / Kimi / Hermes / Droid / Amp / Kilo Code CLI login',
     description:
-      'Copy the live credential bundle for grok, qwen, kimi, or hermes into a 0600 capture under keyflip configDir with secret-free metadata. Ask the user before writing, then confirm=true.',
+      'Copy the live credential bundle for grok, qwen, kimi, hermes, droid, amp, or kilocode into a 0600 capture under keyflip configDir with secret-free metadata. Ask the user before writing, then confirm=true.',
     inputSchema: {
       type: 'object',
       properties: {
-        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes'] },
+        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode'] },
         name: { type: 'string', description: 'Optional slug override.' },
         confirm: confirmProp.confirm,
       },
@@ -1458,13 +1504,13 @@ const TOOLS = [
   },
   {
     name: 'keyflip_cli_surface_switch',
-    title: 'Switch Grok / Qwen / Kimi / Hermes CLI account',
+    title: 'Switch Grok / Qwen / Kimi / Hermes / Droid / Amp / Kilo Code CLI account',
     description:
-      'Write a saved capture back to the live credential file for grok, qwen, kimi, or hermes. Captures and backs up the outgoing login first and verifies the written file. Ask the user first, then confirm=true. Set dry_run=true to plan without writing.',
+      'Write a saved capture back to the live credential file for grok, qwen, kimi, hermes, droid, amp, or kilocode. Captures and backs up the outgoing login first and verifies the written file. Ask the user first, then confirm=true. Set dry_run=true to plan without writing.',
     inputSchema: {
       type: 'object',
       properties: {
-        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes'] },
+        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode'] },
         account: { type: 'string', description: 'Saved slug, 1-based number, or userName.' },
         dry_run: { type: 'boolean', description: 'Plan only; write nothing.' },
         confirm: confirmProp.confirm,
@@ -1488,13 +1534,13 @@ const TOOLS = [
   },
   {
     name: 'keyflip_cli_surface_remove',
-    title: 'Delete a saved Grok / Qwen / Kimi / Hermes capture',
+    title: 'Delete a saved Grok / Qwen / Kimi / Hermes / Droid / Amp / Kilo Code capture',
     description:
       'Remove a saved CLI surface capture from the keyflip config dir. The live credential file is untouched. Ask the user first, then confirm=true.',
     inputSchema: {
       type: 'object',
       properties: {
-        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes'] },
+        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode'] },
         account: { type: 'string', description: 'Saved slug or 1-based number.' },
         confirm: confirmProp.confirm,
       },
@@ -1902,7 +1948,11 @@ const TOOLS = [
     },
     annotations: RO,
     run: async function (ctx, args) {
-      const conv = convByRef(ctx, String(args.id));
+      const loadStats = { masked: 0 };
+      const loaded = convByRef(ctx, String(args.id), loadStats);
+      const mc = _convmask.maskConversation(loaded);
+      const conv = mc.conv;
+      const maskedTotal = loadStats.masked + mc.count;
       const format = args.format === 'html' ? 'html' : args.format === 'json' ? 'json' : 'md';
       const r = _convexport.render(conv, {
         format: format,
@@ -1929,7 +1979,8 @@ const TOOLS = [
         counts: conv.counts,
         fromIndex: conv.fromIndex === true,
         format: format,
-        redacted: r.redacted || 0,
+        redacted: maskedTotal + (r.redacted || 0),
+        masked: maskedTotal,
         truncated: truncated,
         content: truncated ? r.content.slice(0, cap) + '\n…[truncated by keyflip]' : r.content,
       };
@@ -1975,7 +2026,11 @@ const TOOLS = [
           'no conversation index yet: ask the user, then call keyflip_conv_index with confirm=true (or run `keyflip conv index`) — this tool never builds one on its own',
         );
       }
-      if (mode !== 'lexical' && !st.vectorChunks) {
+      const activeSp = (st.spaces || []).find(function (sp) {
+        return sp.searchActive;
+      });
+      const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
+      if (mode !== 'lexical' && !activeVecChunks) {
         if (mode === 'semantic')
           throw new Error(
             'no embeddings yet: mode=semantic needs keyflip_conv_index with embed=true, or use mode=lexical',
@@ -2007,8 +2062,10 @@ const TOOLS = [
       return {
         query: q,
         mode: r.mode || (r.semanticCoverage ? 'hybrid' : 'lexical'),
+        space: r.space || null,
         count: r.hits.length,
         collapsed: r.collapsed || 0,
+        masked: r.masked || 0,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
         hits: r.hits.map(function (h) {
           const snip = convRedactText(h.snippet || '', args);
@@ -2081,7 +2138,11 @@ const TOOLS = [
           'no conversation index yet: ask the user, then call keyflip_conv_index with confirm=true (or run `keyflip conv index`)',
         );
       }
-      if (mode === 'semantic' && !st.vectorChunks)
+      const activeSp = (st.spaces || []).find(function (sp) {
+        return sp.searchActive;
+      });
+      const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
+      if (mode === 'semantic' && !activeVecChunks)
         throw new Error('no embeddings yet: pass embed=true to keyflip_conv_index, or use mode=lexical');
       const f = convFilters(args);
       const r = await _convindex.search(ctx, q, {
@@ -2100,21 +2161,25 @@ const TOOLS = [
             : 'search failed: ' + (r.reason || 'unknown'),
         );
       }
+      const packStats = { masked: 0 };
       const pack = _convindex.contextPack(ctx, q, r.hits || [], {
         budget: Math.max(500, Math.min(200000, Number(args.budget) || 12000)),
         expand: Math.max(0, Math.min(5, args.expand == null ? 1 : Number(args.expand))),
+        stats: packStats,
       });
       const red = convRedactText(pack, args);
       return {
         query: q,
         mode: r.mode || (r.semanticCoverage ? 'hybrid' : 'lexical'),
+        space: r.space || null,
         sources: (r.hits || []).map(function (h) {
           const s = { id: h.id, app: h.app || null, title: h.title, updatedAt: h.updatedAt || null, score: h.score };
           if (h.imageFiles) s.images = convImageRefs(ctx, h.imageFiles);
           if (h.layer) s.layer = h.layer;
           return s;
         }),
-        redacted: red.count || 0,
+        redacted: packStats.masked + (red.count || 0),
+        masked: packStats.masked,
         chars: red.text.length,
         context: red.text,
         warning: r.semanticError
@@ -2166,7 +2231,7 @@ const TOOLS = [
     name: 'keyflip_conv_status',
     title: 'Conversation index status',
     description:
-      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, vector coverage, rolling embedRate/embedEta, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
+      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -2240,6 +2305,24 @@ const TOOLS = [
       type: 'object',
       properties: {
         embed: { type: 'boolean', description: 'Also compute embeddings (needed for semantic/hybrid).' },
+        embed_only: {
+          type: 'boolean',
+          description: 'Skip discovery/scan and embed only pending rows already in meta.json.',
+        },
+        embed_url: {
+          type: 'string',
+          description:
+            'Per-run transport embedding URL for embed_only runs (verified against the space URL before writing; keeps the configured space hash).',
+        },
+        shard: {
+          type: 'string',
+          description: 'Partition pending sources across workers as k/n (1 <= k <= n <= 16) for embed_only runs.',
+        },
+        hold_files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Pause embedding while any named hold file exists.',
+        },
         background: {
           type: 'boolean',
           description: 'When embed=true, regenerate vectors incrementally in a detached background worker.',
@@ -2249,6 +2332,14 @@ const TOOLS = [
           type: 'boolean',
           description:
             'Force a one-time profanity masking pass over every existing chunk, re-embedding only changed chunks.',
+        },
+        rescrub: {
+          type: 'boolean',
+          description: 'Re-mask secrets in existing main and raw chunk files and drop changed vectors.',
+        },
+        dry_run: {
+          type: 'boolean',
+          description: 'With rescrub=true, count affected files and secrets without writing anything.',
         },
         app: { type: 'string', description: 'Comma-separated app ids for a partial build.' },
         limit_sources: { type: 'integer', description: 'Parse at most N sources (quick slice).' },
@@ -2263,6 +2354,9 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
+      if (args.rescrub) {
+        return await _convindex.rescrub(ctx, { dryRun: !!args.dry_run });
+      }
       const f = convFilters(args);
       const ls = Number(args.limit_sources) || null;
       const pauseMs =
@@ -2275,10 +2369,21 @@ const TOOLS = [
           : _config.get(ctx, 'conv.embedBatch');
       const maxEmbed =
         args.max_embed != null ? Math.max(1, Math.min(100000, Math.floor(Number(args.max_embed) || 1))) : null;
+      const embedOnly = !!args.embed_only;
+      const embed = embedOnly || !!args.embed;
+      const embedUrl = args.embed_url ? String(args.embed_url) : null;
+      const shard = args.shard ? String(args.shard) : null;
+      const holdFiles = Array.isArray(args.hold_files) ? args.hold_files.map(String) : [];
+      if ((embedUrl || shard) && !embedOnly) throw new Error('embed_url and shard require embed_only=true');
+      if (holdFiles.length && !embed) throw new Error('hold_files requires embed=true or embed_only=true');
       const report = await _convindex.build(ctx, {
         apps: f.apps,
         limitSources: ls,
-        embed: !!args.embed,
+        embed: embed,
+        embedOnly: embedOnly,
+        embedUrl: embedUrl,
+        shard: shard,
+        holdFiles: holdFiles,
         embedPauseMs: pauseMs,
         embedBatch: batch,
         maxEmbedSources: maxEmbed,
@@ -2289,6 +2394,7 @@ const TOOLS = [
       const st = _convindex.status(ctx);
       return {
         ok: report.ok,
+        embedOnly: !!report.embedOnly,
         candidateSources: report.candidateSources,
         truncated: report.truncated || 0,
         indexed: report.indexed,
@@ -2304,6 +2410,11 @@ const TOOLS = [
         embedding: report.embedding || null,
         stats: st.stats || report.stats || null,
         vectorChunks: st.vectorChunks || 0,
+        staleVectorSources: st.staleVectorSources || 0,
+        staleVectorChunks: st.staleVectorChunks || 0,
+        staleModel: st.staleModel || null,
+        backgroundEmbed: report.backgroundEmbed || st.backgroundEmbed || null,
+        embedShards: st.embedShards || [],
         pendingSources: st.pendingSources || 0,
         pendingChunks: st.pendingChunks || 0,
         pendingTokensEstimate: st.pendingTokensEstimate || 0,
@@ -2312,6 +2423,7 @@ const TOOLS = [
         profanityModel: report.profanityModel,
         profanityMasked: report.profanityMasked || 0,
         profanityModelMasked: report.profanityModelMasked || 0,
+        secretsMasked: report.secretsMasked || 0,
         errors: (report.errors || []).slice(0, 5),
         // Degraded reads: a store that yielded chats but whose newest writes could not be replayed.
         // Kept apart from `errors` (sources that cost conversations) so an agent can tell the two.
@@ -3074,7 +3186,27 @@ const TOOLS = [
         },
         agent_ids: {
           type: 'array',
-          items: { type: 'string', enum: ['cursor', 'gemini', 'codex', 'copilot', 'opencode', 'aider'] },
+          items: {
+            type: 'string',
+            enum: [
+              'cursor',
+              'gemini',
+              'codex',
+              'copilot',
+              'opencode',
+              'aider',
+              'windsurf',
+              'kiro',
+              'command-code',
+              'grok',
+              'qwen',
+              'kimi',
+              'hermes',
+              'droid',
+              'amp',
+              'kilocode',
+            ],
+          },
           description: 'Limit agents/agent_config to these agent ids (default: all present).',
         },
         confirm: confirmProp.confirm,
@@ -7330,7 +7462,151 @@ function toolDescriptor(t) {
   };
 }
 
-async function handle(ctx, msg) {
+async function executeTool(ctx, tool, args, deps) {
+  // Paywall gate (NO-OP unless KEYFLIP_LICENSING is enabled): map the tool to its tier + block if insufficient.
+  _license.requireForName(ctx, tool.name);
+  return tool.name === 'keyflip_status' ? await tool.run(ctx, args, deps) : await tool.run(ctx, args);
+}
+
+function rewriteDelegatedStatus(parsed, parentMcpServer) {
+  const nextContent = Array.isArray(parsed.content)
+    ? parsed.content.map(function (item) {
+        return item && typeof item === 'object' ? Object.assign({}, item) : item;
+      })
+    : [];
+  let parsedBody;
+  for (let i = 0; i < nextContent.length; i++) {
+    const item = nextContent[i];
+    if (item && item.type === 'text' && typeof item.text === 'string') {
+      try {
+        const obj = JSON.parse(item.text);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          obj.mcpServer = parentMcpServer;
+          item.text = JSON.stringify(obj, null, 2);
+          parsedBody = obj;
+          break;
+        }
+      } catch {
+        /* ignore non-JSON text item */
+      }
+    }
+  }
+  let structuredContent;
+  if (parsed.structuredContent && typeof parsed.structuredContent === 'object' && !Array.isArray(parsed.structuredContent)) {
+    structuredContent = Object.assign({}, parsed.structuredContent, { mcpServer: parentMcpServer });
+  } else if (parsedBody !== undefined) {
+    structuredContent = parsedBody;
+  }
+  const out = { content: nextContent, isError: false };
+  if (structuredContent !== undefined) out.structuredContent = structuredContent;
+  return out;
+}
+
+function readAllUtf8(stream) {
+  return new Promise(function (resolve, reject) {
+    let data = '';
+    stream.on('data', function (chunk) {
+      data += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    });
+    stream.on('end', function () {
+      resolve(data);
+    });
+    stream.on('error', reject);
+  });
+}
+
+/**
+ * Single-call child entry point for `keyflip mcp call`. Reads `{ tool, arguments }` from stdin,
+ * runs the tool directly with stale checking and delegation disabled, and writes one JSON line
+ * to stdout. Any stray stdout writes while running the tool are redirected to stderr.
+ */
+async function callFromStdin(ctx, io) {
+  io = io || {};
+  const input = io.input || process.stdin;
+  const output = io.output || process.stdout;
+  const usingProcessStdout = output === process.stdout;
+  const origStdoutWrite = process.stdout.write;
+  const realStdoutWrite = usingProcessStdout
+    ? origStdoutWrite.bind(process.stdout)
+    : function (chunk) {
+        return output.write(chunk);
+      };
+
+  function writeLine(payload) {
+    realStdoutWrite(JSON.stringify(payload) + '\n');
+  }
+
+  if (usingProcessStdout) {
+    process.stdout.write = process.stderr.write.bind(process.stderr);
+  }
+  try {
+    let raw;
+    try {
+      raw = await readAllUtf8(input);
+    } catch (e) {
+      writeLine({ ok: false, error: (e && e.message) || String(e), isError: true });
+      if (!io.output) process.exitCode = 1;
+      return 1;
+    }
+
+    let req;
+    try {
+      req = JSON.parse(String(raw || '').trim());
+    } catch {
+      req = null;
+    }
+    const validArgs =
+      req &&
+      typeof req === 'object' &&
+      !Array.isArray(req) &&
+      typeof req.tool === 'string' &&
+      req.tool.length > 0 &&
+      (req.arguments === undefined ||
+        (req.arguments !== null && typeof req.arguments === 'object' && !Array.isArray(req.arguments)));
+    if (!validArgs) {
+      writeLine({
+        ok: false,
+        error: 'invalid request: expected JSON object { "tool": "<name>", "arguments": {...} }',
+        isError: true,
+      });
+      if (!io.output) process.exitCode = 1;
+      return 1;
+    }
+
+    const tool = TOOLS.filter(function (t) {
+      return t.name === req.tool;
+    })[0];
+    if (!tool) {
+      writeLine({ ok: false, error: 'unknown tool: ' + req.tool, isError: true });
+      return 0;
+    }
+
+    const disabledTracker = _mcpstale.createTracker({ disabled: true, startedAtMs: MODULE_STARTED_AT_MS });
+    try {
+      const result = await executeTool(ctx, tool, req.arguments || {}, { staleTracker: disabledTracker });
+      writeLine({
+        ok: true,
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        structuredContent: result,
+        isError: false,
+      });
+      return 0;
+    } catch (e) {
+      writeLine({
+        ok: false,
+        error: (e && e.message) || String(e),
+        isError: true,
+      });
+      return 0;
+    }
+  } finally {
+    if (usingProcessStdout) {
+      process.stdout.write = origStdoutWrite;
+    }
+  }
+}
+
+async function handle(ctx, msg, opts) {
   // A message without an id is a NOTIFICATION — the spec forbids replying to it,
   // whatever its method. Process nothing that needs a response and stay silent.
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
@@ -7368,21 +7644,98 @@ async function handle(ctx, msg) {
       return respond({ tools: TOOLS.map(toolDescriptor) });
     case 'tools/call': {
       const params = msg.params || {};
+      const toolName = params.name;
+      if (typeof toolName !== 'string' || !toolName) {
+        return rpcError(-32602, 'unknown tool: ' + toolName);
+      }
+      const staleMode = readStaleMode(ctx);
+      const tracker = (opts && opts.staleTracker) || getDefaultTracker(staleMode === 'off');
+      const staleState = tracker.check(staleMode);
+
+      if (staleState.stale && staleMode === 'delegate') {
+        const delegatedCount = typeof tracker.recordDelegation === 'function' ? tracker.recordDelegation() : 1;
+        const delRes = await _mcpstale.delegateCall(toolName, params.arguments || {}, {
+          binPath: _mcpstale.binPathFor(tracker),
+          spawn: opts && opts.spawn,
+          env: opts && opts.env,
+          timeoutMs: readDelegateTimeoutMs(ctx, opts),
+          graceKillMs: opts && opts.graceKillMs,
+          nowMs: opts && opts.nowMs,
+          kill: opts && opts.kill,
+          activeChildren: opts && opts.activeChildren,
+        });
+        _ledger.append(
+          ctx,
+          {
+            kind: 'mcp.staleDelegate',
+            tool: toolName,
+            surface: 'mcp',
+            pid: delRes.pid || undefined,
+            result: delRes.outcome,
+            reason: 'durationMs=' + Math.max(0, Math.round(delRes.durationMs)),
+          },
+          opts && typeof opts.nowMs === 'function' ? { nowMs: opts.nowMs() } : undefined,
+        );
+        if (delRes.outcome === 'timeout') {
+          return respond({
+            content: [{ type: 'text', text: _mcpstale.DELEGATE_TIMEOUT_MSG }],
+            isError: true,
+          });
+        }
+        if (delRes.outcome !== 'ok') {
+          return respond({
+            content: [{ type: 'text', text: _mcpstale.DELEGATE_ERROR_MSG }],
+            isError: true,
+          });
+        }
+        const parsed = delRes.parsed;
+        if (parsed.ok === false) {
+          if (typeof parsed.error === 'string' && parsed.error.indexOf('unknown tool: ') === 0) {
+            return rpcError(-32602, parsed.error);
+          }
+          return respond({
+            content: [{ type: 'text', text: parsed.error }],
+            isError: true,
+          });
+        }
+        if (toolName === 'keyflip_status' && !parsed.isError) {
+          const parentMcpServer = {
+            startedAt: staleState.startedAt,
+            stale: staleState.stale,
+            staleSince: staleState.staleSince,
+            delegated: delegatedCount,
+          };
+          return respond(rewriteDelegatedStatus(parsed, parentMcpServer));
+        }
+        const out = { content: parsed.content, isError: Boolean(parsed.isError) };
+        if (parsed.structuredContent !== undefined) out.structuredContent = parsed.structuredContent;
+        return respond(out);
+      }
+
       const tool = TOOLS.filter(function (t) {
-        return t.name === params.name;
+        return t.name === toolName;
       })[0];
-      if (!tool) return rpcError(-32602, 'unknown tool: ' + params.name);
-      try {
-        // Paywall gate (NO-OP unless KEYFLIP_LICENSING is enabled): map the tool to its tier + block if insufficient.
-        _license.requireForName(ctx, tool.name);
-        const result = await tool.run(ctx, params.arguments || {});
+      if (!tool) return rpcError(-32602, 'unknown tool: ' + toolName);
+      const notice = staleState.stale ? _mcpstale.staleNotice(staleState.startedAt) : null;
+      if (notice && staleMode !== 'warn' && _mcpstale.isConvTextTool(tool.name)) {
         return respond({
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          content: [{ type: 'text', text: notice }],
+          isError: true,
+        });
+      }
+      try {
+        const result = await executeTool(ctx, tool, params.arguments || {}, { staleTracker: tracker });
+        const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];
+        if (notice) content.unshift({ type: 'text', text: notice });
+        return respond({
+          content: content,
           structuredContent: result,
           isError: false,
         });
       } catch (e) {
-        return respond({ content: [{ type: 'text', text: (e && e.message) || String(e) }], isError: true });
+        const content = [{ type: 'text', text: (e && e.message) || String(e) }];
+        if (notice) content.unshift({ type: 'text', text: notice });
+        return respond({ content: content, isError: true });
       }
     }
     default:
@@ -7393,18 +7746,18 @@ async function handle(ctx, msg) {
 // Process one parsed message (or a JSON-RPC batch array) and return the response
 // to write, or null when there is nothing to send (all-notification batch, or a
 // lone notification).
-async function handleEnvelope(ctx, parsed) {
+async function handleEnvelope(ctx, parsed, opts) {
   if (Array.isArray(parsed)) {
     if (!parsed.length)
       return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request (empty batch)' } };
     const responses = [];
     for (let i = 0; i < parsed.length; i++) {
-      const r = await handle(ctx, parsed[i]);
+      const r = await handle(ctx, parsed[i], opts);
       if (r) responses.push(r);
     }
     return responses.length ? responses : null;
   }
-  return handle(ctx, parsed);
+  return handle(ctx, parsed, opts);
 }
 
 // Newline-delimited JSON-RPC over stdio (the MCP stdio transport). Requests are
@@ -7415,7 +7768,56 @@ function serve(ctx, io) {
   io = io || {};
   const input = io.input || process.stdin;
   const output = io.output || process.stdout;
+  const initMode = readStaleMode(ctx);
+  const staleTracker =
+    io.staleTracker ||
+    _mcpstale.createTracker({
+      disabled: initMode === 'off',
+      rootDir: io.codeRoot,
+      nowMs: io.nowMs,
+      intervalMs: io.staleIntervalMs,
+      fs: io.fs,
+    });
+  const activeChildren = new Set();
+  const callOpts = {
+    staleTracker: staleTracker,
+    spawn: io.spawn,
+    env: io.env,
+    nowMs: io.nowMs,
+    delegateTimeoutMs: io.delegateTimeoutMs,
+    graceKillMs: io.graceKillMs,
+    kill: io.kill,
+    activeChildren: activeChildren,
+  };
   const rl = readline.createInterface({ input: input, terminal: false });
+  function killActiveChildren() {
+    activeChildren.forEach(function (entry) {
+      entry.kill('SIGTERM');
+    });
+  }
+  const onAbort = function () {
+    killActiveChildren();
+    rl.close();
+  };
+  const onSig = function (sig) {
+    killActiveChildren();
+    rl.close();
+    process.removeListener('SIGTERM', onSig);
+    process.removeListener('SIGINT', onSig);
+    try {
+      process.kill(process.pid, sig);
+    } catch {
+      /* ignore */
+    }
+  };
+  if (io.signal && typeof io.signal.addEventListener === 'function') {
+    if (io.signal.aborted) onAbort();
+    else io.signal.addEventListener('abort', onAbort, { once: true });
+  }
+  if (!io.input) {
+    process.on('SIGTERM', onSig);
+    process.on('SIGINT', onSig);
+  }
   let chain = Promise.resolve();
   // Safe write: a broken stdout must not throw into the queue and poison it.
   const send = function (obj) {
@@ -7440,7 +7842,7 @@ function serve(ctx, io) {
     // chain always resolves — one failing request can never silently stall the rest.
     chain = chain
       .then(function () {
-        return Promise.resolve(handleEnvelope(ctx, parsed))
+        return Promise.resolve(handleEnvelope(ctx, parsed, callOpts))
           .then(function (res) {
             if (res) send(res);
           })
@@ -7455,9 +7857,19 @@ function serve(ctx, io) {
   });
   return new Promise(function (resolve) {
     rl.on('close', function () {
-      chain.then(resolve, resolve);
+      function done() {
+        if (io.signal && typeof io.signal.removeEventListener === 'function') {
+          io.signal.removeEventListener('abort', onAbort);
+        }
+        if (!io.input) {
+          process.removeListener('SIGTERM', onSig);
+          process.removeListener('SIGINT', onSig);
+        }
+        resolve();
+      }
+      chain.then(done, done);
     });
   });
 }
 
-export { serve, handle, TOOLS, PROTOCOL_VERSION };
+export { serve, handle, callFromStdin, TOOLS, PROTOCOL_VERSION };

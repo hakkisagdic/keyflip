@@ -173,7 +173,7 @@ function detect(text, opts) {
   requested.forEach(function (cat) {
     if (cat === 'secret') {
       secretscan.SECRET_PATTERNS.forEach(function (p) {
-        Array.prototype.push.apply(matches, collect(s, p.re, 'secret'));
+        Array.prototype.push.apply(matches, collect(s, p.re, 'secret', p.validate));
       });
     } else if (BUILTIN[cat]) {
       Array.prototype.push.apply(matches, collect(s, BUILTIN[cat].re, cat, BUILTIN[cat].validate));

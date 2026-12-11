@@ -28,6 +28,7 @@ import * as _convaccounts from './convaccounts.js';
 import * as _bm25 from './bm25.js';
 import * as _embed from './embed.js';
 import * as _secretscan from './secretscan.js';
+import * as _convmask from './convmask.js';
 import * as _fsutil from './fsutil.js';
 import * as _writeindex from './writeindex.js';
 import * as _config from './config.js';
@@ -64,8 +65,10 @@ const EMBED_BATCH = 32;
 const EMBED_MAX_CHARS = 6000;
 // Flush meta.json periodically while embedding so an interrupted or background pass makes
 // every completed conversation immediately searchable instead of waiting for all 2k sources.
-const EMBED_CHECKPOINT_SOURCES = 10;
-const EMBED_CHECKPOINT_MS = 15000;
+// How often an embedding run refreshes embed.lock (progress for `conv status`, liveness). The meta.json
+// checkpoint cadence is separate and configurable (conv.embedCheckpointSources / conv.embedCheckpointSec): on a
+// large index one meta.json write is tens of MB and takes seconds, so it must not follow every conversation.
+const EMBED_LOCK_REFRESH_MS = 15000;
 // A lock whose heartbeat (`updatedAt` / `startedAt`) has not advanced in 2 hours is treated as
 // abandoned even if its PID was later reused by the OS for an unrelated process.
 const EMBED_LOCK_STALE_MS = 2 * 60 * 60 * 1000;
@@ -73,6 +76,11 @@ const META_LOCK_STALE_MS = 30 * 1000;
 const META_LOCK_WAIT_MS = 5 * 1000;
 const EMBED_RATE_WINDOW_MS = 60 * 60 * 1000;
 const EMBED_RATE_MAX_BYTES = 64 * 1024;
+const SAME_SPACE_MIN_COSINE = 0.9999;
+const SAME_SPACE_SAMPLE_MAX = 16;
+const SHARD_MAX = 16;
+const DEFAULT_QWEN_QUERY_INSTRUCTION =
+  'Given a search query, retrieve relevant passages from past conversations that answer it.';
 
 // Rank fusion between the lexical (BM25) list and the semantic (vector) list.
 //
@@ -106,11 +114,112 @@ function metaLockPath(ctx) {
 function buildLockPath(ctx) {
   return path.join(dirOf(ctx), 'build.lock');
 }
-function embedLockPath(ctx) {
-  return path.join(dirOf(ctx), 'embed.lock');
+function parseShard(raw) {
+  if (raw == null || raw === '') return null;
+  let k;
+  let n;
+  if (typeof raw === 'object') {
+    k = Number(raw.k);
+    n = Number(raw.n);
+  } else {
+    const m = /^(\d+)\/(\d+)$/.exec(String(raw).trim());
+    if (!m) throw new Error("invalid --shard '" + raw + "' (expected k/n with 1 <= k <= n <= " + SHARD_MAX + ')');
+    k = parseInt(m[1], 10);
+    n = parseInt(m[2], 10);
+  }
+  if (!Number.isInteger(k) || !Number.isInteger(n) || n < 1 || n > SHARD_MAX || k < 1 || k > n) {
+    throw new Error(
+      "invalid --shard '" +
+        (typeof raw === 'object' ? String(k) + '/' + String(n) : raw) +
+        "' (expected k/n with 1 <= k <= n <= " +
+        SHARD_MAX +
+        ')',
+    );
+  }
+  return { k: k, n: n, label: k + '/' + n };
 }
-function embedRatePath(ctx) {
-  return path.join(dirOf(ctx), 'embed-rate.jsonl');
+function validateEmbedUrl(raw) {
+  if (raw == null || raw === '') return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  let u;
+  try {
+    u = new URL(s);
+  } catch (e) {
+    throw new Error('invalid --embed-url: ' + s, { cause: e });
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error('invalid --embed-url (expected http:// or https://): ' + s);
+  }
+  return s;
+}
+function normalizeHoldFiles(holdFiles) {
+  if (!holdFiles) return [];
+  const arr = Array.isArray(holdFiles) ? holdFiles : [holdFiles];
+  const out = [];
+  for (const item of arr) {
+    const s = typeof item === 'string' ? item.trim() : '';
+    if (s && out.indexOf(s) === -1) out.push(s);
+  }
+  return out;
+}
+function activeHoldFile(holdFiles) {
+  const list = normalizeHoldFiles(holdFiles);
+  for (const file of list) {
+    try {
+      if (fs.existsSync(file)) return file;
+    } catch {
+      /* treat unreadable path as absent */
+    }
+  }
+  return null;
+}
+function shardIndexOf(id, n) {
+  return crypto.createHash('sha1').update(String(id)).digest().readUInt32BE(0) % n;
+}
+function sourceInShard(id, shard) {
+  if (!shard) return true;
+  return shardIndexOf(id, shard.n) === shard.k - 1;
+}
+function parseShardLockFilename(name) {
+  const m = /^embed-(\d+)of(\d+)\.lock$/.exec(String(name || ''));
+  if (!m) return null;
+  const k = parseInt(m[1], 10);
+  const n = parseInt(m[2], 10);
+  if (!Number.isInteger(k) || !Number.isInteger(n) || n < 1 || n > SHARD_MAX || k < 1 || k > n) return null;
+  return { k: k, n: n, label: k + '/' + n };
+}
+function embedLockPath(ctx, shard) {
+  const s = shard ? parseShard(shard) : null;
+  return path.join(dirOf(ctx), s ? 'embed-' + s.k + 'of' + s.n + '.lock' : 'embed.lock');
+}
+function embedRatePath(ctx, spaceHash) {
+  return spaceHash ? spaceRatePath(ctx, spaceHash) : path.join(dirOf(ctx), 'embed-rate.jsonl');
+}
+function spacesDir(ctx) {
+  return path.join(dirOf(ctx), 'spaces');
+}
+function spaceDir(ctx, hash) {
+  return path.join(spacesDir(ctx), hash);
+}
+function spaceVectorsDir(ctx, hash) {
+  return path.join(spaceDir(ctx, hash), 'vectors');
+}
+function spaceVectorPath(ctx, hash, id, dtype) {
+  return path.join(spaceVectorsDir(ctx, hash), keyOf(id) + (dtype === 'f16' ? '.f16' : '.f32'));
+}
+function spaceVecPath(ctx, hash) {
+  return path.join(spaceDir(ctx, hash), 'vec.json');
+}
+function spaceVecLockPath(ctx, hash) {
+  return path.join(spaceDir(ctx, hash), 'vec.lock');
+}
+function spaceRatePath(ctx, hash) {
+  return path.join(spaceDir(ctx, hash), 'embed-rate.jsonl');
+}
+function spaceRawJournalPath(rctx, hash, shard) {
+  const s = shard ? parseShard(shard) : null;
+  return path.join(spaceDir(rctx, hash), s ? 'embed-' + s.k + 'of' + s.n + '.journal' : 'embed.journal');
 }
 function chunksDir(ctx) {
   return path.join(dirOf(ctx), 'chunks');
@@ -195,7 +304,48 @@ function reclaimLockFile(file, expectedRaw) {
   }
 }
 
-function withMetaLock(ctx, opts, fn) {
+function privateDir(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    /* best-effort (Windows) */
+  }
+}
+
+function ensureSpaceDirs(lctx, hash) {
+  privateDir(dirOf(lctx));
+  privateDir(spacesDir(lctx));
+  privateDir(spaceDir(lctx, hash));
+  privateDir(spaceVectorsDir(lctx, hash));
+}
+
+function listSpaceDirs(lctx) {
+  let entries;
+  try {
+    entries = fs.readdirSync(spacesDir(lctx), { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((d) => d.isDirectory() && /^[0-9a-f]{16}$/.test(d.name))
+    .map((d) => d.name)
+    .sort();
+}
+
+function readSpaceVec(lctx, hash) {
+  try {
+    const doc = JSON.parse(fs.readFileSync(spaceVecPath(lctx, hash), 'utf8'));
+    if (doc && typeof doc === 'object' && doc.rows && typeof doc.rows === 'object' && !Array.isArray(doc.rows)) {
+      return doc;
+    }
+  } catch {
+    /* no space vec.json yet */
+  }
+  return null;
+}
+
+function withLockFile(file, opts, fn) {
   if (typeof opts === 'function') {
     fn = opts;
     opts = {};
@@ -203,15 +353,15 @@ function withMetaLock(ctx, opts, fn) {
   opts = opts || {};
   const waitMs = typeof opts.timeoutMs === 'number' && opts.timeoutMs >= 0 ? opts.timeoutMs : META_LOCK_WAIT_MS;
   const deadline = Date.now() + waitMs;
-  const file = metaLockPath(ctx);
+  const dir = path.dirname(file);
   try {
-    fs.mkdirSync(dirOf(ctx), { recursive: true });
+    fs.mkdirSync(dir, { recursive: true });
   } catch {
     /* best-effort */
   }
   const token = makeLockToken();
   const startedMs = Date.now();
-  function refreshMetaLock() {
+  function refreshLock() {
     try {
       const now = Date.now();
       _fsutil.atomicWrite(
@@ -245,7 +395,7 @@ function withMetaLock(ctx, opts, fn) {
       if (!e || e.code !== 'EEXIST') {
         if (Date.now() >= deadline) break;
         try {
-          fs.mkdirSync(dirOf(ctx), { recursive: true });
+          fs.mkdirSync(dir, { recursive: true });
         } catch {
           /* ignore */
         }
@@ -276,11 +426,11 @@ function withMetaLock(ctx, opts, fn) {
       }
     }
   }
-  // Never run the critical section unlocked: if meta.lock could not be acquired within the
-  // deadline, skip the write rather than risking a lockless overwrite of meta.json.
+  // Never run the critical section unlocked: if the lock could not be acquired within the
+  // deadline, skip the write rather than risking a lockless overwrite.
   if (!acquired) return { acquired: false, skipped: true };
   try {
-    return { acquired: true, value: fn(refreshMetaLock) };
+    return { acquired: true, value: fn(refreshLock) };
   } finally {
     let rawText = null;
     try {
@@ -291,6 +441,17 @@ function withMetaLock(ctx, opts, fn) {
       /* ignore */
     }
   }
+}
+
+function withMetaLock(ctx, opts, fn) {
+  return withLockFile(metaLockPath(ctx), opts, fn);
+}
+
+function withSpaceVecLock(lctx, hash, opts, fn) {
+  privateDir(dirOf(lctx));
+  privateDir(spacesDir(lctx));
+  privateDir(spaceDir(lctx, hash));
+  return withLockFile(spaceVecLockPath(lctx, hash), opts, fn);
 }
 
 function countStats(sources) {
@@ -347,6 +508,7 @@ function writeMeta(ctx, meta, opts) {
   opts = opts || {};
   const removedIds = opts.removedIds instanceof Set ? opts.removedIds : null;
   const baseline = opts.baseline instanceof Map ? opts.baseline : null;
+  const ownedShard = opts.shard ? parseShard(opts.shard) : null;
   const lockRes = withMetaLock(ctx, { timeoutMs: opts.metaLockTimeoutMs }, function (refreshMetaLock) {
     if (typeof opts.beforeMerge === 'function') opts.beforeMerge(refreshMetaLock);
     const onDisk = readMeta(ctx);
@@ -356,7 +518,10 @@ function writeMeta(ctx, meta, opts) {
         Object.keys(meta.sources).forEach((id) => {
           const inOnDisk = !!onDisk.sources[id];
           const wasInBaseline = baseline ? baseline.has(id) : true;
-          if (!inOnDisk && (wasInBaseline || !fs.existsSync(chunkPath(ctx, id)))) {
+          if (
+            !inOnDisk &&
+            ((ownedShard && !sourceInShard(id, ownedShard)) || wasInBaseline || !fs.existsSync(chunkPath(ctx, id)))
+          ) {
             delete meta.sources[id];
           }
         });
@@ -369,9 +534,15 @@ function writeMeta(ctx, meta, opts) {
           // A source absent from `meta.sources` was either explicitly removed during this scan
           // (its file is gone) or added by a concurrent lexical build after our scan started.
           if (removedIds && removedIds.has(id)) return;
-          if (fs.existsSync(chunkPath(ctx, id))) {
+          if ((ownedShard && !sourceInShard(id, ownedShard)) || fs.existsSync(chunkPath(ctx, id))) {
             meta.sources[id] = diskRow;
           }
+          return;
+        }
+        // A shard writer owns only sources mapped to its shard; on-disk rows for every other
+        // shard are authoritative so concurrent shard checkpoints never clobber each other.
+        if (ownedShard && !sourceInShard(id, ownedShard)) {
+          meta.sources[id] = diskRow;
           return;
         }
         const diskNewerMtime =
@@ -390,19 +561,22 @@ function writeMeta(ctx, meta, opts) {
           meta.sources[id] = diskRow;
           return;
         }
-        if (
-          !opts.force &&
-          diskRow.vec &&
-          diskRow.hash &&
-          diskRow.hash === memRow.hash &&
+        const sameContent =
+          (diskRow.hash
+            ? diskRow.hash === memRow.hash
+            : !memRow.hash && (diskRow.key || null) === (memRow.key || null)) &&
           diskRow.chunks === memRow.chunks &&
           diskRow.chunkBytes === memRow.chunkBytes &&
-          (diskRow.profanitySig || null) === (memRow.profanitySig || null)
-        ) {
-          if (
+          (diskRow.profanitySig || null) === (memRow.profanitySig || null);
+        if (!opts.force && diskRow.vec && sameContent) {
+          const diskVecBetter =
             !memRow.vec ||
-            (meta.embedding && diskRow.vec.space === meta.embedding.space && memRow.vec.space !== meta.embedding.space)
-          ) {
+            (meta.embedding &&
+              diskRow.vec.space === meta.embedding.space &&
+              memRow.vec.space !== meta.embedding.space) ||
+            (diskRow.vec.space === memRow.vec.space &&
+              ((diskRow.vec.count || 0) > (memRow.vec.count || 0) || (diskRow.vec.off || 0) > (memRow.vec.off || 0)));
+          if (diskVecBetter) {
             memRow.vec = diskRow.vec;
           }
         }
@@ -425,22 +599,24 @@ function metaReplacer(k, v) {
 // meta.json as `JSON.stringify(meta, replacer, 2) + '\n'` would write it, byte for byte, but one
 // source row at a time: with tens of thousands of rows the one-shot stringify allocated several
 // times the file's size at once, which is exactly the spike the memory guard trips over.
-function* metaPieces(meta) {
+function* streamMapFieldPieces(doc, mapKey, replacer) {
   const indent = (text, pad) => text.replace(/\n/g, '\n' + pad);
+  const useReplacer = typeof replacer === 'function' ? replacer : null;
   let first = true;
   yield '{';
-  for (const k of Object.keys(meta)) {
-    const v = metaReplacer(k, meta[k]);
+  for (const k of Object.keys(doc)) {
+    const v = useReplacer ? useReplacer(k, doc[k]) : doc[k];
     if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
     yield (first ? '\n  ' : ',\n  ') + JSON.stringify(k) + ': ';
     first = false;
-    if (k !== 'sources' || !v || typeof v !== 'object' || Array.isArray(v)) {
-      yield indent(JSON.stringify(v, metaReplacer, 2), '  ');
+    if (k !== mapKey || !v || typeof v !== 'object' || Array.isArray(v)) {
+      yield indent(JSON.stringify(v, useReplacer, 2), '  ');
       continue;
     }
     let opened = false;
     for (const id of Object.keys(v)) {
-      const rowText = JSON.stringify(metaReplacer(id, v[id]), metaReplacer, 2);
+      const val = useReplacer ? useReplacer(id, v[id]) : v[id];
+      const rowText = JSON.stringify(val, useReplacer, 2);
       if (rowText === undefined) continue;
       yield (opened ? ',\n    ' : '{\n    ') + JSON.stringify(id) + ': ' + indent(rowText, '    ');
       opened = true;
@@ -448,6 +624,80 @@ function* metaPieces(meta) {
     yield opened ? '\n  }' : '{}';
   }
   yield first ? '}\n' : '\n}\n';
+}
+
+function metaPieces(meta) {
+  return streamMapFieldPieces(meta, 'sources', metaReplacer);
+}
+
+function spaceVecPieces(doc) {
+  return streamMapFieldPieces(doc, 'rows', null);
+}
+
+function writeSpaceVec(lctx, hash, spaceInfo, updates, opts) {
+  opts = opts || {};
+  ensureSpaceDirs(lctx, hash);
+  const lockRes = withSpaceVecLock(lctx, hash, { timeoutMs: opts.timeoutMs }, function () {
+    const existing = readSpaceVec(lctx, hash);
+    const doc = existing || {
+      space: hash,
+      model: (spaceInfo && spaceInfo.model) || '',
+      host: (spaceInfo && spaceInfo.host) || '',
+      url: (spaceInfo && spaceInfo.url) || '',
+      dims: (spaceInfo && spaceInfo.dims) || 0,
+      remote: !!(spaceInfo && spaceInfo.remote),
+      rows: Object.create(null),
+    };
+    if (spaceInfo) {
+      if (spaceInfo.model) doc.model = spaceInfo.model;
+      if (spaceInfo.host) doc.host = spaceInfo.host;
+      if (spaceInfo.url) doc.url = spaceInfo.url;
+      if (typeof spaceInfo.dims === 'number') doc.dims = spaceInfo.dims;
+      if (typeof spaceInfo.remote === 'boolean') doc.remote = spaceInfo.remote;
+      if (spaceInfo.dtype) doc.dtype = spaceInfo.dtype;
+    }
+    if (updates instanceof Map) {
+      updates.forEach((val, id) => {
+        if (val === null) delete doc.rows[id];
+        else if (val !== undefined) doc.rows[id] = val;
+      });
+    } else if (updates && typeof updates === 'object') {
+      Object.keys(updates).forEach((id) => {
+        const val = updates[id];
+        if (val === null) delete doc.rows[id];
+        else if (val !== undefined) doc.rows[id] = val;
+      });
+    }
+    _fsutil.atomicWriteChunks(spaceVecPath(lctx, hash), spaceVecPieces(doc), 0o600);
+  });
+  return lockRes.acquired;
+}
+
+// Drop the vectors of these sources from every space store of the layer: files and vec.json rows, one vec.json
+// write per space (rescrub drops a batch at a time).
+function dropSourcesVectorsAllSpaces(lctx, ids) {
+  if (!ids || !ids.length) return;
+  for (const hash of listSpaceDirs(lctx)) {
+    for (const id of ids) {
+      try {
+        fs.rmSync(spaceVectorPath(lctx, hash, id, 'f32'), { force: true });
+        fs.rmSync(spaceVectorPath(lctx, hash, id, 'f16'), { force: true });
+      } catch {
+        /* best-effort */
+      }
+    }
+    const doc = readSpaceVec(lctx, hash);
+    if (!doc || !doc.rows) continue;
+    const drop = new Map();
+    ids.forEach(function (id) {
+      if (Object.prototype.hasOwnProperty.call(doc.rows, id)) drop.set(id, null);
+    });
+    if (drop.size) writeSpaceVec(lctx, hash, null, drop);
+  }
+}
+
+function dropSourceVectorsAllSpaces(lctx, id) {
+  dropSourcesVectorsAllSpaces(lctx, [id]);
 }
 
 function emptyMeta() {
@@ -496,6 +746,72 @@ function embedLockHolderAlive(raw, opts) {
   return true;
 }
 
+// Purely read-only enumeration of `embed.lock` and `embed-<k>of<n>.lock`: never creates
+// directories/lock files, never deletes stale locks on disk, and never spawns a child process.
+function listEmbedLockEntries(lctx) {
+  const dir = dirOf(lctx);
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const entries = [];
+  for (const name of names) {
+    let shard = null;
+    if (name === 'embed.lock') shard = null;
+    else {
+      shard = parseShardLockFilename(name);
+      if (!shard) continue;
+    }
+    const file = path.join(dir, name);
+    let rawText = null;
+    let data = null;
+    try {
+      rawText = fs.readFileSync(file, 'utf8');
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
+    entries.push({ file: file, name: name, shard: shard, rawText: rawText, data: data });
+  }
+  return entries;
+}
+
+function embedShardStatuses(lctx) {
+  const out = [];
+  for (const entry of listEmbedLockEntries(lctx)) {
+    if (!entry.shard || !entry.data || !embedLockHolderAlive(entry.data, { checkProcess: false })) continue;
+    out.push({
+      shard: entry.shard.label,
+      k: entry.shard.k,
+      n: entry.shard.n,
+      running: true,
+      pid: entry.data.pid,
+      startedAt: entry.data.startedAt || null,
+      model: entry.data.model || null,
+      space: entry.data.space || null,
+      done: entry.data.done || 0,
+      total: entry.data.total || 0,
+      duty: entry.data.duty || null,
+    });
+  }
+  out.sort((a, b) => a.n - b.n || a.k - b.k);
+  return out;
+}
+
+function locksConflict(a, b) {
+  if (!a && !b) return false;
+  if (!a || !b) return true;
+  return a.n !== b.n || a.k === b.k;
+}
+
+function conflictReason(targetShard, otherShard) {
+  if (!targetShard) return 'shard-running';
+  if (!otherShard) return 'unsharded-running';
+  return 'shard-n-mismatch';
+}
+
 // Purely read-only inspection of `embed.lock`: never creates directories/lock files, never
 // deletes stale locks on disk, and never spawns a child process. Cleanup belongs to writers.
 function backgroundStatus(ctx) {
@@ -517,81 +833,125 @@ function backgroundStatus(ctx) {
     space: raw.space || null,
     done: raw.done || 0,
     total: raw.total || 0,
+    duty: raw.duty || null,
   };
 }
 
-function writeEmbedLock(ctx, info) {
+function writeEmbedLock(ctx, info, shard) {
   try {
+    const targetShard = parseShard(shard || (info && info.shard) || null);
     const payload = Object.assign({ updatedAt: Date.now() }, info);
-    _fsutil.atomicWrite(embedLockPath(ctx), JSON.stringify(payload) + '\n', 0o600);
+    if (targetShard) payload.shard = { k: targetShard.k, n: targetShard.n };
+    _fsutil.atomicWrite(embedLockPath(ctx, targetShard), JSON.stringify(payload) + '\n', 0o600);
   } catch {
     /* best-effort */
   }
 }
 
-// Atomically claim `embed.lock` via O_CREAT|O_EXCL (`wx`) so two concurrent foreground or
-// background embedders never duplicate work or overwrite each other's lock. Stale locks (dead
-// PID or heartbeat older than EMBED_LOCK_STALE_MS after PID reuse) are reclaimed via atomic
-// rename + content verification, and any `ps` identity check happens outside `meta.lock`.
-function acquireEmbedLock(ctx, info) {
-  const file = embedLockPath(ctx);
+// Atomically claim `embed.lock` (or `embed-<k>of<n>.lock` for a shard) via O_CREAT|O_EXCL (`wx`)
+// so two concurrent workers never duplicate work or overwrite each other's lock. Unsharded runs
+// refuse while any shard lock is live; shard runs refuse while an unsharded lock or a different `n`
+// is live. Stale locks are reclaimed via atomic rename + content verification, and any `ps`
+// identity check happens outside `meta.lock`.
+function acquireEmbedLock(ctx, info, shard) {
+  const targetShard = parseShard(shard || (info && info.shard) || null);
+  const file = embedLockPath(ctx, targetShard);
   try {
     fs.mkdirSync(dirOf(ctx), { recursive: true });
   } catch {
     /* best-effort */
   }
-  const token = (info && info.token) || makeLockToken();
-  const payload = Object.assign({ updatedAt: Date.now() }, info, { token: token });
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let fd = null;
-    try {
-      fd = fs.openSync(file, 'wx', 0o600);
-      try {
-        fs.writeFileSync(fd, JSON.stringify(payload) + '\n', 'utf8');
-      } finally {
-        fs.closeSync(fd);
-        fd = null;
+  // Check liveness + `ps` identity OUTSIDE meta.lock so we never hold meta.lock during spawnSync.
+  for (const entry of listEmbedLockEntries(ctx)) {
+    if (entry.file === file) {
+      if (entry.data && entry.data.pid !== process.pid && embedLockHolderAlive(entry.data, { checkProcess: true })) {
+        return {
+          acquired: false,
+          holder: entry.data,
+          reason: targetShard ? 'shard-running' : 'unsharded-running',
+        };
       }
-      return { acquired: true, token: token };
-    } catch (e) {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          /* ignore */
-        }
-      }
-      if (!e || e.code !== 'EEXIST') return { acquired: false, error: e };
-      let rawText = null;
-      let cur = null;
-      try {
-        rawText = fs.readFileSync(file, 'utf8');
-        cur = JSON.parse(rawText);
-      } catch {
-        cur = null;
-      }
-      if (cur && cur.pid === process.pid) {
-        const keepToken = cur.token || token;
-        writeEmbedLock(ctx, Object.assign({}, payload, { token: keepToken }));
-        return { acquired: true, token: keepToken };
-      }
-      // Check process liveness + identity OUTSIDE meta.lock so we never hold meta.lock during spawnSync.
-      if (embedLockHolderAlive(cur, { checkProcess: true })) {
-        return { acquired: false, holder: cur };
-      }
-      const reclaimed = withMetaLock(ctx, function () {
-        return reclaimLockFile(file, rawText);
-      });
-      if (!reclaimed.acquired || !reclaimed.value) {
-        return { acquired: false, holder: cur };
-      }
+      continue;
+    }
+    if (!locksConflict(targetShard, entry.shard)) continue;
+    if (entry.data && embedLockHolderAlive(entry.data, { checkProcess: true })) {
+      return {
+        acquired: false,
+        holder: entry.data,
+        reason: conflictReason(targetShard, entry.shard),
+      };
     }
   }
-  return { acquired: false };
+
+  const token = (info && info.token) || makeLockToken();
+  const payload = Object.assign({ updatedAt: Date.now() }, info, { token: token });
+  if (targetShard) payload.shard = { k: targetShard.k, n: targetShard.n };
+
+  const res = withMetaLock(ctx, function () {
+    for (const entry of listEmbedLockEntries(ctx)) {
+      if (entry.file === file) continue;
+      if (!locksConflict(targetShard, entry.shard)) continue;
+      if (entry.data && embedLockHolderAlive(entry.data, { checkProcess: false })) {
+        return {
+          acquired: false,
+          holder: entry.data,
+          reason: conflictReason(targetShard, entry.shard),
+        };
+      }
+      reclaimLockFile(entry.file, entry.rawText === null ? undefined : entry.rawText);
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let fd = null;
+      try {
+        fd = fs.openSync(file, 'wx', 0o600);
+        try {
+          fs.writeFileSync(fd, JSON.stringify(payload) + '\n', 'utf8');
+        } finally {
+          fs.closeSync(fd);
+          fd = null;
+        }
+        return { acquired: true, token: token };
+      } catch (e) {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            /* ignore */
+          }
+        }
+        if (!e || e.code !== 'EEXIST') return { acquired: false, error: e };
+        let rawText = null;
+        let cur = null;
+        try {
+          rawText = fs.readFileSync(file, 'utf8');
+          cur = JSON.parse(rawText);
+        } catch {
+          cur = null;
+        }
+        if (cur && cur.pid === process.pid) {
+          const keepToken = cur.token || token;
+          writeEmbedLock(ctx, Object.assign({}, payload, { token: keepToken }), targetShard);
+          return { acquired: true, token: keepToken };
+        }
+        if (embedLockHolderAlive(cur, { checkProcess: false })) {
+          return {
+            acquired: false,
+            holder: cur,
+            reason: targetShard ? 'shard-running' : 'unsharded-running',
+          };
+        }
+        if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) {
+          return { acquired: false, holder: cur };
+        }
+      }
+    }
+    return { acquired: false };
+  });
+  return res.acquired && res.value ? res.value : { acquired: false };
 }
 
-function releaseEmbedLock(ctx, expectedToken) {
-  const file = embedLockPath(ctx);
+function releaseEmbedLock(ctx, expectedToken, shard) {
+  const file = embedLockPath(ctx, shard);
   try {
     const rawText = fs.readFileSync(file, 'utf8');
     const cur = JSON.parse(rawText);
@@ -602,6 +962,25 @@ function releaseEmbedLock(ctx, expectedToken) {
   } catch {
     /* best-effort */
   }
+}
+
+function peekLiveBuildLock(ctx) {
+  try {
+    const cur = JSON.parse(fs.readFileSync(buildLockPath(ctx), 'utf8'));
+    if (
+      cur &&
+      Number.isInteger(cur.pid) &&
+      cur.pid > 1 &&
+      cur.pid !== process.pid &&
+      pidAlive(cur.pid) &&
+      !buildLockPredatesBoot(cur, Date.now(), os.uptime())
+    ) {
+      return cur;
+    }
+  } catch {
+    /* no build lock */
+  }
+  return null;
 }
 
 // One main index build at a time (`build.lock` next to `meta.json`). Re-entrant calls in the same
@@ -692,12 +1071,12 @@ function releaseBuildLock(ctx, expectedToken) {
   }
 }
 
-function recordEmbedBatch(ctx, count, nowMs) {
+function recordEmbedBatch(ctx, count, nowMs, spaceHash) {
   if (!(count > 0)) return;
   const t = typeof nowMs === 'number' && Number.isFinite(nowMs) ? Math.floor(nowMs) : Date.now();
   const n = Math.floor(count);
   const line = JSON.stringify({ t: t, n: n }) + '\n';
-  const file = embedRatePath(ctx);
+  const file = embedRatePath(ctx, spaceHash);
   try {
     let size = -1;
     try {
@@ -706,7 +1085,8 @@ function recordEmbedBatch(ctx, count, nowMs) {
       size = -1;
     }
     if (size < 0 || size + Buffer.byteLength(line) <= EMBED_RATE_MAX_BYTES) {
-      fs.mkdirSync(dirOf(ctx), { recursive: true });
+      if (spaceHash) ensureSpaceDirs(ctx, spaceHash);
+      else fs.mkdirSync(dirOf(ctx), { recursive: true });
       fs.appendFileSync(file, line, { encoding: 'utf8', mode: 0o600 });
       return;
     }
@@ -736,12 +1116,12 @@ function recordEmbedBatch(ctx, count, nowMs) {
   }
 }
 
-function readEmbedRate(ctx, nowMs) {
+function readEmbedRate(ctx, nowMs, spaceHash) {
   const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
   const cutoff = now - EMBED_RATE_WINDOW_MS;
   let raw;
   try {
-    raw = fs.readFileSync(embedRatePath(ctx), 'utf8');
+    raw = fs.readFileSync(embedRatePath(ctx, spaceHash), 'utf8');
   } catch {
     return 0;
   }
@@ -766,7 +1146,10 @@ function readEmbedRate(ctx, nowMs) {
 // injectable `opts.spawn` stub is supplied.
 function spawnBackgroundEmbed(ctx, opts) {
   opts = opts || {};
-  if (embedPaused(ctx)) {
+  const shard = parseShard(opts.shard);
+  const embedUrl = validateEmbedUrl(opts.embedUrl);
+  const holdFiles = normalizeHoldFiles(opts.holdFiles);
+  if (embedPaused(ctx, holdFiles)) {
     return { started: false, paused: true, reason: 'paused' };
   }
   const spawnFn = typeof opts.spawn === 'function' ? opts.spawn : null;
@@ -779,17 +1162,28 @@ function spawnBackgroundEmbed(ctx, opts) {
   const space = spaceOf(opts, ctx);
   const startedAt = (ctx && ctx.now && ctx.now()) || new Date().toISOString();
   // Atomically reserve embed.lock BEFORE spawning so two concurrent callers cannot both start a worker.
-  const lockRes = acquireEmbedLock(ctx, {
-    pid: process.pid,
-    startedAt: startedAt,
-    model: space.model,
-    space: space.hash,
-    done: 0,
-    total: 0,
-  });
+  const lockRes = acquireEmbedLock(
+    ctx,
+    {
+      pid: process.pid,
+      startedAt: startedAt,
+      model: space.model,
+      space: space.hash,
+      shard: shard ? { k: shard.k, n: shard.n } : null,
+      done: 0,
+      total: 0,
+    },
+    shard,
+  );
   if (!lockRes.acquired) {
     const holder = lockRes.holder || {};
-    return { started: false, alreadyRunning: true, pid: holder.pid || null, model: holder.model || null };
+    return {
+      started: false,
+      alreadyRunning: true,
+      pid: holder.pid || null,
+      model: holder.model || null,
+      reason: lockRes.reason || null,
+    };
   }
   const binPath = path.resolve(__dirname, '..', 'bin', 'keyflip.js');
   const args = [binPath, 'conv', 'index', opts.embedOnly ? '--embed-only' : '--embed', '--foreground'];
@@ -800,6 +1194,9 @@ function spawnBackgroundEmbed(ctx, opts) {
   if (opts.maxEmbedSources != null) args.push('--max-embed', String(opts.maxEmbedSources));
   if (opts.force) args.push('--force');
   if (opts.rebuildProfanity) args.push('--rebuild-profanity');
+  if (embedUrl) args.push('--embed-url', embedUrl);
+  if (shard) args.push('--shard', shard.label);
+  for (const hf of holdFiles) args.push('--hold-file', hf);
   const env = Object.assign({}, process.env, (ctx && ctx.env) || {});
   if (ctx && ctx.configDir) {
     env.KEYFLIP_CONFIG_DIR = ctx.configDir;
@@ -814,18 +1211,29 @@ function spawnBackgroundEmbed(ctx, opts) {
       env: env,
     });
     if (child && typeof child.unref === 'function') child.unref();
-    writeEmbedLock(ctx, {
+    writeEmbedLock(
+      ctx,
+      {
+        pid: child.pid,
+        token: lockRes.token,
+        startedAt: startedAt,
+        model: space.model,
+        space: space.hash,
+        shard: shard ? { k: shard.k, n: shard.n } : null,
+        done: 0,
+        total: 0,
+      },
+      shard,
+    );
+    return {
+      started: true,
       pid: child.pid,
-      token: lockRes.token,
-      startedAt: startedAt,
       model: space.model,
       space: space.hash,
-      done: 0,
-      total: 0,
-    });
-    return { started: true, pid: child.pid, model: space.model, space: space.hash };
+      shard: shard ? shard.label : null,
+    };
   } catch (e) {
-    releaseEmbedLock(ctx, lockRes.token);
+    releaseEmbedLock(ctx, lockRes.token, shard);
     return { started: false, reason: (e && e.message) || String(e) };
   }
 }
@@ -856,16 +1264,24 @@ function splitLong(text) {
 // that keeps it in the message text) is kept — an error string or a path is exactly what someone
 // searches for — but only its head, labelled, so one `cat` cannot fill several chunks with bytes
 // nobody meant to search. The full text stays in the transcript and every export.
+function maskMainSecrets(text) {
+  return _secretscan.maskSecrets(text, { marker: _secretscan.SECRET_MARKER });
+}
+
 function chunkBody(m, maskFn) {
   const raw = String(m.text || '').trim();
-  if (!raw) return { text: '', masked: false, modelMasked: false };
+  if (!raw) return { text: '', masked: false, modelMasked: false, secretsMasked: 0 };
   const maskedRes = maskFn ? maskFn(raw) : { text: raw, count: 0 };
-  const body = maskedRes.text;
+  const secRes = maskMainSecrets(maskedRes.text);
+  const body = secRes.text;
   const masked = maskedRes.count > 0;
   const modelMasked = (maskedRes.modelCount || 0) > 0;
-  if (!body || m.machine !== true) return { text: body, masked: masked, modelMasked: modelMasked };
+  const secretsMasked = secRes.count || 0;
+  if (!body || m.machine !== true) {
+    return { text: body, masked: masked, modelMasked: modelMasked, secretsMasked: secretsMasked };
+  }
   const head = body.length > MACHINE_CAP ? body.slice(0, MACHINE_CAP).trimEnd() + ' …' : body;
-  return { text: 'Tool output: ' + head, masked: masked, modelMasked: modelMasked };
+  return { text: 'Tool output: ' + head, masked: masked, modelMasked: modelMasked, secretsMasked: secretsMasked };
 }
 
 function chunkConversation(conv, opts) {
@@ -875,8 +1291,10 @@ function chunkConversation(conv, opts) {
   const labelOf = (role) => (role === 'assistant' ? 'Assistant: ' : role === 'user' ? 'User: ' : '');
   const turns = [];
   let cur = null;
+  let secretsMasked = 0;
   for (const m of conv.messages || []) {
     const res = chunkBody(m, (maskOf && maskOf.get(m)) || maskFn);
+    secretsMasked += res.secretsMasked || 0;
     if (!res.text) continue;
     const text = labelOf(m.role) + res.text;
     // A user message always starts a turn; so does any message with no turn open (a transcript
@@ -961,6 +1379,7 @@ function chunkConversation(conv, opts) {
   });
   Object.defineProperty(mapped, 'maskedChunks', { value: maskedChunks, enumerable: false });
   Object.defineProperty(mapped, 'modelMaskedChunks', { value: modelMaskedChunks, enumerable: false });
+  Object.defineProperty(mapped, 'secretsMasked', { value: secretsMasked, enumerable: false });
   return mapped;
 }
 
@@ -1178,27 +1597,109 @@ function isLoopback(url) {
   }
 }
 
-function spaceOf(opts, ctx) {
-  const env = (ctx && ctx.env) || process.env || {};
-  const url = (opts && opts.url) || env.KEYFLIP_EMBED_URL || _embed.defaultUrl();
-  const model = (opts && opts.model) || env.KEYFLIP_EMBED_MODEL || _embed.defaultModel();
+function cfgGet(ctx, key, fallback) {
+  if (!ctx || !ctx.configDir) return fallback;
+  try {
+    return _config.get(ctx, key);
+  } catch {
+    return fallback;
+  }
+}
+
+function queryInstructionFor(ctx, model, opts) {
+  if (opts && typeof opts.queryInstruction === 'string' && opts.queryInstruction.length > 0) {
+    return opts.queryInstruction;
+  }
+  const cfgInst = cfgGet(ctx, 'conv.queryInstruction', '');
+  if (typeof cfgInst === 'string' && cfgInst.length > 0) return cfgInst;
+  if (String(model || '').indexOf('Qwen3-VL-Embedding') !== -1) return DEFAULT_QWEN_QUERY_INSTRUCTION;
+  return '';
+}
+
+function spaceHashFor(url, model, dims) {
+  const hashInput =
+    dims > 0 ? String(url) + '\0' + String(model) + '\0' + String(dims) : String(url) + '\0' + String(model);
+  return crypto.createHash('sha1').update(hashInput).digest('hex').slice(0, 16);
+}
+
+function hostOfUrl(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return 'invalid';
+  }
+}
+
+function buildSpaceOf(ctx, opts) {
+  const hasCtxEnv = !!(ctx && ctx.env);
+  const env = hasCtxEnv ? ctx.env : process.env || {};
+  const url =
+    (opts && opts.url) ||
+    env.KEYFLIP_EMBED_URL ||
+    cfgGet(ctx, 'conv.embedUrl', '') ||
+    (hasCtxEnv ? _embed.DEFAULT_URL : _embed.defaultUrl());
+  const model =
+    (opts && opts.model) ||
+    env.KEYFLIP_EMBED_MODEL ||
+    cfgGet(ctx, 'conv.embedModel', '') ||
+    (hasCtxEnv ? _embed.DEFAULT_MODEL : _embed.defaultModel());
+  const rawDims =
+    opts && typeof opts.dims === 'number'
+      ? opts.dims
+      : opts && typeof opts.dimensions === 'number'
+        ? opts.dimensions
+        : cfgGet(ctx, 'conv.embedDims', 0);
+  const dims = Number.isInteger(rawDims) && rawDims > 0 ? rawDims : 0;
   return {
-    hash: crypto
-      .createHash('sha1')
-      .update(url + '\0' + model)
-      .digest('hex')
-      .slice(0, 16),
+    hash: spaceHashFor(url, model, dims),
+    url: url,
     urlHash: crypto.createHash('sha1').update(url).digest('hex').slice(0, 12),
-    host: (function () {
-      try {
-        return new URL(url).host;
-      } catch {
-        return 'invalid';
-      }
-    })(),
+    host: hostOfUrl(url),
     model: model,
+    dims: dims,
     remote: !isLoopback(url),
+    queryInstruction: queryInstructionFor(ctx, model, opts),
   };
+}
+
+function spaceOf(opts, ctx) {
+  return buildSpaceOf(ctx, opts);
+}
+
+function legacySpaceHashOf(lctx, meta, fallbackMeta) {
+  if (meta && meta.embedding && meta.embedding.space) return meta.embedding.space;
+  if (meta && meta.sources) {
+    for (const id of Object.keys(meta.sources)) {
+      const s = meta.sources[id];
+      if (s && s.vec && s.vec.space) return s.vec.space;
+    }
+  }
+  if (fallbackMeta && fallbackMeta.embedding && fallbackMeta.embedding.space) return fallbackMeta.embedding.space;
+  return null;
+}
+
+function isLegacyBuildTarget(lctx, meta, space, fallbackMeta) {
+  if (fs.existsSync(spaceVecPath(lctx, space.hash))) return false;
+  const leg = legacySpaceHashOf(lctx, meta, fallbackMeta);
+  return !leg || leg === space.hash;
+}
+
+function resolveLegacySpaceUrl(emb, buildSpace) {
+  if (emb && emb.url) return emb.url;
+  if (emb && buildSpace && emb.space === buildSpace.hash && buildSpace.url) return buildSpace.url;
+  const model = (emb && emb.model) || _embed.DEFAULT_MODEL;
+  const dims = (emb && emb.dims) || 0;
+  const candidates = [_embed.DEFAULT_URL];
+  if (emb && emb.host && emb.host !== 'invalid') {
+    candidates.push('http://' + emb.host + '/api/embed', 'https://' + emb.host + '/api/embed');
+  }
+  for (const cand of candidates) {
+    if (emb && emb.space && spaceHashFor(cand, model, dims) === emb.space) return cand;
+  }
+  if (emb && emb.host && emb.host !== 'invalid') {
+    return (emb.remote ? 'https://' : 'http://') + emb.host + '/api/embed';
+  }
+  return _embed.DEFAULT_URL;
 }
 
 function safeForEmbedding(text, space) {
@@ -1318,6 +1819,37 @@ function vectorFileOk(ctx, id, vec) {
   }
 }
 
+function spaceVectorFileOk(lctx, hash, id, row, dtype) {
+  if (!row || !row.dim || !row.count) return false;
+  const bpe = dtype === 'f16' ? 2 : 4;
+  try {
+    const sz = fs.statSync(spaceVectorPath(lctx, hash, id, dtype)).size;
+    return dtype === 'f16' ? sz >= row.dim * row.count * bpe : sz === row.dim * row.count * bpe;
+  } catch {
+    return false;
+  }
+}
+
+function loadSpaceVectors(lctx, hash, id, row, dtype) {
+  if (!row || !row.dim || !row.count) return null;
+  const file = spaceVectorPath(lctx, hash, id, dtype);
+  if (dtype === 'f16') {
+    let buf;
+    try {
+      buf = fs.readFileSync(file);
+    } catch {
+      return null;
+    }
+    if (buf.length < row.dim * row.count * 2) return null;
+    return decodeF16(buf.subarray(0, row.dim * row.count * 2));
+  }
+  const buf = readVectorFile(file, row.dim, row.count);
+  if (!buf) return null;
+  return buf.byteOffset % 4 === 0
+    ? new Float32Array(buf.buffer, buf.byteOffset, row.dim * row.count)
+    : new Float32Array(buf);
+}
+
 async function pauseAtLeast(ms) {
   const wallStart = Date.now();
   const monoTarget = performance.now() + ms;
@@ -1335,12 +1867,139 @@ function embedPauseOf(opts) {
   return opts && opts.embedPauseMs > 0 ? Math.max(0, Math.min(60000, Math.floor(Number(opts.embedPauseMs)))) : 0;
 }
 
-async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
+async function verifySameSpace(sampleTexts, space, opts) {
+  if (!sampleTexts || !sampleTexts.length) {
+    return { ok: true, samples: 0, minCosine: 1, meanCosine: 1, threshold: SAME_SPACE_MIN_COSINE };
+  }
+  const refOpts = {
+    url: space.url,
+    model: space.model,
+    post: opts && opts.post,
+    timeoutMs: opts && opts.timeoutMs,
+  };
+  if (space.dims > 0) refOpts.dimensions = space.dims;
+  const trOpts = {
+    url: opts.embedUrl,
+    model: space.model,
+    post: opts && opts.post,
+    timeoutMs: opts && opts.timeoutMs,
+  };
+  if (space.dims > 0) trOpts.dimensions = space.dims;
+
+  let refVecs;
+  try {
+    refVecs = await _embed.embed(sampleTexts, refOpts);
+  } catch (e) {
+    return {
+      ok: false,
+      reason: 'space-unreachable',
+      samples: sampleTexts.length,
+      error:
+        'same-space check failed: space URL (' + space.url + ') is not reachable: ' + ((e && e.message) || String(e)),
+    };
+  }
+  if (!Array.isArray(refVecs) || refVecs.length !== sampleTexts.length) {
+    return {
+      ok: false,
+      reason: 'space-unreachable',
+      samples: sampleTexts.length,
+      error: 'same-space check failed: space URL returned unexpected vector count',
+    };
+  }
+
+  let trVecs;
+  try {
+    trVecs = await _embed.embed(sampleTexts, trOpts);
+  } catch (e) {
+    return {
+      ok: false,
+      reason: 'transport-error',
+      samples: sampleTexts.length,
+      error:
+        'same-space check failed: transport URL (' + opts.embedUrl + ') failed: ' + ((e && e.message) || String(e)),
+    };
+  }
+  if (!Array.isArray(trVecs) || trVecs.length !== sampleTexts.length) {
+    return {
+      ok: false,
+      reason: 'transport-error',
+      samples: sampleTexts.length,
+      error: 'same-space check failed: transport URL returned unexpected vector count',
+    };
+  }
+
+  let minCosine = Infinity;
+  let sumCosine = 0;
+  for (let i = 0; i < sampleTexts.length; i++) {
+    const a = refVecs[i];
+    const b = trVecs[i];
+    if (!Array.isArray(a) || !a.length || !Array.isArray(b) || !b.length) {
+      return {
+        ok: false,
+        reason: 'empty-vector',
+        samples: sampleTexts.length,
+        error: 'same-space check failed: empty vector returned for sample ' + i,
+      };
+    }
+    if (a.length !== b.length) {
+      return {
+        ok: false,
+        reason: 'dim-mismatch',
+        samples: sampleTexts.length,
+        refDim: a.length,
+        transportDim: b.length,
+        error: 'same-space check failed: dimension mismatch (transport ' + b.length + ' vs space ' + a.length + ')',
+      };
+    }
+    const c = _embed.cosine(a, b);
+    if (!Number.isFinite(c)) {
+      return {
+        ok: false,
+        reason: 'non-finite',
+        samples: sampleTexts.length,
+        error: 'same-space check failed: non-finite cosine for sample ' + i,
+      };
+    }
+    if (c < minCosine) minCosine = c;
+    sumCosine += c;
+  }
+  const meanCosine = sumCosine / sampleTexts.length;
+  if (minCosine < SAME_SPACE_MIN_COSINE) {
+    return {
+      ok: false,
+      reason: 'cosine-too-low',
+      samples: sampleTexts.length,
+      minCosine: minCosine,
+      meanCosine: meanCosine,
+      threshold: SAME_SPACE_MIN_COSINE,
+      error:
+        'same-space check failed: min cosine ' +
+        minCosine.toFixed(6) +
+        ' < ' +
+        SAME_SPACE_MIN_COSINE +
+        ' across ' +
+        sampleTexts.length +
+        ' sample chunk(s)',
+    };
+  }
+  return {
+    ok: true,
+    samples: sampleTexts.length,
+    minCosine: minCosine,
+    meanCosine: meanCosine,
+    threshold: SAME_SPACE_MIN_COSINE,
+  };
+}
+
+async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, target) {
   // A source with no chunks on disk has nothing to embed. Never record it as vectorized:
   // doing so used to leave a 0-byte vector file and a meta row claiming "embedded", which
   // hid the real problem (missing/torn chunk file) behind a healthy-looking count.
   if (!chunks.length) return null;
-  const file = vectorPath(ctx, id);
+  const isLegacy = !target || target.isLegacy !== false;
+  const spaceHash = isLegacy ? null : target.spaceHash || space.hash;
+  if (!isLegacy) ensureSpaceDirs(ctx, spaceHash);
+  const file = isLegacy ? vectorPath(ctx, id) : spaceVectorPath(ctx, spaceHash, id, 'f32');
   const slotBufs = new Array(chunks.length);
   const needIndices = [];
   let dim = (prev && prev.vec && prev.vec.dim) || 0;
@@ -1400,21 +2059,33 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
     phase: 'embed',
     message: 'embedding paused (keyflip conv index --resume)',
   });
+  const holdFiles = opts && opts.holdFiles;
+  const embedUrl = opts && opts.embedUrl ? validateEmbedUrl(opts.embedUrl) : null;
+  const transportSpace = embedUrl ? Object.assign({}, space, { remote: space.remote || !isLoopback(embedUrl) }) : space;
+  const docEmbedOpts = {
+    url: embedUrl || space.url,
+    model: space.model,
+    post: opts && opts.post,
+    timeoutMs: opts && opts.timeoutMs,
+  };
+  if (space.dims > 0) docEmbedOpts.dimensions = space.dims;
   const fresh = [];
   for (let i = 0; i < need.length; i += batchSize) {
     if (guard) guard.assertOk();
-    if (embedPaused(ctx)) throw new GuardStop(pausedStop());
+    if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
     if (pacer) await pacer.beforeBatch();
-    if (embedPaused(ctx)) throw new GuardStop(pausedStop());
-    const batch = need.slice(i, i + batchSize).map((c) => safeForEmbedding(c.text, space).slice(0, EMBED_MAX_CHARS));
+    if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
+    const batch = need
+      .slice(i, i + batchSize)
+      .map((c) => safeForEmbedding(c.text, transportSpace).slice(0, EMBED_MAX_CHARS));
     // A flaky local endpoint (busy model, restarted Ollama) must cost a retry, not the whole
     // run: embedSource throws only after 3 tries, and the caller skips just this source.
     let got = null;
     let lastErr = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
-      if (embedPaused(ctx)) throw new GuardStop(pausedStop());
+      if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
       try {
-        got = await _embed.embed(batch, opts);
+        got = await _embed.embed(batch, docEmbedOpts);
         lastErr = null;
         break;
       } catch (e) {
@@ -1434,14 +2105,19 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
         throw new Error('embedding dimension changed mid-build (' + v.length + ' vs ' + dim + ')');
       fresh.push(v);
     });
-    recordEmbedBatch(ctx, batch.length, opts && typeof opts.clock === 'function' ? opts.clock() : Date.now());
+    recordEmbedBatch(
+      ctx,
+      batch.length,
+      opts && typeof opts.clock === 'function' ? opts.clock() : Date.now(),
+      isLegacy ? null : spaceHash,
+    );
     if (opts && opts.onProgress)
       opts.onProgress({
         phase: 'embed-chunks',
         done: reusedCount + Math.min(i + batchSize, need.length),
         total: chunks.length,
       });
-    if (pauseMs > 0 && !embedPaused(ctx)) await pauseAtLeast(pauseMs);
+    if (pauseMs > 0 && !embedPaused(ctx, holdFiles)) await pauseAtLeast(pauseMs);
   }
   if (!dim || fresh.length !== needIndices.length) return null;
   const outBuf = Buffer.alloc(chunks.length * dim * 4);
@@ -1473,7 +2149,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer) {
 // Rebuild a conversation from the stored row and chunk text, for a source whose file is gone.
 // Lossy by nature (chunks hold turns, tool results are not indexed, profanity stays masked), so
 // the result carries `fromIndex: true` and every renderer says "shown from the index".
-function loadFromIndex(ctx, id) {
+function loadFromIndex(ctx, id, opts) {
   const meta = readMeta(ctx);
   const row = meta && meta.sources && meta.sources[id];
   if (!row) {
@@ -1547,7 +2223,9 @@ function loadFromIndex(ctx, id) {
   ['parentId', 'account', 'accountSource', 'accountConfidence', 'accountWhy', 'parserAccount'].forEach((k) => {
     if (row[k] != null) conv[k] = row[k];
   });
-  return conv;
+  const masked = _convmask.maskConversation(conv);
+  if (opts && opts.stats) opts.stats.masked = (opts.stats.masked || 0) + masked.count;
+  return masked.conv;
 }
 
 // The only way to remove an indexed conversation on purpose. Without `confirm` it changes
@@ -1597,6 +2275,7 @@ function forget(ctx, ref, opts) {
     e.code = 'CONV_INDEX_BUSY';
     throw e;
   }
+  dropSourceVectorsAllSpaces(ctx, id);
   plan.removed = true;
   return plan;
 }
@@ -1953,7 +2632,13 @@ function makeLoadPacer(ctx, opts, guard, pauseMs) {
       ? Number(opts.embedGateEveryS)
       : Number(_config.get(ctx, 'conv.embedGateEveryS'));
   const gateEveryMs = Math.round(gateEveryS * 1000);
-  const runGate = !gateCmd ? null : typeof opts.gateRun === 'function' ? opts.gateRun : inTestProcess() ? null : spawnGateCmd;
+  const runGate = !gateCmd
+    ? null
+    : typeof opts.gateRun === 'function'
+      ? opts.gateRun
+      : inTestProcess()
+        ? null
+        : spawnGateCmd;
   const limit = factor * cores;
   const baseMs = pauseMs > 0 ? pauseMs : LOAD_FALLBACK_BASE_MS;
   let step = 0; // consecutive batches that met a load above the limit
@@ -1963,6 +2648,7 @@ function makeLoadPacer(ctx, opts, guard, pauseMs) {
   let lastGateCheckAt = null;
   let gateWarned = false;
   const warnings = [];
+  const holdFiles = opts.holdFiles;
 
   function logLine(line) {
     if (guard && typeof guard.log === 'function') {
@@ -2013,7 +2699,7 @@ function makeLoadPacer(ctx, opts, guard, pauseMs) {
       await pauseAtLeast(chunk);
       left -= chunk;
       guard.assertOk();
-      if (embedPaused(ctx)) throw new GuardStop(pausedStop());
+      if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
     }
   }
 
@@ -2025,7 +2711,7 @@ function makeLoadPacer(ctx, opts, guard, pauseMs) {
     let lastWaitReason = null;
     for (;;) {
       guard.assertOk();
-      if (embedPaused(ctx)) throw new GuardStop(pausedStop());
+      if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
       let res = null;
       try {
         res = await runGate(gateCmd);
@@ -2033,7 +2719,7 @@ function makeLoadPacer(ctx, opts, guard, pauseMs) {
         res = { code: null, stderr: '', error: e, timedOut: false };
       }
       guard.assertOk();
-      if (embedPaused(ctx)) throw new GuardStop(pausedStop());
+      if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
       const code = res && typeof res.code === 'number' ? res.code : null;
       const failed = !!(res && (res.timedOut || res.error)) || (code !== 0 && code !== 1);
       if (code === 0 && !failed) {
@@ -2053,7 +2739,7 @@ function makeLoadPacer(ctx, opts, guard, pauseMs) {
         }
         await sleepGate(gateEveryMs);
         guard.assertOk();
-        if (embedPaused(ctx)) throw new GuardStop(pausedStop());
+        if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
         continue;
       }
       lastGateCheckAt = clock();
@@ -2319,14 +3005,57 @@ async function build(ctx, opts) {
   if (opts.embedOnly && opts.embed === false) {
     throw new Error('--embed-only cannot be combined with --no-embed');
   }
-  let buildLock = acquireBuildLock(ctx);
-  // A `--background` worker is spawned by a run that still holds the lock for a moment: wait for the parent
-  // to let go (up to 15 s) instead of doing nothing.
-  for (let i = 0; i < 30 && !buildLock.acquired && buildLock.holder && buildLock.holder.pid === process.ppid; i++) {
-    await new Promise(function (r) {
-      setTimeout(r, 500);
-    });
+  const shard = parseShard(opts.shard);
+  const embedUrl = validateEmbedUrl(opts.embedUrl);
+  const holdFiles = normalizeHoldFiles(opts.holdFiles);
+  if ((shard || embedUrl) && !opts.embedOnly) {
+    throw new Error('--embed-url and --shard require --embed-only');
+  }
+  opts = Object.assign({}, opts, { shard: shard, embedUrl: embedUrl, holdFiles: holdFiles });
+  let buildLock = null;
+  if (opts.embedOnly && shard) {
+    const holder = peekLiveBuildLock(ctx);
+    if (holder) {
+      return {
+        ok: true,
+        busy: true,
+        busyPid: holder.pid || null,
+        busyStartedAt: holder.startedAt || null,
+        message: 'another conv index run is in progress (pid ' + (holder.pid || '?') + '); this one did nothing',
+        candidateSources: 0,
+        totalCandidates: 0,
+        truncated: 0,
+        indexed: 0,
+        reused: 0,
+        changed: 0,
+        removed: 0,
+        skipped: 0,
+        empty: 0,
+        live: 0,
+        rechunk: 0,
+        duplicates: 0,
+        duplicateIds: [],
+        errors: [],
+        warnings: [],
+        deferred: 0,
+        deferredReasons: {},
+        deferredSources: [],
+        embedded: 0,
+        embedding: null,
+        secretsMasked: 0,
+      };
+    }
+    buildLock = { acquired: true, owned: false, token: null };
+  } else {
     buildLock = acquireBuildLock(ctx);
+    // A `--background` worker is spawned by a run that still holds the lock for a moment: wait for the parent
+    // to let go (up to 15 s) instead of doing nothing.
+    for (let i = 0; i < 30 && !buildLock.acquired && buildLock.holder && buildLock.holder.pid === process.ppid; i++) {
+      await new Promise(function (r) {
+        setTimeout(r, 500);
+      });
+      buildLock = acquireBuildLock(ctx);
+    }
   }
   if (!buildLock.acquired) {
     const holder = buildLock.holder || {};
@@ -2357,6 +3086,7 @@ async function build(ctx, opts) {
       deferredSources: [],
       embedded: 0,
       embedding: null,
+      secretsMasked: 0,
     };
   }
   const box = {};
@@ -2402,6 +3132,7 @@ async function runEmbedPhase({
   next,
   baselineSources,
   space,
+  isLegacy,
   guard,
   pacer,
   report,
@@ -2412,29 +3143,58 @@ async function runEmbedPhase({
 }) {
   let didEmbedPass = false;
   let embedBaseline = null;
+  const shard = opts && opts.shard ? parseShard(opts.shard) : null;
+  const embedUrl = opts && opts.embedUrl ? validateEmbedUrl(opts.embedUrl) : null;
+  const holdFiles = normalizeHoldFiles(opts && opts.holdFiles);
   report.embedding = {
     space: space.hash,
     model: space.model,
     host: space.host,
     remote: space.remote,
+    dims: space.dims || 0,
+    isLegacy: !!isLegacy,
+    shard: shard ? shard.label : null,
     error: null,
     sources: 0,
     chunks: 0,
     reembeddedChunks: 0,
     remainingSources: 0,
   };
+  const spaceDoc = isLegacy ? null : readSpaceVec(ctx, space.hash);
+  const spaceRows = spaceDoc && spaceDoc.rows ? spaceDoc.rows : Object.create(null);
+  const pendingSpaceUpdates = new Map();
+  function flushSpaceUpdates() {
+    if (isLegacy || !pendingSpaceUpdates.size) return true;
+    const ok = writeSpaceVec(ctx, space.hash, space, pendingSpaceUpdates, {
+      timeoutMs: opts.metaLockTimeoutMs,
+    });
+    if (ok) pendingSpaceUpdates.clear();
+    return ok;
+  }
   // Normal builds embed newest first so active chats become searchable right away; `--embed-only`
   // works through existing pending rows oldest first.
   const candidates = Object.keys(next)
     .filter((id) => {
       const entry = next[id];
       if (!entry) return false;
+      if (shard && !sourceInShard(id, shard)) return false;
       if (oldestFirst) {
         if (!(entry.chunks > 0)) return false;
         if (opts.apps && opts.apps.length && !matchesApps(entry, opts.apps)) return false;
       }
-      const needVec = !entry.vec || entry.vec.space !== space.hash || entry.vec.count !== entry.chunks;
-      return needVec || !vectorFileOk(ctx, id, entry.vec);
+      if (isLegacy) {
+        const needVec = !entry.vec || entry.vec.space !== space.hash || entry.vec.count !== entry.chunks;
+        return needVec || !vectorFileOk(ctx, id, entry.vec);
+      }
+      const sRow = spaceRows[id];
+      const hashesOk =
+        sRow &&
+        Array.isArray(sRow.chunkHashes) &&
+        Array.isArray(entry.chunkHashes) &&
+        sRow.chunkHashes.length === entry.chunkHashes.length &&
+        sRow.chunkHashes.every((h, idx) => h === entry.chunkHashes[idx]);
+      const needVec = !sRow || sRow.count !== entry.chunks || !hashesOk;
+      return needVec || !spaceVectorFileOk(ctx, space.hash, id, sRow, 'f32');
     })
     .sort((a, b) => {
       if (oldestFirst) {
@@ -2449,183 +3209,310 @@ async function runEmbedPhase({
   const toEmbed = candidates.slice(0, maxEmbed);
   report.embedding.remainingSources = Math.max(0, candidates.length - toEmbed.length);
 
-  if (embedPaused(ctx)) {
-    releaseEmbedLock(ctx);
+  if (embedPaused(ctx, holdFiles)) {
+    releaseEmbedLock(ctx, null, shard);
     report.embedding.paused = true;
+    const heldBy = activeHoldFile(holdFiles);
+    if (heldBy) report.embedding.holdFile = heldBy;
     report.embedding.remainingSources = candidates.length;
-    guard.log('embedding paused (keyflip conv index --resume)');
+    guard.log(heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)');
   } else {
     const lockStartedAt = (ctx.now && ctx.now()) || new Date().toISOString();
     const lockRes =
       toEmbed.length > 0
-        ? acquireEmbedLock(ctx, {
-            pid: process.pid,
-            startedAt: lockStartedAt,
-            model: space.model,
-            space: space.hash,
-            done: 0,
-            total: candidates.length,
-          })
+        ? acquireEmbedLock(
+            ctx,
+            {
+              pid: process.pid,
+              startedAt: lockStartedAt,
+              model: space.model,
+              space: space.hash,
+              shard: shard ? { k: shard.k, n: shard.n } : null,
+              done: 0,
+              total: candidates.length,
+            },
+            shard,
+          )
         : { acquired: false, skipped: true };
     if (toEmbed.length > 0 && !lockRes.acquired) {
-      // Another embed writer (background worker or concurrent tick) holds embed.lock:
+      // Another embed writer (background worker or concurrent tick) holds a conflicting lock:
       // do not duplicate embedding work, and never overwrite or delete its lock.
       report.embedding.busy = true;
       report.embedding.busyPid = (lockRes.holder && lockRes.holder.pid) || null;
+      if (lockRes.reason) report.embedding.busyReason = lockRes.reason;
       report.embedding.remainingSources = candidates.length;
     } else if (toEmbed.length > 0) {
-      didEmbedPass = true;
-      embedBaseline = new Map();
-      Object.keys(baselineSources || {}).forEach((id) => {
-        const s = baselineSources[id];
-        if (s) embedBaseline.set(id, String(s.hash || '') + ':' + String(s.chunkBytes || 0));
-      });
-      let embedDone = 0;
-      let consecutiveFails = 0;
-      let sinceFlush = 0;
-      let lastFlushMs = Date.now();
-      guard.log('embed start: ' + toEmbed.length + ' of ' + candidates.length + ' conversations');
-      try {
-        for (const id of toEmbed) {
-          if (embedPaused(ctx)) {
-            report.embedding.paused = true;
-            report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
-            guard.log('embedding paused (keyflip conv index --resume)');
-            break;
+      let preflightOk = true;
+      if (embedUrl) {
+        const transportSpace = Object.assign({}, space, { remote: space.remote || !isLoopback(embedUrl) });
+        const sampleTexts = [];
+        for (let si = 0; si < toEmbed.length && sampleTexts.length < SAME_SPACE_SAMPLE_MAX; si++) {
+          const chs = readChunks(chunkPath(ctx, toEmbed[si]));
+          for (let ci = 0; ci < chs.length && sampleTexts.length < SAME_SPACE_SAMPLE_MAX; ci++) {
+            const t = chs[ci] && typeof chs[ci].text === 'string' ? chs[ci].text : '';
+            if (t) sampleTexts.push(safeForEmbedding(t, transportSpace).slice(0, EMBED_MAX_CHARS));
           }
-          const entry = next[id];
-          embedDone++;
-          guard.step('embed', embedDone, toEmbed.length);
-          const embedHalt = guard.check();
-          if (embedHalt) {
-            report.stopped = embedHalt;
-            guard.log(embedHalt.message);
-            break;
-          }
-          if (opts.onProgress) opts.onProgress({ phase: 'embed', done: embedDone, total: toEmbed.length, id: id });
-          const chunks = readChunks(chunkPath(ctx, id));
-          const diskHashes = chunks.map((c) => c.h);
-          const hashesMatch =
-            chunks.length === (entry.chunks || 0) &&
-            Array.isArray(entry.chunkHashes) &&
-            entry.chunkHashes.length === diskHashes.length &&
-            diskHashes.every((h, idx) => h === entry.chunkHashes[idx]);
-          // Metadata must never outrun the disk. A missing/torn chunk file — or a chunk file
-          // rewritten by a concurrent lexical build while this embed pass was running — must
-          // reconcile to the actual chunks on disk before embedding.
-          if (!hashesMatch) {
-            const diskMeta = readMeta(ctx);
-            const diskEntry = diskMeta && diskMeta.sources && diskMeta.sources[id];
-            if (diskEntry && diskEntry.hash && diskEntry.hash !== entry.hash) {
-              // A concurrent lexical build updated this conversation on disk: adopt its row
-              // and skip embedding stale hashes so prefix reuse can never mismatch.
-              next[id] = diskEntry;
-              continue;
+        }
+        const check = await verifySameSpace(sampleTexts, space, Object.assign({}, opts, { embedUrl: embedUrl }));
+        report.embedding.sameSpaceCheck = check;
+        if (!check.ok) {
+          preflightOk = false;
+          report.ok = false;
+          report.embedding.error = check.error;
+          report.embedding.remainingSources = candidates.length;
+          guard.log(check.error);
+          releaseEmbedLock(ctx, lockRes.token, shard);
+        } else if (check.samples > 0) {
+          guard.log(
+            'same-space check passed (' + check.samples + ' chunks, min cosine ' + check.minCosine.toFixed(6) + ')',
+          );
+        }
+      }
+      if (preflightOk) {
+        didEmbedPass = true;
+        embedBaseline = new Map();
+        Object.keys(baselineSources || {}).forEach((id) => {
+          const s = baselineSources[id];
+          if (s) embedBaseline.set(id, String(s.hash || '') + ':' + String(s.chunkBytes || 0));
+        });
+        let embedDone = 0;
+        let consecutiveFails = 0;
+        let sinceFlush = 0;
+        let lastFlushMs = Date.now();
+        let lastLockMs = Date.now();
+        const ckSourcesCfg = cfgNumber(ctx, opts.embedCheckpointSources, 'conv.embedCheckpointSources');
+        const ckSecCfg = cfgNumber(ctx, opts.embedCheckpointSec, 'conv.embedCheckpointSec');
+        const ckSources = Number.isFinite(ckSourcesCfg) && ckSourcesCfg >= 1 ? Math.floor(ckSourcesCfg) : 200;
+        const ckMs = (Number.isFinite(ckSecCfg) && ckSecCfg >= 1 ? ckSecCfg : 300) * 1000;
+        guard.log(
+          'embed start' +
+            (shard ? ' [shard ' + shard.label + ']' : '') +
+            ': ' +
+            toEmbed.length +
+            ' of ' +
+            candidates.length +
+            ' conversations',
+        );
+        try {
+          for (const id of toEmbed) {
+            if (embedPaused(ctx, holdFiles)) {
+              report.embedding.paused = true;
+              const heldBy = activeHoldFile(holdFiles);
+              if (heldBy) report.embedding.holdFile = heldBy;
+              report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+              guard.log(
+                heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)',
+              );
+              break;
             }
-            entry.chunks = chunks.length;
-            entry.chunkHashes = diskHashes;
-            entry.hash = null;
-            entry.vec = null;
-            try {
-              fs.rmSync(vectorPath(ctx, id), { force: true }); // stale: it described other chunks
-            } catch {
-              /* best-effort */
+            if (opts.embedOnly && shard) {
+              const buildHolder = peekLiveBuildLock(ctx);
+              if (buildHolder) {
+                report.stopped = {
+                  reason: 'build-lock',
+                  message: 'yielding to conv index build/rescrub (pid ' + buildHolder.pid + ')',
+                };
+                guard.log(report.stopped.message);
+                break;
+              }
             }
-            if (chunks.length) writeTokens(ctx, id, chunks);
-            else dropTokens(ctx, id);
-            report.rechunk = (report.rechunk || 0) + 1;
-          }
-          try {
-            const prev = Object.assign({}, entry, {
-              vec: entry._oldVec || entry.vec,
-              chunkHashes: entry._oldHashes || entry.chunkHashes,
-            });
-            const vec = await embedSource(ctx, id, chunks, prev, space, opts, guard, pacer);
-            if (vec) {
-              const newlyEmbedded = typeof vec._embeddedChunks === 'number' ? vec._embeddedChunks : chunks.length;
-              delete vec._embeddedChunks;
-              // Re-check that a concurrent lexical build did not rewrite the chunk file while
-              // the HTTP embedding call was awaiting. If the chunk hashes on disk changed mid-call,
-              // discard this vector so it is never paired with mismatched chunkHashes.
-              const afterChunks = readChunks(chunkPath(ctx, id));
-              const stillMatches =
-                afterChunks.length === diskHashes.length && afterChunks.every((c, idx) => c.h === diskHashes[idx]);
-              if (!stillMatches) {
+            const entry = next[id];
+            embedDone++;
+            guard.step('embed', embedDone, toEmbed.length);
+            const embedHalt = guard.check();
+            if (embedHalt) {
+              report.stopped = embedHalt;
+              guard.log(embedHalt.message);
+              break;
+            }
+            if (opts.onProgress) opts.onProgress({ phase: 'embed', done: embedDone, total: toEmbed.length, id: id });
+            const chunks = readChunks(chunkPath(ctx, id));
+            const diskHashes = chunks.map((c) => c.h);
+            const hashesMatch =
+              chunks.length === (entry.chunks || 0) &&
+              Array.isArray(entry.chunkHashes) &&
+              entry.chunkHashes.length === diskHashes.length &&
+              diskHashes.every((h, idx) => h === entry.chunkHashes[idx]);
+            // Metadata must never outrun the disk. A missing/torn chunk file — or a chunk file
+            // rewritten by a concurrent lexical build while this embed pass was running — must
+            // reconcile to the actual chunks on disk before embedding.
+            if (!hashesMatch) {
+              const diskMeta = readMeta(ctx);
+              const diskEntry = diskMeta && diskMeta.sources && diskMeta.sources[id];
+              if (diskEntry && diskEntry.hash && diskEntry.hash !== entry.hash) {
+                // A concurrent lexical build updated this conversation on disk: adopt its row
+                // and skip embedding stale hashes so prefix reuse can never mismatch.
+                next[id] = diskEntry;
+                continue;
+              }
+              entry.chunks = chunks.length;
+              entry.chunkHashes = diskHashes;
+              entry.hash = null;
+              if (isLegacy) {
+                entry.vec = null;
                 try {
-                  fs.rmSync(vectorPath(ctx, id), { force: true });
+                  fs.rmSync(vectorPath(ctx, id), { force: true }); // stale: it described other chunks
                 } catch {
                   /* best-effort */
                 }
-                const diskMeta = readMeta(ctx);
-                if (diskMeta && diskMeta.sources && diskMeta.sources[id]) {
-                  next[id] = diskMeta.sources[id];
-                } else {
-                  entry.vec = null;
-                }
-                continue;
-              }
-              entry.vec = vec;
-              report.embedded++;
-              report.embedding.sources++;
-              report.embedding.chunks += chunks.length;
-              report.embedding.reembeddedChunks += newlyEmbedded;
-              sinceFlush++;
-              const nowMs = Date.now();
-              if (sinceFlush >= EMBED_CHECKPOINT_SOURCES || nowMs - lastFlushMs >= EMBED_CHECKPOINT_MS) {
-                writeMeta(ctx, snapshotMeta(), {
-                  checkpoint: true,
-                  baseline: embedBaseline,
-                  removedIds: removedIds,
-                  metaLockTimeoutMs: opts.metaLockTimeoutMs,
-                });
-                writeEmbedLock(ctx, {
-                  pid: process.pid,
-                  token: lockRes.token,
-                  startedAt: lockStartedAt,
-                  model: space.model,
-                  space: space.hash,
-                  done: embedDone,
-                  total: candidates.length,
-                });
-                sinceFlush = 0;
-                lastFlushMs = nowMs;
-              }
-            }
-          } catch (e) {
-            if (e instanceof GuardStop) {
-              if (e.stop && e.stop.reason === 'paused') {
-                report.embedding.paused = true;
-                report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
-                guard.log(e.stop.message);
               } else {
-                report.stopped = e.stop;
-                guard.log(e.stop.message);
+                try {
+                  fs.rmSync(spaceVectorPath(ctx, space.hash, id, 'f32'), { force: true });
+                } catch {
+                  /* best-effort */
+                }
+                delete spaceRows[id];
+                pendingSpaceUpdates.set(id, null);
               }
-              break;
+              if (chunks.length) writeTokens(ctx, id, chunks);
+              else dropTokens(ctx, id);
+              report.rechunk = (report.rechunk || 0) + 1;
             }
-            // One unreadable source must not abandon the sources behind it. Only a streak of
-            // consecutive failures means the endpoint is down: then stop hammering it.
-            consecutiveFails++;
-            report.embedding.errors = (report.embedding.errors || 0) + 1;
-            report.embedding.error = (e && e.message) || String(e);
-            report.ok = false; // embedding is incomplete even if the chunks are fine
-            if (consecutiveFails >= 3) break; // the endpoint is down: stop hammering it
-            continue;
+            try {
+              const sRow = isLegacy ? null : spaceRows[id];
+              const prev = isLegacy
+                ? Object.assign({}, entry, {
+                    vec: entry._oldVec || entry.vec,
+                    chunkHashes: entry._oldHashes || entry.chunkHashes,
+                  })
+                : {
+                    vec: sRow ? { space: space.hash, dim: sRow.dim, count: sRow.count } : null,
+                    chunkHashes: sRow ? sRow.chunkHashes : null,
+                  };
+              const vec = await embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, {
+                isLegacy: isLegacy,
+                spaceHash: space.hash,
+              });
+              if (vec) {
+                const newlyEmbedded = typeof vec._embeddedChunks === 'number' ? vec._embeddedChunks : chunks.length;
+                delete vec._embeddedChunks;
+                // Re-check that a concurrent lexical build did not rewrite the chunk file while
+                // the HTTP embedding call was awaiting. If the chunk hashes on disk changed mid-call,
+                // discard this vector so it is never paired with mismatched chunkHashes.
+                const afterChunks = readChunks(chunkPath(ctx, id));
+                const stillMatches =
+                  afterChunks.length === diskHashes.length && afterChunks.every((c, idx) => c.h === diskHashes[idx]);
+                if (!stillMatches) {
+                  if (isLegacy) {
+                    try {
+                      fs.rmSync(vectorPath(ctx, id), { force: true });
+                    } catch {
+                      /* best-effort */
+                    }
+                    const diskMeta = readMeta(ctx);
+                    if (diskMeta && diskMeta.sources && diskMeta.sources[id]) {
+                      next[id] = diskMeta.sources[id];
+                    } else {
+                      entry.vec = null;
+                    }
+                  } else {
+                    try {
+                      fs.rmSync(spaceVectorPath(ctx, space.hash, id, 'f32'), { force: true });
+                    } catch {
+                      /* best-effort */
+                    }
+                  }
+                  continue;
+                }
+                if (isLegacy) {
+                  entry.vec = vec;
+                } else {
+                  const spaceRow = {
+                    dim: vec.dim,
+                    count: vec.count,
+                    chunkHashes: diskHashes,
+                    at: (ctx.now && ctx.now()) || new Date().toISOString(),
+                  };
+                  spaceRows[id] = spaceRow;
+                  pendingSpaceUpdates.set(id, spaceRow);
+                }
+                report.embedded++;
+                report.embedding.sources++;
+                report.embedding.chunks += chunks.length;
+                report.embedding.reembeddedChunks += newlyEmbedded;
+                sinceFlush++;
+                let flushed = false;
+                if (sinceFlush >= ckSources || Date.now() - lastFlushMs >= ckMs) {
+                  if (isLegacy) {
+                    writeMeta(ctx, snapshotMeta(), {
+                      checkpoint: true,
+                      baseline: embedBaseline,
+                      removedIds: removedIds,
+                      shard: shard,
+                      metaLockTimeoutMs: opts.metaLockTimeoutMs,
+                    });
+                  } else {
+                    flushSpaceUpdates();
+                  }
+                  if (opts.onCheckpoint) opts.onCheckpoint(); // test seam: runs as part of the write
+                  sinceFlush = 0;
+                  // Count the interval from the END of the write: a write slower than the interval must not make
+                  // the very next conversation due again (that rewrote meta.json after every conversation).
+                  lastFlushMs = Date.now();
+                  flushed = true;
+                }
+                if (flushed || Date.now() - lastLockMs >= EMBED_LOCK_REFRESH_MS) {
+                  writeEmbedLock(
+                    ctx,
+                    {
+                      pid: process.pid,
+                      token: lockRes.token,
+                      startedAt: lockStartedAt,
+                      model: space.model,
+                      space: space.hash,
+                      shard: shard ? { k: shard.k, n: shard.n } : null,
+                      done: embedDone,
+                      total: candidates.length,
+                    },
+                    shard,
+                  );
+                  lastLockMs = Date.now();
+                }
+              }
+            } catch (e) {
+              if (e instanceof GuardStop) {
+                if (e.stop && e.stop.reason === 'paused') {
+                  report.embedding.paused = true;
+                  const heldBy = activeHoldFile(holdFiles);
+                  if (heldBy) report.embedding.holdFile = heldBy;
+                  report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+                  guard.log(e.stop.message);
+                } else {
+                  report.stopped = e.stop;
+                  guard.log(e.stop.message);
+                }
+                break;
+              }
+              // One unreadable source must not abandon the sources behind it. Only a streak of
+              // consecutive failures means the endpoint is down: then stop hammering it.
+              consecutiveFails++;
+              report.embedding.errors = (report.embedding.errors || 0) + 1;
+              report.embedding.error = (e && e.message) || String(e);
+              report.ok = false; // embedding is incomplete even if the chunks are fine
+              if (consecutiveFails >= 3) break; // the endpoint is down: stop hammering it
+              continue;
+            }
+            consecutiveFails = 0;
           }
-          consecutiveFails = 0;
+        } finally {
+          if (!isLegacy && pendingSpaceUpdates.size && !flushSpaceUpdates()) {
+            report.ok = false;
+            const lockErr = 'vec.json write skipped (vec.lock busy)';
+            report.errors.push({ path: spaceVecPath(ctx, space.hash), app: 'conv-index', error: lockErr });
+            if (report.embedding && !report.embedding.error) report.embedding.error = lockErr;
+          }
+          releaseEmbedLock(ctx, lockRes.token, shard);
         }
-      } finally {
-        releaseEmbedLock(ctx, lockRes.token);
-      }
-      if (!report.embedding.paused) {
-        report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+        if (!report.embedding.paused) {
+          report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+        }
       }
     }
   }
   if (report.embedding && report.embedding.paused && typeof writeScanPaused === 'function') {
     writeScanPaused();
   }
-  return { didEmbedPass: didEmbedPass, embedBaseline: embedBaseline };
+  return { didEmbedPass: didEmbedPass, embedBaseline: embedBaseline, isLegacy: isLegacy };
 }
 
 async function buildRun(ctx, opts, box) {
@@ -2686,6 +3573,7 @@ async function buildRun(ctx, opts, box) {
         embedded: 0,
         embedding: null,
         backgroundEmbed: bg,
+        secretsMasked: 0,
       };
       if (bg && bg.paused) {
         const st = status(ctx, opts);
@@ -2738,6 +3626,7 @@ async function buildRun(ctx, opts, box) {
       profanityModel: _profanity.normalizeModelId(_config.get(ctx, 'conv.profanityModel')),
       profanityMasked: meta ? countProfanityMasked(meta.sources) : 0,
       profanityModelMasked: meta ? countProfanityModelMasked(meta.sources) : 0,
+      secretsMasked: 0,
       stats: (meta && meta.stats) || emptyMeta().stats,
     };
     box.report = report;
@@ -2766,18 +3655,22 @@ async function buildRun(ctx, opts, box) {
     Object.keys(meta.sources).forEach((id) => {
       if (meta.sources[id]) next[id] = Object.assign({}, meta.sources[id]);
     });
+    const isLegacy = isLegacyBuildTarget(ctx, meta, space);
     const removedIds = new Set();
     const snapshotMeta = () => ({
       schemaVersion: SCHEMA_VERSION,
       builtAt: meta.builtAt || (ctx.now && ctx.now()) || new Date().toISOString(),
-      embedding: report.embedding
-        ? {
-            space: report.embedding.space,
-            model: report.embedding.model,
-            host: report.embedding.host,
-            remote: report.embedding.remote,
-          }
-        : meta.embedding || null,
+      embedding:
+        isLegacy && report.embedding
+          ? {
+              space: report.embedding.space,
+              model: report.embedding.model,
+              host: report.embedding.host,
+              remote: report.embedding.remote,
+              url: space.url,
+              dims: space.dims || 0,
+            }
+          : meta.embedding || null,
       candidateSources: meta.candidateSources != null ? meta.candidateSources : Object.keys(next).length,
       truncated: meta.truncated || 0,
       profanitySig: meta.profanitySig || null,
@@ -2794,6 +3687,7 @@ async function buildRun(ctx, opts, box) {
       next: next,
       baselineSources: meta.sources,
       space: space,
+      isLegacy: isLegacy,
       guard: guard,
       pacer: pacer,
       report: report,
@@ -2813,11 +3707,12 @@ async function buildRun(ctx, opts, box) {
       delete next[id]._oldVec;
     });
     const built = snapshotMeta();
-    if (didEmbedPass) {
+    if (didEmbedPass && isLegacy) {
       const finalWrote = writeMeta(ctx, built, {
         checkpoint: true,
         baseline: embedBaseline,
         removedIds: removedIds,
+        shard: opts.shard || null,
         metaLockTimeoutMs: opts.metaLockTimeoutMs,
       });
       if (!finalWrote) {
@@ -3055,6 +3950,7 @@ async function buildRun(ctx, opts, box) {
     profanityModel: activeModelId,
     profanityMasked: 0,
     profanityModelMasked: 0,
+    secretsMasked: 0,
   };
   box.report = report;
   const cappedWarning = (file, app, count) => ({
@@ -3144,7 +4040,8 @@ async function buildRun(ctx, opts, box) {
       next[prev.id] = Object.assign({}, prev, accounts.fields(prev));
     }
   }
-  const space = wantEmbed ? spaceOf(opts, ctx) : null;
+  const space = wantEmbed ? buildSpaceOf(ctx, opts) : null;
+  const isLegacy = space ? isLegacyBuildTarget(ctx, meta, space) : false;
   if (pacer) guard.setNote(pacer.note);
   if (wantEmbed && opts.background) {
     // Write lexical chunks synchronously first, then kick off a detached background worker to
@@ -3464,12 +4361,13 @@ async function buildRun(ctx, opts, box) {
           pendingEnsureTokens.push(id);
           continue;
         }
-        const reusedTitle =
+        const rawReusedTitle =
           had && had.title != null
             ? had.title
             : profanityMask && conv.title
               ? profanityMask(conv.title).text
               : conv.title;
+        const reusedTitle = rawReusedTitle ? maskMainSecrets(rawReusedTitle).text : rawReusedTitle;
         if (!opts.force && !rebuildProfanity && hadSigOk && sameEntry && had.hash === conv.hash) {
           next[id] = Object.assign(
             {},
@@ -3510,7 +4408,8 @@ async function buildRun(ctx, opts, box) {
         const prepared = profanityFilterObj ? await prepareMasks(profanityFilterObj, conv, !!activeClassifier) : null;
         const convMask = prepared ? prepared.mask : profanityMask;
         const titleMask = prepared ? prepared.title : profanityMask;
-        const maskedTitle = titleMask && conv.title ? titleMask(conv.title).text : conv.title;
+        const rawMaskedTitle = titleMask && conv.title ? titleMask(conv.title).text : conv.title;
+        const maskedTitle = rawMaskedTitle ? maskMainSecrets(rawMaskedTitle).text : rawMaskedTitle;
         const chunks = chunkConversation(conv, prepared && prepared.of ? { maskOf: prepared.of } : { mask: convMask });
         if (!chunks.length) {
           report.empty++;
@@ -3606,6 +4505,7 @@ async function buildRun(ctx, opts, box) {
         if (live) report.live++;
         report.profanityMasked += maskedChunks;
         report.profanityModelMasked += modelMaskedChunks;
+        report.secretsMasked += chunks.secretsMasked || 0;
         sinceScanFlush++;
         if (sinceScanFlush >= scanFlushSources || Date.now() - lastScanFlushMs >= SCAN_FLUSH_MS) flushScan();
       } catch (e) {
@@ -3881,14 +4781,17 @@ async function buildRun(ctx, opts, box) {
     return {
       schemaVersion: SCHEMA_VERSION,
       builtAt: (ctx.now && ctx.now()) || new Date().toISOString(),
-      embedding: report.embedding
-        ? {
-            space: report.embedding.space,
-            model: report.embedding.model,
-            host: report.embedding.host,
-            remote: report.embedding.remote,
-          }
-        : meta.embedding || null,
+      embedding:
+        isLegacy && report.embedding
+          ? {
+              space: report.embedding.space,
+              model: report.embedding.model,
+              host: report.embedding.host,
+              remote: report.embedding.remote,
+              url: space.url,
+              dims: space.dims || 0,
+            }
+          : meta.embedding || null,
       candidateSources:
         !(opts.apps && opts.apps.length) && !opts.limitSources
           ? sources.length
@@ -3937,7 +4840,15 @@ async function buildRun(ctx, opts, box) {
     metaLockTimeoutMs: opts.metaLockTimeoutMs,
   });
   // The ledger of what was put off goes to disk with the index it describes (a failed commit keeps the old one).
-  if (initialWrote) writeScanState(ctx, scanState);
+  if (initialWrote) {
+    writeScanState(ctx, scanState);
+    for (const id of pendingDeletes) {
+      if (!next[id]) dropSourceVectorsAllSpaces(ctx, id);
+    }
+    for (const id of pendingBlankIds) {
+      dropSourceVectorsAllSpaces(ctx, id);
+    }
+  }
   if (!initialWrote) {
     cleanupStagedFiles();
     report.ok = false;
@@ -3961,6 +4872,7 @@ async function buildRun(ctx, opts, box) {
       next: next,
       baselineSources: initialMeta.sources,
       space: space,
+      isLegacy: isLegacy,
       guard: guard,
       pacer: pacer,
       report: report,
@@ -3981,7 +4893,7 @@ async function buildRun(ctx, opts, box) {
   });
 
   const built = snapshotMeta();
-  if (didEmbedPass) {
+  if (didEmbedPass && isLegacy) {
     const finalWrote = writeMeta(ctx, built, {
       checkpoint: true,
       baseline: embedBaseline,
@@ -4062,6 +4974,99 @@ function rawStoredPath(rctx) {
 function rawLockPath(rctx) {
   return path.join(dirOf(rctx), 'build.lock');
 }
+function rawShardSliceLockPath(rctx, shard) {
+  const s = parseShard(shard);
+  return path.join(dirOf(rctx), 'build.shard-' + s.k + 'of' + s.n + '.lock');
+}
+function listRawShardSliceLocks(rctx) {
+  let names = [];
+  try {
+    names = fs.readdirSync(dirOf(rctx));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    const m = /^build\.shard-(\d+)of(\d+)\.lock$/.exec(name);
+    if (!m) continue;
+    const file = path.join(dirOf(rctx), name);
+    let rawText = null;
+    let data = null;
+    try {
+      rawText = fs.readFileSync(file, 'utf8');
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
+    out.push({ file: file, name: name, rawText: rawText, data: data });
+  }
+  return out;
+}
+function rawBuildLockState(rctx) {
+  let cur = null;
+  try {
+    cur = JSON.parse(fs.readFileSync(rawLockPath(rctx), 'utf8'));
+  } catch {
+    cur = null;
+  }
+  const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
+  const live = !!(cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS);
+  return { live: live, exclusive: live && cur.purpose !== 'embed-raw', data: cur };
+}
+function acquireRawShardSliceLock(rctx, shard) {
+  const s = parseShard(shard);
+  const file = rawShardSliceLockPath(rctx, s);
+  const token = makeLockToken();
+  const payload = {
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    token: token,
+    purpose: 'embed-raw',
+    shard: s.label,
+  };
+  const body = JSON.stringify(payload) + '\n';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (rawBuildLockState(rctx).live) return null;
+    try {
+      const fd = fs.openSync(file, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, body, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      // Dekker re-check: if a raw build/rescrub claimed raw/build.lock concurrently, yield immediately.
+      if (rawBuildLockState(rctx).live) {
+        releaseRawShardSliceLock(rctx, s, token);
+        return null;
+      }
+      return token;
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') throw e;
+      let rawText = null;
+      let cur = null;
+      try {
+        rawText = fs.readFileSync(file, 'utf8');
+        cur = JSON.parse(rawText);
+      } catch {
+        cur = null;
+      }
+      const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
+      if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS) return null;
+      if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) return null;
+    }
+  }
+  return null;
+}
+function releaseRawShardSliceLock(rctx, shard, token) {
+  const file = rawShardSliceLockPath(rctx, shard);
+  try {
+    const rawText = fs.readFileSync(file, 'utf8');
+    const cur = JSON.parse(rawText);
+    if (cur && cur.token === token) reclaimLockFile(file, rawText);
+  } catch {
+    /* gone already */
+  }
+}
 
 function sleepSync(ms) {
   try {
@@ -4071,14 +5076,7 @@ function sleepSync(ms) {
   }
 }
 
-function privateDir(dir) {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    fs.chmodSync(dir, 0o700);
-  } catch {
-    /* best-effort (Windows) */
-  }
-}
+// privateDir is defined above with the space/lock helpers.
 
 function fileSize(file) {
   try {
@@ -4105,7 +5103,28 @@ function acquireRawLock(rctx, opts) {
       const fd = fs.openSync(file, 'wx', 0o600);
       fs.writeFileSync(fd, body, 'utf8');
       fs.closeSync(fd);
-      return token;
+      // Wait for any live raw shard embedding slice locks to yield before returning the exclusive raw lock.
+      for (;;) {
+        let liveShard = false;
+        for (const entry of listRawShardSliceLocks(rctx)) {
+          const cur = entry.data;
+          const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
+          if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS && cur.pid !== process.pid) {
+            liveShard = true;
+            break;
+          }
+          if (!cur || !pidAlive(cur.pid) || age >= RAW_LOCK_STALE_MS) {
+            reclaimLockFile(entry.file, entry.rawText === null ? undefined : entry.rawText);
+          }
+        }
+        if (!liveShard) return token;
+        if (Date.now() < waitUntil) {
+          sleepSync(RAW_LOCK_POLL_MS);
+          continue;
+        }
+        releaseRawLock(rctx, token);
+        return null;
+      }
     } catch (e) {
       if (!e || e.code !== 'EEXIST') throw e;
       let rawText = null;
@@ -4304,6 +5323,7 @@ function rawOpen(ctx, rctx, t, env) {
     // writing again every item this conversation owned. Its vectors described the old files: they go too.
     rewritable = owned;
     for (const f of [cFile, tFile, vFile, xFile]) fs.rmSync(f, { force: true });
+    dropSourceVectorsAllSpaces(rctx, id);
   }
   const vocab = new Set();
   if (base.chunks) {
@@ -4807,42 +5827,438 @@ async function buildRaw(ctx, a) {
   return out;
 }
 
-// What `conv status` says about the raw layer; null before the first raw build. `space` (the active embedding
-// space) decides which raw vectors count as current (FAB-2914 D3).
-function rawStatus(ctx, space) {
+function dirFilesBytes(dir) {
+  let total = 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const e of entries) {
+    if (!e.isFile()) continue;
+    try {
+      total += fs.statSync(path.join(dir, e.name)).size;
+    } catch {
+      /* best-effort */
+    }
+  }
+  return total;
+}
+
+function spaceDiskBytes(lctx, hash) {
+  let total = dirFilesBytes(spaceVectorsDir(lctx, hash));
+  for (const f of [spaceVecPath(lctx, hash), spaceRatePath(lctx, hash), spaceRawJournalPath(lctx, hash)]) {
+    try {
+      total += fs.statSync(f).size;
+    } catch {
+      /* optional file */
+    }
+  }
+  return total;
+}
+
+function inspectLayerSpaces(lctx, meta, buildSpace, opts) {
+  opts = opts || {};
+  const isRaw = opts.layer === 'raw';
+  const includeBytes = opts.includeBytes !== false;
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const sources = (meta && meta.sources) || {};
+  const sourceIds = Object.keys(sources);
+  let totalChunks = 0;
+  let totalBytes = 0;
+  for (const id of sourceIds) {
+    const s = sources[id];
+    totalChunks += (s && s.chunks) || 0;
+    totalBytes += (s && s.bytes) || 0;
+  }
+
+  function pendingFor(coveredById) {
+    let pendingSources = 0;
+    let pendingChunks = 0;
+    let pendingTokensEstimate = 0;
+    for (const id of sourceIds) {
+      const s = sources[id];
+      const n = (s && s.chunks) || 0;
+      const cov = coveredById.get(id) || 0;
+      const missing = Math.max(0, n - cov);
+      if (missing > 0) {
+        pendingSources++;
+        pendingChunks += missing;
+        const sb = isRaw ? s.chunkBytes || 0 : s.bytes || 0;
+        const pb = cov === 0 ? sb : n > 0 ? Math.round((sb * missing) / n) : 0;
+        pendingTokensEstimate += isRaw ? Math.ceil(pb / 4) : Math.max(missing, Math.ceil(pb / 4));
+      }
+    }
+    return { pendingSources, pendingChunks, pendingTokensEstimate };
+  }
+
+  const list = [];
+  const byHash = new Map();
+  let legacyEntry = null;
+  let staleLegacySources = 0;
+  let staleLegacyChunks = 0;
+  let staleLegacyModel = null;
+
+  // 1) Legacy store (`vectors/` + `meta.sources[id].vec`)
+  const legEmb = meta && meta.embedding && meta.embedding.space ? meta.embedding : null;
+  const legJournal = isRaw ? readRawJournal(lctx) : null;
+  let legSources = 0;
+  let legChunks = 0;
+  let legDim = 0;
+  let legVecBytes = 0;
+  let legFirstVec = null;
+  const legCov = new Map();
+  for (const id of sourceIds) {
+    const s = sources[id];
+    const n = (s && s.chunks) || 0;
+    if (isRaw) {
+      const v = legJournal && legJournal.has(id) ? legJournal.get(id) : s && s.vec;
+      if (v && v.dtype === 'f16' && v.dim) {
+        if (!legEmb || v.space === legEmb.space) {
+          const cov = Math.min(n, v.count || 0);
+          legSources++;
+          legChunks += cov;
+          legCov.set(id, cov);
+          if (!legDim) legDim = v.dim;
+          legVecBytes += (v.count || 0) * v.dim * 2;
+          if (!legFirstVec) legFirstVec = v;
+        } else {
+          staleLegacySources++;
+          staleLegacyChunks += v.count || 0;
+          if (!staleLegacyModel && v.model) staleLegacyModel = v.model;
+        }
+      }
+    } else if (s && s.vec && vectorFileOk(lctx, id, s.vec)) {
+      if (!legEmb || s.vec.space === legEmb.space) {
+        const cov = Math.min(n, s.vec.count || 0);
+        legSources++;
+        legChunks += s.vec.count || 0;
+        legCov.set(id, cov);
+        if (!legDim) legDim = s.vec.dim || 0;
+        legVecBytes += (s.vec.count || 0) * (s.vec.dim || 0) * 4;
+        if (!legFirstVec) legFirstVec = s.vec;
+      } else {
+        staleLegacySources++;
+        staleLegacyChunks += s.vec.count || 0;
+        if (!staleLegacyModel && s.vec.model) staleLegacyModel = s.vec.model;
+      }
+    }
+  }
+  const legRef = legEmb || legFirstVec;
+  if (legRef) {
+    const legHash = legRef.space;
+    const legIsBuild = !!buildSpace && legHash === buildSpace.hash && !fs.existsSync(spaceVecPath(lctx, legHash));
+    const legUrl = resolveLegacySpaceUrl(legRef, legIsBuild ? buildSpace : null);
+    const legPend = pendingFor(legCov);
+    const legRate = !isRaw && legIsBuild ? readEmbedRate(lctx, nowMs, null) : 0;
+    let legEta = null;
+    if (legIsBuild && legPend.pendingChunks > 0 && legRate > 0) {
+      const etaMs = nowMs + Math.round((legPend.pendingChunks / legRate) * EMBED_RATE_WINDOW_MS);
+      if (Number.isFinite(etaMs) && etaMs < 8.64e15) legEta = new Date(etaMs).toISOString();
+    }
+    legacyEntry = {
+      space: legHash,
+      kind: 'legacy',
+      store: isRaw ? 'raw/vectors/' : 'vectors/',
+      model: legRef.model || (legIsBuild ? buildSpace.model : null),
+      host: legRef.host || hostOfUrl(legUrl),
+      url: legUrl,
+      remote: typeof legRef.remote === 'boolean' ? legRef.remote : !isLoopback(legUrl),
+      dims: legDim || legRef.dims || (legIsBuild ? buildSpace.dims : 0) || null,
+      requestedDims: legRef.dims || (legIsBuild ? buildSpace.dims : 0) || 0,
+      embeddedSources: legSources,
+      embeddedChunks: legChunks,
+      totalChunks: totalChunks,
+      coverage: totalChunks ? Math.round((legChunks / totalChunks) * 1000) / 10 : 0,
+      pendingSources: legPend.pendingSources,
+      pendingChunks: legPend.pendingChunks,
+      pendingTokensEstimate: legPend.pendingTokensEstimate,
+      bytes: includeBytes ? dirFilesBytes(vectorsDir(lctx)) : legVecBytes,
+      vectorBytes: legVecBytes,
+      isLegacy: true,
+      isBuild: legIsBuild,
+      ...(isRaw ? { dtype: 'f16' } : {}),
+    };
+    if (!isRaw && legIsBuild) {
+      legacyEntry.embedRate = legRate;
+      legacyEntry.embedEta = legEta;
+    }
+    list.push(legacyEntry);
+    byHash.set(legHash, legacyEntry);
+  }
+
+  // 2) Named per-space stores (`spaces/<hash16>/`)
+  for (const hash of listSpaceDirs(lctx)) {
+    const doc = readSpaceVec(lctx, hash);
+    const spJournal = isRaw ? readRawJournal(lctx, hash) : null;
+    if (!doc && (!spJournal || !spJournal.size)) continue;
+    const spRows = Object.assign(Object.create(null), (doc && doc.rows) || {});
+    if (spJournal) {
+      spJournal.forEach((v, id) => {
+        if (v) spRows[id] = v;
+        else delete spRows[id];
+      });
+    }
+    let spSources = 0;
+    let spChunks = 0;
+    let spDim = 0;
+    let spVecBytes = 0;
+    const spCov = new Map();
+    for (const id of sourceIds) {
+      const s = sources[id];
+      const n = (s && s.chunks) || 0;
+      const r = spRows[id];
+      if (!r || !r.dim) continue;
+      if (isRaw) {
+        const hasLive = spJournal && spJournal.has(id);
+        if (!hasLive && !spaceVectorFileOk(lctx, hash, id, r, 'f16')) continue;
+        const cov = Math.min(n, r.count || 0);
+        spSources++;
+        spChunks += cov;
+        spCov.set(id, cov);
+        if (!spDim) spDim = r.dim;
+        spVecBytes += (r.count || 0) * r.dim * 2;
+      } else {
+        if (!spaceVectorFileOk(lctx, hash, id, r, 'f32')) continue;
+        const hashesMatch =
+          Array.isArray(r.chunkHashes) &&
+          Array.isArray(s.chunkHashes) &&
+          r.chunkHashes.length === s.chunkHashes.length &&
+          r.chunkHashes.every((h, idx) => h === s.chunkHashes[idx]);
+        if (!hashesMatch) continue;
+        const cov = Math.min(n, r.count || 0);
+        spSources++;
+        spChunks += r.count || 0;
+        spCov.set(id, cov);
+        if (!spDim) spDim = r.dim;
+        spVecBytes += (r.count || 0) * r.dim * 4;
+      }
+    }
+    const isBuild = !!buildSpace && hash === buildSpace.hash;
+    const spUrl = (doc && doc.url) || (isBuild ? buildSpace.url : '');
+    const spModel = (doc && doc.model) || (isBuild ? buildSpace.model : null);
+    const spHost = (doc && doc.host) || (spUrl ? hostOfUrl(spUrl) : null);
+    const spPend = pendingFor(spCov);
+    const spRate = !isRaw && isBuild ? readEmbedRate(lctx, nowMs, hash) : 0;
+    let spEta = null;
+    if (isBuild && spPend.pendingChunks > 0 && spRate > 0) {
+      const etaMs = nowMs + Math.round((spPend.pendingChunks / spRate) * EMBED_RATE_WINDOW_MS);
+      if (Number.isFinite(etaMs) && etaMs < 8.64e15) spEta = new Date(etaMs).toISOString();
+    }
+    const entry = {
+      space: hash,
+      kind: 'space',
+      store: (isRaw ? 'raw/spaces/' : 'spaces/') + hash + '/',
+      model: spModel,
+      host: spHost,
+      url: spUrl,
+      remote: doc && typeof doc.remote === 'boolean' ? doc.remote : spUrl ? !isLoopback(spUrl) : false,
+      dims: spDim || (doc && doc.dims) || (isBuild ? buildSpace.dims : 0) || null,
+      requestedDims: (doc && doc.dims) || (isBuild ? buildSpace.dims : 0) || 0,
+      embeddedSources: spSources,
+      embeddedChunks: spChunks,
+      totalChunks: totalChunks,
+      coverage: totalChunks ? Math.round((spChunks / totalChunks) * 1000) / 10 : 0,
+      pendingSources: spPend.pendingSources,
+      pendingChunks: spPend.pendingChunks,
+      pendingTokensEstimate: spPend.pendingTokensEstimate,
+      bytes: includeBytes ? spaceDiskBytes(lctx, hash) : spVecBytes,
+      vectorBytes: spVecBytes,
+      isLegacy: false,
+      isBuild: isBuild,
+      ...(isRaw ? { dtype: 'f16' } : {}),
+    };
+    if (!isRaw && isBuild) {
+      entry.embedRate = spRate;
+      entry.embedEta = spEta;
+    }
+    list.push(entry);
+    byHash.set(hash, entry);
+  }
+
+  // 3) Include the configured build space if it has no files yet and another space exists (or caller asked).
+  let buildEntry = buildSpace ? byHash.get(buildSpace.hash) || null : null;
+  if (buildSpace && !buildEntry && (list.length > 0 || opts.includeEmptyBuild)) {
+    const emptyCov = new Map();
+    const pend = pendingFor(emptyCov);
+    const rate = !isRaw ? readEmbedRate(lctx, nowMs, legacyEntry ? buildSpace.hash : null) : 0;
+    let eta = null;
+    if (pend.pendingChunks > 0 && rate > 0) {
+      const etaMs = nowMs + Math.round((pend.pendingChunks / rate) * EMBED_RATE_WINDOW_MS);
+      if (Number.isFinite(etaMs) && etaMs < 8.64e15) eta = new Date(etaMs).toISOString();
+    }
+    buildEntry = {
+      space: buildSpace.hash,
+      kind: legacyEntry ? 'space' : 'legacy',
+      store: legacyEntry
+        ? (isRaw ? 'raw/spaces/' : 'spaces/') + buildSpace.hash + '/'
+        : isRaw
+          ? 'raw/vectors/'
+          : 'vectors/',
+      model: buildSpace.model,
+      host: buildSpace.host,
+      url: buildSpace.url,
+      remote: buildSpace.remote,
+      dims: buildSpace.dims || null,
+      requestedDims: buildSpace.dims || 0,
+      embeddedSources: 0,
+      embeddedChunks: 0,
+      totalChunks: totalChunks,
+      coverage: 0,
+      pendingSources: pend.pendingSources,
+      pendingChunks: pend.pendingChunks,
+      pendingTokensEstimate: pend.pendingTokensEstimate,
+      bytes: 0,
+      vectorBytes: 0,
+      isLegacy: !legacyEntry,
+      isBuild: true,
+      ...(isRaw ? { dtype: 'f16' } : { embedRate: rate, embedEta: eta }),
+    };
+    if (list.length > 0 || opts.includeEmptyBuild) {
+      list.push(buildEntry);
+      byHash.set(buildSpace.hash, buildEntry);
+    }
+  }
+
+  return {
+    legacy: legacyEntry,
+    build: buildEntry,
+    list: list,
+    totalChunks: totalChunks,
+    totalBytes: totalBytes,
+    totalSources: sourceIds.length,
+    staleLegacySources: staleLegacySources,
+    staleLegacyChunks: staleLegacyChunks,
+    staleLegacyModel: staleLegacyModel,
+  };
+}
+
+function resolveSearchSpace(ctx, opts) {
+  opts = opts || {};
+  const meta = readMeta(ctx);
+  const build = buildSpaceOf(ctx, opts);
+  const policy = opts.searchSpace || cfgGet(ctx, 'conv.searchSpace', 'auto');
+  if (!meta) {
+    return Object.assign({}, build, {
+      requestedDims: build.dims || 0,
+      isLegacy: true,
+      policy: policy,
+      embeddedChunks: 0,
+    });
+  }
+  const insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+  const leg = insp.legacy;
+  const bld = insp.build;
+  let picked = null;
+  if (leg && leg.space === build.hash) {
+    picked = Object.assign({}, leg, {
+      url: build.url,
+      model: build.model,
+      host: build.host,
+      remote: build.remote,
+      dims: leg.dims || build.dims || 0,
+      requestedDims: build.dims || 0,
+      isLegacy: true,
+    });
+  } else if (policy === 'legacy') {
+    picked = leg;
+  } else if (policy === 'build') {
+    picked =
+      bld ||
+      Object.assign({}, build, {
+        requestedDims: build.dims || 0,
+        isLegacy: !leg,
+        embeddedChunks: 0,
+      });
+  } else {
+    // 'auto': pick whichever store has more embedded main-layer chunks; ties go to legacy.
+    const legChunks = leg ? leg.embeddedChunks : 0;
+    const bldChunks = bld ? bld.embeddedChunks : 0;
+    if (bld && bldChunks > legChunks) {
+      picked = bld;
+    } else if (leg) {
+      picked = leg;
+    } else {
+      picked =
+        bld ||
+        Object.assign({}, build, {
+          requestedDims: build.dims || 0,
+          isLegacy: true,
+          embeddedChunks: 0,
+        });
+    }
+  }
+  if (!picked) return null;
+  const model = picked.model || build.model;
+  const url = picked.url || build.url;
+  return {
+    hash: picked.space || picked.hash || build.hash,
+    url: url,
+    host: picked.host || hostOfUrl(url),
+    model: model,
+    remote: typeof picked.remote === 'boolean' ? picked.remote : !isLoopback(url),
+    dims: picked.dims || 0,
+    requestedDims: picked.requestedDims || 0,
+    queryInstruction: queryInstructionFor(ctx, model, opts),
+    isLegacy: !!picked.isLegacy,
+    policy: policy,
+    embeddedChunks: picked.embeddedChunks || 0,
+  };
+}
+
+// What `conv status` says about the raw layer; null before the first raw build. `space` (the active build
+// embedding space) decides which raw vectors belong to the build space (FAB-2914 D3 / FAB-3634).
+function rawStatus(ctx, space, searchSpace) {
   const rctx = rawCtx(ctx);
   const meta = readMeta(rctx);
   if (!meta) return null;
-  // A running raw embedding commits meta.json every few minutes; its journal has the progress since.
-  const journal = readRawJournal(rctx);
+  const build = space || buildSpaceOf(ctx, {});
+  const insp = inspectLayerSpaces(rctx, meta, build, {
+    layer: 'raw',
+    includeBytes: true,
+    includeEmptyBuild: true,
+  });
   let items = 0;
   let owned = 0;
   let chars = 0;
   let redacted = 0;
-  let chunks = 0;
-  let vectorChunks = 0;
-  let vectorBytes = 0;
-  let pendingBytes = 0;
-  let model = null;
   Object.keys(meta.sources).forEach((id) => {
     const s = meta.sources[id];
     items += s.items || 0;
     owned += s.owned || 0;
     chars += s.chars || 0;
     redacted += s.redacted || 0;
-    const n = s.chunks || 0;
-    chunks += n;
-    let done = 0;
-    const v = journal.has(id) ? journal.get(id) : s.vec;
-    if (v && v.dtype === 'f16' && v.dim && (!space || v.space === space.hash)) {
-      done = Math.min(n, v.count || 0);
-      vectorBytes += (v.count || 0) * v.dim * 2;
-      if (!model && v.model) model = v.model;
-    }
-    vectorChunks += done;
-    if (n > done) pendingBytes += done ? Math.round(((s.chunkBytes || 0) * (n - done)) / n) : s.chunkBytes || 0;
   });
+  const activeRaw = insp.build;
+  const chunks = insp.totalChunks;
+  const vectorChunks = activeRaw ? activeRaw.embeddedChunks : 0;
+  const vectorBytes = activeRaw ? activeRaw.vectorBytes || 0 : 0;
+  const pendingChunks = Math.max(0, chunks - vectorChunks);
+  const pendingTokensEstimate = activeRaw ? activeRaw.pendingTokensEstimate : 0;
   const bg = backgroundStatus(rctx);
+  const shards = embedShardStatuses(rctx);
+  const activeSearchHash = searchSpace ? searchSpace.hash : null;
+  const rawAnyOnDisk = insp.list.some((sp) => sp.embeddedChunks > 0 || sp.bytes > 0) || !!meta.embedding;
+  const spacesOut = rawAnyOnDisk
+    ? insp.list.map((sp) => ({
+        space: sp.space,
+        kind: sp.kind,
+        store: sp.store,
+        dtype: 'f16',
+        model: sp.model,
+        host: sp.host,
+        dims: sp.dims,
+        embeddedSources: sp.embeddedSources,
+        embeddedChunks: sp.embeddedChunks,
+        totalChunks: sp.totalChunks,
+        coverage: sp.coverage,
+        bytes: sp.bytes,
+        isBuild: sp.isBuild,
+        isLegacy: sp.isLegacy,
+        searchActive: !!(activeSearchHash && sp.space === activeSearchHash),
+      }))
+    : [];
   return {
     dir: dirOf(rctx),
     builtAt: meta.builtAt || null,
@@ -4853,19 +6269,31 @@ function rawStatus(ctx, space) {
     owned: owned,
     chars: chars,
     redacted: redacted,
+    spaces: spacesOut,
     // FAB-2914 D3: the raw layer's own vectors (float16), filled by `conv index --embed-raw`.
     embedding: {
       dtype: 'f16',
-      model: model || (space ? space.model : null),
+      space: build.hash,
+      model: (activeRaw && activeRaw.model) || build.model,
+      host: (activeRaw && activeRaw.host) || build.host,
+      dims: (activeRaw && activeRaw.dims) || build.dims || null,
       chunks: chunks,
       vectorChunks: vectorChunks,
-      pendingChunks: chunks - vectorChunks,
-      // Chunk lines are JSON (text plus a few fields): ~4 bytes of a line per token is an upper bound.
-      pendingTokensEstimate: Math.ceil(pendingBytes / 4),
+      pendingChunks: pendingChunks,
+      pendingTokensEstimate: pendingTokensEstimate,
       coverage: chunks ? Math.round((vectorChunks / chunks) * 1000) / 10 : 0,
       vectorBytes: vectorBytes,
       paused: rawEmbedPaused(ctx),
-      running: bg.running ? { pid: bg.pid, startedAt: bg.startedAt, duty: bg.duty || null } : null,
+      running: bg.running
+        ? {
+            pid: bg.pid,
+            startedAt: bg.startedAt,
+            duty: bg.duty || null,
+            done: bg.done || 0,
+            total: bg.total || 0,
+          }
+        : null,
+      shards: shards,
       last: readRawEmbedState(ctx),
     },
   };
@@ -4905,11 +6333,11 @@ function rawEmbedPausePath(ctx) {
 function rawEmbedStatePath(ctx) {
   return path.join(dirOf(rawCtx(ctx)), 'embed-state.json');
 }
-function embedPaused(ctx) {
-  return fs.existsSync(embedPausePath(ctx)) || fs.existsSync(rawEmbedPausePath(ctx));
+function embedPaused(ctx, holdFiles) {
+  return fs.existsSync(embedPausePath(ctx)) || fs.existsSync(rawEmbedPausePath(ctx)) || !!activeHoldFile(holdFiles);
 }
-function rawEmbedPaused(ctx) {
-  return embedPaused(ctx);
+function rawEmbedPaused(ctx, holdFiles) {
+  return embedPaused(ctx, holdFiles);
 }
 
 // `conv index --pause` (on) / `--resume` (off): one flag for all GPU embedding (main and raw layers).
@@ -4935,17 +6363,48 @@ function rawEmbedPause(ctx, on) {
   return { paused: r.paused, changed: r.changed, file: rawEmbedPausePath(ctx), files: r.files };
 }
 
-function rawJournalPath(rctx) {
-  return path.join(dirOf(rctx), 'vectors.journal.json');
+function rawJournalPath(rctx, shard) {
+  const s = shard ? parseShard(shard) : null;
+  return path.join(dirOf(rctx), s ? 'vectors-' + s.k + 'of' + s.n + '.journal.json' : 'vectors.journal.json');
+}
+function listRawJournalPaths(rctx) {
+  const out = [rawJournalPath(rctx)];
+  try {
+    for (const name of fs.readdirSync(dirOf(rctx))) {
+      if (/^vectors-\d+of\d+\.journal\.json$/.test(name)) {
+        out.push(path.join(dirOf(rctx), name));
+      }
+    }
+  } catch {
+    /* best-effort */
+  }
+  return out;
 }
 // The raw vectors made since the last meta.json commit: id -> vec (null = dropped). Empty when there is none.
-function readRawJournal(rctx) {
+function readRawJournal(rctx, spaceHash, shard) {
   const out = new Map();
-  try {
-    const j = JSON.parse(fs.readFileSync(rawJournalPath(rctx), 'utf8'));
-    Object.keys((j && j.rows) || {}).forEach((id) => out.set(id, j.rows[id] || null));
-  } catch {
-    /* none, or torn: the vectors past the committed count are cut and made again */
+  const files = [];
+  if (shard) {
+    files.push(spaceHash ? spaceRawJournalPath(rctx, spaceHash, shard) : rawJournalPath(rctx, shard));
+  } else if (spaceHash) {
+    files.push(spaceRawJournalPath(rctx, spaceHash));
+    try {
+      for (const name of fs.readdirSync(spaceDir(rctx, spaceHash))) {
+        if (/^embed-\d+of\d+\.journal$/.test(name)) files.push(path.join(spaceDir(rctx, spaceHash), name));
+      }
+    } catch {
+      /* no space dir yet */
+    }
+  } else {
+    for (const f of listRawJournalPaths(rctx)) files.push(f);
+  }
+  for (const file of files) {
+    try {
+      const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+      Object.keys((j && j.rows) || {}).forEach((id) => out.set(id, j.rows[id] || null));
+    } catch {
+      /* none, or torn: the vectors past the committed count are cut and made again */
+    }
   }
   return out;
 }
@@ -5038,17 +6497,23 @@ async function embedRaw(ctx, opts) {
 
 async function embedRawRun(ctx, opts) {
   const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
+  const shard = parseShard(opts.shard);
+  const embedUrl = validateEmbedUrl(opts.embedUrl);
+  const holdFiles = normalizeHoldFiles(opts.holdFiles);
   const duty = rawDutyOf(opts.duty);
-  const space = spaceOf(opts, ctx);
+  const space = buildSpaceOf(ctx, opts);
   const rctx = rawCtx(ctx);
   const startedAt = clock();
   const report = {
     ok: true,
     layer: 'raw',
     duty: duty,
+    space: space.hash,
     model: space.model,
     host: space.host,
+    dims: space.dims || 0,
     dtype: 'f16',
+    shard: shard ? shard.label : null,
     embeddedChunks: 0,
     embeddedChars: 0,
     requests: 0,
@@ -5091,16 +6556,41 @@ async function embedRawRun(ctx, opts) {
     }
     return report;
   };
-  if (rawEmbedPaused(ctx)) {
+  if (rawEmbedPaused(ctx, holdFiles)) {
+    const heldBy = activeHoldFile(holdFiles);
     report.paused = true;
-    report.stopped = { reason: 'paused', message: 'paused (`keyflip conv index --resume` lifts it)' };
-    return end('raw embedding is paused: nothing sent (`keyflip conv index --resume` lifts it)');
+    if (heldBy) report.holdFile = heldBy;
+    report.stopped = {
+      reason: 'paused',
+      message: heldBy ? 'paused (hold file present)' : 'paused (`keyflip conv index --resume` lifts it)',
+    };
+    return end(
+      heldBy
+        ? 'raw embedding is paused (hold file present): nothing sent'
+        : 'raw embedding is paused: nothing sent (`keyflip conv index --resume` lifts it)',
+    );
   }
-  if (!readMeta(rctx)) {
+  const rawMetaInit = readMeta(rctx);
+  if (!rawMetaInit) {
     report.reason = 'no-raw-layer';
     return end('no raw layer yet: `keyflip conv index` fills it first');
   }
+  const isLegacy = isLegacyBuildTarget(rctx, rawMetaInit, space, readMeta(ctx));
+  report.isLegacy = isLegacy;
+  // conv.rawWaitsForMain (default on) or `--alongside-main` for one run: the raw layer may embed while the main
+  // layer still has pending chunks (separate locks and stores; the owner wants both layers at once).
+  const alongsideMain =
+    opts.alongsideMain === true ||
+    (opts.alongsideMain !== false &&
+      (function () {
+        try {
+          return _config.get(ctx, 'conv.rawWaitsForMain') === false;
+        } catch {
+          return false;
+        }
+      })());
   const mainFirst = function () {
+    if (alongsideMain) return null;
     const st = status(ctx, opts);
     if (!(st.pendingChunks > 0)) return null;
     return {
@@ -5120,23 +6610,29 @@ async function embedRawRun(ctx, opts) {
     report.waiting = waiting;
     return end(waiting.message);
   }
-  const runLock = acquireEmbedLock(rctx, {
-    pid: process.pid,
-    startedAt: new Date().toISOString(),
-    purpose: 'embed-raw',
-    model: space.model,
-    space: space.hash,
-    duty: duty,
-  });
+  const runLock = acquireEmbedLock(
+    rctx,
+    {
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+      purpose: 'embed-raw',
+      model: space.model,
+      space: space.hash,
+      shard: shard ? { k: shard.k, n: shard.n } : null,
+      duty: duty,
+    },
+    shard,
+  );
   if (!runLock.acquired) {
     report.busy = true;
     if (runLock.holder && runLock.holder.pid) report.busyPid = runLock.holder.pid;
+    if (runLock.reason) report.busyReason = runLock.reason;
     return end('another raw embedding is running' + (report.busyPid ? ' (pid ' + report.busyPid + ')' : ''));
   }
   const guard = makeRunGuard(opts);
   guard.start();
   const injectedSleep = typeof opts.sleep === 'function' ? opts.sleep : null;
-  const stopping = () => rawEmbedPaused(ctx) || !!guard.check();
+  const stopping = () => rawEmbedPaused(ctx, holdFiles) || !!guard.check();
   // A sleep the pause flag (or a guard stop) cuts short. An injected test sleep is called once with the whole span.
   const nap = async function (ms) {
     if (!(ms > 0) || stopping()) return;
@@ -5151,7 +6647,7 @@ async function embedRawRun(ctx, opts) {
   const pauseMs = embedPauseOf(opts);
   const pacer = makeLoadPacer(
     ctx,
-    Object.assign({}, opts, { sleep: nap }),
+    Object.assign({}, opts, { sleep: nap, holdFiles: holdFiles }),
     Object.assign({}, guard, {
       warn: function (msg) {
         (report.warnings = report.warnings || []).push({ app: 'embed-gate', error: msg });
@@ -5162,25 +6658,38 @@ async function embedRawRun(ctx, opts) {
   guard.setNote(pacer.note);
   const batchSize = opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
   const maxChunks = opts.maxChunks > 0 ? Math.floor(Number(opts.maxChunks)) : Infinity;
+  const lockRetryMs =
+    opts.lockRetryMs > 0
+      ? Math.min(RAW_EMBED_LOCK_RETRY_MS, Math.floor(Number(opts.lockRetryMs)))
+      : RAW_EMBED_LOCK_RETRY_MS;
   let rlock = null;
   let meta = null; // the raw meta.json as read, with this run's vector progress applied; kept between slices
   let metaSig = null; // meta.json's size and mtime when read or written here: another writer changes it
   let dirty = false;
   let sliceStart = 0;
   let lastCommit = clock();
+  let lastLockMs = clock();
   let lastMainCheck = clock();
+  let sameSpaceChecked = !embedUrl;
   let queue = [];
   let qi = 0;
   let total = 0;
   let done = 0;
   // Vector progress since the last commit (id -> vec, null = dropped), written to a small journal at every slice
-  // end and folded into meta.json only every RAW_EMBED_COMMIT_MS: meta.json is tens of MB on a real index, and
-  // rewriting it every slice for days would write hundreds of GB. A journal left by a run that died is read first.
-  const journal = readRawJournal(rctx);
-  const pausedStop = () => ({
-    reason: 'paused',
-    message: 'paused by `keyflip conv index --pause` at ' + done + '/' + total + ' raw chunks; `--resume` continues',
-  });
+  // end and folded into meta.json (legacy) or spaces/<hash>/vec.json (non-legacy) only every RAW_EMBED_COMMIT_MS.
+  const journalFile = isLegacy ? rawJournalPath(rctx, shard) : spaceRawJournalPath(rctx, space.hash, shard);
+  const journal = readRawJournal(rctx, isLegacy ? null : space.hash, shard);
+  let spaceRows = null;
+  const pausedStop = () => {
+    const heldBy = activeHoldFile(holdFiles);
+    if (heldBy) report.holdFile = heldBy;
+    return {
+      reason: 'paused',
+      message: heldBy
+        ? 'paused by hold file at ' + done + '/' + total + ' raw chunks'
+        : 'paused by `keyflip conv index --pause` at ' + done + '/' + total + ' raw chunks; `--resume` continues',
+    };
+  };
   const sigOf = function () {
     try {
       const st = fs.statSync(metaPath(rctx));
@@ -5193,52 +6702,79 @@ async function embedRawRun(ctx, opts) {
     if (!journal.size) return;
     const obj = {};
     journal.forEach((v, id) => (obj[id] = v));
-    _fsutil.atomicWrite(rawJournalPath(rctx), JSON.stringify({ space: space.hash, rows: obj }) + '\n', 0o600);
+    if (!isLegacy) ensureSpaceDirs(rctx, space.hash);
+    _fsutil.atomicWrite(journalFile, JSON.stringify({ space: space.hash, rows: obj }) + '\n', 0o600);
   };
   const commit = function () {
     if (!dirty || !meta) return true;
-    meta.embedding = {
-      space: space.hash,
-      model: space.model,
-      host: space.host,
-      remote: space.remote,
-      dtype: 'f16',
-    };
-    if (!writeMeta(rctx, meta, { metaLockTimeoutMs: opts.metaLockTimeoutMs })) return false;
-    metaSig = sigOf();
-    fs.rmSync(rawJournalPath(rctx), { force: true });
+    if (isLegacy) {
+      meta.embedding = {
+        space: space.hash,
+        model: space.model,
+        host: space.host,
+        remote: space.remote,
+        url: space.url,
+        dims: space.dims || 0,
+        dtype: 'f16',
+      };
+      if (!writeMeta(rctx, meta, { metaLockTimeoutMs: opts.metaLockTimeoutMs, shard: shard })) return false;
+      metaSig = sigOf();
+    } else {
+      const ok = writeSpaceVec(rctx, space.hash, Object.assign({}, space, { dtype: 'f16' }), journal, {
+        timeoutMs: opts.metaLockTimeoutMs,
+      });
+      if (!ok) return false;
+    }
+    fs.rmSync(journalFile, { force: true });
     journal.clear();
     dirty = false;
     lastCommit = clock();
     report.commits = (report.commits || 0) + 1;
     return true;
   };
-  // The end of a slice: progress to the journal (and every RAW_EMBED_COMMIT_MS, or at the end, into meta.json),
+  // The end of a slice: progress to the journal (and every RAW_EMBED_COMMIT_MS, or at the end, into meta/vec.json),
   // then the raw build lock is let go.
   const letGo = function (final) {
     if (!rlock) return;
     try {
       saveJournal();
       if (dirty && (final || clock() - lastCommit >= RAW_EMBED_COMMIT_MS) && !commit()) {
-        report.error = report.error || 'raw meta.json write skipped (meta.lock busy); progress kept in the journal';
+        report.error =
+          report.error ||
+          (isLegacy ? 'raw meta.json' : 'raw space vec.json') +
+            ' write skipped (lock busy); progress kept in the journal';
       }
     } finally {
-      releaseRawLock(rctx, rlock);
+      if (shard) releaseRawShardSliceLock(rctx, shard, rlock);
+      else releaseRawLock(rctx, rlock);
       rlock = null;
     }
   };
   const setVec = function (id, vec) {
-    const s = meta.sources[id];
-    if (vec) s.vec = vec;
-    else delete s.vec;
+    if (isLegacy) {
+      const s = meta.sources[id];
+      if (vec) s.vec = vec;
+      else delete s.vec;
+    } else if (spaceRows) {
+      if (vec) spaceRows[id] = vec;
+      else delete spaceRows[id];
+    }
     journal.set(id, vec);
     dirty = true;
   };
   // One row's state for this slice: its vectors checked against the disk, the extra cut, a lost file started over.
   const rowState = function (id) {
     const s = meta.sources[id];
-    const xf = rawVectorPath(rctx, id);
-    let v = s.vec && s.vec.dtype === 'f16' && s.vec.space === space.hash && s.vec.dim ? s.vec : null;
+    const xf = isLegacy ? rawVectorPath(rctx, id) : spaceVectorPath(rctx, space.hash, id, 'f16');
+    const curVec = isLegacy ? s.vec : spaceRows && spaceRows[id];
+    let v =
+      curVec &&
+      (isLegacy
+        ? curVec.dtype === 'f16' && curVec.space === space.hash
+        : !curVec.space || curVec.space === space.hash) &&
+      curVec.dim
+        ? curVec
+        : null;
     if (v) {
       const want = v.dim * (v.count || 0) * 2;
       const size = fileSize(xf);
@@ -5247,7 +6783,7 @@ async function embedRawRun(ctx, opts) {
     }
     if (!v) {
       fs.rmSync(xf, { force: true });
-      if (s.vec) setVec(id, null);
+      if (curVec) setVec(id, null);
     }
     const count = v ? v.count || 0 : 0;
     const off = v ? v.off || 0 : 0;
@@ -5255,7 +6791,7 @@ async function embedRawRun(ctx, opts) {
   };
   const takeLock = async function () {
     while (!stopping()) {
-      const l = acquireRawLock(rctx, { purpose: 'embed-raw' });
+      const l = shard ? acquireRawShardSliceLock(rctx, shard) : acquireRawLock(rctx, { purpose: 'embed-raw' });
       if (l) {
         const sig = sigOf();
         if (!meta || sig !== metaSig) {
@@ -5263,15 +6799,26 @@ async function embedRawRun(ctx, opts) {
           meta = readMeta(rctx);
           metaSig = sig;
           if (!meta) {
-            releaseRawLock(rctx, l);
+            if (shard) releaseRawShardSliceLock(rctx, shard, l);
+            else releaseRawLock(rctx, l);
             throw new Error('the raw layer meta.json is gone');
           }
-          journal.forEach((v, id) => {
-            const s = meta.sources[id];
-            if (!s) return;
-            if (v) s.vec = v;
-            else delete s.vec;
-          });
+          if (isLegacy) {
+            journal.forEach((v, id) => {
+              const s = meta.sources[id];
+              if (!s) return;
+              if (v) s.vec = v;
+              else delete s.vec;
+            });
+          } else {
+            const spDoc = readSpaceVec(rctx, space.hash);
+            spaceRows = Object.assign(Object.create(null), (spDoc && spDoc.rows) || {});
+            journal.forEach((v, id) => {
+              if (!meta.sources[id]) return;
+              if (v) spaceRows[id] = v;
+              else delete spaceRows[id];
+            });
+          }
           if (journal.size) dirty = true;
         }
         rlock = l;
@@ -5281,30 +6828,40 @@ async function embedRawRun(ctx, opts) {
         total = 0;
         done = 0;
         for (const id of Object.keys(meta.sources)) {
+          if (shard && !sourceInShard(id, shard)) continue;
           const s = meta.sources[id];
           const n = s && s.chunks ? s.chunks : 0;
           if (!n) continue;
           total += n;
-          const v = s.vec;
-          const have = v && v.dtype === 'f16' && v.space === space.hash ? Math.min(n, v.count || 0) : 0;
+          const v = isLegacy ? s.vec : spaceRows && spaceRows[id];
+          const have =
+            v && (!isLegacy || v.dtype === 'f16') && (!v.space || v.space === space.hash)
+              ? Math.min(n, v.count || 0)
+              : 0;
           done += have;
           if (have < n && !skipped.has(id)) queue.push(id);
         }
-        writeEmbedLock(rctx, {
-          pid: process.pid,
-          startedAt: new Date(startedAt).toISOString(),
-          purpose: 'embed-raw',
-          model: space.model,
-          space: space.hash,
-          duty: duty,
-          token: runLock.token,
-          done: done,
-          total: total,
-        });
+        writeEmbedLock(
+          rctx,
+          {
+            pid: process.pid,
+            startedAt: new Date(startedAt).toISOString(),
+            purpose: 'embed-raw',
+            model: space.model,
+            space: space.hash,
+            shard: shard ? { k: shard.k, n: shard.n } : null,
+            duty: duty,
+            token: runLock.token,
+            done: done,
+            total: total,
+          },
+          shard,
+        );
+        lastLockMs = clock();
         return true;
       }
       report.lockWaits = (report.lockWaits || 0) + 1;
-      await nap(RAW_EMBED_LOCK_RETRY_MS);
+      await nap(lockRetryMs);
     }
     return false;
   };
@@ -5374,7 +6931,7 @@ async function embedRawRun(ctx, opts) {
       fs.appendFileSync(st.file, Buffer.concat(bufs), { mode: 0o600 });
       st.count += j - i;
       st.off = items[j - 1].end;
-      setVec(st.id, {
+      const vecRec = {
         space: space.hash,
         dim: st.dim,
         count: st.count,
@@ -5383,15 +6940,18 @@ async function embedRawRun(ctx, opts) {
         host: space.host,
         remote: space.remote,
         dtype: 'f16',
-      });
+      };
+      if (!isLegacy) vecRec.at = new Date().toISOString();
+      setVec(st.id, vecRec);
       i = j;
     }
   };
+  const transportSpace = embedUrl ? Object.assign({}, space, { remote: space.remote || !isLoopback(embedUrl) }) : space;
   try {
     const early = pacer.startupStop();
     if (early) throw new GuardStop(early);
     for (;;) {
-      if (rawEmbedPaused(ctx)) {
+      if (rawEmbedPaused(ctx, holdFiles)) {
         report.stopped = pausedStop();
         break;
       }
@@ -5415,6 +6975,47 @@ async function embedRawRun(ctx, opts) {
         }
         if (!(await takeLock())) continue;
         cur = null;
+        if (!sameSpaceChecked && queue.length > 0) {
+          const sampleTexts = [];
+          for (let qi0 = 0; qi0 < queue.length && sampleTexts.length < SAME_SPACE_SAMPLE_MAX; qi0++) {
+            const sid = queue[qi0];
+            const s = meta.sources[sid];
+            const xf = isLegacy ? rawVectorPath(rctx, sid) : spaceVectorPath(rctx, space.hash, sid, 'f16');
+            const curVec = isLegacy ? s.vec : spaceRows && spaceRows[sid];
+            const validVec =
+              curVec &&
+              (isLegacy
+                ? curVec.dtype === 'f16' && curVec.space === space.hash
+                : !curVec.space || curVec.space === space.hash) &&
+              curVec.dim &&
+              fileSize(xf) >= curVec.dim * (curVec.count || 0) * 2 &&
+              (curVec.count || 0) <= (s.chunks || 0) &&
+              curVec.off >= 0 &&
+              curVec.off <= (s.chunkBytes || 0);
+            const startOff = validVec ? curVec.off || 0 : 0;
+            const got = readRawChunks(
+              chunkPath(rctx, sid),
+              startOff,
+              s.chunkBytes || 0,
+              SAME_SPACE_SAMPLE_MAX - sampleTexts.length,
+            );
+            if (got && got.length) {
+              for (const g of got) {
+                if (g && g.c && typeof g.c.text === 'string' && g.c.text) {
+                  sampleTexts.push(safeForEmbedding(g.c.text, transportSpace).slice(0, EMBED_MAX_CHARS));
+                }
+              }
+            }
+          }
+          const check = await verifySameSpace(sampleTexts, space, Object.assign({}, opts, { embedUrl: embedUrl }));
+          report.sameSpaceCheck = check;
+          if (!check.ok) {
+            report.ok = false;
+            report.error = check.error;
+            break;
+          }
+          sameSpaceChecked = true;
+        }
       }
       const items = nextBatch(Math.min(batchSize, maxChunks - report.embeddedChunks));
       if (!items.length) {
@@ -5423,18 +7024,25 @@ async function embedRawRun(ctx, opts) {
         break;
       }
       await pacer.beforeBatch();
-      if (rawEmbedPaused(ctx)) {
+      if (rawEmbedPaused(ctx, holdFiles)) {
         report.stopped = pausedStop();
         break;
       }
       guard.step('embed-raw', done, total);
-      const texts = items.map((it) => safeForEmbedding(it.text, space).slice(0, EMBED_MAX_CHARS));
+      const texts = items.map((it) => safeForEmbedding(it.text, transportSpace).slice(0, EMBED_MAX_CHARS));
       const w0 = clock();
       let got = null;
       let lastErr = null;
+      const rawEmbedOpts = {
+        url: embedUrl || space.url,
+        model: space.model,
+        post: opts.post,
+        timeoutMs: opts.timeoutMs,
+      };
+      if (space.dims > 0) rawEmbedOpts.dimensions = space.dims;
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          got = await _embed.embed(texts, opts);
+          got = await _embed.embed(texts, rawEmbedOpts);
           lastErr = null;
           break;
         } catch (e) {
@@ -5457,10 +7065,29 @@ async function embedRawRun(ctx, opts) {
       report.embeddedChunks += items.length;
       items.forEach((it) => (report.embeddedChars += it.text.length));
       done += items.length;
+      if (clock() - lastLockMs >= EMBED_LOCK_REFRESH_MS) {
+        writeEmbedLock(
+          rctx,
+          {
+            pid: process.pid,
+            startedAt: new Date(startedAt).toISOString(),
+            purpose: 'embed-raw',
+            model: space.model,
+            space: space.hash,
+            shard: shard ? { k: shard.k, n: shard.n } : null,
+            duty: duty,
+            token: runLock.token,
+            done: done,
+            total: total,
+          },
+          shard,
+        );
+        lastLockMs = clock();
+      }
       if (opts.onProgress) opts.onProgress({ phase: 'embed-raw', done: done, total: total });
       // The duty share: asleep (100 - duty) / duty times the work, never shorter than the fixed pause.
       const rest = Math.max(pauseMs, Math.round((work * (100 - duty)) / duty));
-      if (clock() - sliceStart >= RAW_EMBED_SLICE_MS) {
+      if ((shard && rawBuildLockState(rctx).exclusive) || clock() - sliceStart >= RAW_EMBED_SLICE_MS) {
         letGo(false);
         await nap(Math.max(rest, RAW_EMBED_YIELD_GAP_MS));
       } else {
@@ -5478,7 +7105,7 @@ async function embedRawRun(ctx, opts) {
       letGo(true);
     } finally {
       guard.end();
-      releaseEmbedLock(rctx, runLock.token);
+      releaseEmbedLock(rctx, runLock.token, shard);
     }
   }
   const st = rawStatus(ctx, space);
@@ -5600,6 +7227,424 @@ function catalog(ctx, opts) {
   return { indexed: false, builtAt: null, conversations: rows, stats: null, errors: r.errors };
 }
 
+function rescrubStatePath(ctx) {
+  return path.join(dirOf(ctx), 'rescrub-state.json');
+}
+
+function readRescrubState(ctx) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(rescrubStatePath(ctx), 'utf8'));
+    if (raw && typeof raw === 'object') return raw;
+  } catch {
+    /* no rescrub state */
+  }
+  return null;
+}
+
+function clearVocabMemo(ctx) {
+  const prefix = dirOf(ctx) + '\0';
+  for (const k of Array.from(vocabMemo.keys())) {
+    if (k.startsWith(prefix)) vocabMemo.delete(k);
+  }
+}
+
+const RESCRUB_BATCH_FILES = 200;
+const RESCRUB_BATCH_MS = 60 * 1000;
+const RESCRUB_BATCH_MAX_BYTES = 256 * 1024 * 1024;
+
+// Re-mask already-indexed main and raw chunk files using the current secret patterns.
+// Holds the main build lock; collects changed files in memory and flushes in batches under
+// meta.lock (every 200 files, 60 s, or 256 MB) so chunk files, sidecars, vector drops, and
+// meta.json updates commit together without rewriting meta.json per file.
+async function rescrub(ctx, opts) {
+  opts = opts || {};
+  const dryRun = !!opts.dryRun;
+  const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
+  const batchFiles = opts.batchFiles > 0 ? Math.floor(opts.batchFiles) : RESCRUB_BATCH_FILES;
+  const batchMs =
+    opts.batchMs != null && Number.isFinite(Number(opts.batchMs)) && Number(opts.batchMs) >= 0
+      ? Number(opts.batchMs)
+      : RESCRUB_BATCH_MS;
+  const batchMaxBytes = opts.batchMaxBytes > 0 ? Math.floor(opts.batchMaxBytes) : RESCRUB_BATCH_MAX_BYTES;
+  const metaWriter = typeof opts.metaWriter === 'function' ? opts.metaWriter : null;
+  let buildLock = acquireBuildLock(ctx);
+  for (let i = 0; i < 30 && !buildLock.acquired && buildLock.holder && buildLock.holder.pid === process.ppid; i++) {
+    await new Promise(function (r) {
+      setTimeout(r, 500);
+    });
+    buildLock = acquireBuildLock(ctx);
+  }
+  const makeLayerReport = () => ({
+    filesScanned: 0,
+    filesChanged: 0,
+    chunksChanged: 0,
+    valuesMasked: 0,
+    vectorsDropped: 0,
+  });
+  const report = {
+    ok: true,
+    rescrub: true,
+    dryRun: dryRun,
+    filesScanned: 0,
+    filesChanged: 0,
+    chunksChanged: 0,
+    valuesMasked: 0,
+    byLabel: {},
+    vectorsDropped: 0,
+    layers: {
+      main: makeLayerReport(),
+      raw: makeLayerReport(),
+    },
+    stopped: null,
+    errors: [],
+  };
+  if (!buildLock.acquired) {
+    const holder = buildLock.holder || {};
+    const holderPid = holder.pid || '?';
+    report.busy = true;
+    report.busyPid = holder.pid || null;
+    report.busyStartedAt = holder.startedAt || null;
+    report.message = 'another conv index run is in progress (pid ' + holderPid + '); this one did nothing';
+    return report;
+  }
+  const box = {};
+  let onSignal = null;
+  if (opts.stopOnSignal) {
+    onSignal = function (sig) {
+      if (box.signalled) process.exit(sig === 'SIGINT' ? 130 : 143);
+      box.signalled = sig;
+    };
+    process.on('SIGTERM', onSignal);
+    process.on('SIGINT', onSignal);
+    opts = Object.assign({}, opts, {
+      signalled: function () {
+        return box.signalled || null;
+      },
+    });
+  }
+  const guard = makeRunGuard(Object.assign({}, opts, { log: typeof opts.log === 'function' ? opts.log : null }));
+  box.guard = guard;
+  guard.start();
+
+  const addLabel = (lbl, n) => {
+    report.byLabel[lbl] = (report.byLabel[lbl] || 0) + n;
+  };
+
+  async function rescrubLayer(layerCtx, isRaw) {
+    const cDir = chunksDir(layerCtx);
+    if (!fs.existsSync(cDir)) return;
+    const layerReport = isRaw ? report.layers.raw : report.layers.main;
+    let names;
+    try {
+      names = fs
+        .readdirSync(cDir)
+        .filter((f) => f.endsWith('.jsonl'))
+        .sort();
+    } catch {
+      return;
+    }
+    if (!names.length) return;
+    let rlock = null;
+    if (isRaw && !dryRun) {
+      rlock = acquireRawLock(layerCtx, { waitEmbedMs: RAW_EMBED_YIELD_MS });
+      if (!rlock) {
+        report.ok = false;
+        report.errors.push({ layer: 'raw', error: 'another raw build or embedding is running' });
+        return;
+      }
+    }
+    try {
+      const meta = readMeta(layerCtx);
+      const idByStem = new Map();
+      if (meta && meta.sources) {
+        for (const id of Object.keys(meta.sources)) {
+          idByStem.set(keyOf(id), id);
+        }
+      }
+      const journal = isRaw ? readRawJournal(layerCtx) : null;
+      let pending = [];
+      let pendingBytes = 0;
+      let batchStartedAt = 0;
+
+      function flushBatch() {
+        if (dryRun || pending.length === 0) {
+          pending = [];
+          pendingBytes = 0;
+          batchStartedAt = 0;
+          return true;
+        }
+        const batch = pending;
+        pending = [];
+        pendingBytes = 0;
+        batchStartedAt = 0;
+        const lockRes = withMetaLock(layerCtx, { timeoutMs: opts.metaLockTimeoutMs }, function (refreshMetaLock) {
+          const anyFileMasked = batch.some((it) => it.fileMasked > 0);
+          if (anyFileMasked) {
+            fs.mkdirSync(tokensDir(layerCtx), { recursive: true, mode: 0o700 });
+          }
+          const maskedIds = [];
+          for (let bi = 0; bi < batch.length; bi++) {
+            if (bi > 0 && bi % 50 === 0) refreshMetaLock();
+            const item = batch[bi];
+            if (item.fileMasked > 0 && item.newBody != null && item.tokFiles) {
+              _fsutil.atomicWrite(item.filePath, item.newBody, 0o600);
+              _fsutil.atomicWrite(item.tokFile, item.tokFiles.tok, 0o600);
+              _fsutil.atomicWrite(item.vocFile, item.tokFiles.voc, 0o600);
+              try {
+                fs.rmSync(item.vecFile, { force: true });
+              } catch {
+                /* best-effort */
+              }
+              maskedIds.push(item.id);
+            }
+          }
+          // Vectors of the re-masked text in every other space store (FAB-3634) go too: they embed the old text.
+          dropSourcesVectorsAllSpaces(layerCtx, maskedIds);
+          const diskMeta = readMeta(layerCtx);
+          const rawJournals = [];
+          if (isRaw) {
+            for (const jfPath of listRawJournalPaths(layerCtx)) {
+              if (!fs.existsSync(jfPath)) continue;
+              try {
+                const parsed = JSON.parse(fs.readFileSync(jfPath, 'utf8'));
+                if (parsed) rawJournals.push({ file: jfPath, data: parsed, dirty: false });
+              } catch {
+                /* ignore torn journal */
+              }
+            }
+          }
+          let metaDirty = false;
+          if (diskMeta && diskMeta.sources) {
+            for (const item of batch) {
+              if (!item.id || !diskMeta.sources[item.id]) continue;
+              const diskRow = diskMeta.sources[item.id];
+              if (diskRow.title) diskRow.title = maskMainSecrets(diskRow.title).text;
+              if (item.fileMasked > 0) {
+                if (!isRaw) {
+                  diskRow.chunks = item.newChunkCount;
+                  diskRow.chunkBytes = item.newChunkBytes;
+                  diskRow.chunkHashes = item.newChunkHashes;
+                  diskRow.vec = null;
+                } else {
+                  diskRow.chunks = item.newChunkCount;
+                  diskRow.chunkBytes = item.newChunkBytes;
+                  diskRow.tokBytes = item.newTokBytes;
+                  diskRow.bytes = item.newChunkBytes;
+                  diskRow.hash = 'raw:' + item.newChunkCount + ':' + item.newChunkBytes;
+                  diskRow.redacted = (diskRow.redacted || 0) + item.fileMasked;
+                  delete diskRow.vec;
+                  for (const rj of rawJournals) {
+                    if (rj.data && rj.data.rows && Object.prototype.hasOwnProperty.call(rj.data.rows, item.id)) {
+                      delete rj.data.rows[item.id];
+                      rj.dirty = true;
+                    }
+                  }
+                }
+              }
+              metaDirty = true;
+            }
+          }
+          if (isRaw) {
+            for (const rj of rawJournals) {
+              if (!rj.dirty) continue;
+              try {
+                if (Object.keys(rj.data.rows).length)
+                  _fsutil.atomicWrite(rj.file, JSON.stringify(rj.data) + '\n', 0o600);
+                else fs.rmSync(rj.file, { force: true });
+              } catch {
+                /* best-effort */
+              }
+            }
+          }
+          if (diskMeta && metaDirty) {
+            diskMeta.stats = countStats(diskMeta.sources);
+            const doWrite = () => _fsutil.atomicWriteChunks(metaPath(layerCtx), metaPieces(diskMeta), 0o600);
+            if (metaWriter) metaWriter(metaPath(layerCtx), diskMeta, doWrite);
+            else doWrite();
+          }
+          try {
+            fs.rmSync(vocabCachePath(layerCtx), { force: true });
+          } catch {
+            /* best-effort */
+          }
+          return { anyFileMasked: anyFileMasked };
+        });
+        if (!lockRes.acquired) {
+          report.ok = false;
+          report.errors.push({
+            layer: isRaw ? 'raw' : 'main',
+            error: 'meta.json write skipped (meta.lock busy)',
+            count: batch.length,
+          });
+          return false;
+        }
+        if (lockRes.value && lockRes.value.anyFileMasked) clearVocabMemo(layerCtx);
+        for (const item of batch) {
+          layerReport.filesChanged++;
+          layerReport.chunksChanged += item.fileChunksChanged;
+          layerReport.valuesMasked += item.maskedHere;
+          layerReport.vectorsDropped += item.dropCount;
+          for (const lbl of Object.keys(item.labelCounts)) addLabel(lbl, item.labelCounts[lbl]);
+        }
+        return true;
+      }
+
+      let lastYieldMs = Date.now();
+      for (let idx = 0; idx < names.length; idx++) {
+        if (idx > 0 && (idx % 50 === 0 || Date.now() - lastYieldMs >= 200)) {
+          await new Promise((resolve) => setImmediate(resolve));
+          lastYieldMs = Date.now();
+        }
+        if (!dryRun && pending.length > 0 && batchMs > 0 && clock() - batchStartedAt >= batchMs) {
+          flushBatch();
+        }
+        guard.step(isRaw ? 'rescrub-raw' : 'rescrub', idx + 1, names.length);
+        const halt = guard.check();
+        if (halt) {
+          report.stopped = halt;
+          guard.log(halt.message);
+          break;
+        }
+        const name = names[idx];
+        const stem = name.slice(0, -6);
+        const filePath = path.join(cDir, name);
+        const id = idByStem.get(stem) || null;
+        const row = id && meta && meta.sources ? meta.sources[id] : null;
+        report.filesScanned++;
+        layerReport.filesScanned++;
+        const chunks = readChunks(filePath);
+        let fileMasked = 0;
+        let fileChunksChanged = 0;
+        const fileByLabel = Object.create(null);
+        for (const c of chunks) {
+          const res = maskMainSecrets(c.text);
+          if (res.count > 0 && res.text !== c.text) {
+            c.text = res.text;
+            c.h = hashText(res.text);
+            c.len = _bm25.tokenize(res.text).length;
+            fileMasked += res.count;
+            fileChunksChanged++;
+            for (const lbl of Object.keys(res.byLabel)) {
+              fileByLabel[lbl] = (fileByLabel[lbl] || 0) + res.byLabel[lbl];
+            }
+          }
+        }
+        const titleMasked = row && row.title ? maskMainSecrets(row.title) : null;
+        const titleChanged = !!(titleMasked && titleMasked.count > 0 && titleMasked.text !== row.title);
+        if (fileMasked === 0 && !titleChanged) continue;
+
+        const vecFile = path.join(vectorsDir(layerCtx), stem + (isRaw ? '.f16' : '.f32'));
+        let vecFileBytes = 0;
+        try {
+          vecFileBytes = fs.statSync(vecFile).size;
+        } catch {
+          vecFileBytes = 0;
+        }
+        const jVec = isRaw && journal && id && journal.has(id) ? journal.get(id) : null;
+        const effVec = jVec || (row && row.vec) || null;
+        const dropCount = fileMasked > 0 ? (effVec && effVec.count > 0 ? effVec.count : vecFileBytes > 0 ? 1 : 0) : 0;
+        const maskedHere = fileMasked > 0 ? fileMasked : titleMasked ? titleMasked.count : 0;
+        const labelCounts = fileMasked > 0 ? fileByLabel : titleMasked ? titleMasked.byLabel : Object.create(null);
+
+        if (dryRun) {
+          layerReport.filesChanged++;
+          layerReport.chunksChanged += fileChunksChanged;
+          layerReport.valuesMasked += maskedHere;
+          layerReport.vectorsDropped += dropCount;
+          for (const lbl of Object.keys(labelCounts)) addLabel(lbl, labelCounts[lbl]);
+          continue;
+        }
+
+        const newBody = fileMasked > 0 ? chunks.map((c) => JSON.stringify(c)).join('\n') + '\n' : null;
+        const newChunkBytes = newBody != null ? Buffer.byteLength(newBody) : 0;
+        const tokFiles = fileMasked > 0 ? encodeTokenFiles(chunks) : null;
+        const newTokBytes = tokFiles ? tokFiles.tok.length : 0;
+        const newChunkHashes = !isRaw && fileMasked > 0 ? chunks.map((c) => c.h) : null;
+        const itemBytes = newChunkBytes + (tokFiles ? tokFiles.tok.length + tokFiles.voc.length : 0);
+        const item = {
+          id: id,
+          filePath: filePath,
+          tokFile: path.join(tokensDir(layerCtx), stem + '.t32'),
+          vocFile: path.join(tokensDir(layerCtx), stem + '.voc'),
+          vecFile: vecFile,
+          newBody: newBody,
+          tokFiles: tokFiles,
+          newChunkCount: chunks.length,
+          newChunkBytes: newChunkBytes,
+          newTokBytes: newTokBytes,
+          newChunkHashes: newChunkHashes,
+          fileMasked: fileMasked,
+          fileChunksChanged: fileChunksChanged,
+          maskedHere: maskedHere,
+          dropCount: dropCount,
+          labelCounts: labelCounts,
+          bytes: itemBytes,
+        };
+        if (pending.length > 0 && pendingBytes + item.bytes > batchMaxBytes) {
+          flushBatch();
+        }
+        if (pending.length === 0) batchStartedAt = clock();
+        pending.push(item);
+        pendingBytes += item.bytes;
+        if (
+          pending.length >= batchFiles ||
+          pendingBytes >= batchMaxBytes ||
+          (batchMs > 0 && clock() - batchStartedAt >= batchMs)
+        ) {
+          flushBatch();
+        }
+      }
+      if (!dryRun && pending.length > 0) {
+        flushBatch();
+      }
+    } finally {
+      if (rlock) releaseRawLock(layerCtx, rlock);
+    }
+  }
+
+  try {
+    await rescrubLayer(ctx, false);
+    if (!report.stopped) {
+      await rescrubLayer(rawCtx(ctx), true);
+    }
+    report.filesChanged = report.layers.main.filesChanged + report.layers.raw.filesChanged;
+    report.chunksChanged = report.layers.main.chunksChanged + report.layers.raw.chunksChanged;
+    report.valuesMasked = report.layers.main.valuesMasked + report.layers.raw.valuesMasked;
+    report.vectorsDropped = report.layers.main.vectorsDropped + report.layers.raw.vectorsDropped;
+    const sortedLabels = {};
+    for (const k of Object.keys(report.byLabel).sort()) sortedLabels[k] = report.byLabel[k];
+    report.byLabel = sortedLabels;
+    if (!dryRun && fs.existsSync(dirOf(ctx))) {
+      try {
+        _fsutil.atomicWrite(
+          rescrubStatePath(ctx),
+          JSON.stringify({
+            status: report.stopped ? 'partial' : 'done',
+            at: (ctx.now && ctx.now()) || new Date().toISOString(),
+            stopped: report.stopped ? report.stopped.reason : null,
+            filesScanned: report.filesScanned,
+            filesChanged: report.filesChanged,
+            valuesMasked: report.valuesMasked,
+            vectorsDropped: report.vectorsDropped,
+          }) + '\n',
+          0o600,
+        );
+      } catch {
+        /* best-effort */
+      }
+    }
+    report.peakRssBytes = guard.peakRss();
+    return report;
+  } finally {
+    guard.end();
+    if (onSignal) {
+      process.removeListener('SIGTERM', onSignal);
+      process.removeListener('SIGINT', onSignal);
+    }
+    if (buildLock.owned) releaseBuildLock(ctx, buildLock.token);
+  }
+}
+
 function status(ctx, opts) {
   const clockMs =
     opts && typeof opts.clock === 'function'
@@ -5613,12 +7658,16 @@ function status(ctx, opts) {
     profanityFilter === 'on' ? _profanity.normalizeModelId(_config.get(ctx, 'conv.profanityModel')) : 'off';
   const meta = readMeta(ctx);
   const scan = scanSummary(ctx);
+  const policy = (opts && opts.searchSpace) || cfgGet(ctx, 'conv.searchSpace', 'auto');
+  const rescrubState = readRescrubState(ctx);
+  const pendingRescrub = rescrubState && rescrubState.status === 'partial' ? rescrubState : null;
   if (!meta)
     return {
       exists: false,
       dir: dirOf(ctx),
       embedPaused: embedPaused(ctx),
       scan: scan,
+      rescrub: pendingRescrub,
       sources: 0,
       chunks: 0,
       candidateSources: 0,
@@ -5628,61 +7677,77 @@ function status(ctx, opts) {
       pendingTokensEstimate: 0,
       embedRate: 0,
       embedEta: null,
+      searchSpace: { policy: policy, active: null, model: null, host: null, dims: null, kind: null },
+      spaces: [],
+      embedShards: embedShardStatuses(ctx),
       profanityFilter: profanityFilter,
       profanityModel: profanityModel,
       profanityMasked: 0,
       profanityModelMasked: 0,
     };
-  const activeSpace = spaceOf(opts, ctx);
-  let vectorSources = 0;
-  let vectorChunks = 0;
-  let staleVectorSources = 0;
-  let staleVectorChunks = 0;
-  let staleModel = null;
-  let pendingSources = 0;
-  let pendingChunks = 0;
-  let pendingTokensEstimate = 0;
-  Object.keys(meta.sources).forEach((id) => {
-    const s = meta.sources[id];
-    const totalChunks = s.chunks || 0;
-    let coveredChunks = 0;
-    if (s.vec && vectorFileOk(ctx, id, s.vec)) {
-      if (s.vec.space === activeSpace.hash) {
-        vectorSources++;
-        vectorChunks += s.vec.count || 0;
-        coveredChunks = Math.min(totalChunks, s.vec.count || 0);
-      } else {
-        staleVectorSources++;
-        staleVectorChunks += s.vec.count || 0;
-        if (!staleModel && s.vec.model) staleModel = s.vec.model;
-      }
-    }
-    const missing = Math.max(0, totalChunks - coveredChunks);
-    if (missing > 0) {
-      pendingSources++;
-      pendingChunks += missing;
-      const totalBytes = s.bytes || 0;
-      const pendingBytes =
-        coveredChunks === 0 ? totalBytes : totalChunks > 0 ? Math.round((totalBytes * missing) / totalChunks) : 0;
-      pendingTokensEstimate += Math.max(missing, Math.ceil(pendingBytes / 4));
-    }
+  const activeSpace = buildSpaceOf(ctx, opts);
+  const chosenSearch = resolveSearchSpace(ctx, opts);
+  const insp = inspectLayerSpaces(ctx, meta, activeSpace, {
+    layer: 'main',
+    includeBytes: true,
+    includeEmptyBuild: true,
+    nowMs: nowMs,
   });
+  const buildEntry = insp.build;
+  const vectorSources = buildEntry ? buildEntry.embeddedSources : 0;
+  const vectorChunks = buildEntry ? buildEntry.embeddedChunks : 0;
+  const pendingSources = buildEntry ? buildEntry.pendingSources : insp.totalSources;
+  const pendingChunks = buildEntry ? buildEntry.pendingChunks : insp.totalChunks;
+  const pendingTokensEstimate = buildEntry ? buildEntry.pendingTokensEstimate : 0;
+  const leg = insp.legacy;
+  const legacyDiffers = !!leg && leg.space !== activeSpace.hash;
+  const staleVectorSources = legacyDiffers ? leg.embeddedSources : insp.staleLegacySources;
+  const staleVectorChunks = legacyDiffers ? leg.embeddedChunks : insp.staleLegacyChunks;
+  const staleModel = legacyDiffers
+    ? leg.model
+    : insp.staleLegacyModel ||
+      (meta.embedding && meta.embedding.space !== activeSpace.hash ? meta.embedding.model : null);
+
   const bg = backgroundStatus(ctx);
-  const effectiveEmbedding =
-    vectorChunks > 0 || staleVectorChunks > 0 || meta.embedding
-      ? {
-          space: activeSpace.hash,
-          model: activeSpace.model,
-          host: activeSpace.host,
-          remote: activeSpace.remote,
+  const anyOnDisk = insp.list.some((sp) => sp.embeddedChunks > 0 || sp.bytes > 0) || !!meta.embedding;
+  const effectiveEmbedding = anyOnDisk
+    ? {
+        space: activeSpace.hash,
+        model: activeSpace.model,
+        host: activeSpace.host,
+        remote: activeSpace.remote,
+        dims: activeSpace.dims || (buildEntry && buildEntry.dims) || 0,
+      }
+    : null;
+  const embedRate = buildEntry && typeof buildEntry.embedRate === 'number' ? buildEntry.embedRate : 0;
+  const embedEta = buildEntry ? buildEntry.embedEta || null : null;
+  const activeSearchHash = chosenSearch ? chosenSearch.hash : null;
+  const spacesOut = anyOnDisk
+    ? insp.list.map((sp) => {
+        const row = {
+          space: sp.space,
+          kind: sp.kind,
+          store: sp.store,
+          model: sp.model,
+          host: sp.host,
+          dims: sp.dims,
+          embeddedSources: sp.embeddedSources,
+          embeddedChunks: sp.embeddedChunks,
+          totalChunks: sp.totalChunks,
+          coverage: sp.coverage,
+          bytes: sp.bytes,
+          isBuild: sp.isBuild,
+          isLegacy: sp.isLegacy,
+          searchActive: !!(activeSearchHash && sp.space === activeSearchHash),
+        };
+        if (sp.isBuild) {
+          row.embedRate = sp.embedRate != null ? sp.embedRate : 0;
+          row.embedEta = sp.embedEta || null;
         }
-      : null;
-  const embedRate = readEmbedRate(ctx, nowMs);
-  let embedEta = null;
-  if (pendingChunks > 0 && embedRate > 0) {
-    const etaMs = nowMs + Math.round((pendingChunks / embedRate) * EMBED_RATE_WINDOW_MS);
-    if (Number.isFinite(etaMs) && etaMs < 8.64e15) embedEta = new Date(etaMs).toISOString();
-  }
+        return row;
+      })
+    : [];
+  const activeRow = spacesOut.find((sp) => sp.searchActive) || null;
   return {
     exists: true,
     dir: dirOf(ctx),
@@ -5702,15 +7767,42 @@ function status(ctx, opts) {
     coverage: meta.stats && meta.stats.chunks ? Math.round((vectorChunks / meta.stats.chunks) * 1000) / 10 : 0,
     staleVectorSources: staleVectorSources,
     staleVectorChunks: staleVectorChunks,
-    staleModel:
-      staleModel || (meta.embedding && meta.embedding.space !== activeSpace.hash ? meta.embedding.model : null),
+    staleModel: staleModel,
+    searchSpace: {
+      policy: policy,
+      active: activeRow ? activeRow.space : chosenSearch ? chosenSearch.hash : null,
+      model: activeRow ? activeRow.model : chosenSearch ? chosenSearch.model : null,
+      host: activeRow ? activeRow.host : chosenSearch ? chosenSearch.host : null,
+      dims: activeRow ? activeRow.dims : chosenSearch && chosenSearch.dims ? chosenSearch.dims : null,
+      kind: activeRow ? activeRow.kind : chosenSearch ? (chosenSearch.isLegacy ? 'legacy' : 'space') : null,
+    },
+    spaces: spacesOut,
     backgroundEmbed: bg.running ? bg : null,
+    embedShards: embedShardStatuses(ctx),
     profanityFilter: profanityFilter,
     profanityModel: profanityModel,
     profanityMasked: countProfanityMasked(meta.sources),
     profanityModelMasked: countProfanityModelMasked(meta.sources),
+    rescrub: pendingRescrub,
     scan: scan,
-    raw: rawStatus(ctx, activeSpace),
+    raw: rawStatus(ctx, activeSpace, chosenSearch),
+  };
+}
+
+function listSpaces(ctx, opts) {
+  const st = status(ctx, opts);
+  const main = st.spaces || [];
+  const raw = (st.raw && st.raw.spaces) || [];
+  let totalBytes = 0;
+  for (const s of main) totalBytes += s.bytes || 0;
+  for (const s of raw) totalBytes += s.bytes || 0;
+  return {
+    exists: st.exists,
+    dir: st.dir,
+    searchSpace: st.searchSpace,
+    main: main,
+    raw: raw,
+    totalBytes: totalBytes,
   };
 }
 
@@ -5779,6 +7871,7 @@ function activeSources(ctx, meta, opts) {
     )
       return;
     if (opts.ids && opts.ids.length && opts.ids.indexOf(id) === -1) return;
+    if (opts.account && !matchesAccount(s, opts.account)) return;
     keys.push(id);
   });
   return keys;
@@ -6108,6 +8201,7 @@ function lexical(ctx, query, opts) {
   // wastes a slot: the duplicate is folded into the first hit's `alsoIn` instead of printed.
   const seenHash = new Map();
   let collapsed = 0;
+  let totalMasked = 0;
   for (const h of scored) {
     if (hits.length >= page) break;
     const used = seen[h.id] || 0;
@@ -6127,11 +8221,16 @@ function lexical(ctx, query, opts) {
     }
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
+    const maskedBody = _convmask.maskConvOutput(c.text);
+    const maskedTitle = _convmask.maskConvOutput(src.title || '');
+    const hitMasked = maskedBody.count + maskedTitle.count;
+    totalMasked += hitMasked;
+    if (opts._maskMap instanceof Map) opts._maskMap.set((opts._layer || 'main') + '\0' + h.id + '\0' + c.n, hitMasked);
     const hit = {
       id: h.id,
       app: src.app,
       surface: src.surface || null,
-      title: src.title,
+      title: maskedTitle.text,
       cwd: src.cwd,
       updatedAt: src.updatedAt,
       account: src.account || null,
@@ -6142,7 +8241,7 @@ function lexical(ctx, query, opts) {
       score: h.score,
       chunkHash: c.h || null,
       alsoIn: [],
-      snippet: makeSnippet(c.text, need),
+      snippet: makeSnippet(maskedBody.text, need),
     };
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk (FAB-2914 D2) names the tool its item came from.
@@ -6152,7 +8251,7 @@ function lexical(ctx, query, opts) {
     if (c.h) seenHash.set(c.h, hit);
     hits.push(hit);
   }
-  const result = { ok: true, hits: hits, scanned: totalDocs, collapsed: collapsed };
+  const result = { ok: true, hits: hits, scanned: totalDocs, collapsed: collapsed, masked: totalMasked };
   if (fuzzy) result.fuzzy = fuzzy;
   return result;
 }
@@ -6210,20 +8309,52 @@ async function semantic(ctx, query, opts) {
   opts = opts || {};
   const meta = readMeta(ctx);
   if (!meta) return { ok: false, reason: 'no-index', hits: [] };
-  const space = spaceOf(opts, ctx);
+  const chosen = (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
+  if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
   const keys = activeSources(ctx, meta, opts);
+  const legHash = legacySpaceHashOf(ctx, meta);
+  const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(ctx, chosen.hash));
+  const isRaw = meta.layer === 'raw';
+  const spaceDoc = inLegacy ? null : readSpaceVec(ctx, chosen.hash);
+  const spJournal = !inLegacy && isRaw ? readRawJournal(ctx, chosen.hash) : null;
+  const spRows = !inLegacy ? Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {}) : null;
+  if (spJournal) {
+    spJournal.forEach((v, id) => {
+      if (v) spRows[id] = v;
+      else delete spRows[id];
+    });
+  }
   // Do not ask the embedding endpoint for a query vector when no source has one: hybrid search
   // used to spend a network round-trip on every call and then silently rank by BM25 only.
   const hasVectors = keys.some((id) => {
     const s = meta.sources[id];
-    return s && s.vec && s.vec.space === space.hash && s.vec.dim && fs.existsSync(vecFileOf(ctx, id, s.vec));
+    if (!s) return false;
+    if (inLegacy) {
+      return !!(s.vec && s.vec.space === chosen.hash && s.vec.dim && fs.existsSync(vecFileOf(ctx, id, s.vec)));
+    }
+    const r = spRows[id];
+    if (!r || !r.dim || !r.count) return false;
+    if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(s.chunkHashes)) {
+      const same =
+        r.chunkHashes.length === s.chunkHashes.length && r.chunkHashes.every((h, idx) => h === s.chunkHashes[idx]);
+      if (!same) return false;
+    }
+    return spaceVectorFileOk(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
   });
   if (!hasVectors) {
     return { ok: false, reason: 'no-vectors', hits: [] };
   }
   let qv;
   try {
-    const got = await _embed.embed([safeForEmbedding(query, space)], opts);
+    const qEmbedOpts = {
+      url: chosen.url,
+      model: chosen.model,
+      post: opts.post,
+      timeoutMs: opts.timeoutMs,
+    };
+    if (chosen.requestedDims > 0) qEmbedOpts.dimensions = chosen.requestedDims;
+    if (chosen.queryInstruction) qEmbedOpts.instruction = chosen.queryInstruction;
+    const got = await _embed.embed([safeForEmbedding(query, chosen)], qEmbedOpts);
     qv = got && got[0];
   } catch (e) {
     return { ok: false, reason: 'embed-failed', detail: (e && e.message) || String(e), hits: [] };
@@ -6239,17 +8370,37 @@ async function semantic(ctx, query, opts) {
   const heap = [];
   let seq = 0;
   let covered = 0;
+  let observedDim = 0;
   let qCache = null; // { dim, q, norm } — the query, padded and normalized once per dimension
   for (const id of keys) {
     const src = meta.sources[id];
-    if (!src.vec || src.vec.space !== space.hash || !src.vec.dim) continue;
-    // A Float32Array view over the same bytes. The per-element Buffer.readFloatLE call was
-    // ~94 million calls for a 120k-chunk index; the view removes them without changing a score
-    // (the float32 bytes are the same, and the arithmetic order is the same). Raw-layer float16 rows are decoded.
-    const vecs = loadVectors(ctx, id, src.vec);
+    let dim = 0;
+    let count = 0;
+    let vecs = null;
+    if (inLegacy) {
+      if (!src.vec || src.vec.space !== chosen.hash || !src.vec.dim) continue;
+      // A Float32Array view over the same bytes. The per-element Buffer.readFloatLE call was
+      // ~94 million calls for a 120k-chunk index; the view removes them without changing a score
+      // (the float32 bytes are the same, and the arithmetic order is the same). Raw-layer float16 rows are decoded.
+      vecs = loadVectors(ctx, id, src.vec);
+      dim = src.vec.dim;
+      count = src.vec.count;
+    } else {
+      const r = spRows[id];
+      if (!r || !r.dim || !r.count) continue;
+      if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(src.chunkHashes)) {
+        const same =
+          r.chunkHashes.length === src.chunkHashes.length &&
+          r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
+        if (!same) continue;
+      }
+      vecs = loadSpaceVectors(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
+      dim = r.dim;
+      count = r.count;
+    }
     if (!vecs) continue;
+    if (!observedDim) observedDim = dim;
     covered++;
-    const dim = src.vec.dim;
     // The query norm does not depend on the chunk, but it used to be recomputed for every one
     // of the ~120k chunks.
     if (!qCache || qCache.dim !== dim) {
@@ -6264,7 +8415,7 @@ async function semantic(ctx, query, opts) {
     }
     const q = qCache.q;
     const qn = qCache.norm;
-    for (let i = 0; i < src.vec.count; i++) {
+    for (let i = 0; i < count; i++) {
       let dot = 0,
         na = 0;
       const base = i * dim;
@@ -6301,6 +8452,7 @@ async function semantic(ctx, query, opts) {
   // scores identically, so the page would otherwise repeat itself.
   const seenHash = new Map();
   let collapsed = 0;
+  let totalMasked = 0;
   for (const h of scored) {
     if (hits.length >= page) break;
     const used = seen[h.id] || 0;
@@ -6320,11 +8472,16 @@ async function semantic(ctx, query, opts) {
     }
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
+    const maskedBody = _convmask.maskConvOutput(c.text);
+    const maskedTitle = _convmask.maskConvOutput(src.title || '');
+    const hitMasked = maskedBody.count + maskedTitle.count;
+    totalMasked += hitMasked;
+    if (opts._maskMap instanceof Map) opts._maskMap.set((opts._layer || 'main') + '\0' + h.id + '\0' + c.n, hitMasked);
     const hit = {
       id: h.id,
       app: src.app,
       surface: src.surface || null,
-      title: src.title,
+      title: maskedTitle.text,
       cwd: src.cwd,
       updatedAt: src.updatedAt,
       account: src.account || null,
@@ -6335,7 +8492,7 @@ async function semantic(ctx, query, opts) {
       score: h.score,
       chunkHash: c.h || null,
       alsoIn: [],
-      snippet: makeSnippet(c.text, needlesForQuery),
+      snippet: makeSnippet(maskedBody.text, needlesForQuery),
     };
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk names the tool its item came from (FAB-2914 D3: raw vectors).
@@ -6350,8 +8507,10 @@ async function semantic(ctx, query, opts) {
     mode: 'semantic',
     hits: hits,
     collapsed: collapsed,
+    masked: totalMasked,
     coverage: { sources: covered, total: keys.length },
-    model: space.model,
+    model: chosen.model,
+    space: { model: chosen.model, dims: observedDim || qv.length || chosen.dims || null },
   };
 }
 
@@ -6424,14 +8583,18 @@ function chunkImageFiles(ctx, c) {
 async function search(ctx, query, opts) {
   opts = opts || {};
   const mode = opts.mode || (opts.semantic ? 'semantic' : 'lexical');
-  if (opts.hasImage) return searchImages(ctx, query, opts, mode);
-  const r = opts.raw ? await searchLayers(ctx, query, opts, mode) : await searchMode(ctx, query, opts, mode);
-  if (!opts.account || !r || !r.hits) return r;
-  // The account filter runs AFTER the ranking, not before it: the ranking is over the whole
-  // corpus, and filtering first would change what "the best match" even means.
-  r.hits = r.hits.filter((h) => matchesAccount(h, opts.account));
-  r.accountFiltered = opts.account;
-  return r;
+  const maskMap = opts._maskMap instanceof Map ? opts._maskMap : new Map();
+  const iopts = Object.assign({}, opts, { _maskMap: maskMap });
+  if (iopts.hasImage) return searchImages(ctx, query, iopts, mode);
+  const r = iopts.raw ? await searchLayers(ctx, query, iopts, mode) : await searchMode(ctx, query, iopts, mode);
+  if (!r || !r.hits) return r;
+  if (iopts.account) {
+    // activeSources() already narrows candidate sources to opts.account so the page fills up to
+    // opts.limit; keep the hit-level filter and accountFiltered marker for callers.
+    r.hits = r.hits.filter((h) => matchesAccount(h, iopts.account));
+    r.accountFiltered = iopts.account;
+  }
+  return _convmask.maskSearchResult(r, maskMap);
 }
 
 // The raw layer's own ranking: lexical, or (FAB-2914 D3) the asked-for mode once raw vectors exist; a semantic ask
@@ -6448,11 +8611,17 @@ async function rawRanking(rctx, query, opts, mode) {
 // and every hit names its layer. A conversation may appear once per layer.
 async function searchLayers(ctx, query, opts, mode) {
   const page = opts.limit || 10;
-  const wide = Object.assign({}, opts, { raw: false, account: null, limit: Math.max(page, 50) });
-  const main = await searchMode(ctx, query, wide, mode);
+  const resolved = mode === 'lexical' ? null : (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
+  const wide = Object.assign({}, opts, {
+    raw: false,
+    account: null,
+    limit: Math.max(page, 50),
+    ...(resolved ? { _resolvedSpace: resolved } : {}),
+  });
+  const main = await searchMode(ctx, query, Object.assign({}, wide, { _layer: 'main' }), mode);
   const rctx = rawCtx(ctx);
   const raw = readMeta(rctx)
-    ? await rawRanking(rctx, query, wide, mode)
+    ? await rawRanking(rctx, query, Object.assign({}, wide, { _layer: 'raw' }), mode)
     : { ok: true, hits: [], scanned: 0, reason: 'no-raw-layer' };
   if (!main.ok && main.reason !== 'no-index') return main;
   const scored = new Map();
@@ -6485,6 +8654,7 @@ async function searchLayers(ctx, query, opts, mode) {
     layers: ['main', 'raw'],
     raw: { scanned: raw.scanned || 0, hits: (raw.hits || []).length, reason: raw.reason || null },
   });
+  if (!out.space && raw.space) out.space = raw.space;
   if (!main.ok) out.mainReason = main.reason;
   return out;
 }
@@ -6507,7 +8677,10 @@ async function searchImages(ctx, query, opts, mode) {
     kept.push(Object.assign({}, h, { images: ls }));
     if (kept.length >= limit) break;
   }
-  return Object.assign({}, r, { hits: kept, hasImage: true, mode: r.mode || mode });
+  return _convmask.maskSearchResult(
+    Object.assign({}, r, { hits: kept, hasImage: true, mode: r.mode || mode }),
+    opts._maskMap,
+  );
 }
 
 async function searchMode(ctx, query, opts, mode) {
@@ -6546,6 +8719,7 @@ async function searchMode(ctx, query, opts, mode) {
       mode: 'hybrid',
       collapsed: (lex.collapsed || 0) + (sem.collapsed || 0) + (fused.collapsed || 0),
       semanticCoverage: sem.coverage,
+      space: sem.space || null,
     };
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
     return out;
@@ -6562,7 +8736,7 @@ function expandHit(ctx, hit, opts) {
   const meta = readMeta(lctx);
   if (!meta || !meta.sources[hit.id]) return null;
   const chunks = readChunks(chunkPath(lctx, hit.id));
-  const span = Math.max(0, Number(opts.expand) || 0);
+  const span = Math.max(0, Number(opts && opts.expand) || 0);
   let from = Math.max(0, hit.chunk - span);
   let to = Math.min(chunks.length - 1, hit.chunk + span);
   if (from > to || !chunks[hit.chunk]) return null;
@@ -6572,8 +8746,22 @@ function expandHit(ctx, hit, opts) {
     while (to > hit.chunk && chunks[to].ih !== ih) to--;
   }
   const parts = [];
-  for (let i = from; i <= to; i++) parts.push(chunks[i].text);
-  const out = { source: meta.sources[hit.id], text: parts.join('\n\n'), from: from, to: to };
+  let maskedCount = 0;
+  for (let i = from; i <= to; i++) {
+    const mr = _convmask.maskConvOutput(chunks[i].text);
+    maskedCount += mr.count;
+    parts.push(mr.text);
+  }
+  const src = meta.sources[hit.id];
+  const titleRes = _convmask.maskConvOutput(src.title || '');
+  maskedCount += titleRes.count;
+  if (opts && opts.stats) opts.stats.masked = (opts.stats.masked || 0) + maskedCount;
+  const out = {
+    source: Object.assign({}, src, { title: titleRes.text }),
+    text: parts.join('\n\n'),
+    from: from,
+    to: to,
+  };
   if (raw) {
     out.layer = 'raw';
     out.kind = chunks[hit.chunk].k || null;
@@ -6587,17 +8775,20 @@ function contextPack(ctx, query, hits, opts) {
   opts = opts || {};
   const budget = Number(opts.budget) || 12000;
   const expand = opts.expand == null ? 1 : Number(opts.expand);
+  const stats = opts.stats || { masked: 0 };
+  const qRes = _convmask.maskConvOutput(query);
+  stats.masked = (stats.masked || 0) + qRes.count;
   const lines = [
     '# Conversation context',
     '',
-    'Query: ' + query,
+    'Query: ' + qRes.text,
     'Retrieved from ' + (hits.length || 0) + ' local conversation chunks. Read-only; no conversation was uploaded.',
     '',
   ];
   let used = lines.join('\n').length;
   let n = 0;
   for (const hit of hits) {
-    const ex = expandHit(ctx, hit, { expand: expand });
+    const ex = expandHit(ctx, hit, { expand: expand, stats: stats });
     if (!ex) continue;
     const s = ex.source;
     const appLabel = s.app + (s.surface === 'subagent' ? ' (subagent)' : '');
@@ -6621,6 +8812,8 @@ function contextPack(ctx, query, hits, opts) {
   if (!n) lines.push('_No matching chunks._');
   return lines.join('\n');
 }
+
+const maskConvOutput = _convmask.maskConvOutput;
 
 export {
   metaPieces,
@@ -6666,6 +8859,8 @@ export {
   loadFromIndex,
   forget,
   build,
+  rescrub,
+  rescrubStatePath,
   makeLoadPacer,
   scanStatePath,
   readScanState,
@@ -6686,6 +8881,26 @@ export {
   contextPack,
   expandHit,
   spaceOf,
+  buildSpaceOf,
+  queryInstructionFor,
+  DEFAULT_QWEN_QUERY_INSTRUCTION,
+  resolveSearchSpace,
+  listSpaces,
+  spacesDir,
+  spaceDir,
+  spaceVecPath,
+  spaceVectorPath,
+  spaceVecLockPath,
+  readSpaceVec,
+  dropSourceVectorsAllSpaces,
   safeForEmbedding,
   isLoopback,
+  maskConvOutput,
+  parseShard,
+  shardIndexOf,
+  sourceInShard,
+  validateEmbedUrl,
+  embedShardStatuses,
+  SAME_SPACE_MIN_COSINE,
+  SAME_SPACE_SAMPLE_MAX,
 };

@@ -13,6 +13,21 @@ function needConfirm(args) {
     throw new Error('confirmation required: ask the user first, then call again with confirm=true');
 }
 
+function detachResult(ctx, rec, extra) {
+  return Object.assign(
+    {
+      job: rec,
+    },
+    extra || {},
+    {
+      detached: true,
+      recordPath: runner.jobFile(ctx, rec.id),
+      queuePath: runner.queueFile(ctx, rec.id),
+    },
+    rec && rec.runnerPid === null ? { runnerAlive: false, warning: runner.RUNNER_DOWN_MESSAGE } : {},
+  );
+}
+
 const mcpTools = [
   {
     name: 'keyflip_state',
@@ -148,6 +163,21 @@ const mcpTools = [
           description:
             'Light job (waiter/watcher using no CPU): starts at once and does not count against runner.maxJobs.',
         },
+        priority: {
+          type: 'string',
+          enum: runner.PRIORITIES,
+          description: 'Queue priority when runner.maxJobs is full: high, normal (default), or low.',
+        },
+        reason: {
+          type: 'string',
+          description:
+            'Why this priority was chosen (required when priority is "high"; optional for normal/low; single-line, max 200 chars).',
+        },
+        detach: {
+          type: 'boolean',
+          description:
+            'Return as soon as the request is durable in the queue without waiting for the runner to take it.',
+        },
         confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
       },
       required: ['command', 'confirm'],
@@ -157,6 +187,7 @@ const mcpTools = [
     run: async function (ctx, args) {
       needConfirm(args);
       if (!args.cwd) throw new Error('cwd is required from an MCP call (the server runs in its own directory)');
+      const detach = args.detach === true;
       if (args.account) {
         const runnercli = await import('./runnercli.js');
         const r = await runnercli.startOnAccount(
@@ -171,10 +202,14 @@ const mcpTools = [
             'critical-lock': args.criticalLock,
             model: args.model,
             light: args.light === true,
+            priority: args.priority,
+            reason: args.reason,
+            detach: detach,
           },
           (args.command || []).map(String),
           {},
         );
+        if (detach) return detachResult(ctx, r.job, { account: r.account, reason: r.reason });
         return { job: r.job, account: r.account, reason: r.reason };
       }
       if (!args.owner) throw new Error('owner is required (or give account)');
@@ -187,7 +222,11 @@ const mcpTools = [
         critical: args.critical === true,
         criticalLock: args.criticalLock,
         light: args.light === true,
+        priority: args.priority,
+        reason: args.reason,
+        detach: detach,
       });
+      if (detach) return detachResult(ctx, rec);
       return { job: rec };
     },
   },
@@ -213,6 +252,36 @@ const mcpTools = [
         graceMs: typeof args.graceSeconds === 'number' ? args.graceSeconds * 1000 : undefined,
         by: 'mcp',
       });
+    },
+  },
+  {
+    name: 'keyflip_run_prio',
+    title: 'Change a waiting runner job priority',
+    description:
+      'Change the queue priority (high, normal, low) of a waiting or queued runner job. High priority requires a non-empty reason. Refused for running or finished jobs. Ask the user first, then set confirm=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Job id (from keyflip_run_list).' },
+        priority: { type: 'string', enum: runner.PRIORITIES, description: 'New queue priority: high, normal, or low.' },
+        by: {
+          type: 'string',
+          description: 'Optional actor label (e.g. "<tool>:<name>"). Defaults to KEYFLIP_RUN_OWNER or the job owner.',
+        },
+        reason: {
+          type: 'string',
+          description:
+            'Why this priority was chosen (required when priority is "high"; optional for normal/low; single-line, max 200 chars).',
+        },
+        confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
+      },
+      required: ['id', 'priority', 'confirm'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    run: async function (ctx, args) {
+      needConfirm(args);
+      return runner.prio(ctx, String(args.id), args.priority, { by: args.by, reason: args.reason });
     },
   },
 ];

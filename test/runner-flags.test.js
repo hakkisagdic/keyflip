@@ -6,7 +6,7 @@ import assert from 'node:assert';
 import EventEmitter from 'events';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx } from './helpers.js';
+import { makeCtx, slow } from './helpers.js';
 import * as runner from '../src/runner.js';
 import * as runnercli from '../src/runnercli.js';
 import * as ledger from '../src/ledger.js';
@@ -666,4 +666,115 @@ test('8. CLI list/status show FLAG(...) next to state, --json includes flags, an
     'over-ceiling': flaggedAt,
   });
   assert.strictEqual('flags' in st.jobs.find((j) => j.id === j2.id), false, 'unflagged job stays slim');
+});
+
+// ---- FAB-3801: submit and the runner loop must not scan the whole process table or every job record -----------
+
+test('FAB-3801: findOwnerProcess asks ps about one pid per hop, never for the whole table', function () {
+  const rows = {
+    203: '  203   202   202       00:01 node bin/keyflip.js run',
+    202: '  202   201   202       05:00 /bin/zsh -c keyflip run',
+    201: '  201   200   201       10:00 python3 kfrun.py',
+    200: '  200     1   200    01:00:00 /Applications/Claude.app/claude-code/2.1.0/claude --output-format stream-json',
+  };
+  const calls = [];
+  const deps = {
+    run: function (cmd, args) {
+      calls.push(args.join(' '));
+      const pid = Number(args[args.length - 1]);
+      return { code: rows[pid] ? 0 : 1, stdout: rows[pid] ? rows[pid] + '\n' : '' };
+    },
+  };
+  const t0 = Date.UTC(2026, 11, 11, 4, 0, 0);
+  const found = runner.findOwnerProcess(203, t0, null, deps);
+  assert.deepStrictEqual(found, { ownerPid: 200, ownerStartedAtMs: t0 - 3600 * 1000 });
+  assert.strictEqual(calls.length, 4, calls.join(' | '));
+  calls.forEach(function (c) {
+    assert.ok(!/-ax/.test(c), 'no whole-table ps: ' + c);
+    assert.match(c, /-p \d+$/);
+  });
+  // explicit owner pid: one call
+  calls.length = 0;
+  assert.strictEqual(runner.findOwnerProcess(203, t0, 201, deps).ownerPid, 201);
+  assert.strictEqual(calls.length, 1);
+});
+
+test('FAB-3801: checkFlags with opts.ids reads only those records', async function () {
+  const ctx = makeCtx();
+  const now = Date.UTC(2026, 11, 8, 12, 0, 0);
+  const tracked = fakeJob(ctx, { startedAtMs: now - 13 * 3600 * 1000 });
+  const untracked = fakeJob(ctx, { startedAtMs: now - 13 * 3600 * 1000 });
+  const deps = { nowMs: () => now, pidAlive: () => true, ps: [], kill: function () {}, graceMs: 10 };
+  const res = await runner.checkFlags(ctx, { lastChecked: {}, lastOwnerEtime: {} }, { deps: deps, ids: [tracked.id] });
+  assert.strictEqual(res.checked, 1);
+  assert.ok(runner.readJob(ctx, tracked.id).flags['over-ceiling'], 'the tracked job is flagged');
+  assert.ok(!(runner.readJob(ctx, untracked.id).flags || {})['over-ceiling'], 'a record not passed in is not read');
+});
+
+test('FAB-3801: waitingAhead reads the queue, a parked job carries its slot count, a request is picked up at once', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', '1');
+  const ac = new AbortController();
+  let fakePid = 61000;
+  const fakeSpawn = function () {
+    const c = new EventEmitter();
+    c.pid = ++fakePid;
+    c.unref = function () {};
+    return c;
+  };
+  const alive = { pidAlive: () => true, groupAlive: () => true, ps: [] };
+  // The queue watcher is injected: real file events can lag by many seconds on a loaded machine (that made this
+  // test flaky). The tick is 60 s, so only the watcher callback can pick a request up within the bound below.
+  let onEvent = null;
+  let closed = false;
+  const fakeWatch = function (_dir, cb) {
+    onEvent = cb;
+    return {
+      close() {
+        closed = true;
+      },
+    };
+  };
+  const srv = runner.serve(ctx, {
+    pollMs: 60000,
+    handleSignals: false,
+    signal: ac.signal,
+    spawn: fakeSpawn,
+    deps: alive,
+    watch: fakeWatch,
+  });
+  const pump = setInterval(function () {
+    if (onEvent) onEvent('rename', 'request');
+  }, 50);
+  const k = slow();
+  try {
+    assert.strictEqual(typeof onEvent, 'function', 'serve armed the queue watcher');
+    const t = Date.now();
+    const first = await runner.submit(
+      ctx,
+      { owner: 'claude:a', cmd: ['sleep', '60'], cwd: ctx.home },
+      { deps: alive, waitMs: 4000 * k },
+    );
+    assert.strictEqual(first.state, 'running');
+    const second = await runner.submit(
+      ctx,
+      { owner: 'claude:b', cmd: ['sleep', '60'], cwd: ctx.home },
+      { deps: alive, waitMs: 4000 * k },
+    );
+    const third = await runner.submit(
+      ctx,
+      { owner: 'claude:c', cmd: ['sleep', '60'], cwd: ctx.home },
+      { deps: alive, waitMs: 4000 * k },
+    );
+    assert.ok(Date.now() - t < 3500 * k, 'picked up through the queue watcher: ' + (Date.now() - t) + ' ms');
+    assert.strictEqual(second.state, 'waiting');
+    assert.deepStrictEqual(second.waitSlots, { used: 1, max: 1 });
+    assert.strictEqual(runner.waitingAhead(ctx, second.id), 0);
+    assert.strictEqual(runner.waitingAhead(ctx, third.id), 1);
+  } finally {
+    clearInterval(pump);
+    ac.abort();
+    await srv;
+  }
+  assert.ok(closed, 'the watcher is closed when the runner stops');
 });

@@ -6,7 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as agyusage from '../src/agyusage.js';
-import { psSkipReason } from './helpers.js';
+import { psSkipReason, slow } from './helpers.js';
 
 const USAGE = {
   status: 'SUCCESS',
@@ -54,15 +54,6 @@ function alive(pid) {
   } catch (e) {
     return e.code === 'EPERM';
   }
-}
-
-function slow() {
-  const env = process.env.KEYFLIP_TEST_SLOW;
-  if (env !== undefined && env.trim() !== '') {
-    const n = Number(env);
-    if (Number.isInteger(n) && n >= 1) return n;
-  }
-  return Math.min(8, Math.max(1, Math.ceil(os.loadavg()[0] / (os.cpus().length || 1))));
 }
 
 async function waitForFile(filePath, maxMs) {

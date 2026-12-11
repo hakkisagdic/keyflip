@@ -172,8 +172,8 @@ test('contentHash is canonical: identical body -> identical hash, changed body -
 });
 
 // ---- HOSTILE: secrets must never reach a checkpoint ----
-const ANTHROPIC = 'sk-ant-api03-ABCDEFGHIJKLMNOP1234567890';
-const GH = 'ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+const ANTHROPIC = 'sk-ant-' + 'api03-ABCDEFGHIJKLMNOP1234567890';
+const GH = 'ghp' + '_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 
 test('secret leakage: summary prose, provider, and nested task fields are all redacted', function () {
   const proj = tmpProject();
@@ -260,4 +260,21 @@ test('prototype-pollution: a __proto__ key in tasksSnapshot cannot pollute Objec
     { run: fakeGit(), now: clockAt('2026-07-12T10:00:00.000Z') },
   );
   assert.strictEqual({}.polluted, undefined, 'Object.prototype not polluted');
+});
+
+test('SECRET_PATTERNS validate is honoured: low-entropy and env-ref stay, high-entropy assignment is masked', function () {
+  const proj = tmpProject();
+  const hiEntropy = 'Q9xK' + '7mZpL2vR8nW4cB6y';
+  const lowTok = 'token: ' + 'a'.repeat(20);
+  const envRef = 'api_' + 'key=${OPENAI_API_KEY}';
+  const realAssign = 'api_' + 'key=' + hiEntropy;
+  const cp = checkpoint.create(
+    proj,
+    { summary: lowTok + ' ' + envRef + ' ' + realAssign },
+    { run: fakeGit(), now: clockAt('2026-07-12T10:00:00.000Z') },
+  );
+  assert.ok(cp.summary.includes(lowTok), 'low-entropy token must stay unmasked');
+  assert.ok(cp.summary.includes(envRef), 'env-ref assignment must stay unmasked');
+  assert.strictEqual(cp.summary.includes(hiEntropy), false, 'high-entropy assignment must be masked');
+  assert.ok(cp.summary.includes(secretscan.REDACTED));
 });

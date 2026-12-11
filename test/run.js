@@ -56,7 +56,9 @@ const baseEnv = {};
 for (const [key, value] of Object.entries(process.env)) {
   const upper = key.toUpperCase();
   if (upper.startsWith('KEYFLIP_')) {
-    const allowed = upper === 'KEYFLIP_VCS' || upper.startsWith('KEYFLIP_TEST_') || upper.startsWith('KEYFLIP_RUN_');
+    const allowed =
+      (upper === 'KEYFLIP_VCS' || upper.startsWith('KEYFLIP_TEST_') || upper.startsWith('KEYFLIP_RUN_')) &&
+      upper !== 'KEYFLIP_RUN_DETACH';
     if (!allowed) continue;
   }
   baseEnv[key] = value;

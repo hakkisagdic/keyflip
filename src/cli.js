@@ -170,6 +170,7 @@ import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
+import * as _convmask from './convmask.js';
 import * as _convscrub from './convscrub.js';
 import * as _profanity from './profanity.js';
 import * as _profanityModel from './profanity-model.js';
@@ -965,7 +966,9 @@ async function cmdSwitch(ctx, rest) {
       return 1;
     }
     if (verified.length)
-      print(style.ok('✅') + ' Browser claude.ai is on: ' + emailDomainLabel(name, em) + ' (' + verified.join(', ') + ')');
+      print(
+        style.ok('✅') + ' Browser claude.ai is on: ' + emailDomainLabel(name, em) + ' (' + verified.join(', ') + ')',
+      );
     jsonOut({
       switched: verified.length ? { name: name, domain: emailDomain(em) || null } : null,
       cliSwitched: false,
@@ -1883,9 +1886,8 @@ async function cmdFailover(ctx, rest) {
     const cliSurf = st ? st.surface || 'cli-launcher' : cliTarget === 'settings' ? 'cli-settings' : 'cli-launcher';
     const chromeSummary =
       bsSt && bsSt.chrome
-        ? (bsSt.chrome.signedIn
-            ? emailDomainLabel(bsSt.chrome.account, bsSt.chrome.email)
-            : 'not signed in') + ' — not rotated; not on the gateway (cannot use it)'
+        ? (bsSt.chrome.signedIn ? emailDomainLabel(bsSt.chrome.account, bsSt.chrome.email) : 'not signed in') +
+          ' — not rotated; not on the gateway (cannot use it)'
         : 'not rotated; not on the gateway (cannot use it)';
     const surfaces = {
       cli: cliSurf,
@@ -4183,7 +4185,7 @@ function cmdConfig(ctx, rest) {
             ', default ' +
             JSON.stringify(s.default) +
             (s.values ? ', one of: ' + s.values.join('|') : '') +
-            (typeof s.min === 'number' ? ', ' + s.min + '..' + s.max : '');
+            (typeof s.min === 'number' ? ', ' + (s.allowZero ? '0 or ' : '') + s.min + '..' + s.max : '');
           print(style.bold(key) + ' = ' + JSON.stringify(eff[key]) + '  ' + style.dim('(' + meta + ')'));
           print('    ' + style.dim(s.help));
         });
@@ -4462,6 +4464,9 @@ function cmdSurfaces(ctx, rest) {
 
 // MCP server (stdio) so agents can inspect/switch accounts themselves.
 async function cmdMcp(ctx, rest) {
+  if (rest[0] === 'call') {
+    return mcp.callFromStdin(ctx);
+  }
   if (rest.indexOf('--register') !== -1) {
     // Write keyflip's own server entry (absolute node + script paths) into the registry and enable
     // it on every Anthropic surface whose config exists. Idempotent; other servers are untouched.
@@ -4496,6 +4501,9 @@ async function cmdMcp(ctx, rest) {
     print('plane (fleet_status/switch/send_account/collect/keys/trust), other-agent memory (agents),');
     print('diagnostics (doctor/usage_history), backup, skills, and the failover proxy.');
     print('Mutating tools require confirm=true — the agent is instructed to ask the user first.');
+    print(
+      'Stale-code guard: keyflip config set mcp.staleCode delegate|refuse|warn|off (default delegate; timeout mcp.staleDelegateTimeoutSec; delegates via `keyflip mcp call`).',
+    );
     return;
   }
   logmod.log('mcp server started');
@@ -7945,6 +7953,22 @@ function flagVal(rest, flag) {
   const i = rest.indexOf(flag);
   return i !== -1 ? rest[i + 1] : null;
 }
+function flagVals(rest, flag) {
+  const out = [];
+  const prefix = flag + '=';
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === flag) {
+      const v = rest[i + 1];
+      if (v === undefined) throw new Error(flag + ' requires a value');
+      out.push(v);
+      i++;
+    } else if (a.indexOf(prefix) === 0) {
+      out.push(a.slice(prefix.length));
+    }
+  }
+  return out;
+}
 // `keyflip sessions rebind <old-path> <new-path>` — re-link a project's chat history
 // after its folder was renamed/moved (Claude keys transcripts by the encoded cwd and
 // refuses a session whose cwd is gone, so a rename orphans the whole history).
@@ -9547,10 +9571,12 @@ const CONV_USAGE = [
   '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw]',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
-  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
+  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--shard k/n] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
+  '       keyflip conv index --spaces [--json]   list vector spaces on disk (main and raw layers) with size and coverage',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
-  '       keyflip conv index --embed-raw [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
+  '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
+  '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
   '       keyflip conv index --pause | --resume   pause all GPU embedding (main and raw layers; lexical indexing still runs) / lift the pause',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
   '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
@@ -9607,6 +9633,9 @@ const CONV_VALUE_FLAGS = [
   '--dedupe-chunks',
   '--duty',
   '--max-chunks',
+  '--embed-url',
+  '--shard',
+  '--hold-file',
 ];
 
 function convClip(s, n) {
@@ -9681,7 +9710,7 @@ function convRedact(rest) {
 }
 // Resolve an id/prefix/title to a loaded conversation. The catalog is a manifest read when the
 // index exists, so the common path parses exactly one transcript.
-function convLoad(ctx, ref) {
+function convLoad(ctx, ref, stats) {
   const cat = _convindex.catalog(ctx, {});
   const m = _conversations.matchRef(cat.conversations, ref);
   if (!m.match) {
@@ -9699,7 +9728,9 @@ function convLoad(ctx, ref) {
     return _conversations.get(ctx, ref);
   } catch (e) {
     // The source file was deleted: the index still holds the text.
-    if (e && e.code === 'CONV_SOURCE_GONE' && m.match.id) return _convindex.loadFromIndex(ctx, m.match.id);
+    if (e && e.code === 'CONV_SOURCE_GONE' && m.match.id) {
+      return _convindex.loadFromIndex(ctx, m.match.id, stats ? { stats: stats } : undefined);
+    }
     throw e;
   }
 }
@@ -9809,6 +9840,15 @@ async function convBuild(ctx, rest, embedDefault) {
       : noEmbed
         ? false
         : rest.indexOf('--embed') !== -1;
+  const embedUrls = flagVals(rest, '--embed-url');
+  const embedUrl = embedUrls.length ? embedUrls[embedUrls.length - 1] : null;
+  if (embedUrl === '') throw new Error('--embed-url requires a value');
+  const shards = flagVals(rest, '--shard');
+  const shard = shards.length ? shards[shards.length - 1] : null;
+  if (shard === '') throw new Error('--shard requires a value');
+  const holdFiles = flagVals(rest, '--hold-file');
+  if ((embedUrl || shard) && !embedOnly) throw new Error('--embed-url and --shard require --embed-only');
+  if (holdFiles.length && !embed) throw new Error('--hold-file requires embedding (--embed or --embed-only)');
   const background = rest.indexOf('--background') !== -1 && rest.indexOf('--foreground') === -1;
   const t0 = Date.now();
   let lastPct = -1;
@@ -9817,6 +9857,9 @@ async function convBuild(ctx, rest, embedDefault) {
     limitSources: ls.value,
     embed: embed,
     embedOnly: embedOnly,
+    embedUrl: embedUrl,
+    shard: shard,
+    holdFiles: holdFiles,
     embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
     embedBatch: batch.value != null ? batch.value : _cfg.get(ctx, 'conv.embedBatch'),
     maxEmbedSources: maxEmbed.value,
@@ -9862,9 +9905,20 @@ async function convEmbedRaw(ctx, rest) {
   if (!maxRss.ok) throw new Error(maxRss.error);
   const maxRun = convInt(rest, '--max-run-min', null, 0, 10080);
   if (!maxRun.ok) throw new Error(maxRun.error);
+  const embedUrls = flagVals(rest, '--embed-url');
+  const embedUrl = embedUrls.length ? embedUrls[embedUrls.length - 1] : null;
+  if (embedUrl === '') throw new Error('--embed-url requires a value');
+  const shards = flagVals(rest, '--shard');
+  const shard = shards.length ? shards[shards.length - 1] : null;
+  if (shard === '') throw new Error('--shard requires a value');
+  const holdFiles = flagVals(rest, '--hold-file');
   let lastPct = -1;
   return _convindex.embedRaw(ctx, {
     duty: duty.value,
+    alongsideMain: rest.indexOf('--alongside-main') !== -1 ? true : undefined,
+    embedUrl: embedUrl,
+    shard: shard,
+    holdFiles: holdFiles,
     embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
     embedBatch: batch.value != null ? batch.value : _cfg.get(ctx, 'conv.embedBatch'),
     maxChunks: maxChunks.value,
@@ -9936,7 +9990,21 @@ function convRawVectorsText(e) {
     (e.pendingChunks ? ' · ~' + e.pendingTokensEstimate + ' tokens pending' : '');
   if (e.paused) line += ' · paused (`keyflip conv index --resume`)';
   else if (e.running)
-    line += ' · running (pid ' + e.running.pid + (e.running.duty ? ', duty ' + e.running.duty + '%' : '') + ')';
+    line +=
+      ' · running (pid ' +
+      e.running.pid +
+      (e.running.duty ? ', duty ' + e.running.duty + '%' : '') +
+      (e.running.total ? ', ' + (e.running.done || 0) + '/' + e.running.total : '') +
+      ')';
+  if (e.shards && e.shards.length) {
+    line +=
+      ' · ' +
+      e.shards
+        .map(function (sh) {
+          return 'shard ' + sh.shard + ' (pid ' + sh.pid + ' · ' + (sh.done || 0) + '/' + (sh.total || 0) + ')';
+        })
+        .join(', ');
+  }
   if (e.last && e.last.at) {
     const why = e.last.complete ? 'complete' : e.last.waiting || e.last.stopped || (e.last.error ? 'error' : null);
     line += ' · last run ' + convWhen(e.last.at) + ' ago' + (why ? ' (' + why + ')' : '');
@@ -9993,9 +10061,18 @@ function convVectorsLine(r, alwaysShowRemaining) {
   }
   if (!r.embedding) return null;
   if (r.embedding.busy) {
+    const why =
+      r.embedding.busyReason === 'shard-n-mismatch'
+        ? ' (different shard count running)'
+        : r.embedding.busyReason === 'shard-running'
+          ? ' (shard run active)'
+          : r.embedding.busyReason === 'unsharded-running'
+            ? ' (unsharded run active)'
+            : '';
     return style.dim(
       'Vectors: another embedding pass is already running' +
         (r.embedding.busyPid ? ' (pid ' + r.embedding.busyPid + ')' : '') +
+        why +
         ' — skipped duplicate embed work.',
     );
   }
@@ -10003,7 +10080,9 @@ function convVectorsLine(r, alwaysShowRemaining) {
     return style.warn(
       'Vectors: ' +
         (r.embedded ? r.embedded + ' conversation(s) embedded · ' : '') +
-        'embedding paused (keyflip conv index --resume)' +
+        (r.embedding.holdFile
+          ? 'embedding paused (hold file present)'
+          : 'embedding paused (keyflip conv index --resume)') +
         (alwaysShowRemaining || r.embedding.remainingSources
           ? ' · ' + (r.embedding.remainingSources || 0) + ' remaining'
           : ''),
@@ -10056,6 +10135,9 @@ function convReportText(ctx, r) {
         ' chunk(s) profanity-masked' +
         (r.profanityModelMasked ? ' (' + r.profanityModelMasked + ' by model)' : ''),
     );
+  }
+  if (r.secretsMasked) {
+    parts.push(r.secretsMasked + ' secret(s) masked');
   }
   if (r.duplicates) parts.push(r.duplicates + ' id collision(s) kept apart');
   if (r.truncated) parts.push(r.truncated + ' truncated');
@@ -10388,6 +10470,30 @@ async function cmdConv(ctx, rest) {
           ' value(s) scrubbed',
       );
       if (st.raw.embedding) print('    ' + convRawVectorsText(st.raw.embedding));
+      if (st.raw.spaces && st.raw.spaces.length) {
+        st.raw.spaces.forEach(function (sp) {
+          const tags = [];
+          if (sp.searchActive) tags.push('search');
+          if (sp.isBuild) tags.push('build');
+          if (sp.isLegacy) tags.push('legacy');
+          print(
+            '    raw space ' +
+              (sp.model || '?') +
+              ' @ ' +
+              (sp.host || '?') +
+              (sp.dims ? ' (dim ' + sp.dims + ')' : '') +
+              ' · ' +
+              sp.embeddedChunks +
+              '/' +
+              sp.totalChunks +
+              ' chunks (' +
+              sp.coverage +
+              '%) · float16 · ' +
+              fmtBytes(sp.bytes || 0) +
+              (tags.length ? ' [' + tags.join(', ') + ']' : ''),
+          );
+        });
+      }
     }
     print('  profanity filter: ' + st.profanityFilter + ' · ' + (st.profanityMasked || 0) + ' chunk(s) masked');
     print(
@@ -10398,6 +10504,15 @@ async function cmdConv(ctx, rest) {
           : ''),
     );
     if (st.embedPaused) print('  ' + style.warn('embedding: paused') + ' (`keyflip conv index --resume` lifts it)');
+    if (st.rescrub && st.rescrub.status === 'partial') {
+      print(
+        '  ' +
+          style.warn('rescrub: partial') +
+          ' (' +
+          (st.rescrub.filesScanned || 0) +
+          ' files scanned) — rerun `keyflip conv index --rescrub` to finish',
+      );
+    }
     if (st.embedding) {
       print(
         '  embeddings: ' +
@@ -10436,6 +10551,24 @@ async function cmdConv(ctx, rest) {
         );
       }
     } else print('  embeddings: none — `keyflip conv index --embed` turns on semantic/hybrid search');
+    if (st.embedShards && st.embedShards.length) {
+      st.embedShards.forEach(function (sh) {
+        print(
+          '    ' +
+            style.dim(
+              'shard ' +
+                sh.shard +
+                ' running (pid ' +
+                sh.pid +
+                ' · ' +
+                (sh.done || 0) +
+                '/' +
+                (sh.total || 0) +
+                ' sources)',
+            ),
+        );
+      });
+    }
     if (st.pendingChunks > 0) {
       print(
         '  pending: ' +
@@ -10451,6 +10584,40 @@ async function cmdConv(ctx, rest) {
       );
     } else if (st.embedRate > 0) {
       print('  embed rate: ' + st.embedRate + ' chunks/h (last 60 min)');
+    }
+    if (st.spaces && st.spaces.length) {
+      print(
+        '  spaces (search policy: ' +
+          ((st.searchSpace && st.searchSpace.policy) || 'auto') +
+          (st.searchSpace && st.searchSpace.model ? ', active: ' + st.searchSpace.model : '') +
+          '):',
+      );
+      st.spaces.forEach(function (sp) {
+        const tags = [];
+        if (sp.searchActive) tags.push('search');
+        if (sp.isBuild) tags.push('build');
+        if (sp.isLegacy) tags.push('legacy');
+        let line =
+          '    ' +
+          (sp.model || '?') +
+          ' @ ' +
+          (sp.host || '?') +
+          (sp.dims ? ' (dim ' + sp.dims + ')' : '') +
+          ' · ' +
+          sp.embeddedChunks +
+          '/' +
+          sp.totalChunks +
+          ' chunks (' +
+          sp.coverage +
+          '%) · ' +
+          fmtBytes(sp.bytes || 0) +
+          (tags.length ? ' [' + tags.join(', ') + ']' : '');
+        if (sp.isBuild) {
+          line += ' · rate ' + (sp.embedRate || 0) + ' chunks/h';
+          if (sp.embedEta) line += ' · ETA ' + sp.embedEta;
+        }
+        print(line);
+      });
     }
     if (s.byApp) {
       print('  by app:');
@@ -10475,6 +10642,49 @@ async function cmdConv(ctx, rest) {
   }
 
   if (sub === 'index') {
+    if (args.indexOf('--spaces') !== -1) {
+      const res = _convindex.listSpaces(ctx);
+      if (JSON_MODE) return jsonOut(res);
+      if (!res.exists) {
+        print('No conversation index yet.');
+        return;
+      }
+      const printLayer = function (label, rows) {
+        print(label + ':');
+        if (!rows || !rows.length) {
+          print('  (none)');
+          return;
+        }
+        rows.forEach(function (sp) {
+          const tags = [];
+          if (sp.searchActive) tags.push('search');
+          if (sp.isBuild) tags.push('build');
+          if (sp.isLegacy) tags.push('legacy');
+          print(
+            '  ' +
+              (sp.store || sp.space) +
+              ' · ' +
+              (sp.model || '?') +
+              ' @ ' +
+              (sp.host || '?') +
+              (sp.dims ? ' (dim ' + sp.dims + ')' : '') +
+              ' · ' +
+              sp.embeddedChunks +
+              '/' +
+              sp.totalChunks +
+              ' chunks (' +
+              sp.coverage +
+              '%) · ' +
+              fmtBytes(sp.bytes || 0) +
+              (tags.length ? ' [' + tags.join(', ') + ']' : ''),
+          );
+        });
+      };
+      printLayer('Main vector spaces', res.main);
+      printLayer('Raw vector spaces', res.raw);
+      print('Total vector disk usage: ' + fmtBytes(res.totalBytes || 0));
+      return;
+    }
     // FAB-2914 D3 + FAB-3428: pause/resume all GPU embedding (main and raw layers).
     if (args.indexOf('--pause') !== -1) {
       const r = _convindex.embedPause(ctx, true);
@@ -10523,6 +10733,66 @@ async function cmdConv(ctx, rest) {
         jsonOut(r);
       } else {
         print(convEmbedRawText(r));
+      }
+      if (!r.ok) process.exitCode = 1;
+      return;
+    }
+    if (args.indexOf('--rescrub') !== -1) {
+      const maxRun = convInt(args, '--max-run-min', null, 0, 10080);
+      if (!maxRun.ok) return fail(maxRun.error);
+      const maxRss = convInt(args, '--max-rss-mb', null, 0, 262144);
+      if (!maxRss.ok) return fail(maxRss.error);
+      let r;
+      try {
+        r = await _convindex.rescrub(ctx, {
+          dryRun: args.indexOf('--dry-run') !== -1,
+          maxRunMinutes: maxRun.value != null ? maxRun.value : _cfg.get(ctx, 'conv.maxRunMinutes'),
+          maxRssMb: maxRss.value != null ? maxRss.value : _cfg.get(ctx, 'conv.maxRssMb'),
+          stopOnSignal: true,
+          log: function (line) {
+            print(style.dim(new Date().toISOString() + ' conv index --rescrub: ' + line));
+          },
+        });
+      } catch (e) {
+        return fail((e && e.message) || String(e));
+      }
+      if (JSON_MODE) {
+        jsonOut(r);
+      } else if (r.busy) {
+        print(
+          r.message || 'another conv index run is in progress (pid ' + (r.busyPid || '?') + '); this one did nothing',
+        );
+      } else {
+        const lines = [
+          (r.dryRun ? 'Rescrub dry-run: ' : 'Rescrub: ') +
+            r.filesScanned +
+            ' file(s) scanned · ' +
+            r.filesChanged +
+            ' file(s) ' +
+            (r.dryRun ? 'would change' : 'changed') +
+            ' · ' +
+            r.valuesMasked +
+            ' secret(s) ' +
+            (r.dryRun ? 'found' : 'masked') +
+            ' · ' +
+            r.vectorsDropped +
+            ' vector(s) ' +
+            (r.dryRun ? 'would drop' : 'dropped'),
+        ];
+        const labelKeys = Object.keys(r.byLabel || {});
+        if (labelKeys.length) {
+          lines.push(style.dim('  labels: ' + labelKeys.map((k) => k + '=' + r.byLabel[k]).join(', ')));
+        }
+        if (r.stopped) {
+          lines.push(style.warn('Stopped early: ' + r.stopped.message));
+        }
+        if (!r.dryRun && r.vectorsDropped > 0) {
+          lines.push(style.dim('  re-embed updated sources: keyflip conv index --embed-only'));
+        }
+        if (r.errors && r.errors.length) {
+          lines.push(style.warn('  ' + r.errors.length + ' error(s): ' + r.errors.map((e) => e.error).join('; ')));
+        }
+        print(lines.join('\n'));
       }
       if (!r.ok) process.exitCode = 1;
       return;
@@ -10656,8 +10926,9 @@ async function cmdConv(ctx, rest) {
     } catch (e) {
       return fail((e && e.message) || String(e));
     }
-    if (JSON_MODE) return jsonOut(r);
-    print(convReportText(ctx, r));
+    if (JSON_MODE) jsonOut(r);
+    else print(convReportText(ctx, r));
+    if (r && r.embedOnly && !r.ok) process.exitCode = 1;
     return;
   }
 
@@ -10777,6 +11048,10 @@ async function cmdConv(ctx, rest) {
     if (!query) return fail(CONV_USAGE);
     const mode = convMode(args) || 'hybrid';
     const st = _convindex.status(ctx);
+    const activeSp = (st.spaces || []).find(function (sp) {
+      return sp.searchActive;
+    });
+    const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
     if (!st.exists) {
       print(style.dim('· no index yet — building it once before searching.'));
       try {
@@ -10784,7 +11059,7 @@ async function cmdConv(ctx, rest) {
       } catch (e) {
         return fail((e && e.message) || String(e));
       }
-    } else if ((mode === 'semantic' || mode === 'hybrid') && !st.vectorChunks) {
+    } else if ((mode === 'semantic' || mode === 'hybrid') && !activeVecChunks) {
       if (st.staleVectorChunks) {
         const targetModel = (st.embedding && st.embedding.model) || 'bge-m3';
         const bgRunning = st.backgroundEmbed && st.backgroundEmbed.running;
@@ -10856,11 +11131,22 @@ async function cmdConv(ctx, rest) {
       if (!budget.ok) return fail(budget.error);
       const expand = convInt(args, '--expand', 1, 0, 5);
       if (!expand.ok) return fail(expand.error);
+      const packStats = { masked: 0 };
       const pack = _convindex.contextPack(ctx, query, r.hits || [], {
         budget: budget.value,
         expand: expand.value,
+        stats: packStats,
       });
-      if (JSON_MODE) return jsonOut({ query: query, mode: r.mode || mode, hits: r.hits || [], context: pack });
+      if (JSON_MODE) {
+        return jsonOut({
+          query: query,
+          mode: r.mode || mode,
+          space: r.space || null,
+          hits: r.hits || [],
+          context: pack,
+          masked: packStats.masked,
+        });
+      }
       process.stdout.write(pack.slice(-1) === '\n' ? pack : pack + '\n');
       return;
     }
@@ -10868,8 +11154,10 @@ async function cmdConv(ctx, rest) {
       return jsonOut({
         query: query,
         mode: r.mode || mode,
+        space: r.space || null,
         hits: r.hits,
         collapsed: r.collapsed || 0,
+        masked: r.masked || 0,
         coverage: r.semanticCoverage || r.coverage || null,
         semanticError: r.semanticError || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
@@ -10881,12 +11169,16 @@ async function cmdConv(ctx, rest) {
   if (sub === 'show' || sub === 'get') {
     const ref = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!ref) return fail(CONV_USAGE);
+    const loadStats = { masked: 0 };
     let conv;
     try {
-      conv = convLoad(ctx, ref);
+      conv = convLoad(ctx, ref, loadStats);
     } catch (e) {
       return convFailLoad(e);
     }
+    const maskedConv = _convmask.maskConversation(conv);
+    conv = maskedConv.conv;
+    const maskedCount = loadStats.masked + maskedConv.count;
     const format = flagVal(args, '--format');
     const out = flagVal(args, '--out');
     if (format || out) {
@@ -10906,6 +11198,10 @@ async function cmdConv(ctx, rest) {
           });
         } catch (e) {
           return fail((e && e.message) || String(e));
+        }
+        if (maskedCount > 0) {
+          res.redacted = (res.redacted || 0) + maskedCount;
+          res.masked = maskedCount;
         }
         if (JSON_MODE) return jsonOut(res);
         print(
@@ -10932,7 +11228,7 @@ async function cmdConv(ctx, rest) {
       process.stdout.write(rendered.content.slice(-1) === '\n' ? rendered.content : rendered.content + '\n');
       return;
     }
-    if (JSON_MODE) return jsonOut({ conversation: conv });
+    if (JSON_MODE) return jsonOut({ conversation: conv, masked: maskedCount });
     const head = [
       conv.app,
       conv.surface,
@@ -14828,8 +15124,7 @@ async function cmdRun(ctx, rest) {
 
   const rawWait = String(process.env.KEYFLIP_RUN_LOCK_WAIT_MS || '').trim();
   const parsedWait = /^[0-9]+$/.test(rawWait) ? Number(rawWait) : NaN;
-  const waitMs =
-    isFinite(parsedWait) && rawWait !== '' ? Math.min(300000, Math.max(50, parsedWait)) : 30000;
+  const waitMs = isFinite(parsedWait) && rawWait !== '' ? Math.min(300000, Math.max(50, parsedWait)) : 30000;
   let dir;
   let prepLock;
   try {
@@ -16714,7 +17009,11 @@ async function cmdBrowser(ctx, rest) {
           id: row.id,
           name: row.name,
           signedIn: row.signedIn,
-          label: row.signedIn ? (row.account ? emailDomainLabel(row.account, row.email) : 'signed in') : 'not signed in',
+          label: row.signedIn
+            ? row.account
+              ? emailDomainLabel(row.account, row.email)
+              : 'signed in'
+            : 'not signed in',
           account: row.account,
           verified: row.verified,
           rotated: false,
@@ -17509,7 +17808,7 @@ function cmdCommandCode(ctx, rest) {
   );
 }
 
-// `keyflip <grok|qwen|kimi|hermes> [status|list|capture|switch|backups|restore|remove]` —
+// `keyflip <grok|qwen|kimi|hermes|droid|amp|kilocode> [status|list|capture|switch|backups|restore|remove]` —
 // unified account capture & switch adapter for supported JSON-backed CLI surfaces.
 function cmdCliSurface(ctx, surfaceId, rest) {
   logmod.log(surfaceId + ' invoked');
@@ -20097,7 +20396,7 @@ function cmdLaunchCmd(ctx, rest) {
   const arg = positional[0];
   if (!arg)
     return fail(
-      'usage: keyflip launch-cmd <name|number> [--surface claude|codex|grok|command-code] [--shell posix|powershell] [--prepare]',
+      'usage: keyflip launch-cmd <name|number> [--surface claude|codex|grok|qwen|kimi|hermes|droid|amp|kilocode|command-code] [--shell posix|powershell] [--prepare]',
     );
   const resolved = core.resolveProfile(ctx, arg) || arg;
   let out;
@@ -20755,6 +21054,9 @@ async function dispatch(ctx, cmd, rest) {
       case 'qwen':
       case 'kimi':
       case 'hermes':
+      case 'droid':
+      case 'amp':
+      case 'kilocode':
         return ['capture', 'save', 'switch', 'use', 'restore', 'remove', 'rm'].indexOf(rest[0]) !== -1
           ? withLock(ctx, function () {
               return cmdCliSurface(ctx, cmd, rest);

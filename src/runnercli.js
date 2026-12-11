@@ -12,11 +12,15 @@ import * as accountdir from './accountdir.js';
 import * as profiles from './profiles.js';
 
 const RUN_USAGE = [
-  'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical] [--light]',
-  '                   [--cwd D] [--log F] [--label L] [--owner-pid N] [--max-hours N] [--env KEY=VALUE]... -- <cmd...>',
-  "                   (an option this command does not know is refused; --env cannot set the job's login or API key)",
-  '       keyflip run --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
-  '                   [--fallback <provider>] [--owner …] [--critical] [--attach] -- claude -p "…"',
+  'usage: keyflip run [start] --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical] [--light]',
+  '                   [--priority high|normal|low] [--reason <text>] [--detach] [--cwd D] [--log F] [--label L]',
+  '                   [--owner-pid N] [--max-hours N] [--env KEY=VALUE]... -- <cmd...>',
+  "                   (an option this command does not know is refused; --env cannot set the job's login or API key;",
+  '                    --priority high requires --reason <text>)',
+  '                   (--detach / KEYFLIP_RUN_DETACH=1: return once queued without waiting for the runner to take it)',
+  '       keyflip run [start] --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
+  '                   [--fallback <provider>] [--owner …] [--critical] [--light]',
+  '                   [--priority high|normal|low] [--reason <text>] [--detach] [--attach] -- claude -p "…"',
   "                   (--attach: run it here, on this terminal's stdio, not under the runner; it counts as",
   "                    a running job on that account until it exits; the exit code is the command's,",
   '                    or 75 when no account has room now or the pick queue stayed full)',
@@ -28,15 +32,20 @@ const RUN_USAGE = [
   '                    keyflip provider profile, e.g. the keysmith gateway)',
   '       keyflip run list [--owner X] [--tool T] [--running] [--all]',
   '                        (--all: include archived finished jobs)',
-  '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S [--force])',
+  '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S --poll-ms N; stop --signal S --grace S [--force])',
   '       keyflip run light|unlight <id>             (re-class a running job on the next scheduling pass)',
+  '       keyflip run prio <id> <high|normal|low> [--by <tool>:<name>] [--reason <text>]',
+  '                                                   (change a waiting/queued job priority; high requires --reason)',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
   '       keyflip run orphans-at-risk [--tool T]      (read-only: what would die if that app quit)',
   '       keyflip run install [--force]|uninstall|service [--check]|serve (the launchd agent ' + runner.LABEL + ')',
   '  tools: ' + runner.TOOLS.join(', '),
+  '  orphan idle stop: config runner.orphanIdleMin (default 120, 0 = off) and runner.orphanGraceMin (default 10)',
   '  The job runs under the keyflip runner in its own process group, not under the caller, so it',
   '  survives the caller (and its app) quitting. keyflip run <account> still starts a parallel session.',
 ].join('\n');
+
+const PRIO_USAGE = 'usage: keyflip run prio <id> <high|normal|low> [--by <tool>:<name>] [--reason <text>]';
 
 const LEDGER_USAGE = [
   'usage: keyflip ledger [query] [--since 2h] [--until T] [--tool T] [--kind K] [--owner X]',
@@ -85,6 +94,13 @@ function parseArgs(args, valued, multi) {
   return { flags: flags, pos: pos };
 }
 
+function fmtClockHHMM(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return null;
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
 function fmtJob(j) {
   const flagNames =
     j.flags && typeof j.flags === 'object'
@@ -94,6 +110,8 @@ function fmtJob(j) {
       : [];
   const flg = flagNames.length ? ' FLAG(' + flagNames.join(',') + ')' : '';
   const ownerNote = flagNames.indexOf('owner-gone') !== -1 ? ' starter process gone (session may live)' : '';
+  const idleHHMM = j.state === 'running' && j.orphanStopAt ? fmtClockHHMM(j.orphanStopAt) : null;
+  const idleStop = idleHHMM ? ' idle-stop-at=' + idleHHMM : '';
   const crit = j.inCritical ? ' CRITICAL(' + j.criticalReasons.join(',') + ')' : '';
   let stateStr = j.state;
   if (j.state === 'waiting') {
@@ -106,14 +124,20 @@ function fmtJob(j) {
       : ' exit=' +
         (j.exitCode === null || j.exitCode === undefined ? '-' : j.exitCode) +
         (j.signal ? ' ' + j.signal : '');
+  const prio =
+    (j.state === 'waiting' || j.state === 'queued' || j.state === 'running') && j.priority && j.priority !== 'normal'
+      ? ' prio=' + j.priority
+      : '';
   return (
     j.id +
     '  ' +
     stateStr +
     end +
+    prio +
     flg +
     ownerNote +
     (j.light && j.lightBy ? ' lightBy=' + j.lightBy : '') +
+    idleStop +
     crit +
     '  ' +
     j.owner +
@@ -145,11 +169,39 @@ const START_FLAGS = [
   'env',
   'critical',
   'light',
+  'priority',
+  'reason',
+  'detach',
+  'no-detach',
   'attach',
   'force',
   'json',
   'help',
 ];
+const WAIT_POLL_DEFAULT_MS = 500;
+const WAIT_POLL_MIN_MS = 100;
+const WAIT_POLL_MAX_MS = 60000;
+
+function parsePollMs(raw) {
+  const s = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error('--poll-ms must be an integer between ' + WAIT_POLL_MIN_MS + ' and ' + WAIT_POLL_MAX_MS);
+  }
+  const n = parseInt(s, 10);
+  if (n < WAIT_POLL_MIN_MS || n > WAIT_POLL_MAX_MS) {
+    throw new Error(
+      '--poll-ms must be an integer between ' + WAIT_POLL_MIN_MS + ' and ' + WAIT_POLL_MAX_MS + ' (got ' + n + ')',
+    );
+  }
+  return n;
+}
+
+function resolveDetach(flags, env) {
+  if (flags && flags.detach) return true;
+  if (flags && flags['no-detach']) return false;
+  const e = env || process.env;
+  return String((e && e.KEYFLIP_RUN_DETACH) || '').trim() === '1';
+}
 // Names that would swap the job's login or put it on the paid API: not settable by --env (the account the
 // job runs on is chosen by --account, the pacing model, or the runner, never by an environment override).
 const FORBIDDEN_ENV =
@@ -200,6 +252,8 @@ function startFailCode(e) {
 // deps: submit (runner.submit), pace (pace deps: infos, jobs, nowMs, …), env (the base environment).
 async function startOnAccount(ctx, f, cmd, deps) {
   deps = deps || {};
+  const startPriority = f.priority !== undefined ? runner.parsePriority(f.priority, true) : 'normal';
+  runner.parsePriorityReason(startPriority, f.reason);
   const submit = deps.submit || runner.submit;
   const paceDeps = Object.assign({ model: f.model, strategy: f.strategy }, deps.pace || {});
   let account;
@@ -280,11 +334,14 @@ async function startOnAccount(ctx, f, cmd, deps) {
       critical: !!f.critical,
       criticalLock: f['critical-lock'],
       light: !!f.light,
+      priority: f.priority,
+      reason: f.reason,
       ownerPid: f['owner-pid'],
       maxHours: f['max-hours'],
       env: env,
       account: account,
       accountDir: home.dir,
+      ...(f.detach !== undefined ? { detach: !!f.detach } : {}),
     });
   } catch (e) {
     await pace.release(ctx, token, null);
@@ -399,9 +456,12 @@ async function startOnFallback(ctx, f, cmd, deps, why) {
     critical: !!f.critical,
     criticalLock: f['critical-lock'],
     light: !!f.light,
+    priority: f.priority,
+    reason: f.reason,
     ownerPid: f['owner-pid'],
     maxHours: f['max-hours'],
     env: env,
+    ...(f.detach !== undefined ? { detach: !!f.detach } : {}),
   });
   return { job: rec, account: null, provider: name, reason: 'fallback to provider ' + name + ' — ' + why };
 }
@@ -440,7 +500,11 @@ async function runCli(ctx, rest, io, deps) {
         'model',
         'fallback',
         'strategy',
+        'priority',
+        'reason',
+        'by',
         'env',
+        'poll-ms',
       ],
       ['env'],
     );
@@ -448,16 +512,25 @@ async function runCli(ctx, rest, io, deps) {
     return io.fail(e.message + '\n' + RUN_USAGE);
   }
   const f = p.flags;
+  const isStart = !sub || sub === 'start';
 
   // FAB-2223: an option this command does not know is refused, never silently dropped (`--env FOO=1` used to
   // vanish and the job ran without it). The starting form knows these; the subcommands keep their own.
-  if (!sub) {
+  if (isStart) {
     const known = START_FLAGS;
     const bad = Object.keys(f).filter((k) => known.indexOf(k) === -1);
     if (bad.length)
       return io.fail(
         'unknown option' + (bad.length > 1 ? 's' : '') + ': ' + bad.map((k) => '--' + k).join(', ') + '\n' + RUN_USAGE,
       );
+    if (f.priority !== undefined) {
+      try {
+        const parsedPrio = runner.parsePriority(f.priority, true);
+        runner.parsePriorityReason(parsedPrio, f.reason);
+      } catch (e) {
+        return io.fail(e.message + '\n' + RUN_USAGE);
+      }
+    }
   }
   let extraEnv = null;
   if (f.env) {
@@ -469,8 +542,11 @@ async function runCli(ctx, rest, io, deps) {
     f.extraEnv = extraEnv; // read by startOnAccount / startOnFallback
   }
 
-  if (!sub) {
+  if (isStart) {
     if (!cmd.length) return io.fail('nothing to run: put the command after --\n' + RUN_USAGE);
+    if (f.detach && f['no-detach']) return io.fail('cannot pass both --detach and --no-detach\n' + RUN_USAGE);
+    const detach = resolveDetach(f, process.env);
+    if (f.attach && detach && f.detach) return io.fail('--attach and --detach cannot be used together\n' + RUN_USAGE);
     let rec;
     let picked = null;
     try {
@@ -493,7 +569,7 @@ async function runCli(ctx, rest, io, deps) {
       if (f.account) {
         let r;
         try {
-          r = await startOnAccount(ctx, f, cmd, {});
+          r = await startOnAccount(ctx, Object.assign({}, f, { detach: detach }), cmd, {});
         } catch (e) {
           // The pick queue was full: nothing was submitted, exit 75 so the caller asks again later.
           if (e && e.code === 'PICK_BUSY') {
@@ -515,6 +591,9 @@ async function runCli(ctx, rest, io, deps) {
           critical: !!f.critical,
           criticalLock: f['critical-lock'],
           light: !!f.light,
+          priority: f.priority,
+          reason: f.reason,
+          detach: detach,
           ownerPid: f['owner-pid'],
           maxHours: f['max-hours'],
           env: extraEnv ? Object.assign({}, process.env, extraEnv) : undefined,
@@ -523,7 +602,18 @@ async function runCli(ctx, rest, io, deps) {
     } catch (e) {
       return io.fail(e.message);
     }
-    out(picked ? { job: rec, account: picked.account, reason: picked.reason } : { job: rec }, function () {
+    const runnerDown = detach && rec.runnerPid === null;
+    const payload = picked ? { job: rec, account: picked.account, reason: picked.reason } : { job: rec };
+    if (detach) {
+      payload.detached = true;
+      payload.recordPath = runner.jobFile(ctx, rec.id);
+      payload.queuePath = runner.queueFile(ctx, rec.id);
+      if (runnerDown) {
+        payload.runnerAlive = false;
+        payload.warning = runner.RUNNER_DOWN_MESSAGE;
+      }
+    }
+    out(payload, function () {
       io.print(rec.id);
       if (picked)
         io.print(
@@ -534,9 +624,13 @@ async function runCli(ctx, rest, io, deps) {
             ')',
         );
       if (rec.state === 'waiting') {
-        const slots = runner.slotsSummary(ctx);
+        // The runner records the slot count when it parks the job; scanning every record took seconds under load.
+        const slots =
+          rec.waitSlots && typeof rec.waitSlots.used === 'number' ? rec.waitSlots : runner.slotsSummary(ctx);
         const ahead = runner.waitingAhead(ctx, rec.id);
         io.print('  waiting for a runner slot (' + slots.used + '/' + slots.max + ' busy, ' + ahead + ' ahead)');
+      } else if (detach) {
+        io.print('  waiting for the runner to take it (detached)');
       } else {
         io.print(
           '  ' + rec.state + ' under the runner' + (rec.pid ? ' (pid ' + rec.pid + ', group ' + rec.pgid + ')' : ''),
@@ -544,6 +638,9 @@ async function runCli(ctx, rest, io, deps) {
       }
       io.print('  log: ' + rec.log);
       io.print('  keyflip run status ' + rec.id + '   ·   keyflip run stop ' + rec.id);
+      if (runnerDown) {
+        io.print('  ' + runner.RUNNER_DOWN_MESSAGE);
+      }
     });
     if (rec.state === 'failed') process.exitCode = 1;
     return;
@@ -577,9 +674,13 @@ async function runCli(ctx, rest, io, deps) {
         io.print('  tool: ' + j.tool + '   cwd: ' + j.cwd);
         io.print('  command: ' + j.cmd.join(' '));
         io.print('  log: ' + j.log);
+        io.print('  priority: ' + (j.priority || 'normal'));
+        if (j.priorityReason) io.print('  priority reason: ' + j.priorityReason);
         if (j.parentJob) io.print('  parent job: ' + j.parentJob);
         io.print('  light: ' + !!j.light + (j.lightBy ? ' (by ' + j.lightBy + ')' : ''));
         if (j.waitingSince) io.print('  waiting since: ' + j.waitingSince);
+        if (j.orphanIdleSince) io.print('  orphan idle since: ' + j.orphanIdleSince);
+        if (j.orphanStopAt) io.print('  orphan stop at: ' + j.orphanStopAt);
         if (j.criticalLock) io.print('  critical lock: ' + j.criticalLock);
       });
       return;
@@ -598,10 +699,21 @@ async function runCli(ctx, rest, io, deps) {
       return;
     }
     case 'wait': {
-      if (!p.pos[0]) return io.fail('usage: keyflip run wait <id> [--timeout S]');
+      if (!p.pos[0]) return io.fail('usage: keyflip run wait <id> [--timeout S] [--poll-ms N]');
+      let pollMs = WAIT_POLL_DEFAULT_MS;
+      if (f['poll-ms'] !== undefined) {
+        try {
+          pollMs = parsePollMs(f['poll-ms']);
+        } catch (e) {
+          return io.fail(e.message);
+        }
+      }
       let w;
       try {
-        w = await runner.wait(ctx, p.pos[0], { timeoutMs: f.timeout ? parseFloat(f.timeout) * 1000 : 0 });
+        w = await runner.wait(ctx, p.pos[0], {
+          timeoutMs: f.timeout ? parseFloat(f.timeout) * 1000 : 0,
+          pollMs: pollMs,
+        });
       } catch (e) {
         return io.fail(e.message);
       }
@@ -653,6 +765,48 @@ async function runCli(ctx, rest, io, deps) {
       }
       out({ job: r }, function () {
         io.print(r.id + ' ' + sub + ': ' + fmtJob(r));
+      });
+      return;
+    }
+    case 'prio': {
+      const badPrioFlags = Object.keys(f).filter((k) => ['by', 'reason', 'json', 'help'].indexOf(k) === -1);
+      if (badPrioFlags.length) {
+        return io.fail(
+          'unknown option' +
+            (badPrioFlags.length > 1 ? 's' : '') +
+            ': ' +
+            badPrioFlags.map((k) => '--' + k).join(', ') +
+            '\n' +
+            PRIO_USAGE,
+        );
+      }
+      if (!p.pos[0] || !p.pos[1] || p.pos.length > 2) {
+        return io.fail(PRIO_USAGE);
+      }
+      try {
+        const parsedPrio = runner.parsePriority(p.pos[1], true);
+        runner.parsePriorityReason(parsedPrio, f.reason);
+      } catch (e) {
+        return io.fail(e.message + '\n' + PRIO_USAGE);
+      }
+      let r;
+      try {
+        r = runner.prio(ctx, p.pos[0], p.pos[1], { by: f.by, reason: f.reason });
+      } catch (e) {
+        return io.fail(e.message);
+      }
+      out(r, function () {
+        io.print(
+          r.job.id +
+            '  priority ' +
+            r.from +
+            ' -> ' +
+            r.to +
+            ' (by ' +
+            (r.by || '-') +
+            ')' +
+            (r.reason ? '  why: ' + r.reason : ''),
+        );
       });
       return;
     }
@@ -782,6 +936,8 @@ export {
   startOnAccount,
   isRunnerInvocation,
   exitCodeOf,
+  parsePollMs,
+  resolveDetach,
   pickBusy,
   startFailCode,
   RUN_USAGE,

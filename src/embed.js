@@ -5,11 +5,14 @@
 import http from 'http';
 import https from 'https';
 
+const DEFAULT_URL = 'http://localhost:11434/api/embed';
+const DEFAULT_MODEL = 'bge-m3';
+
 function defaultUrl() {
-  return process.env.KEYFLIP_EMBED_URL || 'http://localhost:11434/api/embed';
+  return process.env.KEYFLIP_EMBED_URL || DEFAULT_URL;
 }
 function defaultModel() {
-  return process.env.KEYFLIP_EMBED_MODEL || 'bge-m3';
+  return process.env.KEYFLIP_EMBED_MODEL || DEFAULT_MODEL;
 }
 
 function postJson(url, body, timeoutMs) {
@@ -74,7 +77,10 @@ async function embed(texts, opts) {
   const url = opts.url || defaultUrl();
   const model = opts.model || defaultModel();
   const post = opts.post || postJson;
-  const res = await post(url, { model: model, input: texts }, opts.timeoutMs || 30000);
+  const body = { model: model, input: texts };
+  if (typeof opts.dimensions === 'number' && opts.dimensions > 0) body.dimensions = opts.dimensions;
+  if (typeof opts.instruction === 'string' && opts.instruction.length > 0) body.instruction = opts.instruction;
+  const res = await post(url, body, opts.timeoutMs || 30000);
   if (res && Array.isArray(res.embeddings)) return res.embeddings;
   if (res && Array.isArray(res.data)) {
     // OpenAI-style: entries are NOT guaranteed to be in request order — each carries an
@@ -106,4 +112,4 @@ function cosine(a, b) {
   return na && nb ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
 }
 
-export { embed, cosine, defaultUrl, defaultModel };
+export { DEFAULT_URL, DEFAULT_MODEL, embed, cosine, defaultUrl, defaultModel };
