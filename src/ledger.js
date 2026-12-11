@@ -55,6 +55,7 @@ const KINDS = [
   'agent.summary',
   'proxy.park',
   'mcp.staleDelegate',
+  'ane.fallback',
 ];
 const FIELDS = ['ts', 'kind', 'tool', 'account', 'surface', 'owner', 'job_id', 'pid', 'result', 'reason'];
 const KEEP_MONTHS = 12;

@@ -9571,11 +9571,11 @@ const CONV_USAGE = [
   '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw]',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
-  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--shard k/n] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
+  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --spaces [--json]   list vector spaces on disk (main and raw layers) with size and coverage',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
-  '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
+  '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
   '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
   '       keyflip conv index --pause | --resume   pause all GPU embedding (main and raw layers; lexical indexing still runs) / lift the pause',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
@@ -9843,11 +9843,13 @@ async function convBuild(ctx, rest, embedDefault) {
   const embedUrls = flagVals(rest, '--embed-url');
   const embedUrl = embedUrls.length ? embedUrls[embedUrls.length - 1] : null;
   if (embedUrl === '') throw new Error('--embed-url requires a value');
+  const embedUrlFallback = rest.indexOf('--embed-url-fallback') !== -1;
   const shards = flagVals(rest, '--shard');
   const shard = shards.length ? shards[shards.length - 1] : null;
   if (shard === '') throw new Error('--shard requires a value');
   const holdFiles = flagVals(rest, '--hold-file');
   if ((embedUrl || shard) && !embedOnly) throw new Error('--embed-url and --shard require --embed-only');
+  if (embedUrlFallback && !embedUrl) throw new Error('--embed-url-fallback requires --embed-url');
   if (holdFiles.length && !embed) throw new Error('--hold-file requires embedding (--embed or --embed-only)');
   const background = rest.indexOf('--background') !== -1 && rest.indexOf('--foreground') === -1;
   const t0 = Date.now();
@@ -9858,6 +9860,7 @@ async function convBuild(ctx, rest, embedDefault) {
     embed: embed,
     embedOnly: embedOnly,
     embedUrl: embedUrl,
+    embedUrlFallback: embedUrlFallback,
     shard: shard,
     holdFiles: holdFiles,
     embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
@@ -9908,6 +9911,8 @@ async function convEmbedRaw(ctx, rest) {
   const embedUrls = flagVals(rest, '--embed-url');
   const embedUrl = embedUrls.length ? embedUrls[embedUrls.length - 1] : null;
   if (embedUrl === '') throw new Error('--embed-url requires a value');
+  const embedUrlFallback = rest.indexOf('--embed-url-fallback') !== -1;
+  if (embedUrlFallback && !embedUrl) throw new Error('--embed-url-fallback requires --embed-url');
   const shards = flagVals(rest, '--shard');
   const shard = shards.length ? shards[shards.length - 1] : null;
   if (shard === '') throw new Error('--shard requires a value');
@@ -9917,6 +9922,7 @@ async function convEmbedRaw(ctx, rest) {
     duty: duty.value,
     alongsideMain: rest.indexOf('--alongside-main') !== -1 ? true : undefined,
     embedUrl: embedUrl,
+    embedUrlFallback: embedUrlFallback,
     shard: shard,
     holdFiles: holdFiles,
     embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
@@ -10568,6 +10574,24 @@ async function cmdConv(ctx, rest) {
             ),
         );
       });
+    }
+    if (st.embedUrlStats) {
+      const eu = st.embedUrlStats;
+      print(
+        '  ' +
+          style.dim(
+            'embed-url checks: ' +
+              eu.checks +
+              ' (' +
+              eu.passed +
+              ' passed, ' +
+              eu.refused +
+              ' refused, ' +
+              eu.fallbacks +
+              ' fallback)' +
+              (eu.lastResult ? ' · last ' + eu.lastResult : ''),
+          ),
+      );
     }
     if (st.pendingChunks > 0) {
       print(
