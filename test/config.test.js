@@ -884,3 +884,17 @@ test('FAB-3871: pools.copilotMonthlyLimit and pools.parkPatterns validation', fu
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('FAB-4808: pools.kaggleCommand and the pace thresholds validate', function () {
+  const ctx = makeCtx();
+  try {
+    assert.deepStrictEqual(config.get(ctx, 'pools.kaggleCommand'), []);
+    assert.strictEqual(config.get(ctx, 'pools.paceMinElapsed'), 0.25);
+    assert.strictEqual(config.get(ctx, 'pools.paceAlarmUnusedPct'), 20);
+    assert.deepStrictEqual(config.set(ctx, 'pools.kaggleCommand', ['python3', 'k.py']), ['python3', 'k.py']);
+    assert.throws(() => config.set(ctx, 'pools.paceMinElapsed', '1.5'));
+    assert.throws(() => config.set(ctx, 'pools.paceAlarmUnusedPct', '-1'));
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});

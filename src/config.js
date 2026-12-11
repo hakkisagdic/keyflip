@@ -911,6 +911,25 @@ SCHEMA['pools.copilotMonthlyLimit'] = {
   max: 100000,
   help: 'Monthly GitHub Copilot premium request limit for keyflip pools (0 = unknown, range 0..100000).',
 };
+SCHEMA['pools.kaggleCommand'] = {
+  type: 'stringArray',
+  default: [],
+  help: 'argv that prints the weekly Kaggle GPU/TPU quota as one JSON line (ship: ["python3", "<keyflip>/scripts/kaggle-quota.py"]); empty = no Kaggle rows in `keyflip pools`.',
+};
+SCHEMA['pools.paceMinElapsed'] = {
+  type: 'float',
+  default: 0.25,
+  min: 0,
+  max: 1,
+  help: 'Share of a weekly or monthly pool cycle that must have passed before `keyflip pools` judges its pace (default 0.25).',
+};
+SCHEMA['pools.paceAlarmUnusedPct'] = {
+  type: 'float',
+  default: 20,
+  min: 0,
+  max: 100,
+  help: 'A resetting pool is a burn risk when at its current pace at least this percent would reset unused (default 20).',
+};
 SCHEMA['pools.parkPatterns'] = {
   type: 'patternMap',
   default: {},

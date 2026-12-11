@@ -325,6 +325,7 @@ function usage() {
     '  keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   record a manual/UI quota reading',
   );
   print('  keyflip pools [--json]         every quota pool on the machine in one reading (incl. Copilot, parked)');
+  print('  keyflip pools --burn-risk [--json]   only the resetting pools that are on course to reset unused (pace alarm)');
   print('  keyflip pools parked [--json]  read only parked.json (no readers, no network)');
   print(
     '  keyflip pools park <key> (--until <iso> | --detect) [--reason <text>] --by <who>   mark an exhausted pool parked',
