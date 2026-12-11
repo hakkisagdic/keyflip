@@ -29,6 +29,7 @@ const RUN_USAGE = [
   '       keyflip run list [--owner X] [--tool T] [--running] [--all]',
   '                        (--all: include archived finished jobs)',
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S [--force])',
+  '       keyflip run light|unlight <id>             (re-class a running job on the next scheduling pass)',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
   '       keyflip run orphans-at-risk [--tool T]      (read-only: what would die if that app quit)',
   '       keyflip run install [--force]|uninstall|service [--check]|serve (the launchd agent ' + runner.LABEL + ')',
@@ -92,6 +93,7 @@ function fmtJob(j) {
         })
       : [];
   const flg = flagNames.length ? ' FLAG(' + flagNames.join(',') + ')' : '';
+  const ownerNote = flagNames.indexOf('owner-gone') !== -1 ? ' starter process gone (session may live)' : '';
   const crit = j.inCritical ? ' CRITICAL(' + j.criticalReasons.join(',') + ')' : '';
   let stateStr = j.state;
   if (j.state === 'waiting') {
@@ -110,6 +112,8 @@ function fmtJob(j) {
     stateStr +
     end +
     flg +
+    ownerNote +
+    (j.light && j.lightBy ? ' lightBy=' + j.lightBy : '') +
     crit +
     '  ' +
     j.owner +
@@ -574,7 +578,7 @@ async function runCli(ctx, rest, io, deps) {
         io.print('  command: ' + j.cmd.join(' '));
         io.print('  log: ' + j.log);
         if (j.parentJob) io.print('  parent job: ' + j.parentJob);
-        if (j.light) io.print('  light: true');
+        io.print('  light: ' + !!j.light + (j.lightBy ? ' (by ' + j.lightBy + ')' : ''));
         if (j.waitingSince) io.print('  waiting since: ' + j.waitingSince);
         if (j.criticalLock) io.print('  critical lock: ' + j.criticalLock);
       });
@@ -603,7 +607,8 @@ async function runCli(ctx, rest, io, deps) {
       }
       out(w, function () {
         io.print(fmtJob(w.record));
-        if (!w.done) io.print('  still ' + (w.record.state === 'waiting' ? 'waiting' : 'running') + ' after the timeout');
+        if (!w.done)
+          io.print('  still ' + (w.record.state === 'waiting' ? 'waiting' : 'running') + ' after the timeout');
       });
       // A job killed by a signal, lost, failed or ended with an unknown status is never a success.
       process.exitCode = w.done ? exitCodeOf(w.record) : 124;
@@ -628,6 +633,27 @@ async function runCli(ctx, rest, io, deps) {
         io.print((r.stopped ? 'stopped' : 'not stopped') + ' (' + (r.result || r.reason) + ')  ' + fmtJob(r.record));
       });
       if (!r.stopped && r.result !== 'signalled') process.exitCode = 1;
+      return;
+    }
+    case 'light':
+    case 'unlight': {
+      const light = sub === 'light';
+      if (!p.pos[0]) {
+        io.fail('usage: keyflip run ' + sub + ' <id>');
+        process.exitCode = 2;
+        return;
+      }
+      let r;
+      try {
+        r = runner.setLight(ctx, p.pos[0], light);
+      } catch (e) {
+        io.fail(e.message);
+        process.exitCode = 2;
+        return;
+      }
+      out({ job: r }, function () {
+        io.print(r.id + ' ' + sub + ': ' + fmtJob(r));
+      });
       return;
     }
     case 'critical': {
