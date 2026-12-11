@@ -3560,3 +3560,416 @@ test('FAB-3895: FAB-3801 load acceptance — 0 ps calls with no eligible jobs, a
     await srvB;
   }
 });
+
+// ---- FAB-3897: parent waiting on running child counts as light ----------------------------------------
+
+test('FAB-3897: maxJobs 1 parent + running child keeps 1 counted slot, logs job.light/job.unlight, and displays lightBy=child', async function () {
+  const k = slow();
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 1);
+  const fake = makeFakeSpawn();
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal, spawn: fake.spawn });
+  try {
+    const parent = await runner.submit(
+      ctx,
+      { owner: 'script:parent', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { waitMs: 2000 * k },
+    );
+    assert.strictEqual(parent.state, 'running');
+    assert.strictEqual(runner.slotsSummary(ctx).used, 1);
+
+    const child = await runner.submit(
+      ctx,
+      { owner: 'agy:child', cmd: ['sleep', '60'], cwd: ctx.home, env: { KEYFLIP_JOB_ID: parent.id } },
+      { waitMs: 2000 * k },
+    );
+    assert.strictEqual(child.state, 'running');
+    assert.strictEqual(child.parentJob, parent.id);
+
+    const parentWhileChild = await until(
+      () => {
+        const r = runner.readJob(ctx, parent.id);
+        return r && r.light ? r : null;
+      },
+      2000,
+      'parent becomes light while child runs',
+    );
+    assert.strictEqual(parentWhileChild.light, true);
+    assert.strictEqual(parentWhileChild.lightBy, 'child');
+    assert.strictEqual(runner.slotsSummary(ctx).used, 1, 'only one counted slot in use (child)');
+
+    const listOut = runIo();
+    await runnercli.runCli(ctx, ['list'], listOut.io);
+    const parentLine = listOut.out.printed.find((l) => l.includes(parent.id));
+    assert.ok(parentLine, 'parent appears in run list');
+    assert.match(parentLine, /\blightBy=child\b/);
+
+    const statusOut = runIo();
+    await runnercli.runCli(ctx, ['status', parent.id], statusOut.io);
+    assert.ok(
+      statusOut.out.printed.some((l) => l.includes('light: true (by child)')),
+      'run status prints light: true (by child)',
+    );
+
+    const statusJsonOut = runJsonIo();
+    await runnercli.runCli(ctx, ['status', parent.id, '--json'], statusJsonOut.io);
+    assert.strictEqual(statusJsonOut.out.json.job.light, true);
+    assert.strictEqual(statusJsonOut.out.json.job.lightBy, 'child');
+
+    const lightEvents = ledger.query(ctx, { job: parent.id, kind: 'job.light' });
+    assert.strictEqual(lightEvents.length, 1);
+    assert.strictEqual(lightEvents[0].result, 'light');
+    assert.strictEqual(lightEvents[0].reason, 'by=child child=' + child.id);
+    assert.strictEqual(lightEvents[0].surface, 'runner');
+    assert.strictEqual(lightEvents[0].owner, parent.owner);
+    assert.strictEqual(lightEvents[0].tool, parent.tool);
+    assert.strictEqual(lightEvents[0].pid, parent.pid);
+
+    const third = await runner.submit(
+      ctx,
+      { owner: 'script:third', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { waitMs: 100 * k },
+    );
+    assert.strictEqual(third.state, 'waiting');
+    await until(() => queueHas(ctx, third.id), 2000, 'third job queued as waiting');
+
+    fake.exitPid(child.pid, 0);
+    await until(() => runner.readJob(ctx, child.id).state === 'exited', 2000, 'child exited');
+    const parentAfterChild = await until(
+      () => {
+        const r = runner.readJob(ctx, parent.id);
+        return r && !r.light ? r : null;
+      },
+      2000,
+      'parent returns to counted after child ends',
+    );
+    assert.strictEqual(parentAfterChild.light, false);
+    assert.strictEqual(parentAfterChild.lightBy, null);
+    assert.strictEqual(runner.slotsSummary(ctx).used, 1);
+
+    const unlightEvents = ledger.query(ctx, { job: parent.id, kind: 'job.unlight' });
+    assert.strictEqual(unlightEvents.length, 1);
+    assert.strictEqual(unlightEvents[0].result, 'counted');
+    assert.strictEqual(unlightEvents[0].reason, 'by=child child=' + child.id);
+    assert.strictEqual(unlightEvents[0].surface, 'runner');
+    assert.strictEqual(unlightEvents[0].owner, parent.owner);
+    assert.strictEqual(unlightEvents[0].tool, parent.tool);
+    assert.strictEqual(unlightEvents[0].pid, parent.pid);
+
+    await sleep(60 * k);
+    assert.strictEqual(runner.readJob(ctx, third.id).state, 'waiting', 'third job waits while parent holds slot');
+
+    fake.exitPid(parent.pid, 0);
+    await until(() => runner.readJob(ctx, third.id).state === 'running', 2000, 'third job starts after parent exits');
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});
+
+test('FAB-3897: light child drains queue immediately, over-maxJobs parent stays running and claims next free slot before queued jobs', async function () {
+  const k = slow();
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 1);
+  const fake = makeFakeSpawn();
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, {
+    pollMs: 25,
+    slowEveryMs: 60000,
+    handleSignals: false,
+    signal: ac.signal,
+    spawn: fake.spawn,
+  });
+  try {
+    const parent = await runner.submit(
+      ctx,
+      { owner: 'script:parent', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { waitMs: 2000 * k },
+    );
+    assert.strictEqual(parent.state, 'running');
+    const parentPid = parent.pid;
+
+    const other = await runner.submit(
+      ctx,
+      { owner: 'script:other', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { waitMs: 100 * k },
+    );
+    const third = await runner.submit(
+      ctx,
+      { owner: 'script:third', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { waitMs: 100 * k },
+    );
+    assert.strictEqual(other.state, 'waiting');
+    assert.strictEqual(third.state, 'waiting');
+    await until(() => queueHas(ctx, other.id) && queueHas(ctx, third.id), 2000, 'waiters accepted');
+
+    // Light child triggers parent light(child) and immediately drains queue so `other` starts without waiting 60s.
+    const lightChild = await runner.submit(
+      ctx,
+      { owner: 'agy:light-child', cmd: ['sleep', '60'], cwd: ctx.home, light: true, env: { KEYFLIP_JOB_ID: parent.id } },
+      { waitMs: 2000 * k },
+    );
+    assert.strictEqual(lightChild.state, 'running');
+    await until(
+      () => {
+        const p = runner.readJob(ctx, parent.id);
+        const o = runner.readJob(ctx, other.id);
+        return p && p.lightBy === 'child' && o && o.state === 'running';
+      },
+      2000,
+      'other waiter starts immediately when parent becomes light(child)',
+    );
+    const otherRunning = runner.readJob(ctx, other.id);
+    assert.strictEqual(runner.slotsSummary(ctx).used, 1);
+    assert.strictEqual(runner.readJob(ctx, third.id).state, 'waiting');
+
+    // Light child ends -> parent becomes counted again (2/1), never stopped, third still waits.
+    fake.exitPid(lightChild.pid, 0);
+    await until(() => !runner.readJob(ctx, parent.id).light, 2000, 'parent returns to counted');
+    const pAfter = runner.readJob(ctx, parent.id);
+    assert.strictEqual(pAfter.state, 'running');
+    assert.strictEqual(pAfter.pid, parentPid);
+    assert.strictEqual(pAfter.lightBy, null);
+    assert.strictEqual(runner.slotsSummary(ctx).used, 2, 'temporary over-max never stops parent');
+    assert.strictEqual(runner.readJob(ctx, third.id).state, 'waiting');
+
+    // Other ends -> freed slot goes to parent (used 1/1); third STILL waits until parent ends.
+    fake.exitPid(otherRunning.pid, 0);
+    await until(() => runner.readJob(ctx, other.id).state === 'exited', 2000, 'other exited');
+    await sleep(80 * k);
+    assert.strictEqual(runner.slotsSummary(ctx).used, 1);
+    assert.strictEqual(runner.readJob(ctx, third.id).state, 'waiting');
+
+    fake.exitPid(parent.pid, 0);
+    await until(() => runner.readJob(ctx, third.id).state === 'running', 2000, 'third starts once parent exits');
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});
+
+test('FAB-3897: explicitly light and manually pinned parents stay light after child ends', async function () {
+  const k = slow();
+  const ctx = makeCtx();
+  const fake = makeFakeSpawn();
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal, spawn: fake.spawn });
+  try {
+    const explicitParent = await runner.submit(
+      ctx,
+      { owner: 'script:explicit', cmd: ['sleep', '60'], cwd: ctx.home, light: true, env: {} },
+      { waitMs: 2000 * k },
+    );
+    const child1 = await runner.submit(
+      ctx,
+      { owner: 'agy:c1', cmd: ['sleep', '60'], cwd: ctx.home, env: { KEYFLIP_JOB_ID: explicitParent.id } },
+      { waitMs: 2000 * k },
+    );
+    assert.strictEqual(runner.readJob(ctx, explicitParent.id).light, true);
+    assert.strictEqual(runner.readJob(ctx, explicitParent.id).lightBy, null);
+    fake.exitPid(child1.pid, 0);
+    await until(() => runner.readJob(ctx, child1.id).state === 'exited', 2000, 'child1 exited');
+    await sleep(60 * k);
+    const expAfter = runner.readJob(ctx, explicitParent.id);
+    assert.strictEqual(expAfter.light, true);
+    assert.strictEqual(expAfter.lightBy, null);
+    assert.strictEqual(ledger.query(ctx, { job: explicitParent.id, kind: 'job.light' }).length, 0);
+    assert.strictEqual(ledger.query(ctx, { job: explicitParent.id, kind: 'job.unlight' }).length, 0);
+
+    // Heavy parent demoted by child then pinned via `run light` stays light(manual) after child ends.
+    const pinnedParent = await runner.submit(
+      ctx,
+      { owner: 'script:pinned', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { waitMs: 2000 * k },
+    );
+    const child2 = await runner.submit(
+      ctx,
+      { owner: 'agy:c2', cmd: ['sleep', '60'], cwd: ctx.home, env: { KEYFLIP_JOB_ID: pinnedParent.id } },
+      { waitMs: 2000 * k },
+    );
+    await until(() => runner.readJob(ctx, pinnedParent.id).lightBy === 'child', 2000, 'pinnedParent lightBy child');
+    const pinned = runner.setLight(ctx, pinnedParent.id, true);
+    assert.strictEqual(pinned.light, true);
+    assert.strictEqual(pinned.lightBy, 'manual');
+    fake.exitPid(child2.pid, 0);
+    await until(() => runner.readJob(ctx, child2.id).state === 'exited', 2000, 'child2 exited');
+    await sleep(60 * k);
+    const pinAfter = runner.readJob(ctx, pinnedParent.id);
+    assert.strictEqual(pinAfter.light, true);
+    assert.strictEqual(pinAfter.lightBy, 'manual');
+    assert.strictEqual(ledger.query(ctx, { job: pinnedParent.id, kind: 'job.unlight' }).length, 0);
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});
+
+test('FAB-3897: two running children keep parent light until both end', async function () {
+  const k = slow();
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 2);
+  const fake = makeFakeSpawn();
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal, spawn: fake.spawn });
+  try {
+    const parent = await runner.submit(
+      ctx,
+      { owner: 'script:parent2', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { waitMs: 2000 * k },
+    );
+    const c1 = await runner.submit(
+      ctx,
+      { owner: 'agy:c1', cmd: ['sleep', '60'], cwd: ctx.home, env: { KEYFLIP_JOB_ID: parent.id } },
+      { waitMs: 2000 * k },
+    );
+    await until(() => runner.readJob(ctx, parent.id).lightBy === 'child', 2000, 'light after first child');
+    const c2 = await runner.submit(
+      ctx,
+      { owner: 'agy:c2', cmd: ['sleep', '60'], cwd: ctx.home, env: { KEYFLIP_JOB_ID: parent.id } },
+      { waitMs: 2000 * k },
+    );
+    assert.strictEqual(c1.state, 'running');
+    assert.strictEqual(c2.state, 'running');
+    assert.strictEqual(ledger.query(ctx, { job: parent.id, kind: 'job.light' }).length, 1);
+
+    fake.exitPid(c1.pid, 0);
+    await until(() => runner.readJob(ctx, c1.id).state === 'exited', 2000, 'first child exited');
+    await sleep(60 * k);
+    assert.strictEqual(runner.readJob(ctx, parent.id).light, true);
+    assert.strictEqual(runner.readJob(ctx, parent.id).lightBy, 'child');
+    assert.strictEqual(ledger.query(ctx, { job: parent.id, kind: 'job.unlight' }).length, 0);
+
+    fake.exitPid(c2.pid, 0);
+    await until(() => runner.readJob(ctx, c2.id).state === 'exited', 2000, 'second child exited');
+    await until(() => !runner.readJob(ctx, parent.id).light, 2000, 'parent counted after both children end');
+    const pEnd = runner.readJob(ctx, parent.id);
+    assert.strictEqual(pEnd.light, false);
+    assert.strictEqual(pEnd.lightBy, null);
+    const unlit = ledger.query(ctx, { job: parent.id, kind: 'job.unlight' });
+    assert.strictEqual(unlit.length, 1);
+    assert.strictEqual(unlit[0].reason, 'by=child child=' + c2.id);
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});
+
+test('FAB-3897: non-running or unknown parentJob changes nothing, uses zero ps/allJobs, and reconciles on startup adoption', async function () {
+  const k = slow();
+
+  // Direct check: exited parent, waiting parent, unknown parentJob -> no changes, no ledger events.
+  const ctxA = makeCtx();
+  const exitedParent = fakeJob(ctxA, { state: 'exited', exitCode: 0, endedAt: '2026-12-11T12:00:00.000Z' });
+  const waitingParent = fakeJob(ctxA, { state: 'waiting', pid: null, pgid: null });
+  const childOfExited = fakeJob(ctxA, { pid: 59001, pgid: 59001, parentJob: exitedParent.id });
+  const childOfWaiting = fakeJob(ctxA, { pid: 59002, pgid: 59002, parentJob: waitingParent.id });
+  const childOfUnknown = fakeJob(ctxA, { pid: 59003, pgid: 59003, parentJob: 'j-20261201-000000-000000' });
+  const direct = runner.reconcileChildLight(
+    ctxA,
+    [exitedParent.id, waitingParent.id, childOfExited.id, childOfWaiting.id, childOfUnknown.id],
+    {
+      ps: () => {
+        throw new Error('ps must not be called');
+      },
+    },
+  );
+  assert.deepStrictEqual(direct, { demoted: 0, counted: 0 });
+  assert.ok(!runner.readJob(ctxA, exitedParent.id).light);
+  assert.ok(!runner.readJob(ctxA, waitingParent.id).light);
+  assert.strictEqual(ledger.query(ctxA, { kind: 'job' }).length, 0);
+
+  // Serve loop: parent+child lifecycle uses 0 ps calls and 0 jobs/ readdirSync scans after startup.
+  const ctxB = makeCtx();
+  const fake = makeFakeSpawn();
+  let psCalls = 0;
+  const jobsPath = path.join(runner.runnerDir(ctxB), 'jobs');
+  const origReaddirSync = fs.readdirSync;
+  let jobsDirReads = 0;
+  const ac = new AbortController();
+  const srv = runner.serve(ctxB, {
+    pollMs: 25,
+    slowEveryMs: 60000,
+    idleSampleEveryMs: 60000,
+    handleSignals: false,
+    signal: ac.signal,
+    spawn: fake.spawn,
+    deps: {
+      pidAlive: () => true,
+      groupAlive: () => true,
+      ps: () => {
+        psCalls++;
+        return [];
+      },
+    },
+  });
+  try {
+    const parent = await runner.submit(
+      ctxB,
+      { owner: 'script:p', cmd: ['sleep', '60'], cwd: ctxB.home, env: {} },
+      { waitMs: 2000 * k },
+    );
+    fs.readdirSync = function (p, ...rest) {
+      if (path.resolve(String(p)) === path.resolve(jobsPath)) jobsDirReads++;
+      return origReaddirSync.call(this, p, ...rest);
+    };
+    const child = await runner.submit(
+      ctxB,
+      { owner: 'agy:c', cmd: ['sleep', '60'], cwd: ctxB.home, env: { KEYFLIP_JOB_ID: parent.id } },
+      { waitMs: 2000 * k },
+    );
+    await until(() => runner.readJob(ctxB, parent.id).lightBy === 'child', 2000, 'parent light by child');
+    fake.exitPid(child.pid, 0);
+    await until(() => !runner.readJob(ctxB, parent.id).light, 2000, 'parent unlit after child exit');
+    assert.strictEqual(psCalls, 0);
+    assert.strictEqual(jobsDirReads, 0);
+  } finally {
+    fs.readdirSync = origReaddirSync;
+    ac.abort();
+    await srv;
+  }
+
+  // Startup re-adoption: stale lightBy=child (child gone while down) is unlit; live adopted child lights heavy parent.
+  const ctxC = makeCtx();
+  const nowC = Date.UTC(2026, 11, 11, 19, 0, 0);
+  const startedAtMsC = nowC - 60000;
+  const staleParent = fakeJob(ctxC, { pid: 59101, pgid: 59101, startedAtMs: startedAtMsC, light: true, lightBy: 'child' });
+  const liveParent = fakeJob(ctxC, { pid: 59102, pgid: 59102, startedAtMs: startedAtMsC, light: false, lightBy: null });
+  const liveChild = fakeJob(ctxC, { pid: 59103, pgid: 59103, startedAtMs: startedAtMsC, parentJob: liveParent.id });
+  const livePids = { 59101: true, 59102: true, 59103: true };
+  const acC = new AbortController();
+  const srvC = runner.serve(ctxC, {
+    pollMs: 25,
+    handleSignals: false,
+    signal: acC.signal,
+    deps: {
+      nowMs: () => nowC,
+      pidAlive: (pid) => !!livePids[pid],
+      groupAlive: (pgid) => !!livePids[pgid],
+      ps: [
+        { pid: 59101, ppid: 1, pgid: 59101, etime: '01:00', ageSec: 60, command: 'sleep' },
+        { pid: 59102, ppid: 1, pgid: 59102, etime: '01:00', ageSec: 60, command: 'sleep' },
+        { pid: 59103, ppid: 1, pgid: 59103, etime: '01:00', ageSec: 60, command: 'sleep' },
+      ],
+    },
+  });
+  try {
+    await until(
+      () =>
+        !runner.readJob(ctxC, staleParent.id).light &&
+        runner.readJob(ctxC, liveParent.id).lightBy === 'child',
+      2000,
+      'startup adoption reconciles child-light state',
+    );
+    assert.strictEqual(runner.readJob(ctxC, liveChild.id).state, 'running');
+    const staleUnlit = ledger.query(ctxC, { job: staleParent.id, kind: 'job.unlight' });
+    assert.strictEqual(staleUnlit.length, 1);
+    assert.strictEqual(staleUnlit[0].reason, 'by=child');
+    const liveLit = ledger.query(ctxC, { job: liveParent.id, kind: 'job.light' });
+    assert.strictEqual(liveLit.length, 1);
+    assert.strictEqual(liveLit[0].reason, 'by=child child=' + liveChild.id);
+  } finally {
+    acC.abort();
+    await srvC;
+  }
+});

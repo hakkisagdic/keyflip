@@ -522,7 +522,7 @@ function lightPatternsOf(ctx) {
 }
 
 function countsAgainstCeiling(rec) {
-  return !!rec && !rec.light && !rec.parentJob;
+  return !!rec && !rec.light;
 }
 
 function idleSettings(ctx) {
@@ -568,11 +568,13 @@ function reclassRunning(ctx, id, light, by, deps, opts) {
   let rec;
   try {
     rec = updateJob(ctx, id, function (r) {
-      // `run light` on a job the runner made light for idleness pins it: lightBy becomes manual, so a later CPU burst
-      // does not count it again.
-      const pinIdle = light && by === 'manual' && r.light && r.lightBy === 'idle';
-      if (r.state !== 'running' || (!!r.light === light && !pinIdle)) return r;
+      // `run light` on a job the runner made light for idleness or a running child pins it as manual, so
+      // a later CPU burst or child exit does not count it again.
+      const pinAuto = light && by === 'manual' && r.light && (r.lightBy === 'idle' || r.lightBy === 'child');
+      const childFromIdle = light && by === 'child' && r.light && r.lightBy === 'idle';
+      if (r.state !== 'running' || (!!r.light === light && !pinAuto && !childFromIdle)) return r;
       if (opts && opts.onlyIfIdleLight && r.lightBy !== 'idle') return r;
+      if (opts && opts.onlyIfChildLight && r.lightBy !== 'child') return r;
       r.light = light;
       r.lightBy = by;
       if (by === 'idle') flagIdleLight(r, deps);
@@ -584,8 +586,56 @@ function reclassRunning(ctx, id, light, by, deps, opts) {
     return null;
   }
   if (!rec || !changed) return rec;
-  ledgerJob(ctx, 'job.class', rec, { result: light ? 'light' : 'counted', reason: by }, optsForLedger(deps));
+  const kind = (opts && opts.ledgerKind) || 'job.class';
+  const reason = opts && opts.ledgerReason !== undefined ? opts.ledgerReason : by;
+  ledgerJob(ctx, kind, rec, { result: light ? 'light' : 'counted', reason: reason }, optsForLedger(deps));
   return rec;
+}
+
+function reconcileChildLight(ctx, ids, deps, opts) {
+  const seen = Object.create(null);
+  const running = [];
+  if (Array.isArray(ids)) {
+    for (let i = 0; i < ids.length; i++) {
+      const id = String(ids[i] || '');
+      if (!ID_RE.test(id) || seen[id]) continue;
+      seen[id] = true;
+      const rec = readJobLive(ctx, id);
+      if (rec && rec.state === 'running') running.push(rec);
+    }
+  }
+  const childOf = Object.create(null);
+  for (let i = 0; i < running.length; i++) {
+    const r = running[i];
+    const pid = typeof r.parentJob === 'string' ? r.parentJob.trim() : '';
+    if (pid && pid !== r.id && ID_RE.test(pid) && !childOf[pid]) {
+      childOf[pid] = r.id;
+    }
+  }
+  let demoted = 0;
+  let counted = 0;
+  for (let i = 0; i < running.length; i++) {
+    const rec = running[i];
+    const childId = childOf[rec.id];
+    if (childId) {
+      if (!rec.light || rec.lightBy === 'idle') {
+        const after = reclassRunning(ctx, rec.id, true, 'child', deps, {
+          ledgerKind: 'job.light',
+          ledgerReason: 'by=child child=' + childId,
+        });
+        if (!rec.light && after && after.light) demoted++;
+      }
+    } else if (rec.light && rec.lightBy === 'child') {
+      const endedChildId = opts && opts.endedChildOf && opts.endedChildOf[rec.id] ? opts.endedChildOf[rec.id] : null;
+      const after = reclassRunning(ctx, rec.id, false, null, deps, {
+        onlyIfChildLight: true,
+        ledgerKind: 'job.unlight',
+        ledgerReason: endedChildId ? 'by=child child=' + endedChildId : 'by=child',
+      });
+      if (after && !after.light) counted++;
+    }
+  }
+  return { demoted: demoted, counted: counted };
 }
 
 function optsForLedger(deps) {
@@ -1224,6 +1274,16 @@ function serve(ctx, opts) {
   const lastCritical = {}; // id -> bool, lock-driven transitions
   const flagState = { lastChecked: {}, lastOwnerEtime: {}, orphan: {} };
   const idleState = {};
+  const trackedIds = function () {
+    const seen = Object.create(null);
+    return Object.keys(children)
+      .concat(Object.keys(adopted))
+      .filter(function (id) {
+        if (seen[id]) return false;
+        seen[id] = true;
+        return true;
+      });
+  };
 
   function finish(id, code, signal, extra) {
     let rec = null;
@@ -1281,6 +1341,11 @@ function serve(ctx, opts) {
     delete flagState.lastOwnerEtime[id];
     delete flagState.orphan[id];
     if (idleState.idle) delete idleState.idle[id];
+    if (rec && rec.parentJob && (children[rec.parentJob] || adopted[rec.parentJob])) {
+      const endedChildOf = Object.create(null);
+      endedChildOf[rec.parentJob] = rec.id;
+      reconcileChildLight(ctx, trackedIds(), opts.deps, { endedChildOf: endedChildOf });
+    }
     return rec;
   }
 
@@ -1392,6 +1457,11 @@ function serve(ctx, opts) {
         },
         { nowMs: startedAtMs },
       );
+    if (started && parentJob && children[started.id] && (children[parentJob] || adopted[parentJob])) {
+      const res = reconcileChildLight(ctx, [parentJob, started.id], opts.deps);
+      if (idleState.idle) delete idleState.idle[parentJob];
+      if (res.demoted > 0) queueDirty = true;
+    }
     return true;
   }
 
@@ -1466,8 +1536,8 @@ function serve(ctx, opts) {
         }
       }
       const parentJob = resolveParentJob(ctx, ent.req, rec);
-      const counts = !rec.light && !parentJob;
-      if (counts && max > 0 && used >= max) {
+      const bypass = !!rec.light || !!parentJob;
+      if (!bypass && max > 0 && used >= max) {
         if (rec.state === 'queued') {
           const waitAtMs = nowMsOf(opts.deps);
           let transitioned = false;
@@ -1501,8 +1571,9 @@ function serve(ctx, opts) {
       } catch {
         /* ignore */
       }
-      if (start(ent.req, parentJob) && counts) used++;
+      if (start(ent.req, parentJob) && max > 0) used = countedRunning();
     }
+    if (queueDirty) drainQueue();
   }
 
   function watchAdopted() {
@@ -1555,6 +1626,8 @@ function serve(ctx, opts) {
       }
     }
   });
+  const childLightInit = reconcileChildLight(ctx, trackedIds(), opts.deps);
+  if (childLightInit.demoted > 0) queueDirty = true;
   if (lost.length) {
     const sendNotify = resolveNotifySend(ctx, opts.deps);
     const payload = {
@@ -1596,16 +1669,6 @@ function serve(ctx, opts) {
       } catch {
         /* a failed archive pass must never stop the runner */
       }
-    };
-    const trackedIds = function () {
-      const seen = Object.create(null);
-      return Object.keys(children)
-        .concat(Object.keys(adopted))
-        .filter(function (id) {
-          if (seen[id]) return false;
-          seen[id] = true;
-          return true;
-        });
     };
     const maybeCheckFlags = function () {
       if (flagCheckBusy || stopped) return;
@@ -3432,6 +3495,7 @@ export {
   resolveMaxRunMs,
   checkFlags,
   checkIdle,
+  reconcileChildLight,
   setLight,
   parsePs,
   procRow,

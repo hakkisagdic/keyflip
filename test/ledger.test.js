@@ -261,3 +261,51 @@ test('pool.parked and pool.reset are valid ledger kinds and append cleanly', fun
     ['pool.parked:parked', 'pool.reset:expired'],
   );
 });
+
+test('job.light and job.unlight are valid ledger kinds and append cleanly', function () {
+  const ctx = makeCtx();
+  assert.ok(ledger.KINDS.indexOf('job.light') !== -1, 'job.light in KINDS');
+  assert.ok(ledger.KINDS.indexOf('job.unlight') !== -1, 'job.unlight in KINDS');
+  const childId = 'j-20261211-120000-000001';
+  const lit = ledger.append(
+    ctx,
+    {
+      kind: 'job.light',
+      tool: 'script',
+      account: null,
+      surface: 'runner',
+      owner: 'script:parent',
+      job_id: 'j-20261211-120000-000000',
+      pid: 41001,
+      result: 'light',
+      reason: 'by=child child=' + childId,
+    },
+    { nowMs: T0 },
+  );
+  const unlit = ledger.append(
+    ctx,
+    {
+      kind: 'job.unlight',
+      tool: 'script',
+      account: null,
+      surface: 'runner',
+      owner: 'script:parent',
+      job_id: 'j-20261211-120000-000000',
+      pid: 41001,
+      result: 'counted',
+      reason: 'by=child child=' + childId,
+    },
+    { nowMs: T0 + 1000 },
+  );
+  assert.ok(lit && unlit);
+  const evs = ledger.query(ctx, { kind: 'job' });
+  assert.deepStrictEqual(
+    evs.map(function (e) {
+      return [e.kind, e.result, e.reason, e.surface, e.job_id, e.pid];
+    }),
+    [
+      ['job.light', 'light', 'by=child child=' + childId, 'runner', 'j-20261211-120000-000000', 41001],
+      ['job.unlight', 'counted', 'by=child child=' + childId, 'runner', 'j-20261211-120000-000000', 41001],
+    ],
+  );
+});
