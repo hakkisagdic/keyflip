@@ -579,20 +579,31 @@ function writeSpaceVec(lctx, hash, spaceInfo, updates, opts) {
   return lockRes.acquired;
 }
 
-// TODO(FAB-3557): when rescrub drops a source's vectors, call dropSourceVectorsAllSpaces() so every space store is cleared.
-function dropSourceVectorsAllSpaces(lctx, id) {
+// Drop the vectors of these sources from every space store of the layer: files and vec.json rows, one vec.json
+// write per space (rescrub drops a batch at a time).
+function dropSourcesVectorsAllSpaces(lctx, ids) {
+  if (!ids || !ids.length) return;
   for (const hash of listSpaceDirs(lctx)) {
-    try {
-      fs.rmSync(spaceVectorPath(lctx, hash, id, 'f32'), { force: true });
-      fs.rmSync(spaceVectorPath(lctx, hash, id, 'f16'), { force: true });
-    } catch {
-      /* best-effort */
+    for (const id of ids) {
+      try {
+        fs.rmSync(spaceVectorPath(lctx, hash, id, 'f32'), { force: true });
+        fs.rmSync(spaceVectorPath(lctx, hash, id, 'f16'), { force: true });
+      } catch {
+        /* best-effort */
+      }
     }
     const doc = readSpaceVec(lctx, hash);
-    if (doc && doc.rows && Object.prototype.hasOwnProperty.call(doc.rows, id)) {
-      writeSpaceVec(lctx, hash, null, new Map([[id, null]]));
-    }
+    if (!doc || !doc.rows) continue;
+    const drop = new Map();
+    ids.forEach(function (id) {
+      if (Object.prototype.hasOwnProperty.call(doc.rows, id)) drop.set(id, null);
+    });
+    if (drop.size) writeSpaceVec(lctx, hash, null, drop);
   }
+}
+
+function dropSourceVectorsAllSpaces(lctx, id) {
+  dropSourcesVectorsAllSpaces(lctx, [id]);
 }
 
 function emptyMeta() {
@@ -6617,6 +6628,7 @@ async function rescrub(ctx, opts) {
           if (anyFileMasked) {
             fs.mkdirSync(tokensDir(layerCtx), { recursive: true, mode: 0o700 });
           }
+          const maskedIds = [];
           for (let bi = 0; bi < batch.length; bi++) {
             if (bi > 0 && bi % 50 === 0) refreshMetaLock();
             const item = batch[bi];
@@ -6629,8 +6641,11 @@ async function rescrub(ctx, opts) {
               } catch {
                 /* best-effort */
               }
+              maskedIds.push(item.id);
             }
           }
+          // Vectors of the re-masked text in every other space store (FAB-3634) go too: they embed the old text.
+          dropSourcesVectorsAllSpaces(layerCtx, maskedIds);
           const diskMeta = readMeta(layerCtx);
           let rawJournal = null;
           let journalDirty = false;

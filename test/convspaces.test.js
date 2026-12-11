@@ -610,3 +610,51 @@ test('FAB-3634 recall.semanticSearch honors conv.embed* config and sends instruc
   assert.strictEqual(seen[1].body.dimensions, 64);
   assert.strictEqual(seen[1].body.instruction, convindex.DEFAULT_QWEN_QUERY_INSTRUCTION);
 });
+
+test('FAB-3634 + FAB-3557: rescrub drops re-masked sources from every space store, keeps clean ones', async function () {
+  const ctx = ctxFor();
+  writeClaude(ctx, 'dirty-chat', [
+    {
+      type: 'user',
+      timestamp: '2026-10-01T10:00:00Z',
+      message: { role: 'user', content: 'Deploy note PLACEHOLDER_TOKEN here.' },
+    },
+  ]);
+  writeClaude(ctx, 'clean-chat', [
+    {
+      type: 'user',
+      timestamp: '2026-10-02T10:00:00Z',
+      message: { role: 'user', content: 'Nothing secret in this one.' },
+    },
+  ]);
+  const post = async (_url, body) => ({ model: body.model, embeddings: body.input.map(() => Array(16).fill(0.5)) });
+  // The legacy store first (as on the owner's machine), then a second space beside it.
+  assert.strictEqual((await convindex.build(ctx, { embed: true, post: post })).ok, true);
+  config.set(ctx, 'conv.embedUrl', 'http://127.0.0.1:11435/api/embed');
+  config.set(ctx, 'conv.embedModel', 'Qwen/Qwen3-VL-Embedding-8B');
+  const space = convindex.buildSpaceOf(ctx);
+  const built = await convindex.build(ctx, { embed: true, post: post });
+  assert.strictEqual(built.ok, true);
+  const dirtyId = 'claude:local:dirty-chat';
+  const cleanId = 'claude:local:clean-chat';
+  const vecDoc = () => convindex.readSpaceVec(ctx, space.hash);
+  assert.ok(vecDoc().rows[dirtyId] && vecDoc().rows[cleanId], 'both sources have space vectors');
+  assert.ok(fs.existsSync(convindex.spaceVectorPath(ctx, space.hash, dirtyId, 'f32')));
+
+  // An older chunk that still holds an unmasked token (built at runtime: no secret-shaped literal in the repo).
+  const fake = 'ghp_' + 'x'.repeat(36);
+  const file = convindex.chunkPath(ctx, dirtyId);
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').split('PLACEHOLDER_TOKEN').join(fake), { mode: 0o600 });
+  const m = convindex.readMeta(ctx);
+  m.sources[dirtyId].chunkBytes = fs.statSync(file).size;
+  m.sources[dirtyId].chunkHashes = convindex.readChunks(file).map((c) => c.h);
+  fs.writeFileSync(convindex.metaPath(ctx), JSON.stringify(m, null, 2) + '\n', { mode: 0o600 });
+
+  const res = await convindex.rescrub(ctx, {});
+  assert.ok(res.ok !== false, JSON.stringify(res));
+  assert.ok(!fs.readFileSync(file, 'utf8').includes(fake), 'the chunk is re-masked');
+  assert.ok(!fs.existsSync(convindex.spaceVectorPath(ctx, space.hash, dirtyId, 'f32')), 'space vector file dropped');
+  assert.strictEqual(vecDoc().rows[dirtyId], undefined, 'space vec.json row dropped');
+  assert.ok(vecDoc().rows[cleanId], 'the clean source keeps its space vector');
+  assert.ok(fs.existsSync(convindex.spaceVectorPath(ctx, space.hash, cleanId, 'f32')));
+});
