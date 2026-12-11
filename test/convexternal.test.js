@@ -1,0 +1,443 @@
+// FAB-4805: the local halves of an external embedding run. `conv index --export-embed-input` writes the masked,
+// clean, not yet embedded raw chunks; `--import-vectors` takes vectors made elsewhere behind a parity gate. No
+// network and no GPU: the embedding endpoint is a stub, the "external" vectors are made from the exported text.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import crypto from 'crypto';
+import { makeCtx } from './helpers.js';
+import * as convindex from '../src/convindex.js';
+
+const SIDS = [
+  'aaaaaaaa-0000-4000-8000-00000000e401',
+  'bbbbbbbb-0000-4000-8000-00000000e402',
+  'cccccccc-0000-4000-8000-00000000e403',
+];
+const DIM = 8;
+const FAKE_KEY = ['AKIA', 'IOSFODNN7', 'EXAMPLE'].join('');
+const FAKE_MAIL = 'fake-FAKE.person@example.com';
+const lines = (rows) => rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
+
+function sessionRows(sid, n) {
+  const rows = [
+    {
+      type: 'user',
+      timestamp: '2026-04-01T10:00:00.000Z',
+      cwd: '/work/external',
+      sessionId: sid,
+      message: { role: 'user', content: 'walk the build logs please' },
+    },
+  ];
+  for (let i = 0; i < n; i++) {
+    const id = 'toolu_' + sid.slice(0, 4) + '_' + i;
+    rows.push({
+      type: 'assistant',
+      timestamp: '2026-04-01T10:0' + (i % 10) + ':01.000Z',
+      sessionId: sid,
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Reading log ' + i + '.' },
+          { type: 'tool_use', id: id, name: 'Bash', input: { command: 'cat build-' + i + '.log' } },
+        ],
+      },
+    });
+    rows.push({
+      type: 'user',
+      timestamp: '2026-04-01T10:0' + (i % 10) + ':02.000Z',
+      sessionId: sid,
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: id,
+            content: 'log ' + i + ': vectorword' + i + ' ' + sid.slice(0, 4) + ' ' + FAKE_KEY + ' owner ' + FAKE_MAIL,
+          },
+        ],
+      },
+    });
+  }
+  return rows;
+}
+
+function ctxFor() {
+  const ctx = makeCtx();
+  ctx.env = {};
+  const dir = path.join(ctx.home, '.claude', 'projects', '-work-external');
+  fs.mkdirSync(dir, { recursive: true });
+  SIDS.forEach((sid, k) => fs.writeFileSync(path.join(dir, sid + '.jsonl'), lines(sessionRows(sid, 3 + k))));
+  return ctx;
+}
+
+function vectorOf(text) {
+  const h = crypto.createHash('sha256').update(text).digest();
+  const v = [];
+  for (let j = 0; j < DIM; j++) v.push((h[j] - 128) / 97);
+  return v;
+}
+function stub(counters) {
+  return async function (url, body) {
+    counters.calls = (counters.calls || 0) + 1;
+    counters.inputs = (counters.inputs || 0) + body.input.length;
+    return { model: body.model, embeddings: body.input.map(vectorOf) };
+  };
+}
+
+const rawDir = (ctx) => path.join(ctx.configDir, 'conv-index', 'raw');
+function rawMeta(ctx) {
+  return JSON.parse(fs.readFileSync(path.join(rawDir(ctx), 'meta.json'), 'utf8'));
+}
+function rawVecFiles(ctx) {
+  const dir = path.join(rawDir(ctx), 'vectors');
+  if (!fs.existsSync(dir)) return {};
+  const out = {};
+  for (const n of fs.readdirSync(dir).sort()) out[n] = fs.readFileSync(path.join(dir, n)).toString('hex');
+  return out;
+}
+function rawChunkCount(ctx) {
+  return Object.values(rawMeta(ctx).sources).reduce((n, s) => n + (s.chunks || 0), 0);
+}
+
+async function ready() {
+  const ctx = ctxFor();
+  const r = await convindex.build(ctx, { embed: true, post: stub({}) });
+  assert.strictEqual(r.ok, true);
+  return ctx;
+}
+
+const tmpRoot = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'kf-ext-'));
+let seq = 0;
+test.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+const freshOut = () => path.join(tmpRoot, 'out' + ++seq);
+
+// A stand-in for gitleaks: flags every line that mentions `needle`.
+const flagging = (needle) => (file) => {
+  const found = [];
+  fs.readFileSync(file, 'utf8')
+    .split('\n')
+    .forEach((l, i) => {
+      if (needle && l.indexOf(needle) !== -1) found.push({ line: i + 1, rule: 'stub-rule' });
+    });
+  return found;
+};
+const clean = flagging(null);
+
+function exportRaw(ctx, over) {
+  return convindex.exportEmbedInput(
+    ctx,
+    Object.assign({ layer: 'raw', out: freshOut(), gitleaksRun: clean }, over || {}),
+  );
+}
+
+function chunkRows(dir) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+  const rows = [];
+  for (const f of manifest.files) {
+    for (const l of fs.readFileSync(path.join(dir, f.name), 'utf8').split('\n')) if (l) rows.push(JSON.parse(l));
+  }
+  return { manifest, rows };
+}
+
+function npy(rows, dtype) {
+  const dims = rows.length ? rows[0].length : 0;
+  const f16 = dtype === 'f16';
+  const body = Buffer.alloc(rows.length * dims * (f16 ? 2 : 4));
+  rows.forEach((r, i) =>
+    r.forEach((x, j) => {
+      if (f16) {
+        const f = new Float32Array([x]);
+        const bits = new Uint32Array(f.buffer)[0];
+        // round-trip through the repo's own half encoder is not exported: use a simple exact path for the tests
+        const e = ((bits >>> 23) & 0xff) - 112;
+        const half =
+          x === 0 ? 0 : ((bits >>> 16) & 0x8000) | (Math.max(1, Math.min(30, e)) << 10) | ((bits & 0x7fffff) >>> 13);
+        body.writeUInt16LE(half, (i * dims + j) * 2);
+      } else body.writeFloatLE(x, (i * dims + j) * 4);
+    }),
+  );
+  let header =
+    "{'descr': '" +
+    (f16 ? '<f2' : '<f4') +
+    "', 'fortran_order': False, 'shape': (" +
+    rows.length +
+    ', ' +
+    dims +
+    '), }';
+  const pad = 64 - ((10 + header.length + 1) % 64);
+  header += ' '.repeat(pad) + '\n';
+  const head = Buffer.alloc(10);
+  head.write('\x93NUMPY', 0, 'latin1');
+  head[6] = 1;
+  head[7] = 0;
+  head.writeUInt16LE(header.length, 8);
+  return Buffer.concat([head, Buffer.from(header, 'latin1'), body]);
+}
+
+// Vectors "made elsewhere" for an export: same function as the stub endpoint, written as float32 .npy files.
+function writeVectors(dir, mutate) {
+  const { manifest, rows } = chunkRows(dir);
+  let at = 0;
+  manifest.files.forEach((f, i) => {
+    let vecs = rows.slice(at, at + f.lines).map((r) => vectorOf(r.text));
+    at += f.lines;
+    if (mutate) vecs = mutate(vecs, i);
+    fs.writeFileSync(path.join(dir, 'vectors-' + String(i + 1).padStart(4, '0') + '.npy'), npy(vecs, 'f32'));
+  });
+}
+
+const importOpts = (dir, ctxStub, over) =>
+  Object.assign({ layer: 'raw', dir: dir, post: stub(ctxStub || {}), random: () => 0.37 }, over || {});
+
+// ---- export ----------------------------------------------------------------------------------------------
+
+test('export: masked text only, files 0600 in a 0700 dir, manifest sha256 and counts right', async function () {
+  const ctx = await ready();
+  const total = rawChunkCount(ctx);
+  const r = exportRaw(ctx);
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.count, total);
+  const { manifest, rows } = chunkRows(r.out);
+  assert.strictEqual(rows.length, total);
+  assert.strictEqual(manifest.count, total);
+  assert.strictEqual(manifest.layer, 'raw');
+  assert.strictEqual(manifest.gitleaks, true);
+  assert.ok(manifest.patternVersion >= 1 && manifest.keyflipVersion && manifest.createdAt);
+  assert.strictEqual(fs.statSync(r.out).mode & 0o777, 0o700);
+  for (const f of manifest.files) {
+    const file = path.join(r.out, f.name);
+    assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
+    assert.strictEqual(crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'), f.sha256);
+    assert.strictEqual(fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length, f.lines);
+  }
+  assert.strictEqual(fs.statSync(path.join(r.out, 'manifest.json')).mode & 0o777, 0o600);
+  const all = fs
+    .readdirSync(r.out)
+    .map((n) => fs.readFileSync(path.join(r.out, n), 'utf8'))
+    .join('\n');
+  assert.ok(!all.includes(FAKE_KEY), 'the fixture secret never appears');
+  assert.ok(!all.includes(FAKE_MAIL), 'personal data is masked for a remote use');
+  assert.ok(!all.includes(ctx.home), 'no machine path in the output');
+  assert.ok(rows.every((x) => /#\d+$/.test(x.id) && typeof x.text === 'string'));
+});
+
+test('export: refuses a non-empty directory; --limit caps the count', async function () {
+  const ctx = await ready();
+  const out = freshOut();
+  fs.mkdirSync(out);
+  fs.writeFileSync(path.join(out, 'x'), 'x');
+  assert.throws(() => exportRaw(ctx, { out: out }), /not empty/);
+  const r = exportRaw(ctx, { limit: 4 });
+  assert.strictEqual(r.count, 4);
+});
+
+test('export: only clean chunks are written, refusals are counted by category, the tail of that source waits', async function () {
+  const ctx = await ready();
+  const total = rawChunkCount(ctx);
+  const residualCheck = (text) =>
+    text.indexOf('vectorword1 ') !== -1
+      ? { clean: false, count: 1, byCategory: { secret: 1 } }
+      : { clean: true, count: 0, byCategory: {} };
+  const r = exportRaw(ctx, { residualCheck: residualCheck });
+  assert.ok(r.count < total);
+  assert.ok(r.refused.secret >= SIDS.length, JSON.stringify(r.refused));
+  const { rows } = chunkRows(r.out);
+  assert.ok(rows.every((x) => x.text.indexOf('vectorword1 ') === -1));
+  assert.ok(!JSON.stringify(r.refused).includes('vectorword'), 'counts only');
+});
+
+test('export: only chunks without a vector yet', async function () {
+  const ctx = await ready();
+  const total = rawChunkCount(ctx);
+  await convindex.embedRaw(ctx, { duty: 100, embedBatch: 2, sleep: async () => {}, post: stub({}), maxChunks: 5 });
+  const r = exportRaw(ctx);
+  assert.ok(r.count > 0 && r.count < total, 'count ' + r.count + ' of ' + total);
+  const done = await convindex.embedRaw(ctx, { duty: 100, embedBatch: 8, sleep: async () => {}, post: stub({}) });
+  assert.strictEqual(done.complete, true);
+  assert.strictEqual(exportRaw(ctx).count, 0);
+});
+
+test('export: --shard splits like --embed-raw --shard', async function () {
+  const ctx = await ready();
+  const a = exportRaw(ctx, { shard: '1/2' });
+  const b = exportRaw(ctx, { shard: '2/2' });
+  assert.strictEqual(a.count + b.count, rawChunkCount(ctx));
+  const sources = (dir, k) => {
+    for (const x of chunkRows(dir).rows) {
+      const src = x.id.slice(0, x.id.lastIndexOf('#'));
+      assert.ok(convindex.sourceInShard(src, { k: k, n: 2 }), x.id + ' is in shard ' + k);
+    }
+  };
+  sources(a.out, 1);
+  sources(b.out, 2);
+  await convindex.embedRaw(ctx, { duty: 100, embedBatch: 8, sleep: async () => {}, post: stub({}), shard: '1/2' });
+  assert.strictEqual(exportRaw(ctx, { shard: '1/2' }).count, 0, 'shard 1/2 is done');
+  assert.strictEqual(exportRaw(ctx, { shard: '2/2' }).count, b.count, 'shard 2/2 is untouched');
+});
+
+test('export: gitleaks findings are dropped, counted by rule, and the file is rewritten', async function () {
+  const ctx = await ready();
+  const total = rawChunkCount(ctx);
+  const r = exportRaw(ctx, { gitleaksRun: flagging('vectorword1 ') });
+  assert.ok(r.gitleaksDropped['stub-rule'] >= SIDS.length, JSON.stringify(r.gitleaksDropped));
+  assert.ok(r.count < total);
+  const { manifest, rows } = chunkRows(r.out);
+  assert.strictEqual(manifest.count, rows.length);
+  assert.ok(rows.every((x) => x.text.indexOf('vectorword1 ') === -1));
+  for (const f of manifest.files) {
+    assert.strictEqual(
+      crypto
+        .createHash('sha256')
+        .update(fs.readFileSync(path.join(r.out, f.name)))
+        .digest('hex'),
+      f.sha256,
+    );
+  }
+  // a source whose chunk was dropped contributes nothing after it
+  const seen = new Map();
+  for (const x of rows) {
+    const src = x.id.slice(0, x.id.lastIndexOf('#'));
+    const n = Number(x.id.slice(x.id.lastIndexOf('#') + 1));
+    assert.strictEqual(n, seen.has(src) ? seen.get(src) + 1 : 0);
+    seen.set(src, n);
+  }
+});
+
+test('export: refuses without gitleaks unless --no-gitleaks', async function () {
+  const ctx = await ready();
+  assert.throws(() => convindex.exportEmbedInput(ctx, { layer: 'raw', out: freshOut() }), /gitleaks is not on PATH/);
+  const r = convindex.exportEmbedInput(ctx, { layer: 'raw', out: freshOut(), gitleaks: false });
+  assert.strictEqual(r.gitleaks, false);
+  assert.strictEqual(chunkRows(r.out).manifest.gitleaks, false);
+});
+
+// ---- import ----------------------------------------------------------------------------------------------
+
+test('import: wrong model, wrong dims, sha mismatch, row-count mismatch, NaN', async function () {
+  const ctx = await ready();
+  const edit = (dir, fn) => {
+    const p = path.join(dir, 'manifest.json');
+    const m = JSON.parse(fs.readFileSync(p, 'utf8'));
+    fn(m);
+    fs.writeFileSync(p, JSON.stringify(m));
+  };
+  let r = exportRaw(ctx);
+  writeVectors(r.out);
+  edit(r.out, (m) => (m.model = 'another-model'));
+  let res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.ok(!res.ok && /model/.test(res.error), res.error);
+
+  r = exportRaw(ctx);
+  writeVectors(r.out);
+  edit(r.out, (m) => (m.dims = 99));
+  res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.ok(!res.ok && /dims/.test(res.error), res.error);
+
+  r = exportRaw(ctx);
+  writeVectors(r.out);
+  fs.appendFileSync(path.join(r.out, 'chunks-0001.jsonl'), '\n');
+  res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.ok(!res.ok && /sha256/.test(res.error), res.error);
+
+  r = exportRaw(ctx);
+  writeVectors(r.out, (v) => v.slice(1));
+  res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.ok(!res.ok && /vector rows/.test(res.error), res.error);
+
+  r = exportRaw(ctx);
+  writeVectors(r.out, (v) => {
+    v[2][3] = NaN;
+    return v;
+  });
+  res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.ok(!res.ok && /NaN/.test(res.error), res.error);
+  assert.deepStrictEqual(rawVecFiles(ctx), {}, 'nothing was written by any refused import');
+});
+
+test('import: an id that already has a vector is refused', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  await convindex.embedRaw(ctx, { duty: 100, embedBatch: 2, sleep: async () => {}, post: stub({}), maxChunks: 4 });
+  const before = rawVecFiles(ctx);
+  const res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.ok(!res.ok && /already has a vector|continue/.test(res.error), res.error);
+  assert.deepStrictEqual(rawVecFiles(ctx), before);
+});
+
+test('import: identical vectors pass the parity gate; --embed-raw then sees those chunks as done', async function () {
+  const ctx = await ready();
+  const total = rawChunkCount(ctx);
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  const dry = await convindex.importVectors(ctx, importOpts(r.out, {}, { dryRun: true }));
+  assert.strictEqual(dry.ok, true, JSON.stringify(dry));
+  assert.strictEqual(dry.written, false);
+  assert.deepStrictEqual(rawVecFiles(ctx), {}, '--dry-run writes nothing');
+  assert.ok(dry.parity.min >= 0.999 && dry.parity.median >= 0.9999);
+
+  const res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.strictEqual(res.written, true);
+  assert.strictEqual(res.chunks, total);
+  const bytes = Object.values(rawVecFiles(ctx)).reduce((n, hex) => n + hex.length / 2, 0);
+  assert.strictEqual(bytes, total * DIM * 2, 'two bytes per dimension');
+  for (const s of Object.values(rawMeta(ctx).sources)) {
+    if (!s.chunks) continue;
+    assert.strictEqual(s.vec.count, s.chunks);
+    assert.strictEqual(s.vec.dtype, 'f16');
+    assert.strictEqual(s.vec.dim, DIM);
+  }
+  const c = {};
+  const after = await convindex.embedRaw(ctx, { duty: 100, embedBatch: 4, sleep: async () => {}, post: stub(c) });
+  assert.strictEqual(after.embeddedChunks, 0);
+  assert.strictEqual(c.calls || 0, 0, 'no chunk is embedded again');
+  assert.strictEqual(after.complete, true);
+});
+
+test('import: float16 files and a second import on top of a partial local run', async function () {
+  const ctx = await ready();
+  await convindex.embedRaw(ctx, { duty: 100, embedBatch: 2, sleep: async () => {}, post: stub({}), maxChunks: 4 });
+  const local = rawVecFiles(ctx);
+  const r = exportRaw(ctx);
+  const { manifest, rows } = chunkRows(r.out);
+  let at = 0;
+  manifest.files.forEach((f, i) => {
+    const vecs = rows.slice(at, at + f.lines).map((x) => vectorOf(x.text));
+    at += f.lines;
+    fs.writeFileSync(path.join(r.out, 'vectors-' + String(i + 1).padStart(4, '0') + '.npy'), npy(vecs, 'f16'));
+  });
+  const res = await convindex.importVectors(ctx, importOpts(r.out, {}, { minCos: 0.99 }));
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  const files = rawVecFiles(ctx);
+  for (const n of Object.keys(local)) assert.ok(files[n].startsWith(local[n]), 'the local prefix is kept');
+  const c = {};
+  const after = await convindex.embedRaw(ctx, { duty: 100, embedBatch: 4, sleep: async () => {}, post: stub(c) });
+  assert.strictEqual(c.calls || 0, 0);
+  assert.strictEqual(after.complete, true);
+});
+
+test('import: vectors with noise (min cosine about 0.973) fail the gate and nothing is written', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx);
+  const t = Math.sqrt(1 / (0.973 * 0.973) - 1);
+  writeVectors(r.out, (vecs) =>
+    vecs.map((v) => {
+      // add a component orthogonal to v, of length t * |v|: cosine(v, v') = 1 / sqrt(1 + t^2) = 0.973
+      const u = new Array(DIM).fill(0);
+      u[0] = -v[1];
+      u[1] = v[0];
+      const nu = Math.hypot(u[0], u[1]) || 1;
+      const nv = Math.hypot(...v);
+      return v.map((x, j) => x + (u[j] / nu) * t * nv);
+    }),
+  );
+  const res = await convindex.importVectors(ctx, importOpts(r.out, {}, { paritySample: 1000 }));
+  assert.strictEqual(res.ok, false);
+  assert.match(res.error, /parity gate failed/);
+  assert.ok(res.parity.min < 0.98 && res.parity.min > 0.96, JSON.stringify(res.parity));
+  assert.deepStrictEqual(rawVecFiles(ctx), {});
+  for (const s of Object.values(rawMeta(ctx).sources)) assert.ok(!s.vec);
+});
