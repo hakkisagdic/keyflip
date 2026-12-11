@@ -553,7 +553,9 @@ async function runCli(ctx, rest, io, deps) {
             ')',
         );
       if (rec.state === 'waiting') {
-        const slots = runner.slotsSummary(ctx);
+        // The runner records the slot count when it parks the job; scanning every record took seconds under load.
+        const slots =
+          rec.waitSlots && typeof rec.waitSlots.used === 'number' ? rec.waitSlots : runner.slotsSummary(ctx);
         const ahead = runner.waitingAhead(ctx, rec.id);
         io.print('  waiting for a runner slot (' + slots.used + '/' + slots.max + ' busy, ' + ahead + ' ahead)');
       } else {
@@ -627,7 +629,8 @@ async function runCli(ctx, rest, io, deps) {
       }
       out(w, function () {
         io.print(fmtJob(w.record));
-        if (!w.done) io.print('  still ' + (w.record.state === 'waiting' ? 'waiting' : 'running') + ' after the timeout');
+        if (!w.done)
+          io.print('  still ' + (w.record.state === 'waiting' ? 'waiting' : 'running') + ' after the timeout');
       });
       // A job killed by a signal, lost, failed or ended with an unknown status is never a success.
       process.exitCode = w.done ? exitCodeOf(w.record) : 124;

@@ -15,6 +15,7 @@ import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import * as _quotatable from './quotatable.js';
 import * as _agyusage from './agyusage.js';
+import * as _odometer from './odometer.js';
 import * as _provusage from './provusage.js';
 import * as _toolusage from './toolusage.js';
 import * as _exceptions from './exceptions.js';
@@ -797,6 +798,7 @@ async function readPools(ctx, deps) {
     }),
   );
   const pools = [].concat.apply([], lists);
+  _odometer.annotate(ctx, pools);
   const expiring = pools
     .filter((p) => p.willExpireUnused)
     .sort((a, b) => Date.parse(a.endsAt) - Date.parse(b.endsAt))
@@ -953,6 +955,8 @@ async function applyExceptions(ctx, snap, nowMs, deps) {
 async function watch(ctx, deps) {
   const nowMs = nowOf(ctx, deps);
   const snap = await readPools(ctx, deps);
+  _odometer.update(ctx, snap.pools, nowMs);
+  _odometer.annotate(ctx, snap.pools);
   _history.recordPools(ctx, snap);
   const ex = await applyExceptions(ctx, snap, nowMs, deps);
   try {
