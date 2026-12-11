@@ -2268,7 +2268,8 @@ const TOOLS = [
         },
         embed_url: {
           type: 'string',
-          description: 'Per-run transport embedding URL for embed_only runs (verified against the space URL before writing; keeps the configured space hash).',
+          description:
+            'Per-run transport embedding URL for embed_only runs (verified against the space URL before writing; keeps the configured space hash).',
         },
         shard: {
           type: 'string',

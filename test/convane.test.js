@@ -258,7 +258,10 @@ test('FAB-3820: --embed-url keeps the space hash and meta.embedding identical (m
   const ctx2 = ctxFor();
   seedSources(ctx2, 2, false);
   config.set(ctx2, 'conv.embedUrl', 'http://127.0.0.1:11430/api/embed');
-  await convindex.build(ctx2, fastOpts({ embed: true, post: async (u, b) => ({ model: b.model, embeddings: b.input.map((t) => unitVec(t)) }) }));
+  await convindex.build(
+    ctx2,
+    fastOpts({ embed: true, post: async (u, b) => ({ model: b.model, embeddings: b.input.map((t) => unitVec(t)) }) }),
+  );
   config.set(ctx2, 'conv.embedUrl', spaceUrl);
   const expectedSpace2 = convindex.buildSpaceOf(ctx2, {});
   const r2 = await convindex.build(ctx2, fastOpts({ embedOnly: true, embedUrl: transportUrl, post: post }));
@@ -356,7 +359,7 @@ test('FAB-3820: --shard k/n validation and disjoint complete partitioning', func
   assert.deepStrictEqual(convindex.parseShard('1/1'), { k: 1, n: 1, label: '1/1' });
   assert.deepStrictEqual(convindex.parseShard('16/16'), { k: 16, n: 16, label: '16/16' });
 
-  const ids = Array.from({ length: 200 }, (_, i) => 'conv-src-' + i + '-' + (i * 17));
+  const ids = Array.from({ length: 200 }, (_, i) => 'conv-src-' + i + '-' + i * 17);
   for (const n of [2, 3, 5]) {
     const seen = new Map();
     for (let k = 1; k <= n; k++) {
@@ -384,7 +387,11 @@ test('FAB-3820: lock rules between unsharded, shard k/n, mismatched n, and stale
   // 1) Unsharded live lock blocks shard 1/2
   const unshardedLock = convindex.acquireEmbedLock(ctx, { pid: extPid, startedAt: new Date().toISOString() });
   assert.strictEqual(unshardedLock.acquired, true);
-  const shardBlocked = convindex.acquireEmbedLock(ctx, { pid: process.pid, startedAt: new Date().toISOString() }, '1/2');
+  const shardBlocked = convindex.acquireEmbedLock(
+    ctx,
+    { pid: process.pid, startedAt: new Date().toISOString() },
+    '1/2',
+  );
   assert.strictEqual(shardBlocked.acquired, false);
   assert.strictEqual(shardBlocked.reason, 'unsharded-running');
 
@@ -422,11 +429,7 @@ test('FAB-3820: lock rules between unsharded, shard k/n, mismatched n, and stale
   assert.strictEqual(rawS12.acquired, true);
   const rawS22 = convindex.acquireEmbedLock(rctx, { pid: process.pid, startedAt: new Date().toISOString() }, '2/2');
   assert.strictEqual(rawS22.acquired, true);
-  const rawDiffN = convindex.acquireEmbedLock(
-    rctx,
-    { pid: process.pid, startedAt: new Date().toISOString() },
-    '1/3',
-  );
+  const rawDiffN = convindex.acquireEmbedLock(rctx, { pid: process.pid, startedAt: new Date().toISOString() }, '1/3');
   assert.strictEqual(rawDiffN.acquired, false);
   assert.strictEqual(rawDiffN.reason, 'shard-n-mismatch');
   const rawUnsharded = convindex.acquireEmbedLock(rctx, { pid: process.pid, startedAt: new Date().toISOString() });
@@ -519,7 +522,11 @@ test('FAB-3820: concurrent shard runs with frequent checkpoints lose no meta.jso
   config.set(ctxSpace, 'conv.embedUrl', 'http://127.0.0.1:11430/api/embed');
   await convindex.build(
     ctxSpace,
-    fastOpts({ embed: true, maxEmbedSources: 1, post: async (u, b) => ({ model: b.model, embeddings: b.input.map((t) => unitVec(t)) }) }),
+    fastOpts({
+      embed: true,
+      maxEmbedSources: 1,
+      post: async (u, b) => ({ model: b.model, embeddings: b.input.map((t) => unitVec(t)) }),
+    }),
   );
   config.set(ctxSpace, 'conv.embedUrl', 'http://127.0.0.1:11434/api/embed');
   const targetSpace = convindex.buildSpaceOf(ctxSpace, {});
@@ -544,8 +551,14 @@ test('FAB-3820: concurrent shard runs with frequent checkpoints lose no meta.jso
     return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
   };
   const [rr1, rr2] = await Promise.all([
-    convindex.embedRaw(ctxRaw, fastOpts({ alongsideMain: true, shard: '1/2', duty: 100, embedBatch: 2, post: rawPost })),
-    convindex.embedRaw(ctxRaw, fastOpts({ alongsideMain: true, shard: '2/2', duty: 100, embedBatch: 2, post: rawPost })),
+    convindex.embedRaw(
+      ctxRaw,
+      fastOpts({ alongsideMain: true, shard: '1/2', duty: 100, embedBatch: 2, post: rawPost }),
+    ),
+    convindex.embedRaw(
+      ctxRaw,
+      fastOpts({ alongsideMain: true, shard: '2/2', duty: 100, embedBatch: 2, post: rawPost }),
+    ),
   ]);
   assert.strictEqual(rr1.ok, true, rr1.error);
   assert.strictEqual(rr2.ok, true, rr2.error);
@@ -724,7 +737,15 @@ test('FAB-3820: conv status (API, CLI text/json, MCP) displays live shard runs r
   );
   convindex.acquireEmbedLock(
     rctx,
-    { pid: extPid, startedAt: new Date().toISOString(), purpose: 'embed-raw', model: 'bge-m3', space: 'abc', done: 3, total: 8 },
+    {
+      pid: extPid,
+      startedAt: new Date().toISOString(),
+      purpose: 'embed-raw',
+      model: 'bge-m3',
+      space: 'abc',
+      done: 3,
+      total: 8,
+    },
     '1/2',
   );
 

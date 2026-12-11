@@ -518,7 +518,10 @@ function writeMeta(ctx, meta, opts) {
         Object.keys(meta.sources).forEach((id) => {
           const inOnDisk = !!onDisk.sources[id];
           const wasInBaseline = baseline ? baseline.has(id) : true;
-          if (!inOnDisk && ((ownedShard && !sourceInShard(id, ownedShard)) || wasInBaseline || !fs.existsSync(chunkPath(ctx, id)))) {
+          if (
+            !inOnDisk &&
+            ((ownedShard && !sourceInShard(id, ownedShard)) || wasInBaseline || !fs.existsSync(chunkPath(ctx, id)))
+          ) {
             delete meta.sources[id];
           }
         });
@@ -568,10 +571,11 @@ function writeMeta(ctx, meta, opts) {
         if (!opts.force && diskRow.vec && sameContent) {
           const diskVecBetter =
             !memRow.vec ||
-            (meta.embedding && diskRow.vec.space === meta.embedding.space && memRow.vec.space !== meta.embedding.space) ||
+            (meta.embedding &&
+              diskRow.vec.space === meta.embedding.space &&
+              memRow.vec.space !== meta.embedding.space) ||
             (diskRow.vec.space === memRow.vec.space &&
-              ((diskRow.vec.count || 0) > (memRow.vec.count || 0) ||
-                (diskRow.vec.off || 0) > (memRow.vec.off || 0)));
+              ((diskRow.vec.count || 0) > (memRow.vec.count || 0) || (diskRow.vec.off || 0) > (memRow.vec.off || 0)));
           if (diskVecBetter) {
             memRow.vec = diskRow.vec;
           }
@@ -1891,10 +1895,7 @@ async function verifySameSpace(sampleTexts, space, opts) {
       reason: 'space-unreachable',
       samples: sampleTexts.length,
       error:
-        'same-space check failed: space URL (' +
-        space.url +
-        ') is not reachable: ' +
-        ((e && e.message) || String(e)),
+        'same-space check failed: space URL (' + space.url + ') is not reachable: ' + ((e && e.message) || String(e)),
     };
   }
   if (!Array.isArray(refVecs) || refVecs.length !== sampleTexts.length) {
@@ -1915,10 +1916,7 @@ async function verifySameSpace(sampleTexts, space, opts) {
       reason: 'transport-error',
       samples: sampleTexts.length,
       error:
-        'same-space check failed: transport URL (' +
-        opts.embedUrl +
-        ') failed: ' +
-        ((e && e.message) || String(e)),
+        'same-space check failed: transport URL (' + opts.embedUrl + ') failed: ' + ((e && e.message) || String(e)),
     };
   }
   if (!Array.isArray(trVecs) || trVecs.length !== sampleTexts.length) {
@@ -1950,12 +1948,7 @@ async function verifySameSpace(sampleTexts, space, opts) {
         samples: sampleTexts.length,
         refDim: a.length,
         transportDim: b.length,
-        error:
-          'same-space check failed: dimension mismatch (transport ' +
-          b.length +
-          ' vs space ' +
-          a.length +
-          ')',
+        error: 'same-space check failed: dimension mismatch (transport ' + b.length + ' vs space ' + a.length + ')',
       };
     }
     const c = _embed.cosine(a, b);
@@ -3271,11 +3264,7 @@ async function runEmbedPhase({
           releaseEmbedLock(ctx, lockRes.token, shard);
         } else if (check.samples > 0) {
           guard.log(
-            'same-space check passed (' +
-              check.samples +
-              ' chunks, min cosine ' +
-              check.minCosine.toFixed(6) +
-              ')',
+            'same-space check passed (' + check.samples + ' chunks, min cosine ' + check.minCosine.toFixed(6) + ')',
           );
         }
       }
@@ -3311,7 +3300,9 @@ async function runEmbedPhase({
               const heldBy = activeHoldFile(holdFiles);
               if (heldBy) report.embedding.holdFile = heldBy;
               report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
-              guard.log(heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)');
+              guard.log(
+                heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)',
+              );
               break;
             }
             if (opts.embedOnly && shard) {
@@ -5026,7 +5017,13 @@ function acquireRawShardSliceLock(rctx, shard) {
   const s = parseShard(shard);
   const file = rawShardSliceLockPath(rctx, s);
   const token = makeLockToken();
-  const payload = { pid: process.pid, startedAt: new Date().toISOString(), token: token, purpose: 'embed-raw', shard: s.label };
+  const payload = {
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    token: token,
+    purpose: 'embed-raw',
+    shard: s.label,
+  };
   const body = JSON.stringify(payload) + '\n';
   for (let attempt = 0; attempt < 2; attempt++) {
     if (rawBuildLockState(rctx).live) return null;
@@ -6662,7 +6659,9 @@ async function embedRawRun(ctx, opts) {
   const batchSize = opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
   const maxChunks = opts.maxChunks > 0 ? Math.floor(Number(opts.maxChunks)) : Infinity;
   const lockRetryMs =
-    opts.lockRetryMs > 0 ? Math.min(RAW_EMBED_LOCK_RETRY_MS, Math.floor(Number(opts.lockRetryMs))) : RAW_EMBED_LOCK_RETRY_MS;
+    opts.lockRetryMs > 0
+      ? Math.min(RAW_EMBED_LOCK_RETRY_MS, Math.floor(Number(opts.lockRetryMs)))
+      : RAW_EMBED_LOCK_RETRY_MS;
   let rlock = null;
   let meta = null; // the raw meta.json as read, with this run's vector progress applied; kept between slices
   let metaSig = null; // meta.json's size and mtime when read or written here: another writer changes it
@@ -6947,9 +6946,7 @@ async function embedRawRun(ctx, opts) {
       i = j;
     }
   };
-  const transportSpace = embedUrl
-    ? Object.assign({}, space, { remote: space.remote || !isLoopback(embedUrl) })
-    : space;
+  const transportSpace = embedUrl ? Object.assign({}, space, { remote: space.remote || !isLoopback(embedUrl) }) : space;
   try {
     const early = pacer.startupStop();
     if (early) throw new GuardStop(early);
