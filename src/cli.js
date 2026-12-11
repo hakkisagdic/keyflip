@@ -138,6 +138,7 @@ import * as _relayserver from './relayserver.js';
 import * as _rt from './relaytransfer.js';
 import * as _panel from './panel.js';
 import * as _menubar from './menubar.js';
+import * as _launcher from './launcher.js';
 import * as _cowork from './cowork.js';
 import * as _chat from './chat.js';
 import * as _chatsession from './chatsession.js';
@@ -440,6 +441,9 @@ function usage() {
   );
   print(
     '  keyflip menubar [--install]    menu-bar/tray plugin (macOS xbar/SwiftBar · Linux GNOME Argos/KDE kargos): glanceable account+quota, click-to-switch',
+  );
+  print(
+    '  keyflip launcher alfred [--query <text> | --run <name> | --next]   Alfred Script Filter JSON and in-place switch/rotate (never closes apps)',
   );
   print('  keyflip dream [--older-than 30d] [--archive] [--apply]   consolidate old chats: distill (+ archive) them');
   print('  keyflip dream schedule [--at 03:00] | unschedule | status   run the dream nightly (launchd/cron)');
@@ -7069,6 +7073,128 @@ function menubarInstall(ctx, rest) {
   print(
     '   ' + style.dim('Open ' + host + ' (or Refresh all) to see it. It re-runs `keyflip menubar` every ' + iv + '.'),
   );
+}
+
+// G7: launcher integration (Alfred Script Filter JSON + in-place switch/rotate).
+async function cmdLauncher(ctx, rest) {
+  const sub = rest[0];
+  if (!sub) return fail('usage: keyflip launcher alfred [--query <text> | --run <name> | --next]');
+  if (sub === 'raycast') {
+    return fail("unsupported launcher 'raycast' — only 'alfred' is built in (see docs/LAUNCHER.md)");
+  }
+  if (sub !== 'alfred') {
+    return fail(
+      "unknown launcher '" + sub + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]",
+    );
+  }
+  const args = rest.slice(1);
+  if (args.indexOf('--restart') !== -1) {
+    return fail('launcher never closes apps (--restart is not allowed)');
+  }
+  if (
+    args.indexOf('-y') !== -1 ||
+    args.indexOf('--yes') !== -1 ||
+    args.indexOf('--browser') !== -1 ||
+    args.indexOf('--only') !== -1 ||
+    args.some(function (a) {
+      return String(a).indexOf('--only=') === 0;
+    })
+  ) {
+    return fail('launcher only switches in-place (--only=cli) and never closes apps');
+  }
+
+  let query = '';
+  let runTarget = '';
+  let hasRun = false;
+  let doNext = false;
+  let force = false;
+  let dryRun = false;
+  let noVerify = false;
+  let rollbackOnFail = false;
+  let strategy = null;
+  let group = null;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--query') {
+      if (i + 1 >= args.length) return fail('--query requires a value');
+      query = args[++i];
+    } else if (String(a).indexOf('--query=') === 0) {
+      query = String(a).slice(8);
+    } else if (a === '--run') {
+      hasRun = true;
+      if (i + 1 >= args.length) return fail('usage: keyflip launcher alfred --run <account>');
+      runTarget = args[++i];
+    } else if (String(a).indexOf('--run=') === 0) {
+      hasRun = true;
+      runTarget = String(a).slice(6);
+    } else if (a === '--next') {
+      doNext = true;
+    } else if (a === '--force') {
+      force = true;
+    } else if (a === '--dry-run' || a === '--plan') {
+      dryRun = true;
+    } else if (a === '--no-verify') {
+      noVerify = true;
+    } else if (a === '--rollback-on-fail') {
+      rollbackOnFail = true;
+    } else if (a === '--strategy') {
+      if (i + 1 >= args.length) return fail('--strategy requires a value');
+      strategy = args[++i];
+    } else if (String(a).indexOf('--strategy=') === 0) {
+      strategy = String(a).slice(11);
+    } else if (a === '--group') {
+      if (i + 1 >= args.length) return fail('--group requires a value');
+      group = args[++i];
+    } else if (String(a).indexOf('--group=') === 0) {
+      group = String(a).slice(8);
+    } else {
+      return fail(
+        "unknown option '" + a + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]",
+      );
+    }
+  }
+
+  if (hasRun && doNext) {
+    return fail('use either --run <name> or --next, not both');
+  }
+
+  if (hasRun) {
+    if (!runTarget || !String(runTarget).trim()) {
+      return fail('usage: keyflip launcher alfred --run <account>');
+    }
+    if (runTarget === _launcher.ROTATE_ARG) {
+      doNext = true;
+    } else {
+      if (!profiles.isValidName(runTarget)) {
+        return fail("invalid account name: '" + runTarget + "'");
+      }
+      const swArgs = [runTarget, '--only=cli'];
+      if (force) swArgs.push('--force');
+      if (dryRun) swArgs.push('--dry-run');
+      if (noVerify) swArgs.push('--no-verify');
+      if (rollbackOnFail) swArgs.push('--rollback-on-fail');
+      return withLock(ctx, function () {
+        return cmdSwitch(ctx, swArgs);
+      });
+    }
+  }
+
+  if (doNext) {
+    const nextArgs = ['--only=cli'];
+    if (strategy) nextArgs.push('--strategy', strategy);
+    if (group) nextArgs.push('--group', group);
+    if (force) nextArgs.push('--force');
+    if (dryRun) nextArgs.push('--dry-run');
+    if (noVerify) nextArgs.push('--no-verify');
+    if (rollbackOnFail) nextArgs.push('--rollback-on-fail');
+    return withLock(ctx, function () {
+      return cmdNext(ctx, nextArgs);
+    });
+  }
+
+  const payload = _launcher.render(ctx, { query: query });
+  process.stdout.write(JSON.stringify(payload) + '\n');
 }
 
 async function cmdProxy(ctx, rest) {
@@ -20667,6 +20793,7 @@ async function main(argv, injectedCtx) {
   const NO_NOTICE = [
     'menu',
     'menubar',
+    'launcher',
     'upgrade',
     'reset',
     'uninstall',
@@ -21118,6 +21245,8 @@ async function dispatch(ctx, cmd, rest) {
         return cmdPanel(ctx, rest);
       case 'menubar':
         return cmdMenubar(ctx, rest);
+      case 'launcher':
+        return cmdLauncher(ctx, rest);
       case 'foreign':
         return cmdForeign(ctx, rest);
       // ---- Wave 4: Context Layer (portable project memory in .keyflip/) ----

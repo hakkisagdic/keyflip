@@ -834,6 +834,13 @@ const CATALOG = [
     desc: 'Menu-bar/tray plugin (macOS xbar/SwiftBar, Linux Argos/kargos): glanceable account+quota.',
   },
   {
+    name: 'launcher',
+    group: 'ui',
+    safe: false,
+    usage: 'keyflip launcher alfred [--query <text> | --run <name> | --next]',
+    desc: 'Launcher integration (Alfred Script Filter JSON + in-place switch/rotate; never closes apps).',
+  },
+  {
     name: 'statusline',
     group: 'ui',
     safe: false,
