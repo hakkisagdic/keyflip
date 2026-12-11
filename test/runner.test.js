@@ -10,7 +10,7 @@ import os from 'os';
 import path from 'path';
 import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { makeCtx, psSkipReason } from './helpers.js';
+import { makeCtx, psSkipReason, slow } from './helpers.js';
 import * as runner from '../src/runner.js';
 import * as ledger from '../src/ledger.js';
 import * as kfstate from '../src/kfstate.js';
@@ -1784,7 +1784,7 @@ test(
     const exited = new Promise(function (resolve, reject) {
       const timer = setTimeout(function () {
         reject(new Error('timed out waiting for wrapped sleep to die on SIGTERM'));
-      }, 5000);
+      }, 5000 * slow());
       child.once('exit', function (code, signal) {
         clearTimeout(timer);
         resolve({ code: code, signal: signal });
