@@ -1334,7 +1334,12 @@ test('FAB-3535 AC4: nested KEYFLIP_JOB_ID of live job bypasses ceiling; finished
     // Finished or unknown KEYFLIP_JOB_ID counts normally and waits.
     const fromFinished = await runner.submit(
       ctx,
-      { owner: 'script:exited-parent', cmd: ['sleep', '60'], cwd: ctx.home, env: { KEYFLIP_JOB_ID: finishedParent.id } },
+      {
+        owner: 'script:exited-parent',
+        cmd: ['sleep', '60'],
+        cwd: ctx.home,
+        env: { KEYFLIP_JOB_ID: finishedParent.id },
+      },
       { nowMs: t0 + 30 },
     );
     assert.strictEqual(fromFinished.state, 'waiting');
@@ -1386,7 +1391,11 @@ test('FAB-3535 AC5: light jobs start at once at ceiling and do not count (submit
 
     // A second light job runs at once at the ceiling.
     const cliOut = runIo();
-    await runnercli.runCli(ctx, ['--owner', 'script:cli-light', '--light', '--cwd', ctx.home, '--', 'sleep', '10'], cliOut.io);
+    await runnercli.runCli(
+      ctx,
+      ['--owner', 'script:cli-light', '--light', '--cwd', ctx.home, '--', 'sleep', '10'],
+      cliOut.io,
+    );
     assert.strictEqual(cliOut.out.failed, null);
     const cliJob = runner.readJob(ctx, cliOut.out.printed[0]);
     assert.strictEqual(cliJob.state, 'running');
@@ -1511,7 +1520,7 @@ test('FAB-3535 AC7: submit(), CLI output, list/status JSON and text visibility f
     const w2Id = cliStart.out.printed[0];
     assert.match(w2Id, /^j-/);
     assert.strictEqual(cliStart.out.printed[1], '  waiting for a runner slot (1/1 busy, 1 ahead)');
-    assert.match(cliStart.out.printed[2], /^  log: /);
+    assert.match(cliStart.out.printed[2], /^ {2}log: /);
 
     // CLI list text shows slots header and waiting age without exit=-.
     const listText = runIo();
@@ -1682,7 +1691,9 @@ test('FAB-3535 AC10: adopted running jobs from an earlier runner count against r
       pidAlive: (pid) => (pid === adoptedPid ? adoptedAlive : false),
       groupAlive: (pgid) => (pgid === adoptedPid ? adoptedAlive : false),
       ps: () =>
-        adoptedAlive ? [{ pid: adoptedPid, ppid: 1, pgid: adoptedPid, etime: '00:10', ageSec: 10, command: 'sleep' }] : [],
+        adoptedAlive
+          ? [{ pid: adoptedPid, ppid: 1, pgid: adoptedPid, etime: '00:10', ageSec: 10, command: 'sleep' }]
+          : [],
     },
   });
   try {
@@ -1908,7 +1919,12 @@ test('FAB-3562 AC4/AC5: serve() spawns via /bin/sh wrapper, records exitFile, ke
   const ac = new AbortController();
   const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal, spawn: fake.spawn });
   try {
-    const job = await runner.submit(ctx, { owner: 'script:wrap', cmd: ['echo', 'hello', '--flag'], cwd: ctx.home, env: {} });
+    const job = await runner.submit(ctx, {
+      owner: 'script:wrap',
+      cmd: ['echo', 'hello', '--flag'],
+      cwd: ctx.home,
+      env: {},
+    });
     assert.strictEqual(job.state, 'running');
     assert.strictEqual(job.exitFile, runner.exitFile(ctx, job.id));
     if (POSIX) {
@@ -1958,10 +1974,7 @@ test('FAB-3570 AC1: lightPatternMatch matches plain globs and first:<name> acros
     ),
     'wake-watch.sh',
   );
-  assert.strictEqual(
-    runner.lightPatternMatch(['bash', '/h/s2/fabrika/owner-ok-bekci.sh'], pats),
-    '*-bekci.sh',
-  );
+  assert.strictEqual(runner.lightPatternMatch(['bash', '/h/s2/fabrika/owner-ok-bekci.sh'], pats), '*-bekci.sh');
   assert.strictEqual(runner.lightPatternMatch(['fider-bekci.sh'], pats), '*-bekci.sh');
   assert.strictEqual(
     runner.lightPatternMatch(['/bin/zsh', '-c', 'bash /h/bekle-dosya.sh 3600 /x'], pats),
@@ -1982,10 +1995,7 @@ test('FAB-3570 AC1: lightPatternMatch matches plain globs and first:<name> acros
   assert.strictEqual(runner.lightPatternMatch(['abc.sh'], 'a?c.sh'), 'a?c.sh');
   assert.strictEqual(runner.lightPatternMatch(['ac.sh'], 'a?c.sh'), null);
   assert.strictEqual(runner.lightPatternMatch(['wake-watchXsh'], 'wake-watch.sh'), null);
-  assert.strictEqual(
-    runner.lightPatternMatch(['/bin/zsh', '-c', 'bash "/h/owner-ok-bekci.sh"'], pats),
-    '*-bekci.sh',
-  );
+  assert.strictEqual(runner.lightPatternMatch(['/bin/zsh', '-c', 'bash "/h/owner-ok-bekci.sh"'], pats), '*-bekci.sh');
 });
 
 test('FAB-3570 AC2/AC3: pattern-matched submit sets light/lightBy, bypasses full ceiling, --light keeps lightBy null, non-matching waits', async function () {
@@ -2047,7 +2057,11 @@ test('FAB-3570 AC2/AC3: pattern-matched submit sets light/lightBy, bypasses full
     assert.strictEqual(explicitLight.lightBy, null);
 
     const cliOut = runIo();
-    await runnercli.runCli(ctx, ['--owner', 'script:cli-light', '--light', '--cwd', ctx.home, '--', 'sleep', '10'], cliOut.io);
+    await runnercli.runCli(
+      ctx,
+      ['--owner', 'script:cli-light', '--light', '--cwd', ctx.home, '--', 'sleep', '10'],
+      cliOut.io,
+    );
     assert.strictEqual(cliOut.out.failed, null);
     const cliJob = runner.readJob(ctx, cliOut.out.printed[0]);
     assert.strictEqual(cliJob.state, 'running');
@@ -2308,7 +2322,11 @@ test('FAB-3662: run prio promotes/demotes waiting and queued jobs, writes ledger
     const doneJob = fakeJob(ctx, { state: 'exited', exitCode: 0, endedAt: new Date(t0 - 1000).toISOString() });
     assert.throws(() => runner.prio(ctx, doneJob.id, 'high'), /state is exited/);
 
-    const archivedJob = fakeJob(ctx, { state: 'exited', exitCode: 0, endedAt: new Date(t0 - 60 * 3600e3).toISOString() });
+    const archivedJob = fakeJob(ctx, {
+      state: 'exited',
+      exitCode: 0,
+      endedAt: new Date(t0 - 60 * 3600e3).toISOString(),
+    });
     runner.archiveDone(ctx, { nowMs: t0, keepMs: 3600e3 });
     assert.throws(() => runner.prio(ctx, archivedJob.id, 'high'), /state is exited/);
 
@@ -2367,6 +2385,13 @@ test('FAB-3662: legacy record without priority is treated as normal in status, l
     startedAtMs: null,
     requestedAt: new Date(t0 + 500).toISOString(),
     waitingSince: new Date(t0 + 500).toISOString(),
+  });
+
+  // A waiting job always keeps its request file in the queue (waitingAhead reads the queue, FAB-3801).
+  const qdir = path.join(runner.runnerDir(ctx), 'queue');
+  fs.mkdirSync(qdir, { recursive: true });
+  [legacyWait, lowWait, highWait].forEach(function (j) {
+    fs.writeFileSync(path.join(qdir, j.id + '.json'), JSON.stringify({ id: j.id, env: {} }) + '\n');
   });
 
   // Ensure the legacy record file truly omits `priority`.
