@@ -787,3 +787,100 @@ test('FAB-3570: runner.lightPatterns defaults to empty string, round-trips via A
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('FAB-3871: pools.copilotMonthlyLimit and pools.parkPatterns validation', function () {
+  const ctx = makeCtx();
+  try {
+    const desc = config.describe();
+    assert.strictEqual(desc['pools.copilotMonthlyLimit'].type, 'int');
+    assert.strictEqual(desc['pools.copilotMonthlyLimit'].default, 0);
+    assert.strictEqual(desc['pools.copilotMonthlyLimit'].min, 0);
+    assert.strictEqual(desc['pools.copilotMonthlyLimit'].max, 100000);
+    assert.strictEqual(config.get(ctx, 'pools.copilotMonthlyLimit'), 0);
+
+    assert.strictEqual(config.set(ctx, 'pools.copilotMonthlyLimit', '300'), 300);
+    assert.strictEqual(config.get(ctx, 'pools.copilotMonthlyLimit'), 300);
+    assert.strictEqual(config.set(ctx, 'pools.copilotMonthlyLimit', 100000), 100000);
+    assert.strictEqual(config.unset(ctx, 'pools.copilotMonthlyLimit'), true);
+    assert.strictEqual(config.get(ctx, 'pools.copilotMonthlyLimit'), 0);
+
+    assert.throws(() => config.set(ctx, 'pools.copilotMonthlyLimit', '-1'), /must be >= 0/);
+    assert.throws(() => config.set(ctx, 'pools.copilotMonthlyLimit', '100001'), /must be <= 100000/);
+    assert.throws(() => config.set(ctx, 'pools.copilotMonthlyLimit', '12.5'), /expected an integer/);
+    assert.throws(() => config.set(ctx, 'pools.copilotMonthlyLimit', 'abc'), /expected an integer/);
+
+    // pools.parkPatterns & pools.parkPatterns.<source>
+    assert.strictEqual(desc['pools.parkPatterns'].type, 'patternMap');
+    assert.deepStrictEqual(desc['pools.parkPatterns'].default, {});
+    assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns'), {});
+    assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.copilot'), []);
+
+    // describe() / getAll() immutability
+    desc['pools.parkPatterns'].default.copilot = ['mutated'];
+    assert.deepStrictEqual(config.describe()['pools.parkPatterns'].default, {});
+
+    assert.deepStrictEqual(
+      config.set(ctx, 'pools.parkPatterns.copilot', ['quota hit', 'rate limit']),
+      ['quota hit', 'rate limit'],
+    );
+    assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.copilot'), ['quota hit', 'rate limit']);
+    assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns'), { copilot: ['quota hit', 'rate limit'] });
+    const all = config.getAll(ctx);
+    all['pools.parkPatterns'].copilot.push('tamper');
+    assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.copilot'), ['quota hit', 'rate limit']);
+
+    assert.deepStrictEqual(config.set(ctx, 'pools.parkPatterns.kiro', '["credits exhausted"]'), [
+      'credits exhausted',
+    ]);
+    assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.kiro'), ['credits exhausted']);
+    assert.strictEqual(config.unset(ctx, 'pools.parkPatterns.kiro'), true);
+    assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.kiro'), []);
+    assert.strictEqual(config.unset(ctx, 'pools.parkPatterns.kiro'), false);
+
+    assert.throws(() => config.set(ctx, 'pools.parkPatterns.__proto__', ['x']), /unknown config key/);
+    assert.throws(() => config.set(ctx, 'pools.parkPatterns.BAD!', ['x']), /unknown config key/);
+    assert.throws(() => config.set(ctx, 'pools.parkPatterns.copilot', 'not-json'), /JSON array/);
+    assert.throws(() => config.set(ctx, 'pools.parkPatterns.copilot', '{}'), /JSON array/);
+    assert.throws(() => config.set(ctx, 'pools.parkPatterns.copilot', ['']), /non-empty/);
+    assert.throws(() => config.set(ctx, 'pools.parkPatterns.copilot', ['bad\nline']), /control characters/);
+    assert.throws(
+      () => config.set(ctx, 'pools.parkPatterns.copilot', Array.from({ length: 51 }, (_, i) => 'p' + i)),
+      /too many patterns/,
+    );
+    assert.throws(() => config.set(ctx, 'pools.parkPatterns', '{"__proto__": ["x"]}'), /invalid pool source/);
+
+    // CLI round-trip
+    const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
+    const env = Object.assign({}, process.env, {
+      HOME: ctx.home,
+      XDG_CONFIG_HOME: path.join(ctx.home, '.config'),
+      KEYFLIP_CONFIG_DIR: ctx.configDir,
+      KEYFLIP_TEST_OFFLINE: '1',
+    });
+    const cliSet = spawnSync(
+      process.execPath,
+      [BIN, 'config', 'set', 'pools.parkPatterns.claude', '["out of usage"]'],
+      { encoding: 'utf8', env: env },
+    );
+    assert.strictEqual(cliSet.status, 0, cliSet.stderr);
+    const cliGet = spawnSync(process.execPath, [BIN, 'config', 'get', 'pools.parkPatterns.claude'], {
+      encoding: 'utf8',
+      env: env,
+    });
+    assert.strictEqual(cliGet.status, 0, cliGet.stderr);
+    assert.deepStrictEqual(JSON.parse(cliGet.stdout), ['out of usage']);
+
+    // Tampered config.json falls back cleanly
+    fs.writeFileSync(
+      cpath(ctx),
+      JSON.stringify({
+        'pools.copilotMonthlyLimit': 999999,
+        'pools.parkPatterns': { copilot: [''] },
+      }),
+    );
+    assert.strictEqual(config.get(ctx, 'pools.copilotMonthlyLimit'), 0);
+    assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns'), {});
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});

@@ -22,9 +22,27 @@ import * as _exceptions from './exceptions.js';
 import * as _history from './history.js';
 import * as _journal from './kfagent/journal.js';
 import * as _failover from './failover.js';
+import * as _exec from './exec.js';
+import * as _config from './config.js';
+import * as _lock from './lock.js';
+import * as _ledger from './ledger.js';
+import { atomicWrite, sortKeys } from './fsutil.js';
 
 // under its own folder: a *.json file next to the account files would be read as a saved account
 const RECORDS_FILE = path.join('pools', 'records.json');
+const PARKED_FILE = path.join('pools', 'parked.json');
+const GH_TIMEOUT_MS = 15 * 1000;
+const DETECT_MAX_BYTES = 1024 * 1024;
+const COPILOT_PARK_PATTERNS = [
+  /exceeded your monthly quota/i,
+  /monthly premium request/i,
+  /premium requests? (?:limit|allowance|quota)/i,
+];
+const BUILTIN_PARK_PATTERNS = { copilot: COPILOT_PARK_PATTERNS };
+const POOL_SOURCE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const PROTO_KEYS = ['__proto__', 'constructor', 'prototype'];
+// eslint-disable-next-line no-control-regex
+const CTRL_RE = /[\u0000-\u001f\u007f]/;
 const HOUR_MS = 3600 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const WEEK_MS = 7 * DAY_MS;
@@ -758,6 +776,491 @@ async function readRecorded(ctx, nowMs) {
   });
 }
 
+// ---------------------------------------------------------------------------------------------------- copilot
+function nextMonthlyResetIso(nowMs) {
+  const d = new Date(nowMs);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1, 0, 0, 0, 0)).toISOString();
+}
+
+function sanitizeShortText(s, maxLen, home) {
+  if (s === null || s === undefined) return '';
+  const collapsed = String(s).replace(/[\r\n\t]+/g, ' ').trim();
+  if (!collapsed) return '';
+  const homeClean = _journal.sanitizeText(collapsed, home);
+  const scrubbed = _ledger.scrub(homeClean, null, maxLen || 200);
+  return scrubbed || '';
+}
+
+async function runGh(args, deps) {
+  if (deps && typeof deps.gh === 'function') return await deps.gh(args, { timeoutMs: GH_TIMEOUT_MS });
+  if (deps && typeof deps.runAsync === 'function') {
+    return await deps.runAsync('gh', args, null, { timeoutMs: GH_TIMEOUT_MS });
+  }
+  return _exec.runAsync('gh', args, null, { timeoutMs: GH_TIMEOUT_MS });
+}
+
+function ghFailureReason(res, callName, home) {
+  if (!res) return 'gh CLI returned no result';
+  if (res.error && res.error.code === 'ENOENT') return 'gh CLI is not installed';
+  if (res.timedOut) return 'gh ' + callName + ' timed out';
+  if (res.error) return 'gh failed: ' + sanitizeShortText(res.error.message || res.error, 120, home);
+  const msg = String((res.stderr || '') + '\n' + (res.stdout || ''));
+  if (/not logged|auth login|authentication|401|403/i.test(msg)) return 'gh is not logged in';
+  return 'gh ' + callName + ' failed (exit ' + res.code + ')';
+}
+
+function itemMatchesMonth(item, curYear, curMonth, curYm) {
+  if (!item || typeof item !== 'object') return false;
+  const dt = item.date || item.usageDate;
+  if (typeof dt === 'string' && dt) {
+    if (/^\d{4}-\d{2}/.test(dt)) return dt.slice(0, 7) === curYm;
+    const ms = Date.parse(dt);
+    if (!Number.isFinite(ms)) return false;
+    const d = new Date(ms);
+    return d.getUTCFullYear() === curYear && d.getUTCMonth() + 1 === curMonth;
+  }
+  if (typeof item.year === 'number' && typeof item.month === 'number') {
+    return item.year === curYear && item.month === curMonth;
+  }
+  return true;
+}
+
+function isCopilotUsageItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (item.product === undefined && item.sku === undefined) return true;
+  return /copilot/i.test(String(item.product || '')) || /copilot/i.test(String(item.sku || ''));
+}
+
+async function readCopilot(ctx, nowMs, deps) {
+  const resetsAt = nextMonthlyResetIso(nowMs);
+  let limit = 0;
+  try {
+    limit = _config.get(ctx, 'pools.copilotMonthlyLimit');
+  } catch {
+    limit = 0;
+  }
+  const total = typeof limit === 'number' && limit > 0 ? limit : null;
+  const unknownRow = function (account, reason) {
+    return [
+      makePool(
+        {
+          source: 'copilot',
+          account: account || 'default',
+          pool: 'monthly premium requests',
+          kind: 'window',
+          unit: 'req',
+          total: total,
+          resetsAt: resetsAt,
+          state: 'unknown',
+          reason: reason,
+        },
+        nowMs,
+      ),
+    ];
+  };
+
+  const userRes = await runGh(['api', '/user'], deps);
+  if (!userRes || userRes.error || userRes.timedOut || userRes.code !== 0) {
+    return unknownRow('default', ghFailureReason(userRes, 'api /user', ctx && ctx.home));
+  }
+  let userDoc;
+  try {
+    userDoc = JSON.parse(userRes.stdout);
+  } catch {
+    return unknownRow('default', 'gh api /user returned invalid JSON');
+  }
+  const login = userDoc && typeof userDoc.login === 'string' ? userDoc.login.trim() : '';
+  if (!login || login === '.' || login === '..' || !/^[A-Za-z0-9._-]+$/.test(login)) {
+    return unknownRow('default', 'gh api /user returned no login');
+  }
+
+  const usageRes = await runGh(['api', '/users/' + login + '/settings/billing/premium_request/usage'], deps);
+  if (!usageRes || usageRes.error || usageRes.timedOut || usageRes.code !== 0) {
+    return unknownRow(login, ghFailureReason(usageRes, 'api premium_request/usage', ctx && ctx.home));
+  }
+  let usageDoc;
+  try {
+    usageDoc = JSON.parse(usageRes.stdout);
+  } catch {
+    return unknownRow(login, 'gh premium_request/usage returned invalid JSON');
+  }
+  if (!usageDoc || !Array.isArray(usageDoc.usageItems) || usageDoc.usageItems.length === 0) {
+    return unknownRow(login, 'no Copilot usage items returned');
+  }
+
+  const d = new Date(nowMs);
+  const curYear = d.getUTCFullYear();
+  const curMonth = d.getUTCMonth() + 1;
+  const curYm = curYear + '-' + String(curMonth).padStart(2, '0');
+  if (
+    usageDoc.timePeriod &&
+    typeof usageDoc.timePeriod.year === 'number' &&
+    typeof usageDoc.timePeriod.month === 'number' &&
+    (usageDoc.timePeriod.year !== curYear || usageDoc.timePeriod.month !== curMonth)
+  ) {
+    return unknownRow(login, 'no Copilot usage items for current month');
+  }
+
+  let sum = 0;
+  let matched = 0;
+  usageDoc.usageItems.forEach(function (item) {
+    if (!isCopilotUsageItem(item)) return;
+    if (!itemMatchesMonth(item, curYear, curMonth, curYm)) return;
+    if (typeof item.grossQuantity !== 'number' || !Number.isFinite(item.grossQuantity) || item.grossQuantity < 0) return;
+    sum += item.grossQuantity;
+    matched += 1;
+  });
+  if (matched === 0) {
+    return unknownRow(login, 'no Copilot usage items for current month');
+  }
+
+  const used = round2(sum);
+  const left = total !== null ? round2(Math.max(0, total - used)) : null;
+  const overage = total !== null && used > total ? round2(used - total) : 0;
+  return [
+    makePool(
+      {
+        source: 'copilot',
+        account: login,
+        pool: 'monthly premium requests',
+        kind: 'window',
+        unit: 'req',
+        used: used,
+        left: left,
+        total: total,
+        overage: overage,
+        resetsAt: resetsAt,
+        asOf: new Date(nowMs).toISOString(),
+        state: 'live',
+      },
+      nowMs,
+    ),
+  ];
+}
+
+// ---------------------------------------------------------------------------------------------------- parked
+function parkedPath(ctx) {
+  return path.join(ctx.configDir, PARKED_FILE);
+}
+
+function splitPoolKey(rawKey) {
+  if (typeof rawKey !== 'string') return null;
+  const s = rawKey.trim();
+  if (!s || s.length > 120 || /\s/.test(s) || CTRL_RE.test(s)) return null;
+  const idx = s.indexOf(':');
+  if (idx === -1) {
+    if (!POOL_SOURCE_RE.test(s) || PROTO_KEYS.indexOf(s) !== -1) return null;
+    return { key: s, source: s, account: null };
+  }
+  const source = s.slice(0, idx);
+  const account = s.slice(idx + 1);
+  if (!POOL_SOURCE_RE.test(source) || PROTO_KEYS.indexOf(source) !== -1) return null;
+  if (!account || account.length > 80 || PROTO_KEYS.indexOf(account) !== -1 || /\s/.test(account) || CTRL_RE.test(account)) {
+    return null;
+  }
+  return { key: source + ':' + account, source: source, account: account };
+}
+
+function validatePoolKey(rawKey) {
+  const parsed = splitPoolKey(rawKey);
+  if (!parsed) throw new Error('invalid pool key: expected <source> or <source>:<account>');
+  return parsed;
+}
+
+function validateBy(rawBy) {
+  if (typeof rawBy !== 'string') throw new Error('--by <who> is required');
+  const s = rawBy.trim();
+  if (!s || s.length > 120 || CTRL_RE.test(s)) throw new Error('--by <who> is required');
+  return s;
+}
+
+function isExpiredEntry(entry, nowMs) {
+  if (!entry || typeof entry !== 'object' || typeof entry.until !== 'string') return false;
+  const ms = Date.parse(entry.until);
+  return Number.isFinite(ms) && ms <= nowMs;
+}
+
+function readParkedRaw(ctx, f) {
+  let text;
+  try {
+    text = f.readFileSync(parkedPath(ctx), 'utf8');
+  } catch {
+    return {};
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return {};
+  }
+  if (!isObj(parsed)) return {};
+  const out = {};
+  Object.keys(parsed)
+    .sort()
+    .forEach(function (k) {
+      if (PROTO_KEYS.indexOf(k) !== -1 || !splitPoolKey(k)) return;
+      const e = parsed[k];
+      if (!isObj(e) || typeof e.since !== 'string' || typeof e.until !== 'string') return;
+      out[k] = {
+        since: e.since,
+        until: e.until,
+        reason: typeof e.reason === 'string' ? e.reason : '',
+        by: typeof e.by === 'string' ? e.by : '',
+      };
+    });
+  return out;
+}
+
+function writeParkedAtomic(ctx, doc, deps) {
+  const p = parkedPath(ctx);
+  const f = (deps && deps.fs) || fs;
+  const payload = JSON.stringify(sortKeys(doc), null, 2) + '\n';
+  if (deps && deps.fs) {
+    f.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
+    const tmp = p + '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 8);
+    f.writeFileSync(tmp, payload, { mode: 0o600 });
+    f.renameSync(tmp, p);
+    try {
+      f.chmodSync(p, 0o600);
+    } catch {
+      /* best effort */
+    }
+    return;
+  }
+  f.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
+  atomicWrite(p, payload, 0o600);
+}
+
+function pruneExpiredUnderLock(ctx, current, nowMs, deps) {
+  const expired = [];
+  Object.keys(current)
+    .sort()
+    .forEach(function (k) {
+      if (isExpiredEntry(current[k], nowMs)) {
+        expired.push({ key: k, entry: current[k] });
+        delete current[k];
+      }
+    });
+  if (!expired.length) return [];
+  writeParkedAtomic(ctx, current, deps);
+  expired.forEach(function (item) {
+    const parsed = splitPoolKey(item.key);
+    _ledger.append(
+      ctx,
+      {
+        kind: 'pool.reset',
+        tool: parsed ? parsed.source : item.key,
+        account: parsed ? parsed.account : null,
+        owner: (item.entry && item.entry.by) || null,
+        result: 'expired',
+        reason: 'until=' + item.entry.until + ' cause=expired',
+      },
+      { nowMs: nowMs },
+    );
+  });
+  return expired.map(function (item) {
+    return item.key;
+  });
+}
+
+async function acquireParkedLock(ctx, deps) {
+  const lockFn = (deps && deps.acquireLock) || _lock.acquire;
+  return await lockFn(ctx.configDir, { resource: 'pools-parked', timeoutMs: 5000 });
+}
+
+async function readParked(ctx, deps) {
+  const nowMs = nowOf(ctx, deps);
+  const nowIso = new Date(nowMs).toISOString();
+  const f = (deps && deps.fs) || fs;
+  const raw = readParkedRaw(ctx, f);
+  const hasExpired = Object.keys(raw).some(function (k) {
+    return isExpiredEntry(raw[k], nowMs);
+  });
+  if (!hasExpired) {
+    return { parked: raw, now: nowIso };
+  }
+  const l = await acquireParkedLock(ctx, deps);
+  try {
+    const current = readParkedRaw(ctx, f);
+    pruneExpiredUnderLock(ctx, current, nowMs, deps);
+    return { parked: current, now: nowIso };
+  } finally {
+    l.release();
+  }
+}
+
+function resolveUntil(parsed, rawUntil, nowMs) {
+  if (rawUntil === undefined || rawUntil === null || rawUntil === '') {
+    if (parsed.source === 'copilot') return nextMonthlyResetIso(nowMs);
+    throw new Error('--until <iso> is required for pool ' + parsed.key);
+  }
+  const ms = Date.parse(String(rawUntil));
+  if (!Number.isFinite(ms) || ms < Date.UTC(2000, 0, 1)) {
+    throw new Error('invalid --until timestamp: ' + rawUntil);
+  }
+  if (ms <= nowMs) {
+    throw new Error('--until must be in the future');
+  }
+  return new Date(ms).toISOString();
+}
+
+async function parkPool(ctx, opts, deps) {
+  opts = opts || {};
+  const nowMs = nowOf(ctx, deps);
+  const parsed = validatePoolKey(opts.key);
+  const by = validateBy(opts.by);
+  const until = resolveUntil(parsed, opts.until, nowMs);
+  const reason = opts.reason ? sanitizeShortText(opts.reason, 200, ctx && ctx.home) : 'manual';
+  const cause = opts._cause || 'manual';
+  const f = (deps && deps.fs) || fs;
+
+  const l = await acquireParkedLock(ctx, deps);
+  try {
+    const current = readParkedRaw(ctx, f);
+    pruneExpiredUnderLock(ctx, current, nowMs, deps);
+    const entry = {
+      since: new Date(nowMs).toISOString(),
+      until: until,
+      reason: reason || 'manual',
+      by: by,
+    };
+    current[parsed.key] = entry;
+    writeParkedAtomic(ctx, current, deps);
+    _ledger.append(
+      ctx,
+      {
+        kind: 'pool.parked',
+        tool: parsed.source,
+        account: parsed.account,
+        owner: by,
+        result: 'parked',
+        reason: 'until=' + until + ' cause=' + cause,
+      },
+      { nowMs: nowMs },
+    );
+    return { key: parsed.key, entry: entry };
+  } finally {
+    l.release();
+  }
+}
+
+function matchParkPattern(ctx, source, text) {
+  const s = String(text || '');
+  const builtin = BUILTIN_PARK_PATTERNS[source] || [];
+  for (let i = 0; i < builtin.length; i++) {
+    if (builtin[i].test(s)) return { matched: true, patternIndex: i };
+  }
+  let extra = [];
+  try {
+    extra = _config.get(ctx, 'pools.parkPatterns.' + source);
+  } catch {
+    extra = [];
+  }
+  const lower = s.toLowerCase();
+  for (let j = 0; j < extra.length; j++) {
+    if (extra[j] && lower.indexOf(extra[j].toLowerCase()) !== -1) {
+      return { matched: true, patternIndex: builtin.length + j };
+    }
+  }
+  return { matched: false, patternIndex: -1 };
+}
+
+async function detectAndPark(ctx, opts, deps) {
+  opts = opts || {};
+  const nowMs = nowOf(ctx, deps);
+  const parsed = validatePoolKey(opts.key);
+  const by = validateBy(opts.by);
+  const until = resolveUntil(parsed, opts.until, nowMs);
+  const buf = Buffer.isBuffer(opts.input) ? opts.input : Buffer.from(String(opts.input || ''), 'utf8');
+  const capped = (buf.length > DETECT_MAX_BYTES ? buf.subarray(0, DETECT_MAX_BYTES) : buf).toString('utf8');
+  const m = matchParkPattern(ctx, parsed.source, capped);
+  if (!m.matched) {
+    return { matched: false, parked: false, alreadyParked: false, key: parsed.key };
+  }
+  const f = (deps && deps.fs) || fs;
+  const l = await acquireParkedLock(ctx, deps);
+  try {
+    const current = readParkedRaw(ctx, f);
+    pruneExpiredUnderLock(ctx, current, nowMs, deps);
+    if (Object.prototype.hasOwnProperty.call(current, parsed.key)) {
+      return {
+        matched: true,
+        parked: true,
+        alreadyParked: true,
+        key: parsed.key,
+        entry: current[parsed.key],
+        patternIndex: m.patternIndex,
+      };
+    }
+    const reason = 'pattern ' + m.patternIndex;
+    const entry = {
+      since: new Date(nowMs).toISOString(),
+      until: until,
+      reason: reason,
+      by: by,
+    };
+    current[parsed.key] = entry;
+    writeParkedAtomic(ctx, current, deps);
+    _ledger.append(
+      ctx,
+      {
+        kind: 'pool.parked',
+        tool: parsed.source,
+        account: parsed.account,
+        owner: by,
+        result: 'parked',
+        reason: 'until=' + until + ' cause=' + reason,
+      },
+      { nowMs: nowMs },
+    );
+    return {
+      matched: true,
+      parked: true,
+      alreadyParked: false,
+      key: parsed.key,
+      entry: entry,
+      patternIndex: m.patternIndex,
+    };
+  } finally {
+    l.release();
+  }
+}
+
+async function unparkPool(ctx, opts, deps) {
+  opts = opts || {};
+  const nowMs = nowOf(ctx, deps);
+  const parsed = validatePoolKey(opts.key);
+  const by = validateBy(opts.by);
+  const f = (deps && deps.fs) || fs;
+
+  const l = await acquireParkedLock(ctx, deps);
+  try {
+    const current = readParkedRaw(ctx, f);
+    pruneExpiredUnderLock(ctx, current, nowMs, deps);
+    if (!Object.prototype.hasOwnProperty.call(current, parsed.key)) {
+      return { removed: false, key: parsed.key };
+    }
+    const prev = current[parsed.key];
+    delete current[parsed.key];
+    writeParkedAtomic(ctx, current, deps);
+    _ledger.append(
+      ctx,
+      {
+        kind: 'pool.reset',
+        tool: parsed.source,
+        account: parsed.account,
+        owner: by,
+        result: 'manual',
+        reason: 'until=' + prev.until + ' cause=manual',
+      },
+      { nowMs: nowMs },
+    );
+    return { removed: true, key: parsed.key, previous: prev };
+  } finally {
+    l.release();
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------- the reading
 const READERS = {
   claude: readClaude,
@@ -766,6 +1269,7 @@ const READERS = {
   codex: readCodex,
   keysmith: readKeysmith,
   qoder: readQoder,
+  copilot: readCopilot,
   recorded: (ctx, nowMs) => readRecorded(ctx, nowMs),
 };
 
@@ -798,6 +1302,58 @@ async function readPools(ctx, deps) {
     }),
   );
   const pools = [].concat.apply([], lists);
+  let parkedMap = {};
+  try {
+    const parkedRes = await readParked(ctx, {
+      nowMs: nowMs,
+      fs: deps.fs,
+      acquireLock: deps.acquireLock,
+    });
+    parkedMap = parkedRes.parked || {};
+  } catch {
+    parkedMap = {};
+  }
+  const matchedKeys = Object.create(null);
+  pools.forEach(function (p) {
+    const acctKey = p.source + ':' + p.account;
+    const srcKey = p.source;
+    const hitKey = Object.prototype.hasOwnProperty.call(parkedMap, acctKey)
+      ? acctKey
+      : Object.prototype.hasOwnProperty.call(parkedMap, srcKey)
+        ? srcKey
+        : null;
+    if (!hitKey) return;
+    const hit = parkedMap[hitKey];
+    matchedKeys[hitKey] = true;
+    p.state = 'parked';
+    p.parked = { since: hit.since, until: hit.until, reason: hit.reason };
+    p.willExpireUnused = false;
+  });
+  Object.keys(parkedMap)
+    .sort()
+    .forEach(function (k) {
+      if (matchedKeys[k]) return;
+      const parsed = splitPoolKey(k);
+      if (!parsed) return;
+      const entry = parkedMap[k];
+      const row = makePool(
+        {
+          source: parsed.source,
+          account: parsed.account || 'default',
+          pool: parsed.source === 'copilot' ? 'monthly premium requests' : 'parked',
+          unit: parsed.source === 'copilot' ? 'req' : 'pct',
+          resetsAt: entry.until,
+          asOf: entry.since,
+          state: 'parked',
+          reason: entry.reason,
+        },
+        nowMs,
+      );
+      row.state = 'parked';
+      row.parked = { since: entry.since, until: entry.until, reason: entry.reason };
+      row.willExpireUnused = false;
+      pools.push(row);
+    });
   _odometer.annotate(ctx, pools);
   const expiring = pools
     .filter((p) => p.willExpireUnused)
@@ -832,7 +1388,7 @@ function describe(p) {
   if (p.used === null && p.left === null) return 'not read' + (p.reason ? ': ' + p.reason : '');
   if (p.used === null) return num(p.left, p.unit) + ' left';
   let s = num(p.used, p.unit) + ' used';
-  if (p.unit === 'req') return s;
+  if (p.unit === 'req' && p.left === null && p.total === null) return s;
   if (p.left !== null) s += ', ' + num(p.left, p.unit) + ' left';
   if (p.unit !== 'pct' && p.total !== null) s += ' of ' + num(p.total, p.unit);
   if (p.usedPct !== null && p.unit !== 'pct') s += ' (' + String(round2(p.usedPct)).replace(/\.0+$/, '') + '% used)';
@@ -848,6 +1404,10 @@ function renderText(snap) {
     else if (p.expiresAt) when = ', expires ' + fmtDate(p.expiresAt);
     else if (p.resetsAt) when = ', resets ' + fmtDate(p.resetsAt);
     const flag = p.willExpireUnused ? '  [will expire unused]' : '';
+    const parkedTag =
+      p.parked && p.parked.until
+        ? '  [parked until ' + fmtDate(p.parked.until) + (p.parked.reason ? ': ' + p.parked.reason : '') + ']'
+        : '';
     lines.push(
       p.source.padEnd(9) +
         ' ' +
@@ -863,6 +1423,7 @@ function renderText(snap) {
         fmtAge(p.ageSeconds) +
         ')' +
         flag +
+        parkedTag +
         (p.note && p.kind !== 'window' ? '  - ' + p.note : ''),
     );
   });
@@ -895,6 +1456,7 @@ function evaluate(snap, nowMs) {
       !p.noExpiry &&
       p.pool !== '5h' &&
       p.state !== 'unknown' &&
+      p.state !== 'parked' &&
       Number.isFinite(endMs) &&
       endMs > nowMs &&
       endMs - nowMs <= EXPIRY_ALERT_MS &&
@@ -1127,24 +1689,65 @@ function renderBurned(rows) {
 }
 
 // ---------------------------------------------------------------------------------------------------- cli
-function parseFlags(args) {
-  const o = {};
+function parseCliArgs(args) {
+  const o = { _: [] };
+  const boolFlags = ['--no-expiry', '--detect', '--json'];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--no-expiry') o.noExpiry = true;
-    else if (a.startsWith('--')) {
-      o[a.slice(2).replace(/-([a-z])/g, (m, c) => c.toUpperCase())] = args[++i];
+    if (boolFlags.indexOf(a) !== -1) {
+      o[a.slice(2).replace(/-([a-z])/g, (m, c) => c.toUpperCase())] = true;
+    } else if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq !== -1) {
+        const k = a.slice(2, eq).replace(/-([a-z])/g, (m, c) => c.toUpperCase());
+        o[k] = a.slice(eq + 1);
+      } else {
+        if (i + 1 >= args.length) throw new Error('missing value for ' + a);
+        o[a.slice(2).replace(/-([a-z])/g, (m, c) => c.toUpperCase())] = args[++i];
+      }
+    } else {
+      o._.push(a);
     }
   }
   return o;
 }
 
-async function runCli(ctx, rest, io) {
+function readStdinCapped(stream, maxBytes) {
+  return new Promise(function (resolve, reject) {
+    const chunks = [];
+    let total = 0;
+    stream.on('data', function (chunk) {
+      if (total >= maxBytes) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const room = maxBytes - total;
+      const slice = buf.length > room ? buf.subarray(0, room) : buf;
+      chunks.push(slice);
+      total += slice.length;
+    });
+    stream.on('end', function () {
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    stream.on('error', reject);
+  });
+}
+
+function renderParkedText(res) {
+  const keys = Object.keys(res.parked || {}).sort();
+  if (!keys.length) return 'No parked pools.';
+  return keys
+    .map(function (k) {
+      const e = res.parked[k];
+      return k.padEnd(24) + ' until ' + e.until + '  (' + (e.reason || 'manual') + ', by ' + (e.by || '?') + ')';
+    })
+    .join('\n');
+}
+
+async function runCli(ctx, rest, io, deps) {
   rest = rest || [];
   const sub = rest[0];
   try {
     if (sub === 'record') {
-      const rec = recordPool(ctx, parseFlags(rest.slice(1)));
+      const rec = recordPool(ctx, parseCliArgs(rest.slice(1)));
       if (io.JSON_MODE) return io.jsonOut({ recorded: rec });
       return io.print(
         'Recorded ' +
@@ -1154,11 +1757,66 @@ async function runCli(ctx, rest, io) {
           ' ' +
           rec.pool +
           ': ' +
-          describe(makePool(Object.assign({ kind: 'balance' }, rec), nowOf(ctx))),
+          describe(makePool(Object.assign({ kind: 'balance' }, rec), nowOf(ctx, deps))),
       );
     }
+    if (sub === 'parked') {
+      const f = parseCliArgs(rest.slice(1));
+      const res = await readParked(ctx, deps);
+      if (io.JSON_MODE || f.json) return io.jsonOut(res);
+      return io.print(renderParkedText(res));
+    }
+    if (sub === 'park') {
+      const f = parseCliArgs(rest.slice(1));
+      const key = f._[0];
+      if (f.detect) {
+        const nowMs = nowOf(ctx, deps);
+        const parsed = validatePoolKey(key);
+        validateBy(f.by);
+        resolveUntil(parsed, f.until, nowMs);
+        const text =
+          deps && deps.stdinText !== undefined
+            ? deps.stdinText
+            : await readStdinCapped((deps && deps.stdin) || process.stdin, DETECT_MAX_BYTES);
+        const r = await detectAndPark(ctx, { key: key, until: f.until, by: f.by, input: text }, deps);
+        if (!r.matched) {
+          if (io.JSON_MODE || f.json) io.jsonOut({ parked: false, matched: false, key: r.key });
+          if (io.setExitCode) io.setExitCode(1);
+          else process.exitCode = 1;
+          return;
+        }
+        if (io.JSON_MODE || f.json) {
+          return io.jsonOut({
+            parked: true,
+            matched: true,
+            alreadyParked: r.alreadyParked,
+            key: r.key,
+            entry: r.entry,
+            patternIndex: r.patternIndex,
+          });
+        }
+        return io.print(
+          (r.alreadyParked ? 'Already parked ' : 'Parked ') +
+            r.key +
+            ' until ' +
+            r.entry.until +
+            ' (pattern ' +
+            r.patternIndex +
+            ')',
+        );
+      }
+      const r = await parkPool(ctx, { key: key, until: f.until, reason: f.reason, by: f.by }, deps);
+      if (io.JSON_MODE || f.json) return io.jsonOut({ parked: true, key: r.key, entry: r.entry });
+      return io.print('Parked ' + r.key + ' until ' + r.entry.until + ' (' + r.entry.reason + ')');
+    }
+    if (sub === 'unpark') {
+      const f = parseCliArgs(rest.slice(1));
+      const r = await unparkPool(ctx, { key: f._[0], by: f.by }, deps);
+      if (io.JSON_MODE || f.json) return io.jsonOut(r);
+      return io.print(r.removed ? 'Unparked ' + r.key : r.key + ' was not parked');
+    }
     if (sub === 'watch') {
-      const w = await watch(ctx);
+      const w = await watch(ctx, deps);
       if (io.JSON_MODE)
         return io.jsonOut({
           readAt: w.snapshot.readAt,
@@ -1177,14 +1835,14 @@ async function runCli(ctx, rest, io) {
       );
     }
     if (sub === 'history') {
-      const f = parseFlags(rest.slice(1));
+      const f = parseCliArgs(rest.slice(1));
       const weeks = f.weeks !== undefined ? parseInt(f.weeks, 10) : undefined;
-      const inp = await burnedInputs(ctx);
-      const rows = burnedUnused(inp.samples, inp.resets, { nowMs: nowOf(ctx), weeks: weeks });
-      if (io.JSON_MODE) return io.jsonOut({ burnedUnused: rows });
+      const inp = await burnedInputs(ctx, deps);
+      const rows = burnedUnused(inp.samples, inp.resets, { nowMs: nowOf(ctx, deps), weeks: weeks });
+      if (io.JSON_MODE || f.json) return io.jsonOut({ burnedUnused: rows });
       return io.print(renderBurned(rows));
     }
-    const snap = await readPools(ctx);
+    const snap = await readPools(ctx, deps);
     if (io.JSON_MODE) return io.jsonOut(snap);
     return io.print(renderText(snap));
   } catch (e) {
@@ -1193,12 +1851,13 @@ async function runCli(ctx, rest, io) {
 }
 
 const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+const MUT_PARK = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const mcpTools = [
   {
     name: 'keyflip_pools',
     title: 'Every quota pool on the machine',
     description:
-      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry) and recorded API credits with exact amounts and expiry dates. USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Measures only; never stops or throttles anything.',
+      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Measures only; never stops or throttles anything.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -1206,14 +1865,60 @@ const mcpTools = [
       return Object.assign({}, snap, { text: renderText(snap) });
     },
   },
+  {
+    name: 'keyflip_pools_park',
+    title: 'Park or unpark a quota pool',
+    description:
+      'Mark a quota pool as exhausted/parked until an ISO timestamp (default next monthly reset for copilot), or remove its parked mark (unpark: true). Writes pools/parked.json and a pool.parked/pool.reset ledger event only; never switches or modifies account logins. Requires confirm: true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', description: 'Pool key (<source> or <source>:<account>, e.g. "copilot" or "claude:work").' },
+        until: { type: 'string', description: 'ISO timestamp when the park expires (optional for copilot; required for other keys when parking).' },
+        reason: { type: 'string', description: 'Short non-secret reason for parking.' },
+        unpark: { type: 'boolean', description: 'When true, remove the parked mark instead of parking.' },
+        by: { type: 'string', description: 'Actor label recorded on the park and ledger event (defaults to "mcp").' },
+        confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
+      },
+      required: ['key', 'confirm'],
+      additionalProperties: false,
+    },
+    annotations: MUT_PARK,
+    run: async function (ctx, args) {
+      if (!args || args.confirm !== true) {
+        throw new Error('confirmation required: ask the user first, then call again with confirm=true');
+      }
+      const key = String(args.key);
+      const by = args.by ? String(args.by) : 'mcp';
+      if (args.unpark === true) {
+        return await unparkPool(ctx, { key: key, by: by });
+      }
+      return await parkPool(ctx, {
+        key: key,
+        until: args.until !== undefined ? String(args.until) : undefined,
+        reason: args.reason !== undefined ? String(args.reason) : undefined,
+        by: by,
+      });
+    },
+  },
 ];
 
 export {
   recordsPath as recordsPathForTest,
+  parkedPath as parkedPathForTest,
   RECORDS_FILE,
+  PARKED_FILE,
   EXPIRY_ALERT_MS,
+  COPILOT_PARK_PATTERNS,
+  nextMonthlyResetIso,
   makePool,
+  readCopilot,
   readPools,
+  readParked,
+  parkPool,
+  unparkPool,
+  detectAndPark,
+  matchParkPattern,
   renderText,
   evaluate,
   applyExceptions,

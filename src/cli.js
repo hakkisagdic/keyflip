@@ -323,6 +323,12 @@ function usage() {
   print(
     '  keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   record a manual/UI quota reading',
   );
+  print('  keyflip pools [--json]         every quota pool on the machine in one reading (incl. Copilot, parked)');
+  print('  keyflip pools parked [--json]  read only parked.json (no readers, no network)');
+  print(
+    '  keyflip pools park <key> (--until <iso> | --detect) [--reason <text>] --by <who>   mark an exhausted pool parked',
+  );
+  print('  keyflip pools unpark <key> --by <who>   clear a parked pool manually');
   print('  keyflip exceptions [--open] [--json]   list recorded agent exceptions');
   print(
     '  keyflip api <add|set|orgs|status|remove|test>   the monthly Claude Console API credit a Max/Team plan grants its linked org (Admin key reads usage; individual orgs track the balance by hand: `api set`)',
@@ -20719,16 +20725,26 @@ async function dispatch(ctx, cmd, rest) {
         return cmdTest(ctx, rest);
       case 'usage':
         return cmdUsage(ctx, rest);
-      case 'pools':
+      case 'pools': {
+        const poolsIo = {
+          JSON_MODE: JSON_MODE,
+          jsonOut: jsonOut,
+          print: print,
+          fail: fail,
+          setExitCode: function (c) {
+            process.exitCode = c;
+          },
+        };
         return rest[0] === 'record'
           ? withLock(
               ctx,
               function () {
-                return _pools.runCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
+                return _pools.runCli(ctx, rest, poolsIo);
               },
               'pool-records',
             )
-          : _pools.runCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
+          : _pools.runCli(ctx, rest, poolsIo);
+      }
       case 'quota':
         return rest[0] === 'record'
           ? withLock(
