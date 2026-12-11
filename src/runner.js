@@ -66,6 +66,7 @@ const SUBCOMMANDS = [
   'wait',
   'stop',
   'list',
+  'prio',
   'critical',
   'orphans-at-risk',
   'serve',
@@ -73,6 +74,8 @@ const SUBCOMMANDS = [
   'uninstall',
   'service',
 ];
+const PRIORITIES = ['high', 'normal', 'low'];
+const PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
 const ID_RE = /^j-\d{8}-\d{6}-[0-9a-f]{6}$/;
 const LIVE = ['queued', 'waiting', 'running'];
 const STALE_REQUEST_MS = 10 * 60 * 1000;
@@ -498,7 +501,38 @@ function resolveParentJob(ctx, req, rec) {
   return raw;
 }
 
+function normalizePriority(p) {
+  return typeof p === 'string' && Object.prototype.hasOwnProperty.call(PRIORITY_RANK, p) ? p : 'normal';
+}
+
+function parsePriority(raw, required) {
+  if (!required && (raw === undefined || raw === null)) return 'normal';
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (PRIORITIES.indexOf(s) === -1) {
+    throw new Error(
+      "invalid priority '" + (raw === undefined ? '' : raw) + "' (expected: " + PRIORITIES.join(', ') + ')',
+    );
+  }
+  return s;
+}
+
+function priorityRank(rec) {
+  return PRIORITY_RANK[normalizePriority(rec && rec.priority)];
+}
+
+function resolveBy(optsBy, env, fallbackOwner) {
+  if (optsBy !== undefined && optsBy !== null && String(optsBy).trim() !== '') {
+    return String(optsBy).trim();
+  }
+  const envOwner = env && typeof env.KEYFLIP_RUN_OWNER === 'string' ? env.KEYFLIP_RUN_OWNER.trim() : '';
+  if (envOwner) return envOwner;
+  return fallbackOwner || null;
+}
+
 function compareRequestOrder(a, b) {
+  const pa = priorityRank(a);
+  const pb = priorityRank(b);
+  if (pa !== pb) return pa - pb;
   const ta = Date.parse((a && a.requestedAt) || '');
   const tb = Date.parse((b && b.requestedAt) || '');
   if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
@@ -1483,6 +1517,7 @@ async function submit(ctx, spec, opts) {
   const o = parseOwner(spec.owner);
   const cmd = Array.isArray(spec.cmd) ? spec.cmd.map(String) : [];
   if (!cmd.length || !cmd[0]) throw new Error('nothing to run: give the command after --');
+  const priority = parsePriority(spec.priority);
   const explicitPid =
     spec.ownerPid !== undefined && spec.ownerPid !== null && spec.ownerPid !== ''
       ? parseOwnerPid(spec.ownerPid, true)
@@ -1529,6 +1564,7 @@ async function submit(ctx, spec, opts) {
     criticalSelf: false,
     light: explicitLight || !!matchedLightPattern,
     lightBy: matchedLightPattern ? 'pattern:' + matchedLightPattern : null,
+    priority: priority,
     parentJob: null,
     waitingSince: null,
     state: 'queued',
@@ -1552,7 +1588,7 @@ async function submit(ctx, spec, opts) {
   fs.mkdirSync(jobsDir(ctx), { recursive: true, mode: 0o700 });
   writeJob(ctx, rec);
   const qfile = path.join(queueDir(ctx), id + '.json');
-  atomicWrite(qfile, JSON.stringify({ id: id, env: spec.env || process.env }) + '\n', 0o600);
+  atomicWrite(qfile, JSON.stringify({ id: id, priority: priority, env: spec.env || process.env }) + '\n', 0o600);
   const waitMs = opts.waitMs === undefined ? 10000 : opts.waitMs;
   const poll = async function (ms) {
     const until = Date.now() + ms;
@@ -1587,8 +1623,30 @@ async function submit(ctx, spec, opts) {
         'the keyflip runner did not pick the job up within ' + Math.round(waitMs / 1000) + ' s; nothing was started',
       );
     }
-    if (after && after.state !== 'queued') return after;
+    if (after && after.state !== 'queued') {
+      if (priority === 'high') {
+        const by = resolveBy(spec.by, opts.env || spec.env || process.env, o.owner);
+        ledgerJob(
+          ctx,
+          'run.priority',
+          after,
+          { result: 'none->high', reason: 'from=none to=high by=' + (by || '-') },
+          { nowMs: nowMs },
+        );
+      }
+      return after;
+    }
     cur = await poll(5000);
+  }
+  if (priority === 'high') {
+    const by = resolveBy(spec.by, opts.env || spec.env || process.env, o.owner);
+    ledgerJob(
+      ctx,
+      'run.priority',
+      cur || rec,
+      { result: 'none->high', reason: 'from=none to=high by=' + (by || '-') },
+      { nowMs: nowMs },
+    );
   }
   return cur || rec;
 }
@@ -1601,6 +1659,7 @@ function withCritical(rec, deps) {
     criticalReasons: c.reasons,
     light: !!rec.light,
     lightBy: rec.lightBy || null,
+    priority: normalizePriority(rec.priority),
     parentJob: rec.parentJob || null,
     waitingSince: rec.waitingSince || null,
     flags: rec.flags && typeof rec.flags === 'object' ? Object.assign({}, rec.flags) : {},
@@ -2137,6 +2196,41 @@ function critical(ctx, id, enter) {
   return rec;
 }
 
+function prio(ctx, id, priority, opts) {
+  opts = opts || {};
+  checkId(id);
+  const to = parsePriority(priority, true);
+  let from = null;
+  const updated = updateJob(ctx, id, function (r) {
+    if (r.state !== 'waiting' && r.state !== 'queued') {
+      throw new Error('cannot change priority of job ' + id + ': state is ' + r.state + ' (must be waiting or queued)');
+    }
+    from = normalizePriority(r.priority);
+    r.priority = to;
+    return r;
+  });
+  if (!updated) {
+    const archived = readJob(ctx, id);
+    if (archived) {
+      throw new Error(
+        'cannot change priority of job ' + id + ': state is ' + archived.state + ' (must be waiting or queued)',
+      );
+    }
+    throw new Error('no such job: ' + id);
+  }
+  const by = resolveBy(opts.by, opts.env || process.env, updated.owner);
+  if (to === 'high' || from !== to) {
+    ledgerJob(
+      ctx,
+      'run.priority',
+      updated,
+      { result: from + '->' + to, reason: 'from=' + from + ' to=' + to + ' by=' + (by || '-') },
+      { nowMs: nowMsOf(opts.deps) },
+    );
+  }
+  return { job: withCritical(updated, opts.deps), from: from, to: to, by: by, changed: from !== to };
+}
+
 // ---- at-risk scan -----------------------------------------------------------------------------------
 
 // Where each tool's app runs from. A process whose executable lives inside the bundle is the app itself
@@ -2374,10 +2468,13 @@ export {
   DEFAULT_MAX_RUN_HOURS,
   LABEL,
   SUBCOMMANDS,
+  PRIORITIES,
   APP_BUNDLES,
   runnerDir,
   flagNoticeFile,
   parseOwner,
+  normalizePriority,
+  parsePriority,
   findOwnerProcess,
   resolveMaxRunMs,
   checkFlags,
@@ -2402,6 +2499,7 @@ export {
   logs,
   wait,
   stop,
+  prio,
   critical,
   orphansAtRisk,
   buildPlist,
