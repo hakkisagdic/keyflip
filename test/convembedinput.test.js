@@ -30,12 +30,7 @@ function makeGithubToken() {
 }
 
 function makeJwtToken() {
-  return (
-    'eyJ' +
-    'hbGciOiJIUzI1NiJ9.' +
-    'eyJzdWIiOiIxMjM0NTY3ODkwIn0.' +
-    'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
-  );
+  return 'eyJ' + 'hbGciOiJIUzI1NiJ9.' + 'eyJzdWIiOiIxMjM0NTY3ODkwIn0.' + 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
 }
 
 function makeEmail() {
@@ -408,7 +403,12 @@ test('FAB-3646 dirty input after masking is refused on remote spaces (counted, n
   assert.strictEqual(localMain.ok, true);
   assert.strictEqual(localMain.embedded, 2);
   assert.deepStrictEqual(localMain.embedRefused, {});
-  assert.ok(localMainSeen.flatMap((c) => c.input).join('\n').includes('DIRTY_MARKER'));
+  assert.ok(
+    localMainSeen
+      .flatMap((c) => c.input)
+      .join('\n')
+      .includes('DIRTY_MARKER'),
+  );
 
   const localRawSeen = [];
   const localRaw = await convindex.embedRaw(ctx, {
@@ -421,7 +421,12 @@ test('FAB-3646 dirty input after masking is refused on remote spaces (counted, n
   assert.strictEqual(localRaw.ok, true);
   assert.strictEqual(localRaw.complete, true);
   assert.deepStrictEqual(localRaw.embedRefused, {});
-  assert.ok(localRawSeen.flatMap((c) => c.input).join('\n').includes('DIRTY_MARKER'));
+  assert.ok(
+    localRawSeen
+      .flatMap((c) => c.input)
+      .join('\n')
+      .includes('DIRTY_MARKER'),
+  );
 });
 
 test('FAB-3646 raw row with older PATTERN_VERSION is re-scrubbed in place before --embed-raw embeds it', async function (t) {
@@ -577,11 +582,9 @@ test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitlea
     { mode: 0o755 },
   );
 
-  const cliWithGl = runCli(
-    ctx,
-    ['conv', 'index', '--audit-embed-input', '--remote', '--json'],
-    { PATH: binDir + path.delimiter + (process.env.PATH || '') },
-  );
+  const cliWithGl = runCli(ctx, ['conv', 'index', '--audit-embed-input', '--remote', '--json'], {
+    PATH: binDir + path.delimiter + (process.env.PATH || ''),
+  });
   assert.strictEqual(cliWithGl.status, 0, cliWithGl.stderr);
   const parsed = JSON.parse(cliWithGl.stdout);
   assert.strictEqual(parsed.ok, true);
@@ -657,4 +660,154 @@ test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitlea
   [secret, email, customName, uniquePhrase].forEach((val) => {
     assert.strictEqual(mcpWire.indexOf(val), -1, 'MCP audit output leaked fixture value: ' + val);
   });
+});
+
+test('FAB-3646 --embed-raw batches raw meta.json rescrub writes on checkpoint cadence and drops re-masked vectors', async function (t) {
+  const ctx = makeCtxIsolated(t);
+  const gh = makeGithubToken();
+  const batchTotal = 50;
+  for (let i = 0; i < batchTotal; i++) {
+    const slug = 'sess-batch-' + String(i).padStart(2, '0');
+    writeClaude(ctx, slug, [
+      {
+        type: 'user',
+        timestamp: '2026-12-01T10:00:00.000Z',
+        cwd: '/work/proj',
+        message: { role: 'user', content: 'batch session ' + i },
+      },
+      {
+        type: 'assistant',
+        timestamp: '2026-12-01T10:00:01.000Z',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'Working ' + i },
+            { type: 'tool_use', id: 'toolu_b_' + i, name: 'Bash', input: { command: 'echo item-' + i } },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        timestamp: '2026-12-01T10:00:02.000Z',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_b_' + i, content: 'clean output ' + i }],
+        },
+      },
+    ]);
+  }
+
+  const built = await convindex.build(ctx, { embed: false });
+  assert.strictEqual(built.ok, true);
+
+  const rctx = convindex.rawCtx(ctx);
+  const rawMetaPath = convindex.metaPath(rctx);
+  const rawMetaBefore = JSON.parse(fs.readFileSync(rawMetaPath, 'utf8'));
+  const ids = Object.keys(rawMetaBefore.sources).sort();
+  assert.strictEqual(ids.length, batchTotal);
+
+  const secretId = 'claude:local:sess-batch-07';
+  const cleanId = 'claude:local:sess-batch-00';
+  const space = convindex.buildSpaceOf(ctx, {});
+
+  // Inject a secret into secretId's raw chunk file and attach a sentinel .f16 vector so it appears embedded.
+  const secretChunkFile = convindex.chunkPath(rctx, secretId);
+  const secretChunks = convindex.readChunks(secretChunkFile);
+  assert.ok(secretChunks.length > 0);
+  secretChunks[0].text = 'BATCH_SECRET_TAG leaked token ' + gh + ' inside raw chunk';
+  const injectedBody = secretChunks.map((c) => JSON.stringify(c)).join('\n') + '\n';
+  const injectedBytes = Buffer.byteLength(injectedBody);
+  fs.writeFileSync(secretChunkFile, injectedBody, { mode: 0o600 });
+
+  const secretVecFile = convindex.rawVectorPath(rctx, secretId);
+  fs.mkdirSync(path.dirname(secretVecFile), { recursive: true, mode: 0o700 });
+  const sentinelFloats = new Array(secretChunks.length * DIM).fill(0.5);
+  const sentinelBuf = convindex.encodeF16(sentinelFloats);
+  fs.writeFileSync(secretVecFile, sentinelBuf, { mode: 0o600 });
+
+  const secretRow = rawMetaBefore.sources[secretId];
+  secretRow.chunkBytes = injectedBytes;
+  secretRow.bytes = injectedBytes;
+  secretRow.hash = 'raw:' + secretChunks.length + ':' + injectedBytes;
+  secretRow.vec = {
+    space: space.hash,
+    dim: DIM,
+    count: secretChunks.length,
+    off: injectedBytes,
+    model: space.model,
+    host: space.host,
+    remote: space.remote,
+    dtype: 'f16',
+  };
+
+  for (const id of ids) {
+    rawMetaBefore.sources[id].patternVersion = secretscan.PATTERN_VERSION - 1;
+  }
+  fs.writeFileSync(rawMetaPath, JSON.stringify(rawMetaBefore, null, 2) + '\n', { mode: 0o600 });
+
+  const cleanChunkFile = convindex.chunkPath(rctx, cleanId);
+  const cleanStatBefore = fs.statSync(cleanChunkFile);
+
+  let metaWrites = 0;
+  let droppedBeforeReembed = false;
+  const seen = [];
+  const postCapture = async (url, body) => {
+    if (body.input.some((txt) => txt.includes('BATCH_SECRET_TAG'))) {
+      droppedBeforeReembed = !fs.existsSync(secretVecFile);
+    }
+    seen.push({ url: url, input: body.input.slice() });
+    return { model: body.model, embeddings: body.input.map(vectorOf) };
+  };
+
+  const er = await convindex.embedRaw(ctx, {
+    duty: 100,
+    embedPauseMs: 0,
+    alongsideMain: true,
+    embedCheckpointSources: 20,
+    embedCheckpointSec: 3600,
+    sleep: async () => {},
+    post: postCapture,
+    metaWriter: function (_file, _doc, doWrite) {
+      metaWrites++;
+      doWrite();
+    },
+  });
+  assert.strictEqual(er.ok, true);
+  assert.strictEqual(er.complete, true);
+  assert.strictEqual(er.rescrubbedRows, batchTotal);
+  assert.ok(er.rescrubbedSecrets >= 1);
+  assert.ok(
+    metaWrites >= 1 && metaWrites <= Math.ceil(batchTotal / 20) + 1,
+    'expected at most ceil(50/20)+1=4 raw meta.json writes, got ' + metaWrites,
+  );
+  assert.strictEqual(droppedBeforeReembed, true, 'old vector must be dropped before re-embedding re-masked chunk');
+
+  const rawMetaAfter = JSON.parse(fs.readFileSync(rawMetaPath, 'utf8'));
+  for (const id of ids) {
+    assert.strictEqual(
+      rawMetaAfter.sources[id].patternVersion,
+      secretscan.PATTERN_VERSION,
+      id + ' must have current PATTERN_VERSION',
+    );
+  }
+
+  const secretChunksAfter = convindex.readChunks(secretChunkFile);
+  const secretTextAfter = secretChunksAfter.map((c) => c.text).join('\n');
+  assert.ok(!secretTextAfter.includes(gh));
+  assert.ok(secretTextAfter.includes(secretscan.SECRET_MARKER));
+  const secretRowAfter = rawMetaAfter.sources[secretId];
+  assert.strictEqual(secretRowAfter.chunkBytes, fs.statSync(secretChunkFile).size);
+  assert.strictEqual(secretRowAfter.hash, 'raw:' + secretChunksAfter.length + ':' + secretRowAfter.chunkBytes);
+  assert.ok((secretRowAfter.redacted || 0) >= 1);
+
+  assert.strictEqual(fs.existsSync(secretVecFile), true);
+  const newVecBuf = fs.readFileSync(secretVecFile);
+  assert.notStrictEqual(newVecBuf.compare(sentinelBuf), 0, 'sentinel vector must be replaced by re-embedded vector');
+
+  const sentAll = seen.flatMap((c) => c.input).join('\n');
+  assert.ok(!sentAll.includes(gh), 'stub embed server must never receive the old secret');
+
+  const cleanStatAfter = fs.statSync(cleanChunkFile);
+  assert.strictEqual(cleanStatAfter.ino, cleanStatBefore.ino, 'clean chunk file inode must be unchanged');
+  assert.strictEqual(cleanStatAfter.mtimeMs, cleanStatBefore.mtimeMs, 'clean chunk file mtime must be unchanged');
 });

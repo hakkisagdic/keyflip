@@ -479,6 +479,7 @@ function writeMeta(ctx, meta, opts) {
           diskRow.hash === memRow.hash &&
           diskRow.chunks === memRow.chunks &&
           diskRow.chunkBytes === memRow.chunkBytes &&
+          (diskRow.redacted || 0) === (memRow.redacted || 0) &&
           (diskRow.profanitySig || null) === (memRow.profanitySig || null)
         ) {
           if (
@@ -494,7 +495,9 @@ function writeMeta(ctx, meta, opts) {
       meta.profanityMasked = countProfanityMasked(meta.sources);
       meta.profanityModelMasked = countProfanityModelMasked(meta.sources);
     }
-    _fsutil.atomicWriteChunks(metaPath(ctx), metaPieces(meta), 0o600);
+    const doWrite = () => _fsutil.atomicWriteChunks(metaPath(ctx), metaPieces(meta), 0o600);
+    if (typeof opts.metaWriter === 'function') opts.metaWriter(metaPath(ctx), meta, doWrite);
+    else doWrite();
   });
   return lockRes.acquired;
 }
@@ -6121,9 +6124,17 @@ async function embedRawRun(ctx, opts) {
   guard.setNote(pacer.note);
   const batchSize = opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
   const maxChunks = opts.maxChunks > 0 ? Math.floor(Number(opts.maxChunks)) : Infinity;
+  const ckSourcesCfg = cfgNumber(ctx, opts.embedCheckpointSources, 'conv.embedCheckpointSources');
+  const ckSecCfg = cfgNumber(ctx, opts.embedCheckpointSec, 'conv.embedCheckpointSec');
+  const ckSources = Number.isFinite(ckSourcesCfg) && ckSourcesCfg >= 1 ? Math.floor(ckSourcesCfg) : 200;
+  const ckMs = (Number.isFinite(ckSecCfg) && ckSecCfg >= 1 ? ckSecCfg : 300) * 1000;
   let rlock = null;
   let meta = null; // the raw meta.json as read, with this run's vector progress applied; kept between slices
   let metaSig = null; // meta.json's size and mtime when read or written here: another writer changes it
+  let rawBaseline = null; // id -> "hash:chunkBytes" snapshot at last read/write for writeMeta() checkpoint merge
+  const pendingRescrub = new Map(); // id -> { baselineSig, info }
+  let rescrubSinceFlush = 0;
+  let lastMetaFlush = clock();
   let dirty = false;
   let sliceStart = 0;
   let lastCommit = clock();
@@ -6149,6 +6160,15 @@ async function embedRawRun(ctx, opts) {
       return null;
     }
   };
+  const refreshBaselineFromMeta = function (m) {
+    rawBaseline = new Map();
+    if (m && m.sources) {
+      Object.keys(m.sources).forEach((id) => {
+        const s = m.sources[id];
+        if (s) rawBaseline.set(id, String(s.hash || '') + ':' + String(s.chunkBytes || 0));
+      });
+    }
+  };
   const saveJournal = function () {
     if (!journal.size) return;
     const obj = {};
@@ -6156,9 +6176,10 @@ async function embedRawRun(ctx, opts) {
     if (!isLegacy) ensureSpaceDirs(rctx, space.hash);
     _fsutil.atomicWrite(journalFile, JSON.stringify({ space: space.hash, rows: obj }) + '\n', 0o600);
   };
-  const commit = function () {
-    if (!dirty || !meta) return true;
-    if (isLegacy) {
+  const flushRescrubMeta = function () {
+    if (!pendingRescrub.size || !meta) return true;
+    const foldedLegacyVec = isLegacy && dirty;
+    if (foldedLegacyVec) {
       meta.embedding = {
         space: space.hash,
         model: space.model,
@@ -6168,32 +6189,101 @@ async function embedRawRun(ctx, opts) {
         dims: space.dims || 0,
         dtype: 'f16',
       };
-      if (!writeMeta(rctx, meta, { metaLockTimeoutMs: opts.metaLockTimeoutMs })) return false;
-      metaSig = sigOf();
-    } else {
-      const ok = writeSpaceVec(rctx, space.hash, Object.assign({}, space, { dtype: 'f16' }), journal, {
-        timeoutMs: opts.metaLockTimeoutMs,
-      });
-      if (!ok) return false;
     }
-    fs.rmSync(journalFile, { force: true });
-    journal.clear();
-    dirty = false;
-    lastCommit = clock();
-    report.commits = (report.commits || 0) + 1;
+    const ok = writeMeta(rctx, meta, {
+      checkpoint: true,
+      baseline: rawBaseline,
+      metaLockTimeoutMs: opts.metaLockTimeoutMs,
+      metaWriter: opts.metaWriter,
+    });
+    if (!ok) return false;
+    metaSig = sigOf();
+    refreshBaselineFromMeta(meta);
+    pendingRescrub.clear();
+    rescrubSinceFlush = 0;
+    if (foldedLegacyVec) {
+      fs.rmSync(journalFile, { force: true });
+      journal.clear();
+      dirty = false;
+      lastCommit = clock();
+      report.commits = (report.commits || 0) + 1;
+    }
+    if (opts.onCheckpoint) opts.onCheckpoint();
+    lastMetaFlush = clock();
+    return true;
+  };
+  const commit = function () {
+    if ((!dirty && !pendingRescrub.size) || !meta) return true;
+    const hadMeta = pendingRescrub.size > 0;
+    const hadVec = dirty;
+    if (isLegacy) {
+      if (hadVec) {
+        meta.embedding = {
+          space: space.hash,
+          model: space.model,
+          host: space.host,
+          remote: space.remote,
+          url: space.url,
+          dims: space.dims || 0,
+          dtype: 'f16',
+        };
+      }
+      if (
+        !writeMeta(rctx, meta, {
+          checkpoint: true,
+          baseline: rawBaseline,
+          metaLockTimeoutMs: opts.metaLockTimeoutMs,
+          metaWriter: opts.metaWriter,
+        })
+      ) {
+        return false;
+      }
+      metaSig = sigOf();
+      refreshBaselineFromMeta(meta);
+      if (hadMeta) {
+        pendingRescrub.clear();
+        rescrubSinceFlush = 0;
+        lastMetaFlush = clock();
+      }
+    } else {
+      if (hadMeta && !flushRescrubMeta()) return false;
+      if (hadVec) {
+        const ok = writeSpaceVec(rctx, space.hash, Object.assign({}, space, { dtype: 'f16' }), journal, {
+          timeoutMs: opts.metaLockTimeoutMs,
+        });
+        if (!ok) return false;
+      }
+    }
+    if (hadVec) {
+      fs.rmSync(journalFile, { force: true });
+      journal.clear();
+      dirty = false;
+      lastCommit = clock();
+      report.commits = (report.commits || 0) + 1;
+    }
     return true;
   };
   // The end of a slice: progress to the journal (and every RAW_EMBED_COMMIT_MS, or at the end, into meta/vec.json),
+  // plus any batched patternVersion/rescrub metadata updates on the FAB-3657 checkpoint cadence,
   // then the raw build lock is let go.
   const letGo = function (final) {
     if (!rlock) return;
     try {
       saveJournal();
-      if (dirty && (final || clock() - lastCommit >= RAW_EMBED_COMMIT_MS) && !commit()) {
-        report.error =
-          report.error ||
-          (isLegacy ? 'raw meta.json' : 'raw space vec.json') +
-            ' write skipped (lock busy); progress kept in the journal';
+      const vecDue = dirty && (final || clock() - lastCommit >= RAW_EMBED_COMMIT_MS);
+      const metaDue =
+        pendingRescrub.size > 0 && (final || rescrubSinceFlush >= ckSources || clock() - lastMetaFlush >= ckMs);
+      if (vecDue) {
+        if (!commit()) {
+          report.error =
+            report.error ||
+            (isLegacy ? 'raw meta.json' : 'raw space vec.json') +
+              ' write skipped (lock busy); progress kept in the journal';
+        }
+      } else if (metaDue) {
+        if (!flushRescrubMeta()) {
+          report.error = report.error || 'raw meta.json write skipped (lock busy)';
+        }
       }
     } finally {
       releaseRawLock(rctx, rlock);
@@ -6212,22 +6302,39 @@ async function embedRawRun(ctx, opts) {
     journal.set(id, vec);
     dirty = true;
   };
-  // One row's state for this slice: re-scrubs older PATTERN_VERSION rows in place first, then checks vectors against disk.
+  // One row's state for this slice: re-scrubs older PATTERN_VERSION rows in memory/chunk files first,
+  // batching meta.json writes on the checkpoint cadence, then checks vectors against disk.
   const rowState = function (id) {
-    let s = meta.sources[id];
+    const s = meta.sources[id];
     if (s && (s.patternVersion || 0) < _secretscan.PATTERN_VERSION) {
-      const rs = rescrubRawRowInPlace(rctx, id, { metaLockTimeoutMs: opts.metaLockTimeoutMs });
+      const baselineSig =
+        rawBaseline && rawBaseline.has(id)
+          ? rawBaseline.get(id)
+          : String(s.hash || '') + ':' + String(s.chunkBytes || 0);
+      const rs = rescrubRawRowInPlace(rctx, id, s);
       if (rs && rs.ok) {
-        if (rs.row) {
-          meta.sources[id] = rs.row;
-          s = rs.row;
-        }
-        metaSig = sigOf();
+        if (!pendingRescrub.size) lastMetaFlush = clock();
+        pendingRescrub.set(id, { baselineSig: baselineSig, info: rs.info });
+        rescrubSinceFlush++;
         report.rescrubbedRows = (report.rescrubbedRows || 0) + 1;
         if (rs.fileMasked > 0) {
           journal.delete(id);
+          if (!journal.size) {
+            try {
+              fs.rmSync(journalFile, { force: true });
+            } catch {
+              /* best-effort */
+            }
+            dirty = false;
+          }
           if (!isLegacy && spaceRows) delete spaceRows[id];
           report.rescrubbedSecrets = (report.rescrubbedSecrets || 0) + rs.fileMasked;
+        }
+        if (rescrubSinceFlush >= ckSources || clock() - lastMetaFlush >= ckMs) {
+          if (!flushRescrubMeta()) {
+            rescrubSinceFlush = 0;
+            lastMetaFlush = clock();
+          }
         }
       }
     }
@@ -6267,6 +6374,19 @@ async function embedRawRun(ctx, opts) {
           if (!meta) {
             releaseRawLock(rctx, l);
             throw new Error('the raw layer meta.json is gone');
+          }
+          refreshBaselineFromMeta(meta);
+          if (pendingRescrub.size) {
+            for (const [pid, pend] of Array.from(pendingRescrub.entries())) {
+              const s = meta.sources[pid];
+              if (!s) {
+                pendingRescrub.delete(pid);
+                continue;
+              }
+              const diskSig = String(s.hash || '') + ':' + String(s.chunkBytes || 0);
+              if (diskSig === pend.baselineSig) applyRawRowRescrubMeta(s, pend.info, null, pid);
+              else pendingRescrub.delete(pid);
+            }
           }
           if (isLegacy) {
             journal.forEach((v, id) => {
@@ -6711,74 +6831,46 @@ function applyRawRowRescrubMeta(diskRow, info, rawJournal, id) {
   return journalDirty;
 }
 
-function rescrubRawRowInPlace(rctx, id, opts) {
+function rescrubRawRowInPlace(rctx, id, row) {
   const cFile = chunkPath(rctx, id);
   const chunks = readChunks(cFile);
   const scan = rescrubChunkList(chunks);
   const fileMasked = scan.fileMasked;
-  const newBody = fileMasked > 0 ? chunks.map((c) => JSON.stringify(c)).join('\n') + '\n' : null;
-  const newChunkBytes = newBody != null ? Buffer.byteLength(newBody) : 0;
-  const tokFiles = fileMasked > 0 ? encodeTokenFiles(chunks) : null;
-  const newTokBytes = tokFiles ? tokFiles.tok.length : 0;
-  const lockRes = withMetaLock(rctx, { timeoutMs: opts && opts.metaLockTimeoutMs }, function () {
-    if (fileMasked > 0 && newBody != null && tokFiles) {
-      fs.mkdirSync(tokensDir(rctx), { recursive: true, mode: 0o700 });
-      _fsutil.atomicWrite(cFile, newBody, 0o600);
-      _fsutil.atomicWrite(tokenPath(rctx, id), tokFiles.tok, 0o600);
-      _fsutil.atomicWrite(vocPath(rctx, id), tokFiles.voc, 0o600);
-      try {
-        fs.rmSync(rawVectorPath(rctx, id), { force: true });
-      } catch {
-        /* best-effort */
-      }
-      dropSourcesVectorsAllSpaces(rctx, [id]);
+  let newChunkBytes = 0;
+  let newTokBytes = 0;
+  if (fileMasked > 0) {
+    const newBody = chunks.map((c) => JSON.stringify(c)).join('\n') + '\n';
+    newChunkBytes = Buffer.byteLength(newBody);
+    const tokFiles = encodeTokenFiles(chunks);
+    newTokBytes = tokFiles.tok.length;
+    fs.mkdirSync(tokensDir(rctx), { recursive: true, mode: 0o700 });
+    _fsutil.atomicWrite(cFile, newBody, 0o600);
+    _fsutil.atomicWrite(tokenPath(rctx, id), tokFiles.tok, 0o600);
+    _fsutil.atomicWrite(vocPath(rctx, id), tokFiles.voc, 0o600);
+    try {
+      fs.rmSync(rawVectorPath(rctx, id), { force: true });
+    } catch {
+      /* best-effort */
     }
-    const diskMeta = readMeta(rctx);
-    let rawJournal = null;
-    let journalDirty = false;
-    const jFile = rawJournalPath(rctx);
-    if (fs.existsSync(jFile)) {
-      try {
-        rawJournal = JSON.parse(fs.readFileSync(jFile, 'utf8'));
-      } catch {
-        rawJournal = null;
-      }
+    dropSourcesVectorsAllSpaces(rctx, [id]);
+    try {
+      fs.rmSync(vocabCachePath(rctx), { force: true });
+    } catch {
+      /* best-effort */
     }
-    let updatedRow = null;
-    if (diskMeta && diskMeta.sources && diskMeta.sources[id]) {
-      const diskRow = diskMeta.sources[id];
-      journalDirty = applyRawRowRescrubMeta(
-        diskRow,
-        { fileMasked: fileMasked, newChunkCount: chunks.length, newChunkBytes: newChunkBytes, newTokBytes: newTokBytes },
-        rawJournal,
-        id,
-      );
-      updatedRow = diskRow;
-      if (journalDirty && rawJournal) {
-        try {
-          if (Object.keys(rawJournal.rows).length) _fsutil.atomicWrite(jFile, JSON.stringify(rawJournal) + '\n', 0o600);
-          else fs.rmSync(jFile, { force: true });
-        } catch {
-          /* best-effort */
-        }
-      }
-      diskMeta.stats = countStats(diskMeta.sources);
-      _fsutil.atomicWriteChunks(metaPath(rctx), metaPieces(diskMeta), 0o600);
-    }
-    if (fileMasked > 0) {
-      try {
-        fs.rmSync(vocabCachePath(rctx), { force: true });
-      } catch {
-        /* best-effort */
-      }
-    }
-    return { row: updatedRow };
-  });
-  if (!lockRes.acquired) return { ok: false };
-  if (fileMasked > 0) clearVocabMemo(rctx);
+    clearVocabMemo(rctx);
+  }
+  const info = {
+    fileMasked: fileMasked,
+    newChunkCount: chunks.length,
+    newChunkBytes: newChunkBytes,
+    newTokBytes: newTokBytes,
+  };
+  if (row) applyRawRowRescrubMeta(row, info, null, id);
   return {
     ok: true,
-    row: lockRes.value ? lockRes.value.row : null,
+    row: row || null,
+    info: info,
     fileMasked: fileMasked,
     fileChunksChanged: scan.fileChunksChanged,
   };
