@@ -37,9 +37,8 @@ test(
     const prevKcFile = process.env.KEYFLIP_KEYCHAIN_FILE;
     try {
       const made = spawnSync(SEC, ['create-keychain', '-p', 'pw', kc], { encoding: 'utf8', timeout: timeoutMs });
-      if (made.status !== 0) {
-        return t.skip('cannot create throwaway keychain here (security unavailable)');
-      }
+      // On macOS a throwaway keychain must always be creatable; a failure here is a real failure, not a skip.
+      assert.equal(made.status, 0, 'create-keychain failed: ' + made.stderr);
       spawnSync(SEC, ['unlock-keychain', '-p', 'pw', kc], { encoding: 'utf8', timeout: timeoutMs });
 
       const helperDir = path.join(dir, 'helper');

@@ -95,11 +95,23 @@ test('in-process kiroapikey add/list/test/remove outputs and files leak no secre
       if (cmd === '/fake/kfkc') {
         if (args[0] === 'put') {
           items[args[1]] = input;
-          return { code: 0, stdout: 'put ' + args[1] + ' (' + input.length + ' bytes)\n', stderr: '', error: null, timedOut: false };
+          return {
+            code: 0,
+            stdout: 'put ' + args[1] + ' (' + input.length + ' bytes)\n',
+            stderr: '',
+            error: null,
+            timedOut: false,
+          };
         }
         if (args[0] === 'stat') {
           const v = items[args[1]];
-          return { code: v ? 0 : 4, stdout: v ? args[1] + ' bytes=' + v.length + '\n' : '', stderr: '', error: null, timedOut: false };
+          return {
+            code: v ? 0 : 4,
+            stdout: v ? args[1] + ' bytes=' + v.length + '\n' : '',
+            stderr: '',
+            error: null,
+            timedOut: false,
+          };
         }
         if (args[0] === 'get') {
           const v = items[args[1]];
@@ -127,7 +139,13 @@ test('in-process kiroapikey add/list/test/remove outputs and files leak no secre
       run: (cmd, args, input, opts) => {
         if (cmd === echoStub) {
           const r = spawnSync(cmd, args, { encoding: 'utf8', env: opts && opts.env, timeout: 5000 * slow() });
-          return { code: r.status ?? 1, stdout: r.stdout || '', stderr: r.stderr || '', error: r.error || null, timedOut: false };
+          return {
+            code: r.status ?? 1,
+            stdout: r.stdout || '',
+            stderr: r.stderr || '',
+            error: r.error || null,
+            timedOut: false,
+          };
         }
         return run(cmd, args, input, opts);
       },
@@ -158,9 +176,8 @@ test(
     const timeoutMs = 15000 * slow();
     try {
       const made = spawnSync(SECURITY, ['create-keychain', '-p', 'pw', kc], { encoding: 'utf8', timeout: timeoutMs });
-      if (made.status !== 0) {
-        return t.skip('cannot create throwaway keychain here (security unavailable)');
-      }
+      // On macOS a throwaway keychain must always be creatable; a failure here is a real failure, not a skip.
+      assert.equal(made.status, 0, 'create-keychain failed: ' + made.stderr);
       spawnSync(SECURITY, ['unlock-keychain', '-p', 'pw', kc], { encoding: 'utf8', timeout: timeoutMs });
 
       const home = path.join(dir, 'home');
@@ -175,11 +192,10 @@ test(
       const claudeRefresh = mkFakeKey('sk_ant_refresh');
       const foreignSvc = 'kf-test-scan-' + crypto.randomBytes(6).toString('hex');
 
-      const addExt = spawnSync(
-        SECURITY,
-        ['add-generic-password', '-s', foreignSvc, '-a', 'acct', '-w', extKey, kc],
-        { encoding: 'utf8', timeout: timeoutMs },
-      );
+      const addExt = spawnSync(SECURITY, ['add-generic-password', '-s', foreignSvc, '-a', 'acct', '-w', extKey, kc], {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+      });
       assert.equal(addExt.status, 0, addExt.stderr);
 
       // Seed a fake Claude OAuth credential inside the confined test keychain only.
@@ -195,12 +211,18 @@ test(
       store.setProfile('scanacct', blob);
       fs.writeFileSync(
         path.join(home, '.claude.json'),
-        JSON.stringify({ oauthAccount: { emailAddress: 'scan@example.test', accountUuid: '00000000-0000-4000-8000-000000000001' } }),
+        JSON.stringify({
+          oauthAccount: { emailAddress: 'scan@example.test', accountUuid: '00000000-0000-4000-8000-000000000001' },
+        }),
       );
       fs.mkdirSync(path.join(cfg, 'profiles'), { recursive: true });
       fs.writeFileSync(
         path.join(cfg, 'profiles', 'scanacct.json'),
-        JSON.stringify({ name: 'scanacct', email: 'scan@example.test', oauthAccount: { emailAddress: 'scan@example.test', accountUuid: '00000000-0000-4000-8000-000000000001' } }),
+        JSON.stringify({
+          name: 'scanacct',
+          email: 'scan@example.test',
+          oauthAccount: { emailAddress: 'scan@example.test', accountUuid: '00000000-0000-4000-8000-000000000001' },
+        }),
       );
 
       const stub = path.join(dir, 'kiro-stub.sh');
