@@ -8,6 +8,7 @@ import path from 'path';
 import { makeCtx } from './helpers.js';
 import { main as cliMain } from '../src/cli.js';
 import * as browserswitch from '../src/browserswitch.js';
+import { TOOLS } from '../src/mcp.js';
 
 function makeRecordingRunner() {
   const calls = [];
@@ -112,6 +113,22 @@ test('browserswitch.status treats injected run as a test seam, requiring explici
       seen.some((c) => c.base === 'security' && c.args.includes('-w')),
       'readKeychain: true must invoke security -w through the injected runner',
     );
+  } finally {
+    if (prevPrompt === undefined) delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+    else process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT = prevPrompt;
+  }
+});
+
+test('MCP keyflip_chat on darwin requires read_keychain=true or KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1', async function () {
+  const prevPrompt = process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+  delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+  try {
+    const rec = makeRecordingRunner();
+    const ctx = makeCtx({ platform: 'darwin', appDataDir: true, run: rec.run });
+    const tool = TOOLS.find((t) => t.name === 'keyflip_chat');
+    assert.ok(tool, 'keyflip_chat tool exists');
+    await assert.rejects(() => tool.run(ctx, {}), /read_keychain=true/);
+    assert.deepStrictEqual(rec.calls, []);
   } finally {
     if (prevPrompt === undefined) delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
     else process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT = prevPrompt;

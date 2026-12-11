@@ -15,6 +15,22 @@ import { slow } from './helpers.js';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'keyflip.js');
+const DARWIN = process.platform === 'darwin';
+
+function isKeychainUnreachable() {
+  if (!DARWIN) return false;
+  const probe = spawnSync(SECURITY, ['list-keychains', '-d', 'user'], {
+    encoding: 'utf8',
+    timeout: 5000 * slow(),
+  });
+  if (probe.error) return true;
+  if (probe.status === null && !String(probe.stdout || '').trim() && !String(probe.stderr || '').trim()) {
+    return true;
+  }
+  return false;
+}
+
+const KEYCHAIN_UNREACHABLE = isKeychainUnreachable();
 
 function mkFakeKey(prefix) {
   return prefix + '_' + 'scan_' + crypto.randomBytes(12).toString('hex');
@@ -169,15 +185,28 @@ test('in-process kiroapikey add/list/test/remove outputs and files leak no secre
 
 test(
   'CLI commands touching confined test keychain emit no secret, 12-hex SHA prefix, or base64 to stdout, stderr, or files',
-  { skip: process.platform !== 'darwin' && 'macOS-only: confined Keychain CLI scan' },
-  function (t) {
+  {
+    skip: !DARWIN
+      ? 'macOS-only: confined Keychain CLI scan'
+      : KEYCHAIN_UNREACHABLE && 'macOS Keychain service not reachable in this environment (sandboxed gate)',
+  },
+  function () {
     const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'kf-secscan-cli-'));
     const kc = path.join(dir, 'scan.keychain-db');
     const timeoutMs = 15000 * slow();
     try {
       const made = spawnSync(SECURITY, ['create-keychain', '-p', 'pw', kc], { encoding: 'utf8', timeout: timeoutMs });
       // On macOS a throwaway keychain must always be creatable; a failure here is a real failure, not a skip.
-      assert.equal(made.status, 0, 'create-keychain failed: ' + made.stderr);
+      assert.equal(
+        made.status,
+        0,
+        'create-keychain failed (status=' +
+          made.status +
+          ', error=' +
+          (made.error ? made.error.message || String(made.error) : 'none') +
+          '): ' +
+          (made.stderr || ''),
+      );
       spawnSync(SECURITY, ['unlock-keychain', '-p', 'pw', kc], { encoding: 'utf8', timeout: timeoutMs });
 
       const home = path.join(dir, 'home');

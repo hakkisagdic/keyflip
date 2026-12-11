@@ -61,7 +61,8 @@ const PRIMITIVE_ALLOWLIST = [
     kind: 'security-w',
     anchor: 'find-generic-password',
     count: 1,
-    reason: 'Explicit `kiro capture`/`switch`/`import` and opt-in `status --read-keychain`; default `kiro status` uses attribute-only check.',
+    reason:
+      'Explicit `kiro capture`/`switch`/`import` and opt-in `status --read-keychain`; default `kiro status` uses attribute-only check.',
   },
   {
     file: 'src/kiro.js',
@@ -206,7 +207,8 @@ const WRAPPER_ALLOWLIST = [
     count: 1,
     disposition: 'gated',
     guardPattern: /getSafeStoragePassword\(ctx\)/,
-    reason: 'getSafeStoragePassword returns null on darwin unless ctx.allowKeychainPrompt or KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
+    reason:
+      'getSafeStoragePassword returns null on darwin unless ctx.allowKeychainPrompt or KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
   },
   {
     file: 'src/appauth.js',
@@ -215,7 +217,8 @@ const WRAPPER_ALLOWLIST = [
     count: 1,
     disposition: 'gated',
     guardPattern: /getSafeStoragePassword\(ctx\)/,
-    reason: 'getSafeStoragePassword returns null on darwin unless ctx.allowKeychainPrompt or KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
+    reason:
+      'getSafeStoragePassword returns null on darwin unless ctx.allowKeychainPrompt or KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
   },
   // src/browser.js
   {
@@ -265,11 +268,21 @@ const WRAPPER_ALLOWLIST = [
   // src/chat.js
   {
     file: 'src/chat.js',
-    fn: 'safeStoragePassword',
+    fn: 'desktopCookieKey',
     callee: 'safeStoragePassword',
     count: 1,
     disposition: 'explicit',
-    reason: 'Wrapper called by cookieHeader for explicit `keyflip chat` / `chatsession.findSession`.',
+    reason:
+      'Wrapper called by cookieHeader for explicit `keyflip chat` (or darwin-gated MCP `keyflip_chat` / `resetread.webUsage`).',
+  },
+  {
+    file: 'src/chat.js',
+    fn: 'cookieHeader',
+    callee: 'desktopCookieKey',
+    count: 1,
+    disposition: 'explicit',
+    reason:
+      'Resolves desktop-app Safe Storage / DPAPI key for explicit `keyflip chat` (or darwin-gated MCP `keyflip_chat` / `resetread.webUsage`).',
   },
   {
     file: 'src/chat.js',
@@ -294,7 +307,7 @@ const WRAPPER_ALLOWLIST = [
     callee: 'readClaudeCookies',
     count: 1,
     disposition: 'explicit',
-    reason: 'Reads live browser session for explicit `keyflip chat` / MCP `keyflip_chat`.',
+    reason: 'Reads live browser session for explicit `keyflip chat` (or darwin-gated MCP `keyflip_chat`).',
   },
   {
     file: 'src/chatsession.js',
@@ -302,7 +315,8 @@ const WRAPPER_ALLOWLIST = [
     callee: 'safeKey',
     count: 1,
     disposition: 'explicit',
-    reason: 'Decrypts saved browser snapshot for explicit `keyflip chat --as`; gated before calling in `resetread.webUsage`.',
+    reason:
+      'Decrypts saved browser snapshot for explicit `keyflip chat --as`; gated before calling in `resetread.webUsage`.',
   },
   {
     file: 'src/chatsession.js',
@@ -310,7 +324,8 @@ const WRAPPER_ALLOWLIST = [
     callee: 'cookieHeader',
     count: 2,
     disposition: 'explicit',
-    reason: 'Reads desktop-app cookie snapshot/live jar for explicit `keyflip chat` (or gated `resetread.webUsage`).',
+    reason:
+      'Reads desktop-app cookie snapshot/live jar for explicit `keyflip chat` (or gated MCP `keyflip_chat` / `resetread.webUsage`).',
   },
   {
     file: 'src/chatsession.js',
@@ -318,12 +333,36 @@ const WRAPPER_ALLOWLIST = [
     callee: 'findSession',
     count: 1,
     disposition: 'explicit',
-    reason: 'Session resolver used only by explicit `keyflip chat` / MCP `keyflip_chat`.',
+    reason: 'Session resolver used only by explicit `keyflip chat` and darwin-gated MCP `keyflip_chat`.',
+  },
+  {
+    file: 'src/chatsession.js',
+    fn: 'list',
+    callee: 'withSession',
+    count: 1,
+    disposition: 'explicit',
+    reason: 'Convenience wrapper delegating to withSession for explicit chat callers.',
+  },
+  {
+    file: 'src/chatsession.js',
+    fn: 'get',
+    callee: 'withSession',
+    count: 1,
+    disposition: 'explicit',
+    reason: 'Convenience wrapper delegating to withSession for explicit chat callers.',
+  },
+  {
+    file: 'src/chatsession.js',
+    fn: 'search',
+    callee: 'withSession',
+    count: 1,
+    disposition: 'explicit',
+    reason: 'Convenience wrapper delegating to withSession for explicit chat callers.',
   },
   // src/claudesources.js
   {
     file: 'src/claudesources.js',
-    fn: 'readViaDesktop',
+    fn: 'desktopLiveTokens',
     callee: 'resolveDesktopPassword',
     count: 1,
     disposition: 'gated',
@@ -332,7 +371,7 @@ const WRAPPER_ALLOWLIST = [
   },
   {
     file: 'src/claudesources.js',
-    fn: 'credentialProof',
+    fn: 'desktopTokens',
     callee: 'resolveDesktopPassword',
     count: 1,
     disposition: 'gated',
@@ -571,11 +610,11 @@ const WRAPPER_ALLOWLIST = [
   // src/login.js
   {
     file: 'src/login.js',
-    fn: 'loginNewAccount',
+    fn: 'captureFromIso',
     callee: 'readIsolatedCredential',
     count: 1,
     disposition: 'explicit',
-    reason: 'Explicit `keyflip login` command reading the isolated temp-dir Keychain item it created.',
+    reason: 'Explicit `keyflip login` command reading the isolated temp-dir Keychain item it just created.',
   },
   // src/loginhealth.js
   {
@@ -593,8 +632,10 @@ const WRAPPER_ALLOWLIST = [
     fn: 'keyflip_chat',
     callee: 'withSession',
     count: 1,
-    disposition: 'explicit',
-    reason: 'Explicit MCP `keyflip_chat` read requested by caller.',
+    disposition: 'gated',
+    guardPattern: /plat\s*===\s*'darwin'\s*&&\s*!allowKeychain/,
+    reason:
+      'MCP `keyflip_chat` skips Safe Storage Keychain reads on darwin unless read_keychain=true or KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
   },
   {
     file: 'src/mcp.js',
@@ -608,7 +649,7 @@ const WRAPPER_ALLOWLIST = [
   // src/quotatable.js
   {
     file: 'src/quotatable.js',
-    fn: 'buildQuotaTable',
+    fn: 'readClaudeSources',
     callee: 'refreshAll',
     count: 1,
     disposition: 'gated',
@@ -618,7 +659,7 @@ const WRAPPER_ALLOWLIST = [
   // src/refresh.js
   {
     file: 'src/refresh.js',
-    fn: 'registerRefreshChecks',
+    fn: '<module>',
     callee: 'checkKiroHash',
     count: 1,
     disposition: 'gated',
@@ -627,7 +668,7 @@ const WRAPPER_ALLOWLIST = [
   },
   {
     file: 'src/refresh.js',
-    fn: 'refreshClaudeCredentials',
+    fn: 'checkClaudeSession',
     callee: 'extractClaudeSession',
     count: 1,
     disposition: 'gated',
@@ -681,7 +722,7 @@ const WRAPPER_ALLOWLIST = [
   // src/surfacesteps.js
   {
     file: 'src/surfacesteps.js',
-    fn: 'attemptSwitch',
+    fn: 'executeSwitch',
     callee: 'antigravity.switchTo',
     count: 2,
     disposition: 'explicit',
@@ -749,7 +790,8 @@ const WRAPPER_ALLOWLIST = [
     count: 1,
     disposition: 'gated',
     guardPattern: /if\s*\(\s*!kcAllowed\s*&&\s*plat\s*===\s*'darwin'\s*\)/,
-    reason: 'Skips on darwin unless explicit readKeychain/allowKeychainPrompt/env opt-in (injected run is not consent).',
+    reason:
+      'Skips on darwin unless explicit readKeychain/allowKeychainPrompt/env opt-in (injected run is not consent).',
   },
   {
     file: 'src/toolusage.js',
@@ -808,18 +850,30 @@ function walkJs(dir, out) {
   return out.sort();
 }
 
-function lineNumberAt(text, idx) {
-  let line = 1;
-  for (let i = 0; i < idx && i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) line++;
+function buildLineIndex(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) starts.push(i + 1);
   }
-  return line;
+  return starts;
+}
+
+function lineNumberAt(lineStarts, idx) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineStarts[mid] <= idx) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return hi + 1;
 }
 
 // Extract balanced `[ ... ]` array literals (skipping strings, regex literals, and comments) so multi-line
 // security / kfkc argument lists of any length are scanned accurately.
 function extractArrayLiterals(text) {
   const arrays = [];
+  const lineStarts = buildLineIndex(text);
   const n = text.length;
   let i = 0;
   let canRegex = true;
@@ -892,7 +946,7 @@ function extractArrayLiterals(text) {
       canRegex = /^(return|throw|case|typeof|void|delete|await|yield|in|of|else|do)$/.test(word);
       return;
     }
-    canRegex = /[([\{,;:?!=&|^~+\-*%<>]/.test(ch);
+    canRegex = /[([{,;:?!=&|^~+\-*%<>]/.test(ch);
     i++;
   }
 
@@ -921,7 +975,7 @@ function extractArrayLiterals(text) {
         arrays.push({
           start: start,
           end: i,
-          line: lineNumberAt(text, start),
+          line: lineNumberAt(lineStarts, start),
           body: text.slice(start, i),
           pre: text.slice(Math.max(0, start - 150), start),
         });
@@ -994,6 +1048,9 @@ function findEnclosingFn(lines, lineIdx, relPath) {
   let sawIndent2Close = false;
   for (let i = lineIdx; i >= 0; i--) {
     const l = lines[i];
+    if (i < lineIdx && /^\}\s*$/.test(l)) {
+      return { name: '<module>', startLine: i + 1 };
+    }
     if (i < lineIdx && /^\s{2}\}/.test(l)) {
       sawIndent2Close = true;
     }
@@ -1040,14 +1097,15 @@ const WRAPPER_RULES = [
   { callee: 'browserswitch.status', re: /_(?:browserswitch|bs)\.status\s*\(|\bbrowserswitch\.status\s*\(/ },
   { callee: 'browserswitch.preview', re: /_(?:browserswitch|bs)\.preview\s*\(|\bbrowserswitch\.preview\s*\(/ },
   { callee: 'browserswitch.align', re: /_(?:browserswitch|bs)\.align\s*\(|\bbrowserswitch\.align\s*\(/ },
-  { callee: 'findSession', re: /(?<!(?:opts|deps|o)\.)\bfindSession\s*\(/ },
+  { callee: 'findSession', re: /(?<!(?:opts|deps|o)\.)\bfindSession\s*\(|_?chatsession\.findSession\b/ },
   { callee: 'withSession', re: /(?<!(?:opts|deps|o)\.)\bwithSession\s*\(/ },
   { callee: 'cookieHeader', re: /\bcookieHeader\s*\(/ },
+  { callee: 'desktopCookieKey', re: /\bdesktopCookieKey\s*\(/ },
   { callee: 'safeStoragePassword', re: /(?<!(?:opts|ctx|deps)\.)\bsafeStoragePassword\s*\(/ },
   { callee: 'getSafeStoragePassword', re: /\bgetSafeStoragePassword\s*\(/ },
   { callee: 'resolveDesktopPassword', re: /\bresolveDesktopPassword\s*\(/ },
   { callee: 'recaptureApp', re: /(?<!(?:opts|deps)\.)\brecaptureApp\s*\(/ },
-  { callee: 'checkKiroHash', re: /\bcheckKiroHash\b(?:\s*\(|:)/ },
+  { callee: 'checkKiroHash', re: /\bcheckKiroHash\b/ },
   { callee: 'extractClaudeSession', re: /\bextractClaudeSession\s*\(/ },
   { callee: 'liveIdentity', re: /(?<!(?:opts|deps|o)\.)\bliveIdentity\s*\(/ },
   { callee: 'liveSlug', re: /\bliveSlug\s*\(/ },
@@ -1057,6 +1115,7 @@ const WRAPPER_RULES = [
   { callee: 'antigravity.switchTo', re: /_?antigravity\.switchTo\s*\(|\bagy\.switchTo\s*\(/ },
   { callee: 'readCliRaw', re: /\breadCliRaw\s*\(/ },
   { callee: 'keychainRead', re: /\bkeychainRead\s*\(/ },
+  { callee: 'captureAccount', re: /(?<!\.)\bcaptureAccount\s*\(/, onlyFile: (rel) => rel === 'src/kiro.js' },
   { callee: 'kiro.status', re: /_?kiro\.status\s*\(/ },
   { callee: 'kiro.captureAccount', re: /_?kiro\.captureAccount\s*\(/ },
   { callee: 'kiro.switchAccount', re: /_?kiro\.switchAccount\s*\(/ },
@@ -1108,9 +1167,7 @@ function auditPrimitives(hits, allowlist, opts) {
   opts = opts || {};
   const counts = new Map();
   for (const h of hits) {
-    const matches = allowlist.filter(
-      (a) => a.file === h.file && a.kind === h.kind && h.snippet.includes(a.anchor),
-    );
+    const matches = allowlist.filter((a) => a.file === h.file && a.kind === h.kind && h.snippet.includes(a.anchor));
     assert.ok(
       matches.length >= 1,
       'Unallowlisted prompt-capable Keychain call at ' + h.file + ':' + h.line + ' (' + h.kind + '):\n' + h.snippet,
@@ -1153,7 +1210,10 @@ function auditWrappers(hits, allowlist, opts) {
     );
     const entry = matches[0];
     if (entry.disposition === 'gated') {
-      assert.ok(entry.guardPattern instanceof RegExp, 'Gated wrapper entry missing guardPattern: ' + entry.file + ':' + entry.fn);
+      assert.ok(
+        entry.guardPattern instanceof RegExp,
+        'Gated wrapper entry missing guardPattern: ' + entry.file + ':' + entry.fn,
+      );
       assert.ok(
         entry.guardPattern.test(h.body),
         'Gated Keychain wrapper call missing expected darwin/opt-in guard at ' +
@@ -1233,6 +1293,20 @@ test('audit scanner catches unguarded Round-1 status/failover callers, unallowli
     /missing expected darwin\/opt-in guard/,
   );
 
+  const unguardedMcpChat = [
+    '  {',
+    "    name: 'keyflip_chat',",
+    '    run: async function (ctx, args) {',
+    '      const o = _chatsession.withSession(ctx, {});',
+    '      return _chat.list(ctx, o);',
+    '    },',
+    '  },',
+  ].join('\n');
+  assert.throws(
+    () => auditWrappers(scanWrappersText(unguardedMcpChat, 'src/mcp.js'), WRAPPER_ALLOWLIST, { skipCountCheck: true }),
+    /missing expected darwin\/opt-in guard/,
+  );
+
   const unallowlistedWrappers = [
     'function sneak(ctx, b) { return browser.readClaudeCookies(b, {}); }',
     'function sneak2(ctx) { return chatsession.findSession(ctx, {}); }',
@@ -1267,7 +1341,10 @@ test('audit scanner catches unguarded Round-1 status/failover callers, unallowli
     '}',
   ].join('\n');
   assert.throws(
-    () => auditPrimitives(scanPrimitivesText(multilineVarSecurity, 'src/sneak.js'), PRIMITIVE_ALLOWLIST, { skipCountCheck: true }),
+    () =>
+      auditPrimitives(scanPrimitivesText(multilineVarSecurity, 'src/sneak.js'), PRIMITIVE_ALLOWLIST, {
+        skipCountCheck: true,
+      }),
     /Unallowlisted prompt-capable Keychain call/,
   );
 
@@ -1278,7 +1355,10 @@ test('audit scanner catches unguarded Round-1 status/failover callers, unallowli
     '}',
   ].join('\n');
   assert.throws(
-    () => auditPrimitives(scanPrimitivesText(unmarkedHelper, 'src/sneak.js'), PRIMITIVE_ALLOWLIST, { skipCountCheck: true }),
+    () =>
+      auditPrimitives(scanPrimitivesText(unmarkedHelper, 'src/sneak.js'), PRIMITIVE_ALLOWLIST, {
+        skipCountCheck: true,
+      }),
     /Unallowlisted prompt-capable Keychain call/,
   );
 });
