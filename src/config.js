@@ -846,6 +846,12 @@ SCHEMA['backups.trashAfterDays'] = {
   max: 365,
   help: 'Days an extra backup beyond backups.keep waits before moving to the Trash (0 = move immediately).',
 };
+SCHEMA['mcp.staleCode'] = {
+  type: 'enum',
+  values: ['refuse', 'warn', 'off'],
+  default: 'refuse',
+  help: 'How `keyflip mcp` handles code changes on disk after server start: refuse (warn on all tools and refuse conversation-text tools), warn (warn on all tools, still run), or off (disable the check).',
+};
 
 function configPath(ctx) {
   return path.join(ctx.configDir, NAME + '.json');
