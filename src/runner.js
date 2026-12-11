@@ -520,9 +520,21 @@ function slotsSummary(ctx) {
   return { max: max, used: used, waiting: waiting };
 }
 
+// Waiting jobs always keep their request file in the queue directory, so reading only those records is
+// enough: scanning every record in jobs/ took 4-5 s at load ~500 (1700 records, FAB-3801).
 function waitingAhead(ctx, id) {
-  const waiting = allJobs(ctx).filter(function (r) {
-    return r.state === 'waiting';
+  let files;
+  try {
+    files = fs.readdirSync(queueDir(ctx));
+  } catch {
+    files = [];
+  }
+  const waiting = [];
+  files.forEach(function (f) {
+    const m = /^(j-[0-9a-f-]+)\.json$/.exec(f);
+    if (!m || !ID_RE.test(m[1])) return;
+    const r = readJobLive(ctx, m[1]);
+    if (r && r.state === 'waiting') waiting.push(r);
   });
   waiting.sort(compareRequestOrder);
   for (let i = 0; i < waiting.length; i++) {
@@ -694,10 +706,16 @@ function processTable(deps) {
     const v = deps.ps();
     if (Array.isArray(v)) return v;
     text = v;
+  } else if (typeof deps.ps === 'string') {
+    text = deps.ps;
   } else {
     const r = (deps.run || execRun)('ps', ['-axww', '-o', 'pid=,ppid=,pgid=,etime=,command=']);
     text = r && r.code === 0 ? r.stdout : '';
   }
+  return parsePs(text);
+}
+
+function parsePs(text) {
   const out = [];
   String(text || '')
     .split('\n')
@@ -714,6 +732,15 @@ function processTable(deps) {
       });
     });
   return out;
+}
+
+// One process's row, from ps asked about that pid only. The whole table (`ps -axww`) took 5-234 s at load ~500
+// (FAB-3801); a single pid answers in a fraction of a second.
+function procRow(pid, deps) {
+  deps = deps || {};
+  if (deps.ps !== undefined) return procOf(processTable(deps), pid);
+  const r = (deps.run || execRun)('ps', ['-ww', '-o', 'pid=,ppid=,pgid=,etime=,command=', '-p', String(pid)]);
+  return procOf(parsePs(r && r.code === 0 ? r.stdout : ''), pid);
 }
 
 function procOf(table, pid) {
@@ -844,6 +871,13 @@ function isRunnerProcess(r, deps) {
   return true;
 }
 
+// Is the runner up? Cheap: no scan of the job records (submit needs only this).
+function runnerUp(ctx, deps) {
+  const r = readRunner(ctx);
+  const up = isRunnerProcess(r, deps);
+  return { alive: up, pid: up ? r.pid : null };
+}
+
 function runnerState(ctx, deps) {
   const r = readRunner(ctx);
   const up = isRunnerProcess(r, deps);
@@ -880,6 +914,9 @@ function serve(ctx, opts) {
     0o600,
   );
 
+  // drainQueue runs when something changed (a request arrived, a job ended) and on every slow tick; a fast tick
+  // with nothing new skips it (each pass reads every request and running record: FAB-3801).
+  let queueDirty = true;
   const children = {}; // id -> ChildProcess (jobs this runner started; it gets their exit codes)
   const adopted = {}; // id -> true (live jobs from an earlier runner; only liveness is known)
   const lastCritical = {}; // id -> bool, lock-driven transitions
@@ -933,6 +970,7 @@ function serve(ctx, opts) {
         reason: (extra && extra.error) || (rec.stopRequested ? 'stopped' : null),
       });
     }
+    queueDirty = true; // a slot may be free
     delete children[id];
     delete adopted[id];
     delete lastCritical[id];
@@ -1053,6 +1091,7 @@ function serve(ctx, opts) {
   }
 
   function drainQueue() {
+    queueDirty = false;
     let files;
     try {
       files = fs.readdirSync(queueDir(ctx)).filter(function (f) {
@@ -1133,6 +1172,7 @@ function serve(ctx, opts) {
               if (r.state !== 'queued') return r;
               r.state = 'waiting';
               r.waitingSince = new Date(waitAtMs).toISOString();
+              r.waitSlots = { used: used, max: max }; // the caller prints this without scanning every record
               transitioned = true;
               return r;
             });
@@ -1248,12 +1288,22 @@ function serve(ctx, opts) {
         /* a failed archive pass must never stop the runner */
       }
     };
+    const trackedIds = function () {
+      const seen = Object.create(null);
+      return Object.keys(children)
+        .concat(Object.keys(adopted))
+        .filter(function (id) {
+          if (seen[id]) return false;
+          seen[id] = true;
+          return true;
+        });
+    };
     const maybeCheckFlags = function () {
       if (flagCheckBusy) return;
       flagCheckBusy = true;
       Promise.resolve()
         .then(function () {
-          return checkFlags(ctx, flagState, opts);
+          return checkFlags(ctx, flagState, Object.assign({}, opts, { ids: trackedIds() }));
         })
         .catch(function () {
           /* a failed flag check must never stop the runner */
@@ -1262,10 +1312,11 @@ function serve(ctx, opts) {
           flagCheckBusy = false;
         });
     };
+    let drainSoon = false;
     const tick = function () {
       const isSlow = ticks++ % slowEvery === 0;
       if (isSlow) watchAdopted();
-      drainQueue();
+      if (isSlow || queueDirty) drainQueue();
       if (!isSlow) return;
       watchCritical();
       maybeArchive();
@@ -1276,7 +1327,15 @@ function serve(ctx, opts) {
     let watcher = null;
     try {
       watcher = fs.watch(queueDir(ctx), function () {
-        drainQueue();
+        // One drain for a burst of events (a request is a temp write plus a rename; the runner's own removals
+        // fire too).
+        queueDirty = true;
+        if (drainSoon) return;
+        drainSoon = true;
+        setImmediate(function () {
+          drainSoon = false;
+          if (queueDirty && !stopped) drainQueue();
+        });
       });
     } catch {
       watcher = null;
@@ -1341,14 +1400,35 @@ function parseOwnerPid(raw, strict) {
 }
 
 function findOwnerProcess(callerPid, nowMs, explicitPid, deps) {
-  let table;
-  try {
-    table = processTable(deps);
-  } catch {
-    table = [];
+  deps = deps || {};
+  // A test hands in a whole table (deps.ps): read it once. Otherwise walk the caller's ancestors one pid at a
+  // time: submit must not wait for the full process table (FAB-3801).
+  let rowOf;
+  if (deps.ps !== undefined) {
+    let table;
+    try {
+      table = processTable(deps);
+    } catch {
+      table = [];
+    }
+    rowOf = function (pid) {
+      return procOf(table, pid);
+    };
+  } else {
+    rowOf = function (pid) {
+      if (pid === process.pid) {
+        // This process: its parent is known without asking ps; `keyflip run` itself is never the agent.
+        return { pid: pid, ppid: process.ppid, pgid: null, etime: null, ageSec: null, command: process.argv.join(' ') };
+      }
+      try {
+        return procRow(pid, deps);
+      } catch {
+        return null;
+      }
+    };
   }
   if (explicitPid) {
-    const p = procOf(table, explicitPid);
+    const p = rowOf(explicitPid);
     return {
       ownerPid: explicitPid,
       ownerStartedAtMs: p && p.ageSec !== null ? nowMs - p.ageSec * 1000 : null,
@@ -1358,7 +1438,7 @@ function findOwnerProcess(callerPid, nowMs, explicitPid, deps) {
   const seen = Object.create(null);
   for (let hops = 0; hops < 64 && pid > 0 && !seen[pid]; hops++) {
     seen[pid] = true;
-    const cur = procOf(table, pid);
+    const cur = rowOf(pid);
     if (!cur) break;
     if (isAgentCommand(cur.command)) {
       return {
@@ -1408,7 +1488,7 @@ async function submit(ctx, spec, opts) {
       ? parseOwnerPid(spec.ownerPid, true)
       : parseOwnerPid((opts.env || spec.env || process.env).KEYFLIP_OWNER_PID, false);
   const maxRunMs = resolveMaxRunMs(ctx, o.tool, spec.maxHours);
-  const rs = opts.assumeRunner ? { alive: true, pid: opts.assumeRunner } : runnerState(ctx, opts.deps);
+  const rs = opts.assumeRunner ? { alive: true, pid: opts.assumeRunner } : runnerUp(ctx, opts.deps);
   if (!rs.alive) {
     const err = new Error(
       'the keyflip runner is not running — start it once with `keyflip run install` (macOS launchd agent ' +
@@ -1617,7 +1697,13 @@ async function stop(ctx, id, opts, deps) {
       } catch {
         /* ignore */
       }
-      ledgerJob(ctx, 'job.stop', closed, { result: 'cancelled', reason: opts.reason || 'waiting' }, { nowMs: stopAtMs });
+      ledgerJob(
+        ctx,
+        'job.stop',
+        closed,
+        { result: 'cancelled', reason: opts.reason || 'waiting' },
+        { nowMs: stopAtMs },
+      );
       ledgerJob(ctx, 'job.exit', closed, { result: 'stopped', reason: 'stopped' }, { nowMs: stopAtMs });
       return { stopped: true, result: 'stopped', record: closed };
     }
@@ -1707,7 +1793,13 @@ async function stop(ctx, id, opts, deps) {
       return r;
     });
     if (closed)
-      ledgerJob(ctx, 'job.exit', closed, { result: 'signal:' + closed.signal, reason: 'stopped' }, { nowMs: closeAtMs });
+      ledgerJob(
+        ctx,
+        'job.exit',
+        closed,
+        { result: 'signal:' + closed.signal, reason: 'stopped' },
+        { nowMs: closeAtMs },
+      );
   }
   const done = result === 'stopped' || result === 'killed' || result === 'already-gone';
   return { stopped: done, result: result, record: readJob(ctx, id) || rec };
@@ -1916,7 +2008,16 @@ async function checkFlags(ctx, state, opts) {
   const home = deps.home || (ctx && ctx.home) || os.homedir();
   let running;
   try {
-    running = allJobs(ctx).filter(function (r) {
+    // The runner passes the jobs it tracks (opts.ids): reading every record in jobs/ (1700 at 48 h of history)
+    // every 2 s kept its event loop ~90% busy at load ~500 and delayed every pickup (FAB-3801).
+    const recs = Array.isArray(opts.ids)
+      ? opts.ids
+          .map(function (id) {
+            return ID_RE.test(String(id)) ? readJobLive(ctx, String(id)) : null;
+          })
+          .filter(Boolean)
+      : allJobs(ctx);
+    running = recs.filter(function (r) {
       return r.state === 'running';
     });
   } catch {
@@ -1956,16 +2057,10 @@ async function checkFlags(ctx, state, opts) {
         if (!isPidAlive(rec.ownerPid, deps)) {
           reasons.push('owner-gone');
         } else if (typeof rec.ownerStartedAtMs === 'number' && Number.isFinite(rec.ownerStartedAtMs)) {
-          if (
-            state.lastOwnerEtime[rec.id] === undefined ||
-            nowMs - state.lastOwnerEtime[rec.id] >= etimeEveryMs
-          ) {
+          if (state.lastOwnerEtime[rec.id] === undefined || nowMs - state.lastOwnerEtime[rec.id] >= etimeEveryMs) {
             state.lastOwnerEtime[rec.id] = nowMs;
             const ageSec = ownerAgeSec(rec.ownerPid, deps);
-            if (
-              ageSec !== null &&
-              Math.abs(nowMs - ageSec * 1000 - rec.ownerStartedAtMs) > OWNER_REUSE_DRIFT_MS
-            ) {
+            if (ageSec !== null && Math.abs(nowMs - ageSec * 1000 - rec.ownerStartedAtMs) > OWNER_REUSE_DRIFT_MS) {
               reasons.push('owner-gone');
             }
           }

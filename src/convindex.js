@@ -64,8 +64,10 @@ const EMBED_BATCH = 32;
 const EMBED_MAX_CHARS = 6000;
 // Flush meta.json periodically while embedding so an interrupted or background pass makes
 // every completed conversation immediately searchable instead of waiting for all 2k sources.
-const EMBED_CHECKPOINT_SOURCES = 10;
-const EMBED_CHECKPOINT_MS = 15000;
+// How often an embedding run refreshes embed.lock (progress for `conv status`, liveness). The meta.json
+// checkpoint cadence is separate and configurable (conv.embedCheckpointSources / conv.embedCheckpointSec): on a
+// large index one meta.json write is tens of MB and takes seconds, so it must not follow every conversation.
+const EMBED_LOCK_REFRESH_MS = 15000;
 // A lock whose heartbeat (`updatedAt` / `startedAt`) has not advanced in 2 hours is treated as
 // abandoned even if its PID was later reused by the OS for an unrelated process.
 const EMBED_LOCK_STALE_MS = 2 * 60 * 60 * 1000;
@@ -2502,6 +2504,11 @@ async function runEmbedPhase({
       let consecutiveFails = 0;
       let sinceFlush = 0;
       let lastFlushMs = Date.now();
+      let lastLockMs = Date.now();
+      const ckSourcesCfg = cfgNumber(ctx, opts.embedCheckpointSources, 'conv.embedCheckpointSources');
+      const ckSecCfg = cfgNumber(ctx, opts.embedCheckpointSec, 'conv.embedCheckpointSec');
+      const ckSources = Number.isFinite(ckSourcesCfg) && ckSourcesCfg >= 1 ? Math.floor(ckSourcesCfg) : 200;
+      const ckMs = (Number.isFinite(ckSecCfg) && ckSecCfg >= 1 ? ckSecCfg : 300) * 1000;
       guard.log('embed start: ' + toEmbed.length + ' of ' + candidates.length + ' conversations');
       try {
         for (const id of toEmbed) {
@@ -2588,14 +2595,22 @@ async function runEmbedPhase({
               report.embedding.chunks += chunks.length;
               report.embedding.reembeddedChunks += newlyEmbedded;
               sinceFlush++;
-              const nowMs = Date.now();
-              if (sinceFlush >= EMBED_CHECKPOINT_SOURCES || nowMs - lastFlushMs >= EMBED_CHECKPOINT_MS) {
+              let flushed = false;
+              if (sinceFlush >= ckSources || Date.now() - lastFlushMs >= ckMs) {
                 writeMeta(ctx, snapshotMeta(), {
                   checkpoint: true,
                   baseline: embedBaseline,
                   removedIds: removedIds,
                   metaLockTimeoutMs: opts.metaLockTimeoutMs,
                 });
+                if (opts.onCheckpoint) opts.onCheckpoint(); // test seam: runs as part of the write
+                sinceFlush = 0;
+                // Count the interval from the END of the write: a write slower than the interval must not make
+                // the very next conversation due again (that rewrote meta.json after every conversation).
+                lastFlushMs = Date.now();
+                flushed = true;
+              }
+              if (flushed || Date.now() - lastLockMs >= EMBED_LOCK_REFRESH_MS) {
                 writeEmbedLock(ctx, {
                   pid: process.pid,
                   token: lockRes.token,
@@ -2605,8 +2620,7 @@ async function runEmbedPhase({
                   done: embedDone,
                   total: candidates.length,
                 });
-                sinceFlush = 0;
-                lastFlushMs = nowMs;
+                lastLockMs = Date.now();
               }
             }
           } catch (e) {
@@ -5124,7 +5138,20 @@ async function embedRawRun(ctx, opts) {
     report.reason = 'no-raw-layer';
     return end('no raw layer yet: `keyflip conv index` fills it first');
   }
+  // conv.rawWaitsForMain (default on) or `--alongside-main` for one run: the raw layer may embed while the main
+  // layer still has pending chunks (separate locks and stores; the owner wants both layers at once).
+  const alongsideMain =
+    opts.alongsideMain === true ||
+    (opts.alongsideMain !== false &&
+      (function () {
+        try {
+          return _config.get(ctx, 'conv.rawWaitsForMain') === false;
+        } catch {
+          return false;
+        }
+      })());
   const mainFirst = function () {
+    if (alongsideMain) return null;
     const st = status(ctx, opts);
     if (!(st.pendingChunks > 0)) return null;
     return {

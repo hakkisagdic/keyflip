@@ -533,6 +533,79 @@ test('a source that keeps failing is skipped, the rest still embed', async funct
   assert.strictEqual(hits.hits.length, 1);
 });
 
+// FAB-3657: meta.json checkpoints of an embedding run follow conv.embedCheckpointSources / conv.embedCheckpointSec,
+// and the interval is counted from the end of the write (a slow write used to make every conversation due again).
+function seedMany(ctx, n) {
+  for (let i = 0; i < n; i++) {
+    writeClaude(ctx, 'ck-' + String(i).padStart(3, '0'), [
+      { type: 'user', message: { role: 'user', content: 'Checkpoint cadence conversation number ' + i + ' alpha.' } },
+      { type: 'assistant', message: { role: 'assistant', content: 'Answer ' + i + '.' } },
+    ]);
+  }
+}
+function blockMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+test('FAB-3657: embedding checkpoints follow embedCheckpointSources, and none mid-run with a large cadence', async function () {
+  const ctx = ctxFor();
+  seedMany(ctx, 12);
+  await convindex.build(ctx, {});
+  let checkpoints = 0;
+  const r = await convindex.build(ctx, {
+    embedOnly: true,
+    post: stubPost({}),
+    embedCheckpointSources: 5,
+    embedCheckpointSec: 3600,
+    onCheckpoint: () => checkpoints++,
+  });
+  assert.strictEqual(r.embedding.sources, 12, JSON.stringify(r.embedding));
+  assert.strictEqual(checkpoints, 2, 'after 5 and 10 conversations');
+  assert.strictEqual(convindex.status(ctx).pendingChunks, 0, 'the final write records every vector');
+
+  const ctx2 = ctxFor();
+  seedMany(ctx2, 12);
+  await convindex.build(ctx2, {});
+  let none = 0;
+  await convindex.build(ctx2, {
+    embedOnly: true,
+    post: stubPost({}),
+    embedCheckpointSources: 1000,
+    embedCheckpointSec: 3600,
+    onCheckpoint: () => none++,
+  });
+  assert.strictEqual(none, 0, 'no mid-run checkpoint');
+  assert.strictEqual(convindex.status(ctx2).pendingChunks, 0);
+});
+
+test('FAB-3657: a checkpoint slower than embedCheckpointSec does not make the next conversation due again', async function () {
+  const ctx = ctxFor();
+  seedMany(ctx, 4);
+  await convindex.build(ctx, {});
+  let checkpoints = 0;
+  await convindex.build(ctx, {
+    embedOnly: true,
+    post: stubPost({}),
+    embedCheckpointSources: 2,
+    embedCheckpointSec: 1,
+    onCheckpoint: () => {
+      checkpoints++;
+      blockMs(1200); // the "write" takes longer than the 1 s interval
+    },
+  });
+  assert.strictEqual(checkpoints, 2, 'after conversations 2 and 4 only, not after 3');
+});
+
+test('FAB-3657: checkpoint cadence keys validate their range', function () {
+  const ctx = ctxFor();
+  assert.throws(() => config.set(ctx, 'conv.embedCheckpointSec', '0'), />= 1/);
+  assert.throws(() => config.set(ctx, 'conv.embedCheckpointSec', '3601'), /<= 3600/);
+  assert.throws(() => config.set(ctx, 'conv.embedCheckpointSources', '0'), />= 1/);
+  config.set(ctx, 'conv.embedCheckpointSources', '500');
+  assert.strictEqual(config.get(ctx, 'conv.embedCheckpointSources'), 500);
+  assert.strictEqual(config.get(ctx, 'conv.rawWaitsForMain'), true);
+});
+
 test('semantic search reports mode=semantic and no-vectors before touching an endpoint', async function () {
   const ctx = ctxFor();
   writeClaude(ctx, 'db-1', [{ type: 'user', message: { role: 'user', content: 'alpha beta gamma' } }]);
