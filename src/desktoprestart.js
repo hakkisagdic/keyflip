@@ -121,7 +121,6 @@ function cfg(ctx, key, dflt) {
   }
 }
 
-
 // ---- detectors -------------------------------------------------------------------------------
 
 function sessionsDetector(opts) {
@@ -273,6 +272,20 @@ function readPending(ctx) {
 }
 function writePending(ctx, rec) {
   atomicWrite(pendingPath(ctx), JSON.stringify(rec, null, 2) + '\n', 0o600);
+}
+// A request raised below 100% whose account has since reached 100% gets the exhausted grace too: mark its
+// account action, keeping `since` and the rest of the record (FAB-4800). -> true when the record changed.
+function markPendingExhausted(ctx, target) {
+  const rec = readPending(ctx);
+  if (!rec) return false;
+  let changed = false;
+  const actions = rec.actions.map(function (a) {
+    if (a.kind !== 'account' || a.target !== target || a.exhausted) return a;
+    changed = true;
+    return Object.assign({}, a, { exhausted: true });
+  });
+  if (changed) writePending(ctx, Object.assign({}, rec, { actions: actions }));
+  return changed;
 }
 function clearPending(ctx) {
   try {
@@ -1153,6 +1166,7 @@ export {
   migratePendingGateway,
   dropGatewayActions,
   readPending,
+  markPendingExhausted,
   clearPending,
   desktopProcesses,
   isMainAppRunning,

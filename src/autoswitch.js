@@ -522,6 +522,8 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
       })
     : null;
   if (waiting) {
+    // Raised below 100% and now spent: the waiting request gets the short exhausted grace from here on.
+    if (eff.headroom <= 0 && !waiting.exhausted) _desktoprestart.markPendingExhausted(ctx, waiting.target);
     return result(
       'requested',
       { target: waiting.target, pending: true },

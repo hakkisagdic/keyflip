@@ -196,6 +196,20 @@ test('a waiting request is kept, not re-chosen every tick; a recent completed fl
   assert.strictEqual(dr.readPending(ctx2), null);
 });
 
+test('a request raised at 99% is marked exhausted once the app account reaches 100% (FAB-4800)', async function (t) {
+  const ctx = accounts(t, 'a');
+  const first = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 99, TC: 20 }) }));
+  assert.strictEqual(first.desktop.state, 'requested');
+  const before = dr.readPending(ctx);
+  assert.ok(!before.actions[0].exhausted, '99 % is not exhausted');
+  const later = await autosw.tick(ctx, opts({ nowMs: 2, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(later.desktop.state, 'requested');
+  const after = dr.readPending(ctx);
+  assert.strictEqual(after.actions[0].target, 'a');
+  assert.strictEqual(after.actions[0].exhausted, true, 'the waiting request now gets the exhausted grace');
+  assert.strictEqual(after.since, before.since, 'the wait is not restarted');
+});
+
 test('100% used overrides the minimum switch interval; 99% still waits for it', async function (t) {
   const ctx = accounts(t, 'a');
   const j = journal.open(ctx, { target: 'a', nowMs: 1 });
