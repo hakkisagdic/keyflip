@@ -2552,3 +2552,282 @@ test('FAB-3662: validation, CLI/MCP display, waitingAhead message, and ceiling/n
     await srv;
   }
 });
+
+// ---- FAB-3651: in-place light classification and idle CPU windows -------------------------------------
+
+test('FAB-3651 AC2: run light/unlight reclasses a running job in place, prints lightBy, audits once, and missing/ended ids exit 2', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 1);
+  const fake = makeFakeSpawn();
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal, spawn: fake.spawn });
+  const prevExitCode = process.exitCode;
+  try {
+    const holder = await runner.submit(
+      ctx,
+      { owner: 'script:holder', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { waitMs: 2000 },
+    );
+    const waiting = await runner.submit(
+      ctx,
+      { owner: 'script:waiting', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { waitMs: 100 },
+    );
+    const over = await runner.submit(
+      ctx,
+      { owner: 'script:over', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { waitMs: 100 },
+    );
+    assert.strictEqual(waiting.state, 'waiting');
+    assert.strictEqual(over.state, 'waiting');
+    const originalPid = holder.pid;
+    await until(() => queueHas(ctx, waiting.id), 3000, 'the waiting slot holder is accepted');
+    await until(() => queueHas(ctx, over.id), 3000, 'second waiter accepted by the runner');
+
+    process.exitCode = undefined;
+    const lightOut = runIo();
+    await runnercli.runCli(ctx, ['light', holder.id], lightOut.io);
+    assert.strictEqual(lightOut.out.failed, null);
+    assert.strictEqual(process.exitCode, undefined);
+    const lit = await until(
+      () => {
+        const r = runner.readJob(ctx, waiting.id);
+        return r && r.state === 'running' ? r : null;
+      },
+      3000,
+      'waiting job gets the manually freed slot',
+    );
+    assert.strictEqual(lit.id, waiting.id);
+    assert.deepStrictEqual(
+      [runner.readJob(ctx, holder.id).id, runner.readJob(ctx, holder.id).pid],
+      [holder.id, originalPid],
+      'light neither replaced nor restarted the holder',
+    );
+    assert.strictEqual(runner.readJob(ctx, holder.id).light, true);
+    assert.strictEqual(runner.readJob(ctx, holder.id).lightBy, 'manual');
+    assert.strictEqual(runner.slotsSummary(ctx).used, 1);
+    let events = ledger.query(ctx, { job: holder.id, kind: 'job.class' });
+    assert.strictEqual(events.length, 1);
+    assert.strictEqual(events[0].result, 'light');
+    assert.strictEqual(events[0].reason, 'manual');
+
+    const listOut = runIo();
+    await runnercli.runCli(ctx, ['list'], listOut.io);
+    assert.match(
+      listOut.out.printed.find((l) => l.includes(holder.id)),
+      /\blightBy=manual\b/,
+    );
+
+    const unlightOut = runIo();
+    await runnercli.runCli(ctx, ['unlight', holder.id], unlightOut.io);
+    assert.strictEqual(unlightOut.out.failed, null);
+    await until(() => runner.slotsSummary(ctx).used === 2, 3000, 'unlight counts against the ceiling on the next pass');
+    assert.strictEqual(runner.readJob(ctx, holder.id).light, false);
+    assert.strictEqual(runner.readJob(ctx, holder.id).lightBy, null);
+    assert.strictEqual(runner.readJob(ctx, holder.id).pid, originalPid);
+    assert.strictEqual(
+      runner.readJob(ctx, over.id).state,
+      'waiting',
+      'temporary use over max never evicts a running job',
+    );
+    events = ledger.query(ctx, { job: holder.id, kind: 'job.class' });
+    assert.strictEqual(events.length, 2);
+    assert.strictEqual(events[1].result, 'counted');
+
+    const missingId = 'j-20261211-000000-000000';
+    for (const testCase of [
+      { id: missingId, sub: 'light', message: /no such job/ },
+      { id: holder.id, sub: 'unlight', ended: true, message: /not running/ },
+    ]) {
+      if (testCase.ended) fake.exitPid(holder.pid, 0);
+      process.exitCode = undefined;
+      const bad = runIo();
+      await runnercli.runCli(ctx, [testCase.sub, testCase.id], bad.io);
+      assert.match(bad.out.failed, testCase.message);
+      assert.strictEqual(process.exitCode, 2);
+    }
+  } finally {
+    process.exitCode = prevExitCode;
+    ac.abort();
+    await srv;
+  }
+});
+
+test('FAB-3651 AC1: fake process CPU demotes an idle group, admits a waiter, and counts it again when busy without stopping it', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.maxJobs', 1);
+  config.set(ctx, 'runner.idleMinutes', 15);
+  config.set(ctx, 'runner.idleCpuSec', 2);
+  const fake = makeFakeSpawn();
+  let nowMs = Date.UTC(2026, 11, 11, 12, 0, 0);
+  const cpuSec = Object.create(null);
+  const captured = Object.create(null);
+  const ac = new AbortController();
+  const srv = runner.serve(ctx, {
+    pollMs: 25,
+    idleSampleEveryMs: 0,
+    handleSignals: false,
+    signal: ac.signal,
+    spawn: fake.spawn,
+    deps: {
+      nowMs: () => nowMs,
+      pidAlive: (pid) => !!cpuSec[pid],
+      groupAlive: (pgid) => !!cpuSec[pgid],
+      ps: () => {
+        return fake.spawned.map((c) => {
+          if (typeof cpuSec[c.pid] === 'number') captured[c.pid] = cpuSec[c.pid];
+          return {
+            pid: c.pid,
+            ppid: 1,
+            pgid: c.pid,
+            etime: '1:00:00',
+            ageSec: 3600,
+            cpuSec: cpuSec[c.pid],
+            command: 'sleep',
+          };
+        });
+      },
+    },
+  });
+  try {
+    const holder = await runner.submit(
+      ctx,
+      { owner: 'script:idle', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: nowMs, waitMs: 2000 },
+    );
+    cpuSec[holder.pid] = 100;
+    const waiter = await runner.submit(
+      ctx,
+      { owner: 'script:waiter', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
+      { nowMs: nowMs, waitMs: 100 },
+    );
+    assert.strictEqual(waiter.state, 'waiting');
+    await until(() => queueHas(ctx, waiter.id), 3000, 'idle test waiter accepted by the runner');
+    const originalPid = holder.pid;
+    await until(() => captured[holder.pid] === 100, 3000, 'initial cumulative CPU sample');
+
+    nowMs += 15 * 60 * 1000;
+    cpuSec[holder.pid] = 101.9;
+    const demoted = await until(
+      () => {
+        const r = runner.readJob(ctx, holder.id);
+        return r.light ? r : null;
+      },
+      3000,
+      'low group CPU over the configured window demotes in place',
+    );
+    assert.strictEqual(demoted.lightBy, 'idle');
+    assert.ok(demoted.flags['idle-light']);
+    assert.strictEqual(demoted.pid, originalPid);
+    assert.strictEqual(demoted.state, 'running');
+    assert.strictEqual(runner.readJob(ctx, waiter.id).state, 'running', 'demoted group gives its slot to the waiter');
+    const classes = ledger.query(ctx, { job: holder.id, kind: 'job.class' });
+    assert.strictEqual(classes.length, 1);
+    assert.strictEqual(classes[0].result, 'light');
+    assert.strictEqual(classes[0].reason, 'idle');
+
+    nowMs += 60 * 1000;
+    cpuSec[holder.pid] = 104;
+    await until(() => !runner.readJob(ctx, holder.id).light, 3000, 'busy group counts again');
+    const active = runner.readJob(ctx, holder.id);
+    assert.strictEqual(active.pid, originalPid);
+    assert.strictEqual(active.state, 'running');
+    assert.strictEqual(active.lightBy, null);
+    assert.strictEqual(active.flags['idle-light'], undefined);
+    assert.strictEqual(runner.slotsSummary(ctx).used, 2, 'reactivation may temporarily exceed max');
+    assert.strictEqual(ledger.query(ctx, { job: holder.id, kind: 'job.class' }).length, 2);
+  } finally {
+    ac.abort();
+    await srv;
+  }
+});
+
+test('FAB-3651 AC1: a busy group is never demoted and an incomplete or unavailable CPU window stays counted', function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.idleMinutes', 15);
+  config.set(ctx, 'runner.idleCpuSec', 2);
+  const busy = fakeJob(ctx, { pid: 47011, pgid: 47011, parentJob: null });
+  const child = { pid: 47012, ppid: 47011, pgid: 47011, cpuSec: 5, command: 'worker' };
+  let nowMs = Date.UTC(2026, 11, 11, 12, 0, 0);
+  let table = [{ pid: busy.pid, ppid: 1, pgid: busy.pgid, cpuSec: 100, command: 'worker' }, child];
+  const state = {};
+  const opts = { deps: { nowMs: () => nowMs, ps: () => table }, idleSampleEveryMs: 0 };
+
+  runner.checkIdle(ctx, state, opts);
+  nowMs += 16 * 60 * 1000;
+  table[0].cpuSec = 101.9;
+  child.cpuSec = 10;
+  runner.checkIdle(ctx, state, opts);
+  assert.ok(!runner.readJob(ctx, busy.id).light, 'group CPU sums all its processes');
+
+  nowMs += 15 * 60 * 1000;
+  runner.checkIdle(ctx, state, opts);
+  assert.strictEqual(runner.readJob(ctx, busy.id).light, true);
+  nowMs += 15 * 60 * 1000;
+  table[0].cpuSec = 112;
+  runner.checkIdle(ctx, state, opts);
+  assert.strictEqual(runner.readJob(ctx, busy.id).light, false);
+
+  table = [];
+  nowMs += 60 * 60 * 1000;
+  runner.checkIdle(ctx, state, opts);
+  assert.ok(!runner.readJob(ctx, busy.id).light, 'missing CPU evidence never means idle');
+});
+
+test('FAB-3651 AC1: the CPU column of macOS ps (fractional seconds) is read', function () {
+  assert.strictEqual(runner.cpuTimeSec('0:00.01'), 0.01);
+  assert.strictEqual(runner.cpuTimeSec('265:29.33'), 265 * 60 + 29.33);
+  assert.strictEqual(runner.cpuTimeSec('1-02:03:04.50'), (24 + 2) * 3600 + 3 * 60 + 4.5);
+  assert.strictEqual(runner.cpuTimeSec('12:07'), 12 * 60 + 7);
+  assert.strictEqual(runner.cpuTimeSec('n/a'), null);
+  const table = runner.processTable({
+    ps: () =>
+      '  4101     1  4101   01:00:00   265:29.33 /bin/sh -c sleep 600\n  4102  4101  4101   01:00:00     0:00.01 sleep 600\n',
+  });
+  assert.deepStrictEqual(
+    table.map((p) => [p.pid, p.cpuSec, p.command]),
+    [
+      [4101, 265 * 60 + 29.33, '/bin/sh -c sleep 600'],
+      [4102, 0.01, 'sleep 600'],
+    ],
+  );
+});
+
+test('FAB-3651 AC1: sampled every minute like the runner, a waiter is demoted after the window and a slow worker is not', function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'runner.idleMinutes', 15);
+  config.set(ctx, 'runner.idleCpuSec', 2);
+  const waiter = fakeJob(ctx, { pid: 47101, pgid: 47101, parentJob: null });
+  const worker = fakeJob(ctx, { pid: 47201, pgid: 47201, parentJob: null });
+  let nowMs = Date.UTC(2026, 11, 11, 12, 0, 0);
+  const table = [
+    { pid: waiter.pid, ppid: 1, pgid: waiter.pgid, cpuSec: 50, command: 'sleep loop' },
+    { pid: worker.pid, ppid: 1, pgid: worker.pgid, cpuSec: 50, command: 'worker' },
+  ];
+  const state = {};
+  const opts = { deps: { nowMs: () => nowMs, ps: () => table } }; // the runner's own 60 s sampling interval
+  runner.checkIdle(ctx, state, opts);
+  for (let minute = 1; minute <= 14; minute++) {
+    nowMs += 60 * 1000;
+    table[0].cpuSec += 0.1; // 1.5 s over 15 minutes: idle
+    table[1].cpuSec += 0.2; // 3 s over 15 minutes: busy
+    runner.checkIdle(ctx, state, opts);
+    assert.ok(!runner.readJob(ctx, waiter.id).light, 'not demoted before the window is full (minute ' + minute + ')');
+  }
+  nowMs += 60 * 1000;
+  table[0].cpuSec += 0.1;
+  table[1].cpuSec += 0.2;
+  runner.checkIdle(ctx, state, opts);
+  assert.strictEqual(
+    runner.readJob(ctx, waiter.id).light,
+    true,
+    'a 15-minute window of minute samples demotes the waiter',
+  );
+  assert.strictEqual(runner.readJob(ctx, waiter.id).lightBy, 'idle');
+  for (let minute = 1; minute <= 30; minute++) {
+    nowMs += 60 * 1000;
+    table[1].cpuSec += 0.2;
+    runner.checkIdle(ctx, state, opts);
+  }
+  assert.ok(!runner.readJob(ctx, worker.id).light, 'a worker using 3 s per 15 minutes stays counted');
+});

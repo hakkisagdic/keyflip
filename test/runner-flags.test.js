@@ -243,6 +243,8 @@ test('3. owner-gone flags when ownerPid is dead or reused (>5s drift), throttles
     ownerPid: 7001,
     ownerStartedAtMs: ownerStartMs,
     startedAtMs: baseMs,
+    light: false,
+    lightBy: null,
   });
   const psCallsDead = [];
   const kills = [];
@@ -262,8 +264,12 @@ test('3. owner-gone flags when ownerPid is dead or reused (>5s drift), throttles
       },
     },
   );
-  assert.ok(runner.readJob(ctx, deadOwnerJob.id).flags['owner-gone']);
-  assert.strictEqual(runner.readJob(ctx, deadOwnerJob.id).state, 'running');
+  const deadOwnerAfter = runner.readJob(ctx, deadOwnerJob.id);
+  assert.ok(deadOwnerAfter.flags['owner-gone']);
+  assert.strictEqual(deadOwnerAfter.state, 'running');
+  assert.strictEqual(deadOwnerAfter.light, false);
+  assert.strictEqual(deadOwnerAfter.lightBy, null);
+  assert.strictEqual(deadOwnerAfter.flags['idle-light'], undefined);
   assert.deepStrictEqual(kills, []);
   assert.deepStrictEqual(psCallsDead, [], 'does not invoke ps when ownerPid is already dead');
 
@@ -605,6 +611,8 @@ test('8. CLI list/status show FLAG(...) next to state, --json includes flags, an
     tool: 'claude',
     pid: 48001,
     pgid: 48001,
+    light: false,
+    lightBy: null,
     flags: { 'owner-gone': flaggedAt, 'over-ceiling': flaggedAt },
   });
   const j2 = fakeJob(ctx, {
@@ -620,6 +628,7 @@ test('8. CLI list/status show FLAG(...) next to state, --json includes flags, an
   const line1 = listHuman.out.printed.find((l) => l.indexOf(j1.id) !== -1);
   const line2 = listHuman.out.printed.find((l) => l.indexOf(j2.id) !== -1);
   assert.match(line1, /\brunning FLAG\(owner-gone,over-ceiling\)/);
+  assert.match(line1, /starter process gone \(session may live\)/);
   assert.ok(line2.indexOf('FLAG(') === -1);
 
   const statusHuman = runIo();
