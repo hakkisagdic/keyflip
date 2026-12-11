@@ -715,35 +715,35 @@ test('park, unpark, parked --json round trip and pools --json parked state', asy
 
 test('park --detect: matches built-in and literal custom patterns, exits 1 on miss, never leaks stdin', async (t) => {
   const ctx = ctxFor(t);
-  const secretSentinel = 'UNIQUE-SECRET-STDIN-SENTINEL-98765';
+  const stdinMarker = 'unique-stdin-marker-98765';
 
   // Unrelated text -> exits 1, no parked.json or ledger written
-  const miss = runCliPools(ctx, ['park', 'copilot', '--detect', '--by', 'script:runner'], 'all ok\n' + secretSentinel);
+  const miss = runCliPools(ctx, ['park', 'copilot', '--detect', '--by', 'script:runner'], 'all ok\n' + stdinMarker);
   assert.strictEqual(miss.status, 1);
   assert.strictEqual(fs.existsSync(pools.parkedPathForTest(ctx)), false);
   assert.strictEqual(ledger.query(ctx, { kind: 'pool' }).length, 0);
-  assert.strictEqual(miss.stdout.indexOf(secretSentinel), -1);
-  assert.strictEqual(miss.stderr.indexOf(secretSentinel), -1);
+  assert.strictEqual(miss.stdout.indexOf(stdinMarker), -1);
+  assert.strictEqual(miss.stderr.indexOf(stdinMarker), -1);
 
   // Matching text -> parks copilot until next monthly reset, exits 0, never stores/prints stdin
   const hit = runCliPools(
     ctx,
     ['park', 'copilot', '--detect', '--by', 'script:runner'],
-    'Error: You have exceeded your monthly quota for ' + secretSentinel,
+    'Error: You have exceeded your monthly quota for ' + stdinMarker,
   );
   assert.strictEqual(hit.status, 0, hit.stderr);
-  assert.strictEqual(hit.stdout.indexOf(secretSentinel), -1);
-  assert.strictEqual(hit.stderr.indexOf(secretSentinel), -1);
+  assert.strictEqual(hit.stdout.indexOf(stdinMarker), -1);
+  assert.strictEqual(hit.stderr.indexOf(stdinMarker), -1);
 
   const parkedRaw = fs.readFileSync(pools.parkedPathForTest(ctx), 'utf8');
-  assert.strictEqual(parkedRaw.indexOf(secretSentinel), -1);
+  assert.strictEqual(parkedRaw.indexOf(stdinMarker), -1);
   const parkedDoc = JSON.parse(parkedRaw);
   assert.ok(parkedDoc.copilot);
   assert.strictEqual(parkedDoc.copilot.reason, 'pattern 0');
 
   const ledgerFiles = fs.readdirSync(ledger.ledgerDir(ctx));
   const ledgerRaw = ledgerFiles.map((f) => fs.readFileSync(path.join(ledger.ledgerDir(ctx), f), 'utf8')).join('');
-  assert.strictEqual(ledgerRaw.indexOf(secretSentinel), -1);
+  assert.strictEqual(ledgerRaw.indexOf(stdinMarker), -1);
   const evs = ledger.query(ctx, { kind: 'pool.parked' });
   assert.strictEqual(evs.length, 1);
   assert.match(evs[0].reason, /cause=pattern 0$/);
