@@ -128,6 +128,7 @@ import * as _exceptions from './exceptions.js';
 import * as _runnermcp from './runnermcp.js';
 import * as _pools from './pools.js';
 import * as _switchgate from './switchgate.js';
+import * as _mcpstale from './mcpstale.js';
 
 // Mutating tools all gate on confirm:true — the agent must ask the user first.
 function needConfirm(args) {
@@ -161,6 +162,27 @@ try {
   VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 } catch (e) {
   /* ignore */
+}
+
+const MODULE_STARTED_AT_MS = Date.now();
+let _defaultStaleTracker = null;
+
+function readStaleMode(ctx) {
+  try {
+    return _config.get(ctx, 'mcp.staleCode');
+  } catch {
+    return 'refuse';
+  }
+}
+
+function getDefaultTracker(disabled) {
+  if (!_defaultStaleTracker) {
+    _defaultStaleTracker = _mcpstale.createTracker({
+      disabled: !!disabled,
+      startedAtMs: MODULE_STARTED_AT_MS,
+    });
+  }
+  return _defaultStaleTracker;
 }
 
 // ---- tool implementations ----------------------------------------------------
@@ -380,10 +402,10 @@ const TOOLS = [
     name: 'keyflip_status',
     title: 'Active Claude account',
     description:
-      'Which Claude account is active on each surface (Claude Code CLI and the desktop app). The CLI account is identified by its live token (identitySource token-cache / token-match / token-profile); the ~/.claude.json label is only a fallback (identitySource label), and labelMismatch=true means the label names another account. Read-only.',
+      'Which Claude account is active on each surface (Claude Code CLI and the desktop app), plus `mcpServer` ({ startedAt, stale, staleSince }) freshness metadata. The CLI account is identified by its live token (identitySource token-cache / token-match / token-profile); the ~/.claude.json label is only a fallback (identitySource label), and labelMismatch=true means the label names another account. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-    run: async function (ctx) {
+    run: async function (ctx, _args, deps) {
       const appName = ctx.appDataDir ? appauth.activeProfileName(ctx) : null;
       // The CLI account is the one the live TOKEN belongs to; the ~/.claude.json label is a fallback.
       let id = null;
@@ -394,6 +416,9 @@ const TOOLS = [
       }
       const email = (id && id.email) || core.currentEmail(ctx) || null;
       const tok = oauth.tokenStatusForAccount(ctx, (id && id.name) || null, { isLive: true });
+      const mode = readStaleMode(ctx);
+      const tracker = (deps && deps.staleTracker) || getDefaultTracker(mode === 'off');
+      const mcpServer = tracker.status(mode);
       return {
         cli: email
           ? {
@@ -412,6 +437,11 @@ const TOOLS = [
         tokenKind: tok.tokenKind,
         lastRefresh: tok.lastRefresh,
         app: appName ? { name: appName, email: profiles.email(ctx.configDir, appName) || null } : null,
+        mcpServer: {
+          startedAt: mcpServer.startedAt,
+          stale: mcpServer.stale,
+          staleSince: mcpServer.staleSince,
+        },
       };
     },
   },
@@ -7419,7 +7449,7 @@ function toolDescriptor(t) {
   };
 }
 
-async function handle(ctx, msg) {
+async function handle(ctx, msg, opts) {
   // A message without an id is a NOTIFICATION — the spec forbids replying to it,
   // whatever its method. Process nothing that needs a response and stay silent.
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
@@ -7461,17 +7491,34 @@ async function handle(ctx, msg) {
         return t.name === params.name;
       })[0];
       if (!tool) return rpcError(-32602, 'unknown tool: ' + params.name);
+      const staleMode = readStaleMode(ctx);
+      const tracker = (opts && opts.staleTracker) || getDefaultTracker(staleMode === 'off');
+      const staleState = tracker.check(staleMode);
+      const notice = staleState.stale ? _mcpstale.staleNotice(staleState.startedAt) : null;
+      if (notice && staleMode !== 'warn' && _mcpstale.isConvTextTool(tool.name)) {
+        return respond({
+          content: [{ type: 'text', text: notice }],
+          isError: true,
+        });
+      }
       try {
         // Paywall gate (NO-OP unless KEYFLIP_LICENSING is enabled): map the tool to its tier + block if insufficient.
         _license.requireForName(ctx, tool.name);
-        const result = await tool.run(ctx, params.arguments || {});
+        const result =
+          tool.name === 'keyflip_status'
+            ? await tool.run(ctx, params.arguments || {}, { staleTracker: tracker })
+            : await tool.run(ctx, params.arguments || {});
+        const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];
+        if (notice) content.unshift({ type: 'text', text: notice });
         return respond({
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          content: content,
           structuredContent: result,
           isError: false,
         });
       } catch (e) {
-        return respond({ content: [{ type: 'text', text: (e && e.message) || String(e) }], isError: true });
+        const content = [{ type: 'text', text: (e && e.message) || String(e) }];
+        if (notice) content.unshift({ type: 'text', text: notice });
+        return respond({ content: content, isError: true });
       }
     }
     default:
@@ -7482,18 +7529,18 @@ async function handle(ctx, msg) {
 // Process one parsed message (or a JSON-RPC batch array) and return the response
 // to write, or null when there is nothing to send (all-notification batch, or a
 // lone notification).
-async function handleEnvelope(ctx, parsed) {
+async function handleEnvelope(ctx, parsed, opts) {
   if (Array.isArray(parsed)) {
     if (!parsed.length)
       return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request (empty batch)' } };
     const responses = [];
     for (let i = 0; i < parsed.length; i++) {
-      const r = await handle(ctx, parsed[i]);
+      const r = await handle(ctx, parsed[i], opts);
       if (r) responses.push(r);
     }
     return responses.length ? responses : null;
   }
-  return handle(ctx, parsed);
+  return handle(ctx, parsed, opts);
 }
 
 // Newline-delimited JSON-RPC over stdio (the MCP stdio transport). Requests are
@@ -7504,6 +7551,17 @@ function serve(ctx, io) {
   io = io || {};
   const input = io.input || process.stdin;
   const output = io.output || process.stdout;
+  const initMode = readStaleMode(ctx);
+  const staleTracker =
+    io.staleTracker ||
+    _mcpstale.createTracker({
+      disabled: initMode === 'off',
+      rootDir: io.codeRoot,
+      nowMs: io.nowMs,
+      intervalMs: io.staleIntervalMs,
+      fs: io.fs,
+    });
+  const callOpts = { staleTracker: staleTracker };
   const rl = readline.createInterface({ input: input, terminal: false });
   let chain = Promise.resolve();
   // Safe write: a broken stdout must not throw into the queue and poison it.
@@ -7529,7 +7587,7 @@ function serve(ctx, io) {
     // chain always resolves — one failing request can never silently stall the rest.
     chain = chain
       .then(function () {
-        return Promise.resolve(handleEnvelope(ctx, parsed))
+        return Promise.resolve(handleEnvelope(ctx, parsed, callOpts))
           .then(function (res) {
             if (res) send(res);
           })

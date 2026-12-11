@@ -31,8 +31,9 @@ function sleep(ms) {
     setTimeout(r, ms);
   });
 }
+// Deadlines scale with the machine's load (FAB-3681): in a full gate beside other suites a 20 s wait ran out.
 async function until(fn, ms, what) {
-  const end = Date.now() + (ms || 5000);
+  const end = Date.now() + (ms || 5000) * slow();
   for (;;) {
     const v = fn();
     if (v) return v;
@@ -2149,12 +2150,26 @@ test('FAB-3662: priority ordering (high > normal > low) with FIFO tie-breaking a
     );
     const jHigh1 = await runner.submit(
       ctx,
-      { owner: 'script:high1', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'high', reason: 'urgent batch 1', env: {} },
+      {
+        owner: 'script:high1',
+        cmd: ['sleep', '60'],
+        cwd: ctx.home,
+        priority: 'high',
+        reason: 'urgent batch 1',
+        env: {},
+      },
       { nowMs: t0 + 40 },
     );
     const jHigh2 = await runner.submit(
       ctx,
-      { owner: 'script:high2', cmd: ['sleep', '60'], cwd: ctx.home, priority: 'high', reason: 'urgent batch 2', env: {} },
+      {
+        owner: 'script:high2',
+        cmd: ['sleep', '60'],
+        cwd: ctx.home,
+        priority: 'high',
+        reason: 'urgent batch 2',
+        env: {},
+      },
       { nowMs: t0 + 50 },
     );
 

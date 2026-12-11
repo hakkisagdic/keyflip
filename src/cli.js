@@ -4498,6 +4498,7 @@ async function cmdMcp(ctx, rest) {
     print('plane (fleet_status/switch/send_account/collect/keys/trust), other-agent memory (agents),');
     print('diagnostics (doctor/usage_history), backup, skills, and the failover proxy.');
     print('Mutating tools require confirm=true — the agent is instructed to ask the user first.');
+    print('Stale-code guard: keyflip config set mcp.staleCode refuse|warn|off (default refuse).');
     return;
   }
   logmod.log('mcp server started');
