@@ -39,11 +39,7 @@ function safeId(id) {
 // stays useful). Every SECRET_PATTERN is applied globally; the redaction placeholder itself matches
 // none of them, so it is stable under re-runs.
 function redactText(s) {
-  let out = String(s == null ? '' : s);
-  secretscan.SECRET_PATTERNS.forEach(function (p) {
-    out = out.replace(new RegExp(p.re.source, 'g'), secretscan.REDACTED);
-  });
-  return out;
+  return secretscan.redactShapes(s).text;
 }
 
 // Deep-redact an arbitrary (tool-supplied) value: credential-keyed values are dropped, string

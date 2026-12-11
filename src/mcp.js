@@ -2260,6 +2260,14 @@ const TOOLS = [
           description:
             'Force a one-time profanity masking pass over every existing chunk, re-embedding only changed chunks.',
         },
+        rescrub: {
+          type: 'boolean',
+          description: 'Re-mask secrets in existing main and raw chunk files and drop changed vectors.',
+        },
+        dry_run: {
+          type: 'boolean',
+          description: 'With rescrub=true, count affected files and secrets without writing anything.',
+        },
         app: { type: 'string', description: 'Comma-separated app ids for a partial build.' },
         limit_sources: { type: 'integer', description: 'Parse at most N sources (quick slice).' },
         embed_pause_ms: { type: 'integer', description: 'Milliseconds to pause between embedding batches (0..60000).' },
@@ -2273,6 +2281,9 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
+      if (args.rescrub) {
+        return await _convindex.rescrub(ctx, { dryRun: !!args.dry_run });
+      }
       const f = convFilters(args);
       const ls = Number(args.limit_sources) || null;
       const pauseMs =
@@ -2322,6 +2333,7 @@ const TOOLS = [
         profanityModel: report.profanityModel,
         profanityMasked: report.profanityMasked || 0,
         profanityModelMasked: report.profanityModelMasked || 0,
+        secretsMasked: report.secretsMasked || 0,
         errors: (report.errors || []).slice(0, 5),
         // Degraded reads: a store that yielded chats but whose newest writes could not be replayed.
         // Kept apart from `errors` (sources that cost conversations) so an agent can tell the two.

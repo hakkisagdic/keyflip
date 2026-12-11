@@ -124,7 +124,10 @@ test('FAB-3634 config schema validates conv.embed* / conv.searchSpace / conv.que
   assert.strictEqual(config.get(ctx, 'conv.searchSpace'), 'auto');
   assert.strictEqual(config.get(ctx, 'conv.queryInstruction'), '');
 
-  assert.strictEqual(config.set(ctx, 'conv.embedUrl', 'http://127.0.0.1:11435/api/embed'), 'http://127.0.0.1:11435/api/embed');
+  assert.strictEqual(
+    config.set(ctx, 'conv.embedUrl', 'http://127.0.0.1:11435/api/embed'),
+    'http://127.0.0.1:11435/api/embed',
+  );
   assert.strictEqual(config.set(ctx, 'conv.embedModel', 'Qwen/Qwen3-VL-Embedding-8B'), 'Qwen/Qwen3-VL-Embedding-8B');
   assert.strictEqual(config.set(ctx, 'conv.embedDims', '1024'), 1024);
   assert.strictEqual(config.set(ctx, 'conv.embedDims', '32'), 32);
@@ -325,9 +328,27 @@ test('FAB-3634 non-legacy space writes spaces/<hash16>/ (main .f32 + raw .f16), 
 
 test('FAB-3634 auto search picks legacy until new space covers more, query payload matches chosen space, going back restores legacy', async function () {
   const ctx = ctxFor();
-  writeClaude(ctx, 'c1', [{ type: 'user', timestamp: '2026-10-01T10:00:00Z', message: { role: 'user', content: 'Topic apple orchard pruning.' } }]);
-  writeClaude(ctx, 'c2', [{ type: 'user', timestamp: '2026-10-02T10:00:00Z', message: { role: 'user', content: 'Topic banana bread recipe.' } }]);
-  writeClaude(ctx, 'c3', [{ type: 'user', timestamp: '2026-10-03T10:00:00Z', message: { role: 'user', content: 'Topic cherry blossom festival.' } }]);
+  writeClaude(ctx, 'c1', [
+    {
+      type: 'user',
+      timestamp: '2026-10-01T10:00:00Z',
+      message: { role: 'user', content: 'Topic apple orchard pruning.' },
+    },
+  ]);
+  writeClaude(ctx, 'c2', [
+    {
+      type: 'user',
+      timestamp: '2026-10-02T10:00:00Z',
+      message: { role: 'user', content: 'Topic banana bread recipe.' },
+    },
+  ]);
+  writeClaude(ctx, 'c3', [
+    {
+      type: 'user',
+      timestamp: '2026-10-03T10:00:00Z',
+      message: { role: 'user', content: 'Topic cherry blossom festival.' },
+    },
+  ]);
 
   const calls = [];
   const stubPost = async function (url, body) {
@@ -389,7 +410,13 @@ test('FAB-3634 auto search picks legacy until new space covers more, query paylo
   assert.deepStrictEqual(rTie.space, { model: 'bge-m3', dims: 8 });
 
   // Add 4th chat and embed ONLY in Qwen3-VL -> 4 > 3 -> auto switches to Qwen3-VL!
-  writeClaude(ctx, 'c4', [{ type: 'user', timestamp: '2026-10-04T10:00:00Z', message: { role: 'user', content: 'Topic quasar nebula astronomy.' } }]);
+  writeClaude(ctx, 'c4', [
+    {
+      type: 'user',
+      timestamp: '2026-10-04T10:00:00Z',
+      message: { role: 'user', content: 'Topic quasar nebula astronomy.' },
+    },
+  ]);
   await convindex.build(ctx, { embed: true, post: stubPost });
 
   calls.length = 0;
@@ -437,8 +464,20 @@ test('FAB-3634 auto search picks legacy until new space covers more, query paylo
 test('FAB-3634 status JSON, rate/ETA per space, CLI --spaces / search / context, and MCP tools', async function () {
   const http = await import('http');
   const ctx = ctxFor();
-  writeClaude(ctx, 's1', [{ type: 'user', timestamp: '2026-10-01T10:00:00Z', message: { role: 'user', content: 'Kubernetes rollout strategy canary.' } }]);
-  writeClaude(ctx, 's2', [{ type: 'user', timestamp: '2026-10-02T10:00:00Z', message: { role: 'user', content: 'Postgres vacuum autovacuum tuning.' } }]);
+  writeClaude(ctx, 's1', [
+    {
+      type: 'user',
+      timestamp: '2026-10-01T10:00:00Z',
+      message: { role: 'user', content: 'Kubernetes rollout strategy canary.' },
+    },
+  ]);
+  writeClaude(ctx, 's2', [
+    {
+      type: 'user',
+      timestamp: '2026-10-02T10:00:00Z',
+      message: { role: 'user', content: 'Postgres vacuum autovacuum tuning.' },
+    },
+  ]);
 
   const server = http.createServer((req, res) => {
     let body = '';

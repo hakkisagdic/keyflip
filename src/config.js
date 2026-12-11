@@ -314,6 +314,25 @@ SCHEMA['conv.embedPauseMs'] = {
   max: 60000,
   help: 'Milliseconds to pause after each embedding batch so a shared GPU is not starved (0 = no pause).',
 };
+SCHEMA['conv.embedCheckpointSources'] = {
+  type: 'int',
+  default: 200,
+  min: 1,
+  max: 100000,
+  help: 'Embedded conversations between two meta.json checkpoints of an embedding run (the end of a run always writes).',
+};
+SCHEMA['conv.embedCheckpointSec'] = {
+  type: 'int',
+  default: 300,
+  min: 1,
+  max: 3600,
+  help: 'Seconds between two meta.json checkpoints of an embedding run, counted from the end of the last write. A killed run re-embeds at most this much.',
+};
+SCHEMA['conv.rawWaitsForMain'] = {
+  type: 'bool',
+  default: true,
+  help: 'Raw-layer embedding waits until the main layer has no pending chunks (off = both layers embed at the same time).',
+};
 SCHEMA['conv.embedBatch'] = {
   type: 'int',
   default: 8,
@@ -856,9 +875,7 @@ function coerce(schema, raw) {
     const n = parseInt(t, 10);
     if (!Number.isSafeInteger(n)) throw new Error("integer out of range: '" + s + "'");
     if (typeof schema.min === 'number' && n < schema.min && !(schema.allowZero && n === 0))
-      throw new Error(
-        (schema.allowZero ? 'must be 0 or >= ' : 'must be >= ') + schema.min + ' (got ' + n + ')',
-      );
+      throw new Error((schema.allowZero ? 'must be 0 or >= ' : 'must be >= ') + schema.min + ' (got ' + n + ')');
     if (typeof schema.max === 'number' && n > schema.max)
       throw new Error('must be <= ' + schema.max + ' (got ' + n + ')');
     return n;
@@ -869,9 +886,7 @@ function coerce(schema, raw) {
     const n = Number(t);
     if (!Number.isFinite(n)) throw new Error("number out of range: '" + s + "'");
     if (typeof schema.min === 'number' && n < schema.min && !(schema.allowZero && n === 0))
-      throw new Error(
-        (schema.allowZero ? 'must be 0 or >= ' : 'must be >= ') + schema.min + ' (got ' + n + ')',
-      );
+      throw new Error((schema.allowZero ? 'must be 0 or >= ' : 'must be >= ') + schema.min + ' (got ' + n + ')');
     if (typeof schema.max === 'number' && n > schema.max)
       throw new Error('must be <= ' + schema.max + ' (got ' + n + ')');
     return n;
