@@ -70,6 +70,8 @@ const SUBCOMMANDS = [
   'logs',
   'wait',
   'stop',
+  'light',
+  'unlight',
   'list',
   'prio',
   'critical',
@@ -89,6 +91,7 @@ const ARCHIVE_INTERVAL_MS = 60 * 60 * 1000;
 const FLAG_CHECK_INTERVAL_MS = 60 * 1000;
 const OWNER_ETIME_INTERVAL_MS = 10 * 60 * 1000;
 const OWNER_REUSE_DRIFT_MS = 5000;
+const IDLE_SAMPLE_INTERVAL_MS = 60 * 1000;
 const ORPHAN_IDLE_CPU_SEC = 5;
 const WRAPPER_SHELL = '/bin/sh';
 const WRAPPER_ARG0 = 'keyflip-job';
@@ -520,6 +523,158 @@ function countsAgainstCeiling(rec) {
   return !!rec && !rec.light && !rec.parentJob;
 }
 
+function idleSettings(ctx) {
+  let minutes = 15;
+  let cpuSec = 2;
+  try {
+    const m = _config.get(ctx, 'runner.idleMinutes');
+    if (typeof m === 'number' && Number.isFinite(m) && m > 0) minutes = m;
+  } catch {
+    /* defaults make a corrupt config explicit in name/value but never disable accounting */
+  }
+  try {
+    const c = _config.get(ctx, 'runner.idleCpuSec');
+    if (typeof c === 'number' && Number.isFinite(c) && c >= 0) cpuSec = c;
+  } catch {
+    /* same conservative window; no process is stopped either way */
+  }
+  return { minutes: minutes, cpuSec: cpuSec, windowMs: minutes * 60 * 1000 };
+}
+
+function groupCpuOf(table, rec) {
+  let total = 0;
+  let members = 0;
+  for (let i = 0; i < table.length; i++) {
+    const p = table[i];
+    if (rec.pgid ? p.pgid === rec.pgid : p.pid === rec.pid) {
+      if (!(typeof p.cpuSec === 'number' && Number.isFinite(p.cpuSec) && p.cpuSec >= 0)) return null;
+      members++;
+      total += p.cpuSec;
+    }
+  }
+  return members ? { total: total, members: members } : null;
+}
+
+function flagIdleLight(rec, deps) {
+  const flags = rec.flags && typeof rec.flags === 'object' && !Array.isArray(rec.flags) ? rec.flags : {};
+  flags['idle-light'] = new Date(nowMsOf(deps)).toISOString();
+  rec.flags = flags;
+}
+
+function reclassRunning(ctx, id, light, by, deps) {
+  let rec = null;
+  let changed = false;
+  try {
+    rec = updateJob(ctx, id, function (r) {
+      if (r.state !== 'running' || !!r.light === light) return r;
+      r.light = light;
+      r.lightBy = by;
+      if (by === 'idle') flagIdleLight(r, deps);
+      else if (r.flags && typeof r.flags === 'object' && !Array.isArray(r.flags)) delete r.flags['idle-light'];
+      changed = true;
+      return r;
+    });
+  } catch {
+    return null;
+  }
+  if (!rec || !changed) return rec;
+  ledgerJob(ctx, 'job.class', rec, { result: light ? 'light' : 'counted', reason: by }, optsForLedger(deps));
+  return rec;
+}
+
+function optsForLedger(deps) {
+  return deps ? { nowMs: nowMsOf(deps) } : undefined;
+}
+
+function checkIdle(ctx, state, opts) {
+  opts = opts || {};
+  const deps = opts.deps || {};
+  const nowMs = nowMsOf(deps);
+  if (typeof state.lastIdleAt === 'number' && nowMs >= state.lastIdleAt) {
+    const everyMs =
+      typeof opts.idleSampleEveryMs === 'number' && opts.idleSampleEveryMs >= 0
+        ? opts.idleSampleEveryMs
+        : IDLE_SAMPLE_INTERVAL_MS;
+    if (nowMs - state.lastIdleAt < everyMs) return { demoted: 0, counted: 0 };
+  }
+  state.lastIdleAt = nowMs;
+  if (!state.idle) state.idle = Object.create(null);
+  let running;
+  let table;
+  try {
+    running = allJobs(ctx).filter(function (r) {
+      return r.state === 'running';
+    });
+    table = processTable(deps);
+  } catch {
+    return { demoted: 0, counted: 0 };
+  }
+  const activeIds = Object.create(null);
+  const settings = idleSettings(ctx);
+  let demoted = 0;
+  let counted = 0;
+  for (let i = 0; i < running.length; i++) {
+    const rec = running[i];
+    activeIds[rec.id] = true;
+    // Only an automatic idle classification may be reversed automatically. --light, a pattern and a
+    // manual `run light` are explicit scheduling decisions; measuring them must never undo them.
+    if (rec.parentJob || (rec.light && rec.lightBy !== 'idle')) {
+      delete state.idle[rec.id];
+      continue;
+    }
+    const groupCpu = groupCpuOf(table, rec);
+    let sample = state.idle[rec.id];
+    if (!groupCpu) {
+      // No evidence is not an idle waiter. Keep the baseline: a brief ps failure must not become a
+      // CPU burst later, or erase a long low-CPU interval before it.
+      continue;
+    }
+    const cpuSec = groupCpu.total;
+    if (
+      sample &&
+      (cpuSec < sample.cpuSec ||
+        sample.pid !== rec.pid ||
+        sample.pgid !== rec.pgid ||
+        sample.members !== groupCpu.members)
+    )
+      sample = null;
+    // The baseline is the start of the current window: it is kept across the minute-by-minute passes until the
+    // window is full or the group used more than the threshold, so a 15-minute window is measured over 15
+    // minutes and not over the last pass alone.
+    const fresh = { pid: rec.pid, pgid: rec.pgid, members: groupCpu.members, atMs: nowMs, cpuSec: cpuSec };
+    if (!sample) {
+      state.idle[rec.id] = fresh;
+      continue;
+    }
+    const elapsedMs = nowMs - sample.atMs;
+    const usedSec = cpuSec - sample.cpuSec;
+    if (usedSec < 0 || elapsedMs < 0) {
+      state.idle[rec.id] = fresh;
+      continue;
+    }
+    if (rec.light) {
+      // idle-light: counted again as soon as it used more than the threshold within one window
+      if (usedSec > settings.cpuSec) {
+        const changed = reclassRunning(ctx, rec.id, false, null, deps);
+        if (changed && !changed.light) counted++;
+        state.idle[rec.id] = fresh;
+      } else if (elapsedMs >= settings.windowMs) {
+        state.idle[rec.id] = fresh;
+      }
+    } else if (usedSec >= settings.cpuSec) {
+      state.idle[rec.id] = fresh; // busy in this window: a new window starts now
+    } else if (elapsedMs >= settings.windowMs) {
+      const changed = reclassRunning(ctx, rec.id, true, 'idle', deps);
+      if (changed && changed.light) demoted++;
+      state.idle[rec.id] = fresh;
+    }
+  }
+  Object.keys(state.idle).forEach(function (id) {
+    if (!activeIds[id]) delete state.idle[id];
+  });
+  return { demoted: demoted, counted: counted };
+}
+
 function resolveParentJob(ctx, req, rec) {
   if (rec && rec.parentJob) return rec.parentJob;
   const raw = req && req.env && typeof req.env.KEYFLIP_JOB_ID === 'string' ? req.env.KEYFLIP_JOB_ID.trim() : '';
@@ -778,8 +933,8 @@ function etimeSec(s) {
   );
 }
 
-// The process table: [{ pid, ppid, pgid, etime, ageSec, command }]. deps.ps may hand in the raw text
-// (tests) or a ready array.
+// The process table: [{ pid, ppid, pgid, etime, ageSec, cpuSec, command }]. deps.ps may hand in the raw
+// text (tests) or a ready array. CPU time is cumulative user + system seconds of the process.
 function processTable(deps) {
   deps = deps || {};
   let text;
@@ -791,7 +946,7 @@ function processTable(deps) {
   } else if (typeof deps.ps === 'string') {
     text = deps.ps;
   } else {
-    const r = (deps.run || execRun)('ps', ['-axww', '-o', 'pid=,ppid=,pgid=,etime=,command=']);
+    const r = (deps.run || execRun)('ps', ['-axww', '-o', 'pid=,ppid=,pgid=,etime=,time=,command=']);
     text = r && r.code === 0 ? r.stdout : '';
   }
   return parsePs(text);
@@ -802,7 +957,8 @@ function parsePs(text) {
   String(text || '')
     .split('\n')
     .forEach(function (line) {
-      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+      // The CPU column is optional: text handed in through deps.ps may carry only pid, ppid, pgid, etime, command.
+      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(?:((?:\d+-)?(?:\d+:)?\d+:\d+(?:\.\d+)?)\s+)?(.*)$/.exec(line);
       if (!m) return;
       out.push({
         pid: parseInt(m[1], 10),
@@ -810,7 +966,8 @@ function parsePs(text) {
         pgid: parseInt(m[3], 10),
         etime: m[4],
         ageSec: etimeSec(m[4]),
-        command: m[5],
+        cpuSec: m[5] ? cpuTimeSec(m[5]) : null,
+        command: m[6],
       });
     });
   return out;
@@ -1003,6 +1160,7 @@ function serve(ctx, opts) {
   const adopted = {}; // id -> true (live jobs from an earlier runner; only liveness is known)
   const lastCritical = {}; // id -> bool, lock-driven transitions
   const flagState = { lastChecked: {}, lastOwnerEtime: {}, orphan: {} };
+  const idleState = {};
 
   function finish(id, code, signal, extra) {
     let rec = null;
@@ -1398,6 +1556,13 @@ function serve(ctx, opts) {
     let drainSoon = false;
     const tick = function () {
       const isSlow = ticks++ % slowEvery === 0;
+      try {
+        // A demoted (or re-counted) group changes the slot count: drain on this tick, not the next slow one.
+        const idle = checkIdle(ctx, idleState, opts);
+        if (idle && (idle.demoted || idle.counted)) queueDirty = true;
+      } catch {
+        /* an unreadable process table or config never stops the runner */
+      }
       if (isSlow) watchAdopted();
       if (isSlow || queueDirty) drainQueue();
       if (!isSlow) return;
@@ -2681,6 +2846,16 @@ async function checkFlags(ctx, state, opts) {
   return { checked: checked, flagged: flagged };
 }
 
+function setLight(ctx, id, light, deps) {
+  const current = readJob(ctx, checkId(id));
+  if (!current) throw new Error('no such job: ' + id);
+  if (current.state !== 'running') throw new Error('job ' + id + ' is not running (' + current.state + ')');
+  const rec = reclassRunning(ctx, id, !!light, light ? 'manual' : null, deps);
+  if (!rec || rec.state !== 'running')
+    throw new Error('job ' + id + ' ended while its class was being changed; nothing was restarted');
+  return rec;
+}
+
 // `critical enter|leave` — the job says it is (no longer) inside a section a switch must not cut.
 function critical(ctx, id, enter) {
   checkId(id);
@@ -2993,10 +3168,12 @@ export {
   findOwnerProcess,
   resolveMaxRunMs,
   checkFlags,
-  cpuTimeSec,
+  checkIdle,
+  setLight,
   parsePsCpu,
   processTable,
   etimeSec,
+  cpuTimeSec,
   criticalOf,
   lockHeldBy,
   readJob,
