@@ -93,6 +93,7 @@ test('watch keeps the total across a rolled window; readPools only reads', async
       codex: async () => [],
       keysmith: async () => [],
       qoder: async () => [],
+      copilot: async () => [],
       recorded: async () => [],
     },
   });
@@ -118,7 +119,16 @@ test('a corrupt file is set aside once and watch still returns', async (t) => {
   const none = async () => [];
   const w = await pools.watch(ctx, {
     nowMs: T0,
-    readers: { claude: async () => [row({ used: 40 })], agy: none, kiro: none, codex: none, keysmith: none, qoder: none, recorded: none },
+    readers: {
+      claude: async () => [row({ used: 40 })],
+      agy: none,
+      kiro: none,
+      codex: none,
+      keysmith: none,
+      qoder: none,
+      copilot: none,
+      recorded: none,
+    },
   });
   assert.ok(w.snapshot);
   assert.strictEqual(fs.readFileSync(file(ctx) + '.bad', 'utf8'), '{not json');

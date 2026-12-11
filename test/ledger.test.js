@@ -223,3 +223,41 @@ test('a CLI capture is one account.capture and a CLI switch one switch.swap, wit
   );
   assertNoSecrets(ledgerText(ctx));
 });
+
+test('pool.parked and pool.reset are valid ledger kinds and append cleanly', function () {
+  const ctx = makeCtx();
+  assert.ok(ledger.KINDS.indexOf('pool.parked') !== -1, 'pool.parked in KINDS');
+  assert.ok(ledger.KINDS.indexOf('pool.reset') !== -1, 'pool.reset in KINDS');
+  const parked = ledger.append(
+    ctx,
+    {
+      kind: 'pool.parked',
+      tool: 'copilot',
+      account: null,
+      owner: 'script:worker',
+      result: 'parked',
+      reason: 'until=2027-01-01T00:00:00.000Z cause=pattern 0',
+    },
+    { nowMs: T0 },
+  );
+  const reset = ledger.append(
+    ctx,
+    {
+      kind: 'pool.reset',
+      tool: 'copilot',
+      account: null,
+      owner: 'script:worker',
+      result: 'expired',
+      reason: 'until=2027-01-01T00:00:00.000Z cause=expired',
+    },
+    { nowMs: T0 + 1000 },
+  );
+  assert.ok(parked && reset);
+  const evs = ledger.query(ctx, { kind: 'pool' });
+  assert.deepStrictEqual(
+    evs.map(function (e) {
+      return e.kind + ':' + e.result;
+    }),
+    ['pool.parked:parked', 'pool.reset:expired'],
+  );
+});

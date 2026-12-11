@@ -167,13 +167,19 @@ class CoreMLBackend:
         seqs = set()
         batches = set()
         for inp in spec.description.input:
-            if inp.name == "input_ids" and inp.type.multiArrayType.enumeratedShapes.shapes:
-                for sh in inp.type.multiArrayType.enumeratedShapes.shapes:
+            if inp.name != "input_ids":
+                continue
+            mat = inp.type.multiArrayType
+            if mat.enumeratedShapes.shapes:
+                for sh in mat.enumeratedShapes.shapes:
                     if len(sh.shape) == 2:
                         batches.add(int(sh.shape[0]))
                         seqs.add(int(sh.shape[1]))
+            elif len(mat.shape) == 2:
+                batches.add(int(mat.shape[0]))
+                seqs.add(int(mat.shape[1]))
         if not seqs or not batches:
-            return [128, 256, 512], [1, 8]
+            return [512], [8]
         return sorted(seqs), sorted(batches)
 
     def tokenize(self, text):
@@ -220,8 +226,18 @@ class FakeBackend:
         return toks
 
     def predict_batch(self, batch_ids, seq_len, batch_size):
+        assert seq_len in self.seq_lengths, f"unexpected seq_len {seq_len}"
+        assert batch_size in self.batch_sizes, f"unexpected batch_size {batch_size}"
+        assert 1 <= len(batch_ids) <= batch_size, f"invalid batch count {len(batch_ids)} for {batch_size}"
         with self._lock:
-            self.calls.append({"count": len(batch_ids), "seq_len": seq_len, "batch_size": batch_size})
+            self.calls.append(
+                {
+                    "count": len(batch_ids),
+                    "seq_len": seq_len,
+                    "batch_size": batch_size,
+                    "padded_rows": batch_size - len(batch_ids),
+                }
+            )
         out = []
         for ids in batch_ids:
             raw = [0.0] * self.dims
@@ -361,6 +377,7 @@ class EmbedRequestHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "model": svc.model_name,
                 "seq_lengths": svc.backend.seq_lengths,
+                "batch_sizes": svc.backend.batch_sizes,
                 "max_seq_len": svc.backend.max_seq_len,
                 "held": bool(any_hold_file(svc.hold_files)),
             },
@@ -555,7 +572,85 @@ def run_self_test():
         lock3.acquire(port=0)
         lock3.release()
 
-    print("self-test passed: HTTP shape, fallback forwarding, single-instance lock/port, hold-file pause/resume, log privacy")
+        # Test 6: Fixed (8, 512) model serving with padding rows and untruncated >512 fallback.
+        fixed_fb_calls = []
+
+        class FixedFallbackHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                fixed_fb_calls.append(body)
+                embs = [[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0] for _ in body["input"]]
+                out = json.dumps({"model": body.get("model", "bge-m3"), "embeddings": embs}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        fixed_fb_srv = ThreadingHTTPServer(("127.0.0.1", 0), FixedFallbackHandler)
+        fixed_fb_port = fixed_fb_srv.server_address[1]
+        threading.Thread(target=fixed_fb_srv.serve_forever, daemon=True).start()
+
+        fixed_backend = FakeBackend(seq_lengths=(512,), batch_sizes=(8,), dims=8)
+        fixed_svc = EmbedService(
+            fixed_backend,
+            model_name="bge-m3",
+            fallback_url=f"http://127.0.0.1:{fixed_fb_port}/api/embed",
+            log_fn=record_log,
+        )
+        fixed_srv = EmbedHTTPServer(("127.0.0.1", 0), fixed_svc)
+        fixed_port = fixed_srv.server_address[1]
+        threading.Thread(target=fixed_srv.serve_forever, daemon=True).start()
+
+        try:
+            # 1 input -> padded to batch 8, returns 1 embedding
+            r1 = post_json(f"http://127.0.0.1:{fixed_port}/api/embed", {"model": "bge-m3", "input": ["alpha"]})
+            assert len(r1["embeddings"]) == 1, r1
+            assert fixed_backend.calls == [{"count": 1, "seq_len": 512, "batch_size": 8, "padded_rows": 7}], fixed_backend.calls
+
+            # 8 inputs -> exact batch 8, zero padded rows
+            fixed_backend.calls.clear()
+            inputs8 = [f"item-{i} payload" for i in range(8)]
+            r8 = post_json(f"http://127.0.0.1:{fixed_port}/api/embed", {"model": "bge-m3", "input": inputs8})
+            assert len(r8["embeddings"]) == 8, r8
+            assert fixed_backend.calls == [{"count": 8, "seq_len": 512, "batch_size": 8, "padded_rows": 0}], fixed_backend.calls
+
+            # 11 inputs -> 8 + 3 padded to 8, returns 11 embeddings in order
+            fixed_backend.calls.clear()
+            inputs11 = [f"row-{i} text" for i in range(11)]
+            r11 = post_json(f"http://127.0.0.1:{fixed_port}/api/embed", {"model": "bge-m3", "input": inputs11})
+            assert len(r11["embeddings"]) == 11, r11
+            assert fixed_backend.calls == [
+                {"count": 8, "seq_len": 512, "batch_size": 8, "padded_rows": 0},
+                {"count": 3, "seq_len": 512, "batch_size": 8, "padded_rows": 5},
+            ], fixed_backend.calls
+            expected11 = fixed_backend.predict_batch([fixed_backend.tokenize(t) for t in inputs11[:8]], 512, 8) + \
+                fixed_backend.predict_batch([fixed_backend.tokenize(t) for t in inputs11[8:]], 512, 8)
+            assert r11["embeddings"] == expected11, "11-input order mismatch"
+
+            # >512 token input forwarded untruncated to fallback alongside local fixed-(8, 512) batch
+            fixed_backend.calls.clear()
+            oversized = " ".join(["bigtok"] * 520)
+            rmix = post_json(
+                f"http://127.0.0.1:{fixed_port}/api/embed",
+                {"model": "bge-m3", "input": ["short one", oversized, "short two"]},
+            )
+            assert len(rmix["embeddings"]) == 3, rmix
+            assert rmix["embeddings"][1] == [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], rmix
+            assert len(fixed_fb_calls) == 1 and fixed_fb_calls[0]["input"] == [oversized], fixed_fb_calls
+            assert fixed_backend.calls == [{"count": 2, "seq_len": 512, "batch_size": 8, "padded_rows": 6}], fixed_backend.calls
+        finally:
+            fixed_svc.stop_event.set()
+            fixed_srv.shutdown()
+            fixed_srv.server_close()
+            fixed_fb_srv.shutdown()
+            fixed_fb_srv.server_close()
+
+    print("self-test passed: HTTP shape, fixed (8, 512) padding, fallback forwarding, single-instance lock/port, hold-file pause/resume, log privacy")
 
 
 def main():

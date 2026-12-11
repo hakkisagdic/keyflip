@@ -138,6 +138,7 @@ import * as _relayserver from './relayserver.js';
 import * as _rt from './relaytransfer.js';
 import * as _panel from './panel.js';
 import * as _menubar from './menubar.js';
+import * as _launcher from './launcher.js';
 import * as _cowork from './cowork.js';
 import * as _chat from './chat.js';
 import * as _chatsession from './chatsession.js';
@@ -323,6 +324,12 @@ function usage() {
   print(
     '  keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   record a manual/UI quota reading',
   );
+  print('  keyflip pools [--json]         every quota pool on the machine in one reading (incl. Copilot, parked)');
+  print('  keyflip pools parked [--json]  read only parked.json (no readers, no network)');
+  print(
+    '  keyflip pools park <key> (--until <iso> | --detect) [--reason <text>] --by <who>   mark an exhausted pool parked',
+  );
+  print('  keyflip pools unpark <key> --by <who>   clear a parked pool manually');
   print('  keyflip exceptions [--open] [--json]   list recorded agent exceptions');
   print(
     '  keyflip api <add|set|orgs|status|remove|test>   the monthly Claude Console API credit a Max/Team plan grants its linked org (Admin key reads usage; individual orgs track the balance by hand: `api set`)',
@@ -435,6 +442,9 @@ function usage() {
   print(
     '  keyflip menubar [--install]    menu-bar/tray plugin (macOS xbar/SwiftBar · Linux GNOME Argos/KDE kargos): glanceable account+quota, click-to-switch',
   );
+  print(
+    '  keyflip launcher alfred [--query <text> | --run <name> | --next]   Alfred Script Filter JSON and in-place switch/rotate (never closes apps)',
+  );
   print('  keyflip dream [--older-than 30d] [--archive] [--apply]   consolidate old chats: distill (+ archive) them');
   print('  keyflip dream schedule [--at 03:00] | unschedule | status   run the dream nightly (launchd/cron)');
   print(
@@ -453,7 +463,9 @@ function usage() {
   print('                                 account (so `keyflip chat --as` can read it), sync restores one;');
   print('                                 logout clears it — the Chrome extension inherits this session');
   print('  keyflip kiro apikey [add|list|test|remove]  Kiro API key (KIRO_API_KEY) references in the Keychain;');
-  print('                                 add --keychain-service <name> | --key-file -; --length to read bytes (off by default)');
+  print(
+    '                                 add --keychain-service <name> | --key-file -; --length to read bytes (off by default)',
+  );
   print('  keyflip kiro [status|list|capture|switch|usage]  KIRO CLI (Keychain) + IDE (~/.aws/sso/cache):');
   print('                                 capture both surfaces, switch with --dry-run/--force, read IDE');
   print('                                 usage; `kiro import <slug>` migrates keyflip:surface:kiro:* captures');
@@ -1881,7 +1893,11 @@ async function cmdFailover(ctx, rest) {
     const exh = _failover.exhausted(ctx);
     const cleanupPending = _failover.cleanupPending(ctx);
     const readKeychain = Array.isArray(rest) && rest.indexOf('--read-keychain') !== -1;
-    const bsSt = _browserswitch.status(ctx, { run: ctx.run, readKeychain: readKeychain, noKeychainPrompt: !readKeychain });
+    const bsSt = _browserswitch.status(ctx, {
+      run: ctx.run,
+      readKeychain: readKeychain,
+      noKeychainPrompt: !readKeychain,
+    });
     let cliTarget = 'launcher';
     try {
       cliTarget = _cfg.get(ctx, 'failover.cliTarget') || 'launcher';
@@ -7073,6 +7089,126 @@ function menubarInstall(ctx, rest) {
   );
 }
 
+// G7: launcher integration (Alfred Script Filter JSON + in-place switch/rotate).
+async function cmdLauncher(ctx, rest) {
+  const sub = rest[0];
+  if (!sub) return fail('usage: keyflip launcher alfred [--query <text> | --run <name> | --next]');
+  if (sub === 'raycast') {
+    return fail("unsupported launcher 'raycast' — only 'alfred' is built in (see docs/LAUNCHER.md)");
+  }
+  if (sub !== 'alfred') {
+    return fail(
+      "unknown launcher '" + sub + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]",
+    );
+  }
+  const args = rest.slice(1);
+  if (args.indexOf('--restart') !== -1) {
+    return fail('launcher never closes apps (--restart is not allowed)');
+  }
+  if (
+    args.indexOf('-y') !== -1 ||
+    args.indexOf('--yes') !== -1 ||
+    args.indexOf('--browser') !== -1 ||
+    args.indexOf('--only') !== -1 ||
+    args.some(function (a) {
+      return String(a).indexOf('--only=') === 0;
+    })
+  ) {
+    return fail('launcher only switches in-place (--only=cli) and never closes apps');
+  }
+
+  let query = '';
+  let runTarget = '';
+  let hasRun = false;
+  let doNext = false;
+  let force = false;
+  let dryRun = false;
+  let noVerify = false;
+  let rollbackOnFail = false;
+  let strategy = null;
+  let group = null;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--query') {
+      if (i + 1 >= args.length) return fail('--query requires a value');
+      query = args[++i];
+    } else if (String(a).indexOf('--query=') === 0) {
+      query = String(a).slice(8);
+    } else if (a === '--run') {
+      hasRun = true;
+      if (i + 1 >= args.length) return fail('usage: keyflip launcher alfred --run <account>');
+      runTarget = args[++i];
+    } else if (String(a).indexOf('--run=') === 0) {
+      hasRun = true;
+      runTarget = String(a).slice(6);
+    } else if (a === '--next') {
+      doNext = true;
+    } else if (a === '--force') {
+      force = true;
+    } else if (a === '--dry-run' || a === '--plan') {
+      dryRun = true;
+    } else if (a === '--no-verify') {
+      noVerify = true;
+    } else if (a === '--rollback-on-fail') {
+      rollbackOnFail = true;
+    } else if (a === '--strategy') {
+      if (i + 1 >= args.length) return fail('--strategy requires a value');
+      strategy = args[++i];
+    } else if (String(a).indexOf('--strategy=') === 0) {
+      strategy = String(a).slice(11);
+    } else if (a === '--group') {
+      if (i + 1 >= args.length) return fail('--group requires a value');
+      group = args[++i];
+    } else if (String(a).indexOf('--group=') === 0) {
+      group = String(a).slice(8);
+    } else {
+      return fail("unknown option '" + a + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]");
+    }
+  }
+
+  if (hasRun && doNext) {
+    return fail('use either --run <name> or --next, not both');
+  }
+
+  if (hasRun) {
+    if (!runTarget || !String(runTarget).trim()) {
+      return fail('usage: keyflip launcher alfred --run <account>');
+    }
+    if (runTarget === _launcher.ROTATE_ARG) {
+      doNext = true;
+    } else {
+      if (!profiles.isValidName(runTarget)) {
+        return fail("invalid account name: '" + runTarget + "'");
+      }
+      const swArgs = [runTarget, '--only=cli'];
+      if (force) swArgs.push('--force');
+      if (dryRun) swArgs.push('--dry-run');
+      if (noVerify) swArgs.push('--no-verify');
+      if (rollbackOnFail) swArgs.push('--rollback-on-fail');
+      return withLock(ctx, function () {
+        return cmdSwitch(ctx, swArgs);
+      });
+    }
+  }
+
+  if (doNext) {
+    const nextArgs = ['--only=cli'];
+    if (strategy) nextArgs.push('--strategy', strategy);
+    if (group) nextArgs.push('--group', group);
+    if (force) nextArgs.push('--force');
+    if (dryRun) nextArgs.push('--dry-run');
+    if (noVerify) nextArgs.push('--no-verify');
+    if (rollbackOnFail) nextArgs.push('--rollback-on-fail');
+    return withLock(ctx, function () {
+      return cmdNext(ctx, nextArgs);
+    });
+  }
+
+  const payload = _launcher.render(ctx, { query: query });
+  process.stdout.write(JSON.stringify(payload) + '\n');
+}
+
 async function cmdProxy(ctx, rest) {
   const sub = rest[0];
   const meta = proxy.readMeta(ctx);
@@ -9579,11 +9715,11 @@ const CONV_USAGE = [
   '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw]',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
-  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--shard k/n] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
+  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --spaces [--json]   list vector spaces on disk (main and raw layers) with size and coverage',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
-  '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
+  '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
   '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
   '       keyflip conv index --audit-embed-input [--layer main|raw] [--remote] [--sample N] [--json]   count secrets/PII masked and residual/gitleaks hits in embedding input (never prints text)',
   '                                     limits: person/company names are only masked when listed in conv.piiCustom; free-text secrets with no recognisable shape can still pass',
@@ -9855,11 +9991,13 @@ async function convBuild(ctx, rest, embedDefault) {
   const embedUrls = flagVals(rest, '--embed-url');
   const embedUrl = embedUrls.length ? embedUrls[embedUrls.length - 1] : null;
   if (embedUrl === '') throw new Error('--embed-url requires a value');
+  const embedUrlFallback = rest.indexOf('--embed-url-fallback') !== -1;
   const shards = flagVals(rest, '--shard');
   const shard = shards.length ? shards[shards.length - 1] : null;
   if (shard === '') throw new Error('--shard requires a value');
   const holdFiles = flagVals(rest, '--hold-file');
   if ((embedUrl || shard) && !embedOnly) throw new Error('--embed-url and --shard require --embed-only');
+  if (embedUrlFallback && !embedUrl) throw new Error('--embed-url-fallback requires --embed-url');
   if (holdFiles.length && !embed) throw new Error('--hold-file requires embedding (--embed or --embed-only)');
   const background = rest.indexOf('--background') !== -1 && rest.indexOf('--foreground') === -1;
   const t0 = Date.now();
@@ -9870,6 +10008,7 @@ async function convBuild(ctx, rest, embedDefault) {
     embed: embed,
     embedOnly: embedOnly,
     embedUrl: embedUrl,
+    embedUrlFallback: embedUrlFallback,
     shard: shard,
     holdFiles: holdFiles,
     embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
@@ -9920,6 +10059,8 @@ async function convEmbedRaw(ctx, rest) {
   const embedUrls = flagVals(rest, '--embed-url');
   const embedUrl = embedUrls.length ? embedUrls[embedUrls.length - 1] : null;
   if (embedUrl === '') throw new Error('--embed-url requires a value');
+  const embedUrlFallback = rest.indexOf('--embed-url-fallback') !== -1;
+  if (embedUrlFallback && !embedUrl) throw new Error('--embed-url-fallback requires --embed-url');
   const shards = flagVals(rest, '--shard');
   const shard = shards.length ? shards[shards.length - 1] : null;
   if (shard === '') throw new Error('--shard requires a value');
@@ -9929,6 +10070,7 @@ async function convEmbedRaw(ctx, rest) {
     duty: duty.value,
     alongsideMain: rest.indexOf('--alongside-main') !== -1 ? true : undefined,
     embedUrl: embedUrl,
+    embedUrlFallback: embedUrlFallback,
     shard: shard,
     holdFiles: holdFiles,
     embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
@@ -10597,6 +10739,24 @@ async function cmdConv(ctx, rest) {
             ),
         );
       });
+    }
+    if (st.embedUrlStats) {
+      const eu = st.embedUrlStats;
+      print(
+        '  ' +
+          style.dim(
+            'embed-url checks: ' +
+              eu.checks +
+              ' (' +
+              eu.passed +
+              ' passed, ' +
+              eu.refused +
+              ' refused, ' +
+              eu.fallbacks +
+              ' fallback)' +
+              (eu.lastResult ? ' · last ' + eu.lastResult : ''),
+          ),
+      );
     }
     if (st.pendingChunks > 0) {
       print(
@@ -15545,7 +15705,11 @@ async function cmdStatus(ctx, rest) {
   const readKeychain = rest.indexOf('--read-keychain') !== -1;
   let browserSt = null;
   try {
-    browserSt = _browserswitch.status(ctx, { run: ctx.run, readKeychain: readKeychain, noKeychainPrompt: !readKeychain });
+    browserSt = _browserswitch.status(ctx, {
+      run: ctx.run,
+      readKeychain: readKeychain,
+      noKeychainPrompt: !readKeychain,
+    });
   } catch {
     browserSt = null;
   }
@@ -20651,6 +20815,7 @@ async function main(argv, injectedCtx) {
   const NO_NOTICE = [
     'menu',
     'menubar',
+    'launcher',
     'upgrade',
     'reset',
     'uninstall',
@@ -20824,16 +20989,26 @@ async function dispatch(ctx, cmd, rest) {
         return cmdTest(ctx, rest);
       case 'usage':
         return cmdUsage(ctx, rest);
-      case 'pools':
+      case 'pools': {
+        const poolsIo = {
+          JSON_MODE: JSON_MODE,
+          jsonOut: jsonOut,
+          print: print,
+          fail: fail,
+          setExitCode: function (c) {
+            process.exitCode = c;
+          },
+        };
         return rest[0] === 'record'
           ? withLock(
               ctx,
               function () {
-                return _pools.runCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
+                return _pools.runCli(ctx, rest, poolsIo);
               },
               'pool-records',
             )
-          : _pools.runCli(ctx, rest, { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail });
+          : _pools.runCli(ctx, rest, poolsIo);
+      }
       case 'quota':
         return rest[0] === 'record'
           ? withLock(
@@ -21092,6 +21267,8 @@ async function dispatch(ctx, cmd, rest) {
         return cmdPanel(ctx, rest);
       case 'menubar':
         return cmdMenubar(ctx, rest);
+      case 'launcher':
+        return cmdLauncher(ctx, rest);
       case 'foreign':
         return cmdForeign(ctx, rest);
       // ---- Wave 4: Context Layer (portable project memory in .keyflip/) ----

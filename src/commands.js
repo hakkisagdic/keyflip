@@ -636,8 +636,9 @@ const CATALOG = [
     name: 'pools',
     group: 'orchestration',
     safe: true,
-    usage: 'keyflip pools [--json] | history [--weeks N] | watch | record <tool> <account> <pool> --used N',
-    desc: 'Every quota pool on the machine in one reading, used first; history shows burned-unused quota.',
+    usage:
+      'keyflip pools [--json] | parked [--json] | park <key> (--until <iso>|--detect) [--reason <text>] --by <who> | unpark <key> --by <who> | history [--weeks N] | watch | record <tool> <account> <pool> --used N',
+    desc: 'Every quota pool on the machine in one reading (including GitHub Copilot monthly premium requests and parked pools), used first; park/unpark exhausted pools until reset; history shows burned-unused quota.',
   },
   {
     name: 'limit',
@@ -831,6 +832,13 @@ const CATALOG = [
     safe: false,
     usage: 'keyflip menubar [--install]',
     desc: 'Menu-bar/tray plugin (macOS xbar/SwiftBar, Linux Argos/kargos): glanceable account+quota.',
+  },
+  {
+    name: 'launcher',
+    group: 'ui',
+    safe: false,
+    usage: 'keyflip launcher alfred [--query <text> | --run <name> | --next]',
+    desc: 'Launcher integration (Alfred Script Filter JSON + in-place switch/rotate; never closes apps).',
   },
   {
     name: 'statusline',
