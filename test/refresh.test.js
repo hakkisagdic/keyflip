@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
+import { slow } from './helpers.js';
 
 // Import refresh module with mocked dependencies
 const refreshModule = await import('../src/refresh.js');
@@ -197,7 +198,7 @@ test('bin/keyflip-refresh.js boots cleanly and logs its initial tick', async fun
     const timer = setTimeout(function () {
       child.kill('SIGTERM');
       reject(new Error('daemon bin timed out; stdout=' + stdout + ' stderr=' + stderr));
-    }, 5000);
+    }, 5000 * slow());
     child.stdout.on('data', function (chunk) {
       stdout += chunk.toString('utf8');
       if (stdout.indexOf('[refresh] Starting token refresh daemon') !== -1) {

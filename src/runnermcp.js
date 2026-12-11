@@ -148,6 +148,11 @@ const mcpTools = [
           description:
             'Light job (waiter/watcher using no CPU): starts at once and does not count against runner.maxJobs.',
         },
+        priority: {
+          type: 'string',
+          enum: runner.PRIORITIES,
+          description: 'Queue priority when runner.maxJobs is full: high, normal (default), or low.',
+        },
         confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
       },
       required: ['command', 'confirm'],
@@ -171,6 +176,7 @@ const mcpTools = [
             'critical-lock': args.criticalLock,
             model: args.model,
             light: args.light === true,
+            priority: args.priority,
           },
           (args.command || []).map(String),
           {},
@@ -187,6 +193,7 @@ const mcpTools = [
         critical: args.critical === true,
         criticalLock: args.criticalLock,
         light: args.light === true,
+        priority: args.priority,
       });
       return { job: rec };
     },
@@ -213,6 +220,31 @@ const mcpTools = [
         graceMs: typeof args.graceSeconds === 'number' ? args.graceSeconds * 1000 : undefined,
         by: 'mcp',
       });
+    },
+  },
+  {
+    name: 'keyflip_run_prio',
+    title: 'Change a waiting runner job priority',
+    description:
+      'Change the queue priority (high, normal, low) of a waiting or queued runner job. Refused for running or finished jobs. Ask the user first, then set confirm=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Job id (from keyflip_run_list).' },
+        priority: { type: 'string', enum: runner.PRIORITIES, description: 'New queue priority: high, normal, or low.' },
+        by: {
+          type: 'string',
+          description: 'Optional actor label (e.g. "<tool>:<name>"). Defaults to KEYFLIP_RUN_OWNER or the job owner.',
+        },
+        confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
+      },
+      required: ['id', 'priority', 'confirm'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    run: async function (ctx, args) {
+      needConfirm(args);
+      return runner.prio(ctx, String(args.id), args.priority, { by: args.by });
     },
   },
 ];

@@ -121,6 +121,7 @@ import * as _convindex from './convindex.js';
 import * as _convwrites from './convwrites.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
+import * as _convmask from './convmask.js';
 import * as _images from './convimages.js';
 import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
@@ -303,7 +304,7 @@ function convFilters(args) {
   };
 }
 // Resolve an id/prefix/title from the index manifest (cheap) and load the real conversation.
-function convByRef(ctx, ref) {
+function convByRef(ctx, ref, stats) {
   const cat = _convindex.catalog(ctx, {});
   const m = _conversations.matchRef(cat.conversations, ref);
   if (!m.match) {
@@ -321,7 +322,9 @@ function convByRef(ctx, ref) {
       : _conversations.get(ctx, m.match.id, {});
   } catch (err) {
     // The source file was deleted: the index still holds the text.
-    if (err && err.code === 'CONV_SOURCE_GONE' && m.match.id) return _convindex.loadFromIndex(ctx, m.match.id);
+    if (err && err.code === 'CONV_SOURCE_GONE' && m.match.id) {
+      return _convindex.loadFromIndex(ctx, m.match.id, stats ? { stats: stats } : undefined);
+    }
     throw err;
   }
 }
@@ -1365,14 +1368,14 @@ const TOOLS = [
     name: 'keyflip_launch_cmd',
     title: 'Generate isolated CLI launch command',
     description:
-      'Build a copy-pasteable shell command that launches a CLI surface (claude, codex, grok, qwen, kimi, hermes, command-code) with isolated profile environment variables (CLAUDE_CONFIG_DIR, CODEX_HOME, GROK_HOME, etc.). Read-only.',
+      'Build a copy-pasteable shell command that launches a CLI surface (claude, codex, grok, qwen, kimi, hermes, droid, amp, kilocode, command-code) with isolated profile environment variables (CLAUDE_CONFIG_DIR, CODEX_HOME, GROK_HOME, FACTORY_HOME, AMP_HOME, KILOCODE_HOME, etc.). Read-only.',
     inputSchema: {
       type: 'object',
       properties: {
         account: { type: 'string', description: 'Profile/account name.' },
         surface: {
           type: 'string',
-          enum: ['claude', 'codex', 'grok', 'qwen', 'kimi', 'hermes', 'command-code'],
+          enum: ['claude', 'codex', 'grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode', 'command-code'],
           description: 'CLI surface to launch (default: claude).',
         },
         args: {
@@ -1400,16 +1403,16 @@ const TOOLS = [
   },
   {
     name: 'keyflip_cli_surface',
-    title: 'Grok / Qwen / Kimi / Hermes CLI account status',
+    title: 'Grok / Qwen / Kimi / Hermes / Droid / Amp / Kilo Code CLI account status',
     description:
-      'Report the live login and saved captures for Grok CLI (~/.grok/settings.json), Qwen Code (~/.qwen/oauth_creds.json), Kimi CLI (~/.kimi/credentials.json), or Hermes Agent (~/.hermes/auth.json). Omit surface to inspect all four. Read-only; never returns secret values.',
+      'Report the live login and saved captures for Grok CLI (~/.grok/settings.json), Qwen Code (~/.qwen/oauth_creds.json), Kimi CLI (~/.kimi/credentials.json), Hermes Agent (~/.hermes/auth.json), Factory Droid (~/.factory/auth.json), Sourcegraph Amp (~/.local/share/amp/secrets.json), or Kilo Code (~/.kilocode/config.json). Omit surface to inspect all supported CLI surfaces. Read-only; never returns secret values.',
     inputSchema: {
       type: 'object',
       properties: {
         surface: {
           type: 'string',
-          enum: ['grok', 'qwen', 'kimi', 'hermes'],
-          description: 'CLI surface id (omit to inspect all four).',
+          enum: ['grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode'],
+          description: 'CLI surface id (omit to inspect all supported surfaces).',
         },
       },
       additionalProperties: false,
@@ -1428,13 +1431,13 @@ const TOOLS = [
   },
   {
     name: 'keyflip_cli_surface_capture',
-    title: 'Save live Grok / Qwen / Kimi / Hermes CLI login',
+    title: 'Save live Grok / Qwen / Kimi / Hermes / Droid / Amp / Kilo Code CLI login',
     description:
-      'Copy the live credential bundle for grok, qwen, kimi, or hermes into a 0600 capture under keyflip configDir with secret-free metadata. Ask the user before writing, then confirm=true.',
+      'Copy the live credential bundle for grok, qwen, kimi, hermes, droid, amp, or kilocode into a 0600 capture under keyflip configDir with secret-free metadata. Ask the user before writing, then confirm=true.',
     inputSchema: {
       type: 'object',
       properties: {
-        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes'] },
+        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode'] },
         name: { type: 'string', description: 'Optional slug override.' },
         confirm: confirmProp.confirm,
       },
@@ -1458,13 +1461,13 @@ const TOOLS = [
   },
   {
     name: 'keyflip_cli_surface_switch',
-    title: 'Switch Grok / Qwen / Kimi / Hermes CLI account',
+    title: 'Switch Grok / Qwen / Kimi / Hermes / Droid / Amp / Kilo Code CLI account',
     description:
-      'Write a saved capture back to the live credential file for grok, qwen, kimi, or hermes. Captures and backs up the outgoing login first and verifies the written file. Ask the user first, then confirm=true. Set dry_run=true to plan without writing.',
+      'Write a saved capture back to the live credential file for grok, qwen, kimi, hermes, droid, amp, or kilocode. Captures and backs up the outgoing login first and verifies the written file. Ask the user first, then confirm=true. Set dry_run=true to plan without writing.',
     inputSchema: {
       type: 'object',
       properties: {
-        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes'] },
+        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode'] },
         account: { type: 'string', description: 'Saved slug, 1-based number, or userName.' },
         dry_run: { type: 'boolean', description: 'Plan only; write nothing.' },
         confirm: confirmProp.confirm,
@@ -1488,13 +1491,13 @@ const TOOLS = [
   },
   {
     name: 'keyflip_cli_surface_remove',
-    title: 'Delete a saved Grok / Qwen / Kimi / Hermes capture',
+    title: 'Delete a saved Grok / Qwen / Kimi / Hermes / Droid / Amp / Kilo Code capture',
     description:
       'Remove a saved CLI surface capture from the keyflip config dir. The live credential file is untouched. Ask the user first, then confirm=true.',
     inputSchema: {
       type: 'object',
       properties: {
-        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes'] },
+        surface: { type: 'string', enum: ['grok', 'qwen', 'kimi', 'hermes', 'droid', 'amp', 'kilocode'] },
         account: { type: 'string', description: 'Saved slug or 1-based number.' },
         confirm: confirmProp.confirm,
       },
@@ -1902,7 +1905,11 @@ const TOOLS = [
     },
     annotations: RO,
     run: async function (ctx, args) {
-      const conv = convByRef(ctx, String(args.id));
+      const loadStats = { masked: 0 };
+      const loaded = convByRef(ctx, String(args.id), loadStats);
+      const mc = _convmask.maskConversation(loaded);
+      const conv = mc.conv;
+      const maskedTotal = loadStats.masked + mc.count;
       const format = args.format === 'html' ? 'html' : args.format === 'json' ? 'json' : 'md';
       const r = _convexport.render(conv, {
         format: format,
@@ -1929,7 +1936,8 @@ const TOOLS = [
         counts: conv.counts,
         fromIndex: conv.fromIndex === true,
         format: format,
-        redacted: r.redacted || 0,
+        redacted: maskedTotal + (r.redacted || 0),
+        masked: maskedTotal,
         truncated: truncated,
         content: truncated ? r.content.slice(0, cap) + '\n…[truncated by keyflip]' : r.content,
       };
@@ -2014,6 +2022,7 @@ const TOOLS = [
         space: r.space || null,
         count: r.hits.length,
         collapsed: r.collapsed || 0,
+        masked: r.masked || 0,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
         hits: r.hits.map(function (h) {
           const snip = convRedactText(h.snippet || '', args);
@@ -2109,9 +2118,11 @@ const TOOLS = [
             : 'search failed: ' + (r.reason || 'unknown'),
         );
       }
+      const packStats = { masked: 0 };
       const pack = _convindex.contextPack(ctx, q, r.hits || [], {
         budget: Math.max(500, Math.min(200000, Number(args.budget) || 12000)),
         expand: Math.max(0, Math.min(5, args.expand == null ? 1 : Number(args.expand))),
+        stats: packStats,
       });
       const red = convRedactText(pack, args);
       return {
@@ -2124,7 +2135,8 @@ const TOOLS = [
           if (h.layer) s.layer = h.layer;
           return s;
         }),
-        redacted: red.count || 0,
+        redacted: packStats.masked + (red.count || 0),
+        masked: packStats.masked,
         chars: red.text.length,
         context: red.text,
         warning: r.semanticError
@@ -2325,6 +2337,10 @@ const TOOLS = [
         embedding: report.embedding || null,
         stats: st.stats || report.stats || null,
         vectorChunks: st.vectorChunks || 0,
+        staleVectorSources: st.staleVectorSources || 0,
+        staleVectorChunks: st.staleVectorChunks || 0,
+        staleModel: st.staleModel || null,
+        backgroundEmbed: report.backgroundEmbed || st.backgroundEmbed || null,
         pendingSources: st.pendingSources || 0,
         pendingChunks: st.pendingChunks || 0,
         pendingTokensEstimate: st.pendingTokensEstimate || 0,
@@ -3096,7 +3112,27 @@ const TOOLS = [
         },
         agent_ids: {
           type: 'array',
-          items: { type: 'string', enum: ['cursor', 'gemini', 'codex', 'copilot', 'opencode', 'aider'] },
+          items: {
+            type: 'string',
+            enum: [
+              'cursor',
+              'gemini',
+              'codex',
+              'copilot',
+              'opencode',
+              'aider',
+              'windsurf',
+              'kiro',
+              'command-code',
+              'grok',
+              'qwen',
+              'kimi',
+              'hermes',
+              'droid',
+              'amp',
+              'kilocode',
+            ],
+          },
           description: 'Limit agents/agent_config to these agent ids (default: all present).',
         },
         confirm: confirmProp.confirm,
