@@ -70,7 +70,7 @@ function makeStubPost(seen) {
   };
 }
 
-function runCli(ctx, args, extraEnv) {
+function cliEnv(ctx, extraEnv) {
   const env = Object.assign(
     {},
     process.env,
@@ -86,10 +86,43 @@ function runCli(ctx, args, extraEnv) {
   );
   delete env.KEYFLIP_EMBED_URL;
   delete env.KEYFLIP_EMBED_MODEL;
+  return env;
+}
+
+function runCli(ctx, args, extraEnv) {
   return cp.spawnSync(process.execPath, [BIN].concat(args), {
-    env: env,
+    env: cliEnv(ctx, extraEnv),
     encoding: 'utf8',
     timeout: 15000 * slow(),
+  });
+}
+
+function runCliAsync(ctx, args, extraEnv) {
+  return new Promise((resolve, reject) => {
+    const child = cp.spawn(process.execPath, [BIN].concat(args), {
+      env: cliEnv(ctx, extraEnv),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* ignore */
+      }
+      reject(new Error('CLI timed out'));
+    }, 15000 * slow());
+    child.stdout.on('data', (d) => (stdout += d.toString('utf8')));
+    child.stderr.on('data', (d) => (stderr += d.toString('utf8')));
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (status) => {
+      clearTimeout(timer);
+      resolve({ status: status, stdout: stdout, stderr: stderr });
+    });
   });
 }
 
@@ -810,4 +843,166 @@ test('FAB-3646 --embed-raw batches raw meta.json rescrub writes on checkpoint ca
   const cleanStatAfter = fs.statSync(cleanChunkFile);
   assert.strictEqual(cleanStatAfter.ino, cleanStatBefore.ino, 'clean chunk file inode must be unchanged');
   assert.strictEqual(cleanStatAfter.mtimeMs, cleanStatBefore.mtimeMs, 'clean chunk file mtime must be unchanged');
+});
+
+test('FAB-3646 + FAB-3820 --embed-raw --shard 1/2 --embed-url re-scrubs only shard-1 rows, masks secrets sent to stub, and leaves shard-2 untouched', async function (t) {
+  const ctx = makeCtxIsolated(t);
+  const gh = makeGithubToken();
+  const spaceInputs = [];
+  const transportInputs = [];
+
+  function makeStubServer(logArr) {
+    return http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d.toString('utf8')));
+      req.on('end', () => {
+        const parsed = JSON.parse(body);
+        logArr.push(parsed.input.slice());
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ model: parsed.model, embeddings: parsed.input.map(vectorOf) }));
+      });
+    });
+  }
+
+  const spaceSrv = makeStubServer(spaceInputs);
+  const transportSrv = makeStubServer(transportInputs);
+  await new Promise((resolve) => spaceSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => spaceSrv.close());
+  await new Promise((resolve) => transportSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => transportSrv.close());
+
+  const spaceUrl = 'http://127.0.0.1:' + spaceSrv.address().port + '/api/embed';
+  const transportUrl = 'http://127.0.0.1:' + transportSrv.address().port + '/api/embed';
+  config.set(ctx, 'conv.embedUrl', spaceUrl);
+  config.set(ctx, 'conv.maxLoadFactor', 0);
+  config.set(ctx, 'conv.minUptimeMin', 0);
+
+  for (let i = 0; i < 12; i++) {
+    const slug = 'sess-shard-mask-' + String(i).padStart(2, '0');
+    writeClaude(ctx, slug, [
+      {
+        type: 'user',
+        timestamp: '2026-12-01T10:00:00.000Z',
+        cwd: '/work/proj',
+        message: { role: 'user', content: 'shard session ' + i },
+      },
+      {
+        type: 'assistant',
+        timestamp: '2026-12-01T10:00:01.000Z',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'Working shard ' + i },
+            { type: 'tool_use', id: 'toolu_sm_' + i, name: 'Bash', input: { command: 'echo item-' + i } },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        timestamp: '2026-12-01T10:00:02.000Z',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_sm_' + i, content: 'clean output ' + i }],
+        },
+      },
+    ]);
+  }
+
+  const built = await convindex.build(ctx, { embed: false });
+  assert.strictEqual(built.ok, true);
+
+  const rctx = convindex.rawCtx(ctx);
+  const rawMetaPath = convindex.metaPath(rctx);
+  const rawMetaBefore = JSON.parse(fs.readFileSync(rawMetaPath, 'utf8'));
+  const allIds = Object.keys(rawMetaBefore.sources).sort();
+  const sh1 = convindex.parseShard('1/2');
+  const shard1Ids = allIds.filter((id) => convindex.sourceInShard(id, sh1));
+  const shard2Ids = allIds.filter((id) => !convindex.sourceInShard(id, sh1));
+  assert.ok(shard1Ids.length >= 2, 'expected at least 2 rows in shard 1/2');
+  assert.ok(shard2Ids.length >= 2, 'expected at least 2 rows in shard 2/2');
+
+  const s1SecretId = shard1Ids[0];
+  const s2SecretId = shard2Ids[0];
+  for (const id of [s1SecretId, s2SecretId]) {
+    const cf = convindex.chunkPath(rctx, id);
+    const chs = convindex.readChunks(cf);
+    assert.ok(chs.length > 0);
+    chs[0].text = 'SHARD_SECRET_TAG token=' + gh + ' inside raw chunk';
+    const body = chs.map((c) => JSON.stringify(c)).join('\n') + '\n';
+    const bytes = Buffer.byteLength(body);
+    fs.writeFileSync(cf, body, { mode: 0o600 });
+    rawMetaBefore.sources[id].chunkBytes = bytes;
+    rawMetaBefore.sources[id].bytes = bytes;
+    rawMetaBefore.sources[id].hash = 'raw:' + chs.length + ':' + bytes;
+  }
+
+  for (const id of allIds) {
+    rawMetaBefore.sources[id].patternVersion = secretscan.PATTERN_VERSION - 1;
+  }
+  fs.writeFileSync(rawMetaPath, JSON.stringify(rawMetaBefore, null, 2) + '\n', { mode: 0o600 });
+
+  const s2ChunkFile = convindex.chunkPath(rctx, s2SecretId);
+  const s2ContentBefore = fs.readFileSync(s2ChunkFile, 'utf8');
+  const s2StatBefore = fs.statSync(s2ChunkFile);
+
+  const res = await runCliAsync(ctx, [
+    'conv',
+    'index',
+    '--embed-raw',
+    '--shard',
+    '1/2',
+    '--embed-url',
+    transportUrl,
+    '--alongside-main',
+    '--duty',
+    '100',
+    '--embed-pause-ms',
+    '0',
+    '--json',
+  ]);
+  assert.strictEqual(res.status, 0, res.stderr || res.stdout);
+  const report = JSON.parse(res.stdout);
+  assert.strictEqual(report.ok, true);
+  assert.strictEqual(report.complete, true);
+  assert.strictEqual(report.rescrubbedRows, shard1Ids.length);
+  assert.ok(report.rescrubbedSecrets >= 1);
+  assert.strictEqual(report.sameSpaceCheck.ok, true);
+
+  const sentTransport = transportInputs.flat().join('\n');
+  const sentSpace = spaceInputs.flat().join('\n');
+  assert.ok(sentTransport.length > 0, 'transport stub must receive embedded inputs');
+  assert.ok(sentTransport.includes(secretscan.SECRET_MARKER), 'transport stub must receive masked secret marker');
+  assert.ok(!sentTransport.includes(gh), 'transport stub must never receive raw secret');
+  assert.ok(!sentSpace.includes(gh), 'space stub must never receive raw secret');
+
+  const rawMetaAfter = JSON.parse(fs.readFileSync(rawMetaPath, 'utf8'));
+  const space = convindex.buildSpaceOf(ctx, {});
+  const spVecDoc = convindex.readSpaceVec(rctx, space.hash);
+  for (const id of shard1Ids) {
+    const row = rawMetaAfter.sources[id];
+    assert.strictEqual(row.patternVersion, secretscan.PATTERN_VERSION, id + ' must have updated PATTERN_VERSION');
+    const hasVec = row.vec || (spVecDoc && spVecDoc.rows && spVecDoc.rows[id]);
+    assert.ok(hasVec, id + ' in shard 1 must have a vector');
+  }
+  const s1AfterText = convindex
+    .readChunks(convindex.chunkPath(rctx, s1SecretId))
+    .map((c) => c.text)
+    .join('\n');
+  assert.ok(!s1AfterText.includes(gh));
+  assert.ok(s1AfterText.includes(secretscan.SECRET_MARKER));
+
+  for (const id of shard2Ids) {
+    const row = rawMetaAfter.sources[id];
+    assert.strictEqual(
+      row.patternVersion,
+      secretscan.PATTERN_VERSION - 1,
+      id + ' in shard 2 must keep older PATTERN_VERSION',
+    );
+    const hasVec = row.vec || (spVecDoc && spVecDoc.rows && spVecDoc.rows[id]);
+    assert.ok(!hasVec, id + ' in shard 2 must not be embedded');
+  }
+  assert.strictEqual(fs.readFileSync(s2ChunkFile, 'utf8'), s2ContentBefore, 'shard-2 chunk file must be untouched');
+  const s2StatAfter = fs.statSync(s2ChunkFile);
+  assert.strictEqual(s2StatAfter.ino, s2StatBefore.ino, 'shard-2 chunk file inode must be unchanged');
+  assert.strictEqual(s2StatAfter.mtimeMs, s2StatBefore.mtimeMs, 'shard-2 chunk file mtime must be unchanged');
 });

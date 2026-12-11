@@ -39,6 +39,7 @@ const RUN_USAGE = [
   '       keyflip run orphans-at-risk [--tool T]      (read-only: what would die if that app quit)',
   '       keyflip run install [--force]|uninstall|service [--check]|serve (the launchd agent ' + runner.LABEL + ')',
   '  tools: ' + runner.TOOLS.join(', '),
+  '  orphan idle stop: config runner.orphanIdleMin (default 120, 0 = off) and runner.orphanGraceMin (default 10)',
   '  The job runs under the keyflip runner in its own process group, not under the caller, so it',
   '  survives the caller (and its app) quitting. keyflip run <account> still starts a parallel session.',
 ].join('\n');
@@ -92,6 +93,13 @@ function parseArgs(args, valued, multi) {
   return { flags: flags, pos: pos };
 }
 
+function fmtClockHHMM(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return null;
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
 function fmtJob(j) {
   const flagNames =
     j.flags && typeof j.flags === 'object'
@@ -100,6 +108,8 @@ function fmtJob(j) {
         })
       : [];
   const flg = flagNames.length ? ' FLAG(' + flagNames.join(',') + ')' : '';
+  const idleHHMM = j.state === 'running' && j.orphanStopAt ? fmtClockHHMM(j.orphanStopAt) : null;
+  const idleStop = idleHHMM ? ' idle-stop-at=' + idleHHMM : '';
   const crit = j.inCritical ? ' CRITICAL(' + j.criticalReasons.join(',') + ')' : '';
   let stateStr = j.state;
   if (j.state === 'waiting') {
@@ -123,6 +133,7 @@ function fmtJob(j) {
     end +
     prio +
     flg +
+    idleStop +
     crit +
     '  ' +
     j.owner +
@@ -664,6 +675,8 @@ async function runCli(ctx, rest, io, deps) {
         if (j.parentJob) io.print('  parent job: ' + j.parentJob);
         if (j.light) io.print('  light: true');
         if (j.waitingSince) io.print('  waiting since: ' + j.waitingSince);
+        if (j.orphanIdleSince) io.print('  orphan idle since: ' + j.orphanIdleSince);
+        if (j.orphanStopAt) io.print('  orphan stop at: ' + j.orphanStopAt);
         if (j.criticalLock) io.print('  critical lock: ' + j.criticalLock);
       });
       return;

@@ -709,6 +709,20 @@ SCHEMA['runner.lightPatterns'] = {
   default: '',
   help: 'Comma-separated patterns; a job whose command matches one is light (does not count against runner.maxJobs) even without --light. Takes effect for jobs submitted after the change.',
 };
+SCHEMA['runner.orphanIdleMin'] = {
+  type: 'int',
+  default: 120,
+  min: 0,
+  max: 10080,
+  help: 'Minutes an owner-gone runner job may stay silent (unchanged log and <5 s group CPU, outside a critical section) before scheduling an idle stop (0 = feature off).',
+};
+SCHEMA['runner.orphanGraceMin'] = {
+  type: 'int',
+  default: 10,
+  min: 1,
+  max: 240,
+  help: 'Grace minutes after an owner-gone job is noticed idle before the runner stops its process group if no activity returns.',
+};
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
   default: 30,
@@ -862,6 +876,12 @@ SCHEMA['backups.trashAfterDays'] = {
   min: 0,
   max: 365,
   help: 'Days an extra backup beyond backups.keep waits before moving to the Trash (0 = move immediately).',
+};
+SCHEMA['mcp.staleCode'] = {
+  type: 'enum',
+  values: ['refuse', 'warn', 'off'],
+  default: 'refuse',
+  help: 'How `keyflip mcp` handles code changes on disk after server start: refuse (warn on all tools and refuse conversation-text tools), warn (warn on all tools, still run), or off (disable the check).',
 };
 
 function configPath(ctx) {

@@ -1,0 +1,846 @@
+// Core ML (ANE) transport URL, same-space verification, sharded embedding, raw-layer rescrub
+// yield, repeatable --hold-file pause/resume, and conv status live shard reporting (FAB-3820).
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import http from 'http';
+import path from 'path';
+import crypto from 'crypto';
+import cp from 'child_process';
+import { fileURLToPath } from 'url';
+import { makeCtx, slow } from './helpers.js';
+import * as config from '../src/config.js';
+import * as convindex from '../src/convindex.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
+const DIM = 8;
+
+function ctxFor() {
+  const ctx = makeCtx();
+  ctx.env = {};
+  return ctx;
+}
+
+function writeClaude(ctx, id, lines) {
+  const dir = path.join(ctx.home, '.claude', 'projects', '-work-ane');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, id + '.jsonl');
+  fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  return file;
+}
+
+function seedSources(ctx, count, withToolCalls) {
+  for (let i = 0; i < count; i++) {
+    const sid = 'aaaaaaaa-0000-4000-8000-' + String(i).padStart(12, '0');
+    const rows = [
+      {
+        type: 'user',
+        timestamp: '2026-05-01T10:' + String(i % 60).padStart(2, '0') + ':00.000Z',
+        cwd: '/work/ane',
+        sessionId: sid,
+        message: { role: 'user', content: 'Question number ' + i + ' about shard ' + (i % 4) },
+      },
+      {
+        type: 'assistant',
+        timestamp: '2026-05-01T10:' + String(i % 60).padStart(2, '0') + ':05.000Z',
+        sessionId: sid,
+        message: {
+          role: 'assistant',
+          content: withToolCalls
+            ? [
+                { type: 'text', text: 'Checking output ' + i + '.' },
+                { type: 'tool_use', id: 'toolu_' + i, name: 'Bash', input: { command: 'echo item-' + i } },
+              ]
+            : 'Answer number ' + i + ' with enough unique text token_' + i + '.',
+        },
+      },
+    ];
+    if (withToolCalls) {
+      rows.push({
+        type: 'user',
+        timestamp: '2026-05-01T10:' + String(i % 60).padStart(2, '0') + ':06.000Z',
+        sessionId: sid,
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_' + i, content: 'raw tool result ' + i }],
+        },
+      });
+      rows.push({
+        type: 'assistant',
+        timestamp: '2026-05-01T10:' + String(i % 60).padStart(2, '0') + ':07.000Z',
+        sessionId: sid,
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Done item ' + i }] },
+      });
+    }
+    writeClaude(ctx, sid, rows);
+  }
+}
+
+function unitVec(text, dims) {
+  const d = dims || DIM;
+  const h = crypto.createHash('sha256').update(String(text)).digest();
+  const v = new Array(d);
+  let norm = 0;
+  for (let i = 0; i < d; i++) {
+    const val = (h[i % h.length] - 128) / 97;
+    v[i] = val;
+    norm += val * val;
+  }
+  const s = Math.sqrt(norm) || 1;
+  for (let i = 0; i < d; i++) v[i] /= s;
+  return v;
+}
+
+function rotatedVec(text, dims) {
+  const v = unitVec(text, dims);
+  const first = v[0];
+  v[0] = v[1];
+  v[1] = -first;
+  return v;
+}
+
+function makeStubServer(transformFn) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (d) => (raw += d));
+    req.on('end', () => {
+      if (req.url !== '/api/embed' || req.method !== 'POST') {
+        res.statusCode = 404;
+        res.end('{}');
+        return;
+      }
+      const body = JSON.parse(raw || '{}');
+      seen.push(body);
+      Promise.resolve(transformFn ? transformFn(body, seen) : body.input.map((t) => unitVec(t)))
+        .then((embeddings) => {
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ model: body.model, embeddings: embeddings }));
+        })
+        .catch((err) => {
+          res.statusCode = 500;
+          res.end(JSON.stringify({ error: (err && err.message) || String(err) }));
+        });
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({
+        url: 'http://127.0.0.1:' + addr.port + '/api/embed',
+        seen: seen,
+        close: () => new Promise((r) => server.close(r)),
+      });
+    });
+  });
+}
+
+function fastOpts(extra) {
+  return Object.assign(
+    {
+      embedPauseMs: 0,
+      maxLoadFactor: 0,
+      minUptimeMin: 0,
+      embedGateCmd: '',
+      embedCheckpointSources: 1,
+      embedCheckpointSec: 1,
+    },
+    extra || {},
+  );
+}
+
+function runCli(ctx, args, extraEnv) {
+  const env = Object.assign({}, process.env, {
+    HOME: ctx.home,
+    KEYFLIP_CONFIG_DIR: ctx.configDir,
+    KEYFLIP_DIR: ctx.configDir,
+    KEYFLIP_VCS: 'off',
+  });
+  delete env.KEYFLIP_EMBED_URL;
+  delete env.KEYFLIP_EMBED_MODEL;
+  if (extraEnv) Object.assign(env, extraEnv);
+  return cp.spawnSync(process.execPath, [BIN].concat(args), { env: env, encoding: 'utf8' });
+}
+
+function runCliAsync(ctx, args, extraEnv) {
+  const env = Object.assign({}, process.env, {
+    HOME: ctx.home,
+    KEYFLIP_CONFIG_DIR: ctx.configDir,
+    KEYFLIP_DIR: ctx.configDir,
+    KEYFLIP_VCS: 'off',
+  });
+  delete env.KEYFLIP_EMBED_URL;
+  delete env.KEYFLIP_EMBED_MODEL;
+  if (extraEnv) Object.assign(env, extraEnv);
+  return new Promise((resolve, reject) => {
+    const child = cp.spawn(process.execPath, [BIN].concat(args), {
+      env: env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d.toString('utf8')));
+    child.stderr.on('data', (d) => (stderr += d.toString('utf8')));
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ status: code, stdout: stdout, stderr: stderr }));
+  });
+}
+
+async function mcpSession(ctx, calls) {
+  const env = Object.assign({}, process.env, {
+    HOME: ctx.home,
+    KEYFLIP_CONFIG_DIR: ctx.configDir,
+    KEYFLIP_DIR: ctx.configDir,
+    KEYFLIP_VCS: 'off',
+  });
+  delete env.KEYFLIP_EMBED_URL;
+  delete env.KEYFLIP_EMBED_MODEL;
+  const child = cp.spawn(process.execPath, [BIN, 'mcp'], { env: env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const lines = [];
+  let buf = '';
+  const done = new Promise((resolve, reject) => {
+    child.stdout.on('data', (d) => {
+      buf += d.toString('utf8');
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) lines.push(JSON.parse(line));
+      }
+      if (lines.length >= calls.length + 1) child.stdin.end();
+    });
+    child.on('error', reject);
+    child.on('close', () => resolve());
+  });
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} }) + '\n');
+  for (const c of calls) child.stdin.write(JSON.stringify(c) + '\n');
+  await done;
+  return lines;
+}
+
+test('FAB-3820: --embed-url keeps the space hash and meta.embedding identical (main legacy, main space, and raw)', async function () {
+  const spaceUrl = 'http://127.0.0.1:11434/api/embed';
+  const transportUrl = 'http://127.0.0.1:11435/api/embed';
+
+  // 1) Legacy main store
+  const ctx1 = ctxFor();
+  seedSources(ctx1, 3, true);
+  config.set(ctx1, 'conv.embedUrl', spaceUrl);
+  await convindex.build(ctx1, fastOpts({ embed: false }));
+
+  const seenSpace = [];
+  const seenTransport = [];
+  const post = async (url, body) => {
+    if (url === spaceUrl) seenSpace.push(body);
+    else if (url === transportUrl) seenTransport.push(body);
+    else throw new Error('unexpected url: ' + url);
+    return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+  };
+
+  const expectedSpace = convindex.buildSpaceOf(ctx1, {});
+  const r1 = await convindex.build(ctx1, fastOpts({ embedOnly: true, embedUrl: transportUrl, post: post }));
+  assert.strictEqual(r1.ok, true);
+  assert.strictEqual(r1.embedded, 3);
+  assert.strictEqual(r1.embedding.space, expectedSpace.hash);
+  assert.strictEqual(r1.embedding.sameSpaceCheck.ok, true);
+  assert.ok(r1.embedding.sameSpaceCheck.minCosine >= 0.9999);
+  assert.strictEqual(seenSpace.length, 1, 'space URL only receives the preflight sample');
+  assert.ok(seenTransport.length >= 2, 'transport URL receives preflight + actual batches');
+
+  const meta1 = convindex.readMeta(ctx1);
+  assert.strictEqual(meta1.embedding.space, expectedSpace.hash);
+  assert.strictEqual(meta1.embedding.url, spaceUrl, 'meta.embedding.url keeps configured space URL');
+  assert.strictEqual(meta1.embedding.host, '127.0.0.1:11434');
+
+  // 2) Non-legacy space store (existing legacy space differs)
+  const ctx2 = ctxFor();
+  seedSources(ctx2, 2, false);
+  config.set(ctx2, 'conv.embedUrl', 'http://127.0.0.1:11430/api/embed');
+  await convindex.build(
+    ctx2,
+    fastOpts({ embed: true, post: async (u, b) => ({ model: b.model, embeddings: b.input.map((t) => unitVec(t)) }) }),
+  );
+  config.set(ctx2, 'conv.embedUrl', spaceUrl);
+  const expectedSpace2 = convindex.buildSpaceOf(ctx2, {});
+  const r2 = await convindex.build(ctx2, fastOpts({ embedOnly: true, embedUrl: transportUrl, post: post }));
+  assert.strictEqual(r2.ok, true);
+  assert.strictEqual(r2.embedding.isLegacy, false);
+  assert.strictEqual(r2.embedding.space, expectedSpace2.hash);
+  const spDoc = convindex.readSpaceVec(ctx2, expectedSpace2.hash);
+  assert.ok(spDoc);
+  assert.strictEqual(spDoc.url, spaceUrl);
+  assert.strictEqual(Object.keys(spDoc.rows).length, 2);
+
+  // 3) Raw layer (--embed-raw --embed-url)
+  const rRaw = await convindex.embedRaw(ctx1, fastOpts({ embedUrl: transportUrl, post: post, duty: 100 }));
+  assert.strictEqual(rRaw.ok, true, rRaw.error);
+  assert.strictEqual(rRaw.complete, true);
+  assert.strictEqual(rRaw.space, expectedSpace.hash);
+  assert.strictEqual(rRaw.sameSpaceCheck.ok, true);
+  const rmeta = convindex.readMeta(convindex.rawCtx(ctx1));
+  assert.strictEqual(rmeta.embedding.space, expectedSpace.hash);
+  assert.strictEqual(rmeta.embedding.url, spaceUrl);
+});
+
+test('FAB-3820: same-space check refuses rotated vectors, dim mismatch, and unreachable space URL with zero writes', async function () {
+  const spaceUrl = 'http://127.0.0.1:11434/api/embed';
+  const transportUrl = 'http://127.0.0.1:11435/api/embed';
+
+  // Rotated vectors (cosine < 0.9999) on --embed-only
+  const ctxRot = ctxFor();
+  seedSources(ctxRot, 2, true);
+  config.set(ctxRot, 'conv.embedUrl', spaceUrl);
+  await convindex.build(ctxRot, fastOpts({ embed: false }));
+
+  const rotPost = async (url, body) => ({
+    model: body.model,
+    embeddings: body.input.map((t) => (url === transportUrl ? rotatedVec(t) : unitVec(t))),
+  });
+  const rRot = await convindex.build(ctxRot, fastOpts({ embedOnly: true, embedUrl: transportUrl, post: rotPost }));
+  assert.strictEqual(rRot.ok, false);
+  assert.strictEqual(rRot.embedded, 0);
+  assert.strictEqual(rRot.embedding.sameSpaceCheck.ok, false);
+  assert.strictEqual(rRot.embedding.sameSpaceCheck.reason, 'cosine-too-low');
+  assert.strictEqual(fs.existsSync(path.join(convindex.dirOf(ctxRot), 'vectors')), false, 'no vectors written');
+  assert.strictEqual(convindex.readMeta(ctxRot).embedding, null, 'meta.embedding stays null');
+
+  // Dimension mismatch on --embed-only
+  const dimPost = async (url, body) => ({
+    model: body.model,
+    embeddings: body.input.map((t) => (url === transportUrl ? unitVec(t, 4) : unitVec(t, 8))),
+  });
+  const rDim = await convindex.build(ctxRot, fastOpts({ embedOnly: true, embedUrl: transportUrl, post: dimPost }));
+  assert.strictEqual(rDim.ok, false);
+  assert.strictEqual(rDim.embedding.sameSpaceCheck.reason, 'dim-mismatch');
+  assert.strictEqual(fs.existsSync(path.join(convindex.dirOf(ctxRot), 'vectors')), false);
+
+  // Unreachable space URL on --embed-only (never skips silently)
+  const unreachPost = async (url, body) => {
+    if (url === spaceUrl) throw new Error('ECONNREFUSED');
+    return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+  };
+  const rUnreach = await convindex.build(
+    ctxRot,
+    fastOpts({ embedOnly: true, embedUrl: transportUrl, post: unreachPost }),
+  );
+  assert.strictEqual(rUnreach.ok, false);
+  assert.strictEqual(rUnreach.embedding.sameSpaceCheck.reason, 'space-unreachable');
+  assert.strictEqual(fs.existsSync(path.join(convindex.dirOf(ctxRot), 'vectors')), false);
+
+  // Rotated vectors and unreachable space URL on --embed-raw
+  const rRawRot = await convindex.embedRaw(
+    ctxRot,
+    fastOpts({ alongsideMain: true, embedUrl: transportUrl, post: rotPost, duty: 100 }),
+  );
+  assert.strictEqual(rRawRot.ok, false);
+  assert.strictEqual(rRawRot.embeddedChunks, 0);
+  assert.strictEqual(rRawRot.sameSpaceCheck.reason, 'cosine-too-low');
+  assert.strictEqual(
+    fs.existsSync(path.join(convindex.dirOf(convindex.rawCtx(ctxRot)), 'vectors')),
+    false,
+    'no raw vectors written',
+  );
+
+  const rRawUnreach = await convindex.embedRaw(
+    ctxRot,
+    fastOpts({ alongsideMain: true, embedUrl: transportUrl, post: unreachPost, duty: 100 }),
+  );
+  assert.strictEqual(rRawUnreach.ok, false);
+  assert.strictEqual(rRawUnreach.sameSpaceCheck.reason, 'space-unreachable');
+  assert.strictEqual(fs.existsSync(path.join(convindex.dirOf(convindex.rawCtx(ctxRot)), 'vectors')), false);
+});
+
+test('FAB-3820: --shard k/n validation and disjoint complete partitioning', function () {
+  for (const bad of ['0/2', '3/2', '1/17', 'abc', '1/0', '-1/2', '1']) {
+    assert.throws(() => convindex.parseShard(bad), /invalid --shard/);
+  }
+  assert.deepStrictEqual(convindex.parseShard('1/1'), { k: 1, n: 1, label: '1/1' });
+  assert.deepStrictEqual(convindex.parseShard('16/16'), { k: 16, n: 16, label: '16/16' });
+
+  const ids = Array.from({ length: 200 }, (_, i) => 'conv-src-' + i + '-' + i * 17);
+  for (const n of [2, 3, 5]) {
+    const seen = new Map();
+    for (let k = 1; k <= n; k++) {
+      const sh = convindex.parseShard(k + '/' + n);
+      for (const id of ids) {
+        if (convindex.sourceInShard(id, sh)) {
+          assert.strictEqual(seen.has(id), false, id + ' appeared in more than one shard for n=' + n);
+          seen.set(id, k);
+        }
+      }
+    }
+    assert.strictEqual(seen.size, ids.length, 'shards cover 100% of sources for n=' + n);
+  }
+});
+
+test('FAB-3820: lock rules between unsharded, shard k/n, mismatched n, and stale locks (main and raw)', function () {
+  const ctx = ctxFor();
+  const rctx = convindex.rawCtx(ctx);
+  fs.mkdirSync(convindex.dirOf(ctx), { recursive: true });
+  fs.mkdirSync(convindex.dirOf(rctx), { recursive: true });
+
+  // Use external live pid (process.ppid) for cross-process conflict tests.
+  const extPid = process.ppid;
+
+  // 1) Unsharded live lock blocks shard 1/2
+  const unshardedLock = convindex.acquireEmbedLock(ctx, { pid: extPid, startedAt: new Date().toISOString() });
+  assert.strictEqual(unshardedLock.acquired, true);
+  const shardBlocked = convindex.acquireEmbedLock(
+    ctx,
+    { pid: process.pid, startedAt: new Date().toISOString() },
+    '1/2',
+  );
+  assert.strictEqual(shardBlocked.acquired, false);
+  assert.strictEqual(shardBlocked.reason, 'unsharded-running');
+
+  // Reclaim via manual removal of lock file for next test case.
+  fs.writeFileSync(
+    convindex.embedLockPath(ctx),
+    JSON.stringify({ pid: 9999999, startedAt: new Date().toISOString(), token: 'dead' }),
+  );
+
+  // 2) Stale unsharded lock is reclaimed by shard 1/2
+  const s12 = convindex.acquireEmbedLock(ctx, { pid: extPid, startedAt: new Date().toISOString() }, '1/2');
+  assert.strictEqual(s12.acquired, true);
+  assert.strictEqual(fs.existsSync(convindex.embedLockPath(ctx)), false, 'stale unsharded lock reclaimed');
+
+  // 3) Same n, different k (2/2) succeeds alongside live 1/2
+  const s22 = convindex.acquireEmbedLock(ctx, { pid: process.pid, startedAt: new Date().toISOString() }, '2/2');
+  assert.strictEqual(s22.acquired, true);
+
+  // 4) Unsharded refuses while shard is live
+  const unBlocked = convindex.acquireEmbedLock(ctx, { pid: process.pid, startedAt: new Date().toISOString() });
+  assert.strictEqual(unBlocked.acquired, false);
+  assert.strictEqual(unBlocked.reason, 'shard-running');
+
+  // 5) Different n (1/3) refuses while n=2 shard is live
+  const diffNBlocked = convindex.acquireEmbedLock(
+    ctx,
+    { pid: process.pid, startedAt: new Date().toISOString() },
+    '1/3',
+  );
+  assert.strictEqual(diffNBlocked.acquired, false);
+  assert.strictEqual(diffNBlocked.reason, 'shard-n-mismatch');
+
+  // 6) Raw layer follows the exact same rules
+  const rawS12 = convindex.acquireEmbedLock(rctx, { pid: extPid, startedAt: new Date().toISOString() }, '1/2');
+  assert.strictEqual(rawS12.acquired, true);
+  const rawS22 = convindex.acquireEmbedLock(rctx, { pid: process.pid, startedAt: new Date().toISOString() }, '2/2');
+  assert.strictEqual(rawS22.acquired, true);
+  const rawDiffN = convindex.acquireEmbedLock(rctx, { pid: process.pid, startedAt: new Date().toISOString() }, '1/3');
+  assert.strictEqual(rawDiffN.acquired, false);
+  assert.strictEqual(rawDiffN.reason, 'shard-n-mismatch');
+  const rawUnsharded = convindex.acquireEmbedLock(rctx, { pid: process.pid, startedAt: new Date().toISOString() });
+  assert.strictEqual(rawUnsharded.acquired, false);
+  assert.strictEqual(rawUnsharded.reason, 'shard-running');
+});
+
+test('FAB-3820: concurrent shard runs with frequent checkpoints lose no meta.json or vec.json updates (main, space, raw, and two spawned processes)', async function () {
+  // A) Main legacy meta.json: two concurrent in-process shard promises with 1-source checkpointing
+  const ctx = ctxFor();
+  seedSources(ctx, 12, false);
+  await convindex.build(ctx, fastOpts({ embed: false }));
+
+  const embeddedById = new Map();
+  const delayedPost = async (_url, body) => {
+    await new Promise((r) => setTimeout(r, 15 * slow()));
+    for (const txt of body.input) embeddedById.set(txt, (embeddedById.get(txt) || 0) + 1);
+    return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+  };
+
+  const [r1, r2] = await Promise.all([
+    convindex.build(ctx, fastOpts({ embedOnly: true, shard: '1/2', post: delayedPost })),
+    convindex.build(ctx, fastOpts({ embedOnly: true, shard: '2/2', post: delayedPost })),
+  ]);
+  assert.strictEqual(r1.ok, true, JSON.stringify(r1.errors));
+  assert.strictEqual(r2.ok, true, JSON.stringify(r2.errors));
+  assert.strictEqual(r1.embedded + r2.embedded, 12);
+
+  const meta = convindex.readMeta(ctx);
+  for (const id of Object.keys(meta.sources)) {
+    assert.ok(meta.sources[id].vec && meta.sources[id].vec.count > 0, 'legacy vec recorded for ' + id);
+  }
+  for (const [txt, hits] of embeddedById.entries()) {
+    assert.strictEqual(hits, 1, 'chunk embedded exactly once: ' + txt.slice(0, 30));
+  }
+
+  // B) Two real spawned CLI processes running concurrently against local HTTP stub servers
+  const ctxProc = ctxFor();
+  seedSources(ctxProc, 12, false);
+  const srvSpace = await makeStubServer(async (body) => {
+    await new Promise((r) => setTimeout(r, 10 * slow()));
+    return body.input.map((t) => unitVec(t));
+  });
+  const srvTransport = await makeStubServer(async (body) => {
+    await new Promise((r) => setTimeout(r, 10 * slow()));
+    return body.input.map((t) => unitVec(t));
+  });
+  try {
+    config.set(ctxProc, 'conv.embedUrl', srvSpace.url);
+    config.set(ctxProc, 'conv.embedCheckpointSources', 1);
+    config.set(ctxProc, 'conv.embedCheckpointSec', 1);
+    config.set(ctxProc, 'conv.maxLoadFactor', 0);
+    config.set(ctxProc, 'conv.minUptimeMin', 0);
+    const init = runCli(ctxProc, ['conv', 'index', '--no-embed', '--json']);
+    assert.strictEqual(init.status, 0, init.stderr);
+
+    const [p1, p2] = await Promise.all([
+      runCliAsync(ctxProc, ['conv', 'index', '--embed-only', '--shard', '1/2', '--embed-batch', '2', '--json']),
+      runCliAsync(ctxProc, [
+        'conv',
+        'index',
+        '--embed-only',
+        '--shard',
+        '2/2',
+        '--embed-url',
+        srvTransport.url,
+        '--embed-batch',
+        '2',
+        '--json',
+      ]),
+    ]);
+    assert.strictEqual(p1.status, 0, p1.stderr);
+    assert.strictEqual(p2.status, 0, p2.stderr);
+    const j1 = JSON.parse(p1.stdout);
+    const j2 = JSON.parse(p2.stdout);
+    assert.strictEqual(j1.ok, true);
+    assert.strictEqual(j2.ok, true);
+    assert.strictEqual(j1.embedded + j2.embedded, 12);
+    const stProc = convindex.status(ctxProc);
+    assert.strictEqual(stProc.vectorSources, 12);
+    assert.strictEqual(stProc.pendingSources, 0);
+  } finally {
+    await srvSpace.close();
+    await srvTransport.close();
+  }
+
+  // C) Non-legacy space store (spaces/<hash>/vec.json) concurrent shards
+  const ctxSpace = ctxFor();
+  seedSources(ctxSpace, 10, false);
+  config.set(ctxSpace, 'conv.embedUrl', 'http://127.0.0.1:11430/api/embed');
+  await convindex.build(
+    ctxSpace,
+    fastOpts({
+      embed: true,
+      maxEmbedSources: 1,
+      post: async (u, b) => ({ model: b.model, embeddings: b.input.map((t) => unitVec(t)) }),
+    }),
+  );
+  config.set(ctxSpace, 'conv.embedUrl', 'http://127.0.0.1:11434/api/embed');
+  const targetSpace = convindex.buildSpaceOf(ctxSpace, {});
+  const [sr1, sr2] = await Promise.all([
+    convindex.build(ctxSpace, fastOpts({ embedOnly: true, shard: '1/2', post: delayedPost })),
+    convindex.build(ctxSpace, fastOpts({ embedOnly: true, shard: '2/2', post: delayedPost })),
+  ]);
+  assert.strictEqual(sr1.ok, true);
+  assert.strictEqual(sr2.ok, true);
+  assert.strictEqual(sr1.embedded + sr2.embedded, 10);
+  const vecDoc = convindex.readSpaceVec(ctxSpace, targetSpace.hash);
+  assert.strictEqual(Object.keys(vecDoc.rows).length, 10);
+
+  // D) Raw layer concurrent shards (--embed-raw --shard 1/2 and 2/2)
+  const ctxRaw = ctxFor();
+  seedSources(ctxRaw, 10, true);
+  await convindex.build(ctxRaw, fastOpts({ embed: false }));
+  const rawSeen = new Map();
+  const rawPost = async (_url, body) => {
+    await new Promise((r) => setTimeout(r, 15 * slow()));
+    for (const txt of body.input) rawSeen.set(txt, (rawSeen.get(txt) || 0) + 1);
+    return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+  };
+  const [rr1, rr2] = await Promise.all([
+    convindex.embedRaw(
+      ctxRaw,
+      fastOpts({ alongsideMain: true, shard: '1/2', duty: 100, embedBatch: 2, post: rawPost }),
+    ),
+    convindex.embedRaw(
+      ctxRaw,
+      fastOpts({ alongsideMain: true, shard: '2/2', duty: 100, embedBatch: 2, post: rawPost }),
+    ),
+  ]);
+  assert.strictEqual(rr1.ok, true, rr1.error);
+  assert.strictEqual(rr2.ok, true, rr2.error);
+  assert.strictEqual(rr1.complete, true);
+  assert.strictEqual(rr2.complete, true);
+  const rawMeta = convindex.readMeta(convindex.rawCtx(ctxRaw));
+  for (const id of Object.keys(rawMeta.sources)) {
+    const row = rawMeta.sources[id];
+    assert.ok(row.vec && row.vec.count === row.chunks, 'raw vec recorded for ' + id);
+  }
+  assert.strictEqual(convindex.status(ctxRaw).raw.embedding.pendingChunks, 0);
+  for (const [txt, hits] of rawSeen.entries()) {
+    assert.strictEqual(hits, 1, 'raw chunk embedded once: ' + txt.slice(0, 30));
+  }
+});
+
+test('FAB-3820: raw-layer shard yields to rescrub / raw build.lock and waits until released before writing', async function () {
+  const ctx = ctxFor();
+  seedSources(ctx, 4, true);
+  await convindex.build(ctx, fastOpts({ embed: false }));
+
+  const rctx = convindex.rawCtx(ctx);
+  const lockFile = path.join(convindex.dirOf(rctx), 'build.lock');
+  const rawVecDir = path.join(convindex.dirOf(rctx), 'vectors');
+
+  // External process holds raw/build.lock (like rescrub) for 500ms*slow().
+  const holdMs = 500 * slow();
+  const holder = cp.spawn(
+    process.execPath,
+    [
+      '-e',
+      "const fs=require('fs');const f=process.argv[1];const ms=Number(process.argv[2]);" +
+        "fs.writeFileSync(f,JSON.stringify({pid:process.pid,startedAt:new Date().toISOString(),token:'rescrub-tok'}));" +
+        'setTimeout(()=>{fs.rmSync(f,{force:true});process.exit(0);},ms);',
+      lockFile,
+      String(holdMs),
+    ],
+    { stdio: 'ignore' },
+  );
+  const gone = new Promise((resolve) => holder.on('close', resolve));
+  const deadline = Date.now() + 5000 * slow();
+  while (!fs.existsSync(lockFile) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok(fs.existsSync(lockFile), 'rescrub holder acquired raw/build.lock');
+
+  let firstCallAt = 0;
+  const post = async (_url, body) => {
+    if (!firstCallAt) firstCallAt = Date.now();
+    return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+  };
+
+  const shardPromise = convindex.embedRaw(
+    ctx,
+    fastOpts({
+      alongsideMain: true,
+      shard: '1/2',
+      duty: 100,
+      lockRetryMs: 40,
+      post: post,
+    }),
+  );
+
+  // Mid-hold check: zero requests sent and zero vectors written while raw/build.lock is held.
+  await new Promise((r) => setTimeout(r, Math.min(200 * slow(), holdMs / 2)));
+  assert.strictEqual(firstCallAt, 0, 'no embed request sent while rescrub holds raw/build.lock');
+  assert.strictEqual(fs.existsSync(rawVecDir), false, 'no raw vector dir created while raw/build.lock is held');
+
+  await gone;
+  const res = await shardPromise;
+  assert.strictEqual(res.ok, true, res.error);
+  assert.strictEqual(res.complete, true);
+  assert.ok(res.lockWaits >= 1, 'shard recorded lockWaits while waiting for rescrub');
+  assert.ok(firstCallAt > 0);
+
+  // Reverse direction: rescrub/buildRaw (via acquireRawLock with waitEmbedMs) waits for an active raw shard slice to yield.
+  const ctxRev = ctxFor();
+  seedSources(ctxRev, 2, true);
+  await convindex.build(ctxRev, fastOpts({ embed: false }));
+  const rctxRev = convindex.rawCtx(ctxRev);
+  const sliceLockFile = path.join(convindex.dirOf(rctxRev), 'build.shard-1of2.lock');
+  const revHoldMs = 400 * slow();
+  const sliceHolder = cp.spawn(
+    process.execPath,
+    [
+      '-e',
+      "const fs=require('fs');const f=process.argv[1];const ms=Number(process.argv[2]);" +
+        "fs.writeFileSync(f,JSON.stringify({pid:process.pid,startedAt:new Date().toISOString(),token:'slice-tok',purpose:'embed-raw',shard:'1/2'}));" +
+        'setTimeout(()=>{fs.rmSync(f,{force:true});process.exit(0);},ms);',
+      sliceLockFile,
+      String(revHoldMs),
+    ],
+    { stdio: 'ignore' },
+  );
+  const sliceGone = new Promise((resolve) => sliceHolder.on('close', resolve));
+  const dl2 = Date.now() + 5000 * slow();
+  while (!fs.existsSync(sliceLockFile) && Date.now() < dl2) await new Promise((r) => setTimeout(r, 15));
+  assert.ok(fs.existsSync(sliceLockFile), 'raw shard slice lock exists');
+
+  const rescrubRes = await convindex.rescrub(ctxRev, { dryRun: false });
+  await sliceGone;
+  assert.strictEqual(rescrubRes.ok, true, JSON.stringify(rescrubRes.errors));
+  assert.strictEqual(fs.existsSync(sliceLockFile), false);
+});
+
+test('FAB-3820: --hold-file (repeatable) pauses and resumes --embed-only and --embed-raw', async function () {
+  const ctx = ctxFor();
+  seedSources(ctx, 4, true);
+  await convindex.build(ctx, fastOpts({ embed: false }));
+
+  const holdA = path.join(ctx.home, 'hold-a.flag');
+  const holdB = path.join(ctx.home, 'hold-b.flag');
+  fs.writeFileSync(holdB, 'pause\n');
+
+  let calls = 0;
+  const post = async (_url, body) => {
+    calls++;
+    return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+  };
+
+  // Pre-existing 2nd hold file pauses immediately before any request.
+  const p1 = await convindex.build(ctx, fastOpts({ embedOnly: true, holdFiles: [holdA, holdB], post: post }));
+  assert.strictEqual(p1.ok, true);
+  assert.strictEqual(p1.embedding.paused, true);
+  assert.strictEqual(p1.embedding.holdFile, holdB);
+  assert.strictEqual(calls, 0);
+
+  fs.rmSync(holdB, { force: true });
+
+  // Mid-run hold file pauses after 1 source, commits progress, then resumes on removal.
+  let sourcesSeen = 0;
+  const midPost = async (_url, body) => {
+    sourcesSeen++;
+    if (sourcesSeen === 1) fs.writeFileSync(holdA, 'mid\n');
+    return { model: body.model, embeddings: body.input.map((t) => unitVec(t)) };
+  };
+  const p2 = await convindex.build(ctx, fastOpts({ embedOnly: true, holdFiles: [holdA, holdB], post: midPost }));
+  assert.strictEqual(p2.ok, true);
+  assert.strictEqual(p2.embedded, 1);
+  assert.strictEqual(p2.embedding.paused, true);
+  assert.strictEqual(p2.embedding.holdFile, holdA);
+
+  fs.rmSync(holdA, { force: true });
+  const p3 = await convindex.build(ctx, fastOpts({ embedOnly: true, holdFiles: [holdA, holdB], post: post }));
+  assert.strictEqual(p3.ok, true);
+  assert.strictEqual(p3.embedded, 3, 'only remaining 3 sources embedded on resume');
+
+  // Raw layer repeatable --hold-file pause and resume.
+  fs.writeFileSync(holdB, 'raw-hold\n');
+  const rPaused = await convindex.embedRaw(ctx, fastOpts({ holdFiles: [holdA, holdB], post: post, duty: 100 }));
+  assert.strictEqual(rPaused.paused, true);
+  assert.strictEqual(rPaused.holdFile, holdB);
+  assert.strictEqual(rPaused.embeddedChunks, 0);
+
+  fs.rmSync(holdB, { force: true });
+  const rDone = await convindex.embedRaw(ctx, fastOpts({ holdFiles: [holdA, holdB], post: post, duty: 100 }));
+  assert.strictEqual(rDone.complete, true);
+});
+
+test('FAB-3820: conv status (API, CLI text/json, MCP) displays live shard runs read-only', async function () {
+  const ctx = ctxFor();
+  seedSources(ctx, 4, true);
+  await convindex.build(ctx, fastOpts({ embed: false }));
+
+  const rctx = convindex.rawCtx(ctx);
+  const extPid = process.ppid;
+  convindex.acquireEmbedLock(
+    ctx,
+    { pid: extPid, startedAt: new Date().toISOString(), model: 'bge-m3', space: 'abc', done: 1, total: 2 },
+    '1/2',
+  );
+  convindex.acquireEmbedLock(
+    ctx,
+    { pid: extPid, startedAt: new Date().toISOString(), model: 'bge-m3', space: 'abc', done: 2, total: 2 },
+    '2/2',
+  );
+  convindex.acquireEmbedLock(
+    rctx,
+    {
+      pid: extPid,
+      startedAt: new Date().toISOString(),
+      purpose: 'embed-raw',
+      model: 'bge-m3',
+      space: 'abc',
+      done: 3,
+      total: 8,
+    },
+    '1/2',
+  );
+
+  const st = convindex.status(ctx);
+  assert.strictEqual(st.embedShards.length, 2);
+  assert.strictEqual(st.embedShards[0].shard, '1/2');
+  assert.strictEqual(st.embedShards[0].done, 1);
+  assert.strictEqual(st.embedShards[0].total, 2);
+  assert.strictEqual(st.raw.embedding.shards.length, 1);
+  assert.strictEqual(st.raw.embedding.shards[0].shard, '1/2');
+  assert.strictEqual(st.raw.embedding.shards[0].done, 3);
+  assert.strictEqual(st.raw.embedding.shards[0].total, 8);
+
+  const cliText = runCli(ctx, ['conv', 'status']);
+  assert.strictEqual(cliText.status, 0, cliText.stderr);
+  assert.match(cliText.stdout, /shard 1\/2 running \(pid \d+ · 1\/2 sources\)/);
+  assert.match(cliText.stdout, /shard 2\/2 running \(pid \d+ · 2\/2 sources\)/);
+  assert.match(cliText.stdout, /shard 1\/2 \(pid \d+ · 3\/8\)/);
+
+  const cliJson = runCli(ctx, ['conv', 'status', '--json']);
+  assert.strictEqual(cliJson.status, 0, cliJson.stderr);
+  const parsedJson = JSON.parse(cliJson.stdout);
+  assert.strictEqual(parsedJson.embedShards.length, 2);
+  assert.strictEqual(parsedJson.raw.embedding.shards.length, 1);
+
+  const mcpReplies = await mcpSession(ctx, [
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'keyflip_conv_status', arguments: {} } },
+  ]);
+  const mcpStatus = JSON.parse(mcpReplies[1].result.content[0].text);
+  assert.strictEqual(mcpStatus.embedShards.length, 2);
+  assert.strictEqual(mcpStatus.raw.embedding.shards.length, 1);
+});
+
+test('FAB-3820: CLI and MCP exit non-zero and write nothing when same-space check fails', async function () {
+  const ctx = ctxFor();
+  seedSources(ctx, 2, true);
+  const spaceSrv = await makeStubServer((body) => body.input.map((t) => unitVec(t)));
+  const badSrv = await makeStubServer((body) => body.input.map((t) => rotatedVec(t)));
+  try {
+    config.set(ctx, 'conv.embedUrl', spaceSrv.url);
+    config.set(ctx, 'conv.maxLoadFactor', 0);
+    config.set(ctx, 'conv.minUptimeMin', 0);
+    assert.strictEqual(runCli(ctx, ['conv', 'index', '--no-embed']).status, 0);
+
+    // CLI --embed-only --embed-url with rotated transport returns exit code 1 and writes nothing.
+    const badCli = await runCliAsync(ctx, [
+      'conv',
+      'index',
+      '--embed-only',
+      '--shard',
+      '1/1',
+      '--embed-url',
+      badSrv.url,
+      '--json',
+    ]);
+    assert.strictEqual(badCli.status, 1, badCli.stderr);
+    const out = JSON.parse(badCli.stdout);
+    assert.strictEqual(out.ok, false);
+    assert.strictEqual(out.embedding.sameSpaceCheck.reason, 'cosine-too-low');
+
+    // CLI --embed-raw --embed-url with rotated transport returns exit code 1 and writes nothing.
+    const badRaw = await runCliAsync(ctx, [
+      'conv',
+      'index',
+      '--embed-raw',
+      '--alongside-main',
+      '--embed-url',
+      badSrv.url,
+      '--json',
+    ]);
+    assert.strictEqual(badRaw.status, 1, badRaw.stderr);
+
+    // MCP keyflip_conv_index accepts embed_only, embed_url, shard, hold_files.
+    const mcpReplies = await mcpSession(ctx, [
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'keyflip_conv_index',
+          arguments: {
+            confirm: true,
+            embed_only: true,
+            embed_url: spaceSrv.url,
+            shard: '1/1',
+            hold_files: [path.join(ctx.home, 'absent.hold')],
+          },
+        },
+      },
+    ]);
+    const mcpRes = JSON.parse(mcpReplies[1].result.content[0].text);
+    assert.strictEqual(mcpRes.ok, true, JSON.stringify(mcpRes));
+    assert.strictEqual(mcpRes.embedded, 2);
+  } finally {
+    await spaceSrv.close();
+    await badSrv.close();
+  }
+});

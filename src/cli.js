@@ -4498,6 +4498,7 @@ async function cmdMcp(ctx, rest) {
     print('plane (fleet_status/switch/send_account/collect/keys/trust), other-agent memory (agents),');
     print('diagnostics (doctor/usage_history), backup, skills, and the failover proxy.');
     print('Mutating tools require confirm=true — the agent is instructed to ask the user first.');
+    print('Stale-code guard: keyflip config set mcp.staleCode refuse|warn|off (default refuse).');
     return;
   }
   logmod.log('mcp server started');
@@ -7947,6 +7948,22 @@ function flagVal(rest, flag) {
   const i = rest.indexOf(flag);
   return i !== -1 ? rest[i + 1] : null;
 }
+function flagVals(rest, flag) {
+  const out = [];
+  const prefix = flag + '=';
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === flag) {
+      const v = rest[i + 1];
+      if (v === undefined) throw new Error(flag + ' requires a value');
+      out.push(v);
+      i++;
+    } else if (a.indexOf(prefix) === 0) {
+      out.push(a.slice(prefix.length));
+    }
+  }
+  return out;
+}
 // `keyflip sessions rebind <old-path> <new-path>` — re-link a project's chat history
 // after its folder was renamed/moved (Claude keys transcripts by the encoded cwd and
 // refuses a session whose cwd is gone, so a rename orphans the whole history).
@@ -9549,11 +9566,11 @@ const CONV_USAGE = [
   '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw]',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
-  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
+  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--shard k/n] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --spaces [--json]   list vector spaces on disk (main and raw layers) with size and coverage',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
-  '       keyflip conv index --embed-raw [--alongside-main] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
+  '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
   '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
   '       keyflip conv index --audit-embed-input [--layer main|raw] [--remote] [--sample N] [--json]   count secrets/PII masked and residual/gitleaks hits in embedding input (never prints text)',
   '                                     limits: person/company names are only masked when listed in conv.piiCustom; free-text secrets with no recognisable shape can still pass',
@@ -9615,6 +9632,9 @@ const CONV_VALUE_FLAGS = [
   '--max-chunks',
   '--layer',
   '--sample',
+  '--embed-url',
+  '--shard',
+  '--hold-file',
 ];
 
 function convClip(s, n) {
@@ -9819,6 +9839,15 @@ async function convBuild(ctx, rest, embedDefault) {
       : noEmbed
         ? false
         : rest.indexOf('--embed') !== -1;
+  const embedUrls = flagVals(rest, '--embed-url');
+  const embedUrl = embedUrls.length ? embedUrls[embedUrls.length - 1] : null;
+  if (embedUrl === '') throw new Error('--embed-url requires a value');
+  const shards = flagVals(rest, '--shard');
+  const shard = shards.length ? shards[shards.length - 1] : null;
+  if (shard === '') throw new Error('--shard requires a value');
+  const holdFiles = flagVals(rest, '--hold-file');
+  if ((embedUrl || shard) && !embedOnly) throw new Error('--embed-url and --shard require --embed-only');
+  if (holdFiles.length && !embed) throw new Error('--hold-file requires embedding (--embed or --embed-only)');
   const background = rest.indexOf('--background') !== -1 && rest.indexOf('--foreground') === -1;
   const t0 = Date.now();
   let lastPct = -1;
@@ -9827,6 +9856,9 @@ async function convBuild(ctx, rest, embedDefault) {
     limitSources: ls.value,
     embed: embed,
     embedOnly: embedOnly,
+    embedUrl: embedUrl,
+    shard: shard,
+    holdFiles: holdFiles,
     embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
     embedBatch: batch.value != null ? batch.value : _cfg.get(ctx, 'conv.embedBatch'),
     maxEmbedSources: maxEmbed.value,
@@ -9872,10 +9904,20 @@ async function convEmbedRaw(ctx, rest) {
   if (!maxRss.ok) throw new Error(maxRss.error);
   const maxRun = convInt(rest, '--max-run-min', null, 0, 10080);
   if (!maxRun.ok) throw new Error(maxRun.error);
+  const embedUrls = flagVals(rest, '--embed-url');
+  const embedUrl = embedUrls.length ? embedUrls[embedUrls.length - 1] : null;
+  if (embedUrl === '') throw new Error('--embed-url requires a value');
+  const shards = flagVals(rest, '--shard');
+  const shard = shards.length ? shards[shards.length - 1] : null;
+  if (shard === '') throw new Error('--shard requires a value');
+  const holdFiles = flagVals(rest, '--hold-file');
   let lastPct = -1;
   return _convindex.embedRaw(ctx, {
     duty: duty.value,
     alongsideMain: rest.indexOf('--alongside-main') !== -1 ? true : undefined,
+    embedUrl: embedUrl,
+    shard: shard,
+    holdFiles: holdFiles,
     embedPauseMs: pauseMs.value != null ? pauseMs.value : _cfg.get(ctx, 'conv.embedPauseMs'),
     embedBatch: batch.value != null ? batch.value : _cfg.get(ctx, 'conv.embedBatch'),
     maxChunks: maxChunks.value,
@@ -9938,7 +9980,13 @@ function convEmbedRawText(r) {
 function convEmbedRefusedLine(embedRefused) {
   const keys = Object.keys(embedRefused || {}).filter((k) => (embedRefused[k] || 0) > 0);
   if (!keys.length) return null;
-  return style.warn('  Embed refused (dirty input): ' + keys.sort().map((k) => k + '=' + embedRefused[k]).join(', '));
+  return style.warn(
+    '  Embed refused (dirty input): ' +
+      keys
+        .sort()
+        .map((k) => k + '=' + embedRefused[k])
+        .join(', '),
+  );
 }
 // FAB-2914 D3: the raw-vector line of `conv status`.
 function convRawVectorsText(e) {
@@ -9954,7 +10002,21 @@ function convRawVectorsText(e) {
     (e.pendingChunks ? ' · ~' + e.pendingTokensEstimate + ' tokens pending' : '');
   if (e.paused) line += ' · paused (`keyflip conv index --resume`)';
   else if (e.running)
-    line += ' · running (pid ' + e.running.pid + (e.running.duty ? ', duty ' + e.running.duty + '%' : '') + ')';
+    line +=
+      ' · running (pid ' +
+      e.running.pid +
+      (e.running.duty ? ', duty ' + e.running.duty + '%' : '') +
+      (e.running.total ? ', ' + (e.running.done || 0) + '/' + e.running.total : '') +
+      ')';
+  if (e.shards && e.shards.length) {
+    line +=
+      ' · ' +
+      e.shards
+        .map(function (sh) {
+          return 'shard ' + sh.shard + ' (pid ' + sh.pid + ' · ' + (sh.done || 0) + '/' + (sh.total || 0) + ')';
+        })
+        .join(', ');
+  }
   if (e.last && e.last.at) {
     const why = e.last.complete ? 'complete' : e.last.waiting || e.last.stopped || (e.last.error ? 'error' : null);
     line += ' · last run ' + convWhen(e.last.at) + ' ago' + (why ? ' (' + why + ')' : '');
@@ -10011,9 +10073,18 @@ function convVectorsLine(r, alwaysShowRemaining) {
   }
   if (!r.embedding) return null;
   if (r.embedding.busy) {
+    const why =
+      r.embedding.busyReason === 'shard-n-mismatch'
+        ? ' (different shard count running)'
+        : r.embedding.busyReason === 'shard-running'
+          ? ' (shard run active)'
+          : r.embedding.busyReason === 'unsharded-running'
+            ? ' (unsharded run active)'
+            : '';
     return style.dim(
       'Vectors: another embedding pass is already running' +
         (r.embedding.busyPid ? ' (pid ' + r.embedding.busyPid + ')' : '') +
+        why +
         ' — skipped duplicate embed work.',
     );
   }
@@ -10021,7 +10092,9 @@ function convVectorsLine(r, alwaysShowRemaining) {
     return style.warn(
       'Vectors: ' +
         (r.embedded ? r.embedded + ' conversation(s) embedded · ' : '') +
-        'embedding paused (keyflip conv index --resume)' +
+        (r.embedding.holdFile
+          ? 'embedding paused (hold file present)'
+          : 'embedding paused (keyflip conv index --resume)') +
         (alwaysShowRemaining || r.embedding.remainingSources
           ? ' · ' + (r.embedding.remainingSources || 0) + ' remaining'
           : ''),
@@ -10494,6 +10567,24 @@ async function cmdConv(ctx, rest) {
         );
       }
     } else print('  embeddings: none — `keyflip conv index --embed` turns on semantic/hybrid search');
+    if (st.embedShards && st.embedShards.length) {
+      st.embedShards.forEach(function (sh) {
+        print(
+          '    ' +
+            style.dim(
+              'shard ' +
+                sh.shard +
+                ' running (pid ' +
+                sh.pid +
+                ' · ' +
+                (sh.done || 0) +
+                '/' +
+                (sh.total || 0) +
+                ' sources)',
+            ),
+        );
+      });
+    }
     if (st.pendingChunks > 0) {
       print(
         '  pending: ' +
@@ -10763,7 +10854,9 @@ async function cmdConv(ctx, rest) {
         );
         const dirtyKeys = Object.keys(r.dirtyByCategory || {});
         if (dirtyKeys.length) {
-          lines.push(style.warn('  dirty categories: ' + dirtyKeys.map((k) => k + '=' + r.dirtyByCategory[k]).join(', ')));
+          lines.push(
+            style.warn('  dirty categories: ' + dirtyKeys.map((k) => k + '=' + r.dirtyByCategory[k]).join(', ')),
+          );
         }
         if (r.gitleaks === null) {
           lines.push(style.dim('  gitleaks: not on PATH'));
@@ -10919,8 +11012,9 @@ async function cmdConv(ctx, rest) {
     } catch (e) {
       return fail((e && e.message) || String(e));
     }
-    if (JSON_MODE) return jsonOut(r);
-    print(convReportText(ctx, r));
+    if (JSON_MODE) jsonOut(r);
+    else print(convReportText(ctx, r));
+    if (r && r.embedOnly && !r.ok) process.exitCode = 1;
     return;
   }
 
