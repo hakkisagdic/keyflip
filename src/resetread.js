@@ -184,7 +184,6 @@ async function webUsage(ctx, name, opts) {
   opts = opts || {};
   const doFetch = opts.webFetch || opts.fetch || defaultFetch();
   if (!doFetch) return { usage: null, reason: 'offline' };
-  const find = opts.findSession || _chatsession.findSession;
   if (!opts.findSession && !_chatsession.snapshotsFor(ctx, name).length)
     return { usage: null, reason: 'no saved claude.ai browser session for this account' };
   const plat = (ctx && ctx.platform) || process.platform;
@@ -197,6 +196,7 @@ async function webUsage(ctx, name, opts) {
   ) {
     return { usage: null, reason: 'browser Safe Storage Keychain read skipped (avoids macOS Keychain prompt)' };
   }
+  const find = opts.findSession || _chatsession.findSession;
   let s = null;
   try {
     s = find(ctx, { account: name, run: opts.run });

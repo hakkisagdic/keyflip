@@ -46,21 +46,27 @@ async function readKeychainToken(opts = {}) {
 
 // Write an Antigravity OAuth token to macOS Keychain (create or update, `-U`). The value goes through
 // `security -i` on stdin, never argv. go-keyring values are base64 text, so the quoted form is exact.
-async function writeKeychainToken(token) {
+/** @param {string} token @param {any} [opts] */
+async function writeKeychainToken(token, opts = {}) {
   if (!token || typeof token !== 'string') throw new Error('token must be a non-empty string');
-  if (process.platform !== 'darwin') throw new Error('the Antigravity login is a macOS Keychain item');
+  const plat = (opts && opts.platform) || process.platform;
+  if (plat !== 'darwin') throw new Error('the Antigravity login is a macOS Keychain item');
   if (!TOKEN_SAFE.test(token)) throw new Error('the saved token has characters the keychain writer will not quote');
+  const run = (opts && opts.run) || defaultRun;
   const script =
     "add-generic-password -s '" + KEYCHAIN_SERVICE + "' -a '" + KEYCHAIN_ACCOUNT + "' -w '" + token + "' -U\n";
-  const r = await defaultRun(SECURITY, ['-i'], script);
+  const r = await run(SECURITY, ['-i'], script);
   if (!r || r.code !== 0) throw new Error('failed to write keychain token: security exit ' + (r && r.code));
   return true;
 }
 
 // Delete the Antigravity keychain entry (logout).
-async function deleteKeychainToken() {
-  if (process.platform !== 'darwin') return true;
-  const r = await defaultRun(SECURITY, ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
+/** @param {any} [opts] */
+async function deleteKeychainToken(opts = {}) {
+  const plat = (opts && opts.platform) || process.platform;
+  if (plat !== 'darwin') return true;
+  const run = (opts && opts.run) || defaultRun;
+  const r = await run(SECURITY, ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
   if (r && (r.code === 0 || r.code === 44)) return true; // already gone is fine
   throw new Error('failed to delete keychain token: security exit ' + (r && r.code));
 }
@@ -96,8 +102,8 @@ function keychainOf(opts = {}) {
   const kc = (opts && opts.keychain) || {};
   return {
     read: typeof kc.read === 'function' ? kc.read : () => readKeychainToken(opts),
-    write: typeof kc.write === 'function' ? kc.write : writeKeychainToken,
-    remove: typeof kc.remove === 'function' ? kc.remove : deleteKeychainToken,
+    write: typeof kc.write === 'function' ? kc.write : (t) => writeKeychainToken(t, opts),
+    remove: typeof kc.remove === 'function' ? kc.remove : () => deleteKeychainToken(opts),
   };
 }
 

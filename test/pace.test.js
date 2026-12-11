@@ -536,31 +536,43 @@ test('run --account auto --fallback: when every account rests, the job runs on t
   );
 });
 
-test('review: a newer login in the macOS Keychain copy is saved; a stale Keychain copy is removed when a newer one is written', function () {
-  const ctx = seed(['a']);
-  ctx.platform = 'darwin';
-  const calls = [];
-  let keychain = null;
-  const run = function (bin, args) {
-    calls.push(args[0]);
-    if (args[0] === 'find-generic-password') return keychain ? { code: 0, stdout: keychain + '\n' } : { code: 44 };
-    if (args[0] === 'delete-generic-password') {
-      keychain = null;
-      return { code: 0 };
-    }
-    return { code: 1 };
-  };
-  const dir = accountdir.prepare(ctx, 'a', { run: run }).dir;
-  // Claude renewed inside the directory and kept the result in its Keychain item; the file is older
-  keychain = blob('a-kc', NOW + 4 * DAY);
-  assert.strictEqual(accountdir.syncBack(ctx, 'a', { run: run }).result, 'saved');
-  assert.strictEqual(ctx.store.getProfile('a'), keychain);
-  // keyflip renews the saved login later: the directory gets it and the older Keychain copy goes
-  ctx.store.setProfile('a', blob('a-new', NOW + 6 * DAY));
-  assert.strictEqual(accountdir.prepare(ctx, 'a', { run: run }).wrote, true);
-  assert.ok(calls.indexOf('delete-generic-password') !== -1);
-  assert.strictEqual(keychain, null);
-  assert.strictEqual(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'), blob('a-new', NOW + 6 * DAY));
+test('review: a newer login in the macOS Keychain copy is skipped without consent, and saved with explicit consent', function () {
+  const prevPrompt = process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+  delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+  try {
+    const ctx = seed(['a']);
+    ctx.platform = 'darwin';
+    const calls = [];
+    let keychain = null;
+    const run = function (bin, args) {
+      calls.push([args[0]].concat(args.includes('-w') ? ['-w'] : []).join(' '));
+      if (args[0] === 'find-generic-password') return keychain ? { code: 0, stdout: keychain + '\n' } : { code: 44 };
+      if (args[0] === 'delete-generic-password') {
+        keychain = null;
+        return { code: 0 };
+      }
+      return { code: 1 };
+    };
+    const dir = accountdir.prepare(ctx, 'a', { run: run }).dir;
+    // Claude renewed inside the directory and kept the result in its Keychain item; the file is older
+    keychain = blob('a-kc', NOW + 4 * DAY);
+    // Default (no consent): no -w read, treats Keychain copy as absent and leaves profile unchanged
+    assert.strictEqual(accountdir.syncBack(ctx, 'a', { run: run }).result, 'same');
+    assert.strictEqual(ctx.store.getProfile('a'), blob('a'));
+    assert.ok(!calls.includes('find-generic-password -w'), 'no -w Keychain read without consent');
+    // With explicit consent: reads Keychain copy and saves it back; prepare removes stale Keychain copy
+    assert.strictEqual(accountdir.syncBack(ctx, 'a', { run: run, allowKeychainPrompt: true }).result, 'saved');
+    assert.strictEqual(ctx.store.getProfile('a'), keychain);
+    // keyflip renews the saved login later: the directory gets it and the older Keychain copy goes
+    ctx.store.setProfile('a', blob('a-new', NOW + 6 * DAY));
+    assert.strictEqual(accountdir.prepare(ctx, 'a', { run: run, allowKeychainPrompt: true }).wrote, true);
+    assert.ok(calls.indexOf('delete-generic-password') !== -1);
+    assert.strictEqual(keychain, null);
+    assert.strictEqual(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'), blob('a-new', NOW + 6 * DAY));
+  } finally {
+    if (prevPrompt === undefined) delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+    else process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT = prevPrompt;
+  }
 });
 
 test('review: a directory signed in to another identity is never saved, and is reset on the next prepare', function () {

@@ -349,29 +349,21 @@ test('parseArgs keeps flag values out of positionals and defaults length to fals
   assert.strictEqual(noLen.length, false);
 });
 
-test('K6 default and --no-length read nothing and notify nothing; --length notifies BEFORE the length read', function () {
+test('K6 default and --no-length read nothing and notify nothing; --length emits no foreign-service prompt notice', function () {
   const ctx = makeCtx();
   const svc = 'kf-test-' + crypto.randomBytes(6).toString('hex');
   const e = makeEnv({ [svc]: randomKey() });
-  const events = [];
-  const run = function (cmd, args, input, opts) {
-    events.push(cmd === FAKE_HELPER ? 'stat' : 'other');
-    return e.run(cmd, args, input, opts);
-  };
+  const notes = [];
   const r = ak.addByService(ctx, 'y', svc, {
-    run: run,
+    run: e.run,
     helper: FAKE_HELPER,
     length: true,
-    notify: function (m) {
-      events.push('notice');
-      assert.match(m, /macOS will ask once/);
-    },
+    notify: (m) => notes.push(m),
   });
-  assert.ok(events.indexOf('notice') !== -1 && events.indexOf('notice') < events.indexOf('stat'));
   assert.strictEqual(typeof r.bytes, 'number');
+  assert.deepStrictEqual(notes, [], 'kfkc stat refuses foreign items without reading or prompting');
 
   const e2 = makeEnv({ [svc]: randomKey() });
-  const notes = [];
   const r2 = ak.addByService(ctx, 'z', svc, {
     run: e2.run,
     helper: FAKE_HELPER,
@@ -387,6 +379,9 @@ test('K6 default and --no-length read nothing and notify nothing; --length notif
   const lNoLen = ak.listKeys(ctx, { run: e2.run, helper: FAKE_HELPER, noLength: true });
   assert.ok(lNoLen.every((x) => x.bytes === null));
   assert.ok(!e2.argvLog.some((a) => a.startsWith(FAKE_HELPER)));
+  const lLen = ak.listKeys(ctx, { run: e2.run, helper: FAKE_HELPER, length: true, notify: (m) => notes.push(m) });
+  assert.ok(lLen.every((x) => typeof x.bytes === 'number'));
+  assert.deepStrictEqual(notes, [], 'list --length emits no macOS prompt warning for foreign items');
 });
 
 test('owned keys are written, read and deleted by the helper, never by `security -i` or -w', function () {

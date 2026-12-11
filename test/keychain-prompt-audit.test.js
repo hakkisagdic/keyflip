@@ -16,13 +16,17 @@ const DOC_PATH = path.join(ROOT, 'docs', 'KEYCHAIN.md');
 const PRIMITIVE_ALLOWLIST = [
   {
     file: 'src/accountdir.js',
+    fn: 'dirCopies',
     kind: 'security-w',
     anchor: 'find-generic-password',
     count: 1,
-    reason: 'Isolated account directory copy; existence-probed without -w first in dirCopies.',
+    guardPattern: /kcAllowed/,
+    reason:
+      'Isolated account directory copy; on darwin gated behind allowKeychainPrompt / KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
   },
   {
     file: 'src/antigravity.js',
+    fn: 'readKeychainToken',
     kind: 'security-w',
     anchor: 'KEYCHAIN_SERVICE',
     count: 1,
@@ -30,13 +34,16 @@ const PRIMITIVE_ALLOWLIST = [
   },
   {
     file: 'src/appauth.js',
+    fn: 'getSafeStoragePassword',
     kind: 'security-w',
     anchor: 'Claude Safe Storage',
     count: 1,
+    guardPattern: /KEYFLIP_ALLOW_KEYCHAIN_PROMPT/,
     reason: 'Desktop Safe Storage key; gated on ctx.allowKeychainPrompt or KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
   },
   {
     file: 'src/browser.js',
+    fn: 'safeKey',
     kind: 'security-w',
     anchor: 'b.service',
     count: 1,
@@ -44,6 +51,7 @@ const PRIMITIVE_ALLOWLIST = [
   },
   {
     file: 'src/chat.js',
+    fn: 'safeStoragePassword',
     kind: 'security-w',
     anchor: 'Claude Safe Storage',
     count: 1,
@@ -51,13 +59,16 @@ const PRIMITIVE_ALLOWLIST = [
   },
   {
     file: 'src/claudesources.js',
+    fn: 'resolveDesktopPassword',
     kind: 'security-w',
     anchor: 'Claude Safe Storage',
     count: 1,
+    guardPattern: /if\s*\(\s*!allowPrompt\s*\)/,
     reason: 'Desktop Safe Storage fallback; gated on allowKeychainPrompt or KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
   },
   {
     file: 'src/kiro.js',
+    fn: 'keychainRead',
     kind: 'security-w',
     anchor: 'find-generic-password',
     count: 1,
@@ -66,13 +77,16 @@ const PRIMITIVE_ALLOWLIST = [
   },
   {
     file: 'src/kiro.js',
+    fn: '<module>',
     kind: 'secitem-data',
     anchor: 'kSecReturnData',
     count: 2,
+    guardPattern: /check_owned\s*\(/,
     reason: 'kfkc C helper get/stat/cmp; preceded by attribute-only check_owned() refusing non-owned items (exit 6).',
   },
   {
     file: 'src/kiroapikey.js',
+    fn: 'readValue',
     kind: 'security-w',
     anchor: 'find-generic-password',
     count: 1,
@@ -80,6 +94,7 @@ const PRIMITIVE_ALLOWLIST = [
   },
   {
     file: 'src/kiroapikey.js',
+    fn: 'itemLength',
     kind: 'kfkc-read',
     anchor: "'stat'",
     count: 1,
@@ -87,6 +102,7 @@ const PRIMITIVE_ALLOWLIST = [
   },
   {
     file: 'src/kiroapikey.js',
+    fn: 'readValue',
     kind: 'kfkc-read',
     anchor: "'get'",
     count: 1,
@@ -94,6 +110,7 @@ const PRIMITIVE_ALLOWLIST = [
   },
   {
     file: 'src/login.js',
+    fn: 'readIsolatedCredential',
     kind: 'security-w',
     anchor: 'find-generic-password',
     count: 1,
@@ -101,27 +118,34 @@ const PRIMITIVE_ALLOWLIST = [
   },
   {
     file: 'src/loginhealth.js',
+    fn: 'recaptureApp',
     kind: 'security-w',
     anchor: 'Claude Safe Storage',
     count: 1,
+    guardPattern: /if\s*\(\s*!canReadKeychain\s*\)/,
     reason: 'Daemon recaptureApp; skipped on darwin unless KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1 or test seam.',
   },
   {
     file: 'src/refresh.js',
+    fn: 'checkKiroHash',
     kind: 'security-w',
     anchor: 'cred.keychainService',
     count: 1,
+    guardPattern: /KEYFLIP_ALLOW_KEYCHAIN_PROMPT/,
     reason: 'Daemon checkKiroHash; skipped on darwin unless KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
   },
   {
     file: 'src/refresh.js',
+    fn: 'extractClaudeSession',
     kind: 'security-w',
     anchor: 'CLAUDE_KEYCHAIN_SERVICE',
     count: 1,
+    guardPattern: /KEYFLIP_ALLOW_KEYCHAIN_PROMPT/,
     reason: 'Daemon extractClaudeSession; skipped on darwin unless KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
   },
   {
     file: 'src/stores/keychain.js',
+    fn: '_read',
     kind: 'security-w',
     anchor: 'find-generic-password',
     count: 1,
@@ -129,6 +153,7 @@ const PRIMITIVE_ALLOWLIST = [
   },
   {
     file: 'src/toolusage.js',
+    fn: 'copilotKeychainToken',
     kind: 'security-w',
     anchor: 'COPILOT_SERVICE',
     count: 1,
@@ -138,7 +163,7 @@ const PRIMITIVE_ALLOWLIST = [
 
 // Every call site in src/ to a wrapper function capable of reaching Keychain data.
 // `disposition`:
-//   - 'gated': default/background path; `guardPattern` MUST match the enclosing function text.
+//   - 'gated': default/background path; `guardPattern` MUST match the local window around the call.
 //   - 'explicit': user-initiated command or internal sub-step of an already-explicit action.
 //   - 'write-only': constructs KeychainStore solely for setProfile/delProfile/delLive (no data read).
 //   - 'core-store': core Claude CLI store (`Claude Code-credentials` / `keyflip:*`).
@@ -149,8 +174,9 @@ const WRAPPER_ALLOWLIST = [
     fn: 'dirCredential',
     callee: 'dirCopies',
     count: 1,
-    disposition: 'explicit',
-    reason: 'Runner job prep probes existence without -w first and reads only isolated account dir items.',
+    disposition: 'gated',
+    guardPattern: /dirCopies\(ctx,\s*dir,\s*opts\)/,
+    reason: 'dirCopies skips macOS Keychain -w read unless allowKeychainPrompt / KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
   },
   // src/agyusage.js
   {
@@ -754,16 +780,17 @@ const WRAPPER_ALLOWLIST = [
     callee: 'kiro.status',
     count: 2,
     disposition: 'gated',
-    guardPattern: /kiro\.status\(ctx,\s*\{\}\)/,
-    reason: 'Passes `{}` so kiro.status skips Keychain `-w` on darwin unless opted in.',
+    guardPattern: /kiro\.status\(ctx,\s*kiroDeps\)/,
+    reason: 'Passes kiroDeps without readKeychain so kiro.status skips Keychain `-w` on darwin unless opted in.',
   },
   {
     file: 'src/toolswitch.js',
     fn: 'realAdapter',
     callee: 'kiro.switchAccount',
     count: 1,
-    disposition: 'explicit',
-    reason: 'Autoswitch execution when toolswitch moves Kiro to another saved account.',
+    disposition: 'gated',
+    guardPattern: /if\s*\(\s*!hasKeychainConsent\(ctx,\s*opts\)\s*\)/,
+    reason: 'Daemon toolswitch only calls kiro.switchAccount on darwin when explicit Keychain consent is present.',
   },
   {
     file: 'src/toolswitch.js',
@@ -779,8 +806,9 @@ const WRAPPER_ALLOWLIST = [
     fn: 'realAdapter',
     callee: 'antigravity.switchTo',
     count: 2,
-    disposition: 'explicit',
-    reason: 'Autoswitch execution / rollback when toolswitch moves Antigravity.',
+    disposition: 'gated',
+    guardPattern: /hasKeychainConsent\(ctx,\s*opts\)/,
+    reason: 'Daemon toolswitch only calls antigravity.switchTo on darwin when explicit Keychain consent is present.',
   },
   // src/toolusage.js
   {
@@ -991,6 +1019,20 @@ function scanPrimitivesText(text, rel) {
   const hits = [];
   const arrays = extractArrayLiterals(text);
   const hitLines = new Set();
+  const lines = text.split('\n');
+
+  function makePrimitiveHit(lineNo, kind, snippet) {
+    const enc = findEnclosingFn(lines, lineNo - 1, rel);
+    const preStart = Math.max(enc.startLine, lineNo - 1 - LOCAL_PRE);
+    return {
+      file: rel,
+      line: lineNo,
+      fn: enc.name,
+      kind: kind,
+      snippet: snippet,
+      localPre: lines.slice(preStart, lineNo).join('\n'),
+    };
+  }
 
   // 1. security find-generic-password with -w or -g anywhere inside the balanced arg array,
   //    including when the subcommand is held in a variable (`[op, '-s', svc, '-w']`).
@@ -1003,18 +1045,17 @@ function scanPrimitivesText(text, rel) {
       !/\badd-generic-password\b/.test(arr.pre);
     if (isFindGeneric || isSecurityVarCall) {
       hitLines.add(arr.line);
-      hits.push({ file: rel, line: arr.line, kind: 'security-w', snippet: arr.body });
+      hits.push(makePrimitiveHit(arr.line, 'security-w', arr.body));
     }
   }
 
   // Also catch dynamic `args.push('-w')` / `args.push('-g')` near a `security` call.
-  const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
     if (/^\s*\/\//.test(lines[i])) continue;
     if (/\.push\s*\(\s*['"]-[wg]['"]\s*\)/.test(lines[i])) {
       const ctxWin = lines.slice(Math.max(0, i - 15), Math.min(lines.length, i + 15)).join('\n');
       if (/\b(security|SECURITY|find-generic-password)\b/.test(ctxWin) && !hitLines.has(i + 1)) {
-        hits.push({ file: rel, line: i + 1, kind: 'security-w', snippet: ctxWin });
+        hits.push(makePrimitiveHit(i + 1, 'security-w', ctxWin));
       }
     }
 
@@ -1024,7 +1065,7 @@ function scanPrimitivesText(text, rel) {
     if (/\[\s*['"](stat|cmp|get)['"]/.test(lines[i]) && !/['"](git|gh|bw|npm|node|launchctl)['"]/.test(preCmd)) {
       if (/\b(run|execRun|defaultRun|runner|spawnSync|spawn|execFileSync|execFile)\s*\(/.test(preCmd)) {
         const snippet = lines.slice(Math.max(0, i - 2), Math.min(lines.length, i + 3)).join('\n');
-        hits.push({ file: rel, line: i + 1, kind: 'kfkc-read', snippet: snippet });
+        hits.push(makePrimitiveHit(i + 1, 'kfkc-read', snippet));
       }
     }
 
@@ -1037,7 +1078,7 @@ function scanPrimitivesText(text, rel) {
         .replace(/\/\*[\s\S]*?\*\//g, '');
       const sinceQuery = prevLines.slice(Math.max(0, prevLines.lastIndexOf('q_service(')));
       if (/kSecReturnData/.test(sinceQuery)) {
-        hits.push({ file: rel, line: i + 1, kind: 'secitem-data', snippet: sinceQuery });
+        hits.push(makePrimitiveHit(i + 1, 'secitem-data', sinceQuery));
       }
     }
   }
@@ -1072,19 +1113,13 @@ function findEnclosingFn(lines, lineIdx, relPath) {
   return { name: '<module>', startLine: 0 };
 }
 
-function enclosingBody(lines, startLine, callLineIdx) {
-  let end = lines.length;
-  for (let i = Math.max(startLine + 1, callLineIdx + 1); i < Math.min(lines.length, startLine + 260); i++) {
-    if (/^(?:export\s+)?(?:async\s+)?function\s+[A-Za-z0-9_$]+\s*\(/.test(lines[i])) {
-      end = i;
-      break;
-    }
-    if (/^\s{4}name:\s*['"][A-Za-z0-9_]+['"]/.test(lines[i])) {
-      end = i;
-      break;
-    }
-  }
-  return lines.slice(startLine, end).join('\n');
+const LOCAL_PRE = 15;
+const LOCAL_POST = 3;
+
+function localWindow(lines, startLine, callLineIdx, pre, post) {
+  const from = Math.max(startLine, callLineIdx - (pre == null ? LOCAL_PRE : pre));
+  const to = Math.min(lines.length, callLineIdx + 1 + (post == null ? LOCAL_POST : post));
+  return lines.slice(from, to).join('\n');
 }
 
 const WRAPPER_RULES = [
@@ -1149,14 +1184,13 @@ function scanWrappersText(text, rel) {
       if (rule.onlyFile && !rule.onlyFile(rel)) continue;
       if (!rule.re.test(scanLine)) continue;
       const enc = findEnclosingFn(lines, i, rel);
-      const body = enclosingBody(lines, enc.startLine, i);
       hits.push({
         file: rel,
         line: i + 1,
         fn: enc.name,
         callee: rule.callee,
         snippet: line.trim(),
-        body: body,
+        localWindow: localWindow(lines, enc.startLine, i),
       });
     }
   }
@@ -1167,12 +1201,37 @@ function auditPrimitives(hits, allowlist, opts) {
   opts = opts || {};
   const counts = new Map();
   for (const h of hits) {
-    const matches = allowlist.filter((a) => a.file === h.file && a.kind === h.kind && h.snippet.includes(a.anchor));
+    const matches = allowlist.filter(
+      (a) => a.file === h.file && a.fn === h.fn && a.kind === h.kind && h.snippet.includes(a.anchor),
+    );
     assert.ok(
       matches.length >= 1,
-      'Unallowlisted prompt-capable Keychain call at ' + h.file + ':' + h.line + ' (' + h.kind + '):\n' + h.snippet,
+      'Unallowlisted prompt-capable Keychain call at ' +
+        h.file +
+        ':' +
+        h.line +
+        ' in ' +
+        h.fn +
+        '() (' +
+        h.kind +
+        '):\n' +
+        h.snippet,
     );
     for (const m of matches) {
+      if (m.guardPattern instanceof RegExp) {
+        assert.ok(
+          m.guardPattern.test(h.localPre),
+          'Gated Keychain primitive missing local guard before ' +
+            h.file +
+            ':' +
+            h.line +
+            ' in ' +
+            h.fn +
+            '() (' +
+            h.kind +
+            ')',
+        );
+      }
       counts.set(m, (counts.get(m) || 0) + 1);
     }
   }
@@ -1215,7 +1274,7 @@ function auditWrappers(hits, allowlist, opts) {
         'Gated wrapper entry missing guardPattern: ' + entry.file + ':' + entry.fn,
       );
       assert.ok(
-        entry.guardPattern.test(h.body),
+        entry.guardPattern.test(h.localWindow),
         'Gated Keychain wrapper call missing expected darwin/opt-in guard at ' +
           h.file +
           ':' +
@@ -1360,5 +1419,72 @@ test('audit scanner catches unguarded Round-1 status/failover callers, unallowli
         skipCountCheck: true,
       }),
     /Unallowlisted prompt-capable Keychain call/,
+  );
+
+  // Round-4: unguarded toolswitch.js calling kiro.switchAccount or agy.switchTo without hasKeychainConsent
+  const round4ToolswitchKiro = [
+    'async function realAdapter(ctx, tool, opts) {',
+    '  return {',
+    '    switchTo: (slug) => kiro.switchAccount(ctx, slug, {}),',
+    '  };',
+    '}',
+  ].join('\n');
+  assert.throws(
+    () =>
+      auditWrappers(scanWrappersText(round4ToolswitchKiro, 'src/toolswitch.js'), WRAPPER_ALLOWLIST, {
+        skipCountCheck: true,
+      }),
+    /missing expected darwin\/opt-in guard/,
+  );
+
+  const round4ToolswitchAgy = [
+    'async function realAdapter(ctx, tool, opts) {',
+    '  return {',
+    '    switchTo: async (slug) => { await agy.switchTo(ctx, slug, {}); },',
+    '  };',
+    '}',
+  ].join('\n');
+  assert.throws(
+    () =>
+      auditWrappers(scanWrappersText(round4ToolswitchAgy, 'src/toolswitch.js'), WRAPPER_ALLOWLIST, {
+        skipCountCheck: true,
+      }),
+    /missing expected darwin\/opt-in guard/,
+  );
+
+  // Round-4: accountdir.dirCopies reading -w without kcAllowed local guard
+  const round4Accountdir = [
+    'function dirCopies(ctx, dir, opts) {',
+    "  if (platformOf(ctx, opts) === 'darwin' && run) {",
+    "    const r = run('/usr/bin/security', ['find-generic-password', '-s', svc, '-w']);",
+    '    return r;',
+    '  }',
+    '}',
+  ].join('\n');
+  assert.throws(
+    () =>
+      auditPrimitives(scanPrimitivesText(round4Accountdir, 'src/accountdir.js'), PRIMITIVE_ALLOWLIST, {
+        skipCountCheck: true,
+      }),
+    /missing local guard before src\/accountdir\.js/,
+  );
+
+  // Local-window check: a second unguarded call 25 lines after a guarded call in the same function fails
+  const filler = Array.from({ length: 22 }, (_, i) => '  const pad' + i + ' = ' + i + ';').join('\n');
+  const secondUnguardedInSameFn = [
+    'async function cmdStatus(ctx, rest) {',
+    "  const readKeychain = rest.indexOf('--read-keychain') !== -1;",
+    '  const first = _browserswitch.status(ctx, { run: ctx.run, readKeychain: readKeychain, noKeychainPrompt: !readKeychain });',
+    filler,
+    '  const sneakySecond = _browserswitch.status(ctx, { run: ctx.run });',
+    '  return [first, sneakySecond];',
+    '}',
+  ].join('\n');
+  assert.throws(
+    () =>
+      auditWrappers(scanWrappersText(secondUnguardedInSameFn, 'src/cli.js'), WRAPPER_ALLOWLIST, {
+        skipCountCheck: true,
+      }),
+    /missing expected darwin\/opt-in guard/,
   );
 });

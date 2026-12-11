@@ -13,11 +13,12 @@
 // (identity.inUseAccounts counts runner jobs).
 //
 // Credentials in the own directory. Claude keeps them in .credentials.json (0600) and, on macOS, may
-// move them into its Keychain item named from a hash of the directory. Both copies are read and the
-// newer one (by the access token's expiry) is what the directory holds; a stale Keychain copy is
-// removed when keyflip writes a newer login, so the two never disagree. A renewed login is written back
-// only to the SAME account, and only after the directory's identity (.claude.json oauthAccount) is
-// checked against that account: a directory signed in to someone else is never saved anywhere.
+// move them into its Keychain item named from a hash of the directory. By default on macOS, background/runner
+// paths skip reading the Keychain copy (since the claude binary creates it and `-w` prompts without consent)
+// and rely on .credentials.json; only with explicit consent (allowKeychainPrompt / KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1)
+// are both copies read and compared by expiry. A renewed login is written back only to the SAME account,
+// and only after the directory's identity (.claude.json oauthAccount) is checked against that account: a directory
+// signed in to someone else is never saved anywhere.
 //
 // Shared, read-mostly items (settings.json, CLAUDE.md, skills, commands, agents) follow the user in
 // through the same manifest-tracked links the parallel session uses (session.js), set up once.
@@ -80,7 +81,12 @@ function dirCopies(ctx, dir, opts) {
   }
   let keychain = null;
   const run = runOf(opts);
-  if (platformOf(ctx, opts) === 'darwin' && run) {
+  const env = (opts && opts.env) || (ctx && ctx.env) || process.env;
+  const kcAllowed =
+    !!(opts && opts.allowKeychainPrompt === true) ||
+    !!(ctx && ctx.allowKeychainPrompt === true) ||
+    (env && env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1');
+  if (platformOf(ctx, opts) === 'darwin' && run && kcAllowed) {
     try {
       const svc = _login.isoKeychainService(dir);
       const probe = run('/usr/bin/security', ['find-generic-password', '-s', svc], undefined, { timeoutMs: 8000 });

@@ -143,15 +143,6 @@ function addByService(ctx, account, service, d) {
   if (!itemExists(service, deps)) {
     throw err('no Keychain item with service "' + service + '"; nothing was recorded', 'KIRO_APIKEY_MISSING');
   }
-  // Reading the length of an item another program created makes macOS ask once for permission: say so
-  // BEFORE the prompt appears (default skips the read and the prompt altogether unless --length is passed).
-  if (deps.length && deps.notify) {
-    deps.notify(
-      'macOS will ask once for permission to read "' +
-        service +
-        '" (to show its length); choose Always Allow, or drop --length',
-    );
-  }
   const meta = { account: account, service: service, owned: false, addedAt: nowIso(ctx) };
   writeMeta(ctx, account, meta);
   return Object.assign({ present: true, bytes: itemLength(ctx, service, deps) }, meta);
@@ -189,17 +180,10 @@ function listKeys(ctx, d) {
     return [];
   }
   const out = [];
-  let told = false;
   files.sort().forEach(function (f) {
     const m = readMeta(ctx, f.replace(/\.json$/, ''));
     if (!m) return;
     const present = !isHold(m.service) && itemExists(m.service, deps);
-    if (present && !m.owned && deps.length && deps.notify && !told) {
-      told = true;
-      deps.notify(
-        'macOS may ask once for permission to read a key item made by another program (to show its length); choose Always Allow, or drop --length',
-      );
-    }
     out.push({
       account: m.account,
       service: m.service,

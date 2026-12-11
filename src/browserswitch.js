@@ -105,9 +105,7 @@ function classifyVerifyResult(res, err, wantOrg) {
       .filter(Boolean);
     if (!uuids.length) return { outcome: 'stale-session', reason: 'stale-session' };
     if (wantOrg) {
-      return uuids.indexOf(wantOrg) !== -1
-        ? { outcome: 'ok' }
-        : { outcome: 'wrong-org', reason: 'wrong-org' };
+      return uuids.indexOf(wantOrg) !== -1 ? { outcome: 'ok' } : { outcome: 'wrong-org', reason: 'wrong-org' };
     }
     return { outcome: 'ok' };
   }
@@ -374,6 +372,22 @@ async function align(ctx, name, opts) {
   return out;
 }
 
+function skippedBrowserRow(b) {
+  return {
+    id: b.id,
+    name: b.name,
+    signedIn: null,
+    org: null,
+    account: null,
+    email: null,
+    label: 'unknown (keychain skipped)',
+    verified: null,
+    rotated: false,
+    note: 'not rotated',
+    keychainSkipped: true,
+  };
+}
+
 // §11: Read-only browser surface status. Shows Chrome's (and other installed browsers') claude.ai
 // account and explicitly marks it "not rotated" (no automatic rotation, never on the gateway).
 function status(ctx, opts) {
@@ -398,19 +412,7 @@ function status(ctx, opts) {
   const rows = list.map(function (b) {
     if (!allowRead) {
       cookiesByRow.push(null);
-      return {
-        id: b.id,
-        name: b.name,
-        signedIn: null,
-        org: null,
-        account: null,
-        email: null,
-        label: 'unknown (keychain skipped)',
-        verified: null,
-        rotated: false,
-        note: 'not rotated',
-        keychainSkipped: true,
-      };
+      return skippedBrowserRow(b);
     }
     let ck = null;
     try {
