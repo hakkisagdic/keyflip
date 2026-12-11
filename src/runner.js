@@ -61,6 +61,7 @@ const DEFAULT_MAX_RUN_HOURS = {
 };
 const LABEL = 'dev.keyflip.runner';
 const SUBCOMMANDS = [
+  'start',
   'status',
   'logs',
   'wait',
@@ -76,6 +77,7 @@ const SUBCOMMANDS = [
 ];
 const PRIORITIES = ['high', 'normal', 'low'];
 const PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
+const PRIORITY_REASON_MAX = 200;
 const ID_RE = /^j-\d{8}-\d{6}-[0-9a-f]{6}$/;
 const LIVE = ['queued', 'waiting', 'running'];
 const STALE_REQUEST_MS = 10 * 60 * 1000;
@@ -514,6 +516,26 @@ function parsePriority(raw, required) {
     );
   }
   return s;
+}
+
+function sanitizePriorityReason(raw) {
+  if (raw === undefined || raw === null || typeof raw !== 'string') return null;
+  const collapsed = raw.replace(/[\r\n]+/g, ' ').trim();
+  if (!collapsed) return null;
+  const scrubbed = ledger.scrub(collapsed, null, PRIORITY_REASON_MAX);
+  return (scrubbed ? scrubbed.trim() : '') || null;
+}
+
+function parsePriorityReason(priority, raw) {
+  const cleaned = sanitizePriorityReason(raw);
+  if (priority === 'high' && !cleaned) {
+    throw new Error('a reason is required for high priority (--reason <text>)');
+  }
+  return cleaned;
+}
+
+function formatPriorityLedgerReason(from, to, by, why) {
+  return 'from=' + from + ' to=' + to + ' by=' + (by || '-') + ' why=' + (why || '-');
 }
 
 function priorityRank(rec) {
@@ -1518,6 +1540,7 @@ async function submit(ctx, spec, opts) {
   const cmd = Array.isArray(spec.cmd) ? spec.cmd.map(String) : [];
   if (!cmd.length || !cmd[0]) throw new Error('nothing to run: give the command after --');
   const priority = parsePriority(spec.priority);
+  const priorityReason = parsePriorityReason(priority, spec.reason);
   const explicitPid =
     spec.ownerPid !== undefined && spec.ownerPid !== null && spec.ownerPid !== ''
       ? parseOwnerPid(spec.ownerPid, true)
@@ -1565,6 +1588,7 @@ async function submit(ctx, spec, opts) {
     light: explicitLight || !!matchedLightPattern,
     lightBy: matchedLightPattern ? 'pattern:' + matchedLightPattern : null,
     priority: priority,
+    priorityReason: priorityReason,
     parentJob: null,
     waitingSince: null,
     state: 'queued',
@@ -1630,7 +1654,7 @@ async function submit(ctx, spec, opts) {
           ctx,
           'run.priority',
           after,
-          { result: 'none->high', reason: 'from=none to=high by=' + (by || '-') },
+          { result: 'none->high', reason: formatPriorityLedgerReason('none', 'high', by, priorityReason) },
           { nowMs: nowMs },
         );
       }
@@ -1644,7 +1668,7 @@ async function submit(ctx, spec, opts) {
       ctx,
       'run.priority',
       cur || rec,
-      { result: 'none->high', reason: 'from=none to=high by=' + (by || '-') },
+      { result: 'none->high', reason: formatPriorityLedgerReason('none', 'high', by, priorityReason) },
       { nowMs: nowMs },
     );
   }
@@ -1660,6 +1684,7 @@ function withCritical(rec, deps) {
     light: !!rec.light,
     lightBy: rec.lightBy || null,
     priority: normalizePriority(rec.priority),
+    priorityReason: rec.priorityReason ? redact(String(rec.priorityReason)) : null,
     parentJob: rec.parentJob || null,
     waitingSince: rec.waitingSince || null,
     flags: rec.flags && typeof rec.flags === 'object' ? Object.assign({}, rec.flags) : {},
@@ -2200,6 +2225,7 @@ function prio(ctx, id, priority, opts) {
   opts = opts || {};
   checkId(id);
   const to = parsePriority(priority, true);
+  const priorityReason = parsePriorityReason(to, opts.reason);
   let from = null;
   const updated = updateJob(ctx, id, function (r) {
     if (r.state !== 'waiting' && r.state !== 'queued') {
@@ -2207,6 +2233,7 @@ function prio(ctx, id, priority, opts) {
     }
     from = normalizePriority(r.priority);
     r.priority = to;
+    if (priorityReason !== null || from !== to) r.priorityReason = priorityReason;
     return r;
   });
   if (!updated) {
@@ -2224,11 +2251,18 @@ function prio(ctx, id, priority, opts) {
       ctx,
       'run.priority',
       updated,
-      { result: from + '->' + to, reason: 'from=' + from + ' to=' + to + ' by=' + (by || '-') },
+      { result: from + '->' + to, reason: formatPriorityLedgerReason(from, to, by, priorityReason) },
       { nowMs: nowMsOf(opts.deps) },
     );
   }
-  return { job: withCritical(updated, opts.deps), from: from, to: to, by: by, changed: from !== to };
+  return {
+    job: withCritical(updated, opts.deps),
+    from: from,
+    to: to,
+    by: by,
+    reason: priorityReason,
+    changed: from !== to,
+  };
 }
 
 // ---- at-risk scan -----------------------------------------------------------------------------------
@@ -2469,12 +2503,15 @@ export {
   LABEL,
   SUBCOMMANDS,
   PRIORITIES,
+  PRIORITY_REASON_MAX,
   APP_BUNDLES,
   runnerDir,
   flagNoticeFile,
   parseOwner,
   normalizePriority,
   parsePriority,
+  sanitizePriorityReason,
+  parsePriorityReason,
   findOwnerProcess,
   resolveMaxRunMs,
   checkFlags,

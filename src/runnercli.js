@@ -12,13 +12,14 @@ import * as accountdir from './accountdir.js';
 import * as profiles from './profiles.js';
 
 const RUN_USAGE = [
-  'usage: keyflip run --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical] [--light]',
-  '                   [--priority high|normal|low] [--cwd D] [--log F] [--label L] [--owner-pid N]',
+  'usage: keyflip run [start] --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical] [--light]',
+  '                   [--priority high|normal|low] [--reason <text>] [--cwd D] [--log F] [--label L] [--owner-pid N]',
   '                   [--max-hours N] [--env KEY=VALUE]... -- <cmd...>',
-  "                   (an option this command does not know is refused; --env cannot set the job's login or API key)",
-  '       keyflip run --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
-  '                   [--fallback <provider>] [--owner …] [--critical] [--light] [--priority high|normal|low]',
-  '                   [--attach] -- claude -p "…"',
+  "                   (an option this command does not know is refused; --env cannot set the job's login or API key;",
+  '                    --priority high requires --reason <text>)',
+  '       keyflip run [start] --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
+  '                   [--fallback <provider>] [--owner …] [--critical] [--light]',
+  '                   [--priority high|normal|low] [--reason <text>] [--attach] -- claude -p "…"',
   "                   (--attach: run it here, on this terminal's stdio, not under the runner; it counts as",
   "                    a running job on that account until it exits; the exit code is the command's,",
   '                    or 75 when no account has room now or the pick queue stayed full)',
@@ -31,8 +32,8 @@ const RUN_USAGE = [
   '       keyflip run list [--owner X] [--tool T] [--running] [--all]',
   '                        (--all: include archived finished jobs)',
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S; stop --signal S --grace S [--force])',
-  '       keyflip run prio <id> <high|normal|low> [--by <tool>:<name>]',
-  '                                                   (change a waiting/queued job priority)',
+  '       keyflip run prio <id> <high|normal|low> [--by <tool>:<name>] [--reason <text>]',
+  '                                                   (change a waiting/queued job priority; high requires --reason)',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
   '       keyflip run orphans-at-risk [--tool T]      (read-only: what would die if that app quit)',
   '       keyflip run install [--force]|uninstall|service [--check]|serve (the launchd agent ' + runner.LABEL + ')',
@@ -40,6 +41,8 @@ const RUN_USAGE = [
   '  The job runs under the keyflip runner in its own process group, not under the caller, so it',
   '  survives the caller (and its app) quitting. keyflip run <account> still starts a parallel session.',
 ].join('\n');
+
+const PRIO_USAGE = 'usage: keyflip run prio <id> <high|normal|low> [--by <tool>:<name>] [--reason <text>]';
 
 const LEDGER_USAGE = [
   'usage: keyflip ledger [query] [--since 2h] [--until T] [--tool T] [--kind K] [--owner X]',
@@ -151,6 +154,7 @@ const START_FLAGS = [
   'critical',
   'light',
   'priority',
+  'reason',
   'attach',
   'force',
   'json',
@@ -206,7 +210,8 @@ function startFailCode(e) {
 // deps: submit (runner.submit), pace (pace deps: infos, jobs, nowMs, …), env (the base environment).
 async function startOnAccount(ctx, f, cmd, deps) {
   deps = deps || {};
-  if (f.priority !== undefined) runner.parsePriority(f.priority, true);
+  const startPriority = f.priority !== undefined ? runner.parsePriority(f.priority, true) : 'normal';
+  runner.parsePriorityReason(startPriority, f.reason);
   const submit = deps.submit || runner.submit;
   const paceDeps = Object.assign({ model: f.model, strategy: f.strategy }, deps.pace || {});
   let account;
@@ -288,6 +293,7 @@ async function startOnAccount(ctx, f, cmd, deps) {
       criticalLock: f['critical-lock'],
       light: !!f.light,
       priority: f.priority,
+      reason: f.reason,
       ownerPid: f['owner-pid'],
       maxHours: f['max-hours'],
       env: env,
@@ -408,6 +414,7 @@ async function startOnFallback(ctx, f, cmd, deps, why) {
     criticalLock: f['critical-lock'],
     light: !!f.light,
     priority: f.priority,
+    reason: f.reason,
     ownerPid: f['owner-pid'],
     maxHours: f['max-hours'],
     env: env,
@@ -450,6 +457,7 @@ async function runCli(ctx, rest, io, deps) {
         'fallback',
         'strategy',
         'priority',
+        'reason',
         'by',
         'env',
       ],
@@ -459,10 +467,11 @@ async function runCli(ctx, rest, io, deps) {
     return io.fail(e.message + '\n' + RUN_USAGE);
   }
   const f = p.flags;
+  const isStart = !sub || sub === 'start';
 
   // FAB-2223: an option this command does not know is refused, never silently dropped (`--env FOO=1` used to
   // vanish and the job ran without it). The starting form knows these; the subcommands keep their own.
-  if (!sub) {
+  if (isStart) {
     const known = START_FLAGS;
     const bad = Object.keys(f).filter((k) => known.indexOf(k) === -1);
     if (bad.length)
@@ -471,7 +480,8 @@ async function runCli(ctx, rest, io, deps) {
       );
     if (f.priority !== undefined) {
       try {
-        runner.parsePriority(f.priority, true);
+        const parsedPrio = runner.parsePriority(f.priority, true);
+        runner.parsePriorityReason(parsedPrio, f.reason);
       } catch (e) {
         return io.fail(e.message + '\n' + RUN_USAGE);
       }
@@ -487,7 +497,7 @@ async function runCli(ctx, rest, io, deps) {
     f.extraEnv = extraEnv; // read by startOnAccount / startOnFallback
   }
 
-  if (!sub) {
+  if (isStart) {
     if (!cmd.length) return io.fail('nothing to run: put the command after --\n' + RUN_USAGE);
     let rec;
     let picked = null;
@@ -534,6 +544,7 @@ async function runCli(ctx, rest, io, deps) {
           criticalLock: f['critical-lock'],
           light: !!f.light,
           priority: f.priority,
+          reason: f.reason,
           ownerPid: f['owner-pid'],
           maxHours: f['max-hours'],
           env: extraEnv ? Object.assign({}, process.env, extraEnv) : undefined,
@@ -599,6 +610,7 @@ async function runCli(ctx, rest, io, deps) {
         io.print('  command: ' + j.cmd.join(' '));
         io.print('  log: ' + j.log);
         io.print('  priority: ' + (j.priority || 'normal'));
+        if (j.priorityReason) io.print('  priority reason: ' + j.priorityReason);
         if (j.parentJob) io.print('  parent job: ' + j.parentJob);
         if (j.light) io.print('  light: true');
         if (j.waitingSince) io.print('  waiting since: ' + j.waitingSince);
@@ -658,27 +670,44 @@ async function runCli(ctx, rest, io, deps) {
       return;
     }
     case 'prio': {
-      const badPrioFlags = Object.keys(f).filter((k) => ['by', 'json', 'help'].indexOf(k) === -1);
+      const badPrioFlags = Object.keys(f).filter((k) => ['by', 'reason', 'json', 'help'].indexOf(k) === -1);
       if (badPrioFlags.length) {
         return io.fail(
           'unknown option' +
             (badPrioFlags.length > 1 ? 's' : '') +
             ': ' +
             badPrioFlags.map((k) => '--' + k).join(', ') +
-            '\nusage: keyflip run prio <id> <high|normal|low> [--by <tool>:<name>]',
+            '\n' +
+            PRIO_USAGE,
         );
       }
       if (!p.pos[0] || !p.pos[1] || p.pos.length > 2) {
-        return io.fail('usage: keyflip run prio <id> <high|normal|low> [--by <tool>:<name>]');
+        return io.fail(PRIO_USAGE);
+      }
+      try {
+        const parsedPrio = runner.parsePriority(p.pos[1], true);
+        runner.parsePriorityReason(parsedPrio, f.reason);
+      } catch (e) {
+        return io.fail(e.message + '\n' + PRIO_USAGE);
       }
       let r;
       try {
-        r = runner.prio(ctx, p.pos[0], p.pos[1], { by: f.by });
+        r = runner.prio(ctx, p.pos[0], p.pos[1], { by: f.by, reason: f.reason });
       } catch (e) {
         return io.fail(e.message);
       }
       out(r, function () {
-        io.print(r.job.id + '  priority ' + r.from + ' -> ' + r.to + ' (by ' + (r.by || '-') + ')');
+        io.print(
+          r.job.id +
+            '  priority ' +
+            r.from +
+            ' -> ' +
+            r.to +
+            ' (by ' +
+            (r.by || '-') +
+            ')' +
+            (r.reason ? '  why: ' + r.reason : ''),
+        );
       });
       return;
     }

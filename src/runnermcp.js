@@ -153,6 +153,11 @@ const mcpTools = [
           enum: runner.PRIORITIES,
           description: 'Queue priority when runner.maxJobs is full: high, normal (default), or low.',
         },
+        reason: {
+          type: 'string',
+          description:
+            'Why this priority was chosen (required when priority is "high"; optional for normal/low; single-line, max 200 chars).',
+        },
         confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
       },
       required: ['command', 'confirm'],
@@ -177,6 +182,7 @@ const mcpTools = [
             model: args.model,
             light: args.light === true,
             priority: args.priority,
+            reason: args.reason,
           },
           (args.command || []).map(String),
           {},
@@ -194,6 +200,7 @@ const mcpTools = [
         criticalLock: args.criticalLock,
         light: args.light === true,
         priority: args.priority,
+        reason: args.reason,
       });
       return { job: rec };
     },
@@ -226,7 +233,7 @@ const mcpTools = [
     name: 'keyflip_run_prio',
     title: 'Change a waiting runner job priority',
     description:
-      'Change the queue priority (high, normal, low) of a waiting or queued runner job. Refused for running or finished jobs. Ask the user first, then set confirm=true.',
+      'Change the queue priority (high, normal, low) of a waiting or queued runner job. High priority requires a non-empty reason. Refused for running or finished jobs. Ask the user first, then set confirm=true.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -236,6 +243,11 @@ const mcpTools = [
           type: 'string',
           description: 'Optional actor label (e.g. "<tool>:<name>"). Defaults to KEYFLIP_RUN_OWNER or the job owner.',
         },
+        reason: {
+          type: 'string',
+          description:
+            'Why this priority was chosen (required when priority is "high"; optional for normal/low; single-line, max 200 chars).',
+        },
         confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
       },
       required: ['id', 'priority', 'confirm'],
@@ -244,7 +256,7 @@ const mcpTools = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     run: async function (ctx, args) {
       needConfirm(args);
-      return runner.prio(ctx, String(args.id), args.priority, { by: args.by });
+      return runner.prio(ctx, String(args.id), args.priority, { by: args.by, reason: args.reason });
     },
   },
 ];
