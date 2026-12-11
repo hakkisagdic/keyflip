@@ -877,6 +877,35 @@ test('the account filter uses the stored account', async function () {
   assert.strictEqual(only.conversations.length, 2, 'both sit in the gmail window');
   const none = convindex.catalog(ctx, { account: 'yahoo' });
   assert.strictEqual(none.conversations.length, 0, 'a row that is not there never matches');
+
+  // Ensure search({ account, limit }) narrows activeSources BEFORE applying limit so a lower-ranked
+  // account still fills its requested page rather than being dropped post-limit.
+  profiles.write(ctx.configDir, { name: 'yahoo', email: 'y@example.com' });
+  fs.writeFileSync(
+    path.join(logDir, 'keyflip.log'),
+    '2026-10-14T09:00:00.000Z active -> gmail\n2026-10-14T12:00:00.000Z active -> yahoo\n',
+    { mode: 0o600 },
+  );
+  writeClaude(ctx, 'yahoo-db', [
+    {
+      type: 'user',
+      timestamp: '2026-10-14T13:00:00.000Z',
+      message: { role: 'user', content: 'database migration note for yahoo' },
+    },
+  ]);
+  // Give gmail-db a much higher term frequency so it outranks yahoo-db globally
+  writeClaude(ctx, 'db-1', [
+    {
+      type: 'user',
+      timestamp: '2026-10-14T10:00:00.000Z',
+      message: { role: 'user', content: 'database migration database migration database migration plan' },
+    },
+  ]);
+  await convindex.build(ctx, { force: true });
+  const yahooPage = await convindex.search(ctx, 'database migration', { account: 'yahoo', limit: 1 });
+  assert.strictEqual(yahooPage.hits.length, 1, 'account filter before limit fills the page for yahoo');
+  assert.strictEqual(yahooPage.hits[0].id, 'claude:local:yahoo-db');
+  assert.strictEqual(yahooPage.accountFiltered, 'yahoo');
 });
 
 test('when the embedding model changes, vectors regenerate incrementally newest-first across dimension changes', async function () {
@@ -922,14 +951,23 @@ test('when the embedding model changes, vectors regenerate incrementally newest-
   assert.strictEqual(r2.embedded, 1);
   assert.strictEqual(r2.embedding.remainingSources, 1);
   const metaMid = readManifest(ctx);
-  assert.strictEqual(metaMid.sources['claude:local:new-chat'].vec.model, 'bge-m3');
-  assert.strictEqual(metaMid.sources['claude:local:new-chat'].vec.dim, 16);
+  assert.strictEqual(
+    metaMid.sources['claude:local:new-chat'].vec.model,
+    'nomic-embed-text',
+    'legacy meta row stays untouched',
+  );
   assert.strictEqual(metaMid.sources['claude:local:old-chat'].vec.model, 'nomic-embed-text');
+  const bgeSpace = convindex.buildSpaceOf(ctx, { model: 'bge-m3' });
+  const bgeMid = convindex.readSpaceVec(ctx, bgeSpace.hash);
+  assert.strictEqual(bgeMid.model, 'bge-m3');
+  assert.strictEqual(bgeMid.rows['claude:local:new-chat'].dim, 16);
+  assert.strictEqual(bgeMid.rows['claude:local:old-chat'], undefined);
 
-  // Hybrid search works seamlessly mid-migration when mode='hybrid' is requested.
+  // Hybrid search works seamlessly mid-migration when mode='hybrid' and searchSpace='build'.
   const hyMid = await convindex.search(ctx, 'harcama bütçe', {
     mode: 'hybrid',
     model: 'bge-m3',
+    searchSpace: 'build',
     post: stubPost({ dim: 16 }),
   });
   assert.strictEqual(hyMid.ok, true);
@@ -946,7 +984,7 @@ test('when the embedding model changes, vectors regenerate incrementally newest-
   assert.strictEqual(r3.embedding.remainingSources, 0);
   const stAfter = convindex.status(ctx, { model: 'bge-m3' });
   assert.strictEqual(stAfter.coverage, 100);
-  assert.strictEqual(stAfter.staleVectorSources, 0);
+  assert.strictEqual(stAfter.staleVectorSources, 2, 'legacy nomic-embed-text vectors remain intact on disk');
 });
 
 test('search() defaults to lexical (pure BM25) when opts.mode is omitted, never hitting the embedding endpoint', async function () {
@@ -1007,6 +1045,7 @@ test('read-only search paths (semantic and search) never spawn a background writ
   try {
     const sem = await convindex.semantic(ctx, 'database', {
       model: 'bge-m3',
+      searchSpace: 'build',
       spawn: customSpawn,
     });
     assert.strictEqual(sem.ok, false);
@@ -1021,6 +1060,7 @@ test('read-only search paths (semantic and search) never spawn a background writ
   const hy = await convindex.search(ctx, 'database', {
     mode: 'hybrid',
     model: 'bge-m3',
+    searchSpace: 'build',
     spawn: customSpawn,
     post: stubPost({ dim: 16 }),
   });
@@ -2430,7 +2470,9 @@ test('K5: a re-embed with a different model re-embeds a gone source from its sto
   assert.strictEqual(r.ok, true);
   const row = readManifest(ctx).sources[id];
   assert.ok(row.sourceGoneAt);
-  assert.ok(row.vec && row.vec.space !== oldSpace, 'vectors follow the new model');
+  assert.strictEqual(row.vec && row.vec.space, oldSpace, 'legacy vectors remain intact');
+  const nomicSp = convindex.readSpaceVec(ctx, convindex.buildSpaceOf(ctx, { model: 'nomic-embed-text' }).hash);
+  assert.ok(nomicSp && nomicSp.rows[id] && nomicSp.rows[id].dim === 12, 'vectors written into new model space');
   assert.ok(
     seen.some((t) => /zebrafish/.test(t)),
     'embedded from the stored chunk text',

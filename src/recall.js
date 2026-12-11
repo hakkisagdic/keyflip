@@ -8,6 +8,7 @@ import path from 'path';
 import * as memory from './memory.js';
 import * as _llm from './llm.js';
 import * as _embed from './embed.js';
+import * as _convindex from './convindex.js';
 import _crypto from 'crypto';
 import { tokenize, scores as bm25Scores } from './bm25.js';
 
@@ -139,10 +140,17 @@ async function semanticSearch(ctx, query, opts) {
   const docs = corpus(ctx);
   if (!docs.length) return { ok: false, reason: 'no-keepsakes', hits: [] };
 
-  // The cache key MUST include the embedding space (model + endpoint): a cached vector from
-  // one model is meaningless against a query embedded by another. Without this, changing
-  // KEYFLIP_EMBED_MODEL/_URL silently serves stale cross-space vectors and ranks garbage.
-  const space = (opts.model || embed.defaultModel()) + '\0' + (opts.url || embed.defaultUrl());
+  // The cache key MUST include the embedding space (model + endpoint + dims): a cached vector from
+  // one model/dim is meaningless against a query embedded by another. Without this, changing
+  // KEYFLIP_EMBED_MODEL/_URL or conv.embed* silently serves stale cross-space vectors and ranks garbage.
+  const sp = _convindex.buildSpaceOf(ctx, opts);
+  const space = sp.dims > 0 ? sp.model + '\0' + sp.url + '\0' + sp.dims : sp.model + '\0' + sp.url;
+  const docOpts = Object.assign({}, opts, { url: sp.url, model: sp.model });
+  delete docOpts.instruction;
+  if (sp.dims > 0) docOpts.dimensions = sp.dims;
+  else delete docOpts.dimensions;
+  const queryOpts = Object.assign({}, docOpts);
+  if (sp.queryInstruction) queryOpts.instruction = sp.queryInstruction;
   const cacheFile = path.join(ctx.configDir, 'embeddings.json');
   let cache = {};
   try {
@@ -162,7 +170,7 @@ async function semanticSearch(ctx, query, opts) {
   });
   try {
     if (need.length) {
-      const vecs = await embed.embed(need, opts);
+      const vecs = await embed.embed(need, docOpts);
       needIdx.forEach(function (di, k) {
         if (vecs[k]) cache[docs[di].key] = { hash: docs[di]._hash, space: space, vec: vecs[k] };
       });
@@ -172,7 +180,7 @@ async function semanticSearch(ctx, query, opts) {
         /* cache is best-effort */
       }
     }
-    const qv = (await embed.embed([query], opts))[0];
+    const qv = (await embed.embed([query], queryOpts))[0];
     if (!qv) return { ok: false, reason: 'no-query-vector', hits: [] };
     const qterms = tokenize(query);
     const scored = docs

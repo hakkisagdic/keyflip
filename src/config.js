@@ -458,6 +458,35 @@ SCHEMA['conv.keepDeleted'] = {
   default: true,
   help: 'Keep a conversation in the index after its source file is deleted (off = remove it from the next full build on). Remove one on purpose with: keyflip conv forget <id> --confirm.',
 };
+SCHEMA['conv.embedUrl'] = {
+  type: 'string',
+  default: '',
+  help: 'Embedding endpoint URL for conversation RAG (empty = Ollama default http://localhost:11434/api/embed). Overridden by KEYFLIP_EMBED_URL.',
+};
+SCHEMA['conv.embedModel'] = {
+  type: 'string',
+  default: '',
+  help: 'Embedding model id for conversation RAG (empty = bge-m3). Overridden by KEYFLIP_EMBED_MODEL.',
+};
+SCHEMA['conv.embedDims'] = {
+  type: 'int',
+  default: 0,
+  min: 32,
+  max: 4096,
+  allowZero: true,
+  help: 'Embedding vector size sent as `dimensions` (0 = model native size, else 32..4096). Changing it starts a separate vector space.',
+};
+SCHEMA['conv.searchSpace'] = {
+  type: 'enum',
+  values: ['auto', 'build', 'legacy'],
+  default: 'auto',
+  help: 'Which vector space answers semantic/hybrid search: auto (most embedded main-layer chunks, ties to legacy), build, or legacy.',
+};
+SCHEMA['conv.queryInstruction'] = {
+  type: 'string',
+  default: '',
+  help: 'Instruction sent with query embeddings only (never with documents). Empty uses the Qwen3-VL retrieval prompt when the model id contains Qwen3-VL-Embedding, otherwise none.',
+};
 SCHEMA['ui.color'] = { type: 'bool', default: true, help: 'Colorize CLI output.' };
 SCHEMA['usage.cacheTtlSeconds'] = {
   type: 'int',
@@ -845,8 +874,8 @@ function coerce(schema, raw) {
     if (!/^-?\d+$/.test(t)) throw new Error("expected an integer, got '" + s + "'");
     const n = parseInt(t, 10);
     if (!Number.isSafeInteger(n)) throw new Error("integer out of range: '" + s + "'");
-    if (typeof schema.min === 'number' && n < schema.min)
-      throw new Error('must be >= ' + schema.min + ' (got ' + n + ')');
+    if (typeof schema.min === 'number' && n < schema.min && !(schema.allowZero && n === 0))
+      throw new Error((schema.allowZero ? 'must be 0 or >= ' : 'must be >= ') + schema.min + ' (got ' + n + ')');
     if (typeof schema.max === 'number' && n > schema.max)
       throw new Error('must be <= ' + schema.max + ' (got ' + n + ')');
     return n;
@@ -856,8 +885,8 @@ function coerce(schema, raw) {
     if (!/^-?(?:\d+\.?\d*|\.\d+)$/.test(t)) throw new Error("expected a number, got '" + s + "'");
     const n = Number(t);
     if (!Number.isFinite(n)) throw new Error("number out of range: '" + s + "'");
-    if (typeof schema.min === 'number' && n < schema.min)
-      throw new Error('must be >= ' + schema.min + ' (got ' + n + ')');
+    if (typeof schema.min === 'number' && n < schema.min && !(schema.allowZero && n === 0))
+      throw new Error((schema.allowZero ? 'must be 0 or >= ' : 'must be >= ') + schema.min + ' (got ' + n + ')');
     if (typeof schema.max === 'number' && n > schema.max)
       throw new Error('must be <= ' + schema.max + ' (got ' + n + ')');
     return n;
@@ -881,6 +910,7 @@ function isValidStored(schema, value) {
   if (schema.type === 'bool') return typeof value === 'boolean';
   if (schema.type === 'int') {
     if (typeof value !== 'number' || !Number.isInteger(value)) return false;
+    if (schema.allowZero && value === 0) return true;
     if (typeof schema.min === 'number' && value < schema.min) return false;
     if (typeof schema.max === 'number' && value > schema.max) return false;
     return true;
@@ -986,6 +1016,7 @@ function describe() {
     const d = { type: s.type, default: s.default, help: s.help };
     if (typeof s.min === 'number') d.min = s.min;
     if (typeof s.max === 'number') d.max = s.max;
+    if (s.allowZero) d.allowZero = true;
     if (s.values) d.values = s.values.slice();
     out[key] = d;
   });
