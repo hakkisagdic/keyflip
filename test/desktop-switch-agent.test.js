@@ -136,6 +136,52 @@ test('a busy session is waited for, bounded: the request stays pending and nothi
   assert.strictEqual(dr.readPending(ctx).actions[0].target, 'a', 'the request stays recorded');
 });
 
+test('an exhausted app (100% used) gives busy sessions only the short grace, then restarts', async function () {
+  const ctx = twoAccounts();
+  const T = 10 * 3600 * 1000;
+  dr.request(
+    ctx,
+    { kind: 'account', target: 'a', email: null, reason: 'app quota', source: dr.DESKTOP_QUOTA_SOURCE, from: 'b', exhausted: true },
+    { nowMs: T },
+  );
+  const a = fakeApp({ busy: 'Desktop Claude Code session(s) working: proj (busy)' });
+  const deps = Object.assign({}, a.deps, { nowMs: T, turnWaitSeconds: 600, gate: false });
+  const first = await dr.processPending(ctx, deps);
+  assert.strictEqual(first.state, 'deferred');
+  assert.match(first.reason, /exhausted busy-session grace/);
+  assert.deepStrictEqual(a.log, [], 'nothing was quit inside the grace');
+
+  const after = await dr.processPending(
+    ctx,
+    Object.assign({}, deps, { nowMs: T + 3 * 60 * 1000 + 1000 }), // default grace is 3 minutes
+  );
+  assert.strictEqual(after.state, 'restarted', 'the grace expired and the restart proceeded');
+  assert.ok(a.log.includes('quit'));
+  assert.ok(a.log.some((l) => l.startsWith('apply:a:')));
+  assert.ok(a.log.includes('open'));
+});
+
+test('a critical-section gate still holds the restart at 100% when the grace has run out', async function () {
+  const ctx = twoAccounts();
+  const T = 10 * 3600 * 1000;
+  dr.request(
+    ctx,
+    { kind: 'account', target: 'a', email: null, reason: 'app quota', source: dr.DESKTOP_QUOTA_SOURCE, from: 'b', exhausted: true },
+    { nowMs: T },
+  );
+  const a = fakeApp();
+  const gate = {
+    tick: async function () {
+      return { state: 'wait', reason: 'a keyflip run job of claude-desktop is in a critical section' };
+    },
+  };
+  const r = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T, turnWaitSeconds: 0, gate: gate }));
+  assert.strictEqual(r.state, 'deferred');
+  assert.match(r.reason, /critical section/);
+  assert.deepStrictEqual(a.log, [], 'the gate stopped the quit even though the account is exhausted');
+  assert.strictEqual(dr.readPending(ctx).actions[0].target, 'a', 'the request stays pending for the gate');
+});
+
 test('Claude stays open (accessibility missing): the reason is the exact message, desktop login untouched', async function () {
   const ctx = twoAccounts();
   const msg =

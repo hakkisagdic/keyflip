@@ -540,7 +540,13 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     minHours = 12;
   }
   const cd = _desktopflow.checkCooldown(ctx, picked.name, nowMs, minHours);
-  if (cd) return result('cooldown', { target: picked.name, reason: cd }, over + ' — not switching yet (' + cd + ')');
+  // A spent account (100% used) cannot call the model at all, so the anti-ping-pong interval must not
+  // keep it there. Only the interval yields: the stopped-switch and quit-retry guards still hold.
+  const exhausted = eff.headroom <= 0;
+  const intervalOverridden = !!cd && exhausted && cd === 'minimum switch interval active';
+  if (cd && !intervalOverridden)
+    return result('cooldown', { target: picked.name, reason: cd }, over + ' — not switching yet (' + cd + ')');
+  const overrideNote = intervalOverridden ? '; exhausted: interval overridden' : '';
 
   const action = {
     kind: 'account',
@@ -550,6 +556,7 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     source: DESKTOP_SOURCE,
     from: app,
   };
+  if (exhausted) action.exhausted = true;
   const requestDesktop =
     typeof opts.requestDesktop === 'function'
       ? opts.requestDesktop
@@ -574,7 +581,12 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     kind: 'autoswitch-desktop',
     from: app,
     to: picked.name,
-    reason: 'desktop app usage ' + Math.round(100 - eff.headroom) + '% >= threshold ' + dThreshold,
+    reason:
+      'desktop app usage ' +
+      Math.round(100 - eff.headroom) +
+      '% >= threshold ' +
+      dThreshold +
+      (intervalOverridden ? '; exhausted: interval overridden' : ''),
   });
   _ledger.append(ctx, {
     kind: 'desktop.switch',
@@ -584,12 +596,25 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     owner: 'keyflip:autoswitch',
     result: 'requested',
     reason:
-      app + ' -> ' + picked.name + ': ' + over + (lastResort ? '; usage unreadable; last resort' : '; most headroom'),
+      app +
+      ' -> ' +
+      picked.name +
+      ': ' +
+      over +
+      (lastResort ? '; usage unreadable; last resort' : '; most headroom') +
+      overrideNote,
   });
   return result(
     'requested',
-    { target: picked.name, lastResort: lastResort },
-    over + ' → switch to ' + picked.name + (lastResort ? ' (last resort)' : '') + ' requested; ' + agentNote,
+    { target: picked.name, lastResort: lastResort, intervalOverridden: intervalOverridden },
+    over +
+      ' → switch to ' +
+      picked.name +
+      (lastResort ? ' (last resort)' : '') +
+      ' requested' +
+      overrideNote +
+      '; ' +
+      agentNote,
   );
 }
 

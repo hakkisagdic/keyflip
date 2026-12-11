@@ -2438,7 +2438,7 @@ async function cmdAutoswitch(ctx, rest) {
     } catch (e) {
       d = { state: 'error', reason: (e && e.message) || String(e) };
     }
-    if (d && d.state !== 'none') {
+    if (d && d.state !== 'none' && !d.quiet) {
       const at = new Date().toTimeString().slice(0, 8);
       print('[' + at + '] desktop: ' + d.state + (d.reason ? ' — ' + d.reason : ''));
       logmod.log('autoswitch: desktop ' + d.state + (d.reason ? ' (' + d.reason + ')' : ''));

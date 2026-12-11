@@ -131,6 +131,15 @@ SCHEMA['desktop.minSwitchIntervalHours'] = {
   max: 168,
   help: 'Minimum hours between desktop agent switches (and cooldown after a stopped rollback for the same target).',
 };
+SCHEMA['desktop.exhaustedGraceMinutes'] = {
+  type: 'int',
+  default: 3,
+  min: 0,
+  max: 60,
+  help:
+    'At 100% used, how long busy Desktop sessions may defer the restart before it proceeds anyway ' +
+    '(0 = restart at once). Below 100% the busy deferral stays unbounded.',
+};
 SCHEMA['desktop.idleQuietSeconds'] = {
   type: 'int',
   default: 60,
