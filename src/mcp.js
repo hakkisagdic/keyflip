@@ -2280,6 +2280,23 @@ const TOOLS = [
           type: 'boolean',
           description: 'With rescrub=true, count affected files and secrets without writing anything.',
         },
+        audit_embed_input: {
+          type: 'boolean',
+          description: 'Counts-only audit of text embedInput would send (never returns chunk text or values).',
+        },
+        layer: {
+          type: 'string',
+          enum: ['main', 'raw'],
+          description: 'With audit_embed_input=true, index layer to audit (main or raw, default main).',
+        },
+        remote: {
+          type: 'boolean',
+          description: 'With audit_embed_input=true, simulate a non-loopback embedding endpoint.',
+        },
+        sample: {
+          type: 'integer',
+          description: 'With audit_embed_input=true, check at most N chunks.',
+        },
         app: { type: 'string', description: 'Comma-separated app ids for a partial build.' },
         limit_sources: { type: 'integer', description: 'Parse at most N sources (quick slice).' },
         embed_pause_ms: { type: 'integer', description: 'Milliseconds to pause between embedding batches (0..60000).' },
@@ -2295,6 +2312,23 @@ const TOOLS = [
       needConfirm(args);
       if (args.rescrub) {
         return await _convindex.rescrub(ctx, { dryRun: !!args.dry_run });
+      }
+      if (args.audit_embed_input) {
+        const layer = args.layer == null ? 'main' : String(args.layer).trim().toLowerCase();
+        if (layer !== 'main' && layer !== 'raw') {
+          throw new Error("unknown layer '" + args.layer + "' (expected main or raw)");
+        }
+        let sample = null;
+        if (args.sample != null) {
+          const n = Number(args.sample);
+          if (!Number.isInteger(n) || n < 1) throw new Error('sample needs a positive integer');
+          sample = n;
+        }
+        return await _convindex.auditEmbedInput(ctx, {
+          layer: layer,
+          remote: typeof args.remote === 'boolean' ? args.remote : undefined,
+          sample: sample,
+        });
       }
       const f = convFilters(args);
       const ls = Number(args.limit_sources) || null;
@@ -2350,6 +2384,7 @@ const TOOLS = [
         profanityMasked: report.profanityMasked || 0,
         profanityModelMasked: report.profanityModelMasked || 0,
         secretsMasked: report.secretsMasked || 0,
+        embedRefused: report.embedRefused || {},
         errors: (report.errors || []).slice(0, 5),
         // Degraded reads: a store that yielded chats but whose newest writes could not be replayed.
         // Kept apart from `errors` (sources that cost conversations) so an agent can tell the two.

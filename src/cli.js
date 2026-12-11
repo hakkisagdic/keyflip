@@ -9555,6 +9555,8 @@ const CONV_USAGE = [
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv index --embed-raw [--alongside-main] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
   '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
+  '       keyflip conv index --audit-embed-input [--layer main|raw] [--remote] [--sample N] [--json]   count secrets/PII masked and residual/gitleaks hits in embedding input (never prints text)',
+  '                                     limits: person/company names are only masked when listed in conv.piiCustom; free-text secrets with no recognisable shape can still pass',
   '       keyflip conv index --pause | --resume   pause all GPU embedding (main and raw layers; lexical indexing still runs) / lift the pause',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
   '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
@@ -9611,6 +9613,8 @@ const CONV_VALUE_FLAGS = [
   '--dedupe-chunks',
   '--duty',
   '--max-chunks',
+  '--layer',
+  '--sample',
 ];
 
 function convClip(s, n) {
@@ -9927,7 +9931,14 @@ function convEmbedRawText(r) {
       );
     if (r.message) lines.push((r.ok ? style.dim('  ') : style.warn('  ')) + r.message);
   }
+  const refLine = convEmbedRefusedLine(r.embedRefused);
+  if (refLine) lines.push(refLine);
   return lines.join('\n');
+}
+function convEmbedRefusedLine(embedRefused) {
+  const keys = Object.keys(embedRefused || {}).filter((k) => (embedRefused[k] || 0) > 0);
+  if (!keys.length) return null;
+  return style.warn('  Embed refused (dirty input): ' + keys.sort().map((k) => k + '=' + embedRefused[k]).join(', '));
 }
 // FAB-2914 D3: the raw-vector line of `conv status`.
 function convRawVectorsText(e) {
@@ -10040,6 +10051,8 @@ function convReportText(ctx, r) {
     if (r.stopped) lines.push(style.warn('Stopped early: ' + r.stopped.message));
     const vecLine = convVectorsLine(r, true);
     if (vecLine) lines.push(vecLine);
+    const refLine = convEmbedRefusedLine(r.embedRefused);
+    if (refLine) lines.push(refLine);
     return lines.join('\n');
   }
   const s = r.stats || {};
@@ -10108,6 +10121,8 @@ function convReportText(ctx, r) {
   const vecLine = convVectorsLine(r, false);
   if (vecLine) {
     line += '\n' + vecLine;
+    const refLine = convEmbedRefusedLine(r.embedRefused);
+    if (refLine) line += '\n' + refLine;
   } else {
     // Embed-less passes must not claim there are no vectors at all: the previous embedding
     // survives, only chunks born in THIS pass are missing theirs.
@@ -10702,6 +10717,74 @@ async function cmdConv(ctx, rest) {
         if (r.errors && r.errors.length) {
           lines.push(style.warn('  ' + r.errors.length + ' error(s): ' + r.errors.map((e) => e.error).join('; ')));
         }
+        print(lines.join('\n'));
+      }
+      if (!r.ok) process.exitCode = 1;
+      return;
+    }
+    if (args.indexOf('--audit-embed-input') !== -1) {
+      const rawLayer = flagVal(args, '--layer');
+      const layer = rawLayer ? String(rawLayer).trim().toLowerCase() : 'main';
+      if (layer !== 'main' && layer !== 'raw') return fail("unknown --layer '" + rawLayer + "' (expected main or raw)");
+      const sample = convInt(args, '--sample', null, 1, 10000000);
+      if (!sample.ok) return fail(sample.error);
+      const remote = args.indexOf('--remote') !== -1 ? true : undefined;
+      let r;
+      try {
+        r = await _convindex.auditEmbedInput(ctx, {
+          layer: layer,
+          remote: remote,
+          sample: sample.value,
+        });
+      } catch (e) {
+        return fail((e && e.message) || String(e));
+      }
+      if (JSON_MODE) {
+        jsonOut(r);
+      } else {
+        const lines = [
+          'Embed input audit (' +
+            r.layer +
+            ', ' +
+            (r.remote ? 'remote' : 'loopback') +
+            ', PII ' +
+            (r.maskPiiActive ? 'on' : 'off') +
+            '): ' +
+            r.chunksChecked +
+            ' chunk(s) checked · ' +
+            r.dirty +
+            ' not clean',
+        ];
+        const maskedKeys = Object.keys(r.masked || {});
+        lines.push(
+          style.dim(
+            '  masked: ' + (maskedKeys.length ? maskedKeys.map((k) => k + '=' + r.masked[k]).join(', ') : 'none'),
+          ),
+        );
+        const dirtyKeys = Object.keys(r.dirtyByCategory || {});
+        if (dirtyKeys.length) {
+          lines.push(style.warn('  dirty categories: ' + dirtyKeys.map((k) => k + '=' + r.dirtyByCategory[k]).join(', ')));
+        }
+        if (r.gitleaks === null) {
+          lines.push(style.dim('  gitleaks: not on PATH'));
+        } else if (r.gitleaks.error) {
+          lines.push(style.warn('  gitleaks: ' + r.gitleaks.error));
+        } else {
+          const ruleKeys = Object.keys(r.gitleaks.byRule || {});
+          lines.push(
+            (r.gitleaks.total > 0 ? style.warn : style.dim)(
+              '  gitleaks: ' +
+                r.gitleaks.total +
+                ' finding(s)' +
+                (ruleKeys.length ? ' (' + ruleKeys.map((k) => k + '=' + r.gitleaks.byRule[k]).join(', ') + ')' : ''),
+            ),
+          );
+        }
+        lines.push(
+          style.dim(
+            '  limits: person/company names are only masked when listed in conv.piiCustom; free-text secrets with no recognisable shape can still pass',
+          ),
+        );
         print(lines.join('\n'));
       }
       if (!r.ok) process.exitCode = 1;

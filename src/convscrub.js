@@ -232,14 +232,26 @@ function scrubText(text, opts) {
 function residualCheck(text, opts) {
   opts = opts || {};
   const s = text == null ? '' : String(text);
-  if (!s) return { clean: true, count: 0 };
+  if (!s) return { clean: true, count: 0, byCategory: {} };
   const categories = Array.isArray(opts.categories) ? opts.categories : _pii.DEFAULT_CATEGORIES;
   const custom = Array.isArray(opts.custom) ? opts.custom : [];
-  const count =
-    _secretscan.scanText(s).length +
-    _secretscan.redactLines(s).count +
-    _pii.detect(s, { categories: categories, custom: custom }).length;
-  return { clean: count === 0, count: count };
+  const includeGenericHex = opts.includeGenericHex !== false;
+  const secMatches = _secretscan.scanText(s, { includeGenericHex: includeGenericHex });
+  const lineRes = _secretscan.redactLines(s);
+  const piiMatches = _pii.detect(s, {
+    categories: categories,
+    custom: custom,
+    includeGenericHex: includeGenericHex,
+  });
+  const byCategory = {};
+  const secCount = secMatches.length + lineRes.count;
+  if (secCount > 0) byCategory.secret = secCount;
+  for (let i = 0; i < piiMatches.length; i++) {
+    const lbl = (piiMatches[i] && piiMatches[i].label) || 'pii';
+    byCategory[lbl] = (byCategory[lbl] || 0) + 1;
+  }
+  const count = secCount + piiMatches.length;
+  return { clean: count === 0, count: count, byCategory: byCategory };
 }
 
 function scrubConversation(conv, opts) {

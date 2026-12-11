@@ -28,6 +28,7 @@ import * as _convaccounts from './convaccounts.js';
 import * as _bm25 from './bm25.js';
 import * as _embed from './embed.js';
 import * as _secretscan from './secretscan.js';
+import * as _pii from './pii.js';
 import * as _convmask from './convmask.js';
 import * as _fsutil from './fsutil.js';
 import * as _writeindex from './writeindex.js';
@@ -1452,9 +1453,113 @@ function resolveLegacySpaceUrl(emb, buildSpace) {
   return _embed.DEFAULT_URL;
 }
 
-function safeForEmbedding(text, space) {
-  // Remote endpoints get redacted text; a local Ollama keeps full fidelity.
-  return space.remote ? _secretscan.redactLines(String(text || '')).text : String(text || '');
+function parseListOption(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((x) => (x == null ? '' : String(x).trim())).filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    return raw
+      .split(',')
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function resolveEmbedMaskConfig(space, opts) {
+  const o = opts || {};
+  const isRemote =
+    space && typeof space.remote === 'boolean' ? space.remote : space && space.url ? !isLoopback(space.url) : false;
+  let mode = o.embedMaskPii !== undefined ? o.embedMaskPii : o.maskPii;
+  if (mode === undefined) mode = cfgGet(o.ctx, 'conv.embedMaskPii', 'auto');
+  if (mode !== 'auto' && mode !== 'on' && mode !== 'off') mode = 'auto';
+  const maskPii = mode === 'on' || (mode === 'auto' && isRemote);
+
+  let categories;
+  if (o.embedPiiCategories !== undefined) categories = parseListOption(o.embedPiiCategories);
+  else if (o.piiCategories !== undefined) categories = parseListOption(o.piiCategories);
+  else {
+    const cfgCats = cfgGet(o.ctx, 'conv.embedPiiCategories', null);
+    categories = cfgCats != null ? parseListOption(cfgCats) : _pii.DEFAULT_CATEGORIES.concat(['address']);
+  }
+
+  const rawCustom = o.piiCustom !== undefined ? o.piiCustom : cfgGet(o.ctx, 'conv.piiCustom', '');
+  const custom = _pii.customTerms(rawCustom);
+  if (Array.isArray(o.custom)) {
+    for (const c of o.custom) {
+      if (c && c.re && typeof c.label === 'string') custom.push(c);
+    }
+  }
+
+  return { isRemote: isRemote, mode: mode, maskPii: maskPii, categories: categories, custom: custom };
+}
+
+function extractResidualCategories(resCheck) {
+  const out = {};
+  if (resCheck && resCheck.byCategory && typeof resCheck.byCategory === 'object') {
+    for (const k of Object.keys(resCheck.byCategory)) {
+      const n = Number(resCheck.byCategory[k]) || 0;
+      if (n > 0) out[k] = n;
+    }
+  }
+  if (Object.keys(out).length === 0) {
+    out.residual = Math.max(1, Number(resCheck && resCheck.count) || 1);
+  }
+  return out;
+}
+
+function addRefusedCounts(target, residual) {
+  if (!target || !residual) return;
+  for (const k of Object.keys(residual)) {
+    if ((Number(residual[k]) || 0) > 0) {
+      target[k] = (target[k] || 0) + 1;
+    }
+  }
+}
+
+function prepareEmbedInput(text, space, opts) {
+  const o = opts || {};
+  let out = String(text == null ? '' : text);
+  const masked = {};
+  const sec = _secretscan.maskSecrets(out, { includeGenericHex: false });
+  out = sec.text;
+  const lined = _secretscan.redactLines(out, { marker: _secretscan.SECRET_MARKER });
+  out = lined.text;
+  masked.secret = sec.count + lined.count;
+
+  const cfg = resolveEmbedMaskConfig(space, o);
+  if (cfg.maskPii) {
+    const piiRes = _pii.scrub(out, {
+      categories: cfg.categories,
+      custom: cfg.custom,
+      includeGenericHex: false,
+      marker: _pii.embedMarker,
+    });
+    out = piiRes.text;
+    for (const k of Object.keys(piiRes.counts || {})) {
+      const n = piiRes.counts[k] || 0;
+      if (n > 0) masked[k] = (masked[k] || 0) + n;
+    }
+  }
+
+  const checkFn = typeof o.residualCheck === 'function' ? o.residualCheck : _convscrub.residualCheck;
+  const checkOpts = cfg.maskPii
+    ? { categories: cfg.categories, custom: cfg.custom, includeGenericHex: false }
+    : { categories: ['secret'], custom: [], includeGenericHex: false };
+  const resCheck = checkFn(out, checkOpts);
+  const clean = !!(resCheck && resCheck.clean);
+  const residual = clean ? {} : extractResidualCategories(resCheck);
+
+  return { text: out, masked: masked, clean: clean, residual: residual, maskPii: cfg.maskPii, mode: cfg.mode };
+}
+
+function embedInput(text, space, opts) {
+  const r = prepareEmbedInput(text, space, opts);
+  return { text: r.text, masked: r.masked, clean: r.clean };
+}
+
+function safeForEmbedding(text, space, opts) {
+  return embedInput(text, space, opts).text;
 }
 
 function readVectorFile(file, dim, count) {
@@ -1676,6 +1781,25 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
     };
   }
   const need = needIndices.map((idx) => chunks[idx]);
+  const embedInOpts = {
+    ctx: ctx,
+    embedMaskPii: opts && opts.embedMaskPii,
+    embedPiiCategories: opts && opts.embedPiiCategories,
+    piiCustom: opts && opts.piiCustom,
+    residualCheck: opts && opts.residualCheck,
+  };
+  const preparedNeed = [];
+  let anyRefused = false;
+  for (const c of need) {
+    const prep = prepareEmbedInput(c.text, space, embedInOpts);
+    if (space.remote && !prep.clean) {
+      anyRefused = true;
+      if (target && target.embedRefused) addRefusedCounts(target.embedRefused, prep.residual);
+    } else {
+      preparedNeed.push(prep.text.slice(0, EMBED_MAX_CHARS));
+    }
+  }
+  if (anyRefused) return null;
   const reusedCount = chunks.length - need.length;
   const batchSize =
     opts && opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
@@ -1693,12 +1817,12 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
   };
   if (space.dims > 0) docEmbedOpts.dimensions = space.dims;
   const fresh = [];
-  for (let i = 0; i < need.length; i += batchSize) {
+  for (let i = 0; i < preparedNeed.length; i += batchSize) {
     if (guard) guard.assertOk();
     if (embedPaused(ctx)) throw new GuardStop(pausedStop());
     if (pacer) await pacer.beforeBatch();
     if (embedPaused(ctx)) throw new GuardStop(pausedStop());
-    const batch = need.slice(i, i + batchSize).map((c) => safeForEmbedding(c.text, space).slice(0, EMBED_MAX_CHARS));
+    const batch = preparedNeed.slice(i, i + batchSize);
     // A flaky local endpoint (busy model, restarted Ollama) must cost a retry, not the whole
     // run: embedSource throws only after 3 tries, and the caller skips just this source.
     let got = null;
@@ -2663,6 +2787,7 @@ async function build(ctx, opts) {
       deferredSources: [],
       embedded: 0,
       embedding: null,
+      embedRefused: {},
       secretsMasked: 0,
     };
   }
@@ -2720,6 +2845,7 @@ async function runEmbedPhase({
 }) {
   let didEmbedPass = false;
   let embedBaseline = null;
+  report.embedRefused = report.embedRefused || {};
   report.embedding = {
     space: space.hash,
     model: space.model,
@@ -2896,6 +3022,7 @@ async function runEmbedPhase({
             const vec = await embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, {
               isLegacy: isLegacy,
               spaceHash: space.hash,
+              embedRefused: report.embedRefused,
             });
             if (vec) {
               const newlyEmbedded = typeof vec._embeddedChunks === 'number' ? vec._embeddedChunks : chunks.length;
@@ -3127,6 +3254,7 @@ async function buildRun(ctx, opts, box) {
       deferredSources: [],
       embedded: 0,
       embedding: null,
+      embedRefused: {},
       profanityFilter: _config.get(ctx, 'conv.profanityFilter') ? 'on' : 'off',
       profanityModel: _profanity.normalizeModelId(_config.get(ctx, 'conv.profanityModel')),
       profanityMasked: meta ? countProfanityMasked(meta.sources) : 0,
@@ -3450,6 +3578,7 @@ async function buildRun(ctx, opts, box) {
     deferredSources: [],
     embedded: 0,
     embedding: null,
+    embedRefused: {},
     profanityFilter: profanityEnabled ? 'on' : 'off',
     profanityModel: activeModelId,
     profanityMasked: 0,
@@ -4833,6 +4962,7 @@ function rawOpen(ctx, rctx, t, env) {
     closed = true;
     rollback();
   };
+  const priorPatternVersion = base.chunks > 0 ? (rr && rr.patternVersion) || 0 : _secretscan.PATTERN_VERSION;
   const finish = () => {
     if (closed) throw new Error('raw session already closed');
     try {
@@ -4865,6 +4995,7 @@ function rawOpen(ctx, rctx, t, env) {
         kinds: kinds,
         chars: chars,
         redacted: redacted,
+        patternVersion: priorPatternVersion,
         hash: 'raw:' + n + ':' + chunkBytes,
         // FAB-2914 D3: vectors made for the committed chunks this session appended to (undefined when none).
         vec: keptVec || undefined,
@@ -5866,6 +5997,7 @@ async function embedRawRun(ctx, opts) {
     workMs: 0,
     wallMs: 0,
     complete: false,
+    embedRefused: {},
   };
   const end = function (message) {
     report.wallMs = clock() - startedAt;
@@ -6080,9 +6212,25 @@ async function embedRawRun(ctx, opts) {
     journal.set(id, vec);
     dirty = true;
   };
-  // One row's state for this slice: its vectors checked against the disk, the extra cut, a lost file started over.
+  // One row's state for this slice: re-scrubs older PATTERN_VERSION rows in place first, then checks vectors against disk.
   const rowState = function (id) {
-    const s = meta.sources[id];
+    let s = meta.sources[id];
+    if (s && (s.patternVersion || 0) < _secretscan.PATTERN_VERSION) {
+      const rs = rescrubRawRowInPlace(rctx, id, { metaLockTimeoutMs: opts.metaLockTimeoutMs });
+      if (rs && rs.ok) {
+        if (rs.row) {
+          meta.sources[id] = rs.row;
+          s = rs.row;
+        }
+        metaSig = sigOf();
+        report.rescrubbedRows = (report.rescrubbedRows || 0) + 1;
+        if (rs.fileMasked > 0) {
+          journal.delete(id);
+          if (!isLegacy && spaceRows) delete spaceRows[id];
+          report.rescrubbedSecrets = (report.rescrubbedSecrets || 0) + rs.fileMasked;
+        }
+      }
+    }
     const xf = isLegacy ? rawVectorPath(rctx, id) : spaceVectorPath(rctx, space.hash, id, 'f16');
     const curVec = isLegacy ? s.vec : spaceRows && spaceRows[id];
     let v =
@@ -6155,7 +6303,8 @@ async function embedRawRun(ctx, opts) {
               ? Math.min(n, v.count || 0)
               : 0;
           done += have;
-          if (have < n && !skipped.has(id)) queue.push(id);
+          const needsRescrub = (s.patternVersion || 0) < _secretscan.PATTERN_VERSION;
+          if ((have < n || needsRescrub) && !skipped.has(id)) queue.push(id);
         }
         writeEmbedLock(rctx, {
           pid: process.pid,
@@ -6176,8 +6325,17 @@ async function embedRawRun(ctx, opts) {
     return false;
   };
   let cur = null;
-  // Rows whose chunk file could not be read or does not line up: left for the raw build to repair, not retried.
+  // Rows whose chunk file could not be read, does not line up, or had a chunk refused for remote embedding.
   const skipped = new Set();
+  let misalignedSkipped = 0;
+  let refusedChunks = 0;
+  const embedInOpts = {
+    ctx: ctx,
+    embedMaskPii: opts.embedMaskPii,
+    embedPiiCategories: opts.embedPiiCategories,
+    piiCustom: opts.piiCustom,
+    residualCheck: opts.residualCheck,
+  };
   // The next batch: chunks in row order, a batch may span rows.
   const nextBatch = function (want) {
     const items = [];
@@ -6193,17 +6351,28 @@ async function embedRawRun(ctx, opts) {
       const got = readRawChunks(chunkPath(rctx, cur.id), cur.readOff, cur.s.chunkBytes || 0, want - items.length);
       if (!got || !got.length) {
         report.errors = (report.errors || 0) + 1;
+        misalignedSkipped++;
         skipped.add(cur.id);
         cur = null;
         continue;
       }
       let misaligned = false;
+      let refused = false;
       for (const g of got) {
         if (!g.c || g.c.n !== cur.readCount || typeof g.c.text !== 'string') {
           misaligned = true;
           break;
         }
-        items.push({ st: cur, text: g.c.text, end: g.end });
+        const prep = prepareEmbedInput(g.c.text, space, embedInOpts);
+        if (space.remote && !prep.clean) {
+          addRefusedCounts(report.embedRefused, prep.residual);
+          refusedChunks++;
+          skipped.add(cur.id);
+          cur = null;
+          refused = true;
+          break;
+        }
+        items.push({ st: cur, text: g.c.text, embedText: prep.text.slice(0, EMBED_MAX_CHARS), end: g.end });
         cur.readCount++;
         cur.readOff = g.end;
       }
@@ -6217,8 +6386,11 @@ async function embedRawRun(ctx, opts) {
           report,
           'errorsDropped',
         );
+        misalignedSkipped++;
         skipped.add(cur.id);
         cur = null;
+      } else if (refused && items.length > 0) {
+        break;
       }
     }
     return items;
@@ -6288,7 +6460,7 @@ async function embedRawRun(ctx, opts) {
       const items = nextBatch(Math.min(batchSize, maxChunks - report.embeddedChunks));
       if (!items.length) {
         report.complete = skipped.size === 0;
-        if (skipped.size) report.skippedSources = skipped.size;
+        if (misalignedSkipped) report.skippedSources = misalignedSkipped;
         break;
       }
       await pacer.beforeBatch();
@@ -6297,7 +6469,7 @@ async function embedRawRun(ctx, opts) {
         break;
       }
       guard.step('embed-raw', done, total);
-      const texts = items.map((it) => safeForEmbedding(it.text, space).slice(0, EMBED_MAX_CHARS));
+      const texts = items.map((it) => it.embedText);
       const w0 = clock();
       let got = null;
       let lastErr = null;
@@ -6370,11 +6542,13 @@ async function embedRawRun(ctx, opts) {
       : report.skippedSources
         ? report.skippedSources +
           ' conversation(s) skipped: their raw chunk file is unreadable or out of line (the raw build repairs it)'
-        : report.stopped
-          ? report.stopped.message
-          : report.error
-            ? 'raw embedding failed: ' + report.error
-            : null,
+        : refusedChunks
+          ? refusedChunks + ' raw chunk(s) refused for remote embedding (dirty after masking)'
+          : report.stopped
+            ? report.stopped.message
+            : report.error
+              ? 'raw embedding failed: ' + report.error
+              : null,
   );
 }
 
@@ -6495,6 +6669,119 @@ function clearVocabMemo(ctx) {
   for (const k of Array.from(vocabMemo.keys())) {
     if (k.startsWith(prefix)) vocabMemo.delete(k);
   }
+}
+
+function rescrubChunkList(chunks) {
+  let fileMasked = 0;
+  let fileChunksChanged = 0;
+  const fileByLabel = Object.create(null);
+  for (const c of chunks) {
+    const res = maskMainSecrets(c.text);
+    if (res.count > 0 && res.text !== c.text) {
+      c.text = res.text;
+      c.h = hashText(res.text);
+      c.len = _bm25.tokenize(res.text).length;
+      fileMasked += res.count;
+      fileChunksChanged++;
+      for (const lbl of Object.keys(res.byLabel)) {
+        fileByLabel[lbl] = (fileByLabel[lbl] || 0) + res.byLabel[lbl];
+      }
+    }
+  }
+  return { fileMasked: fileMasked, fileChunksChanged: fileChunksChanged, fileByLabel: fileByLabel };
+}
+
+function applyRawRowRescrubMeta(diskRow, info, rawJournal, id) {
+  let journalDirty = false;
+  diskRow.patternVersion = _secretscan.PATTERN_VERSION;
+  if (diskRow.title) diskRow.title = maskMainSecrets(diskRow.title).text;
+  if (info.fileMasked > 0) {
+    diskRow.chunks = info.newChunkCount;
+    diskRow.chunkBytes = info.newChunkBytes;
+    diskRow.tokBytes = info.newTokBytes;
+    diskRow.bytes = info.newChunkBytes;
+    diskRow.hash = 'raw:' + info.newChunkCount + ':' + info.newChunkBytes;
+    diskRow.redacted = (diskRow.redacted || 0) + info.fileMasked;
+    delete diskRow.vec;
+    if (rawJournal && rawJournal.rows && Object.prototype.hasOwnProperty.call(rawJournal.rows, id)) {
+      delete rawJournal.rows[id];
+      journalDirty = true;
+    }
+  }
+  return journalDirty;
+}
+
+function rescrubRawRowInPlace(rctx, id, opts) {
+  const cFile = chunkPath(rctx, id);
+  const chunks = readChunks(cFile);
+  const scan = rescrubChunkList(chunks);
+  const fileMasked = scan.fileMasked;
+  const newBody = fileMasked > 0 ? chunks.map((c) => JSON.stringify(c)).join('\n') + '\n' : null;
+  const newChunkBytes = newBody != null ? Buffer.byteLength(newBody) : 0;
+  const tokFiles = fileMasked > 0 ? encodeTokenFiles(chunks) : null;
+  const newTokBytes = tokFiles ? tokFiles.tok.length : 0;
+  const lockRes = withMetaLock(rctx, { timeoutMs: opts && opts.metaLockTimeoutMs }, function () {
+    if (fileMasked > 0 && newBody != null && tokFiles) {
+      fs.mkdirSync(tokensDir(rctx), { recursive: true, mode: 0o700 });
+      _fsutil.atomicWrite(cFile, newBody, 0o600);
+      _fsutil.atomicWrite(tokenPath(rctx, id), tokFiles.tok, 0o600);
+      _fsutil.atomicWrite(vocPath(rctx, id), tokFiles.voc, 0o600);
+      try {
+        fs.rmSync(rawVectorPath(rctx, id), { force: true });
+      } catch {
+        /* best-effort */
+      }
+      dropSourcesVectorsAllSpaces(rctx, [id]);
+    }
+    const diskMeta = readMeta(rctx);
+    let rawJournal = null;
+    let journalDirty = false;
+    const jFile = rawJournalPath(rctx);
+    if (fs.existsSync(jFile)) {
+      try {
+        rawJournal = JSON.parse(fs.readFileSync(jFile, 'utf8'));
+      } catch {
+        rawJournal = null;
+      }
+    }
+    let updatedRow = null;
+    if (diskMeta && diskMeta.sources && diskMeta.sources[id]) {
+      const diskRow = diskMeta.sources[id];
+      journalDirty = applyRawRowRescrubMeta(
+        diskRow,
+        { fileMasked: fileMasked, newChunkCount: chunks.length, newChunkBytes: newChunkBytes, newTokBytes: newTokBytes },
+        rawJournal,
+        id,
+      );
+      updatedRow = diskRow;
+      if (journalDirty && rawJournal) {
+        try {
+          if (Object.keys(rawJournal.rows).length) _fsutil.atomicWrite(jFile, JSON.stringify(rawJournal) + '\n', 0o600);
+          else fs.rmSync(jFile, { force: true });
+        } catch {
+          /* best-effort */
+        }
+      }
+      diskMeta.stats = countStats(diskMeta.sources);
+      _fsutil.atomicWriteChunks(metaPath(rctx), metaPieces(diskMeta), 0o600);
+    }
+    if (fileMasked > 0) {
+      try {
+        fs.rmSync(vocabCachePath(rctx), { force: true });
+      } catch {
+        /* best-effort */
+      }
+    }
+    return { row: updatedRow };
+  });
+  if (!lockRes.acquired) return { ok: false };
+  if (fileMasked > 0) clearVocabMemo(rctx);
+  return {
+    ok: true,
+    row: lockRes.value ? lockRes.value.row : null,
+    fileMasked: fileMasked,
+    fileChunksChanged: scan.fileChunksChanged,
+  };
 }
 
 const RESCRUB_BATCH_FILES = 200;
@@ -6665,26 +6952,16 @@ async function rescrub(ctx, opts) {
             for (const item of batch) {
               if (!item.id || !diskMeta.sources[item.id]) continue;
               const diskRow = diskMeta.sources[item.id];
-              if (diskRow.title) diskRow.title = maskMainSecrets(diskRow.title).text;
-              if (item.fileMasked > 0) {
-                if (!isRaw) {
+              if (!isRaw) {
+                if (diskRow.title) diskRow.title = maskMainSecrets(diskRow.title).text;
+                if (item.fileMasked > 0) {
                   diskRow.chunks = item.newChunkCount;
                   diskRow.chunkBytes = item.newChunkBytes;
                   diskRow.chunkHashes = item.newChunkHashes;
                   diskRow.vec = null;
-                } else {
-                  diskRow.chunks = item.newChunkCount;
-                  diskRow.chunkBytes = item.newChunkBytes;
-                  diskRow.tokBytes = item.newTokBytes;
-                  diskRow.bytes = item.newChunkBytes;
-                  diskRow.hash = 'raw:' + item.newChunkCount + ':' + item.newChunkBytes;
-                  diskRow.redacted = (diskRow.redacted || 0) + item.fileMasked;
-                  delete diskRow.vec;
-                  if (rawJournal && rawJournal.rows && Object.prototype.hasOwnProperty.call(rawJournal.rows, item.id)) {
-                    delete rawJournal.rows[item.id];
-                    journalDirty = true;
-                  }
                 }
+              } else {
+                if (applyRawRowRescrubMeta(diskRow, item, rawJournal, item.id)) journalDirty = true;
               }
               metaDirty = true;
             }
@@ -6722,6 +6999,7 @@ async function rescrub(ctx, opts) {
         }
         if (lockRes.value && lockRes.value.anyFileMasked) clearVocabMemo(layerCtx);
         for (const item of batch) {
+          if (item.stampPatternVersionOnly) continue;
           layerReport.filesChanged++;
           layerReport.chunksChanged += item.fileChunksChanged;
           layerReport.valuesMasked += item.maskedHere;
@@ -6755,25 +7033,28 @@ async function rescrub(ctx, opts) {
         report.filesScanned++;
         layerReport.filesScanned++;
         const chunks = readChunks(filePath);
-        let fileMasked = 0;
-        let fileChunksChanged = 0;
-        const fileByLabel = Object.create(null);
-        for (const c of chunks) {
-          const res = maskMainSecrets(c.text);
-          if (res.count > 0 && res.text !== c.text) {
-            c.text = res.text;
-            c.h = hashText(res.text);
-            c.len = _bm25.tokenize(res.text).length;
-            fileMasked += res.count;
-            fileChunksChanged++;
-            for (const lbl of Object.keys(res.byLabel)) {
-              fileByLabel[lbl] = (fileByLabel[lbl] || 0) + res.byLabel[lbl];
-            }
-          }
-        }
+        const scan = rescrubChunkList(chunks);
+        const fileMasked = scan.fileMasked;
+        const fileChunksChanged = scan.fileChunksChanged;
+        const fileByLabel = scan.fileByLabel;
         const titleMasked = row && row.title ? maskMainSecrets(row.title) : null;
         const titleChanged = !!(titleMasked && titleMasked.count > 0 && titleMasked.text !== row.title);
-        if (fileMasked === 0 && !titleChanged) continue;
+        const needsRawVersionStamp = isRaw && !dryRun && row && (row.patternVersion || 0) < _secretscan.PATTERN_VERSION;
+        if (fileMasked === 0 && !titleChanged) {
+          if (needsRawVersionStamp) {
+            if (pending.length === 0) batchStartedAt = clock();
+            pending.push({
+              id: id,
+              fileMasked: 0,
+              stampPatternVersionOnly: true,
+              bytes: 0,
+            });
+            if (pending.length >= batchFiles || (batchMs > 0 && clock() - batchStartedAt >= batchMs)) {
+              flushBatch();
+            }
+          }
+          continue;
+        }
 
         const vecFile = path.join(vectorsDir(layerCtx), stem + (isRaw ? '.f16' : '.f32'));
         let vecFileBytes = 0;
@@ -7594,7 +7875,11 @@ async function semantic(ctx, query, opts) {
     };
     if (chosen.requestedDims > 0) qEmbedOpts.dimensions = chosen.requestedDims;
     if (chosen.queryInstruction) qEmbedOpts.instruction = chosen.queryInstruction;
-    const got = await _embed.embed([safeForEmbedding(query, chosen)], qEmbedOpts);
+    const qIn = prepareEmbedInput(query, chosen, { ctx: ctx, residualCheck: opts.residualCheck });
+    if (chosen.remote && !qIn.clean) {
+      return { ok: false, reason: 'embed-refused', hits: [] };
+    }
+    const got = await _embed.embed([qIn.text], qEmbedOpts);
     qv = got && got[0];
   } catch (e) {
     return { ok: false, reason: 'embed-failed', detail: (e && e.message) || String(e), hits: [] };
@@ -8053,6 +8338,199 @@ function contextPack(ctx, query, hits, opts) {
   return lines.join('\n');
 }
 
+function findBinaryOnPath(binName, env) {
+  const pathStr = String((env && env.PATH) || '');
+  if (!pathStr) return null;
+  const exts = process.platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : [''];
+  for (const dir of pathStr.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, binName + ext);
+      try {
+        if (!fs.statSync(candidate).isFile()) continue;
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      } catch {
+        /* keep searching PATH */
+      }
+    }
+  }
+  return null;
+}
+
+function sortCountsObject(obj) {
+  const out = {};
+  for (const k of Object.keys(obj || {}).sort()) {
+    out[k] = obj[k];
+  }
+  return out;
+}
+
+// Counts-only audit of the exact text embedInput() would send for a layer (main or raw).
+// Never returns or logs chunk text, masked values, or digests.
+async function auditEmbedInput(ctx, opts) {
+  opts = opts || {};
+  const layer = opts.layer == null ? 'main' : String(opts.layer).trim().toLowerCase();
+  if (layer !== 'main' && layer !== 'raw') {
+    throw new Error("unknown --layer '" + layer + "' (expected main or raw)");
+  }
+  let sample = null;
+  if (opts.sample != null) {
+    const n = Number(opts.sample);
+    if (!Number.isInteger(n) || n < 1) {
+      throw new Error('--sample needs a positive integer');
+    }
+    sample = n;
+  }
+  const baseSpace = buildSpaceOf(ctx, opts);
+  const space = typeof opts.remote === 'boolean' ? Object.assign({}, baseSpace, { remote: opts.remote }) : baseSpace;
+  const layerCtx = layer === 'raw' ? rawCtx(ctx) : ctx;
+  const cDir = chunksDir(layerCtx);
+  const embedInOpts = {
+    ctx: ctx,
+    embedMaskPii: opts.embedMaskPii,
+    embedPiiCategories: opts.embedPiiCategories,
+    piiCustom: opts.piiCustom,
+    residualCheck: opts.residualCheck,
+  };
+  const cfg = resolveEmbedMaskConfig(space, embedInOpts);
+  const env = opts.env || (ctx && ctx.env) || process.env;
+  const gitleaksBin = opts.gitleaksBin || findBinaryOnPath('gitleaks', env);
+
+  const maskedTotals = Object.create(null);
+  const dirtyByCategory = Object.create(null);
+  let chunksChecked = 0;
+  let dirty = 0;
+
+  let tmpDir = null;
+  let fileIdx = 0;
+  let batchChunks = [];
+  let batchBytes = 0;
+  const flushGitleaksBatch = () => {
+    if (!tmpDir || !batchChunks.length) return;
+    fileIdx++;
+    const filePath = path.join(tmpDir, 'sample-' + String(fileIdx).padStart(4, '0') + '.txt');
+    _fsutil.atomicWrite(filePath, batchChunks.join('\n\n') + '\n', 0o600);
+    batchChunks = [];
+    batchBytes = 0;
+  };
+
+  let gitleaksResult = null;
+  try {
+    let names = [];
+    if (fs.existsSync(cDir)) {
+      try {
+        names = fs
+          .readdirSync(cDir)
+          .filter((f) => f.endsWith('.jsonl'))
+          .sort();
+      } catch {
+        names = [];
+      }
+    }
+    for (const name of names) {
+      if (sample != null && chunksChecked >= sample) break;
+      const chunks = readChunks(path.join(cDir, name));
+      for (const c of chunks) {
+        if (sample != null && chunksChecked >= sample) break;
+        const prep = prepareEmbedInput(c.text, space, embedInOpts);
+        const maskedText = prep.text.slice(0, EMBED_MAX_CHARS);
+        chunksChecked++;
+        for (const k of Object.keys(prep.masked || {})) {
+          const cnt = prep.masked[k] || 0;
+          if (cnt > 0) maskedTotals[k] = (maskedTotals[k] || 0) + cnt;
+        }
+        if (!prep.clean) {
+          dirty++;
+          addRefusedCounts(dirtyByCategory, prep.residual);
+        }
+        if (gitleaksBin) {
+          if (!tmpDir) {
+            tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-audit-'));
+            try {
+              fs.chmodSync(tmpDir, 0o700);
+            } catch {
+              /* windows */
+            }
+          }
+          batchChunks.push(maskedText);
+          batchBytes += Buffer.byteLength(maskedText, 'utf8') + 2;
+          if (batchBytes >= 1024 * 1024) flushGitleaksBatch();
+        }
+      }
+    }
+
+    if (gitleaksBin) {
+      if (chunksChecked === 0) {
+        gitleaksResult = { total: 0, byRule: {} };
+      } else {
+        flushGitleaksBatch();
+        const res = childProcess.spawnSync(
+          gitleaksBin,
+          ['dir', '--redact', '--no-banner', '--report-format', 'json', '--report-path', '-', tmpDir],
+          {
+            env: env,
+            encoding: 'utf8',
+            maxBuffer: 64 * 1024 * 1024,
+            timeout: opts.gitleaksTimeoutMs || 120000,
+          },
+        );
+        if (res.error && res.error.code === 'ENOENT') {
+          gitleaksResult = null;
+        } else if (res.error) {
+          gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks failed (' + (res.error.code || 'error') + ')' };
+        } else if (res.status === 0 || res.status === 1) {
+          let parsed = [];
+          const rawOut = String(res.stdout || '').trim();
+          if (rawOut) {
+            try {
+              parsed = JSON.parse(rawOut);
+            } catch {
+              parsed = null;
+            }
+          }
+          if (!Array.isArray(parsed)) {
+            gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks returned invalid JSON' };
+          } else {
+            const byRule = Object.create(null);
+            for (const f of parsed) {
+              if (!f || typeof f !== 'object') continue;
+              const ruleId = String(f.RuleID || f.ruleID || f.ruleId || f.rule || 'unknown');
+              byRule[ruleId] = (byRule[ruleId] || 0) + 1;
+            }
+            gitleaksResult = { total: parsed.length, byRule: sortCountsObject(byRule) };
+          }
+        } else {
+          gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks failed (exit ' + res.status + ')' };
+        }
+      }
+    }
+  } finally {
+    if (tmpDir) {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        /* best-effort */
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    audit: true,
+    layer: layer,
+    remote: !!space.remote,
+    embedMaskPii: cfg.mode,
+    maskPiiActive: cfg.maskPii,
+    sample: sample,
+    chunksChecked: chunksChecked,
+    masked: sortCountsObject(maskedTotals),
+    dirty: dirty,
+    dirtyByCategory: sortCountsObject(dirtyByCategory),
+    gitleaks: gitleaksResult,
+  };
+}
+
 const maskConvOutput = _convmask.maskConvOutput;
 
 export {
@@ -8133,7 +8611,9 @@ export {
   spaceVecLockPath,
   readSpaceVec,
   dropSourceVectorsAllSpaces,
+  embedInput,
   safeForEmbedding,
+  auditEmbedInput,
   isLoopback,
   maskConvOutput,
 };

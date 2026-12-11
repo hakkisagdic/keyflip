@@ -27,6 +27,8 @@
 
 const REDACTED = '«keyflip_redacted»';
 const SECRET_MARKER = '[REDACTED:secret]';
+/** @type {number} */
+const PATTERN_VERSION = 2; // Bump whenever SECRET_PATTERNS changes.
 
 /**
  * Build a case-insensitive regex fragment using character classes so callers that compile
@@ -270,6 +272,7 @@ function isEnvRefOrEmpty(val) {
   if (v === '') return true;
   if (v === REDACTED) return true;
   if (/^\[REDACTED(?::[^\]]*)?\]$/.test(v)) return true;
+  if (/^\[(?:EMAIL|PHONE|TCKN|PASSPORT|CREDIT_CARD|IBAN|IPV4|IPV6|ADDRESS|CUSTOM|SECRET)\]$/.test(v)) return true;
   if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(v)) return true; // $FOO / ${FOO}
   if (/^%[A-Za-z0-9_]+%$/.test(v)) return true; // %FOO% (windows)
   if (/^process\.env\.[A-Za-z_][A-Za-z0-9_]*$/.test(v)) return true;
@@ -372,12 +375,15 @@ function maskSecrets(text, opts) {
 /**
  * Scan text for known secret shapes and return all matches.
  * @param {string | null | undefined} text - The text to scan.
+ * @param {{ includeGenericHex?: boolean }} [opts] - Scan options.
  * @returns {string[]} Array of matched secret strings (empty means clean).
  */
-function scanText(text) {
+function scanText(text, opts) {
   const s = String(text == null ? '' : text);
+  const includeGenericHex = !opts || opts.includeGenericHex !== false;
   const matches = [];
   for (const p of SECRET_PATTERNS) {
+    if (p.proseSkip && !includeGenericHex) continue;
     let m;
     const re = new RegExp(p.re.source, 'g');
     while ((m = re.exec(s)) !== null) {
@@ -421,10 +427,12 @@ function scanLabeled(text) {
  * Line-oriented key redaction: redacts values for credential-shaped keys in
  * `key: value` or `key = value` lines.
  * @param {string | null | undefined} s - The text to redact line-by-line.
+ * @param {{ marker?: string }} [opts] - Redaction options.
  * @returns {RedactResult} The redacted text and count of replacements.
  */
-function redactLines(s) {
+function redactLines(s, opts) {
   const src = String(s == null ? '' : s);
+  const marker = opts && opts.marker !== undefined ? opts.marker : REDACTED;
   let count = 0;
   const lines = src.split('\n').map(function (line) {
     const m = line.match(/^(\s*[-*]?\s*)(["']?[A-Za-z0-9_.\-\[\]]+["']?)(\s*[:=]\s*)(.+?)(\s*,?\s*)$/);
@@ -434,7 +442,7 @@ function redactLines(s) {
     if (isCredentialKey(key) && !isEnvRefOrEmpty(rawVal)) {
       count++;
       const q = /^["']/.test(rawVal) ? rawVal.slice(0, 1) : '';
-      return m[1] + m[2] + m[3] + q + REDACTED + q + m[5];
+      return m[1] + m[2] + m[3] + q + marker + q + m[5];
     }
     return line;
   });
@@ -518,6 +526,7 @@ function redactConfig(text) {
 export {
   REDACTED,
   SECRET_MARKER,
+  PATTERN_VERSION,
   SECRET_PATTERNS,
   shannonEntropy,
   isCredentialKey,

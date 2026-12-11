@@ -10,6 +10,7 @@
 // and every stored value is re-validated against the SCHEMA on read.
 import path from 'path';
 import { atomicWrite, readJsonForWrite } from './fsutil.js';
+import { DEFAULT_CATEGORIES as PII_DEFAULT_CATEGORIES } from './pii.js';
 
 const NAME = 'config'; // <configDir>/config.json — also profiles.RESERVED_FILES
 const MAX_STRING = 1024; // cap a string value (anti-DoS / anti-garbage)
@@ -486,6 +487,22 @@ SCHEMA['conv.queryInstruction'] = {
   type: 'string',
   default: '',
   help: 'Instruction sent with query embeddings only (never with documents). Empty uses the Qwen3-VL retrieval prompt when the model id contains Qwen3-VL-Embedding, otherwise none.',
+};
+SCHEMA['conv.embedMaskPii'] = {
+  type: 'enum',
+  values: ['auto', 'on', 'off'],
+  default: 'auto',
+  help: 'Mask personal data in text sent to an embedding endpoint: auto (on for non-loopback endpoints, off for loopback), on, or off.',
+};
+SCHEMA['conv.embedPiiCategories'] = {
+  type: 'string',
+  default: PII_DEFAULT_CATEGORIES.concat(['address']).join(','),
+  help: 'Comma-separated PII categories masked before embedding when conv.embedMaskPii is active (default: all pii.DEFAULT_CATEGORIES plus address).',
+};
+SCHEMA['conv.piiCustom'] = {
+  type: 'string',
+  default: '',
+  help: 'Comma-separated extra terms (such as person or company names) masked whole-word, case-insensitively before embedding when personal-data masking is active (empty = none). Person and company names are only masked when listed here.',
 };
 SCHEMA['ui.color'] = { type: 'bool', default: true, help: 'Colorize CLI output.' };
 SCHEMA['usage.cacheTtlSeconds'] = {
