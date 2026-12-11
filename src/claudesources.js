@@ -27,7 +27,7 @@ import * as _profiles from './profiles.js';
 import * as _config from './config.js';
 import * as _identity from './identity.js';
 import * as _appauth from './appauth.js';
-import { spawnSync } from 'child_process';
+import { run as execRun } from './exec.js';
 
 const FILE = 'usage-sources.json';
 const MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
@@ -204,19 +204,27 @@ function resolveDesktopPassword(ctx, opts, nowMs) {
   if (ctx && ctx.platform === 'win32') {
     return { win32: true, pw: null, note: null };
   }
+  const isLinux = ctx && ctx.platform === 'linux';
+  if (!isLinux) {
+    const allowPrompt =
+      (opts && opts.allowKeychainPrompt === true) ||
+      (ctx && ctx.allowKeychainPrompt === true) ||
+      process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+    if (!allowPrompt) {
+      return { win32: false, pw: null, note: 'desktop Safe Storage key skipped (avoids macOS Keychain prompt)' };
+    }
+  }
   const st = readState(ctx);
   const last = st._desktopKey && st._desktopKey.deniedAt;
   if (typeof last === 'number' && nowMs - last < DESKTOP_KEY_RETRY_MS) {
     return { win32: false, pw: null, note: 'the desktop Safe Storage key was unavailable (asked again later)' };
   }
-  const r =
-    ctx && ctx.platform === 'linux'
-      ? spawnSync('secret-tool', ['lookup', 'application', 'Claude'], { encoding: 'utf8', timeout: 5000 })
-      : spawnSync('/usr/bin/security', ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'], {
-          encoding: 'utf8',
-          timeout: 5000,
-        });
-  if (r.status !== 0 || !r.stdout) {
+  const r = isLinux
+    ? execRun('secret-tool', ['lookup', 'application', 'Claude'], undefined, { timeoutMs: 5000 })
+    : execRun('/usr/bin/security', ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'], undefined, {
+        timeoutMs: 5000,
+      });
+  if (!r || r.code !== 0 || !r.stdout) {
     st._desktopKey = { deniedAt: nowMs };
     writeState(ctx, st);
     return { win32: false, pw: null, note: 'the desktop Safe Storage key was unavailable' };

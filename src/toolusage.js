@@ -73,6 +73,15 @@ async function readKiro(ctx, deps) {
   deps = deps || {};
   const doFetch = fetchOf(deps);
   if (!doFetch) return { reason: 'offline' };
+  const env = (deps && deps.env) || process.env;
+  const plat = (deps && deps.platform) || (ctx && ctx.platform) || process.platform;
+  const kcAllowed =
+    !!(deps && (typeof deps.run === 'function' || deps.readKeychain === true || deps.allowKeychainPrompt === true)) ||
+    env.KEYFLIP_KIRO_KEYCHAIN === '1' ||
+    env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+  if (!kcAllowed && plat === 'darwin') {
+    return { reason: 'Kiro CLI Keychain read skipped (set KEYFLIP_KIRO_KEYCHAIN=1 to read)' };
+  }
   const run = deps.run || execRun;
   // the CLI renews its own token when it runs (`whoami` is read-only and cheap)
   try {
@@ -586,8 +595,20 @@ async function readAgy(ctx, deps) {
   deps = deps || {};
   const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
   const id = await antigravity.liveIdentity({ keychain: deps.keychain });
-  if (!id.found) return { slug: null, status: 'signed-out', reason: 'agy is not signed in' };
-  const slug = await antigravity.liveSlug(ctx, { keychain: deps.keychain });
+  let slug = null;
+  if (id.skipped) {
+    slug = antigravity.activeSlug(ctx);
+    if (!slug) {
+      return {
+        slug: null,
+        status: 'unknown',
+        reason: 'Antigravity Keychain read skipped (set KEYFLIP_ANTIGRAVITY_KEYCHAIN=1 or capture an account)',
+      };
+    }
+  } else {
+    if (!id.found) return { slug: null, status: 'signed-out', reason: 'agy is not signed in' };
+    slug = await antigravity.liveSlug(ctx, { keychain: deps.keychain });
+  }
   if (!slug)
     return {
       slug: null,

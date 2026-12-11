@@ -453,7 +453,7 @@ function usage() {
   print('                                 account (so `keyflip chat --as` can read it), sync restores one;');
   print('                                 logout clears it — the Chrome extension inherits this session');
   print('  keyflip kiro apikey [add|list|test|remove]  Kiro API key (KIRO_API_KEY) references in the Keychain;');
-  print('                                 add --keychain-service <name> | --key-file -; value never printed');
+  print('                                 add --keychain-service <name> | --key-file -; --length to read bytes (off by default)');
   print('  keyflip kiro [status|list|capture|switch|usage]  KIRO CLI (Keychain) + IDE (~/.aws/sso/cache):');
   print('                                 capture both surfaces, switch with --dry-run/--force, read IDE');
   print('                                 usage; `kiro import <slug>` migrates keyflip:surface:kiro:* captures');
@@ -15787,7 +15787,7 @@ function appActiveProfile(ctx) {
   if (!ctx.appDataDir) return null;
   let det = null;
   try {
-    det = appauth.detectAppAccount(ctx);
+    det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true }));
   } catch (e) {
     return null;
   }
@@ -15808,7 +15808,7 @@ function preserveOutgoingAppLogin(ctx) {
   if (!ctx.appDataDir || appctl.isDesktopAppRunning(ctx.platform)) return null;
   let det = null;
   try {
-    det = appauth.detectAppAccount(ctx);
+    det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true }));
   } catch (e) {
     return null;
   }
@@ -15846,7 +15846,7 @@ function captureApp(ctx, nameArg, opts) {
   let name = nameArg || null;
   if (name && !profiles.isValidName(name)) return { ok: false, reason: "invalid profile name: '" + name + "'" };
 
-  const det = appauth.detectAppAccount(ctx) || {};
+  const det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true })) || {};
   // Incident 1 Dec 2026: `add --app` with the app signed in to one account saved it under another,
   // because the email came from scanning store files that keyflip's session sharing had copied across
   // accounts. The live token decides: its own email, or the saved profile whose account uuid it carries.
@@ -16333,7 +16333,7 @@ function captureLive(ctx, captured) {
   if (ctx.appDataDir) {
     let appEmail = null;
     try {
-      const d = appauth.detectAppAccount(ctx);
+      const d = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true }));
       appEmail = d && d.email;
     } catch (e) {
       /* ignore */
@@ -17387,6 +17387,7 @@ function kiroNum(n) {
 }
 function kiroSurfaceLine(surface) {
   if (!surface) return style.dim('not captured');
+  if (surface.keychainSkipped) return style.dim('present in Keychain (pass --read-keychain to inspect)');
   const bits = [kiroExpiry(surface.expiresAt)];
   if (surface.hash) bits.push('client ' + surface.hash.slice(0, 8) + '…');
   bits.push(surface.registration ? 'registration ✓' : style.warn('registration missing'));
@@ -17405,7 +17406,7 @@ function cmdKiroApikey(ctx, args) {
   const acct = o.positional[1];
   try {
     if (sub === 'list') {
-      const keys = _kiroapikey.listKeys(ctx, { noLength: o.noLength, notify: noticeLine });
+      const keys = _kiroapikey.listKeys(ctx, { length: o.length, notify: noticeLine });
       if (!keys.length)
         print('No Kiro API key references. Run: keyflip kiro apikey add <account> --keychain-service <name>');
       keys.forEach(function (k) {
@@ -17429,9 +17430,9 @@ function cmdKiroApikey(ctx, args) {
       let r;
       if (o.keyFile !== null) {
         if (o.keyFile !== '-') return fail('--key-file only accepts "-" (the key is read from stdin)');
-        r = _kiroapikey.addByValue(ctx, acct, fs.readFileSync(0, 'utf8'), { noLength: o.noLength });
+        r = _kiroapikey.addByValue(ctx, acct, fs.readFileSync(0, 'utf8'), { length: o.length });
       } else {
-        r = _kiroapikey.addByService(ctx, acct, o.keychainService, { noLength: o.noLength, notify: noticeLine });
+        r = _kiroapikey.addByService(ctx, acct, o.keychainService, { length: o.length, notify: noticeLine });
       }
       print(
         style.ok('✓') +
@@ -17440,7 +17441,7 @@ function cmdKiroApikey(ctx, args) {
           ' -> ' +
           r.service +
           ' (length ' +
-          (r.bytes == null ? (o.noLength ? 'not read' : 'unknown') : r.bytes) +
+          (r.bytes == null ? (o.length ? 'unknown' : 'not read') : r.bytes) +
           ')',
       );
       jsonOut({ added: r });
@@ -17499,7 +17500,7 @@ async function cmdKiro(ctx, rest) {
   if (cliOnly && ideOnly) return fail('choose one of --cli-only or --ide-only, not both.');
 
   if (sub === 'status' || sub === 'show') {
-    const st = _kiro.status(ctx, {});
+    const st = _kiro.status(ctx, { readKeychain: has('--read-keychain') });
     print(style.bold('Kiro live session'));
     if (st.live.cli) {
       print('  CLI  ' + style.bold(st.live.email || 'logged in (email unknown)') + '  ' + kiroSurfaceLine(st.live.cli));
@@ -18190,7 +18191,7 @@ async function cmdAntigravity(ctx, rest) {
   const dryRun = has('--dry-run');
 
   if (sub === 'status' || sub === 'show') {
-    const st = await _antigravity.status(ctx);
+    const st = await _antigravity.status(ctx, { readKeychain: has('--read-keychain') });
     print(style.bold('Antigravity live session'));
     if (st.signedIn) {
       print(
@@ -20164,9 +20165,11 @@ async function cmdList(ctx, rest) {
         profiles.list(ctx.configDir).forEach(function (n) {
           if (browser.loadSession(ctx.configDir, n, b)) browserSaved[n] = true;
         });
-        const ck = browser.readClaudeCookies(b, {});
-        if (_browserswitch.signedIn(ck) && ck && ck.org) {
-          (browserOrgs[ck.org] = browserOrgs[ck.org] || []).push(b.name);
+        if (ctx.platform !== 'darwin' || process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1') {
+          const ck = browser.readClaudeCookies(b, {});
+          if (_browserswitch.signedIn(ck) && ck && ck.org) {
+            (browserOrgs[ck.org] = browserOrgs[ck.org] || []).push(b.name);
+          }
         }
       });
     } catch (e) {

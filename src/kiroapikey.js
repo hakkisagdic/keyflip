@@ -45,7 +45,7 @@ function depsOf(d) {
     cc: d.cc,
     kiroCli: d.kiroCli || null,
     env: d.env || null,
-    noLength: !!d.noLength,
+    length: d.length === true && !d.noLength,
     notify: d.notify || null,
   };
 }
@@ -103,7 +103,7 @@ function itemExists(service, deps) {
 
 // Byte length via the kfkc helper (value hidden); null when unavailable.
 function itemLength(ctx, service, deps) {
-  if (deps.noLength) return null;
+  if (!deps.length) return null;
   // With the real runner in a confined (test) keychain a foreign item is never read: that would make macOS ask.
   if (deps.run === defaultRun && keychainFile(deps) && String(service).indexOf(OWNED_PREFIX) !== 0) return null;
   try {
@@ -144,12 +144,12 @@ function addByService(ctx, account, service, d) {
     throw err('no Keychain item with service "' + service + '"; nothing was recorded', 'KIRO_APIKEY_MISSING');
   }
   // Reading the length of an item another program created makes macOS ask once for permission: say so
-  // BEFORE the prompt appears (--no-length skips the read and the prompt altogether).
-  if (!deps.noLength && deps.notify) {
+  // BEFORE the prompt appears (default skips the read and the prompt altogether unless --length is passed).
+  if (deps.length && deps.notify) {
     deps.notify(
       'macOS will ask once for permission to read "' +
         service +
-        '" (to show its length); choose Always Allow, or use --no-length',
+        '" (to show its length); choose Always Allow, or drop --length',
     );
   }
   const meta = { account: account, service: service, owned: false, addedAt: nowIso(ctx) };
@@ -194,10 +194,10 @@ function listKeys(ctx, d) {
     const m = readMeta(ctx, f.replace(/\.json$/, ''));
     if (!m) return;
     const present = !isHold(m.service) && itemExists(m.service, deps);
-    if (present && !m.owned && !deps.noLength && deps.notify && !told) {
+    if (present && !m.owned && deps.length && deps.notify && !told) {
       told = true;
       deps.notify(
-        'macOS may ask once for permission to read a key item made by another program (to show its length); choose Always Allow, or use --no-length',
+        'macOS may ask once for permission to read a key item made by another program (to show its length); choose Always Allow, or drop --length',
       );
     }
     out.push({
@@ -318,6 +318,7 @@ function parseArgs(args) {
     keyFile: null,
     deleteItem: false,
     timeoutS: null,
+    length: false,
     noLength: false,
   };
   for (let i = 0; i < args.length; i++) {
@@ -326,8 +327,11 @@ function parseArgs(args) {
     else if (a === '--key-file') o.keyFile = args[++i] || '';
     else if (a === '--timeout') o.timeoutS = parseInt(args[++i], 10) || null;
     else if (a === '--delete-item') o.deleteItem = true;
-    else if (a === '--no-length') o.noLength = true;
-    else if (a && a[0] !== '-') o.positional.push(a);
+    else if (a === '--length') o.length = true;
+    else if (a === '--no-length') {
+      o.noLength = true;
+      o.length = false;
+    } else if (a && a[0] !== '-') o.positional.push(a);
   }
   return o;
 }

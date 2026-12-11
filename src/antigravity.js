@@ -178,12 +178,26 @@ function writeLastUsage(ctx, slug, lastUsage) {
   }
 }
 
+// Attribute-only existence check (never passes -w, so macOS never prompts).
+function hasKeychainItem() {
+  if (process.platform !== 'darwin') return false;
+  const r = defaultRun(SECURITY, ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
+  return !!(r && r.code === 0);
+}
+
 // Who the live login is: { found, email, expiry } from the keychain (never the token). found false = signed out.
 async function liveIdentity(opts) {
+  const kcAllowed =
+    !!(opts && (opts.keychain || opts.readKeychain === true || opts.allowKeychainPrompt === true)) ||
+    process.env.KEYFLIP_ANTIGRAVITY_KEYCHAIN === '1' ||
+    process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+  if (!kcAllowed && process.platform === 'darwin') {
+    return { found: false, email: null, skipped: true, error: undefined, expiry: null };
+  }
   const r = await keychainOf(opts).read();
-  if (!r || !r.found) return { found: false, email: null, error: r && r.error };
+  if (!r || !r.found) return { found: false, email: null, skipped: false, error: r && r.error, expiry: null };
   const d = decodeBlob(r.token);
-  return { found: true, email: d ? d.email : null, expiry: d ? d.expiry : null };
+  return { found: true, email: d ? d.email : null, skipped: false, error: undefined, expiry: d ? d.expiry : null };
 }
 
 function tokenPathOf(ctx, slug) {
@@ -384,6 +398,20 @@ function resolveCapture(ctx, ref) {
 // Check if Antigravity is currently logged in, and as whom (e-mail and the saved name, when saved).
 async function status(ctx, opts) {
   const id = await liveIdentity(opts);
+  if (id.skipped) {
+    const present = hasKeychainItem();
+    const active = activeSlug(ctx);
+    const cap = active ? listCaptures(ctx).filter((c) => c.slug === active)[0] : null;
+    return {
+      tool: 'antigravity',
+      signedIn: present,
+      email: cap && cap.email && cap.email !== 'unknown' ? cap.email : null,
+      slug: active,
+      saved: !!(active && cap),
+      surfaces: ['cli'],
+      keychainSkipped: true,
+    };
+  }
   let slug = null;
   if (id.found && id.email) {
     const hit = listCaptures(ctx).filter((c) => c.email === id.email)[0];

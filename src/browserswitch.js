@@ -185,10 +185,12 @@ function decide(s) {
 // Read ONE browser's state for `name` (read-only) and decide what the leg would do with it.
 function inspect(ctx, name, b, wantOrg, br, opts) {
   let ck = null;
-  try {
-    ck = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: opts.run });
-  } catch (e) {
-    ck = null;
+  if (!(opts.noKeychainPrompt === true && ctx.platform === 'darwin' && !opts.run && !opts.browser)) {
+    try {
+      ck = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: opts.run });
+    } catch (e) {
+      ck = null;
+    }
   }
   const sql = br.loadSession(ctx.configDir, name, b);
   const readMeta = typeof br.readSessionMeta === 'function' ? br.readSessionMeta : _browser.readSessionMeta;

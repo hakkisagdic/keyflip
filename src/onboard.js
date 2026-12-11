@@ -23,7 +23,7 @@ function snapshotLogins(ctx) {
   let app = null;
   if (ctx.appDataDir) {
     try {
-      const d = appauth.detectAppAccount(ctx);
+      const d = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true }));
       if (d && d.email) app = d.email;
     } catch (e) {
       /* ignore */

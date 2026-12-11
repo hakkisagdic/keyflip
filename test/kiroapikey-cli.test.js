@@ -119,7 +119,12 @@ test('CLI K1/K2/K3/K4/K7/K8 end to end on a throwaway keychain', { skip }, funct
     assert.ok(hasItem('keyflip:kiro-apikey:a2'));
     r = kf(sb, ['kiro', 'apikey', 'list']);
     take(r);
+    assert.match(r.stdout, /a2 .*length: unknown/);
+    assert.doesNotMatch(r.stderr, /macOS may ask/, 'default list: no prompt notice');
+    r = kf(sb, ['kiro', 'apikey', 'list', '--length']);
+    take(r);
     assert.match(r.stdout, new RegExp('a2 .*length: ' + key2.length));
+    assert.doesNotMatch(r.stdout, /sha=/, 'no sha digest in stdout');
     // K6 via CLI + JSON, K5
     const stub = path.join(sb.dir, 'stub.sh');
     fs.writeFileSync(

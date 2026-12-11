@@ -187,6 +187,16 @@ async function webUsage(ctx, name, opts) {
   const find = opts.findSession || _chatsession.findSession;
   if (!opts.findSession && !_chatsession.snapshotsFor(ctx, name).length)
     return { usage: null, reason: 'no saved claude.ai browser session for this account' };
+  const plat = (ctx && ctx.platform) || process.platform;
+  if (
+    plat === 'darwin' &&
+    !opts.findSession &&
+    !opts.run &&
+    opts.allowKeychainPrompt !== true &&
+    process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1'
+  ) {
+    return { usage: null, reason: 'browser Safe Storage Keychain read skipped (avoids macOS Keychain prompt)' };
+  }
   let s = null;
   try {
     s = find(ctx, { account: name, run: opts.run });

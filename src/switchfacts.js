@@ -107,7 +107,7 @@ async function collect(ctx, name, opts) {
       ? null
       : safe(function () {
           return _browser.supported(ctx.platform)
-            ? _browserswitch.preview(ctx, name, { explicit: !!opts.explicitBrowser })
+            ? _browserswitch.preview(ctx, name, { explicit: !!opts.explicitBrowser, noKeychainPrompt: true })
             : null;
         }, null);
   // Report a policy block as a plan line instead of throwing — the real switch still enforces it.

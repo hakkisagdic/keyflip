@@ -82,15 +82,14 @@ function dirCopies(ctx, dir, opts) {
   const run = runOf(opts);
   if (platformOf(ctx, opts) === 'darwin' && run) {
     try {
-      const r = run(
-        '/usr/bin/security',
-        ['find-generic-password', '-s', _login.isoKeychainService(dir), '-w'],
-        undefined,
-        {
+      const svc = _login.isoKeychainService(dir);
+      const probe = run('/usr/bin/security', ['find-generic-password', '-s', svc], undefined, { timeoutMs: 8000 });
+      if (probe && probe.code === 0) {
+        const r = run('/usr/bin/security', ['find-generic-password', '-s', svc, '-w'], undefined, {
           timeoutMs: 8000,
-        },
-      );
-      if (r && r.code === 0 && r.stdout) keychain = _login.validBlob(String(r.stdout).trim());
+        });
+        if (r && r.code === 0 && r.stdout) keychain = _login.validBlob(String(r.stdout).trim());
+      }
     } catch {
       keychain = null;
     }

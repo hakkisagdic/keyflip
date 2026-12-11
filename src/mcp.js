@@ -711,16 +711,21 @@ const TOOLS = [
     name: 'keyflip_kiro_apikey_list',
     title: 'List Kiro API key references',
     description:
-      'List Kiro API key references (account, Keychain service name, present yes/no, byte length). Never returns the key value. Read-only.',
+      'List Kiro API key references (account, Keychain service name, present yes/no, and optional byte length when length=true). Byte lengths are not read by default to avoid macOS Keychain prompts. Never returns the key value. Read-only.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        length: {
+          type: 'boolean',
+          description: 'Read byte lengths of keyflip-owned items (default false; avoids Keychain reads by default).',
+        },
+      },
       required: [],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     run: async function (ctx, args) {
-      return { apikeys: _kiroapikey.listKeys(ctx, {}) };
+      return { apikeys: _kiroapikey.listKeys(ctx, { length: !!(args && args.length === true) }) };
     },
   },
   {
@@ -3154,6 +3159,16 @@ const TOOLS = [
       );
       const activeOrg = st && st.orgId;
       const browsers = browser.installed(ctx.home, { platform: ctx.platform }).map(function (b) {
+        if (ctx.platform === 'darwin' && process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1') {
+          return {
+            id: b.id,
+            name: b.name,
+            signedIn: null,
+            org: null,
+            matchesActive: false,
+            keychainSkipped: true,
+          };
+        }
         const ck = browser.readClaudeCookies(b, {});
         return {
           id: b.id,
