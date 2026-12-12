@@ -25,6 +25,7 @@ import * as _failover from './failover.js';
 import * as _exec from './exec.js';
 import * as _config from './config.js';
 import * as _lock from './lock.js';
+import * as _notify from './notify.js';
 import * as _ledger from './ledger.js';
 import { atomicWrite, sortKeys } from './fsutil.js';
 
@@ -53,6 +54,9 @@ const EXPIRY_ALERT_UNUSED_PCT = 30; // ... with more than 30 % unused
 const BURN_ALERT_USED_PCT = 80; // exception: weekly pool above 80 % used ...
 const BURN_ALERT_WEEK_FRACTION = 0.6; // ... before 60 % of its week has passed
 const PY_TIMEOUT_MS = 70 * 1000;
+const KAGGLE_TIMEOUT_MS = 30 * 1000;
+const KAGGLE_MAX_OUT = 64 * 1024;
+const PACE_FRESH_MS = 12 * HOUR_MS; // a reading older than this is not judged for pace
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -85,9 +89,9 @@ function pctOf(used, total) {
   return total > 0 ? Math.min(100, Math.max(0, (used / total) * 100)) : null;
 }
 
-// One normalised pool. unit: pct | usd | credits | req. kind: window (renews), balance (expires), spend (a cap over a period).
+// One normalised pool. unit: pct | usd | credits | req | hours. kind: window (renews), balance (expires), spend (a cap over a period).
 function makePool(f, nowMs) {
-  const unit = ['pct', 'usd', 'credits', 'req'].indexOf(f.unit) !== -1 ? f.unit : 'pct';
+  const unit = ['pct', 'usd', 'credits', 'req', 'hours'].indexOf(f.unit) !== -1 ? f.unit : 'pct';
   let used = numOr(f.used, null);
   let left = numOr(f.left, null);
   let total = numOr(f.total, null);
@@ -583,6 +587,90 @@ async function readKeysmith(ctx, nowMs, deps) {
     );
   });
   return out;
+}
+
+// Kaggle weekly GPU/TPU hours. keyflip never opens Kaggle's credential files: it runs the argv in pools.kaggleCommand
+// (scripts/kaggle-quota.py) and parses ONE JSON line of counters. Empty command = no Kaggle rows.
+function runKaggleCommand(argv, deps) {
+  if (deps && typeof deps.kaggleRun === 'function') return deps.kaggleRun(argv);
+  return new Promise(function (resolve) {
+    let out = '';
+    let done = false;
+    const finish = (v) => {
+      if (!done) {
+        done = true;
+        resolve(v);
+      }
+    };
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), { stdio: ['ignore', 'pipe', 'ignore'], env: process.env });
+    } catch {
+      return finish({ code: null, out: '' });
+    }
+    const timer = setTimeout(function () {
+      try {
+        child.kill('SIGTERM'); // only the child this process started
+      } catch {
+        /* gone */
+      }
+      finish({ code: null, out: '', timedOut: true });
+    }, KAGGLE_TIMEOUT_MS);
+    child.stdout.on('data', function (d) {
+      if (out.length < KAGGLE_MAX_OUT) out += d;
+    });
+    child.on('error', () => {
+      clearTimeout(timer);
+      finish({ code: null, out: '' });
+    });
+    child.on('close', function (code) {
+      clearTimeout(timer);
+      finish({ code: code, out: out });
+    });
+  });
+}
+
+async function readKaggle(ctx, nowMs, deps) {
+  let argv = [];
+  try {
+    argv = _config.get(ctx, 'pools.kaggleCommand');
+  } catch {
+    argv = [];
+  }
+  if (!Array.isArray(argv) || !argv.length) return [];
+  const asOf = new Date(nowMs).toISOString();
+  const unknownRows = (reason) =>
+    ['gpu', 'tpu'].map((k) =>
+      makePool(
+        { source: 'kaggle', account: 'default', pool: k + ' weekly', label: 'kaggle ' + k + ' weekly', unit: 'hours', state: 'unknown', reason: reason },
+        nowMs,
+      ),
+    );
+  const res = await runKaggleCommand(argv, deps);
+  if (!res || res.code !== 0)
+    return unknownRows(res && res.timedOut ? 'kaggle command timed out' : 'kaggle command failed (exit ' + (res ? res.code : '?') + ')');
+  let doc = null;
+  try {
+    const line = String(res.out || '')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .pop();
+    doc = JSON.parse(line);
+  } catch {
+    doc = null;
+  }
+  if (!isObj(doc)) return unknownRows('kaggle command output is not one JSON line');
+  const resetsAt = isoOrNull(doc.quotaRefreshTime);
+  return ['gpu', 'tpu'].map(function (k) {
+    const q = doc[k];
+    const used = isObj(q) ? numOr(q.usedHours, null) : null;
+    const total = isObj(q) ? numOr(q.totalHours, null) : null;
+    const base = { source: 'kaggle', account: 'default', pool: k + ' weekly', label: 'kaggle ' + k + ' weekly', unit: 'hours' };
+    if (used === null || total === null || total <= 0)
+      return makePool(Object.assign(base, { state: 'unknown', reason: 'no ' + k + ' quota in the reading' }), nowMs);
+    return makePool(Object.assign(base, { kind: 'window', used: used, total: total, resetsAt: resetsAt, asOf: asOf }), nowMs);
+  });
 }
 
 function pyReader(deps) {
@@ -1280,6 +1368,7 @@ const READERS = {
   keysmith: readKeysmith,
   qoder: readQoder,
   copilot: readCopilot,
+  kaggle: readKaggle,
   recorded: (ctx, nowMs) => readRecorded(ctx, nowMs),
 };
 
@@ -1365,11 +1454,176 @@ async function readPools(ctx, deps) {
       pools.push(row);
     });
   _odometer.annotate(ctx, pools);
+  annotatePace(ctx, pools, nowMs);
   const expiring = pools
     .filter((p) => p.willExpireUnused)
     .sort((a, b) => Date.parse(a.endsAt) - Date.parse(b.endsAt))
     .map((p) => ({ label: p.label, endsAt: p.endsAt, unusedPct: p.unusedPct, left: p.left, unit: p.unit }));
-  return { schemaVersion: 1, readAt: new Date(nowMs).toISOString(), pools: pools, willExpireUnused: expiring };
+  return {
+    schemaVersion: 1,
+    readAt: new Date(nowMs).toISOString(),
+    pools: pools,
+    willExpireUnused: expiring,
+    burnRisk: burnRiskRows(pools),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------- pace
+// Burn risk: a pool that resets (weekly or monthly) and is being used too slowly for its cycle. Judged as soon as a
+// quarter of the cycle has passed, not in the last 48 hours like "will expire unused". Measures only (FAB-4808).
+function paceCfg(ctx) {
+  const out = { minElapsed: 0.25, alarmUnusedPct: 20 };
+  try {
+    const a = _config.get(ctx, 'pools.paceMinElapsed');
+    const b = _config.get(ctx, 'pools.paceAlarmUnusedPct');
+    if (typeof a === 'number' && a >= 0 && a <= 1) out.minElapsed = a;
+    if (typeof b === 'number' && b >= 0 && b <= 100) out.alarmUnusedPct = b;
+  } catch {
+    /* defaults */
+  }
+  return out;
+}
+
+// Cycle length in ms for a pool that resets at endMs, or null when the pool has no weekly or monthly cycle.
+function cycleMs(p, endMs) {
+  if (p.pool === '5h') return null;
+  if (/weekly/i.test(p.pool)) return WEEK_MS;
+  if (/monthly/i.test(p.pool)) {
+    const e = new Date(endMs);
+    const prevDays = new Date(Date.UTC(e.getUTCFullYear(), e.getUTCMonth(), 0)).getUTCDate();
+    const start = Date.UTC(
+      e.getUTCFullYear(),
+      e.getUTCMonth() - 1,
+      Math.min(e.getUTCDate(), prevDays),
+      e.getUTCHours(),
+      e.getUTCMinutes(),
+      e.getUTCSeconds(),
+    );
+    return endMs - start;
+  }
+  return null;
+}
+
+// -> { pace, reason }: pace is null for rows that cannot be judged (reason says why; no reason when the pool never resets).
+function paceOf(p, nowMs, cfg) {
+  const endMs = Date.parse(p.resetsAt || p.expiresAt || '');
+  if (p.noExpiry || !Number.isFinite(endMs)) return { pace: null, reason: null };
+  const cycle = cycleMs(p, endMs);
+  if (!cycle) return { pace: null, reason: null };
+  if (p.state === 'parked') return { pace: null, reason: 'pool is parked' };
+  if (p.state === 'unknown' || p.state === 'auth-error' || p.usedPct === null)
+    return { pace: null, reason: 'no reading' + (p.reason ? ': ' + p.reason : '') };
+  const asOfMs = Date.parse(p.asOf || '');
+  if (!Number.isFinite(asOfMs) || nowMs - asOfMs > PACE_FRESH_MS) return { pace: null, reason: 'reading is older than 12 h' };
+  if (endMs <= nowMs) return { pace: null, reason: 'reading is from before its reset' };
+  const elapsedFrac = Math.min(1, Math.max(0, 1 - (endMs - nowMs) / cycle));
+  if (elapsedFrac <= 0) return { pace: null, reason: 'cycle has not started' };
+  const projectedUse = Math.min(100, p.usedPct / elapsedFrac);
+  const projectedUnused = 100 - projectedUse;
+  return {
+    pace: {
+      elapsedPct: round2(elapsedFrac * 100),
+      projectedUsePct: round2(projectedUse),
+      projectedUnusedPct: round2(projectedUnused),
+      burnRisk: elapsedFrac >= cfg.minElapsed && projectedUnused >= cfg.alarmUnusedPct,
+    },
+    reason: null,
+  };
+}
+
+function annotatePace(ctx, pools, nowMs) {
+  const cfg = paceCfg(ctx);
+  pools.forEach(function (p) {
+    const r = paceOf(p, nowMs, cfg);
+    p.pace = r.pace;
+    if (r.reason) p.paceReason = r.reason;
+  });
+}
+
+function burnRiskRows(pools) {
+  return pools
+    .filter((p) => p.pace && p.pace.burnRisk)
+    .sort((a, b) => Date.parse(a.endsAt) - Date.parse(b.endsAt))
+    .map((p) => ({
+      label: p.label,
+      source: p.source,
+      account: p.account,
+      pool: p.pool,
+      unit: p.unit,
+      used: p.used,
+      left: p.left,
+      total: p.total,
+      usedPct: p.usedPct,
+      resetsAt: p.endsAt,
+      projectedUnusedPct: p.pace.projectedUnusedPct,
+    }));
+}
+
+function fmtReset(iso) {
+  const d = new Date(iso);
+  const t = String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0');
+  return d.getUTCDate() + ' ' + MON[d.getUTCMonth()] + ' ' + t + ' UTC';
+}
+
+function burnRiskLine(r) {
+  const n1 = (v) => String(Math.round(v * 10) / 10);
+  const amount =
+    r.unit === 'hours' && r.total !== null
+      ? n1(r.used) + '/' + n1(r.total) + ' h used, ' + n1(r.left) + ' left'
+      : describe(r);
+  return (
+    r.label +
+    ': ' +
+    amount +
+    ', resets ' +
+    fmtReset(r.resetsAt) +
+    ' \u2014 at this pace ' +
+    Math.round(r.projectedUnusedPct) +
+    ' % would reset unused'
+  );
+}
+
+// One ledger event and one notify line per pool per UTC day while the row stays at risk. Never throws.
+async function alarmBurnRisk(ctx, snap, deps) {
+  const sent = [];
+  const rows = (snap && snap.burnRisk) || [];
+  if (!rows.length) return sent;
+  const nowMs = nowOf(ctx, deps);
+  const dayStart = Date.UTC(new Date(nowMs).getUTCFullYear(), new Date(nowMs).getUTCMonth(), new Date(nowMs).getUTCDate());
+  for (const r of rows) {
+    try {
+      const prefix = 'pool=' + r.pool + ' ';
+      const seen = _ledger
+        .query(ctx, { kind: 'pool.burn-risk', tool: r.source, account: r.account, since: dayStart, nowMs: nowMs })
+        .some((e) => String(e.reason || '').startsWith(prefix));
+      if (seen) continue;
+      const ev = _ledger.append(
+        ctx,
+        {
+          kind: 'pool.burn-risk',
+          tool: r.source,
+          account: r.account,
+          result: 'burn-risk',
+          reason:
+            prefix + 'usedPct=' + r.usedPct + ' projectedUnusedPct=' + r.projectedUnusedPct + ' resetsAt=' + r.resetsAt,
+        },
+        { nowMs: nowMs },
+      );
+      if (!ev) continue;
+      sent.push(r.label);
+      if (deps && deps.notify === false) continue;
+      const notifier = deps && typeof deps.notify === 'function' ? deps.notify : _notify.send;
+      const message = 'keyflip burn risk: ' + burnRiskLine(r);
+      try {
+        await notifier(ctx, 'quota', { message: message, label: r.label });
+      } catch {
+        /* a failed notification never blocks the reading */
+      }
+    } catch {
+      /* the alarm is best effort */
+    }
+  }
+  return sent;
 }
 
 // ---------------------------------------------------------------------------------------------------- rendering
@@ -1413,7 +1667,7 @@ function renderText(snap) {
     if (p.noExpiry) when = ', no expiry';
     else if (p.expiresAt) when = ', expires ' + fmtDate(p.expiresAt);
     else if (p.resetsAt) when = ', resets ' + fmtDate(p.resetsAt);
-    const flag = p.willExpireUnused ? '  [will expire unused]' : '';
+    const flag = (p.willExpireUnused ? '  [will expire unused]' : '') + (p.pace && p.pace.burnRisk ? '  [burn risk]' : '');
     const parkedTag =
       p.parked && p.parked.until
         ? '  [parked until ' + fmtDate(p.parked.until) + (p.parked.reason ? ': ' + p.parked.reason : '') + ']'
@@ -1527,6 +1781,7 @@ async function applyExceptions(ctx, snap, nowMs, deps) {
 async function watch(ctx, deps) {
   const nowMs = nowOf(ctx, deps);
   const snap = await readPools(ctx, deps);
+  await alarmBurnRisk(ctx, snap, deps);
   _odometer.update(ctx, snap.pools, nowMs);
   _odometer.annotate(ctx, snap.pools);
   _history.recordPools(ctx, snap);
@@ -1701,7 +1956,7 @@ function renderBurned(rows) {
 // ---------------------------------------------------------------------------------------------------- cli
 function parseCliArgs(args) {
   const o = { _: [] };
-  const boolFlags = ['--no-expiry', '--detect', '--json'];
+  const boolFlags = ['--no-expiry', '--detect', '--json', '--burn-risk'];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (boolFlags.indexOf(a) !== -1) {
@@ -1858,6 +2113,13 @@ async function runCli(ctx, rest, io, deps) {
       return io.print(renderBurned(rows));
     }
     const snap = await readPools(ctx, deps);
+    await alarmBurnRisk(ctx, snap, deps);
+    if (rest.indexOf('--burn-risk') !== -1) {
+      const f = parseCliArgs(rest);
+      const rows = snap.burnRisk.map((r) => Object.assign({ line: burnRiskLine(r) }, r));
+      if (io.JSON_MODE || f.json) return io.jsonOut({ schemaVersion: 1, readAt: snap.readAt, burnRisk: rows });
+      return io.print(rows.length ? rows.map((r) => r.line).join('\n') : 'No pool is on course to reset unused.');
+    }
     if (io.JSON_MODE) return io.jsonOut(snap);
     return io.print(renderText(snap));
   } catch (e) {
@@ -1872,11 +2134,12 @@ const mcpTools = [
     name: 'keyflip_pools',
     title: 'Every quota pool on the machine',
     description:
-      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Measures only; never stops or throttles anything.',
+      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Each weekly or monthly row also carries pace {elapsedPct, projectedUsePct, projectedUnusedPct, burnRisk} and "burnRisk" lists the rows on course to reset unused, soonest reset first; Kaggle GPU/TPU weekly hours appear when pools.kaggleCommand is set. Measures only; never stops or throttles anything.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
       const snap = await readPools(ctx);
+      await alarmBurnRisk(ctx, snap);
       return Object.assign({}, snap, { text: renderText(snap) });
     },
   },
@@ -1934,6 +2197,11 @@ export {
   COPILOT_PARK_PATTERNS,
   nextMonthlyResetIso,
   makePool,
+  paceOf,
+  paceCfg,
+  burnRiskLine,
+  alarmBurnRisk,
+  readKaggle,
   readCopilot,
   readPools,
   readParked,

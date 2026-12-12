@@ -819,19 +819,17 @@ test('FAB-3871: pools.copilotMonthlyLimit and pools.parkPatterns validation', fu
     desc['pools.parkPatterns'].default.copilot = ['mutated'];
     assert.deepStrictEqual(config.describe()['pools.parkPatterns'].default, {});
 
-    assert.deepStrictEqual(
-      config.set(ctx, 'pools.parkPatterns.copilot', ['quota hit', 'rate limit']),
-      ['quota hit', 'rate limit'],
-    );
+    assert.deepStrictEqual(config.set(ctx, 'pools.parkPatterns.copilot', ['quota hit', 'rate limit']), [
+      'quota hit',
+      'rate limit',
+    ]);
     assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.copilot'), ['quota hit', 'rate limit']);
     assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns'), { copilot: ['quota hit', 'rate limit'] });
     const all = config.getAll(ctx);
     all['pools.parkPatterns'].copilot.push('tamper');
     assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.copilot'), ['quota hit', 'rate limit']);
 
-    assert.deepStrictEqual(config.set(ctx, 'pools.parkPatterns.kiro', '["credits exhausted"]'), [
-      'credits exhausted',
-    ]);
+    assert.deepStrictEqual(config.set(ctx, 'pools.parkPatterns.kiro', '["credits exhausted"]'), ['credits exhausted']);
     assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.kiro'), ['credits exhausted']);
     assert.strictEqual(config.unset(ctx, 'pools.parkPatterns.kiro'), true);
     assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.kiro'), []);
@@ -844,7 +842,12 @@ test('FAB-3871: pools.copilotMonthlyLimit and pools.parkPatterns validation', fu
     assert.throws(() => config.set(ctx, 'pools.parkPatterns.copilot', ['']), /non-empty/);
     assert.throws(() => config.set(ctx, 'pools.parkPatterns.copilot', ['bad\nline']), /control characters/);
     assert.throws(
-      () => config.set(ctx, 'pools.parkPatterns.copilot', Array.from({ length: 51 }, (_, i) => 'p' + i)),
+      () =>
+        config.set(
+          ctx,
+          'pools.parkPatterns.copilot',
+          Array.from({ length: 51 }, (_, i) => 'p' + i),
+        ),
       /too many patterns/,
     );
     assert.throws(() => config.set(ctx, 'pools.parkPatterns', '{"__proto__": ["x"]}'), /invalid pool source/);
@@ -880,6 +883,20 @@ test('FAB-3871: pools.copilotMonthlyLimit and pools.parkPatterns validation', fu
     );
     assert.strictEqual(config.get(ctx, 'pools.copilotMonthlyLimit'), 0);
     assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns'), {});
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('FAB-4808: pools.kaggleCommand and the pace thresholds validate', function () {
+  const ctx = makeCtx();
+  try {
+    assert.deepStrictEqual(config.get(ctx, 'pools.kaggleCommand'), []);
+    assert.strictEqual(config.get(ctx, 'pools.paceMinElapsed'), 0.25);
+    assert.strictEqual(config.get(ctx, 'pools.paceAlarmUnusedPct'), 20);
+    assert.deepStrictEqual(config.set(ctx, 'pools.kaggleCommand', ['python3', 'k.py']), ['python3', 'k.py']);
+    assert.throws(() => config.set(ctx, 'pools.paceMinElapsed', '1.5'));
+    assert.throws(() => config.set(ctx, 'pools.paceAlarmUnusedPct', '-1'));
   } finally {
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }

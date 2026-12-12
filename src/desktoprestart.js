@@ -51,6 +51,35 @@ const DEFAULT_CPU_BUSY_PCT = 20;
 // A Desktop that refused to quit (an unsaved-changes dialog, a hung renderer) is not asked again
 // every tick: once per this long, and the user is told once.
 const QUIT_RETRY_MS = 30 * 60 * 1000;
+// While the reason a restart is waiting does not change, the service log gets one line per change and
+// then at most one every this long — never the same line every poll.
+const DEFERRAL_LOG_REPEAT_MS = 10 * 60 * 1000;
+const _deferralLogs = new WeakMap();
+function deferralLogAllowed(ctx, reason, nowMs) {
+  if (!ctx || typeof ctx !== 'object') return true;
+  let seen = _deferralLogs.get(ctx);
+  if (!seen) {
+    seen = { reason: null, at: 0 };
+    _deferralLogs.set(ctx, seen);
+  }
+  if (seen.reason !== reason || nowMs - seen.at >= DEFERRAL_LOG_REPEAT_MS) {
+    seen.reason = reason;
+    seen.at = nowMs;
+    return true;
+  }
+  return false;
+}
+function exhaustedGraceMinutesOf(ctx, deps) {
+  const raw =
+    deps && deps.exhaustedGraceMinutes !== undefined
+      ? deps.exhaustedGraceMinutes
+      : cfg(ctx, 'desktop.exhaustedGraceMinutes', 3);
+  return Math.min(60, Math.max(0, typeof raw === 'number' && isFinite(raw) ? Math.round(raw) : 3));
+}
+function deferredOut(ctx, out, nowMs) {
+  const fresh = deferralLogAllowed(ctx, out.reason, nowMs);
+  return Object.assign({}, out, { quiet: !fresh, logged: fresh });
+}
 
 // ---- which Claude Desktop processes are up (macOS) -------------------------------------------
 // The MAIN app only: its own executable, not a `Claude Helper`, not a keyflip instance clone
@@ -91,7 +120,6 @@ function cfg(ctx, key, dflt) {
     return dflt;
   }
 }
-
 
 // ---- detectors -------------------------------------------------------------------------------
 
@@ -244,6 +272,20 @@ function readPending(ctx) {
 }
 function writePending(ctx, rec) {
   atomicWrite(pendingPath(ctx), JSON.stringify(rec, null, 2) + '\n', 0o600);
+}
+// A request raised below 100% whose account has since reached 100% gets the exhausted grace too: mark its
+// account action, keeping `since` and the rest of the record (FAB-4800). -> true when the record changed.
+function markPendingExhausted(ctx, target) {
+  const rec = readPending(ctx);
+  if (!rec) return false;
+  let changed = false;
+  const actions = rec.actions.map(function (a) {
+    if (a.kind !== 'account' || a.target !== target || a.exhausted) return a;
+    changed = true;
+    return Object.assign({}, a, { exhausted: true });
+  });
+  if (changed) writePending(ctx, Object.assign({}, rec, { actions: actions }));
+  return changed;
 }
 function clearPending(ctx) {
   try {
@@ -650,11 +692,15 @@ async function processPendingAgent(ctx, deps) {
     }
     const pv = procs();
     if (pv && pv.instances.length) {
-      return {
-        state: 'deferred',
-        reason: 'a keyflip Claude instance is running (pid ' + pv.instances.join(', ') + ')',
-        pending: rec,
-      };
+      return deferredOut(
+        ctx,
+        {
+          state: 'deferred',
+          reason: 'a keyflip Claude instance is running (pid ' + pv.instances.join(', ') + ')',
+          pending: rec,
+        },
+        now,
+      );
     }
   }
 
@@ -684,12 +730,18 @@ async function processPendingAgent(ctx, deps) {
   // A switch autoswitch started waits at the turn edge for autoswitch.desktopTurnWaitSeconds (a manual
   // one keeps desktop.turnWaitSeconds) and tells the sessions why Desktop is about to restart.
   const trigger = (openFlows[0] && openFlows[0].trigger) || triggerOf(acctAction);
+  // A request raised because the app's account is spent (100% used): busy sessions get only the short
+  // exhausted grace, then the restart proceeds (the critical-section gate still applies).
+  const exhausted = !!(acctAction && acctAction.exhausted);
+  const exhaustedGraceMinutes = exhaustedGraceMinutesOf(ctx, deps);
 
   let appliedFakeTarget = null;
   const flowOpts = {
     target: target,
     trigger: trigger || undefined,
     minSwitchIntervalHours: deps.minSwitchIntervalHours,
+    exhausted: exhausted,
+    exhaustedGraceMinutes: exhaustedGraceMinutes,
     turnWaitSeconds:
       deps.turnWaitSeconds !== undefined
         ? deps.turnWaitSeconds
@@ -769,7 +821,7 @@ async function processPendingAgent(ctx, deps) {
   // A person (CLI --only app, keyflip_switch) moved the desktop: hold it there against automatic moves.
   if (out && out.result === 'completed' && acctAction && !_desktophold.isAutomatic(acctAction) && out.target)
     _desktophold.recordManual(ctx, out.target, { nowMs: now, by: acctAction.reason || 'manual' });
-  return mapped;
+  return mapped.state === 'deferred' ? deferredOut(ctx, mapped, now) : mapped;
 }
 
 async function processPending(ctx, deps) {
@@ -863,7 +915,11 @@ async function processPending(ctx, deps) {
   }
   // It refused to quit recently: do not ask again (and do not notify again) before QUIT_RETRY_MS.
   if (rec.quitFailedAt && now - rec.quitFailedAt < (deps.quitRetryMs !== undefined ? deps.quitRetryMs : QUIT_RETRY_MS))
-    return { state: 'deferred', reason: 'Claude Desktop did not quit last time; retrying later', pending: rec };
+    return deferredOut(
+      ctx,
+      { state: 'deferred', reason: 'Claude Desktop did not quit last time; retrying later', pending: rec },
+      now,
+    );
   // A keyflip clone of the app is running: `quit` addresses the app by name and could hit the
   // clone (another account's window), and the process check could never see "closed". Wait.
   const pv = procs();
@@ -873,15 +929,44 @@ async function processPending(ctx, deps) {
       : null;
   const detector = deps.detector || defaultDetector(ctx, { run: deps.run });
   const d = d0 || detector.check(ctx);
-  if (d.busy) {
+  let busy = !!(d && d.busy);
+  let busyReason = (d && d.reason) || 'busy';
+  if (busy) {
+    const legacyAcct = rec.actions.find(function (a) {
+      return a.kind === 'account';
+    });
+    if (legacyAcct && legacyAcct.exhausted) {
+      const graceMinutes = exhaustedGraceMinutesOf(ctx, deps);
+      const graceMs = graceMinutes * 60 * 1000;
+      let started = typeof rec.exhaustedGraceStartedAt === 'number' ? rec.exhaustedGraceStartedAt : null;
+      if (started === null) {
+        started = now;
+        rec = Object.assign({}, rec, { exhaustedGraceStartedAt: started });
+        writePending(ctx, rec);
+        _log.log('desktop: exhausted account — busy-session grace started (' + graceMinutes + ' min)');
+      }
+      if (now - started >= graceMs) {
+        busy = false;
+        _log.log(
+          'desktop: exhausted account — busy-session grace expired after ' +
+            graceMinutes +
+            ' min; restarting despite: ' +
+            busyReason,
+        );
+      } else {
+        busyReason = 'exhausted busy-session grace (' + graceMinutes + ' min): ' + busyReason;
+      }
+    }
+  }
+  if (busy) {
     if (!rec.notified) {
       await notify(
         'desktop-restart',
-        'Claude Desktop will restart to ' + what + ' as soon as it is idle (' + d.reason + ').',
+        'Claude Desktop will restart to ' + what + ' as soon as it is idle (' + busyReason + ').',
       );
       writePending(ctx, Object.assign({}, rec, { notified: true }));
     }
-    return { state: 'deferred', reason: d.reason, pending: rec };
+    return deferredOut(ctx, { state: 'deferred', reason: busyReason, pending: rec }, now);
   }
 
   // Already where it should be (a manual switch moved the app too): no restart for that action.
@@ -921,7 +1006,7 @@ async function processPending(ctx, deps) {
     });
     if (g.state === 'wait') {
       writePending(ctx, Object.assign({}, rec, { gate: g.gate }));
-      return { state: 'deferred', reason: g.reason, pending: rec };
+      return deferredOut(ctx, { state: 'deferred', reason: g.reason, pending: rec }, now);
     }
     if (g.state === 'timeout') {
       clearPending(ctx);
@@ -1081,6 +1166,7 @@ export {
   migratePendingGateway,
   dropGatewayActions,
   readPending,
+  markPendingExhausted,
   clearPending,
   desktopProcesses,
   isMainAppRunning,

@@ -325,6 +325,9 @@ function usage() {
     '  keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   record a manual/UI quota reading',
   );
   print('  keyflip pools [--json]         every quota pool on the machine in one reading (incl. Copilot, parked)');
+  print(
+    '  keyflip pools --burn-risk [--json]   only the resetting pools that are on course to reset unused (pace alarm)',
+  );
   print('  keyflip pools parked [--json]  read only parked.json (no readers, no network)');
   print(
     '  keyflip pools park <key> (--until <iso> | --detect) [--reason <text>] --by <who>   mark an exhausted pool parked',
@@ -2438,7 +2441,7 @@ async function cmdAutoswitch(ctx, rest) {
     } catch (e) {
       d = { state: 'error', reason: (e && e.message) || String(e) };
     }
-    if (d && d.state !== 'none') {
+    if (d && d.state !== 'none' && !d.quiet) {
       const at = new Date().toTimeString().slice(0, 8);
       print('[' + at + '] desktop: ' + d.state + (d.reason ? ' — ' + d.reason : ''));
       logmod.log('autoswitch: desktop ' + d.state + (d.reason ? ' (' + d.reason + ')' : ''));
@@ -7149,9 +7152,7 @@ async function cmdLauncher(ctx, rest) {
     } else if (String(a).indexOf('--group=') === 0) {
       group = String(a).slice(8);
     } else {
-      return fail(
-        "unknown option '" + a + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]",
-      );
+      return fail("unknown option '" + a + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]");
     }
   }
 
@@ -19311,7 +19312,9 @@ function printNowState(now) {
       ' ' +
       (r.alive === null
         ? style.dim('unknown (process check unavailable)')
-        : r.alive ? 'serving (pid ' + r.pid + ')' : style.dim('not running')),
+        : r.alive
+          ? 'serving (pid ' + r.pid + ')'
+          : style.dim('not running')),
   );
   if (!now.jobs.length) print('  no running jobs');
   now.jobs.forEach(function (j) {

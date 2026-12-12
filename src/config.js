@@ -131,6 +131,15 @@ SCHEMA['desktop.minSwitchIntervalHours'] = {
   max: 168,
   help: 'Minimum hours between desktop agent switches (and cooldown after a stopped rollback for the same target).',
 };
+SCHEMA['desktop.exhaustedGraceMinutes'] = {
+  type: 'int',
+  default: 3,
+  min: 0,
+  max: 60,
+  help:
+    'At 100% used, how long busy Desktop sessions may defer the restart before it proceeds anyway ' +
+    '(0 = restart at once). Below 100% the busy deferral stays unbounded.',
+};
 SCHEMA['desktop.idleQuietSeconds'] = {
   type: 'int',
   default: 60,
@@ -923,6 +932,25 @@ SCHEMA['pools.copilotMonthlyLimit'] = {
   min: 0,
   max: 100000,
   help: 'Monthly GitHub Copilot premium request limit for keyflip pools (0 = unknown, range 0..100000).',
+};
+SCHEMA['pools.kaggleCommand'] = {
+  type: 'stringArray',
+  default: [],
+  help: 'argv that prints the weekly Kaggle GPU/TPU quota as one JSON line (ship: ["python3", "<keyflip>/scripts/kaggle-quota.py"]); empty = no Kaggle rows in `keyflip pools`.',
+};
+SCHEMA['pools.paceMinElapsed'] = {
+  type: 'float',
+  default: 0.25,
+  min: 0,
+  max: 1,
+  help: 'Share of a weekly or monthly pool cycle that must have passed before `keyflip pools` judges its pace (default 0.25).',
+};
+SCHEMA['pools.paceAlarmUnusedPct'] = {
+  type: 'float',
+  default: 20,
+  min: 0,
+  max: 100,
+  help: 'A resetting pool is a burn risk when at its current pace at least this percent would reset unused (default 20).',
 };
 SCHEMA['pools.parkPatterns'] = {
   type: 'patternMap',
