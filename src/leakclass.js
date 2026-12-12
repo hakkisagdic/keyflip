@@ -1,15 +1,73 @@
 // @ts-check
 // FAB-4806: classify a gitleaks finding over MASKED embedding input without ever carrying its value.
-// The only things that leave this module: the rule id, the key name left of the assignment, a shape class from a
-// fixed list, and a boolean. No substring, length or digest of the matched value.
+// The only things that leave this module: the rule id, a key name and a shape class from fixed
+// lists, and a boolean. No substring, length or digest of the matched value.
 
 const SHAPES = ['pem', 'sk-', 'ghp_', 'AKIA', 'xox', 'uuid', 'hex32', 'base64', 'other'];
 const MARKER_RE = /fake|example|placeholder|dummy|changeme|your[_-]|xxxx|<[^<>\s]{1,40}>|\[redacted/i;
 const ASSIGN_RE = /([A-Za-z_][A-Za-z0-9_.-]{0,63})["'`]?[ \t]*(?::=|=>|\|\||\?=|[:=>])+[ \t"'`]*([^\s"'`,;)}\]]+)/g;
-// Only a name that says "credential" is ever reported: text cut out of a value does not get through.
-const KEY_WORD_RE = /access|auth|api|bearer|client|cookie|cred|key|pass|priv|pwd|secret|session|token/i;
+// The only names a row can hold. A name is reported as one of these, never as text taken from the line, so no part of a
+// value can get out through it.
+const KEY_NAMES = [
+  'private_key',
+  'access_key',
+  'secret_key',
+  'client_secret',
+  'api_key',
+  'api_token',
+  'api_secret',
+  'auth_token',
+  'auth_key',
+  'access_token',
+  'refresh_token',
+  'id_token',
+  'session_token',
+  'session_key',
+  'session_id',
+  'signing_key',
+  'encryption_key',
+  'public_key',
+  'cache_key',
+  'key_id',
+  'apikey',
+  'authtoken',
+  'accesskey',
+  'secretkey',
+  'accesstoken',
+  'authorization',
+  'password',
+  'passwd',
+  'passphrase',
+  'credentials',
+  'credential',
+  'creds',
+  'bearer',
+  'cookie',
+  'secret',
+  'token',
+  'auth',
+  'access',
+  'api',
+  'key',
+];
 const SUMMARY_MAX_ROWS = 5000;
 const TOKEN_RE = /[A-Za-z0-9][A-Za-z0-9_+/=.-]{15,}/g;
+
+/**
+ * The credential word a name holds as whole words (`OPENAI_API_KEY` -> `api_key`, `authToken` -> `auth_token`).
+ * @param {string} name - Text left of an assignment.
+ * @returns {string | null} An entry of KEY_NAMES, or null.
+ */
+function keyNameOf(name) {
+  const words =
+    '_' +
+    name
+      .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+      .replace(/[^A-Za-z0-9]+/g, '_')
+      .toLowerCase() +
+    '_';
+  return KEY_NAMES.find((k) => words.indexOf('_' + k + '_') !== -1) || null;
+}
 
 function shapeOf(value) {
   if (/^sk-/.test(value)) return 'sk-';
@@ -62,14 +120,9 @@ function classifyFinding(line, startCol, endCol, ruleId) {
   }
   let shape = value === null ? 'other' : shapeOf(value);
   if (/private-key/i.test(rid) || /-----(?:BEGIN|END) /.test(region)) shape = 'pem';
-  // A key name that is itself long or token-like could be a value: drop it.
-  if (
-    keyName !== null &&
-    (!KEY_WORD_RE.test(keyName) || keyName.length > 40 || shapeOf(keyName) !== 'other' || /[0-9]{6,}/.test(keyName))
-  ) {
-    keyName = null;
-  }
-  return { ruleId: rid, keyName: keyName, shape: shape, nearMarker: MARKER_RE.test(near) };
+  // A name that is itself long or token-like could be a value: drop it.
+  const named = keyName !== null && keyName.length <= 40 && shapeOf(keyName) === 'other' ? keyNameOf(keyName) : null;
+  return { ruleId: rid, keyName: named, shape: shape, nearMarker: MARKER_RE.test(near) };
 }
 
 /**
@@ -123,4 +176,4 @@ function createSummary(max) {
   };
 }
 
-export { classifyFinding, chunkAt, createSummary, shapeOf, SHAPES };
+export { classifyFinding, chunkAt, createSummary, shapeOf, SHAPES, KEY_NAMES };

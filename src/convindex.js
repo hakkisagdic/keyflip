@@ -1785,7 +1785,7 @@ function prepareEmbedInput(text, space, opts) {
   const o = opts || {};
   let out = String(text == null ? '' : text);
   const masked = {};
-  const sec = _secretscan.maskSecrets(out, { includeGenericHex: false });
+  const sec = _secretscan.maskSecrets(out, { includeGenericHex: false, patterns: _secretscan.EMBED_PATTERNS });
   out = sec.text;
   const lined = _secretscan.redactLines(out, { marker: _secretscan.SECRET_MARKER });
   out = lined.text;
@@ -1807,9 +1807,13 @@ function prepareEmbedInput(text, space, opts) {
   }
 
   const checkFn = typeof o.residualCheck === 'function' ? o.residualCheck : _convscrub.residualCheck;
-  const checkOpts = cfg.maskPii
-    ? { categories: cfg.categories, custom: cfg.custom, includeGenericHex: false, remote: cfg.isRemote }
-    : { categories: ['secret'], custom: [], includeGenericHex: false, remote: cfg.isRemote };
+  const checkOpts = {
+    categories: cfg.maskPii ? cfg.categories : ['secret'],
+    custom: cfg.maskPii ? cfg.custom : [],
+    includeGenericHex: false,
+    remote: cfg.isRemote,
+    embedInput: true,
+  };
   const resCheck = checkFn(out, checkOpts);
   const clean = !!(resCheck && resCheck.clean);
   const residual = clean ? {} : extractResidualCategories(resCheck);
@@ -9664,24 +9668,14 @@ async function auditEmbedInput(ctx, opts) {
   let chunksChecked = 0;
   let dirty = 0;
 
-  // FAB-4806: gitleaks runs per batch file (bounded memory and disk), the file is deleted at once, and a finding is
-  // reduced to safe fields (leakclass) before the next batch. No raw report is kept; gitleaks runs with --redact.
+  // FAB-4806: gitleaks reads each batch from standard input, so the text never reaches the disk and a run stopped at any
+  // point leaves nothing behind. A finding is reduced to safe fields (leakclass) before the next batch. No raw report is
+  // kept; gitleaks runs with --redact.
   const wantFindings = !!opts.gitleaksFindings;
   const batchLimit = opts.gitleaksBatchBytes || 8 * 1024 * 1024;
   const progressEvery = opts.progressEveryMs || 5 * 60 * 1000;
   const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
   let lastProgress = Date.now();
-  let tmpDir = null;
-  const cleanTmp = () => {
-    if (!tmpDir) return;
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {
-      /* best-effort */
-    }
-    tmpDir = null;
-  };
-  if (gitleaksBin) process.on('exit', cleanTmp);
   let fileIdx = 0;
   let batchChunks = [];
   let batchIndex = [];
@@ -9694,7 +9688,7 @@ async function auditEmbedInput(ctx, opts) {
   const glSummary = _leakclass.createSummary(opts.findingsMax);
 
   const runGitleaksBatch = () => {
-    if (!tmpDir || !batchChunks.length || glMissing) {
+    if (!batchChunks.length || glMissing) {
       batchChunks = [];
       batchIndex = [];
       batchBytes = 0;
@@ -9702,28 +9696,25 @@ async function auditEmbedInput(ctx, opts) {
       return;
     }
     fileIdx++;
-    const filePath = path.join(tmpDir, 'batch-' + String(fileIdx).padStart(6, '0') + '.txt');
     const body = batchChunks.join('\n\n') + '\n';
     const index = batchIndex;
     batchChunks = [];
     batchIndex = [];
     batchBytes = 0;
     batchLine = 1;
-    _fsutil.atomicWrite(filePath, body, 0o600);
-    let res;
-    try {
-      res = childProcess.spawnSync(
-        gitleaksBin,
-        ['dir', '--redact', '--no-banner', '--report-format', 'json', '--report-path', '-', tmpDir],
-        { env: env, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: opts.gitleaksTimeoutMs || 600000 },
-      );
-    } finally {
-      try {
-        fs.rmSync(filePath, { force: true });
-      } catch {
-        /* cleaned with the dir */
-      }
-    }
+    // From the root folder, so no .gitleaks.toml or .gitleaksignore of the caller's folder applies.
+    const res = childProcess.spawnSync(
+      gitleaksBin,
+      ['stdin', '--redact', '--no-banner', '--ignore-gitleaks-allow', '--report-format', 'json', '--report-path', '-'],
+      {
+        input: body,
+        cwd: path.parse(process.cwd()).root,
+        env: env,
+        encoding: 'utf8',
+        maxBuffer: 256 * 1024 * 1024,
+        timeout: opts.gitleaksTimeoutMs || 600000,
+      },
+    );
     if (res.error && res.error.code === 'ENOENT') {
       glMissing = true;
       return;
@@ -9772,75 +9763,62 @@ async function auditEmbedInput(ctx, opts) {
   };
 
   let gitleaksResult = null;
-  try {
-    let names = [];
-    if (fs.existsSync(cDir)) {
-      try {
-        names = fs
-          .readdirSync(cDir)
-          .filter((f) => f.endsWith('.jsonl'))
-          .sort();
-      } catch {
-        names = [];
-      }
+  let names = [];
+  if (fs.existsSync(cDir)) {
+    try {
+      names = fs
+        .readdirSync(cDir)
+        .filter((f) => f.endsWith('.jsonl'))
+        .sort();
+    } catch {
+      names = [];
     }
-    for (const name of names) {
+  }
+  for (const name of names) {
+    if (sample != null && chunksChecked >= sample) break;
+    const chunks = readChunks(path.join(cDir, name));
+    let ci = 0;
+    for (const c of chunks) {
       if (sample != null && chunksChecked >= sample) break;
-      const chunks = readChunks(path.join(cDir, name));
-      let ci = 0;
-      for (const c of chunks) {
-        if (sample != null && chunksChecked >= sample) break;
-        ci++;
-        const prep = prepareEmbedInput(c.text, space, embedInOpts);
-        const maskedText = prep.text.slice(0, EMBED_MAX_CHARS);
-        chunksChecked++;
-        for (const k of Object.keys(prep.masked || {})) {
-          const cnt = prep.masked[k] || 0;
-          if (cnt > 0) maskedTotals[k] = (maskedTotals[k] || 0) + cnt;
-        }
-        if (!prep.clean) {
-          dirty++;
-          addRefusedCounts(dirtyByCategory, prep.residual);
-        }
-        if (gitleaksBin && !glMissing) {
-          if (!tmpDir) {
-            tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-audit-'));
-            try {
-              fs.chmodSync(tmpDir, 0o700);
-            } catch {
-              /* windows */
-            }
-          }
-          const nLines = maskedText.split('\n').length;
-          const rawId = name.replace(/\.jsonl$/, '') + '#' + (Number.isInteger(c.n) ? c.n : ci);
-          batchIndex.push({
-            id: /^[A-Za-z0-9._:#@-]{1,120}$/.test(rawId) ? rawId : 'file' + String(fileIdx) + '#' + ci,
-            start: batchLine,
-            end: batchLine + nLines - 1,
-          });
-          batchLine += nLines + 1;
-          batchChunks.push(maskedText);
-          batchBytes += Buffer.byteLength(maskedText, 'utf8') + 2;
-          if (batchBytes >= batchLimit) runGitleaksBatch();
-        }
-        if (onProgress && Date.now() - lastProgress >= progressEvery) {
-          lastProgress = Date.now();
-          onProgress({ chunksChecked: chunksChecked, dirty: dirty, gitleaks: glTotal });
-        }
+      ci++;
+      const prep = prepareEmbedInput(c.text, space, embedInOpts);
+      const maskedText = prep.text.slice(0, EMBED_MAX_CHARS);
+      chunksChecked++;
+      for (const k of Object.keys(prep.masked || {})) {
+        const cnt = prep.masked[k] || 0;
+        if (cnt > 0) maskedTotals[k] = (maskedTotals[k] || 0) + cnt;
+      }
+      if (!prep.clean) {
+        dirty++;
+        addRefusedCounts(dirtyByCategory, prep.residual);
+      }
+      if (gitleaksBin && !glMissing) {
+        const nLines = maskedText.split('\n').length;
+        const rawId = name.replace(/\.jsonl$/, '') + '#' + (Number.isInteger(c.n) ? c.n : ci);
+        batchIndex.push({
+          id: /^[A-Za-z0-9._:#@-]{1,120}$/.test(rawId) ? rawId : 'file' + String(fileIdx) + '#' + ci,
+          start: batchLine,
+          end: batchLine + nLines - 1,
+        });
+        batchLine += nLines + 1;
+        batchChunks.push(maskedText);
+        batchBytes += Buffer.byteLength(maskedText, 'utf8') + 2;
+        if (batchBytes >= batchLimit) runGitleaksBatch();
+      }
+      if (onProgress && Date.now() - lastProgress >= progressEvery) {
+        lastProgress = Date.now();
+        onProgress({ chunksChecked: chunksChecked, dirty: dirty, gitleaks: glTotal });
       }
     }
-    if (gitleaksBin && chunksChecked > 0) runGitleaksBatch();
-    if (gitleaksBin && !glMissing) {
-      gitleaksResult = { total: glTotal, byRule: sortCountsObject(glByRule) };
-      if (glError) gitleaksResult.error = glError;
-      if (wantFindings) {
-        gitleaksResult.findings = glSummary.rows();
-        if (glSummary.dropped() > 0) gitleaksResult.findingsDropped = glSummary.dropped();
-      }
+  }
+  if (gitleaksBin && chunksChecked > 0) runGitleaksBatch();
+  if (gitleaksBin && !glMissing) {
+    gitleaksResult = { total: glTotal, byRule: sortCountsObject(glByRule) };
+    if (glError) gitleaksResult.error = glError;
+    if (wantFindings) {
+      gitleaksResult.findings = glSummary.rows();
+      if (glSummary.dropped() > 0) gitleaksResult.findingsDropped = glSummary.dropped();
     }
-  } finally {
-    cleanTmp();
-    process.removeListener('exit', cleanTmp);
   }
 
   return {

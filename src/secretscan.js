@@ -172,23 +172,58 @@ const GENERIC_API_KEY_RE = new RegExp(
 const NEVER_MATCHES = /(?!)/;
 const PEM_WINDOW = 32768;
 const PEM_HEADER_RE = /-----(BEGIN|END) (?:[A-Z0-9]+ ){0,4}PRIVATE KEY-----/g;
-const PEM_SEP_RE = /(?:\\{1,8}r)?\\{1,8}n|\r?\n|\r/g;
+// A line ends at a newline, real or escaped, or where one quoted string is joined to the next (`"a" + "b"`, `"a", "b"`).
+const PEM_QUOTE = '\\\\{0,8}["\'`]';
+const PEM_JOIN = PEM_QUOTE + '[ \\t]{0,16}[,+.][ \\t]{0,16}(?=' + PEM_QUOTE + ')';
+const PEM_SEP = '(?:\\\\{1,8}r)?\\\\{1,8}n|\\r?\\n|\\r|' + PEM_JOIN;
+const PEM_JOIN_BACK_RE = /\\{0,8}["'`][ \t]{0,16}[,+.][ \t]{0,16}(\\{0,8}["'`])$/;
+const PEM_SPACE = '(?:[ \\t]|\\\\{1,8}t)';
+// One base64 character; some JSON writers escape the slash.
+const PEM_B64 = '(?:[A-Za-z0-9+/]|\\\\{1,8}/)';
 // What can stand before a body line: comment, quote and diff marks, then `file:` and a line number, then marks again.
-const PEM_MARKS = '(?:(?://|#{1,6}|[*>|+-])[ \\t]*){0,8}';
+const PEM_MARKS = '(?:(?://|#{1,6}|[*>|+-])' + PEM_SPACE + '*){0,8}';
 const PEM_PREFIX =
-  '^[ \\t]*' + PEM_MARKS + '(?:[^\\s:]{1,200}:)?(?:\\d{1,6}[ \\t]*[:|\\t\u2192-][ \\t]*)?' + PEM_MARKS + '["\'`]?';
-const PEM_SUFFIX = '(["\'`]?[ \\t]*[+,;]?[ \\t]*\\\\{0,8})$';
-const PEM_LINE_RE = new RegExp(PEM_PREFIX + '([A-Za-z0-9+/]+={0,2})' + PEM_SUFFIX);
+  '^' +
+  PEM_SPACE +
+  '*' +
+  PEM_MARKS +
+  '(?:[^\\s:]{1,200}:)?(?:\\d{1,6}[ ]*(?:[:|\\t\u2192-]|\\\\{1,8}t)' +
+  PEM_SPACE +
+  '*)?' +
+  PEM_MARKS +
+  '(?:' +
+  PEM_QUOTE +
+  ')?';
+const PEM_SUFFIX = '((?:' + PEM_QUOTE + ')?[ \\t]*[+,;]?[ \\t]*\\\\{0,8})$';
+const PEM_LINE_RE = new RegExp(PEM_PREFIX + '(' + PEM_B64 + '+={0,2})' + PEM_SUFFIX);
 // A whole body on one line, its newlines turned into spaces.
-const PEM_SPACED_RE = new RegExp(PEM_PREFIX + '((?:[A-Za-z0-9+/]{16,}[ \\t]+)+[A-Za-z0-9+/]+={0,2})' + PEM_SUFFIX);
+const PEM_SPACED_RE = new RegExp(PEM_PREFIX + '((?:' + PEM_B64 + '{16,}[ \\t]+)+' + PEM_B64 + '+={0,2})' + PEM_SUFFIX);
 const PEM_DECOR_RE = new RegExp(PEM_PREFIX + '[ \\t>|+"\'`,;\\\\#*-]*$');
 // Body runs at the start of a line that goes on with other text.
-const PEM_LEAD_RE = new RegExp(PEM_PREFIX + '[A-Za-z0-9+/]{40,}={0,2}(?:[ \\t]+[A-Za-z0-9+/]{40,}={0,2})*');
-// The short last body line when other text follows it directly: closed by a quote, or by its own padding.
-const PEM_LAST_RE = new RegExp(PEM_PREFIX + '(?:[A-Za-z0-9+/]{1,76}={1,2}|[A-Za-z0-9+/]{1,76}(?=["\'`]))');
+const PEM_LEAD_RE = new RegExp(
+  PEM_PREFIX + PEM_B64 + '{40,}={0,2}(?:[ \\t]+' + PEM_B64 + '{40,}={0,2})*(?:[ \\t]+' + PEM_B64 + '{1,76}={1,2})?',
+);
+// The short last body line when other text follows it directly: ended by its own padding, by a closing mark, or with
+// a digit, `+`, `/` or an inner capital in it, which an ordinary word does not have.
+const PEM_LAST_RE = new RegExp(
+  PEM_PREFIX +
+    '(?:' +
+    PEM_B64 +
+    '{1,76}={1,2}|' +
+    PEM_B64 +
+    '{1,76}(?=' +
+    PEM_QUOTE +
+    '|[<)\\]}])|(?=[A-Za-z]*(?:[0-9+/]|[a-z][A-Z]))' +
+    PEM_B64 +
+    '{4,76}(?![A-Za-z0-9_.-]))',
+);
 // Three body lines in a row on one line, with other text around them.
-const PEM_SPACED_RUN_RE =
-  /(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{56,76}={0,2}[ \t]+){2}[A-Za-z0-9+/]{56,76}(?![A-Za-z0-9+/])/;
+const PEM_SPACED_RUN_RE = new RegExp(
+  '(?<![A-Za-z0-9+/])(?:' + PEM_B64 + '{56,76}={0,2}[ \\t]+){2}' + PEM_B64 + '{56,76}(?![A-Za-z0-9+/])',
+);
+// The body run a line starts with, and the one it ends with.
+const PEM_FIRST_RUN_RE = new RegExp(PEM_PREFIX + '(' + PEM_B64 + '+)={0,2}(?![A-Za-z0-9+/=])');
+const PEM_FINAL_RUN_RE = new RegExp('(?:(?<![A-Za-z0-9+/\\\\])|(?<=\\\\t))(' + PEM_B64 + '+)={0,2}' + PEM_SUFFIX);
 const PEM_HEAD_LINE_RE = /^[ \t]*(?:Proc-Type|DEK-Info):/i;
 
 /**
@@ -198,7 +233,7 @@ const PEM_HEAD_LINE_RE = /^[ \t]*(?:Proc-Type|DEK-Info):/i;
  */
 function pemSegments(win) {
   const segs = [];
-  const re = new RegExp(PEM_SEP_RE.source, 'g');
+  const re = new RegExp(PEM_SEP, 'g');
   let pos = 0;
   let m;
   while ((m = re.exec(win)) !== null) {
@@ -207,6 +242,22 @@ function pemSegments(win) {
   }
   segs.push({ start: pos, end: win.length });
   return segs;
+}
+
+// Characters in a base64 run, an escaped slash counted as one.
+const pemRunLength = (run) => run.replace(/\\+\//g, '/').length;
+const isBodyLineLength = (n) => n >= 56 && n <= 76;
+
+/**
+ * `+` and `/` are diff and comment marks, and base64 characters too: how many of them stand right before a run.
+ * @param {string} s - The segment text.
+ * @param {number} from - Where the run starts.
+ * @returns {number}
+ */
+function pemEatenMarks(s, from) {
+  let i = from;
+  while (i > 0 && (s[i - 1] === '+' || s[i - 1] === '/')) i--;
+  return from - i;
 }
 
 /**
@@ -223,18 +274,10 @@ function pemClassify(s) {
   let trim = 0;
   while (trim < s.length && (s[trim] === ' ' || s[trim] === '\t')) trim++;
   const tokens = m[1].split(/[ \t]+/);
-  // `+` and `/` are diff and comment marks, and base64 characters too: the first run may be longer than m[1] says.
   const end = s.length - m[2].length;
-  let from = end - m[1].length;
-  while (from > 0 && (s[from - 1] === '+' || s[from - 1] === '/')) from--;
-  const extra = end - m[1].length - from;
-  return {
-    piece: true,
-    len: tokens[0].length + extra,
-    trim: trim,
-    end: end,
-    full: tokens.filter((x, i) => x.length <= 76 && x.length + (i === 0 ? extra : 0) >= 56).length,
-  };
+  const lens = tokens.map(pemRunLength);
+  lens[0] += pemEatenMarks(s, end - m[1].length);
+  return { piece: true, len: lens[0], trim: trim, end: end, full: lens.filter(isBodyLineLength).length };
 }
 
 /**
@@ -246,13 +289,19 @@ function pemClassify(s) {
  * @returns {number} The start index, or -1 when the line does not end in body runs.
  */
 function pemTrailStart(t, lo, end) {
-  const isBody = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 47 && c <= 57) || c === 43 || c === 61; // A-Z a-z / 0-9 + =
+  const isBody = (c, next) =>
+    (c >= 65 && c <= 90) || // A-Z
+    (c >= 97 && c <= 122) || // a-z
+    (c >= 47 && c <= 57) || // / 0-9
+    c === 43 || // +
+    c === 61 || // =
+    (c === 92 && (next === 47 || next === 92)); // an escaped slash
   let found = -1;
   let i = end;
   for (;;) {
     while (i > lo && (t.charCodeAt(i - 1) === 32 || t.charCodeAt(i - 1) === 9)) i--;
     let j = i;
-    while (j > lo && isBody(t.charCodeAt(j - 1))) j--;
+    while (j > lo && isBody(t.charCodeAt(j - 1), t.charCodeAt(j))) j--;
     if (i - j >= 40) found = j;
     else if (i === j || found >= 0 || i !== pemTrimEnd(t, lo, end)) return found;
     if (j === lo) return found;
@@ -274,10 +323,10 @@ function pemTrimEnd(t, lo, end) {
   return end;
 }
 
-const PEM_ESC_SEP_RE = /(?:\\{1,8}r)?\\{1,8}n/y;
+const PEM_ESC_SEP_RE = new RegExp('(?:\\\\{1,8}r)?\\\\{1,8}n|' + PEM_JOIN, 'y');
 
 /**
- * First line separator (real or escaped newline) at or after `pos` and before `limit`.
+ * First line separator (real or escaped newline, or two joined strings) at or after `pos` and before `limit`.
  * @param {string} t - Text.
  * @param {number} pos - Start index.
  * @param {number} limit - Exclusive end index.
@@ -289,7 +338,7 @@ function pemNextSep(t, pos, limit) {
     const c = t.charCodeAt(i);
     if (c === 10) return { idx: i, len: 1 };
     if (c === 13) return { idx: i, len: t.charCodeAt(i + 1) === 10 ? 2 : 1 };
-    if (c === 92) {
+    if (c === 92 || c === 34 || c === 39 || c === 96) {
       re.lastIndex = i;
       const m = re.exec(t);
       if (m) return { idx: i, len: m[0].length };
@@ -329,6 +378,11 @@ function pemPrevSep(t, end, lo) {
           k++;
         }
       }
+    } else if (c === 34 || c === 39 || c === 96) {
+      const from = Math.max(lo, i - 56);
+      const m = PEM_JOIN_BACK_RE.exec(t.slice(from, i + 1));
+      if (!m) continue;
+      return { start: i + 1 - m[1].length, prevEnd: from + m.index };
     } else {
       continue;
     }
@@ -430,17 +484,24 @@ function hasBase64BodyRun(text) {
   const s = String(text == null ? '' : text);
   if (s.length < 56 * 3) return false;
   if (PEM_SPACED_RUN_RE.test(s)) return true;
-  const segs = pemSegments(s);
   let run = 0;
-  for (const sg of segs) {
-    const c = pemClassify(s.slice(sg.start, sg.end));
+  for (const sg of pemSegments(s)) {
+    const seg = s.slice(sg.start, sg.end);
+    const c = pemClassify(seg);
     if (c && !c.piece) continue; // an empty or decoration-only segment does not break the run
     if (c && c.full) {
       run += c.full;
       if (run >= 3) return true;
-    } else {
-      run = 0;
+      continue;
     }
+    // Other text on this line: it can still end the run with its first word, and start a new one with its last.
+    const head = c ? null : PEM_FIRST_RUN_RE.exec(seg.slice(0, 480));
+    if (head) {
+      const from = head[0].replace(/=+$/, '').length - head[1].length;
+      if (isBodyLineLength(pemRunLength(head[1]) + pemEatenMarks(seg, from)) && run + 1 >= 3) return true;
+    }
+    const tail = c ? null : PEM_FINAL_RUN_RE.exec(seg.slice(-160));
+    run = tail && isBodyLineLength(pemRunLength(tail[1])) ? 1 : 0;
   }
   return false;
 }
@@ -473,28 +534,6 @@ function patternSpans(p, s) {
     if (!p.validate || p.validate(m[0])) out.push({ start: m.index, end: m.index + m[0].length });
   }
   return out;
-}
-
-// A word as people write it: lower, Capital, CAPS, camelCase, with up to 4 digits after it; or a plain number, or at
-// most 3 characters. Random letters rarely look like this, because their case changes at every other letter.
-const WORD_RE =
-  /^(?:(?:[a-z]{1,14}|[A-Z][a-z]{0,13}|[A-Z]{2,6}|[A-Z]?[a-z]{2,14}(?:[A-Z][a-z]{2,14}){1,4})[0-9]{0,4}|[0-9]{1,8}|[A-Za-z0-9]{1,3})$/;
-
-/**
- * An ordinary name rather than a token: a dash- or dot-separated identifier of three or more words and numbers (model
- * ids such as `gpt-4o-mini-2024-07-18`, versions, CSS classes), or a file path (`src/app/main2`, `a/b-c.json`).
- * @param {string} v - Candidate value.
- * @returns {boolean}
- */
-function isOrdinaryName(v) {
-  const isWord = (x) => x === '' || WORD_RE.test(x);
-  if (v.indexOf('/') !== -1) {
-    if (/[+=]/.test(v)) return false;
-    // base64 has no dot, dash or underscore, so a value with a slash and one of these is a path
-    return /[._-]/.test(v) || v.split('/').every(isWord);
-  }
-  const parts = v.split(/[-.]/);
-  return parts.length >= 3 && parts.every(isWord);
 }
 
 // Known secret SHAPES. Each entry is { label, re }, consumed as new RegExp(re.source, 'g').
@@ -591,28 +630,24 @@ const SECRET_PATTERNS = [
       return true;
     },
   }, // Generic credential assignment (key=val, entropy >= 3.5)
-  {
-    // FAB-4806: the ground gitleaks' generic-api-key rule covers beyond 'generic-api-key' above: the bare keyword
-    // `key`/`access`/`creds`, the separators `||`, `?=` and `>`, a newline or quote run before the value, and values
-    // of 10 to 15 characters. Only the value is matched; the entropy floor (3.5 bits) keeps prose and words out, and a
-    // value that goes on as a file path is not one.
-    label: 'generic-assigned-secret',
-    re: /(?<=(?:access|auth|api|credentials?|creds|key|passw(?:or)?d|secret|token)[ \t\w.-]{0,20}["'\s]{0,3}(?:=>|:=|\|\||\?=|[=:>])[`'"\s=]{0,5})[A-Za-z0-9_.=+/-]{10,}/i,
-    validate: function (run) {
-      const match = run.replace(/[._-]+$/, ''); // the end of a sentence
-      if (match.length < 10) return false;
-      if (/redacted|placeholder|changeme|your[_-]/i.test(match)) return false;
-      if (isOrdinaryName(match)) return false;
-      if (/^[A-Za-z_.-]+$/.test(match) || !/[A-Za-z]/.test(match)) return false; // gitleaks' own allowlist: letters only
-      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(match)) return false;
-      if (/\.(?:js|mjs|cjs|ts|tsx|jsx|json|jsonl|md|yml|yaml|env|py|go|rs|sh|txt|html|css|sql|log)$/i.test(match)) {
-        return false;
-      }
-      return Math.max(shannonEntropy(match), shannonEntropy(run)) >= 3.5;
-    },
-  }, // Wide generic credential assignment (entropy >= 3.5)
   { label: 'long-hex-secret', re: /\b[0-9a-fA-F]{40,}\b/, proseSkip: true }, // long hex secret (sha/hmac/hex token)
 ];
+
+// FAB-4806: for embedding input only. It covers all of gitleaks' generic-api-key rule, because that text has to pass a
+// gitleaks scan with no finding: a bare `key`/`access`/`creds`, the separators `||`, `?=`, `>`, `,` and `:::=`, a newline,
+// quotes or JSON escapes before the value, and values from 10 characters. It also takes ordinary values (UUIDs, model
+// names, file names) that follow such a word; that costs a little search text and nothing else. The file and history
+// scanners do not use it, because there every match is a finding for the user.
+const EMBED_ASSIGNED_SECRET = {
+  label: 'generic-assigned-secret',
+  re: /(?<=(?:access|auth|api|credential|creds|key|passw(?:or)?d|secret|token)[ \t\w.-]{0,20}[\\"'\s]{0,8}(?:=>|:{1,3}=|\|\||\?=|[=:>,])[\\`'"\s=]{0,8})[A-Za-z0-9_.=+/-]{10,}/i,
+  validate: function (run) {
+    const match = run.replace(/[._-]+$/, ''); // the end of a sentence
+    if (/^[A-Za-z_.-]+$/.test(match) || !/[A-Za-z]/.test(match)) return false; // letters only: gitleaks allows it too
+    return Math.max(shannonEntropy(match), shannonEntropy(run)) >= 3.5;
+  },
+};
+const EMBED_PATTERNS = SECRET_PATTERNS.concat([EMBED_ASSIGNED_SECRET]);
 
 const CRED_KEY =
   /(pass(word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|auth(oriz\w*)?|bearer|credential|priv(ate)?[_-]?key|client[_-]?secret|refresh[_-]?token|session[_-]?(key|token|id)|cookie|otp|mfa|signing[_-]?key)/i;
@@ -760,14 +795,14 @@ function maskSecrets(text, opts) {
 /**
  * Scan text for known secret shapes and return all matches.
  * @param {string | null | undefined} text - The text to scan.
- * @param {{ includeGenericHex?: boolean }} [opts] - Scan options.
+ * @param {{ includeGenericHex?: boolean, patterns?: any[] }} [opts] - Scan options.
  * @returns {string[]} Array of matched secret strings (empty means clean).
  */
 function scanText(text, opts) {
   const s = String(text == null ? '' : text);
   const includeGenericHex = !opts || opts.includeGenericHex !== false;
   const matches = [];
-  for (const p of SECRET_PATTERNS) {
+  for (const p of (opts && opts.patterns) || SECRET_PATTERNS) {
     if (p.proseSkip && !includeGenericHex) continue;
     for (const sp of patternSpans(p, s)) matches.push(s.slice(sp.start, sp.end));
   }
@@ -900,6 +935,7 @@ export {
   SECRET_MARKER,
   PATTERN_VERSION,
   hasBase64BodyRun,
+  EMBED_PATTERNS,
   patternSpans,
   SECRET_PATTERNS,
   shannonEntropy,

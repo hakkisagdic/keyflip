@@ -14,36 +14,43 @@ keyflip conv index --audit-embed-input --layer raw --remote --gitleaks-findings 
 
 ## Whole-layer runs
 
-The audit streams the chunk files one at a time. Masked text goes into batch files of about 8 MB in a 0700 temp
-directory; gitleaks (with `--redact`) runs on each batch, the file is deleted straight away, and the findings are
-reduced to the safe fields below. Memory and disk stay bounded, no raw gitleaks report is kept, and a progress line goes
-to stderr every five minutes. A stopped run leaves nothing behind; start it again from the beginning.
+The audit streams the chunk files one at a time. Masked text goes to gitleaks in batches of about 8 MB on standard input,
+with `--redact` and `--ignore-gitleaks-allow`, and the findings are reduced to the safe fields below. No text is written
+to disk, memory stays bounded, no raw gitleaks report is kept, and a progress line goes to stderr every five minutes. A
+stopped run leaves nothing behind; start it again from the beginning.
 
 ## What a finding row holds
 
-| field | meaning |
-| --- | --- |
-| `ruleId` | the gitleaks rule, for example `generic-api-key` or `private-key` |
-| `chunkId` | `<conversation file>#<chunk number>` |
-| `keyName` | the name left of the assignment (`OPENAI_API_KEY`, `apiKey`), or `null` |
-| `shape` | one of `pem`, `sk-`, `ghp_`, `AKIA`, `xox`, `uuid`, `hex32`, `base64`, `other` |
-| `nearMarker` | a FAKE, EXAMPLE or placeholder marker sits within 80 characters |
-| `count` | how many findings share these fields |
+| field        | meaning                                                                                                  |
+| ------------ | -------------------------------------------------------------------------------------------------------- |
+| `ruleId`     | the gitleaks rule, for example `generic-api-key` or `private-key`                                        |
+| `chunkId`    | `<conversation file>#<chunk number>`                                                                     |
+| `keyName`    | the kind of name left of the assignment, from a fixed list (`OPENAI_API_KEY` gives `api_key`), or `null` |
+| `shape`      | one of `pem`, `sk-`, `ghp_`, `AKIA`, `xox`, `uuid`, `hex32`, `base64`, `other`                           |
+| `nearMarker` | a FAKE, EXAMPLE or placeholder marker sits within 80 characters                                          |
+| `count`      | how many findings share these fields                                                                     |
 
 The value, any part of it, its length and any digest never appear. The output is safe to paste.
 
 ## Pattern version
 
-`secretscan.PATTERN_VERSION` (now 4) is stored with every raw row. Rows with an older version are re-scrubbed in place
+`secretscan.PATTERN_VERSION` (now 5) is stored with every raw row. Rows with an older version are re-scrubbed in place
 before `--embed-raw` embeds them, so a new pattern reaches stored rows with no extra step.
 
 ## Split private keys
 
 A key can be cut by a chunk boundary. `secretscan` masks a `BEGIN ... PRIVATE KEY` header with the base64 body after it,
 and a base64 body that ends in an `END ... PRIVATE KEY` line, in the forms tool output gives a body: real or escaped
-newlines (`\n`, `\r\n`, `\\n`), indented, quoted (`> `), diff (`+`, space), numbered (`2\t`, `2:`, `2|`) and string
-concatenation, including a short last line. The walk is linear (32 KB window per key).
+newlines (`\n`, `\r\n`, `\\n`), indented, quoted (`> `), diff (`+`, space), numbered (`2\t`, `2:`, `2|`), string
+concatenation, arrays of lines, and any of these inside JSON, including a short last line. The walk is linear (32 KB window per key).
 
 The middle of a key spanning three chunks has neither header. For a remote endpoint only, `residualCheck` reports a run
 of 3 or more consecutive base64 body lines of 56 to 76 characters as category `base64-body`: the chunk is refused, not
 masked. Local endpoints are unchanged.
+
+## A wider rule for embedding input only
+
+gitleaks' `generic-api-key` rule matches more than `secretscan` reports to people: any value of 10 or more mixed characters
+after `key`, `access`, `auth`, `token` and similar words, UUIDs and file names included. Text for an endpoint has to pass
+gitleaks with no finding, so `embedInput()` masks all of it (`EMBED_PATTERNS`). The file and history scanners do not use
+this rule, because there it would report model names, versions and settings.

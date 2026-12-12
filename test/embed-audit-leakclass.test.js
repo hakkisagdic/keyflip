@@ -15,6 +15,7 @@ const BODY_LINE = ['FAKEbody', '0123456789', 'ABCDEFghij', 'klmnopqrst', 'uvwxyz
 const FAKE_VALUE = ['FAKE9kQ2', 'zP7Lm4Rt', '8Vw3Yb6N', 'c1Hd5Xs0'].join('');
 const pem = (edge, kind) => ['-----', edge, ' ', kind ? kind + ' ' : '', 'PRIVATE', ' KEY-----'].join('');
 const SHORT_FAKE = 'FAKE-0000-abcd';
+const maskEmbed = (t) => secretscan.maskSecrets(t, { patterns: secretscan.EMBED_PATTERNS });
 
 test('PATTERN_VERSION is bumped past 2', () => {
   assert.ok(secretscan.PATTERN_VERSION >= 3);
@@ -47,19 +48,19 @@ test('tail-only chunk: base64 body ending in an END line is masked', () => {
   assert.strictEqual(r2.text, '[REDACTED:secret]');
 });
 
-test('credential assignments beyond the older generic rule are masked, the key name stays', () => {
-  const short = secretscan.maskSecrets('key = ' + FAKE_VALUE.slice(0, 13) + '\nfoo');
+test('embedding input: credential assignments beyond the older generic rule are masked, the key name stays', () => {
+  const short = maskEmbed('key = ' + FAKE_VALUE.slice(0, 13) + '\nfoo');
   assert.ok(!short.text.includes(FAKE_VALUE.slice(0, 13)));
   assert.ok(short.text.startsWith('key = [REDACTED:secret]'));
-  const split = secretscan.maskSecrets('secret =\n' + FAKE_VALUE);
+  const split = maskEmbed('secret =\n' + FAKE_VALUE);
   assert.ok(!split.text.includes(FAKE_VALUE));
-  const or = secretscan.maskSecrets('const token = cfg.token || "' + FAKE_VALUE + '"');
+  const or = maskEmbed('const token = cfg.token || "' + FAKE_VALUE + '"');
   assert.ok(!or.text.includes(FAKE_VALUE));
   // prose, low entropy, digit-free values and the marker itself stay
-  assert.strictEqual(secretscan.maskSecrets('token = aaaaaaaaaaaaaaaaaaaaaaaa').count, 0);
-  assert.strictEqual(secretscan.maskSecrets('password: correcthorsebatterystaple').count, 0);
-  assert.strictEqual(secretscan.maskSecrets('the key: values are listed below').count, 0);
-  const again = secretscan.maskSecrets(short.text);
+  assert.strictEqual(maskEmbed('token = aaaaaaaaaaaaaaaaaaaaaaaa').count, 0);
+  assert.strictEqual(maskEmbed('password: correcthorsebatterystaple').count, 0);
+  assert.strictEqual(maskEmbed('the key: values are listed below').count, 0);
+  const again = maskEmbed(short.text);
   assert.strictEqual(again.text, short.text);
 });
 
@@ -73,7 +74,7 @@ test('classifyFinding returns only safe fields and never the value', () => {
   const line = 'export OPENAI_API_KEY=' + SHORT_FAKE;
   const c = leakclass.classifyFinding(line, 8, line.length, 'generic-api-key');
   assert.deepStrictEqual(Object.keys(c).sort(), ['keyName', 'nearMarker', 'ruleId', 'shape']);
-  assert.strictEqual(c.keyName, 'OPENAI_API_KEY');
+  assert.strictEqual(c.keyName, 'api_key');
   assert.strictEqual(c.nearMarker, true);
   assert.ok(leakclass.SHAPES.includes(c.shape));
   assert.ok(!JSON.stringify(c).includes(SHORT_FAKE));
@@ -107,15 +108,10 @@ test('auditEmbedInput with gitleaksFindings reports rule, chunk, key name, shape
     fake,
     [
       '#!' + process.execPath,
-      'const fs = require("fs");',
-      'const path = require("path");',
-      'const dir = process.argv[process.argv.length - 1];',
       'const out = [];',
-      'for (const f of fs.readdirSync(dir)) {',
-      '  const lines = fs.readFileSync(path.join(dir, f), "utf8").split("\\n");',
-      '  lines.forEach((l, i) => { const k = l.indexOf("OPENAI_API_KEY"); if (k >= 0)',
-      '    out.push({ RuleID: "generic-api-key", StartLine: i + 1, StartColumn: k + 1, EndColumn: l.length, Match: "REDACTED", Secret: "REDACTED" }); });',
-      '}',
+      'const lines = require("fs").readFileSync(0, "utf8").split("\\n");',
+      'lines.forEach((l, i) => { const k = l.indexOf("OPENAI_API_KEY"); if (k >= 0)',
+      '  out.push({ RuleID: "generic-api-key", StartLine: i + 1, StartColumn: k + 1, EndColumn: l.length, Match: "REDACTED", Secret: "REDACTED" }); });',
       'process.stdout.write(JSON.stringify(out));',
       'process.exit(out.length ? 1 : 0);',
     ].join('\n'),
@@ -132,7 +128,7 @@ test('auditEmbedInput with gitleaksFindings reports rule, chunk, key name, shape
   assert.strictEqual(r.gitleaks.findings.length, 1);
   const f = r.gitleaks.findings[0];
   assert.strictEqual(f.ruleId, 'generic-api-key');
-  assert.strictEqual(f.keyName, 'OPENAI_API_KEY');
+  assert.strictEqual(f.keyName, 'api_key');
   assert.strictEqual(f.nearMarker, true);
   assert.ok(/^[A-Za-z0-9._:#@-]+$/.test(f.chunkId));
   assert.ok(leakclass.SHAPES.includes(f.shape));
@@ -230,4 +226,73 @@ test('the finding summary keeps a bounded number of rows and counts the rest', (
   assert.strictEqual(sum.rows().length, 3);
   assert.strictEqual(sum.rows().find((r) => r.chunkId === 'c1').count, 2);
   assert.strictEqual(sum.dropped(), 7);
+});
+
+test('a key name is always a word from the fixed list, never text from the line', () => {
+  // A padded token whose own text holds a credential word, with the padding read as an assignment.
+  const padded = ['Q7fakeZx', 'key', 'Rt8Vw3', '=='].join('');
+  for (const line of [padded + ' next', 'x ' + padded + '"more"', ['ab', 'token', 'cd9=='].join('-') + ' tail']) {
+    const c = leakclass.classifyFinding(line, 1, line.length, 'some-rule');
+    assert.ok(c.keyName === null || leakclass.KEY_NAMES.includes(c.keyName), String(c.keyName));
+    assert.strictEqual(c.keyName === null || !/fake|Rt8/i.test(c.keyName), true);
+  }
+  for (const [name, want] of [
+    ['authToken', 'auth_token'],
+    ['my-service.client-secret', 'client_secret'],
+    ['apikey', 'apikey'],
+    ['monkey', null],
+  ]) {
+    const line = name + ' = ' + FAKE_VALUE;
+    assert.strictEqual(leakclass.classifyFinding(line, 1, line.length, 'generic-api-key').keyName, want, name);
+  }
+});
+
+test('the audit gives gitleaks its text on standard input and writes nothing to disk', async (t) => {
+  const ctx = makeCtx();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  const tmp = path.join(ctx.home, 'tmp');
+  const dir = path.join(ctx.home, '.claude', 'projects', '-work-fab4806');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(tmp);
+  ctx.env = { TMPDIR: tmp, PATH: process.env.PATH };
+  fs.writeFileSync(
+    path.join(dir, 'sess-in.jsonl'),
+    JSON.stringify({
+      type: 'user',
+      timestamp: '2026-12-01T10:00:00.000Z',
+      cwd: '/work/proj',
+      message: { role: 'user', content: 'plain words for the audit' },
+    }) + '\n',
+  );
+  assert.strictEqual((await convindex.build(ctx, { embed: false })).ok, true);
+  const seen = path.join(ctx.home, 'seen.json');
+  const fake = path.join(ctx.home, 'gitleaks');
+  fs.writeFileSync(
+    fake,
+    [
+      '#!' + process.execPath,
+      'const fs = require("fs");',
+      'const text = fs.readFileSync(0, "utf8");',
+      'fs.writeFileSync(' +
+        JSON.stringify(seen) +
+        ', JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(),',
+      '  got: text.includes("plain words for the audit"), tmp: fs.readdirSync(' + JSON.stringify(tmp) + ') }));',
+      'process.stdout.write("[]");',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  const before = process.env.TMPDIR;
+  process.env.TMPDIR = tmp;
+  t.after(() => {
+    if (before === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = before;
+  });
+  const r = await convindex.auditEmbedInput(ctx, { layer: 'main', gitleaksBin: fake });
+  assert.strictEqual(r.gitleaks.total, 0);
+  const obs = JSON.parse(fs.readFileSync(seen, 'utf8'));
+  assert.strictEqual(obs.argv[0], 'stdin');
+  assert.ok(obs.argv.includes('--redact') && obs.argv.includes('--ignore-gitleaks-allow'));
+  assert.strictEqual(obs.got, true);
+  assert.deepStrictEqual(obs.tmp, []);
+  assert.strictEqual(obs.cwd, path.parse(process.cwd()).root);
 });

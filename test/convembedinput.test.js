@@ -545,7 +545,7 @@ test('FAB-3646 raw row with older PATTERN_VERSION is re-scrubbed in place before
   assert.ok(sentText.includes(secretscan.SECRET_MARKER));
 });
 
-test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitleaks in 0700 temp dir, and handle missing gitleaks', async function (t) {
+test('FAB-3646 --audit-embed-input CLI and MCP report counts only, feed gitleaks on standard input, and handle missing gitleaks', async function (t) {
   const ctx = makeCtxIsolated(t);
   const secret = makeSecretToken();
   const email = makeEmail();
@@ -587,7 +587,7 @@ test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitlea
   const idx = await convindex.build(ctx, { embed: false });
   assert.strictEqual(idx.ok, true);
 
-  // Create a fake gitleaks executable on PATH that verifies dir mode 0700 and returns findings JSON.
+  // Create a fake gitleaks executable on PATH that records what it was given and returns findings JSON.
   const binDir = path.join(ctx.home, 'fake-bin');
   const emptyBinDir = path.join(ctx.home, 'empty-bin');
   const obsPath = path.join(ctx.home, 'gitleaks-observed.json');
@@ -599,12 +599,10 @@ test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitlea
     [
       '#!' + process.execPath,
       'const fs = require("fs");',
-      'const dir = process.argv[process.argv.length - 1];',
-      'const st = fs.statSync(dir);',
-      'const files = fs.readdirSync(dir);',
+      'const input = fs.readFileSync(0, "utf8");',
       'fs.writeFileSync(' +
         JSON.stringify(obsPath) +
-        ', JSON.stringify({ dir: dir, mode: st.mode & 0o777, files: files }));',
+        ', JSON.stringify({ argv: process.argv.slice(2), bytes: input.length }));',
       'process.stdout.write(JSON.stringify([',
       '  { RuleID: "generic-api-key", Match: "redacted" },',
       '  { RuleID: "generic-api-key", Match: "redacted" },',
@@ -640,11 +638,11 @@ test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitlea
     assert.strictEqual(combinedOut.indexOf(val), -1, 'audit output leaked fixture value: ' + val);
   });
 
-  // Temp dir was mode 0700 during gitleaks execution and deleted afterwards.
+  // The text went in on standard input: no folder or file is named.
   const obs = JSON.parse(fs.readFileSync(obsPath, 'utf8'));
-  assert.strictEqual(obs.mode, 0o700);
-  assert.ok(obs.files.length >= 1);
-  assert.strictEqual(fs.existsSync(obs.dir), false, 'temporary audit directory must be deleted');
+  assert.strictEqual(obs.argv[0], 'stdin');
+  assert.ok(obs.bytes > 0);
+  assert.ok(!obs.argv.some((a) => a.indexOf(path.sep) !== -1), 'no path is passed to gitleaks');
 
   // Without gitleaks on PATH: gitleaks field is null.
   const cliNoGl = runCli(ctx, ['conv', 'index', '--audit-embed-input', '--remote', '--json'], {

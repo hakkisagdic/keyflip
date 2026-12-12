@@ -236,7 +236,10 @@ function residualCheck(text, opts) {
   const categories = Array.isArray(opts.categories) ? opts.categories : _pii.DEFAULT_CATEGORIES;
   const custom = Array.isArray(opts.custom) ? opts.custom : [];
   const includeGenericHex = opts.includeGenericHex !== false;
-  const secMatches = _secretscan.scanText(s, { includeGenericHex: includeGenericHex });
+  const secMatches = _secretscan.scanText(s, {
+    includeGenericHex: includeGenericHex,
+    patterns: opts.embedInput ? _secretscan.EMBED_PATTERNS : undefined,
+  });
   const lineRes = _secretscan.redactLines(s);
   const piiMatches = _pii.detect(s, {
     categories: categories,

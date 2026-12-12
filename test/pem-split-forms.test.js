@@ -80,6 +80,8 @@ for (const [name, form] of Object.entries(FORMS)) {
   });
 }
 
+const maskEmbed = (t) => secretscan.maskSecrets(t, { patterns: secretscan.EMBED_PATTERNS });
+
 test('prose after a header, and prose before an END line, stay', () => {
   const body = crypto.randomBytes(48).toString('base64');
   const a = secretscan.maskSecrets(pem('BEGIN') + '\n' + body + '\nthen prose here');
@@ -191,13 +193,12 @@ test('ordinary values are not flagged by the wide assignment rule', () => {
   }
 });
 
-test('an upper-case or mixed-case name is masked like a lower-case one', () => {
+test('embedding input: an upper-case or mixed-case name is masked like a lower-case one', () => {
   const value = ['Fa7k', 'Qz92', 'mW4x', 'Lp'].join(''); // 14 characters, below the older rule's 16
   for (const name of ['secret', 'SECRET', 'Secret', 'DB_PASSWORD', 'API_KEY', 'TOKEN']) {
     const t = name + '=' + value;
-    assert.ok(!secretscan.maskSecrets(t).text.includes(value), name);
-    assert.ok(secretscan.scanLabeled(t).length > 0, name);
-    assert.strictEqual(convscrub.residualCheck(t).clean, false, name);
+    assert.ok(!maskEmbed(t).text.includes(value), name);
+    assert.strictEqual(convscrub.residualCheck(t, { embedInput: true }).clean, false, name);
   }
 });
 
@@ -254,9 +255,9 @@ test('middle chunk: body lines that start with + or / count in full', () => {
 test('a value of letters only with base64 padding is masked, a plain word is not', () => {
   const value = ['FakeQz', 'WmLpTr', 'VbNcXy', 'Kj'].join('') + '==';
   for (const t of ['key = ' + value, 'token: "' + value + '"']) {
-    assert.ok(!secretscan.maskSecrets(t).text.includes(value), t.slice(0, 6));
+    assert.ok(!maskEmbed(t).text.includes(value), t.slice(0, 6));
   }
-  assert.strictEqual(secretscan.maskSecrets('key = configurationNameForBuild').count, 0);
+  assert.strictEqual(maskEmbed('key = configurationNameForBuild').count, 0);
 });
 
 test('looksSecret still knows a complete private key', () => {
@@ -276,8 +277,11 @@ test('a header on a credential line is masked with its body, not instead of it',
   }
 });
 
-test('model names and file paths in key assignments stay', () => {
+test('file and history scanners: ordinary values after a key name are no finding', () => {
   for (const t of [
+    'token_name = releaseProduction2026',
+    'key = fontSize24px',
+    'key = 1.2.3-rc1+build5',
     'key: Qwen2.5-Coder-32B-Instruct',
     'key = Config2026Production/settings.json',
     'cache key: build2026Release/out/app.min.js',
@@ -292,7 +296,7 @@ test('model names and file paths in key assignments stay', () => {
 test('wide assignment rule takes linear time on long values', () => {
   const long = 'key = ' + crypto.randomBytes(400000).toString('hex') + '/x';
   const many = 'key=a1'.repeat(80000);
-  for (const t of [long, many]) assert.ok(bestMs(() => secretscan.maskSecrets(t)) < 1500);
+  for (const t of [long, many]) assert.ok(bestMs(() => maskEmbed(t)) < 1500);
 });
 
 test('base64 values with + or / and dash- or dot-split random values are masked whole', () => {
@@ -304,11 +308,77 @@ test('base64 values with + or / and dash- or dot-split random values are masked 
     ['zTtDss-', 'vkbTNOAb.', 'Tjkb2'].join(''),
   ]) {
     for (const t of ['key = ' + value, 'creds: "' + value + '"', 'access || ' + value + '.']) {
-      const r = secretscan.maskSecrets(t).text;
+      const r = maskEmbed(t).text;
       assert.ok(
         !r.includes(value.slice(0, 5)) && !r.includes(value.slice(-5)),
         t.slice(0, 8) + ' left part of a value',
       );
+    }
+  }
+});
+
+// ---- found by the third review -------------------------------------------------------------------
+
+const json = (x) => JSON.stringify(x);
+const numbered = (lines, sep) => lines.map((l, i) => String(i + 1).padStart(6) + sep + l).join('\n');
+// How a key's lines can look inside one chunk; every form takes the lines and gives the text.
+const MORE_FORMS = {
+  'json of a string concatenation': (l) => json({ code: l.map((x) => '"' + x + '\\n"').join(' +\n  ') }),
+  'json of numbered lines (tab)': (l) => json({ out: numbered(l, '\t') }),
+  'json of numbered lines (arrow)': (l) => json({ out: numbered(l, '\u2192') }),
+  'json twice': (l) => json({ a: json({ b: l.join('\n') }) }),
+  'json twice of numbered lines': (l) => json({ a: json({ b: numbered(l, '\t') }) }),
+  'array of lines': (l) => json(l),
+  'array of lines, pretty': (l) => JSON.stringify({ lines: l }, null, 2),
+  'json of an array of lines': (l) => json({ a: json(l) }),
+  'concatenation on one line': (l) => 'const k = ' + l.map((x) => '"' + x + '\\n"').join(' + ') + ';',
+  'escaped slashes': (l) => json({ key: l.join('\n') }).replace(/\//g, '\\/'),
+  'xml element': (l) => '<key>' + l.join('\n') + '</key>',
+  'indented with tabs, escaped': (l) => json({ y: l.map((x) => '\t\t' + x).join('\n') }),
+};
+const survivors = (out, lines) => {
+  const flat = out.replace(/\\+\//g, '/');
+  return lines.filter((l) => flat.includes(l.replace(/=+$/, ''))).map((l) => l.length);
+};
+
+test('half keys in JSON, array and joined forms lose every body line', () => {
+  for (let round = 0; round < 5; round++) {
+    const lines = bodyLines();
+    for (const [name, form] of Object.entries(MORE_FORMS)) {
+      const head = form([pem('BEGIN')].concat(lines));
+      const tail = form(lines.concat([pem('END')]));
+      assert.deepStrictEqual(survivors(secretscan.maskSecrets(head).text, lines), [], name + ': BEGIN only');
+      assert.deepStrictEqual(survivors(secretscan.maskSecrets(tail).text, lines), [], name + ': END only');
+    }
+  }
+});
+
+test('middle chunk: three body lines inside JSON, array and joined forms are refused for a remote endpoint', () => {
+  const lines = [0, 1, 2].map(() => crypto.randomBytes(48).toString('base64'));
+  for (const [name, form] of Object.entries(MORE_FORMS)) {
+    assert.strictEqual(convscrub.residualCheck(form(lines), { remote: true }).clean, false, name);
+    assert.strictEqual(
+      convscrub.residualCheck('x' + form(lines.slice(0, 2)), { remote: true }).byCategory['base64-body'],
+      undefined,
+    );
+  }
+  // Local behaviour is unchanged.
+  assert.strictEqual(convscrub.residualCheck(lines.join('\n'), {}).byCategory['base64-body'], undefined);
+});
+
+test('embedding input: file-like, dash-split and UUID values after a key name are masked', () => {
+  for (const value of [
+    ['k3jx9q', 'wz7bt2', 'mfake4.js'].join(''),
+    ['q7xk2', 'm9wz4', 'bt3fk', 'j8rv1'].join('-'),
+    crypto.randomUUID(),
+  ]) {
+    for (const t of [
+      'key = ' + value,
+      'access, ' + value,
+      'key :::= ' + value,
+      json({ a: json({ api_key: value }) }),
+    ]) {
+      assert.ok(!maskEmbed(t).text.includes(value), t.slice(0, 8));
     }
   }
 });
