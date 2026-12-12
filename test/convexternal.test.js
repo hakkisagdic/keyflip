@@ -114,13 +114,11 @@ test.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
 const freshOut = () => path.join(tmpRoot, 'out' + ++seq);
 
 // A stand-in for gitleaks: flags every line that mentions `needle`.
-const flagging = (needle) => (file) => {
+const flagging = (needle) => (text) => {
   const found = [];
-  fs.readFileSync(file, 'utf8')
-    .split('\n')
-    .forEach((l, i) => {
-      if (needle && l.indexOf(needle) !== -1) found.push({ line: i + 1, rule: 'stub-rule' });
-    });
+  text.split('\n').forEach((l, i) => {
+    if (needle && l.indexOf(needle) !== -1) found.push({ line: i + 1, rule: 'stub-rule' });
+  });
   return found;
 };
 const clean = flagging(null);
@@ -454,11 +452,11 @@ test('export: streams chunk files, holding at most one file of lines at a time',
     out: out,
     linesPerFile: 3,
     onProgress: (p) => events.push(p),
-    gitleaksRun: (file) => {
+    gitleaksRun: (text) => {
       // each call happens while the export is still running: the files written so far are all that exists
       seen.push({
         written: fs.readdirSync(out).filter((n) => n.startsWith('chunks-')).length,
-        lines: fs.readFileSync(file, 'utf8').split('\n').length - 1,
+        lines: text.split('\n').length - 1,
       });
       return [];
     },
@@ -478,10 +476,10 @@ test('export: an emptied middle file takes no number, and the set imports', asyn
   let call = 0;
   const r = exportRaw(ctx, {
     linesPerFile: 3,
-    gitleaksRun: (file) => {
+    gitleaksRun: (text) => {
       call++;
       if (call !== 2) return [];
-      const n = fs.readFileSync(file, 'utf8').split('\n').length - 1;
+      const n = text.split('\n').length - 1;
       return Array.from({ length: n }, (_, i) => ({ line: i + 1, rule: 'stub-rule' }));
     },
   });
@@ -500,36 +498,58 @@ test('export: an emptied middle file takes no number, and the set imports', asyn
   assert.strictEqual(res.ok, true, JSON.stringify(res));
 });
 
-test('export: gitleaks reads plain text from a 0600 temp file that is removed, also on error', async function () {
+test('export: gitleaks reads plain text, and a failing scan leaves nothing behind', async function () {
   const ctx = await ready();
-  const files = [];
+  let calls = 0;
   const r = exportRaw(ctx, {
-    gitleaksRun: (file) => {
-      files.push(file);
-      assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
-      const text = fs.readFileSync(file, 'utf8');
+    gitleaksRun: (text) => {
+      calls++;
       assert.ok(!text.includes('{"id"') && !text.includes('\\n'), 'plain text, not JSON lines');
       assert.ok(text.includes('vectorword'));
       return [];
     },
   });
-  assert.ok(r.count > 0 && files.length > 0);
-  assert.ok(files.every((f) => !fs.existsSync(f) && !fs.existsSync(path.dirname(f))));
-  const bad = [];
-  const out = freshOut();
-  assert.throws(
-    () =>
-      exportRaw(ctx, {
-        out: out,
-        gitleaksRun: (file) => {
-          bad.push(file);
-          throw new Error('scanner exploded');
-        },
-      }),
-    /scanner exploded/,
-  );
-  assert.ok(!fs.existsSync(bad[0]) && !fs.existsSync(path.dirname(bad[0])));
-  assert.deepStrictEqual(fs.readdirSync(out), [], 'nothing is left in the export dir');
+  assert.ok(r.count > 0 && calls > 0);
+  for (const [run, want] of [
+    [
+      () => {
+        throw new Error('scanner exploded');
+      },
+      /scanner exploded/,
+    ],
+    [() => [{ line: 0, rule: 'stub-rule' }], /without a usable line/],
+  ]) {
+    const out = freshOut();
+    assert.throws(() => exportRaw(ctx, { out: out, gitleaksRun: run }), want);
+    assert.deepStrictEqual(fs.readdirSync(out), [], 'nothing is left in the export dir');
+  }
+});
+
+// A gitleaks stand-in on disk: `body` is the code it runs.
+function fakeGitleaks(body) {
+  const bin = path.join(fs.mkdtempSync(path.join(tmpRoot, 'bin-')), 'gitleaks');
+  fs.writeFileSync(bin, '#!' + process.execPath + '\n' + body + '\n', { mode: 0o755 });
+  return bin;
+}
+
+test('export: a gitleaks run without a report is a failure, not a clean scan', async function () {
+  const ctx = await ready();
+  for (const body of ['process.exit(1);', 'process.exit(0);', 'process.stdout.write("null");']) {
+    const out = freshOut();
+    assert.throws(
+      () => exportRaw(ctx, { out: out, gitleaksRun: undefined, gitleaksBin: fakeGitleaks(body) }),
+      /no valid report/,
+      body,
+    );
+    assert.deepStrictEqual(fs.readdirSync(out), []);
+  }
+  const ok = exportRaw(ctx, {
+    gitleaksRun: undefined,
+    gitleaksBin: fakeGitleaks(
+      'const t = require("fs").readFileSync(0, "utf8"); process.stdout.write(process.argv[2] === "stdin" && t.includes("vectorword") ? "[]" : "");',
+    ),
+  });
+  assert.ok(ok.count > 0);
 });
 
 test('import: a file with its rows shifted by one fails the parity gate, named by file', async function () {
@@ -710,4 +730,41 @@ test('import: a chunk file changed during the parity gate is refused', async fun
   assert.strictEqual(res.ok, false, JSON.stringify(res));
   assert.match(res.error, /changed during the import/);
   assert.deepStrictEqual(rawVecFiles(ctx), {});
+});
+
+test('import: a conversation whose stored text changed since the export is left out', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  // Same source, same chunk numbers and byte length, other text: what a re-scrub or a rebuild leaves.
+  const victim = Object.keys(rawMeta(ctx).sources).find((id) => id.includes('bbbbbbbb'));
+  const file = convindex.chunkPath(convindex.rawCtx(ctx), victim);
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/vectorword1/g, 'vectorwordX'));
+  const res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.strictEqual(res.changed.sources, 1);
+  assert.ok(res.changed.chunks > 0);
+  assert.strictEqual(res.chunks, r.count - res.changed.chunks);
+  const withVec = Object.entries(rawMeta(ctx).sources).filter(([, s]) => s.vec);
+  assert.strictEqual(withVec.length, res.sources);
+  assert.ok(!withVec.some(([id]) => id.includes('bbbbbbbb')), 'the changed conversation has no vector');
+});
+
+test('import: a package this index did not export is refused, and the record goes after a good import', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  const rec = path.join(rawDir(ctx), 'exports', r.exportId + '.json');
+  assert.ok(fs.existsSync(rec));
+  assert.ok(!fs.readFileSync(path.join(r.out, 'manifest.json'), 'utf8').includes('"sources"'));
+  const kept = fs.readFileSync(rec);
+  fs.rmSync(rec);
+  const no = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.strictEqual(no.ok, false);
+  assert.match(no.error, /not exported from this index/);
+  fs.writeFileSync(rec, kept);
+  const yes = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.strictEqual(yes.ok, true, JSON.stringify(yes));
+  assert.deepStrictEqual(yes.changed, { sources: 0, chunks: 0 });
+  assert.ok(!fs.existsSync(rec));
 });

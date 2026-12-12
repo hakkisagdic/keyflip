@@ -26,12 +26,14 @@ keyflip conv index --export-embed-input --layer raw --out DIR [--shard k/n] [--l
 - The export streams: each chunk file is written as soon as it holds 50 000 lines, scanned, and dropped from memory
   before the next one starts, so peak memory does not depend on the number of chunks. A long run prints progress
   to stderr. Files are numbered by the files that are kept: a file that gitleaks empties takes no number.
-- When `gitleaks` is on PATH it scans each file (`--redact`) as plain text (one temp file per chunk file, `0600`,
-  deleted right after, also on error), so an escaped newline or quote in JSON cannot hide a secret from a rule;
-  chunks with a finding are dropped and counted by rule in `gitleaksDropped`. Without gitleaks the export refuses to run unless `--no-gitleaks` is given; the manifest then
+- When `gitleaks` is on PATH it scans each file (`--redact`) as plain text on standard input (no temp file), so an
+  escaped newline or quote in JSON cannot hide a secret from a rule; chunks with a finding are dropped and counted by
+  rule in `gitleaksDropped`. A gitleaks run that gives no report stops the export. Without gitleaks the export refuses to run unless `--no-gitleaks` is given; the manifest then
   records `gitleaks: false`.
-- `manifest.json`: `layer, model, dims, patternVersion, count, refused, files[{name, sha256, lines}], gitleaks,
-  gitleaksDropped, createdAt, keyflipVersion`.
+- `manifest.json`: `layer, exportId, model, dims, patternVersion, count, refused, files[{name, sha256, lines}], gitleaks,
+gitleaksDropped, createdAt, keyflipVersion`.
+- The index keeps one digest per exported conversation under `exports/<exportId>.json`, on this machine only. The import
+  needs it; a package can be imported only into the index it came from.
 
 ## Vectors
 
@@ -50,7 +52,9 @@ Checks, before anything is written:
 
 - manifest model and dims equal the raw space's;
 - every chunk file's sha256 matches the manifest, line counts and vector row counts match, no NaN or Infinity;
-- every id still exists, still has no vector, and continues its source's vectors without a gap.
+- every id still exists, still has no vector, and continues its source's vectors without a gap;
+- the index still holds the text that was exported. A conversation that was rebuilt or re-scrubbed since is left out
+  and counted in `changed`; `--embed-raw` embeds it here.
 
 Parity gate: at least 4 rows of every chunk file (its first and last row included), and at least `--parity-sample`
 (default 64) rows in total, are embedded again through the raw space's own

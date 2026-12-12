@@ -10058,9 +10058,20 @@ function convExternalText(r) {
       (p.worstFile ? ', lowest in ' + p.worstFile.file : '') +
       ')'
     : '';
+  const left =
+    r.changed && r.changed.sources
+      ? '\n' +
+        style.dim(
+          '  ' +
+            r.changed.sources +
+            ' conversation(s) (' +
+            r.changed.chunks +
+            ' chunks) changed since the export and were left out; `--embed-raw` embeds them here',
+        )
+      : '';
   if (!r.ok) return style.warn('Import refused: ') + r.error + (p && r.error.indexOf('parity') === -1 ? stats : '');
-  if (r.message) return style.ok(r.dryRun ? 'Dry run ok: ' : 'Import: ') + r.message + stats;
-  return style.ok('Imported ') + r.chunks + ' vector(s) into ' + r.sources + ' raw conversation(s)' + stats;
+  if (r.message) return style.ok(r.dryRun ? 'Dry run ok: ' : 'Import: ') + r.message + stats + left;
+  return style.ok('Imported ') + r.chunks + ' vector(s) into ' + r.sources + ' raw conversation(s)' + stats + left;
 }
 
 // FAB-2914 D3: `conv index --embed-raw` gives the raw layer its float16 vectors at low priority.

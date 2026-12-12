@@ -9853,7 +9853,20 @@ function externalRawState(ctx, space) {
 // What a source looked like when the import read it: its chunk file and its committed vector row.
 function externalSourceSnap(state, source) {
   const s = state.meta.sources[source];
-  return JSON.stringify([s && s.hash, s && s.chunks, s && s.chunkBytes, state.rowOf(source)]);
+  let mtime = 0;
+  try {
+    mtime = fs.statSync(chunkPath(state.rctx, source)).mtimeMs;
+  } catch {
+    /* no chunk file: the checks that read it say so */
+  }
+  return JSON.stringify([
+    s && s.hash,
+    s && s.chunks,
+    s && s.chunkBytes,
+    s && s.patternVersion,
+    mtime,
+    state.rowOf(source),
+  ]);
 }
 
 // Walk a source's raw chunks from byte `off`, holding at most `batch` of them. `fn(g, i)` returns false to stop.
@@ -9873,12 +9886,17 @@ function walkRawChunks(file, off, end, max, batch, fn) {
   return seen;
 }
 
-function gitleaksFindings(file, bin, opts) {
-  if (typeof opts.gitleaksRun === 'function') return opts.gitleaksRun(file);
+// Scan plain text with gitleaks on standard input: the text never reaches the disk. gitleaks ends with 1 both when it
+// found something and when it could not start (a bad config); only its report tells them apart, and it prints `[]` for
+// a clean text, so no report is a failure.
+function gitleaksFindings(text, bin, opts) {
+  if (typeof opts.gitleaksRun === 'function') return opts.gitleaksRun(text);
   const res = childProcess.spawnSync(
     bin,
-    ['dir', '--redact', '--no-banner', '--report-format', 'json', '--report-path', '-', file],
+    ['stdin', '--redact', '--no-banner', '--ignore-gitleaks-allow', '--report-format', 'json', '--report-path', '-'],
     {
+      input: text,
+      cwd: path.parse(process.cwd()).root, // no .gitleaks.toml or .gitleaksignore of the caller's folder
       env: opts.env || process.env,
       encoding: 'utf8',
       maxBuffer: 256 * 1024 * 1024,
@@ -9887,16 +9905,15 @@ function gitleaksFindings(file, bin, opts) {
   );
   if (res.error) throw new Error('gitleaks failed (' + (res.error.code || 'error') + '); nothing was exported');
   if (res.status !== 0 && res.status !== 1) throw new Error('gitleaks failed (exit ' + res.status + ')');
-  const out = String(res.stdout || '').trim();
-  let parsed = [];
-  if (out) {
-    try {
-      parsed = JSON.parse(out);
-    } catch {
-      parsed = null;
-    }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(String(res.stdout || ''));
+  } catch {
+    parsed = null;
   }
-  if (!Array.isArray(parsed)) throw new Error('gitleaks returned invalid JSON; nothing was exported');
+  if (!Array.isArray(parsed)) {
+    throw new Error('gitleaks gave no valid report (exit ' + res.status + '); nothing was exported');
+  }
   return parsed.map(function (f) {
     return {
       line: Number(f && (f.StartLine || f.startLine)) || 0,
@@ -9924,6 +9941,26 @@ function sha256File(file) {
 function writePrivateFile(file, data) {
   fs.writeFileSync(file, data, { mode: 0o600 });
   fs.chmodSync(file, 0o600);
+}
+
+// What an export read, kept on this machine only: one chained digest per source over its exported chunks' stored text.
+// The import compares it with the index as it is then. The package itself carries only a random id.
+function exportSumsPath(rctx, exportId) {
+  if (!/^[0-9a-f]{24}$/.test(String(exportId || ''))) return null;
+  return path.join(dirOf(rctx), 'exports', exportId + '.json');
+}
+
+const chainSum = (prev, text) => sha256Of((prev || '') + sha256Of(String(text)));
+
+function readExportSums(rctx, exportId) {
+  const file = exportSumsPath(rctx, exportId);
+  if (!file) return null;
+  try {
+    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return doc && doc.sources && typeof doc.sources === 'object' ? doc.sources : null;
+  } catch {
+    return null;
+  }
 }
 
 function exportEmbedInput(ctx, opts) {
@@ -9956,7 +9993,8 @@ function exportEmbedInput(ctx, opts) {
   const readChunksAtOnce = opts.readChunks > 0 ? Math.floor(Number(opts.readChunks)) : EXTERNAL_READ_CHUNKS;
   fs.mkdirSync(out, { recursive: true, mode: 0o700 });
   fs.chmodSync(out, 0o700);
-  const tmpDir = useGitleaks ? fs.mkdtempSync(path.join(opts.tmpDir || os.tmpdir(), 'kf-gl-')) : null;
+  const exportId = crypto.randomBytes(12).toString('hex');
+  const sums = Object.create(null); // source -> chained digest of the chunks that were kept
   const refused = Object.create(null);
   const gitleaksDropped = Object.create(null);
   const blocked = new Set(); // sources with a dropped chunk: nothing after it can come back (vectors are a prefix)
@@ -9972,8 +10010,7 @@ function exportEmbedInput(ctx, opts) {
       opts.onProgress({ phase: phase, files: manifestFiles.length, count: count, produced: produced });
     }
   };
-  // gitleaks reads the plain text (one temp file per chunk file, 0600, removed at once), where a secret's
-  // newline or quote is not escaped as in JSON; a finding's line maps back to the chunk that owns it.
+  // gitleaks reads the plain text, where a secret's newline or quote is not escaped as in JSON; a finding's line maps back to the chunk that owns it.
   const scanPlain = function (lines) {
     const starts = [];
     const parts = [];
@@ -9983,17 +10020,12 @@ function exportEmbedInput(ctx, opts) {
       ln += l.text.split('\n').length;
       parts.push(l.text + '\n');
     }
-    const tmp = path.join(tmpDir, 'scan.txt');
-    let found;
-    try {
-      writePrivateFile(tmp, parts.join(''));
-      found = gitleaksFindings(tmp, gitleaksBin, Object.assign({ env: env }, opts));
-    } finally {
-      fs.rmSync(tmp, { force: true });
-    }
+    const found = gitleaksFindings(parts.join(''), gitleaksBin, Object.assign({ env: env }, opts));
     const bad = new Map(); // chunk index -> rule
     for (const x of found) {
-      if (!(x.line >= 1) || x.line >= ln) continue;
+      if (!(x.line >= 1) || x.line >= ln) {
+        throw new Error('gitleaks reported a finding without a usable line; nothing was exported');
+      }
       let lo = 0;
       let hi = starts.length - 1;
       while (lo < hi) {
@@ -10022,6 +10054,7 @@ function exportEmbedInput(ctx, opts) {
         return;
       }
       kept.push(l);
+      sums[l.source] = sha256Of((sums[l.source] || '') + l.sum);
     });
     if (!kept.length) return; // a file with nothing left takes no number: the kept files stay 0001, 0002, ...
     const name = externalFileName('chunks', manifestFiles.length + 1, 'jsonl');
@@ -10059,7 +10092,12 @@ function exportEmbedInput(ctx, opts) {
           blockedTail += Math.max(0, n - expect - 1);
           return false;
         }
-        cur.push({ id: externalChunkId(id, g.c.n), source: id, text: prep.text.slice(0, EMBED_MAX_CHARS) });
+        cur.push({
+          id: externalChunkId(id, g.c.n),
+          source: id,
+          text: prep.text.slice(0, EMBED_MAX_CHARS),
+          sum: sha256Of(g.c.text),
+        });
         if (cur.length > peakHeld) peakHeld = cur.length;
         produced++;
         expect++;
@@ -10074,11 +10112,13 @@ function exportEmbedInput(ctx, opts) {
   } catch (e) {
     for (const n of fs.readdirSync(out)) fs.rmSync(path.join(out, n), { force: true });
     throw e;
-  } finally {
-    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+  const sumsFile = exportSumsPath(st.rctx, exportId);
+  privateDir(path.dirname(sumsFile));
+  writePrivateFile(sumsFile, JSON.stringify({ createdAt: new Date().toISOString(), sources: sums }) + '\n');
   const manifest = {
     layer: 'raw',
+    exportId: exportId,
     model: space.model,
     dims: space.dims || 0,
     patternVersion: _secretscan.PATTERN_VERSION,
@@ -10225,6 +10265,10 @@ async function importVectors(ctx, opts) {
   if (!st.meta) return fail('no raw layer yet');
   if (st.pending.size > 0)
     return fail('raw vector progress is pending in a journal: let `--embed-raw` commit it first');
+  const sums = readExportSums(st.rctx, manifest.exportId);
+  if (!sums) {
+    return fail('this package was not exported from this index (or its record is gone), so its text cannot be checked');
+  }
 
   const expectDims = space.dims > 0 ? space.dims : manifest.dims > 0 ? manifest.dims : 0;
   const next = new Map(); // source -> { count, off, dim, ends: [], pos }
@@ -10317,12 +10361,16 @@ async function importVectors(ctx, opts) {
   report.dims = dims;
   if (!totalRows) return Object.assign(report, { ok: true, message: 'nothing to import' });
 
-  // chunk end offsets, so each source's row can say where its vectors reach
+  // chunk end offsets, so each source's row can say where its vectors reach. The same read checks that the index still
+  // holds the text that was exported: a source rebuilt or re-scrubbed since then is left out, its vectors are stale.
+  const changed = new Set();
+  let changedChunks = 0;
   for (const [source, t] of next) {
     const s = st.meta.sources[source];
     const need = t.count - t.base;
     const ends = [];
     let aligned = true;
+    let sum = '';
     const seen = walkRawChunks(
       chunkPath(st.rctx, source),
       t.off,
@@ -10332,13 +10380,24 @@ async function importVectors(ctx, opts) {
       (g, k) => {
         aligned = !!g.c && g.c.n === t.base + k;
         ends.push(g.end);
+        if (aligned) sum = chainSum(sum, g.c.text);
         return aligned;
       },
     );
     if (!aligned) return fail('the raw chunk file of ' + source + ' is misaligned');
     if (seen === null || seen < need) return fail('the raw chunk file of ' + source + ' cannot be read');
+    if (sum !== sums[source]) {
+      changed.add(source);
+      changedChunks += need;
+      next.delete(source);
+      continue;
+    }
     t.ends = ends;
   }
+  report.chunks = totalRows - changedChunks;
+  report.sources = next.size;
+  report.changed = { sources: changed.size, chunks: changedChunks };
+  if (!next.size) return fail('every conversation in the package changed since the export; nothing was written');
 
   // parity gate: the same masked text, embedded by the raw space's own endpoint, against the imported vector.
   // Every chunk file gets at least 4 sampled rows (its first and last included), so a file whose rows are shifted
@@ -10381,7 +10440,6 @@ async function importVectors(ctx, opts) {
   const cos = [];
   let worst = null; // the file with the lowest sampled cosine
   for (const [fi, idxs] of byFile) {
-    const index = fi + 1;
     // Read again after minutes of embedding: take the rows from the very bytes the manifest names.
     const buf = fs.readFileSync(path.join(dir, manifest.files[fi].name));
     if (sha256Of(buf) !== manifest.files[fi].sha256) {
@@ -10496,6 +10554,7 @@ async function importVectors(ctx, opts) {
         const vec = reopenExternalVectors(dir, p); // throws before the rows below are recorded in the meta
         const perSource = new Map();
         p.entries.forEach((e, i) => {
+          if (changed.has(e.source)) return;
           if (!perSource.has(e.source)) perSource.set(e.source, []);
           perSource.get(e.source).push(i);
         });
@@ -10565,6 +10624,7 @@ async function importVectors(ctx, opts) {
   } finally {
     releaseEmbedLock(st.rctx, runLock.token, null);
   }
+  fs.rmSync(exportSumsPath(st.rctx, manifest.exportId), { force: true });
   report.written = true;
   report.ok = true;
   return report;
