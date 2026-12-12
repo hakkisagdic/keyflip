@@ -693,9 +693,22 @@ SCHEMA['runner.maxRunHours'] = {
 };
 SCHEMA['runner.keepDoneHours'] = {
   type: 'float',
-  default: 48,
+  default: 12,
   min: 0,
   help: 'Hours a finished runner job record stays in `keyflip run list` before it moves to jobs-done/ (0 = archive at once).',
+};
+SCHEMA['runner.archiveDays'] = {
+  type: 'float',
+  default: 7,
+  min: 0,
+  help: 'Days after a job ends before the runner moves its jobs-done record to jobs-archive/; nothing is deleted (0 = archive at once).',
+};
+SCHEMA['log.slowCommandMs'] = {
+  type: 'int',
+  default: 5000,
+  min: 0,
+  max: 2147483647,
+  help: 'Log one timing-only line for a command still running after this many milliseconds (0 = off); retain the newest 1000 lines.',
 };
 SCHEMA['runner.maxJobs'] = {
   type: 'int',

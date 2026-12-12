@@ -11,7 +11,8 @@
 //   jobs/<id>.json      one record per live or recent job (owner, tool, label, pid, pgid, start, cwd,
 //                       command, critical, state, exit code) — survives a restart of the runner, which
 //                       re-adopts live jobs;
-//   jobs-done/<id>.json archived finished records older than the keep window;
+//   jobs-done/<id>.json finished records older than the keep window;
+//   jobs-archive/<id>.json finished records older than runner.archiveDays (never deleted);
 //   queue/<id>.json     a start request (with the caller's environment) the runner consumes and deletes;
 //   logs/<id>.log       the job's stdout+stderr unless --log names another file;
 //   exits/<id>.exit     the job's exit code written by its shell wrapper (read on adoption, then deleted);
@@ -64,6 +65,8 @@ const RUNNER_DOWN_MESSAGE =
   'the keyflip runner is not running — start it once with `keyflip run install` (macOS launchd agent ' +
   LABEL +
   ') or keep `keyflip run serve` running under your service manager';
+const RUNNER_UNVERIFIED_MESSAGE =
+  'the keyflip runner state is unknown: its process could not be verified; try again shortly';
 const SUBCOMMANDS = [
   'start',
   'status',
@@ -93,7 +96,8 @@ const OWNER_ETIME_INTERVAL_MS = 10 * 60 * 1000;
 const OWNER_REUSE_DRIFT_MS = 5000;
 const IDLE_SAMPLE_INTERVAL_MS = 60 * 1000;
 const CPU_PS_ARGS = ['-ax', '-o', 'pid=,pgid=,time='];
-const CPU_PS_TIMEOUT_MS = 20 * 1000;
+const CPU_PS_TIMEOUT_MS = 10 * 1000;
+const PS_TIMEOUT_MS = 10 * 1000;
 const ORPHAN_IDLE_CPU_SEC = 5;
 const WRAPPER_SHELL = '/bin/sh';
 const WRAPPER_ARG0 = 'keyflip-job';
@@ -119,6 +123,9 @@ function jobsDir(ctx) {
 }
 function jobsDoneDir(ctx) {
   return path.join(runnerDir(ctx), 'jobs-done');
+}
+function jobsArchiveDir(ctx) {
+  return path.join(runnerDir(ctx), 'jobs-archive');
 }
 function queueDir(ctx) {
   return path.join(runnerDir(ctx), 'queue');
@@ -245,7 +252,11 @@ function readJobLive(ctx, id) {
   return readJobFile(jobFile(ctx, id), id);
 }
 function readJob(ctx, id) {
-  return readJobFile(jobFile(ctx, id), id) || readJobFile(jobDoneFile(ctx, id), id);
+  return (
+    readJobFile(jobFile(ctx, id), id) ||
+    readJobFile(jobDoneFile(ctx, id), id) ||
+    readJobFile(path.join(jobsArchiveDir(ctx), checkId(id) + '.json'), id)
+  );
 }
 function writeJob(ctx, rec) {
   atomicWrite(jobFile(ctx, rec.id), JSON.stringify(rec, null, 2) + '\n', 0o600);
@@ -296,7 +307,7 @@ function updateJob(ctx, id, fn) {
   }
 }
 
-function readJobsDir(dir) {
+function readJobsDir(dir, slowlog) {
   let files;
   try {
     files = fs.readdirSync(dir);
@@ -309,19 +320,28 @@ function readJobsDir(dir) {
     if (!m || !ID_RE.test(m[1])) return;
     const r = readJobFile(path.join(dir, f), m[1]);
     if (r) out.push(r);
+    if (slowlog) slowlog.step('records');
   });
   return out;
 }
 
 function allJobs(ctx, opts) {
-  const out = readJobsDir(jobsDir(ctx));
-  if (opts && opts.all === true) {
+  opts = opts || {};
+  const out = readJobsDir(jobsDir(ctx), opts.slowlog);
+  if (opts.all === true || opts.archive === true) {
     const seen = Object.create(null);
     out.forEach(function (r) {
       seen[r.id] = true;
     });
-    readJobsDir(jobsDoneDir(ctx)).forEach(function (r) {
-      if (!seen[r.id]) out.push(r);
+    const dirs = [jobsDoneDir(ctx)];
+    if (opts.archive === true) dirs.push(jobsArchiveDir(ctx));
+    dirs.forEach(function (dir) {
+      readJobsDir(dir, opts.slowlog).forEach(function (r) {
+        if (!seen[r.id]) {
+          seen[r.id] = true;
+          out.push(r);
+        }
+      });
     });
   }
   out.sort(function (a, b) {
@@ -770,9 +790,9 @@ function compareRequestOrder(a, b) {
   return ia < ib ? -1 : ia > ib ? 1 : 0;
 }
 
-function slotsSummary(ctx) {
+function slotsSummary(ctx, records) {
   const max = maxJobsOf(ctx);
-  const jobs = allJobs(ctx);
+  const jobs = records || allJobs(ctx);
   let used = 0;
   let waiting = 0;
   for (let i = 0; i < jobs.length; i++) {
@@ -817,16 +837,26 @@ function archiveDone(ctx, opts) {
   opts = opts || {};
   const nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
   const keepMs = keepDoneMs(ctx, opts);
-  const dir = jobsDir(ctx);
+  const moved = new Set();
+  const kept = archiveRecords(jobsDir(ctx), jobsDoneDir(ctx), keepMs, nowMs, moved);
+  archiveRecords(
+    jobsDoneDir(ctx),
+    jobsArchiveDir(ctx),
+    _config.get(ctx, 'runner.archiveDays') * 86400000,
+    nowMs,
+    moved,
+  );
+  return { moved: moved.size, kept: kept };
+}
+
+function archiveRecords(dir, doneDir, keepMs, nowMs, moved) {
   let files;
   try {
     files = fs.readdirSync(dir);
   } catch {
-    return { moved: 0, kept: 0 };
+    return 0;
   }
-  const doneDir = jobsDoneDir(ctx);
   let doneDirReady = false;
-  let moved = 0;
   let kept = 0;
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
@@ -840,6 +870,11 @@ function archiveDone(ctx, opts) {
     }
     let raw;
     try {
+      // A conflicting record must never be overwritten by rename.
+      if (fs.existsSync(path.join(doneDir, f))) {
+        kept++;
+        continue;
+      }
       raw = fs.readFileSync(src, 'utf8');
     } catch (e) {
       if (e && e.code === 'ENOENT') continue;
@@ -885,12 +920,12 @@ function archiveDone(ctx, opts) {
         doneDirReady = true;
       }
       fs.renameSync(src, path.join(doneDir, f));
-      moved++;
+      moved.add(id);
     } catch (e) {
       if (!e || e.code !== 'ENOENT') kept++;
     }
   }
-  return { moved: moved, kept: kept };
+  return kept;
 }
 
 function ledgerJob(ctx, kind, rec, extra, opts) {
@@ -931,6 +966,40 @@ function nowMsOf(deps) {
   return Date.now();
 }
 
+// A read-only, tri-state check. A successful signal-zero probe cannot establish identity across a boot.
+function fastAlive(rec, deps) {
+  if (!rec || !Number.isSafeInteger(rec.pid) || rec.pid <= 0) return null;
+  try {
+    ((deps && deps.kill) || process.kill.bind(process))(rec.pid, 0);
+  } catch (e) {
+    if (e && e.code === 'ESRCH') return false;
+    if (!e || e.code !== 'EPERM') return null;
+  }
+  let uptime;
+  try {
+    uptime = deps && typeof deps.uptime === 'function' ? deps.uptime() : os.uptime();
+  } catch {
+    return null;
+  }
+  const now = nowMsOf(deps);
+  const started = rec.startedAtMs ?? Date.parse(rec.startedAt || '');
+  if (!Number.isFinite(now) || !Number.isFinite(uptime) || uptime < 0 || !Number.isFinite(started) || started <= 0 || started > now)
+    return null;
+  return started > now - uptime * 1000;
+}
+
+// Every synchronous ps call has the same bound and preserves failure as unknown, including partial output.
+function runPs(args, deps) {
+  try {
+    const r = ((deps && deps.run) || execRun)('ps', args, undefined, { timeoutMs: PS_TIMEOUT_MS });
+    return r && r.code === 0 && !r.timedOut && !r.error && typeof r.stdout === 'string' && r.stdout.trim()
+      ? r.stdout
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function isPidAlive(pid, deps) {
   if (deps && typeof deps.pidAlive === 'function') return !!deps.pidAlive(pid);
   return alive(pid);
@@ -965,19 +1034,20 @@ function processTable(deps) {
   deps = deps || {};
   let text;
   let hasCpu;
-  if (Array.isArray(deps.ps)) return deps.ps;
-  if (typeof deps.ps === 'function') {
-    const v = deps.ps();
-    if (Array.isArray(v)) return v;
-    text = v;
-  } else if (typeof deps.ps === 'string') {
-    text = deps.ps;
-  } else {
-    const r = (deps.run || execRun)('ps', ['-axww', '-o', 'pid=,ppid=,pgid=,etime=,time=,command=']);
-    text = r && r.code === 0 ? r.stdout : '';
-    hasCpu = true;
+  try {
+    if (Array.isArray(deps.ps)) text = deps.ps;
+    else if (typeof deps.ps === 'function') text = deps.ps();
+    else if (typeof deps.ps === 'string') text = deps.ps;
+    else {
+      text = runPs(['-axww', '-o', 'pid=,ppid=,pgid=,etime=,time=,command='], deps);
+      hasCpu = true;
+    }
+  } catch {
+    text = null;
   }
-  return parsePs(text, hasCpu);
+  const rows = Array.isArray(text) ? text : parsePs(text, hasCpu);
+  if (rows.length) return rows;
+  return Object.defineProperty([], 'unknown', { value: true });
 }
 
 function parsePs(text, hasCpu) {
@@ -1041,8 +1111,8 @@ function parsePs(text, hasCpu) {
 function procRow(pid, deps) {
   deps = deps || {};
   if (deps.ps !== undefined) return procOf(processTable(deps), pid);
-  const r = (deps.run || execRun)('ps', ['-ww', '-o', 'pid=,ppid=,pgid=,etime=,command=', '-p', String(pid)]);
-  return procOf(parsePs(r && r.code === 0 ? r.stdout : '', false), pid);
+  const text = runPs(['-ww', '-o', 'pid=,ppid=,pgid=,etime=,command=', '-p', String(pid)], deps);
+  return procOf(parsePs(text, false), pid);
 }
 
 function procOf(table, pid) {
@@ -1077,14 +1147,14 @@ function inJobTree(table, rec, pid) {
 
 // The lock names the job's process tree: by the pid written in it (JSON {pid} or the first number),
 // or, when it carries no pid, by being created after the job started.
-function lockHeldBy(rec, deps) {
+function lockState(rec, deps) {
   const lockPath = rec.criticalLock;
   if (!lockPath) return false;
   let st;
   try {
     st = fs.statSync(lockPath);
-  } catch {
-    return false;
+  } catch (e) {
+    return e && e.code === 'ENOENT' ? false : null;
   }
   let text;
   try {
@@ -1097,7 +1167,7 @@ function lockHeldBy(rec, deps) {
       fs.closeSync(fd);
     }
   } catch {
-    text = '';
+    return null;
   }
   let pid = null;
   try {
@@ -1110,10 +1180,17 @@ function lockHeldBy(rec, deps) {
   }
   if (pid) {
     if (pid === rec.pid) return true;
-    return inJobTree(processTable(deps), rec, pid);
+    if (deps && deps.fast) return null;
+    const table = processTable(deps);
+    return table.unknown ? null : inJobTree(table, rec, pid);
   }
   const born = st.birthtimeMs || st.mtimeMs;
   return born >= (rec.startedAtMs || 0) - 1000;
+}
+
+function lockHeldBy(rec, deps) {
+  // Unknown ownership is never permission to release a critical section.
+  return lockState(rec, deps) !== false;
 }
 
 // { critical, reasons[] } for one record (running jobs only).
@@ -1125,10 +1202,17 @@ function criticalOf(rec, deps) {
     deps && typeof deps.alive === 'function'
       ? deps.alive(rec)
       : alive(rec.pid) || (rec.pgid > 1 && groupAlive(rec.pgid));
-  if (!isAlive) return { critical: false, reasons: reasons };
+  if (isAlive === false) {
+    if (deps && deps.fast && rec.criticalLock && lockState(rec, deps) === null)
+      return { critical: true, reasons: ['lock-unverified'] };
+    return { critical: false, reasons: reasons };
+  }
   if (rec.critical) reasons.push('flag');
   if (rec.criticalSelf) reasons.push('self');
-  if (rec.criticalLock && lockHeldBy(rec, deps)) reasons.push('lock');
+  if (rec.criticalLock) {
+    const held = lockState(rec, deps);
+    if (held !== false) reasons.push(held === null ? 'lock-unverified' : 'lock');
+  }
   return { critical: reasons.length > 0, reasons: reasons };
 }
 
@@ -1153,16 +1237,22 @@ function serviceLog(home) {
 // The pid in runner.json is the runner only while that process is a `run serve` started at the recorded
 // time: after a crash or a power cut the file stays behind and its pid can belong to anything.
 function isRunnerProcess(r, deps) {
-  if (!r || !alive(r.pid)) return false;
+  if (!r || !isPidAlive(r.pid, deps)) return false;
   if (r.pid === process.pid) return true;
   let info = null;
-  if (deps && typeof deps.procInfo === 'function') info = deps.procInfo(r.pid);
-  else {
-    const out = (deps && deps.run ? deps.run : execRun)('ps', ['-o', 'etime=,command=', '-p', String(r.pid)]);
-    const m = /^\s*(\S+)\s+(.*)$/.exec(String((out && out.stdout) || '').trim());
+  if (deps && typeof deps.procInfo === 'function') {
+    try {
+      info = deps.procInfo(r.pid);
+    } catch {
+      return null;
+    }
+  } else {
+    const out = runPs(['-o', 'etime=,command=', '-p', String(r.pid)], deps);
+    const m = /^\s*(\S+)\s+(.*)$/.exec(String(out || '').trim());
     if (m) info = { ageSec: etimeSec(m[1]), command: m[2] };
   }
-  if (!info || !/\brun\s+serve\b/.test(info.command)) return false;
+  if (!info || typeof info.command !== 'string' || !info.command || !Number.isFinite(info.ageSec)) return null;
+  if (!/\brun\s+serve\b/.test(info.command)) return false;
   // The record is written when the serve loop starts, which can be well after the process started (keyflipd
   // starts its parts in turn, slower under load: 35 s was seen on 3 Dec). A reused pid started AFTER the record,
   // so only that direction needs to be tight; allow up to 5 min for the record to follow the process start.
@@ -1182,14 +1272,15 @@ function runnerUp(ctx, deps) {
 
 function runnerState(ctx, deps) {
   const r = readRunner(ctx);
-  const up = isRunnerProcess(r, deps);
+  const up = deps && deps.fast ? (r ? fastAlive(r, deps) : false) : isRunnerProcess(r, deps);
   return {
     alive: up,
+    checked: deps && deps.fast ? 'pid' : 'process',
     pid: up ? r.pid : null,
     startedAt: up ? r.startedAt || null : null,
     label: LABEL,
     installed: ctx.platform === 'darwin' || process.platform === 'darwin' ? fs.existsSync(plistPath(ctx.home)) : null,
-    slots: slotsSummary(ctx),
+    slots: slotsSummary(ctx, deps && deps.records),
   };
 }
 
@@ -1202,8 +1293,10 @@ function serve(ctx, opts) {
   const spawnFn = opts.spawn || nodeSpawn;
   const pollMs = opts.pollMs || 250;
   const mine = readRunner(ctx);
-  if (mine && mine.pid !== process.pid && isRunnerProcess(mine, opts.deps)) {
-    return Promise.resolve({ ok: false, reason: 'already-running', pid: mine.pid });
+  if (mine && mine.pid !== process.pid) {
+    const up = isRunnerProcess(mine, opts.deps);
+    if (up !== false)
+      return Promise.resolve({ ok: false, reason: up === null ? 'runner-unverified' : 'already-running', pid: mine.pid });
   }
   fs.mkdirSync(queueDir(ctx), { recursive: true, mode: 0o700 });
   fs.mkdirSync(jobsDir(ctx), { recursive: true, mode: 0o700 });
@@ -1854,9 +1947,9 @@ async function submit(ctx, spec, opts) {
         : String((detachEnv && detachEnv.KEYFLIP_RUN_DETACH) || '').trim() === '1';
   const rs = opts.assumeRunner ? { alive: true, pid: opts.assumeRunner } : runnerUp(ctx, opts.deps);
   if (!rs.alive && !detach) {
-    const err = new Error(RUNNER_DOWN_MESSAGE);
+    const err = new Error(rs.alive === null ? RUNNER_UNVERIFIED_MESSAGE : RUNNER_DOWN_MESSAGE);
     // @ts-ignore
-    err.code = 'RUNNER_DOWN';
+    err.code = rs.alive === null ? 'RUNNER_UNVERIFIED' : 'RUNNER_DOWN';
     throw err;
   }
   const cwd = path.resolve(spec.cwd || process.cwd());
@@ -1929,7 +2022,10 @@ async function submit(ctx, spec, opts) {
         { nowMs: nowMs },
       );
     }
-    return readJobLive(ctx, id) || rec;
+    const result = readJobLive(ctx, id) || rec;
+    // Submission metadata only; a serving runner may already have picked the job up.
+    if (rs.alive === null && result.runnerPid === null) result.runnerAlive = null;
+    return result;
   }
   const waitMs = opts.waitMs === undefined ? 10000 : opts.waitMs;
   const poll = async function (ms) {
@@ -1994,7 +2090,13 @@ async function submit(ctx, spec, opts) {
 }
 
 function withCritical(rec, deps) {
-  const c = criticalOf(rec, deps);
+  let live = false;
+  if (rec.state === 'running') {
+    if (deps && deps.fast) live = fastAlive(rec, deps);
+    else if (deps && typeof deps.alive === 'function') live = deps.alive(rec);
+    else live = isPidAlive(rec.pid, deps) || isGroupAlive(rec.pgid, deps);
+  }
+  const c = criticalOf(rec, deps && deps.fast ? Object.assign({}, deps, { alive: () => live }) : deps);
   const out = Object.assign({}, rec, {
     critical: !!rec.critical,
     inCritical: c.critical,
@@ -2013,7 +2115,7 @@ function withCritical(rec, deps) {
   out.cmd = (rec.cmd || []).map(function (a) {
     return redact(String(a));
   });
-  out.alive = rec.state === 'running' ? alive(rec.pid) || groupAlive(rec.pgid) : false;
+  out.alive = live;
   return out;
 }
 
@@ -2025,7 +2127,11 @@ function status(ctx, id, deps) {
 
 function list(ctx, filter, deps) {
   filter = filter || {};
-  return allJobs(ctx, { all: filter.all === true })
+  deps = Object.assign({}, deps, { fast: filter.fast === true });
+  const records = allJobs(ctx, { all: filter.all === true, archive: filter.archive === true, slowlog: deps.slowlog });
+  if (typeof deps.onRecords === 'function') deps.onRecords(records);
+  if (deps.slowlog) deps.slowlog.step('process checks');
+  return records
     .filter(function (r) {
       if (!ownerMatches(filter.owner, r)) return false;
       if (filter.tool && r.tool !== filter.tool) return false;
@@ -2033,7 +2139,9 @@ function list(ctx, filter, deps) {
       return true;
     })
     .map(function (r) {
-      return withCritical(r, deps);
+      const out = withCritical(r, deps);
+      if (deps.slowlog) deps.slowlog.step('process checks');
+      return out;
     });
 }
 
@@ -2064,7 +2172,7 @@ async function wait(ctx, id, opts) {
     if (!rec) throw new Error('no such job: ' + id);
     if (LIVE.indexOf(rec.state) === -1) return { done: true, record: rec };
     // No runner and nothing alive: nobody will ever record the end.
-    if (rec.state === 'running' && !alive(rec.pid) && !groupAlive(rec.pgid) && !runnerState(ctx).alive)
+    if (rec.state === 'running' && !alive(rec.pid) && !groupAlive(rec.pgid) && runnerState(ctx).alive === false)
       return { done: true, record: Object.assign({}, rec, { state: 'lost' }) };
     if (Date.now() >= until) return { done: false, record: rec };
     await new Promise(function (r) {
@@ -2185,7 +2293,7 @@ async function stop(ctx, id, opts, deps) {
     }
   }
   // No runner left to record the end: close the record here so it does not read "running" forever.
-  if (result !== 'signalled' && result !== 'still-running' && !runnerState(ctx, deps).alive) {
+  if (result !== 'signalled' && result !== 'still-running' && runnerState(ctx, deps).alive === false) {
     const closeAtMs = nowMsOf(deps);
     let closed = null;
     updateJob(ctx, id, function (r) {
@@ -2220,8 +2328,7 @@ function ownerAgeSec(pid, deps) {
     return null;
   }
   if (typeof deps.run === 'function') {
-    const r = deps.run('ps', ['-o', 'etime=', '-p', String(pid)]);
-    return r && r.code === 0 ? etimeSec(r.stdout) : null;
+    return etimeSec(runPs(['-o', 'etime=', '-p', String(pid)], deps));
   }
   if (deps.ps !== undefined) {
     const v = typeof deps.ps === 'function' ? deps.ps(['-o', 'etime=', '-p', String(pid)]) : deps.ps;
@@ -2240,8 +2347,7 @@ function ownerAgeSec(pid, deps) {
     }
     return null;
   }
-  const r = execRun('ps', ['-o', 'etime=', '-p', String(pid)]);
-  return r && r.code === 0 ? etimeSec(r.stdout) : null;
+  return etimeSec(runPs(['-o', 'etime=', '-p', String(pid)], deps));
 }
 
 function isTrashPath(target, home, fsMod) {
@@ -2473,7 +2579,7 @@ async function fetchCpuSampleRaw(deps, timeoutMs, signal) {
     }
     const runFn =
       typeof deps.runAsync === 'function' ? deps.runAsync : typeof deps.run === 'function' ? deps.run : execRunAsync;
-    const raw = runFn('ps', CPU_PS_ARGS.slice(), undefined, { timeoutMs: timeoutMs });
+    const raw = runFn('ps', CPU_PS_ARGS.slice(), undefined, { timeoutMs: Math.min(timeoutMs, PS_TIMEOUT_MS) });
     const raced = await raceTimeout(raw, timeoutMs, signal);
     if (raced.timedOut) return null;
     const res = raced.value;
@@ -3230,6 +3336,7 @@ function orphansAtRisk(ctx, opts, deps) {
     throw new Error("no app to scan for tool '" + opts.tool + "' (apps: " + Object.keys(APP_BUNDLES).join(', ') + ')');
   }
   const table = processTable(deps);
+  if (table.unknown) throw new Error('cannot read the process table; processes at risk are unknown');
   const kids = {};
   table.forEach(function (p) {
     (kids[p.ppid] = kids[p.ppid] || []).push(p);
@@ -3415,6 +3522,7 @@ export {
   DEFAULT_MAX_RUN_HOURS,
   LABEL,
   RUNNER_DOWN_MESSAGE,
+  RUNNER_UNVERIFIED_MESSAGE,
   SUBCOMMANDS,
   PRIORITIES,
   PRIORITY_REASON_MAX,

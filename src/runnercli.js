@@ -10,6 +10,7 @@ import * as ledger from './ledger.js';
 import * as pace from './pace.js';
 import * as accountdir from './accountdir.js';
 import * as profiles from './profiles.js';
+import * as slowlog from './slowlog.js';
 
 const RUN_USAGE = [
   'usage: keyflip run [start] --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical] [--light]',
@@ -30,8 +31,8 @@ const RUN_USAGE = [
   '                    ~/.config/keyflip/accounts/<name>/claude; auto = the pacing model picks;',
   '                    --fallback: when every account rests, a job that needs no Claude runs on that',
   '                    keyflip provider profile, e.g. the keysmith gateway)',
-  '       keyflip run list [--owner X] [--tool T] [--running] [--all]',
-  '                        (--all: include archived finished jobs)',
+  '       keyflip run list [--owner X] [--tool T] [--running] [--all] [--archive]',
+  '                        (--all: include jobs-done; --archive: include jobs-done and jobs-archive)',
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S --poll-ms N; stop --signal S --grace S [--force])',
   '       keyflip run light|unlight <id>             (re-class a running job on the next scheduling pass)',
   '       keyflip run prio <id> <high|normal|low> [--by <tool>:<name>] [--reason <text>]',
@@ -113,6 +114,7 @@ function fmtJob(j) {
   const idleHHMM = j.state === 'running' && j.orphanStopAt ? fmtClockHHMM(j.orphanStopAt) : null;
   const idleStop = idleHHMM ? ' idle-stop-at=' + idleHHMM : '';
   const crit = j.inCritical ? ' CRITICAL(' + j.criticalReasons.join(',') + ')' : '';
+  const unknown = j.state === 'running' && j.alive === null ? ' alive=unknown' : '';
   let stateStr = j.state;
   if (j.state === 'waiting') {
     const sinceMs = Date.parse(j.waitingSince || j.requestedAt || '');
@@ -132,6 +134,7 @@ function fmtJob(j) {
     j.id +
     '  ' +
     stateStr +
+    unknown +
     end +
     prio +
     flg +
@@ -603,14 +606,15 @@ async function runCli(ctx, rest, io, deps) {
       return io.fail(e.message);
     }
     const runnerDown = detach && rec.runnerPid === null;
+    const runnerWarning = rec.runnerAlive === null ? runner.RUNNER_UNVERIFIED_MESSAGE : runner.RUNNER_DOWN_MESSAGE;
     const payload = picked ? { job: rec, account: picked.account, reason: picked.reason } : { job: rec };
     if (detach) {
       payload.detached = true;
       payload.recordPath = runner.jobFile(ctx, rec.id);
       payload.queuePath = runner.queueFile(ctx, rec.id);
       if (runnerDown) {
-        payload.runnerAlive = false;
-        payload.warning = runner.RUNNER_DOWN_MESSAGE;
+        payload.runnerAlive = rec.runnerAlive === null ? null : false;
+        payload.warning = runnerWarning;
       }
     }
     out(payload, function () {
@@ -639,7 +643,7 @@ async function runCli(ctx, rest, io, deps) {
       io.print('  log: ' + rec.log);
       io.print('  keyflip run status ' + rec.id + '   ·   keyflip run stop ' + rec.id);
       if (runnerDown) {
-        io.print('  ' + runner.RUNNER_DOWN_MESSAGE);
+        io.print('  ' + runnerWarning);
       }
     });
     if (rec.state === 'failed') process.exitCode = 1;
@@ -648,17 +652,29 @@ async function runCli(ctx, rest, io, deps) {
 
   switch (sub) {
     case 'list': {
-      const jobs = runner.list(ctx, { owner: f.owner, tool: f.tool, running: !!f.running, all: !!f.all });
-      const rs = runner.runnerState(ctx);
-      out({ jobs: jobs, runner: rs }, function () {
-        if (rs.slots && rs.slots.max > 0) {
-          io.print('slots: ' + rs.slots.used + '/' + rs.slots.max + ' busy, ' + rs.slots.waiting + ' waiting');
-        }
-        if (!jobs.length) io.print('no jobs' + (f.running ? ' running' : ''));
-        jobs.forEach(function (j) {
-          io.print(fmtJob(j));
+      const timing = slowlog.start(ctx, 'run', 'list');
+      try {
+        timing.step('records');
+        let records;
+        const jobs = runner.list(
+          ctx,
+          { owner: f.owner, tool: f.tool, running: !!f.running, all: !!f.all, archive: !!f.archive, fast: true },
+          { ...deps, slowlog: timing, onRecords: (rows) => { records = rows; } },
+        );
+        const rs = runner.runnerState(ctx, { ...deps, fast: true, records });
+        timing.step('output');
+        out({ jobs: jobs, runner: rs }, function () {
+          if (rs.slots && rs.slots.max > 0) {
+            io.print('slots: ' + rs.slots.used + '/' + rs.slots.max + ' busy, ' + rs.slots.waiting + ' waiting');
+          }
+          if (!jobs.length) io.print('no jobs' + (f.running ? ' running' : ''));
+          jobs.forEach(function (j) {
+            io.print(fmtJob(j));
+          });
         });
-      });
+      } finally {
+        timing.finish();
+      }
       return;
     }
     case 'status': {
@@ -872,12 +888,14 @@ async function runCli(ctx, rest, io, deps) {
       return;
     }
     case 'service': {
-      const r = runner.runnerState(ctx);
+      const r = runner.runnerState(ctx, deps);
       out({ runner: r }, function () {
         io.print(
           runner.LABEL +
             ': ' +
-            (r.alive ? 'serving (pid ' + r.pid + ', since ' + r.startedAt + ')' : 'not running') +
+            (r.alive === null
+              ? 'unknown (process check unavailable)'
+              : r.alive ? 'serving (pid ' + r.pid + ', since ' + r.startedAt + ')' : 'not running') +
             (r.installed === false ? ' — not installed (keyflip run install)' : ''),
         );
       });

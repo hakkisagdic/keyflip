@@ -525,15 +525,15 @@ test('K8 CLI: keyflip config set desktop.agent true -> get returns true; negativ
   }
 });
 
-test('runner.keepDoneHours is a non-negative number (default 48) and rejects negative or non-number input', function () {
+test('runner.keepDoneHours is a non-negative number (default 12) and rejects negative or non-number input', function () {
   const ctx = makeCtx();
   try {
     const d = config.describe()['runner.keepDoneHours'];
     assert.strictEqual(d.type, 'float');
-    assert.strictEqual(d.default, 48);
+    assert.strictEqual(d.default, 12);
     assert.strictEqual(d.min, 0);
     assert.ok(typeof d.help === 'string' && d.help.length > 0);
-    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 12);
 
     assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', 24), 24);
     assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 24);
@@ -561,13 +561,13 @@ test('runner.keepDoneHours is a non-negative number (default 48) and rejects neg
     }, /a value is required/);
 
     fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.keepDoneHours': -5 }));
-    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 12);
     fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.keepDoneHours': 'bogus' }));
-    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 12);
 
     config.set(ctx, 'runner.keepDoneHours', 24);
     assert.strictEqual(config.unset(ctx, 'runner.keepDoneHours'), true);
-    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 12);
   } finally {
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }

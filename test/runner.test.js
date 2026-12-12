@@ -662,7 +662,7 @@ test('FAB-3190: archiveDone moves old finished records to jobs-done and list --a
     const rec = fakeJob(ctx, {
       state: 'exited',
       exitCode: 0,
-      endedAt: new Date(nowMs - (49 + i) * 3600e3).toISOString(),
+      endedAt: new Date(nowMs - (49 + i / 10) * 3600e3).toISOString(),
     });
     oldIds.push(rec.id);
   }
@@ -1056,26 +1056,26 @@ test('runCli service --check sets exitCode 1 when no runner is alive, 0/unset wi
   }
 });
 
-test('FAB-3317: runner.keepDoneHours config key governs archiveDone and defaults to 48 h', function () {
+test('FAB-3317: runner.keepDoneHours config key governs archiveDone and defaults to 12 h', function () {
   const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);
 
-  // Default 48 h applies when no value is set.
+  // Default 12 h applies when no value is set.
   const ctxDefault = makeCtx();
   const doneDefault = path.join(runner.runnerDir(ctxDefault), 'jobs-done');
   const jobsDefault = path.join(runner.runnerDir(ctxDefault), 'jobs');
-  const rec50h = fakeJob(ctxDefault, {
+  const rec13h = fakeJob(ctxDefault, {
     state: 'exited',
     exitCode: 0,
-    endedAt: new Date(nowMs - 50 * 3600e3).toISOString(),
+    endedAt: new Date(nowMs - 13 * 3600e3).toISOString(),
   });
-  const rec40h = fakeJob(ctxDefault, {
+  const rec11h = fakeJob(ctxDefault, {
     state: 'exited',
     exitCode: 0,
-    endedAt: new Date(nowMs - 40 * 3600e3).toISOString(),
+    endedAt: new Date(nowMs - 11 * 3600e3).toISOString(),
   });
   assert.deepStrictEqual(runner.archiveDone(ctxDefault, { nowMs: nowMs }), { moved: 1, kept: 1 });
-  assert.ok(fs.existsSync(path.join(doneDefault, rec50h.id + '.json')));
-  assert.ok(fs.existsSync(path.join(jobsDefault, rec40h.id + '.json')));
+  assert.ok(fs.existsSync(path.join(doneDefault, rec13h.id + '.json')));
+  assert.ok(fs.existsSync(path.join(jobsDefault, rec11h.id + '.json')));
 
   // config.set(ctx, 'runner.keepDoneHours', 24) moves 30 h old record and keeps 20 h old record.
   const ctx = makeCtx();

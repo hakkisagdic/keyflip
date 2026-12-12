@@ -4,6 +4,7 @@ import * as runner from './runner.js';
 import * as ledger from './ledger.js';
 import * as kfstate from './kfstate.js';
 import * as pace from './pace.js';
+import * as slowlog from './slowlog.js';
 
 const RO = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const MUT = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
@@ -24,7 +25,12 @@ function detachResult(ctx, rec, extra) {
       recordPath: runner.jobFile(ctx, rec.id),
       queuePath: runner.queueFile(ctx, rec.id),
     },
-    rec && rec.runnerPid === null ? { runnerAlive: false, warning: runner.RUNNER_DOWN_MESSAGE } : {},
+    rec && rec.runnerPid === null
+      ? {
+          runnerAlive: rec.runnerAlive === null ? null : false,
+          warning: rec.runnerAlive === null ? runner.RUNNER_UNVERIFIED_MESSAGE : runner.RUNNER_DOWN_MESSAGE,
+        }
+      : {},
   );
 }
 
@@ -70,16 +76,32 @@ const mcpTools = [
         owner: { type: 'string', description: 'Owner "<tool>:<name>", or just its tool or name part.' },
         tool: { type: 'string', enum: runner.TOOLS, description: 'Only jobs of this tool.' },
         running: { type: 'boolean', description: 'Only queued/running jobs.' },
+        all: { type: 'boolean', description: 'Include finished records in jobs-done.' },
+        archive: { type: 'boolean', description: 'Include jobs-done and older finished records in jobs-archive.' },
       },
       additionalProperties: false,
     },
     annotations: RO,
     run: async function (ctx, args) {
       args = args || {};
-      return {
-        runner: runner.runnerState(ctx),
-        jobs: runner.list(ctx, { owner: args.owner, tool: args.tool, running: args.running === true }),
-      };
+      const timing = slowlog.start(ctx, 'run', 'list');
+      try {
+        timing.step('records');
+        let records;
+        const jobs = runner.list(
+          ctx,
+          {
+            owner: args.owner, tool: args.tool, running: args.running === true,
+            all: args.all === true, archive: args.archive === true, fast: true,
+          },
+          { slowlog: timing, onRecords: (rows) => { records = rows; } },
+        );
+        const state = runner.runnerState(ctx, { fast: true, records });
+        timing.step('output');
+        return { runner: state, jobs };
+      } finally {
+        timing.finish();
+      }
     },
   },
   {
