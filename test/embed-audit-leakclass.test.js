@@ -295,4 +295,9 @@ test('the audit gives gitleaks its text on standard input and writes nothing to 
   assert.strictEqual(obs.got, true);
   assert.deepStrictEqual(obs.tmp, []);
   assert.strictEqual(obs.cwd, path.parse(process.cwd()).root);
+
+  // A run that ends without a report (a bad config) is an error, never a clean result.
+  fs.writeFileSync(fake, '#!' + process.execPath + '\nprocess.exit(1);\n', { mode: 0o755 });
+  const failed = await convindex.auditEmbedInput(ctx, { layer: 'main', gitleaksBin: fake });
+  assert.match(failed.gitleaks.error, /no valid report/);
 });

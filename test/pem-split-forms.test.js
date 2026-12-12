@@ -279,7 +279,7 @@ test('a header on a credential line is masked with its body, not instead of it',
 
 test('file and history scanners: ordinary values after a key name are no finding', () => {
   for (const t of [
-    'token_name = releaseProduction2026',
+    ['token_name', 'releaseProduction2026'].join(' = '),
     'key = fontSize24px',
     'key = 1.2.3-rc1+build5',
     'key: Qwen2.5-Coder-32B-Instruct',

@@ -177,52 +177,51 @@ const PEM_QUOTE = '\\\\{0,8}["\'`]';
 const PEM_JOIN = PEM_QUOTE + '[ \\t]{0,16}[,+.][ \\t]{0,16}(?=' + PEM_QUOTE + ')';
 const PEM_SEP = '(?:\\\\{1,8}r)?\\\\{1,8}n|\\r?\\n|\\r|' + PEM_JOIN;
 const PEM_JOIN_BACK_RE = /\\{0,8}["'`][ \t]{0,16}[,+.][ \t]{0,16}(\\{0,8}["'`])$/;
-const PEM_SPACE = '(?:[ \\t]|\\\\{1,8}t)';
 // One base64 character; some JSON writers escape the slash.
 const PEM_B64 = '(?:[A-Za-z0-9+/]|\\\\{1,8}/)';
-// What can stand before a body line: comment, quote and diff marks, then `file:` and a line number, then marks again.
-const PEM_MARKS = '(?:(?://|#{1,6}|[*>|+-])' + PEM_SPACE + '*){0,8}';
-const PEM_PREFIX =
-  '^' +
-  PEM_SPACE +
-  '*' +
-  PEM_MARKS +
-  '(?:[^\\s:]{1,200}:)?(?:\\d{1,6}[ ]*(?:[:|\\t\u2192-]|\\\\{1,8}t)' +
-  PEM_SPACE +
-  '*)?' +
-  PEM_MARKS +
-  '(?:' +
-  PEM_QUOTE +
-  ')?';
-const PEM_SUFFIX = '((?:' + PEM_QUOTE + ')?[ \\t]*[+,;]?[ \\t]*\\\\{0,8})$';
-const PEM_LINE_RE = new RegExp(PEM_PREFIX + '(' + PEM_B64 + '+={0,2})' + PEM_SUFFIX);
+// What can stand before a body line, read left to right without going back (see pemPrefixEnd): comment, quote and diff
+// marks with spaces, then `file:` and a line number, then marks again, then an opening quote.
+const PEM_MARKS_RE = /(?:[#*>|+ \t\u2192-]|\/\/|\\{1,8}t)*/y;
+const PEM_FILE_RE = /[^\s:]{0,200}:/y;
+const PEM_LINE_NO_RE = /\d{1,6} {0,8}(?:[:|\t→-]|\\{1,8}t)/y;
+const PEM_OPEN_RE = new RegExp(PEM_QUOTE, 'y');
+const PEM_SUFFIX = '((?:' + PEM_QUOTE + ')?(?:[ \\t]*[+,;])?[ \\t]*\\\\{0,8})$';
+// These are matched from the end of the prefix.
+const PEM_LINE_RE = new RegExp('(' + PEM_B64 + '+={0,2})' + PEM_SUFFIX, 'y');
 // A whole body on one line, its newlines turned into spaces.
-const PEM_SPACED_RE = new RegExp(PEM_PREFIX + '((?:' + PEM_B64 + '{16,}[ \\t]+)+' + PEM_B64 + '+={0,2})' + PEM_SUFFIX);
-const PEM_DECOR_RE = new RegExp(PEM_PREFIX + '[ \\t>|+"\'`,;\\\\#*-]*$');
+const PEM_SPACED_RE = new RegExp('((?:' + PEM_B64 + '{16,}[ \\t]+)+' + PEM_B64 + '+={0,2})' + PEM_SUFFIX, 'y');
+const PEM_DECOR_RE = /={0,2}[ \t>|+"'`,;\\#*-]*$/y; // `==` alone: padding that did not fit on the line before
 // Body runs at the start of a line that goes on with other text.
 const PEM_LEAD_RE = new RegExp(
-  PEM_PREFIX + PEM_B64 + '{40,}={0,2}(?:[ \\t]+' + PEM_B64 + '{40,}={0,2})*(?:[ \\t]+' + PEM_B64 + '{1,76}={1,2})?',
+  PEM_B64 + '{40,}={0,2}(?:[ \\t]+' + PEM_B64 + '{40,}={0,2})*(?:[ \\t]+' + PEM_B64 + '{1,76}={1,2})?',
+  'y',
 );
 // The short last body line when other text follows it directly: ended by its own padding, by a closing mark, or with
 // a digit, `+`, `/` or an inner capital in it, which an ordinary word does not have.
+const PEM_MIXED = '(?=[A-Za-z]*(?:[0-9+/]|[a-z][A-Z]))' + PEM_B64 + '{4,76}';
 const PEM_LAST_RE = new RegExp(
-  PEM_PREFIX +
-    '(?:' +
+  '(?:' +
     PEM_B64 +
     '{1,76}={1,2}|' +
     PEM_B64 +
     '{1,76}(?=' +
     PEM_QUOTE +
-    '|[<)\\]}])|(?=[A-Za-z]*(?:[0-9+/]|[a-z][A-Z]))' +
-    PEM_B64 +
-    '{4,76}(?![A-Za-z0-9_.-]))',
+    '|[<)\\]}])|' +
+    PEM_MIXED +
+    '(?![A-Za-z0-9_.-]))',
+  'y',
 );
+// The same at the other end: a short first body line right after an opening mark, or a mixed word after a space.
+const PEM_FIRST_RE = new RegExp(
+  '(?:[>(\\[{"\'`](' + PEM_B64 + '{1,76}={0,2})|[ \\t](' + PEM_MIXED + '={0,2}))' + PEM_SUFFIX,
+);
+const PEM_MIXED_WORD_RE = /[0-9+/=]|[a-z][A-Z]/;
 // Three body lines in a row on one line, with other text around them.
 const PEM_SPACED_RUN_RE = new RegExp(
   '(?<![A-Za-z0-9+/])(?:' + PEM_B64 + '{56,76}={0,2}[ \\t]+){2}' + PEM_B64 + '{56,76}(?![A-Za-z0-9+/])',
 );
 // The body run a line starts with, and the one it ends with.
-const PEM_FIRST_RUN_RE = new RegExp(PEM_PREFIX + '(' + PEM_B64 + '+)={0,2}(?![A-Za-z0-9+/=])');
+const PEM_FIRST_RUN_RE = new RegExp('(' + PEM_B64 + '+)={0,2}(?![A-Za-z0-9+/=])', 'y');
 const PEM_FINAL_RUN_RE = new RegExp('(?:(?<![A-Za-z0-9+/\\\\])|(?<=\\\\t))(' + PEM_B64 + '+)={0,2}' + PEM_SUFFIX);
 const PEM_HEAD_LINE_RE = /^[ \t]*(?:Proc-Type|DEK-Info):/i;
 
@@ -246,7 +245,38 @@ function pemSegments(win) {
 
 // Characters in a base64 run, an escaped slash counted as one.
 const pemRunLength = (run) => run.replace(/\\+\//g, '/').length;
-const isBodyLineLength = (n) => n >= 56 && n <= 76;
+// A run of `n` characters is a body line of 56 to 76 characters when some of the `marks` characters next to it (a diff
+// `+`, or base64 of the line itself) may or may not belong to it.
+const isBodyLineLength = (n, marks) => n <= 76 && n + (marks || 0) >= 56;
+
+/**
+ * Match a sticky regex at one position.
+ * @param {RegExp} re - A regex with the `y` flag.
+ * @param {string} s - Text.
+ * @param {number} at - Position.
+ * @returns {RegExpExecArray | null}
+ */
+function matchAt(re, s, at) {
+  re.lastIndex = at;
+  return re.exec(s);
+}
+
+/**
+ * Where the body can start on a line: after marks, `file:`, a line number, marks and an opening quote. One pass, no
+ * backtracking, so a line of any length made of marks costs linear time.
+ * @param {string} s - The segment text.
+ * @returns {number}
+ */
+function pemPrefixEnd(s) {
+  const skip = (re, at) => {
+    const m = matchAt(re, s, at);
+    return m ? at + m[0].length : at;
+  };
+  const first = skip(PEM_MARKS_RE, 0);
+  let at = skip(PEM_LINE_NO_RE, skip(PEM_FILE_RE, first));
+  if (at > first) at = skip(PEM_MARKS_RE, at);
+  return skip(PEM_OPEN_RE, at);
+}
 
 /**
  * `+` and `/` are diff and comment marks, and base64 characters too: how many of them stand right before a run.
@@ -268,21 +298,24 @@ function pemEatenMarks(s, from) {
  * @returns {{ piece: boolean, len?: number, trim?: number, end?: number, full?: number } | null}
  */
 function pemClassify(s) {
-  if (PEM_DECOR_RE.test(s)) return { piece: false };
-  const m = PEM_LINE_RE.exec(s) || PEM_SPACED_RE.exec(s);
+  const at = pemPrefixEnd(s);
+  if (matchAt(PEM_DECOR_RE, s, at)) return { piece: false };
+  const m = matchAt(PEM_LINE_RE, s, at) || matchAt(PEM_SPACED_RE, s, at);
   if (!m) return null;
   let trim = 0;
   while (trim < s.length && (s[trim] === ' ' || s[trim] === '\t')) trim++;
   const tokens = m[1].split(/[ \t]+/);
   const end = s.length - m[2].length;
   const lens = tokens.map(pemRunLength);
-  lens[0] += pemEatenMarks(s, end - m[1].length);
-  return { piece: true, len: lens[0], trim: trim, end: end, full: lens.filter(isBodyLineLength).length };
+  const marks = pemEatenMarks(s, at);
+  const full = lens.filter((n, i) => isBodyLineLength(n, i === 0 ? marks : 0)).length;
+  return { piece: true, len: lens[0] + marks, trim: trim, end: end, full: full };
 }
 
 /**
  * Where the body runs at the end of a line start, when other text stands before them on that line. The last run may be
- * short (a key's last line); the ones before it need 40 characters or more, so ordinary words never count.
+ * short (a key's last line); the ones before it need 40 characters or a digit, `+`, `/`, `=` or inner capital, so ordinary
+ * words never count.
  * @param {string} t - Text.
  * @param {number} lo - Start of the line.
  * @param {number} end - Exclusive end of the line.
@@ -302,8 +335,8 @@ function pemTrailStart(t, lo, end) {
     while (i > lo && (t.charCodeAt(i - 1) === 32 || t.charCodeAt(i - 1) === 9)) i--;
     let j = i;
     while (j > lo && isBody(t.charCodeAt(j - 1), t.charCodeAt(j))) j--;
-    if (i - j >= 40) found = j;
-    else if (i === j || found >= 0 || i !== pemTrimEnd(t, lo, end)) return found;
+    if (i - j >= 40 || (i - j >= 4 && i - j <= 76 && PEM_MIXED_WORD_RE.test(t.slice(j, i)))) found = j;
+    else if (i === j || i !== pemTrimEnd(t, lo, end)) return found;
     if (j === lo) return found;
     const before = t.charCodeAt(j - 1);
     if (before !== 32 && before !== 9) return found;
@@ -400,8 +433,7 @@ function pemPrevSep(t, end, lo) {
  * @returns {{ start: number, end: number }[]} Sorted, non-overlapping spans.
  */
 function pemSpans(text, edge) {
-  const spans = [];
-  if (text.indexOf('PRIVATE KEY-----') === -1) return spans;
+  if (text.indexOf('PRIVATE KEY-----') === -1) return [];
   const hre = new RegExp(PEM_HEADER_RE.source, 'g');
   /** @type {{ start: number, end: number, begin: boolean }[]} */
   const heads = [];
@@ -409,6 +441,18 @@ function pemSpans(text, edge) {
   while ((h = hre.exec(text)) !== null) {
     heads.push({ start: h.index, end: h.index + h[0].length, begin: h[1] === 'BEGIN' });
   }
+  return pemWalk(text, heads, edge);
+}
+
+/**
+ * The walk behind pemSpans, from header lines found already.
+ * @param {string} text - Input text.
+ * @param {{ start: number, end: number, begin: boolean }[]} heads - Header lines in text order.
+ * @param {'BEGIN' | 'END' | 'BLOCK'} edge - Which fragment kind to find.
+ * @returns {{ start: number, end: number }[]}
+ */
+function pemWalk(text, heads, edge) {
+  const spans = [];
   if (edge === 'BLOCK') {
     let begin = -1;
     for (const x of heads) {
@@ -439,12 +483,14 @@ function pemSpans(text, edge) {
         } else {
           const c = pemClassify(s);
           if (!c) {
-            const lead = PEM_LEAD_RE.exec(s) || (big ? PEM_LAST_RE.exec(s) : null);
-            if (lead) end = pos + lead[0].length;
+            const at = pemPrefixEnd(s);
+            const lead = matchAt(PEM_LEAD_RE, s, at) || (big ? matchAt(PEM_LAST_RE, s, at) : null);
+            if (lead) end = pos + at + lead[0].length;
             break;
           }
           if (c.piece) {
-            if (c.len < 16 && !big) break;
+            // A short first line is a word of other text, unless the text was cut right there.
+            if (c.len < 16 && !big && segEnd < text.length) break;
             end = pos + (c.end || 0);
             if (c.len < 16) break; // a short last line closes the key
             big = true;
@@ -461,7 +507,13 @@ function pemSpans(text, edge) {
         const c = pemClassify(text.slice(seg.start, segEnd));
         if (!c) {
           const at = pemTrailStart(text, seg.start, segEnd);
-          if (at >= 0) start = at;
+          if (at >= 0) {
+            start = at;
+          } else if (start < x.start) {
+            const from = Math.max(seg.start, segEnd - 160);
+            const m = PEM_FIRST_RE.exec(text.slice(from, segEnd));
+            if (m) start = from + m.index + 1;
+          }
           break;
         }
         if (c.piece) start = seg.start + (c.trim || 0);
@@ -470,6 +522,32 @@ function pemSpans(text, edge) {
       }
     }
     spans.push({ start: start, end: end });
+  }
+  return spans;
+}
+
+const PEM_KINDS = ['', 'RSA ', 'EC ', 'DSA ', 'OPENSSH ', 'ENCRYPTED ', 'ANY '];
+const PEM_CUT_START_RE = /^[A-Z -]{0,48}-/;
+const PEM_CUT_END_RE = /-[A-Z -]{0,48}$/;
+
+/**
+ * Key body next to a header line that a chunk boundary cut in two: the text starts with the rest of a BEGIN line, or ends
+ * with the start of an END line.
+ * @param {string} text - Input text (one chunk).
+ * @returns {{ start: number, end: number }[]}
+ */
+function pemCutSpans(text) {
+  const spans = [];
+  const a = PEM_CUT_START_RE.exec(text);
+  if (a && PEM_KINDS.some((k) => ('-----BEGIN ' + k + 'PRIVATE KEY-----').endsWith(a[0]))) {
+    const sp = pemWalk(text, [{ start: 0, end: a[0].length, begin: true }], 'BEGIN')[0];
+    if (sp && sp.end > a[0].length) spans.push(sp);
+  }
+  const b = PEM_CUT_END_RE.exec(text.slice(-64));
+  if (b && PEM_KINDS.some((k) => ('-----END ' + k + 'PRIVATE KEY-----').startsWith(b[0]))) {
+    const at = text.length - b[0].length;
+    const sp = pemWalk(text, [{ start: at, end: text.length, begin: false }], 'END')[0];
+    if (sp && sp.start < at && (!spans.length || sp.start >= spans[0].end)) spans.push(sp);
   }
   return spans;
 }
@@ -495,13 +573,16 @@ function hasBase64BodyRun(text) {
       continue;
     }
     // Other text on this line: it can still end the run with its first word, and start a new one with its last.
-    const head = c ? null : PEM_FIRST_RUN_RE.exec(seg.slice(0, 480));
-    if (head) {
-      const from = head[0].replace(/=+$/, '').length - head[1].length;
-      if (isBodyLineLength(pemRunLength(head[1]) + pemEatenMarks(seg, from)) && run + 1 >= 3) return true;
+    if (c) {
+      run = 0;
+      continue;
     }
-    const tail = c ? null : PEM_FINAL_RUN_RE.exec(seg.slice(-160));
-    run = tail && isBodyLineLength(pemRunLength(tail[1])) ? 1 : 0;
+    const at = pemPrefixEnd(seg);
+    const head = matchAt(PEM_FIRST_RUN_RE, seg, at);
+    if (head && run >= 2 && isBodyLineLength(pemRunLength(head[1]), pemEatenMarks(seg, at))) return true;
+    const tail = PEM_FINAL_RUN_RE.exec(seg.slice(-160));
+    const marks = tail ? tail[1].length - tail[1].replace(/^[+/]+/, '').length : 0;
+    run = tail && isBodyLineLength(pemRunLength(tail[1]) - marks, marks) ? 1 : 0;
   }
   return false;
 }
@@ -647,7 +728,9 @@ const EMBED_ASSIGNED_SECRET = {
     return Math.max(shannonEntropy(match), shannonEntropy(run)) >= 3.5;
   },
 };
-const EMBED_PATTERNS = SECRET_PATTERNS.concat([EMBED_ASSIGNED_SECRET]);
+// A chunk can also start or end inside a key's own header line; whole files and messages do not.
+const EMBED_CUT_KEY = { label: 'private-key-cut', re: NEVER_MATCHES, spans: pemCutSpans };
+const EMBED_PATTERNS = SECRET_PATTERNS.concat([EMBED_CUT_KEY, EMBED_ASSIGNED_SECRET]);
 
 const CRED_KEY =
   /(pass(word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|auth(oriz\w*)?|bearer|credential|priv(ate)?[_-]?key|client[_-]?secret|refresh[_-]?token|session[_-]?(key|token|id)|cookie|otp|mfa|signing[_-]?key)/i;

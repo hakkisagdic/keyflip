@@ -9727,17 +9727,16 @@ async function auditEmbedInput(ctx, opts) {
       glError = 'gitleaks failed (exit ' + res.status + ')';
       return;
     }
-    let parsed = [];
-    const rawOut = String(res.stdout || '').trim();
-    if (rawOut) {
-      try {
-        parsed = JSON.parse(rawOut);
-      } catch {
-        parsed = null;
-      }
+    // gitleaks ends with 1 both when it found something and when it could not start (a bad config). It prints `[]` for a
+    // clean text, so no report means the batch was not scanned.
+    let parsed = null;
+    try {
+      parsed = JSON.parse(String(res.stdout || ''));
+    } catch {
+      parsed = null;
     }
     if (!Array.isArray(parsed)) {
-      glError = 'gitleaks returned invalid JSON';
+      glError = 'gitleaks gave no valid report (exit ' + res.status + ')';
       return;
     }
     let lines = null;
