@@ -9846,6 +9846,12 @@ function externalRawState(ctx, space) {
   return { rctx: rctx, meta: meta, isLegacy: isLegacy, rowOf: rowOf, pending: pending };
 }
 
+// What a source looked like when the import read it: its chunk file and its committed vector row.
+function externalSourceSnap(state, source) {
+  const s = state.meta.sources[source];
+  return JSON.stringify([s && s.hash, s && s.chunks, s && s.chunkBytes, state.rowOf(source)]);
+}
+
 function gitleaksFindings(file, bin, opts) {
   if (typeof opts.gitleaksRun === 'function') return opts.gitleaksRun(file);
   const res = childProcess.spawnSync(
@@ -9915,15 +9921,83 @@ function exportEmbedInput(ctx, opts) {
     throw new Error('raw vector progress is pending in a journal: let `--embed-raw` commit it first');
   }
 
+  const linesPerFile = opts.linesPerFile > 0 ? Math.floor(Number(opts.linesPerFile)) : EXTERNAL_LINES_PER_FILE;
+  fs.mkdirSync(out, { recursive: true, mode: 0o700 });
+  fs.chmodSync(out, 0o700);
+  const tmpDir = useGitleaks ? fs.mkdtempSync(path.join(opts.tmpDir || os.tmpdir(), 'kf-gl-')) : null;
   const refused = Object.create(null);
+  const gitleaksDropped = Object.create(null);
+  const blocked = new Set(); // sources with a dropped chunk: nothing after it can come back (vectors are a prefix)
+  const manifestFiles = [];
   let blockedTail = 0;
-  const files = []; // { name, lines: [{ id, source, text }] }
-  let cur = [];
-  const total = { count: 0 };
-  const flushFile = function () {
+  let blockedByGitleaks = 0;
+  let count = 0;
+  let produced = 0;
+  let peakHeld = 0;
+  let cur = []; // the lines of the one chunk file being filled: the only chunk text held in memory
+  const progress = function (phase) {
+    if (typeof opts.onProgress === 'function') {
+      opts.onProgress({ phase: phase, files: manifestFiles.length, count: count, produced: produced });
+    }
+  };
+  // gitleaks reads the plain text (one temp file per chunk file, 0600, removed at once), where a secret's
+  // newline or quote is not escaped as in JSON; a finding's line maps back to the chunk that owns it.
+  const scanPlain = function (lines) {
+    const starts = [];
+    const parts = [];
+    let ln = 1;
+    for (const l of lines) {
+      starts.push(ln);
+      ln += l.text.split('\n').length;
+      parts.push(l.text + '\n');
+    }
+    const tmp = path.join(tmpDir, 'scan.txt');
+    let found;
+    try {
+      writePrivateFile(tmp, parts.join(''));
+      found = gitleaksFindings(tmp, gitleaksBin, Object.assign({ env: env }, opts));
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+    const bad = new Map(); // chunk index -> rule
+    for (const x of found) {
+      if (!(x.line >= 1) || x.line >= ln) continue;
+      let lo = 0;
+      let hi = starts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (starts[mid] <= x.line) lo = mid;
+        else hi = mid - 1;
+      }
+      if (!bad.has(lo)) bad.set(lo, x.rule);
+    }
+    return bad;
+  };
+  const finishFile = function () {
     if (!cur.length) return;
-    files.push({ name: externalFileName('chunks', files.length + 1, 'jsonl'), lines: cur });
+    const lines = cur;
     cur = [];
+    const bad = useGitleaks ? scanPlain(lines) : new Map();
+    const kept = [];
+    lines.forEach(function (l, i) {
+      if (bad.has(i)) {
+        gitleaksDropped[bad.get(i)] = (gitleaksDropped[bad.get(i)] || 0) + 1;
+        blocked.add(l.source);
+        return;
+      }
+      if (blocked.has(l.source)) {
+        blockedByGitleaks++;
+        return;
+      }
+      kept.push(l);
+    });
+    if (!kept.length) return; // a file with nothing left takes no number: the kept files stay 0001, 0002, ...
+    const name = externalFileName('chunks', manifestFiles.length + 1, 'jsonl');
+    const file = path.join(out, name);
+    writePrivateFile(file, kept.map((l) => JSON.stringify({ id: l.id, text: l.text })).join('\n') + '\n');
+    manifestFiles.push({ name: name, sha256: sha256File(file), lines: kept.length });
+    count += kept.length;
+    progress('file');
   };
   const maskSpace = { remote: true };
   const maskOpts = {
@@ -9933,86 +10007,42 @@ function exportEmbedInput(ctx, opts) {
     piiCustom: opts.piiCustom,
     residualCheck: opts.residualCheck,
   };
-  for (const id of Object.keys(st.meta.sources)) {
-    if (total.count >= limit) break;
-    if (shard && !sourceInShard(id, shard)) continue;
-    const s = st.meta.sources[id];
-    const n = s && s.chunks ? s.chunks : 0;
-    if (!n) continue;
-    const row = st.rowOf(id);
-    if (row.count >= n) continue;
-    const got = readRawChunks(chunkPath(st.rctx, id), row.off, s.chunkBytes || 0, n - row.count);
-    if (!got) continue;
-    let expect = row.count;
-    for (const g of got) {
-      if (total.count >= limit) break;
-      if (!g.c || g.c.n !== expect || typeof g.c.text !== 'string') break; // misaligned: the raw build repairs it
-      const prep = prepareEmbedInput(g.c.text, maskSpace, maskOpts);
-      if (!prep.clean) {
-        // vectors are a prefix of a source's chunks: nothing after a refused chunk can come back
-        addRefusedCounts(refused, prep.residual);
-        blockedTail += Math.max(0, got.length - (expect - row.count) - 1);
-        break;
-      }
-      cur.push({ id: externalChunkId(id, g.c.n), source: id, text: prep.text.slice(0, EMBED_MAX_CHARS) });
-      total.count++;
-      expect++;
-      if (cur.length >= EXTERNAL_LINES_PER_FILE) flushFile();
-    }
-  }
-  flushFile();
-
-  fs.mkdirSync(out, { recursive: true, mode: 0o700 });
-  fs.chmodSync(out, 0o700);
-  const gitleaksDropped = Object.create(null);
-  const blocked = new Set();
-  let blockedByGitleaks = 0;
-  const manifestFiles = [];
-  let count = 0;
   try {
-    for (const f of files) {
-      let lines = f.lines.filter(function (l) {
-        if (!blocked.has(l.source)) return true;
-        blockedByGitleaks++;
-        return false;
-      });
-      const serialize = (ls) => ls.map((l) => JSON.stringify({ id: l.id, text: l.text })).join('\n') + (ls.length ? '\n' : '');
-      const file = path.join(out, f.name);
-      if (!lines.length) continue;
-      writePrivateFile(file, serialize(lines));
-      if (useGitleaks) {
-        const found = gitleaksFindings(file, gitleaksBin, Object.assign({ env: env }, opts));
-        if (found.length) {
-          const bad = new Set();
-          for (const x of found) {
-            const l = lines[x.line - 1];
-            if (!l) continue;
-            if (!bad.has(x.line)) gitleaksDropped[x.rule] = (gitleaksDropped[x.rule] || 0) + 1;
-            bad.add(x.line);
-            blocked.add(l.source);
-          }
-          // a source whose chunk was dropped loses its later chunks too (vectors are a prefix)
-          lines = lines.filter(function (l, i) {
-            if (bad.has(i + 1)) return false;
-            if (blocked.has(l.source)) {
-              blockedByGitleaks++;
-              return false;
-            }
-            return true;
-          });
-          writePrivateFile(file, serialize(lines));
+    for (const id of Object.keys(st.meta.sources)) {
+      if (produced >= limit) break;
+      if (shard && !sourceInShard(id, shard)) continue;
+      const s = st.meta.sources[id];
+      const n = s && s.chunks ? s.chunks : 0;
+      if (!n) continue;
+      const row = st.rowOf(id);
+      if (row.count >= n) continue;
+      const got = readRawChunks(chunkPath(st.rctx, id), row.off, s.chunkBytes || 0, n - row.count);
+      if (!got) continue;
+      let expect = row.count;
+      for (const g of got) {
+        if (produced >= limit) break;
+        if (!g.c || g.c.n !== expect || typeof g.c.text !== 'string') break; // misaligned: the raw build repairs it
+        const prep = prepareEmbedInput(g.c.text, maskSpace, maskOpts);
+        if (!prep.clean) {
+          // vectors are a prefix of a source's chunks: nothing after a refused chunk can come back
+          addRefusedCounts(refused, prep.residual);
+          blockedTail += Math.max(0, got.length - (expect - row.count) - 1);
+          break;
         }
+        cur.push({ id: externalChunkId(id, g.c.n), source: id, text: prep.text.slice(0, EMBED_MAX_CHARS) });
+        if (cur.length > peakHeld) peakHeld = cur.length;
+        produced++;
+        expect++;
+        if (cur.length >= linesPerFile) finishFile();
+        else if (produced % 10000 === 0) progress('masking');
       }
-      if (!lines.length) {
-        fs.rmSync(file, { force: true });
-        continue;
-      }
-      manifestFiles.push({ name: f.name, sha256: sha256File(file), lines: lines.length });
-      count += lines.length;
     }
+    finishFile();
   } catch (e) {
     for (const n of fs.readdirSync(out)) fs.rmSync(path.join(out, n), { force: true });
     throw e;
+  } finally {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   }
   const manifest = {
     layer: 'raw',
@@ -10030,7 +10060,7 @@ function exportEmbedInput(ctx, opts) {
     keyflipVersion: keyflipVersion(),
   };
   writePrivateFile(path.join(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
-  return Object.assign({ ok: true, out: out }, manifest);
+  return Object.assign({ ok: true, out: out, peakHeldLines: peakHeld }, manifest);
 }
 
 // NumPy .npy: float16 ('<f2') or float32 ('<f4'), C order, shape [rows, dims].
@@ -10129,7 +10159,7 @@ async function importVectors(ctx, opts) {
   if (space.dims > 0 && manifest.dims > 0 && manifest.dims !== space.dims) {
     return fail('manifest dims ' + manifest.dims + ' differ from the raw space dims ' + space.dims);
   }
-  const st = externalRawState(ctx, space);
+  let st = externalRawState(ctx, space);
   if (!st.meta) return fail('no raw layer yet');
   if (st.pending.size > 0) return fail('raw vector progress is pending in a journal: let `--embed-raw` commit it first');
 
@@ -10138,7 +10168,7 @@ async function importVectors(ctx, opts) {
   const plan = []; // per file: { index, entries: [{ source, n }] }
   let totalRows = 0;
   let dims = expectDims;
-  const textOf = []; // global row -> { file index, line } for the parity sample
+  const fileStart = []; // global row number of each file's first row, for the parity sample
   for (let fi = 0; fi < manifest.files.length; fi++) {
     const f = manifest.files[fi];
     const index = fi + 1;
@@ -10176,7 +10206,7 @@ async function importVectors(ctx, opts) {
       let t = next.get(p.source);
       if (!t) {
         const row = st.rowOf(p.source);
-        t = { count: row.count, off: row.off, dim: row.dim, ends: null, pos: 0, base: row.count };
+        t = { count: row.count, off: row.off, dim: row.dim, ends: null, pos: 0, base: row.count, snap: externalSourceSnap(st, p.source) };
         next.set(p.source, t);
       }
       if (p.n < t.count) return fail('chunk id ' + id + ' already has a vector');
@@ -10184,7 +10214,6 @@ async function importVectors(ctx, opts) {
       if (t.dim && t.dim !== vec.dims) return fail('chunk id ' + id + ': dims differ from its existing vectors');
       t.count++;
       entries.push({ source: p.source, n: p.n });
-      textOf.push({ fi: fi, line: i });
     }
     for (let i = 0; i < vec.rows; i++) {
       const r = vec.rowAt(i);
@@ -10192,6 +10221,7 @@ async function importVectors(ctx, opts) {
         if (!Number.isFinite(r[j])) return fail(f.name + ' row ' + (i + 1) + ': NaN or Infinity in the vectors');
       }
     }
+    fileStart.push(totalRows);
     totalRows += vec.rows;
     plan.push({ index: index, entries: entries });
   }
@@ -10213,24 +10243,46 @@ async function importVectors(ctx, opts) {
     t.ends = got.map((g) => g.end);
   }
 
-  // parity gate: the same masked text, embedded by the raw space's own endpoint, against the imported vector
+  // parity gate: the same masked text, embedded by the raw space's own endpoint, against the imported vector.
+  // Every chunk file gets at least 4 sampled rows (its first and last included), so a file whose rows are shifted
+  // cannot hide among the others; on top of that the total reaches --parity-sample.
   const rnd = typeof opts.random === 'function' ? opts.random : () => crypto.randomInt(0, 0x100000000) / 0x100000000;
   const picked = new Set();
-  const want = Math.min(sampleN, totalRows);
-  while (picked.size < want) {
-    let g = Math.floor(rnd() * totalRows) % totalRows;
-    while (picked.has(g)) g = (g + 1) % totalRows;
-    picked.add(g);
+  const pickFree = function (set, lo, n) {
+    let k = Math.floor(rnd() * n) % n;
+    while (set.has(lo + k)) k = (k + 1) % n;
+    set.add(lo + k);
+  };
+  for (let fi = 0; fi < plan.length; fi++) {
+    const n = plan[fi].entries.length;
+    if (!n) continue;
+    const lo = fileStart[fi];
+    const own = new Set([lo, lo + n - 1]);
+    while (own.size < Math.min(4, n)) pickFree(own, lo, n);
+    for (const g of own) picked.add(g);
   }
+  const want = Math.max(Math.min(sampleN, totalRows), picked.size);
+  while (picked.size < want) pickFree(picked, 0, totalRows);
+  const fileOf = function (g) {
+    let lo = 0;
+    let hi = fileStart.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (fileStart[mid] <= g) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  };
   const byFile = new Map();
   for (const g of Array.from(picked).sort((a, b) => a - b)) {
-    const t = textOf[g];
-    if (!byFile.has(t.fi)) byFile.set(t.fi, []);
-    byFile.get(t.fi).push(t.line);
+    const fi = fileOf(g);
+    if (!byFile.has(fi)) byFile.set(fi, []);
+    byFile.get(fi).push(g - fileStart[fi]);
   }
   const embOpts = { url: space.url, model: space.model, post: opts.post, timeoutMs: opts.timeoutMs };
   if (space.dims > 0) embOpts.dimensions = space.dims;
   const cos = [];
+  let worst = null; // the file with the lowest sampled cosine
   for (const [fi, idxs] of byFile) {
     const index = fi + 1;
     const lines = readJsonLines(path.join(dir, manifest.files[fi].name));
@@ -10248,16 +10300,26 @@ async function importVectors(ctx, opts) {
       }
       if (!Array.isArray(local) || local.length !== part.length) return fail('parity gate: the local endpoint returned the wrong vector count');
       part.forEach((i, k) => {
-        cos.push(_embed.cosine(Array.from(vec.rowAt(i)), local[k].map((x) => Number(x) || 0)));
+        const c = _embed.cosine(Array.from(vec.rowAt(i)), local[k].map((x) => Number(x) || 0));
+        cos.push(c);
+        if (!worst || c < worst.min) worst = { file: manifest.files[fi].name, row: i + 1, min: c };
       });
     }
   }
   cos.sort((a, b) => a - b);
-  const stats = { n: cos.length, median: median(cos), min: cos[0], minThreshold: minCos, medianThreshold: EXTERNAL_PARITY_MEDIAN_MIN };
+  const stats = {
+    n: cos.length,
+    files: byFile.size,
+    median: median(cos),
+    min: cos[0],
+    worstFile: worst,
+    minThreshold: minCos,
+    medianThreshold: EXTERNAL_PARITY_MEDIAN_MIN,
+  };
   report.parity = stats;
   if (!(stats.median >= EXTERNAL_PARITY_MEDIAN_MIN) || !(stats.min >= minCos)) {
     return fail(
-      'parity gate failed: median cosine ' + stats.median.toFixed(5) + ' (need ' + EXTERNAL_PARITY_MEDIAN_MIN + '), min ' + stats.min.toFixed(5) + ' (need ' + minCos + '); nothing was written',
+      'parity gate failed: median cosine ' + stats.median.toFixed(5) + ' (need ' + EXTERNAL_PARITY_MEDIAN_MIN + '), min ' + stats.min.toFixed(5) + ' (need ' + minCos + ', lowest in ' + worst.file + ' row ' + worst.row + '); nothing was written',
       { parity: stats },
     );
   }
@@ -10277,6 +10339,19 @@ async function importVectors(ctx, opts) {
     const rlock = acquireRawLock(st.rctx, { purpose: 'embed-raw' });
     if (!rlock) return fail('the raw layer is locked by a build; try again');
     try {
+      // The parity gate took minutes without a lock. A concurrent `--embed-raw` may have committed vectors for these
+      // sources meanwhile; truncating to the old count would destroy them. With both locks held, read the state
+      // again and write nothing when anything this import touches (or the journal) changed.
+      const fresh = externalRawState(ctx, space);
+      if (!fresh.meta || fresh.isLegacy !== st.isLegacy || fresh.pending.size > 0) {
+        return fail('the raw layer changed while the parity gate ran; nothing was written, run the import again');
+      }
+      for (const [source, t] of next) {
+        if (!fresh.meta.sources[source] || externalSourceSnap(fresh, source) !== t.snap) {
+          return fail('the raw vectors of ' + source + ' changed while the parity gate ran; nothing was written, run the import again');
+        }
+      }
+      st = fresh; // the legacy meta is written back whole: write the fresh one, not the copy read before the gate
       const updates = new Map();
       for (const p of plan) {
         const vec = openExternalVectors(dir, p.index);

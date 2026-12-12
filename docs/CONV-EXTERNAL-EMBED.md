@@ -23,8 +23,12 @@ keyflip conv index --export-embed-input --layer raw --out DIR [--shard k/n] [--l
 - Only chunks without a vector in the raw space are written. A source's vectors are a prefix of its chunks, so
   nothing after a refused or dropped chunk of the same source is written either.
 - `--shard k/n` uses the same split as `--embed-raw --shard`. `--limit N` stops after N chunks.
-- When `gitleaks` is on PATH it scans each file (`--redact`); chunks with a finding are dropped and counted by rule
-  in `gitleaksDropped`. Without gitleaks the export refuses to run unless `--no-gitleaks` is given; the manifest then
+- The export streams: each chunk file is written as soon as it holds 50 000 lines, scanned, and dropped from memory
+  before the next one starts, so peak memory does not depend on the number of chunks. A long run prints progress
+  to stderr. Files are numbered by the files that are kept: a file that gitleaks empties takes no number.
+- When `gitleaks` is on PATH it scans each file (`--redact`) as plain text (one temp file per chunk file, `0600`,
+  deleted right after, also on error), so an escaped newline or quote in JSON cannot hide a secret from a rule;
+  chunks with a finding are dropped and counted by rule in `gitleaksDropped`. Without gitleaks the export refuses to run unless `--no-gitleaks` is given; the manifest then
   records `gitleaks: false`.
 - `manifest.json`: `layer, model, dims, patternVersion, count, refused, files[{name, sha256, lines}], gitleaks,
   gitleaksDropped, createdAt, keyflipVersion`.
@@ -46,11 +50,16 @@ Checks, before anything is written:
 - every chunk file's sha256 matches the manifest, line counts and vector row counts match, no NaN or Infinity;
 - every id still exists, still has no vector, and continues its source's vectors without a gap.
 
-Parity gate: `--parity-sample` (default 64) random imported chunks are embedded again through the raw space's own
-endpoint, from the exported masked text. The median cosine must be at least 0.9999 and the minimum at least
-`--min-cos` (default 0.999). On failure nothing is written and the report gives the statistics.
+Parity gate: at least 4 rows of every chunk file (its first and last row included), and at least `--parity-sample`
+(default 64) rows in total, are embedded again through the raw space's own
+endpoint, from the exported masked text, so one file with shifted rows cannot pass. The median cosine must be at least 0.9999 and the minimum at least
+`--min-cos` (default 0.999). On failure nothing is written and the report gives the statistics and the file with the lowest cosine.
+Vectors are stored as the endpoint returns them, as `--embed-raw` does; search divides by the stored vector's norm, so
+the scale of an imported vector does not change a ranking.
 
 The write goes through the same store path as `--embed-raw` (same space id), so the result is one index and
-`--embed-raw` treats those chunks as done. It refuses to run while a raw embedding or build holds its lock, or when a
+`--embed-raw` treats those chunks as done. The gate runs without a lock (a dry run never blocks `--embed-raw`). The write then takes the embed and raw locks,
+reads the raw state again, and writes nothing when a source it touches (or the journal) changed meanwhile, for
+example because `--embed-raw` committed vectors during the gate; run the import again. It refuses to run while a raw embedding or build holds its lock, or when a
 progress journal is pending (run `--embed-raw` once to commit it). `--dry-run` runs every check and the parity gate
 and writes nothing.

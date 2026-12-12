@@ -10049,7 +10049,7 @@ function convExternalText(r) {
     return lines.join('\n');
   }
   const p = r.parity;
-  const stats = p ? ' (parity: ' + p.n + ' sampled, median ' + p.median.toFixed(5) + ', min ' + p.min.toFixed(5) + ')' : '';
+  const stats = p ? ' (parity: ' + p.n + ' sampled, median ' + p.median.toFixed(5) + ', min ' + p.min.toFixed(5) + (p.worstFile ? ', lowest in ' + p.worstFile.file : '') + ')' : '';
   if (!r.ok) return style.warn('Import refused: ') + r.error + (p && r.error.indexOf('parity') === -1 ? stats : '');
   if (r.message) return style.ok(r.dryRun ? 'Dry run ok: ' : 'Import: ') + r.message + stats;
   return style.ok('Imported ') + r.chunks + ' vector(s) into ' + r.sources + ' raw conversation(s)' + stats;
@@ -10940,6 +10940,11 @@ async function cmdConv(ctx, rest) {
             shard: shards.length ? shards[shards.length - 1] : null,
             limit: limit.value,
             gitleaks: args.indexOf('--no-gitleaks') === -1,
+            // progress goes to stderr so --json on stdout stays one document
+            onProgress: (p) =>
+              process.stderr.write(
+                style.dim(new Date().toISOString() + ' conv index --export-embed-input: ' + p.produced + ' chunk(s) masked, ' + p.count + ' written in ' + p.files + ' file(s)') + '\n',
+              ),
           });
         } else {
           const dirs = flagVals(args, '--import-vectors');
