@@ -81,6 +81,36 @@ test('BUSY (a streaming turn / a working session): deferred, notified ONCE, neve
   assert.ok(dr.readPending(ctx), 'still pending');
 });
 
+test('below 100% a busy session defers without a time limit (unchanged)', async function () {
+  const ctx = makeCtx();
+  const a = app({ busy: 'Desktop Claude Code session(s) working: proj (busy)' });
+  dr.request(ctx, { kind: 'account', target: 'gmail' }, { nowMs: 1000 });
+  const T = 10 * 3600 * 1000;
+  const r1 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T, maxAgeMs: 0 }));
+  const r2 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T + 5 * 24 * 3600 * 1000, maxAgeMs: 0 }));
+  assert.strictEqual(r1.state, 'deferred');
+  assert.strictEqual(r2.state, 'deferred', 'still waiting five days later');
+  assert.strictEqual(a.log.filter((l) => l === 'quit').length, 0, 'never quit while busy');
+});
+
+test('the deferral log is throttled: one line per reason change, then at most every 10 minutes', async function () {
+  const ctx = makeCtx();
+  const a = app({ busy: 'Desktop Claude Code session(s) working: proj (busy)' });
+  dr.request(ctx, { kind: 'account', target: 'gmail' }, { nowMs: 1000 });
+  const T = 10 * 3600 * 1000;
+  const r1 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T, maxAgeMs: 0 }));
+  const r2 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T + 1000, maxAgeMs: 0 }));
+  const r3 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T + 11 * 60 * 1000, maxAgeMs: 0 }));
+  assert.strictEqual(r1.logged, true, 'first deferral line');
+  assert.strictEqual(r2.quiet, true, 'same reason one second later: no line');
+  assert.strictEqual(r3.logged, true, 'same reason after 10 minutes: one line again');
+  assert.deepStrictEqual(
+    [r1.state, r2.state, r3.state],
+    ['deferred', 'deferred', 'deferred'],
+    'throttling changes only the log, not the wait',
+  );
+});
+
 test('IDLE: notify, quit, apply while CLOSED, reopen, clear', async function () {
   const ctx = makeCtx();
   const a = app();

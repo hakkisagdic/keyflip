@@ -178,11 +178,11 @@ test('autoswitch.appThreshold: default 95 for the app, independent of autoswitch
 
 test('a waiting request is kept, not re-chosen every tick; a recent completed flow blocks a new one', async function (t) {
   const ctx = accounts(t, 'a');
-  const first = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  const first = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 99, TC: 20 }) }));
   assert.strictEqual(first.desktop.target, 'a');
   const since = dr.readPending(ctx).since;
   // c is now the better target, but the request already waiting for a valid one is not rewritten
-  const again = await autosw.tick(ctx, opts({ nowMs: 2, fetch: usageFetch({ TA: 60, TB: 100, TC: 1 }) }));
+  const again = await autosw.tick(ctx, opts({ nowMs: 2, fetch: usageFetch({ TA: 60, TB: 99, TC: 1 }) }));
   assert.strictEqual(again.desktop.state, 'requested');
   assert.strictEqual(again.desktop.target, 'a');
   assert.strictEqual(dr.readPending(ctx).since, since);
@@ -191,8 +191,45 @@ test('a waiting request is kept, not re-chosen every tick; a recent completed fl
   const ctx2 = accounts(t, 'a');
   const j = journal.open(ctx2, { target: 'a', nowMs: 1 });
   journal.close(ctx2, j.id, 'completed', { nowMs: 1 });
-  const cd = await autosw.tick(ctx2, opts({ nowMs: 2, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  const cd = await autosw.tick(ctx2, opts({ nowMs: 2, fetch: usageFetch({ TA: 5, TB: 99, TC: 20 }) }));
   assert.strictEqual(cd.desktop.state, 'cooldown');
+  assert.strictEqual(dr.readPending(ctx2), null);
+});
+
+test('a request raised at 99% is marked exhausted once the app account reaches 100% (FAB-4800)', async function (t) {
+  const ctx = accounts(t, 'a');
+  const first = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 99, TC: 20 }) }));
+  assert.strictEqual(first.desktop.state, 'requested');
+  const before = dr.readPending(ctx);
+  assert.ok(!before.actions[0].exhausted, '99 % is not exhausted');
+  const later = await autosw.tick(ctx, opts({ nowMs: 2, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(later.desktop.state, 'requested');
+  const after = dr.readPending(ctx);
+  assert.strictEqual(after.actions[0].target, 'a');
+  assert.strictEqual(after.actions[0].exhausted, true, 'the waiting request now gets the exhausted grace');
+  assert.strictEqual(after.since, before.since, 'the wait is not restarted');
+});
+
+test('100% used overrides the minimum switch interval; 99% still waits for it', async function (t) {
+  const ctx = accounts(t, 'a');
+  const j = journal.open(ctx, { target: 'a', nowMs: 1 });
+  journal.close(ctx, j.id, 'completed', { nowMs: 1 });
+  const full = await autosw.tick(ctx, opts({ nowMs: 2, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(full.desktop.state, 'requested');
+  assert.strictEqual(full.desktop.intervalOverridden, true);
+  assert.match(full.desktop.line, /exhausted: interval overridden/);
+  const pend = dr.readPending(ctx);
+  assert.strictEqual(pend.actions[0].target, 'a');
+  assert.strictEqual(pend.actions[0].exhausted, true);
+  const events = ledger.query(ctx, { kind: 'desktop.switch' });
+  assert.match(events[events.length - 1].reason, /exhausted: interval overridden/);
+
+  // Below 100% the anti ping-pong interval still applies exactly as before.
+  const ctx2 = accounts(t, 'a');
+  const j2 = journal.open(ctx2, { target: 'a', nowMs: 1 });
+  journal.close(ctx2, j2.id, 'completed', { nowMs: 1 });
+  const nearly = await autosw.tick(ctx2, opts({ nowMs: 2, fetch: usageFetch({ TA: 5, TB: 99, TC: 20 }) }));
+  assert.strictEqual(nearly.desktop.state, 'cooldown');
   assert.strictEqual(dr.readPending(ctx2), null);
 });
 

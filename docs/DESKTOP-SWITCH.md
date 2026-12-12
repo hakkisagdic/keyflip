@@ -12,7 +12,8 @@ A switch of the **desktop app itself** always runs through the journaled flow be
 - `autoswitch.appThreshold` (`95` default) — utilization % at which autoswitch moves the desktop app. Independent of `autoswitch.threshold`, which only governs the CLI account: the two surfaces are read separately, because Code-tab sessions in the app bill the account the app is signed into.
 - `desktop.autoRestart` (`true` default) — allow `keyflip` to quit and reopen Claude Desktop when switching accounts.
 - `desktop.turnWaitSeconds` (`600` default) — bounded wait at `turn_edge` while Desktop-hosted sessions are busy before proceeding to quit.
-- `desktop.minSwitchIntervalHours` (`12` default) — cooldown window after a completed switch or a `stopped` mismatch.
+- `desktop.exhaustedGraceMinutes` (`3` default, `0`–`60`) — when the app's account is at 100% used (it cannot call the model at all), busy sessions defer the restart only this long; after it the restart proceeds. Below 100% the busy deferral stays unbounded as before.
+- `desktop.minSwitchIntervalHours` (`12` default) — cooldown window after a completed switch or a `stopped` mismatch. A 100%-used app account does not wait for this interval when another account has room: the request is recorded with `exhausted: interval overridden`; below 100% the interval applies unchanged.
 
 Enable the orchestrator with:
 
@@ -34,7 +35,7 @@ Each switch creates a mode `0600` journal under `<configDir>/agent/desktop/<id>.
 
 1. `prepare` — verify the target profile has a saved Desktop login, record the previous profile/org for rollback, snapshot active session pointers, and consolidate Desktop session indexes (`appsessions.consolidate`) while preparing.
 2. `notice` — check whether the Claude Code `desktop-notice` hook is installed. If not installed, record `skipped: hook not installed` and continue normally.
-3. `turn_edge` — poll Desktop-hosted sessions at `~/.claude/sessions/<pid>.json`. While busy sessions remain and `elapsed < desktop.turnWaitSeconds`, defer (`status: waiting`); once idle or past the deadline, proceed.
+3. `turn_edge` — poll Desktop-hosted sessions at `~/.claude/sessions/<pid>.json`. While busy sessions remain and `elapsed < desktop.turnWaitSeconds`, defer (`status: waiting`); once idle or past the deadline, proceed. When the request is for an account at 100% used (busy sessions cannot run a turn anyway), the wait is capped at `desktop.exhaustedGraceMinutes` from the first deferral (`waiting` names the grace), then the flow proceeds to `quit` even with busy sessions; the critical-section gate below still holds it. The service logs the grace start and expiry once and repeats an unchanged deferral reason at most every 10 minutes.
 4. `quit` — quit the main Claude Desktop executable (never helper/clone instances) with `platform.quitClaude`; see [Quitting the app](#quitting-the-app-macos) for what it presses and what it refuses. If that does not close the app and a UI driver is available, the guarded driver (`src/kfagent/ui.js`) inspects the dialog via rule `K4` (`safe-confirm` only on known quit buttons).
 5. `swap` — confirm Desktop is closed, then apply the target profile credentials (`appauth.applyFromProfile`).
 6. `open` — relaunch Claude Desktop and wait for the main process to appear.
