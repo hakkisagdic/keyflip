@@ -907,6 +907,57 @@ function scanLabeled(text) {
   return Array.from(found).sort();
 }
 
+// Characters `\s` accepts, and the key-name class of the line rule, kept for the linear parser below.
+const LINE_WS = /\s/;
+const LINE_KEY_CHAR = /[A-Za-z0-9_.\-\[\]]/;
+const LINE_TERMINATOR = /[\r\u2028\u2029]/; // `.` in the old rule cannot cross these
+
+// Parse one line the way the old `^(\s*[-*]?\s*)(["']?[A-Za-z0-9_.\-\[\]]+["']?)(\s*[:=]\s*)(.+?)(\s*,?\s*)$`
+// did, but in linear time: the old rule could split a whitespace-only run or the lazy value in many ways, which
+// made redactLines quadratic on blanks, tabs and carriage returns. This returns the key and the value span only.
+function parseLineFrom(line, start) {
+  const n = line.length;
+  let p = start;
+  if (p < n && (line[p] === '"' || line[p] === "'")) p++;
+  const keyStart = p;
+  while (p < n && LINE_KEY_CHAR.test(line[p])) p++;
+  if (p === keyStart) return null;
+  const key = line.slice(keyStart, p);
+  if (p < n && (line[p] === '"' || line[p] === "'")) p++;
+  let q = p;
+  while (q < n && LINE_WS.test(line[q])) q++;
+  if (q >= n || (line[q] !== ':' && line[q] !== '=')) return null;
+  q++;
+  while (q < n && LINE_WS.test(line[q])) q++;
+  if (q >= n) return null; // the value would be whitespace only, which is never redacted
+  const vs = q;
+  let j = n;
+  while (j > vs && LINE_WS.test(line[j - 1])) j--;
+  if (j - 1 >= vs && line[j - 1] === ',') {
+    j--;
+    while (j > vs && LINE_WS.test(line[j - 1])) j--;
+  }
+  const ve = j > vs ? j : vs + 1;
+  if (LINE_TERMINATOR.test(line.slice(vs, ve))) return null; // the value group cannot contain a line terminator
+  return { key: key, vs: vs, ve: ve };
+}
+
+function parseCredentialLine(line) {
+  const n = line.length;
+  let i = 0;
+  while (i < n && LINE_WS.test(line[i])) i++;
+  const afterLeading = i;
+  let dash = false;
+  if (i < n && (line[i] === '-' || line[i] === '*')) {
+    dash = true;
+    i++;
+    while (i < n && LINE_WS.test(line[i])) i++;
+  }
+  const parsed = parseLineFrom(line, i);
+  if (parsed || !dash) return parsed;
+  return parseLineFrom(line, afterLeading);
+}
+
 /**
  * Line-oriented key redaction: redacts values for credential-shaped keys in
  * `key: value` or `key = value` lines.
@@ -925,16 +976,13 @@ function redactLines(s, opts) {
     count = res.count;
   }
   const lines = src.split('\n').map(function (line) {
-    const m = line.match(/^(\s*[-*]?\s*)(["']?[A-Za-z0-9_.\-\[\]]+["']?)(\s*[:=]\s*)(.+?)(\s*,?\s*)$/);
-    if (!m) return line;
-    const key = m[2].replace(/^["']|["']$/g, '');
-    const rawVal = m[4];
-    if (isCredentialKey(key) && !isEnvRefOrEmpty(rawVal)) {
-      count++;
-      const q = /^["']/.test(rawVal) ? rawVal.slice(0, 1) : '';
-      return m[1] + m[2] + m[3] + q + marker + q + m[5];
-    }
-    return line;
+    const parsed = parseCredentialLine(line);
+    if (!parsed) return line;
+    const rawVal = line.slice(parsed.vs, parsed.ve);
+    if (!isCredentialKey(parsed.key) || isEnvRefOrEmpty(rawVal)) return line;
+    count++;
+    const q = rawVal[0] === '"' || rawVal[0] === "'" ? rawVal[0] : '';
+    return line.slice(0, parsed.vs) + q + marker + q + line.slice(parsed.ve);
   });
   return { text: lines.join('\n'), count: count };
 }

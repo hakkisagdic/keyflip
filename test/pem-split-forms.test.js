@@ -6,6 +6,7 @@ import assert from 'node:assert';
 import crypto from 'node:crypto';
 import * as secretscan from '../src/secretscan.js';
 import * as convscrub from '../src/convscrub.js';
+import * as convindex from '../src/convindex.js';
 
 const pem = (edge) => ['-----', edge, ' RSA PRIVATE', ' KEY-----'].join('');
 const bodyLines = () => {
@@ -381,4 +382,147 @@ test('embedding input: file-like, dash-split and UUID values after a key name ar
       assert.ok(!maskEmbed(t).text.includes(value), t.slice(0, 8));
     }
   }
+});
+
+// ---- third review: the four cases the base commit fixed, now held by a test -----------------------
+
+test('BEGIN line plus a first body line cut to 4..15 characters loses the piece', () => {
+  for (let round = 0; round < 8; round++) {
+    const line = crypto.randomBytes(48).toString('base64'); // 64 characters, a real first body line
+    for (let cut = 4; cut <= 15; cut++) {
+      const piece = line.slice(0, cut);
+      if (secretscan.SECRET_MARKER.includes(piece)) continue; // never mask the marker itself
+      for (const pre of ['', 'log: ', 'some words before\n']) {
+        const t = pre + pem('BEGIN') + '\n' + piece;
+        const r = secretscan.maskSecrets(t).text;
+        assert.ok(!r.includes(piece), 'piece survived: cut=' + cut + ' pre=' + JSON.stringify(pre));
+      }
+    }
+  }
+});
+
+test('END only: a JSON array whose first entry is a shortened body line loses that entry', () => {
+  for (let round = 0; round < 8; round++) {
+    const line = crypto.randomBytes(57).toString('base64'); // 76 characters
+    for (let cut = 4; cut <= 15; cut++) {
+      const piece = line.slice(0, cut);
+      if (secretscan.SECRET_MARKER.includes(piece)) continue;
+      const rest = [crypto.randomBytes(48).toString('base64'), crypto.randomBytes(48).toString('base64')];
+      const t = JSON.stringify([piece].concat(rest, [pem('END')]));
+      const r = secretscan.maskSecrets(t).text;
+      assert.ok(!r.includes(piece), 'array entry survived: cut=' + cut);
+      assert.ok(r.includes(secretscan.SECRET_MARKER), 'the chunk is masked');
+    }
+  }
+});
+
+test('three 76-character body lines with a diff + are not clean for a remote endpoint', () => {
+  for (let round = 0; round < 5; round++) {
+    const lines = [0, 1, 2].map(() => crypto.randomBytes(57).toString('base64'));
+    const t = 'chunk\n' + lines.map((l) => '+' + l).join('\n');
+    const remote = convscrub.residualCheck(t, { remote: true });
+    assert.strictEqual(remote.clean, false);
+    assert.strictEqual(remote.byCategory['base64-body'], 1);
+  }
+});
+
+test('a BEGIN line, then 40, 400 and 40,000 # marks, then a body line masks within 1.5 s', () => {
+  const body = crypto.randomBytes(48).toString('base64');
+  for (const n of [40, 400, 40000]) {
+    const t = pem('BEGIN') + '\n' + '#'.repeat(n) + '\n' + body;
+    const ms = bestMs(() => secretscan.maskSecrets(t));
+    assert.ok(ms < 1500, n + ' # marks took ' + ms.toFixed(0) + ' ms');
+  }
+});
+
+// ---- a key cut at any point ----------------------------------------------------------------------
+
+test('a key cut at any point: no clean chunk keeps a run of 8 or more body characters', () => {
+  const H = (e, k) => '-----' + e + ' ' + k + 'PRIVATE' + ' KEY-----';
+  const J = JSON.stringify;
+  const num = (l, sep) => l.map((v, i) => String(i + 1).padStart(6) + sep + v).join('\n');
+  const F = {
+    plain: (l) => l.join('\n'),
+    crlf: (l) => l.join('\r\n'),
+    json: (l) => J({ k: l.join('\n'), z: 1 }),
+    json2: (l) => J({ a: J({ b: l.join('\n') }) }),
+    num: (l) => num(l, '\t'),
+    numArrow: (l) => num(l, '\u2192'),
+    numColon: (l) => l.map((v, i) => i + 1 + ':' + v).join('\n'),
+    jsonNum: (l) => J({ out: num(l, '\t') }),
+    json2Num: (l) => J({ a: J({ out: num(l, '\t') }) }),
+    jsonArrow: (l) => J({ out: num(l, '\u2192') }),
+    indent: (l) => l.map((v) => '    ' + v).join('\n'),
+    tabs: (l) => l.map((v) => '\t\t' + v).join('\n'),
+    quote: (l) => l.map((v) => '> ' + v).join('\n'),
+    plus: (l) => l.map((v) => '+' + v).join('\n'),
+    minus: (l) => l.map((v) => '-' + v).join('\n'),
+    plusInd: (l) => l.map((v) => '+    ' + v).join('\n'),
+    hash: (l) => l.map((v) => '# ' + v).join('\n'),
+    slashes: (l) => l.map((v) => '// ' + v).join('\n'),
+    star: (l) => l.map((v) => ' * ' + v).join('\n'),
+    grep: (l) => l.map((v, i) => 'conf/a.pem:' + (i + 1) + ':' + v).join('\n'),
+    concat: (l) => l.map((v) => '"' + v + '\\n"').join(' +\n  '),
+    concat1: (l) => l.map((v) => "'" + v + "\\n'").join(' + '),
+    jconcat: (l) => J({ c: l.map((v) => '"' + v + '\\n"').join(' +\n  ') }),
+    arr: (l) => J(l),
+    arrPretty: (l) => J(l, null, 2),
+    jarr: (l) => J({ a: J(l) }),
+    space: (l) => l.join(' '),
+    php: (l) => J({ k: l.join('\n') }).replace(/\//g, '\\/'),
+    xml: (l) => '<k>' + l.join('\n') + '</k>',
+    yaml: (l) => 'key: |\n' + l.map((v) => '  ' + v).join('\n'),
+    env: (l) => 'PRIVATE_PEM="' + l.join('\\n') + '"',
+    jplus: (l) => J({ d: l.map((v) => '+' + v).join('\n') }),
+    blank: (l) => l.join('\n\n'),
+  };
+  const kinds = ['', 'RSA ', 'EC ', 'OPENSSH ', 'ENCRYPTED '];
+  const names = Object.keys(F);
+  const MIN = 8;
+  const leaks = [];
+  const N = 600;
+  const started = process.cpuUsage();
+  for (let i = 0; i < N; i++) {
+    const w = [64, 64, 70, 76][i % 4];
+    const body = crypto
+      .randomBytes([48, 120, 600, 1200][crypto.randomInt(4)] + crypto.randomInt(60))
+      .toString('base64');
+    const lines = body.match(new RegExp('.{1,' + w + '}', 'g'));
+    const k = kinds[crypto.randomInt(kinds.length)];
+    const name = names[i % names.length];
+    const pre = ['', 'some words before\n', 'run: cat key.pem\nResult: '][crypto.randomInt(3)];
+    const post = ['', '\nthen the next step runs fine.\n', ' and more text'][crypto.randomInt(3)];
+    const t = pre + F[name]([H('BEGIN', k)].concat(lines, [H('END', k)])) + post;
+    const size = 350 + crypto.randomInt(1500);
+    let at = crypto.randomInt(Math.min(size, t.length)) + 1;
+    const cuts = [0, at];
+    while (at < t.length) {
+      at += size;
+      cuts.push(Math.min(at, t.length));
+    }
+    for (let c = 0; c + 1 < cuts.length; c++) {
+      const part = t.slice(cuts[c], cuts[c + 1]);
+      if (!part) continue;
+      const o = convindex.embedInput(part, { remote: true }, { embedMaskPii: 'off' });
+      if (!o.clean) continue;
+      const flat = o.text.replace(/\\+\//g, '/');
+      let worst = 0;
+      for (const l of lines) {
+        for (let q = 0; q + MIN <= l.length; q++) {
+          if (!flat.includes(l.slice(q, q + MIN))) continue;
+          let n = MIN;
+          while (q + n < l.length && flat.includes(l.slice(q, q + n + 1))) n++;
+          worst = Math.max(worst, n);
+          q += n;
+        }
+      }
+      if (worst) {
+        leaks.push({ form: name, cut: c, of: cuts.length - 1, len: part.length, worst: worst });
+      }
+    }
+  }
+  const d = process.cpuUsage(started);
+  const secs = (d.user + d.system) / 1e6;
+  assert.strictEqual(leaks.length, 0, 'leaky chunks: ' + JSON.stringify(leaks.slice(0, 5)));
+  assert.ok(secs < 5, N + ' keys took ' + secs.toFixed(2) + ' s');
 });

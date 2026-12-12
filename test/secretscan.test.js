@@ -206,3 +206,121 @@ test('maskSecrets is idempotent, preserves PII, and covers existing secret shape
   assert.strictEqual(second.count, 0);
   assert.strictEqual(second.text, first.text);
 });
+
+// ---- redactLines: the linear parser must agree with the old line rule, on every generated line -----
+
+const OLD_LINE_RULE = /^(\s*[-*]?\s*)(["']?[A-Za-z0-9_.\-\[\]]+["']?)(\s*[:=]\s*)(.+?)(\s*,?\s*)$/;
+
+function oldRedactLines(text) {
+  let count = 0;
+  const lines = text.split('\n').map(function (line) {
+    const m = line.match(OLD_LINE_RULE);
+    if (!m) return line;
+    const key = m[2].replace(/^["']|["']$/g, '');
+    const rawVal = m[4];
+    if (secretscan.isCredentialKey(key) && !secretscan.isEnvRefOrEmpty(rawVal)) {
+      count++;
+      const q = /^["']/.test(rawVal) ? rawVal.slice(0, 1) : '';
+      return m[1] + m[2] + m[3] + q + secretscan.REDACTED + q + m[5];
+    }
+    return line;
+  });
+  return { text: lines.join('\n'), count: count };
+}
+
+test('redactLines agrees with the old line rule on a few thousand generated lines', function () {
+  const pieces = [
+    '',
+    ' ',
+    '  ',
+    '\t',
+    '\r',
+    ',',
+    ', ',
+    '"',
+    "'",
+    '-',
+    '*',
+    '- ',
+    '* ',
+    ':',
+    '=',
+    ': ',
+    ' = ',
+    'key',
+    'token',
+    'secret',
+    'password',
+    'apiKey',
+    'model',
+    'abc',
+    'x',
+    '0',
+    '.',
+    '_',
+    '[',
+    ']',
+    'a.b',
+    'x-y',
+    'value',
+    'v1.2.3',
+    'process.env.X',
+    '$FOO',
+    '<hidden>',
+    '\u00a0',
+    '\u2028',
+    '\u2029',
+    '\ufeff',
+  ];
+  const pick = () => pieces[Math.floor(Math.random() * pieces.length)];
+  const texts = [
+    'key: value',
+    'key = value',
+    'password: "abc"',
+    '- token: abc',
+    '* secret = xyz',
+    'apiKey = "a,b"',
+    '   ',
+    '\t\t',
+    '\r',
+    'key: value   ',
+    'key: value,  ',
+    'name: value,',
+    '  - password = "x"  ',
+    'password: value\r',
+    '---: x',
+    'key:=v',
+    'key =',
+    '=: value',
+  ];
+  for (let i = 0; i < 4000; i++) {
+    let line = '';
+    const n = 1 + Math.floor(Math.random() * 9);
+    for (let k = 0; k < n; k++) line += pick();
+    texts.push(line);
+  }
+  const text = texts.join('\n');
+  const expected = oldRedactLines(text);
+  const actual = secretscan.redactLines(text);
+  assert.strictEqual(actual.count, expected.count, 'count differs');
+  assert.strictEqual(actual.text, expected.text, 'text differs');
+});
+
+function bestMs(fn) {
+  let best = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const t0 = process.cpuUsage();
+    fn();
+    const d = process.cpuUsage(t0);
+    best = Math.min(best, (d.user + d.system) / 1000);
+  }
+  return best;
+}
+
+test('redactLines takes linear time on 60,000 blanks, tabs and carriage returns', function () {
+  for (const ch of [' ', '\t', '\r']) {
+    const text = ch.repeat(60000);
+    const ms = bestMs(() => secretscan.redactLines(text));
+    assert.ok(ms < 1000, JSON.stringify(ch) + ' x 60000 took ' + ms.toFixed(0) + ' ms');
+  }
+});
