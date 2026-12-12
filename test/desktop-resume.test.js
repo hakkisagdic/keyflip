@@ -8,7 +8,7 @@ import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { makeCtx, assertPrivateMode, homeEnv } from './helpers.js';
+import { makeCtx, assertPrivateMode, homeEnv, slow } from './helpers.js';
 import * as config from '../src/config.js';
 import * as dr from '../src/desktoprestart.js';
 
@@ -149,11 +149,9 @@ test('no record on a busy deferral, a failed quit, or desktop.resumeAfterSwitch=
 test('resume-pending: switching, ack one/both, 24 h expiry, and a damaged record', async function () {
   const ctx = makeCtx();
   const T = 20 * 3600 * 1000;
-  fs.writeFileSync(
-    resumePath(ctx),
-    JSON.stringify({ at: T, from: 'old', to: 'new', sessions: ['s1', 's2'] }),
-    { mode: 0o600 },
-  );
+  fs.writeFileSync(resumePath(ctx), JSON.stringify({ at: T, from: 'old', to: 'new', sessions: ['s1', 's2'] }), {
+    mode: 0o600,
+  });
   const before = dr.resumePending(ctx, { nowMs: T + 1000 });
   assert.deepStrictEqual(before.sessions, ['s1', 's2']);
   assert.strictEqual(before.switching, false);
@@ -164,18 +162,20 @@ test('resume-pending: switching, ack one/both, 24 h expiry, and a damaged record
   assert.deepStrictEqual(two.sessions, []);
   assert.strictEqual(fs.existsSync(resumePath(ctx)), false, 'the last ack removes the file');
 
-  fs.writeFileSync(
-    resumePath(ctx),
-    JSON.stringify({ at: T, from: 'old', to: 'new', sessions: ['s3'] }),
-    { mode: 0o600 },
-  );
+  fs.writeFileSync(resumePath(ctx), JSON.stringify({ at: T, from: 'old', to: 'new', sessions: ['s3'] }), {
+    mode: 0o600,
+  });
   dr.request(ctx, { kind: 'account', target: 'next' }, { nowMs: T + 1000 });
   const switching = dr.resumePending(ctx, { nowMs: T + 1000 });
   assert.strictEqual(switching.switching, true);
   assert.deepStrictEqual(switching.sessions, []);
   dr.clearPending(ctx);
 
-  assert.deepStrictEqual(dr.resumePending(ctx, { nowMs: T + 25 * 3600 * 1000 }).sessions, [], 'older than 24 h is gone');
+  assert.deepStrictEqual(
+    dr.resumePending(ctx, { nowMs: T + 25 * 3600 * 1000 }).sessions,
+    [],
+    'older than 24 h is gone',
+  );
   assert.strictEqual(fs.existsSync(resumePath(ctx)), false);
 
   fs.writeFileSync(resumePath(ctx), '{not json', { mode: 0o600 });
@@ -350,7 +350,7 @@ test('a busy detector answer with no ids still holds the restart back', async fu
   assert.strictEqual(fs.existsSync(resumePath(ctx)), false);
 });
 
-test('a second restart keeps the first record\'s unacked ids (merge, not replace)', function () {
+test("a second restart keeps the first record's unacked ids (merge, not replace)", function () {
   const ctx = makeCtx();
   const T = 10 * 3600 * 1000;
   dr.writeResumeRecord(ctx, { sessions: ['s1'], skipped: 1, from: 'a', to: 'b' }, { nowMs: T });
@@ -403,7 +403,7 @@ test('CLI: a plain read takes no claude-desktop lock and reports switching (FAB-
     });
     const read = spawnSync(process.execPath, [BIN, 'desktop', 'resume-pending', '--json'], {
       encoding: 'utf8',
-      timeout: 5000,
+      timeout: 20000 * slow(),
       env: homeEnv(home),
     });
     assert.strictEqual(read.status, 0, read.stderr);
