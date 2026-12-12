@@ -1,0 +1,465 @@
+// FAB-4800 slice 2: after a Desktop restart that interrupted working sessions, record their
+// Desktop session ids so a Claude Desktop scheduled task can offer to resume them. No test touches
+// the real app or the real config: every restart side effect is injected.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
+import { makeCtx, assertPrivateMode, homeEnv, slow } from './helpers.js';
+import * as config from '../src/config.js';
+import * as dr from '../src/desktoprestart.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
+
+function resumePath(ctx) {
+  return path.join(ctx.configDir, 'desktop-resume.json');
+}
+
+function fakeApp(opts) {
+  opts = opts || {};
+  const log = [];
+  let running = opts.running !== false;
+  return {
+    log: log,
+    deps: {
+      isRunning: () => running,
+      quit: () => {
+        log.push('quit');
+        running = false;
+      },
+      open: () => {
+        log.push('open');
+        running = true;
+      },
+      notify: async () => {},
+      detector: {
+        name: 'fake',
+        check: () =>
+          opts.busy
+            ? { busy: true, reason: 'a session is working', sessions: opts.sessions || [], skipped: opts.skipped || 0 }
+            : { busy: false, reason: 'idle', sessions: [], skipped: 0 },
+      },
+      kinds: {
+        account: (ctx, target) => {
+          log.push('apply:' + target);
+          return { ok: true };
+        },
+      },
+      waitMs: 20,
+      pollMs: 2,
+      tickMs: 1,
+      sleep: async () => {},
+    },
+  };
+}
+
+function sessionFile(ctx, pid, body) {
+  const dir = path.join(ctx.home, '.claude', 'sessions');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, pid + '.json'), JSON.stringify(Object.assign({ pid: pid }, body)));
+}
+
+function ledgerEvents(ctx) {
+  const dir = path.join(ctx.configDir, 'ledger');
+  let files = [];
+  try {
+    files = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  files
+    .filter((f) => f.endsWith('.jsonl'))
+    .forEach((f) => {
+      fs.readFileSync(path.join(dir, f), 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .forEach((line) => {
+          try {
+            out.push(JSON.parse(line));
+          } catch {
+            /* ignore */
+          }
+        });
+    });
+  return out;
+}
+
+test('a legacy restart records the busy session ids it interrupted, once, mode 0600', async function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const T = 10 * 3600 * 1000;
+  dr.request(ctx, { kind: 'account', target: 'gmail', exhausted: true }, { nowMs: T });
+  const a = fakeApp({
+    busy: true,
+    sessions: ['sess-a', 'sess-b', 'sess-a'],
+    skipped: 1,
+  });
+  const deps = Object.assign({}, a.deps, { nowMs: T, desktopAccount: () => 'old' });
+  assert.strictEqual((await dr.processPending(ctx, deps)).state, 'deferred');
+  const done = await dr.processPending(ctx, Object.assign({}, deps, { nowMs: T + 4 * 60 * 1000 }));
+  assert.strictEqual(done.state, 'restarted');
+  const p = resumePath(ctx);
+  assertPrivateMode(p, 'desktop resume record');
+  const rec = JSON.parse(fs.readFileSync(p, 'utf8'));
+  assert.deepStrictEqual(rec.sessions, ['sess-a', 'sess-b'], 'deduped ids; a busy session without an id is skipped');
+  assert.strictEqual(rec.skipped, 1, 'a busy session without hostSessionId is counted, not listed');
+  assert.strictEqual(rec.from, 'old');
+  assert.strictEqual(rec.to, 'gmail');
+  assert.strictEqual(rec.at, T + 4 * 60 * 1000);
+  const events = ledgerEvents(ctx).filter((e) => e.kind === 'desktop.resume-pending');
+  assert.strictEqual(events.length, 1, 'one ledger event per record');
+  assert.strictEqual(events[0].account, 'gmail');
+});
+
+test('no record on a busy deferral, a failed quit, or desktop.resumeAfterSwitch=false', async function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const T = 10 * 3600 * 1000;
+  dr.request(ctx, { kind: 'account', target: 'gmail' }, { nowMs: T });
+  const busy = fakeApp({ busy: true, sessions: ['s1'] });
+  assert.strictEqual(
+    (await dr.processPending(ctx, Object.assign({}, busy.deps, { nowMs: T, maxAgeMs: 0 }))).state,
+    'deferred',
+  );
+  assert.strictEqual(fs.existsSync(resumePath(ctx)), false, 'a deferral records nothing');
+
+  dr.request(ctx, { kind: 'account', target: 'gmail', exhausted: true }, { nowMs: T });
+  const stuck = fakeApp();
+  stuck.deps.quit = () => {};
+  assert.strictEqual(
+    (await dr.processPending(ctx, Object.assign({}, stuck.deps, { nowMs: T + 4 * 60 * 1000 }))).state,
+    'quit-failed',
+  );
+  assert.strictEqual(fs.existsSync(resumePath(ctx)), false, 'a failed quit records nothing');
+
+  config.set(ctx, 'desktop.resumeAfterSwitch', false);
+  const ok = fakeApp({ busy: true, sessions: ['s2'] });
+  dr.request(ctx, { kind: 'account', target: 'gmail', exhausted: true }, { nowMs: T });
+  assert.strictEqual((await dr.processPending(ctx, Object.assign({}, ok.deps, { nowMs: T }))).state, 'deferred');
+  assert.strictEqual(
+    (await dr.processPending(ctx, Object.assign({}, ok.deps, { nowMs: T + 4 * 60 * 1000 }))).state,
+    'restarted',
+  );
+  assert.strictEqual(fs.existsSync(resumePath(ctx)), false, 'the switch is off: nothing is written');
+});
+
+test('resume-pending: switching, ack one/both, 24 h expiry, and a damaged record', async function () {
+  const ctx = makeCtx();
+  const T = 20 * 3600 * 1000;
+  fs.writeFileSync(resumePath(ctx), JSON.stringify({ at: T, from: 'old', to: 'new', sessions: ['s1', 's2'] }), {
+    mode: 0o600,
+  });
+  const before = dr.resumePending(ctx, { nowMs: T + 1000 });
+  assert.deepStrictEqual(before.sessions, ['s1', 's2']);
+  assert.strictEqual(before.switching, false);
+
+  const one = dr.resumePending(ctx, { nowMs: T + 1000, ack: ['s1'] });
+  assert.deepStrictEqual(one.sessions, ['s2']);
+  const two = dr.resumePending(ctx, { nowMs: T + 1000, ack: ['s2'] });
+  assert.deepStrictEqual(two.sessions, []);
+  assert.strictEqual(fs.existsSync(resumePath(ctx)), false, 'the last ack removes the file');
+
+  fs.writeFileSync(resumePath(ctx), JSON.stringify({ at: T, from: 'old', to: 'new', sessions: ['s3'] }), {
+    mode: 0o600,
+  });
+  dr.request(ctx, { kind: 'account', target: 'next' }, { nowMs: T + 1000 });
+  const switching = dr.resumePending(ctx, { nowMs: T + 1000 });
+  assert.strictEqual(switching.switching, true);
+  assert.deepStrictEqual(switching.sessions, []);
+  dr.clearPending(ctx);
+
+  assert.deepStrictEqual(
+    dr.resumePending(ctx, { nowMs: T + 25 * 3600 * 1000 }).sessions,
+    [],
+    'older than 24 h is gone',
+  );
+  assert.strictEqual(fs.existsSync(resumePath(ctx)), false);
+
+  fs.writeFileSync(resumePath(ctx), '{not json', { mode: 0o600 });
+  assert.strictEqual(dr.resumePending(ctx, { nowMs: T }).damaged, true);
+});
+
+test('the journaled agent restart records ids captured at its turn edge', async function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const T = 10 * 3600 * 1000;
+  let running = true;
+  let current = 'old';
+  dr.request(
+    ctx,
+    { kind: 'account', target: 'gmail', reason: 'manual', source: dr.DESKTOP_MANUAL_SOURCE },
+    { nowMs: T },
+  );
+  const r = await dr.processPending(ctx, {
+    isRunning: () => running,
+    quit: async () => {
+      running = false;
+      return { result: 'closed' };
+    },
+    open: () => {
+      running = true;
+    },
+    notify: async () => {},
+    hasDesktopLogin: () => true,
+    desktopAccount: () => current,
+    kinds: {
+      account: (c, target) => {
+        current = target;
+        return { ok: true };
+      },
+    },
+    sessions: async () => [
+      { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 'agent-a', pid: 1 },
+      { entrypoint: 'claude-desktop', status: 'waiting', hostSessionId: 'agent-b', pid: 2 },
+      { entrypoint: 'claude-desktop', status: 'idle', hostSessionId: 'idle-one', pid: 3 },
+      { entrypoint: 'cli', status: 'busy', hostSessionId: 'cli-one', pid: 4 },
+    ],
+    nowMs: T,
+    turnWaitSeconds: 0,
+    gate: false,
+    waitMs: 20,
+    pollMs: 2,
+  });
+  assert.strictEqual(r.state, 'restarted');
+  const rec = JSON.parse(fs.readFileSync(resumePath(ctx), 'utf8'));
+  assert.deepStrictEqual(rec.sessions, ['agent-a', 'agent-b']);
+  assert.strictEqual(rec.from, 'old');
+  assert.strictEqual(rec.to, 'gmail');
+});
+
+function appDataSession(ctx, hostId, body) {
+  const dir = path.join(ctx.appDataDir, 'claude-code-sessions', 'acct', 'org');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, hostId + '.json'), JSON.stringify(body || {}));
+}
+
+test('scheduled-task runs do not count as busy; a normal busy session still does', function () {
+  const nameCtx = makeCtx();
+  sessionFile(nameCtx, 201, {
+    entrypoint: 'claude-desktop',
+    status: 'busy',
+    name: 'keyflip-desktop-resume',
+    hostSessionId: 'task-name',
+  });
+  assert.strictEqual(
+    dr.sessionsDetector({ pidAlive: () => true }).check(nameCtx).busy,
+    false,
+    'no scheduled-task record: the ignored task name still works as a fallback',
+  );
+
+  const taskCtx = makeCtx({ appDataDir: true });
+  sessionFile(taskCtx, 202, {
+    entrypoint: 'claude-desktop',
+    status: 'busy',
+    hostSessionId: 'task-record',
+  });
+  appDataSession(taskCtx, 'task-record', { scheduledTaskId: 'sched-1' });
+  assert.strictEqual(
+    dr.sessionsDetector({ pidAlive: () => true }).check(taskCtx).busy,
+    false,
+    'a scheduledTaskId copy marks a task run',
+  );
+
+  const continuedCtx = makeCtx({ appDataDir: true });
+  sessionFile(continuedCtx, 203, {
+    entrypoint: 'claude-desktop',
+    status: 'busy',
+    name: 'normal work',
+    hostSessionId: 'cont-1',
+  });
+  appDataSession(continuedCtx, 'cont-1', { scheduledTaskId: 'sched-2', scheduledRunContinued: true });
+  const continued = dr.sessionsDetector({ pidAlive: () => true }).check(continuedCtx);
+  assert.strictEqual(continued.busy, true, 'a continued scheduled run is normal work');
+  assert.deepStrictEqual(continued.sessions, ['cont-1']);
+
+  const busyCtx = makeCtx();
+  sessionFile(busyCtx, 204, {
+    entrypoint: 'claude-desktop',
+    status: 'busy',
+    name: 'normal work',
+    sessionId: 'cli-id-never-recorded',
+    hostSessionId: 'normal-1',
+  });
+  const r = dr.sessionsDetector({ pidAlive: () => true }).check(busyCtx);
+  assert.strictEqual(r.busy, true, 'a normal busy session still holds the restart back');
+  assert.deepStrictEqual(r.sessions, ['normal-1'], 'only hostSessionId is recorded, never sessionId');
+
+  const noIdCtx = makeCtx();
+  sessionFile(noIdCtx, 205, { entrypoint: 'claude-desktop', status: 'busy', name: 'no id' });
+  const noId = dr.sessionsDetector({ pidAlive: () => true }).check(noIdCtx);
+  assert.strictEqual(noId.busy, true);
+  assert.deepStrictEqual(noId.sessions, []);
+  assert.strictEqual(noId.skipped, 1, 'a busy session without hostSessionId is counted as skipped');
+});
+
+test('with a session record, a continued scheduled run is busy whatever its name (FAB-4800)', function () {
+  const ctx = makeCtx({ appDataDir: true });
+  sessionFile(ctx, 301, {
+    entrypoint: 'claude-desktop',
+    status: 'busy',
+    name: 'keyflip-desktop-resume',
+    hostSessionId: 'cont-name',
+  });
+  appDataSession(ctx, 'cont-name', { scheduledTaskId: 'sched-3', scheduledRunContinued: true });
+  const r = dr.sessionsDetector({ pidAlive: () => true }).check(ctx);
+  assert.strictEqual(r.busy, true, 'the record decides: a continued run is busy even with the ignored name');
+  assert.deepStrictEqual(r.sessions, ['cont-name']);
+});
+
+test('a busy detector answer with no ids still holds the restart back', async function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const T = 10 * 3600 * 1000;
+  let running = true;
+  let current = 'old';
+  dr.request(
+    ctx,
+    { kind: 'account', target: 'gmail', reason: 'manual', source: dr.DESKTOP_MANUAL_SOURCE },
+    { nowMs: T },
+  );
+  const r = await dr.processPending(ctx, {
+    isRunning: () => running,
+    quit: async () => {
+      running = false;
+      return { result: 'closed' };
+    },
+    open: () => {
+      running = true;
+    },
+    notify: async () => {},
+    hasDesktopLogin: () => true,
+    desktopAccount: () => current,
+    kinds: {
+      account: (c, target) => {
+        current = target;
+        return { ok: true };
+      },
+    },
+    detector: {
+      name: 'fake',
+      check: () => ({ busy: true, reason: 'two sessions are working', sessions: [], skipped: 2 }),
+    },
+    nowMs: T,
+    turnWaitSeconds: 3600,
+    gate: false,
+    waitMs: 20,
+    pollMs: 2,
+  });
+  assert.strictEqual(r.state, 'deferred', 'a busy verdict without ids must never look idle');
+  assert.strictEqual(fs.existsSync(resumePath(ctx)), false);
+});
+
+test("a second restart keeps the first record's unacked ids (merge, not replace)", function () {
+  const ctx = makeCtx();
+  const T = 10 * 3600 * 1000;
+  dr.writeResumeRecord(ctx, { sessions: ['s1'], skipped: 1, from: 'a', to: 'b' }, { nowMs: T });
+  dr.writeResumeRecord(ctx, { sessions: ['s2', 's1'], skipped: 2, from: 'b', to: 'c' }, { nowMs: T + 3600 * 1000 });
+  const rec = JSON.parse(fs.readFileSync(resumePath(ctx), 'utf8'));
+  assert.deepStrictEqual(rec.sessions, ['s1', 's2'], 'the live union keeps the unacked first-restart id');
+  assert.strictEqual(rec.skipped, 3, 'skipped counts from both restarts are summed');
+  assert.strictEqual(rec.from, 'b');
+  assert.strictEqual(rec.to, 'c');
+  assert.strictEqual(rec.at, T + 3600 * 1000);
+});
+
+test('a damaged record and a failed ack write are reported, never hidden as no sessions', function () {
+  const ctx = makeCtx();
+  const T = 10 * 3600 * 1000;
+  fs.mkdirSync(resumePath(ctx));
+  assert.strictEqual(dr.resumePending(ctx, { nowMs: T }).damaged, true, 'a non-ENOENT read error is damage');
+  fs.rmdirSync(resumePath(ctx));
+
+  dr.writeResumeRecord(ctx, { sessions: ['s1', 's2'], to: 'b' }, { nowMs: T });
+  fs.chmodSync(ctx.configDir, 0o500);
+  try {
+    const r = dr.resumePending(ctx, { ack: ['s1'], nowMs: T + 1000 });
+    assert.match(String(r.error), /ack/i, 'a failed ack write is an error');
+  } finally {
+    fs.chmodSync(ctx.configDir, 0o700);
+  }
+  const rec = JSON.parse(fs.readFileSync(resumePath(ctx), 'utf8'));
+  assert.deepStrictEqual(rec.sessions, ['s1', 's2'], 'the unacked record still holds both ids');
+});
+
+test('CLI: a plain read takes no claude-desktop lock and reports switching (FAB-4800)', function () {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-resume-lock-'));
+  const cfgDir = path.join(home, '.config', 'keyflip');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const lock = path.join(cfgDir, '.lock-claude-desktop');
+  try {
+    fs.writeFileSync(
+      path.join(cfgDir, 'desktop-resume.json'),
+      JSON.stringify({ at: Date.now(), from: 'a', to: 'b', sessions: ['s1'] }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      path.join(cfgDir, '.desktop-restart.json'),
+      JSON.stringify({ actions: [{ kind: 'account', target: 'b' }], since: Date.now() }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now(), token: 'test-held' }), {
+      mode: 0o600,
+    });
+    const read = spawnSync(process.execPath, [BIN, 'desktop', 'resume-pending', '--json'], {
+      encoding: 'utf8',
+      timeout: 20000 * slow(),
+      env: homeEnv(home),
+    });
+    assert.strictEqual(read.status, 0, read.stderr);
+    assert.strictEqual(JSON.parse(read.stdout).switching, true, 'a switch holding the lock is not a lock error');
+    assert.ok(fs.existsSync(lock), 'a read never takes or releases the switch lock');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('CLI: --ack with no id and any unknown option or word are usage errors with exit 1 (FAB-4800)', function () {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-resume-use-'));
+  fs.mkdirSync(path.join(home, '.config', 'keyflip'), { recursive: true });
+  try {
+    const cases = [
+      ['desktop', 'resume-pending', '--ack'],
+      ['desktop', 'resume-pending', '--ack', '--json'],
+      ['desktop', 'resume-pending', '--bogus'],
+      ['desktop', 'resume-pending', 'extra'],
+    ];
+    for (const args of cases) {
+      const r = spawnSync(process.execPath, [BIN].concat(args), { encoding: 'utf8', env: homeEnv(home) });
+      assert.strictEqual(r.status, 1, args.join(' ') + ' — ' + r.stderr);
+      assert.match(r.stderr, /usage:/, args.join(' ') + ' names the usage');
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('CLI: resume-pending --json reports the record and exits 1 on a damaged file', function () {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-resume-'));
+  const cfgDir = path.join(home, '.config', 'keyflip');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const file = path.join(cfgDir, 'desktop-resume.json');
+  try {
+    fs.writeFileSync(file, JSON.stringify({ at: Date.now(), from: 'a', to: 'b', sessions: ['s1'] }), {
+      mode: 0o600,
+    });
+    const ok = spawnSync(process.execPath, [BIN, 'desktop', 'resume-pending', '--json'], {
+      encoding: 'utf8',
+      env: homeEnv(home),
+    });
+    assert.strictEqual(ok.status, 0, ok.stderr);
+    const out = JSON.parse(ok.stdout);
+    assert.strictEqual(out.switching, false);
+    assert.deepStrictEqual(out.sessions, ['s1']);
+
+    fs.writeFileSync(file, '{broken', { mode: 0o600 });
+    const bad = spawnSync(process.execPath, [BIN, 'desktop', 'resume-pending', '--json'], {
+      encoding: 'utf8',
+      env: homeEnv(home),
+    });
+    assert.strictEqual(bad.status, 1, 'a damaged record is an error');
+    assert.match(bad.stdout, /error/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -325,7 +325,9 @@ function usage() {
     '  keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   record a manual/UI quota reading',
   );
   print('  keyflip pools [--json]         every quota pool on the machine in one reading (incl. Copilot, parked)');
-  print('  keyflip pools --burn-risk [--json]   only the resetting pools that are on course to reset unused (pace alarm)');
+  print(
+    '  keyflip pools --burn-risk [--json]   only the resetting pools that are on course to reset unused (pace alarm)',
+  );
   print('  keyflip pools parked [--json]  read only parked.json (no readers, no network)');
   print(
     '  keyflip pools park <key> (--until <iso> | --detect) [--reason <text>] --by <who>   mark an exhausted pool parked',
@@ -7150,9 +7152,7 @@ async function cmdLauncher(ctx, rest) {
     } else if (String(a).indexOf('--group=') === 0) {
       group = String(a).slice(8);
     } else {
-      return fail(
-        "unknown option '" + a + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]",
-      );
+      return fail("unknown option '" + a + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]");
     }
   }
 
@@ -9212,6 +9212,64 @@ async function cmdHook(ctx, rest) {
     return;
   }
   return fail('usage: keyflip hook <desktop-notice | install --desktop-notice | uninstall --desktop-notice>');
+}
+
+// `keyflip desktop resume-pending [--json] [--ack <id>...]` — the record a Desktop scheduled task
+// reads after a restart for an exhausted account. It never sends a message itself and never wakes a
+// session; it only reports the ids and marks the ones the task delivered as acked.
+// Parse the only options resume-pending has. -> { acks } | { error }; no side effect, so the
+// dispatcher can reject a usage error before it takes the lock (a failed command must not commit).
+function parseDesktopResumeArgs(rest) {
+  const acks = [];
+  for (let i = 1; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === '--ack') {
+      let got = 0;
+      while (i + 1 < rest.length && rest[i + 1][0] !== '-') {
+        acks.push(rest[++i]);
+        got++;
+      }
+      if (!got) return { error: '--ack needs a session id' };
+    } else if (a.indexOf('--ack=') === 0) {
+      const id = a.slice('--ack='.length);
+      if (!id) return { error: '--ack needs a session id' };
+      acks.push(id);
+    } else {
+      return { error: 'unknown option or argument: ' + a };
+    }
+  }
+  return { acks: acks };
+}
+
+function cmdDesktopResumePending(ctx, rest, parsed) {
+  if (!parsed) parsed = parseDesktopResumeArgs(rest);
+  if (parsed.error) return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
+  const r = _desktoprestart.resumePending(ctx, { ack: parsed.acks });
+  if (r && r.damaged) return fail('the desktop resume record is damaged; remove desktop-resume.json to start clean');
+  if (r && r.error) return fail(r.error);
+  if (JSON_MODE) {
+    jsonOut(r);
+    return;
+  }
+  if (r.switching) {
+    print('A Desktop switch is still in progress; nothing to resume yet.');
+    return;
+  }
+  if (!r.sessions || !r.sessions.length) {
+    print('No Desktop sessions are waiting to be resumed.');
+    return;
+  }
+  print(
+    'Desktop sessions interrupted by the switch to ' +
+      (r.to || 'another account') +
+      ' (from ' +
+      (r.from || 'unknown') +
+      '):',
+  );
+  r.sessions.forEach(function (id) {
+    print('  ' + id);
+  });
+  if (r.skipped) print('  (' + r.skipped + ' working session(s) had no host session id and could not be listed)');
 }
 
 async function cmdAgent(ctx, rest) {
@@ -11318,7 +11376,13 @@ async function cmdConv(ctx, rest) {
           ')' +
           actionHint +
           '; use --hybrid or --lexical while migration runs.';
-        return { fail: msg, warn: msg.replace('; use --hybrid or --lexical while migration runs.', '; hybrid ranks lexically until vectors are migrated.') };
+        return {
+          fail: msg,
+          warn: msg.replace(
+            '; use --hybrid or --lexical while migration runs.',
+            '; hybrid ranks lexically until vectors are migrated.',
+          ),
+        };
       }
       return {
         fail: 'no embeddings yet — run `keyflip conv index --embed` (local Ollama by default), or use --lexical.',
@@ -21018,6 +21082,23 @@ async function dispatch(ctx, cmd, rest) {
           'claude-desktop',
         );
       case 'desktop':
+        if (rest[0] === 'resume-pending') {
+          // A plain read takes no lock: a switch that holds it must answer `switching: true`, not a
+          // lock error, and a read must not make a config commit. Only --ack mutates, so only it locks;
+          // a usage error is rejected before either path so it never takes the lock or commits config.
+          const parsed = parseDesktopResumeArgs(rest);
+          if (parsed.error) return cmdDesktopResumePending(ctx, rest, parsed);
+          if (parsed.acks.length) {
+            return withLock(
+              ctx,
+              function () {
+                return cmdDesktopResumePending(ctx, rest, parsed);
+              },
+              'claude-desktop',
+            );
+          }
+          return cmdDesktopResumePending(ctx, rest, parsed);
+        }
         if (rest[0] === 'gateway-experimental') {
           return withLock(
             ctx,
@@ -21027,7 +21108,9 @@ async function dispatch(ctx, cmd, rest) {
             'claude-desktop',
           );
         }
-        return fail('usage: keyflip desktop gateway-experimental <provider>');
+        return fail(
+          'usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>',
+        );
       case 'sync':
         return cmdSync(ctx, rest);
       case 'group':
