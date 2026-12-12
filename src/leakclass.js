@@ -88,9 +88,14 @@ function chunkAt(index, line) {
 }
 
 /**
+ * A classified finding: names and shapes only, never a value.
+ * @typedef {{ ruleId: string, chunkId?: string, keyName: string | null, shape: string, nearMarker: boolean }} SafeFinding
+ */
+
+/**
  * Safe, aggregated finding list: one row per distinct (rule, chunk, key, shape, marker) with a count.
- * @param {Array<object>} rows - classifyFinding results plus chunkId.
- * @returns {Array<object>} rows sorted for stable output.
+ * @param {SafeFinding[]} rows - classifyFinding results plus chunkId.
+ * @returns {(SafeFinding & { count: number })[]} rows sorted for stable output.
  */
 function summarize(rows) {
   const map = new Map();

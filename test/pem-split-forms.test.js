@@ -29,8 +29,21 @@ const FORMS = {
   'numbered tab': { sep: '\n', pre: (i) => String(i + 2).padStart(6) + '\t' },
   'numbered colon': { sep: '\n', pre: (i) => i + 2 + ': ' },
   'numbered pipe': { sep: '\n', pre: (i) => i + 2 + '|' },
+  'numbered arrow': { sep: '\n', pre: (i) => String(i + 2).padStart(6) + '\u2192', last: true },
+  'numbered colon, END line too': { sep: '\n', pre: (i) => i + 2 + ':', last: true },
+  'grep output (file:line:)': { sep: '\n', pre: (i) => 'conf/id_fake:' + (i + 2) + ':', last: true },
+  'grep output (file:)': { sep: '\n', pre: () => 'conf/id_fake:', last: true },
+  'commented (#)': { sep: '\n', pre: () => '# ', last: true },
+  'commented (//)': { sep: '\n', pre: () => '// ', last: true },
+  'commented ( * )': { sep: '\n', pre: () => ' * ', last: true },
+  'diff removed (-)': { sep: '\n', pre: () => '-', last: true },
+  'nested JSON escape': { sep: '\\\\\\\\n', open: '"', close: '"' },
+  'newlines turned into spaces': { sep: ' ' },
   'string concatenation': { sep: '\n', pre: () => '  "', post: () => '" +' },
 };
+
+// `last`: the END line carries the same decoration as the body lines.
+const endPre = (form, i) => (form.last && form.pre ? form.pre(i) : '');
 
 function render(form, lines) {
   const decorated = lines.map((l, i) => (form.pre ? form.pre(i) : '') + l + (form.post ? form.post(i) : ''));
@@ -51,7 +64,14 @@ for (const [name, form] of Object.entries(FORMS)) {
 
   test('tail-only chunk is masked, no body piece survives: ' + name, () => {
     const lines = bodyLines();
-    const t = (form.open || '') + render(form, lines) + form.sep + pem('END') + (form.close || '') + ' done';
+    const t =
+      (form.open || '') +
+      render(form, lines) +
+      form.sep +
+      endPre(form, lines.length) +
+      pem('END') +
+      (form.close || '') +
+      ' done';
     const r = secretscan.maskSecrets(t);
     for (const l of lines) assert.ok(!r.text.includes(l), 'body piece survived: ' + l.length);
     assert.ok(r.text.includes('[REDACTED:secret]'));
@@ -169,4 +189,35 @@ test('ordinary values are not flagged by the wide assignment rule', () => {
     assert.deepStrictEqual(secretscan.scanLabeled(line), [], line);
     assert.strictEqual(secretscan.maskSecrets(line).count, 0, line);
   }
+});
+
+test('an upper-case or mixed-case name is masked like a lower-case one', () => {
+  const value = ['Fa7k', 'Qz92', 'mW4x', 'Lp'].join(''); // 14 characters, below the older rule's 16
+  for (const name of ['secret', 'SECRET', 'Secret', 'DB_PASSWORD', 'API_KEY', 'TOKEN']) {
+    const t = name + '=' + value;
+    assert.ok(!secretscan.maskSecrets(t).text.includes(value), name);
+    assert.ok(secretscan.scanLabeled(t).length > 0, name);
+    assert.strictEqual(convscrub.residualCheck(t).clean, false, name);
+  }
+});
+
+test('body runs that share a line with other text are masked, the other text stays', () => {
+  const [a, b, c] = [0, 1, 2].map(() => crypto.randomBytes(48).toString('base64'));
+  const short = crypto.randomBytes(7).toString('base64');
+  const tails = [
+    'some words ' + [a, b, c, short].join(' ') + ' ' + pem('END'),
+    'some words ' + [a, b, c].join('\n') + '\n' + pem('END'),
+    'some words ' + a + '\n' + b + '\n' + c + '\n' + short + '\n' + pem('END'),
+  ];
+  const heads = [
+    pem('BEGIN') + ' ' + [a, b, c].join(' ') + ' some words',
+    pem('BEGIN') + '\n' + [a, b].join('\n') + '\n' + c + ' some words',
+  ];
+  for (const t of tails.concat(heads)) {
+    const r = secretscan.maskSecrets(t).text;
+    for (const x of [a, b, c, short]) assert.ok(!r.includes(x), 'body piece survived');
+    assert.ok(r.includes('some words'));
+  }
+  const prose = 'a sentence that ends right before it ' + pem('END');
+  assert.ok(secretscan.maskSecrets(prose).text.startsWith('a sentence that ends right before it'));
 });

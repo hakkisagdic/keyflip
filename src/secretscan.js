@@ -28,7 +28,7 @@
 const REDACTED = '«keyflip_redacted»';
 const SECRET_MARKER = '[REDACTED:secret]';
 /** @type {number} */
-const PATTERN_VERSION = 4; // Bump whenever SECRET_PATTERNS changes.
+const PATTERN_VERSION = 5; // Bump whenever SECRET_PATTERNS changes.
 
 /**
  * Build a case-insensitive regex fragment using character classes so callers that compile
@@ -165,16 +165,28 @@ const GENERIC_API_KEY_RE = new RegExp(
 // ---- PEM fragments (FAB-4806) -------------------------------------------------------------------
 // A private key can be cut by a chunk boundary, so one chunk holds only the BEGIN header plus the first body lines, and
 // another only the last body lines plus the END line. The body then appears in the forms transcripts and tool output
-// give it: real newlines, escaped newlines (\n, \r\n, \\n), indented, quoted (`> `), diff (`+`, ` `), numbered
-// (`  2\t`, `2:`, `2|`) and string-concatenated lines. Everything here is a single linear walk: find the header lines,
+// give it: real newlines, escaped newlines (\n, \r\n, and nested JSON escapes of them), lines flattened to spaces,
+// indented, quoted (`> `), diff (`+`, `-`, ` `), commented (`#`, `//`, ` * `), numbered (`  2\t`, `2:`, `2|`, `  2→`),
+// grep output (`file:2:`) and string-concatenated lines. Everything here is a single linear walk: find the header lines,
 // then walk over body pieces within PEM_WINDOW characters; nothing rescans text it already walked.
 const NEVER_MATCHES = /(?!)/;
 const PEM_WINDOW = 32768;
 const PEM_HEADER_RE = /-----(BEGIN|END) (?:[A-Z0-9]+ ){0,4}PRIVATE KEY-----/g;
-const PEM_SEP_RE = /(?:\\{1,2}r)?\\{1,2}n|\r?\n|\r/g;
-const PEM_LINE_RE =
-  /^[ \t]*(?:[>|-][ \t]*)*\+?[ \t]*(?:\d{1,6}[ \t]*[:|\t][ \t]*)?["'`]?([A-Za-z0-9+/]+={0,2})(["'`]?[ \t]*[+,;]?[ \t]*\\?)$/;
-const PEM_DECOR_RE = /^[ \t>|+"'`,;\\-]*$/;
+const PEM_SEP_RE = /(?:\\{1,8}r)?\\{1,8}n|\r?\n|\r/g;
+// What can stand before a body line: comment, quote and diff marks, then `file:` and a line number, then marks again.
+const PEM_MARKS = '(?:(?://|#{1,6}|[*>|+-])[ \\t]*){0,8}';
+const PEM_PREFIX =
+  '^[ \\t]*' + PEM_MARKS + '(?:[^\\s:]{1,200}:)?(?:\\d{1,6}[ \\t]*[:|\\t\u2192-][ \\t]*)?' + PEM_MARKS + '["\'`]?';
+const PEM_SUFFIX = '(["\'`]?[ \\t]*[+,;]?[ \\t]*\\\\{0,8})$';
+const PEM_LINE_RE = new RegExp(PEM_PREFIX + '([A-Za-z0-9+/]+={0,2})' + PEM_SUFFIX);
+// A whole body on one line, its newlines turned into spaces.
+const PEM_SPACED_RE = new RegExp(PEM_PREFIX + '((?:[A-Za-z0-9+/]{16,}[ \\t]+)+[A-Za-z0-9+/]+={0,2})' + PEM_SUFFIX);
+const PEM_DECOR_RE = new RegExp(PEM_PREFIX + '[ \\t>|+"\'`,;\\\\#*-]*$');
+// Body runs at the start of a line that goes on with other text.
+const PEM_LEAD_RE = new RegExp(PEM_PREFIX + '[A-Za-z0-9+/]{40,}={0,2}(?:[ \\t]+[A-Za-z0-9+/]{40,}={0,2})*');
+// Three body lines in a row on one line, with other text around them.
+const PEM_SPACED_RUN_RE =
+  /(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{56,76}={0,2}[ \t]+){2}[A-Za-z0-9+/]{56,76}(?![A-Za-z0-9+/])/;
 const PEM_HEAD_LINE_RE = /^[ \t]*(?:Proc-Type|DEK-Info):/i;
 
 /**
@@ -196,21 +208,66 @@ function pemSegments(win) {
 }
 
 /**
- * Classify one segment: a base64 body piece (with its length and where the piece starts and ends in the segment),
- * a decoration-only or empty line, or something else (null).
+ * Classify one segment: a base64 body piece (the length of its first run, where the piece starts and ends in the
+ * segment, and how many of its runs are 56 to 76 characters long), a decoration-only or empty line, or something else
+ * (null).
  * @param {string} s - The segment text.
- * @returns {{ piece: boolean, len?: number, trim?: number, end?: number } | null}
+ * @returns {{ piece: boolean, len?: number, trim?: number, end?: number, full?: number } | null}
  */
 function pemClassify(s) {
   if (PEM_DECOR_RE.test(s)) return { piece: false };
-  const m = PEM_LINE_RE.exec(s);
+  const m = PEM_LINE_RE.exec(s) || PEM_SPACED_RE.exec(s);
   if (!m) return null;
   let trim = 0;
   while (trim < s.length && (s[trim] === ' ' || s[trim] === '\t')) trim++;
-  return { piece: true, len: m[1].length, trim: trim, end: s.length - m[2].length };
+  const tokens = m[1].split(/[ \t]+/);
+  return {
+    piece: true,
+    len: tokens[0].length,
+    trim: trim,
+    end: s.length - m[2].length,
+    full: tokens.filter((x) => x.length >= 56 && x.length <= 76).length,
+  };
 }
 
-const PEM_ESC_SEP_RE = /(?:\\{1,2}r)?\\{1,2}n/y;
+/**
+ * Where the body runs at the end of a line start, when other text stands before them on that line. The last run may be
+ * short (a key's last line); the ones before it need 40 characters or more, so ordinary words never count.
+ * @param {string} t - Text.
+ * @param {number} lo - Start of the line.
+ * @param {number} end - Exclusive end of the line.
+ * @returns {number} The start index, or -1 when the line does not end in body runs.
+ */
+function pemTrailStart(t, lo, end) {
+  const isBody = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 47 && c <= 57) || c === 43 || c === 61; // A-Z a-z / 0-9 + =
+  let found = -1;
+  let i = end;
+  for (;;) {
+    while (i > lo && (t.charCodeAt(i - 1) === 32 || t.charCodeAt(i - 1) === 9)) i--;
+    let j = i;
+    while (j > lo && isBody(t.charCodeAt(j - 1))) j--;
+    if (i - j >= 40) found = j;
+    else if (i === j || found >= 0 || i !== pemTrimEnd(t, lo, end)) return found;
+    if (j === lo) return found;
+    const before = t.charCodeAt(j - 1);
+    if (before !== 32 && before !== 9) return found;
+    i = j;
+  }
+}
+
+/**
+ * `end` without the spaces and tabs before it.
+ * @param {string} t - Text.
+ * @param {number} lo - Lowest index.
+ * @param {number} end - Exclusive end.
+ * @returns {number}
+ */
+function pemTrimEnd(t, lo, end) {
+  while (end > lo && (t.charCodeAt(end - 1) === 32 || t.charCodeAt(end - 1) === 9)) end--;
+  return end;
+}
+
+const PEM_ESC_SEP_RE = /(?:\\{1,8}r)?\\{1,8}n/y;
 
 /**
  * First line separator (real or escaped newline) at or after `pos` and before `limit`.
@@ -253,14 +310,14 @@ function pemPrevSep(t, end, lo) {
     } else if (c === 110 && i > lo && t.charCodeAt(i - 1) === 92) {
       j = i - 1;
       let k = 0;
-      while (j >= lo && t.charCodeAt(j) === 92 && k < 2) {
+      while (j >= lo && t.charCodeAt(j) === 92 && k < 8) {
         j--;
         k++;
       }
       if (j > lo && t.charCodeAt(j) === 114 && t.charCodeAt(j - 1) === 92) {
         j--;
         k = 0;
-        while (j >= lo && t.charCodeAt(j) === 92 && k < 2) {
+        while (j >= lo && t.charCodeAt(j) === 92 && k < 8) {
           j--;
           k++;
         }
@@ -320,7 +377,11 @@ function pemSpans(text, edge) {
           end = segEnd;
         } else {
           const c = pemClassify(s);
-          if (!c) break;
+          if (!c) {
+            const lead = PEM_LEAD_RE.exec(s);
+            if (lead) end = pos + lead[0].length;
+            break;
+          }
           if (c.piece) {
             if (c.len < 16 && !big) break;
             end = pos + (c.end || 0);
@@ -337,7 +398,11 @@ function pemSpans(text, edge) {
       for (;;) {
         const seg = pemPrevSep(text, segEnd, lo);
         const c = pemClassify(text.slice(seg.start, segEnd));
-        if (!c) break;
+        if (!c) {
+          const at = pemTrailStart(text, seg.start, segEnd);
+          if (at >= 0) start = at;
+          break;
+        }
         if (c.piece) start = seg.start + (c.trim || 0);
         if (seg.prevEnd < 0) break;
         segEnd = seg.prevEnd;
@@ -357,22 +422,29 @@ function pemSpans(text, edge) {
 function hasBase64BodyRun(text) {
   const s = String(text == null ? '' : text);
   if (s.length < 56 * 3) return false;
+  if (PEM_SPACED_RUN_RE.test(s)) return true;
   const segs = pemSegments(s);
   let run = 0;
   for (const sg of segs) {
-    if (sg.end - sg.start < 56) {
-      run = 0;
-      continue;
-    }
     const c = pemClassify(s.slice(sg.start, sg.end));
-    if (c && c.piece && c.len >= 56 && c.len <= 76) {
-      run++;
+    if (c && !c.piece) continue; // an empty or decoration-only segment does not break the run
+    if (c && c.full) {
+      run += c.full;
       if (run >= 3) return true;
     } else {
       run = 0;
     }
   }
   return false;
+}
+
+/**
+ * The global form of a pattern's regex. Keeps the `i` flag: dropping it would leave upper-case names (SECRET=) unmasked.
+ * @param {RegExp} re - The pattern's regex.
+ * @returns {RegExp}
+ */
+function globalRe(re) {
+  return new RegExp(re.source, re.ignoreCase ? 'gi' : 'g');
 }
 
 /**
@@ -384,7 +456,7 @@ function hasBase64BodyRun(text) {
 function patternSpans(p, s) {
   if (p.spans) return p.spans(s);
   const out = [];
-  const re = new RegExp(p.re.source, 'g');
+  const re = globalRe(p.re);
   let m;
   while ((m = re.exec(s)) !== null) {
     if (m[0] === '') {
@@ -582,7 +654,7 @@ function looksSecret(val) {
   if (isEnvRefOrEmpty(v)) return false;
   for (const p of SECRET_PATTERNS) {
     let m;
-    const re = new RegExp(p.re.source, 'g');
+    const re = globalRe(p.re);
     while ((m = re.exec(v)) !== null) {
       if (m[0] === '') {
         re.lastIndex++;
@@ -662,7 +734,7 @@ function maskSecrets(text, opts) {
     }
     let re;
     try {
-      re = new RegExp(p.re.source, 'g');
+      re = globalRe(p.re);
     } catch {
       continue;
     }
