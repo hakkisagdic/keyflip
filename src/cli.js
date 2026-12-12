@@ -9101,10 +9101,99 @@ function statuslineInstall(ctx, on) {
     jsonOut({ statusline: 'uninstalled' });
   }
 }
+function parseJsonStringAt(text, start) {
+  if (text[start] !== '"') return null;
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (text[i] === '"') {
+      try {
+        return { value: JSON.parse(text.slice(start, i + 1)), end: i + 1 };
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function skipJsonValueAt(text, start) {
+  const first = text[start];
+  if (first === '"') {
+    const parsed = parseJsonStringAt(text, start);
+    return parsed ? parsed.end : -1;
+  }
+  if (first === '{' || first === '[') {
+    let depth = 0;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '"') {
+        const parsed = parseJsonStringAt(text, i);
+        if (!parsed) return -1;
+        i = parsed.end - 1;
+        continue;
+      }
+      if (ch === '{' || ch === '[') depth++;
+      else if (ch === '}' || ch === ']') {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
+    }
+    return -1;
+  }
+  let i = start;
+  while (i < text.length && text[i] !== ',' && text[i] !== '}' && text[i] !== ']') i++;
+  return i > start ? i : -1;
+}
+
+// A trimmed hook input is not valid JSON, so take the two fields the notice needs from its top level. The scan
+// stops at the first `tool_input` or `tool_response` key: a session id inside tool data is never used.
+function extractHookFieldsFromPrefix(text) {
+  let i = 0;
+  const n = text.length;
+  while (i < n && /\s/.test(text[i])) i++;
+  if (text[i] !== '{') return null;
+  i++;
+  const found = {};
+  while (i < n) {
+    while (i < n && /\s/.test(text[i])) i++;
+    if (i >= n) break;
+    if (text[i] === ',') {
+      i++;
+      continue;
+    }
+    if (text[i] === '}') break;
+    if (text[i] !== '"') break;
+    const key = parseJsonStringAt(text, i);
+    if (!key) break;
+    i = key.end;
+    while (i < n && /\s/.test(text[i])) i++;
+    if (text[i] !== ':') break;
+    i++;
+    while (i < n && /\s/.test(text[i])) i++;
+    if (key.value === 'tool_input' || key.value === 'tool_response') break;
+    if (text[i] === '"') {
+      const val = parseJsonStringAt(text, i);
+      if (!val) break;
+      if (key.value === 'session_id' || key.value === 'hook_event_name') found[key.value] = val.value;
+      i = val.end;
+    } else {
+      const end = skipJsonValueAt(text, i);
+      if (end < 0) break;
+      i = end;
+    }
+  }
+  return found.session_id || found.hook_event_name ? found : null;
+}
+
 function readHookStdinPayload() {
   if (process.stdin.isTTY) return Promise.resolve(null);
   return new Promise(function (resolve) {
+    const limit = 65536;
     let raw = '';
+    let truncated = false;
     let done = false;
     function finish() {
       if (done) return;
@@ -9119,16 +9208,28 @@ function readHookStdinPayload() {
         /* ignore */
       }
       if (!raw.trim()) return resolve(null);
-      try {
-        const parsed = JSON.parse(raw);
-        resolve(parsed && typeof parsed === 'object' ? parsed : null);
-      } catch {
-        resolve(null);
+      if (!truncated) {
+        try {
+          const parsed = JSON.parse(raw);
+          resolve(parsed && typeof parsed === 'object' ? parsed : null);
+        } catch {
+          resolve(null);
+        }
+        return;
       }
+      resolve(extractHookFieldsFromPrefix(raw));
     }
     function onData(chunk) {
-      raw += String(chunk);
-      if (raw.length > 65536) finish();
+      if (truncated) return;
+      const text = String(chunk);
+      if (raw.length + text.length > limit) {
+        raw += text.slice(0, limit - raw.length);
+        truncated = true;
+      } else {
+        raw += text;
+      }
+      // After the cap the rest of the input is still drained: cutting stdin early made a large tool output's
+      // writer meet a broken pipe. Only the first 65,536 characters stay in memory.
     }
     function onEnd() {
       finish();

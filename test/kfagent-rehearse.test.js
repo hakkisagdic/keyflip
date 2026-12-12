@@ -448,3 +448,84 @@ test('K3: no session id warns every time and leaves no marker, then a named sess
     assert.strictEqual(envAgain.stdout, '');
   });
 });
+
+test('K2: a 400 KB tool output keeps the session id, so the first call warns and the second is silent', async function () {
+  await withTempCtx(async function (ctx) {
+    journal.open(ctx, { target: 'beta', nowMs: Date.now() - 5000 });
+    const noIdEnv = { CLAUDE_SESSION_ID: '' };
+    const payload = JSON.stringify({
+      session_id: 'large-400k',
+      hook_event_name: 'PostToolUse',
+      tool_response: { output: 'x'.repeat(400 * 1024) },
+    });
+
+    const first = runCli(ctx, ['hook', 'desktop-notice'], { input: payload, env: noIdEnv });
+    assert.strictEqual(first.status, 0, first.stderr);
+    assert.ok(JSON.parse(first.stdout).additionalContext.includes('commit and push your work branch.'));
+    assert.ok(fs.existsSync(desktopnotice.markerPath(ctx, 'large-400k')));
+
+    const again = runCli(ctx, ['hook', 'desktop-notice'], { input: payload, env: noIdEnv });
+    assert.strictEqual(again.status, 0, again.stderr);
+    assert.strictEqual(again.stdout, '');
+  });
+});
+
+test('K3: a 2 MB tool output is drained whole: no broken pipe, exit 0, and the second call is silent', async function () {
+  await withTempCtx(async function (ctx) {
+    journal.open(ctx, { target: 'beta', nowMs: Date.now() - 5000 });
+    const noIdEnv = { CLAUDE_SESSION_ID: '' };
+    const payload = JSON.stringify({
+      session_id: 'large-2mb',
+      hook_event_name: 'PostToolUse',
+      tool_response: { output: 'y'.repeat(2 * 1024 * 1024) },
+    });
+
+    const results = ['warn', 'silent'].map(function (expected) {
+      const res = runCli(ctx, ['hook', 'desktop-notice'], { input: payload, env: noIdEnv });
+      assert.strictEqual(res.error, undefined, res.error && res.error.message);
+      assert.strictEqual(res.status, 0, res.stderr);
+      if (expected === 'warn') {
+        assert.ok(JSON.parse(res.stdout).additionalContext.includes('commit and push your work branch.'));
+      } else {
+        assert.strictEqual(res.stdout, '');
+      }
+      return res;
+    });
+    assert.strictEqual(results.length, 2);
+  });
+});
+
+test('K4: a cut input ignores ids inside tool data; the outer id owns the marker', async function () {
+  await withTempCtx(async function (ctx) {
+    journal.open(ctx, { target: 'beta', nowMs: Date.now() - 5000 });
+    const noIdEnv = { CLAUDE_SESSION_ID: '' };
+
+    const onlyInner = JSON.stringify({
+      hook_event_name: 'PostToolUse',
+      tool_input: { session_id: 'inner-only', text: 'z'.repeat(200 * 1024) },
+    });
+    const warned = runCli(ctx, ['hook', 'desktop-notice'], { input: onlyInner, env: noIdEnv });
+    assert.strictEqual(warned.status, 0, warned.stderr);
+    assert.ok(JSON.parse(warned.stdout).additionalContext.includes('commit and push your work branch.'));
+    assert.strictEqual(
+      fs.existsSync(desktopnotice.noticeDir(ctx)),
+      false,
+      'a session id inside tool input must not create a marker',
+    );
+
+    const nested = JSON.stringify({
+      session_id: 'outer-id',
+      hook_event_name: 'PostToolUse',
+      tool_response: { session_id: 'inner-id', output: 'q'.repeat(200 * 1024) },
+    });
+    const first = runCli(ctx, ['hook', 'desktop-notice'], { input: nested, env: noIdEnv });
+    assert.strictEqual(first.status, 0, first.stderr);
+    assert.ok(JSON.parse(first.stdout).additionalContext.includes('commit and push your work branch.'));
+    assert.ok(fs.existsSync(desktopnotice.markerPath(ctx, 'outer-id')));
+    assert.strictEqual(fs.existsSync(desktopnotice.markerPath(ctx, 'inner-id')), false);
+
+    const again = runCli(ctx, ['hook', 'desktop-notice'], { input: nested, env: noIdEnv });
+    assert.strictEqual(again.status, 0, again.stderr);
+    assert.strictEqual(again.stdout, '');
+  });
+});
