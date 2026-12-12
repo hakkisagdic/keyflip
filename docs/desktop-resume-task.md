@@ -34,7 +34,8 @@ this instruction:
 > - If the result has `switching: true`, or `sessions` is empty, stop and change nothing.
 > - If the result has `damaged: true` or `error`, stop and report it; do not edit the file.
 > - Otherwise, for each id in `sessions`, send that Claude Desktop session the message
->   `Continue where you left off.` exactly once. Do not pick an account, do not change
+>   `Account switched to <to>; continue where you left off. Restart background processes that died.`
+>   exactly once. Do not pick an account, do not change
 >   any account, quota or interval setting, and do not start a headless `claude -p`.
 > - After each message is delivered, run `keyflip desktop resume-pending --ack <id>` for
 >   that one id. If an ack fails, stop and leave the remaining ids for the next run.

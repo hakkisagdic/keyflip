@@ -373,7 +373,8 @@ async function runTick(ctx, opts) {
     const busySessions = [];
     let busySkipped = 0;
     currentSessions.forEach(function (s) {
-      if (!s || s.status === 'idle') return;
+      // Same rule as sessionsDetector: only a set status that is not 'idle' is working.
+      if (!s || !s.status || s.status === 'idle') return;
       const id = typeof s.hostSessionId === 'string' && s.hostSessionId ? s.hostSessionId : null;
       if (id) {
         if (busySessions.indexOf(id) === -1) busySessions.push(id);

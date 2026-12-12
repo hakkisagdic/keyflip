@@ -138,6 +138,7 @@ test('no record on a busy deferral, a failed quit, or desktop.resumeAfterSwitch=
   config.set(ctx, 'desktop.resumeAfterSwitch', false);
   const ok = fakeApp({ busy: true, sessions: ['s2'] });
   dr.request(ctx, { kind: 'account', target: 'gmail', exhausted: true }, { nowMs: T });
+  assert.strictEqual((await dr.processPending(ctx, Object.assign({}, ok.deps, { nowMs: T }))).state, 'deferred');
   assert.strictEqual(
     (await dr.processPending(ctx, Object.assign({}, ok.deps, { nowMs: T + 4 * 60 * 1000 }))).state,
     'restarted',
@@ -293,6 +294,20 @@ test('scheduled-task runs do not count as busy; a normal busy session still does
   assert.strictEqual(noId.skipped, 1, 'a busy session without hostSessionId is counted as skipped');
 });
 
+test('with a session record, a continued scheduled run is busy whatever its name (FAB-4800)', function () {
+  const ctx = makeCtx({ appDataDir: true });
+  sessionFile(ctx, 301, {
+    entrypoint: 'claude-desktop',
+    status: 'busy',
+    name: 'keyflip-desktop-resume',
+    hostSessionId: 'cont-name',
+  });
+  appDataSession(ctx, 'cont-name', { scheduledTaskId: 'sched-3', scheduledRunContinued: true });
+  const r = dr.sessionsDetector({ pidAlive: () => true }).check(ctx);
+  assert.strictEqual(r.busy, true, 'the record decides: a continued run is busy even with the ignored name');
+  assert.deepStrictEqual(r.sessions, ['cont-name']);
+});
+
 test('a busy detector answer with no ids still holds the restart back', async function () {
   const ctx = makeCtx({ platform: 'darwin' });
   const T = 10 * 3600 * 1000;
@@ -365,6 +380,58 @@ test('a damaged record and a failed ack write are reported, never hidden as no s
   }
   const rec = JSON.parse(fs.readFileSync(resumePath(ctx), 'utf8'));
   assert.deepStrictEqual(rec.sessions, ['s1', 's2'], 'the unacked record still holds both ids');
+});
+
+test('CLI: a plain read takes no claude-desktop lock and reports switching (FAB-4800)', function () {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-resume-lock-'));
+  const cfgDir = path.join(home, '.config', 'keyflip');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const lock = path.join(cfgDir, '.lock-claude-desktop');
+  try {
+    fs.writeFileSync(
+      path.join(cfgDir, 'desktop-resume.json'),
+      JSON.stringify({ at: Date.now(), from: 'a', to: 'b', sessions: ['s1'] }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      path.join(cfgDir, '.desktop-restart.json'),
+      JSON.stringify({ actions: [{ kind: 'account', target: 'b' }], since: Date.now() }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now(), token: 'test-held' }), {
+      mode: 0o600,
+    });
+    const read = spawnSync(process.execPath, [BIN, 'desktop', 'resume-pending', '--json'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      env: homeEnv(home),
+    });
+    assert.strictEqual(read.status, 0, read.stderr);
+    assert.strictEqual(JSON.parse(read.stdout).switching, true, 'a switch holding the lock is not a lock error');
+    assert.ok(fs.existsSync(lock), 'a read never takes or releases the switch lock');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('CLI: --ack with no id and any unknown option or word are usage errors with exit 1 (FAB-4800)', function () {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-resume-use-'));
+  fs.mkdirSync(path.join(home, '.config', 'keyflip'), { recursive: true });
+  try {
+    const cases = [
+      ['desktop', 'resume-pending', '--ack'],
+      ['desktop', 'resume-pending', '--ack', '--json'],
+      ['desktop', 'resume-pending', '--bogus'],
+      ['desktop', 'resume-pending', 'extra'],
+    ];
+    for (const args of cases) {
+      const r = spawnSync(process.execPath, [BIN].concat(args), { encoding: 'utf8', env: homeEnv(home) });
+      assert.strictEqual(r.status, 1, args.join(' ') + ' — ' + r.stderr);
+      assert.match(r.stderr, /usage:/, args.join(' ') + ' names the usage');
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test('CLI: resume-pending --json reports the record and exits 1 on a damaged file', function () {

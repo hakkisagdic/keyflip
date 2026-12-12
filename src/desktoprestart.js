@@ -179,7 +179,10 @@ function isIgnoredBusySession(ctx, j, opts) {
   const id = hostSessionIdOf(j);
   if (id) {
     const run = scheduledRunOf(ctx, id, opts);
-    if (run && run.scheduled && !run.continued) return true;
+    // A copy of the session record decides: a scheduled run that did not continue is not work, and
+    // anything else (including a continued run) is. The name list is only the fallback when no copy
+    // of the record was found.
+    if (run) return run.scheduled && !run.continued;
   }
   const ignore = ignoreTaskNamesOf(ctx, opts).map(function (n) {
     return String(n).trim().toLowerCase();
@@ -716,13 +719,6 @@ function request(ctx, action, opts) {
   }
   const same = prev && JSON.stringify(prev.actions) === JSON.stringify(actions);
   const next = { actions: actions, since: same ? prev.since : now, notified: same ? !!prev.notified : false };
-  // The exhausted grace counts from the request, not from the first tick that happens to see it busy;
-  // a repeated identical request keeps the original start so a re-request can never postpone forever.
-  const exhausted = actions.some(function (a) {
-    return a.kind === 'account' && a.exhausted;
-  });
-  const startedAt = same && prev && typeof prev.exhaustedGraceStartedAt === 'number';
-  if (exhausted) next.exhaustedGraceStartedAt = startedAt ? prev.exhaustedGraceStartedAt : now;
   writePending(ctx, next);
   return next;
 }
@@ -1236,7 +1232,9 @@ async function processPending(ctx, deps) {
   const d = d0 || detector.check(ctx);
   let busy = !!(d && d.busy);
   let busyReason = (d && d.reason) || 'busy';
-  if (busy) {
+  // The exhausted grace applies only to a busy answer from the detector. A keyflip clone in the
+  // process table is never a case for it: `quit` addresses the app by name and could close the clone.
+  if (busy && !d0) {
     const legacyAcct = rec.actions.find(function (a) {
       return a.kind === 'account';
     });

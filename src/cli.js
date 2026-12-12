@@ -9217,17 +9217,35 @@ async function cmdHook(ctx, rest) {
 // `keyflip desktop resume-pending [--json] [--ack <id>...]` — the record a Desktop scheduled task
 // reads after a restart for an exhausted account. It never sends a message itself and never wakes a
 // session; it only reports the ids and marks the ones the task delivered as acked.
-function cmdDesktopResumePending(ctx, rest) {
+// Parse the only options resume-pending has. -> { acks } | { error }; no side effect, so the
+// dispatcher can reject a usage error before it takes the lock (a failed command must not commit).
+function parseDesktopResumeArgs(rest) {
   const acks = [];
   for (let i = 1; i < rest.length; i++) {
     const a = rest[i];
     if (a === '--ack') {
-      while (i + 1 < rest.length && rest[i + 1][0] !== '-') acks.push(rest[++i]);
+      let got = 0;
+      while (i + 1 < rest.length && rest[i + 1][0] !== '-') {
+        acks.push(rest[++i]);
+        got++;
+      }
+      if (!got) return { error: '--ack needs a session id' };
     } else if (a.indexOf('--ack=') === 0) {
-      acks.push(a.slice('--ack='.length));
+      const id = a.slice('--ack='.length);
+      if (!id) return { error: '--ack needs a session id' };
+      acks.push(id);
+    } else {
+      return { error: 'unknown option or argument: ' + a };
     }
   }
-  const r = _desktoprestart.resumePending(ctx, { ack: acks });
+  return { acks: acks };
+}
+
+function cmdDesktopResumePending(ctx, rest, parsed) {
+  if (!parsed) parsed = parseDesktopResumeArgs(rest);
+  if (parsed.error)
+    return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
+  const r = _desktoprestart.resumePending(ctx, { ack: parsed.acks });
   if (r && r.damaged) return fail('the desktop resume record is damaged; remove desktop-resume.json to start clean');
   if (r && r.error) return fail(r.error);
   if (JSON_MODE) {
@@ -21066,13 +21084,21 @@ async function dispatch(ctx, cmd, rest) {
         );
       case 'desktop':
         if (rest[0] === 'resume-pending') {
-          return withLock(
-            ctx,
-            function () {
-              return cmdDesktopResumePending(ctx, rest);
-            },
-            'claude-desktop',
-          );
+          // A plain read takes no lock: a switch that holds it must answer `switching: true`, not a
+          // lock error, and a read must not make a config commit. Only --ack mutates, so only it locks;
+          // a usage error is rejected before either path so it never takes the lock or commits config.
+          const parsed = parseDesktopResumeArgs(rest);
+          if (parsed.error) return cmdDesktopResumePending(ctx, rest, parsed);
+          if (parsed.acks.length) {
+            return withLock(
+              ctx,
+              function () {
+                return cmdDesktopResumePending(ctx, rest, parsed);
+              },
+              'claude-desktop',
+            );
+          }
+          return cmdDesktopResumePending(ctx, rest, parsed);
         }
         if (rest[0] === 'gateway-experimental') {
           return withLock(
