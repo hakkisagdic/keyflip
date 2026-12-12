@@ -11295,56 +11295,36 @@ async function cmdConv(ctx, rest) {
     const query = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!query) return fail(CONV_USAGE);
     const mode = convMode(args) || 'hybrid';
-    const st = _convindex.status(ctx);
-    const activeSp = (st.spaces || []).find(function (sp) {
-      return sp.searchActive;
-    });
-    const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
-    if (!st.exists) {
+    if (!_convindex.hasIndex(ctx)) {
       print(style.dim('· no index yet — building it once before searching.'));
       try {
         await convBuild(ctx, args, false);
       } catch (e) {
         return fail((e && e.message) || String(e));
       }
-    } else if ((mode === 'semantic' || mode === 'hybrid') && !activeVecChunks) {
+    }
+    const noVectors = function (st) {
       if (st.staleVectorChunks) {
         const targetModel = (st.embedding && st.embedding.model) || 'bge-m3';
         const bgRunning = st.backgroundEmbed && st.backgroundEmbed.running;
         const actionHint = bgRunning
           ? ' — background migration is running (pid ' + st.backgroundEmbed.pid + ')'
           : ' — run `ollama pull ' + targetModel + ' && keyflip conv index --embed --background` to migrate vectors';
-        if (mode === 'semantic')
-          return fail(
-            'embedding model changed (' +
-              (st.staleModel || 'old') +
-              ' -> ' +
-              targetModel +
-              ')' +
-              actionHint +
-              '; use --hybrid or --lexical while migration runs.',
-          );
-        print(
-          style.warn('·') +
-            ' embedding model changed (' +
-            (st.staleModel || 'old') +
-            ' -> ' +
-            targetModel +
-            ')' +
-            actionHint +
-            '; hybrid ranks lexically until vectors are migrated.',
-        );
-      } else {
-        if (mode === 'semantic')
-          return fail(
-            'no embeddings yet — run `keyflip conv index --embed` (local Ollama by default), or use --lexical.',
-          );
-        print(
-          style.warn('·') +
-            ' no embeddings yet — hybrid falls back to lexical (`keyflip conv index --embed` fixes it).',
-        );
+        const msg =
+          'embedding model changed (' +
+          (st.staleModel || 'old') +
+          ' -> ' +
+          targetModel +
+          ')' +
+          actionHint +
+          '; use --hybrid or --lexical while migration runs.';
+        return { fail: msg, warn: msg.replace('; use --hybrid or --lexical while migration runs.', '; hybrid ranks lexically until vectors are migrated.') };
       }
-    }
+      return {
+        fail: 'no embeddings yet — run `keyflip conv index --embed` (local Ollama by default), or use --lexical.',
+        warn: 'no embeddings yet — hybrid falls back to lexical (`keyflip conv index --embed` fixes it).',
+      };
+    };
     const qopts = {
       mode: mode,
       apps: f.apps,
@@ -11357,12 +11337,20 @@ async function cmdConv(ctx, rest) {
       hasImage: args.indexOf('--has-image') !== -1,
       // FAB-2914 D2: also search the raw layer (tool inputs/outputs, thinking, cut text); hits name their layer.
       raw: args.indexOf('--raw') !== -1,
+      // FAB-4937: skip the sign-bit prefilter and score every vector (the old, slower exact path).
+      exact: args.indexOf('--exact') !== -1,
     };
     let r;
     try {
       r = await _convindex.search(ctx, query, qopts);
     } catch (e) {
       return fail('search failed: ' + ((e && e.message) || String(e)));
+    }
+    if ((!r.ok && r.reason === 'no-vectors') || r.semanticError === 'no-vectors') {
+      const st = _convindex.status(ctx);
+      const note = noVectors(st);
+      if (!r.ok) return fail(note.fail);
+      print(style.warn('·') + ' ' + note.warn);
     }
     if (!r.ok) {
       if (r.reason === 'no-index') return fail('no index yet — run `keyflip conv index` first.');
@@ -11393,6 +11381,9 @@ async function cmdConv(ctx, rest) {
           hits: r.hits || [],
           context: pack,
           masked: packStats.masked,
+          scan: r.scan || null,
+          vectors: r.vectors || 0,
+          ms: r.ms || null,
         });
       }
       process.stdout.write(pack.slice(-1) === '\n' ? pack : pack + '\n');
@@ -11408,6 +11399,9 @@ async function cmdConv(ctx, rest) {
         masked: r.masked || 0,
         coverage: r.semanticCoverage || r.coverage || null,
         semanticError: r.semanticError || null,
+        scan: r.scan || null,
+        vectors: r.vectors || 0,
+        ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
       });
     if (!r.hits.length) return print('No conversation matched "' + query + '".');

@@ -492,6 +492,14 @@ SCHEMA['conv.searchSpace'] = {
   default: 'auto',
   help: 'Which vector space answers semantic/hybrid search: auto (most embedded main-layer chunks, ties to legacy), build, or legacy.',
 };
+SCHEMA['conv.bitsCandidates'] = {
+  type: 'int',
+  default: 0,
+  min: 0,
+  max: 20000,
+  allowZero: true,
+  help: 'Sign-bit prefilter candidates rescored exactly before ranking semantic search (0 = 0.5% of vectors, at least 3000). Higher keeps more of the full scan, lower is faster.',
+};
 SCHEMA['conv.queryInstruction'] = {
   type: 'string',
   default: '',

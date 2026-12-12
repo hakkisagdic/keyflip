@@ -2011,6 +2011,11 @@ const TOOLS = [
           description:
             'Also search the raw layer (tool inputs and outputs, thinking text, cut or capped message text), scrubbed of secrets and personal data. Each hit names its `layer`; a raw hit is machine output or agent notes, not something a person said. Default false.',
         },
+        exact: {
+          type: 'boolean',
+          description:
+            'Score every vector exactly instead of the sign-bit prefilter. Slower, but useful to confirm a ranking. Default false.',
+        },
       },
       required: ['query'],
       additionalProperties: false,
@@ -2047,6 +2052,7 @@ const TOOLS = [
         limit: limit,
         perConv: Math.max(1, Math.min(20, Number(args.per_conv) || 1)),
         raw: args.raw === true,
+        exact: args.exact === true,
       });
       if (!r.ok) {
         const why =
@@ -2066,6 +2072,9 @@ const TOOLS = [
         count: r.hits.length,
         collapsed: r.collapsed || 0,
         masked: r.masked || 0,
+        scan: r.scan || null,
+        vectors: r.vectors || 0,
+        ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
         hits: r.hits.map(function (h) {
           const snip = convRedactText(h.snippet || '', args);

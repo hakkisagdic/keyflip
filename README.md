@@ -1060,6 +1060,11 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   fusion, weighted so the lexical list leads and a vector-only hit can never push a BM25 hit off the
   page — and when no vectors exist, the result is labelled `lexical` with a note, never silently
   "hybrid". `search` builds the index once on first use so the very first query just works.
+  Semantic and hybrid search rank through a sign-bit prefilter (`spaces/<hash>/bits.bin`) and rescore
+  only its best candidates; only `conv index --embed` writes that file, never a search. Each source's
+  entry is valid on its own, so changing one conversation makes the search read just that source's
+  vectors instead of trusting the rest blindly, and the next `--embed` copies the untouched records
+  instead of rebuilding the file. `conv search --exact` skips the prefilter and scores every vector.
 - **What the search is actually worth, measured.** A frozen set of 84 developer-style queries (written by
   a local model from a random _message_, never from a chunk, so no chunk boundary is favoured) over this
   machine's 1,869-conversation / 117,503-chunk index: BM25 reaches **hit@1 0.49 · hit@5 0.83 · MRR 0.63**,

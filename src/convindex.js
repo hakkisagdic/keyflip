@@ -39,6 +39,7 @@ import * as _convscrub from './convscrub.js';
 import * as _convraw from './convraw.js';
 import * as _gzlines from './gzlines.js';
 import * as _ledger from './ledger.js';
+import * as _convbits from './convbits.js';
 import { pidAlive } from './pid.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -5361,6 +5362,13 @@ async function buildRun(ctx, opts, box) {
     }
   }
   await runRaw();
+  if (wantEmbed && !report.stopped && !opts.dryRun) {
+    try {
+      report.bits = await buildBitsNow(ctx, opts);
+    } catch (e) {
+      report.bits = { main: { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) }, raw: null };
+    }
+  }
   report.peakRssBytes = guard.peakRss();
   return report;
 }
@@ -6585,7 +6593,44 @@ function resolveSearchSpace(ctx, opts) {
       embeddedChunks: 0,
     });
   }
-  const insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+  // With no per-space vec.json there is only one store, so there is nothing to
+  // compare and no reason to count every chunk before answering.
+  let insp;
+  const hasNamedSpace = listSpaceDirs(ctx).some((h) => fs.existsSync(spaceVecPath(ctx, h)));
+  if (!hasNamedSpace) {
+    const legHash = legacySpaceHashOf(ctx, meta);
+    let leg = null;
+    if (legHash) {
+      let ref = null;
+      if (meta.embedding && meta.embedding.space === legHash) ref = meta.embedding;
+      if (!ref) {
+        for (const id of Object.keys(meta.sources)) {
+          const v = meta.sources[id] && meta.sources[id].vec;
+          if (v && v.space === legHash) {
+            ref = v;
+            break;
+          }
+        }
+      }
+      ref = ref || { space: legHash };
+      const isBuild = legHash === build.hash;
+      const url = isBuild ? build.url : resolveLegacySpaceUrl(ref, null);
+      leg = {
+        space: legHash,
+        url: url,
+        host: isBuild ? build.host : hostOfUrl(url),
+        model: ref.model || (isBuild ? build.model : _embed.DEFAULT_MODEL),
+        remote: typeof ref.remote === 'boolean' ? ref.remote : !isLoopback(url),
+        dims: ref.dims || (isBuild ? build.dims : 0) || 0,
+        requestedDims: ref.dims || (isBuild ? build.dims : 0) || 0,
+        isLegacy: true,
+        embeddedChunks: 0,
+      };
+    }
+    insp = { legacy: leg, build: null };
+  } else {
+    insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+  }
   const leg = insp.legacy;
   const bld = insp.build;
   let picked = null;
@@ -8425,6 +8470,14 @@ async function rescrub(ctx, opts) {
   }
 }
 
+function hasIndex(ctx) {
+  try {
+    return fs.statSync(metaPath(ctx)).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function status(ctx, opts) {
   const clockMs =
     opts && typeof opts.clock === 'function'
@@ -9087,77 +9140,157 @@ function heapPop(heap) {
   return top;
 }
 
-async function semantic(ctx, query, opts) {
-  opts = opts || {};
-  const meta = readMeta(ctx);
-  if (!meta) return { ok: false, reason: 'no-index', hits: [] };
-  const chosen = (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
-  if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
-  const keys = activeSources(ctx, meta, opts);
-  const legHash = legacySpaceHashOf(ctx, meta);
-  const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(ctx, chosen.hash));
-  const isRaw = meta.layer === 'raw';
-  const spaceDoc = inLegacy ? null : readSpaceVec(ctx, chosen.hash);
-  const spJournal = !inLegacy && isRaw ? readRawJournal(ctx, chosen.hash) : null;
-  const spRows = !inLegacy ? Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {}) : null;
-  if (spJournal) {
-    spJournal.forEach((v, id) => {
-      if (v) spRows[id] = v;
-      else delete spRows[id];
+function bitsFile(lctx, hash) {
+  return path.join(spaceDir(lctx, hash), 'bits.bin');
+}
+
+// The configured candidate budget. A positive `conv.bitsCandidates` is used as
+// given; the 0.5% / at least 3,000 rule belongs to the default only.
+function bitsWantOf(ctx, records) {
+  const cfg = Number(cfgGet(ctx, 'conv.bitsCandidates', 0)) || 0;
+  const max = Math.max(1, records);
+  if (cfg > 0) return Math.min(cfg, max);
+  let want = Math.ceil(records * 0.005);
+  want = Math.max(3000, want);
+  return Math.min(want, max);
+}
+
+function bitsOf(ctx, chosen, isRaw) {
+  const parsed = _convbits.read(bitsFile(ctx, chosen.hash));
+  if (!parsed) return null;
+  if (parsed.spaceHash !== chosen.hash || parsed.layer !== (isRaw ? 'raw' : 'main')) return null;
+  return parsed;
+}
+
+function spaceRowsOf(ctx, chosen, isRaw, inLegacy) {
+  if (inLegacy) return null;
+  const spaceDoc = readSpaceVec(ctx, chosen.hash);
+  const rows = Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {});
+  if (isRaw) {
+    const journal = readRawJournal(ctx, chosen.hash);
+    if (journal) {
+      journal.forEach((v, id) => {
+        if (v) rows[id] = v;
+        else delete rows[id];
+      });
+    }
+  }
+  return rows;
+}
+
+function sourceRowOk(meta, id, isRaw, inLegacy, spRows) {
+  const src = meta.sources[id];
+  if (!src) return null;
+  if (inLegacy) {
+    const vec = src.vec;
+    if (!vec || !vec.dim || !vec.count) return null;
+    return vec;
+  }
+  const r = spRows && spRows[id];
+  if (!r || !r.dim || !r.count) return null;
+  if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(src.chunkHashes)) {
+    const same =
+      r.chunkHashes.length === src.chunkHashes.length && r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
+    if (!same) return null;
+  }
+  return r;
+}
+
+// The row behind a source's vectors, when it belongs to the chosen space. Unlike
+// sourceRowOk this also requires the legacy store's `vec.space` to match.
+function presentRowOf(meta, id, isRaw, inLegacy, spRows, chosenHash) {
+  const row = sourceRowOk(meta, id, isRaw, inLegacy, spRows);
+  if (!row) return null;
+  if (inLegacy && row.space !== chosenHash) return null;
+  return row;
+}
+
+function chunkHashesOf(meta, id, row) {
+  const src = meta.sources[id];
+  return (row && row.chunkHashes) || (src && src.chunkHashes) || [];
+}
+
+// The present sources of the chosen space, with the values that decide a bits
+// entry's validity. This reads meta and the space rows only, never a vector file.
+function presentOf(meta, keys, isRaw, inLegacy, spRows, chosenHash) {
+  const out = [];
+  for (const id of keys) {
+    const row = presentRowOf(meta, id, isRaw, inLegacy, spRows, chosenHash);
+    if (!row) continue;
+    out.push({
+      id: id,
+      dim: row.dim,
+      count: row.count,
+      chunkHashes: chunkHashesOf(meta, id, row),
     });
   }
-  // Do not ask the embedding endpoint for a query vector when no source has one: hybrid search
-  // used to spend a network round-trip on every call and then silently rank by BM25 only.
-  const hasVectors = keys.some((id) => {
-    const s = meta.sources[id];
-    if (!s) return false;
-    if (inLegacy) {
-      return !!(s.vec && s.vec.space === chosen.hash && s.vec.dim && fs.existsSync(vecFileOf(ctx, id, s.vec)));
-    }
-    const r = spRows[id];
-    if (!r || !r.dim || !r.count) return false;
-    if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(s.chunkHashes)) {
-      const same =
-        r.chunkHashes.length === s.chunkHashes.length && r.chunkHashes.every((h, idx) => h === s.chunkHashes[idx]);
-      if (!same) return false;
-    }
-    return spaceVectorFileOk(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
+  return out;
+}
+
+function presentSig(entry, chosenHash) {
+  return _convbits.sigOf({
+    spaceHash: chosenHash,
+    dim: entry.dim,
+    count: entry.count,
+    chunkHashes: entry.chunkHashes,
   });
-  if (!hasVectors) {
-    return { ok: false, reason: 'no-vectors', hits: [] };
-  }
-  let qv;
-  try {
-    const qEmbedOpts = {
-      url: chosen.url,
-      model: chosen.model,
-      post: opts.post,
-      timeoutMs: opts.timeoutMs,
-    };
-    if (chosen.requestedDims > 0) qEmbedOpts.dimensions = chosen.requestedDims;
-    if (chosen.queryInstruction) qEmbedOpts.instruction = chosen.queryInstruction;
-    const qIn = prepareEmbedInput(query, chosen, { ctx: ctx, residualCheck: opts.residualCheck });
-    if (chosen.remote && !qIn.clean) {
-      return { ok: false, reason: 'embed-refused', hits: [] };
+}
+
+function buildBitsForLayer(ctx, meta, chosen, isRaw, inLegacy, eqOpts) {
+  const file = bitsFile(ctx, chosen.hash);
+  const spRows = spaceRowsOf(ctx, chosen, isRaw, inLegacy);
+  const present = presentOf(meta, Object.keys(meta.sources), isRaw, inLegacy, spRows, chosen.hash);
+  const want = {
+    spaceHash: chosen.hash,
+    layer: isRaw ? 'raw' : 'main',
+    dims: chosen.dims || 0,
+    present: present,
+    summary: {
+      model: chosen.model || null,
+      host: chosen.host || null,
+      staleModel: (meta.embedding && meta.embedding.space !== chosen.hash && meta.embedding.model) || null,
+    },
+    now: (eqOpts && eqOpts.now) || (ctx.now && ctx.now()) || new Date().toISOString(),
+    readSource: function (id) {
+      const r = presentRowOf(meta, id, isRaw, inLegacy, spRows, chosen.hash);
+      if (!r) return null;
+      if (inLegacy) {
+        const vecs = loadVectors(ctx, id, r);
+        return vecs ? { dim: r.dim, vectors: vecs } : null;
+      }
+      const vecs = loadSpaceVectors(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
+      return vecs ? { dim: r.dim, vectors: vecs } : null;
+    },
+  };
+  return _convbits.build(file, want);
+}
+
+async function buildBitsNow(ctx, opts) {
+  const out = { main: null, raw: null };
+  for (const layer of ['main', 'raw']) {
+    const lctx = layer === 'raw' ? rawCtx(ctx) : ctx;
+    const meta = readMeta(lctx);
+    if (!meta) continue;
+    const chosen = resolveSearchSpace(lctx, opts);
+    if (!chosen) continue;
+    const legHash = legacySpaceHashOf(lctx, meta);
+    const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(lctx, chosen.hash));
+    try {
+      out[layer] = buildBitsForLayer(lctx, meta, chosen, layer === 'raw', inLegacy, opts);
+    } catch (e) {
+      out[layer] = { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) };
     }
-    const got = await _embed.embed([qIn.text], qEmbedOpts);
-    qv = got && got[0];
-  } catch (e) {
-    return { ok: false, reason: 'embed-failed', detail: (e && e.message) || String(e), hits: [] };
   }
-  if (!Array.isArray(qv) || !qv.length) return { ok: false, reason: 'no-query-vector', hits: [] };
-  // Score first, hydrate later. Building a snippet (and reading the chunk file) for every one of
-  // ~120k chunks — almost all of which score > 0 on cosine — made one query take minutes. The
-  // ranking only needs id/index/score; text is read for the top candidates that can reach the page.
-  //
-  // Only the best `want` candidates are kept, in a bounded min-heap: scoring every chunk into an
-  // array and sorting 120k entries allocated 120k objects per query and dominated the scan.
-  const want = Math.max(50, (opts.limit || 10) * 20); // enough to survive diversify
+  return out;
+}
+
+function scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, want) {
   const heap = [];
   let seq = 0;
   let covered = 0;
   let observedDim = 0;
-  let qCache = null; // { dim, q, norm } — the query, padded and normalized once per dimension
+  let scanned = 0;
+  let qCache = null;
   for (const id of keys) {
     const src = meta.sources[id];
     let dim = 0;
@@ -9165,9 +9298,6 @@ async function semantic(ctx, query, opts) {
     let vecs = null;
     if (inLegacy) {
       if (!src.vec || src.vec.space !== chosen.hash || !src.vec.dim) continue;
-      // A Float32Array view over the same bytes. The per-element Buffer.readFloatLE call was
-      // ~94 million calls for a 120k-chunk index; the view removes them without changing a score
-      // (the float32 bytes are the same, and the arithmetic order is the same). Raw-layer float16 rows are decoded.
       vecs = loadVectors(ctx, id, src.vec);
       dim = src.vec.dim;
       count = src.vec.count;
@@ -9176,8 +9306,7 @@ async function semantic(ctx, query, opts) {
       if (!r || !r.dim || !r.count) continue;
       if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(src.chunkHashes)) {
         const same =
-          r.chunkHashes.length === src.chunkHashes.length &&
-          r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
+          r.chunkHashes.length === src.chunkHashes.length && r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
         if (!same) continue;
       }
       vecs = loadSpaceVectors(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
@@ -9187,8 +9316,7 @@ async function semantic(ctx, query, opts) {
     if (!vecs) continue;
     if (!observedDim) observedDim = dim;
     covered++;
-    // The query norm does not depend on the chunk, but it used to be recomputed for every one
-    // of the ~120k chunks.
+    scanned += count;
     if (!qCache || qCache.dim !== dim) {
       const q = new Float64Array(dim);
       let nn = 0;
@@ -9221,10 +9349,273 @@ async function semantic(ctx, query, opts) {
       }
     }
   }
-  // The heap pops in ascending score order; the page wants the best first.
   const scored = [];
   while (heap.length) scored.push(heapPop(heap));
   scored.reverse();
+  return { scored: scored, covered: covered, observedDim: observedDim, scanned: scanned };
+}
+
+function vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows) {
+  const r = sourceRowOk(meta, id, isRaw, inLegacy, spRows);
+  if (!r) return null;
+  if (inLegacy) {
+    if (!r.space || r.space !== chosen.hash) return null;
+    return { file: vecFileOf(ctx, id, r), dim: r.dim, count: r.count, dtype: r.dtype === 'f16' ? 'f16' : 'f32' };
+  }
+  return {
+    file: spaceVectorPath(ctx, chosen.hash, id, isRaw ? 'f16' : 'f32'),
+    dim: r.dim,
+    count: r.count,
+    dtype: isRaw ? 'f16' : 'f32',
+  };
+}
+
+async function readRowVectors(spec, rowList) {
+  const bpe = spec.dtype === 'f16' ? 2 : 4;
+  const rowBytes = spec.dim * bpe;
+  const out = new Map();
+  let fh;
+  try {
+    fh = await fs.promises.open(spec.file, 'r');
+  } catch {
+    return out;
+  }
+  try {
+    for (const row of rowList) {
+      if (row < 0 || row >= spec.count) continue;
+      const ab = new ArrayBuffer(rowBytes);
+      const buf = Buffer.from(ab);
+      let got = 0;
+      while (got < rowBytes) {
+        const r = await fh.read(buf, got, rowBytes - got, row * rowBytes + got);
+        if (!r.bytesRead) break;
+        got += r.bytesRead;
+      }
+      if (got < rowBytes) continue;
+      out.set(row, spec.dtype === 'f16' ? decodeF16(buf) : new Float32Array(ab));
+    }
+  } catch {
+    /* a read error skips the rest of this source, like a missing vector file in the full scan */
+  } finally {
+    try {
+      await fh.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  return out;
+}
+
+async function loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows) {
+  const grouped = new Map();
+  for (const c of cands) {
+    let list = grouped.get(c.id);
+    if (!list) {
+      list = [];
+      grouped.set(c.id, list);
+    }
+    list.push(c.row);
+  }
+  const ids = Array.from(grouped.keys());
+  const results = new Map();
+  let next = 0;
+  async function worker() {
+    for (;;) {
+      const k = next++;
+      if (k >= ids.length) return;
+      const id = ids[k];
+      const spec = vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows);
+      if (!spec) continue;
+      const rows = await readRowVectors(spec, grouped.get(id));
+      if (rows.size) results.set(id, { dim: spec.dim, rows: rows });
+    }
+  }
+  const workers = Math.max(1, Math.min(8, ids.length));
+  const running = [];
+  for (let k = 0; k < workers; k++) running.push(worker());
+  await Promise.all(running);
+  return results;
+}
+
+async function scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want) {
+  const t0 = Date.now();
+  const loaded = await loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows);
+  const scored = [];
+  const covered = new Set();
+  let observedDim = 0;
+  let qCache = null;
+  for (const c of cands) {
+    const got = loaded.get(c.id);
+    if (!got) continue;
+    const vec = got.rows.get(c.row);
+    if (!vec) continue;
+    covered.add(c.id);
+    if (!observedDim) observedDim = got.dim;
+    if (!qCache || qCache.dim !== got.dim) {
+      const q = new Float64Array(got.dim);
+      let nn = 0;
+      for (let j = 0; j < got.dim; j++) {
+        const b = qv[j] || 0;
+        q[j] = b;
+        nn += b * b;
+      }
+      qCache = { dim: got.dim, q: q, norm: Math.sqrt(nn) };
+    }
+    const q = qCache.q;
+    const qn = qCache.norm;
+    let dot = 0;
+    let na = 0;
+    for (let j = 0; j < got.dim; j++) {
+      const a = vec[j];
+      dot += a * q[j];
+      na += a * a;
+    }
+    const score = na && qn ? dot / (Math.sqrt(na) * qn) : 0;
+    if (score > 0) scored.push({ id: c.id, i: c.row, score: score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  if (scored.length > want) scored.length = want;
+  return { scored: scored, covered: covered.size, observedDim: observedDim, ms: Date.now() - t0 };
+}
+
+function mergeScored(a, b, want) {
+  const merged = (a || []).concat(b || []);
+  merged.sort((x, y) => y.score - x.score);
+  if (merged.length > want) merged.length = want;
+  return merged;
+}
+
+async function semantic(ctx, query, opts) {
+  opts = opts || {};
+  const tStart = Date.now();
+  const meta = readMeta(ctx);
+  if (!meta) return { ok: false, reason: 'no-index', hits: [] };
+  const metaMs = Date.now() - tStart;
+  const chosen = (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
+  if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
+  const isRaw = meta.layer === 'raw';
+  const keys = activeSources(ctx, meta, opts);
+  const legHash = legacySpaceHashOf(ctx, meta);
+  const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(ctx, chosen.hash));
+  const spaceDoc = inLegacy ? null : readSpaceVec(ctx, chosen.hash);
+  const spJournal = !inLegacy && isRaw ? readRawJournal(ctx, chosen.hash) : null;
+  const spRows = !inLegacy ? Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {}) : null;
+  if (spJournal) {
+    spJournal.forEach((v, id) => {
+      if (v) spRows[id] = v;
+      else delete spRows[id];
+    });
+  }
+  const present = presentOf(meta, keys, isRaw, inLegacy, spRows, chosen.hash);
+  const spaceMs = Date.now() - tStart - metaMs;
+  if (!present.length) return { ok: false, reason: 'no-vectors', hits: [] };
+  let totalVectors = 0;
+  for (const p of present) totalVectors += p.count;
+  if (!totalVectors) return { ok: false, reason: 'no-vectors', hits: [] };
+
+  // Which sources the bits file still describes. A source whose present sig no
+  // longer matches is not trusted: it is scanned exactly into the same result.
+  // Only a missing or cut file, or more than a tenth of the vectors without a
+  // valid entry, means the full scan.
+  let bits = null;
+  let validIds = null;
+  let invalid = present;
+  let validVectors = 0;
+  if (!opts.exact && !opts.fullScan) bits = bitsOf(ctx, chosen, isRaw);
+  if (bits) {
+    const byId = new Map();
+    for (const s of bits.sources) byId.set(s.id, s);
+    validIds = [];
+    invalid = [];
+    for (const p of present) {
+      const e = byId.get(p.id);
+      if (e && e.sig === presentSig(p, chosen.hash)) {
+        validIds.push(p.id);
+        validVectors += p.count;
+      } else {
+        invalid.push(p);
+      }
+    }
+    const invalidVectors = totalVectors - validVectors;
+    if (!validIds.length || invalidVectors / totalVectors > 0.1) {
+      bits = null;
+      validIds = null;
+      invalid = present;
+    }
+  }
+
+  // Do not ask the embedding endpoint for a query vector when no source has one: hybrid search
+  // used to spend a network round-trip on every call and then silently rank by BM25 only.
+  const tQuery = Date.now();
+  let qv;
+  try {
+    const qEmbedOpts = {
+      url: chosen.url,
+      model: chosen.model,
+      post: opts.post,
+      timeoutMs: opts.timeoutMs,
+    };
+    if (chosen.requestedDims > 0) qEmbedOpts.dimensions = chosen.requestedDims;
+    if (chosen.queryInstruction) qEmbedOpts.instruction = chosen.queryInstruction;
+    const qIn = prepareEmbedInput(query, chosen, { ctx: ctx, residualCheck: opts.residualCheck });
+    if (chosen.remote && !qIn.clean) {
+      return { ok: false, reason: 'embed-refused', hits: [] };
+    }
+    const got = await _embed.embed([qIn.text], qEmbedOpts);
+    qv = got && got[0];
+  } catch (e) {
+    return { ok: false, reason: 'embed-failed', detail: (e && e.message) || String(e), hits: [] };
+  }
+  if (!Array.isArray(qv) || !qv.length) return { ok: false, reason: 'no-query-vector', hits: [] };
+  const queryMs = Date.now() - tQuery;
+  // Score first, hydrate later. Building a snippet (and reading the chunk file) for every one of
+  // ~120k chunks — almost all of which score > 0 on cosine — made one query take minutes. The
+  // ranking only needs id/index/score; text is read for the top candidates that can reach the page.
+  //
+  // The sign-bit prefilter ranks every row with XOR + popcount, then only its best candidates get
+  // an exact cosine. It is never trusted blindly: a missing, cut or outdated entry falls back to
+  // the full scan, and `--exact` always does.
+  const want = Math.max(50, (opts.limit || 10) * 20); // enough to survive diversify
+  let scored = null;
+  let covered = 0;
+  let observedDim = 0;
+  let scanned = 0;
+  let scan = 'full';
+  let bitsMs = 0;
+  let rowsMs = 0;
+  if (bits) {
+    const tb = Date.now();
+    const cands = _convbits.select(bits, qv, validIds, bitsWantOf(ctx, totalVectors));
+    bitsMs = Date.now() - tb;
+    const tr = Date.now();
+    if (cands.length) {
+      const ex = await scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want);
+      scored = ex.scored;
+      covered = present.length;
+      observedDim = ex.observedDim;
+      scanned = validVectors;
+    }
+    if (invalid.length) {
+      const inv = scoreFullScan(ctx, meta, invalid.map((p) => p.id), chosen, qv, inLegacy, isRaw, spRows, want);
+      scored = mergeScored(scored, inv.scored, want);
+      covered = present.length;
+      if (!observedDim) observedDim = inv.observedDim;
+      scanned += inv.scanned;
+    }
+    rowsMs = Date.now() - tr;
+    if (scored) scan = 'bits';
+  }
+  if (!scored) {
+    const tr = Date.now();
+    const full = scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, want);
+    scored = full.scored;
+    covered = full.covered;
+    observedDim = full.observedDim;
+    scanned = full.scanned;
+    scan = 'full';
+    rowsMs = Date.now() - tr;
+  }
+  const tText = Date.now();
   const needlesForQuery = needles(_bm25.tokenize(query), query);
   const chunkCache = new Map();
   const hits = [];
@@ -9288,6 +9679,7 @@ async function semantic(ctx, query, opts) {
     if (c.h) seenHash.set(c.h, hit);
     hits.push(hit);
   }
+  const textMs = Date.now() - tText;
   return {
     ok: true,
     mode: 'semantic',
@@ -9297,6 +9689,17 @@ async function semantic(ctx, query, opts) {
     coverage: { sources: covered, total: keys.length },
     model: chosen.model,
     space: { model: chosen.model, dims: observedDim || qv.length || chosen.dims || null },
+    scan: scan,
+    vectors: scanned,
+    ms: {
+      meta: metaMs,
+      space: spaceMs,
+      query: queryMs,
+      bits: bitsMs,
+      rows: rowsMs,
+      text: textMs,
+      total: Date.now() - tStart,
+    },
   };
 }
 
@@ -9506,7 +9909,11 @@ async function searchMode(ctx, query, opts, mode) {
       collapsed: (lex.collapsed || 0) + (sem.collapsed || 0) + (fused.collapsed || 0),
       semanticCoverage: sem.coverage,
       space: sem.space || null,
+      scan: sem.scan || null,
+      vectors: sem.vectors || 0,
+      ms: sem.ms || null,
     };
+    if (sem.space) out.semanticSpace = sem.space;
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
     return out;
   }
@@ -9846,6 +10253,8 @@ export {
   classifyCachePath,
   catalog,
   status,
+  hasIndex,
+  buildBitsNow,
   backgroundStatus,
   acquireEmbedLock,
   spawnBackgroundEmbed,
