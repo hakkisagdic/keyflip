@@ -245,12 +245,19 @@ function residualCheck(text, opts) {
   });
   const byCategory = {};
   const secCount = secMatches.length + lineRes.count;
+  let bodyRun = 0;
+  // FAB-4806: a key can span three chunks; the middle one has neither BEGIN nor END. For a remote endpoint a run of
+  // base64 body lines is not clean (never masked here, and local behaviour is unchanged).
+  if (opts.remote && _secretscan.hasBase64BodyRun(s)) {
+    bodyRun = 1;
+    byCategory['base64-body'] = 1;
+  }
   if (secCount > 0) byCategory.secret = secCount;
   for (let i = 0; i < piiMatches.length; i++) {
     const lbl = (piiMatches[i] && piiMatches[i].label) || 'pii';
     byCategory[lbl] = (byCategory[lbl] || 0) + 1;
   }
-  const count = secCount + piiMatches.length;
+  const count = secCount + bodyRun + piiMatches.length;
   return { clean: count === 0, count: count, byCategory: byCategory };
 }
 

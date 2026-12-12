@@ -34,5 +34,16 @@ The value, any part of it, its length and any digest never appear. The output is
 
 ## Pattern version
 
-`secretscan.PATTERN_VERSION` (now 3) is stored with every raw row. Rows with an older version are re-scrubbed in place
+`secretscan.PATTERN_VERSION` (now 4) is stored with every raw row. Rows with an older version are re-scrubbed in place
 before `--embed-raw` embeds them, so a new pattern reaches stored rows with no extra step.
+
+## Split private keys
+
+A key can be cut by a chunk boundary. `secretscan` masks a `BEGIN ... PRIVATE KEY` header with the base64 body after it,
+and a base64 body that ends in an `END ... PRIVATE KEY` line, in the forms tool output gives a body: real or escaped
+newlines (`\n`, `\r\n`, `\\n`), indented, quoted (`> `), diff (`+`, space), numbered (`2\t`, `2:`, `2|`) and string
+concatenation, including a short last line. The walk is linear (32 KB window per key).
+
+The middle of a key spanning three chunks has neither header. For a remote endpoint only, `residualCheck` reports a run
+of 3 or more consecutive base64 body lines of 56 to 76 characters as category `base64-body`: the chunk is refused, not
+masked. Local endpoints are unchanged.

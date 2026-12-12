@@ -1808,8 +1808,8 @@ function prepareEmbedInput(text, space, opts) {
 
   const checkFn = typeof o.residualCheck === 'function' ? o.residualCheck : _convscrub.residualCheck;
   const checkOpts = cfg.maskPii
-    ? { categories: cfg.categories, custom: cfg.custom, includeGenericHex: false }
-    : { categories: ['secret'], custom: [], includeGenericHex: false };
+    ? { categories: cfg.categories, custom: cfg.custom, includeGenericHex: false, remote: cfg.isRemote }
+    : { categories: ['secret'], custom: [], includeGenericHex: false, remote: cfg.isRemote };
   const resCheck = checkFn(out, checkOpts);
   const clean = !!(resCheck && resCheck.clean);
   const residual = clean ? {} : extractResidualCategories(resCheck);

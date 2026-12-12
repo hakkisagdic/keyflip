@@ -14,7 +14,7 @@
 // secret is a leak. Paths to secret FILES live in secretpaths.js — different concern.
 
 /**
- * @typedef {{ label: string, re: RegExp, validate?: (match: string) => boolean, proseSkip?: boolean }} SecretPattern
+ * @typedef {{ label: string, re: RegExp, validate?: (match: string) => boolean, proseSkip?: boolean, spans?: (text: string) => { start: number, end: number }[] }} SecretPattern
  */
 
 /**
@@ -28,7 +28,7 @@
 const REDACTED = '«keyflip_redacted»';
 const SECRET_MARKER = '[REDACTED:secret]';
 /** @type {number} */
-const PATTERN_VERSION = 3; // Bump whenever SECRET_PATTERNS changes.
+const PATTERN_VERSION = 4; // Bump whenever SECRET_PATTERNS changes.
 
 /**
  * Build a case-insensitive regex fragment using character classes so callers that compile
@@ -162,24 +162,283 @@ const GENERIC_API_KEY_RE = new RegExp(
     '[A-Za-z0-9_.~+/-]{16,}={0,2}(?![A-Za-z0-9_.~+/-])',
 );
 
+// ---- PEM fragments (FAB-4806) -------------------------------------------------------------------
+// A private key can be cut by a chunk boundary, so one chunk holds only the BEGIN header plus the first body lines, and
+// another only the last body lines plus the END line. The body then appears in the forms transcripts and tool output
+// give it: real newlines, escaped newlines (\n, \r\n, \\n), indented, quoted (`> `), diff (`+`, ` `), numbered
+// (`  2\t`, `2:`, `2|`) and string-concatenated lines. Everything here is a single linear walk: find the header lines,
+// then walk over body pieces within PEM_WINDOW characters; nothing rescans text it already walked.
+const NEVER_MATCHES = /(?!)/;
+const PEM_WINDOW = 32768;
+const PEM_HEADER_RE = /-----(BEGIN|END) (?:[A-Z0-9]+ ){0,4}PRIVATE KEY-----/g;
+const PEM_SEP_RE = /(?:\\{1,2}r)?\\{1,2}n|\r?\n|\r/g;
+const PEM_LINE_RE =
+  /^[ \t]*(?:[>|-][ \t]*)*\+?[ \t]*(?:\d{1,6}[ \t]*[:|\t][ \t]*)?["'`]?([A-Za-z0-9+/]+={0,2})(["'`]?[ \t]*[+,;]?[ \t]*\\?)$/;
+const PEM_DECOR_RE = /^[ \t>|+"'`,;\\-]*$/;
+const PEM_HEAD_LINE_RE = /^[ \t]*(?:Proc-Type|DEK-Info):/i;
+
+/**
+ * Split text[from..to) into line segments at real or escaped newlines.
+ * @param {string} win - The text window.
+ * @returns {{ start: number, end: number }[]} Segment bounds relative to the window.
+ */
+function pemSegments(win) {
+  const segs = [];
+  const re = new RegExp(PEM_SEP_RE.source, 'g');
+  let pos = 0;
+  let m;
+  while ((m = re.exec(win)) !== null) {
+    segs.push({ start: pos, end: m.index });
+    pos = m.index + m[0].length;
+  }
+  segs.push({ start: pos, end: win.length });
+  return segs;
+}
+
+/**
+ * Classify one segment: a base64 body piece (with its length and where the piece starts and ends in the segment),
+ * a decoration-only or empty line, or something else (null).
+ * @param {string} s - The segment text.
+ * @returns {{ piece: boolean, len?: number, trim?: number, end?: number } | null}
+ */
+function pemClassify(s) {
+  if (PEM_DECOR_RE.test(s)) return { piece: false };
+  const m = PEM_LINE_RE.exec(s);
+  if (!m) return null;
+  let trim = 0;
+  while (trim < s.length && (s[trim] === ' ' || s[trim] === '\t')) trim++;
+  return { piece: true, len: m[1].length, trim: trim, end: s.length - m[2].length };
+}
+
+const PEM_ESC_SEP_RE = /(?:\\{1,2}r)?\\{1,2}n/y;
+
+/**
+ * First line separator (real or escaped newline) at or after `pos` and before `limit`.
+ * @param {string} t - Text.
+ * @param {number} pos - Start index.
+ * @param {number} limit - Exclusive end index.
+ * @returns {{ idx: number, len: number } | null}
+ */
+function pemNextSep(t, pos, limit) {
+  const re = PEM_ESC_SEP_RE;
+  for (let i = pos; i < limit; i++) {
+    const c = t.charCodeAt(i);
+    if (c === 10) return { idx: i, len: 1 };
+    if (c === 13) return { idx: i, len: t.charCodeAt(i + 1) === 10 ? 2 : 1 };
+    if (c === 92) {
+      re.lastIndex = i;
+      const m = re.exec(t);
+      if (m) return { idx: i, len: m[0].length };
+    }
+  }
+  return null;
+}
+
+/**
+ * Walk backward from `end` (exclusive) to the previous line separator, not below `lo`.
+ * @param {string} t - Text.
+ * @param {number} end - Exclusive end of the current segment.
+ * @param {number} lo - Lowest index to look at.
+ * @returns {{ start: number, prevEnd: number }} Where the segment starts and where the segment before it ends (-1: none).
+ */
+function pemPrevSep(t, end, lo) {
+  for (let i = end - 1; i >= lo; i--) {
+    const c = t.charCodeAt(i);
+    let j = -1; // last index of the content before the separator
+    if (c === 10) {
+      j = i - 1;
+      if (j >= lo && t.charCodeAt(j) === 13) j--;
+    } else if (c === 13) {
+      j = i - 1;
+    } else if (c === 110 && i > lo && t.charCodeAt(i - 1) === 92) {
+      j = i - 1;
+      let k = 0;
+      while (j >= lo && t.charCodeAt(j) === 92 && k < 2) {
+        j--;
+        k++;
+      }
+      if (j > lo && t.charCodeAt(j) === 114 && t.charCodeAt(j - 1) === 92) {
+        j--;
+        k = 0;
+        while (j >= lo && t.charCodeAt(j) === 92 && k < 2) {
+          j--;
+          k++;
+        }
+      }
+    } else {
+      continue;
+    }
+    return { start: i + 1, prevEnd: j + 1 };
+  }
+  return { start: lo, prevEnd: -1 };
+}
+
+/**
+ * Find private-key fragments: `BEGIN` -> the header plus the body that follows it; `END` -> the body that precedes an END
+ * line plus the END line; `BLOCK` -> a complete BEGIN..END block. Linear in the text length: the headers are found once,
+ * and a walk never goes past the neighbouring header, so no character is walked twice.
+ * @param {string} text - Input text.
+ * @param {'BEGIN' | 'END' | 'BLOCK'} edge - Which fragment kind to find.
+ * @returns {{ start: number, end: number }[]} Sorted, non-overlapping spans.
+ */
+function pemSpans(text, edge) {
+  const spans = [];
+  if (text.indexOf('PRIVATE KEY-----') === -1) return spans;
+  const hre = new RegExp(PEM_HEADER_RE.source, 'g');
+  /** @type {{ start: number, end: number, begin: boolean }[]} */
+  const heads = [];
+  let h;
+  while ((h = hre.exec(text)) !== null) {
+    heads.push({ start: h.index, end: h.index + h[0].length, begin: h[1] === 'BEGIN' });
+  }
+  if (edge === 'BLOCK') {
+    let begin = -1;
+    for (const x of heads) {
+      if (x.begin) {
+        if (begin < 0) begin = x.start;
+      } else if (begin >= 0) {
+        spans.push({ start: begin, end: x.end });
+        begin = -1;
+      }
+    }
+    return spans;
+  }
+  for (let k = 0; k < heads.length; k++) {
+    const x = heads[k];
+    if (x.begin !== (edge === 'BEGIN')) continue;
+    let start = x.start;
+    let end = x.end;
+    if (edge === 'BEGIN') {
+      const limit = Math.min(x.end + PEM_WINDOW, k + 1 < heads.length ? heads[k + 1].start : text.length, text.length);
+      let pos = x.end;
+      let big = false;
+      for (;;) {
+        const sep = pemNextSep(text, pos, limit);
+        const segEnd = sep ? sep.idx : limit;
+        const s = text.slice(pos, segEnd);
+        if (!big && PEM_HEAD_LINE_RE.test(s)) {
+          end = segEnd;
+        } else {
+          const c = pemClassify(s);
+          if (!c) break;
+          if (c.piece) {
+            if (c.len < 16 && !big) break;
+            end = pos + (c.end || 0);
+            if (c.len < 16) break; // a short last line closes the key
+            big = true;
+          }
+        }
+        if (!sep) break;
+        pos = sep.idx + sep.len;
+      }
+    } else {
+      const lo = Math.max(k > 0 ? heads[k - 1].end : 0, x.start - PEM_WINDOW);
+      let segEnd = x.start;
+      for (;;) {
+        const seg = pemPrevSep(text, segEnd, lo);
+        const c = pemClassify(text.slice(seg.start, segEnd));
+        if (!c) break;
+        if (c.piece) start = seg.start + (c.trim || 0);
+        if (seg.prevEnd < 0) break;
+        segEnd = seg.prevEnd;
+      }
+    }
+    spans.push({ start: start, end: end });
+  }
+  return spans;
+}
+
+/**
+ * True when the text holds a run of 3 or more consecutive base64 body lines of 56 to 76 characters, in any of the
+ * separator forms above: the middle of a key whose BEGIN and END are both in other chunks.
+ * @param {string | null | undefined} text - Input text.
+ * @returns {boolean}
+ */
+function hasBase64BodyRun(text) {
+  const s = String(text == null ? '' : text);
+  if (s.length < 56 * 3) return false;
+  const segs = pemSegments(s);
+  let run = 0;
+  for (const sg of segs) {
+    if (sg.end - sg.start < 56) {
+      run = 0;
+      continue;
+    }
+    const c = pemClassify(s.slice(sg.start, sg.end));
+    if (c && c.piece && c.len >= 56 && c.len <= 76) {
+      run++;
+      if (run >= 3) return true;
+    } else {
+      run = 0;
+    }
+  }
+  return false;
+}
+
+/**
+ * All matches of one pattern in a text, as spans. The one place that knows how a pattern (regex or span finder) matches.
+ * @param {SecretPattern} p - The pattern.
+ * @param {string} s - The text.
+ * @returns {{ start: number, end: number }[]} Spans in text order.
+ */
+function patternSpans(p, s) {
+  if (p.spans) return p.spans(s);
+  const out = [];
+  const re = new RegExp(p.re.source, 'g');
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    if (m[0] === '') {
+      re.lastIndex++;
+      continue;
+    }
+    if (!p.validate || p.validate(m[0])) out.push({ start: m.index, end: m.index + m[0].length });
+  }
+  return out;
+}
+
+/**
+ * A dash- or dot-separated identifier built from plain words and numbers (model ids such as `gpt-4o-mini-2024-07-18`,
+ * versions, CSS classes): three or more parts, each all letters, all digits, or a mixed part of at most 3 characters.
+ * A random token almost never splits into parts like that.
+ * @param {string} v - Candidate value.
+ * @returns {boolean}
+ */
+function isWordyIdentifier(v) {
+  const parts = v.split(/[-.]/);
+  if (parts.length < 3) return false;
+  return parts.every(function (x) {
+    return /^[A-Za-z]{1,14}$/.test(x) || /^[0-9]{1,8}$/.test(x) || /^[A-Za-z0-9]{1,3}$/.test(x);
+  });
+}
+
 // Known secret SHAPES. Each entry is { label, re }, consumed as new RegExp(re.source, 'g').
 // `label` exists so a REPORT can name the KIND of secret without ever quoting its value.
 /** @type {SecretPattern[]} */
 const SECRET_PATTERNS = [
   {
+    // BEGIN through the first END after it; linear (a lazy regex rescans to the end of the text for every unmatched BEGIN).
     label: 'private-key-block',
-    re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
+    re: NEVER_MATCHES,
+    spans: function (text) {
+      return pemSpans(text, 'BLOCK');
+    },
   }, // PEM private key block
   {
-    // FAB-4806: a block split by a chunk boundary. (a) BEGIN header without END: header plus the base64 body that follows.
-    // Runs after the complete-block pattern, so a complete block is already masked and cannot match here.
+    // FAB-4806: a block split by a chunk boundary. (a) a BEGIN header without its END: the header plus the base64 body
+    // that follows it. Found by the linear walk in pemSpans(), not by a regex, so no input can make it quadratic.
     label: 'private-key-header',
-    re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----(?:\s+(?:Proc-Type:[^\n]*|DEK-Info:[^\n]*|[A-Za-z0-9+/=]{16,}))*/,
+    re: NEVER_MATCHES,
+    spans: function (text) {
+      return pemSpans(text, 'BEGIN');
+    },
   },
   {
     // (b) the tail: base64 body lines that end in an END line whose BEGIN is in another chunk.
     label: 'private-key-tail',
-    re: /(?<![^\n])(?:[A-Za-z0-9+/=]{16,}[ \t]*\r?\n)*[A-Za-z0-9+/=]*-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
+    re: NEVER_MATCHES,
+    spans: function (text) {
+      return pemSpans(text, 'END');
+    },
   },
   { label: 'anthropic-api-key', re: /sk-ant-[A-Za-z0-9_-]{16,}/ }, // Anthropic API key (incl. sk-ant-api03-…, admin)
   { label: 'openai-style-key', re: /sk-(?:proj|live|test)?-?[A-Za-z0-9]{20,}/ }, // OpenAI / Stripe-ish sk- keys
@@ -254,6 +513,7 @@ const SECRET_PATTERNS = [
     re: /(?<=(?:access|auth|api|credentials?|creds|key|passw(?:or)?d|secret|token)[ \t\w.-]{0,20}["'\s]{0,3}(?:=>|:=|\|\||\?=|[=:>])[`'"\s=]{0,5})[A-Za-z0-9_.=-]{10,150}/i,
     validate: function (match) {
       if (/redacted|placeholder|changeme|your[_-]/i.test(match)) return false;
+      if (isWordyIdentifier(match)) return false;
       if (!/[0-9]/.test(match) || !/[A-Za-z]/.test(match)) return false;
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(match)) return false;
       if (/\.(?:js|mjs|cjs|ts|tsx|jsx|json|jsonl|md|yml|yaml|env|py|go|rs|sh|txt|html|css|sql|log)$/i.test(match)) {
@@ -382,6 +642,24 @@ function maskSecrets(text, opts) {
   for (const p of patterns) {
     if (!p || !p.re) continue;
     if (p.proseSkip && !includeGenericHex) continue;
+    const label = p.label || 'unnamed-secret';
+    if (p.spans) {
+      const spans = patternSpans(p, out);
+      if (spans.length) {
+        const pieces = [];
+        let at = 0;
+        for (const sp of spans) {
+          if (sp.start < at) continue;
+          pieces.push(out.slice(at, sp.start), marker);
+          at = sp.end;
+        }
+        pieces.push(out.slice(at));
+        out = pieces.join('');
+        count += spans.length;
+        byLabel[label] = (byLabel[label] || 0) + spans.length;
+      }
+      continue;
+    }
     let re;
     try {
       re = new RegExp(p.re.source, 'g');
@@ -391,7 +669,6 @@ function maskSecrets(text, opts) {
     out = out.replace(re, function (match) {
       if (p.validate && !p.validate(match)) return match;
       count++;
-      const label = p.label || 'unnamed-secret';
       byLabel[label] = (byLabel[label] || 0) + 1;
       return marker;
     });
@@ -411,15 +688,7 @@ function scanText(text, opts) {
   const matches = [];
   for (const p of SECRET_PATTERNS) {
     if (p.proseSkip && !includeGenericHex) continue;
-    let m;
-    const re = new RegExp(p.re.source, 'g');
-    while ((m = re.exec(s)) !== null) {
-      if (m[0] === '') {
-        re.lastIndex++;
-        continue;
-      }
-      if (!p.validate || p.validate(m[0])) matches.push(m[0]);
-    }
+    for (const sp of patternSpans(p, s)) matches.push(s.slice(sp.start, sp.end));
   }
   return matches;
 }
@@ -434,18 +703,7 @@ function scanLabeled(text) {
   const s = String(text == null ? '' : text);
   const found = new Set();
   for (const p of SECRET_PATTERNS) {
-    let m;
-    const re = new RegExp(p.re.source, 'g');
-    while ((m = re.exec(s)) !== null) {
-      if (m[0] === '') {
-        re.lastIndex++;
-        continue;
-      }
-      if (!p.validate || p.validate(m[0])) {
-        found.add(p.label || 'unnamed-secret');
-        break;
-      }
-    }
+    if (patternSpans(p, s).length) found.add(p.label || 'unnamed-secret');
   }
   return Array.from(found).sort();
 }
@@ -554,6 +812,8 @@ export {
   REDACTED,
   SECRET_MARKER,
   PATTERN_VERSION,
+  hasBase64BodyRun,
+  patternSpans,
   SECRET_PATTERNS,
   shannonEntropy,
   isCredentialKey,

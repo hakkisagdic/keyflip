@@ -175,6 +175,12 @@ function detect(text, opts) {
     if (cat === 'secret') {
       secretscan.SECRET_PATTERNS.forEach(function (p) {
         if (p.proseSkip && !includeGenericHex) return;
+        if (p.spans) {
+          secretscan.patternSpans(p, s).forEach(function (sp) {
+            matches.push({ start: sp.start, end: sp.end, label: 'secret', match: s.slice(sp.start, sp.end) });
+          });
+          return;
+        }
         Array.prototype.push.apply(matches, collect(s, p.re, 'secret', p.validate));
       });
     } else if (BUILTIN[cat]) {
