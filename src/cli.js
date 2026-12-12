@@ -9214,6 +9214,47 @@ async function cmdHook(ctx, rest) {
   return fail('usage: keyflip hook <desktop-notice | install --desktop-notice | uninstall --desktop-notice>');
 }
 
+// `keyflip desktop resume-pending [--json] [--ack <id>...]` — the record a Desktop scheduled task
+// reads after a restart for an exhausted account. It never sends a message itself and never wakes a
+// session; it only reports the ids and marks the ones the task delivered as acked.
+function cmdDesktopResumePending(ctx, rest) {
+  const acks = [];
+  for (let i = 1; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === '--ack') {
+      while (i + 1 < rest.length && rest[i + 1][0] !== '-') acks.push(rest[++i]);
+    } else if (a.indexOf('--ack=') === 0) {
+      acks.push(a.slice('--ack='.length));
+    }
+  }
+  const r = _desktoprestart.resumePending(ctx, { ack: acks });
+  if (r && r.damaged) return fail('the desktop resume record is damaged; remove desktop-resume.json to start clean');
+  if (r && r.error) return fail(r.error);
+  if (JSON_MODE) {
+    jsonOut(r);
+    return;
+  }
+  if (r.switching) {
+    print('A Desktop switch is still in progress; nothing to resume yet.');
+    return;
+  }
+  if (!r.sessions || !r.sessions.length) {
+    print('No Desktop sessions are waiting to be resumed.');
+    return;
+  }
+  print(
+    'Desktop sessions interrupted by the switch to ' +
+      (r.to || 'another account') +
+      ' (from ' +
+      (r.from || 'unknown') +
+      '):',
+  );
+  r.sessions.forEach(function (id) {
+    print('  ' + id);
+  });
+  if (r.skipped) print('  (' + r.skipped + ' working session(s) had no host session id and could not be listed)');
+}
+
 async function cmdAgent(ctx, rest) {
   const sub = rest[0];
   // keyflip's own supervision loop (run, install, uninstall, supervisor); the rest is the desktop flow.
@@ -21024,6 +21065,15 @@ async function dispatch(ctx, cmd, rest) {
           'claude-desktop',
         );
       case 'desktop':
+        if (rest[0] === 'resume-pending') {
+          return withLock(
+            ctx,
+            function () {
+              return cmdDesktopResumePending(ctx, rest);
+            },
+            'claude-desktop',
+          );
+        }
         if (rest[0] === 'gateway-experimental') {
           return withLock(
             ctx,
@@ -21033,7 +21083,7 @@ async function dispatch(ctx, cmd, rest) {
             'claude-desktop',
           );
         }
-        return fail('usage: keyflip desktop gateway-experimental <provider>');
+        return fail('usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>');
       case 'sync':
         return cmdSync(ctx, rest);
       case 'group':

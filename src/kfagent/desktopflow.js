@@ -279,7 +279,12 @@ async function runTick(ctx, opts) {
       const rawSess = await sessionsFn(ctx);
       sessList = Array.isArray(rawSess)
         ? rawSess.filter(function (s) {
-            return s && s.entrypoint === 'claude-desktop' && (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid));
+            return (
+              s &&
+              s.entrypoint === 'claude-desktop' &&
+              (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid)) &&
+              !(typeof opts.isIgnoredSession === 'function' && opts.isIgnoredSession(s))
+            );
           })
         : [];
     } catch {
@@ -349,7 +354,12 @@ async function runTick(ctx, opts) {
       const raw = await sessionsFn(ctx);
       currentSessions = Array.isArray(raw)
         ? raw.filter(function (s) {
-            return s && s.entrypoint === 'claude-desktop' && (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid));
+            return (
+              s &&
+              s.entrypoint === 'claude-desktop' &&
+              (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid)) &&
+              !(typeof opts.isIgnoredSession === 'function' && opts.isIgnoredSession(s))
+            );
           })
         : [];
     } catch {
@@ -358,6 +368,19 @@ async function runTick(ctx, opts) {
     const busyCount = currentSessions.filter(function (s) {
       return s.status === 'busy';
     }).length;
+    // What a quit now would cut: the ids Desktop's session messages accept, and how many working
+    // sessions had none to record. Kept on the journal when the flow proceeds (not while it waits).
+    const busySessions = [];
+    let busySkipped = 0;
+    currentSessions.forEach(function (s) {
+      if (!s || s.status === 'idle') return;
+      const id = typeof s.hostSessionId === 'string' && s.hostSessionId ? s.hostSessionId : null;
+      if (id) {
+        if (busySessions.indexOf(id) === -1) busySessions.push(id);
+      } else {
+        busySkipped++;
+      }
+    });
     const tNow = now();
     const waitStart = typeof rec.turnWaitStartedAt === 'number' ? rec.turnWaitStartedAt : tNow;
     const elapsedMs = Math.max(0, tNow - waitStart);
@@ -430,6 +453,8 @@ async function runTick(ctx, opts) {
       nowMs: tNow,
       turnWaitStartedAt: waitStart,
       decisions: { K2: k2 },
+      busySessions: busySessions,
+      busySkipped: busySkipped,
     });
     await hook('turn_edge');
   }
