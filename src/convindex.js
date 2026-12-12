@@ -9798,6 +9798,10 @@ async function auditEmbedInput(ctx, opts) {
 // the files, then re-embeds a random sample locally and writes only when the sample agrees (parity gate). Both
 // halves are local files: nothing here talks to a network host except the raw space's own embedding endpoint.
 const EXTERNAL_LINES_PER_FILE = 50000;
+const EXTERNAL_READ_CHUNKS = 2000; // chunks read at once from one source: a raw source can hold over 100000
+// float16 keeps a vector only when its largest component is in this range: above it becomes Infinity, below it fades to 0.
+const EXTERNAL_F16_MAX = 65504;
+const EXTERNAL_F16_MIN = 1e-3;
 const EXTERNAL_PARITY_SAMPLE = 64;
 const EXTERNAL_PARITY_MEDIAN_MIN = 0.9999;
 const EXTERNAL_PARITY_MIN_COS = 0.999;
@@ -9852,6 +9856,23 @@ function externalSourceSnap(state, source) {
   return JSON.stringify([s && s.hash, s && s.chunks, s && s.chunkBytes, state.rowOf(source)]);
 }
 
+// Walk a source's raw chunks from byte `off`, holding at most `batch` of them. `fn(g, i)` returns false to stop.
+// Returns how many chunks `fn` saw, or null when the file cannot be read.
+function walkRawChunks(file, off, end, max, batch, fn) {
+  let seen = 0;
+  let pos = off;
+  while (seen < max) {
+    const got = readRawChunks(file, pos, end, Math.min(batch, max - seen));
+    if (!got) return null;
+    if (!got.length) break;
+    for (const g of got) {
+      if (fn(g, seen++) === false) return seen;
+    }
+    pos = got[got.length - 1].end;
+  }
+  return seen;
+}
+
 function gitleaksFindings(file, bin, opts) {
   if (typeof opts.gitleaksRun === 'function') return opts.gitleaksRun(file);
   const res = childProcess.spawnSync(
@@ -9889,8 +9910,12 @@ function keyflipVersion() {
   }
 }
 
+function sha256Of(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
 function sha256File(file) {
-  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  return sha256Of(fs.readFileSync(file));
 }
 
 function writePrivateFile(file, data) {
@@ -9922,6 +9947,7 @@ function exportEmbedInput(ctx, opts) {
   }
 
   const linesPerFile = opts.linesPerFile > 0 ? Math.floor(Number(opts.linesPerFile)) : EXTERNAL_LINES_PER_FILE;
+  const readChunksAtOnce = opts.readChunks > 0 ? Math.floor(Number(opts.readChunks)) : EXTERNAL_READ_CHUNKS;
   fs.mkdirSync(out, { recursive: true, mode: 0o700 });
   fs.chmodSync(out, 0o700);
   const tmpDir = useGitleaks ? fs.mkdtempSync(path.join(opts.tmpDir || os.tmpdir(), 'kf-gl-')) : null;
@@ -10016,18 +10042,16 @@ function exportEmbedInput(ctx, opts) {
       if (!n) continue;
       const row = st.rowOf(id);
       if (row.count >= n) continue;
-      const got = readRawChunks(chunkPath(st.rctx, id), row.off, s.chunkBytes || 0, n - row.count);
-      if (!got) continue;
       let expect = row.count;
-      for (const g of got) {
-        if (produced >= limit) break;
-        if (!g.c || g.c.n !== expect || typeof g.c.text !== 'string') break; // misaligned: the raw build repairs it
+      const step = function (g) {
+        if (produced >= limit) return false;
+        if (!g.c || g.c.n !== expect || typeof g.c.text !== 'string') return false; // misaligned: the raw build repairs it
         const prep = prepareEmbedInput(g.c.text, maskSpace, maskOpts);
         if (!prep.clean) {
           // vectors are a prefix of a source's chunks: nothing after a refused chunk can come back
           addRefusedCounts(refused, prep.residual);
-          blockedTail += Math.max(0, got.length - (expect - row.count) - 1);
-          break;
+          blockedTail += Math.max(0, n - expect - 1);
+          return false;
         }
         cur.push({ id: externalChunkId(id, g.c.n), source: id, text: prep.text.slice(0, EMBED_MAX_CHARS) });
         if (cur.length > peakHeld) peakHeld = cur.length;
@@ -10035,7 +10059,10 @@ function exportEmbedInput(ctx, opts) {
         expect++;
         if (cur.length >= linesPerFile) finishFile();
         else if (produced % 10000 === 0) progress('masking');
-      }
+        return produced < limit;
+      };
+      const batch = Math.min(readChunksAtOnce, linesPerFile);
+      walkRawChunks(chunkPath(st.rctx, id), row.off, s.chunkBytes || 0, n - row.count, batch, step);
     }
     finishFile();
   } catch (e) {
@@ -10095,24 +10122,30 @@ function parseNpy(buf) {
   };
 }
 
-function readJsonLines(file) {
+function parseJsonLines(text) {
   const out = [];
-  for (const l of fs.readFileSync(file, 'utf8').split('\n')) {
+  for (const l of text.split('\n')) {
     if (l.trim()) out.push(JSON.parse(l));
   }
   return out;
+}
+
+function readJsonLines(file) {
+  return parseJsonLines(fs.readFileSync(file, 'utf8'));
 }
 
 // The vector rows of one file: { rows, dims, rowAt(i), idAt(i) | null }.
 function openExternalVectors(dir, index) {
   const npy = path.join(dir, externalFileName('vectors', index, 'npy'));
   if (fs.existsSync(npy)) {
-    const a = parseNpy(fs.readFileSync(npy));
-    return { rows: a.rows, dims: a.dims, rowAt: a.rowAt, idAt: null };
+    const buf = fs.readFileSync(npy);
+    const a = parseNpy(buf);
+    return { rows: a.rows, dims: a.dims, rowAt: a.rowAt, idAt: null, sha256: sha256Of(buf) };
   }
   const jl = path.join(dir, externalFileName('vectors', index, 'jsonl'));
   if (!fs.existsSync(jl)) throw new Error('vectors for ' + externalFileName('chunks', index, 'jsonl') + ' are missing');
-  const rows = readJsonLines(jl);
+  const buf = fs.readFileSync(jl);
+  const rows = parseJsonLines(buf.toString('utf8'));
   const dims = rows.length && Array.isArray(rows[0].v) ? rows[0].v.length : 0;
   return {
     rows: rows.length,
@@ -10123,7 +10156,18 @@ function openExternalVectors(dir, index) {
       return Float32Array.from(v.map(Number));
     },
     idAt: (i) => rows[i].id,
+    sha256: sha256Of(buf),
   };
+}
+
+// Open a vector file again and refuse it when it is not the one that was checked: the parity gate takes minutes, and
+// a file replaced meanwhile would be stored unchecked.
+function reopenExternalVectors(dir, p) {
+  const vec = openExternalVectors(dir, p.index);
+  if (vec.sha256 !== p.sha256) {
+    throw new Error('the vectors of ' + externalFileName('chunks', p.index, 'jsonl') + ' changed during the import; run it again');
+  }
+  return vec;
 }
 
 function median(sorted) {
@@ -10217,13 +10261,18 @@ async function importVectors(ctx, opts) {
     }
     for (let i = 0; i < vec.rows; i++) {
       const r = vec.rowAt(i);
+      let top = 0;
       for (let j = 0; j < r.length; j++) {
         if (!Number.isFinite(r[j])) return fail(f.name + ' row ' + (i + 1) + ': NaN or Infinity in the vectors');
+        top = Math.max(top, Math.abs(r[j]));
+      }
+      if (top > EXTERNAL_F16_MAX || top < EXTERNAL_F16_MIN) {
+        return fail(f.name + ' row ' + (i + 1) + ': the vector does not fit float16 (largest component ' + top.toPrecision(3) + '); normalise the vectors first');
       }
     }
     fileStart.push(totalRows);
     totalRows += vec.rows;
-    plan.push({ index: index, entries: entries });
+    plan.push({ index: index, entries: entries, sha256: vec.sha256 });
   }
   if (manifest.count != null && manifest.count !== totalRows) return fail('manifest count differs from the files');
   report.chunks = totalRows;
@@ -10235,12 +10284,16 @@ async function importVectors(ctx, opts) {
   for (const [source, t] of next) {
     const s = st.meta.sources[source];
     const need = t.count - t.base;
-    const got = readRawChunks(chunkPath(st.rctx, source), t.off, s.chunkBytes || 0, need);
-    if (!got || got.length < need) return fail('the raw chunk file of ' + source + ' cannot be read');
-    for (let k = 0; k < need; k++) {
-      if (!got[k].c || got[k].c.n !== t.base + k) return fail('the raw chunk file of ' + source + ' is misaligned');
-    }
-    t.ends = got.map((g) => g.end);
+    const ends = [];
+    let aligned = true;
+    const seen = walkRawChunks(chunkPath(st.rctx, source), t.off, s.chunkBytes || 0, need, EXTERNAL_READ_CHUNKS, (g, k) => {
+      aligned = !!g.c && g.c.n === t.base + k;
+      ends.push(g.end);
+      return aligned;
+    });
+    if (!aligned) return fail('the raw chunk file of ' + source + ' is misaligned');
+    if (seen === null || seen < need) return fail('the raw chunk file of ' + source + ' cannot be read');
+    t.ends = ends;
   }
 
   // parity gate: the same masked text, embedded by the raw space's own endpoint, against the imported vector.
@@ -10286,7 +10339,12 @@ async function importVectors(ctx, opts) {
   for (const [fi, idxs] of byFile) {
     const index = fi + 1;
     const lines = readJsonLines(path.join(dir, manifest.files[fi].name));
-    const vec = openExternalVectors(dir, index);
+    let vec;
+    try {
+      vec = reopenExternalVectors(dir, plan[fi]);
+    } catch (e) {
+      return fail(e.message + '; nothing was written');
+    }
     for (let b = 0; b < idxs.length; b += EXTERNAL_PARITY_BATCH) {
       const part = idxs.slice(b, b + EXTERNAL_PARITY_BATCH);
       let local;
@@ -10352,9 +10410,17 @@ async function importVectors(ctx, opts) {
         }
       }
       st = fresh; // the legacy meta is written back whole: write the fresh one, not the copy read before the gate
+      // Every vector file must still be the one the checks and the gate saw, before the first byte is written.
+      for (const p of plan) {
+        try {
+          reopenExternalVectors(dir, p);
+        } catch (e) {
+          return fail(e.message + '; nothing was written');
+        }
+      }
       const updates = new Map();
       for (const p of plan) {
-        const vec = openExternalVectors(dir, p.index);
+        const vec = reopenExternalVectors(dir, p); // throws before the rows below are recorded in the meta
         const perSource = new Map();
         p.entries.forEach((e, i) => {
           if (!perSource.has(e.source)) perSource.set(e.source, []);

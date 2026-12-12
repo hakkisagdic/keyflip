@@ -37,6 +37,8 @@ keyflip conv index --export-embed-input --layer raw --out DIR [--shard k/n] [--l
 
 For each `chunks-NNNN.jsonl` provide `vectors-NNNN.npy` (float16 `<f2` or float32 `<f4`, C order, shape
 `[lines, dims]`, row i = line i) or `vectors-NNNN.jsonl` (`{ "id": ..., "v": [...] }` per line, same order).
+L2-normalised vectors are the safe choice: they are stored as float16, so a vector whose largest component is above
+65504 or below 0.001 is refused. Do not change the files while the import runs; a changed file is refused.
 
 ## Import
 

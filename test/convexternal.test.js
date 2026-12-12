@@ -456,14 +456,19 @@ test('export: streams chunk files, holding at most one file of lines at a time',
     onProgress: (p) => events.push(p),
     gitleaksRun: (file) => {
       // each call happens while the export is still running: the files written so far are all that exists
-      seen.push({ written: fs.readdirSync(out).filter((n) => n.startsWith('chunks-')).length, lines: fs.readFileSync(file, 'utf8').split('\n').length - 1 });
+      seen.push({
+        written: fs.readdirSync(out).filter((n) => n.startsWith('chunks-')).length,
+        lines: fs.readFileSync(file, 'utf8').split('\n').length - 1,
+      });
       return [];
     },
   });
   assert.strictEqual(r.count, total);
   assert.ok(r.peakHeldLines <= 3, 'peak held lines ' + r.peakHeldLines);
   assert.ok(r.files.length >= 3 && seen.length === r.files.length);
-  seen.forEach((s, i) => assert.strictEqual(s.written, i, 'file ' + (i + 1) + ' is scanned before the next one exists'));
+  seen.forEach((s, i) =>
+    assert.strictEqual(s.written, i, 'file ' + (i + 1) + ' is scanned before the next one exists'),
+  );
   assert.strictEqual(events.filter((e) => e.phase === 'file').length, r.files.length);
   assert.strictEqual(events[events.length - 1].count, total);
 });
@@ -483,7 +488,13 @@ test('export: an emptied middle file takes no number, and the set imports', asyn
   assert.ok(call >= 3);
   assert.strictEqual(r.files.length, call - 1, 'the emptied file is not counted');
   r.files.forEach((f, i) => assert.strictEqual(f.name, 'chunks-' + String(i + 1).padStart(4, '0') + '.jsonl'));
-  assert.deepStrictEqual(fs.readdirSync(r.out).filter((n) => n.startsWith('chunks-')).sort(), r.files.map((f) => f.name));
+  assert.deepStrictEqual(
+    fs
+      .readdirSync(r.out)
+      .filter((n) => n.startsWith('chunks-'))
+      .sort(),
+    r.files.map((f) => f.name),
+  );
   writeVectors(r.out);
   const res = await convindex.importVectors(ctx, importOpts(r.out, {}, { dryRun: true }));
   assert.strictEqual(res.ok, true, JSON.stringify(res));
@@ -543,7 +554,13 @@ test('import: vectors committed by a concurrent --embed-raw during the parity ga
   const gate = async (url, body) => {
     if (!committed) {
       committed = {};
-      const e = await convindex.embedRaw(ctx, { duty: 100, embedBatch: 2, sleep: async () => {}, post: stub({}), maxChunks: 4 });
+      const e = await convindex.embedRaw(ctx, {
+        duty: 100,
+        embedBatch: 2,
+        sleep: async () => {},
+        post: stub({}),
+        maxChunks: 4,
+      });
       assert.ok(e.embeddedChunks > 0);
       committed = rawVecFiles(ctx);
       metaAfterCommit = JSON.stringify(rawMeta(ctx));
@@ -555,7 +572,11 @@ test('import: vectors committed by a concurrent --embed-raw during the parity ga
   assert.strictEqual(res.ok, false, JSON.stringify(res));
   assert.match(res.error, /changed while the parity gate ran/);
   assert.strictEqual(res.written, false);
-  assert.deepStrictEqual(rawVecFiles(ctx), committed, 'every vector the concurrent run wrote is still there, byte for byte');
+  assert.deepStrictEqual(
+    rawVecFiles(ctx),
+    committed,
+    'every vector the concurrent run wrote is still there, byte for byte',
+  );
   assert.strictEqual(JSON.stringify(rawMeta(ctx)), metaAfterCommit, 'the meta is untouched');
   // a second import, after the concurrent run, adds only what is still missing
   const second = exportRaw(ctx);
@@ -575,7 +596,11 @@ test('import: vectors scaled by 3 rank exactly like local vectors', async functi
   const res = await convindex.importVectors(ext, importOpts(r.out));
   assert.strictEqual(res.ok, true, JSON.stringify(res));
   const rank = async (c) => {
-    const s = await convindex.semantic(convindex.rawCtx(c), 'vectorword2 build', { post: stub({}), limit: 100, perConv: 100 });
+    const s = await convindex.semantic(convindex.rawCtx(c), 'vectorword2 build', {
+      post: stub({}),
+      limit: 100,
+      perConv: 100,
+    });
     assert.strictEqual(s.ok, true, JSON.stringify(s));
     return s.hits.map((h) => JSON.stringify([h.id || h.sessionId || h.session, h.chunk != null ? h.chunk : h.i, h.n]));
   };
@@ -583,4 +608,66 @@ test('import: vectors scaled by 3 rank exactly like local vectors', async functi
   const b = await rank(ext);
   assert.ok(a.length > 3);
   assert.deepStrictEqual(b, a);
+});
+
+test('export: reads a source in bounded batches and stops at --limit', async function () {
+  const ctx = await ready();
+  const whole = exportRaw(ctx);
+  const rows = (dir) =>
+    fs
+      .readdirSync(dir)
+      .filter((n) => n.startsWith('chunks-'))
+      .sort()
+      .map((n) => fs.readFileSync(path.join(dir, n), 'utf8'))
+      .join('');
+  for (const readChunks of [1, 2]) {
+    const r = exportRaw(ctx, { readChunks: readChunks });
+    assert.strictEqual(r.count, whole.count);
+    assert.strictEqual(rows(r.out), rows(whole.out), 'the batch size changes nothing in the files');
+  }
+  const open = fs.openSync;
+  let reads = 0;
+  fs.openSync = function (file, ...rest) {
+    if (String(file).includes(path.join('raw', 'chunks'))) reads++;
+    return open.call(fs, file, ...rest);
+  };
+  try {
+    assert.strictEqual(exportRaw(ctx, { readChunks: 1, limit: 1 }).count, 1);
+  } finally {
+    fs.openSync = open;
+  }
+  assert.strictEqual(reads, 1, 'one batch is read for one chunk');
+});
+
+test('import: a vector file replaced during the parity gate is refused and nothing is written', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  const before = JSON.stringify([rawVecFiles(ctx), rawMeta(ctx)]);
+  let replaced = false;
+  const gate = async (url, body) => {
+    const res = await stub({})(url, body);
+    if (!replaced) {
+      replaced = true;
+      writeVectors(r.out, (vecs) => vecs.map((v) => v.map(() => 0)));
+    }
+    return res;
+  };
+  const res = await convindex.importVectors(ctx, importOpts(r.out, {}, { post: gate }));
+  assert.ok(replaced);
+  assert.strictEqual(res.ok, false, JSON.stringify(res));
+  assert.match(res.error, /changed during the import/);
+  assert.strictEqual(JSON.stringify([rawVecFiles(ctx), rawMeta(ctx)]), before);
+});
+
+test('import: vectors that do not fit float16 are refused', async function () {
+  for (const scale of [1e5, 1e-9, 0]) {
+    const ctx = await ready();
+    const r = exportRaw(ctx);
+    writeVectors(r.out, (vecs) => vecs.map((v) => v.map((x) => x * scale)));
+    const res = await convindex.importVectors(ctx, importOpts(r.out));
+    assert.strictEqual(res.ok, false, 'scale ' + scale);
+    assert.match(res.error, /does not fit float16/);
+    assert.deepStrictEqual(rawVecFiles(ctx), {});
+  }
 });
