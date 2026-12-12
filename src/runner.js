@@ -967,14 +967,31 @@ function nowMsOf(deps) {
 }
 
 // A read-only, tri-state check. A successful signal-zero probe cannot establish identity across a boot.
+// The leader can exit while its process group keeps working; only ESRCH on the leader lets us ask the group.
 function fastAlive(rec, deps) {
   if (!rec || !Number.isSafeInteger(rec.pid) || rec.pid <= 0) return null;
+  const probe = (deps && deps.kill) || process.kill.bind(process);
+  let live = true;
   try {
-    ((deps && deps.kill) || process.kill.bind(process))(rec.pid, 0);
+    probe(rec.pid, 0);
   } catch (e) {
-    if (e && e.code === 'ESRCH') return false;
-    if (!e || e.code !== 'EPERM') return null;
+    if (e && e.code === 'EPERM') live = true;
+    else {
+      if (!e || e.code !== 'ESRCH') return null;
+      live = false;
+      if (Number.isSafeInteger(rec.pgid) && rec.pgid > 1) {
+        try {
+          probe(-rec.pgid, 0);
+          live = true;
+        } catch (g) {
+          if (g && g.code === 'EPERM') live = true;
+          else if (g && g.code === 'ESRCH') live = false;
+          else return null;
+        }
+      }
+    }
   }
+  if (!live) return false;
   let uptime;
   try {
     uptime = deps && typeof deps.uptime === 'function' ? deps.uptime() : os.uptime();
@@ -1045,7 +1062,10 @@ function processTable(deps) {
   } catch {
     text = null;
   }
-  const rows = Array.isArray(text) ? text : parsePs(text, hasCpu);
+  // A table a caller handed in is known, even when empty (the test guard's "no processes"); an
+  // empty answer from ps is not.
+  if (Array.isArray(text)) return text;
+  const rows = parsePs(text, hasCpu);
   if (rows.length) return rows;
   return Object.defineProperty([], 'unknown', { value: true });
 }
@@ -1924,7 +1944,8 @@ function resolveMaxRunMs(ctx, tool, maxHoursOpt) {
 
 /**
  * Hand a command to the runner. Returns the job record (state running, or queued when the runner has
- * not picked it up within waitMs). Throws when no runner is serving.
+ * not picked it up within waitMs). Throws when the runner is certainly not serving; an unknown runner
+ * state still queues the job and leaves the outcome to the pickup wait.
  */
 async function submit(ctx, spec, opts) {
   opts = opts || {};
@@ -1946,10 +1967,11 @@ async function submit(ctx, spec, opts) {
         ? !!opts.detach
         : String((detachEnv && detachEnv.KEYFLIP_RUN_DETACH) || '').trim() === '1';
   const rs = opts.assumeRunner ? { alive: true, pid: opts.assumeRunner } : runnerUp(ctx, opts.deps);
-  if (!rs.alive && !detach) {
-    const err = new Error(rs.alive === null ? RUNNER_UNVERIFIED_MESSAGE : RUNNER_DOWN_MESSAGE);
+  // Unknown is not "down": queue the job and let the wait decide. Only a certain "not serving" refuses.
+  if (rs.alive === false && !detach) {
+    const err = new Error(RUNNER_DOWN_MESSAGE);
     // @ts-ignore
-    err.code = rs.alive === null ? 'RUNNER_UNVERIFIED' : 'RUNNER_DOWN';
+    err.code = 'RUNNER_DOWN';
     throw err;
   }
   const cwd = path.resolve(spec.cwd || process.cwd());

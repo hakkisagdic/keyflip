@@ -10,6 +10,7 @@ import * as runner from '../src/runner.js';
 import { runCli } from '../src/runnercli.js';
 import { mcpTools } from '../src/runnermcp.js';
 import * as config from '../src/config.js';
+import { slow } from './helpers.js';
 
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-fast-'));
@@ -36,6 +37,19 @@ function runnerRecord(ctx, pid, startedAtMs = Date.now()) {
 }
 
 function noProcess() { assert.fail('fast listing must never start a child process'); }
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function groupAlive(pgid) {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (e) {
+    return e && e.code === 'EPERM';
+  }
+}
 
 function ioCapture() {
   let value;
@@ -126,7 +140,7 @@ test('CLI and MCP read all 4005 record files once and retain global slots under 
   assert.deepEqual(calls, []);
 });
 
-test('slow CLI leaves exactly one argument-free log before it is killed after a six-second record read', { timeout: 15000 }, async (t) => {
+test('slow CLI leaves exactly one argument-free log before it is killed after a six-second record read', { timeout: 15000 * slow() }, async (t) => {
   const ctx = fixture(t);
   record(ctx, 1, { state: 'exited' });
   const source = `
@@ -187,15 +201,15 @@ test('CLI run list --json never invokes a sleeping ps on PATH', async (t) => {
     fs.mkdirSync(stubDir);
     const marker = path.join(ctx.home, 'ps-started');
     fs.writeFileSync(path.join(stubDir, 'ps'), '#!' + process.execPath + '\n' +
-      'require("node:fs").writeFileSync(process.env.PS_MARKER, "started"); setTimeout(() => {}, 60000);\n', { mode: 0o700 });
+      'require("node:fs").writeFileSync(process.env.PS_MARKER, "started"); setTimeout(() => {}, ' + 60000 * slow() + ');\n', { mode: 0o700 });
     const start = Date.now();
     const result = spawnSync(process.execPath, ['bin/keyflip.js', 'run', 'list', '--json'], {
-      cwd: process.cwd(), timeout: 4500, encoding: 'utf8',
+      cwd: process.cwd(), timeout: 4500 * slow(), encoding: 'utf8',
       env: { ...process.env, HOME: ctx.home, KEYFLIP_CONFIG_DIR: ctx.configDir, KEYFLIP_VCS: 'off', PATH: stubDir + path.delimiter + process.env.PATH, PS_MARKER: marker },
     });
     assert.equal(fs.existsSync(marker), false, 'ps was never started');
     assert.equal(result.status, 0, result.stderr);
-    assert.ok(Date.now() - start < 5000);
+    assert.ok(Date.now() - start < 5000 * slow());
     const payload = JSON.parse(result.stdout);
     assert.equal(payload.runner.checked, 'pid');
     assert.equal(payload.jobs[0].alive, true);
@@ -301,11 +315,14 @@ test('a runner re-adopts a job whose process check timed out, without reporting 
   assert.equal(runner.readJob(ctx, rec.id).state, 'running');
 });
 
-test('unknown full runner checks are reported as unknown by service and detached submit', async (t) => {
+test('an unknown runner is never reported as down by a plain submit, service or detached submit', async (t) => {
   const ctx = fixture(t);
   runnerRecord(ctx, 42);
   const deps = { pidAlive: () => true, run: () => ({ code: 1, timedOut: true }) };
-  await assert.rejects(runner.submit(ctx, { owner: 'script:test', cmd: ['work'] }, { deps }), { code: 'RUNNER_UNVERIFIED' });
+  await assert.rejects(
+    runner.submit(ctx, { owner: 'script:test', cmd: ['work'], cwd: ctx.home }, { deps, waitMs: 150 }),
+    (e) => /did not pick the job up/.test(e.message) && e.code !== 'RUNNER_DOWN',
+  );
   const rec = await runner.submit(ctx, { owner: 'script:test', cmd: ['work'], detach: true, cwd: ctx.home }, { deps });
   assert.equal(rec.runnerAlive, null);
   assert.equal(runner.readJob(ctx, rec.id).runnerAlive, undefined, 'transient runner status is not persisted');
@@ -316,6 +333,175 @@ test('unknown full runner checks are reported as unknown by service and detached
   assert.match(out.lines[0], /unknown/);
   assert.doesNotMatch(out.lines[0], /not running/);
 });
+
+test('unknown runner: submit queues the job and succeeds when a runner picks it up', async (t) => {
+  const ctx = fixture(t);
+  runnerRecord(ctx, 42);
+  const deps = { pidAlive: () => true, run: () => ({ code: 1, timedOut: true }) };
+  const queueDir = path.join(ctx.configDir, 'runner', 'queue');
+  const picker = (async function () {
+    const deadline = Date.now() + 3000 * slow();
+    while (Date.now() < deadline) {
+      let files = [];
+      try {
+        files = fs.readdirSync(queueDir).filter((f) => f.endsWith('.json'));
+      } catch {
+        /* not written yet */
+      }
+      if (files.length) {
+        const id = files[0].slice(0, -'.json'.length);
+        const file = runner.jobFile(ctx, id);
+        for (let i = 0; i < 100; i++) {
+          try {
+            const cur = JSON.parse(fs.readFileSync(file, 'utf8'));
+            if (cur.state === 'queued') {
+              cur.state = 'running';
+              cur.pid = process.pid;
+              cur.pgid = 0;
+              fs.writeFileSync(file, JSON.stringify(cur));
+              return true;
+            }
+          } catch {
+            /* the submit may still be writing it */
+          }
+          await sleep(5);
+        }
+      }
+      await sleep(5);
+    }
+    return false;
+  })();
+  const rec = await runner.submit(ctx, { owner: 'script:test', cmd: ['work'], cwd: ctx.home }, { deps, waitMs: 2000 * slow() });
+  assert.equal(await picker, true, 'the fake runner saw the queue file');
+  assert.equal(rec.state, 'running');
+});
+
+test('unknown runner: a job nobody picks is withdrawn with the ordinary pickup error', async (t) => {
+  const ctx = fixture(t);
+  runnerRecord(ctx, 42);
+  const deps = { pidAlive: () => true, run: () => ({ code: 1, timedOut: true }) };
+  await assert.rejects(
+    runner.submit(ctx, { owner: 'script:test', cmd: ['work'], cwd: ctx.home }, { deps, waitMs: 200 * slow() }),
+    (e) => /did not pick the job up/.test(e.message) && e.code !== 'RUNNER_DOWN',
+  );
+  assert.deepEqual(fs.readdirSync(path.join(ctx.configDir, 'runner', 'queue')), []);
+  assert.equal(runner.allJobs(ctx)[0].state, 'failed');
+});
+
+test(
+  'fast list follows a live process group after the recorded leader has exited',
+  { skip: process.platform === 'win32' && 'POSIX-only: process groups' },
+  async (t) => {
+    const ctx = fixture(t);
+    const sh = spawn('/bin/sh', ['-c', 'sleep 30 & exit 0'], { detached: true, stdio: 'ignore' });
+    const pgid = sh.pid;
+    t.after(function () {
+      if (groupAlive(pgid)) {
+        try {
+          process.kill(-pgid, 'SIGKILL');
+        } catch {
+          /* already gone */
+        }
+      }
+    });
+    await once(sh, 'exit');
+    assert.ok(groupAlive(pgid), 'a member is still running in the group');
+    record(ctx, 1, { pid: pgid, pgid: pgid, startedAtMs: Date.now(), criticalSelf: true });
+    const [job] = runner.list(ctx, { fast: true }, { nowMs: Date.now() });
+    assert.equal(job.alive, true);
+    assert.equal(job.inCritical, true);
+    try {
+      process.kill(-pgid, 'SIGKILL');
+    } catch {
+      /* already gone */
+    }
+    for (let i = 0; i < 100 && groupAlive(pgid); i++) await sleep(20);
+    const [dead] = runner.list(ctx, { fast: true }, { nowMs: Date.now() });
+    assert.equal(dead.alive, false);
+  },
+);
+
+test('keyflip state prints unknown for a runner whose process cannot be verified', async (t) => {
+  const ctx = fixture(t);
+  runnerRecord(ctx, process.pid);
+  const stubDir = path.join(ctx.home, 'bin');
+  fs.mkdirSync(stubDir);
+  fs.writeFileSync(path.join(stubDir, 'ps'), '#!' + process.execPath + '\nprocess.exit(0);\n', { mode: 0o700 });
+  const r = spawnSync(process.execPath, ['bin/keyflip.js', 'state'], {
+    cwd: process.cwd(),
+    timeout: 4500 * slow(),
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      HOME: ctx.home,
+      KEYFLIP_CONFIG_DIR: ctx.configDir,
+      KEYFLIP_VCS: 'off',
+      PATH: stubDir + path.delimiter + process.env.PATH,
+    },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^Runner\s+unknown/m);
+  assert.doesNotMatch(r.stdout, /^Runner\s+not running/m);
+});
+
+test(
+  'run serve exits non-zero and never says "already serving" when the recorded pid cannot be verified',
+  { skip: process.platform === 'win32' && 'POSIX-only: process groups' },
+  async (t) => {
+    const ctx = fixture(t);
+    // A live child of this test stands in for the recorded runner; only its own pid is stopped afterwards.
+    const holder = spawn('sleep', ['60'], { stdio: 'ignore' });
+    t.after(function () {
+      try {
+        process.kill(holder.pid, 'SIGKILL');
+      } catch {
+        /* already gone */
+      }
+    });
+    const runnerJson = path.join(ctx.configDir, 'runner', 'runner.json');
+    runnerRecord(ctx, holder.pid);
+    const before = fs.readFileSync(runnerJson, 'utf8');
+    const stubDir = path.join(ctx.home, 'bin');
+    fs.mkdirSync(stubDir);
+    // `ps` answers nothing, so serve cannot verify the recorded pid: unknown, never "already serving".
+    fs.writeFileSync(path.join(stubDir, 'ps'), '#!' + process.execPath + '\nprocess.exit(0);\n', { mode: 0o700 });
+    const child = spawn(process.execPath, ['bin/keyflip.js', 'run', 'serve'], {
+      cwd: process.cwd(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        HOME: ctx.home,
+        KEYFLIP_CONFIG_DIR: ctx.configDir,
+        KEYFLIP_VCS: 'off',
+        PATH: stubDir + path.delimiter + process.env.PATH,
+      },
+    });
+    t.after(function () {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    });
+    let out = '';
+    child.stdout.on('data', (d) => {
+      out += d;
+    });
+    child.stderr.on('data', (d) => {
+      out += d;
+    });
+    const code = await new Promise(function (resolve, reject) {
+      const timer = setTimeout(function () {
+        child.kill('SIGKILL');
+        reject(new Error('run serve did not exit after an unverifiable pid: ' + out));
+      }, 15000 * slow());
+      child.once('exit', function (c) {
+        clearTimeout(timer);
+        resolve(c);
+      });
+    });
+    assert.notEqual(code, 0, 'an unverifiable runner is not "already serving": ' + out);
+    assert.doesNotMatch(out, /already serving/);
+    assert.match(out, /could not be verified/, out);
+    assert.equal(fs.readFileSync(runnerJson, 'utf8'), before, 'runner.json still names the recorded pid');
+  },
+);
 
 test('slow logger writes during an unfinished command, once, without arguments; caps history', async (t) => {
   const ctx = fixture(t);

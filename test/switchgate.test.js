@@ -423,6 +423,34 @@ test('a critical job of another tool, listed by orphans-at-risk for this app, bl
   assert.strictEqual(switchgate.check(ctx, 'kiro', { proc: PROC }).decision, 'go', 'not in Kiro: Kiro is free');
 });
 
+test('an unreadable process table blocks every critical job, whatever its tool, and says why', function () {
+  const ctx = makeCtx();
+  const other = fakeJob(ctx, { owner: 'script:deploy', tool: 'script', pid: 7001, pgid: 7001, criticalSelf: true });
+  const relaxed = fakeJob(ctx, { owner: 'script:idle', tool: 'script', pid: 7002, pgid: 7002, criticalSelf: false });
+  const blind = { ps: () => { throw new Error('ps failed'); }, alive: () => true, cwdOf: () => null };
+  const c = switchgate.check(ctx, 'cursor', { proc: blind });
+  assert.strictEqual(c.decision, 'wait');
+  assert.deepStrictEqual(c.blocking.map((b) => b.id), [other.id], 'a non-critical job never blocks');
+  assert.deepStrictEqual(c.blocking[0].reasons, ['self', 'at-risk-unknown']);
+  assert.strictEqual(c.blocking[0].atRisk, false);
+  assert.strictEqual(relaxed.state, 'running');
+  // A different tool is held too: with the table unknown nobody can prove the quit is safe.
+  assert.strictEqual(switchgate.check(ctx, 'kiro', { proc: blind }).decision, 'wait');
+});
+
+test('an unreadable job list waits with an explicit unknown blocker instead of reporting go', function () {
+  const ctx = makeCtx();
+  fakeJob(ctx, { criticalSelf: true });
+  const c = switchgate.check(ctx, 'cursor', {
+    atRisk: () => [],
+    jobs: () => { throw new Error('unreadable jobs dir'); },
+  });
+  assert.strictEqual(c.decision, 'wait');
+  assert.strictEqual(c.blocking.length, 1);
+  assert.strictEqual(c.blocking[0].id, 'unknown');
+  assert.deepStrictEqual(c.blocking[0].reasons, ['jobs-unknown']);
+});
+
 test('the MCP instance launch refuses at once, naming the job, while a Kiro job is critical', async function () {
   const ctx = makeCtx();
   // A live pid (this test process) so the record counts as running without any process seam.

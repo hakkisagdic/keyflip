@@ -866,8 +866,22 @@ async function runCli(ctx, rest, io, deps) {
     }
     case 'serve': {
       const r = await runner.serve(ctx, {});
-      // Exit 0: launchd restarts only a failed runner, so a second one does not loop every few seconds.
-      if (r && r.ok === false) io.print('a keyflip runner is already serving (pid ' + r.pid + '); nothing to do');
+      if (r && r.ok === false) {
+        if (r.reason === 'runner-unverified') {
+          // The recorded pid may be the runner, but we could not verify it. Never start a second one;
+          // exit non-zero so launchd notices that this attempt did not become the serving runner.
+          io.print(
+            'the recorded keyflip runner (pid ' +
+              r.pid +
+              ') could not be verified as serving; not starting a second one — ' +
+              runner.RUNNER_UNVERIFIED_MESSAGE,
+          );
+          process.exitCode = 1;
+        } else {
+          // Exit 0: launchd restarts only a failed runner, so a second one does not loop every few seconds.
+          io.print('a keyflip runner is already serving (pid ' + r.pid + '); nothing to do');
+        }
+      }
       return;
     }
     case 'install': {

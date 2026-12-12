@@ -504,7 +504,7 @@ test('MCP: the runner, ledger and state tools are listed; start and stop need co
 
 test(
   'a stale runner.json (crashed runner, pid reused) does not count as a serving runner',
-  { skip: !POSIX && 'POSIX-only: runner process groups' },
+  { skip: NEEDS_PS },
   async function (t) {
     const ctx = makeCtx();
     const other = ownSleep(t);

@@ -19306,7 +19306,13 @@ function printNowState(now) {
     print('  ' + tool + ': ' + parts.join('  '));
   });
   const r = now.runner || {};
-  print(style.bold('Runner') + ' ' + (r.alive ? 'serving (pid ' + r.pid + ')' : style.dim('not running')));
+  print(
+    style.bold('Runner') +
+      ' ' +
+      (r.alive === null
+        ? style.dim('unknown (process check unavailable)')
+        : r.alive ? 'serving (pid ' + r.pid + ')' : style.dim('not running')),
+  );
   if (!now.jobs.length) print('  no running jobs');
   now.jobs.forEach(function (j) {
     print(
