@@ -9133,7 +9133,10 @@ function readHookStdinPayload() {
     function onEnd() {
       finish();
     }
-    const timer = setTimeout(finish, 50);
+    // Claude Code closes stdin right after writing, so waiting for `end` normally costs nothing. On a loaded
+    // machine the session id can arrive well after 50 ms; a short cap used to store the notice under `default`,
+    // warning one session twice and silencing the next. The 2 s cap only holds a switch that is already open.
+    const timer = setTimeout(finish, 2000);
     if (timer && typeof timer.unref === 'function') timer.unref();
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', onData);
