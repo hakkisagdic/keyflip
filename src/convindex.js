@@ -696,6 +696,9 @@ function dropSourcesVectorsAllSpaces(lctx, ids) {
         /* best-effort */
       }
     }
+    // The sign bits must go too: no vector file is opened, the other records
+    // are copied into the same file. A missing bits file is fine.
+    _convbits.dropSources(bitsFile(lctx, hash), ids);
     const doc = readSpaceVec(lctx, hash);
     if (!doc || !doc.rows) continue;
     const drop = new Map();
@@ -4164,6 +4167,13 @@ async function buildRun(ctx, opts, box) {
       }
       report.stats = built.stats;
     }
+    if (!opts.dryRun && bitsBuildAllowed(report)) {
+      try {
+        report.bits = await buildBitsNow(ctx, opts);
+      } catch (e) {
+        report.bits = { main: { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) }, raw: null };
+      }
+    }
     report.peakRssBytes = guard.peakRss();
     return report;
   }
@@ -5296,6 +5306,13 @@ async function buildRun(ctx, opts, box) {
   if (scanStop) {
     report.stats = initialMeta.stats;
     await runRaw();
+    if (wantEmbed && !opts.dryRun && bitsBuildAllowed(report)) {
+      try {
+        report.bits = await buildBitsNow(ctx, opts);
+      } catch (e) {
+        report.bits = { main: { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) }, raw: null };
+      }
+    }
     report.peakRssBytes = guard.peakRss();
     return report;
   }
@@ -5362,7 +5379,7 @@ async function buildRun(ctx, opts, box) {
     }
   }
   await runRaw();
-  if (wantEmbed && !report.stopped && !opts.dryRun) {
+  if (wantEmbed && !opts.dryRun && bitsBuildAllowed(report)) {
     try {
       report.bits = await buildBitsNow(ctx, opts);
     } catch (e) {
@@ -9097,12 +9114,14 @@ function lexical(ctx, query, opts) {
 // index, so it must not allocate one object per chunk nor sort the whole list: the heap keeps
 // only the `cap` best and costs O(log cap) per candidate that beats the current worst.
 //
-// The order is (score desc, insertion order) — the same order a stable sort by score produces.
-// Two conversations can hold the very same text and therefore score identically, and the
-// earlier one has to stay in front.
+// The order is (score desc, source place asc, row asc) — the same order a stable
+// sort over the full scan's list (`keys`) produces. Two conversations can hold
+// the very same text and therefore score identically, and the earlier one has to
+// stay in front.
 function heapWorse(a, b) {
   if (a.score !== b.score) return a.score < b.score;
-  return a.seq > b.seq;
+  if (a.place !== b.place) return a.place > b.place;
+  return a.row > b.row;
 }
 
 function heapPush(heap, item) {
@@ -9265,6 +9284,17 @@ function buildBitsForLayer(ctx, meta, chosen, isRaw, inLegacy, eqOpts) {
   return _convbits.build(file, want);
 }
 
+// A bits build happens at the end of a normal or an --embed-only run, also when
+// the run stopped on its time limit. It never runs after a memory stop or while
+// embedding is paused: those leave the old file in place for the next run.
+function bitsBuildAllowed(report) {
+  if (!report) return true;
+  if (report.paused) return false;
+  if (report.embedding && report.embedding.paused) return false;
+  if (report.stopped && (report.stopped.reason === 'memory' || report.stopped.reason === 'paused')) return false;
+  return true;
+}
+
 async function buildBitsNow(ctx, opts) {
   const out = { main: null, raw: null };
   for (const layer of ['main', 'raw']) {
@@ -9286,13 +9316,17 @@ async function buildBitsNow(ctx, opts) {
 
 function scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, want) {
   const heap = [];
-  let seq = 0;
   let covered = 0;
   let observedDim = 0;
   let scanned = 0;
   let qCache = null;
-  for (const id of keys) {
+  for (let k = 0; k < keys.length; k++) {
+    const entry = keys[k];
+    const id = typeof entry === 'string' ? entry : entry && entry.id;
+    const place = typeof entry === 'string' ? k : entry && entry.place != null ? entry.place : k;
+    if (!id) continue;
     const src = meta.sources[id];
+    if (!src) continue;
     let dim = 0;
     let count = 0;
     let vecs = null;
@@ -9340,9 +9374,9 @@ function scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, wan
       }
       const score = na && qn ? dot / (Math.sqrt(na) * qn) : 0;
       if (score > 0) {
-        const item = { id: id, i: i, score: score, seq: seq++ };
+        const item = { id: id, i: i, row: i, score: score, place: place };
         if (heap.length < want) heapPush(heap, item);
-        else if (score > heap[0].score) {
+        else if (heapWorse(heap[0], item)) {
           heapPop(heap);
           heapPush(heap, item);
         }
@@ -9442,13 +9476,23 @@ async function scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, sp
   const loaded = await loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows);
   const scored = [];
   const covered = new Set();
+  const unreadIds = new Set();
+  let unread = 0;
   let observedDim = 0;
   let qCache = null;
   for (const c of cands) {
     const got = loaded.get(c.id);
-    if (!got) continue;
+    if (!got) {
+      unread++;
+      unreadIds.add(c.id);
+      continue;
+    }
     const vec = got.rows.get(c.row);
-    if (!vec) continue;
+    if (!vec) {
+      unread++;
+      unreadIds.add(c.id);
+      continue;
+    }
     covered.add(c.id);
     if (!observedDim) observedDim = got.dim;
     if (!qCache || qCache.dim !== got.dim) {
@@ -9471,16 +9515,23 @@ async function scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, sp
       na += a * a;
     }
     const score = na && qn ? dot / (Math.sqrt(na) * qn) : 0;
-    if (score > 0) scored.push({ id: c.id, i: c.row, score: score });
+    if (score > 0) scored.push({ id: c.id, i: c.row, row: c.row, score: score, place: c.place });
   }
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort((a, b) => b.score - a.score || a.place - b.place || a.row - b.row);
   if (scored.length > want) scored.length = want;
-  return { scored: scored, covered: covered.size, observedDim: observedDim, ms: Date.now() - t0 };
+  return {
+    scored: scored,
+    covered: covered.size,
+    unread: unread,
+    unreadSources: unreadIds.size,
+    observedDim: observedDim,
+    ms: Date.now() - t0,
+  };
 }
 
 function mergeScored(a, b, want) {
   const merged = (a || []).concat(b || []);
-  merged.sort((x, y) => y.score - x.score);
+  merged.sort((x, y) => y.score - x.score || x.place - y.place || x.row - y.row);
   if (merged.length > want) merged.length = want;
   return merged;
 }
@@ -9495,6 +9546,8 @@ async function semantic(ctx, query, opts) {
   if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
   const isRaw = meta.layer === 'raw';
   const keys = activeSources(ctx, meta, opts);
+  const placeOf = new Map();
+  keys.forEach((id, i) => placeOf.set(id, i));
   const legHash = legacySpaceHashOf(ctx, meta);
   const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(ctx, chosen.hash));
   const spaceDoc = inLegacy ? null : readSpaceVec(ctx, chosen.hash);
@@ -9530,7 +9583,7 @@ async function semantic(ctx, query, opts) {
     for (const p of present) {
       const e = byId.get(p.id);
       if (e && e.sig === presentSig(p, chosen.hash)) {
-        validIds.push(p.id);
+        validIds.push({ id: p.id, place: placeOf.get(p.id) });
         validVectors += p.count;
       } else {
         invalid.push(p);
@@ -9572,9 +9625,10 @@ async function semantic(ctx, query, opts) {
   // ~120k chunks — almost all of which score > 0 on cosine — made one query take minutes. The
   // ranking only needs id/index/score; text is read for the top candidates that can reach the page.
   //
-  // The sign-bit prefilter ranks every row with XOR + popcount, then only its best candidates get
-  // an exact cosine. It is never trusted blindly: a missing, cut or outdated entry falls back to
-  // the full scan, and `--exact` always does.
+  // The sign-bit prefilter scores every row from its bytes, then only its best candidates get an
+  // exact cosine. It is never trusted blindly: a missing, cut or outdated entry falls back to the
+  // full scan, and `--exact` always does. More than 1% unreadable candidates also mean the full
+  // scan, so a deleted vector file cannot quietly shrink the answer.
   const want = Math.max(50, (opts.limit || 10) * 20); // enough to survive diversify
   let scored = null;
   let covered = 0;
@@ -9588,22 +9642,48 @@ async function semantic(ctx, query, opts) {
     const cands = _convbits.select(bits, qv, validIds, bitsWantOf(ctx, totalVectors));
     bitsMs = Date.now() - tb;
     const tr = Date.now();
+    let unreadSources = 0;
+    let fallback = false;
     if (cands.length) {
       const ex = await scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want);
-      scored = ex.scored;
-      covered = present.length;
-      observedDim = ex.observedDim;
-      scanned = validVectors;
+      if (ex.unread / cands.length > 0.01) {
+        fallback = true;
+      } else {
+        scored = ex.scored;
+        unreadSources = ex.unreadSources;
+        observedDim = ex.observedDim;
+        scanned = validVectors;
+      }
     }
-    if (invalid.length) {
-      const inv = scoreFullScan(ctx, meta, invalid.map((p) => p.id), chosen, qv, inLegacy, isRaw, spRows, want);
-      scored = mergeScored(scored, inv.scored, want);
-      covered = present.length;
-      if (!observedDim) observedDim = inv.observedDim;
-      scanned += inv.scanned;
+    if (!fallback) {
+      if (invalid.length) {
+        const inv = scoreFullScan(
+          ctx,
+          meta,
+          invalid.map((p) => ({ id: p.id, place: placeOf.get(p.id) })),
+          chosen,
+          qv,
+          inLegacy,
+          isRaw,
+          spRows,
+          want,
+        );
+        scored = mergeScored(scored, inv.scored, want);
+        if (!observedDim) observedDim = inv.observedDim;
+        scanned += inv.scanned;
+        covered = present.length - unreadSources - (invalid.length - inv.covered);
+      } else {
+        covered = present.length - unreadSources;
+      }
+      if (scored) scan = 'bits';
+    } else {
+      scored = null;
+      covered = 0;
+      observedDim = 0;
+      scanned = 0;
+      scan = 'full';
     }
     rowsMs = Date.now() - tr;
-    if (scored) scan = 'bits';
   }
   if (!scored) {
     const tr = Date.now();

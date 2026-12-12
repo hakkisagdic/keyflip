@@ -516,6 +516,12 @@ keyflip mcpreg enable ctx --surface cursor   # or --code / --desktop; no flag = 
   would be a day behind; the pass is incremental (an unchanged transcript costs one `stat()`) and embeds
   only new or changed chunks with the **local** model — no cloud model, no quota. Over MCP the same job
   is `keyflip_conv_index_schedule` (`action:"status"|"install"|"remove"`, `interval` in minutes).
+- **A cheap prefilter, not a second index.** Each indexed space keeps a sign-bit file (`bits.bin`): one
+  bit per vector dimension, 128 bytes per chunk, so a semantic search ranks every chunk from bytes it has
+  already read instead of opening the float vectors. Entries are valid per source (a short signature over
+  the chunk hashes), so a rebuild copies an unchanged source's bits and touches vectors only for sources
+  that changed; a search never writes the file, and if more than 1% of its candidates cannot be read it
+  falls back to the full scan. `--exact` skips the prefilter and scores every vector.
 - **What chat search is worth, measured.** On a live 1,869-conversation / 117,503-chunk index, a frozen
   set of 84 developer-style queries (written from a random *message*, so no chunk boundary is favoured)
   scores BM25 at hit@1 0.49 / hit@5 0.83 / MRR 0.63, the vector list alone 0.24 / 0.43 / 0.32, and

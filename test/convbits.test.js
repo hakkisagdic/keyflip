@@ -159,7 +159,7 @@ test('K1: records are 128 sign-bit bytes plus a source index and a row index', f
     assert.strictEqual(picked.length, 3);
     assert.strictEqual(picked[0].id, 'b');
     assert.strictEqual(picked[0].row, 0);
-    assert.strictEqual(picked[0].score, convbits.BITS);
+    assert.strictEqual(picked[0].score, dim, 'an exact match sums every +q[j]');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -323,4 +323,71 @@ test('K9: one space skips the compare and the timing parts add up', async functi
   assert.strictEqual(typeof r.ms.space, 'number');
   const parts = r.ms.meta + r.ms.space + r.ms.query + r.ms.bits + r.ms.rows + r.ms.text;
   assert.ok(parts >= r.ms.total * 0.9, 'parts ' + parts + ' cover total ' + r.ms.total);
+});
+
+test('K10: more than 1% unreadable candidates fall back to the full scan', async function (t) {
+  const ctx = ctxFor();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  seedCorpus(ctx, 100);
+  await convindex.build(ctx, { embed: true, post: stubPost() });
+  const bitsPath = bitsFileOf(ctx);
+  const bits = saveBits(ctx);
+  const vecs = vectorFilesOf(ctx);
+  assert.ok(vecs.length >= 100, 'found every stored vector');
+  // Two of one hundred rows is 2% of the candidate list: above the 1% guard.
+  fs.rmSync(vecs[0]);
+  fs.rmSync(vecs[1]);
+
+  fs.rmSync(bitsFileOf(ctx));
+  const full = await convindex.semantic(ctx, 'ALPHA', { post: stubPost(), limit: 5 });
+  assert.strictEqual(full.scan, 'full');
+  fs.writeFileSync(bitsPath, bits);
+
+  const r = await convindex.semantic(ctx, 'ALPHA', { post: stubPost(), limit: 5 });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.scan, 'full', 'unread candidates above the guard are not trusted');
+  assert.strictEqual(r.coverage.total, 100);
+  assert.deepStrictEqual(
+    r.hits.map((h) => h.id + '#' + h.chunk),
+    full.hits.map((h) => h.id + '#' + h.chunk),
+    'the fallback returns the full-scan page',
+  );
+});
+
+test('K11: --embed-only writes bits, and an unchanged build leaves the file alone', async function (t) {
+  const ctx = ctxFor();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  seedCorpus(ctx, 4);
+  await convindex.build(ctx, { embed: true, post: stubPost() });
+  const file = bitsFileOf(ctx);
+  assert.ok(file, 'the first build wrote bits');
+  const before = fs.statSync(file);
+
+  await convindex.build(ctx, { embed: true, post: stubPost() });
+  const after = fs.statSync(file);
+  assert.strictEqual(after.ino, before.ino, 'no-change build does not replace the file');
+  assert.strictEqual(after.mtimeMs, before.mtimeMs, 'no-change build does not rewrite it');
+
+  fs.rmSync(file);
+  const only = await convindex.build(ctx, { embedOnly: true, post: stubPost() });
+  assert.strictEqual(only.ok, true);
+  assert.ok(bitsFileOf(ctx), '--embed-only builds the file at the end');
+});
+
+test('K12: a time-limit stop still writes bits, a memory stop does not', async function (t) {
+  const ctx = ctxFor();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  seedCorpus(ctx, 200);
+  await convindex.build(ctx, { embed: true, post: stubPost() });
+  const file = bitsFileOf(ctx);
+  fs.rmSync(file);
+
+  const timed = await convindex.build(ctx, { embed: true, post: stubPost(), maxRunMinutes: 0.000001 });
+  assert.ok(timed.stopped && timed.stopped.reason === 'time', 'the tiny budget stopped the run');
+  assert.ok(fs.existsSync(file), 'the time stop still built the file');
+
+  fs.rmSync(file);
+  const mem = await convindex.build(ctx, { embed: true, post: stubPost(), maxRssMb: 1 });
+  assert.ok(mem.stopped && mem.stopped.reason === 'memory', 'the memory guard stopped the run');
+  assert.strictEqual(fs.existsSync(file), false, 'a memory stop leaves the file for the next run');
 });

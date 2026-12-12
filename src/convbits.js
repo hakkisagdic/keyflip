@@ -43,26 +43,6 @@ const OFF_LAYER = 112;
 
 const FLAG_HAS_VECTORS = 1;
 
-let popTable = null;
-function popTableInit() {
-  const t = new Uint8Array(65536);
-  for (let i = 0; i < 65536; i++) {
-    let x = i;
-    let n = 0;
-    while (x) {
-      x &= x - 1;
-      n++;
-    }
-    t[i] = n;
-  }
-  return t;
-}
-
-function popcount16(x) {
-  if (!popTable) popTable = popTableInit();
-  return popTable[x & 65535] + popTable[(x >>> 16) & 65535];
-}
-
 function align4(n) {
   return (n + 3) & ~3;
 }
@@ -85,13 +65,26 @@ function sigOf(input) {
   return h.digest('hex').slice(0, 16);
 }
 
-function encodeQuery(queryVec, dims) {
-  const words = new Uint32Array(BITS_WORDS);
+// One interior row's score from its sign bits and the query vector. A table per
+// byte holds every byte value's contribution (+q[j] for a set bit, -q[j] for a
+// clear one), so a record costs 128 table lookups and additions.
+function queryTables(queryVec, dims) {
+  const tables = new Float32Array(BITS_BYTES * 256);
   const n = Math.min(dims || 0, BITS);
-  for (let j = 0; j < n; j++) {
-    if (queryVec[j] > 0) words[j >>> 5] |= 1 << (j & 31);
+  for (let b = 0; b < BITS_BYTES; b++) {
+    const base = b * 256;
+    for (let v = 0; v < 256; v++) {
+      let sum = 0;
+      for (let k = 0; k < 8; k++) {
+        const j = b * 8 + k;
+        if (j >= n) break;
+        const q = Number(queryVec[j]) || 0;
+        sum += v & (1 << k) ? q : -q;
+      }
+      tables[base + v] = sum;
+    }
   }
-  return words;
+  return tables;
 }
 
 function encodeRecords(records, at, vectors, dims) {
@@ -241,7 +234,9 @@ function build(file, opts) {
   const oldById = new Map();
   if (canCopy) for (const s of old.sources) if (s && s.id && s.sig) oldById.set(s.id, s);
 
-  // Decide per source: copy its old records, or read its vectors now.
+  // Decide per source: copy its old records, or turn its vectors into records now
+  // and drop the vectors before the next source is read. Only one source's vector
+  // buffer is ever referenced.
   const plan = [];
   let dims = canCopy ? old.dims : Number(opts.dims) || 0;
   let skipped = 0;
@@ -279,9 +274,40 @@ function build(file, opts) {
       skipped++;
       continue;
     }
-    plan.push({ id: p.id, dim: dims, count: actual, sig: want, vectors: got.vectors });
+    const index = plan.length;
+    const records = Buffer.alloc(actual * RECORD_SIZE);
+    for (let i = 0; i < actual; i++) {
+      encodeRecords(records, i * RECORD_SIZE, got.vectors.subarray(i * dims, (i + 1) * dims), dims);
+      const at = i * RECORD_SIZE + BITS_BYTES;
+      records.writeUInt32LE(index, at);
+      records.writeUInt32LE(i, at + 4);
+    }
+    plan.push({ id: p.id, dim: dims, count: actual, sig: want, records: records });
+    got = null;
   }
   if (!dims || !plan.length) return { ok: false, reason: 'no-vectors', sources: 0, records: 0 };
+
+  // Nothing changed: every present source is an unchanged copy, in the old order,
+  // and no old source was left out. The file stays exactly as it is.
+  if (
+    canCopy &&
+    plan.length === present.length &&
+    old.sources.length === plan.length &&
+    plan.every((item) => item.copy) &&
+    old.sources.every((s, i) => s && s.id === plan[i].id)
+  ) {
+    return {
+      ok: true,
+      unchanged: true,
+      sources: plan.length,
+      records: old.recordCount,
+      skipped: 0,
+      bytes: old.buffer.length,
+      dims: dims,
+      summary: old.summary,
+      extended: true,
+    };
+  }
 
   const sources = [];
   let recordCount = 0;
@@ -326,19 +352,13 @@ function build(file, opts) {
   const words = new Uint32Array(recordCount * RECORD_WORDS);
   for (let s = 0; s < plan.length; s++) {
     const item = plan[s];
-    if (item.copy) {
-      copySource(old, item.copy, words, sources[s].offset, s);
-      continue;
-    }
-    const recs = Buffer.from(words.buffer, sources[s].offset * RECORD_SIZE, item.count * RECORD_SIZE);
-    for (let i = 0; i < item.count; i++) {
-      encodeRecords(recs, i * RECORD_SIZE, item.vectors.subarray(i * dims, (i + 1) * dims), dims);
-      const at = i * RECORD_SIZE + BITS_BYTES;
-      recs.writeUInt32LE(s, at);
-      recs.writeUInt32LE(i, at + 4);
-    }
+    if (item.copy) copySource(old, item.copy, words, sources[s].offset, s);
   }
   Buffer.from(words.buffer, 0, recordCount * RECORD_SIZE).copy(out, recordsOffset);
+  for (let s = 0; s < plan.length; s++) {
+    const item = plan[s];
+    if (item.records) item.records.copy(out, recordsOffset + sources[s].offset * RECORD_SIZE);
+  }
   try {
     _fsutil.atomicWrite(file, out, 0o600);
   } catch (e) {
@@ -356,12 +376,20 @@ function build(file, opts) {
   };
 }
 
+// The heap keeps the worst item at its root: the lowest score, and among equal
+// scores the latest source (then the latest row), so a cut drops that one.
+function worseThan(a, b) {
+  if (a.score !== b.score) return a.score < b.score;
+  if (a.place !== b.place) return a.place > b.place;
+  return a.row > b.row;
+}
+
 function heapPush(heap, item) {
   heap.push(item);
   let i = heap.length - 1;
   while (i > 0) {
     const p = (i - 1) >> 1;
-    if (heap[p].score <= item.score) break;
+    if (!worseThan(item, heap[p])) break;
     heap[i] = heap[p];
     i = p;
   }
@@ -377,8 +405,8 @@ function heapPop(heap) {
     const l = 2 * i + 1;
     if (l >= heap.length) break;
     const r = l + 1;
-    const c = r < heap.length && heap[r].score < heap[l].score ? r : l;
-    if (heap[c].score >= last.score) break;
+    const c = r < heap.length && worseThan(heap[r], heap[l]) ? r : l;
+    if (!worseThan(heap[c], last)) break;
     heap[i] = heap[c];
     i = c;
   }
@@ -386,26 +414,31 @@ function heapPop(heap) {
   return top;
 }
 
-function select(bits, queryVec, activeIds, want) {
+// `active` is the ordered list of sources to rank: strings, or { id, place }
+// where `place` is the source's position in the search list (`keys`). With plain
+// strings the array order is the place.
+function select(bits, queryVec, active, want) {
   if (!bits || !bits.recordCount) return [];
-  const qw = encodeQuery(queryVec, bits.dims);
+  const tables = queryTables(queryVec, bits.dims);
   const byId = new Map();
   for (const s of bits.sources) byId.set(s.id, s);
-  const words = bits.words;
+  const bytes = new Uint8Array(bits.words.buffer, bits.words.byteOffset, bits.recordCount * RECORD_SIZE);
   const heap = [];
-  for (const id of activeIds) {
+  for (let a = 0; a < active.length; a++) {
+    const entry = active[a];
+    const id = typeof entry === 'string' ? entry : entry && entry.id;
+    const place = typeof entry === 'string' ? a : entry && entry.place != null ? entry.place : a;
     const s = byId.get(id);
     if (!s || !s.count) continue;
-    const start = s.offset * RECORD_WORDS;
     for (let i = 0; i < s.count; i++) {
-      const base = start + i * RECORD_WORDS;
-      let d = 0;
-      for (let w = 0; w < BITS_WORDS; w++) d += popcount16(words[base + w] ^ qw[w]);
-      const score = BITS - d;
-      if (heap.length < want) heapPush(heap, { id: id, row: i, score: score });
-      else if (score > heap[0].score) {
+      const base = (s.offset + i) * RECORD_SIZE;
+      let score = 0;
+      for (let b = 0; b < BITS_BYTES; b++) score += tables[b * 256 + bytes[base + b]];
+      const item = { id: id, row: i, score: score, place: place };
+      if (heap.length < want) heapPush(heap, item);
+      else if (worseThan(heap[0], item)) {
         heapPop(heap);
-        heapPush(heap, { id: id, row: i, score: score });
+        heapPush(heap, item);
       }
     }
   }
@@ -413,6 +446,59 @@ function select(bits, queryVec, activeIds, want) {
   while (heap.length) out.push(heapPop(heap));
   out.reverse();
   return out;
+}
+
+// Remove these sources' records from an already-built file, copying the rest.
+// No vector file is opened. A missing file is fine: there is nothing to drop.
+function dropSources(file, ids) {
+  const old = read(file);
+  if (!old) return { ok: true, missing: true, sources: 0, records: 0 };
+  const drop = ids instanceof Set ? ids : new Set(ids || []);
+  const kept = [];
+  for (const s of old.sources) if (s && !drop.has(s.id)) kept.push(s);
+  if (kept.length === old.sources.length) {
+    return { ok: true, unchanged: true, sources: kept.length, records: old.recordCount };
+  }
+  const sources = [];
+  let recordCount = 0;
+  for (const s of kept) {
+    sources.push({ id: s.id, offset: recordCount, count: s.count, sig: s.sig });
+    recordCount += s.count;
+  }
+  const summary = Object.assign({}, old.summary, { dims: old.dims, records: recordCount, sources: sources.length });
+  const summaryBuf = Buffer.from(JSON.stringify(summary), 'utf8');
+  const sourcesBuf = Buffer.from(JSON.stringify(sources), 'utf8');
+  const summaryOffset = HEADER_SIZE;
+  const sourcesOffset = align4(summaryOffset + summaryBuf.length);
+  const recordsOffset = align4(sourcesOffset + sourcesBuf.length);
+  const total = recordsOffset + recordCount * RECORD_SIZE;
+  const out = Buffer.alloc(total);
+  writeHeader(out, {
+    dims: old.dims,
+    sourceCount: sources.length,
+    recordCount: recordCount,
+    summaryLen: summaryBuf.length,
+    sourcesLen: sourcesBuf.length,
+    summaryOffset: summaryOffset,
+    sourcesOffset: sourcesOffset,
+    recordsOffset: recordsOffset,
+    hasVectors: recordCount > 0,
+    spaceHash: old.spaceHash,
+    layer: old.layer,
+  });
+  summaryBuf.copy(out, summaryOffset);
+  sourcesBuf.copy(out, sourcesOffset);
+  const words = new Uint32Array(recordCount * RECORD_WORDS);
+  for (let s = 0; s < sources.length; s++) {
+    copySource(old, kept[s], words, sources[s].offset, s);
+  }
+  Buffer.from(words.buffer, 0, recordCount * RECORD_SIZE).copy(out, recordsOffset);
+  try {
+    _fsutil.atomicWrite(file, out, 0o600);
+  } catch (e) {
+    return { ok: false, reason: 'write-failed', detail: (e && e.message) || String(e), sources: 0, records: 0 };
+  }
+  return { ok: true, sources: sources.length, records: recordCount, bytes: total };
 }
 
 export {
@@ -429,5 +515,5 @@ export {
   readSummary,
   sigOf,
   select,
-  encodeQuery,
+  dropSources,
 };
