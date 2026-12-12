@@ -1,0 +1,5 @@
+# Runtime for scripts/mlx-embed/server.py (Apple silicon, macOS).
+mlx>=0.16,<1
+tokenizers>=0.15,<1
+# huggingface_hub is only needed to build the local model folder; the server reads it from disk.
+huggingface_hub>=0.20,<1

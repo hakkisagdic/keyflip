@@ -1,0 +1,111 @@
+# MLX (Metal GPU) `bge-m3` Embed Worker
+
+Runs an Ollama-compatible `POST /api/embed` server on `127.0.0.1` backed by MLX on the
+GPU for `BAAI/bge-m3`. It answers the same request and response shapes as the Core ML
+worker in `scripts/coreml-embed/server.py`, so `keyflip conv index` can point at either
+one with `--embed-url`.
+
+This worker must be measured on the machine that has the model and the GPU: the target
+is at least 8,000 tokens/s, and `GET /health` reports the counters used to check it.
+Grouping texts by length keeps padding low, and batches respect `--batch-tokens`.
+
+## 1. Python environment
+
+```sh
+python3 -m venv /path/to/mlx-embed-venv
+/path/to/mlx-embed-venv/bin/pip install -r scripts/mlx-embed/requirements.txt
+```
+
+MLX needs Apple silicon. The server imports MLX only when the real backend starts, so
+`--self-test` also runs on a machine without MLX.
+
+## 2. Build the model folder from the local Hugging Face cache
+
+The server never downloads anything: it sets `HF_HUB_OFFLINE=1` and reads three files
+from one folder: `config.json`, `model.safetensors`, `tokenizer.json`. If one is
+missing it stops with an error that names the file.
+
+If `BAAI/bge-m3` is already in your local Hugging Face cache (for example after
+`huggingface-cli download BAAI/bge-m3` on a machine with network access), copy the three
+files out of the snapshot directory:
+
+```sh
+python3 - <<'PY'
+import os
+import shutil
+from huggingface_hub import snapshot_download
+
+# local_files_only=True: fail if the model is not already cached, never download.
+snapshot = snapshot_download("BAAI/bge-m3", local_files_only=True)
+target = os.path.expanduser("~/models/bge-m3-mlx")
+os.makedirs(target, exist_ok=True)
+for name in ("config.json", "model.safetensors", "tokenizer.json"):
+    shutil.copyfile(os.path.join(snapshot, name), os.path.join(target, name))
+    print("copied", name)
+print("model folder:", target)
+PY
+```
+
+`snapshot_download` prints the cache path; you can also copy the files by hand from
+`~/.cache/huggingface/hub/models--BAAI--bge-m3/snapshots/<revision>/`. The model may be
+stored there as `pytorch_model.bin`; convert it once to `model.safetensors` (for example
+`safetensors.torch.save_file`) because this server reads safetensors only.
+
+## 3. Start the server
+
+```sh
+/path/to/mlx-embed-venv/bin/python scripts/mlx-embed/server.py \
+  --model ~/models/bge-m3-mlx \
+  --port 11435 \
+  --batch-tokens 16384 \
+  --idle-unload-s 300
+```
+
+Notes:
+
+- Listens on `127.0.0.1` only; there is no option to bind another address.
+- One instance per model folder: a second start is refused by `<model>.pid.lock` or by
+  the busy port.
+- The model loads on the first request and leaves memory after `--idle-unload-s`
+  seconds without work (default `300`, `0` = never); unloading drops the weights and
+  calls `mx.clear_cache()`.
+- Per request: tokenize, sort by length, cut into batches of at most `--batch-tokens`
+  padded tokens (default `16384`) and `256` texts, pad every text to a multiple of `16`,
+  run in float16, take the first token of the last layer and normalise in float32.
+  Vectors come back in request order.
+- The same text repeated in one request is computed once.
+- A text over `8,192` tokens is answered with HTTP `400` and its position; it is never
+  truncated.
+- `GET /health` reports `loaded`, `active_gb`, `requests`, `texts`, `tokens`,
+  `busy_ms` and whether a hold file is present.
+- `--hold-file` is repeatable; while any hold file exists, requests wait and resume.
+- Logs contain counts and times only, never a text, a vector or a token.
+- `SIGTERM` finishes the running batch, stops before the next one and exits `0`.
+
+## 4. Check the vector space against Ollama
+
+```sh
+/path/to/mlx-embed-venv/bin/python scripts/mlx-embed/server.py \
+  --model ~/models/bge-m3-mlx \
+  --verify-url http://127.0.0.1:11434/api/embed
+```
+
+It embeds the same 64 built-in invented texts (20 to 900 tokens) through MLX and
+through Ollama, then prints one JSON line with `count`, `median`, `min` and
+`below_0.9999`. Pass `--verify-texts FILE` for one invented text per line instead.
+Exit code `1` when the median is under `0.99999` or any text is under `0.9995`.
+
+The encoder uses the tanh form of GELU (`mlx.nn.gelu_approx`) in every layer because
+Ollama's engine uses it, so the vectors stay in the space the parity check measures.
+If a future MLX no longer exposes that method, or
+`mlx.fast.scaled_dot_product_attention`, the server refuses to start.
+
+## 5. Self-test (no MLX, no model)
+
+```sh
+python3 scripts/mlx-embed/server.py --self-test
+```
+
+The self-test covers request order, length grouping, repeated-text dedupe, the
+8,192-token `400`, idle unload, hold-file pause/resume, the single-instance lock and
+`SIGTERM` finishing the running batch.
