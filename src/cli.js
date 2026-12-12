@@ -7149,9 +7149,7 @@ async function cmdLauncher(ctx, rest) {
     } else if (String(a).indexOf('--group=') === 0) {
       group = String(a).slice(8);
     } else {
-      return fail(
-        "unknown option '" + a + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]",
-      );
+      return fail("unknown option '" + a + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]");
     }
   }
 
@@ -10045,11 +10043,21 @@ function convExternalText(r) {
     const refused = Object.keys(r.refused || {});
     if (refused.length) lines.push(style.dim('  refused: ' + refused.map((k) => k + ' ' + r.refused[k]).join(', ')));
     const dropped = Object.keys(r.gitleaksDropped || {});
-    if (dropped.length) lines.push(style.dim('  gitleaks dropped: ' + dropped.map((k) => k + ' ' + r.gitleaksDropped[k]).join(', ')));
+    if (dropped.length)
+      lines.push(style.dim('  gitleaks dropped: ' + dropped.map((k) => k + ' ' + r.gitleaksDropped[k]).join(', ')));
     return lines.join('\n');
   }
   const p = r.parity;
-  const stats = p ? ' (parity: ' + p.n + ' sampled, median ' + p.median.toFixed(5) + ', min ' + p.min.toFixed(5) + (p.worstFile ? ', lowest in ' + p.worstFile.file : '') + ')' : '';
+  const stats = p
+    ? ' (parity: ' +
+      p.n +
+      ' sampled, median ' +
+      p.median.toFixed(5) +
+      ', min ' +
+      p.min.toFixed(5) +
+      (p.worstFile ? ', lowest in ' + p.worstFile.file : '') +
+      ')'
+    : '';
   if (!r.ok) return style.warn('Import refused: ') + r.error + (p && r.error.indexOf('parity') === -1 ? stats : '');
   if (r.message) return style.ok(r.dryRun ? 'Dry run ok: ' : 'Import: ') + r.message + stats;
   return style.ok('Imported ') + r.chunks + ' vector(s) into ' + r.sources + ' raw conversation(s)' + stats;
@@ -10943,7 +10951,16 @@ async function cmdConv(ctx, rest) {
             // progress goes to stderr so --json on stdout stays one document
             onProgress: (p) =>
               process.stderr.write(
-                style.dim(new Date().toISOString() + ' conv index --export-embed-input: ' + p.produced + ' chunk(s) masked, ' + p.count + ' written in ' + p.files + ' file(s)') + '\n',
+                style.dim(
+                  new Date().toISOString() +
+                    ' conv index --export-embed-input: ' +
+                    p.produced +
+                    ' chunk(s) masked, ' +
+                    p.count +
+                    ' written in ' +
+                    p.files +
+                    ' file(s)',
+                ) + '\n',
               ),
           });
         } else {

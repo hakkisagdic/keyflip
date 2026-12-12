@@ -671,3 +671,43 @@ test('import: vectors that do not fit float16 are refused', async function () {
     assert.deepStrictEqual(rawVecFiles(ctx), {});
   }
 });
+
+test('import: an endpoint on another machine gets no text, dry run included', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  for (const dryRun of [true, false]) {
+    let calls = 0;
+    const post = async (url, body) => {
+      calls++;
+      return stub({})(url, body);
+    };
+    const res = await convindex.importVectors(
+      ctx,
+      importOpts(r.out, {}, { post: post, dryRun: dryRun, url: 'https://embed.example.com/api/embed' }),
+    );
+    assert.strictEqual(res.ok, false, JSON.stringify(res));
+    assert.match(res.error, /on this machine/);
+    assert.strictEqual(calls, 0);
+  }
+});
+
+test('import: a chunk file changed during the parity gate is refused', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx, { linesPerFile: 3 });
+  writeVectors(r.out);
+  const second = path.join(r.out, r.files[1].name);
+  let changed = false;
+  const gate = async (url, body) => {
+    const res = await stub({})(url, body);
+    if (!changed) {
+      changed = true;
+      fs.writeFileSync(second, fs.readFileSync(second, 'utf8').replace(/"text":"/g, '"text":"x'));
+    }
+    return res;
+  };
+  const res = await convindex.importVectors(ctx, importOpts(r.out, {}, { post: gate }));
+  assert.strictEqual(res.ok, false, JSON.stringify(res));
+  assert.match(res.error, /changed during the import/);
+  assert.deepStrictEqual(rawVecFiles(ctx), {});
+});
