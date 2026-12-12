@@ -9691,7 +9691,7 @@ async function auditEmbedInput(ctx, opts) {
   let glError = null;
   let glMissing = false;
   const glByRule = Object.create(null);
-  const glRows = [];
+  const glSummary = _leakclass.createSummary(opts.findingsMax);
 
   const runGitleaksBatch = () => {
     if (!tmpDir || !batchChunks.length || glMissing) {
@@ -9767,7 +9767,7 @@ async function auditEmbedInput(ctx, opts) {
       } else {
         row = _leakclass.classifyFinding('', NaN, NaN, ruleId);
       }
-      glRows.push(Object.assign({ chunkId: chunkId }, row));
+      glSummary.add(Object.assign({ chunkId: chunkId }, row));
     }
   };
 
@@ -9833,7 +9833,10 @@ async function auditEmbedInput(ctx, opts) {
     if (gitleaksBin && !glMissing) {
       gitleaksResult = { total: glTotal, byRule: sortCountsObject(glByRule) };
       if (glError) gitleaksResult.error = glError;
-      if (wantFindings) gitleaksResult.findings = _leakclass.summarize(glRows);
+      if (wantFindings) {
+        gitleaksResult.findings = glSummary.rows();
+        if (glSummary.dropped() > 0) gitleaksResult.findingsDropped = glSummary.dropped();
+      }
     }
   } finally {
     cleanTmp();

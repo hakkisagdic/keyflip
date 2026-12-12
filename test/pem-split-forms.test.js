@@ -221,3 +221,94 @@ test('body runs that share a line with other text are masked, the other text sta
   const prose = 'a sentence that ends right before it ' + pem('END');
   assert.ok(secretscan.maskSecrets(prose).text.startsWith('a sentence that ends right before it'));
 });
+
+// ---- found by the second review ------------------------------------------------------------------
+
+test('a header fragment inside a JSON string loses its short last line too', () => {
+  const lines = bodyLines();
+  const fragment = pem('BEGIN') + '\n' + lines.join('\n');
+  for (const t of [
+    JSON.stringify({ data: fragment }),
+    JSON.stringify({ data: fragment, next: 1 }),
+    `[${JSON.stringify(fragment)}]`,
+  ]) {
+    const r = secretscan.maskSecrets(t).text;
+    for (const l of lines) assert.ok(!r.includes(l), 'body piece survived: ' + l.length);
+  }
+});
+
+test('middle chunk: body lines that start with + or / count in full', () => {
+  for (const lead of ['+', '++', '/', '//', '+/']) {
+    const lines = [0, 1, 2].map(
+      () =>
+        lead +
+        crypto
+          .randomBytes(42)
+          .toString('base64')
+          .slice(0, 56 - lead.length),
+    );
+    assert.strictEqual(convscrub.residualCheck(lines.join('\n'), { remote: true }).clean, false, lead);
+  }
+});
+
+test('a value of letters only with base64 padding is masked, a plain word is not', () => {
+  const value = ['FakeQz', 'WmLpTr', 'VbNcXy', 'Kj'].join('') + '==';
+  for (const t of ['key = ' + value, 'token: "' + value + '"']) {
+    assert.ok(!secretscan.maskSecrets(t).text.includes(value), t.slice(0, 6));
+  }
+  assert.strictEqual(secretscan.maskSecrets('key = configurationNameForBuild').count, 0);
+});
+
+test('looksSecret still knows a complete private key', () => {
+  const key = pem('BEGIN') + '\n' + bodyLines().join('\n') + '\n' + pem('END');
+  assert.strictEqual(secretscan.looksSecret(key), true);
+  assert.strictEqual(secretscan.looksSecret(pem('BEGIN') + '\n' + bodyLines()[0]), true);
+});
+
+test('a header on a credential line is masked with its body, not instead of it', () => {
+  const lines = bodyLines().slice(0, 2);
+  for (const name of ['privateKey', 'secret', 'note']) {
+    const t = name + ': ' + pem('BEGIN') + '\n' + lines.join('\n');
+    for (const out of [convscrub.scrubText(t).text, secretscan.redactLines(t).text]) {
+      for (const l of lines) assert.ok(!out.includes(l), name + ': body line survived');
+      assert.ok(out.startsWith(name + ': '));
+    }
+  }
+});
+
+test('model names and file paths in key assignments stay', () => {
+  for (const t of [
+    'key: Qwen2.5-Coder-32B-Instruct',
+    'key = Config2026Production/settings.json',
+    'cache key: build2026Release/out/app.min.js',
+    'key = src/components/button2/index',
+    'key: /opt/tools/worker12/main',
+    'key=my-lib.v2.minified',
+  ]) {
+    assert.strictEqual(secretscan.maskSecrets(t).count, 0, t);
+  }
+});
+
+test('wide assignment rule takes linear time on long values', () => {
+  const long = 'key = ' + crypto.randomBytes(400000).toString('hex') + '/x';
+  const many = 'key=a1'.repeat(80000);
+  for (const t of [long, many]) assert.ok(bestMs(() => secretscan.maskSecrets(t)) < 1500);
+});
+
+test('base64 values with + or / and dash- or dot-split random values are masked whole', () => {
+  // Built from parts; none of them is a real credential.
+  for (const value of [
+    ['Z8+q8ZHyy', 'GEJmrcICk', 'CjwFAKE'].join(''),
+    ['mTAdVMPharudh/', 'xZHkNopf', 'Qyww=='].join(''),
+    ['k+T1vb', 'EHYZBs'].join(''),
+    ['zTtDss-', 'vkbTNOAb.', 'Tjkb2'].join(''),
+  ]) {
+    for (const t of ['key = ' + value, 'creds: "' + value + '"', 'access || ' + value + '.']) {
+      const r = secretscan.maskSecrets(t).text;
+      assert.ok(
+        !r.includes(value.slice(0, 5)) && !r.includes(value.slice(-5)),
+        t.slice(0, 8) + ' left part of a value',
+      );
+    }
+  }
+});

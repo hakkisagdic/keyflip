@@ -5,7 +5,10 @@
 
 const SHAPES = ['pem', 'sk-', 'ghp_', 'AKIA', 'xox', 'uuid', 'hex32', 'base64', 'other'];
 const MARKER_RE = /fake|example|placeholder|dummy|changeme|your[_-]|xxxx|<[^<>\s]{1,40}>|\[redacted/i;
-const ASSIGN_RE = /([A-Za-z_][A-Za-z0-9_.-]{0,63})["']?[ \t]*(?::=|=>|[:=])+[ \t]*["']?([^\s"',;)}\]]+)/g;
+const ASSIGN_RE = /([A-Za-z_][A-Za-z0-9_.-]{0,63})["'`]?[ \t]*(?::=|=>|\|\||\?=|[:=>])+[ \t"'`]*([^\s"'`,;)}\]]+)/g;
+// Only a name that says "credential" is ever reported: text cut out of a value does not get through.
+const KEY_WORD_RE = /access|auth|api|bearer|client|cookie|cred|key|pass|priv|pwd|secret|session|token/i;
+const SUMMARY_MAX_ROWS = 5000;
 const TOKEN_RE = /[A-Za-z0-9][A-Za-z0-9_+/=.-]{15,}/g;
 
 function shapeOf(value) {
@@ -40,19 +43,16 @@ function classifyFinding(line, startCol, endCol, ruleId) {
   let keyName = null;
   let value = null;
   let m;
+  // The finding's own assignment is the first one that reaches into the region: its name stands at the region's start
+  // or before it. A later match would be text inside the value.
+  const headFrom = Math.max(0, from - 90);
+  const head = text.slice(headFrom, to);
   ASSIGN_RE.lastIndex = 0;
-  while ((m = ASSIGN_RE.exec(region)) !== null) {
+  while ((m = ASSIGN_RE.exec(head)) !== null) {
+    if (headFrom + m.index + m[0].length <= from) continue;
     keyName = m[1];
     value = m[2];
-  }
-  if (value === null) {
-    // The match region can start inside the value: look for the assignment just before it.
-    ASSIGN_RE.lastIndex = 0;
-    const head = text.slice(Math.max(0, from - 90), to);
-    while ((m = ASSIGN_RE.exec(head)) !== null) {
-      keyName = m[1];
-      value = m[2];
-    }
+    break;
   }
   if (value === null) {
     TOKEN_RE.lastIndex = 0;
@@ -63,7 +63,10 @@ function classifyFinding(line, startCol, endCol, ruleId) {
   let shape = value === null ? 'other' : shapeOf(value);
   if (/private-key/i.test(rid) || /-----(?:BEGIN|END) /.test(region)) shape = 'pem';
   // A key name that is itself long or token-like could be a value: drop it.
-  if (keyName !== null && (keyName.length > 40 || shapeOf(keyName) !== 'other' || /[0-9]{6,}/.test(keyName))) {
+  if (
+    keyName !== null &&
+    (!KEY_WORD_RE.test(keyName) || keyName.length > 40 || shapeOf(keyName) !== 'other' || /[0-9]{6,}/.test(keyName))
+  ) {
     keyName = null;
   }
   return { ruleId: rid, keyName: keyName, shape: shape, nearMarker: MARKER_RE.test(near) };
@@ -93,21 +96,31 @@ function chunkAt(index, line) {
  */
 
 /**
- * Safe, aggregated finding list: one row per distinct (rule, chunk, key, shape, marker) with a count.
- * @param {SafeFinding[]} rows - classifyFinding results plus chunkId.
- * @returns {(SafeFinding & { count: number })[]} rows sorted for stable output.
+ * An aggregated finding list that stays small however long the run is: one row per distinct (rule, chunk, key, shape,
+ * marker) with a count, at most `max` rows. Findings past that are only counted, in `dropped`.
+ * @param {number} [max] - Most rows to keep.
+ * @returns {{ add: (r: SafeFinding) => void, rows: () => (SafeFinding & { count: number })[], dropped: () => number }}
  */
-function summarize(rows) {
+function createSummary(max) {
+  const limit = max && max > 0 ? max : SUMMARY_MAX_ROWS;
   const map = new Map();
-  for (const r of rows) {
-    const k = [r.ruleId, r.chunkId, r.keyName, r.shape, r.nearMarker].join('\u0000');
-    const cur = map.get(k);
-    if (cur) cur.count++;
-    else map.set(k, Object.assign({ count: 1 }, r));
-  }
-  return Array.from(map.values()).sort((a, b) =>
-    (a.ruleId + a.chunkId + a.keyName).localeCompare(b.ruleId + b.chunkId + b.keyName),
-  );
+  let dropped = 0;
+  return {
+    add: function (r) {
+      const k = [r.ruleId, r.chunkId, r.keyName, r.shape, r.nearMarker].join('\u0000');
+      const cur = map.get(k);
+      if (cur) cur.count++;
+      else if (map.size < limit) map.set(k, Object.assign({ count: 1 }, r));
+      else dropped++;
+    },
+    rows: function () {
+      return Array.from(map.values()).sort(
+        (a, b) =>
+          (a.ruleId + a.chunkId + a.keyName).localeCompare(b.ruleId + b.chunkId + b.keyName) || b.count - a.count,
+      );
+    },
+    dropped: () => dropped,
+  };
 }
 
-export { classifyFinding, chunkAt, summarize, shapeOf, SHAPES };
+export { classifyFinding, chunkAt, createSummary, shapeOf, SHAPES };

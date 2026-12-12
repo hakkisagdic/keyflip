@@ -204,3 +204,30 @@ test('a stored raw row from an older PATTERN_VERSION holding a split PEM header 
     .join('\n');
   assert.ok(!after.includes(BODY_LINE), 'split PEM header body survived the re-scrub');
 });
+
+test('classifyFinding never takes a key name out of a value', () => {
+  const value = ['FAKEab3', 'dQz9', 'Lm4='].join('') + 'Rt8Vw3Yb6Nc1==';
+  for (const [line, want] of [
+    ['key > ' + value, 'key'],
+    ['api_key || "' + value + '"', 'api_key'],
+    ['secret ?= ' + value, 'secret'],
+    ['note ' + value, null],
+  ]) {
+    const c = leakclass.classifyFinding(line, 1, line.length, 'generic-api-key');
+    assert.strictEqual(c.keyName, want, line.slice(0, 8));
+    assert.ok(!JSON.stringify(c).includes('FAKEab3'));
+  }
+  // a region that starts inside the value: the name before it, or nothing
+  const line = 'token = ' + value;
+  assert.strictEqual(leakclass.classifyFinding(line, 12, line.length, 'generic-api-key').keyName, 'token');
+});
+
+test('the finding summary keeps a bounded number of rows and counts the rest', () => {
+  const sum = leakclass.createSummary(3);
+  const row = (chunkId) => ({ ruleId: 'r', chunkId: chunkId, keyName: 'key', shape: 'other', nearMarker: false });
+  for (let i = 0; i < 10; i++) sum.add(row('c' + i));
+  sum.add(row('c1'));
+  assert.strictEqual(sum.rows().length, 3);
+  assert.strictEqual(sum.rows().find((r) => r.chunkId === 'c1').count, 2);
+  assert.strictEqual(sum.dropped(), 7);
+});

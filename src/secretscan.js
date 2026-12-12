@@ -184,6 +184,8 @@ const PEM_SPACED_RE = new RegExp(PEM_PREFIX + '((?:[A-Za-z0-9+/]{16,}[ \\t]+)+[A
 const PEM_DECOR_RE = new RegExp(PEM_PREFIX + '[ \\t>|+"\'`,;\\\\#*-]*$');
 // Body runs at the start of a line that goes on with other text.
 const PEM_LEAD_RE = new RegExp(PEM_PREFIX + '[A-Za-z0-9+/]{40,}={0,2}(?:[ \\t]+[A-Za-z0-9+/]{40,}={0,2})*');
+// The short last body line when other text follows it directly: closed by a quote, or by its own padding.
+const PEM_LAST_RE = new RegExp(PEM_PREFIX + '(?:[A-Za-z0-9+/]{1,76}={1,2}|[A-Za-z0-9+/]{1,76}(?=["\'`]))');
 // Three body lines in a row on one line, with other text around them.
 const PEM_SPACED_RUN_RE =
   /(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{56,76}={0,2}[ \t]+){2}[A-Za-z0-9+/]{56,76}(?![A-Za-z0-9+/])/;
@@ -221,12 +223,17 @@ function pemClassify(s) {
   let trim = 0;
   while (trim < s.length && (s[trim] === ' ' || s[trim] === '\t')) trim++;
   const tokens = m[1].split(/[ \t]+/);
+  // `+` and `/` are diff and comment marks, and base64 characters too: the first run may be longer than m[1] says.
+  const end = s.length - m[2].length;
+  let from = end - m[1].length;
+  while (from > 0 && (s[from - 1] === '+' || s[from - 1] === '/')) from--;
+  const extra = end - m[1].length - from;
   return {
     piece: true,
-    len: tokens[0].length,
+    len: tokens[0].length + extra,
     trim: trim,
-    end: s.length - m[2].length,
-    full: tokens.filter((x) => x.length >= 56 && x.length <= 76).length,
+    end: end,
+    full: tokens.filter((x, i) => x.length <= 76 && x.length + (i === 0 ? extra : 0) >= 56).length,
   };
 }
 
@@ -378,7 +385,7 @@ function pemSpans(text, edge) {
         } else {
           const c = pemClassify(s);
           if (!c) {
-            const lead = PEM_LEAD_RE.exec(s);
+            const lead = PEM_LEAD_RE.exec(s) || (big ? PEM_LAST_RE.exec(s) : null);
             if (lead) end = pos + lead[0].length;
             break;
           }
@@ -468,19 +475,26 @@ function patternSpans(p, s) {
   return out;
 }
 
+// A word as people write it: lower, Capital, CAPS, camelCase, with up to 4 digits after it; or a plain number, or at
+// most 3 characters. Random letters rarely look like this, because their case changes at every other letter.
+const WORD_RE =
+  /^(?:(?:[a-z]{1,14}|[A-Z][a-z]{0,13}|[A-Z]{2,6}|[A-Z]?[a-z]{2,14}(?:[A-Z][a-z]{2,14}){1,4})[0-9]{0,4}|[0-9]{1,8}|[A-Za-z0-9]{1,3})$/;
+
 /**
- * A dash- or dot-separated identifier built from plain words and numbers (model ids such as `gpt-4o-mini-2024-07-18`,
- * versions, CSS classes): three or more parts, each all letters, all digits, or a mixed part of at most 3 characters.
- * A random token almost never splits into parts like that.
+ * An ordinary name rather than a token: a dash- or dot-separated identifier of three or more words and numbers (model
+ * ids such as `gpt-4o-mini-2024-07-18`, versions, CSS classes), or a file path (`src/app/main2`, `a/b-c.json`).
  * @param {string} v - Candidate value.
  * @returns {boolean}
  */
-function isWordyIdentifier(v) {
+function isOrdinaryName(v) {
+  const isWord = (x) => x === '' || WORD_RE.test(x);
+  if (v.indexOf('/') !== -1) {
+    if (/[+=]/.test(v)) return false;
+    // base64 has no dot, dash or underscore, so a value with a slash and one of these is a path
+    return /[._-]/.test(v) || v.split('/').every(isWord);
+  }
   const parts = v.split(/[-.]/);
-  if (parts.length < 3) return false;
-  return parts.every(function (x) {
-    return /^[A-Za-z]{1,14}$/.test(x) || /^[0-9]{1,8}$/.test(x) || /^[A-Za-z0-9]{1,3}$/.test(x);
-  });
+  return parts.length >= 3 && parts.every(isWord);
 }
 
 // Known secret SHAPES. Each entry is { label, re }, consumed as new RegExp(re.source, 'g').
@@ -580,18 +594,21 @@ const SECRET_PATTERNS = [
   {
     // FAB-4806: the ground gitleaks' generic-api-key rule covers beyond 'generic-api-key' above: the bare keyword
     // `key`/`access`/`creds`, the separators `||`, `?=` and `>`, a newline or quote run before the value, and values
-    // of 10 to 15 characters. Only the value is matched; the entropy floor (3.5 bits) keeps prose and words out.
+    // of 10 to 15 characters. Only the value is matched; the entropy floor (3.5 bits) keeps prose and words out, and a
+    // value that goes on as a file path is not one.
     label: 'generic-assigned-secret',
-    re: /(?<=(?:access|auth|api|credentials?|creds|key|passw(?:or)?d|secret|token)[ \t\w.-]{0,20}["'\s]{0,3}(?:=>|:=|\|\||\?=|[=:>])[`'"\s=]{0,5})[A-Za-z0-9_.=-]{10,150}/i,
-    validate: function (match) {
+    re: /(?<=(?:access|auth|api|credentials?|creds|key|passw(?:or)?d|secret|token)[ \t\w.-]{0,20}["'\s]{0,3}(?:=>|:=|\|\||\?=|[=:>])[`'"\s=]{0,5})[A-Za-z0-9_.=+/-]{10,}/i,
+    validate: function (run) {
+      const match = run.replace(/[._-]+$/, ''); // the end of a sentence
+      if (match.length < 10) return false;
       if (/redacted|placeholder|changeme|your[_-]/i.test(match)) return false;
-      if (isWordyIdentifier(match)) return false;
-      if (!/[0-9]/.test(match) || !/[A-Za-z]/.test(match)) return false;
+      if (isOrdinaryName(match)) return false;
+      if (/^[A-Za-z_.-]+$/.test(match) || !/[A-Za-z]/.test(match)) return false; // gitleaks' own allowlist: letters only
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(match)) return false;
       if (/\.(?:js|mjs|cjs|ts|tsx|jsx|json|jsonl|md|yml|yaml|env|py|go|rs|sh|txt|html|css|sql|log)$/i.test(match)) {
         return false;
       }
-      return shannonEntropy(match) >= 3.5;
+      return Math.max(shannonEntropy(match), shannonEntropy(run)) >= 3.5;
     },
   }, // Wide generic credential assignment (entropy >= 3.5)
   { label: 'long-hex-secret', re: /\b[0-9a-fA-F]{40,}\b/, proseSkip: true }, // long hex secret (sha/hmac/hex token)
@@ -653,15 +670,7 @@ function looksSecret(val) {
   if (v.length < 12) return false;
   if (isEnvRefOrEmpty(v)) return false;
   for (const p of SECRET_PATTERNS) {
-    let m;
-    const re = globalRe(p.re);
-    while ((m = re.exec(v)) !== null) {
-      if (m[0] === '') {
-        re.lastIndex++;
-        continue;
-      }
-      if (!p.validate || p.validate(m[0])) return true;
-    }
+    if (patternSpans(p, v).length) return true;
   }
   // entropy heuristic: one unbroken token, long, mixed classes or clearly base64/hex.
   if (/\s/.test(v)) return false;
@@ -788,9 +797,15 @@ function scanLabeled(text) {
  * @returns {RedactResult} The redacted text and count of replacements.
  */
 function redactLines(s, opts) {
-  const src = String(s == null ? '' : s);
   const marker = opts && opts.marker !== undefined ? opts.marker : REDACTED;
+  let src = String(s == null ? '' : s);
   let count = 0;
+  if (src.indexOf('PRIVATE KEY-----') !== -1) {
+    // Private keys first: redacting `name: -----BEGIN ...` as a line would take the header away and leave its body.
+    const res = maskSecrets(src, { marker: marker, patterns: SECRET_PATTERNS.filter((p) => !!p.spans) });
+    src = res.text;
+    count = res.count;
+  }
   const lines = src.split('\n').map(function (line) {
     const m = line.match(/^(\s*[-*]?\s*)(["']?[A-Za-z0-9_.\-\[\]]+["']?)(\s*[:=]\s*)(.+?)(\s*,?\s*)$/);
     if (!m) return line;

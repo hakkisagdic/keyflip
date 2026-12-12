@@ -7149,9 +7149,7 @@ async function cmdLauncher(ctx, rest) {
     } else if (String(a).indexOf('--group=') === 0) {
       group = String(a).slice(8);
     } else {
-      return fail(
-        "unknown option '" + a + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]",
-      );
+      return fail("unknown option '" + a + "' — use: keyflip launcher alfred [--query <text> | --run <name> | --next]");
     }
   }
 
@@ -10990,7 +10988,13 @@ async function cmdConv(ctx, rest) {
           gitleaksFindings: args.indexOf('--gitleaks-findings') !== -1,
           onProgress: (p) =>
             process.stderr.write(
-              'audit progress: ' + p.chunksChecked + ' chunks, ' + p.dirty + ' not clean, ' + p.gitleaks + ' gitleaks\n',
+              'audit progress: ' +
+                p.chunksChecked +
+                ' chunks, ' +
+                p.dirty +
+                ' not clean, ' +
+                p.gitleaks +
+                ' gitleaks\n',
             ),
         });
       } catch (e) {
@@ -11038,6 +11042,9 @@ async function cmdConv(ctx, rest) {
                 (ruleKeys.length ? ' (' + ruleKeys.map((k) => k + '=' + r.gitleaks.byRule[k]).join(', ') + ')' : ''),
             ),
           );
+          if (r.gitleaks.findingsDropped) {
+            lines.push(style.dim('    (' + r.gitleaks.findingsDropped + ' more finding(s) counted but not listed)'));
+          }
           (r.gitleaks.findings || []).forEach((f) => {
             lines.push(
               style.dim(
