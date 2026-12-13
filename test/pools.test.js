@@ -906,8 +906,7 @@ test('pace retro: the real Kaggle week 5-12 Dec is a burn risk on 9 Dec 06:00Z e
 test('pace: on pace, too early, stale, 5h, no-expiry and unread rows are not alarms; unread rows say why', () => {
   const cfg = { minElapsed: 0.25, alarmUnusedPct: 20 };
   const now = D('2026-12-09T12:00:00Z');
-  const weekly = (f) =>
-    P(Object.assign({ pool: 'weekly', asOf: iso(now), resetsAt: iso(now + 3.5 * 24 * H) }, f));
+  const weekly = (f) => P(Object.assign({ pool: 'weekly', asOf: iso(now), resetsAt: iso(now + 3.5 * 24 * H) }, f));
   const onPace = pools.paceOf(weekly({ used: 55 }), now, cfg);
   assert.strictEqual(onPace.pace.elapsedPct, 50);
   assert.strictEqual(onPace.pace.burnRisk, false);
@@ -930,11 +929,7 @@ test('pace: a monthly pool uses the calendar month that ends at its reset', () =
   const cfg = { minElapsed: 0.25, alarmUnusedPct: 20 };
   const reset = D('2026-12-01T00:00:00Z'); // November has 30 days
   const now = reset - 15 * 24 * H;
-  const r = pools.paceOf(
-    P({ pool: 'monthly', used: 10, asOf: iso(now), resetsAt: iso(reset) }),
-    now,
-    cfg,
-  );
+  const r = pools.paceOf(P({ pool: 'monthly', used: 10, asOf: iso(now), resetsAt: iso(reset) }), now, cfg);
   assert.strictEqual(r.pace.elapsedPct, 50);
   assert.strictEqual(r.pace.burnRisk, true);
 });
@@ -943,7 +938,10 @@ test('pools --burn-risk: lists only risk rows, soonest reset first, one readable
   const { snap } = await kaggleSnap(t, D('2026-12-11T19:41:00Z'), 5.81);
   assert.strictEqual(snap.burnRisk.length, 2);
   const line = pools.burnRiskLine(snap.burnRisk[0]);
-  assert.match(line, /^kaggle gpu weekly: 5\.8\/30 h used, 24\.2 left, resets 12 Dec 00:00 UTC \u2014 at this pace \d+ % would reset unused$/);
+  assert.match(
+    line,
+    /^kaggle gpu weekly: 5\.8\/30 h used, 24\.2 left, resets 12 Dec 00:00 UTC \u2014 at this pace \d+ % would reset unused$/,
+  );
   const ctx = ctxFor(t);
   config.set(ctx, 'pools.kaggleCommand', ['x']);
   const out = [];
@@ -951,7 +949,12 @@ test('pools --burn-risk: lists only risk rows, soonest reset first, one readable
     ctx,
     ['--burn-risk', '--json'],
     { JSON_MODE: false, jsonOut: (o) => out.push(o), print: () => {}, fail: (m) => assert.fail(m) },
-    { nowMs: D('2026-12-11T19:41:00Z'), notify: false, readers: Object.assign({}, none, { kaggle: pools.readKaggle }), kaggleRun: async () => ({ code: 0, out: kaggleDoc(5.81) }) },
+    {
+      nowMs: D('2026-12-11T19:41:00Z'),
+      notify: false,
+      readers: Object.assign({}, none, { kaggle: pools.readKaggle }),
+      kaggleRun: async () => ({ code: 0, out: kaggleDoc(5.81) }),
+    },
   );
   assert.strictEqual(out[0].burnRisk.length, 2);
   assert.ok(out[0].burnRisk[0].line.startsWith('kaggle gpu weekly'));
@@ -1057,4 +1060,60 @@ test('pools: offline test mode runs no agy, gh, qoder or kaggle command', async 
   const snap = await pools.readKaggle(ctx, NOW, {});
   assert.ok(Array.isArray(snap));
   assert.strictEqual(fs.existsSync(marker), false, 'offline mode must call none of the stubs');
+});
+
+// The table must be printed by a process that has nothing else to wait for. In this file the test runner keeps the event
+// loop alive, so a timer that lets the process end is invisible here: these two run in a `node` of their own.
+function ownProcess(code, args) {
+  return spawnSync(process.execPath, ['--input-type=module', '-e', code].concat(args), {
+    cwd: path.join(path.dirname(fileURLToPath(import.meta.url)), '..'),
+    encoding: 'utf8',
+    timeout: 60000,
+  });
+}
+
+test('pools: a process with nothing but a stuck source still prints the table', (t) => {
+  const ctx = ctxFor(t);
+  const r = ownProcess(
+    "import * as pools from './src/pools.js';" +
+      'const [home, configDir, names] = process.argv.slice(1);' +
+      'const readers = Object.fromEntries(JSON.parse(names).map((n) => [n, () => []]));' +
+      'readers.agy = () => new Promise(() => {});' +
+      "const s = await pools.readPools({ home, configDir, platform: 'linux' }, { budgetMs: 120, readers });" +
+      "console.log(JSON.stringify(s.pools.filter((p) => p.source === 'agy')));",
+    [ctx.home, ctx.configDir, JSON.stringify(Object.keys(none))],
+  );
+  assert.strictEqual(r.status, 0, 'exit ' + r.status + ' ' + r.stderr);
+  const rows = JSON.parse(r.stdout);
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0].state, 'unknown');
+  assert.match(rows[0].reason, /no answer within/);
+});
+
+test('agy reader: a command ended at its limit still gets an answer', { skip: process.platform === 'win32' }, (t) => {
+  const ctx = ctxFor(t);
+  const bin = path.join(ctx.home, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  // closes its output and ignores SIGTERM: no pipe keeps the event loop alive, at the end only the timers do
+  const ran = path.join(ctx.home, 'ran');
+  fs.writeFileSync(
+    path.join(bin, 'agy'),
+    '#!/bin/sh\n[ "$1" = warm ] && exit 0\ntrap "" TERM\n: > "' +
+      ran +
+      '"\nexec >/dev/null 2>&1\nwhile :; do sleep 1; done\n',
+    { mode: 0o755 },
+  );
+  // macOS may hold a program file it has never seen for seconds at its first start
+  assert.strictEqual(spawnSync(path.join(bin, 'agy'), ['warm']).status, 0);
+  const r = ownProcess(
+    "import { readUsage } from './src/agyusage.js';" +
+      'process.env.PATH = process.argv[1] + process.argv[2] + process.env.PATH;' +
+      'delete process.env.KEYFLIP_TEST_OFFLINE;' + // only the fake agy of this test is on PATH first
+      'const r = await readUsage(null, { writeMeta: false, includeCredits: false, timeoutMs: 1000 });' +
+      'console.log(JSON.stringify([r.status, r.reason]));',
+    [bin, path.delimiter],
+  );
+  assert.strictEqual(r.status, 0, 'exit ' + r.status + ' ' + r.stderr);
+  assert.ok(fs.existsSync(ran), 'the fake agy was running when its time ended');
+  assert.deepStrictEqual(JSON.parse(r.stdout), ['unknown', 'agy did not answer within 1s']);
 });

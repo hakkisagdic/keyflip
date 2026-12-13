@@ -55,6 +55,9 @@ function defaultRunner(cmd, args, opts) {
     let timedOut = false;
     let spawnError = null;
     let settled = false;
+    // No timer here is unref'ed: once the child is gone it can be all that keeps the process up until we answer.
+    let grace = null;
+    let drained = null;
     const cap = function (cur, chunk) {
       return cur.length < MAX_OUT ? cur + chunk : cur;
     };
@@ -70,6 +73,8 @@ function defaultRunner(cmd, args, opts) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(grace);
+      clearTimeout(drained);
       // nothing may outlive the reading: a grandchild left in the group is ended too
       const result = {
         code: typeof code === 'number' ? code : 1,
@@ -84,8 +89,7 @@ function defaultRunner(cmd, args, opts) {
       const until = Date.now() + REAP_WAIT_MS;
       const poll = function () {
         if (!groupAlive(child.pid) || Date.now() >= until) return resolve(result);
-        const t = setTimeout(poll, 20);
-        if (t.unref) t.unref();
+        setTimeout(poll, 20);
       };
       poll();
     };
@@ -93,10 +97,9 @@ function defaultRunner(cmd, args, opts) {
       timedOut = true;
       if (!child.pid) return finish(1);
       killGroup(child.pid, 'SIGTERM');
-      const grace = setTimeout(function () {
+      grace = setTimeout(function () {
         finish(1);
       }, KILL_GRACE_MS);
-      if (grace.unref) grace.unref();
     }, timeoutMs);
     child.on('error', function (e) {
       spawnError = e;
@@ -107,10 +110,10 @@ function defaultRunner(cmd, args, opts) {
       finish(code);
     });
     child.on('exit', function (code) {
-      const t = setTimeout(function () {
+      if (settled) return;
+      drained = setTimeout(function () {
         finish(code);
       }, 300);
-      if (t.unref) t.unref();
     });
   });
 }
@@ -308,7 +311,14 @@ async function readUsage(ctx, opts) {
   const readAt = new Date(nowMs).toISOString();
 
   if (typeof opts.runner !== 'function' && process.env.KEYFLIP_TEST_OFFLINE === '1') {
-    return { status: 'unknown', readAt: readAt, credits: null, groups: {}, windows: [], reason: 'agy is offline (test)' };
+    return {
+      status: 'unknown',
+      readAt: readAt,
+      credits: null,
+      groups: {},
+      windows: [],
+      reason: 'agy is offline (test)',
+    };
   }
 
   const callTimeout = function () {
@@ -320,7 +330,14 @@ async function readUsage(ctx, opts) {
 
   const msForUsage = callTimeout();
   if (msForUsage <= 0) {
-    return { status: 'unknown', readAt: readAt, credits: null, groups: {}, windows: [], reason: 'agy did not answer in time' };
+    return {
+      status: 'unknown',
+      readAt: readAt,
+      credits: null,
+      groups: {},
+      windows: [],
+      reason: 'agy did not answer in time',
+    };
   }
 
   let usageRes;
