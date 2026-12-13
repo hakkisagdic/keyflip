@@ -92,7 +92,8 @@ Notes:
 - A request body is at most 32 MiB (`MAX_BODY_BYTES`). keyflip sends at most 512 texts of
   at most 6,000 characters each, which is at most about 18.4 MB of JSON. A
   `Content-Length` that is negative or not a plain number, or two different ones, gets
-  `400`; a larger one gets `413`. Nothing of the body is read in either case.
+  `400`; a larger one gets `413`. Nothing of the body is read in either case, so a client
+  that is still sending may see a closed connection instead of the answer.
 - Every socket read and write of a request gives up after 30 seconds
   (`REQUEST_IO_TIMEOUT_S`). A body shorter than its `Content-Length` gets `408`, and a
   client that never reads its answer is dropped.

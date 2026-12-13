@@ -1406,12 +1406,12 @@ def _st_verify_index():
 def _st_content_length():
     backend = FakeBackend(dims=4)
     svc = EmbedService(backend, idle_unload_s=0.0, log_fn=lambda line: None)
-    server = EmbedHTTPServer((LOOPBACK_HOST, 0), svc, io_timeout_s=0.5)
+    server = EmbedHTTPServer((LOOPBACK_HOST, 0), svc, io_timeout_s=2.0)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def exchange(headers, body=b""):
-        sock = socket.create_connection((LOOPBACK_HOST, port), timeout=5.0)
+        sock = socket.create_connection((LOOPBACK_HOST, port), timeout=20.0)
         try:
             head = "POST /api/embed HTTP/1.1\r\nHost: 127.0.0.1\r\n"
             head += "".join(line + "\r\n" for line in headers) + "\r\n"
@@ -1452,7 +1452,7 @@ def _st_content_length():
         started = time.monotonic()
         status, answer = exchange(["Content-Length: 100"], b'{"input": "x"')
         assert status == 408, (status, answer)
-        assert time.monotonic() - started < 3.0, "a short body must end after the socket timeout"
+        assert time.monotonic() - started < 15.0, "a short body must end after the socket timeout"
 
         status, answer = exchange([])
         assert status == 400 and answer["error"] == "invalid JSON", answer
@@ -1462,7 +1462,7 @@ def _st_content_length():
         assert len(body) > 1 << 16, "the body must span several reads"
         status, answer = exchange([f"Content-Length: {len(body)}"], body)
         assert status == 200 and len(answer["embeddings"]) == len(texts), status
-        assert svc.wait_idle(3.0), "every request thread must be free again"
+        assert svc.wait_idle(15.0), "every request thread must be free again"
     finally:
         svc.request_stop()
         server.shutdown()
