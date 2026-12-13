@@ -560,17 +560,6 @@ function runningApps(ctx, deps) {
   return found;
 }
 
-function helperFailure(h) {
-  if (h.reason === 'platform') return 'Keychain writes are macOS-only for now.';
-  if (h.reason === 'helper-write') return 'could not write the helper source: ' + (h.detail || 'unknown');
-  if (h.reason === 'helper-build')
-    return (
-      'could not build the Keychain helper (Xcode Command Line Tools: `xcode-select --install`): ' +
-      (h.detail || 'unknown')
-    );
-  return h.detail || h.reason || 'unknown';
-}
-
 function sdkCandidates() {
   const dir = '/Library/Developer/CommandLineTools/SDKs';
   let names;

@@ -17,6 +17,7 @@ import os from 'os';
 import path from 'path';
 import * as config from './config.js';
 import { atomicWrite } from './fsutil.js';
+import { createExclusive, removeIfSame } from './lock.js';
 
 const FILE = 'kiro-read.json';
 const CHECK = 'run `keyflip kiro check` while you are at the Mac';
@@ -30,17 +31,18 @@ function bootMs(deps) {
   return Date.now() - os.uptime() * 1000;
 }
 
-// -> null (no claim) | { state, pid, at, what } | { state: 'unreadable' }
-function current(ctx, deps) {
-  let text;
+// The claim file as it is now. -> { raw, c }: raw is the exact text (null: no file), c the claim that counts
+// (null: none, or one from before the last start of the machine; state 'unreadable': it cannot be understood).
+function look(ctx, deps) {
+  let raw;
   try {
-    text = fs.readFileSync(filePath(ctx), 'utf8');
+    raw = fs.readFileSync(filePath(ctx), 'utf8');
   } catch (e) {
-    return e && e.code === 'ENOENT' ? null : { state: 'unreadable' };
+    return { raw: null, c: e && e.code === 'ENOENT' ? null : { state: 'unreadable' } };
   }
   let j = null;
   try {
-    j = JSON.parse(text);
+    j = JSON.parse(raw);
   } catch {
     j = null;
   }
@@ -49,12 +51,11 @@ function current(ctx, deps) {
     try {
       j = { state: 'unreadable', at: fs.statSync(filePath(ctx)).mtimeMs };
     } catch {
-      return { state: 'unreadable' };
+      return { raw: raw, c: { state: 'unreadable' } };
     }
   }
   // the Keychain service starts empty with the machine (a minute of slack for the clock)
-  if (j.at < bootMs(deps) - 60 * 1000) return null;
-  return j;
+  return { raw: raw, c: j.at < bootMs(deps) - 60 * 1000 ? null : j };
 }
 
 // The hold file of config `kiro.holdFile`. -> a reason, or null.
@@ -78,9 +79,10 @@ function holdFileReason(ctx) {
 
 // Why no Kiro read may start now, or null.
 function blocked(ctx, deps) {
-  const hold = holdFileReason(ctx);
-  if (hold) return hold;
-  const c = current(ctx, deps);
+  return holdFileReason(ctx) || claimReason(look(ctx, deps).c);
+}
+
+function claimReason(c) {
   if (!c) return null;
   if (c.state === 'held') return 'the last read of the Kiro login got no answer; ' + CHECK;
   if (c.state === 'waiting') return 'another read of the Kiro login has not ended with an answer; ' + CHECK;
@@ -91,43 +93,34 @@ function blocked(ctx, deps) {
 // it passes the hold file and an earlier read without an answer, but never a read whose process is still alive.
 function begin(ctx, what, deps, opts) {
   const person = !!(opts && opts.person);
-  const c = current(ctx, deps);
+  const seen = look(ctx, deps);
+  const c = seen.c;
   if (person) {
     if (c && c.state === 'waiting' && alive(c.pid, deps))
       return { ok: false, reason: 'a read of the Kiro login is still waiting (pid ' + c.pid + ')' };
   } else {
-    const why = blocked(ctx, deps);
+    const why = holdFileReason(ctx) || claimReason(c);
     if (why) return { ok: false, reason: why };
-  }
-  if (c || fs.existsSync(filePath(ctx))) {
-    // the claim of a finished story: a person's check, or one from before the machine started
-    try {
-      fs.unlinkSync(filePath(ctx));
-    } catch (e) {
-      if (!(e && e.code === 'ENOENT'))
-        return { ok: false, reason: 'the record of the last Kiro read cannot be cleared' };
-    }
   }
   const token = process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
   const rec = { state: 'waiting', pid: process.pid, at: Date.now(), what: String(what || ''), token: token };
+  const first = { ok: false, reason: 'another read of the Kiro login started first' };
+  const st = { linkable: true };
   try {
     fs.mkdirSync(ctx.configDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(filePath(ctx), JSON.stringify(rec) + '\n', { flag: 'wx', mode: 0o600 });
-  } catch (e) {
-    return {
-      ok: false,
-      reason:
-        e && e.code === 'EEXIST'
-          ? 'another read of the Kiro login started first'
-          : 'the claim for a Kiro read could not be written',
-    };
+    // A claim that counts no more (from before the machine started, or a person's check goes past it) is removed only
+    // while it is still exactly the one judged above: never the claim another process has made since.
+    if (seen.raw !== null && removeIfSame(filePath(ctx), seen.raw, 10 * 1000, st, 0) !== 'removed') return first;
+    if (!createExclusive(filePath(ctx), JSON.stringify(rec) + '\n', st)) return first;
+  } catch {
+    return { ok: false, reason: 'the claim for a Kiro read could not be written' };
   }
   return { ok: true, token: token };
 }
 
 // The read ended. answered: it got any answer (a value, "no such item", a refusal); false: the time ran out.
 function end(ctx, token, answered) {
-  const c = current(ctx);
+  const c = look(ctx).c;
   if (!c || c.token !== token) return; // not ours any more: never clear another read's claim
   if (answered) {
     try {

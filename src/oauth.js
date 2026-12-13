@@ -586,13 +586,41 @@ async function refreshOneInternal(ctx, name, inUse, liveRtFp, state, opts) {
     // 5. Perform refresh with up to 2 within-run retries on transient failures.
     const sleep = opts.sleep || defaultSleep;
     const retryDelays = Array.isArray(opts.retryDelaysMs) ? opts.retryDelaysMs : DEFAULT_RETRY_DELAYS_MS;
+    // Save a login and read it back (retry up to 3 times). -> null, or the error.
+    const saveVerified = async function (blob) {
+      let saveErr = null;
+      for (let w = 0; w <= 3; w++) {
+        if (w > 0) {
+          await sleep(opts.persistRetryDelayMs !== undefined ? opts.persistRetryDelayMs : 25 * w);
+        }
+        try {
+          ctx.store.setProfile(name, blob);
+          if (ctx.store.getProfile(name) === blob) return null;
+          saveErr = new Error('read-back verification mismatch');
+        } catch (e) {
+          saveErr = e;
+        }
+      }
+      return saveErr;
+    };
+    // A renewal spends the old refresh token: the new login exists only in this process until it is saved. So the
+    // store is tried first, with the login it already holds (FAB-3890). Not writable: the provider is not asked.
+    const trialErr = await saveVerified(blob2);
     let attempt = 0;
-    let res = await refreshBlobDetailed(blob2, {
-      fetch: opts.fetch,
-      nowMs: nowMs,
-      timeoutMs: opts.timeoutMs,
-    });
-    while (!res.ok && res.kind === 'transient' && attempt < 2) {
+    let res = trialErr
+      ? {
+          ok: false,
+          kind: 'transient',
+          error:
+            'the login store cannot be written, the provider was not asked: ' +
+            sanitizeError(trialErr.message || 'write failed', [o2.refreshToken, o2.accessToken]),
+        }
+      : await refreshBlobDetailed(blob2, {
+          fetch: opts.fetch,
+          nowMs: nowMs,
+          timeoutMs: opts.timeoutMs,
+        });
+    while (!trialErr && !res.ok && res.kind === 'transient' && attempt < 2) {
       const delay = retryDelays[attempt] !== undefined ? retryDelays[attempt] : 2000;
       await sleep(delay);
       attempt += 1;
@@ -615,29 +643,11 @@ async function refreshOneInternal(ctx, name, inUse, liveRtFp, state, opts) {
         freshOauth && freshOauth.refreshToken,
         freshOauth && freshOauth.accessToken,
       ];
-      // 6. Save atomically and verify with read-back (retry up to 3 times).
-      let persisted = false;
-      let persistErr = null;
-      for (let w = 0; w <= 3; w++) {
-        if (w > 0) {
-          await sleep(opts.persistRetryDelayMs !== undefined ? opts.persistRetryDelayMs : 25 * w);
-        }
-        try {
-          ctx.store.setProfile(name, res.blob);
-          const readBack = ctx.store.getProfile(name);
-          if (readBack === res.blob) {
-            persisted = true;
-            break;
-          }
-          persistErr = new Error('read-back verification mismatch');
-        } catch (e) {
-          persistErr = e;
-        }
-      }
-
-      if (!persisted) {
+      // 6. Save atomically and verify with read-back.
+      const persistErr = await saveVerified(res.blob);
+      if (persistErr) {
         const fails = ((prev && prev.consecutiveFailures) || 0) + 1;
-        const errClean = sanitizeError((persistErr && persistErr.message) || 'persist_failed', secretsToRedact);
+        const errClean = sanitizeError(persistErr.message || 'persist_failed', secretsToRedact);
         const alertKey = 'persist-failed:' + String(ea2);
         const shouldAlert = !prev || prev.alertedFor !== alertKey;
         state[name] = {

@@ -5,7 +5,7 @@ import assert from 'node:assert';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import * as kiro from '../src/kiro.js';
 import * as kirohold from '../src/kirohold.js';
@@ -123,6 +123,55 @@ test('the claim: one at a time, kept after a dead process, cleared by an answer 
   assert.strictEqual(kirohold.blocked(ctx, { bootMs: Date.now() + 10 * 60 * 1000 }), null);
   fs.writeFileSync(kirohold.filePath(ctx), '');
   assert.match(kirohold.blocked(ctx), /unreadable/, 'a cut file stops reads too');
+});
+
+test('the claim: of many processes that start at once after a restart of the Mac exactly one may read', async function () {
+  const code =
+    "import * as h from './src/kirohold.js'; import fs from 'fs';" +
+    "const [dir, go] = process.argv.slice(1); fs.writeFileSync(go + '.' + process.pid, '');" +
+    'while (!fs.existsSync(go)) {} ' +
+    "console.log(h.begin({ configDir: dir }, 'read').ok);";
+  for (let round = 0; round < 5; round++) {
+    const ctx = makeCtx();
+    // a claim left from before the start of the machine: every process finds it and wants it gone
+    fs.writeFileSync(kirohold.filePath(ctx), JSON.stringify({ state: 'held', pid: 1, at: 1000, token: 'old' }) + '\n');
+    const go = path.join(ctx.home, 'go');
+    const kids = Array.from({ length: 8 }, () =>
+      spawn(process.execPath, ['--input-type=module', '-e', code, ctx.configDir, go], { cwd: ROOT }),
+    );
+    const outs = kids.map(
+      (k) =>
+        new Promise((done) => {
+          let out = '';
+          k.stdout.on('data', (d) => (out += d));
+          k.on('close', () => done(out.trim()));
+        }),
+    );
+    const ready = () => fs.readdirSync(ctx.home).filter((f) => f.startsWith('go.')).length === kids.length;
+    while (!ready()) await new Promise((s) => setTimeout(s, 10));
+    fs.writeFileSync(go, '');
+    const got = await Promise.all(outs);
+    assert.strictEqual(got.filter((o) => o === 'true').length, 1, 'round ' + round + ': ' + got.join(' '));
+    assert.strictEqual(got.filter((o) => o === 'false').length, kids.length - 1, got.join(' '));
+  }
+});
+
+test('the claim: one made between the look and the removal is never taken away', function () {
+  const ctx = makeCtx();
+  const file = kirohold.filePath(ctx);
+  const old = JSON.stringify({ state: 'held', pid: 1, at: 1000, token: 'old' }) + '\n';
+  const live = JSON.stringify({ state: 'waiting', pid: process.pid, at: Date.now(), token: 'live' }) + '\n';
+  fs.writeFileSync(file, old);
+  // bootMs is asked after the file was read: at that moment another process replaces the old claim
+  const deps = {};
+  Object.defineProperty(deps, 'bootMs', {
+    get: function () {
+      fs.writeFileSync(file, live);
+      return Date.now();
+    },
+  });
+  assert.strictEqual(kirohold.begin(ctx, 'read', deps).ok, false);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), live);
 });
 
 test('keyflip kiro check: one read, and only an answer lifts the stop', function () {
