@@ -325,6 +325,9 @@ function usage() {
     '  keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   record a manual/UI quota reading',
   );
   print('  keyflip pools [--json]         every quota pool on the machine in one reading (incl. Copilot, parked)');
+  print(
+    '  keyflip pools --burn-risk [--json]   only the resetting pools that are on course to reset unused (pace alarm)',
+  );
   print('  keyflip pools parked [--json]  read only parked.json (no readers, no network)');
   print(
     '  keyflip pools park <key> (--until <iso> | --detect) [--reason <text>] --by <who>   mark an exhausted pool parked',
@@ -2452,7 +2455,7 @@ async function cmdAutoswitch(ctx, rest) {
     } catch (e) {
       d = { state: 'error', reason: (e && e.message) || String(e) };
     }
-    if (d && d.state !== 'none') {
+    if (d && d.state !== 'none' && !d.quiet) {
       const at = new Date().toTimeString().slice(0, 8);
       print('[' + at + '] desktop: ' + d.state + (d.reason ? ' — ' + d.reason : ''));
       logmod.log('autoswitch: desktop ' + d.state + (d.reason ? ' (' + d.reason + ')' : ''));
@@ -9112,10 +9115,99 @@ function statuslineInstall(ctx, on) {
     jsonOut({ statusline: 'uninstalled' });
   }
 }
+function parseJsonStringAt(text, start) {
+  if (text[start] !== '"') return null;
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (text[i] === '"') {
+      try {
+        return { value: JSON.parse(text.slice(start, i + 1)), end: i + 1 };
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function skipJsonValueAt(text, start) {
+  const first = text[start];
+  if (first === '"') {
+    const parsed = parseJsonStringAt(text, start);
+    return parsed ? parsed.end : -1;
+  }
+  if (first === '{' || first === '[') {
+    let depth = 0;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '"') {
+        const parsed = parseJsonStringAt(text, i);
+        if (!parsed) return -1;
+        i = parsed.end - 1;
+        continue;
+      }
+      if (ch === '{' || ch === '[') depth++;
+      else if (ch === '}' || ch === ']') {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
+    }
+    return -1;
+  }
+  let i = start;
+  while (i < text.length && text[i] !== ',' && text[i] !== '}' && text[i] !== ']') i++;
+  return i > start ? i : -1;
+}
+
+// A trimmed hook input is not valid JSON, so take the two fields the notice needs from its top level. The scan
+// stops at the first `tool_input` or `tool_response` key: a session id inside tool data is never used.
+function extractHookFieldsFromPrefix(text) {
+  let i = 0;
+  const n = text.length;
+  while (i < n && /\s/.test(text[i])) i++;
+  if (text[i] !== '{') return null;
+  i++;
+  const found = {};
+  while (i < n) {
+    while (i < n && /\s/.test(text[i])) i++;
+    if (i >= n) break;
+    if (text[i] === ',') {
+      i++;
+      continue;
+    }
+    if (text[i] === '}') break;
+    if (text[i] !== '"') break;
+    const key = parseJsonStringAt(text, i);
+    if (!key) break;
+    i = key.end;
+    while (i < n && /\s/.test(text[i])) i++;
+    if (text[i] !== ':') break;
+    i++;
+    while (i < n && /\s/.test(text[i])) i++;
+    if (key.value === 'tool_input' || key.value === 'tool_response') break;
+    if (text[i] === '"') {
+      const val = parseJsonStringAt(text, i);
+      if (!val) break;
+      if (key.value === 'session_id' || key.value === 'hook_event_name') found[key.value] = val.value;
+      i = val.end;
+    } else {
+      const end = skipJsonValueAt(text, i);
+      if (end < 0) break;
+      i = end;
+    }
+  }
+  return found.session_id || found.hook_event_name ? found : null;
+}
+
 function readHookStdinPayload() {
   if (process.stdin.isTTY) return Promise.resolve(null);
   return new Promise(function (resolve) {
+    const limit = 65536;
     let raw = '';
+    let truncated = false;
     let done = false;
     function finish() {
       if (done) return;
@@ -9130,21 +9222,36 @@ function readHookStdinPayload() {
         /* ignore */
       }
       if (!raw.trim()) return resolve(null);
-      try {
-        const parsed = JSON.parse(raw);
-        resolve(parsed && typeof parsed === 'object' ? parsed : null);
-      } catch {
-        resolve(null);
+      if (!truncated) {
+        try {
+          const parsed = JSON.parse(raw);
+          resolve(parsed && typeof parsed === 'object' ? parsed : null);
+        } catch {
+          resolve(null);
+        }
+        return;
       }
+      resolve(extractHookFieldsFromPrefix(raw));
     }
     function onData(chunk) {
-      raw += String(chunk);
-      if (raw.length > 65536) finish();
+      if (truncated) return;
+      const text = String(chunk);
+      if (raw.length + text.length > limit) {
+        raw += text.slice(0, limit - raw.length);
+        truncated = true;
+      } else {
+        raw += text;
+      }
+      // After the cap the rest of the input is still drained: cutting stdin early made a large tool output's
+      // writer meet a broken pipe. Only the first 65,536 characters stay in memory.
     }
     function onEnd() {
       finish();
     }
-    const timer = setTimeout(finish, 50);
+    // Claude Code closes stdin right after writing, so waiting for `end` normally costs nothing. On a loaded
+    // machine the session id can arrive well after 50 ms; a short cap used to store the notice under `default`,
+    // warning one session twice and silencing the next. The 2 s cap only holds a switch that is already open.
+    const timer = setTimeout(finish, 2000);
     if (timer && typeof timer.unref === 'function') timer.unref();
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', onData);
@@ -9223,6 +9330,64 @@ async function cmdHook(ctx, rest) {
     return;
   }
   return fail('usage: keyflip hook <desktop-notice | install --desktop-notice | uninstall --desktop-notice>');
+}
+
+// `keyflip desktop resume-pending [--json] [--ack <id>...]` — the record a Desktop scheduled task
+// reads after a restart for an exhausted account. It never sends a message itself and never wakes a
+// session; it only reports the ids and marks the ones the task delivered as acked.
+// Parse the only options resume-pending has. -> { acks } | { error }; no side effect, so the
+// dispatcher can reject a usage error before it takes the lock (a failed command must not commit).
+function parseDesktopResumeArgs(rest) {
+  const acks = [];
+  for (let i = 1; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === '--ack') {
+      let got = 0;
+      while (i + 1 < rest.length && rest[i + 1][0] !== '-') {
+        acks.push(rest[++i]);
+        got++;
+      }
+      if (!got) return { error: '--ack needs a session id' };
+    } else if (a.indexOf('--ack=') === 0) {
+      const id = a.slice('--ack='.length);
+      if (!id) return { error: '--ack needs a session id' };
+      acks.push(id);
+    } else {
+      return { error: 'unknown option or argument: ' + a };
+    }
+  }
+  return { acks: acks };
+}
+
+function cmdDesktopResumePending(ctx, rest, parsed) {
+  if (!parsed) parsed = parseDesktopResumeArgs(rest);
+  if (parsed.error) return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
+  const r = _desktoprestart.resumePending(ctx, { ack: parsed.acks });
+  if (r && r.damaged) return fail('the desktop resume record is damaged; remove desktop-resume.json to start clean');
+  if (r && r.error) return fail(r.error);
+  if (JSON_MODE) {
+    jsonOut(r);
+    return;
+  }
+  if (r.switching) {
+    print('A Desktop switch is still in progress; nothing to resume yet.');
+    return;
+  }
+  if (!r.sessions || !r.sessions.length) {
+    print('No Desktop sessions are waiting to be resumed.');
+    return;
+  }
+  print(
+    'Desktop sessions interrupted by the switch to ' +
+      (r.to || 'another account') +
+      ' (from ' +
+      (r.from || 'unknown') +
+      '):',
+  );
+  r.sessions.forEach(function (id) {
+    print('  ' + id);
+  });
+  if (r.skipped) print('  (' + r.skipped + ' working session(s) had no host session id and could not be listed)');
 }
 
 async function cmdAgent(ctx, rest) {
@@ -19326,7 +19491,15 @@ function printNowState(now) {
     print('  ' + tool + ': ' + parts.join('  '));
   });
   const r = now.runner || {};
-  print(style.bold('Runner') + ' ' + (r.alive ? 'serving (pid ' + r.pid + ')' : style.dim('not running')));
+  print(
+    style.bold('Runner') +
+      ' ' +
+      (r.alive === null
+        ? style.dim('unknown (process check unavailable)')
+        : r.alive
+          ? 'serving (pid ' + r.pid + ')'
+          : style.dim('not running')),
+  );
   if (!now.jobs.length) print('  no running jobs');
   now.jobs.forEach(function (j) {
     print(
@@ -21045,6 +21218,23 @@ async function dispatch(ctx, cmd, rest) {
           'claude-desktop',
         );
       case 'desktop':
+        if (rest[0] === 'resume-pending') {
+          // A plain read takes no lock: a switch that holds it must answer `switching: true`, not a
+          // lock error, and a read must not make a config commit. Only --ack mutates, so only it locks;
+          // a usage error is rejected before either path so it never takes the lock or commits config.
+          const parsed = parseDesktopResumeArgs(rest);
+          if (parsed.error) return cmdDesktopResumePending(ctx, rest, parsed);
+          if (parsed.acks.length) {
+            return withLock(
+              ctx,
+              function () {
+                return cmdDesktopResumePending(ctx, rest, parsed);
+              },
+              'claude-desktop',
+            );
+          }
+          return cmdDesktopResumePending(ctx, rest, parsed);
+        }
         if (rest[0] === 'gateway-experimental') {
           return withLock(
             ctx,
@@ -21054,7 +21244,9 @@ async function dispatch(ctx, cmd, rest) {
             'claude-desktop',
           );
         }
-        return fail('usage: keyflip desktop gateway-experimental <provider>');
+        return fail(
+          'usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>',
+        );
       case 'sync':
         return cmdSync(ctx, rest);
       case 'group':

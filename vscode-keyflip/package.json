@@ -2,7 +2,7 @@
   "name": "keyflip-vscode",
   "displayName": "keyflip — Keyflip",
   "description": "Shows the active Claude account in the status bar and switches accounts via the keyflip CLI.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "hakkisagdic",
   "license": "MIT",
   "repository": {
@@ -45,6 +45,15 @@
       {
         "command": "keyflip.switchTo",
         "title": "keyflip: Switch to this account"
+      },
+      {
+        "command": "keyflip.refreshSessions",
+        "title": "keyflip: Refresh Sessions",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "keyflip.rebindSession",
+        "title": "Rebind to this folder"
       }
     ],
     "views": {
@@ -52,13 +61,27 @@
         {
           "id": "keyflipAccounts",
           "name": "Claude Accounts (keyflip)"
+        },
+        {
+          "id": "keyflipSessions",
+          "name": "Claude Sessions (keyflip)"
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "keyflipSessions",
+        "contents": "No Claude sessions found for this folder.\nMoved or renamed this folder? [Rebind to this folder](command:keyflip.rebind)"
+      }
+    ],
     "menus": {
       "commandPalette": [
         {
           "command": "keyflip.switchTo",
+          "when": "false"
+        },
+        {
+          "command": "keyflip.rebindSession",
           "when": "false"
         }
       ],
@@ -67,6 +90,17 @@
           "command": "keyflip.refresh",
           "when": "view == keyflipAccounts",
           "group": "navigation"
+        },
+        {
+          "command": "keyflip.refreshSessions",
+          "when": "view == keyflipSessions",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "keyflip.rebindSession",
+          "when": "view == keyflipSessions && viewItem == keyflipSession"
         }
       ]
     },

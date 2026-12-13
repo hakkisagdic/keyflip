@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { makeCtx, assertPrivateMode } from './helpers.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as desktopflow from '../src/kfagent/desktopflow.js';
 import * as rehearse from '../src/kfagent/rehearse.js';
+import * as desktopnotice from '../src/desktopnotice.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_BIN = path.join(ROOT, 'bin', 'keyflip.js');
@@ -23,22 +24,68 @@ function withTempCtx(fn, overrides) {
     });
 }
 
+function cliEnv(ctx, extra) {
+  return Object.assign(
+    {},
+    process.env,
+    {
+      HOME: ctx.home,
+      KEYFLIP_CONFIG_DIR: ctx.configDir,
+      CLAUDE_CONFIG_DIR: ctx.claudeDir,
+      KEYFLIP_VCS: 'off',
+      KEYFLIP_TEST_OFFLINE: '1',
+    },
+    extra || {},
+  );
+}
+
 function runCli(ctx, args, opts) {
   opts = opts || {};
-  const env = Object.assign({}, process.env, {
-    HOME: ctx.home,
-    KEYFLIP_CONFIG_DIR: ctx.configDir,
-    CLAUDE_CONFIG_DIR: ctx.claudeDir,
-    KEYFLIP_VCS: 'off',
-    KEYFLIP_TEST_OFFLINE: '1',
-  });
   return spawnSync(process.execPath, [CLI_BIN].concat(args), {
     cwd: ROOT,
-    env: env,
+    env: cliEnv(ctx, opts.env),
     encoding: 'utf8',
     input: opts.input !== undefined ? opts.input : undefined,
     timeout: 120000, // a kill cap only: a loaded machine must not turn a slow start into a null exit status
   });
+}
+
+// Like runCli, but the child's stdin stays open and `write` decides what arrives when. A load spike can deliver
+// Claude Code's session id late, or not at all, and this is how a real hook sees that.
+function runCliWithOpenStdin(ctx, args, write, env) {
+  return new Promise(function (resolve) {
+    const child = spawn(process.execPath, [CLI_BIN].concat(args), { cwd: ROOT, env: cliEnv(ctx, env) });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', function (chunk) {
+      stdout += chunk;
+    });
+    child.stderr.on('data', function (chunk) {
+      stderr += chunk;
+    });
+    child.stdin.on('error', function () {
+      /* the old 50 ms read closes the pipe before a late writer arrives */
+    });
+    child.on('close', function (code) {
+      resolve({ status: code, stdout: stdout, stderr: stderr });
+    });
+    write(child.stdin);
+  });
+}
+
+function runCliDelayedInput(ctx, args, input, delayMs, env) {
+  return runCliWithOpenStdin(
+    ctx,
+    args,
+    function (stdin) {
+      setTimeout(function () {
+        stdin.end(input);
+      }, delayMs);
+    },
+    env,
+  );
 }
 
 test('K5: rehearse --dry-run prints plan with zero writes, zero app calls, zero keychain/network calls', async function () {
@@ -299,5 +346,186 @@ test('K7 & CLI dispatch: agent status --json, dry-run, hook desktop-notice, and 
     const badHookInstall = runCli(ctx, ['hook', 'install']);
     assert.notStrictEqual(badHookInstall.status, 0);
     assert.ok(/--desktop-notice/.test(badHookInstall.stderr));
+  });
+});
+
+test('K2: a session id that arrives 400 ms late is waited for, so the same id is warned only once', async function () {
+  await withTempCtx(async function (ctx) {
+    journal.open(ctx, { target: 'beta', nowMs: Date.now() - 5000 });
+    const delayed = await runCliDelayedInput(
+      ctx,
+      ['hook', 'desktop-notice'],
+      JSON.stringify({ session_id: 'cli-late', hook_event_name: 'PostToolUse' }),
+      400,
+    );
+    assert.strictEqual(delayed.status, 0, delayed.stderr);
+    const first = JSON.parse(delayed.stdout);
+    assert.ok(first.additionalContext.includes('commit and push your work branch.'));
+
+    const second = runCli(ctx, ['hook', 'desktop-notice'], {
+      input: JSON.stringify({ session_id: 'cli-late', hook_event_name: 'PostToolUse' }),
+    });
+    assert.strictEqual(second.status, 0, second.stderr);
+    assert.strictEqual(second.stdout, '');
+  });
+});
+
+test('K3: no session id warns every time and leaves no marker, then a named session warns once', async function () {
+  await withTempCtx(async function (ctx) {
+    journal.open(ctx, { target: 'beta', nowMs: Date.now() - 5000 });
+    const noIdEnv = { CLAUDE_SESSION_ID: '' };
+
+    const emptyStdin = runCli(ctx, ['hook', 'desktop-notice'], { input: '', env: noIdEnv });
+    assert.strictEqual(emptyStdin.status, 0, emptyStdin.stderr);
+    const brokenJson = runCli(ctx, ['hook', 'desktop-notice'], { input: '{not json', env: noIdEnv });
+    assert.strictEqual(brokenJson.status, 0, brokenJson.stderr);
+    const timedOut = await runCliWithOpenStdin(ctx, ['hook', 'desktop-notice'], function () {}, noIdEnv);
+    assert.strictEqual(timedOut.status, 0, timedOut.stderr);
+    for (const res of [emptyStdin, brokenJson, timedOut]) {
+      assert.ok(JSON.parse(res.stdout).additionalContext.includes('commit and push your work branch.'));
+    }
+
+    const noticeFiles = function () {
+      return fs.existsSync(desktopnotice.noticeDir(ctx)) ? fs.readdirSync(desktopnotice.noticeDir(ctx)) : [];
+    };
+    assert.deepStrictEqual(noticeFiles(), [], 'no session id must not leave a default marker');
+
+    const s2 = runCli(ctx, ['hook', 'desktop-notice'], {
+      input: JSON.stringify({ session_id: 's2', hook_event_name: 'PostToolUse' }),
+      env: noIdEnv,
+    });
+    assert.strictEqual(s2.status, 0, s2.stderr);
+    assert.ok(JSON.parse(s2.stdout).additionalContext.includes('commit and push your work branch.'));
+    assert.strictEqual(noticeFiles().length, 1);
+
+    const s2Again = runCli(ctx, ['hook', 'desktop-notice'], {
+      input: JSON.stringify({ session_id: 's2', hook_event_name: 'PostToolUse' }),
+      env: noIdEnv,
+    });
+    assert.strictEqual(s2Again.status, 0, s2Again.stderr);
+    assert.strictEqual(s2Again.stdout, '');
+
+    for (const id of ['own-a', 'own-b']) {
+      const first = runCli(ctx, ['hook', 'desktop-notice'], {
+        input: JSON.stringify({ session_id: id, hook_event_name: 'PostToolUse' }),
+        env: noIdEnv,
+      });
+      assert.strictEqual(first.status, 0, first.stderr);
+      assert.ok(JSON.parse(first.stdout).additionalContext.includes('commit and push your work branch.'));
+      const again = runCli(ctx, ['hook', 'desktop-notice'], {
+        input: JSON.stringify({ session_id: id, hook_event_name: 'PostToolUse' }),
+        env: noIdEnv,
+      });
+      assert.strictEqual(again.status, 0, again.stderr);
+      assert.strictEqual(again.stdout, '');
+    }
+
+    // --session-id and CLAUDE_SESSION_ID keep their own marker, as before.
+    const flagFirst = runCli(ctx, ['hook', 'desktop-notice', '--session-id', 'flag-id'], {
+      input: '',
+      env: noIdEnv,
+    });
+    assert.strictEqual(flagFirst.status, 0, flagFirst.stderr);
+    assert.ok(JSON.parse(flagFirst.stdout).additionalContext.includes('commit and push your work branch.'));
+    const flagAgain = runCli(ctx, ['hook', 'desktop-notice', '--session-id', 'flag-id'], {
+      input: '',
+      env: noIdEnv,
+    });
+    assert.strictEqual(flagAgain.status, 0, flagAgain.stderr);
+    assert.strictEqual(flagAgain.stdout, '');
+
+    const envFirst = runCli(ctx, ['hook', 'desktop-notice'], {
+      input: '',
+      env: { CLAUDE_SESSION_ID: 'env-id' },
+    });
+    assert.strictEqual(envFirst.status, 0, envFirst.stderr);
+    assert.ok(JSON.parse(envFirst.stdout).additionalContext.includes('commit and push your work branch.'));
+    const envAgain = runCli(ctx, ['hook', 'desktop-notice'], {
+      input: '',
+      env: { CLAUDE_SESSION_ID: 'env-id' },
+    });
+    assert.strictEqual(envAgain.status, 0, envAgain.stderr);
+    assert.strictEqual(envAgain.stdout, '');
+  });
+});
+
+test('K2: a 400 KB tool output keeps the session id, so the first call warns and the second is silent', async function () {
+  await withTempCtx(async function (ctx) {
+    journal.open(ctx, { target: 'beta', nowMs: Date.now() - 5000 });
+    const noIdEnv = { CLAUDE_SESSION_ID: '' };
+    const payload = JSON.stringify({
+      session_id: 'large-400k',
+      hook_event_name: 'PostToolUse',
+      tool_response: { output: 'x'.repeat(400 * 1024) },
+    });
+
+    const first = runCli(ctx, ['hook', 'desktop-notice'], { input: payload, env: noIdEnv });
+    assert.strictEqual(first.status, 0, first.stderr);
+    assert.ok(JSON.parse(first.stdout).additionalContext.includes('commit and push your work branch.'));
+    assert.ok(fs.existsSync(desktopnotice.markerPath(ctx, 'large-400k')));
+
+    const again = runCli(ctx, ['hook', 'desktop-notice'], { input: payload, env: noIdEnv });
+    assert.strictEqual(again.status, 0, again.stderr);
+    assert.strictEqual(again.stdout, '');
+  });
+});
+
+test('K3: a 2 MB tool output is drained whole: no broken pipe, exit 0, and the second call is silent', async function () {
+  await withTempCtx(async function (ctx) {
+    journal.open(ctx, { target: 'beta', nowMs: Date.now() - 5000 });
+    const noIdEnv = { CLAUDE_SESSION_ID: '' };
+    const payload = JSON.stringify({
+      session_id: 'large-2mb',
+      hook_event_name: 'PostToolUse',
+      tool_response: { output: 'y'.repeat(2 * 1024 * 1024) },
+    });
+
+    const results = ['warn', 'silent'].map(function (expected) {
+      const res = runCli(ctx, ['hook', 'desktop-notice'], { input: payload, env: noIdEnv });
+      assert.strictEqual(res.error, undefined, res.error && res.error.message);
+      assert.strictEqual(res.status, 0, res.stderr);
+      if (expected === 'warn') {
+        assert.ok(JSON.parse(res.stdout).additionalContext.includes('commit and push your work branch.'));
+      } else {
+        assert.strictEqual(res.stdout, '');
+      }
+      return res;
+    });
+    assert.strictEqual(results.length, 2);
+  });
+});
+
+test('K4: a cut input ignores ids inside tool data; the outer id owns the marker', async function () {
+  await withTempCtx(async function (ctx) {
+    journal.open(ctx, { target: 'beta', nowMs: Date.now() - 5000 });
+    const noIdEnv = { CLAUDE_SESSION_ID: '' };
+
+    const onlyInner = JSON.stringify({
+      hook_event_name: 'PostToolUse',
+      tool_input: { session_id: 'inner-only', text: 'z'.repeat(200 * 1024) },
+    });
+    const warned = runCli(ctx, ['hook', 'desktop-notice'], { input: onlyInner, env: noIdEnv });
+    assert.strictEqual(warned.status, 0, warned.stderr);
+    assert.ok(JSON.parse(warned.stdout).additionalContext.includes('commit and push your work branch.'));
+    assert.strictEqual(
+      fs.existsSync(desktopnotice.noticeDir(ctx)),
+      false,
+      'a session id inside tool input must not create a marker',
+    );
+
+    const nested = JSON.stringify({
+      session_id: 'outer-id',
+      hook_event_name: 'PostToolUse',
+      tool_response: { session_id: 'inner-id', output: 'q'.repeat(200 * 1024) },
+    });
+    const first = runCli(ctx, ['hook', 'desktop-notice'], { input: nested, env: noIdEnv });
+    assert.strictEqual(first.status, 0, first.stderr);
+    assert.ok(JSON.parse(first.stdout).additionalContext.includes('commit and push your work branch.'));
+    assert.ok(fs.existsSync(desktopnotice.markerPath(ctx, 'outer-id')));
+    assert.strictEqual(fs.existsSync(desktopnotice.markerPath(ctx, 'inner-id')), false);
+
+    const again = runCli(ctx, ['hook', 'desktop-notice'], { input: nested, env: noIdEnv });
+    assert.strictEqual(again.status, 0, again.stderr);
+    assert.strictEqual(again.stdout, '');
   });
 });

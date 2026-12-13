@@ -51,6 +51,35 @@ const DEFAULT_CPU_BUSY_PCT = 20;
 // A Desktop that refused to quit (an unsaved-changes dialog, a hung renderer) is not asked again
 // every tick: once per this long, and the user is told once.
 const QUIT_RETRY_MS = 30 * 60 * 1000;
+// While the reason a restart is waiting does not change, the service log gets one line per change and
+// then at most one every this long — never the same line every poll.
+const DEFERRAL_LOG_REPEAT_MS = 10 * 60 * 1000;
+const _deferralLogs = new WeakMap();
+function deferralLogAllowed(ctx, reason, nowMs) {
+  if (!ctx || typeof ctx !== 'object') return true;
+  let seen = _deferralLogs.get(ctx);
+  if (!seen) {
+    seen = { reason: null, at: 0 };
+    _deferralLogs.set(ctx, seen);
+  }
+  if (seen.reason !== reason || nowMs - seen.at >= DEFERRAL_LOG_REPEAT_MS) {
+    seen.reason = reason;
+    seen.at = nowMs;
+    return true;
+  }
+  return false;
+}
+function exhaustedGraceMinutesOf(ctx, deps) {
+  const raw =
+    deps && deps.exhaustedGraceMinutes !== undefined
+      ? deps.exhaustedGraceMinutes
+      : cfg(ctx, 'desktop.exhaustedGraceMinutes', 3);
+  return Math.min(60, Math.max(0, typeof raw === 'number' && isFinite(raw) ? Math.round(raw) : 3));
+}
+function deferredOut(ctx, out, nowMs) {
+  const fresh = deferralLogAllowed(ctx, out.reason, nowMs);
+  return Object.assign({}, out, { quiet: !fresh, logged: fresh });
+}
 
 // ---- which Claude Desktop processes are up (macOS) -------------------------------------------
 // The MAIN app only: its own executable, not a `Claude Helper`, not a keyflip instance clone
@@ -92,9 +121,75 @@ function cfg(ctx, key, dflt) {
   }
 }
 
-
 // ---- detectors -------------------------------------------------------------------------------
 
+const DEFAULT_IGNORE_TASK_NAMES = ['keyflip-desktop-resume'];
+function ignoreTaskNamesOf(ctx, opts) {
+  if (opts && Array.isArray(opts.ignoreTaskNames)) return opts.ignoreTaskNames;
+  const v = cfg(ctx, 'desktop.ignoreBusyTaskNames', DEFAULT_IGNORE_TASK_NAMES);
+  return Array.isArray(v) ? v : DEFAULT_IGNORE_TASK_NAMES;
+}
+// `hostSessionId` (`local_<uuid>`) is the id Desktop's own session messages accept; `sessionId` in the
+// same file is the CLI's id and is never recorded.
+function hostSessionIdOf(j) {
+  return j && typeof j.hostSessionId === 'string' && j.hostSessionId ? j.hostSessionId : null;
+}
+// A scheduled task run has `scheduledTaskId` in at least one of its per-account copies under
+// <appData>/claude-code-sessions/<account>/<org>/<hostSessionId>.json. `scheduledRunContinued: true`
+// means the run went on as normal work, so it still counts as busy.
+function scheduledRunOf(ctx, hostSessionId, opts) {
+  const base = (opts && opts.appDataDir) || (ctx && ctx.appDataDir);
+  if (!base || !hostSessionId) return null;
+  const root = path.join(base, 'claude-code-sessions');
+  let accounts;
+  try {
+    accounts = fs.readdirSync(root, { withFileTypes: true });
+  } catch (e) {
+    return null;
+  }
+  let scheduled = false;
+  let continued = false;
+  accounts.forEach(function (a) {
+    if (!a.isDirectory()) return;
+    let orgs;
+    try {
+      orgs = fs.readdirSync(path.join(root, a.name), { withFileTypes: true });
+    } catch (e) {
+      return;
+    }
+    orgs.forEach(function (o) {
+      if (!o.isDirectory()) return;
+      let j;
+      try {
+        j = JSON.parse(fs.readFileSync(path.join(root, a.name, o.name, hostSessionId + '.json'), 'utf8'));
+      } catch (e) {
+        return;
+      }
+      if (!j || typeof j !== 'object') return;
+      if (j.scheduledTaskId !== undefined && j.scheduledTaskId !== null && j.scheduledTaskId !== '')
+        scheduled = true;
+      if (j.scheduledRunContinued === true) continued = true;
+    });
+  });
+  return { scheduled: scheduled, continued: continued };
+}
+function isIgnoredBusySession(ctx, j, opts) {
+  if (!j || typeof j !== 'object') return false;
+  if (j.status === 'idle') return false;
+  const id = hostSessionIdOf(j);
+  if (id) {
+    const run = scheduledRunOf(ctx, id, opts);
+    // A copy of the session record decides: a scheduled run that did not continue is not work, and
+    // anything else (including a continued run) is. The name list is only the fallback when no copy
+    // of the record was found.
+    if (run) return run.scheduled && !run.continued;
+  }
+  const ignore = ignoreTaskNamesOf(ctx, opts).map(function (n) {
+    return String(n).trim().toLowerCase();
+  });
+  const name = typeof j.name === 'string' ? j.name.trim().toLowerCase() : '';
+  return !!name && ignore.indexOf(name) !== -1;
+}
 function sessionsDetector(opts) {
   opts = opts || {};
   const alive = opts.pidAlive || pidAlive;
@@ -106,9 +201,12 @@ function sessionsDetector(opts) {
       try {
         files = fs.readdirSync(dir);
       } catch (e) {
-        return { busy: false, reason: 'no Claude Code sessions' };
+        return { busy: false, reason: 'no Claude Code sessions', sessions: [] };
       }
       const busy = [];
+      const ids = [];
+      let ignored = 0;
+      let skipped = 0;
       files.forEach(function (f) {
         if (!/^[0-9]+\.json$/.test(f)) return;
         let j = null;
@@ -120,11 +218,32 @@ function sessionsDetector(opts) {
         if (!j || j.entrypoint !== 'claude-desktop' || !j.pid || !alive(j.pid)) return;
         // 'busy' = a turn is running; 'waiting' = it is asking the user something. Both would be
         // cut off by a restart. Only an explicit 'idle' is idle.
-        if (j.status && j.status !== 'idle') busy.push((j.name || 'session ' + j.pid) + ' (' + j.status + ')');
+        if (!j.status || j.status === 'idle') return;
+        if (isIgnoredBusySession(ctx, j, opts)) {
+          ignored++;
+          return;
+        }
+        busy.push((j.name || 'session ' + j.pid) + ' (' + j.status + ')');
+        const id = hostSessionIdOf(j);
+        if (id) {
+          if (ids.indexOf(id) === -1) ids.push(id);
+        } else {
+          skipped++;
+        }
       });
-      return busy.length
-        ? { busy: true, reason: 'Desktop Claude Code session(s) working: ' + busy.slice(0, 3).join(', ') }
-        : { busy: false, reason: 'no Desktop session is working' };
+      if (busy.length)
+        return {
+          busy: true,
+          reason: 'Desktop Claude Code session(s) working: ' + busy.slice(0, 3).join(', '),
+          sessions: ids,
+          skipped: skipped,
+        };
+      return {
+        busy: false,
+        reason: 'no Desktop session is working' + (ignored ? ' (' + ignored + ' scheduled task run(s) ignored)' : ''),
+        sessions: [],
+        skipped: 0,
+      };
     },
   };
 }
@@ -245,12 +364,206 @@ function readPending(ctx) {
 function writePending(ctx, rec) {
   atomicWrite(pendingPath(ctx), JSON.stringify(rec, null, 2) + '\n', 0o600);
 }
+// A request raised below 100% whose account has since reached 100% gets the exhausted grace too: mark its
+// account action, keeping `since` and the rest of the record (FAB-4800). -> true when the record changed.
+function markPendingExhausted(ctx, target) {
+  const rec = readPending(ctx);
+  if (!rec) return false;
+  let changed = false;
+  const actions = rec.actions.map(function (a) {
+    if (a.kind !== 'account' || a.target !== target || a.exhausted) return a;
+    changed = true;
+    return Object.assign({}, a, { exhausted: true });
+  });
+  if (changed) writePending(ctx, Object.assign({}, rec, { actions: actions }));
+  return changed;
+}
 function clearPending(ctx) {
   try {
     fs.unlinkSync(pendingPath(ctx));
   } catch (e) {
     /* none */
   }
+}
+
+// ---- Desktop sessions interrupted by a restart (FAB-4800) ---------------------------------------
+// One small record next to the pending switch. A Desktop scheduled task run (see
+// docs/desktop-resume-task.md) reads it and offers to resume those sessions; nobody else consumes it.
+const RESUME_FILE = 'desktop-resume.json';
+const RESUME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const RESUME_MAX_SESSIONS = 100;
+
+function resumePath(ctx) {
+  return path.join(ctx.configDir, RESUME_FILE);
+}
+function cleanSessionIds(list) {
+  const out = [];
+  (Array.isArray(list) ? list : []).forEach(function (v) {
+    const id = typeof v === 'string' ? v.trim() : '';
+    if (!id || id.length > 512 || /[\u0000-\u001f\u007f]/.test(id)) return;
+    if (out.indexOf(id) === -1) out.push(id);
+  });
+  return out.slice(0, RESUME_MAX_SESSIONS);
+}
+function interruptedSessionIds(d) {
+  const list = d && Array.isArray(d.sessions) ? d.sessions : [];
+  return cleanSessionIds(
+    list.map(function (s) {
+      return typeof s === 'string' ? s : s && s.hostSessionId;
+    }),
+  );
+}
+function skippedCount(d) {
+  const n = d && d.skipped;
+  return typeof n === 'number' && isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+// -> { record } | { damaged: true }. A record older than 24 h is removed on read: a resume offer for
+// yesterday's sessions is noise, and stale ids could even collide with new ones. Any read error but
+// ENOENT means the record exists but cannot be trusted, so it is never reported as "no sessions".
+function readResume(ctx, opts) {
+  opts = opts || {};
+  const now = opts.nowMs !== undefined ? opts.nowMs : Date.now();
+  let raw;
+  try {
+    raw = fs.readFileSync(resumePath(ctx), 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return { record: null };
+    return { damaged: true };
+  }
+  let rec;
+  try {
+    rec = JSON.parse(raw);
+  } catch (e) {
+    return { damaged: true };
+  }
+  const shapeOk =
+    rec &&
+    typeof rec === 'object' &&
+    !Array.isArray(rec) &&
+    typeof rec.at === 'number' &&
+    isFinite(rec.at) &&
+    Array.isArray(rec.sessions) &&
+    rec.sessions.every(function (s) {
+      return typeof s === 'string' && s.length > 0;
+    }) &&
+    (rec.skipped === undefined ||
+      (typeof rec.skipped === 'number' && isFinite(rec.skipped) && rec.skipped >= 0)) &&
+    (rec.from === undefined || rec.from === null || typeof rec.from === 'string') &&
+    (rec.to === undefined || rec.to === null || typeof rec.to === 'string');
+  if (!shapeOk) return { damaged: true };
+  if (now - rec.at > RESUME_MAX_AGE_MS) {
+    try {
+      fs.unlinkSync(resumePath(ctx));
+    } catch (e) {
+      /* raced */
+    }
+    return { record: null };
+  }
+  return {
+    record: {
+      at: rec.at,
+      from: rec.from === undefined ? null : rec.from,
+      to: rec.to === undefined ? null : rec.to,
+      sessions: rec.sessions.slice(),
+      skipped: rec.skipped === undefined ? 0 : Math.floor(rec.skipped),
+    },
+  };
+}
+// Write only on a confirmed restart with at least one id. Never throws: a full disk or a bad config
+// must not undo a restart that already happened. A second restart inside 24 h keeps the ids of the
+// first that were not acked yet (a live union, never a replacement that drops work).
+function writeResumeRecord(ctx, data, opts) {
+  opts = opts || {};
+  if (cfg(ctx, 'desktop.resumeAfterSwitch', true) !== true) return null;
+  const at = opts.nowMs !== undefined ? opts.nowMs : Date.now();
+  const prev = readResume(ctx, { nowMs: at });
+  const previous = prev.record ? cleanSessionIds(prev.record.sessions) : [];
+  const ids = cleanSessionIds(previous.concat(data && data.sessions ? data.sessions : []));
+  if (!ids.length) return null;
+  const skipped = (prev.record ? prev.record.skipped || 0 : 0) + skippedCount(data);
+  const to = data && typeof data.to === 'string' && data.to ? data.to : null;
+  const from = data && typeof data.from === 'string' && data.from ? data.from : null;
+  const rec = { at: at, from: from, to: to, sessions: ids, skipped: skipped };
+  try {
+    atomicWrite(resumePath(ctx), JSON.stringify(rec, null, 2) + '\n', 0o600);
+  } catch (e) {
+    try {
+      _log.log('desktop: could not write ' + RESUME_FILE + ': ' + ((e && e.message) || e));
+    } catch {
+      /* logging is best effort */
+    }
+    return null;
+  }
+  _ledger.append(ctx, {
+    kind: 'desktop.resume-pending',
+    tool: 'claude-desktop',
+    surface: 'desktop',
+    account: to,
+    result: 'pending',
+    reason:
+      ids.length +
+      ' session(s) interrupted by the restart' +
+      (skipped ? ' (' + skipped + ' without a host session id)' : ''),
+  });
+  return rec;
+}
+// Read + optional ack in one place, so the CLI can never print and ack from different snapshots.
+// -> { damaged } | { switching, sessions, at?, from?, to? }. `switching` is true while a restart or a
+// journaled desktop switch is under way: there is nothing to resume until it settles.
+function resumePending(ctx, opts) {
+  opts = opts || {};
+  const now = opts.nowMs !== undefined ? opts.nowMs : Date.now();
+  const acks = cleanSessionIds(opts.ack);
+  const switching = !!readPending(ctx) || _journal.listOpen(ctx).length > 0;
+  const got = readResume(ctx, { nowMs: now });
+  if (got.damaged) return { damaged: true };
+  let rec = got.record;
+  if (rec && acks.length) {
+    const keep = rec.sessions.filter(function (id) {
+      return acks.indexOf(id) === -1;
+    });
+    if (!keep.length) {
+      try {
+        fs.unlinkSync(resumePath(ctx));
+      } catch (e) {
+        if (!e || e.code !== 'ENOENT')
+          return {
+            error: 'could not remove the acknowledged resume record: ' + ((e && e.message) || e),
+          };
+      }
+      rec = null;
+    } else {
+      const next = Object.assign({}, rec, { sessions: keep });
+      try {
+        atomicWrite(resumePath(ctx), JSON.stringify(next, null, 2) + '\n', 0o600);
+        rec = next;
+      } catch (e) {
+        // The task must see this as a failure, or it sends the same message again every few minutes
+        // while believing the ack was recorded.
+        return {
+          error: 'could not record the resume ack: ' + ((e && e.message) || e),
+        };
+      }
+    }
+  }
+  if (switching)
+    return {
+      switching: true,
+      sessions: [],
+      skipped: rec ? rec.skipped : 0,
+      at: rec ? rec.at : null,
+      from: rec ? rec.from : null,
+      to: rec ? rec.to : null,
+    };
+  if (!rec) return { switching: false, sessions: [], skipped: 0 };
+  return {
+    switching: false,
+    at: rec.at,
+    from: rec.from,
+    to: rec.to,
+    sessions: rec.sessions,
+    skipped: rec.skipped,
+  };
 }
 
 // What a restart is FOR. Only `account` restarts exist: Claude Desktop never uses a gateway.
@@ -650,11 +963,15 @@ async function processPendingAgent(ctx, deps) {
     }
     const pv = procs();
     if (pv && pv.instances.length) {
-      return {
-        state: 'deferred',
-        reason: 'a keyflip Claude instance is running (pid ' + pv.instances.join(', ') + ')',
-        pending: rec,
-      };
+      return deferredOut(
+        ctx,
+        {
+          state: 'deferred',
+          reason: 'a keyflip Claude instance is running (pid ' + pv.instances.join(', ') + ')',
+          pending: rec,
+        },
+        now,
+      );
     }
   }
 
@@ -684,12 +1001,18 @@ async function processPendingAgent(ctx, deps) {
   // A switch autoswitch started waits at the turn edge for autoswitch.desktopTurnWaitSeconds (a manual
   // one keeps desktop.turnWaitSeconds) and tells the sessions why Desktop is about to restart.
   const trigger = (openFlows[0] && openFlows[0].trigger) || triggerOf(acctAction);
+  // A request raised because the app's account is spent (100% used): busy sessions get only the short
+  // exhausted grace, then the restart proceeds (the critical-section gate still applies).
+  const exhausted = !!(acctAction && acctAction.exhausted);
+  const exhaustedGraceMinutes = exhaustedGraceMinutesOf(ctx, deps);
 
   let appliedFakeTarget = null;
   const flowOpts = {
     target: target,
     trigger: trigger || undefined,
     minSwitchIntervalHours: deps.minSwitchIntervalHours,
+    exhausted: exhausted,
+    exhaustedGraceMinutes: exhaustedGraceMinutes,
     turnWaitSeconds:
       deps.turnWaitSeconds !== undefined
         ? deps.turnWaitSeconds
@@ -717,6 +1040,9 @@ async function processPendingAgent(ctx, deps) {
     gate: deps.gate,
     gateDeps: deps.gateDeps,
     criticalWaitSeconds: deps.criticalWaitSeconds,
+    isIgnoredSession: function (s) {
+      return isIgnoredBusySession(ctx, s, { ignoreTaskNames: deps.ignoreBusyTaskNames });
+    },
     hasProfile: function (c, t) {
       if (typeof deps.hasDesktopLogin === 'function') return deps.hasDesktopLogin(c, t);
       if (customKinds) return true;
@@ -749,7 +1075,16 @@ async function processPendingAgent(ctx, deps) {
   } else if (deps.detector && typeof deps.detector.check === 'function') {
     flowOpts.sessions = function (c) {
       const d = deps.detector.check(c);
-      return d && d.busy ? [{ entrypoint: 'claude-desktop', status: 'busy', pid: process.pid }] : [];
+      if (!d || !d.busy) return [];
+      const list = interruptedSessionIds(d).map(function (id) {
+        return { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: id, pid: process.pid };
+      });
+      // A busy verdict with no id must still reach the flow as busy; otherwise the session looks idle
+      // and Desktop restarts under it. Those entries carry no id, so desktopflow counts them skipped.
+      for (let i = 0; i < skippedCount(d); i++)
+        list.push({ entrypoint: 'claude-desktop', status: 'busy', pid: process.pid });
+      if (!list.length) list.push({ entrypoint: 'claude-desktop', status: 'busy', pid: process.pid });
+      return list;
     };
   }
 
@@ -766,10 +1101,28 @@ async function processPendingAgent(ctx, deps) {
   }
   const mapped = mapAgentOutcome(out, rec);
   if (out && out.target && mapped.state !== 'none') mapped.flowTarget = out.target;
+  if (
+    mapped.state === 'restarted' &&
+    out &&
+    out.journal &&
+    Array.isArray(out.journal.busySessions) &&
+    out.journal.busySessions.length
+  ) {
+    writeResumeRecord(
+      ctx,
+      {
+        sessions: out.journal.busySessions,
+        skipped: out.journal.busySkipped,
+        from: out.journal.previous,
+        to: out.target || target,
+      },
+      { nowMs: now },
+    );
+  }
   // A person (CLI --only app, keyflip_switch) moved the desktop: hold it there against automatic moves.
   if (out && out.result === 'completed' && acctAction && !_desktophold.isAutomatic(acctAction) && out.target)
     _desktophold.recordManual(ctx, out.target, { nowMs: now, by: acctAction.reason || 'manual' });
-  return mapped;
+  return mapped.state === 'deferred' ? deferredOut(ctx, mapped, now) : mapped;
 }
 
 async function processPending(ctx, deps) {
@@ -863,7 +1216,11 @@ async function processPending(ctx, deps) {
   }
   // It refused to quit recently: do not ask again (and do not notify again) before QUIT_RETRY_MS.
   if (rec.quitFailedAt && now - rec.quitFailedAt < (deps.quitRetryMs !== undefined ? deps.quitRetryMs : QUIT_RETRY_MS))
-    return { state: 'deferred', reason: 'Claude Desktop did not quit last time; retrying later', pending: rec };
+    return deferredOut(
+      ctx,
+      { state: 'deferred', reason: 'Claude Desktop did not quit last time; retrying later', pending: rec },
+      now,
+    );
   // A keyflip clone of the app is running: `quit` addresses the app by name and could hit the
   // clone (another account's window), and the process check could never see "closed". Wait.
   const pv = procs();
@@ -873,16 +1230,50 @@ async function processPending(ctx, deps) {
       : null;
   const detector = deps.detector || defaultDetector(ctx, { run: deps.run });
   const d = d0 || detector.check(ctx);
-  if (d.busy) {
+  let busy = !!(d && d.busy);
+  let busyReason = (d && d.reason) || 'busy';
+  // The exhausted grace applies only to a busy answer from the detector. A keyflip clone in the
+  // process table is never a case for it: `quit` addresses the app by name and could close the clone.
+  if (busy && !d0) {
+    const legacyAcct = rec.actions.find(function (a) {
+      return a.kind === 'account';
+    });
+    if (legacyAcct && legacyAcct.exhausted) {
+      const graceMinutes = exhaustedGraceMinutesOf(ctx, deps);
+      const graceMs = graceMinutes * 60 * 1000;
+      let started = typeof rec.exhaustedGraceStartedAt === 'number' ? rec.exhaustedGraceStartedAt : null;
+      if (started === null) {
+        started = now;
+        rec = Object.assign({}, rec, { exhaustedGraceStartedAt: started });
+        writePending(ctx, rec);
+        _log.log('desktop: exhausted account — busy-session grace started (' + graceMinutes + ' min)');
+      }
+      if (now - started >= graceMs) {
+        busy = false;
+        _log.log(
+          'desktop: exhausted account — busy-session grace expired after ' +
+            graceMinutes +
+            ' min; restarting despite: ' +
+            busyReason,
+        );
+      } else {
+        busyReason = 'exhausted busy-session grace (' + graceMinutes + ' min): ' + busyReason;
+      }
+    }
+  }
+  if (busy) {
     if (!rec.notified) {
       await notify(
         'desktop-restart',
-        'Claude Desktop will restart to ' + what + ' as soon as it is idle (' + d.reason + ').',
+        'Claude Desktop will restart to ' + what + ' as soon as it is idle (' + busyReason + ').',
       );
       writePending(ctx, Object.assign({}, rec, { notified: true }));
     }
-    return { state: 'deferred', reason: d.reason, pending: rec };
+    return deferredOut(ctx, { state: 'deferred', reason: busyReason, pending: rec }, now);
   }
+  // Working sessions the restart is about to cut (empty for a plain idle restart). The grace path can
+  // turn a busy verdict into "restart anyway"; keep the ids it saw for the resume record.
+  const interruptedIds = interruptedSessionIds(d);
 
   // Already where it should be (a manual switch moved the app too): no restart for that action.
   const onDesktop = deps.desktopAccount
@@ -921,7 +1312,7 @@ async function processPending(ctx, deps) {
     });
     if (g.state === 'wait') {
       writePending(ctx, Object.assign({}, rec, { gate: g.gate }));
-      return { state: 'deferred', reason: g.reason, pending: rec };
+      return deferredOut(ctx, { state: 'deferred', reason: g.reason, pending: rec }, now);
     }
     if (g.state === 'timeout') {
       clearPending(ctx);
@@ -980,6 +1371,11 @@ async function processPending(ctx, deps) {
   _log.log('desktop: restarted to ' + what2 + ' (idle: ' + d.reason + ')');
   if (acct0 && !_desktophold.isAutomatic(acct0))
     _desktophold.recordManual(ctx, acct0.target, { nowMs: now, by: acct0.reason || 'manual' });
+  writeResumeRecord(
+    ctx,
+    { sessions: interruptedIds, skipped: skippedCount(d), from: onDesktop, to: acct0 && acct0.target },
+    { nowMs: now },
+  );
   return { state: 'restarted' };
 }
 
@@ -1081,7 +1477,11 @@ export {
   migratePendingGateway,
   dropGatewayActions,
   readPending,
+  markPendingExhausted,
   clearPending,
+  resumePending,
+  writeResumeRecord,
+  readResume,
   desktopProcesses,
   isMainAppRunning,
   KINDS,

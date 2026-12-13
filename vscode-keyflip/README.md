@@ -19,6 +19,11 @@ without leaving the editor.
 - **Accounts sidebar** (Explorer → *Claude Accounts*): a tree of every saved account with
   the active one flagged and its quota shown; **click a row to switch** to it. Refresh from
   the view's title bar.
+- **Sessions sidebar** (Explorer → *Claude Sessions (keyflip)*): a tree of Claude Code
+  sessions in the current workspace folder via `keyflip sessions --here --json` (metadata
+  only: title or short session id, relative time, and size — no conversation preview).
+  Refreshes every 60 s and from the view's title bar, shows a welcome prompt when empty, and
+  exposes **Rebind to this folder** in the item context menu.
 - **Status bar**: active account at a glance (hover for CLI + desktop-app + active
   provider). Refreshes every 60 s; network-free (no quota fetch on the hot path). Turns a
   **warning colour when the desktop app is on a different account than the CLI** (a mismatch

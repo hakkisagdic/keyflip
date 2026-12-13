@@ -19,6 +19,11 @@ aktif Claude hesabını gösterir, hesap değiştirir ve yerel paneli açar — 
 - **Hesaplar kenar çubuğu** (Explorer → *Claude Accounts*): tüm kayıtlı hesapların ağacı;
   aktif olan işaretli, kotası gösterilir; **bir satıra tıklayınca o hesaba geçer**. Görünüm
   başlığından yenile.
+- **Oturumlar kenar çubuğu** (Explorer → *Claude Sessions (keyflip)*): mevcut workspace
+  klasöründeki Claude Code oturumlarının ağacı (`keyflip sessions --here --json`; yalnızca
+  üstveri: başlık veya kısa oturum kimliği, göreli zaman ve boyut — sohbet içeriği önizlemesi
+  gösterilmez). 60 sn'de bir ve görünüm başlığından yenilenir, liste boşken karşılama mesajı
+  gösterir ve bağlam menüsünden **Rebind to this folder** komutunu sunar.
 - **Durum çubuğu**: aktif hesap tek bakışta (üzerine gelince CLI + masaüstü uygulaması
   + aktif provider). 60 sn'de bir yenilenir; ağ gerektirmez (sıcak yolda kota çekmez).
   **Masaüstü uygulaması CLI'dan farklı bir hesaptaysa uyarı rengine döner** (`--browser`/
