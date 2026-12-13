@@ -637,7 +637,7 @@ const CATALOG = [
     group: 'orchestration',
     safe: true,
     usage:
-      'keyflip pools [--json] | parked [--json] | park <key> (--until <iso>|--detect) [--reason <text>] --by <who> | unpark <key> --by <who> | history [--weeks N] | watch | record <tool> <account> <pool> --used N',
+      'keyflip pools [--fresh] [--json] | parked [--json] | park <key> (--until <iso>|--detect) [--reason <text>] --by <who> | unpark <key> --by <who> | history [--weeks N] | watch | record <tool> <account> <pool> --used N',
     desc: 'Every quota pool on the machine in one reading (including GitHub Copilot monthly premium requests and parked pools), used first; park/unpark exhausted pools until reset; history shows burned-unused quota.',
   },
   {

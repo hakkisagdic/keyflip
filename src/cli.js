@@ -324,7 +324,8 @@ function usage() {
   print(
     '  keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   record a manual/UI quota reading',
   );
-  print('  keyflip pools [--json]         every quota pool on the machine in one reading (incl. Copilot, parked)');
+  print('  keyflip pools [--fresh] [--json]   every quota pool on the machine in one reading (incl. Copilot, parked);');
+  print('                                 a slow source answers from its last reading; --fresh waits for all of them');
   print(
     '  keyflip pools --burn-risk [--json]   only the resetting pools that are on course to reset unused (pace alarm)',
   );
@@ -9347,8 +9348,7 @@ function parseDesktopResumeArgs(rest) {
 
 function cmdDesktopResumePending(ctx, rest, parsed) {
   if (!parsed) parsed = parseDesktopResumeArgs(rest);
-  if (parsed.error)
-    return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
+  if (parsed.error) return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
   const r = _desktoprestart.resumePending(ctx, { ack: parsed.acks });
   if (r && r.damaged) return fail('the desktop resume record is damaged; remove desktop-resume.json to start clean');
   if (r && r.error) return fail(r.error);
@@ -21221,7 +21221,9 @@ async function dispatch(ctx, cmd, rest) {
             'claude-desktop',
           );
         }
-        return fail('usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>');
+        return fail(
+          'usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>',
+        );
       case 'sync':
         return cmdSync(ctx, rest);
       case 'group':

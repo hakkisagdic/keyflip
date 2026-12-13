@@ -1029,7 +1029,8 @@ test('pools: a recording newer than the reuse window starts no reader at all', a
     }),
   });
   assert.strictEqual(started, false, 'a fresh record must answer without the command');
-  assert.strictEqual(snap.pools[0].state, 'stale');
+  assert.strictEqual(snap.pools[0].state, 'live', 'a reading of a minute ago is still a live one');
+  assert.strictEqual(snap.pools[0].stale, undefined);
   assert.strictEqual(snap.pools[0].used, 7);
   assert.strictEqual(snap.pools[0].ageSeconds, 100);
 });
@@ -1060,6 +1061,84 @@ test('pools: offline test mode runs no agy, gh, qoder or kaggle command', async 
   const snap = await pools.readKaggle(ctx, NOW, {});
   assert.ok(Array.isArray(snap));
   assert.strictEqual(fs.existsSync(marker), false, 'offline mode must call none of the stubs');
+});
+
+const agyRow = (over) => (c, n) => [
+  pools.makePool(Object.assign({ source: 'agy', account: 'default', pool: 'usage', used: 12 }, over), n),
+];
+// One good reading at NOW, then a second one `laterMs` later with `reader` in its place.
+async function readTwice(ctx, laterMs, reader, over, firstRow) {
+  await pools.readPools(ctx, { nowMs: NOW, readers: Object.assign({}, none, { agy: agyRow(firstRow) }) });
+  const at = NOW + laterMs;
+  const snap = await pools.readPools(
+    ctx,
+    Object.assign(
+      { nowMs: at, now: () => at, maxAgeS: 300, budgetMs: 2000, readers: Object.assign({}, none, { agy: reader }) },
+      over,
+    ),
+  );
+  return snap.pools.filter((p) => p.source === 'agy');
+}
+
+test('pools: a failed source answers from its record, but a signed-out one is never covered by an old figure', async (t) => {
+  const broken = await readTwice(ctxFor(t), 20 * 60000, () => {
+    throw new Error('bad answer');
+  });
+  assert.strictEqual(broken[0].used, 12);
+  assert.strictEqual(broken[0].state, 'stale');
+  assert.match(broken[0].reason, /reader failed: bad answer/);
+
+  const signedOut = await readTwice(ctxFor(t), 20 * 60000, () => {
+    throw new Error('not logged in');
+  });
+  assert.strictEqual(signedOut.length, 1);
+  assert.strictEqual(signedOut[0].state, 'auth-error');
+  assert.strictEqual(signedOut[0].used, null);
+});
+
+test('pools: a source that is gone shows no rows, and an unread answer does not replace the last good one', async (t) => {
+  assert.deepStrictEqual(await readTwice(ctxFor(t), 20 * 60000, () => []), []);
+
+  const ctx = ctxFor(t);
+  const unread = await readTwice(ctx, 20 * 60000, agyRow({ used: null, state: 'unknown', reason: 'not readable' }));
+  assert.strictEqual(unread[0].state, 'unknown', 'what the source says now is shown');
+  const last = JSON.parse(fs.readFileSync(path.join(ctx.configDir, 'pools', 'last.json'), 'utf8'));
+  assert.strictEqual(last.agy.rows[0].used, 12);
+  assert.strictEqual(Date.parse(last.agy.at), NOW);
+});
+
+test('pools: a recent record keeps its own age, and a window that reset since then is stale', async (t) => {
+  const notCalled = () => assert.fail('a recent record answers alone');
+  const old = await readTwice(ctxFor(t), 60000, notCalled, {}, { asOf: new Date(NOW - 10 * 60000).toISOString() });
+  assert.strictEqual(old[0].ageSeconds, 11 * 60, 'the source read its figure ten minutes before our record');
+  assert.strictEqual(old[0].state, 'live');
+
+  const soon = new Date(NOW + 30000).toISOString();
+  const before = await readTwice(ctxFor(t), 10000, notCalled, {}, { resetsAt: soon });
+  assert.strictEqual(before[0].state, 'live');
+  assert.strictEqual(before[0].willExpireUnused, true);
+  const after = await readTwice(ctxFor(t), 60000, notCalled, {}, { resetsAt: soon });
+  assert.strictEqual(after[0].state, 'stale');
+  assert.strictEqual(after[0].willExpireUnused, false);
+  assert.match(after[0].reason, /before its reset/);
+});
+
+test('pools: a record from the future is not used', async (t) => {
+  const rows = await readTwice(ctxFor(t), -3600000, agyRow({ used: 40 }));
+  assert.strictEqual(rows[0].used, 40);
+});
+
+test('pools: fresh waits for a source past the budget and ignores a recent record', async (t) => {
+  let budget = 'not called';
+  const late = async (c, n, deps) => {
+    budget = deps.budget;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    return agyRow({ used: 55 })(c, n);
+  };
+  const rows = await readTwice(ctxFor(t), 1000, late, { fresh: true, budgetMs: 50 });
+  assert.strictEqual(rows[0].used, 55);
+  assert.strictEqual(rows[0].stale, undefined);
+  assert.strictEqual(budget, undefined);
 });
 
 // The table must be printed by a process that has nothing else to wait for. In this file the test runner keeps the event

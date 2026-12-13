@@ -15,6 +15,8 @@ const AGY_TIMEOUT_MS = 60000;
 // with stdin closed. A detached child is not reaped with us, so the timeout ends the whole process group.
 const KILL_GRACE_MS = 1500;
 const REAP_WAIT_MS = 1000;
+// /credits is the lesser half: it must be ended early enough that the /usage answer still arrives in time.
+const CREDITS_RESERVE_MS = 500;
 const MAX_OUT = 16 * 1024 * 1024;
 
 function groupAlive(pid) {
@@ -371,7 +373,7 @@ async function readUsage(ctx, opts) {
 
   let credits = null;
   if (opts.includeCredits !== false) {
-    const msForCredits = callTimeout();
+    const msForCredits = remaining ? Math.min(timeoutMs, remaining() - CREDITS_RESERVE_MS) : timeoutMs;
     if (msForCredits > 0) {
       let credRes;
       try {

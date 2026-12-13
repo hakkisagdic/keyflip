@@ -1525,6 +1525,10 @@ function makeBudget(ms) {
     timedOut() {
       return timedOut || Date.now() >= deadline;
     },
+    // Did a reader or the race say that time ran out? An answer that arrived at the last moment is still an answer.
+    marked() {
+      return timedOut;
+    },
     markTimedOut() {
       timedOut = true;
     },
@@ -1560,12 +1564,26 @@ function hasReading(rows) {
     return r && ((r.used !== null && r.used !== undefined) || (r.left !== null && r.left !== undefined));
   });
 }
-function staleRows(rows, atMs, nowMs, reason) {
-  const ageSeconds = Math.max(0, Math.round((nowMs - atMs) / 1000));
-  const asOf = new Date(atMs).toISOString();
+// The rows of an earlier reading, with their real age. `missed` says why the source could not be read now: the rows are
+// then marked stale. Without it the reading is simply recent enough, and a row keeps the state it was read with until
+// its own window resets or it is older than a live reading may be.
+function recordedRows(rows, atMs, nowMs, missed) {
   return rows.map(function (r) {
-    const o = Object.assign({}, r, { state: 'stale', stale: true, ageSeconds: ageSeconds, asOf: asOf });
-    if (reason && !o.reason) o.reason = reason;
+    const own = Date.parse(r.asOf || ''); // some sources answer from a cache of their own, older than our record
+    const readMs = Number.isFinite(own) ? Math.min(own, atMs) : atMs;
+    const ageSeconds = Math.max(0, Math.round((nowMs - readMs) / 1000));
+    const o = Object.assign({}, r, { asOf: new Date(readMs).toISOString(), ageSeconds: ageSeconds });
+    if (Date.parse(o.endsAt || '') <= nowMs) o.willExpireUnused = false;
+    if (missed) {
+      o.stale = true;
+      if (o.state === 'live') o.state = 'stale';
+      if (!o.reason) o.reason = missed;
+    } else if (o.state === 'live' && o.kind !== 'spend' && Date.parse(o.resetsAt || '') <= nowMs) {
+      o.state = 'stale';
+      if (!o.reason) o.reason = 'reading is from before its reset';
+    } else if (o.state === 'live' && ageSeconds > STALE_LIVE_S) {
+      o.state = 'stale';
+    }
     return o;
   });
 }
@@ -1600,33 +1618,34 @@ async function readPools(ctx, deps) {
   const names = Object.keys(readers).filter((n) => skip.indexOf(n) === -1);
   const fresh = !!deps.fresh;
   const maxAgeS = reuseSeconds(ctx, deps);
-  const perSourceMs = fresh ? 60 * 60 * 1000 : budgetMs(ctx, deps);
-  const last = readLast(ctx);
+  const perSourceMs = budgetMs(ctx, deps);
+  const last = fresh ? {} : readLast(ctx);
   const lists = await Promise.all(
     names.map(async function (n) {
-      const rec = ALWAYS_READ[n] ? null : last[n];
+      // `--fresh` and `watch` know no record and no budget: every reader keeps its own limits.
+      const rec = fresh || ALWAYS_READ[n] ? null : last[n];
       const recAtMs = rec && rec.at ? Date.parse(rec.at) : NaN;
-      const recAgeS = Number.isFinite(recAtMs) ? Math.max(0, Math.round((clock() - recAtMs) / 1000)) : null;
-      const haveRecord = !!(rec && Array.isArray(rec.rows) && Number.isFinite(recAtMs));
+      const recAgeMs = clock() - recAtMs;
+      // a record from the future (the clock was set back) is no record
+      const haveRecord = !!(rec && Array.isArray(rec.rows) && recAgeMs > -60 * 1000);
+      if (haveRecord && recAgeMs < maxAgeS * 1000) return recordedRows(rec.rows, recAtMs, clock());
 
-      if (!fresh && haveRecord && recAgeS <= maxAgeS) {
-        return staleRows(rec.rows, recAtMs, clock());
-      }
-
-      const budget = makeBudget(perSourceMs);
-      const reason = 'no answer within ' + Math.round(perSourceMs / 1000) + 's';
-      const rDeps = Object.assign({}, deps, { budget: budget, fresh: fresh });
+      const budget = fresh ? null : makeBudget(perSourceMs);
+      const late = 'no answer within ' + Math.round(perSourceMs / 1000) + 's';
+      const missed = function (why) {
+        return haveRecord ? recordedRows(rec.rows, recAtMs, clock(), why) : [unknownReaderRow(n, nowMs, why)];
+      };
       let out;
       try {
-        out = await raceBudget(
-          Promise.resolve().then(function () {
-            return readers[n](ctx, nowMs, rDeps);
-          }),
-          budget,
-        );
+        const reading = Promise.resolve().then(function () {
+          return readers[n](ctx, nowMs, budget ? Object.assign({}, deps, { budget: budget }) : deps);
+        });
+        out = budget ? await raceBudget(reading, budget) : await reading;
       } catch (e) {
-        if (haveRecord) return staleRows(rec.rows, recAtMs, clock(), reason);
+        if (budget && budget.timedOut()) return missed(late);
         const msg = _journal.sanitizeText(String((e && e.message) || e), ctx && ctx.home);
+        // an old figure must not hide that the owner has to sign in again
+        if (haveRecord && !authish(msg)) return missed('reader failed: ' + msg);
         return [
           makePool(
             {
@@ -1640,20 +1659,11 @@ async function readPools(ctx, deps) {
           ),
         ];
       }
-
-      if (out === BUDGET_SENTINEL || budget.timedOut()) {
-        budget.markTimedOut();
-        if (haveRecord) return staleRows(rec.rows, recAtMs, clock(), reason);
-        return [unknownReaderRow(n, nowMs, reason)];
-      }
-
-      if (Array.isArray(out) && out.length) {
-        if (ALWAYS_READ[n] || fresh || hasReading(out)) writeLast(ctx, n, nowMs, out);
-        return out;
-      }
-      if (haveRecord) return staleRows(rec.rows, recAtMs, clock(), reason);
-      if (Array.isArray(out)) return out;
-      return [unknownReaderRow(n, nowMs, 'reader returned no rows')];
+      if (budget && budget.marked()) return missed(late);
+      if (!Array.isArray(out)) return [];
+      // Only a good reading replaces the last one; an empty answer is an answer (the source is gone or switched off).
+      if (!ALWAYS_READ[n] && hasReading(out)) writeLast(ctx, n, nowMs, out);
+      return out;
     }),
   );
   const pools = [].concat.apply([], lists);
