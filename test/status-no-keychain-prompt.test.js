@@ -378,13 +378,14 @@ test('toolswitch.tick on darwin WITH explicit consent performs kiro and antigrav
             ? { code: 0, stdout: kcState[svc] + '\n', stderr: '' }
             : { code: 44, stdout: '', stderr: '' };
         }
-        if (base === 'security' && argv[0] === '-i') {
-          const m = /-w '([^']+)'/.exec(String(input || ''));
-          if (m) kcState.gemini = m[1];
-          return { code: 0, stdout: '', stderr: '' };
+        if (base === 'security' && argv[0] === 'find-generic-password') {
+          return { code: 0, stdout: '    "acct"<blob>="owner"\n', stderr: '' };
         }
-        if (base === 'kfkc' && argv[0] === 'set') {
-          kcState[argv[1]] = String(input || '');
+        if (base === 'security' && argv[0] === '-i') {
+          const k = /-s "(kirocli:[^"]+)" -a "owner" -w "((?:[^"\\]|\\.)*)"/.exec(String(input || ''));
+          if (k) kcState[k[1]] = k[2].replace(/\\(.)/g, '$1');
+          const m = /-w '([^']+)'/.exec(String(input || ''));
+          if (m && !k) kcState.gemini = m[1];
           return { code: 0, stdout: '', stderr: '' };
         }
         return { code: 0, stdout: '', stderr: '' };
@@ -463,6 +464,7 @@ test('accountdir.prepare and syncBack/syncBackAll on darwin make no -w read with
     assert.deepStrictEqual(accountdir.dirCopies(ctx, prep1.dir, { run: strictRun }), {
       file: oldBlob,
       keychain: null,
+      keychainKnown: false,
     });
     assert.strictEqual(accountdir.syncBack(ctx, 'a', { run: strictRun }).result, 'same');
     assert.deepStrictEqual(accountdir.syncBackAll(ctx, { run: strictRun }), [{ account: 'a', result: 'same' }]);
@@ -483,6 +485,7 @@ test('accountdir.prepare and syncBack/syncBackAll on darwin make no -w read with
     assert.deepStrictEqual(accountdir.dirCopies(ctx, prep1.dir, { run: consentRun, allowKeychainPrompt: true }), {
       file: oldBlob,
       keychain: newerKcBlob,
+      keychainKnown: true,
     });
     assert.strictEqual(accountdir.syncBack(ctx, 'a', { run: consentRun, allowKeychainPrompt: true }).result, 'saved');
     assert.strictEqual(ctx.store.getProfile('a'), newerKcBlob);

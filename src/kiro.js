@@ -18,6 +18,8 @@ import { atomicWrite, writeJsonStable } from './fsutil.js';
 import * as profiles from './profiles.js';
 import * as _log from './log.js';
 import { helperAllowed } from './spawnguard.js';
+import * as kirohold from './kirohold.js';
+import * as ledger from './ledger.js';
 
 const CLI_TOKEN_SVC = 'kirocli:odic:token';
 const CLI_REG_SVC = 'kirocli:odic:device-registration';
@@ -384,15 +386,48 @@ function readMeta(ctx, slug) {
   return m && typeof m === 'object' && m.name ? m : null;
 }
 
-function keychainExists(service, deps) {
-  const r = deps.run(SECURITY, ['find-generic-password', '-s', service], undefined, { timeoutMs: 5000 });
-  return !!(r && r.code === 0);
+const NO_ANSWER = 'the Keychain gave no answer in time';
+
+// Every call that can touch the Kiro login in the Keychain goes through the machine-wide claim (kirohold.js): one
+// at a time, none after an unanswered one, and a call out of time ends with all its children.
+// -> { r } | { held: reason }
+function heldCall(ctx, what, deps, cmd, args, input, timeoutMs, person) {
+  const g = kirohold.guarded(
+    ctx,
+    what,
+    deps,
+    () => deps.run(cmd, args, input, { timeoutMs: timeoutMs, killGroup: true }),
+    { person: person === true },
+  );
+  if (!g.ok) return { held: g.reason };
+  if (g.result && g.result.timedOut) return { held: NO_ANSWER };
+  return { r: g.result };
 }
 
-function keychainRead(service, deps) {
-  const r = deps.run(SECURITY, ['find-generic-password', '-s', service, '-w'], undefined, { timeoutMs: 10000 });
-  if (!r || r.code !== 0) return { ok: false, missing: !!r && r.code === 44 };
-  return { ok: true, value: String(r.stdout || '').replace(/\n$/, '') };
+function keychainExists(ctx, service, deps) {
+  const g = heldCall(ctx, 'attributes', deps, SECURITY, ['find-generic-password', '-s', service], undefined, 5000);
+  return !!(g.r && g.r.code === 0);
+}
+
+function keychainRead(ctx, service, deps, person) {
+  const args = ['find-generic-password', '-s', service, '-w'];
+  const g = heldCall(ctx, 'read', deps, SECURITY, args, undefined, 10000, person);
+  if (g.held) return { ok: false, missing: false, held: g.held };
+  if (!g.r || g.r.code !== 0) return { ok: false, missing: !!g.r && g.r.code === 44 };
+  return { ok: true, value: String(g.r.stdout || '').replace(/\n$/, '') };
+}
+
+// `keyflip kiro check`: a person at the Mac asks once whether the Kiro login can be read. The value is thrown away.
+// An answer of any kind lifts the stop an unanswered read left behind; the hold file is never removed here.
+function checkLogin(ctx, opts) {
+  const deps = depsOf(opts);
+  const t = keychainRead(ctx, CLI_TOKEN_SVC, deps, true);
+  return {
+    readable: t.ok,
+    missing: t.missing === true,
+    reason: t.ok ? null : t.held || (t.missing ? 'no Kiro CLI login on this machine' : 'the Keychain refused the read'),
+    holdFile: kirohold.holdFileReason(ctx),
+  };
 }
 
 function parseJson(text) {
@@ -404,11 +439,11 @@ function parseJson(text) {
 }
 
 function readCliRaw(ctx, deps) {
-  const t = keychainRead(CLI_TOKEN_SVC, deps);
-  if (!t.ok) return { present: false, corrupt: false, missing: t.missing };
+  const t = keychainRead(ctx, CLI_TOKEN_SVC, deps);
+  if (!t.ok) return { present: false, corrupt: false, missing: t.missing, held: t.held || null };
   const tok = parseJson(t.value);
   if (!tok || !tok.access_token) return { present: false, corrupt: true, bytes: t.value.length };
-  const r = keychainRead(CLI_REG_SVC, deps);
+  const r = keychainRead(ctx, CLI_REG_SVC, deps);
   const regObj = r.ok ? parseJson(r.value) : null;
   return {
     present: true,
@@ -485,9 +520,14 @@ function kiroCliCandidates(ctx) {
   return out;
 }
 
+// kiro-cli reads its login from the Keychain too (it starts `security` itself), so it runs under the same claim.
 function readWhoami(ctx, deps) {
+  const ask = function (bin) {
+    const g = heldCall(ctx, 'whoami', deps, bin, ['user', 'whoami'], undefined, 15000);
+    return g.held ? { code: 1, stdout: '', held: g.held } : g.r;
+  };
   const tryOne = function (bin) {
-    const r = deps.run(bin, ['user', 'whoami'], undefined, { timeoutMs: 15000 });
+    const r = ask(bin);
     if (r && r.code === 0) {
       const email = parseWhoami(r.stdout);
       if (email) return email;
@@ -497,7 +537,7 @@ function readWhoami(ctx, deps) {
   if (deps.kiroCli) return tryOne(deps.kiroCli);
   const bins = kiroCliCandidates(ctx);
   for (let i = 0; i < bins.length; i++) {
-    const r = deps.run(bins[i], ['user', 'whoami'], undefined, { timeoutMs: 15000 });
+    const r = ask(bins[i]);
     if (r && r.error && r.error.code === 'ENOENT') continue;
     if (r && r.code === 0) {
       const email = parseWhoami(r.stdout);
@@ -638,21 +678,51 @@ function ensureHelper(ctx, deps) {
   return { ok: true, path: bin };
 }
 
-function writeKeychain(service, value, ctx, deps) {
-  const h = ensureHelper(ctx, deps);
-  if (!h.ok) throw err('cannot write the Kiro CLI Keychain item: ' + helperFailure(h), 'KIRO_HELPER');
-  const env = Object.assign({}, process.env, { KFKC_ALLOW_KIRO_SWITCH: '1' });
-  const r = deps.run(h.path, ['set', service], value, { timeoutMs: 20000, env: env });
-  if (!r || r.code !== 0) {
+// The longest value `security -i` takes on one line (measured: 3,900 bytes are stored, 4,200 are refused).
+const STDIN_LINE_MAX = 3900;
+const quoted = (s) => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+
+function addLine(service, account, value) {
+  return 'add-generic-password -s ' + quoted(service) + ' -a ' + quoted(account) + ' -w ' + quoted(value) + '\n';
+}
+
+// Can this value be written without putting it on a command line? Checked for EVERY value before the first write.
+function fitsStdin(service, value) {
+  return !/[\r\n]/.test(value) && Buffer.byteLength(addLine(service, service, value)) <= STDIN_LINE_MAX;
+}
+
+// The account name the item carries now: it must stay the same, or kiro-cli would not find its own item. Read
+// before the first delete (attributes only: no permission window).
+function itemAccount(ctx, service, deps) {
+  const at = heldCall(ctx, 'attributes', deps, SECURITY, ['find-generic-password', '-s', service], undefined, 5000);
+  if (at.held) throw err('Kiro was not switched, nothing was changed: ' + at.held, 'KIRO_HELD');
+  const m = /"acct"<blob>="((?:[^"\\]|\\.)*)"/.exec(String((at.r && at.r.stdout) || ''));
+  if (!at.r || at.r.code !== 0 || !m)
     throw err(
-      'Keychain write failed for ' +
-        service +
-        ' (SecItemUpdate ' +
-        (r ? r.code : '?') +
-        '). Log in once with `kiro-cli user login` so the item exists.',
+      'no Keychain item ' + service + ' to replace. Log in once with `kiro-cli user login` so the item exists.',
       'KIRO_KEYCHAIN_WRITE',
     );
-  }
+  return m[1];
+}
+
+// Replace an item the way kiro-cli does: `security` deletes it and adds it again, the value on stdin. An item
+// written by another program (kfkc's SecItemUpdate) is held back from `security` by macOS, and kiro-cli reads its
+// login through `security`: after such a write it could not read its own login (13 Dec 2026).
+function replaceItem(ctx, service, account, value, deps) {
+  const del = heldCall(ctx, 'write', deps, SECURITY, ['delete-generic-password', '-s', service], undefined, 10000);
+  if (del.held) throw err('Keychain write not started for ' + service + ': ' + del.held, 'KIRO_HELD');
+  if (!del.r || (del.r.code !== 0 && del.r.code !== 44))
+    throw err(
+      'Keychain write failed for ' + service + ' (delete ' + (del.r ? del.r.code : '?') + ')',
+      'KIRO_KEYCHAIN_WRITE',
+    );
+  const add = heldCall(ctx, 'write', deps, SECURITY, ['-i'], addLine(service, account, value), 10000);
+  if (add.held) throw err('Keychain write without an answer for ' + service + ': ' + add.held, 'KIRO_HELD');
+  if (!add.r || add.r.code !== 0)
+    throw err(
+      'Keychain write failed for ' + service + ' (add ' + (add.r ? add.r.code : '?') + ')',
+      'KIRO_KEYCHAIN_WRITE',
+    );
 }
 
 function parseDomain(email) {
@@ -955,10 +1025,15 @@ function restoreFile(snapshot) {
 
 function rollbackAll(ctx, snap, deps) {
   const failures = [];
-  if (snap.cli) {
+  if (snap.cli && snap.accounts) {
     try {
-      if (snap.cli.token) writeKeychain(CLI_TOKEN_SVC, snap.cli.token, ctx, deps);
-      if (snap.cli.registration) writeKeychain(CLI_REG_SVC, snap.cli.registration, ctx, deps);
+      if (snap.cli.token) replaceItem(ctx, CLI_TOKEN_SVC, snap.accounts.token, snap.cli.token, deps);
+      if (snap.cli.registration) replaceItem(ctx, CLI_REG_SVC, snap.accounts.registration, snap.cli.registration, deps);
+      // "Rolled back" is said only after the login was read back the way kiro-cli reads it.
+      const back = readCliRaw(ctx, deps);
+      if (back.held) failures.push('CLI: the restored login could not be read back: ' + back.held);
+      else if (!back.present || back.token !== snap.cli.token || back.registration !== snap.cli.registration)
+        failures.push('CLI: the restored login did not read back identically');
     } catch (e) {
       failures.push('CLI: ' + e.message);
     }
@@ -1011,6 +1086,8 @@ function switchAccount(ctx, target, opts) {
   // token — so a dry run must not touch it.
   const liveWho = opts.dryRun ? null : readWhoami(ctx, deps);
   const liveCli = readCliRaw(ctx, deps);
+  // Without the live login in hand there is nothing to go back to: stop before anything is written.
+  if (liveCli.held) throw err('Kiro was not switched, nothing was changed: ' + liveCli.held, 'KIRO_HELD');
   const liveIde = readIdeRaw(ctx);
   const at = nowIso(ctx, deps);
   const plan = {
@@ -1059,13 +1136,27 @@ function switchAccount(ctx, target, opts) {
   }
 
   const snap = rollbackSnapshot(ctx, bundle, liveCli);
+  // Every value that may be written, the old login included, is checked before the first delete.
+  if (bundle.cli) {
+    const all = [bundle.cli, snap.cli].filter(Boolean);
+    if (all.some((x) => !fitsStdin(CLI_TOKEN_SVC, x.token) || !fitsStdin(CLI_REG_SVC, x.registration || '')))
+      throw err(
+        'the Kiro login is too long to be written without showing it on a command line; nothing was changed. ' +
+          'Sign in with `kiro-cli user login` instead.',
+        'KIRO_TOO_LONG',
+      );
+    snap.accounts = {
+      token: itemAccount(ctx, CLI_TOKEN_SVC, deps),
+      registration: itemAccount(ctx, CLI_REG_SVC, deps),
+    };
+  }
   const wrote = [];
   try {
     if (bundle.cli) {
-      writeKeychain(CLI_TOKEN_SVC, bundle.cli.token, ctx, deps);
-      wrote.push('cli-token');
-      writeKeychain(CLI_REG_SVC, bundle.cli.registration, ctx, deps);
+      wrote.push('cli-token'); // named before the write: it deletes first, so even a failed one must be undone
+      replaceItem(ctx, CLI_TOKEN_SVC, snap.accounts.token, bundle.cli.token, deps);
       wrote.push('cli-registration');
+      replaceItem(ctx, CLI_REG_SVC, snap.accounts.registration, bundle.cli.registration, deps);
     }
     if (bundle.ide) {
       atomicWrite(ideTokenPath(ctx), bundle.ide.token, 0o600);
@@ -1077,6 +1168,7 @@ function switchAccount(ctx, target, opts) {
     // Read back what we wrote — byte-for-byte, the way the owning app would.
     const afterCli = readCliRaw(ctx, deps);
     if (bundle.cli) {
+      if (afterCli.held) throw err('post-switch check failed: ' + afterCli.held, 'KIRO_HELD');
       if (!afterCli.present || afterCli.token !== bundle.cli.token) {
         throw err('post-switch check failed: the CLI token did not read back identically', 'KIRO_VERIFY');
       }
@@ -1161,8 +1253,20 @@ function switchAccount(ctx, target, opts) {
     const suffix = !wrote.length
       ? ''
       : failures.length
-        ? ' Rollback was incomplete: ' + failures.join('; ')
+        ? ' Rollback was incomplete: ' +
+          failures.join('; ') +
+          (capturedOutgoing ? '. The previous login is saved as ' + capturedOutgoing.slug + '.' : '')
         : ' Changes were rolled back.';
+    if (failures.length) {
+      ledger.append(ctx, {
+        kind: 'limit.switch',
+        tool: 'kiro',
+        surface: 'cli',
+        account: slug,
+        result: 'rollback-incomplete',
+        reason: failures.join('; '),
+      });
+    }
     throw err((e && e.message ? e.message : String(e)) + suffix, (e && e.code) || 'KIRO_SWITCH');
   }
 }
@@ -1201,7 +1305,7 @@ function status(ctx, deps) {
   if (canReadKeychain || ctx.platform !== 'darwin') {
     const cli = readCliRaw(ctx, deps);
     liveCliSummary = cli.present ? summaryOfRawCli(cli, at) : null;
-  } else if (keychainExists(CLI_TOKEN_SVC, deps)) {
+  } else if (keychainExists(ctx, CLI_TOKEN_SVC, deps)) {
     liveCliSummary = { expiresAt: null, expired: false, bytes: null, registration: null, keychainSkipped: true };
   }
   const ide = readIdeRaw(ctx);
@@ -1347,10 +1451,10 @@ function importLegacy(ctx, slugs, opts) {
     }
     const svc = 'keyflip:surface:kiro:' + slug + ':';
     const ideSvc = 'keyflip:surface:kiro-ide:' + slug + ':';
-    const t = keychainRead(svc + 'token', deps);
-    const r = keychainRead(svc + 'device-registration', deps);
-    const it = keychainRead(ideSvc + 'token', deps);
-    const ir = keychainRead(ideSvc + 'device-registration', deps);
+    const t = keychainRead(ctx, svc + 'token', deps);
+    const r = keychainRead(ctx, svc + 'device-registration', deps);
+    const it = keychainRead(ctx, ideSvc + 'token', deps);
+    const ir = keychainRead(ctx, ideSvc + 'device-registration', deps);
     if (!t.ok && !it.ok) {
       skipped.push({ name: slug, reason: 'no-legacy-capture' });
       return;

@@ -16,6 +16,7 @@ import { atomicWrite } from './fsutil.js';
 import * as ledger from './ledger.js';
 import * as _config from './config.js';
 import { run as execRun } from './exec.js';
+import { hasKeychainConsent } from './keychainconsent.js';
 
 const STATE_FILE = 'toolswitch-state.json';
 const MAX_READING_AGE_S = 30 * 60;
@@ -60,16 +61,6 @@ function toolsOf(ctx, opts) {
 
 function platformOf(ctx, opts) {
   return (opts && opts.platform) || (ctx && ctx.platform) || process.platform;
-}
-
-function hasKeychainConsent(ctx, opts) {
-  if (platformOf(ctx, opts) !== 'darwin') return true;
-  const env = (opts && opts.env) || (ctx && ctx.env) || process.env;
-  return (
-    !!(ctx && ctx.allowKeychainPrompt === true) ||
-    !!(opts && opts.allowKeychainPrompt === true) ||
-    (env && env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1')
-  );
 }
 
 // The real adapters. Each: { accounts(), active(), busy(), switchTo(slug) } with plain data.

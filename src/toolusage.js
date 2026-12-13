@@ -18,6 +18,7 @@ import os from 'os';
 import path from 'path';
 import { atomicWrite } from './fsutil.js';
 import * as kiro from './kiro.js';
+import * as kirohold from './kirohold.js';
 import * as codex from './codex.js';
 import * as antigravity from './antigravity.js';
 import * as agyusage from './agyusage.js';
@@ -84,13 +85,21 @@ async function readKiro(ctx, deps) {
     return { reason: 'Kiro CLI Keychain read skipped (set KEYFLIP_KIRO_KEYCHAIN=1 to read)' };
   }
   const run = deps.run || execRun;
-  // the CLI renews its own token when it runs (`whoami` is read-only and cheap)
+  // The CLI renews its own token when it runs (`whoami` is read-only and cheap). It reads the Keychain itself, so it
+  // is not started at all while a hold stands, another read waits, or the last one got no answer (kirohold.js).
+  const unknown = (why) => ({ state: 'unknown', reason: 'Kiro login not read: ' + why });
+  let who;
   try {
-    run(deps.kiroCli || 'kiro-cli', ['whoami'], undefined, { timeoutMs: 20000 });
+    who = kirohold.guarded(ctx, 'whoami', deps, () =>
+      run(deps.kiroCli || 'kiro-cli', ['whoami'], undefined, { timeoutMs: 20000, killGroup: true }),
+    );
   } catch {
-    /* the token may still be valid */
+    return unknown('kiro-cli could not be started');
   }
+  if (!who.ok) return unknown(who.reason);
+  if (who.result && who.result.timedOut) return unknown('kiro-cli gave no answer in time');
   const raw = kiro.readCliRaw(ctx, { run: run });
+  if (raw.held) return unknown(raw.held);
   if (!raw.present) return { reason: 'no Kiro CLI login on this machine' };
   const r = await getJson(
     doFetch,

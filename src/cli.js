@@ -15824,7 +15824,7 @@ async function cmdStatus(ctx, rest) {
     }
   }
   const cliEmail = (id && id.email) || core.currentEmail(ctx) || null;
-  // One detection pass (may prompt the Keychain once) → match a saved profile by org,
+  // One detection pass (on macOS config-only, without Keychain consent) → match a saved profile by org,
   // and keep the raw detection so an UNSAVED account still shows an email/org, not "unknown".
   let appName = null,
     appEmail = null,

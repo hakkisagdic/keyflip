@@ -11,9 +11,12 @@ import { run as execRun } from './exec.js';
 import * as config from './config.js';
 import * as antigravity from './antigravity.js';
 import * as agyusage from './agyusage.js';
+import * as ledger from './ledger.js';
+import { hasKeychainConsent } from './keychainconsent.js';
 import { writeJsonStable } from './fsutil.js';
 
 const STALE_MS = 30 * 60 * 1000;
+const NOTICE_MS = 6 * 3600 * 1000;
 
 function defaultRunner(cmd, args, opts) {
   const timeoutMs = (opts && opts.timeoutMs) || 5000;
@@ -58,6 +61,10 @@ function hasSurface(ctx, name) {
 
 function pendingPath(ctx) {
   return path.join(ctx.configDir, 'surfaces', 'antigravity', 'pending.json');
+}
+
+function noticePath(ctx) {
+  return path.join(ctx.configDir, 'surfaces', 'antigravity', 'keychain-notice.json');
 }
 
 function readPending(ctx) {
@@ -250,6 +257,57 @@ async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
   };
 }
 
+// A background pass switches only with explicit Keychain consent: switchTo reads (`security -w`) and updates
+// (`security -i`) the live agy item, and nobody is there to answer a permission window. Naming antigravity in
+// `autoswitch.surfaces` is not consent. The pending request stays as it is, for a later consented run. One ledger
+// notice per target and NOTICE_MS.
+function skippedForConsent(ctx, fromSlug, toSlug, pool, nowMs) {
+  const reason =
+    'antigravity switch from ' +
+    (fromSlug || 'the live login') +
+    ' to ' +
+    toSlug +
+    ' skipped on macOS: Keychain consent required (set KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1 or run `keyflip antigravity switch ' +
+    toSlug +
+    '`)';
+  let last = null;
+  try {
+    last = JSON.parse(fs.readFileSync(noticePath(ctx), 'utf8'));
+  } catch {
+    last = null;
+  }
+  if (!(last && last.to === toSlug && typeof last.at === 'number' && nowMs - last.at < NOTICE_MS)) {
+    ledger.append(
+      ctx,
+      {
+        kind: 'limit.switch',
+        tool: 'antigravity',
+        surface: 'service',
+        account: toSlug,
+        result: 'keychain-skipped',
+        reason: reason,
+      },
+      { nowMs: nowMs },
+    );
+    writeJsonStable(noticePath(ctx), { to: toSlug, at: nowMs }, 0o600);
+  }
+  return {
+    surface: 'antigravity',
+    event: 'keychain-skipped',
+    from: fromSlug,
+    to: toSlug,
+    pool: pool,
+    reason: reason,
+  };
+}
+
+async function tickSwitch(ctx, fromSlug, toSlug, pool, opts) {
+  // an injected keychain adapter is not the macOS Keychain
+  if (!opts.keychain && !hasKeychainConsent(ctx, opts))
+    return skippedForConsent(ctx, fromSlug, toSlug, pool, nowMsOf(opts));
+  return executeSwitch(ctx, fromSlug, toSlug, pool, opts);
+}
+
 async function onTick(ctx, opts) {
   opts = opts || {};
   if (!hasSurface(ctx, 'antigravity')) return null;
@@ -279,7 +337,7 @@ async function onTick(ctx, opts) {
         })
           ? pending.from
           : null);
-      const step = await executeSwitch(ctx, fromSlug, pending.to, pending.pool || pool, opts);
+      const step = await tickSwitch(ctx, fromSlug, pending.to, pending.pool || pool, opts);
       return { antigravity: step, event: step.event };
     }
     clearPending(ctx);
@@ -343,7 +401,7 @@ async function onTick(ctx, opts) {
         event: 'no-candidate',
       };
     }
-    const step = await executeSwitch(ctx, active, cand.slug, pool, opts);
+    const step = await tickSwitch(ctx, active, cand.slug, pool, opts);
     return { antigravity: step, event: step.event };
   }
 
