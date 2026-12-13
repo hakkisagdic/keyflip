@@ -972,6 +972,20 @@ SCHEMA['pools.parkPatterns'] = {
   default: {},
   help: 'Extra case-insensitive literal substrings per pool source (pools.parkPatterns.<source>, JSON string array) that trigger `keyflip pools park --detect`.',
 };
+SCHEMA['pools.reuseSeconds'] = {
+  type: 'int',
+  default: 300,
+  min: 0,
+  max: 86400,
+  help: 'A recorded pool reading newer than this many seconds answers `keyflip pools` without starting the source command again (0 = always read).',
+};
+SCHEMA['pools.budgetSeconds'] = {
+  type: 'int',
+  default: 10,
+  min: 1,
+  max: 600,
+  help: 'Seconds `keyflip pools` may spend reading each source before it answers from the last recorded reading (marked stale) instead.',
+};
 
 const PARK_PATTERNS_PREFIX = 'pools.parkPatterns.';
 const PARK_SOURCE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;

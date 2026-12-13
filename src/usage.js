@@ -385,7 +385,8 @@ function resolveLiveIdentity(ctx, opts, nowMs) {
     return typeof opts.liveIdentity === 'function' ? opts.liveIdentity(ctx) : opts.liveIdentity;
   }
   try {
-    return _identity.liveSync(ctx, { nowMs: nowMs });
+    const scope = opts && opts.store ? Object.assign({}, ctx, { store: opts.store }) : ctx;
+    return _identity.liveSync(scope, { nowMs: nowMs });
   } catch {
     return null;
   }
@@ -401,22 +402,71 @@ function liveIsOtherAccount(liveId, name) {
     (liveId.unsaved || (liveId.name && liveId.name !== name)),
   );
 }
-function slotHoldsFp(ctx, slot, efp) {
-  if (!ctx || !ctx.store || typeof ctx.store.getProfile !== 'function') return false;
+function slotHoldsFp(ctx, slot, efp, store) {
+  const s = store || (ctx && ctx.store);
+  if (!s || typeof s.getProfile !== 'function') return false;
   try {
-    const b = ctx.store.getProfile(slot);
+    const b = s.getProfile(slot);
     const t = b ? accessTokenOf(b) : null;
     return Boolean(t && fpMatches(efp, tokenFp(t)));
   } catch {
     return false;
   }
 }
-function profileHoldsFp(ctx, acct, efp) {
-  return slotHoldsFp(ctx, acct, efp) || slotHoldsFp(ctx, _longtoken.storeName(acct), efp);
+function profileHoldsFp(ctx, acct, efp, store) {
+  return (
+    slotHoldsFp(ctx, acct, efp, store) || slotHoldsFp(ctx, _longtoken.storeName(acct), efp, store)
+  );
+}
+// One buildRows pass reads each credential item once, and stops the moment its time budget is gone.
+// A skipped read leaves the foreign check unresolved, so the caller must treat that source as unanswered
+// (readPools then answers from the last recorded reading) instead of printing the row as live.
+function memoKeychainStore(store, budget) {
+  if (!store) return store;
+  const cache = new Map();
+  const exhausted = function () {
+    if (!budget) return false;
+    if (budget.timedOut() || !(budget.remaining() > 0)) {
+      budget.markTimedOut();
+      return true;
+    }
+    return false;
+  };
+  const read = function (key, fn) {
+    if (cache.has(key)) return cache.get(key);
+    if (exhausted()) return undefined;
+    let value;
+    try {
+      value = fn();
+    } catch (e) {
+      if (budget && e && (e.code === 'EKEYCHAIN' || e.timedOut)) budget.markTimedOut();
+      throw e;
+    }
+    cache.set(key, value);
+    if (budget && !(budget.remaining() > 0)) budget.markTimedOut();
+    return value;
+  };
+  const out = Object.create(store);
+  if (typeof store.getProfile === 'function') {
+    out.getProfile = function (name) {
+      return read('p:' + name, function () {
+        return store.getProfile(name);
+      });
+    };
+  }
+  if (typeof store.getLive === 'function') {
+    out.getLive = function () {
+      return read('live', function () {
+        return store.getLive();
+      });
+    };
+  }
+  return out;
 }
 function isForeignCacheEntry(ctx, name, entry, opts) {
   opts = opts || {};
   if (!entry || typeof entry !== 'object') return false;
+  const store = opts.store || (ctx && ctx.store);
   const efp =
     (typeof entry.fp === 'string' && entry.fp) ||
     (typeof entry.readingFp === 'string' && entry.readingFp) ||
@@ -424,9 +474,9 @@ function isForeignCacheEntry(ctx, name, entry, opts) {
   if (!efp) return false;
 
   let liveFp = opts.liveFp || null;
-  if (!liveFp && ctx && ctx.store && typeof ctx.store.getLive === 'function') {
+  if (!liveFp && store && typeof store.getLive === 'function') {
     try {
-      const liveBlob = ctx.store.getLive();
+      const liveBlob = store.getLive();
       const liveTok = liveBlob ? accessTokenOf(liveBlob) : null;
       if (liveTok) liveFp = tokenFp(liveTok);
     } catch {
@@ -448,7 +498,7 @@ function isForeignCacheEntry(ctx, name, entry, opts) {
           if (!hit || typeof hit !== 'object') continue;
           if (hit.source === 'token-profile' && (hit.unsaved || (hit.name && hit.name !== name))) return true;
           if (hit.name && hit.name !== name && hit.source !== 'token-profile') {
-            if (!profileHoldsFp(ctx, name, efp)) return true;
+            if (!profileHoldsFp(ctx, name, efp, store)) return true;
           }
         }
       }
@@ -457,20 +507,20 @@ function isForeignCacheEntry(ctx, name, entry, opts) {
     }
   }
 
-  if (ctx && ctx.configDir && ctx.store) {
+  if (ctx && ctx.configDir && store) {
     let all = [];
     try {
       all = _profiles.list(ctx.configDir);
     } catch {
       all = [];
     }
-    const nameHasLong = slotHoldsFp(ctx, _longtoken.storeName(name), efp);
-    const nameHasAny = slotHoldsFp(ctx, name, efp) || nameHasLong;
+    const nameHasLong = slotHoldsFp(ctx, _longtoken.storeName(name), efp, store);
+    const nameHasAny = slotHoldsFp(ctx, name, efp, store) || nameHasLong;
     for (let i = 0; i < all.length; i++) {
       const other = all[i];
       if (other === name) continue;
-      if (slotHoldsFp(ctx, _longtoken.storeName(other), efp) && !nameHasLong) return true;
-      if (slotHoldsFp(ctx, other, efp) && !nameHasAny) return true;
+      if (slotHoldsFp(ctx, _longtoken.storeName(other), efp, store) && !nameHasLong) return true;
+      if (slotHoldsFp(ctx, other, efp, store) && !nameHasAny) return true;
     }
   }
 
@@ -1216,6 +1266,7 @@ export {
   cachedUsedPct,
   tokenFp,
   isForeignCacheEntry,
+  memoKeychainStore,
   LABEL_MISMATCH_REASON,
   USAGE_URL,
   THROTTLE_BASE_MS,

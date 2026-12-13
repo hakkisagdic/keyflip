@@ -536,3 +536,80 @@ test('slow logger writes during an unfinished command, once, without arguments; 
   off.finish();
   assert.equal(fs.existsSync(file), false);
 });
+
+// ---- FAB-4915 slice 2: lock probes and archive collisions ---------------------------------------------
+
+test('lock: a folder lock uses its creation time, ENOENT is not held, EACCES stays unverified', (t) => {
+  const ctx = fixture(t);
+  const nowMs = Date.now();
+  const deps = { nowMs, uptime: () => 100, kill: () => {}, run: noProcess, alive: () => true };
+
+  const olderJobLock = path.join(ctx.home, 'job-now.lock');
+  fs.mkdirSync(olderJobLock);
+  const newer = record(ctx, 21, { startedAtMs: nowMs - 60000, criticalLock: olderJobLock });
+  const newerJob = runner.list(ctx, { fast: true }, deps).find((j) => j.id === newer.id);
+  assert.deepEqual(newerJob.criticalReasons, ['lock'], 'a folder made during the job holds it');
+
+  const newerJobLock = path.join(ctx.home, 'job-older.lock');
+  fs.mkdirSync(newerJobLock);
+  const older = record(ctx, 22, { startedAtMs: nowMs + 60000, criticalLock: newerJobLock });
+  const olderJob = runner.list(ctx, { fast: true }, deps).find((j) => j.id === older.id);
+  assert.equal(olderJob.inCritical, false, 'a folder that predates the job does not hold it');
+
+  const goneLock = path.join(ctx.home, 'gone.lock');
+  fs.writeFileSync(goneLock, JSON.stringify({ pid: 9 }));
+  const gone = record(ctx, 23, { startedAtMs: nowMs - 1000, criticalLock: goneLock });
+  t.mock.method(fs, 'openSync', () => {
+    throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+  });
+  const goneJob = runner.list(ctx, { fast: true }, deps).find((j) => j.id === gone.id);
+  assert.equal(goneJob.inCritical, false, 'a lock that vanished between stat and open is not held');
+  t.mock.restoreAll();
+
+  const deniedLock = path.join(ctx.home, 'denied.lock');
+  fs.writeFileSync(deniedLock, JSON.stringify({ pid: 9 }));
+  const denied = record(ctx, 24, { startedAtMs: nowMs - 1000, criticalLock: deniedLock });
+  t.mock.method(fs, 'openSync', () => {
+    throw Object.assign(new Error('denied'), { code: 'EACCES' });
+  });
+  const deniedJob = runner.list(ctx, { fast: true }, deps).find((j) => j.id === denied.id);
+  assert.deepEqual(deniedJob.criticalReasons, ['lock-unverified']);
+});
+
+test('archive: an existing target is never overwritten and both copies survive', (t) => {
+  const ctx = fixture(t);
+  const nowMs = Date.now();
+  const doneDir = path.join(ctx.configDir, 'runner', 'jobs-done');
+  fs.mkdirSync(doneDir, { recursive: true });
+
+  const rec = record(ctx, 31, {
+    state: 'exited',
+    exitCode: 0,
+    pid: null,
+    pgid: null,
+    endedAt: new Date(nowMs - 48 * 3600e3).toISOString(),
+  });
+  const archiveTarget = path.join(doneDir, rec.id + '.json');
+  fs.writeFileSync(archiveTarget, JSON.stringify(Object.assign({}, rec, { endedAt: new Date(nowMs).toISOString() })));
+  const keptTarget = fs.readFileSync(archiveTarget, 'utf8');
+
+  const first = runner.archiveDone(ctx, { nowMs: nowMs });
+  assert.equal(first.moved, 0);
+  assert.ok(fs.existsSync(path.join(ctx.configDir, 'runner', 'jobs', rec.id + '.json')), 'the source stays');
+  assert.equal(fs.readFileSync(archiveTarget, 'utf8'), keptTarget, 'the archive was not overwritten');
+
+  const twin = record(ctx, 32, {
+    state: 'exited',
+    exitCode: 0,
+    pid: null,
+    pgid: null,
+    endedAt: new Date(nowMs - 48 * 3600e3).toISOString(),
+  });
+  const twinPath = path.join(ctx.configDir, 'runner', 'jobs', twin.id + '.json');
+  const twinRaw = fs.readFileSync(twinPath, 'utf8');
+  fs.writeFileSync(path.join(doneDir, twin.id + '.json'), twinRaw);
+  const second = runner.archiveDone(ctx, { nowMs: nowMs });
+  assert.equal(second.moved, 1);
+  assert.equal(fs.existsSync(twinPath), false, 'an identical copy is deduplicated');
+  assert.equal(fs.readFileSync(path.join(doneDir, twin.id + '.json'), 'utf8'), twinRaw);
+});

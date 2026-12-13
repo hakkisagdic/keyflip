@@ -587,7 +587,7 @@ test('copilot reader: sums current-month Copilot usageItems, applies config limi
   assert.strictEqual(r1.total, null);
   assert.strictEqual(r1.state, 'live');
   assert.strictEqual(r1.resetsAt, '2027-01-01T00:00:00.000Z');
-  assert.strictEqual(calls[0].opts.timeoutMs, 15000);
+  assert.ok(calls[0].opts.timeoutMs > 0 && calls[0].opts.timeoutMs <= 15000);
   assert.deepStrictEqual(calls[1].args, ['api', '/users/octocat/settings/billing/premium_request/usage']);
 
   // Configured limit -> computes left and renders used before left
@@ -973,4 +973,88 @@ test('burn-risk alarm: one ledger event and one notify per pool per UTC day, no 
   // next UTC day: the alarm speaks again
   const next = Object.assign({}, d, { nowMs: nowMs + 24 * H });
   assert.strictEqual((await pools.alarmBurnRisk(ctx, snap, next)).length, 2);
+});
+
+// ---- FAB-4915 slice 2: a slow source may not hold the whole table -------------------------------------
+
+test('pools: a slow source answers from its last recorded reading, marked stale with its age', async (t) => {
+  const ctx = ctxFor(t);
+  const good = (c, n) => [pools.makePool({ source: 'agy', account: 'default', pool: 'usage', used: 12 }, n)];
+  const first = await pools.readPools(ctx, { nowMs: NOW, readers: Object.assign({}, none, { agy: good }) });
+  assert.strictEqual(first.pools.length, 1);
+
+  let started = false;
+  const never = () => {
+    started = true;
+    return new Promise(function () {});
+  };
+  const at = NOW + 20 * 60000;
+  const began = Date.now();
+  const snap = await pools.readPools(ctx, {
+    nowMs: at,
+    now: () => at,
+    maxAgeS: 300,
+    budgetMs: 120,
+    readers: Object.assign({}, none, { agy: never }),
+  });
+  assert.ok(Date.now() - began < 2000, 'a stuck source must not hold the reading');
+  assert.strictEqual(started, true);
+  const row = snap.pools[0];
+  assert.strictEqual(row.stale, true);
+  assert.strictEqual(row.state, 'stale');
+  assert.strictEqual(row.used, 12);
+  assert.ok(row.ageSeconds >= 1199 && row.ageSeconds <= 1201, 'ageSeconds ' + row.ageSeconds);
+  assert.match(pools.renderText(snap), /\(stale, 20m\)/);
+});
+
+test('pools: a recording newer than the reuse window starts no reader at all', async (t) => {
+  const ctx = ctxFor(t);
+  const good = (c, n) => [pools.makePool({ source: 'agy', account: 'default', pool: 'usage', used: 7 }, n)];
+  await pools.readPools(ctx, { nowMs: NOW, readers: Object.assign({}, none, { agy: good }) });
+
+  let started = false;
+  const snap = await pools.readPools(ctx, {
+    nowMs: NOW + 100000,
+    now: () => NOW + 100000,
+    maxAgeS: 300,
+    budgetMs: 50,
+    readers: Object.assign({}, none, {
+      agy: () => {
+        started = true;
+        return [];
+      },
+    }),
+  });
+  assert.strictEqual(started, false, 'a fresh record must answer without the command');
+  assert.strictEqual(snap.pools[0].state, 'stale');
+  assert.strictEqual(snap.pools[0].used, 7);
+  assert.strictEqual(snap.pools[0].ageSeconds, 100);
+});
+
+test('pools: offline test mode runs no agy, gh, qoder or kaggle command', async (t) => {
+  const ctx = ctxFor(t);
+  const bin = path.join(ctx.home, 'stubbin');
+  fs.mkdirSync(bin, { recursive: true });
+  const marker = path.join(ctx.home, 'invoked');
+  for (const name of ['agy', 'gh', 'python3', 'kaggle']) {
+    fs.writeFileSync(path.join(bin, name), '#!/bin/sh\ntouch "' + marker + '"\nexit 7\n', { mode: 0o755 });
+  }
+  config.set(ctx, 'pools.kaggleCommand', ['kaggle']);
+  const oldPath = process.env.PATH;
+  const oldOffline = process.env.KEYFLIP_TEST_OFFLINE;
+  process.env.PATH = bin + path.delimiter + (oldPath || '');
+  process.env.KEYFLIP_TEST_OFFLINE = '1';
+  t.after(() => {
+    process.env.PATH = oldPath;
+    if (oldOffline === undefined) delete process.env.KEYFLIP_TEST_OFFLINE;
+    else process.env.KEYFLIP_TEST_OFFLINE = oldOffline;
+  });
+
+  await pools.readAgy(ctx, NOW, {});
+  await pools.readCopilot(ctx, NOW, {});
+  const q = await pools.readQoder(ctx, NOW, {});
+  assert.strictEqual(q[0].state, 'unknown');
+  const snap = await pools.readKaggle(ctx, NOW, {});
+  assert.ok(Array.isArray(snap));
+  assert.strictEqual(fs.existsSync(marker), false, 'offline mode must call none of the stubs');
 });

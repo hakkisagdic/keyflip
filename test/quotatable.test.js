@@ -898,3 +898,42 @@ test('quota: Copilot signed-out state emits used:null with signed out reason', a
   assert.strictEqual(copB.used, null);
   assert.strictEqual(copB.reason, 'signed out: run `copilot login`');
 });
+
+// ---- FAB-4915 slice 2: each credential item is read once per buildRows pass --------------------------
+
+test('quota: buildRows reads each Keychain item once across accounts', async function (t) {
+  const ctx = makeCtx();
+  cleanupAfter(t, ctx);
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+  const usageMod = await import('../src/usage.js');
+  seedClaudeAccounts(ctx, ['alpha', 'beta', 'gamma']);
+  ctx.store.setProfile('beta', JSON.stringify({ claudeAiOauth: { accessToken: 'tok-beta' } }));
+  fs.writeFileSync(
+    path.join(ctx.configDir, '.usage-cache.json'),
+    JSON.stringify({
+      beta: {
+        at: nowMs - 30000,
+        status: 'ok',
+        source: 'headers',
+        fp: usageMod.tokenFp('tok-other'),
+        usage: { windows: [{ name: 'weekly', pct: 5, resetsAt: '2026-12-14T00:59:59.000Z', limiting: true }] },
+      },
+    }),
+    { mode: 0o600 },
+  );
+
+  const counts = new Map();
+  const base = ctx.store;
+  const counting = Object.create(base);
+  counting.getProfile = function (name) {
+    counts.set('p:' + name, (counts.get('p:' + name) || 0) + 1);
+    return base.getProfile(name);
+  };
+  counting.getLive = function () {
+    counts.set('live', (counts.get('live') || 0) + 1);
+    return base.getLive();
+  };
+
+  await quotatable.buildRows(Object.assign({}, ctx, { store: counting }), { nowMs: nowMs, coverage: false });
+  for (const [item, n] of counts) assert.ok(n <= 1, item + ' was read ' + n + ' times');
+});

@@ -84,7 +84,8 @@ function defaultRunner(cmd, args, opts) {
       const until = Date.now() + REAP_WAIT_MS;
       const poll = function () {
         if (!groupAlive(child.pid) || Date.now() >= until) return resolve(result);
-        setTimeout(poll, 20);
+        const t = setTimeout(poll, 20);
+        if (t.unref) t.unref();
       };
       poll();
     };
@@ -92,9 +93,10 @@ function defaultRunner(cmd, args, opts) {
       timedOut = true;
       if (!child.pid) return finish(1);
       killGroup(child.pid, 'SIGTERM');
-      setTimeout(function () {
+      const grace = setTimeout(function () {
         finish(1);
       }, KILL_GRACE_MS);
+      if (grace.unref) grace.unref();
     }, timeoutMs);
     child.on('error', function (e) {
       spawnError = e;
@@ -105,9 +107,10 @@ function defaultRunner(cmd, args, opts) {
       finish(code);
     });
     child.on('exit', function (code) {
-      setTimeout(function () {
+      const t = setTimeout(function () {
         finish(code);
       }, 300);
+      if (t.unref) t.unref();
     });
   });
 }
@@ -300,12 +303,29 @@ async function readUsage(ctx, opts) {
   opts = opts || {};
   const runner = typeof opts.runner === 'function' ? opts.runner : defaultRunner;
   const timeoutMs = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : AGY_TIMEOUT_MS;
+  const remaining = typeof opts.remaining === 'function' ? opts.remaining : null;
   const nowMs = typeof opts.now === 'function' ? opts.now() : Date.now();
   const readAt = new Date(nowMs).toISOString();
 
+  if (typeof opts.runner !== 'function' && process.env.KEYFLIP_TEST_OFFLINE === '1') {
+    return { status: 'unknown', readAt: readAt, credits: null, groups: {}, windows: [], reason: 'agy is offline (test)' };
+  }
+
+  const callTimeout = function () {
+    if (!remaining) return timeoutMs;
+    const rem = remaining();
+    if (!(rem > 0)) return 0;
+    return Math.max(1, Math.min(timeoutMs, rem));
+  };
+
+  const msForUsage = callTimeout();
+  if (msForUsage <= 0) {
+    return { status: 'unknown', readAt: readAt, credits: null, groups: {}, windows: [], reason: 'agy did not answer in time' };
+  }
+
   let usageRes;
   try {
-    usageRes = await runner('agy', ['-p', '/usage', '--output-format', 'json'], { timeoutMs: timeoutMs });
+    usageRes = await runner('agy', ['-p', '/usage', '--output-format', 'json'], { timeoutMs: msForUsage });
   } catch (e) {
     usageRes = null;
   }
@@ -334,14 +354,17 @@ async function readUsage(ctx, opts) {
 
   let credits = null;
   if (opts.includeCredits !== false) {
-    let credRes;
-    try {
-      credRes = await runner('agy', ['-p', '/credits', '--output-format', 'json'], { timeoutMs: timeoutMs });
-    } catch (e) {
-      credRes = null;
-    }
-    if (credRes && credRes.code === 0 && credRes.stdout) {
-      credits = parseCreditsJson(credRes.stdout);
+    const msForCredits = callTimeout();
+    if (msForCredits > 0) {
+      let credRes;
+      try {
+        credRes = await runner('agy', ['-p', '/credits', '--output-format', 'json'], { timeoutMs: msForCredits });
+      } catch (e) {
+        credRes = null;
+      }
+      if (credRes && credRes.code === 0 && credRes.stdout) {
+        credits = parseCreditsJson(credRes.stdout);
+      }
     }
   }
 
