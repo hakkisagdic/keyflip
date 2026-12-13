@@ -5,9 +5,10 @@ GPU for `BAAI/bge-m3`. It answers the same request and response shapes as the Co
 worker in `scripts/coreml-embed/server.py`, so `keyflip conv index` can point at either
 one with `--embed-url`.
 
-This worker must be measured on the machine that has the model and the GPU: the target
-is at least 8,000 tokens/s, and `GET /health` reports the counters used to check it.
-Grouping texts by length keeps padding low, and batches respect `--batch-tokens`.
+This worker must be measured on the machine that has the model and the GPU: reaching
+8,000 tokens/s needs requests of several hundred texts; with 128 texts a request it is
+about a fifth lower. `GET /health` reports the counters used to check it. Grouping texts
+by length keeps padding low, and batches respect `--batch-tokens`.
 
 ## 1. Python environment
 
@@ -74,6 +75,8 @@ Notes:
   run in float16, take the first token of the last layer and normalise in float32.
   Vectors come back in request order.
 - The same text repeated in one request is computed once.
+- The worker asks MLX for a 2 GB buffer cache limit, so freed buffers are reused; without
+  it batches of different lengths keep their old buffers and the process grows.
 - A text over `8,192` tokens is answered with HTTP `400` and its position; it is never
   truncated.
 - `GET /health` reports `loaded`, `active_gb`, `requests`, `texts`, `tokens`,
@@ -95,10 +98,15 @@ through Ollama, then prints one JSON line with `count`, `median`, `min` and
 `below_0.9999`. Pass `--verify-texts FILE` for one invented text per line instead.
 Exit code `1` when the median is under `0.99999` or any text is under `0.9995`.
 
+Run `--verify-url` once after every change of MLX, of the model folder or of this file;
+the self-test cannot see a wrong vector.
+
 The encoder uses the tanh form of GELU (`mlx.nn.gelu_approx`) in every layer because
 Ollama's engine uses it, so the vectors stay in the space the parity check measures.
-If a future MLX no longer exposes that method, or
-`mlx.fast.scaled_dot_product_attention`, the server refuses to start.
+Layer normalisation goes through `mlx.fast.layer_norm`, which reduces in higher precision
+than the float16 tensors it reads. If a future MLX no longer exposes that method,
+`mlx.fast.scaled_dot_product_attention` or a buffer cache limit
+(`mlx.set_cache_limit`/`mlx.metal.set_cache_limit`), the server refuses to start.
 
 ## 5. Self-test (no MLX, no model)
 

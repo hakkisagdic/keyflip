@@ -26,6 +26,7 @@ DEFAULT_PORT = 11435
 MAX_TEXT_TOKENS = 8192
 MAX_BATCH_TEXTS = 256
 PAD_MULTIPLE = 16
+CACHE_LIMIT_BYTES = 2 * 10**9
 REQUIRED_MODEL_FILES = ("config.json", "model.safetensors", "tokenizer.json")
 
 
@@ -239,6 +240,40 @@ class FakeBackend:
         return out
 
 
+def require_mlx_features(mx, nn):
+    """Refuse to start when this MLX build lacks an op the encoder depends on.
+
+    The checks take the modules as arguments so the self-test can pass fakes; _load
+    calls this once, before any weight is read, and it also applies the buffer cache
+    limit. MLX otherwise keeps every freed buffer, so batches of different lengths never
+    fit the old ones and the process grows without bound.
+    """
+    fast = getattr(mx, "fast", None)
+    if not hasattr(nn, "gelu_approx"):
+        raise RuntimeError(
+            "mlx.nn.gelu_approx is missing; refusing to start: the tanh GELU replacement "
+            "is gone and vectors would leave the Ollama vector space"
+        )
+    if not hasattr(fast, "scaled_dot_product_attention"):
+        raise RuntimeError(
+            "mlx.fast.scaled_dot_product_attention is missing; refusing to start"
+        )
+    if not hasattr(fast, "layer_norm"):
+        raise RuntimeError(
+            "mlx.fast.layer_norm is missing; refusing to start: the float16 layernorm "
+            "would overflow and every layer would add error"
+        )
+    set_limit = getattr(mx, "set_cache_limit", None)
+    if set_limit is None:
+        set_limit = getattr(getattr(mx, "metal", None), "set_cache_limit", None)
+    if set_limit is None:
+        raise RuntimeError(
+            "neither mlx.set_cache_limit nor mlx.metal.set_cache_limit exists; "
+            "refusing to start"
+        )
+    set_limit(CACHE_LIMIT_BYTES)
+
+
 class MlxBackend:
     """Lazy MLX XLM-RoBERTa encoder loaded from a local model folder."""
 
@@ -276,16 +311,10 @@ class MlxBackend:
         # Ollama's engine (llama.cpp) uses tanh GELU; using the same form keeps our
         # vectors in the space that --verify-url measures against Ollama.
         # If a future MLX drops the method we replace, refuse to start instead of
-        # silently computing another form.
-        if not hasattr(nn, "gelu_approx"):
-            raise RuntimeError(
-                "mlx.nn.gelu_approx is missing; refusing to start: the tanh GELU replacement "
-                "is gone and vectors would leave the Ollama vector space"
-            )
-        if not hasattr(mx.fast, "scaled_dot_product_attention"):
-            raise RuntimeError(
-                "mlx.fast.scaled_dot_product_attention is missing; refusing to start"
-            )
+        # silently computing another form. The same gate covers the higher-precision
+        # layer_norm and the buffer cache limit, and applies the limit before any weight
+        # is read so freed buffers are reused instead of kept.
+        require_mlx_features(mx, nn)
 
         with open(os.path.join(self.model_dir, "config.json"), "r", encoding="utf-8") as fh:
             config = json.load(fh)
@@ -381,13 +410,12 @@ class MlxBackend:
         return y
 
     def _layernorm(self, x, name, eps):
-        mx = self.mx
-        w = self.weights[name + ".weight"]
-        b = self.weights[name + ".bias"]
-        mean = mx.mean(x, axis=-1, keepdims=True)
-        centered = x - mean
-        var = mx.mean(centered * centered, axis=-1, keepdims=True)
-        return (centered / mx.sqrt(var + eps)) * w + b
+        # The hand-written formula ran in float16: squaring overflowed and the mean lost
+        # its digits, so every layer added error and vectors drifted from Ollama's.
+        # mx.fast.layer_norm does the reduction in higher precision inside one call.
+        return self.mx.fast.layer_norm(
+            x, self.weights[name + ".weight"], self.weights[name + ".bias"], eps
+        )
 
     def predict(self, ids_rows, mask_rows):
         mx = self.mx
@@ -563,14 +591,20 @@ class EmbedService:
                 self.wait_if_held()
                 self.backend.ensure_loaded()
 
+                # first_pos keeps the first position in the REQUEST, for the 400 message;
+                # unique_index keeps the position in `unique`, which is what indexes the
+                # per-distinct-text `vectors`. Mixing the two put a request position where
+                # a unique index was needed, so [a, a, b] indexed past `vectors`.
                 unique = []
                 first_pos = {}
+                unique_index = {}
                 unique_of = []
                 for pos, text in enumerate(texts):
-                    if text not in first_pos:
+                    if text not in unique_index:
                         first_pos[text] = pos
+                        unique_index[text] = len(unique)
                         unique.append(text)
-                    unique_of.append(first_pos[text])
+                    unique_of.append(unique_index[text])
 
                 tokens = [self.backend.tokenize(t) for t in unique]
                 for index, ids in enumerate(tokens):
@@ -971,6 +1005,116 @@ def run_self_test():
     finally:
         grouping_svc.request_stop()
 
+    # Repeated texts in every position: each answer equals the vector of that text asked
+    # alone, and each distinct text is computed once. Round 1 indexed `vectors` with a
+    # request position, so [a, a, b] raised IndexError; these cases keep it fixed.
+    dedupe_backend = FakeBackend(dims=8)
+    dedupe_svc = EmbedService(
+        dedupe_backend, idle_unload_s=0.0, batch_tokens=16384, log_fn=record_log
+    )
+    try:
+        a = "amber cedar"
+        b = "birch dune"
+        c = "cobalt elm"
+        alone = {text: dedupe_svc.embed_texts([text])[0] for text in (a, b, c)}
+        for request, distinct in (
+            ([a, b, a], 2),
+            ([a, a, b], 2),
+            ([a, a, b, c], 3),
+            ([a, b, b, a, c], 3),
+        ):
+            dedupe_backend.calls = []
+            out = dedupe_svc.embed_texts(request)
+            assert len(out) == len(request), (request, len(out))
+            for pos, text in enumerate(request):
+                assert out[pos] == alone[text], (
+                    f"{request} position {pos} does not match the text asked alone"
+                )
+            computed = sum(call["count"] for call in dedupe_backend.calls)
+            assert computed == distinct, (
+                f"{request} computed {computed} texts, expected {distinct}"
+            )
+
+        # The 400 still names the position in the request when repeated texts come first.
+        huge = " ".join(["word"] * (MAX_TEXT_TOKENS + 1))
+        try:
+            dedupe_svc.embed_texts([a, a, huge])
+        except ValueError as exc:
+            assert "position 2" in str(exc), str(exc)
+        else:
+            raise AssertionError("a text over the limit with repeats before it must be a 400")
+    finally:
+        dedupe_svc.request_stop()
+
+    # _layernorm must delegate to mx.fast.layer_norm in one call, never recompute in
+    # float16; a fake mx that only records calls proves it.
+    class RecordingFast:
+        def __init__(self):
+            self.calls = []
+
+        def layer_norm(self, x, weight, bias, eps):
+            self.calls.append((x, weight, bias, eps))
+            return "fast-layernorm-result"
+
+    class RecordingMx:
+        def __init__(self):
+            self.fast = RecordingFast()
+
+    ln_backend = MlxBackend.__new__(MlxBackend)
+    ln_backend.mx = RecordingMx()
+    w = object()
+    bias = object()
+    ln_backend.weights = {"probe.LayerNorm.weight": w, "probe.LayerNorm.bias": bias}
+    x = object()
+    ln_result = ln_backend._layernorm(x, "probe.LayerNorm", 1e-5)
+    assert ln_result == "fast-layernorm-result", ln_result
+    assert ln_backend.mx.fast.calls == [(x, w, bias, 1e-5)], ln_backend.mx.fast.calls
+
+    # _load refuses to start when fast.layer_norm or the cache limit call is missing;
+    # the gate takes the mx and nn modules so fakes can prove each refusal.
+    class FakeFastNoLayerNorm:
+        @staticmethod
+        def scaled_dot_product_attention(*args, **kwargs):
+            return None
+
+    class FakeFastComplete:
+        @staticmethod
+        def scaled_dot_product_attention(*args, **kwargs):
+            return None
+
+        @staticmethod
+        def layer_norm(*args, **kwargs):
+            return None
+
+    class FakeNn:
+        @staticmethod
+        def gelu_approx(value):
+            return value
+
+    class FakeMx:
+        def __init__(self, fast, cache_limit=True):
+            self.fast = fast
+            if cache_limit:
+                self.set_cache_limit = lambda nbytes: None
+            else:
+                self.metal = object()
+
+    def refuses(mx_mod, nn_mod, needle):
+        try:
+            require_mlx_features(mx_mod, nn_mod)
+        except RuntimeError as exc:
+            assert needle in str(exc), str(exc)
+        else:
+            raise AssertionError(f"expected a refusal mentioning {needle}")
+
+    refuses(FakeMx(FakeFastNoLayerNorm()), FakeNn(), "layer_norm")
+    refuses(FakeMx(FakeFastComplete(), cache_limit=False), FakeNn(), "set_cache_limit")
+    applied = []
+    mx_ok = FakeMx(FakeFastComplete())
+    mx_ok.set_cache_limit = applied.append
+    require_mlx_features(mx_ok, FakeNn())
+    assert applied == [CACHE_LIMIT_BYTES], applied
+
     # Idle unload: the model leaves memory after --idle-unload-s without work.
     idle_backend = FakeBackend(dims=4)
     idle_svc = EmbedService(
@@ -1049,8 +1193,9 @@ def run_self_test():
             broken_svc.request_stop()
 
     print(
-        "self-test passed: order, length grouping, repeated text dedupe, 8192-token 400, "
-        "idle unload, hold-file pause/resume, single-instance lock, SIGTERM batch finish, "
+        "self-test passed: order, length grouping, repeated text dedupe in every position, "
+        "8192-token 400, layer_norm delegation, MLX feature gate, idle unload, "
+        "hold-file pause/resume, single-instance lock, SIGTERM batch finish, "
         "backend failure detection, log privacy"
     )
 
