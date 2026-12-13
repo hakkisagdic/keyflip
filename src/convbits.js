@@ -162,13 +162,30 @@ function readSummary(file) {
     return null;
   }
   const header = readHeaderBuf(buf);
-  if (!header) return null;
+  if (!header || buf.length !== header.recordsOffset + header.recordCount * RECORD_SIZE) return null;
   try {
     const summary = JSON.parse(buf.toString('utf8', header.summaryOffset, header.summaryOffset + header.summaryLen));
     return Object.assign({}, header, { summary: summary });
   } catch {
     return null;
   }
+}
+
+// Does the source table describe exactly the records of the file? Every entry has its own id, and the entries lie
+// one after the other from the first record to the last. A table that fails one point is as bad as a cut file: a
+// search that trusted it would miss rows, or name the wrong conversation, without a word.
+function tableOk(sources, header) {
+  if (!Array.isArray(sources) || sources.length !== header.sourceCount) return false;
+  const ids = new Set();
+  let next = 0;
+  for (const s of sources) {
+    if (!s || typeof s !== 'object' || typeof s.id !== 'string' || !s.id || ids.has(s.id)) return false;
+    if (typeof s.sig !== 'string') return false;
+    if (!Number.isSafeInteger(s.count) || s.count <= 0 || s.offset !== next) return false;
+    ids.add(s.id);
+    next += s.count;
+  }
+  return next === header.recordCount;
 }
 
 function read(file) {
@@ -190,7 +207,7 @@ function read(file) {
   } catch {
     return null;
   }
-  if (!Array.isArray(sources)) return null;
+  if (!tableOk(sources, header)) return null;
   let words;
   const abs = buf.byteOffset + header.recordsOffset;
   if (abs % 4 === 0) {
@@ -232,7 +249,7 @@ function build(file, opts) {
   let canCopy = !!(old && old.spaceHash === spaceHash && old.layer === layer && old.dims > 0);
   if (canCopy && opts.dims > 0 && opts.dims !== old.dims) canCopy = false;
   const oldById = new Map();
-  if (canCopy) for (const s of old.sources) if (s && s.id && s.sig) oldById.set(s.id, s);
+  if (canCopy) for (const s of old.sources) oldById.set(s.id, s);
 
   // Decide per source: copy its old records, or turn its vectors into records now
   // and drop the vectors before the next source is read. Only one source's vector
@@ -240,6 +257,7 @@ function build(file, opts) {
   const plan = [];
   let dims = canCopy ? old.dims : Number(opts.dims) || 0;
   let skipped = 0;
+  let mismatched = 0;
   for (const p of present) {
     if (!p || !p.count) {
       skipped++;
@@ -269,23 +287,25 @@ function build(file, opts) {
     }
     if (!dims) dims = got.dim;
     if (got.dim !== dims) return { ok: false, reason: 'mixed-dims', sources: 0, records: 0 };
-    const actual = Math.floor(got.vectors.length / dims);
-    if (!actual) {
+    // `sig` promises `count` rows. Any other number of rows would be trusted as if it were those: leave the source
+    // out, and the search scans it exactly.
+    if (got.vectors.length !== count * dims) {
       skipped++;
+      mismatched++;
       continue;
     }
     const index = plan.length;
-    const records = Buffer.alloc(actual * RECORD_SIZE);
-    for (let i = 0; i < actual; i++) {
+    const records = Buffer.alloc(count * RECORD_SIZE);
+    for (let i = 0; i < count; i++) {
       encodeRecords(records, i * RECORD_SIZE, got.vectors.subarray(i * dims, (i + 1) * dims), dims);
       const at = i * RECORD_SIZE + BITS_BYTES;
       records.writeUInt32LE(index, at);
       records.writeUInt32LE(i, at + 4);
     }
-    plan.push({ id: p.id, dim: dims, count: actual, sig: want, records: records });
+    plan.push({ id: p.id, dim: dims, count: count, sig: want, records: records });
     got = null;
   }
-  if (!dims || !plan.length) return { ok: false, reason: 'no-vectors', sources: 0, records: 0 };
+  if (!dims || !plan.length) return { ok: false, reason: 'no-vectors', sources: 0, records: 0, mismatched: mismatched };
 
   // Nothing changed: every present source is an unchanged copy, in the old order,
   // and no old source was left out. The file stays exactly as it is.
@@ -294,7 +314,7 @@ function build(file, opts) {
     plan.length === present.length &&
     old.sources.length === plan.length &&
     plan.every((item) => item.copy) &&
-    old.sources.every((s, i) => s && s.id === plan[i].id)
+    old.sources.every((s, i) => s.id === plan[i].id)
   ) {
     return {
       ok: true,
@@ -302,6 +322,7 @@ function build(file, opts) {
       sources: plan.length,
       records: old.recordCount,
       skipped: 0,
+      mismatched: 0,
       bytes: old.buffer.length,
       dims: dims,
       summary: old.summary,
@@ -369,6 +390,7 @@ function build(file, opts) {
     sources: sources.length,
     records: recordCount,
     skipped: skipped,
+    mismatched: mismatched,
     bytes: total,
     dims: dims,
     summary: summary,
@@ -448,14 +470,27 @@ function select(bits, queryVec, active, want) {
   return out;
 }
 
-// Remove these sources' records from an already-built file, copying the rest.
-// No vector file is opened. A missing file is fine: there is nothing to drop.
+// The whole file goes: it can always be built again, the sign bits of a forgotten text cannot be taken back.
+function removeFile(file) {
+  try {
+    fs.unlinkSync(file);
+    return { ok: true, removed: true, sources: 0, records: 0 };
+  } catch (e) {
+    const code = (e && e.code) || 'unknown';
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { ok: true, missing: true, sources: 0, records: 0 };
+    return { ok: false, reason: 'delete-failed', detail: code, sources: 0, records: 0 };
+  }
+}
+
+// Remove these sources' records from an already-built file, copying the rest. No vector file is opened. Only a file
+// that does not exist means there is nothing to drop: one that cannot be read, is damaged or cannot be replaced is
+// deleted (`removed`). `ok: false`: the records are still on disk.
 function dropSources(file, ids) {
   const old = read(file);
-  if (!old) return { ok: true, missing: true, sources: 0, records: 0 };
+  if (!old) return removeFile(file);
   const drop = ids instanceof Set ? ids : new Set(ids || []);
   const kept = [];
-  for (const s of old.sources) if (s && !drop.has(s.id)) kept.push(s);
+  for (const s of old.sources) if (!drop.has(s.id)) kept.push(s);
   if (kept.length === old.sources.length) {
     return { ok: true, unchanged: true, sources: kept.length, records: old.recordCount };
   }
@@ -495,8 +530,8 @@ function dropSources(file, ids) {
   Buffer.from(words.buffer, 0, recordCount * RECORD_SIZE).copy(out, recordsOffset);
   try {
     _fsutil.atomicWrite(file, out, 0o600);
-  } catch (e) {
-    return { ok: false, reason: 'write-failed', detail: (e && e.message) || String(e), sources: 0, records: 0 };
+  } catch {
+    return removeFile(file);
   }
   return { ok: true, sources: sources.length, records: recordCount, bytes: total };
 }

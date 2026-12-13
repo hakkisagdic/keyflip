@@ -10102,7 +10102,7 @@ function convPrintHits(query, r, limit) {
   });
   if (r.collapsed)
     print(style.dim('· ' + r.collapsed + ' duplicate chunk(s) folded into the hits above (forked/resumed sessions).'));
-  // `no-vectors` was already announced before the search (hybrid fallback); don't repeat it.
+  // `no-vectors` was already announced, or means that the filters keep no embedded conversation; don't repeat it.
   if (r.semanticError && r.semanticError !== 'no-vectors')
     print(style.warn('·') + ' vectors unavailable (' + r.semanticError + ') — lexical ranking only.');
   if (limit && r.hits.length >= limit)
@@ -10281,6 +10281,7 @@ function convEmbedRawText(r) {
   }
   const refLine = convEmbedRefusedLine(r.embedRefused);
   if (refLine) lines.push(refLine);
+  for (const w of r.warnings || []) if (w.app === 'rescrub') lines.push(style.warn('  ' + w.error));
   return lines.join('\n');
 }
 function convEmbedRefusedLine(embedRefused) {
@@ -11515,10 +11516,17 @@ async function cmdConv(ctx, rest) {
       return fail('search failed: ' + ((e && e.message) || String(e)));
     }
     if ((!r.ok && r.reason === 'no-vectors') || r.semanticError === 'no-vectors') {
+      // The same answer comes back when there are embeddings, only none for a conversation these filters keep.
       const st = _convindex.status(ctx);
-      const note = noVectors(st);
-      if (!r.ok) return fail(note.fail);
-      print(style.warn('·') + ' ' + note.warn);
+      const activeSp = (st.spaces || []).find((sp) => sp.searchActive);
+      if (activeSp ? activeSp.embeddedChunks : st.vectorChunks) {
+        if (!r.ok)
+          return fail('no conversation with embeddings matches these filters; drop a filter or use --lexical.');
+      } else {
+        const note = noVectors(st);
+        if (!r.ok) return fail(note.fail);
+        print(style.warn('·') + ' ' + note.warn);
+      }
     }
     if (!r.ok) {
       if (r.reason === 'no-index') return fail('no index yet — run `keyflip conv index` first.');
@@ -11794,7 +11802,16 @@ async function cmdConv(ctx, rest) {
     } catch (e) {
       return convFailLoad(e);
     }
-    if (JSON_MODE) return jsonOut(res);
+    // The conversation is out of the index, but something of it is still on disk: say which file, exit 1.
+    const left = res.leftOnDisk || [];
+    const sayLeft = function () {
+      for (const l of left) print(style.err('❌ ') + _convindex.leftOnDiskText(l, 'the forgotten conversation'));
+      if (left.length) process.exitCode = 1;
+    };
+    if (JSON_MODE) {
+      sayLeft();
+      return jsonOut(res);
+    }
     const what = res.id + ' · ' + (res.title || '') + ' (' + res.files.join(', ') + ')';
     if (!confirm) {
       print('Would remove from the index: ' + what);
@@ -11802,6 +11819,7 @@ async function cmdConv(ctx, rest) {
       return;
     }
     print(style.ok('✅') + ' removed from the index: ' + what);
+    sayLeft();
     return;
   }
 

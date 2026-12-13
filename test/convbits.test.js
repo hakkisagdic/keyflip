@@ -6,11 +6,16 @@ import assert from 'node:assert';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
 import { makeCtx } from './helpers.js';
 import * as convindex from '../src/convindex.js';
 import * as convbits from '../src/convbits.js';
 
+const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 const DIM = 8;
+// a folder without write permission stops nobody on Windows, and never stops root
+const NO_READONLY = process.platform === 'win32' || (process.getuid && process.getuid() === 0);
 
 function ctxFor() {
   const ctx = makeCtx();
@@ -390,4 +395,275 @@ test('K12: a time-limit stop still writes bits, a memory stop does not', async f
   const mem = await convindex.build(ctx, { embed: true, post: stubPost(), maxRssMb: 1 });
   assert.ok(mem.stopped && mem.stopped.reason === 'memory', 'the memory guard stopped the run');
   assert.strictEqual(fs.existsSync(file), false, 'a memory stop leaves the file for the next run');
+});
+
+// ------------------------------------------------------------------ round 3: a damaged file is never trusted
+
+// Byte offsets in the header of a bits file.
+const H_SOURCE_COUNT = 28;
+const H_RECORD_COUNT = 32;
+const H_SOURCES_LEN = 40;
+const H_SOURCES_OFFSET = 48;
+const H_RECORDS_OFFSET = 52;
+
+// The same file with a changed source table; the records and every other header field stay as they were.
+function withTable(buf, change) {
+  const at = buf.readUInt32LE(H_SOURCES_OFFSET);
+  const table = JSON.parse(buf.toString('utf8', at, at + buf.readUInt32LE(H_SOURCES_LEN)));
+  const json = Buffer.from(JSON.stringify(change(table) || table), 'utf8');
+  const recordsAt = (at + json.length + 3) & ~3;
+  const head = Buffer.alloc(recordsAt);
+  buf.copy(head, 0, 0, at);
+  json.copy(head, at);
+  head.writeUInt32LE(json.length, H_SOURCES_LEN);
+  head.writeUInt32LE(recordsAt, H_RECORDS_OFFSET);
+  return Buffer.concat([head, buf.subarray(buf.readUInt32LE(H_RECORDS_OFFSET))]);
+}
+
+const pageOf = (r) => r.hits.map((h) => h.id + '#' + h.chunk);
+const search = (ctx, q, opts) => convindex.semantic(ctx, q, Object.assign({ post: stubPost(), limit: 10 }, opts));
+
+function filesUnder(dir) {
+  return fs
+    .readdirSync(dir, { recursive: true })
+    .map((f) => path.join(dir, String(f)))
+    .filter((f) => fs.statSync(f).isFile());
+}
+
+function cli(ctx, args) {
+  return spawnSync(process.execPath, [BIN].concat(args), {
+    encoding: 'utf8',
+    env: Object.assign({}, process.env, {
+      HOME: ctx.home,
+      USERPROFILE: ctx.home,
+      KEYFLIP_CONFIG_DIR: ctx.configDir,
+      KEYFLIP_TEST_CLAUDE: 'stopped',
+    }),
+  });
+}
+
+test('R3-K2: a source table that does not describe the records exactly is read as a cut file', async function (t) {
+  const ctx = ctxFor();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  seedCorpus(ctx, 12);
+  writeClaude(ctx, 'beta-1', 'BETA separate topic');
+  await convindex.build(ctx, { embed: true, post: stubPost() });
+  const file = bitsFileOf(ctx);
+  const good = saveBits(ctx);
+  assert.ok(convbits.read(file), 'the healthy file reads');
+  assert.strictEqual((await search(ctx, 'BETA')).scan, 'bits');
+  const exact = pageOf(await search(ctx, 'BETA', { exact: true }));
+
+  const cases = {
+    'one entry short': withTable(good, (s) => s.slice(0, -1)),
+    'a null entry': withTable(good, (s) => s.map((e, i) => (i === 3 ? null : e))),
+    'a count one too big': withTable(good, (s) => void s[0].count++),
+    'a count of zero': withTable(good, (s) => void (s[0].count = 0)),
+    'a negative offset': withTable(good, (s) => void (s[2].offset = -1)),
+    'an id twice': withTable(good, (s) => void (s[4].id = s[5].id)),
+    'no sig': withTable(good, (s) => void delete s[1].sig),
+    'an empty id': withTable(good, (s) => void (s[1].id = '')),
+  };
+  cases['recordCount one lower'] = Buffer.from(good);
+  cases['recordCount one lower'].writeUInt32LE(good.readUInt32LE(H_RECORD_COUNT) - 1, H_RECORD_COUNT);
+  cases['sourceCount one higher'] = Buffer.from(good);
+  cases['sourceCount one higher'].writeUInt32LE(good.readUInt32LE(H_SOURCE_COUNT) + 1, H_SOURCE_COUNT);
+  for (const name of Object.keys(cases)) {
+    fs.writeFileSync(file, cases[name]);
+    assert.strictEqual(convbits.read(file), null, name);
+    const r = await search(ctx, 'BETA');
+    assert.strictEqual(r.scan, 'full', name);
+    assert.deepStrictEqual(pageOf(r), exact, name);
+    await convindex.build(ctx, { embed: true, post: stubPost() });
+    const again = convbits.read(file);
+    assert.ok(again && again.sourceCount === 13, name + ': the next build writes a healthy file');
+  }
+  fs.writeFileSync(file, good.subarray(0, good.length - 8));
+  assert.strictEqual(convbits.readSummary(file), null, 'the summary of a cut file is not trusted either');
+});
+
+test('R3-K3: a source with one vector row less or more than promised is left out and scanned exactly', async function (t) {
+  const ctx = ctxFor();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  seedCorpus(ctx, 40);
+  const long = (mark) => mark + ' ' + 'filler words of an invented text. '.repeat(400);
+  writeClaude(ctx, 'less-1', long('BETA'));
+  writeClaude(ctx, 'more-1', long('BETA'));
+  await convindex.build(ctx, { embed: true, post: stubPost() });
+  const file = bitsFileOf(ctx);
+  const healthy = convbits.read(file);
+  const meta = convindex.readMeta(ctx);
+  const idOf = (name) => Object.keys(meta.sources).find((id) => id.endsWith(name));
+  const less = idOf('less-1');
+  const more = idOf('more-1');
+  const present = healthy.sources.map((s) => ({
+    id: s.id,
+    dim: DIM,
+    count: s.count,
+    chunkHashes: meta.sources[s.id].chunkHashes,
+  }));
+  assert.ok(present.find((p) => p.id === less).count >= 2, 'a source of several rows');
+  const opts = {
+    spaceHash: healthy.spaceHash,
+    layer: 'main',
+    dims: DIM,
+    present: present,
+    readSource: function (id) {
+      const n = present.find((p) => p.id === id).count + (id === less ? -1 : id === more ? 1 : 0);
+      return { dim: DIM, vectors: new Float32Array(n * DIM).fill(0.5) };
+    },
+  };
+  fs.rmSync(file);
+  const built = convbits.build(file, opts);
+  assert.strictEqual(built.ok, true);
+  assert.strictEqual(built.mismatched, 2);
+  const ids = convbits.read(file).sources.map((s) => s.id);
+  assert.ok(!ids.includes(less) && !ids.includes(more), 'neither is in the bits file');
+  assert.strictEqual(ids.length, 40);
+
+  const r = await search(ctx, 'BETA');
+  assert.deepStrictEqual(pageOf(r), pageOf(await search(ctx, 'BETA', { exact: true })));
+  assert.ok(r.hits.some((h) => h.id === less) && r.hits.some((h) => h.id === more), 'both are found');
+
+  // a buffer that is no whole number of rows is not trusted either
+  fs.rmSync(file);
+  opts.readSource = (id) => ({
+    dim: DIM,
+    vectors: new Float32Array(present.find((p) => p.id === id).count * DIM + (id === less ? 3 : 0)),
+  });
+  assert.strictEqual(convbits.build(file, opts).mismatched, 1);
+});
+
+test('R3-K4: valid sources without a single candidate mean the full scan, not the changed sources alone', async function (t) {
+  const ctx = ctxFor();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  seedCorpus(ctx, 20);
+  await convindex.build(ctx, { embed: true, post: stubPost() });
+  const stale = saveBits(ctx);
+  writeClaude(ctx, 'alpha-0', 'ALPHA changed wording');
+  await convindex.build(ctx, { embed: true, post: stubPost() });
+  restoreBits(ctx, stale); // one source of twenty no longer matches its entry
+
+  assert.strictEqual((await search(ctx, 'ALPHA')).scan, 'bits');
+  let asked = 0;
+  const r = await search(ctx, 'ALPHA', {
+    _selectBits: function () {
+      asked++;
+      return [];
+    },
+  });
+  assert.strictEqual(asked, 1);
+  assert.strictEqual(r.scan, 'full');
+  assert.deepStrictEqual(pageOf(r), pageOf(await search(ctx, 'ALPHA', { exact: true })));
+});
+
+test('R3-K5: forgetting with a damaged bits file deletes the file, and the id is nowhere in the main layer', async function (t) {
+  const ctx = ctxFor();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  seedCorpus(ctx, 6);
+  await convindex.build(ctx, { embed: true, post: stubPost() });
+  const file = bitsFileOf(ctx);
+  const id = convbits.read(file).sources.find((s) => s.id.endsWith('alpha-3')).id;
+  fs.rmSync(path.join(ctx.home, '.claude', 'projects', '-work-proj', 'alpha-3.jsonl'));
+  fs.writeFileSync(
+    file,
+    withTable(saveBits(ctx), (s) => void s[0].count++),
+  );
+  assert.ok(fs.readFileSync(file).includes(id), 'the damaged file still names the conversation');
+
+  const r = cli(ctx, ['conv', 'forget', id, '--confirm']);
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.strictEqual(fs.existsSync(file), false);
+  // forget() does not reach the raw layer at all yet, with or without a bits file: FAB-5058
+  const main = filesUnder(dirOf(ctx)).filter((f) => !path.relative(dirOf(ctx), f).startsWith('raw' + path.sep));
+  assert.deepStrictEqual(
+    main.filter((f) => fs.readFileSync(f).includes(id)),
+    [],
+  );
+  assert.deepStrictEqual(convbits.dropSources(file, [id]), { ok: true, missing: true, sources: 0, records: 0 });
+});
+
+test(
+  'R3-K5: search bits that cannot be removed are named, the rest is still forgotten',
+  { skip: NO_READONLY },
+  async function (t) {
+    const ctx = ctxFor();
+    t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+    seedCorpus(ctx, 6);
+    await convindex.build(ctx, { embed: true, post: stubPost() });
+    const file = bitsFileOf(ctx);
+    const ids = convbits.read(file).sources.map((s) => s.id);
+    const chunkFiles = () => fs.readdirSync(path.join(dirOf(ctx), 'chunks')).length;
+    const vectorsBefore = vectorFilesOf(ctx).length;
+    assert.strictEqual(chunkFiles(), 6);
+    fs.chmodSync(path.dirname(file), 0o500);
+    try {
+      const r = cli(ctx, ['conv', 'forget', ids[0], '--confirm']);
+      assert.strictEqual(r.status, 1);
+      const line = (r.stdout + r.stderr).split('\n').filter((l) => l.includes('search bits'));
+      assert.strictEqual(line.length, 1, r.stdout + r.stderr);
+      assert.ok(line[0].includes('still on disk') && line[0].includes(file));
+      assert.strictEqual(chunkFiles(), 5, 'the text is gone all the same');
+      assert.strictEqual(vectorFilesOf(ctx).length, vectorsBefore - 1, 'and its vectors');
+
+      const j = cli(ctx, ['conv', 'forget', ids[1], '--confirm', '--json']);
+      assert.strictEqual(j.status, 1);
+      const doc = JSON.parse(j.stdout);
+      assert.strictEqual(doc.removed, true);
+      assert.deepStrictEqual(
+        doc.leftOnDisk.map((l) => l.file),
+        [file],
+      );
+
+      // the rescrub says the same: the text of one more conversation holds a (fake) token
+      const chunk = path.join(dirOf(ctx), 'chunks', fs.readdirSync(path.join(dirOf(ctx), 'chunks'))[0]);
+      const token = 'ghp_' + 'FAKE'.repeat(9);
+      const rows = fs
+        .readFileSync(chunk, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l));
+      rows[0].text += ' ' + token;
+      fs.writeFileSync(chunk, rows.map((c) => JSON.stringify(c)).join('\n') + '\n');
+      const s = cli(ctx, ['conv', 'index', '--rescrub']);
+      assert.strictEqual(s.status, 1, s.stdout + s.stderr);
+      assert.ok(s.stdout.includes('search bits') && s.stdout.includes(file), s.stdout);
+      assert.ok(!fs.readFileSync(chunk, 'utf8').includes(token), 'the text is masked all the same');
+    } finally {
+      fs.chmodSync(path.dirname(file), 0o700);
+    }
+    assert.strictEqual(cli(ctx, ['conv', 'forget', ids[2], '--confirm']).status, 0);
+    assert.ok(!fs.readFileSync(file).includes(ids[2]));
+  },
+);
+
+test('R3-K6: a filter that keeps no embedded conversation is not "no embeddings yet"', async function (t) {
+  const ctx = ctxFor();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  seedCorpus(ctx, 3);
+  await convindex.build(ctx, { embed: true, post: stubPost() });
+  const none = ['--app', 'codex'];
+  const h = cli(ctx, ['conv', 'search', 'ALPHA', '--hybrid', '--json'].concat(none));
+  assert.strictEqual(h.status, 0, h.stderr);
+  assert.deepStrictEqual(JSON.parse(h.stdout).hits, []);
+  assert.ok(!/embedding/i.test(h.stderr), h.stderr);
+  const s = cli(ctx, ['conv', 'search', 'ALPHA', '--semantic'].concat(none));
+  assert.strictEqual(s.status, 1);
+  assert.match(s.stderr, /no conversation with embeddings matches these filters; drop a filter or use --lexical\./);
+});
+
+test('R3-K6: an index without embeddings keeps its texts, and --json keeps stdout one document', async function (t) {
+  const ctx = ctxFor();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  seedCorpus(ctx, 3);
+  await convindex.build(ctx, { embed: false });
+  const plain = cli(ctx, ['conv', 'search', 'ALPHA', '--hybrid']);
+  assert.strictEqual(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /no embeddings yet — hybrid falls back to lexical/);
+  const j = cli(ctx, ['conv', 'search', 'ALPHA', '--hybrid', '--json']);
+  assert.strictEqual(JSON.parse(j.stdout).hits.length, 3);
+  assert.match(j.stderr, /no embeddings yet — hybrid falls back to lexical/);
+  const s = cli(ctx, ['conv', 'search', 'ALPHA', '--semantic']);
+  assert.strictEqual(s.status, 1);
+  assert.match(s.stderr, /no embeddings yet — run `keyflip conv index --embed`/);
 });

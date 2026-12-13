@@ -684,9 +684,11 @@ function writeSpaceVec(lctx, hash, spaceInfo, updates, opts) {
 }
 
 // Drop the vectors of these sources from every space store of the layer: files and vec.json rows, one vec.json
-// write per space (rescrub drops a batch at a time).
+// write per space (rescrub drops a batch at a time). One space that cannot be changed does not stop the others.
+// -> the files that still hold something of these sources: [{ file, what: 'search bits' | 'vector list', reason }]
 function dropSourcesVectorsAllSpaces(lctx, ids) {
-  if (!ids || !ids.length) return;
+  const left = [];
+  if (!ids || !ids.length) return left;
   for (const hash of listSpaceDirs(lctx)) {
     for (const id of ids) {
       try {
@@ -698,19 +700,39 @@ function dropSourcesVectorsAllSpaces(lctx, ids) {
     }
     // The sign bits must go too: no vector file is opened, the other records
     // are copied into the same file. A missing bits file is fine.
-    _convbits.dropSources(bitsFile(lctx, hash), ids);
+    const bits = _convbits.dropSources(bitsFile(lctx, hash), ids);
+    if (!bits.ok) left.push({ file: bitsFile(lctx, hash), what: 'search bits', reason: bits.detail || bits.reason });
     const doc = readSpaceVec(lctx, hash);
     if (!doc || !doc.rows) continue;
     const drop = new Map();
     ids.forEach(function (id) {
       if (Object.prototype.hasOwnProperty.call(doc.rows, id)) drop.set(id, null);
     });
-    if (drop.size) writeSpaceVec(lctx, hash, null, drop);
+    if (!drop.size) continue;
+    try {
+      writeSpaceVec(lctx, hash, null, drop);
+    } catch (e) {
+      left.push({ file: spaceVecPath(lctx, hash), what: 'vector list', reason: (e && e.code) || 'write-failed' });
+    }
   }
+  return left;
+}
+
+// One line for a person about a file dropSourcesVectorsAllSpaces() could not clean.
+function leftOnDiskText(left, whose) {
+  return left.what === 'search bits'
+    ? 'the search bits of ' +
+        whose +
+        ' are still on disk: ' +
+        left.file +
+        ' (' +
+        left.reason +
+        '); delete that file, the next `keyflip conv index --embed` builds it again'
+    : 'the entry of ' + whose + ' is still in the vector list: ' + left.file + ' (' + left.reason + ')';
 }
 
 function dropSourceVectorsAllSpaces(lctx, id) {
-  dropSourcesVectorsAllSpaces(lctx, [id]);
+  return dropSourcesVectorsAllSpaces(lctx, [id]);
 }
 
 function emptyMeta() {
@@ -2601,8 +2623,9 @@ function forget(ctx, ref, opts) {
     e.code = 'CONV_INDEX_BUSY';
     throw e;
   }
-  dropSourceVectorsAllSpaces(ctx, id);
+  const left = dropSourceVectorsAllSpaces(ctx, id);
   plan.removed = true;
+  if (left.length) plan.leftOnDisk = left;
   return plan;
 }
 
@@ -7383,6 +7406,13 @@ async function embedRawRun(ctx, opts) {
           }
           if (!isLegacy && spaceRows) delete spaceRows[id];
           report.rescrubbedSecrets = (report.rescrubbedSecrets || 0) + rs.fileMasked;
+          for (const left of rs.leftOnDisk) {
+            (report.warnings = report.warnings || []).push({
+              app: 'rescrub',
+              path: left.file,
+              error: leftOnDiskText(left, 're-masked conversations'),
+            });
+          }
         }
         if (rescrubSinceFlush >= ckSources || clock() - lastMetaFlush >= ckMs) {
           if (!flushRescrubMeta()) {
@@ -8060,6 +8090,7 @@ function rescrubRawRowInPlace(rctx, id, row) {
   const fileMasked = scan.fileMasked;
   let newChunkBytes = 0;
   let newTokBytes = 0;
+  let left = [];
   if (fileMasked > 0) {
     const newBody = chunks.map((c) => JSON.stringify(c)).join('\n') + '\n';
     newChunkBytes = Buffer.byteLength(newBody);
@@ -8074,7 +8105,7 @@ function rescrubRawRowInPlace(rctx, id, row) {
     } catch {
       /* best-effort */
     }
-    dropSourcesVectorsAllSpaces(rctx, [id]);
+    left = dropSourcesVectorsAllSpaces(rctx, [id]);
     try {
       fs.rmSync(vocabCachePath(rctx), { force: true });
     } catch {
@@ -8095,6 +8126,7 @@ function rescrubRawRowInPlace(rctx, id, row) {
     info: info,
     fileMasked: fileMasked,
     fileChunksChanged: scan.fileChunksChanged,
+    leftOnDisk: left,
   };
 }
 
@@ -8249,7 +8281,14 @@ async function rescrub(ctx, opts) {
             }
           }
           // Vectors of the re-masked text in every other space store (FAB-3634) go too: they embed the old text.
-          dropSourcesVectorsAllSpaces(layerCtx, maskedIds);
+          for (const left of dropSourcesVectorsAllSpaces(layerCtx, maskedIds)) {
+            report.ok = false;
+            report.errors.push({
+              layer: isRaw ? 'raw' : 'main',
+              path: left.file,
+              error: leftOnDiskText(left, 're-masked conversations'),
+            });
+          }
           const diskMeta = readMeta(layerCtx);
           const rawJournals = [];
           if (isRaw) {
@@ -9340,7 +9379,8 @@ function scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, wan
       if (!r || !r.dim || !r.count) continue;
       if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(src.chunkHashes)) {
         const same =
-          r.chunkHashes.length === src.chunkHashes.length && r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
+          r.chunkHashes.length === src.chunkHashes.length &&
+          r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
         if (!same) continue;
       }
       vecs = loadSpaceVectors(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
@@ -9582,7 +9622,7 @@ async function semantic(ctx, query, opts) {
     invalid = [];
     for (const p of present) {
       const e = byId.get(p.id);
-      if (e && e.sig === presentSig(p, chosen.hash)) {
+      if (e && e.count === p.count && e.sig === presentSig(p, chosen.hash)) {
         validIds.push({ id: p.id, place: placeOf.get(p.id) });
         validVectors += p.count;
       } else {
@@ -9639,7 +9679,8 @@ async function semantic(ctx, query, opts) {
   let rowsMs = 0;
   if (bits) {
     const tb = Date.now();
-    const cands = _convbits.select(bits, qv, validIds, bitsWantOf(ctx, totalVectors));
+    const select = typeof opts._selectBits === 'function' ? opts._selectBits : _convbits.select; // a test's own ranking
+    const cands = select(bits, qv, validIds, bitsWantOf(ctx, totalVectors));
     bitsMs = Date.now() - tb;
     const tr = Date.now();
     let unreadSources = 0;
@@ -9654,6 +9695,8 @@ async function semantic(ctx, query, opts) {
         observedDim = ex.observedDim;
         scanned = validVectors;
       }
+    } else {
+      fallback = true; // valid sources but no candidate: the other sources alone are not the answer
     }
     if (!fallback) {
       if (invalid.length) {
@@ -10324,6 +10367,7 @@ export {
   readChunks,
   loadFromIndex,
   forget,
+  leftOnDiskText,
   build,
   rescrub,
   rescrubStatePath,
