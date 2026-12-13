@@ -449,6 +449,14 @@ test('desktop agent, autoswitch, and agent.* keys have expected schemas and defa
     assert.strictEqual(d['desktop.minSwitchIntervalHours'].max, 168);
     assert.strictEqual(config.get(ctx, 'desktop.minSwitchIntervalHours'), 12);
 
+    assert.strictEqual(d['desktop.resumeAfterSwitch'].type, 'bool');
+    assert.strictEqual(config.get(ctx, 'desktop.resumeAfterSwitch'), true);
+    assert.strictEqual(d['desktop.ignoreBusyTaskNames'].type, 'stringArray');
+    assert.deepStrictEqual(config.get(ctx, 'desktop.ignoreBusyTaskNames'), ['keyflip-desktop-resume']);
+    config.set(ctx, 'desktop.ignoreBusyTaskNames', '["a","b"]');
+    assert.deepStrictEqual(config.get(ctx, 'desktop.ignoreBusyTaskNames'), ['a', 'b']);
+    config.unset(ctx, 'desktop.ignoreBusyTaskNames');
+
     assert.strictEqual(d['autoswitch.soonestMarginHours'].type, 'int');
     assert.strictEqual(d['autoswitch.soonestMarginHours'].min, 0);
     assert.strictEqual(d['autoswitch.soonestMarginHours'].max, 168);

@@ -244,6 +244,64 @@ test('a running keyflip Claude clone defers the restart (quit-by-name could hit 
   }
 });
 
+test('an exhausted account never restarts over a keyflip clone, at any grace age (FAB-4800)', async function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  ctx.instancesBase = '/Users/x/.keyflip-instances';
+  const T = 10 * 3600 * 1000;
+  const log = [];
+  dr.request(ctx, { kind: 'account', target: 'gmail' }, { nowMs: T });
+  dr.markPendingExhausted(ctx, 'gmail');
+  const ps = [
+    ' 101 /Applications/Claude.app/Contents/MacOS/Claude',
+    ' 103 /Users/x/.keyflip-instances/claude/w/Claude.app/Contents/MacOS/Claude',
+  ].join('\n');
+  const deps = {
+    quit: () => {
+      log.push('quit');
+    },
+    open: () => {
+      log.push('open');
+    },
+    notify: async () => {},
+    kinds: {
+      account: (c, target) => {
+        log.push('apply:' + target);
+        return { ok: true };
+      },
+    },
+    run: () => ({ code: 0, stdout: ps }),
+    desktopAccount: () => null,
+    waitMs: 20,
+    pollMs: 2,
+  };
+  const saved = process.env.KEYFLIP_TEST_CLAUDE;
+  delete process.env.KEYFLIP_TEST_CLAUDE;
+  try {
+    for (const mins of [0, 1, 4, 60]) {
+      const r = await dr.processPending(ctx, Object.assign({}, deps, { nowMs: T + mins * 60 * 1000 }));
+      assert.strictEqual(r.state, 'deferred', mins + ' min: the clone still holds the restart');
+      assert.match(r.reason, /keyflip Claude instance is running/);
+    }
+    assert.ok(!log.includes('quit'), 'quit is never called while a clone runs');
+  } finally {
+    if (saved !== undefined) process.env.KEYFLIP_TEST_CLAUDE = saved;
+  }
+});
+
+test('the exhausted grace starts at the first busy tick, not at the request (FAB-4800)', async function () {
+  const ctx = makeCtx();
+  const T = 20 * 3600 * 1000;
+  dr.request(ctx, { kind: 'account', target: 'gmail', exhausted: true }, { nowMs: T });
+  const a = app({ busy: 'Desktop Claude Code session(s) working: proj (busy)' });
+  const at10 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T + 10 * 60 * 1000 }));
+  assert.strictEqual(at10.state, 'deferred', 'the first tick starts the grace, not the request');
+  assert.match(at10.reason, /exhausted busy-session grace/);
+  assert.strictEqual(a.log.filter((l) => l === 'quit').length, 0, 'nothing is quit inside the grace');
+  const at14 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T + 14 * 60 * 1000 }));
+  assert.strictEqual(at14.state, 'restarted', 'four minutes after the first busy tick the grace is over');
+  assert.ok(a.log.includes('quit'));
+});
+
 test('a failed apply still reopens the app, says so, and is not retried every tick', async function () {
   const ctx = makeCtx();
   const a = app({ applyFails: true });

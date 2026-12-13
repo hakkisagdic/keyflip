@@ -47,6 +47,7 @@ const KINDS = [
   'pace.clear',
   'limit.switch',
   'desktop.switch',
+  'desktop.resume-pending',
   'pace.pick',
   'needs-human',
   'daemon.start',

@@ -110,6 +110,21 @@ SCHEMA['desktop.agent'] = {
   default: false,
   help: 'Use the journaled embedded desktop agent orchestrator with bounded waiting instead of infinite idle deferral.',
 };
+SCHEMA['desktop.resumeAfterSwitch'] = {
+  type: 'bool',
+  default: true,
+  help:
+    'After a restart of Claude Desktop for an exhausted account, record the Desktop session ids it ' +
+    'interrupted so a scheduled task can offer to resume them (`keyflip desktop resume-pending`).',
+};
+SCHEMA['desktop.ignoreBusyTaskNames'] = {
+  type: 'stringArray',
+  default: ['keyflip-desktop-resume'],
+  help:
+    'Scheduled-task session names (matched case-insensitively against the session name) that do ' +
+    'not count as busy Desktop work. Falls back to this when a scheduled-task run cannot be told ' +
+    'apart by its session record, e.g. the keyflip desktop-resume task itself.',
+};
 SCHEMA['desktop.turnWaitSeconds'] = {
   type: 'int',
   default: 600,
