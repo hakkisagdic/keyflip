@@ -67,9 +67,16 @@ Notes:
 - Listens on `127.0.0.1` only; there is no option to bind another address.
 - One instance per model folder: a second start is refused by `<model>.pid.lock` or by
   the busy port.
+- Before it opens the port, the server imports `mlx.core` and `mlx.nn` (no weights)
+  and checks every MLX function it uses. If one is missing it exits with code `1` and
+  one line on stderr that names it.
 - The model loads on the first request and leaves memory after `--idle-unload-s`
   seconds without work (default `300`, `0` = never); unloading drops the weights and
-  calls `mx.clear_cache()`.
+  clears the MLX buffer cache. A load that fails half way also releases what it read
+  and clears the cache.
+- The cache and memory calls (`set_cache_limit`, `clear_cache`, `get_active_memory`)
+  are looked up as `mx.<name>` first and `mx.metal.<name>` second, the place older MLX
+  releases in `mlx>=0.16,<1` keep them.
 - Per request: tokenize, sort by length, cut into batches of at most `--batch-tokens`
   padded tokens (default `16384`) and `256` texts, pad every text to a multiple of `16`,
   run in float16, take the first token of the last layer and normalise in float32.
@@ -80,10 +87,20 @@ Notes:
 - A text over `8,192` tokens is answered with HTTP `400` and its position; it is never
   truncated.
 - `GET /health` reports `loaded`, `active_gb`, `requests`, `texts`, `tokens`,
-  `busy_ms` and whether a hold file is present.
+  `busy_ms` and whether a hold file is present. `active_gb` is `null` when MLX cannot
+  report its memory.
+- A request body is at most 32 MiB (`MAX_BODY_BYTES`). keyflip sends at most 512 texts of
+  at most 6,000 characters each, which is at most about 18.4 MB of JSON. A
+  `Content-Length` that is negative or not a plain number, or two different ones, gets
+  `400`; a larger one gets `413`. Nothing of the body is read in either case.
+- Every socket read and write of a request gives up after 30 seconds
+  (`REQUEST_IO_TIMEOUT_S`). A body shorter than its `Content-Length` gets `408`, and a
+  client that never reads its answer is dropped.
 - `--hold-file` is repeatable; while any hold file exists, requests wait and resume.
 - Logs contain counts and times only, never a text, a vector or a token.
-- `SIGTERM` finishes the running batch, stops before the next one and exits `0`.
+- `SIGTERM` finishes the running batch and stops before the next one. Requests that are
+  not computed get `503`. A computed answer is still written to its client, then the
+  server exits `0`. It waits at most 120 seconds (`DRAIN_LIMIT_S`) for open answers.
 
 ## 4. Check the vector space against Ollama
 
@@ -105,8 +122,11 @@ The encoder uses the tanh form of GELU (`mlx.nn.gelu_approx`) in every layer bec
 Ollama's engine uses it, so the vectors stay in the space the parity check measures.
 Layer normalisation goes through `mlx.fast.layer_norm`, which reduces in higher precision
 than the float16 tensors it reads. If a future MLX no longer exposes that method,
-`mlx.fast.scaled_dot_product_attention` or a buffer cache limit
-(`mlx.set_cache_limit`/`mlx.metal.set_cache_limit`), the server refuses to start.
+`mlx.fast.scaled_dot_product_attention` or one of the cache and memory calls (in
+`mlx.core` or `mlx.core.metal`), the server refuses to start.
+
+With an OpenAI-shaped answer (`data` items), every `index` must be a whole number
+from `0` to `n-1`, each exactly once. Any other index stops the check with one error.
 
 ## 5. Self-test (no MLX, no model)
 
@@ -115,5 +135,9 @@ python3 scripts/mlx-embed/server.py --self-test
 ```
 
 The self-test covers request order, length grouping, repeated-text dedupe, the
-8,192-token `400`, idle unload, hold-file pause/resume, the single-instance lock and
-`SIGTERM` finishing the running batch.
+8,192-token `400`, the MLX feature check (also a real start with a fake MLX package that
+lacks one function), the cache calls and a failed load, the `index` check of
+`--verify-url`, the `Content-Length` limits and timeouts, idle unload, hold-file
+pause/resume, the single-instance lock, and `SIGTERM`. For `SIGTERM` it checks that the
+running batch finishes and that a computed answer still reaches its client. That last
+check runs the real `main()` in a child process with a fake backend.

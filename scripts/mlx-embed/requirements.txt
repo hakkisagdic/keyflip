@@ -1,4 +1,6 @@
 # Runtime for scripts/mlx-embed/server.py (Apple silicon, macOS).
+# The cache and memory calls live in mlx.core.metal in older releases of this range and in
+# mlx.core in newer ones; server.py looks in both (mlx_memory_fn).
 mlx>=0.16,<1
 tokenizers>=0.15,<1
 # huggingface_hub is only needed to build the local model folder; the server reads it from disk.
