@@ -70,7 +70,8 @@ function parseKiro(body) {
   if (!u || u.limit === null || !(u.limit > 0)) return u ? { usage: u, used: null } : null;
   return { usage: u, used: Number(((u.current / u.limit) * 100).toFixed(2)) };
 }
-const kiroUnknown = (why) => ({ state: 'unknown', reason: 'Kiro login not read: ' + why });
+const KIRO_NOT_READ = 'Kiro login not read: ';
+const kiroUnknown = (why) => ({ state: 'unknown', reason: KIRO_NOT_READ + why });
 
 // The CLI renews its own token when it runs (`whoami` is read-only and cheap). It reads the Keychain itself, so it
 // is not started at all while a hold stands, another read waits, or the last one got no answer (kirohold.js).
@@ -721,6 +722,7 @@ async function refreshAll(ctx, deps) {
 
 export {
   FILE,
+  KIRO_NOT_READ,
   COPILOT_SIGNED_OUT,
   readCache,
   refreshAll,

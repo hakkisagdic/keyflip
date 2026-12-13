@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url';
 import * as kiro from '../src/kiro.js';
 import * as kirohold from '../src/kirohold.js';
 import * as toolusage from '../src/toolusage.js';
+import * as quotatable from '../src/quotatable.js';
 import * as config from '../src/config.js';
 import { run as execRun } from '../src/exec.js';
 
@@ -104,6 +105,32 @@ test('quota reader: after one read without an answer no further one starts, in t
     { cwd: ROOT, encoding: 'utf8' },
   );
   assert.strictEqual(other.stdout.trim(), 'false', other.stderr);
+});
+
+test('quota table: the row says why the login was not read, and keeps an earlier reading with its age', async function () {
+  const ctx = makeCtx();
+  const flag = path.join(ctx.home, 'hold');
+  fs.writeFileSync(flag, '');
+  config.set(ctx, 'kiro.holdFile', flag);
+  const read = () =>
+    toolusage.refreshAll(ctx, { only: ['kiro'], readKeychain: true, platform: 'darwin', fetch: fetchOk, run: noRun });
+  const noRun = () => assert.fail('nothing may be started while the hold file exists');
+  const row = async () => (await quotatable.buildRows(ctx, {})).filter((r) => r.tool === 'kiro');
+
+  await read();
+  const none = await row();
+  assert.strictEqual(none.length, 1);
+  assert.strictEqual(none[0].used, null);
+  assert.match(none[0].reason, /^Kiro login not read: /);
+
+  const file = path.join(ctx.configDir, toolusage.FILE);
+  const cache = JSON.parse(fs.readFileSync(file, 'utf8'));
+  cache.kiro = { used: 10, left: 90, readAt: Date.now() - 3600000, source: 'kiro-api' };
+  fs.writeFileSync(file, JSON.stringify(cache));
+  await read();
+  const kept = await row();
+  assert.strictEqual(kept[0].used, 10);
+  assert.ok(kept[0].ageSeconds >= 3600, 'ageSeconds ' + kept[0].ageSeconds);
 });
 
 test('the claim: one at a time, kept after a dead process, cleared by an answer or a restart of the machine', function () {
