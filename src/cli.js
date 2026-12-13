@@ -469,7 +469,7 @@ function usage() {
   print(
     '                                 add --keychain-service <name> | --key-file -; --length to read bytes (off by default)',
   );
-  print('  keyflip kiro [status|list|capture|switch|usage]  KIRO CLI (Keychain) + IDE (~/.aws/sso/cache):');
+  print('  keyflip kiro [status|list|capture|switch|check|usage]  KIRO CLI (Keychain) + IDE (~/.aws/sso/cache):');
   print('                                 capture both surfaces, switch with --dry-run/--force, read IDE');
   print('                                 usage; `kiro import <slug>` migrates keyflip:surface:kiro:* captures');
   print(
@@ -17704,7 +17704,7 @@ function consolidateAndReport(ctx) {
   return c;
 }
 
-// `keyflip kiro [status|list|capture|switch|usage|import|remove]` — the Kiro
+// `keyflip kiro [status|list|capture|switch|check|usage|import|remove]` — the Kiro
 // adapter. Kiro keeps TWO independent logins: the CLI in the macOS Keychain and
 // the IDE in ~/.aws/sso/cache. This captures each surface separately, switches
 // them together, and reads the IDE's own usage log. No token ever reaches stdout,
@@ -17976,6 +17976,18 @@ async function cmdKiro(ctx, rest) {
     return;
   }
 
+  // A person at the Mac asks once whether the Kiro login can be read (FAB-3890): the only way, besides a restart,
+  // to lift the stop that a read without an answer leaves behind. One read, at most 10 s, the value is thrown away.
+  if (sub === 'check') {
+    const r = _kiro.checkLogin(ctx, { run: ctx.run });
+    if (r.readable) print(style.ok('✓') + ' the Kiro login can be read.');
+    else print(style.warn('⚠') + ' the Kiro login was not read: ' + r.reason + '.');
+    if (r.holdFile) print(style.warn('⚠') + ' background Kiro reads stay off: ' + r.holdFile + '.');
+    jsonOut(r);
+    if (!r.readable) process.exitCode = 1;
+    return;
+  }
+
   if (sub === 'usage') {
     const r = _kiro.usage(ctx, positional[0], {});
     if (!r.usage) {
@@ -18035,7 +18047,7 @@ async function cmdKiro(ctx, rest) {
   return fail(
     "unknown kiro command: '" +
       sub +
-      "' (status|list|capture|switch|usage|import|remove|apikey). Try `keyflip kiro status`.",
+      "' (status|list|capture|switch|check|usage|import|remove|apikey). Try `keyflip kiro status`.",
   );
 }
 

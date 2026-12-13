@@ -70,6 +70,23 @@ function parseKiro(body) {
   if (!u || u.limit === null || !(u.limit > 0)) return u ? { usage: u, used: null } : null;
   return { usage: u, used: Number(((u.current / u.limit) * 100).toFixed(2)) };
 }
+const kiroUnknown = (why) => ({ state: 'unknown', reason: 'Kiro login not read: ' + why });
+
+// The CLI renews its own token when it runs (`whoami` is read-only and cheap). It reads the Keychain itself, so it
+// is not started at all while a hold stands, another read waits, or the last one got no answer (kirohold.js).
+// -> null, or why the login must not be read now.
+function wakeKiroCli(ctx, deps, run) {
+  let who;
+  try {
+    who = kirohold.guarded(ctx, 'whoami', deps, () =>
+      run(deps.kiroCli || 'kiro-cli', ['whoami'], undefined, { timeoutMs: 20000, killGroup: true }),
+    );
+  } catch {
+    return 'kiro-cli could not be started';
+  }
+  if (!who.ok) return who.reason;
+  return who.result && who.result.timedOut ? 'kiro-cli gave no answer in time' : null;
+}
 async function readKiro(ctx, deps) {
   deps = deps || {};
   const doFetch = fetchOf(deps);
@@ -85,21 +102,10 @@ async function readKiro(ctx, deps) {
     return { reason: 'Kiro CLI Keychain read skipped (set KEYFLIP_KIRO_KEYCHAIN=1 to read)' };
   }
   const run = deps.run || execRun;
-  // The CLI renews its own token when it runs (`whoami` is read-only and cheap). It reads the Keychain itself, so it
-  // is not started at all while a hold stands, another read waits, or the last one got no answer (kirohold.js).
-  const unknown = (why) => ({ state: 'unknown', reason: 'Kiro login not read: ' + why });
-  let who;
-  try {
-    who = kirohold.guarded(ctx, 'whoami', deps, () =>
-      run(deps.kiroCli || 'kiro-cli', ['whoami'], undefined, { timeoutMs: 20000, killGroup: true }),
-    );
-  } catch {
-    return unknown('kiro-cli could not be started');
-  }
-  if (!who.ok) return unknown(who.reason);
-  if (who.result && who.result.timedOut) return unknown('kiro-cli gave no answer in time');
+  const why = wakeKiroCli(ctx, deps, run);
+  if (why) return kiroUnknown(why);
   const raw = kiro.readCliRaw(ctx, { run: run });
-  if (raw.held) return unknown(raw.held);
+  if (raw.held) return kiroUnknown(raw.held);
   if (!raw.present) return { reason: 'no Kiro CLI login on this machine' };
   const r = await getJson(
     doFetch,

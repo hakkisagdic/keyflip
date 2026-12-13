@@ -1,0 +1,224 @@
+// FAB-3890 round 5: at most one Kiro login read waits on the whole machine, an unanswered one stops the next
+// ones, a switch is called rolled back only after the login was read back, and no call out of time leaves a child.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
+import * as kiro from '../src/kiro.js';
+import * as kirohold from '../src/kirohold.js';
+import * as toolusage from '../src/toolusage.js';
+import * as config from '../src/config.js';
+import { run as execRun } from '../src/exec.js';
+
+const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const POSIX = process.platform !== 'win32';
+
+function makeCtx() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-one-read-'));
+  const configDir = path.join(home, 'cfg');
+  fs.mkdirSync(configDir, { recursive: true });
+  return { home: home, platform: 'darwin', configDir: configDir };
+}
+const token = (who) => JSON.stringify({ access_token: 'FAKE-AT-' + who, expires_at: '2099-01-01T00:00:00.000Z' });
+const reg = (who) => JSON.stringify({ client_id: 'FAKE-CID-' + who, client_secret: 'FAKE-CS-' + who });
+const usageBody = { usageBreakdownList: [{ currentUsage: 1, usageLimit: 10 }] };
+const fetchOk = async () => ({ ok: true, status: 200, json: async () => usageBody });
+
+// An in-memory Keychain. silent(kind, service) -> true: that call never answers (the time runs out).
+function fakeKeychain(who, silent) {
+  const kv = { [kiro.CLI_TOKEN_SVC]: token(who), [kiro.CLI_REG_SVC]: reg(who) };
+  const calls = [];
+  const late = { code: 1, stdout: '', stderr: '', timedOut: true };
+  const run = function (cmd, args, input) {
+    const base = path.basename(cmd);
+    let kind = base;
+    let svc = args[args.indexOf('-s') + 1];
+    if (base === 'security') {
+      kind =
+        args[0] === '-i'
+          ? 'add'
+          : args[0] === 'delete-generic-password'
+            ? 'delete'
+            : args.includes('-w')
+              ? 'read'
+              : 'attributes';
+      if (kind === 'add') svc = /-s "([^"]+)"/.exec(input)[1];
+    }
+    calls.push(kind);
+    if (silent && silent(kind, svc, calls, input)) return late;
+    if (base === 'pgrep') return { code: 1, stdout: '' };
+    if (base === 'kiro-cli') return { code: 0, stdout: 'Email: ' + who + '@example.test\n' };
+    if (kind === 'add') {
+      kv[svc] = /-w "((?:[^"\\]|\\.)*)"/.exec(input)[1].replace(/\\(.)/g, '$1');
+      return { code: 0, stdout: '' };
+    }
+    if (!(svc in kv)) return { code: 44, stdout: '' };
+    if (kind === 'delete') delete kv[svc];
+    return {
+      code: 0,
+      stdout: kind === 'read' ? kv[svc] + '\n' : kind === 'attributes' ? '"acct"<blob>="owner"\n' : '',
+    };
+  };
+  return { kv: kv, calls: calls, run: run };
+}
+const starts = (kc) => kc.calls.filter((k) => k !== 'pgrep').length;
+
+test('quota reader: with the hold file kiro-cli and security are started zero times', async function () {
+  const ctx = makeCtx();
+  const flag = path.join(ctx.home, 'hold');
+  config.set(ctx, 'kiro.holdFile', flag);
+  const kc = fakeKeychain('a');
+  const deps = { run: kc.run, fetch: fetchOk, readKeychain: true, platform: 'darwin' };
+  fs.writeFileSync(flag, '');
+  const r = await toolusage.readKiro(ctx, deps);
+  assert.strictEqual(r.state, 'unknown');
+  assert.match(r.reason, /hold file/);
+  assert.ok(!r.reason.includes(flag), 'the reason does not print a path of this machine');
+  assert.strictEqual(starts(kc), 0);
+  fs.unlinkSync(flag);
+  await toolusage.readKiro(ctx, deps);
+  assert.ok(starts(kc) > 0, 'reads again once the hold file is gone');
+});
+
+test('quota reader: after one read without an answer no further one starts, in this or another process', async function () {
+  const ctx = makeCtx();
+  const kc = fakeKeychain('a', (kind) => kind === 'read');
+  const deps = { run: kc.run, fetch: fetchOk, readKeychain: true, platform: 'darwin' };
+  const first = await toolusage.readKiro(ctx, deps);
+  assert.strictEqual(first.state, 'unknown');
+  const n = starts(kc);
+  assert.strictEqual(kc.calls.filter((k) => k === 'read').length, 1);
+  for (let i = 0; i < 3; i++) assert.strictEqual((await toolusage.readKiro(ctx, deps)).state, 'unknown');
+  assert.strictEqual(starts(kc), n, 'zero calls after the unanswered one');
+  const other = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      "import * as h from './src/kirohold.js'; const r = h.begin({ configDir: process.argv[1] }, 'read'); console.log(r.ok);",
+      ctx.configDir,
+    ],
+    { cwd: ROOT, encoding: 'utf8' },
+  );
+  assert.strictEqual(other.stdout.trim(), 'false', other.stderr);
+});
+
+test('the claim: one at a time, kept after a dead process, cleared by an answer or a restart of the machine', function () {
+  const ctx = makeCtx();
+  const a = kirohold.begin(ctx, 'read');
+  assert.strictEqual(a.ok, true);
+  assert.strictEqual(kirohold.begin(ctx, 'read').ok, false);
+  kirohold.end(ctx, 'someone-else', true);
+  assert.strictEqual(kirohold.begin(ctx, 'read').ok, false, "another call's end does not clear it");
+  assert.strictEqual(kirohold.begin(ctx, 'read', { alive: () => false }).ok, false, 'its process died: still no read');
+  assert.strictEqual(kirohold.begin(ctx, 'read', { alive: () => true }, { person: true }).ok, false);
+  kirohold.end(ctx, a.token, true);
+  const b = kirohold.begin(ctx, 'read');
+  assert.strictEqual(b.ok, true);
+  kirohold.end(ctx, b.token, false);
+  assert.match(kirohold.blocked(ctx), /no answer/);
+  assert.strictEqual(kirohold.blocked(ctx, { bootMs: Date.now() + 10 * 60 * 1000 }), null);
+  fs.writeFileSync(kirohold.filePath(ctx), '');
+  assert.match(kirohold.blocked(ctx), /unreadable/, 'a cut file stops reads too');
+});
+
+test('keyflip kiro check: one read, and only an answer lifts the stop', function () {
+  const ctx = makeCtx();
+  const late = fakeKeychain('a', () => true);
+  assert.strictEqual(kiro.checkLogin(ctx, { run: late.run }).readable, false);
+  assert.ok(kirohold.blocked(ctx));
+  assert.strictEqual(kiro.checkLogin(ctx, { run: late.run }).readable, false);
+  assert.ok(kirohold.blocked(ctx));
+  const good = fakeKeychain('a');
+  const r = kiro.checkLogin(ctx, { run: good.run });
+  assert.deepStrictEqual([r.readable, good.calls], [true, ['read']]);
+  assert.ok(!JSON.stringify(r).includes('FAKE'), 'no part of the login in the result');
+  assert.strictEqual(kirohold.blocked(ctx), null);
+});
+
+function twoAccounts(silent) {
+  const ctx = makeCtx();
+  const a = fakeKeychain('a');
+  kiro.captureAccount(ctx, { name: 'a', run: a.run, kiroCli: 'kiro-cli', running: [] });
+  const b = fakeKeychain('b', silent);
+  return { ctx: ctx, b: b, deps: { run: b.run, kiroCli: 'kiro-cli', running: [] } };
+}
+
+test('switch: a login that cannot be read back is never called rolled back, and nothing is retried', function () {
+  // the first read (the old login) answers; after the first write no read answers any more
+  const t = twoAccounts((kind, _svc, calls) => kind === 'read' && calls.includes('add'));
+  assert.throws(
+    () => kiro.switchAccount(t.ctx, 'a', t.deps),
+    (e) =>
+      !/were rolled back/.test(e.message) && /Rollback was incomplete/.test(e.message) && /saved as b/.test(e.message),
+  );
+  assert.strictEqual(t.b.calls.filter((k) => k === 'read').length, 3, 'token, registration, one read-back');
+  assert.ok(kirohold.blocked(t.ctx));
+  const led = fs
+    .readdirSync(t.ctx.configDir, { recursive: true })
+    .map((f) => path.join(t.ctx.configDir, String(f)))
+    .filter((f) => /ledger/.test(f) && fs.statSync(f).isFile())
+    .map((f) => fs.readFileSync(f, 'utf8'))
+    .join('');
+  assert.strictEqual(led.split('rollback-incomplete').length - 1, 1, 'one ledger event');
+  assert.ok(!led.includes('FAKE-'));
+});
+
+test('switch: a failed write is undone and said so only after the old login was read back', function () {
+  let failed = false;
+  const t = twoAccounts();
+  const run = function (cmd, args, input) {
+    if (!failed && args[0] === '-i' && input.includes('FAKE-CID-a')) {
+      failed = true;
+      return { code: 1, stdout: '' };
+    }
+    return t.b.run(cmd, args, input);
+  };
+  assert.throws(() => kiro.switchAccount(t.ctx, 'a', Object.assign({}, t.deps, { run: run })), /were rolled back/);
+  assert.strictEqual(t.b.kv[kiro.CLI_TOKEN_SVC], token('b'));
+  assert.strictEqual(t.b.kv[kiro.CLI_REG_SVC], reg('b'));
+});
+
+test('switch: while a stop stands, or with a login too long for stdin, nothing is deleted', function () {
+  const t = twoAccounts();
+  kirohold.end(t.ctx, kirohold.begin(t.ctx, 'read').token, false);
+  assert.throws(() => kiro.switchAccount(t.ctx, 'a', t.deps), /nothing was changed/);
+  assert.strictEqual(starts(t.b), 0);
+  const u = twoAccounts();
+  u.b.kv[kiro.CLI_REG_SVC] = JSON.stringify({ client_id: 'FAKE', client_secret: 'FAKE-' + 'x'.repeat(4200) });
+  assert.throws(() => kiro.switchAccount(u.ctx, 'a', u.deps), /too long/);
+  assert.ok(!u.b.calls.includes('delete'));
+});
+
+test('a kiro-cli call out of time leaves no waiting child', { skip: !POSIX }, async function () {
+  const ctx = makeCtx();
+  const pidFile = path.join(ctx.home, 'child.pid');
+  const fake = path.join(ctx.home, 'kiro-cli');
+  fs.writeFileSync(fake, '#!/bin/sh\n/bin/sleep 60 &\necho $! > "' + pidFile + '"\nwait\n', { mode: 0o755 });
+  const seen = [];
+  const run = function (cmd, args, input, opts) {
+    seen.push(opts);
+    // through /bin/sh: macOS may hold a program file it has never seen for seconds at its first start
+    return execRun('/bin/sh', [cmd].concat(args), input, Object.assign({}, opts, { timeoutMs: 1500 }));
+  };
+  const deps = { run: run, kiroCli: fake, fetch: fetchOk, readKeychain: true, platform: 'darwin' };
+  const r = await toolusage.readKiro(ctx, deps);
+  assert.strictEqual(seen.length, 1, 'security is not asked after kiro-cli gave no answer');
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  const gone = () => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  for (let i = 0; i < 40 && !gone(); i++) await new Promise((s) => setTimeout(s, 50));
+  const ok = gone();
+  if (!ok) process.kill(pid, 'SIGKILL');
+  assert.ok(ok, 'the child of the timed-out call is gone');
+  assert.strictEqual(r.state, 'unknown');
+});

@@ -178,6 +178,15 @@ const WRAPPER_ALLOWLIST = [
     guardPattern: /dirCopies\(ctx,\s*dir,\s*opts\)/,
     reason: 'dirCopies skips macOS Keychain -w read unless allowKeychainPrompt / KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
   },
+  {
+    file: 'src/accountdir.js',
+    fn: 'prepare',
+    callee: 'dirCopies',
+    count: 1,
+    disposition: 'gated',
+    guardPattern: /dirCopies\(ctx,\s*dir,\s*opts\)/,
+    reason: 'Same gate; keychainKnown says whether the copy was really read, and only then may it be deleted.',
+  },
   // src/agyusage.js
   {
     file: 'src/agyusage.js',
@@ -534,6 +543,22 @@ const WRAPPER_ALLOWLIST = [
   // src/kiro.js
   {
     file: 'src/kiro.js',
+    fn: 'rollbackAll',
+    callee: 'readCliRaw',
+    count: 1,
+    disposition: 'explicit',
+    reason: 'Sub-step of an explicit `kiro switch`: the restored login is read back once, under the one-read claim.',
+  },
+  {
+    file: 'src/kiro.js',
+    fn: 'checkLogin',
+    callee: 'keychainRead',
+    count: 1,
+    disposition: 'explicit',
+    reason: 'Explicit `keyflip kiro check`: one timed read asked for by a person at the Mac, value thrown away.',
+  },
+  {
+    file: 'src/kiro.js',
     fn: 'readCliRaw',
     callee: 'keychainRead',
     count: 2,
@@ -752,7 +777,7 @@ const WRAPPER_ALLOWLIST = [
     callee: 'antigravity.switchTo',
     count: 2,
     disposition: 'explicit',
-    reason: 'Daemon surface switch / rollback configured for Antigravity.',
+    reason: 'Reached only through tickSwitch, which asks hasKeychainConsent first (onTick and afterSwitch).',
   },
   {
     file: 'src/surfacesteps.js',

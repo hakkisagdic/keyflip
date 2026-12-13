@@ -1535,6 +1535,7 @@ export {
   parseWhoami,
   parseUsageLine,
   readCliRaw,
+  checkLogin,
   readIdeRaw,
   ensureHelper,
   listAccounts,
