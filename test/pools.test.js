@@ -1218,6 +1218,21 @@ test('pools: a sign-in error that comes after the deadline is still shown', asyn
   assert.strictEqual(rows[0].used, null);
 });
 
+test("pools: what Claude's own reader says now is never replaced by an older record", async (t) => {
+  const ctx = ctxFor(t);
+  const row = (state, used) => () => [
+    pools.makePool({ source: 'claude', account: 'a', pool: 'weekly', used, state, reason: 'no reading yet' }, NOW),
+  ];
+  const ask = async (reader, more) => {
+    const deps = { nowMs: NOW + 20 * 60000, readers: Object.assign({}, none, { claude: reader }) };
+    return (await pools.readPools(ctx, Object.assign(deps, more))).pools[0];
+  };
+  assert.strictEqual((await ask(row('live', 12), { nowMs: NOW })).used, 12);
+  const now = await ask(row('unknown', null));
+  assert.strictEqual(now.state, 'unknown');
+  assert.strictEqual(now.used, null);
+});
+
 test('pools: a broken record is no record', async (t) => {
   const whole = agyRow()(null, NOW)[0];
   const broken = [[null], [], ['x'], [{}], [Object.assign({}, whole, { used: '12' })], 'x', null];
