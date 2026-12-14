@@ -83,13 +83,25 @@ function fakeState(initial) {
     if (cmd === '/usr/bin/security' && args[0] === 'find-generic-password') {
       const svc = args[args.indexOf('-s') + 1];
       if (!(svc in kv)) return { code: 44, stdout: '', stderr: 'not found' };
+      if (args.indexOf('-w') === -1)
+        return { code: 0, stdout: '    "acct"<blob>="owner"\n    "svce"<blob>="' + svc + '"\n', stderr: '' };
       return { code: 0, stdout: kv[svc] + '\n', stderr: '' };
     }
-    if (cmd === '/fake/kfkc' && args[0] === 'set') {
-      if (failSet && failSet(args[1], input)) return { code: 3, stdout: '', stderr: 'simulated failure' };
-      if (!(args[1] in kv)) return { code: 3, stdout: '', stderr: 'item not found' };
-      kv[args[1]] = input;
-      return { code: 0, stdout: 'set ' + args[1] + ' (' + input.length + ' bytes)\n', stderr: '' };
+    if (cmd === '/usr/bin/security' && args[0] === 'delete-generic-password') {
+      const svc = args[args.indexOf('-s') + 1];
+      if (!(svc in kv)) return { code: 44, stdout: '', stderr: 'not found' };
+      delete kv[svc];
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (cmd === '/usr/bin/security' && args[0] === '-i') {
+      const m = /^add-generic-password -s "([^"]+)" -a "([^"]+)" -w "((?:[^"\\]|\\.)*)"\n$/.exec(input);
+      assert.ok(m, 'one add line on stdin');
+      assert.strictEqual(m[2], 'owner', 'the item keeps its account name');
+      const value = m[3].replace(/\\(.)/g, '$1');
+      if (failSet && failSet(m[1], value)) return { code: 1, stdout: '', stderr: 'simulated failure' };
+      assert.ok(!(m[1] in kv), 'the old item was deleted first');
+      kv[m[1]] = value;
+      return { code: 0, stdout: '', stderr: '' };
     }
     if (cmd === '/fake/kiro-cli') {
       const tok = kv[kiro.CLI_TOKEN_SVC] ? JSON.parse(kv[kiro.CLI_TOKEN_SVC]) : null;
@@ -256,14 +268,15 @@ test('switch writes both surfaces via stdin (never argv) and preserves the outgo
   );
 
   const sets = state.calls.filter(function (c) {
-    return c.cmd === '/fake/kfkc';
+    return c.args[0] === '-i';
   });
   assert.strictEqual(sets.length, 2);
   sets.forEach(function (c) {
-    assert.strictEqual(c.args.length, 2, 'the value must not be an argv element');
-    assert.ok(c.input === a.cliToken || c.input === a.cliReg);
-    assert.ok(c.args.indexOf(a.cliToken) === -1);
-    assert.ok(c.args.indexOf(a.cliReg) === -1);
+    assert.deepStrictEqual(c.args, ['-i'], 'the value must not be an argv element');
+  });
+  state.calls.forEach(function (c) {
+    assert.ok(!/AT-|RT-|CS-/.test(c.args.join(' ')), 'no secret on any command line');
+    assert.notStrictEqual(c.cmd, '/fake/kfkc', 'kfkc never writes the Kiro login');
   });
 
   // The outgoing account was refreshed from the live store before the flip.
@@ -289,7 +302,7 @@ test('switch --dry-run writes nothing and does not spawn kiro-cli', function () 
   const fresh = state.calls.slice(beforeCalls);
   assert.strictEqual(
     fresh.filter(function (c) {
-      return c.cmd === '/fake/kfkc' || c.cmd === '/fake/kiro-cli';
+      return c.args[0] === '-i' || c.args[0] === 'delete-generic-password' || c.cmd === '/fake/kiro-cli';
     }).length,
     0,
   );
@@ -416,7 +429,17 @@ test('status exposes expiries and never token material', function () {
   const fx = fixture('live@example.com');
   seedLive(ctx, state, fx);
   kiro.captureAccount(ctx, depsFor(state));
-  const st = kiro.status(ctx, depsFor(state));
+
+  const callsBeforeStatus = state.calls.length;
+  const stDefault = kiro.status(ctx, depsFor(state, { env: {} }));
+  const defaultSecCalls = state.calls
+    .slice(callsBeforeStatus)
+    .filter((c) => c.cmd === '/usr/bin/security' && Array.isArray(c.args) && c.args.includes('-w'));
+  assert.deepStrictEqual(defaultSecCalls, [], 'default status with injected run must not pass -w');
+  assert.strictEqual(stDefault.live.cli.keychainSkipped, true);
+  assert.strictEqual(stDefault.live.cli.expiresAt, null);
+
+  const st = kiro.status(ctx, depsFor(state, { readKeychain: true }));
   assert.strictEqual(st.live.email, 'live@example.com');
   assert.strictEqual(st.live.cli.expiresAt, '2026-11-01T00:00:00.000Z');
   assert.strictEqual(st.live.ide.hash, fx.hash);

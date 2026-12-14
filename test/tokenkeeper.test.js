@@ -547,14 +547,15 @@ test('8. setProfile throws twice then succeeds -> refreshed; always throws -> pe
       };
     },
   });
-  assert.strictEqual(writeAttempts, 3, 'retried setProfile after 2 failures and succeeded on 3rd');
+  assert.strictEqual(writeAttempts, 4, 'the trial write succeeded on its 3rd try, then the new login was saved');
   assert.strictEqual(out1.results.find((r) => r.account === 'yahoo').status, 'refreshed');
   assert.strictEqual(JSON.parse(ctx.store.getProfile('yahoo')).claudeAiOauth.refreshToken, 'RT-yahoo-saved');
 
-  // Now always throws -> 'persist-failed' + alert
+  // Now the new login can never be saved -> 'persist-failed' + alert
   realSetProfile('yahoo', makeBlob('yahoo-p2', T0 + 10 * 60 * 1000));
   ctx.store.setProfile = function (name, val) {
-    if (name === 'yahoo') throw new Error('Keychain locked permanently');
+    // the trial write of the old login still works (FAB-3890); the new login cannot be saved
+    if (name === 'yahoo' && val.includes('yahoo-lost')) throw new Error('Keychain locked permanently');
     return realSetProfile(name, val);
   };
 

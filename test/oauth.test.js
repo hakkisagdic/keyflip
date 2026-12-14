@@ -94,12 +94,43 @@ test('maybeRefreshProfile reports persist-failed when the rotated blob cannot be
   const ctx = makeCtx();
   ctx.store.setProfile('alice', blobExpiring());
   const realSet = ctx.store.setProfile.bind(ctx.store);
-  ctx.store.setProfile = function () {
-    throw new Error('keychain locked');
+  // the trial write of the old login works, the write of the new one does not
+  const old = ctx.store.getProfile('alice');
+  ctx.store.setProfile = function (name, val) {
+    if (val !== old) throw new Error('keychain locked');
+    return realSet(name, val);
   };
   const r = await oauth.maybeRefreshProfile(ctx, 'alice', { fetch: okFetch([]), nowMs: NOW });
   assert.strictEqual(r.status, 'persist-failed');
   ctx.store.setProfile = realSet;
+});
+
+test('a store that cannot be written: the provider is never asked, the old login stays (FAB-3890)', async function () {
+  for (const broken of ['throws', 'keeps something else']) {
+    const ctx = makeCtx();
+    ctx.store.setProfile('alice', blobExpiring());
+    const old = ctx.store.getProfile('alice');
+    const realGet = ctx.store.getProfile.bind(ctx.store);
+    let writes = 0;
+    ctx.store.setProfile = function () {
+      writes += 1;
+      if (broken === 'throws') throw new Error('keychain locked');
+    };
+    if (broken !== 'throws') ctx.store.getProfile = (n) => (writes ? 'other' : realGet(n));
+    let asked = 0;
+    const r = await oauth.maybeRefreshProfile(ctx, 'alice', {
+      fetch: async function () {
+        asked += 1;
+        throw new Error('must not be called');
+      },
+      nowMs: NOW,
+    });
+    assert.strictEqual(asked, 0);
+    assert.ok(writes > 0);
+    assert.notStrictEqual(r.status, 'refreshed');
+    assert.notStrictEqual(r.status, 'dead', 'a store fault is not a dead login');
+    assert.strictEqual(realGet('alice'), old);
+  }
 });
 
 test('maybeRefreshProfile leaves fresh tokens alone', async function () {
