@@ -96,7 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Split the bundled `keyflip` skill into a short body plus one-level topic references and ship `skills/` in the npm package.** `skills/keyflip/SKILL.md` shrinks from 1,018 lines (83 KB) to under 200 lines / 8 KB (keeping frontmatter, ground rules, consent rules, core status/switch/rate-limit flows, and a routing table) while moving detailed sections verbatim into `skills/keyflip/references/*.md`. Added `"skills/"` to `package.json` `files` so npm installs include the bundled skill.
 
-- `.nvmrc` pins Node 22, the version CI runs.
+- `.nvmrc` pins Node 24: the website (Astro) needs at least 22.23.4 on the 22 line. CI still runs Node 22, and the package still supports Node 20 and later.
 
 ### Added
 
@@ -130,6 +130,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Shadow decision model (`src/kfagent/judge.js`) and `keyflip agent ab` replay harness (`src/kfagent/replay.js`).** Routes `K1`–`K4` decisions via `/v1/chat/completions` (strict JSON-schema enum) or `/v1/systemone` (`laya*` / `clef*`) with per-call timeouts, masked outbound state, deterministic rule fallback, and mode `0600` `<configDir>/agent/shadow.jsonl` logging when `agent.decisionModel` is set (zero calls and zero files when empty). Adds `keyflip agent ab` to replay autoswitch logs plus 20 synthetic `K3` anomalies across arms `A`–`D` (`rule`, `qwen2.5:0.5b`, `laya:multilingual`, `clef`), write `acct-N`-masked mismatches for owner labelling, and evaluate shadow-promotion criteria (`>= 95%` agreement, `p95 <= 2000ms`, owner labels required; no arm leaves shadow automatically).
 
 ### Fixed
+
+- **The wait for Claude to quit ends on time (FAB-4822, `src/platform.js`).** `quitClaude` counted only its own pauses, so slow `osascript` calls could stretch the 20 s wait to minutes. The limit is now the wall clock, every `osascript` call gets the time that is left, no button is pressed after the limit, and a press that timed out is not reported as pressed.
 
 - **The Desktop restart warning waits up to 2 s for Claude Code's session id and never stores a marker without one (FAB-4800, `src/cli.js`, `src/desktopnotice.js`).** `readHookStdinPayload` gave up after 50 ms; under load the id arrived later, so the notice was stored under `default`, one session could be warned twice and a second session falling back to `default` was never warned. It now waits for stdin `end` with a 2,000 ms cap (a terminal still returns at once), and `emitNotice` prints the warning without writing any marker when no id came from `--session-id`, the payload or `CLAUDE_SESSION_ID`. It also drains stdin to its end while keeping only the first 65,536 characters, so a hook input carrying megabytes of tool output neither breaks the writer's pipe nor loses the session id: a trimmed input takes `session_id` and `hook_event_name` only from the part before the first `tool_input` or `tool_response` key, so an id inside tool data is never used.
 
