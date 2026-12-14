@@ -13,6 +13,7 @@ import { makeCtx } from './helpers.js';
 import * as runner from '../src/runner.js';
 import * as ledger from '../src/ledger.js';
 import * as mcp from '../src/mcp.js';
+import * as cli from '../src/cli.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.join(__dirname, '..', 'src');
@@ -657,6 +658,24 @@ describe('instance launch/kill signal safety', function () {
       false,
       'internal switch state must not leak into --json or any structured output',
     );
+  });
+
+  it('R3-2 (CLI): the command hands a quit gate only to the tools the switch gate governs', function () {
+    const ctx = makeCtx();
+    // Every launchable tool is in the switch gate's set, so each gets a gate function.
+    Object.keys(TOOL_ADAPTERS).forEach(function (tool) {
+      assert.equal(typeof cli.instanceGate(tool, ctx, 'acct'), 'function', tool + ' must get a quit gate');
+    });
+    // A tool outside the set gets no gate: launchInstance must never ask (or throw from) one.
+    // Dropping the INSTANCE_TOOLS guard in instanceGate turns these red because a function would be
+    // returned, and gateBeforeQuit would then throw "no switch gate for tool".
+    ['codex', 'Claude', 'claude ', '', '__proto__', 'constructor'].forEach(function (tool) {
+      assert.equal(
+        cli.instanceGate(tool, ctx, 'acct'),
+        undefined,
+        JSON.stringify(tool) + ' is outside the switch gate and must get no gate at all',
+      );
+    });
   });
 
   it('R3-3 (MCP): a refused quit gate is reported as an error, naming the job', async function () {

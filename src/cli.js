@@ -9347,7 +9347,8 @@ function parseDesktopResumeArgs(rest) {
 
 function cmdDesktopResumePending(ctx, rest, parsed) {
   if (!parsed) parsed = parseDesktopResumeArgs(rest);
-  if (parsed.error) return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
+  if (parsed.error)
+    return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
   const r = _desktoprestart.resumePending(ctx, { ack: parsed.acks });
   if (r && r.damaged) return fail('the desktop resume record is damaged; remove desktop-resume.json to start clean');
   if (r && r.error) return fail(r.error);
@@ -21220,9 +21221,7 @@ async function dispatch(ctx, cmd, rest) {
             'claude-desktop',
           );
         }
-        return fail(
-          'usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>',
-        );
+        return fail('usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>');
       case 'sync':
         return cmdSync(ctx, rest);
       case 'group':
@@ -21691,6 +21690,18 @@ async function cmdHandover(ctx, rest) {
   if (res.closeOld) print('  ' + (res.closeOld.closed ? style.ok('✓') : style.warn('⚠')) + ' ' + res.closeOld.reason);
 }
 
+// The quit gate governs only the tools the switch gate knows (INSTANCE_TOOLS). Any other tool has
+// nothing to wait for, so it must get no gate at all rather than a function that would throw when
+// asked. The set is closed on purpose: only an own INSTANCE_TOOLS key passes, so an unknown or
+// prototype-derived name never reaches gateBeforeQuit. Kept as its own function so the guard is
+// exercised by a test without a real process list.
+function instanceGate(tool, ctx, account) {
+  if (!Object.prototype.hasOwnProperty.call(_switchgate.INSTANCE_TOOLS, tool)) return undefined;
+  return function () {
+    return gateBeforeQuit(ctx, tool, account);
+  };
+}
+
 async function cmdInstance(ctx, rest) {
   const sub = rest[0];
   const tool = rest[1];
@@ -21799,13 +21810,7 @@ async function cmdInstance(ctx, rest) {
     try {
       res = await instances.launchInstance(tool, account, {
         alongside: alongside,
-        // Only the tools the switch gate governs get a gate; any other tool would have nothing to
-        // wait for, so it must not be handed one.
-        gate: _switchgate.INSTANCE_TOOLS[tool]
-          ? function () {
-              return gateBeforeQuit(ctx, tool, account);
-            }
-          : undefined,
+        gate: instanceGate(tool, ctx, account),
       });
     } catch (e) {
       wakeAfterReopen(ctx, e.gate);
@@ -22062,6 +22067,7 @@ export {
   formatAutoswitchTickLine,
   cmdAutoswitch,
   cmdFailover,
+  instanceGate,
   switchDesktopLogin,
   consolidateAndReport,
   waitForQuit,
