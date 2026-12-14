@@ -9864,13 +9864,15 @@ async function cmdRecall(ctx, rest) {
 // Kiro, Gemini, Command Code and the foreign adapters through the same shape, and no live store is modified.
 const CONV_USAGE = [
   'usage: keyflip conv [list] [--app claude,codex,kiro,…] [--since 7d] [--cwd <dir>] [--search T] [--account <name>] [--no-subagents] [--limit N] [--json]',
-  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw]',
+  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw] [--images]',
+  '                                     --images finds pictures by a phrase via their Qwen3-VL vectors (needs `conv index --embed-images`)',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
   '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --spaces [--json]   list vector spaces on disk (main and raw layers) with size and coverage',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
+  '       keyflip conv index --embed-images [--duty PCT] [--hold-file PATH] [--max-images N] [--max-run-min N] [--retry-refused]   one Qwen3-VL vector per stored image (loopback endpoint only; default duty 25%)',
   '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
   '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
   '       keyflip conv index --audit-embed-input [--layer main|raw] [--remote] [--sample N] [--json]   count secrets/PII masked and residual/gitleaks hits in embedding input (never prints text)',
@@ -10243,6 +10245,98 @@ async function convEmbedRaw(ctx, rest) {
     },
   });
 }
+// FAB-3638: `conv index --embed-images` gives every stored conversation image one Qwen3-VL vector.
+async function convEmbedImages(ctx, rest) {
+  const duty = convInt(rest, '--duty', 25, 1, 100);
+  if (!duty.ok) throw new Error(duty.error);
+  const maxImages = convInt(rest, '--max-images', null, 1, 100000000);
+  if (!maxImages.ok) throw new Error(maxImages.error);
+  const maxRun = convInt(rest, '--max-run-min', null, 0, 10080);
+  if (!maxRun.ok) throw new Error(maxRun.error);
+  return _convindex.imageRun(ctx, {
+    duty: duty.value,
+    holdFiles: flagVals(rest, '--hold-file'),
+    maxImages: maxImages.value,
+    maxRunMinutes: maxRun.value != null ? maxRun.value : _cfg.get(ctx, 'conv.maxRunMinutes'),
+    retryRefused: rest.indexOf('--retry-refused') !== -1,
+    stopOnSignal: true,
+  });
+}
+function convEmbedImagesText(r) {
+  const lines = [];
+  if (r.busy)
+    return (
+      style.warn('Image embedding is already running') +
+      (r.busyPid ? ' (pid ' + r.busyPid + ')' : '') +
+      ': this run does nothing; wait for it or stop it.'
+    );
+  if (r.error)
+    lines.push((r.reason === 'server' ? style.warn('Image embedding stopped: ') : 'Image embedding: ') + r.error);
+  else
+    lines.push(
+      'Image vectors: ' +
+        r.embedded +
+        ' image(s) embedded in ' +
+        r.requests +
+        ' request(s) · ' +
+        (r.refused ? r.refused + ' refused · ' : '') +
+        r.waiting +
+        ' waiting',
+    );
+  if (r.stopped && !r.error) lines.push(style.dim('  stopped: ' + r.stopped));
+  if (r.secondsPerImage != null)
+    lines.push(
+      style.dim('  ' + r.embedded + ' image(s) this run · ' + r.secondsPerImage + 's per image on the endpoint'),
+    );
+  if (r.message) lines.push(style.dim('  ' + r.message));
+  return lines.join('\n');
+}
+function convImageHitsText(r) {
+  if (!r.ok) {
+    if (r.reason === 'no-image-vectors')
+      return (
+        style.dim('· no image vectors yet') +
+        ' — run `keyflip conv index --embed-images` (stored images: ' +
+        (r.stored || 0) +
+        ').'
+      );
+    return style.warn('Image search failed: ') + (r.reason || 'unknown');
+  }
+  if (!r.hits.length)
+    return (
+      style.dim('No indexed conversation names a matching image') +
+      ' (' +
+      r.scored +
+      ' image(s) scored' +
+      (r.unmatched ? ', ' + r.unmatched + ' named by no conversation' : '') +
+      ').'
+    );
+  const lines = [r.hits.length + ' image(s) of ' + r.scored + ' scored · ' + r.model + ' · ' + r.dims + 'd'];
+  r.hits.forEach(function (h, i) {
+    const px = h.pixels ? h.pixels.w + 'x' + h.pixels.h : 'size unknown';
+    lines.push(i + 1 + '. ' + h.short + '  ' + px + '  score ' + h.score.toFixed(3) + '  ' + h.path);
+    h.conversations.forEach(function (c) {
+      lines.push(
+        style.dim(
+          '   ' +
+            c.id +
+            '  ' +
+            (c.app || '?') +
+            '  ' +
+            convWhen(c.updatedAt) +
+            '  chunk ' +
+            c.chunk +
+            (c.title ? '  ' + convClip(c.title, 60) : ''),
+        ),
+      );
+    });
+    if (h.more) lines.push(style.dim('   +' + h.more + ' more conversation(s)'));
+  });
+  if (r.unmatched)
+    lines.push(style.dim('  ' + r.unmatched + ' image(s) named by no indexed conversation were counted, not shown'));
+  return lines.join('\n');
+}
+
 function convEmbedRawText(r) {
   const lines = [];
   if (r.waiting || r.paused || r.busy || r.reason === 'no-raw-layer') {
@@ -10874,6 +10968,33 @@ async function cmdConv(ctx, rest) {
         );
       }
     } else print('  embeddings: none — `keyflip conv index --embed` turns on semantic/hybrid search');
+    if (st.imageVectors && (st.imageVectors.stored || st.imageVectors.embedded)) {
+      const iv = st.imageVectors;
+      print(
+        '  images: ' +
+          iv.stored +
+          ' stored · ' +
+          iv.embedded +
+          ' embedded · ' +
+          iv.refused +
+          ' refused · ' +
+          iv.waiting +
+          ' waiting · ' +
+          fmtBytes(iv.bytes || 0) +
+          (iv.dims ? ' · ' + iv.model + ' (' + iv.dims + 'd)' : ''),
+      );
+      if (iv.lastRun)
+        print(
+          style.dim(
+            '    last image run ' +
+              convWhen(iv.lastRun.at) +
+              ' ago' +
+              (iv.lastRun.secondsPerImage != null ? ' · ' + iv.lastRun.secondsPerImage + 's/image' : '') +
+              (iv.lastRun.stopped ? ' · stopped: ' + iv.lastRun.stopped : '') +
+              (iv.lastRun.ok === false ? ' · failed' : ''),
+          ),
+        );
+    }
     if (st.embedShards && st.embedShards.length) {
       st.embedShards.forEach(function (sh) {
         print(
@@ -11062,6 +11183,18 @@ async function cmdConv(ctx, rest) {
         );
         return;
       }
+    }
+    if (args.indexOf('--embed-images') !== -1) {
+      let r;
+      try {
+        r = await convEmbedImages(ctx, args);
+      } catch (e) {
+        return fail((e && e.message) || String(e));
+      }
+      if (JSON_MODE) jsonOut(r);
+      else print(convEmbedImagesText(r));
+      if (!r.ok || r.error) process.exitCode = 1;
+      return;
     }
     if (args.indexOf('--embed-raw') !== -1) {
       let r;
@@ -11458,6 +11591,23 @@ async function cmdConv(ctx, rest) {
     const query = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!query) return fail(CONV_USAGE);
     const mode = convMode(args) || 'hybrid';
+    if (sub === 'search' && args.indexOf('--images') !== -1) {
+      let r;
+      try {
+        r = await _convindex.imageSearch(ctx, query, {
+          limit: limit.value,
+          sinceMs: f.sinceMs,
+          account: f.account,
+          apps: f.apps,
+        });
+      } catch (e) {
+        return fail((e && e.message) || String(e));
+      }
+      if (JSON_MODE) return jsonOut(r);
+      print(convImageHitsText(r));
+      if (!r.ok) process.exitCode = 1;
+      return;
+    }
     const st = _convindex.status(ctx);
     const activeSp = (st.spaces || []).find(function (sp) {
       return sp.searchActive;

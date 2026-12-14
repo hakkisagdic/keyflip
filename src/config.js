@@ -507,6 +507,16 @@ SCHEMA['conv.searchSpace'] = {
   default: 'auto',
   help: 'Which vector space answers semantic/hybrid search: auto (most embedded main-layer chunks, ties to legacy), build, or legacy.',
 };
+SCHEMA['conv.imageEmbedUrl'] = {
+  type: 'string',
+  default: 'http://127.0.0.1:11435/api/embed',
+  help: 'Qwen3-VL image embedding endpoint for `conv index --embed-images` and `conv search --images`. Must be loopback; images are never sent off this machine.',
+};
+SCHEMA['conv.imageEmbedModel'] = {
+  type: 'string',
+  default: 'Qwen/Qwen3-VL-Embedding-8B',
+  help: 'Image embedding model id for `conv index --embed-images` (the vector space is keyed by it and the vector size).',
+};
 SCHEMA['conv.queryInstruction'] = {
   type: 'string',
   default: '',

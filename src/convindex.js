@@ -39,6 +39,7 @@ import * as _convscrub from './convscrub.js';
 import * as _convraw from './convraw.js';
 import * as _gzlines from './gzlines.js';
 import * as _ledger from './ledger.js';
+import * as _imagevec from './convimagevec.js';
 import { pidAlive } from './pid.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -8425,6 +8426,23 @@ async function rescrub(ctx, opts) {
   }
 }
 
+// Image-vector status is its own small store; a broken one must never make `conv status` fail.
+function imageVectorStatus(ctx) {
+  try {
+    return _imagevec.status(ctx);
+  } catch (e) {
+    return {
+      exists: false,
+      stored: 0,
+      embedded: 0,
+      refused: 0,
+      waiting: 0,
+      bytes: 0,
+      error: (e && e.message) || String(e),
+    };
+  }
+}
+
 function status(ctx, opts) {
   const clockMs =
     opts && typeof opts.clock === 'function'
@@ -8465,6 +8483,7 @@ function status(ctx, opts) {
       profanityModel: profanityModel,
       profanityMasked: 0,
       profanityModelMasked: 0,
+      imageVectors: imageVectorStatus(ctx),
     };
   const activeSpace = buildSpaceOf(ctx, opts);
   const chosenSearch = resolveSearchSpace(ctx, opts);
@@ -8568,6 +8587,7 @@ function status(ctx, opts) {
     rescrub: pendingRescrub,
     scan: scan,
     raw: rawStatus(ctx, activeSpace, chosenSearch),
+    imageVectors: imageVectorStatus(ctx),
   };
 }
 
@@ -9793,6 +9813,14 @@ async function auditEmbedInput(ctx, opts) {
 }
 
 const maskConvOutput = _convmask.maskConvOutput;
+const imageRun = _imagevec.run;
+const imageSearch = _imagevec.search;
+const imageBuildRefs = _imagevec.buildRefs;
+const imageRefsPath = _imagevec.refsPath;
+const imageValidateUrl = _imagevec.validateUrl;
+const IMAGE_DEFAULT_URL = _imagevec.DEFAULT_URL;
+const IMAGE_DEFAULT_MODEL = _imagevec.DEFAULT_MODEL;
+const IMAGE_SEARCH_INSTRUCTION = _imagevec.SEARCH_INSTRUCTION;
 
 export {
   metaPieces,
@@ -9888,4 +9916,13 @@ export {
   SAME_SPACE_MEDIAN_MIN,
   SAME_SPACE_MIN_COSINE,
   SAME_SPACE_SAMPLE_MAX,
+  imageRun,
+  imageSearch,
+  imageVectorStatus as imageStatus,
+  imageBuildRefs,
+  imageRefsPath,
+  imageValidateUrl,
+  IMAGE_DEFAULT_URL,
+  IMAGE_DEFAULT_MODEL,
+  IMAGE_SEARCH_INSTRUCTION,
 };
