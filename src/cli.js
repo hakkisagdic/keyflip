@@ -9347,8 +9347,7 @@ function parseDesktopResumeArgs(rest) {
 
 function cmdDesktopResumePending(ctx, rest, parsed) {
   if (!parsed) parsed = parseDesktopResumeArgs(rest);
-  if (parsed.error)
-    return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
+  if (parsed.error) return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
   const r = _desktoprestart.resumePending(ctx, { ack: parsed.acks });
   if (r && r.damaged) return fail('the desktop resume record is damaged; remove desktop-resume.json to start clean');
   if (r && r.error) return fail(r.error);
@@ -9864,7 +9863,7 @@ async function cmdRecall(ctx, rest) {
 // Kiro, Gemini, Command Code and the foreign adapters through the same shape, and no live store is modified.
 const CONV_USAGE = [
   'usage: keyflip conv [list] [--app claude,codex,kiro,…] [--since 7d] [--cwd <dir>] [--search T] [--account <name>] [--no-subagents] [--limit N] [--json]',
-  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw]',
+  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw]',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
   '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
@@ -10103,7 +10102,7 @@ function convPrintHits(query, r, limit) {
   });
   if (r.collapsed)
     print(style.dim('· ' + r.collapsed + ' duplicate chunk(s) folded into the hits above (forked/resumed sessions).'));
-  // `no-vectors` was already announced before the search (hybrid fallback); don't repeat it.
+  // `no-vectors` was already announced, or means that the filters keep no embedded conversation; don't repeat it.
   if (r.semanticError && r.semanticError !== 'no-vectors')
     print(style.warn('·') + ' vectors unavailable (' + r.semanticError + ') — lexical ranking only.');
   if (limit && r.hits.length >= limit)
@@ -10282,6 +10281,7 @@ function convEmbedRawText(r) {
   }
   const refLine = convEmbedRefusedLine(r.embedRefused);
   if (refLine) lines.push(refLine);
+  for (const w of r.warnings || []) if (w.app === 'rescrub') lines.push(style.warn('  ' + w.error));
   return lines.join('\n');
 }
 function convEmbedRefusedLine(embedRefused) {
@@ -11458,56 +11458,42 @@ async function cmdConv(ctx, rest) {
     const query = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!query) return fail(CONV_USAGE);
     const mode = convMode(args) || 'hybrid';
-    const st = _convindex.status(ctx);
-    const activeSp = (st.spaces || []).find(function (sp) {
-      return sp.searchActive;
-    });
-    const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
-    if (!st.exists) {
+    if (!_convindex.hasIndex(ctx)) {
       print(style.dim('· no index yet — building it once before searching.'));
       try {
         await convBuild(ctx, args, false);
       } catch (e) {
         return fail((e && e.message) || String(e));
       }
-    } else if ((mode === 'semantic' || mode === 'hybrid') && !activeVecChunks) {
+    }
+    const noVectors = function (st) {
       if (st.staleVectorChunks) {
         const targetModel = (st.embedding && st.embedding.model) || 'bge-m3';
         const bgRunning = st.backgroundEmbed && st.backgroundEmbed.running;
         const actionHint = bgRunning
           ? ' — background migration is running (pid ' + st.backgroundEmbed.pid + ')'
           : ' — run `ollama pull ' + targetModel + ' && keyflip conv index --embed --background` to migrate vectors';
-        if (mode === 'semantic')
-          return fail(
-            'embedding model changed (' +
-              (st.staleModel || 'old') +
-              ' -> ' +
-              targetModel +
-              ')' +
-              actionHint +
-              '; use --hybrid or --lexical while migration runs.',
-          );
-        print(
-          style.warn('·') +
-            ' embedding model changed (' +
-            (st.staleModel || 'old') +
-            ' -> ' +
-            targetModel +
-            ')' +
-            actionHint +
+        const msg =
+          'embedding model changed (' +
+          (st.staleModel || 'old') +
+          ' -> ' +
+          targetModel +
+          ')' +
+          actionHint +
+          '; use --hybrid or --lexical while migration runs.';
+        return {
+          fail: msg,
+          warn: msg.replace(
+            '; use --hybrid or --lexical while migration runs.',
             '; hybrid ranks lexically until vectors are migrated.',
-        );
-      } else {
-        if (mode === 'semantic')
-          return fail(
-            'no embeddings yet — run `keyflip conv index --embed` (local Ollama by default), or use --lexical.',
-          );
-        print(
-          style.warn('·') +
-            ' no embeddings yet — hybrid falls back to lexical (`keyflip conv index --embed` fixes it).',
-        );
+          ),
+        };
       }
-    }
+      return {
+        fail: 'no embeddings yet — run `keyflip conv index --embed` (local Ollama by default), or use --lexical.',
+        warn: 'no embeddings yet — hybrid falls back to lexical (`keyflip conv index --embed` fixes it).',
+      };
+    };
     const qopts = {
       mode: mode,
       apps: f.apps,
@@ -11520,12 +11506,27 @@ async function cmdConv(ctx, rest) {
       hasImage: args.indexOf('--has-image') !== -1,
       // FAB-2914 D2: also search the raw layer (tool inputs/outputs, thinking, cut text); hits name their layer.
       raw: args.indexOf('--raw') !== -1,
+      // FAB-4937: skip the sign-bit prefilter and score every vector (the old, slower exact path).
+      exact: args.indexOf('--exact') !== -1,
     };
     let r;
     try {
       r = await _convindex.search(ctx, query, qopts);
     } catch (e) {
       return fail('search failed: ' + ((e && e.message) || String(e)));
+    }
+    if ((!r.ok && r.reason === 'no-vectors') || r.semanticError === 'no-vectors') {
+      // The same answer comes back when there are embeddings, only none for a conversation these filters keep.
+      const st = _convindex.status(ctx);
+      const activeSp = (st.spaces || []).find((sp) => sp.searchActive);
+      if (activeSp ? activeSp.embeddedChunks : st.vectorChunks) {
+        if (!r.ok)
+          return fail('no conversation with embeddings matches these filters; drop a filter or use --lexical.');
+      } else {
+        const note = noVectors(st);
+        if (!r.ok) return fail(note.fail);
+        print(style.warn('·') + ' ' + note.warn);
+      }
     }
     if (!r.ok) {
       if (r.reason === 'no-index') return fail('no index yet — run `keyflip conv index` first.');
@@ -11556,6 +11557,9 @@ async function cmdConv(ctx, rest) {
           hits: r.hits || [],
           context: pack,
           masked: packStats.masked,
+          scan: r.scan || null,
+          vectors: r.vectors || 0,
+          ms: r.ms || null,
         });
       }
       process.stdout.write(pack.slice(-1) === '\n' ? pack : pack + '\n');
@@ -11571,6 +11575,9 @@ async function cmdConv(ctx, rest) {
         masked: r.masked || 0,
         coverage: r.semanticCoverage || r.coverage || null,
         semanticError: r.semanticError || null,
+        scan: r.scan || null,
+        vectors: r.vectors || 0,
+        ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
       });
     if (!r.hits.length) return print('No conversation matched "' + query + '".');
@@ -11795,7 +11802,16 @@ async function cmdConv(ctx, rest) {
     } catch (e) {
       return convFailLoad(e);
     }
-    if (JSON_MODE) return jsonOut(res);
+    // The conversation is out of the index, but something of it is still on disk: say which file, exit 1.
+    const left = res.leftOnDisk || [];
+    const sayLeft = function () {
+      for (const l of left) print(style.err('❌ ') + _convindex.leftOnDiskText(l, 'the forgotten conversation'));
+      if (left.length) process.exitCode = 1;
+    };
+    if (JSON_MODE) {
+      sayLeft();
+      return jsonOut(res);
+    }
     const what = res.id + ' · ' + (res.title || '') + ' (' + res.files.join(', ') + ')';
     if (!confirm) {
       print('Would remove from the index: ' + what);
@@ -11803,6 +11819,7 @@ async function cmdConv(ctx, rest) {
       return;
     }
     print(style.ok('✅') + ' removed from the index: ' + what);
+    sayLeft();
     return;
   }
 
@@ -21221,7 +21238,9 @@ async function dispatch(ctx, cmd, rest) {
             'claude-desktop',
           );
         }
-        return fail('usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>');
+        return fail(
+          'usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>',
+        );
       case 'sync':
         return cmdSync(ctx, rest);
       case 'group':
