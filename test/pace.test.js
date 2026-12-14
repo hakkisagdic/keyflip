@@ -312,6 +312,7 @@ test('agent: the loop still renews and reads when the model cannot be reached', 
   let synced = 0;
   const deps = {
     nowMs: NOW,
+    tools: async () => [], // the real adapters would ask kiro-cli who is signed in
     health: async function () {
       return { rows: [{ status: 'ok' }, { status: 'needs-human' }], notices: [] };
     },
@@ -496,6 +497,7 @@ test('keyflip state carries the agent last tick', async function () {
     syncBack: () => [],
     syncForward: () => [],
     jobs: async () => [],
+    tools: async () => [],
     pace: async (c) => pace.pace(c, acceptanceDeps()),
     useModel: false,
   });
@@ -639,6 +641,7 @@ test('review: the agent saves job-renewed logins before it renews, and renews be
     renew: async (c, o) => (order.push('renew'), assert.strictEqual(o.app, false), { renewals: [] }),
     syncForward: () => order.push('forward'),
     jobs: async () => [],
+    tools: async () => [],
     pace: async (c) => pace.pace(c, acceptanceDeps()),
     useModel: false,
   });
