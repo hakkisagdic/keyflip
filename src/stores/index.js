@@ -34,6 +34,13 @@ class HybridStore {
           };
     this.type = 'keychain';
   }
+  // A view for a caller with a time budget (see KeychainStore.limitedReads). A read that such a budget cut short is no
+  // proof of a broken Keychain: the view keeps its faults to itself.
+  limitedReads(leftMs) {
+    const view = Object.create(this);
+    if (typeof this.kc.limitedReads === 'function') view.kc = this.kc.limitedReads(leftMs);
+    return view;
+  }
   // True while the Keychain is being skipped after a fault (read-only; set by _fault).
   get fallback() {
     return this.fallbackUntil > 0 && this.now() < this.fallbackUntil;

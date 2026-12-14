@@ -2016,6 +2016,11 @@ const TOOLS = [
           description:
             'Score every vector exactly instead of the sign-bit prefilter. Slower, but useful to confirm a ranking. Default false.',
         },
+        images: {
+          type: 'boolean',
+          description:
+            'Find pictures by a phrase: ranks the stored conversation images by their local Qwen3-VL vectors and names the conversations and chunks that held each one. Needs `keyflip conv index --embed-images`; never reads image bytes into the result. Default false.',
+        },
       },
       required: ['query'],
       additionalProperties: false,
@@ -2024,6 +2029,53 @@ const TOOLS = [
     run: async function (ctx, args) {
       const q = String(args.query || '').trim();
       if (!q) throw new Error('query is required');
+      if (args.images === true) {
+        if (args.raw === true)
+          throw new Error(
+            'images: true is a phrase over image vectors; it does not search the raw layer. Drop raw (or drop images and search text).',
+          );
+        const fi = convFilters(args);
+        const ir = await _convindex.imageSearch(ctx, q, {
+          limit: Math.max(1, Math.min(100, Number(args.limit) || 10)),
+          sinceMs: fi.sinceMs,
+          account: fi.account,
+          apps: fi.apps,
+          cwd: fi.cwd,
+        });
+        if (!ir.ok) {
+          if (ir.reason === 'no-image-vectors')
+            throw new Error(
+              'no image vectors yet: ask the user, then run `keyflip conv index --embed-images` (it never builds vectors on its own)',
+            );
+          throw new Error('image search failed: ' + (ir.reason || 'unknown'));
+        }
+        return {
+          mode: 'images',
+          space: ir.space,
+          model: ir.model,
+          dims: ir.dims,
+          count: ir.hits.length,
+          scored: ir.scored,
+          unmatched: ir.unmatched,
+          filtered: ir.filtered,
+          stored: ir.stored,
+          hits: ir.hits.map(function (h) {
+            return {
+              hash: h.short,
+              path: h.path,
+              ext: h.ext,
+              pixels: h.pixels,
+              score: Math.round(h.score * 1000) / 1000,
+              conversations: h.conversations,
+              more: h.more,
+            };
+          }),
+          hints: {
+            read: 'keyflip_conv_show { id }',
+            context: 'keyflip_conv_context { query } for a ready-to-paste RAG block',
+          },
+        };
+      }
       const mode = ['lexical', 'semantic', 'hybrid'].indexOf(args.mode) !== -1 ? args.mode : 'hybrid';
       const st = _convindex.status(ctx);
       if (!st.exists) {

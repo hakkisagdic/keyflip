@@ -47,12 +47,24 @@ class KeychainStore {
     return this.keychainPath ? [this.keychainPath] : [];
   }
 
+  // The same store for a caller with a time budget: no read outlasts what `leftMs()` says is left of it.
+  limitedReads(leftMs) {
+    const view = Object.create(this);
+    view._leftMs = leftMs;
+    return view;
+  }
+
+  _readLimit() {
+    return this._leftMs ? Math.min(TIMEOUT_MS, Math.floor(this._leftMs())) : TIMEOUT_MS;
+  }
+
   _read(service) {
     const args = ['find-generic-password', '-s', service, '-a', this.account, '-w'].concat(this._tail());
-    let r = this.run(SECURITY, args, undefined, { timeoutMs: TIMEOUT_MS });
+    let r = this.run(SECURITY, args, undefined, { timeoutMs: Math.max(1, this._readLimit()) });
     // A timeout on a busy machine is usually securityd queueing, not a locked keychain: ask once more
     // before calling the read failed (a locked keychain or a refused ACL answers at once, not slowly).
-    if (r.code !== 0 && r.timedOut) r = this.run(SECURITY, args, undefined, { timeoutMs: TIMEOUT_MS });
+    if (r.code !== 0 && r.timedOut && this._readLimit() > 0)
+      r = this.run(SECURITY, args, undefined, { timeoutMs: this._readLimit() });
     if (r.code === 0) return registerSecret(r.stdout.replace(/\r?\n$/, ''));
     if (r.code === NOT_FOUND) return null;
     throw keychainError('read of "' + service + '"', r);

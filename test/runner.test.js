@@ -277,7 +277,8 @@ test(
     assert.strictEqual(ended.signal, null);
     assert.strictEqual(ended.exitUnknown, undefined);
     assert.strictEqual(runnercli.exitCodeOf(ended), 143, 'wait reports 128 + SIGTERM');
-    assert.strictEqual(fs.existsSync(ended.exitFile), false, 'exit file is removed after finish');
+    // The other process writes the record first and removes the file right after, so wait for it.
+    await until(() => !fs.existsSync(ended.exitFile), 20000, 'the exit file to be removed after finish');
     await until(() => jobKinds(ctx, job.id).includes('job.exit'), 20000, 'the adopted job.exit event');
     assert.deepStrictEqual(jobKinds(ctx, job.id), ['job.start', 'job.stop', 'job.exit']);
     await stopRunner(b);
