@@ -494,3 +494,358 @@ test('paid checkout.session.completed then async_payment_succeeded for the same 
   assert.ok(h.issuer.ledger.has('cs_once_1'));
   assert.strictEqual(delivered.n, 1, 'delivery runs on the first issue only');
 });
+
+// ---- delivery must succeed before an order is recorded (FAB-943) -------------
+
+function purchaseBody(orderId) {
+  return JSON.stringify({ type: 'purchase', email: 'buyer@x.io', product: 'plan-pro', orderId: orderId });
+}
+
+function purchase(h, port, orderId) {
+  const body = purchaseBody(orderId);
+  return request(port, 'POST', '/webhook/stub', body, { 'x-stub-signature': hmacHex(h.secret, body) });
+}
+
+function sleep(ms) {
+  return new Promise(function (resolve) {
+    setTimeout(resolve, ms);
+  });
+}
+
+test('a delivery that throws answers 502 and the retry issues', async function (t) {
+  const calls = { n: 0 };
+  const h = buildHarness({
+    deps: {
+      deliverLicense: function () {
+        calls.n++;
+        if (calls.n === 1) throw new Error('FAKE delivery down');
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    h.issuer.server.close();
+  });
+
+  const first = await purchase(h, port, 'ord_deliv_throw');
+  assert.strictEqual(first.status, 502);
+  assert.deepStrictEqual(first.json, { error: 'delivery failed' });
+  assert.strictEqual(h.issuer.ledger.has('ord_deliv_throw'), false, 'a failed delivery must not enter the ledger');
+
+  const second = await purchase(h, port, 'ord_deliv_throw');
+  assert.strictEqual(second.status, 200);
+  assert.deepStrictEqual(second.json, { issued: true, tier: 'pro' });
+  assert.strictEqual(calls.n, 2);
+  assert.strictEqual(h.state.mintCount, 2);
+
+  const third = await purchase(h, port, 'ord_deliv_throw');
+  assert.strictEqual(third.status, 200);
+  assert.strictEqual(third.json.idempotent, true);
+  assert.strictEqual(calls.n, 2, 'a delivered order is not delivered again');
+});
+
+test('a delivery that rejects behaves like a throw', async function (t) {
+  const h = buildHarness({
+    deps: {
+      deliverLicense: function () {
+        return Promise.reject(new Error('FAKE smtp down'));
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    h.issuer.server.close();
+  });
+
+  const res = await purchase(h, port, 'ord_deliv_reject');
+  assert.strictEqual(res.status, 502);
+  assert.deepStrictEqual(res.json, { error: 'delivery failed' });
+  assert.strictEqual(h.issuer.ledger.has('ord_deliv_reject'), false);
+});
+
+test('a delivery that never finishes times out to 502', async function (t) {
+  const state = { mode: 'hang' };
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 50,
+      deliverLicense: function () {
+        if (state.mode === 'hang') return new Promise(function () {});
+        return undefined;
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    h.issuer.server.close();
+  });
+
+  const first = await purchase(h, port, 'ord_deliv_hang');
+  assert.strictEqual(first.status, 502);
+  assert.deepStrictEqual(first.json, { error: 'delivery failed' });
+  assert.strictEqual(h.issuer.ledger.size, 0);
+
+  state.mode = 'ok';
+  const second = await purchase(h, port, 'ord_deliv_hang');
+  assert.strictEqual(second.status, 200);
+  assert.deepStrictEqual(second.json, { issued: true, tier: 'pro' });
+});
+
+test('a late rejection after the timeout is silent', async function (t) {
+  const logs = [];
+  const unhandled = [];
+  const onUnhandled = function (reason) {
+    unhandled.push(reason);
+  };
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 20,
+      log: function (obj) {
+        logs.push(obj);
+      },
+      deliverLicense: function (record, token) {
+        return new Promise(function (resolve, reject) {
+          setTimeout(function () {
+            reject(new Error('FAKE ' + token));
+          }, 100);
+        });
+      },
+    },
+  });
+  process.on('unhandledRejection', onUnhandled);
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    process.removeListener('unhandledRejection', onUnhandled);
+    h.issuer.server.close();
+  });
+
+  const res = await purchase(h, port, 'ord_deliv_late');
+  assert.strictEqual(res.status, 502);
+  await sleep(250);
+  assert.strictEqual(unhandled.length, 0, 'a late rejection must be handled');
+  const logText = JSON.stringify(logs);
+  assert.ok(h.state.lastToken, 'a token was minted');
+  assert.strictEqual(logText.indexOf(h.state.lastToken), -1, 'the log must not hold the token');
+  assert.strictEqual(logText.indexOf('FAKE '), -1, 'the log must not hold the delivery error');
+});
+
+test('the ledger file never holds a failed order', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-deliv-'));
+  const ledgerFile = path.join(dir, 'ledger.json');
+  t.after(function () {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const h1 = buildHarness({
+    ledgerFile: ledgerFile,
+    deps: {
+      deliverLicense: function () {
+        throw new Error('FAKE delivery down');
+      },
+    },
+  });
+  const port1 = await listen(h1.issuer.server);
+  t.after(function () {
+    h1.issuer.server.close();
+  });
+
+  const r1 = await purchase(h1, port1, 'ord_deliv_file');
+  assert.strictEqual(r1.status, 502);
+  if (fs.existsSync(ledgerFile)) {
+    const rows = JSON.parse(fs.readFileSync(ledgerFile, 'utf8'));
+    assert.ok(
+      !rows.some(function (r) {
+        return r.orderId === 'ord_deliv_file';
+      }),
+      'a failed order must not be persisted',
+    );
+  }
+
+  const h2 = buildHarness({ ledgerFile: ledgerFile });
+  const port2 = await listen(h2.issuer.server);
+  t.after(function () {
+    h2.issuer.server.close();
+  });
+  const r2 = await purchase(h2, port2, 'ord_deliv_file');
+  assert.strictEqual(r2.status, 200);
+  assert.deepStrictEqual(r2.json, { issued: true, tier: 'pro' });
+});
+
+test('the failed delivery is named without the token', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-deliv-'));
+  const ledgerFile = path.join(dir, 'ledger.json');
+  const events = new EventLog({ file: path.join(dir, 'events.jsonl') });
+  const logs = [];
+  const h = buildHarness({
+    ledgerFile: ledgerFile,
+    deps: {
+      events: events,
+      log: function (obj) {
+        logs.push(obj);
+      },
+      deliverLicense: function (record, token) {
+        throw new Error('FAKE ' + token);
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    h.issuer.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const res = await purchase(h, port, 'ord_deliv_named');
+  assert.strictEqual(res.status, 502);
+
+  const recent = events.recent(10);
+  const failed = recent.filter(function (e) {
+    return e.event === 'license.delivery_failed' && e.orderId === 'ord_deliv_named';
+  });
+  assert.strictEqual(failed.length, 1, 'one license.delivery_failed row');
+  assert.strictEqual(
+    recent.filter(function (e) {
+      return e.event === 'license.issued';
+    }).length,
+    0,
+    'no license.issued row for a failed delivery',
+  );
+
+  assert.ok(h.state.lastToken, 'a token was minted');
+  const ledgerText = fs.existsSync(ledgerFile) ? fs.readFileSync(ledgerFile, 'utf8') : '';
+  const surfaces = [JSON.stringify(recent), res.raw, JSON.stringify(logs), ledgerText];
+  surfaces.forEach(function (text) {
+    assert.strictEqual(text.indexOf(h.state.lastToken), -1, 'no surface may hold the token');
+    assert.strictEqual(text.indexOf('FAKE '), -1, 'no surface may hold the delivery error');
+  });
+});
+
+test('a second webhook while delivery runs answers 503', async function (t) {
+  const calls = { n: 0 };
+  let release;
+  const gate = new Promise(function (resolve) {
+    release = resolve;
+  });
+  let signalCalled;
+  const called = new Promise(function (resolve) {
+    signalCalled = resolve;
+  });
+  const h = buildHarness({
+    deps: {
+      deliverLicense: function () {
+        calls.n++;
+        signalCalled();
+        return gate;
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    h.issuer.server.close();
+  });
+
+  const p1 = purchase(h, port, 'ord_deliv_busy');
+  await called;
+  const second = await purchase(h, port, 'ord_deliv_busy');
+  assert.strictEqual(second.status, 503);
+  assert.deepStrictEqual(second.json, { error: 'delivery in progress' });
+  assert.strictEqual(h.state.mintCount, 1);
+
+  release();
+  const first = await p1;
+  assert.strictEqual(first.status, 200);
+  assert.deepStrictEqual(first.json, { issued: true, tier: 'pro' });
+
+  const third = await purchase(h, port, 'ord_deliv_busy');
+  assert.strictEqual(third.status, 200);
+  assert.strictEqual(third.json.idempotent, true);
+  assert.strictEqual(calls.n, 1);
+});
+
+test('the provider hangs up mid-delivery', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-deliv-'));
+  const events = new EventLog({ file: path.join(dir, 'events.jsonl') });
+  let release;
+  const gate = new Promise(function (resolve) {
+    release = resolve;
+  });
+  let signalCalled;
+  const called = new Promise(function (resolve) {
+    signalCalled = resolve;
+  });
+  const h = buildHarness({
+    deps: {
+      events: events,
+      deliverLicense: function () {
+        signalCalled();
+        return gate;
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    h.issuer.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const body = Buffer.from(purchaseBody('ord_deliv_hangup'));
+  const req = http.request({
+    host: '127.0.0.1',
+    port: port,
+    method: 'POST',
+    path: '/webhook/stub',
+    headers: { 'content-length': body.length, 'x-stub-signature': hmacHex(h.secret, body) },
+  });
+  req.on('error', function () {});
+  req.write(body);
+  req.end();
+
+  await called;
+  req.destroy();
+  await sleep(20);
+  release();
+
+  let seen = false;
+  for (let i = 0; i < 50 && !seen; i++) {
+    seen =
+      h.issuer.ledger.has('ord_deliv_hangup') &&
+      events.recent(10).some(function (e) {
+        return e.event === 'license.issued' && e.orderId === 'ord_deliv_hangup';
+      });
+    if (!seen) await sleep(20);
+  }
+  assert.ok(seen, 'the delivered order is recorded although the provider hung up');
+});
+
+test('a ledger write error after a good delivery still answers 200', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-deliv-'));
+  const plainFile = path.join(dir, 'not-a-dir');
+  fs.writeFileSync(plainFile, 'x');
+  const ledgerFile = path.join(plainFile, 'sub', 'ledger.json');
+  const logs = [];
+  const h = buildHarness({
+    ledgerFile: ledgerFile,
+    deps: {
+      log: function (obj) {
+        logs.push(obj);
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    h.issuer.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const first = await purchase(h, port, 'ord_deliv_nowrite');
+  assert.strictEqual(first.status, 200);
+  assert.deepStrictEqual(first.json, { issued: true, tier: 'pro' });
+  assert.ok(
+    logs.some(function (l) {
+      return l.reason === 'ledger-not-persisted';
+    }),
+    'the failed ledger write is logged',
+  );
+
+  const replay = await purchase(h, port, 'ord_deliv_nowrite');
+  assert.strictEqual(replay.status, 200);
+  assert.strictEqual(replay.json.idempotent, true);
+});
