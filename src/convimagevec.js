@@ -925,12 +925,16 @@ async function runLocked(ctx, opts) {
 
   const imageDir = _images.storeDir(ctx.configDir);
   const stored = _images.storeList(imageDir).sort((a, b) => b.mtimeMs - a.mtimeMs || (a.hash < b.hash ? 1 : -1));
+  const onlyHashes = opts.onlyHashes instanceof Set ? opts.onlyHashes : null;
+  const selected = onlyHashes ? stored.filter((img) => onlyHashes.has(img.hash)) : stored;
+  const storedHashes = onlyHashes ? new Set(stored.map((img) => img.hash)) : null;
+  const notStored = onlyHashes ? Array.from(onlyHashes).filter((hash) => !storedHashes.has(hash)).length : 0;
   let space = resolveSpace(ctx, opts.model, 0);
   let store = space ? openStore(ctx, space, { repair: true }) : null;
 
   const globalRef = globalRefused(ctx);
   const pending = [];
-  for (const img of stored) {
+  for (const img of selected) {
     if (store && store.hashes.has(img.hash)) continue;
     if (!opts.retryRefused && (globalRef.has(img.hash) || (store && store.refused.has(img.hash)))) continue;
     pending.push(img);
@@ -943,6 +947,7 @@ async function runLocked(ctx, opts) {
     busy: false,
     startedAt: startedAt,
     stored: stored.length,
+    notStored: notStored,
     waiting: pending.length,
     embedded: 0,
     refused: 0,
@@ -967,7 +972,13 @@ async function runLocked(ctx, opts) {
   if (!work.length) {
     report.finishedAt = new Date().toISOString();
     report.secondsPerImage = null;
-    report.message = stored.length ? 'every stored image is already embedded' : 'the image store is empty';
+    report.message = onlyHashes
+      ? selected.length
+        ? 'every selected stored image is already embedded'
+        : 'none of the listed hashes are stored'
+      : stored.length
+        ? 'every stored image is already embedded'
+        : 'the image store is empty';
     saveLastRun(ctx, report);
     guard.remove();
     return report;

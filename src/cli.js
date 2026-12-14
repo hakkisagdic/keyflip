@@ -9872,7 +9872,7 @@ const CONV_USAGE = [
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --spaces [--json]   list vector spaces on disk (main and raw layers) with size and coverage',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
-  '       keyflip conv index --embed-images [--duty PCT] [--hold-file PATH] [--max-images N] [--max-run-min N] [--retry-refused]   one Qwen3-VL vector per stored image (loopback endpoint only; default duty 25%)',
+  '       keyflip conv index --embed-images [--only-hashes FILE] [--duty PCT] [--hold-file PATH] [--max-images N] [--max-run-min N] [--retry-refused]   one Qwen3-VL vector per stored image (or listed hashes only; loopback endpoint only; default duty 25%)',
   '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
   '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
   '       keyflip conv index --audit-embed-input [--layer main|raw] [--remote] [--sample N] [--json]   count secrets/PII masked and residual/gitleaks hits in embedding input (never prints text)',
@@ -10246,6 +10246,26 @@ async function convEmbedRaw(ctx, rest) {
   });
 }
 // FAB-3638: `conv index --embed-images` gives every stored conversation image one Qwen3-VL vector.
+function convOnlyImageHashes(rest) {
+  const files = flagVals(rest, '--only-hashes');
+  if (!files.length) return null;
+  if (files.length !== 1) throw new Error('--only-hashes accepts exactly one file');
+  let text;
+  try {
+    text = fs.readFileSync(files[0], 'utf8');
+  } catch (e) {
+    throw new Error('cannot read --only-hashes ' + files[0] + ': ' + ((e && e.message) || String(e)));
+  }
+  const hashes = new Set();
+  for (const [i, raw] of text.split(/\r?\n/).entries()) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (!/^[0-9a-fA-F]{64}$/.test(line))
+      throw new Error('--only-hashes ' + files[0] + ' line ' + (i + 1) + ' must be one full SHA-256 hash');
+    hashes.add(line.toLowerCase());
+  }
+  return hashes;
+}
 async function convEmbedImages(ctx, rest) {
   const duty = convInt(rest, '--duty', 25, 1, 100);
   if (!duty.ok) throw new Error(duty.error);
@@ -10254,9 +10274,11 @@ async function convEmbedImages(ctx, rest) {
   const maxRun = convInt(rest, '--max-run-min', null, 0, 10080);
   if (!maxRun.ok) throw new Error(maxRun.error);
   const holdFiles = flagVals(rest, '--hold-file');
+  const onlyHashes = convOnlyImageHashes(rest);
   return _convindex.imageRun(ctx, {
     duty: duty.value,
     holdFiles: holdFiles,
+    onlyHashes: onlyHashes,
     maxImages: maxImages.value,
     maxRunMinutes: maxRun.value != null ? maxRun.value : _cfg.get(ctx, 'conv.maxRunMinutes'),
     retryRefused: rest.indexOf('--retry-refused') !== -1,
@@ -10289,6 +10311,8 @@ function convEmbedImagesText(r) {
     );
   if (r.stopped && !r.error) lines.push(style.dim('  stopped: ' + r.stopped));
   if (r.skipped) lines.push(style.dim('  ' + r.skipped + ' image file(s) skipped (read error); they stay pending'));
+  if (r.notStored)
+    lines.push(style.dim('  ' + r.notStored + ' listed hash' + (r.notStored === 1 ? '' : 'es') + ' not stored'));
   if (r.secondsPerImage != null)
     lines.push(
       style.dim('  ' + r.embedded + ' image(s) this run · ' + r.secondsPerImage + 's per image on the endpoint'),

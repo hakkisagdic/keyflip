@@ -125,6 +125,75 @@ test('K1: every stored image gets one row; a second run sends nothing', async fu
   assert.strictEqual(s.calls.images.length, 5);
 });
 
+test('FAB-5258: --only-hashes embeds only listed stored images and reports missing hashes', async function () {
+  const ctx = ctxOf();
+  const images = [];
+  for (let i = 0; i < 5; i++) images.push(putImage(ctx, png(25 + i, 35 + i)));
+  const missing = crypto.createHash('sha256').update('FAKE missing image').digest('hex');
+  const only = path.join(ctx.home, 'only-hashes.txt');
+  fs.writeFileSync(
+    only,
+    '# Pasted images\n\n' +
+      images[1].hash +
+      '\n' +
+      images[1].hash +
+      '\n' +
+      images[3].hash.toUpperCase() +
+      '\n' +
+      missing +
+      '\n',
+  );
+  const srv = await fakeEmbedServer(function (body) {
+    const bytes = Buffer.from(body.input[0].image, 'base64');
+    return { embeddings: [vecOf(crypto.createHash('sha256').update(bytes).digest('hex'))] };
+  });
+  config.set(ctx, 'conv.imageEmbedUrl', srv.url);
+  try {
+    const r1 = await runCli(ctx, ['conv', 'index', '--embed-images', '--only-hashes', only]);
+    assert.strictEqual(r1.code, 0, r1.err);
+    assert.deepStrictEqual(
+      srv.state.bodies
+        .map(function (body) {
+          return crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+        })
+        .sort(),
+      [images[1].hash, images[3].hash].sort(),
+    );
+    assert.match(r1.out + r1.err, /1 listed hash not stored/);
+    assert.match(r1.out + r1.err, /0 waiting/);
+    assert.strictEqual(iv.status(ctx).embedded, 2);
+
+    const r2 = await runCli(ctx, ['conv', 'index', '--embed-images', '--only-hashes', only]);
+    assert.strictEqual(r2.code, 0, r2.err);
+    assert.strictEqual(srv.state.count, 2, 'the second selected run sends no new images');
+
+    const unreadableCtx = ctxOf();
+    putImage(unreadableCtx, png(42, 52));
+    config.set(unreadableCtx, 'conv.imageEmbedUrl', srv.url);
+    const beforeMissing = srv.state.count;
+    const missingFile = path.join(unreadableCtx.home, 'missing-hashes.txt');
+    const missing = await runCli(unreadableCtx, ['conv', 'index', '--embed-images', '--only-hashes', missingFile]);
+    assert.strictEqual(missing.code, 1, 'an unreadable list is not treated as an empty allow-list');
+    assert.match(missing.out + missing.err, /cannot read --only-hashes/);
+    assert.strictEqual(srv.state.count, beforeMissing, 'an unreadable list sends no image');
+    const malformedFile = path.join(unreadableCtx.home, 'malformed-hashes.txt');
+    fs.writeFileSync(malformedFile, 'not-a-hash\n');
+    const malformed = await runCli(unreadableCtx, ['conv', 'index', '--embed-images', '--only-hashes', malformedFile]);
+    assert.strictEqual(malformed.code, 1, 'a malformed list is not treated as an allow-list');
+    assert.match(malformed.out + malformed.err, /must be one full SHA-256 hash/);
+    assert.strictEqual(srv.state.count, beforeMissing, 'a malformed list sends no image');
+
+    const allCtx = ctxOf();
+    for (let i = 0; i < 5; i++) putImage(allCtx, png(45 + i, 55 + i));
+    config.set(allCtx, 'conv.imageEmbedUrl', srv.url);
+    const all = await runCli(allCtx, ['conv', 'index', '--embed-images']);
+    assert.strictEqual(all.code, 0, all.err);
+    assert.strictEqual(iv.status(allCtx).embedded, 5, 'without --only-hashes all stored images are embedded');
+  } finally {
+    await srv.close();
+  }
+});
+
 test('K2: a non-loopback URL is refused before any read or request (run, search, MCP)', async function () {
   const ctx = ctxOf();
   putImage(ctx, png(30, 40));
