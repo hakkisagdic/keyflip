@@ -307,8 +307,9 @@ function sleepMs(ms) {
 }
 
 // opts (every one injectable; tests use them so no real app is ever touched):
-//   run(cmd, args) -> { code, stdout, stderr }   the osascript runner
+//   run(cmd, args, input, opts) -> { code, stdout, stderr, timedOut? }   the osascript runner
 //   isRunning()                                   is the Claude DESKTOP app still up
+//   now()                                         wall clock in ms (default Date.now)
 //   sleep(ms), waitMs (total wait, default 20000), pollMs (500), graceMs (before the first look, 1500)
 //   appPath (quit this bundle by path), pids (only these processes' dialogs are Claude's own)
 async function quitClaude(p, opts) {
@@ -335,35 +336,54 @@ async function quitClaude(p, opts) {
       : function () {
           return isDesktopAppRunning(p);
         };
+  const hasNow = typeof opts.now === 'function';
+  const now = hasNow ? opts.now : Date.now;
   const sleep = typeof opts.sleep === 'function' ? opts.sleep : sleepMs;
-  const waitMs = opts.waitMs !== undefined ? opts.waitMs : 20000;
-  const pollMs = Math.max(1, opts.pollMs !== undefined ? opts.pollMs : 500);
-  const graceMs = opts.graceMs !== undefined ? opts.graceMs : 1500;
+  const waitMs =
+    typeof opts.waitMs === 'number' && Number.isFinite(opts.waitMs) ? Math.max(0, opts.waitMs) : 20000;
+  const pollMs = Math.max(
+    1,
+    typeof opts.pollMs === 'number' && Number.isFinite(opts.pollMs) ? opts.pollMs : 500,
+  );
+  const graceMs =
+    typeof opts.graceMs === 'number' && Number.isFinite(opts.graceMs) ? Math.max(0, opts.graceMs) : 1500;
   // Only these processes count as "Claude's own" when several Claude processes run (handover).
   const pids = Array.isArray(opts.pids) && opts.pids.length ? opts.pids.map(Number) : null;
 
   if (!up()) return { result: 'closed', message: 'Claude was not running.' };
+  const started = now();
+  let slept = 0;
+  const elapsed = function () {
+    const wall = Math.max(0, now() - started);
+    return hasNow ? wall : Math.max(wall, slept);
+  };
+  const remaining = function () {
+    return Math.max(0, waitMs - elapsed());
+  };
+  const runOsa = function (lines, extra) {
+    const left = remaining();
+    const callOpts = waitMs > 0 ? { timeoutMs: Math.max(1, Math.ceil(left)) } : undefined;
+    return runner('osascript', osaArgs(lines, extra), undefined, callOpts);
+  };
   // By default the app is addressed by name. When another Claude (a keyflip clone) runs next to it, the
   // caller names the bundle by path instead, so the quit cannot land on the wrong instance.
   // The request is sent without waiting for the reply: while Claude shows its "still working" sheet the
   // quit event gets no answer until someone presses a button, so a plain `tell ... to quit` would block
   // this (synchronous) runner for the whole Apple-event timeout before a single dialog is read.
-  const asked = opts.appPath
-    ? runner('osascript', osaArgs(QUIT_REQUEST_BY_PATH, [String(opts.appPath)]))
-    : runner('osascript', osaArgs(QUIT_REQUEST));
+  const asked = opts.appPath ? runOsa(QUIT_REQUEST_BY_PATH, [String(opts.appPath)]) : runOsa(QUIT_REQUEST);
   if (asked && asked.code !== 0 && permissionProblem(asked) === 'automation') {
     return { result: 'needs-accessibility', permission: 'automation', message: AUTOMATION_MESSAGE };
   }
 
-  let waited = 0;
   let pressed = null;
   let presses = 0;
   let foreign = [];
   let unmatched = [];
-  while (waited < waitMs) {
+  while (elapsed() < waitMs) {
     if (!up()) return { result: 'closed', message: 'Claude closed.', pressed: pressed || undefined };
-    if (waited >= graceMs) {
-      const r = runner('osascript', osaArgs(INSPECT_SCRIPT));
+    if (elapsed() >= graceMs) {
+      if (remaining() <= 0) break;
+      const r = runOsa(INSPECT_SCRIPT);
       const problem = r && r.code !== 0 ? permissionProblem(r) : null;
       if (problem) {
         return {
@@ -372,37 +392,43 @@ async function quitClaude(p, opts) {
           message: problem === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
         };
       }
-      const rows = parseDialogRows(r && r.stdout);
-      const own = rows.filter(function (x) {
-        return x.own && (!pids || pids.indexOf(x.pid) !== -1);
-      });
-      foreign = rows.filter(function (x) {
-        return !(x.own && (!pids || pids.indexOf(x.pid) !== -1));
-      });
-      unmatched = [];
-      let target = null;
-      for (let i = 0; i < own.length && !target; i++) {
-        const title = own[i].textFields === 0 ? matchQuitButton(own[i].buttons) : null;
-        if (title) target = { row: own[i], title: title };
-        else unmatched.push(own[i]);
-      }
-      if (target && presses < 3) {
-        const pressArgs = [String(target.row.window), target.row.kind, target.title, String(target.row.pid)];
-        const pr = runner('osascript', osaArgs(PRESS_SCRIPT, pressArgs));
-        const pp = pr && pr.code !== 0 ? permissionProblem(pr) : null;
-        if (pp) {
-          return {
-            result: 'needs-accessibility',
-            permission: pp,
-            message: pp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
-          };
+      if (r && r.code === 0 && !r.timedOut) {
+        const rows = parseDialogRows(r.stdout);
+        const own = rows.filter(function (x) {
+          return x.own && (!pids || pids.indexOf(x.pid) !== -1);
+        });
+        foreign = rows.filter(function (x) {
+          return !(x.own && (!pids || pids.indexOf(x.pid) !== -1));
+        });
+        unmatched = [];
+        let target = null;
+        for (let i = 0; i < own.length && !target; i++) {
+          const title = own[i].textFields === 0 ? matchQuitButton(own[i].buttons) : null;
+          if (title) target = { row: own[i], title: title };
+          else unmatched.push(own[i]);
         }
-        presses++;
-        if (!pr || pr.code === 0) pressed = target.title;
+        if (target && presses < 3) {
+          if (remaining() <= 0) break;
+          const pressArgs = [String(target.row.window), target.row.kind, target.title, String(target.row.pid)];
+          const pr = runOsa(PRESS_SCRIPT, pressArgs);
+          const pp = pr && pr.code !== 0 ? permissionProblem(pr) : null;
+          if (pp) {
+            return {
+              result: 'needs-accessibility',
+              permission: pp,
+              message: pp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
+            };
+          }
+          presses++;
+          if (pr && pr.code === 0 && !pr.timedOut) pressed = target.title;
+        }
       }
     }
-    await sleep(pollMs);
-    waited += pollMs;
+    const left = remaining();
+    if (left <= 0) break;
+    const step = Math.min(pollMs, left);
+    await sleep(step);
+    slept += step;
   }
   if (!up()) return { result: 'closed', message: 'Claude closed.', pressed: pressed || undefined };
 

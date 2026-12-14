@@ -210,3 +210,210 @@ test('with several Claude processes (handover) only the named pids are Claude, a
   assert.strictEqual(b.result, 'closed');
   assert.deepStrictEqual(main.state.presses, [['1', 'sheet', 'Quit', '100']]);
 });
+
+test('wall clock bounds the quit wait when osascript inspect calls are slow', async function () {
+  let t = 0;
+  let slept = 0;
+  const sleepSteps = [];
+  let inspects = 0;
+  let quitTimeout = null;
+  const inspectTimeouts = [];
+  const r = await appctl.quitClaude('darwin', {
+    now: () => t,
+    waitMs: 5000,
+    pollMs: 500,
+    graceMs: 500,
+    isRunning: () => true,
+    sleep: async (ms) => {
+      slept += ms;
+      sleepSteps.push(ms);
+      t += ms;
+    },
+    run: (_cmd, args, _input, callOpts) => {
+      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
+      if (/to quit/.test(script)) {
+        quitTimeout = callOpts && callOpts.timeoutMs;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (/application processes whose background only/.test(script)) {
+        inspects++;
+        inspectTimeouts.push(callOpts && callOpts.timeoutMs);
+        t += 2000;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(r.result, 'timeout');
+  assert.strictEqual(inspects, 2);
+  assert.strictEqual(t, 5000);
+  assert.strictEqual(slept, 1000);
+  assert.deepStrictEqual(sleepSteps, [500, 500]);
+  assert.strictEqual(quitTimeout, 5000);
+  assert.deepStrictEqual(inspectTimeouts, [4500, 2000]);
+});
+
+test('slow quit request and isRunning count against waitMs, and the last sleep is clamped to remaining time', async function () {
+  let t = 0;
+  let slept = 0;
+  let inspects = 0;
+  const r = await appctl.quitClaude('darwin', {
+    now: () => t,
+    waitMs: 1200,
+    pollMs: 500,
+    graceMs: 500,
+    isRunning: () => {
+      t += 200;
+      return true;
+    },
+    sleep: async (ms) => {
+      slept += ms;
+      t += ms;
+    },
+    run: (_cmd, args) => {
+      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
+      if (/to quit/.test(script)) {
+        t += 300;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (/application processes whose background only/.test(script)) {
+        inspects++;
+        t += 100;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(r.result, 'timeout');
+  assert.strictEqual(inspects, 1);
+  assert.strictEqual(slept, 500);
+
+  let t2 = 0;
+  const steps = [];
+  const r2 = await appctl.quitClaude('darwin', {
+    now: () => t2,
+    waitMs: 1200,
+    pollMs: 500,
+    graceMs: 500,
+    isRunning: () => true,
+    sleep: async (ms) => {
+      steps.push(ms);
+      t2 += ms;
+    },
+    run: () => ({ code: 0, stdout: '', stderr: '' }),
+  });
+  assert.strictEqual(r2.result, 'timeout');
+  assert.deepStrictEqual(steps, [500, 500, 200]);
+  assert.strictEqual(t2, 1200);
+});
+
+test('a timed-out or failed inspect does not erase a previously observed foreign dialog', async function () {
+  let t = 0;
+  let inspects = 0;
+  const r = await appctl.quitClaude('darwin', {
+    now: () => t,
+    waitMs: 2000,
+    pollMs: 500,
+    graceMs: 500,
+    isRunning: () => true,
+    sleep: async (ms) => {
+      t += ms;
+    },
+    run: (_cmd, args) => {
+      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
+      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
+      if (/application processes whose background only/.test(script)) {
+        inspects++;
+        if (inspects === 1) {
+          return { code: 0, stdout: row('Safari', 'com.apple.Safari', 1, 'dialog', 0, ['Quit', 'Cancel']), stderr: '' };
+        }
+        t += 1500;
+        return { code: 1, stdout: '', stderr: '', timedOut: true };
+      }
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(r.result, 'foreign-dialog');
+  assert.match(r.message, /Safari/);
+});
+
+test('a press is skipped once inspect exhausts the deadline, and a timed-out press does not report pressed', async function () {
+  let tA = 0;
+  let pressesA = 0;
+  const rA = await appctl.quitClaude('darwin', {
+    now: () => tA,
+    waitMs: 1000,
+    pollMs: 500,
+    graceMs: 500,
+    isRunning: () => true,
+    sleep: async (ms) => {
+      tA += ms;
+    },
+    run: (_cmd, args) => {
+      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
+      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
+      if (/application processes whose background only/.test(script)) {
+        tA += 600;
+        return { code: 0, stdout: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']), stderr: '' };
+      }
+      if (/on run argv/.test(script)) {
+        pressesA++;
+        return { code: 0, stdout: 'pressed', stderr: '' };
+      }
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(rA.result, 'timeout');
+  assert.strictEqual(pressesA, 0);
+
+  let tB = 0;
+  let pressesB = 0;
+  const rB = await appctl.quitClaude('darwin', {
+    now: () => tB,
+    waitMs: 2000,
+    pollMs: 500,
+    graceMs: 500,
+    isRunning: () => true,
+    sleep: async (ms) => {
+      tB += ms;
+    },
+    run: (_cmd, args) => {
+      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
+      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
+      if (/application processes whose background only/.test(script)) {
+        return { code: 0, stdout: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']), stderr: '' };
+      }
+      if (/on run argv/.test(script)) {
+        pressesB++;
+        tB += 1500;
+        return { code: 1, stdout: '', stderr: '', timedOut: true };
+      }
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(rB.result, 'timeout');
+  assert.strictEqual(pressesB, 1);
+  assert.strictEqual(rB.pressed, undefined);
+});
+
+test('default real wall clock bounds wait without injected now or sleep', async function () {
+  let inspects = 0;
+  const r = await appctl.quitClaude('darwin', {
+    waitMs: 100,
+    pollMs: 20,
+    graceMs: 0,
+    isRunning: () => true,
+    run: (_cmd, args) => {
+      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
+      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
+      if (/application processes whose background only/.test(script)) {
+        inspects++;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 70);
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(r.result, 'timeout');
+  assert.ok(inspects <= 2, 'expected inspects <= 2, got ' + inspects);
+});

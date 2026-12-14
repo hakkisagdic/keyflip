@@ -432,7 +432,7 @@ const CATALOG = [
     safe: true,
     aliases: ['conversations'],
     usage:
-      'keyflip conv [list|search|show|context|status] [--account <name>] | index [--embed] [--watch|--schedule] | export --all [--obsidian] --out <dir> | transfer <id> --to <tool>',
+      'keyflip conv [list|search|show|context|status] [--account <name>] | search "<words>" --images | index [--embed|--embed-images] [--watch|--schedule] | export --all [--obsidian] --out <dir> | transfer <id> --to <tool>',
     desc: "Every local AI tool's chats in one shape: browse, search, RAG context, Obsidian/MD/HTML export, handoff.",
   },
   {

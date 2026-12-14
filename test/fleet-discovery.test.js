@@ -18,6 +18,7 @@ import os from 'os';
 import path from 'path';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
+import { slow } from './helpers.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -61,6 +62,9 @@ function discoverJson(r, label) {
   return out.fleetDiscover;
 }
 
+// Both processes must be listening at the same time; on a loaded machine they start seconds apart.
+const LISTEN_MS = String(2500 * Math.min(4, slow()));
+
 // Spawn a discover process now and resolve when it exits. Used to run two at once: each announces
 // while it listens, which is the only way two zero-configuration machines ever meet.
 function discoverAsync(home, args) {
@@ -87,7 +91,7 @@ function discoverAsync(home, args) {
 test('two live CLI processes discover each other over multicast and each excludes itself', async function (t) {
   const homeA = setupHome();
   const homeB = setupHome();
-  const args = ['--json', 'fleet', 'discover', '--timeout', '2500'];
+  const args = ['--json', 'fleet', 'discover', '--timeout', LISTEN_MS];
   const both = await Promise.all([discoverAsync(homeA, args), discoverAsync(homeB, args)]);
   const a = discoverJson(both[0], 'A');
   const b = discoverJson(both[1], 'B');
@@ -124,8 +128,8 @@ test('--no-announce stays silent but still hears an announcing peer', async func
   const loudHome = setupHome();
   // The loud side announces; the quiet side must not (and must still discover the loud one).
   const [quiet, loud] = await Promise.all([
-    discoverAsync(quietHome, ['--json', 'fleet', 'discover', '--timeout', '2500', '--no-announce']),
-    discoverAsync(loudHome, ['--json', 'fleet', 'discover', '--timeout', '2500']),
+    discoverAsync(quietHome, ['--json', 'fleet', 'discover', '--timeout', LISTEN_MS, '--no-announce']),
+    discoverAsync(loudHome, ['--json', 'fleet', 'discover', '--timeout', LISTEN_MS]),
   ]);
   const q = discoverJson(quiet, 'quiet');
   const l = discoverJson(loud, 'loud');
