@@ -15,6 +15,7 @@ import * as _config from '../config.js';
 import * as _journal from './journal.js';
 import * as _rules from './rules.js';
 import * as _switchgate from '../switchgate.js';
+import * as _log from '../log.js';
 import { pidAlive } from '../pid.js';
 
 const STEPS = ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify', 'resume', 'close'];
@@ -278,7 +279,12 @@ async function runTick(ctx, opts) {
       const rawSess = await sessionsFn(ctx);
       sessList = Array.isArray(rawSess)
         ? rawSess.filter(function (s) {
-            return s && s.entrypoint === 'claude-desktop' && (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid));
+            return (
+              s &&
+              s.entrypoint === 'claude-desktop' &&
+              (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid)) &&
+              !(typeof opts.isIgnoredSession === 'function' && opts.isIgnoredSession(s))
+            );
           })
         : [];
     } catch {
@@ -348,7 +354,12 @@ async function runTick(ctx, opts) {
       const raw = await sessionsFn(ctx);
       currentSessions = Array.isArray(raw)
         ? raw.filter(function (s) {
-            return s && s.entrypoint === 'claude-desktop' && (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid));
+            return (
+              s &&
+              s.entrypoint === 'claude-desktop' &&
+              (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid)) &&
+              !(typeof opts.isIgnoredSession === 'function' && opts.isIgnoredSession(s))
+            );
           })
         : [];
     } catch {
@@ -357,23 +368,81 @@ async function runTick(ctx, opts) {
     const busyCount = currentSessions.filter(function (s) {
       return s.status === 'busy';
     }).length;
+    // What a quit now would cut: the ids Desktop's session messages accept, and how many working
+    // sessions had none to record. Kept on the journal when the flow proceeds (not while it waits).
+    const busySessions = [];
+    let busySkipped = 0;
+    currentSessions.forEach(function (s) {
+      // Same rule as sessionsDetector: only a set status that is not 'idle' is working.
+      if (!s || !s.status || s.status === 'idle') return;
+      const id = typeof s.hostSessionId === 'string' && s.hostSessionId ? s.hostSessionId : null;
+      if (id) {
+        if (busySessions.indexOf(id) === -1) busySessions.push(id);
+      } else {
+        busySkipped++;
+      }
+    });
     const tNow = now();
     const waitStart = typeof rec.turnWaitStartedAt === 'number' ? rec.turnWaitStartedAt : tNow;
     const elapsedMs = Math.max(0, tNow - waitStart);
     const turnWaitMs = Math.max(0, turnWaitSeconds) * 1000;
+    // An exhausted account cannot run a turn at all, so a busy session may only hold the restart for a
+    // short grace, not the whole turn wait. Below 100% the normal turn-edge bound is unchanged.
+    const exhausted = !!opts.exhausted;
+    const graceMinutes = Math.min(
+      60,
+      Math.max(0, opts.exhaustedGraceMinutes !== undefined ? opts.exhaustedGraceMinutes : 3),
+    );
+    const graceMs = graceMinutes * 60 * 1000;
+    let graceStartedAt = typeof rec.exhaustedGraceStartedAt === 'number' ? rec.exhaustedGraceStartedAt : null;
+    let graceExpired = false;
+    if (exhausted && busyCount > 0) {
+      if (graceStartedAt === null) {
+        graceStartedAt = tNow;
+        _log.log(
+          'desktop: exhausted account — busy-session grace started (' +
+            graceMinutes +
+            ' min, ' +
+            busyCount +
+            ' busy session(s))',
+        );
+      }
+      if (tNow - graceStartedAt >= graceMs) {
+        graceExpired = true;
+        _log.log(
+          'desktop: exhausted account — busy-session grace expired after ' +
+            graceMinutes +
+            ' min; proceeding with ' +
+            busyCount +
+            ' busy session(s)',
+        );
+      }
+    }
     const k2 = await decideFn('K2', {
       busyCount: busyCount,
       elapsedMs: elapsedMs,
       turnWaitMs: turnWaitMs,
       target: rec.target,
     });
+    if (exhausted && busyCount > 0) {
+      k2.choice = graceExpired ? 'now' : 'wait';
+      k2.rule = 'exhausted-grace';
+    }
     if (k2.choice === 'wait') {
-      const waitReason = 'waiting at turn edge (' + busyCount + ' busy session(s))';
+      const waitReason =
+        exhausted && busyCount > 0
+          ? 'exhausted busy-session grace (' +
+            busyCount +
+            ' busy session(s), ' +
+            graceMinutes +
+            ' min)'
+          : 'waiting at turn edge (' + busyCount + ' busy session(s))';
       rec = _journal.advance(ctx, rec.id, 'turn_edge', {
         status: 'waiting',
         nextStep: 'turn_edge',
         nowMs: tNow,
         turnWaitStartedAt: waitStart,
+        exhaustedGraceStartedAt: graceStartedAt,
         decisions: { K2: k2 },
         reason: waitReason,
       });
@@ -385,6 +454,8 @@ async function runTick(ctx, opts) {
       nowMs: tNow,
       turnWaitStartedAt: waitStart,
       decisions: { K2: k2 },
+      busySessions: busySessions,
+      busySkipped: busySkipped,
     });
     await hook('turn_edge');
   }

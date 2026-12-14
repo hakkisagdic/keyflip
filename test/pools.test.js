@@ -842,3 +842,135 @@ test('MCP: keyflip_pools shows copilot + parked state, keyflip_pools_park parks 
     ['pool.parked:parked', 'pool.reset:manual'],
   );
 });
+
+// ------------------------------------------------------------------------------------------ pace / burn risk (FAB-4808)
+const D = (s) => Date.parse(s);
+const kaggleDoc = (used) =>
+  JSON.stringify({
+    gpu: { usedHours: used, totalHours: 30 },
+    tpu: { usedHours: 0, totalHours: 20 },
+    quotaRefreshTime: '2026-12-12T00:00:00.000Z',
+  });
+async function kaggleSnap(t, nowMs, used, extra) {
+  const ctx = ctxFor(t);
+  config.set(ctx, 'pools.kaggleCommand', ['python3', 'kaggle-quota.py']);
+  const deps = Object.assign(
+    { nowMs: nowMs, notify: false, readers: Object.assign({}, none, { kaggle: pools.readKaggle }) },
+    { kaggleRun: async () => ({ code: 0, out: kaggleDoc(used) + '\n' }) },
+    extra || {},
+  );
+  const snap = await pools.readPools(ctx, deps);
+  return { ctx: ctx, snap: snap, deps: deps };
+}
+
+test('kaggle reader: two hour rows from one JSON line; empty command = no rows; failures are rows with a reason', async (t) => {
+  const { snap } = await kaggleSnap(t, D('2026-12-11T19:41:00Z'), 5.81);
+  const gpu = snap.pools.find((p) => p.label === 'kaggle gpu weekly');
+  assert.strictEqual(gpu.unit, 'hours');
+  assert.strictEqual(gpu.used, 5.81);
+  assert.strictEqual(gpu.left, 24.19);
+  assert.strictEqual(gpu.total, 30);
+  assert.strictEqual(gpu.resetsAt, '2026-12-12T00:00:00.000Z');
+  assert.strictEqual(gpu.state, 'live');
+  assert.ok(snap.pools.find((p) => p.label === 'kaggle tpu weekly'));
+
+  const ctx = ctxFor(t);
+  assert.deepStrictEqual(await pools.readKaggle(ctx, NOW, {}), []);
+  config.set(ctx, 'pools.kaggleCommand', ['x']);
+  for (const run of [
+    async () => ({ code: 1, out: '' }),
+    async () => ({ code: 0, out: 'not json' }),
+    async () => ({ code: null, out: '', timedOut: true }),
+  ]) {
+    const rows = await pools.readKaggle(ctx, NOW, { kaggleRun: run });
+    assert.strictEqual(rows.length, 2);
+    rows.forEach((r) => {
+      assert.strictEqual(r.state, 'unknown');
+      assert.ok(r.reason);
+      assert.strictEqual(r.pace, undefined);
+    });
+  }
+});
+
+test('pace retro: the real Kaggle week 5-12 Dec is a burn risk on 9 Dec 06:00Z even with all use bounded at 5.81 h', async (t) => {
+  const worst = await kaggleSnap(t, D('2026-12-09T06:00:00Z'), 5.81);
+  const row = worst.snap.pools.find((p) => p.label === 'kaggle gpu weekly');
+  assert.strictEqual(row.pace.burnRisk, true);
+  assert.ok(Math.abs(row.pace.elapsedPct - 60.71) < 0.05);
+  assert.ok(Math.abs(row.pace.projectedUnusedPct - 68) < 0.5);
+  assert.strictEqual(worst.snap.burnRisk.length, 2); // tpu with 0 h used is a risk too
+  const early = await kaggleSnap(t, D('2026-12-08T12:00:00Z'), 1.0);
+  assert.strictEqual(early.snap.pools.find((p) => p.label === 'kaggle gpu weekly').pace.burnRisk, true);
+});
+
+test('pace: on pace, too early, stale, 5h, no-expiry and unread rows are not alarms; unread rows say why', () => {
+  const cfg = { minElapsed: 0.25, alarmUnusedPct: 20 };
+  const now = D('2026-12-09T12:00:00Z');
+  const weekly = (f) =>
+    P(Object.assign({ pool: 'weekly', asOf: iso(now), resetsAt: iso(now + 3.5 * 24 * H) }, f));
+  const onPace = pools.paceOf(weekly({ used: 55 }), now, cfg);
+  assert.strictEqual(onPace.pace.elapsedPct, 50);
+  assert.strictEqual(onPace.pace.burnRisk, false);
+  const early = pools.paceOf(weekly({ used: 1, resetsAt: iso(now + 6.3 * 24 * H) }), now, cfg);
+  assert.strictEqual(early.pace.burnRisk, false);
+  const stale = pools.paceOf(weekly({ used: 10, asOf: iso(now - 13 * H) }), now, cfg);
+  assert.strictEqual(stale.pace, null);
+  assert.match(stale.reason, /12 h/);
+  assert.strictEqual(pools.paceOf(weekly({ pool: '5h', used: 1, resetsAt: iso(now + H) }), now, cfg).pace, null);
+  assert.strictEqual(pools.paceOf(weekly({ used: 1, noExpiry: true }), now, cfg).pace, null);
+  const unread = pools.paceOf(weekly({ state: 'unknown', used: undefined }), now, cfg);
+  assert.strictEqual(unread.pace, null);
+  assert.match(unread.reason, /no reading/);
+  const capped = pools.paceOf(weekly({ used: 0 }), now, cfg);
+  assert.strictEqual(capped.pace.burnRisk, true);
+  assert.strictEqual(capped.pace.projectedUnusedPct, 100);
+});
+
+test('pace: a monthly pool uses the calendar month that ends at its reset', () => {
+  const cfg = { minElapsed: 0.25, alarmUnusedPct: 20 };
+  const reset = D('2026-12-01T00:00:00Z'); // November has 30 days
+  const now = reset - 15 * 24 * H;
+  const r = pools.paceOf(
+    P({ pool: 'monthly', used: 10, asOf: iso(now), resetsAt: iso(reset) }),
+    now,
+    cfg,
+  );
+  assert.strictEqual(r.pace.elapsedPct, 50);
+  assert.strictEqual(r.pace.burnRisk, true);
+});
+
+test('pools --burn-risk: lists only risk rows, soonest reset first, one readable line each; snapshot has burnRisk', async (t) => {
+  const { snap } = await kaggleSnap(t, D('2026-12-11T19:41:00Z'), 5.81);
+  assert.strictEqual(snap.burnRisk.length, 2);
+  const line = pools.burnRiskLine(snap.burnRisk[0]);
+  assert.match(line, /^kaggle gpu weekly: 5\.8\/30 h used, 24\.2 left, resets 12 Dec 00:00 UTC \u2014 at this pace \d+ % would reset unused$/);
+  const ctx = ctxFor(t);
+  config.set(ctx, 'pools.kaggleCommand', ['x']);
+  const out = [];
+  await pools.runCli(
+    ctx,
+    ['--burn-risk', '--json'],
+    { JSON_MODE: false, jsonOut: (o) => out.push(o), print: () => {}, fail: (m) => assert.fail(m) },
+    { nowMs: D('2026-12-11T19:41:00Z'), notify: false, readers: Object.assign({}, none, { kaggle: pools.readKaggle }), kaggleRun: async () => ({ code: 0, out: kaggleDoc(5.81) }) },
+  );
+  assert.strictEqual(out[0].burnRisk.length, 2);
+  assert.ok(out[0].burnRisk[0].line.startsWith('kaggle gpu weekly'));
+});
+
+test('burn-risk alarm: one ledger event and one notify per pool per UTC day, no repeats the same day', async (t) => {
+  const nowMs = D('2026-12-09T06:00:00Z');
+  const { ctx, snap, deps } = await kaggleSnap(t, nowMs, 5.81);
+  const sent = [];
+  const d = Object.assign({}, deps, { notify: async (c, ev, payload) => sent.push([ev, payload.message]) });
+  assert.strictEqual((await pools.alarmBurnRisk(ctx, snap, d)).length, 2);
+  assert.strictEqual((await pools.alarmBurnRisk(ctx, snap, d)).length, 0);
+  assert.strictEqual(sent.length, 2);
+  assert.strictEqual(sent[0][0], 'quota');
+  assert.match(sent[0][1], /kaggle gpu weekly/);
+  const evs = ledger.query(ctx, { kind: 'pool.burn-risk', nowMs: nowMs });
+  assert.strictEqual(evs.length, 2);
+  assert.match(evs[0].reason, /^pool=gpu weekly usedPct=19\.37 projectedUnusedPct=\d+/);
+  // next UTC day: the alarm speaks again
+  const next = Object.assign({}, d, { nowMs: nowMs + 24 * H });
+  assert.strictEqual((await pools.alarmBurnRisk(ctx, snap, next)).length, 2);
+});

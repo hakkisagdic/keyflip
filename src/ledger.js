@@ -49,6 +49,7 @@ const KINDS = [
   'pace.clear',
   'limit.switch',
   'desktop.switch',
+  'desktop.resume-pending',
   'pace.pick',
   'needs-human',
   'daemon.start',
@@ -60,6 +61,7 @@ const KINDS = [
   'ane.fallback',
   'pool.parked',
   'pool.reset',
+  'pool.burn-risk',
 ];
 const FIELDS = ['ts', 'kind', 'tool', 'account', 'surface', 'owner', 'job_id', 'pid', 'result', 'reason'];
 const KEEP_MONTHS = 12;
