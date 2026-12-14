@@ -26,17 +26,13 @@ const TOKEN_SAFE = /^[A-Za-z0-9+/=:._-]+$/;
 
 // Read the current Antigravity OAuth token from macOS Keychain.
 // Returns { found, token: string | null, error?: string }.
-async function readKeychainToken() {
+/** @param {any} [opts] */
+async function readKeychainToken(opts = {}) {
   // The login is a macOS Keychain item; on any other system there is nothing to read (and no `security` to run).
-  if (process.platform !== 'darwin') return { found: false };
-  const out = await defaultRun(SECURITY, [
-    'find-generic-password',
-    '-s',
-    KEYCHAIN_SERVICE,
-    '-a',
-    KEYCHAIN_ACCOUNT,
-    '-w',
-  ]);
+  const plat = (opts && opts.platform) || process.platform;
+  if (plat !== 'darwin') return { found: false };
+  const run = (opts && opts.run) || defaultRun;
+  const out = await run(SECURITY, ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT, '-w']);
   if (out && out.code === 0 && out.stdout && out.stdout.trim()) return { found: true, token: out.stdout.trim() };
   // Exit code 44 = item not found
   if (!out || out.code === 44 || /could not be found/.test(String(out.stderr || ''))) return { found: false };
@@ -50,21 +46,27 @@ async function readKeychainToken() {
 
 // Write an Antigravity OAuth token to macOS Keychain (create or update, `-U`). The value goes through
 // `security -i` on stdin, never argv. go-keyring values are base64 text, so the quoted form is exact.
-async function writeKeychainToken(token) {
+/** @param {string} token @param {any} [opts] */
+async function writeKeychainToken(token, opts = {}) {
   if (!token || typeof token !== 'string') throw new Error('token must be a non-empty string');
-  if (process.platform !== 'darwin') throw new Error('the Antigravity login is a macOS Keychain item');
+  const plat = (opts && opts.platform) || process.platform;
+  if (plat !== 'darwin') throw new Error('the Antigravity login is a macOS Keychain item');
   if (!TOKEN_SAFE.test(token)) throw new Error('the saved token has characters the keychain writer will not quote');
+  const run = (opts && opts.run) || defaultRun;
   const script =
     "add-generic-password -s '" + KEYCHAIN_SERVICE + "' -a '" + KEYCHAIN_ACCOUNT + "' -w '" + token + "' -U\n";
-  const r = await defaultRun(SECURITY, ['-i'], script);
+  const r = await run(SECURITY, ['-i'], script);
   if (!r || r.code !== 0) throw new Error('failed to write keychain token: security exit ' + (r && r.code));
   return true;
 }
 
 // Delete the Antigravity keychain entry (logout).
-async function deleteKeychainToken() {
-  if (process.platform !== 'darwin') return true;
-  const r = await defaultRun(SECURITY, ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
+/** @param {any} [opts] */
+async function deleteKeychainToken(opts = {}) {
+  const plat = (opts && opts.platform) || process.platform;
+  if (plat !== 'darwin') return true;
+  const run = (opts && opts.run) || defaultRun;
+  const r = await run(SECURITY, ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
   if (r && (r.code === 0 || r.code === 44)) return true; // already gone is fine
   throw new Error('failed to delete keychain token: security exit ' + (r && r.code));
 }
@@ -95,12 +97,13 @@ function decodeBlob(raw) {
 }
 
 // Resolve keychain adapter: allows tests to inject an in-memory fake without touching macOS Keychain.
-function keychainOf(opts) {
+/** @param {any} [opts] */
+function keychainOf(opts = {}) {
   const kc = (opts && opts.keychain) || {};
   return {
-    read: typeof kc.read === 'function' ? kc.read : readKeychainToken,
-    write: typeof kc.write === 'function' ? kc.write : writeKeychainToken,
-    remove: typeof kc.remove === 'function' ? kc.remove : deleteKeychainToken,
+    read: typeof kc.read === 'function' ? kc.read : () => readKeychainToken(opts),
+    write: typeof kc.write === 'function' ? kc.write : (t) => writeKeychainToken(t, opts),
+    remove: typeof kc.remove === 'function' ? kc.remove : () => deleteKeychainToken(opts),
   };
 }
 
@@ -178,12 +181,32 @@ function writeLastUsage(ctx, slug, lastUsage) {
   }
 }
 
+// Attribute-only existence check (never passes -w, so macOS never prompts).
+/** @param {any} [opts] */
+function hasKeychainItem(opts = {}) {
+  const plat = (opts && opts.platform) || process.platform;
+  if (plat !== 'darwin') return false;
+  const run = (opts && opts.run) || defaultRun;
+  const r = run(SECURITY, ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
+  return !!(r && r.code === 0);
+}
+
 // Who the live login is: { found, email, expiry } from the keychain (never the token). found false = signed out.
-async function liveIdentity(opts) {
+/** @param {any} [opts] */
+async function liveIdentity(opts = {}) {
+  const env = (opts && opts.env) || process.env;
+  const plat = (opts && opts.platform) || process.platform;
+  const kcAllowed =
+    !!(opts && (opts.keychain || opts.readKeychain === true || opts.allowKeychainPrompt === true)) ||
+    env.KEYFLIP_ANTIGRAVITY_KEYCHAIN === '1' ||
+    env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+  if (!kcAllowed && plat === 'darwin') {
+    return { found: false, email: null, skipped: true, error: undefined, expiry: null };
+  }
   const r = await keychainOf(opts).read();
-  if (!r || !r.found) return { found: false, email: null, error: r && r.error };
+  if (!r || !r.found) return { found: false, email: null, skipped: false, error: r && r.error, expiry: null };
   const d = decodeBlob(r.token);
-  return { found: true, email: d ? d.email : null, expiry: d ? d.expiry : null };
+  return { found: true, email: d ? d.email : null, skipped: false, error: undefined, expiry: d ? d.expiry : null };
 }
 
 function tokenPathOf(ctx, slug) {
@@ -382,8 +405,24 @@ function resolveCapture(ctx, ref) {
 }
 
 // Check if Antigravity is currently logged in, and as whom (e-mail and the saved name, when saved).
-async function status(ctx, opts) {
-  const id = await liveIdentity(opts);
+/** @param {any} ctx @param {any} [opts] */
+async function status(ctx, opts = {}) {
+  const effOpts = opts.platform || !(ctx && ctx.platform) ? opts : Object.assign({ platform: ctx.platform }, opts);
+  const id = await liveIdentity(effOpts);
+  if (id.skipped) {
+    const present = hasKeychainItem(effOpts);
+    const active = activeSlug(ctx);
+    const cap = active ? listCaptures(ctx).filter((c) => c.slug === active)[0] : null;
+    return {
+      tool: 'antigravity',
+      signedIn: present,
+      email: cap && cap.email && cap.email !== 'unknown' ? cap.email : null,
+      slug: active,
+      saved: !!(active && cap),
+      surfaces: ['cli'],
+      keychainSkipped: true,
+    };
+  }
   let slug = null;
   if (id.found && id.email) {
     const hit = listCaptures(ctx).filter((c) => c.email === id.email)[0];

@@ -1099,6 +1099,14 @@ async function recaptureApp(ctx, deps) {
   // daemon), and a refusal or timeout stops further tries for a day.
   let probeCtx = ctx;
   if (ctx.platform === 'darwin' && !Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')) {
+    const canReadKeychain =
+      typeof deps.readSafeStorage === 'function' ||
+      deps.allowKeychainPrompt === true ||
+      (ctx && ctx.allowKeychainPrompt === true) ||
+      process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+    if (!canReadKeychain) {
+      return { result: 'skipped', reason: 'keychain-prompt-avoided' };
+    }
     const readKey =
       deps.readSafeStorage ||
       async function () {

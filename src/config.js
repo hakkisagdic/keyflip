@@ -99,6 +99,13 @@ SCHEMA['autoswitch.desktopTurnWaitSeconds'] = {
     'How long the desktop agent waits at a busy turn edge before quitting Claude Desktop, ' +
     'for a switch autoswitch started (desktop.turnWaitSeconds stays the bound for manual switches).',
 };
+SCHEMA['kiro.holdFile'] = {
+  type: 'string',
+  default: '',
+  help:
+    'Path of a file that stops every Kiro login read while it exists (empty: none). Another program or a person ' +
+    'creates it when the Kiro sign-in needs attention; keyflip never creates or removes it.',
+};
 // P5: Claude Desktop restarts to pick up a new account/gateway — only while it is idle.
 SCHEMA['desktop.autoRestart'] = {
   type: 'bool',

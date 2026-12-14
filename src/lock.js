@@ -24,7 +24,6 @@ const GUARD_STALE_MS = 5 * 60 * 1000;
 // Guards of guards (a remover that died holding a guard whose own remover died ...) are followed this deep.
 const GUARD_DEPTH = 3;
 
-
 function delay(ms) {
   return new Promise(function (r) {
     setTimeout(r, ms);
@@ -234,11 +233,7 @@ function isBusy(err) {
 function busyMessage(what, err, opts) {
   opts = opts || {};
   const ms =
-    typeof opts.waitedMs === 'number'
-      ? opts.waitedMs
-      : err && typeof err.waitedMs === 'number'
-        ? err.waitedMs
-        : null;
+    typeof opts.waitedMs === 'number' ? opts.waitedMs : err && typeof err.waitedMs === 'number' ? err.waitedMs : null;
   const secs =
     ms !== null && isFinite(ms) && ms >= 0
       ? ms > 0 && ms < 1000
@@ -256,4 +251,13 @@ function busyMessage(what, err, opts) {
   );
 }
 
-export { acquire, EXIT_TEMPFAIL, isBusy, busyMessage, pidAlive as _pidAlive, guardFor as _guardFor };
+export {
+  acquire,
+  EXIT_TEMPFAIL,
+  isBusy,
+  busyMessage,
+  createExclusive,
+  removeIfSame,
+  pidAlive as _pidAlive,
+  guardFor as _guardFor,
+};

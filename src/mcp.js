@@ -711,16 +711,21 @@ const TOOLS = [
     name: 'keyflip_kiro_apikey_list',
     title: 'List Kiro API key references',
     description:
-      'List Kiro API key references (account, Keychain service name, present yes/no, byte length). Never returns the key value. Read-only.',
+      'List Kiro API key references (account, Keychain service name, present yes/no, and optional byte length when length=true). Byte lengths are not read by default to avoid macOS Keychain prompts. Never returns the key value. Read-only.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        length: {
+          type: 'boolean',
+          description: 'Read byte lengths of keyflip-owned items (default false; avoids Keychain reads by default).',
+        },
+      },
       required: [],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     run: async function (ctx, args) {
-      return { apikeys: _kiroapikey.listKeys(ctx, {}) };
+      return { apikeys: _kiroapikey.listKeys(ctx, { length: !!(args && args.length === true) }) };
     },
   },
   {
@@ -2646,7 +2651,7 @@ const TOOLS = [
     name: 'keyflip_chat',
     title: 'Read claude.ai Chat (any captured account)',
     description:
-      "List, search or read claude.ai cloud Chat conversations. With no arguments: the newest chats of the LIVE account. With `search`: chats whose TITLE matches. With `id`: one conversation — the short id shown in listings, a full uuid, or a unique title all work. With `account`: another saved account's chats, read from its captured claude.ai session WITHOUT switching anything. The session is found automatically (desktop app cookie, then a signed-in browser, then that account's saved browser snapshot) and reported as `via`. EXPERIMENTAL: uses the undocumented claude.ai API with a session cookie, so it needs a fresh Cloudflare clearance — may return 403 when stale; if an account has no saved session the error says to run `keyflip browser capture <account>` (capture SAVES a browser session under an account; `browser sync` restores one into the browser). Read-only.",
+      "List, search or read claude.ai cloud Chat conversations. With no arguments: the newest chats of the LIVE account. With `search`: chats whose TITLE matches. With `id`: one conversation — the short id shown in listings, a full uuid, or a unique title all work. With `account`: another saved account's chats, read from its captured claude.ai session WITHOUT switching anything. The session is found automatically (desktop app cookie, then a signed-in browser, then that account's saved browser snapshot) and reported as `via`. On macOS, reading cookies requires Safe Storage Keychain access (which may trigger a permission dialog), so pass `read_keychain: true` (or set `KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1`) after asking the user. EXPERIMENTAL: uses the undocumented claude.ai API with a session cookie, so it needs a fresh Cloudflare clearance — may return 403 when stale; if an account has no saved session the error says to run `keyflip browser capture <account>` (capture SAVES a browser session under an account; `browser sync` restores one into the browser). Read-only.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -2658,12 +2663,28 @@ const TOOLS = [
             'Read another saved account via its captured claude.ai session (from keyflip_list); default = live login.',
         },
         limit: { type: 'integer' },
+        read_keychain: {
+          type: 'boolean',
+          description:
+            'macOS: allow reading Claude/browser Safe Storage Keychain items to decrypt the claude.ai session cookie (may trigger a macOS permission dialog; default false unless KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1).',
+        },
       },
       additionalProperties: false,
     },
     annotations: RO_NET,
     run: async function (ctx, args) {
       const a = args || {};
+      const plat = (ctx && ctx.platform) || process.platform;
+      const allowKeychain =
+        a.read_keychain === true ||
+        !!(ctx && ctx.allowKeychainPrompt === true) ||
+        Object.prototype.hasOwnProperty.call(ctx || {}, 'safeStoragePassword') ||
+        process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+      if (plat === 'darwin' && !allowKeychain) {
+        throw new Error(
+          'reading claude.ai Chat on macOS requires Safe Storage Keychain access (which may show a macOS permission dialog) — ask the user first and pass read_keychain=true (or set KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1), or use keyflip_conv_search / keyflip_sessions for local transcripts',
+        );
+      }
       const opts = {};
       if (a.account) {
         const name = core.resolveProfile(ctx, a.account);
@@ -3171,6 +3192,16 @@ const TOOLS = [
       );
       const activeOrg = st && st.orgId;
       const browsers = browser.installed(ctx.home, { platform: ctx.platform }).map(function (b) {
+        if (ctx.platform === 'darwin' && process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1') {
+          return {
+            id: b.id,
+            name: b.name,
+            signedIn: null,
+            org: null,
+            matchesActive: false,
+            keychainSkipped: true,
+          };
+        }
         const ck = browser.readClaudeCookies(b, {});
         return {
           id: b.id,

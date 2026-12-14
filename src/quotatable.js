@@ -1244,6 +1244,7 @@ async function buildRows(ctx, deps) {
   }
 
   // ---- 4b2. Kiro, Codex, Copilot: the tools' own usage sources (toolusage.js, cached by `quota sources`) ----
+  let kiroNotRead = null; // why the last try did not read the Kiro login
   {
     let tu = {};
     try {
@@ -1282,6 +1283,7 @@ async function buildRows(ctx, deps) {
       );
     };
     put('kiro', 'default', 'monthly', tu.kiro);
+    if (tu.kiro && String(tu.kiro.reason || '').startsWith(_toolusage.KIRO_NOT_READ)) kiroNotRead = tu.kiro.reason;
     Object.keys(tu.codex || {}).forEach((slug) =>
       put('codex', sanitizeAccount(slug, ctx), (tu.codex[slug] && tu.codex[slug].pool) || 'weekly', tu.codex[slug]),
     );
@@ -1294,7 +1296,9 @@ async function buildRows(ctx, deps) {
       const hasCopilotCfg = _toolusage.copilotConfigPresent(ctx, deps);
       const cUser = _toolusage.copilotLogin(ctx, deps);
       const cLogin = (cUser && cUser.login) || (cEntry && cEntry.login) || null;
-      const cSignedOut = Boolean((cEntry && cEntry.signedOut) || (hasCopilotCfg && !cUser && !cEnv.GITHUB_COPILOT_TOKEN));
+      const cSignedOut = Boolean(
+        (cEntry && cEntry.signedOut) || (hasCopilotCfg && !cUser && !cEnv.GITHUB_COPILOT_TOKEN),
+      );
       const cAccount = sanitizeAccount(cLogin || (cSignedOut ? '-' : 'default'), ctx);
       const pushCredits = function (cred, src, age, fallbackReset) {
         if (
@@ -1465,7 +1469,10 @@ async function buildRows(ctx, deps) {
           resetsAt: null,
           source: 'last-known',
           ageSeconds: null,
-          reason: sanitizeReason(why(ctx, tool, deps) || 'no reader for this provider', ctx),
+          reason: sanitizeReason(
+            (tool === 'kiro' && kiroNotRead) || why(ctx, tool, deps) || 'no reader for this provider',
+            ctx,
+          ),
         }),
       );
     });

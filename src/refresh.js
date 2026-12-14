@@ -298,6 +298,9 @@ function checkKiroHash(ctx, cred) {
     if (cred.tokenPath && fs.existsSync(cred.tokenPath)) {
       tokenData = JSON.parse(fs.readFileSync(cred.tokenPath, 'utf8'));
     } else if (cred.keychainService) {
+      if (process.platform === 'darwin' && process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1') {
+        return null;
+      }
       // Read from Keychain
       const out = run('/usr/bin/security', [
         'find-generic-password',
@@ -373,6 +376,9 @@ function decryptClaudeCookie(encryptedValue, aesKey) {
 }
 
 function extractClaudeSession() {
+  if (process.platform === 'darwin' && process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1') {
+    return null;
+  }
   // Get AES key from Keychain
   let keychainOut;
   try {

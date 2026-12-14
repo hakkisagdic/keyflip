@@ -86,6 +86,7 @@ const RESERVED_FILES = [
   'api-accounts',
   // the Desktop sessions a restart interrupted (desktoprestart.js RESUME_FILE)
   'desktop-resume',
+  'kiro-read',
 ];
 
 const TOMBSTONES_FILE = '.tombstones.json';

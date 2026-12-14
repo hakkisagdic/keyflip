@@ -13,11 +13,12 @@
 // (identity.inUseAccounts counts runner jobs).
 //
 // Credentials in the own directory. Claude keeps them in .credentials.json (0600) and, on macOS, may
-// move them into its Keychain item named from a hash of the directory. Both copies are read and the
-// newer one (by the access token's expiry) is what the directory holds; a stale Keychain copy is
-// removed when keyflip writes a newer login, so the two never disagree. A renewed login is written back
-// only to the SAME account, and only after the directory's identity (.claude.json oauthAccount) is
-// checked against that account: a directory signed in to someone else is never saved anywhere.
+// move them into its Keychain item named from a hash of the directory. By default on macOS, background/runner
+// paths skip reading the Keychain copy (since the claude binary creates it and `-w` prompts without consent)
+// and rely on .credentials.json; only with explicit consent (allowKeychainPrompt / KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1)
+// are both copies read and compared by expiry. A renewed login is written back only to the SAME account,
+// and only after the directory's identity (.claude.json oauthAccount) is checked against that account: a directory
+// signed in to someone else is never saved anywhere.
 //
 // Shared, read-mostly items (settings.json, CLAUDE.md, skills, commands, agents) follow the user in
 // through the same manifest-tracked links the parallel session uses (session.js), set up once.
@@ -31,6 +32,7 @@ import * as _login from './login.js';
 import * as longtoken from './longtoken.js';
 import * as _oauth from './oauth.js';
 import { run as execRun } from './exec.js';
+import { hasKeychainConsent } from './keychainconsent.js';
 import { atomicWrite } from './fsutil.js';
 
 const MANIFEST = '.keyflip-shared.json';
@@ -70,7 +72,8 @@ function runOf(opts) {
   return opts && opts.run !== undefined ? opts.run : execRun;
 }
 
-// Both copies the directory may hold: { file, keychain } (each a blob or null).
+// Both copies the directory may hold: { file, keychain } (each a blob or null). keychainKnown says whether the
+// Keychain copy was really read (or is proven absent): false without consent and after a failed or timed-out read.
 function dirCopies(ctx, dir, opts) {
   let file = null;
   try {
@@ -79,28 +82,39 @@ function dirCopies(ctx, dir, opts) {
     file = null;
   }
   let keychain = null;
+  let keychainKnown = false;
   const run = runOf(opts);
-  if (platformOf(ctx, opts) === 'darwin' && run) {
+  const env = (opts && opts.env) || (ctx && ctx.env) || process.env;
+  const kcAllowed =
+    !!(opts && opts.allowKeychainPrompt === true) ||
+    !!(ctx && ctx.allowKeychainPrompt === true) ||
+    (env && env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1');
+  if (platformOf(ctx, opts) === 'darwin' && run && kcAllowed) {
     try {
-      const r = run(
-        '/usr/bin/security',
-        ['find-generic-password', '-s', _login.isoKeychainService(dir), '-w'],
-        undefined,
-        {
+      const svc = _login.isoKeychainService(dir);
+      const probe = run('/usr/bin/security', ['find-generic-password', '-s', svc], undefined, { timeoutMs: 8000 });
+      if (probe && probe.code === 0) {
+        const r = run('/usr/bin/security', ['find-generic-password', '-s', svc, '-w'], undefined, {
           timeoutMs: 8000,
-        },
-      );
-      if (r && r.code === 0 && r.stdout) keychain = _login.validBlob(String(r.stdout).trim());
+        });
+        if (r && r.code === 0 && r.stdout) {
+          keychain = _login.validBlob(String(r.stdout).trim());
+          keychainKnown = true;
+        }
+      } else if (probe && probe.code === 44) keychainKnown = true; // no such item
     } catch {
       keychain = null;
+      keychainKnown = false;
     }
   }
-  return { file: file, keychain: keychain };
+  return { file: file, keychain: keychain, keychainKnown: keychainKnown };
 }
 
 // The newer of the directory's copies.
 function dirCredential(ctx, dir, opts) {
-  const c = dirCopies(ctx, dir, opts);
+  return newerOf(dirCopies(ctx, dir, opts));
+}
+function newerOf(c) {
   if (c.file && c.keychain) return expiresOf(c.keychain) > expiresOf(c.file) ? c.keychain : c.file;
   return c.file || c.keychain;
 }
@@ -245,11 +259,16 @@ function prepare(ctx, name, opts) {
   // A directory signed in to another identity (a removed and re-added name, a `claude /login` inside it)
   // keeps nothing: the saved login of `name` replaces it.
   const foreign = sameAccount(ctx, name, identityOf(dir)) === false;
-  const current = foreign || token ? null : dirCredential(ctx, dir, opts);
+  const copies = foreign || token ? null : dirCopies(ctx, dir, opts);
+  const current = copies ? newerOf(copies) : null;
   let wrote = false;
   if (!token && (!current || expiresOf(stored) > expiresOf(current))) {
     atomicWrite(path.join(dir, '.credentials.json'), stored, 0o600);
-    removeKeychainCopy(ctx, dir, opts); // an older (or foreign) Keychain copy must not shadow it
+    // An older (or foreign) Keychain copy must not shadow it. Only a consented read can tell that the copy is
+    // older: claude may have moved a NEWER login out of .credentials.json into the Keychain, and deleting that
+    // one would lose the only valid login. Without consent, or when the read gave no answer, it stays.
+    if (hasKeychainConsent(ctx, opts) && (foreign || (copies && copies.keychainKnown)))
+      removeKeychainCopy(ctx, dir, opts);
     wrote = true;
   }
   const meta = profiles.read(ctx.configDir, name) || {};
@@ -379,8 +398,8 @@ function syncAll(ctx, opts) {
   });
 }
 
-// The account is removed: its directory keeps no login (the credential file, its Keychain copy and the
-// identity go; conversation files a job wrote stay).
+// The account is removed: its directory keeps no login (the credential file and the identity go, and its Keychain
+// copy with explicit Keychain consent; conversation files a job wrote stay).
 function forget(ctx, name, opts) {
   let dir;
   try {
@@ -394,7 +413,7 @@ function forget(ctx, name, opts) {
   } catch {
     /* ignore */
   }
-  removeKeychainCopy(ctx, dir, opts);
+  if (hasKeychainConsent(ctx, opts)) removeKeychainCopy(ctx, dir, opts);
   try {
     const cfgPath = path.join(dir, '.claude.json');
     const cfg = claudeCfg.readConfig(cfgPath);
