@@ -570,12 +570,16 @@ const TOOLS = [
     name: 'keyflip_instance_launch',
     title: 'Launch an AI tool instance',
     description:
-      'Launch a specific isolated instance of an AI tool. Closes all other instances first to avoid deep link routing traps. Ask the user first, then confirm=true.',
+      'Launch a specific isolated instance of an AI tool. Closes the other keyflip copies of the tool first (never the tool\'s own app) to avoid deep link routing traps; with alongside=true nothing is closed and the copy starts next to the running app. Ask the user first, then confirm=true.',
     inputSchema: {
       type: 'object',
       properties: {
         tool: { type: 'string', description: 'Tool name (claude | kiro | chatgpt | cursor).' },
         account: { type: 'string', description: 'Account slug/identifier.' },
+        alongside: {
+          type: 'boolean',
+          description: 'Start next to the tool\'s running app instead of closing other copies (default false).',
+        },
         confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
       },
       required: ['tool', 'account', 'confirm'],
@@ -586,11 +590,22 @@ const TOOLS = [
       needConfirm(args);
       const tool = String(args.tool);
       const account = String(args.account);
+      const alongside = args.alongside === true;
       // The switch gate: an MCP call cannot wait half an hour, so a critical job refuses it now (named).
-      const gq = await instanceGate(ctx, tool, account);
-      instances.launchInstance(tool, account);
+      // With alongside nothing is closed, so no quit happens and no gate is needed.
+      const gq = alongside ? null : await instanceGate(ctx, tool, account);
+      const res = await instances.launchInstance(tool, account, { alongside: alongside });
       _switchgate.afterReopen(ctx, gq);
-      return { launched: { tool: tool, account: account } };
+      return {
+        launched: {
+          tool: tool,
+          account: account,
+          started: res.started,
+          pid: res.pid,
+          code: res.code,
+          message: res.message,
+        },
+      };
     },
   },
   {
@@ -637,9 +652,9 @@ const TOOLS = [
       const tool = String(args.tool);
       const account = String(args.account);
       const gq = await instanceGate(ctx, tool, account);
-      instances.killInstance(tool, account);
+      const res = await instances.killInstance(tool, account);
       _switchgate.afterReopen(ctx, gq);
-      return { killed: { tool: tool, account: account } };
+      return { killed: { tool: tool, account: account, message: res.message } };
     },
   },
 

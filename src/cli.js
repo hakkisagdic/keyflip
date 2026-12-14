@@ -21779,23 +21779,28 @@ async function cmdInstance(ctx, rest) {
 
   if (sub === 'launch' || sub === 'start' || sub === 'open') {
     if (!tool || !account) {
-      return fail('usage: keyflip instance launch <tool> <account-slug>');
+      return fail('usage: keyflip instance launch <tool> <account-slug> [--alongside]');
     }
+    const alongside = rest.indexOf('--alongside') !== -1;
 
-    // Launching closes every other instance of the tool first: that is a quit, so it passes the gate.
+    // A launch closes the other keyflip copies of the tool unless --alongside is given, so only the
+    // closing path passes the quit gate. The tool's own app is never closed.
     let gq = null;
-    if (_switchgate.INSTANCE_TOOLS[tool]) {
+    if (!alongside && _switchgate.INSTANCE_TOOLS[tool]) {
       gq = await gateBeforeQuit(ctx, tool, account);
       if (!gq.ok) return fail('not launched, nothing was closed: ' + gq.reason);
     }
+    let res;
     try {
-      instances.launchInstance(tool, account);
-      wakeAfterReopen(ctx, gq);
-      print(style.ok('✅') + ' Launching ' + tool + ' for ' + account + ' (isolated instance)');
-      print('  It will take a moment to start. Use "keyflip instance list" to check status.');
+      res = await instances.launchInstance(tool, account, { alongside: alongside });
     } catch (e) {
+      wakeAfterReopen(ctx, gq);
       return fail(e.message);
     }
+    wakeAfterReopen(ctx, gq);
+    if (JSON_MODE) jsonOut({ instance: res });
+    if (res && res.code === 'main-app-running') return fail(res.message);
+    print(style.ok('✅') + ' ' + (res && res.message ? res.message : 'Launching ' + tool + ' for ' + account));
     return;
   }
 
@@ -21823,13 +21828,16 @@ async function cmdInstance(ctx, rest) {
       gq = await gateBeforeQuit(ctx, tool, account);
       if (!gq.ok) return fail('not killed: ' + gq.reason);
     }
+    let res;
     try {
-      instances.killInstance(tool, account);
-      wakeAfterReopen(ctx, gq);
-      print(style.ok('✅') + ' Killed ' + tool + ' instance for ' + account);
+      res = await instances.killInstance(tool, account);
     } catch (e) {
+      wakeAfterReopen(ctx, gq);
       return fail(e.message);
     }
+    wakeAfterReopen(ctx, gq);
+    if (JSON_MODE) jsonOut({ instance: res });
+    print(style.ok('✅') + ' ' + (res && res.message ? res.message : 'Killed ' + tool + ' instance for ' + account));
     return;
   }
 
@@ -21935,7 +21943,7 @@ async function cmdInstance(ctx, rest) {
     print('Usage:');
     print('  keyflip instance list [tool]                  List all instances (optionally filter by tool)');
     print('  keyflip instance create <tool> <account>      Create isolated instance for a tool+account');
-    print('  keyflip instance launch <tool> <account>      Launch isolated instance');
+    print('  keyflip instance launch <tool> <account> [--alongside]   Launch isolated instance');
     print('  keyflip instance focus <tool> <account>       Focus running instance window');
     print('  keyflip instance kill <tool> <account>        Kill running instance');
     print('  keyflip instance harden [tool] [account]      Apply the available auto-update switch (all by default)');

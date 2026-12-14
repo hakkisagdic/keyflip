@@ -60,7 +60,6 @@ const TOOL_ADAPTERS = {
     baseAppPath: '/Applications/Claude.app',
     userDataFlag: '--user-data-dir',
     configEnv: 'CLAUDE_CONFIG_DIR',
-    processPattern: 'Claude\\.app',
     supportsMultiInstance: true,
     // Squirrel updater, not Sparkle: Info.plist patching is inert. Claude does expose its own
     // config switch (`disableAutoUpdates` in userData/config.json), which is what we seed.
@@ -73,7 +72,6 @@ const TOOL_ADAPTERS = {
     baseAppPath: '/Applications/Kiro.app',
     userDataFlag: '--user-data-dir',
     configEnv: null, // no documented config-dir env for the desktop app
-    processPattern: 'Kiro\\.app',
     supportsMultiInstance: true,
     // Kiro ships no Sparkle keys; its updater (if any) is not plist-controlled, so do not
     // pretend to disable it. An updated clone is harmless — it just replaces that clone's bundle.
@@ -85,7 +83,6 @@ const TOOL_ADAPTERS = {
     baseAppPath: '/Applications/ChatGPT.app',
     userDataFlag: '--user-data-dir',
     configEnv: null,
-    processPattern: 'ChatGPT\\.app',
     supportsMultiInstance: true,
     disableAutoUpdate: true, // Sparkle present; keys are inserted (best-effort)
   },
@@ -95,7 +92,6 @@ const TOOL_ADAPTERS = {
     baseAppPath: '/Applications/Cursor.app',
     userDataFlag: '--user-data-dir',
     configEnv: null, // VS Code-style apps take --extensions-dir / --user-data-dir per profile
-    processPattern: 'Cursor\\.app',
     supportsMultiInstance: true,
     disableAutoUpdate: false, // Cursor updates via its own channel; not plist-controlled
   },
@@ -401,8 +397,8 @@ function listAllInstances(base) {
 
 // --- PID tracking ---
 
-function writePid(tool, accountSlug, pid) {
-  const p = pidFile(tool, accountSlug);
+function writePid(tool, accountSlug, pid, base) {
+  const p = pidFile(tool, accountSlug, base);
   try {
     fs.writeFileSync(p, String(pid), { mode: 0o600 });
   } catch (_) {
@@ -550,53 +546,249 @@ function createInstance(tool, accountSlug) {
 
 // --- Instance management ---
 
-function killAllToolInstances(tool) {
-  const adapter = getAdapter(tool);
-  console.log(`[instances] Closing all ${adapter.name} instances...`);
+// The process list is read as `ps -axo pid=,command=` text. Tests inject `opts.listProcesses`
+// returning an array of { pid, command }; a missing, empty or throwing list is a failure, never
+// "no processes running".
+function readProcesses(opts) {
+  if (opts && typeof opts.listProcesses === 'function') {
+    let list;
+    try {
+      list = opts.listProcesses();
+    } catch (e) {
+      return { ok: false, processes: [], reason: (e && e.message) || 'process list unreadable' };
+    }
+    if (!Array.isArray(list) || list.length === 0) {
+      return { ok: false, processes: [], reason: 'process list unreadable' };
+    }
+    const processes = list
+      .map((p) => ({ pid: Number(p && p.pid), command: String((p && p.command) || '') }))
+      .filter((p) => p.pid > 0);
+    if (!processes.length) return { ok: false, processes: [], reason: 'process list unreadable' };
+    return { ok: true, processes: processes };
+  }
+  const r = run('ps', ['-axo', 'pid=,command=']);
+  if (!r || r.code !== 0) return { ok: false, processes: [], reason: 'ps failed' };
+  const processes = [];
+  String(r.stdout || '')
+    .split('\n')
+    .forEach(function (line) {
+      const m = /^\s*([0-9]+)\s+(.*)$/.exec(line);
+      if (m) processes.push({ pid: parseInt(m[1], 10), command: m[2] });
+    });
+  if (!processes.length) return { ok: false, processes: [], reason: 'process list empty' };
+  return { ok: true, processes: processes };
+}
+
+// A process belongs to a copy only when its command line STARTS with a path inside the copy's own
+// directory, or names `--user-data-dir` with such a path. A pid recorded earlier proves nothing, and
+// an app path that merely appears in another program's arguments must never qualify.
+function belongsToDir(command, dir) {
+  const cmd = String(command || '');
+  if (!cmd) return false;
+  const needle = dir + path.sep; // boundary-safe: "work" must not match "work2"
+  if (cmd.indexOf(needle) === 0) return true;
+  const re = /(?:^|\s)--user-data-dir(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s"']+))/g;
+  let m;
+  while ((m = re.exec(cmd))) {
+    const value = m[1] || m[2] || m[3] || '';
+    if (value === dir || value.indexOf(needle) === 0) return true;
+  }
+  return false;
+}
+
+// Every live process that belongs to this copy (its main program and its helpers), by ownership.
+function pidsForDir(dir, processes) {
+  const out = [];
+  (processes || []).forEach(function (p) {
+    if (p.pid && p.pid !== process.pid && belongsToDir(p.command, dir)) out.push(p.pid);
+  });
+  return out;
+}
+
+function pidInTable(processes, pid) {
+  return (processes || []).some((p) => p.pid === pid);
+}
+
+// The copy's own main executable, not a helper: <dir>/<App>.app/Contents/MacOS/<App>.
+function mainProgramPath(dir, adapter) {
+  return path.join(dir, adapter.appName, 'Contents', 'MacOS', path.basename(adapter.appName, '.app'));
+}
+
+function pidOfMainProgram(processes, dir, adapter) {
+  const exe = mainProgramPath(dir, adapter);
+  for (const p of processes || []) {
+    const cmd = String(p.command || '');
+    if (cmd === exe || cmd.indexOf(exe + ' ') === 0) return p.pid;
+  }
+  return null;
+}
+
+// The tool's real app runs from its own install path, not from a keyflip copy under the instances folder.
+function mainAppRunning(adapter, processes) {
+  const needle = adapter.baseAppPath + path.sep;
+  return (processes || []).some(function (p) {
+    const cmd = String(p.command || '');
+    return cmd.indexOf(needle) === 0 && cmd.indexOf(instancesDir() + path.sep) !== 0;
+  });
+}
+
+// Signals go through process.kill, never a shell command, and are injectable for tests.
+function signalPid(pid, sig, opts) {
+  const send =
+    (opts && opts.signal) ||
+    function (p, s) {
+      return process.kill(p, s);
+    };
   try {
-    run('pkill', ['-f', adapter.processPattern]);
+    send(pid, sig);
+    return true;
   } catch (_) {
-    // No instances running
+    return false;
   }
 }
 
-function launchInstance(tool, accountSlug) {
+function focusPid(pid, opts) {
+  if (opts && typeof opts.focus === 'function') return opts.focus(pid);
+  try {
+    run('osascript', [
+      '-e',
+      `tell application "System Events" to set frontmost of first process whose unix id is ${pid} to true`,
+    ]);
+  } catch (_) {
+    /* best effort */
+  }
+}
+
+const PID_LOOKUP_TIMEOUT_MS = 10000;
+const PID_LOOKUP_INTERVAL_MS = 250;
+
+// After the start, find the window pid inside the copy's own directory: its main program, never a
+// helper and never the first pattern hit. Up to 10 seconds; a failed read or no hit records no pid.
+async function awaitInstancePid(dir, adapter, opts) {
+  const raw = opts && typeof opts.lookupTimeoutMs === 'number' ? opts.lookupTimeoutMs : PID_LOOKUP_TIMEOUT_MS;
+  const timeoutMs = Math.max(0, Math.min(PID_LOOKUP_TIMEOUT_MS, raw));
+  const intervalMs = opts && typeof opts.pollIntervalMs === 'number' ? opts.pollIntervalMs : PID_LOOKUP_INTERVAL_MS;
+  const sleep = (opts && opts.sleep) || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const table = readProcesses(opts);
+    if (!table.ok) return { pid: null, reason: 'process list unreadable' };
+    const pid = pidOfMainProgram(table.processes, dir, adapter);
+    if (pid) return { pid: pid, reason: null };
+    if (Date.now() >= deadline) return { pid: null, reason: 'no process found' };
+    await sleep(intervalMs);
+  }
+}
+
+// Instance paths for launch/kill without probing the recorded pid: the process list decides what is
+// running, not the pid file.
+function instanceInfo(tool, accountSlug, base) {
   const adapter = getAdapter(tool);
-  const instance = getInstance(tool, accountSlug);
+  const dir = path.join(base || instancesDir(), tool, accountSlug);
+  if (!fs.existsSync(dir)) return null;
+  return {
+    tool: tool,
+    slug: accountSlug,
+    dir: dir,
+    appPath: path.join(dir, adapter.appName),
+    userDataDir: path.join(dir, 'User Data'),
+    configDir: path.join(dir, 'Config'),
+    pid: readPid(tool, accountSlug, base),
+  };
+}
+
+async function launchInstance(tool, accountSlug, opts) {
+  opts = opts || {};
+  const adapter = getAdapter(tool);
+  const instance = instanceInfo(tool, accountSlug, opts.base);
   if (!instance) {
     throw new Error(`No instance found for ${tool}/${accountSlug}. Create it first.`);
   }
+  const alongside = opts.alongside === true;
+  const base = opts.base;
 
-  // Close all other instances of this tool first (deep link trap avoidance)
-  killAllToolInstances(tool);
-
-  console.log(`[instances] Launching ${adapter.name} for ${accountSlug}...`);
-
-  // Launch with --user-data-dir and (when the tool defines one) a config env var
-  const launchArgs = ['-a', instance.appPath, '--args', `${adapter.userDataFlag}=${instance.userDataDir}`];
-
-  const env = Object.assign({}, process.env);
-  if (adapter.configEnv) env[adapter.configEnv] = instance.configDir;
-
-  // run(cmd, args, input, opts): the third slot is stdin, not options — passing { env } there threw
-  // ("options.stdio[0] must be a string or Buffer") on every launch.
-  const result = run('open', launchArgs, undefined, { env: env });
-
-  if (result.code !== 0) {
-    throw new Error(`Failed to launch ${adapter.name}: ${result.stderr}`);
+  // Read the process list once; a failed or empty list stops everything (nothing closed, nothing started).
+  const table = readProcesses(opts);
+  if (!table.ok) {
+    throw new Error(
+      `Cannot read the process list, so keyflip cannot tell which ${adapter.name} processes belong to a copy. ` +
+        'Nothing was closed or started.',
+    );
   }
 
-  // Find the new PID after a short delay
-  setTimeout(() => {
-    const pgrepResult = run('pgrep', ['-f', adapter.processPattern]);
-    if (pgrepResult.code === 0 && pgrepResult.stdout.trim()) {
-      const pid = parseInt(pgrepResult.stdout.trim().split('\n')[0], 10);
-      writePid(tool, accountSlug, pid);
-      console.log(`[instances] Instance started (PID: ${pid})`);
-    }
-  }, 2000);
+  // The tool's own app is running: never close it, and do not start a second window a sign-in link
+  // could route into. `--alongside` starts the copy next to it instead.
+  if (!alongside && mainAppRunning(adapter, table.processes)) {
+    return {
+      started: false,
+      pid: null,
+      code: 'main-app-running',
+      message:
+        `${adapter.appName} is running. A sign-in link could open in the wrong window, and keyflip does not ` +
+        `close ${adapter.appName}. Quit it first, or re-run with --alongside to start the copy next to it.`,
+    };
+  }
 
-  return true;
+  // This account's copy already runs: start nothing, bring it to the front.
+  const ownPids = pidsForDir(instance.dir, table.processes);
+  if (ownPids.length) {
+    const ownPid = pidOfMainProgram(table.processes, instance.dir, adapter) || ownPids[0];
+    focusPid(ownPid, opts);
+    return {
+      started: false,
+      pid: ownPid,
+      code: 'already-running',
+      message: `${adapter.name} for ${accountSlug} is already running; brought it to the front.`,
+    };
+  }
+
+  // Close the other keyflip copies of this tool (their own pids only), after the main-app check and
+  // never with --alongside. The tool's real app is not a copy and is never in this set.
+  const closed = [];
+  if (!alongside) {
+    listInstances(tool, base)
+      .filter((other) => other.slug !== accountSlug)
+      .forEach((other) => {
+        pidsForDir(other.dir, table.processes).forEach((pid) => {
+          if (signalPid(pid, 'SIGTERM', opts)) closed.push(pid);
+        });
+      });
+  }
+
+  // Launch with --user-data-dir and (when the tool defines one) a config env var. The starter is
+  // injectable for tests; the real one goes through `open`.
+  const env = Object.assign({}, process.env);
+  if (adapter.configEnv) env[adapter.configEnv] = instance.configDir;
+  const start =
+    opts.start ||
+    function (appPath, userDataFlag, userDataDir, startEnv) {
+      return run('open', ['-a', appPath, '--args', `${userDataFlag}=${userDataDir}`], undefined, { env: startEnv });
+    };
+  const result = start(instance.appPath, adapter.userDataFlag, instance.userDataDir, env);
+  if (!result || result.code !== 0) {
+    throw new Error(`Failed to launch ${adapter.name}: ${(result && result.stderr) || 'unknown error'}`);
+  }
+
+  const found = await awaitInstancePid(instance.dir, adapter, opts);
+  if (found.pid) {
+    writePid(tool, accountSlug, found.pid, base);
+    return {
+      started: true,
+      pid: found.pid,
+      code: alongside ? 'alongside-started' : 'started',
+      closed: closed,
+      message: `Launched ${adapter.name} for ${accountSlug} (PID ${found.pid}).`,
+    };
+  }
+  return {
+    started: true,
+    pid: null,
+    code: 'started-no-pid',
+    closed: closed,
+    message:
+      `Started ${adapter.name} for ${accountSlug}, but keyflip could not find the window process inside the ` +
+      'copy, so no pid was recorded.',
+  };
 }
 
 function focusInstance(tool, accountSlug) {
@@ -623,67 +815,91 @@ function focusInstance(tool, accountSlug) {
   }
 }
 
-// Every live process whose command line points into this instance dir. Killing only the PID that
-// `open` started left Electron helpers behind (ChatGPT's crashpad handlers and its global
-// bare-modifier-monitor survived indefinitely), so cleanup must be by instance path — the one
-// string every process of that clone shares. Exact substring match, no regex from user data.
-function pidsForDir(dir) {
-  const r = run('ps', ['-axo', 'pid=,command=']);
-  if (r.code !== 0) return [];
-  const needle = dir + path.sep; // boundary-safe: "work" must not match "work2"
-  const out = [];
-  String(r.stdout)
-    .split('\n')
-    .forEach(function (line) {
-      if (line.indexOf(needle) === -1) return;
-      const pid = parseInt(line.trim().split(/\s+/)[0], 10);
-      if (pid > 0 && pid !== process.pid) out.push(pid);
-    });
-  return out;
-}
-
-function killInstance(tool, accountSlug) {
-  const instance = getInstance(tool, accountSlug);
+async function killInstance(tool, accountSlug, opts) {
+  opts = opts || {};
+  const adapter = getAdapter(tool);
+  const instance = instanceInfo(tool, accountSlug, opts.base);
   if (!instance) {
     throw new Error(`No instance found for ${tool}/${accountSlug}`);
   }
+  const base = opts.base;
 
-  const adapter = getAdapter(tool);
-  const pids = pidsForDir(instance.dir);
-  if (!instance.running && !pids.length) {
-    console.log(`[instances] Instance ${tool}/${accountSlug} is not running`);
-    return;
+  const first = readProcesses(opts);
+  if (!first.ok) {
+    throw new Error(
+      `Cannot read the process list, so keyflip cannot tell which ${adapter.name} processes belong to this ` +
+        'copy. Nothing was signalled.',
+    );
+  }
+
+  // Ownership is decided by the fresh process list. The recorded pid never stands on its own.
+  const owned = pidsForDir(instance.dir, first.processes);
+  const recorded = instance.pid;
+  const recordedOwned = !!(recorded && owned.indexOf(recorded) !== -1);
+  const recordedForeign = !!(recorded && !recordedOwned && pidInTable(first.processes, recorded));
+
+  if (!owned.length) {
+    if (recorded) clearPid(tool, accountSlug, base);
+    return {
+      killed: false,
+      signalled: [],
+      code: recorded ? 'gone' : 'not-running',
+      message: recorded
+        ? `The ${adapter.name} window for ${accountSlug} is gone; nothing was signalled and the recorded pid was cleared.`
+        : `Instance ${tool}/${accountSlug} is not running`,
+    };
   }
 
   console.log(`[instances] Killing ${adapter.name} instance for ${accountSlug}...`);
 
-  if (pids.indexOf(instance.pid) === -1 && instance.pid) pids.push(instance.pid);
-  pids.forEach(function (pid) {
-    try {
-      run('kill', [String(pid)]);
-    } catch (_) {
-      /* already gone */
-    }
+  // SIGTERM only the pids that belong to this copy right now.
+  const signalled = [];
+  owned.forEach(function (pid) {
+    if (signalPid(pid, 'SIGTERM', opts)) signalled.push(pid);
   });
+  if (recorded && !recordedOwned) clearPid(tool, accountSlug, base);
 
-  // Children may take a moment to unwind; anything still holding the clone gets SIGKILL.
-  setTimeout(function () {
-    const left = pidsForDir(instance.dir);
-    left.forEach(function (pid) {
-      try {
-        run('kill', ['-9', String(pid)]);
-      } catch (_) {
-        /* ignore */
-      }
+  return (async function () {
+    // Give the app time to unwind, then re-read: SIGKILL only what still belongs to this copy.
+    const delayMs = typeof opts.killDelayMs === 'number' ? Math.max(0, opts.killDelayMs) : 2000;
+    const sleep = opts.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    await sleep(delayMs);
+
+    const after = readProcesses(opts);
+    if (!after.ok) {
+      clearPid(tool, accountSlug, base);
+      return {
+        killed: true,
+        signalled: signalled,
+        forceKilled: [],
+        code: 'killed-unknown-leftovers',
+        message:
+          `Signalled ${adapter.name} for ${accountSlug}, but the process list could not be read afterwards, so ` +
+          'leftover helper processes are unknown. The recorded pid was cleared.',
+      };
+    }
+
+    const leftover = pidsForDir(instance.dir, after.processes);
+    leftover.forEach(function (pid) {
+      signalPid(pid, 'SIGKILL', opts);
     });
-    clearPid(tool, accountSlug);
-    if (left.length) console.log(`[instances] Force-killed ${left.length} leftover process(es)`);
-    console.log(
-      '[instances] Instance killed' + (instance.pid ? ` (PID: ${instance.pid})` : ' (cleaned up leftover processes)'),
-    );
-  }, 2000);
-  // The pending timer keeps the CLI alive until the sweep completes; the caller prints success
-  // after this function returns (the process exits only once the timer has fired).
+    clearPid(tool, accountSlug, base);
+
+    const foreignNote = recordedForeign
+      ? ' The recorded pid now belongs to another program, so it was not signalled.'
+      : '';
+    return {
+      killed: true,
+      signalled: signalled,
+      forceKilled: leftover,
+      code: 'killed',
+      message:
+        `Killed ${adapter.name} instance for ${accountSlug}` +
+        (leftover.length ? ` (force-killed ${leftover.length} leftover process(es))` : '') +
+        '.' +
+        foreignNote,
+    };
+  })();
 }
 
 // --- Integration helpers ---
@@ -702,7 +918,6 @@ export {
   launchInstance,
   focusInstance,
   killInstance,
-  killAllToolInstances,
   updateState,
   hardenInstance,
   TOOL_ADAPTERS,
