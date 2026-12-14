@@ -44,6 +44,7 @@ import * as tiers from './tiers.js';
 import * as uninstallmod from './uninstall.js';
 import * as exec from './exec.js';
 import { run } from './exec.js';
+import * as _keychainwait from './keychainwait.js';
 import dgram from 'dgram';
 
 // Transport auto-detection for fleet (LAN → Tailscale → shared folder)
@@ -242,7 +243,36 @@ function print(s) {
 }
 function jsonOut(obj) {
   if (!JSON_MODE) return;
-  process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, obj)) + '\n');
+  // A Keychain read that timed out or was skipped makes the answer incomplete: say which items were not read
+  // (FAB-5184). The answer itself is still delivered, with the same exit code.
+  const kc = _keychainwait.report(KEYCHAIN_MARK);
+  const body =
+    kc && obj && typeof obj === 'object' && !Array.isArray(obj) && obj.keychain === undefined
+      ? Object.assign({}, obj, { keychain: kc })
+      : obj;
+  process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, body)) + '\n');
+}
+// Where this run's Keychain records start (main() sets it; an in-process caller may run main() more than once).
+let KEYCHAIN_MARK = 0;
+let keychainExitLine = false;
+function sayUnreadKeychainOnExit() {
+  if (keychainExitLine) return;
+  keychainExitLine = true;
+  process.once('exit', function () {
+    const kc = _keychainwait.report(0);
+    if (!kc) return;
+    try {
+      // writeSync: an async stderr write to a pipe can be lost at exit on macOS.
+      fs.writeSync(
+        2,
+        'keyflip: the Keychain did not answer, so these items were not read: ' +
+          kc.unread.join(', ') +
+          '. This answer is incomplete.\n',
+      );
+    } catch {
+      /* stderr is closed: the JSON field still says it */
+    }
+  });
 }
 function fail(msg, extra) {
   const safe = redact(String(msg == null ? '' : msg));
@@ -21163,6 +21193,8 @@ async function main(argv, injectedCtx) {
 
   const cmd = argv[0];
   const rest = argv.slice(1);
+  KEYCHAIN_MARK = _keychainwait.mark();
+  sayUnreadKeychainOnExit();
   // Before anything is created, opened, logged or migrated: asking for help changes nothing.
   if (helpRequested(cmd, rest)) {
     printCommandHelp(cmd);

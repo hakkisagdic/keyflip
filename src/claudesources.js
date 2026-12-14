@@ -27,7 +27,7 @@ import * as _profiles from './profiles.js';
 import * as _config from './config.js';
 import * as _identity from './identity.js';
 import * as _appauth from './appauth.js';
-import { spawnSync } from 'child_process';
+import { run as execRun } from './exec.js';
 
 const FILE = 'usage-sources.json';
 const MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
@@ -209,16 +209,23 @@ function resolveDesktopPassword(ctx, opts, nowMs) {
   if (typeof last === 'number' && nowMs - last < DESKTOP_KEY_RETRY_MS) {
     return { win32: false, pw: null, note: 'the desktop Safe Storage key was unavailable (asked again later)' };
   }
+  // Through exec.run, so the read has a limit and is skipped while the Keychain did not answer (FAB-5184).
   const r =
     ctx && ctx.platform === 'linux'
-      ? spawnSync('secret-tool', ['lookup', 'application', 'Claude'], { encoding: 'utf8', timeout: 5000 })
-      : spawnSync('/usr/bin/security', ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'], {
-          encoding: 'utf8',
-          timeout: 5000,
-        });
-  if (r.status !== 0 || !r.stdout) {
-    st._desktopKey = { deniedAt: nowMs };
-    writeState(ctx, st);
+      ? execRun('secret-tool', ['lookup', 'application', 'Claude'], undefined, { timeoutMs: 5000 })
+      : execRun(
+          '/usr/bin/security',
+          ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'],
+          undefined,
+          { timeoutMs: 5000 },
+        );
+  if (r.code !== 0 || !r.stdout) {
+    // A Keychain that did not answer is not a refusal: nothing is remembered on disk, so the next run asks again
+    // (a 6-hour "denied" mark here would also hide the item from the answer's list of what was not read).
+    if (!r.timedOut && !r.skipped) {
+      st._desktopKey = { deniedAt: nowMs };
+      writeState(ctx, st);
+    }
     return { win32: false, pw: null, note: 'the desktop Safe Storage key was unavailable' };
   }
   return { win32: false, pw: r.stdout.replace(/\r?\n$/, ''), note: null };

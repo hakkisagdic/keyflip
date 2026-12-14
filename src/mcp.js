@@ -10,6 +10,7 @@
 // the new credential up on its next request); Desktop follows through a pending
 // restart that only the autoswitch service takes, while Desktop is idle (P5).
 import readline from 'readline';
+import * as _keychainwait from './keychainwait.js';
 import * as core from './core.js';
 import * as profiles from './profiles.js';
 import * as instances from './instances.js';
@@ -7608,7 +7609,14 @@ function toolDescriptor(t) {
 async function executeTool(ctx, tool, args, deps) {
   // Paywall gate (NO-OP unless KEYFLIP_LICENSING is enabled): map the tool to its tier + block if insufficient.
   _license.requireForName(ctx, tool.name);
-  return tool.name === 'keyflip_status' ? await tool.run(ctx, args, deps) : await tool.run(ctx, args);
+  const kcMark = _keychainwait.mark();
+  const result = tool.name === 'keyflip_status' ? await tool.run(ctx, args, deps) : await tool.run(ctx, args);
+  // A Keychain read that timed out or was skipped during this call makes the result incomplete: name the items
+  // (FAB-5184). Two calls at the same time may name each other's items: that over-reports, it never hides one.
+  const kc = _keychainwait.report(kcMark);
+  if (kc && result && typeof result === 'object' && !Array.isArray(result) && result.keychain === undefined)
+    return Object.assign({}, result, { keychain: kc });
+  return result;
 }
 
 function rewriteDelegatedStatus(parsed, parentMcpServer) {
