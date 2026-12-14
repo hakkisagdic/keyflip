@@ -220,7 +220,6 @@ function foldedReason(ctx, label) {
   );
 }
 
-
 /** The parts this daemon runs: daemon.parts, plus the optional ones `daemon start` folded in. */
 function partNames(ctx) {
   const want = String(cfg(ctx, 'daemon.parts', 'refresh,refresh-due,runner,agent,usage,claude-usage,limit-watch'))
@@ -506,11 +505,11 @@ function createSupervisor(ctx, opts) {
     Object.keys(parts).forEach(function (n) {
       const p = parts[n];
       if (stopping || p.kind !== 'periodic' || p.state !== 'waiting' || p.backoff) return;
+      if (!p.timer) return; // its timer has fired: the launch is under way, a second plan would start it twice
       const next = readEvery(ctx, n, p.everyMinutes);
       if (next === p.everyMinutes) return;
       p.everyMinutes = next;
-      if (p.timer) clearTimer(p.timer);
-      p.timer = null;
+      clearTimer(p.timer);
       const from = p.waitStartedAt != null ? p.waitStartedAt : now();
       const wait = Math.max(0, from + next * 60000 - now());
       p.nextRunAt = now() + wait;
@@ -766,9 +765,7 @@ function serveUi(ctx, opts) {
           return Date.now();
         };
   const rawTtl =
-    opts.snapshotTtlMs != null
-      ? Number(opts.snapshotTtlMs)
-      : Number(cfg(ctx, 'daemon.snapshotTtlMs', SNAPSHOT_TTL_MS));
+    opts.snapshotTtlMs != null ? Number(opts.snapshotTtlMs) : Number(cfg(ctx, 'daemon.snapshotTtlMs', SNAPSHOT_TTL_MS));
   const ttlMs = Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : SNAPSHOT_TTL_MS;
   const rawIdleMs =
     opts.snapshotIdleMs != null
@@ -908,10 +905,7 @@ function serveUi(ctx, opts) {
     if (url === '/v1/usage' || url === '/v1/pace') {
       lastRequestAt = now();
       const send = function (code, type, body, extraHeaders) {
-        res.writeHead(
-          code,
-          Object.assign({ 'content-type': type, 'cache-control': 'no-store' }, extraHeaders || {}),
-        );
+        res.writeHead(code, Object.assign({ 'content-type': type, 'cache-control': 'no-store' }, extraHeaders || {}));
         res.end(body);
       };
       const work =
@@ -1167,14 +1161,7 @@ function runningRunnerJobs(ctx, opts) {
 /** One-line summary of a running runner job for refusal messages. */
 function formatRunningJob(j) {
   return (
-    j.id +
-    '  ' +
-    j.state +
-    '  ' +
-    (j.owner || '-') +
-    (j.label ? ' [' + j.label + ']' : '') +
-    '  pid=' +
-    (j.pid || '-')
+    j.id + '  ' + j.state + '  ' + (j.owner || '-') + (j.label ? ' [' + j.label + ']' : '') + '  pid=' + (j.pid || '-')
   );
 }
 

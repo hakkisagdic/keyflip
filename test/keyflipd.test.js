@@ -362,7 +362,11 @@ test('daemon: a part waiting out a failed start keeps its back-off when the inte
   const started = tm.now();
   const waiting = s.snapshot().parts.usage;
   assert.strictEqual(waiting.state, 'waiting');
-  assert.strictEqual(Date.parse(waiting.nextRunAt), started + 10 * 60000, 'the failed-start back-off, capped at 10 min');
+  assert.strictEqual(
+    Date.parse(waiting.nextRunAt),
+    started + 10 * 60000,
+    'the failed-start back-off, capped at 10 min',
+  );
   config.set(ctx, 'daemon.usageMinutes', 60);
   await tm.advance(61000);
   const after = s.snapshot().parts.usage;
@@ -413,10 +417,47 @@ test('daemon: after stop no check can start a part even if the interval changed 
   spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'conv-index').exitWith(0);
   config.set(ctx, 'daemon.convMinutes', 60); // changed, but no check has run yet
   await s.stop({ waitMs: 10 });
+  assert.strictEqual(tm.pending(), 0, 'stop clears the check too, so the process can end');
   const before = spawn.spawned.length;
   await tm.advance(120 * 60000);
   assert.strictEqual(spawn.spawned.length, before, 'nothing starts after stop');
   assert.strictEqual(tm.pending(), 0, 'no timer is left behind');
+});
+
+test('daemon: a check that falls into a launch under way plans no second start', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'daemon.convMinutes', 360);
+  const spawn = fakeSpawner();
+  const tm = fakeTimers();
+  const part = d.PARTS['conv-index'];
+  const orig = part.argv;
+  const s = d.createSupervisor(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['conv-index'],
+    now: tm.now,
+    setTimer: tm.setTimer,
+    clearTimer: tm.clearTimer,
+  });
+  try {
+    await s.start();
+    spawn.spawned[0].exitWith(0);
+    const held = [];
+    part.argv = () => new Promise((resolve) => held.push(resolve));
+    await tm.advance(360 * 60000); // the part's timer fires; its command is still being put together
+    assert.strictEqual(held.length, 1);
+    config.set(ctx, 'daemon.convMinutes', 30);
+    await tm.advance(60000);
+    assert.strictEqual(held.length, 1, 'the check leaves a part alone while it is being started');
+    held.forEach((resolve) => resolve(SELF));
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(periodicNames(spawn, 'conv-index'), 2, 'one new run');
+    spawn.spawned[1].exitWith(0);
+    assert.strictEqual(s.snapshot().parts['conv-index'].everyMinutes, 30, 'the next wait uses the new number');
+  } finally {
+    part.argv = orig;
+    await s.stop({ waitMs: 10 });
+  }
 });
 
 test('daemon: a periodic run over its time limit is stopped; the back-off grows and is capped', async function () {
