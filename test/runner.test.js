@@ -3446,6 +3446,11 @@ test('FAB-3895: FAB-3801 load acceptance — 0 ps calls with no eligible jobs, a
     idleSampleEveryMs: 60 * 1000,
     handleSignals: false,
     signal: acA.signal,
+    // the system's folder events can be many seconds late on a loaded machine, and the slow pass is off here
+    watch: function (_dir, cb) {
+      const iv = setInterval(cb, 25);
+      return { close: () => clearInterval(iv) };
+    },
     spawn: fakeA.spawn,
     deps: {
       nowMs: () => nowA,
