@@ -9878,7 +9878,7 @@ const CONV_USAGE = [
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
   '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
-  '       keyflip conv forget <id> [--confirm]   remove one conversation from the index (without --confirm it only shows what it would remove)',
+  '       keyflip conv forget <id> [--confirm] [--undo]   remove one conversation from the main and raw index layers (without --confirm it only shows what it would remove; --undo stops skipping it)',
   '       keyflip conv image <hash> [--open] [--out <file>] [--json]   one stored image by its full sha256 or the 16-character #… of its label',
   "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
@@ -11796,11 +11796,21 @@ async function cmdConv(ctx, rest) {
     const ref = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!ref) return fail(CONV_USAGE);
     const confirm = args.indexOf('--confirm') !== -1;
+    const undo = args.indexOf('--undo') !== -1;
     let res;
     try {
-      res = _convindex.forget(ctx, ref, { confirm: confirm });
+      res = _convindex.forget(ctx, ref, { confirm: confirm, undo: undo });
     } catch (e) {
       return convFailLoad(e);
+    }
+    if (undo) {
+      if (JSON_MODE) return jsonOut(res);
+      print(
+        res.undone
+          ? style.ok('✅') + ' no longer forgotten: ' + res.id + ' — the next build indexes it again'
+          : 'Still forgotten: ' + res.id + ' (run again with --confirm)',
+      );
+      return;
     }
     // The conversation is out of the index, but something of it is still on disk: say which file, exit 1.
     const left = res.leftOnDisk || [];
