@@ -699,6 +699,7 @@ test('agent: with no model reachable anywhere, renew and quota still run and the
     syncBack: () => [],
     syncForward: () => [],
     jobs: async () => [],
+    tools: async () => [],
     pace: (c) => pace.pace(c, paceDeps()),
     useModel: true,
     // every source refuses: keysmith has no profile, ollama is off, claude-api has no profile
@@ -731,6 +732,7 @@ test('agent: with no model reachable anywhere, renew and quota still run and the
     syncBack: () => [],
     syncForward: () => [],
     jobs: async () => [],
+    tools: async () => [],
     pace: (c) => pace.pace(c, paceDeps()),
     useModel: true,
     summarize: async () => ({ ok: true, text: 'All quiet; low takes new work.', model: 'cheap' }),
@@ -1074,6 +1076,7 @@ test('state files the daemon and the agent write at the top of configDir are nev
     syncBack: () => [],
     syncForward: () => [],
     jobs: async () => [],
+    tools: async () => [],
     pace: (c) => pace.pace(c, paceDeps()),
     useModel: false,
   });
