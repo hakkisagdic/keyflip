@@ -49,7 +49,6 @@ function fakeMac(opts) {
     throw new Error('unexpected osascript call: ' + script.slice(0, 80));
   };
   let slept = 0;
-  let t = 0;
   return {
     state: state,
     calls: calls,
@@ -57,10 +56,8 @@ function fakeMac(opts) {
     opts: {
       run: run,
       isRunning: () => state.up,
-      now: () => t,
       sleep: async (ms) => {
         slept += ms;
-        t += ms;
       },
       waitMs: 5000,
       pollMs: 500,
@@ -579,8 +576,7 @@ test('K5: a slow process check cannot stretch the call past one check after wait
     },
   });
   assert.strictEqual(r.result, 'timeout');
-  assert.strictEqual(quits, 1);
-  assert.strictEqual(checkStarts.length, 1, 'the first check already used the whole wait');
+  assert.strictEqual(quits, 0, 'the first check used the whole wait, so no osascript is started');
   assert.ok(checkStarts.filter((s) => s >= 1200).length <= 1, 'at most one process check may start after the limit');
   assert.ok(t <= 1200 + 2000, 'the call ends at most one check after the limit, t=' + t);
 });
@@ -618,4 +614,118 @@ test('K6: a system clock jump back does not stretch the wait', async function ()
   } finally {
     Date.now = realNow;
   }
+});
+
+// ---- FAB-4822 fix round: one clock reading, whole-millisecond limits, no call after the wait ----------
+
+test('the first process check gets a whole-millisecond timeout', async function () {
+  const limits = [];
+  const r = await appctl.quitClaude('darwin', {
+    now: () => 0,
+    waitMs: 3000.5,
+    run: function (cmd, _args, _input, callOpts) {
+      if (cmd !== 'sh') throw new Error('unexpected command: ' + cmd);
+      limits.push(callOpts && callOpts.timeoutMs);
+      if (!Number.isInteger(callOpts && callOpts.timeoutMs)) throw new RangeError('non-integer timeoutMs');
+      return { code: 0, stdout: '0\n', stderr: '' };
+    },
+  });
+  assert.strictEqual(r.result, 'closed');
+  assert.deepStrictEqual(limits, [3001]);
+});
+
+test('the press path reads the clock once: a second reading must not cancel a press the first allowed', async function () {
+  let t = 0;
+  let pressStage = false;
+  let reads = 0;
+  let presses = 0;
+  const r = await appctl.quitClaude('darwin', {
+    now: function () {
+      if (!pressStage) return t;
+      reads++;
+      return reads === 1 ? 700 : 950;
+    },
+    waitMs: 1000,
+    pollMs: 500,
+    graceMs: 0,
+    isRunning: () => true,
+    sleep: async function (ms) {
+      t += ms;
+    },
+    run: function (_cmd, args) {
+      const script = osaScript(args);
+      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
+      if (/application processes whose background only/.test(script)) {
+        pressStage = true;
+        reads = 0;
+        return { code: 0, stdout: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']), stderr: '' };
+      }
+      if (/on run argv/.test(script)) {
+        presses++;
+        pressStage = false;
+        t = 1000;
+        return { code: 0, stdout: 'pressed', stderr: '' };
+      }
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(presses, 1, 'one clock reading: the press uses the time the first reading saw');
+  assert.strictEqual(r.result, 'timeout');
+});
+
+test('the first check using the whole wait starts no quit request even when the app is running', async function () {
+  let t = 0;
+  let quits = 0;
+  let quitTimeout = null;
+  const r = await appctl.quitClaude('darwin', {
+    now: () => t,
+    waitMs: 1200,
+    pollMs: 500,
+    graceMs: 0,
+    run: function (cmd, args, _input, callOpts) {
+      if (cmd === 'sh') {
+        t += 2000;
+        return { code: 0, stdout: '2\n', stderr: '' };
+      }
+      const script = osaScript(args);
+      if (/to quit/.test(script)) {
+        quits++;
+        quitTimeout = callOpts && callOpts.timeoutMs;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(r.result, 'timeout');
+  assert.strictEqual(quits, 0, 'no request after the wait is spent');
+  assert.strictEqual(quitTimeout, null);
+});
+
+test('an injected sleep without an injected clock still bounds the wait', async function () {
+  let slept = 0;
+  const steps = [];
+  let quits = 0;
+  const r = await appctl.quitClaude('darwin', {
+    waitMs: 300,
+    pollMs: 100,
+    graceMs: 0,
+    isRunning: () => true,
+    sleep: async function (ms) {
+      slept += ms;
+      steps.push(ms);
+    },
+    run: function (_cmd, args) {
+      const script = osaScript(args);
+      if (/to quit/.test(script)) {
+        quits++;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (/application processes whose background only/.test(script)) return { code: 0, stdout: '', stderr: '' };
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(r.result, 'timeout');
+  assert.strictEqual(quits, 1);
+  assert.deepStrictEqual(steps, [100, 100]);
+  assert.strictEqual(slept, 200);
 });

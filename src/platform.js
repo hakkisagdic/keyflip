@@ -357,17 +357,21 @@ async function quitClaude(p, opts) {
 
   // The default clock is monotonic: a changed system time can neither cut nor stretch the wait.
   // `opts.now` still replaces it (tests inject a fake clock).
-  const now =
-    typeof opts.now === 'function'
-      ? opts.now
-      : function () {
-          return performance.now();
-        };
+  const hasNow = typeof opts.now === 'function';
+  const now = hasNow
+    ? opts.now
+    : function () {
+        return performance.now();
+      };
   // The clock starts before the first process check, so a slow check counts against the wait. A check
   // that outlives the wait is the one last check the whole call may take after it.
   const started = now();
+  // The sleep sum is still a clock for callers that inject `sleep` without `now` (tests do): the wall
+  // clock cannot see a fake sleep. With the default clock it is only a lower bound.
+  let slept = 0;
   const elapsed = function () {
-    return Math.max(0, now() - started);
+    const wall = Math.max(0, now() - started);
+    return hasNow ? wall : Math.max(wall, slept);
   };
   const remaining = function () {
     return Math.max(0, waitMs - elapsed());
@@ -381,7 +385,8 @@ async function quitClaude(p, opts) {
         }
       : function () {
           if (testMode()) return isDesktopAppRunning(p) ? 'running' : 'stopped';
-          const limit = Math.min(PROCESS_CHECK_MAX_MS, Math.max(PROCESS_CHECK_MIN_MS, remaining()));
+          // Ceil: spawnSync rejects a non-integer timeout, and the default clock is fractional.
+          const limit = Math.ceil(Math.min(PROCESS_CHECK_MAX_MS, Math.max(PROCESS_CHECK_MIN_MS, remaining())));
           return desktopAppProcessState(runner, limit);
         };
   // One clock reading per call. With less than NO_TIME_LEFT_MS left nothing is started and the caller
@@ -397,15 +402,27 @@ async function quitClaude(p, opts) {
   // quit event gets no answer until someone presses a button, so a plain `tell ... to quit` would block
   // this (synchronous) runner for the whole Apple-event timeout before a single dialog is read.
   // The first request always has a limit: what is left, or QUIT_REQUEST_TIMEOUT_MS when waitMs is 0 or
-  // negative (waitMs 0 still means one request and no waiting loop).
+  // negative (waitMs 0 still means one request and no waiting loop). When the first check used the whole
+  // wait, no request is started: an osascript started after the limit is gone is only killed unread.
+  // A first check that could not tell (unknown) is still asked as usual, with a real limit.
   let state = appState();
   if (state === 'stopped') return { result: 'closed', message: 'Claude was not running.' };
-  const firstLimit = waitMs > 0 ? Math.max(1, Math.ceil(remaining())) : QUIT_REQUEST_TIMEOUT_MS;
-  const asked = opts.appPath
-    ? runner('osascript', osaArgs(QUIT_REQUEST_BY_PATH, [String(opts.appPath)]), undefined, {
-        timeoutMs: firstLimit,
-      })
-    : runner('osascript', osaArgs(QUIT_REQUEST), undefined, { timeoutMs: firstLimit });
+  let firstLimit = null;
+  if (waitMs <= 0) {
+    firstLimit = QUIT_REQUEST_TIMEOUT_MS;
+  } else {
+    const left = remaining();
+    if (left >= 1) firstLimit = Math.ceil(left);
+    else if (state === 'unknown') firstLimit = QUIT_REQUEST_TIMEOUT_MS;
+  }
+  let asked = null;
+  if (firstLimit !== null) {
+    asked = opts.appPath
+      ? runner('osascript', osaArgs(QUIT_REQUEST_BY_PATH, [String(opts.appPath)]), undefined, {
+          timeoutMs: firstLimit,
+        })
+      : runner('osascript', osaArgs(QUIT_REQUEST), undefined, { timeoutMs: firstLimit });
+  }
   if (asked && asked.code !== 0 && permissionProblem(asked) === 'automation') {
     return { result: 'needs-accessibility', permission: 'automation', message: AUTOMATION_MESSAGE };
   }
@@ -446,7 +463,6 @@ async function quitClaude(p, opts) {
           else unmatched.push(own[i]);
         }
         if (target && presses < 3) {
-          if (remaining() <= 0) break;
           const pressArgs = [String(target.row.window), target.row.kind, target.title, String(target.row.pid)];
           const pr = runOsa(PRESS_SCRIPT, pressArgs);
           if (pr === null) break;
@@ -467,6 +483,7 @@ async function quitClaude(p, opts) {
     if (left <= 0) break;
     const step = Math.min(pollMs, left);
     await sleep(step);
+    slept += step;
     state = appState();
   }
 
