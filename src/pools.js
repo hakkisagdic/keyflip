@@ -1548,9 +1548,11 @@ function writeLast(ctx, source, atMs, mark, rows) {
 
 // What a source's figures belong to. `who` changes when another account is signed in: a record of somebody else is of no
 // use at all. `stamp` changes when keyflip has newer data of its own or prints the row differently: the record may then
-// still stand in for a source that gives no answer, but it no longer answers alone. A null stamp means that keyflip
-// cannot tell who is signed in, so the source is always asked. Only names, sizes and times of files are used here: a
-// sign-in file is never opened. A login that lives in the Keychain only (agy) is known by the account keyflip switched to.
+// still stand in for a source that gives no answer, but it no longer answers alone. A null `who` means keyflip
+// cannot tell whose figures they are (a token in the environment, no active login, a failed mark): no record is
+// used or written. A null stamp means keyflip cannot tell who is signed in, so the source is always asked. Only
+// names, sizes and times of files are used here: a sign-in file is never opened. A login that lives in the Keychain
+// only (agy) is known by the account keyflip switched to.
 function fileMark(file) {
   try {
     const st = fs.statSync(file);
@@ -1568,9 +1570,12 @@ function recordMark(ctx, source) {
       const own = ['.usage-cache.json', _identity.CACHE_FILE, 'reset-cache.json', 'quota-records.json'];
       return { who: JSON.stringify(_profiles.list(ctx.configDir)), stamp: marks(ctx.configDir, own) };
     }
-    if (source === 'agy') return { who: String(_antigravity.activeSlug(ctx) || ''), stamp: '' };
+    if (source === 'agy') {
+      const slug = _antigravity.activeSlug(ctx);
+      return { who: slug ? String(slug) : null, stamp: '' };
+    }
     if (source === 'copilot') {
-      if (env.GH_TOKEN || env.GITHUB_TOKEN) return { who: 'env', stamp: null };
+      if (env.GH_TOKEN || env.GITHUB_TOKEN) return { who: null, stamp: null };
       const base = env.XDG_CONFIG_HOME || path.join(home, '.config');
       const win = env.APPDATA && process.platform === 'win32' ? path.join(env.APPDATA, 'GitHub CLI') : null;
       const dir = env.GH_CONFIG_DIR || win || path.join(base, 'gh');
@@ -1586,14 +1591,14 @@ function recordMark(ctx, source) {
       const dir = env.KAGGLE_CONFIG_DIR || path.join(home, '.kaggle');
       const own = !!(env.KAGGLE_KEY || env.KAGGLE_API_TOKEN);
       return {
-        who: cmd + ' ' + marks(dir, ['kaggle.json', 'credentials.json', 'access_token']),
+        who: own ? null : cmd + ' ' + marks(dir, ['kaggle.json', 'credentials.json', 'access_token']),
         stamp: own ? null : '',
       };
     }
   } catch {
-    return { who: '?', stamp: null };
+    return { who: null, stamp: null };
   }
-  return { who: '', stamp: '' };
+  return { who: null, stamp: '' };
 }
 function reuseSeconds(ctx, deps) {
   if (deps && typeof deps.maxAgeS === 'number' && deps.maxAgeS >= 0) return deps.maxAgeS;
@@ -1728,10 +1733,10 @@ async function readPools(ctx, deps) {
     names.map(async function (n) {
       // `--fresh` and `watch` know no record and no budget: every reader keeps its own limits.
       const mark = ALWAYS_READ[n] ? null : recordMark(ctx, n);
-      const rec = fresh || !mark ? null : readLast(ctx, n);
+      const rec = fresh || !mark || mark.who === null ? null : readLast(ctx, n);
       const recAgeMs = rec ? clock() - rec.atMs : NaN;
       // a record from the future (the clock was set back) is no record, nor is one of another account
-      const haveRecord = !!rec && recAgeMs > -CLOCK_SLACK_MS && rec.who === mark.who;
+      const haveRecord = !!rec && mark.who !== null && recAgeMs > -CLOCK_SLACK_MS && rec.who === mark.who;
       const answersAlone = haveRecord && mark.stamp !== null && rec.stamp === mark.stamp;
       if (answersAlone && maxAgeS > 0 && recAgeMs < maxAgeS * 1000) return recordedRows(rec.rows, rec.atMs, clock());
 
@@ -1771,7 +1776,8 @@ async function readPools(ctx, deps) {
       if (haveRecord && onlyFailures(n, out)) return missed(out[0].reason || 'no reading');
       // Only a good reading replaces the last one; an empty answer is an answer (the source is gone or switched off).
       // Somebody who signed in while the command ran leaves open whose figure it is: shown, but not kept.
-      if (mark && hasReading(out) && recordMark(ctx, n).who === mark.who) writeLast(ctx, n, nowMs, mark, out);
+      if (mark && mark.who !== null && hasReading(out) && recordMark(ctx, n).who === mark.who)
+        writeLast(ctx, n, nowMs, mark, out);
       return out;
     }),
   );

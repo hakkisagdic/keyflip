@@ -983,6 +983,7 @@ test('burn-risk alarm: one ledger event and one notify per pool per UTC day, no 
 
 test('pools: a slow source answers from its last recorded reading, marked stale with its age', async (t) => {
   const ctx = ctxFor(t);
+  nameAgy(ctx);
   const good = (c, n) => [pools.makePool({ source: 'agy', account: 'default', pool: 'usage', used: 12 }, n)];
   const first = await pools.readPools(ctx, { nowMs: NOW, readers: Object.assign({}, none, { agy: good }) });
   assert.strictEqual(first.pools.length, 1);
@@ -1013,6 +1014,7 @@ test('pools: a slow source answers from its last recorded reading, marked stale 
 
 test('pools: a recording newer than the reuse window starts no reader at all', async (t) => {
   const ctx = ctxFor(t);
+  nameAgy(ctx);
   const good = (c, n) => [pools.makePool({ source: 'agy', account: 'default', pool: 'usage', used: 7 }, n)];
   await pools.readPools(ctx, { nowMs: NOW, readers: Object.assign({}, none, { agy: good }) });
 
@@ -1067,8 +1069,15 @@ test('pools: offline test mode runs no agy, gh, qoder or kaggle command', async 
 const agyRow = (over) => (c, n) => [
   pools.makePool(Object.assign({ source: 'agy', account: 'default', pool: 'usage', used: 12 }, over), n),
 ];
+// Give the fake Antigravity login a name: an unnamed one has no record (FAB-4915).
+function nameAgy(ctx, slug) {
+  const file = path.join(ctx.configDir, 'surfaces', 'antigravity', 'active.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ activeSlug: slug || 'alice' }));
+}
 // One good reading at NOW, then a second one `laterMs` later with `reader` in its place.
 async function readTwice(ctx, laterMs, reader, over, firstRow) {
+  nameAgy(ctx);
   await pools.readPools(ctx, { nowMs: NOW, readers: Object.assign({}, none, { agy: agyRow(firstRow) }) });
   const at = NOW + laterMs;
   const snap = await pools.readPools(
@@ -1344,6 +1353,118 @@ test('pools: a record answers only for the account it was read from', async (t) 
   delete process.env.GH_TOKEN;
 });
 
+// FAB-4915: when keyflip cannot name the account a reading belongs to, it keeps no record at all.
+const REC_ENV = ['GH_TOKEN', 'GITHUB_TOKEN', 'KAGGLE_KEY', 'KAGGLE_API_TOKEN'];
+function withoutRecordEnv(t) {
+  const saved = {};
+  for (const k of REC_ENV) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
+  t.after(() => {
+    for (const k of REC_ENV) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+}
+function recordFile(ctx, source) {
+  return path.join(ctx.configDir, 'pools', 'last', source + '.json');
+}
+function seedRecord(ctx, source, who, used) {
+  const file = recordFile(ctx, source);
+  const row = pools.makePool({ source, account: 'a', pool: 'p', used }, NOW);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ at: new Date(NOW).toISOString(), who, stamp: null, rows: [row] }, null, 2) + '\n');
+  return file;
+}
+function askRecord(ctx, source, reader) {
+  const deps = {
+    nowMs: NOW + 1000,
+    maxAgeS: 300,
+    budgetMs: 60,
+    readers: Object.assign({}, none, { [source]: reader }),
+  };
+  return pools.readPools(ctx, deps).then((s) => s.pools.find((p) => p.source === source));
+}
+const recordRow = (source, used) => () => [pools.makePool({ source, account: 'a', pool: 'p', used }, NOW)];
+const noAnswer = () => new Promise(() => {});
+
+test('pools: a Copilot record written under an environment token is never used or kept (FAB-4915)', async (t) => {
+  withoutRecordEnv(t);
+  const ctx = ctxFor(t);
+  const file = seedRecord(ctx, 'copilot', 'env', 42);
+  const seeded = fs.readFileSync(file, 'utf8');
+  process.env.GH_TOKEN = 'FAKE-copilot-token-b';
+
+  const silent = await askRecord(ctx, 'copilot', noAnswer);
+  assert.strictEqual(silent.used, null, 'the record of token A is not shown under token B');
+  assert.strictEqual(silent.state, 'unknown');
+  assert.match(silent.reason, /no answer within/);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), seeded, 'the record on disk is unchanged');
+
+  const good = await askRecord(ctx, 'copilot', recordRow('copilot', 7));
+  assert.strictEqual(good.used, 7, 'the source is asked and its own answer is shown');
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), seeded, 'a token in the environment writes no record');
+});
+
+test('pools: a Kaggle record is not used once an environment key is the login (FAB-4915)', async (t) => {
+  withoutRecordEnv(t);
+  const ctx = ctxFor(t);
+  config.set(ctx, 'pools.kaggleCommand', ['python3', 'FAKE-kaggle-quota.py']);
+  await askRecord(ctx, 'kaggle', recordRow('kaggle', 42));
+  const file = recordFile(ctx, 'kaggle');
+  const seeded = fs.readFileSync(file, 'utf8');
+  process.env.KAGGLE_KEY = 'FAKE-kaggle-key-b';
+
+  const silent = await askRecord(ctx, 'kaggle', noAnswer);
+  assert.strictEqual(silent.used, null, 'a record of the files is not shown under an environment key');
+  assert.strictEqual(silent.state, 'unknown');
+  assert.match(silent.reason, /no answer within/);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), seeded, 'the record on disk is unchanged');
+
+  const good = await askRecord(ctx, 'kaggle', recordRow('kaggle', 7));
+  assert.strictEqual(good.used, 7);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), seeded, 'an environment key writes no record');
+});
+
+test('pools: when the record mark fails, nothing is used and nothing is written (FAB-4915)', async (t) => {
+  withoutRecordEnv(t);
+  const ctx = ctxFor(t);
+  const file = seedRecord(ctx, 'qoder', '?', 42);
+  const seeded = fs.readFileSync(file, 'utf8');
+  const realHome = ctx.home;
+  ctx.home = {};
+  let silent;
+  let good;
+  try {
+    silent = await askRecord(ctx, 'qoder', noAnswer);
+    good = await askRecord(ctx, 'qoder', recordRow('qoder', 7));
+  } finally {
+    ctx.home = realHome;
+  }
+  assert.strictEqual(silent.used, null, 'a failed mark is no account name');
+  assert.strictEqual(silent.state, 'unknown');
+  assert.strictEqual(good.used, 7, 'the source is asked');
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), seeded, 'a failed mark writes no record');
+});
+
+test('pools: an Antigravity login keyflip never switched has no record (FAB-4915)', async (t) => {
+  withoutRecordEnv(t);
+  const ctx = ctxFor(t);
+  const file = seedRecord(ctx, 'agy', '', 42);
+  const seeded = fs.readFileSync(file, 'utf8');
+
+  const silent = await askRecord(ctx, 'agy', noAnswer);
+  assert.strictEqual(silent.used, null, 'an empty account name is no account name');
+  assert.strictEqual(silent.state, 'unknown');
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), seeded);
+
+  const good = await askRecord(ctx, 'agy', recordRow('agy', 7));
+  assert.strictEqual(good.used, 7);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), seeded, 'no record is kept without an active login');
+});
+
 test('pools: a sign-in while the command runs leaves no record', async (t) => {
   const ctx = ctxFor(t);
   const active = path.join(ctx.configDir, 'surfaces', 'antigravity', 'active.json');
@@ -1366,6 +1487,7 @@ test('pools: a sign-in while the command runs leaves no record', async (t) => {
 
 test('pools: two processes never undo each other, and an older reading never replaces a newer one', async (t) => {
   const ctx = ctxFor(t);
+  nameAgy(ctx);
   const code =
     "import * as pools from './src/pools.js';" +
     'const [home, configDir, names, source] = process.argv.slice(1);' +
@@ -1397,6 +1519,7 @@ test('pools: two processes never undo each other, and an older reading never rep
   for (const [status, err] of await Promise.all(ends)) assert.strictEqual(status, 0, err);
 
   const ctx2 = ctxFor(t);
+  nameAgy(ctx2);
   const one = (at, used) =>
     pools.readPools(ctx2, { nowMs: at, fresh: true, readers: Object.assign({}, none, { agy: agyRow({ used }) }) });
   const kept = () =>
