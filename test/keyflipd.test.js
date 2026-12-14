@@ -187,6 +187,238 @@ test('daemon: starts every part, restarts a service that exits, never doubles a 
   assert.strictEqual(spawn.spawned.length, before, 'nothing starts after stop');
 });
 
+// ---- periodic intervals are read again on every round ----------------------------------------------
+
+function periodicNames(spawn, name) {
+  return spawn.spawned.filter((c) => c.env.KEYFLIP_DAEMON_PART === name).length;
+}
+
+test('daemon: a changed conv interval re-plans a waiting part from the end of its last run (K1)', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'daemon.convMinutes', 360);
+  const spawn = fakeSpawner();
+  const tm = fakeTimers();
+  const s = d.createSupervisor(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['conv-index'],
+    now: tm.now,
+    setTimer: tm.setTimer,
+    clearTimer: tm.clearTimer,
+  });
+  await s.start();
+  assert.strictEqual(periodicNames(spawn, 'conv-index'), 1);
+  const child = spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'conv-index');
+  child.exitWith(0);
+  assert.strictEqual(s.snapshot().parts['conv-index'].everyMinutes, 360);
+  const ended = tm.now();
+  config.set(ctx, 'daemon.convMinutes', 30);
+  await tm.advance(61000);
+  const waiting = s.snapshot().parts['conv-index'];
+  assert.strictEqual(waiting.everyMinutes, 30, 'the new interval is in the state');
+  assert.strictEqual(Date.parse(waiting.nextRunAt), ended + 30 * 60000, 'counted from when the wait began');
+  await tm.advance(30 * 60000 - 61000);
+  assert.strictEqual(periodicNames(spawn, 'conv-index'), 2, 'exactly one run at the new interval');
+  await s.stop({ waitMs: 10 });
+});
+
+test('daemon: a change after the new interval would already be due starts the part at once (K2)', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'daemon.convMinutes', 360);
+  const spawn = fakeSpawner();
+  const tm = fakeTimers();
+  const s = d.createSupervisor(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['conv-index'],
+    now: tm.now,
+    setTimer: tm.setTimer,
+    clearTimer: tm.clearTimer,
+  });
+  await s.start();
+  spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'conv-index').exitWith(0);
+  await tm.advance(45 * 60000);
+  config.set(ctx, 'daemon.convMinutes', 30);
+  await tm.advance(61000);
+  assert.strictEqual(periodicNames(spawn, 'conv-index'), 2, 'started once at the first check');
+  await tm.advance(30 * 60000);
+  assert.strictEqual(periodicNames(spawn, 'conv-index'), 2, 'the old 30-minute timer was cleared, not duplicated');
+  await s.stop({ waitMs: 10 });
+});
+
+test('daemon: raising the interval while waiting skips the old moment (K3)', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'daemon.convMinutes', 30);
+  const spawn = fakeSpawner();
+  const tm = fakeTimers();
+  const s = d.createSupervisor(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['conv-index'],
+    now: tm.now,
+    setTimer: tm.setTimer,
+    clearTimer: tm.clearTimer,
+  });
+  await s.start();
+  spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'conv-index').exitWith(0);
+  const ended = tm.now();
+  config.set(ctx, 'daemon.convMinutes', 360);
+  await tm.advance(61000);
+  assert.strictEqual(Date.parse(s.snapshot().parts['conv-index'].nextRunAt), ended + 360 * 60000);
+  await tm.advance(30 * 60000 - 61000);
+  assert.strictEqual(periodicNames(spawn, 'conv-index'), 1, 'nothing at the old 30 minutes');
+  await tm.advance(330 * 60000);
+  assert.strictEqual(periodicNames(spawn, 'conv-index'), 2, 'one run at 360 minutes');
+  await s.stop({ waitMs: 10 });
+});
+
+test('daemon: a change while the part runs starts nothing; the next wait uses it (K4)', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'daemon.convMinutes', 30);
+  const spawn = fakeSpawner();
+  const tm = fakeTimers();
+  const s = d.createSupervisor(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['conv-index'],
+    now: tm.now,
+    setTimer: tm.setTimer,
+    clearTimer: tm.clearTimer,
+  });
+  await s.start();
+  const child = spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'conv-index');
+  config.set(ctx, 'daemon.convMinutes', 60);
+  await tm.advance(31 * 60000); // inside the part's 60-minute run limit
+  assert.strictEqual(periodicNames(spawn, 'conv-index'), 1, 'never a second copy while one is alive');
+  const ended = tm.now();
+  child.exitWith(0);
+  const waiting = s.snapshot().parts['conv-index'];
+  assert.strictEqual(waiting.everyMinutes, 60, 'the run picked the new number up when it ended');
+  assert.strictEqual(Date.parse(waiting.nextRunAt), ended + 60 * 60000);
+  await s.stop({ waitMs: 10 });
+});
+
+test('daemon: a broken interval keeps the last good number and does not stop the other parts (K5)', async function () {
+  const ctx = makeCtx();
+  const orig = d.PARTS.usage.every;
+  try {
+    d.PARTS.usage.every = function () {
+      throw new Error('bad every');
+    };
+    assert.strictEqual(d.readEvery(ctx, 'usage', 45), 45, 'a throwing every keeps the last good number');
+    assert.strictEqual(d.readEvery(ctx, 'usage', null), 30, 'no last good number: 30');
+    d.PARTS.usage.every = () => 'abc';
+    assert.strictEqual(d.readEvery(ctx, 'usage', 45), 45, 'text');
+    d.PARTS.usage.every = () => 0;
+    assert.strictEqual(d.readEvery(ctx, 'usage', 45), 45, 'zero');
+    d.PARTS.usage.every = () => -7;
+    assert.strictEqual(d.readEvery(ctx, 'usage', 45), 45, 'negative');
+    d.PARTS.usage.every = () => 60;
+    assert.strictEqual(d.readEvery(ctx, 'usage', 45), 60, 'a good number is taken');
+
+    d.PARTS.usage.every = function () {
+      throw new Error('bad every');
+    };
+    config.set(ctx, 'daemon.convMinutes', 30);
+    const spawn = fakeSpawner();
+    const tm = fakeTimers();
+    const s = d.createSupervisor(ctx, {
+      spawn: spawn,
+      self: SELF,
+      parts: ['usage', 'conv-index'],
+      now: tm.now,
+      setTimer: tm.setTimer,
+      clearTimer: tm.clearTimer,
+    });
+    await s.start();
+    spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'usage').exitWith(0);
+    spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'conv-index').exitWith(0);
+    assert.strictEqual(s.snapshot().parts.usage.everyMinutes, 30, 'the broken part starts at the fallback');
+    config.set(ctx, 'daemon.convMinutes', 60);
+    await tm.advance(61000);
+    assert.strictEqual(s.snapshot().parts['conv-index'].everyMinutes, 60, 'the good part still follows its change');
+    assert.strictEqual(s.snapshot().parts.usage.everyMinutes, 30, 'the broken part keeps its last good number');
+    await s.stop({ waitMs: 10 });
+  } finally {
+    d.PARTS.usage.every = orig;
+  }
+});
+
+test('daemon: a part waiting out a failed start keeps its back-off when the interval changes (K6)', async function () {
+  const ctx = makeCtx();
+  const tm = fakeTimers();
+  const spawn = function () {
+    throw new Error('no spawn');
+  };
+  const s = d.createSupervisor(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['usage'],
+    now: tm.now,
+    setTimer: tm.setTimer,
+    clearTimer: tm.clearTimer,
+  });
+  await s.start();
+  const started = tm.now();
+  const waiting = s.snapshot().parts.usage;
+  assert.strictEqual(waiting.state, 'waiting');
+  assert.strictEqual(Date.parse(waiting.nextRunAt), started + 10 * 60000, 'the failed-start back-off, capped at 10 min');
+  config.set(ctx, 'daemon.usageMinutes', 60);
+  await tm.advance(61000);
+  const after = s.snapshot().parts.usage;
+  assert.strictEqual(after.everyMinutes, 30, 'the back-off was not re-planned from the new interval');
+  assert.strictEqual(Date.parse(after.nextRunAt), started + 10 * 60000, 'the back-off moment is kept');
+  await s.stop({ waitMs: 10 });
+});
+
+test('daemon: an unchanged interval over ten checks writes no state and keeps the part timer (K7)', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'daemon.convMinutes', 30);
+  const spawn = fakeSpawner();
+  const tm = fakeTimers();
+  const s = d.createSupervisor(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['conv-index'],
+    now: tm.now,
+    setTimer: tm.setTimer,
+    clearTimer: tm.clearTimer,
+  });
+  await s.start();
+  spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'conv-index').exitWith(0);
+  const file = d.statePath(ctx);
+  const inode = fs.statSync(file).ino;
+  const timer = s.parts['conv-index'].timer;
+  assert.ok(timer, 'the part is waiting on its timer');
+  await tm.advance(10 * 60000); // ten 60-second checks
+  assert.strictEqual(fs.statSync(file).ino, inode, 'the state file was not rewritten');
+  assert.strictEqual(s.parts['conv-index'].timer, timer, 'the same timer is still waiting');
+  await s.stop({ waitMs: 10 });
+});
+
+test('daemon: after stop no check can start a part even if the interval changed just before (K8)', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'daemon.convMinutes', 30);
+  const spawn = fakeSpawner();
+  const tm = fakeTimers();
+  const s = d.createSupervisor(ctx, {
+    spawn: spawn,
+    self: SELF,
+    parts: ['conv-index'],
+    now: tm.now,
+    setTimer: tm.setTimer,
+    clearTimer: tm.clearTimer,
+  });
+  await s.start();
+  spawn.spawned.find((c) => c.env.KEYFLIP_DAEMON_PART === 'conv-index').exitWith(0);
+  config.set(ctx, 'daemon.convMinutes', 60); // changed, but no check has run yet
+  await s.stop({ waitMs: 10 });
+  const before = spawn.spawned.length;
+  await tm.advance(120 * 60000);
+  assert.strictEqual(spawn.spawned.length, before, 'nothing starts after stop');
+  assert.strictEqual(tm.pending(), 0, 'no timer is left behind');
+});
+
 test('daemon: a periodic run over its time limit is stopped; the back-off grows and is capped', async function () {
   const ctx = makeCtx();
   const spawn = fakeSpawner();

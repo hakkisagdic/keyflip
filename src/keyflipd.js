@@ -261,6 +261,21 @@ function openLog(ctx, name) {
   return fs.openSync(file, 'a', 0o600);
 }
 
+// The interval of a periodic part, read now. `every(ctx)` must return a finite number above 0; anything
+// else (NaN, 0, a negative number, a throw) keeps the last good number, and 30 when there is none.
+function readEvery(ctx, name, last) {
+  let v;
+  try {
+    const part = PARTS[name];
+    v = part && typeof part.every === 'function' ? part.every(ctx) : NaN;
+  } catch {
+    v = NaN;
+  }
+  if (Number.isFinite(v) && v > 0) return v;
+  if (Number.isFinite(last) && last > 0) return last;
+  return 30;
+}
+
 /**
  * The supervisor. opts: spawn (inject), self ({exec,args}), parts (names), now(), setTimer/clearTimer
  * (inject), env. Returns { start(), stop(), snapshot() }.
@@ -297,7 +312,9 @@ function createSupervisor(ctx, opts) {
       nextRunAt: null,
       timer: null,
       killTimer: null,
-      everyMinutes: PARTS[n].kind === 'periodic' ? PARTS[n].every(ctx) : null,
+      everyMinutes: PARTS[n].kind === 'periodic' ? readEvery(ctx, n, null) : null,
+      waitStartedAt: null,
+      backoff: false,
     };
   });
 
@@ -406,6 +423,7 @@ function createSupervisor(ctx, opts) {
     p.pid = child.pid || null;
     p.startedAtMs = now();
     p.state = 'running';
+    p.backoff = false;
     p.runs++;
     if (p.kind === 'periodic') {
       p.lastRunAt = p.startedAtMs;
@@ -466,10 +484,13 @@ function createSupervisor(ctx, opts) {
       ms = Math.min(BACKOFF_MAX_MS, BACKOFF_MIN_MS * Math.pow(2, Math.max(0, p.fails - 1)));
       p.state = 'waiting';
     } else {
-      ms = (p.everyMinutes || 30) * 60000;
+      p.everyMinutes = readEvery(ctx, p.name, p.everyMinutes);
+      ms = p.everyMinutes * 60000;
       if (failed) ms = Math.min(ms, BACKOFF_MAX_MS);
+      p.backoff = !!failed;
       p.state = 'waiting';
     }
+    p.waitStartedAt = now();
     p.nextRunAt = now() + ms;
     p.timer = setTimer(function () {
       p.timer = null;
@@ -478,9 +499,45 @@ function createSupervisor(ctx, opts) {
     save();
   }
 
+  // The one watcher: every 60 s it reads the interval of each periodic part that is waiting. A changed
+  // number re-plans that part's wait from the moment the wait began, at once when it is already past.
+  // A running part, a service and a part waiting out a failed start are left alone.
+  function checkIntervals() {
+    Object.keys(parts).forEach(function (n) {
+      const p = parts[n];
+      if (stopping || p.kind !== 'periodic' || p.state !== 'waiting' || p.backoff) return;
+      const next = readEvery(ctx, n, p.everyMinutes);
+      if (next === p.everyMinutes) return;
+      p.everyMinutes = next;
+      if (p.timer) clearTimer(p.timer);
+      p.timer = null;
+      const from = p.waitStartedAt != null ? p.waitStartedAt : now();
+      const wait = Math.max(0, from + next * 60000 - now());
+      p.nextRunAt = now() + wait;
+      p.timer = setTimer(function () {
+        p.timer = null;
+        launch(p);
+      }, wait);
+      save();
+    });
+  }
+
+  let watchTimer = null;
+
+  function startIntervalWatch() {
+    if (stopping || watchTimer) return;
+    watchTimer = setTimer(function () {
+      watchTimer = null;
+      if (stopping) return;
+      checkIntervals();
+      if (!stopping) startIntervalWatch();
+    }, 60000);
+  }
+
   async function start() {
     startedAt = now();
     for (const n of Object.keys(parts)) await launch(parts[n]);
+    startIntervalWatch();
     save();
     return snapshot();
   }
@@ -488,6 +545,8 @@ function createSupervisor(ctx, opts) {
   function stop(o) {
     o = o || {};
     stopping = true;
+    if (watchTimer) clearTimer(watchTimer);
+    watchTimer = null;
     const waits = [];
     Object.keys(parts).forEach(function (n) {
       const p = parts[n];
@@ -1481,6 +1540,7 @@ export {
   PARTS,
   STATE_FILE,
   partNames,
+  readEvery,
   createSupervisor,
   uiData,
   usageData,
