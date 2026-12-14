@@ -56,6 +56,7 @@ const STALE_LIVE_S = 30 * 60; // a live reader older than this is shown as stale
 const EXPIRY_HORIZON_MS = 7 * DAY_MS; // "will expire unused" looks this far ahead
 const EXPIRY_ALERT_MS = 48 * HOUR_MS; // exception: expiring within 48 h ...
 const EXPIRY_ALERT_UNUSED_PCT = 30; // ... with more than 30 % unused
+const CONSOLE_PROMO_ALERT_MS = 72 * HOUR_MS; // a Console promo within 72 h is always flagged (any amount left)
 const BURN_ALERT_USED_PCT = 80; // exception: weekly pool above 80 % used ...
 const BURN_ALERT_WEEK_FRACTION = 0.6; // ... before 60 % of its week has passed
 const PY_TIMEOUT_MS = 70 * 1000;
@@ -142,6 +143,11 @@ function makePool(f, nowMs) {
   if (f.reason) p.reason = String(f.reason);
   if (f.note) p.note = String(f.note);
   if (f.overage) p.overage = round2(f.overage);
+  if (f.scope) p.scope = String(f.scope);
+  const grantedAt = isoOrNull(f.grantedAt);
+  if (grantedAt) p.grantedAt = grantedAt;
+  const previousLeft = numOr(f.previousLeft, null);
+  if (previousLeft !== null) p.previousLeft = previousLeft;
   // "Will expire unused": something is lost at the reset or expiry, it is near, and a real share is still unused.
   // A 5-hour window renews all the time and is never flagged.
   const endMs = Date.parse(expiresAt || resetsAt || '');
@@ -929,6 +935,9 @@ function readRecords(ctx) {
 // --no-expiry), and the time it was read. Same source+account+pool replaces the earlier record.
 function recordPool(ctx, input, deps) {
   const nowMs = nowOf(ctx, deps);
+  if (input && input.source === 'console') {
+    throw new Error('source console is written only by pools record --console');
+  }
   const need = (k) => {
     if (!input[k]) throw new Error('missing --' + k);
     return String(input[k]);
@@ -965,8 +974,240 @@ function recordPool(ctx, input, deps) {
   return rec;
 }
 
+// One JSON object per line, written by the Console reader: the purchased balance and every promo of an account, or the
+// failure of that reading. Only the newest valid line per account applies; other accounts keep their rows. Every field
+// outside the documented shape is dropped, never stored.
+function parseConsoleLine(ctx, raw, nowMs) {
+  let obj;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    return { reason: 'not a JSON object' };
+  }
+  if (!isObj(obj)) return { reason: 'not a JSON object' };
+  if (typeof obj.account !== 'string' || !POOL_SOURCE_RE.test(obj.account)) {
+    return { reason: 'account must be a short label (a-z, 0-9, _ -), not an e-mail address' };
+  }
+  const account = obj.account;
+  const readAt = isoOrNull(obj.readAt);
+  if (!readAt) return { reason: 'readAt is not a valid date' };
+  const readAtMs = Date.parse(readAt);
+  if (readAtMs > nowMs + 5 * 60 * 1000) return { reason: 'readAt is in the future' };
+  if (obj.error !== undefined) {
+    if (typeof obj.error !== 'string') return { reason: 'error must be a string' };
+    return {
+      account: account,
+      readAt: readAt,
+      readAtMs: readAtMs,
+      readError: _journal.sanitizeText(obj.error, ctx.home).slice(0, 200),
+      needsSignIn: obj.needsSignIn === true,
+    };
+  }
+  const hasPurchased = Object.prototype.hasOwnProperty.call(obj, 'purchased');
+  let purchasedLeft = null;
+  if (hasPurchased && obj.purchased !== null) {
+    if (!isObj(obj.purchased) || !Number.isFinite(obj.purchased.left) || obj.purchased.left < 0) {
+      return { reason: 'a reading needs purchased (null when there is none) and promos' };
+    }
+    purchasedLeft = obj.purchased.left;
+  }
+  if (!hasPurchased || !Array.isArray(obj.promos)) {
+    return { reason: 'a reading needs purchased (null when there is none) and promos' };
+  }
+  const promos = [];
+  for (let i = 0; i < obj.promos.length; i++) {
+    const p = obj.promos[i];
+    if (!isObj(p) || !Number.isFinite(p.left) || p.left < 0 || !Number.isFinite(p.total) || p.total < 0) {
+      return { reason: 'promo left and total must be numbers >= 0' };
+    }
+    if (p.left > p.total + 0.005) return { reason: 'promo left is more than its total' };
+    const expiresAt = isoOrNull(p.expiresAt);
+    if (!expiresAt) return { reason: 'promo has no valid expiresAt' };
+    let grantedAt = null;
+    if (p.grantedAt !== undefined && p.grantedAt !== null && p.grantedAt !== '') {
+      grantedAt = isoOrNull(p.grantedAt);
+      if (!grantedAt) return { reason: 'promo has an invalid grantedAt' };
+    }
+    const scope =
+      p.scope === undefined || p.scope === null
+        ? null
+        : _journal.sanitizeText(String(p.scope), ctx.home).slice(0, 80);
+    promos.push({ left: p.left, total: p.total, expiresAt: expiresAt, grantedAt: grantedAt, scope: scope });
+  }
+  return {
+    account: account,
+    readAt: readAt,
+    readAtMs: readAtMs,
+    purchasedLeft: purchasedLeft,
+    promos: promos,
+  };
+}
+
+function recordConsole(ctx, text, deps) {
+  const nowMs = nowOf(ctx, deps);
+  const body = text === null || text === undefined ? '' : String(text);
+  if (Buffer.byteLength(body) > DETECT_MAX_BYTES) {
+    throw new Error('console reading is larger than 1 MiB; pass only the newest lines');
+  }
+  const lines = body.split('\n');
+  const invalid = [];
+  const newest = {};
+  const order = [];
+  let sawLine = false;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].trim();
+    if (!raw) continue;
+    sawLine = true;
+    const parsed = parseConsoleLine(ctx, raw, nowMs);
+    if (parsed.reason) {
+      invalid.push({ line: i + 1, reason: parsed.reason });
+      continue;
+    }
+    const cur = newest[parsed.account];
+    if (!cur) order.push(parsed.account);
+    if (!cur || parsed.readAtMs >= cur.readAtMs) newest[parsed.account] = parsed;
+  }
+  if (!sawLine) throw new Error('no console reading in the input');
+  const records = readRecords(ctx);
+  const storedNewest = {};
+  records.forEach(function (r) {
+    if (r.source !== 'console') return;
+    const ms = Math.max(
+      Date.parse(isoOrNull(r.asOf) || '') || -Infinity,
+      Date.parse(isoOrNull(r.readErrorAt) || '') || -Infinity,
+    );
+    if (!Object.prototype.hasOwnProperty.call(storedNewest, r.account) || ms > storedNewest[r.account]) {
+      storedNewest[r.account] = ms;
+    }
+  });
+  const applied = [];
+  const skipped = [];
+  let next = records;
+  order.forEach(function (account) {
+    const c = newest[account];
+    const prev = Object.prototype.hasOwnProperty.call(storedNewest, account) ? storedNewest[account] : -Infinity;
+    if (!(c.readAtMs > prev)) {
+      skipped.push(account);
+      return;
+    }
+    applied.push(account);
+    if (c.readError !== undefined) {
+      // An error line keeps the account's promo and purchased figures untouched and replaces only its reader row.
+      const kept = next.filter((r) => !(r.source === 'console' && r.account === account && r.pool === 'reader'));
+      let goodAsOf = null;
+      kept.forEach(function (r) {
+        if (r.source !== 'console' || r.account !== account) return;
+        const ms = Date.parse(isoOrNull(r.asOf) || '');
+        if (!Number.isFinite(ms)) return;
+        if (goodAsOf === null || ms > Date.parse(goodAsOf)) goodAsOf = r.asOf;
+      });
+      next = kept.concat([
+        {
+          source: 'console',
+          account: account,
+          pool: 'reader',
+          unit: 'usd',
+          used: null,
+          left: null,
+          total: null,
+          readError: c.readError,
+          needsSignIn: c.needsSignIn,
+          readErrorAt: c.readAt,
+          asOf: goodAsOf,
+        },
+      ]);
+      return;
+    }
+    const previous = records.find(
+      (r) => r.source === 'console' && r.account === account && r.pool === 'purchased',
+    );
+    const previousLeft = previous && typeof previous.left === 'number' ? previous.left : null;
+    const kept = next.filter((r) => !(r.source === 'console' && r.account === account));
+    const promos = c.promos.slice().sort(function (a, b) {
+      return Date.parse(a.expiresAt) - Date.parse(b.expiresAt);
+    });
+    const dateCount = {};
+    const made = [];
+    promos.forEach(function (p) {
+      const day = p.expiresAt.slice(0, 10).replace(/-/g, '');
+      dateCount[day] = (dateCount[day] || 0) + 1;
+      const pool = 'promo-' + day + (dateCount[day] > 1 ? '-' + dateCount[day] : '');
+      const rec = {
+        source: 'console',
+        account: account,
+        pool: pool,
+        unit: 'usd',
+        used: round2(p.total - p.left),
+        left: p.left,
+        total: p.total,
+        expiresAt: p.expiresAt,
+        noExpiry: false,
+        asOf: c.readAt,
+        note: '',
+      };
+      if (p.scope) rec.scope = p.scope;
+      if (p.grantedAt) rec.grantedAt = p.grantedAt;
+      made.push(rec);
+    });
+    if (c.purchasedLeft !== null) {
+      made.push({
+        source: 'console',
+        account: account,
+        pool: 'purchased',
+        unit: 'usd',
+        used: null,
+        left: c.purchasedLeft,
+        total: null,
+        noExpiry: true,
+        asOf: c.readAt,
+        previousLeft: previousLeft,
+      });
+    }
+    next = kept.concat(made);
+  });
+  if (applied.length) {
+    atomicWrite(recordsPath(ctx), JSON.stringify({ records: next }, null, 2) + '\n', 0o600);
+  }
+  return { applied: applied, skipped: skipped, invalid: invalid };
+}
+
 async function readRecorded(ctx, nowMs) {
   return readRecords(ctx).map(function (r) {
+    if (r.source === 'console' && r.readError !== undefined && r.pool === 'reader') {
+      const state = r.needsSignIn || authish(r.readError) ? 'auth-error' : 'unknown';
+      return makePool(
+        {
+          source: r.source,
+          account: r.account,
+          pool: r.pool,
+          kind: 'balance',
+          unit: r.unit,
+          used: null,
+          left: null,
+          total: null,
+          state: state,
+          reason:
+            'unread since ' +
+            r.readErrorAt +
+            ': ' +
+            r.readError +
+            '; last good reading ' +
+            (r.asOf || 'never'),
+          asOf: r.asOf,
+          label: 'console ' + r.account + ' reader',
+          staleAfterS: DAY_MS / 1000,
+        },
+        nowMs,
+      );
+    }
+    let label;
+    if (r.source === 'console') {
+      if (r.pool === 'purchased') label = 'console ' + r.account + ' purchased';
+      else if (String(r.pool).indexOf('promo-') === 0) {
+        const dt = isoOrNull(r.expiresAt);
+        label = 'console ' + r.account + ' promo (ends ' + (dt ? dt.slice(0, 10) : '?') + ')';
+      }
+    }
     return makePool(
       {
         source: r.source,
@@ -981,6 +1222,10 @@ async function readRecorded(ctx, nowMs) {
         expiresAt: r.expiresAt,
         noExpiry: r.noExpiry,
         asOf: r.asOf,
+        scope: r.scope,
+        grantedAt: r.grantedAt,
+        previousLeft: r.previousLeft,
+        label: label,
         staleAfterS: DAY_MS / 1000, // a hand reading older than a day is shown as stale, with its age
         note: r.note,
       },
@@ -2106,6 +2351,7 @@ function evaluate(snap, nowMs) {
     if (
       !p.noExpiry &&
       p.pool !== '5h' &&
+      !(p.source === 'console' && String(p.pool).indexOf('promo-') === 0) &&
       p.state !== 'unknown' &&
       p.state !== 'parked' &&
       Number.isFinite(endMs) &&
@@ -2127,6 +2373,50 @@ function evaluate(snap, nowMs) {
           fmtDate(p.endsAt),
       });
     }
+    if (
+      p.source === 'console' &&
+      String(p.pool).indexOf('promo-') === 0 &&
+      p.state !== 'unknown' &&
+      typeof p.left === 'number' &&
+      p.left > 0 &&
+      Number.isFinite(endMs) &&
+      endMs > nowMs &&
+      endMs - nowMs <= CONSOLE_PROMO_ALERT_MS
+    ) {
+      out.push({
+        type: 'api-promo-expiring',
+        target: target,
+        detail:
+          p.label +
+          ': ' +
+          num(p.left, 'usd') +
+          ' left of ' +
+          num(p.total, 'usd') +
+          ', ends ' +
+          fmtDate(p.endsAt),
+      });
+    }
+    if (
+      p.source === 'console' &&
+      p.pool === 'purchased' &&
+      typeof p.previousLeft === 'number' &&
+      typeof p.left === 'number' &&
+      p.left < p.previousLeft - 0.005
+    ) {
+      out.push({
+        type: 'api-purchased-dropped',
+        target: target,
+        detail:
+          p.label +
+          ': fell from ' +
+          num(p.previousLeft, 'usd') +
+          ' to ' +
+          num(p.left, 'usd') +
+          ' (read ' +
+          fmtDate(p.asOf) +
+          ')',
+      });
+    }
     if (p.pool === 'weekly' && p.usedPct !== null && Number.isFinite(Date.parse(p.resetsAt || ''))) {
       const resetMs = Date.parse(p.resetsAt);
       const frac = 1 - (resetMs - nowMs) / WEEK_MS;
@@ -2143,7 +2433,13 @@ function evaluate(snap, nowMs) {
   return out;
 }
 
-const WATCH_TYPES = ['reader-auth-error', 'pool-expiring-unused', 'pool-burning-fast'];
+const WATCH_TYPES = [
+  'reader-auth-error',
+  'pool-expiring-unused',
+  'pool-burning-fast',
+  'api-promo-expiring',
+  'api-purchased-dropped',
+];
 
 async function applyExceptions(ctx, snap, nowMs, deps) {
   const want = evaluate(snap, nowMs);
@@ -2404,7 +2700,32 @@ async function runCli(ctx, rest, io, deps) {
   const sub = rest[0];
   try {
     if (sub === 'record') {
-      const rec = recordPool(ctx, parseCliArgs(rest.slice(1)));
+      const f = parseCliArgs(rest.slice(1));
+      if (f.console !== undefined) {
+        const others = Object.keys(f).filter((k) => k !== 'console' && k !== '_');
+        if (others.length || (f._ && f._.length)) throw new Error('--console takes no other flag');
+        const text =
+          f.console === '-'
+            ? deps && deps.stdinText !== undefined
+              ? deps.stdinText
+              : await readStdinCapped((deps && deps.stdin) || process.stdin, DETECT_MAX_BYTES + 1)
+            : fs.readFileSync(String(f.console), 'utf8');
+        const result = recordConsole(ctx, text, deps);
+        if (result.invalid.length) {
+          if (io.setExitCode) io.setExitCode(1);
+          else process.exitCode = 1;
+        }
+        if (io.JSON_MODE) return io.jsonOut(result);
+        io.print(
+          'Imported ' +
+            result.applied.length +
+            ' account(s)' +
+            (result.skipped.length ? '; skipped: ' + result.skipped.join(', ') : ''),
+        );
+        result.invalid.forEach((iv) => io.print('invalid: line ' + iv.line + ': ' + iv.reason));
+        return;
+      }
+      const rec = recordPool(ctx, f);
       if (io.JSON_MODE) return io.jsonOut({ recorded: rec });
       return io.print(
         'Recorded ' +
@@ -2582,6 +2903,7 @@ export {
   RECORDS_FILE,
   PARKED_FILE,
   EXPIRY_ALERT_MS,
+  CONSOLE_PROMO_ALERT_MS,
   COPILOT_PARK_PATTERNS,
   nextMonthlyResetIso,
   makePool,
@@ -2605,6 +2927,7 @@ export {
   watch,
   watchIfDue,
   recordPool,
+  recordConsole,
   burnedUnused,
   burnedInputs,
   renderBurned,
