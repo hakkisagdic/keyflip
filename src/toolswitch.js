@@ -116,17 +116,48 @@ async function realAdapter(ctx, tool, opts) {
         (await steps.isAgyRunning(runner || ((c, a, o) => execRun(c, a, undefined, o)))) ? ['agy'] : [],
       // a saved account whose own last reading says its Gemini pool is spent and has not reset is not a target
       usable: (slug, nowMs) => {
+        // a saved login that gave no reading after a switch is held back (24 h, or until captured again)
+        if (agy.loginFailed(ctx, slug, nowMs)) return false;
         const c = agy.listCaptures(ctx).filter((x) => x.slug === slug)[0];
         const g = c && c.lastUsage ? agyusage.poolStats(c.lastUsage, 'gemini') : null;
         return !(g && g.used !== null && g.used >= 100 && g.resetsAt && Date.parse(g.resetsAt) > nowMs);
       },
-      switchTo: async (slug, from) => {
+      switchTo: async (slug, from, nowMs) => {
         await agy.switchTo(ctx, slug, kc);
         const v = await agyusage.readUsage(ctx, { runner: runner, slug: slug, includeCredits: false });
         if (v && v.status === 'ok') return;
-        if (from) await agy.switchTo(ctx, from, kc).catch(() => {});
+        let backErr = null;
+        if (from) {
+          try {
+            await agy.switchTo(ctx, from, kc);
+          } catch (e) {
+            backErr = e || new Error('unknown error');
+          }
+        }
+        // after the rollback: it saves the live token back into this capture first
+        let holdErr = '';
+        try {
+          agy.markLoginFailed(ctx, slug, typeof nowMs === 'number' ? nowMs : Date.now());
+        } catch (e) {
+          holdErr = '; the hold could not be written: ' + String((e && e.message) || e).slice(0, 80);
+        }
+        if (backErr) {
+          throw new Error(
+            'agy gave no reading as ' +
+              slug +
+              ' after the move, and going back to ' +
+              from +
+              ' failed: ' +
+              String(backErr.message || backErr).slice(0, 120) +
+              holdErr,
+          );
+        }
         throw new Error(
-          'agy gave no reading as ' + slug + ' after the move; went back to ' + (from || 'the previous login'),
+          'agy gave no reading as ' +
+            slug +
+            ' after the move; went back to ' +
+            (from || 'the previous login') +
+            holdErr,
         );
       },
     };
@@ -259,7 +290,7 @@ async function tick(ctx, opts) {
         );
         continue;
       }
-      await ad.switchTo(to, from);
+      await ad.switchTo(to, from, nowMs);
       res.state = 'switched';
       res.reason =
         'the active account was spent (' +

@@ -568,9 +568,29 @@ function antigravityRows(ctx, deps, nowMs) {
     ];
   const m = metricsOf(ctx, deps);
   return caps.map(function (c) {
+    const lr = metricRefresh(m, 'antigravity/' + c.slug);
+    // A saved login that gave no agy reading after a switch: the loops hold it back, a person signs in again.
+    // The row shows only while the hold lasts (24 h, or until captured again).
+    let lf = null;
+    try {
+      lf = deps.antigravityLoginFailed ? deps.antigravityLoginFailed(ctx, c.slug, nowMs) : null;
+    } catch (e) {
+      lf = null;
+    }
+    if (lf)
+      return row('antigravity', c.slug, 'cli', {
+        kind: 'oauth',
+        status: 'needs-human',
+        renewal: 'human',
+        lastRefresh: lr,
+        reason:
+          'its saved login gave no agy reading after a switch at ' +
+          lf.at +
+          '; keyflip does not switch to it for 24 hours or until it is captured again',
+        next: 'sign in to Antigravity as ' + c.email + ', then: keyflip antigravity capture ' + c.slug,
+      });
     const tokenPath = path.join(ctx.configDir, 'surfaces', 'antigravity', c.slug, 'token.json');
     const t = readJson(tokenPath);
-    const lr = metricRefresh(m, 'antigravity/' + c.slug);
     if (!t)
       return row('antigravity', c.slug, 'cli', {
         kind: 'oauth',
@@ -895,6 +915,9 @@ async function defaultDeps(ctx, opts) {
   };
   d.antigravityCaptures = function (c) {
     return antigravity.listCaptures(c);
+  };
+  d.antigravityLoginFailed = function (c, slug, ms) {
+    return antigravity.loginFailed(c, slug, ms);
   };
   d.codexCaptures = function (c) {
     return codex.listCaptures(c);

@@ -238,6 +238,14 @@ async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
       rolledBack = false;
     }
   }
+  // The login was written and agy could not read with it: hold it back so the next check does not write it
+  // again. After the rollback, because the rollback saves the live token back into this capture first.
+  let held = false;
+  try {
+    held = antigravity.markLoginFailed(ctx, toSlug, nowMs);
+  } catch (e) {
+    held = false;
+  }
   clearPending(ctx);
   return {
     surface: 'antigravity',
@@ -247,6 +255,7 @@ async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
     pool: pool,
     verified: false,
     rolledBack: rolledBack,
+    held: held,
   };
 }
 
@@ -264,8 +273,16 @@ async function onTick(ctx, opts) {
   const threshold = config.get(ctx, 'autoswitch.antigravity.threshold');
   const nowMs = nowMsOf(opts);
   const runner = runnerOf(ctx, opts);
+  // A capture whose saved login failed its reading after a switch is not a target (24 h, or until captured again).
+  const usableCaptures = captures.filter(function (c) {
+    return !antigravity.loginFailed(ctx, c.slug, nowMs);
+  });
 
-  const pending = readPending(ctx);
+  let pending = readPending(ctx);
+  if (pending && antigravity.loginFailed(ctx, pending.to, nowMs)) {
+    clearPending(ctx);
+    pending = null;
+  }
   if (pending) {
     const targetExists = captures.some(function (c) {
       return c.slug === pending.to;
@@ -336,7 +353,7 @@ async function onTick(ctx, opts) {
   }
 
   if (gem.used !== null && gem.used >= threshold) {
-    const cand = pickCandidate(captures, active, pool, threshold, nowMs);
+    const cand = pickCandidate(usableCaptures, active, pool, threshold, nowMs);
     if (!cand) {
       return {
         antigravity: { surface: 'antigravity', event: 'no-candidate', pool: pool, account: active, used: gem.used },
