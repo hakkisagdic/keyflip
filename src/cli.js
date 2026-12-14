@@ -244,10 +244,10 @@ function jsonOut(obj) {
   if (!JSON_MODE) return;
   process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, obj)) + '\n');
 }
-function fail(msg) {
+function fail(msg, extra) {
   const safe = redact(String(msg == null ? '' : msg));
   logmod.log('error: ' + safe);
-  if (JSON_MODE) jsonOut({ error: { message: safe } });
+  if (JSON_MODE) jsonOut({ error: Object.assign({ message: safe }, extra || {}) });
   process.stderr.write(style.err('❌ ') + safe + '\n');
   process.exitCode = 1;
 }
@@ -21943,6 +21943,18 @@ async function cmdHandover(ctx, rest) {
   if (res.closeOld) print('  ' + (res.closeOld.closed ? style.ok('✓') : style.warn('⚠')) + ' ' + res.closeOld.reason);
 }
 
+// The quit gate governs only the tools the switch gate knows (INSTANCE_TOOLS). Any other tool has
+// nothing to wait for, so it must get no gate at all rather than a function that would throw when
+// asked. The set is closed on purpose: only an own INSTANCE_TOOLS key passes, so an unknown or
+// prototype-derived name never reaches gateBeforeQuit. Kept as its own function so the guard is
+// exercised by a test without a real process list.
+function instanceGate(tool, ctx, account) {
+  if (!Object.prototype.hasOwnProperty.call(_switchgate.INSTANCE_TOOLS, tool)) return undefined;
+  return function () {
+    return gateBeforeQuit(ctx, tool, account);
+  };
+}
+
 async function cmdInstance(ctx, rest) {
   const sub = rest[0];
   const tool = rest[1];
@@ -22032,23 +22044,41 @@ async function cmdInstance(ctx, rest) {
 
   if (sub === 'launch' || sub === 'start' || sub === 'open') {
     if (!tool || !account) {
-      return fail('usage: keyflip instance launch <tool> <account-slug>');
+      return fail('usage: keyflip instance launch <tool> <account-slug> [--alongside]');
     }
+    const alongside = rest.indexOf('--alongside') !== -1;
 
-    // Launching closes every other instance of the tool first: that is a quit, so it passes the gate.
-    let gq = null;
-    if (_switchgate.INSTANCE_TOOLS[tool]) {
-      gq = await gateBeforeQuit(ctx, tool, account);
-      if (!gq.ok) return fail('not launched, nothing was closed: ' + gq.reason);
-    }
+    // The process list and the main-app check come first: the tool's own app (its main executable, not
+    // a helper) refuses the launch before the quit gate is asked. The gate is asked only when another
+    // copy will actually be closed; `launchInstance` checks again right before it signals anything.
+    let plan;
     try {
-      instances.launchInstance(tool, account);
-      wakeAfterReopen(ctx, gq);
-      print(style.ok('✅') + ' Launching ' + tool + ' for ' + account + ' (isolated instance)');
-      print('  It will take a moment to start. Use "keyflip instance list" to check status.');
+      plan = instances.checkLaunch(tool, account, { alongside: alongside });
     } catch (e) {
       return fail(e.message);
     }
+    if (plan.code === 'main-app-running') return fail(plan.message, { code: 'main-app-running' });
+
+    let res;
+    try {
+      res = await instances.launchInstance(tool, account, {
+        alongside: alongside,
+        gate: instanceGate(tool, ctx, account),
+      });
+    } catch (e) {
+      wakeAfterReopen(ctx, e.gate);
+      return fail(e.message);
+    }
+    wakeAfterReopen(ctx, res.gate);
+    if (res.code === 'main-app-running') return fail(res.message, { code: 'main-app-running' });
+    if (res.code === 'quit-gate-refused') return fail(res.message);
+    if (JSON_MODE) {
+      // The gate is internal switch state for the caller's ledger, not part of the command's JSON.
+      const pub = Object.assign({}, res);
+      delete pub.gate;
+      jsonOut({ instance: pub });
+    }
+    print(style.ok('✅') + ' ' + (res && res.message ? res.message : 'Launching ' + tool + ' for ' + account));
     return;
   }
 
@@ -22076,13 +22106,16 @@ async function cmdInstance(ctx, rest) {
       gq = await gateBeforeQuit(ctx, tool, account);
       if (!gq.ok) return fail('not killed: ' + gq.reason);
     }
+    let res;
     try {
-      instances.killInstance(tool, account);
-      wakeAfterReopen(ctx, gq);
-      print(style.ok('✅') + ' Killed ' + tool + ' instance for ' + account);
+      res = await instances.killInstance(tool, account);
     } catch (e) {
+      wakeAfterReopen(ctx, gq);
       return fail(e.message);
     }
+    wakeAfterReopen(ctx, gq);
+    if (JSON_MODE) jsonOut({ instance: res });
+    print(style.ok('✅') + ' ' + (res && res.message ? res.message : 'Killed ' + tool + ' instance for ' + account));
     return;
   }
 
@@ -22188,7 +22221,7 @@ async function cmdInstance(ctx, rest) {
     print('Usage:');
     print('  keyflip instance list [tool]                  List all instances (optionally filter by tool)');
     print('  keyflip instance create <tool> <account>      Create isolated instance for a tool+account');
-    print('  keyflip instance launch <tool> <account>      Launch isolated instance');
+    print('  keyflip instance launch <tool> <account> [--alongside]   Launch isolated instance');
     print('  keyflip instance focus <tool> <account>       Focus running instance window');
     print('  keyflip instance kill <tool> <account>        Kill running instance');
     print('  keyflip instance harden [tool] [account]      Apply the available auto-update switch (all by default)');
@@ -22288,6 +22321,7 @@ export {
   formatAutoswitchTickLine,
   cmdAutoswitch,
   cmdFailover,
+  instanceGate,
   switchDesktopLogin,
   consolidateAndReport,
   waitForQuit,
