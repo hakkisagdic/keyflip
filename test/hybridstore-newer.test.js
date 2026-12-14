@@ -111,3 +111,18 @@ test('a second write during the same fault keeps the newest file copy', function
   kc.failWrites = false;
   assert.strictEqual(processOf(home, kc).getProfile('a'), 'NEW2');
 });
+
+test('limitedReads: a read that a budget cut short does not make the store itself skip the Keychain', () => {
+  const home = tmpdir();
+  const kcState = fakeKeychain({ 'keyflip:work': 'FAKE-blob' });
+  const store = processOf(home, kcState);
+  const answer = kcState.runner;
+  store.kc.run = () => ({ code: 1, stdout: '', stderr: '', timedOut: true });
+  const view = store.limitedReads(() => 50);
+  assert.throws(() => view.getProfile('work'), /timed out/);
+  assert.strictEqual(view.fallback, true);
+  assert.strictEqual(store.fallback, false);
+  store.kc.run = answer;
+  assert.strictEqual(store.getProfile('work'), 'FAKE-blob');
+  fs.rmSync(home, { recursive: true, force: true });
+});
