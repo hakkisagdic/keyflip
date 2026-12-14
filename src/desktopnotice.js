@@ -80,12 +80,16 @@ function emitNotice(ctx, opts) {
     opts.sessionId ||
     (payload && (payload.session_id || payload.sessionId)) ||
     process.env.CLAUDE_SESSION_ID ||
-    'default';
+    null;
 
-  const fp = markerPath(ctx, sessionId);
-  const existing = readMarkerSafe(fp);
-  if (existing && existing.journalId === rec.id) {
-    return { emitted: false, reason: 'already-emitted', output: null };
+  // No id (stdin timed out, empty or broken JSON): warn, but leave no marker. A `default` marker silenced the
+  // next session while the session that really got here first could be warned again under its own id.
+  const fp = sessionId ? markerPath(ctx, sessionId) : null;
+  if (fp) {
+    const existing = readMarkerSafe(fp);
+    if (existing && existing.journalId === rec.id) {
+      return { emitted: false, reason: 'already-emitted', output: null };
+    }
   }
 
   let turnWaitSeconds = opts.turnWaitSeconds;
@@ -110,11 +114,13 @@ function emitNotice(ctx, opts) {
     'Desktop will restart in ' + mins + ' min' + describeSwitch(rec) + '; commit and push your work branch.';
   const eventName = opts.eventName || (payload && payload.hook_event_name) || 'PostToolUse';
 
-  atomicWrite(
-    fp,
-    JSON.stringify({ journalId: rec.id, sessionId: String(sessionId), at: nowMs }, null, 2) + '\n',
-    0o600,
-  );
+  if (fp) {
+    atomicWrite(
+      fp,
+      JSON.stringify({ journalId: rec.id, sessionId: String(sessionId), at: nowMs }, null, 2) + '\n',
+      0o600,
+    );
+  }
 
   return {
     emitted: true,
