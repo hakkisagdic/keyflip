@@ -174,6 +174,23 @@ test('exec.run refuses security and kfkc without an explicit temp keychain file 
   );
 });
 
+test('the real kiro-cli is refused whatever it is asked (it reads its login from the Keychain itself); a stand-in under the temp dir runs', function () {
+  return withLog(function (file) {
+    const real = '/Applications/Kiro CLI.app/Contents/MacOS/kiro-cli';
+    for (const cmd of ['kiro-cli', real]) {
+      // asked of the guard first: if it did not refuse, the real program must not be started by this test
+      assert.ok(guard.refuseCommand(cmd, ['user', 'whoami']), cmd);
+      const r = exec.run(cmd, ['user', 'whoami']);
+      assert.equal(r.refused, true);
+    }
+    const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
+    assert.deepEqual(new Set(lines), new Set(['keychain kiro-cli user']));
+    const fake = path.join(tmpdir(), 'kiro-cli');
+    fs.writeFileSync(fake, '#!/bin/sh\necho stand-in\n', { mode: 0o755 });
+    assert.equal(guard.refuseCommand(fake, ['user', 'whoami']), null);
+  });
+});
+
 test('a keychain file outside the temp dir does not unlock the guard; changing the search list is refused even for temp', function () {
   return withoutKeychainEnv(() =>
     withLog(function (file) {

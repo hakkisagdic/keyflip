@@ -13,6 +13,7 @@ import path from 'path';
 import crypto from 'crypto';
 import os from 'os';
 import { run } from './exec.js';
+import * as kirohold from './kirohold.js';
 import * as codex from './codex.js';
 import * as history from './history.js';
 import * as loginhealth from './loginhealth.js';
@@ -301,15 +302,20 @@ function checkKiroHash(ctx, cred) {
       if (process.platform === 'darwin' && process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1') {
         return null;
       }
-      // Read from Keychain
-      const out = run('/usr/bin/security', [
+      // Read from Keychain, under the one-read rule of every Kiro login read: a stop or the hold file ends it here.
+      const args = [
         'find-generic-password',
         '-s',
         cred.keychainService,
         '-a',
         cred.keychainAccount || 'antigravity',
         '-w',
-      ]);
+      ];
+      const g = kirohold.guarded(ctx, 'read', null, () =>
+        (ctx.run || run)('/usr/bin/security', args, undefined, { timeoutMs: 10000, killGroup: true }),
+      );
+      if (!g.ok) return null;
+      const out = g.result;
       if (out.code === 0) {
         tokenData = JSON.parse(out.stdout.trim());
       }

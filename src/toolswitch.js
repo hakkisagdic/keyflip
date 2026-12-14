@@ -72,6 +72,8 @@ async function realAdapter(ctx, tool, opts) {
       (opts && opts.run) || (ctx && ctx.run) ? { run: (opts && opts.run) || ctx.run } : {},
       (opts && opts.env) || (ctx && ctx.env) ? { env: (opts && opts.env) || ctx.env } : {},
       (opts && opts.kiro) || {},
+      // Who is signed in is known only from the login itself: asked with the caller's consent, never without it.
+      hasKeychainConsent(ctx, opts) ? { readKeychain: true } : {},
     );
     return {
       requiresKeychainConsent: true,
@@ -82,10 +84,7 @@ async function realAdapter(ctx, tool, opts) {
         const a = kiro.listAccounts(ctx).filter((x) => email && x.email === email)[0];
         return a ? a.name : null;
       },
-      busy: () => {
-        const st = kiro.status(ctx, kiroDeps);
-        return (st && st.running) || [];
-      },
+      busy: () => kiro.running(ctx, kiroDeps),
       switchTo: (slug) => {
         if (!hasKeychainConsent(ctx, opts)) {
           throw new Error('kiro switch requires explicit Keychain consent on macOS');
@@ -201,6 +200,37 @@ async function tick(ctx, opts) {
   const st = readState(ctx);
   st.resting = st.resting && typeof st.resting === 'object' ? st.resting : {};
   const out = [];
+  // A spent tool that may not be moved without a person: said once per window, never a permission window.
+  const skipForConsent = function (res, spent) {
+    const tool = res.tool;
+    res.state = 'keychain-skipped';
+    res.reason =
+      tool +
+      (res.to
+        ? ' switch from ' + res.from + ' to ' + res.to + ' skipped on macOS'
+        : ' is spent and was not moved on macOS: which account is active is not known without reading its login') +
+      ': Keychain consent required (set KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1 or run `keyflip ' +
+      tool +
+      ' switch ' +
+      (res.to || '<name>') +
+      '`)';
+    if (opts.dryRun) return;
+    st.keychainNotice = st.keychainNotice && typeof st.keychainNotice === 'object' ? st.keychainNotice : {};
+    if (st.keychainNotice[tool] && st.keychainNotice[tool].until > nowMs) return;
+    ledger.append(
+      ctx,
+      {
+        kind: 'limit.switch',
+        tool: tool,
+        surface: 'agent',
+        account: res.to,
+        result: 'keychain-skipped',
+        reason: res.reason,
+      },
+      { nowMs },
+    );
+    st.keychainNotice[tool] = { until: spent.resetsAt ? Date.parse(spent.resetsAt) : nowMs + 6 * 3600 * 1000 };
+  };
   for (const tool of tools) {
     const res = { tool: tool, state: 'ok', from: null, to: null, reason: '' };
     out.push(res);
@@ -251,6 +281,11 @@ async function tick(ctx, opts) {
         res.reason = any ? 'the active account is not spent' : 'no reading: nothing is moved on a guess';
         continue;
       }
+      const noConsent = !!ad.requiresKeychainConsent && !hasKeychainConsent(ctx, opts);
+      if (!from && noConsent) {
+        skipForConsent(res, spent);
+        continue;
+      }
       if (!from) {
         res.state = 'no-reading';
         res.reason = 'the active account is not one of the saved captures';
@@ -280,35 +315,8 @@ async function tick(ctx, opts) {
           'would move ' + tool + ' from ' + from + ' to ' + to + ' (' + spent.pool + ' ' + spent.used + '% used)';
         continue;
       }
-      if (ad.requiresKeychainConsent && !hasKeychainConsent(ctx, opts)) {
-        res.state = 'keychain-skipped';
-        res.reason =
-          tool +
-          ' switch from ' +
-          from +
-          ' to ' +
-          to +
-          ' skipped on macOS: Keychain consent required (set KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1 or run `keyflip ' +
-          tool +
-          ' switch ' +
-          to +
-          '`)';
-        st.keychainNotice = st.keychainNotice && typeof st.keychainNotice === 'object' ? st.keychainNotice : {};
-        if (!(st.keychainNotice[tool] && st.keychainNotice[tool].until > nowMs)) {
-          ledger.append(
-            ctx,
-            {
-              kind: 'limit.switch',
-              tool: tool,
-              surface: 'agent',
-              account: to,
-              result: 'keychain-skipped',
-              reason: res.reason,
-            },
-            { nowMs },
-          );
-          st.keychainNotice[tool] = { until: spent.resetsAt ? Date.parse(spent.resetsAt) : nowMs + 6 * 3600 * 1000 };
-        }
+      if (noConsent) {
+        skipForConsent(res, spent);
         continue;
       }
       const busy = await ad.busy();
