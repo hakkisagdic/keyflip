@@ -24,6 +24,7 @@ import https from 'https';
 import * as _config from './config.js';
 import * as _images from './convimages.js';
 import * as _fsutil from './fsutil.js';
+import * as _convmask from './convmask.js';
 import { pidAlive } from './pid.js';
 
 const ROOT = 'image-vectors';
@@ -33,6 +34,8 @@ const SEARCH_INSTRUCTION =
   'Given a search query, retrieve the screenshots and images from past conversations that show it.';
 const TIMEOUT_MS = 120 * 1000;
 const DUTY_DEFAULT = 25;
+// A rest is slept in pieces this long so a pause, hold file or signal ends it in under a second.
+const REST_CHUNK_MS = 500;
 const SUPPORTED = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const HASH_RE = /^[0-9a-f]{64}$/;
 
@@ -67,6 +70,17 @@ function isLoopback(url) {
   }
 }
 
+// The guard that decides where an image may go is stricter than the display helper above: a name
+// such as x.localhost resolves through DNS like any other subdomain, so it is not "this machine".
+function isStrictLoopback(url) {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 function validateUrl(url) {
   let u;
   try {
@@ -76,7 +90,7 @@ function validateUrl(url) {
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:')
     throw new Error('image embedding URL must be http:// or https://, got ' + u.protocol);
-  if (!isLoopback(url))
+  if (!isStrictLoopback(url))
     throw new Error(
       'refusing to send conversation images to ' +
         String(url) +
@@ -264,14 +278,16 @@ function readRefused(file) {
   return set;
 }
 
-// Open (and quietly repair) one space. The shorter side wins: a half-written line is cut, and a
-// vector that has no line after it is cut too, so every row keeps its own vector.
-function openStore(ctx, space) {
-  const dir = ensureDir(space.dir);
+// Open one space. A run repairs it (the shorter side wins: a half-written line is cut, a vector
+// with no line after it is cut, stray bytes past the last row are cut), but a search must never
+// write: it opens the same files read-only and just ignores any tail that has no row.
+function openStore(ctx, space, options) {
+  const repair = !!(options && options.repair);
+  const dir = repair ? ensureDir(space.dir) : space.dir;
   const rowsFile = path.join(dir, 'rows.jsonl');
   const vecFile = path.join(dir, 'vectors.f32');
   const spaceFile = path.join(dir, 'space.json');
-  if (!readJson(spaceFile)) {
+  if (repair && !readJson(spaceFile)) {
     _fsutil.atomicWrite(
       spaceFile,
       JSON.stringify({ model: space.model, dims: space.dims, at: new Date().toISOString() }),
@@ -279,7 +295,6 @@ function openStore(ctx, space) {
     );
   }
   const info = readRows(rowsFile);
-  truncateTo(rowsFile, info.validBytes);
   const rowBytes = space.dims * 4;
   let vecBytes = 0;
   try {
@@ -287,15 +302,19 @@ function openStore(ctx, space) {
   } catch {
     /* absent */
   }
-  let vecRows = Math.floor(vecBytes / rowBytes);
-  if (vecRows > info.rows.length) {
-    truncateTo(vecFile, info.rows.length * rowBytes);
-    vecRows = info.rows.length;
-  }
+  const vecRows = Math.floor(vecBytes / rowBytes);
   let rows = info.rows;
-  if (rows.length > vecRows) {
-    truncateTo(rowsFile, vecRows > 0 ? info.ends[vecRows - 1] : 0);
-    rows = rows.slice(0, vecRows);
+  if (repair) {
+    truncateTo(rowsFile, info.validBytes);
+    const count = Math.min(info.rows.length, vecRows);
+    if (info.rows.length > count) {
+      truncateTo(rowsFile, count > 0 ? info.ends[count - 1] : 0);
+      rows = rows.slice(0, count);
+    }
+    // Also cuts 13 bytes left by a write that died inside one row.
+    truncateTo(vecFile, count * rowBytes);
+  } else {
+    rows = rows.slice(0, Math.min(info.rows.length, vecRows));
   }
   return {
     dir: dir,
@@ -334,19 +353,44 @@ function appendLine(file, line) {
   }
 }
 
-// Vector first (fsynced), then its line. The order is what makes a crash repairable.
-function appendVector(store, hash, ext, vec, at) {
-  const buf = Buffer.alloc(store.dims * 4);
+// Vector first (fsynced), then its line. The order is what makes a crash repairable. A short or
+// failed write rolls the file back to the size it had, so no half row survives to shift the next.
+function appendVector(store, hash, ext, vec, at, onBeforeLine) {
+  const rowBytes = store.dims * 4;
+  const buf = Buffer.alloc(rowBytes);
   for (let i = 0; i < store.dims; i++) buf.writeFloatLE(vec[i], i * 4);
+  let oldSize = 0;
+  try {
+    oldSize = fs.statSync(store.vecFile).size;
+  } catch {
+    oldSize = 0;
+  }
   const vfd = fs.openSync(store.vecFile, 'a', 0o600);
   try {
-    fs.writeSync(vfd, buf);
+    const written = fs.writeSync(vfd, buf, 0, buf.length, oldSize);
+    if (written !== buf.length)
+      throw Object.assign(new Error('short write to image vectors (' + written + ' of ' + buf.length + ' bytes)'), {
+        code: 'ESHORTWRITE',
+      });
     fs.fsyncSync(vfd);
+  } catch (e) {
+    truncateTo(store.vecFile, oldSize);
+    throw e;
   } finally {
-    fs.closeSync(vfd);
+    try {
+      fs.closeSync(vfd);
+    } catch {
+      /* already closed */
+    }
   }
+  if (typeof onBeforeLine === 'function') onBeforeLine(store);
   const line = JSON.stringify({ n: store.rows.length, hash: hash, ext: ext, at: at }) + '\n';
-  appendLine(store.rowsFile, line);
+  try {
+    appendLine(store.rowsFile, line);
+  } catch (e) {
+    truncateTo(store.vecFile, oldSize);
+    throw e;
+  }
   store.rows.push({ n: store.rows.length, hash: hash, ext: ext, at: at });
   store.hashes.add(hash);
 }
@@ -358,7 +402,10 @@ function readVectors(store) {
   } catch {
     return new Float32Array(0);
   }
-  const n = Math.floor(buf.length / (store.dims * 4));
+  const rowBytes = store.dims * 4;
+  const avail = Math.floor(buf.length / rowBytes);
+  // Never read a vector past the last row: the tail may be a half-written neighbour.
+  const n = Number.isInteger(store.rows.length) ? Math.min(store.rows.length, avail) : avail;
   const out = new Float32Array(n * store.dims);
   for (let i = 0; i < n; i++) {
     for (let d = 0; d < store.dims; d++) out[i * store.dims + d] = buf.readFloatLE((i * store.dims + d) * 4);
@@ -367,24 +414,68 @@ function readVectors(store) {
 }
 
 // ---- the run lock --------------------------------------------------------------------------
+function lockToken() {
+  return process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex');
+}
+
+// Take a dead lock out of the way without deleting one another process just created: rename it,
+// check that the bytes we moved are the bytes we saw, and restore it if they are not.
+function reclaimDeadLock(file, expectedRaw) {
+  const claim = file + '.reclaim-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
+  try {
+    fs.renameSync(file, claim);
+  } catch {
+    return false;
+  }
+  try {
+    if (expectedRaw !== undefined) {
+      let current = null;
+      try {
+        current = fs.readFileSync(claim, 'utf8');
+      } catch {
+        current = null;
+      }
+      if (current !== null && current !== expectedRaw) {
+        try {
+          fs.linkSync(claim, file);
+        } catch {
+          /* a newer lock is already in place */
+        }
+        return false;
+      }
+    }
+    return true;
+  } finally {
+    try {
+      fs.rmSync(claim, { force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
 function acquireLock(ctx) {
   ensureDir(rootDir(ctx));
   const file = lockPath(ctx);
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const token = lockToken();
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const fd = fs.openSync(file, 'wx', 0o600);
       try {
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: token, at: new Date().toISOString() }));
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
       }
+      const mine = readJson(file);
+      if (!mine || mine.token !== token)
+        return { ok: false, pid: mine && Number.isInteger(mine.pid) ? mine.pid : null };
       return {
         ok: true,
         release: function () {
           try {
             const cur = readJson(file);
-            if (cur && cur.pid === process.pid) fs.rmSync(file, { force: true });
+            if (cur && cur.token === token) fs.rmSync(file, { force: true });
           } catch {
             /* best effort */
           }
@@ -392,13 +483,20 @@ function acquireLock(ctx) {
       };
     } catch (e) {
       if (!e || e.code !== 'EEXIST') throw e;
-      const cur = readJson(file);
-      if (cur && Number.isInteger(cur.pid) && pidAlive(cur.pid)) return { ok: false, pid: cur.pid };
+      let raw = null;
       try {
-        fs.rmSync(file, { force: true });
+        raw = fs.readFileSync(file, 'utf8');
       } catch {
-        /* raced */
+        raw = null;
       }
+      let cur = null;
+      try {
+        cur = raw == null ? null : JSON.parse(raw);
+      } catch {
+        cur = null;
+      }
+      if (cur && Number.isInteger(cur.pid) && pidAlive(cur.pid)) return { ok: false, pid: cur.pid };
+      if (raw != null) reclaimDeadLock(file, raw);
     }
   }
   return { ok: false, pid: null };
@@ -415,6 +513,10 @@ function postJson(url, body, timeoutMs) {
     }
     const lib = u.protocol === 'https:' ? https : http;
     const payload = JSON.stringify(body);
+    // An explicit agent keeps the picture on this machine: with NODE_USE_ENV_PROXY=1 Node would
+    // otherwise hand a request without an agent to HTTP_PROXY, image bytes and all.
+    const agent =
+      u.protocol === 'https:' ? new https.Agent({ keepAlive: false }) : new http.Agent({ keepAlive: false });
     const req = lib.request(
       {
         protocol: u.protocol,
@@ -422,6 +524,7 @@ function postJson(url, body, timeoutMs) {
         port: u.port || undefined,
         path: (u.pathname || '/') + (u.search || ''),
         method: 'POST',
+        agent: agent,
         headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
         timeout: timeoutMs || TIMEOUT_MS,
       },
@@ -476,22 +579,24 @@ function sleep(ms) {
   });
 }
 
+// A bad vector is one image's fault: the run defers it and only stops on a streak. A bad shape
+// for the whole answer (`oneEmbedding`) is the server's fault: the run stops at once.
 function unitOf(list, dims) {
   if (!Array.isArray(list) || !list.length)
-    throw Object.assign(new Error('answer held no embedding'), { refuse: true });
+    throw Object.assign(new Error('answer held no embedding'), { badVector: true });
   if (dims && list.length !== dims)
     throw Object.assign(new Error('embedding has ' + list.length + ' dimensions, the store has ' + dims), {
-      refuse: true,
+      badVector: true,
     });
   const out = new Array(list.length);
   let norm = 0;
   for (let i = 0; i < list.length; i++) {
     const n = Number(list[i]);
-    if (!Number.isFinite(n)) throw Object.assign(new Error('embedding held a non-number'), { refuse: true });
+    if (!Number.isFinite(n)) throw Object.assign(new Error('embedding held a non-number'), { badVector: true });
     out[i] = n;
     norm += n * n;
   }
-  if (!(norm > 0)) throw Object.assign(new Error('embedding is all zeros'), { refuse: true });
+  if (!(norm > 0)) throw Object.assign(new Error('embedding is all zeros'), { badVector: true });
   const s = Math.sqrt(norm);
   for (let i = 0; i < out.length; i++) out[i] = out[i] / s;
   return out;
@@ -499,8 +604,19 @@ function unitOf(list, dims) {
 
 function oneEmbedding(res, dims) {
   if (!res || !Array.isArray(res.embeddings) || res.embeddings.length !== 1)
-    throw Object.assign(new Error('answer did not hold exactly one embedding'), { refuse: true });
-  return unitOf(res.embeddings[0], dims);
+    throw Object.assign(
+      new Error(
+        'answer did not hold exactly one embedding' +
+          (res && Array.isArray(res.embeddings) ? ' (' + res.embeddings.length + ' given)' : ''),
+      ),
+      { serverFault: true },
+    );
+  const one = res.embeddings[0];
+  if (dims && Array.isArray(one) && one.length !== dims)
+    throw Object.assign(new Error('embedding has ' + one.length + ' dimensions, the store has ' + dims), {
+      serverFault: true,
+    });
+  return unitOf(one, dims);
 }
 
 async function requestWithRetries(post, url, body, opts) {
@@ -573,9 +689,11 @@ function imagesInChunk(ctx, c) {
   return full;
 }
 
+// Version 2 holds only what the chunk files decide (image -> conversation/chunk). Titles,
+// accounts, apps and dates are read live from meta.json so a search never shows a stale label.
 function loadRefs(ctx) {
   const r = readJson(refsPath(ctx));
-  if (!r || r.version !== 1 || typeof r.sources !== 'object' || typeof r.bySource !== 'object') return null;
+  if (!r || r.version !== 2 || typeof r.sources !== 'object' || typeof r.bySource !== 'object') return null;
   return r;
 }
 
@@ -586,13 +704,12 @@ function buildRefs(ctx) {
   const root = ensureDir(rootDir(ctx));
   const prev = loadRefs(ctx);
   const next = {
-    version: 1,
+    version: 2,
     builtAt: new Date().toISOString(),
     indexSig: (meta && (meta.builtAt || meta.updatedAt || meta.hash)) || null,
     sources: {},
     bySource: {},
     byImage: {},
-    conv: {},
   };
   if (!meta) {
     _fsutil.atomicWrite(path.join(root, 'refs.json'), JSON.stringify(next), 0o600);
@@ -602,15 +719,6 @@ function buildRefs(ctx) {
     const s = meta.sources[id] || {};
     const sig = sourceSig(s);
     next.sources[id] = sig;
-    next.conv[id] = {
-      id: id,
-      app: s.app || null,
-      surface: s.surface || null,
-      title: s.title || '',
-      updatedAt: s.updatedAt || null,
-      account: s.account || null,
-      accountConfidence: s.accountConfidence || null,
-    };
     if (prev && prev.sources[id] === sig && prev.bySource[id]) {
       next.bySource[id] = prev.bySource[id];
       continue;
@@ -670,7 +778,10 @@ function status(ctx) {
   const embedded = primary ? primary.rows : 0;
   const refusedSet = new Set(primary ? readRefused(path.join(primary.dir, 'refused.jsonl')) : []);
   for (const h of globalRefused(ctx)) refusedSet.add(h);
-  const refused = refusedSet.size;
+  // An image that was refused and later embedded is embedded; it must not keep counting as refused.
+  const embeddedHashes = new Set(primary ? readRows(path.join(primary.dir, 'rows.jsonl')).rows.map((r) => r.hash) : []);
+  let refused = 0;
+  for (const h of refusedSet) if (!embeddedHashes.has(h)) refused++;
   let bytes = 0;
   for (const s of stored) bytes += s.bytes || 0;
   for (const sp of spaces) bytes += sp.bytes || 0;
@@ -691,11 +802,14 @@ function status(ctx) {
 
 function saveLastRun(ctx, report) {
   ensureDir(rootDir(ctx));
+  const prev = lastRun(ctx);
+  const has = report.secondsPerImage != null;
   _fsutil.atomicWrite(
     lastRunPath(ctx),
     JSON.stringify({
       at: report.finishedAt,
-      secondsPerImage: report.secondsPerImage == null ? null : report.secondsPerImage,
+      secondsPerImage: has ? report.secondsPerImage : prev ? prev.secondsPerImage : null,
+      secondsPerImageAt: has ? report.finishedAt : prev ? prev.secondsPerImageAt || null : null,
       embedded: report.embedded,
       refused: report.refused,
       requests: report.requests,
@@ -758,7 +872,7 @@ async function runLocked(ctx, opts) {
   const imageDir = _images.storeDir(ctx.configDir);
   const stored = _images.storeList(imageDir).sort((a, b) => b.mtimeMs - a.mtimeMs || (a.hash < b.hash ? 1 : -1));
   let space = resolveSpace(ctx, opts.model, 0);
-  let store = space ? openStore(ctx, space) : null;
+  let store = space ? openStore(ctx, space, { repair: true }) : null;
 
   const globalRef = globalRefused(ctx);
   const pending = [];
@@ -778,6 +892,7 @@ async function runLocked(ctx, opts) {
     waiting: pending.length,
     embedded: 0,
     refused: 0,
+    skipped: 0,
     requests: 0,
     workMs: 0,
     restMs: 0,
@@ -819,6 +934,38 @@ async function runLocked(ctx, opts) {
     return null;
   }
 
+  // A short streak of bad images or HTTP 400/413 answers is deferred; a different outcome (or the
+  // end of the run) flushes it as refused. A long streak means the endpoint itself is wrong, so
+  // the run stops and marks none of them.
+  const BAD_STREAK = 3;
+  const HTTP_STREAK = 5;
+  let badStreak = [];
+  let httpStreak = [];
+  let readStreak = 0;
+  function flushBad() {
+    const streak = badStreak;
+    badStreak = [];
+    for (const s of streak) recordRefusal(s.hash, s.reason);
+  }
+  function flushHttp() {
+    const streak = httpStreak;
+    httpStreak = [];
+    for (const s of streak) recordRefusal(s.hash, s.reason);
+  }
+  function settle() {
+    flushBad();
+    flushHttp();
+    readStreak = 0;
+  }
+  function fatal(reason, error) {
+    report.ok = false;
+    report.reason = reason;
+    report.error = error;
+    report.stopped = 'error';
+  }
+  const START_HINT =
+    '. Start the Qwen3-VL server with: python3 contrib/qwen3-vl/server.py (or set conv.imageEmbedUrl to its loopback address).';
+
   for (const img of work) {
     const why = stopReason();
     if (why) {
@@ -829,16 +976,38 @@ async function runLocked(ctx, opts) {
     try {
       buf = readFile(img.file);
     } catch (e) {
-      recordRefusal(img.hash, 'unreadable (' + ((e && e.code) || 'read error') + ')');
+      const code = (e && e.code) || 'read-error';
+      report.skipped++;
+      flushBad();
+      flushHttp();
+      if (code === 'ENOENT') {
+        readStreak = 0;
+        continue;
+      }
+      readStreak++;
+      if (readStreak >= BAD_STREAK) {
+        fatal(
+          'read',
+          'could not read ' +
+            readStreak +
+            ' image files in a row (' +
+            code +
+            '); nothing was marked. Retry when the file system is available.',
+        );
+        break;
+      }
       continue;
     }
+    readStreak = 0;
     const actual = crypto.createHash('sha256').update(buf).digest('hex');
     if (actual !== img.hash) {
+      settle();
       recordRefusal(img.hash, 'hash-mismatch');
       continue;
     }
     const kind = _images.sniff(buf);
     if (!kind || !SUPPORTED.has(kind)) {
+      settle();
       recordRefusal(img.hash, 'unsupported-type');
       continue;
     }
@@ -861,39 +1030,80 @@ async function runLocked(ctx, opts) {
     report.workMs += workMs;
     if (!ans.ok) {
       if (ans.refused) {
-        recordRefusal(img.hash, ans.reason);
+        httpStreak.push({ hash: img.hash, reason: ans.reason });
+        if (httpStreak.length >= HTTP_STREAK) {
+          httpStreak = [];
+          fatal(
+            'server',
+            'the image embedding server answered HTTP 400/413 for ' +
+              HTTP_STREAK +
+              ' images in a row; nothing was marked. Check that conv.imageEmbedModel and conv.imageEmbedUrl match the server.' +
+              START_HINT,
+          );
+          break;
+        }
         continue;
       }
-      report.ok = false;
-      report.reason = 'server';
-      report.error =
-        ((ans.error && ans.error.message) || 'image embedding server failed') +
-        '. Start the Qwen3-VL server with: python3 contrib/qwen3-vl/server.py (or set conv.imageEmbedUrl to its loopback address).';
-      report.stopped = 'error';
+      fatal('server', ((ans.error && ans.error.message) || 'image embedding server failed') + START_HINT);
       break;
     }
     let vec;
     try {
       vec = oneEmbedding(ans.res, store ? store.dims : 0);
     } catch (e) {
-      recordRefusal(img.hash, 'bad-vector: ' + ((e && e.message) || 'invalid'));
+      if (e && e.serverFault) {
+        fatal('server', ((e && e.message) || 'image embedding server failed') + START_HINT);
+        break;
+      }
+      badStreak.push({ hash: img.hash, reason: 'bad-vector: ' + ((e && e.message) || 'invalid') });
+      if (badStreak.length >= BAD_STREAK) {
+        badStreak = [];
+        fatal(
+          'server',
+          'the endpoint returned ' +
+            BAD_STREAK +
+            ' unusable embeddings in a row; nothing was marked. Check that conv.imageEmbedModel matches the server and its dimensions.' +
+            START_HINT,
+        );
+        break;
+      }
       continue;
     }
+    settle();
     if (!store) {
       space = resolveSpace(ctx, opts.model, vec.length);
-      store = openStore(ctx, space);
+      store = openStore(ctx, space, { repair: true });
       report.space = store.dir;
       report.dims = store.dims;
       if (store.hashes.has(img.hash)) continue;
     }
-    appendVector(store, img.hash, img.ext, vec, new Date().toISOString());
+    try {
+      appendVector(store, img.hash, img.ext, vec, new Date().toISOString(), opts.onBeforeLine);
+    } catch (e) {
+      fatal(
+        'write',
+        'could not write the image vector: ' +
+          ((e && e.message) || 'write error') +
+          '; the partial row was rolled back and the image stays pending.',
+      );
+      break;
+    }
     report.embedded++;
     const rest = Math.round((workMs * (100 - duty)) / duty);
     report.restMs += rest;
-    if (rest > 0 && !stopReason()) await sleeper(rest);
+    if (rest > 0) {
+      let left = rest;
+      while (left > 0 && !stopReason()) {
+        const step = Math.min(left, REST_CHUNK_MS);
+        await sleeper(step);
+        left -= step;
+      }
+    }
   }
+  flushBad();
+  flushHttp();
 
-  report.waiting = Math.max(0, report.waiting - report.embedded - report.refused);
+  report.waiting = Math.max(0, report.waiting - report.embedded - report.refused - report.skipped);
   report.finishedAt = new Date().toISOString();
   report.secondsPerImage = report.embedded > 0 ? Math.round(report.workMs / report.embedded / 10) / 100 : null;
   saveLastRun(ctx, report);
@@ -948,8 +1158,10 @@ async function search(ctx, query, opts) {
   const spaces = listSpaces(ctx);
   const space = spaces.find((s) => s.model === model) || null;
   if (!space || !space.rows) return { ok: false, reason: 'no-image-vectors', hits: [], stored: status(ctx).stored };
-  const store = openStore(ctx, space);
+  const store = openStore(ctx, space); // read-only: a search repairs nothing and writes nothing
   const refs = ensureRefs(ctx);
+  const meta = readMeta(ctx);
+  const allowIds = Array.isArray(opts.ids) ? new Set(opts.ids) : null;
   const vec = await embedQuery(ctx, Object.assign({}, opts, { url: url, model: model, dims: space.dims }), q);
   const all = readVectors(store);
   const scored = [];
@@ -975,7 +1187,8 @@ async function search(ctx, query, opts) {
     }
     const conversations = [];
     for (const ref of named) {
-      const conv = refs.conv[ref.id];
+      if (allowIds && !allowIds.has(ref.id)) continue;
+      const conv = meta && meta.sources ? meta.sources[ref.id] : null;
       if (!conv) continue;
       if (!matchesSince(conv, opts.sinceMs) || !matchesAccount(conv, opts.account) || !matchesApps(conv, opts.apps))
         continue;
@@ -983,7 +1196,7 @@ async function search(ctx, query, opts) {
       conversations.push({
         id: ref.id,
         app: conv.app || null,
-        title: conv.title || '',
+        title: _convmask.maskConvOutput(conv.title || '').text,
         updatedAt: conv.updatedAt || null,
         account: conv.account || null,
         chunk: ref.chunk,

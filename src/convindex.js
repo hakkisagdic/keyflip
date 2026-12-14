@@ -9814,7 +9814,15 @@ async function auditEmbedInput(ctx, opts) {
 
 const maskConvOutput = _convmask.maskConvOutput;
 const imageRun = _imagevec.run;
-const imageSearch = _imagevec.search;
+// Narrow image hits by the same filters the text search uses (cwd, subagents, apps, since,
+// account): activeSources decides which conversation ids may be named, and the image search
+// only keeps refs to those ids.
+function imageSearch(ctx, query, opts) {
+  const o = opts || {};
+  const meta = readMeta(ctx);
+  const ids = meta ? activeSources(ctx, meta, o) : null;
+  return _imagevec.search(ctx, query, Object.assign({}, o, { ids: ids }));
+}
 const imageBuildRefs = _imagevec.buildRefs;
 const imageRefsPath = _imagevec.refsPath;
 const imageValidateUrl = _imagevec.validateUrl;

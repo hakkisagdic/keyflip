@@ -9347,8 +9347,7 @@ function parseDesktopResumeArgs(rest) {
 
 function cmdDesktopResumePending(ctx, rest, parsed) {
   if (!parsed) parsed = parseDesktopResumeArgs(rest);
-  if (parsed.error)
-    return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
+  if (parsed.error) return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
   const r = _desktoprestart.resumePending(ctx, { ack: parsed.acks });
   if (r && r.damaged) return fail('the desktop resume record is damaged; remove desktop-resume.json to start clean');
   if (r && r.error) return fail(r.error);
@@ -10253,13 +10252,17 @@ async function convEmbedImages(ctx, rest) {
   if (!maxImages.ok) throw new Error(maxImages.error);
   const maxRun = convInt(rest, '--max-run-min', null, 0, 10080);
   if (!maxRun.ok) throw new Error(maxRun.error);
+  const holdFiles = flagVals(rest, '--hold-file');
   return _convindex.imageRun(ctx, {
     duty: duty.value,
-    holdFiles: flagVals(rest, '--hold-file'),
+    holdFiles: holdFiles,
     maxImages: maxImages.value,
     maxRunMinutes: maxRun.value != null ? maxRun.value : _cfg.get(ctx, 'conv.maxRunMinutes'),
     retryRefused: rest.indexOf('--retry-refused') !== -1,
     stopOnSignal: true,
+    pauseCheck: function () {
+      return _convindex.embedPaused(ctx, holdFiles);
+    },
   });
 }
 function convEmbedImagesText(r) {
@@ -10284,6 +10287,7 @@ function convEmbedImagesText(r) {
         ' waiting',
     );
   if (r.stopped && !r.error) lines.push(style.dim('  stopped: ' + r.stopped));
+  if (r.skipped) lines.push(style.dim('  ' + r.skipped + ' image file(s) skipped (read error); they stay pending'));
   if (r.secondsPerImage != null)
     lines.push(
       style.dim('  ' + r.embedded + ' image(s) this run · ' + r.secondsPerImage + 's per image on the endpoint'),
@@ -11592,6 +11596,15 @@ async function cmdConv(ctx, rest) {
     if (!query) return fail(CONV_USAGE);
     const mode = convMode(args) || 'hybrid';
     if (sub === 'search' && args.indexOf('--images') !== -1) {
+      const badMode = ['--raw', '--lexical', '--semantic', '--hybrid'].filter(function (flag) {
+        return args.indexOf(flag) !== -1;
+      });
+      if (badMode.length)
+        return fail(
+          '--images takes no text-search mode: drop ' +
+            badMode.join(', ') +
+            '. It ranks stored images by a phrase through their image vectors.',
+        );
       let r;
       try {
         r = await _convindex.imageSearch(ctx, query, {
@@ -11599,6 +11612,8 @@ async function cmdConv(ctx, rest) {
           sinceMs: f.sinceMs,
           account: f.account,
           apps: f.apps,
+          cwd: f.cwd,
+          excludeSubagents: f.excludeSubagents,
         });
       } catch (e) {
         return fail((e && e.message) || String(e));
@@ -21371,7 +21386,9 @@ async function dispatch(ctx, cmd, rest) {
             'claude-desktop',
           );
         }
-        return fail('usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>');
+        return fail(
+          'usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>',
+        );
       case 'sync':
         return cmdSync(ctx, rest);
       case 'group':

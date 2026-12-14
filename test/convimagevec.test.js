@@ -8,9 +8,11 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import http from 'http';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import * as iv from '../src/convimagevec.js';
+import * as convindex from '../src/convindex.js';
 import * as config from '../src/config.js';
 import * as mcp from '../src/mcp.js';
 
@@ -86,7 +88,8 @@ function metaWith(ctx, convs) {
     meta.sources[c.id] = {
       id: c.id,
       app: c.app || 'claude',
-      surface: 'cli',
+      surface: c.surface || 'cli',
+      cwd: c.cwd || null,
       title: c.title || 'title',
       updatedAt: c.updatedAt || '2026-01-01T00:00:00.000Z',
       hash: 'source-' + c.id,
@@ -517,4 +520,717 @@ test('K9: image bytes, base64 and query text never reach the report', async func
   assert.strictEqual(text.indexOf(a.buf.toString('base64')), -1);
   assert.strictEqual(text.indexOf('private query words'), -1);
   assert.strictEqual(text.indexOf(a.buf.toString('latin1')), -1);
+});
+
+// ---- round 2: the ten review findings -----------------------------------------------------
+const IV_PATH = path.join(__dirname, '..', 'src', 'convimagevec.js');
+
+function fakeEmbedServer(responder) {
+  const state = { count: 0, bodies: [] };
+  const srv = http.createServer(function (req, res) {
+    let body = '';
+    req.on('data', function (d) {
+      body += d;
+    });
+    req.on('end', function () {
+      state.count++;
+      let parsed = {};
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        /* ignore */
+      }
+      state.bodies.push(parsed);
+      let out;
+      try {
+        out = responder(parsed, state.count);
+      } catch (e) {
+        res.statusCode = 500;
+        return res.end('boom');
+      }
+      if (out && out.__status) {
+        res.statusCode = out.__status;
+        return res.end('no');
+      }
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(out));
+    });
+  });
+  return new Promise(function (resolve) {
+    srv.listen(0, '127.0.0.1', function () {
+      resolve({
+        url: 'http://127.0.0.1:' + srv.address().port + '/api/embed',
+        state: state,
+        close: function () {
+          return new Promise(function (r) {
+            srv.close(r);
+          });
+        },
+      });
+    });
+  });
+}
+
+function cliEnv(ctx, extra) {
+  return Object.assign(
+    {},
+    process.env,
+    {
+      HOME: ctx.home,
+      USERPROFILE: ctx.home,
+      XDG_CONFIG_HOME: path.join(ctx.home, '.config'),
+      KEYFLIP_CONFIG_DIR: ctx.configDir,
+      APPDATA: path.join(ctx.home, 'AppData', 'Roaming'),
+      CODEX_HOME: path.join(ctx.home, '.codex'),
+      KEYFLIP_TEST_CLAUDE: 'stopped',
+    },
+    extra || {},
+  );
+}
+
+function runCli(ctx, args, extra) {
+  const bin = path.join(__dirname, '..', 'bin', 'keyflip.js');
+  const child = spawn(process.execPath, [bin].concat(args), {
+    env: cliEnv(ctx, extra),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '';
+  let err = '';
+  child.stdout.on('data', function (d) {
+    out += d;
+  });
+  child.stderr.on('data', function (d) {
+    err += d;
+  });
+  return new Promise(function (resolve) {
+    child.on('exit', function (code) {
+      resolve({ code: code, out: out, err: err });
+    });
+  });
+}
+
+function deadLock(ctx) {
+  const file = path.join(ctx.configDir, 'conv-index', 'image-vectors', 'run.lock');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ pid: 99999999, at: '2026-01-01T00:00:00.000Z' }));
+  return file;
+}
+
+function spaceOf(ctx) {
+  return iv.listSpaces(ctx)[0];
+}
+
+function rowsOf(space) {
+  const file = path.join(space.dir, 'rows.jsonl');
+  try {
+    return fs
+      .readFileSync(file, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map(function (l) {
+        return JSON.parse(l);
+      });
+  } catch {
+    return [];
+  }
+}
+
+test('R2-K1: a search during a run cannot repair or shift image vectors', async function () {
+  const ctx = ctxOf();
+  for (let i = 0; i < 6; i++) putImage(ctx, png(300 + i, 310 + i));
+  const s = server();
+  const pending = [];
+  let hookCalls = 0;
+  const r = await iv.run(ctx, {
+    post: s.post,
+    duty: 100,
+    sleep: async function () {},
+    onBeforeLine: function (store) {
+      const before = fs.statSync(store.vecFile).size;
+      pending.push(iv.search(ctx, 'x', { post: s.post }));
+      const after = fs.statSync(store.vecFile).size;
+      assert.strictEqual(after, before, 'a search must not truncate vectors.f32');
+      hookCalls++;
+    },
+  });
+  await Promise.all(pending);
+  assert.strictEqual(r.embedded, 6);
+  assert.ok(hookCalls >= 5, 'the hook ran while rows were being added');
+  const space = spaceOf(ctx);
+  const rows = rowsOf(space);
+  const raw = fs.readFileSync(path.join(space.dir, 'vectors.f32'));
+  assert.strictEqual(raw.length, rows.length * space.dims * 4, 'every vector belongs to a row');
+  rows.forEach(function (row, i) {
+    const want = vecOf(row.hash);
+    for (let d = 0; d < space.dims; d++) {
+      assert.ok(Math.abs(raw.readFloatLE((i * space.dims + d) * 4) - want[d]) < 1e-6, 'row ' + i + ' keeps its hash');
+    }
+  });
+});
+
+test('R2-K2: stray vector bytes are cut and a short write rolls back', async function () {
+  const ctx = ctxOf();
+  for (let i = 0; i < 2; i++) putImage(ctx, png(320 + i, 330 + i));
+  const s = server();
+  await iv.run(ctx, { post: s.post, duty: 100, sleep: async function () {} });
+  const space = spaceOf(ctx);
+  const vecFile = path.join(space.dir, 'vectors.f32');
+  fs.appendFileSync(vecFile, Buffer.alloc(13));
+  for (let i = 0; i < 5; i++) putImage(ctx, png(340 + i, 350 + i));
+  const r = await iv.run(ctx, { post: s.post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r.ok, true);
+  const rows = rowsOf(spaceOf(ctx));
+  assert.strictEqual(rows.length, 7);
+  assert.strictEqual(fs.statSync(vecFile).size, rows.length * space.dims * 4, 'the 13 stray bytes were cut');
+  const raw = fs.readFileSync(vecFile);
+  rows.forEach(function (row, i) {
+    const want = vecOf(row.hash);
+    for (let d = 0; d < space.dims; d++) {
+      assert.ok(Math.abs(raw.readFloatLE((i * space.dims + d) * 4) - want[d]) < 1e-6);
+    }
+  });
+});
+
+test('R2-K2b: a short vector write rolls back and ends the run', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(360, 370));
+  const s = server();
+  const orig = fs.writeSync;
+  let armed = true;
+  fs.writeSync = function (fd, buf) {
+    if (armed && Buffer.isBuffer(buf) && buf.length === 16) {
+      armed = false;
+      return 8;
+    }
+    return orig.apply(fs, arguments);
+  };
+  try {
+    const r = await iv.run(ctx, { post: s.post, duty: 100, sleep: async function () {} });
+    assert.strictEqual(r.ok, false);
+    assert.match(String(r.error), /short|write/i);
+  } finally {
+    fs.writeSync = orig;
+  }
+  const space = spaceOf(ctx);
+  const vecFile = path.join(space.dir, 'vectors.f32');
+  assert.strictEqual(fs.existsSync(vecFile) ? fs.statSync(vecFile).size : 0, 0, 'the partial vector was cut');
+  const r2 = await iv.run(ctx, { post: s.post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r2.embedded, 1, 'the image was not marked: a later run embeds it');
+});
+
+test('R2-K3: image bytes bypass env proxies and only strict loopback is accepted', async function () {
+  const ctx = ctxOf();
+  const a = putImage(ctx, png(380, 390));
+  let proxied = 0;
+  const proxy = http.createServer(function (req, res) {
+    proxied++;
+    res.statusCode = 502;
+    res.end('proxy');
+  });
+  await new Promise(function (r) {
+    proxy.listen(0, '127.0.0.1', r);
+  });
+  const target = await fakeEmbedServer(function (body) {
+    const buf = Buffer.from(body.input[0].image, 'base64');
+    const h = crypto.createHash('sha256').update(buf).digest('hex');
+    return { embeddings: [vecOf(h)] };
+  });
+  const script = path.join(ctx.home, 'proxy-child.mjs');
+  fs.writeFileSync(
+    script,
+    [
+      'import * as iv from ' + JSON.stringify(IV_PATH) + ';',
+      'const ctx = ' + JSON.stringify({ home: ctx.home, configDir: ctx.configDir }) + ';',
+      'const r = await iv.run(ctx, { embedUrl: ' +
+        JSON.stringify(target.url) +
+        ', duty: 100, sleep: async function () {} });',
+      'console.log(JSON.stringify({ ok: r.ok, embedded: r.embedded, error: r.error || null }));',
+      'process.exit(r.ok && r.embedded === 1 ? 0 : 1);',
+    ].join('\n'),
+  );
+  const child = spawn(process.execPath, [script], {
+    env: cliEnv(
+      ctx,
+      Object.assign({}, process.env, {
+        NODE_USE_ENV_PROXY: '1',
+        HTTP_PROXY: 'http://127.0.0.1:' + proxy.address().port,
+        http_proxy: 'http://127.0.0.1:' + proxy.address().port,
+        NO_PROXY: '',
+        no_proxy: '',
+      }),
+    ),
+    stdio: 'ignore',
+  });
+  const code = await new Promise(function (resolve) {
+    child.on('exit', resolve);
+  });
+  await target.close();
+  await new Promise(function (r) {
+    proxy.close(r);
+  });
+  assert.strictEqual(code, 0, 'the run reached the loopback endpoint');
+  assert.strictEqual(target.state.count, 1);
+  assert.strictEqual(proxied, 0, 'no request left the Mac through the proxy');
+  assert.throws(function () {
+    iv.validateUrl('http://x.localhost:11435/api/embed');
+  }, /must be loopback/);
+  assert.ok(iv.isLoopback('http://foo.localhost:11435/api/embed'), 'the lenient helper is unchanged');
+  assert.ok(a.hash);
+});
+
+test('R2-K4: the CLI honours pause, and a long rest stops within 2 s', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(400, 410));
+  const srv = await fakeEmbedServer(function () {
+    return { embeddings: [[1, 0, 0, 0]] };
+  });
+  config.set(ctx, 'conv.imageEmbedUrl', srv.url);
+  const pauseFile = path.join(ctx.configDir, 'conv-index', 'embed.pause');
+  fs.mkdirSync(path.dirname(pauseFile), { recursive: true });
+  fs.writeFileSync(pauseFile, '{}');
+  const r = await runCli(ctx, ['conv', 'index', '--embed-images']);
+  await srv.close();
+  assert.strictEqual(r.code, 0, 'a paused run is not a failure');
+  assert.strictEqual(srv.state.count, 0, 'the pause switch sent nothing');
+  assert.match(r.out + r.err, /pause|paused/i);
+});
+
+test('R2-K4b: pause during a long rest ends the run within 2 s', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(420, 430));
+  putImage(ctx, png(440, 450));
+  let paused = false;
+  setTimeout(function () {
+    paused = true;
+  }, 200);
+  const t0 = Date.now();
+  const r = await iv.run(ctx, {
+    post: async function () {
+      await new Promise(function (res) {
+        setTimeout(res, 60);
+      });
+      return { embeddings: [[1, 0, 0, 0]] };
+    },
+    duty: 2,
+    sleep: function (ms) {
+      return new Promise(function (res) {
+        setTimeout(res, ms);
+      });
+    },
+    pauseCheck: function () {
+      return paused;
+    },
+  });
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 2000, 'the run ended in ' + elapsed + 'ms, not after the whole rest');
+  assert.strictEqual(r.stopped, 'pause');
+  assert.strictEqual(r.embedded, 1);
+});
+
+test('R2-K4c: SIGTERM during a long rest exits 0 within 2 s', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(460, 470));
+  putImage(ctx, png(480, 490));
+  const script = path.join(ctx.home, 'rest-sigterm.mjs');
+  fs.writeFileSync(
+    script,
+    [
+      'import * as iv from ' + JSON.stringify(IV_PATH) + ';',
+      'const ctx = ' + JSON.stringify({ home: ctx.home, configDir: ctx.configDir }) + ';',
+      'await iv.run(ctx, { post: async function () { await new Promise(function (r) { setTimeout(r, 60); }); return { embeddings: [[1,0,0,0]] }; }, duty: 1, stopOnSignal: true });',
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  const t0 = Date.now();
+  const child = spawn(process.execPath, [script], { stdio: 'ignore', env: cliEnv(ctx) });
+  setTimeout(function () {
+    child.kill('SIGTERM');
+  }, 400);
+  const code = await new Promise(function (resolve) {
+    child.on('exit', resolve);
+  });
+  const elapsed = Date.now() - t0;
+  assert.strictEqual(code, 0);
+  assert.ok(elapsed < 2000, 'the run ended in ' + elapsed + 'ms, not after the whole rest');
+});
+
+test('R2-K5: titles are masked in the library, CLI and MCP image search', async function () {
+  const ctx = ctxOf();
+  const a = putImage(ctx, png(500, 510));
+  const secret = 'sk-' + crypto.randomBytes(20).toString('hex');
+  metaWith(ctx, [
+    {
+      id: 'conv-secret',
+      app: 'claude',
+      account: 'work',
+      title: 'photo ' + secret + ' note',
+      chunks: [{ text: 'see', images: [{ hash: a.hash, mediaType: 'image/png' }] }],
+    },
+  ]);
+  const s = server();
+  await iv.run(ctx, { post: s.post, duty: 100, sleep: async function () {} });
+  const lib = await iv.search(ctx, 'look', { post: s.post });
+  assert.strictEqual(lib.ok, true);
+  assert.strictEqual(lib.hits.length, 1);
+  assert.strictEqual(lib.hits[0].conversations[0].title.indexOf(secret), -1, 'library search masks titles');
+  assert.ok(lib.hits[0].conversations[0].title.length > 0);
+
+  const srv = await fakeEmbedServer(function (body) {
+    if (typeof body.input[0] === 'string') return { embeddings: [[1, 0, 0, 0]] };
+    return { embeddings: [[1, 0, 0, 0]] };
+  });
+  config.set(ctx, 'conv.imageEmbedUrl', srv.url);
+  const tool = mcp.TOOLS.find(function (t) {
+    return t.name === 'keyflip_conv_search';
+  });
+  const mr = await tool.run(ctx, { query: 'look', images: true });
+  assert.strictEqual(JSON.stringify(mr).indexOf(secret), -1, 'MCP image search masks titles');
+
+  const cli = await runCli(ctx, ['conv', 'search', 'look', '--images', '--json']);
+  await srv.close();
+  assert.strictEqual(cli.code, 0);
+  assert.strictEqual(cli.out.indexOf(secret), -1, 'CLI image search masks titles');
+});
+
+test('R2-K6: titles and accounts come from live meta, not refs.json', async function () {
+  const ctx = ctxOf();
+  const a = putImage(ctx, png(520, 530));
+  metaWith(ctx, [
+    {
+      id: 'conv-one',
+      app: 'claude',
+      account: 'oldacct',
+      title: 'Old title',
+      chunks: [{ text: 'x', images: [{ hash: a.hash, mediaType: 'image/png' }] }],
+    },
+  ]);
+  const s = server();
+  await iv.run(ctx, { post: s.post, duty: 100, sleep: async function () {} });
+  const refs = fs.readFileSync(iv.refsPath(ctx), 'utf8');
+  assert.strictEqual(refs.indexOf('Old title'), -1, 'refs.json holds no titles');
+  assert.strictEqual(refs.indexOf('oldacct'), -1, 'refs.json holds no accounts');
+
+  const mp = path.join(ctx.configDir, 'conv-index', 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(mp, 'utf8'));
+  meta.sources['conv-one'].title = 'New title';
+  meta.sources['conv-one'].account = 'newacct';
+  fs.writeFileSync(mp, JSON.stringify(meta));
+
+  const fresh = await iv.search(ctx, 'x', { post: s.post, account: 'newacct' });
+  assert.strictEqual(fresh.hits.length, 1);
+  assert.strictEqual(fresh.hits[0].conversations[0].title, 'New title');
+  const old = await iv.search(ctx, 'x', { post: s.post, account: 'oldacct' });
+  assert.strictEqual(old.hits.length, 0, 'the old account no longer matches');
+});
+
+test('R2-K7: image search honours no-subagents and cwd; --images refuses modes', async function () {
+  const ctx = ctxOf();
+  const a = putImage(ctx, png(540, 550));
+  metaWith(ctx, [
+    {
+      id: 'main',
+      app: 'claude',
+      surface: 'cli',
+      cwd: '/work/proj-a',
+      chunks: [{ text: 'm', images: [{ hash: a.hash, mediaType: 'image/png' }] }],
+    },
+    {
+      id: 'sub',
+      app: 'claude',
+      surface: 'subagent',
+      cwd: '/work/proj-a',
+      chunks: [{ text: 's', images: [{ hash: a.hash, mediaType: 'image/png' }] }],
+    },
+    {
+      id: 'other',
+      app: 'claude',
+      surface: 'cli',
+      cwd: '/work/proj-b',
+      chunks: [{ text: 'o', images: [{ hash: a.hash, mediaType: 'image/png' }] }],
+    },
+  ]);
+  const s = server();
+  await iv.run(ctx, { post: s.post, duty: 100, sleep: async function () {} });
+  const ids = function (r) {
+    return r.hits
+      .reduce(function (all, h) {
+        return all.concat(h.conversations);
+      }, [])
+      .map(function (c) {
+        return c.id;
+      })
+      .sort();
+  };
+  const noSub = await convindex.imageSearch(ctx, 'x', { post: s.post, excludeSubagents: true });
+  assert.deepStrictEqual(ids(noSub), ['main', 'other']);
+  const cwd = await convindex.imageSearch(ctx, 'x', { post: s.post, cwd: 'proj-a' });
+  assert.deepStrictEqual(ids(cwd), ['main', 'sub']);
+
+  const srv = await fakeEmbedServer(function () {
+    return { embeddings: [[1, 0, 0, 0]] };
+  });
+  config.set(ctx, 'conv.imageEmbedUrl', srv.url);
+  for (const flag of ['--raw', '--semantic', '--lexical', '--hybrid']) {
+    const r = await runCli(ctx, ['conv', 'search', 'x', '--images', flag]);
+    assert.notStrictEqual(r.code, 0, '--images refuses ' + flag);
+    assert.match(r.out + r.err, /images|raw|mode|refus/i);
+  }
+  assert.strictEqual(srv.state.count, 0, 'a refused mode sends no request');
+  await srv.close();
+});
+
+test('R2-K8: a server fault stops without marking; bad images defer and stop after three', async function () {
+  async function seeded() {
+    const ctx = ctxOf();
+    const a = putImage(ctx, png(600, 610));
+    await iv.run(ctx, { post: server().post, duty: 100, sleep: async function () {} });
+    return { ctx: ctx, space: spaceOf(ctx), hash: a.hash };
+  }
+  function refusedBytes(space) {
+    const file = path.join(space.dir, 'refused.jsonl');
+    return fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0);
+  }
+
+  let t = await seeded();
+  putImage(t.ctx, png(620, 630));
+  let before = refusedBytes(t.space);
+  let r = await iv.run(t.ctx, {
+    post: async function () {
+      return { embeddings: [[1, 0, 0]] };
+    },
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r.ok, false, 'a wrong-length answer is a server fault');
+  assert.match(String(r.error), /3/);
+  assert.match(String(r.error), /4/);
+  assert.deepStrictEqual(refusedBytes(t.space), before, 'a server fault marks no image');
+  let good = server();
+  r = await iv.run(t.ctx, { post: good.post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r.embedded, 1, 'the image is still pending after the fault');
+
+  t = await seeded();
+  putImage(t.ctx, png(640, 650));
+  r = await iv.run(t.ctx, {
+    post: async function () {
+      return {};
+    },
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r.ok, false);
+  assert.match(String(r.error), /embedding/i);
+
+  t = await seeded();
+  putImage(t.ctx, png(660, 670));
+  r = await iv.run(t.ctx, {
+    post: async function () {
+      return {
+        embeddings: [
+          [1, 0, 0, 0],
+          [0, 1, 0, 0],
+        ],
+      };
+    },
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r.ok, false, 'two embeddings is a server fault');
+  assert.match(String(r.error), /embedding/i);
+
+  t = await seeded();
+  for (let i = 0; i < 3; i++) putImage(t.ctx, png(680 + i, 690 + i));
+  before = refusedBytes(t.space);
+  r = await iv.run(t.ctx, {
+    post: async function () {
+      return { embeddings: [[0, 0, 0, 0]] };
+    },
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r.ok, false, 'three zero vectors end the run');
+  assert.strictEqual(refusedBytes(t.space).length, before.length, 'the three are not marked');
+  assert.strictEqual(iv.status(t.ctx).embedded, 1);
+  good = server();
+  r = await iv.run(t.ctx, { post: good.post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r.embedded, 3, 'all three are still pending');
+
+  t = await seeded();
+  for (let i = 0; i < 5; i++) putImage(t.ctx, png(700 + i, 710 + i));
+  before = refusedBytes(t.space);
+  r = await iv.run(t.ctx, {
+    post: async function () {
+      throw Object.assign(new Error('rejected'), { status: 400 });
+    },
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r.ok, false, 'five HTTP 400s in a row end the run');
+  assert.strictEqual(refusedBytes(t.space).length, before.length, 'the five are not marked');
+  good = server();
+  r = await iv.run(t.ctx, { post: good.post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r.embedded, 5, 'all five are still pending');
+
+  t = await seeded();
+  const one = putImage(t.ctx, png(720, 730));
+  r = await iv.run(t.ctx, {
+    post: async function () {
+      throw Object.assign(new Error('rejected'), { status: 413 });
+    },
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r.ok, true, 'one HTTP 413 is a per-image refusal');
+  assert.ok(iv.status(t.ctx).refused >= 1);
+  good = server();
+  r = await iv.run(t.ctx, { post: good.post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r.embedded, 0, 'a refused image is not resent without --retry-refused');
+  assert.ok(one.hash);
+});
+
+test('R2-K9: read errors skip and stay pending; three transient errors stop', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(740, 750));
+  let n = 0;
+  const r = await iv.run(ctx, {
+    readFile: function (file) {
+      n++;
+      if (n === 1) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+      return fs.readFileSync(file);
+    },
+    post: server().post,
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r.ok, true);
+  assert.ok(r.skipped >= 1, 'the vanished file is reported as skipped');
+  assert.strictEqual(r.refused, 0, 'a skipped file is not refused');
+  assert.strictEqual(iv.status(ctx).refused, 0, 'and it is not marked on disk');
+  const r2 = await iv.run(ctx, { post: server().post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r2.embedded, 1, 'the image is embedded on the next run');
+
+  const ctx2 = ctxOf();
+  for (let i = 0; i < 3; i++) putImage(ctx2, png(760 + i, 770 + i));
+  const r3 = await iv.run(ctx2, {
+    readFile: function () {
+      throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+    },
+    post: server().post,
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r3.ok, false, 'three read errors in a row end the run');
+  assert.strictEqual(r3.refused, 0);
+  assert.strictEqual(r3.skipped, 3);
+  const r4 = await iv.run(ctx2, { post: server().post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r4.embedded, 3, 'none of the three was marked');
+});
+
+test('R2-K10: status, last run and the lock survive a retry, an idle run and a race', async function () {
+  const ctx = ctxOf();
+  const imgs = [];
+  for (let i = 0; i < 4; i++) imgs.push(putImage(ctx, png(780 + i, 790 + i)));
+  const keep = imgs[0].hash;
+  const first = await iv.run(ctx, {
+    post: async function (url, body) {
+      const buf = Buffer.from(body.input[0].image, 'base64');
+      const h = crypto.createHash('sha256').update(buf).digest('hex');
+      if (h === keep) return { embeddings: [vecOf(h)] };
+      throw Object.assign(new Error('rejected'), { status: 400 });
+    },
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(first.embedded, 1);
+  let st = iv.status(ctx);
+  assert.strictEqual(st.embedded, 1);
+  assert.strictEqual(st.refused, 3);
+  assert.strictEqual(st.waiting, 0);
+  const again = await iv.run(ctx, { post: server().post, retryRefused: true, duty: 100, sleep: async function () {} });
+  assert.strictEqual(again.embedded, 3);
+  st = iv.status(ctx);
+  assert.strictEqual(st.embedded, 4);
+  assert.strictEqual(st.refused, 0, 'embedded images are not counted as refused');
+  assert.strictEqual(st.waiting, 0);
+
+  const ctx2 = ctxOf();
+  putImage(ctx2, png(800, 810));
+  let now = 0;
+  const s = server();
+  const r1 = await iv.run(ctx2, {
+    post: async function (url, body) {
+      now += 1000;
+      return s.post(url, body);
+    },
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(r1.secondsPerImage, 1);
+  const measured = iv.status(ctx2).lastRun;
+  assert.strictEqual(measured.secondsPerImage, 1);
+  assert.ok(measured.secondsPerImageAt, 'the measurement carries its date');
+  const r2 = await iv.run(ctx2, {
+    post: s.post,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(r2.embedded, 0);
+  const kept = iv.status(ctx2).lastRun;
+  assert.strictEqual(kept.secondsPerImage, 1, 'an idle run keeps the last measurement');
+  assert.strictEqual(kept.secondsPerImageAt, measured.secondsPerImageAt);
+  assert.notStrictEqual(kept.at, measured.at, 'but the run time moves');
+
+  const ctx3 = ctxOf();
+  putImage(ctx3, png(820, 830));
+  deadLock(ctx3);
+  const script = path.join(ctx3.home, 'lock-race.mjs');
+  fs.writeFileSync(
+    script,
+    [
+      'import * as iv from ' + JSON.stringify(IV_PATH) + ';',
+      'const ctx = ' + JSON.stringify({ home: ctx3.home, configDir: ctx3.configDir }) + ';',
+      'const start = Number(process.env.START_AT || 0);',
+      'while (Date.now() < start) {}',
+      'const r = await iv.run(ctx, { post: async function () { await new Promise(function (x) { setTimeout(x, 300); }); return { embeddings: [[1,0,0,0]] }; }, duty: 100, sleep: async function () {} });',
+      'console.log(JSON.stringify({ busy: !!r.busy, ok: r.ok, embedded: r.embedded }));',
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  const startAt = Date.now() + 400;
+  const children = [];
+  for (let i = 0; i < 4; i++) {
+    const child = spawn(process.execPath, [script], {
+      env: cliEnv(ctx3, Object.assign({}, process.env, { START_AT: String(startAt) })),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    children.push(
+      new Promise(function (resolve) {
+        let out = '';
+        child.stdout.on('data', function (d) {
+          out += d;
+        });
+        child.on('exit', function () {
+          let parsed = null;
+          try {
+            parsed = JSON.parse(out.trim().split('\n').filter(Boolean).pop());
+          } catch {
+            parsed = null;
+          }
+          resolve(parsed);
+        });
+      }),
+    );
+  }
+  const results = await Promise.all(children);
+  const ran = results.filter(function (x) {
+    return x && !x.busy && x.ok && x.embedded === 1;
+  });
+  assert.strictEqual(ran.length, 1, 'exactly one process took the dead lock');
+  assert.strictEqual(iv.status(ctx3).embedded, 1);
 });

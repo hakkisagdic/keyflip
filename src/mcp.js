@@ -2025,12 +2025,17 @@ const TOOLS = [
       const q = String(args.query || '').trim();
       if (!q) throw new Error('query is required');
       if (args.images === true) {
+        if (args.raw === true)
+          throw new Error(
+            'images: true is a phrase over image vectors; it does not search the raw layer. Drop raw (or drop images and search text).',
+          );
         const fi = convFilters(args);
         const ir = await _convindex.imageSearch(ctx, q, {
           limit: Math.max(1, Math.min(100, Number(args.limit) || 10)),
           sinceMs: fi.sinceMs,
           account: fi.account,
           apps: fi.apps,
+          cwd: fi.cwd,
         });
         if (!ir.ok) {
           if (ir.reason === 'no-image-vectors')
