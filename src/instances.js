@@ -609,27 +609,135 @@ function pidInTable(processes, pid) {
   return (processes || []).some((p) => p.pid === pid);
 }
 
+// The main executable inside an app bundle: <App>.app/Contents/MacOS/<App>.
+function mainExecutablePath(appPath) {
+  return path.join(appPath, 'Contents', 'MacOS', path.basename(appPath, '.app'));
+}
+
+// A main program is that executable itself (or it with arguments), never a helper elsewhere in the
+// bundle: `<App>.app/Contents/Frameworks/...` must not prove the app runs.
+function isMainProgram(command, exe) {
+  const cmd = String(command || '');
+  if (!cmd || !exe) return false;
+  return cmd === exe || cmd.indexOf(exe + ' ') === 0;
+}
+
 // The copy's own main executable, not a helper: <dir>/<App>.app/Contents/MacOS/<App>.
 function mainProgramPath(dir, adapter) {
-  return path.join(dir, adapter.appName, 'Contents', 'MacOS', path.basename(adapter.appName, '.app'));
+  return mainExecutablePath(path.join(dir, adapter.appName));
 }
 
 function pidOfMainProgram(processes, dir, adapter) {
   const exe = mainProgramPath(dir, adapter);
   for (const p of processes || []) {
-    const cmd = String(p.command || '');
-    if (cmd === exe || cmd.indexOf(exe + ' ') === 0) return p.pid;
+    if (p.pid && p.pid !== process.pid && isMainProgram(p.command, exe)) return p.pid;
   }
   return null;
 }
 
-// The tool's real app runs from its own install path, not from a keyflip copy under the instances folder.
+// The tool's real app runs from its own install path, not from a keyflip copy under the instances
+// folder, and only when its main executable runs — a helper inside /Applications/<App>.app does not
+// mean the app is up.
 function mainAppRunning(adapter, processes) {
-  const needle = adapter.baseAppPath + path.sep;
+  const exe = mainExecutablePath(adapter.baseAppPath);
   return (processes || []).some(function (p) {
-    const cmd = String(p.command || '');
-    return cmd.indexOf(needle) === 0 && cmd.indexOf(instancesDir() + path.sep) !== 0;
+    return p.pid !== process.pid && isMainProgram(p.command, exe);
   });
+}
+
+// Read-only directory listing for the other copies of a tool: no pid probe, no stale-pid cleanup.
+function otherInstanceDirs(tool, accountSlug, base) {
+  const toolDir = path.join(base || instancesDir(), tool);
+  let entries;
+  try {
+    entries = fs.readdirSync(toolDir);
+  } catch (_) {
+    return [];
+  }
+  return entries
+    .filter((name) => name !== accountSlug)
+    .map((name) => path.join(toolDir, name))
+    .filter(function (p) {
+      try {
+        return fs.statSync(p).isDirectory();
+      } catch (_) {
+        return false;
+      }
+    });
+}
+
+// Read-only launch preflight: reads the process list and decides what a launch would do, without
+// changing anything (no focus, no signal, no start). `launchInstance` runs it again right before it
+// acts, so the decision and the signals use the same fresh table.
+// -> { ok, code, message, pid, adapter, instance, processes, closeByDir, closePids }
+function checkLaunch(tool, accountSlug, opts) {
+  opts = opts || {};
+  const adapter = getAdapter(tool);
+  const instance = instanceInfo(tool, accountSlug, opts.base);
+  const plan = {
+    ok: false,
+    code: null,
+    message: '',
+    pid: null,
+    adapter: adapter,
+    instance: instance,
+    processes: [],
+    closeByDir: [],
+    closePids: [],
+  };
+  if (!instance) {
+    plan.code = 'no-instance';
+    plan.message = `No instance found for ${tool}/${accountSlug}. Create it first.`;
+    return plan;
+  }
+
+  // A missing, empty or throwing list is a failure, never "nothing runs".
+  const table = readProcesses(opts);
+  if (!table.ok) {
+    plan.code = 'process-list-unreadable';
+    plan.message =
+      `Cannot read the process list, so keyflip cannot tell which ${adapter.name} processes belong to a copy. ` +
+      'Nothing was closed or started.';
+    return plan;
+  }
+  plan.processes = table.processes;
+
+  const alongside = opts.alongside === true;
+
+  // The tool's own main app is running (its main executable, not a helper): refuse before any gate.
+  if (!alongside && mainAppRunning(adapter, table.processes)) {
+    plan.code = 'main-app-running';
+    plan.message =
+      `${adapter.appName} is running. A sign-in link could open in the wrong window, and keyflip does not ` +
+      `close ${adapter.appName}. Quit it first, or re-run with --alongside to start the copy next to it.`;
+    return plan;
+  }
+
+  // This account's copy already runs only when its own main program runs; leftover helpers do not
+  // count, so a copy whose window is gone is started again.
+  const ownPid = pidOfMainProgram(table.processes, instance.dir, adapter);
+  if (ownPid) {
+    plan.code = 'already-running';
+    plan.pid = ownPid;
+    plan.message = `${adapter.name} for ${accountSlug} is already running; brought it to the front.`;
+    return plan;
+  }
+
+  // The other copies a launch would close: their own pids, by directory. With --alongside nothing is
+  // closed. The tool's real app is not a copy and is never in this set.
+  if (!alongside) {
+    otherInstanceDirs(tool, accountSlug, opts.base).forEach(function (otherDir) {
+      const pids = pidsForDir(otherDir, table.processes);
+      if (pids.length) {
+        plan.closeByDir.push({ dir: otherDir, pids: pids });
+        plan.closePids = plan.closePids.concat(pids);
+      }
+    });
+  }
+
+  plan.ok = true;
+  plan.code = 'ready';
+  return plan;
 }
 
 // Signals go through process.kill, never a shell command, and are injectable for tests.
@@ -699,60 +807,47 @@ function instanceInfo(tool, accountSlug, base) {
 
 async function launchInstance(tool, accountSlug, opts) {
   opts = opts || {};
-  const adapter = getAdapter(tool);
-  const instance = instanceInfo(tool, accountSlug, opts.base);
-  if (!instance) {
-    throw new Error(`No instance found for ${tool}/${accountSlug}. Create it first.`);
-  }
   const alongside = opts.alongside === true;
   const base = opts.base;
 
-  // Read the process list once; a failed or empty list stops everything (nothing closed, nothing started).
-  const table = readProcesses(opts);
-  if (!table.ok) {
-    throw new Error(
-      `Cannot read the process list, so keyflip cannot tell which ${adapter.name} processes belong to a copy. ` +
-        'Nothing was closed or started.',
-    );
+  // The same preflight the command runs, again right before acting: the process list and the main-app
+  // check come first; helpers never count as running.
+  const plan = checkLaunch(tool, accountSlug, opts);
+  const adapter = plan.adapter;
+  const instance = plan.instance;
+  if (plan.code === 'main-app-running') {
+    return { started: false, pid: null, code: plan.code, message: plan.message };
   }
-
-  // The tool's own app is running: never close it, and do not start a second window a sign-in link
-  // could route into. `--alongside` starts the copy next to it instead.
-  if (!alongside && mainAppRunning(adapter, table.processes)) {
-    return {
-      started: false,
-      pid: null,
-      code: 'main-app-running',
-      message:
-        `${adapter.appName} is running. A sign-in link could open in the wrong window, and keyflip does not ` +
-        `close ${adapter.appName}. Quit it first, or re-run with --alongside to start the copy next to it.`,
-    };
+  if (plan.code === 'already-running') {
+    focusPid(plan.pid, opts);
+    return { started: false, pid: plan.pid, code: plan.code, message: plan.message };
   }
+  if (!plan.ok) throw new Error(plan.message);
 
-  // This account's copy already runs: start nothing, bring it to the front.
-  const ownPids = pidsForDir(instance.dir, table.processes);
-  if (ownPids.length) {
-    const ownPid = pidOfMainProgram(table.processes, instance.dir, adapter) || ownPids[0];
-    focusPid(ownPid, opts);
-    return {
-      started: false,
-      pid: ownPid,
-      code: 'already-running',
-      message: `${adapter.name} for ${accountSlug} is already running; brought it to the front.`,
-    };
-  }
+  // Nothing was closed, so the quit gate was not asked; this is only a signal for the caller's ledger.
+  let gate = null;
 
-  // Close the other keyflip copies of this tool (their own pids only), after the main-app check and
-  // never with --alongside. The tool's real app is not a copy and is never in this set.
+  // Another copy runs, so one signal is coming: ask the quit gate first (once, before the first
+  // signal), then close the other copies' own pids only. `--alongside` closes nothing.
   const closed = [];
-  if (!alongside) {
-    listInstances(tool, base)
-      .filter((other) => other.slug !== accountSlug)
-      .forEach((other) => {
-        pidsForDir(other.dir, table.processes).forEach((pid) => {
-          if (signalPid(pid, 'SIGTERM', opts)) closed.push(pid);
-        });
+  if (plan.closePids.length) {
+    if (typeof opts.gate === 'function') {
+      gate = await opts.gate();
+      if (!gate || gate.ok !== true) {
+        return {
+          started: false,
+          pid: null,
+          gate: gate || null,
+          code: 'quit-gate-refused',
+          message: 'not launched, nothing was closed: ' + ((gate && gate.reason) || 'the quit gate refused'),
+        };
+      }
+    }
+    plan.closeByDir.forEach(function (entry) {
+      entry.pids.forEach(function (pid) {
+        if (signalPid(pid, 'SIGTERM', opts)) closed.push(pid);
       });
+    });
   }
 
   // Launch with --user-data-dir and (when the tool defines one) a config env var. The starter is
@@ -764,9 +859,17 @@ async function launchInstance(tool, accountSlug, opts) {
     function (appPath, userDataFlag, userDataDir, startEnv) {
       return run('open', ['-a', appPath, '--args', `${userDataFlag}=${userDataDir}`], undefined, { env: startEnv });
     };
-  const result = start(instance.appPath, adapter.userDataFlag, instance.userDataDir, env);
+  let result;
+  try {
+    result = start(instance.appPath, adapter.userDataFlag, instance.userDataDir, env);
+  } catch (e) {
+    if (e && typeof e === 'object') e.gate = gate;
+    throw e;
+  }
   if (!result || result.code !== 0) {
-    throw new Error(`Failed to launch ${adapter.name}: ${(result && result.stderr) || 'unknown error'}`);
+    const err = new Error(`Failed to launch ${adapter.name}: ${(result && result.stderr) || 'unknown error'}`);
+    err.gate = gate;
+    throw err;
   }
 
   const found = await awaitInstancePid(instance.dir, adapter, opts);
@@ -777,6 +880,7 @@ async function launchInstance(tool, accountSlug, opts) {
       pid: found.pid,
       code: alongside ? 'alongside-started' : 'started',
       closed: closed,
+      gate: gate,
       message: `Launched ${adapter.name} for ${accountSlug} (PID ${found.pid}).`,
     };
   }
@@ -785,6 +889,7 @@ async function launchInstance(tool, accountSlug, opts) {
     pid: null,
     code: 'started-no-pid',
     closed: closed,
+    gate: gate,
     message:
       `Started ${adapter.name} for ${accountSlug}, but keyflip could not find the window process inside the ` +
       'copy, so no pid was recorded.',
@@ -915,6 +1020,7 @@ export {
   getInstance,
   createInstance,
   hasInstance,
+  checkLaunch,
   launchInstance,
   focusInstance,
   killInstance,

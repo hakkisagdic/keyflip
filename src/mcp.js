@@ -591,11 +591,28 @@ const TOOLS = [
       const tool = String(args.tool);
       const account = String(args.account);
       const alongside = args.alongside === true;
-      // The switch gate: an MCP call cannot wait half an hour, so a critical job refuses it now (named).
-      // With alongside nothing is closed, so no quit happens and no gate is needed.
-      const gq = alongside ? null : await instanceGate(ctx, tool, account);
-      const res = await instances.launchInstance(tool, account, { alongside: alongside });
-      _switchgate.afterReopen(ctx, gq);
+      // The process list and the main-app check come first, using the same seams as the rest of the
+      // server; the quit gate is asked only when another copy will actually be closed, and
+      // `launchInstance` checks again right before it signals anything.
+      const opts = {
+        alongside: alongside,
+        listProcesses: ctx.listProcesses,
+        base: ctx.instancesBase,
+      };
+      if (_switchgate.INSTANCE_TOOLS[tool]) {
+        opts.gate = function () {
+          return instanceGate(ctx, tool, account);
+        };
+      }
+      let res;
+      try {
+        res = await instances.launchInstance(tool, account, opts);
+      } catch (e) {
+        _switchgate.afterReopen(ctx, e.gate);
+        throw e;
+      }
+      _switchgate.afterReopen(ctx, res.gate);
+      if (res.code === 'main-app-running') throw new Error(res.message);
       return {
         launched: {
           tool: tool,

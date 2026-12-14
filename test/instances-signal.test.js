@@ -5,12 +5,18 @@ import { strict as assert } from 'assert';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { describe, it, after } from 'node:test';
 import { launchInstance, killInstance, TOOL_ADAPTERS } from '../src/instances.js';
+import { makeCtx } from './helpers.js';
+import * as runner from '../src/runner.js';
+import * as ledger from '../src/ledger.js';
+import * as mcp from '../src/mcp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.join(__dirname, '..', 'src');
+const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
 const adapter = TOOL_ADAPTERS.claude;
 const temps = [];
 
@@ -88,6 +94,36 @@ function exe(dir) {
 
 function helper(dir) {
   return path.join(dir, adapter.appName, 'Contents', 'Frameworks', 'Helper');
+}
+
+function mainApp() {
+  return '/Applications/Claude.app/Contents/MacOS/Claude';
+}
+
+// A live job record in a critical section, for the MCP refusal-before-gate check.
+function criticalJob(ctx, tool) {
+  const id = 'j-20261214-000000-r2job';
+  const rec = {
+    version: 1,
+    id: id,
+    owner: tool + ':test',
+    tool: tool,
+    ownerName: 'test',
+    label: null,
+    cmd: ['sleep', '30'],
+    cwd: ctx.home,
+    critical: false,
+    criticalLock: null,
+    criticalSelf: true,
+    state: 'running',
+    startedAt: new Date().toISOString(),
+    startedAtMs: Date.now(),
+    pid: process.pid,
+    pgid: 0,
+  };
+  fs.mkdirSync(path.join(runner.runnerDir(ctx), 'jobs'), { recursive: true });
+  fs.writeFileSync(path.join(runner.runnerDir(ctx), 'jobs', id + '.json'), JSON.stringify(rec));
+  return rec;
 }
 
 describe('instance launch/kill signal safety', function () {
@@ -277,31 +313,221 @@ describe('instance launch/kill signal safety', function () {
     assert.deepEqual(signals, []);
   });
 
-  it('ownership: exact directory boundary and --user-data-dir only, never a later argument', async function () {
+  it('ownership (kill): exact directory boundary and --user-data-dir only, never a later argument', async function () {
     const { base, dir } = makeBase();
-    const focuses = [];
-    const started = [];
+    const signals = [];
     const procs = [
       { pid: 801, command: path.join(dir + '2', 'x') },
       { pid: 802, command: '/usr/bin/foo ' + path.join(dir, 'x') },
       { pid: 803, command: '/usr/bin/bar --user-data-dir=' + dir },
     ];
+    const res = await killInstance('claude', 'acct', {
+      base: base,
+      listProcesses: () => procs,
+      signal: (pid, sig) => signals.push([pid, sig]),
+      sleep: async () => {},
+      killDelayMs: 0,
+    });
+    assert.equal(res.killed, true);
+    assert.deepEqual(res.signalled, [803]);
+    assert.deepEqual(
+      signals.map((s) => s[0]),
+      [803, 803],
+      'only 803 is ever signalled; 801 (work2) and 802 (a later argument) never are',
+    );
+  });
+
+  it('R2-1: a helper under /Applications/<App>.app is not the main app, so the launch starts', async function () {
+    const { base, dir } = makeBase();
+    const started = [];
+    const signals = [];
+    let procs = [
+      { pid: 111, command: '/Applications/Claude.app/Contents/Frameworks/Helper' },
+      { pid: 112, command: '/Applications/Claude.app/Contents/Helpers/chrome-native-host' },
+    ];
     const res = await launchInstance('claude', 'acct', {
       base: base,
       listProcesses: () => procs,
+      signal: (pid, sig) => signals.push([pid, sig]),
       start: () => {
         started.push(1);
+        procs = procs.concat([{ pid: 210, command: exe(dir) }]);
         return { code: 0 };
       },
-      signal: () => {},
-      focus: (pid) => focuses.push(pid),
       sleep: async () => {},
       lookupTimeoutMs: 10,
       pollIntervalMs: 1,
     });
-    assert.equal(res.code, 'already-running');
-    assert.deepEqual(focuses, [803]);
+    assert.equal(res.started, true);
+    assert.equal(res.code, 'started');
+    assert.equal(res.pid, 210);
+    assert.deepEqual(started, [1]);
+    assert.deepEqual(signals, []);
+    assert.equal(readRecordedPid(dir), '210');
+  });
+
+  it('R2-2: a leftover helper of this copy is not "running", so the copy starts and is recorded', async function () {
+    const { base, dir } = makeBase();
+    const started = [];
+    const signals = [];
+    let procs = [{ pid: 301, command: helper(dir) }];
+    const res = await launchInstance('claude', 'acct', {
+      base: base,
+      listProcesses: () => procs,
+      signal: (pid, sig) => signals.push([pid, sig]),
+      start: () => {
+        started.push(1);
+        procs = procs.concat([{ pid: 302, command: exe(dir) }]);
+        return { code: 0 };
+      },
+      sleep: async () => {},
+      lookupTimeoutMs: 10,
+      pollIntervalMs: 1,
+    });
+    assert.equal(res.started, true);
+    assert.equal(res.code, 'started');
+    assert.equal(res.pid, 302);
+    assert.deepEqual(started, [1]);
+    assert.deepEqual(signals, [], 'the leftover helper is not signalled');
+    assert.equal(readRecordedPid(dir), '302');
+  });
+
+  it('R2-3: main app running refuses at once and never asks the quit gate', async function () {
+    const { base, dir } = makeBase();
+    const gateCalls = [];
+    const started = [];
+    const signals = [];
+    const procs = [{ pid: 100, command: mainApp() }];
+    const res = await launchInstance('claude', 'acct', {
+      base: base,
+      listProcesses: () => procs,
+      gate: async () => {
+        gateCalls.push(1);
+        return { ok: true };
+      },
+      start: () => {
+        started.push(1);
+        return { code: 0 };
+      },
+      signal: (pid, sig) => signals.push([pid, sig]),
+      sleep: async () => {},
+      lookupTimeoutMs: 10,
+      pollIntervalMs: 1,
+    });
+    assert.equal(res.started, false);
+    assert.equal(res.code, 'main-app-running');
+    assert.deepEqual(gateCalls, []);
     assert.deepEqual(started, []);
+    assert.deepEqual(signals, []);
+    assert.equal(readRecordedPid(dir), null);
+  });
+
+  it('R2-3 (MCP): main app running refuses before the switch gate, from a critical job', async function () {
+    const ctx = makeCtx({
+      listProcesses: () => [{ pid: 100, command: mainApp() }],
+    });
+    const base = path.join(ctx.home, '.keyflip-instances');
+    ctx.instancesBase = base;
+    makeInstance(base, 'claude', 'acct');
+    const job = criticalJob(ctx, 'claude-desktop');
+    const r = await mcp.handle(ctx, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'keyflip_instance_launch', arguments: { tool: 'claude', account: 'acct', confirm: true } },
+    });
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, /Claude\.app is running/);
+    assert.doesNotMatch(r.result.content[0].text, /switch gate/);
+    assert.deepEqual(
+      ledger.query(ctx, { kind: 'switch.fail' }),
+      [],
+      'no gate was asked, so no switch.fail was recorded for ' + job.id,
+    );
+  });
+
+  it('R2-4: no other copy means no gate; another copy asks it once, before the first signal', async function () {
+    const a = makeBase();
+    const noGate = [];
+    const noSignals = [];
+    let procsA = [{ pid: 1, command: '/sbin/launchd' }];
+    const resA = await launchInstance('claude', 'acct', {
+      base: a.base,
+      listProcesses: () => procsA,
+      gate: async () => {
+        noGate.push(1);
+        return { ok: true };
+      },
+      signal: (pid, sig) => noSignals.push([pid, sig]),
+      start: () => {
+        procsA = procsA.concat([{ pid: 201, command: exe(a.dir) }]);
+        return { code: 0 };
+      },
+      sleep: async () => {},
+      lookupTimeoutMs: 10,
+      pollIntervalMs: 1,
+    });
+    assert.equal(resA.started, true);
+    assert.deepEqual(noGate, []);
+    assert.deepEqual(noSignals, []);
+    assert.equal(resA.gate, null);
+
+    const b = makeBase();
+    const other = makeInstance(b.base, 'claude', 'other');
+    const order = [];
+    const procsB = [{ pid: 500, command: exe(other) }];
+    const resB = await launchInstance('claude', 'acct', {
+      base: b.base,
+      listProcesses: () => procsB,
+      gate: async () => {
+        order.push('gate');
+        return { ok: true, gate: 'kept' };
+      },
+      signal: (pid) => order.push('signal:' + pid),
+      start: () => {
+        procsB.push({ pid: 600, command: exe(b.dir) });
+        return { code: 0 };
+      },
+      sleep: async () => {},
+      lookupTimeoutMs: 10,
+      pollIntervalMs: 1,
+    });
+    assert.equal(resB.started, true);
+    assert.deepEqual(order, ['gate', 'signal:500']);
+    assert.equal(resB.gate && resB.gate.gate, 'kept');
+  });
+
+  it('R2-5: instance launch --json with the main app running is one JSON document and exit 1', function () {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-json-test-'));
+    temps.push(home);
+    fs.mkdirSync(path.join(home, '.keyflip-instances', 'claude', 'acct'), { recursive: true });
+    const binDir = path.join(home, 'fakebin');
+    fs.mkdirSync(binDir);
+    const psPath = path.join(binDir, 'ps');
+    fs.writeFileSync(psPath, '#!/bin/sh\nprintf "  4242 ' + mainApp() + '\\n"\n');
+    fs.chmodSync(psPath, 0o755);
+    const env = Object.assign({}, process.env, {
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CONFIG_HOME: path.join(home, '.config'),
+      KEYFLIP_CONFIG_DIR: path.join(home, '.config', 'keyflip'),
+      PATH: binDir + path.delimiter + (process.env.PATH || ''),
+    });
+    const r = spawnSync(process.execPath, [BIN, 'instance', 'launch', 'claude', 'acct', '--json'], {
+      encoding: 'utf8',
+      env: env,
+      timeout: 60000,
+    });
+    const lines = String(r.stdout || '')
+      .trim()
+      .split('\n')
+      .filter(Boolean);
+    assert.equal(r.status, 1, 'stderr: ' + r.stderr);
+    assert.equal(lines.length, 1, 'stdout must hold exactly one JSON document: ' + r.stdout);
+    const doc = JSON.parse(lines[0]);
+    assert.equal(doc.schemaVersion, 1);
+    assert.equal(doc.error && doc.error.code, 'main-app-running');
+    assert.match(doc.error.message, /Claude\.app/);
   });
 
   it('K6: kill with no owned process signals nothing and clears the recorded pid', async function () {

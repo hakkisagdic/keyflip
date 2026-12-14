@@ -244,10 +244,10 @@ function jsonOut(obj) {
   if (!JSON_MODE) return;
   process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, obj)) + '\n');
 }
-function fail(msg) {
+function fail(msg, extra) {
   const safe = redact(String(msg == null ? '' : msg));
   logmod.log('error: ' + safe);
-  if (JSON_MODE) jsonOut({ error: { message: safe } });
+  if (JSON_MODE) jsonOut({ error: Object.assign({ message: safe }, extra || {}) });
   process.stderr.write(style.err('❌ ') + safe + '\n');
   process.exitCode = 1;
 }
@@ -21783,23 +21783,33 @@ async function cmdInstance(ctx, rest) {
     }
     const alongside = rest.indexOf('--alongside') !== -1;
 
-    // A launch closes the other keyflip copies of the tool unless --alongside is given, so only the
-    // closing path passes the quit gate. The tool's own app is never closed.
-    let gq = null;
-    if (!alongside && _switchgate.INSTANCE_TOOLS[tool]) {
-      gq = await gateBeforeQuit(ctx, tool, account);
-      if (!gq.ok) return fail('not launched, nothing was closed: ' + gq.reason);
-    }
-    let res;
+    // The process list and the main-app check come first: the tool's own app (its main executable, not
+    // a helper) refuses the launch before the quit gate is asked. The gate is asked only when another
+    // copy will actually be closed; `launchInstance` checks again right before it signals anything.
+    let plan;
     try {
-      res = await instances.launchInstance(tool, account, { alongside: alongside });
+      plan = instances.checkLaunch(tool, account, { alongside: alongside });
     } catch (e) {
-      wakeAfterReopen(ctx, gq);
       return fail(e.message);
     }
-    wakeAfterReopen(ctx, gq);
+    if (plan.code === 'main-app-running') return fail(plan.message, { code: 'main-app-running' });
+
+    let res;
+    try {
+      res = await instances.launchInstance(tool, account, {
+        alongside: alongside,
+        gate: function () {
+          return gateBeforeQuit(ctx, tool, account);
+        },
+      });
+    } catch (e) {
+      wakeAfterReopen(ctx, e.gate);
+      return fail(e.message);
+    }
+    wakeAfterReopen(ctx, res.gate);
+    if (res.code === 'main-app-running') return fail(res.message, { code: 'main-app-running' });
+    if (res.code === 'quit-gate-refused') return fail(res.message);
     if (JSON_MODE) jsonOut({ instance: res });
-    if (res && res.code === 'main-app-running') return fail(res.message);
     print(style.ok('✅') + ' ' + (res && res.message ? res.message : 'Launching ' + tool + ' for ' + account));
     return;
   }
