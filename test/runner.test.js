@@ -277,7 +277,8 @@ test(
     assert.strictEqual(ended.signal, null);
     assert.strictEqual(ended.exitUnknown, undefined);
     assert.strictEqual(runnercli.exitCodeOf(ended), 143, 'wait reports 128 + SIGTERM');
-    assert.strictEqual(fs.existsSync(ended.exitFile), false, 'exit file is removed after finish');
+    // The other process writes the record first and removes the file right after, so wait for it.
+    await until(() => !fs.existsSync(ended.exitFile), 20000, 'the exit file to be removed after finish');
     await until(() => jobKinds(ctx, job.id).includes('job.exit'), 20000, 'the adopted job.exit event');
     assert.deepStrictEqual(jobKinds(ctx, job.id), ['job.start', 'job.stop', 'job.exit']);
     await stopRunner(b);
@@ -3446,6 +3447,11 @@ test('FAB-3895: FAB-3801 load acceptance — 0 ps calls with no eligible jobs, a
     idleSampleEveryMs: 60 * 1000,
     handleSignals: false,
     signal: acA.signal,
+    // the system's folder events can be many seconds late on a loaded machine, and the slow pass is off here
+    watch: function (_dir, cb) {
+      const iv = setInterval(cb, 25);
+      return { close: () => clearInterval(iv) };
+    },
     spawn: fakeA.spawn,
     deps: {
       nowMs: () => nowA,

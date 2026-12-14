@@ -337,3 +337,171 @@ test('a token in the query string is not accepted', async () => {
   const r = await request(admin.handler, 'GET', '/admin/api/licenses?token=test-token');
   assert.strictEqual(r.status, 401);
 });
+
+const issueBody = { email: 'a@example.test', tier: 'pro', months: 1 };
+
+function trackedAdmin(t, options = {}) {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const plain = path.join(dir, 'plain');
+  fs.writeFileSync(plain, 'x');
+  const bad = path.join(plain, 'sub', 'licenses.json');
+  const store = new LicenseStore({ file: options.unwritable ? bad : path.join(dir, 'licenses.json') });
+  const events = new EventLog();
+  const kp = makeKeypair();
+  const sign = require('./sign');
+  const token = crypto.randomUUID();
+  const logs = [];
+  let mints = 0;
+  const admin = createAdmin({
+    token,
+    store,
+    events,
+    signLicense(payload) {
+      mints++;
+      if (options.failMint) {
+        store.file = bad;
+        throw new Error('signing failed');
+      }
+      return sign.signLicense(payload, kp.privateKey);
+    },
+    log: (o) => logs.push(o),
+  });
+  const headers = bearer(token);
+  const post = (suffix, body) =>
+    request(admin.handler, 'POST', '/admin/api/licenses' + suffix, { headers, body: JSON.stringify(body) });
+  return { store, events, logs, bad, post, headers, admin, mints: () => mints };
+}
+
+function assertWriteFailure(ctx, response, evt, licenseId) {
+  assert.strictEqual(response.status, 500);
+  assert.deepStrictEqual(response.json, { error: 'store write failed' });
+  const expected = { evt, status: 500, reason: 'store-write-failed' };
+  if (licenseId) expected.licenseId = licenseId;
+  assert.deepStrictEqual(ctx.logs.at(-1), expected);
+  for (const output of [response.json, ctx.logs]) {
+    const text = JSON.stringify(output);
+    assert.ok(!text.includes(ctx.bad));
+    assert.doesNotMatch(text, /[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{40,}/);
+  }
+}
+
+test('issue reports a failed write without minting or recording an event', async (t) => {
+  const ctx = trackedAdmin(t, { unwritable: true });
+  const r = await ctx.post('', issueBody);
+  assertWriteFailure(ctx, r, 'admin.issue');
+  assert.strictEqual(ctx.mints(), 0);
+  assert.strictEqual(ctx.store.list().length, 0);
+  assert.deepStrictEqual(ctx.events.recent(50), []);
+});
+
+for (const action of ['revoke', 'reissue']) {
+  test(action + ' reports a failed write without changing the license or events', async (t) => {
+    const ctx = trackedAdmin(t);
+    const issued = await ctx.post('', issueBody);
+    assert.strictEqual(issued.status, 201);
+    const id = issued.json.licenseId;
+    const before = { ...ctx.store.get(id) };
+    const events = ctx.events.recent(50);
+    ctx.store.file = ctx.bad;
+    const r = await ctx.post('/' + id + '/' + action, action === 'revoke' ? { reason: 'chargeback' } : {});
+    assertWriteFailure(ctx, r, 'admin.' + action, action === 'revoke' ? id : undefined);
+    assert.strictEqual(ctx.mints(), 1);
+    assert.deepStrictEqual(ctx.store.list(), [before]);
+    assert.deepStrictEqual(ctx.events.recent(50), events);
+  });
+}
+
+test('issue logs an active record if minting and the compensating revoke both fail', async (t) => {
+  const ctx = trackedAdmin(t, { failMint: true });
+  const r = await ctx.post('', issueBody);
+  assert.strictEqual(r.status, 500);
+  assert.deepStrictEqual(r.json, { error: 'minting failed' });
+  const [rec] = ctx.store.list();
+  assert.strictEqual(rec.status, 'active');
+  assert.deepStrictEqual(ctx.logs.find((line) => line.reason === 'mint-failed-record-still-active'), {
+    evt: 'admin.issue',
+    status: 500,
+    licenseId: rec.licenseId,
+    reason: 'mint-failed-record-still-active',
+  });
+  assert.deepStrictEqual(ctx.events.recent(50), []);
+});
+
+test('reissue refuses a missing store result without minting', async (t) => {
+  const ctx = trackedAdmin(t);
+  const old = ctx.store.create(issueBody);
+  ctx.store.reissue = () => null;
+  const r = await ctx.post('/' + old.licenseId + '/reissue', {});
+  assert.strictEqual(r.status, 404);
+  assert.deepStrictEqual(r.json, { error: 'not found' });
+  assert.strictEqual(ctx.mints(), 0);
+  assert.strictEqual(old.status, 'active');
+});
+
+// Deliver the headers to the handler now and hold the body until the other POST completes.
+function pendingAction(ctx, id, action) {
+  const { PassThrough } = require('node:stream');
+  const req = new PassThrough();
+  req.method = 'POST';
+  req.url = '/admin/api/licenses/' + id + '/' + action;
+  req.headers = ctx.headers;
+  const response = new Promise((resolve) => {
+    ctx.admin.handler(req, {
+      writeHead(status) {
+        this.status = status;
+      },
+      end(body) {
+        resolve({ status: this.status, json: JSON.parse(body) });
+      },
+    });
+  });
+  return () => {
+    req.end('{}');
+    return response;
+  };
+}
+
+test('reissue refuses a record removed while waiting for the body', async (t) => {
+  const ctx = trackedAdmin(t);
+  const { licenseId } = ctx.store.create(issueBody);
+  const finish = pendingAction(ctx, licenseId, 'reissue');
+  ctx.store.records.delete(licenseId);
+  assert.deepStrictEqual(await finish(), { status: 404, json: { error: 'not found' } });
+  assert.strictEqual(ctx.mints(), 0);
+  assert.deepStrictEqual(ctx.store.list(), []);
+});
+
+for (const [pending, winner] of [
+  ['reissue', 'revoke'],
+  ['revoke', 'reissue'],
+  ['revoke', 'revoke'],
+  ['reissue', 'reissue'],
+]) {
+  test(pending + ' refuses a stale request when ' + winner + ' finishes first', async (t) => {
+    const ctx = trackedAdmin(t);
+    const { licenseId } = ctx.store.create(issueBody);
+    const finish = pendingAction(ctx, licenseId, pending);
+    const first = await ctx.post('/' + licenseId + '/' + winner, {});
+    const revoked = winner === 'revoke';
+    assert.strictEqual(first.status, revoked ? 200 : 201);
+    assert.deepStrictEqual(await finish(), { status: 409, json: { error: 'license changed, try again' } });
+    assert.strictEqual(ctx.store.get(licenseId).status, revoked ? 'revoked' : 'superseded');
+    assert.strictEqual(ctx.store.list().length, revoked ? 1 : 2);
+    assert.strictEqual(ctx.mints(), revoked ? 0 : 1);
+    assert.strictEqual(ctx.events.recent(50).length, 1);
+  });
+}
+
+test('reissue keeps unexpected store errors private and does not mint', async (t) => {
+  const ctx = trackedAdmin(t);
+  const old = ctx.store.create(issueBody);
+  ctx.store.reissue = () => {
+    throw new Error(ctx.bad);
+  };
+  const r = await ctx.post('/' + old.licenseId + '/reissue', {});
+  assert.strictEqual(r.status, 500);
+  assert.deepStrictEqual(r.json, { error: 'internal error' });
+  assert.strictEqual(ctx.mints(), 0);
+  assert.deepStrictEqual(ctx.logs, []);
+});
