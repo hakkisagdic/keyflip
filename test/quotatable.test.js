@@ -9,6 +9,7 @@ import * as quotatable from '../src/quotatable.js';
 import * as exceptions from '../src/exceptions.js';
 import * as profiles from '../src/profiles.js';
 import * as apicredits from '../src/apicredits.js';
+import KeychainStore from '../src/stores/keychain.js';
 import { makeCtx, assertPrivateMode } from './helpers.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -129,7 +130,10 @@ test('K1: 3 Claude accounts + 2 agy pools print used before left on every row an
   );
 
   const rows = await quotatable.buildRows(ctx, { nowMs: nowMs });
-  assert.strictEqual(rows.some((r) => r.tool === 'claude' && r.pool === '5h'), false);
+  assert.strictEqual(
+    rows.some((r) => r.tool === 'claude' && r.pool === '5h'),
+    false,
+  );
   assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-a' && r.pool === 'weekly' && r.used === 25));
   assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-b' && r.pool === 'weekly' && r.used === 100));
   assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-c' && r.pool === 'weekly' && r.used === 50));
@@ -519,7 +523,10 @@ test('quota: a Claude reading with 5h, weekly, and weekly:<model> emits weekly a
   });
 
   const claudeRows = rows.filter((r) => r.tool === 'claude');
-  assert.strictEqual(claudeRows.some((r) => r.pool === '5h'), false);
+  assert.strictEqual(
+    claudeRows.some((r) => r.pool === '5h'),
+    false,
+  );
   assert.deepStrictEqual(
     claudeRows.map((r) => [r.account, r.pool, r.used]),
     [
@@ -569,7 +576,10 @@ test('quota: failed or missing Claude readings emit placeholder rows with pool w
       },
     }),
   });
-  assert.strictEqual(missingRows.some((r) => r.tool === 'claude' && r.pool === '5h'), false);
+  assert.strictEqual(
+    missingRows.some((r) => r.tool === 'claude' && r.pool === '5h'),
+    false,
+  );
   const aRow = missingRows.find((r) => r.account === 'acct-a');
   const only5hRow = missingRows.find((r) => r.account === 'acct-5h-only');
   assert.strictEqual(aRow.pool, 'weekly');
@@ -609,7 +619,10 @@ test('quota: a 5-hour limit message with no weekly record emits one weekly row w
     },
   });
 
-  assert.strictEqual(rows.some((r) => r.tool === 'claude' && r.pool === '5h'), false);
+  assert.strictEqual(
+    rows.some((r) => r.tool === 'claude' && r.pool === '5h'),
+    false,
+  );
   const a = rows.find((r) => r.account === 'acct-a');
   const b = rows.find((r) => r.account === 'acct-b');
   assert.strictEqual(a.pool, 'weekly');
@@ -863,10 +876,7 @@ test('quota: Copilot signed-out state emits used:null with signed out reason', a
   const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
   const copDir = path.join(ctx.home, '.copilot');
   fs.mkdirSync(copDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(copDir, 'config.json'),
-    '// signed out config\n{"extra_sentinel":"do-not-leak-98765"}\n',
-  );
+  fs.writeFileSync(path.join(copDir, 'config.json'), '// signed out config\n{"extra_sentinel":"do-not-leak-98765"}\n');
   const rowsMissingUser = await quotatable.buildRows(ctx, { nowMs: nowMs, env: {} });
   const copA = rowsMissingUser.find((r) => r.tool === 'copilot');
   assert.ok(copA);
@@ -907,20 +917,18 @@ test('quota: buildRows reads each Keychain item once across accounts', async fun
   const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
   const usageMod = await import('../src/usage.js');
   seedClaudeAccounts(ctx, ['alpha', 'beta', 'gamma']);
-  ctx.store.setProfile('beta', JSON.stringify({ claudeAiOauth: { accessToken: 'tok-beta' } }));
-  fs.writeFileSync(
-    path.join(ctx.configDir, '.usage-cache.json'),
-    JSON.stringify({
-      beta: {
-        at: nowMs - 30000,
-        status: 'ok',
-        source: 'headers',
-        fp: usageMod.tokenFp('tok-other'),
-        usage: { windows: [{ name: 'weekly', pct: 5, resetsAt: '2026-12-14T00:59:59.000Z', limiting: true }] },
-      },
-    }),
-    { mode: 0o600 },
-  );
+  const cached = {};
+  for (const name of ['alpha', 'beta', 'gamma']) {
+    ctx.store.setProfile(name, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-' + name } }));
+    cached[name] = {
+      at: nowMs - 30000,
+      status: 'ok',
+      source: 'headers',
+      fp: usageMod.tokenFp('tok-other'),
+      usage: { windows: [{ name: 'weekly', pct: 5, resetsAt: '2026-12-14T00:59:59.000Z', limiting: true }] },
+    };
+  }
+  fs.writeFileSync(path.join(ctx.configDir, '.usage-cache.json'), JSON.stringify(cached), { mode: 0o600 });
 
   const counts = new Map();
   const base = ctx.store;
@@ -935,5 +943,31 @@ test('quota: buildRows reads each Keychain item once across accounts', async fun
   };
 
   await quotatable.buildRows(Object.assign({}, ctx, { store: counting }), { nowMs: nowMs, coverage: false });
+  for (const item of ['live', 'p:alpha', 'p:beta', 'p:gamma']) assert.ok(counts.has(item), item + ' was not read');
   for (const [item, n] of counts) assert.ok(n <= 1, item + ' was read ' + n + ' times');
+});
+
+test('quota: a Keychain read gets no more time than the budget has left', async function () {
+  const usageMod = await import('../src/usage.js');
+  let left = 10000;
+  let marked = false;
+  const budget = {
+    remaining: () => Math.max(0, left),
+    timedOut: () => marked || left <= 0,
+    markTimedOut: () => (marked = true),
+  };
+  const limits = [];
+  const run = (cmd, args, input, opts) => {
+    limits.push(opts.timeoutMs);
+    const slowRead = limits.length === 1;
+    left -= slowRead ? 4600 : opts.timeoutMs;
+    return slowRead ? { code: 44, stdout: '', stderr: '' } : { code: 1, stdout: '', stderr: '', timedOut: true };
+  };
+  const memo = usageMod.memoKeychainStore(new KeychainStore({ account: 'me', runner: run }), budget);
+  assert.strictEqual(memo.getLive(), null);
+  left = 1000;
+  assert.throws(() => memo.getProfile('a'), /timed out/);
+  assert.strictEqual(memo.getProfile('b'), undefined, 'no read after the one that ran out of time');
+  assert.deepStrictEqual(limits, [5000, 1000]);
+  assert.strictEqual(marked, true);
 });

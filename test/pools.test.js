@@ -8,7 +8,7 @@ import * as exceptions from '../src/exceptions.js';
 import * as history from '../src/history.js';
 import * as config from '../src/config.js';
 import * as ledger from '../src/ledger.js';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { makeCtx, assertPrivateMode, homeEnv, slow } from './helpers.js';
 
@@ -607,6 +607,7 @@ test('copilot reader: sums current-month Copilot usageItems, applies config limi
   // Empty usageItems -> unknown, never 0
   const emptySnap = await pools.readPools(ctx, {
     nowMs: NOW,
+    fresh: true,
     readers: Object.assign({}, none, { copilot: (c, nowMs, deps) => pools.readCopilot(c, nowMs, deps) }),
     gh: async (args) =>
       args[1] === '/user'
@@ -1101,10 +1102,16 @@ test('pools: a source that is gone shows no rows, and an unread answer does not 
 
   const ctx = ctxFor(t);
   const unread = await readTwice(ctx, 20 * 60000, agyRow({ used: null, state: 'unknown', reason: 'not readable' }));
-  assert.strictEqual(unread[0].state, 'unknown', 'what the source says now is shown');
-  const last = JSON.parse(fs.readFileSync(path.join(ctx.configDir, 'pools', 'last.json'), 'utf8'));
-  assert.strictEqual(last.agy.rows[0].used, 12);
-  assert.strictEqual(Date.parse(last.agy.at), NOW);
+  assert.strictEqual(unread[0].state, 'stale', 'a command that failed at once is covered like one that threw');
+  assert.strictEqual(unread[0].used, 12);
+  assert.strictEqual(unread[0].ageSeconds, 1200);
+  assert.strictEqual(unread[0].reason, 'not readable');
+  const last = JSON.parse(fs.readFileSync(path.join(ctx.configDir, 'pools', 'last', 'agy.json'), 'utf8'));
+  assert.strictEqual(last.rows[0].used, 12);
+  assert.strictEqual(Date.parse(last.at), NOW);
+
+  const signIn = agyRow({ used: null, state: 'unknown', reason: 'gh is not logged in' });
+  assert.strictEqual((await readTwice(ctxFor(t), 20 * 60000, signIn))[0].state, 'unknown', 'a needed sign-in is shown');
 });
 
 test('pools: a recent record keeps its own age, and a window that reset since then is stale', async (t) => {
@@ -1196,3 +1203,254 @@ test('agy reader: a command ended at its limit still gets an answer', { skip: pr
   assert.ok(fs.existsSync(ran), 'the fake agy was running when its time ended');
   assert.deepStrictEqual(JSON.parse(r.stdout), ['unknown', 'agy did not answer within 1s']);
 });
+
+test('pools: a sign-in error that comes after the deadline is still shown', async (t) => {
+  const rows = await readTwice(
+    ctxFor(t),
+    20 * 60000,
+    async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      throw new Error('not logged in');
+    },
+    { budgetMs: 50 },
+  );
+  assert.strictEqual(rows[0].state, 'auth-error');
+  assert.strictEqual(rows[0].used, null);
+});
+
+test('pools: a broken record is no record', async (t) => {
+  const whole = agyRow()(null, NOW)[0];
+  const broken = [[null], [], ['x'], [{}], [Object.assign({}, whole, { used: '12' })], 'x', null];
+  for (const rows of broken) {
+    const ctx = ctxFor(t);
+    await readTwice(ctx, 0, agyRow());
+    const file = path.join(ctx.configDir, 'pools', 'last', 'agy.json');
+    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify(Object.assign(doc, { rows })));
+    const ask = (reader) =>
+      pools.readPools(ctx, { nowMs: NOW + 1000, maxAgeS: 300, readers: Object.assign({}, none, { agy: reader }) });
+    const failed = await ask(() => {
+      throw new Error('bad answer');
+    });
+    assert.strictEqual(failed.pools.length, 1, JSON.stringify(rows));
+    assert.strictEqual(failed.pools[0].state, 'unknown', JSON.stringify(rows));
+    assert.strictEqual((await ask(agyRow({ used: 33 }))).pools[0].used, 33, 'the source is asked');
+  }
+});
+
+test('pools: a balance that expired since it was read is not live', async (t) => {
+  const notCalled = () => assert.fail('a recent record answers alone');
+  const balance = { kind: 'balance', unit: 'credits', used: 10, total: 100, expiresAt: iso(NOW + 30000) };
+  const before = await readTwice(ctxFor(t), 10000, notCalled, {}, balance);
+  assert.strictEqual(before[0].state, 'live');
+  const after = await readTwice(ctxFor(t), 60000, notCalled, {}, balance);
+  assert.strictEqual(after[0].state, 'stale');
+  assert.match(after[0].reason, /expired since/);
+});
+
+test('pools: reuseSeconds 0 always reads, and a given nowMs decides the age of a record', async (t) => {
+  const always = await readTwice(ctxFor(t), -10000, agyRow({ used: 40 }), { maxAgeS: 0 });
+  assert.strictEqual(always[0].used, 40, 'also when the clock went back a little');
+
+  // only nowMs, no clock function: NOW lies in the past of this machine
+  const notCalled = () => assert.fail('a recent record answers alone');
+  const reused = await readTwice(ctxFor(t), 60000, notCalled, { now: undefined });
+  assert.strictEqual(reused[0].ageSeconds, 60);
+});
+
+test('pools: a record answers only for the account it was read from', async (t) => {
+  const saved = {};
+  for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR', 'XDG_CONFIG_HOME', 'KAGGLE_KEY', 'KAGGLE_API_TOKEN']) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
+  t.after(() => {
+    for (const k of Object.keys(saved)) if (saved[k] !== undefined) process.env[k] = saved[k];
+  });
+  const ctx = ctxFor(t);
+  const put = (file, text) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  };
+  const row = (source, used) => () => [pools.makePool({ source, account: 'a', pool: 'p', used }, NOW)];
+  const never = () => new Promise(() => {});
+  const ask = async (source, reader, more) => {
+    const deps = {
+      nowMs: NOW + 1000,
+      maxAgeS: 300,
+      budgetMs: 60,
+      readers: Object.assign({}, none, { [source]: reader }),
+    };
+    return (await pools.readPools(ctx, Object.assign(deps, more))).pools.find((p) => p.source === source);
+  };
+  // -> what a second command sees: the record alone, then after `change` a source that answers, and one that does not
+  const after = async (source, change) => {
+    await ask(source, row(source, 1), { fresh: true });
+    assert.strictEqual((await ask(source, row(source, 2))).used, 1, source + ': nothing changed');
+    change();
+    const silent = await ask(source, never);
+    return [(await ask(source, row(source, 3))).used, silent.state];
+  };
+
+  const hosts = path.join(ctx.home, '.config', 'gh', 'hosts.yml');
+  put(hosts, 'github.com:\n    user: alice\n');
+  assert.deepStrictEqual(await after('copilot', () => put(hosts, 'github.com:\n    user: robert\n')), [3, 'unknown']);
+  assert.deepStrictEqual(await after('copilot', () => fs.unlinkSync(hosts)), [3, 'unknown']);
+
+  const active = path.join(ctx.configDir, 'surfaces', 'antigravity', 'active.json');
+  put(active, JSON.stringify({ activeSlug: 'alice' }));
+  assert.deepStrictEqual(await after('agy', () => put(active, JSON.stringify({ activeSlug: 'robert' }))), [
+    3,
+    'unknown',
+  ]);
+
+  put(path.join(ctx.home, '.qoder', '.auth', 'user'), 'FAKE');
+  const signIn = () => put(path.join(ctx.home, '.qoder', '.auth', 'user'), 'FAKE, another one');
+  assert.deepStrictEqual(await after('qoder', signIn), [3, 'unknown']);
+
+  config.set(ctx, 'pools.kaggleCommand', ['x']);
+  const other = () => config.set(ctx, 'pools.kaggleCommand', ['y']);
+  assert.deepStrictEqual(await after('kaggle', other), [3, 'unknown']);
+
+  // Claude: newer data of keyflip's own is read at once, but the old figures may still cover a source that is stuck
+  const cache = path.join(ctx.configDir, '.usage-cache.json');
+  put(cache, '{}');
+  assert.deepStrictEqual(await after('claude', () => put(cache, '{"a":{}}')), [3, 'stale']);
+  put(path.join(ctx.configDir, 'bob.json'), '{}');
+  assert.deepStrictEqual(await after('claude', () => fs.unlinkSync(path.join(ctx.configDir, 'bob.json'))), [
+    3,
+    'unknown',
+  ]);
+
+  // a token in the environment: keyflip cannot tell whose it is, so the source is always asked
+  process.env.GH_TOKEN = 'FAKE';
+  await ask('copilot', row('copilot', 1), { fresh: true });
+  assert.strictEqual((await ask('copilot', row('copilot', 2))).used, 2);
+  delete process.env.GH_TOKEN;
+});
+
+test('pools: a sign-in while the command runs leaves no record', async (t) => {
+  const ctx = ctxFor(t);
+  const active = path.join(ctx.configDir, 'surfaces', 'antigravity', 'active.json');
+  fs.mkdirSync(path.dirname(active), { recursive: true });
+  const rows = await readTwice(ctx, 0, agyRow(), {}, {});
+  assert.strictEqual(rows[0].used, 12);
+  const file = path.join(ctx.configDir, 'pools', 'last', 'agy.json');
+  fs.unlinkSync(file);
+  await pools.readPools(ctx, {
+    nowMs: NOW,
+    readers: Object.assign({}, none, {
+      agy: (c, n) => {
+        fs.writeFileSync(active, JSON.stringify({ activeSlug: 'robert' }));
+        return agyRow()(c, n);
+      },
+    }),
+  });
+  assert.strictEqual(fs.existsSync(file), false);
+});
+
+test('pools: two processes never undo each other, and an older reading never replaces a newer one', async (t) => {
+  const ctx = ctxFor(t);
+  const code =
+    "import * as pools from './src/pools.js';" +
+    'const [home, configDir, names, source] = process.argv.slice(1);' +
+    'const readers = Object.fromEntries(JSON.parse(names).map((n) => [n, () => []]));' +
+    'let used = 0;' +
+    "readers[source] = (c, n) => [pools.makePool({ source, account: 'a', pool: 'p', used }, n)];" +
+    'const file = configDir + "/pools/last/" + source + ".json";' +
+    'const fs = await import("fs");' +
+    'for (used = 1; used <= 60; used++) {' +
+    "  await pools.readPools({ home, configDir, platform: 'linux' }, { fresh: true, readers });" +
+    '  if (JSON.parse(fs.readFileSync(file, "utf8")).rows[0].used !== used) throw new Error("lost " + used);' +
+    '}';
+  const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const ends = ['agy', 'qoder'].map((source) => {
+    const args = [
+      '--input-type=module',
+      '-e',
+      code,
+      ctx.home,
+      ctx.configDir,
+      JSON.stringify(Object.keys(none)),
+      source,
+    ];
+    const child = spawn(process.execPath, args, { cwd: root, stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (d) => (err += d));
+    return new Promise((resolve) => child.on('close', (status) => resolve([status, err])));
+  });
+  for (const [status, err] of await Promise.all(ends)) assert.strictEqual(status, 0, err);
+
+  const ctx2 = ctxFor(t);
+  const one = (at, used) =>
+    pools.readPools(ctx2, { nowMs: at, fresh: true, readers: Object.assign({}, none, { agy: agyRow({ used }) }) });
+  const kept = () =>
+    JSON.parse(fs.readFileSync(path.join(ctx2.configDir, 'pools', 'last', 'agy.json'), 'utf8')).rows[0].used;
+  await one(NOW, 20);
+  await one(NOW - 5000, 19);
+  assert.strictEqual(kept(), 20, 'the reading that started first finished last');
+  await one(NOW - 3 * H, 5);
+  assert.strictEqual(kept(), 5, 'a record of a clock that ran ahead does not block new ones');
+});
+
+test(
+  'pools: commands that ignore the request to end are gone, and the process too, when the table is printed',
+  {
+    skip: process.platform === 'win32',
+  },
+  (t) => {
+    const ctx = ctxFor(t);
+    const bin = path.join(ctx.home, 'bin');
+    fs.mkdirSync(bin, { recursive: true });
+    // agy answers /usage and hangs on /credits; the two others hang at once
+    const stuck = '[ "$1" = warm ] && exit 0\ntrap "" TERM\necho $$ >> "' + path.join(ctx.home, 'pids') + '"\n';
+    const loop = 'i=0\nwhile [ $i -lt 40 ]; do sleep 1; i=$((i+1)); done\n';
+    const usage = JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [{ id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.4 }],
+            },
+          ],
+        },
+      },
+    });
+    fs.writeFileSync(path.join(ctx.home, 'usage.json'), usage);
+    const answer = '[ "$2" = /usage ] && { cat "' + path.join(ctx.home, 'usage.json') + '"; exit 0; }\n';
+    for (const [name, body] of [
+      ['agy', answer + stuck + loop],
+      ['python3', stuck + loop],
+      ['kaggle', stuck + loop],
+    ]) {
+      fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + body, { mode: 0o755 });
+      assert.strictEqual(spawnSync(path.join(bin, name), ['warm']).status, 0);
+    }
+    config.set(ctx, 'pools.kaggleCommand', [path.join(bin, 'kaggle')]);
+    const budgetMs = 2500 * slow();
+    const r = ownProcess(
+      "import * as pools from './src/pools.js';" +
+        'const [home, configDir, names, bin, budget] = process.argv.slice(1);' +
+        'process.env.PATH = bin + process.env.PATH; delete process.env.KEYFLIP_TEST_OFFLINE;' +
+        'const readers = Object.fromEntries(JSON.parse(names).map((n) => [n, () => []]));' +
+        'Object.assign(readers, { agy: pools.readAgy, qoder: pools.readQoder, kaggle: pools.readKaggle });' +
+        "const s = await pools.readPools({ home, configDir, platform: 'linux' }, { budgetMs: Number(budget), readers });" +
+        'const printed = Date.now();' +
+        "process.on('exit', () => console.log(JSON.stringify([s.pools, Date.now() - printed])));",
+      [ctx.home, ctx.configDir, JSON.stringify(Object.keys(none)), bin + path.delimiter, String(budgetMs)],
+    );
+    assert.strictEqual(r.status, 0, 'exit ' + r.status + ' ' + r.signal + ' ' + r.stderr);
+    const [rows, lingered] = JSON.parse(r.stdout);
+    assert.ok(lingered < budgetMs / 4, 'the process stayed ' + lingered + ' ms after the table');
+    const pids = fs.readFileSync(path.join(ctx.home, 'pids'), 'utf8').trim().split('\n').map(Number);
+    assert.strictEqual(pids.length, 3, 'all three were running');
+    for (const pid of pids) assert.throws(() => process.kill(pid, 0), /ESRCH/, 'pid ' + pid + ' is still there');
+    const agy = rows.find((p) => p.source === 'agy');
+    assert.strictEqual(agy.state, 'live', 'the /usage answer is kept although /credits hangs: ' + agy.reason);
+    for (const name of ['qoder', 'kaggle']) {
+      assert.match(rows.find((p) => p.source === name).reason, /no answer within/);
+    }
+  },
+);

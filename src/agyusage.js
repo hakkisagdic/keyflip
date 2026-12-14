@@ -15,7 +15,10 @@ const AGY_TIMEOUT_MS = 60000;
 // with stdin closed. A detached child is not reaped with us, so the timeout ends the whole process group.
 const KILL_GRACE_MS = 1500;
 const REAP_WAIT_MS = 1000;
-// /credits is the lesser half: it must be ended early enough that the /usage answer still arrives in time.
+// A caller with a time budget gets its answer, and no process left behind, before the budget ends: the request to end
+// and the forced end both fit into it.
+const BUDGET_GRACE_MS = 500;
+// /credits is the lesser half: it must be gone early enough that the /usage answer still arrives in time.
 const CREDITS_RESERVE_MS = 500;
 const MAX_OUT = 16 * 1024 * 1024;
 
@@ -38,6 +41,7 @@ function killGroup(pid, sig) {
 
 function defaultRunner(cmd, args, opts) {
   const timeoutMs = (opts && opts.timeoutMs) || AGY_TIMEOUT_MS;
+  const graceMs = (opts && opts.graceMs) || KILL_GRACE_MS;
   return new Promise(function (resolve) {
     let child;
     const posix = process.platform !== 'win32';
@@ -88,7 +92,7 @@ function defaultRunner(cmd, args, opts) {
       if (!posix || !child.pid) return resolve(result);
       killGroup(child.pid, 'SIGKILL');
       // answer only once the group is really gone (a killed child stays a zombie until it is reaped)
-      const until = Date.now() + REAP_WAIT_MS;
+      const until = Date.now() + Math.min(REAP_WAIT_MS, graceMs);
       const poll = function () {
         if (!groupAlive(child.pid) || Date.now() >= until) return resolve(result);
         setTimeout(poll, 20);
@@ -101,7 +105,7 @@ function defaultRunner(cmd, args, opts) {
       killGroup(child.pid, 'SIGTERM');
       grace = setTimeout(function () {
         finish(1);
-      }, KILL_GRACE_MS);
+      }, graceMs);
     }, timeoutMs);
     child.on('error', function (e) {
       spawnError = e;
@@ -113,6 +117,7 @@ function defaultRunner(cmd, args, opts) {
     });
     child.on('exit', function (code) {
       if (settled) return;
+      clearTimeout(timer); // it answered in time; only its output may still be on the way
       drained = setTimeout(function () {
         finish(code);
       }, 300);
@@ -323,15 +328,17 @@ async function readUsage(ctx, opts) {
     };
   }
 
-  const callTimeout = function () {
-    if (!remaining) return timeoutMs;
+  // -> the options of one call, or null when there is no time left for it
+  const callOpts = function (reserveMs) {
+    if (!remaining) return { timeoutMs: timeoutMs };
     const rem = remaining();
-    if (!(rem > 0)) return 0;
-    return Math.max(1, Math.min(timeoutMs, rem));
+    const graceMs = Math.min(BUDGET_GRACE_MS, Math.ceil(rem / 10));
+    const ms = Math.min(timeoutMs, rem - graceMs - reserveMs);
+    return ms > 0 ? { timeoutMs: ms, graceMs: graceMs } : null;
   };
 
-  const msForUsage = callTimeout();
-  if (msForUsage <= 0) {
+  const usageOpts = callOpts(0);
+  if (!usageOpts) {
     return {
       status: 'unknown',
       readAt: readAt,
@@ -344,7 +351,7 @@ async function readUsage(ctx, opts) {
 
   let usageRes;
   try {
-    usageRes = await runner('agy', ['-p', '/usage', '--output-format', 'json'], { timeoutMs: msForUsage });
+    usageRes = await runner('agy', ['-p', '/usage', '--output-format', 'json'], usageOpts);
   } catch (e) {
     usageRes = null;
   }
@@ -373,11 +380,11 @@ async function readUsage(ctx, opts) {
 
   let credits = null;
   if (opts.includeCredits !== false) {
-    const msForCredits = remaining ? Math.min(timeoutMs, remaining() - CREDITS_RESERVE_MS) : timeoutMs;
-    if (msForCredits > 0) {
+    const creditsOpts = callOpts(CREDITS_RESERVE_MS);
+    if (creditsOpts) {
       let credRes;
       try {
-        credRes = await runner('agy', ['-p', '/credits', '--output-format', 'json'], { timeoutMs: msForCredits });
+        credRes = await runner('agy', ['-p', '/credits', '--output-format', 'json'], creditsOpts);
       } catch (e) {
         credRes = null;
       }

@@ -396,10 +396,7 @@ function liveBelongsTo(liveId, name) {
 }
 function liveIsOtherAccount(liveId, name) {
   return Boolean(
-    liveId &&
-    liveId.source &&
-    liveId.source !== 'label' &&
-    (liveId.unsaved || (liveId.name && liveId.name !== name)),
+    liveId && liveId.source && liveId.source !== 'label' && (liveId.unsaved || (liveId.name && liveId.name !== name)),
   );
 }
 function slotHoldsFp(ctx, slot, efp, store) {
@@ -414,9 +411,7 @@ function slotHoldsFp(ctx, slot, efp, store) {
   }
 }
 function profileHoldsFp(ctx, acct, efp, store) {
-  return (
-    slotHoldsFp(ctx, acct, efp, store) || slotHoldsFp(ctx, _longtoken.storeName(acct), efp, store)
-  );
+  return slotHoldsFp(ctx, acct, efp, store) || slotHoldsFp(ctx, _longtoken.storeName(acct), efp, store);
 }
 // One buildRows pass reads each credential item once, and stops the moment its time budget is gone.
 // A skipped read leaves the foreign check unresolved, so the caller must treat that source as unanswered
@@ -446,18 +441,25 @@ function memoKeychainStore(store, budget) {
     if (budget && !(budget.remaining() > 0)) budget.markTimedOut();
     return value;
   };
+  // The Keychain call itself is synchronous: while it runs, no timer of ours can end it, so it gets the limit along.
+  const from =
+    budget && typeof store.limitedReads === 'function'
+      ? store.limitedReads(function () {
+          return budget.remaining();
+        })
+      : store;
   const out = Object.create(store);
   if (typeof store.getProfile === 'function') {
     out.getProfile = function (name) {
       return read('p:' + name, function () {
-        return store.getProfile(name);
+        return from.getProfile(name);
       });
     };
   }
   if (typeof store.getLive === 'function') {
     out.getLive = function () {
       return read('live', function () {
-        return store.getLive();
+        return from.getLive();
       });
     };
   }
@@ -468,9 +470,7 @@ function isForeignCacheEntry(ctx, name, entry, opts) {
   if (!entry || typeof entry !== 'object') return false;
   const store = opts.store || (ctx && ctx.store);
   const efp =
-    (typeof entry.fp === 'string' && entry.fp) ||
-    (typeof entry.readingFp === 'string' && entry.readingFp) ||
-    null;
+    (typeof entry.fp === 'string' && entry.fp) || (typeof entry.readingFp === 'string' && entry.readingFp) || null;
   if (!efp) return false;
 
   let liveFp = opts.liveFp || null;

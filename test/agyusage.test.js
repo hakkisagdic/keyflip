@@ -190,8 +190,8 @@ test('agy reader: the credits call leaves time for the usage answer, or is not m
     return calls;
   };
   assert.deepStrictEqual(await asked(() => 3000), [
-    ['/usage', 3000],
-    ['/credits', 2500],
+    ['/usage', 2700], // the forced end of a stuck command (300 ms here) fits into the budget too
+    ['/credits', 2200],
   ]);
-  assert.deepStrictEqual(await asked(() => 400), [['/usage', 400]]);
+  assert.deepStrictEqual(await asked(() => 400), [['/usage', 360]]);
 });

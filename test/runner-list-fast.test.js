@@ -6,6 +6,7 @@ import path from 'node:path';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import * as runner from '../src/runner.js';
 import { runCli } from '../src/runnercli.js';
 import { mcpTools } from '../src/runnermcp.js';
@@ -745,3 +746,28 @@ test('archive: an existing target is never overwritten and both copies survive',
   assert.equal(fs.existsSync(twinPath), false, 'an identical copy is deduplicated');
   assert.equal(fs.readFileSync(path.join(doneDir, twin.id + '.json'), 'utf8'), twinRaw);
 });
+
+test(
+  'lock: a named pipe in place of the lock file is unverified and never opened',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const ctx = fixture(t);
+    const pipe = path.join(ctx.home, 'job.lock');
+    assert.equal(spawnSync('mkfifo', [pipe]).status, 0);
+    const rec = record(ctx, 91, { criticalLock: pipe });
+    // in a process of its own: opening a pipe without a writer would block this one for ever
+    const r = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        "import { criticalOf } from './src/runner.js';" +
+          'console.log(JSON.stringify(criticalOf(JSON.parse(process.argv[1]), { alive: () => true })));',
+        JSON.stringify(rec),
+      ],
+      { cwd: path.join(path.dirname(fileURLToPath(import.meta.url)), '..'), encoding: 'utf8', timeout: 8000 * slow() },
+    );
+    assert.equal(r.status, 0, 'ended by ' + r.signal + ' ' + r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), { critical: true, reasons: ['lock-unverified'] });
+  },
+);
