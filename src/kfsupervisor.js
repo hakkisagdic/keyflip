@@ -459,7 +459,6 @@ async function writeSummary(ctx, p, out, o) {
 
 // ---- the loop ---------------------------------------------------------------------------------------
 
-
 /**
  * The loop. opts: once (one tick), intervalMs, signal (AbortSignal, tests), tick (deps for tick).
  * One loop per config directory: a second one exits at once.

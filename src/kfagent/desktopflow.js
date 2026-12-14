@@ -29,7 +29,6 @@ function cfg(ctx, key, dflt) {
   }
 }
 
-
 function sleep(ms) {
   return new Promise(function (resolve) {
     setTimeout(resolve, ms);
@@ -431,11 +430,7 @@ async function runTick(ctx, opts) {
     if (k2.choice === 'wait') {
       const waitReason =
         exhausted && busyCount > 0
-          ? 'exhausted busy-session grace (' +
-            busyCount +
-            ' busy session(s), ' +
-            graceMinutes +
-            ' min)'
+          ? 'exhausted busy-session grace (' + busyCount + ' busy session(s), ' + graceMinutes + ' min)'
           : 'waiting at turn edge (' + busyCount + ' busy session(s))';
       rec = _journal.advance(ctx, rec.id, 'turn_edge', {
         status: 'waiting',

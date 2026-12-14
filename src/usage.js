@@ -395,10 +395,7 @@ function liveBelongsTo(liveId, name) {
 }
 function liveIsOtherAccount(liveId, name) {
   return Boolean(
-    liveId &&
-    liveId.source &&
-    liveId.source !== 'label' &&
-    (liveId.unsaved || (liveId.name && liveId.name !== name)),
+    liveId && liveId.source && liveId.source !== 'label' && (liveId.unsaved || (liveId.name && liveId.name !== name)),
   );
 }
 function slotHoldsFp(ctx, slot, efp) {
@@ -418,9 +415,7 @@ function isForeignCacheEntry(ctx, name, entry, opts) {
   opts = opts || {};
   if (!entry || typeof entry !== 'object') return false;
   const efp =
-    (typeof entry.fp === 'string' && entry.fp) ||
-    (typeof entry.readingFp === 'string' && entry.readingFp) ||
-    null;
+    (typeof entry.fp === 'string' && entry.fp) || (typeof entry.readingFp === 'string' && entry.readingFp) || null;
   if (!efp) return false;
 
   let liveFp = opts.liveFp || null;

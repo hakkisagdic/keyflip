@@ -1294,7 +1294,9 @@ async function buildRows(ctx, deps) {
       const hasCopilotCfg = _toolusage.copilotConfigPresent(ctx, deps);
       const cUser = _toolusage.copilotLogin(ctx, deps);
       const cLogin = (cUser && cUser.login) || (cEntry && cEntry.login) || null;
-      const cSignedOut = Boolean((cEntry && cEntry.signedOut) || (hasCopilotCfg && !cUser && !cEnv.GITHUB_COPILOT_TOKEN));
+      const cSignedOut = Boolean(
+        (cEntry && cEntry.signedOut) || (hasCopilotCfg && !cUser && !cEnv.GITHUB_COPILOT_TOKEN),
+      );
       const cAccount = sanitizeAccount(cLogin || (cSignedOut ? '-' : 'default'), ctx);
       const pushCredits = function (cred, src, age, fallbackReset) {
         if (

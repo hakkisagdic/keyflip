@@ -642,13 +642,23 @@ async function readKaggle(ctx, nowMs, deps) {
   const unknownRows = (reason) =>
     ['gpu', 'tpu'].map((k) =>
       makePool(
-        { source: 'kaggle', account: 'default', pool: k + ' weekly', label: 'kaggle ' + k + ' weekly', unit: 'hours', state: 'unknown', reason: reason },
+        {
+          source: 'kaggle',
+          account: 'default',
+          pool: k + ' weekly',
+          label: 'kaggle ' + k + ' weekly',
+          unit: 'hours',
+          state: 'unknown',
+          reason: reason,
+        },
         nowMs,
       ),
     );
   const res = await runKaggleCommand(argv, deps);
   if (!res || res.code !== 0)
-    return unknownRows(res && res.timedOut ? 'kaggle command timed out' : 'kaggle command failed (exit ' + (res ? res.code : '?') + ')');
+    return unknownRows(
+      res && res.timedOut ? 'kaggle command timed out' : 'kaggle command failed (exit ' + (res ? res.code : '?') + ')',
+    );
   let doc = null;
   try {
     const line = String(res.out || '')
@@ -666,10 +676,19 @@ async function readKaggle(ctx, nowMs, deps) {
     const q = doc[k];
     const used = isObj(q) ? numOr(q.usedHours, null) : null;
     const total = isObj(q) ? numOr(q.totalHours, null) : null;
-    const base = { source: 'kaggle', account: 'default', pool: k + ' weekly', label: 'kaggle ' + k + ' weekly', unit: 'hours' };
+    const base = {
+      source: 'kaggle',
+      account: 'default',
+      pool: k + ' weekly',
+      label: 'kaggle ' + k + ' weekly',
+      unit: 'hours',
+    };
     if (used === null || total === null || total <= 0)
       return makePool(Object.assign(base, { state: 'unknown', reason: 'no ' + k + ' quota in the reading' }), nowMs);
-    return makePool(Object.assign(base, { kind: 'window', used: used, total: total, resetsAt: resetsAt, asOf: asOf }), nowMs);
+    return makePool(
+      Object.assign(base, { kind: 'window', used: used, total: total, resetsAt: resetsAt, asOf: asOf }),
+      nowMs,
+    );
   });
 }
 
@@ -1514,7 +1533,8 @@ function paceOf(p, nowMs, cfg) {
   if (p.state === 'unknown' || p.state === 'auth-error' || p.usedPct === null)
     return { pace: null, reason: 'no reading' + (p.reason ? ': ' + p.reason : '') };
   const asOfMs = Date.parse(p.asOf || '');
-  if (!Number.isFinite(asOfMs) || nowMs - asOfMs > PACE_FRESH_MS) return { pace: null, reason: 'reading is older than 12 h' };
+  if (!Number.isFinite(asOfMs) || nowMs - asOfMs > PACE_FRESH_MS)
+    return { pace: null, reason: 'reading is older than 12 h' };
   if (endMs <= nowMs) return { pace: null, reason: 'reading is from before its reset' };
   const elapsedFrac = Math.min(1, Math.max(0, 1 - (endMs - nowMs) / cycle));
   if (elapsedFrac <= 0) return { pace: null, reason: 'cycle has not started' };
@@ -1589,7 +1609,11 @@ async function alarmBurnRisk(ctx, snap, deps) {
   const rows = (snap && snap.burnRisk) || [];
   if (!rows.length) return sent;
   const nowMs = nowOf(ctx, deps);
-  const dayStart = Date.UTC(new Date(nowMs).getUTCFullYear(), new Date(nowMs).getUTCMonth(), new Date(nowMs).getUTCDate());
+  const dayStart = Date.UTC(
+    new Date(nowMs).getUTCFullYear(),
+    new Date(nowMs).getUTCMonth(),
+    new Date(nowMs).getUTCDate(),
+  );
   for (const r of rows) {
     try {
       const prefix = 'pool=' + r.pool + ' ';
@@ -1667,7 +1691,8 @@ function renderText(snap) {
     if (p.noExpiry) when = ', no expiry';
     else if (p.expiresAt) when = ', expires ' + fmtDate(p.expiresAt);
     else if (p.resetsAt) when = ', resets ' + fmtDate(p.resetsAt);
-    const flag = (p.willExpireUnused ? '  [will expire unused]' : '') + (p.pace && p.pace.burnRisk ? '  [burn risk]' : '');
+    const flag =
+      (p.willExpireUnused ? '  [will expire unused]' : '') + (p.pace && p.pace.burnRisk ? '  [burn risk]' : '');
     const parkedTag =
       p.parked && p.parked.until
         ? '  [parked until ' + fmtDate(p.parked.until) + (p.parked.reason ? ': ' + p.parked.reason : '') + ']'

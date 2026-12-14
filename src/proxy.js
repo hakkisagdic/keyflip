@@ -1241,7 +1241,6 @@ function clearCooldowns(ctx, name) {
   });
 }
 
-
 // Is THIS proxy still the one listening on its recorded port? Guards against PID
 // reuse: a bare pidAlive() could match an unrelated process that inherited the
 // number after our child died. We probe the recorded port for our health marker.

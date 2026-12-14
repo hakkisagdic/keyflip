@@ -906,8 +906,7 @@ test('pace retro: the real Kaggle week 5-12 Dec is a burn risk on 9 Dec 06:00Z e
 test('pace: on pace, too early, stale, 5h, no-expiry and unread rows are not alarms; unread rows say why', () => {
   const cfg = { minElapsed: 0.25, alarmUnusedPct: 20 };
   const now = D('2026-12-09T12:00:00Z');
-  const weekly = (f) =>
-    P(Object.assign({ pool: 'weekly', asOf: iso(now), resetsAt: iso(now + 3.5 * 24 * H) }, f));
+  const weekly = (f) => P(Object.assign({ pool: 'weekly', asOf: iso(now), resetsAt: iso(now + 3.5 * 24 * H) }, f));
   const onPace = pools.paceOf(weekly({ used: 55 }), now, cfg);
   assert.strictEqual(onPace.pace.elapsedPct, 50);
   assert.strictEqual(onPace.pace.burnRisk, false);
@@ -930,11 +929,7 @@ test('pace: a monthly pool uses the calendar month that ends at its reset', () =
   const cfg = { minElapsed: 0.25, alarmUnusedPct: 20 };
   const reset = D('2026-12-01T00:00:00Z'); // November has 30 days
   const now = reset - 15 * 24 * H;
-  const r = pools.paceOf(
-    P({ pool: 'monthly', used: 10, asOf: iso(now), resetsAt: iso(reset) }),
-    now,
-    cfg,
-  );
+  const r = pools.paceOf(P({ pool: 'monthly', used: 10, asOf: iso(now), resetsAt: iso(reset) }), now, cfg);
   assert.strictEqual(r.pace.elapsedPct, 50);
   assert.strictEqual(r.pace.burnRisk, true);
 });
@@ -943,7 +938,10 @@ test('pools --burn-risk: lists only risk rows, soonest reset first, one readable
   const { snap } = await kaggleSnap(t, D('2026-12-11T19:41:00Z'), 5.81);
   assert.strictEqual(snap.burnRisk.length, 2);
   const line = pools.burnRiskLine(snap.burnRisk[0]);
-  assert.match(line, /^kaggle gpu weekly: 5\.8\/30 h used, 24\.2 left, resets 12 Dec 00:00 UTC \u2014 at this pace \d+ % would reset unused$/);
+  assert.match(
+    line,
+    /^kaggle gpu weekly: 5\.8\/30 h used, 24\.2 left, resets 12 Dec 00:00 UTC \u2014 at this pace \d+ % would reset unused$/,
+  );
   const ctx = ctxFor(t);
   config.set(ctx, 'pools.kaggleCommand', ['x']);
   const out = [];
@@ -951,7 +949,12 @@ test('pools --burn-risk: lists only risk rows, soonest reset first, one readable
     ctx,
     ['--burn-risk', '--json'],
     { JSON_MODE: false, jsonOut: (o) => out.push(o), print: () => {}, fail: (m) => assert.fail(m) },
-    { nowMs: D('2026-12-11T19:41:00Z'), notify: false, readers: Object.assign({}, none, { kaggle: pools.readKaggle }), kaggleRun: async () => ({ code: 0, out: kaggleDoc(5.81) }) },
+    {
+      nowMs: D('2026-12-11T19:41:00Z'),
+      notify: false,
+      readers: Object.assign({}, none, { kaggle: pools.readKaggle }),
+      kaggleRun: async () => ({ code: 0, out: kaggleDoc(5.81) }),
+    },
   );
   assert.strictEqual(out[0].burnRisk.length, 2);
   assert.ok(out[0].burnRisk[0].line.startsWith('kaggle gpu weekly'));

@@ -1000,7 +1000,14 @@ function fastAlive(rec, deps) {
   }
   const now = nowMsOf(deps);
   const started = rec.startedAtMs ?? Date.parse(rec.startedAt || '');
-  if (!Number.isFinite(now) || !Number.isFinite(uptime) || uptime < 0 || !Number.isFinite(started) || started <= 0 || started > now)
+  if (
+    !Number.isFinite(now) ||
+    !Number.isFinite(uptime) ||
+    uptime < 0 ||
+    !Number.isFinite(started) ||
+    started <= 0 ||
+    started > now
+  )
     return null;
   return started > now - uptime * 1000;
 }
@@ -1316,7 +1323,11 @@ function serve(ctx, opts) {
   if (mine && mine.pid !== process.pid) {
     const up = isRunnerProcess(mine, opts.deps);
     if (up !== false)
-      return Promise.resolve({ ok: false, reason: up === null ? 'runner-unverified' : 'already-running', pid: mine.pid });
+      return Promise.resolve({
+        ok: false,
+        reason: up === null ? 'runner-unverified' : 'already-running',
+        pid: mine.pid,
+      });
   }
   fs.mkdirSync(queueDir(ctx), { recursive: true, mode: 0o700 });
   fs.mkdirSync(jobsDir(ctx), { recursive: true, mode: 0o700 });

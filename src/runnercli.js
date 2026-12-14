@@ -659,7 +659,13 @@ async function runCli(ctx, rest, io, deps) {
         const jobs = runner.list(
           ctx,
           { owner: f.owner, tool: f.tool, running: !!f.running, all: !!f.all, archive: !!f.archive, fast: true },
-          { ...deps, slowlog: timing, onRecords: (rows) => { records = rows; } },
+          {
+            ...deps,
+            slowlog: timing,
+            onRecords: (rows) => {
+              records = rows;
+            },
+          },
         );
         const rs = runner.runnerState(ctx, { ...deps, fast: true, records });
         timing.step('output');
@@ -909,7 +915,9 @@ async function runCli(ctx, rest, io, deps) {
             ': ' +
             (r.alive === null
               ? 'unknown (process check unavailable)'
-              : r.alive ? 'serving (pid ' + r.pid + ', since ' + r.startedAt + ')' : 'not running') +
+              : r.alive
+                ? 'serving (pid ' + r.pid + ', since ' + r.startedAt + ')'
+                : 'not running') +
             (r.installed === false ? ' — not installed (keyflip run install)' : ''),
         );
       });

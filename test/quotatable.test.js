@@ -129,7 +129,10 @@ test('K1: 3 Claude accounts + 2 agy pools print used before left on every row an
   );
 
   const rows = await quotatable.buildRows(ctx, { nowMs: nowMs });
-  assert.strictEqual(rows.some((r) => r.tool === 'claude' && r.pool === '5h'), false);
+  assert.strictEqual(
+    rows.some((r) => r.tool === 'claude' && r.pool === '5h'),
+    false,
+  );
   assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-a' && r.pool === 'weekly' && r.used === 25));
   assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-b' && r.pool === 'weekly' && r.used === 100));
   assert.ok(rows.some((r) => r.tool === 'claude' && r.account === 'acct-c' && r.pool === 'weekly' && r.used === 50));
@@ -519,7 +522,10 @@ test('quota: a Claude reading with 5h, weekly, and weekly:<model> emits weekly a
   });
 
   const claudeRows = rows.filter((r) => r.tool === 'claude');
-  assert.strictEqual(claudeRows.some((r) => r.pool === '5h'), false);
+  assert.strictEqual(
+    claudeRows.some((r) => r.pool === '5h'),
+    false,
+  );
   assert.deepStrictEqual(
     claudeRows.map((r) => [r.account, r.pool, r.used]),
     [
@@ -569,7 +575,10 @@ test('quota: failed or missing Claude readings emit placeholder rows with pool w
       },
     }),
   });
-  assert.strictEqual(missingRows.some((r) => r.tool === 'claude' && r.pool === '5h'), false);
+  assert.strictEqual(
+    missingRows.some((r) => r.tool === 'claude' && r.pool === '5h'),
+    false,
+  );
   const aRow = missingRows.find((r) => r.account === 'acct-a');
   const only5hRow = missingRows.find((r) => r.account === 'acct-5h-only');
   assert.strictEqual(aRow.pool, 'weekly');
@@ -609,7 +618,10 @@ test('quota: a 5-hour limit message with no weekly record emits one weekly row w
     },
   });
 
-  assert.strictEqual(rows.some((r) => r.tool === 'claude' && r.pool === '5h'), false);
+  assert.strictEqual(
+    rows.some((r) => r.tool === 'claude' && r.pool === '5h'),
+    false,
+  );
   const a = rows.find((r) => r.account === 'acct-a');
   const b = rows.find((r) => r.account === 'acct-b');
   assert.strictEqual(a.pool, 'weekly');
@@ -863,10 +875,7 @@ test('quota: Copilot signed-out state emits used:null with signed out reason', a
   const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
   const copDir = path.join(ctx.home, '.copilot');
   fs.mkdirSync(copDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(copDir, 'config.json'),
-    '// signed out config\n{"extra_sentinel":"do-not-leak-98765"}\n',
-  );
+  fs.writeFileSync(path.join(copDir, 'config.json'), '// signed out config\n{"extra_sentinel":"do-not-leak-98765"}\n');
   const rowsMissingUser = await quotatable.buildRows(ctx, { nowMs: nowMs, env: {} });
   const copA = rowsMissingUser.find((r) => r.tool === 'copilot');
   assert.ok(copA);

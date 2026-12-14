@@ -256,11 +256,7 @@ function embedMarker(label) {
 }
 
 function customTerms(terms) {
-  const rawList = Array.isArray(terms)
-    ? terms
-    : typeof terms === 'string'
-      ? terms.split(',')
-      : [];
+  const rawList = Array.isArray(terms) ? terms : typeof terms === 'string' ? terms.split(',') : [];
   const out = [];
   for (let i = 0; i < rawList.length && out.length < MAX_CUSTOM; i++) {
     const term = rawList[i] == null ? '' : String(rawList[i]).trim();

@@ -18,7 +18,10 @@ function ctxFor(t) {
   return ctx;
 }
 const row = (f, now) =>
-  pools.makePool(Object.assign({ source: 'claude', account: 'acct-a', pool: 'weekly', resetsAt: iso(R1) }, f), now || T0);
+  pools.makePool(
+    Object.assign({ source: 'claude', account: 'acct-a', pool: 'weekly', resetsAt: iso(R1) }, f),
+    now || T0,
+  );
 const file = (ctx) => path.join(ctx.configDir, 'pools', 'odometer.json');
 const view = (ctx, r) => odometer.annotate(ctx, [r])[0];
 
