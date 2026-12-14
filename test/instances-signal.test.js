@@ -102,7 +102,7 @@ function mainApp() {
 
 // A live job record in a critical section, for the MCP refusal-before-gate check.
 function criticalJob(ctx, tool) {
-  const id = 'j-20261214-000000-r2job';
+  const id = 'j-20261214-000000-abcdef';
   const rec = {
     version: 1,
     id: id,
@@ -528,6 +528,161 @@ describe('instance launch/kill signal safety', function () {
     assert.equal(doc.schemaVersion, 1);
     assert.equal(doc.error && doc.error.code, 'main-app-running');
     assert.match(doc.error.message, /Claude\.app/);
+  });
+
+  it('R3-1: a copy gone during the gate is not signalled; the fresh table decides the start', async function () {
+    const { base, dir } = makeBase();
+    const other = makeInstance(base, 'claude', 'other');
+    const started = [];
+    const signals = [];
+    let procs = [{ pid: 500, command: exe(other) }];
+    const gateCalls = [];
+    const res = await launchInstance('claude', 'acct', {
+      base: base,
+      listProcesses: () => procs,
+      gate: async () => {
+        gateCalls.push(1);
+        // The other copy left while the gate waited; pid 500 is gone (and could be reused).
+        procs = [{ pid: 1, command: '/sbin/launchd' }];
+        return { ok: true, gate: 'kept' };
+      },
+      signal: (pid, sig) => signals.push([pid, sig]),
+      start: () => {
+        started.push(1);
+        procs = procs.concat([{ pid: 201, command: exe(dir) }]);
+        return { code: 0 };
+      },
+      sleep: async () => {},
+      lookupTimeoutMs: 10,
+      pollIntervalMs: 1,
+    });
+    assert.deepEqual(gateCalls, [1]);
+    assert.deepEqual(signals, [], 'the pid read before the gate is stale and must never be signalled');
+    assert.deepEqual(started, [1]);
+    assert.equal(res.started, true);
+    assert.equal(res.pid, 201);
+  });
+
+  it('R3-1: the main app appearing during the gate refuses before any signal', async function () {
+    const { base, dir } = makeBase();
+    const other = makeInstance(base, 'claude', 'other');
+    const started = [];
+    const signals = [];
+    let procs = [{ pid: 500, command: exe(other) }];
+    const res = await launchInstance('claude', 'acct', {
+      base: base,
+      listProcesses: () => procs,
+      gate: async () => {
+        procs = [{ pid: 100, command: mainApp() }];
+        return { ok: true, gate: 'kept' };
+      },
+      signal: (pid, sig) => signals.push([pid, sig]),
+      start: () => {
+        started.push(1);
+        procs = procs.concat([{ pid: 201, command: exe(dir) }]);
+        return { code: 0 };
+      },
+      sleep: async () => {},
+      lookupTimeoutMs: 10,
+      pollIntervalMs: 1,
+    });
+    assert.deepEqual(signals, [], 'the stale pid is never signalled once the main app is up');
+    assert.deepEqual(started, [], 'nothing is started once the main app is up');
+    assert.equal(res.started, false);
+    assert.equal(res.code, 'main-app-running');
+    assert.match(res.message, /Claude\.app/);
+    assert.ok(res.gate, 'the gate travels with the refusal so the owners can be woken');
+    assert.equal(readRecordedPid(dir), null);
+  });
+
+  it('R3-1: an unreadable table after the gate aborts with nothing signalled or started', async function () {
+    const { base, dir } = makeBase();
+    const other = makeInstance(base, 'claude', 'other');
+    const started = [];
+    const signals = [];
+    let broken = false;
+    await assert.rejects(
+      () =>
+        launchInstance('claude', 'acct', {
+          base: base,
+          listProcesses: () => {
+            if (broken) throw new Error('ps failed');
+            return [{ pid: 500, command: exe(other) }];
+          },
+          gate: async () => {
+            broken = true;
+            return { ok: true, gate: 'kept' };
+          },
+          signal: (pid, sig) => signals.push([pid, sig]),
+          start: () => {
+            started.push(1);
+            return { code: 0 };
+          },
+          sleep: async () => {},
+          lookupTimeoutMs: 10,
+          pollIntervalMs: 1,
+        }),
+      (e) => {
+        assert.match(e.message, /process list/i);
+        assert.ok(e.gate, 'the gate travels with the failure so the owners can be woken');
+        return true;
+      },
+    );
+    assert.deepEqual(signals, []);
+    assert.deepEqual(started, []);
+    assert.equal(readRecordedPid(dir), null);
+  });
+
+  it('R3-2: the gate stays readable for the caller but is never serialized into JSON', async function () {
+    const { base, dir } = makeBase();
+    const other = makeInstance(base, 'claude', 'other');
+    let procs = [{ pid: 500, command: exe(other) }];
+    const res = await launchInstance('claude', 'acct', {
+      base: base,
+      listProcesses: () => procs,
+      gate: async () => ({ ok: true, gate: 'kept' }),
+      signal: () => {},
+      start: () => {
+        procs = procs.concat([{ pid: 201, command: exe(dir) }]);
+        return { code: 0 };
+      },
+      sleep: async () => {},
+      lookupTimeoutMs: 10,
+      pollIntervalMs: 1,
+    });
+    assert.equal(res.gate && res.gate.gate, 'kept', 'the caller still gets the gate for wakeAfterReopen');
+    assert.equal(Object.prototype.propertyIsEnumerable.call(res, 'gate'), false);
+    assert.equal(
+      'gate' in JSON.parse(JSON.stringify(res)),
+      false,
+      'internal switch state must not leak into --json or any structured output',
+    );
+  });
+
+  it('R3-3 (MCP): a refused quit gate is reported as an error, naming the job', async function () {
+    const ctx = makeCtx();
+    const base = path.join(ctx.home, '.keyflip-instances');
+    ctx.instancesBase = base;
+    const other = path.join(base, 'kiro', 'other');
+    fs.mkdirSync(path.join(base, 'kiro', 'work'), { recursive: true });
+    fs.mkdirSync(other, { recursive: true });
+    const otherExe = path.join(other, 'Kiro.app', 'Contents', 'MacOS', 'Kiro');
+    ctx.listProcesses = () => [{ pid: 7001, command: otherExe }];
+    const job = criticalJob(ctx, 'kiro');
+    const r = await mcp.handle(ctx, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'keyflip_instance_launch', arguments: { tool: 'kiro', account: 'work', confirm: true } },
+    });
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, /switch gate/);
+    assert.match(r.result.content[0].text, new RegExp(job.id));
+    assert.equal(
+      ledger.query(ctx, { kind: 'switch.fail' })[0].job_id,
+      job.id,
+      'the refusal is on the ledger so the agent can see why',
+    );
   });
 
   it('K6: kill with no owned process signals nothing and clears the recorded pid', async function () {

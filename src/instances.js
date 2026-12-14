@@ -805,50 +805,96 @@ function instanceInfo(tool, accountSlug, base) {
   };
 }
 
+// The gate result is for the caller's ledger (wakeAfterReopen), not for `--json` or any structured
+// output: keep it readable but non-enumerable, so JSON.stringify never serializes internal switch state.
+function withGate(res, gate) {
+  Object.defineProperty(res, 'gate', { value: gate, enumerable: false, configurable: true });
+  return res;
+}
+
+function quitGateRefused(gate) {
+  return withGate(
+    {
+      started: false,
+      pid: null,
+      code: 'quit-gate-refused',
+      message: 'not launched, nothing was closed: ' + ((gate && gate.reason) || 'the quit gate refused'),
+    },
+    gate || null,
+  );
+}
+
 async function launchInstance(tool, accountSlug, opts) {
   opts = opts || {};
   const alongside = opts.alongside === true;
   const base = opts.base;
 
-  // The same preflight the command runs, again right before acting: the process list and the main-app
-  // check come first; helpers never count as running.
-  const plan = checkLaunch(tool, accountSlug, opts);
-  const adapter = plan.adapter;
-  const instance = plan.instance;
-  if (plan.code === 'main-app-running') {
-    return { started: false, pid: null, code: plan.code, message: plan.message };
-  }
-  if (plan.code === 'already-running') {
-    focusPid(plan.pid, opts);
-    return { started: false, pid: plan.pid, code: plan.code, message: plan.message };
-  }
-  if (!plan.ok) throw new Error(plan.message);
+  // Decide what a preflight plan means; returns a result for the caller, or null to go on. A failed
+  // read is a failure, never "ready": it throws, carrying the gate so the caller can still wake owners.
+  const settle = function (plan, gate) {
+    let res = null;
+    if (plan.code === 'main-app-running') {
+      res = { started: false, pid: null, code: plan.code, message: plan.message };
+    } else if (plan.code === 'already-running') {
+      focusPid(plan.pid, opts);
+      res = { started: false, pid: plan.pid, code: plan.code, message: plan.message };
+    } else if (!plan.ok) {
+      const err = new Error(plan.message);
+      err.gate = gate;
+      throw err;
+    }
+    return res ? withGate(res, gate) : null;
+  };
 
-  // Nothing was closed, so the quit gate was not asked; this is only a signal for the caller's ledger.
+  // The same preflight the command runs: the process list and the main-app check come first; helpers
+  // never count as running.
+  const first = checkLaunch(tool, accountSlug, opts);
+  const adapter = first.adapter;
+  const instance = first.instance;
   let gate = null;
+  let early = settle(first, gate);
+  if (early) return early;
 
   // Another copy runs, so one signal is coming: ask the quit gate first (once, before the first
-  // signal), then close the other copies' own pids only. `--alongside` closes nothing.
-  const closed = [];
-  if (plan.closePids.length) {
-    if (typeof opts.gate === 'function') {
-      gate = await opts.gate();
-      if (!gate || gate.ok !== true) {
-        return {
-          started: false,
-          pid: null,
-          gate: gate || null,
-          code: 'quit-gate-refused',
-          message: 'not launched, nothing was closed: ' + ((gate && gate.reason) || 'the quit gate refused'),
-        };
-      }
-    }
-    plan.closeByDir.forEach(function (entry) {
-      entry.pids.forEach(function (pid) {
-        if (signalPid(pid, 'SIGTERM', opts)) closed.push(pid);
-      });
-    });
+  // signal). `--alongside` closes nothing, and no gate is set for a tool outside the instance set.
+  if (first.closePids.length && typeof opts.gate === 'function') {
+    gate = await opts.gate();
+    if (!gate || gate.ok !== true) return quitGateRefused(gate);
   }
+
+  // The gate can wait up to half an hour. Read the table and decide again right before signalling or
+  // starting: a pid captured before the wait may now be gone or reused by a foreign program, and the
+  // main app or this copy may have started meanwhile. A failed read still carries the gate, so the
+  // caller can wake the owners it paused.
+  const recheck = function () {
+    try {
+      return checkLaunch(tool, accountSlug, opts);
+    } catch (e) {
+      if (e && typeof e === 'object' && gate) e.gate = gate;
+      throw e;
+    }
+  };
+  let plan = recheck();
+  early = settle(plan, gate);
+  if (early) return early;
+
+  // The first plan had nothing to close, but a copy appeared while we looked, so the gate was not
+  // asked yet. Ask it now, before the first signal, and read once more after that wait.
+  if (plan.closePids.length && gate === null && typeof opts.gate === 'function') {
+    gate = await opts.gate();
+    if (!gate || gate.ok !== true) return quitGateRefused(gate);
+    plan = recheck();
+    early = settle(plan, gate);
+    if (early) return early;
+  }
+
+  // Close the other copies' own pids only; never the tool's app, never with --alongside.
+  const closed = [];
+  plan.closeByDir.forEach(function (entry) {
+    entry.pids.forEach(function (pid) {
+      if (signalPid(pid, 'SIGTERM', opts)) closed.push(pid);
+    });
+  });
 
   // Launch with --user-data-dir and (when the tool defines one) a config env var. The starter is
   // injectable for tests; the real one goes through `open`.
@@ -875,25 +921,29 @@ async function launchInstance(tool, accountSlug, opts) {
   const found = await awaitInstancePid(instance.dir, adapter, opts);
   if (found.pid) {
     writePid(tool, accountSlug, found.pid, base);
-    return {
-      started: true,
-      pid: found.pid,
-      code: alongside ? 'alongside-started' : 'started',
-      closed: closed,
-      gate: gate,
-      message: `Launched ${adapter.name} for ${accountSlug} (PID ${found.pid}).`,
-    };
+    return withGate(
+      {
+        started: true,
+        pid: found.pid,
+        code: alongside ? 'alongside-started' : 'started',
+        closed: closed,
+        message: `Launched ${adapter.name} for ${accountSlug} (PID ${found.pid}).`,
+      },
+      gate,
+    );
   }
-  return {
-    started: true,
-    pid: null,
-    code: 'started-no-pid',
-    closed: closed,
-    gate: gate,
-    message:
-      `Started ${adapter.name} for ${accountSlug}, but keyflip could not find the window process inside the ` +
-      'copy, so no pid was recorded.',
-  };
+  return withGate(
+    {
+      started: true,
+      pid: null,
+      code: 'started-no-pid',
+      closed: closed,
+      message:
+        `Started ${adapter.name} for ${accountSlug}, but keyflip could not find the window process inside the ` +
+        'copy, so no pid was recorded.',
+    },
+    gate,
+  );
 }
 
 function focusInstance(tool, accountSlug) {

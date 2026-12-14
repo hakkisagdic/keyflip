@@ -570,7 +570,7 @@ const TOOLS = [
     name: 'keyflip_instance_launch',
     title: 'Launch an AI tool instance',
     description:
-      'Launch a specific isolated instance of an AI tool. Closes the other keyflip copies of the tool first (never the tool\'s own app) to avoid deep link routing traps; with alongside=true nothing is closed and the copy starts next to the running app. Ask the user first, then confirm=true.',
+      "Launch a specific isolated instance of an AI tool. Closes the other keyflip copies of the tool first (never the tool's own app) to avoid deep link routing traps; with alongside=true nothing is closed and the copy starts next to the running app. Ask the user first, then confirm=true.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -578,7 +578,7 @@ const TOOLS = [
         account: { type: 'string', description: 'Account slug/identifier.' },
         alongside: {
           type: 'boolean',
-          description: 'Start next to the tool\'s running app instead of closing other copies (default false).',
+          description: "Start next to the tool's running app instead of closing other copies (default false).",
         },
         confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
       },
@@ -600,8 +600,10 @@ const TOOLS = [
         base: ctx.instancesBase,
       };
       if (_switchgate.INSTANCE_TOOLS[tool]) {
+        // Return the gate result itself (not a throw): `launchInstance` turns a refusal into
+        // `quit-gate-refused`, which this tool reports after waking the owners.
         opts.gate = function () {
-          return instanceGate(ctx, tool, account);
+          return _switchgate.beforeQuit(ctx, { tool: tool, account: account }, { limitSeconds: 0 });
         };
       }
       let res;
@@ -613,6 +615,11 @@ const TOOLS = [
       }
       _switchgate.afterReopen(ctx, res.gate);
       if (res.code === 'main-app-running') throw new Error(res.message);
+      if (res.code === 'quit-gate-refused') {
+        throw new Error(
+          'refused by the switch gate, nothing was closed: ' + ((res.gate && res.gate.reason) || res.message),
+        );
+      }
       return {
         launched: {
           tool: tool,

@@ -9347,8 +9347,7 @@ function parseDesktopResumeArgs(rest) {
 
 function cmdDesktopResumePending(ctx, rest, parsed) {
   if (!parsed) parsed = parseDesktopResumeArgs(rest);
-  if (parsed.error)
-    return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
+  if (parsed.error) return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
   const r = _desktoprestart.resumePending(ctx, { ack: parsed.acks });
   if (r && r.damaged) return fail('the desktop resume record is damaged; remove desktop-resume.json to start clean');
   if (r && r.error) return fail(r.error);
@@ -21221,7 +21220,9 @@ async function dispatch(ctx, cmd, rest) {
             'claude-desktop',
           );
         }
-        return fail('usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>');
+        return fail(
+          'usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>',
+        );
       case 'sync':
         return cmdSync(ctx, rest);
       case 'group':
@@ -21798,9 +21799,13 @@ async function cmdInstance(ctx, rest) {
     try {
       res = await instances.launchInstance(tool, account, {
         alongside: alongside,
-        gate: function () {
-          return gateBeforeQuit(ctx, tool, account);
-        },
+        // Only the tools the switch gate governs get a gate; any other tool would have nothing to
+        // wait for, so it must not be handed one.
+        gate: _switchgate.INSTANCE_TOOLS[tool]
+          ? function () {
+              return gateBeforeQuit(ctx, tool, account);
+            }
+          : undefined,
       });
     } catch (e) {
       wakeAfterReopen(ctx, e.gate);
@@ -21809,7 +21814,12 @@ async function cmdInstance(ctx, rest) {
     wakeAfterReopen(ctx, res.gate);
     if (res.code === 'main-app-running') return fail(res.message, { code: 'main-app-running' });
     if (res.code === 'quit-gate-refused') return fail(res.message);
-    if (JSON_MODE) jsonOut({ instance: res });
+    if (JSON_MODE) {
+      // The gate is internal switch state for the caller's ledger, not part of the command's JSON.
+      const pub = Object.assign({}, res);
+      delete pub.gate;
+      jsonOut({ instance: pub });
+    }
     print(style.ok('✅') + ' ' + (res && res.message ? res.message : 'Launching ' + tool + ' for ' + account));
     return;
   }
