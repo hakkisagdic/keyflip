@@ -90,7 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Split the bundled `keyflip` skill into a short body plus one-level topic references and ship `skills/` in the npm package.** `skills/keyflip/SKILL.md` shrinks from 1,018 lines (83 KB) to under 200 lines / 8 KB (keeping frontmatter, ground rules, consent rules, core status/switch/rate-limit flows, and a routing table) while moving detailed sections verbatim into `skills/keyflip/references/*.md`. Added `"skills/"` to `package.json` `files` so npm installs include the bundled skill.
 
-- `.nvmrc` pins Node 22, the version CI runs.
+- `.nvmrc` pins Node 24: the website (Astro) needs at least 22.23.4 on the 22 line. CI still runs Node 22, and the package still supports Node 20 and later.
 
 ### Added
 
