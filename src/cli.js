@@ -16343,6 +16343,31 @@ function appDetectHint(reason) {
   return null;
 }
 
+// The recovery line every "could not identify the app's account" hint carries (FAB-670).
+const APP_ATTACH_NOTE =
+  "An existing account is attached only when the app's login can be confirmed as that account; " +
+  'otherwise sign in in the Claude app as that account and run `keyflip add` again.';
+
+// FAB-670: may the live desktop login be written into an EXISTING slot? Only when it is confirmed to
+// be that slot's account, in this order: the slot's stored account uuid is the token's own; else the
+// slot's stored org is the live one from a confirmed decrypt (with a truthy `det.reason` the org is the
+// allowlist guess of appauth's config-only fallback, which can name a stale account, so it confirms
+// nothing); else the token's OWN email is the slot's email. A store-scanned email never confirms:
+// keyflip's session sharing copies those records across accounts. Anything else is "not confirmed".
+function appSlotConfirmed(args) {
+  const det = (args && args.det) || {};
+  const storedUuid = (args && args.storedUuid) || '';
+  const storedOrg = (args && args.storedOrg) || '';
+  const storedEmail = (args && args.storedEmail) || '';
+  const tokenUuids = Array.isArray(det.tokenUuids) ? det.tokenUuids : [];
+  const tokenHasUuid =
+    tokenUuids.indexOf(storedUuid) !== -1 || (det.accountSource === 'token' && det.account === storedUuid);
+  if (storedUuid && tokenHasUuid) return true;
+  if (storedOrg && det.org && !det.reason && storedOrg === det.org) return true;
+  if (det.emailSource === 'token' && det.email && storedEmail && sameAccountEmail(storedEmail, det.email)) return true;
+  return false;
+}
+
 // Returns { ok, name?, email?, needName?, reason? } — printing is the caller's job.
 function captureApp(ctx, nameArg, opts) {
   const dryRun = !!(opts && opts.dryRun);
@@ -16422,6 +16447,18 @@ function captureApp(ctx, nameArg, opts) {
   }
 
   const existed = profiles.exists(ctx.configDir, name);
+  // FAB-670: a store-scanned email that a saved slot already holds is a copied address, not this
+  // login's: a new slot never takes it (written with an empty email; the dry run reports null too).
+  if (
+    !existed &&
+    weakEmail &&
+    email &&
+    profiles.list(ctx.configDir).some(function (n) {
+      const m = profiles.read(ctx.configDir, n);
+      return !!(m && sameAccountEmail(m.email, email));
+    })
+  )
+    email = null;
   // Never save one account's login into another account's slot: a slot whose stored email differs from
   // the live one (or whose account uuid is not the live token's) is refused unless --as <slot> says so.
   if (existed && !asSlot) {
@@ -16449,6 +16486,23 @@ function captureApp(ctx, nameArg, opts) {
           'or overwrite on purpose with `keyflip add --app --as ' +
           name +
           '`.',
+      };
+    }
+    // FAB-670: no contradiction is not a confirmation. An existing slot (with or without a desktop
+    // login of its own) takes the live login only when appSlotConfirmed says it is that account;
+    // refused before any write and before the dry-run return, so --dry-run refuses the same way.
+    if (!appSlotConfirmed({ det: det, storedUuid: storedUuid, storedOrg: storedOrg, storedEmail: storedEmail })) {
+      return {
+        ok: false,
+        slotMismatch: true,
+        reason:
+          "cannot confirm that the desktop app is signed in to slot '" +
+          name +
+          "'" +
+          (storedEmail ? ' (' + storedEmail + ')' : '') +
+          ": the app's login matches neither the slot's account, its organization nor its email; " +
+          'refusing to overwrite it. Sign in in the Claude app as that account and run `keyflip add` again, ' +
+          'or save it under a new name with `keyflip add <new-name> --app`.',
       };
     }
   }
@@ -16479,6 +16533,14 @@ function captureApp(ctx, nameArg, opts) {
       savedAt: ctx.now(),
     });
   }
+  // --as is the deliberate overwrite: the identity check above did not run, so say so in the history.
+  if (asSlot)
+    history.recordEvent(ctx, {
+      kind: 'identity-check-skipped',
+      account: name,
+      surface: 'app',
+      reason: 'add --app --as: the identity check was skipped on purpose',
+    });
   const r = appauth.snapshotToProfile(ctx, name);
   if (!r.ok) return { ok: false, reason: r.reason };
   return { ok: true, name: name, email: email, cookies: r.cookies };
@@ -16572,7 +16634,9 @@ async function cmdAdd(ctx, rest) {
     }
     if (r.needName)
       return fail(
-        "Couldn't auto-identify the app's account. Name it:  keyflip add <name> --app" +
+        "Couldn't auto-identify the app's account. Save it under a new name:  keyflip add <name> --app" +
+          '\n  ↳ ' +
+          APP_ATTACH_NOTE +
           (appDetectHint(r.reason) ? '\n  ↳ ' + appDetectHint(r.reason) : ''),
       );
     return fail(
@@ -16647,7 +16711,9 @@ async function cmdAdd(ctx, rest) {
     if (appRes.needName) {
       return fail(
         "The desktop app is signed in, but I couldn't identify its account.\n" +
-          'Name it yourself:  keyflip add <name> --app' +
+          'Save it under a new name:  keyflip add <name> --app' +
+          '\n  ↳ ' +
+          APP_ATTACH_NOTE +
           (appDetectHint(appRes.reason) ? '\n  ↳ ' + appDetectHint(appRes.reason) : ''),
       );
     }
@@ -16655,7 +16721,8 @@ async function cmdAdd(ctx, rest) {
   }
   if (cliRes && appRes.needName) {
     print("↳ The desktop app is signed in but its account couldn't be identified. If it's a");
-    print('  different account than the CLI, capture it with:  keyflip add <name> --app');
+    print('  different account than the CLI, save it under a new name:  keyflip add <name> --app');
+    print('  ↳ ' + APP_ATTACH_NOTE);
     if (appDetectHint(appRes.reason)) print('  ↳ ' + appDetectHint(appRes.reason));
   }
   const anyIncomplete = profiles.list(ctx.configDir).some(function (n) {
@@ -22215,6 +22282,7 @@ export {
   appActiveProfile,
   preserveOutgoingAppLogin,
   captureApp,
+  appSlotConfirmed,
   browserCapture,
   verifyAppRelogin,
   formatAutoswitchTickLine,

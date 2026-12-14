@@ -849,7 +849,8 @@ keyflip freshness --json     # aynısı, makine okunur (takma ad: keyflip age)
 - Aynı ölçüm `keyflip doctor`'da bir satır (**claude.ai sign-in age**) ve geçiş planında bir uyarı
   olarak da görünür: geçtiğin hesabın kayıtlı uygulama girişi eskiyorsa plan bunu söyler.
 - Çözüm hep aynıdır ve yalnızca bir insan yapabilir: Claude'da o hesapla bir kez giriş yap, sonra
-  `keyflip add <hesap> --app`.
+  `keyflip add <hesap> --app`. Uygulama o hesapla girişli olmalı: keyflip girişi var olan bir hesaba
+  yalnızca o hesap olduğunu doğrulayabildiğinde bağlar.
 
 ### Bir sır geçmişte hâlâ okunabilir mi? (`doctor --history`, `scrub-history`)
 
@@ -1733,7 +1734,9 @@ geçişini geri almaz ve masaüstünü bulunduğu hesaptan daha dolu bir hesaba
 taşımaz. `sessionKey` çerezi olmayan canlı uygulama girişi kayıtlı bir yakalamanın
 üstüne asla yazılmaz (eskisi korunur, uyarı günlüğe yazılır). `keyflip add --app`
 uygulama hesabını canlı token'dan (e-postası ya da hesap uuid'si) tanır ve başka
-bir e-posta taşıyan yuvaya `--as <yuva>` verilmedikçe yazmaz.
+bir e-posta taşıyan yuvaya `--as <yuva>` verilmedikçe yazmaz. Var olan bir yuvaya
+yalnızca uygulamanın girişi o hesap olarak doğrulandığında yazar (yuvanın hesap
+uuid'si, okunabilen token'daki kuruluşu ya da token'ın kendi e-postası); yoksa reddeder.
 `keyflip sessions share [--dry-run]` (`keyflip consolidate` ile aynı) her
 oturumun başlığını (en yeni ad değişikliği kazanır) ve arşiv durumunu (yapışkan:
 bir yerde arşivlenen arşivli kalır) hesaplar arasında birleştirir, değiştirdiği
@@ -1937,7 +1940,9 @@ olabilirler. `keyflip add` **o an girişli ne varsa** yakalar: CLI girişi
 ve/veya masaüstününki (otomatik algılanır). Hesap başına: giriş yapın
 (uygulama ve/veya CLI), `keyflip add` çalıştırın, bitti. `keyflip list` her
 hesapta nelerin yakalandığını gösterir (`[cli ✓|— | app ✓|—]`); uygulamanın
-hesabı otomatik tanınamazsa adını siz verin (`keyflip add <ad> --app`).
+hesabı otomatik tanınamazsa yeni bir adla kaydedin (`keyflip add <ad> --app`).
+Var olan bir hesaba yalnızca uygulamanın girişi o hesap olarak doğrulanabildiğinde
+bağlanır; yoksa uygulamada o hesapla giriş yapın ve `keyflip add`'i yeniden çalıştırın.
 
 Sonrasında `keyflip <ad>` (uygulama kapatılıp yeniden açılarak) CLI kimliğini
 **ve** masaüstü girişini (token + oturum çerezi) takas eder — elle yeniden

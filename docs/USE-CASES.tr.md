@@ -69,6 +69,8 @@ keyflip setup                # şimdi yakalar; sonra /logout→/login (veya masa
 keyflip add                  # şu an açık hesabı/hesapları kaydet: CLI + masaüstü
 keyflip add work             # ...ismini "work" koyarak
 keyflip add work --app       # yalnız MASAÜSTÜ uygulaması girişini yakala
+                             # (var olan "work"e yalnız uygulamanın girişi o hesap olarak doğrulanınca;
+                             #  yoksa uygulamada o hesapla giriş yapıp yeniden çalıştırın ya da yeni bir ad verin)
 keyflip add work --token creds.json    # dosyadan ham kimlik içe aktar
 some-cmd | keyflip add work --token -   # ...veya stdin'den (sır asla argv'de değil)
 ```

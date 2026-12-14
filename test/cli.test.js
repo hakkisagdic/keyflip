@@ -126,7 +126,9 @@ test('switch changes the active account (via CLI, --force)', function () {
   assert.match(cur.stdout, /Claude Code: alice@example\.com/);
 });
 
-test('capture-app captures the desktop login for a named profile (macOS)', function (t) {
+// FAB-670: naming an existing CLI profile is not proof of who the app is signed in as. With an
+// unreadable token nothing confirms the account, so the desktop login is not written into the slot.
+test('add <cli-profile> --app is refused when the app login cannot be confirmed as that account (macOS)', function (t) {
   if (process.platform !== 'darwin') return t.skip('the desktop app store is macOS-only');
   const home = setupHome();
   run(home, ['add']); // -> profile "alice"
@@ -134,8 +136,9 @@ test('capture-app captures the desktop login for a named profile (macOS)', funct
   fs.mkdirSync(appCfgDir, { recursive: true });
   fs.writeFileSync(path.join(appCfgDir, 'config.json'), JSON.stringify({ 'oauth:tokenCacheV2': 'APP-TOKEN' }));
   const r = run(home, ['add', 'alice', '--app']);
-  assert.strictEqual(r.status, 0, r.stderr);
-  assert.ok(fs.existsSync(path.join(home, '.config', 'keyflip', 'app', 'alice.json')), 'app token saved');
+  assert.notStrictEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr + r.stdout, /cannot confirm that the desktop app is signed in to slot 'alice'/);
+  assert.strictEqual(fs.existsSync(path.join(home, '.config', 'keyflip', 'app', 'alice.json')), false, 'no app token');
 });
 
 test('capture-app works with NO CLI login — creates an app-only account (macOS)', function (t) {
@@ -294,7 +297,8 @@ test('switch to an already-active CLI account still flips a lagging desktop app 
     fs.writeFileSync(path.join(appCfgDir, 'Cookies'), 'sessionKey ' + token);
   }
   appSignedInAs('ALICE-APP', ALICE_ORG);
-  assert.strictEqual(run(home, ['add', 'alice', '--app']).status, 0); // alice's app login saved
+  // The fake token is unreadable, so nothing confirms alice: --as attaches on purpose (FAB-670).
+  assert.strictEqual(run(home, ['add', '--app', '--as', 'alice']).status, 0); // alice's app login saved
   appSignedInAs('YAHOO-APP', YAHOO_ORG);
   assert.strictEqual(run(home, ['add', 'yahoo', '--app']).status, 0); // ...then a manual app sign-in
 
@@ -318,7 +322,8 @@ test('list and doctor tell when the desktop app is signed out on disk (macOS)', 
   fs.mkdirSync(appCfgDir, { recursive: true });
   fs.writeFileSync(path.join(appCfgDir, 'config.json'), JSON.stringify({ 'oauth:tokenCacheV2': 'ALICE-APP' }));
   fs.writeFileSync(path.join(appCfgDir, 'Cookies'), 'sessionKey ALICE-APP');
-  assert.strictEqual(run(home, ['add', 'alice', '--app']).status, 0);
+  // The fake token is unreadable, so nothing confirms alice: --as attaches on purpose (FAB-670).
+  assert.strictEqual(run(home, ['add', '--app', '--as', 'alice']).status, 0);
 
   const jar = path.join(appCfgDir, 'Cookies');
   assert.doesNotMatch(run(home, ['list']).stdout, /signed out on disk/, 'while the cookie is there');
@@ -348,7 +353,8 @@ test('list and status call out a latched session_stale_relogin (macOS)', functio
   cfg['dxt:allowlistLastUpdated:' + ALICE_ORG] = '2026-07-05T00:00:00.000Z';
   fs.writeFileSync(path.join(appCfgDir, 'config.json'), JSON.stringify(cfg));
   fs.writeFileSync(path.join(appCfgDir, 'Cookies'), 'sessionKey ALICE-APP');
-  assert.strictEqual(run(home, ['add', 'alice', '--app']).status, 0);
+  // The fake token is unreadable, so nothing confirms alice: --as attaches on purpose (FAB-670).
+  assert.strictEqual(run(home, ['add', '--app', '--as', 'alice']).status, 0);
 
   // Fake the log so staleRelogin sees the refusal.
   const logDir = path.join(home, 'Library', 'Logs', 'Claude');

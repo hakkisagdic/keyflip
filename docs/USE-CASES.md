@@ -68,6 +68,8 @@ keyflip setup                # captures now; then watches for /logout→/login (
 keyflip add                  # save the currently-logged-in account(s): CLI + desktop
 keyflip add work             # ...naming it "work"
 keyflip add work --app       # capture the DESKTOP APP login only
+                             # (an existing "work" only when the app's login is confirmed as it;
+                             #  otherwise sign in in the app as that account and run it again, or use a new name)
 keyflip add work --token creds.json    # import a raw credential from a file
 some-cmd | keyflip add work --token -   # ...or from stdin (secrets never on argv)
 ```
