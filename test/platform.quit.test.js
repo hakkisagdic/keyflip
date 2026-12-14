@@ -502,7 +502,7 @@ test('K3: a timed-out or unreadable process check is unknown, so the result is t
     const fake = fakeOsascript({ process: () => answer });
     const r = await appctl.quitClaude('darwin', {
       now: () => t,
-      waitMs: 60,
+      waitMs: 300,
       pollMs: 20,
       graceMs: 0,
       sleep: async function (ms) {
@@ -728,4 +728,81 @@ test('an injected sleep without an injected clock still bounds the wait', async 
   assert.strictEqual(quits, 1);
   assert.deepStrictEqual(steps, [100, 100]);
   assert.strictEqual(slept, 200);
+});
+
+test('a first process check that times out at the limit starts no quit request', async function () {
+  let t = 0;
+  const commands = [];
+  const r = await appctl.quitClaude('darwin', {
+    now: () => t,
+    waitMs: 1200,
+    pollMs: 500,
+    graceMs: 0,
+    run: function (cmd, _args, _input, callOpts) {
+      commands.push([cmd, callOpts && callOpts.timeoutMs]);
+      if (cmd !== 'sh') return { code: 0, stdout: '', stderr: '' };
+      t += 1200;
+      return { code: 1, stdout: '', stderr: '', timedOut: true };
+    },
+  });
+  assert.strictEqual(r.result, 'timeout');
+  assert.deepStrictEqual(
+    commands.map((c) => c[0]),
+    ['sh'],
+    'the wait is spent, so no osascript may start (old code sent the quit request with 2000 ms)',
+  );
+});
+
+test('less than NO_TIME_LEFT_MS left after the first check starts no quit request', async function () {
+  let t = 0;
+  const commands = [];
+  const r = await appctl.quitClaude('darwin', {
+    now: () => t,
+    waitMs: 1000,
+    pollMs: 500,
+    graceMs: 0,
+    run: function (cmd) {
+      commands.push(cmd);
+      if (cmd !== 'sh') return { code: 0, stdout: '', stderr: '' };
+      t += 900;
+      return { code: 0, stdout: '2\n', stderr: '' };
+    },
+  });
+  assert.strictEqual(r.result, 'timeout');
+  assert.deepStrictEqual(
+    commands,
+    ['sh'],
+    'with 100 ms left the request would get a 100 ms limit and be killed unread; nothing starts',
+  );
+});
+
+test('a sub-millisecond remainder neither sleeps nor runs another process check', async function () {
+  let t = 0;
+  let checks = 0;
+  const order = [];
+  const r = await appctl.quitClaude('darwin', {
+    now: () => t,
+    waitMs: 1000,
+    pollMs: 10,
+    graceMs: 1500,
+    sleep: async function (ms) {
+      order.push('sleep:' + ms);
+      t += ms;
+    },
+    run: function (cmd) {
+      if (cmd !== 'sh') {
+        order.push(cmd);
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      checks++;
+      if (checks === 1) {
+        t = 999.5;
+        return { code: 0, stdout: '2\n', stderr: '' };
+      }
+      return { code: 0, stdout: '2\n', stderr: '' };
+    },
+  });
+  assert.strictEqual(r.result, 'timeout');
+  assert.strictEqual(checks, 1, 'no process check may start after the wait is spent');
+  assert.deepStrictEqual(order, [], 'nothing is started or slept once less than NO_TIME_LEFT_MS is left');
 });

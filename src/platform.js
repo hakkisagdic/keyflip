@@ -401,10 +401,12 @@ async function quitClaude(p, opts) {
   // The request is sent without waiting for the reply: while Claude shows its "still working" sheet the
   // quit event gets no answer until someone presses a button, so a plain `tell ... to quit` would block
   // this (synchronous) runner for the whole Apple-event timeout before a single dialog is read.
-  // The first request always has a limit: what is left, or QUIT_REQUEST_TIMEOUT_MS when waitMs is 0 or
-  // negative (waitMs 0 still means one request and no waiting loop). When the first check used the whole
-  // wait, no request is started: an osascript started after the limit is gone is only killed unread.
-  // A first check that could not tell (unknown) is still asked as usual, with a real limit.
+  // The first request has a limit: what is left, or QUIT_REQUEST_TIMEOUT_MS when waitMs is 0 or
+  // negative (waitMs 0 still means one request and no waiting loop; QUIT_REQUEST_TIMEOUT_MS is only for
+  // that case). With waitMs > 0 the request obeys the same NO_TIME_LEFT_MS guard as runOsa, whether the
+  // first check said running or unknown: a request started with less time left is only killed unread.
+  // When no request can be sent, nothing else would help — the app cannot close without one — so the
+  // call ends here instead of sleeping and running another process check after the wait.
   let state = appState();
   if (state === 'stopped') return { result: 'closed', message: 'Claude was not running.' };
   let firstLimit = null;
@@ -412,17 +414,22 @@ async function quitClaude(p, opts) {
     firstLimit = QUIT_REQUEST_TIMEOUT_MS;
   } else {
     const left = remaining();
-    if (left >= 1) firstLimit = Math.ceil(left);
-    else if (state === 'unknown') firstLimit = QUIT_REQUEST_TIMEOUT_MS;
+    if (left >= NO_TIME_LEFT_MS) firstLimit = Math.ceil(left);
   }
-  let asked = null;
-  if (firstLimit !== null) {
-    asked = opts.appPath
-      ? runner('osascript', osaArgs(QUIT_REQUEST_BY_PATH, [String(opts.appPath)]), undefined, {
-          timeoutMs: firstLimit,
-        })
-      : runner('osascript', osaArgs(QUIT_REQUEST), undefined, { timeoutMs: firstLimit });
+  if (firstLimit === null) {
+    return {
+      result: 'timeout',
+      message:
+        'Less than ' +
+        NO_TIME_LEFT_MS +
+        ' ms of the quit wait were left after the first process check, so Claude was not asked to quit and nothing was changed. Run the command again.',
+    };
   }
+  const asked = opts.appPath
+    ? runner('osascript', osaArgs(QUIT_REQUEST_BY_PATH, [String(opts.appPath)]), undefined, {
+        timeoutMs: firstLimit,
+      })
+    : runner('osascript', osaArgs(QUIT_REQUEST), undefined, { timeoutMs: firstLimit });
   if (asked && asked.code !== 0 && permissionProblem(asked) === 'automation') {
     return { result: 'needs-accessibility', permission: 'automation', message: AUTOMATION_MESSAGE };
   }
