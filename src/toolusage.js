@@ -107,6 +107,9 @@ async function readKiro(ctx, deps) {
   if (why) return kiroUnknown(why);
   const raw = kiro.readCliRaw(ctx, { run: run });
   if (raw.held) return kiroUnknown(raw.held);
+  // There and not readable (refused, locked) is not the same as signed out: the last reading is kept.
+  if (raw.corrupt) return kiroUnknown('it could not be understood');
+  if (!raw.present && !raw.missing) return kiroUnknown('the read was refused, or the Keychain is locked');
   if (!raw.present) return { reason: 'no Kiro CLI login on this machine' };
   const r = await getJson(
     doFetch,

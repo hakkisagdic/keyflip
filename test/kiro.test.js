@@ -436,6 +436,11 @@ test('status exposes expiries and never token material', function () {
     .slice(callsBeforeStatus)
     .filter((c) => c.cmd === '/usr/bin/security' && Array.isArray(c.args) && c.args.includes('-w'));
   assert.deepStrictEqual(defaultSecCalls, [], 'default status with injected run must not pass -w');
+  assert.ok(
+    !state.calls.slice(callsBeforeStatus).some((c) => /kiro-cli/.test(c.cmd)),
+    'kiro-cli reads the login itself: default status must not start it',
+  );
+  assert.strictEqual(stDefault.live.email, '');
   assert.strictEqual(stDefault.live.cli.keychainSkipped, true);
   assert.strictEqual(stDefault.live.cli.expiresAt, null);
 

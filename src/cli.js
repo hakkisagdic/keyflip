@@ -17861,7 +17861,10 @@ async function cmdKiro(ctx, rest) {
     const st = _kiro.status(ctx, { readKeychain: has('--read-keychain'), run: ctx.run });
     print(style.bold('Kiro live session'));
     if (st.live.cli) {
-      print('  CLI  ' + style.bold(st.live.email || 'logged in (email unknown)') + '  ' + kiroSurfaceLine(st.live.cli));
+      const who = st.live.cli.keychainSkipped
+        ? 'logged in (account not read; add --read-keychain)'
+        : 'logged in (email unknown)';
+      print('  CLI  ' + style.bold(st.live.email || who) + '  ' + kiroSurfaceLine(st.live.cli));
     } else {
       print('  CLI  ' + style.dim('not logged in (or its Keychain item is unreadable)'));
     }

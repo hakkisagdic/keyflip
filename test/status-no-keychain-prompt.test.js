@@ -269,9 +269,7 @@ test('toolswitch.tick default on darwin makes no security -w/-i or kfkc read, re
       if (base === 'kfkc' && ['stat', 'cmp', 'get', 'set', 'put'].includes(argv[0])) {
         throw new Error('kfkc Keychain call in default toolswitch.tick: ' + argv.join(' '));
       }
-      if (base === 'kiro-cli' && argv[0] === 'user' && argv[1] === 'whoami') {
-        return { code: 0, stdout: 'Email: k1@example.test\n', stderr: '' };
-      }
+      if (base === 'kiro-cli') throw new Error('kiro-cli reads the login itself; started without consent');
       if (base === 'pgrep') return { code: 1, stdout: '', stderr: '' };
       if (base === 'security') return { code: 44, stdout: '', stderr: 'not found' };
       return { code: 0, stdout: '', stderr: '' };
@@ -306,9 +304,10 @@ test('toolswitch.tick default on darwin makes no security -w/-i or kfkc read, re
     });
     const byTool = Object.fromEntries(out.map((r) => [r.tool, r]));
     assert.strictEqual(byTool.kiro.state, 'keychain-skipped');
-    assert.strictEqual(byTool.kiro.from, 'k1');
-    assert.strictEqual(byTool.kiro.to, 'k2');
-    assert.match(byTool.kiro.reason, /Keychain consent required/);
+    assert.strictEqual(byTool.kiro.from, null, 'who is signed in is not asked without consent');
+    assert.strictEqual(byTool.kiro.to, null);
+    assert.match(byTool.kiro.reason, /which account is active is not known.*Keychain consent required/);
+    assert.ok(!seen.some((c) => c.base === 'kiro-cli'));
 
     assert.strictEqual(byTool.antigravity.state, 'keychain-skipped');
     assert.strictEqual(byTool.antigravity.from, 'a');
@@ -330,6 +329,18 @@ test('toolswitch.tick default on darwin makes no security -w/-i or kfkc read, re
     const notices1 = ledger.query(ctx, { kind: 'limit.switch' }).filter((e) => e.result === 'keychain-skipped');
     assert.strictEqual(notices1.filter((e) => e.tool === 'kiro').length, 1);
     assert.strictEqual(notices1.filter((e) => e.tool === 'antigravity').length, 1);
+
+    // A dry run says the same and writes nothing.
+    const dry = await toolswitch.tick(ctx, {
+      nowMs: nowMs + 24 * 3600e3,
+      rows: [{ tool: 'kiro', used: 100, ageSeconds: 30, pool: 'credits', source: 'live' }],
+      tools: ['kiro'],
+      run: strictRun,
+      dryRun: true,
+    });
+    assert.strictEqual(dry[0].state, 'keychain-skipped');
+    const afterDry = ledger.query(ctx, { kind: 'limit.switch' }).filter((e) => e.result === 'keychain-skipped');
+    assert.strictEqual(afterDry.length, 2);
 
     // Calling tick a second time in the same window must not duplicate the ledger notices.
     await toolswitch.tick(ctx, {

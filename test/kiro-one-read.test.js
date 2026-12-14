@@ -12,6 +12,8 @@ import * as kirohold from '../src/kirohold.js';
 import * as toolusage from '../src/toolusage.js';
 import * as quotatable from '../src/quotatable.js';
 import * as config from '../src/config.js';
+import { STRATEGIES } from '../src/refresh.js';
+import * as spawnguard from '../src/spawnguard.js';
 import { run as execRun } from '../src/exec.js';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -256,6 +258,108 @@ test('switch: a failed write is undone and said so only after the old login was 
   assert.throws(() => kiro.switchAccount(t.ctx, 'a', Object.assign({}, t.deps, { run: run })), /were rolled back/);
   assert.strictEqual(t.b.kv[kiro.CLI_TOKEN_SVC], token('b'));
   assert.strictEqual(t.b.kv[kiro.CLI_REG_SVC], reg('b'));
+  assert.deepStrictEqual(t.b.calls.slice(-3), ['add', 'read', 'read'], 'the restored login was read back');
+});
+
+test('switch: a restored login that reads back differently is not called rolled back', function () {
+  const t = twoAccounts();
+  let adds = 0;
+  const run = function (cmd, args, input) {
+    if (args[0] === '-i' && ++adds === 2) return { code: 1, stdout: '' };
+    const r = t.b.run(cmd, args, input);
+    return adds > 2 && args.includes('-w') ? { code: 0, stdout: token('other') + '\n' } : r;
+  };
+  assert.throws(
+    () => kiro.switchAccount(t.ctx, 'a', Object.assign({}, t.deps, { run: run })),
+    (e) => !/were rolled back/.test(e.message) && /did not read back identically/.test(e.message),
+  );
+});
+
+// Each of these leaves the old login where it is: what is not in hand cannot be saved or put back.
+const REFUSED = { code: 51, stdout: '', stderr: 'User interaction is not allowed.' };
+for (const c of [
+  { name: 'the token read is refused', bad: (svc) => svc === kiro.CLI_TOKEN_SVC && REFUSED },
+  { name: 'the registration read is refused', bad: (svc) => svc === kiro.CLI_REG_SVC && REFUSED },
+  {
+    name: 'the registration read gets no answer',
+    bad: (svc) => svc === kiro.CLI_REG_SVC && { code: 1, stdout: '', timedOut: true },
+  },
+  { name: 'the token cannot be understood', bad: (svc) => svc === kiro.CLI_TOKEN_SVC && { code: 0, stdout: '{"x":' } },
+]) {
+  test('switch: nothing is deleted when ' + c.name, function () {
+    const t = twoAccounts();
+    const run = function (cmd, args, input) {
+      const r = args.includes('-w') ? c.bad(args[args.indexOf('-s') + 1]) : null;
+      return r || t.b.run(cmd, args, input);
+    };
+    const deps = Object.assign({}, t.deps, { run: run });
+    for (const opts of [deps, Object.assign({ force: true }, deps)])
+      assert.throws(
+        () => kiro.switchAccount(t.ctx, 'a', opts),
+        (e) => /nothing was changed/.test(e.message) && !/rolled back/.test(e.message) && !/FAKE/.test(e.message),
+      );
+    assert.ok(!t.b.calls.includes('delete') && !t.b.calls.includes('add'), t.b.calls.join(' '));
+    assert.strictEqual(t.b.kv[kiro.CLI_TOKEN_SVC], token('b'));
+    assert.strictEqual(t.b.kv[kiro.CLI_REG_SVC], reg('b'));
+  });
+}
+
+test('switch: a login in place that cannot be saved first is not deleted', function () {
+  const t = twoAccounts();
+  const noName = function (cmd, args, input) {
+    return path.basename(cmd) === 'kiro-cli' ? { code: 1, stdout: '' } : t.b.run(cmd, args, input);
+  };
+  const deps = Object.assign({}, t.deps, { run: noName });
+  // the copy of the old login runs through the caller's programs (a lost runner started the real kiro-cli here)
+  const before = spawnguard.refusedCount();
+  assert.throws(() => kiro.switchAccount(t.ctx, 'a', deps), /nothing was changed.*could not be saved first/);
+  assert.strictEqual(spawnguard.refusedCount(), before);
+  assert.ok(!t.b.calls.includes('delete'));
+  // saved under a name once, the same login is known by its value: the switch goes on
+  kiro.captureAccount(t.ctx, { name: 'b', run: noName, kiroCli: 'kiro-cli', running: [] });
+  const r = kiro.switchAccount(t.ctx, 'a', deps);
+  assert.strictEqual(r.capturedOutgoing, 'b');
+  assert.strictEqual(t.b.kv[kiro.CLI_TOKEN_SVC], token('a'));
+});
+
+test('switch: the account name of the item counts for the length of the line', function () {
+  const t = twoAccounts();
+  const run = function (cmd, args, input) {
+    const r = t.b.run(cmd, args, input);
+    const attributes = args[0] === 'find-generic-password' && !args.includes('-w');
+    return attributes ? { code: 0, stdout: '"acct"<blob>="' + 'o'.repeat(3850) + '"\n' } : r;
+  };
+  assert.throws(() => kiro.switchAccount(t.ctx, 'a', Object.assign({}, t.deps, { run: run })), /too long/);
+  assert.ok(!t.b.calls.includes('delete'));
+});
+
+test('renewal check: its Kiro read stands under the hold file and the one-read rule', function () {
+  const before = process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+  process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT = '1';
+  try {
+    const ctx = makeCtx();
+    let reads = 0;
+    let answer = { code: 0, stdout: JSON.stringify({ refresh_token: 'FAKE-RT' }) + '\n' };
+    ctx.run = function () {
+      reads++;
+      return answer;
+    };
+    const cred = { slug: 'a', keychainService: 'fake:item' };
+    assert.ok(STRATEGIES.kiro.checkFn(ctx, cred).refresh_token_hash);
+    const flag = path.join(ctx.home, 'hold');
+    fs.writeFileSync(flag, '');
+    config.set(ctx, 'kiro.holdFile', flag);
+    assert.strictEqual(STRATEGIES.kiro.checkFn(ctx, cred), null);
+    assert.strictEqual(reads, 1, 'no read while the hold file exists');
+    fs.unlinkSync(flag);
+    answer = { code: 1, stdout: '', timedOut: true };
+    STRATEGIES.kiro.checkFn(ctx, cred);
+    STRATEGIES.kiro.checkFn(ctx, cred);
+    assert.strictEqual(reads, 2, 'no read after one without an answer');
+  } finally {
+    if (before === undefined) delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+    else process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT = before;
+  }
 });
 
 test('switch: while a stop stands, or with a login too long for stdin, nothing is deleted', function () {
@@ -297,4 +401,20 @@ test('a kiro-cli call out of time leaves no waiting child', { skip: !POSIX }, as
   if (!ok) process.kill(pid, 'SIGKILL');
   assert.ok(ok, 'the child of the timed-out call is gone');
   assert.strictEqual(r.state, 'unknown');
+});
+
+test('quota reader: a refused read is not told as "signed out"', async function () {
+  const ctx = makeCtx();
+  const kc = fakeKeychain('a');
+  const refuse = function (cmd, args, input) {
+    return args.includes('-w') ? REFUSED : kc.run(cmd, args, input);
+  };
+  const deps = { readKeychain: true, fetchImpl: fetchOk, fetch: fetchOk, env: {}, platform: 'darwin' };
+  const r = await toolusage.readKiro(ctx, Object.assign({ run: refuse }, deps));
+  assert.strictEqual(r.state, 'unknown');
+  assert.match(r.reason, /refused, or the Keychain is locked/);
+  const none = fakeKeychain('a');
+  delete none.kv[kiro.CLI_TOKEN_SVC];
+  const s = await toolusage.readKiro(ctx, Object.assign({ run: none.run }, deps));
+  assert.match(s.reason, /no Kiro CLI login/);
 });

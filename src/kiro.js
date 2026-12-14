@@ -520,7 +520,8 @@ function kiroCliCandidates(ctx) {
   return out;
 }
 
-// kiro-cli reads its login from the Keychain too (it starts `security` itself), so it runs under the same claim.
+// kiro-cli reads its login from the Keychain too (it starts `security` itself), so it runs under the same claim and
+// needs the same consent: a permission window can open. Only for a call a person made, or with consent given.
 function readWhoami(ctx, deps) {
   const ask = function (bin) {
     const g = heldCall(ctx, 'whoami', deps, bin, ['user', 'whoami'], undefined, 15000);
@@ -558,6 +559,11 @@ function runningApps(ctx, deps) {
     if (r && r.code === 0) found.push(name);
   });
   return found;
+}
+
+// Which Kiro programs run now. Reads no login.
+function running(ctx, opts) {
+  return runningApps(ctx, depsOf(opts));
 }
 
 function sdkCandidates() {
@@ -675,9 +681,21 @@ function addLine(service, account, value) {
   return 'add-generic-password -s ' + quoted(service) + ' -a ' + quoted(account) + ' -w ' + quoted(value) + '\n';
 }
 
-// Can this value be written without putting it on a command line? Checked for EVERY value before the first write.
-function fitsStdin(service, value) {
-  return !/[\r\n]/.test(value) && Buffer.byteLength(addLine(service, service, value)) <= STDIN_LINE_MAX;
+// Can this value be written without putting it on a command line? Checked for EVERY value before the first write,
+// with the account name the item really carries: a long one takes its place on the line too.
+function fitsStdin(service, account, value) {
+  return !/[\r\n]/.test(value) && Buffer.byteLength(addLine(service, account, value)) <= STDIN_LINE_MAX;
+}
+
+// A switch deletes the live login before it writes the new one. So it starts only with the whole old login in hand: one
+// that is there and could not be read (refused, locked, cut) can neither be saved nor put back. -> the reason, or null.
+function notInHand(cli) {
+  if (cli.missing) return null; // there is none; itemAccount stops the switch, for there is no item to replace
+  if (cli.corrupt) return 'the Kiro login in place could not be understood';
+  if (!cli.present)
+    return 'the Kiro login in place could not be read (is the Keychain locked, or was the read refused?)';
+  if (cli.registrationUnreadable) return 'the device registration of the Kiro login in place could not be read';
+  return null;
 }
 
 // The account name the item carries now: it must stay the same, or kiro-cli would not find its own item. Read
@@ -876,7 +894,8 @@ function summarize(surface) {
 
 function captureAccount(ctx, opts) {
   opts = opts || {};
-  const deps = depsOf(opts);
+  // A switch hands over its own deps as they are: the copy of the old login goes through the same programs.
+  const deps = depsOf(opts.deps || opts);
   const surfaces = Array.isArray(opts.surfaces) && opts.surfaces.length ? opts.surfaces.slice() : ['cli', 'ide'];
   const wantCli = surfaces.indexOf('cli') !== -1;
   const wantIde = surfaces.indexOf('ide') !== -1;
@@ -916,7 +935,8 @@ function captureAccount(ctx, opts) {
   }
 
   let email = normalizeEmail(opts.email);
-  if (!email) email = readWhoami(ctx, deps);
+  // null = the caller has asked already and got no answer: not asked twice.
+  if (!email && opts.email === undefined) email = readWhoami(ctx, deps);
   let slug;
   if (opts.name) slug = resolveNamedSlug(ctx, opts.name, email);
   else if (email) slug = autoSlug(ctx, email);
@@ -1077,6 +1097,8 @@ function switchAccount(ctx, target, opts) {
   const liveCli = readCliRaw(ctx, deps);
   // Without the live login in hand there is nothing to go back to: stop before anything is written.
   if (liveCli.held) throw err('Kiro was not switched, nothing was changed: ' + liveCli.held, 'KIRO_HELD');
+  const notHeld = bundle.cli ? notInHand(liveCli) : null;
+  if (notHeld) throw err('Kiro was not switched, nothing was changed: ' + notHeld, 'KIRO_UNREADABLE');
   const liveIde = readIdeRaw(ctx);
   const at = nowIso(ctx, deps);
   const plan = {
@@ -1119,7 +1141,15 @@ function switchAccount(ctx, target, opts) {
         deps: deps,
       });
     } catch (e) {
-      /* non-fatal: the switch is still what the user asked for */
+      // The CLI login is about to be deleted. Without a saved copy it would be gone for good.
+      if (bundle.cli && liveCli.present)
+        throw err(
+          'Kiro was not switched, nothing was changed: the login in place could not be saved first (' +
+            (e && e.message ? e.message : String(e)) +
+            '). Save it with `keyflip kiro capture <name>`, then switch again.',
+          'KIRO_NOT_SAVED',
+        );
+      /* an IDE-only switch leaves the CLI login alone: still what the user asked for */
     }
     bundle = loadBundle(ctx, slug) || bundle;
   }
@@ -1127,17 +1157,19 @@ function switchAccount(ctx, target, opts) {
   const snap = rollbackSnapshot(ctx, bundle, liveCli);
   // Every value that may be written, the old login included, is checked before the first delete.
   if (bundle.cli) {
-    const all = [bundle.cli, snap.cli].filter(Boolean);
-    if (all.some((x) => !fitsStdin(CLI_TOKEN_SVC, x.token) || !fitsStdin(CLI_REG_SVC, x.registration || '')))
+    const acct = {
+      token: itemAccount(ctx, CLI_TOKEN_SVC, deps),
+      registration: itemAccount(ctx, CLI_REG_SVC, deps),
+    };
+    const fits = (x) =>
+      fitsStdin(CLI_TOKEN_SVC, acct.token, x.token) && fitsStdin(CLI_REG_SVC, acct.registration, x.registration || '');
+    if (![bundle.cli, snap.cli].filter(Boolean).every(fits))
       throw err(
         'the Kiro login is too long to be written without showing it on a command line; nothing was changed. ' +
           'Sign in with `kiro-cli user login` instead.',
         'KIRO_TOO_LONG',
       );
-    snap.accounts = {
-      token: itemAccount(ctx, CLI_TOKEN_SVC, deps),
-      registration: itemAccount(ctx, CLI_REG_SVC, deps),
-    };
+    snap.accounts = acct;
   }
   const wrote = [];
   try {
@@ -1288,10 +1320,12 @@ function status(ctx, deps) {
     env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
   deps = depsOf(deps);
   const at = nowIso(ctx, deps);
-  const liveWho = readWhoami(ctx, deps);
+  // kiro-cli reads the login itself to answer who is signed in: the same consent as a read by keyflip.
+  const mayRead = canReadKeychain || ctx.platform !== 'darwin';
+  const liveWho = mayRead ? readWhoami(ctx, deps) : null;
   /** @type {any} */
   let liveCliSummary = null;
-  if (canReadKeychain || ctx.platform !== 'darwin') {
+  if (mayRead) {
     const cli = readCliRaw(ctx, deps);
     liveCliSummary = cli.present ? summaryOfRawCli(cli, at) : null;
   } else if (keychainExists(ctx, CLI_TOKEN_SVC, deps)) {
@@ -1533,6 +1567,7 @@ export {
   captureAccount,
   switchAccount,
   status,
+  running,
   usage,
   latestUsage,
   importLegacy,
