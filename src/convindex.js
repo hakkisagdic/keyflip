@@ -9820,6 +9820,12 @@ const imageRun = _imagevec.run;
 function imageSearch(ctx, query, opts) {
   const o = opts || {};
   const meta = readMeta(ctx);
+  if (!meta) {
+    // With no readable index there is nothing to narrow: a filtered search would name
+    // conversations the caller explicitly excluded, so it names none at all.
+    const filtered = !!o.cwd || !!o.excludeSubagents || !!(o.apps && o.apps.length) || !!o.sinceMs || !!o.account;
+    if (filtered) return _imagevec.search(ctx, query, Object.assign({}, o, { ids: [] }));
+  }
   const ids = meta ? activeSources(ctx, meta, o) : null;
   return _imagevec.search(ctx, query, Object.assign({}, o, { ids: ids }));
 }

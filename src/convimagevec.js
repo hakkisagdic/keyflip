@@ -61,17 +61,8 @@ function modelOf(ctx, opts) {
 //
 // Pictures are the most identifying thing a transcript holds, so the endpoint must be this
 // machine. The check runs before anything is read or sent, in a run, in a search and in MCP.
-function isLoopback(url) {
-  try {
-    const h = new URL(url).hostname;
-    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || h.endsWith('.localhost');
-  } catch {
-    return false;
-  }
-}
-
-// The guard that decides where an image may go is stricter than the display helper above: a name
-// such as x.localhost resolves through DNS like any other subdomain, so it is not "this machine".
+// A name such as x.localhost resolves through DNS like any other subdomain, so it is not "this
+// machine": only the literal loopback names are accepted.
 function isStrictLoopback(url) {
   try {
     const h = new URL(url).hostname.toLowerCase();
@@ -283,6 +274,7 @@ function readRefused(file) {
 // write: it opens the same files read-only and just ignores any tail that has no row.
 function openStore(ctx, space, options) {
   const repair = !!(options && options.repair);
+  const checkOwn = options && (options.checkOwn || null);
   const dir = repair ? ensureDir(space.dir) : space.dir;
   const rowsFile = path.join(dir, 'rows.jsonl');
   const vecFile = path.join(dir, 'vectors.f32');
@@ -322,13 +314,22 @@ function openStore(ctx, space, options) {
     dims: space.dims,
     rowsFile: rowsFile,
     vecFile: vecFile,
+    checkOwn: checkOwn,
     rows: rows,
     refused: readRefused(path.join(dir, 'refused.jsonl')),
     hashes: new Set(rows.map((r) => r.hash)),
   };
 }
 
+function ownedError() {
+  return Object.assign(
+    new Error('another run took over the image-vector store; this run wrote nothing more and stops.'),
+    { code: 'EOWNED' },
+  );
+}
+
 function appendRefused(store, hash, reason, at) {
+  if (store.checkOwn && !store.checkOwn()) throw ownedError();
   const line = JSON.stringify({ hash: hash, reason: reason, at: at }) + '\n';
   appendLine(path.join(store.dir, 'refused.jsonl'), line);
   store.refused.add(hash);
@@ -338,24 +339,45 @@ function globalRefused(ctx) {
   return readRefused(path.join(rootDir(ctx), 'refused.jsonl'));
 }
 
-function appendGlobalRefused(ctx, hash, reason, at) {
+function appendGlobalRefused(ctx, hash, reason, at, checkOwn) {
+  if (checkOwn && !checkOwn()) throw ownedError();
   ensureDir(rootDir(ctx));
   appendLine(path.join(rootDir(ctx), 'refused.jsonl'), JSON.stringify({ hash: hash, reason: reason, at: at }) + '\n');
 }
 
 function appendLine(file, line) {
+  const buf = Buffer.from(line, 'utf8');
+  let oldSize = 0;
+  try {
+    oldSize = fs.statSync(file).size;
+  } catch {
+    oldSize = 0;
+  }
   const fd = fs.openSync(file, 'a', 0o600);
   try {
-    fs.writeSync(fd, line);
+    const written = fs.writeSync(fd, buf, 0, buf.length, oldSize);
+    if (written !== buf.length)
+      throw Object.assign(
+        new Error('short write to ' + path.basename(file) + ' (' + written + ' of ' + buf.length + ' bytes)'),
+        { code: 'ESHORTWRITE' },
+      );
     fs.fsyncSync(fd);
+  } catch (e) {
+    truncateTo(file, oldSize);
+    throw e;
   } finally {
-    fs.closeSync(fd);
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* already closed */
+    }
   }
 }
 
 // Vector first (fsynced), then its line. The order is what makes a crash repairable. A short or
 // failed write rolls the file back to the size it had, so no half row survives to shift the next.
 function appendVector(store, hash, ext, vec, at, onBeforeLine) {
+  if (store.checkOwn && !store.checkOwn()) throw ownedError();
   const rowBytes = store.dims * 4;
   const buf = Buffer.alloc(rowBytes);
   for (let i = 0; i < store.dims; i++) buf.writeFloatLE(vec[i], i * 4);
@@ -365,6 +387,11 @@ function appendVector(store, hash, ext, vec, at, onBeforeLine) {
   } catch {
     oldSize = 0;
   }
+  // Bytes past our last row come from a run that lost this lock: cut them, or our vector shifts.
+  const expected = store.rows.length * rowBytes;
+  if (oldSize < expected) throw new Error('the vector file is shorter than its rows');
+  truncateTo(store.vecFile, expected);
+  oldSize = expected;
   const vfd = fs.openSync(store.vecFile, 'a', 0o600);
   try {
     const written = fs.writeSync(vfd, buf, 0, buf.length, oldSize);
@@ -384,6 +411,9 @@ function appendVector(store, hash, ext, vec, at, onBeforeLine) {
     }
   }
   if (typeof onBeforeLine === 'function') onBeforeLine(store);
+  // The lock may have been taken over while the vector was written: check again before the line.
+  // The files are the other run's now, so nothing is cut here; it cuts our extra vector itself.
+  if (store.checkOwn && !store.checkOwn()) throw ownedError();
   const line = JSON.stringify({ n: store.rows.length, hash: hash, ext: ext, at: at }) + '\n';
   try {
     appendLine(store.rowsFile, line);
@@ -454,10 +484,33 @@ function reclaimDeadLock(file, expectedRaw) {
   }
 }
 
+// A lock is refreshed by its owner at least once a minute; one that has not moved for this long is
+// dead even when its process number still belongs to some program after a machine restart.
+const LOCK_STALE_MS = 10 * 60 * 1000;
+const LOCK_REFRESH_MS = 60 * 1000;
+
 function acquireLock(ctx) {
   ensureDir(rootDir(ctx));
   const file = lockPath(ctx);
   const token = lockToken();
+  function owns() {
+    try {
+      const cur = readJson(file);
+      return !!cur && cur.token === token;
+    } catch {
+      return false;
+    }
+  }
+  function touch() {
+    if (!owns()) return false;
+    try {
+      const now = new Date();
+      fs.utimesSync(file, now, now);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const fd = fs.openSync(file, 'wx', 0o600);
@@ -472,6 +525,10 @@ function acquireLock(ctx) {
         return { ok: false, pid: mine && Number.isInteger(mine.pid) ? mine.pid : null };
       return {
         ok: true,
+        file: file,
+        token: token,
+        owns: owns,
+        touch: touch,
         release: function () {
           try {
             const cur = readJson(file);
@@ -495,7 +552,16 @@ function acquireLock(ctx) {
       } catch {
         cur = null;
       }
-      if (cur && Number.isInteger(cur.pid) && pidAlive(cur.pid)) return { ok: false, pid: cur.pid };
+      if (cur && Number.isInteger(cur.pid) && pidAlive(cur.pid)) {
+        let mtimeMs = null;
+        try {
+          mtimeMs = fs.statSync(file).mtimeMs;
+        } catch {
+          mtimeMs = null;
+        }
+        if (mtimeMs != null && Date.now() - mtimeMs < LOCK_STALE_MS) return { ok: false, pid: cur.pid };
+        // A live number with an 11-minute-old file is a stale lock from before a restart: reclaim it.
+      }
       if (raw != null) reclaimDeadLock(file, raw);
     }
   }
@@ -512,6 +578,8 @@ function postJson(url, body, timeoutMs) {
       return reject(new Error('image embedding URL is not a valid URL'));
     }
     const lib = u.protocol === 'https:' ? https : http;
+    // URL keeps the brackets around an IPv6 literal; the request layer resolves the bare address.
+    const hostname = u.hostname.replace(/^\[(.*)\]$/, '$1');
     const payload = JSON.stringify(body);
     // An explicit agent keeps the picture on this machine: with NODE_USE_ENV_PROXY=1 Node would
     // otherwise hand a request without an agent to HTTP_PROXY, image bytes and all.
@@ -520,7 +588,7 @@ function postJson(url, body, timeoutMs) {
     const req = lib.request(
       {
         protocol: u.protocol,
-        hostname: u.hostname,
+        hostname: hostname,
         port: u.port || undefined,
         path: (u.pathname || '/') + (u.search || ''),
         method: 'POST',
@@ -612,7 +680,9 @@ function oneEmbedding(res, dims) {
       { serverFault: true },
     );
   const one = res.embeddings[0];
-  if (dims && Array.isArray(one) && one.length !== dims)
+  if (!Array.isArray(one) || !one.length)
+    throw Object.assign(new Error('answer did not hold one usable embedding'), { serverFault: true });
+  if (dims && one.length !== dims)
     throw Object.assign(new Error('embedding has ' + one.length + ' dimensions, the store has ' + dims), {
       serverFault: true,
     });
@@ -621,8 +691,19 @@ function oneEmbedding(res, dims) {
 
 async function requestWithRetries(post, url, body, opts) {
   const tries = opts.retries == null ? 3 : Math.max(1, opts.retries);
+  const remainder = () => {
+    if (opts.stopReason) return opts.stopReason();
+    return opts.isStopped && opts.isStopped() ? 'stop' : null;
+  };
+  const sleeper = opts.sleep || sleep;
   let last = null;
   for (let i = 0; i < tries; i++) {
+    // A pause, hold file, signal or time budget that arrives before a retry ends the run here: the
+    // loop must not send another request on behalf of an image that is still pending.
+    if (i > 0) {
+      const why = remainder();
+      if (why) return { ok: false, stopped: true, reason: why };
+    }
     try {
       return { ok: true, res: await post(url, body, opts.timeoutMs || TIMEOUT_MS) };
     } catch (e) {
@@ -630,7 +711,17 @@ async function requestWithRetries(post, url, body, opts) {
       if (e && (e.status === 400 || e.status === 413))
         return { ok: false, refused: true, reason: 'server-rejected (' + e.status + ')' };
       if (!isRetryable(e)) return { ok: false, fatal: true, error: e };
-      if (i + 1 < tries && !(opts.isStopped && opts.isStopped())) await (opts.sleep || sleep)(1500 * (i + 1));
+      if (i + 1 < tries) {
+        // Sleep in the same short pieces as the rest of the run so a stop ends the wait at once.
+        let left = 1500 * (i + 1);
+        while (left > 0) {
+          const why = remainder();
+          if (why) return { ok: false, stopped: true, reason: why };
+          const step = Math.min(left, REST_CHUNK_MS);
+          await sleeper(step);
+          left -= step;
+        }
+      }
     }
   }
   return { ok: false, fatal: true, error: last };
@@ -845,9 +936,29 @@ async function run(ctx, opts) {
   if (!gate.ok) {
     return { ok: true, busy: true, busyPid: gate.pid, embedded: 0, refused: 0, requests: 0, stored: 0, waiting: 0 };
   }
+  const refreshMs = opts.lockRefreshMs > 0 ? opts.lockRefreshMs : LOCK_REFRESH_MS;
+  let heartbeat = null;
   try {
-    return await runLocked(ctx, Object.assign({}, opts, { url: url, model: model }));
+    heartbeat = setInterval(function () {
+      gate.touch();
+    }, refreshMs);
+    if (heartbeat.unref) heartbeat.unref();
+  } catch {
+    /* no timer available: the run still owns and releases the lock itself */
+  }
+  try {
+    return await runLocked(
+      ctx,
+      Object.assign({}, opts, {
+        url: url,
+        model: model,
+        checkOwn: function () {
+          return gate.owns();
+        },
+      }),
+    );
   } finally {
+    if (heartbeat) clearInterval(heartbeat);
     gate.release();
   }
 }
@@ -871,8 +982,9 @@ async function runLocked(ctx, opts) {
 
   const imageDir = _images.storeDir(ctx.configDir);
   const stored = _images.storeList(imageDir).sort((a, b) => b.mtimeMs - a.mtimeMs || (a.hash < b.hash ? 1 : -1));
+  const checkOwn = typeof opts.checkOwn === 'function' ? opts.checkOwn : null;
   let space = resolveSpace(ctx, opts.model, 0);
-  let store = space ? openStore(ctx, space, { repair: true }) : null;
+  let store = space ? openStore(ctx, space, { repair: true, checkOwn: checkOwn }) : null;
 
   const globalRef = globalRefused(ctx);
   const pending = [];
@@ -904,10 +1016,31 @@ async function runLocked(ctx, opts) {
     dims: store ? store.dims : 0,
   };
 
+  let lockLost = false;
+  function lockTakenOver() {
+    if (lockLost) return;
+    lockLost = true;
+    fatal(
+      'lock',
+      'another run took over the image-vector store; this run wrote nothing more and stops. Retry when the other run finishes.',
+    );
+  }
   function recordRefusal(hash, reason) {
-    report.refused++;
-    if (store) appendRefused(store, hash, reason, new Date().toISOString());
-    else appendGlobalRefused(ctx, hash, reason, new Date().toISOString());
+    if (checkOwn && !checkOwn()) {
+      lockTakenOver();
+      return;
+    }
+    try {
+      if (store) appendRefused(store, hash, reason, new Date().toISOString());
+      else appendGlobalRefused(ctx, hash, reason, new Date().toISOString(), checkOwn);
+      report.refused++;
+    } catch (e) {
+      if (e && e.code === 'EOWNED') {
+        lockTakenOver();
+        return;
+      }
+      throw e;
+    }
   }
 
   if (!work.length) {
@@ -921,7 +1054,8 @@ async function runLocked(ctx, opts) {
 
   function stopReason() {
     if (guard.signalled) return 'signal';
-    if (opts.pauseCheck && opts.pauseCheck()) return 'pause';
+    // Hold files come before the pause switch: the CLI's pause check also looks at them, and the
+    // operator needs the file's own name rather than the generic "pause".
     for (const f of holdFiles) {
       try {
         if (fs.existsSync(f)) return 'hold-file ' + f;
@@ -929,6 +1063,7 @@ async function runLocked(ctx, opts) {
         /* ignore */
       }
     }
+    if (opts.pauseCheck && opts.pauseCheck()) return 'pause';
     if (opts.isStopped && opts.isStopped()) return 'stop';
     if (maxRunMs && clock() - startedAt >= maxRunMs) return 'max-run';
     return null;
@@ -962,11 +1097,16 @@ async function runLocked(ctx, opts) {
     report.reason = reason;
     report.error = error;
     report.stopped = 'error';
+    // A run that ends in a fault marks nothing: the deferred lists are dropped, not flushed. A
+    // later good answer, another finding about the image, or a normal end writes them instead.
+    badStreak = [];
+    httpStreak = [];
   }
   const START_HINT =
     '. Start the Qwen3-VL server with: python3 contrib/qwen3-vl/server.py (or set conv.imageEmbedUrl to its loopback address).';
 
   for (const img of work) {
+    if (lockLost) break;
     const why = stopReason();
     if (why) {
       report.stopped = why;
@@ -1021,6 +1161,7 @@ async function runLocked(ctx, opts) {
         retries: opts.retries,
         timeoutMs: opts.timeoutMs,
         sleep: opts.sleep,
+        stopReason: stopReason,
         isStopped: function () {
           return !!stopReason();
         },
@@ -1029,6 +1170,10 @@ async function runLocked(ctx, opts) {
     const workMs = Math.max(0, clock() - t0);
     report.workMs += workMs;
     if (!ans.ok) {
+      if (ans.stopped) {
+        report.stopped = ans.reason;
+        break;
+      }
       if (ans.refused) {
         httpStreak.push({ hash: img.hash, reason: ans.reason });
         if (httpStreak.length >= HTTP_STREAK) {
@@ -1070,9 +1215,10 @@ async function runLocked(ctx, opts) {
       continue;
     }
     settle();
+    if (lockLost) break;
     if (!store) {
       space = resolveSpace(ctx, opts.model, vec.length);
-      store = openStore(ctx, space, { repair: true });
+      store = openStore(ctx, space, { repair: true, checkOwn: checkOwn });
       report.space = store.dir;
       report.dims = store.dims;
       if (store.hashes.has(img.hash)) continue;
@@ -1080,6 +1226,10 @@ async function runLocked(ctx, opts) {
     try {
       appendVector(store, img.hash, img.ext, vec, new Date().toISOString(), opts.onBeforeLine);
     } catch (e) {
+      if (e && e.code === 'EOWNED') {
+        lockTakenOver();
+        break;
+      }
       fatal(
         'write',
         'could not write the image vector: ' +
@@ -1106,7 +1256,8 @@ async function runLocked(ctx, opts) {
   report.waiting = Math.max(0, report.waiting - report.embedded - report.refused - report.skipped);
   report.finishedAt = new Date().toISOString();
   report.secondsPerImage = report.embedded > 0 ? Math.round(report.workMs / report.embedded / 10) / 100 : null;
-  saveLastRun(ctx, report);
+  // Another run owns the store now: do not overwrite the shared last-run file it is keeping.
+  if (!lockLost) saveLastRun(ctx, report);
   guard.remove();
   return report;
 }
@@ -1122,9 +1273,11 @@ async function embedQuery(ctx, opts, query) {
   );
   if (!ans.ok) {
     const e = new Error(
-      ans.refused
-        ? 'image embedding server rejected the query (' + ans.reason + ')'
-        : 'image embedding server failed: ' + ((ans.error && ans.error.message) || 'unknown'),
+      ans.stopped
+        ? 'image search stopped before the query was embedded (' + ans.reason + ')'
+        : ans.refused
+          ? 'image embedding server rejected the query (' + ans.reason + ')'
+          : 'image embedding server failed: ' + ((ans.error && ans.error.message) || 'unknown'),
     );
     e.code = 'EIMAGESERVER';
     throw e;
@@ -1255,5 +1408,4 @@ export {
   rootDir,
   refsPath,
   validateUrl,
-  isLoopback,
 };

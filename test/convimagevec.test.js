@@ -150,9 +150,6 @@ test('K2: a non-loopback URL is refused before any read or request (run, search,
     return t.name === 'keyflip_conv_search';
   });
   await assert.rejects(tool.run(ctx, { query: 'a red barn', images: true }), /must be loopback/);
-  assert.ok(iv.isLoopback('http://[::1]:11435/api/embed'));
-  assert.ok(iv.isLoopback('http://foo.localhost:11435/api/embed'));
-  assert.ok(!iv.isLoopback('http://127.0.0.1.example.test/api/embed'));
 });
 
 test('K3: a crash between vector and line is repaired, not duplicated', async function () {
@@ -226,7 +223,7 @@ test('K4b: SIGTERM lets the request finish, saves state and exits 0', async func
     [
       'import * as iv from ' + JSON.stringify(path.join(__dirname, '..', 'src', 'convimagevec.js')) + ';',
       'const ctx = ' + JSON.stringify(ctx) + ';',
-      'await iv.run(ctx, { post: async function () { await new Promise(function (r) { setTimeout(r, 500); }); return { embeddings: [[1,0,0,0]] }; }, duty: 100, sleep: async function () {} });',
+      'await iv.run(ctx, { post: async function () { await new Promise(function (r) { setTimeout(r, 1500); }); return { embeddings: [[1,0,0,0]] }; }, duty: 100, sleep: async function () {} });',
       'process.exit(0);',
     ].join('\n'),
   );
@@ -234,7 +231,7 @@ test('K4b: SIGTERM lets the request finish, saves state and exits 0', async func
   const code = await new Promise(function (resolve) {
     setTimeout(function () {
       child.kill('SIGTERM');
-    }, 250);
+    }, 900);
     child.on('exit', function (c) {
       resolve(c);
     });
@@ -556,7 +553,8 @@ function fakeEmbedServer(responder) {
       res.end(JSON.stringify(out));
     });
   });
-  return new Promise(function (resolve) {
+  return new Promise(function (resolve, reject) {
+    srv.on('error', reject);
     srv.listen(0, '127.0.0.1', function () {
       resolve({
         url: 'http://127.0.0.1:' + srv.address().port + '/api/embed',
@@ -774,7 +772,6 @@ test('R2-K3: image bytes bypass env proxies and only strict loopback is accepted
   assert.throws(function () {
     iv.validateUrl('http://x.localhost:11435/api/embed');
   }, /must be loopback/);
-  assert.ok(iv.isLoopback('http://foo.localhost:11435/api/embed'), 'the lenient helper is unchanged');
   assert.ok(a.hash);
 });
 
@@ -837,15 +834,21 @@ test('R2-K4c: SIGTERM during a long rest exits 0 within 2 s', async function () 
     [
       'import * as iv from ' + JSON.stringify(IV_PATH) + ';',
       'const ctx = ' + JSON.stringify({ home: ctx.home, configDir: ctx.configDir }) + ';',
-      'await iv.run(ctx, { post: async function () { await new Promise(function (r) { setTimeout(r, 60); }); return { embeddings: [[1,0,0,0]] }; }, duty: 1, stopOnSignal: true });',
+      'const post = async function () { await new Promise(function (r) { setTimeout(r, 60); }); return { embeddings: [[1,0,0,0]] }; };',
+      "await iv.run(ctx, { post: post, duty: 1, stopOnSignal: true, onBeforeLine: function () { process.stdout.write('vector'); } });",
       'process.exit(0);',
     ].join('\n'),
   );
-  const t0 = Date.now();
-  const child = spawn(process.execPath, [script], { stdio: 'ignore', env: cliEnv(ctx) });
-  setTimeout(function () {
-    child.kill('SIGTERM');
-  }, 400);
+  // The signal goes out once the first vector is written, so the rest (about 6 s) has begun and a
+  // slow start of the child on a loaded machine does not matter.
+  const child = spawn(process.execPath, [script], { stdio: ['ignore', 'pipe', 'ignore'], env: cliEnv(ctx) });
+  let t0 = 0;
+  child.stdout.once('data', function () {
+    setTimeout(function () {
+      t0 = Date.now();
+      child.kill('SIGTERM');
+    }, 100);
+  });
   const code = await new Promise(function (resolve) {
     child.on('exit', resolve);
   });
@@ -1233,4 +1236,406 @@ test('R2-K10: status, last run and the lock survive a retry, an idle run and a r
   });
   assert.strictEqual(ran.length, 1, 'exactly one process took the dead lock');
   assert.strictEqual(iv.status(ctx3).embedded, 1);
+});
+
+// ---- round 3: the eight small gaps left after round 2 --------------------------------------
+function lockFileOf(ctx) {
+  return path.join(ctx.configDir, 'conv-index', 'image-vectors', 'run.lock');
+}
+function refusedOf(space) {
+  const file = path.join(space.dir, 'refused.jsonl');
+  return fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0);
+}
+async function seededCtx(seedPng) {
+  const ctx = ctxOf();
+  putImage(ctx, seedPng || png(900, 910));
+  await iv.run(ctx, { post: server().post, duty: 100, sleep: async function () {} });
+  return ctx;
+}
+
+test('R3-K1: a pause during the retries sends nothing more', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(920, 930));
+  let calls = 0;
+  let paused = false;
+  const r = await iv.run(ctx, {
+    post: async function () {
+      calls++;
+      paused = true;
+      throw Object.assign(new Error('connect'), { code: 'ECONNREFUSED' });
+    },
+    retries: 3,
+    duty: 100,
+    sleep: async function () {},
+    pauseCheck: function () {
+      return paused;
+    },
+  });
+  assert.strictEqual(calls, 1, 'no request after the pause');
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.stopped, 'pause');
+  assert.strictEqual(r.embedded, 0);
+  assert.strictEqual(iv.status(ctx).embedded, 0, 'the image stays pending');
+});
+
+test('R3-K1b: a hold file during the retries stops and names the file', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(940, 950));
+  const hold = path.join(ctx.home, 'hold-me');
+  let calls = 0;
+  const r = await iv.run(ctx, {
+    post: async function () {
+      calls++;
+      fs.writeFileSync(hold, '');
+      throw Object.assign(new Error('connect'), { code: 'ECONNREFUSED' });
+    },
+    retries: 3,
+    duty: 100,
+    sleep: async function () {},
+    holdFiles: [hold],
+  });
+  assert.strictEqual(calls, 1, 'no request after the hold file appeared');
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.stopped, 'hold-file ' + hold);
+  assert.strictEqual(r.embedded, 0);
+});
+
+test('R3-K2: four HTTP 400 then a refused connection marks nothing', async function () {
+  const ctx = await seededCtx(png(960, 970));
+  const space = spaceOf(ctx);
+  for (let i = 0; i < 5; i++) putImage(ctx, png(980 + i, 985 + i));
+  const before = refusedOf(space);
+  let n = 0;
+  const r = await iv.run(ctx, {
+    post: async function () {
+      n++;
+      if (n <= 4) throw Object.assign(new Error('rejected'), { status: 400 });
+      throw Object.assign(new Error('connect'), { code: 'ECONNREFUSED' });
+    },
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r.ok, false);
+  assert.deepStrictEqual(refusedOf(space), before, 'the deferred four are dropped on a fault');
+});
+
+test('R3-K2b: alternating HTTP 400 and zero vectors ends the run and marks nothing', async function () {
+  const ctx = await seededCtx(png(990, 1000));
+  const space = spaceOf(ctx);
+  for (let i = 0; i < 9; i++) putImage(ctx, png(1010 + i, 1020 + i));
+  const before = refusedOf(space);
+  let n = 0;
+  const r = await iv.run(ctx, {
+    post: async function () {
+      n++;
+      if (n % 2 === 1) throw Object.assign(new Error('rejected'), { status: 400 });
+      return { embeddings: [[0, 0, 0, 0]] };
+    },
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r.ok, false);
+  assert.deepStrictEqual(refusedOf(space), before, 'nothing is marked when the run ends in a fault');
+});
+
+test('R3-K2c: one HTTP 400 before a good answer, and one as the last image, are still marked', async function () {
+  const ctx = await seededCtx(png(1030, 1040));
+  for (let i = 0; i < 4; i++) putImage(ctx, png(1050 + i, 1060 + i));
+  let n = 0;
+  const r = await iv.run(ctx, {
+    post: async function (url, body) {
+      n++;
+      if (n === 1) throw Object.assign(new Error('rejected'), { status: 400 });
+      const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+      return { embeddings: [vecOf(h)] };
+    },
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r.ok, true);
+  assert.ok(r.refused >= 1, 'the first 400 is flushed by the good answer');
+  assert.strictEqual(r.embedded, 3);
+
+  const ctx2 = ctxOf();
+  putImage(ctx2, png(1070, 1080));
+  const r2 = await iv.run(ctx2, {
+    post: async function () {
+      throw Object.assign(new Error('rejected'), { status: 400 });
+    },
+    duty: 100,
+    sleep: async function () {},
+  });
+  assert.strictEqual(r2.ok, true);
+  assert.strictEqual(r2.refused, 1, 'a single 400 as the last image is marked');
+});
+
+test('R3-K3: a missing, non-array or empty embedding is a server fault with and without a store', async function () {
+  const bads = [{ embeddings: [null] }, { embeddings: [[]] }, { embeddings: [] }];
+  for (const bad of bads) {
+    const noStore = ctxOf();
+    putImage(noStore, png(1090, 1100));
+    const r1 = await iv.run(noStore, {
+      post: async function () {
+        return bad;
+      },
+      duty: 100,
+      sleep: async function () {},
+    });
+    assert.strictEqual(r1.ok, false, 'no store: ' + JSON.stringify(bad));
+    assert.strictEqual(r1.embedded, 0);
+
+    const withStore = await seededCtx(png(1110, 1120));
+    const space = spaceOf(withStore);
+    const rowsBefore = rowsOf(space).length;
+    const refusedBefore = refusedOf(space);
+    putImage(withStore, png(1130, 1140));
+    const r2 = await iv.run(withStore, {
+      post: async function () {
+        return bad;
+      },
+      duty: 100,
+      sleep: async function () {},
+    });
+    assert.strictEqual(r2.ok, false, 'with store: ' + JSON.stringify(bad));
+    assert.strictEqual(rowsOf(space).length, rowsBefore, 'no row is added');
+    assert.deepStrictEqual(refusedOf(space), refusedBefore, 'nothing is marked as refused');
+  }
+});
+
+test('R3-K4: an IPv6 address reaches the request without its brackets', async function () {
+  // The request is handed on to a server on 127.0.0.1, so this runs on a machine without ::1 too.
+  const srv = await fakeEmbedServer(function (body) {
+    if (typeof body.input[0] === 'string') return { embeddings: [[1, 0, 0, 0]] };
+    const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+    return { embeddings: [vecOf(h)] };
+  });
+  const url = srv.url.replace('127.0.0.1', '[::1]');
+  const orig = http.request;
+  const hosts = [];
+  http.request = function (o, cb) {
+    hosts.push(o.hostname);
+    return orig.call(http, Object.assign({}, o, { hostname: '127.0.0.1' }), cb);
+  };
+  try {
+    const ctx = ctxOf();
+    const a = putImage(ctx, png(1150, 1160));
+    metaWith(ctx, [{ id: 'conv-six', chunks: [{ text: 'x', images: [{ hash: a.hash, mediaType: 'image/png' }] }] }]);
+    const r = await iv.run(ctx, { embedUrl: url, duty: 100, sleep: async function () {} });
+    assert.strictEqual(r.embedded, 1, String(r.error));
+    const s = await iv.search(ctx, 'x', { embedUrl: url });
+    assert.strictEqual(s.hits[0].hash, a.hash);
+    assert.deepStrictEqual(hosts, ['::1', '::1']);
+  } finally {
+    http.request = orig;
+    await srv.close();
+  }
+});
+
+test('R3-K5: a hold file is named; the pause switch says pause', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(1170, 1180));
+  const srv = await fakeEmbedServer(function () {
+    return { embeddings: [[1, 0, 0, 0]] };
+  });
+  config.set(ctx, 'conv.imageEmbedUrl', srv.url);
+  const hold = path.join(ctx.home, 'hold-images');
+  fs.writeFileSync(hold, '');
+  const r1 = await runCli(ctx, ['conv', 'index', '--embed-images', '--hold-file', hold]);
+  assert.strictEqual(r1.code, 0);
+  assert.match(r1.out + r1.err, /hold-file/);
+  assert.ok((r1.out + r1.err).indexOf(hold) !== -1, 'the stop reason names the file');
+  const pause = path.join(ctx.configDir, 'conv-index', 'embed.pause');
+  fs.mkdirSync(path.dirname(pause), { recursive: true });
+  fs.writeFileSync(pause, '{}');
+  const r2 = await runCli(ctx, ['conv', 'index', '--embed-images']);
+  await srv.close();
+  assert.strictEqual(r2.code, 0);
+  assert.match(r2.out + r2.err, /stopped: pause/);
+});
+
+test('R3-K6: a short line write rolls both files back and ends the run', async function () {
+  const ctx = ctxOf();
+  const a = putImage(ctx, png(1190, 1200));
+  const orig = fs.writeSync;
+  let armed = true;
+  fs.writeSync = function () {
+    const data = arguments[1];
+    const isRowLine =
+      (typeof data === 'string' && data.indexOf('"n":') !== -1) || (Buffer.isBuffer(data) && data.includes('"n":'));
+    if (armed && isRowLine) {
+      armed = false;
+      return 5;
+    }
+    return orig.apply(fs, arguments);
+  };
+  try {
+    const r = await iv.run(ctx, { post: server().post, duty: 100, sleep: async function () {} });
+    assert.strictEqual(r.ok, false, 'the short line write ends the run');
+    assert.match(String(r.error), /short|write/i);
+  } finally {
+    fs.writeSync = orig;
+  }
+  const space = spaceOf(ctx);
+  const vecFile = path.join(space.dir, 'vectors.f32');
+  const rowsFile = path.join(space.dir, 'rows.jsonl');
+  assert.strictEqual(fs.existsSync(vecFile) ? fs.statSync(vecFile).size : 0, 0, 'the vector was rolled back');
+  assert.strictEqual(fs.existsSync(rowsFile) ? fs.statSync(rowsFile).size : 0, 0, 'the half line was cut');
+  const r2 = await iv.run(ctx, { post: server().post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r2.embedded, 1, 'the next run embeds the image');
+  assert.ok(a.hash);
+});
+
+test('R3-K7: a stale live lock is taken over, a fresh one is busy, a replaced lock stops writes', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(1210, 1220));
+  const lock = lockFileOf(ctx);
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'foreign', at: '2026-01-01T00:00:00.000Z' }));
+  const old = new Date(Date.now() - 11 * 60 * 1000);
+  fs.utimesSync(lock, old, old);
+  const r = await iv.run(ctx, { post: server().post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r.busy, false);
+  assert.strictEqual(r.embedded, 1, 'an 11-minute-old lock is dead even with a live pid');
+
+  const ctx2 = ctxOf();
+  putImage(ctx2, png(1230, 1240));
+  const lock2 = lockFileOf(ctx2);
+  fs.mkdirSync(path.dirname(lock2), { recursive: true });
+  fs.writeFileSync(lock2, JSON.stringify({ pid: process.pid, token: 'fresh', at: new Date().toISOString() }));
+  const busy = await iv.run(ctx2, { post: server().post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(busy.busy, true, 'a fresh lock with a live pid is busy');
+  assert.strictEqual(busy.busyPid, process.pid);
+  fs.rmSync(lock2, { force: true });
+
+  const ctx3 = ctxOf();
+  for (let i = 0; i < 2; i++) putImage(ctx3, png(1250 + i, 1260 + i));
+  const lock3 = lockFileOf(ctx3);
+  let swapped = false;
+  const r3 = await iv.run(ctx3, {
+    post: server().post,
+    duty: 100,
+    sleep: async function () {},
+    onBeforeLine: function () {
+      if (swapped) return;
+      swapped = true;
+      fs.writeFileSync(lock3, JSON.stringify({ pid: process.pid, token: 'intruder', at: new Date().toISOString() }));
+    },
+  });
+  assert.strictEqual(r3.ok, false, 'a run that lost its lock stops');
+  assert.match(String(r3.error), /took over|another run|lock/i);
+  const space = spaceOf(ctx3);
+  const rowsFile = path.join(space.dir, 'rows.jsonl');
+  assert.strictEqual(fs.existsSync(rowsFile) ? fs.readFileSync(rowsFile, 'utf8').trim() : '', '', 'no row was written');
+  fs.rmSync(lock3, { force: true });
+  const r4 = await iv.run(ctx3, { post: server().post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r4.embedded, 2, 'the next run embeds both images');
+  assert.strictEqual(fs.statSync(path.join(space.dir, 'vectors.f32')).size, 2 * 4 * 4, 'the extra vector was cut');
+});
+
+test('R3-K7c: a run that lost its lock cuts nothing; the new run cuts what the old one left', async function () {
+  const ctx = ctxOf();
+  for (let i = 0; i < 3; i++) putImage(ctx, png(1310 + i, 1320 + i));
+  const post = async function (u, body) {
+    const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+    return { embeddings: [[parseInt(h.slice(0, 4), 16) + 1, parseInt(h.slice(4, 8), 16) + 1, 1, 1]] };
+  };
+  const opts = { post: post, duty: 100, sleep: async function () {}, stopOnSignal: false };
+  let late = null;
+  let lateSize = -1;
+  let calls = 0;
+  // The first run stops after its vector. The second takes the old lock and has written one row
+  // when the first one wakes up; then the second goes on.
+  const first = iv.run(
+    ctx,
+    Object.assign({}, opts, {
+      onBeforeLine: function (store) {
+        const lock = lockFileOf(ctx);
+        fs.rmSync(lock, { force: true });
+        const second = iv.run(
+          ctx,
+          Object.assign({}, opts, {
+            post: async function (u, body) {
+              calls++;
+              if (calls === 2) {
+                late = await first;
+                lateSize = fs.statSync(store.vecFile).size;
+                fs.appendFileSync(store.vecFile, Buffer.alloc(16, 7)); // a vector the old run wrote too late
+              }
+              return post(u, body);
+            },
+          }),
+        );
+        ctx.second = second;
+      },
+    }),
+  );
+  await first;
+  const r2 = await ctx.second;
+  assert.strictEqual(late.ok, false);
+  assert.strictEqual(late.reason, 'lock');
+  assert.strictEqual(lateSize, 16, "the second run's vector is still there");
+  assert.strictEqual(r2.embedded, 3);
+  const space = spaceOf(ctx);
+  const raw = fs.readFileSync(path.join(space.dir, 'vectors.f32'));
+  const rows = rowsOf(space);
+  assert.strictEqual(raw.length, rows.length * 16);
+  rows.forEach(function (row, i) {
+    const want = [parseInt(row.hash.slice(0, 4), 16) + 1, parseInt(row.hash.slice(4, 8), 16) + 1];
+    const got = raw.readFloatLE(i * 16) / raw.readFloatLE(i * 16 + 4);
+    assert.ok(Math.abs(got / (want[0] / want[1]) - 1) < 1e-3, 'row ' + i + ' holds its own vector');
+  });
+});
+
+test('R3-K7b: the run refreshes its lock while it works and rests', async function () {
+  const ctx = ctxOf();
+  for (let i = 0; i < 2; i++) putImage(ctx, png(1270 + i, 1280 + i));
+  const lock = lockFileOf(ctx);
+  const seen = [];
+  const t0 = Date.now();
+  await iv.run(ctx, {
+    post: async function () {
+      await new Promise(function (r) {
+        setTimeout(r, 40);
+      });
+      return { embeddings: [[1, 0, 0, 0]] };
+    },
+    duty: 50,
+    lockRefreshMs: 10,
+    sleep: function (ms) {
+      return new Promise(function (r) {
+        setTimeout(r, ms);
+      });
+    },
+    onBeforeLine: function () {
+      try {
+        seen.push(fs.statSync(lock).mtimeMs);
+      } catch {
+        /* gone */
+      }
+    },
+  });
+  assert.ok(seen.length >= 2);
+  assert.ok(Math.max.apply(null, seen) > t0 + 10, 'the lock was refreshed during the run');
+});
+
+test('R3-K8: an unreadable index with a filter names no conversation', async function () {
+  const ctx = ctxOf();
+  const a = putImage(ctx, png(1290, 1300));
+  metaWith(ctx, [
+    {
+      id: 'conv-one',
+      app: 'claude',
+      cwd: '/work/proj-a',
+      chunks: [{ text: 'x', images: [{ hash: a.hash, mediaType: 'image/png' }] }],
+    },
+  ]);
+  const s = server();
+  await iv.run(ctx, { post: s.post, duty: 100, sleep: async function () {} });
+  const metaFile = path.join(ctx.configDir, 'conv-index', 'meta.json');
+  const newer = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  newer.schemaVersion = 999; // written by another version: the text index cannot read it
+  fs.writeFileSync(metaFile, JSON.stringify(newer));
+  const r = await convindex.imageSearch(ctx, 'x', { post: s.post, cwd: 'proj-b' });
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(r.hits || [], [], 'no conversation is named without a readable index');
 });
