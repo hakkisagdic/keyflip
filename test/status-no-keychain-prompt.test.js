@@ -359,6 +359,31 @@ test('toolswitch.tick default on darwin makes no security -w/-i or kfkc read, re
   }
 });
 
+test('toolswitch.tick asks nobody who is signed in when only the call says it is a Mac', async function () {
+  const prevPrompt = process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+  delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+  try {
+    const nowMs = Date.parse('2026-12-11T12:00:00.000Z');
+    const ctx = makeCtx({ platform: 'darwin' });
+    seedKiroAndAgy(ctx, nowMs);
+    delete ctx.platform;
+    const started = [];
+    const run = function (cmd) {
+      started.push(path.basename(cmd));
+      return { code: 1, stdout: '', stderr: '' };
+    };
+    const rows = [{ tool: 'kiro', used: 100, ageSeconds: 30, pool: 'credits', source: 'live' }];
+    const out = await toolswitch.tick(ctx, { nowMs, rows, tools: ['kiro'], run, platform: 'darwin' });
+    assert.strictEqual(out[0].state, 'keychain-skipped');
+    assert.deepStrictEqual(
+      started.filter((c) => c !== 'pgrep'),
+      [],
+    );
+  } finally {
+    if (prevPrompt !== undefined) process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT = prevPrompt;
+  }
+});
+
 test('toolswitch.tick on darwin WITH explicit consent performs kiro and antigravity switches', async function () {
   const prevPrompt = process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
   delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;

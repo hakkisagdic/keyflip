@@ -79,6 +79,7 @@ async function realAdapter(ctx, tool, opts) {
       requiresKeychainConsent: true,
       accounts: () => kiro.listAccounts(ctx).map((a) => ({ slug: a.name, email: a.email })),
       active: () => {
+        if (!hasKeychainConsent(ctx, opts)) return null;
         const st = kiro.status(ctx, kiroDeps);
         const email = st && st.live && st.live.email;
         const a = kiro.listAccounts(ctx).filter((x) => email && x.email === email)[0];

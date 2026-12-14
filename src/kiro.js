@@ -695,7 +695,24 @@ function notInHand(cli) {
   if (!cli.present)
     return 'the Kiro login in place could not be read (is the Keychain locked, or was the read refused?)';
   if (cli.registrationUnreadable) return 'the device registration of the Kiro login in place could not be read';
+  if (cli.registrationCorrupt || !cli.registration)
+    return (
+      'the Kiro login in place has no usable device registration, so no copy of it could be put back; ' +
+      'sign in with `kiro-cli user login` first'
+    );
   return null;
+}
+
+// The one condition for replacing a live login: the saved copy holds it word for word. Asked of the files on the
+// disk, not of what the capture says it did. kind: 'cli' | 'ide'.
+function savedExactly(ctx, slug, kind, live) {
+  const dir = accountDir(ctx, slug);
+  return (
+    !!live.token &&
+    !!live.registration &&
+    readText(path.join(dir, kind + '-token.json')) === live.token &&
+    readText(path.join(dir, kind + '-registration.json')) === live.registration
+  );
 }
 
 // The account name the item carries now: it must stay the same, or kiro-cli would not find its own item. Read
@@ -904,8 +921,9 @@ function captureAccount(ctx, opts) {
 
   const cli = opts.cli || (wantCli ? readCliRaw(ctx, deps) : { present: false });
   const ide = opts.ide || (wantIde ? readIdeRaw(ctx) : { present: false });
-  const cliOk = wantCli && cli.present && !cli.registrationUnreadable && !cli.registrationCorrupt;
-  const ideOk = wantIde && ide.present && !ide.registrationUnreadable && !ide.registrationCorrupt;
+  // Without its registration a token cannot be renewed: such a login is not a capture, and not half of one either.
+  const cliOk = wantCli && cli.present && !!cli.registration && !cli.registrationUnreadable && !cli.registrationCorrupt;
+  const ideOk = wantIde && ide.present && !!ide.registration && !ide.registrationUnreadable && !ide.registrationCorrupt;
   if (wantCli && required.indexOf('cli') !== -1 && !cliOk) {
     throw err(
       cli.corrupt
@@ -914,7 +932,9 @@ function captureAccount(ctx, opts) {
           ? 'could not read the Kiro CLI device-registration (is the Keychain locked?).'
           : cli.registrationCorrupt
             ? 'the live Kiro CLI device-registration is corrupt; log in with `kiro-cli user login` again.'
-            : 'no live Kiro CLI login found in the Keychain. Log in with `kiro-cli user login` first.',
+            : cli.present
+              ? 'the live Kiro CLI login has no device-registration; log in with `kiro-cli user login` again.'
+              : 'no live Kiro CLI login found in the Keychain. Log in with `kiro-cli user login` first.',
       'KIRO_NO_CLI',
     );
   }
@@ -926,7 +946,9 @@ function captureAccount(ctx, opts) {
           ? 'could not read the Kiro IDE registration file for this token.'
           : ide.registrationCorrupt
             ? 'the Kiro IDE registration file is corrupt; sign in to Kiro again.'
-            : 'no live Kiro IDE login found (' + ideTokenPath(ctx) + ' is missing). Sign in to Kiro first.',
+            : ide.present
+              ? 'the live Kiro IDE login has no registration file (a Google or GitHub sign-in has none), so it cannot be saved.'
+              : 'no live Kiro IDE login found (' + ideTokenPath(ctx) + ' is missing). Sign in to Kiro first.',
       'KIRO_NO_IDE',
     );
   }
@@ -1032,7 +1054,7 @@ function restoreFile(snapshot) {
   } else atomicWrite(snapshot.path, snapshot.content, 0o600);
 }
 
-function rollbackAll(ctx, snap, deps) {
+function rollbackAll(ctx, snap, deps, wrote) {
   const failures = [];
   if (snap.cli && snap.accounts) {
     try {
@@ -1048,8 +1070,9 @@ function rollbackAll(ctx, snap, deps) {
     }
   }
   try {
-    restoreFile(snap.ide.token);
-    restoreFile(snap.ide.registration);
+    // Only what this switch wrote: a file it never reached may have been renewed by Kiro in the meantime.
+    if (wrote.includes('ide-token')) restoreFile(snap.ide.token);
+    if (wrote.includes('ide-registration')) restoreFile(snap.ide.registration);
   } catch (e) {
     failures.push('IDE: ' + e.message);
   }
@@ -1091,15 +1114,20 @@ function switchAccount(ctx, target, opts) {
   }
 
   const running = runningApps(ctx, deps);
+  const liveIde = readIdeRaw(ctx);
+  // Only what this switch replaces is read. An IDE-only one leaves the CLI login alone, and the Keychain too, unless
+  // the IDE login in place is under no saved account and whoami is needed to name it.
+  const ideOwner = bundle.cli ? null : nameForLive(ctx, null, liveIde);
   // whoami is the only identity source, but running kiro-cli can refresh its own
   // token — so a dry run must not touch it.
-  const liveWho = opts.dryRun ? null : readWhoami(ctx, deps);
-  const liveCli = readCliRaw(ctx, deps);
+  const askWho = !opts.dryRun && (!!bundle.cli || (liveIde.present && !ideOwner));
+  const liveWho = askWho ? readWhoami(ctx, deps) : null;
+  /** @type {any} */
+  const liveCli = bundle.cli ? readCliRaw(ctx, deps) : { present: false };
   // Without the live login in hand there is nothing to go back to: stop before anything is written.
   if (liveCli.held) throw err('Kiro was not switched, nothing was changed: ' + liveCli.held, 'KIRO_HELD');
   const notHeld = bundle.cli ? notInHand(liveCli) : null;
   if (notHeld) throw err('Kiro was not switched, nothing was changed: ' + notHeld, 'KIRO_UNREADABLE');
-  const liveIde = readIdeRaw(ctx);
   const at = nowIso(ctx, deps);
   const plan = {
     target: slug,
@@ -1125,12 +1153,14 @@ function switchAccount(ctx, target, opts) {
 
   // Preserve the outgoing account first (its refresh token may have rotated since capture).
   let capturedOutgoing = null;
+  let notSaved = '';
   if (liveCli.present || liveIde.present) {
     try {
       const surfaces = [];
       if (liveCli.present) surfaces.push('cli');
       if (liveIde.present) surfaces.push('ide');
-      const outName = (liveWho ? nameForEmail(ctx, liveWho) : nameForLive(ctx, liveCli, liveIde)) || undefined;
+      const outName =
+        ideOwner || (liveWho ? nameForEmail(ctx, liveWho) : nameForLive(ctx, liveCli, liveIde)) || undefined;
       capturedOutgoing = captureAccount(ctx, {
         name: outName,
         email: liveWho,
@@ -1141,17 +1171,31 @@ function switchAccount(ctx, target, opts) {
         deps: deps,
       });
     } catch (e) {
-      // The CLI login is about to be deleted. Without a saved copy it would be gone for good.
-      if (bundle.cli && liveCli.present)
-        throw err(
-          'Kiro was not switched, nothing was changed: the login in place could not be saved first (' +
-            (e && e.message ? e.message : String(e)) +
-            '). Save it with `keyflip kiro capture <name>`, then switch again.',
-          'KIRO_NOT_SAVED',
-        );
-      /* an IDE-only switch leaves the CLI login alone: still what the user asked for */
+      notSaved = e && e.message ? e.message : String(e);
     }
     bundle = loadBundle(ctx, slug) || bundle;
+  }
+  // Every login this switch replaces must be in a saved copy, word for word, before the first delete or write. One
+  // that is only next to it (the IDE login of a CLI switch) is saved when it can be and stops nothing.
+  const replaced = [];
+  if (bundle.cli) replaced.push({ kind: 'cli', label: 'CLI', live: liveCli, there: !!liveCli.present });
+  if (bundle.ide)
+    replaced.push({ kind: 'ide', label: 'IDE', live: liveIde, there: liveIde.present || !!liveIde.bytes });
+  for (const r of replaced) {
+    if (!r.there || (capturedOutgoing && savedExactly(ctx, capturedOutgoing.slug, r.kind, r.live))) continue;
+    const why = notSaved || (r.live.present ? 'it has no usable registration' : 'it could not be understood');
+    throw err(
+      'Kiro was not switched, nothing was changed: the ' +
+        r.label +
+        ' login in place could not be saved first (' +
+        why +
+        '). Save it with `keyflip kiro capture <name> --' +
+        r.kind +
+        '-only`' +
+        (r.kind === 'ide' ? ' or sign out of Kiro' : '') +
+        ', then switch again.',
+      'KIRO_NOT_SAVED',
+    );
   }
 
   const snap = rollbackSnapshot(ctx, bundle, liveCli);
@@ -1170,6 +1214,11 @@ function switchAccount(ctx, target, opts) {
         'KIRO_TOO_LONG',
       );
     snap.accounts = acct;
+    if (!snap.cli)
+      throw err(
+        'Kiro was not switched, nothing was changed: a Kiro login appeared while the switch was starting; run it again.',
+        'KIRO_UNREADABLE',
+      );
   }
   const wrote = [];
   try {
@@ -1180,15 +1229,15 @@ function switchAccount(ctx, target, opts) {
       replaceItem(ctx, CLI_REG_SVC, snap.accounts.registration, bundle.cli.registration, deps);
     }
     if (bundle.ide) {
-      atomicWrite(ideTokenPath(ctx), bundle.ide.token, 0o600);
       wrote.push('ide-token');
-      atomicWrite(path.join(ideCacheDir(ctx), bundle.ide.hash + '.json'), bundle.ide.registration, 0o600);
+      atomicWrite(ideTokenPath(ctx), bundle.ide.token, 0o600);
       wrote.push('ide-registration');
+      atomicWrite(path.join(ideCacheDir(ctx), bundle.ide.hash + '.json'), bundle.ide.registration, 0o600);
     }
 
     // Read back what we wrote — byte-for-byte, the way the owning app would.
-    const afterCli = readCliRaw(ctx, deps);
     if (bundle.cli) {
+      const afterCli = readCliRaw(ctx, deps);
       if (afterCli.held) throw err('post-switch check failed: ' + afterCli.held, 'KIRO_HELD');
       if (!afterCli.present || afterCli.token !== bundle.cli.token) {
         throw err('post-switch check failed: the CLI token did not read back identically', 'KIRO_VERIFY');
@@ -1270,7 +1319,7 @@ function switchAccount(ctx, target, opts) {
   } catch (e) {
     // Nothing to undo when the very first write failed (e.g. the helper could not
     // be built): saying "rolled back" there is misleading.
-    const failures = wrote.length ? rollbackAll(ctx, snap, deps) : [];
+    const failures = wrote.length ? rollbackAll(ctx, snap, deps, wrote) : [];
     const suffix = !wrote.length
       ? ''
       : failures.length
