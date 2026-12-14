@@ -223,15 +223,17 @@ test('K4b: SIGTERM lets the request finish, saves state and exits 0', async func
     [
       'import * as iv from ' + JSON.stringify(path.join(__dirname, '..', 'src', 'convimagevec.js')) + ';',
       'const ctx = ' + JSON.stringify(ctx) + ';',
-      'await iv.run(ctx, { post: async function () { await new Promise(function (r) { setTimeout(r, 1500); }); return { embeddings: [[1,0,0,0]] }; }, duty: 100, sleep: async function () {} });',
+      "const post = async function () { process.stdout.write('sent'); await new Promise(function (r) { setTimeout(r, 1500); }); return { embeddings: [[1,0,0,0]] }; };",
+      'await iv.run(ctx, { post: post, duty: 100, sleep: async function () {} });',
       'process.exit(0);',
     ].join('\n'),
   );
-  const child = spawn(process.execPath, [script], { stdio: 'ignore' });
+  // The signal goes out while the request runs, however long the child took to start.
+  const child = spawn(process.execPath, [script], { stdio: ['ignore', 'pipe', 'ignore'] });
   const code = await new Promise(function (resolve) {
-    setTimeout(function () {
+    child.stdout.once('data', function () {
       child.kill('SIGTERM');
-    }, 900);
+    });
     child.on('exit', function (c) {
       resolve(c);
     });
@@ -281,19 +283,21 @@ test('K6: refusals, retries and the fatal server path', async function () {
     { mode: 0o600 },
   );
 
+  // One good answer in the run shows that the server works, so the rejected image is marked.
+  const works = putImage(ctx, png(167, 168));
   const refusedCalls = [];
   const bad = async function (url, body) {
     const b = Buffer.from(body.input[0].image, 'base64');
     const h = crypto.createHash('sha256').update(b).digest('hex');
     refusedCalls.push(h);
-    if (h === good.hash) return { embeddings: [[1, 0, 0, 0]] };
+    if (h === good.hash || h === works.hash) return { embeddings: [[1, 0, 0, 0]] };
     const e = new Error('http');
     e.status = 400;
     throw e;
   };
   const rej = putImage(ctx, png(165, 166));
   const r1 = await iv.run(ctx, { post: bad, duty: 100, sleep: async function () {}, retries: 1 });
-  assert.strictEqual(r1.embedded, 0);
+  assert.strictEqual(r1.embedded, 1);
   assert.ok(r1.refused >= 3);
   const st = iv.status(ctx);
   assert.ok(st.refused >= 2);
@@ -308,13 +312,15 @@ test('K6: refusals, retries and the fatal server path', async function () {
   // Bad vector answers are refused, never stored.
   const bv = putImage(ctx, png(170, 180));
   assert.ok(rej);
-  const zero = async function () {
-    return { embeddings: [[0, 0, 0, 0]] };
+  const works2 = putImage(ctx, png(171, 181));
+  const zero = async function (url, body) {
+    const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+    return { embeddings: [h === works2.hash ? [1, 0, 0, 0] : [0, 0, 0, 0]] };
   };
   const rz = await iv.run(ctx, { post: zero, duty: 100, sleep: async function () {}, retries: 1 });
   assert.ok(rz.refused >= 1);
   const zrows = iv.listSpaces(ctx)[0].rows;
-  assert.strictEqual(zrows, 1);
+  assert.strictEqual(zrows, 3);
   const nonNumber = async function () {
     return { embeddings: [[1, 'x', 0, 0]] };
   };
@@ -323,7 +329,7 @@ test('K6: refusals, retries and the fatal server path', async function () {
     return { embeddings: [[1, 0, 0]] };
   };
   await iv.run(ctx, { post: wrongLen, duty: 100, sleep: async function () {}, retries: 1, retryRefused: true });
-  assert.strictEqual(iv.listSpaces(ctx)[0].rows, 1);
+  assert.strictEqual(iv.listSpaces(ctx)[0].rows, 3);
   assert.ok(bv);
 
   // 5xx and an unreachable endpoint: three tries, then exit 1 with a start hint.
@@ -1076,19 +1082,22 @@ test('R2-K8: a server fault stops without marking; bad images defer and stop aft
 
   t = await seeded();
   const one = putImage(t.ctx, png(720, 730));
+  putImage(t.ctx, png(721, 731));
   r = await iv.run(t.ctx, {
-    post: async function () {
-      throw Object.assign(new Error('rejected'), { status: 413 });
+    post: async function (url, body) {
+      const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+      if (h === one.hash) throw Object.assign(new Error('rejected'), { status: 413 });
+      return { embeddings: [[1, 0, 0, 0]] };
     },
     duty: 100,
     sleep: async function () {},
   });
   assert.strictEqual(r.ok, true, 'one HTTP 413 is a per-image refusal');
+  assert.strictEqual(r.refused, 1);
   assert.ok(iv.status(t.ctx).refused >= 1);
   good = server();
   r = await iv.run(t.ctx, { post: good.post, duty: 100, sleep: async function () {} });
   assert.strictEqual(r.embedded, 0, 'a refused image is not resent without --retry-refused');
-  assert.ok(one.hash);
 });
 
 test('R2-K9: read errors skip and stay pending; three transient errors stop', async function () {
@@ -1357,16 +1366,115 @@ test('R3-K2c: one HTTP 400 before a good answer, and one as the last image, are 
   assert.strictEqual(r.embedded, 3);
 
   const ctx2 = ctxOf();
-  putImage(ctx2, png(1070, 1080));
+  for (let i = 0; i < 2; i++) putImage(ctx2, png(1070 + i, 1080 + i));
+  let m = 0;
   const r2 = await iv.run(ctx2, {
     post: async function () {
-      throw Object.assign(new Error('rejected'), { status: 400 });
+      m++;
+      if (m === 2) throw Object.assign(new Error('rejected'), { status: 400 });
+      return { embeddings: [[1, 0, 0, 0]] };
     },
     duty: 100,
     sleep: async function () {},
   });
   assert.strictEqual(r2.ok, true);
-  assert.strictEqual(r2.refused, 1, 'a single 400 as the last image is marked');
+  assert.strictEqual(r2.refused, 1, 'a single 400 as the last image is marked: the server works');
+});
+
+test('R4-K1: no image is marked while the server has given no good answer', async function () {
+  const reject = async function () {
+    throw Object.assign(new Error('rejected'), { status: 400 });
+  };
+  const zeros = async function () {
+    return { embeddings: [[0, 0, 0, 0]] };
+  };
+  const unreadable = Object.assign(new Error('x'), { code: 'EMFILE' });
+  const gone = Object.assign(new Error('x'), { code: 'ENOENT' });
+  const cases = [
+    { name: 'four 400, then unreadable files', aside: 4, images: 7, post: reject, readError: unreadable, ok: false },
+    { name: 'four 400, then a file that is gone', aside: 4, images: 5, post: reject, readError: gone, ok: true },
+    { name: 'four 400, then a pause', aside: 4, images: 6, post: reject, pause: true, ok: true },
+    { name: 'two zero vectors, then a pause', aside: 2, images: 4, post: zeros, pause: true, ok: true },
+    { name: 'four 400 and nothing else', aside: 4, images: 4, post: reject, ok: true },
+  ];
+  for (const c of cases) {
+    const ctx = ctxOf();
+    for (let i = 0; i < c.images; i++) putImage(ctx, png(1410 + i, 1420 + i));
+    let sent = 0;
+    let read = 0;
+    const r = await iv.run(ctx, {
+      post: function () {
+        sent++;
+        return c.post();
+      },
+      readFile: function (file) {
+        read++;
+        if (c.readError && read > c.aside) throw c.readError;
+        return fs.readFileSync(file);
+      },
+      pauseCheck: function () {
+        return !!c.pause && sent >= c.aside;
+      },
+      duty: 100,
+      sleep: async function () {},
+    });
+    assert.strictEqual(sent, c.aside, c.name);
+    assert.strictEqual(r.ok, c.ok, c.name);
+    assert.strictEqual(r.refused, 0, c.name);
+    if (c.ok) assert.match(String(r.message), /stay pending/, c.name);
+    const next = await iv.run(ctx, { post: server().post, duty: 100, sleep: async function () {} });
+    assert.strictEqual(next.embedded, c.images, c.name + ': the next run embeds every image');
+  }
+});
+
+test('R4-K2: an embedding with a value that is not a number is never stored', async function () {
+  for (const bad of [null, false, true, '', '1', [], {}]) {
+    const ctx = ctxOf();
+    putImage(ctx, png(1430, 1440));
+    const r = await iv.run(ctx, {
+      post: async function () {
+        return { embeddings: [[1, bad, 0, 0]] };
+      },
+      duty: 100,
+      sleep: async function () {},
+    });
+    assert.strictEqual(r.embedded, 0, JSON.stringify(bad));
+    assert.strictEqual(iv.listSpaces(ctx).length, 0, JSON.stringify(bad));
+  }
+});
+
+test('R4-K3: a server that dies in the middle of its answer ends the run', { timeout: 20000 }, async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(1450, 1460));
+  let seen = 0;
+  const srv = http.createServer(function (req, res) {
+    req.resume();
+    req.on('end', function () {
+      seen++;
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': 1000 });
+      res.write('{"embeddings":[[1,');
+      setTimeout(function () {
+        res.destroy();
+      }, 20);
+    });
+  });
+  await new Promise(function (r) {
+    srv.listen(0, '127.0.0.1', r);
+  });
+  try {
+    const r = await iv.run(ctx, {
+      embedUrl: 'http://127.0.0.1:' + srv.address().port + '/api/embed',
+      duty: 100,
+      sleep: async function () {},
+    });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.reason, 'server');
+    assert.strictEqual(r.refused, 0);
+    assert.strictEqual(seen, 3, 'a broken answer is tried three times like a lost connection');
+  } finally {
+    srv.close();
+    srv.closeAllConnections();
+  }
 });
 
 test('R3-K3: a missing, non-array or empty embedding is a server fault with and without a store', async function () {
@@ -1485,137 +1593,52 @@ test('R3-K6: a short line write rolls both files back and ends the run', async f
   assert.ok(a.hash);
 });
 
-test('R3-K7: a stale live lock is taken over, a fresh one is busy, a replaced lock stops writes', async function () {
-  const ctx = ctxOf();
-  putImage(ctx, png(1210, 1220));
-  const lock = lockFileOf(ctx);
-  fs.mkdirSync(path.dirname(lock), { recursive: true });
-  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'foreign', at: '2026-01-01T00:00:00.000Z' }));
-  const old = new Date(Date.now() - 11 * 60 * 1000);
-  fs.utimesSync(lock, old, old);
-  const r = await iv.run(ctx, { post: server().post, duty: 100, sleep: async function () {} });
-  assert.strictEqual(r.busy, false);
-  assert.strictEqual(r.embedded, 1, 'an 11-minute-old lock is dead even with a live pid');
+test('R3-K7: a lock from before the last boot is taken over; a live run never loses its lock', async function () {
+  const bootMs = Date.now() - os.uptime() * 1000;
+  const start = function (at, mtime) {
+    const ctx = ctxOf();
+    putImage(ctx, png(1210, 1220));
+    const lock = lockFileOf(ctx);
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    const body = { pid: process.pid, token: 'foreign' };
+    if (at) body.at = new Date(at).toISOString();
+    fs.writeFileSync(lock, JSON.stringify(body));
+    if (mtime) fs.utimesSync(lock, new Date(mtime), new Date(mtime));
+    return iv.run(ctx, { post: server().post, duty: 100, sleep: async function () {} });
+  };
+  const old = await start(bootMs - 10 * 60 * 1000);
+  assert.strictEqual(old.busy, false, 'the process number was reused after a reboot');
+  assert.strictEqual(old.embedded, 1);
 
-  const ctx2 = ctxOf();
-  putImage(ctx2, png(1230, 1240));
-  const lock2 = lockFileOf(ctx2);
-  fs.mkdirSync(path.dirname(lock2), { recursive: true });
-  fs.writeFileSync(lock2, JSON.stringify({ pid: process.pid, token: 'fresh', at: new Date().toISOString() }));
-  const busy = await iv.run(ctx2, { post: server().post, duty: 100, sleep: async function () {} });
-  assert.strictEqual(busy.busy, true, 'a fresh lock with a live pid is busy');
-  assert.strictEqual(busy.busyPid, process.pid);
-  fs.rmSync(lock2, { force: true });
-
-  const ctx3 = ctxOf();
-  for (let i = 0; i < 2; i++) putImage(ctx3, png(1250 + i, 1260 + i));
-  const lock3 = lockFileOf(ctx3);
-  let swapped = false;
-  const r3 = await iv.run(ctx3, {
-    post: server().post,
-    duty: 100,
-    sleep: async function () {},
-    onBeforeLine: function () {
-      if (swapped) return;
-      swapped = true;
-      fs.writeFileSync(lock3, JSON.stringify({ pid: process.pid, token: 'intruder', at: new Date().toISOString() }));
-    },
-  });
-  assert.strictEqual(r3.ok, false, 'a run that lost its lock stops');
-  assert.match(String(r3.error), /took over|another run|lock/i);
-  const space = spaceOf(ctx3);
-  const rowsFile = path.join(space.dir, 'rows.jsonl');
-  assert.strictEqual(fs.existsSync(rowsFile) ? fs.readFileSync(rowsFile, 'utf8').trim() : '', '', 'no row was written');
-  fs.rmSync(lock3, { force: true });
-  const r4 = await iv.run(ctx3, { post: server().post, duty: 100, sleep: async function () {} });
-  assert.strictEqual(r4.embedded, 2, 'the next run embeds both images');
-  assert.strictEqual(fs.statSync(path.join(space.dir, 'vectors.f32')).size, 2 * 4 * 4, 'the extra vector was cut');
+  const dayAgo = Date.now() - 24 * 3600 * 1000;
+  for (const at of [Math.max(bootMs + 1000, dayAgo), Date.now(), null]) {
+    const r = await start(at, dayAgo);
+    assert.strictEqual(r.busy, true, 'a live owner keeps the lock however long it was silent');
+    assert.strictEqual(r.busyPid, process.pid);
+    assert.strictEqual(r.requests, 0);
+  }
 });
 
-test('R3-K7c: a run that lost its lock cuts nothing; the new run cuts what the old one left', async function () {
+test('R3-K7b: a vector file that does not match its rows ends the run; the next run repairs it', async function () {
   const ctx = ctxOf();
   for (let i = 0; i < 3; i++) putImage(ctx, png(1310 + i, 1320 + i));
-  const post = async function (u, body) {
-    const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
-    return { embeddings: [[parseInt(h.slice(0, 4), 16) + 1, parseInt(h.slice(4, 8), 16) + 1, 1, 1]] };
-  };
-  const opts = { post: post, duty: 100, sleep: async function () {}, stopOnSignal: false };
-  let late = null;
-  let lateSize = -1;
+  const s = server();
   let calls = 0;
-  // The first run stops after its vector. The second takes the old lock and has written one row
-  // when the first one wakes up; then the second goes on.
-  const first = iv.run(
-    ctx,
-    Object.assign({}, opts, {
-      onBeforeLine: function (store) {
-        const lock = lockFileOf(ctx);
-        fs.rmSync(lock, { force: true });
-        const second = iv.run(
-          ctx,
-          Object.assign({}, opts, {
-            post: async function (u, body) {
-              calls++;
-              if (calls === 2) {
-                late = await first;
-                lateSize = fs.statSync(store.vecFile).size;
-                fs.appendFileSync(store.vecFile, Buffer.alloc(16, 7)); // a vector the old run wrote too late
-              }
-              return post(u, body);
-            },
-          }),
-        );
-        ctx.second = second;
-      },
-    }),
-  );
-  await first;
-  const r2 = await ctx.second;
-  assert.strictEqual(late.ok, false);
-  assert.strictEqual(late.reason, 'lock');
-  assert.strictEqual(lateSize, 16, "the second run's vector is still there");
-  assert.strictEqual(r2.embedded, 3);
-  const space = spaceOf(ctx);
-  const raw = fs.readFileSync(path.join(space.dir, 'vectors.f32'));
-  const rows = rowsOf(space);
-  assert.strictEqual(raw.length, rows.length * 16);
-  rows.forEach(function (row, i) {
-    const want = [parseInt(row.hash.slice(0, 4), 16) + 1, parseInt(row.hash.slice(4, 8), 16) + 1];
-    const got = raw.readFloatLE(i * 16) / raw.readFloatLE(i * 16 + 4);
-    assert.ok(Math.abs(got / (want[0] / want[1]) - 1) < 1e-3, 'row ' + i + ' holds its own vector');
+  const r = await iv.run(ctx, {
+    post: async function (u, body) {
+      calls++;
+      if (calls === 2) fs.appendFileSync(path.join(spaceOf(ctx).dir, 'vectors.f32'), Buffer.alloc(16, 7));
+      return s.post(u, body);
+    },
+    duty: 100,
+    sleep: async function () {},
   });
-});
-
-test('R3-K7b: the run refreshes its lock while it works and rests', async function () {
-  const ctx = ctxOf();
-  for (let i = 0; i < 2; i++) putImage(ctx, png(1270 + i, 1280 + i));
-  const lock = lockFileOf(ctx);
-  const seen = [];
-  const t0 = Date.now();
-  await iv.run(ctx, {
-    post: async function () {
-      await new Promise(function (r) {
-        setTimeout(r, 40);
-      });
-      return { embeddings: [[1, 0, 0, 0]] };
-    },
-    duty: 50,
-    lockRefreshMs: 10,
-    sleep: function (ms) {
-      return new Promise(function (r) {
-        setTimeout(r, ms);
-      });
-    },
-    onBeforeLine: function () {
-      try {
-        seen.push(fs.statSync(lock).mtimeMs);
-      } catch {
-        /* gone */
-      }
-    },
-  });
-  assert.ok(seen.length >= 2);
-  assert.ok(Math.max.apply(null, seen) > t0 + 10, 'the lock was refreshed during the run');
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reason, 'write');
+  assert.strictEqual(r.embedded, 1);
+  const r2 = await iv.run(ctx, { post: s.post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r2.embedded, 2);
+  assert.strictEqual(fs.statSync(path.join(spaceOf(ctx).dir, 'vectors.f32')).size, 3 * 16);
 });
 
 test('R3-K8: an unreadable index with a filter names no conversation', async function () {
