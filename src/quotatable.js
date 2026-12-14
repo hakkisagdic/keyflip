@@ -589,6 +589,8 @@ async function buildRows(ctx, deps) {
   const nowMs = resolveNowMs(ctx, deps);
   const ttlMs = cacheTtlOf(ctx, deps);
   const rows = [];
+  const keychainBudget = deps.keychainBudget || null;
+  const keychainStore = ctx && ctx.store ? _usage.memoKeychainStore(ctx.store, keychainBudget) : null;
 
   const recordsMap = deps.records !== undefined ? deps.records : readRecords(ctx);
   const consumedRecords = Object.create(null);
@@ -671,7 +673,14 @@ async function buildRows(ctx, deps) {
     claudeAccounts.forEach(function (rawName) {
       const account = sanitizeAccount(rawName, ctx);
       let entry = claudeCache && claudeCache[rawName];
-      if (entry && _usage.isForeignCacheEntry(ctx, rawName, entry, { nowMs: nowMs, liveIdentity: deps.liveIdentity })) {
+      if (
+        entry &&
+        _usage.isForeignCacheEntry(ctx, rawName, entry, {
+          nowMs: nowMs,
+          liveIdentity: deps.liveIdentity,
+          store: keychainStore || undefined,
+        })
+      ) {
         entry = {
           status: 'label-mismatch',
           reason: _usage.LABEL_MISMATCH_REASON,

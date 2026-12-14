@@ -870,11 +870,6 @@ function archiveRecords(dir, doneDir, keepMs, nowMs, moved) {
     }
     let raw;
     try {
-      // A conflicting record must never be overwritten by rename.
-      if (fs.existsSync(path.join(doneDir, f))) {
-        kept++;
-        continue;
-      }
       raw = fs.readFileSync(src, 'utf8');
     } catch (e) {
       if (e && e.code === 'ENOENT') continue;
@@ -919,10 +914,35 @@ function archiveRecords(dir, doneDir, keepMs, nowMs, moved) {
         fs.mkdirSync(doneDir, { recursive: true, mode: 0o700 });
         doneDirReady = true;
       }
-      fs.renameSync(src, path.join(doneDir, f));
+      const target = path.join(doneDir, f);
+      // Link first: a rename would silently overwrite an archive that already has this name.
+      fs.linkSync(src, target);
+      fs.unlinkSync(src);
       moved.add(id);
     } catch (e) {
-      if (!e || e.code !== 'ENOENT') kept++;
+      if (e && e.code === 'EEXIST') {
+        // The archive already holds this name. Keep both copies unless they are identical.
+        let same = false;
+        try {
+          same = fs.readFileSync(path.join(doneDir, f), 'utf8') === raw;
+        } catch {
+          same = false;
+        }
+        if (same) {
+          try {
+            fs.unlinkSync(src);
+            moved.add(id);
+          } catch (e2) {
+            if (!e2 || e2.code !== 'ENOENT') kept++;
+          }
+        } else {
+          kept++;
+        }
+      } else if (e && e.code === 'ENOENT') {
+        /* the source vanished or the link target was removed: nothing to move */
+      } else {
+        kept++;
+      }
     }
   }
   return kept;
@@ -1000,7 +1020,14 @@ function fastAlive(rec, deps) {
   }
   const now = nowMsOf(deps);
   const started = rec.startedAtMs ?? Date.parse(rec.startedAt || '');
-  if (!Number.isFinite(now) || !Number.isFinite(uptime) || uptime < 0 || !Number.isFinite(started) || started <= 0 || started > now)
+  if (
+    !Number.isFinite(now) ||
+    !Number.isFinite(uptime) ||
+    uptime < 0 ||
+    !Number.isFinite(started) ||
+    started <= 0 ||
+    started > now
+  )
     return null;
   return started > now - uptime * 1000;
 }
@@ -1176,6 +1203,13 @@ function lockState(rec, deps) {
   } catch (e) {
     return e && e.code === 'ENOENT' ? false : null;
   }
+  if (st.isDirectory && st.isDirectory()) {
+    // A folder lock carries no pid: only its creation time can say whether it belongs to this job.
+    const born = st.birthtimeMs || st.mtimeMs;
+    return born >= (rec.startedAtMs || 0) - 1000;
+  }
+  // Opening a pipe waits for its writer, maybe for ever: nothing but a plain file is opened.
+  if (st.isFile && !st.isFile()) return null;
   let text;
   try {
     const fd = fs.openSync(lockPath, 'r');
@@ -1186,8 +1220,8 @@ function lockState(rec, deps) {
     } finally {
       fs.closeSync(fd);
     }
-  } catch {
-    return null;
+  } catch (e) {
+    return e && e.code === 'ENOENT' ? false : null;
   }
   let pid = null;
   try {
@@ -1316,7 +1350,11 @@ function serve(ctx, opts) {
   if (mine && mine.pid !== process.pid) {
     const up = isRunnerProcess(mine, opts.deps);
     if (up !== false)
-      return Promise.resolve({ ok: false, reason: up === null ? 'runner-unverified' : 'already-running', pid: mine.pid });
+      return Promise.resolve({
+        ok: false,
+        reason: up === null ? 'runner-unverified' : 'already-running',
+        pid: mine.pid,
+      });
   }
   fs.mkdirSync(queueDir(ctx), { recursive: true, mode: 0o700 });
   fs.mkdirSync(jobsDir(ctx), { recursive: true, mode: 0o700 });

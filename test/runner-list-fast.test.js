@@ -6,6 +6,7 @@ import path from 'node:path';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import * as runner from '../src/runner.js';
 import { runCli } from '../src/runnercli.js';
 import { mcpTools } from '../src/runnermcp.js';
@@ -23,8 +24,15 @@ function fixture(t) {
 function record(ctx, n, extra = {}, dir = 'jobs') {
   const id = 'j-20261212-120000-' + n.toString(16).padStart(6, '0');
   const rec = {
-    id, state: 'running', owner: 'script:test', tool: 'script', pid: 42, pgid: 42,
-    startedAtMs: Date.now(), cmd: ['work'], ...extra,
+    id,
+    state: 'running',
+    owner: 'script:test',
+    tool: 'script',
+    pid: 42,
+    pgid: 42,
+    startedAtMs: Date.now(),
+    cmd: ['work'],
+    ...extra,
   };
   const folder = path.join(ctx.configDir, 'runner', dir);
   fs.mkdirSync(folder, { recursive: true });
@@ -36,7 +44,9 @@ function runnerRecord(ctx, pid, startedAtMs = Date.now()) {
   fs.writeFileSync(path.join(ctx.configDir, 'runner', 'runner.json'), JSON.stringify({ pid, startedAtMs }));
 }
 
-function noProcess() { assert.fail('fast listing must never start a child process'); }
+function noProcess() {
+  assert.fail('fast listing must never start a child process');
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -55,8 +65,18 @@ function ioCapture() {
   let value;
   const lines = [];
   return {
-    io: { JSON_MODE: true, jsonOut: (v) => { value = v; }, print: (v) => lines.push(v), fail: assert.fail },
-    get value() { return value; }, lines,
+    io: {
+      JSON_MODE: true,
+      jsonOut: (v) => {
+        value = v;
+      },
+      print: (v) => lines.push(v),
+      fail: assert.fail,
+    },
+    get value() {
+      return value;
+    },
+    lines,
   };
 }
 
@@ -69,7 +89,14 @@ test('fast list uses signal zero, boot time and conservative foreign locks witho
   const file = runner.jobFile(ctx, rec.id);
   const before = fs.readFileSync(file, 'utf8');
   runnerRecord(ctx, 42, nowMs - 1000);
-  const deps = { nowMs, uptime: () => 100, kill: (_pid, signal) => { assert.equal(signal, 0); }, run: noProcess };
+  const deps = {
+    nowMs,
+    uptime: () => 100,
+    kill: (_pid, signal) => {
+      assert.equal(signal, 0);
+    },
+    run: noProcess,
+  };
   const [job] = runner.list(ctx, { fast: true }, deps);
   assert.equal(job.alive, true);
   assert.equal(job.inCritical, true);
@@ -80,7 +107,16 @@ test('fast list uses signal zero, boot time and conservative foreign locks witho
   assert.equal(state.checked, 'pid');
   runnerRecord(ctx, 42, nowMs - 200000);
   assert.equal(runner.runnerState(ctx, { ...deps, fast: true }).alive, false);
-  const [dead] = runner.list(ctx, { fast: true }, { ...deps, kill: () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); } });
+  const [dead] = runner.list(
+    ctx,
+    { fast: true },
+    {
+      ...deps,
+      kill: () => {
+        throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      },
+    },
+  );
   assert.equal(dead.inCritical, true, 'a foreign lock remains unverified even if the recorded leader is gone');
   assert.deepEqual(dead.criticalReasons, ['lock-unverified']);
 });
@@ -91,38 +127,74 @@ test('fast list preserves unknown pid/start/boot probes and treats EPERM as aliv
   record(ctx, 1, { startedAtMs: nowMs - 1000, critical: true });
   const base = { nowMs, uptime: () => 100, run: noProcess };
   for (const code of ['EACCES', 'EIO', undefined]) {
-    const jobs = runner.list(ctx, { fast: true }, { ...base, kill: () => { throw Object.assign(new Error('probe'), { code }); } });
+    const jobs = runner.list(
+      ctx,
+      { fast: true },
+      {
+        ...base,
+        kill: () => {
+          throw Object.assign(new Error('probe'), { code });
+        },
+      },
+    );
     assert.equal(jobs[0].alive, null);
     assert.equal(jobs[0].state, 'running');
     assert.equal(jobs[0].inCritical, true);
   }
-  for (const [code, expected] of [['EPERM', true], ['ESRCH', false]]) {
-    const [job] = runner.list(ctx, { fast: true }, { ...base, kill: () => { throw Object.assign(new Error('probe'), { code }); } });
+  for (const [code, expected] of [
+    ['EPERM', true],
+    ['ESRCH', false],
+  ]) {
+    const [job] = runner.list(
+      ctx,
+      { fast: true },
+      {
+        ...base,
+        kill: () => {
+          throw Object.assign(new Error('probe'), { code });
+        },
+      },
+    );
     assert.equal(job.alive, expected);
   }
   record(ctx, 2, { startedAtMs: null });
   record(ctx, 3, { startedAtMs: nowMs - 200000 });
   record(ctx, 4, { pid: null });
   const jobs = runner.list(ctx, { fast: true }, { ...base, kill: () => {} });
-  assert.deepEqual(jobs.map((j) => j.alive), [true, null, false, null]);
+  assert.deepEqual(
+    jobs.map((j) => j.alive),
+    [true, null, false, null],
+  );
   assert.equal(runner.list(ctx, { fast: true }, { ...base, kill: () => {}, uptime: () => NaN })[0].alive, null);
 });
 
 test('CLI and MCP read all 4005 record files once and retain global slots under filters', async (t) => {
   const ctx = fixture(t);
-  for (let i = 0; i < 4005; i++) record(ctx, i, { state: i < 4000 ? 'exited' : 'running', pid: null, owner: i === 4000 ? 'script:chosen' : 'script:other' });
+  for (let i = 0; i < 4005; i++)
+    record(ctx, i, {
+      state: i < 4000 ? 'exited' : 'running',
+      pid: null,
+      owner: i === 4000 ? 'script:chosen' : 'script:other',
+    });
   const read = fs.readFileSync;
   let counts = new Map();
   t.mock.method(fs, 'readFileSync', function (file, ...args) {
-    if (String(file).startsWith(path.join(ctx.configDir, 'runner', 'jobs') + path.sep)) counts.set(String(file), (counts.get(String(file)) || 0) + 1);
+    if (String(file).startsWith(path.join(ctx.configDir, 'runner', 'jobs') + path.sep))
+      counts.set(String(file), (counts.get(String(file)) || 0) + 1);
     return read.call(this, file, ...args);
   });
   const calls = [];
   for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
-    t.mock.method(childProcess, name, () => { calls.push(name); throw new Error('child process forbidden'); });
+    t.mock.method(childProcess, name, () => {
+      calls.push(name);
+      throw new Error('child process forbidden');
+    });
   }
   syncBuiltinESMExports();
-  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
   const out = ioCapture();
   await runCli(ctx, ['list', '--running', '--owner', 'script:chosen'], out.io);
   assert.equal(out.value.jobs.length, 1);
@@ -140,10 +212,13 @@ test('CLI and MCP read all 4005 record files once and retain global slots under 
   assert.deepEqual(calls, []);
 });
 
-test('slow CLI leaves exactly one argument-free log before it is killed after a six-second record read', { timeout: 15000 * slow() }, async (t) => {
-  const ctx = fixture(t);
-  record(ctx, 1, { state: 'exited' });
-  const source = `
+test(
+  'slow CLI leaves exactly one argument-free log before it is killed after a six-second record read',
+  { timeout: 15000 * slow() },
+  async (t) => {
+    const ctx = fixture(t);
+    record(ctx, 1, { state: 'exited' });
+    const source = `
     import fs from 'node:fs';
     import path from 'node:path';
     import { runCli } from ${JSON.stringify(new URL('../src/runnercli.js', import.meta.url).href)};
@@ -163,30 +238,34 @@ test('slow CLI leaves exactly one argument-free log before it is killed after a 
       fail(message) { throw new Error(message); },
     });
   `;
-  const child = spawn(process.execPath, ['--input-type=module', '-e', source], {
-    stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, HOME: ctx.home, KEYFLIP_CONFIG_DIR: ctx.configDir, TEST_CTX: JSON.stringify(ctx) },
-  });
-  const closed = once(child, 'close');
-  try {
-    const ready = await Promise.race([
-      once(child.stdout, 'data', { signal: t.signal }).then(([buf]) => buf.toString()),
-      closed.then(() => { throw new Error('CLI exited before output'); }),
-    ]);
-    assert.equal(ready, 'ready\n');
-    const file = path.join(ctx.configDir, 'logs', 'slow-commands.jsonl');
-    const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
-    assert.equal(lines.length, 1);
-    const row = JSON.parse(lines[0]);
-    assert.equal(row.command, 'run');
-    assert.equal(row.subcommand, 'list');
-    assert.ok(row.steps.records >= 5000);
-    assert.equal(lines[0].includes('private-owner-argument'), false);
-    assert.deepEqual(Object.keys(row).sort(), ['command', 'steps', 'subcommand', 'time']);
-  } finally {
-    child.kill('SIGTERM');
-    await closed;
-  }
-});
+    const child = spawn(process.execPath, ['--input-type=module', '-e', source], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: ctx.home, KEYFLIP_CONFIG_DIR: ctx.configDir, TEST_CTX: JSON.stringify(ctx) },
+    });
+    const closed = once(child, 'close');
+    try {
+      const ready = await Promise.race([
+        once(child.stdout, 'data', { signal: t.signal }).then(([buf]) => buf.toString()),
+        closed.then(() => {
+          throw new Error('CLI exited before output');
+        }),
+      ]);
+      assert.equal(ready, 'ready\n');
+      const file = path.join(ctx.configDir, 'logs', 'slow-commands.jsonl');
+      const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
+      assert.equal(lines.length, 1);
+      const row = JSON.parse(lines[0]);
+      assert.equal(row.command, 'run');
+      assert.equal(row.subcommand, 'list');
+      assert.ok(row.steps.records >= 5000);
+      assert.equal(lines[0].includes('private-owner-argument'), false);
+      assert.deepEqual(Object.keys(row).sort(), ['command', 'steps', 'subcommand', 'time']);
+    } finally {
+      child.kill('SIGTERM');
+      await closed;
+    }
+  },
+);
 
 test('CLI run list --json never invokes a sleeping ps on PATH', async (t) => {
   const ctx = fixture(t);
@@ -200,12 +279,29 @@ test('CLI run list --json never invokes a sleeping ps on PATH', async (t) => {
     const stubDir = path.join(ctx.home, 'bin');
     fs.mkdirSync(stubDir);
     const marker = path.join(ctx.home, 'ps-started');
-    fs.writeFileSync(path.join(stubDir, 'ps'), '#!' + process.execPath + '\n' +
-      'require("node:fs").writeFileSync(process.env.PS_MARKER, "started"); setTimeout(() => {}, ' + 60000 * slow() + ');\n', { mode: 0o700 });
+    fs.writeFileSync(
+      path.join(stubDir, 'ps'),
+      '#!' +
+        process.execPath +
+        '\n' +
+        'require("node:fs").writeFileSync(process.env.PS_MARKER, "started"); setTimeout(() => {}, ' +
+        60000 * slow() +
+        ');\n',
+      { mode: 0o700 },
+    );
     const start = Date.now();
     const result = spawnSync(process.execPath, ['bin/keyflip.js', 'run', 'list', '--json'], {
-      cwd: process.cwd(), timeout: 4500 * slow(), encoding: 'utf8',
-      env: { ...process.env, HOME: ctx.home, KEYFLIP_CONFIG_DIR: ctx.configDir, KEYFLIP_VCS: 'off', PATH: stubDir + path.delimiter + process.env.PATH, PS_MARKER: marker },
+      cwd: process.cwd(),
+      timeout: 4500 * slow(),
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HOME: ctx.home,
+        KEYFLIP_CONFIG_DIR: ctx.configDir,
+        KEYFLIP_VCS: 'off',
+        PATH: stubDir + path.delimiter + process.env.PATH,
+        PS_MARKER: marker,
+      },
     });
     assert.equal(fs.existsSync(marker), false, 'ps was never started');
     assert.equal(result.status, 0, result.stderr);
@@ -236,7 +332,10 @@ test('archive pass preserves every file and all three tiers support status/logs 
   const files = (dir) => fs.readdirSync(path.join(ctx.configDir, 'runner', dir));
   assert.equal(files('jobs').length + files('jobs-done').length + files('jobs-archive').length, 5);
   assert.deepEqual(files('jobs-archive').sort(), [old, older].map((r) => r.id + '.json').sort());
-  assert.deepEqual(runner.list(ctx, { fast: true }).map((r) => r.id), [recent.id, 'j-20261212-120000-000005']);
+  assert.deepEqual(
+    runner.list(ctx, { fast: true }).map((r) => r.id),
+    [recent.id, 'j-20261212-120000-000005'],
+  );
   assert.equal(runner.list(ctx, { fast: true, all: true }).length, 3);
   assert.equal(runner.list(ctx, { fast: true, archive: true }).length, 5);
   assert.equal(runner.status(ctx, old.id).id, old.id);
@@ -255,10 +354,24 @@ test('full process failure, empty output and timeout cannot free a lock or stop 
   fs.writeFileSync(lock, JSON.stringify({ pid: 43 }));
   const rec = record(ctx, 1, { criticalLock: lock });
   runnerRecord(ctx, rec.pid);
-  const failures = [undefined, { code: 1 }, { code: 0, stdout: '' }, { code: 0, stdout: 'garbage' }, { code: 0, stdout: '42 1 42 00:01 00:00 work', timedOut: true }];
+  const failures = [
+    undefined,
+    { code: 1 },
+    { code: 0, stdout: '' },
+    { code: 0, stdout: 'garbage' },
+    { code: 0, stdout: '42 1 42 00:01 00:00 work', timedOut: true },
+  ];
   for (const failure of failures) {
-    const deps = { pidAlive: () => true, groupAlive: () => true, alive: () => true,
-      run: (_cmd, _args, _input, opts) => { assert.equal(opts.timeoutMs, 10000); return failure; }, kill: noProcess };
+    const deps = {
+      pidAlive: () => true,
+      groupAlive: () => true,
+      alive: () => true,
+      run: (_cmd, _args, _input, opts) => {
+        assert.equal(opts.timeoutMs, 10000);
+        return failure;
+      },
+      kill: noProcess,
+    };
     assert.equal(runner.leaderCheck(rec, deps), 'unknown');
     assert.equal(runner.runnerState(ctx, deps).alive, null);
     assert.equal(runner.runnerState(ctx, deps).checked, 'process');
@@ -268,10 +381,18 @@ test('full process failure, empty output and timeout cannot free a lock or stop 
     assert.equal(stopped.stopped, false);
     assert.equal(runner.readJob(ctx, rec.id).state, 'running');
   }
-  const deps = { pidAlive: () => true, run: () => { throw new Error('ps failed'); } };
+  const deps = {
+    pidAlive: () => true,
+    run: () => {
+      throw new Error('ps failed');
+    },
+  };
   assert.equal(runner.leaderCheck(rec, deps), 'unknown');
   assert.equal(runner.lockHeldBy(rec, deps), true);
-  const good = { pidAlive: () => true, alive: () => true, nowMs: rec.startedAtMs + 1000,
+  const good = {
+    pidAlive: () => true,
+    alive: () => true,
+    nowMs: rec.startedAtMs + 1000,
     ps: [
       { pid: 42, ppid: 1, pgid: 42, ageSec: 1, command: 'work' },
       { pid: 43, ppid: 42, pgid: 42, ageSec: 1, command: 'child' },
@@ -286,7 +407,11 @@ test('full process failure, empty output and timeout cannot free a lock or stop 
 
 test('new retention and slow-command settings have validated defaults', (t) => {
   const ctx = fixture(t);
-  for (const [key, expected] of [['runner.keepDoneHours', 12], ['runner.archiveDays', 7], ['log.slowCommandMs', 5000]]) {
+  for (const [key, expected] of [
+    ['runner.keepDoneHours', 12],
+    ['runner.archiveDays', 7],
+    ['log.slowCommandMs', 5000],
+  ]) {
     assert.equal(config.get(ctx, key), expected);
     assert.throws(() => config.set(ctx, key, -1));
   }
@@ -298,10 +423,13 @@ test('a runner re-adopts a job whose process check timed out, without reporting 
   const rec = record(ctx, 1);
   const controller = new AbortController();
   const serving = runner.serve(ctx, {
-    signal: controller.signal, handleSignals: false, pollMs: 60000,
+    signal: controller.signal,
+    handleSignals: false,
+    pollMs: 60000,
     spawn: noProcess,
     deps: {
-      pidAlive: () => true, groupAlive: () => true,
+      pidAlive: () => true,
+      groupAlive: () => true,
       run: () => ({ code: 1, stdout: '', timedOut: true }),
       notify: noProcess,
     },
@@ -371,7 +499,11 @@ test('unknown runner: submit queues the job and succeeds when a runner picks it 
     }
     return false;
   })();
-  const rec = await runner.submit(ctx, { owner: 'script:test', cmd: ['work'], cwd: ctx.home }, { deps, waitMs: 2000 * slow() });
+  const rec = await runner.submit(
+    ctx,
+    { owner: 'script:test', cmd: ['work'], cwd: ctx.home },
+    { deps, waitMs: 2000 * slow() },
+  );
   assert.equal(await picker, true, 'the fake runner saw the queue file');
   assert.equal(rec.state, 'running');
 });
@@ -520,7 +652,8 @@ test('slow logger writes during an unfinished command, once, without arguments; 
   assert.deepEqual(Object.keys(row).sort(), ['command', 'steps', 'subcommand', 'time']);
   assert.equal(row.command, 'run');
   assert.equal(row.subcommand, 'list');
-  assert.ok(row.steps.records >= 10);
+  // the step begins a moment after the command, and a timer may fire up to a millisecond early
+  assert.ok(row.steps.records >= 5, 'records ' + row.steps.records);
   fs.writeFileSync(file, first.repeat(1000));
   let now = 0;
   const blocked = start(ctx, 'run', 'list', { nowMs: () => now });
@@ -536,3 +669,105 @@ test('slow logger writes during an unfinished command, once, without arguments; 
   off.finish();
   assert.equal(fs.existsSync(file), false);
 });
+
+// ---- FAB-4915 slice 2: lock probes and archive collisions ---------------------------------------------
+
+test('lock: a folder lock uses its creation time, ENOENT is not held, EACCES stays unverified', (t) => {
+  const ctx = fixture(t);
+  const nowMs = Date.now();
+  const deps = { nowMs, uptime: () => 100, kill: () => {}, run: noProcess, alive: () => true };
+
+  const olderJobLock = path.join(ctx.home, 'job-now.lock');
+  fs.mkdirSync(olderJobLock);
+  const newer = record(ctx, 21, { startedAtMs: nowMs - 60000, criticalLock: olderJobLock });
+  const newerJob = runner.list(ctx, { fast: true }, deps).find((j) => j.id === newer.id);
+  assert.deepEqual(newerJob.criticalReasons, ['lock'], 'a folder made during the job holds it');
+
+  const newerJobLock = path.join(ctx.home, 'job-older.lock');
+  fs.mkdirSync(newerJobLock);
+  const older = record(ctx, 22, { startedAtMs: nowMs + 60000, criticalLock: newerJobLock });
+  const olderJob = runner.list(ctx, { fast: true }, deps).find((j) => j.id === older.id);
+  assert.equal(olderJob.inCritical, false, 'a folder that predates the job does not hold it');
+
+  const goneLock = path.join(ctx.home, 'gone.lock');
+  fs.writeFileSync(goneLock, JSON.stringify({ pid: 9 }));
+  const gone = record(ctx, 23, { startedAtMs: nowMs - 1000, criticalLock: goneLock });
+  t.mock.method(fs, 'openSync', () => {
+    throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+  });
+  const goneJob = runner.list(ctx, { fast: true }, deps).find((j) => j.id === gone.id);
+  assert.equal(goneJob.inCritical, false, 'a lock that vanished between stat and open is not held');
+  t.mock.restoreAll();
+
+  const deniedLock = path.join(ctx.home, 'denied.lock');
+  fs.writeFileSync(deniedLock, JSON.stringify({ pid: 9 }));
+  const denied = record(ctx, 24, { startedAtMs: nowMs - 1000, criticalLock: deniedLock });
+  t.mock.method(fs, 'openSync', () => {
+    throw Object.assign(new Error('denied'), { code: 'EACCES' });
+  });
+  const deniedJob = runner.list(ctx, { fast: true }, deps).find((j) => j.id === denied.id);
+  assert.deepEqual(deniedJob.criticalReasons, ['lock-unverified']);
+});
+
+test('archive: an existing target is never overwritten and both copies survive', (t) => {
+  const ctx = fixture(t);
+  const nowMs = Date.now();
+  const doneDir = path.join(ctx.configDir, 'runner', 'jobs-done');
+  fs.mkdirSync(doneDir, { recursive: true });
+
+  const rec = record(ctx, 31, {
+    state: 'exited',
+    exitCode: 0,
+    pid: null,
+    pgid: null,
+    endedAt: new Date(nowMs - 48 * 3600e3).toISOString(),
+  });
+  const archiveTarget = path.join(doneDir, rec.id + '.json');
+  fs.writeFileSync(archiveTarget, JSON.stringify(Object.assign({}, rec, { endedAt: new Date(nowMs).toISOString() })));
+  const keptTarget = fs.readFileSync(archiveTarget, 'utf8');
+
+  const first = runner.archiveDone(ctx, { nowMs: nowMs });
+  assert.equal(first.moved, 0);
+  assert.ok(fs.existsSync(path.join(ctx.configDir, 'runner', 'jobs', rec.id + '.json')), 'the source stays');
+  assert.equal(fs.readFileSync(archiveTarget, 'utf8'), keptTarget, 'the archive was not overwritten');
+
+  const twin = record(ctx, 32, {
+    state: 'exited',
+    exitCode: 0,
+    pid: null,
+    pgid: null,
+    endedAt: new Date(nowMs - 48 * 3600e3).toISOString(),
+  });
+  const twinPath = path.join(ctx.configDir, 'runner', 'jobs', twin.id + '.json');
+  const twinRaw = fs.readFileSync(twinPath, 'utf8');
+  fs.writeFileSync(path.join(doneDir, twin.id + '.json'), twinRaw);
+  const second = runner.archiveDone(ctx, { nowMs: nowMs });
+  assert.equal(second.moved, 1);
+  assert.equal(fs.existsSync(twinPath), false, 'an identical copy is deduplicated');
+  assert.equal(fs.readFileSync(path.join(doneDir, twin.id + '.json'), 'utf8'), twinRaw);
+});
+
+test(
+  'lock: a named pipe in place of the lock file is unverified and never opened',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const ctx = fixture(t);
+    const pipe = path.join(ctx.home, 'job.lock');
+    assert.equal(spawnSync('mkfifo', [pipe]).status, 0);
+    const rec = record(ctx, 91, { criticalLock: pipe });
+    // in a process of its own: opening a pipe without a writer would block this one for ever
+    const r = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        "import { criticalOf } from './src/runner.js';" +
+          'console.log(JSON.stringify(criticalOf(JSON.parse(process.argv[1]), { alive: () => true })));',
+        JSON.stringify(rec),
+      ],
+      { cwd: path.join(path.dirname(fileURLToPath(import.meta.url)), '..'), encoding: 'utf8', timeout: 8000 * slow() },
+    );
+    assert.equal(r.status, 0, 'ended by ' + r.signal + ' ' + r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), { critical: true, reasons: ['lock-unverified'] });
+  },
+);
