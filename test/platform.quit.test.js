@@ -7,10 +7,12 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as appctl from '../src/platform.js';
+import { slow } from './helpers.js';
 
 const BUNDLE = 'com.anthropic.claudefordesktop';
 const row = (proc, bundle, win, kind, fields, buttons, pid) =>
   [proc, bundle, String(pid || 4242), String(win), kind, String(fields), buttons.join('||')].join('\t') + '\n';
+const osaScript = (args) => args.filter((_a, i) => args[i - 1] === '-e').join('\n');
 
 // A fake macOS: `up` is whether Claude runs; `dialogs` is what System Events lists; a press makes the
 // app quit. `denied` makes System Events answer with the accessibility error.
@@ -47,6 +49,7 @@ function fakeMac(opts) {
     throw new Error('unexpected osascript call: ' + script.slice(0, 80));
   };
   let slept = 0;
+  let t = 0;
   return {
     state: state,
     calls: calls,
@@ -54,8 +57,10 @@ function fakeMac(opts) {
     opts: {
       run: run,
       isRunning: () => state.up,
+      now: () => t,
       sleep: async (ms) => {
         slept += ms;
+        t += ms;
       },
       waitMs: 5000,
       pollMs: 500,
@@ -416,4 +421,201 @@ test('default real wall clock bounds wait without injected now or sleep', async 
   });
   assert.strictEqual(r.result, 'timeout');
   assert.ok(inspects <= 2, 'expected inspects <= 2, got ' + inspects);
+});
+
+// ---- FAB-4822 second slice: a process check needs a limit and three answers ----------------------
+
+function fakeOsascript(state) {
+  state.quits = 0;
+  state.run = function (cmd, args) {
+    if (cmd === 'sh') return state.process();
+    const script = osaScript(args);
+    if (/to quit/.test(script)) {
+      state.quits++;
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (/application processes whose background only/.test(script)) return { code: 0, stdout: '', stderr: '' };
+    throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+  };
+  return state;
+}
+
+test('K1: a clock that runs out between the press check and the press starts no press', async function () {
+  let armed = false;
+  let phase = 0;
+  let presses = 0;
+  const r = await appctl.quitClaude('darwin', {
+    now: function () {
+      if (!armed) return 0;
+      phase++;
+      return phase === 1 ? 900 : 1400;
+    },
+    waitMs: 1000,
+    pollMs: 500,
+    graceMs: 0,
+    isRunning: () => true,
+    sleep: async function () {},
+    run: function (_cmd, args) {
+      const script = osaScript(args);
+      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
+      if (/application processes whose background only/.test(script)) {
+        armed = true;
+        return { code: 0, stdout: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']), stderr: '' };
+      }
+      if (/on run argv/.test(script)) {
+        presses++;
+        return { code: 0, stdout: 'pressed', stderr: '' };
+      }
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(r.result, 'timeout');
+  assert.strictEqual(presses, 0, 'the press must not start when less than 200 ms are left');
+});
+
+test('K2: waitMs 0 still sends one quit request, with a 2000 ms limit', async function () {
+  let quits = 0;
+  let quitOptions = null;
+  const r = await appctl.quitClaude('darwin', {
+    waitMs: 0,
+    isRunning: () => true,
+    run: function (_cmd, args, _input, callOpts) {
+      const script = osaScript(args);
+      if (/to quit/.test(script)) {
+        quits++;
+        quitOptions = callOpts;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(quits, 1);
+  assert.ok(quitOptions, 'the quit request carries options');
+  assert.strictEqual(quitOptions.timeoutMs, 2000);
+  assert.strictEqual(r.result, 'timeout');
+});
+
+test('K3: a timed-out or unreadable process check is unknown, so the result is timeout, never closed', async function () {
+  const answers = [
+    { code: 1, stdout: '', stderr: '', timedOut: true },
+    { code: 0, stdout: '', stderr: '' },
+  ];
+  for (const answer of answers) {
+    let t = 0;
+    const fake = fakeOsascript({ process: () => answer });
+    const r = await appctl.quitClaude('darwin', {
+      now: () => t,
+      waitMs: 60,
+      pollMs: 20,
+      graceMs: 0,
+      sleep: async function (ms) {
+        t += ms;
+      },
+      run: fake.run,
+    });
+    assert.strictEqual(r.result, 'timeout', JSON.stringify(answer));
+    assert.strictEqual(fake.quits, 1, 'unknown at the first check still asks Claude to quit');
+  }
+});
+
+test('K4: only a numeric zero means the app is gone; a later zero closes after the quit request', async function () {
+  let t0 = 0;
+  const zeroFake = fakeOsascript({ process: () => ({ code: 0, stdout: '0\n', stderr: '' }) });
+  const zero = await appctl.quitClaude('darwin', {
+    now: () => t0,
+    waitMs: 100,
+    pollMs: 20,
+    graceMs: 0,
+    sleep: async function (ms) {
+      t0 += ms;
+    },
+    run: zeroFake.run,
+  });
+  assert.strictEqual(zero.result, 'closed');
+  assert.strictEqual(zeroFake.quits, 0, 'a stopped app is never asked to quit');
+
+  let t = 0;
+  const counts = ['2\n', '0\n'];
+  const fake = fakeOsascript({ process: () => ({ code: 0, stdout: counts.shift() || '0\n', stderr: '' }) });
+  const r = await appctl.quitClaude('darwin', {
+    now: () => t,
+    waitMs: 500,
+    pollMs: 20,
+    graceMs: 0,
+    sleep: async function (ms) {
+      t += ms;
+    },
+    run: fake.run,
+  });
+  assert.strictEqual(r.result, 'closed');
+  assert.strictEqual(fake.quits, 1, 'the quit request was sent before the app answered 0');
+});
+
+test('K5: a slow process check cannot stretch the call past one check after waitMs', async function () {
+  let t = 0;
+  let quits = 0;
+  const checkStarts = [];
+  const r = await appctl.quitClaude('darwin', {
+    now: () => t,
+    waitMs: 1200,
+    pollMs: 500,
+    graceMs: 0,
+    sleep: async function (ms) {
+      t += ms;
+    },
+    run: function (cmd, args) {
+      if (cmd === 'sh') {
+        checkStarts.push(t);
+        t += 2000;
+        return { code: 0, stdout: '2\n', stderr: '' };
+      }
+      const script = osaScript(args);
+      if (/to quit/.test(script)) {
+        quits++;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (/application processes whose background only/.test(script)) return { code: 0, stdout: '', stderr: '' };
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.strictEqual(r.result, 'timeout');
+  assert.strictEqual(quits, 1);
+  assert.strictEqual(checkStarts.length, 1, 'the first check already used the whole wait');
+  assert.ok(checkStarts.filter((s) => s >= 1200).length <= 1, 'at most one process check may start after the limit');
+  assert.ok(t <= 1200 + 2000, 'the call ends at most one check after the limit, t=' + t);
+});
+
+test('K6: a system clock jump back does not stretch the wait', async function () {
+  const realNow = Date.now;
+  let calls = 0;
+  Date.now = function () {
+    calls++;
+    return realNow() - (calls > 1 ? 120000 : 0);
+  };
+  try {
+    const waitMs = 400 * slow();
+    let inspects = 0;
+    const started = performance.now();
+    const r = await appctl.quitClaude('darwin', {
+      waitMs: waitMs,
+      pollMs: 10,
+      graceMs: 0,
+      isRunning: () => true,
+      run: function (_cmd, args) {
+        const script = osaScript(args);
+        if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
+        if (/application processes whose background only/.test(script)) {
+          inspects++;
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+      },
+    });
+    const took = performance.now() - started;
+    assert.strictEqual(r.result, 'timeout');
+    assert.ok(inspects > 0, 'the wait looked at the app at least once');
+    assert.ok(took < waitMs + 2000, 'the wait ended near its limit, took ' + took);
+  } finally {
+    Date.now = realNow;
+  }
 });
