@@ -1,0 +1,15 @@
+# Test fixtures carry FAKE or EXAMPLE in the value itself (house rule, FAB-4764, FAB-4791).
+# Only matched secrets under test/ for the listed rule IDs that hold FAKE or EXAMPLE are allowed;
+# unmarked secrets under test/ and any secret outside test/ still fail.
+# Note: targetRules is required because gitleaks 8.x global [[allowlists]] with paths skips
+# matching files before checking regexes, even with condition = "AND".
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Marked test fixtures under test/"
+condition = "AND"
+targetRules = ["jwt", "stripe-access-token", "generic-api-key"]
+paths = ['''^test/''']
+regexTarget = "secret"
+regexes = ['''FAKE|EXAMPLE''']

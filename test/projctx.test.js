@@ -26,7 +26,7 @@ const OPTS = {
 const SECRETS = {
   anthropic: 'sk-ant-' + 'A'.repeat(48),
   github: 'ghp_' + 'b'.repeat(36),
-  jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij',
+  jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.FAKEabcdefghij',
   aws: 'AKIA' + 'C'.repeat(16),
 };
 function assertNoSecrets(blob) {

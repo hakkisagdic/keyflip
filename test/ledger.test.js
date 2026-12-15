@@ -75,10 +75,10 @@ test('privacy: tokens, cookies, passwords and emails never reach the ledger; ema
     owner: 'script:owner@example.com',
     result: 'failed',
     reason:
-      'refresh failed for owner@example.com with sk-ant-oat01-AbCdEf0123456789 Bearer abcdefghijklmnop123 ' +
-      'password=hunter2 sessionKey-ABCDEF123 ghp_abcdefghij1234567890 stranger@other.org ' +
-      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c ' +
-      'opaque Zm9vYmFyQmF6UXV4MTIzNDU2Nzg5MEFCQ0RFRkdISUpLTE1O',
+      'refresh failed for owner@example.com with sk-ant-oat01-FAKEAbCdEf0123456789 Bearer FAKEabcdefghijklmnop123 ' +
+      'password=hunter2 sessionKey-ABCDEF123 ghp_FAKEabcdefghij1234567890 stranger@other.org ' +
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.FAKESflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c ' +
+      'opaque FAKEZm9vYmFyQmF6UXV4MTIzNDU2Nzg5MEFCQ0RFRkdISUpLTE1O',
   });
   const text = ledgerText(ctx);
   assertNoSecrets(text);
@@ -197,8 +197,8 @@ test('every desktop switch step writes exactly one ledger event of the right kin
 function blob(tok) {
   return JSON.stringify({
     claudeAiOauth: {
-      accessToken: 'sk-ant-oat01-' + tok + 'AbCdEf0123456789',
-      refreshToken: 'sk-ant-ort01-' + tok + 'ZyXwVu9876543210',
+      accessToken: 'sk-ant-oat01-' + tok + 'FAKEAbCdEf0123456789',
+      refreshToken: 'sk-ant-ort01-' + tok + 'FAKEZyXwVu9876543210',
       expiresAt: Date.UTC(2030, 0, 1),
       scopes: ['user:inference', 'user:profile'],
     },

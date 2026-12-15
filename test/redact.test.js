@@ -8,7 +8,7 @@ import { tmpdir } from './helpers.js';
 test('safeCause strips JSON content excerpts from SyntaxError messages', function () {
   let caught;
   try {
-    JSON.parse('{"accessToken":"zzplaceholderQQ1234","x":}');
+    JSON.parse('{"accessToken":"FAKEzzplaceholderQQ1234","x":}');
   } catch (e) {
     caught = e;
   }

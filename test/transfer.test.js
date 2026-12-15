@@ -138,7 +138,7 @@ test('import cause never leaks credential excerpts in util.inspect', function ()
   const corrupt = {
     format: 'keyflip-export',
     version: 1,
-    accounts: [{ name: 'x', cliCredentials: '{"accessToken":"zzplaceholderQQ1234","x":}' }],
+    accounts: [{ name: 'x', cliCredentials: '{"accessToken":"FAKEzzplaceholderQQ1234","x":}' }],
   };
   assert.throws(
     function () {
