@@ -61,8 +61,7 @@ function openChecked(p) {
   if (process.platform === 'win32' || typeof process.getuid !== 'function')
     throw new KeyFileError(file, 'owner and mode cannot be checked on this platform');
   const c = fs.constants;
-  if (typeof c.O_NOFOLLOW !== 'number')
-    throw new KeyFileError(file, 'symlinks cannot be refused on this platform');
+  if (typeof c.O_NOFOLLOW !== 'number') throw new KeyFileError(file, 'symlinks cannot be refused on this platform');
   let fd;
   try {
     // O_NONBLOCK: a FIFO in the key's place must be refused, not wait for a writer forever.

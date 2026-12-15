@@ -204,20 +204,46 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 let style = _styleModule.make(process.stdout); // may be re-made in main() once config ui.color is known
 
+// H3 + FAB-5439: the message of the auto-version commit. Closed set: the command and at most two
+// positional words that stand BEFORE the first flag, each a plain identifier of at most 64
+// characters. A flag's value (a URL, a path, a key pasted where a path belongs) never reaches the
+// history, and any other word is left out instead of being guessed at.
+const VCS_WORD = /^[A-Za-z0-9][A-Za-z0-9._@+:-]{0,63}$/;
+function vcsLabel(cmd, rest) {
+  const words = [];
+  const head = typeof cmd === 'string' && VCS_WORD.test(cmd) ? cmd : '';
+  if (!head) return 'update';
+  words.push(head);
+  const args = Array.isArray(rest) ? rest : [];
+  for (let i = 0; i < args.length && words.length < 3; i++) {
+    const a = args[i];
+    if (typeof a !== 'string' || !a || a[0] === '-') break;
+    if (!VCS_WORD.test(a)) break;
+    words.push(a);
+  }
+  return words.join(' ');
+}
+
 // Serialize every mutation across processes (double-fired alias, launcher app
 // racing a terminal, two menus) so a switch can never interleave with another.
 async function withLock(ctx, fn, resource) {
   const l = await lock.acquire(ctx.configDir, resource ? { resource: resource } : undefined);
   let ok = false;
+  // A command refuses through fail() (exit code set, no throw). FAB-5439: a refused command writes
+  // no history, so the exit code is watched for THIS call only and the caller's own is kept.
+  const exitBefore = process.exitCode;
+  process.exitCode = undefined;
   try {
     const r = await fn();
     ok = true;
     return r;
   } finally {
+    const refused = !!process.exitCode;
+    if (!refused) process.exitCode = exitBefore;
     l.release();
     // H3: version every successful mutation (best-effort, secrets git-ignored). Single
     // funnel point — the command label is stashed on ctx by main().
-    if (ok) {
+    if (ok && !refused) {
       try {
         _vcs.autoCommit(ctx, ctx._vcsLabel || resource || 'update');
       } catch (e) {
@@ -21386,17 +21412,8 @@ async function main(argv, injectedCtx) {
     /* keep the default style */
   }
   logmod.init(ctx.configDir, debug);
-  // H3: a descriptive label for the auto-version commit (argv holds no secrets by rule).
-  ctx._vcsLabel =
-    [cmd]
-      .concat(
-        rest
-          .filter(function (a) {
-            return a && a[0] !== '-';
-          })
-          .slice(0, 2),
-      )
-      .join(' ') || 'update';
+  // H3: a descriptive label for the auto-version commit.
+  ctx._vcsLabel = vcsLabel(cmd, rest);
   const helpOnly = ownHelpRequested(cmd, rest);
   if (!helpOnly) {
     try {
@@ -22528,4 +22545,5 @@ export {
   waitForQuit,
   convWatchLockWaitMinutes,
   convWatchTick,
+  vcsLabel,
 };
