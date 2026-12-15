@@ -9,6 +9,9 @@ import os from 'os';
 import path from 'path';
 import * as handoff from '../src/handoff.js';
 import * as secretscan from '../src/secretscan.js';
+import { fake, UPPER_DIGITS } from './fake-secret.js'; // FAB-4791: fake keys made at run time
+
+const STRIPE_KEY = fake('sk_live_', 24);
 
 const NOW = function () {
   return '2026-07-12T10:00:00.000Z';
@@ -127,10 +130,10 @@ test('continuePrompt: tolerates null pkg / null opts', function () {
 // ---- SECURITY: a leaked secret must never reach the emitted prompt ------------------------------
 test('SECURITY: secrets that slipped into the package are redacted out of the prompt', function () {
   const LEAKS = {
-    anthropic: 'sk-ant-api03-FAKEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-    github: 'ghp_FAKEABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
-    aws: 'AKIAIOSFODNN7EXAMPLE',
-    google: 'AIzaFAKESyD-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456',
+    anthropic: fake('sk-ant-api03-', 36),
+    github: fake('ghp_', 36),
+    aws: fake('AKIA', 16, UPPER_DIGITS),
+    google: fake('AIza', 35),
   };
   const pkg = {
     project: { name: 'Proj ' + LEAKS.anthropic, description: 'db pass leaked: ' + LEAKS.aws },
@@ -158,17 +161,17 @@ test('SECURITY: secrets that slipped into the package are redacted out of the pr
 
 test('SECURITY: env carries NAMES only — never a value, even if a value field is present', function () {
   const md = handoff.continuePrompt(
-    { env: [{ name: 'STRIPE_SECRET', value: 'sk_live_FAKEABCDEFGHIJKLMNOP', description: 'billing' }] },
+    { env: [{ name: 'STRIPE_SECRET', value: STRIPE_KEY, description: 'billing' }] },
     {},
   );
   assert.ok(md.indexOf('STRIPE_SECRET') !== -1, 'name kept');
-  assert.strictEqual(md.indexOf('sk_live_FAKEABCDEFGHIJKLMNOP'), -1, 'value never emitted');
+  assert.strictEqual(md.indexOf(STRIPE_KEY), -1, 'value never emitted');
 });
 
 test('redactText: injectable scanner, never throws on non-strings', function () {
   assert.strictEqual(handoff.redactText(null, secretscan), '');
   assert.strictEqual(handoff.redactText(12345, secretscan), '12345');
-  assert.ok(handoff.redactText('token sk-ant-api03-FAKEXXXXXXXXXXXXXXXXXXXX end', secretscan).indexOf('sk-ant') === -1);
+  assert.ok(handoff.redactText('token ' + fake('sk-ant-api03-', 20) + ' end', secretscan).indexOf('sk-ant') === -1);
 });
 
 // ---- prototype-pollution safety ----------------------------------------------------------------

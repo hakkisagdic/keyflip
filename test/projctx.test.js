@@ -8,6 +8,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as ctxstore from '../src/projctx.js';
+import { jwt as fakeJwt } from './fake-secret.js'; // FAB-4791: a fake token made at run time
 
 function tmpProject() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-projctx-'));
@@ -26,7 +27,7 @@ const OPTS = {
 const SECRETS = {
   anthropic: 'sk-ant-' + 'A'.repeat(48),
   github: 'ghp_' + 'b'.repeat(36),
-  jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.FAKEabcdefghij',
+  jwt: fakeJwt(),
   aws: 'AKIA' + 'C'.repeat(16),
 };
 function assertNoSecrets(blob) {

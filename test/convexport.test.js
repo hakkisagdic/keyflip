@@ -6,13 +6,16 @@ import fs from 'fs';
 import path from 'path';
 import { tmpdir } from './helpers.js';
 import * as convexport from '../src/convexport.js';
+import { fake } from './fake-secret.js'; // FAB-4791: a fake key made at run time
+
+const LIVE_KEY = fake('sk-live-', 16);
 
 function conv(overrides) {
   const messages = [
     { role: 'user', text: 'Please fix the failing CI job.', ts: '2026-01-01T10:00:00.000Z', tools: [] },
     {
       role: 'assistant',
-      text: 'Reading the logs.\nAPI_KEY=sk-live-FAKE1234567890',
+      text: 'Reading the logs.\nAPI_KEY=' + LIVE_KEY,
       ts: '2026-01-01T10:00:01.000Z',
       tools: ['Read', 'Bash'],
     },
@@ -47,12 +50,12 @@ test('markdown: frontmatter, roles, tool summary, and secret masking by default'
   assert.match(r.content, /# Fix CI/);
   assert.match(r.content, /You/);
   assert.match(r.content, /used Read, Bash/);
-  assert.ok(!/sk-live-FAKE1234567890/.test(r.content));
+  assert.ok(r.content.indexOf(LIVE_KEY) === -1);
   assert.match(r.content, /API_KEY=/);
 
   const raw = convexport.render(conv(), { format: 'md', redact: false });
   assert.strictEqual(raw.redacted, 0);
-  assert.match(raw.content, /sk-live-FAKE1234567890/);
+  assert.ok(raw.content.indexOf(LIVE_KEY) !== -1);
 });
 
 test('JSON and HTML render the same conversation; HTML escapes markup', function () {
@@ -163,7 +166,7 @@ test('transfer bundle names the target, keeps the transcript, and redacts in one
   const md = fs.readFileSync(path.join(out, 'CONTINUE.md'), 'utf8');
   assert.match(md, /Continue this conversation in Codex CLI \/ ChatGPT desktop/);
   assert.match(md, /secrets redacted: 1/);
-  assert.ok(!/sk-live-FAKE1234567890/.test(md));
+  assert.ok(md.indexOf(LIVE_KEY) === -1);
   assert.match(fs.readFileSync(path.join(out, 'README.md'), 'utf8'), /Native import available: no/);
 
   const json = JSON.parse(fs.readFileSync(path.join(out, 'conversation.json'), 'utf8'));

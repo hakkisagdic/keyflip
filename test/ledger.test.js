@@ -9,6 +9,7 @@ import * as ledger from '../src/ledger.js';
 import * as profiles from '../src/profiles.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as core from '../src/core.js';
+import { fake, jwt as fakeJwt } from './fake-secret.js'; // FAB-4791: fake keys made at run time
 
 const T0 = Date.UTC(2026, 11, 1, 12, 0, 0); // 2026-12-01T12:00:00Z
 
@@ -75,9 +76,9 @@ test('privacy: tokens, cookies, passwords and emails never reach the ledger; ema
     owner: 'script:owner@example.com',
     result: 'failed',
     reason:
-      'refresh failed for owner@example.com with sk-ant-oat01-FAKEAbCdEf0123456789 Bearer FAKEabcdefghijklmnop123 ' +
+      'refresh failed for owner@example.com with ' + fake('sk-ant-oat01-', 20) + ' Bearer FAKEabcdefghijklmnop123 ' +
       'password=hunter2 sessionKey-ABCDEF123 ghp_FAKEabcdefghij1234567890 stranger@other.org ' +
-      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.FAKESflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c ' +
+      fakeJwt() + ' ' +
       'opaque FAKEZm9vYmFyQmF6UXV4MTIzNDU2Nzg5MEFCQ0RFRkdISUpLTE1O',
   });
   const text = ledgerText(ctx);
