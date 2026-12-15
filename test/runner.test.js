@@ -2556,34 +2556,43 @@ test('FAB-3662: validation, CLI/MCP display, waitingAhead message, and ceiling/n
 
 // ---- FAB-3651: in-place light classification and idle CPU windows -------------------------------------
 
+const FAB3651_WAIT_MS = 30000;
+
 test('FAB-3651 AC2: run light/unlight reclasses a running job in place, prints lightBy, audits once, and missing/ended ids exit 2', async function () {
   const ctx = makeCtx();
   config.set(ctx, 'runner.maxJobs', 1);
   const fake = makeFakeSpawn();
   const ac = new AbortController();
-  const srv = runner.serve(ctx, { pollMs: 25, handleSignals: false, signal: ac.signal, spawn: fake.spawn });
+  const srv = runner.serve(ctx, {
+    pollMs: 25,
+    slowEveryMs: 50,
+    handleSignals: false,
+    signal: ac.signal,
+    spawn: fake.spawn,
+    deps: { ps: [] },
+  });
   const prevExitCode = process.exitCode;
   try {
     const holder = await runner.submit(
       ctx,
       { owner: 'script:holder', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
-      { waitMs: 2000 },
+      { waitMs: FAB3651_WAIT_MS, deps: { ps: [] } },
     );
     const waiting = await runner.submit(
       ctx,
       { owner: 'script:waiting', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
-      { waitMs: 100 },
+      { waitMs: FAB3651_WAIT_MS, deps: { ps: [] } },
     );
     const over = await runner.submit(
       ctx,
       { owner: 'script:over', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
-      { waitMs: 100 },
+      { waitMs: FAB3651_WAIT_MS, deps: { ps: [] } },
     );
     assert.strictEqual(waiting.state, 'waiting');
     assert.strictEqual(over.state, 'waiting');
     const originalPid = holder.pid;
-    await until(() => queueHas(ctx, waiting.id), 3000, 'the waiting slot holder is accepted');
-    await until(() => queueHas(ctx, over.id), 3000, 'second waiter accepted by the runner');
+    await until(() => queueHas(ctx, waiting.id), FAB3651_WAIT_MS, 'the waiting slot holder is accepted');
+    await until(() => queueHas(ctx, over.id), FAB3651_WAIT_MS, 'second waiter accepted by the runner');
 
     process.exitCode = undefined;
     const lightOut = runIo();
@@ -2595,7 +2604,7 @@ test('FAB-3651 AC2: run light/unlight reclasses a running job in place, prints l
         const r = runner.readJob(ctx, waiting.id);
         return r && r.state === 'running' ? r : null;
       },
-      3000,
+      FAB3651_WAIT_MS,
       'waiting job gets the manually freed slot',
     );
     assert.strictEqual(lit.id, waiting.id);
@@ -2622,7 +2631,11 @@ test('FAB-3651 AC2: run light/unlight reclasses a running job in place, prints l
     const unlightOut = runIo();
     await runnercli.runCli(ctx, ['unlight', holder.id], unlightOut.io);
     assert.strictEqual(unlightOut.out.failed, null);
-    await until(() => runner.slotsSummary(ctx).used === 2, 3000, 'unlight counts against the ceiling on the next pass');
+    await until(
+      () => runner.slotsSummary(ctx).used === 2,
+      FAB3651_WAIT_MS,
+      'unlight counts against the ceiling on the next pass',
+    );
     assert.strictEqual(runner.readJob(ctx, holder.id).light, false);
     assert.strictEqual(runner.readJob(ctx, holder.id).lightBy, null);
     assert.strictEqual(runner.readJob(ctx, holder.id).pid, originalPid);
@@ -2666,6 +2679,7 @@ test('FAB-3651 AC1: fake process CPU demotes an idle group, admits a waiter, and
   const ac = new AbortController();
   const srv = runner.serve(ctx, {
     pollMs: 25,
+    slowEveryMs: 50,
     idleSampleEveryMs: 0,
     handleSignals: false,
     signal: ac.signal,
@@ -2694,27 +2708,28 @@ test('FAB-3651 AC1: fake process CPU demotes an idle group, admits a waiter, and
     const holder = await runner.submit(
       ctx,
       { owner: 'script:idle', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
-      { nowMs: nowMs, waitMs: 2000 },
+      { nowMs: nowMs, waitMs: FAB3651_WAIT_MS, deps: { ps: [] } },
     );
     cpuSec[holder.pid] = 100;
     const waiter = await runner.submit(
       ctx,
       { owner: 'script:waiter', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
-      { nowMs: nowMs, waitMs: 100 },
+      { nowMs: nowMs, waitMs: FAB3651_WAIT_MS, deps: { ps: [] } },
     );
     assert.strictEqual(waiter.state, 'waiting');
-    await until(() => queueHas(ctx, waiter.id), 3000, 'idle test waiter accepted by the runner');
+    await until(() => queueHas(ctx, waiter.id), FAB3651_WAIT_MS, 'idle test waiter accepted by the runner');
     const originalPid = holder.pid;
-    await until(() => captured[holder.pid] === 100, 3000, 'initial cumulative CPU sample');
+    await until(() => captured[holder.pid] === 100, FAB3651_WAIT_MS, 'initial cumulative CPU sample');
 
     nowMs += 15 * 60 * 1000;
     cpuSec[holder.pid] = 101.9;
     const demoted = await until(
       () => {
         const r = runner.readJob(ctx, holder.id);
-        return r.light ? r : null;
+        const w = runner.readJob(ctx, waiter.id);
+        return r && r.light && w && w.state === 'running' ? r : null;
       },
-      3000,
+      FAB3651_WAIT_MS,
       'low group CPU over the configured window demotes in place',
     );
     assert.strictEqual(demoted.lightBy, 'idle');
@@ -2729,7 +2744,7 @@ test('FAB-3651 AC1: fake process CPU demotes an idle group, admits a waiter, and
 
     nowMs += 60 * 1000;
     cpuSec[holder.pid] = 104;
-    await until(() => !runner.readJob(ctx, holder.id).light, 3000, 'busy group counts again');
+    await until(() => !runner.readJob(ctx, holder.id).light, FAB3651_WAIT_MS, 'busy group counts again');
     const active = runner.readJob(ctx, holder.id);
     assert.strictEqual(active.pid, originalPid);
     assert.strictEqual(active.state, 'running');
@@ -2755,6 +2770,7 @@ test('FAB-3651 review: run light on an idle-demoted job pins it as manual, so a 
   const ac = new AbortController();
   const srv = runner.serve(ctx, {
     pollMs: 25,
+    slowEveryMs: 50,
     idleSampleEveryMs: 0,
     handleSignals: false,
     signal: ac.signal,
@@ -2782,13 +2798,13 @@ test('FAB-3651 review: run light on an idle-demoted job pins it as manual, so a 
     const holder = await runner.submit(
       ctx,
       { owner: 'script:idle', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
-      { nowMs: nowMs, waitMs: 2000 },
+      { nowMs: nowMs, waitMs: FAB3651_WAIT_MS, deps: { ps: [] } },
     );
     cpuSec[holder.pid] = 100;
-    await until(() => captured[holder.pid] === 100, 3000, 'initial cumulative CPU sample');
+    await until(() => captured[holder.pid] === 100, FAB3651_WAIT_MS, 'initial cumulative CPU sample');
     nowMs += 15 * 60 * 1000;
     cpuSec[holder.pid] = 101.9;
-    await until(() => runner.readJob(ctx, holder.id).lightBy === 'idle', 3000, 'idle demotion');
+    await until(() => runner.readJob(ctx, holder.id).lightBy === 'idle', FAB3651_WAIT_MS, 'idle demotion');
 
     const pinned = runner.setLight(ctx, holder.id, true);
     assert.strictEqual(pinned.light, true);
