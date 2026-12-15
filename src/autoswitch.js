@@ -545,9 +545,10 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
   // A spent account (100% used) cannot call the model at all, so the anti-ping-pong interval must not
   // keep it there. Only the interval yields: the stopped-switch and quit-retry guards still hold.
   const exhausted = eff.headroom <= 0;
-  const intervalOverridden = !!cd && exhausted && cd === 'minimum switch interval active';
-  if (cd && !intervalOverridden)
-    return result('cooldown', { target: picked.name, reason: cd }, over + ' — not switching yet (' + cd + ')');
+  const hard = exhausted ? _desktopflow.checkCooldown(ctx, picked.name, nowMs, minHours, { skipInterval: true }) : cd;
+  if (hard)
+    return result('cooldown', { target: picked.name, reason: hard }, over + ' — not switching yet (' + hard + ')');
+  const intervalOverridden = !!cd && exhausted && !hard;
   const overrideNote = intervalOverridden ? '; exhausted: interval overridden' : '';
 
   const action = {

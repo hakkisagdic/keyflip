@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A spent (100 %) app account now leaves Claude Desktop inside the minimum switch interval (FAB-5033, `src/kfagent/desktopflow.js`, `src/autoswitch.js`).** The journaled desktop flow honoured autoswitch's interval override only on paper; `checkCooldown` now accepts `{ skipInterval: true }` so `runTick` skips the minimum switch interval for an exhausted request while still honouring a `stopped` or `quit-failed` flow hidden behind a newer `completed` one, and `autoswitch.tick` reports that real blocking guard instead of overriding it.
 - **Conversation-index watch ticks wait briefly for a held build lock and always report their result (FAB-5265, `src/cli.js`, `test/conv-watch.test.js`).** `keyflip conv index --watch` retries a busy index build every 60 seconds for `KEYFLIP_WATCH_LOCK_WAIT_MIN` minutes (default `10`, `0` skips immediately), then reports either the normal build result or the lock holder's pid and start time. A quiet successful tick now writes `no change`, and JSON ticks retain `{ watched, at, report }` with `changed: 0` or `skipped` metadata, so an unattended watch log advances once per completed tick.
 
 ### Added

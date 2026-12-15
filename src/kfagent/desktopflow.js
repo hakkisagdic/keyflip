@@ -91,9 +91,10 @@ function stepDone(rec, name) {
 // so Claude is not asked to quit on every service tick. A manual switch (minHours 0) is not held back.
 const QUIT_RETRY_MS = 30 * 60 * 1000;
 
-function checkCooldown(ctx, target, nowMs, minHours) {
+function checkCooldown(ctx, target, nowMs, minHours, opts) {
   const minMs = Math.max(0, minHours) * 3600 * 1000;
   if (!minMs) return null;
+  const skipInterval = Boolean(opts && opts.skipInterval === true);
   const all = _journal.listAll(ctx);
   for (let i = all.length - 1; i >= 0; i--) {
     const j = all[i];
@@ -106,6 +107,7 @@ function checkCooldown(ctx, target, nowMs, minHours) {
       return 'cooldown active after stopped switch for ' + target;
     }
     if (j.result === 'completed') {
+      if (skipInterval) continue;
       return 'minimum switch interval active';
     }
   }
@@ -240,16 +242,29 @@ async function runTick(ctx, opts) {
     if (!opts.target) {
       return { result: 'none', step: null, reason: 'no target' };
     }
-    const cdReason = checkCooldown(ctx, opts.target, now(), minSwitchIntervalHours);
+    const checkNow = now();
+    const skipInterval = opts.exhausted === true;
+    const cdReason = checkCooldown(ctx, opts.target, checkNow, minSwitchIntervalHours, {
+      skipInterval: skipInterval,
+    });
     if (cdReason) {
       return { result: 'deferred', step: 'prepare', reason: cdReason };
     }
+    const intervalOverridden =
+      skipInterval &&
+      checkCooldown(ctx, opts.target, checkNow, minSwitchIntervalHours) === 'minimum switch interval active';
     rec = _journal.open(ctx, {
       target: opts.target,
-      nowMs: now(),
+      nowMs: checkNow,
       trigger: opts.trigger,
       turnWaitSeconds: turnWaitSeconds,
     });
+    if (intervalOverridden) {
+      _log.log(
+        'desktop: exhausted account — minimum switch interval overridden for ' +
+          _journal.sanitizeText(opts.target, ctx && ctx.home).replace(/[\r\n]+/g, ' '),
+      );
+    }
   }
 
   async function hook(stepName) {
