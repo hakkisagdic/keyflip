@@ -10196,6 +10196,61 @@ async function convBuild(ctx, rest, embedDefault) {
   report.ms = Date.now() - t0;
   return report;
 }
+
+function convWatchLockWaitMinutes(value) {
+  if (value == null || value === '') return 10;
+  const minutes = Number(value);
+  return Number.isInteger(minutes) && minutes >= 0 ? minutes : 10;
+}
+
+// One watch tick is kept separate from the infinite loop so its lock wait can be tested without
+// touching the user's index, wall clock, or timers. A failed build is reported without becoming a no-change tick.
+async function convWatchTick(opts) {
+  const waitMinutes = Number.isInteger(opts.waitMinutes) && opts.waitMinutes >= 0 ? opts.waitMinutes : 10;
+  let report;
+  try {
+    report = await opts.build();
+    let waitedMs = 0;
+    const maxWaitMs = waitMinutes * 60 * 1000;
+
+    while (report && report.busy && waitedMs < maxWaitMs) {
+      await opts.sleep(60000);
+      waitedMs += 60000;
+      report = await opts.build();
+    }
+  } catch (error) {
+    const at = opts.clock();
+    const payload = { watched: true, at: at, report: null, failed: true };
+    opts.write(opts.json ? payload : '  ↳ failed: build failed (' + at + ')');
+    if (opts.onFailure) opts.onFailure(error);
+    return payload;
+  }
+
+  const at = opts.clock();
+  const payload = { watched: true, at: at, report: report };
+  let line;
+  if (report && report.busy) {
+    const skipped = { pid: report.busyPid || null, startedAt: report.busyStartedAt || null };
+    payload.skipped = skipped;
+    line =
+      '  ↳ skipped: build lock held by pid ' +
+      (skipped.pid == null ? '?' : skipped.pid) +
+      ' since ' +
+      (skipped.startedAt == null ? '?' : skipped.startedAt) +
+      ' (' +
+      at +
+      ')';
+  } else if (report && (report.changed || report.removed)) {
+    line = '  ↳ ' + report.changed + ' changed · ' + report.removed + ' removed (' + at + ')';
+  } else {
+    payload.changed = 0;
+    line = '  ↳ no change (' + at + ')';
+  }
+
+  opts.write(opts.json ? payload : line);
+  return payload;
+}
+
 // FAB-2914 D3: `conv index --embed-raw` gives the raw layer its float16 vectors at low priority.
 async function convEmbedRaw(ctx, rest) {
   const duty = convInt(rest, '--duty', _convindex.RAW_EMBED_DUTY, 1, 100);
@@ -11450,22 +11505,29 @@ async function cmdConv(ctx, rest) {
           '. Ctrl-C to stop.',
       );
       logmod.log('conv index --watch started (' + minutes + 'min, embed=' + embed + ')');
+      const lockWaitMinutes = convWatchLockWaitMinutes(process.env.KEYFLIP_WATCH_LOCK_WAIT_MIN);
       for (;;) {
-        let r;
         try {
-          r = await convBuild(ctx, args, embed);
+          await convWatchTick({
+            build: function () {
+              return convBuild(ctx, args, embed);
+            },
+            clock: function () {
+              return new Date().toISOString();
+            },
+            sleep: sleep,
+            waitMinutes: lockWaitMinutes,
+            json: JSON_MODE,
+            write: function (value) {
+              if (JSON_MODE) jsonOut(value);
+              else print(value);
+            },
+            onFailure: function (error) {
+              logmod.log('conv watch tick failed: ' + ((error && error.message) || String(error)));
+            },
+          });
         } catch (e) {
           logmod.log('conv watch tick failed: ' + ((e && e.message) || String(e)));
-          r = null;
-        }
-        if (r && (r.changed || r.removed)) {
-          const when = new Date().toISOString();
-          if (JSON_MODE) {
-            jsonOut({ watched: true, at: when, report: r });
-          } else {
-            print('  ' + style.ok('↳') + ' ' + r.changed + ' changed · ' + r.removed + ' removed (' + when + ')');
-            if (r.embedded) print('    ' + style.dim(r.embedded + ' conversation(s) re-embedded'));
-          }
         }
         await sleep(minutes * 60 * 1000);
       }
@@ -22325,4 +22387,6 @@ export {
   switchDesktopLogin,
   consolidateAndReport,
   waitForQuit,
+  convWatchLockWaitMinutes,
+  convWatchTick,
 };
