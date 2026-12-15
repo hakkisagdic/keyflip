@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Desktop switch whose journaled flow is already waiting at the turn edge gets the exhausted grace when the app account reaches 100% (FAB-5034, `src/autoswitch.js`).** Autoswitch returned early for an open flow and never marked the pending request exhausted, so busy sessions kept the full turn wait instead of `desktop.exhaustedGraceMinutes`.
 - **Conversation-index watch ticks wait briefly for a held build lock and always report their result (FAB-5265, `src/cli.js`, `test/conv-watch.test.js`).** `keyflip conv index --watch` retries a busy index build every 60 seconds for `KEYFLIP_WATCH_LOCK_WAIT_MIN` minutes (default `10`, `0` skips immediately), then reports either the normal build result or the lock holder's pid and start time. A quiet successful tick now writes `no change`, and JSON ticks retain `{ watched, at, report }` with `changed: 0` or `skipped` metadata, so an unattended watch log advances once per completed tick.
 
 ### Added

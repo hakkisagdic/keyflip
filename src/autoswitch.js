@@ -509,6 +509,8 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     ' min for a busy session';
   const flow = _journal.listOpen(ctx)[0];
   if (flow && inPool(flow.target)) {
+    // The flow reads `exhausted` from the pending record each agent tick, so a running flow gets the grace too (FAB-5034).
+    if (eff.headroom <= 0) _desktoprestart.markPendingExhausted(ctx, flow.target);
     return result(
       'requested',
       { target: flow.target, inFlight: true },
