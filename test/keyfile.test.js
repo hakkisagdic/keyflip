@@ -10,8 +10,8 @@ import path from 'path';
 import { spawnSync } from 'child_process';
 import * as keyfile from '../src/keyfile.js';
 
-const FAKE = 'sk-FAKE-EXAMPLE-0001';
-const FAKE2 = 'sk-FAKE-EXAMPLE-0002';
+const FAKE = 'FAKE-EXAMPLE-KEY-0001';
+const FAKE2 = 'FAKE-EXAMPLE-KEY-0002';
 const posix = process.platform !== 'win32';
 
 function tmpdir() {
@@ -115,7 +115,7 @@ test('size: empty and over 4096 bytes are refused, exactly 4096 is read', { skip
 
 test('content that is not one printable token is refused', { skip: !posix }, function () {
   const dir = tmpdir();
-  ['sk-FAKE-EXAMPLE-0001\nsecond-line', 'sk-FAKE EXAMPLE', 'sk-FAKE-EXAMPLE\u0000x', 'sk-FAKE-EXAMPLE-ç'].forEach(
+  ['FAKE-EXAMPLE-KEY-0001\nsecond-line', 'FAKE-KEY EXAMPLE', 'FAKE-EXAMPLE-KEY\u0000x', 'FAKE-EXAMPLE-KEY-ç'].forEach(
     function (c) {
       const f = keyFile(dir, c);
       refused(() => keyfile.read(f), /single-line key/);
