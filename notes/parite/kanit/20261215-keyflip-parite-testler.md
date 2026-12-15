@@ -1,5 +1,7 @@
 # Kanıt: testler ve denemeler (FAB-5260)
 
+> İkinci tur (15 Ara): tam `npm test` sürücü tarafından heavy slot içinde bir kez koşuldu; sonuç `test-ozet.txt` ve `test-sonuc.tsv` dosyalarında (272 dosyanın 271'i geçti, kırmızı: `test/convbits.test.js`, tek başına 18/18 geçti). Aşağıdaki "Tam koşu yapılmadı" bölümü ilk turun durumudur.
+
 ## Tam koşu yapılmadı
 
 - `~/.claude/scripts/machine-resources.sh check` → `Operation not permitted` (çıkış 126); `heavy_slot.sh` de sandbox dışında.

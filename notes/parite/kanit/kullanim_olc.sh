@@ -36,31 +36,47 @@ count_ledger() { # $1 = 7d | 30d
     });' "$1" || echo "ledger	$1	(okunamadı: çıktı çözülemedi)	-"
 }
 
+# The whole file is read here, line by line: `keyflip log` reads only the last 256 KB of it and does not say
+# so in --json (round 2 found 7- and 30-day counts that were equal for every word). Only the first word of
+# each line is counted; no line is printed. The first line's date is printed so the window can be judged.
 count_log() { # $1 = 7 | 30 (days)
   st=$(src_state "$CFG/logs/keyflip.log" f); [ -n "$st" ] && { echo "log	${1}d	($st)	-"; return; }
-  since=$(node -e 'console.log(new Date(Date.now() - process.argv[1] * 86400000).toISOString())' "$1")
-  out=$("$KF" log --tail 100000 --since "$since" --json 2>/dev/null) || { echo "log	${1}d	okunamadı"; return; }
-  printf '%s' "$out" | node -e '
-    let s = ""; process.stdin.on("data", (c) => (s += c)).on("end", () => {
-      const j = JSON.parse(s); const n = {};
-      for (const e of j.entries || []) { const w = String(e.msg || "").split(/[ :]/)[0] || "(boş)"; n[w] = (n[w] || 0) + 1; }
-      for (const k of Object.keys(n).sort()) console.log("log\t" + process.argv[1] + "d\t" + k + "\t" + n[k]);
-      if (j.truncated) console.log("log\t" + process.argv[1] + "d\t(UYARI: okuma sınırı, eski satırlar eksik olabilir)\t-");
-    });' "$1" || echo "log	${1}d	(okunamadı: çıktı çözülemedi)	-"
+  node -e '
+    const fs = require("fs"); const rl = require("readline");
+    const days = Number(process.argv[2]); const from = Date.now() - days * 86400000; const n = {}; let first = null, bad = 0;
+    const r = rl.createInterface({ input: fs.createReadStream(process.argv[1]) });
+    r.on("line", (l) => {
+      const sp = l.indexOf(" "); const t = Date.parse(sp > 0 ? l.slice(0, sp) : "");
+      if (!(t > 0)) { bad++; return; }
+      if (first === null) first = t;
+      if (t < from) return;
+      const w = l.slice(sp + 1).split(/[ :]/)[0] || "(boş)"; n[w] = (n[w] || 0) + 1;
+    });
+    r.on("close", () => {
+      for (const k of Object.keys(n).sort()) console.log("log\t" + days + "d\t" + k + "\t" + n[k]);
+      console.log("log\t" + days + "d\t(ilk satır)\t" + (first === null ? "-" : new Date(first).toISOString().slice(0, 10)));
+      if (bad) console.log("log\t" + days + "d\t(tarihsiz satır)\t" + bad);
+    });
+    r.on("error", () => { console.log("log\t" + days + "d\t(okunamadı)\t-"); process.exitCode = 1; });' "$CFG/logs/keyflip.log" "$1" ||
+    echo "log	${1}d	(okunamadı: okuma hatası)	-"
 }
 
 count_history() {
   st=$(src_state "$CFG/.git" d); [ -n "$st" ] && { echo "history	-	($st)	-"; return; }
-  out=$("$KF" history 5000 --json 2>/dev/null) || { echo "history	-	okunamadı"; return; }
+  # Subjects read "keyflip: <command> ..."; the word after that prefix is the command (round 1 counted the
+  # prefix and every commit landed under "keyflip"). A list as long as the limit means older commits are cut.
+  lim=100000
+  out=$("$KF" history "$lim" --json 2>/dev/null) || { echo "history	-	okunamadı"; return; }
   printf '%s' "$out" | node -e '
     let s = ""; process.stdin.on("data", (c) => (s += c)).on("end", () => {
-      const j = JSON.parse(s); const now = Date.now();
+      const j = JSON.parse(s); const now = Date.now(); const all = j.history || [];
       for (const days of [7, 30]) { const n = {};
-        for (const h of j.history || []) { const t = Date.parse(h.date); if (!(t >= now - days * 86400000)) continue;
-          const w = String(h.subject || "").split(/[ :]/)[0] || "(boş)"; n[w] = (n[w] || 0) + 1; }
+        for (const h of all) { const t = Date.parse(h.date); if (!(t >= now - days * 86400000)) continue;
+          const w = String(h.subject || "").replace(/^keyflip:\s*/, "").split(/[ :]/)[0] || "(boş)"; n[w] = (n[w] || 0) + 1; }
         for (const k of Object.keys(n).sort()) console.log("history\t" + days + "d\t" + k + "\t" + n[k]);
       }
-    });' || echo "history	-	(okunamadı: çıktı çözülemedi)	-"
+      if (all.length >= Number(process.argv[1])) console.log("history\t-\t(UYARI: sınıra ulaşıldı, eski kayıtlar eksik)\t" + all.length);
+    });' "$lim" || echo "history	-	(okunamadı: çıktı çözülemedi)	-"
 }
 
 case "${1:-}" in
