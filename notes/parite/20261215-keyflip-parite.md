@@ -1,6 +1,6 @@
 # keyflip parite raporu: her özellik, testi, gerçek kullanımı, durumu ve önerisi (FAB-5260)
 
-Tarih: 15 Aralık 2026 (ikinci tur). Depo: keyflip, taban origin/main 41c7526. Bu rapor yalnız ölçer; ürün koduna dokunulmadı.
+Tarih: 15 Aralık 2026 (üçüncü tur). Depo: keyflip, taban origin/main 41c7526. Bu rapor yalnız ölçer; ürün koduna dokunulmadı.
 
 ## Özet
 
@@ -431,22 +431,22 @@ Envanter kaynağı ilk turla aynı: CLI için `src/commands.js` kataloğu (132 k
 
 ## Kartlar
 
-- K-add (kullanılmıyor): 30 günde hiç hesap yakalanmadı. Yapılacak: kod değişmez; temel özellik korunur (ledger account.capture 30 günde 0), 30 gün sonraki ölçümde yeniden bakılsın.
-- K-switch (eksik): README'nin önerdiği `keyflip switch <hesap>` biçimi yok. Yapılacak: README'deki iki `keyflip switch <hesap> --instance …` anışı `keyflip <hesap> --instance …` olarak düzeltilsin ya da dispatch'e `switch` takma adı eklensin.
-- K-gateway (eksik): belgelenen `gateway use` devre dışı. Yapılacak: sahibe sorulsun: `gateway use` kalıcı olarak deneysel mi? Öyleyse README ve MCP keyflip_gateway_use metni buna göre düzeltilsin.
-- K-state (bozuk): okunamayan durum "no snapshot yet" görünüyor. Yapılacak: anlık görüntü okunamadığında "no snapshot yet" yerine okuma hatasını adıyla söylesin ve sıfır olmayan çıkışla bitsin; EPERM için test eklensin.
-- K-conv (bozuk): tam koşuda zamanlama testi kırmızı. Yapılacak: convbits.test.js K9 zamanlama savı yükte kırılmayacak biçime getirilsin (parça toplamını üst süreyle değil kendi ölçümüyle karşılaştır) ve tam koşu yeniden yapılsın.
-- K-run (bozuk): okunamayan iş tablosu "no jobs" görünüyor. Yapılacak: `run list` iş tablosu ya da runner pid dosyası okunamadığında "no jobs" ve "alive: false" yerine "okunamadı" desin; test eklensin.
-- K-pools (bozuk): okunamayan keysmith günlüğü 0 USD harcama görünüyor. Yapılacak: keysmith usage.jsonl okunamadığında harcama 0 ve "$0.00" yerine satır unknown ve nedeniyle dönsün (pools.js readJsonlSpend); para kararına girdiği için öncelikli.
-- K-ledger (bozuk): okunamayan ledger "events: []" ve çıkış 0 veriyor. Yapılacak: `ledger query` okunamayan klasörde (EPERM/EACCES) boş liste yerine hata versin, ENOENT ayrı kalsın; test eklensin.
-- K-backup (bozuk): backup restore EACCES ile düşüyor. Yapılacak: `backup restore` hedefteki salt okunur dosyaların (.git nesneleri) üstüne yazmadan önce yazılabilir yapsın ya da .git'i yedeğe almasın; sürümleme açıkken backup now ardından backup restore testi eklensin.
-- K-history (bozuk): okunamayan durum deposu boş geçmiş görünüyor. Yapılacak: durum deposu okunamadığında boş geçmiş yerine hata versin; test eklensin.
-- K-log (bozuk): okunamayan günlük boş görünüyor ve 256 KB kesik bildirilmiyor. Yapılacak: okunamayan günlükte boş liste yerine "okunamadı" ve sıfır olmayan çıkış versin; --json çıktısı 256 KB kesiğini `truncated` ile bildirsin ve --since için gerekirse daha derin okusun.
-- M-keyflip_audit_log (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-log ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
-- M-keyflip_backup_restore (bozuk): geri yükleme EACCES ile düşüyor. Yapılacak: K-backup ile aynı düzeltme; MCP yolu aynı copyInto'yu kullanıyor.
-- M-keyflip_history (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-history ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
-- M-keyflip_ledger_query (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-ledger ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
-- M-keyflip_pools (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-pools ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
-- M-keyflip_run_list (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-run ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
-- M-keyflip_state (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-state ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
-- E-kullanim-kaydi (eksik): komut ve araç başına çağrı sayacı yok. Yapılacak: her CLI komutu ve MCP aracı çağrısını ad, zaman ve sonuçla (gizli değer olmadan) ledger'a yazan bir sayaç eklensin; 30 gün sonra bu ölçüm yeniden koşulsun.
+- K-add: `keyflip add` (kullanılmıyor): 30 günde hiç hesap yakalanmadı. Yapılacak: kod değişmez; temel özellik korunur (ledger account.capture 30 günde 0), 30 gün sonraki ölçümde yeniden bakılsın.
+- K-switch: `keyflip switch` (eksik): README'nin önerdiği `keyflip switch <hesap>` biçimi yok. Yapılacak: README'deki iki `keyflip switch <hesap> --instance …` anışı `keyflip <hesap> --instance …` olarak düzeltilsin ya da dispatch'e `switch` takma adı eklensin.
+- K-gateway: `keyflip gateway` (eksik): belgelenen `gateway use` devre dışı. Yapılacak: sahibe sorulsun: `gateway use` kalıcı olarak deneysel mi? Öyleyse README ve MCP keyflip_gateway_use metni buna göre düzeltilsin.
+- K-state: `keyflip state` (bozuk): okunamayan durum "no snapshot yet" görünüyor. Yapılacak: anlık görüntü okunamadığında "no snapshot yet" yerine okuma hatasını adıyla söylesin ve sıfır olmayan çıkışla bitsin; EPERM için test eklensin.
+- K-conv: `keyflip conv` (bozuk): tam koşuda zamanlama testi kırmızı. Yapılacak: convbits.test.js K9 zamanlama savı yükte kırılmayacak biçime getirilsin (parça toplamını üst süreyle değil kendi ölçümüyle karşılaştır) ve tam koşu yeniden yapılsın.
+- K-run: `keyflip run` (bozuk): okunamayan iş tablosu "no jobs" görünüyor. Yapılacak: `run list` iş tablosu ya da runner pid dosyası okunamadığında "no jobs" ve "alive: false" yerine "okunamadı" desin; test eklensin.
+- K-pools: `keyflip pools` (bozuk): okunamayan keysmith günlüğü 0 USD harcama görünüyor. Yapılacak: keysmith usage.jsonl okunamadığında harcama 0 ve "$0.00" yerine satır unknown ve nedeniyle dönsün (pools.js readJsonlSpend); para kararına girdiği için öncelikli.
+- K-ledger: `keyflip ledger` (bozuk): okunamayan ledger "events: []" ve çıkış 0 veriyor. Yapılacak: `ledger query` okunamayan klasörde (EPERM/EACCES) boş liste yerine hata versin, ENOENT ayrı kalsın; test eklensin.
+- K-backup: `keyflip backup` (bozuk): backup restore EACCES ile düşüyor. Yapılacak: `backup restore` hedefteki salt okunur dosyaların (.git nesneleri) üstüne yazmadan önce yazılabilir yapsın ya da .git'i yedeğe almasın; sürümleme açıkken backup now ardından backup restore testi eklensin.
+- K-history: `keyflip history` (bozuk): okunamayan durum deposu boş geçmiş görünüyor. Yapılacak: durum deposu okunamadığında boş geçmiş yerine hata versin; test eklensin.
+- K-log: `keyflip log` (bozuk): okunamayan günlük boş görünüyor ve 256 KB kesik bildirilmiyor. Yapılacak: okunamayan günlükte boş liste yerine "okunamadı" ve sıfır olmayan çıkış versin; --json çıktısı 256 KB kesiğini `truncated` ile bildirsin ve --since için gerekirse daha derin okusun.
+- M-keyflip_audit_log: `keyflip_audit_log` (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-log ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
+- M-keyflip_backup_restore: `keyflip_backup_restore` (bozuk): geri yükleme EACCES ile düşüyor. Yapılacak: K-backup ile aynı düzeltme; MCP yolu aynı copyInto'yu kullanıyor.
+- M-keyflip_history: `keyflip_history` (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-history ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
+- M-keyflip_ledger_query: `keyflip_ledger_query` (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-ledger ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
+- M-keyflip_pools: `keyflip_pools` (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-pools ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
+- M-keyflip_run_list: `keyflip_run_list` (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-run ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
+- M-keyflip_state: `keyflip_state` (bozuk): okuma hatası boş sonuç gibi dönüyor. Yapılacak: K-state ile aynı düzeltme; MCP yanıtı okuma hatasında isError ve neden taşısın.
+- E-kullanim-kaydi: Özellik başına kullanım kaydı: hangi komut ve hangi MCP aracı ne zaman çağrıldı (eksik): komut ve araç başına çağrı sayacı yok. Yapılacak: her CLI komutu ve MCP aracı çağrısını ad, zaman ve sonuçla (gizli değer olmadan) ledger'a yazan bir sayaç eklensin; 30 gün sonra bu ölçüm yeniden koşulsun.
