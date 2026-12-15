@@ -555,7 +555,7 @@ function usage() {
     '  keyflip llm [status|set --provider claude|ollama|openai [--model M] [--base-url U] [--key-env NAME]|test [--timeout ms]|off]   what runs dream/distill/recall, and whose quota it burns (keys are named, never stored)',
   );
   print(
-    '  keyflip notify [status|set --webhook URL --events a,b,c [--command PATH] [--no-command]|test|off]   push alerts on quota/switch/fleet-reply/job-lost',
+    '  keyflip notify [status|set --webhook URL --events a,b,c [--command PATH] [--no-command]|send --title T --body B [--open ADDR] [--group G]|test|off]   push alerts on quota/switch/fleet-reply/job-lost',
   );
   print(
     '  keyflip import-env [<file>] [--dry-run] [--env]   import provider endpoints from a .env file / the environment',
@@ -3090,6 +3090,72 @@ async function cmdNotify(ctx, rest) {
     print(style.ok('✅') + ' notifications off (webhook cleared, desktop disabled, command cleared).');
     return;
   }
+  if (sub === 'send') {
+    let title;
+    let body;
+    let open;
+    let group;
+    const seen = { title: false, body: false, open: false, group: false };
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      let flag = null;
+      let val;
+      if (a === '--title' || a === '--body' || a === '--open' || a === '--group') {
+        if (i + 1 >= args.length) {
+          fail(a + ' requires a value', { code: 'invalid-args' });
+          process.exitCode = 2;
+          return;
+        }
+        flag = a.slice(2);
+        val = args[++i];
+      } else if (
+        a.indexOf('--title=') === 0 ||
+        a.indexOf('--body=') === 0 ||
+        a.indexOf('--open=') === 0 ||
+        a.indexOf('--group=') === 0
+      ) {
+        const eq = a.indexOf('=');
+        flag = a.slice(2, eq);
+        val = a.slice(eq + 1);
+      } else {
+        fail('unexpected argument: ' + a, { code: 'invalid-args' });
+        process.exitCode = 2;
+        return;
+      }
+      if (seen[flag]) {
+        fail('duplicate --' + flag, { code: 'invalid-args' });
+        process.exitCode = 2;
+        return;
+      }
+      seen[flag] = true;
+      if (flag === 'title') title = val;
+      else if (flag === 'body') body = val;
+      else if (flag === 'open') open = val;
+      else if (flag === 'group') group = val;
+    }
+    const r = await notify.sendDesktop(ctx, {
+      title: title,
+      body: body,
+      open: seen.open ? open : undefined,
+      group: seen.group ? group : undefined,
+    });
+    if (r.ok) {
+      if (JSON_MODE) {
+        jsonOut(r);
+        return;
+      }
+      print(style.ok('✅') + ' notification sent.');
+      return;
+    }
+    const safeMsg = redact(r.message || r.reason || 'notification failed');
+    if (JSON_MODE) {
+      jsonOut(Object.assign({ error: { code: r.reason || 'notify-failed', message: safeMsg } }, r));
+    } else {
+      process.stderr.write(style.err('❌ ') + safeMsg + '\n');
+    }
+    process.exitCode = r.code || 1;
+    return;
+  }
   if (sub === 'test') {
     const r = await notify.test(ctx);
     if (JSON_MODE) {
@@ -3130,7 +3196,7 @@ async function cmdNotify(ctx, rest) {
     return;
   }
   return fail(
-    'usage: keyflip notify [status | set --webhook URL --events a,b,c [--desktop|--no-desktop] [--command PATH [--command-arg ARG]...|--no-command] | test | off]',
+    'usage: keyflip notify [status | set --webhook URL --events a,b,c [--desktop|--no-desktop] [--command PATH [--command-arg ARG]...|--no-command] | send --title T --body B [--open ADDR] [--group G] | test | off]',
   );
 }
 
