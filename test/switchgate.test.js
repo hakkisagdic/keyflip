@@ -453,6 +453,15 @@ test('an unreadable job list waits with an explicit unknown blocker instead of r
 
 test('the MCP instance launch refuses at once, naming the job, while a Kiro job is critical', async function () {
   const ctx = makeCtx();
+  // Another Kiro copy runs, so the launch will close it and must ask the gate first. The target and
+  // other copies are plain directories: no app is launched and no pid is signalled.
+  const base = path.join(ctx.home, '.keyflip-instances');
+  ctx.instancesBase = base;
+  const other = path.join(base, 'kiro', 'other');
+  fs.mkdirSync(path.join(base, 'kiro', 'work'), { recursive: true });
+  fs.mkdirSync(other, { recursive: true });
+  const otherExe = path.join(other, 'Kiro.app', 'Contents', 'MacOS', 'Kiro');
+  ctx.listProcesses = () => [{ pid: 7001, command: otherExe }];
   // A live pid (this test process) so the record counts as running without any process seam.
   const job = fakeJob(ctx, { owner: 'kiro:spec', tool: 'kiro', pid: process.pid, pgid: 0, criticalSelf: true });
   const r = await mcp.handle(ctx, {

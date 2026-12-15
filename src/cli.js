@@ -244,10 +244,10 @@ function jsonOut(obj) {
   if (!JSON_MODE) return;
   process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, obj)) + '\n');
 }
-function fail(msg) {
+function fail(msg, extra) {
   const safe = redact(String(msg == null ? '' : msg));
   logmod.log('error: ' + safe);
-  if (JSON_MODE) jsonOut({ error: { message: safe } });
+  if (JSON_MODE) jsonOut({ error: Object.assign({ message: safe }, extra || {}) });
   process.stderr.write(style.err('❌ ') + safe + '\n');
   process.exitCode = 1;
 }
@@ -324,7 +324,8 @@ function usage() {
   print(
     '  keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   record a manual/UI quota reading',
   );
-  print('  keyflip pools [--json]         every quota pool on the machine in one reading (incl. Copilot, parked)');
+  print('  keyflip pools [--fresh] [--json]   every quota pool on the machine in one reading (incl. Copilot, parked);');
+  print('                                 a slow source answers from its last reading; --fresh waits for all of them');
   print(
     '  keyflip pools --burn-risk [--json]   only the resetting pools that are on course to reset unused (pace alarm)',
   );
@@ -9347,8 +9348,7 @@ function parseDesktopResumeArgs(rest) {
 
 function cmdDesktopResumePending(ctx, rest, parsed) {
   if (!parsed) parsed = parseDesktopResumeArgs(rest);
-  if (parsed.error)
-    return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
+  if (parsed.error) return fail('usage: keyflip desktop resume-pending [--json] [--ack <id>...] — ' + parsed.error);
   const r = _desktoprestart.resumePending(ctx, { ack: parsed.acks });
   if (r && r.damaged) return fail('the desktop resume record is damaged; remove desktop-resume.json to start clean');
   if (r && r.error) return fail(r.error);
@@ -9864,13 +9864,15 @@ async function cmdRecall(ctx, rest) {
 // Kiro, Gemini, Command Code and the foreign adapters through the same shape, and no live store is modified.
 const CONV_USAGE = [
   'usage: keyflip conv [list] [--app claude,codex,kiro,…] [--since 7d] [--cwd <dir>] [--search T] [--account <name>] [--no-subagents] [--limit N] [--json]',
-  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw]',
+  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw] [--images]',
+  '                                     --images finds pictures by a phrase via their Qwen3-VL vectors (needs `conv index --embed-images`)',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
   '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --spaces [--json]   list vector spaces on disk (main and raw layers) with size and coverage',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
+  '       keyflip conv index --embed-images [--duty PCT] [--hold-file PATH] [--max-images N] [--max-run-min N] [--retry-refused]   one Qwen3-VL vector per stored image (loopback endpoint only; default duty 25%)',
   '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
   '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
   '       keyflip conv index --audit-embed-input [--layer main|raw] [--remote] [--sample N] [--json]   count secrets/PII masked and residual/gitleaks hits in embedding input (never prints text)',
@@ -10103,7 +10105,7 @@ function convPrintHits(query, r, limit) {
   });
   if (r.collapsed)
     print(style.dim('· ' + r.collapsed + ' duplicate chunk(s) folded into the hits above (forked/resumed sessions).'));
-  // `no-vectors` was already announced before the search (hybrid fallback); don't repeat it.
+  // `no-vectors` was already announced, or means that the filters keep no embedded conversation; don't repeat it.
   if (r.semanticError && r.semanticError !== 'no-vectors')
     print(style.warn('·') + ' vectors unavailable (' + r.semanticError + ') — lexical ranking only.');
   if (limit && r.hits.length >= limit)
@@ -10194,6 +10196,61 @@ async function convBuild(ctx, rest, embedDefault) {
   report.ms = Date.now() - t0;
   return report;
 }
+
+function convWatchLockWaitMinutes(value) {
+  if (value == null || value === '') return 10;
+  const minutes = Number(value);
+  return Number.isInteger(minutes) && minutes >= 0 ? minutes : 10;
+}
+
+// One watch tick is kept separate from the infinite loop so its lock wait can be tested without
+// touching the user's index, wall clock, or timers. A failed build is reported without becoming a no-change tick.
+async function convWatchTick(opts) {
+  const waitMinutes = Number.isInteger(opts.waitMinutes) && opts.waitMinutes >= 0 ? opts.waitMinutes : 10;
+  let report;
+  try {
+    report = await opts.build();
+    let waitedMs = 0;
+    const maxWaitMs = waitMinutes * 60 * 1000;
+
+    while (report && report.busy && waitedMs < maxWaitMs) {
+      await opts.sleep(60000);
+      waitedMs += 60000;
+      report = await opts.build();
+    }
+  } catch (error) {
+    const at = opts.clock();
+    const payload = { watched: true, at: at, report: null, failed: true };
+    opts.write(opts.json ? payload : '  ↳ failed: build failed (' + at + ')');
+    if (opts.onFailure) opts.onFailure(error);
+    return payload;
+  }
+
+  const at = opts.clock();
+  const payload = { watched: true, at: at, report: report };
+  let line;
+  if (report && report.busy) {
+    const skipped = { pid: report.busyPid || null, startedAt: report.busyStartedAt || null };
+    payload.skipped = skipped;
+    line =
+      '  ↳ skipped: build lock held by pid ' +
+      (skipped.pid == null ? '?' : skipped.pid) +
+      ' since ' +
+      (skipped.startedAt == null ? '?' : skipped.startedAt) +
+      ' (' +
+      at +
+      ')';
+  } else if (report && (report.changed || report.removed)) {
+    line = '  ↳ ' + report.changed + ' changed · ' + report.removed + ' removed (' + at + ')';
+  } else {
+    payload.changed = 0;
+    line = '  ↳ no change (' + at + ')';
+  }
+
+  opts.write(opts.json ? payload : line);
+  return payload;
+}
+
 // FAB-2914 D3: `conv index --embed-raw` gives the raw layer its float16 vectors at low priority.
 async function convEmbedRaw(ctx, rest) {
   const duty = convInt(rest, '--duty', _convindex.RAW_EMBED_DUTY, 1, 100);
@@ -10243,6 +10300,103 @@ async function convEmbedRaw(ctx, rest) {
     },
   });
 }
+// FAB-3638: `conv index --embed-images` gives every stored conversation image one Qwen3-VL vector.
+async function convEmbedImages(ctx, rest) {
+  const duty = convInt(rest, '--duty', 25, 1, 100);
+  if (!duty.ok) throw new Error(duty.error);
+  const maxImages = convInt(rest, '--max-images', null, 1, 100000000);
+  if (!maxImages.ok) throw new Error(maxImages.error);
+  const maxRun = convInt(rest, '--max-run-min', null, 0, 10080);
+  if (!maxRun.ok) throw new Error(maxRun.error);
+  const holdFiles = flagVals(rest, '--hold-file');
+  return _convindex.imageRun(ctx, {
+    duty: duty.value,
+    holdFiles: holdFiles,
+    maxImages: maxImages.value,
+    maxRunMinutes: maxRun.value != null ? maxRun.value : _cfg.get(ctx, 'conv.maxRunMinutes'),
+    retryRefused: rest.indexOf('--retry-refused') !== -1,
+    stopOnSignal: true,
+    pauseCheck: function () {
+      return _convindex.embedPaused(ctx, holdFiles);
+    },
+  });
+}
+function convEmbedImagesText(r) {
+  const lines = [];
+  if (r.busy)
+    return (
+      style.warn('Image embedding is already running') +
+      (r.busyPid ? ' (pid ' + r.busyPid + ')' : '') +
+      ': this run does nothing; wait for it or stop it.'
+    );
+  if (r.error)
+    lines.push((r.reason === 'server' ? style.warn('Image embedding stopped: ') : 'Image embedding: ') + r.error);
+  else
+    lines.push(
+      'Image vectors: ' +
+        r.embedded +
+        ' image(s) embedded in ' +
+        r.requests +
+        ' request(s) · ' +
+        (r.refused ? r.refused + ' refused · ' : '') +
+        r.waiting +
+        ' waiting',
+    );
+  if (r.stopped && !r.error) lines.push(style.dim('  stopped: ' + r.stopped));
+  if (r.skipped) lines.push(style.dim('  ' + r.skipped + ' image file(s) skipped (read error); they stay pending'));
+  if (r.secondsPerImage != null)
+    lines.push(
+      style.dim('  ' + r.embedded + ' image(s) this run · ' + r.secondsPerImage + 's per image on the endpoint'),
+    );
+  if (r.message) lines.push(style.dim('  ' + r.message));
+  return lines.join('\n');
+}
+function convImageHitsText(r) {
+  if (!r.ok) {
+    if (r.reason === 'no-image-vectors')
+      return (
+        style.dim('· no image vectors yet') +
+        ' — run `keyflip conv index --embed-images` (stored images: ' +
+        (r.stored || 0) +
+        ').'
+      );
+    return style.warn('Image search failed: ') + (r.reason || 'unknown');
+  }
+  if (!r.hits.length)
+    return (
+      style.dim('No indexed conversation names a matching image') +
+      ' (' +
+      r.scored +
+      ' image(s) scored' +
+      (r.unmatched ? ', ' + r.unmatched + ' named by no conversation' : '') +
+      ').'
+    );
+  const lines = [r.hits.length + ' image(s) of ' + r.scored + ' scored · ' + r.model + ' · ' + r.dims + 'd'];
+  r.hits.forEach(function (h, i) {
+    const px = h.pixels ? h.pixels.w + 'x' + h.pixels.h : 'size unknown';
+    lines.push(i + 1 + '. ' + h.short + '  ' + px + '  score ' + h.score.toFixed(3) + '  ' + h.path);
+    h.conversations.forEach(function (c) {
+      lines.push(
+        style.dim(
+          '   ' +
+            c.id +
+            '  ' +
+            (c.app || '?') +
+            '  ' +
+            convWhen(c.updatedAt) +
+            '  chunk ' +
+            c.chunk +
+            (c.title ? '  ' + convClip(c.title, 60) : ''),
+        ),
+      );
+    });
+    if (h.more) lines.push(style.dim('   +' + h.more + ' more conversation(s)'));
+  });
+  if (r.unmatched)
+    lines.push(style.dim('  ' + r.unmatched + ' image(s) named by no indexed conversation were counted, not shown'));
+  return lines.join('\n');
+}
+
 function convEmbedRawText(r) {
   const lines = [];
   if (r.waiting || r.paused || r.busy || r.reason === 'no-raw-layer') {
@@ -10282,6 +10436,7 @@ function convEmbedRawText(r) {
   }
   const refLine = convEmbedRefusedLine(r.embedRefused);
   if (refLine) lines.push(refLine);
+  for (const w of r.warnings || []) if (w.app === 'rescrub') lines.push(style.warn('  ' + w.error));
   return lines.join('\n');
 }
 function convEmbedRefusedLine(embedRefused) {
@@ -10874,6 +11029,33 @@ async function cmdConv(ctx, rest) {
         );
       }
     } else print('  embeddings: none — `keyflip conv index --embed` turns on semantic/hybrid search');
+    if (st.imageVectors && (st.imageVectors.stored || st.imageVectors.embedded)) {
+      const iv = st.imageVectors;
+      print(
+        '  images: ' +
+          iv.stored +
+          ' stored · ' +
+          iv.embedded +
+          ' embedded · ' +
+          iv.refused +
+          ' refused · ' +
+          iv.waiting +
+          ' waiting · ' +
+          fmtBytes(iv.bytes || 0) +
+          (iv.dims ? ' · ' + iv.model + ' (' + iv.dims + 'd)' : ''),
+      );
+      if (iv.lastRun)
+        print(
+          style.dim(
+            '    last image run ' +
+              convWhen(iv.lastRun.at) +
+              ' ago' +
+              (iv.lastRun.secondsPerImage != null ? ' · ' + iv.lastRun.secondsPerImage + 's/image' : '') +
+              (iv.lastRun.stopped ? ' · stopped: ' + iv.lastRun.stopped : '') +
+              (iv.lastRun.ok === false ? ' · failed' : ''),
+          ),
+        );
+    }
     if (st.embedShards && st.embedShards.length) {
       st.embedShards.forEach(function (sh) {
         print(
@@ -11062,6 +11244,18 @@ async function cmdConv(ctx, rest) {
         );
         return;
       }
+    }
+    if (args.indexOf('--embed-images') !== -1) {
+      let r;
+      try {
+        r = await convEmbedImages(ctx, args);
+      } catch (e) {
+        return fail((e && e.message) || String(e));
+      }
+      if (JSON_MODE) jsonOut(r);
+      else print(convEmbedImagesText(r));
+      if (!r.ok || r.error) process.exitCode = 1;
+      return;
     }
     if (args.indexOf('--embed-raw') !== -1) {
       let r;
@@ -11311,22 +11505,29 @@ async function cmdConv(ctx, rest) {
           '. Ctrl-C to stop.',
       );
       logmod.log('conv index --watch started (' + minutes + 'min, embed=' + embed + ')');
+      const lockWaitMinutes = convWatchLockWaitMinutes(process.env.KEYFLIP_WATCH_LOCK_WAIT_MIN);
       for (;;) {
-        let r;
         try {
-          r = await convBuild(ctx, args, embed);
+          await convWatchTick({
+            build: function () {
+              return convBuild(ctx, args, embed);
+            },
+            clock: function () {
+              return new Date().toISOString();
+            },
+            sleep: sleep,
+            waitMinutes: lockWaitMinutes,
+            json: JSON_MODE,
+            write: function (value) {
+              if (JSON_MODE) jsonOut(value);
+              else print(value);
+            },
+            onFailure: function (error) {
+              logmod.log('conv watch tick failed: ' + ((error && error.message) || String(error)));
+            },
+          });
         } catch (e) {
           logmod.log('conv watch tick failed: ' + ((e && e.message) || String(e)));
-          r = null;
-        }
-        if (r && (r.changed || r.removed)) {
-          const when = new Date().toISOString();
-          if (JSON_MODE) {
-            jsonOut({ watched: true, at: when, report: r });
-          } else {
-            print('  ' + style.ok('↳') + ' ' + r.changed + ' changed · ' + r.removed + ' removed (' + when + ')');
-            if (r.embedded) print('    ' + style.dim(r.embedded + ' conversation(s) re-embedded'));
-          }
         }
         await sleep(minutes * 60 * 1000);
       }
@@ -11458,56 +11659,70 @@ async function cmdConv(ctx, rest) {
     const query = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!query) return fail(CONV_USAGE);
     const mode = convMode(args) || 'hybrid';
-    const st = _convindex.status(ctx);
-    const activeSp = (st.spaces || []).find(function (sp) {
-      return sp.searchActive;
-    });
-    const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
-    if (!st.exists) {
+    if (sub === 'search' && args.indexOf('--images') !== -1) {
+      const badMode = ['--raw', '--lexical', '--semantic', '--hybrid', '--exact'].filter(function (flag) {
+        return args.indexOf(flag) !== -1;
+      });
+      if (badMode.length)
+        return fail(
+          '--images takes no text-search mode: drop ' +
+            badMode.join(', ') +
+            '. It ranks stored images by a phrase through their image vectors.',
+        );
+      let r;
+      try {
+        r = await _convindex.imageSearch(ctx, query, {
+          limit: limit.value,
+          sinceMs: f.sinceMs,
+          account: f.account,
+          apps: f.apps,
+          cwd: f.cwd,
+          excludeSubagents: f.excludeSubagents,
+        });
+      } catch (e) {
+        return fail((e && e.message) || String(e));
+      }
+      if (JSON_MODE) return jsonOut(r);
+      print(convImageHitsText(r));
+      if (!r.ok) process.exitCode = 1;
+      return;
+    }
+    if (!_convindex.hasIndex(ctx)) {
       print(style.dim('· no index yet — building it once before searching.'));
       try {
         await convBuild(ctx, args, false);
       } catch (e) {
         return fail((e && e.message) || String(e));
       }
-    } else if ((mode === 'semantic' || mode === 'hybrid') && !activeVecChunks) {
+    }
+    const noVectors = function (st) {
       if (st.staleVectorChunks) {
         const targetModel = (st.embedding && st.embedding.model) || 'bge-m3';
         const bgRunning = st.backgroundEmbed && st.backgroundEmbed.running;
         const actionHint = bgRunning
           ? ' — background migration is running (pid ' + st.backgroundEmbed.pid + ')'
           : ' — run `ollama pull ' + targetModel + ' && keyflip conv index --embed --background` to migrate vectors';
-        if (mode === 'semantic')
-          return fail(
-            'embedding model changed (' +
-              (st.staleModel || 'old') +
-              ' -> ' +
-              targetModel +
-              ')' +
-              actionHint +
-              '; use --hybrid or --lexical while migration runs.',
-          );
-        print(
-          style.warn('·') +
-            ' embedding model changed (' +
-            (st.staleModel || 'old') +
-            ' -> ' +
-            targetModel +
-            ')' +
-            actionHint +
+        const msg =
+          'embedding model changed (' +
+          (st.staleModel || 'old') +
+          ' -> ' +
+          targetModel +
+          ')' +
+          actionHint +
+          '; use --hybrid or --lexical while migration runs.';
+        return {
+          fail: msg,
+          warn: msg.replace(
+            '; use --hybrid or --lexical while migration runs.',
             '; hybrid ranks lexically until vectors are migrated.',
-        );
-      } else {
-        if (mode === 'semantic')
-          return fail(
-            'no embeddings yet — run `keyflip conv index --embed` (local Ollama by default), or use --lexical.',
-          );
-        print(
-          style.warn('·') +
-            ' no embeddings yet — hybrid falls back to lexical (`keyflip conv index --embed` fixes it).',
-        );
+          ),
+        };
       }
-    }
+      return {
+        fail: 'no embeddings yet — run `keyflip conv index --embed` (local Ollama by default), or use --lexical.',
+        warn: 'no embeddings yet — hybrid falls back to lexical (`keyflip conv index --embed` fixes it).',
+      };
+    };
     const qopts = {
       mode: mode,
       apps: f.apps,
@@ -11520,12 +11735,27 @@ async function cmdConv(ctx, rest) {
       hasImage: args.indexOf('--has-image') !== -1,
       // FAB-2914 D2: also search the raw layer (tool inputs/outputs, thinking, cut text); hits name their layer.
       raw: args.indexOf('--raw') !== -1,
+      // FAB-4937: skip the sign-bit prefilter and score every vector (the old, slower exact path).
+      exact: args.indexOf('--exact') !== -1,
     };
     let r;
     try {
       r = await _convindex.search(ctx, query, qopts);
     } catch (e) {
       return fail('search failed: ' + ((e && e.message) || String(e)));
+    }
+    if ((!r.ok && r.reason === 'no-vectors') || r.semanticError === 'no-vectors') {
+      // The same answer comes back when there are embeddings, only none for a conversation these filters keep.
+      const st = _convindex.status(ctx);
+      const activeSp = (st.spaces || []).find((sp) => sp.searchActive);
+      if (activeSp ? activeSp.embeddedChunks : st.vectorChunks) {
+        if (!r.ok)
+          return fail('no conversation with embeddings matches these filters; drop a filter or use --lexical.');
+      } else {
+        const note = noVectors(st);
+        if (!r.ok) return fail(note.fail);
+        print(style.warn('·') + ' ' + note.warn);
+      }
     }
     if (!r.ok) {
       if (r.reason === 'no-index') return fail('no index yet — run `keyflip conv index` first.');
@@ -11556,6 +11786,9 @@ async function cmdConv(ctx, rest) {
           hits: r.hits || [],
           context: pack,
           masked: packStats.masked,
+          scan: r.scan || null,
+          vectors: r.vectors || 0,
+          ms: r.ms || null,
         });
       }
       process.stdout.write(pack.slice(-1) === '\n' ? pack : pack + '\n');
@@ -11571,6 +11804,9 @@ async function cmdConv(ctx, rest) {
         masked: r.masked || 0,
         coverage: r.semanticCoverage || r.coverage || null,
         semanticError: r.semanticError || null,
+        scan: r.scan || null,
+        vectors: r.vectors || 0,
+        ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
       });
     if (!r.hits.length) return print('No conversation matched "' + query + '".');
@@ -11795,7 +12031,16 @@ async function cmdConv(ctx, rest) {
     } catch (e) {
       return convFailLoad(e);
     }
-    if (JSON_MODE) return jsonOut(res);
+    // The conversation is out of the index, but something of it is still on disk: say which file, exit 1.
+    const left = res.leftOnDisk || [];
+    const sayLeft = function () {
+      for (const l of left) print(style.err('❌ ') + _convindex.leftOnDiskText(l, 'the forgotten conversation'));
+      if (left.length) process.exitCode = 1;
+    };
+    if (JSON_MODE) {
+      sayLeft();
+      return jsonOut(res);
+    }
     const what = res.id + ' · ' + (res.title || '') + ' (' + res.files.join(', ') + ')';
     if (!confirm) {
       print('Would remove from the index: ' + what);
@@ -11803,6 +12048,7 @@ async function cmdConv(ctx, rest) {
       return;
     }
     print(style.ok('✅') + ' removed from the index: ' + what);
+    sayLeft();
     return;
   }
 
@@ -16159,6 +16405,31 @@ function appDetectHint(reason) {
   return null;
 }
 
+// The recovery line every "could not identify the app's account" hint carries (FAB-670).
+const APP_ATTACH_NOTE =
+  "An existing account is attached only when the app's login can be confirmed as that account; " +
+  'otherwise sign in in the Claude app as that account and run `keyflip add` again.';
+
+// FAB-670: may the live desktop login be written into an EXISTING slot? Only when it is confirmed to
+// be that slot's account, in this order: the slot's stored account uuid is the token's own; else the
+// slot's stored org is the live one from a confirmed decrypt (with a truthy `det.reason` the org is the
+// allowlist guess of appauth's config-only fallback, which can name a stale account, so it confirms
+// nothing); else the token's OWN email is the slot's email. A store-scanned email never confirms:
+// keyflip's session sharing copies those records across accounts. Anything else is "not confirmed".
+function appSlotConfirmed(args) {
+  const det = (args && args.det) || {};
+  const storedUuid = (args && args.storedUuid) || '';
+  const storedOrg = (args && args.storedOrg) || '';
+  const storedEmail = (args && args.storedEmail) || '';
+  const tokenUuids = Array.isArray(det.tokenUuids) ? det.tokenUuids : [];
+  const tokenHasUuid =
+    tokenUuids.indexOf(storedUuid) !== -1 || (det.accountSource === 'token' && det.account === storedUuid);
+  if (storedUuid && tokenHasUuid) return true;
+  if (storedOrg && det.org && !det.reason && storedOrg === det.org) return true;
+  if (det.emailSource === 'token' && det.email && storedEmail && sameAccountEmail(storedEmail, det.email)) return true;
+  return false;
+}
+
 // Returns { ok, name?, email?, needName?, reason? } — printing is the caller's job.
 function captureApp(ctx, nameArg, opts) {
   const dryRun = !!(opts && opts.dryRun);
@@ -16238,6 +16509,18 @@ function captureApp(ctx, nameArg, opts) {
   }
 
   const existed = profiles.exists(ctx.configDir, name);
+  // FAB-670: a store-scanned email that a saved slot already holds is a copied address, not this
+  // login's: a new slot never takes it (written with an empty email; the dry run reports null too).
+  if (
+    !existed &&
+    weakEmail &&
+    email &&
+    profiles.list(ctx.configDir).some(function (n) {
+      const m = profiles.read(ctx.configDir, n);
+      return !!(m && sameAccountEmail(m.email, email));
+    })
+  )
+    email = null;
   // Never save one account's login into another account's slot: a slot whose stored email differs from
   // the live one (or whose account uuid is not the live token's) is refused unless --as <slot> says so.
   if (existed && !asSlot) {
@@ -16265,6 +16548,23 @@ function captureApp(ctx, nameArg, opts) {
           'or overwrite on purpose with `keyflip add --app --as ' +
           name +
           '`.',
+      };
+    }
+    // FAB-670: no contradiction is not a confirmation. An existing slot (with or without a desktop
+    // login of its own) takes the live login only when appSlotConfirmed says it is that account;
+    // refused before any write and before the dry-run return, so --dry-run refuses the same way.
+    if (!appSlotConfirmed({ det: det, storedUuid: storedUuid, storedOrg: storedOrg, storedEmail: storedEmail })) {
+      return {
+        ok: false,
+        slotMismatch: true,
+        reason:
+          "cannot confirm that the desktop app is signed in to slot '" +
+          name +
+          "'" +
+          (storedEmail ? ' (' + storedEmail + ')' : '') +
+          ": the app's login matches neither the slot's account, its organization nor its email; " +
+          'refusing to overwrite it. Sign in in the Claude app as that account and run `keyflip add` again, ' +
+          'or save it under a new name with `keyflip add <new-name> --app`.',
       };
     }
   }
@@ -16295,6 +16595,14 @@ function captureApp(ctx, nameArg, opts) {
       savedAt: ctx.now(),
     });
   }
+  // --as is the deliberate overwrite: the identity check above did not run, so say so in the history.
+  if (asSlot)
+    history.recordEvent(ctx, {
+      kind: 'identity-check-skipped',
+      account: name,
+      surface: 'app',
+      reason: 'add --app --as: the identity check was skipped on purpose',
+    });
   const r = appauth.snapshotToProfile(ctx, name);
   if (!r.ok) return { ok: false, reason: r.reason };
   return { ok: true, name: name, email: email, cookies: r.cookies };
@@ -16388,7 +16696,9 @@ async function cmdAdd(ctx, rest) {
     }
     if (r.needName)
       return fail(
-        "Couldn't auto-identify the app's account. Name it:  keyflip add <name> --app" +
+        "Couldn't auto-identify the app's account. Save it under a new name:  keyflip add <name> --app" +
+          '\n  ↳ ' +
+          APP_ATTACH_NOTE +
           (appDetectHint(r.reason) ? '\n  ↳ ' + appDetectHint(r.reason) : ''),
       );
     return fail(
@@ -16463,7 +16773,9 @@ async function cmdAdd(ctx, rest) {
     if (appRes.needName) {
       return fail(
         "The desktop app is signed in, but I couldn't identify its account.\n" +
-          'Name it yourself:  keyflip add <name> --app' +
+          'Save it under a new name:  keyflip add <name> --app' +
+          '\n  ↳ ' +
+          APP_ATTACH_NOTE +
           (appDetectHint(appRes.reason) ? '\n  ↳ ' + appDetectHint(appRes.reason) : ''),
       );
     }
@@ -16471,7 +16783,8 @@ async function cmdAdd(ctx, rest) {
   }
   if (cliRes && appRes.needName) {
     print("↳ The desktop app is signed in but its account couldn't be identified. If it's a");
-    print('  different account than the CLI, capture it with:  keyflip add <name> --app');
+    print('  different account than the CLI, save it under a new name:  keyflip add <name> --app');
+    print('  ↳ ' + APP_ATTACH_NOTE);
     if (appDetectHint(appRes.reason)) print('  ↳ ' + appDetectHint(appRes.reason));
   }
   const anyIncomplete = profiles.list(ctx.configDir).some(function (n) {
@@ -21221,7 +21534,9 @@ async function dispatch(ctx, cmd, rest) {
             'claude-desktop',
           );
         }
-        return fail('usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>');
+        return fail(
+          'usage: keyflip desktop <resume-pending [--json] [--ack <id>...] | gateway-experimental <provider>>',
+        );
       case 'sync':
         return cmdSync(ctx, rest);
       case 'group':
@@ -21690,6 +22005,18 @@ async function cmdHandover(ctx, rest) {
   if (res.closeOld) print('  ' + (res.closeOld.closed ? style.ok('✓') : style.warn('⚠')) + ' ' + res.closeOld.reason);
 }
 
+// The quit gate governs only the tools the switch gate knows (INSTANCE_TOOLS). Any other tool has
+// nothing to wait for, so it must get no gate at all rather than a function that would throw when
+// asked. The set is closed on purpose: only an own INSTANCE_TOOLS key passes, so an unknown or
+// prototype-derived name never reaches gateBeforeQuit. Kept as its own function so the guard is
+// exercised by a test without a real process list.
+function instanceGate(tool, ctx, account) {
+  if (!Object.prototype.hasOwnProperty.call(_switchgate.INSTANCE_TOOLS, tool)) return undefined;
+  return function () {
+    return gateBeforeQuit(ctx, tool, account);
+  };
+}
+
 async function cmdInstance(ctx, rest) {
   const sub = rest[0];
   const tool = rest[1];
@@ -21779,23 +22106,41 @@ async function cmdInstance(ctx, rest) {
 
   if (sub === 'launch' || sub === 'start' || sub === 'open') {
     if (!tool || !account) {
-      return fail('usage: keyflip instance launch <tool> <account-slug>');
+      return fail('usage: keyflip instance launch <tool> <account-slug> [--alongside]');
     }
+    const alongside = rest.indexOf('--alongside') !== -1;
 
-    // Launching closes every other instance of the tool first: that is a quit, so it passes the gate.
-    let gq = null;
-    if (_switchgate.INSTANCE_TOOLS[tool]) {
-      gq = await gateBeforeQuit(ctx, tool, account);
-      if (!gq.ok) return fail('not launched, nothing was closed: ' + gq.reason);
-    }
+    // The process list and the main-app check come first: the tool's own app (its main executable, not
+    // a helper) refuses the launch before the quit gate is asked. The gate is asked only when another
+    // copy will actually be closed; `launchInstance` checks again right before it signals anything.
+    let plan;
     try {
-      instances.launchInstance(tool, account);
-      wakeAfterReopen(ctx, gq);
-      print(style.ok('✅') + ' Launching ' + tool + ' for ' + account + ' (isolated instance)');
-      print('  It will take a moment to start. Use "keyflip instance list" to check status.');
+      plan = instances.checkLaunch(tool, account, { alongside: alongside });
     } catch (e) {
       return fail(e.message);
     }
+    if (plan.code === 'main-app-running') return fail(plan.message, { code: 'main-app-running' });
+
+    let res;
+    try {
+      res = await instances.launchInstance(tool, account, {
+        alongside: alongside,
+        gate: instanceGate(tool, ctx, account),
+      });
+    } catch (e) {
+      wakeAfterReopen(ctx, e.gate);
+      return fail(e.message);
+    }
+    wakeAfterReopen(ctx, res.gate);
+    if (res.code === 'main-app-running') return fail(res.message, { code: 'main-app-running' });
+    if (res.code === 'quit-gate-refused') return fail(res.message);
+    if (JSON_MODE) {
+      // The gate is internal switch state for the caller's ledger, not part of the command's JSON.
+      const pub = Object.assign({}, res);
+      delete pub.gate;
+      jsonOut({ instance: pub });
+    }
+    print(style.ok('✅') + ' ' + (res && res.message ? res.message : 'Launching ' + tool + ' for ' + account));
     return;
   }
 
@@ -21823,13 +22168,16 @@ async function cmdInstance(ctx, rest) {
       gq = await gateBeforeQuit(ctx, tool, account);
       if (!gq.ok) return fail('not killed: ' + gq.reason);
     }
+    let res;
     try {
-      instances.killInstance(tool, account);
-      wakeAfterReopen(ctx, gq);
-      print(style.ok('✅') + ' Killed ' + tool + ' instance for ' + account);
+      res = await instances.killInstance(tool, account);
     } catch (e) {
+      wakeAfterReopen(ctx, gq);
       return fail(e.message);
     }
+    wakeAfterReopen(ctx, gq);
+    if (JSON_MODE) jsonOut({ instance: res });
+    print(style.ok('✅') + ' ' + (res && res.message ? res.message : 'Killed ' + tool + ' instance for ' + account));
     return;
   }
 
@@ -21935,7 +22283,7 @@ async function cmdInstance(ctx, rest) {
     print('Usage:');
     print('  keyflip instance list [tool]                  List all instances (optionally filter by tool)');
     print('  keyflip instance create <tool> <account>      Create isolated instance for a tool+account');
-    print('  keyflip instance launch <tool> <account>      Launch isolated instance');
+    print('  keyflip instance launch <tool> <account> [--alongside]   Launch isolated instance');
     print('  keyflip instance focus <tool> <account>       Focus running instance window');
     print('  keyflip instance kill <tool> <account>        Kill running instance');
     print('  keyflip instance harden [tool] [account]      Apply the available auto-update switch (all by default)');
@@ -22029,12 +22377,16 @@ export {
   appActiveProfile,
   preserveOutgoingAppLogin,
   captureApp,
+  appSlotConfirmed,
   browserCapture,
   verifyAppRelogin,
   formatAutoswitchTickLine,
   cmdAutoswitch,
   cmdFailover,
+  instanceGate,
   switchDesktopLogin,
   consolidateAndReport,
   waitForQuit,
+  convWatchLockWaitMinutes,
+  convWatchTick,
 };

@@ -177,3 +177,21 @@ test('readUsage degrades to unknown on non-zero exit or thrown runner, and keeps
   assert.strictEqual(noCreds.status, 'ok');
   assert.strictEqual(noCreds.credits, null);
 });
+
+test('agy reader: the credits call leaves time for the usage answer, or is not made', async () => {
+  const asked = async (remaining) => {
+    const calls = [];
+    const runner = async (cmd, args, o) => {
+      calls.push([args[1], o.timeoutMs]);
+      return { code: 0, stdout: args[1] === '/usage' ? JSON.stringify(sampleUsagePayload()) : '{}', stderr: '' };
+    };
+    const r = await agyusage.readUsage(null, { writeMeta: false, runner, timeoutMs: 45000, remaining });
+    assert.strictEqual(r.status, 'ok', r.reason);
+    return calls;
+  };
+  assert.deepStrictEqual(await asked(() => 3000), [
+    ['/usage', 2700], // the forced end of a stuck command (300 ms here) fits into the budget too
+    ['/credits', 2200],
+  ]);
+  assert.deepStrictEqual(await asked(() => 400), [['/usage', 360]]);
+});

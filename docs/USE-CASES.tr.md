@@ -69,6 +69,8 @@ keyflip setup                # şimdi yakalar; sonra /logout→/login (veya masa
 keyflip add                  # şu an açık hesabı/hesapları kaydet: CLI + masaüstü
 keyflip add work             # ...ismini "work" koyarak
 keyflip add work --app       # yalnız MASAÜSTÜ uygulaması girişini yakala
+                             # (var olan "work"e yalnız uygulamanın girişi o hesap olarak doğrulanınca;
+                             #  yoksa uygulamada o hesapla giriş yapıp yeniden çalıştırın ya da yeni bir ad verin)
 keyflip add work --token creds.json    # dosyadan ham kimlik içe aktar
 some-cmd | keyflip add work --token -   # ...veya stdin'den (sır asla argv'de değil)
 ```
@@ -516,6 +518,13 @@ keyflip mcpreg enable ctx --surface cursor   # veya --code / --desktop; bayrak y
   indeks bir gün geride kalırdı; geçiş kademelidir (değişmeyen bir transcript tek `stat()` demektir) ve
   yalnızca yeni ya da değişen parçaları **yerel** modelle gömer — bulut modeli yok, kota yok. MCP'de aynı
   iş `keyflip_conv_index_schedule` (`action:"status"|"install"|"remove"`, `interval` dakika cinsinden).
+- **Ucuz bir ön süzgeç, ikinci bir indeks değil.** Her indeksli alan bir işaret-bit dosyası
+  (`bits.bin`) tutar: vektör boyutu başına bir bit, chunk başına 128 bayt; böylece anlamsal arama
+  her chunk'ı float vektörleri açmadan, zaten okunmuş baytlardan sıralar. Girdiler kaynak başına
+  geçerlidir (chunk hash'leri üzerinden kısa bir imza), yani yeniden kurma değişmeyen kaynağın
+  bitlerini kopyalar ve vektörlere yalnızca değişen kaynaklar için dokunur; arama dosyayı asla
+  yazmaz ve adaylarının %1'inden fazlası okunamazsa tam taramaya döner. `--exact` ön süzgeci
+  atlar ve her vektörü puanlar.
 - **Sohbet aramasının ölçülmüş değeri.** Canlı 1.869 sohbetlik / 117.503 chunk'lık indeks üzerinde,
   rastgele bir *mesajdan* (yani hiçbir chunk sınırı öne geçmesin diye) yazılmış 84 geliştirici tarzı
   soru: BM25 hit@1 0,49 / hit@5 0,83 / MRR 0,63; vektör listesi tek başına 0,24 / 0,43 / 0,32; hibrit ise

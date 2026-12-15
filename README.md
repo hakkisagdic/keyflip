@@ -820,7 +820,8 @@ keyflip freshness --json     # the same, machine-readable (alias: keyflip age)
 - The same measurement appears as a `keyflip doctor` row (**claude.ai sign-in age**) and in the switch
   plan, which warns when the account you are switching to has an aging saved app sign-in.
 - The fix is always the same, and only a human can do it: sign in once in Claude as that account, then
-  `keyflip add <account> --app`.
+  `keyflip add <account> --app`. The app must be signed in as that account: keyflip attaches the login
+  to an existing account only when it can confirm it is that account.
 
 ### Is a secret still readable in the past? (`doctor --history`, `scrub-history`)
 
@@ -1727,7 +1728,9 @@ than the one it is on. A live app login without its `sessionKey` cookie never
 overwrites a saved capture (the old one is kept and a warning logged).
 `keyflip add --app` identifies the app account by the live token (its email or
 account uuid) and refuses a slot that holds another email unless
-`--as <slot>` is given. `keyflip sessions share [--dry-run]` (the same as
+`--as <slot>` is given. It attaches to an existing slot only when the app's login
+is confirmed as that account (the slot's account uuid, its organization from a
+readable token, or the token's own email); otherwise it refuses. `keyflip sessions share [--dry-run]` (the same as
 `keyflip consolidate`) merges each session's title (newest rename wins) and
 archive state (sticky: archived anywhere stays archived) across the accounts,
 backs up every record it changes and prints how many it changed.
@@ -1948,7 +1951,9 @@ different accounts at the same time. `keyflip add` captures **whatever is signed
 in right now**: the CLI login and/or the desktop app's (auto-detected). So per
 account: sign in (app and/or CLI), run `keyflip add`, done. `keyflip list`
 shows what each account has captured (`[cli ✓|— | app ✓|—]`); if the app's account
-can't be auto-identified, name it explicitly (`keyflip add <name> --app`).
+can't be auto-identified, save it under a new name (`keyflip add <name> --app`).
+An existing account is attached only when the app's login can be confirmed as that
+account; otherwise sign in in the app as that account and run `keyflip add` again.
 
 After that, `keyflip <name>` (app closed → reopened) swaps the CLI creds **and**
 the desktop-app login (token + session cookie), so both come up on the chosen
