@@ -70,7 +70,17 @@ function recordPools(ctx, snap) {
   append(path.join(ctx.configDir, 'pools-history.jsonl'), {
     at: snap.readAt,
     pools: (snap.pools || []).map(function (p) {
-      return { s: p.source, a: p.account, p: p.pool, u: p.used, l: p.left, t: p.total, unit: p.unit, state: p.state, end: p.endsAt };
+      return {
+        s: p.source,
+        a: p.account,
+        p: p.pool,
+        u: p.used,
+        l: p.left,
+        t: p.total,
+        unit: p.unit,
+        state: p.state,
+        end: p.endsAt,
+      };
     }),
   });
 }

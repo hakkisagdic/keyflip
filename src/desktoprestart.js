@@ -166,8 +166,7 @@ function scheduledRunOf(ctx, hostSessionId, opts) {
         return;
       }
       if (!j || typeof j !== 'object') return;
-      if (j.scheduledTaskId !== undefined && j.scheduledTaskId !== null && j.scheduledTaskId !== '')
-        scheduled = true;
+      if (j.scheduledTaskId !== undefined && j.scheduledTaskId !== null && j.scheduledTaskId !== '') scheduled = true;
       if (j.scheduledRunContinued === true) continued = true;
     });
   });
@@ -446,8 +445,7 @@ function readResume(ctx, opts) {
     rec.sessions.every(function (s) {
       return typeof s === 'string' && s.length > 0;
     }) &&
-    (rec.skipped === undefined ||
-      (typeof rec.skipped === 'number' && isFinite(rec.skipped) && rec.skipped >= 0)) &&
+    (rec.skipped === undefined || (typeof rec.skipped === 'number' && isFinite(rec.skipped) && rec.skipped >= 0)) &&
     (rec.from === undefined || rec.from === null || typeof rec.from === 'string') &&
     (rec.to === undefined || rec.to === null || typeof rec.to === 'string');
   if (!shapeOk) return { damaged: true };

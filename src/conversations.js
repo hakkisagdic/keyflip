@@ -335,7 +335,11 @@ function readSourceInput(file, opts, warningsOut) {
     throw new Error('source is larger than ' + Math.round(MAX_STREAM_BYTES / 1048576) + ' MB');
   const maxLineChars = opts && opts.maxLineChars > 0 ? opts.maxLineChars : MAX_LINE_CHARS;
   const endByte =
-    !_gzlines.isGz(file) && opts && typeof opts.endByte === 'number' && Number.isFinite(opts.endByte) && opts.endByte >= 0
+    !_gzlines.isGz(file) &&
+    opts &&
+    typeof opts.endByte === 'number' &&
+    Number.isFinite(opts.endByte) &&
+    opts.endByte >= 0
       ? Math.floor(opts.endByte)
       : undefined;
   return function (onLine) {

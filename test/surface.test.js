@@ -377,9 +377,12 @@ test('clisurfaces: droid, amp, and kilocode capture, switch between two accounts
     assert.match(det.note, new RegExp('switchable: keyflip ' + c.id), c.id);
     assert.doesNotMatch(JSON.stringify(det), /SECRET/, c.id + ' detect no secret');
 
-    assert.throws(function () {
-      surface.switch(ctx, c.id, 'acct-a');
-    }, new RegExp('keyflip ' + c.id + ' switch'));
+    assert.throws(
+      function () {
+        surface.switch(ctx, c.id, 'acct-a');
+      },
+      new RegExp('keyflip ' + c.id + ' switch'),
+    );
   });
 });
 

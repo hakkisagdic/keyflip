@@ -229,16 +229,12 @@ test('stale + success: delegates with safe argv, stdin JSON, verbatim result, an
     child.emit('close', 0);
   });
 
-  const res = await _mcp.handle(
-    ctx,
-    toolCall(1, 'keyflip_conv_search', { query: queryText, mode: 'lexical' }),
-    {
-      staleTracker: st.tracker,
-      spawn: fake.spawn,
-      nowMs: st.nowMs,
-      env: { PATH: process.env.PATH, CUSTOM_FLAG: 'keep-me' },
-    },
-  );
+  const res = await _mcp.handle(ctx, toolCall(1, 'keyflip_conv_search', { query: queryText, mode: 'lexical' }), {
+    staleTracker: st.tracker,
+    spawn: fake.spawn,
+    nowMs: st.nowMs,
+    env: { PATH: process.env.PATH, CUSTOM_FLAG: 'keep-me' },
+  });
 
   assert.strictEqual(fake.calls.length, 1);
   const call = fake.calls[0];
@@ -484,10 +480,11 @@ test('real e2e: keyflip mcp call answers single JSON line on stdout and masks co
   assert.strictEqual(JSON.parse(idxRun.stdout.trim()).ok, true);
 
   const searchRun = spawnSync(process.execPath, [BIN, 'mcp', 'call'], {
-    input: JSON.stringify({
-      tool: 'keyflip_conv_search',
-      arguments: { query: 'delegation-token-probe', mode: 'lexical' },
-    }) + '\n',
+    input:
+      JSON.stringify({
+        tool: 'keyflip_conv_search',
+        arguments: { query: 'delegation-token-probe', mode: 'lexical' },
+      }) + '\n',
     encoding: 'utf8',
     env: env,
     timeout: 20000 * slow(),

@@ -162,7 +162,6 @@ function isSecretTarget(targetPath) {
 
 // ---- locking -------------------------------------------------------------------------------
 
-
 function reclaimLockFile(file, expectedRaw) {
   const claim = file + '.reclaim-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
   try {

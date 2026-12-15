@@ -1375,7 +1375,10 @@ function seedRecord(ctx, source, who, used) {
   const file = recordFile(ctx, source);
   const row = pools.makePool({ source, account: 'a', pool: 'p', used }, NOW);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify({ at: new Date(NOW).toISOString(), who, stamp: null, rows: [row] }, null, 2) + '\n');
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ at: new Date(NOW).toISOString(), who, stamp: null, rows: [row] }, null, 2) + '\n',
+  );
   return file;
 }
 function askRecord(ctx, source, reader) {

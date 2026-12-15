@@ -141,7 +141,15 @@ test('an exhausted app (100% used) gives busy sessions only the short grace, the
   const T = 10 * 3600 * 1000;
   dr.request(
     ctx,
-    { kind: 'account', target: 'a', email: null, reason: 'app quota', source: dr.DESKTOP_QUOTA_SOURCE, from: 'b', exhausted: true },
+    {
+      kind: 'account',
+      target: 'a',
+      email: null,
+      reason: 'app quota',
+      source: dr.DESKTOP_QUOTA_SOURCE,
+      from: 'b',
+      exhausted: true,
+    },
     { nowMs: T },
   );
   const a = fakeApp({ busy: 'Desktop Claude Code session(s) working: proj (busy)' });
@@ -188,7 +196,15 @@ test('a critical-section gate still holds the restart at 100% when the grace has
   const T = 10 * 3600 * 1000;
   dr.request(
     ctx,
-    { kind: 'account', target: 'a', email: null, reason: 'app quota', source: dr.DESKTOP_QUOTA_SOURCE, from: 'b', exhausted: true },
+    {
+      kind: 'account',
+      target: 'a',
+      email: null,
+      reason: 'app quota',
+      source: dr.DESKTOP_QUOTA_SOURCE,
+      from: 'b',
+      exhausted: true,
+    },
     { nowMs: T },
   );
   const a = fakeApp();

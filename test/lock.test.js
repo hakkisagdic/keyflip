@@ -196,7 +196,10 @@ test('keyflip run <account> with the general lock held exits 75 and starts nothi
   assert.strictEqual(res.status, 75, 'expected exit 75, got ' + res.status + ' / ' + res.stderr);
   const lines = res.stderr.trim().split('\n');
   assert.strictEqual(lines.length, 1, 'one stderr line: ' + JSON.stringify(res.stderr));
-  assert.match(lines[0], /parallel session is busy \(another keyflip held the lock for .* s\); nothing was changed, try again/);
+  assert.match(
+    lines[0],
+    /parallel session is busy \(another keyflip held the lock for .* s\); nothing was changed, try again/,
+  );
   assert.ok(!fs.existsSync(marker), 'claude binary was never started');
   assert.ok(!fs.existsSync(path.join(ctx.configDir, 'sessions', 'alice')), 'session dir was never created');
 });

@@ -102,9 +102,12 @@ function staleNotice(startedAt) {
 function createTracker(opts) {
   opts = opts || {};
   const rootDir = opts.rootDir || DEFAULT_PACKAGE_ROOT;
-  const nowMs = typeof opts.nowMs === 'function' ? opts.nowMs : function () {
-    return Date.now();
-  };
+  const nowMs =
+    typeof opts.nowMs === 'function'
+      ? opts.nowMs
+      : function () {
+          return Date.now();
+        };
   const intervalMs =
     typeof opts.intervalMs === 'number' && opts.intervalMs >= 0 ? opts.intervalMs : DEFAULT_CHECK_INTERVAL_MS;
   const fsApi = opts.fs || fs;

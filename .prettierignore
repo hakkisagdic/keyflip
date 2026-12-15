@@ -1,0 +1,6 @@
+# fixture with secret-shaped test values, guard-allow is hash-bound; not reformatted (FAB-5423)
+test/convmask.test.js
+# fixture with secret-shaped test values, guard-allow is hash-bound; not reformatted (FAB-5423)
+test/runner-prio-reason.test.js
+# fixture with secret-shaped test values, guard-allow is hash-bound; not reformatted (FAB-5423)
+test/pace-spent.test.js
