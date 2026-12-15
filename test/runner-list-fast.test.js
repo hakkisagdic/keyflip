@@ -11,6 +11,7 @@ import * as runner from '../src/runner.js';
 import { runCli } from '../src/runnercli.js';
 import { mcpTools } from '../src/runnermcp.js';
 import * as config from '../src/config.js';
+import * as slowlog from '../src/slowlog.js';
 import { slow } from './helpers.js';
 
 function fixture(t) {
@@ -635,13 +636,69 @@ test(
   },
 );
 
-test('slow logger writes during an unfinished command, once, without arguments; caps history', async (t) => {
+function fakeTimers({ withUnref = true } = {}) {
+  let now = 0;
+  let nextId = 1;
+  const scheduled = [];
+  const cleared = [];
+  const active = new Map();
+  let unrefCalls = 0;
+  return {
+    get now() {
+      return now;
+    },
+    set now(v) {
+      now = v;
+    },
+    scheduled,
+    cleared,
+    active,
+    get unrefCalls() {
+      return unrefCalls;
+    },
+    deps: {
+      nowMs: () => now,
+      setTimeout: (fn, ms) => {
+        const id = nextId++;
+        const handle = withUnref
+          ? {
+              id,
+              unref() {
+                unrefCalls += 1;
+              },
+            }
+          : id;
+        const entry = { id, fn, ms, handle };
+        scheduled.push(entry);
+        active.set(handle, entry);
+        return handle;
+      },
+      clearTimeout: (handle) => {
+        cleared.push(handle);
+        active.delete(handle);
+      },
+    },
+    fireNext() {
+      const entry = active.values().next().value;
+      assert.ok(entry, 'expected an active scheduled timer');
+      active.delete(entry.handle);
+      entry.fn();
+      return entry;
+    },
+  };
+}
+
+test('slow logger writes during an unfinished command, once, without arguments; caps history', (t) => {
   const ctx = fixture(t);
-  const { start } = await import('../src/slowlog.js');
   config.set(ctx, 'log.slowCommandMs', 10);
-  const log = start(ctx, 'run', 'list');
+  const timers = fakeTimers({ withUnref: true });
+  const log = slowlog.start(ctx, 'run', 'list', timers.deps);
+  assert.equal(timers.scheduled.length, 1);
+  assert.equal(timers.scheduled[0].ms, 10);
+  assert.equal(timers.unrefCalls, 1);
   log.step('records');
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  timers.now = 10;
+  const fired = timers.fireNext();
   const file = path.join(ctx.configDir, 'logs', 'slow-commands.jsonl');
   const first = fs.readFileSync(file, 'utf8');
   log.step('process checks');
@@ -652,22 +709,178 @@ test('slow logger writes during an unfinished command, once, without arguments; 
   assert.deepEqual(Object.keys(row).sort(), ['command', 'steps', 'subcommand', 'time']);
   assert.equal(row.command, 'run');
   assert.equal(row.subcommand, 'list');
-  // the step begins a moment after the command, and a timer may fire up to a millisecond early
   assert.ok(row.steps.records >= 5, 'records ' + row.steps.records);
+  assert.equal(row.steps.records, 10);
+  assert.deepEqual(timers.cleared, [fired.handle]);
+  assert.equal(timers.active.size, 0);
+
   fs.writeFileSync(file, first.repeat(1000));
-  let now = 0;
-  const blocked = start(ctx, 'run', 'list', { nowMs: () => now });
+  const capTimers = fakeTimers({ withUnref: true });
+  const blocked = slowlog.start(ctx, 'run', 'list', capTimers.deps);
   blocked.step('records');
-  now = 20;
+  capTimers.now = 20;
   blocked.step('output');
   blocked.finish();
   assert.equal(fs.readFileSync(file, 'utf8').trim().split('\n').length, 1000);
-  config.set(ctx, 'log.slowCommandMs', 0);
+  assert.equal(capTimers.active.size, 0);
+
+  config.set(ctx, 'log.slowCommandMs', 60000);
   fs.unlinkSync(file);
-  const off = start(ctx, 'run', 'list');
+  const defaultDeps = slowlog.start(ctx, 'run', 'list');
+  defaultDeps.step('records');
+  defaultDeps.finish();
+  assert.equal(fs.existsSync(file), false);
+
+  config.set(ctx, 'log.slowCommandMs', 0);
+  const off = slowlog.start(ctx, 'run', 'list');
   off.step('records');
   off.finish();
   assert.equal(fs.existsSync(file), false);
+});
+
+test('slow logger reschedules early ticks, clears timer on write, and handles timer handles without unref', (t) => {
+  const ctx = fixture(t);
+  config.set(ctx, 'log.slowCommandMs', 100);
+  const timers = fakeTimers({ withUnref: false });
+  const log = slowlog.start(ctx, 'run', 'list', timers.deps);
+  assert.equal(timers.scheduled.length, 1);
+  assert.equal(timers.scheduled[0].ms, 100);
+  const file = path.join(ctx.configDir, 'logs', 'slow-commands.jsonl');
+
+  log.step('records');
+  timers.now = 35;
+  timers.fireNext();
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(timers.scheduled.length, 2);
+  assert.equal(timers.scheduled[1].ms, 65);
+  assert.equal(timers.cleared.length, 0);
+
+  timers.now = 99.6;
+  timers.fireNext();
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(timers.scheduled.length, 3);
+  assert.equal(timers.scheduled[2].ms, 1);
+  assert.equal(timers.cleared.length, 0);
+
+  timers.now = 100;
+  const finalTick = timers.fireNext();
+  assert.equal(fs.existsSync(file), true);
+  const content = fs.readFileSync(file, 'utf8');
+  const lines = content.trim().split('\n');
+  assert.equal(lines.length, 1);
+  assert.equal(JSON.parse(lines[0]).steps.records, 100);
+  assert.equal(timers.scheduled.length, 3);
+  assert.deepEqual(timers.cleared, [finalTick.handle]);
+  assert.equal(timers.active.size, 0);
+
+  timers.now = 250;
+  finalTick.fn();
+  assert.equal(fs.readFileSync(file, 'utf8'), content);
+  assert.equal(timers.scheduled.length, 3);
+  assert.equal(timers.cleared.length, 1);
+
+  log.finish();
+  assert.equal(fs.readFileSync(file, 'utf8'), content);
+  assert.equal(timers.cleared.length, 1);
+});
+
+test('slow logger writes nothing and clears timer when finishing before limit, even if a late tick fires', (t) => {
+  const ctx = fixture(t);
+  config.set(ctx, 'log.slowCommandMs', 50);
+  const timers = fakeTimers({ withUnref: false });
+  const log = slowlog.start(ctx, 'run', 'list', timers.deps);
+  const firstTick = timers.scheduled[0];
+  const file = path.join(ctx.configDir, 'logs', 'slow-commands.jsonl');
+
+  log.step('records');
+  timers.now = 20;
+  log.finish();
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(timers.cleared, [firstTick.handle]);
+  assert.equal(timers.active.size, 0);
+
+  timers.now = 100;
+  firstTick.fn();
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(timers.scheduled.length, 1);
+  assert.equal(timers.cleared.length, 1);
+});
+
+test('slow logger accumulates repeated step visits and ignores step and finish calls after finish', (t) => {
+  const ctx = fixture(t);
+  config.set(ctx, 'log.slowCommandMs', 50);
+  const timers = fakeTimers({ withUnref: false });
+  const log = slowlog.start(ctx, 'run', 'list', timers.deps);
+  const file = path.join(ctx.configDir, 'logs', 'slow-commands.jsonl');
+
+  log.step('records');
+  timers.now = 15;
+  log.step('process checks');
+  timers.now = 25;
+  log.step('records');
+  timers.now = 45;
+  log.step('records');
+  timers.now = 60;
+  log.finish();
+
+  const before = fs.readFileSync(file, 'utf8');
+  const lines = before.trim().split('\n');
+  assert.equal(lines.length, 1);
+  assert.deepEqual(JSON.parse(lines[0]).steps, { records: 50, 'process checks': 10 });
+  assert.deepEqual(timers.cleared, [timers.scheduled[0].handle]);
+  assert.equal(timers.active.size, 0);
+
+  timers.now = 200;
+  log.step('after-finish');
+  log.finish();
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.equal(timers.cleared.length, 1);
+  assert.equal(timers.scheduled.length, 1);
+
+  fs.unlinkSync(file);
+  const timers2 = fakeTimers({ withUnref: false });
+  const fast = slowlog.start(ctx, 'run', 'list', timers2.deps);
+  fast.step('records');
+  timers2.now = 10;
+  fast.finish();
+  timers2.now = 200;
+  fast.step('after-finish');
+  fast.finish();
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(timers2.cleared, [timers2.scheduled[0].handle]);
+  assert.equal(timers2.active.size, 0);
+});
+
+test('slow logger swallows filesystem write errors when logs path is blocked', (t) => {
+  const ctx = fixture(t);
+  config.set(ctx, 'log.slowCommandMs', 10);
+  const blockedLogs = path.join(ctx.configDir, 'logs');
+  fs.writeFileSync(blockedLogs, 'blocked');
+
+  const timers = fakeTimers({ withUnref: false });
+  const log = slowlog.start(ctx, 'run', 'list', timers.deps);
+  log.step('records');
+  timers.now = 15;
+  assert.doesNotThrow(() => timers.fireNext());
+  assert.deepEqual(timers.cleared, [timers.scheduled[0].handle]);
+  assert.equal(timers.scheduled.length, 1);
+  assert.equal(timers.active.size, 0);
+  timers.now = 30;
+  assert.doesNotThrow(() => {
+    log.step('output');
+    log.finish();
+  });
+  assert.equal(fs.readFileSync(blockedLogs, 'utf8'), 'blocked');
+
+  const timers2 = fakeTimers({ withUnref: false });
+  const log2 = slowlog.start(ctx, 'run', 'list', timers2.deps);
+  log2.step('records');
+  timers2.now = 20;
+  assert.doesNotThrow(() => log2.step('output'));
+  assert.doesNotThrow(() => log2.finish());
+  assert.deepEqual(timers2.cleared, [timers2.scheduled[0].handle]);
+  assert.equal(timers2.active.size, 0);
+  assert.equal(fs.readFileSync(blockedLogs, 'utf8'), 'blocked');
 });
 
 // ---- FAB-4915 slice 2: lock probes and archive collisions ---------------------------------------------

@@ -10,20 +10,34 @@ export function start(ctx, command, subcommand, deps = {}) {
   const limit = config.get(ctx, 'log.slowCommandMs');
   if (limit === 0) return { step() {}, finish() {} };
   const now = deps.nowMs || (() => performance.now());
+  const setTimer = deps.setTimeout || setTimeout;
+  const clearTimer = deps.clearTimeout || clearTimeout;
   const began = now();
   let last = began;
   let current = null;
   let written = false;
   let finished = false;
   const steps = Object.create(null);
+  let timer;
+  let hasTimer = false;
 
+  function clearPending() {
+    if (!hasTimer) return;
+    hasTimer = false;
+    clearTimer(timer);
+  }
+  function schedule(ms) {
+    hasTimer = true;
+    timer = setTimer(tick, ms);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
   function checkpoint() {
     const at = now();
     if (current) steps[current] = (steps[current] || 0) + Math.max(0, at - last);
     last = at;
     if (written || at - began < limit) return;
     written = true;
-    clearTimeout(timer);
+    clearPending();
     try {
       const dir = path.join(ctx.configDir, 'logs');
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -37,14 +51,13 @@ export function start(ctx, command, subcommand, deps = {}) {
     }
   }
   function tick() {
+    if (finished || written) return;
     checkpoint();
     if (!written && !finished) {
-      timer = setTimeout(tick, Math.max(1, limit - (now() - began)));
-      timer.unref();
+      schedule(Math.max(1, limit - (now() - began)));
     }
   }
-  let timer = setTimeout(tick, limit);
-  timer.unref();
+  schedule(limit);
   return {
     step(name) {
       if (finished) return;
@@ -55,7 +68,7 @@ export function start(ctx, command, subcommand, deps = {}) {
       if (finished) return;
       checkpoint();
       finished = true;
-      clearTimeout(timer);
+      clearPending();
     },
   };
 }
