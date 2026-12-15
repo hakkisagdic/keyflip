@@ -38,6 +38,7 @@ const RUN_USAGE = [
   '       keyflip run prio <id> <high|normal|low> [--by <tool>:<name>] [--reason <text>]',
   '                                                   (change a waiting/queued job priority; high requires --reason)',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
+  '       keyflip run heavy-wait enter|leave [<id>] [--pid <pid>]  (inside a job: waiting for a heavy slot, not counted)',
   '       keyflip run orphans-at-risk [--tool T]      (read-only: what would die if that app quit)',
   '       keyflip run install [--force]|uninstall|service [--check]|serve (the launchd agent ' + runner.LABEL + ')',
   '  tools: ' + runner.TOOLS.join(', '),
@@ -47,6 +48,8 @@ const RUN_USAGE = [
 ].join('\n');
 
 const PRIO_USAGE = 'usage: keyflip run prio <id> <high|normal|low> [--by <tool>:<name>] [--reason <text>]';
+const HEAVY_WAIT_USAGE =
+  'usage: keyflip run heavy-wait enter|leave <id> [--pid <pid>]   (inside a job the id defaults to $KEYFLIP_JOB_ID)';
 
 const LEDGER_USAGE = [
   'usage: keyflip ledger [query] [--since 2h] [--until T] [--tool T] [--kind K] [--owner X]',
@@ -508,10 +511,15 @@ async function runCli(ctx, rest, io, deps) {
         'by',
         'env',
         'poll-ms',
-      ],
+      ].concat(sub === 'heavy-wait' ? ['pid'] : []),
       ['env'],
     );
   } catch (e) {
+    if (sub === 'heavy-wait') {
+      io.fail(e.message + '\n' + HEAVY_WAIT_USAGE);
+      process.exitCode = 2;
+      return;
+    }
     return io.fail(e.message + '\n' + RUN_USAGE);
   }
   const f = p.flags;
@@ -694,6 +702,7 @@ async function runCli(ctx, rest, io, deps) {
         if (j.priorityReason) io.print('  priority reason: ' + j.priorityReason);
         if (j.parentJob) io.print('  parent job: ' + j.parentJob);
         io.print('  light: ' + !!j.light + (j.lightBy ? ' (by ' + j.lightBy + ')' : ''));
+        if (j.heavyWaitSince) io.print('  heavy wait since: ' + j.heavyWaitSince);
         if (j.waitingSince) io.print('  waiting since: ' + j.waitingSince);
         if (j.orphanIdleSince) io.print('  orphan idle since: ' + j.orphanIdleSince);
         if (j.orphanStopAt) io.print('  orphan stop at: ' + j.orphanStopAt);
@@ -841,6 +850,45 @@ async function runCli(ctx, rest, io, deps) {
       }
       out({ job: r }, function () {
         io.print(r.id + ' ' + (which === 'enter' ? 'entered' : 'left') + ' its critical section');
+      });
+      return;
+    }
+    case 'heavy-wait': {
+      const badFlags = Object.keys(f).filter((k) => ['pid', 'json', 'help'].indexOf(k) === -1);
+      if (badFlags.length) {
+        io.fail(
+          'unknown option' +
+            (badFlags.length > 1 ? 's' : '') +
+            ': ' +
+            badFlags.map((k) => '--' + k).join(', ') +
+            '\n' +
+            HEAVY_WAIT_USAGE,
+        );
+        process.exitCode = 2;
+        return;
+      }
+      const which = p.pos[0];
+      const id = p.pos.length >= 2 ? p.pos[1] : process.env.KEYFLIP_JOB_ID;
+      if ((which !== 'enter' && which !== 'leave') || !id || p.pos.length > 2) {
+        io.fail(HEAVY_WAIT_USAGE);
+        process.exitCode = 2;
+        return;
+      }
+      const pidArg = Object.prototype.hasOwnProperty.call(f, 'pid')
+        ? f.pid
+        : deps && deps.ppid !== undefined
+          ? deps.ppid
+          : process.ppid;
+      let r;
+      try {
+        r = runner.heavyWait(ctx, id, which === 'enter', pidArg, deps);
+      } catch (e) {
+        io.fail(e.message);
+        process.exitCode = 2;
+        return;
+      }
+      out({ job: r.record, result: r.result }, function () {
+        io.print(r.record.id + ' heavy-wait ' + which + ': ' + fmtJob(r.record));
       });
       return;
     }
