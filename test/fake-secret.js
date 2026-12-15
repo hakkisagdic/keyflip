@@ -1,36 +1,71 @@
-// FAB-4764 (house rule), FAB-4791: a fake secret that must look real to the code under test is made here at run time, at random,
-// so no secret-shaped literal sits in the tree. Fixtures that need no real shape carry FAKE or EXAMPLE in the value instead.
+// FAB-4764 (house rule), FAB-4791: Group A helper ONLY (tests of keyflip's own secret
+// detection/redaction/scrubbing). Generates random secret-shaped values at run time via Node's
+// CSPRNG — no character-range alphabets, no split fixed literals, no base64 of fixed literals.
+// Group B tests must NOT import this file; they use whole FAKE/EXAMPLE literals directly.
 import crypto from 'crypto';
 
-// the alphabets are built from character ranges: a literal run of 36 or 62 letters and digits reads as a secret to the guards
-function span(from, to) {
+function assertPositiveInt(n, name) {
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new RangeError(name + ' must be a positive integer');
+  }
+}
+
+export function randomBase64Url(n) {
+  assertPositiveInt(n, 'n');
   let out = '';
-  for (let c = from.charCodeAt(0); c <= to.charCodeAt(0); c++) out += String.fromCharCode(c);
+  while (out.length < n) {
+    out += crypto
+      .randomBytes(Math.ceil((n * 3) / 4) + 3)
+      .toString('base64url');
+  }
+  return out.slice(0, n);
+}
+
+export function randomAlnum(n) {
+  assertPositiveInt(n, 'n');
+  let out = '';
+  while (out.length < n) {
+    out += crypto
+      .randomBytes(Math.max(n, 16))
+      .toString('base64url')
+      .replace(/[-_]/g, '');
+  }
+  return out.slice(0, n);
+}
+
+export function randomUpperDigits(n) {
+  assertPositiveInt(n, 'n');
+  let out = '';
+  for (let i = 0; i < n; i++) {
+    out += crypto.randomInt(0, 36).toString(36).toUpperCase();
+  }
   return out;
 }
 
-export const ALNUM = span('A', 'Z') + span('a', 'z') + span('0', '9');
-export const UPPER_DIGITS = span('A', 'Z') + span('0', '9');
-
-export function chars(n, set) {
-  const pool = set || ALNUM;
-  const bytes = crypto.randomBytes(n);
-  let out = '';
-  for (let i = 0; i < n; i++) out += pool[bytes[i] % pool.length];
-  return out;
+export function randomToken(prefix, n) {
+  if (typeof prefix !== 'string' || prefix.length === 0) {
+    throw new TypeError('prefix must be a non-empty string');
+  }
+  return prefix + randomAlnum(n);
 }
 
-// prefix + n random characters, e.g. fake('ghp_', 36)
-export function fake(prefix, n, set) {
-  return prefix + chars(n, set);
+export function randomAwsKey() {
+  return 'AKIA' + randomUpperDigits(16);
 }
 
-function b64url(text) {
-  return Buffer.from(text).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+export function randomJwt() {
+  return `eyJ${randomBase64Url(20)}.eyJ${randomBase64Url(24)}.${randomBase64Url(43)}`;
 }
 
-// a three-part token (header.payload.signature) with a random subject and signature
-export function jwt() {
-  return [b64url(JSON.stringify({ alg: 'HS256' })), b64url(JSON.stringify({ sub: chars(10, '0123456789') })), chars(43, ALNUM + '-_')].join('.');
+export function randomOpaque(n) {
+  assertPositiveInt(n, 'n');
+  if (n < 3) {
+    throw new RangeError('n must be at least 3 for mixed-class opaque tokens');
+  }
+  for (;;) {
+    const s = randomAlnum(n);
+    if (/[0-9]/.test(s) && /[A-Z]/.test(s) && /[a-z]/.test(s)) {
+      return s;
+    }
+  }
 }
-

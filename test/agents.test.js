@@ -8,20 +8,7 @@ import path from 'path';
 import { makeCtx } from './helpers.js';
 import * as agents from '../src/agents.js';
 import * as migrate from '../src/migrate.js';
-import { fake } from './fake-secret.js'; // FAB-4791: fake keys made at run time
-
-const K = {
-  anthropicEnv: fake('sk-ant-api03-', 28),
-  stillSecret: fake('sk-ant-api03-', 28),
-  projBundle: fake('sk-proj-', 28),
-  realKey: fake('sk-ant-api03-', 28),
-  keepMe: fake('sk-ant-api03-', 28),
-  stripMe: fake('sk-ant-api03-', 28),
-  realSecret: fake('sk-proj-', 28),
-  githubToken: fake('ghp_', 36),
-  apiKeyJson: fake('sk-ant-api03-', 28),
-  openaiYaml: fake('sk-proj-', 28),
-};
+import { randomToken } from './fake-secret.js'; // Group A (secret redaction tests): runtime random values
 
 // migrate.buildBundle also scans transcripts (ctx.claudeDir/projects) — give it a real dir.
 function ctxM(overrides) {
@@ -116,7 +103,8 @@ test('collect: ignores non-memory files (e.g. secrets/config)', function () {
   const dir = path.join(ctx.home, '.gemini');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'GEMINI.md'), '# rules');
-  fs.writeFileSync(path.join(dir, 'oauth_creds.json'), '{"token":"sk-secret"}');
+  // Group B: whole FAKE literal (skipped by filename, not secret shape)
+  fs.writeFileSync(path.join(dir, 'oauth_creds.json'), '{"token":"sk-FAKE-0000"}');
   fs.writeFileSync(path.join(dir, 'settings.json'), '{}');
   const got = agents.collectAgentMemory(ctx);
   assert.ok(got.length >= 1);
@@ -257,6 +245,8 @@ function seedCursorMcp(ctx, body) {
   fs.writeFileSync(path.join(dir, 'mcp.json'), body);
 }
 test('collectAgentConfig carries config REDACTED (secrets stripped, structure kept)', function () {
+  // Group A: secret redaction (random value per run)
+  const key = randomToken('sk-ant-api03-', 28);
   const ctx = makeCtx();
   seedCursorMcp(
     ctx,
@@ -264,7 +254,7 @@ test('collectAgentConfig carries config REDACTED (secrets stripped, structure ke
       mcpServers: {
         r: {
           command: 'node',
-          env: { ANTHROPIC_API_KEY: K.anthropicEnv, ANTHROPIC_MODEL: 'opus' },
+          env: { ANTHROPIC_API_KEY: key, ANTHROPIC_MODEL: 'opus' },
         },
       },
     }),
@@ -274,7 +264,7 @@ test('collectAgentConfig carries config REDACTED (secrets stripped, structure ke
   assert.strictEqual(got[0].agent, 'cursor');
   assert.ok(got[0].redactions >= 1, 'reported the redaction');
   assert.strictEqual(secretscan.scanText(got[0].content).length, 0, 'no secret survives');
-  assert.ok(got[0].content.indexOf(K.anthropicEnv) === -1, 'raw key gone');
+  assert.ok(got[0].content.indexOf(key) === -1, 'raw key gone');
   assert.ok(got[0].content.indexOf('opus') !== -1, 'non-secret setting kept');
 });
 
@@ -287,6 +277,8 @@ test('collectAgentConfig existence-gated + --only filter', function () {
 });
 
 test('mergeAgentConfig re-redacts incoming, refuses unknown paths, unions', function () {
+  // Group A: secret redaction (random value per run)
+  const key = randomToken('sk-ant-api03-', 28);
   const dst = makeCtx();
   // a HOSTILE bundle: an unknown path + a config that still contains a secret (must be re-redacted)
   const r = agents.mergeAgentConfig(dst, [
@@ -294,21 +286,24 @@ test('mergeAgentConfig re-redacts incoming, refuses unknown paths, unions', func
     {
       agent: 'cursor',
       rel: '.cursor/mcp.json',
-      content: JSON.stringify({ env: { API_KEY: K.stillSecret } }),
+      content: JSON.stringify({ env: { API_KEY: key } }),
     },
   ]);
   assert.strictEqual(r.skipped, 1, 'unknown path refused');
   assert.strictEqual(r.added, 1);
   const landed = fs.readFileSync(path.join(dst.home, '.cursor', 'mcp.json'), 'utf8');
   assert.strictEqual(secretscan.scanText(landed).length, 0, 'incoming secret re-redacted on write');
+  assert.strictEqual(landed.indexOf(key), -1, 'raw incoming key gone');
   assert.ok(!fs.existsSync(path.join(path.dirname(dst.home), 'etc', 'evil.json')));
 });
 
 test('bundle: --agent-config opts in; applyBundle merges redacted config on target', function () {
+  // Group A: secret redaction (random value per run)
+  const key = randomToken('sk-proj-', 28);
   const src = ctxM();
   seedCursorMcp(
     src,
-    JSON.stringify({ mcpServers: { r: { env: { OPENAI_API_KEY: K.projBundle } } } }),
+    JSON.stringify({ mcpServers: { r: { env: { OPENAI_API_KEY: key } } } }),
   );
   const built = migrate.buildBundle(src, {
     agentConfig: true,
@@ -320,7 +315,7 @@ test('bundle: --agent-config opts in; applyBundle merges redacted config on targ
   });
   assert.ok(built.counts.agentConfig >= 1);
   // the secret must already be gone from the BUNDLE itself
-  assert.ok(JSON.stringify(built.bundle.agentConfig).indexOf(K.projBundle) === -1);
+  assert.ok(JSON.stringify(built.bundle.agentConfig).indexOf(key) === -1);
   const dst = ctxM();
   const res = migrate.applyBundle(dst, built.bundle, {});
   assert.ok(res.agentConfig.added >= 1);
@@ -329,26 +324,31 @@ test('bundle: --agent-config opts in; applyBundle merges redacted config on targ
 });
 
 test('collectAgentConfig({redact:false}) carries the REAL keys (opt-in), tagged redacted:false', function () {
+  // Group B: whole FAKE literal (tests opt-in carry; redactions counts ANTHROPIC_API_KEY)
+  const carryKey = 'sk-FAKE-0000';
   const ctx = makeCtx();
-  seedCursorMcp(ctx, JSON.stringify({ env: { ANTHROPIC_API_KEY: K.realKey } }));
+  seedCursorMcp(ctx, JSON.stringify({ env: { ANTHROPIC_API_KEY: carryKey } }));
   const got = agents.collectAgentConfig(ctx, { redact: false });
   assert.strictEqual(got[0].redacted, false);
   assert.ok(got[0].redactions >= 1, 'still reports how many secrets it is carrying');
-  assert.ok(got[0].content.indexOf(K.realKey) !== -1, 'the real key is carried');
+  assert.ok(got[0].content.indexOf(carryKey) !== -1, 'the real key is carried');
 });
 
 test('mergeAgentConfig honors an intentional secret-carry (redacted:false) but re-redacts the default', function () {
+  // Group B (opt-in carry with whole FAKE literal) + Group A (default re-redaction with random value)
+  const keepKey = 'sk-FAKE-keep-0000';
+  const stripKey = randomToken('sk-ant-api03-', 28);
   const dst1 = makeCtx();
   agents.mergeAgentConfig(dst1, [
     {
       agent: 'cursor',
       rel: '.cursor/mcp.json',
       redacted: false,
-      content: JSON.stringify({ env: { API_KEY: K.keepMe } }),
+      content: JSON.stringify({ env: { API_KEY: keepKey } }),
     },
   ]);
   assert.ok(
-    fs.readFileSync(path.join(dst1.home, '.cursor', 'mcp.json'), 'utf8').indexOf(K.keepMe) !== -1,
+    fs.readFileSync(path.join(dst1.home, '.cursor', 'mcp.json'), 'utf8').indexOf(keepKey) !== -1,
     'opted-in secret written as-is',
   );
 
@@ -358,19 +358,23 @@ test('mergeAgentConfig honors an intentional secret-carry (redacted:false) but r
       agent: 'cursor',
       rel: '.cursor/mcp.json',
       redacted: true,
-      content: JSON.stringify({ env: { API_KEY: K.stripMe } }),
+      content: JSON.stringify({ env: { API_KEY: stripKey } }),
     },
   ]);
+  const landed2 = fs.readFileSync(path.join(dst2.home, '.cursor', 'mcp.json'), 'utf8');
   assert.strictEqual(
-    secretscan.scanText(fs.readFileSync(path.join(dst2.home, '.cursor', 'mcp.json'), 'utf8')).length,
+    secretscan.scanText(landed2).length,
     0,
     'default entry re-redacted',
   );
+  assert.strictEqual(landed2.indexOf(stripKey), -1, 'default entry raw key gone');
 });
 
 test('bundle: --agent-config-secrets carries real keys; default redacts', function () {
+  // Group A: secret redaction (random value per run)
+  const key = randomToken('sk-proj-', 28);
   const src = ctxM();
-  seedCursorMcp(src, JSON.stringify({ env: { OPENAI_API_KEY: K.realSecret } }));
+  seedCursorMcp(src, JSON.stringify({ env: { OPENAI_API_KEY: key } }));
   const withKeys = migrate.buildBundle(src, {
     agentConfig: true,
     agentConfigSecrets: true,
@@ -381,7 +385,7 @@ test('bundle: --agent-config-secrets carries real keys; default redacts', functi
     noConfig: true,
   });
   assert.ok(
-    JSON.stringify(withKeys.bundle.agentConfig).indexOf(K.realSecret) !== -1,
+    JSON.stringify(withKeys.bundle.agentConfig).indexOf(key) !== -1,
     'opt-in carries the key',
   );
   const redacted = migrate.buildBundle(src, {
@@ -392,34 +396,40 @@ test('bundle: --agent-config-secrets carries real keys; default redacts', functi
     noMemory: true,
     noConfig: true,
   });
-  assert.ok(JSON.stringify(redacted.bundle.agentConfig).indexOf(K.realSecret) === -1, 'default redacts');
+  assert.ok(JSON.stringify(redacted.bundle.agentConfig).indexOf(key) === -1, 'default redacts');
 });
 
 test('config-tier: Copilot config (JSON) is collected + redacted', function () {
+  // Group A: secret redaction (random value per run)
+  const token = randomToken('ghp_', 36);
   const ctx = makeCtx();
   const dir = path.join(ctx.home, '.copilot');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(
     path.join(dir, 'config.json'),
-    JSON.stringify({ github: { token: K.githubToken }, model: 'gpt-4o' }),
+    JSON.stringify({ github: { token: token }, model: 'gpt-4o' }),
   );
   assert.ok(agents.presentAgentConfig(ctx).indexOf('copilot') !== -1);
   const got = agents.collectAgentConfig(ctx, { only: ['copilot'] });
   assert.ok(got.length >= 1 && got[0].redactions >= 1);
   assert.strictEqual(secretscan.scanText(got[0].content).length, 0);
+  assert.strictEqual(got[0].content.indexOf(token), -1);
   assert.ok(got[0].content.indexOf('gpt-4o') !== -1);
 });
 
 test('config-tier: opencode (JSON) + aider (YAML) config are detected + redacted', function () {
+  // Group A: secret redaction (random values per run)
+  const apiKey = randomToken('sk-ant-api03-', 28);
+  const openaiKey = randomToken('sk-proj-', 28);
   const ctx = makeCtx();
   fs.mkdirSync(path.join(ctx.home, '.config', 'opencode'), { recursive: true });
   fs.writeFileSync(
     path.join(ctx.home, '.config', 'opencode', 'opencode.json'),
-    JSON.stringify({ apiKey: K.apiKeyJson, model: 'x' }),
+    JSON.stringify({ apiKey: apiKey, model: 'x' }),
   );
   fs.writeFileSync(
     path.join(ctx.home, '.aider.conf.yml'),
-    'openai-api-key: ' + K.openaiYaml + '\nmodel: gpt-4o\n',
+    'openai-api-key: ' + openaiKey + '\nmodel: gpt-4o\n',
   );
   const present = agents.presentAgentConfig(ctx);
   assert.ok(present.indexOf('opencode') !== -1 && present.indexOf('aider') !== -1);

@@ -14,7 +14,6 @@ import * as pacecli from '../src/pacecli.js';
 import * as profiles from '../src/profiles.js';
 import * as ledger from '../src/ledger.js';
 import * as limitswitch from '../src/limitswitch.js';
-import { fake } from './fake-secret.js'; // FAB-4791: fake keys made at run time
 
 const NOW = Date.parse('2026-12-02T00:00:00Z');
 const DAY = 24 * 3600 * 1000;
@@ -232,7 +231,8 @@ test('run --account auto: the job runs in the chosen account own config director
       account: spec.account,
     };
   };
-  const env = { PATH: '/usr/bin', ANTHROPIC_API_KEY: fake('sk-', 20), CLAUDE_CODE_OAUTH_TOKEN: 'x' };
+  // Group B: whole FAKE literal (env var is stripped by name, not secret shape)
+  const env = { PATH: '/usr/bin', ANTHROPIC_API_KEY: 'sk-FAKE-0000', CLAUDE_CODE_OAUTH_TOKEN: 'x' };
   const r = await runnercli.startOnAccount(ctx, { account: 'auto' }, ['claude', '-p', 'say ok'], {
     submit: fakeSubmit,
     pace: acceptanceDeps(),
@@ -389,7 +389,8 @@ test('agent: the model never runs on a subscription login', async function () {
     path.join(ctx.configDir, 'providers', 'keysmith-agent.json'),
     JSON.stringify({ name: 'keysmith-agent', baseUrl: 'http://127.0.0.1:8787' }),
   );
-  ctx.store.setProfile('provider__keysmith-agent', fake('sk-ant-oat01-', 20));
+  // Group B: whole FAKE literal (only the sk-ant-oat prefix is checked)
+  ctx.store.setProfile('provider__keysmith-agent', 'sk-ant-oat-FAKE');
   const ep = await sup.modelEndpoint(ctx);
   assert.strictEqual(ep.ok, false);
   assert.match(ep.reason, /subscription OAuth token/);
@@ -532,7 +533,8 @@ test('run --account auto --fallback: when every account rests, the job runs on t
   // an empty config directory of its own: no Claude login where the fallback runs
   assert.strictEqual(seen[0].env.CLAUDE_CONFIG_DIR, path.join(ctx.configDir, 'fallback', 'keysmith-free', 'claude'));
   assert.ok(!fs.existsSync(path.join(seen[0].env.CLAUDE_CONFIG_DIR, '.credentials.json')));
-  ctx.store.setProfile('provider__keysmith-free', fake('sk-ant-oat01-', 20));
+  // Group B: whole FAKE literal (only the sk-ant-oat prefix is checked)
+  ctx.store.setProfile('provider__keysmith-free', 'sk-ant-oat-FAKE');
   await assert.rejects(
     runnercli.startOnAccount(ctx, { account: 'auto', fallback: 'keysmith-free' }, ['x'], deps),
     /subscription OAuth token/,
@@ -700,6 +702,7 @@ test('review: an account without a known identity cannot run headless (its renew
 
 // ---- a long-lived (one-year) CLI token as the account's only login ---------------------------------------
 
+// Group B: whole FAKE literal
 const LL_TOKEN = 'FAKE-LONG-LIVED-TOKEN-not-a-real-secret';
 
 function llBlob(token, expiresAt) {

@@ -9,9 +9,7 @@ import os from 'os';
 import path from 'path';
 import * as handoff from '../src/handoff.js';
 import * as secretscan from '../src/secretscan.js';
-import { fake, UPPER_DIGITS } from './fake-secret.js'; // FAB-4791: fake keys made at run time
-
-const STRIPE_KEY = fake('sk_live_', 24);
+import { randomAwsKey, randomToken } from './fake-secret.js'; // Group A (secret redaction tests): runtime random values
 
 const NOW = function () {
   return '2026-07-12T10:00:00.000Z';
@@ -129,11 +127,12 @@ test('continuePrompt: tolerates null pkg / null opts', function () {
 
 // ---- SECURITY: a leaked secret must never reach the emitted prompt ------------------------------
 test('SECURITY: secrets that slipped into the package are redacted out of the prompt', function () {
+  // Group A: secret redaction (random values per run)
   const LEAKS = {
-    anthropic: fake('sk-ant-api03-', 36),
-    github: fake('ghp_', 36),
-    aws: fake('AKIA', 16, UPPER_DIGITS),
-    google: fake('AIza', 35),
+    anthropic: randomToken('sk-ant-api03-', 36),
+    github: randomToken('ghp_', 36),
+    aws: randomAwsKey(),
+    google: randomToken('AIza', 35),
   };
   const pkg = {
     project: { name: 'Proj ' + LEAKS.anthropic, description: 'db pass leaked: ' + LEAKS.aws },
@@ -160,18 +159,24 @@ test('SECURITY: secrets that slipped into the package are redacted out of the pr
 });
 
 test('SECURITY: env carries NAMES only — never a value, even if a value field is present', function () {
+  // Group B: whole FAKE literal (collectEnv drops e.value structurally, not by secret shape)
+  const fakeValue = 'sk-FAKE-0000';
   const md = handoff.continuePrompt(
-    { env: [{ name: 'STRIPE_SECRET', value: STRIPE_KEY, description: 'billing' }] },
+    { env: [{ name: 'STRIPE_SECRET', value: fakeValue, description: 'billing' }] },
     {},
   );
   assert.ok(md.indexOf('STRIPE_SECRET') !== -1, 'name kept');
-  assert.strictEqual(md.indexOf(STRIPE_KEY), -1, 'value never emitted');
+  assert.strictEqual(md.indexOf(fakeValue), -1, 'value never emitted');
 });
 
 test('redactText: injectable scanner, never throws on non-strings', function () {
+  // Group A: secret redaction (random value per run)
+  const tok = randomToken('sk-ant-api03-', 20);
   assert.strictEqual(handoff.redactText(null, secretscan), '');
   assert.strictEqual(handoff.redactText(12345, secretscan), '12345');
-  assert.ok(handoff.redactText('token ' + fake('sk-ant-api03-', 20) + ' end', secretscan).indexOf('sk-ant') === -1);
+  const out = handoff.redactText('token ' + tok + ' end', secretscan);
+  assert.strictEqual(out.indexOf(tok), -1);
+  assert.strictEqual(out.indexOf('sk-ant'), -1);
 });
 
 // ---- prototype-pollution safety ----------------------------------------------------------------

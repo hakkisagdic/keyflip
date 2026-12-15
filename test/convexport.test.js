@@ -6,16 +6,14 @@ import fs from 'fs';
 import path from 'path';
 import { tmpdir } from './helpers.js';
 import * as convexport from '../src/convexport.js';
-import { fake } from './fake-secret.js'; // FAB-4791: a fake key made at run time
-
-const LIVE_KEY = fake('sk-live-', 16);
+import { randomToken } from './fake-secret.js'; // Group A (secret masking tests): runtime random values
 
 function conv(overrides) {
   const messages = [
     { role: 'user', text: 'Please fix the failing CI job.', ts: '2026-01-01T10:00:00.000Z', tools: [] },
     {
       role: 'assistant',
-      text: 'Reading the logs.\nAPI_KEY=' + LIVE_KEY,
+      text: 'Reading the logs.\nBuild failed on step 2.',
       ts: '2026-01-01T10:00:01.000Z',
       tools: ['Read', 'Bash'],
     },
@@ -41,8 +39,29 @@ function conv(overrides) {
   return c;
 }
 
+function convWithSecret(secret, overrides) {
+  return conv(
+    Object.assign(
+      {
+        messages: [
+          { role: 'user', text: 'Please fix the failing CI job.', ts: '2026-01-01T10:00:00.000Z', tools: [] },
+          {
+            role: 'assistant',
+            text: 'Reading the logs.\nAPI_KEY=' + secret,
+            ts: '2026-01-01T10:00:01.000Z',
+            tools: ['Read', 'Bash'],
+          },
+        ],
+      },
+      overrides || {},
+    ),
+  );
+}
+
 test('markdown: frontmatter, roles, tool summary, and secret masking by default', function () {
-  const r = convexport.render(conv(), { format: 'md', now: '2026-01-01T00:00:00.000Z' });
+  // Group A: secret masking (random key per run)
+  const liveKey = randomToken('sk-live-', 20);
+  const r = convexport.render(convWithSecret(liveKey), { format: 'md', now: '2026-01-01T00:00:00.000Z' });
   assert.strictEqual(r.format, 'md');
   assert.strictEqual(r.redacted, 1);
   assert.match(r.content, /^---\nkeyflip_id: "claude:local:abc12345"/);
@@ -50,12 +69,12 @@ test('markdown: frontmatter, roles, tool summary, and secret masking by default'
   assert.match(r.content, /# Fix CI/);
   assert.match(r.content, /You/);
   assert.match(r.content, /used Read, Bash/);
-  assert.ok(r.content.indexOf(LIVE_KEY) === -1);
+  assert.ok(r.content.indexOf(liveKey) === -1);
   assert.match(r.content, /API_KEY=/);
 
-  const raw = convexport.render(conv(), { format: 'md', redact: false });
+  const raw = convexport.render(convWithSecret(liveKey), { format: 'md', redact: false });
   assert.strictEqual(raw.redacted, 0);
-  assert.ok(raw.content.indexOf(LIVE_KEY) !== -1);
+  assert.ok(raw.content.indexOf(liveKey) !== -1);
 });
 
 test('JSON and HTML render the same conversation; HTML escapes markup', function () {
@@ -151,8 +170,10 @@ test('Obsidian: a renamed note is removed only while it is still ours', function
 });
 
 test('transfer bundle names the target, keeps the transcript, and redacts in one pass', function () {
+  // Group A: secret masking (random key per run)
+  const liveKey = randomToken('sk-live-', 20);
   const out = tmpdir();
-  const r = convexport.writeBundle(conv(), 'chatgpt', { out: out, now: '2026-01-01T00:00:00.000Z' });
+  const r = convexport.writeBundle(convWithSecret(liveKey), 'chatgpt', { out: out, now: '2026-01-01T00:00:00.000Z' });
   assert.strictEqual(r.target, 'codex'); // alias
   assert.strictEqual(r.redacted, 1);
   assert.deepStrictEqual(
@@ -166,15 +187,15 @@ test('transfer bundle names the target, keeps the transcript, and redacts in one
   const md = fs.readFileSync(path.join(out, 'CONTINUE.md'), 'utf8');
   assert.match(md, /Continue this conversation in Codex CLI \/ ChatGPT desktop/);
   assert.match(md, /secrets redacted: 1/);
-  assert.ok(md.indexOf(LIVE_KEY) === -1);
+  assert.ok(md.indexOf(liveKey) === -1);
   assert.match(fs.readFileSync(path.join(out, 'README.md'), 'utf8'), /Native import available: no/);
 
   const json = JSON.parse(fs.readFileSync(path.join(out, 'conversation.json'), 'utf8'));
   assert.strictEqual(json.target, 'codex');
   assert.strictEqual(json.redactedSecrets, 1);
 
-  assert.throws(() => convexport.writeBundle(conv(), 'claude', { out: out }), /refusing to overwrite/);
-  const again = convexport.writeBundle(conv(), 'claude', { out: out, force: true });
+  assert.throws(() => convexport.writeBundle(convWithSecret(liveKey), 'claude', { out: out }), /refusing to overwrite/);
+  const again = convexport.writeBundle(convWithSecret(liveKey), 'claude', { out: out, force: true });
   assert.strictEqual(again.target, 'claude');
   assert.match(fs.readFileSync(path.join(out, 'CONTINUE.md'), 'utf8'), /Claude Code/);
 });

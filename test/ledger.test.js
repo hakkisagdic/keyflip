@@ -9,7 +9,7 @@ import * as ledger from '../src/ledger.js';
 import * as profiles from '../src/profiles.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as core from '../src/core.js';
-import { fake, jwt as fakeJwt } from './fake-secret.js'; // FAB-4791: fake keys made at run time
+import { randomAlnum, randomJwt, randomOpaque, randomToken } from './fake-secret.js'; // Group A (ledger scrub test): runtime random values
 
 const T0 = Date.UTC(2026, 11, 1, 12, 0, 0); // 2026-12-01T12:00:00Z
 
@@ -67,6 +67,14 @@ test('append writes one canonical line per event to the UTC month file, 0600, un
 });
 
 test('privacy: tokens, cookies, passwords and emails never reach the ledger; emails become the account slug', function () {
+  // Group A: secret scrubbing (random values per run)
+  const oat = randomToken('sk-ant-oat01-', 20);
+  const bearer = randomAlnum(20);
+  const pwd = randomAlnum(12);
+  const sessionKey = 'sessionKey-' + randomAlnum(12);
+  const gh = randomToken('ghp_', 36);
+  const jwtTok = randomJwt();
+  const opaque = randomOpaque(44);
   const ctx = makeCtx();
   profiles.write(ctx.configDir, { name: 'work', email: 'owner@example.com' });
   ledger.append(ctx, {
@@ -76,14 +84,26 @@ test('privacy: tokens, cookies, passwords and emails never reach the ledger; ema
     owner: 'script:owner@example.com',
     result: 'failed',
     reason:
-      'refresh failed for owner@example.com with ' + fake('sk-ant-oat01-', 20) + ' Bearer FAKEabcdefghijklmnop123 ' +
-      'password=hunter2 sessionKey-ABCDEF123 ghp_FAKEabcdefghij1234567890 stranger@other.org ' +
-      fakeJwt() + ' ' +
-      'opaque FAKEZm9vYmFyQmF6UXV4MTIzNDU2Nzg5MEFCQ0RFRkdISUpLTE1O',
+      'refresh failed for owner@example.com with ' +
+      oat +
+      ' Bearer ' +
+      bearer +
+      ' password=' +
+      pwd +
+      ' ' +
+      sessionKey +
+      ' ' +
+      gh +
+      ' stranger@example.com ' +
+      jwtTok +
+      ' opaque ' +
+      opaque,
   });
   const text = ledgerText(ctx);
   assertNoSecrets(text);
-  assert.ok(!/Zm9vYmFyQmF6UXV4/.test(text), 'a long mixed-case opaque run is redacted');
+  [oat, bearer, pwd, sessionKey, gh, jwtTok, opaque].forEach(function (sec) {
+    assert.strictEqual(text.indexOf(sec), -1, 'ledger leaked runtime secret');
+  });
   const ev = ledger.query(ctx)[0];
   assert.strictEqual(ev.account, 'work', 'the email became the account slug');
   assert.strictEqual(ev.owner, 'script:work');
@@ -195,11 +215,12 @@ test('every desktop switch step writes exactly one ledger event of the right kin
   assertNoSecrets(ledgerText(ctx));
 });
 
-function blob(tok) {
+// Group B helper: takes whole FAKE literals without split-literal assembly.
+function blob(accessToken, refreshToken) {
   return JSON.stringify({
     claudeAiOauth: {
-      accessToken: 'sk-ant-oat01-' + tok + 'FAKEAbCdEf0123456789',
-      refreshToken: 'sk-ant-ort01-' + tok + 'FAKEZyXwVu9876543210',
+      accessToken: accessToken,
+      refreshToken: refreshToken,
       expiresAt: Date.UTC(2030, 0, 1),
       scopes: ['user:inference', 'user:profile'],
     },
@@ -207,11 +228,12 @@ function blob(tok) {
 }
 
 test('a CLI capture is one account.capture and a CLI switch one switch.swap, with no token or email', function () {
+  // Group B: whole FAKE literals
   const ctx = makeCtx();
-  ctx.store.setLive(blob('A'));
+  ctx.store.setLive(blob('sk-ant-FAKE-a1', 'sk-ant-FAKE-r1'));
   writeClaude(ctx, { oauthAccount: { emailAddress: 'a@example.com', accountUuid: 'u-a' }, userID: 'x' });
   core.saveAs(ctx, 'alpha');
-  ctx.store.setLive(blob('B'));
+  ctx.store.setLive(blob('sk-ant-FAKE-a2', 'sk-ant-FAKE-r2'));
   writeClaude(ctx, { oauthAccount: { emailAddress: 'b@example.com', accountUuid: 'u-b' }, userID: 'y' });
   core.saveAs(ctx, 'beta');
   core.performSwitch(ctx, 'alpha');

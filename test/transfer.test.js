@@ -134,6 +134,7 @@ test('import preserves the underlying parse error as cause for corrupt credentia
 });
 
 test('import cause never leaks credential excerpts in util.inspect', function () {
+  // Group B: whole FAKE literal
   const dst = makeCtx();
   const corrupt = {
     format: 'keyflip-export',
