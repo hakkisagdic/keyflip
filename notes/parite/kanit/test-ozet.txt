@@ -1,0 +1,6 @@
+keyflip npm test, tam paket bir kez (FAB-5260 parite raporu için, sürücü kota, 15 Ara 03:03-03:08, heavy slot 3, makine yükü 97)
+tests 3743, pass 3736, fail 1, skipped 6, cancelled 0; süre 287 sn; rc=1
+test dosyası: 272; kırmızı dosya: 1 (test/convbits.test.js)
+kırmızı test: "K9: one space skips the compare and the timing parts add up" (test/convbits.test.js:319), AssertionError 'parts 52 cover total 82'
+  zamanlama testi; koşu sırasında yük 97 (18 çekirdek). Yükten olabilir: rapor bunu "bozuk" değil "denenmedi değil, yük altında kırmızı, yeniden koşulmalı" diye yazar ve Kartlar'a tekrar koşu kartı açar.
+TAP çıktısının tamamı depo dışında: s2/cmd-deepseek/olcum/keyflip-parite-test/keyflip-npm-test.tap
