@@ -997,7 +997,7 @@ SCHEMA['pools.paceAlarmUnusedPct'] = {
 SCHEMA['pools.parkPatterns'] = {
   type: 'patternMap',
   default: {},
-  help: 'Extra case-insensitive literal substrings per pool source (pools.parkPatterns.<source>, JSON string array) that trigger `keyflip pools park --detect`.',
+  help: 'Extra limit patterns per pool source (pools.parkPatterns.<source>, JSON string array) that trigger `keyflip pools park --detect`: a bare number such as "429" matches only as a status token of its own (not inside 14290, an id, a path or a timestamp); any other text is a case-insensitive literal substring. Timeouts, connection errors and 502/503/504 never count as a limit, whatever the patterns say.',
 };
 SCHEMA['pools.reuseSeconds'] = {
   type: 'int',

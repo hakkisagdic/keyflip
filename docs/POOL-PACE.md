@@ -39,3 +39,47 @@ a command and parses counters.
 `scripts/kaggle-quota.py` prints one JSON line `{"gpu": {"usedHours", "totalHours"}, "tpu": {...}, "quotaRefreshTime"}`
 and nothing else. A non-zero exit, a 30 s timeout or unparsable output gives rows with a reason, never an error.
 An empty `pools.kaggleCommand` (the default) means no Kaggle rows.
+
+## Parking a pool
+
+`keyflip pools park` marks a pool as stopped until a time; `keyflip pools unpark` removes the mark. The marks live in
+`pools/parked.json` and every change writes a `pool.parked` or `pool.reset` ledger event.
+
+Pool keys:
+
+| key                          | what it parks                                                |
+| ---------------------------- | ------------------------------------------------------------ |
+| `<source>`                   | every account and every model of the source                  |
+| `<source>:<account>`         | every model of that account                                  |
+| `<source>:<account>:<model>` | that model only; the other models of the account stay usable |
+
+The source and the account end at the first and the second `:`; the model is everything after the second `:`, so
+it may hold `/`, `.` and `:` (`deepseek:tokenrouter-2:deepseek/deepseek-chat`). An account in a key cannot hold `:`.
+A model park never stops another model or the account as a whole, and unparking a model leaves every other park in
+place. The ledger has no model field: a model park starts its reason with `model=<model>`.
+
+```
+keyflip pools parked [--json]            # every park
+keyflip pools parked <key> [--json]      # is <key> stopped? its own park, its account's or its source's; exit 1 = not parked
+```
+
+### `--detect`: only a real limit parks
+
+`keyflip pools park <key> --detect --until <iso> --by <who>` reads a job log on stdin (the last 1 MiB) and parks only
+on limit evidence:
+
+- the built-in patterns of the source (Copilot: monthly quota messages) and the patterns in
+  `pools.parkPatterns.<source>`;
+- a pattern that is a bare number (`429`) is a status token of its own: `429`, `HTTP 429`, `status 429` and
+  `429: too many requests` count; `14290`, `req-429`, `/v1/429`, `429ms` and the milliseconds of a timestamp
+  (`18:14:29.429Z`, `18:14:29,429`) do not;
+- any other pattern is a case-insensitive literal substring.
+
+Timeouts (`stream timeout`, `operation timed out`, `ETIMEDOUT`), dropped connections (`ECONNRESET`, `connection reset`,
+`socket hang up`, `fetch failed`), `502`, `503`, `504`, `Bad gateway` and `Service temporarily unavailable` are never a
+limit: they are blanked out of the log before any pattern is tried, even a configured one. A log with a real limit and
+a timeout still parks; a log with only such failures does not (exit 1, nothing written).
+
+The recorded reason is readable: `limit: ` and at most 60 characters of the line that held the evidence, for example
+`limit: tokenrouter-2 429: too many requests`. Secrets, e-mail addresses and the home path are removed before the text
+is cut. Parks written before this change carry `pattern N`; they still read, still stop their key and still unpark.
