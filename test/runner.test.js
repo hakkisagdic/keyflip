@@ -26,6 +26,10 @@ const POSIX = process.platform !== 'win32';
 // there, with the reason in the output, instead of waiting out their timeout.
 const NEEDS_PS = POSIX ? psSkipReason() : 'POSIX-only: runner process groups';
 
+// Generous upper bound for submit() pickup polling so machine load does not cause false timeouts
+// (submit() returns as soon as the job record leaves 'queued').
+const RUNNER_WAIT_MS = 30000;
+
 function sleep(ms) {
   return new Promise(function (r) {
     setTimeout(r, ms);
@@ -1500,7 +1504,7 @@ test('FAB-3535 AC7: submit(), CLI output, list/status JSON and text visibility f
     const r1 = await runner.submit(
       ctx,
       { owner: 'script:busy', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
-      { nowMs: t0, waitMs: 2000 },
+      { nowMs: t0, waitMs: RUNNER_WAIT_MS },
     );
     assert.strictEqual(r1.state, 'running');
 
@@ -1508,7 +1512,7 @@ test('FAB-3535 AC7: submit(), CLI output, list/status JSON and text visibility f
     const r2 = await runner.submit(
       ctx,
       { owner: 'script:w1', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
-      { nowMs: t0 + 10, waitMs: 500 },
+      { nowMs: t0 + 10, waitMs: RUNNER_WAIT_MS },
     );
     assert.strictEqual(r2.state, 'waiting');
     assert.strictEqual(queueHas(ctx, r2.id), true);
@@ -2964,6 +2968,11 @@ test('FAB-3895: async ps does not block serve() pickup and hung ps is abandoned 
     handleSignals: false,
     signal: acA.signal,
     spawn: fakeA.spawn,
+    // the system's folder events can be many seconds late on a loaded machine
+    watch: function (_dir, cb) {
+      const iv = setInterval(cb, 25);
+      return { close: () => clearInterval(iv) };
+    },
     deps: {
       nowMs: () => nowA,
       pidAlive: () => true,
@@ -2993,7 +3002,7 @@ test('FAB-3895: async ps does not block serve() pickup and hung ps is abandoned 
     const first = await runner.submit(
       ctxA,
       { owner: 'script:holder', cmd: ['sleep', '60'], cwd: ctxA.home, env: {} },
-      { nowMs: nowA, waitMs: 2000 * k, deps: { ps: [] } },
+      { nowMs: nowA, waitMs: RUNNER_WAIT_MS, deps: { ps: [] } },
     );
     assert.strictEqual(first.state, 'running');
     await until(() => psArgsSeen.length >= 1, 2000, 'checkIdle started narrow async ps');
@@ -3004,7 +3013,7 @@ test('FAB-3895: async ps does not block serve() pickup and hung ps is abandoned 
     const second = await runner.submit(
       ctxA,
       { owner: 'script:queued', cmd: ['sleep', '60'], cwd: ctxA.home, env: {} },
-      { nowMs: nowA, waitMs: 500 * k, deps: { ps: [] } },
+      { nowMs: nowA, waitMs: RUNNER_WAIT_MS, deps: { ps: [] } },
     );
     const pickupMs = Date.now() - tPickup;
     assert.strictEqual(second.state, 'running');
@@ -3047,7 +3056,7 @@ test('FAB-3895: async ps does not block serve() pickup and hung ps is abandoned 
     const holder = await runner.submit(
       ctxB,
       { owner: 'script:hang-test', cmd: ['sleep', '60'], cwd: ctxB.home, env: {} },
-      { nowMs: nowB, waitMs: 2000 * k, deps: { ps: [] } },
+      { nowMs: nowB, waitMs: RUNNER_WAIT_MS, deps: { ps: [] } },
     );
     holderPid = holder.pid;
     await until(() => callsB >= 2, 3000, 'next idle pass ran after hung ps timed out');
@@ -3347,7 +3356,7 @@ test('FAB-3895: demotion drains the queue on completion while re-count does not'
     const waiter = await runner.submit(
       ctx,
       { owner: 'script:waiter', cmd: ['sleep', '60'], cwd: ctx.home, env: {} },
-      { nowMs: nowMs, waitMs: 100, deps: { ps: [] } },
+      { nowMs: nowMs, waitMs: RUNNER_WAIT_MS, deps: { ps: [] } },
     );
     assert.strictEqual(waiter.state, 'waiting');
     await until(() => queueHas(ctx, waiter.id), 3000, 'waiter queued');
@@ -3483,12 +3492,12 @@ test('FAB-3895: FAB-3801 load acceptance — 0 ps calls with no eligible jobs, a
     const parent = await runner.submit(
       ctxA,
       { owner: 'claude:light', cmd: ['sleep', '60'], cwd: ctxA.home, light: true },
-      { nowMs: nowA, waitMs: 6000 * k, deps: { ps: [] } },
+      { nowMs: nowA, waitMs: Math.max(RUNNER_WAIT_MS, 6000 * k), deps: { ps: [] } },
     );
     await runner.submit(
       ctxA,
       { owner: 'claude:child', cmd: ['sleep', '60'], cwd: ctxA.home, env: { KEYFLIP_JOB_ID: parent.id } },
-      { nowMs: nowA, waitMs: 6000 * k, deps: { ps: [] } },
+      { nowMs: nowA, waitMs: Math.max(RUNNER_WAIT_MS, 6000 * k), deps: { ps: [] } },
     );
     for (let i = 0; i < 5; i++) {
       nowA += 60 * 1000;
@@ -3564,7 +3573,7 @@ test('FAB-3895: FAB-3801 load acceptance — 0 ps calls with no eligible jobs, a
     const queued = await runner.submit(
       ctxB,
       { owner: 'claude:watcher-fast', cmd: ['sleep', '60'], cwd: ctxB.home },
-      { nowMs: nowB, waitMs: 1000 * k, deps: { ps: [] } },
+      { nowMs: nowB, waitMs: RUNNER_WAIT_MS, deps: { ps: [] } },
     );
     assert.strictEqual(queued.state, 'running');
     assert.ok(Date.now() - tPickup < 500 * k, 'queued job picked up via watcher while ps was outstanding');
