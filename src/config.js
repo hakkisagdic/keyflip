@@ -847,6 +847,15 @@ SCHEMA['llm.key_env'] = {
   default: '',
   help: 'NAME of the environment variable holding the endpoint API key. keyflip stores the name only — never the key.',
 };
+// llm.key_file is a PATH (FAB-5439): the key stays in that 0600 file and is read at every request.
+// Only an absolute or ~/ path is accepted, so a key pasted where the path belongs is refused instead
+// of being stored (and printed by `config get`) as if it were a path.
+SCHEMA['llm.key_file'] = {
+  type: 'string',
+  pathOnly: true,
+  default: '',
+  help: 'PATH of a 0600 file holding the endpoint API key (absolute or ~/…). Read at every request; keyflip stores the path only — never the key. Wins over llm.key_env.',
+};
 // Failover proxy routing (#9/#10/#11). Cooldowns are per error KIND, so a brief
 // overload parks an account for seconds while a billing block parks it for
 // minutes; 0 disables that kind's cooldown. priority is a comma-separated list
@@ -1151,7 +1160,15 @@ function coerce(schema, raw) {
   // string
   if (s.length > MAX_STRING) throw new Error('value too long (max ' + MAX_STRING + ' chars)');
   if (CTRL.test(s)) throw new Error('value contains control characters');
+  // The value is NOT echoed: a key pasted where a path belongs must not reach the terminal either.
+  if (schema.pathOnly && s && !isPathShaped(s))
+    throw new Error('expected an absolute path (/… or ~/…); the value was not stored');
   return s;
+}
+
+// The closed set of path shapes a pathOnly key accepts (the same rule as src/keyfile.js).
+function isPathShaped(s) {
+  return s === '~' || s.indexOf('~/') === 0 || path.isAbsolute(s);
 }
 
 // Is a NATIVE value read back from a (possibly tampered/hand-edited) file valid
@@ -1181,6 +1198,7 @@ function isValidStored(schema, value) {
       return PARK_SOURCE_RE.test(k) && PROTO_KEYS.indexOf(k) === -1 && validateStringArray(value[k]);
     });
   }
+  if (schema.pathOnly && typeof value === 'string' && value && !isPathShaped(value)) return false;
   return typeof value === 'string' && value.length <= MAX_STRING && !CTRL.test(value);
 }
 
