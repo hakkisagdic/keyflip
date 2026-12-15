@@ -125,6 +125,23 @@ test('K1: every stored image gets one row; a second run sends nothing', async fu
   assert.strictEqual(s.calls.images.length, 5);
 });
 
+test('FAB-5258: image embedding rejects a non-Set onlyHashes filter before any request', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(15, 25));
+  let posts = 0;
+  const post = async function () {
+    posts++;
+    return { embeddings: [[1, 0, 0, 0]] };
+  };
+  for (const onlyHashes of [[], 'not-a-set', {}, new Map()]) {
+    await assert.rejects(
+      iv.run(ctx, { onlyHashes: onlyHashes, post: post, duty: 100, sleep: async function () {} }),
+      /onlyHashes must be a Set/,
+    );
+  }
+  assert.strictEqual(posts, 0, 'an invalid filter must not send stored images');
+});
+
 test('FAB-5258: --only-hashes embeds only listed stored images and reports missing hashes', async function () {
   const ctx = ctxOf();
   const images = [];
