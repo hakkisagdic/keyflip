@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Per-source partial vector checkpoints preserve progress when embedding stops mid-source (FAB-5360, `src/convindex.js`, `test/convindex.test.js`).** `embedSource` now checkpoints finished chunk vectors to `<space dir>/partial/<key>.f32` (appending only vectors computed since the previous checkpoint, mode `0600`) and `<space dir>/partial/<key>.json` (`{"dim", "hashes"}`, atomic `0600` write) every 25 batches, every 120 seconds, and in its `finally` path whenever a run stops or a batch fails three times. On re-entry across legacy and named spaces (such as `Qwen3-VL-Embedding-8B`), valid partial vectors are reused by chunk hash so only the remaining chunks are sent, corrupt, mismatched-dimension, or unreferenced partial files are safely ignored and removed, and completed, forgotten, or rescrubbed sources clean up their partial files.
 - **Conversation-index watch ticks wait briefly for a held build lock and always report their result (FAB-5265, `src/cli.js`, `test/conv-watch.test.js`).** `keyflip conv index --watch` retries a busy index build every 60 seconds for `KEYFLIP_WATCH_LOCK_WAIT_MIN` minutes (default `10`, `0` skips immediately), then reports either the normal build result or the lock holder's pid and start time. A quiet successful tick now writes `no change`, and JSON ticks retain `{ watched, at, report }` with `changed: 0` or `skipped` metadata, so an unattended watch log advances once per completed tick.
 
 ### Added
