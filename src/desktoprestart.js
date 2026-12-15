@@ -136,7 +136,8 @@ function hostSessionIdOf(j) {
 }
 // A scheduled task run has `scheduledTaskId` in at least one of its per-account copies under
 // <appData>/claude-code-sessions/<account>/<org>/<hostSessionId>.json. `scheduledRunContinued: true`
-// means the run went on as normal work, so it still counts as busy.
+// means the run went on as normal work, so it still counts as busy. Returns null when no readable copy
+// of the record exists, so the caller falls back to the task-name list.
 function scheduledRunOf(ctx, hostSessionId, opts) {
   const base = (opts && opts.appDataDir) || (ctx && ctx.appDataDir);
   if (!base || !hostSessionId) return null;
@@ -149,6 +150,7 @@ function scheduledRunOf(ctx, hostSessionId, opts) {
   }
   let scheduled = false;
   let continued = false;
+  let found = false;
   accounts.forEach(function (a) {
     if (!a.isDirectory()) return;
     let orgs;
@@ -165,13 +167,14 @@ function scheduledRunOf(ctx, hostSessionId, opts) {
       } catch (e) {
         return;
       }
-      if (!j || typeof j !== 'object') return;
+      if (!j || typeof j !== 'object' || Array.isArray(j)) return;
+      found = true;
       if (j.scheduledTaskId !== undefined && j.scheduledTaskId !== null && j.scheduledTaskId !== '')
         scheduled = true;
       if (j.scheduledRunContinued === true) continued = true;
     });
   });
-  return { scheduled: scheduled, continued: continued };
+  return found ? { scheduled: scheduled, continued: continued } : null;
 }
 function isIgnoredBusySession(ctx, j, opts) {
   if (!j || typeof j !== 'object') return false;

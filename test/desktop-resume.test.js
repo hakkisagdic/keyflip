@@ -308,6 +308,128 @@ test('with a session record, a continued scheduled run is busy whatever its name
   assert.deepStrictEqual(r.sessions, ['cont-name']);
 });
 
+test('a busy session with no session record falls back to the ignored names, also when the store exists (FAB-5035)', function () {
+  const ctxA = makeCtx({ appDataDir: true });
+  fs.mkdirSync(path.join(ctxA.appDataDir, 'claude-code-sessions', 'acct', 'org'), { recursive: true });
+  sessionFile(ctxA, 401, {
+    entrypoint: 'claude-desktop',
+    status: 'busy',
+    name: 'keyflip-desktop-resume',
+    hostSessionId: 'local_not_in_store',
+  });
+  assert.strictEqual(
+    dr.sessionsDetector({ pidAlive: () => true }).check(ctxA).busy,
+    false,
+    'an empty store folder with no record falls back to the ignored task name',
+  );
+
+  const ctxB = makeCtx({ appDataDir: true });
+  fs.mkdirSync(path.join(ctxB.appDataDir, 'claude-code-sessions', 'acct', 'org'), { recursive: true });
+  sessionFile(ctxB, 402, {
+    entrypoint: 'claude-desktop',
+    status: 'busy',
+    name: 'normal work',
+    hostSessionId: 'local_missing_2',
+  });
+  const missing = dr.sessionsDetector({ pidAlive: () => true }).check(ctxB);
+  assert.strictEqual(missing.busy, true, 'a missing record never makes a session idle by itself');
+  assert.deepStrictEqual(missing.sessions, ['local_missing_2']);
+
+  const ctxC = makeCtx({ appDataDir: true });
+  const dirC = path.join(ctxC.appDataDir, 'claude-code-sessions', 'acct', 'org');
+  fs.mkdirSync(dirC, { recursive: true });
+  fs.writeFileSync(path.join(dirC, 'local_broken.json'), '{not json');
+  sessionFile(ctxC, 403, {
+    entrypoint: 'claude-desktop',
+    status: 'busy',
+    name: 'keyflip-desktop-resume',
+    hostSessionId: 'local_broken',
+  });
+  assert.strictEqual(
+    dr.sessionsDetector({ pidAlive: () => true }).check(ctxC).busy,
+    false,
+    'a record copy that is not valid JSON counts as missing',
+  );
+
+  const ctxD = makeCtx({ appDataDir: true });
+  sessionFile(ctxD, 404, {
+    entrypoint: 'claude-desktop',
+    status: 'busy',
+    name: 'keyflip-desktop-resume',
+    hostSessionId: 'local_array',
+  });
+  appDataSession(ctxD, 'local_array', []);
+  assert.strictEqual(
+    dr.sessionsDetector({ pidAlive: () => true }).check(ctxD).busy,
+    false,
+    'a record copy that is not an object counts as missing',
+  );
+
+  const ctxE = makeCtx({ appDataDir: true });
+  fs.mkdirSync(path.join(ctxE.appDataDir, 'claude-code-sessions', 'acct', 'org'), { recursive: true });
+  sessionFile(ctxE, 405, {
+    entrypoint: 'claude-desktop',
+    status: 'busy',
+    name: 'keyflip-desktop-resume',
+    hostSessionId: 'local_no_list',
+  });
+  assert.strictEqual(
+    dr.sessionsDetector({ pidAlive: () => true, ignoreTaskNames: [] }).check(ctxE).busy,
+    true,
+    'the fallback honours the configured list; nothing is ignored by default',
+  );
+});
+
+test('the journaled restart drops a recordless ignored-name session from the resume ids (FAB-5035)', async function () {
+  const ctx = makeCtx({ platform: 'darwin', appDataDir: true });
+  fs.mkdirSync(path.join(ctx.appDataDir, 'claude-code-sessions', 'acct', 'org'), { recursive: true });
+  const T = 10 * 3600 * 1000;
+  let running = true;
+  let current = 'old';
+  dr.request(
+    ctx,
+    { kind: 'account', target: 'gmail', reason: 'manual', source: dr.DESKTOP_MANUAL_SOURCE },
+    { nowMs: T },
+  );
+  const r = await dr.processPending(ctx, {
+    isRunning: () => running,
+    quit: async () => {
+      running = false;
+      return { result: 'closed' };
+    },
+    open: () => {
+      running = true;
+    },
+    notify: async () => {},
+    hasDesktopLogin: () => true,
+    desktopAccount: () => current,
+    kinds: {
+      account: (c, target) => {
+        current = target;
+        return { ok: true };
+      },
+    },
+    sessions: async () => [
+      { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 'agent-a', pid: 1 },
+      {
+        entrypoint: 'claude-desktop',
+        status: 'busy',
+        name: 'keyflip-desktop-resume',
+        hostSessionId: 'local_not_in_store',
+        pid: 5,
+      },
+    ],
+    nowMs: T,
+    turnWaitSeconds: 0,
+    gate: false,
+    waitMs: 20,
+    pollMs: 2,
+  });
+  assert.strictEqual(r.state, 'restarted');
+  const rec = JSON.parse(fs.readFileSync(resumePath(ctx), 'utf8'));
+  assert.deepStrictEqual(rec.sessions, ['agent-a'], 'the recordless ignored-name session is not recorded for resume');
+});
+
 test('a busy detector answer with no ids still holds the restart back', async function () {
   const ctx = makeCtx({ platform: 'darwin' });
   const T = 10 * 3600 * 1000;

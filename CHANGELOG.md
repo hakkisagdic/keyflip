@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A busy Desktop session without a session record is matched against `desktop.ignoreBusyTaskNames` again (FAB-5035, `src/desktoprestart.js`, `test/desktop-resume.test.js`).** When `<appData>/claude-code-sessions/` existed but held no readable copy of the session's `<hostSessionId>.json`, the busy check treated the missing record as "not a scheduled run" and never used the ignored-name list, so a `keyflip-desktop-resume` task held back a Desktop restart and was recorded for resume. A record copy that cannot be read, is not valid JSON or is not an object now counts as missing; a found record still decides over the name.
 - **Conversation-index watch ticks wait briefly for a held build lock and always report their result (FAB-5265, `src/cli.js`, `test/conv-watch.test.js`).** `keyflip conv index --watch` retries a busy index build every 60 seconds for `KEYFLIP_WATCH_LOCK_WAIT_MIN` minutes (default `10`, `0` skips immediately), then reports either the normal build result or the lock holder's pid and start time. A quiet successful tick now writes `no change`, and JSON ticks retain `{ watched, at, report }` with `changed: 0` or `skipped` metadata, so an unattended watch log advances once per completed tick.
 
 ### Added
