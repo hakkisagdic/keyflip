@@ -2,8 +2,15 @@
 // so no secret-shaped literal sits in the tree. Fixtures that need no real shape carry FAKE or EXAMPLE in the value instead.
 import crypto from 'crypto';
 
-export const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-export const UPPER_DIGITS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+// the alphabets are built from character ranges: a literal run of 36 or 62 letters and digits reads as a secret to the guards
+function span(from, to) {
+  let out = '';
+  for (let c = from.charCodeAt(0); c <= to.charCodeAt(0); c++) out += String.fromCharCode(c);
+  return out;
+}
+
+export const ALNUM = span('A', 'Z') + span('a', 'z') + span('0', '9');
+export const UPPER_DIGITS = span('A', 'Z') + span('0', '9');
 
 export function chars(n, set) {
   const pool = set || ALNUM;
