@@ -1,0 +1,195 @@
+arac	arguman_adlari	sonuc	ret_nedeni
+keyflip_status		ok	
+keyflip_list		ok	
+keyflip_instances		ok	
+keyflip_switch_plan	name	ok	
+keyflip_kiro_apikey_list		ok	
+keyflip_kiro_apikey_test	account	isError	no such Kiro API key account: 'nobody'
+keyflip_health		ok	
+keyflip_verify		ok	
+keyflip_chatgpt		ok	
+keyflip_chatgpt_backups		ok	
+keyflip_commandcode		ok	
+keyflip_launch_cmd	account	ok	
+keyflip_cli_surface		ok	
+keyflip_providers		ok	
+keyflip_provider_catalog		ok	
+keyflip_provider_models	name	isError	no such provider or catalog entry: 'nobody'
+keyflip_test_provider	name	isError	no such provider: 'nobody'
+keyflip_sessions		ok	
+keyflip_resume_command	id	ok	
+keyflip_sessions_export	id,format	ok	
+keyflip_foreign_export	path	ok	
+keyflip_conv_list		ok	
+keyflip_conv_show	id	ok	
+keyflip_conv_search	query	isError	no conversation index yet: ask the user, then call keyflip_conv_index with confirm=true (o
+keyflip_conv_context	query	isError	no conversation index yet: ask the user, then call keyflip_conv_index with confirm=true (o
+keyflip_conv_image	hash	isError	hash must be 16 to 64 hex characters (the #… of an image label)
+keyflip_conv_status		ok	
+keyflip_conv_writes	action	isError	no write index yet — run `keyflip conv index --writes` (or `keyflip config set conv.writes
+keyflip_cowork		ok	
+keyflip_chat		isError	no claude.ai session cookie found on this machine — the desktop app has not written one an
+keyflip_doctor		ok	
+keyflip_usage_history		ok	
+keyflip_backups		ok	
+keyflip_skills		ok	
+keyflip_skill_agents		ok	
+keyflip_proxy_status		ok	
+keyflip_cooldowns		ok	
+keyflip_proxy_routes		ok	
+keyflip_proxy_explain		ok	
+keyflip_tiers		ok	
+keyflip_consolidate_plan		ok	
+keyflip_browser_status		ok	
+keyflip_fleet_status	passphrase_file	ok	
+keyflip_fleet_keys	passphrase_file	ok	
+keyflip_fleet_discover		ok	
+keyflip_gateway_status		ok	
+keyflip_mcpreg_list		ok	
+keyflip_speedtest	provider	isError	no such provider: 'nobody'
+keyflip_share	resource,name,no_secrets	ok	
+keyflip_links		ok	
+keyflip_autoswitch_plan		ok	
+keyflip_groups		ok	
+keyflip_budget_status		ok	
+keyflip_shell_init	shell	ok	
+keyflip_audit_log		ok	
+keyflip_notify_status		ok	
+keyflip_cost_status		ok	
+keyflip_cost_predict	account	ok	
+keyflip_cost_by_project		ok	
+keyflip_cost_rates		ok	
+keyflip_cost_prices		ok	
+keyflip_team_members	dir,pool,passphrase_file	isError	no such pool 'p1'
+keyflip_route_list		ok	
+keyflip_cache_status		ok	
+keyflip_swarm_results	passphrase_file	ok	
+keyflip_config_list		ok	
+keyflip_config_get	key	ok	
+keyflip_codexbar		ok	
+keyflip_provider_usage		ok	
+keyflip_brain_propose	intent	ok	
+keyflip_llm		ok	
+keyflip_agents		ok	
+keyflip_pii_scrub_text	text	ok	
+keyflip_threads		ok	
+keyflip_sessions_archived		ok	
+keyflip_recall	query	ok	
+keyflip_memory		ok	
+keyflip_history		ok	
+keyflip_context_read		ok	
+keyflip_rules_show		ok	
+keyflip_checkpoint_list		ok	
+keyflip_checkpoint_latest		ok	
+keyflip_ctxsync_status		ok	
+keyflip_history_audit		ok	
+keyflip_memory_audit		ok	
+keyflip_memory_check_dir	dir	isError	not a directory: ~/proj
+keyflip_secrets_policy		ok	
+keyflip_quota		ok	
+keyflip_usage_panel		ok	
+keyflip_exceptions		ok	
+keyflip_retention		ok	
+keyflip_jobs		ok	
+keyflip_policy_list		ok	
+keyflip_policy_check	account,cwd	ok	
+keyflip_vault_status		ok	
+keyflip_license_status		ok	
+keyflip_surfaces		ok	
+keyflip_chains		ok	
+keyflip_pools		ok	
+keyflip_handoff		ok	
+keyflip_state		ok	
+keyflip_pace		ok	
+keyflip_run_list		ok	
+keyflip_run_status	id	isError	not a job id: 'nojob' (see: keyflip run list)
+keyflip_ledger_query		ok	
+keyflip_chatgpt_capture	confirm	isError	no live ChatGPT/Codex login at <geçici ev>
+keyflip_chatgpt_switch	account,dry_run,confirm	isError	no such ChatGPT/Codex account: 'nobody' (see `keyflip chatgpt list`)
+keyflip_chatgpt_restore	backup,dry_run,confirm	ok	
+keyflip_commandcode_capture	confirm	isError	no live Command Code login found (<geçici ev>
+keyflip_commandcode_switch	account,dry_run,confirm	isError	no such Command Code account: 'nobody' (see `keyflip commandcode list`)
+keyflip_cli_surface_capture	surface,confirm	isError	no Grok CLI login at <geçici ev>
+keyflip_cli_surface_switch	surface,account,dry_run,confirm	isError	no Grok CLI accounts saved yet — run `keyflip grok capture` first
+keyflip_disable	name,confirm	ok	
+keyflip_enable	name,confirm	ok	
+keyflip_provider_use	name,confirm	ok	
+keyflip_provider_add	name,confirm	isError	base_url or catalog_id is required
+keyflip_gateway_off	confirm	ok	
+keyflip_conv_index	dry_run,confirm	ok	
+keyflip_conv_export	id,out,format,confirm	ok	
+keyflip_backup_create	confirm	ok	
+keyflip_backup_restore	which,confirm	isError	EACCES: permission denied, copyfile '<geçici ev>
+keyflip_skill_add	source,dry_run,confirm	isError	don't know how to install '<geçici ev>
+keyflip_skill_sync	dry_run,confirm	ok	
+keyflip_skill_remove	name,confirm	isError	'nosuchskill' was not installed by keyflip (refusing to remove it)
+keyflip_cooldown_clear	name,confirm	ok	
+keyflip_tier_set	name,tier,confirm	ok	
+keyflip_consolidate	include_instances,confirm	ok	
+keyflip_migrate_export	path,passphrase_file,confirm	ok	
+keyflip_migrate_import	path,passphrase_file,confirm	ok	
+keyflip_fleet_push	passphrase_file,with_secrets,apply,confirm	ok	
+keyflip_fleet_trust	machine,passphrase_file,confirm	isError	no fleet machine named 'nomachine'
+keyflip_fleet_collect	passphrase_file,confirm	isError	no accounts published with credentials across the fleet (machines must `keyflip fleet push
+keyflip_fleet_switch	machine,account,passphrase_file,confirm	isError	no single fleet machine named 'nomachine'
+keyflip_fleet_send_account	account,to,passphrase_file,confirm	isError	no fleet machine named 'nomachine'
+keyflip_mcpreg_set	name,command,confirm	ok	
+keyflip_mcpreg_enable	name,surface,enabled,confirm	ok	
+keyflip_mcpreg_enable	name,surface,enabled,confirm	ok	
+keyflip_mcpreg_remove	name,confirm	ok	
+keyflip_share_apply	url,confirm	isError	not a keyflip://v1 import link
+keyflip_link	dir,account,confirm	ok	
+keyflip_group_tag	account,groups,confirm	ok	
+keyflip_group_untag	account,group,confirm	ok	
+keyflip_budget_set	account,five_hour_pct,seven_day_pct,confirm	ok	
+keyflip_budget_clear	account,confirm	ok	
+keyflip_import_env	path,confirm	ok	
+keyflip_notify_set	events,desktop,confirm	ok	
+keyflip_team_publish	dir,pool,passphrase_file,confirm	ok	
+keyflip_team_member_add	dir,pool,passphrase_file,id,role,confirm	ok	
+keyflip_team_member_remove	dir,pool,passphrase_file,id,confirm	ok	
+keyflip_team_pull	dir,pool,passphrase_file,confirm	ok	
+keyflip_route_set	model,provider,confirm	ok	
+keyflip_route_clear	model,confirm	ok	
+keyflip_route_arbitrage	on,confirm	ok	
+keyflip_cache_purge	confirm	ok	
+keyflip_config_set	key,value,confirm	ok	
+keyflip_config_unset	key,confirm	ok	
+keyflip_sessions_assign	session_id,account,confirm	ok	
+keyflip_sessions_attribute	apply,confirm	ok	
+keyflip_thread_create	slug,title,session_id,confirm	ok	
+keyflip_thread_add	slug,session_id,account,confirm	ok	
+keyflip_thread_mirror	slug,confirm	isError	threads.mirror is off, so keyflip keeps only pointers on disk — keyflip config set threads
+keyflip_thread_remove	slug,id,confirm	ok	
+keyflip_thread_drop	slug,confirm	ok	
+keyflip_sessions_compact	session_id,apply,confirm	ok	
+keyflip_session_scrub	session_id,confirm	ok	
+keyflip_session_edit	session_id,op,index,confirm	ok	
+keyflip_sessions_archive	session_id,confirm	ok	
+keyflip_sessions_unarchive	session_id,confirm	isError	no archived session matches '<oturum>'
+keyflip_sessions_rebind	old_path,new_path,confirm	ok	
+keyflip_statusline	action,confirm	ok	
+keyflip_settings	action,key,confirm	ok	
+keyflip_context_task_set	path,id,status,confirm	isError	no such task: 'nosuch'
+keyflip_context_decision_add	path,title,rationale,confirm	ok	
+keyflip_rules_emit	to,path,confirm	ok	
+keyflip_checkpoint_create	path,summary,confirm	ok	
+keyflip_ctxsync_mode	mode,projectPath,confirm	ok	
+keyflip_history_scrub	confirm	ok	
+keyflip_memory_redact	confirm	ok	
+keyflip_secrets_tolerate	action,path,kinds,note,confirm	ok	
+keyflip_secrets_tolerate	action,path,confirm	ok	
+keyflip_job_enqueue	prompt,cwd,confirm	ok	
+keyflip_policy_add	effect,cwd_prefix,accounts,id,confirm	ok	
+keyflip_policy_remove	id,confirm	ok	
+keyflip_vault_off	confirm	ok	
+keyflip_chains_tighten	confirm	ok	
+keyflip_pools_park	key,reason,confirm	isError	--until <iso> is required for pool claude:alice:5h
+keyflip_pools_park	key,unpark,confirm	ok	
+keyflip_provider_remove	name,confirm	ok	
+keyflip_commandcode_remove	account,confirm	isError	no such Command Code account: 'nobody'
+keyflip_cli_surface_remove	surface,account,confirm	isError	no Grok CLI accounts saved yet — run `keyflip grok capture` first
+keyflip_session_delete	session_id,confirm	ok	
+keyflip_undo	confirm	isError	cannot undo: unknown
+keyflip_restore	ref,confirm	ok	
+keyflip_account_remove	name,force,confirm	ok	

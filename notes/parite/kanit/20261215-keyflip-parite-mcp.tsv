@@ -1,7 +1,7 @@
 araç	salt_okur	test_dosyası_sayısı	koşulan_testte_çağrıldı	belge_anma_sayısı	geçici_ev_denemesi
 keyflip_account_remove	hayır	0	hayır	1	isError: confirmation required: ask the user first, then call again with confirm=true
-keyflip_agents	evet	0	hayır	6	ok: { "agents": [ { "id": "cursor", "label": "Cursor", "roots": [ ".cursor/rules" ], "pres
-keyflip_audit_log	evet	0	hayır	3	ok: { "entries": [ { "ts": "2026-12-14T23:45:59.671Z", "msg": "mcp server started" } ] }
+keyflip_agents	evet	0	hayır	6	ok
+keyflip_audit_log	evet	0	hayır	3	ok
 keyflip_autoswitch_plan	evet	1	hayır	3	-
 keyflip_autoswitch_service	hayır	2	hayır	6	-
 keyflip_autoswitch_tick	hayır	3	hayır	3	-
@@ -14,9 +14,9 @@ keyflip_browser_status	evet	1	evet	5	-
 keyflip_browser_sync	hayır	2	evet	4	-
 keyflip_budget_clear	hayır	0	hayır	2	-
 keyflip_budget_set	hayır	0	hayır	2	isError: confirmation required: ask the user first, then call again with confirm=true
-keyflip_budget_status	evet	0	hayır	3	ok: { "defaults": null, "accounts": [], "alerts": [], "breached": false }
+keyflip_budget_status	evet	0	hayır	3	ok
 keyflip_cache_purge	hayır	0	hayır	0	isError: confirmation required: ask the user first, then call again with confirm=true
-keyflip_cache_status	evet	0	hayır	1	ok: { "dir": "<tmp>/.config/keyflip/cache", "count": 0, "bytes": 0, "cap": 500, "oldest": 
+keyflip_cache_status	evet	0	hayır	1	ok
 keyflip_chains	evet	2	hayır	15	-
 keyflip_chains_tighten	hayır	2	hayır	9	-
 keyflip_chat	evet	1	hayır	3	-
@@ -27,25 +27,25 @@ keyflip_chatgpt_refresh	hayır	1	hayır	0	-
 keyflip_chatgpt_restore	hayır	1	hayır	2	-
 keyflip_chatgpt_switch	hayır	1	hayır	0	-
 keyflip_checkpoint_create	hayır	0	hayır	3	isError: confirmation required: ask the user first, then call again with confirm=true
-keyflip_checkpoint_latest	evet	0	hayır	1	ok: { "checkpoint": null }
-keyflip_checkpoint_list	evet	0	hayır	4	ok: { "checkpoints": [] }
+keyflip_checkpoint_latest	evet	0	hayır	1	ok
+keyflip_checkpoint_list	evet	0	hayır	4	ok
 keyflip_cli_surface	evet	1	hayır	1	-
 keyflip_cli_surface_capture	hayır	1	hayır	0	-
 keyflip_cli_surface_remove	hayır	1	hayır	0	-
 keyflip_cli_surface_switch	hayır	1	hayır	0	-
 keyflip_codexbar	evet	0	hayır	1	-
-keyflip_commandcode	evet	0	hayır	3	ok: { "surface": "command-code", "file": "<tmp>/.commandcode/auth.json", "present": false,
+keyflip_commandcode	evet	0	hayır	3	ok
 keyflip_commandcode_capture	hayır	0	hayır	2	-
 keyflip_commandcode_remove	hayır	0	hayır	0	-
 keyflip_commandcode_switch	hayır	0	hayır	0	-
 keyflip_config_get	evet	2	hayır	1	-
-keyflip_config_list	evet	0	hayır	3	ok: { "config": { "autoswitch.threshold": 95, "autoswitch.strategy": "best", "autoswitch.r
+keyflip_config_list	evet	0	hayır	3	ok
 keyflip_config_set	hayır	0	hayır	0	isError: confirmation required: ask the user first, then call again with confirm=true
 keyflip_config_unset	hayır	0	hayır	0	-
 keyflip_consolidate	hayır	1	evet	7	-
 keyflip_consolidate_plan	evet	1	evet	3	-
 keyflip_context_decision_add	hayır	0	hayır	3	-
-keyflip_context_read	evet	0	hayır	4	ok: { "schemaVersion": 1, "generatedAt": "2026-12-14T23:45:59.703Z", "project": null, "con
+keyflip_context_read	evet	0	hayır	4	ok
 keyflip_context_task_set	hayır	0	hayır	3	isError: confirmation required: ask the user first, then call again with confirm=true
 keyflip_conv_context	evet	6	evet	2	-
 keyflip_conv_export	hayır	2	evet	5	-
@@ -59,13 +59,13 @@ keyflip_conv_status	evet	3	evet	4	-
 keyflip_conv_writes	evet	3	hayır	3	-
 keyflip_cooldown_clear	hayır	1	hayır	3	-
 keyflip_cooldowns	evet	1	hayır	3	-
-keyflip_cost_by_project	evet	0	hayır	0	ok: { "at": "2026-12-14T23:45:59.704Z", "scanned": { "sessions": 0, "filesRead": 0, "trunc
+keyflip_cost_by_project	evet	0	hayır	0	ok
 keyflip_cost_predict	evet	0	hayır	0	isError: no such account: 'undefined'
 keyflip_cost_prices	evet	1	hayır	0	-
 keyflip_cost_prices_refresh	hayır	1	hayır	2	-
 keyflip_cost_rates	evet	1	hayır	0	-
-keyflip_cost_status	evet	0	hayır	3	ok: { "at": "2026-12-14T23:45:59.704Z", "source": ".usage-cache.json", "accounts": [], "to
-keyflip_cowork	evet	0	hayır	1	ok: { "cowork": [] }
+keyflip_cost_status	evet	0	hayır	3	ok
+keyflip_cowork	evet	0	hayır	1	ok
 keyflip_ctxsync_mode	hayır	0	hayır	4	-
 keyflip_ctxsync_status	evet	1	hayır	4	-
 keyflip_disable	hayır	1	hayır	1	-
@@ -91,10 +91,10 @@ keyflip_gateway_status	evet	1	hayır	3	-
 keyflip_gateway_use	hayır	1	hayır	3	-
 keyflip_group_tag	hayır	0	hayır	3	isError: confirmation required: ask the user first, then call again with confirm=true
 keyflip_group_untag	hayır	0	hayır	3	-
-keyflip_groups	evet	0	hayır	3	ok: { "groups": {}, "tags": {} }
+keyflip_groups	evet	0	hayır	3	ok
 keyflip_handoff	evet	1	hayır	4	-
-keyflip_health	evet	0	hayır	0	ok: { "at": "2026-12-14T23:45:59.705Z", "providers": [ "claude-cli", "claude-app", "claude
-keyflip_history	evet	0	hayır	3	ok: { "versioning": true, "history": [] }
+keyflip_health	evet	0	hayır	0	ok
+keyflip_history	evet	0	hayır	3	ok
 keyflip_history_audit	evet	1	hayır	13	-
 keyflip_history_scrub	hayır	1	hayır	11	-
 keyflip_import_env	hayır	0	hayır	3	-
@@ -108,7 +108,7 @@ keyflip_job_enqueue	hayır	1	hayır	3	-
 keyflip_job_run	hayır	1	hayır	3	-
 keyflip_jobs	evet	1	hayır	3	-
 keyflip_kiro_apikey_add	hayır	0	hayır	1	-
-keyflip_kiro_apikey_list	evet	0	hayır	1	ok: { "apikeys": [] }
+keyflip_kiro_apikey_list	evet	0	hayır	1	ok
 keyflip_kiro_apikey_remove	hayır	0	hayır	0	-
 keyflip_kiro_apikey_test	evet	0	hayır	1	-
 keyflip_launch_cmd	evet	1	hayır	1	-
@@ -138,7 +138,7 @@ keyflip_notify_set	hayır	1	hayır	2	-
 keyflip_notify_status	evet	1	hayır	3	-
 keyflip_notify_test	hayır	0	hayır	2	-
 keyflip_pace	evet	1	hayır	3	-
-keyflip_pii_scrub_text	evet	0	hayır	1	ok: { "text": "", "counts": {} }
+keyflip_pii_scrub_text	evet	0	hayır	1	ok
 keyflip_policy_add	hayır	1	hayır	1	-
 keyflip_policy_check	evet	1	hayır	1	-
 keyflip_policy_list	evet	1	hayır	3	-
@@ -166,10 +166,10 @@ keyflip_resume_command	evet	2	hayır	2	-
 keyflip_retention	evet	1	hayır	3	-
 keyflip_route_arbitrage	hayır	0	hayır	0	-
 keyflip_route_clear	hayır	0	hayır	0	-
-keyflip_route_list	evet	0	hayır	3	ok: { "routes": {}, "arbitrage": false }
+keyflip_route_list	evet	0	hayır	3	ok
 keyflip_route_set	hayır	0	hayır	0	isError: confirmation required: ask the user first, then call again with confirm=true
-keyflip_rules_emit	hayır	0	hayır	3	ok: { "target": "claude", "wrote": false, "preview": true, "content": "# Project Rules — f
-keyflip_rules_show	evet	0	hayır	4	ok: { "detected": [], "schemaVersion": 1, "sources": [], "sections": [] }
+keyflip_rules_emit	hayır	0	hayır	3	ok
+keyflip_rules_show	evet	0	hayır	4	ok
 keyflip_run_list	evet	2	hayır	3	-
 keyflip_run_prio	hayır	2	hayır	0	-
 keyflip_run_start	hayır	4	hayır	5	-
@@ -183,7 +183,7 @@ keyflip_session_edit	hayır	0	hayır	0	-
 keyflip_session_scrub	hayır	0	hayır	0	-
 keyflip_sessions	evet	2	evet	4	-
 keyflip_sessions_archive	hayır	0	hayır	2	-
-keyflip_sessions_archived	evet	0	hayır	0	ok: { "archived": [] }
+keyflip_sessions_archived	evet	0	hayır	0	ok
 keyflip_sessions_assign	hayır	0	hayır	1	-
 keyflip_sessions_attribute	hayır	0	hayır	2	-
 keyflip_sessions_compact	hayır	0	hayır	0	-
