@@ -9868,7 +9868,7 @@ const CONV_USAGE = [
   '                                     --images finds pictures by a phrase via their Qwen3-VL vectors (needs `conv index --embed-images`)',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
-  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
+  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--wait-lock MIN] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --spaces [--json]   list vector spaces on disk (main and raw layers) with size and coverage',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
@@ -9937,6 +9937,7 @@ const CONV_VALUE_FLAGS = [
   '--sample',
   '--embed-url',
   '--shard',
+  '--wait-lock',
   '--hold-file',
 ];
 
@@ -10135,6 +10136,7 @@ async function convBuild(ctx, rest, embedDefault) {
   const embedOnly = rest.indexOf('--embed-only') !== -1;
   const noEmbed = rest.indexOf('--no-embed') !== -1;
   if (embedOnly && noEmbed) throw new Error('--embed-only cannot be combined with --no-embed');
+  validateConvWaitLock(rest);
   const embed = embedOnly
     ? true
     : embedDefault != null
@@ -10249,6 +10251,250 @@ async function convWatchTick(opts) {
 
   opts.write(opts.json ? payload : line);
   return payload;
+}
+
+function parseConvWaitLockValue(raw) {
+  if (typeof raw !== 'string' || !/^[1-9][0-9]{0,3}$/.test(raw)) {
+    throw new Error('--wait-lock needs a number >= 1');
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1 || n > 1440) {
+    throw new Error('--wait-lock needs a number >= 1 (max 1440)');
+  }
+  return n;
+}
+
+function parseConvWaitLock(rest) {
+  const arr = Array.isArray(rest) ? rest : [];
+  let present = false;
+  let value = null;
+  for (let i = 0; i < arr.length; i++) {
+    const tok = arr[i];
+    if (tok === '--wait-lock') {
+      present = true;
+      const next = arr[i + 1];
+      const hasVal = next !== undefined && !String(next).startsWith('-');
+      const raw = hasVal ? String(next) : '';
+      if (hasVal) i++;
+      value = parseConvWaitLockValue(raw);
+    } else if (typeof tok === 'string' && tok.indexOf('--wait-lock=') === 0) {
+      present = true;
+      value = parseConvWaitLockValue(tok.slice('--wait-lock='.length));
+    }
+  }
+  return { present: present, value: value };
+}
+
+function validateConvWaitLock(rest) {
+  const wl = parseConvWaitLock(rest);
+  if (!wl.present) return null;
+  const arr = Array.isArray(rest) ? rest : [];
+  const embedOnly = arr.indexOf('--embed-only') !== -1;
+  const shards = flagVals(arr, '--shard');
+  const shard = shards.length ? shards[shards.length - 1] : null;
+  if (shard === '') throw new Error('--shard requires a value');
+  if (!embedOnly || !shard) throw new Error('--wait-lock requires --embed-only --shard k/n');
+  const parsedShard = _convindex.parseShard(shard);
+  return { waitMinutes: wl.value, shard: parsedShard.label };
+}
+
+function convBuildExitCode(r) {
+  if (r && r.lockWait) {
+    if (r.lockWait.signal === 'SIGINT') return 130;
+    if (r.lockWait.signal) return 143;
+    if (r.lockWait.gaveUp) return 75;
+  }
+  if (r && r.embedOnly && !r.ok) return 1;
+  return 0;
+}
+
+function isBuildLockWait(report) {
+  if (!report || typeof report !== 'object') return false;
+  if (report.stopped && report.stopped.reason === 'build-lock') return true;
+  if (report.busy === true && (!report.busyReason || report.busyReason === 'build-lock')) return true;
+  return false;
+}
+
+function buildLockPidFromReport(report) {
+  if (!report || typeof report !== 'object') return null;
+  if (Number.isInteger(report.busyPid) && report.busyPid > 0) return report.busyPid;
+  if (Number.isInteger(report.pid) && report.pid > 0) return report.pid;
+  if (report.stopped && Number.isInteger(report.stopped.pid) && report.stopped.pid > 0) return report.stopped.pid;
+  const msgs = [report.stopped && report.stopped.message, report.message];
+  for (let i = 0; i < msgs.length; i++) {
+    if (typeof msgs[i] !== 'string') continue;
+    const m = /\(pid\s+(\d+)\)/.exec(msgs[i]);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n > 0) return n;
+    }
+  }
+  return null;
+}
+
+function mergeShardWaitCounts(base, prevTotals) {
+  const out = Object.assign({}, base);
+  if (prevTotals.embedded > 0 || typeof base.embedded === 'number') {
+    out.embedded = prevTotals.embedded + (typeof base.embedded === 'number' ? base.embedded : 0);
+  }
+  if (base.embedding && typeof base.embedding === 'object') {
+    const emb = Object.assign({}, base.embedding);
+    emb.sources = prevTotals.sources + (typeof emb.sources === 'number' ? emb.sources : 0);
+    emb.chunks = prevTotals.chunks + (typeof emb.chunks === 'number' ? emb.chunks : 0);
+    emb.reembeddedChunks =
+      prevTotals.reembeddedChunks + (typeof emb.reembeddedChunks === 'number' ? emb.reembeddedChunks : 0);
+    out.embedding = emb;
+  }
+  return out;
+}
+
+// Waits for a conflicting `build.lock` between sharded `--embed-only --shard k/n` attempts up to
+// `waitMinutes` of cumulative wait-only time (build runtime excluded). Signals end the wait cleanly.
+async function convShardWaitLoop(opts) {
+  if (!opts || !Number.isInteger(opts.waitMinutes) || opts.waitMinutes < 1 || opts.waitMinutes > 1440) {
+    throw new Error('--wait-lock needs a number >= 1');
+  }
+  const pollMs = Number.isInteger(opts.pollMs) && opts.pollMs > 0 ? opts.pollMs : 15000;
+  const maxWaitMs = opts.waitMinutes * 60 * 1000;
+  const now = typeof opts.now === 'function' ? opts.now : Date.now;
+  const write = typeof opts.write === 'function' ? opts.write : function () {};
+  const shardLabel = opts.shard || '?';
+  const installSignalHandlers =
+    opts.listenSignals === true || (opts.listenSignals !== false && typeof opts.signalled !== 'function');
+
+  let rounds = 0;
+  let waitedMs = 0;
+  let lastPid = null;
+  const totals = { embedded: 0, sources: 0, chunks: 0, reembeddedChunks: 0 };
+
+  function recordRound(r) {
+    if (!r || typeof r !== 'object') return;
+    if (typeof r.embedded === 'number' && Number.isFinite(r.embedded)) totals.embedded += r.embedded;
+    if (r.embedding && typeof r.embedding === 'object') {
+      if (typeof r.embedding.sources === 'number' && Number.isFinite(r.embedding.sources)) {
+        totals.sources += r.embedding.sources;
+      }
+      if (typeof r.embedding.chunks === 'number' && Number.isFinite(r.embedding.chunks)) {
+        totals.chunks += r.embedding.chunks;
+      }
+      if (typeof r.embedding.reembeddedChunks === 'number' && Number.isFinite(r.embedding.reembeddedChunks)) {
+        totals.reembeddedChunks += r.embedding.reembeddedChunks;
+      }
+    }
+  }
+
+  let report = await opts.build();
+  if (!report || typeof report !== 'object') {
+    throw new Error('conv index build returned no report');
+  }
+  rounds++;
+
+  while (isBuildLockWait(report) && waitedMs < maxWaitMs) {
+    const repPid = buildLockPidFromReport(report);
+    if (repPid != null) lastPid = repPid;
+
+    let caughtSignal = null;
+    let wakeSleep = null;
+    const onSignal = function (sig) {
+      caughtSignal = sig;
+      if (wakeSleep) wakeSleep();
+    };
+    if (installSignalHandlers) {
+      process.on('SIGINT', onSignal);
+      process.on('SIGTERM', onSignal);
+    }
+
+    const checkSignal = function () {
+      return caughtSignal || (typeof opts.signalled === 'function' ? opts.signalled() : null);
+    };
+    const waitOnce =
+      typeof opts.sleep === 'function'
+        ? function () {
+            return opts.sleep(pollMs);
+          }
+        : function () {
+            return new Promise(function (resolve) {
+              if (checkSignal()) return resolve();
+              const t = setTimeout(function () {
+                wakeSleep = null;
+                resolve();
+              }, pollMs);
+              wakeSleep = function () {
+                clearTimeout(t);
+                wakeSleep = null;
+                resolve();
+              };
+            });
+          };
+
+    let lockCleared = false;
+    try {
+      write(
+        'waiting for the build lock (pid ' +
+          (lastPid != null ? lastPid : 'unknown') +
+          ') before shard ' +
+          shardLabel +
+          ' goes on',
+      );
+      while (waitedMs < maxWaitMs) {
+        let sig = checkSignal();
+        if (sig) {
+          write('wait for the build lock ended by signal; nothing more was started');
+          return Object.assign({}, mergeShardWaitCounts(report, totals), {
+            lockWait: { signal: sig, waitedMs: waitedMs },
+          });
+        }
+        const t0 = now();
+        await waitOnce();
+        const t1 = now();
+        const delta = t1 - t0;
+        sig = checkSignal();
+        if (sig) {
+          if (Number.isFinite(delta) && delta > 0) waitedMs += delta;
+          write('wait for the build lock ended by signal; nothing more was started');
+          return Object.assign({}, mergeShardWaitCounts(report, totals), {
+            lockWait: { signal: sig, waitedMs: waitedMs },
+          });
+        }
+        waitedMs += Number.isFinite(delta) && delta > 0 ? delta : pollMs;
+        const holder = await opts.peekBuildLock();
+        if (!holder) {
+          lockCleared = true;
+          break;
+        }
+        if (Number.isInteger(holder.pid) && holder.pid > 0) lastPid = holder.pid;
+      }
+    } finally {
+      if (installSignalHandlers) {
+        process.removeListener('SIGINT', onSignal);
+        process.removeListener('SIGTERM', onSignal);
+      }
+    }
+
+    if (!lockCleared) break;
+
+    recordRound(report);
+    report = await opts.build();
+    if (!report || typeof report !== 'object') {
+      throw new Error('conv index build returned no report');
+    }
+    rounds++;
+  }
+
+  const merged = mergeShardWaitCounts(report, totals);
+  if (isBuildLockWait(report)) {
+    const repPid = buildLockPidFromReport(report);
+    if (repPid != null) lastPid = repPid;
+    write(
+      'gave up after ' +
+        opts.waitMinutes +
+        ' min waiting for the build lock (pid ' +
+        (lastPid != null ? lastPid : 'unknown') +
+        '); nothing more was embedded',
+    );
+    return Object.assign({}, merged, { lockWait: { gaveUp: true, waitedMs: waitedMs, pid: lastPid } });
+  }
+  return Object.assign({}, merged, { lockWait: { rounds: rounds, waitedMs: waitedMs } });
 }
 
 // FAB-2914 D3: `conv index --embed-raw` gives the raw layer its float16 vectors at low priority.
@@ -10626,6 +10872,12 @@ function convReportText(ctx, r) {
     (s.chunks || 0) +
     ' chunks';
   line += '\n' + style.dim(parts.join(' · ') + ' · ' + fmtBytes(s.bytes || 0) + ' · ' + (r.ms / 1000).toFixed(1) + 's');
+  if (r.embedSkipped) {
+    const shards = Array.isArray(r.embedSkipped.shards) ? r.embedSkipped.shards.join(', ') : '';
+    line +=
+      '\n' +
+      style.dim('Embedding skipped: sharded embedding is running (' + shards + '); this run only indexed.');
+  }
   if (r.stopped) {
     line += '\n' + style.warn('Stopped early: ' + r.stopped.message);
   }
@@ -11534,13 +11786,31 @@ async function cmdConv(ctx, rest) {
     }
     let r;
     try {
-      r = await convBuild(ctx, args);
+      const waitLock = validateConvWaitLock(args);
+      if (waitLock) {
+        r = await convShardWaitLoop({
+          shard: waitLock.shard,
+          waitMinutes: waitLock.waitMinutes,
+          build: function () {
+            return convBuild(ctx, args);
+          },
+          peekBuildLock: function () {
+            return _convindex.peekLiveBuildLock(ctx);
+          },
+          write: function (line) {
+            print(style.dim(new Date().toISOString() + ' conv index: ' + line));
+          },
+        });
+      } else {
+        r = await convBuild(ctx, args);
+      }
     } catch (e) {
       return fail((e && e.message) || String(e));
     }
     if (JSON_MODE) jsonOut(r);
     else print(convReportText(ctx, r));
-    if (r && r.embedOnly && !r.ok) process.exitCode = 1;
+    const exitCode = convBuildExitCode(r);
+    if (exitCode) process.exitCode = exitCode;
     return;
   }
 
@@ -22389,4 +22659,9 @@ export {
   waitForQuit,
   convWatchLockWaitMinutes,
   convWatchTick,
+  convShardWaitLoop,
+  convBuildExitCode,
+  parseConvWaitLock,
+  validateConvWaitLock,
+  convReportText,
 };
