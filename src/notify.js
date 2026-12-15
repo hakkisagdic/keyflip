@@ -13,7 +13,7 @@ import os from 'os';
 import path from 'path';
 import { atomicWrite, readJsonForWrite } from './fsutil.js';
 import * as _exec from './exec.js';
-import { active as spawnguardActive, refuseFetch } from './spawnguard.js';
+import { active as spawnguardActive, refuseFetch, refuseCommand, GUARDED } from './spawnguard.js';
 import { redact } from './redact.js';
 
 let VERSION = '0.0.0';
@@ -260,13 +260,36 @@ function isInsideTempDir(targetPath) {
   }
 }
 
+function refuseDesktopApp(bin, argv) {
+  const target = String(bin || 'Keyflip');
+  const base = path.basename(target).toLowerCase();
+  const added = !GUARDED.has(base);
+  if (added) GUARDED.add(base);
+  try {
+    const refusal = refuseCommand(target, argv);
+    if (refusal) return refusal;
+  } finally {
+    if (added) GUARDED.delete(base);
+  }
+  const fallbackAdded = !GUARDED.has('keyflip');
+  if (fallbackAdded) GUARDED.add('keyflip');
+  try {
+    const fallbackRefusal = refuseCommand('Keyflip', argv);
+    if (fallbackRefusal) return fallbackRefusal;
+  } finally {
+    if (fallbackAdded) GUARDED.delete('keyflip');
+  }
+  const err = new Error('keyflip test guard: refused to run Keyflip during a test run');
+  err.code = 'KEYFLIP_TEST_GUARD';
+  return { code: 1, stdout: '', stderr: err.message, error: err, timedOut: false, refused: true };
+}
+
 function resolveAppPath(ctx, opts) {
   opts = opts || {};
   const env = opts.env || process.env;
   const home = (ctx && ctx.home) || os.homedir();
   const hasExplicitOpt = opts.appPath !== undefined;
   const hasExplicitEnv = env.KEYFLIP_NOTIFY_APP !== undefined;
-  const explicit = hasExplicitOpt || hasExplicitEnv;
   const raw = hasExplicitOpt
     ? opts.appPath
     : hasExplicitEnv
@@ -303,9 +326,6 @@ function resolveAppPath(ctx, opts) {
       fs.accessSync(bin, fs.constants.X_OK);
       mtimeMs = Number.isFinite(binSt.mtimeMs) ? binSt.mtimeMs : null;
     } catch {
-      return { ok: false, bin: '', reason: 'app-missing' };
-    }
-    if (spawnguardActive() && !explicit && !isInsideTempDir(bin)) {
       return { ok: false, bin: '', reason: 'app-missing' };
     }
   }
@@ -395,57 +415,74 @@ async function sendDesktop(ctx, params, opts) {
     return { ok: false, code: 3, reason: 'not-macos', message: 'desktop notifications require macOS' };
   }
 
-  const injectedRunner = opts.run || (ctx && ctx.run) || null;
-  const verifyOnDisk = !injectedRunner || !!opts.checkAppExists;
-  const resolved = resolveAppPath(ctx, Object.assign({}, opts, { verifyOnDisk: verifyOnDisk }));
-  if (!resolved.ok) {
-    appendNotifyLog(ctx, {
-      status: 'app-missing',
-      exitCode: 3,
-      group: group,
-      detail: 'Keyflip notification app not found',
-    });
-    return {
-      ok: false,
-      code: 3,
-      reason: 'app-missing',
-      message: 'Keyflip notification app is missing (build with scripts/build-keyflip-app.sh)',
-    };
-  }
-
   const argv = ['--title', title, '--body', body];
   if (group) argv.push('--group', group);
   if (openUrl) argv.push('--open', openUrl);
 
-  const hasExplicitTimeout =
-    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0;
-  const timeoutMs = hasExplicitTimeout
-    ? opts.timeoutMs
-    : isDesktopPermissionKnown(ctx, resolved)
-      ? DESKTOP_TIMEOUT_MS
-      : DESKTOP_FIRST_RUN_TIMEOUT_MS;
+  const injectedRunner = opts.run || (ctx && ctx.run) || null;
+  const env = opts.env || process.env;
+  const hasExplicitSeam = opts.appPath !== undefined || env.KEYFLIP_NOTIFY_APP !== undefined;
+  const guardActive = !injectedRunner && spawnguardActive();
 
-  const runner = injectedRunner || _exec.runAsync;
   let r;
-  try {
-    r = await runner(resolved.bin, argv, undefined, {
-      timeoutMs: timeoutMs,
-      env: opts.env,
-    });
-  } catch (e) {
-    const isMissing = !!(e && e.code === 'ENOENT');
-    const code = isMissing ? 3 : 1;
-    const reason = isMissing ? 'app-missing' : 'app-error';
-    const detail = isMissing ? 'app executable missing (ENOENT)' : (e && e.message) || 'app-error';
-    appendNotifyLog(ctx, { status: reason, exitCode: code, group: group, detail: detail });
-    return {
-      ok: false,
-      code: code,
-      reason: reason,
-      message: isMissing
-        ? 'Keyflip notification app is missing'
-        : 'Keyflip notification app failed (' + redact(detail) + ')',
-    };
+  let resolved = null;
+  if (guardActive && !hasExplicitSeam) {
+    const defaultResolved = resolveAppPath(ctx, Object.assign({}, opts, { verifyOnDisk: false }));
+    const targetBin =
+      (defaultResolved && defaultResolved.bin) ||
+      path.join((ctx && ctx.home) || os.homedir(), 'Applications', 'Keyflip.app', 'Contents', 'MacOS', 'Keyflip');
+    r = refuseDesktopApp(targetBin, argv);
+  } else {
+    const verifyOnDisk = !injectedRunner || !!opts.checkAppExists;
+    resolved = resolveAppPath(ctx, Object.assign({}, opts, { verifyOnDisk: verifyOnDisk }));
+    if (!resolved.ok) {
+      appendNotifyLog(ctx, {
+        status: 'app-missing',
+        exitCode: 3,
+        group: group,
+        detail: 'Keyflip notification app not found',
+      });
+      return {
+        ok: false,
+        code: 3,
+        reason: 'app-missing',
+        message: 'Keyflip notification app is missing (build with scripts/build-keyflip-app.sh)',
+      };
+    }
+
+    if (guardActive && !isInsideTempDir(resolved.bin)) {
+      r = refuseDesktopApp(resolved.bin, argv);
+    } else {
+      const hasExplicitTimeout =
+        typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0;
+      const timeoutMs = hasExplicitTimeout
+        ? opts.timeoutMs
+        : isDesktopPermissionKnown(ctx, resolved)
+          ? DESKTOP_TIMEOUT_MS
+          : DESKTOP_FIRST_RUN_TIMEOUT_MS;
+
+      const runner = injectedRunner || _exec.runAsync;
+      try {
+        r = await runner(resolved.bin, argv, undefined, {
+          timeoutMs: timeoutMs,
+          env: opts.env,
+        });
+      } catch (e) {
+        const isMissing = !!(e && e.code === 'ENOENT');
+        const code = isMissing ? 3 : 1;
+        const reason = isMissing ? 'app-missing' : 'app-error';
+        const detail = isMissing ? 'app executable missing (ENOENT)' : (e && e.message) || 'app-error';
+        appendNotifyLog(ctx, { status: reason, exitCode: code, group: group, detail: detail });
+        return {
+          ok: false,
+          code: code,
+          reason: reason,
+          message: isMissing
+            ? 'Keyflip notification app is missing'
+            : 'Keyflip notification app failed (' + redact(detail) + ')',
+        };
+      }
+    }
   }
 
   if (!r || typeof r !== 'object' || (typeof r.code !== 'number' && !r.timedOut && !r.error)) {

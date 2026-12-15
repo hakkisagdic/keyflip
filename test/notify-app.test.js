@@ -67,21 +67,17 @@ function setupSandbox(opts) {
 }
 
 function runCli(sb, args, extraEnv) {
-  const env = Object.assign(
-    {},
-    process.env,
-    {
-      HOME: sb.home,
-      USERPROFILE: sb.home,
-      XDG_CONFIG_HOME: path.join(sb.home, '.config'),
-      KEYFLIP_CONFIG_DIR: path.join(sb.home, '.config', 'keyflip'),
-      PATH: sb.binDir + path.delimiter + (process.env.PATH || ''),
-      KEYFLIP_TEST_CLAUDE: 'stopped',
-    },
-    extraEnv || {},
-  );
+  const env = Object.assign({}, process.env, {
+    HOME: sb.home,
+    USERPROFILE: sb.home,
+    XDG_CONFIG_HOME: path.join(sb.home, '.config'),
+    KEYFLIP_CONFIG_DIR: path.join(sb.home, '.config', 'keyflip'),
+    PATH: sb.binDir + path.delimiter + (process.env.PATH || ''),
+    KEYFLIP_TEST_CLAUDE: 'stopped',
+  });
   if (sb.appPath !== undefined) env.KEYFLIP_NOTIFY_APP = sb.appPath;
   else delete env.KEYFLIP_NOTIFY_APP;
+  if (extraEnv) Object.assign(env, extraEnv);
   return _child_process.spawnSync(process.execPath, [BIN].concat(args), { encoding: 'utf8', env: env });
 }
 
@@ -292,11 +288,18 @@ test(
     assert.strictEqual(content.indexOf('Secret body'), -1, 'body must not be logged');
     assert.strictEqual(content.indexOf('sk-ant-FAKE-0000'), -1, 'secret must not be logged');
 
-    // Unset KEYFLIP_NOTIFY_APP with empty HOME also exits 3 and appends second line.
+    // Unset KEYFLIP_NOTIFY_APP with empty HOME also exits 3 and appends to notify.log.
+    // Clear test-guard env vars for this one isolated empty-HOME subprocess so the production
+    // default-path missing check ($HOME/Applications/Keyflip.app) runs end-to-end without writing spawns.log.
     const sb2 = setupSandbox({ skipStub: true });
-    const r2 = runCli(sb2, ['notify', 'send', '--title', 'Test', '--body', 'Body']);
+    const r2 = runCli(sb2, ['notify', 'send', '--title', 'Test', '--body', 'Body'], {
+      KEYFLIP_TEST_OFFLINE: '',
+      NODE_TEST_CONTEXT: '',
+    });
     assert.strictEqual(r2.status, 3, r2.stderr);
     assert.strictEqual(fs.existsSync(sb2.osascriptHit), false);
+    const sb2Log = fs.readFileSync(path.join(sb2.home, '.config', 'keyflip', 'notify.log'), 'utf8');
+    assert.match(sb2Log, /status=app-missing exit=3/);
 
     // Non-executable file also treated as missing (exit 3).
     const nonExec = path.join(sb2.base, 'not-executable');
