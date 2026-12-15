@@ -243,14 +243,18 @@ test('desktop channel reports app-missing (exit 3) and not-allowed (exit 4) to n
   assert.match(lines[1], /status=not-allowed exit=4/);
 });
 
-test('desktop is skipped (not sent) off macOS', async function () {
+test('desktop is skipped (not sent) off macOS and logs one not-macos line', async function () {
   const ctx = makeCtx({ platform: 'linux' });
   notify.setConfig(ctx, { desktop: true, events: ['switch'] });
   const run = runRecorder({ code: 0 });
   const r = await notify.send(ctx, 'switch', { message: 'hi' }, { run: run });
   assert.strictEqual(r.sent, false);
   assert.strictEqual(run.calls.length, 0);
+  assert.strictEqual(r.channels[0].code, 3);
   assert.strictEqual(r.channels[0].reason, 'not-macos');
+  const lines = fs.readFileSync(notify.notifyLogPath(ctx), 'utf8').trim().split('\n');
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /status=not-macos exit=3 group=switch/);
 });
 
 test('with both sinks, a webhook failure still yields sent:true if desktop succeeds', async function () {

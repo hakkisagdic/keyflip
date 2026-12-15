@@ -113,8 +113,22 @@ struct ArgError: Error {
   let message: String
 }
 
+func isProcessSerialArg(_ arg: String) -> Bool {
+  guard arg.hasPrefix("-psn_") else { return false }
+  let suffix = arg.dropFirst(5)
+  if suffix.isEmpty { return false }
+  let parts = suffix.split(separator: "_", omittingEmptySubsequences: false)
+  if parts.isEmpty || parts.count > 2 { return false }
+  return parts.allSatisfy { part in
+    !part.isEmpty && part.unicodeScalars.allSatisfy { $0.value >= 0x30 && $0.value <= 0x39 }
+  }
+}
+
 func parseArgs(_ rawArgs: [String]) -> Result<LaunchMode, ArgError> {
-  let filtered = Array(rawArgs.dropFirst()).filter { !$0.hasPrefix("-psn_") }
+  var filtered = Array(rawArgs.dropFirst())
+  while let first = filtered.first, isProcessSerialArg(first) {
+    filtered.removeFirst()
+  }
   if filtered.isEmpty {
     return .success(.clickHandler)
   }
@@ -229,7 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       switch settings.authorizationStatus {
       case .denied:
         terminateWith(.notAllowed, "notification permission denied")
-      case .authorized, .provisional, .ephemeral:
+      case .authorized, .provisional:
         self.postNotification(req, center: center)
       case .notDetermined:
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in

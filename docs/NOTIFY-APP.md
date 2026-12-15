@@ -26,7 +26,7 @@ keyflip notify send --title "Quota alert" --body "Switched to alice" [--open URL
 
 ## Exit Codes & Fallback Policy
 
-There is **no fallback to `osascript`**. If the app is missing or notification permission is not granted, no banner is shown and one sanitized line is appended to `~/.config/keyflip/notify.log` (`0600`, without title/body/secrets):
+There is **no fallback to `osascript`**. If the app is missing (`app-missing`), running off macOS (`not-macos`), or notification permission is not granted (`not-allowed`), no banner is shown and one sanitized line is appended to `~/.config/keyflip/notify.log` (`0600`, without title/body/secrets):
 
 | Exit code | Meaning |
 | --- | --- |
@@ -39,7 +39,7 @@ There is **no fallback to `osascript`**. If the app is missing or notification p
 ## Granting Notification Permission
 
 1. Build the app: `bash scripts/build-keyflip-app.sh`
-2. On the first real notification run, macOS prompts once (or records the app under Notifications).
+2. On the first real notification run for a built `Keyflip.app` (before permission is known in `~/.config/keyflip/notify-app-state.json`, `0600`, or after rebuilding / changing the app path), macOS prompts once (or records the app under Notifications). That first call intentionally uses a generous `120 s` timeout (`DESKTOP_FIRST_RUN_TIMEOUT_MS = 120000`, with no shorter wrapper timer) so the owner has plenty of time to notice and answer the system permission dialog even if it appears late or behind another window. Once macOS records a granted (`0`) or denied (`4`) decision, subsequent normal sends use the `5 s` timeout (`DESKTOP_TIMEOUT_MS = 5000`).
 3. To enable or change banner permissions manually: open **System Settings > Notifications > Keyflip** and turn on **Allow Notifications**.
 
 ## Building & Rebuilding

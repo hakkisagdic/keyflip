@@ -43,6 +43,8 @@ const TITLE_MAX = 200;
 const BODY_MAX = 600;
 const OPEN_URL_MAX = 2048;
 const GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const DESKTOP_TIMEOUT_MS = 5000;
+const DESKTOP_FIRST_RUN_TIMEOUT_MS = 120000;
 
 function notifyPath(ctx) {
   return path.join(ctx.configDir, 'notify.json');
@@ -50,6 +52,10 @@ function notifyPath(ctx) {
 
 function notifyLogPath(ctx) {
   return path.join(ctx.configDir, 'notify.log');
+}
+
+function notifyAppStatePath(ctx) {
+  return path.join(ctx.configDir, 'notify-app-state.json');
 }
 
 // Dedupe + validate a user-supplied events array. The dedupe map is null-proto so
@@ -289,11 +295,13 @@ function resolveAppPath(ctx, opts) {
     }
   }
 
+  let mtimeMs = null;
   if (opts.verifyOnDisk) {
     try {
       const binSt = fs.statSync(bin);
       if (!binSt.isFile()) return { ok: false, bin: '', reason: 'app-missing' };
       fs.accessSync(bin, fs.constants.X_OK);
+      mtimeMs = Number.isFinite(binSt.mtimeMs) ? binSt.mtimeMs : null;
     } catch {
       return { ok: false, bin: '', reason: 'app-missing' };
     }
@@ -302,7 +310,38 @@ function resolveAppPath(ctx, opts) {
     }
   }
 
-  return { ok: true, bin: bin };
+  return { ok: true, bin: bin, mtimeMs: mtimeMs };
+}
+
+function isDesktopPermissionKnown(ctx, resolved) {
+  if (!ctx || !ctx.configDir || !resolved || !resolved.bin) return false;
+  try {
+    const raw = JSON.parse(fs.readFileSync(notifyAppStatePath(ctx), 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    if (raw.permissionKnown !== true) return false;
+    if (raw.appPath !== resolved.bin) return false;
+    if (resolved.mtimeMs !== null && raw.appMtimeMs !== resolved.mtimeMs) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function recordDesktopPermissionKnown(ctx, resolved, status) {
+  if (!ctx || !ctx.configDir || !resolved || !resolved.bin) return;
+  try {
+    fs.mkdirSync(ctx.configDir, { recursive: true });
+    const data = {
+      permissionKnown: true,
+      status: status === 'granted' ? 'granted' : 'denied',
+      appPath: resolved.bin,
+      appMtimeMs: resolved.mtimeMs !== undefined ? resolved.mtimeMs : null,
+      updatedAt: String(typeof ctx.now === 'function' ? ctx.now() : new Date().toISOString()),
+    };
+    atomicWrite(notifyAppStatePath(ctx), JSON.stringify(data, null, 2), 0o600);
+  } catch {
+    /* state persistence must never break or invert a notification outcome */
+  }
 }
 
 // Send a desktop notification through the signed Keyflip.app bundle (no AppleScript fallback).
@@ -347,6 +386,12 @@ async function sendDesktop(ctx, params, opts) {
 
   const platform = (ctx && ctx.platform) || process.platform;
   if (platform !== 'darwin') {
+    appendNotifyLog(ctx, {
+      status: 'not-macos',
+      exitCode: 3,
+      group: group,
+      detail: 'desktop notifications require macOS',
+    });
     return { ok: false, code: 3, reason: 'not-macos', message: 'desktop notifications require macOS' };
   }
 
@@ -372,11 +417,19 @@ async function sendDesktop(ctx, params, opts) {
   if (group) argv.push('--group', group);
   if (openUrl) argv.push('--open', openUrl);
 
+  const hasExplicitTimeout =
+    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0;
+  const timeoutMs = hasExplicitTimeout
+    ? opts.timeoutMs
+    : isDesktopPermissionKnown(ctx, resolved)
+      ? DESKTOP_TIMEOUT_MS
+      : DESKTOP_FIRST_RUN_TIMEOUT_MS;
+
   const runner = injectedRunner || _exec.runAsync;
   let r;
   try {
     r = await runner(resolved.bin, argv, undefined, {
-      timeoutMs: opts.timeoutMs || 5000,
+      timeoutMs: timeoutMs,
       env: opts.env,
     });
   } catch (e) {
@@ -441,6 +494,7 @@ async function sendDesktop(ctx, params, opts) {
   }
 
   if (r.code === 4) {
+    recordDesktopPermissionKnown(ctx, resolved, 'denied');
     appendNotifyLog(ctx, {
       status: 'not-allowed',
       exitCode: 4,
@@ -456,6 +510,7 @@ async function sendDesktop(ctx, params, opts) {
   }
 
   if (r.code === 0 && !r.error && !r.refused) {
+    recordDesktopPermissionKnown(ctx, resolved, 'granted');
     return {
       ok: true,
       code: 0,
@@ -573,20 +628,17 @@ async function send(ctx, event, payload, opts) {
 
   // --- desktop (macOS only, via Keyflip.app) ---
   if ((eventOn || opts.forceDesktop) && cfg.desktop) {
-    if (ctx.platform !== 'darwin') channels.push({ channel: 'desktop', ok: false, reason: 'not-macos' });
-    else {
-      const title = event ? 'Keyflip: ' + event : 'Keyflip';
-      const body = summarize(event, safe);
-      const group = validateGroup(event) || undefined;
-      const open = safe && typeof safe.open === 'string' && validateOpenUrl(safe.open).ok ? safe.open : undefined;
-      const dr = await sendDesktop(ctx, { title: title, body: body, group: group, open: open }, opts);
-      channels.push({
-        channel: 'desktop',
-        ok: dr.ok,
-        code: dr.code,
-        reason: dr.ok ? undefined : dr.reason,
-      });
-    }
+    const title = event ? 'Keyflip: ' + event : 'Keyflip';
+    const body = summarize(event, safe);
+    const group = validateGroup(event) || undefined;
+    const open = safe && typeof safe.open === 'string' && validateOpenUrl(safe.open).ok ? safe.open : undefined;
+    const dr = await sendDesktop(ctx, { title: title, body: body, group: group, open: open }, opts);
+    channels.push({
+      channel: 'desktop',
+      ok: dr.ok,
+      code: dr.code,
+      reason: dr.ok ? undefined : dr.reason,
+    });
   }
 
   // --- command (argv array, no shell; non-secret JSON on stdin) ---
@@ -642,6 +694,9 @@ export {
   KNOWN_EVENTS,
   TITLE_MAX,
   BODY_MAX,
+  DESKTOP_TIMEOUT_MS,
+  DESKTOP_FIRST_RUN_TIMEOUT_MS,
   notifyPath,
   notifyLogPath,
+  notifyAppStatePath,
 };
