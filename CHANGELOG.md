@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A license delivery that times out but finishes late is not delivered twice (FAB-5221, `issuer/server.js`, `issuer/server.test.js`).** After `deliveryTimeoutMs` the webhook still answers `502`, but the order stays held (`503` to a retry) until the delivery finishes: a late success is recorded and the retry gets `idempotent`, a late failure lets the retry deliver. `deliveryAbandonMs` (default 10 minutes) bounds the hold.
 - **Conversation-index watch ticks wait briefly for a held build lock and always report their result (FAB-5265, `src/cli.js`, `test/conv-watch.test.js`).** `keyflip conv index --watch` retries a busy index build every 60 seconds for `KEYFLIP_WATCH_LOCK_WAIT_MIN` minutes (default `10`, `0` skips immediately), then reports either the normal build result or the lock holder's pid and start time. A quiet successful tick now writes `no change`, and JSON ticks retain `{ watched, at, report }` with `changed: 0` or `skipped` metadata, so an unattended watch log advances once per completed tick.
 
 ### Added

@@ -226,6 +226,12 @@ events is issued once.
 
 ---
 
+## Delivery and retries
+
+An order enters the dedupe ledger only after `deliverLicense` finishes. When it throws or rejects, the webhook records `license.delivery_failed` and answers `502 {error:'delivery failed'}`, so the retry mints and delivers again. When it exceeds `deliveryTimeoutMs` (default 15000) the answer is the same 502, but a retry answers `503` until the delivery finishes: a late success enters the ledger (the next retry gets `idempotent`), a late failure frees the order. After `deliveryAbandonMs` (default 600000) an unfinished delivery is given up (`license.delivery_abandoned`). A second webhook while delivery runs answers `503`.
+
+---
+
 ## The admin panel — issue, reissue, revoke, look up
 
 `admin.js` is the operator's view of the same issuer. It serves **both** a JSON
