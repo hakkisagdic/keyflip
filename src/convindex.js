@@ -3449,6 +3449,22 @@ async function build(ctx, opts) {
       secretsMasked: 0,
     };
   }
+  let embedSkipped = null;
+  if (!opts.embedOnly && (opts.embed || opts.semantic)) {
+    const liveShards = embedShardStatuses(ctx);
+    if (liveShards.length > 0) {
+      const shardLabels = liveShards.map(function (s) {
+        return s.shard;
+      });
+      embedSkipped = { reason: 'shards-running', shards: shardLabels };
+      opts = Object.assign({}, opts, { embed: false, semantic: false, background: false });
+      if (typeof opts.log === 'function') {
+        opts.log(
+          'embedding skipped: sharded embedding is running (' + shardLabels.join(', ') + '); this run only indexes',
+        );
+      }
+    }
+  }
   const box = {};
   // The CLI asks for this: SIGTERM (the daemon's timeout) or Ctrl-C stops the run like its own limits do, so the
   // conversations scanned so far are committed instead of lost. A second signal exits at once.
@@ -3472,6 +3488,7 @@ async function build(ctx, opts) {
     const fresh = !opts.embedOnly && !readMeta(ctx);
     if (!opts.embedOnly) ensureTokenVersion(ctx);
     const report = await buildRun(ctx, opts, box);
+    if (embedSkipped) report.embedSkipped = embedSkipped;
     if (fresh) stampFreshTokens(ctx);
     return report;
   } finally {
@@ -3726,6 +3743,7 @@ async function runEmbedPhase({
                 if (buildHolder) {
                   report.stopped = {
                     reason: 'build-lock',
+                    pid: buildHolder.pid || null,
                     message: 'yielding to conv index build/rescrub (pid ' + buildHolder.pid + ')',
                   };
                   guard.log(report.stopped.message);
@@ -10414,6 +10432,7 @@ export {
   metaPath,
   metaLockPath,
   buildLockPath,
+  peekLiveBuildLock,
   embedLockPath,
   embedRatePath,
   buildLockPredatesBoot as _buildLockPredatesBoot,
