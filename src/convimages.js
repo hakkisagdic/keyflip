@@ -326,6 +326,7 @@ function openStore(dir) {
       stats.existed++;
       return null;
     }
+    let tmp = null;
     try {
       ensureDir();
       const name = storeFileName(hash, mediaType);
@@ -337,14 +338,22 @@ function openStore(dir) {
       }
       // The name is the hash of the bytes; a mismatch is a bug, never a file.
       if (sha256(buf) !== hash) throw new Error('hash mismatch');
-      const tmp = path.join(dir, '.' + hash + '.' + process.pid + '.tmp');
+      tmp = path.join(dir, '.' + hash + '.' + process.pid + '.tmp');
       fs.writeFileSync(tmp, buf, { mode: 0o600, flag: 'w' });
       fs.renameSync(tmp, file);
+      tmp = null;
       known.add(hash);
       stats.stored++;
       stats.bytes += buf.length;
       return file;
     } catch {
+      if (tmp) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {
+          /* best effort */
+        }
+      }
       stats.failed++;
       return null;
     }
@@ -595,7 +604,8 @@ function fileName(hash, mediaType) {
   return hash.slice(0, 16) + '.' + extOf(mediaType);
 }
 
-// Write collected images into `dir` (created 0700, files 0600). Returns Map<hash, fileName>.
+// Write collected images into `dir` (created 0700, files 0600) atomically via temp + rename.
+// Returns Map<hash, fileName>.
 function writeSidecar(dir, images) {
   const names = new Map();
   if (!images || !images.size) return names;
@@ -603,7 +613,18 @@ function writeSidecar(dir, images) {
   for (const [hash, im] of images) {
     const name = fileName(hash, im.mediaType);
     const file = path.join(dir, name);
-    fs.writeFileSync(file, im.data, { mode: 0o600 });
+    const tmp = path.join(dir, '.' + name + '.' + process.pid + '.tmp');
+    try {
+      fs.writeFileSync(tmp, im.data, { mode: 0o600, flag: 'w' });
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        /* best effort */
+      }
+      throw e;
+    }
     names.set(hash, name);
   }
   return names;

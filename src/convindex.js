@@ -8859,6 +8859,7 @@ function imageVectorStatus(ctx) {
       stored: 0,
       embedded: 0,
       refused: 0,
+      quarantined: 0,
       waiting: 0,
       bytes: 0,
       error: (e && e.message) || String(e),

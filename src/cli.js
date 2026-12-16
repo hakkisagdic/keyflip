@@ -10919,6 +10919,7 @@ function convEmbedImagesText(r) {
         r.requests +
         ' request(s) · ' +
         (r.refused ? r.refused + ' refused · ' : '') +
+        (r.quarantined ? r.quarantined + ' quarantined · ' : '') +
         r.waiting +
         ' waiting',
     );
@@ -11624,6 +11625,8 @@ async function cmdConv(ctx, rest) {
           ' embedded · ' +
           iv.refused +
           ' refused · ' +
+          (iv.quarantined || 0) +
+          ' quarantined · ' +
           iv.waiting +
           ' waiting · ' +
           fmtBytes(iv.bytes || 0) +
