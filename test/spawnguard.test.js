@@ -42,11 +42,61 @@ test('exec.run still runs ordinary commands', function () {
 
 test('notify.send with desktop on and no injected runner spawns nothing real (refused and logged)', function () {
   return withLog(async function (file) {
+    const before = guard.refusedCount();
     const ctx = makeCtx({ platform: 'darwin' });
     notify.setConfig(ctx, { desktop: true, events: ['switch'] });
     const r = await notify.send(ctx, 'switch', { to: 'a' });
     assert.equal(r.sent, false);
-    assert.match(fs.readFileSync(file, 'utf8'), /^spawn osascript /);
+    assert.equal(r.channels[0].reason, 'test-refused');
+    assert.equal(guard.refusedCount(), before + 1);
+    assert.match(fs.readFileSync(file, 'utf8'), /^spawn Keyflip /);
+  });
+});
+
+test('notify.sendDesktop without injected runner or app seam is refused and logged', function () {
+  return withLog(async function (file) {
+    const ctx = makeCtx({ platform: 'darwin' });
+    const r = await notify.sendDesktop(ctx, { title: 'Alert', body: 'Body', group: 'g1' });
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 1);
+    assert.equal(r.reason, 'test-refused');
+    assert.match(fs.readFileSync(file, 'utf8'), /^spawn Keyflip /);
+  });
+});
+
+test('notify.sendDesktop refuses an explicit executable or symlink resolving outside tmpdir', function () {
+  return withLog(async function (file) {
+    const ctx = makeCtx({ platform: 'darwin' });
+    const rReal = await notify.sendDesktop(ctx, { title: 'T', body: 'B' }, { appPath: process.execPath });
+    assert.equal(rReal.ok, false);
+    assert.equal(rReal.code, 1);
+    assert.equal(rReal.reason, 'test-refused');
+
+    if (process.platform !== 'win32') {
+      const linkPath = path.join(tmpdir(), 'Keyflip-link');
+      fs.symlinkSync(process.execPath, linkPath);
+      const rLink = await notify.sendDesktop(ctx, { title: 'T', body: 'B' }, { appPath: linkPath });
+      assert.equal(rLink.ok, false);
+      assert.equal(rLink.code, 1);
+      assert.equal(rLink.reason, 'test-refused');
+    }
+
+    const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
+    assert.ok(lines.length >= 1);
+    lines.forEach((l) => assert.match(l, /^spawn /));
+  });
+});
+
+test('notify.send with desktop on and an explicit temp stub runs it without writing to spawns.log', function () {
+  if (process.platform === 'win32') return;
+  return withLog(async function (file) {
+    const ctx = makeCtx({ platform: 'darwin' });
+    notify.setConfig(ctx, { desktop: true, events: ['switch'] });
+    const stub = path.join(tmpdir(), 'Keyflip-stub');
+    fs.writeFileSync(stub, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const r = await notify.send(ctx, 'switch', { to: 'a' }, { appPath: stub });
+    assert.equal(r.sent, true);
+    assert.equal(fs.existsSync(file), false);
   });
 });
 

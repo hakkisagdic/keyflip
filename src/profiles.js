@@ -86,6 +86,8 @@ const RESERVED_FILES = [
   'api-accounts',
   // the Desktop sessions a restart interrupted (desktoprestart.js RESUME_FILE)
   'desktop-resume',
+  // the Keyflip.app notification permission state (notify.js)
+  'notify-app-state',
 ];
 
 const TOMBSTONES_FILE = '.tombstones.json';
