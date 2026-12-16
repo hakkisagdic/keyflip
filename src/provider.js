@@ -7,6 +7,11 @@
 // written into settings.json (which Claude itself requires in plaintext to
 // authenticate), and never printed.
 //
+// Key file reference (FAB-5439): `keyFileRef` in the metadata is the PATH of a 0600 file that
+// holds the key. keyflip stores the path only and reads the file at every call (profileKey); a
+// profile with both a stored key and a file ref uses the file. Such a profile is refused by `use`,
+// because Claude Code's settings.json would need a plaintext COPY of the key.
+//
 // Ownership marker (#8): the exact env keys we injected are recorded in
 // providers/.active.json, so switching back to 'official' removes precisely
 // those keys (evidence on disk, not an in-memory flag) and the user's own env
@@ -18,6 +23,7 @@ import * as settings from './settings.js';
 import * as txn from './txn.js';
 import { writeJsonStable } from './fsutil.js';
 import { registerSecret } from './redact.js';
+import * as keyfile from './keyfile.js';
 
 // env keys keyflip manages for a provider (everything else in env is the user's)
 const MODEL_KEYS = {
@@ -88,6 +94,17 @@ function add(ctx, name, opts) {
   if (!profiles.isValidName(name)) throw new Error("invalid provider name: '" + name + "'");
   opts = opts || {};
   if (!opts.baseUrl) throw new Error('a provider needs --base-url');
+  if (opts.keyFileRef != null && opts.keyFileRef !== '') {
+    // The value is not echoed: a key pasted where the path belongs must not reach the terminal.
+    if (typeof opts.keyFileRef !== 'string' || !keyfile.isPathShaped(opts.keyFileRef))
+      throw new Error('--key-file-ref needs an absolute path (/… or ~/…); nothing was saved');
+    if (opts.key) throw new Error('give either a key to store or --key-file-ref, not both');
+    const a = readActive(ctx);
+    // settings.json of an ACTIVE profile already holds a copy of its old key; a file ref on top
+    // would look fixed while that copy stays. Switch it off first (it removes exactly that copy).
+    if (a && a.name === name)
+      throw new Error("provider '" + name + "' is active; run `keyflip provider off` before giving it --key-file-ref");
+  }
   fs.mkdirSync(providersDir(ctx), { recursive: true });
   const meta = {
     name: name,
@@ -102,6 +119,7 @@ function add(ctx, name, opts) {
     savedAt: ctx.now(),
     schemaVersion: 2,
   };
+  if (opts.keyFileRef) meta.keyFileRef = opts.keyFileRef;
   writeJsonStable(metaPath(ctx, name), meta, 0o600);
   if (opts.key) ctx.store.setProfile(keyStoreName(name), opts.key);
   return meta;
@@ -169,19 +187,30 @@ function remove(ctx, name) {
   }
 }
 
-// Build the managed env block for a provider (with its stored key).
+// The key of a provider profile, for ONE call: { key, source:'file'|'store'|null }. A file ref wins
+// over a stored key and is read now, every time (never cached); a file that fails its checks throws
+// keyfile.KeyFileError (path and reason only) instead of falling back to the stored key.
+function profileKey(ctx, nameOrMeta) {
+  const meta = nameOrMeta && typeof nameOrMeta === 'object' ? nameOrMeta : read(ctx, nameOrMeta);
+  const name = meta && meta.name ? meta.name : nameOrMeta;
+  if (meta && meta.keyFileRef) return { key: keyfile.read(meta.keyFileRef), source: 'file' };
+  let key = null;
+  try {
+    key = registerSecret(ctx.store.getProfile(keyStoreName(name)));
+  } catch {
+    key = null;
+  }
+  return { key: key || null, source: key ? 'store' : null };
+}
+
+// Build the managed env block for a provider (with its key: the file ref, else the stored key).
 // opts.models === false omits all ANTHROPIC_*MODEL keys (URL + auth key only).
 function envFor(ctx, meta, opts) {
   opts = opts || {};
   const includeModels = opts.models !== false;
   const env = {};
   env[BASE_URL_KEY] = meta.baseUrl;
-  let key = null;
-  try {
-    key = registerSecret(ctx.store.getProfile(keyStoreName(meta.name)));
-  } catch {
-    key = null;
-  }
+  const key = profileKey(ctx, meta).key; // a refused key file throws, it never falls back
   if (key) env[meta.authScheme === 'api-key' ? 'ANTHROPIC_API_KEY' : 'ANTHROPIC_AUTH_TOKEN'] = key;
   if (includeModels) {
     Object.keys(MODEL_KEYS).forEach(function (m) {
@@ -205,6 +234,14 @@ function use(ctx, name, opts) {
   opts = opts || {};
   const meta = read(ctx, name);
   if (!meta) throw new Error("no such provider: '" + name + "' (see: keyflip provider list)");
+  if (meta.keyFileRef)
+    throw new Error(
+      "provider '" +
+        name +
+        "' reads its key from a file (--key-file-ref); `keyflip use` would write a copy of that key into " +
+        "Claude Code's settings.json, so it is refused. Use the profile through the keyflip agent or a " +
+        'fallback job, or save a separate profile with --key-file.',
+    );
   const file = ctx.claudeSettingsPath;
   return txn.withRollback([file, activePath(ctx)], function () {
     const cfg = settings.read(file); // throws (rolled back) if settings.json is corrupt
@@ -334,6 +371,7 @@ export {
   use,
   useOfficial,
   envFor,
+  profileKey,
   speedtest,
   MODEL_KEYS,
   ALL_MANAGED,
