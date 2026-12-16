@@ -46,7 +46,7 @@ keyflip autoswitch service refresh [--copy-dir <dir>] [--repo <dir>]
 
 - **Guards:** `install --copy-dir` and `refresh` refuse when the repository working tree is dirty or when the requested ref is not the tip of `origin/main`.
 - **Metadata:** The copied commit SHA is recorded in `<copy-dir>/.commit` and `<copy-dir>/.service-meta.json`. `keyflip autoswitch service status` (and `keyflip autoswitch status`) prints the copy's commit id and whether it equals `origin/main`.
-- **Landing procedure:** Always run `keyflip autoswitch service refresh` **only after** `main` is green. Before switching an existing live setup to a fixed copy, back up `~/Library/LaunchAgents/com.keyflip.autoswitch.plist`.
+- **Landing procedure:** Always run `git fetch origin` first (because `origin/main` is checked against the local remote-tracking ref), and run `keyflip autoswitch service refresh` **only after** `main` is green. Before switching an existing live setup to a fixed copy, back up `~/Library/LaunchAgents/com.keyflip.autoswitch.plist`.
 - **How to undo:** Restore the backed-up plist and reload `launchctl`, or run `keyflip autoswitch install` (without `--copy-dir`) to point back at the checkout directly.
 
 ## Unknown-Usage Target Policy (`autoswitch.unknownTarget`)

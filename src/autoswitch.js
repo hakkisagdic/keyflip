@@ -7,6 +7,7 @@
 // driven by the caller, never by this module.
 import fs from 'fs';
 import path from 'path';
+import { spawn } from 'child_process';
 import * as core from './core.js';
 import * as usage from './usage.js';
 import * as breaker from './breaker.js';
@@ -503,8 +504,9 @@ function clearUnknownGuard(ctx, surface) {
 }
 
 // Check whether `accountName` was seen at 100% utilization within `windowMs` in keyflip's usage history.
-// On an unreadable or completely corrupt usage history file, returns { exhausted: true, unreadable: true }
-// (safe side: refuse guarded unknown switch when history cannot be verified).
+// Corrupt lines are skipped individually so one partial write does not hide valid history; only when
+// the file is unreadable or every non-empty line is corrupt does it return { exhausted: true, unreadable: true }
+// (safe side: refuse guarded unknown switch when history cannot be verified at all).
 function wasExhaustedRecently(ctx, accountName, nowMs, windowMs) {
   const win = windowMs !== undefined ? windowMs : UNKNOWN_HISTORY_WINDOW_MS;
   if (!ctx || !ctx.configDir || !accountName) return { exhausted: false, unreadable: false };
@@ -522,16 +524,21 @@ function wasExhaustedRecently(ctx, accountName, nowMs, windowMs) {
       return l.trim().length > 0;
     });
   if (!lines.length) return { exhausted: false, unreadable: false };
+  let validLines = 0;
+  let badLines = 0;
   for (let i = 0; i < lines.length; i++) {
     let entry;
     try {
       entry = JSON.parse(lines[i]);
     } catch {
-      return { exhausted: true, unreadable: true };
+      badLines += 1;
+      continue;
     }
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      return { exhausted: true, unreadable: true };
+      badLines += 1;
+      continue;
     }
+    validLines += 1;
     if (entry.account !== accountName) continue;
     const t = typeof entry.at === 'number' ? entry.at : Date.parse(entry.at);
     if (!Number.isFinite(t) || t > nowMs || nowMs - t > win) continue;
@@ -539,7 +546,10 @@ function wasExhaustedRecently(ctx, accountName, nowMs, windowMs) {
       return { exhausted: true, unreadable: false, seenAt: t };
     }
   }
-  return { exhausted: false, unreadable: false };
+  if (badLines > 0 && badLines >= validLines) {
+    return { exhausted: true, unreadable: true };
+  }
+  return { exhausted: false, unreadable: false, skippedBadLines: badLines };
 }
 
 async function notifyNoReadableTarget(ctx, episodeKey, message, opts, nowMs) {
@@ -550,7 +560,7 @@ async function notifyNoReadableTarget(ctx, episodeKey, message, opts, nowMs) {
       if (opts && typeof opts.notify === 'function') {
         return opts.notify('quota', message);
       }
-      return _notify.send(ctx, 'quota', { message: message }, { force: true, run: opts && opts.run });
+      return _notify.send(ctx, 'quota', { message: message }, { run: opts && opts.run, fetch: opts && opts.fetch });
     },
     { nowMs: nowMs, cooldownMs: opts && opts.ownerNotifyCooldownMs },
   );
@@ -2114,6 +2124,54 @@ function parseTickLock(raw) {
   }
 }
 
+let _ownProcStartCache = undefined;
+
+function parsePsLine(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return null;
+  // POSIX `ps -p <pid> -o lstart=,command=`: lstart is 5 whitespace tokens (Dow Mon DD HH:MM:SS YYYY).
+  const m = /^([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/.exec(s);
+  if (!m) return null;
+  return { lstart: m[1].replace(/\s+/g, ' ').trim(), command: m[2].trim() };
+}
+
+function readProcInfo(pid, runner) {
+  if (process.platform === 'win32') return null;
+  const runFn = typeof runner === 'function' ? runner : _exec.run;
+  try {
+    const r = runFn('ps', ['-p', String(pid), '-o', 'lstart=,command='], undefined, { timeoutMs: 2000 });
+    if (!r || r.timedOut || r.error || r.code !== 0) return null;
+    return parsePsLine(r.stdout);
+  } catch {
+    return null;
+  }
+}
+
+// Returns true when `pid` is verified as an earlier keyflip autoswitch tick, false when provably reused
+// by another process or started later, or null when identity cannot be verified (never steal on null).
+function defaultPidMatchesLock(info, runner) {
+  if (!info || typeof info.pid !== 'number' || info.pid <= 0) return null;
+  const proc = readProcInfo(info.pid, runner);
+  if (!proc) return null;
+  if (typeof info.procStart === 'string' && info.procStart && proc.lstart && proc.lstart !== info.procStart) {
+    return false;
+  }
+  if (!/keyflip|autoswitch/i.test(proc.command)) {
+    return false;
+  }
+  return true;
+}
+
+function ownProcStart(pid, opts) {
+  if (opts && (opts.pid || opts.pidAlive)) return null;
+  if (process.platform === 'win32') return null;
+  if (pid === process.pid && _ownProcStartCache !== undefined) return _ownProcStartCache;
+  const info = readProcInfo(pid, opts && opts.run);
+  const start = info && info.lstart ? info.lstart : null;
+  if (pid === process.pid) _ownProcStartCache = start;
+  return start;
+}
+
 function acquireTickLock(ctx, opts) {
   opts = opts || {};
   const nowMs = opts.nowMs !== undefined ? opts.nowMs : Date.now();
@@ -2125,7 +2183,10 @@ function acquireTickLock(ctx, opts) {
   }
   const lockPath = tickLockPath(ctx);
   fs.mkdirSync(ctx.configDir, { recursive: true });
-  const payload = JSON.stringify({ pid: pid, startedAt: nowMs, token: token }) + '\n';
+  const procStart = ownProcStart(pid, opts);
+  const lockDoc = { pid: pid, startedAt: nowMs, token: token };
+  if (procStart) lockDoc.procStart = procStart;
+  const payload = JSON.stringify(lockDoc) + '\n';
 
   function tryCreate() {
     const fd = fs.openSync(lockPath, 'wx', 0o600);
@@ -2147,7 +2208,7 @@ function acquireTickLock(ctx, opts) {
     try {
       raw = readLockRaw(lockPath);
     } catch {
-      return { acquired: false, pid: 0, ageSeconds: 0, startedAt: null, unknown: true };
+      return { acquired: false, pid: null, ageSeconds: null, startedAt: null, unknown: true, reason: 'lock read error' };
     }
     if (raw === null) continue;
     const info = parseTickLock(raw);
@@ -2161,21 +2222,50 @@ function acquireTickLock(ctx, opts) {
       const ageSeconds =
         typeof info.startedAt === 'number' && Number.isFinite(info.startedAt)
           ? Math.max(0, Math.round((nowMs - info.startedAt) / 1000))
-          : 0;
-      if (alive !== false) {
+          : null;
+      let matches = true;
+      if (alive === true) {
+        if (typeof opts.pidMatchesLock === 'function') {
+          try {
+            matches = opts.pidMatchesLock(info);
+          } catch {
+            matches = null;
+          }
+        } else if (typeof opts.pidAlive !== 'function' && process.platform !== 'win32') {
+          matches = defaultPidMatchesLock(info, opts.run);
+        }
+      }
+      if (alive === true && matches === true) {
         return {
           acquired: false,
           pid: info.pid,
           ageSeconds: ageSeconds,
           startedAt: info.startedAt || null,
-          unknown: alive !== true,
+          unknown: false,
         };
       }
-      // Dead PID: compare-and-remove before retrying create.
+      if (alive !== false && matches !== false) {
+        return {
+          acquired: false,
+          pid: info.pid,
+          ageSeconds: ageSeconds,
+          startedAt: info.startedAt || null,
+          unknown: true,
+          reason: alive === null ? 'pid liveness unknown' : 'pid identity unknown',
+        };
+      }
+      // Dead PID or provably reused PID: compare-and-remove before retrying create.
       try {
         if (readLockRaw(lockPath) === raw) fs.rmSync(lockPath, { force: true });
       } catch {
-        return { acquired: false, pid: info.pid, ageSeconds: ageSeconds, startedAt: info.startedAt || null, unknown: true };
+        return {
+          acquired: false,
+          pid: null,
+          ageSeconds: null,
+          startedAt: null,
+          unknown: true,
+          reason: 'lock reclaim failed',
+        };
       }
     } else {
       let mtimeMs = nowMs;
@@ -2185,16 +2275,29 @@ function acquireTickLock(ctx, opts) {
         continue;
       }
       if (nowMs - mtimeMs < 5000) {
-        return { acquired: false, pid: 0, ageSeconds: 0, startedAt: null, unknown: true };
+        return { acquired: false, pid: null, ageSeconds: null, startedAt: null, unknown: true, reason: 'corrupt or incomplete lock file' };
       }
       try {
         if (readLockRaw(lockPath) === raw) fs.rmSync(lockPath, { force: true });
       } catch {
-        return { acquired: false, pid: 0, ageSeconds: 0, startedAt: null, unknown: true };
+        return { acquired: false, pid: null, ageSeconds: null, startedAt: null, unknown: true, reason: 'lock reclaim failed' };
       }
     }
   }
-  return { acquired: false, pid: 0, ageSeconds: 0, startedAt: null, unknown: true };
+  return { acquired: false, pid: null, ageSeconds: null, startedAt: null, unknown: true, reason: 'lock contention' };
+}
+
+function formatTickSkipLine(lock) {
+  if (
+    lock &&
+    typeof lock.pid === 'number' &&
+    lock.pid > 0 &&
+    typeof lock.ageSeconds === 'number' &&
+    Number.isFinite(lock.ageSeconds)
+  ) {
+    return 'tick skipped: previous tick pid ' + lock.pid + ' running for ' + lock.ageSeconds + 's';
+  }
+  return 'tick skipped: lock state unknown (' + ((lock && lock.reason) || 'unreadable lock file') + ')';
 }
 
 function releaseTickLock(ctx, handle) {
@@ -2244,6 +2347,30 @@ function tickMaxSecondsOf(ctx, opts) {
   return 240;
 }
 
+const STEP_NAME_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+
+function writeStepFile(filePath, name) {
+  if (!filePath || typeof filePath !== 'string') return false;
+  const s = String(name == null ? '' : name).trim();
+  if (!STEP_NAME_RE.test(s)) return false;
+  try {
+    fs.writeFileSync(filePath, s + '\n', { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readStepFile(filePath) {
+  if (!filePath || typeof filePath !== 'string') return null;
+  try {
+    const s = fs.readFileSync(filePath, 'utf8').trim();
+    return STEP_NAME_RE.test(s) ? s : null;
+  } catch {
+    return null;
+  }
+}
+
 async function runBoundedTick(ctx, runFn, opts) {
   opts = opts || {};
   const rawNow =
@@ -2257,15 +2384,24 @@ async function runBoundedTick(ctx, runFn, opts) {
     return typeof v === 'number' && Number.isFinite(v) ? v : Date.now();
   };
   const maxSec = tickMaxSecondsOf(ctx, opts);
-  const lock = acquireTickLock(ctx, { nowMs: nowFn(), pidAlive: opts.pidAlive, pid: opts.pid });
+  const lock = opts.skipLock
+    ? { acquired: true, path: null, token: null, pid: process.pid, startedAt: nowFn() }
+    : acquireTickLock(ctx, {
+        nowMs: nowFn(),
+        pidAlive: opts.pidAlive,
+        pidMatchesLock: opts.pidMatchesLock,
+        pid: opts.pid,
+        run: opts.run,
+      });
   if (!lock.acquired) {
-    const skipLine = 'tick skipped: previous tick pid ' + lock.pid + ' running for ' + lock.ageSeconds + 's';
+    const skipLine = formatTickSkipLine(lock);
     return {
       state: 'skipped',
       skipped: true,
       timedOut: false,
       pid: lock.pid,
       ageSeconds: lock.ageSeconds,
+      unknown: !!lock.unknown,
       line: skipLine,
       exitCode: 0,
     };
@@ -2273,8 +2409,12 @@ async function runBoundedTick(ctx, runFn, opts) {
 
   const startedAt = nowFn();
   let currentStep = 'init';
+  if (opts.stepFile) writeStepFile(opts.stepFile, currentStep);
   const setStep = function (name) {
-    if (name) currentStep = String(name);
+    if (name) {
+      currentStep = String(name);
+      if (opts.stepFile) writeStepFile(opts.stepFile, currentStep);
+    }
   };
   const setT = typeof opts.setTimer === 'function' ? opts.setTimer : setTimeout;
   const clearT = typeof opts.clearTimer === 'function' ? opts.clearTimer : clearTimeout;
@@ -2350,6 +2490,255 @@ async function runBoundedTick(ctx, runFn, opts) {
   });
 }
 
+// Parent-process watchdog for `autoswitch --once`: holds `.lock-autoswitch-tick`, spawns the actual
+// tick in a separate process group, and kills the child tree after `autoswitch.tickMaxSeconds` even
+// when a synchronous child call (`spawnSync`) blocks the child's event loop completely.
+async function superviseTickProcess(ctx, spec, opts) {
+  opts = opts || {};
+  const rawNow =
+    typeof opts.now === 'function'
+      ? opts.now
+      : function () {
+          return ctx && ctx.nowMs !== undefined ? ctx.nowMs : Date.now();
+        };
+  const nowFn = function () {
+    const v = rawNow();
+    return typeof v === 'number' && Number.isFinite(v) ? v : Date.now();
+  };
+  const maxSec = tickMaxSecondsOf(ctx, opts);
+  const lock = acquireTickLock(ctx, {
+    nowMs: nowFn(),
+    pidAlive: opts.pidAlive,
+    pidMatchesLock: opts.pidMatchesLock,
+    pid: opts.pid,
+    run: opts.run,
+  });
+  if (!lock.acquired) {
+    return {
+      state: 'skipped',
+      skipped: true,
+      timedOut: false,
+      pid: lock.pid,
+      ageSeconds: lock.ageSeconds,
+      unknown: !!lock.unknown,
+      line: formatTickSkipLine(lock),
+      exitCode: 0,
+    };
+  }
+
+  const startedAt = nowFn();
+  const stepFile =
+    ctx && ctx.configDir
+      ? path.join(ctx.configDir, '.autoswitch-tick-step.' + lock.pid + '.' + startedAt + '.tmp')
+      : null;
+  if (stepFile) writeStepFile(stepFile, 'init');
+
+  function cleanupStepFile() {
+    if (!stepFile) return;
+    try {
+      fs.rmSync(stepFile, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const spawnFn = typeof opts.spawn === 'function' ? opts.spawn : spawn;
+  const setT = typeof opts.setTimer === 'function' ? opts.setTimer : setTimeout;
+  const clearT = typeof opts.clearTimer === 'function' ? opts.clearTimer : clearTimeout;
+  const graceMs = typeof opts.graceMs === 'number' && Number.isFinite(opts.graceMs) && opts.graceMs >= 0 ? opts.graceMs : 300;
+  const childEnv = Object.assign({}, process.env, (spec && spec.env) || {}, {
+    KEYFLIP_AUTOSWITCH_SUPERVISED: '1',
+  });
+  if (stepFile) childEnv.KEYFLIP_AUTOSWITCH_STEP_FILE = stepFile;
+
+  let child;
+  try {
+    child = spawnFn(spec.exec, (spec && spec.args) || [], {
+      stdio: opts.stdio || 'inherit',
+      detached: process.platform !== 'win32',
+      env: childEnv,
+    });
+  } catch (err) {
+    cleanupStepFile();
+    releaseTickLock(ctx, lock);
+    return {
+      state: 'error',
+      skipped: false,
+      timedOut: false,
+      error: (err && err.message) || String(err),
+      exitCode: 1,
+    };
+  }
+
+  function killChildTree(sig) {
+    if (!child) return;
+    if (typeof opts.kill === 'function') {
+      try {
+        opts.kill(child, sig);
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    if (process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+      try {
+        process.kill(-child.pid, sig);
+        return;
+      } catch {
+        /* fall back to direct child kill */
+      }
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return new Promise(function (resolve) {
+    let settled = false;
+    let exited = false;
+    let timerHandle = null;
+    const exitWaiters = [];
+
+    function clearTimerSafe() {
+      if (timerHandle !== null) {
+        try {
+          clearT(timerHandle);
+        } catch {
+          /* ignore */
+        }
+        timerHandle = null;
+      }
+    }
+
+    function onSigTerm() {
+      killChildTree('SIGTERM');
+      cleanupStepFile();
+      releaseTickLock(ctx, lock);
+      process.exit(143);
+    }
+    function onSigInt() {
+      killChildTree('SIGINT');
+      cleanupStepFile();
+      releaseTickLock(ctx, lock);
+      process.exit(130);
+    }
+    function detachSignals() {
+      if (opts.noSignalHandlers) return;
+      process.removeListener('SIGTERM', onSigTerm);
+      process.removeListener('SIGINT', onSigInt);
+    }
+    if (!opts.noSignalHandlers) {
+      process.on('SIGTERM', onSigTerm);
+      process.on('SIGINT', onSigInt);
+    }
+
+    function waitChildExit(ms) {
+      if (exited || ms <= 0) return Promise.resolve(exited);
+      return new Promise(function (done) {
+        let h = null;
+        function finish(flag) {
+          if (h !== null) clearT(h);
+          done(flag);
+        }
+        exitWaiters.push(function () {
+          finish(true);
+        });
+        h = setT(function () {
+          finish(exited);
+        }, ms);
+      });
+    }
+
+    child.once('exit', function (code, signal) {
+      exited = true;
+      while (exitWaiters.length) {
+        const w = exitWaiters.shift();
+        try {
+          w();
+        } catch {
+          /* ignore */
+        }
+      }
+      if (settled) return;
+      settled = true;
+      clearTimerSafe();
+      detachSignals();
+      cleanupStepFile();
+      releaseTickLock(ctx, lock);
+      resolve({
+        state: 'ok',
+        skipped: false,
+        timedOut: false,
+        exitCode: typeof code === 'number' ? code : signal ? 128 : 1,
+        signal: signal || null,
+      });
+    });
+
+    child.once('error', function (err) {
+      exited = true;
+      while (exitWaiters.length) {
+        const w = exitWaiters.shift();
+        try {
+          w();
+        } catch {
+          /* ignore */
+        }
+      }
+      if (settled) return;
+      settled = true;
+      clearTimerSafe();
+      detachSignals();
+      cleanupStepFile();
+      releaseTickLock(ctx, lock);
+      resolve({
+        state: 'error',
+        skipped: false,
+        timedOut: false,
+        error: (err && err.message) || String(err),
+        exitCode: 1,
+      });
+    });
+
+    if (maxSec > 0) {
+      timerHandle = setT(async function () {
+        if (settled) return;
+        settled = true;
+        timerHandle = null;
+        detachSignals();
+        const stepName = readStepFile(stepFile) || 'init';
+        killChildTree('SIGTERM');
+        const closedGracefully = await waitChildExit(graceMs);
+        if (!closedGracefully) {
+          killChildTree('SIGKILL');
+          await waitChildExit(500);
+        }
+        cleanupStepFile();
+        const nowEnd = nowFn();
+        const wallSec = Math.round((nowEnd - startedAt) / 1000);
+        const elapsedSec = wallSec > 0 ? wallSec : maxSec;
+        const timeoutLine = 'tick timed out at step ' + stepName + ' after ' + elapsedSec + 's';
+        try {
+          closePreSwapJournalsOnTimeout(ctx, timeoutLine, nowEnd);
+        } catch {
+          /* best effort */
+        }
+        releaseTickLock(ctx, lock);
+        resolve({
+          state: 'timeout',
+          skipped: false,
+          timedOut: true,
+          step: stepName,
+          elapsedSeconds: elapsedSec,
+          line: timeoutLine,
+          exitCode: 124,
+        });
+      }, maxSec * 1000);
+    }
+  });
+}
+
 export {
   tick,
   readState,
@@ -2362,8 +2751,13 @@ export {
   formatLocalIso,
   acquireTickLock,
   releaseTickLock,
+  formatTickSkipLine,
+  tickMaxSecondsOf,
+  writeStepFile,
+  readStepFile,
   closePreSwapJournalsOnTimeout,
   runBoundedTick,
+  superviseTickProcess,
   unknownTargetPolicyOf,
   wasExhaustedRecently,
   TICK_LOCK_FILE,

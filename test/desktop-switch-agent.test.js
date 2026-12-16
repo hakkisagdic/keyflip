@@ -13,6 +13,8 @@ import { makeCtx, writeClaude } from './helpers.js';
 import * as dr from '../src/desktoprestart.js';
 import * as core from '../src/core.js';
 import * as _mcp from '../src/mcp.js';
+import * as _desktopflow from '../src/kfagent/desktopflow.js';
+import * as _journal from '../src/kfagent/journal.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
@@ -562,4 +564,46 @@ test('busy session wait (desktopTurnWaitSeconds) returns deferred immediately pe
   );
   assert.strictEqual(r.state, 'deferred');
   assert.match(r.reason, /waiting at turn edge/);
+});
+
+test('swap-step quit retry failure returns structured quitDetail while keeping journal open and resumable', async function () {
+  const ctx = twoAccounts();
+  let running = true;
+  let quitCalls = 0;
+  let nowMs = 1800000000000;
+  const res = await _desktopflow.runTick(ctx, {
+    target: 'a',
+    trigger: 'autoswitch',
+    now: () => nowMs,
+    turnWaitSeconds: 0,
+    waitMs: 10,
+    pollMs: 2,
+    isRunning: () => running,
+    quit: async () => {
+      quitCalls += 1;
+      if (quitCalls === 1) {
+        running = false; // first quit succeeds, so quit step becomes 'done'
+        return { result: 'closed', method: 'osascript', exitCode: 0 };
+      }
+      // Desktop reappeared before swap; retry quit fails
+      return { result: 'refused', method: 'osascript', exitCode: 1, message: 'busy' };
+    },
+    open: async () => ({ ok: true }),
+    notify: async () => ({ sent: true }),
+    sessions: async () => [],
+    detect: () => ({ org: null, profile: 'b' }),
+    hasProfile: () => true,
+    gate: false,
+    apply: async () => ({ ok: true }),
+    afterStep: async (stepName) => {
+      if (stepName === 'quit') running = true; // simulate app still/again running right before swap
+    },
+  });
+  assert.strictEqual(res.result, 'quit-failed');
+  assert.strictEqual(res.step, 'quit');
+  assert.match(res.reason, /^Desktop running before swap \[method=osascript, exit=1, dialog=not-inspected, K4=none, busy=0\]$/);
+  assert.ok(res.quitDetail && res.quitDetail.method === 'osascript' && res.quitDetail.exitCode === 1);
+  assert.notStrictEqual(res.journal.status, 'closed', 'journal must remain open at swap-step retry');
+  assert.strictEqual(res.journal.steps.quit.status, 'done');
+  assert.strictEqual(_journal.listOpen(ctx).length, 1);
 });

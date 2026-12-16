@@ -263,6 +263,15 @@ function syncServiceCopy(opts) {
         deps = null;
       }
       if (deps) {
+        if (path.resolve(stageDir) === repoDir) {
+          cleanupStage();
+          return {
+            ok: false,
+            reason: 'invalid-stage-dir',
+            detail: 'refusing to run npm ci inside repository checkout',
+            copyDir: resolvedCopy,
+          };
+        }
         const npmRes = runner('npm', ['ci', '--omit=dev'], undefined, { cwd: stageDir });
         if (!npmRes || npmRes.code !== 0) {
           cleanupStage();

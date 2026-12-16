@@ -755,7 +755,7 @@ async function notifyOncePerEpisode(ctx, episodeKey, sendFn, opts) {
   } catch (e) {
     return { sent: false, throttled: false, error: (e && e.message) || String(e) };
   }
-  if (res && typeof res === 'object' && res.ok === false) {
+  if (res && typeof res === 'object' && (res.ok === false || res.sent === false)) {
     return { sent: false, throttled: false, result: res };
   }
   map[key] = nowMs;

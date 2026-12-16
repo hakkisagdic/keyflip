@@ -2707,8 +2707,50 @@ async function cmdAutoswitch(ctx, rest) {
     return;
   }
 
+  function selfSpawnSpec() {
+    const exec = process.execPath;
+    const arg1 = process.argv[1];
+    if (!arg1 || path.resolve(arg1) === path.resolve(exec)) {
+      return { exec: exec, args: process.argv.slice(2) };
+    }
+    return { exec: exec, args: process.execArgv.concat(process.argv.slice(1)) };
+  }
+
   // ---- one-shot tick (what the scheduled service runs): check once, act, exit ----
   if (rest.indexOf('--once') !== -1) {
+    const supervised = process.env.KEYFLIP_AUTOSWITCH_SUPERVISED === '1';
+    const maxSec = autosw.tickMaxSecondsOf(ctx, { tickMaxSeconds: ctx.tickMaxSeconds });
+    if (ctx._cliEntry === true && !supervised && maxSec > 0) {
+      const sup = await autosw.superviseTickProcess(ctx, selfSpawnSpec(), {
+        tickMaxSeconds: maxSec,
+        now: typeof ctx.nowMsFn === 'function' ? ctx.nowMsFn : undefined,
+        pidAlive: ctx.pidAlive,
+        pidMatchesLock: ctx.pidMatchesLock,
+        pid: ctx.pid,
+        run: ctx.run,
+      });
+      if (sup.skipped) {
+        print('[' + nowIso() + '] ' + sup.line);
+        logmod.log('autoswitch: ' + sup.line);
+        process.exit(0);
+        return;
+      }
+      if (sup.timedOut) {
+        print('[' + nowIso() + '] ' + sup.line);
+        logmod.log('autoswitch: ' + sup.line);
+        process.exit(sup.exitCode || 124);
+        return;
+      }
+      if (sup.state === 'error') {
+        print('[' + nowIso() + '] ' + style.warn('tick failed: ' + sup.error));
+        logmod.log('autoswitch: tick failed: ' + sup.error);
+        process.exit(sup.exitCode || 1);
+        return;
+      }
+      process.exit(sup.exitCode || 0);
+      return;
+    }
+
     const bounded = await autosw.runBoundedTick(
       ctx,
       async function (setStep) {
@@ -2721,12 +2763,16 @@ async function cmdAutoswitch(ctx, rest) {
         return r;
       },
       {
-        tickMaxSeconds: ctx.tickMaxSeconds,
+        skipLock: supervised,
+        tickMaxSeconds: supervised ? 0 : ctx.tickMaxSeconds,
+        stepFile: supervised ? process.env.KEYFLIP_AUTOSWITCH_STEP_FILE : undefined,
         now: typeof ctx.nowMsFn === 'function' ? ctx.nowMsFn : undefined,
         setTimer: ctx.setTimer,
         clearTimer: ctx.clearTimer,
         pidAlive: ctx.pidAlive,
+        pidMatchesLock: ctx.pidMatchesLock,
         pid: ctx.pid,
+        run: ctx.run,
       },
     );
     if (bounded.skipped) {
@@ -2740,11 +2786,7 @@ async function cmdAutoswitch(ctx, rest) {
       process.exitCode = bounded.exitCode || 124;
       if (typeof ctx.exit === 'function') {
         ctx.exit(bounded.exitCode || 124);
-      } else if (
-        process.argv[1] &&
-        /keyflip\.js$/.test(process.argv[1]) &&
-        process.env.KEYFLIP_TEST_OFFLINE !== '1'
-      ) {
+      } else if (ctx._cliEntry === true) {
         process.exit(bounded.exitCode || 124);
       }
       return;
@@ -21419,6 +21461,7 @@ async function main(argv, injectedCtx) {
     return;
   }
   const ctx = injectedCtx || createContext();
+  if (!injectedCtx) ctx._cliEntry = true;
   if (cmd === 'hook' && rest[0] === 'desktop-notice') {
     try {
       await cmdHookDesktopNotice(ctx, rest.slice(1));

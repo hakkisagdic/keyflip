@@ -980,3 +980,132 @@ test('CLI sister place: autoswitch.unknownTarget never vs guarded and anti-ping-
   assert.strictEqual(core.currentEmail(ctx), 'a@example.com', 'must not ping-pong back to b');
   assert.strictEqual(notices.length, 2);
 });
+
+test('superviseTickProcess kills a child blocked in a sync spawnSync loop, preserves pending switch, and cleans lock', async function () {
+  const ctx = twoAccounts();
+  let nowMs = Date.parse('2026-12-16T05:00:00Z');
+  _desktoprestart.request(
+    ctx,
+    { kind: 'account', target: 'a', reason: 'app quota', source: _desktoprestart.DESKTOP_QUOTA_SOURCE },
+    { nowMs: nowMs },
+  );
+  const j = _journal.open(ctx, { target: 'a', nowMs: nowMs });
+  _journal.advance(ctx, j.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: nowMs });
+
+  // Child writes its current step to KEYFLIP_AUTOSWITCH_STEP_FILE, then blocks the event loop
+  // completely in a synchronous spawnSync call (where an in-process setTimeout could never fire).
+  const childCode = [
+    "const fs = require('fs');",
+    "const { spawnSync } = require('child_process');",
+    "fs.writeFileSync(process.env.KEYFLIP_AUTOSWITCH_STEP_FILE, 'usage\\n');",
+    "spawnSync(process.execPath, ['-e', 'setTimeout(function () {}, 30000)']);",
+  ].join(' ');
+
+  const tStart = Date.now();
+  const res = await autosw.superviseTickProcess(
+    ctx,
+    { exec: process.execPath, args: ['-e', childCode] },
+    {
+      tickMaxSeconds: 1,
+      graceMs: 100,
+      noSignalHandlers: true,
+      stdio: 'ignore',
+      now: () => {
+        nowMs += 1000;
+        return nowMs;
+      },
+    },
+  );
+  const wallMs = Date.now() - tStart;
+  assert.ok(wallMs < 10000, 'supervisor must kill blocked child well before 30s grandchild sleep, took ' + wallMs + 'ms');
+  assert.strictEqual(res.state, 'timeout');
+  assert.strictEqual(res.timedOut, true);
+  assert.strictEqual(res.step, 'usage');
+  assert.strictEqual(res.exitCode, 124);
+  assert.match(res.line, /^tick timed out at step usage after \d+s$/);
+  assert.strictEqual(fs.existsSync(path.join(ctx.configDir, autosw.TICK_LOCK_FILE)), false, 'lock released on timeout');
+  assert.strictEqual(_journal.listOpen(ctx).length, 0, 'pre-swap journal closed');
+  assert.strictEqual(_journal.read(ctx, j.id).result, 'tick-timeout');
+  const pend = _desktoprestart.readPending(ctx);
+  assert.ok(pend && pend.actions[0].target === 'a', 'pending switch preserved for next tick');
+});
+
+test('tick lock reclaims reused PID, refuses unknown PID identity, and avoids pid 0 running for 0s on corrupt lock', async function () {
+  const ctx = twoAccounts();
+  const t0 = Date.parse('2026-12-16T05:10:00Z');
+  const lockFile = path.join(ctx.configDir, autosw.TICK_LOCK_FILE);
+
+  // 1. Live PID whose process identity does NOT match keyflip (reused PID) -> reclaimed cleanly
+  fs.writeFileSync(
+    lockFile,
+    JSON.stringify({ pid: 9001, startedAt: t0 - 3600 * 1000, token: 'old-tok', procStart: 'Mon Dec 15 00:00:00 2026' }) + '\n',
+  );
+  const reclaimed = autosw.acquireTickLock(ctx, {
+    nowMs: t0,
+    pid: 9002,
+    pidAlive: () => true,
+    pidMatchesLock: () => false,
+  });
+  assert.strictEqual(reclaimed.acquired, true, 'reused PID lock must be reclaimed');
+  assert.strictEqual(reclaimed.pid, 9002);
+  assert.strictEqual(autosw.releaseTickLock(ctx, reclaimed), true);
+
+  // 2. Live PID whose identity is unknown (e.g. ps failed/unavailable) -> refuse steal
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: 9003, startedAt: t0 - 120 * 1000, token: 'tok-3' }) + '\n');
+  const unknownId = autosw.acquireTickLock(ctx, {
+    nowMs: t0,
+    pid: 9004,
+    pidAlive: () => true,
+    pidMatchesLock: () => null,
+  });
+  assert.strictEqual(unknownId.acquired, false);
+  assert.strictEqual(unknownId.unknown, true);
+  fs.rmSync(lockFile, { force: true });
+
+  // 3. Fresh corrupt/unparseable lock file -> honest unknown-lock line, never "pid 0 running for 0s"
+  fs.writeFileSync(lockFile, '{corrupt');
+  const skipped = await autosw.runBoundedTick(ctx, async () => 'should-not-run', { now: () => Date.now() });
+  assert.strictEqual(skipped.state, 'skipped');
+  assert.strictEqual(skipped.skipped, true);
+  assert.strictEqual(skipped.unknown, true);
+  assert.match(skipped.line, /^tick skipped: lock state unknown \(/);
+  assert.doesNotMatch(skipped.line, /pid 0 running for 0s/);
+  fs.rmSync(lockFile, { force: true });
+});
+
+test('cmdAutoswitch --once exits non-zero unconditionally via exit hook even when argv[1] is not keyflip.js and offline', async function () {
+  const ctx = twoAccounts();
+  let exitCode = null;
+  let scheduledCb = null;
+  ctx.tickMaxSeconds = 1;
+  ctx.exit = (code) => {
+    exitCode = code;
+  };
+  ctx.setTimer = (fn) => {
+    scheduledCb = fn;
+    return 't1';
+  };
+  ctx.clearTimer = () => {};
+  ctx.fetch = () =>
+    new Promise(() => {
+      // Never resolves; fires watchdog synchronously via scheduledCb below
+    });
+  const printed = [];
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk) => {
+    printed.push(String(chunk));
+    return true;
+  };
+  try {
+    const runP = cmdAutoswitch(ctx, ['--once']);
+    for (let i = 0; i < 10 && !scheduledCb; i++) await Promise.resolve();
+    assert.ok(scheduledCb, 'watchdog timer scheduled');
+    scheduledCb();
+    await runP;
+  } finally {
+    process.stdout.write = origWrite;
+  }
+  assert.strictEqual(exitCode, 124);
+  assert.match(printed.join(''), /tick timed out at step/);
+  process.exitCode = 0;
+});

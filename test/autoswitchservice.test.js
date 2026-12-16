@@ -416,3 +416,76 @@ test('fixed service copy: install --copy-dir, status origin/main comparison, and
   assert.strictEqual(failRef.ok, false);
   assert.strictEqual(failRef.reason, 'git-error');
 });
+
+test('fixed service copy runs npm ci --omit=dev in stageDir (never repoDir/cwd) and aborts cleanly on npm failure', function (t) {
+  const { repo, copyDir, home, c1 } = makeTempGitPair(t);
+  // Add a dependency in package.json so the npm ci --omit=dev branch runs
+  fs.writeFileSync(
+    path.join(repo, 'package.json'),
+    JSON.stringify({ name: 'keyflip', version: '1.7.3', dependencies: { 'example-dep': '1.0.0' } }) + '\n',
+  );
+  gitIn(repo, ['add', 'package.json']);
+  gitIn(repo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'add dep']);
+  gitIn(repo, ['push', 'origin', 'main']);
+  const cDep = gitIn(repo, ['rev-parse', 'origin/main']);
+
+  const npmCalls = [];
+  let failNpm = false;
+  const runner = (cmd, args, stdin, opts) => {
+    if (cmd === 'npm') {
+      const cwd = opts && opts.cwd;
+      npmCalls.push({
+        args: args,
+        cwd: cwd,
+        hasPkgAtRun: !!(cwd && fs.existsSync(path.join(cwd, 'package.json'))),
+      });
+      if (failNpm) return { code: 1, stdout: '', stderr: 'npm ERR! offline' };
+      return { code: 0, stdout: 'added 1 package', stderr: '' };
+    }
+    if (cmd === 'git' || cmd === 'tar') {
+      const r = spawnSync(cmd, args || [], { input: stdin, cwd: opts && opts.cwd, encoding: 'utf8' });
+      return { code: r.status === null ? 1 : r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+
+  const okRes = svc.install(
+    { platform: 'darwin' },
+    {
+      home: home,
+      repoDir: repo,
+      copyDir: copyDir,
+      run: runner,
+      writePlist: (p, content) => {
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, content);
+      },
+    },
+  );
+  assert.strictEqual(okRes.ok, true, okRes.detail);
+  assert.strictEqual(okRes.commit, cDep);
+  assert.strictEqual(npmCalls.length, 1);
+  assert.deepStrictEqual(npmCalls[0].args, ['ci', '--omit=dev']);
+  assert.strictEqual(path.dirname(npmCalls[0].cwd), path.dirname(copyDir), 'npm ci cwd must be sibling staging dir');
+  assert.match(path.basename(npmCalls[0].cwd), /^\.service-copy\.stage\./);
+  assert.notStrictEqual(path.resolve(npmCalls[0].cwd), path.resolve(repo));
+  assert.notStrictEqual(path.resolve(npmCalls[0].cwd), path.resolve(process.cwd()));
+  assert.strictEqual(npmCalls[0].hasPkgAtRun, true);
+
+  // Failing npm ci -> refresh fails cleanly, existing copy & .commit stay intact, staging dir removed
+  fs.writeFileSync(path.join(repo, 'bin', 'keyflip.js'), '#!/usr/bin/env node\nconsole.log("v3");\n', {
+    mode: 0o755,
+  });
+  gitIn(repo, ['add', 'bin/keyflip.js']);
+  gitIn(repo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'v3']);
+  gitIn(repo, ['push', 'origin', 'main']);
+
+  failNpm = true;
+  const failRes = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: copyDir, run: runner });
+  assert.strictEqual(failRes.ok, false);
+  assert.strictEqual(failRes.reason, 'npm-ci-failed');
+  assert.strictEqual(svc.readCopyCommit(copyDir), cDep, 'existing commit must not change on npm ci failure');
+  assert.notStrictEqual(cDep, c1);
+  const leftovers = fs.readdirSync(path.dirname(copyDir)).filter((n) => n.indexOf('.stage.') !== -1);
+  assert.strictEqual(leftovers.length, 0, 'staging dir must be cleaned up after npm ci failure');
+});

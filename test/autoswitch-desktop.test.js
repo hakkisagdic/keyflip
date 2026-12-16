@@ -11,6 +11,7 @@ import * as journal from '../src/kfagent/journal.js';
 import * as ledger from '../src/ledger.js';
 import * as dr from '../src/desktoprestart.js';
 import * as history from '../src/history.js';
+import * as notify from '../src/notify.js';
 import { makeCtx, writeClaude } from './helpers.js';
 
 function login(ctx, email, uid, tok) {
@@ -427,4 +428,94 @@ test('unknownTarget guarded: after move, new account reading 100% or unreadable 
   assert.strictEqual(afterUnreadable.desktop.pingPongStopped, true);
   assert.strictEqual(dr.readPending(ctx2), null);
   assert.strictEqual(notices2.length, 1);
+});
+
+test('unknownTarget owner notice respects notify opt-in config and does not consume cooldown on failed delivery', async function (t) {
+  const t0 = Date.parse('2026-12-16T09:00:00Z');
+  const ctx = accounts(t, 'c', ['a', 'b']);
+  let webhookCalls = 0;
+  let webhookStatus = 500;
+  const fakeFetch = async (url, o) => {
+    if (String(url).indexOf('hooks.example.test') !== -1) {
+      webhookCalls += 1;
+      return { ok: webhookStatus < 400, status: webhookStatus };
+    }
+    return usageFetch({ TC: 5, TB: 100 })(url, o);
+  };
+
+  // 1. 'quota' NOT opted in (only ['switch']) -> never notifies, never triggers real sinks
+  notify.setConfig(ctx, { webhook: 'https://hooks.example.test/kf', events: ['switch'], desktop: false });
+  const rDisabled = await autosw.tick(ctx, opts({ nowMs: t0, fetch: fakeFetch }));
+  assert.strictEqual(rDisabled.desktop.state, 'no-target');
+  assert.strictEqual(rDisabled.desktop.ownerNotified, false);
+  assert.strictEqual(webhookCalls, 0);
+
+  // 2. 'quota' opted in, delivery fails (HTTP 500) -> ownerNotified: false, cooldown NOT consumed
+  notify.setConfig(ctx, { webhook: 'https://hooks.example.test/kf', events: ['quota'], desktop: false });
+  const rFail = await autosw.tick(ctx, opts({ nowMs: t0 + 60 * 1000, fetch: fakeFetch }));
+  assert.strictEqual(rFail.desktop.ownerNotified, false);
+  assert.strictEqual(webhookCalls, 1);
+
+  // 3. 1 minute later delivery succeeds (HTTP 200) -> ownerNotified: true
+  webhookStatus = 200;
+  const rOk = await autosw.tick(ctx, opts({ nowMs: t0 + 120 * 1000, fetch: fakeFetch }));
+  assert.strictEqual(rOk.desktop.ownerNotified, true);
+  assert.strictEqual(webhookCalls, 2);
+
+  // 4. 1 minute later inside 60m cooldown -> throttled
+  const rThrottled = await autosw.tick(ctx, opts({ nowMs: t0 + 180 * 1000, fetch: fakeFetch }));
+  assert.strictEqual(rThrottled.desktop.ownerNotified, false);
+  assert.strictEqual(webhookCalls, 2);
+});
+
+test('wasExhaustedRecently skips isolated corrupt history lines while refusing completely corrupt or unreadable history', async function (t) {
+  const t0 = Date.parse('2026-12-16T10:00:00Z');
+
+  // 1. One corrupt line + valid non-100% history for target 'a' -> guarded switch proceeds
+  const ctxCleanWithNoise = accounts(t, 'c', ['a', 'b']);
+  config.set(ctxCleanWithNoise, 'autoswitch.unknownTarget', 'guarded');
+  fs.mkdirSync(ctxCleanWithNoise.configDir, { recursive: true });
+  fs.writeFileSync(
+    history.usageFile(ctxCleanWithNoise),
+    [
+      '{"partial_corrupt_line',
+      JSON.stringify({ at: new Date(t0 - 1800 * 1000).toISOString(), account: 'a', status: 'ok', fiveHour: 40 }),
+      JSON.stringify({ at: new Date(t0 - 1800 * 1000).toISOString(), account: 'b', status: 'ok', fiveHour: 100 }),
+    ].join('\n') + '\n',
+  );
+  const okMove = await autosw.tick(
+    ctxCleanWithNoise,
+    opts({ nowMs: t0, fetch: usageFetch({ TC: 5, TB: 100 }), notify: async () => ({ sent: true }) }),
+  );
+  assert.strictEqual(okMove.desktop.state, 'requested');
+  assert.strictEqual(okMove.desktop.target, 'a');
+
+  // 2. One corrupt line + valid 100% reading for 'a' within 5h -> still blocked
+  const ctxExhaustedWithNoise = accounts(t, 'c', ['a', 'b']);
+  config.set(ctxExhaustedWithNoise, 'autoswitch.unknownTarget', 'guarded');
+  fs.mkdirSync(ctxExhaustedWithNoise.configDir, { recursive: true });
+  fs.writeFileSync(
+    history.usageFile(ctxExhaustedWithNoise),
+    [
+      '{"partial_corrupt_line',
+      JSON.stringify({ at: new Date(t0 - 1800 * 1000).toISOString(), account: 'a', status: 'ok', fiveHour: 100 }),
+    ].join('\n') + '\n',
+  );
+  const blockedMove = await autosw.tick(
+    ctxExhaustedWithNoise,
+    opts({ nowMs: t0, fetch: usageFetch({ TC: 5, TB: 100 }), notify: async () => ({ sent: true }) }),
+  );
+  assert.strictEqual(blockedMove.desktop.state, 'no-target');
+  assert.match(blockedMove.desktop.reason, /seen at 100% in last 5h/);
+
+  // 3. Unreadable history path (directory instead of file) -> safe side blocks
+  const ctxDir = accounts(t, 'c', ['a', 'b']);
+  config.set(ctxDir, 'autoswitch.unknownTarget', 'guarded');
+  fs.mkdirSync(history.usageFile(ctxDir), { recursive: true });
+  const dirRes = await autosw.tick(
+    ctxDir,
+    opts({ nowMs: t0, fetch: usageFetch({ TC: 5, TB: 100 }), notify: async () => ({ sent: true }) }),
+  );
+  assert.strictEqual(dirRes.desktop.state, 'no-target');
+  assert.match(dirRes.desktop.reason, /usage history unreadable/);
 });

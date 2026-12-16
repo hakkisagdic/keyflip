@@ -705,18 +705,11 @@ async function runTick(ctx, opts) {
         const busyAtSwap = await countBusyDesktopSessions(ctx, sessionsFn, opts);
         const quitDetail = buildQuitDetail(ctx, opts, retryQuitRes, false, null, busyAtSwap);
         const qReason = 'Desktop running before swap [' + formatQuitDetailFields(quitDetail) + ']';
-        rec = _journal.advance(ctx, rec.id, 'quit', {
-          status: 'failed',
-          nextStep: 'quit',
-          nowMs: now(),
-          reason: qReason,
-        });
-        rec = _journal.close(ctx, rec.id, 'quit-failed', { nowMs: now(), reason: rec.reason });
         return {
           result: 'quit-failed',
           step: 'quit',
           target: rec.target,
-          reason: rec.reason || qReason,
+          reason: qReason,
           quitDetail: quitDetail,
           journal: rec,
         };
