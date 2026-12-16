@@ -316,6 +316,16 @@ test('K8: extending the bits file copies unchanged records without opening their
   assert.strictEqual(ext.records, before.recordCount);
 });
 
+function makeClock(values) {
+  let i = 0;
+  const fn = function () {
+    assert.ok(i < values.length, 'unexpected extra clock read #' + (i + 1));
+    return values[i++];
+  };
+  fn.done = () => assert.strictEqual(i, values.length, 'all clock reads consumed');
+  return fn;
+}
+
 test('K9: one space skips the compare and the timing parts add up', async function (t) {
   const ctx = ctxFor();
   t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
@@ -323,11 +333,52 @@ test('K9: one space skips the compare and the timing parts add up', async functi
   await convindex.build(ctx, { embed: true, post: stubPost() });
   const r = await convindex.semantic(ctx, 'ALPHA', { post: stubPost(), limit: 5 });
   assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.scan, 'bits');
   assert.ok(spaceDirs(ctx).length === 1, 'a single space store');
   assert.ok(!fs.existsSync(path.join(spaceDirs(ctx)[0], 'vec.json')), 'no compare file for one space');
-  assert.strictEqual(typeof r.ms.space, 'number');
+  const expectedKeys = ['bits', 'meta', 'query', 'rows', 'space', 'text', 'total'];
+  assert.deepStrictEqual(Object.keys(r.ms).sort(), expectedKeys);
+  for (const k of expectedKeys) {
+    assert.strictEqual(typeof r.ms[k], 'number', k + ' is a number');
+    assert.ok(Number.isFinite(r.ms[k]) && r.ms[k] >= 0, k + ' is non-negative');
+    assert.ok(r.ms[k] <= r.ms.total, k + ' does not exceed total');
+  }
   const parts = r.ms.meta + r.ms.space + r.ms.query + r.ms.bits + r.ms.rows + r.ms.text;
   assert.ok(parts >= r.ms.total * 0.9, 'parts ' + parts + ' cover total ' + r.ms.total);
+  assert.strictEqual(parts, r.ms.total, 'parts ' + parts + ' equal total ' + r.ms.total);
+
+  const cBits = makeClock([1000, 1011, 1028, 1051, 1080, 1111, 1148, 1189]);
+  const rBits = await convindex.semantic(ctx, 'ALPHA', { post: stubPost(), limit: 5, _now: cBits });
+  assert.strictEqual(rBits.scan, 'bits');
+  cBits.done();
+  assert.deepStrictEqual(rBits.ms, { meta: 11, space: 17, query: 29, bits: 54, rows: 37, text: 41, total: 189 });
+
+  const cFall = makeClock([2000, 2005, 2012, 2023, 2036, 2053, 2072, 2095, 2124]);
+  const rFall = await convindex.semantic(ctx, 'ALPHA', {
+    post: stubPost(),
+    limit: 5,
+    _selectBits: () => [],
+    _now: cFall,
+  });
+  assert.strictEqual(rFall.scan, 'full');
+  cFall.done();
+  assert.deepStrictEqual(rFall.ms, { meta: 5, space: 7, query: 13, bits: 28, rows: 42, text: 29, total: 124 });
+
+  const cExact = makeClock([3000, 3003, 3008, 3015, 3026, 3039]);
+  const rExact = await convindex.semantic(ctx, 'ALPHA', { post: stubPost(), limit: 5, exact: true, _now: cExact });
+  assert.strictEqual(rExact.scan, 'full');
+  cExact.done();
+  assert.deepStrictEqual(rExact.ms, { meta: 3, space: 5, query: 7, bits: 0, rows: 11, text: 13, total: 39 });
+
+  const cClamp = makeClock([5000, 5020, 4990, 5050, Number.NaN, 5070, 5060, 5100]);
+  const rClamp = await convindex.semantic(ctx, 'ALPHA', { post: stubPost(), limit: 5, _now: cClamp });
+  cClamp.done();
+  assert.deepStrictEqual(rClamp.ms, { meta: 20, space: 0, query: 0, bits: 50, rows: 0, text: 30, total: 100 });
+
+  const cLeadNan = makeClock([Number.NaN, 6000, 6010, 6025, 6045, 6070, 6100, 6135]);
+  const rLeadNan = await convindex.semantic(ctx, 'ALPHA', { post: stubPost(), limit: 5, _now: cLeadNan });
+  cLeadNan.done();
+  assert.deepStrictEqual(rLeadNan.ms, { meta: 0, space: 10, query: 20, bits: 40, rows: 30, text: 35, total: 135 });
 });
 
 test('K10: more than 1% unreadable candidates fall back to the full scan', async function (t) {

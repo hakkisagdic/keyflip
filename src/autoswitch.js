@@ -542,7 +542,10 @@ function wasExhaustedRecently(ctx, accountName, nowMs, windowMs) {
     if (entry.account !== accountName) continue;
     const t = typeof entry.at === 'number' ? entry.at : Date.parse(entry.at);
     if (!Number.isFinite(t) || t > nowMs || nowMs - t > win) continue;
-    if ((typeof entry.fiveHour === 'number' && entry.fiveHour >= 100) || (typeof entry.sevenDay === 'number' && entry.sevenDay >= 100)) {
+    if (
+      (typeof entry.fiveHour === 'number' && entry.fiveHour >= 100) ||
+      (typeof entry.sevenDay === 'number' && entry.sevenDay >= 100)
+    ) {
       return { exhausted: true, unreadable: false, seenAt: t };
     }
   }
@@ -735,7 +738,11 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
   if (!pool.length && eff.headroom <= 0) {
     if (dGuard && dGuard.to === app) {
       const stopMsg =
-        'keyflip: desktop app ' + app + ' reads 100% after guarded move from ' + dGuard.from + ' — stopped to avoid ping-pong';
+        'keyflip: desktop app ' +
+        app +
+        ' reads 100% after guarded move from ' +
+        dGuard.from +
+        ' — stopped to avoid ping-pong';
       _log.log('autoswitch: ' + stopMsg);
       const nRes = await notifyNoReadableTarget(ctx, 'unknown-escape-stopped:desktop:' + app, stopMsg, opts, nowMs);
       return result(
@@ -760,10 +767,7 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
       const policy = unknownTargetPolicyOf(ctx, opts);
       if (policy !== 'guarded') {
         const msg =
-          'keyflip: desktop app ' +
-          app +
-          ' is at 100% and no readable target is available — staying on ' +
-          app;
+          'keyflip: desktop app ' + app + ' is at 100% and no readable target is available — staying on ' + app;
         const nRes = await notifyNoReadableTarget(ctx, 'no-readable-target:desktop:' + app, msg, opts, nowMs);
         return result(
           'no-target',
@@ -844,6 +848,8 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     ' min for a busy session';
   const flow = _journal.listOpen(ctx)[0];
   if (flow && inPool(flow.target)) {
+    // The flow reads `exhausted` from the pending record each agent tick, so a running flow gets the grace too (FAB-5034).
+    if (eff.headroom <= 0) _desktoprestart.markPendingExhausted(ctx, flow.target);
     return result(
       'requested',
       { target: flow.target, inFlight: true },
@@ -880,9 +886,10 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
   // A spent account (100% used) cannot call the model at all, so the anti-ping-pong interval must not
   // keep it there. Only the interval yields: the stopped-switch and quit-retry guards still hold.
   const exhausted = eff.headroom <= 0;
-  const intervalOverridden = !!cd && exhausted && cd === 'minimum switch interval active';
-  if (cd && !intervalOverridden)
-    return result('cooldown', { target: picked.name, reason: cd }, over + ' — not switching yet (' + cd + ')');
+  const hard = exhausted ? _desktopflow.checkCooldown(ctx, picked.name, nowMs, minHours, { skipInterval: true }) : cd;
+  if (hard)
+    return result('cooldown', { target: picked.name, reason: hard }, over + ' — not switching yet (' + hard + ')');
+  const intervalOverridden = !!cd && exhausted && !hard;
   const overrideNote = intervalOverridden ? '; exhausted: interval overridden' : '';
 
   const action = {
@@ -1766,7 +1773,13 @@ async function tickInner(ctx, opts, out) {
             cliGuard.from +
             ' is still at 100% — stopped to avoid ping-pong';
           _log.log('autoswitch: ' + stopMsg);
-          const nRes = await notifyNoReadableTarget(ctx, 'unknown-escape-stopped:cli:' + active.name, stopMsg, opts, nowMs);
+          const nRes = await notifyNoReadableTarget(
+            ctx,
+            'unknown-escape-stopped:cli:' + active.name,
+            stopMsg,
+            opts,
+            nowMs,
+          );
           return {
             state: 'no-candidate',
             active: active,
@@ -1888,17 +1901,18 @@ async function tickInner(ctx, opts, out) {
           pool.push(sole);
           unknownPicked = true;
         } else {
-          blockedReason = 'no readable target (' + sole.name + (hist.unreadable ? ' usage history unreadable' : ' seen at 100% in last 5h') + ')';
+          blockedReason =
+            'no readable target (' +
+            sole.name +
+            (hist.unreadable ? ' usage history unreadable' : ' seen at 100% in last 5h') +
+            ')';
         }
       }
       if (!pool.length) {
         let ownerNotified;
         if (h <= 0) {
           const msg =
-            'keyflip: CLI account ' +
-            active.name +
-            ' is at 100% with no readable target — staying on ' +
-            active.name;
+            'keyflip: CLI account ' + active.name + ' is at 100% with no readable target — staying on ' + active.name;
           const nRes = await notifyNoReadableTarget(ctx, 'no-readable-target:cli:' + active.name, msg, opts, nowMs);
           ownerNotified = !!nRes.sent;
         }
@@ -2208,7 +2222,14 @@ function acquireTickLock(ctx, opts) {
     try {
       raw = readLockRaw(lockPath);
     } catch {
-      return { acquired: false, pid: null, ageSeconds: null, startedAt: null, unknown: true, reason: 'lock read error' };
+      return {
+        acquired: false,
+        pid: null,
+        ageSeconds: null,
+        startedAt: null,
+        unknown: true,
+        reason: 'lock read error',
+      };
     }
     if (raw === null) continue;
     const info = parseTickLock(raw);
@@ -2275,12 +2296,26 @@ function acquireTickLock(ctx, opts) {
         continue;
       }
       if (nowMs - mtimeMs < 5000) {
-        return { acquired: false, pid: null, ageSeconds: null, startedAt: null, unknown: true, reason: 'corrupt or incomplete lock file' };
+        return {
+          acquired: false,
+          pid: null,
+          ageSeconds: null,
+          startedAt: null,
+          unknown: true,
+          reason: 'corrupt or incomplete lock file',
+        };
       }
       try {
         if (readLockRaw(lockPath) === raw) fs.rmSync(lockPath, { force: true });
       } catch {
-        return { acquired: false, pid: null, ageSeconds: null, startedAt: null, unknown: true, reason: 'lock reclaim failed' };
+        return {
+          acquired: false,
+          pid: null,
+          ageSeconds: null,
+          startedAt: null,
+          unknown: true,
+          reason: 'lock reclaim failed',
+        };
       }
     }
   }
@@ -2545,7 +2580,8 @@ async function superviseTickProcess(ctx, spec, opts) {
   const spawnFn = typeof opts.spawn === 'function' ? opts.spawn : spawn;
   const setT = typeof opts.setTimer === 'function' ? opts.setTimer : setTimeout;
   const clearT = typeof opts.clearTimer === 'function' ? opts.clearTimer : clearTimeout;
-  const graceMs = typeof opts.graceMs === 'number' && Number.isFinite(opts.graceMs) && opts.graceMs >= 0 ? opts.graceMs : 300;
+  const graceMs =
+    typeof opts.graceMs === 'number' && Number.isFinite(opts.graceMs) && opts.graceMs >= 0 ? opts.graceMs : 300;
   const childEnv = Object.assign({}, process.env, (spec && spec.env) || {}, {
     KEYFLIP_AUTOSWITCH_SUPERVISED: '1',
   });
