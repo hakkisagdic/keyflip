@@ -1665,6 +1665,7 @@ keyflip run --owner script:train --critical-lock ~/.local/state/train.lock -- ./
 keyflip run list --running              # owner, tool, label, pid, group, start, cwd, command, critical
 keyflip run status|logs|wait|stop <id>  # stop signals only the job's recorded process group
 keyflip run critical enter|leave        # inside a job ($KEYFLIP_JOB_ID): "do not cut me now"
+keyflip run heavy-wait enter|leave     # inside a job: waiting for a heavy slot, do not count me
 keyflip run orphans-at-risk --tool claude-desktop   # read-only: what dies if that app quits
 keyflip state --json                    # what is going on now (accounts, jobs, critical, pending switch)
 keyflip ledger query --since 2h --kind switch
@@ -1686,6 +1687,15 @@ keyflip ledger query --since 2h --kind switch
   its `--critical-lock` file exists and was made by its process tree (the pid in
   the lock, or created after the job started), or after `run critical enter`.
   `keyflip state` lists them, so an agent can see what a switch would cut.
+- A running job waiting for an external heavy slot can release its counted
+  `runner.maxJobs` place without restarting via
+  `keyflip run heavy-wait enter [<id>] [--pid <pid>]` (setting
+  `lightBy: "heavy-wait"` and admitting queued jobs) and restore it with
+  `leave` (or automatically when the waiter PID exits). Omitting `--pid`
+  defaults to `process.ppid`, which only works when invoked directly from the
+  long-lived waiting shell (not inside `$(...)`, a pipeline, or a non-`exec`
+  wrapper); scripts should pass `--pid $$`, and callers whose PID stays alive
+  after a signal must let `enter` finish before running `leave`.
 - The **ledger** (`ledger/YYYY-MM.jsonl`, 12 months kept) records job start,
   exit, stop and critical enter/leave, every switch step (request, wait, quit,
   swap, open, verify, fail), captures, renewals and autoswitch ticks. No token,
