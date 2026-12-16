@@ -78,6 +78,7 @@ const SUBCOMMANDS = [
   'list',
   'prio',
   'critical',
+  'heavy-wait',
   'orphans-at-risk',
   'serve',
   'install',
@@ -545,6 +546,57 @@ function countsAgainstCeiling(rec) {
   return !!rec && !rec.light && !rec.parentJob;
 }
 
+function hasHeavyWaits(rec) {
+  return !!(
+    rec &&
+    rec.heavyWaits &&
+    typeof rec.heavyWaits === 'object' &&
+    !Array.isArray(rec.heavyWaits) &&
+    Object.keys(rec.heavyWaits).length > 0
+  );
+}
+
+function parseHeavyWaitPid(raw) {
+  if (typeof raw === 'number') {
+    if (Number.isSafeInteger(raw) && raw > 1) return raw;
+  } else if (typeof raw === 'string' && raw.length <= 16 && /^[1-9][0-9]*$/.test(raw)) {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n) && n > 1) return n;
+  }
+  const shown = raw === undefined ? '' : String(raw).slice(0, 80);
+  throw new Error('invalid --pid: ' + shown);
+}
+
+function heavyWaitSinceOf(rec) {
+  if (!rec || rec.state !== 'running' || !hasHeavyWaits(rec)) return null;
+  let oldestMs = Infinity;
+  let oldestIso = null;
+  const keys = Object.keys(rec.heavyWaits);
+  for (let i = 0; i < keys.length; i++) {
+    const v = rec.heavyWaits[keys[i]];
+    if (typeof v !== 'string' || !v) continue;
+    const ms = Date.parse(v);
+    if (Number.isFinite(ms) && ms < oldestMs) {
+      oldestMs = ms;
+      oldestIso = v;
+    }
+  }
+  return oldestIso;
+}
+
+function isWaiterPidDead(pidNum, deps) {
+  if (deps && typeof deps.pidAlive === 'function') {
+    try {
+      const v = deps.pidAlive(pidNum);
+      // Only an explicit `false` proves the waiter is dead; unknown/null/undefined/throw keeps the wait.
+      return v === false;
+    } catch {
+      return false;
+    }
+  }
+  return !alive(pidNum);
+}
+
 function idleSettings(ctx) {
   let minutes = 15;
   let cpuSec = 2;
@@ -588,11 +640,11 @@ function reclassRunning(ctx, id, light, by, deps, opts) {
   let rec;
   try {
     rec = updateJob(ctx, id, function (r) {
-      // `run light` on a job the runner made light for idleness pins it: lightBy becomes manual, so a later CPU burst
-      // does not count it again.
-      const pinIdle = light && by === 'manual' && r.light && r.lightBy === 'idle';
-      if (r.state !== 'running' || (!!r.light === light && !pinIdle)) return r;
-      if (opts && opts.onlyIfIdleLight && r.lightBy !== 'idle') return r;
+      // `run light` on a job the runner made light for idleness or heavy-wait pins it: lightBy becomes manual,
+      // so a later CPU burst or heavy-wait leave does not count it again.
+      const pinAuto = light && by === 'manual' && r.light && (r.lightBy === 'idle' || r.lightBy === 'heavy-wait');
+      if (r.state !== 'running' || (!!r.light === light && !pinAuto)) return r;
+      if (opts && opts.onlyIfIdleLight && (r.lightBy !== 'idle' || hasHeavyWaits(r))) return r;
       r.light = light;
       r.lightBy = by;
       if (by === 'idle') flagIdleLight(r, deps);
@@ -647,9 +699,9 @@ async function checkIdle(ctx, state, opts) {
   for (let i = 0; i < running.length; i++) {
     const rec = running[i];
     activeIds[rec.id] = true;
-    // Only an automatic idle classification may be reversed automatically. --light, a pattern and a
-    // manual `run light` are explicit scheduling decisions; measuring them must never undo them.
-    if (rec.parentJob || (rec.light && rec.lightBy !== 'idle')) {
+    // Only an automatic idle classification may be reversed automatically. --light, a pattern, a heavy-wait
+    // and a manual `run light` are explicit or active states; measuring idleness must never undo them.
+    if (rec.parentJob || hasHeavyWaits(rec) || (rec.light && rec.lightBy !== 'idle')) {
       delete state.idle[rec.id];
       continue;
     }
@@ -1398,6 +1450,7 @@ function serve(ctx, opts) {
         // An adopted job's end is seen, not reported: without a readable exit file its exit status is unknown.
         if (r.state === 'exited' && r.exitCode === null && !r.signal) r.exitUnknown = true;
         r.endedAt = new Date().toISOString();
+        delete r.heavyWaits;
         if (extra && extra.error) r.error = extra.error;
         rec = r;
         return r;
@@ -1682,6 +1735,34 @@ function serve(ctx, opts) {
       });
   }
 
+  function watchHeavyWaits() {
+    const seen = Object.create(null);
+    const ids = Object.keys(children).concat(Object.keys(adopted));
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (seen[id]) continue;
+      seen[id] = true;
+      const r = readJobLive(ctx, id);
+      if (!r || r.state !== 'running' || !hasHeavyWaits(r)) continue;
+      const keys = Object.keys(r.heavyWaits);
+      for (let j = 0; j < keys.length; j++) {
+        let pidNum;
+        try {
+          pidNum = parseHeavyWaitPid(keys[j]);
+        } catch {
+          continue;
+        }
+        if (!isWaiterPidDead(pidNum, opts.deps)) continue;
+        try {
+          heavyWait(ctx, id, false, pidNum, opts.deps);
+        } catch {
+          // Concurrent job exit or transient lock error must not abort cleanup of remaining tracked jobs.
+          break;
+        }
+      }
+    }
+  }
+
   // Re-adopt: a job still alive from an earlier runner keeps running and stays tracked; one that died
   // while no runner was up is closed as lost (its exit code is gone with its parent).
   const lost = [];
@@ -1821,6 +1902,7 @@ function serve(ctx, opts) {
       maybeCheckIdle();
       if (!isSlow) return;
       watchCritical();
+      watchHeavyWaits();
       maybeArchive();
       maybeCheckFlags();
     };
@@ -2167,6 +2249,7 @@ function withCritical(rec, deps) {
     priorityReason: rec.priorityReason ? redact(String(rec.priorityReason)) : null,
     parentJob: rec.parentJob || null,
     waitingSince: rec.waitingSince || null,
+    heavyWaitSince: heavyWaitSinceOf(rec),
     orphanIdleSince: rec.orphanIdleSince || null,
     orphanStopAt: rec.orphanStopAt || null,
     flags: rec.flags && typeof rec.flags === 'object' ? Object.assign({}, rec.flags) : {},
@@ -2361,6 +2444,7 @@ async function stop(ctx, id, opts, deps) {
       r.state = 'exited';
       r.signal = result === 'killed' ? 'SIGKILL' : signal;
       r.endedAt = new Date(closeAtMs).toISOString();
+      delete r.heavyWaits;
       closed = r;
       return r;
     });
@@ -3300,6 +3384,79 @@ function critical(ctx, id, enter) {
   return rec;
 }
 
+// `heavy-wait enter|leave` — a waiter inside a running job is blocked on an external heavy slot and
+// should not hold one of the runner's counted places until it gets the slot (or dies).
+function heavyWait(ctx, id, enter, pid, deps) {
+  checkId(id);
+  const pidNum = parseHeavyWaitPid(pid);
+  const pidKey = String(pidNum);
+  const isEnter = !!enter;
+  const nowMs = nowMsOf(deps);
+  let result = 'unchanged';
+  let classChanged = false;
+  const rec = updateJob(ctx, id, function (r) {
+    if (r.state !== 'running') {
+      throw new Error('job ' + id + ' is not running (' + r.state + ')');
+    }
+    const map =
+      r.heavyWaits && typeof r.heavyWaits === 'object' && !Array.isArray(r.heavyWaits)
+        ? Object.assign({}, r.heavyWaits)
+        : {};
+    const wasEmpty = Object.keys(map).length === 0;
+    if (isEnter) {
+      if (!Object.prototype.hasOwnProperty.call(map, pidKey)) {
+        map[pidKey] = new Date(nowMs).toISOString();
+      }
+      r.heavyWaits = map;
+      if (wasEmpty && !r.light && !r.parentJob) {
+        r.light = true;
+        r.lightBy = 'heavy-wait';
+        result = 'light';
+        classChanged = true;
+      } else {
+        result = 'unchanged';
+      }
+    } else {
+      if (!Object.prototype.hasOwnProperty.call(map, pidKey)) {
+        result = 'not-waiting';
+        return r;
+      }
+      delete map[pidKey];
+      if (Object.keys(map).length === 0) {
+        delete r.heavyWaits;
+        if (r.lightBy === 'heavy-wait') {
+          const wasLight = !!r.light;
+          r.light = false;
+          r.lightBy = null;
+          if (wasLight) {
+            result = 'counted';
+            classChanged = true;
+          } else {
+            result = 'unchanged';
+          }
+        } else {
+          result = 'unchanged';
+        }
+      } else {
+        r.heavyWaits = map;
+        result = 'unchanged';
+      }
+    }
+    return r;
+  });
+  if (!rec) {
+    const archived = readJob(ctx, id);
+    if (archived) {
+      throw new Error('job ' + id + ' is not running (' + archived.state + ')');
+    }
+    throw new Error('no such job: ' + id);
+  }
+  if (classChanged) {
+    ledgerJob(ctx, 'job.class', rec, { result: result, reason: 'heavy-wait' }, optsForLedger(deps));
+  }
+  return { record: rec, result: result };
+}
+
 function prio(ctx, id, priority, opts) {
   opts = opts || {};
   checkId(id);
@@ -3629,6 +3786,7 @@ export {
   stop,
   prio,
   critical,
+  heavyWait,
   orphansAtRisk,
   buildPlist,
   install,

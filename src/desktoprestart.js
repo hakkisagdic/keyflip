@@ -747,6 +747,55 @@ function desktopAccountNow(ctx) {
   }
 }
 
+// Read the app account at most once per tick, caching null and caught errors via `done`.
+function desktopAccountOnce(ctx, deps) {
+  let done = false;
+  let value = null;
+  return function () {
+    if (done) return value;
+    done = true;
+    try {
+      const raw =
+        deps && deps.desktopAccount
+          ? deps.desktopAccount(ctx)
+          : ctx.platform === 'darwin' && !testMode()
+            ? desktopAccountNow(ctx)
+            : null;
+      value = typeof raw === 'string' && raw.length > 0 ? raw : null;
+    } catch {
+      value = null;
+    }
+    return value;
+  };
+}
+
+// Drop any `account` action whose target Desktop is already signed into.
+// Re-reads PENDING_FILE before mutating it so a concurrent request() written while the
+// account read ran is never erased. -> { rec: object|null, dropped: boolean, replaced?: boolean }
+function dropAlreadyOnTarget(ctx, rec, onDesktop) {
+  if (!onDesktop || !rec || !Array.isArray(rec.actions)) return { rec: rec, dropped: false };
+  const matches = function (a) {
+    return !!(a && a.kind === 'account' && a.target === onDesktop);
+  };
+  if (!rec.actions.some(matches)) return { rec: rec, dropped: false };
+  const live = readPending(ctx);
+  if (!live || !Array.isArray(live.actions)) return { rec: null, dropped: false };
+  const rest = live.actions.filter(function (a) {
+    return !matches(a);
+  });
+  if (rest.length === live.actions.length) {
+    return { rec: null, dropped: false, replaced: true };
+  }
+  if (!rest.length) {
+    clearPending(ctx);
+    _log.log('desktop: already on ' + onDesktop + ' — no restart needed');
+    return { rec: null, dropped: true };
+  }
+  const next = Object.assign({}, live, { actions: rest, notified: false });
+  writePending(ctx, next);
+  return { rec: next, dropped: false };
+}
+
 // A pending record is a promise to make Desktop follow the CLI. Before acting on it, migrate any
 // legacy gateway-* action FIRST (restoring Desktop first-party config before expiry could ever
 // drop the record), then check expiry and retarget `account` actions. -> rec | null.
@@ -882,6 +931,8 @@ function mapAgentOutcome(out, rec) {
 async function processPendingAgent(ctx, deps) {
   deps = deps || {};
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
+  const once = desktopAccountOnce(ctx, deps);
+  const autoDeps = Object.assign({}, deps, { desktopAccount: once });
   migratePendingGateway(ctx, { isRunning: deps.isRunning || deps.isDesktopRunning, run: deps.run });
   const openFlows = _journal.listOpen(ctx);
   let rec = readPending(ctx);
@@ -892,7 +943,7 @@ async function processPendingAgent(ctx, deps) {
   }
   // A flow already under way is never cut short here; only a request that has not started is checked.
   if (rec && !openFlows.length) {
-    rec = dropRefusedAuto(ctx, rec, deps, now);
+    rec = dropRefusedAuto(ctx, rec, autoDeps, now);
     if (!rec) dropped = true;
   }
   if (!openFlows.length && !rec) return dropped ? { state: 'none', dropped: true } : { state: 'none' };
@@ -928,7 +979,7 @@ async function processPendingAgent(ctx, deps) {
   const customKinds = Boolean(deps.kinds && deps.kinds !== KINDS);
 
   if (!openFlows.length && rec) {
-    const what = describe(rec);
+    let what = describe(rec);
     if (!isRunning()) {
       for (let i = 0; i < rec.actions.length; i++) {
         const a = rec.actions[i];
@@ -949,6 +1000,10 @@ async function processPendingAgent(ctx, deps) {
       return { state: 'applied' };
     }
     if (!enabled) {
+      const checked = dropAlreadyOnTarget(ctx, rec, once());
+      if (!checked.rec) return checked.dropped ? { state: 'none', dropped: true } : { state: 'none' };
+      rec = checked.rec;
+      what = describe(rec);
       if (!rec.notified) {
         await notify(
           'desktop-restart',
@@ -1142,12 +1197,14 @@ async function processPending(ctx, deps) {
     return processPendingAgent(ctx, deps);
   }
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
+  const once = desktopAccountOnce(ctx, deps);
+  const autoDeps = Object.assign({}, deps, { desktopAccount: once });
   migratePendingGateway(ctx, { isRunning: deps.isRunning || deps.isDesktopRunning, run: deps.run });
   let rec = readPending(ctx);
   if (!rec) return { state: 'none' };
   rec = revalidate(ctx, rec, deps, now);
   if (!rec) return { state: 'none', dropped: true };
-  rec = dropRefusedAuto(ctx, rec, deps, now);
+  rec = dropRefusedAuto(ctx, rec, autoDeps, now);
   if (!rec) return { state: 'none', dropped: true };
   const enabled = deps.enabled !== undefined ? deps.enabled : cfg(ctx, 'desktop.autoRestart', true);
   // Live process view (macOS, not under test): the main app vs keyflip clones of it.
@@ -1178,7 +1235,7 @@ async function processPending(ctx, deps) {
       return defaultNotify(ctx, event, message, { run: deps.run });
     };
   const kinds = deps.kinds || KINDS;
-  const what = describe(rec);
+  let what = describe(rec);
   // Every action, in order; the first failure stops the rest (a half-applied state is reported).
   async function apply() {
     for (let i = 0; i < rec.actions.length; i++) {
@@ -1207,6 +1264,11 @@ async function processPending(ctx, deps) {
     _log.log('desktop: ' + what + ' (app was closed, no restart needed)');
     return { state: 'applied' };
   }
+  const onDesktop = once();
+  const checked = dropAlreadyOnTarget(ctx, rec, onDesktop);
+  if (!checked.rec) return checked.dropped ? { state: 'none', dropped: true } : { state: 'none' };
+  rec = checked.rec;
+  what = describe(rec);
   if (!enabled) {
     if (!rec.notified) {
       await notify('desktop-restart', 'Claude Desktop needs a restart to ' + what + ' (auto-restart is off).');
@@ -1275,27 +1337,6 @@ async function processPending(ctx, deps) {
   // turn a busy verdict into "restart anyway"; keep the ids it saw for the resume record.
   const interruptedIds = interruptedSessionIds(d);
 
-  // Already where it should be (a manual switch moved the app too): no restart for that action.
-  const onDesktop = deps.desktopAccount
-    ? deps.desktopAccount(ctx)
-    : ctx.platform === 'darwin' && !testMode()
-      ? desktopAccountNow(ctx)
-      : null;
-  if (onDesktop) {
-    const rest = rec.actions.filter(function (a) {
-      return !(a.kind === 'account' && a.target === onDesktop);
-    });
-    if (rest.length !== rec.actions.length) {
-      if (!rest.length) {
-        clearPending(ctx);
-        _log.log('desktop: already on ' + onDesktop + ' — no restart needed');
-        return { state: 'none', dropped: true };
-      }
-      rec = Object.assign({}, rec, { actions: rest });
-      writePending(ctx, rec);
-    }
-  }
-  const what2 = describe(rec);
   // The switch gate: a keyflip run job of Claude Desktop in a critical section holds the quit (bounded by
   // desktop.criticalWaitSeconds); a timeout drops the request with nothing changed.
   const gate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
@@ -1316,13 +1357,13 @@ async function processPending(ctx, deps) {
     }
     if (g.state === 'timeout') {
       clearPending(ctx);
-      await notify('desktop-restart', 'Claude Desktop was not restarted to ' + what2 + ': ' + g.reason + '.');
+      await notify('desktop-restart', 'Claude Desktop was not restarted to ' + what + ': ' + g.reason + '.');
       return { state: 'critical-timeout', reason: g.reason, blocker: g.blocker };
     }
     gate.recordQuit(ctx, gateMeta, g.check ? g.check.atRisk : [], { nowMs: now });
     gateState = Object.assign({}, g.gate, { owners: gate.mergeOwners(g.gate.owners, gate.cutOwners(g.check)) });
   }
-  await notify('desktop-restart', 'Restarting Claude Desktop to ' + what2 + '.');
+  await notify('desktop-restart', 'Restarting Claude Desktop to ' + what + '.');
   const quitRes = await quit();
   const waitMs = deps.waitMs !== undefined ? deps.waitMs : 20000;
   const pollMs = deps.pollMs !== undefined ? deps.pollMs : 500;
@@ -1345,7 +1386,7 @@ async function processPending(ctx, deps) {
       'Claude Desktop did not quit' +
         (quitRes && typeof quitRes === 'object' && quitRes.message ? ' (' + quitRes.message + ')' : '') +
         ' — ' +
-        what2 +
+        what +
         ' is still pending (next try in 30 min). Quit it with Cmd+Q to apply now.',
     );
     return { state: 'quit-failed', pending: failed };
@@ -1362,13 +1403,13 @@ async function processPending(ctx, deps) {
   if (a && a.ok === false) {
     await notify(
       'desktop-restart',
-      'Claude Desktop restarted, but could not ' + what2 + ': ' + (a.reason || 'failed') + '.',
+      'Claude Desktop restarted, but could not ' + what + ': ' + (a.reason || 'failed') + '.',
     );
     clearPending(ctx); // retrying a failing apply every tick would restart the app every tick
     return { state: 'apply-failed', reason: a.reason || 'apply failed' };
   }
   clearPending(ctx);
-  _log.log('desktop: restarted to ' + what2 + ' (idle: ' + d.reason + ')');
+  _log.log('desktop: restarted to ' + what + ' (idle: ' + d.reason + ')');
   if (acct0 && !_desktophold.isAutomatic(acct0))
     _desktophold.recordManual(ctx, acct0.target, { nowMs: now, by: acct0.reason || 'manual' });
   writeResumeRecord(

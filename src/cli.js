@@ -154,6 +154,7 @@ import * as _settingsmod from './settings.js';
 import * as _apicredits from './apicredits.js';
 import * as _recall from './recall.js';
 import * as _llm from './llm.js';
+import * as _keyfile from './keyfile.js';
 import * as _leakscan from './leakscan.js';
 import * as _secretpolicy from './secretpolicy.js';
 import * as _chains from './chains.js';
@@ -203,20 +204,46 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 let style = _styleModule.make(process.stdout); // may be re-made in main() once config ui.color is known
 
+// H3 + FAB-5439: the message of the auto-version commit. Closed set: the command and at most two
+// positional words that stand BEFORE the first flag, each a plain identifier of at most 64
+// characters. A flag's value (a URL, a path, a key pasted where a path belongs) never reaches the
+// history, and any other word is left out instead of being guessed at.
+const VCS_WORD = /^[A-Za-z0-9][A-Za-z0-9._@+:-]{0,63}$/;
+function vcsLabel(cmd, rest) {
+  const words = [];
+  const head = typeof cmd === 'string' && VCS_WORD.test(cmd) ? cmd : '';
+  if (!head) return 'update';
+  words.push(head);
+  const args = Array.isArray(rest) ? rest : [];
+  for (let i = 0; i < args.length && words.length < 3; i++) {
+    const a = args[i];
+    if (typeof a !== 'string' || !a || a[0] === '-') break;
+    if (!VCS_WORD.test(a)) break;
+    words.push(a);
+  }
+  return words.join(' ');
+}
+
 // Serialize every mutation across processes (double-fired alias, launcher app
 // racing a terminal, two menus) so a switch can never interleave with another.
 async function withLock(ctx, fn, resource) {
   const l = await lock.acquire(ctx.configDir, resource ? { resource: resource } : undefined);
   let ok = false;
+  // A command refuses through fail() (exit code set, no throw). FAB-5439: a refused command writes
+  // no history, so the exit code is watched for THIS call only and the caller's own is kept.
+  const exitBefore = process.exitCode;
+  process.exitCode = undefined;
   try {
     const r = await fn();
     ok = true;
     return r;
   } finally {
+    const refused = !!process.exitCode;
+    if (!refused) process.exitCode = exitBefore;
     l.release();
     // H3: version every successful mutation (best-effort, secrets git-ignored). Single
     // funnel point — the command label is stashed on ctx by main().
-    if (ok) {
+    if (ok && !refused) {
       try {
         _vcs.autoCommit(ctx, ctx._vcsLabel || resource || 'update');
       } catch (e) {
@@ -298,7 +325,7 @@ function usage() {
   print('                                 skips that, and --rollback-on-fail puts the previous account back)');
   print('  keyflip next [--strategy best|next-available|soonest-reset]');
   print('                                 rotate to the next account — or pick by remaining quota');
-  print('  keyflip provider add <id|name> [--base-url <url>] [--key-file <f|->]');
+  print('  keyflip provider add <id|name> [--base-url <url>] [--key-file <f|-> | --key-file-ref <path>]');
   print('                                 save a 3rd-party endpoint; a catalog id (zai, kimi, deepseek,');
   print('                                 openrouter, ollama…) needs only the key — bare add = picker');
   print('  keyflip provider catalog       the preset endpoints (id, URL, models, docs)');
@@ -4296,11 +4323,16 @@ function cmdConfig(ctx, rest) {
       } catch (e) {
         return fail(e.message);
       }
+      // A key-file PATH: say whether the file passes the checks (opened and stat'ed, never read).
+      const kf = key === 'llm.key_file' && val ? _keyfile.check(val) : null;
       if (JSON_MODE) {
-        jsonOut({ set: { key: key, value: val } });
+        const out = { key: key, value: val };
+        if (kf) Object.assign(out, { usable: kf.ok, reason: kf.ok ? null : kf.reason });
+        jsonOut({ set: out });
         return;
       }
       print(style.ok('✅') + ' ' + key + ' = ' + JSON.stringify(val));
+      if (kf) print(kf.ok ? style.ok('✓') + ' usable' : style.warn('·') + ' not usable: ' + kf.message);
       return;
     }
     case 'unset': {
@@ -4714,15 +4746,22 @@ async function cmdProviderAdd(ctx, rest) {
   if (!baseUrl && preset) baseUrl = preset.baseUrl;
   if (!name || !baseUrl)
     return fail(
-      'usage: keyflip provider add <name> --base-url <url> [--auth-scheme bearer|api-key] [--model default=… --model haiku=…] [--endpoint <url>]… [--key-file <file|->]',
+      'usage: keyflip provider add <name> --base-url <url> [--auth-scheme bearer|api-key] [--model default=… --model haiku=…] [--endpoint <url>]… [--key-file <file|-> | --key-file-ref <path>]',
     );
   if (!/^https?:\/\//.test(baseUrl)) return fail('--base-url must be an http(s) URL');
   const asi = rest.indexOf('--auth-scheme');
   const authScheme = asi !== -1 ? rest[asi + 1] : preset ? preset.authScheme : 'bearer';
-  // The API key is a secret: read it from a file/stdin (never argv, never `ps`).
+  // The API key is a secret: read it from a file/stdin (never argv, never `ps`). --key-file-ref
+  // stores only the PATH of a 0600 key file, read at every call (FAB-5439) — never a copy.
   let key = null;
   const kfi = rest.indexOf('--key-file');
-  if (kfi !== -1 && rest[kfi + 1]) {
+  const kri = rest.indexOf('--key-file-ref');
+  const keyFileRef = kri !== -1 ? rest[kri + 1] || '' : null;
+  if (keyFileRef !== null) {
+    if (!keyFileRef || keyFileRef.indexOf('--') === 0) return fail('usage: --key-file-ref <path of a 0600 key file>');
+    if (kfi !== -1)
+      return fail('give either --key-file (store a key) or --key-file-ref (point at a key file), not both');
+  } else if (kfi !== -1 && rest[kfi + 1]) {
     try {
       key = (rest[kfi + 1] === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(rest[kfi + 1], 'utf8')).trim();
     } catch (e) {
@@ -4732,16 +4771,33 @@ async function cmdProviderAdd(ctx, rest) {
     key = (await promptHidden('API key for ' + name + ' (leave blank for none): ')).trim() || null;
   }
   const models = Object.assign({}, preset ? preset.models : {}, parseModels(rest));
-  const meta = provider.add(ctx, name, {
-    baseUrl: baseUrl,
-    authScheme: authScheme,
-    compat: preset ? preset.compat : 'anthropic',
-    key: key,
-    models: models,
-    endpointCandidates: collectFlagValues(rest, '--endpoint'),
-  });
+  let meta;
+  try {
+    meta = provider.add(ctx, name, {
+      baseUrl: baseUrl,
+      authScheme: authScheme,
+      compat: preset ? preset.compat : 'anthropic',
+      key: key,
+      keyFileRef: keyFileRef,
+      models: models,
+      endpointCandidates: collectFlagValues(rest, '--endpoint'),
+    });
+  } catch (e) {
+    return fail(e.message);
+  }
   logmod.log('provider add ' + name);
-  print(style.ok('✅') + " saved provider '" + name + "' -> " + meta.baseUrl + (key ? '' : '  (no key stored)'));
+  print(
+    style.ok('✅') +
+      " saved provider '" +
+      name +
+      "' -> " +
+      meta.baseUrl +
+      (meta.keyFileRef ? '  (key read from ' + meta.keyFileRef + ' at every call)' : key ? '' : '  (no key stored)'),
+  );
+  if (meta.keyFileRef) {
+    const kf = _keyfile.check(meta.keyFileRef);
+    print(kf.ok ? style.ok('✓') + ' key file usable' : style.warn('·') + ' key file not usable: ' + kf.message);
+  }
   if (meta.compat === 'openai')
     print(
       style.warn('⚠') +
@@ -4867,12 +4923,19 @@ function cmdProviderList(ctx) {
     jsonOut({
       providers: names.map(function (n) {
         const m = provider.read(ctx, n);
-        return {
+        const row = {
           name: n,
           baseUrl: m && m.baseUrl,
           compat: (m && m.compat) || 'anthropic',
           active: !!(active && active.name === n),
         };
+        if (m && m.keyFileRef) {
+          const kf = _keyfile.check(m.keyFileRef);
+          row.keyFileRef = m.keyFileRef;
+          row.keyFileUsable = kf.ok;
+          if (!kf.ok) row.keyFileReason = kf.reason;
+        }
+        return row;
       }),
       active: active ? active.name : null,
     });
@@ -4892,11 +4955,18 @@ function cmdProviderList(ctx) {
         '   ' +
         (m ? m.baseUrl : '?') +
         (m && m.compat === 'openai' ? style.dim('  (OpenAI API — Claude Code needs a shim)') : '') +
+        (m && m.keyFileRef ? style.dim('  key file ' + m.keyFileRef + keyFileState(m.keyFileRef)) : '') +
         (active && active.name === n ? '   ← active' : ''),
     );
   });
   print('');
   print('Active endpoint: ' + (active ? active.name : 'official (your Anthropic subscription / OAuth login)'));
+}
+
+// ' (usable)' or ' (not usable: <reason>)' for a key-file path; the file is never read here.
+function keyFileState(p) {
+  const kf = _keyfile.check(p);
+  return kf.ok ? ' (usable)' : ' (not usable: ' + kf.reason + ')';
 }
 
 async function cmdProviderUse(ctx, name) {
@@ -4918,7 +4988,12 @@ async function cmdProviderUse(ctx, name) {
         ' speaks the OpenAI chat API — Claude Code expects the Anthropic Messages API.' +
         ' Only use it with an Anthropic-compatible gateway on that URL.',
     );
-  const r = provider.use(ctx, name);
+  let r;
+  try {
+    r = provider.use(ctx, name);
+  } catch (e) {
+    return fail(e.message);
+  }
   logmod.log('provider -> ' + name);
   print(style.ok('✅') + ' Claude Code now uses provider: ' + name + '  (' + r.baseUrl + '). No restart needed.');
   jsonOut({ provider: name, baseUrl: r.baseUrl });
@@ -8730,7 +8805,8 @@ async function cmdDreamSchedule(ctx, rest) {
 // SECURITY: an endpoint key is never stored. `llm.key_env` holds the NAME of an env var, and the
 // value is read from the process environment only when a request is made. The state directory is a
 // git repo; a key written there is a key pushed.
-const LLM_KEYS = ['llm.provider', 'llm.model', 'llm.base_url', 'llm.key_env'];
+// `llm.key_file` (FAB-5439) holds the PATH of a 0600 key file, read at every request, never the key.
+const LLM_KEYS = ['llm.provider', 'llm.model', 'llm.base_url', 'llm.key_env', 'llm.key_file'];
 function cmdLlm(ctx, rest) {
   const llm = _llm;
   const sub = rest[0] && rest[0].slice(0, 2) !== '--' ? rest[0] : 'status';
@@ -8748,9 +8824,11 @@ function cmdLlm(ctx, rest) {
     if (b !== undefined) want.push(['llm.base_url', b]);
     const k = flag('--key-env');
     if (k !== undefined) want.push(['llm.key_env', k]);
+    const kf = flag('--key-file');
+    if (kf !== undefined) want.push(['llm.key_file', kf]);
     if (!want.length)
       return fail(
-        'usage: keyflip llm set [--provider claude|ollama|openai] [--model NAME] [--base-url URL] [--key-env VAR_NAME]',
+        'usage: keyflip llm set [--provider claude|ollama|openai] [--model NAME] [--base-url URL] [--key-env VAR_NAME] [--key-file PATH]',
       );
     const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;
     for (let i = 0; i < want.length; i++) {
@@ -8768,7 +8846,16 @@ function cmdLlm(ctx, rest) {
     }
     const prov = llm.resolve(ctx);
     print(style.ok('✅') + ' chores now run via ' + style.bold(prov.display) + ' — ' + style.dim(prov.cost) + '.');
-    if (prov.needsKey) {
+    const kfc = prov.keyFile ? _keyfile.check(prov.keyFile) : null;
+    if (prov.needsKey && kfc) {
+      print(
+        (kfc.ok ? style.ok('✓') : style.warn('·')) +
+          ' ' +
+          (kfc.ok
+            ? 'key file ' + prov.keyFile + ' is usable (read at every request, never stored)'
+            : 'key file not usable: ' + kfc.message),
+      );
+    } else if (prov.needsKey) {
       const set = !!process.env[prov.keyEnv];
       print(
         (set ? style.ok('✓') : style.warn('·')) +
@@ -8788,6 +8875,8 @@ function cmdLlm(ctx, rest) {
         model: prov.model || null,
         base_url: prov.baseUrl || null,
         key_env: prov.keyEnv || null,
+        key_file: prov.keyFile || null,
+        key_file_usable: kfc ? kfc.ok : null,
         cost: prov.cost,
       },
     });
@@ -8859,7 +8948,16 @@ function cmdLlm(ctx, rest) {
         : ' ' + style.warn('(not usable: ' + (gate.ok ? 'claude -p not on PATH' : gate.reason) + ')')),
   );
   print('  cost:     ' + style.dim(prov.cost));
-  if (prov.needsKey) {
+  const kfs = prov.keyFile ? _keyfile.check(prov.keyFile) : null;
+  if (prov.needsKey && kfs) {
+    print(
+      '  key:      file ' +
+        prov.keyFile +
+        (kfs.ok ? ' (usable)' : ' (NOT usable: ' + kfs.reason + ')') +
+        ' ' +
+        style.dim('— read at every request; keyflip stores the PATH only'),
+    );
+  } else if (prov.needsKey) {
     const present = prov.keyEnv && process.env[prov.keyEnv] ? ' (present)' : ' (NOT SET in this shell)';
     print(
       '  key:      ' +
@@ -8883,7 +8981,8 @@ function cmdLlm(ctx, rest) {
       model: prov.model || null,
       base_url: prov.baseUrl || null,
       key_env: prov.keyEnv || null,
-      key_present: prov.needsKey ? !!process.env[prov.keyEnv] : null,
+      key_file: prov.keyFile || null,
+      key_present: prov.needsKey ? (kfs ? kfs.ok : !!process.env[prov.keyEnv]) : null,
       needs_key: !!prov.needsKey,
       usable: usable,
       reason: gate.ok ? null : gate.reason,
@@ -21313,17 +21412,8 @@ async function main(argv, injectedCtx) {
     /* keep the default style */
   }
   logmod.init(ctx.configDir, debug);
-  // H3: a descriptive label for the auto-version commit (argv holds no secrets by rule).
-  ctx._vcsLabel =
-    [cmd]
-      .concat(
-        rest
-          .filter(function (a) {
-            return a && a[0] !== '-';
-          })
-          .slice(0, 2),
-      )
-      .join(' ') || 'update';
+  // H3: a descriptive label for the auto-version commit.
+  ctx._vcsLabel = vcsLabel(cmd, rest);
   const helpOnly = ownHelpRequested(cmd, rest);
   if (!helpOnly) {
     try {
@@ -22455,4 +22545,5 @@ export {
   waitForQuit,
   convWatchLockWaitMinutes,
   convWatchTick,
+  vcsLabel,
 };

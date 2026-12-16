@@ -68,6 +68,42 @@ function opts(over) {
   );
 }
 
+function fakeApp(over) {
+  over = over || {};
+  const log = [];
+  let running = over.running !== false;
+  return {
+    log: log,
+    deps: {
+      isRunning: () => running,
+      quit: () => {
+        log.push('quit');
+        running = false;
+      },
+      open: () => {
+        log.push('open');
+        running = true;
+      },
+      notify: async (_event, msg) => {
+        log.push('notify:' + msg);
+      },
+      detector: {
+        name: 'fake',
+        check: () => (over.busy ? { busy: true, reason: over.busy } : { busy: false, reason: 'idle' }),
+      },
+      kinds: {
+        account: (_ctx, target) => {
+          log.push('apply:account:' + target + ':' + (running ? 'RUNNING' : 'closed'));
+          return { ok: true };
+        },
+      },
+      ui: null,
+      waitMs: 30,
+      pollMs: 5,
+    },
+  };
+}
+
 test('app account at 100%, CLI at 5%: a pending desktop switch to the best other profile, CLI untouched', async function (t) {
   const ctx = accounts(t, 'a'); // CLI on a (5%), app on b (100%)
   const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
@@ -210,6 +246,164 @@ test('a request raised at 99% is marked exhausted once the app account reaches 1
   assert.strictEqual(after.since, before.since, 'the wait is not restarted');
 });
 
+test('a switch already in its journaled flow is marked exhausted once the app account reaches 100% (FAB-5034)', async function (t) {
+  const ctx = accounts(t, 'a');
+  const r1 = await autosw.tick(ctx, opts({ nowMs: 1, fetch: usageFetch({ TA: 5, TB: 96, TC: 20 }) }));
+  assert.strictEqual(r1.desktop.state, 'requested');
+  const before = dr.readPending(ctx);
+  assert.ok(!before.actions[0].exhausted, '96 % is not exhausted');
+
+  const j = journal.open(ctx, { target: 'a', nowMs: 1 });
+  journal.advance(ctx, j.id, 'turn_edge', {
+    status: 'waiting',
+    nextStep: 'turn_edge',
+    nowMs: 1,
+    turnWaitStartedAt: 1,
+  });
+
+  // Below 100% (99%), the open flow stays unmarked.
+  const r2 = await autosw.tick(ctx, opts({ nowMs: 2, fetch: usageFetch({ TA: 5, TB: 99, TC: 20 }) }));
+  assert.strictEqual(r2.desktop.state, 'requested');
+  assert.strictEqual(r2.desktop.inFlight, true);
+  assert.strictEqual(r2.desktop.target, 'a');
+  assert.ok(!dr.readPending(ctx).actions[0].exhausted, '99 % keeps exhausted unset');
+
+  // Unreadable usage (401) returns unknown and leaves the pending record untouched.
+  const r3a = await autosw.tick(ctx, opts({ nowMs: 3, fetch: usageFetch({ TA: 5, TC: 20 }) }));
+  assert.strictEqual(r3a.desktop.state, 'unknown');
+  assert.ok(!dr.readPending(ctx).actions[0].exhausted);
+  assert.strictEqual(dr.readPending(ctx).since, before.since);
+
+  // Fetch error/timeout returns unknown and leaves the pending record untouched.
+  const r3b = await autosw.tick(
+    ctx,
+    opts({
+      nowMs: 3,
+      fetch: async function () {
+        throw new Error('timeout');
+      },
+    }),
+  );
+  assert.strictEqual(r3b.desktop.state, 'unknown');
+  assert.ok(!dr.readPending(ctx).actions[0].exhausted);
+  assert.strictEqual(dr.readPending(ctx).since, before.since);
+
+  // Reaching 100% marks the pending action exhausted while keeping target, since, and open flow.
+  const r4 = await autosw.tick(ctx, opts({ nowMs: 4, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r4.desktop.state, 'requested');
+  assert.strictEqual(r4.desktop.inFlight, true);
+  assert.strictEqual(r4.desktop.target, 'a');
+  assert.match(r4.desktop.line, /switch to a in progress/);
+  const after = dr.readPending(ctx);
+  assert.strictEqual(after.actions[0].exhausted, true);
+  assert.strictEqual(after.actions[0].target, 'a');
+  assert.strictEqual(after.since, before.since);
+  assert.strictEqual(journal.listOpen(ctx).length, 1);
+
+  // A second 100% tick is idempotent and does not rewrite the pending file.
+  const pendingFile = path.join(ctx.configDir, dr.PENDING_FILE);
+  fs.utimesSync(pendingFile, new Date(1700000000000), new Date(1700000000000));
+  const mtimeBefore = fs.statSync(pendingFile).mtimeMs;
+  const rawBefore = fs.readFileSync(pendingFile, 'utf8');
+  const r5 = await autosw.tick(ctx, opts({ nowMs: 5, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r5.desktop.state, 'requested');
+  assert.strictEqual(r5.desktop.inFlight, true);
+  assert.strictEqual(journal.listOpen(ctx).length, 1);
+  assert.strictEqual(dr.readPending(ctx).actions[0].exhausted, true);
+  assert.strictEqual(fs.statSync(pendingFile).mtimeMs, mtimeBefore);
+  assert.strictEqual(fs.readFileSync(pendingFile, 'utf8'), rawBefore);
+
+  // Open flow with missing pending record returns requested/inFlight and creates no pending file.
+  dr.clearPending(ctx);
+  assert.strictEqual(dr.readPending(ctx), null);
+  const r6 = await autosw.tick(ctx, opts({ nowMs: 6, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r6.desktop.state, 'requested');
+  assert.strictEqual(r6.desktop.inFlight, true);
+  assert.strictEqual(dr.readPending(ctx), null);
+
+  // Active-account-changed & full-target guards: a spent flow target or active account is not in pool.
+  const ctx2 = accounts(t, 'c');
+  const s1 = await autosw.tick(ctx2, opts({ nowMs: 1, fetch: usageFetch({ TA: 5, TB: 96, TC: 20 }) }));
+  assert.strictEqual(s1.desktop.state, 'requested');
+  const j2 = journal.open(ctx2, { target: 'a', nowMs: 1 });
+  journal.advance(ctx2, j2.id, 'turn_edge', {
+    status: 'waiting',
+    nextStep: 'turn_edge',
+    nowMs: 1,
+    turnWaitStartedAt: 1,
+  });
+  const sMoved = await autosw.tick(
+    ctx2,
+    opts({
+      nowMs: 2,
+      desktopAccount: () => 'a',
+      fetch: usageFetch({ TA: 100, TB: 100, TC: 100 }),
+    }),
+  );
+  assert.strictEqual(sMoved.desktop.state, 'no-target');
+  assert.ok(!dr.readPending(ctx2).actions[0].exhausted);
+  const sFullTarget = await autosw.tick(ctx2, opts({ nowMs: 3, fetch: usageFetch({ TA: 100, TB: 100, TC: 20 }) }));
+  assert.strictEqual(sFullTarget.desktop.inFlight, undefined);
+  assert.strictEqual(sFullTarget.desktop.target, 'c');
+});
+
+test('chain: a flow opened at 96% gets the exhausted grace once the app account reaches 100%, and stays deferred without it (FAB-5034)', async function (t) {
+  const T = 10 * 3600 * 1000;
+
+  // Part A: app reaches 100% while the journaled flow is waiting at turn_edge.
+  const ctx = accounts(t, 'a');
+  const fa = fakeApp({ busy: 'Desktop Claude Code session(s) working: proj (busy)' });
+  const t1 = await autosw.tick(ctx, opts({ nowMs: T, fetch: usageFetch({ TA: 5, TB: 96, TC: 20 }) }));
+  assert.strictEqual(t1.desktop.state, 'requested');
+  assert.ok(!dr.readPending(ctx).actions[0].exhausted);
+
+  const p1 = await dr.processPending(ctx, Object.assign({}, fa.deps, { nowMs: T }));
+  assert.strictEqual(p1.state, 'deferred');
+  assert.match(p1.reason, /waiting at turn edge/);
+  assert.strictEqual(journal.listOpen(ctx).length, 1);
+  assert.strictEqual(fa.log.filter((l) => l === 'quit').length, 0);
+
+  const t2 = await autosw.tick(ctx, opts({ nowMs: T + 30 * 1000, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(t2.desktop.state, 'requested');
+  assert.strictEqual(t2.desktop.inFlight, true);
+  assert.strictEqual(dr.readPending(ctx).actions[0].exhausted, true);
+
+  const p2 = await dr.processPending(ctx, Object.assign({}, fa.deps, { nowMs: T + 60 * 1000 }));
+  assert.strictEqual(p2.state, 'deferred');
+  assert.match(p2.reason, /exhausted busy-session grace/);
+  assert.strictEqual(fa.log.filter((l) => l === 'quit').length, 0);
+
+  const p3 = await dr.processPending(ctx, Object.assign({}, fa.deps, { nowMs: T + 4 * 60 * 1000 }));
+  assert.strictEqual(p3.state, 'restarted');
+  assert.strictEqual(fa.log.filter((l) => l === 'quit').length, 1);
+  assert.strictEqual(dr.readPending(ctx), null);
+  assert.strictEqual(journal.listOpen(ctx).length, 0);
+
+  // Part B: control without a 100% tick (account stays at 96%).
+  const ctx2 = accounts(t, 'a');
+  const fa2 = fakeApp({ busy: 'Desktop Claude Code session(s) working: proj (busy)' });
+  const c1 = await autosw.tick(ctx2, opts({ nowMs: T, fetch: usageFetch({ TA: 5, TB: 96, TC: 20 }) }));
+  assert.strictEqual(c1.desktop.state, 'requested');
+
+  const cp1 = await dr.processPending(ctx2, Object.assign({}, fa2.deps, { nowMs: T }));
+  assert.strictEqual(cp1.state, 'deferred');
+  assert.match(cp1.reason, /waiting at turn edge/);
+
+  const c2 = await autosw.tick(ctx2, opts({ nowMs: T + 30 * 1000, fetch: usageFetch({ TA: 5, TB: 96, TC: 20 }) }));
+  assert.strictEqual(c2.desktop.state, 'requested');
+  assert.strictEqual(c2.desktop.inFlight, true);
+  assert.ok(!dr.readPending(ctx2).actions[0].exhausted);
+
+  const cp2 = await dr.processPending(ctx2, Object.assign({}, fa2.deps, { nowMs: T + 60 * 1000 }));
+  assert.strictEqual(cp2.state, 'deferred');
+  assert.match(cp2.reason, /waiting at turn edge/);
+
+  const cp3 = await dr.processPending(ctx2, Object.assign({}, fa2.deps, { nowMs: T + 270 * 1000 }));
+  assert.strictEqual(cp3.state, 'deferred');
+  assert.match(cp3.reason, /waiting at turn edge/);
+  assert.strictEqual(fa2.log.filter((l) => l === 'quit').length, 0);
+});
+
 test('100% used overrides the minimum switch interval; 99% still waits for it', async function (t) {
   const ctx = accounts(t, 'a');
   const j = journal.open(ctx, { target: 'a', nowMs: 1 });
@@ -230,6 +424,32 @@ test('100% used overrides the minimum switch interval; 99% still waits for it', 
   journal.close(ctx2, j2.id, 'completed', { nowMs: 1 });
   const nearly = await autosw.tick(ctx2, opts({ nowMs: 2, fetch: usageFetch({ TA: 5, TB: 99, TC: 20 }) }));
   assert.strictEqual(nearly.desktop.state, 'cooldown');
+  assert.strictEqual(dr.readPending(ctx2), null);
+});
+
+test('100% used still honours stopped and quit-failed guards hidden behind a newer completed flow (FAB-5033)', async function (t) {
+  const T = 10 * 3600 * 1000;
+
+  // Subcase 1: stopped behind completed
+  const ctx = accounts(t, 'a');
+  const j1 = journal.open(ctx, { target: 'a', nowMs: T - 2 * 3600 * 1000 });
+  journal.close(ctx, j1.id, 'stopped', { nowMs: T - 2 * 3600 * 1000 });
+  const j2 = journal.open(ctx, { target: 'a', nowMs: T - 3600 * 1000 });
+  journal.close(ctx, j2.id, 'completed', { nowMs: T - 3600 * 1000 });
+  const r = await autosw.tick(ctx, opts({ nowMs: T, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r.desktop.state, 'cooldown');
+  assert.match(r.desktop.reason, /stopped switch/);
+  assert.strictEqual(dr.readPending(ctx), null);
+
+  // Subcase 2: quit-failed behind completed
+  const ctx2 = accounts(t, 'a');
+  const q1 = journal.open(ctx2, { target: 'a', nowMs: T - 10 * 60 * 1000 });
+  journal.close(ctx2, q1.id, 'quit-failed', { nowMs: T - 10 * 60 * 1000 });
+  const q2 = journal.open(ctx2, { target: 'a', nowMs: T - 5 * 60 * 1000 });
+  journal.close(ctx2, q2.id, 'completed', { nowMs: T - 5 * 60 * 1000 });
+  const r2 = await autosw.tick(ctx2, opts({ nowMs: T, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r2.desktop.state, 'cooldown');
+  assert.match(r2.desktop.reason, /did not quit last time/);
   assert.strictEqual(dr.readPending(ctx2), null);
 });
 

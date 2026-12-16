@@ -576,3 +576,326 @@ test('request() keeps only the known source marker on an action', function () {
   dr.request(ctx, { kind: 'account', target: 'c', source: 'desktop-quota' });
   assert.strictEqual(dr.readPending(ctx).actions[0].source, 'desktop-quota');
 });
+
+test('FAB-5063 K1/K2: busy app already on target drops pending without notice; busy app on another account still defers with one notice', async function () {
+  const ctx1 = makeCtx();
+  const a1 = app({ busy: 'session working' });
+  dr.request(ctx1, { kind: 'account', target: 'b' });
+  const deps1 = Object.assign({}, a1.deps, { currentCli: () => 'b', desktopAccount: () => 'a' });
+  const d1 = await dr.processPending(ctx1, deps1);
+  const d2 = await dr.processPending(ctx1, deps1);
+  assert.strictEqual(d1.state, 'deferred');
+  assert.strictEqual(d2.state, 'deferred');
+  const notices1 = a1.log.filter((l) => l.startsWith('notify:'));
+  assert.strictEqual(notices1.length, 1);
+  assert.match(notices1[0], /as soon as it is idle/);
+  assert.ok(!a1.log.includes('quit'));
+  assert.ok(dr.readPending(ctx1));
+
+  const ctx2 = makeCtx();
+  const a2 = app({ busy: 'session working' });
+  dr.request(ctx2, { kind: 'account', target: 'b' });
+  const r = await dr.processPending(ctx2, Object.assign({}, a2.deps, { currentCli: () => 'b', desktopAccount: () => 'b' }));
+  assert.strictEqual(r.state, 'none');
+  assert.strictEqual(r.dropped, true);
+  assert.strictEqual(a2.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.ok(!a2.log.includes('quit'));
+  assert.strictEqual(dr.readPending(ctx2), null);
+});
+
+test('FAB-5063 K3: busy app already on target with mixed actions drops only the matching account and notifies once for the rest', async function () {
+  const ctx = makeCtx();
+  const a = app({ busy: 'session working' });
+  a.deps.kinds.other = () => ({ ok: true });
+  fs.writeFileSync(
+    path.join(ctx.configDir, dr.PENDING_FILE),
+    JSON.stringify({
+      actions: [
+        { kind: 'account', target: 'b' },
+        { kind: 'other', target: 'x' },
+      ],
+      since: Date.now(),
+      notified: false,
+    }),
+  );
+  const deps = Object.assign({}, a.deps, { currentCli: () => 'b', desktopAccount: () => 'b' });
+  const r1 = await dr.processPending(ctx, deps);
+  assert.strictEqual(r1.state, 'deferred');
+  assert.deepStrictEqual(dr.readPending(ctx).actions, [{ kind: 'other', target: 'x' }]);
+  const notices = a.log.filter((l) => l.startsWith('notify:'));
+  assert.strictEqual(notices.length, 1);
+  assert.ok(notices[0].includes('other'), notices[0]);
+  assert.ok(!/switch to b/.test(notices[0]), notices[0]);
+
+  const r2 = await dr.processPending(ctx, deps);
+  assert.strictEqual(r2.state, 'deferred');
+  assert.strictEqual(a.log.filter((l) => l.startsWith('notify:')).length, 1);
+});
+
+test('FAB-5063 K4/K8: auto-restart off drops pending without notice when running on target, while a closed app still applies in place', async function () {
+  const ctx1 = makeCtx();
+  const a1 = app();
+  dr.request(ctx1, { kind: 'account', target: 'b' });
+  const r1 = await dr.processPending(
+    ctx1,
+    Object.assign({}, a1.deps, { enabled: false, currentCli: () => 'b', desktopAccount: () => 'b' }),
+  );
+  assert.strictEqual(r1.state, 'none');
+  assert.strictEqual(r1.dropped, true);
+  assert.strictEqual(a1.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.ok(!a1.log.includes('quit'));
+  assert.strictEqual(dr.readPending(ctx1), null);
+
+  const ctx2 = makeCtx();
+  const a2 = app({ running: false });
+  dr.request(ctx2, { kind: 'account', target: 'b' });
+  const r2 = await dr.processPending(ctx2, Object.assign({}, a2.deps, { currentCli: () => 'b', desktopAccount: () => 'b' }));
+  assert.strictEqual(r2.state, 'applied');
+  assert.deepStrictEqual(a2.log, ['apply:account:b:closed']);
+  assert.strictEqual(dr.readPending(ctx2), null);
+});
+
+test('FAB-5063 K5: agent path with auto-restart off drops already-on target without notice, trims mixed actions, keeps open flows, and leaves switchViaAgent intact', async function () {
+  const config = await import('../src/config.js');
+  const journal = await import('../src/kfagent/journal.js');
+  const desktophold = await import('../src/desktophold.js');
+
+  const ctx1 = makeCtx();
+  config.set(ctx1, 'desktop.agent', true);
+  const a1 = app();
+  dr.request(ctx1, { kind: 'account', target: 'b' });
+  const r1 = await dr.processPending(
+    ctx1,
+    Object.assign({}, a1.deps, { ui: null, enabled: false, currentCli: () => 'b', desktopAccount: () => 'b' }),
+  );
+  assert.strictEqual(r1.state, 'none');
+  assert.strictEqual(r1.dropped, true);
+  assert.strictEqual(a1.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.ok(!a1.log.includes('quit'));
+  assert.strictEqual(dr.readPending(ctx1), null);
+
+  const ctx2 = makeCtx();
+  config.set(ctx2, 'desktop.agent', true);
+  const a2 = app();
+  a2.deps.kinds.other = () => ({ ok: true });
+  fs.writeFileSync(
+    path.join(ctx2.configDir, dr.PENDING_FILE),
+    JSON.stringify({
+      actions: [
+        { kind: 'account', target: 'b' },
+        { kind: 'other', target: 'x' },
+      ],
+      since: Date.now(),
+      notified: false,
+    }),
+  );
+  const r2 = await dr.processPending(
+    ctx2,
+    Object.assign({}, a2.deps, { ui: null, enabled: false, currentCli: () => 'b', desktopAccount: () => 'b' }),
+  );
+  assert.strictEqual(r2.state, 'disabled');
+  assert.deepStrictEqual(dr.readPending(ctx2).actions, [{ kind: 'other', target: 'x' }]);
+  const notices2 = a2.log.filter((l) => l.startsWith('notify:'));
+  assert.strictEqual(notices2.length, 1);
+  assert.ok(notices2[0].includes('other'), notices2[0]);
+  assert.ok(!/switch to b/.test(notices2[0]), notices2[0]);
+
+  const ctx3 = makeCtx();
+  config.set(ctx3, 'desktop.agent', true);
+  const a3 = app({ busy: 'session working' });
+  const open = journal.open(ctx3, { target: 'b', nowMs: Date.now() });
+  journal.advance(ctx3, open.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: Date.now() });
+  dr.request(ctx3, { kind: 'account', target: 'b' });
+  const r3 = await dr.processPending(
+    ctx3,
+    Object.assign({}, a3.deps, {
+      ui: null,
+      enabled: false,
+      currentCli: () => 'b',
+      desktopAccount: () => 'b',
+      gate: false,
+      notice: () => ({ status: 'done' }),
+    }),
+  );
+  assert.strictEqual(r3.state, 'deferred');
+  assert.strictEqual(journal.listOpen(ctx3).length, 1);
+  assert.ok(dr.readPending(ctx3));
+
+  const ctx4 = makeCtx();
+  const a4 = app();
+  const r4 = await dr.switchViaAgent(
+    ctx4,
+    'b',
+    Object.assign({}, a4.deps, {
+      ui: null,
+      gate: false,
+      desktopAccount: () => 'b',
+      sleep: async () => {},
+      tickMs: 1,
+    }),
+  );
+  assert.strictEqual(r4.state, 'restarted');
+  assert.strictEqual(desktophold.activeHold(ctx4)?.target, 'b');
+  assert.ok(!a4.log.includes('quit'));
+
+  const ctx5 = makeCtx();
+  config.set(ctx5, 'desktop.agent', true);
+  const a5 = app({ running: false });
+  dr.request(ctx5, { kind: 'account', target: 'b' });
+  const r5 = await dr.processPending(
+    ctx5,
+    Object.assign({}, a5.deps, { ui: null, enabled: false, currentCli: () => 'b', desktopAccount: () => 'b' }),
+  );
+  assert.strictEqual(r5.state, 'applied');
+  assert.deepStrictEqual(a5.log, ['apply:account:b:closed']);
+});
+
+test('FAB-5063 K6: unknown or throwing desktopAccount keeps deferral, never throws, and is called at most once per tick', async function () {
+  const ctx1 = makeCtx();
+  const a1 = app({ busy: 'session working' });
+  dr.request(ctx1, { kind: 'account', target: 'b', reason: 'autoswitch' });
+  let calls1 = 0;
+  const r1 = await dr.processPending(
+    ctx1,
+    Object.assign({}, a1.deps, {
+      desktopAccount: () => {
+        calls1++;
+        return null;
+      },
+      usedPct: () => 0,
+      gate: false,
+      currentCli: () => 'b',
+    }),
+  );
+  assert.strictEqual(r1.state, 'deferred');
+  assert.strictEqual(a1.log.filter((l) => l.startsWith('notify:')).length, 1);
+  assert.ok(dr.readPending(ctx1));
+  assert.strictEqual(calls1, 1);
+
+  const ctx2 = makeCtx();
+  const a2 = app({ busy: 'session working' });
+  dr.request(ctx2, { kind: 'account', target: 'b', reason: 'autoswitch' });
+  let calls2 = 0;
+  const r2 = await dr.processPending(
+    ctx2,
+    Object.assign({}, a2.deps, {
+      desktopAccount: () => {
+        calls2++;
+        throw new Error('keychain locked');
+      },
+      usedPct: () => 0,
+      gate: false,
+      currentCli: () => 'b',
+    }),
+  );
+  assert.strictEqual(r2.state, 'deferred');
+  assert.strictEqual(a2.log.filter((l) => l.startsWith('notify:')).length, 1);
+  assert.ok(dr.readPending(ctx2));
+  assert.strictEqual(calls2, 1);
+
+  const ctx3 = makeCtx();
+  const a3 = app();
+  dr.request(ctx3, { kind: 'account', target: 'b' });
+  let calls3 = 0;
+  const r3 = await dr.processPending(
+    ctx3,
+    Object.assign({}, a3.deps, {
+      desktopAccount: () => {
+        calls3++;
+        throw new Error('keychain locked');
+      },
+      gate: false,
+      currentCli: () => 'b',
+    }),
+  );
+  assert.strictEqual(r3.state, 'restarted');
+  assert.strictEqual(calls3, 1);
+
+  const ctx4 = makeCtx();
+  const a4 = app();
+  dr.request(ctx4, { kind: 'account', target: 'b', reason: 'autoswitch' });
+  let calls4 = 0;
+  const r4 = await dr.processPending(
+    ctx4,
+    Object.assign({}, a4.deps, {
+      desktopAccount: () => {
+        calls4++;
+        return null;
+      },
+      usedPct: () => 0,
+      gate: false,
+      currentCli: () => 'b',
+    }),
+  );
+  assert.strictEqual(r4.state, 'restarted');
+  assert.strictEqual(calls4, 1);
+});
+
+test('FAB-5063 K7: idle automatic request on target calls desktopAccount exactly once and drops without restart', async function () {
+  const ctx = makeCtx();
+  const a = app();
+  dr.request(ctx, { kind: 'account', target: 'b', reason: 'autoswitch' });
+  let calls = 0;
+  const r = await dr.processPending(
+    ctx,
+    Object.assign({}, a.deps, {
+      currentCli: () => 'b',
+      desktopAccount: () => {
+        calls++;
+        return 'b';
+      },
+      usedPct: () => 0,
+      gate: false,
+    }),
+  );
+  assert.strictEqual(r.state, 'none');
+  assert.strictEqual(r.dropped, true);
+  assert.strictEqual(calls, 1);
+  assert.ok(!a.log.includes('quit'));
+  assert.strictEqual(a.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.strictEqual(dr.readPending(ctx), null);
+});
+
+test('FAB-5063 race: concurrent pending replacement during desktopAccount read is not erased', async function () {
+  const config = await import('../src/config.js');
+
+  const ctx1 = makeCtx();
+  const a1 = app({ busy: 'session working' });
+  dr.request(ctx1, { kind: 'account', target: 'b' });
+  const r1 = await dr.processPending(
+    ctx1,
+    Object.assign({}, a1.deps, {
+      currentCli: () => 'b',
+      desktopAccount: (c) => {
+        dr.request(c, { kind: 'account', target: 'c' });
+        return 'b';
+      },
+    }),
+  );
+  assert.strictEqual(r1.state, 'none');
+  assert.ok(!r1.dropped);
+  assert.strictEqual(a1.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.ok(!a1.log.includes('quit'));
+  assert.deepStrictEqual(dr.readPending(ctx1).actions, [{ kind: 'account', target: 'c' }]);
+
+  const ctx2 = makeCtx();
+  config.set(ctx2, 'desktop.agent', true);
+  const a2 = app();
+  dr.request(ctx2, { kind: 'account', target: 'b' });
+  const r2 = await dr.processPending(
+    ctx2,
+    Object.assign({}, a2.deps, {
+      ui: null,
+      enabled: false,
+      currentCli: () => 'b',
+      desktopAccount: (c) => {
+        dr.request(c, { kind: 'account', target: 'c' });
+        return 'b';
+      },
+    }),
+  );
+  assert.strictEqual(r2.state, 'none');
+  assert.ok(!r2.dropped);
+  assert.strictEqual(a2.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.deepStrictEqual(dr.readPending(ctx2).actions, [{ kind: 'account', target: 'c' }]);
+});
