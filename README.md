@@ -1094,7 +1094,7 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   be a day behind. The pass is incremental: an unchanged transcript costs one `stat()`, and only new or
   changed chunks are embedded, so a tick costs seconds. It runs the **local** embedding model — no cloud
   model, no quota — with GPU-friendly defaults (`conv.embedBatch = 8`, `conv.embedPauseMs = 500`, `conv.maxEmbed = 300`, overridable via `keyflip config set` or `--embed-batch` / `--embed-pause-ms` / `--max-embed`). A run is bounded too: it saves its progress and exits cleanly when it passes `conv.maxRssMb` (2048 MB) or `conv.maxRunMinutes` (120 min) (`--max-rss-mb` / `--max-run-min`, 0 = off), the next tick resumes, and it logs a progress line at least every 5 minutes. It also watches the machine: above `conv.maxLoadFactor` (1.5) x CPU cores of 1-minute load it sleeps before each batch (twice the pause, doubling up to `conv.maxBackoffMs`, 60 s); when the load stays above twice that limit for `conv.loadGiveUpMin` (10) minutes, or the machine booted less than `conv.minUptimeMin` (5) minutes ago, it exits 0 with `backing off: load N, uptime M; next interval resumes` (0 turns each check off). `keyflip conv status` reports remaining pending chunks and token estimates. `--schedule-status` shows the state, `--unschedule` removes it, and `--watch` is the
-  foreground equivalent if you would rather keep a terminal open.
+  foreground equivalent if you would rather keep a terminal open. While a sharded `--embed-only --shard k/n` run is active, normal `conv index --embed` passes only index new chats, and `--wait-lock MIN` lets a shard wait for a concurrent build lock and resume (exiting `75` if the wait expires).
 - **Exports redact by default.** MD / self-contained HTML / canonical JSON, and Obsidian notes with YAML
   frontmatter, tags and an index note. Credential-shaped lines are masked unless you pass `--no-redact`.
   Files are `0600`, and `export` refuses to overwrite without `--force`.
@@ -1665,6 +1665,7 @@ keyflip run --owner script:train --critical-lock ~/.local/state/train.lock -- ./
 keyflip run list --running              # owner, tool, label, pid, group, start, cwd, command, critical
 keyflip run status|logs|wait|stop <id>  # stop signals only the job's recorded process group
 keyflip run critical enter|leave        # inside a job ($KEYFLIP_JOB_ID): "do not cut me now"
+keyflip run heavy-wait enter|leave     # inside a job: waiting for a heavy slot, do not count me
 keyflip run orphans-at-risk --tool claude-desktop   # read-only: what dies if that app quits
 keyflip state --json                    # what is going on now (accounts, jobs, critical, pending switch)
 keyflip ledger query --since 2h --kind switch
@@ -1686,6 +1687,15 @@ keyflip ledger query --since 2h --kind switch
   its `--critical-lock` file exists and was made by its process tree (the pid in
   the lock, or created after the job started), or after `run critical enter`.
   `keyflip state` lists them, so an agent can see what a switch would cut.
+- A running job waiting for an external heavy slot can release its counted
+  `runner.maxJobs` place without restarting via
+  `keyflip run heavy-wait enter [<id>] [--pid <pid>]` (setting
+  `lightBy: "heavy-wait"` and admitting queued jobs) and restore it with
+  `leave` (or automatically when the waiter PID exits). Omitting `--pid`
+  defaults to `process.ppid`, which only works when invoked directly from the
+  long-lived waiting shell (not inside `$(...)`, a pipeline, or a non-`exec`
+  wrapper); scripts should pass `--pid $$`, and callers whose PID stays alive
+  after a signal must let `enter` finish before running `leave`.
 - The **ledger** (`ledger/YYYY-MM.jsonl`, 12 months kept) records job start,
   exit, stop and critical enter/leave, every switch step (request, wait, quit,
   swap, open, verify, fail), captures, renewals and autoswitch ticks. No token,

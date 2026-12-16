@@ -473,6 +473,22 @@ test('desktop agent, autoswitch, and agent.* keys have expected schemas and defa
     assert.strictEqual(d['autoswitch.antigravity.threshold'].max, 100);
     assert.strictEqual(config.get(ctx, 'autoswitch.antigravity.threshold'), 95);
 
+    assert.strictEqual(d['autoswitch.tickMaxSeconds'].type, 'int');
+    assert.strictEqual(d['autoswitch.tickMaxSeconds'].min, 0);
+    assert.strictEqual(d['autoswitch.tickMaxSeconds'].max, 3600);
+    assert.strictEqual(config.get(ctx, 'autoswitch.tickMaxSeconds'), 240);
+    assert.strictEqual(config.set(ctx, 'autoswitch.tickMaxSeconds', '0'), 0);
+    config.unset(ctx, 'autoswitch.tickMaxSeconds');
+
+    assert.strictEqual(d['autoswitch.unknownTarget'].type, 'enum');
+    assert.deepStrictEqual(d['autoswitch.unknownTarget'].values, ['never', 'guarded']);
+    assert.strictEqual(config.get(ctx, 'autoswitch.unknownTarget'), 'never');
+    assert.strictEqual(config.set(ctx, 'autoswitch.unknownTarget', 'guarded'), 'guarded');
+    assert.throws(function () {
+      config.set(ctx, 'autoswitch.unknownTarget', 'always');
+    }, /must be one of/);
+    config.unset(ctx, 'autoswitch.unknownTarget');
+
     assert.strictEqual(d['agent.endpoint'].type, 'string');
     assert.strictEqual(config.get(ctx, 'agent.endpoint'), 'http://127.0.0.1:8787');
 
