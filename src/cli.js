@@ -2523,12 +2523,14 @@ async function cmdAutoswitch(ctx, rest) {
   if (isServiceNs || svcSub === 'install' || svcSub === 'uninstall' || svcSub === 'status') {
     const svc = _svc;
     if (svcSub === 'refresh') {
+      const doFetch = rest.indexOf('--fetch') !== -1;
       const r = svc.refresh(ctx, {
         home: ctx.home,
         run: ctx.run,
         copyDir: strFlag('--copy-dir'),
         repoDir: strFlag('--repo'),
         ref: strFlag('--ref'),
+        fetch: doFetch,
         nowMs: ctx.nowMs,
       });
       if (JSON_MODE) {
@@ -2545,7 +2547,7 @@ async function cmdAutoswitch(ctx, rest) {
           r.copyDir +
           ' @ ' +
           r.commit.slice(0, 12) +
-          ' (origin/main)',
+          (r.fetched ? ' (origin/main, fetched)' : ' (local tracking ref origin/main — not fetched)'),
       );
       return;
     }
@@ -2591,10 +2593,11 @@ async function cmdAutoswitch(ctx, rest) {
       if (st.installed && st.copyCommit) {
         const matchText =
           st.matchesOriginMain === true
-            ? style.ok('matches origin/main')
+            ? style.ok('matches local origin/main') +
+              style.dim(' (local tracking ref — run git fetch origin to check remote)')
             : st.matchesOriginMain === false
-              ? style.warn('differs from origin/main (' + st.originMainCommit.slice(0, 12) + ')')
-              : style.dim('origin/main unknown');
+              ? style.warn('differs from local origin/main (' + st.originMainCommit.slice(0, 12) + ')')
+              : style.dim('local origin/main unknown');
         print(style.dim('  copy: ' + st.copyDir + ' @ ' + st.copyCommit.slice(0, 12) + ' · ') + matchText);
         if (st.copyWarning) print('  ' + style.warn('⚠ ' + st.copyWarning));
       }
@@ -2651,6 +2654,7 @@ async function cmdAutoswitch(ctx, rest) {
       copyDir: resolvedCopyDir,
       repoDir: strFlag('--repo'),
       ref: strFlag('--ref'),
+      fetch: rest.indexOf('--fetch') !== -1,
       nowMs: ctx.nowMs,
     });
     if (JSON_MODE) {

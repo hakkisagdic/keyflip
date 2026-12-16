@@ -35,18 +35,21 @@ Running the background service straight from a live development checkout means u
 
 ```sh
 # Install launchd/cron pointing at a fixed copy (default: ~/.local/share/keyflip/service)
-keyflip autoswitch service install [--copy-dir <dir>] [--repo <dir>] [--interval 300]
+keyflip autoswitch service install [--copy-dir <dir>] [--repo <dir>] [--interval 300] [--fetch]
 
-# Inspect running service, copy commit id, and whether it equals origin/main
+# Inspect running service, copy commit id, and whether it equals local origin/main
 keyflip autoswitch service status [--json]
 
 # Refresh the copy (ONLY after main is green!)
-keyflip autoswitch service refresh [--copy-dir <dir>] [--repo <dir>]
+keyflip autoswitch service refresh [--copy-dir <dir>] [--repo <dir>] [--fetch]
 ```
 
-- **Guards:** `install --copy-dir` and `refresh` refuse when the repository working tree is dirty or when the requested ref is not the tip of `origin/main`.
-- **Metadata:** The copied commit SHA is recorded in `<copy-dir>/.commit` and `<copy-dir>/.service-meta.json`. `keyflip autoswitch service status` (and `keyflip autoswitch status`) prints the copy's commit id and whether it equals `origin/main`.
-- **Landing procedure:** Always run `git fetch origin` first (because `origin/main` is checked against the local remote-tracking ref), and run `keyflip autoswitch service refresh` **only after** `main` is green. Before switching an existing live setup to a fixed copy, back up `~/Library/LaunchAgents/com.keyflip.autoswitch.plist`.
+- **Layout & zero-gap swap:** Each copy lives in `<copy-dir>/releases/<release>/` and the service plist/cron points at `<copy-dir>/current/bin/keyflip.js`. Refresh stages the new release in a sibling directory, runs `npm ci --omit=dev` there, moves it into `releases/`, atomically swaps the `current` symlink (`symlink` + `rename`), and keeps the previous release directory for one more cycle so an in-flight `launchd` tick never sees a missing script.
+- **Directory safety guards:** `install --copy-dir` and `refresh` refuse `/`, symlinks, non-directory files, paths equal to or inside/above `repoDir`, and any non-empty directory that does not already carry valid `.commit` and `.service-meta.json` markers of a `keyflip` service copy.
+- **Ref & tree guards:** `install --copy-dir` and `refresh` refuse when the repository working tree is dirty or when the requested ref is not the tip of `origin/main`.
+- **Local tracking ref vs `--fetch`:** `service status` and default `service refresh` compare against the **local remote-tracking ref `origin/main`** (offline-safe) and label it as such. Pass `--fetch` to `service refresh` (or run `git fetch origin` first) to fetch `origin/main` from the remote before comparing.
+- **Metadata:** The copied commit SHA is recorded in `<copy-dir>/.commit` and `<copy-dir>/.service-meta.json`. `keyflip autoswitch service status` (and `keyflip autoswitch status`) prints the copy's commit id and whether it equals local `origin/main`.
+- **Landing procedure:** Run `git fetch origin` first (or pass `--fetch`), and run `keyflip autoswitch service refresh` **only after** `main` is green. Before switching an existing live setup to a fixed copy, back up `~/Library/LaunchAgents/com.keyflip.autoswitch.plist`.
 - **How to undo:** Restore the backed-up plist and reload `launchctl`, or run `keyflip autoswitch install` (without `--copy-dir`) to point back at the checkout directly.
 
 ## Unknown-Usage Target Policy (`autoswitch.unknownTarget`)

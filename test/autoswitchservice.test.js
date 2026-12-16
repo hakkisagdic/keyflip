@@ -358,7 +358,7 @@ test('fixed service copy: install --copy-dir, status origin/main comparison, and
   assert.strictEqual(svc.readCopyCommit(copyDir), c1);
   assert.strictEqual(plists.length, 1);
   const argv = svc.plistArgs(plists[0].content);
-  assert.strictEqual(argv[1], path.join(copyDir, 'bin', 'keyflip.js'), 'plist runs from fixed copy');
+  assert.strictEqual(argv[1], path.join(copyDir, 'current', 'bin', 'keyflip.js'), 'plist runs from fixed copy');
 
   const st1 = svc.status({ platform: 'darwin' }, { home: home, run: runner });
   assert.strictEqual(st1.installed, true);
@@ -366,6 +366,8 @@ test('fixed service copy: install --copy-dir, status origin/main comparison, and
   assert.strictEqual(st1.copyCommit, c1);
   assert.strictEqual(st1.originMainCommit, c1);
   assert.strictEqual(st1.matchesOriginMain, true);
+  assert.strictEqual(st1.originMainRefSource, 'local-tracking');
+  assert.match(st1.originMainNote, /local remote-tracking ref.*git fetch/i);
 
   // Advance origin/main by 1 commit without refreshing -> status detects mismatch
   fs.writeFileSync(path.join(repo, 'bin', 'keyflip.js'), '#!/usr/bin/env node\nconsole.log("v2");\n', {
@@ -381,6 +383,8 @@ test('fixed service copy: install --copy-dir, status origin/main comparison, and
   assert.strictEqual(stBehind.copyCommit, c1);
   assert.strictEqual(stBehind.originMainCommit, c2);
   assert.strictEqual(stBehind.matchesOriginMain, false);
+  assert.match(stBehind.copyWarning, /local origin\/main/);
+  assert.match(stBehind.copyWarning, /git fetch/);
   assert.match(stBehind.copyWarning, /service refresh/);
 
   // Refuses refresh when ref is NOT the tip of origin/main
@@ -401,8 +405,10 @@ test('fixed service copy: install --copy-dir, status origin/main comparison, and
   const okRef = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: copyDir, run: runner });
   assert.strictEqual(okRef.ok, true, okRef.detail);
   assert.strictEqual(okRef.commit, c2);
+  assert.strictEqual(okRef.fetched, false);
+  assert.strictEqual(okRef.originMainRefSource, 'local-tracking');
   assert.strictEqual(svc.readCopyCommit(copyDir), c2);
-  assert.match(fs.readFileSync(path.join(copyDir, 'bin', 'keyflip.js'), 'utf8'), /v2/);
+  assert.match(fs.readFileSync(path.join(copyDir, 'current', 'bin', 'keyflip.js'), 'utf8'), /v2/);
 
   const st2 = svc.status({ platform: 'darwin' }, { home: home, run: runner });
   assert.strictEqual(st2.matchesOriginMain, true);
@@ -488,4 +494,247 @@ test('fixed service copy runs npm ci --omit=dev in stageDir (never repoDir/cwd) 
   assert.notStrictEqual(cDep, c1);
   const leftovers = fs.readdirSync(path.dirname(copyDir)).filter((n) => n.indexOf('.stage.') !== -1);
   assert.strictEqual(leftovers.length, 0, 'staging dir must be cleaned up after npm ci failure');
+});
+
+test('fixed service copy refuses unmanaged directories, symlinks, files, and checkout parents/subdirectories', function (t) {
+  const { base, repo, copyDir, home, c1 } = makeTempGitPair(t);
+  const runner = realGitFakeLaunchdRunner([]);
+  const writePlist = (p, content) => {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, content);
+  };
+
+  // 1. Non-empty unknown directory -> refused, contents untouched
+  const unknownDir = path.join(base, 'unknown-dir');
+  fs.mkdirSync(unknownDir, { recursive: true });
+  fs.writeFileSync(path.join(unknownDir, 'keep.txt'), 'important\n');
+  const rUnknownInst = svc.install(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: unknownDir, run: runner, writePlist: writePlist },
+  );
+  assert.strictEqual(rUnknownInst.ok, false);
+  assert.strictEqual(rUnknownInst.reason, 'unmanaged-copy-dir');
+  assert.strictEqual(fs.readFileSync(path.join(unknownDir, 'keep.txt'), 'utf8'), 'important\n');
+
+  const rUnknownRef = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: unknownDir, run: runner });
+  assert.strictEqual(rUnknownRef.ok, false);
+  assert.strictEqual(rUnknownRef.reason, 'unmanaged-copy-dir');
+
+  // 2. Directory with only .commit (no .service-meta.json) -> refused
+  const onlyCommitDir = path.join(base, 'only-commit');
+  fs.mkdirSync(onlyCommitDir, { recursive: true });
+  fs.writeFileSync(path.join(onlyCommitDir, '.commit'), c1 + '\n');
+  const rOnlyCommit = svc.install(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: onlyCommitDir, run: runner, writePlist: writePlist },
+  );
+  assert.strictEqual(rOnlyCommit.ok, false);
+  assert.strictEqual(rOnlyCommit.reason, 'unmanaged-copy-dir');
+  assert.strictEqual(fs.existsSync(path.join(onlyCommitDir, '.commit')), true);
+
+  // 3. Directory with only .service-meta.json or corrupt meta -> refused
+  const corruptMetaDir = path.join(base, 'corrupt-meta');
+  fs.mkdirSync(corruptMetaDir, { recursive: true });
+  fs.writeFileSync(path.join(corruptMetaDir, '.commit'), c1 + '\n');
+  fs.writeFileSync(path.join(corruptMetaDir, '.service-meta.json'), '{not-json');
+  const rCorruptMeta = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: corruptMetaDir, run: runner });
+  assert.strictEqual(rCorruptMeta.ok, false);
+  assert.strictEqual(rCorruptMeta.reason, 'unmanaged-copy-dir');
+
+  // 4. Symlink copy-dir (to empty dir or managed dir) -> refused
+  const emptyTarget = path.join(base, 'empty-target');
+  fs.mkdirSync(emptyTarget, { recursive: true });
+  const symlinkCopy = path.join(base, 'symlink-copy');
+  fs.symlinkSync(emptyTarget, symlinkCopy);
+  const rSymlink = svc.install(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: symlinkCopy, run: runner, writePlist: writePlist },
+  );
+  assert.strictEqual(rSymlink.ok, false);
+  assert.strictEqual(rSymlink.reason, 'copy-dir-symlink');
+  assert.strictEqual(fs.lstatSync(symlinkCopy).isSymbolicLink(), true);
+
+  // 5. Regular file at copy-dir -> refused
+  const regularFile = path.join(base, 'plain-file');
+  fs.writeFileSync(regularFile, 'hello\n');
+  const rFile = svc.install(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: regularFile, run: runner, writePlist: writePlist },
+  );
+  assert.strictEqual(rFile.ok, false);
+  assert.strictEqual(rFile.reason, 'copy-dir-not-directory');
+  assert.strictEqual(fs.readFileSync(regularFile, 'utf8'), 'hello\n');
+
+  // 6. Parent directory of repoDir -> refused, repo untouched
+  const rParent = svc.install(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: path.dirname(repo), run: runner, writePlist: writePlist },
+  );
+  assert.strictEqual(rParent.ok, false);
+  assert.strictEqual(rParent.reason, 'copy-dir-parent-of-repo');
+  assert.strictEqual(fs.existsSync(path.join(repo, 'bin', 'keyflip.js')), true);
+
+  // 7. Subdirectory inside repoDir -> refused
+  const insideRepo = path.join(repo, 'nested-copy');
+  const rInside = svc.install(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: insideRepo, run: runner, writePlist: writePlist },
+  );
+  assert.strictEqual(rInside.ok, false);
+  assert.strictEqual(rInside.reason, 'copy-dir-inside-repo');
+
+  // 8. Symlinked parent resolving inside repoDir -> refused
+  const repoSymlink = path.join(base, 'repo-link');
+  fs.symlinkSync(repo, repoSymlink);
+  const rSymlinkInside = svc.install(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: path.join(repoSymlink, 'nested'), run: runner, writePlist: writePlist },
+  );
+  assert.strictEqual(rSymlinkInside.ok, false);
+  assert.strictEqual(rSymlinkInside.reason, 'copy-dir-inside-repo');
+
+  // 9. Pre-existing empty directory -> allowed
+  fs.mkdirSync(copyDir, { recursive: true });
+  const rEmpty = svc.install(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: copyDir, run: runner, writePlist: writePlist },
+  );
+  assert.strictEqual(rEmpty.ok, true, rEmpty.detail);
+  assert.strictEqual(svc.isManagedServiceCopyDir(copyDir), true);
+});
+
+test('fixed service copy swaps current symlink atomically with zero gap and keeps previous release', function (t) {
+  const { repo, copyDir, home } = makeTempGitPair(t);
+  const runner = realGitFakeLaunchdRunner([]);
+  const writePlist = (p, content) => {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, content);
+  };
+
+  const inst = svc.install(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: copyDir, nowMs: 1000, run: runner, writePlist: writePlist },
+  );
+  assert.strictEqual(inst.ok, true, inst.detail);
+  const copyDirInode = fs.statSync(copyDir).ino;
+  const rel1Dir = fs.realpathSync(path.join(copyDir, 'current'));
+  const rel1Name = path.basename(rel1Dir);
+  assert.strictEqual(inst.args[0], path.join(copyDir, 'current', 'bin', 'keyflip.js'));
+  assert.match(fs.readFileSync(inst.args[0], 'utf8'), /v1/);
+
+  // Advance to v2
+  fs.writeFileSync(path.join(repo, 'bin', 'keyflip.js'), '#!/usr/bin/env node\nconsole.log("v2");\n', { mode: 0o755 });
+  gitIn(repo, ['add', 'bin/keyflip.js']);
+  gitIn(repo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'v2']);
+  gitIn(repo, ['push', 'origin', 'main']);
+
+  let sawScriptBeforeSwap = false;
+  let scriptWasV1BeforeSwap = false;
+  const ref2 = svc.refresh(
+    { platform: 'darwin' },
+    {
+      home: home,
+      repoDir: repo,
+      copyDir: copyDir,
+      nowMs: 2000,
+      run: runner,
+      onBeforeSwap: function (info) {
+        sawScriptBeforeSwap = fs.existsSync(info.script);
+        scriptWasV1BeforeSwap = /v1/.test(fs.readFileSync(info.script, 'utf8'));
+      },
+    },
+  );
+  assert.strictEqual(ref2.ok, true, ref2.detail);
+  assert.strictEqual(sawScriptBeforeSwap, true, 'current script remains reachable right before swap');
+  assert.strictEqual(scriptWasV1BeforeSwap, true, 'current script still serves v1 until atomic symlink rename');
+  assert.strictEqual(fs.statSync(copyDir).ino, copyDirInode, 'copyDir itself is never moved or deleted');
+  assert.match(fs.readFileSync(ref2.script, 'utf8'), /v2/);
+  assert.strictEqual(fs.existsSync(rel1Dir), true, 'previous release directory stays intact for in-flight ticks');
+
+  const rel2Dir = fs.realpathSync(path.join(copyDir, 'current'));
+  const rel2Name = path.basename(rel2Dir);
+  assert.notStrictEqual(rel2Name, rel1Name);
+
+  // Advance to v3 -> v1 pruned, v2 retained, v3 active
+  fs.writeFileSync(path.join(repo, 'bin', 'keyflip.js'), '#!/usr/bin/env node\nconsole.log("v3");\n', { mode: 0o755 });
+  gitIn(repo, ['add', 'bin/keyflip.js']);
+  gitIn(repo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'v3']);
+  gitIn(repo, ['push', 'origin', 'main']);
+
+  const ref3 = svc.refresh(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: copyDir, nowMs: 3000, run: runner },
+  );
+  assert.strictEqual(ref3.ok, true, ref3.detail);
+  assert.match(fs.readFileSync(ref3.script, 'utf8'), /v3/);
+  assert.strictEqual(fs.existsSync(rel2Dir), true, 'v2 release kept for in-flight ticks');
+  assert.strictEqual(fs.existsSync(rel1Dir), false, 'v1 release pruned once superseded by two generations');
+
+  // Tamper check: non-symlink current refuses refresh
+  fs.rmSync(path.join(copyDir, 'current'));
+  fs.mkdirSync(path.join(copyDir, 'current'), { recursive: true });
+  const rTamper = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: copyDir, run: runner });
+  assert.strictEqual(rTamper.ok, false);
+  assert.strictEqual(rTamper.reason, 'corrupt-copy-dir');
+});
+
+test('fixed service copy: status marks local tracking ref and refresh --fetch fetches remote origin/main', function (t) {
+  const { base, remote, repo, copyDir, home, c1 } = makeTempGitPair(t);
+  const runner = realGitFakeLaunchdRunner([]);
+  const writePlist = (p, content) => {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, content);
+  };
+
+  const inst = svc.install(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: copyDir, run: runner, writePlist: writePlist },
+  );
+  assert.strictEqual(inst.ok, true, inst.detail);
+
+  // Another clone pushes to remote so repo's local origin/main is stale
+  const otherClone = path.join(base, 'other');
+  const cl = spawnSync('git', ['clone', '-b', 'main', remote, otherClone], { encoding: 'utf8' });
+  assert.strictEqual(cl.status, 0, cl.stderr);
+  fs.writeFileSync(path.join(otherClone, 'bin', 'keyflip.js'), '#!/usr/bin/env node\nconsole.log("vRemote");\n', {
+    mode: 0o755,
+  });
+  gitIn(otherClone, ['add', 'bin/keyflip.js']);
+  gitIn(otherClone, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'remote-v2']);
+  gitIn(otherClone, ['push', 'origin', 'main']);
+  const cRemote = gitIn(otherClone, ['rev-parse', 'HEAD']);
+  assert.notStrictEqual(cRemote, c1);
+
+  // Without fetch: status clearly reports comparison is against local tracking ref
+  const stLocal = svc.status({ platform: 'darwin' }, { home: home, run: runner });
+  assert.strictEqual(stLocal.matchesOriginMain, true);
+  assert.strictEqual(stLocal.originMainRefSource, 'local-tracking');
+  assert.match(stLocal.originMainNote, /local remote-tracking ref/);
+
+  // Fetch failure aborts cleanly without changing copy
+  const failFetchRunner = (cmd, args, stdin, opts) => {
+    if (cmd === 'git' && args && args.indexOf('fetch') !== -1) {
+      return { code: 128, stdout: '', stderr: 'fatal: could not read from remote' };
+    }
+    return runner(cmd, args, stdin, opts);
+  };
+  const failFetch = svc.refresh(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: copyDir, fetch: true, run: failFetchRunner },
+  );
+  assert.strictEqual(failFetch.ok, false);
+  assert.strictEqual(failFetch.reason, 'fetch-failed');
+  assert.strictEqual(svc.readCopyCommit(copyDir), c1);
+
+  // refresh with fetch: true fetches remote origin/main and deploys cRemote
+  const okFetch = svc.refresh(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: copyDir, fetch: true, run: runner },
+  );
+  assert.strictEqual(okFetch.ok, true, okFetch.detail);
+  assert.strictEqual(okFetch.fetched, true);
+  assert.strictEqual(okFetch.originMainRefSource, 'fetched');
+  assert.strictEqual(okFetch.commit, cRemote);
+  assert.strictEqual(svc.readCopyCommit(copyDir), cRemote);
+  assert.match(fs.readFileSync(path.join(copyDir, 'current', 'bin', 'keyflip.js'), 'utf8'), /vRemote/);
 });

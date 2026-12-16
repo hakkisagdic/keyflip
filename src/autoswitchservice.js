@@ -24,7 +24,11 @@ const LABEL = 'com.keyflip.autoswitch';
 const CRON_MARK = '# keyflip-autoswitch (managed by keyflip)';
 const COMMIT_FILE = '.commit';
 const COPY_META_FILE = '.service-meta.json';
+const RELEASES_DIR = 'releases';
+const CURRENT_LINK = 'current';
+const MANAGED_BY = 'keyflip-autoswitch-service';
 const SHA_RE = /^[0-9a-f]{40}$/i;
+const RELEASE_DIR_RE = /^[0-9a-f]{12}-[0-9]+-[0-9]+(?:-[0-9]+)?$/;
 // eslint-disable-next-line no-control-regex
 const CTRL_RE = /[\u0000-\u001f\u007f]/;
 
@@ -83,44 +87,233 @@ function validateGitRef(ref) {
   return s;
 }
 
-function validateCopyDir(copyDir, repoDir) {
-  if (typeof copyDir !== 'string' || !copyDir.trim() || CTRL_RE.test(copyDir)) {
-    return { ok: false, reason: 'invalid-copy-dir', detail: 'copy-dir must be a non-empty path' };
+function canonicalPath(p) {
+  let cur = path.resolve(p);
+  const tail = [];
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
   }
-  const resolvedCopy = path.resolve(copyDir);
-  const resolvedRepo = path.resolve(repoDir);
-  if (resolvedCopy === '/' || resolvedCopy === resolvedRepo) {
-    return { ok: false, reason: 'invalid-copy-dir', detail: 'copy-dir must be separate from the repository checkout' };
+  let base = cur;
+  try {
+    base = (fs.realpathSync.native || fs.realpathSync)(cur);
+  } catch {
+    base = cur;
   }
-  return { ok: true, path: resolvedCopy };
+  return tail.length ? path.join.apply(path, [base].concat(tail)) : base;
 }
 
-function readCopyCommit(copyDir) {
-  if (!copyDir) return null;
+function isSameOrInside(child, parent) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function isPlainFile(filePath) {
   try {
-    const raw = fs.readFileSync(path.join(copyDir, COMMIT_FILE), 'utf8').trim();
+    return fs.lstatSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function safeCurrentTarget(copyDir) {
+  const linkPath = path.join(copyDir, CURRENT_LINK);
+  let st;
+  try {
+    st = fs.lstatSync(linkPath);
+  } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      return { exists: false, valid: true, targetRel: null, targetAbs: null, releaseName: null };
+    }
+    return { exists: true, valid: false, detail: (e && e.message) || 'cannot stat copy-dir/current' };
+  }
+  if (!st.isSymbolicLink()) {
+    return { exists: true, valid: false, detail: 'copy-dir/current exists and is not a symlink' };
+  }
+  let rawTarget;
+  try {
+    rawTarget = fs.readlinkSync(linkPath);
+  } catch (e) {
+    return { exists: true, valid: false, detail: (e && e.message) || 'cannot read copy-dir/current symlink' };
+  }
+  const targetAbs = path.resolve(copyDir, rawTarget);
+  const releasesRoot = path.resolve(copyDir, RELEASES_DIR);
+  if (!isSameOrInside(targetAbs, releasesRoot) || targetAbs === releasesRoot) {
+    return { exists: true, valid: false, detail: 'copy-dir/current points outside releases/' };
+  }
+  return {
+    exists: true,
+    valid: true,
+    targetRel: rawTarget,
+    targetAbs: targetAbs,
+    releaseName: path.basename(targetAbs),
+  };
+}
+
+function readCommitFile(filePath) {
+  if (!isPlainFile(filePath)) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
     return SHA_RE.test(raw) ? raw.toLowerCase() : null;
   } catch {
     return null;
   }
 }
 
-function readCopyMeta(copyDir) {
-  if (!copyDir) return null;
+function readMetaFile(filePath) {
+  if (!isPlainFile(filePath)) return null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(copyDir, COPY_META_FILE), 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (typeof parsed.commit !== 'string' || !SHA_RE.test(parsed.commit.trim())) return null;
+    if (typeof parsed.repoDir !== 'string' || !parsed.repoDir.trim()) return null;
+    if (typeof parsed.updatedAt !== 'string' || !parsed.updatedAt.trim()) return null;
+    if (parsed.managedBy !== undefined && parsed.managedBy !== MANAGED_BY) return null;
+    return parsed;
   } catch {
     return null;
   }
+}
+
+function isManagedServiceCopyDir(dir) {
+  const commit = readCommitFile(path.join(dir, COMMIT_FILE));
+  const meta = readMetaFile(path.join(dir, COPY_META_FILE));
+  if (!commit || !meta) return false;
+  if (meta.commit.trim().toLowerCase() !== commit) return false;
+  const cur = safeCurrentTarget(dir);
+  if (cur.exists && !cur.valid) return false;
+  if (cur.exists) {
+    try {
+      return fs.statSync(cur.targetAbs).isDirectory() && isPlainFile(path.join(cur.targetAbs, 'bin', 'keyflip.js'));
+    } catch {
+      return false;
+    }
+  }
+  return isPlainFile(path.join(dir, 'bin', 'keyflip.js'));
+}
+
+function validateCopyDir(copyDir, repoDir) {
+  if (
+    typeof copyDir !== 'string' ||
+    !copyDir.trim() ||
+    copyDir.length > 4096 ||
+    CTRL_RE.test(copyDir) ||
+    copyDir !== copyDir.trim()
+  ) {
+    return {
+      ok: false,
+      reason: 'invalid-copy-dir',
+      detail: 'copy-dir must be a non-empty path without control characters or surrounding whitespace',
+    };
+  }
+  const resolvedCopy = path.resolve(copyDir);
+  const resolvedRepo = path.resolve(repoDir);
+  let exists = false;
+  try {
+    const st = fs.lstatSync(resolvedCopy);
+    if (st.isSymbolicLink()) {
+      return { ok: false, reason: 'copy-dir-symlink', detail: 'copy-dir must not be a symlink' };
+    }
+    if (!st.isDirectory()) {
+      return { ok: false, reason: 'copy-dir-not-directory', detail: 'copy-dir exists and is not a directory' };
+    }
+    exists = true;
+  } catch (e) {
+    if (!e || e.code !== 'ENOENT') {
+      return { ok: false, reason: 'invalid-copy-dir', detail: (e && e.message) || 'cannot stat copy-dir' };
+    }
+  }
+  const canonicalCopy = canonicalPath(resolvedCopy);
+  const canonicalRepo = canonicalPath(resolvedRepo);
+  if (resolvedCopy === path.parse(resolvedCopy).root || canonicalCopy === path.parse(canonicalCopy).root) {
+    return { ok: false, reason: 'invalid-copy-dir', detail: 'copy-dir cannot be the filesystem root' };
+  }
+  if (isSameOrInside(resolvedCopy, resolvedRepo) || isSameOrInside(canonicalCopy, canonicalRepo)) {
+    return {
+      ok: false,
+      reason: 'copy-dir-inside-repo',
+      detail: 'copy-dir must not be the repository checkout or inside it',
+    };
+  }
+  if (isSameOrInside(resolvedRepo, resolvedCopy) || isSameOrInside(canonicalRepo, canonicalCopy)) {
+    return {
+      ok: false,
+      reason: 'copy-dir-parent-of-repo',
+      detail: 'copy-dir must not be a parent directory of the repository checkout',
+    };
+  }
+  if (exists) {
+    let entries;
+    try {
+      entries = fs.readdirSync(resolvedCopy);
+    } catch (e) {
+      return { ok: false, reason: 'invalid-copy-dir', detail: (e && e.message) || 'cannot read copy-dir' };
+    }
+    if (entries.length > 0) {
+      const cur = safeCurrentTarget(resolvedCopy);
+      if (cur.exists && !cur.valid) {
+        return { ok: false, reason: 'corrupt-copy-dir', detail: cur.detail };
+      }
+      if (!isManagedServiceCopyDir(resolvedCopy)) {
+        return {
+          ok: false,
+          reason: 'unmanaged-copy-dir',
+          detail:
+            'copy-dir already exists, is not empty, and is not an existing keyflip service copy (missing valid .commit and .service-meta.json markers)',
+        };
+      }
+    }
+  }
+  return { ok: true, path: resolvedCopy };
+}
+
+function readCopyCommit(copyDir) {
+  if (!copyDir) return null;
+  const cur = safeCurrentTarget(copyDir);
+  if (cur.exists && cur.valid) {
+    const c = readCommitFile(path.join(cur.targetAbs, COMMIT_FILE));
+    if (c) return c;
+  }
+  return readCommitFile(path.join(copyDir, COMMIT_FILE));
+}
+
+function readCopyMeta(copyDir) {
+  if (!copyDir) return null;
+  const cur = safeCurrentTarget(copyDir);
+  if (cur.exists && cur.valid) {
+    const m = readMetaFile(path.join(cur.targetAbs, COPY_META_FILE));
+    if (m) return m;
+  }
+  return readMetaFile(path.join(copyDir, COPY_META_FILE));
 }
 
 function copyDirFromArgv(argv) {
   if (!Array.isArray(argv) || argv.length < 2) return null;
   const script = argv[1];
   if (typeof script !== 'string' || !/[\\/]bin[\\/]keyflip\.js$/.test(script)) return null;
-  const candidate = path.resolve(path.dirname(script), '..');
-  return readCopyCommit(candidate) ? candidate : null;
+  const parent = path.resolve(path.dirname(script), '..');
+  if (path.basename(parent) === CURRENT_LINK) {
+    const root = path.dirname(parent);
+    if (readCopyCommit(root)) return root;
+  }
+  return readCopyCommit(parent) ? parent : null;
+}
+
+function writeFileAtomic(filePath, content, mode, suffix) {
+  const tmpPath = filePath + '.tmp.' + suffix;
+  try {
+    fs.writeFileSync(tmpPath, content, { mode: mode });
+    fs.renameSync(tmpPath, filePath);
+  } catch (e) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      /* ignore */
+    }
+    throw e;
+  }
 }
 
 function resolveGitRef(repoDir, ref, runner) {
@@ -162,6 +355,18 @@ function syncServiceCopy(opts) {
     if (!clean.ok) return Object.assign({ copyDir: resolvedCopy }, clean);
   }
 
+  if (opts.fetch === true) {
+    const fetchRes = runner('git', ['-C', repoDir, 'fetch', 'origin', 'main']);
+    if (!fetchRes || fetchRes.code !== 0) {
+      return {
+        ok: false,
+        reason: 'fetch-failed',
+        detail: (fetchRes && fetchRes.stderr && String(fetchRes.stderr).trim()) || 'git fetch origin main failed',
+        copyDir: resolvedCopy,
+      };
+    }
+  }
+
   const refRes = resolveGitRef(repoDir, ref, runner);
   if (!refRes.ok) {
     return { ok: false, reason: 'bad-ref', detail: refRes.detail, copyDir: resolvedCopy };
@@ -173,6 +378,7 @@ function syncServiceCopy(opts) {
       return { ok: false, reason: 'no-origin-main', detail: originRes.detail, copyDir: resolvedCopy };
     }
     if (refRes.sha !== originRes.sha) {
+      const originDesc = opts.fetch ? 'origin/main' : 'local origin/main (unfetched tracking ref)';
       return {
         ok: false,
         reason: 'not-origin-main',
@@ -181,7 +387,9 @@ function syncServiceCopy(opts) {
           ref +
           ' (' +
           refRes.sha.slice(0, 12) +
-          ') is not the tip of origin/main (' +
+          ') is not the tip of ' +
+          originDesc +
+          ' (' +
           originRes.sha.slice(0, 12) +
           ')',
         commit: refRes.sha,
@@ -195,7 +403,6 @@ function syncServiceCopy(opts) {
   const parentDir = path.dirname(resolvedCopy);
   const baseName = path.basename(resolvedCopy);
   const stageDir = path.join(parentDir, '.' + baseName + '.stage.' + process.pid + '.' + nowMs);
-  const backupDir = path.join(parentDir, '.' + baseName + '.old.' + process.pid + '.' + nowMs);
   const tarFile = stageDir + '.tar';
 
   function cleanupStage() {
@@ -285,50 +492,104 @@ function syncServiceCopy(opts) {
       }
     }
 
-    fs.writeFileSync(path.join(stageDir, COMMIT_FILE), refRes.sha + '\n', { mode: 0o644 });
-    fs.writeFileSync(
-      path.join(stageDir, COPY_META_FILE),
-      JSON.stringify(
-        {
-          commit: refRes.sha,
-          repoDir: repoDir,
-          ref: String(ref),
-          updatedAt: new Date(nowMs).toISOString(),
-        },
-        null,
-        2,
-      ) + '\n',
-      { mode: 0o644 },
-    );
+    const metaObj = {
+      managedBy: MANAGED_BY,
+      commit: refRes.sha,
+      repoDir: repoDir,
+      ref: String(ref),
+      originMainRefSource: opts.fetch ? 'fetched' : 'local-tracking',
+      updatedAt: new Date(nowMs).toISOString(),
+    };
 
-    if (fs.existsSync(resolvedCopy)) {
-      fs.renameSync(resolvedCopy, backupDir);
+    fs.writeFileSync(path.join(stageDir, COMMIT_FILE), refRes.sha + '\n', { mode: 0o644 });
+    fs.writeFileSync(path.join(stageDir, COPY_META_FILE), JSON.stringify(metaObj, null, 2) + '\n', { mode: 0o644 });
+
+    const prevCur = safeCurrentTarget(resolvedCopy);
+    if (prevCur.exists && !prevCur.valid) {
+      cleanupStage();
+      return { ok: false, reason: 'corrupt-copy-dir', detail: prevCur.detail, copyDir: resolvedCopy };
     }
+    const prevReleaseName = prevCur.exists && prevCur.valid ? prevCur.releaseName : null;
+
+    const releasesDir = path.join(resolvedCopy, RELEASES_DIR);
+    fs.mkdirSync(releasesDir, { recursive: true });
+    let relName = refRes.sha.slice(0, 12) + '-' + nowMs + '-' + process.pid;
+    let seq = 1;
+    while (fs.existsSync(path.join(releasesDir, relName))) {
+      relName = refRes.sha.slice(0, 12) + '-' + nowMs + '-' + process.pid + '-' + seq;
+      seq += 1;
+    }
+    const releaseDir = path.join(releasesDir, relName);
+    fs.renameSync(stageDir, releaseDir);
+
+    if (typeof opts.onBeforeSwap === 'function') {
+      opts.onBeforeSwap({
+        copyDir: resolvedCopy,
+        releaseDir: releaseDir,
+        script: path.join(resolvedCopy, CURRENT_LINK, 'bin', 'keyflip.js'),
+      });
+    }
+
+    const tmpLink = path.join(resolvedCopy, '.' + CURRENT_LINK + '.tmp.' + process.pid + '.' + nowMs);
+    const currentLink = path.join(resolvedCopy, CURRENT_LINK);
+    const relTarget = path.join(RELEASES_DIR, relName);
     try {
-      fs.renameSync(stageDir, resolvedCopy);
+      fs.symlinkSync(relTarget, tmpLink);
+      fs.renameSync(tmpLink, currentLink);
     } catch (swapErr) {
-      if (fs.existsSync(backupDir) && !fs.existsSync(resolvedCopy)) {
-        try {
-          fs.renameSync(backupDir, resolvedCopy);
-        } catch {
-          /* best effort restore */
-        }
-      }
-      throw swapErr;
-    }
-    if (fs.existsSync(backupDir)) {
       try {
-        fs.rmSync(backupDir, { recursive: true, force: true });
+        fs.rmSync(tmpLink, { force: true });
       } catch {
         /* ignore */
       }
+      try {
+        fs.rmSync(releaseDir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+      throw swapErr;
     }
+
+    const suffix = process.pid + '.' + nowMs;
+    writeFileAtomic(path.join(resolvedCopy, COMMIT_FILE), refRes.sha + '\n', 0o644, suffix);
+    writeFileAtomic(
+      path.join(resolvedCopy, COPY_META_FILE),
+      JSON.stringify(Object.assign({ release: relName }, metaObj), null, 2) + '\n',
+      0o644,
+      suffix,
+    );
+
+    try {
+      const releaseEntries = fs.readdirSync(releasesDir);
+      for (let i = 0; i < releaseEntries.length; i++) {
+        const entryName = releaseEntries[i];
+        if (entryName === relName || entryName === prevReleaseName) continue;
+        if (!RELEASE_DIR_RE.test(entryName)) continue;
+        const oldPath = path.join(releasesDir, entryName);
+        try {
+          if (fs.lstatSync(oldPath).isDirectory()) {
+            fs.rmSync(oldPath, { recursive: true, force: true });
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+
     return {
       ok: true,
       copyDir: resolvedCopy,
-      script: path.join(resolvedCopy, 'bin', 'keyflip.js'),
+      releaseDir: releaseDir,
+      script: path.join(resolvedCopy, CURRENT_LINK, 'bin', 'keyflip.js'),
       commit: refRes.sha,
       originMainCommit: originRes.ok ? originRes.sha : null,
+      originMainRefSource: opts.fetch ? 'fetched' : 'local-tracking',
+      fetched: !!opts.fetch,
+      originMainNote: opts.fetch
+        ? 'fetched origin/main from remote'
+        : 'compared against local remote-tracking ref origin/main (not fetched; pass --fetch or run git fetch origin first)',
       repoDir: repoDir,
     };
   } catch (e) {
@@ -416,11 +677,13 @@ function installLaunchd(opts) {
       repoDir: opts.repoDir,
       copyDir: opts.copyDir,
       ref: opts.ref,
+      fetch: opts.fetch,
       requireClean: opts.requireClean,
       requireOriginMain: opts.requireOriginMain,
       installProdDeps: opts.installProdDeps,
       run: runner,
       copyFiles: opts.copyFiles,
+      onBeforeSwap: opts.onBeforeSwap,
       nowMs: opts.nowMs,
     });
     if (!copySync.ok) {
@@ -538,11 +801,13 @@ function installCron(opts) {
       repoDir: opts.repoDir,
       copyDir: opts.copyDir,
       ref: opts.ref,
+      fetch: opts.fetch,
       requireClean: opts.requireClean,
       requireOriginMain: opts.requireOriginMain,
       installProdDeps: opts.installProdDeps,
       run: runner,
       copyFiles: opts.copyFiles,
+      onBeforeSwap: opts.onBeforeSwap,
       nowMs: opts.nowMs,
     });
     if (!copySync.ok) {
@@ -608,11 +873,13 @@ function refresh(ctx, opts) {
     repoDir: repoDir,
     copyDir: copyDir,
     ref: opts.ref || 'origin/main',
+    fetch: opts.fetch,
     requireClean: true,
     requireOriginMain: true,
     installProdDeps: opts.installProdDeps,
     run: runner,
     copyFiles: opts.copyFiles,
+    onBeforeSwap: opts.onBeforeSwap,
     nowMs: opts.nowMs,
   });
 }
@@ -682,6 +949,8 @@ function status(ctx, opts) {
     out.copyDir = detectedCopyDir || null;
     out.copyCommit = detectedCopyDir ? readCopyCommit(detectedCopyDir) : null;
     out.originMainCommit = null;
+    out.originMainRefSource = null;
+    out.originMainNote = null;
     out.matchesOriginMain = null;
     if (out.copyCommit) {
       const meta = readCopyMeta(detectedCopyDir);
@@ -689,14 +958,17 @@ function status(ctx, opts) {
       const originRes = resolveGitRef(repoDir, 'origin/main', runner);
       if (originRes.ok) {
         out.originMainCommit = originRes.sha;
+        out.originMainRefSource = 'local-tracking';
+        out.originMainNote =
+          'compared against local remote-tracking ref origin/main (run git fetch origin to verify remote)';
         out.matchesOriginMain = out.copyCommit === originRes.sha;
         if (!out.matchesOriginMain) {
           out.copyWarning =
             'service copy (' +
             out.copyCommit.slice(0, 12) +
-            ') differs from origin/main (' +
+            ') differs from local origin/main (' +
             originRes.sha.slice(0, 12) +
-            ') — run: keyflip autoswitch service refresh';
+            ') — run: git fetch origin && keyflip autoswitch service refresh';
         }
       }
     }
@@ -735,6 +1007,8 @@ export {
   readCopyCommit,
   readCopyMeta,
   copyDirFromArgv,
+  validateCopyDir,
+  isManagedServiceCopyDir,
   resolveGitRef,
   checkCleanTree,
   syncServiceCopy,
