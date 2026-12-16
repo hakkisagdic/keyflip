@@ -3718,6 +3718,22 @@ async function build(ctx, opts) {
       secretsMasked: 0,
     };
   }
+  let embedSkipped = null;
+  if (!opts.embedOnly && (opts.embed || opts.semantic)) {
+    const liveShards = embedShardStatuses(ctx);
+    if (liveShards.length > 0) {
+      const shardLabels = liveShards.map(function (s) {
+        return s.shard;
+      });
+      embedSkipped = { reason: 'shards-running', shards: shardLabels };
+      opts = Object.assign({}, opts, { embed: false, semantic: false, background: false });
+      if (typeof opts.log === 'function') {
+        opts.log(
+          'embedding skipped: sharded embedding is running (' + shardLabels.join(', ') + '); this run only indexes',
+        );
+      }
+    }
+  }
   const box = {};
   // The CLI asks for this: SIGTERM (the daemon's timeout) or Ctrl-C stops the run like its own limits do, so the
   // conversations scanned so far are committed instead of lost. A second signal exits at once.
@@ -3741,6 +3757,7 @@ async function build(ctx, opts) {
     const fresh = !opts.embedOnly && !readMeta(ctx);
     if (!opts.embedOnly) ensureTokenVersion(ctx);
     const report = await buildRun(ctx, opts, box);
+    if (embedSkipped) report.embedSkipped = embedSkipped;
     if (fresh) stampFreshTokens(ctx);
     return report;
   } finally {
@@ -4019,6 +4036,7 @@ async function runEmbedPhase({
                 if (buildHolder) {
                   report.stopped = {
                     reason: 'build-lock',
+                    pid: buildHolder.pid || null,
                     message: 'yielding to conv index build/rescrub (pid ' + buildHolder.pid + ')',
                   };
                   guard.log(report.stopped.message);
@@ -9894,10 +9912,28 @@ function mergeScored(a, b, want) {
 
 async function semantic(ctx, query, opts) {
   opts = opts || {};
-  const tStart = Date.now();
+  const clock = typeof opts._now === 'function' ? opts._now : () => Math.round(performance.now());
+  const readClock = () => {
+    const t = clock();
+    return typeof t === 'number' && Number.isFinite(t) ? t : null;
+  };
+  let lastT = readClock();
+  let tStart = lastT;
+  function tick() {
+    const t = readClock();
+    if (t === null) return 0;
+    if (lastT === null) {
+      tStart = lastT = t;
+      return 0;
+    }
+    if (t <= lastT) return 0;
+    const dt = t - lastT;
+    lastT = t;
+    return dt;
+  }
   const meta = readMeta(ctx);
   if (!meta) return { ok: false, reason: 'no-index', hits: [] };
-  const metaMs = Date.now() - tStart;
+  const metaMs = tick();
   const chosen = (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
   if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
   const isRaw = meta.layer === 'raw';
@@ -9916,11 +9952,11 @@ async function semantic(ctx, query, opts) {
     });
   }
   const present = presentOf(meta, keys, isRaw, inLegacy, spRows, chosen.hash);
-  const spaceMs = Date.now() - tStart - metaMs;
   if (!present.length) return { ok: false, reason: 'no-vectors', hits: [] };
   let totalVectors = 0;
   for (const p of present) totalVectors += p.count;
   if (!totalVectors) return { ok: false, reason: 'no-vectors', hits: [] };
+  const spaceMs = tick();
 
   // Which sources the bits file still describes. A source whose present sig no
   // longer matches is not trusted: it is scanned exactly into the same result.
@@ -9930,32 +9966,35 @@ async function semantic(ctx, query, opts) {
   let validIds = null;
   let invalid = present;
   let validVectors = 0;
-  if (!opts.exact && !opts.fullScan) bits = bitsOf(ctx, chosen, isRaw);
-  if (bits) {
-    const byId = new Map();
-    for (const s of bits.sources) byId.set(s.id, s);
-    validIds = [];
-    invalid = [];
-    for (const p of present) {
-      const e = byId.get(p.id);
-      if (e && e.count === p.count && e.sig === presentSig(p, chosen.hash)) {
-        validIds.push({ id: p.id, place: placeOf.get(p.id) });
-        validVectors += p.count;
-      } else {
-        invalid.push(p);
+  let bitsMs = 0;
+  if (!opts.exact && !opts.fullScan) {
+    bits = bitsOf(ctx, chosen, isRaw);
+    if (bits) {
+      const byId = new Map();
+      for (const s of bits.sources) byId.set(s.id, s);
+      validIds = [];
+      invalid = [];
+      for (const p of present) {
+        const e = byId.get(p.id);
+        if (e && e.count === p.count && e.sig === presentSig(p, chosen.hash)) {
+          validIds.push({ id: p.id, place: placeOf.get(p.id) });
+          validVectors += p.count;
+        } else {
+          invalid.push(p);
+        }
+      }
+      const invalidVectors = totalVectors - validVectors;
+      if (!validIds.length || invalidVectors / totalVectors > 0.1) {
+        bits = null;
+        validIds = null;
+        invalid = present;
       }
     }
-    const invalidVectors = totalVectors - validVectors;
-    if (!validIds.length || invalidVectors / totalVectors > 0.1) {
-      bits = null;
-      validIds = null;
-      invalid = present;
-    }
+    bitsMs += tick();
   }
 
   // Do not ask the embedding endpoint for a query vector when no source has one: hybrid search
   // used to spend a network round-trip on every call and then silently rank by BM25 only.
-  const tQuery = Date.now();
   let qv;
   try {
     const qEmbedOpts = {
@@ -9976,7 +10015,7 @@ async function semantic(ctx, query, opts) {
     return { ok: false, reason: 'embed-failed', detail: (e && e.message) || String(e), hits: [] };
   }
   if (!Array.isArray(qv) || !qv.length) return { ok: false, reason: 'no-query-vector', hits: [] };
-  const queryMs = Date.now() - tQuery;
+  const queryMs = tick();
   // Score first, hydrate later. Building a snippet (and reading the chunk file) for every one of
   // ~120k chunks — almost all of which score > 0 on cosine — made one query take minutes. The
   // ranking only needs id/index/score; text is read for the top candidates that can reach the page.
@@ -9991,14 +10030,11 @@ async function semantic(ctx, query, opts) {
   let observedDim = 0;
   let scanned = 0;
   let scan = 'full';
-  let bitsMs = 0;
   let rowsMs = 0;
   if (bits) {
-    const tb = Date.now();
     const select = typeof opts._selectBits === 'function' ? opts._selectBits : _convbits.select; // a test's own ranking
     const cands = select(bits, qv, validIds, bitsWantOf(ctx, totalVectors));
-    bitsMs = Date.now() - tb;
-    const tr = Date.now();
+    bitsMs += tick();
     let unreadSources = 0;
     let fallback = false;
     if (cands.length) {
@@ -10042,19 +10078,17 @@ async function semantic(ctx, query, opts) {
       scanned = 0;
       scan = 'full';
     }
-    rowsMs = Date.now() - tr;
+    rowsMs += tick();
   }
   if (!scored) {
-    const tr = Date.now();
     const full = scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, want);
     scored = full.scored;
     covered = full.covered;
     observedDim = full.observedDim;
     scanned = full.scanned;
     scan = 'full';
-    rowsMs = Date.now() - tr;
+    rowsMs += tick();
   }
-  const tText = Date.now();
   const needlesForQuery = needles(_bm25.tokenize(query), query);
   const chunkCache = new Map();
   const hits = [];
@@ -10118,7 +10152,7 @@ async function semantic(ctx, query, opts) {
     if (c.h) seenHash.set(c.h, hit);
     hits.push(hit);
   }
-  const textMs = Date.now() - tText;
+  const textMs = tick();
   return {
     ok: true,
     mode: 'semantic',
@@ -10137,7 +10171,7 @@ async function semantic(ctx, query, opts) {
       bits: bitsMs,
       rows: rowsMs,
       text: textMs,
-      total: Date.now() - tStart,
+      total: lastT !== null && tStart !== null ? lastT - tStart : 0,
     },
   };
 }
@@ -10694,6 +10728,7 @@ export {
   metaPath,
   metaLockPath,
   buildLockPath,
+  peekLiveBuildLock,
   embedLockPath,
   embedRatePath,
   buildLockPredatesBoot as _buildLockPredatesBoot,

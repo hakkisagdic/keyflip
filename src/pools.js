@@ -1168,34 +1168,60 @@ function parkedPath(ctx) {
   return path.join(ctx.configDir, PARKED_FILE);
 }
 
+// A pool key is <source>, <source>:<account> or <source>:<account>:<model>. The source and the account end at
+// the first and the second ":"; the model is everything after the second ":", so a model id may hold "/", "."
+// and ":" itself (for example "deepseek:tokenrouter-2:deepseek/deepseek-chat:free"). A key without a model
+// stands for every model of that account (or of the whole source); a key with a model parks that model only.
+const POOL_KEY_HELP = '<source>, <source>:<account> or <source>:<account>:<model>';
+
+function badPart(v, max) {
+  return !v || v.length > max || PROTO_KEYS.indexOf(v) !== -1 || /\s/.test(v) || CTRL_RE.test(v);
+}
+
 function splitPoolKey(rawKey) {
   if (typeof rawKey !== 'string') return null;
   const s = rawKey.trim();
-  if (!s || s.length > 120 || /\s/.test(s) || CTRL_RE.test(s)) return null;
+  if (!s || s.length > 240 || /\s/.test(s) || CTRL_RE.test(s)) return null;
   const idx = s.indexOf(':');
   if (idx === -1) {
     if (!POOL_SOURCE_RE.test(s) || PROTO_KEYS.indexOf(s) !== -1) return null;
-    return { key: s, source: s, account: null };
+    return { key: s, source: s, account: null, model: null };
   }
   const source = s.slice(0, idx);
-  const account = s.slice(idx + 1);
   if (!POOL_SOURCE_RE.test(source) || PROTO_KEYS.indexOf(source) !== -1) return null;
-  if (
-    !account ||
-    account.length > 80 ||
-    PROTO_KEYS.indexOf(account) !== -1 ||
-    /\s/.test(account) ||
-    CTRL_RE.test(account)
-  ) {
-    return null;
-  }
-  return { key: source + ':' + account, source: source, account: account };
+  const rest = s.slice(idx + 1);
+  const idx2 = rest.indexOf(':');
+  const account = idx2 === -1 ? rest : rest.slice(0, idx2);
+  if (badPart(account, 80)) return null;
+  if (idx2 === -1) return { key: source + ':' + account, source: source, account: account, model: null };
+  const model = rest.slice(idx2 + 1);
+  if (badPart(model, 120)) return null;
+  return { key: source + ':' + account + ':' + model, source: source, account: account, model: model };
 }
 
 function validatePoolKey(rawKey) {
   const parsed = splitPoolKey(rawKey);
-  if (!parsed) throw new Error('invalid pool key: expected <source> or <source>:<account>');
+  if (!parsed) throw new Error('invalid pool key: expected ' + POOL_KEY_HELP);
   return parsed;
+}
+
+// The park that stops <source>[:<account>[:<model>]]: the model's own key, then its account's, then the whole
+// source's. A model key never stops another model or the account as a whole. null when nothing parks it.
+function parkedHit(parkedMap, source, account, model) {
+  if (!isObj(parkedMap) || typeof source !== 'string') return null;
+  const keys = [];
+  if (account && model) keys.push(source + ':' + account + ':' + model);
+  if (account) keys.push(source + ':' + account);
+  keys.push(source);
+  for (let i = 0; i < keys.length; i++) {
+    if (Object.prototype.hasOwnProperty.call(parkedMap, keys[i])) return { key: keys[i], entry: parkedMap[keys[i]] };
+  }
+  return null;
+}
+
+// The ledger has no model field: a model park carries its model at the front of the reason.
+function ledgerReason(parsed, until, cause) {
+  return (parsed.model ? 'model=' + parsed.model + ' ' : '') + 'until=' + until + ' cause=' + cause;
 }
 
 function validateBy(rawBy) {
@@ -1284,7 +1310,9 @@ function pruneExpiredUnderLock(ctx, current, nowMs, deps) {
         account: parsed ? parsed.account : null,
         owner: (item.entry && item.entry.by) || null,
         result: 'expired',
-        reason: 'until=' + item.entry.until + ' cause=expired',
+        reason: parsed
+          ? ledgerReason(parsed, item.entry.until, 'expired')
+          : 'until=' + item.entry.until + ' cause=expired',
       },
       { nowMs: nowMs },
     );
@@ -1365,7 +1393,7 @@ async function parkPool(ctx, opts, deps) {
         account: parsed.account,
         owner: by,
         result: 'parked',
-        reason: 'until=' + until + ' cause=' + cause,
+        reason: ledgerReason(parsed, until, cause),
       },
       { nowMs: nowMs },
     );
@@ -1375,11 +1403,66 @@ async function parkPool(ctx, opts, deps) {
   }
 }
 
+// Limit evidence (--detect). A pattern that is a bare number ("429") is an HTTP status: it counts only as a token
+// of its own ("429", "HTTP 429", "status 429", "429: too many requests"), never inside a longer number, an id,
+// a path or a timestamp ("14290", "req-429", "/v1/429", "18:14:29.429Z"). Textual patterns are case-insensitive
+// literal substrings. Before any pattern is tried, every NOT-A-LIMIT phrase below is blanked out of the text:
+// a timeout, a dropped connection or a 502/503/504 is a transport or server failure, and it never parks a pool,
+// even when somebody configured a pattern that would match it. A real limit elsewhere in the same log still parks.
+const STATUS_TOKEN_PRE = '(?<![A-Za-z0-9_.,/\\-])';
+const STATUS_TOKEN_POST = '(?![A-Za-z0-9_/\\-]|[.,]\\d)';
+function statusTokenRe(digits, flags) {
+  return new RegExp(STATUS_TOKEN_PRE + digits + STATUS_TOKEN_POST, flags || '');
+}
+const NOT_A_LIMIT_PATTERNS = [
+  /\btime[ds]?[ -]?outs?\b/gi, // timeout, timed out, time-out, stream timeout, operation timed out
+  /\bE(?:TIMEDOUT|SOCKETTIMEDOUT|CONNRESET|CONNREFUSED|CONNABORTED|PIPE|AI_AGAIN|NOTFOUND|HOSTUNREACH|NETUNREACH)\b/g,
+  /\bconnection (?:reset|refused|closed|aborted|error|lost|dropped)(?: by peer)?\b/gi,
+  /\bsocket hang up\b/gi,
+  /\bnetwork (?:error|failure)\b/gi,
+  /\bfetch failed\b/gi,
+  /\bpremature close\b/gi,
+  /\b(?:the )?operation was aborted\b/gi,
+  /\bAbortError\b/g,
+  /\bbad gateway\b/gi,
+  /\bgateway time-?out\b/gi,
+  /\bservice (?:is )?(?:temporarily )?unavailable\b/gi,
+  statusTokenRe('50[234]', 'g'),
+];
+const PARK_REASON_MAX = 60;
+
+function blankNonLimits(text) {
+  let out = text;
+  NOT_A_LIMIT_PATTERNS.forEach(function (re) {
+    re.lastIndex = 0;
+    out = out.replace(re, function (m) {
+      return ' '.repeat(m.length);
+    });
+  });
+  return out;
+}
+
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// The regex a configured pattern stands for: a bare number is a status token, anything else a literal substring.
+function extraPatternRe(raw) {
+  const p = String(raw).trim();
+  if (/^\d{1,6}$/.test(p)) return statusTokenRe(p, '');
+  return new RegExp(escapeRe(p), 'i');
+}
+
+// Returns { matched, patternIndex, index, length }: index/length locate the evidence in the text that was given.
 function matchParkPattern(ctx, source, text) {
-  const s = String(text || '');
+  const s = blankNonLimits(String(text || ''));
+  const res = function (i, m) {
+    return { matched: true, patternIndex: i, index: m.index, length: m[0].length };
+  };
   const builtin = BUILTIN_PARK_PATTERNS[source] || [];
   for (let i = 0; i < builtin.length; i++) {
-    if (builtin[i].test(s)) return { matched: true, patternIndex: i };
+    const m = new RegExp(builtin[i].source, builtin[i].flags.replace('g', '')).exec(s);
+    if (m) return res(i, m);
   }
   let extra = [];
   try {
@@ -1387,13 +1470,33 @@ function matchParkPattern(ctx, source, text) {
   } catch {
     extra = [];
   }
-  const lower = s.toLowerCase();
+  if (!Array.isArray(extra)) extra = [];
   for (let j = 0; j < extra.length; j++) {
-    if (extra[j] && lower.indexOf(extra[j].toLowerCase()) !== -1) {
-      return { matched: true, patternIndex: builtin.length + j };
-    }
+    if (typeof extra[j] !== 'string' || !extra[j].trim()) continue;
+    const m = extraPatternRe(extra[j]).exec(s);
+    if (m) return res(builtin.length + j, m);
   }
-  return { matched: false, patternIndex: -1 };
+  return { matched: false, patternIndex: -1, index: -1, length: 0 };
+}
+
+// "limit: <the line from a little before the evidence>", scrubbed of secrets, e-mail addresses and the home
+// path BEFORE it is cut to PARK_REASON_MAX characters, so a cut never leaves half a key behind.
+function limitReason(text, m, home) {
+  const s = String(text || '');
+  let lineStart = s.lastIndexOf('\n', m.index) + 1;
+  const nl = s.indexOf('\n', m.index + m.length);
+  const lineEnd = nl === -1 ? s.length : nl;
+  // Keep a short label in front of the evidence ("tokenrouter-2 429: ..."), starting on a word.
+  if (m.index - lineStart > 24) {
+    const from = m.index - 24;
+    const sp = s.indexOf(' ', from);
+    lineStart = sp !== -1 && sp < m.index ? sp + 1 : m.index;
+  }
+  const line = s.slice(lineStart, Math.min(lineEnd, lineStart + 400));
+  const clean = sanitizeShortText(line, 400, home);
+  let cut = clean.length > PARK_REASON_MAX ? clean.slice(0, PARK_REASON_MAX - 1).trimEnd() + '…' : clean;
+  if (!cut) cut = 'matched pattern ' + m.patternIndex;
+  return 'limit: ' + cut;
 }
 
 async function detectAndPark(ctx, opts, deps) {
@@ -1409,6 +1512,7 @@ async function detectAndPark(ctx, opts, deps) {
   if (!m.matched) {
     return { matched: false, parked: false, alreadyParked: false, key: parsed.key };
   }
+  const reason = limitReason(capped, m, ctx && ctx.home);
   const f = (deps && deps.fs) || fs;
   const l = await acquireParkedLock(ctx, deps);
   try {
@@ -1424,7 +1528,6 @@ async function detectAndPark(ctx, opts, deps) {
         patternIndex: m.patternIndex,
       };
     }
-    const reason = 'pattern ' + m.patternIndex;
     const entry = {
       since: new Date(nowMs).toISOString(),
       until: until,
@@ -1441,7 +1544,7 @@ async function detectAndPark(ctx, opts, deps) {
         account: parsed.account,
         owner: by,
         result: 'parked',
-        reason: 'until=' + until + ' cause=' + reason,
+        reason: ledgerReason(parsed, until, reason),
       },
       { nowMs: nowMs },
     );
@@ -1483,7 +1586,7 @@ async function unparkPool(ctx, opts, deps) {
         account: parsed.account,
         owner: by,
         result: 'manual',
-        reason: 'until=' + prev.until + ' cause=manual',
+        reason: ledgerReason(parsed, prev.until, 'manual'),
       },
       { nowMs: nowMs },
     );
@@ -1795,16 +1898,11 @@ async function readPools(ctx, deps) {
   }
   const matchedKeys = Object.create(null);
   pools.forEach(function (p) {
-    const acctKey = p.source + ':' + p.account;
-    const srcKey = p.source;
-    const hitKey = Object.prototype.hasOwnProperty.call(parkedMap, acctKey)
-      ? acctKey
-      : Object.prototype.hasOwnProperty.call(parkedMap, srcKey)
-        ? srcKey
-        : null;
-    if (!hitKey) return;
-    const hit = parkedMap[hitKey];
-    matchedKeys[hitKey] = true;
+    // A reader row is a whole account: only an account or a source park stops it. A model park is its own row.
+    const found = parkedHit(parkedMap, p.source, p.account, null);
+    if (!found) return;
+    const hit = found.entry;
+    matchedKeys[found.key] = true;
     p.state = 'parked';
     p.parked = { since: hit.since, until: hit.until, reason: hit.reason };
     p.willExpireUnused = false;
@@ -1820,7 +1918,11 @@ async function readPools(ctx, deps) {
         {
           source: parsed.source,
           account: parsed.account || 'default',
-          pool: parsed.source === 'copilot' ? 'monthly premium requests' : 'parked',
+          pool: parsed.model
+            ? 'model ' + parsed.model
+            : parsed.source === 'copilot'
+              ? 'monthly premium requests'
+              : 'parked',
           unit: parsed.source === 'copilot' ? 'req' : 'pct',
           resetsAt: entry.until,
           asOf: entry.since,
@@ -2420,6 +2522,29 @@ async function runCli(ctx, rest, io, deps) {
     if (sub === 'parked') {
       const f = parseCliArgs(rest.slice(1));
       const res = await readParked(ctx, deps);
+      if (f._[0] !== undefined) {
+        // "is this key stopped?": its own park, its account's or its source's. Exit 1 when nothing parks it.
+        const q = validatePoolKey(f._[0]);
+        const found = parkedHit(res.parked, q.source, q.account, q.model);
+        const out = { key: q.key, parked: !!found, by: found ? found.key : null, entry: found ? found.entry : null };
+        if (!found) {
+          if (io.setExitCode) io.setExitCode(1);
+          else process.exitCode = 1;
+        }
+        if (io.JSON_MODE || f.json) return io.jsonOut(out);
+        return io.print(
+          found
+            ? q.key +
+                ' is parked by ' +
+                found.key +
+                ' until ' +
+                found.entry.until +
+                ' (' +
+                (found.entry.reason || 'manual') +
+                ')'
+            : q.key + ' is not parked',
+        );
+      }
       if (io.JSON_MODE || f.json) return io.jsonOut(res);
       return io.print(renderParkedText(res));
     }
@@ -2457,8 +2582,8 @@ async function runCli(ctx, rest, io, deps) {
             r.key +
             ' until ' +
             r.entry.until +
-            ' (pattern ' +
-            r.patternIndex +
+            ' (' +
+            (r.entry.reason || 'manual') +
             ')',
         );
       }
@@ -2541,7 +2666,8 @@ const mcpTools = [
       properties: {
         key: {
           type: 'string',
-          description: 'Pool key (<source> or <source>:<account>, e.g. "copilot" or "claude:work").',
+          description:
+            'Pool key: <source>, <source>:<account> (every model of that account) or <source>:<account>:<model> (that model only; the model is everything after the second ":"), e.g. "copilot", "claude:work" or "deepseek:tokenrouter-2:deepseek/deepseek-chat".',
         },
         until: {
           type: 'string',
@@ -2599,6 +2725,8 @@ export {
   unparkPool,
   detectAndPark,
   matchParkPattern,
+  parkedHit,
+  validatePoolKey,
   renderText,
   evaluate,
   applyExceptions,

@@ -858,7 +858,7 @@ test('6. cmdAutoswitch log line for limit-signal engage and switch (formatter + 
   const outText = printed.join('');
   assert.match(
     outText,
-    /\[\d{2}:\d{2}:\d{2}\] Claude Code hit the weekly limit \(resets Nov 16 09:00\) — no account with headroom — API failover engaged/,
+    /\[2026-11-12T13:01:12\+03:00\] Claude Code hit the weekly limit \(resets Nov 16 09:00\) — no account with headroom — API failover engaged/,
   );
   const st = failover.state(ctx);
   assert.ok(st && st.engaged, 'failover must be engaged after cmdAutoswitch --once');

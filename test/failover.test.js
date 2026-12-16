@@ -558,7 +558,7 @@ test('the loud notifier never raises a banner when the desktop setting is off', 
       return { code: 0, stdout: '', stderr: '' };
     },
   });
-  assert.deepStrictEqual(calls, ['/usr/bin/osascript']);
+  assert.deepStrictEqual(calls, [path.join(ctx.home, 'Applications', 'Keyflip.app', 'Contents', 'MacOS', 'Keyflip')]);
 });
 
 test('engage refuses when the gateway is not ready, and changes nothing', async function () {

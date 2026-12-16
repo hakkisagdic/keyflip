@@ -191,29 +191,70 @@ test('stripSecrets does not mutate the caller object and neutralizes __proto__ k
 });
 
 // ---- send: desktop (macOS) ----
-test('desktop notification runs osascript with an escaped, single-line script', async function () {
+test('desktop notification runs Keyflip.app with separate argv flags and no osascript', async function () {
   const ctx = makeCtx({ platform: 'darwin' });
   notify.setConfig(ctx, { desktop: true, events: ['switch'] });
   const run = runRecorder({ code: 0 });
   const r = await notify.send(ctx, 'switch', { message: 'He said "hi"\nthen left \\o/' }, { run: run });
   assert.strictEqual(r.sent, true);
   assert.strictEqual(run.calls.length, 1);
-  assert.strictEqual(run.calls[0].cmd, '/usr/bin/osascript');
-  const script = run.calls[0].args[1];
-  assert.match(script, /display notification/);
-  assert.match(script, /with title "keyflip"/);
-  assert.strictEqual(script.indexOf('\n'), -1, 'newline was stripped (no AppleScript injection)');
-  assert.ok(script.indexOf('\\"hi\\"') !== -1, 'inner quotes escaped');
+  assert.match(run.calls[0].cmd, /Keyflip\.app\/Contents\/MacOS\/Keyflip$/);
+  assert.notStrictEqual(run.calls[0].cmd, '/usr/bin/osascript');
+  assert.deepStrictEqual(run.calls[0].args, [
+    '--title',
+    'Keyflip: switch',
+    '--body',
+    'He said "hi" then left \\o/',
+    '--group',
+    'switch',
+  ]);
 });
 
-test('desktop is skipped (not sent) off macOS', async function () {
+test('desktop channel reports app-missing (exit 3) and not-allowed (exit 4) to notify.log without osascript', async function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  notify.setConfig(ctx, { desktop: true, events: ['switch'] });
+
+  const missingRun = runRecorder({ code: 0 });
+  const rMissing = await notify.send(
+    ctx,
+    'switch',
+    { message: 'desktop missing test' },
+    { run: missingRun, checkAppExists: true, appPath: ctx.home + '/NoSuchKeyflip.app' },
+  );
+  assert.strictEqual(rMissing.sent, false);
+  assert.strictEqual(missingRun.calls.length, 0);
+  assert.strictEqual(rMissing.channels[0].channel, 'desktop');
+  assert.strictEqual(rMissing.channels[0].ok, false);
+  assert.strictEqual(rMissing.channels[0].code, 3);
+  assert.strictEqual(rMissing.channels[0].reason, 'app-missing');
+
+  const deniedRun = runRecorder({ code: 4 });
+  const rDenied = await notify.send(ctx, 'switch', { message: 'desktop denied test' }, { run: deniedRun });
+  assert.strictEqual(rDenied.sent, false);
+  assert.strictEqual(deniedRun.calls.length, 1);
+  assert.strictEqual(rDenied.channels[0].channel, 'desktop');
+  assert.strictEqual(rDenied.channels[0].ok, false);
+  assert.strictEqual(rDenied.channels[0].code, 4);
+  assert.strictEqual(rDenied.channels[0].reason, 'not-allowed');
+
+  const lines = fs.readFileSync(notify.notifyLogPath(ctx), 'utf8').trim().split('\n');
+  assert.strictEqual(lines.length, 2);
+  assert.match(lines[0], /status=app-missing exit=3/);
+  assert.match(lines[1], /status=not-allowed exit=4/);
+});
+
+test('desktop is skipped (not sent) off macOS and logs one not-macos line', async function () {
   const ctx = makeCtx({ platform: 'linux' });
   notify.setConfig(ctx, { desktop: true, events: ['switch'] });
   const run = runRecorder({ code: 0 });
   const r = await notify.send(ctx, 'switch', { message: 'hi' }, { run: run });
   assert.strictEqual(r.sent, false);
   assert.strictEqual(run.calls.length, 0);
+  assert.strictEqual(r.channels[0].code, 3);
   assert.strictEqual(r.channels[0].reason, 'not-macos');
+  const lines = fs.readFileSync(notify.notifyLogPath(ctx), 'utf8').trim().split('\n');
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /status=not-macos exit=3 group=switch/);
 });
 
 test('with both sinks, a webhook failure still yields sent:true if desktop succeeds', async function () {
