@@ -1365,25 +1365,21 @@ async function runLocked(ctx, opts) {
         continue;
       }
       if (ans.error && ans.error.status === 500) {
-        let serverHealthy = report.embedded > 0;
-        if (!serverHealthy) {
-          const probe = await probeServerHealth(img.hash, idx);
-          if (probe.stopped) {
-            report.stopped = probe.stopped;
-            break;
-          }
-          if (probe.writeError) {
-            fatal(
-              'write',
-              'could not write the image vector: ' +
-                ((probe.writeError && probe.writeError.message) || 'write error') +
-                '; the partial row was rolled back and the image stays pending.',
-            );
-            break;
-          }
-          serverHealthy = !!probe.healthy;
+        const probe = await probeServerHealth(img.hash, idx);
+        if (probe.stopped) {
+          report.stopped = probe.stopped;
+          break;
         }
-        if (serverHealthy) {
+        if (probe.writeError) {
+          fatal(
+            'write',
+            'could not write the image vector: ' +
+              ((probe.writeError && probe.writeError.message) || 'write error') +
+              '; the partial row was rolled back and the image stays pending.',
+          );
+          break;
+        }
+        if (probe.healthy) {
           const prev = qState.strikes[img.hash];
           const runs = (prev ? prev.runs : 0) + 1;
           const attempts = (prev ? prev.attempts : 0) + (ans.attempts || 1);

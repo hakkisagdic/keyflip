@@ -2084,3 +2084,151 @@ test('FAB-5580-K5: CLI/JSON status, corrupt quarantine, crash leftover, and atom
     fs.renameSync = origRename;
   }
 });
+
+test('FAB-5580-K6: outage starting after an earlier success in the same run quarantines nothing', async function () {
+  // Sub-case A: success, then outage of all 500s, over two runs (with pending tail)
+  const ctx = ctxOf();
+  let now = Date.parse('2026-06-06T00:00:00.000Z');
+  const first1 = putImage(ctx, png(2501, 2502));
+  const victim = putImage(ctx, png(2503, 2504));
+  const tail = putImage(ctx, png(2505, 2506));
+  setMtime(first1.file, now - 1000); // newest -> runs first
+  setMtime(victim.file, now - 2000);
+  setMtime(tail.file, now - 3000);
+
+  let runCalls = 0;
+  const outageAfterFirst = async function (url, body) {
+    runCalls++;
+    if (runCalls === 1) {
+      const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+      return { embeddings: [vecOf(h)] };
+    }
+    throw Object.assign(new Error('http 500'), { status: 500, serverError: 'outage' });
+  };
+
+  const r1 = await iv.run(ctx, {
+    post: outageAfterFirst,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(r1.ok, false);
+  assert.strictEqual(r1.embedded, 1);
+  assert.strictEqual(r1.quarantined, 0);
+  assert.strictEqual(r1.waiting, 2);
+  if (fs.existsSync(iv.quarantinePath(ctx))) {
+    const q1 = readQuarantineFile(ctx);
+    assert.strictEqual(q1.strikes[victim.hash], undefined);
+    assert.strictEqual(q1.quarantined[victim.hash], undefined);
+  }
+
+  now += 3600 * 1000;
+  const first2 = putImage(ctx, png(2507, 2508));
+  setMtime(first2.file, now); // newest -> runs first
+  runCalls = 0;
+  const r2 = await iv.run(ctx, {
+    post: outageAfterFirst,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(r2.ok, false);
+  assert.strictEqual(r2.embedded, 1);
+  assert.strictEqual(r2.quarantined, 0);
+  assert.strictEqual(r2.waiting, 2);
+  assert.strictEqual(iv.status(ctx).quarantined, 0);
+  assert.strictEqual(iv.status(ctx).waiting, 2);
+  if (fs.existsSync(iv.quarantinePath(ctx))) {
+    const q2 = readQuarantineFile(ctx);
+    assert.strictEqual(q2.strikes[victim.hash], undefined);
+    assert.strictEqual(q2.quarantined[victim.hash], undefined);
+  }
+
+  // Sub-case B: success, then outage of all 500s, over two runs (no pending tail; probe falls back to already-embedded)
+  const ctx2 = ctxOf();
+  const bFirst1 = putImage(ctx2, png(2511, 2512));
+  const bVictim = putImage(ctx2, png(2513, 2514));
+  setMtime(bFirst1.file, now - 1000);
+  setMtime(bVictim.file, now - 2000);
+
+  runCalls = 0;
+  const br1 = await iv.run(ctx2, {
+    post: outageAfterFirst,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(br1.ok, false);
+  assert.strictEqual(br1.embedded, 1);
+  assert.strictEqual(br1.quarantined, 0);
+  if (fs.existsSync(iv.quarantinePath(ctx2))) {
+    assert.strictEqual(readQuarantineFile(ctx2).strikes[bVictim.hash], undefined);
+  }
+
+  const bFirst2 = putImage(ctx2, png(2515, 2516));
+  setMtime(bFirst2.file, now + 1000);
+  runCalls = 0;
+  const br2 = await iv.run(ctx2, {
+    post: outageAfterFirst,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now + 1000;
+    },
+  });
+  assert.strictEqual(br2.ok, false);
+  assert.strictEqual(br2.embedded, 1);
+  assert.strictEqual(br2.quarantined, 0);
+  assert.strictEqual(iv.status(ctx2).quarantined, 0);
+  assert.strictEqual(iv.status(ctx2).waiting, 1);
+  if (fs.existsSync(iv.quarantinePath(ctx2))) {
+    const bq2 = readQuarantineFile(ctx2);
+    assert.strictEqual(bq2.strikes[bVictim.hash], undefined);
+    assert.strictEqual(bq2.quarantined[bVictim.hash], undefined);
+  }
+
+  // Sub-case C: success, then one genuinely broken image returns 500 while server stays healthy after the 500
+  const ctx3 = ctxOf();
+  const good1 = putImage(ctx3, png(2521, 2522));
+  const bad = putImage(ctx3, png(2523, 2524));
+  setMtime(good1.file, now - 1000);
+  setMtime(bad.file, now - 2000);
+  const onlyBad500 = async function (url, body) {
+    const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+    if (h === bad.hash) throw Object.assign(new Error('http 500'), { status: 500, serverError: 'internal error: OSError' });
+    return { embeddings: [vecOf(h)] };
+  };
+
+  const cr1 = await iv.run(ctx3, {
+    post: onlyBad500,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(cr1.ok, false);
+  assert.strictEqual(cr1.embedded, 1);
+  assert.strictEqual(readQuarantineFile(ctx3).strikes[bad.hash].runs, 1);
+  assert.strictEqual(rowsOf(spaceOf(ctx3)).length, 1);
+
+  now += 1000;
+  const cr2 = await iv.run(ctx3, {
+    post: onlyBad500,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(cr2.ok, false);
+  assert.strictEqual(cr2.quarantined, 1);
+  assert.strictEqual(iv.status(ctx3).quarantined, 1);
+  assert.strictEqual(rowsOf(spaceOf(ctx3)).length, 1);
+});
