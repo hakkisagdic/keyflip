@@ -51,6 +51,10 @@ const DEFAULT_CPU_BUSY_PCT = 20;
 // A Desktop that refused to quit (an unsaved-changes dialog, a hung renderer) is not asked again
 // every tick: once per this long, and the user is told once.
 const QUIT_RETRY_MS = 30 * 60 * 1000;
+const EPISODE_NOTIFY_FILE = '.autoswitch-notify.json';
+const EPISODE_NOTIFY_COOLDOWN_MS = 60 * 60 * 1000;
+const EPISODE_NOTIFY_RETENTION_MS = 24 * 60 * 60 * 1000;
+const _memoryEpisodeNotifies = new WeakMap();
 // While the reason a restart is waiting does not change, the service log gets one line per change and
 // then at most one every this long — never the same line every poll.
 const DEFERRAL_LOG_REPEAT_MS = 10 * 60 * 1000;
@@ -689,6 +693,92 @@ async function defaultNotify(ctx, event, message, opts) {
   return r;
 }
 
+function episodeNotifyPath(ctx) {
+  return path.join(ctx.configDir, EPISODE_NOTIFY_FILE);
+}
+
+function readEpisodeNotifies(ctx) {
+  const map = Object.create(null);
+  if (!ctx || !ctx.configDir) {
+    return ctx && typeof ctx === 'object' ? _memoryEpisodeNotifies.get(ctx) || map : map;
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(episodeNotifyPath(ctx), 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      Object.keys(raw).forEach(function (k) {
+        if (typeof raw[k] === 'number' && Number.isFinite(raw[k])) map[k] = raw[k];
+      });
+    }
+  } catch {
+    /* missing or corrupt map starts empty */
+  }
+  return map;
+}
+
+function writeEpisodeNotifies(ctx, map, nowMs) {
+  const clean = Object.create(null);
+  Object.keys(map).forEach(function (k) {
+    const v = map[k];
+    if (typeof v === 'number' && Number.isFinite(v) && (nowMs === undefined || nowMs - v < EPISODE_NOTIFY_RETENTION_MS)) {
+      clean[k] = v;
+    }
+  });
+  if (!ctx || !ctx.configDir) {
+    if (ctx && typeof ctx === 'object') _memoryEpisodeNotifies.set(ctx, clean);
+    return;
+  }
+  try {
+    fs.mkdirSync(ctx.configDir, { recursive: true });
+    atomicWrite(episodeNotifyPath(ctx), JSON.stringify(clean, null, 2) + '\n', 0o600);
+  } catch {
+    /* best effort */
+  }
+}
+
+async function notifyOncePerEpisode(ctx, episodeKey, sendFn, opts) {
+  opts = opts || {};
+  const key = String(episodeKey || '').trim();
+  if (!key || typeof sendFn !== 'function') return { sent: false, throttled: false };
+  const nowMs = opts.nowMs !== undefined ? opts.nowMs : Date.now();
+  const cooldownMs =
+    typeof opts.cooldownMs === 'number' && Number.isFinite(opts.cooldownMs) && opts.cooldownMs >= 0
+      ? opts.cooldownMs
+      : EPISODE_NOTIFY_COOLDOWN_MS;
+  const map = readEpisodeNotifies(ctx);
+  const lastAt = map[key];
+  if (typeof lastAt === 'number' && Number.isFinite(lastAt) && nowMs >= lastAt && nowMs - lastAt < cooldownMs) {
+    return { sent: false, throttled: true, lastAt: lastAt };
+  }
+  let res;
+  try {
+    res = await sendFn();
+  } catch (e) {
+    return { sent: false, throttled: false, error: (e && e.message) || String(e) };
+  }
+  if (res && typeof res === 'object' && res.ok === false) {
+    return { sent: false, throttled: false, result: res };
+  }
+  map[key] = nowMs;
+  writeEpisodeNotifies(ctx, map, nowMs);
+  return { sent: true, throttled: false, result: res };
+}
+
+function formatQuitFailedOwnerNotice(target, reason, detail) {
+  const safeTarget = _journal.sanitizeText(String(target || 'target'), null).replace(/\s+/g, ' ').trim();
+  const base = String((detail && detail.message) || reason || 'Claude Desktop did not quit')
+    .replace(/\s*\[method=[^\]]*\]\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const shortReason = _journal.sanitizeText(base, null).slice(0, 180);
+  return (
+    'Desktop switch to ' +
+    safeTarget +
+    ' failed (' +
+    shortReason +
+    ') — quit Claude Desktop by hand (Cmd+Q) so keyflip can apply it.'
+  );
+}
+
 function sleep(ms) {
   return new Promise(function (r) {
     setTimeout(r, ms);
@@ -873,7 +963,15 @@ function mapAgentOutcome(out, rec) {
   if (out.result === 'completed') return { state: 'restarted' };
   if (out.result === 'unverified') return { state: 'restarted', reason: out.reason };
   if (out.result === 'deferred') return { state: 'deferred', reason: out.reason, pending: rec || undefined };
-  if (out.result === 'quit-failed') return { state: 'quit-failed', reason: out.reason, pending: rec || undefined };
+  if (out.result === 'quit-failed') {
+    return {
+      state: 'quit-failed',
+      reason: out.reason,
+      quitDetail: out.quitDetail,
+      target: out.target,
+      pending: rec || undefined,
+    };
+  }
   // The switch gate timed out on a critical job: nothing was quit or swapped; the reason names the job.
   if (out.result === 'critical-timeout') return { state: 'critical-timeout', reason: out.reason, blocker: out.blocker };
   return { state: 'apply-failed', reason: out.reason || out.result };
@@ -1100,6 +1198,19 @@ async function processPendingAgent(ctx, deps) {
     if (!keep) clearPending(ctx);
   }
   const mapped = mapAgentOutcome(out, rec);
+  if (out && out.result === 'quit-failed') {
+    const failedTarget = out.target || target;
+    const noticeMsg = formatQuitFailedOwnerNotice(failedTarget, out.reason, out.quitDetail);
+    const noticeRes = await notifyOncePerEpisode(
+      ctx,
+      'quit-failed:' + failedTarget,
+      function () {
+        return notify('desktop-restart', noticeMsg);
+      },
+      { nowMs: now, cooldownMs: deps.quitNotifyCooldownMs },
+    );
+    mapped.ownerNotified = !!noticeRes.sent;
+  }
   if (out && out.target && mapped.state !== 'none') mapped.flowTarget = out.target;
   if (
     mapped.state === 'restarted' &&
@@ -1333,22 +1444,54 @@ async function processPending(ctx, deps) {
   }
   if (isRunning()) {
     // It refused to quit (an unsaved-changes dialog, a hung renderer): leave it alone, keep pending,
-    // say so ONCE, and do not try again for a while.
+    // say so ONCE per episode, and do not try again for a while.
     const failed = Object.assign({}, rec, { quitFailedAt: now, notified: true });
     try {
       writePending(ctx, failed);
     } catch (e) {
       /* best effort */
     }
-    await notify(
-      'desktop-restart',
+    const targetName = (acct0 && acct0.target) || what2;
+    const quitDetail = {
+      method:
+        (quitRes && typeof quitRes === 'object' && quitRes.method) ||
+        (ctx && ctx.platform === 'win32' ? 'taskkill' : 'osascript'),
+      exitCode:
+        quitRes && typeof quitRes === 'object' && typeof quitRes.exitCode === 'number' ? quitRes.exitCode : null,
+      result: (quitRes && typeof quitRes === 'object' && quitRes.result) || 'timeout',
+      message:
+        quitRes && typeof quitRes === 'object' && typeof quitRes.message === 'string'
+          ? _journal.sanitizeText(quitRes.message, ctx && ctx.home)
+          : null,
+      dialogInspected: Boolean(
+        quitRes && typeof quitRes === 'object' && (quitRes.dialogInspected === true || quitRes.result === 'foreign-dialog'),
+      ),
+      k4Decision: (quitRes && typeof quitRes === 'object' && quitRes.dialogDecision) || 'none',
+      busySessions: interruptedIds.length + skippedCount(d),
+    };
+    const qReason =
       'Claude Desktop did not quit' +
-        (quitRes && typeof quitRes === 'object' && quitRes.message ? ' (' + quitRes.message + ')' : '') +
-        ' — ' +
-        what2 +
-        ' is still pending (next try in 30 min). Quit it with Cmd+Q to apply now.',
+      (quitRes && typeof quitRes === 'object' && quitRes.message ? ': ' + quitRes.message : '') +
+      ' [' +
+      _desktopflow.formatQuitDetailFields(quitDetail) +
+      ']';
+    const noticeMsg = formatQuitFailedOwnerNotice(targetName, qReason, quitDetail);
+    const noticeRes = await notifyOncePerEpisode(
+      ctx,
+      'quit-failed:' + targetName,
+      function () {
+        return notify('desktop-restart', noticeMsg);
+      },
+      { nowMs: now, cooldownMs: deps.quitNotifyCooldownMs },
     );
-    return { state: 'quit-failed', pending: failed };
+    return {
+      state: 'quit-failed',
+      reason: qReason,
+      quitDetail: quitDetail,
+      target: targetName,
+      ownerNotified: !!noticeRes.sent,
+      pending: failed,
+    };
   }
   const a = await apply();
   open(); // reopen whatever happened: the user had it open
@@ -1464,6 +1607,8 @@ async function switchViaAgent(ctx, target, deps) {
   return Object.assign({}, out, { waitedMs: nowFn() - started });
 }
 
+const formatQuitDetailFields = _desktopflow.formatQuitDetailFields;
+
 export {
   sessionsDetector,
   activityDetector,
@@ -1491,5 +1636,9 @@ export {
   appSurface,
   switchViaAgent,
   dropRefusedAuto,
+  notifyOncePerEpisode,
+  formatQuitFailedOwnerNotice,
+  formatQuitDetailFields,
+  EPISODE_NOTIFY_COOLDOWN_MS,
   defaultNotify as notifyLoud,
 };

@@ -10,6 +10,7 @@ import * as config from '../src/config.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as ledger from '../src/ledger.js';
 import * as dr from '../src/desktoprestart.js';
+import * as history from '../src/history.js';
 import { makeCtx, writeClaude } from './helpers.js';
 
 function login(ctx, email, uid, tok) {
@@ -254,9 +255,10 @@ test('the injected request seam receives the action with its desktop-quota marke
   assert.strictEqual(dr.readPending(ctx), null, 'the seam replaces the default writer');
 });
 
-test('limit: the app account is spent, the only other app-captured account is unreadable -> last-resort switch to it', async function (t) {
+test('limit (guarded): the app account is spent, the only other app-captured account is unreadable -> switch to it', async function (t) {
   const ctx = accounts(t, 'a', ['a', 'b']); // c has no desktop login
   config.set(ctx, 'autoswitch.appThreshold', '100');
+  config.set(ctx, 'autoswitch.unknownTarget', 'guarded');
   const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TB: 100 }) })); // a and c unreadable (401)
   assert.strictEqual(r.desktop.state, 'requested');
   assert.strictEqual(r.desktop.target, 'a');
@@ -291,4 +293,138 @@ test('app account under 100% with a 100 threshold -> stay, an unreadable account
   const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TB: 97 }) }));
   assert.strictEqual(r.desktop.state, 'below');
   assert.strictEqual(dr.readPending(ctx), null);
+});
+
+test('unknownTarget default (never): sole unknown candidate -> no readable target + one notice per 60m episode', async function (t) {
+  const ctx = accounts(t, 'a', ['a', 'b']);
+  const notices = [];
+  const t0 = Date.parse('2026-12-16T00:00:00Z');
+  const runAt = (nowMs) =>
+    autosw.tick(
+      ctx,
+      opts({
+        nowMs: nowMs,
+        fetch: usageFetch({ TB: 100 }),
+        notify: async (ev, msg) => notices.push({ ev, msg, nowMs }),
+      }),
+    );
+
+  const r1 = await runAt(t0);
+  const r2 = await runAt(t0 + 2 * 60 * 1000);
+  const r3 = await runAt(t0 + 20 * 60 * 1000);
+  assert.strictEqual(r1.desktop.state, 'no-target');
+  assert.match(r1.desktop.reason, /no readable target/);
+  assert.match(r1.desktop.line, /no readable target/);
+  assert.strictEqual(dr.readPending(ctx), null);
+  assert.strictEqual(notices.length, 1, 'three ticks within 60 min emit only 1 owner notice');
+  assert.strictEqual(r2.desktop.ownerNotified, false);
+  assert.strictEqual(r3.desktop.ownerNotified, false);
+
+  const r4 = await runAt(t0 + 61 * 60 * 1000);
+  assert.strictEqual(r4.desktop.ownerNotified, true);
+  assert.strictEqual(notices.length, 2, 'second notice allowed after 60 minutes');
+});
+
+test('unknownTarget guarded: blocks unknown candidate seen at 100% in last 5h and blocks unreadable history', async function (t) {
+  const ctx = accounts(t, 'a', ['a', 'b']);
+  config.set(ctx, 'autoswitch.unknownTarget', 'guarded');
+  const t0 = Date.parse('2026-12-16T06:00:00Z');
+  const notices = [];
+  ctx.now = () => new Date(t0 - 2 * 3600 * 1000).toISOString();
+  history.recordUsage(ctx, 'a', { status: 'ok', usage: { fiveHour: { pct: 100 } } });
+
+  const blocked = await autosw.tick(
+    ctx,
+    opts({
+      nowMs: t0,
+      fetch: usageFetch({ TB: 100 }),
+      notify: async (ev, msg) => notices.push({ ev, msg }),
+    }),
+  );
+  assert.strictEqual(blocked.desktop.state, 'no-target');
+  assert.match(blocked.desktop.reason, /seen at 100% in last 5h/);
+  assert.strictEqual(dr.readPending(ctx), null);
+  assert.strictEqual(notices.length, 1);
+
+  // Older than 5h (5h + 1s ago) is allowed again
+  const allowed = await autosw.tick(
+    ctx,
+    opts({
+      nowMs: t0 + 3 * 3600 * 1000 + 2000,
+      fetch: usageFetch({ TB: 100 }),
+      notify: async (ev, msg) => notices.push({ ev, msg }),
+    }),
+  );
+  assert.strictEqual(allowed.desktop.state, 'requested');
+  assert.strictEqual(allowed.desktop.target, 'a');
+
+  // Corrupt/unreadable usage history file -> safe side refuses switch
+  const ctxBad = accounts(t, 'c', ['a', 'b']);
+  config.set(ctxBad, 'autoswitch.unknownTarget', 'guarded');
+  fs.writeFileSync(history.usageFile(ctxBad), '{not-json\n');
+  const badRes = await autosw.tick(ctxBad, opts({ nowMs: t0, fetch: usageFetch({ TC: 5, TB: 100 }) }));
+  assert.strictEqual(badRes.desktop.state, 'no-target');
+  assert.match(badRes.desktop.reason, /usage history unreadable/);
+});
+
+test('unknownTarget guarded: after move, new account reading 100% or unreadable stops without ping-pong', async function (t) {
+  // Case 1: after move to 'a', 'a' reads 100% -> do not switch back to 'b' (even if 'b' reads 20%)
+  const ctx1 = accounts(t, 'c', ['a', 'b']);
+  config.set(ctx1, 'autoswitch.unknownTarget', 'guarded');
+  const t0 = Date.parse('2026-12-16T08:00:00Z');
+  const notices1 = [];
+  const move1 = await autosw.tick(
+    ctx1,
+    opts({
+      nowMs: t0,
+      fetch: usageFetch({ TC: 5, TB: 100 }),
+      notify: async (ev, msg) => notices1.push(msg),
+    }),
+  );
+  assert.strictEqual(move1.desktop.state, 'requested');
+  assert.strictEqual(move1.desktop.target, 'a');
+  dr.clearPending(ctx1);
+
+  const after100 = await autosw.tick(
+    ctx1,
+    opts({
+      nowMs: t0 + 60 * 1000,
+      desktopAccount: () => 'a',
+      fetch: usageFetch({ TC: 5, TA: 100, TB: 20 }),
+      notify: async (ev, msg) => notices1.push(msg),
+    }),
+  );
+  assert.strictEqual(after100.desktop.state, 'no-target');
+  assert.strictEqual(after100.desktop.pingPongStopped, true);
+  assert.strictEqual(dr.readPending(ctx1), null, 'must not switch back to b');
+  assert.strictEqual(notices1.length, 1);
+
+  // Case 2: after move to 'a', first reading of 'a' fails (?) and old 'b' is still 100% -> stop, no ping-pong
+  const ctx2 = accounts(t, 'c', ['a', 'b']);
+  config.set(ctx2, 'autoswitch.unknownTarget', 'guarded');
+  const notices2 = [];
+  const move2 = await autosw.tick(
+    ctx2,
+    opts({
+      nowMs: t0,
+      fetch: usageFetch({ TC: 5, TB: 100 }),
+      notify: async (ev, msg) => notices2.push(msg),
+    }),
+  );
+  assert.strictEqual(move2.desktop.target, 'a');
+  dr.clearPending(ctx2);
+
+  const afterUnreadable = await autosw.tick(
+    ctx2,
+    opts({
+      nowMs: t0 + 60 * 1000,
+      desktopAccount: () => 'a',
+      fetch: usageFetch({ TC: 5, TB: 100 }), // TA still 401/unknown
+      notify: async (ev, msg) => notices2.push(msg),
+    }),
+  );
+  assert.strictEqual(afterUnreadable.desktop.state, 'no-target');
+  assert.strictEqual(afterUnreadable.desktop.pingPongStopped, true);
+  assert.strictEqual(dr.readPending(ctx2), null);
+  assert.strictEqual(notices2.length, 1);
 });

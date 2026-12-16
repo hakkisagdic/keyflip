@@ -12,6 +12,8 @@ import * as history from '../src/history.js';
 import { cmdAutoswitch } from '../src/cli.js';
 import * as resetread from '../src/resetread.js';
 import * as _desktoprestart from '../src/desktoprestart.js';
+import * as _config from '../src/config.js';
+import * as _journal from '../src/kfagent/journal.js';
 
 function login(ctx, email, uid, tok) {
   writeClaude(ctx, { oauthAccount: { emailAddress: email }, userID: uid });
@@ -782,4 +784,199 @@ test('tick runs surfacesteps.onTick even when Claude stays below threshold, and 
   );
   assert.strictEqual(r2.state, 'below');
   assert.strictEqual(r2.surfaces, undefined);
+});
+
+test('formatLocalIso formats fixed clock with explicit offset or IANA timeZone', function () {
+  const ts = Date.parse('2026-12-15T23:30:05.000Z');
+  assert.strictEqual(autosw.formatLocalIso(ts, { offsetMinutes: 180 }), '2026-12-16T02:30:05+03:00');
+  assert.strictEqual(autosw.formatLocalIso(ts, { timeZone: 'Europe/Istanbul' }), '2026-12-16T02:30:05+03:00');
+  assert.strictEqual(autosw.formatLocalIso(ts, { offsetMinutes: -300 }), '2026-12-15T18:30:05-05:00');
+  assert.strictEqual(autosw.formatLocalIso(ts, { offsetMinutes: 0 }), '2026-12-15T23:30:05+00:00');
+});
+
+test('runBoundedTick watchdog kills a stuck tick, releases lock, preserves pending switch for next tick', async function () {
+  const ctx = twoAccounts();
+  let nowMs = Date.parse('2026-12-16T02:00:00Z');
+  // Seed a pending desktop switch and an open pre-swap journal (turn_edge)
+  _desktoprestart.request(
+    ctx,
+    { kind: 'account', target: 'a', reason: 'app quota', source: _desktoprestart.DESKTOP_QUOTA_SOURCE },
+    { nowMs: nowMs },
+  );
+  const j = _journal.open(ctx, { target: 'a', nowMs: nowMs });
+  _journal.advance(ctx, j.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: nowMs });
+
+  let scheduledCb = null;
+  let scheduledMs = null;
+  const fakeSetTimer = (fn, ms) => {
+    scheduledCb = fn;
+    scheduledMs = ms;
+    return 'fake-timer-1';
+  };
+  const fakeClearTimer = () => {};
+
+  const p = autosw.runBoundedTick(
+    ctx,
+    async (setStep) => {
+      setStep('usage');
+      return new Promise(() => {}); // hangs forever
+    },
+    {
+      now: () => nowMs,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+      pid: 4242,
+    },
+  );
+  assert.strictEqual(scheduledMs, 240 * 1000, 'default watchdog bound is 240s');
+  // Lock file exists while tick is running
+  assert.ok(fs.existsSync(path.join(ctx.configDir, autosw.TICK_LOCK_FILE)));
+
+  // Let runFn's microtask execute setStep('usage') before watchdog fires
+  await Promise.resolve();
+  // Advance fake clock 240s and fire fake timer
+  nowMs += 240 * 1000;
+  scheduledCb();
+  const res = await p;
+  assert.strictEqual(res.state, 'timeout');
+  assert.strictEqual(res.timedOut, true);
+  assert.strictEqual(res.exitCode, 124);
+  assert.strictEqual(res.line, 'tick timed out at step usage after 240s');
+  assert.strictEqual(fs.existsSync(path.join(ctx.configDir, autosw.TICK_LOCK_FILE)), false, 'lock released on timeout');
+  assert.strictEqual(_journal.listOpen(ctx).length, 0, 'pre-swap journal closed');
+  assert.strictEqual(_journal.read(ctx, j.id).result, 'tick-timeout');
+
+  // Pending switch survived the killed tick and is picked up by the next tick
+  const pend = _desktoprestart.readPending(ctx);
+  assert.ok(pend && pend.actions[0].target === 'a', 'pending switch preserved');
+  let appliedTo = null;
+  const nextRes = await autosw.runBoundedTick(
+    ctx,
+    async () =>
+      _desktoprestart.processPending(ctx, {
+        nowMs: nowMs + 1000,
+        isRunning: () => false,
+        kinds: {
+          account: (_c, target) => {
+            appliedTo = target;
+            return { ok: true };
+          },
+        },
+      }),
+    { now: () => nowMs + 1000, pid: 4243 },
+  );
+  assert.strictEqual(nextRes.state, 'ok');
+  assert.strictEqual(nextRes.value.state, 'applied');
+  assert.strictEqual(appliedTo, 'a');
+
+  // tickMaxSeconds = 0 disables the watchdog
+  _config.set(ctx, 'autoswitch.tickMaxSeconds', '0');
+  let timerCalled = false;
+  const noWatchdog = await autosw.runBoundedTick(
+    ctx,
+    async () => 'done',
+    {
+      setTimer: () => {
+        timerCalled = true;
+        return 't';
+      },
+      clearTimer: () => {},
+    },
+  );
+  assert.strictEqual(timerCalled, false);
+  assert.strictEqual(noWatchdog.value, 'done');
+});
+
+test('tick lock skips live previous tick, reclaims dead PID, and refuses steal when pidAlive is unknown', async function () {
+  const ctx = twoAccounts();
+  const t0 = Date.parse('2026-12-16T03:00:00Z');
+  const h1 = autosw.acquireTickLock(ctx, { nowMs: t0, pid: 7777 });
+  assert.strictEqual(h1.acquired, true);
+
+  let bodyRan = false;
+  const skipped = await autosw.runBoundedTick(
+    ctx,
+    async () => {
+      bodyRan = true;
+    },
+    {
+      now: () => t0 + 18 * 1000,
+      pidAlive: (p) => p === 7777,
+      pid: 8888,
+    },
+  );
+  assert.strictEqual(bodyRan, false);
+  assert.strictEqual(skipped.state, 'skipped');
+  assert.strictEqual(skipped.skipped, true);
+  assert.strictEqual(skipped.line, 'tick skipped: previous tick pid 7777 running for 18s');
+
+  // Unknown pidAlive (null or throws) must NOT steal the lock
+  const unknownNotStolen = autosw.acquireTickLock(ctx, {
+    nowMs: t0 + 30 * 1000,
+    pidAlive: () => null,
+    pid: 8888,
+  });
+  assert.strictEqual(unknownNotStolen.acquired, false);
+  assert.strictEqual(unknownNotStolen.unknown, true);
+
+  // Dead PID -> lock reclaimed cleanly
+  const reclaimed = autosw.acquireTickLock(ctx, {
+    nowMs: t0 + 30 * 1000,
+    pidAlive: () => false,
+    pid: 8888,
+  });
+  assert.strictEqual(reclaimed.acquired, true);
+  assert.strictEqual(reclaimed.pid, 8888);
+  assert.strictEqual(autosw.releaseTickLock(ctx, h1), false, 'old handle cannot delete new lock');
+  assert.strictEqual(autosw.releaseTickLock(ctx, reclaimed), true);
+});
+
+test('CLI sister place: autoswitch.unknownTarget never vs guarded and anti-ping-pong', async function () {
+  const t0 = Date.parse('2026-12-16T04:00:00Z');
+  const ctx = makeCtx();
+  login(ctx, 'a@example.com', 'u1', 'TA');
+  core.addCurrent(ctx);
+  login(ctx, 'b@example.com', 'u2', 'TB');
+  core.addCurrent(ctx); // b active, a candidate
+  const notices = [];
+  const fetchWithUnknownA = (bPct) => async (_url, o) => {
+    const tok = o.headers.Authorization.replace('Bearer ', '');
+    if (tok === 'TA') return { ok: false, status: 503, headers: { get: () => null } };
+    return { ok: true, status: 200, json: async () => ({ five_hour: { utilization: bPct } }) };
+  };
+  // Default 'never': active b at 100%, candidate a unreadable (503) -> no switch, notifies once
+  const r1 = await autosw.tick(ctx, {
+    nowMs: t0,
+    cacheTtlMs: 0,
+    fetch: fetchWithUnknownA(100),
+    notify: async (_ev, msg) => notices.push(msg),
+  });
+  assert.strictEqual(r1.state, 'no-candidate');
+  assert.strictEqual(r1.reason, 'no readable target');
+  assert.strictEqual(core.currentEmail(ctx), 'b@example.com');
+  assert.strictEqual(notices.length, 1);
+
+  // 'guarded': active b at 100%, sole candidate a unreadable & healthy history -> switches to a
+  _config.set(ctx, 'autoswitch.unknownTarget', 'guarded');
+  const r2 = await autosw.tick(ctx, {
+    nowMs: t0 + 1000,
+    cacheTtlMs: 0,
+    fetch: fetchWithUnknownA(100),
+    notify: async (_ev, msg) => notices.push(msg),
+  });
+  assert.strictEqual(r2.state, 'switched');
+  assert.strictEqual(r2.switchedTo.name, 'a');
+  assert.strictEqual(r2.lastResort, true);
+
+  // Next tick: a reads 100% -> stops without switching back to b (no ping-pong)
+  const r3 = await autosw.tick(ctx, {
+    nowMs: t0 + 60 * 1000,
+    cacheTtlMs: 0,
+    fetch: usageFetch({ TA: 100, TB: 100 }),
+    notify: async (_ev, msg) => notices.push(msg),
+  });
+  assert.strictEqual(r3.state, 'no-candidate');
+  assert.strictEqual(r3.pingPongStopped, true);
+  assert.strictEqual(core.currentEmail(ctx), 'a@example.com', 'must not ping-pong back to b');
+  assert.strictEqual(notices.length, 2);
 });

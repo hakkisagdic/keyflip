@@ -422,3 +422,144 @@ test(
     }
   },
 );
+
+test('quit-failed detail carries method, exit/result, dialog/K4 decision, and busy session count across all 3 branches', async function () {
+  // Branch 1: quit refused (needs-accessibility)
+  const ctx1 = twoAccounts();
+  const a1 = fakeApp({
+    quitResult: {
+      result: 'needs-accessibility',
+      method: 'osascript',
+      exitCode: 1,
+      dialogInspected: true,
+      dialogDecision: 'permission:accessibility',
+      message: 'macOS Accessibility permission missing',
+    },
+  });
+  const r1 = await dr.switchViaAgent(
+    ctx1,
+    'a',
+    Object.assign({}, a1.deps, {
+      turnWaitSeconds: 0,
+      slackSeconds: 0,
+      sessions: () => [{ entrypoint: 'claude-desktop', status: 'idle', pid: process.pid }],
+    }),
+  );
+  assert.strictEqual(r1.state, 'quit-failed');
+  assert.match(r1.reason, /method=osascript, exit=1, dialog=inspected, K4=permission:accessibility, busy=0/);
+
+  // Branch 2: quit timed out with a dialog inspected (K4 decides abort, 2 busy sessions)
+  const ctx2 = twoAccounts();
+  const a2 = fakeApp({
+    quitResult: { result: 'timeout', method: 'osascript', exitCode: 0, message: 'Claude Desktop did not close within 20 s' },
+  });
+  const r2 = await dr.switchViaAgent(
+    ctx2,
+    'a',
+    Object.assign({}, a2.deps, {
+      turnWaitSeconds: 0,
+      slackSeconds: 0,
+      sessions: () => [
+        { entrypoint: 'claude-desktop', status: 'busy', pid: process.pid },
+        { entrypoint: 'claude-desktop', status: 'waiting', pid: process.pid },
+      ],
+      ui: {
+        inspectDialog: async () => ({ window: 1, kind: 'sheet', textFields: 0, buttons: ['Cancel'] }),
+        clickButton: async () => {},
+      },
+      decide: async (point) => (point === 'K4' ? { choice: 'abort', rule: 'test' } : { choice: 'now', rule: 'test' }),
+    }),
+  );
+  assert.strictEqual(r2.state, 'quit-failed');
+  assert.match(r2.reason, /method=osascript, exit=0, dialog=inspected, K4=abort, busy=2/);
+
+  // Branch 3: quit timed out without a dialog (inspectDialog -> null, sessions throws -> busy=unknown)
+  const ctx3 = twoAccounts();
+  const a3 = fakeApp({
+    quitResult: { result: 'timeout', method: 'osascript-by-path', exitCode: 0, message: 'timed out' },
+  });
+  let sessionCall = 0;
+  const r3 = await dr.switchViaAgent(
+    ctx3,
+    'a',
+    Object.assign({}, a3.deps, {
+      turnWaitSeconds: 0,
+      slackSeconds: 0,
+      sessions: () => {
+        sessionCall++;
+        if (sessionCall >= 3) throw new Error('sessions unreadable');
+        return [];
+      },
+      ui: {
+        inspectDialog: async () => null,
+      },
+    }),
+  );
+  assert.strictEqual(r3.state, 'quit-failed');
+  assert.match(r3.reason, /method=osascript-by-path, exit=0, dialog=inspected, K4=no-dialog, busy=unknown/);
+});
+
+test('quit-failed sends one owner notice per target per 60-minute episode, and retries if notifier fails', async function () {
+  const ctx = twoAccounts();
+  const notices = [];
+  let failNotify = false;
+  const stuck = fakeApp({
+    quitResult: { result: 'timeout', method: 'osascript', exitCode: 0, message: 'Claude Desktop did not close within 20 s' },
+  });
+  const deps = Object.assign({}, stuck.deps, {
+    turnWaitSeconds: 0,
+    notify: async (event, msg) => {
+      if (failNotify) throw new Error('notify down');
+      notices.push({ event, msg });
+      return { sent: true };
+    },
+  });
+
+  const t0 = 1800000000000;
+  dr.request(ctx, { kind: 'account', target: 'a', reason: 'autoswitch', source: dr.DESKTOP_QUOTA_SOURCE }, { nowMs: t0 });
+
+  // First failure: notifier fails -> cooldown NOT recorded
+  failNotify = true;
+  const f1 = await dr.processPending(ctx, Object.assign({}, deps, { nowMs: t0 }));
+  assert.strictEqual(f1.state, 'quit-failed');
+  assert.strictEqual(f1.ownerNotified, false);
+  assert.strictEqual(notices.length, 0);
+
+  // Next retry after 31m: notifier succeeds -> 1st owner notice sent
+  failNotify = false;
+  const t1 = t0 + 31 * 60 * 1000;
+  const f2 = await dr.processPending(ctx, Object.assign({}, deps, { nowMs: t1 }));
+  assert.strictEqual(f2.state, 'quit-failed');
+  assert.strictEqual(f2.ownerNotified, true);
+  assert.strictEqual(notices.length, 1);
+  assert.match(notices[0].msg, /\ba\b/);
+  assert.match(notices[0].msg, /Cmd\+Q/);
+
+  // Two more quit failures inside 60m from t1 -> throttled (still 1 notice total)
+  const f3 = await dr.processPending(ctx, Object.assign({}, deps, { nowMs: t1 + 31 * 60 * 1000 }));
+  assert.strictEqual(f3.state, 'quit-failed');
+  assert.strictEqual(f3.ownerNotified, false);
+  assert.strictEqual(notices.length, 1);
+
+  // Past 60m from t1 (+62m) -> 2nd notice sent
+  const f4 = await dr.processPending(ctx, Object.assign({}, deps, { nowMs: t1 + 62 * 60 * 1000 }));
+  assert.strictEqual(f4.state, 'quit-failed');
+  assert.strictEqual(f4.ownerNotified, true);
+  assert.strictEqual(notices.length, 2);
+});
+
+test('busy session wait (desktopTurnWaitSeconds) returns deferred immediately per tick without blocking watchdog', async function () {
+  const ctx = twoAccounts();
+  const busy = fakeApp({ busy: 'session working' });
+  const t0 = 1800000000000;
+  dr.request(ctx, { kind: 'account', target: 'a', reason: 'autoswitch', source: dr.DESKTOP_QUOTA_SOURCE }, { nowMs: t0 });
+  const r = await dr.processPending(
+    ctx,
+    Object.assign({}, busy.deps, {
+      nowMs: t0,
+      turnWaitSeconds: 1200,
+    }),
+  );
+  assert.strictEqual(r.state, 'deferred');
+  assert.match(r.reason, /waiting at turn edge/);
+});

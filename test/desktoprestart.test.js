@@ -576,3 +576,20 @@ test('request() keeps only the known source marker on an action', function () {
   dr.request(ctx, { kind: 'account', target: 'c', source: 'desktop-quota' });
   assert.strictEqual(dr.readPending(ctx).actions[0].source, 'desktop-quota');
 });
+
+test('legacy quit-failed returns structured detail and episode-deduped owner notice', async function () {
+  const ctx = makeCtx();
+  const a = app({ quitWorks: false });
+  const t0 = 1800000000000;
+  dr.request(ctx, { kind: 'account', target: 'gmail' }, { nowMs: t0 });
+  const r1 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: t0 }));
+  assert.strictEqual(r1.state, 'quit-failed');
+  assert.strictEqual(r1.ownerNotified, true);
+  assert.match(r1.reason, /method=.*dialog=.*K4=.*busy=/);
+  const r2 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: t0 + 31 * 60 * 1000 }));
+  assert.strictEqual(r2.state, 'quit-failed');
+  assert.strictEqual(r2.ownerNotified, false, 'within 60 min episode cooldown');
+  const r3 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: t0 + 62 * 60 * 1000 }));
+  assert.strictEqual(r3.state, 'quit-failed');
+  assert.strictEqual(r3.ownerNotified, true, 'after 60 min episode cooldown');
+});

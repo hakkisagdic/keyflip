@@ -521,7 +521,7 @@ function usage() {
   print('  keyflip remove <name|number>  delete a saved account');
   print('  keyflip autoswitch            watch usage; auto-swap the CLI account at a threshold');
   print('                                 (--threshold 95 --interval 60 --strategy next-available)');
-  print('  keyflip autoswitch install [--interval 300]   run it UNATTENDED (launchd/cron) — no terminal to keep open');
+  print('  keyflip autoswitch install [--interval 300] [--copy-dir <dir>]   run it UNATTENDED (launchd/cron) — no terminal to keep open');
   print('  keyflip failover setup|status|on|off   when EVERY account is over the threshold, keep working on the API');
   print('                                 through keysmith (surfaces: cli-launcher default, cli-settings opt-in;');
   print('                                 desktop & chrome never use the gateway)');
@@ -539,6 +539,9 @@ function usage() {
   );
   print(
     '                                 keyflip autoswitch <status|uninstall|--once>   check/stop the service; --once = one tick',
+  );
+  print(
+    '                                 keyflip autoswitch service <install|refresh|status|uninstall> [--copy-dir <dir>]   manage fixed service copy',
   );
   print(
     '                                 keyflip autoswitch plan [--assume name=pct[@ISO]]   what it would decide now and at the threshold (read-only)',
@@ -1812,7 +1815,13 @@ function printAutoswitchPlan(p) {
 
 function formatAutoswitchTickLine(r, opts) {
   opts = opts || {};
-  const at = opts.at || new Date().toTimeString().slice(0, 8);
+  const at =
+    typeof opts.at === 'string' && opts.at
+      ? opts.at
+      : autosw.formatLocalIso(opts.at !== undefined ? opts.at : opts.nowMs, {
+          timeZone: opts.timeZone,
+          offsetMinutes: opts.offsetMinutes,
+        });
   const threshold = opts.threshold !== undefined ? opts.threshold : 95;
   if (r && r.limitHit) {
     const head = _limitsignal.formatLimitHitHeadline(r.limitHit, { timeZone: opts.timeZone });
@@ -2190,9 +2199,16 @@ async function cmdAutoswitch(ctx, rest) {
   const gi = rest.indexOf('--group');
   const group = gi !== -1 && rest[gi + 1] ? rest[gi + 1] : cfg.get(ctx, 'autoswitch.group') || '';
 
+  function nowIso(ms) {
+    return autosw.formatLocalIso(ms !== undefined ? ms : ctx.nowMs !== undefined ? ctx.nowMs : Date.now(), {
+      timeZone: ctx.timeZone,
+      offsetMinutes: ctx.offsetMinutes,
+    });
+  }
+
   // One tick's print + opt-in notify, shared by the foreground loop and the scheduled `--once` run.
   function reportTick(r) {
-    const at = new Date().toTimeString().slice(0, 8);
+    const at = nowIso();
     if (r && r.identityRepair)
       print(
         '[' +
@@ -2353,18 +2369,22 @@ async function cmdAutoswitch(ctx, rest) {
             style.warn(
               r.basis === 'active-token-expired'
                 ? 'active login expired, no candidate'
-                : 'threshold crossed but no other account is available',
+                : r.reason && r.reason.indexOf('no readable target') === 0
+                  ? r.reason
+                  : 'threshold crossed but no other account is available',
             ) +
             (r.failoverError ? style.dim(' — API failover not available: ' + r.failoverError) : ''),
         );
       }
-      _notify
-        .send(ctx, 'quota', {
-          account: (r.active && r.active.name) || null,
-          threshold: threshold,
-          state: 'no-candidate',
-        })
-        .catch(function () {});
+      if (r.ownerNotified === undefined) {
+        _notify
+          .send(ctx, 'quota', {
+            account: (r.active && r.active.name) || null,
+            threshold: threshold,
+            state: 'no-candidate',
+          })
+          .catch(function () {});
+      }
     } else if (r.state === 'unknown') {
       // The usage endpoint's quiet window is shared machine-wide: nobody asks again before retryAt.
       print(
@@ -2373,7 +2393,7 @@ async function cmdAutoswitch(ctx, rest) {
           '] usage unknown (' +
           (r.usageStatus === 'throttled'
             ? 'usage endpoint throttled' +
-              (r.retryAt ? ', next check after ' + new Date(r.retryAt).toTimeString().slice(0, 8) : '')
+              (r.retryAt ? ', next check after ' + nowIso(r.retryAt) : '')
             : r.usageStatus === 'pending'
               ? 'another keyflip is reading usage right now'
               : r.usageStatus === 'expired'
@@ -2389,7 +2409,7 @@ async function cmdAutoswitch(ctx, rest) {
       print('[' + at + '] ' + style.warn('tick failed: ' + r.error));
     }
   }
-  function oneTick() {
+  function oneTick(onStep) {
     return autosw
       .tick(ctx, {
         threshold: threshold,
@@ -2399,6 +2419,7 @@ async function cmdAutoswitch(ctx, rest) {
         run: ctx.run,
         nowMs: ctx.nowMs,
         timeZone: ctx.timeZone,
+        onStep: onStep,
         performSwitch: function (name) {
           return withLock(ctx, function () {
             return core.performSwitch(ctx, name);
@@ -2423,7 +2444,7 @@ async function cmdAutoswitch(ctx, rest) {
     // The desktop app's own account: what the tick found, and (agent off) that nothing quits Desktop yet.
     const dk = r && r.desktop;
     if (dk && dk.line && dk.state !== 'below') {
-      const dkAt = new Date().toTimeString().slice(0, 8);
+      const dkAt = nowIso();
       print('[' + dkAt + '] ' + (dk.state === 'no-target' || dk.state === 'cooldown' ? style.warn(dk.line) : dk.line));
       logmod.log('autoswitch: ' + dk.line);
     }
@@ -2438,12 +2459,15 @@ async function cmdAutoswitch(ctx, rest) {
       _desktoprestart.request(ctx, { kind: 'account', target: to.name, email: to.email || null, reason: 'autoswitch' });
     let d = null;
     try {
-      d = await _desktoprestart.processPending(ctx, {});
+      const pendingDeps = {};
+      if (ctx.nowMs !== undefined) pendingDeps.nowMs = ctx.nowMs;
+      if (typeof ctx.notify === 'function') pendingDeps.notify = ctx.notify;
+      d = await _desktoprestart.processPending(ctx, pendingDeps);
     } catch (e) {
       d = { state: 'error', reason: (e && e.message) || String(e) };
     }
     if (d && d.state !== 'none' && !d.quiet) {
-      const at = new Date().toTimeString().slice(0, 8);
+      const at = nowIso();
       print('[' + at + '] desktop: ' + d.state + (d.reason ? ' — ' + d.reason : ''));
       logmod.log('autoswitch: desktop ' + d.state + (d.reason ? ' (' + d.reason + ')' : ''));
     }
@@ -2488,12 +2512,50 @@ async function cmdAutoswitch(ctx, rest) {
     return;
   }
 
+  function strFlag(flag) {
+    const i = rest.indexOf(flag);
+    return i !== -1 && i + 1 < rest.length ? rest[i + 1] : undefined;
+  }
+
   // ---- unattended background SERVICE (launchd StartInterval / cron */N) ----
-  const svcSub = rest[0];
-  if (svcSub === 'install' || svcSub === 'uninstall' || svcSub === 'status') {
+  const isServiceNs = rest[0] === 'service';
+  const svcSub = isServiceNs ? rest[1] || 'status' : rest[0];
+  if (isServiceNs || svcSub === 'install' || svcSub === 'uninstall' || svcSub === 'status') {
     const svc = _svc;
+    if (svcSub === 'refresh') {
+      const r = svc.refresh(ctx, {
+        home: ctx.home,
+        run: ctx.run,
+        copyDir: strFlag('--copy-dir'),
+        repoDir: strFlag('--repo'),
+        ref: strFlag('--ref'),
+        nowMs: ctx.nowMs,
+      });
+      if (JSON_MODE) {
+        jsonOut({ autoswitchServiceRefresh: r });
+        if (!r.ok) process.exitCode = 1;
+        return;
+      }
+      if (!r.ok) {
+        return fail('could not refresh autoswitch service copy' + (r.detail ? ': ' + r.detail : ''));
+      }
+      print(
+        style.ok('✅') +
+          ' autoswitch service copy refreshed: ' +
+          r.copyDir +
+          ' @ ' +
+          r.commit.slice(0, 12) +
+          ' (origin/main)',
+      );
+      return;
+    }
     if (svcSub === 'status') {
-      const st = svc.status(ctx, { home: ctx.home, run: ctx.run });
+      const st = svc.status(ctx, {
+        home: ctx.home,
+        run: ctx.run,
+        copyDir: strFlag('--copy-dir'),
+        repoDir: strFlag('--repo'),
+      });
       if (JSON_MODE) {
         jsonOut({
           autoswitchService: st,
@@ -2526,11 +2588,21 @@ async function cmdAutoswitch(ctx, rest) {
         });
         if (st.fix) print('  fix: ' + style.bold(st.fix));
       }
+      if (st.installed && st.copyCommit) {
+        const matchText =
+          st.matchesOriginMain === true
+            ? style.ok('matches origin/main')
+            : st.matchesOriginMain === false
+              ? style.warn('differs from origin/main (' + st.originMainCommit.slice(0, 12) + ')')
+              : style.dim('origin/main unknown');
+        print(style.dim('  copy: ' + st.copyDir + ' @ ' + st.copyCommit.slice(0, 12) + ' · ') + matchText);
+        if (st.copyWarning) print('  ' + style.warn('⚠ ' + st.copyWarning));
+      }
       const pend = _desktoprestart.readPending(ctx);
       if (pend)
         print(
           '  Claude Desktop restart pending since ' +
-            new Date(pend.since).toTimeString().slice(0, 8) +
+            nowIso(pend.since) +
             ': ' +
             pend.actions
               .map(function (a) {
@@ -2560,8 +2632,13 @@ async function cmdAutoswitch(ctx, rest) {
       print(style.ok('✅') + ' autoswitch service ' + (r.existed === false ? 'was not installed.' : 'uninstalled.'));
       return;
     }
+    if (svcSub !== 'install') {
+      return fail('usage: keyflip autoswitch service <install|refresh|status|uninstall> [--copy-dir <dir>]');
+    }
     // install
     const svcInterval = Math.min(21600, Math.max(60, numFlag('--interval', 300)));
+    const copyDirArg = strFlag('--copy-dir');
+    const resolvedCopyDir = isServiceNs ? copyDirArg || svc.defaultCopyDir(ctx.home) : copyDirArg;
     // Only a flag given here is written into the job; everything else is read from `keyflip config` on
     // every check, so one `keyflip config set autoswitch.<key>` changes the running policy.
     const r = svc.install(ctx, {
@@ -2571,6 +2648,10 @@ async function cmdAutoswitch(ctx, rest) {
       threshold: rest.indexOf('--threshold') !== -1 ? threshold : undefined,
       strategy: si !== -1 ? strategy : undefined,
       group: gi !== -1 && group ? group : undefined,
+      copyDir: resolvedCopyDir,
+      repoDir: strFlag('--repo'),
+      ref: strFlag('--ref'),
+      nowMs: ctx.nowMs,
     });
     if (JSON_MODE) {
       jsonOut({ autoswitchService: r });
@@ -2617,6 +2698,9 @@ async function cmdAutoswitch(ctx, rest) {
           style.bold('npm i -g ' + path.resolve(path.dirname(r.args[0]), '..')),
       );
     if (r.log) print(style.dim('  log:  ' + r.log + '   (health: keyflip autoswitch status)'));
+    if (r.copyDir && r.commit) {
+      print(style.dim('  copy: ' + r.copyDir + ' @ ' + r.commit.slice(0, 12)));
+    }
     logmod.log(
       'autoswitch service installed (interval=' + (r.intervalSec || svcInterval) + ', threshold=' + threshold + ')',
     );
@@ -2625,9 +2709,47 @@ async function cmdAutoswitch(ctx, rest) {
 
   // ---- one-shot tick (what the scheduled service runs): check once, act, exit ----
   if (rest.indexOf('--once') !== -1) {
-    const r = await oneTick();
-    reportTick(r);
-    await followDesktop(r);
+    const bounded = await autosw.runBoundedTick(
+      ctx,
+      async function (setStep) {
+        setStep('tick');
+        const r = await oneTick(setStep);
+        setStep('report');
+        reportTick(r);
+        setStep('desktop-follow');
+        await followDesktop(r);
+        return r;
+      },
+      {
+        tickMaxSeconds: ctx.tickMaxSeconds,
+        now: typeof ctx.nowMsFn === 'function' ? ctx.nowMsFn : undefined,
+        setTimer: ctx.setTimer,
+        clearTimer: ctx.clearTimer,
+        pidAlive: ctx.pidAlive,
+        pid: ctx.pid,
+      },
+    );
+    if (bounded.skipped) {
+      print('[' + nowIso() + '] ' + bounded.line);
+      logmod.log('autoswitch: ' + bounded.line);
+      return;
+    }
+    if (bounded.timedOut) {
+      print('[' + nowIso() + '] ' + bounded.line);
+      logmod.log('autoswitch: ' + bounded.line);
+      process.exitCode = bounded.exitCode || 124;
+      if (typeof ctx.exit === 'function') {
+        ctx.exit(bounded.exitCode || 124);
+      } else if (
+        process.argv[1] &&
+        /keyflip\.js$/.test(process.argv[1]) &&
+        process.env.KEYFLIP_TEST_OFFLINE !== '1'
+      ) {
+        process.exit(bounded.exitCode || 124);
+      }
+      return;
+    }
+    const r = bounded.value;
     // Unattended: a failed tick must show up as a non-zero exit in `launchctl list`, not vanish.
     if (r && r.state === 'error') process.exitCode = 1;
     return;

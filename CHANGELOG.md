@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Autoswitch service ISO log timestamps, `quit-failed` diagnostics & owner notices, tick watchdog, fixed service copy, and unknown-target policy (FAB-5510, `src/autoswitch.js`, `src/autoswitchservice.js`, `src/cli.js`, `src/config.js`, `src/desktoprestart.js`, `src/kfagent/desktopflow.js`, `src/kfagent/replay.js`, `src/platform.js`, `docs/AUTOSWITCH-SERVICE.md`, `docs/DESKTOP-SWITCH.md`).**
+  - Every `autoswitch` log line now starts with an ISO 8601 local timestamp with numeric offset (`[YYYY-MM-DDTHH:MM:SS±HH:MM]`); `kfagent/replay.js` accepts both ISO and legacy `[HH:MM:SS]` prefixes (the only reader-visible format change).
+  - `quit-failed` now logs the quit method, exit code/result, dialog inspection + K4 decision, and busy session count, and sends a single owner notice per target per 60-minute episode (`<configDir>/.autoswitch-notify.json`).
+  - Added `autoswitch.tickMaxSeconds` (int `0..3600`, default `240`; `0` disables) watchdog and exclusive tick lock (`.lock-autoswitch-tick`) in `autoswitch --once`: a stuck tick logs `tick timed out at step <name> after <N>s`, closes pre-swap journals without dropping `.desktop-restart.json`, and exits `124`; concurrent ticks log `tick skipped: previous tick pid <PID> running for <N>s`.
+  - Added `keyflip autoswitch service install [--copy-dir <dir>]`, `refresh`, `status`, and `uninstall` (plus `--copy-dir` on `autoswitch install`) to run the service from a fixed copy (`~/.local/share/keyflip/service` by default, recording `<copy-dir>/.commit`) instead of a live checkout, refusing dirty trees or non-`origin/main` refs; undo by running `keyflip autoswitch install` or restoring the plist backup.
+  - Added `autoswitch.unknownTarget` (`never` | `guarded`, default `never`; undo with `keyflip config set autoswitch.unknownTarget never`) governing escape to an unreadable (`?`) candidate at 100% usage with 5-hour usage-history check and anti-ping-pong stop.
+
 - **Conversation-index watch ticks wait briefly for a held build lock and always report their result (FAB-5265, `src/cli.js`, `test/conv-watch.test.js`).** `keyflip conv index --watch` retries a busy index build every 60 seconds for `KEYFLIP_WATCH_LOCK_WAIT_MIN` minutes (default `10`, `0` skips immediately), then reports either the normal build result or the lock holder's pid and start time. A quiet successful tick now writes `no change`, and JSON ticks retain `{ watched, at, report }` with `changed: 0` or `skipped` metadata, so an unattended watch log advances once per completed tick.
 
 ### Added

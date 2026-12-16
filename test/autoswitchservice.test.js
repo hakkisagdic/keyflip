@@ -5,6 +5,7 @@ import assert from 'node:assert';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { spawnSync } from 'child_process';
 import * as svc from '../src/autoswitchservice.js';
 import * as selfbin from '../src/selfbin.js';
 
@@ -276,4 +277,142 @@ test('REGRESSION: a PATH keyflip that is ANOTHER (older) keyflip package is not 
   const same = svc.autoswitchCommand({ run: fakeRunner({ which: self }) });
   assert.strictEqual(same.args[0], self);
   assert.strictEqual(same.pathCopy, undefined);
+});
+
+function gitIn(dir, args) {
+  const r = spawnSync('git', ['-C', dir].concat(args), { encoding: 'utf8' });
+  if (r.status !== 0) {
+    throw new Error('git ' + args.join(' ') + ' failed: ' + r.stderr);
+  }
+  return String(r.stdout || '').trim();
+}
+
+function makeTempGitPair(t) {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kf-svc-git-')));
+  t.after(function () {
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  const remote = path.join(base, 'remote.git');
+  const repo = path.join(base, 'repo');
+  const copyDir = path.join(base, 'service-copy');
+  const home = path.join(base, 'home');
+  fs.mkdirSync(remote, { recursive: true });
+  gitIn(remote, ['init', '--bare']);
+  const clone = spawnSync('git', ['clone', remote, repo], { encoding: 'utf8' });
+  assert.strictEqual(clone.status, 0, clone.stderr);
+  fs.mkdirSync(path.join(repo, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'keyflip', version: '1.7.3' }) + '\n');
+  fs.writeFileSync(path.join(repo, 'bin', 'keyflip.js'), '#!/usr/bin/env node\nconsole.log("v1");\n', {
+    mode: 0o755,
+  });
+  gitIn(repo, ['add', '.']);
+  gitIn(repo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'init']);
+  gitIn(repo, ['branch', '-M', 'main']);
+  gitIn(repo, ['push', '-u', 'origin', 'main']);
+  const c1 = gitIn(repo, ['rev-parse', 'origin/main']);
+  return { base, remote, repo, copyDir, home, c1 };
+}
+
+function realGitFakeLaunchdRunner(calls) {
+  return function (cmd, args, stdin, opts) {
+    calls.push({ cmd: cmd, args: args });
+    if (cmd === 'git' || cmd === 'tar') {
+      const r = spawnSync(cmd, args || [], {
+        input: stdin,
+        cwd: opts && opts.cwd,
+        encoding: 'utf8',
+      });
+      return { code: r.status === null ? 1 : r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
+    }
+    if (cmd === 'launchctl' && args && args[0] === 'list') {
+      return { code: 0, stdout: '-\t0\tcom.keyflip.autoswitch\n', stderr: '' };
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+}
+
+test('fixed service copy: install --copy-dir, status origin/main comparison, and guarded refresh', function (t) {
+  const { repo, copyDir, home, c1 } = makeTempGitPair(t);
+  const calls = [];
+  const runner = realGitFakeLaunchdRunner(calls);
+  const plists = [];
+
+  const inst = svc.install(
+    { platform: 'darwin' },
+    {
+      home: home,
+      repoDir: repo,
+      copyDir: copyDir,
+      interval: 300,
+      run: runner,
+      writePlist: function (p, content) {
+        plists.push({ path: p, content: content });
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, content);
+      },
+    },
+  );
+  assert.strictEqual(inst.ok, true, inst.detail);
+  assert.strictEqual(inst.copyDir, copyDir);
+  assert.strictEqual(inst.commit, c1);
+  assert.strictEqual(svc.readCopyCommit(copyDir), c1);
+  assert.strictEqual(plists.length, 1);
+  const argv = svc.plistArgs(plists[0].content);
+  assert.strictEqual(argv[1], path.join(copyDir, 'bin', 'keyflip.js'), 'plist runs from fixed copy');
+
+  const st1 = svc.status({ platform: 'darwin' }, { home: home, run: runner });
+  assert.strictEqual(st1.installed, true);
+  assert.strictEqual(st1.copyDir, copyDir);
+  assert.strictEqual(st1.copyCommit, c1);
+  assert.strictEqual(st1.originMainCommit, c1);
+  assert.strictEqual(st1.matchesOriginMain, true);
+
+  // Advance origin/main by 1 commit without refreshing -> status detects mismatch
+  fs.writeFileSync(path.join(repo, 'bin', 'keyflip.js'), '#!/usr/bin/env node\nconsole.log("v2");\n', {
+    mode: 0o755,
+  });
+  gitIn(repo, ['add', 'bin/keyflip.js']);
+  gitIn(repo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'v2']);
+  gitIn(repo, ['push', 'origin', 'main']);
+  const c2 = gitIn(repo, ['rev-parse', 'origin/main']);
+  assert.notStrictEqual(c2, c1);
+
+  const stBehind = svc.status({ platform: 'darwin' }, { home: home, run: runner });
+  assert.strictEqual(stBehind.copyCommit, c1);
+  assert.strictEqual(stBehind.originMainCommit, c2);
+  assert.strictEqual(stBehind.matchesOriginMain, false);
+  assert.match(stBehind.copyWarning, /service refresh/);
+
+  // Refuses refresh when ref is NOT the tip of origin/main
+  const badRef = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: copyDir, ref: c1, run: runner });
+  assert.strictEqual(badRef.ok, false);
+  assert.strictEqual(badRef.reason, 'not-origin-main');
+  assert.strictEqual(svc.readCopyCommit(copyDir), c1, 'commit unchanged on refused refresh');
+
+  // Refuses refresh when working tree is dirty
+  fs.writeFileSync(path.join(repo, 'untracked.txt'), 'dirty\n');
+  const dirty = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: copyDir, run: runner });
+  assert.strictEqual(dirty.ok, false);
+  assert.strictEqual(dirty.reason, 'dirty-tree');
+  assert.strictEqual(svc.readCopyCommit(copyDir), c1);
+  fs.rmSync(path.join(repo, 'untracked.txt'));
+
+  // Clean refresh from origin/main updates copy and .commit
+  const okRef = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: copyDir, run: runner });
+  assert.strictEqual(okRef.ok, true, okRef.detail);
+  assert.strictEqual(okRef.commit, c2);
+  assert.strictEqual(svc.readCopyCommit(copyDir), c2);
+  assert.match(fs.readFileSync(path.join(copyDir, 'bin', 'keyflip.js'), 'utf8'), /v2/);
+
+  const st2 = svc.status({ platform: 'darwin' }, { home: home, run: runner });
+  assert.strictEqual(st2.matchesOriginMain, true);
+
+  // Unknown origin/main (git fails) -> matchesOriginMain stays null (not true)
+  const failingRunner = (cmd, args) =>
+    cmd === 'git' ? { code: 128, stdout: '', stderr: 'git failed' } : runner(cmd, args);
+  const stUnknown = svc.status({ platform: 'darwin' }, { home: home, run: failingRunner });
+  assert.strictEqual(stUnknown.matchesOriginMain, null);
+  const failRef = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: copyDir, run: failingRunner });
+  assert.strictEqual(failRef.ok, false);
+  assert.strictEqual(failRef.reason, 'git-error');
 });

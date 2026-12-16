@@ -99,6 +99,19 @@ SCHEMA['autoswitch.desktopTurnWaitSeconds'] = {
     'How long the desktop agent waits at a busy turn edge before quitting Claude Desktop, ' +
     'for a switch autoswitch started (desktop.turnWaitSeconds stays the bound for manual switches).',
 };
+SCHEMA['autoswitch.tickMaxSeconds'] = {
+  type: 'int',
+  default: 240,
+  min: 0,
+  max: 3600,
+  help: 'Wall-time bound in seconds for one autoswitch --once tick; kills a stuck tick and exits non-zero (0 = off).',
+};
+SCHEMA['autoswitch.unknownTarget'] = {
+  type: 'enum',
+  values: ['never', 'guarded'],
+  default: 'never',
+  help: 'When an account at 100% has no readable target, whether an account with unknown (?) usage may be used: never (stay and notify) or guarded (sole candidate not at 100% in last 5h, no ping-pong).',
+};
 // P5: Claude Desktop restarts to pick up a new account/gateway — only while it is idle.
 SCHEMA['desktop.autoRestart'] = {
   type: 'bool',
