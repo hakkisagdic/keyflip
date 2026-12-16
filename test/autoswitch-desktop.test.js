@@ -427,6 +427,32 @@ test('100% used overrides the minimum switch interval; 99% still waits for it', 
   assert.strictEqual(dr.readPending(ctx2), null);
 });
 
+test('100% used still honours stopped and quit-failed guards hidden behind a newer completed flow (FAB-5033)', async function (t) {
+  const T = 10 * 3600 * 1000;
+
+  // Subcase 1: stopped behind completed
+  const ctx = accounts(t, 'a');
+  const j1 = journal.open(ctx, { target: 'a', nowMs: T - 2 * 3600 * 1000 });
+  journal.close(ctx, j1.id, 'stopped', { nowMs: T - 2 * 3600 * 1000 });
+  const j2 = journal.open(ctx, { target: 'a', nowMs: T - 3600 * 1000 });
+  journal.close(ctx, j2.id, 'completed', { nowMs: T - 3600 * 1000 });
+  const r = await autosw.tick(ctx, opts({ nowMs: T, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r.desktop.state, 'cooldown');
+  assert.match(r.desktop.reason, /stopped switch/);
+  assert.strictEqual(dr.readPending(ctx), null);
+
+  // Subcase 2: quit-failed behind completed
+  const ctx2 = accounts(t, 'a');
+  const q1 = journal.open(ctx2, { target: 'a', nowMs: T - 10 * 60 * 1000 });
+  journal.close(ctx2, q1.id, 'quit-failed', { nowMs: T - 10 * 60 * 1000 });
+  const q2 = journal.open(ctx2, { target: 'a', nowMs: T - 5 * 60 * 1000 });
+  journal.close(ctx2, q2.id, 'completed', { nowMs: T - 5 * 60 * 1000 });
+  const r2 = await autosw.tick(ctx2, opts({ nowMs: T, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r2.desktop.state, 'cooldown');
+  assert.match(r2.desktop.reason, /did not quit last time/);
+  assert.strictEqual(dr.readPending(ctx2), null);
+});
+
 test('the injected request seam receives the action with its desktop-quota marker', async function (t) {
   const ctx = accounts(t, 'a');
   const seen = [];
