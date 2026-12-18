@@ -294,6 +294,18 @@ test('backups: retention keeps newest 3, trashes extras older than 7 days, and l
   assert.ok(r.restored);
 });
 
+test('backups: backups taken inside one clock tick each keep their own file, none overwrites another', function () {
+  const ctx = ctxFor();
+  const frozen = { now: () => '2026-01-01T00:00:00.000Z' };
+  for (const name of ['alpha', 'beta', 'gamma']) {
+    writeLive(ctx, authFor(name));
+    assert.ok(cc.backupLive(ctx, cc.readAuth(cc.authPath(ctx)), frozen));
+  }
+  const list = cc.listBackups(ctx);
+  assert.strictEqual(list.length, 3, 'three backups, though the clock did not move');
+  assert.deepStrictEqual(list.map((b) => b.userName), ['gamma', 'beta', 'alpha'], 'newest first');
+});
+
 test('removeAccount: requires --force and removes only that capture', function () {
   const ctx = ctxFor();
   writeLive(ctx, authFor('alpha'));

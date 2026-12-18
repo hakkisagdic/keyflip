@@ -424,10 +424,18 @@ function listBackups(ctx) {
 
 function backupLive(ctx, live, deps) {
   if (!live || !live.present || !live.raw) return null;
-  const stamp = nowIso(deps).replace(/[:.]/g, '-');
+  const iso = nowIso(deps);
   const dir = backupDir(ctx);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const dest = path.join(dir, stamp + '-auth.json');
+  // The name is the millisecond. Two backups inside one millisecond (a fast disk, as on Linux) must
+  // not share a name: the second would overwrite the first. A taken name moves to the next free
+  // millisecond, which keeps the names sortable newest-first.
+  const at = Date.parse(iso);
+  let dest = path.join(dir, String(iso).replace(/[:.]/g, '-') + '-auth.json');
+  for (let i = 1; fs.existsSync(dest); i += 1) {
+    const next = Number.isFinite(at) ? new Date(at + i).toISOString() : iso + '-' + String(i).padStart(3, '0');
+    dest = path.join(dir, String(next).replace(/[:.]/g, '-') + '-auth.json');
+  }
   atomicWrite(dest, live.raw, 0o600);
   const entries = backuprotate.collectEntries(dir, function (n) {
     return /-auth\.json$/.test(n);
@@ -638,6 +646,7 @@ export {
   capture,
   loadBundle,
   listBackups,
+  backupLive,
   resolveBackup,
   status,
   switchTo,
