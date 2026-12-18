@@ -154,6 +154,7 @@ import * as _settingsmod from './settings.js';
 import * as _apicredits from './apicredits.js';
 import * as _recall from './recall.js';
 import * as _llm from './llm.js';
+import * as _keyfile from './keyfile.js';
 import * as _leakscan from './leakscan.js';
 import * as _secretpolicy from './secretpolicy.js';
 import * as _chains from './chains.js';
@@ -203,20 +204,46 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 let style = _styleModule.make(process.stdout); // may be re-made in main() once config ui.color is known
 
+// H3 + FAB-5439: the message of the auto-version commit. Closed set: the command and at most two
+// positional words that stand BEFORE the first flag, each a plain identifier of at most 64
+// characters. A flag's value (a URL, a path, a key pasted where a path belongs) never reaches the
+// history, and any other word is left out instead of being guessed at.
+const VCS_WORD = /^[A-Za-z0-9][A-Za-z0-9._@+:-]{0,63}$/;
+function vcsLabel(cmd, rest) {
+  const words = [];
+  const head = typeof cmd === 'string' && VCS_WORD.test(cmd) ? cmd : '';
+  if (!head) return 'update';
+  words.push(head);
+  const args = Array.isArray(rest) ? rest : [];
+  for (let i = 0; i < args.length && words.length < 3; i++) {
+    const a = args[i];
+    if (typeof a !== 'string' || !a || a[0] === '-') break;
+    if (!VCS_WORD.test(a)) break;
+    words.push(a);
+  }
+  return words.join(' ');
+}
+
 // Serialize every mutation across processes (double-fired alias, launcher app
 // racing a terminal, two menus) so a switch can never interleave with another.
 async function withLock(ctx, fn, resource) {
   const l = await lock.acquire(ctx.configDir, resource ? { resource: resource } : undefined);
   let ok = false;
+  // A command refuses through fail() (exit code set, no throw). FAB-5439: a refused command writes
+  // no history, so the exit code is watched for THIS call only and the caller's own is kept.
+  const exitBefore = process.exitCode;
+  process.exitCode = undefined;
   try {
     const r = await fn();
     ok = true;
     return r;
   } finally {
+    const refused = !!process.exitCode;
+    if (!refused) process.exitCode = exitBefore;
     l.release();
     // H3: version every successful mutation (best-effort, secrets git-ignored). Single
     // funnel point — the command label is stashed on ctx by main().
-    if (ok) {
+    if (ok && !refused) {
       try {
         _vcs.autoCommit(ctx, ctx._vcsLabel || resource || 'update');
       } catch (e) {
@@ -298,7 +325,7 @@ function usage() {
   print('                                 skips that, and --rollback-on-fail puts the previous account back)');
   print('  keyflip next [--strategy best|next-available|soonest-reset]');
   print('                                 rotate to the next account — or pick by remaining quota');
-  print('  keyflip provider add <id|name> [--base-url <url>] [--key-file <f|->]');
+  print('  keyflip provider add <id|name> [--base-url <url>] [--key-file <f|-> | --key-file-ref <path>]');
   print('                                 save a 3rd-party endpoint; a catalog id (zai, kimi, deepseek,');
   print('                                 openrouter, ollama…) needs only the key — bare add = picker');
   print('  keyflip provider catalog       the preset endpoints (id, URL, models, docs)');
@@ -521,7 +548,9 @@ function usage() {
   print('  keyflip remove <name|number>  delete a saved account');
   print('  keyflip autoswitch            watch usage; auto-swap the CLI account at a threshold');
   print('                                 (--threshold 95 --interval 60 --strategy next-available)');
-  print('  keyflip autoswitch install [--interval 300]   run it UNATTENDED (launchd/cron) — no terminal to keep open');
+  print(
+    '  keyflip autoswitch install [--interval 300] [--copy-dir <dir>]   run it UNATTENDED (launchd/cron) — no terminal to keep open',
+  );
   print('  keyflip failover setup|status|on|off   when EVERY account is over the threshold, keep working on the API');
   print('                                 through keysmith (surfaces: cli-launcher default, cli-settings opt-in;');
   print('                                 desktop & chrome never use the gateway)');
@@ -539,6 +568,9 @@ function usage() {
   );
   print(
     '                                 keyflip autoswitch <status|uninstall|--once>   check/stop the service; --once = one tick',
+  );
+  print(
+    '                                 keyflip autoswitch service <install|refresh|status|uninstall> [--copy-dir <dir>]   manage fixed service copy',
   );
   print(
     '                                 keyflip autoswitch plan [--assume name=pct[@ISO]]   what it would decide now and at the threshold (read-only)',
@@ -1812,7 +1844,13 @@ function printAutoswitchPlan(p) {
 
 function formatAutoswitchTickLine(r, opts) {
   opts = opts || {};
-  const at = opts.at || new Date().toTimeString().slice(0, 8);
+  const at =
+    typeof opts.at === 'string' && opts.at
+      ? opts.at
+      : autosw.formatLocalIso(opts.at !== undefined ? opts.at : opts.nowMs, {
+          timeZone: opts.timeZone,
+          offsetMinutes: opts.offsetMinutes,
+        });
   const threshold = opts.threshold !== undefined ? opts.threshold : 95;
   if (r && r.limitHit) {
     const head = _limitsignal.formatLimitHitHeadline(r.limitHit, { timeZone: opts.timeZone });
@@ -2190,9 +2228,16 @@ async function cmdAutoswitch(ctx, rest) {
   const gi = rest.indexOf('--group');
   const group = gi !== -1 && rest[gi + 1] ? rest[gi + 1] : cfg.get(ctx, 'autoswitch.group') || '';
 
+  function nowIso(ms) {
+    return autosw.formatLocalIso(ms !== undefined ? ms : ctx.nowMs !== undefined ? ctx.nowMs : Date.now(), {
+      timeZone: ctx.timeZone,
+      offsetMinutes: ctx.offsetMinutes,
+    });
+  }
+
   // One tick's print + opt-in notify, shared by the foreground loop and the scheduled `--once` run.
   function reportTick(r) {
-    const at = new Date().toTimeString().slice(0, 8);
+    const at = nowIso();
     if (r && r.identityRepair)
       print(
         '[' +
@@ -2353,18 +2398,22 @@ async function cmdAutoswitch(ctx, rest) {
             style.warn(
               r.basis === 'active-token-expired'
                 ? 'active login expired, no candidate'
-                : 'threshold crossed but no other account is available',
+                : r.reason && r.reason.indexOf('no readable target') === 0
+                  ? r.reason
+                  : 'threshold crossed but no other account is available',
             ) +
             (r.failoverError ? style.dim(' — API failover not available: ' + r.failoverError) : ''),
         );
       }
-      _notify
-        .send(ctx, 'quota', {
-          account: (r.active && r.active.name) || null,
-          threshold: threshold,
-          state: 'no-candidate',
-        })
-        .catch(function () {});
+      if (r.ownerNotified === undefined) {
+        _notify
+          .send(ctx, 'quota', {
+            account: (r.active && r.active.name) || null,
+            threshold: threshold,
+            state: 'no-candidate',
+          })
+          .catch(function () {});
+      }
     } else if (r.state === 'unknown') {
       // The usage endpoint's quiet window is shared machine-wide: nobody asks again before retryAt.
       print(
@@ -2372,8 +2421,7 @@ async function cmdAutoswitch(ctx, rest) {
           at +
           '] usage unknown (' +
           (r.usageStatus === 'throttled'
-            ? 'usage endpoint throttled' +
-              (r.retryAt ? ', next check after ' + new Date(r.retryAt).toTimeString().slice(0, 8) : '')
+            ? 'usage endpoint throttled' + (r.retryAt ? ', next check after ' + nowIso(r.retryAt) : '')
             : r.usageStatus === 'pending'
               ? 'another keyflip is reading usage right now'
               : r.usageStatus === 'expired'
@@ -2389,7 +2437,7 @@ async function cmdAutoswitch(ctx, rest) {
       print('[' + at + '] ' + style.warn('tick failed: ' + r.error));
     }
   }
-  function oneTick() {
+  function oneTick(onStep) {
     return autosw
       .tick(ctx, {
         threshold: threshold,
@@ -2399,6 +2447,7 @@ async function cmdAutoswitch(ctx, rest) {
         run: ctx.run,
         nowMs: ctx.nowMs,
         timeZone: ctx.timeZone,
+        onStep: onStep,
         performSwitch: function (name) {
           return withLock(ctx, function () {
             return core.performSwitch(ctx, name);
@@ -2423,7 +2472,7 @@ async function cmdAutoswitch(ctx, rest) {
     // The desktop app's own account: what the tick found, and (agent off) that nothing quits Desktop yet.
     const dk = r && r.desktop;
     if (dk && dk.line && dk.state !== 'below') {
-      const dkAt = new Date().toTimeString().slice(0, 8);
+      const dkAt = nowIso();
       print('[' + dkAt + '] ' + (dk.state === 'no-target' || dk.state === 'cooldown' ? style.warn(dk.line) : dk.line));
       logmod.log('autoswitch: ' + dk.line);
     }
@@ -2438,12 +2487,15 @@ async function cmdAutoswitch(ctx, rest) {
       _desktoprestart.request(ctx, { kind: 'account', target: to.name, email: to.email || null, reason: 'autoswitch' });
     let d = null;
     try {
-      d = await _desktoprestart.processPending(ctx, {});
+      const pendingDeps = {};
+      if (ctx.nowMs !== undefined) pendingDeps.nowMs = ctx.nowMs;
+      if (typeof ctx.notify === 'function') pendingDeps.notify = ctx.notify;
+      d = await _desktoprestart.processPending(ctx, pendingDeps);
     } catch (e) {
       d = { state: 'error', reason: (e && e.message) || String(e) };
     }
     if (d && d.state !== 'none' && !d.quiet) {
-      const at = new Date().toTimeString().slice(0, 8);
+      const at = nowIso();
       print('[' + at + '] desktop: ' + d.state + (d.reason ? ' — ' + d.reason : ''));
       logmod.log('autoswitch: desktop ' + d.state + (d.reason ? ' (' + d.reason + ')' : ''));
     }
@@ -2488,12 +2540,52 @@ async function cmdAutoswitch(ctx, rest) {
     return;
   }
 
+  function strFlag(flag) {
+    const i = rest.indexOf(flag);
+    return i !== -1 && i + 1 < rest.length ? rest[i + 1] : undefined;
+  }
+
   // ---- unattended background SERVICE (launchd StartInterval / cron */N) ----
-  const svcSub = rest[0];
-  if (svcSub === 'install' || svcSub === 'uninstall' || svcSub === 'status') {
+  const isServiceNs = rest[0] === 'service';
+  const svcSub = isServiceNs ? rest[1] || 'status' : rest[0];
+  if (isServiceNs || svcSub === 'install' || svcSub === 'uninstall' || svcSub === 'status') {
     const svc = _svc;
+    if (svcSub === 'refresh') {
+      const doFetch = rest.indexOf('--fetch') !== -1;
+      const r = svc.refresh(ctx, {
+        home: ctx.home,
+        run: ctx.run,
+        copyDir: strFlag('--copy-dir'),
+        repoDir: strFlag('--repo'),
+        ref: strFlag('--ref'),
+        fetch: doFetch,
+        nowMs: ctx.nowMs,
+      });
+      if (JSON_MODE) {
+        jsonOut({ autoswitchServiceRefresh: r });
+        if (!r.ok) process.exitCode = 1;
+        return;
+      }
+      if (!r.ok) {
+        return fail('could not refresh autoswitch service copy' + (r.detail ? ': ' + r.detail : ''));
+      }
+      print(
+        style.ok('✅') +
+          ' autoswitch service copy refreshed: ' +
+          r.copyDir +
+          ' @ ' +
+          r.commit.slice(0, 12) +
+          (r.fetched ? ' (origin/main, fetched)' : ' (local tracking ref origin/main — not fetched)'),
+      );
+      return;
+    }
     if (svcSub === 'status') {
-      const st = svc.status(ctx, { home: ctx.home, run: ctx.run });
+      const st = svc.status(ctx, {
+        home: ctx.home,
+        run: ctx.run,
+        copyDir: strFlag('--copy-dir'),
+        repoDir: strFlag('--repo'),
+      });
       if (JSON_MODE) {
         jsonOut({
           autoswitchService: st,
@@ -2526,11 +2618,22 @@ async function cmdAutoswitch(ctx, rest) {
         });
         if (st.fix) print('  fix: ' + style.bold(st.fix));
       }
+      if (st.installed && st.copyCommit) {
+        const matchText =
+          st.matchesOriginMain === true
+            ? style.ok('matches local origin/main') +
+              style.dim(' (local tracking ref — run git fetch origin to check remote)')
+            : st.matchesOriginMain === false
+              ? style.warn('differs from local origin/main (' + st.originMainCommit.slice(0, 12) + ')')
+              : style.dim('local origin/main unknown');
+        print(style.dim('  copy: ' + st.copyDir + ' @ ' + st.copyCommit.slice(0, 12) + ' · ') + matchText);
+        if (st.copyWarning) print('  ' + style.warn('⚠ ' + st.copyWarning));
+      }
       const pend = _desktoprestart.readPending(ctx);
       if (pend)
         print(
           '  Claude Desktop restart pending since ' +
-            new Date(pend.since).toTimeString().slice(0, 8) +
+            nowIso(pend.since) +
             ': ' +
             pend.actions
               .map(function (a) {
@@ -2560,8 +2663,13 @@ async function cmdAutoswitch(ctx, rest) {
       print(style.ok('✅') + ' autoswitch service ' + (r.existed === false ? 'was not installed.' : 'uninstalled.'));
       return;
     }
+    if (svcSub !== 'install') {
+      return fail('usage: keyflip autoswitch service <install|refresh|status|uninstall> [--copy-dir <dir>]');
+    }
     // install
     const svcInterval = Math.min(21600, Math.max(60, numFlag('--interval', 300)));
+    const copyDirArg = strFlag('--copy-dir');
+    const resolvedCopyDir = isServiceNs ? copyDirArg || svc.defaultCopyDir(ctx.home) : copyDirArg;
     // Only a flag given here is written into the job; everything else is read from `keyflip config` on
     // every check, so one `keyflip config set autoswitch.<key>` changes the running policy.
     const r = svc.install(ctx, {
@@ -2571,6 +2679,11 @@ async function cmdAutoswitch(ctx, rest) {
       threshold: rest.indexOf('--threshold') !== -1 ? threshold : undefined,
       strategy: si !== -1 ? strategy : undefined,
       group: gi !== -1 && group ? group : undefined,
+      copyDir: resolvedCopyDir,
+      repoDir: strFlag('--repo'),
+      ref: strFlag('--ref'),
+      fetch: rest.indexOf('--fetch') !== -1,
+      nowMs: ctx.nowMs,
     });
     if (JSON_MODE) {
       jsonOut({ autoswitchService: r });
@@ -2617,17 +2730,100 @@ async function cmdAutoswitch(ctx, rest) {
           style.bold('npm i -g ' + path.resolve(path.dirname(r.args[0]), '..')),
       );
     if (r.log) print(style.dim('  log:  ' + r.log + '   (health: keyflip autoswitch status)'));
+    if (r.copyDir && r.commit) {
+      print(style.dim('  copy: ' + r.copyDir + ' @ ' + r.commit.slice(0, 12)));
+    }
     logmod.log(
       'autoswitch service installed (interval=' + (r.intervalSec || svcInterval) + ', threshold=' + threshold + ')',
     );
     return;
   }
 
+  function selfSpawnSpec() {
+    const exec = process.execPath;
+    const arg1 = process.argv[1];
+    if (!arg1 || path.resolve(arg1) === path.resolve(exec)) {
+      return { exec: exec, args: process.argv.slice(2) };
+    }
+    return { exec: exec, args: process.execArgv.concat(process.argv.slice(1)) };
+  }
+
   // ---- one-shot tick (what the scheduled service runs): check once, act, exit ----
   if (rest.indexOf('--once') !== -1) {
-    const r = await oneTick();
-    reportTick(r);
-    await followDesktop(r);
+    const supervised = process.env.KEYFLIP_AUTOSWITCH_SUPERVISED === '1';
+    const maxSec = autosw.tickMaxSecondsOf(ctx, { tickMaxSeconds: ctx.tickMaxSeconds });
+    if (ctx._cliEntry === true && !supervised && maxSec > 0) {
+      const sup = await autosw.superviseTickProcess(ctx, selfSpawnSpec(), {
+        tickMaxSeconds: maxSec,
+        now: typeof ctx.nowMsFn === 'function' ? ctx.nowMsFn : undefined,
+        pidAlive: ctx.pidAlive,
+        pidMatchesLock: ctx.pidMatchesLock,
+        pid: ctx.pid,
+        run: ctx.run,
+      });
+      if (sup.skipped) {
+        print('[' + nowIso() + '] ' + sup.line);
+        logmod.log('autoswitch: ' + sup.line);
+        process.exit(0);
+        return;
+      }
+      if (sup.timedOut) {
+        print('[' + nowIso() + '] ' + sup.line);
+        logmod.log('autoswitch: ' + sup.line);
+        process.exit(sup.exitCode || 124);
+        return;
+      }
+      if (sup.state === 'error') {
+        print('[' + nowIso() + '] ' + style.warn('tick failed: ' + sup.error));
+        logmod.log('autoswitch: tick failed: ' + sup.error);
+        process.exit(sup.exitCode || 1);
+        return;
+      }
+      process.exit(sup.exitCode || 0);
+      return;
+    }
+
+    const bounded = await autosw.runBoundedTick(
+      ctx,
+      async function (setStep) {
+        setStep('tick');
+        const r = await oneTick(setStep);
+        setStep('report');
+        reportTick(r);
+        setStep('desktop-follow');
+        await followDesktop(r);
+        return r;
+      },
+      {
+        skipLock: supervised,
+        tickMaxSeconds: supervised ? 0 : ctx.tickMaxSeconds,
+        stepFile: supervised ? process.env.KEYFLIP_AUTOSWITCH_STEP_FILE : undefined,
+        now: typeof ctx.nowMsFn === 'function' ? ctx.nowMsFn : undefined,
+        setTimer: ctx.setTimer,
+        clearTimer: ctx.clearTimer,
+        pidAlive: ctx.pidAlive,
+        pidMatchesLock: ctx.pidMatchesLock,
+        pid: ctx.pid,
+        run: ctx.run,
+      },
+    );
+    if (bounded.skipped) {
+      print('[' + nowIso() + '] ' + bounded.line);
+      logmod.log('autoswitch: ' + bounded.line);
+      return;
+    }
+    if (bounded.timedOut) {
+      print('[' + nowIso() + '] ' + bounded.line);
+      logmod.log('autoswitch: ' + bounded.line);
+      process.exitCode = bounded.exitCode || 124;
+      if (typeof ctx.exit === 'function') {
+        ctx.exit(bounded.exitCode || 124);
+      } else if (ctx._cliEntry === true) {
+        process.exit(bounded.exitCode || 124);
+      }
+      return;
+    }
+    const r = bounded.value;
     // Unattended: a failed tick must show up as a non-zero exit in `launchctl list`, not vanish.
     if (r && r.state === 'error') process.exitCode = 1;
     return;
@@ -4296,11 +4492,16 @@ function cmdConfig(ctx, rest) {
       } catch (e) {
         return fail(e.message);
       }
+      // A key-file PATH: say whether the file passes the checks (opened and stat'ed, never read).
+      const kf = key === 'llm.key_file' && val ? _keyfile.check(val) : null;
       if (JSON_MODE) {
-        jsonOut({ set: { key: key, value: val } });
+        const out = { key: key, value: val };
+        if (kf) Object.assign(out, { usable: kf.ok, reason: kf.ok ? null : kf.reason });
+        jsonOut({ set: out });
         return;
       }
       print(style.ok('✅') + ' ' + key + ' = ' + JSON.stringify(val));
+      if (kf) print(kf.ok ? style.ok('✓') + ' usable' : style.warn('·') + ' not usable: ' + kf.message);
       return;
     }
     case 'unset': {
@@ -4714,15 +4915,22 @@ async function cmdProviderAdd(ctx, rest) {
   if (!baseUrl && preset) baseUrl = preset.baseUrl;
   if (!name || !baseUrl)
     return fail(
-      'usage: keyflip provider add <name> --base-url <url> [--auth-scheme bearer|api-key] [--model default=… --model haiku=…] [--endpoint <url>]… [--key-file <file|->]',
+      'usage: keyflip provider add <name> --base-url <url> [--auth-scheme bearer|api-key] [--model default=… --model haiku=…] [--endpoint <url>]… [--key-file <file|-> | --key-file-ref <path>]',
     );
   if (!/^https?:\/\//.test(baseUrl)) return fail('--base-url must be an http(s) URL');
   const asi = rest.indexOf('--auth-scheme');
   const authScheme = asi !== -1 ? rest[asi + 1] : preset ? preset.authScheme : 'bearer';
-  // The API key is a secret: read it from a file/stdin (never argv, never `ps`).
+  // The API key is a secret: read it from a file/stdin (never argv, never `ps`). --key-file-ref
+  // stores only the PATH of a 0600 key file, read at every call (FAB-5439) — never a copy.
   let key = null;
   const kfi = rest.indexOf('--key-file');
-  if (kfi !== -1 && rest[kfi + 1]) {
+  const kri = rest.indexOf('--key-file-ref');
+  const keyFileRef = kri !== -1 ? rest[kri + 1] || '' : null;
+  if (keyFileRef !== null) {
+    if (!keyFileRef || keyFileRef.indexOf('--') === 0) return fail('usage: --key-file-ref <path of a 0600 key file>');
+    if (kfi !== -1)
+      return fail('give either --key-file (store a key) or --key-file-ref (point at a key file), not both');
+  } else if (kfi !== -1 && rest[kfi + 1]) {
     try {
       key = (rest[kfi + 1] === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(rest[kfi + 1], 'utf8')).trim();
     } catch (e) {
@@ -4732,16 +4940,33 @@ async function cmdProviderAdd(ctx, rest) {
     key = (await promptHidden('API key for ' + name + ' (leave blank for none): ')).trim() || null;
   }
   const models = Object.assign({}, preset ? preset.models : {}, parseModels(rest));
-  const meta = provider.add(ctx, name, {
-    baseUrl: baseUrl,
-    authScheme: authScheme,
-    compat: preset ? preset.compat : 'anthropic',
-    key: key,
-    models: models,
-    endpointCandidates: collectFlagValues(rest, '--endpoint'),
-  });
+  let meta;
+  try {
+    meta = provider.add(ctx, name, {
+      baseUrl: baseUrl,
+      authScheme: authScheme,
+      compat: preset ? preset.compat : 'anthropic',
+      key: key,
+      keyFileRef: keyFileRef,
+      models: models,
+      endpointCandidates: collectFlagValues(rest, '--endpoint'),
+    });
+  } catch (e) {
+    return fail(e.message);
+  }
   logmod.log('provider add ' + name);
-  print(style.ok('✅') + " saved provider '" + name + "' -> " + meta.baseUrl + (key ? '' : '  (no key stored)'));
+  print(
+    style.ok('✅') +
+      " saved provider '" +
+      name +
+      "' -> " +
+      meta.baseUrl +
+      (meta.keyFileRef ? '  (key read from ' + meta.keyFileRef + ' at every call)' : key ? '' : '  (no key stored)'),
+  );
+  if (meta.keyFileRef) {
+    const kf = _keyfile.check(meta.keyFileRef);
+    print(kf.ok ? style.ok('✓') + ' key file usable' : style.warn('·') + ' key file not usable: ' + kf.message);
+  }
   if (meta.compat === 'openai')
     print(
       style.warn('⚠') +
@@ -4867,12 +5092,19 @@ function cmdProviderList(ctx) {
     jsonOut({
       providers: names.map(function (n) {
         const m = provider.read(ctx, n);
-        return {
+        const row = {
           name: n,
           baseUrl: m && m.baseUrl,
           compat: (m && m.compat) || 'anthropic',
           active: !!(active && active.name === n),
         };
+        if (m && m.keyFileRef) {
+          const kf = _keyfile.check(m.keyFileRef);
+          row.keyFileRef = m.keyFileRef;
+          row.keyFileUsable = kf.ok;
+          if (!kf.ok) row.keyFileReason = kf.reason;
+        }
+        return row;
       }),
       active: active ? active.name : null,
     });
@@ -4892,11 +5124,18 @@ function cmdProviderList(ctx) {
         '   ' +
         (m ? m.baseUrl : '?') +
         (m && m.compat === 'openai' ? style.dim('  (OpenAI API — Claude Code needs a shim)') : '') +
+        (m && m.keyFileRef ? style.dim('  key file ' + m.keyFileRef + keyFileState(m.keyFileRef)) : '') +
         (active && active.name === n ? '   ← active' : ''),
     );
   });
   print('');
   print('Active endpoint: ' + (active ? active.name : 'official (your Anthropic subscription / OAuth login)'));
+}
+
+// ' (usable)' or ' (not usable: <reason>)' for a key-file path; the file is never read here.
+function keyFileState(p) {
+  const kf = _keyfile.check(p);
+  return kf.ok ? ' (usable)' : ' (not usable: ' + kf.reason + ')';
 }
 
 async function cmdProviderUse(ctx, name) {
@@ -4918,7 +5157,12 @@ async function cmdProviderUse(ctx, name) {
         ' speaks the OpenAI chat API — Claude Code expects the Anthropic Messages API.' +
         ' Only use it with an Anthropic-compatible gateway on that URL.',
     );
-  const r = provider.use(ctx, name);
+  let r;
+  try {
+    r = provider.use(ctx, name);
+  } catch (e) {
+    return fail(e.message);
+  }
   logmod.log('provider -> ' + name);
   print(style.ok('✅') + ' Claude Code now uses provider: ' + name + '  (' + r.baseUrl + '). No restart needed.');
   jsonOut({ provider: name, baseUrl: r.baseUrl });
@@ -8730,7 +8974,8 @@ async function cmdDreamSchedule(ctx, rest) {
 // SECURITY: an endpoint key is never stored. `llm.key_env` holds the NAME of an env var, and the
 // value is read from the process environment only when a request is made. The state directory is a
 // git repo; a key written there is a key pushed.
-const LLM_KEYS = ['llm.provider', 'llm.model', 'llm.base_url', 'llm.key_env'];
+// `llm.key_file` (FAB-5439) holds the PATH of a 0600 key file, read at every request, never the key.
+const LLM_KEYS = ['llm.provider', 'llm.model', 'llm.base_url', 'llm.key_env', 'llm.key_file'];
 function cmdLlm(ctx, rest) {
   const llm = _llm;
   const sub = rest[0] && rest[0].slice(0, 2) !== '--' ? rest[0] : 'status';
@@ -8748,9 +8993,11 @@ function cmdLlm(ctx, rest) {
     if (b !== undefined) want.push(['llm.base_url', b]);
     const k = flag('--key-env');
     if (k !== undefined) want.push(['llm.key_env', k]);
+    const kf = flag('--key-file');
+    if (kf !== undefined) want.push(['llm.key_file', kf]);
     if (!want.length)
       return fail(
-        'usage: keyflip llm set [--provider claude|ollama|openai] [--model NAME] [--base-url URL] [--key-env VAR_NAME]',
+        'usage: keyflip llm set [--provider claude|ollama|openai] [--model NAME] [--base-url URL] [--key-env VAR_NAME] [--key-file PATH]',
       );
     const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;
     for (let i = 0; i < want.length; i++) {
@@ -8768,7 +9015,16 @@ function cmdLlm(ctx, rest) {
     }
     const prov = llm.resolve(ctx);
     print(style.ok('✅') + ' chores now run via ' + style.bold(prov.display) + ' — ' + style.dim(prov.cost) + '.');
-    if (prov.needsKey) {
+    const kfc = prov.keyFile ? _keyfile.check(prov.keyFile) : null;
+    if (prov.needsKey && kfc) {
+      print(
+        (kfc.ok ? style.ok('✓') : style.warn('·')) +
+          ' ' +
+          (kfc.ok
+            ? 'key file ' + prov.keyFile + ' is usable (read at every request, never stored)'
+            : 'key file not usable: ' + kfc.message),
+      );
+    } else if (prov.needsKey) {
       const set = !!process.env[prov.keyEnv];
       print(
         (set ? style.ok('✓') : style.warn('·')) +
@@ -8788,6 +9044,8 @@ function cmdLlm(ctx, rest) {
         model: prov.model || null,
         base_url: prov.baseUrl || null,
         key_env: prov.keyEnv || null,
+        key_file: prov.keyFile || null,
+        key_file_usable: kfc ? kfc.ok : null,
         cost: prov.cost,
       },
     });
@@ -8859,7 +9117,16 @@ function cmdLlm(ctx, rest) {
         : ' ' + style.warn('(not usable: ' + (gate.ok ? 'claude -p not on PATH' : gate.reason) + ')')),
   );
   print('  cost:     ' + style.dim(prov.cost));
-  if (prov.needsKey) {
+  const kfs = prov.keyFile ? _keyfile.check(prov.keyFile) : null;
+  if (prov.needsKey && kfs) {
+    print(
+      '  key:      file ' +
+        prov.keyFile +
+        (kfs.ok ? ' (usable)' : ' (NOT usable: ' + kfs.reason + ')') +
+        ' ' +
+        style.dim('— read at every request; keyflip stores the PATH only'),
+    );
+  } else if (prov.needsKey) {
     const present = prov.keyEnv && process.env[prov.keyEnv] ? ' (present)' : ' (NOT SET in this shell)';
     print(
       '  key:      ' +
@@ -8883,7 +9150,8 @@ function cmdLlm(ctx, rest) {
       model: prov.model || null,
       base_url: prov.baseUrl || null,
       key_env: prov.keyEnv || null,
-      key_present: prov.needsKey ? !!process.env[prov.keyEnv] : null,
+      key_file: prov.keyFile || null,
+      key_present: prov.needsKey ? (kfs ? kfs.ok : !!process.env[prov.keyEnv]) : null,
       needs_key: !!prov.needsKey,
       usable: usable,
       reason: gate.ok ? null : gate.reason,
@@ -9934,7 +10202,7 @@ const CONV_USAGE = [
   '                                     --images finds pictures by a phrase via their Qwen3-VL vectors (needs `conv index --embed-images`)',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
-  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
+  '       keyflip conv index [--embed|--no-embed|--embed-only] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--wait-lock MIN] [--hold-file PATH] [--embed-pause-ms N] [--embed-batch N] [--max-embed N] [--max-rss-mb N] [--max-run-min N] [--background] [--force] [--force-images] [--rebuild-profanity] [--writes] [--no-raw] [--watch] [--interval N]  build/refresh the local retrieval index',
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --spaces [--json]   list vector spaces on disk (main and raw layers) with size and coverage',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
@@ -10003,6 +10271,7 @@ const CONV_VALUE_FLAGS = [
   '--sample',
   '--embed-url',
   '--shard',
+  '--wait-lock',
   '--hold-file',
 ];
 
@@ -10201,6 +10470,7 @@ async function convBuild(ctx, rest, embedDefault) {
   const embedOnly = rest.indexOf('--embed-only') !== -1;
   const noEmbed = rest.indexOf('--no-embed') !== -1;
   if (embedOnly && noEmbed) throw new Error('--embed-only cannot be combined with --no-embed');
+  validateConvWaitLock(rest);
   const embed = embedOnly
     ? true
     : embedDefault != null
@@ -10317,6 +10587,250 @@ async function convWatchTick(opts) {
   return payload;
 }
 
+function parseConvWaitLockValue(raw) {
+  if (typeof raw !== 'string' || !/^[1-9][0-9]{0,3}$/.test(raw)) {
+    throw new Error('--wait-lock needs a number >= 1');
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1 || n > 1440) {
+    throw new Error('--wait-lock needs a number >= 1 (max 1440)');
+  }
+  return n;
+}
+
+function parseConvWaitLock(rest) {
+  const arr = Array.isArray(rest) ? rest : [];
+  let present = false;
+  let value = null;
+  for (let i = 0; i < arr.length; i++) {
+    const tok = arr[i];
+    if (tok === '--wait-lock') {
+      present = true;
+      const next = arr[i + 1];
+      const hasVal = next !== undefined && !String(next).startsWith('-');
+      const raw = hasVal ? String(next) : '';
+      if (hasVal) i++;
+      value = parseConvWaitLockValue(raw);
+    } else if (typeof tok === 'string' && tok.indexOf('--wait-lock=') === 0) {
+      present = true;
+      value = parseConvWaitLockValue(tok.slice('--wait-lock='.length));
+    }
+  }
+  return { present: present, value: value };
+}
+
+function validateConvWaitLock(rest) {
+  const wl = parseConvWaitLock(rest);
+  if (!wl.present) return null;
+  const arr = Array.isArray(rest) ? rest : [];
+  const embedOnly = arr.indexOf('--embed-only') !== -1;
+  const shards = flagVals(arr, '--shard');
+  const shard = shards.length ? shards[shards.length - 1] : null;
+  if (shard === '') throw new Error('--shard requires a value');
+  if (!embedOnly || !shard) throw new Error('--wait-lock requires --embed-only --shard k/n');
+  const parsedShard = _convindex.parseShard(shard);
+  return { waitMinutes: wl.value, shard: parsedShard.label };
+}
+
+function convBuildExitCode(r) {
+  if (r && r.lockWait) {
+    if (r.lockWait.signal === 'SIGINT') return 130;
+    if (r.lockWait.signal) return 143;
+    if (r.lockWait.gaveUp) return 75;
+  }
+  if (r && r.embedOnly && !r.ok) return 1;
+  return 0;
+}
+
+function isBuildLockWait(report) {
+  if (!report || typeof report !== 'object') return false;
+  if (report.stopped && report.stopped.reason === 'build-lock') return true;
+  if (report.busy === true && (!report.busyReason || report.busyReason === 'build-lock')) return true;
+  return false;
+}
+
+function buildLockPidFromReport(report) {
+  if (!report || typeof report !== 'object') return null;
+  if (Number.isInteger(report.busyPid) && report.busyPid > 0) return report.busyPid;
+  if (Number.isInteger(report.pid) && report.pid > 0) return report.pid;
+  if (report.stopped && Number.isInteger(report.stopped.pid) && report.stopped.pid > 0) return report.stopped.pid;
+  const msgs = [report.stopped && report.stopped.message, report.message];
+  for (let i = 0; i < msgs.length; i++) {
+    if (typeof msgs[i] !== 'string') continue;
+    const m = /\(pid\s+(\d+)\)/.exec(msgs[i]);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n > 0) return n;
+    }
+  }
+  return null;
+}
+
+function mergeShardWaitCounts(base, prevTotals) {
+  const out = Object.assign({}, base);
+  if (prevTotals.embedded > 0 || typeof base.embedded === 'number') {
+    out.embedded = prevTotals.embedded + (typeof base.embedded === 'number' ? base.embedded : 0);
+  }
+  if (base.embedding && typeof base.embedding === 'object') {
+    const emb = Object.assign({}, base.embedding);
+    emb.sources = prevTotals.sources + (typeof emb.sources === 'number' ? emb.sources : 0);
+    emb.chunks = prevTotals.chunks + (typeof emb.chunks === 'number' ? emb.chunks : 0);
+    emb.reembeddedChunks =
+      prevTotals.reembeddedChunks + (typeof emb.reembeddedChunks === 'number' ? emb.reembeddedChunks : 0);
+    out.embedding = emb;
+  }
+  return out;
+}
+
+// Waits for a conflicting `build.lock` between sharded `--embed-only --shard k/n` attempts up to
+// `waitMinutes` of cumulative wait-only time (build runtime excluded). Signals end the wait cleanly.
+async function convShardWaitLoop(opts) {
+  if (!opts || !Number.isInteger(opts.waitMinutes) || opts.waitMinutes < 1 || opts.waitMinutes > 1440) {
+    throw new Error('--wait-lock needs a number >= 1');
+  }
+  const pollMs = Number.isInteger(opts.pollMs) && opts.pollMs > 0 ? opts.pollMs : 15000;
+  const maxWaitMs = opts.waitMinutes * 60 * 1000;
+  const now = typeof opts.now === 'function' ? opts.now : Date.now;
+  const write = typeof opts.write === 'function' ? opts.write : function () {};
+  const shardLabel = opts.shard || '?';
+  const installSignalHandlers =
+    opts.listenSignals === true || (opts.listenSignals !== false && typeof opts.signalled !== 'function');
+
+  let rounds = 0;
+  let waitedMs = 0;
+  let lastPid = null;
+  const totals = { embedded: 0, sources: 0, chunks: 0, reembeddedChunks: 0 };
+
+  function recordRound(r) {
+    if (!r || typeof r !== 'object') return;
+    if (typeof r.embedded === 'number' && Number.isFinite(r.embedded)) totals.embedded += r.embedded;
+    if (r.embedding && typeof r.embedding === 'object') {
+      if (typeof r.embedding.sources === 'number' && Number.isFinite(r.embedding.sources)) {
+        totals.sources += r.embedding.sources;
+      }
+      if (typeof r.embedding.chunks === 'number' && Number.isFinite(r.embedding.chunks)) {
+        totals.chunks += r.embedding.chunks;
+      }
+      if (typeof r.embedding.reembeddedChunks === 'number' && Number.isFinite(r.embedding.reembeddedChunks)) {
+        totals.reembeddedChunks += r.embedding.reembeddedChunks;
+      }
+    }
+  }
+
+  let report = await opts.build();
+  if (!report || typeof report !== 'object') {
+    throw new Error('conv index build returned no report');
+  }
+  rounds++;
+
+  while (isBuildLockWait(report) && waitedMs < maxWaitMs) {
+    const repPid = buildLockPidFromReport(report);
+    if (repPid != null) lastPid = repPid;
+
+    let caughtSignal = null;
+    let wakeSleep = null;
+    const onSignal = function (sig) {
+      caughtSignal = sig;
+      if (wakeSleep) wakeSleep();
+    };
+    if (installSignalHandlers) {
+      process.on('SIGINT', onSignal);
+      process.on('SIGTERM', onSignal);
+    }
+
+    const checkSignal = function () {
+      return caughtSignal || (typeof opts.signalled === 'function' ? opts.signalled() : null);
+    };
+    const waitOnce =
+      typeof opts.sleep === 'function'
+        ? function () {
+            return opts.sleep(pollMs);
+          }
+        : function () {
+            return new Promise(function (resolve) {
+              if (checkSignal()) return resolve();
+              const t = setTimeout(function () {
+                wakeSleep = null;
+                resolve();
+              }, pollMs);
+              wakeSleep = function () {
+                clearTimeout(t);
+                wakeSleep = null;
+                resolve();
+              };
+            });
+          };
+
+    let lockCleared = false;
+    try {
+      write(
+        'waiting for the build lock (pid ' +
+          (lastPid != null ? lastPid : 'unknown') +
+          ') before shard ' +
+          shardLabel +
+          ' goes on',
+      );
+      while (waitedMs < maxWaitMs) {
+        let sig = checkSignal();
+        if (sig) {
+          write('wait for the build lock ended by signal; nothing more was started');
+          return Object.assign({}, mergeShardWaitCounts(report, totals), {
+            lockWait: { signal: sig, waitedMs: waitedMs },
+          });
+        }
+        const t0 = now();
+        await waitOnce();
+        const t1 = now();
+        const delta = t1 - t0;
+        sig = checkSignal();
+        if (sig) {
+          if (Number.isFinite(delta) && delta > 0) waitedMs += delta;
+          write('wait for the build lock ended by signal; nothing more was started');
+          return Object.assign({}, mergeShardWaitCounts(report, totals), {
+            lockWait: { signal: sig, waitedMs: waitedMs },
+          });
+        }
+        waitedMs += Number.isFinite(delta) && delta > 0 ? delta : pollMs;
+        const holder = await opts.peekBuildLock();
+        if (!holder) {
+          lockCleared = true;
+          break;
+        }
+        if (Number.isInteger(holder.pid) && holder.pid > 0) lastPid = holder.pid;
+      }
+    } finally {
+      if (installSignalHandlers) {
+        process.removeListener('SIGINT', onSignal);
+        process.removeListener('SIGTERM', onSignal);
+      }
+    }
+
+    if (!lockCleared) break;
+
+    recordRound(report);
+    report = await opts.build();
+    if (!report || typeof report !== 'object') {
+      throw new Error('conv index build returned no report');
+    }
+    rounds++;
+  }
+
+  const merged = mergeShardWaitCounts(report, totals);
+  if (isBuildLockWait(report)) {
+    const repPid = buildLockPidFromReport(report);
+    if (repPid != null) lastPid = repPid;
+    write(
+      'gave up after ' +
+        opts.waitMinutes +
+        ' min waiting for the build lock (pid ' +
+        (lastPid != null ? lastPid : 'unknown') +
+        '); nothing more was embedded',
+    );
+    return Object.assign({}, merged, { lockWait: { gaveUp: true, waitedMs: waitedMs, pid: lastPid } });
+  }
+  return Object.assign({}, merged, { lockWait: { rounds: rounds, waitedMs: waitedMs } });
+}
+
 // FAB-2914 D3: `conv index --embed-raw` gives the raw layer its float16 vectors at low priority.
 async function convEmbedRaw(ctx, rest) {
   const duty = convInt(rest, '--duty', _convindex.RAW_EMBED_DUTY, 1, 100);
@@ -10405,6 +10919,7 @@ function convEmbedImagesText(r) {
         r.requests +
         ' request(s) · ' +
         (r.refused ? r.refused + ' refused · ' : '') +
+        (r.quarantined ? r.quarantined + ' quarantined · ' : '') +
         r.waiting +
         ' waiting',
     );
@@ -10692,6 +11207,11 @@ function convReportText(ctx, r) {
     (s.chunks || 0) +
     ' chunks';
   line += '\n' + style.dim(parts.join(' · ') + ' · ' + fmtBytes(s.bytes || 0) + ' · ' + (r.ms / 1000).toFixed(1) + 's');
+  if (r.embedSkipped) {
+    const shards = Array.isArray(r.embedSkipped.shards) ? r.embedSkipped.shards.join(', ') : '';
+    line +=
+      '\n' + style.dim('Embedding skipped: sharded embedding is running (' + shards + '); this run only indexed.');
+  }
   if (r.stopped) {
     line += '\n' + style.warn('Stopped early: ' + r.stopped.message);
   }
@@ -11105,6 +11625,8 @@ async function cmdConv(ctx, rest) {
           ' embedded · ' +
           iv.refused +
           ' refused · ' +
+          (iv.quarantined || 0) +
+          ' quarantined · ' +
           iv.waiting +
           ' waiting · ' +
           fmtBytes(iv.bytes || 0) +
@@ -11600,13 +12122,31 @@ async function cmdConv(ctx, rest) {
     }
     let r;
     try {
-      r = await convBuild(ctx, args);
+      const waitLock = validateConvWaitLock(args);
+      if (waitLock) {
+        r = await convShardWaitLoop({
+          shard: waitLock.shard,
+          waitMinutes: waitLock.waitMinutes,
+          build: function () {
+            return convBuild(ctx, args);
+          },
+          peekBuildLock: function () {
+            return _convindex.peekLiveBuildLock(ctx);
+          },
+          write: function (line) {
+            print(style.dim(new Date().toISOString() + ' conv index: ' + line));
+          },
+        });
+      } else {
+        r = await convBuild(ctx, args);
+      }
     } catch (e) {
       return fail((e && e.message) || String(e));
     }
     if (JSON_MODE) jsonOut(r);
     else print(convReportText(ctx, r));
-    if (r && r.embedOnly && !r.ok) process.exitCode = 1;
+    const exitCode = convBuildExitCode(r);
+    if (exitCode) process.exitCode = exitCode;
     return;
   }
 
@@ -21297,6 +21837,7 @@ async function main(argv, injectedCtx) {
     return;
   }
   const ctx = injectedCtx || createContext();
+  if (!injectedCtx) ctx._cliEntry = true;
   if (cmd === 'hook' && rest[0] === 'desktop-notice') {
     try {
       await cmdHookDesktopNotice(ctx, rest.slice(1));
@@ -21313,17 +21854,8 @@ async function main(argv, injectedCtx) {
     /* keep the default style */
   }
   logmod.init(ctx.configDir, debug);
-  // H3: a descriptive label for the auto-version commit (argv holds no secrets by rule).
-  ctx._vcsLabel =
-    [cmd]
-      .concat(
-        rest
-          .filter(function (a) {
-            return a && a[0] !== '-';
-          })
-          .slice(0, 2),
-      )
-      .join(' ') || 'update';
+  // H3: a descriptive label for the auto-version commit.
+  ctx._vcsLabel = vcsLabel(cmd, rest);
   const helpOnly = ownHelpRequested(cmd, rest);
   if (!helpOnly) {
     try {
@@ -22455,4 +22987,10 @@ export {
   waitForQuit,
   convWatchLockWaitMinutes,
   convWatchTick,
+  convShardWaitLoop,
+  convBuildExitCode,
+  parseConvWaitLock,
+  validateConvWaitLock,
+  convReportText,
+  vcsLabel,
 };

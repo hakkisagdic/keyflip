@@ -1,6 +1,7 @@
 // Tests for src/pools.js: every pool in one reading, display rules, "will expire unused", the three exceptions.
 import test from 'node:test';
 import assert from 'node:assert';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import * as pools from '../src/pools.js';
@@ -730,7 +731,7 @@ test('park --detect: matches built-in and literal custom patterns, exits 1 on mi
   const hit = runCliPools(
     ctx,
     ['park', 'copilot', '--detect', '--by', 'script:runner'],
-    'Error: You have exceeded your monthly quota for ' + stdinMarker,
+    stdinMarker + '\nError: You have exceeded your monthly quota for this month',
   );
   assert.strictEqual(hit.status, 0, hit.stderr);
   assert.strictEqual(hit.stdout.indexOf(stdinMarker), -1);
@@ -740,14 +741,16 @@ test('park --detect: matches built-in and literal custom patterns, exits 1 on mi
   assert.strictEqual(parkedRaw.indexOf(stdinMarker), -1);
   const parkedDoc = JSON.parse(parkedRaw);
   assert.ok(parkedDoc.copilot);
-  assert.strictEqual(parkedDoc.copilot.reason, 'pattern 0');
+  assert.strictEqual(parkedDoc.copilot.reason, 'limit: Error: You have exceeded your monthly quota for this month');
 
   const ledgerFiles = fs.readdirSync(ledger.ledgerDir(ctx));
   const ledgerRaw = ledgerFiles.map((f) => fs.readFileSync(path.join(ledger.ledgerDir(ctx), f), 'utf8')).join('');
   assert.strictEqual(ledgerRaw.indexOf(stdinMarker), -1);
   const evs = ledger.query(ctx, { kind: 'pool.parked' });
   assert.strictEqual(evs.length, 1);
-  assert.match(evs[0].reason, /cause=pattern 0$/);
+  assert.match(evs[0].reason, /cause=limit: Error: You have exceeded your monthly quota for this month$/);
+  assert.match(hit.stdout, /\(limit: Error: You have exceeded/);
+  assert.doesNotMatch(hit.stdout, /pattern \d/);
 
   // Calling --detect again while already parked -> exits 0, no duplicate ledger entry
   const hitAgain = await pools.detectAndPark(
@@ -787,6 +790,180 @@ test('park --detect: matches built-in and literal custom patterns, exits 1 on mi
     { nowMs: NOW },
   );
   assert.strictEqual(capped.matched, false);
+});
+
+test('park keys: a model park stops that model only; an account park stops every model of it (FAB-5396)', async (t) => {
+  const ctx = ctxFor(t);
+  const until = '2099-01-01T00:00:00Z'; // the CLI runs on the real clock
+  const by = 'kit:drive-job';
+  const modelA = 'deepseek:tokenrouter-2:deepseek/deepseek-chat';
+  const modelB = 'deepseek:tokenrouter-2:deepseek/deepseek-reasoner';
+  // The model id may carry "/", "." and ":".
+  const parsed = pools.validatePoolKey('deepseek:tokenrouter-2:openrouter/qwen-2.5:free');
+  assert.deepStrictEqual(
+    [parsed.source, parsed.account, parsed.model],
+    ['deepseek', 'tokenrouter-2', 'openrouter/qwen-2.5:free'],
+  );
+  assert.throws(() => pools.validatePoolKey('deepseek::deepseek-chat'), /<source>:<account>:<model>/);
+  assert.throws(() => pools.validatePoolKey('deepseek:tokenrouter-2:'), /invalid pool key/);
+
+  await pools.parkPool(ctx, { key: modelA, until: until, reason: 'limit', by: by }, { nowMs: NOW });
+  let parked = (await pools.readParked(ctx, { nowMs: NOW })).parked;
+  assert.strictEqual(pools.parkedHit(parked, 'deepseek', 'tokenrouter-2', 'deepseek/deepseek-chat').key, modelA);
+  assert.strictEqual(pools.parkedHit(parked, 'deepseek', 'tokenrouter-2', 'deepseek/deepseek-reasoner'), null);
+  assert.strictEqual(pools.parkedHit(parked, 'deepseek', 'tokenrouter-1', 'deepseek/deepseek-chat'), null);
+  assert.strictEqual(pools.parkedHit(parked, 'deepseek', 'tokenrouter-2', null), null);
+  assert.strictEqual(pools.parkedHit(parked, 'deepseek', null, null), null);
+
+  // A reader row of the account is not parked by one model's park; the model shows as its own parked row.
+  const snap = await pools.readPools(ctx, {
+    nowMs: NOW,
+    readers: Object.assign({}, none, {
+      keysmith: async () => [P({ source: 'deepseek', account: 'tokenrouter-2', pool: 'daily', used: 1, left: 9 })],
+    }),
+  });
+  const acctRow = snap.pools.find((p) => p.source === 'deepseek' && p.pool === 'daily');
+  assert.notStrictEqual(acctRow.state, 'parked');
+  const modelRow = snap.pools.find((p) => p.pool === 'model deepseek/deepseek-chat');
+  assert.ok(modelRow);
+  assert.strictEqual(modelRow.state, 'parked');
+
+  // CLI query: the other model is free (exit 1), the parked one names its park (exit 0).
+  const free = runCliPools(ctx, ['parked', modelB, '--json']);
+  assert.strictEqual(free.status, 1, free.stderr);
+  const freeDoc = JSON.parse(free.stdout);
+  assert.deepStrictEqual([freeDoc.key, freeDoc.parked, freeDoc.by, freeDoc.entry], [modelB, false, null, null]);
+  const stopped = runCliPools(ctx, ['parked', modelA, '--json']);
+  assert.strictEqual(stopped.status, 0, stopped.stderr);
+  assert.strictEqual(JSON.parse(stopped.stdout).by, modelA);
+
+  // The ledger keeps the model in the reason (it has no model field).
+  const ev = ledger.query(ctx, { kind: 'pool.parked' });
+  assert.match(ev[0].reason, /^model=deepseek\/deepseek-chat until=/);
+
+  // A whole-account park stops every model of that account, and not another account's.
+  await pools.parkPool(ctx, { key: 'deepseek:tokenrouter-2', until: until, reason: 'limit', by: by }, { nowMs: NOW });
+  await pools.parkPool(ctx, { key: modelB, until: until, reason: 'limit', by: by }, { nowMs: NOW });
+  parked = (await pools.readParked(ctx, { nowMs: NOW })).parked;
+  assert.strictEqual(
+    pools.parkedHit(parked, 'deepseek', 'tokenrouter-2', 'any/other-model').key,
+    'deepseek:tokenrouter-2',
+  );
+  assert.strictEqual(pools.parkedHit(parked, 'deepseek', 'tokenrouter-1', 'deepseek/deepseek-chat'), null);
+  const viaAcct = runCliPools(ctx, ['parked', 'deepseek:tokenrouter-2:any/other-model', '--json']);
+  assert.strictEqual(viaAcct.status, 0, viaAcct.stderr);
+  assert.strictEqual(JSON.parse(viaAcct.stdout).by, 'deepseek:tokenrouter-2');
+
+  // Unparking one model leaves the account park and the other model's park in place.
+  const un = await pools.unparkPool(ctx, { key: modelA, by: 'cli:human' }, { nowMs: NOW + 1000 });
+  assert.strictEqual(un.removed, true);
+  parked = (await pools.readParked(ctx, { nowMs: NOW + 1000 })).parked;
+  assert.deepStrictEqual(Object.keys(parked).sort(), ['deepseek:tokenrouter-2', modelB]);
+  const unAcct = await pools.unparkPool(ctx, { key: 'deepseek:tokenrouter-2', by: 'cli:human' }, { nowMs: NOW + 2000 });
+  assert.strictEqual(unAcct.removed, true);
+  parked = (await pools.readParked(ctx, { nowMs: NOW + 2000 })).parked;
+  assert.deepStrictEqual(Object.keys(parked), [modelB]);
+  assert.strictEqual(pools.parkedHit(parked, 'deepseek', 'tokenrouter-2', 'deepseek/deepseek-chat'), null);
+});
+
+test('park --detect: 429 only as a status token; timeouts, connection errors and 502/503 never park (FAB-5396)', async (t) => {
+  const ctx = ctxFor(t);
+  config.set(ctx, 'pools.parkPatterns.deepseek', ['429', 'Too many requests', 'timed out', '503']);
+  const key = 'deepseek:tokenrouter-2:deepseek/deepseek-chat';
+  const until = '2099-01-01T00:00:00Z'; // the CLI runs on the real clock
+  const detect = (input, k) =>
+    pools.detectAndPark(ctx, { key: k || key, until: until, by: 'kit:drive-job', input: input }, { nowMs: NOW });
+  const misses = [
+    'listening on port 14290',
+    '2026-12-15T18:14:29.429Z stream started',
+    '2026-12-15 18:14:29,429 INFO stream started',
+    'request id req-429 ok',
+    'GET /v1/429/models 200',
+    'took 429ms',
+    'error: stream timeout after 300s',
+    'Error: operation timed out',
+    'TypeError: fetch failed',
+    'Error: read ECONNRESET',
+    'connection reset by peer',
+    'HTTP 502 Bad gateway',
+    'status 503 Service temporarily unavailable',
+    'upstream answered 503',
+    '',
+  ];
+  for (const input of misses) {
+    const r = await detect(input);
+    assert.strictEqual(r.matched, false, 'parked on: ' + JSON.stringify(input));
+  }
+  // A log of nothing but transport failures exits 1 and writes nothing.
+  const cliMiss = runCliPools(
+    ctx,
+    ['park', key, '--detect', '--until', until, '--by', 'kit:drive-job'],
+    'error: stream timeout\nError: operation timed out\nHTTP 502 Bad gateway\n503 Service temporarily unavailable\n',
+  );
+  assert.strictEqual(cliMiss.status, 1, cliMiss.stderr);
+  assert.strictEqual(cliMiss.stderr, '');
+  assert.strictEqual(fs.existsSync(pools.parkedPathForTest(ctx)), false);
+
+  for (const input of ['HTTP 429', 'status 429', 'status=429 rate limited', 'Error 429: slow down', '(429)']) {
+    const r = await detect(input);
+    assert.strictEqual(r.matched, true, 'did not park on: ' + input);
+    await pools.unparkPool(ctx, { key: r.key, by: 'test' }, { nowMs: NOW });
+  }
+
+  // A timeout and a real limit in one log: the limit counts, and the reason is readable.
+  const both = await detect('error: stream timeout after 300s, retrying\ntokenrouter-2 429: too many requests\n');
+  assert.strictEqual(both.matched, true);
+  assert.strictEqual(both.alreadyParked, false);
+  assert.strictEqual(both.entry.reason, 'limit: tokenrouter-2 429: too many requests');
+  const ev = ledger.query(ctx, { kind: 'pool.parked' }).pop();
+  assert.match(ev.reason, /cause=limit: tokenrouter-2 429: too many requests$/);
+});
+
+test('park --detect: the reason is at most 60 characters of evidence, scrubbed before the cut (FAB-5396)', async (t) => {
+  const ctx = ctxFor(t);
+  config.set(ctx, 'pools.parkPatterns.kiro', ['quota exceeded']);
+  const fakeKey = 'sk-FAKE' + crypto.randomUUID().replace(/-/g, '');
+  const r = await pools.detectAndPark(
+    ctx,
+    {
+      key: 'kiro:work',
+      until: '2027-01-01T00:00:00Z',
+      by: 'test',
+      input: 'quota exceeded for dev@example.com key ' + fakeKey + ' ' + 'x'.repeat(200),
+    },
+    { nowMs: NOW },
+  );
+  assert.strictEqual(r.matched, true);
+  const reason = r.entry.reason;
+  assert.match(reason, /^limit: quota exceeded for \[email\] key \[REDACTED\] x+…$/i);
+  assert.ok(reason.length <= 'limit: '.length + 60, reason);
+  assert.strictEqual(reason.indexOf('dev@example.com'), -1);
+  assert.strictEqual(reason.indexOf(fakeKey.slice(0, 12)), -1);
+  assert.doesNotMatch(reason, /pattern \d/);
+});
+
+test('park: an old "pattern N" record still reads, still parks and still unparks (FAB-5396)', async (t) => {
+  const ctx = ctxFor(t);
+  const p = pools.parkedPathForTest(ctx);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(
+    p,
+    JSON.stringify({
+      deepseek: {
+        since: '2026-12-02T09:00:00.000Z',
+        until: '2026-12-03T00:00:00.000Z',
+        reason: 'pattern 0',
+        by: 'kit:drive-job',
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const parked = (await pools.readParked(ctx, { nowMs: NOW })).parked;
+  assert.strictEqual(parked.deepseek.reason, 'pattern 0');
+  assert.strictEqual(pools.parkedHit(parked, 'deepseek', 'tokenrouter-2', 'deepseek/deepseek-chat').key, 'deepseek');
+  const un = await pools.unparkPool(ctx, { key: 'deepseek', by: 'cli:human' }, { nowMs: NOW });
+  assert.strictEqual(un.removed, true);
+  assert.deepStrictEqual((await pools.readParked(ctx, { nowMs: NOW })).parked, {});
 });
 
 test('auto-reset: expired park is removed on read and writes exactly one pool.reset even when two readers race', async (t) => {
@@ -1375,7 +1552,10 @@ function seedRecord(ctx, source, who, used) {
   const file = recordFile(ctx, source);
   const row = pools.makePool({ source, account: 'a', pool: 'p', used }, NOW);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify({ at: new Date(NOW).toISOString(), who, stamp: null, rows: [row] }, null, 2) + '\n');
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ at: new Date(NOW).toISOString(), who, stamp: null, rows: [row] }, null, 2) + '\n',
+  );
   return file;
 }
 function askRecord(ctx, source, reader) {
