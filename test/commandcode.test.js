@@ -306,6 +306,62 @@ test('backups: backups taken inside one clock tick each keep their own file, non
   assert.deepStrictEqual(list.map((b) => b.userName), ['gamma', 'beta', 'alpha'], 'newest first');
 });
 
+test('backups: a name another writer already claimed is never overwritten, even on a stale view of the folder', function () {
+  const ctx = ctxFor();
+  const frozen = { now: () => '2026-01-01T00:00:00.000Z' };
+  writeLive(ctx, authFor('alpha'));
+  const first = cc.backupLive(ctx, cc.readAuth(cc.authPath(ctx)), frozen);
+  const before = fs.readFileSync(first, 'utf8');
+  // The second writer sees neither the file (stale listing) nor a taken name (check-then-write race).
+  const realRead = fs.readdirSync;
+  const realExists = fs.existsSync;
+  fs.readdirSync = function (d) {
+    return String(d).endsWith('.backups') ? [] : realRead.apply(fs, arguments);
+  };
+  fs.existsSync = function (f) {
+    return String(f).endsWith('-auth.json') ? false : realExists.apply(fs, arguments);
+  };
+  let second;
+  try {
+    writeLive(ctx, authFor('beta'));
+    second = cc.backupLive(ctx, cc.readAuth(cc.authPath(ctx)), frozen);
+  } finally {
+    fs.readdirSync = realRead;
+    fs.existsSync = realExists;
+  }
+  assert.notStrictEqual(second, first);
+  assert.strictEqual(fs.readFileSync(first, 'utf8'), before, 'the first backup is untouched');
+  assert.strictEqual(cc.listBackups(ctx).length, 2);
+});
+
+test('backups: a clock that goes back never makes a new backup look older than an existing one', function () {
+  const ctx = ctxFor();
+  writeLive(ctx, authFor('alpha'));
+  cc.backupLive(ctx, cc.readAuth(cc.authPath(ctx)), { now: () => '2026-01-01T00:00:10.000Z' });
+  writeLive(ctx, authFor('beta'));
+  cc.backupLive(ctx, cc.readAuth(cc.authPath(ctx)), { now: () => '2026-01-01T00:00:05.000Z' });
+  const list = cc.listBackups(ctx);
+  assert.deepStrictEqual(list.map((b) => b.userName), ['beta', 'alpha'], 'the later backup is listed first');
+  assert.ok(list[0].file > list[1].file, 'and its name sorts after the older one');
+});
+
+test('backups: names from older versions with a numeric suffix order after their base and by number', function () {
+  const ctx = ctxFor();
+  writeLive(ctx, authFor('x'));
+  const seed = cc.backupLive(ctx, cc.readAuth(cc.authPath(ctx)), { now: () => '2020-01-01T00:00:00.000Z' });
+  const dir = path.dirname(seed);
+  fs.rmSync(seed);
+  const base = '2026-01-01T00-00-00-000Z';
+  const names = [base + '-auth.json', base + '-002-auth.json', base + '-001-auth.json', '2025-12-31T23-59-59-999Z-auth.json'];
+  names.forEach(function (n) {
+    fs.writeFileSync(path.join(dir, n), JSON.stringify(authFor('x')), { mode: 0o600 });
+  });
+  assert.deepStrictEqual(
+    cc.listBackups(ctx).map((b) => b.file),
+    [base + '-002-auth.json', base + '-001-auth.json', base + '-auth.json', '2025-12-31T23-59-59-999Z-auth.json'],
+  );
+});
+
 test('removeAccount: requires --force and removes only that capture', function () {
   const ctx = ctxFor();
   writeLive(ctx, authFor('alpha'));
