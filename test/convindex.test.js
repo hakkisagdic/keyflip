@@ -3619,3 +3619,538 @@ test('FAB-3557: rescrub dry-run writes nothing across main and raw layers', asyn
   assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, mainSeed.ids[0])), true);
   assert.strictEqual(fs.existsSync(convindex.rawVectorPath(rctx, rawSeed.ids[0])), true);
 });
+
+function seedChunks(ctx, name, count) {
+  const lines = [];
+  for (let i = 0; i < count; i++) {
+    lines.push({
+      type: 'user',
+      timestamp:
+        '2026-12-10T10:' + String(Math.floor(i / 60)).padStart(2, '0') + ':' + String(i % 60).padStart(2, '0') + 'Z',
+      message: {
+        role: 'user',
+        content: 'ChunkSeed ' + name + ' item ' + String(i).padStart(4, '0') + ' ' + 'q'.repeat(1200),
+      },
+    });
+  }
+  return writeClaude(ctx, name, lines);
+}
+
+function deterministicPost(dim, onBatch) {
+  return async function (url, body) {
+    if (onBatch) await onBatch(url, body);
+    const embeddings = body.input.map((text) => {
+      const digest = crypto.createHash('sha256').update(text).digest();
+      const vec = new Array(dim);
+      for (let d = 0; d < dim; d++) {
+        vec[d] = Math.fround(((digest[d % digest.length] + d * 17) % 251) / 251);
+      }
+      return vec;
+    });
+    return { model: body.model, embeddings: embeddings };
+  };
+}
+
+test('FAB-5360: guard stop mid-source checkpoints 40/100 chunks, resume sends only 60 and matches uninterrupted vector file byte-for-byte (legacy + VL space)', async function () {
+  // 1) Legacy space
+  const refCtx = ctxFor();
+  seedChunks(refCtx, 'big-leg', 100);
+  const refBuild = await convindex.build(refCtx, {
+    embed: true,
+    embedBatch: 10,
+    post: deterministicPost(8),
+  });
+  assert.strictEqual(refBuild.ok, true);
+  assert.strictEqual(refBuild.embedded, 1);
+  const refMeta = readManifest(refCtx);
+  const legId = Object.keys(refMeta.sources)[0];
+  assert.strictEqual(refMeta.sources[legId].chunks, 100);
+  const refVecBytes = fs.readFileSync(convindex.vectorPath(refCtx, legId));
+
+  const ctx = ctxFor();
+  seedChunks(ctx, 'big-leg', 100);
+  const legSpace = convindex.buildSpaceOf(ctx);
+  let now = 1_700_000_000_000;
+  let stopBatches = 0;
+  const r1 = await convindex.build(ctx, {
+    embed: true,
+    embedBatch: 10,
+    maxRunMinutes: 1,
+    clock: () => now,
+    post: deterministicPost(8, () => {
+      stopBatches++;
+      if (stopBatches === 4) now += 61_000;
+    }),
+  });
+  assert.strictEqual(stopBatches, 4);
+  assert.ok(r1.stopped && r1.stopped.reason === 'time');
+  assert.strictEqual(r1.embedded, 0);
+  assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, legId)), false);
+
+  const pDir = convindex.spacePartialDir(ctx, legSpace.hash);
+  const pVec = convindex.spacePartialVectorPath(ctx, legSpace.hash, legId);
+  const pMeta = convindex.spacePartialMetaPath(ctx, legSpace.hash, legId);
+  assert.strictEqual(fs.statSync(pDir).mode & 0o777, 0o700);
+  assert.strictEqual(fs.statSync(pVec).mode & 0o777, 0o600);
+  assert.strictEqual(fs.statSync(pMeta).mode & 0o777, 0o600);
+  assert.strictEqual(fs.statSync(pVec).size, 40 * 8 * 4);
+  const pDoc = JSON.parse(fs.readFileSync(pMeta, 'utf8'));
+  assert.strictEqual(pDoc.dim, 8);
+  assert.strictEqual(pDoc.hashes.length, 40);
+  assert.deepStrictEqual(pDoc.hashes, readManifest(ctx).sources[legId].chunkHashes.slice(0, 40));
+
+  let resumeSent = 0;
+  const r2 = await convindex.build(ctx, {
+    embed: true,
+    embedBatch: 10,
+    post: deterministicPost(8, (_url, body) => {
+      resumeSent += body.input.length;
+    }),
+  });
+  assert.strictEqual(r2.ok, true);
+  assert.strictEqual(r2.embedded, 1);
+  assert.strictEqual(resumeSent, 60);
+  assert.strictEqual(r2.embedding.reembeddedChunks, 60);
+  assert.strictEqual(Buffer.compare(fs.readFileSync(convindex.vectorPath(ctx, legId)), refVecBytes), 0);
+  assert.strictEqual(fs.existsSync(pVec), false);
+  assert.strictEqual(fs.existsSync(pMeta), false);
+
+  let thirdSent = 0;
+  const r3 = await convindex.build(ctx, {
+    embed: true,
+    embedBatch: 10,
+    post: deterministicPost(8, (_url, body) => {
+      thirdSent += body.input.length;
+    }),
+  });
+  assert.strictEqual(r3.ok, true);
+  assert.strictEqual(r3.embedded, 0);
+  assert.strictEqual(thirdSent, 0);
+
+  // 2) Named VL space (non-legacy: build one legacy source first so VL uses spaces/<hash>/vectors/)
+  const refVlCtx = ctxFor();
+  writeClaude(refVlCtx, 'seed-leg', [
+    { type: 'user', timestamp: '2026-10-01T10:00:00Z', message: { role: 'user', content: 'Seed legacy space.' } },
+  ]);
+  await convindex.build(refVlCtx, { embed: true, post: deterministicPost(8) });
+  config.set(refVlCtx, 'conv.embedUrl', 'http://127.0.0.1:11435/api/embed');
+  config.set(refVlCtx, 'conv.embedModel', 'Qwen/Qwen3-VL-Embedding-8B');
+  config.set(refVlCtx, 'conv.embedDims', '32');
+  seedChunks(refVlCtx, 'big-vl', 100);
+  const refVl = await convindex.build(refVlCtx, {
+    embed: true,
+    embedBatch: 10,
+    post: deterministicPost(32),
+  });
+  assert.strictEqual(refVl.ok, true);
+  assert.strictEqual(refVl.embedding.isLegacy, false);
+  const vlId = Object.keys(readManifest(refVlCtx).sources).find((k) => k.includes('big-vl'));
+  const vlSpace = convindex.buildSpaceOf(refVlCtx);
+  const refVlBytes = fs.readFileSync(convindex.spaceVectorPath(refVlCtx, vlSpace.hash, vlId, 'f32'));
+
+  const vlCtx = ctxFor();
+  writeClaude(vlCtx, 'seed-leg', [
+    { type: 'user', timestamp: '2026-10-01T10:00:00Z', message: { role: 'user', content: 'Seed legacy space.' } },
+  ]);
+  await convindex.build(vlCtx, { embed: true, post: deterministicPost(8) });
+  config.set(vlCtx, 'conv.embedUrl', 'http://127.0.0.1:11435/api/embed');
+  config.set(vlCtx, 'conv.embedModel', 'Qwen/Qwen3-VL-Embedding-8B');
+  config.set(vlCtx, 'conv.embedDims', '32');
+  seedChunks(vlCtx, 'big-vl', 100);
+  let vlNow = 1_700_000_000_000;
+  let vlBatches = 0;
+  const v1 = await convindex.build(vlCtx, {
+    embed: true,
+    embedBatch: 10,
+    maxRunMinutes: 1,
+    clock: () => vlNow,
+    post: deterministicPost(32, (_url, body) => {
+      if (body.input.some((t) => t.includes('ChunkSeed big-vl'))) {
+        vlBatches++;
+        if (vlBatches === 4) vlNow += 61_000;
+      }
+    }),
+  });
+  assert.ok(v1.stopped && v1.stopped.reason === 'time');
+  assert.strictEqual(v1.embedding.isLegacy, false);
+  assert.strictEqual(fs.existsSync(convindex.spaceVectorPath(vlCtx, vlSpace.hash, vlId, 'f32')), false);
+  const vlPartialVec = convindex.spacePartialVectorPath(vlCtx, vlSpace.hash, vlId);
+  const vlPartialMeta = convindex.spacePartialMetaPath(vlCtx, vlSpace.hash, vlId);
+  assert.strictEqual(fs.statSync(vlPartialVec).size, 40 * 32 * 4);
+  assert.strictEqual(JSON.parse(fs.readFileSync(vlPartialMeta, 'utf8')).hashes.length, 40);
+
+  let vlResumeSent = 0;
+  const v2 = await convindex.build(vlCtx, {
+    embed: true,
+    embedBatch: 10,
+    post: deterministicPost(32, (_url, body) => {
+      vlResumeSent += body.input.length;
+    }),
+  });
+  assert.strictEqual(v2.ok, true);
+  assert.strictEqual(v2.embedding.isLegacy, false);
+  // seed-leg (1 chunk) + remaining 60 chunks of big-vl
+  assert.strictEqual(vlResumeSent, 61);
+  assert.strictEqual(
+    Buffer.compare(fs.readFileSync(convindex.spaceVectorPath(vlCtx, vlSpace.hash, vlId, 'f32')), refVlBytes),
+    0,
+  );
+  assert.strictEqual(fs.existsSync(vlPartialVec), false);
+  assert.strictEqual(fs.existsSync(vlPartialMeta), false);
+});
+
+test('FAB-5360: batch failing 3 times at batch 6 keeps first 5 batches in partial and healthy resume sends only the rest', async function () {
+  const refCtx = ctxFor();
+  seedChunks(refCtx, 'fail-src', 100);
+  await convindex.build(refCtx, { embed: true, embedBatch: 10, post: deterministicPost(8) });
+  const id = Object.keys(readManifest(refCtx).sources)[0];
+  const refBytes = fs.readFileSync(convindex.vectorPath(refCtx, id));
+
+  const ctx = ctxFor();
+  seedChunks(ctx, 'fail-src', 100);
+  const space = convindex.buildSpaceOf(ctx);
+  let calls = 0;
+  const basePost = deterministicPost(8);
+  const r1 = await convindex.build(ctx, {
+    embed: true,
+    embedBatch: 10,
+    sleep: async () => {},
+    post: async function (url, body) {
+      calls++;
+      if (calls >= 6) throw new Error('endpoint 503');
+      return basePost(url, body);
+    },
+  });
+  assert.strictEqual(calls, 8, '5 healthy batches + 3 failed attempts on batch 6');
+  assert.strictEqual(r1.ok, false);
+  assert.strictEqual(r1.embedding.errors, 1);
+  assert.strictEqual(fs.existsSync(convindex.vectorPath(ctx, id)), false);
+
+  const pVec = convindex.spacePartialVectorPath(ctx, space.hash, id);
+  const pMeta = convindex.spacePartialMetaPath(ctx, space.hash, id);
+  assert.strictEqual(fs.statSync(pVec).size, 50 * 8 * 4);
+  assert.strictEqual(JSON.parse(fs.readFileSync(pMeta, 'utf8')).hashes.length, 50);
+
+  let resumeSent = 0;
+  const r2 = await convindex.build(ctx, {
+    embed: true,
+    embedBatch: 10,
+    post: deterministicPost(8, (_url, body) => {
+      resumeSent += body.input.length;
+    }),
+  });
+  assert.strictEqual(r2.ok, true);
+  assert.strictEqual(r2.embedded, 1);
+  assert.strictEqual(resumeSent, 50);
+  assert.strictEqual(Buffer.compare(fs.readFileSync(convindex.vectorPath(ctx, id)), refBytes), 0);
+  assert.strictEqual(fs.existsSync(pVec), false);
+  assert.strictEqual(fs.existsSync(pMeta), false);
+
+  // Empty response from endpoint must fail (never treated as success) while keeping completed batches
+  const emptyCtx = ctxFor();
+  seedChunks(emptyCtx, 'empty-src', 30);
+  const emptySpace = convindex.buildSpaceOf(emptyCtx);
+  let emptyCalls = 0;
+  const rEmpty = await convindex.build(emptyCtx, {
+    embed: true,
+    embedBatch: 10,
+    sleep: async () => {},
+    post: async function (url, body) {
+      emptyCalls++;
+      if (emptyCalls === 3) return { model: body.model, embeddings: [] };
+      return basePost(url, body);
+    },
+  });
+  const emptyId = Object.keys(readManifest(emptyCtx).sources)[0];
+  assert.strictEqual(rEmpty.ok, false);
+  assert.strictEqual(rEmpty.embedding.errors, 1);
+  assert.strictEqual(
+    fs.statSync(convindex.spacePartialVectorPath(emptyCtx, emptySpace.hash, emptyId)).size,
+    20 * 8 * 4,
+  );
+});
+
+test('FAB-5360: corrupt partial files (short, wrong dim with dims>0 and dims=0, bad JSON, orphan, extra bytes) are ignored and removed without throwing', async function () {
+  async function runCorruptCase(label, configureCtx, corruptFn, expectedDim, expectedSent = 10) {
+    const ctx = ctxFor();
+    if (configureCtx) configureCtx(ctx);
+    seedChunks(ctx, 'corrupt-' + label, 10);
+    await convindex.build(ctx, { embed: false });
+    const id = Object.keys(readManifest(ctx).sources)[0];
+    const space = convindex.buildSpaceOf(ctx);
+    const hashes = readManifest(ctx).sources[id].chunkHashes;
+    const pDir = convindex.spacePartialDir(ctx, space.hash);
+    const pVec = convindex.spacePartialVectorPath(ctx, space.hash, id);
+    const pMeta = convindex.spacePartialMetaPath(ctx, space.hash, id);
+    fs.mkdirSync(pDir, { recursive: true, mode: 0o700 });
+    corruptFn(pVec, pMeta, hashes);
+
+    let sent = 0;
+    const res = await convindex.build(ctx, {
+      embedOnly: true,
+      embedBatch: 5,
+      post: deterministicPost(expectedDim, (_url, body) => {
+        sent += body.input.length;
+      }),
+    });
+    assert.strictEqual(res.ok, true, label + ' completes without throwing');
+    assert.strictEqual(sent, expectedSent, label + ' embeds chunks from scratch');
+    assert.strictEqual(fs.existsSync(pVec), false, label + ' removes partial .f32');
+    assert.strictEqual(fs.existsSync(pMeta), false, label + ' removes partial .json');
+    const outFile = res.embedding.isLegacy
+      ? convindex.vectorPath(ctx, id)
+      : convindex.spaceVectorPath(ctx, space.hash, id, 'f32');
+    assert.strictEqual(fs.statSync(outFile).size, 10 * expectedDim * 4, label + ' final vector file size matches');
+  }
+
+  await runCorruptCase('short-f32', null, (pVec, pMeta, hashes) => {
+    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4 - 4));
+    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
+  }, 8);
+
+  await runCorruptCase('extra-bytes-f32', null, (pVec, pMeta, hashes) => {
+    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4 + 4));
+    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
+  }, 8);
+
+  await runCorruptCase(
+    'wrong-dim-configured',
+    (ctx) => {
+      config.set(ctx, 'conv.embedModel', 'Qwen/Qwen3-VL-Embedding-8B');
+      config.set(ctx, 'conv.embedDims', '32');
+    },
+    (pVec, pMeta, hashes) => {
+      fs.writeFileSync(pVec, Buffer.alloc(4 * 16 * 4));
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 16, hashes: hashes.slice(0, 4) }));
+    },
+    32,
+  );
+
+  // With dims=0 and no prior embedded sources, the first batch (5) reveals the true dim (8),
+  // discards the 16-dim partial, and retries all 10 chunks cleanly from scratch (5 + 10 = 15).
+  await runCorruptCase(
+    'wrong-dim-unconfigured',
+    (ctx) => {
+      config.set(ctx, 'conv.embedModel', 'Qwen/Qwen3-VL-Embedding-8B');
+      config.set(ctx, 'conv.embedDims', '0');
+    },
+    (pVec, pMeta, hashes) => {
+      fs.writeFileSync(pVec, Buffer.alloc(4 * 16 * 4));
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 16, hashes: hashes.slice(0, 4) }));
+    },
+    8,
+    15,
+  );
+
+  await runCorruptCase('bad-json', null, (pVec, pMeta) => {
+    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4));
+    fs.writeFileSync(pMeta, '{broken');
+  }, 8);
+
+  await runCorruptCase('orphan-f32', null, (pVec) => {
+    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4));
+  }, 8);
+
+  await runCorruptCase('orphan-json', null, (_pVec, pMeta, hashes) => {
+    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
+  }, 8);
+
+  await runCorruptCase('empty-hashes', null, (pVec, pMeta) => {
+    fs.writeFileSync(pVec, Buffer.alloc(0));
+    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: [] }));
+  }, 8);
+
+  await runCorruptCase('blank-hash-item', null, (pVec, pMeta) => {
+    fs.writeFileSync(pVec, Buffer.alloc(1 * 8 * 4));
+    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: [''] }));
+  }, 8);
+});
+
+test('FAB-5360: partial checkpoint writes at 25-batch mark, 120-second mark (injected clock), appends across checkpoints, and saves in stop path', async function () {
+  // Part A: 25-batch mark + append + pause stop path
+  const refCtx = ctxFor();
+  seedChunks(refCtx, 'mark-25', 55);
+  await convindex.build(refCtx, { embed: true, embedBatch: 1, post: deterministicPost(8) });
+  const refId = Object.keys(readManifest(refCtx).sources)[0];
+  const refBytes = fs.readFileSync(convindex.vectorPath(refCtx, refId));
+
+  const ctx25 = ctxFor();
+  seedChunks(ctx25, 'mark-25', 55);
+  const space25 = convindex.buildSpaceOf(ctx25);
+  const pVec25 = convindex.spacePartialVectorPath(ctx25, space25.hash, refId);
+  const pMeta25 = convindex.spacePartialMetaPath(ctx25, space25.hash, refId);
+  let batchNo = 0;
+  let sawNoCheckpointAt25 = false;
+  let saw25CheckpointAt26 = false;
+  let saw50CheckpointAt51 = false;
+  const rPause = await convindex.build(ctx25, {
+    embed: true,
+    embedBatch: 1,
+    post: deterministicPost(8, () => {
+      batchNo++;
+      if (batchNo === 25) {
+        sawNoCheckpointAt25 = !fs.existsSync(pVec25) && !fs.existsSync(pMeta25);
+      } else if (batchNo === 26) {
+        saw25CheckpointAt26 =
+          fs.existsSync(pVec25) &&
+          fs.statSync(pVec25).size === 25 * 8 * 4 &&
+          (fs.statSync(pVec25).mode & 0o777) === 0o600 &&
+          JSON.parse(fs.readFileSync(pMeta25, 'utf8')).hashes.length === 25;
+      } else if (batchNo === 51) {
+        saw50CheckpointAt51 =
+          fs.existsSync(pVec25) &&
+          fs.statSync(pVec25).size === 50 * 8 * 4 &&
+          JSON.parse(fs.readFileSync(pMeta25, 'utf8')).hashes.length === 50;
+      } else if (batchNo === 52) {
+        convindex.embedPause(ctx25, true);
+      }
+    }),
+  });
+  assert.strictEqual(sawNoCheckpointAt25, true, 'no checkpoint before 25th batch completes');
+  assert.strictEqual(saw25CheckpointAt26, true, 'checkpoint exists with 25 vectors after 25th batch');
+  assert.strictEqual(saw50CheckpointAt51, true, 'checkpoint appended to 50 vectors after 50th batch');
+  assert.strictEqual(rPause.embedding.paused, true);
+  assert.strictEqual(batchNo, 52);
+  assert.strictEqual(fs.statSync(pVec25).size, 52 * 8 * 4, 'finally path appended remaining 2 batches');
+  assert.strictEqual(JSON.parse(fs.readFileSync(pMeta25, 'utf8')).hashes.length, 52);
+
+  convindex.embedPause(ctx25, false);
+  let tailSent = 0;
+  const rDone = await convindex.build(ctx25, {
+    embed: true,
+    embedBatch: 1,
+    post: deterministicPost(8, (_url, body) => {
+      tailSent += body.input.length;
+    }),
+  });
+  assert.strictEqual(rDone.ok, true);
+  assert.strictEqual(tailSent, 3);
+  assert.strictEqual(Buffer.compare(fs.readFileSync(convindex.vectorPath(ctx25, refId)), refBytes), 0);
+  assert.strictEqual(fs.existsSync(pVec25), false);
+  assert.strictEqual(fs.existsSync(pMeta25), false);
+
+  // Part B: 120-second mark (injected clock)
+  const ctx120 = ctxFor();
+  seedChunks(ctx120, 'mark-120', 10);
+  const space120 = convindex.buildSpaceOf(ctx120);
+  let now = 2_000_000_000_000;
+  let b120 = 0;
+  let noCkAtBatch2 = false;
+  let ckAtBatch3 = false;
+  let id120 = null;
+  const r120 = await convindex.build(ctx120, {
+    embed: true,
+    embedBatch: 1,
+    clock: () => now,
+    post: deterministicPost(8, () => {
+      b120++;
+      if (!id120) id120 = Object.keys(readManifest(ctx120).sources)[0];
+      const pVec120 = convindex.spacePartialVectorPath(ctx120, space120.hash, id120);
+      const pMeta120 = convindex.spacePartialMetaPath(ctx120, space120.hash, id120);
+      if (b120 === 1) {
+        now += 60_000;
+      } else if (b120 === 2) {
+        noCkAtBatch2 = !fs.existsSync(pVec120);
+        now += 60_000;
+      } else if (b120 === 3) {
+        ckAtBatch3 =
+          fs.existsSync(pVec120) &&
+          fs.statSync(pVec120).size === 2 * 8 * 4 &&
+          JSON.parse(fs.readFileSync(pMeta120, 'utf8')).hashes.length === 2;
+      }
+    }),
+  });
+  assert.strictEqual(r120.ok, true);
+  assert.strictEqual(noCkAtBatch2, true, '60s elapsed does not trigger checkpoint');
+  assert.strictEqual(ckAtBatch3, true, '120s elapsed triggers partial checkpoint');
+  assert.strictEqual(fs.existsSync(convindex.spacePartialVectorPath(ctx120, space120.hash, id120)), false);
+});
+
+test('FAB-5360: stale partials removed when chunks change, when partial already covers all chunks, on forget(), and on rescrub()', async function () {
+  // Case A: chunk list changed (0 overlap with partial hashes) -> partial removed, all chunks embedded
+  const ctxStale = ctxFor();
+  seedChunks(ctxStale, 'stale-src', 6);
+  await convindex.build(ctxStale, { embed: false });
+  const staleId = Object.keys(readManifest(ctxStale).sources)[0];
+  const staleSpace = convindex.buildSpaceOf(ctxStale);
+  const staleVec = convindex.spacePartialVectorPath(ctxStale, staleSpace.hash, staleId);
+  const staleMeta = convindex.spacePartialMetaPath(ctxStale, staleSpace.hash, staleId);
+  fs.mkdirSync(convindex.spacePartialDir(ctxStale, staleSpace.hash), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(staleVec, Buffer.alloc(3 * 8 * 4));
+  fs.writeFileSync(staleMeta, JSON.stringify({ dim: 8, hashes: ['unrelated-0', 'unrelated-1', 'unrelated-2'] }));
+  let staleSent = 0;
+  const rStale = await convindex.build(ctxStale, {
+    embedOnly: true,
+    embedBatch: 10,
+    post: deterministicPost(8, (_url, body) => {
+      staleSent += body.input.length;
+    }),
+  });
+  assert.strictEqual(rStale.ok, true);
+  assert.strictEqual(staleSent, 6);
+  assert.strictEqual(fs.existsSync(staleVec), false);
+  assert.strictEqual(fs.existsSync(staleMeta), false);
+
+  // Case B: partial already covers 100% of chunks -> 0 embed requests, complete .f32 written, partials removed
+  const refCtx = ctxFor();
+  seedChunks(refCtx, 'full-partial', 8);
+  await convindex.build(refCtx, { embed: true, embedBatch: 8, post: deterministicPost(8) });
+  const fullId = Object.keys(readManifest(refCtx).sources)[0];
+  const refBytes = fs.readFileSync(convindex.vectorPath(refCtx, fullId));
+  const fullHashes = readManifest(refCtx).sources[fullId].chunkHashes;
+
+  const ctxFull = ctxFor();
+  seedChunks(ctxFull, 'full-partial', 8);
+  await convindex.build(ctxFull, { embed: false });
+  const fullSpace = convindex.buildSpaceOf(ctxFull);
+  const fullPVec = convindex.spacePartialVectorPath(ctxFull, fullSpace.hash, fullId);
+  const fullPMeta = convindex.spacePartialMetaPath(ctxFull, fullSpace.hash, fullId);
+  fs.mkdirSync(convindex.spacePartialDir(ctxFull, fullSpace.hash), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(fullPVec, refBytes);
+  fs.writeFileSync(fullPMeta, JSON.stringify({ dim: 8, hashes: fullHashes }));
+  let fullSent = 0;
+  const rFull = await convindex.build(ctxFull, {
+    embedOnly: true,
+    post: deterministicPost(8, (_url, body) => {
+      fullSent += body.input.length;
+    }),
+  });
+  assert.strictEqual(rFull.ok, true);
+  assert.strictEqual(rFull.embedded, 1);
+  assert.strictEqual(fullSent, 0);
+  assert.strictEqual(Buffer.compare(fs.readFileSync(convindex.vectorPath(ctxFull, fullId)), refBytes), 0);
+  assert.strictEqual(fs.existsSync(fullPVec), false);
+  assert.strictEqual(fs.existsSync(fullPMeta), false);
+
+  // Case C: forget() removes leftover partial files
+  const ctxForget = ctxFor();
+  seedChunks(ctxForget, 'forget-partial', 4);
+  await convindex.build(ctxForget, { embed: false });
+  const forgetId = Object.keys(readManifest(ctxForget).sources)[0];
+  const forgetSpace = convindex.buildSpaceOf(ctxForget);
+  const forgetPVec = convindex.spacePartialVectorPath(ctxForget, forgetSpace.hash, forgetId);
+  const forgetPMeta = convindex.spacePartialMetaPath(ctxForget, forgetSpace.hash, forgetId);
+  fs.mkdirSync(convindex.spacePartialDir(ctxForget, forgetSpace.hash), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(forgetPVec, Buffer.alloc(2 * 8 * 4));
+  fs.writeFileSync(forgetPMeta, JSON.stringify({ dim: 8, hashes: ['a', 'b'] }));
+  const forgot = convindex.forget(ctxForget, forgetId, { confirm: true });
+  assert.strictEqual(forgot.removed, true);
+  assert.strictEqual(fs.existsSync(forgetPVec), false);
+  assert.strictEqual(fs.existsSync(forgetPMeta), false);
+
+  // Case D: rescrub() removes leftover partial files of a re-masked source
+  const ctxScrub = ctxFor();
+  const seeded = seedDirtyLayerFiles(ctxScrub, { isRaw: false, count: 1, prefix: 'pscrub' });
+  const scrubId = seeded.ids[0];
+  const scrubSpaceHash = '0123456789abcdef';
+  const scrubPVec = convindex.spacePartialVectorPath(ctxScrub, scrubSpaceHash, scrubId);
+  const scrubPMeta = convindex.spacePartialMetaPath(ctxScrub, scrubSpaceHash, scrubId);
+  fs.mkdirSync(convindex.spacePartialDir(ctxScrub, scrubSpaceHash), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(scrubPVec, Buffer.alloc(1 * 8 * 4));
+  fs.writeFileSync(scrubPMeta, JSON.stringify({ dim: 8, hashes: ['old-hash'] }));
+  const scrubbed = await convindex.rescrub(ctxScrub);
+  assert.strictEqual(scrubbed.ok, true);
+  assert.strictEqual(scrubbed.filesChanged, 1);
+  assert.strictEqual(fs.existsSync(scrubPVec), false);
+  assert.strictEqual(fs.existsSync(scrubPMeta), false);
+});

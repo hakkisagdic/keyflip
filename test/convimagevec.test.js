@@ -15,6 +15,7 @@ import * as iv from '../src/convimagevec.js';
 import * as convindex from '../src/convindex.js';
 import * as config from '../src/config.js';
 import * as mcp from '../src/mcp.js';
+import * as images from '../src/convimages.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -553,6 +554,10 @@ function fakeEmbedServer(responder) {
       }
       if (out && out.__status) {
         res.statusCode = out.__status;
+        if (out.__json) {
+          res.setHeader('content-type', 'application/json');
+          return res.end(JSON.stringify(out.__json));
+        }
         return res.end('no');
       }
       res.setHeader('content-type', 'application/json');
@@ -1661,4 +1666,569 @@ test('R3-K8: an unreadable index with a filter names no conversation', async fun
   const r = await convindex.imageSearch(ctx, 'x', { post: s.post, cwd: 'proj-b' });
   assert.strictEqual(r.ok, true);
   assert.deepStrictEqual(r.hits || [], [], 'no conversation is named without a readable index');
+});
+
+// ---- FAB-5580: quarantine broken images that keep returning 500 -----------------------------
+
+function setMtime(file, ms) {
+  const d = new Date(ms);
+  fs.utimesSync(file, d, d);
+}
+
+function readQuarantineFile(ctx) {
+  return JSON.parse(fs.readFileSync(iv.quarantinePath(ctx), 'utf8'));
+}
+
+test('FAB-5580-K1: broken image returning 500 across 2 healthy runs is quarantined and skipped afterwards', async function () {
+  const ctx = ctxOf();
+  let now = Date.parse('2026-06-01T10:00:00.000Z');
+  const good2 = putImage(ctx, png(2001, 2002));
+  const good1 = putImage(ctx, png(2003, 2004));
+  const bad = putImage(ctx, png(2005, 2006));
+  setMtime(good2.file, now - 3000);
+  setMtime(good1.file, now - 2000);
+  setMtime(bad.file, now - 1000); // newest -> first in queue
+
+  const seen = [];
+  const srv = await fakeEmbedServer(function (body) {
+    const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+    seen.push(h);
+    if (h === bad.hash) return { __status: 500, __json: { error: 'internal error: OSError' } };
+    return { embeddings: [vecOf(h)] };
+  });
+
+  try {
+    // Run 1: bad fails 3 times with 500, probe succeeds on good1 -> strike 1
+    const r1 = await iv.run(ctx, {
+      embedUrl: srv.url,
+      duty: 100,
+      sleep: async function () {},
+      clock: function () {
+        return now;
+      },
+    });
+    assert.strictEqual(r1.ok, false);
+    assert.strictEqual(r1.embedded, 1);
+    assert.strictEqual(r1.quarantined, 0);
+    assert.strictEqual(r1.waiting, 2);
+    const q1 = readQuarantineFile(ctx);
+    assert.strictEqual(q1.strikes[bad.hash].runs, 1);
+    assert.strictEqual(q1.strikes[bad.hash].attempts, 3);
+    assert.strictEqual(q1.strikes[bad.hash].reason, 'http-500: internal error: OSError');
+    assert.deepStrictEqual(q1.quarantined, {});
+
+    // Run 2: 1 hour later, bad fails 3 times with 500, probe succeeds on good2 -> quarantined!
+    now += 3600 * 1000;
+    const r2 = await iv.run(ctx, {
+      embedUrl: srv.url,
+      duty: 100,
+      sleep: async function () {},
+      clock: function () {
+        return now;
+      },
+    });
+    assert.strictEqual(r2.ok, false);
+    assert.strictEqual(r2.embedded, 1);
+    assert.strictEqual(r2.quarantined, 1);
+    assert.strictEqual(r2.refused, 0);
+    assert.strictEqual(r2.waiting, 0);
+    const q2 = readQuarantineFile(ctx);
+    assert.deepStrictEqual(q2.strikes, {});
+    assert.strictEqual(q2.quarantined[bad.hash].attempts, 6);
+    assert.strictEqual(q2.quarantined[bad.hash].reason, 'http-500: internal error: OSError');
+    assert.strictEqual(q2.quarantined[bad.hash].at, new Date(now).toISOString());
+
+    const st = iv.status(ctx);
+    assert.strictEqual(st.stored, 3);
+    assert.strictEqual(st.embedded, 2);
+    assert.strictEqual(st.refused, 0);
+    assert.strictEqual(st.quarantined, 1);
+    assert.strictEqual(st.waiting, 0);
+
+    // Run 3: 1 hour later, a new image is embedded and bad is skipped; queue is unblocked
+    now += 3600 * 1000;
+    const good3 = putImage(ctx, png(2007, 2008));
+    setMtime(good3.file, now);
+    const beforeCalls = seen.length;
+    const r3 = await iv.run(ctx, {
+      embedUrl: srv.url,
+      duty: 100,
+      sleep: async function () {},
+      clock: function () {
+        return now;
+      },
+    });
+    assert.strictEqual(r3.ok, true);
+    assert.strictEqual(r3.embedded, 1);
+    assert.strictEqual(r3.requests, 1);
+    assert.strictEqual(r3.quarantined, 1);
+    assert.strictEqual(r3.refused, 0);
+    assert.strictEqual(r3.waiting, 0);
+    assert.deepStrictEqual(seen.slice(beforeCalls), [good3.hash]);
+    assert.ok(fs.existsSync(bad.file), 'quarantined image file is never deleted');
+    assert.ok(!rowsOf(spaceOf(ctx)).some((row) => row.hash === bad.hash), 'never counted as embedded');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('FAB-5580-K2: healthy probe falls back to an already-embedded image without duplicating rows', async function () {
+  const ctx = ctxOf();
+  let now = Date.parse('2026-06-02T00:00:00.000Z');
+  const good = putImage(ctx, png(2101, 2102));
+  setMtime(good.file, now - 2000);
+  const post = async function (url, body) {
+    const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+    if (h === good.hash) return { embeddings: [vecOf(h)] };
+    throw Object.assign(new Error('http 500'), { status: 500, serverError: 'internal error: OSError' });
+  };
+  const r0 = await iv.run(ctx, {
+    post: post,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(r0.embedded, 1);
+
+  const bad = putImage(ctx, png(2103, 2104));
+  setMtime(bad.file, now - 1000);
+  for (let i = 0; i < 2; i++) {
+    now += 1000;
+    const r = await iv.run(ctx, {
+      post: post,
+      duty: 100,
+      sleep: async function () {},
+      clock: function () {
+        return now;
+      },
+    });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.embedded, 0);
+    assert.strictEqual(rowsOf(spaceOf(ctx)).length, 1, 'probe never duplicates already-embedded rows');
+  }
+  const st = iv.status(ctx);
+  assert.strictEqual(st.embedded, 1);
+  assert.strictEqual(st.quarantined, 1);
+  assert.strictEqual(st.waiting, 0);
+});
+
+test('FAB-5580-K3: unhealthy server (all 500s, ECONNREFUSED, timeout, 503, empty) quarantines nothing', async function () {
+  const now = Date.parse('2026-06-03T00:00:00.000Z');
+
+  // Case A: server returns 500 for every image across 3 runs -> 0 quarantined
+  const ctxAll500 = ctxOf();
+  putImage(ctxAll500, png(2201, 2202));
+  putImage(ctxAll500, png(2203, 2204));
+  const all500 = async function () {
+    throw Object.assign(new Error('http 500'), { status: 500, serverError: 'model crashed' });
+  };
+  for (let i = 0; i < 3; i++) {
+    const r = await iv.run(ctxAll500, {
+      post: all500,
+      duty: 100,
+      sleep: async function () {},
+      clock: function () {
+        return now + i * 1000;
+      },
+    });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.quarantined, 0);
+  }
+  assert.strictEqual(iv.status(ctxAll500).quarantined, 0);
+  assert.strictEqual(iv.status(ctxAll500).waiting, 2);
+
+  // Case B: strike 1 on healthy server, then ECONNREFUSED / timeout / 503 / empty {} -> never quarantined
+  const faults = [
+    Object.assign(new Error('down'), { code: 'ECONNREFUSED' }),
+    Object.assign(new Error('timed out'), { timeout: true }),
+    Object.assign(new Error('unavailable'), { status: 503 }),
+    null, // empty {} answer
+  ];
+  for (let i = 0; i < faults.length; i++) {
+    const ctx = ctxOf();
+    const good = putImage(ctx, png(2210 + i, 2220 + i));
+    const bad = putImage(ctx, png(2230 + i, 2240 + i));
+    setMtime(good.file, now - 2000);
+    setMtime(bad.file, now - 1000);
+    // Run 1: healthy server, bad gets strike 1, good embeds
+    await iv.run(ctx, {
+      post: async function (u, body) {
+        const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+        if (h === bad.hash) throw Object.assign(new Error('http 500'), { status: 500 });
+        return { embeddings: [vecOf(h)] };
+      },
+      duty: 100,
+      sleep: async function () {},
+      clock: function () {
+        return now;
+      },
+    });
+    assert.strictEqual(readQuarantineFile(ctx).strikes[bad.hash].runs, 1);
+
+    // Run 2: server fails with non-healthy fault -> must NOT quarantine bad
+    const fault = faults[i];
+    const r2 = await iv.run(ctx, {
+      post: async function () {
+        if (!fault) return {};
+        throw fault;
+      },
+      duty: 100,
+      sleep: async function () {},
+      clock: function () {
+        return now + 1000;
+      },
+    });
+    assert.strictEqual(r2.ok, false);
+    assert.strictEqual(r2.quarantined, 0);
+    assert.strictEqual(iv.status(ctx).quarantined, 0);
+    assert.strictEqual(readQuarantineFile(ctx).strikes[bad.hash].runs, 1);
+  }
+});
+
+test('FAB-5580-K4: daily quarantine retry runs once a day after normal queue; success removes, failure keeps', async function () {
+  const ctx = ctxOf();
+  const T0 = Date.parse('2026-06-04T00:00:00.000Z');
+  const DAY = 24 * 60 * 60 * 1000;
+  let now = T0;
+
+  const good = putImage(ctx, png(2301, 2302));
+  const q1 = putImage(ctx, png(2303, 2304));
+  setMtime(good.file, T0 - 2000);
+  setMtime(q1.file, T0 - 1000);
+
+  let mode = 'quarantine-q1';
+  const order = [];
+  const post = async function (url, body) {
+    const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+    order.push(h);
+    if (mode === 'down') throw Object.assign(new Error('down'), { code: 'ECONNREFUSED' });
+    if (mode === 'quarantine-q1' && h === q1.hash)
+      throw Object.assign(new Error('http 500'), { status: 500, serverError: 'bad-q1' });
+    if (mode === 'quarantine-q2' && h === q2.hash)
+      throw Object.assign(new Error('http 500'), { status: 500, serverError: 'bad-q2' });
+    if (mode === 'fail-q2' && h === q2.hash)
+      throw Object.assign(new Error('http 500'), { status: 500, serverError: 'still-broken' });
+    return { embeddings: [vecOf(h)] };
+  };
+
+  // Quarantine q1 at T0 (good embeds in Run 1, probe uses embedded good in Run 2)
+  for (let i = 0; i < 2; i++) {
+    now = T0 + i * 1000;
+    await iv.run(ctx, { post: post, duty: 100, sleep: async function () {}, clock: () => now });
+  }
+  assert.ok(readQuarantineFile(ctx).quarantined[q1.hash]);
+
+  // Add and quarantine q2 at T0 + 1h
+  now = T0 + 3600 * 1000;
+  const q2 = putImage(ctx, png(2305, 2306));
+  setMtime(q2.file, now);
+  mode = 'quarantine-q2';
+  for (let i = 0; i < 2; i++) {
+    await iv.run(ctx, { post: post, duty: 100, sleep: async function () {}, clock: () => now });
+  }
+  assert.strictEqual(iv.status(ctx).quarantined, 2);
+
+  // At T0 + 23h: neither q1 nor q2 is due; normal1 embeds without touching quarantine
+  now = T0 + 23 * 3600 * 1000;
+  const normal1 = putImage(ctx, png(2307, 2308));
+  setMtime(normal1.file, now);
+  order.length = 0;
+  const r23 = await iv.run(ctx, { post: post, duty: 100, sleep: async function () {}, clock: () => now });
+  assert.strictEqual(r23.ok, true);
+  assert.deepStrictEqual(order, [normal1.hash]);
+  assert.strictEqual(r23.quarantined, 2);
+
+  // At T0 + 24h: q1 is not due yet (it was quarantined at T0 + 1000); at T0 + 24h + 1000ms: q1 IS due, q2 is NOT (23h); normal2 runs FIRST, then q1 succeeds and leaves quarantine
+  now = T0 + DAY + 1000;
+  const normal2 = putImage(ctx, png(2309, 2310));
+  setMtime(normal2.file, now);
+  mode = 'fail-q2';
+  order.length = 0;
+  const r24 = await iv.run(ctx, { post: post, duty: 100, sleep: async function () {}, clock: () => now });
+  assert.strictEqual(r24.ok, true);
+  assert.deepStrictEqual(order, [normal2.hash, q1.hash]);
+  assert.strictEqual(r24.embedded, 2);
+  assert.strictEqual(r24.quarantined, 1);
+  assert.strictEqual(readQuarantineFile(ctx).quarantined[q1.hash], undefined);
+  assert.ok(readQuarantineFile(ctx).quarantined[q2.hash]);
+
+  // At T0 + 25h: q2 is due and fails with 500 -> stays in quarantine, attempts & lastTriedAt updated
+  now = T0 + DAY + 3600 * 1000;
+  order.length = 0;
+  const r25 = await iv.run(ctx, { post: post, duty: 100, sleep: async function () {}, clock: () => now });
+  assert.strictEqual(r25.ok, true);
+  assert.strictEqual(r25.embedded, 0);
+  assert.strictEqual(r25.quarantined, 1);
+  assert.deepStrictEqual(order, [q2.hash]);
+  const qEntry = readQuarantineFile(ctx).quarantined[q2.hash];
+  assert.strictEqual(qEntry.attempts, 7);
+  assert.strictEqual(qEntry.lastTriedAt, new Date(now).toISOString());
+  assert.strictEqual(qEntry.reason, 'http-500: still-broken');
+  assert.ok(fs.existsSync(q2.file));
+
+  // At T0 + 26h (1h later): q2 is NOT retried
+  now = T0 + DAY + 2 * 3600 * 1000;
+  order.length = 0;
+  const r26 = await iv.run(ctx, { post: post, duty: 100, sleep: async function () {}, clock: () => now });
+  assert.strictEqual(r26.requests, 0);
+  assert.deepStrictEqual(order, []);
+
+  // At T0 + 49h (24h after T0+25h): server is DOWN -> run fails and lastTriedAt is NOT bumped
+  now = T0 + 2 * DAY + 3600 * 1000;
+  mode = 'down';
+  const rDown = await iv.run(ctx, { post: post, duty: 100, sleep: async function () {}, clock: () => now });
+  assert.strictEqual(rDown.ok, false);
+  assert.strictEqual(readQuarantineFile(ctx).quarantined[q2.hash].lastTriedAt, new Date(T0 + DAY + 3600 * 1000).toISOString());
+
+  // 1 minute later: server recovers -> q2 is retried immediately and succeeds
+  now += 60 * 1000;
+  mode = 'recover';
+  const rRec = await iv.run(ctx, { post: post, duty: 100, sleep: async function () {}, clock: () => now });
+  assert.strictEqual(rRec.ok, true);
+  assert.strictEqual(rRec.embedded, 1);
+  assert.strictEqual(rRec.quarantined, 0);
+  assert.strictEqual(iv.status(ctx).quarantined, 0);
+  assert.strictEqual(iv.status(ctx).embedded, 5);
+});
+
+test('FAB-5580-K5: CLI/JSON status, corrupt quarantine, crash leftover, and atomic image writes', async function () {
+  const ctx = ctxOf();
+  const now = Date.parse('2026-06-05T00:00:00.000Z');
+  const good = putImage(ctx, png(2401, 2402));
+  const bad = putImage(ctx, png(2403, 2404));
+  setMtime(good.file, now - 2000);
+  setMtime(bad.file, now - 1000);
+  metaWith(ctx, [{ id: 'conv-q', chunks: [{ text: 'img', images: [{ hash: good.hash, mediaType: 'image/png' }] }] }]);
+
+  const srv = await fakeEmbedServer(function (body) {
+    const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+    if (h === bad.hash) return { __status: 500, __json: { error: 'internal error: OSError' } };
+    return { embeddings: [vecOf(h)] };
+  });
+  try {
+    config.set(ctx, 'conv.imageEmbedUrl', srv.url);
+    const cli1 = await runCli(ctx, ['conv', 'index', '--embed-images', '--duty', '100', '--json']);
+    assert.strictEqual(cli1.code, 1);
+    const cli2 = await runCli(ctx, ['conv', 'index', '--embed-images', '--duty', '100', '--json']);
+    assert.strictEqual(cli2.code, 1);
+    const rep2 = JSON.parse(cli2.out);
+    assert.strictEqual(rep2.quarantined, 1);
+    assert.strictEqual(rep2.refused, 0);
+    assert.strictEqual(rep2.waiting, 0);
+
+    const stJson = await runCli(ctx, ['conv', 'status', '--json']);
+    assert.strictEqual(stJson.code, 0);
+    const stObj = JSON.parse(stJson.out);
+    assert.strictEqual(stObj.imageVectors.quarantined, 1);
+    assert.strictEqual(stObj.imageVectors.refused, 0);
+    assert.strictEqual(stObj.imageVectors.waiting, 0);
+
+    const stText = await runCli(ctx, ['conv', 'status']);
+    assert.strictEqual(stText.code, 0);
+    assert.match(stText.out, /0 refused · 1 quarantined · 0 waiting/);
+
+    const good2 = putImage(ctx, png(2405, 2406));
+    setMtime(good2.file, now + 1000);
+    const embedText = await runCli(ctx, ['conv', 'index', '--embed-images', '--duty', '100']);
+    assert.strictEqual(embedText.code, 0);
+    assert.match(embedText.out, /1 quarantined · 0 waiting/);
+
+    // Simulate crash right after embedding bad.hash before quarantine cleanup
+    const sp = spaceOf(ctx);
+    const nextN = rowsOf(sp).length;
+    const row = JSON.stringify({ n: nextN, hash: bad.hash, ext: 'png', at: new Date(now).toISOString() }) + '\n';
+    fs.appendFileSync(path.join(sp.dir, 'vectors.f32'), Buffer.alloc(16, 1));
+    fs.appendFileSync(path.join(sp.dir, 'rows.jsonl'), row);
+    assert.strictEqual(iv.status(ctx).quarantined, 0);
+    await iv.run(ctx, { embedUrl: srv.url, duty: 100, sleep: async function () {} });
+    assert.strictEqual(readQuarantineFile(ctx).quarantined[bad.hash], undefined);
+
+    // Corrupt quarantine.json never breaks status() or run()
+    fs.writeFileSync(iv.quarantinePath(ctx), '{corrupt');
+    assert.strictEqual(iv.status(ctx).quarantined, 0);
+    const rCorrupt = await iv.run(ctx, { embedUrl: srv.url, duty: 100, sleep: async function () {} });
+    assert.strictEqual(rCorrupt.ok, true);
+  } finally {
+    await srv.close();
+  }
+
+  // Atomic writeSidecar and openStore().put() clean up temp files on failure and leave none on success
+  const sidecarDir = path.join(ctx.home, 'sidecar');
+  const imgBuf = png(2410, 2411);
+  const imgHash = images.sha256(imgBuf);
+  const map = new Map([[imgHash, { mediaType: 'image/png', data: imgBuf }]]);
+  const names = images.writeSidecar(sidecarDir, map);
+  assert.strictEqual(names.get(imgHash), imgHash.slice(0, 16) + '.png');
+  assert.deepStrictEqual(
+    fs.readdirSync(sidecarDir).filter((n) => n.endsWith('.tmp')),
+    [],
+  );
+
+  const origRename = fs.renameSync;
+  fs.renameSync = function () {
+    throw Object.assign(new Error('rename blocked'), { code: 'EIO' });
+  };
+  try {
+    assert.throws(function () {
+      images.writeSidecar(path.join(ctx.home, 'sidecar-fail'), map);
+    }, /rename blocked/);
+    assert.deepStrictEqual(fs.readdirSync(path.join(ctx.home, 'sidecar-fail')), []);
+
+    const storeFailDir = path.join(ctx.home, 'store-fail');
+    const st = images.openStore(storeFailDir);
+    assert.strictEqual(st.put(imgHash, 'image/png', imgBuf), null);
+    assert.deepStrictEqual(fs.readdirSync(storeFailDir), []);
+  } finally {
+    fs.renameSync = origRename;
+  }
+});
+
+test('FAB-5580-K6: outage starting after an earlier success in the same run quarantines nothing', async function () {
+  // Sub-case A: success, then outage of all 500s, over two runs (with pending tail)
+  const ctx = ctxOf();
+  let now = Date.parse('2026-06-06T00:00:00.000Z');
+  const first1 = putImage(ctx, png(2501, 2502));
+  const victim = putImage(ctx, png(2503, 2504));
+  const tail = putImage(ctx, png(2505, 2506));
+  setMtime(first1.file, now - 1000); // newest -> runs first
+  setMtime(victim.file, now - 2000);
+  setMtime(tail.file, now - 3000);
+
+  let runCalls = 0;
+  const outageAfterFirst = async function (url, body) {
+    runCalls++;
+    if (runCalls === 1) {
+      const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+      return { embeddings: [vecOf(h)] };
+    }
+    throw Object.assign(new Error('http 500'), { status: 500, serverError: 'outage' });
+  };
+
+  const r1 = await iv.run(ctx, {
+    post: outageAfterFirst,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(r1.ok, false);
+  assert.strictEqual(r1.embedded, 1);
+  assert.strictEqual(r1.quarantined, 0);
+  assert.strictEqual(r1.waiting, 2);
+  if (fs.existsSync(iv.quarantinePath(ctx))) {
+    const q1 = readQuarantineFile(ctx);
+    assert.strictEqual(q1.strikes[victim.hash], undefined);
+    assert.strictEqual(q1.quarantined[victim.hash], undefined);
+  }
+
+  now += 3600 * 1000;
+  const first2 = putImage(ctx, png(2507, 2508));
+  setMtime(first2.file, now); // newest -> runs first
+  runCalls = 0;
+  const r2 = await iv.run(ctx, {
+    post: outageAfterFirst,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(r2.ok, false);
+  assert.strictEqual(r2.embedded, 1);
+  assert.strictEqual(r2.quarantined, 0);
+  assert.strictEqual(r2.waiting, 2);
+  assert.strictEqual(iv.status(ctx).quarantined, 0);
+  assert.strictEqual(iv.status(ctx).waiting, 2);
+  if (fs.existsSync(iv.quarantinePath(ctx))) {
+    const q2 = readQuarantineFile(ctx);
+    assert.strictEqual(q2.strikes[victim.hash], undefined);
+    assert.strictEqual(q2.quarantined[victim.hash], undefined);
+  }
+
+  // Sub-case B: success, then outage of all 500s, over two runs (no pending tail; probe falls back to already-embedded)
+  const ctx2 = ctxOf();
+  const bFirst1 = putImage(ctx2, png(2511, 2512));
+  const bVictim = putImage(ctx2, png(2513, 2514));
+  setMtime(bFirst1.file, now - 1000);
+  setMtime(bVictim.file, now - 2000);
+
+  runCalls = 0;
+  const br1 = await iv.run(ctx2, {
+    post: outageAfterFirst,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(br1.ok, false);
+  assert.strictEqual(br1.embedded, 1);
+  assert.strictEqual(br1.quarantined, 0);
+  if (fs.existsSync(iv.quarantinePath(ctx2))) {
+    assert.strictEqual(readQuarantineFile(ctx2).strikes[bVictim.hash], undefined);
+  }
+
+  const bFirst2 = putImage(ctx2, png(2515, 2516));
+  setMtime(bFirst2.file, now + 1000);
+  runCalls = 0;
+  const br2 = await iv.run(ctx2, {
+    post: outageAfterFirst,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now + 1000;
+    },
+  });
+  assert.strictEqual(br2.ok, false);
+  assert.strictEqual(br2.embedded, 1);
+  assert.strictEqual(br2.quarantined, 0);
+  assert.strictEqual(iv.status(ctx2).quarantined, 0);
+  assert.strictEqual(iv.status(ctx2).waiting, 1);
+  if (fs.existsSync(iv.quarantinePath(ctx2))) {
+    const bq2 = readQuarantineFile(ctx2);
+    assert.strictEqual(bq2.strikes[bVictim.hash], undefined);
+    assert.strictEqual(bq2.quarantined[bVictim.hash], undefined);
+  }
+
+  // Sub-case C: success, then one genuinely broken image returns 500 while server stays healthy after the 500
+  const ctx3 = ctxOf();
+  const good1 = putImage(ctx3, png(2521, 2522));
+  const bad = putImage(ctx3, png(2523, 2524));
+  setMtime(good1.file, now - 1000);
+  setMtime(bad.file, now - 2000);
+  const onlyBad500 = async function (url, body) {
+    const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
+    if (h === bad.hash) throw Object.assign(new Error('http 500'), { status: 500, serverError: 'internal error: OSError' });
+    return { embeddings: [vecOf(h)] };
+  };
+
+  const cr1 = await iv.run(ctx3, {
+    post: onlyBad500,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(cr1.ok, false);
+  assert.strictEqual(cr1.embedded, 1);
+  assert.strictEqual(readQuarantineFile(ctx3).strikes[bad.hash].runs, 1);
+  assert.strictEqual(rowsOf(spaceOf(ctx3)).length, 1);
+
+  now += 1000;
+  const cr2 = await iv.run(ctx3, {
+    post: onlyBad500,
+    duty: 100,
+    sleep: async function () {},
+    clock: function () {
+      return now;
+    },
+  });
+  assert.strictEqual(cr2.ok, false);
+  assert.strictEqual(cr2.quarantined, 1);
+  assert.strictEqual(iv.status(ctx3).quarantined, 1);
+  assert.strictEqual(rowsOf(spaceOf(ctx3)).length, 1);
 });

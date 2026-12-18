@@ -163,3 +163,20 @@ test('P3: the default threshold is 95 in config, the tick, the MCP tool and the 
   const r = await tool('keyflip_autoswitch_tick').run(ctx, { confirm: true });
   assert.strictEqual(r.state, 'below');
 });
+
+test('CLI `autoswitch --once -y` prefixes every log line with ISO 8601 local time and offset', function () {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-once-iso-'));
+  try {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), '{}');
+    const r = cli(home, ['autoswitch', '--once', '-y']);
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.match(
+      r.stdout,
+      /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}\] no active CLI account/,
+      r.stdout,
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
