@@ -388,7 +388,10 @@ test('fixed service copy: install --copy-dir, status origin/main comparison, and
   assert.match(stBehind.copyWarning, /service refresh/);
 
   // Refuses refresh when ref is NOT the tip of origin/main
-  const badRef = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: copyDir, ref: c1, run: runner });
+  const badRef = svc.refresh(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: copyDir, ref: c1, run: runner },
+  );
   assert.strictEqual(badRef.ok, false);
   assert.strictEqual(badRef.reason, 'not-origin-main');
   assert.strictEqual(svc.readCopyCommit(copyDir), c1, 'commit unchanged on refused refresh');
@@ -418,7 +421,10 @@ test('fixed service copy: install --copy-dir, status origin/main comparison, and
     cmd === 'git' ? { code: 128, stdout: '', stderr: 'git failed' } : runner(cmd, args);
   const stUnknown = svc.status({ platform: 'darwin' }, { home: home, run: failingRunner });
   assert.strictEqual(stUnknown.matchesOriginMain, null);
-  const failRef = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: copyDir, run: failingRunner });
+  const failRef = svc.refresh(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: copyDir, run: failingRunner },
+  );
   assert.strictEqual(failRef.ok, false);
   assert.strictEqual(failRef.reason, 'git-error');
 });
@@ -516,7 +522,10 @@ test('fixed service copy refuses unmanaged directories, symlinks, files, and che
   assert.strictEqual(rUnknownInst.reason, 'unmanaged-copy-dir');
   assert.strictEqual(fs.readFileSync(path.join(unknownDir, 'keep.txt'), 'utf8'), 'important\n');
 
-  const rUnknownRef = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: unknownDir, run: runner });
+  const rUnknownRef = svc.refresh(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: unknownDir, run: runner },
+  );
   assert.strictEqual(rUnknownRef.ok, false);
   assert.strictEqual(rUnknownRef.reason, 'unmanaged-copy-dir');
 
@@ -537,7 +546,10 @@ test('fixed service copy refuses unmanaged directories, symlinks, files, and che
   fs.mkdirSync(corruptMetaDir, { recursive: true });
   fs.writeFileSync(path.join(corruptMetaDir, '.commit'), c1 + '\n');
   fs.writeFileSync(path.join(corruptMetaDir, '.service-meta.json'), '{not-json');
-  const rCorruptMeta = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: corruptMetaDir, run: runner });
+  const rCorruptMeta = svc.refresh(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: corruptMetaDir, run: runner },
+  );
   assert.strictEqual(rCorruptMeta.ok, false);
   assert.strictEqual(rCorruptMeta.reason, 'unmanaged-copy-dir');
 

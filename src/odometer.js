@@ -11,7 +11,8 @@ const EARLY_RESET_UNITS = 1; // used this far below the stored trip means a manu
 
 const file = (ctx) => path.join(ctx.configDir, ODOMETER_FILE);
 const keyOf = (p) => p.source + '|' + p.account + '|' + p.pool;
-const counted = (p) => !!p && p.kind === 'window' && p.state === 'live' && typeof p.used === 'number' && Number.isFinite(p.used);
+const counted = (p) =>
+  !!p && p.kind === 'window' && p.state === 'live' && typeof p.used === 'number' && Number.isFinite(p.used);
 const isoOrNull = (s) => (typeof s === 'string' && Number.isFinite(Date.parse(s)) ? s : null);
 
 // { doc } on success, { missing: true } when absent, { corrupt: true } when unusable.
@@ -54,7 +55,14 @@ function update(ctx, pools, nowMs) {
       const resetsAt = isoOrNull(p.resetsAt);
       const e = doc.pools[k];
       if (!e || typeof e.tripUsed !== 'number' || typeof e.odometer !== 'number') {
-        doc.pools[k] = { unit: p.unit, odometer: 0, tripUsed: p.used, tripSince: nowIso, resetsAt: resetsAt, at: nowIso };
+        doc.pools[k] = {
+          unit: p.unit,
+          odometer: 0,
+          tripUsed: p.used,
+          tripSince: nowIso,
+          resetsAt: resetsAt,
+          at: nowIso,
+        };
         return;
       }
       const prevReset = Date.parse(e.resetsAt || '');

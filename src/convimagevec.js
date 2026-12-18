@@ -1087,12 +1087,7 @@ async function runLocked(ctx, opts) {
 
   const limit = opts.maxImages > 0 ? opts.maxImages : pending.length;
   const work = pending.slice(0, limit);
-  const initialQuarantined = countActiveQuarantined(
-    qState,
-    storedSet,
-    store ? store.hashes : new Set(),
-    allRefused,
-  );
+  const initialQuarantined = countActiveQuarantined(qState, storedSet, store ? store.hashes : new Set(), allRefused);
 
   const report = {
     ok: true,
@@ -1577,12 +1572,7 @@ async function runLocked(ctx, opts) {
     report.message =
       'the server turned down ' + aside + ' image(s) without a good answer after them; they stay pending';
 
-  report.quarantined = countActiveQuarantined(
-    qState,
-    storedSet,
-    store ? store.hashes : new Set(),
-    allRefused,
-  );
+  report.quarantined = countActiveQuarantined(qState, storedSet, store ? store.hashes : new Set(), allRefused);
   report.waiting = Math.max(0, pending.length - normalEmbedded - normalRefused - normalSkipped - newlyQuarantined);
   report.finishedAt = new Date().toISOString();
   report.secondsPerImage = report.embedded > 0 ? Math.round(report.workMs / report.embedded / 10) / 100 : null;

@@ -331,7 +331,11 @@ function resolveGitRef(repoDir, ref, runner) {
 function checkCleanTree(repoDir, runner) {
   const r = runner('git', ['-C', repoDir, 'status', '--porcelain']);
   if (!r || r.code !== 0) {
-    return { ok: false, reason: 'git-error', detail: (r && r.stderr && String(r.stderr).trim()) || 'git status failed' };
+    return {
+      ok: false,
+      reason: 'git-error',
+      detail: (r && r.stderr && String(r.stderr).trim()) || 'git status failed',
+    };
   }
   if (String(r.stdout || '').trim() !== '') {
     return { ok: false, reason: 'dirty-tree', detail: 'working tree has uncommitted or untracked changes' };

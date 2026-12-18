@@ -3903,15 +3903,25 @@ test('FAB-5360: corrupt partial files (short, wrong dim with dims>0 and dims=0, 
     assert.strictEqual(fs.statSync(outFile).size, 10 * expectedDim * 4, label + ' final vector file size matches');
   }
 
-  await runCorruptCase('short-f32', null, (pVec, pMeta, hashes) => {
-    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4 - 4));
-    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
-  }, 8);
+  await runCorruptCase(
+    'short-f32',
+    null,
+    (pVec, pMeta, hashes) => {
+      fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4 - 4));
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
+    },
+    8,
+  );
 
-  await runCorruptCase('extra-bytes-f32', null, (pVec, pMeta, hashes) => {
-    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4 + 4));
-    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
-  }, 8);
+  await runCorruptCase(
+    'extra-bytes-f32',
+    null,
+    (pVec, pMeta, hashes) => {
+      fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4 + 4));
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
+    },
+    8,
+  );
 
   await runCorruptCase(
     'wrong-dim-configured',
@@ -3942,28 +3952,53 @@ test('FAB-5360: corrupt partial files (short, wrong dim with dims>0 and dims=0, 
     15,
   );
 
-  await runCorruptCase('bad-json', null, (pVec, pMeta) => {
-    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4));
-    fs.writeFileSync(pMeta, '{broken');
-  }, 8);
+  await runCorruptCase(
+    'bad-json',
+    null,
+    (pVec, pMeta) => {
+      fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4));
+      fs.writeFileSync(pMeta, '{broken');
+    },
+    8,
+  );
 
-  await runCorruptCase('orphan-f32', null, (pVec) => {
-    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4));
-  }, 8);
+  await runCorruptCase(
+    'orphan-f32',
+    null,
+    (pVec) => {
+      fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4));
+    },
+    8,
+  );
 
-  await runCorruptCase('orphan-json', null, (_pVec, pMeta, hashes) => {
-    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
-  }, 8);
+  await runCorruptCase(
+    'orphan-json',
+    null,
+    (_pVec, pMeta, hashes) => {
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
+    },
+    8,
+  );
 
-  await runCorruptCase('empty-hashes', null, (pVec, pMeta) => {
-    fs.writeFileSync(pVec, Buffer.alloc(0));
-    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: [] }));
-  }, 8);
+  await runCorruptCase(
+    'empty-hashes',
+    null,
+    (pVec, pMeta) => {
+      fs.writeFileSync(pVec, Buffer.alloc(0));
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: [] }));
+    },
+    8,
+  );
 
-  await runCorruptCase('blank-hash-item', null, (pVec, pMeta) => {
-    fs.writeFileSync(pVec, Buffer.alloc(1 * 8 * 4));
-    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: [''] }));
-  }, 8);
+  await runCorruptCase(
+    'blank-hash-item',
+    null,
+    (pVec, pMeta) => {
+      fs.writeFileSync(pVec, Buffer.alloc(1 * 8 * 4));
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: [''] }));
+    },
+    8,
+  );
 });
 
 test('FAB-5360: partial checkpoint writes at 25-batch mark, 120-second mark (injected clock), appends across checkpoints, and saves in stop path', async function () {

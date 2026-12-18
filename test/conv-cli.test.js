@@ -503,7 +503,9 @@ test('conv index --pause and --resume stop all GPU embedding against a loopback 
   assert.strictEqual(stBefore.status, 0, stBefore.stderr);
   assert.match(stBefore.stdout, /embedding:\s*paused/);
 
-  const idxPausedJson = json(await runAsync(h, ['conv', 'index', '--embed', '--json'], { KEYFLIP_EMBED_URL: embedUrl }));
+  const idxPausedJson = json(
+    await runAsync(h, ['conv', 'index', '--embed', '--json'], { KEYFLIP_EMBED_URL: embedUrl }),
+  );
   assert.strictEqual(requests.length, 0, 'no embedding request while paused');
   assert.strictEqual(idxPausedJson.ok, true);
   assert.ok(idxPausedJson.indexed >= 1);

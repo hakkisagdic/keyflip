@@ -872,17 +872,13 @@ test('runBoundedTick watchdog kills a stuck tick, releases lock, preserves pendi
   // tickMaxSeconds = 0 disables the watchdog
   _config.set(ctx, 'autoswitch.tickMaxSeconds', '0');
   let timerCalled = false;
-  const noWatchdog = await autosw.runBoundedTick(
-    ctx,
-    async () => 'done',
-    {
-      setTimer: () => {
-        timerCalled = true;
-        return 't';
-      },
-      clearTimer: () => {},
+  const noWatchdog = await autosw.runBoundedTick(ctx, async () => 'done', {
+    setTimer: () => {
+      timerCalled = true;
+      return 't';
     },
-  );
+    clearTimer: () => {},
+  });
   assert.strictEqual(timerCalled, false);
   assert.strictEqual(noWatchdog.value, 'done');
 });
@@ -1017,7 +1013,10 @@ test('superviseTickProcess kills a child blocked in a sync spawnSync loop, prese
     },
   );
   const wallMs = Date.now() - tStart;
-  assert.ok(wallMs < 10000, 'supervisor must kill blocked child well before 30s grandchild sleep, took ' + wallMs + 'ms');
+  assert.ok(
+    wallMs < 10000,
+    'supervisor must kill blocked child well before 30s grandchild sleep, took ' + wallMs + 'ms',
+  );
   assert.strictEqual(res.state, 'timeout');
   assert.strictEqual(res.timedOut, true);
   assert.strictEqual(res.step, 'usage');
@@ -1038,7 +1037,12 @@ test('tick lock reclaims reused PID, refuses unknown PID identity, and avoids pi
   // 1. Live PID whose process identity does NOT match keyflip (reused PID) -> reclaimed cleanly
   fs.writeFileSync(
     lockFile,
-    JSON.stringify({ pid: 9001, startedAt: t0 - 3600 * 1000, token: 'old-tok', procStart: 'Mon Dec 15 00:00:00 2026' }) + '\n',
+    JSON.stringify({
+      pid: 9001,
+      startedAt: t0 - 3600 * 1000,
+      token: 'old-tok',
+      procStart: 'Mon Dec 15 00:00:00 2026',
+    }) + '\n',
   );
   const reclaimed = autosw.acquireTickLock(ctx, {
     nowMs: t0,

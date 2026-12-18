@@ -91,10 +91,19 @@ const mcpTools = [
         const jobs = runner.list(
           ctx,
           {
-            owner: args.owner, tool: args.tool, running: args.running === true,
-            all: args.all === true, archive: args.archive === true, fast: true,
+            owner: args.owner,
+            tool: args.tool,
+            running: args.running === true,
+            all: args.all === true,
+            archive: args.archive === true,
+            fast: true,
           },
-          { slowlog: timing, onRecords: (rows) => { records = rows; } },
+          {
+            slowlog: timing,
+            onRecords: (rows) => {
+              records = rows;
+            },
+          },
         );
         const state = runner.runnerState(ctx, { fast: true, records });
         timing.step('output');

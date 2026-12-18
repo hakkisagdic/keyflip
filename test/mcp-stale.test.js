@@ -115,9 +115,13 @@ test('fresh server: tool results carry no notice and keyflip_status reports mcpS
     staleSince: null,
   });
 
-  const searchRes = await _mcp.handle(ctx, toolCall(3, 'keyflip_conv_search', { query: 'migration', mode: 'lexical' }), {
-    staleTracker: tracker,
-  });
+  const searchRes = await _mcp.handle(
+    ctx,
+    toolCall(3, 'keyflip_conv_search', { query: 'migration', mode: 'lexical' }),
+    {
+      staleTracker: tracker,
+    },
+  );
   assert.strictEqual(searchRes.result.isError, false);
   assert.strictEqual(searchRes.result.content.length, 1);
   assert.ok(searchRes.result.structuredContent.count >= 1);

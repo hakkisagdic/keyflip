@@ -1980,7 +1980,10 @@ test('FAB-5580-K4: daily quarantine retry runs once a day after normal queue; su
   mode = 'down';
   const rDown = await iv.run(ctx, { post: post, duty: 100, sleep: async function () {}, clock: () => now });
   assert.strictEqual(rDown.ok, false);
-  assert.strictEqual(readQuarantineFile(ctx).quarantined[q2.hash].lastTriedAt, new Date(T0 + DAY + 3600 * 1000).toISOString());
+  assert.strictEqual(
+    readQuarantineFile(ctx).quarantined[q2.hash].lastTriedAt,
+    new Date(T0 + DAY + 3600 * 1000).toISOString(),
+  );
 
   // 1 minute later: server recovers -> q2 is retried immediately and succeeds
   now += 60 * 1000;
@@ -2201,7 +2204,8 @@ test('FAB-5580-K6: outage starting after an earlier success in the same run quar
   setMtime(bad.file, now - 2000);
   const onlyBad500 = async function (url, body) {
     const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
-    if (h === bad.hash) throw Object.assign(new Error('http 500'), { status: 500, serverError: 'internal error: OSError' });
+    if (h === bad.hash)
+      throw Object.assign(new Error('http 500'), { status: 500, serverError: 'internal error: OSError' });
     return { embeddings: [vecOf(h)] };
   };
 

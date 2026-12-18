@@ -77,10 +77,7 @@ function emitNotice(ctx, opts) {
   const rec = open[0];
   const payload = opts.stdinPayload && typeof opts.stdinPayload === 'object' ? opts.stdinPayload : null;
   const sessionId =
-    opts.sessionId ||
-    (payload && (payload.session_id || payload.sessionId)) ||
-    process.env.CLAUDE_SESSION_ID ||
-    null;
+    opts.sessionId || (payload && (payload.session_id || payload.sessionId)) || process.env.CLAUDE_SESSION_ID || null;
 
   // No id (stdin timed out, empty or broken JSON): warn, but leave no marker. A `default` marker silenced the
   // next session while the session that really got here first could be warned again under its own id.

@@ -105,9 +105,7 @@ function classifyVerifyResult(res, err, wantOrg) {
       .filter(Boolean);
     if (!uuids.length) return { outcome: 'stale-session', reason: 'stale-session' };
     if (wantOrg) {
-      return uuids.indexOf(wantOrg) !== -1
-        ? { outcome: 'ok' }
-        : { outcome: 'wrong-org', reason: 'wrong-org' };
+      return uuids.indexOf(wantOrg) !== -1 ? { outcome: 'ok' } : { outcome: 'wrong-org', reason: 'wrong-org' };
     }
     return { outcome: 'ok' };
   }
