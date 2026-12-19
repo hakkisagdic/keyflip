@@ -49,13 +49,24 @@ const DENYLIST = Object.freeze({
   keyflip_vault_status: 'external secret vault backend',
   keyflip_surfaces: 'detects every credential surface on the machine',
   keyflip_chains: 'maps every stored credential per account and how they depend',
+  keyflip_context_read: 'reads the .keyflip/ project memory of any directory named by the caller',
+  keyflip_rules_show: 'reads the AI rule files (CLAUDE.md, AGENTS.md, ...) of any directory named by the caller',
+  keyflip_checkpoint_list: 'reads the git state and checkpoints of any directory named by the caller',
+  keyflip_checkpoint_latest: 'reads the git state and latest checkpoint of any directory named by the caller',
+  keyflip_ctxsync_status: 'reads the context-sync policy of any directory named by the caller',
+  keyflip_handoff: 'reads .keyflip/ of any directory named by the caller and returns it as one prompt',
 });
+
+// Own keys only: a plain-object lookup would call 'toString' or 'constructor' denylisted.
+function isDenied(name) {
+  return Object.hasOwn(DENYLIST, name);
+}
 
 function isReadOnly(t) {
   return !!(t && t.annotations && t.annotations.readOnlyHint === true);
 }
 
-// -> { names: Set<string>, spec: string } or throws on an unknown token. `tools` is mcp.TOOLS.
+// -> { names: Set<string>, spec: string, warnings: string[] } or throws on an unknown token. `tools` is mcp.TOOLS.
 function resolve(tools, spec) {
   const raw = spec == null || spec === '' ? 'readonly' : String(spec);
   const byName = new Map();
@@ -63,6 +74,7 @@ function resolve(tools, spec) {
     byName.set(t.name, t);
   });
   const names = new Set();
+  const warnings = [];
   const tokens = raw
     .split(',')
     .map(function (s) {
@@ -73,19 +85,28 @@ function resolve(tools, spec) {
   tokens.forEach(function (tok) {
     if (tok === 'readonly') {
       tools.forEach(function (t) {
-        if (isReadOnly(t) && !DENYLIST[t.name]) names.add(t.name);
+        if (isReadOnly(t) && !isDenied(t.name)) names.add(t.name);
       });
     } else if (tok === 'all') {
       tools.forEach(function (t) {
-        if (!DENYLIST[t.name]) names.add(t.name);
+        if (!isDenied(t.name)) names.add(t.name);
       });
     } else if (byName.has(tok)) {
       names.add(tok);
+      // The documented escape hatch stays, but nobody opens a credential-surface tool by accident.
+      if (isDenied(tok))
+        warnings.push(
+          "--tools: '" +
+            tok +
+            "' is on the remote denylist (" +
+            DENYLIST[tok] +
+            '); exposed because it is named exactly',
+        );
     } else {
       throw new Error("--tools: unknown tool or set '" + tok + "' (use readonly, all or exact tool names)");
     }
   });
-  return { names: names, spec: raw };
+  return { names: names, spec: raw, warnings: warnings };
 }
 
-export { DENYLIST, resolve, isReadOnly };
+export { DENYLIST, resolve, isReadOnly, isDenied };

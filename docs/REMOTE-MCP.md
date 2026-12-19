@@ -32,15 +32,24 @@ keyflip is its own single-user OAuth 2.1 authorization server:
 - Authorization codes are one-use and live 60 seconds.
 - A refresh token is spent on use. Presenting a spent one again revokes every token of that login.
 - Changing the password (`keyflip mcp passwd`) ends every OAuth login made with the old one.
-- Wrong passwords back off per client address (5 free tries, then 30 s doubling up to 1 h) and lock the
-  login page for everyone for 15 minutes after 20 failures in 15 minutes. Every attempt is counted before
-  the password is checked, and at most 2 password checks run at once (the rest get 429).
-- The client address is the socket address. Behind a tunnel or proxy that is the proxy itself, so every
-  remote client shares one address and the guard works as the global lock. `--trust-proxy` makes the
-  server take the last `X-Forwarded-For` entry of a loopback connection instead. Use it only when the
-  proxy in front SETS (overwrites) `X-Forwarded-For`; a proxy that appends to a client-sent header lets a
-  client forge its address. Whether Tailscale Funnel overwrites or appends is not verified yet, so leave
-  `--trust-proxy` off behind it until it is measured.
+- Wrong passwords back off per source: 5 free tries, then a wait of 30 s that doubles with every further
+  failure, up to 1 h. A source that waits is refused with 429 even when it types the right password;
+  every other source is not affected, and a correct password clears the source's count. After 20 failures
+  from any sources within 15 minutes every attempt is also slowed (1 s per failure above 19, at most 5 s)
+  but never refused: a lock that wrong passwords can set would let an attacker keep the owner out.
+  Every attempt is counted before the password is checked, and at most 2 password checks run at once (the
+  rest get 429).
+- The source is the socket address, and that is the proxy itself when a tunnel or proxy sits in front, so
+  all remote clients would share one source and one lock. Start the server with `--trust-proxy` to charge
+  each client separately: for a connection from loopback (the only peer the server accepts from a proxy
+  on this machine), the source is the LAST `X-Forwarded-For` entry, the one the local proxy adds, and only
+  when that entry is an IP address; otherwise it is the socket address. Entries sent by the client come
+  earlier in the header and are ignored, a header on a connection that is not from loopback is ignored,
+  and without `--trust-proxy` the header is never read. Use it only behind a proxy that sets or appends
+  `X-Forwarded-For` itself. Whether Tailscale Funnel does is not verified yet: until it is measured, leave
+  `--trust-proxy` off behind it and know that all remote clients then share one source.
+- The login password is hashed with scrypt N=2^17 (128 MiB, about 0.2 s). A password set by an older
+  build keeps its own cost and still works.
 
 For command-line clients there are static bearer tokens: `keyflip mcp token new [--name <label>]` prints a
 token once; `keyflip mcp token list` shows ids and labels; `keyflip mcp token revoke <id>` ends it at once.
@@ -91,7 +100,9 @@ The server stops on Ctrl-C (SIGINT) or SIGTERM. Run it under your own service ma
 
 A tool outside the set is missing from `tools/list` and a call to it answers `unknown tool`. Over HTTP,
 `redact: false` is refused and every string a tool returns passes through keyflip's secret redactor.
-`keyflip mcp --tools <spec>` narrows the stdio server the same way; without it stdio still exposes every tool.
+`keyflip mcp --tools <spec>` narrows the stdio server the same way; without the flag stdio still exposes every
+tool, but the flag with an empty or missing value means `readonly` on both transports (never "everything").
+Naming a denylisted tool exactly prints a `warning:` line on stderr and exposes it.
 
 Each remote call writes one line to keyflip's action log (`<config dir>/logs/keyflip.log`): time, client id
 and tool name. Arguments are never logged. Logins, failed logins, lockouts, registrations and revocations
@@ -135,3 +146,9 @@ are logged too.
 | `keyflip_vault_status` | external secret vault backend |
 | `keyflip_surfaces` | detects every credential surface on the machine |
 | `keyflip_chains` | maps every stored credential per account and how they depend |
+| `keyflip_context_read` | reads the .keyflip/ project memory of any directory named by the caller |
+| `keyflip_rules_show` | reads the AI rule files (CLAUDE.md, AGENTS.md, ...) of any directory named by the caller |
+| `keyflip_checkpoint_list` | reads the git state and checkpoints of any directory named by the caller |
+| `keyflip_checkpoint_latest` | reads the git state and latest checkpoint of any directory named by the caller |
+| `keyflip_ctxsync_status` | reads the context-sync policy of any directory named by the caller |
+| `keyflip_handoff` | reads .keyflip/ of any directory named by the caller and returns it as one prompt |

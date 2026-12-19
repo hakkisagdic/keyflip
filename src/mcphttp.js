@@ -12,12 +12,14 @@
 //   * OAuth: RFC 8414 metadata, RFC 7591 open registration (public clients, PKCE S256 required),
 //     /authorize behind the owner's password, exact redirect_uri match, one-use 60 s codes,
 //     rotating refresh tokens with reuse detection, RFC 7009 revocation.
-//   * Brute force: password attempts back off per client IP and lock globally after a burst.
+//   * Brute force: password attempts back off per SOURCE (the proxy-set client address, see sourceOf) with
+//     growing waits. A burst across many sources only slows every attempt; it never refuses the right password.
 //   * Exposure: only the tools in the resolved --tools set (src/mcpexpose.js); `redact:false` is refused
 //     and every string in a result is passed through the secret redactor before it leaves.
 //   * Audit: time, client id and tool name of every call go to keyflip's action log — never arguments.
 import http from 'http';
 import crypto from 'crypto';
+import net from 'net';
 import * as mcp from './mcp.js';
 import * as mcpauth from './mcpauth.js';
 import * as logmod from './log.js';
@@ -33,24 +35,59 @@ const IP_BASE_LOCK_MS = 30 * 1000;
 const IP_MAX_LOCK_MS = 60 * 60 * 1000;
 const GLOBAL_WINDOW_MS = 15 * 60 * 1000;
 const GLOBAL_MAX_FAILURES = 20;
+// Past GLOBAL_MAX_FAILURES failures in the window every attempt is delayed (never refused): +1 s per
+// failure above the limit, at most 5 s. Why a delay and not a lock: a lock set by wrong passwords keeps
+// the owner out too, which hands an attacker a way to lock the owner out on purpose.
+const GLOBAL_SLOW_STEP_MS = 1000;
+const GLOBAL_SLOW_MAX_MS = 5000;
 const MAX_SCRYPT_INFLIGHT = 2;
 
+// Socket addresses and URL hostnames: URL.hostname keeps the brackets of an IPv6 literal ("[::1]").
 function isLoopback(addr) {
-  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+  return addr === '127.0.0.1' || addr === '::1' || addr === '[::1]' || addr === '::ffff:127.0.0.1';
+}
+
+// The source a login attempt is charged to. The server listens on loopback only, so a reverse proxy or
+// tunnel (Tailscale Funnel) is the peer of every remote client. With trustProxy (--trust-proxy) and a
+// loopback TCP peer, the source is the LAST X-Forwarded-For entry: the one the trusted local proxy added
+// (it sets the header, or appends to what the client sent; client-sent entries come earlier). That entry
+// must be an IP address; anything else (empty, junk) falls back to the peer. A header is never trusted
+// when the peer is not loopback, and never without trustProxy.
+function sourceOf(peer, xff, trustProxy) {
+  const sock = peer || '';
+  if (!trustProxy || !isLoopback(sock) || typeof xff !== 'string') return sock;
+  const parts = xff.split(',');
+  const last = parts[parts.length - 1].trim();
+  return net.isIP(last) ? last.toLowerCase() : sock;
 }
 
 // ---- brute-force guard --------------------------------------------------------------------------
+// Per source: 5 free failures, then a wait of 30 s that doubles with every further failure (cap 1 h). A
+// source that waits is refused (429) even with the right password; every other source is unaffected.
+// Across all sources: past GLOBAL_MAX_FAILURES failures in the window every attempt is slowed, never
+// refused (slow() -> ms to sleep before the password check).
 function createGuard(now) {
-  const perIp = new Map(); // ip -> { fails, lockedUntil }
+  const perIp = new Map(); // source -> { fails, lockedUntil }
   let globalFails = [];
-  let globalLockedUntil = 0;
+  function recent(t) {
+    globalFails = globalFails.filter(function (x) {
+      return x > t - GLOBAL_WINDOW_MS;
+    });
+    return globalFails;
+  }
   return {
-    // -> ms to wait (0 = may try)
+    // -> ms this source must wait (0 = may try)
     wait: function (ip) {
-      const t = now();
-      if (globalLockedUntil > t) return globalLockedUntil - t;
       const e = perIp.get(ip);
+      const t = now();
       return e && e.lockedUntil > t ? e.lockedUntil - t : 0;
+    },
+    // -> ms to delay an attempt because of failures anywhere (0 = none)
+    slow: function () {
+      const n = recent(now()).length;
+      return n >= GLOBAL_MAX_FAILURES
+        ? Math.min(GLOBAL_SLOW_MAX_MS, GLOBAL_SLOW_STEP_MS * (n - GLOBAL_MAX_FAILURES + 1))
+        : 0;
     },
     fail: function (ip) {
       const t = now();
@@ -61,11 +98,7 @@ function createGuard(now) {
       }
       perIp.set(ip, e);
       if (perIp.size > 10000) perIp.delete(perIp.keys().next().value);
-      globalFails = globalFails.filter(function (x) {
-        return x > t - GLOBAL_WINDOW_MS;
-      });
-      globalFails.push(t);
-      if (globalFails.length >= GLOBAL_MAX_FAILURES) globalLockedUntil = t + GLOBAL_WINDOW_MS;
+      recent(t).push(t);
     },
     // A success refunds the attempt it was charged for (fail() runs BEFORE the password check, so a
     // parallel burst cannot slip past the lock while scrypt is still running).
@@ -97,7 +130,7 @@ function redactResult(v, depth) {
   return out;
 }
 
-// Mask secret shapes in what a tool RETURNED (content, structuredContent, an error message). The tool
+// Mask secret shapes in what a tool RETURNED (content, structuredContent, every string of an error). The tool
 // list is left alone, so tools/list stays byte-identical to stdio.
 function redactResponse(r) {
   if (!r || typeof r !== 'object') return r;
@@ -105,8 +138,8 @@ function redactResponse(r) {
   if (out.result && typeof out.result === 'object' && (out.result.content || out.result.structuredContent)) {
     out.result = redactResult(out.result, 0);
   }
-  if (out.error && typeof out.error.message === 'string')
-    out.error = Object.assign({}, out.error, { message: redact(out.error.message) });
+  // Every string of an error (message, data, anything nested), not only its message.
+  if (out.error && typeof out.error === 'object') out.error = redactResult(out.error, 0);
   return out;
 }
 
@@ -168,7 +201,7 @@ function validRedirectUri(u) {
   } catch {
     return false;
   }
-  if (p.hash) return false;
+  if (u.indexOf('#') !== -1 || p.hash) return false; // a bare trailing # has an empty p.hash
   if (p.protocol === 'https:') return true;
   if (p.protocol === 'http:') return p.hostname === '127.0.0.1' || p.hostname === 'localhost' || p.hostname === '[::1]';
   return false;
@@ -298,16 +331,7 @@ function start(ctx, opts) {
   }
 
   function clientIp(req) {
-    const sock = req.socket.remoteAddress || '';
-    const xff = req.headers['x-forwarded-for'];
-    // Only with trustProxy (--trust-proxy): then the proxy in front must SET (overwrite) the header,
-    // never append to a client-sent one. Without it every proxied client shares the socket address and
-    // the guard works as the global lock.
-    if (opts.trustProxy && isLoopback(sock) && typeof xff === 'string' && xff.trim()) {
-      const parts = xff.split(',');
-      return parts[parts.length - 1].trim().slice(0, 64);
-    }
-    return sock;
+    return sourceOf(req.socket.remoteAddress, req.headers['x-forwarded-for'], opts.trustProxy);
   }
 
   function resourceMetadataUrl() {
@@ -455,7 +479,13 @@ function start(ctx, opts) {
     // Charge the attempt FIRST, before any await; a correct password refunds it below. An attempt
     // turned away by the scrypt cap stays charged: it is part of the burst.
     guard.fail(ip);
-    // scrypt costs 32 MB and real CPU: at most MAX_SCRYPT_INFLIGHT run at once, the rest get 429.
+    // A burst of failures anywhere slows every attempt (it never refuses the right password).
+    const slow = guard.slow();
+    if (slow > 0)
+      await new Promise(function (r) {
+        setTimeout(r, slow);
+      });
+    // scrypt costs 128 MB and real CPU: at most MAX_SCRYPT_INFLIGHT run at once, the rest get 429.
     if (stats.scryptInflight >= MAX_SCRYPT_INFLIGHT) {
       logmod.log('mcp-http login refused (busy) ip=' + ip);
       return sendHtml(res, 429, loginPage(q, client, 'Too many attempts at once. Try again.'), { 'Retry-After': '1' });
@@ -708,4 +738,4 @@ function start(ctx, opts) {
   });
 }
 
-export { start, createGuard, validRedirectUri };
+export { start, createGuard, validRedirectUri, redactResponse, sourceOf };

@@ -4829,6 +4829,9 @@ async function cmdMcpHttp(ctx, rest) {
   } catch (e) {
     return failUsage(e.message);
   }
+  exposed.warnings.forEach(function (w) {
+    process.stderr.write('warning: ' + w + '\n');
+  });
   if (!_mcpauth.hasPassword(ctx))
     return fail('no login password is set for the remote MCP server. Run first: keyflip mcp passwd');
   const portRaw = flagValue(rest, '--port');
@@ -4916,12 +4919,17 @@ async function cmdMcp(ctx, rest) {
     );
     return;
   }
-  // stdio exposes every tool unless --tools narrows it (same grammar as --http).
+  // stdio exposes every tool unless --tools narrows it (same grammar as --http). The flag with an empty
+  // or missing value fails closed to `readonly`, exactly as --http does; it never means "everything".
   let allowedTools = null;
   const toolsSpec = flagValue(rest, '--tools');
-  if (toolsSpec) {
+  if (toolsSpec || rest.indexOf('--tools') !== -1) {
     try {
-      allowedTools = _mcpexpose.resolve(mcp.TOOLS, toolsSpec).names;
+      const exposed = _mcpexpose.resolve(mcp.TOOLS, toolsSpec || 'readonly');
+      allowedTools = exposed.names;
+      exposed.warnings.forEach(function (w) {
+        process.stderr.write('warning: ' + w + '\n');
+      });
     } catch (e) {
       return failUsage(e.message);
     }

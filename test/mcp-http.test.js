@@ -372,15 +372,17 @@ test('mcp-http: wrong password locks the client out (per IP), even for the right
   }
 });
 
-test('mcp-http: global lockout after a burst of failures from many addresses', function () {
+test('mcp-http: a burst of failures from many addresses slows the guard but never refuses a fresh address', function () {
   let t = 1000;
   const g = _mcphttp.createGuard(function () {
     return t;
   });
-  for (let i = 0; i < 20; i++) g.fail('10.0.0.' + i);
-  assert.ok(g.wait('10.9.9.9') > 0, 'a fresh address is locked too');
+  assert.strictEqual(g.slow(), 0, 'no slowdown while quiet');
+  for (let i = 0; i < 25; i++) g.fail('10.0.0.' + i);
+  assert.strictEqual(g.wait('10.9.9.9'), 0, 'a fresh address is never locked because of the others');
+  assert.ok(g.slow() > 0, 'a burst only slows the next attempts');
   t += 15 * 60 * 1000 + 1;
-  assert.strictEqual(g.wait('10.9.9.9'), 0);
+  assert.strictEqual(g.slow(), 0, 'the slowdown ends with the window');
 });
 
 test('mcp-http: expired, revoked and password-rotated tokens are rejected; static tokens work until revoked', async function () {
@@ -681,4 +683,666 @@ test('mcp-http: an http loopback --public-url allows its own http origin', async
   } finally {
     await srv.close();
   }
+});
+
+// ---- review round 2 (FAB-5767) ----
+
+// One login attempt as seen from `source`: with trustProxy the local proxy's X-Forwarded-For entry.
+function attempt(srv, clientId, pk, password, xff) {
+  return req(srv, 'POST', '/authorize', {
+    headers: xff ? { 'X-Forwarded-For': xff } : {},
+    form: authorizeForm(clientId, pk, password),
+  });
+}
+async function getCode(srv, clientId, pk) {
+  const a = await attempt(srv, clientId, pk, PASSWORD);
+  assert.strictEqual(a.status, 302, a.text);
+  return new URL(a.headers.location).searchParams.get('code');
+}
+function tokenForm(code, clientId, pk, over) {
+  return {
+    form: Object.assign(
+      {
+        grant_type: 'authorization_code',
+        code: code,
+        redirect_uri: REDIRECT,
+        client_id: clientId,
+        code_verifier: pk.verifier,
+      },
+      over || {},
+    ),
+  };
+}
+function cliEnv(ctx) {
+  return Object.assign({}, process.env, {
+    HOME: ctx.home,
+    USERPROFILE: ctx.home,
+    KEYFLIP_CONFIG_DIR: ctx.configDir,
+    XDG_CONFIG_HOME: path.join(ctx.home, '.config'),
+    KEYFLIP_MCP_CHILD: '1',
+  });
+}
+
+test('mcp-http: the 20th login attempt with the right password succeeds and never locks other sources out', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx, { trustProxy: true });
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    for (let i = 1; i <= 19; i++) {
+      const r = await attempt(srv, clientId, pk, 'FAKE-wrong-' + i, '203.0.113.' + i);
+      assert.strictEqual(r.status, 401, 'attempt ' + i);
+    }
+    const twentieth = await attempt(srv, clientId, pk, PASSWORD, '203.0.113.20');
+    assert.strictEqual(twentieth.status, 302, 'the 20th attempt carries the right password: ' + twentieth.text);
+    const t0 = Date.now();
+    const next = await attempt(srv, clientId, pk, PASSWORD, '203.0.113.21');
+    assert.strictEqual(next.status, 302, 'a right password from another source is never refused: ' + next.text);
+    assert.ok(Date.now() - t0 >= 1000, 'after a burst the attempts are slowed, not refused');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: failures from source A do not block the right password of source B', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx, { trustProxy: true });
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    for (let i = 0; i < 5; i++)
+      assert.strictEqual((await attempt(srv, clientId, pk, 'FAKE-wrong', '198.51.100.1')).status, 401);
+    const a = await attempt(srv, clientId, pk, PASSWORD, '198.51.100.1');
+    assert.strictEqual(a.status, 429, 'source A is locked, even with the right password');
+    const b = await attempt(srv, clientId, pk, PASSWORD, '198.51.100.2');
+    assert.strictEqual(b.status, 302, 'source B is not');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: the wait of a source grows with every further failure', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx, { trustProxy: true });
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    const src = '198.51.100.7';
+    const waits = [];
+    for (let i = 0; i < 5; i++) await attempt(srv, clientId, pk, 'FAKE-wrong', src);
+    for (let round = 0; round < 3; round++) {
+      const probe = await attempt(srv, clientId, pk, PASSWORD, src);
+      assert.strictEqual(probe.status, 429);
+      const ra = Number(probe.headers['retry-after']);
+      waits.push(ra);
+      srv.clock.t += ra * 1000 + 1000;
+      assert.strictEqual((await attempt(srv, clientId, pk, 'FAKE-wrong', src)).status, 401, 'the wait ended');
+    }
+    assert.ok(waits[0] < waits[1] && waits[1] < waits[2], 'waits grow: ' + waits.join(','));
+    assert.ok(waits[2] <= 3600, 'and stay capped');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: a forged X-Forwarded-For never changes the source', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx, { trustProxy: true });
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    // The proxy-set entry is not an address: the source stays the peer, whatever the client invents.
+    const junk = ['FAKE-forged-1', 'FAKE-forged-2', 'FAKE-forged-3', ' ', '203.0.113.9,'];
+    for (const j of junk) assert.strictEqual((await attempt(srv, clientId, pk, 'FAKE-wrong', j)).status, 401);
+    const spoof = await attempt(srv, clientId, pk, PASSWORD, 'FAKE-forged-5');
+    assert.strictEqual(spoof.status, 429, 'invented values share the peer address and its lock');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: a multi-hop X-Forwarded-For resolves to the entry the trusted proxy added', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx, { trustProxy: true });
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    for (let i = 0; i < 5; i++)
+      await attempt(srv, clientId, pk, 'FAKE-wrong', '198.51.100.' + (100 + i) + ', 203.0.113.50');
+    const same = await attempt(srv, clientId, pk, PASSWORD, '198.51.100.200, 203.0.113.50');
+    assert.strictEqual(same.status, 429, 'the client-sent part does not matter: same proxy-added entry, same source');
+    const other = await attempt(srv, clientId, pk, PASSWORD, '203.0.113.50, 203.0.113.51');
+    assert.strictEqual(other.status, 302, 'a different proxy-added entry is a different source');
+    // Two header lines are joined; the proxy line is the last one.
+    for (let i = 0; i < 5; i++)
+      await req(srv, 'POST', '/authorize', {
+        headers: { 'X-Forwarded-For': ['198.51.100.' + (110 + i), '203.0.113.60'] },
+        form: authorizeForm(clientId, pk, 'FAKE-wrong'),
+      });
+    const lines = await req(srv, 'POST', '/authorize', {
+      headers: { 'X-Forwarded-For': ['198.51.100.230', '203.0.113.60'] },
+      form: authorizeForm(clientId, pk, PASSWORD),
+    });
+    assert.strictEqual(lines.status, 429);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: without the trusted proxy the source is the peer address', async function () {
+  assert.strictEqual(_mcphttp.sourceOf('127.0.0.1', '203.0.113.9', false), '127.0.0.1');
+  assert.strictEqual(_mcphttp.sourceOf('::1', '203.0.113.9, 203.0.113.10', false), '::1');
+  assert.strictEqual(_mcphttp.sourceOf('203.0.113.77', '198.51.100.1', true), '203.0.113.77', 'peer is not the proxy');
+  assert.strictEqual(_mcphttp.sourceOf('127.0.0.1', '198.51.100.1, 203.0.113.10', true), '203.0.113.10');
+  assert.strictEqual(_mcphttp.sourceOf('::ffff:127.0.0.1', '2001:db8::1', true), '2001:db8::1');
+  assert.strictEqual(_mcphttp.sourceOf('127.0.0.1', undefined, true), '127.0.0.1', 'no header, peer');
+  assert.strictEqual(_mcphttp.sourceOf('127.0.0.1', 'not-an-address', true), '127.0.0.1');
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    for (let i = 0; i < 5; i++) await attempt(srv, clientId, pk, 'FAKE-wrong', '203.0.113.' + (i + 1));
+    assert.strictEqual((await attempt(srv, clientId, pk, PASSWORD, '203.0.113.99')).status, 429);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: redactResponse masks every string of an error, data included', function () {
+  const FAKE = 'FAKE-EXAMPLE-0001';
+  const r = _mcphttp.redactResponse({
+    jsonrpc: '2.0',
+    id: 1,
+    error: {
+      code: -32603,
+      message: 'boom Bearer ' + FAKE,
+      data: { detail: 'Authorization: Bearer ' + FAKE, list: ['x Bearer ' + FAKE, { deep: 'Bearer ' + FAKE }] },
+    },
+  });
+  assert.ok(JSON.stringify(r).indexOf(FAKE) === -1, JSON.stringify(r));
+  assert.strictEqual(r.error.code, -32603);
+});
+
+test('mcp-http: an error message that echoes a secret-shaped tool name is masked on the wire', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const { tokens } = await login(srv);
+    const sid = (await mcpInit(srv, tokens.access_token)).headers['mcp-session-id'];
+    const c = await mcpCall(srv, tokens.access_token, sid, {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'Bearer FAKE-EXAMPLE-0002', arguments: {} },
+    });
+    assert.strictEqual(c.json.error.code, -32602);
+    assert.ok(c.text.indexOf('FAKE-EXAMPLE-0002') === -1, c.text);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: --public-url http://[::1]:PORT works like 127.0.0.1', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx, { publicUrl: 'http://[::1]:9999' });
+  try {
+    const r = await req(srv, 'POST', '/register', {
+      headers: { Host: '[::1]:9999', Origin: 'http://[::1]:9999' },
+      json: { client_name: 'FAKE-browser', redirect_uris: [REDIRECT] },
+    });
+    assert.strictEqual(r.status, 201, r.text);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: a redirect_uri with a bare # or any fragment is refused at registration', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    for (const bad of ['https://example.com/cb#', 'https://example.com/cb#frag', 'http://127.0.0.1:9/cb#']) {
+      const r = await req(srv, 'POST', '/register', { json: { redirect_uris: [bad] } });
+      assert.strictEqual(r.status, 400, bad);
+      assert.strictEqual(r.json.error, 'invalid_redirect_uri');
+    }
+    assert.strictEqual(_mcphttp.validRedirectUri('https://example.com/cb#'), false);
+    assert.strictEqual(_mcphttp.validRedirectUri('http://[::1]:9/cb'), true);
+    const ok = await req(srv, 'POST', '/register', { json: { redirect_uris: ['https://example.com/cb'] } });
+    assert.strictEqual(ok.status, 201);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: an empty --tools fails closed to readonly on stdio, like over HTTP', function () {
+  const ctx = mkctx();
+  const want = Array.from(readonlySet()).sort();
+  const listOver = function (args) {
+    const r = _child_process.spawnSync(process.execPath, [BIN, 'mcp'].concat(args), {
+      encoding: 'utf8',
+      env: cliEnv(ctx),
+      input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n',
+      timeout: 30000,
+    });
+    assert.strictEqual(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout.trim().split('\n')[0])
+      .result.tools.map(function (t) {
+        return t.name;
+      })
+      .sort();
+  };
+  assert.deepStrictEqual(listOver(['--tools', '']), want, 'empty value');
+  assert.deepStrictEqual(listOver(['--tools']), want, 'no value');
+  assert.strictEqual(listOver([]).length, _mcp.TOOLS.length, 'without the flag stdio is unchanged');
+});
+
+test('mcp-http: the HTTP server treats an empty --tools as readonly too', function () {
+  const ctx = mkctx();
+  _mcpauth.setPassword(ctx, PASSWORD);
+  const r = _child_process.spawnSync(process.execPath, [BIN, 'mcp', '--http', '--port', '0', '--tools', ''], {
+    encoding: 'utf8',
+    env: cliEnv(ctx),
+    timeout: 5000,
+    killSignal: 'SIGTERM',
+  });
+  // The server runs until it is stopped: the timeout stops it. The banner names the resolved set.
+  assert.match(r.stderr, new RegExp('tools: ' + readonlySet().size + ' \\(readonly\\)'));
+});
+
+test('mcp-http: PKCE plain and a wrong-length verifier are refused', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    const form = authorizeForm(clientId, pk, PASSWORD);
+    form.code_challenge_method = 'plain';
+    const plain = await req(srv, 'POST', '/authorize', { form: form });
+    assert.strictEqual(plain.status, 302);
+    const loc = new URL(plain.headers.location);
+    assert.strictEqual(loc.searchParams.get('error'), 'invalid_request');
+    assert.ok(!loc.searchParams.get('code'));
+    const short = authorizeForm(clientId, pk, PASSWORD);
+    short.code_challenge = pk.challenge.slice(0, 42);
+    const sh = await req(srv, 'POST', '/authorize', { form: short });
+    assert.strictEqual(new URL(sh.headers.location).searchParams.get('error'), 'invalid_request');
+
+    for (const verifier of [pk.verifier.slice(0, 42), pk.verifier + 'a'.repeat(86), pk.challenge, '']) {
+      const code = await getCode(srv, clientId, pk);
+      const t = await req(srv, 'POST', '/token', tokenForm(code, clientId, pk, { code_verifier: verifier }));
+      assert.strictEqual(t.status, 400, 'verifier length ' + verifier.length);
+      assert.strictEqual(t.json.error, 'invalid_grant');
+    }
+    const code = await getCode(srv, clientId, pk);
+    assert.strictEqual((await req(srv, 'POST', '/token', tokenForm(code, clientId, pk))).status, 200);
+    assert.strictEqual(_mcpauth.pkceOk('a'.repeat(42), 'x'), false);
+    assert.strictEqual(_mcpauth.pkceOk('a'.repeat(129), 'x'), false);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: /token refuses a redirect_uri that differs from the one the code was issued for', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    const code = await getCode(srv, clientId, pk);
+    const bad = await req(srv, 'POST', '/token', tokenForm(code, clientId, pk, { redirect_uri: REDIRECT + 'x' }));
+    assert.strictEqual(bad.status, 400);
+    assert.strictEqual(bad.json.error, 'invalid_grant');
+    const again = await req(srv, 'POST', '/token', tokenForm(code, clientId, pk));
+    assert.strictEqual(again.status, 400, 'the code is spent by the failed exchange');
+    const noUri = await req(
+      srv,
+      'POST',
+      '/token',
+      tokenForm(await getCode(srv, clientId, pk), clientId, pk, { redirect_uri: '' }),
+    );
+    assert.strictEqual(noUri.status, 400);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: revoking a refresh token directly ends its whole family and leaves other logins alone', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const a = await login(srv);
+    const b = await login(srv);
+    assert.strictEqual((await mcpInit(srv, a.tokens.access_token)).status, 200);
+    const rev = await req(srv, 'POST', '/revoke', { form: { token: a.tokens.refresh_token } });
+    assert.strictEqual(rev.status, 200);
+    assert.strictEqual((await mcpInit(srv, a.tokens.access_token)).status, 401, 'its access token died with it');
+    const ref = await req(srv, 'POST', '/token', {
+      form: { grant_type: 'refresh_token', refresh_token: a.tokens.refresh_token, client_id: a.clientId },
+    });
+    assert.strictEqual(ref.status, 400);
+    assert.strictEqual((await mcpInit(srv, b.tokens.access_token)).status, 200, 'another login is untouched');
+    const unknown = await req(srv, 'POST', '/revoke', { form: { token: 'kfr_FAKE-unknown' } });
+    assert.strictEqual(unknown.status, 200, 'RFC 7009: unknown tokens answer 200 too');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: hidden tools stay hidden under an alias or another case, and tools/list agrees with tools/call', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const { tokens } = await login(srv);
+    const sid = (await mcpInit(srv, tokens.access_token)).headers['mcp-session-id'];
+    const call = function (id, name) {
+      return mcpCall(srv, tokens.access_token, sid, {
+        jsonrpc: '2.0',
+        id: id,
+        method: 'tools/call',
+        params: { name: name, arguments: { confirm: true } },
+      });
+    };
+    const listed = (
+      await mcpCall(srv, tokens.access_token, sid, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
+    ).json.result.tools.map(function (t) {
+      return t.name;
+    });
+    assert.deepStrictEqual(
+      listed,
+      _mcp.TOOLS.map(function (t) {
+        return t.name;
+      }).filter(function (n) {
+        return readonlySet().has(n);
+      }),
+    );
+    let id = 100;
+    for (const alias of [
+      'KEYFLIP_SWITCH',
+      'Keyflip_Switch',
+      ' keyflip_switch',
+      'keyflip_switch ',
+      'keyflip_switch\u0000',
+      'keyflip-switch',
+      'keyflip_chains\n',
+      'KEYFLIP_CHAINS',
+      'keyflip_switch/../keyflip_status',
+    ]) {
+      const c = await call(id++, alias);
+      assert.strictEqual(c.json.error && c.json.error.code, -32602, JSON.stringify(alias));
+    }
+    for (const t of _mcp.TOOLS) {
+      if (listed.indexOf(t.name) !== -1) continue;
+      const c = await call(id++, t.name);
+      assert.ok(c.json.error && c.json.error.code === -32602, 'hidden tool answered: ' + t.name);
+      assert.strictEqual(c.json.error.message, 'unknown tool: ' + t.name);
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: a missing Origin is allowed and Origin null is refused', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const none = await req(srv, 'POST', '/register', { json: { redirect_uris: [REDIRECT] } });
+    assert.strictEqual(none.status, 201, 'non-browser clients send no Origin');
+    for (const o of ['null', 'NULL', '', 'http://evil.example']) {
+      const r = await req(srv, 'POST', '/register', { headers: { Origin: o }, json: { redirect_uris: [REDIRECT] } });
+      assert.strictEqual(r.status, 403, 'Origin ' + JSON.stringify(o));
+    }
+    const good = await req(srv, 'POST', '/register', {
+      headers: { Origin: 'http://127.0.0.1:' + srv.port },
+      json: { redirect_uris: [REDIRECT] },
+    });
+    assert.strictEqual(good.status, 201);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: the audit log, error responses and SSE frames hold no access or refresh token', async function () {
+  const ctx = mkctx();
+  logmod.init(ctx.configDir, false);
+  const srv = await startServer(ctx);
+  const seen = [];
+  try {
+    const a = await login(srv);
+    const sid = (await mcpInit(srv, a.tokens.access_token)).headers['mcp-session-id'];
+    const secrets = [a.tokens.access_token, a.tokens.refresh_token, PASSWORD];
+    const note = function (r) {
+      seen.push(r.text);
+      return r;
+    };
+    note(
+      await req(srv, 'POST', '/mcp', {
+        headers: {
+          Authorization: 'Bearer ' + a.tokens.access_token,
+          Accept: 'text/event-stream',
+          'Mcp-Session-Id': sid,
+        },
+        json: { jsonrpc: '2.0', id: 3, method: 'ping' },
+      }),
+    );
+    note(
+      await req(srv, 'POST', '/mcp', {
+        headers: {
+          Authorization: 'Bearer ' + a.tokens.access_token,
+          Accept: 'text/event-stream',
+          'Mcp-Session-Id': sid,
+        },
+        json: { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'keyflip_nope', arguments: {} } },
+      }),
+    );
+    note(
+      await req(srv, 'POST', '/mcp', { headers: { Authorization: 'Bearer ' + a.tokens.access_token + 'x' }, json: {} }),
+    );
+    note(
+      await req(srv, 'POST', '/mcp', { headers: { Authorization: 'Bearer ' + a.tokens.access_token }, body: '{bad' }),
+    );
+    note(
+      await req(srv, 'POST', '/token', {
+        form: { grant_type: 'refresh_token', refresh_token: a.tokens.refresh_token + 'x', client_id: a.clientId },
+      }),
+    );
+    note(await req(srv, 'POST', '/authorize', { form: authorizeForm(a.clientId, pkcePair(), 'FAKE-wrong') }));
+    const rotated = await req(srv, 'POST', '/token', {
+      form: { grant_type: 'refresh_token', refresh_token: a.tokens.refresh_token, client_id: a.clientId },
+    });
+    secrets.push(rotated.json.access_token, rotated.json.refresh_token);
+    note(
+      await req(srv, 'POST', '/token', {
+        form: { grant_type: 'refresh_token', refresh_token: a.tokens.refresh_token, client_id: a.clientId },
+      }),
+    );
+    note(await req(srv, 'POST', '/revoke', { form: { token: rotated.json.refresh_token } }));
+    note(
+      await req(srv, 'POST', '/mcp', { headers: { Authorization: 'Bearer ' + rotated.json.access_token }, json: {} }),
+    );
+    const log = fs.readFileSync(path.join(ctx.configDir, 'logs', 'keyflip.log'), 'utf8');
+    const wire = seen.join('\n');
+    secrets.forEach(function (s) {
+      assert.ok(wire.indexOf(s) === -1, 'a secret is on the wire in an error or SSE frame');
+      assert.ok(log.indexOf(s) === -1, 'a secret is in the audit log');
+    });
+    assert.match(log, /mcp-http call client=/);
+  } finally {
+    await srv.close();
+    logmod.init(null, false);
+  }
+});
+
+test('mcp-http: the denylist covers every readonly tool that names a file, directory, URL or key in its input', function () {
+  // A readonly tool whose input names a place on this machine, a URL, a passphrase or a key can be made
+  // to read it for a remote caller: it must be on the denylist, or be listed here with the reason it is
+  // only a filter or a name (reviewed by hand, round 2).
+  const SUSPECT =
+    /(^|_)(file|files|path|projectpath|dir|directory|folder|url|uri|endpoint|passphrase|password|secret|token|apikey|key|keyfile)(_|$)/i;
+  const FILTERS = {
+    keyflip_conv_writes: { path: 'a path FRAGMENT matched against the recorded writes, not opened' },
+    keyflip_proxy_explain: { path: 'a hypothetical request path, never opened' },
+    keyflip_config_get: { key: 'a config key name; values are the same as config_list' },
+    keyflip_memory: { key: 'a memory entry name inside keyflip state' },
+  };
+  const ro = readonlySet();
+  const used = new Set();
+  _mcp.TOOLS.forEach(function (t) {
+    if (!_mcpexpose.isReadOnly(t) || !ro.has(t.name)) return;
+    const props = Object.keys((t.inputSchema && t.inputSchema.properties) || {});
+    props.forEach(function (p) {
+      if (!SUSPECT.test(p.replace(/([a-z])([A-Z])/g, '$1_$2'))) return;
+      const why = FILTERS[t.name] && FILTERS[t.name][p];
+      if (why) used.add(t.name + '.' + p);
+      assert.ok(
+        why,
+        'exposed readonly tool ' + t.name + ' takes "' + p + '": add it to the denylist, or review it as a filter',
+      );
+    });
+  });
+  Object.keys(FILTERS).forEach(function (n) {
+    Object.keys(FILTERS[n]).forEach(function (p) {
+      assert.ok(used.has(n + '.' + p), 'stale review entry ' + n + '.' + p);
+    });
+  });
+});
+
+test('mcp-http: an exact denylisted tool name is exposed with a warning, and a prototype key is not a denylist hit', function () {
+  const r = _mcpexpose.resolve(_mcp.TOOLS, 'readonly,keyflip_chains,keyflip_status');
+  assert.ok(r.names.has('keyflip_chains'), 'the documented escape hatch stays');
+  assert.strictEqual(r.warnings.length, 1);
+  assert.match(r.warnings[0], /keyflip_chains/);
+  assert.deepStrictEqual(_mcpexpose.resolve(_mcp.TOOLS, 'readonly').warnings, []);
+  assert.deepStrictEqual(_mcpexpose.resolve(_mcp.TOOLS, 'all').warnings, []);
+  assert.deepStrictEqual(
+    _mcpexpose.resolve(_mcp.TOOLS, 'keyflip_switch').warnings,
+    [],
+    'a mutating tool is not denylisted',
+  );
+  const synthetic = ['toString', 'constructor', '__proto__', 'hasOwnProperty'].map(function (n) {
+    return { name: n, annotations: { readOnlyHint: true } };
+  });
+  assert.deepStrictEqual(Array.from(_mcpexpose.resolve(synthetic, 'readonly').names).sort(), [
+    '__proto__',
+    'constructor',
+    'hasOwnProperty',
+    'toString',
+  ]);
+  assert.strictEqual(_mcpexpose.resolve(synthetic, 'all').names.size, 4);
+});
+
+test('mcp-http: the CLI prints the denylist warning to stderr for http and stdio', function () {
+  const ctx = mkctx();
+  const http_ = _child_process.spawnSync(
+    process.execPath,
+    [BIN, 'mcp', '--http', '--port', '0', '--tools', 'keyflip_chains'],
+    {
+      encoding: 'utf8',
+      env: cliEnv(ctx),
+      timeout: 20000,
+    },
+  );
+  assert.match(http_.stderr, /warning:.*keyflip_chains/);
+  const stdio = _child_process.spawnSync(process.execPath, [BIN, 'mcp', '--tools', 'keyflip_chains'], {
+    encoding: 'utf8',
+    env: cliEnv(ctx),
+    input: '',
+    timeout: 20000,
+  });
+  assert.match(stdio.stderr, /warning:.*keyflip_chains/);
+  assert.strictEqual(stdio.stdout, '', 'stdout stays the protocol channel');
+});
+
+test('mcp-http: the login password is stored with scrypt N=2^17, and a hash made with 2^15 still verifies', async function () {
+  const ctx = mkctx();
+  _mcpauth.setPassword(ctx, PASSWORD);
+  const a = JSON.parse(fs.readFileSync(_mcpauth.authPath(ctx), 'utf8'));
+  assert.strictEqual(a.password.N, 1 << 17);
+  assert.strictEqual(await _mcpauth.verifyPassword(ctx, PASSWORD), true);
+  assert.strictEqual(await _mcpauth.verifyPassword(ctx, PASSWORD + 'x'), false);
+  const salt = crypto.randomBytes(16);
+  const old = crypto.scryptSync(PASSWORD, salt, 32, { N: 1 << 15, r: 8, p: 1, maxmem: 128 * (1 << 15) * 8 * 2 });
+  a.password = { alg: 'scrypt', N: 1 << 15, r: 8, p: 1, salt: salt.toString('base64'), hash: old.toString('base64') };
+  fs.writeFileSync(_mcpauth.authPath(ctx), JSON.stringify(a), { mode: 0o600 });
+  assert.strictEqual(await _mcpauth.verifyPassword(ctx, PASSWORD), true, 'a stored hash keeps its own cost');
+});
+
+test('mcp-http: a static token with a damaged stored hash never authenticates and never throws', function () {
+  const ctx = mkctx();
+  _mcpauth.setPassword(ctx, PASSWORD);
+  const t = _mcpauth.newStaticToken(ctx, 'FAKE-laptop');
+  const store = _mcpauth.createStore(ctx, {});
+  assert.deepStrictEqual(store.authenticate(t.token), { kind: 'static', clientId: 'static:' + t.id });
+  assert.strictEqual(store.authenticate(t.token + 'x'), null);
+  const a = JSON.parse(fs.readFileSync(_mcpauth.authPath(ctx), 'utf8'));
+  a.tokens.push({ id: 'bad1', hash: 42 }, { id: 'bad2', hash: 'abc' }, { id: 'bad3' });
+  fs.writeFileSync(_mcpauth.authPath(ctx), JSON.stringify(a), { mode: 0o600 });
+  assert.strictEqual(createStoreAuth(ctx, 'kfs_FAKE-nothing'), null);
+  assert.ok(createStoreAuth(ctx, t.token), 'the good token still works next to the damaged entries');
+});
+function createStoreAuth(ctx, token) {
+  return _mcpauth.createStore(ctx, {}).authenticate(token);
+}
+
+test('mcp-http: spent refresh tokens are pruned oldest first by timestamp, not by key order', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const a = await login(srv);
+    const file = _mcpauth.oauthPath(ctx);
+    const o = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const spent = {};
+    const base = srv.clock.t - 1000 * 1000;
+    spent['f'.repeat(64)] = { family: 'FAKE-newest', at: base + 900 * 1000 }; // first key, newest
+    spent['e'.repeat(64)] = { family: 'FAKE-oldest', at: base + 1 }; // in the middle, oldest
+    for (let i = 0; i < 498; i++)
+      spent['a' + String(i).padStart(63, '0')] = { family: 'FAKE-f' + i, at: base + 1000 + i };
+    o.spent = spent;
+    fs.writeFileSync(file, JSON.stringify(o), { mode: 0o600 });
+    const ref = await req(srv, 'POST', '/token', {
+      form: { grant_type: 'refresh_token', refresh_token: a.tokens.refresh_token, client_id: a.clientId },
+    });
+    assert.strictEqual(ref.status, 200, ref.text);
+    const after = JSON.parse(fs.readFileSync(file, 'utf8')).spent;
+    assert.strictEqual(Object.keys(after).length, 500);
+    assert.ok(after['f'.repeat(64)], 'the newest entry survives although its key is first');
+    assert.ok(!after['e'.repeat(64)], 'the oldest entry by timestamp is the one dropped');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: replaying a refresh token spent under the old on-disk format still revokes its family', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const a = await login(srv);
+    const r1 = await req(srv, 'POST', '/token', {
+      form: { grant_type: 'refresh_token', refresh_token: a.tokens.refresh_token, client_id: a.clientId },
+    });
+    assert.strictEqual(r1.status, 200);
+    const file = _mcpauth.oauthPath(ctx);
+    const o = JSON.parse(fs.readFileSync(file, 'utf8'));
+    Object.keys(o.spent).forEach(function (k) {
+      o.spent[k] = typeof o.spent[k] === 'string' ? o.spent[k] : o.spent[k].family;
+    });
+    fs.writeFileSync(file, JSON.stringify(o), { mode: 0o600 });
+    const replay = await req(srv, 'POST', '/token', {
+      form: { grant_type: 'refresh_token', refresh_token: a.tokens.refresh_token, client_id: a.clientId },
+    });
+    assert.strictEqual(replay.status, 400);
+    assert.strictEqual((await mcpInit(srv, r1.json.access_token)).status, 401, 'the family is revoked');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: docs describe the per-source lockout and the trusted-proxy rule', function () {
+  const doc = fs.readFileSync(path.join(__dirname, '..', 'docs', 'REMOTE-MCP.md'), 'utf8');
+  assert.ok(!/lock the\s+login page for everyone/.test(doc), 'the global lock is gone from the doc');
+  assert.match(doc, /per (client )?source/i);
+  assert.match(doc, /--trust-proxy/);
+  Object.keys(_mcpexpose.DENYLIST).forEach(function (name) {
+    assert.ok(doc.indexOf('| `' + name + '` |') !== -1, 'missing from the doc: ' + name);
+  });
 });

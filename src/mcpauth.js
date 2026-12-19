@@ -22,8 +22,13 @@ const ACCESS_TTL_MS = 60 * 60 * 1000; // 1 h
 const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days, rotated on every use
 const CODE_TTL_MS = 60 * 1000;
 const MIN_PASSWORD = 12;
-const SCRYPT = { N: 1 << 15, r: 8, p: 1, keylen: 32 };
+// N=2^17 (128 MiB, about 0.2 s here) is the OWASP minimum for scrypt. The login is rare and online guesses
+// are limited by the per-source lockout and the 2-at-once cap, so the cost is paid by the owner only a
+// few times. A stored hash keeps the N it was made with (verifyPassword reads it back), so a password set
+// before this change still works until the next `keyflip mcp passwd`.
+const SCRYPT = { N: 1 << 17, r: 8, p: 1, keylen: 32 };
 const MAX_CLIENTS = 50;
+const MAX_SPENT = 500;
 
 function dir(ctx) {
   return path.join(ctx.configDir, DIR);
@@ -58,6 +63,11 @@ function sha256hex(s) {
 }
 function randomToken(prefix) {
   return prefix + crypto.randomBytes(32).toString('base64url');
+}
+// Constant-time equality of two stored hex digests (anything that is not a string of equal length is no match).
+function hashEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
 function safeEqual(a, b) {
   const x = crypto.createHash('sha256').update(String(a)).digest();
@@ -285,6 +295,25 @@ function createStore(ctx, opts) {
     return { access_token: at, token_type: 'Bearer', expires_in: Math.floor(accessTtl / 1000), refresh_token: rt };
   }
 
+  // A spent entry is { family, at }; older files hold the bare family string (counted as the oldest).
+  function spentFamily(v) {
+    return typeof v === 'string' ? v : v && typeof v.family === 'string' ? v.family : null;
+  }
+  function spentAt(v) {
+    return v && typeof v === 'object' && typeof v.at === 'number' ? v.at : 0;
+  }
+  // Keep the newest MAX_SPENT entries: drop the oldest by timestamp, never by object key order.
+  function pruneSpent(o) {
+    const keys = Object.keys(o.spent);
+    if (keys.length <= MAX_SPENT) return;
+    keys.sort(function (x, y) {
+      return spentAt(o.spent[x]) - spentAt(o.spent[y]);
+    });
+    keys.slice(0, keys.length - MAX_SPENT).forEach(function (k) {
+      delete o.spent[k];
+    });
+  }
+
   function revokeFamily(o, fam) {
     ['access', 'refresh'].forEach(function (kind) {
       Object.keys(o[kind]).forEach(function (k) {
@@ -300,7 +329,7 @@ function createStore(ctx, opts) {
     const k = sha256hex(rt || '');
     const r = o.refresh[k];
     if (!r) {
-      const spentFam = o.spent && o.spent[k];
+      const spentFam = spentFamily(o.spent[k]);
       if (spentFam) {
         revokeFamily(o, spentFam);
         saveO(o);
@@ -308,9 +337,8 @@ function createStore(ctx, opts) {
       return null;
     }
     delete o.refresh[k];
-    o.spent[k] = r.family;
-    const spentKeys = Object.keys(o.spent);
-    if (spentKeys.length > 500) delete o.spent[spentKeys[0]];
+    o.spent[k] = { family: r.family, at: now() };
+    pruneSpent(o);
     if (r.exp <= now() || r.clientId !== clientId || r.epoch !== auth().epoch) {
       saveO(o);
       return null;
@@ -335,7 +363,7 @@ function createStore(ctx, opts) {
     const k = sha256hex(bearer);
     if (bearer.indexOf('kfs_') === 0) {
       const t = auth().tokens.filter(function (x) {
-        return x.hash === k;
+        return hashEqual(x.hash, k);
       })[0];
       return t ? { kind: 'static', clientId: 'static:' + t.id } : null;
     }
