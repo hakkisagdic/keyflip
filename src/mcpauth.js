@@ -64,10 +64,15 @@ function sha256hex(s) {
 function randomToken(prefix) {
   return prefix + crypto.randomBytes(32).toString('base64url');
 }
-// Constant-time equality of two stored hex digests (anything that is not a string of equal length is no match).
+// Constant-time equality of two stored hex digests (anything that is not a string of equal byte length is no
+// match). The byte lengths are compared, not the string lengths: a damaged entry with a multi-byte character has
+// as many characters as a digest but more bytes, and timingSafeEqual throws a RangeError on unequal buffers.
 function hashEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  if (x.length !== y.length) return false;
+  return crypto.timingSafeEqual(x, y);
 }
 function safeEqual(a, b) {
   const x = crypto.createHash('sha256').update(String(a)).digest();

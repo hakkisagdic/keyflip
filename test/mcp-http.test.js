@@ -1346,3 +1346,218 @@ test('mcp-http: docs describe the per-source lockout and the trusted-proxy rule'
     assert.ok(doc.indexOf('| `' + name + '` |') !== -1, 'missing from the doc: ' + name);
   });
 });
+
+// ---- fix round 3: the --flag=value form, hashEqual bytes, bounded guard, LRU sessions, log fields, timeout ----
+
+function stdioToolsOver(ctx, args) {
+  const r = _child_process.spawnSync(process.execPath, [BIN, 'mcp'].concat(args), {
+    encoding: 'utf8',
+    env: cliEnv(ctx),
+    input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n',
+    timeout: 30000,
+  });
+  assert.strictEqual(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout.trim().split('\n')[0])
+    .result.tools.map(function (t) {
+      return t.name;
+    })
+    .sort();
+}
+
+function httpBanner(ctx, args) {
+  _mcpauth.setPassword(ctx, PASSWORD);
+  // The server runs until it is stopped: the timeout stops it. The banner on stderr names what it resolved.
+  return _child_process.spawnSync(process.execPath, [BIN, 'mcp', '--http'].concat(args), {
+    encoding: 'utf8',
+    env: cliEnv(ctx),
+    timeout: 5000,
+    killSignal: 'SIGTERM',
+  });
+}
+
+test('mcp-http: stdio --tools=readonly exposes only the readonly set', function () {
+  const ctx = mkctx();
+  assert.deepStrictEqual(stdioToolsOver(ctx, ['--tools=readonly']), Array.from(readonlySet()).sort());
+});
+
+test('mcp-http: stdio --tools= (empty) is readonly, never every tool', function () {
+  const ctx = mkctx();
+  assert.deepStrictEqual(stdioToolsOver(ctx, ['--tools=']), Array.from(readonlySet()).sort());
+});
+
+test('mcp-http: HTTP --tools=all is honoured, not silently readonly', function () {
+  const ctx = mkctx();
+  const all = _mcpexpose.resolve(_mcp.TOOLS, 'all').names.size;
+  assert.notStrictEqual(all, readonlySet().size);
+  const r = httpBanner(ctx, ['--port=0', '--tools=all']);
+  assert.match(r.stderr, new RegExp('tools: ' + all + ' \\(all\\)'), r.stderr);
+});
+
+test('mcp-http: --public-url=URL works like --public-url URL', function () {
+  const ctx = mkctx();
+  const r = httpBanner(ctx, ['--port', '0', '--public-url=https://FAKE-host.example.test']);
+  assert.match(r.stderr, /resource https:\/\/fake-host\.example\.test\/mcp/i, r.stderr);
+});
+
+test('mcp-http: a switch or unknown flag in --flag=value form is refused, never ignored', function () {
+  const ctx = mkctx();
+  _mcpauth.setPassword(ctx, PASSWORD);
+  [
+    ['--http=1'],
+    ['--http', '--port', '0', '--trust-proxy=yes'],
+    ['--http', '--port=', '--tools', 'readonly'],
+    ['--toolz=all'],
+  ].forEach(function (args) {
+    const r = _child_process.spawnSync(process.execPath, [BIN, 'mcp'].concat(args), {
+      encoding: 'utf8',
+      env: cliEnv(ctx),
+      input: '',
+      timeout: 5000,
+      killSignal: 'SIGTERM',
+    });
+    assert.strictEqual(r.status, 2, args.join(' ') + ': ' + r.stderr);
+    assert.match(r.stderr, /--(http|trust-proxy|port|toolz)/, args.join(' '));
+    assert.strictEqual(r.stdout, '', 'no server answered: ' + args.join(' '));
+  });
+});
+
+test('mcp-http: token new --name=LABEL keeps the label', function () {
+  const ctx = mkctx();
+  const made = _child_process.spawnSync(
+    process.execPath,
+    [BIN, '--json', 'mcp', 'token', 'new', '--name=FAKE-laptop'],
+    {
+      encoding: 'utf8',
+      env: cliEnv(ctx),
+      timeout: 20000,
+    },
+  );
+  assert.strictEqual(made.status, 0, made.stderr);
+  assert.deepStrictEqual(
+    _mcpauth.listStaticTokens(ctx).map(function (t) {
+      return t.name;
+    }),
+    ['FAKE-laptop'],
+  );
+});
+
+test('mcp-http: a stored hash with a multi-byte character gives no match, not a RangeError', function () {
+  const ctx = mkctx();
+  _mcpauth.setPassword(ctx, PASSWORD);
+  const t = _mcpauth.newStaticToken(ctx, 'FAKE-laptop');
+  const a = JSON.parse(fs.readFileSync(_mcpauth.authPath(ctx), 'utf8'));
+  // As many characters as a sha256 hex digest (64), but 65 bytes.
+  a.tokens.unshift({ id: 'bad-mb', hash: 'é' + 'a'.repeat(63) });
+  fs.writeFileSync(_mcpauth.authPath(ctx), JSON.stringify(a), { mode: 0o600 });
+  assert.strictEqual(createStoreAuth(ctx, 'kfs_FAKE-nothing'), null);
+  assert.ok(createStoreAuth(ctx, t.token), 'the good token still works next to the damaged entry');
+});
+
+test('mcp-http: the global failure record stays bounded under a distributed burst, and slow() is unchanged', function () {
+  let t = 1000;
+  const g = _mcphttp.createGuard(function () {
+    return t;
+  });
+  for (let i = 0; i < 20000; i++) g.fail('10.' + ((i >> 16) & 255) + '.' + ((i >> 8) & 255) + '.' + (i & 255));
+  const s = g.sizes();
+  assert.ok(s.globalFails <= 30, 'global failures kept: ' + s.globalFails);
+  assert.ok(s.sources <= 10000, 'sources kept: ' + s.sources);
+  assert.strictEqual(g.slow(), 5000, 'the delay is at its cap');
+  t += 15 * 60 * 1000 + 1;
+  assert.strictEqual(g.slow(), 0, 'the slowdown still ends with the window');
+  assert.strictEqual(g.sizes().globalFails, 0);
+});
+
+test('mcp-http: at the session cap the least recently used session is dropped, not an active one', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const tok = _mcpauth.newStaticToken(ctx, 'FAKE-cli').token;
+    const sids = [];
+    for (let i = 0; i < 200; i++) {
+      const r = await mcpInit(srv, tok);
+      assert.strictEqual(r.status, 200, r.text);
+      sids.push(r.headers['mcp-session-id']);
+    }
+    // The first (oldest-created) session is the active one: it is used after all the others exist.
+    const used = await mcpCall(srv, tok, sids[0], { jsonrpc: '2.0', id: 2, method: 'ping' });
+    assert.strictEqual(used.status, 200, used.text);
+    const extra = await mcpInit(srv, tok);
+    assert.strictEqual(extra.status, 200, extra.text);
+    const again = await mcpCall(srv, tok, sids[0], { jsonrpc: '2.0', id: 3, method: 'ping' });
+    assert.strictEqual(again.status, 200, 'the active session survived the burst: ' + again.text);
+    const idle = await mcpCall(srv, tok, sids[1], { jsonrpc: '2.0', id: 4, method: 'ping' });
+    assert.strictEqual(idle.status, 404, 'the least recently used session was dropped');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: a CR or LF in a tool name cannot add a line to the audit log', async function () {
+  const ctx = mkctx();
+  logmod.init(ctx.configDir, false);
+  const srv = await startServer(ctx);
+  try {
+    const tok = _mcpauth.newStaticToken(ctx, 'FAKE-cli').token;
+    const sid = (await mcpInit(srv, tok)).headers['mcp-session-id'];
+    const name = 'keyflip_nope\r\n2026-01-01T00:00:00.000Z FAKE-injected line';
+    const r = await mcpCall(srv, tok, sid, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: name, arguments: {} },
+    });
+    assert.strictEqual(r.status, 200, r.text);
+    const log = fs.readFileSync(path.join(ctx.configDir, 'logs', 'keyflip.log'), 'utf8');
+    log.split('\n').forEach(function (line) {
+      assert.ok(line.indexOf('2026-01-01T00:00:00.000Z FAKE-injected') !== 0, 'an injected line: ' + line);
+      assert.ok(line.indexOf(' ') === -1 && line.indexOf('\r') === -1, 'a raw separator in: ' + line);
+    });
+    assert.match(log, /tool=keyflip_nope\\u000d\\u000a2026-01-01T00:00:00\.000Z FAKE-injected\\u2028line/);
+  } finally {
+    await srv.close();
+    logmod.init(null, false);
+  }
+});
+
+test('mcp-http: one hung tools/call times out and does not block the next call', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx, {
+    callTimeoutMs: 300,
+    handleEnvelope: function (c, parsed, o) {
+      if (parsed && parsed.method === 'tools/call' && parsed.params && parsed.params.name === 'FAKE-hang')
+        return new Promise(function () {});
+      return _mcp.handleEnvelope(c, parsed, o);
+    },
+  });
+  try {
+    const tok = _mcpauth.newStaticToken(ctx, 'FAKE-cli').token;
+    const sid = (await mcpInit(srv, tok)).headers['mcp-session-id'];
+    const t0 = Date.now();
+    const hung = mcpCall(srv, tok, sid, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'FAKE-hang', arguments: {} },
+    });
+    const next = mcpCall(srv, tok, sid, { jsonrpc: '2.0', id: 3, method: 'ping' });
+    const h = await hung;
+    const n = await next;
+    assert.strictEqual(h.status, 200, h.text);
+    assert.ok(h.json.error && /did not finish within/.test(h.json.error.message), 'the hung call times out: ' + h.text);
+    assert.strictEqual(h.json.id, 2);
+    assert.strictEqual(n.status, 200, n.text);
+    assert.ok(n.json.result, 'the next call is answered: ' + n.text);
+    assert.ok(Date.now() - t0 < 10000, 'the endpoint was not blocked');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: docs describe the --flag=value form, the session cap and the call timeout', function () {
+  const doc = fs.readFileSync(path.join(__dirname, '..', 'docs', 'REMOTE-MCP.md'), 'utf8');
+  assert.match(doc, /--tools=all/);
+  assert.match(doc, /never ignored/);
+  assert.match(doc, /least recently/);
+  assert.match(doc, /5 minutes/);
+});

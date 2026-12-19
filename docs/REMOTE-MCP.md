@@ -9,6 +9,11 @@ custom connector) can reach it through a tunnel or reverse proxy you put in fron
 - One endpoint, `/mcp`: `POST` JSON-RPC, answered as `application/json` (or a single `text/event-stream`
   event when the client accepts only a stream). `initialize` returns an `Mcp-Session-Id`; every later
   request must carry it. `DELETE /mcp` ends a session. There is no server-initiated stream (`GET` is 405).
+- At most 200 sessions are kept, and one idle for 24 h ends. Past 200 the session used least recently is
+  dropped, so a burst of `initialize` calls cannot push out a session that is in use.
+- Calls run one at a time, in order, across all sessions (as on stdio: tools change the same accounts and
+  config). A call that has not finished after 5 minutes is answered with an error and the next call runs;
+  the slow call may still finish on the server. One hung call cannot block the endpoint.
 - The JSON-RPC dispatch is the same function the stdio server uses, so answers are identical.
 - It listens on `127.0.0.1` only. A request whose `Host` is not an allowed host, or whose `Origin` (when
   sent) is not an allowed origin, is refused with 403 (DNS-rebinding guard).
@@ -104,8 +109,15 @@ A tool outside the set is missing from `tools/list` and a call to it answers `un
 tool, but the flag with an empty or missing value means `readonly` on both transports (never "everything").
 Naming a denylisted tool exactly prints a `warning:` line on stderr and exposes it.
 
+Every flag that takes a value (`--tools`, `--port`, `--public-url`, `--allow-host`, `--allow-origin`,
+`--name`) also accepts the `--flag=value` form, with the same meaning: `--tools=all` is `--tools all`, and an
+empty `--tools=` is `readonly`. Any other `--flag=value` (a switch such as `--http=1` or `--trust-proxy=yes`,
+an unknown flag, or an empty value for a flag other than `--tools`) is refused with a usage error (exit 2);
+it is never ignored.
+
 Each remote call writes one line to keyflip's action log (`<config dir>/logs/keyflip.log`): time, client id
-and tool name. Arguments are never logged. Logins, failed logins, lockouts, registrations and revocations
+and tool name. Arguments are never logged. Control characters in a logged value (CR, LF, ...) are written
+as `\uXXXX`, so a tool name cannot add a line of its own. Logins, failed logins, lockouts, registrations and revocations
 are logged too.
 
 ### Denylist: read-only tools that `readonly` does not expose

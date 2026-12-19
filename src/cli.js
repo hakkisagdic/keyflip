@@ -4872,11 +4872,41 @@ async function cmdMcpHttp(ctx, rest) {
   });
 }
 
+// `keyflip mcp` flags that take a value. Their `--flag=value` form is split into `--flag value` so it works
+// exactly like the two-word form (an empty `--tools=` is then readonly, as an empty `--tools ''` is).
+const MCP_VALUE_FLAGS = ['--tools', '--port', '--public-url', '--allow-host', '--allow-origin', '--name'];
+// Only `--tools` has a meaning for an empty value; for the rest an empty `--flag=` is a usage error.
+const MCP_EMPTY_OK = ['--tools'];
+
+// -> { rest } with every `--flag=value` split, or { error } for a `--flag=value` that is not honoured
+// (a switch such as --http or --trust-proxy, or an unknown flag). Nothing is ever ignored silently.
+function splitMcpFlags(rest) {
+  const out = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = String(rest[i]);
+    const eq = a.indexOf('=');
+    if (a.indexOf('--') !== 0 || eq === -1) {
+      out.push(rest[i]);
+      continue;
+    }
+    const flag = a.slice(0, eq);
+    const value = a.slice(eq + 1);
+    if (MCP_VALUE_FLAGS.indexOf(flag) === -1)
+      return { error: flag + ' does not take the form ' + flag + '=<value> (keyflip mcp: ' + a + ')' };
+    if (value === '' && MCP_EMPTY_OK.indexOf(flag) === -1) return { error: flag + '= needs a value' };
+    out.push(flag, value);
+  }
+  return { rest: out };
+}
+
 // MCP server (stdio) so agents can inspect/switch accounts themselves; `--http` serves it remotely.
 async function cmdMcp(ctx, rest) {
   if (rest[0] === 'call') {
     return mcp.callFromStdin(ctx);
   }
+  const split = splitMcpFlags(rest);
+  if (split.error) return failUsage(split.error);
+  rest = split.rest;
   if (rest[0] === 'passwd') return cmdMcpPasswd(ctx);
   if (rest[0] === 'token') return cmdMcpToken(ctx, rest.slice(1));
   if (rest.indexOf('--http') !== -1) return cmdMcpHttp(ctx, rest);

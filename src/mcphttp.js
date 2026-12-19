@@ -41,6 +41,13 @@ const GLOBAL_MAX_FAILURES = 20;
 const GLOBAL_SLOW_STEP_MS = 1000;
 const GLOBAL_SLOW_MAX_MS = 5000;
 const MAX_SCRYPT_INFLIGHT = 2;
+// The global window keeps only the newest failures that can still change slow(): past this many the delay is
+// already at its cap, so more entries change nothing. This bounds memory and the work of every attempt.
+const GLOBAL_KEEP = GLOBAL_MAX_FAILURES + Math.ceil(GLOBAL_SLOW_MAX_MS / GLOBAL_SLOW_STEP_MS) - 1;
+const MAX_SOURCES = 10000;
+// A call that has not finished in this time is answered with an error and the queue moves on, so one hung
+// tools/call cannot block the endpoint for every client. The call itself may still be running.
+const CALL_TIMEOUT_MS = 5 * 60 * 1000;
 
 // Socket addresses and URL hostnames: URL.hostname keeps the brackets of an IPv6 literal ("[::1]").
 function isLoopback(addr) {
@@ -68,11 +75,11 @@ function sourceOf(peer, xff, trustProxy) {
 // refused (slow() -> ms to sleep before the password check).
 function createGuard(now) {
   const perIp = new Map(); // source -> { fails, lockedUntil }
+  // Timestamps of the newest failures, oldest first, at most GLOBAL_KEEP: the count of those still in the
+  // window is min(GLOBAL_KEEP, real count), and slow() is the same for both because it is capped there.
   let globalFails = [];
   function recent(t) {
-    globalFails = globalFails.filter(function (x) {
-      return x > t - GLOBAL_WINDOW_MS;
-    });
+    while (globalFails.length && globalFails[0] <= t - GLOBAL_WINDOW_MS) globalFails.shift();
     return globalFails;
   }
   return {
@@ -97,8 +104,9 @@ function createGuard(now) {
         e.lockedUntil = t + Math.min(IP_MAX_LOCK_MS, IP_BASE_LOCK_MS * Math.pow(2, e.fails - IP_FREE_FAILURES));
       }
       perIp.set(ip, e);
-      if (perIp.size > 10000) perIp.delete(perIp.keys().next().value);
+      if (perIp.size > MAX_SOURCES) perIp.delete(perIp.keys().next().value);
       recent(t).push(t);
+      if (globalFails.length > GLOBAL_KEEP) globalFails.shift();
     },
     // A success refunds the attempt it was charged for (fail() runs BEFORE the password check, so a
     // parallel burst cannot slip past the lock while scrypt is still running).
@@ -106,7 +114,39 @@ function createGuard(now) {
       perIp.delete(ip);
       globalFails.pop();
     },
+    // -> sizes of the bounded state (tests and diagnostics)
+    sizes: function () {
+      return { sources: perIp.size, globalFails: globalFails.length };
+    },
   };
+}
+
+// A value bound for the log: control characters (CR, LF, ...) are escaped, so a client-chosen string can
+// never start a line of its own in keyflip.log.
+function logField(v, max) {
+  // eslint-disable-next-line no-control-regex
+  const s = String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, function (c) {
+    return '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4);
+  });
+  return max && s.length > max ? s.slice(0, max) : s;
+}
+
+// -> the promise, or a rejection after ms when it has not settled by then
+function withTimeout(p, ms) {
+  let timer;
+  const limit = new Promise(function (resolve, reject) {
+    timer = setTimeout(function () {
+      reject(
+        new Error(
+          'the call did not finish within ' + Math.round(ms / 1000) + ' s; it may still be running on the server',
+        ),
+      );
+    }, ms);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([p, limit]).finally(function () {
+    clearTimeout(timer);
+  });
 }
 
 // ---- helpers ------------------------------------------------------------------------------------
@@ -267,7 +307,7 @@ function sendHtml(res, status, html, extra) {
 
 // ---- server -------------------------------------------------------------------------------------
 // opts: { port (0 = ephemeral), allowedTools: Set, publicUrl, allowHosts: [], allowOrigins: [], trustProxy,
-//         now(), accessTtlMs, staleTracker }
+//         now(), accessTtlMs, staleTracker, callTimeoutMs, handleEnvelope (tests) }
 // -> Promise<{ server, port, baseUrl, close() }>
 function start(ctx, opts) {
   opts = opts || {};
@@ -297,6 +337,8 @@ function start(ctx, opts) {
     staleTracker: opts.staleTracker || _mcpstale.createTracker({ disabled: staleMode === 'off' }),
   };
   let chain = Promise.resolve();
+  const callTimeoutMs = opts.callTimeoutMs > 0 ? opts.callTimeoutMs : CALL_TIMEOUT_MS;
+  const handleEnvelope = typeof opts.handleEnvelope === 'function' ? opts.handleEnvelope : mcp.handleEnvelope;
   const cfg = { baseUrl: null, resource: null, hosts: new Set(), origins: new Set() };
 
   function configure(port) {
@@ -401,7 +443,7 @@ function start(ctx, opts) {
     } catch (e) {
       return oauthError(res, 503, 'temporarily_unavailable', e.message);
     }
-    logmod.log('mcp-http register client=' + r.clientId);
+    logmod.log('mcp-http register client=' + logField(r.clientId));
     sendJson(res, 201, {
       client_id: r.clientId,
       client_id_issued_at: Math.floor(r.client.createdAt / 1000),
@@ -471,7 +513,7 @@ function start(ctx, opts) {
     const ip = clientIp(req);
     const wait = guard.wait(ip);
     if (wait > 0) {
-      logmod.log('mcp-http login refused (locked) ip=' + ip);
+      logmod.log('mcp-http login refused (locked) ip=' + logField(ip));
       return sendHtml(res, 429, loginPage(q, client, 'Too many attempts. Try again later.'), {
         'Retry-After': String(Math.ceil(wait / 1000)),
       });
@@ -487,7 +529,7 @@ function start(ctx, opts) {
       });
     // scrypt costs 128 MB and real CPU: at most MAX_SCRYPT_INFLIGHT run at once, the rest get 429.
     if (stats.scryptInflight >= MAX_SCRYPT_INFLIGHT) {
-      logmod.log('mcp-http login refused (busy) ip=' + ip);
+      logmod.log('mcp-http login refused (busy) ip=' + logField(ip));
       return sendHtml(res, 429, loginPage(q, client, 'Too many attempts at once. Try again.'), { 'Retry-After': '1' });
     }
     stats.scryptInflight++;
@@ -500,7 +542,7 @@ function start(ctx, opts) {
       stats.scryptInflight--;
     }
     if (!ok) {
-      logmod.log('mcp-http login failed ip=' + ip + ' client=' + q.client_id);
+      logmod.log('mcp-http login failed ip=' + logField(ip) + ' client=' + logField(q.client_id, 200));
       return sendHtml(res, 401, loginPage(q, client, 'Wrong password.'));
     }
     guard.ok(ip);
@@ -510,7 +552,7 @@ function start(ctx, opts) {
       challenge: q.code_challenge,
       resource: q.resource || cfg.resource,
     });
-    logmod.log('mcp-http login ok client=' + q.client_id);
+    logmod.log('mcp-http login ok client=' + logField(q.client_id, 200));
     redirectWith(res, q.redirect_uri, { code: code, state: q.state, iss: cfg.baseUrl });
   }
 
@@ -556,6 +598,8 @@ function start(ctx, opts) {
   }
 
   // ---- MCP endpoint ----
+  // `sessions` is kept in least-recently-used order (a used session is moved to the end), so at MAX_SESSIONS
+  // the session dropped is the one idle longest, never an active one pushed out by a burst of initialize.
   function pruneSessions() {
     const t = now();
     sessions.forEach(function (s, id) {
@@ -600,6 +644,7 @@ function start(ctx, opts) {
         });
       sid = crypto.randomUUID();
       sessions.set(sid, { clientId: principal.clientId, lastSeen: now() });
+      pruneSessions();
       extra['Mcp-Session-Id'] = sid;
     } else {
       if (!sid)
@@ -612,16 +657,25 @@ function start(ctx, opts) {
       if (!s || s.clientId !== principal.clientId)
         return sendJson(res, 404, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'session not found' } });
       s.lastSeen = now();
+      sessions.delete(String(sid));
+      sessions.set(String(sid), s);
     }
     msgs.forEach(function (m) {
       if (m && m.method === 'tools/call') {
-        const name = m.params && typeof m.params.name === 'string' ? m.params.name.slice(0, 100) : '?';
-        logmod.log('mcp-http call client=' + principal.clientId + ' tool=' + name);
+        const name = m.params && typeof m.params.name === 'string' ? logField(m.params.name, 100) : '?';
+        logmod.log('mcp-http call client=' + logField(principal.clientId) + ' tool=' + name);
       }
     });
-    // Same strict ordering as stdio: this server mutates machine state.
+    // Same strict ordering as stdio: this server mutates machine state. One global chain on purpose (calls
+    // of different sessions touch the same accounts and config); a call that outlives callTimeoutMs is
+    // answered with an error and releases the chain, so one hung tools/call cannot block every client.
     const run = chain.then(function () {
-      return mcp.handleEnvelope(ctx, parsed, callOpts);
+      return withTimeout(
+        Promise.resolve().then(function () {
+          return handleEnvelope(ctx, parsed, callOpts);
+        }),
+        callTimeoutMs,
+      );
     });
     chain = run.catch(function () {});
     let result;
