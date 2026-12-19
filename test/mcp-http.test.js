@@ -1393,6 +1393,59 @@ test('mcp-http: HTTP --tools=all is honoured, not silently readonly', function (
   assert.match(r.stderr, new RegExp('tools: ' + all + ' \\(all\\)'), r.stderr);
 });
 
+// ---- round 4: every --tools form on both transports (=value, space value, empty, unknown) ----
+
+const UNKNOWN_TOOLS = 'FAKE-unknown';
+
+function assertToolsRefused(r, label) {
+  assert.strictEqual(r.status, 2, label + ': ' + r.stderr);
+  assert.match(r.stderr, new RegExp("--tools: unknown tool or set '" + UNKNOWN_TOOLS + "'"), label);
+  assert.strictEqual(r.stdout, '', label + ': no tool is exposed');
+  assert.ok(r.stderr.indexOf('keyflip MCP (HTTP)') === -1, label + ': no server started');
+}
+
+function assertReadonlyBanner(r) {
+  assert.match(r.stderr, new RegExp('tools: ' + readonlySet().size + ' \\(readonly\\)'), r.stderr);
+  assert.ok(r.stderr.indexOf('(all)') === -1, r.stderr);
+}
+
+test('mcp-http: stdio --tools readonly (space form) exposes only the readonly set', function () {
+  const ctx = mkctx();
+  assert.deepStrictEqual(stdioToolsOver(ctx, ['--tools', 'readonly']), Array.from(readonlySet()).sort());
+});
+
+test('mcp-http: stdio --tools=FAKE-unknown exits 2 and exposes no tool', function () {
+  const ctx = mkctx();
+  const r = _child_process.spawnSync(process.execPath, [BIN, 'mcp', '--tools=' + UNKNOWN_TOOLS], {
+    encoding: 'utf8',
+    env: cliEnv(ctx),
+    input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n',
+    timeout: 5000,
+    killSignal: 'SIGTERM',
+  });
+  assertToolsRefused(r, 'stdio --tools=' + UNKNOWN_TOOLS);
+});
+
+test('mcp-http: HTTP --tools=readonly exposes only the readonly set', function () {
+  const ctx = mkctx();
+  assertReadonlyBanner(httpBanner(ctx, ['--port=0', '--tools=readonly']));
+});
+
+test('mcp-http: HTTP --tools readonly (space form) exposes only the readonly set', function () {
+  const ctx = mkctx();
+  assertReadonlyBanner(httpBanner(ctx, ['--port=0', '--tools', 'readonly']));
+});
+
+test('mcp-http: HTTP --tools= (empty) is readonly, never every tool', function () {
+  const ctx = mkctx();
+  assertReadonlyBanner(httpBanner(ctx, ['--port=0', '--tools=']));
+});
+
+test('mcp-http: HTTP --tools=FAKE-unknown exits 2 and starts no server', function () {
+  const ctx = mkctx();
+  assertToolsRefused(httpBanner(ctx, ['--port=0', '--tools=' + UNKNOWN_TOOLS]), 'HTTP --tools=' + UNKNOWN_TOOLS);
+});
+
 test('mcp-http: --public-url=URL works like --public-url URL', function () {
   const ctx = mkctx();
   const r = httpBanner(ctx, ['--port', '0', '--public-url=https://FAKE-host.example.test']);
