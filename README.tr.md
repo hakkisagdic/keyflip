@@ -1636,6 +1636,30 @@ keyflip statusline install    # aktif hesap + kotayı Claude Code promptunda gö
 keyflip install-skill         # paketli skill → ~/.claude/skills/keyflip + diğer tespit edilen agent'lar
 ```
 
+### HTTPS üzerinden uzak MCP (`keyflip mcp --http`)
+
+Aynı MCP araçları **Streamable HTTP** taşımasıyla da sunulabilir; örneğin bir Claude özel bağlayıcısı
+(custom connector) gibi uzak bir istemci için. Giriş zorunludur: keyflip kendi tek kullanıcılı OAuth 2.1
+sunucusudur (dinamik istemci kaydı, PKCE S256, 1 saatlik erişim belirteci, dönen yenileme belirteci, iptal);
+komut satırı istemcileri sabit bearer belirteci kullanabilir. Sunucu yalnız `127.0.0.1`'e bağlanır; önüne
+HTTPS tüneli ya da ters vekil sunucuyu siz koyarsınız.
+
+```bash
+keyflip mcp passwd                                   # giriş parolası, ekrana yansımadan okunur (en az 12 karakter)
+keyflip mcp --http --port 8797 --public-url https://<sunucunuz>
+# tünel/vekil: https://<sunucunuz>/  ->  http://127.0.0.1:8797/
+# bağlayıcı adresi: https://<sunucunuz>/mcp
+keyflip mcp token new --name laptop                  # komut satırı istemcisi için sabit belirteç (bir kez gösterilir)
+keyflip mcp token list | keyflip mcp token revoke <id>
+```
+
+Varsayılan (`--tools readonly`) yalnız salt okunur araçları açar; kimlik bilgisine dokunan, çağıranın
+verdiği dosyayı okuyan ya da bir anahtarı harcayan salt okunur araçlar bir ret listesiyle dışarıda kalır.
+Değişiklik yapan bir araç yalnız adı verilirse açılır: `--tools readonly,keyflip_switch`. Host/Origin
+başlıkları izin listesine göre denetlenir (DNS rebinding koruması; `--allow-host` ile ad eklenir), yanlış
+parola bekletir ve kilitler, her uzak çağrı eylem günlüğüne yazılır (zaman, istemci, araç; argümanlar asla).
+Ayrıntılar ve gerekçeli ret listesi: [docs/REMOTE-MCP.md](docs/REMOTE-MCP.md).
+
 ### Paralel oturumlar (`run`)
 
 `keyflip run <ad>` Claude Code'u o hesapla **yalnızca geçerli terminalde**

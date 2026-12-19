@@ -1,0 +1,685 @@
+// Remote MCP: the Streamable HTTP transport (`keyflip mcp --http`) with a built-in single-user OAuth 2.1
+// authorization server. The JSON-RPC dispatch is mcp.js's handleEnvelope — the same function the stdio
+// server runs — so both transports answer identically; this file only adds HTTP, auth and exposure.
+//
+// SECURITY MODEL
+//   * Binds 127.0.0.1 only. Reaching it from outside is the job of a reverse proxy/tunnel in front
+//     (e.g. Tailscale Funnel); its hostname must be allowed with --public-url / --allow-host.
+//   * DNS-rebinding guard: every request's Host must be an allowed host, and an Origin, when sent,
+//     an allowed origin. Anything else is 403 before any other work.
+//   * Every /mcp request needs a valid bearer: an OAuth access token (1 h) or a static token
+//     (`keyflip mcp token new`). No token -> 401 + WWW-Authenticate pointing at the RFC 9728 metadata.
+//   * OAuth: RFC 8414 metadata, RFC 7591 open registration (public clients, PKCE S256 required),
+//     /authorize behind the owner's password, exact redirect_uri match, one-use 60 s codes,
+//     rotating refresh tokens with reuse detection, RFC 7009 revocation.
+//   * Brute force: password attempts back off per client IP and lock globally after a burst.
+//   * Exposure: only the tools in the resolved --tools set (src/mcpexpose.js); `redact:false` is refused
+//     and every string in a result is passed through the secret redactor before it leaves.
+//   * Audit: time, client id and tool name of every call go to keyflip's action log — never arguments.
+import http from 'http';
+import crypto from 'crypto';
+import * as mcp from './mcp.js';
+import * as mcpauth from './mcpauth.js';
+import * as logmod from './log.js';
+import * as _mcpstale from './mcpstale.js';
+import * as _config from './config.js';
+import { redact } from './redact.js';
+
+const MAX_BODY = 1024 * 1024;
+const SESSION_IDLE_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSIONS = 200;
+const IP_FREE_FAILURES = 5;
+const IP_BASE_LOCK_MS = 30 * 1000;
+const IP_MAX_LOCK_MS = 60 * 60 * 1000;
+const GLOBAL_WINDOW_MS = 15 * 60 * 1000;
+const GLOBAL_MAX_FAILURES = 20;
+
+function isLoopback(addr) {
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+// ---- brute-force guard --------------------------------------------------------------------------
+function createGuard(now) {
+  const perIp = new Map(); // ip -> { fails, lockedUntil }
+  let globalFails = [];
+  let globalLockedUntil = 0;
+  return {
+    // -> ms to wait (0 = may try)
+    wait: function (ip) {
+      const t = now();
+      if (globalLockedUntil > t) return globalLockedUntil - t;
+      const e = perIp.get(ip);
+      return e && e.lockedUntil > t ? e.lockedUntil - t : 0;
+    },
+    fail: function (ip) {
+      const t = now();
+      const e = perIp.get(ip) || { fails: 0, lockedUntil: 0 };
+      e.fails++;
+      if (e.fails >= IP_FREE_FAILURES) {
+        e.lockedUntil = t + Math.min(IP_MAX_LOCK_MS, IP_BASE_LOCK_MS * Math.pow(2, e.fails - IP_FREE_FAILURES));
+      }
+      perIp.set(ip, e);
+      if (perIp.size > 10000) perIp.delete(perIp.keys().next().value);
+      globalFails = globalFails.filter(function (x) {
+        return x > t - GLOBAL_WINDOW_MS;
+      });
+      globalFails.push(t);
+      if (globalFails.length >= GLOBAL_MAX_FAILURES) globalLockedUntil = t + GLOBAL_WINDOW_MS;
+    },
+    ok: function (ip) {
+      perIp.delete(ip);
+    },
+  };
+}
+
+// ---- helpers ------------------------------------------------------------------------------------
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+
+function redactResult(v, depth) {
+  if (typeof v === 'string') return redact(v);
+  if (!v || typeof v !== 'object' || depth > 64) return v;
+  if (Array.isArray(v))
+    return v.map(function (x) {
+      return redactResult(x, depth + 1);
+    });
+  const out = {};
+  Object.keys(v).forEach(function (k) {
+    out[k] = redactResult(v[k], depth + 1);
+  });
+  return out;
+}
+
+// Mask secret shapes in what a tool RETURNED (content, structuredContent, an error message). The tool
+// list is left alone, so tools/list stays byte-identical to stdio.
+function redactResponse(r) {
+  if (!r || typeof r !== 'object') return r;
+  const out = Object.assign({}, r);
+  if (out.result && typeof out.result === 'object' && (out.result.content || out.result.structuredContent)) {
+    out.result = redactResult(out.result, 0);
+  }
+  if (out.error && typeof out.error.message === 'string')
+    out.error = Object.assign({}, out.error, { message: redact(out.error.message) });
+  return out;
+}
+
+function readBody(req) {
+  return new Promise(function (resolve, reject) {
+    const chunks = [];
+    let size = 0;
+    req.on('data', function (c) {
+      size += c.length;
+      if (size > MAX_BODY) {
+        reject(Object.assign(new Error('body too large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', function () {
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', reject);
+  });
+}
+
+function parseForm(s) {
+  const out = Object.create(null);
+  new URLSearchParams(s).forEach(function (v, k) {
+    if (!(k in out)) out[k] = v;
+  });
+  return out;
+}
+
+function baseHeaders(extra) {
+  return Object.assign(
+    {
+      'Cache-Control': 'no-store',
+      Pragma: 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    },
+    extra || {},
+  );
+}
+function sendJson(res, status, obj, extra) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, baseHeaders(Object.assign({ 'Content-Type': 'application/json' }, extra || {})));
+  res.end(body);
+}
+function oauthError(res, status, code, desc) {
+  sendJson(res, status, { error: code, error_description: desc });
+}
+
+// A redirect_uri a public client may register: https anywhere, http only to a loopback host; never a
+// fragment. Matching later is EXACT string equality against the registered value.
+function validRedirectUri(u) {
+  if (typeof u !== 'string' || u.length > 2000) return false;
+  let p;
+  try {
+    p = new URL(u);
+  } catch {
+    return false;
+  }
+  if (p.hash) return false;
+  if (p.protocol === 'https:') return true;
+  if (p.protocol === 'http:') return p.hostname === '127.0.0.1' || p.hostname === 'localhost' || p.hostname === '[::1]';
+  return false;
+}
+
+function loginPage(q, client, message) {
+  let redirectHost;
+  try {
+    redirectHost = new URL(q.redirect_uri).host;
+  } catch {
+    redirectHost = '';
+  }
+  const hidden = [
+    'response_type',
+    'client_id',
+    'redirect_uri',
+    'code_challenge',
+    'code_challenge_method',
+    'state',
+    'scope',
+    'resource',
+  ]
+    .filter(function (k) {
+      return q[k] != null;
+    })
+    .map(function (k) {
+      return '<input type="hidden" name="' + esc(k) + '" value="' + esc(q[k]) + '">';
+    })
+    .join('');
+  return (
+    '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>keyflip MCP sign-in</title><style>body{font-family:system-ui,sans-serif;max-width:26rem;margin:4rem auto;padding:0 1rem}' +
+    'input[type=password]{width:100%;padding:.5rem;font-size:1rem}button{margin-top:1rem;padding:.5rem 1rem;font-size:1rem}' +
+    '.err{color:#b00020}.dim{color:#555;font-size:.9rem}</style></head><body>' +
+    '<h1>keyflip MCP</h1><p><b>' +
+    esc((client && client.name) || 'An MCP client') +
+    '</b> asks for access to this keyflip server.</p><p class="dim">After sign-in you go back to <b>' +
+    esc(redirectHost) +
+    '</b>.</p>' +
+    (message ? '<p class="err">' + esc(message) + '</p>' : '') +
+    '<form method="post" action="/authorize">' +
+    hidden +
+    '<label for="pw">Password</label><input id="pw" type="password" name="password" autocomplete="current-password" autofocus required>' +
+    '<button type="submit">Allow</button></form></body></html>'
+  );
+}
+function sendHtml(res, status, html, extra) {
+  res.writeHead(
+    status,
+    baseHeaders(
+      Object.assign(
+        {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+          'X-Frame-Options': 'DENY',
+        },
+        extra || {},
+      ),
+    ),
+  );
+  res.end(html);
+}
+
+// ---- server -------------------------------------------------------------------------------------
+// opts: { port (0 = ephemeral), allowedTools: Set, publicUrl, allowHosts: [], allowOrigins: [],
+//         now(), accessTtlMs, staleTracker }
+// -> Promise<{ server, port, baseUrl, close() }>
+function start(ctx, opts) {
+  opts = opts || {};
+  if (!mcpauth.hasPassword(ctx)) {
+    return Promise.reject(new Error('no login password is set for the remote MCP server — run: keyflip mcp passwd'));
+  }
+  if (!(opts.allowedTools instanceof Set)) return Promise.reject(new Error('mcphttp: allowedTools (Set) is required'));
+  const now =
+    typeof opts.now === 'function'
+      ? opts.now
+      : function () {
+          return Date.now();
+        };
+  const store = mcpauth.createStore(ctx, { now: now, accessTtlMs: opts.accessTtlMs });
+  const guard = createGuard(now);
+  const sessions = new Map(); // id -> { clientId, lastSeen }
+  let staleMode;
+  try {
+    staleMode = process.env.KEYFLIP_MCP_CHILD === '1' ? 'off' : _config.get(ctx, 'mcp.staleCode');
+  } catch {
+    staleMode = 'delegate';
+  }
+  const callOpts = {
+    allowedTools: opts.allowedTools,
+    remote: true,
+    staleTracker: opts.staleTracker || _mcpstale.createTracker({ disabled: staleMode === 'off' }),
+  };
+  let chain = Promise.resolve();
+  const cfg = { baseUrl: null, resource: null, hosts: new Set(), origins: new Set() };
+
+  function configure(port) {
+    const local = ['127.0.0.1:' + port, 'localhost:' + port, '[::1]:' + port];
+    local.forEach(function (h) {
+      cfg.hosts.add(h);
+      cfg.origins.add('http://' + h);
+    });
+    let pub = null;
+    if (opts.publicUrl) {
+      pub = new URL(opts.publicUrl);
+      if (pub.protocol !== 'https:' && !isLoopback(pub.hostname) && pub.hostname !== 'localhost')
+        throw new Error('--public-url must be https');
+    }
+    const extra = (opts.allowHosts || []).slice();
+    if (pub) extra.push(pub.host);
+    extra.forEach(function (h) {
+      const host = String(h).toLowerCase();
+      cfg.hosts.add(host);
+      if (host.indexOf(':') === -1 || host[0] === '[') cfg.hosts.add(host + ':443');
+      cfg.origins.add('https://' + host.replace(/:443$/, ''));
+    });
+    (opts.allowOrigins || []).forEach(function (o) {
+      cfg.origins.add(String(o).replace(/\/+$/, '').toLowerCase());
+    });
+    cfg.baseUrl = pub ? pub.origin : 'http://127.0.0.1:' + port;
+    cfg.resource = cfg.baseUrl + '/mcp';
+  }
+
+  function clientIp(req) {
+    const sock = req.socket.remoteAddress || '';
+    const xff = req.headers['x-forwarded-for'];
+    // Behind a local proxy/tunnel every socket is loopback; the proxy APPENDS the real peer, so the
+    // last entry is the one a client cannot forge.
+    if (isLoopback(sock) && typeof xff === 'string' && xff.trim()) {
+      const parts = xff.split(',');
+      return parts[parts.length - 1].trim().slice(0, 64);
+    }
+    return sock;
+  }
+
+  function resourceMetadataUrl() {
+    return cfg.baseUrl + '/.well-known/oauth-protected-resource';
+  }
+  function unauthorized(res, hadToken) {
+    let h = 'Bearer resource_metadata="' + resourceMetadataUrl() + '"';
+    if (hadToken) h += ', error="invalid_token"';
+    sendJson(
+      res,
+      401,
+      { error: 'unauthorized', error_description: 'a valid bearer token is required' },
+      {
+        'WWW-Authenticate': h,
+      },
+    );
+  }
+  function resourceOk(r) {
+    if (r == null || r === '') return true;
+    const v = String(r).replace(/\/+$/, '');
+    return v === cfg.resource || v === cfg.baseUrl;
+  }
+
+  // ---- OAuth endpoints ----
+  function metaAS(res) {
+    sendJson(res, 200, {
+      issuer: cfg.baseUrl,
+      authorization_endpoint: cfg.baseUrl + '/authorize',
+      token_endpoint: cfg.baseUrl + '/token',
+      registration_endpoint: cfg.baseUrl + '/register',
+      revocation_endpoint: cfg.baseUrl + '/revoke',
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported: ['none'],
+      revocation_endpoint_auth_methods_supported: ['none'],
+      scopes_supported: ['mcp'],
+    });
+  }
+  function metaPR(res) {
+    sendJson(res, 200, {
+      resource: cfg.resource,
+      authorization_servers: [cfg.baseUrl],
+      bearer_methods_supported: ['header'],
+      scopes_supported: ['mcp'],
+      resource_name: 'keyflip',
+    });
+  }
+
+  async function register(req, res) {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req));
+    } catch {
+      return oauthError(res, 400, 'invalid_client_metadata', 'body must be JSON');
+    }
+    const uris = body && body.redirect_uris;
+    if (!Array.isArray(uris) || !uris.length || uris.length > 5 || !uris.every(validRedirectUri))
+      return oauthError(res, 400, 'invalid_redirect_uri', 'redirect_uris: 1-5 https (or loopback http) URIs');
+    const method = body.token_endpoint_auth_method || 'none';
+    if (method !== 'none')
+      return oauthError(res, 400, 'invalid_client_metadata', 'only public clients (token_endpoint_auth_method none)');
+    const name = typeof body.client_name === 'string' ? body.client_name.slice(0, 100) : null;
+    let r;
+    try {
+      r = store.registerClient({ name: name, redirectUris: uris });
+    } catch (e) {
+      return oauthError(res, 503, 'temporarily_unavailable', e.message);
+    }
+    logmod.log('mcp-http register client=' + r.clientId);
+    sendJson(res, 201, {
+      client_id: r.clientId,
+      client_id_issued_at: Math.floor(r.client.createdAt / 1000),
+      client_name: name || undefined,
+      redirect_uris: uris,
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+    });
+  }
+
+  function redirectWith(res, redirectUri, params) {
+    const u = new URL(redirectUri);
+    Object.keys(params).forEach(function (k) {
+      if (params[k] != null) u.searchParams.set(k, params[k]);
+    });
+    res.writeHead(302, baseHeaders({ Location: u.toString() }));
+    res.end();
+  }
+
+  // Validate the authorization request. Client/redirect errors are shown, never redirected (an
+  // unverified redirect_uri must never receive anything); the rest go back to the client.
+  function checkAuthorize(res, q) {
+    const client = store.getClient(q.client_id);
+    if (!client) {
+      sendHtml(res, 400, '<p>Unknown client.</p>');
+      return null;
+    }
+    if (typeof q.redirect_uri !== 'string' || client.redirectUris.indexOf(q.redirect_uri) === -1) {
+      sendHtml(res, 400, '<p>redirect_uri does not match the registered one.</p>');
+      return null;
+    }
+    const back = function (err, desc) {
+      redirectWith(res, q.redirect_uri, { error: err, error_description: desc, state: q.state, iss: cfg.baseUrl });
+      return null;
+    };
+    if (q.response_type !== 'code') return back('unsupported_response_type', 'response_type must be code');
+    if (
+      q.code_challenge_method !== 'S256' ||
+      typeof q.code_challenge !== 'string' ||
+      !/^[A-Za-z0-9_-]{43}$/.test(q.code_challenge)
+    )
+      return back('invalid_request', 'PKCE with code_challenge_method S256 is required');
+    if (!resourceOk(q.resource)) return back('invalid_target', 'unknown resource');
+    return client;
+  }
+
+  async function authorizeGet(req, res, url) {
+    const q = Object.create(null);
+    url.searchParams.forEach(function (v, k) {
+      if (!(k in q)) q[k] = v;
+    });
+    const client = checkAuthorize(res, q);
+    if (!client) return;
+    sendHtml(res, 200, loginPage(q, client, null));
+  }
+
+  async function authorizePost(req, res) {
+    let q;
+    try {
+      q = parseForm(await readBody(req));
+    } catch {
+      return sendHtml(res, 400, '<p>Bad request.</p>');
+    }
+    const client = checkAuthorize(res, q);
+    if (!client) return;
+    const ip = clientIp(req);
+    const wait = guard.wait(ip);
+    if (wait > 0) {
+      logmod.log('mcp-http login refused (locked) ip=' + ip);
+      return sendHtml(res, 429, loginPage(q, client, 'Too many attempts. Try again later.'), {
+        'Retry-After': String(Math.ceil(wait / 1000)),
+      });
+    }
+    const ok = await store.verifyPassword(q.password || '');
+    if (!ok) {
+      guard.fail(ip);
+      logmod.log('mcp-http login failed ip=' + ip + ' client=' + q.client_id);
+      return sendHtml(res, 401, loginPage(q, client, 'Wrong password.'));
+    }
+    guard.ok(ip);
+    const code = store.issueCode({
+      clientId: q.client_id,
+      redirectUri: q.redirect_uri,
+      challenge: q.code_challenge,
+      resource: q.resource || cfg.resource,
+    });
+    logmod.log('mcp-http login ok client=' + q.client_id);
+    redirectWith(res, q.redirect_uri, { code: code, state: q.state, iss: cfg.baseUrl });
+  }
+
+  async function token(req, res) {
+    let f;
+    try {
+      f = parseForm(await readBody(req));
+    } catch {
+      return oauthError(res, 400, 'invalid_request', 'bad body');
+    }
+    if (f.grant_type === 'authorization_code') {
+      const g = store.consumeCode(f.code);
+      if (!g) return oauthError(res, 400, 'invalid_grant', 'code is invalid, used or expired');
+      if (g.clientId !== f.client_id || g.redirectUri !== f.redirect_uri)
+        return oauthError(res, 400, 'invalid_grant', 'client_id or redirect_uri does not match');
+      if (!mcpauth.pkceOk(f.code_verifier, g.challenge))
+        return oauthError(res, 400, 'invalid_grant', 'PKCE check failed');
+      if (f.resource && !resourceOk(f.resource)) return oauthError(res, 400, 'invalid_target', 'unknown resource');
+      const t = store.issueTokens(g.clientId, g.resource);
+      t.scope = 'mcp';
+      return sendJson(res, 200, t);
+    }
+    if (f.grant_type === 'refresh_token') {
+      const t = store.refresh(f.refresh_token, f.client_id);
+      if (!t) return oauthError(res, 400, 'invalid_grant', 'refresh token is invalid, used or expired');
+      t.scope = 'mcp';
+      return sendJson(res, 200, t);
+    }
+    return oauthError(res, 400, 'unsupported_grant_type', 'authorization_code or refresh_token');
+  }
+
+  async function revoke(req, res) {
+    let f;
+    try {
+      f = parseForm(await readBody(req));
+    } catch {
+      return oauthError(res, 400, 'invalid_request', 'bad body');
+    }
+    if (store.revoke(f.token)) logmod.log('mcp-http revoke');
+    // RFC 7009: 200 whether or not the token was known.
+    res.writeHead(200, baseHeaders());
+    res.end();
+  }
+
+  // ---- MCP endpoint ----
+  function pruneSessions() {
+    const t = now();
+    sessions.forEach(function (s, id) {
+      if (s.lastSeen + SESSION_IDLE_MS <= t) sessions.delete(id);
+    });
+    while (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
+  }
+
+  async function mcpPost(req, res, principal) {
+    const pv = req.headers['mcp-protocol-version'];
+    if (pv && mcp.SUPPORTED_VERSIONS.indexOf(String(pv)) === -1)
+      return sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'unsupported MCP-Protocol-Version' },
+      });
+    let raw;
+    try {
+      raw = await readBody(req);
+    } catch (e) {
+      return sendJson(res, e.status || 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: e.message } });
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } });
+    }
+    const msgs = Array.isArray(parsed) ? parsed : [parsed];
+    const isInit = msgs.some(function (m) {
+      return m && m.method === 'initialize';
+    });
+    pruneSessions();
+    let sid = req.headers['mcp-session-id'];
+    const extra = {};
+    if (isInit) {
+      if (msgs.length !== 1)
+        return sendJson(res, 400, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'initialize must be sent alone' },
+        });
+      sid = crypto.randomUUID();
+      sessions.set(sid, { clientId: principal.clientId, lastSeen: now() });
+      extra['Mcp-Session-Id'] = sid;
+    } else {
+      if (!sid)
+        return sendJson(res, 400, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Mcp-Session-Id header is required' },
+        });
+      const s = sessions.get(String(sid));
+      if (!s || s.clientId !== principal.clientId)
+        return sendJson(res, 404, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'session not found' } });
+      s.lastSeen = now();
+    }
+    msgs.forEach(function (m) {
+      if (m && m.method === 'tools/call') {
+        const name = m.params && typeof m.params.name === 'string' ? m.params.name.slice(0, 100) : '?';
+        logmod.log('mcp-http call client=' + principal.clientId + ' tool=' + name);
+      }
+    });
+    // Same strict ordering as stdio: this server mutates machine state.
+    const run = chain.then(function () {
+      return mcp.handleEnvelope(ctx, parsed, callOpts);
+    });
+    chain = run.catch(function () {});
+    let result;
+    try {
+      result = await run;
+    } catch (e) {
+      const rid = !Array.isArray(parsed) && parsed && parsed.id !== undefined ? parsed.id : null;
+      result = { jsonrpc: '2.0', id: rid, error: { code: -32603, message: (e && e.message) || 'internal error' } };
+    }
+    if (!result) {
+      res.writeHead(202, baseHeaders(extra));
+      return res.end();
+    }
+    result = Array.isArray(result) ? result.map(redactResponse) : redactResponse(result);
+    const accept = String(req.headers.accept || '');
+    if (accept.indexOf('text/event-stream') !== -1 && accept.indexOf('application/json') === -1) {
+      res.writeHead(200, baseHeaders(Object.assign({ 'Content-Type': 'text/event-stream' }, extra)));
+      res.end('event: message\ndata: ' + JSON.stringify(result) + '\n\n');
+      return;
+    }
+    sendJson(res, 200, result, extra);
+  }
+
+  function authenticate(req) {
+    const h = req.headers.authorization;
+    if (typeof h !== 'string') return { token: false, principal: null };
+    const m = /^Bearer\s+([A-Za-z0-9._~+/=-]+)\s*$/i.exec(h);
+    if (!m) return { token: true, principal: null };
+    return { token: true, principal: store.authenticate(m[1]) };
+  }
+
+  async function route(req, res) {
+    // DNS-rebinding guard first: unknown Host or Origin never reaches anything else.
+    const host = String(req.headers.host || '').toLowerCase();
+    if (!cfg.hosts.has(host)) return sendJson(res, 403, { error: 'forbidden', error_description: 'host not allowed' });
+    const origin = req.headers.origin;
+    if (origin != null && !cfg.origins.has(String(origin).toLowerCase()))
+      return sendJson(res, 403, { error: 'forbidden', error_description: 'origin not allowed' });
+    const url = new URL(req.url, 'http://localhost');
+    const p = url.pathname;
+    const m = req.method;
+    if (
+      m === 'GET' &&
+      (p === '/.well-known/oauth-protected-resource' || p === '/.well-known/oauth-protected-resource/mcp')
+    )
+      return metaPR(res);
+    if (
+      m === 'GET' &&
+      (p === '/.well-known/oauth-authorization-server' || p === '/.well-known/oauth-authorization-server/mcp')
+    )
+      return metaAS(res);
+    if (m === 'POST' && p === '/register') return register(req, res);
+    if (m === 'GET' && p === '/authorize') return authorizeGet(req, res, url);
+    if (m === 'POST' && p === '/authorize') return authorizePost(req, res);
+    if (m === 'POST' && p === '/token') return token(req, res);
+    if (m === 'POST' && p === '/revoke') return revoke(req, res);
+    if (p === '/mcp') {
+      const a = authenticate(req);
+      if (!a.principal) return unauthorized(res, a.token);
+      if (m === 'POST') return mcpPost(req, res, a.principal);
+      if (m === 'DELETE') {
+        const sid = req.headers['mcp-session-id'];
+        const s = sid && sessions.get(String(sid));
+        if (!s || s.clientId !== a.principal.clientId) return sendJson(res, 404, { error: 'session not found' });
+        sessions.delete(String(sid));
+        res.writeHead(204, baseHeaders());
+        return res.end();
+      }
+      // No server-initiated stream: this server never sends requests or notifications on its own.
+      res.writeHead(405, baseHeaders({ Allow: 'POST, DELETE' }));
+      return res.end();
+    }
+    sendJson(res, 404, { error: 'not_found' });
+  }
+
+  const server = http.createServer(function (req, res) {
+    route(req, res).catch(function (e) {
+      try {
+        if (!res.headersSent) sendJson(res, e && e.status ? e.status : 500, { error: 'server_error' });
+        else res.end();
+      } catch {
+        /* peer gone */
+      }
+    });
+  });
+  return new Promise(function (resolve, reject) {
+    server.once('error', reject);
+    server.listen(opts.port != null ? opts.port : 8797, '127.0.0.1', function () {
+      server.removeListener('error', reject);
+      const port = server.address().port;
+      try {
+        configure(port);
+      } catch (e) {
+        server.close();
+        return reject(e);
+      }
+      logmod.log('mcp-http started port=' + port + ' tools=' + opts.allowedTools.size);
+      resolve({
+        server: server,
+        port: port,
+        baseUrl: cfg.baseUrl,
+        resource: cfg.resource,
+        close: function () {
+          return new Promise(function (r) {
+            server.close(function () {
+              r();
+            });
+            if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+          });
+        },
+      });
+    });
+  });
+}
+
+export { start, createGuard, validRedirectUri };

@@ -1630,6 +1630,29 @@ keyflip statusline install    # show active account + quota in the Claude Code p
 keyflip install-skill         # bundled skill → ~/.claude/skills/keyflip + other detected agents
 ```
 
+### Remote MCP over HTTPS (`keyflip mcp --http`)
+
+The same MCP tools can be served over the **Streamable HTTP** transport, for a remote client such as a
+Claude custom connector. Login is mandatory: keyflip is its own single-user OAuth 2.1 server (dynamic client
+registration, PKCE S256, 1-hour access tokens, rotating refresh tokens, revocation), and CLI clients can use
+static bearer tokens. The server binds `127.0.0.1` only; you put an HTTPS tunnel or reverse proxy in front.
+
+```bash
+keyflip mcp passwd                                   # login password, read without echo (min 12 chars)
+keyflip mcp --http --port 8797 --public-url https://<your-host>
+# tunnel/proxy: https://<your-host>/  ->  http://127.0.0.1:8797/
+# connector URL: https://<your-host>/mcp
+keyflip mcp token new --name laptop                  # static bearer token for a CLI client (shown once)
+keyflip mcp token list | keyflip mcp token revoke <id>
+```
+
+By default (`--tools readonly`) only read-only tools are exposed, minus a denylist of read-only tools that
+touch credentials, read caller-named files or spend a key. A mutating tool is reachable only when you name
+it: `--tools readonly,keyflip_switch`. Host/Origin headers are checked against an allow-list (DNS-rebinding
+guard; add hosts with `--allow-host`), wrong passwords back off and lock, and every remote call is written to
+the action log (time, client, tool; never arguments). Details and the full denylist with reasons:
+[docs/REMOTE-MCP.md](docs/REMOTE-MCP.md).
+
 ### Parallel sessions (`run`)
 
 `keyflip run <name>` launches Claude Code as that account **in the current

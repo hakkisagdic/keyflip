@@ -1,0 +1,129 @@
+# Remote MCP (`keyflip mcp --http`)
+
+keyflip's MCP server normally runs over stdio, started by an agent on the same machine. `keyflip mcp --http`
+serves the same tools over the MCP **Streamable HTTP** transport so a remote client (for example a Claude
+custom connector) can reach it through a tunnel or reverse proxy you put in front. Login is mandatory.
+
+## What it is
+
+- One endpoint, `/mcp`: `POST` JSON-RPC, answered as `application/json` (or a single `text/event-stream`
+  event when the client accepts only a stream). `initialize` returns an `Mcp-Session-Id`; every later
+  request must carry it. `DELETE /mcp` ends a session. There is no server-initiated stream (`GET` is 405).
+- The JSON-RPC dispatch is the same function the stdio server uses, so answers are identical.
+- It listens on `127.0.0.1` only. A request whose `Host` is not an allowed host, or whose `Origin` (when
+  sent) is not an allowed origin, is refused with 403 (DNS-rebinding guard).
+- Every `/mcp` request needs `Authorization: Bearer <token>`. Without one: 401 and
+  `WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-resource"`.
+
+## Login
+
+keyflip is its own single-user OAuth 2.1 authorization server:
+
+| Endpoint | Standard |
+| --- | --- |
+| `/.well-known/oauth-protected-resource` | RFC 9728 |
+| `/.well-known/oauth-authorization-server` | RFC 8414 |
+| `/register` | RFC 7591 dynamic client registration (public clients only) |
+| `/authorize` | password page; PKCE `S256` required; `redirect_uri` must match the registered one exactly |
+| `/token` | `authorization_code` and `refresh_token`; access tokens live 1 hour, refresh tokens rotate |
+| `/revoke` | RFC 7009 |
+
+- Redirect URIs must be `https`, or `http` to a loopback host.
+- Authorization codes are one-use and live 60 seconds.
+- A refresh token is spent on use. Presenting a spent one again revokes every token of that login.
+- Changing the password (`keyflip mcp passwd`) ends every OAuth login made with the old one.
+- Wrong passwords back off per client address (5 free tries, then 30 s doubling up to 1 h) and lock the
+  login page for everyone for 15 minutes after 20 failures in 15 minutes.
+
+For command-line clients there are static bearer tokens: `keyflip mcp token new [--name <label>]` prints a
+token once; `keyflip mcp token list` shows ids and labels; `keyflip mcp token revoke <id>` ends it at once.
+
+State lives in `<keyflip config dir>/mcp-remote/` (`auth.json` written by the CLI, `oauth.json` written by
+the server), both mode 0600. Only the scrypt hash of the password and SHA-256 hashes of tokens are stored.
+The directory is in keyflip's secret set: never versioned, backed up or synced.
+
+## Setup
+
+1. Set the login password (read from the terminal, nothing is echoed; at least 12 characters):
+
+   ```bash
+   keyflip mcp passwd
+   ```
+
+   Until a password exists, `keyflip mcp --http` refuses to start.
+
+2. Start the server, naming the public URL your tunnel or proxy will serve:
+
+   ```bash
+   keyflip mcp --http --port 8797 --public-url https://<your-host>
+   ```
+
+   `--public-url` sets the issuer and resource URLs in the metadata and allows its host. Add more hosts with
+   `--allow-host <host>` and browser origins with `--allow-origin <origin>` (both repeatable). Without
+   `--public-url` the server only answers as `http://127.0.0.1:<port>`.
+
+3. Put an HTTPS tunnel or reverse proxy in front that forwards `https://<your-host>/` to
+   `http://127.0.0.1:8797/` and keeps the `Host` header. keyflip does not configure it.
+
+4. In the client, add the connector URL `https://<your-host>/mcp`. The client registers itself, opens the
+   sign-in page, and you type the password.
+
+For a CLI client: `keyflip mcp token new --name laptop`, then send `Authorization: Bearer <token>`.
+
+The server stops on Ctrl-C (SIGINT) or SIGTERM. Run it under your own service manager if it should stay up.
+
+## Which tools are exposed
+
+`--tools` takes a comma list:
+
+- `readonly` (default): every tool whose annotations say `readOnlyHint: true`, minus the denylist below.
+- `all`: every tool, mutating ones included, still minus the denylist.
+- an exact tool name: that tool, whatever its annotations. This is the only way to expose a mutating tool
+  next to `readonly`, or a denylisted tool: `--tools readonly,keyflip_switch`.
+
+A tool outside the set is missing from `tools/list` and a call to it answers `unknown tool`. Over HTTP,
+`redact: false` is refused and every string a tool returns passes through keyflip's secret redactor.
+`keyflip mcp --tools <spec>` narrows the stdio server the same way; without it stdio still exposes every tool.
+
+Each remote call writes one line to keyflip's action log (`<config dir>/logs/keyflip.log`): time, client id
+and tool name. Arguments are never logged. Logins, failed logins, lockouts, registrations and revocations
+are logged too.
+
+### Denylist: read-only tools that `readonly` does not expose
+
+| Tool | Why |
+| --- | --- |
+| `keyflip_kiro_apikey_list` | enumerates API-key references (Keychain service names, presence, length) |
+| `keyflip_kiro_apikey_test` | uses a stored API key and spawns kiro-cli with it |
+| `keyflip_verify` | reads every stored token, cookie and refresh token back (credential surface) |
+| `keyflip_health` | login state of every credential surface (OAuth, cookies, API keys, SSO) |
+| `keyflip_chatgpt` | reads the Codex/ChatGPT auth.json token claims (credential surface) |
+| `keyflip_chatgpt_backups` | lists credential-file snapshots and the names to restore them |
+| `keyflip_commandcode` | reads the Command Code auth.json (credential surface) |
+| `keyflip_cli_surface` | reads seven CLIs credential files (credential surface) |
+| `keyflip_launch_cmd` | reveals the isolated credential directories of each profile |
+| `keyflip_provider_models` | sends a stored provider API key to the network |
+| `keyflip_test_provider` | sends a stored provider API key to the network and spends a request |
+| `keyflip_speedtest` | probes provider endpoints from this machine on behalf of the caller |
+| `keyflip_sessions` | returns transcript previews and search snippets without secret masking |
+| `keyflip_sessions_export` | returns a full transcript without secret masking (keyflip_conv_show masks) |
+| `keyflip_foreign_export` | reads an arbitrary file path named by the caller |
+| `keyflip_chat` | reads claude.ai with the stored browser session cookie |
+| `keyflip_browser_status` | reads browser login cookies |
+| `keyflip_fleet_status` | reads a caller-named passphrase file |
+| `keyflip_fleet_keys` | fleet signing-key trust state; reads a caller-named passphrase file |
+| `keyflip_fleet_discover` | listens on the local network (LAN reconnaissance from outside) |
+| `keyflip_swarm_results` | reads a caller-named passphrase file |
+| `keyflip_team_members` | credential pool; reads a caller-named passphrase file |
+| `keyflip_share` | builds an import link that can carry a provider API key |
+| `keyflip_sync_test` | reads a caller-named password file and sends it to a caller-named URL |
+| `keyflip_notify_status` | webhook URLs are bearer secrets |
+| `keyflip_llm` | with probe, sends an env-var key to a caller-supplied base_url |
+| `keyflip_brain_propose` | spends a paid LLM key on behalf of the caller |
+| `keyflip_history_audit` | maps where secrets sit in the state history |
+| `keyflip_memory_audit` | maps which keepsakes hold secrets |
+| `keyflip_memory_check_dir` | reads an arbitrary directory named by the caller |
+| `keyflip_secrets_policy` | the secret-finding policy (where secrets are expected) |
+| `keyflip_vault_status` | external secret vault backend |
+| `keyflip_surfaces` | detects every credential surface on the machine |
+| `keyflip_chains` | maps every stored credential per account and how they depend |
