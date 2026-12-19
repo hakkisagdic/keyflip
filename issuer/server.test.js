@@ -564,11 +564,21 @@ test('a delivery that rejects behaves like a throw', async function (t) {
 });
 
 test('a delivery that never finishes times out to 502', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-deliv-'));
+  const events = new EventLog({ file: path.join(dir, 'events.jsonl') });
+  const logs = [];
+  const tokens = [];
   const state = { mode: 'hang' };
   const h = buildHarness({
     deps: {
       deliveryTimeoutMs: 50,
-      deliverLicense: function () {
+      deliveryAbandonMs: 150,
+      events: events,
+      log: function (obj) {
+        logs.push(obj);
+      },
+      deliverLicense: function (record, token) {
+        tokens.push(token);
         if (state.mode === 'hang') return new Promise(function () {});
         return undefined;
       },
@@ -577,6 +587,7 @@ test('a delivery that never finishes times out to 502', async function (t) {
   const port = await listen(h.issuer.server);
   t.after(function () {
     h.issuer.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   const first = await purchase(h, port, 'ord_deliv_hang');
@@ -584,10 +595,33 @@ test('a delivery that never finishes times out to 502', async function (t) {
   assert.deepStrictEqual(first.json, { error: 'delivery failed' });
   assert.strictEqual(h.issuer.ledger.size, 0);
 
-  state.mode = 'ok';
   const second = await purchase(h, port, 'ord_deliv_hang');
-  assert.strictEqual(second.status, 200);
-  assert.deepStrictEqual(second.json, { issued: true, tier: 'pro' });
+  assert.strictEqual(second.status, 503);
+  assert.deepStrictEqual(second.json, { error: 'delivery in progress' });
+  assert.strictEqual(h.state.mintCount, 1);
+
+  await sleep(200);
+  state.mode = 'ok';
+  const third = await purchase(h, port, 'ord_deliv_hang');
+  assert.strictEqual(third.status, 200);
+  assert.deepStrictEqual(third.json, { issued: true, tier: 'pro' });
+  assert.strictEqual(h.state.mintCount, 2);
+
+  const recent = events.recent(20);
+  const abandoned = recent.filter(function (e) {
+    return e.event === 'license.delivery_abandoned' && e.orderId === 'ord_deliv_hang';
+  });
+  assert.strictEqual(abandoned.length, 1, 'one license.delivery_abandoned event');
+  assert.strictEqual(abandoned[0].note, 'delivery did not finish in time; the next retry delivers again');
+
+  const surfaces = [JSON.stringify(logs), JSON.stringify(recent)];
+  assert.ok(tokens.length >= 1, 'at least one token was minted');
+  tokens.forEach(function (tok) {
+    surfaces.forEach(function (text) {
+      assert.strictEqual(text.indexOf(tok), -1, 'no log or event may hold a token');
+      assert.strictEqual(text.indexOf('FAKE'), -1, 'no log or event may hold FAKE error text');
+    });
+  });
 });
 
 test('a late rejection after the timeout is silent', async function (t) {
@@ -848,4 +882,681 @@ test('a ledger write error after a good delivery still answers 200', async funct
   const replay = await purchase(h, port, 'ord_deliv_nowrite');
   assert.strictEqual(replay.status, 200);
   assert.strictEqual(replay.json.idempotent, true);
+});
+
+// ---- late delivery after timeout (FAB-5221) ----------------------------------
+
+test('late delivery success after timeout records order and retry gets idempotent', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-late-'));
+  const events = new EventLog({ file: path.join(dir, 'events.jsonl') });
+  const logs = [];
+  const tokens = [];
+  let deliveries = 0;
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 30,
+      events: events,
+      log: function (obj) {
+        logs.push(obj);
+      },
+      deliverLicense: function (record, token) {
+        deliveries++;
+        tokens.push(token);
+        return sleep(80);
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    h.issuer.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const first = await purchase(h, port, 'ord_late_ok');
+  assert.strictEqual(first.status, 502);
+  assert.deepStrictEqual(first.json, { error: 'delivery failed' });
+
+  await sleep(150);
+  const retry = await purchase(h, port, 'ord_late_ok');
+  assert.strictEqual(retry.status, 200);
+  assert.deepStrictEqual(retry.json, { issued: true, tier: 'pro', idempotent: true });
+  assert.strictEqual(h.state.mintCount, 1);
+  assert.strictEqual(deliveries, 1);
+  assert.strictEqual(h.issuer.ledger.size, 1);
+
+  const recent = events.recent(20);
+  const late = recent.filter(function (e) {
+    return e.event === 'license.delivery_late' && e.orderId === 'ord_late_ok';
+  });
+  const issued = recent.filter(function (e) {
+    return e.event === 'license.issued' && e.orderId === 'ord_late_ok';
+  });
+  assert.strictEqual(late.length, 1);
+  assert.strictEqual(late[0].note, 'delivery timed out; order held until the delivery finishes');
+  assert.strictEqual(issued.length, 1);
+  assert.strictEqual(issued[0].note, 'issued from stub after a delivery timeout');
+
+  const surfaces = [JSON.stringify(logs), JSON.stringify(recent)];
+  tokens.forEach(function (tok) {
+    surfaces.forEach(function (text) {
+      assert.strictEqual(text.indexOf(tok), -1, 'no log or event may hold a token');
+      assert.strictEqual(text.indexOf('FAKE'), -1, 'no log or event may hold FAKE error text');
+    });
+  });
+});
+
+test('retry while late delivery still runs answers 503, then idempotent after completion', async function (t) {
+  let deliveries = 0;
+  let finishDelivery;
+  const gate = new Promise(function (resolve) {
+    finishDelivery = resolve;
+  });
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 30,
+      deliverLicense: function () {
+        deliveries++;
+        return gate;
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    finishDelivery();
+    h.issuer.server.close();
+  });
+
+  const first = await purchase(h, port, 'ord_late_hold');
+  assert.strictEqual(first.status, 502);
+
+  const held = await purchase(h, port, 'ord_late_hold');
+  assert.strictEqual(held.status, 503);
+  assert.deepStrictEqual(held.json, { error: 'delivery in progress' });
+  assert.strictEqual(h.state.mintCount, 1);
+  assert.strictEqual(deliveries, 1);
+
+  finishDelivery();
+  await sleep(30);
+
+  const after = await purchase(h, port, 'ord_late_hold');
+  assert.strictEqual(after.status, 200);
+  assert.deepStrictEqual(after.json, { issued: true, tier: 'pro', idempotent: true });
+  assert.strictEqual(h.state.mintCount, 1);
+  assert.strictEqual(deliveries, 1);
+});
+
+test('late delivery success persists metadata-only ledgerFile and survives restart', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-late-file-'));
+  const ledgerFile = path.join(dir, 'ledger.json');
+  t.after(function () {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const kp = makeKeypair();
+  const secret = 'whsec_late_' + crypto.randomBytes(6).toString('hex');
+  const h1 = buildHarness({
+    kp: kp,
+    secret: secret,
+    ledgerFile: ledgerFile,
+    deps: {
+      deliveryTimeoutMs: 30,
+      deliverLicense: function () {
+        return sleep(80);
+      },
+    },
+  });
+  const port1 = await listen(h1.issuer.server);
+  t.after(function () {
+    h1.issuer.server.close();
+  });
+
+  const first = await purchase(h1, port1, 'ord_late_file');
+  assert.strictEqual(first.status, 502);
+  await sleep(150);
+
+  const raw = fs.readFileSync(ledgerFile, 'utf8');
+  const rows = JSON.parse(raw);
+  assert.strictEqual(rows.length, 1);
+  assert.deepStrictEqual(Object.keys(rows[0]).sort(), ['email', 'issuedAt', 'orderId', 'provider', 'tier']);
+  assert.strictEqual(rows[0].orderId, 'ord_late_file');
+  assert.strictEqual(raw.indexOf(h1.state.lastToken), -1, 'ledgerFile must never hold the token');
+
+  const h2 = buildHarness({ kp: kp, secret: secret, ledgerFile: ledgerFile });
+  const port2 = await listen(h2.issuer.server);
+  t.after(function () {
+    h2.issuer.server.close();
+  });
+  const retry = await purchase(h2, port2, 'ord_late_file');
+  assert.strictEqual(retry.status, 200);
+  assert.deepStrictEqual(retry.json, { issued: true, tier: 'pro', idempotent: true });
+  assert.strictEqual(h2.state.mintCount, 0);
+});
+
+test('late delivery rejection frees order for retry and records failure without leaking token', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-late-fail-'));
+  const events = new EventLog({ file: path.join(dir, 'events.jsonl') });
+  const logs = [];
+  const tokens = [];
+  const unhandled = [];
+  const onUnhandled = function (reason) {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  let deliveries = 0;
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 30,
+      events: events,
+      log: function (obj) {
+        logs.push(obj);
+      },
+      deliverLicense: function (record, token) {
+        deliveries++;
+        tokens.push(token);
+        if (deliveries === 1) {
+          return sleep(80).then(function () {
+            throw new Error('FAKE ' + token);
+          });
+        }
+        return undefined;
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    process.removeListener('unhandledRejection', onUnhandled);
+    h.issuer.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const first = await purchase(h, port, 'ord_late_reject');
+  assert.strictEqual(first.status, 502);
+
+  await sleep(140);
+  assert.strictEqual(unhandled.length, 0);
+
+  const retry = await purchase(h, port, 'ord_late_reject');
+  assert.strictEqual(retry.status, 200);
+  assert.deepStrictEqual(retry.json, { issued: true, tier: 'pro' });
+  assert.strictEqual(h.state.mintCount, 2);
+  assert.strictEqual(deliveries, 2);
+
+  const recent = events.recent(20);
+  const failed = recent.filter(function (e) {
+    return (
+      e.event === 'license.delivery_failed' &&
+      e.orderId === 'ord_late_reject' &&
+      e.note === 'delivery failed after a timeout; provider should retry'
+    );
+  });
+  assert.strictEqual(failed.length, 1);
+
+  const surfaces = [JSON.stringify(logs), JSON.stringify(recent)];
+  tokens.forEach(function (tok) {
+    surfaces.forEach(function (text) {
+      assert.strictEqual(text.indexOf(tok), -1, 'no log or event may hold a token');
+      assert.strictEqual(text.indexOf('FAKE'), -1, 'no log or event may hold FAKE error text');
+    });
+  });
+});
+
+test('abandon timer subtracts deliveryTimeoutMs from deliveryAbandonMs', async function (t) {
+  const state = { mode: 'hang' };
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 100,
+      deliveryAbandonMs: 160,
+      deliverLicense: function () {
+        if (state.mode === 'hang') return new Promise(function () {});
+        return undefined;
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    h.issuer.server.close();
+  });
+
+  const first = await purchase(h, port, 'ord_abandon_sub');
+  assert.strictEqual(first.status, 502);
+
+  // Immediately after timeout the order must still be held (proves hold is active, fails on old code).
+  const whileHeld = await purchase(h, port, 'ord_abandon_sub');
+  assert.strictEqual(whileHeld.status, 503);
+
+  // Remaining hold is 160 - 100 = 60 ms. Sleeping 110 ms is strictly between 60 ms and 160 ms.
+  await sleep(110);
+  state.mode = 'ok';
+  const retry = await purchase(h, port, 'ord_abandon_sub');
+  assert.strictEqual(retry.status, 200);
+  assert.deepStrictEqual(retry.json, { issued: true, tier: 'pro' });
+});
+
+test('abandoned delivery that succeeds before any retry enters ledger', async function (t) {
+  let deliveries = 0;
+  let finishFirst;
+  const gate = new Promise(function (resolve) {
+    finishFirst = resolve;
+  });
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 30,
+      deliveryAbandonMs: 80,
+      deliverLicense: function () {
+        deliveries++;
+        return gate;
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    finishFirst();
+    h.issuer.server.close();
+  });
+
+  const first = await purchase(h, port, 'ord_abandoned_then_ok');
+  assert.strictEqual(first.status, 502);
+
+  await sleep(105);
+  assert.strictEqual(h.issuer.ledger.has('ord_abandoned_then_ok'), false);
+
+  finishFirst();
+  await sleep(30);
+  assert.strictEqual(h.issuer.ledger.has('ord_abandoned_then_ok'), true);
+
+  const retry = await purchase(h, port, 'ord_abandoned_then_ok');
+  assert.strictEqual(retry.status, 200);
+  assert.deepStrictEqual(retry.json, { issued: true, tier: 'pro', idempotent: true });
+  assert.strictEqual(h.state.mintCount, 1);
+  assert.strictEqual(deliveries, 1);
+});
+
+test('abandoned delivery finishing after retry succeeded keeps retry row and logs duplicate', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-late-dup-'));
+  const events = new EventLog({ file: path.join(dir, 'events.jsonl') });
+  const logs = [];
+  const tokens = [];
+  const unhandled = [];
+  const onUnhandled = function (reason) {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  let tick = 0;
+  const stamps = ['2026-12-15T10:00:01.000Z', '2026-12-15T10:00:02.000Z'];
+  let deliveries = 0;
+  let finishFirst;
+  const gate = new Promise(function (resolve) {
+    finishFirst = resolve;
+  });
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 30,
+      deliveryAbandonMs: 80,
+      events: events,
+      log: function (obj) {
+        logs.push(obj);
+      },
+      now: function () {
+        return stamps[tick++] || '2026-12-15T10:00:99.000Z';
+      },
+      deliverLicense: function (record, token) {
+        deliveries++;
+        tokens.push(token);
+        if (deliveries === 1) return gate;
+        return undefined;
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    finishFirst();
+    process.removeListener('unhandledRejection', onUnhandled);
+    h.issuer.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const first = await purchase(h, port, 'ord_dup_after_retry');
+  assert.strictEqual(first.status, 502);
+
+  await sleep(105);
+  const retry = await purchase(h, port, 'ord_dup_after_retry');
+  assert.strictEqual(retry.status, 200);
+  assert.deepStrictEqual(retry.json, { issued: true, tier: 'pro' });
+
+  finishFirst();
+  await sleep(30);
+
+  assert.strictEqual(unhandled.length, 0);
+  assert.strictEqual(h.issuer.ledger.size, 1);
+  assert.strictEqual(h.issuer.ledger.get('ord_dup_after_retry').issuedAt, stamps[1]);
+
+  const recent = events.recent(20);
+  const dup = recent.filter(function (e) {
+    return e.event === 'license.delivery_duplicate' && e.orderId === 'ord_dup_after_retry';
+  });
+  const issued = recent.filter(function (e) {
+    return e.event === 'license.issued' && e.orderId === 'ord_dup_after_retry';
+  });
+  assert.strictEqual(dup.length, 1);
+  assert.strictEqual(dup[0].note, 'a late delivery finished after the order was delivered again');
+  assert.strictEqual(issued.length, 1);
+
+  const surfaces = [JSON.stringify(logs), JSON.stringify(recent)];
+  tokens.forEach(function (tok) {
+    surfaces.forEach(function (text) {
+      assert.strictEqual(text.indexOf(tok), -1, 'no log or event may hold a token');
+      assert.strictEqual(text.indexOf('FAKE'), -1, 'no log or event may hold FAKE error text');
+    });
+  });
+});
+
+test('deliveryAbandonMs <= deliveryTimeoutMs disables post-timeout hold', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-nohold-'));
+  const events = new EventLog({ file: path.join(dir, 'events.jsonl') });
+  let deliveries = 0;
+  let finishFirst;
+  const gate = new Promise(function (resolve) {
+    finishFirst = resolve;
+  });
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 50,
+      deliveryAbandonMs: 10,
+      events: events,
+      deliverLicense: function () {
+        deliveries++;
+        if (deliveries === 1) return gate;
+        return undefined;
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    finishFirst();
+    h.issuer.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const first = await purchase(h, port, 'ord_no_hold');
+  assert.strictEqual(first.status, 502);
+
+  const immediate = await purchase(h, port, 'ord_no_hold');
+  assert.strictEqual(immediate.status, 200);
+  assert.deepStrictEqual(immediate.json, { issued: true, tier: 'pro' });
+  assert.strictEqual(h.state.mintCount, 2);
+  assert.strictEqual(deliveries, 2);
+
+  finishFirst();
+  await sleep(30);
+
+  const recent = events.recent(20);
+  const late = recent.filter(function (e) {
+    return e.event === 'license.delivery_late' && e.orderId === 'ord_no_hold';
+  });
+  const abandoned = recent.filter(function (e) {
+    return e.event === 'license.delivery_abandoned' && e.orderId === 'ord_no_hold';
+  });
+  const dup = recent.filter(function (e) {
+    return e.event === 'license.delivery_duplicate' && e.orderId === 'ord_no_hold';
+  });
+  assert.strictEqual(late.length, 1);
+  assert.strictEqual(late[0].note, 'delivery timed out; order released at timeout');
+  assert.strictEqual(abandoned.length, 0);
+  assert.strictEqual(dup.length, 1);
+  assert.strictEqual(h.issuer.ledger.size, 1);
+});
+
+test('abandoned first attempt rejecting while retry is in flight does not release retry lock', async function (t) {
+  let deliveries = 0;
+  let rejectFirst;
+  let finishSecond;
+  let signalSecondCalled;
+  const secondCalled = new Promise(function (resolve) {
+    signalSecondCalled = resolve;
+  });
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 200,
+      deliveryAbandonMs: 240,
+      deliverLicense: function () {
+        deliveries++;
+        if (deliveries === 1) {
+          return new Promise(function (resolve, reject) {
+            rejectFirst = reject;
+          });
+        }
+        signalSecondCalled();
+        return new Promise(function (resolve) {
+          finishSecond = resolve;
+        });
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    if (finishSecond) finishSecond();
+    h.issuer.server.close();
+  });
+
+  const first = await purchase(h, port, 'ord_overlap_lock');
+  assert.strictEqual(first.status, 502);
+
+  await sleep(80);
+  const secondPromise = purchase(h, port, 'ord_overlap_lock');
+  await secondCalled;
+
+  // Attempt 1 settles while Attempt 2 is still in flight; Attempt 2 must remain held.
+  rejectFirst(new Error('FAKE late reject'));
+  await sleep(10);
+
+  const third = await purchase(h, port, 'ord_overlap_lock');
+  assert.strictEqual(third.status, 503);
+  assert.deepStrictEqual(third.json, { error: 'delivery in progress' });
+  assert.strictEqual(h.state.mintCount, 2);
+
+  finishSecond();
+  const second = await secondPromise;
+  assert.strictEqual(second.status, 200);
+  assert.deepStrictEqual(second.json, { issued: true, tier: 'pro' });
+
+  const fourth = await purchase(h, port, 'ord_overlap_lock');
+  assert.strictEqual(fourth.status, 200);
+  assert.strictEqual(fourth.json.idempotent, true);
+  assert.strictEqual(h.state.mintCount, 2);
+});
+
+test('abandoned first attempt succeeding while retry is in flight is not overwritten by retry', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-overlap-ok-'));
+  const events = new EventLog({ file: path.join(dir, 'events.jsonl') });
+  let tick = 0;
+  const stamps = ['2026-12-15T11:00:01.000Z', '2026-12-15T11:00:02.000Z'];
+  let deliveries = 0;
+  let finishFirst;
+  let finishSecond;
+  let signalSecondCalled;
+  const secondCalled = new Promise(function (resolve) {
+    signalSecondCalled = resolve;
+  });
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 200,
+      deliveryAbandonMs: 240,
+      events: events,
+      now: function () {
+        return stamps[tick++] || '2026-12-15T11:00:99.000Z';
+      },
+      deliverLicense: function () {
+        deliveries++;
+        if (deliveries === 1) {
+          return new Promise(function (resolve) {
+            finishFirst = resolve;
+          });
+        }
+        signalSecondCalled();
+        return new Promise(function (resolve) {
+          finishSecond = resolve;
+        });
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    if (finishFirst) finishFirst();
+    if (finishSecond) finishSecond();
+    h.issuer.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const first = await purchase(h, port, 'ord_overlap_ok');
+  assert.strictEqual(first.status, 502);
+
+  await sleep(80);
+  const secondPromise = purchase(h, port, 'ord_overlap_ok');
+  await secondCalled;
+
+  finishFirst();
+  await sleep(10);
+  finishSecond();
+  const second = await secondPromise;
+  assert.strictEqual(second.status, 200);
+  assert.deepStrictEqual(second.json, { issued: true, tier: 'pro' });
+
+  assert.strictEqual(h.issuer.ledger.get('ord_overlap_ok').issuedAt, stamps[0]);
+  const recent = events.recent(20);
+  const issued = recent.filter(function (e) {
+    return e.event === 'license.issued' && e.orderId === 'ord_overlap_ok';
+  });
+  const dup = recent.filter(function (e) {
+    return e.event === 'license.delivery_duplicate' && e.orderId === 'ord_overlap_ok';
+  });
+  assert.strictEqual(issued.length, 1);
+  assert.strictEqual(dup.length, 1);
+});
+
+test('abandoned first attempt rejecting after retry already issued emits no delivery_failed event', async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-late-fail-issued-'));
+  const events = new EventLog({ file: path.join(dir, 'events.jsonl') });
+  const unhandled = [];
+  const onUnhandled = function (reason) {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  let deliveries = 0;
+  let rejectFirst;
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 30,
+      deliveryAbandonMs: 80,
+      events: events,
+      deliverLicense: function () {
+        deliveries++;
+        if (deliveries === 1) {
+          return new Promise(function (resolve, reject) {
+            rejectFirst = reject;
+          });
+        }
+        return undefined;
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    process.removeListener('unhandledRejection', onUnhandled);
+    h.issuer.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const first = await purchase(h, port, 'ord_reject_after_issued');
+  assert.strictEqual(first.status, 502);
+
+  await sleep(105);
+  const retry = await purchase(h, port, 'ord_reject_after_issued');
+  assert.strictEqual(retry.status, 200);
+  assert.deepStrictEqual(retry.json, { issued: true, tier: 'pro' });
+
+  rejectFirst(new Error('FAKE late reject after issued'));
+  await sleep(30);
+
+  assert.strictEqual(unhandled.length, 0);
+  assert.strictEqual(h.issuer.ledger.has('ord_reject_after_issued'), true);
+  const recent = events.recent(20);
+  const failed = recent.filter(function (e) {
+    return e.event === 'license.delivery_failed' && e.orderId === 'ord_reject_after_issued';
+  });
+  assert.strictEqual(failed.length, 0, 'must not tell provider to retry an already-issued order');
+});
+
+test('throwing logger during timeout and late settlement still releases order', async function (t) {
+  const unhandled = [];
+  const onUnhandled = function (reason) {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  let deliveries = 0;
+  let rejectFirst;
+  const h = buildHarness({
+    deps: {
+      deliveryTimeoutMs: 30,
+      deliveryAbandonMs: 200,
+      log: function () {
+        throw new Error('log sink down');
+      },
+      deliverLicense: function () {
+        deliveries++;
+        if (deliveries === 1) {
+          return new Promise(function (resolve, reject) {
+            rejectFirst = reject;
+          });
+        }
+        return undefined;
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  t.after(function () {
+    process.removeListener('unhandledRejection', onUnhandled);
+    h.issuer.server.close();
+  });
+
+  const first = await purchase(h, port, 'ord_throw_log');
+  assert.strictEqual(first.status, 502);
+
+  rejectFirst(new Error('FAKE late reject'));
+  await sleep(30);
+  assert.strictEqual(unhandled.length, 0);
+
+  const retry = await purchase(h, port, 'ord_throw_log');
+  assert.strictEqual(retry.status, 200);
+  assert.deepStrictEqual(retry.json, { issued: true, tier: 'pro' });
+});
+
+test('invalid deliveryAbandonMs values fall back to default 600000 hold', async function (t) {
+  const invalidValues = [0, -5, NaN, Infinity, '10'];
+  for (let i = 0; i < invalidValues.length; i++) {
+    let finish;
+    const gate = new Promise(function (resolve) {
+      finish = resolve;
+    });
+    const h = buildHarness({
+      deps: {
+        deliveryTimeoutMs: 25,
+        deliveryAbandonMs: invalidValues[i],
+        deliverLicense: function () {
+          return gate;
+        },
+      },
+    });
+    const port = await listen(h.issuer.server);
+    t.after(function () {
+      finish();
+      h.issuer.server.close();
+    });
+
+    const first = await purchase(h, port, 'ord_bad_abandon_' + i);
+    assert.strictEqual(first.status, 502);
+
+    const retry = await purchase(h, port, 'ord_bad_abandon_' + i);
+    assert.strictEqual(retry.status, 503, 'invalid deliveryAbandonMs must fall back to default hold');
+    finish();
+  }
 });
