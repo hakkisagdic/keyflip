@@ -310,14 +310,17 @@ test('6. 400 invalid_grant marks dead, notifies once via desktop runner on darwi
   assert.strictEqual(r1.error, 'invalid_grant');
   assert.strictEqual(fetchCalls, 1);
   assert.strictEqual(notifyPayloads.length, 1);
-  const osascriptCalls1 = runnerCalls.filter((c) => c.cmd === '/usr/bin/osascript');
-  assert.strictEqual(osascriptCalls1.length, 1, 'desktop runner called once on darwin');
-  const scriptArg = osascriptCalls1[0].args.join(' ');
+  const expectedApp = path.join(ctx.home, 'Applications', 'Keyflip.app', 'Contents', 'MacOS', 'Keyflip');
+  const appCalls1 = runnerCalls.filter((c) => c.cmd === expectedApp);
+  assert.strictEqual(appCalls1.length, 1, 'desktop runner called once on darwin');
+  assert.strictEqual(runnerCalls.filter((c) => /osascript/i.test(c.cmd)).length, 0, 'never calls osascript on darwin');
+  const scriptArg = appCalls1[0].args.join(' ');
   assert.ok(scriptArg.indexOf('yahoo') !== -1, 'notification mentions account name');
   assert.ok(scriptArg.indexOf('keyflip login yahoo') !== -1, 'notification includes keyflip login <name>');
 
-  // Verify on linux that osascript is NEVER called even when a runner is present
+  // Verify on linux that the desktop runner is NEVER called even when desktop is enabled and a runner is present
   const linuxCtx = makeCtx({ platform: 'linux' });
+  notify.setConfig(linuxCtx, { desktop: true });
   const linuxRunnerCalls = [];
   linuxCtx.run = function (cmd, args) {
     linuxRunnerCalls.push({ cmd: cmd, args: args });
@@ -330,11 +333,7 @@ test('6. 400 invalid_grant marks dead, notifies once via desktop runner on darwi
     fetch: deadFetch,
     run: linuxCtx.run,
   });
-  assert.strictEqual(
-    linuxRunnerCalls.filter((c) => c.cmd === '/usr/bin/osascript').length,
-    0,
-    'never calls osascript on linux',
-  );
+  assert.strictEqual(linuxRunnerCalls.length, 0, 'never calls desktop runner on linux');
   fetchCalls = 1; // reset counter for darwin ctx checks below
 
   // Run 2 (15 min later, same stored blob): no fetch, no duplicate notification
@@ -349,7 +348,7 @@ test('6. 400 invalid_grant marks dead, notifies once via desktop runner on darwi
   assert.strictEqual(run2.results.find((r) => r.account === 'yahoo').status, 'dead');
   assert.strictEqual(fetchCalls, 1, 'fetch not called again while blob is unchanged');
   assert.strictEqual(
-    runnerCalls.filter((c) => c.cmd === '/usr/bin/osascript').length,
+    runnerCalls.filter((c) => c.cmd === expectedApp).length,
     1,
     'desktop notification not sent a second time',
   );

@@ -251,6 +251,63 @@ class QwenServerTests(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertIn("error", err)
 
+    def test_undecodable_images_return_400(self) -> None:
+        valid_png = make_png(10, 20, 30)
+        # PNG without IEND chunk (the 16 Dec truncated PNG shape)
+        png_no_iend = valid_png[:-12]
+        # PNG truncated mid-chunk
+        png_mid_chunk = valid_png[:20]
+        # PNG with corrupt zlib data inside IDAT
+        def _chunk(tag: bytes, payload: bytes) -> bytes:
+            import zlib as _z
+
+            return struct.pack("!I", len(payload)) + tag + payload + struct.pack("!I", _z.crc32(tag + payload) & 0xFFFFFFFF)
+
+        ihdr_1x1 = struct.pack("!IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        png_corrupt_idat = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr_1x1) + _chunk(b"IDAT", b"\x00\xff\xff\xff") + _chunk(b"IEND", b"")
+        ihdr_0x1 = struct.pack("!IIBBBBB", 0, 1, 8, 2, 0, 0, 0)
+        png_zero_dim = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr_0x1) + _chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00")) + _chunk(b"IEND", b"")
+        png_no_idat = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr_1x1) + _chunk(b"IEND", b"")
+        trunc_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00"
+        trunc_webp = b"RIFF\xff\x00\x00\x00WEBP"
+        trunc_gif = b"GIF89a\x01\x00\x01\x00"
+        unknown_bytes = b"not-an-image-at-all"
+
+        bad_samples = [
+            ("png_no_iend", png_no_iend),
+            ("png_mid_chunk", png_mid_chunk),
+            ("png_corrupt_idat", png_corrupt_idat),
+            ("png_zero_dim", png_zero_dim),
+            ("png_no_idat", png_no_idat),
+            ("trunc_jpeg", trunc_jpeg),
+            ("trunc_webp", trunc_webp),
+            ("trunc_gif", trunc_gif),
+            ("unknown_bytes", unknown_bytes),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            allowed = Path(tmpdir)
+            h = self.start_server(allow_dirs=[str(allowed)])
+            for name, payload in bad_samples:
+                b64 = base64.b64encode(payload).decode("ascii")
+                st_b64, err_b64 = request_json(h.port, "POST", "/api/embed", {"input": [{"image": b64}]})
+                self.assertEqual(st_b64, 400, msg=f"{name} base64 embed: {err_b64}")
+                self.assertTrue(err_b64.get("error"), msg=name)
+
+                img_file = allowed / f"{name}.bin"
+                img_file.write_bytes(payload)
+                st_path, err_path = request_json(
+                    h.port, "POST", "/api/embed", {"input": [{"image_path": str(img_file)}]}
+                )
+                self.assertEqual(st_path, 400, msg=f"{name} image_path embed: {err_path}")
+                self.assertTrue(err_path.get("error"), msg=name)
+
+                st_rerank, err_rerank = request_json(
+                    h.port, "POST", "/api/rerank", {"query": "q", "documents": [{"image": b64}]}
+                )
+                self.assertEqual(st_rerank, 400, msg=f"{name} rerank doc: {err_rerank}")
+                self.assertTrue(err_rerank.get("error"), msg=name)
+
     def test_image_path_allow_dir_and_symlink_escape(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -510,7 +567,7 @@ def _make_stub_torch(*, mps_available: bool = True, cuda_available: bool = False
 class QwenServerRealPathTests(unittest.TestCase):
     def setUp(self) -> None:
         self._saved_modules = {
-            name: sys.modules.get(name) for name in ("torch", "torch.nn")
+            name: sys.modules.get(name) for name in ("torch", "torch.nn", "PIL", "PIL.Image")
         }
         self._saved_sys_path = sys.path[:]
         self._saved_hf_offline = os.environ.get("HF_HUB_OFFLINE")
@@ -752,6 +809,133 @@ class Qwen3VLReranker:
             {"model_name_or_path": "/snap", "max_length": 1024, "dtype": "bfloat16"},
         )
         self.assertEqual(filtered, {"model_name_or_path": "/snap", "dtype": "bfloat16"})
+
+    def test_real_path_image_decode_400_and_server_fault_500(self) -> None:
+        stub_torch = _make_stub_torch(mps_available=True, cuda_available=False)
+        sys.modules["torch"] = stub_torch
+        sys.modules["torch.nn"] = stub_torch.nn
+
+        class UnidentifiedImageError(OSError):
+            pass
+
+        class DecompressionBombError(Exception):
+            pass
+
+        decode_mode = {"exc": None}
+
+        class StubPilImage:
+            def __init__(self, raw: bytes) -> None:
+                self._raw = raw
+
+            def __enter__(self) -> StubPilImage:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def load(self) -> None:
+                if decode_mode["exc"] is not None:
+                    raise decode_mode["exc"]
+
+            def convert(self, mode: str) -> bytes:
+                return self._raw
+
+        pil_pkg = types.ModuleType("PIL")
+        pil_image = types.ModuleType("PIL.Image")
+        pil_image.UnidentifiedImageError = UnidentifiedImageError
+        pil_image.DecompressionBombError = DecompressionBombError
+        pil_image.open = lambda bio: StubPilImage(bio.read())
+        pil_pkg.Image = pil_image
+        sys.modules["PIL"] = pil_pkg
+        sys.modules["PIL.Image"] = pil_image
+
+        embed_script = """import torch
+
+class StubModule(torch.nn.Module):
+    def to(self, *args, **kwargs):
+        return self
+    def eval(self):
+        return self
+
+class Qwen3VLEmbedder:
+    def __init__(self, model_name_or_path, max_length=None, **kwargs):
+        self.model = StubModule()
+
+    def process(self, inputs, normalize=True):
+        for item in inputs:
+            t = item.get("text")
+            if t == "trigger_runtime_err":
+                raise RuntimeError("mps out of memory")
+            if t == "trigger_os_err":
+                raise OSError("device lost")
+        return [[1.0, 0.0, 0.0, 0.0] for _ in inputs]
+"""
+        rerank_script = """import torch
+
+class StubModule(torch.nn.Module):
+    def to(self, *args, **kwargs):
+        return self
+    def eval(self):
+        return self
+
+class Qwen3VLReranker:
+    def __init__(self, model_name_or_path, max_length=None, **kwargs):
+        self.model = StubModule()
+
+    def process(self, payload):
+        return [0.5 for _ in payload["documents"]]
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap = Path(tmpdir)
+            scripts_dir = snap / "scripts"
+            scripts_dir.mkdir(parents=True)
+            (scripts_dir / "qwen3_vl_embedding.py").write_text(embed_script, encoding="utf-8")
+            (scripts_dir / "qwen3_vl_reranker.py").write_text(rerank_script, encoding="utf-8")
+
+            cfg = server.ServerConfig(
+                host="127.0.0.1",
+                port=0,
+                embed_model=str(snap),
+                rerank_model=str(snap),
+                fake=False,
+            )
+            httpd = server.create_server(cfg, log_fn=lambda _: None)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            self._servers.append((httpd, thread))
+            port = int(httpd.server_address[1])
+
+            good_b64 = base64.b64encode(make_png(1, 2, 3)).decode("ascii")
+            st_ok, _ = request_json(port, "POST", "/api/embed", {"input": [{"image": good_b64}]})
+            self.assertEqual(st_ok, 200)
+
+            for exc in (
+                OSError("image file is truncated"),
+                ValueError("invalid image palette"),
+                UnidentifiedImageError("cannot identify image file"),
+            ):
+                decode_mode["exc"] = exc
+                st, err = request_json(port, "POST", "/api/embed", {"input": [{"image": good_b64}]})
+                self.assertEqual(st, 400, msg=repr(exc))
+                self.assertIn("cannot decode image", err["error"])
+
+                st_r, err_r = request_json(
+                    port, "POST", "/api/rerank", {"query": {"image": good_b64}, "documents": ["doc"]}
+                )
+                self.assertEqual(st_r, 400, msg=repr(exc))
+                self.assertIn("cannot decode image", err_r["error"])
+
+            decode_mode["exc"] = None
+            for trigger in ("trigger_runtime_err", "trigger_os_err"):
+                st_500, err_500 = request_json(port, "POST", "/api/embed", {"input": [trigger]})
+                self.assertEqual(st_500, 500, msg=trigger)
+                self.assertIn("internal error", err_500["error"])
+
+            # Missing PIL must remain a 500 server fault, not 400.
+            with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+                st_no_pil, err_no_pil = request_json(port, "POST", "/api/embed", {"input": [{"image": good_b64}]})
+                self.assertEqual(st_no_pil, 500)
+                self.assertIn("internal error", err_no_pil["error"])
 
 
 if __name__ == "__main__":

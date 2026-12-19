@@ -95,7 +95,7 @@ function parseLog(text) {
 
     let time = null;
     let body = clean;
-    const timeMatch = /^\[(\d{2}:\d{2}:\d{2})\]\s*(.*)$/.exec(clean);
+    const timeMatch = /^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)|\d{2}:\d{2}:\d{2})\]\s*(.*)$/.exec(clean);
     if (timeMatch) {
       time = timeMatch[1];
       body = timeMatch[2];
