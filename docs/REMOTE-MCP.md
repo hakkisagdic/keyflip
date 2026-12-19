@@ -33,7 +33,14 @@ keyflip is its own single-user OAuth 2.1 authorization server:
 - A refresh token is spent on use. Presenting a spent one again revokes every token of that login.
 - Changing the password (`keyflip mcp passwd`) ends every OAuth login made with the old one.
 - Wrong passwords back off per client address (5 free tries, then 30 s doubling up to 1 h) and lock the
-  login page for everyone for 15 minutes after 20 failures in 15 minutes.
+  login page for everyone for 15 minutes after 20 failures in 15 minutes. Every attempt is counted before
+  the password is checked, and at most 2 password checks run at once (the rest get 429).
+- The client address is the socket address. Behind a tunnel or proxy that is the proxy itself, so every
+  remote client shares one address and the guard works as the global lock. `--trust-proxy` makes the
+  server take the last `X-Forwarded-For` entry of a loopback connection instead. Use it only when the
+  proxy in front SETS (overwrites) `X-Forwarded-For`; a proxy that appends to a client-sent header lets a
+  client forge its address. Whether Tailscale Funnel overwrites or appends is not verified yet, so leave
+  `--trust-proxy` off behind it until it is measured.
 
 For command-line clients there are static bearer tokens: `keyflip mcp token new [--name <label>]` prints a
 token once; `keyflip mcp token list` shows ids and labels; `keyflip mcp token revoke <id>` ends it at once.
@@ -77,7 +84,8 @@ The server stops on Ctrl-C (SIGINT) or SIGTERM. Run it under your own service ma
 `--tools` takes a comma list:
 
 - `readonly` (default): every tool whose annotations say `readOnlyHint: true`, minus the denylist below.
-- `all`: every tool, mutating ones included, still minus the denylist.
+- `all`: every tool, mutating ones included, still minus the denylist. A denylisted tool is never opened by
+  `all`; it is reachable only by its exact name.
 - an exact tool name: that tool, whatever its annotations. This is the only way to expose a mutating tool
   next to `readonly`, or a denylisted tool: `--tools readonly,keyflip_switch`.
 

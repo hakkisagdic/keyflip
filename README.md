@@ -1648,7 +1648,8 @@ keyflip mcp token list | keyflip mcp token revoke <id>
 
 By default (`--tools readonly`) only read-only tools are exposed, minus a denylist of read-only tools that
 touch credentials, read caller-named files or spend a key. A mutating tool is reachable only when you name
-it: `--tools readonly,keyflip_switch`. Host/Origin headers are checked against an allow-list (DNS-rebinding
+it: `--tools readonly,keyflip_switch`. `--tools all` adds every mutating tool but still never a denylisted
+one; a denylisted tool opens only by its exact name. Host/Origin headers are checked against an allow-list (DNS-rebinding
 guard; add hosts with `--allow-host`), wrong passwords back off and lock, and every remote call is written to
 the action log (time, client, tool; never arguments). Details and the full denylist with reasons:
 [docs/REMOTE-MCP.md](docs/REMOTE-MCP.md).

@@ -256,7 +256,8 @@ function createStore(ctx, opts) {
     const k = sha256hex(code || '');
     const g = codes.get(k);
     codes.delete(k);
-    if (!g || g.exp <= now()) return null;
+    // A code from before a password change is as dead as the tokens of that password.
+    if (!g || g.exp <= now() || g.epoch !== auth().epoch) return null;
     return g;
   }
 

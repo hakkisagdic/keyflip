@@ -33,6 +33,7 @@ const IP_BASE_LOCK_MS = 30 * 1000;
 const IP_MAX_LOCK_MS = 60 * 60 * 1000;
 const GLOBAL_WINDOW_MS = 15 * 60 * 1000;
 const GLOBAL_MAX_FAILURES = 20;
+const MAX_SCRYPT_INFLIGHT = 2;
 
 function isLoopback(addr) {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
@@ -66,8 +67,11 @@ function createGuard(now) {
       globalFails.push(t);
       if (globalFails.length >= GLOBAL_MAX_FAILURES) globalLockedUntil = t + GLOBAL_WINDOW_MS;
     },
+    // A success refunds the attempt it was charged for (fail() runs BEFORE the password check, so a
+    // parallel burst cannot slip past the lock while scrypt is still running).
     ok: function (ip) {
       perIp.delete(ip);
+      globalFails.pop();
     },
   };
 }
@@ -229,7 +233,7 @@ function sendHtml(res, status, html, extra) {
 }
 
 // ---- server -------------------------------------------------------------------------------------
-// opts: { port (0 = ephemeral), allowedTools: Set, publicUrl, allowHosts: [], allowOrigins: [],
+// opts: { port (0 = ephemeral), allowedTools: Set, publicUrl, allowHosts: [], allowOrigins: [], trustProxy,
 //         now(), accessTtlMs, staleTracker }
 // -> Promise<{ server, port, baseUrl, close() }>
 function start(ctx, opts) {
@@ -247,6 +251,7 @@ function start(ctx, opts) {
   const store = mcpauth.createStore(ctx, { now: now, accessTtlMs: opts.accessTtlMs });
   const guard = createGuard(now);
   const sessions = new Map(); // id -> { clientId, lastSeen }
+  const stats = { scryptInflight: 0, scryptMaxInflight: 0, scryptCalls: 0 };
   let staleMode;
   try {
     staleMode = process.env.KEYFLIP_MCP_CHILD === '1' ? 'off' : _config.get(ctx, 'mcp.staleCode');
@@ -274,7 +279,11 @@ function start(ctx, opts) {
         throw new Error('--public-url must be https');
     }
     const extra = (opts.allowHosts || []).slice();
-    if (pub) extra.push(pub.host);
+    if (pub) {
+      cfg.hosts.add(pub.host.toLowerCase());
+      cfg.origins.add(pub.origin.toLowerCase());
+      if (pub.protocol === 'https:') extra.push(pub.host);
+    }
     extra.forEach(function (h) {
       const host = String(h).toLowerCase();
       cfg.hosts.add(host);
@@ -291,9 +300,10 @@ function start(ctx, opts) {
   function clientIp(req) {
     const sock = req.socket.remoteAddress || '';
     const xff = req.headers['x-forwarded-for'];
-    // Behind a local proxy/tunnel every socket is loopback; the proxy APPENDS the real peer, so the
-    // last entry is the one a client cannot forge.
-    if (isLoopback(sock) && typeof xff === 'string' && xff.trim()) {
+    // Only with trustProxy (--trust-proxy): then the proxy in front must SET (overwrite) the header,
+    // never append to a client-sent one. Without it every proxied client shares the socket address and
+    // the guard works as the global lock.
+    if (opts.trustProxy && isLoopback(sock) && typeof xff === 'string' && xff.trim()) {
       const parts = xff.split(',');
       return parts[parts.length - 1].trim().slice(0, 64);
     }
@@ -442,9 +452,24 @@ function start(ctx, opts) {
         'Retry-After': String(Math.ceil(wait / 1000)),
       });
     }
-    const ok = await store.verifyPassword(q.password || '');
+    // Charge the attempt FIRST, before any await; a correct password refunds it below. An attempt
+    // turned away by the scrypt cap stays charged: it is part of the burst.
+    guard.fail(ip);
+    // scrypt costs 32 MB and real CPU: at most MAX_SCRYPT_INFLIGHT run at once, the rest get 429.
+    if (stats.scryptInflight >= MAX_SCRYPT_INFLIGHT) {
+      logmod.log('mcp-http login refused (busy) ip=' + ip);
+      return sendHtml(res, 429, loginPage(q, client, 'Too many attempts at once. Try again.'), { 'Retry-After': '1' });
+    }
+    stats.scryptInflight++;
+    stats.scryptCalls++;
+    if (stats.scryptInflight > stats.scryptMaxInflight) stats.scryptMaxInflight = stats.scryptInflight;
+    let ok;
+    try {
+      ok = await store.verifyPassword(q.password || '');
+    } finally {
+      stats.scryptInflight--;
+    }
     if (!ok) {
-      guard.fail(ip);
       logmod.log('mcp-http login failed ip=' + ip + ' client=' + q.client_id);
       return sendHtml(res, 401, loginPage(q, client, 'Wrong password.'));
     }
@@ -669,6 +694,7 @@ function start(ctx, opts) {
         port: port,
         baseUrl: cfg.baseUrl,
         resource: cfg.resource,
+        stats: stats,
         close: function () {
           return new Promise(function (r) {
             server.close(function () {

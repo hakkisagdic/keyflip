@@ -4842,6 +4842,7 @@ async function cmdMcpHttp(ctx, rest) {
       publicUrl: flagValue(rest, '--public-url'),
       allowHosts: flagValues(rest, '--allow-host'),
       allowOrigins: flagValues(rest, '--allow-origin'),
+      trustProxy: rest.indexOf('--trust-proxy') !== -1,
     });
   } catch (e) {
     return fail(e.message);

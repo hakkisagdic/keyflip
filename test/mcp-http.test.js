@@ -572,3 +572,113 @@ test('mcp-http: docs/REMOTE-MCP.md lists every denylisted tool', function () {
     assert.ok(doc.indexOf('| `' + name + '` |') !== -1, 'missing from the doc: ' + name);
   });
 });
+
+// ---- review round 1 (FAB-5767) ----
+
+test('mcp-http: 50 parallel wrong passwords trip the lockout and never run more than 2 scrypt at once', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    const burst = [];
+    for (let i = 0; i < 50; i++)
+      burst.push(req(srv, 'POST', '/authorize', { form: authorizeForm(clientId, pk, 'FAKE-wrong-' + i) }));
+    const statuses = (await Promise.all(burst)).map(function (r) {
+      return r.status;
+    });
+    assert.ok(
+      statuses.every(function (s) {
+        return s === 401 || s === 429;
+      }),
+      statuses.join(','),
+    );
+    assert.ok(srv.stats.scryptMaxInflight <= 2, 'scrypt concurrency ' + srv.stats.scryptMaxInflight);
+    assert.ok(srv.stats.scryptCalls <= 5, 'per-address budget exceeded: ' + srv.stats.scryptCalls + ' scrypt runs');
+    const after = await req(srv, 'POST', '/authorize', { form: authorizeForm(clientId, pk, PASSWORD) });
+    assert.strictEqual(after.status, 429, 'locked after the burst, even for the right password');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: an authorization code issued before a password change is rejected', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    const a = await req(srv, 'POST', '/authorize', { form: authorizeForm(clientId, pk, PASSWORD) });
+    assert.strictEqual(a.status, 302);
+    const code = new URL(a.headers.location).searchParams.get('code');
+    _mcpauth.setPassword(ctx, PASSWORD + '-new');
+    const t = await req(srv, 'POST', '/token', {
+      form: {
+        grant_type: 'authorization_code',
+        code: code,
+        redirect_uri: REDIRECT,
+        client_id: clientId,
+        code_verifier: pk.verifier,
+      },
+    });
+    assert.strictEqual(t.status, 400);
+    assert.strictEqual(t.json.error, 'invalid_grant');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: X-Forwarded-For is ignored unless trustProxy is set', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx);
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    for (let i = 0; i < 5; i++) {
+      const r = await req(srv, 'POST', '/authorize', {
+        headers: { 'X-Forwarded-For': '203.0.113.' + i },
+        form: authorizeForm(clientId, pk, 'FAKE-wrong-' + i),
+      });
+      assert.strictEqual(r.status, 401);
+    }
+    const spoof = await req(srv, 'POST', '/authorize', {
+      headers: { 'X-Forwarded-For': '203.0.113.99' },
+      form: authorizeForm(clientId, pk, PASSWORD),
+    });
+    assert.strictEqual(spoof.status, 429, 'a forged XFF must not give a fresh address');
+  } finally {
+    await srv.close();
+  }
+  const ctx2 = mkctx();
+  const srv2 = await startServer(ctx2, { trustProxy: true });
+  try {
+    const clientId = await register(srv2);
+    const pk = pkcePair();
+    for (let i = 0; i < 5; i++)
+      await req(srv2, 'POST', '/authorize', {
+        headers: { 'X-Forwarded-For': '203.0.113.1' },
+        form: authorizeForm(clientId, pk, 'FAKE-wrong'),
+      });
+    const other = await req(srv2, 'POST', '/authorize', {
+      headers: { 'X-Forwarded-For': '203.0.113.2' },
+      form: authorizeForm(clientId, pk, PASSWORD),
+    });
+    assert.strictEqual(other.status, 302, 'with trustProxy the proxy-set address counts');
+  } finally {
+    await srv2.close();
+  }
+});
+
+test('mcp-http: an http loopback --public-url allows its own http origin', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx, { publicUrl: 'http://127.0.0.1:9999' });
+  try {
+    const r = await req(srv, 'POST', '/register', {
+      headers: { Host: '127.0.0.1:9999', Origin: 'http://127.0.0.1:9999' },
+      json: { client_name: 'FAKE-browser', redirect_uris: [REDIRECT] },
+    });
+    assert.strictEqual(r.status, 201, r.text);
+  } finally {
+    await srv.close();
+  }
+});

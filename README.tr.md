@@ -1655,7 +1655,8 @@ keyflip mcp token list | keyflip mcp token revoke <id>
 
 Varsayılan (`--tools readonly`) yalnız salt okunur araçları açar; kimlik bilgisine dokunan, çağıranın
 verdiği dosyayı okuyan ya da bir anahtarı harcayan salt okunur araçlar bir ret listesiyle dışarıda kalır.
-Değişiklik yapan bir araç yalnız adı verilirse açılır: `--tools readonly,keyflip_switch`. Host/Origin
+Değişiklik yapan bir araç yalnız adı verilirse açılır: `--tools readonly,keyflip_switch`. `--tools all`
+değişiklik yapan bütün araçları açar ama ret listesindekileri asla; onlar yalnız tam adıyla açılır. Host/Origin
 başlıkları izin listesine göre denetlenir (DNS rebinding koruması; `--allow-host` ile ad eklenir), yanlış
 parola bekletir ve kilitler, her uzak çağrı eylem günlüğüne yazılır (zaman, istemci, araç; argümanlar asla).
 Ayrıntılar ve gerekçeli ret listesi: [docs/REMOTE-MCP.md](docs/REMOTE-MCP.md).
