@@ -1614,3 +1614,41 @@ test('mcp-http: docs describe the --flag=value form, the session cap and the cal
   assert.match(doc, /least recently/);
   assert.match(doc, /5 minutes/);
 });
+
+test('mcp-http: a server error after listen is logged and does not end the process', async function () {
+  const ctx = mkctx();
+  logmod.init(ctx.configDir, false);
+  const srv = await startServer(ctx);
+  try {
+    const err = Object.assign(new Error('FAKE accept failure'), { code: 'EMFILE' });
+    assert.doesNotThrow(function () {
+      srv.server.emit('error', err);
+    }, 'an error after listen must not be an unhandled EventEmitter error');
+    assert.ok(srv.server.listening, 'the server is still listening');
+    const r = await req(srv, 'GET', '/.well-known/oauth-protected-resource');
+    assert.strictEqual(r.status, 200, r.text);
+    const log = fs.readFileSync(path.join(ctx.configDir, 'logs', 'keyflip.log'), 'utf8');
+    const lines = log.split('\n').filter(function (l) {
+      return l.indexOf('mcp-http server error') !== -1;
+    });
+    assert.strictEqual(lines.length, 1, log);
+    assert.match(lines[0], /mcp-http server error code=EMFILE$/);
+    assert.ok(lines[0].indexOf('FAKE accept failure') === -1, 'only the code is logged');
+  } finally {
+    await srv.close();
+    logmod.init(null, false);
+  }
+});
+
+test('mcp-http: an address already in use still makes start() reject', async function () {
+  const ctx = mkctx();
+  const first = await startServer(ctx);
+  try {
+    await assert.rejects(startServer(ctx, { port: first.port }), function (e) {
+      return e && e.code === 'EADDRINUSE';
+    });
+    assert.ok(first.server.listening, 'the first server keeps listening');
+  } finally {
+    await first.close();
+  }
+});

@@ -765,6 +765,11 @@ function start(ctx, opts) {
     server.once('error', reject);
     server.listen(opts.port != null ? opts.port : 8797, '127.0.0.1', function () {
       server.removeListener('error', reject);
+      // A lasting listener: a later server error (an accept failure such as EMFILE) is logged and never
+      // throws, so it cannot end the process. Only the code is written, never a request, header or token.
+      server.on('error', function (e) {
+        logmod.log('mcp-http server error code=' + logField(e && e.code ? e.code : 'unknown', 100));
+      });
       const port = server.address().port;
       try {
         configure(port);
