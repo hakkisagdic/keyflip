@@ -315,7 +315,7 @@ test('an empty keepsake store audits clean instead of throwing', function () {
 test('applyScrub with a frozen clock keeps two distinct history bundles intact', function (t) {
   if (!HAS_GIT) return t.skip('git not installed');
   const ctx = mkrepo();
-  write(ctx, 'notes.md', 'key: sk-FAKE-LEAKSCAN-0001\n');
+  write(ctx, 'notes.md', 'key: FAKE-LEAKSCAN-0001\n');
   commitAll(ctx.configDir, 'first commit');
 
   const leaks = [{ file: 'notes.md', trackedNow: false, confidence: 'high', kinds: ['anthropic-api-key'] }];

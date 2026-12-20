@@ -488,19 +488,19 @@ test('clisurfaces: same-millisecond switchTo backups do not overwrite each other
   write(
     ctx,
     '.grok/settings.json',
-    JSON.stringify({ apiKey: 'sk-FAKE-GROK-ALICE', email: 'alice@x.ai', userId: 'u-alice' }),
+    JSON.stringify({ apiKey: 'FAKE-GROK-ALICE', email: 'alice@x.ai', userId: 'u-alice' }),
   );
   clisurfaces.capture(ctx, 'grok', { name: 'alice' });
-  write(ctx, '.grok/settings.json', JSON.stringify({ apiKey: 'sk-FAKE-GROK-BOB', email: 'bob@x.ai', userId: 'u-bob' }));
+  write(ctx, '.grok/settings.json', JSON.stringify({ apiKey: 'FAKE-GROK-BOB', email: 'bob@x.ai', userId: 'u-bob' }));
   clisurfaces.capture(ctx, 'grok', { name: 'bob' });
 
-  const live1 = JSON.stringify({ apiKey: 'sk-FAKE-GROK-LIVE-1', email: 'live1@x.ai', userId: 'u-live-1' });
+  const live1 = JSON.stringify({ apiKey: 'FAKE-GROK-LIVE-1', email: 'live1@x.ai', userId: 'u-live-1' });
   write(ctx, '.grok/settings.json', live1);
   const sw1 = clisurfaces.switchTo(ctx, 'grok', 'alice', {});
   assert.strictEqual(sw1.switched, true);
   assert.ok(sw1.backup);
 
-  const live2 = JSON.stringify({ apiKey: 'sk-FAKE-GROK-LIVE-2', email: 'live2@x.ai', userId: 'u-live-2' });
+  const live2 = JSON.stringify({ apiKey: 'FAKE-GROK-LIVE-2', email: 'live2@x.ai', userId: 'u-live-2' });
   write(ctx, '.grok/settings.json', live2);
   const sw2 = clisurfaces.switchTo(ctx, 'grok', 'bob', {});
   assert.strictEqual(sw2.switched, true);
@@ -524,7 +524,7 @@ test('clisurfaces: same-millisecond switchTo backups do not overwrite each other
     write(
       ctx,
       '.grok/settings.json',
-      JSON.stringify({ apiKey: 'sk-FAKE-GROK-LIVE-' + i, email: 'live' + i + '@x.ai', userId: 'u-live-' + i }),
+      JSON.stringify({ apiKey: 'FAKE-GROK-LIVE-LOOP', email: 'live' + i + '@x.ai', userId: 'u-live-' + i }),
     );
     clisurfaces.switchTo(ctx, 'grok', target, {});
   }

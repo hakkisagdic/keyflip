@@ -480,17 +480,17 @@ test('same-millisecond applyFromProfile and signOutApp backups do not overwrite 
     s.cfg,
     JSON.stringify({
       locale: 'en-US',
-      'oauth:tokenCache': 'TOKEN-B-V1',
-      'oauth:tokenCacheV2': 'TOKEN-B-V2',
+      'oauth:tokenCache': 'FAKE-TOKEN-B-V1',
+      'oauth:tokenCacheV2': 'FAKE-TOKEN-B-V2',
       keep: 'me',
     }),
   );
-  fs.writeFileSync(s.cookies, 'sessionKey COOKIES-B');
+  fs.writeFileSync(s.cookies, 'sessionKey FAKE-COOKIES-B');
   appauth.snapshotToProfile(s.ctx, 'B');
 
   const liveFirst = JSON.stringify({
     locale: 'en-US',
-    'oauth:tokenCacheV2': 'TOKEN-LIVE-1',
+    'oauth:tokenCacheV2': 'FAKE-TOKEN-LIVE-1',
     marker: 'apply-first',
   });
   fs.writeFileSync(s.cfg, liveFirst);
@@ -498,7 +498,7 @@ test('same-millisecond applyFromProfile and signOutApp backups do not overwrite 
 
   const liveSecond = JSON.stringify({
     locale: 'en-US',
-    'oauth:tokenCacheV2': 'TOKEN-LIVE-2',
+    'oauth:tokenCacheV2': 'FAKE-TOKEN-LIVE-2',
     marker: 'apply-second',
   });
   fs.writeFileSync(s.cfg, liveSecond);
@@ -527,22 +527,22 @@ test('same-millisecond applyFromProfile and signOutApp backups do not overwrite 
     s2.cfg,
     JSON.stringify({
       locale: 'en-US',
-      'oauth:tokenCacheV2': 'TOKEN-OUT-1',
+      'oauth:tokenCacheV2': 'FAKE-TOKEN-OUT-1',
       marker: 'signout-first',
     }),
   );
-  fs.writeFileSync(s2.cookies, 'sessionKey COOKIES-OUT-1');
+  fs.writeFileSync(s2.cookies, 'sessionKey FAKE-COOKIES-OUT-1');
   assert.strictEqual(appauth.signOutApp(s2.ctx).ok, true);
 
   fs.writeFileSync(
     s2.cfg,
     JSON.stringify({
       locale: 'en-US',
-      'oauth:tokenCacheV2': 'TOKEN-OUT-2',
+      'oauth:tokenCacheV2': 'FAKE-TOKEN-OUT-2',
       marker: 'signout-second',
     }),
   );
-  fs.writeFileSync(s2.cookies, 'sessionKey COOKIES-OUT-2');
+  fs.writeFileSync(s2.cookies, 'sessionKey FAKE-COOKIES-OUT-2');
   assert.strictEqual(appauth.signOutApp(s2.ctx).ok, true);
 
   const bdir2 = path.join(s2.ctx.configDir, 'backups');
@@ -564,11 +564,11 @@ test('same-millisecond applyFromProfile and signOutApp backups do not overwrite 
   );
   assert.strictEqual(
     fs.readFileSync(path.join(bdir2, 'cookies-2026-01-01T00-00-00-000Z'), 'utf8'),
-    'sessionKey COOKIES-OUT-1',
+    'sessionKey FAKE-COOKIES-OUT-1',
   );
   assert.strictEqual(
     fs.readFileSync(path.join(bdir2, 'cookies-2026-01-01T00-00-00-000Z.1'), 'utf8'),
-    'sessionKey COOKIES-OUT-2',
+    'sessionKey FAKE-COOKIES-OUT-2',
   );
 });
 
