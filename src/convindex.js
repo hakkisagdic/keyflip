@@ -28,6 +28,7 @@ import * as _convaccounts from './convaccounts.js';
 import * as _bm25 from './bm25.js';
 import * as _embed from './embed.js';
 import * as _secretscan from './secretscan.js';
+import * as _leakclass from './leakclass.js';
 import * as _pii from './pii.js';
 import * as _convmask from './convmask.js';
 import * as _fsutil from './fsutil.js';
@@ -1831,7 +1832,7 @@ function prepareEmbedInput(text, space, opts) {
   const o = opts || {};
   let out = String(text == null ? '' : text);
   const masked = {};
-  const sec = _secretscan.maskSecrets(out, { includeGenericHex: false });
+  const sec = _secretscan.maskSecrets(out, { includeGenericHex: false, patterns: _secretscan.EMBED_PATTERNS });
   out = sec.text;
   const lined = _secretscan.redactLines(out, { marker: _secretscan.SECRET_MARKER });
   out = lined.text;
@@ -1853,9 +1854,13 @@ function prepareEmbedInput(text, space, opts) {
   }
 
   const checkFn = typeof o.residualCheck === 'function' ? o.residualCheck : _convscrub.residualCheck;
-  const checkOpts = cfg.maskPii
-    ? { categories: cfg.categories, custom: cfg.custom, includeGenericHex: false }
-    : { categories: ['secret'], custom: [], includeGenericHex: false };
+  const checkOpts = {
+    categories: cfg.maskPii ? cfg.categories : ['secret'],
+    custom: cfg.maskPii ? cfg.custom : [],
+    includeGenericHex: false,
+    remote: cfg.isRemote,
+    embedInput: true,
+  };
   const resCheck = checkFn(out, checkOpts);
   const clean = !!(resCheck && resCheck.clean);
   const residual = clean ? {} : extractResidualCategories(resCheck);
@@ -10508,6 +10513,12 @@ function sortCountsObject(obj) {
   return out;
 }
 
+// Between two chunks of a gitleaks batch, so that no rule matches from one into the next. Rules cross a few blanks, up to
+// five newlines (curl) or 300 characters (a Kubernetes secret); a private key goes on to the next `KEY-----` after 64 or
+// more characters, so it ends in here and is dropped. The blank lines are where gitleaks itself may cut a long input.
+const AUDIT_SEPARATOR = '\n\n' + '#'.repeat(300) + '\nKEY-----\n' + '#\n'.repeat(5) + '\n';
+const AUDIT_SEPARATOR_LINES = AUDIT_SEPARATOR.split('\n').length - 1;
+
 // Counts-only audit of the exact text embedInput() would send for a layer (main or raw).
 // Never returns or logs chunk text, masked values, or digests.
 async function auditEmbedInput(ctx, opts) {
@@ -10544,116 +10555,161 @@ async function auditEmbedInput(ctx, opts) {
   let chunksChecked = 0;
   let dirty = 0;
 
-  let tmpDir = null;
-  let fileIdx = 0;
+  // FAB-4806: gitleaks reads each batch from standard input, so the text never reaches the disk and a run stopped at any
+  // point leaves nothing behind. A finding is reduced to safe fields (leakclass) before the next batch. No raw report is
+  // kept; gitleaks runs with --redact.
+  const wantFindings = !!opts.gitleaksFindings;
+  const batchLimit = opts.gitleaksBatchBytes || 8 * 1024 * 1024;
+  const progressEvery = opts.progressEveryMs || 5 * 60 * 1000;
+  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+  let lastProgress = Date.now();
   let batchChunks = [];
+  let batchIndex = [];
   let batchBytes = 0;
-  const flushGitleaksBatch = () => {
-    if (!tmpDir || !batchChunks.length) return;
-    fileIdx++;
-    const filePath = path.join(tmpDir, 'sample-' + String(fileIdx).padStart(4, '0') + '.txt');
-    _fsutil.atomicWrite(filePath, batchChunks.join('\n\n') + '\n', 0o600);
+  let batchLine = 1;
+  let glTotal = 0;
+  let glError = null;
+  let glMissing = false;
+  const glByRule = Object.create(null);
+  const glSummary = _leakclass.createSummary(opts.findingsMax);
+
+  const runGitleaksBatch = () => {
+    if (!batchChunks.length || glMissing) {
+      batchChunks = [];
+      batchIndex = [];
+      batchBytes = 0;
+      batchLine = 1;
+      return;
+    }
+    const body = batchChunks.join(AUDIT_SEPARATOR) + '\n';
+    const index = batchIndex;
     batchChunks = [];
+    batchIndex = [];
     batchBytes = 0;
+    batchLine = 1;
+    // From the root folder, so no .gitleaks.toml or .gitleaksignore of the caller's folder applies.
+    const res = childProcess.spawnSync(
+      gitleaksBin,
+      ['stdin', '--redact', '--no-banner', '--ignore-gitleaks-allow', '--report-format', 'json', '--report-path', '-'],
+      {
+        input: body,
+        cwd: path.parse(process.cwd()).root,
+        env: env,
+        encoding: 'utf8',
+        maxBuffer: 256 * 1024 * 1024,
+        timeout: opts.gitleaksTimeoutMs || 600000,
+      },
+    );
+    if (res.error && res.error.code === 'ENOENT') {
+      glMissing = true;
+      return;
+    }
+    if (res.error) {
+      glError = 'gitleaks failed (' + (res.error.code || 'error') + ')';
+      return;
+    }
+    if (res.status !== 0 && res.status !== 1) {
+      glError = 'gitleaks failed (exit ' + res.status + ')';
+      return;
+    }
+    // gitleaks ends with 1 both when it found something and when it could not start (a bad config). It prints `[]` for a
+    // clean text, so no report means the batch was not scanned.
+    let parsed = null;
+    try {
+      parsed = JSON.parse(String(res.stdout || ''));
+    } catch {
+      parsed = null;
+    }
+    if (!Array.isArray(parsed)) {
+      glError = 'gitleaks gave no valid report (exit ' + res.status + ')';
+      return;
+    }
+    let lines = null;
+    for (const f of parsed) {
+      if (!f || typeof f !== 'object') continue;
+      const ruleId = String(f.RuleID || f.ruleID || f.ruleId || f.rule || 'unknown');
+      const startLine = Number(f.StartLine);
+      const hasLine = Number.isInteger(startLine) && startLine >= 1;
+      let chunkId = 'unknown';
+      if (hasLine) {
+        // A match can start at the newline before its chunk and end at the one after it.
+        const endLine = Math.max(startLine, Number(f.EndLine) || startLine);
+        const at = Math.max(_leakclass.chunkAt(index, startLine), _leakclass.chunkAt(index, startLine + 1));
+        if (at < 0 || endLine > index[at].end + 1) continue; // not in the text of one chunk
+        chunkId = index[at].id;
+      }
+      glTotal++;
+      glByRule[ruleId] = (glByRule[ruleId] || 0) + 1;
+      if (!wantFindings) continue;
+      let row;
+      if (hasLine) {
+        if (!lines) lines = body.split('\n');
+        const region = _leakclass.findingRegion(lines, f);
+        row = _leakclass.classifyFinding(region.text, region.startCol, region.endCol, ruleId);
+      } else {
+        row = _leakclass.classifyFinding('', NaN, NaN, ruleId);
+      }
+      glSummary.add(Object.assign({ chunkId: chunkId }, row));
+    }
   };
 
   let gitleaksResult = null;
-  try {
-    let names = [];
-    if (fs.existsSync(cDir)) {
-      try {
-        names = fs
-          .readdirSync(cDir)
-          .filter((f) => f.endsWith('.jsonl'))
-          .sort();
-      } catch {
-        names = [];
-      }
+  let names = [];
+  if (fs.existsSync(cDir)) {
+    try {
+      names = fs
+        .readdirSync(cDir)
+        .filter((f) => f.endsWith('.jsonl'))
+        .sort();
+    } catch {
+      names = [];
     }
-    for (const name of names) {
+  }
+  for (const [nameIdx, name] of names.entries()) {
+    if (sample != null && chunksChecked >= sample) break;
+    const chunks = readChunks(path.join(cDir, name));
+    let ci = 0;
+    for (const c of chunks) {
       if (sample != null && chunksChecked >= sample) break;
-      const chunks = readChunks(path.join(cDir, name));
-      for (const c of chunks) {
-        if (sample != null && chunksChecked >= sample) break;
-        const prep = prepareEmbedInput(c.text, space, embedInOpts);
-        const maskedText = prep.text.slice(0, EMBED_MAX_CHARS);
-        chunksChecked++;
-        for (const k of Object.keys(prep.masked || {})) {
-          const cnt = prep.masked[k] || 0;
-          if (cnt > 0) maskedTotals[k] = (maskedTotals[k] || 0) + cnt;
-        }
-        if (!prep.clean) {
-          dirty++;
-          addRefusedCounts(dirtyByCategory, prep.residual);
-        }
-        if (gitleaksBin) {
-          if (!tmpDir) {
-            tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-audit-'));
-            try {
-              fs.chmodSync(tmpDir, 0o700);
-            } catch {
-              /* windows */
-            }
-          }
-          batchChunks.push(maskedText);
-          batchBytes += Buffer.byteLength(maskedText, 'utf8') + 2;
-          if (batchBytes >= 1024 * 1024) flushGitleaksBatch();
-        }
+      ci++;
+      const prep = prepareEmbedInput(c.text, space, embedInOpts);
+      const maskedText = prep.text.slice(0, EMBED_MAX_CHARS);
+      chunksChecked++;
+      for (const k of Object.keys(prep.masked || {})) {
+        const cnt = prep.masked[k] || 0;
+        if (cnt > 0) maskedTotals[k] = (maskedTotals[k] || 0) + cnt;
+      }
+      if (!prep.clean) {
+        dirty++;
+        addRefusedCounts(dirtyByCategory, prep.residual);
+      }
+      if (gitleaksBin && !glMissing) {
+        const nLines = maskedText.split('\n').length;
+        const rawId = name.replace(/\.jsonl$/, '') + '#' + (Number.isInteger(c.n) ? c.n : ci);
+        batchIndex.push({
+          // `~` is in no safe name, so the fallback id of a file can never be the id of another one.
+          id: /^[A-Za-z0-9._:#@-]{1,120}$/.test(rawId) ? rawId : '~file' + String(nameIdx + 1) + '#' + ci,
+          start: batchLine,
+          end: batchLine + nLines - 1,
+        });
+        batchLine += nLines - 1 + AUDIT_SEPARATOR_LINES;
+        batchChunks.push(maskedText);
+        batchBytes += Buffer.byteLength(maskedText, 'utf8') + AUDIT_SEPARATOR.length;
+        if (batchBytes >= batchLimit) runGitleaksBatch();
+      }
+      if (onProgress && Date.now() - lastProgress >= progressEvery) {
+        lastProgress = Date.now();
+        onProgress({ chunksChecked: chunksChecked, dirty: dirty, gitleaks: glTotal });
       }
     }
-
-    if (gitleaksBin) {
-      if (chunksChecked === 0) {
-        gitleaksResult = { total: 0, byRule: {} };
-      } else {
-        flushGitleaksBatch();
-        const res = childProcess.spawnSync(
-          gitleaksBin,
-          ['dir', '--redact', '--no-banner', '--report-format', 'json', '--report-path', '-', tmpDir],
-          {
-            env: env,
-            encoding: 'utf8',
-            maxBuffer: 64 * 1024 * 1024,
-            timeout: opts.gitleaksTimeoutMs || 120000,
-          },
-        );
-        if (res.error && res.error.code === 'ENOENT') {
-          gitleaksResult = null;
-        } else if (res.error) {
-          gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks failed (' + (res.error.code || 'error') + ')' };
-        } else if (res.status === 0 || res.status === 1) {
-          let parsed = [];
-          const rawOut = String(res.stdout || '').trim();
-          if (rawOut) {
-            try {
-              parsed = JSON.parse(rawOut);
-            } catch {
-              parsed = null;
-            }
-          }
-          if (!Array.isArray(parsed)) {
-            gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks returned invalid JSON' };
-          } else {
-            const byRule = Object.create(null);
-            for (const f of parsed) {
-              if (!f || typeof f !== 'object') continue;
-              const ruleId = String(f.RuleID || f.ruleID || f.ruleId || f.rule || 'unknown');
-              byRule[ruleId] = (byRule[ruleId] || 0) + 1;
-            }
-            gitleaksResult = { total: parsed.length, byRule: sortCountsObject(byRule) };
-          }
-        } else {
-          gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks failed (exit ' + res.status + ')' };
-        }
-      }
-    }
-  } finally {
-    if (tmpDir) {
-      try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        /* best-effort */
-      }
+  }
+  if (gitleaksBin && chunksChecked > 0) runGitleaksBatch();
+  if (gitleaksBin && !glMissing) {
+    gitleaksResult = { total: glTotal, byRule: sortCountsObject(glByRule) };
+    if (glError) gitleaksResult.error = glError;
+    if (wantFindings) {
+      gitleaksResult.findings = glSummary.rows();
+      if (glSummary.dropped() > 0) gitleaksResult.findingsDropped = glSummary.dropped();
     }
   }
 

@@ -545,7 +545,7 @@ test('FAB-3646 raw row with older PATTERN_VERSION is re-scrubbed in place before
   assert.ok(sentText.includes(secretscan.SECRET_MARKER));
 });
 
-test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitleaks in 0700 temp dir, and handle missing gitleaks', async function (t) {
+test('FAB-3646 --audit-embed-input CLI and MCP report counts only, feed gitleaks on standard input, and handle missing gitleaks', async function (t) {
   const ctx = makeCtxIsolated(t);
   const secret = makeSecretToken();
   const email = makeEmail();
@@ -587,7 +587,7 @@ test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitlea
   const idx = await convindex.build(ctx, { embed: false });
   assert.strictEqual(idx.ok, true);
 
-  // Create a fake gitleaks executable on PATH that verifies dir mode 0700 and returns findings JSON.
+  // Create a fake gitleaks executable on PATH that records what it was given and returns findings JSON.
   const binDir = path.join(ctx.home, 'fake-bin');
   const emptyBinDir = path.join(ctx.home, 'empty-bin');
   const obsPath = path.join(ctx.home, 'gitleaks-observed.json');
@@ -599,12 +599,10 @@ test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitlea
     [
       '#!' + process.execPath,
       'const fs = require("fs");',
-      'const dir = process.argv[process.argv.length - 1];',
-      'const st = fs.statSync(dir);',
-      'const files = fs.readdirSync(dir);',
+      'const input = fs.readFileSync(0, "utf8");',
       'fs.writeFileSync(' +
         JSON.stringify(obsPath) +
-        ', JSON.stringify({ dir: dir, mode: st.mode & 0o777, files: files }));',
+        ', JSON.stringify({ argv: process.argv.slice(2), bytes: input.length }));',
       'process.stdout.write(JSON.stringify([',
       '  { RuleID: "generic-api-key", Match: "redacted" },',
       '  { RuleID: "generic-api-key", Match: "redacted" },',
@@ -640,11 +638,11 @@ test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitlea
     assert.strictEqual(combinedOut.indexOf(val), -1, 'audit output leaked fixture value: ' + val);
   });
 
-  // Temp dir was mode 0700 during gitleaks execution and deleted afterwards.
+  // The text went in on standard input: no folder or file is named.
   const obs = JSON.parse(fs.readFileSync(obsPath, 'utf8'));
-  assert.strictEqual(obs.mode, 0o700);
-  assert.ok(obs.files.length >= 1);
-  assert.strictEqual(fs.existsSync(obs.dir), false, 'temporary audit directory must be deleted');
+  assert.strictEqual(obs.argv[0], 'stdin');
+  assert.ok(obs.bytes > 0);
+  assert.ok(!obs.argv.some((a) => a.indexOf(path.sep) !== -1), 'no path is passed to gitleaks');
 
   // Without gitleaks on PATH: gitleaks field is null.
   const cliNoGl = runCli(ctx, ['conv', 'index', '--audit-embed-input', '--remote', '--json'], {
@@ -1006,3 +1004,62 @@ test('FAB-3646 + FAB-3820 --embed-raw --shard 1/2 --embed-url re-scrubs only sha
   assert.strictEqual(s2StatAfter.ino, s2StatBefore.ino, 'shard-2 chunk file inode must be unchanged');
   assert.strictEqual(s2StatAfter.mtimeMs, s2StatBefore.mtimeMs, 'shard-2 chunk file mtime must be unchanged');
 });
+
+test(
+  'FAB-4806 --gitleaks-findings lists each finding in text and in --json, without its value',
+  { skip: process.platform === 'win32' },
+  async function (t) {
+    const ctx = makeCtxIsolated(t);
+    const value = 'FAKE-0000-abcd';
+    writeClaude(ctx, 'sess-findings', [
+      {
+        type: 'user',
+        timestamp: '2026-12-01T10:00:00.000Z',
+        cwd: '/work/proj',
+        message: { role: 'user', content: 'export OPENAI_API_KEY=' + value },
+      },
+    ]);
+    assert.strictEqual((await convindex.build(ctx, { embed: false })).ok, true);
+    const binDir = path.join(ctx.home, 'fake-bin');
+    fs.mkdirSync(binDir);
+    fs.writeFileSync(
+      path.join(binDir, 'gitleaks'),
+      [
+        '#!' + process.execPath,
+        'const lines = require("fs").readFileSync(0, "utf8").split("\\n");',
+        'const i = lines.findIndex((l) => l.includes("OPENAI_API_KEY"));',
+        'const at = lines[i].indexOf("OPENAI_API_KEY") + (i > 0 ? 2 : 1);',
+        'const f = { RuleID: "generic-api-key", StartLine: i + 1, EndLine: i + 1, StartColumn: at, EndColumn: at + 28 };',
+        'process.stdout.write(JSON.stringify([f, f]));',
+        'process.exit(1);',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const run = (...more) => {
+      const r = runCli(ctx, ['conv', 'index', '--audit-embed-input', '--remote'].concat(more), {
+        PATH: binDir + path.delimiter + (process.env.PATH || ''),
+      });
+      assert.strictEqual(r.status, 0, r.stderr);
+      assert.ok(!(r.stdout + r.stderr).includes(value), 'the output holds the value');
+      return r.stdout;
+    };
+    const found = JSON.parse(run('--gitleaks-findings', '--json')).gitleaks;
+    assert.strictEqual(found.total, 2);
+    assert.strictEqual(found.findings.length, 1);
+    const { chunkId, ...row } = found.findings[0];
+    assert.match(chunkId, /^[A-Za-z0-9._:@-]+#\d+$/);
+    assert.deepStrictEqual(row, {
+      ruleId: 'generic-api-key',
+      keyName: 'api_key',
+      shape: 'other',
+      nearMarker: true,
+      count: 2,
+    });
+    const text = run('--gitleaks-findings');
+    assert.ok(text.includes('gitleaks: 2 finding(s) (generic-api-key=2)'), text);
+    assert.ok(text.includes('generic-api-key chunk=' + chunkId + ' key=api_key shape=other marker=yes x2'), text);
+    // Without the flag there is no list.
+    assert.ok(!run().includes('chunk='));
+    assert.strictEqual(JSON.parse(run('--json')).gitleaks.findings, undefined);
+  },
+);

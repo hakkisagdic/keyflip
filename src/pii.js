@@ -175,6 +175,12 @@ function detect(text, opts) {
     if (cat === 'secret') {
       secretscan.SECRET_PATTERNS.forEach(function (p) {
         if (p.proseSkip && !includeGenericHex) return;
+        if (p.spans) {
+          secretscan.patternSpans(p, s).forEach(function (sp) {
+            matches.push({ start: sp.start, end: sp.end, label: 'secret', match: s.slice(sp.start, sp.end) });
+          });
+          return;
+        }
         Array.prototype.push.apply(matches, collect(s, p.re, 'secret', p.validate));
       });
     } else if (BUILTIN[cat]) {
@@ -195,19 +201,25 @@ function detect(text, opts) {
 
 // ---- Redaction --------------------------------------------------------------------------
 
-// Resolve overlaps: keep the OUTERMOST/LONGEST span, never double-redact. Greedy over spans
-// sorted by (start asc, end desc): accept a span only if it starts at/after the last accepted
-// span's end. A nested or partially-overlapping shorter span is dropped.
+// Resolve overlaps, never double-redact. Over spans sorted by (start asc, end desc): a span inside the last kept one is
+// dropped (the OUTERMOST wins, with its label); one that overlaps it in part is merged into it, so no end of either stays
+// readable. A merged span is 'secret' when either is, else it keeps the first label.
 function resolve(matches) {
   const sorted = matches.slice().sort(function (a, b) {
     return a.start - b.start || b.end - a.end;
   });
   const kept = [];
-  let lastEnd = -1;
   for (let i = 0; i < sorted.length; i++) {
-    if (sorted[i].start >= lastEnd) {
-      kept.push(sorted[i]);
-      lastEnd = sorted[i].end;
+    const m = sorted[i];
+    const last = kept[kept.length - 1];
+    if (!last || m.start >= last.end) {
+      kept.push(m);
+    } else if (m.end > last.end) {
+      const merged = Object.assign({}, last, { end: m.end, label: m.label === 'secret' ? 'secret' : last.label });
+      if (typeof last.match === 'string' && typeof m.match === 'string') {
+        merged.match = last.match + m.match.slice(last.end - m.start);
+      } else delete merged.match;
+      kept[kept.length - 1] = merged;
     }
   }
   return kept;
@@ -256,11 +268,7 @@ function embedMarker(label) {
 }
 
 function customTerms(terms) {
-  const rawList = Array.isArray(terms)
-    ? terms
-    : typeof terms === 'string'
-      ? terms.split(',')
-      : [];
+  const rawList = Array.isArray(terms) ? terms : typeof terms === 'string' ? terms.split(',') : [];
   const out = [];
   for (let i = 0; i < rawList.length && out.length < MAX_CUSTOM; i++) {
     const term = rawList[i] == null ? '' : String(rawList[i]).trim();
@@ -414,6 +422,7 @@ export {
   DEFAULT_CATEGORIES,
   detect,
   scrub,
+  resolve,
   redactString,
   embedMarker,
   customTerms,
