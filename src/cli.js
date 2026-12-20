@@ -11278,6 +11278,21 @@ function convVectorsLine(r, alwaysShowRemaining) {
           : ''),
     );
   }
+  const skippedSources = (r.embedding.skipped || []).length;
+  if (r.embedding.error && r.embedded && skippedSources) {
+    return style.warn(
+      'Vectors: ' +
+        r.embedded +
+        ' conversation(s) embedded · ' +
+        skippedSources +
+        ' skipped · ' +
+        (r.embedding.stoppedOnErrors ? 'stopped: ' : 'last error: ') +
+        r.embedding.error +
+        (alwaysShowRemaining || r.embedding.remainingSources
+          ? ' · ' + (r.embedding.remainingSources || 0) + ' remaining'
+          : ''),
+    );
+  }
   if (r.embedding.error) {
     return style.warn('Vectors failed: ' + r.embedding.error);
   }
