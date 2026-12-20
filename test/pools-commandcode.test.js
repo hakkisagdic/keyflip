@@ -401,3 +401,317 @@ test('quotatable: Command Code and Qoder rows read from pools cache; wrong Qoder
   const ccReason = quotatable.explainMissing(ctx2, 'commandcode', deps);
   assert.match(ccReason, /keyflip pools/);
 });
+
+test(
+  'commandcode: body read shares the request timeout, even when json() ignores the abort signal, while bad JSON stays parse',
+  { timeout: 2500 },
+  async (t) => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    t.after(() => process.off('unhandledRejection', onUnhandled));
+
+    // 1a. json() hangs forever and ignores the abort signal.
+    const ctx1 = ctxFor(t);
+    writeCommandCodeAuth(ctx1, { apiKey: FAKE_KEY, userName: 'alice', userId: 'usr_1' });
+    const start1 = Date.now();
+    const hungRows = await pools.readCommandCode(ctx1, NOW, {
+      timeoutMs: 30,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => {}),
+      }),
+    });
+    const elapsed1 = Date.now() - start1;
+    assert.ok(elapsed1 < 1000, 'stalled body read must return near timeout, took ' + elapsed1 + 'ms');
+    assert.strictEqual(hungRows.length, 1);
+    assert.strictEqual(hungRows[0].state, 'unknown');
+    assert.strictEqual(hungRows[0].reason, 'Command Code API timed out');
+
+    // 1b. json() aborts when signal fires.
+    const abortRows = await pools.readCommandCode(ctx1, NOW, {
+      timeoutMs: 30,
+      fetch: async (_url, init) => ({
+        ok: true,
+        status: 200,
+        json: () =>
+          new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => {
+              const e = new Error('aborted');
+              e.name = 'AbortError';
+              reject(e);
+            });
+          }),
+      }),
+    });
+    assert.strictEqual(abortRows.length, 1);
+    assert.strictEqual(abortRows[0].state, 'unknown');
+    assert.strictEqual(abortRows[0].reason, 'Command Code API timed out');
+
+    // 1c. Late rejections from json() and fetch() after timeout produce no unhandledRejection.
+    const lateJsonRows = await pools.readCommandCode(ctx1, NOW, {
+      timeoutMs: 25,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: () =>
+          new Promise((_resolve, reject) => {
+            setTimeout(() => reject(new Error('late json failure')), 45);
+          }),
+      }),
+    });
+    assert.strictEqual(lateJsonRows.length, 1);
+    assert.strictEqual(lateJsonRows[0].state, 'unknown');
+    assert.strictEqual(lateJsonRows[0].reason, 'Command Code API timed out');
+
+    const lateFetchRows = await pools.readCommandCode(ctx1, NOW, {
+      timeoutMs: 25,
+      fetch: () =>
+        new Promise((_resolve, reject) => {
+          setTimeout(() => reject(new Error('late fetch failure')), 45);
+        }),
+    });
+    assert.strictEqual(lateFetchRows.length, 1);
+    assert.strictEqual(lateFetchRows[0].state, 'unknown');
+    assert.strictEqual(lateFetchRows[0].reason, 'Command Code API timed out');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.strictEqual(unhandled.length, 0, 'no unhandledRejection from late failures');
+
+    // 1d. Invalid JSON stays parse error.
+    const parseRows = await pools.readCommandCode(ctx1, NOW, {
+      timeoutMs: 500,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError('Unexpected token');
+        },
+      }),
+    });
+    assert.strictEqual(parseRows.length, 1);
+    assert.strictEqual(parseRows[0].state, 'unknown');
+    assert.strictEqual(parseRows[0].reason, 'Command Code API returned invalid JSON');
+
+    // 1e. Existing cache older than 10 min falls back to stale with timeout reason on stalled body.
+    const ctx2 = ctxFor(t);
+    writeCommandCodeAuth(ctx2, { apiKey: FAKE_KEY, userName: 'alice', userId: 'usr_1' });
+    await pools.readCommandCode(ctx2, NOW - 12 * MIN, { fetch: makeGoodFetch().fn });
+    const staleRows = await pools.readCommandCode(ctx2, NOW, {
+      timeoutMs: 30,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => {}),
+      }),
+    });
+    assert.strictEqual(staleRows.length, 3);
+    staleRows.forEach((r) => {
+      assert.strictEqual(r.state, 'stale');
+      assert.strictEqual(r.stale, true);
+      assert.strictEqual(r.reason, 'Command Code API timed out');
+    });
+  },
+);
+
+test('quotatable: Command Code cache is hidden after logout, login change, or missing authSig', async (t) => {
+  const ctx = ctxFor(t);
+  const authFile = writeCommandCodeAuth(ctx, { apiKey: FAKE_KEY, userName: 'alice', userId: 'usr_1' });
+  await pools.readCommandCode(ctx, NOW - 2 * MIN, { fetch: makeGoodFetch().fn });
+
+  // Initially returns the 3 live alice rows.
+  const initialRows = await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {}, coverage: false });
+  const initialCc = initialRows.filter((r) => r.tool === 'commandcode');
+  assert.strictEqual(initialCc.length, 3);
+  initialCc.forEach((r) => {
+    assert.strictEqual(r.account, 'alice');
+    assert.strictEqual(r.source, 'live');
+  });
+
+  // After logout (auth.json removed): no cached rows shown.
+  fs.unlinkSync(authFile);
+  const loggedOutNoCov = await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {}, coverage: false });
+  assert.strictEqual(loggedOutNoCov.filter((r) => r.tool === 'commandcode').length, 0);
+  const loggedOutCov = await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {} });
+  const loggedOutCc = loggedOutCov.filter((r) => r.tool === 'commandcode');
+  assert.strictEqual(loggedOutCc.length, 1);
+  assert.strictEqual(loggedOutCc[0].account, '-');
+  assert.strictEqual(loggedOutCc[0].pool, '-');
+  assert.strictEqual(loggedOutCc[0].used, null);
+  assert.strictEqual(loggedOutCc[0].left, null);
+
+  // After login change (different apiKey): no old alice row shown.
+  writeCommandCodeAuth(ctx, {
+    apiKey: crypto.randomUUID(),
+    userName: 'bob',
+    userId: 'usr_2',
+  });
+  const switchedNoCov = await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {}, coverage: false });
+  assert.strictEqual(switchedNoCov.filter((r) => r.tool === 'commandcode').length, 0);
+  const switchedCov = await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {} });
+  assert.strictEqual(
+    switchedCov.some((r) => r.tool === 'commandcode' && r.account === 'alice'),
+    false,
+  );
+
+  // After login change (same apiKey, different userName): no old alice row shown.
+  writeCommandCodeAuth(ctx, { apiKey: FAKE_KEY, userName: 'charlie', userId: 'usr_1' });
+  const renamedNoCov = await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {}, coverage: false });
+  assert.strictEqual(renamedNoCov.filter((r) => r.tool === 'commandcode').length, 0);
+
+  // Missing or empty authSig in cache: hidden in quotatable AND not reused by pools.readCommandCode.
+  writeCommandCodeAuth(ctx, { apiKey: FAKE_KEY, userName: 'alice', userId: 'usr_1' });
+  const cacheFile = path.join(ctx.configDir, 'pools', 'commandcode-usage.json');
+  const origDoc = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  for (const variant of ['missing', 'empty']) {
+    const doc = Object.assign({}, origDoc);
+    if (variant === 'missing') delete doc.authSig;
+    else doc.authSig = '';
+    fs.writeFileSync(cacheFile, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
+
+    const rows = await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {}, coverage: false });
+    assert.strictEqual(
+      rows.filter((r) => r.tool === 'commandcode').length,
+      0,
+      'quotatable must hide cache with ' + variant + ' authSig',
+    );
+
+    let fetchCalls = 0;
+    const good = makeGoodFetch();
+    await pools.readCommandCode(ctx, NOW, {
+      fetch: async (url, init) => {
+        fetchCalls += 1;
+        return good.fn(url, init);
+      },
+    });
+    assert.ok(fetchCalls >= 1, 'pools.readCommandCode must not reuse cache with ' + variant + ' authSig');
+  }
+});
+
+test('quotatable: reset window, expired balance, unknown state, or numberless Command Code rows are last-known even under 10 min old', async (t) => {
+  // Window ended after the reading (age 5 min < 10 min).
+  const ctx = ctxFor(t);
+  writeCommandCodeAuth(ctx, { apiKey: FAKE_KEY, userName: 'alice', userId: 'usr_1' });
+  const readAtMs = NOW - 5 * MIN;
+  await pools.readCommandCode(ctx, readAtMs, {
+    fetch: makeGoodFetch({ fiveHourResetAt: NOW - 1 * MIN, fiveHourExceeded: true }).fn,
+  });
+
+  const replayed = await pools.readCommandCode(ctx, NOW, {
+    fetch: async () => {
+      throw new Error('should replay cache');
+    },
+  });
+  const replayedFiveHour = replayed.find((r) => r.pool === 'five-hour');
+  const replayedMonthly = replayed.find((r) => r.pool === 'monthly');
+  assert.notStrictEqual(replayedFiveHour.state, 'out');
+  assert.strictEqual(replayedFiveHour.state, 'stale');
+  assert.strictEqual(replayedMonthly.state, 'live');
+
+  const qRows = await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {}, coverage: false });
+  const qFiveHour = qRows.find((r) => r.tool === 'commandcode' && r.pool === 'five-hour');
+  const qMonthly = qRows.find((r) => r.tool === 'commandcode' && r.pool === 'monthly');
+  assert.strictEqual(qFiveHour.used, null);
+  assert.strictEqual(qFiveHour.left, null);
+  assert.strictEqual(qFiveHour.resetsAt, null);
+  assert.strictEqual(qFiveHour.source, 'last-known');
+  assert.strictEqual(qFiveHour.reason, 'the window reset after this reading');
+  assert.strictEqual(qMonthly.source, 'live');
+  assert.strictEqual(qMonthly.used, 8.75);
+  assert.strictEqual(qMonthly.left, 20);
+
+  // Expired balance, unknown state, unrecognized state, numberless live row, and left-only live row under 10 min old.
+  const injected = [
+    {
+      source: 'commandcode',
+      account: 'alice',
+      pool: 'monthly',
+      kind: 'balance',
+      unit: 'usd',
+      state: 'live',
+      asOf: iso(NOW - 2 * MIN),
+      expiresAt: iso(NOW - 1 * MIN),
+      used: 8.75,
+      left: 20,
+    },
+    {
+      source: 'commandcode',
+      account: 'alice',
+      pool: 'unknown-pool',
+      kind: 'balance',
+      unit: 'usd',
+      state: 'unknown',
+      asOf: iso(NOW - 2 * MIN),
+      reason: 'Command Code API timed out',
+      used: 1,
+      left: 2,
+    },
+    {
+      source: 'commandcode',
+      account: 'alice',
+      pool: 'mystery-pool',
+      kind: 'balance',
+      unit: 'usd',
+      state: 'mystery',
+      asOf: iso(NOW - 2 * MIN),
+      used: 1,
+      left: 2,
+    },
+    {
+      source: 'commandcode',
+      account: 'alice',
+      pool: 'empty-pool',
+      kind: 'balance',
+      unit: 'usd',
+      state: 'live',
+      asOf: iso(NOW - 2 * MIN),
+      used: null,
+      left: null,
+    },
+    {
+      source: 'commandcode',
+      account: 'alice',
+      pool: 'left-only-pool',
+      kind: 'balance',
+      unit: 'usd',
+      state: 'live',
+      asOf: iso(NOW - 2 * MIN),
+      used: null,
+      left: 15,
+    },
+  ];
+  const injRows = await quotatable.buildRows(ctx, {
+    nowMs: NOW,
+    which: () => false,
+    env: {},
+    coverage: false,
+    readCommandCodePool: async () => injected,
+  });
+  const byPool = (name) => injRows.find((r) => r.tool === 'commandcode' && r.pool === name);
+
+  const expired = byPool('monthly');
+  assert.strictEqual(expired.used, null);
+  assert.strictEqual(expired.left, null);
+  assert.strictEqual(expired.source, 'last-known');
+  assert.strictEqual(expired.reason, 'expired since this reading');
+
+  const unk = byPool('unknown-pool');
+  assert.strictEqual(unk.used, null);
+  assert.strictEqual(unk.left, null);
+  assert.strictEqual(unk.source, 'last-known');
+
+  const mystery = byPool('mystery-pool');
+  assert.strictEqual(mystery.used, null);
+  assert.strictEqual(mystery.left, null);
+  assert.strictEqual(mystery.source, 'last-known');
+
+  const empty = byPool('empty-pool');
+  assert.strictEqual(empty.used, null);
+  assert.strictEqual(empty.left, null);
+  assert.strictEqual(empty.source, 'last-known');
+
+  const leftOnly = byPool('left-only-pool');
+  assert.strictEqual(leftOnly.used, null);
+  assert.strictEqual(leftOnly.left, 15);
+  assert.strictEqual(leftOnly.source, 'live');
+});

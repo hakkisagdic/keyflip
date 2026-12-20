@@ -20,6 +20,8 @@ import * as _limitsignal from './limitsignal.js';
 import * as _identity from './identity.js';
 import * as _claudesources from './claudesources.js';
 import * as _toolusage from './toolusage.js';
+import * as _commandcode from './commandcode.js';
+import { commandCodeAuthSig } from './pools.js';
 
 const RECORDS_FILE = 'quota-records.json';
 const KNOWN_TOOLS = [
@@ -483,11 +485,21 @@ function makeRow(fields) {
 }
 
 function readCommandCodePoolCache(ctx) {
-  if (!ctx || !ctx.configDir) return null;
+  if (!ctx || !ctx.configDir || (!ctx.home && !ctx.commandCodeHome)) return null;
+  const live = _commandcode.readAuth(_commandcode.authPath(ctx));
+  if (!live.present || !live.auth || typeof live.auth.apiKey !== 'string' || !live.auth.apiKey.trim()) {
+    return null;
+  }
+  const authSig = commandCodeAuthSig(live.auth.apiKey.trim(), live.identity);
   try {
     const p = path.join(ctx.configDir, 'pools', 'commandcode-usage.json');
     const doc = JSON.parse(fs.readFileSync(p, 'utf8'));
-    if (!doc || typeof doc !== 'object' || !Array.isArray(doc.rows) || !doc.rows.length) return null;
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc) || !Array.isArray(doc.rows) || !doc.rows.length) {
+      return null;
+    }
+    if (typeof doc.authSig !== 'string' || !doc.authSig || doc.authSig !== authSig) {
+      return null;
+    }
     return { readAt: isoOrNull(doc.readAt), rows: doc.rows };
   } catch {
     return null;
@@ -1588,14 +1600,28 @@ async function buildRows(ctx, deps) {
       const asOf = isoOrNull(p.asOf) || ccDocReadAt;
       const age = ageSecondsOf(asOf, nowMs);
       const unit = p.unit === 'usd' ? 'usd' : p.unit === 'credits' ? 'credits' : 'pct';
-      const resetsIso = isoOrNull(p.resetsAt || p.expiresAt);
-      const resetMs = resetsIso ? Date.parse(resetsIso) : NaN;
-      const resetSince = p.kind === 'window' && Number.isFinite(resetMs) && resetMs <= nowMs;
-      const expiredSince = p.kind === 'balance' && p.expiresAt && Number.isFinite(resetMs) && resetMs <= nowMs;
-      const isUnknown = p.state === 'unknown';
-      const src = p.state !== 'stale' && age !== null && age * 1000 <= 10 * 60 * 1000 ? 'live' : 'last-known';
-      const used = !isUnknown && !resetSince && !expiredSince && typeof p.used === 'number' ? p.used : null;
-      const left = !isUnknown && !resetSince && !expiredSince && typeof p.left === 'number' ? p.left : null;
+      const windowResetIso = isoOrNull(p.resetsAt);
+      const windowResetMs = windowResetIso ? Date.parse(windowResetIso) : NaN;
+      const expiresIso = isoOrNull(p.expiresAt);
+      const expiresMs = expiresIso ? Date.parse(expiresIso) : NaN;
+      const resetsIso = windowResetIso || expiresIso;
+      const resetSince = p.kind === 'window' && Number.isFinite(windowResetMs) && windowResetMs <= nowMs;
+      const expiredSince = p.kind === 'balance' && Number.isFinite(expiresMs) && expiresMs <= nowMs;
+      const hasLiveState = p.state === 'live' || p.state === 'out';
+      const isUnknown = !hasLiveState && p.state !== 'stale';
+      const used =
+        !isUnknown && !resetSince && !expiredSince && typeof p.used === 'number' && Number.isFinite(p.used)
+          ? p.used
+          : null;
+      const left =
+        !isUnknown && !resetSince && !expiredSince && typeof p.left === 'number' && Number.isFinite(p.left)
+          ? p.left
+          : null;
+      const hasNumber = used !== null || left !== null;
+      const src =
+        hasLiveState && !resetSince && !expiredSince && hasNumber && age !== null && age * 1000 <= 10 * 60 * 1000
+          ? 'live'
+          : 'last-known';
       let reason;
       if (isUnknown) reason = sanitizeReason(p.reason || 'unavailable', ctx);
       else if (resetSince) reason = 'the window reset after this reading';
