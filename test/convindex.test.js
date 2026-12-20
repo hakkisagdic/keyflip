@@ -511,6 +511,66 @@ test('embed batches retry a flaky endpoint instead of failing the run', async fu
   assert.ok(st.vectorChunks > 0, 'vectors were written');
 });
 
+// Four one-message conversations; `failWith(n)` gives the message the n-th distinct source fails with (null = embeds).
+async function embedFour(failWith) {
+  const ctx = ctxFor();
+  for (const n of [1, 2, 3, 4]) {
+    writeClaude(ctx, 'src-' + n, [
+      { type: 'user', message: { role: 'user', content: 'Made-up conversation text number ' + n + '.' } },
+    ]);
+  }
+  const order = [];
+  let calls = 0;
+  const report = await convindex.build(ctx, {
+    embed: true,
+    sleep: async () => {},
+    post: async function (_url, body) {
+      calls++;
+      const key = body.input.join('\n');
+      if (!order.includes(key)) order.push(key);
+      const message = failWith(order.indexOf(key) + 1);
+      if (message) throw new Error(message);
+      return { model: body.model, embeddings: body.input.map(() => Array(8).fill(0.5)) };
+    },
+  });
+  return { ctx: ctx, report: report, calls: calls, tried: order.length };
+}
+
+test('FAB-5248: three sources in a row answered http 500 are skipped and recorded, the next source still embeds', async function () {
+  const { ctx, report, tried } = await embedFour((n) => (n <= 3 ? 'embed endpoint returned http 500' : null));
+  assert.strictEqual(tried, 4, 'the source behind the three bad ones is reached');
+  assert.strictEqual(report.embedded, 1);
+  assert.strictEqual(report.ok, false);
+  assert.strictEqual(report.embedding.errors, 3);
+  assert.strictEqual(report.embedding.skipped.length, 3);
+  const sources = readManifest(ctx).sources;
+  for (const row of report.embedding.skipped) {
+    assert.deepStrictEqual(Object.keys(row).sort(), ['chunks', 'id'], 'id and chunk count only, no text');
+    assert.strictEqual(row.chunks, sources[row.id].chunks);
+    assert.ok(!sources[row.id].vec, 'a skipped source stays pending');
+  }
+  assert.strictEqual(new Set(report.embedding.skipped.map((row) => row.id)).size, 3);
+});
+
+test('FAB-5248: an unreachable or timed out endpoint still stops the run after three sources', async function () {
+  for (const message of ['embed endpoint unreachable (ECONNREFUSED)', 'embed endpoint timed out']) {
+    const { report, calls, tried } = await embedFour(() => message);
+    assert.strictEqual(tried, 3, message);
+    assert.strictEqual(calls, 9, '3 sources x 3 attempts');
+    assert.strictEqual(report.ok, false);
+    assert.strictEqual(report.embedding.skipped, undefined);
+  }
+});
+
+test('FAB-5248: an http answer shows the endpoint is up, so it ends an unreachable streak', async function () {
+  const { report, tried } = await embedFour((n) =>
+    n === 3 ? 'embed endpoint returned http 500' : 'embed endpoint unreachable (ECONNRESET)',
+  );
+  assert.strictEqual(tried, 4);
+  assert.strictEqual(report.embedding.errors, 4);
+  assert.strictEqual(report.embedding.skipped.length, 1);
+});
+
 test('a source that keeps failing is skipped, the rest still embed', async function () {
   const ctx = ctxFor();
   writeClaude(ctx, 'db-1', [
@@ -3903,15 +3963,25 @@ test('FAB-5360: corrupt partial files (short, wrong dim with dims>0 and dims=0, 
     assert.strictEqual(fs.statSync(outFile).size, 10 * expectedDim * 4, label + ' final vector file size matches');
   }
 
-  await runCorruptCase('short-f32', null, (pVec, pMeta, hashes) => {
-    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4 - 4));
-    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
-  }, 8);
+  await runCorruptCase(
+    'short-f32',
+    null,
+    (pVec, pMeta, hashes) => {
+      fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4 - 4));
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
+    },
+    8,
+  );
 
-  await runCorruptCase('extra-bytes-f32', null, (pVec, pMeta, hashes) => {
-    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4 + 4));
-    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
-  }, 8);
+  await runCorruptCase(
+    'extra-bytes-f32',
+    null,
+    (pVec, pMeta, hashes) => {
+      fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4 + 4));
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
+    },
+    8,
+  );
 
   await runCorruptCase(
     'wrong-dim-configured',
@@ -3942,28 +4012,53 @@ test('FAB-5360: corrupt partial files (short, wrong dim with dims>0 and dims=0, 
     15,
   );
 
-  await runCorruptCase('bad-json', null, (pVec, pMeta) => {
-    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4));
-    fs.writeFileSync(pMeta, '{broken');
-  }, 8);
+  await runCorruptCase(
+    'bad-json',
+    null,
+    (pVec, pMeta) => {
+      fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4));
+      fs.writeFileSync(pMeta, '{broken');
+    },
+    8,
+  );
 
-  await runCorruptCase('orphan-f32', null, (pVec) => {
-    fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4));
-  }, 8);
+  await runCorruptCase(
+    'orphan-f32',
+    null,
+    (pVec) => {
+      fs.writeFileSync(pVec, Buffer.alloc(4 * 8 * 4));
+    },
+    8,
+  );
 
-  await runCorruptCase('orphan-json', null, (_pVec, pMeta, hashes) => {
-    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
-  }, 8);
+  await runCorruptCase(
+    'orphan-json',
+    null,
+    (_pVec, pMeta, hashes) => {
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: hashes.slice(0, 4) }));
+    },
+    8,
+  );
 
-  await runCorruptCase('empty-hashes', null, (pVec, pMeta) => {
-    fs.writeFileSync(pVec, Buffer.alloc(0));
-    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: [] }));
-  }, 8);
+  await runCorruptCase(
+    'empty-hashes',
+    null,
+    (pVec, pMeta) => {
+      fs.writeFileSync(pVec, Buffer.alloc(0));
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: [] }));
+    },
+    8,
+  );
 
-  await runCorruptCase('blank-hash-item', null, (pVec, pMeta) => {
-    fs.writeFileSync(pVec, Buffer.alloc(1 * 8 * 4));
-    fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: [''] }));
-  }, 8);
+  await runCorruptCase(
+    'blank-hash-item',
+    null,
+    (pVec, pMeta) => {
+      fs.writeFileSync(pVec, Buffer.alloc(1 * 8 * 4));
+      fs.writeFileSync(pMeta, JSON.stringify({ dim: 8, hashes: [''] }));
+    },
+    8,
+  );
 });
 
 test('FAB-5360: partial checkpoint writes at 25-batch mark, 120-second mark (injected clock), appends across checkpoints, and saves in stop path', async function () {

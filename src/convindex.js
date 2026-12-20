@@ -4260,10 +4260,18 @@ async function runEmbedPhase({
                   break;
                 }
                 // One unreadable source must not abandon the sources behind it. Only a streak of
-                // consecutive failures means the endpoint is down: then stop hammering it.
-                consecutiveFails++;
+                // unreachable or timed out errors means the endpoint is down: then stop hammering it.
+                // An HTTP status is an answer: the endpoint is up and refused this source, so skip it.
+                const failure = (e && e.message) || String(e);
+                if (failure.startsWith('embed endpoint returned http')) {
+                  consecutiveFails = 0;
+                  report.embedding.skipped = report.embedding.skipped || [];
+                  report.embedding.skipped.push({ id: id, chunks: chunks.length });
+                } else if (/embed endpoint (unreachable|timed out)/.test(failure)) {
+                  consecutiveFails++;
+                }
                 report.embedding.errors = (report.embedding.errors || 0) + 1;
-                report.embedding.error = (e && e.message) || String(e);
+                report.embedding.error = failure;
                 report.ok = false; // embedding is incomplete even if the chunks are fine
                 if (consecutiveFails >= 3) break; // the endpoint is down: stop hammering it
                 continue;
