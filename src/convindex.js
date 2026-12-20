@@ -4301,11 +4301,11 @@ async function runEmbedPhase({
                 report.embedding.error = (e && e.message) || String(e);
                 report.ok = false; // embedding is incomplete even if the chunks are fine
                 failed.push({ id: id, chunks: chunks.length, endpoint: !!(e && e.endpointFailure) });
-                if (failed.length < 3) continue;
                 if (embedPaused(ctx, holdFiles)) {
                   guard.log(recordPaused()); // no request, so nobody knows whether the endpoint or the sources are bad
                   break;
                 }
+                if (failed.length < 3) continue;
                 if (
                   failed.every((f) => f.endpoint) &&
                   (await probeEmbedEndpoint(space, opts, activeEmbedUrl, knownSpaceDim))
@@ -4319,7 +4319,11 @@ async function runEmbedPhase({
               }
               if (answered) recordSkipped();
             }
-            if (!report.embedding.paused && !report.stopped) recordSkipped();
+            // With nothing left over the run is complete, whatever the pause says.
+            if (failed.length && !report.embedding.paused && !report.stopped) {
+              if (embedPaused(ctx, holdFiles)) guard.log(recordPaused());
+              else recordSkipped();
+            }
           } finally {
             if (!isLegacy && pendingSpaceUpdates.size && !flushSpaceUpdates()) {
               report.ok = false;
