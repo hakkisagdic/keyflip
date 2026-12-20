@@ -830,6 +830,8 @@ function backgroundStatus(ctx) {
   };
 }
 
+// The heartbeat of a run that holds the lock. It never creates one: a lock that is gone was released, or cleared as
+// dead by a conflicting run while this process slept. Only acquireEmbedLock creates, after it looked for conflicts.
 function writeEmbedLock(ctx, info, shard) {
   try {
     const targetShard = parseShard(shard || (info && info.shard) || null);
@@ -838,16 +840,26 @@ function writeEmbedLock(ctx, info, shard) {
     const text = JSON.stringify(payload) + '\n';
     const file = embedLockPath(ctx, targetShard);
     const raw = _lockfile.readRaw(file);
-    if (raw === null) {
-      _lockfile.createLockFile(file, text);
-      return;
-    }
+    if (raw === null) return;
     const cur = _lockfile.parseLock(raw);
     // A run whose lock was taken over (its heartbeat was hours old after a sleep) leaves the new holder's lock alone.
     const ours = cur && (cur.token ? cur.token === payload.token : cur.pid === process.pid);
     if (ours) _lockfile.replaceLockFile(file, raw, text);
   } catch {
     /* best-effort */
+  }
+}
+
+// Clear a conflicting lock that was judged dead. Its owner may have refreshed it since the look (heartbeats do not
+// take meta.lock), and an empty one may be an older keyflip about to fill it: such a lock stays and is in the way.
+// -> null (gone) | { holder } (holder null: not readable)
+function clearDeadEmbedLock(entry) {
+  try {
+    if (entry.rawText !== null && _lockfile.removeLockFile(entry.file, entry.rawText) === 'removed') return null;
+    const raw = _lockfile.readRaw(entry.file);
+    return raw === null ? null : { holder: _lockfile.parseLock(raw) };
+  } catch {
+    return { holder: null };
   }
 }
 
@@ -901,7 +913,8 @@ function acquireEmbedLock(ctx, info, shard) {
           reason: conflictReason(targetShard, entry.shard),
         };
       }
-      if (entry.rawText !== null) _lockfile.removeLockFile(entry.file, entry.rawText);
+      const still = clearDeadEmbedLock(entry);
+      if (still) return { acquired: false, holder: still.holder, reason: conflictReason(targetShard, entry.shard) };
     }
     let claim;
     try {
