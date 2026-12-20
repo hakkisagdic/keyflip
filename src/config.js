@@ -99,6 +99,19 @@ SCHEMA['autoswitch.desktopTurnWaitSeconds'] = {
     'How long the desktop agent waits at a busy turn edge before quitting Claude Desktop, ' +
     'for a switch autoswitch started (desktop.turnWaitSeconds stays the bound for manual switches).',
 };
+SCHEMA['autoswitch.tickMaxSeconds'] = {
+  type: 'int',
+  default: 240,
+  min: 0,
+  max: 3600,
+  help: 'Wall-time bound in seconds for one autoswitch --once tick; kills a stuck tick and exits non-zero (0 = off).',
+};
+SCHEMA['autoswitch.unknownTarget'] = {
+  type: 'enum',
+  values: ['never', 'guarded'],
+  default: 'never',
+  help: 'When an account at 100% has no readable target, whether an account with unknown (?) usage may be used: never (stay and notify) or guarded (sole candidate not at 100% in last 5h, no ping-pong).',
+};
 // P5: Claude Desktop restarts to pick up a new account/gateway — only while it is idle.
 SCHEMA['desktop.autoRestart'] = {
   type: 'bool',
@@ -109,6 +122,21 @@ SCHEMA['desktop.agent'] = {
   type: 'bool',
   default: false,
   help: 'Use the journaled embedded desktop agent orchestrator with bounded waiting instead of infinite idle deferral.',
+};
+SCHEMA['desktop.resumeAfterSwitch'] = {
+  type: 'bool',
+  default: true,
+  help:
+    'After a restart of Claude Desktop for an exhausted account, record the Desktop session ids it ' +
+    'interrupted so a scheduled task can offer to resume them (`keyflip desktop resume-pending`).',
+};
+SCHEMA['desktop.ignoreBusyTaskNames'] = {
+  type: 'stringArray',
+  default: ['keyflip-desktop-resume'],
+  help:
+    'Scheduled-task session names (matched case-insensitively against the session name) that do ' +
+    'not count as busy Desktop work. Falls back to this when a scheduled-task run cannot be told ' +
+    'apart by its session record, e.g. the keyflip desktop-resume task itself.',
 };
 SCHEMA['desktop.turnWaitSeconds'] = {
   type: 'int',
@@ -130,6 +158,15 @@ SCHEMA['desktop.minSwitchIntervalHours'] = {
   min: 0,
   max: 168,
   help: 'Minimum hours between desktop agent switches (and cooldown after a stopped rollback for the same target).',
+};
+SCHEMA['desktop.exhaustedGraceMinutes'] = {
+  type: 'int',
+  default: 3,
+  min: 0,
+  max: 60,
+  help:
+    'At 100% used, how long busy Desktop sessions may defer the restart before it proceeds anyway ' +
+    '(0 = restart at once). Below 100% the busy deferral stays unbounded.',
 };
 SCHEMA['desktop.idleQuietSeconds'] = {
   type: 'int',
@@ -483,6 +520,24 @@ SCHEMA['conv.searchSpace'] = {
   default: 'auto',
   help: 'Which vector space answers semantic/hybrid search: auto (most embedded main-layer chunks, ties to legacy), build, or legacy.',
 };
+SCHEMA['conv.bitsCandidates'] = {
+  type: 'int',
+  default: 0,
+  min: 0,
+  max: 20000,
+  allowZero: true,
+  help: 'Sign-bit prefilter candidates rescored exactly before ranking semantic search (0 = 0.5% of vectors, at least 3000). Higher keeps more of the full scan, lower is faster.',
+};
+SCHEMA['conv.imageEmbedUrl'] = {
+  type: 'string',
+  default: 'http://127.0.0.1:11435/api/embed',
+  help: 'Qwen3-VL image embedding endpoint for `conv index --embed-images` and `conv search --images`. Must be loopback; images are never sent off this machine.',
+};
+SCHEMA['conv.imageEmbedModel'] = {
+  type: 'string',
+  default: 'Qwen/Qwen3-VL-Embedding-8B',
+  help: 'Image embedding model id for `conv index --embed-images` (the vector space is keyed by it and the vector size).',
+};
 SCHEMA['conv.queryInstruction'] = {
   type: 'string',
   default: '',
@@ -693,9 +748,22 @@ SCHEMA['runner.maxRunHours'] = {
 };
 SCHEMA['runner.keepDoneHours'] = {
   type: 'float',
-  default: 48,
+  default: 12,
   min: 0,
   help: 'Hours a finished runner job record stays in `keyflip run list` before it moves to jobs-done/ (0 = archive at once).',
+};
+SCHEMA['runner.archiveDays'] = {
+  type: 'float',
+  default: 7,
+  min: 0,
+  help: 'Days after a job ends before the runner moves its jobs-done record to jobs-archive/; nothing is deleted (0 = archive at once).',
+};
+SCHEMA['log.slowCommandMs'] = {
+  type: 'int',
+  default: 5000,
+  min: 0,
+  max: 2147483647,
+  help: 'Log one timing-only line for a command still running after this many milliseconds (0 = off); retain the newest 1000 lines.',
 };
 SCHEMA['runner.maxJobs'] = {
   type: 'int',
@@ -791,6 +859,15 @@ SCHEMA['llm.key_env'] = {
   type: 'string',
   default: '',
   help: 'NAME of the environment variable holding the endpoint API key. keyflip stores the name only — never the key.',
+};
+// llm.key_file is a PATH (FAB-5439): the key stays in that 0600 file and is read at every request.
+// Only an absolute or ~/ path is accepted, so a key pasted where the path belongs is refused instead
+// of being stored (and printed by `config get`) as if it were a path.
+SCHEMA['llm.key_file'] = {
+  type: 'string',
+  pathOnly: true,
+  default: '',
+  help: 'PATH of a 0600 file holding the endpoint API key (absolute or ~/…). Read at every request; keyflip stores the path only — never the key. Wins over llm.key_env.',
 };
 // Failover proxy routing (#9/#10/#11). Cooldowns are per error KIND, so a brief
 // overload parks an account for seconds while a billing block parks it for
@@ -911,10 +988,43 @@ SCHEMA['pools.copilotMonthlyLimit'] = {
   max: 100000,
   help: 'Monthly GitHub Copilot premium request limit for keyflip pools (0 = unknown, range 0..100000).',
 };
+SCHEMA['pools.kaggleCommand'] = {
+  type: 'stringArray',
+  default: [],
+  help: 'argv that prints the weekly Kaggle GPU/TPU quota as one JSON line (ship: ["python3", "<keyflip>/scripts/kaggle-quota.py"]); empty = no Kaggle rows in `keyflip pools`.',
+};
+SCHEMA['pools.paceMinElapsed'] = {
+  type: 'float',
+  default: 0.25,
+  min: 0,
+  max: 1,
+  help: 'Share of a weekly or monthly pool cycle that must have passed before `keyflip pools` judges its pace (default 0.25).',
+};
+SCHEMA['pools.paceAlarmUnusedPct'] = {
+  type: 'float',
+  default: 20,
+  min: 0,
+  max: 100,
+  help: 'A resetting pool is a burn risk when at its current pace at least this percent would reset unused (default 20).',
+};
 SCHEMA['pools.parkPatterns'] = {
   type: 'patternMap',
   default: {},
-  help: 'Extra case-insensitive literal substrings per pool source (pools.parkPatterns.<source>, JSON string array) that trigger `keyflip pools park --detect`.',
+  help: 'Extra limit patterns per pool source (pools.parkPatterns.<source>, JSON string array) that trigger `keyflip pools park --detect`: a bare number such as "429" matches only as a status token of its own (not inside 14290, an id, a path or a timestamp); any other text is a case-insensitive literal substring. Timeouts, connection errors and 502/503/504 never count as a limit, whatever the patterns say.',
+};
+SCHEMA['pools.reuseSeconds'] = {
+  type: 'int',
+  default: 300,
+  min: 0,
+  max: 86400,
+  help: 'A recorded pool reading newer than this many seconds answers `keyflip pools` without starting the source command again (0 = always read).',
+};
+SCHEMA['pools.budgetSeconds'] = {
+  type: 'int',
+  default: 10,
+  min: 1,
+  max: 600,
+  help: 'Seconds `keyflip pools` may spend reading each source before it answers from the last recorded reading (marked stale) instead.',
 };
 
 const PARK_PATTERNS_PREFIX = 'pools.parkPatterns.';
@@ -1063,7 +1173,15 @@ function coerce(schema, raw) {
   // string
   if (s.length > MAX_STRING) throw new Error('value too long (max ' + MAX_STRING + ' chars)');
   if (CTRL.test(s)) throw new Error('value contains control characters');
+  // The value is NOT echoed: a key pasted where a path belongs must not reach the terminal either.
+  if (schema.pathOnly && s && !isPathShaped(s))
+    throw new Error('expected an absolute path (/… or ~/…); the value was not stored');
   return s;
+}
+
+// The closed set of path shapes a pathOnly key accepts (the same rule as src/keyfile.js).
+function isPathShaped(s) {
+  return s === '~' || s.indexOf('~/') === 0 || path.isAbsolute(s);
 }
 
 // Is a NATIVE value read back from a (possibly tampered/hand-edited) file valid
@@ -1093,6 +1211,7 @@ function isValidStored(schema, value) {
       return PARK_SOURCE_RE.test(k) && PROTO_KEYS.indexOf(k) === -1 && validateStringArray(value[k]);
     });
   }
+  if (schema.pathOnly && typeof value === 'string' && value && !isPathShaped(value)) return false;
   return typeof value === 'string' && value.length <= MAX_STRING && !CTRL.test(value);
 }
 

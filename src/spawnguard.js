@@ -12,7 +12,8 @@
 // names an explicit keychain FILE under the temp dir (a throwaway one the test created; the helper takes it
 // from KFKC_KEYCHAIN), so no test path can reach the login Keychain and make macOS ask for the owner's password.
 // A refusal is logged as `keychain ...`, which fails the suite's final check. Changing the search list or the
-// default keychain is refused even for a temp file.
+// default keychain is refused even for a temp file. The real `kiro-cli` is in this class too: whatever it is asked,
+// it reads its login from the login Keychain itself. A stand-in under the temp dir is fine.
 //
 // Every refusal is appended as one line to the file named by KEYFLIP_SPAWN_LOG (when set), so the
 // suite's final check sees refusals made in child processes too.
@@ -45,6 +46,10 @@ function isKeychainTool(cmd) {
   return base === 'security' || base === 'kfkc';
 }
 
+function isRealKiroCli(cmd) {
+  return /^kiro-cli(\.exe|\.cmd)?$/.test(path.basename(String(cmd || '')).toLowerCase()) && !isTempBinary(cmd);
+}
+
 // True when a security/kfkc call stays inside an explicit throwaway keychain file.
 function keychainCallAllowed(cmd, args, input, opts) {
   const base = path.basename(String(cmd || '')).toLowerCase();
@@ -69,7 +74,7 @@ function keychainCallAllowed(cmd, args, input, opts) {
 
 function isGuarded(cmd, args) {
   const base = path.basename(String(cmd || '')).toLowerCase();
-  if (GUARDED.has(base) || isKeychainTool(cmd)) return true;
+  if (GUARDED.has(base) || isKeychainTool(cmd) || isRealKiroCli(cmd)) return true;
   // `claude auth ...` talks to the machine-wide keychain whatever HOME the test uses: logout and login
   // change the owner's real session, status reads it. A stand-in `claude` a test put under the
   // temp dir is fine; the real one is not.
@@ -129,7 +134,9 @@ function refuseCommand(cmd, args, input, opts) {
     e.code = 'KEYFLIP_TEST_GUARD';
     return { code: 1, stdout: '', stderr: e.message, error: e, timedOut: false, refused: true };
   }
-  if (GUARDED.has(path.basename(String(cmd)).toLowerCase())) {
+  if (isRealKiroCli(cmd)) {
+    record('keychain', 'kiro-cli ' + (Array.isArray(args) ? String(args[0] || '') : ''));
+  } else if (GUARDED.has(path.basename(String(cmd)).toLowerCase())) {
     record('spawn', path.basename(String(cmd)) + ' ' + (Array.isArray(args) ? args.join(' ') : ''));
   } else {
     // `claude auth ...` is something the reset/uninstall/status tests exercise on purpose: refused and

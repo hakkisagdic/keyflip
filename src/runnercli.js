@@ -10,6 +10,7 @@ import * as ledger from './ledger.js';
 import * as pace from './pace.js';
 import * as accountdir from './accountdir.js';
 import * as profiles from './profiles.js';
+import * as slowlog from './slowlog.js';
 
 const RUN_USAGE = [
   'usage: keyflip run [start] --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical] [--light]',
@@ -30,13 +31,14 @@ const RUN_USAGE = [
   '                    ~/.config/keyflip/accounts/<name>/claude; auto = the pacing model picks;',
   '                    --fallback: when every account rests, a job that needs no Claude runs on that',
   '                    keyflip provider profile, e.g. the keysmith gateway)',
-  '       keyflip run list [--owner X] [--tool T] [--running] [--all]',
-  '                        (--all: include archived finished jobs)',
+  '       keyflip run list [--owner X] [--tool T] [--running] [--all] [--archive]',
+  '                        (--all: include jobs-done; --archive: include jobs-done and jobs-archive)',
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S --poll-ms N; stop --signal S --grace S [--force])',
   '       keyflip run light|unlight <id>             (re-class a running job on the next scheduling pass)',
   '       keyflip run prio <id> <high|normal|low> [--by <tool>:<name>] [--reason <text>]',
   '                                                   (change a waiting/queued job priority; high requires --reason)',
   '       keyflip run critical enter|leave [<id>]     (id defaults to $KEYFLIP_JOB_ID inside a job)',
+  '       keyflip run heavy-wait enter|leave [<id>] [--pid <pid>]  (inside a job: waiting for a heavy slot, not counted)',
   '       keyflip run orphans-at-risk [--tool T]      (read-only: what would die if that app quit)',
   '       keyflip run install [--force]|uninstall|service [--check]|serve (the launchd agent ' + runner.LABEL + ')',
   '  tools: ' + runner.TOOLS.join(', '),
@@ -46,6 +48,8 @@ const RUN_USAGE = [
 ].join('\n');
 
 const PRIO_USAGE = 'usage: keyflip run prio <id> <high|normal|low> [--by <tool>:<name>] [--reason <text>]';
+const HEAVY_WAIT_USAGE =
+  'usage: keyflip run heavy-wait enter|leave <id> [--pid <pid>]   (inside a job the id defaults to $KEYFLIP_JOB_ID)';
 
 const LEDGER_USAGE = [
   'usage: keyflip ledger [query] [--since 2h] [--until T] [--tool T] [--kind K] [--owner X]',
@@ -113,6 +117,7 @@ function fmtJob(j) {
   const idleHHMM = j.state === 'running' && j.orphanStopAt ? fmtClockHHMM(j.orphanStopAt) : null;
   const idleStop = idleHHMM ? ' idle-stop-at=' + idleHHMM : '';
   const crit = j.inCritical ? ' CRITICAL(' + j.criticalReasons.join(',') + ')' : '';
+  const unknown = j.state === 'running' && j.alive === null ? ' alive=unknown' : '';
   let stateStr = j.state;
   if (j.state === 'waiting') {
     const sinceMs = Date.parse(j.waitingSince || j.requestedAt || '');
@@ -132,6 +137,7 @@ function fmtJob(j) {
     j.id +
     '  ' +
     stateStr +
+    unknown +
     end +
     prio +
     flg +
@@ -505,10 +511,15 @@ async function runCli(ctx, rest, io, deps) {
         'by',
         'env',
         'poll-ms',
-      ],
+      ].concat(sub === 'heavy-wait' ? ['pid'] : []),
       ['env'],
     );
   } catch (e) {
+    if (sub === 'heavy-wait') {
+      io.fail(e.message + '\n' + HEAVY_WAIT_USAGE);
+      process.exitCode = 2;
+      return;
+    }
     return io.fail(e.message + '\n' + RUN_USAGE);
   }
   const f = p.flags;
@@ -603,14 +614,15 @@ async function runCli(ctx, rest, io, deps) {
       return io.fail(e.message);
     }
     const runnerDown = detach && rec.runnerPid === null;
+    const runnerWarning = rec.runnerAlive === null ? runner.RUNNER_UNVERIFIED_MESSAGE : runner.RUNNER_DOWN_MESSAGE;
     const payload = picked ? { job: rec, account: picked.account, reason: picked.reason } : { job: rec };
     if (detach) {
       payload.detached = true;
       payload.recordPath = runner.jobFile(ctx, rec.id);
       payload.queuePath = runner.queueFile(ctx, rec.id);
       if (runnerDown) {
-        payload.runnerAlive = false;
-        payload.warning = runner.RUNNER_DOWN_MESSAGE;
+        payload.runnerAlive = rec.runnerAlive === null ? null : false;
+        payload.warning = runnerWarning;
       }
     }
     out(payload, function () {
@@ -639,7 +651,7 @@ async function runCli(ctx, rest, io, deps) {
       io.print('  log: ' + rec.log);
       io.print('  keyflip run status ' + rec.id + '   ·   keyflip run stop ' + rec.id);
       if (runnerDown) {
-        io.print('  ' + runner.RUNNER_DOWN_MESSAGE);
+        io.print('  ' + runnerWarning);
       }
     });
     if (rec.state === 'failed') process.exitCode = 1;
@@ -648,17 +660,29 @@ async function runCli(ctx, rest, io, deps) {
 
   switch (sub) {
     case 'list': {
-      const jobs = runner.list(ctx, { owner: f.owner, tool: f.tool, running: !!f.running, all: !!f.all });
-      const rs = runner.runnerState(ctx);
-      out({ jobs: jobs, runner: rs }, function () {
-        if (rs.slots && rs.slots.max > 0) {
-          io.print('slots: ' + rs.slots.used + '/' + rs.slots.max + ' busy, ' + rs.slots.waiting + ' waiting');
-        }
-        if (!jobs.length) io.print('no jobs' + (f.running ? ' running' : ''));
-        jobs.forEach(function (j) {
-          io.print(fmtJob(j));
+      const timing = slowlog.start(ctx, 'run', 'list');
+      try {
+        timing.step('records');
+        let records;
+        const jobs = runner.list(
+          ctx,
+          { owner: f.owner, tool: f.tool, running: !!f.running, all: !!f.all, archive: !!f.archive, fast: true },
+          { ...deps, slowlog: timing, onRecords: (rows) => { records = rows; } },
+        );
+        const rs = runner.runnerState(ctx, { ...deps, fast: true, records });
+        timing.step('output');
+        out({ jobs: jobs, runner: rs }, function () {
+          if (rs.slots && rs.slots.max > 0) {
+            io.print('slots: ' + rs.slots.used + '/' + rs.slots.max + ' busy, ' + rs.slots.waiting + ' waiting');
+          }
+          if (!jobs.length) io.print('no jobs' + (f.running ? ' running' : ''));
+          jobs.forEach(function (j) {
+            io.print(fmtJob(j));
+          });
         });
-      });
+      } finally {
+        timing.finish();
+      }
       return;
     }
     case 'status': {
@@ -678,6 +702,7 @@ async function runCli(ctx, rest, io, deps) {
         if (j.priorityReason) io.print('  priority reason: ' + j.priorityReason);
         if (j.parentJob) io.print('  parent job: ' + j.parentJob);
         io.print('  light: ' + !!j.light + (j.lightBy ? ' (by ' + j.lightBy + ')' : ''));
+        if (j.heavyWaitSince) io.print('  heavy wait since: ' + j.heavyWaitSince);
         if (j.waitingSince) io.print('  waiting since: ' + j.waitingSince);
         if (j.orphanIdleSince) io.print('  orphan idle since: ' + j.orphanIdleSince);
         if (j.orphanStopAt) io.print('  orphan stop at: ' + j.orphanStopAt);
@@ -828,6 +853,45 @@ async function runCli(ctx, rest, io, deps) {
       });
       return;
     }
+    case 'heavy-wait': {
+      const badFlags = Object.keys(f).filter((k) => ['pid', 'json', 'help'].indexOf(k) === -1);
+      if (badFlags.length) {
+        io.fail(
+          'unknown option' +
+            (badFlags.length > 1 ? 's' : '') +
+            ': ' +
+            badFlags.map((k) => '--' + k).join(', ') +
+            '\n' +
+            HEAVY_WAIT_USAGE,
+        );
+        process.exitCode = 2;
+        return;
+      }
+      const which = p.pos[0];
+      const id = p.pos.length >= 2 ? p.pos[1] : process.env.KEYFLIP_JOB_ID;
+      if ((which !== 'enter' && which !== 'leave') || !id || p.pos.length > 2) {
+        io.fail(HEAVY_WAIT_USAGE);
+        process.exitCode = 2;
+        return;
+      }
+      const pidArg = Object.prototype.hasOwnProperty.call(f, 'pid')
+        ? f.pid
+        : deps && deps.ppid !== undefined
+          ? deps.ppid
+          : process.ppid;
+      let r;
+      try {
+        r = runner.heavyWait(ctx, id, which === 'enter', pidArg, deps);
+      } catch (e) {
+        io.fail(e.message);
+        process.exitCode = 2;
+        return;
+      }
+      out({ job: r.record, result: r.result }, function () {
+        io.print(r.record.id + ' heavy-wait ' + which + ': ' + fmtJob(r.record));
+      });
+      return;
+    }
     case 'orphans-at-risk': {
       let r;
       try {
@@ -850,8 +914,22 @@ async function runCli(ctx, rest, io, deps) {
     }
     case 'serve': {
       const r = await runner.serve(ctx, {});
-      // Exit 0: launchd restarts only a failed runner, so a second one does not loop every few seconds.
-      if (r && r.ok === false) io.print('a keyflip runner is already serving (pid ' + r.pid + '); nothing to do');
+      if (r && r.ok === false) {
+        if (r.reason === 'runner-unverified') {
+          // The recorded pid may be the runner, but we could not verify it. Never start a second one;
+          // exit non-zero so launchd notices that this attempt did not become the serving runner.
+          io.print(
+            'the recorded keyflip runner (pid ' +
+              r.pid +
+              ') could not be verified as serving; not starting a second one — ' +
+              runner.RUNNER_UNVERIFIED_MESSAGE,
+          );
+          process.exitCode = 1;
+        } else {
+          // Exit 0: launchd restarts only a failed runner, so a second one does not loop every few seconds.
+          io.print('a keyflip runner is already serving (pid ' + r.pid + '); nothing to do');
+        }
+      }
       return;
     }
     case 'install': {
@@ -872,12 +950,14 @@ async function runCli(ctx, rest, io, deps) {
       return;
     }
     case 'service': {
-      const r = runner.runnerState(ctx);
+      const r = runner.runnerState(ctx, deps);
       out({ runner: r }, function () {
         io.print(
           runner.LABEL +
             ': ' +
-            (r.alive ? 'serving (pid ' + r.pid + ', since ' + r.startedAt + ')' : 'not running') +
+            (r.alive === null
+              ? 'unknown (process check unavailable)'
+              : r.alive ? 'serving (pid ' + r.pid + ', since ' + r.startedAt + ')' : 'not running') +
             (r.installed === false ? ' — not installed (keyflip run install)' : ''),
         );
       });

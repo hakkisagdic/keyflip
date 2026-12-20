@@ -84,6 +84,10 @@ const RESERVED_FILES = [
   // phantom accounts ("no saved CLI login for this account")
   'pace-standstill',
   'api-accounts',
+  // the Desktop sessions a restart interrupted (desktoprestart.js RESUME_FILE)
+  'desktop-resume',
+  // the Keyflip.app notification permission state (notify.js)
+  'notify-app-state',
 ];
 
 const TOMBSTONES_FILE = '.tombstones.json';

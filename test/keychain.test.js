@@ -110,3 +110,21 @@ test('write failures throw EKEYCHAIN with the stderr detail', function () {
     s.setLive('x');
   }, /User interaction is not allowed/);
 });
+
+test('limitedReads: no read outlasts the time left, and the second try is made only while there is some', function () {
+  let left = 1200;
+  const r = fakeRunner(function () {
+    left -= 900; // the Keychain is slow: every call runs into its limit
+    return { code: 1, stdout: '', stderr: '', timedOut: true };
+  });
+  const s = new KeychainStore({ account: 'me', runner: r });
+  const limits = () => r.calls.splice(0).map((c) => c.opts.timeoutMs);
+  const view = s.limitedReads(() => left);
+  assert.throws(() => view.getLive(), /timed out/);
+  assert.deepStrictEqual(limits(), [1200, 300]);
+  left = 800;
+  assert.throws(() => view.getProfile('a'), /timed out/);
+  assert.deepStrictEqual(limits(), [800]);
+  assert.throws(() => s.getLive(), /timed out/);
+  assert.deepStrictEqual(limits(), [5000, 5000], 'the store itself keeps its own limit');
+});

@@ -11,10 +11,15 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import * as _quotatable from './quotatable.js';
 import * as _agyusage from './agyusage.js';
+import * as _antigravity from './antigravity.js';
+import * as _qoder from './qoder.js';
+import * as _profiles from './profiles.js';
+import * as _identity from './identity.js';
 import * as _odometer from './odometer.js';
 import * as _provusage from './provusage.js';
 import * as _toolusage from './toolusage.js';
@@ -25,6 +30,7 @@ import * as _failover from './failover.js';
 import * as _exec from './exec.js';
 import * as _config from './config.js';
 import * as _lock from './lock.js';
+import * as _notify from './notify.js';
 import * as _ledger from './ledger.js';
 import { atomicWrite, sortKeys } from './fsutil.js';
 
@@ -53,6 +59,9 @@ const EXPIRY_ALERT_UNUSED_PCT = 30; // ... with more than 30 % unused
 const BURN_ALERT_USED_PCT = 80; // exception: weekly pool above 80 % used ...
 const BURN_ALERT_WEEK_FRACTION = 0.6; // ... before 60 % of its week has passed
 const PY_TIMEOUT_MS = 70 * 1000;
+const KAGGLE_TIMEOUT_MS = 30 * 1000;
+const KAGGLE_MAX_OUT = 64 * 1024;
+const PACE_FRESH_MS = 12 * HOUR_MS; // a reading older than this is not judged for pace
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -85,9 +94,9 @@ function pctOf(used, total) {
   return total > 0 ? Math.min(100, Math.max(0, (used / total) * 100)) : null;
 }
 
-// One normalised pool. unit: pct | usd | credits | req. kind: window (renews), balance (expires), spend (a cap over a period).
+// One normalised pool. unit: pct | usd | credits | req | hours. kind: window (renews), balance (expires), spend (a cap over a period).
 function makePool(f, nowMs) {
-  const unit = ['pct', 'usd', 'credits', 'req'].indexOf(f.unit) !== -1 ? f.unit : 'pct';
+  const unit = ['pct', 'usd', 'credits', 'req', 'hours'].indexOf(f.unit) !== -1 ? f.unit : 'pct';
   let used = numOr(f.used, null);
   let left = numOr(f.left, null);
   let total = numOr(f.total, null);
@@ -159,7 +168,13 @@ function authish(reason) {
 }
 
 async function readClaude(ctx, nowMs, deps) {
-  const rows = await _quotatable.buildRows(ctx, deps && deps.quotaDeps ? deps.quotaDeps : {});
+  const quotaDeps = Object.assign({}, (deps && deps.quotaDeps) || {});
+  if (deps && deps.budget) quotaDeps.keychainBudget = deps.budget;
+  const rows = await _quotatable.buildRows(ctx, quotaDeps);
+  if (quotaDeps.keychainBudget && quotaDeps.keychainBudget.timedOut()) {
+    // A skipped credential read leaves the foreign-account check unresolved: answer from the record instead.
+    throw new Error('claude reading did not answer in time');
+  }
   const out = [];
   rows
     .filter(function (r) {
@@ -196,14 +211,42 @@ async function readClaude(ctx, nowMs, deps) {
 const AGY_GROUP_LABEL = { gemini: 'Gemini models', claude_gpt: 'Claude and GPT models' };
 
 async function readAgy(ctx, nowMs, deps) {
-  const res = await _agyusage.readUsage(
-    ctx,
-    Object.assign({ writeMeta: false, now: () => nowMs }, (deps && deps.agy) || {}),
-  );
+  const budget = deps && deps.budget;
+  if (budget) {
+    const ms = clampMs(budget, _agyusage.AGY_TIMEOUT_MS);
+    if (ms <= 0) {
+      return [
+        makePool(
+          { source: 'agy', account: 'default', pool: 'usage', state: 'unknown', reason: 'agy /usage not readable' },
+          nowMs,
+        ),
+      ];
+    }
+  }
+  const agyOpts = Object.assign({ writeMeta: false, now: () => nowMs }, (deps && deps.agy) || {});
+  if (budget) {
+    agyOpts.timeoutMs = clampMs(budget, _agyusage.AGY_TIMEOUT_MS);
+    agyOpts.remaining = function () {
+      return budget.remaining();
+    };
+  }
+  const res = await _agyusage.readUsage(ctx, agyOpts);
+  if (budget && !res) budget.markTimedOut();
   if (!res || res.status !== 'ok') {
+    if (budget && res && /did not answer/.test(String(res.reason || ''))) {
+      budget.markTimedOut();
+      throw new Error('agy reading did not answer in time');
+    }
+    const why = sanitizeShortText(res && res.reason, 160, ctx && ctx.home);
     return [
       makePool(
-        { source: 'agy', account: 'default', pool: 'usage', state: 'unknown', reason: 'agy /usage not readable' },
+        {
+          source: 'agy',
+          account: 'default',
+          pool: 'usage',
+          state: authish(why) ? 'auth-error' : 'unknown',
+          reason: 'agy /usage not readable' + (why ? ': ' + why : ''),
+        },
         nowMs,
       ),
     ];
@@ -585,13 +628,146 @@ async function readKeysmith(ctx, nowMs, deps) {
   return out;
 }
 
+// Kaggle weekly GPU/TPU hours. keyflip never opens Kaggle's credential files: it runs the argv in pools.kaggleCommand
+// (scripts/kaggle-quota.py) and parses ONE JSON line of counters. Empty command = no Kaggle rows.
+//
+// A command of ours that runs out of time is asked to end, and forced when it does not: left alone, a child that ignores
+// the request keeps this process up long after the table is printed. Both steps fit into the source's budget.
+const CHILD_GRACE_MS = 500;
+function childTime(budget, limit) {
+  const graceMs = budget ? Math.min(CHILD_GRACE_MS, Math.ceil(budget.remaining() / 10)) : CHILD_GRACE_MS;
+  const ms = budget ? clampMs(budget, limit + graceMs) - graceMs : limit;
+  return { ms: Math.max(0, ms), graceMs: graceMs };
+}
+function endChild(child, graceMs) {
+  const signal = function (sig) {
+    try {
+      child.kill(sig); // only the child this process started
+    } catch {
+      /* gone */
+    }
+  };
+  const letGo = function () {
+    clearTimeout(force);
+    if (child.stdout) child.stdout.destroy(); // a grandchild may still hold the other end
+  };
+  const force = setTimeout(function () {
+    signal('SIGKILL');
+    letGo();
+  }, graceMs);
+  child.once('exit', letGo);
+  signal('SIGTERM');
+}
+
+function runKaggleCommand(argv, deps) {
+  if (deps && typeof deps.kaggleRun === 'function') return deps.kaggleRun(argv);
+  if (process.env.KEYFLIP_TEST_OFFLINE === '1') return Promise.resolve({ code: null, out: '', offline: true });
+  const budget = deps && deps.budget;
+  const time = childTime(budget, KAGGLE_TIMEOUT_MS);
+  if (time.ms <= 0) return Promise.resolve({ code: null, out: '', timedOut: true });
+  return new Promise(function (resolve) {
+    let out = '';
+    let done = false;
+    const finish = (v) => {
+      if (!done) {
+        done = true;
+        resolve(v);
+      }
+    };
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), { stdio: ['ignore', 'pipe', 'ignore'], env: process.env });
+    } catch {
+      return finish({ code: null, out: '' });
+    }
+    const timer = setTimeout(function () {
+      endChild(child, time.graceMs);
+      if (budget) budget.markTimedOut();
+      finish({ code: null, out: '', timedOut: true });
+    }, time.ms);
+    child.stdout.on('data', function (d) {
+      if (out.length < KAGGLE_MAX_OUT) out += d;
+    });
+    child.on('error', () => {
+      clearTimeout(timer);
+      finish({ code: null, out: '' });
+    });
+    child.on('close', function (code) {
+      clearTimeout(timer);
+      finish({ code: code, out: out });
+    });
+  });
+}
+
+async function readKaggle(ctx, nowMs, deps) {
+  let argv = [];
+  try {
+    argv = _config.get(ctx, 'pools.kaggleCommand');
+  } catch {
+    argv = [];
+  }
+  if (!Array.isArray(argv) || !argv.length) return [];
+  const asOf = new Date(nowMs).toISOString();
+  const unknownRows = (reason) =>
+    ['gpu', 'tpu'].map((k) =>
+      makePool(
+        {
+          source: 'kaggle',
+          account: 'default',
+          pool: k + ' weekly',
+          label: 'kaggle ' + k + ' weekly',
+          unit: 'hours',
+          state: 'unknown',
+          reason: reason,
+        },
+        nowMs,
+      ),
+    );
+  const res = await runKaggleCommand(argv, deps);
+  if (!res || res.code !== 0)
+    return unknownRows(
+      res && res.timedOut ? 'kaggle command timed out' : 'kaggle command failed (exit ' + (res ? res.code : '?') + ')',
+    );
+  let doc = null;
+  try {
+    const line = String(res.out || '')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .pop();
+    doc = JSON.parse(line);
+  } catch {
+    doc = null;
+  }
+  if (!isObj(doc)) return unknownRows('kaggle command output is not one JSON line');
+  const resetsAt = isoOrNull(doc.quotaRefreshTime);
+  return ['gpu', 'tpu'].map(function (k) {
+    const q = doc[k];
+    const used = isObj(q) ? numOr(q.usedHours, null) : null;
+    const total = isObj(q) ? numOr(q.totalHours, null) : null;
+    const base = {
+      source: 'kaggle',
+      account: 'default',
+      pool: k + ' weekly',
+      label: 'kaggle ' + k + ' weekly',
+      unit: 'hours',
+    };
+    if (used === null || total === null || total <= 0)
+      return makePool(Object.assign(base, { state: 'unknown', reason: 'no ' + k + ' quota in the reading' }), nowMs);
+    return makePool(
+      Object.assign(base, { kind: 'window', used: used, total: total, resetsAt: resetsAt, asOf: asOf }),
+      nowMs,
+    );
+  });
+}
+
 function pyReader(deps) {
   const cands = [path.join(HERE, '..', 'scripts', 'readers', 'qoder_usage.py')];
   if (deps && deps.qoderScript) cands.unshift(deps.qoderScript);
   return cands.find((p) => fs.existsSync(p)) || null;
 }
 
-function runPy(script, args, extraEnv) {
+function runPy(script, args, extraEnv, time, budget) {
   return new Promise(function (resolve) {
     let out = '';
     let done = false;
@@ -611,13 +787,10 @@ function runPy(script, args, extraEnv) {
       return finish(null);
     }
     const timer = setTimeout(function () {
-      try {
-        child.kill('SIGTERM'); // only the child this process started
-      } catch {
-        /* gone */
-      }
+      endChild(child, time.graceMs);
+      if (budget) budget.markTimedOut();
       finish(null);
-    }, PY_TIMEOUT_MS);
+    }, time.ms);
     child.stdout.on('data', (d) => (out += d));
     child.on('error', () => {
       clearTimeout(timer);
@@ -637,6 +810,40 @@ function runPy(script, args, extraEnv) {
 // Qoder: the credit panel only exists inside the interactive program; scripts/readers/qoder_usage.py drives it in a
 // pseudo-terminal without sending a prompt. Qoder credits carry no expiry (owner, 19 Nov 2026).
 async function readQoder(ctx, nowMs, deps) {
+  if (process.env.KEYFLIP_TEST_OFFLINE === '1') {
+    return [
+      makePool(
+        {
+          source: 'qoder',
+          account: 'default',
+          pool: 'credits',
+          kind: 'balance',
+          unit: 'credits',
+          state: 'unknown',
+          reason: 'qoder is offline (test)',
+        },
+        nowMs,
+      ),
+    ];
+  }
+  const budget = deps && deps.budget;
+  const time = childTime(budget, PY_TIMEOUT_MS);
+  if (time.ms <= 0) {
+    return [
+      makePool(
+        {
+          source: 'qoder',
+          account: 'default',
+          pool: 'credits',
+          kind: 'balance',
+          unit: 'credits',
+          state: 'unknown',
+          reason: 'qoder /usage not readable',
+        },
+        nowMs,
+      ),
+    ];
+  }
   const script = pyReader(deps);
   if (!script)
     return [
@@ -656,10 +863,16 @@ async function readQoder(ctx, nowMs, deps) {
   const dir = path.join(ctx.configDir, 'pools');
   fs.mkdirSync(path.join(dir, 'qoder-cwd'), { recursive: true, mode: 0o700 });
   // the reader keeps its cache and its throwaway working folder inside keyflip's own config, not in another tool's
-  const r = await runPy(script, ['--cached', '--max-age', '30', '--json'], {
-    QODER_USAGE_CACHE: path.join(dir, 'qoder-usage.json'),
-    QODER_USAGE_CWD: path.join(dir, 'qoder-cwd'),
-  });
+  const r = await runPy(
+    script,
+    ['--cached', '--max-age', '30', '--json'],
+    {
+      QODER_USAGE_CACHE: path.join(dir, 'qoder-usage.json'),
+      QODER_USAGE_CWD: path.join(dir, 'qoder-cwd'),
+    },
+    time,
+    budget,
+  );
   const g = r && (r.raw_ok ? r : r.last_good);
   if (!g || typeof g.credits_total !== 'number') {
     return [
@@ -794,11 +1007,20 @@ function sanitizeShortText(s, maxLen, home) {
 }
 
 async function runGh(args, deps) {
-  if (deps && typeof deps.gh === 'function') return await deps.gh(args, { timeoutMs: GH_TIMEOUT_MS });
-  if (deps && typeof deps.runAsync === 'function') {
-    return await deps.runAsync('gh', args, null, { timeoutMs: GH_TIMEOUT_MS });
+  const injected = deps && (typeof deps.gh === 'function' || typeof deps.runAsync === 'function');
+  if (!injected && process.env.KEYFLIP_TEST_OFFLINE === '1') return null;
+  const budget = deps && deps.budget;
+  const timeoutMs = budget ? clampMs(budget, GH_TIMEOUT_MS) : GH_TIMEOUT_MS;
+  if (timeoutMs <= 0) return null;
+  let res;
+  if (deps && typeof deps.gh === 'function') res = await deps.gh(args, { timeoutMs: timeoutMs });
+  else if (deps && typeof deps.runAsync === 'function') {
+    res = await deps.runAsync('gh', args, null, { timeoutMs: timeoutMs });
+  } else {
+    res = await _exec.runAsync('gh', args, null, { timeoutMs: timeoutMs });
   }
-  return _exec.runAsync('gh', args, null, { timeoutMs: GH_TIMEOUT_MS });
+  if (budget && res && res.timedOut) budget.markTimedOut();
+  return res;
 }
 
 function ghFailureReason(res, callName, home) {
@@ -946,34 +1168,60 @@ function parkedPath(ctx) {
   return path.join(ctx.configDir, PARKED_FILE);
 }
 
+// A pool key is <source>, <source>:<account> or <source>:<account>:<model>. The source and the account end at
+// the first and the second ":"; the model is everything after the second ":", so a model id may hold "/", "."
+// and ":" itself (for example "deepseek:tokenrouter-2:deepseek/deepseek-chat:free"). A key without a model
+// stands for every model of that account (or of the whole source); a key with a model parks that model only.
+const POOL_KEY_HELP = '<source>, <source>:<account> or <source>:<account>:<model>';
+
+function badPart(v, max) {
+  return !v || v.length > max || PROTO_KEYS.indexOf(v) !== -1 || /\s/.test(v) || CTRL_RE.test(v);
+}
+
 function splitPoolKey(rawKey) {
   if (typeof rawKey !== 'string') return null;
   const s = rawKey.trim();
-  if (!s || s.length > 120 || /\s/.test(s) || CTRL_RE.test(s)) return null;
+  if (!s || s.length > 240 || /\s/.test(s) || CTRL_RE.test(s)) return null;
   const idx = s.indexOf(':');
   if (idx === -1) {
     if (!POOL_SOURCE_RE.test(s) || PROTO_KEYS.indexOf(s) !== -1) return null;
-    return { key: s, source: s, account: null };
+    return { key: s, source: s, account: null, model: null };
   }
   const source = s.slice(0, idx);
-  const account = s.slice(idx + 1);
   if (!POOL_SOURCE_RE.test(source) || PROTO_KEYS.indexOf(source) !== -1) return null;
-  if (
-    !account ||
-    account.length > 80 ||
-    PROTO_KEYS.indexOf(account) !== -1 ||
-    /\s/.test(account) ||
-    CTRL_RE.test(account)
-  ) {
-    return null;
-  }
-  return { key: source + ':' + account, source: source, account: account };
+  const rest = s.slice(idx + 1);
+  const idx2 = rest.indexOf(':');
+  const account = idx2 === -1 ? rest : rest.slice(0, idx2);
+  if (badPart(account, 80)) return null;
+  if (idx2 === -1) return { key: source + ':' + account, source: source, account: account, model: null };
+  const model = rest.slice(idx2 + 1);
+  if (badPart(model, 120)) return null;
+  return { key: source + ':' + account + ':' + model, source: source, account: account, model: model };
 }
 
 function validatePoolKey(rawKey) {
   const parsed = splitPoolKey(rawKey);
-  if (!parsed) throw new Error('invalid pool key: expected <source> or <source>:<account>');
+  if (!parsed) throw new Error('invalid pool key: expected ' + POOL_KEY_HELP);
   return parsed;
+}
+
+// The park that stops <source>[:<account>[:<model>]]: the model's own key, then its account's, then the whole
+// source's. A model key never stops another model or the account as a whole. null when nothing parks it.
+function parkedHit(parkedMap, source, account, model) {
+  if (!isObj(parkedMap) || typeof source !== 'string') return null;
+  const keys = [];
+  if (account && model) keys.push(source + ':' + account + ':' + model);
+  if (account) keys.push(source + ':' + account);
+  keys.push(source);
+  for (let i = 0; i < keys.length; i++) {
+    if (Object.prototype.hasOwnProperty.call(parkedMap, keys[i])) return { key: keys[i], entry: parkedMap[keys[i]] };
+  }
+  return null;
+}
+
+// The ledger has no model field: a model park carries its model at the front of the reason.
+function ledgerReason(parsed, until, cause) {
+  return (parsed.model ? 'model=' + parsed.model + ' ' : '') + 'until=' + until + ' cause=' + cause;
 }
 
 function validateBy(rawBy) {
@@ -1062,7 +1310,9 @@ function pruneExpiredUnderLock(ctx, current, nowMs, deps) {
         account: parsed ? parsed.account : null,
         owner: (item.entry && item.entry.by) || null,
         result: 'expired',
-        reason: 'until=' + item.entry.until + ' cause=expired',
+        reason: parsed
+          ? ledgerReason(parsed, item.entry.until, 'expired')
+          : 'until=' + item.entry.until + ' cause=expired',
       },
       { nowMs: nowMs },
     );
@@ -1143,7 +1393,7 @@ async function parkPool(ctx, opts, deps) {
         account: parsed.account,
         owner: by,
         result: 'parked',
-        reason: 'until=' + until + ' cause=' + cause,
+        reason: ledgerReason(parsed, until, cause),
       },
       { nowMs: nowMs },
     );
@@ -1153,11 +1403,66 @@ async function parkPool(ctx, opts, deps) {
   }
 }
 
+// Limit evidence (--detect). A pattern that is a bare number ("429") is an HTTP status: it counts only as a token
+// of its own ("429", "HTTP 429", "status 429", "429: too many requests"), never inside a longer number, an id,
+// a path or a timestamp ("14290", "req-429", "/v1/429", "18:14:29.429Z"). Textual patterns are case-insensitive
+// literal substrings. Before any pattern is tried, every NOT-A-LIMIT phrase below is blanked out of the text:
+// a timeout, a dropped connection or a 502/503/504 is a transport or server failure, and it never parks a pool,
+// even when somebody configured a pattern that would match it. A real limit elsewhere in the same log still parks.
+const STATUS_TOKEN_PRE = '(?<![A-Za-z0-9_.,/\\-])';
+const STATUS_TOKEN_POST = '(?![A-Za-z0-9_/\\-]|[.,]\\d)';
+function statusTokenRe(digits, flags) {
+  return new RegExp(STATUS_TOKEN_PRE + digits + STATUS_TOKEN_POST, flags || '');
+}
+const NOT_A_LIMIT_PATTERNS = [
+  /\btime[ds]?[ -]?outs?\b/gi, // timeout, timed out, time-out, stream timeout, operation timed out
+  /\bE(?:TIMEDOUT|SOCKETTIMEDOUT|CONNRESET|CONNREFUSED|CONNABORTED|PIPE|AI_AGAIN|NOTFOUND|HOSTUNREACH|NETUNREACH)\b/g,
+  /\bconnection (?:reset|refused|closed|aborted|error|lost|dropped)(?: by peer)?\b/gi,
+  /\bsocket hang up\b/gi,
+  /\bnetwork (?:error|failure)\b/gi,
+  /\bfetch failed\b/gi,
+  /\bpremature close\b/gi,
+  /\b(?:the )?operation was aborted\b/gi,
+  /\bAbortError\b/g,
+  /\bbad gateway\b/gi,
+  /\bgateway time-?out\b/gi,
+  /\bservice (?:is )?(?:temporarily )?unavailable\b/gi,
+  statusTokenRe('50[234]', 'g'),
+];
+const PARK_REASON_MAX = 60;
+
+function blankNonLimits(text) {
+  let out = text;
+  NOT_A_LIMIT_PATTERNS.forEach(function (re) {
+    re.lastIndex = 0;
+    out = out.replace(re, function (m) {
+      return ' '.repeat(m.length);
+    });
+  });
+  return out;
+}
+
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// The regex a configured pattern stands for: a bare number is a status token, anything else a literal substring.
+function extraPatternRe(raw) {
+  const p = String(raw).trim();
+  if (/^\d{1,6}$/.test(p)) return statusTokenRe(p, '');
+  return new RegExp(escapeRe(p), 'i');
+}
+
+// Returns { matched, patternIndex, index, length }: index/length locate the evidence in the text that was given.
 function matchParkPattern(ctx, source, text) {
-  const s = String(text || '');
+  const s = blankNonLimits(String(text || ''));
+  const res = function (i, m) {
+    return { matched: true, patternIndex: i, index: m.index, length: m[0].length };
+  };
   const builtin = BUILTIN_PARK_PATTERNS[source] || [];
   for (let i = 0; i < builtin.length; i++) {
-    if (builtin[i].test(s)) return { matched: true, patternIndex: i };
+    const m = new RegExp(builtin[i].source, builtin[i].flags.replace('g', '')).exec(s);
+    if (m) return res(i, m);
   }
   let extra = [];
   try {
@@ -1165,13 +1470,33 @@ function matchParkPattern(ctx, source, text) {
   } catch {
     extra = [];
   }
-  const lower = s.toLowerCase();
+  if (!Array.isArray(extra)) extra = [];
   for (let j = 0; j < extra.length; j++) {
-    if (extra[j] && lower.indexOf(extra[j].toLowerCase()) !== -1) {
-      return { matched: true, patternIndex: builtin.length + j };
-    }
+    if (typeof extra[j] !== 'string' || !extra[j].trim()) continue;
+    const m = extraPatternRe(extra[j]).exec(s);
+    if (m) return res(builtin.length + j, m);
   }
-  return { matched: false, patternIndex: -1 };
+  return { matched: false, patternIndex: -1, index: -1, length: 0 };
+}
+
+// "limit: <the line from a little before the evidence>", scrubbed of secrets, e-mail addresses and the home
+// path BEFORE it is cut to PARK_REASON_MAX characters, so a cut never leaves half a key behind.
+function limitReason(text, m, home) {
+  const s = String(text || '');
+  let lineStart = s.lastIndexOf('\n', m.index) + 1;
+  const nl = s.indexOf('\n', m.index + m.length);
+  const lineEnd = nl === -1 ? s.length : nl;
+  // Keep a short label in front of the evidence ("tokenrouter-2 429: ..."), starting on a word.
+  if (m.index - lineStart > 24) {
+    const from = m.index - 24;
+    const sp = s.indexOf(' ', from);
+    lineStart = sp !== -1 && sp < m.index ? sp + 1 : m.index;
+  }
+  const line = s.slice(lineStart, Math.min(lineEnd, lineStart + 400));
+  const clean = sanitizeShortText(line, 400, home);
+  let cut = clean.length > PARK_REASON_MAX ? clean.slice(0, PARK_REASON_MAX - 1).trimEnd() + '…' : clean;
+  if (!cut) cut = 'matched pattern ' + m.patternIndex;
+  return 'limit: ' + cut;
 }
 
 async function detectAndPark(ctx, opts, deps) {
@@ -1187,6 +1512,7 @@ async function detectAndPark(ctx, opts, deps) {
   if (!m.matched) {
     return { matched: false, parked: false, alreadyParked: false, key: parsed.key };
   }
+  const reason = limitReason(capped, m, ctx && ctx.home);
   const f = (deps && deps.fs) || fs;
   const l = await acquireParkedLock(ctx, deps);
   try {
@@ -1202,7 +1528,6 @@ async function detectAndPark(ctx, opts, deps) {
         patternIndex: m.patternIndex,
       };
     }
-    const reason = 'pattern ' + m.patternIndex;
     const entry = {
       since: new Date(nowMs).toISOString(),
       until: until,
@@ -1219,7 +1544,7 @@ async function detectAndPark(ctx, opts, deps) {
         account: parsed.account,
         owner: by,
         result: 'parked',
-        reason: 'until=' + until + ' cause=' + reason,
+        reason: ledgerReason(parsed, until, reason),
       },
       { nowMs: nowMs },
     );
@@ -1261,7 +1586,7 @@ async function unparkPool(ctx, opts, deps) {
         account: parsed.account,
         owner: by,
         result: 'manual',
-        reason: 'until=' + prev.until + ' cause=manual',
+        reason: ledgerReason(parsed, prev.until, 'manual'),
       },
       { nowMs: nowMs },
     );
@@ -1269,6 +1594,219 @@ async function unparkPool(ctx, opts, deps) {
   } finally {
     l.release();
   }
+}
+
+// ---------------------------------------------------------------------------------------------------- last reading
+// One snapshot per source, so a slow command never holds the whole table hostage: a reading newer than
+// pools.reuseSeconds answers without starting the command, and a command that misses pools.budgetSeconds is
+// answered from the last reading (marked stale) instead. Answers are always explicit about their age.
+//
+// Every source has a file of its own: two keyflip processes that read at the same time never undo each other's record.
+const LAST_DIR = path.join('pools', 'last');
+const DEFAULT_REUSE_S = 300;
+const DEFAULT_BUDGET_S = 10;
+const BUDGET_REAP_MARGIN_MS = 250;
+const CLOCK_SLACK_MS = 60 * 1000;
+const OVERLAP_MS = 10 * 60 * 1000; // no two readings that overlap start further apart than this
+// Local readers are cheap and reflect a hand-recorded figure immediately; they are never replayed stale.
+const ALWAYS_READ = { recorded: true, codex: true, kiro: true, keysmith: true };
+
+function lastPath(ctx, source) {
+  return POOL_SOURCE_RE.test(source) ? path.join(ctx.configDir, LAST_DIR, source + '.json') : null;
+}
+function isRecordedRow(r) {
+  const num = (v) => v === null || v === undefined || (typeof v === 'number' && Number.isFinite(v));
+  return (
+    isObj(r) &&
+    [r.source, r.account, r.pool, r.label, r.state, r.unit].every((v) => typeof v === 'string') &&
+    [r.used, r.left, r.total, r.usedPct, r.unusedPct, r.overage].every(num)
+  );
+}
+// -> { atMs, who, stamp, rows } or null: a record that is not whole is no record.
+function readLast(ctx, source) {
+  let d = null;
+  try {
+    d = JSON.parse(fs.readFileSync(lastPath(ctx, source), 'utf8'));
+  } catch {
+    return null;
+  }
+  const atMs = isObj(d) ? Date.parse(d.at) : NaN;
+  if (!Number.isFinite(atMs) || !Array.isArray(d.rows) || !d.rows.length || !d.rows.every(isRecordedRow)) return null;
+  return { atMs: atMs, who: d.who, stamp: d.stamp, rows: d.rows };
+}
+function writeLast(ctx, source, atMs, mark, rows) {
+  try {
+    const file = lastPath(ctx, source);
+    if (!file) return;
+    // another process that started later may have finished first; one far ahead of us had another clock
+    const cur = readLast(ctx, source);
+    if (cur && cur.atMs > atMs && cur.atMs - atMs < OVERLAP_MS) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const doc = { at: new Date(atMs).toISOString(), who: mark.who, stamp: mark.stamp, rows: rows };
+    atomicWrite(file, JSON.stringify(doc, null, 2) + '\n', 0o600);
+  } catch {
+    /* the record is best-effort */
+  }
+}
+
+// What a source's figures belong to. `who` changes when another account is signed in: a record of somebody else is of no
+// use at all. `stamp` changes when keyflip has newer data of its own or prints the row differently: the record may then
+// still stand in for a source that gives no answer, but it no longer answers alone. A null `who` means keyflip
+// cannot tell whose figures they are (a token in the environment, no active login, a failed mark): no record is
+// used or written. A null stamp means keyflip cannot tell who is signed in, so the source is always asked. Only
+// names, sizes and times of files are used here: a sign-in file is never opened. A login that lives in the Keychain
+// only (agy) is known by the account keyflip switched to.
+function fileMark(file) {
+  try {
+    const st = fs.statSync(file);
+    return st.mtimeMs + ':' + st.size;
+  } catch {
+    return '-';
+  }
+}
+function recordMark(ctx, source) {
+  const home = (ctx && ctx.home) || os.homedir();
+  const env = process.env;
+  const marks = (dir, names) => names.map((f) => fileMark(path.join(dir, f))).join(' ');
+  try {
+    if (source === 'claude') {
+      const own = ['.usage-cache.json', _identity.CACHE_FILE, 'reset-cache.json', 'quota-records.json'];
+      return { who: JSON.stringify(_profiles.list(ctx.configDir)), stamp: marks(ctx.configDir, own) };
+    }
+    if (source === 'agy') {
+      const slug = _antigravity.activeSlug(ctx);
+      return { who: slug ? String(slug) : null, stamp: '' };
+    }
+    if (source === 'copilot') {
+      if (env.GH_TOKEN || env.GITHUB_TOKEN) return { who: null, stamp: null };
+      const base = env.XDG_CONFIG_HOME || path.join(home, '.config');
+      const win = env.APPDATA && process.platform === 'win32' ? path.join(env.APPDATA, 'GitHub CLI') : null;
+      const dir = env.GH_CONFIG_DIR || win || path.join(base, 'gh');
+      return { who: marks(dir, ['hosts.yml']), stamp: 'limit ' + _config.get(ctx, 'pools.copilotMonthlyLimit') };
+    }
+    if (source === 'qoder') {
+      const named = _qoder.authFiles(ctx).map((f) => fileMark(f.abs));
+      return { who: [marks(path.join(home, '.qoder', '.auth'), ['.', 'user'])].concat(named).join(' '), stamp: '' };
+    }
+    if (source === 'kaggle') {
+      const argv = JSON.stringify(_config.get(ctx, 'pools.kaggleCommand'));
+      const cmd = crypto.createHash('sha256').update(argv).digest('hex').slice(0, 16);
+      const dir = env.KAGGLE_CONFIG_DIR || path.join(home, '.kaggle');
+      const own = !!(env.KAGGLE_KEY || env.KAGGLE_API_TOKEN);
+      return {
+        who: own ? null : cmd + ' ' + marks(dir, ['kaggle.json', 'credentials.json', 'access_token']),
+        stamp: own ? null : '',
+      };
+    }
+  } catch {
+    return { who: null, stamp: null };
+  }
+  return { who: null, stamp: '' };
+}
+function reuseSeconds(ctx, deps) {
+  if (deps && typeof deps.maxAgeS === 'number' && deps.maxAgeS >= 0) return deps.maxAgeS;
+  try {
+    const v = _config.get(ctx, 'pools.reuseSeconds');
+    if (typeof v === 'number' && v >= 0) return v;
+  } catch {
+    /* default */
+  }
+  return DEFAULT_REUSE_S;
+}
+function budgetMs(ctx, deps) {
+  if (deps && typeof deps.budgetMs === 'number' && deps.budgetMs > 0) return deps.budgetMs;
+  if (deps && typeof deps.budgetSeconds === 'number' && deps.budgetSeconds > 0) return deps.budgetSeconds * 1000;
+  try {
+    const v = _config.get(ctx, 'pools.budgetSeconds');
+    if (typeof v === 'number' && v > 0) return v * 1000;
+  } catch {
+    /* default */
+  }
+  return DEFAULT_BUDGET_S * 1000;
+}
+function makeBudget(ms) {
+  const deadline = Date.now() + ms;
+  let timedOut = false;
+  return {
+    ms: ms,
+    remaining() {
+      return Math.max(0, deadline - Date.now());
+    },
+    timedOut() {
+      return timedOut || Date.now() >= deadline;
+    },
+    // Did a reader or the race say that time ran out? An answer that arrived at the last moment is still an answer.
+    marked() {
+      return timedOut;
+    },
+    markTimedOut() {
+      timedOut = true;
+    },
+  };
+}
+// Never let a reader that ignores its own timeout hold the table past the source's budget.
+const BUDGET_SENTINEL = { budgetTimeout: true };
+function raceBudget(promise, budget) {
+  let timer = null;
+  const guard = new Promise(function (resolve) {
+    const ms = budget.remaining() + BUDGET_REAP_MARGIN_MS;
+    timer = setTimeout(function () {
+      budget.markTimedOut();
+      resolve(BUDGET_SENTINEL);
+    }, ms); // never unref: with a stuck reader this timer can be all that keeps the process up until it answers
+  });
+  promise.catch(function () {});
+  return Promise.race([promise, guard]).finally(function () {
+    if (timer) clearTimeout(timer);
+  });
+}
+function clampMs(budget, limit) {
+  if (!budget) return limit;
+  const rem = budget.remaining();
+  if (!(rem > 0)) {
+    budget.markTimedOut();
+    return 0;
+  }
+  return Math.max(1, Math.min(limit, rem));
+}
+function hasReading(rows) {
+  return rows.some(function (r) {
+    return r && ((r.used !== null && r.used !== undefined) || (r.left !== null && r.left !== undefined));
+  });
+}
+// The rows of an earlier reading, with their real age. `missed` says why the source could not be read now: the rows are
+// then marked stale. Without it the reading is simply recent enough, and a row keeps the state it was read with until
+// its own window resets or it is older than a live reading may be.
+function recordedRows(rows, atMs, nowMs, missed) {
+  return rows.map(function (r) {
+    const own = Date.parse(r.asOf || ''); // some sources answer from a cache of their own, older than our record
+    const readMs = Number.isFinite(own) ? Math.min(own, atMs) : atMs;
+    const ageSeconds = Math.max(0, Math.round((nowMs - readMs) / 1000));
+    const o = Object.assign({}, r, { asOf: new Date(readMs).toISOString(), ageSeconds: ageSeconds });
+    if (Date.parse(o.endsAt || '') <= nowMs) o.willExpireUnused = false;
+    if (missed) {
+      o.stale = true;
+      if (o.state === 'live') o.state = 'stale';
+      if (!o.reason) o.reason = missed;
+    } else if (o.state === 'live' && o.kind !== 'spend' && Date.parse(o.resetsAt || '') <= nowMs) {
+      o.state = 'stale';
+      if (!o.reason) o.reason = 'reading is from before its reset';
+    } else if (o.state === 'live' && Date.parse(o.expiresAt || '') <= nowMs) {
+      o.state = 'stale';
+      if (!o.reason) o.reason = 'expired since this reading';
+    } else if (o.state === 'live' && ageSeconds > STALE_LIVE_S) {
+      o.state = 'stale';
+    }
+    return o;
+  });
+}
+// Most readers report a failed command as `unknown` rows instead of throwing. Claude's reader starts no command: what it
+// says about an account (no reading yet, a reading of somebody else) is the answer. A needed sign-in is an answer too.
+function onlyFailures(source, rows) {
+  return source !== 'claude' && rows.length > 0 && rows.every((r) => r && r.state === 'unknown' && !authish(r.reason));
+}
+function unknownReaderRow(source, nowMs, reason) {
+  return makePool({ source: source, account: 'default', pool: 'reader', state: 'unknown', reason: reason }, nowMs);
 }
 
 // ---------------------------------------------------------------------------------------------------- the reading
@@ -1280,22 +1818,49 @@ const READERS = {
   keysmith: readKeysmith,
   qoder: readQoder,
   copilot: readCopilot,
+  kaggle: readKaggle,
   recorded: (ctx, nowMs) => readRecorded(ctx, nowMs),
 };
 
 async function readPools(ctx, deps) {
   deps = deps || {};
   const nowMs = nowOf(ctx, deps);
+  const clock = () => nowOf(ctx, deps);
   const readers = Object.assign({}, READERS, deps.readers || {});
   const skip = deps.skip || [];
   const names = Object.keys(readers).filter((n) => skip.indexOf(n) === -1);
+  const fresh = !!deps.fresh;
+  const maxAgeS = reuseSeconds(ctx, deps);
+  const perSourceMs = budgetMs(ctx, deps);
   const lists = await Promise.all(
     names.map(async function (n) {
+      // `--fresh` and `watch` know no record and no budget: every reader keeps its own limits.
+      const mark = ALWAYS_READ[n] ? null : recordMark(ctx, n);
+      const rec = fresh || !mark || mark.who === null ? null : readLast(ctx, n);
+      const recAgeMs = rec ? clock() - rec.atMs : NaN;
+      // a record from the future (the clock was set back) is no record, nor is one of another account
+      const haveRecord = !!rec && mark.who !== null && recAgeMs > -CLOCK_SLACK_MS && rec.who === mark.who;
+      const answersAlone = haveRecord && mark.stamp !== null && rec.stamp === mark.stamp;
+      if (answersAlone && maxAgeS > 0 && recAgeMs < maxAgeS * 1000) return recordedRows(rec.rows, rec.atMs, clock());
+
+      const budget = fresh ? null : makeBudget(perSourceMs);
+      const late = 'no answer within ' + Math.round(perSourceMs / 1000) + 's';
+      const missed = function (why) {
+        return haveRecord ? recordedRows(rec.rows, rec.atMs, clock(), why) : [unknownReaderRow(n, nowMs, why)];
+      };
+      let out;
       try {
-        const r = await readers[n](ctx, nowMs, deps);
-        return Array.isArray(r) ? r : [];
+        const reading = Promise.resolve().then(function () {
+          return readers[n](ctx, nowMs, budget ? Object.assign({}, deps, { budget: budget }) : deps);
+        });
+        out = budget ? await raceBudget(reading, budget) : await reading;
       } catch (e) {
         const msg = _journal.sanitizeText(String((e && e.message) || e), ctx && ctx.home);
+        // an old figure must not hide that the owner has to sign in again, however late the answer came
+        if (!authish(msg)) {
+          if (budget && budget.timedOut()) return missed(late);
+          if (haveRecord) return missed('reader failed: ' + msg);
+        }
         return [
           makePool(
             {
@@ -1309,6 +1874,14 @@ async function readPools(ctx, deps) {
           ),
         ];
       }
+      if (budget && budget.marked()) return missed(late);
+      if (!Array.isArray(out)) return [];
+      if (haveRecord && onlyFailures(n, out)) return missed(out[0].reason || 'no reading');
+      // Only a good reading replaces the last one; an empty answer is an answer (the source is gone or switched off).
+      // Somebody who signed in while the command ran leaves open whose figure it is: shown, but not kept.
+      if (mark && mark.who !== null && hasReading(out) && recordMark(ctx, n).who === mark.who)
+        writeLast(ctx, n, nowMs, mark, out);
+      return out;
     }),
   );
   const pools = [].concat.apply([], lists);
@@ -1325,16 +1898,11 @@ async function readPools(ctx, deps) {
   }
   const matchedKeys = Object.create(null);
   pools.forEach(function (p) {
-    const acctKey = p.source + ':' + p.account;
-    const srcKey = p.source;
-    const hitKey = Object.prototype.hasOwnProperty.call(parkedMap, acctKey)
-      ? acctKey
-      : Object.prototype.hasOwnProperty.call(parkedMap, srcKey)
-        ? srcKey
-        : null;
-    if (!hitKey) return;
-    const hit = parkedMap[hitKey];
-    matchedKeys[hitKey] = true;
+    // A reader row is a whole account: only an account or a source park stops it. A model park is its own row.
+    const found = parkedHit(parkedMap, p.source, p.account, null);
+    if (!found) return;
+    const hit = found.entry;
+    matchedKeys[found.key] = true;
     p.state = 'parked';
     p.parked = { since: hit.since, until: hit.until, reason: hit.reason };
     p.willExpireUnused = false;
@@ -1350,7 +1918,11 @@ async function readPools(ctx, deps) {
         {
           source: parsed.source,
           account: parsed.account || 'default',
-          pool: parsed.source === 'copilot' ? 'monthly premium requests' : 'parked',
+          pool: parsed.model
+            ? 'model ' + parsed.model
+            : parsed.source === 'copilot'
+              ? 'monthly premium requests'
+              : 'parked',
           unit: parsed.source === 'copilot' ? 'req' : 'pct',
           resetsAt: entry.until,
           asOf: entry.since,
@@ -1365,11 +1937,181 @@ async function readPools(ctx, deps) {
       pools.push(row);
     });
   _odometer.annotate(ctx, pools);
+  annotatePace(ctx, pools, nowMs);
   const expiring = pools
     .filter((p) => p.willExpireUnused)
     .sort((a, b) => Date.parse(a.endsAt) - Date.parse(b.endsAt))
     .map((p) => ({ label: p.label, endsAt: p.endsAt, unusedPct: p.unusedPct, left: p.left, unit: p.unit }));
-  return { schemaVersion: 1, readAt: new Date(nowMs).toISOString(), pools: pools, willExpireUnused: expiring };
+  return {
+    schemaVersion: 1,
+    readAt: new Date(nowMs).toISOString(),
+    pools: pools,
+    willExpireUnused: expiring,
+    burnRisk: burnRiskRows(pools),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------- pace
+// Burn risk: a pool that resets (weekly or monthly) and is being used too slowly for its cycle. Judged as soon as a
+// quarter of the cycle has passed, not in the last 48 hours like "will expire unused". Measures only (FAB-4808).
+function paceCfg(ctx) {
+  const out = { minElapsed: 0.25, alarmUnusedPct: 20 };
+  try {
+    const a = _config.get(ctx, 'pools.paceMinElapsed');
+    const b = _config.get(ctx, 'pools.paceAlarmUnusedPct');
+    if (typeof a === 'number' && a >= 0 && a <= 1) out.minElapsed = a;
+    if (typeof b === 'number' && b >= 0 && b <= 100) out.alarmUnusedPct = b;
+  } catch {
+    /* defaults */
+  }
+  return out;
+}
+
+// Cycle length in ms for a pool that resets at endMs, or null when the pool has no weekly or monthly cycle.
+function cycleMs(p, endMs) {
+  if (p.pool === '5h') return null;
+  if (/weekly/i.test(p.pool)) return WEEK_MS;
+  if (/monthly/i.test(p.pool)) {
+    const e = new Date(endMs);
+    const prevDays = new Date(Date.UTC(e.getUTCFullYear(), e.getUTCMonth(), 0)).getUTCDate();
+    const start = Date.UTC(
+      e.getUTCFullYear(),
+      e.getUTCMonth() - 1,
+      Math.min(e.getUTCDate(), prevDays),
+      e.getUTCHours(),
+      e.getUTCMinutes(),
+      e.getUTCSeconds(),
+    );
+    return endMs - start;
+  }
+  return null;
+}
+
+// -> { pace, reason }: pace is null for rows that cannot be judged (reason says why; no reason when the pool never resets).
+function paceOf(p, nowMs, cfg) {
+  const endMs = Date.parse(p.resetsAt || p.expiresAt || '');
+  if (p.noExpiry || !Number.isFinite(endMs)) return { pace: null, reason: null };
+  const cycle = cycleMs(p, endMs);
+  if (!cycle) return { pace: null, reason: null };
+  if (p.state === 'parked') return { pace: null, reason: 'pool is parked' };
+  if (p.state === 'unknown' || p.state === 'auth-error' || p.usedPct === null)
+    return { pace: null, reason: 'no reading' + (p.reason ? ': ' + p.reason : '') };
+  const asOfMs = Date.parse(p.asOf || '');
+  if (!Number.isFinite(asOfMs) || nowMs - asOfMs > PACE_FRESH_MS)
+    return { pace: null, reason: 'reading is older than 12 h' };
+  if (endMs <= nowMs) return { pace: null, reason: 'reading is from before its reset' };
+  const elapsedFrac = Math.min(1, Math.max(0, 1 - (endMs - nowMs) / cycle));
+  if (elapsedFrac <= 0) return { pace: null, reason: 'cycle has not started' };
+  const projectedUse = Math.min(100, p.usedPct / elapsedFrac);
+  const projectedUnused = 100 - projectedUse;
+  return {
+    pace: {
+      elapsedPct: round2(elapsedFrac * 100),
+      projectedUsePct: round2(projectedUse),
+      projectedUnusedPct: round2(projectedUnused),
+      burnRisk: elapsedFrac >= cfg.minElapsed && projectedUnused >= cfg.alarmUnusedPct,
+    },
+    reason: null,
+  };
+}
+
+function annotatePace(ctx, pools, nowMs) {
+  const cfg = paceCfg(ctx);
+  pools.forEach(function (p) {
+    const r = paceOf(p, nowMs, cfg);
+    p.pace = r.pace;
+    if (r.reason) p.paceReason = r.reason;
+  });
+}
+
+function burnRiskRows(pools) {
+  return pools
+    .filter((p) => p.pace && p.pace.burnRisk)
+    .sort((a, b) => Date.parse(a.endsAt) - Date.parse(b.endsAt))
+    .map((p) => ({
+      label: p.label,
+      source: p.source,
+      account: p.account,
+      pool: p.pool,
+      unit: p.unit,
+      used: p.used,
+      left: p.left,
+      total: p.total,
+      usedPct: p.usedPct,
+      resetsAt: p.endsAt,
+      projectedUnusedPct: p.pace.projectedUnusedPct,
+    }));
+}
+
+function fmtReset(iso) {
+  const d = new Date(iso);
+  const t = String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0');
+  return d.getUTCDate() + ' ' + MON[d.getUTCMonth()] + ' ' + t + ' UTC';
+}
+
+function burnRiskLine(r) {
+  const n1 = (v) => String(Math.round(v * 10) / 10);
+  const amount =
+    r.unit === 'hours' && r.total !== null
+      ? n1(r.used) + '/' + n1(r.total) + ' h used, ' + n1(r.left) + ' left'
+      : describe(r);
+  return (
+    r.label +
+    ': ' +
+    amount +
+    ', resets ' +
+    fmtReset(r.resetsAt) +
+    ' \u2014 at this pace ' +
+    Math.round(r.projectedUnusedPct) +
+    ' % would reset unused'
+  );
+}
+
+// One ledger event and one notify line per pool per UTC day while the row stays at risk. Never throws.
+async function alarmBurnRisk(ctx, snap, deps) {
+  const sent = [];
+  const rows = (snap && snap.burnRisk) || [];
+  if (!rows.length) return sent;
+  const nowMs = nowOf(ctx, deps);
+  const dayStart = Date.UTC(
+    new Date(nowMs).getUTCFullYear(),
+    new Date(nowMs).getUTCMonth(),
+    new Date(nowMs).getUTCDate(),
+  );
+  for (const r of rows) {
+    try {
+      const prefix = 'pool=' + r.pool + ' ';
+      const seen = _ledger
+        .query(ctx, { kind: 'pool.burn-risk', tool: r.source, account: r.account, since: dayStart, nowMs: nowMs })
+        .some((e) => String(e.reason || '').startsWith(prefix));
+      if (seen) continue;
+      const ev = _ledger.append(
+        ctx,
+        {
+          kind: 'pool.burn-risk',
+          tool: r.source,
+          account: r.account,
+          result: 'burn-risk',
+          reason:
+            prefix + 'usedPct=' + r.usedPct + ' projectedUnusedPct=' + r.projectedUnusedPct + ' resetsAt=' + r.resetsAt,
+        },
+        { nowMs: nowMs },
+      );
+      if (!ev) continue;
+      sent.push(r.label);
+      if (deps && deps.notify === false) continue;
+      const notifier = deps && typeof deps.notify === 'function' ? deps.notify : _notify.send;
+      const message = 'keyflip burn risk: ' + burnRiskLine(r);
+      try {
+        await notifier(ctx, 'quota', { message: message, label: r.label });
+      } catch {
+        /* a failed notification never blocks the reading */
+      }
+    } catch {
+      /* the alarm is best effort */
+    }
+  }
+  return sent;
 }
 
 // ---------------------------------------------------------------------------------------------------- rendering
@@ -1413,7 +2155,8 @@ function renderText(snap) {
     if (p.noExpiry) when = ', no expiry';
     else if (p.expiresAt) when = ', expires ' + fmtDate(p.expiresAt);
     else if (p.resetsAt) when = ', resets ' + fmtDate(p.resetsAt);
-    const flag = p.willExpireUnused ? '  [will expire unused]' : '';
+    const flag =
+      (p.willExpireUnused ? '  [will expire unused]' : '') + (p.pace && p.pace.burnRisk ? '  [burn risk]' : '');
     const parkedTag =
       p.parked && p.parked.until
         ? '  [parked until ' + fmtDate(p.parked.until) + (p.parked.reason ? ': ' + p.parked.reason : '') + ']'
@@ -1526,7 +2269,8 @@ async function applyExceptions(ctx, snap, nowMs, deps) {
 // One scheduled pass: read everything, keep the history line, raise or close the exceptions. Never stops anything.
 async function watch(ctx, deps) {
   const nowMs = nowOf(ctx, deps);
-  const snap = await readPools(ctx, deps);
+  const snap = await readPools(ctx, Object.assign({}, deps, { fresh: true }));
+  await alarmBurnRisk(ctx, snap, deps);
   _odometer.update(ctx, snap.pools, nowMs);
   _odometer.annotate(ctx, snap.pools);
   _history.recordPools(ctx, snap);
@@ -1701,7 +2445,7 @@ function renderBurned(rows) {
 // ---------------------------------------------------------------------------------------------------- cli
 function parseCliArgs(args) {
   const o = { _: [] };
-  const boolFlags = ['--no-expiry', '--detect', '--json'];
+  const boolFlags = ['--no-expiry', '--detect', '--json', '--burn-risk'];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (boolFlags.indexOf(a) !== -1) {
@@ -1778,6 +2522,29 @@ async function runCli(ctx, rest, io, deps) {
     if (sub === 'parked') {
       const f = parseCliArgs(rest.slice(1));
       const res = await readParked(ctx, deps);
+      if (f._[0] !== undefined) {
+        // "is this key stopped?": its own park, its account's or its source's. Exit 1 when nothing parks it.
+        const q = validatePoolKey(f._[0]);
+        const found = parkedHit(res.parked, q.source, q.account, q.model);
+        const out = { key: q.key, parked: !!found, by: found ? found.key : null, entry: found ? found.entry : null };
+        if (!found) {
+          if (io.setExitCode) io.setExitCode(1);
+          else process.exitCode = 1;
+        }
+        if (io.JSON_MODE || f.json) return io.jsonOut(out);
+        return io.print(
+          found
+            ? q.key +
+                ' is parked by ' +
+                found.key +
+                ' until ' +
+                found.entry.until +
+                ' (' +
+                (found.entry.reason || 'manual') +
+                ')'
+            : q.key + ' is not parked',
+        );
+      }
       if (io.JSON_MODE || f.json) return io.jsonOut(res);
       return io.print(renderParkedText(res));
     }
@@ -1815,8 +2582,8 @@ async function runCli(ctx, rest, io, deps) {
             r.key +
             ' until ' +
             r.entry.until +
-            ' (pattern ' +
-            r.patternIndex +
+            ' (' +
+            (r.entry.reason || 'manual') +
             ')',
         );
       }
@@ -1857,7 +2624,15 @@ async function runCli(ctx, rest, io, deps) {
       if (io.JSON_MODE || f.json) return io.jsonOut({ burnedUnused: rows });
       return io.print(renderBurned(rows));
     }
-    const snap = await readPools(ctx, deps);
+    const fresh = rest.indexOf('--fresh') !== -1 || !!(deps && deps.fresh);
+    const snap = await readPools(ctx, fresh ? Object.assign({}, deps, { fresh: true }) : deps);
+    await alarmBurnRisk(ctx, snap, deps);
+    if (rest.indexOf('--burn-risk') !== -1) {
+      const f = parseCliArgs(rest);
+      const rows = snap.burnRisk.map((r) => Object.assign({ line: burnRiskLine(r) }, r));
+      if (io.JSON_MODE || f.json) return io.jsonOut({ schemaVersion: 1, readAt: snap.readAt, burnRisk: rows });
+      return io.print(rows.length ? rows.map((r) => r.line).join('\n') : 'No pool is on course to reset unused.');
+    }
     if (io.JSON_MODE) return io.jsonOut(snap);
     return io.print(renderText(snap));
   } catch (e) {
@@ -1872,11 +2647,12 @@ const mcpTools = [
     name: 'keyflip_pools',
     title: 'Every quota pool on the machine',
     description:
-      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Measures only; never stops or throttles anything.',
+      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Each weekly or monthly row also carries pace {elapsedPct, projectedUsePct, projectedUnusedPct, burnRisk} and "burnRisk" lists the rows on course to reset unused, soonest reset first; Kaggle GPU/TPU weekly hours appear when pools.kaggleCommand is set. Measures only; never stops or throttles anything.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
       const snap = await readPools(ctx);
+      await alarmBurnRisk(ctx, snap);
       return Object.assign({}, snap, { text: renderText(snap) });
     },
   },
@@ -1890,7 +2666,8 @@ const mcpTools = [
       properties: {
         key: {
           type: 'string',
-          description: 'Pool key (<source> or <source>:<account>, e.g. "copilot" or "claude:work").',
+          description:
+            'Pool key: <source>, <source>:<account> (every model of that account) or <source>:<account>:<model> (that model only; the model is everything after the second ":"), e.g. "copilot", "claude:work" or "deepseek:tokenrouter-2:deepseek/deepseek-chat".',
         },
         until: {
           type: 'string',
@@ -1934,13 +2711,22 @@ export {
   COPILOT_PARK_PATTERNS,
   nextMonthlyResetIso,
   makePool,
+  paceOf,
+  paceCfg,
+  burnRiskLine,
+  alarmBurnRisk,
+  readKaggle,
   readCopilot,
+  readAgy,
+  readQoder,
   readPools,
   readParked,
   parkPool,
   unparkPool,
   detectAndPark,
   matchParkPattern,
+  parkedHit,
+  validatePoolKey,
   renderText,
   evaluate,
   applyExceptions,

@@ -570,12 +570,16 @@ const TOOLS = [
     name: 'keyflip_instance_launch',
     title: 'Launch an AI tool instance',
     description:
-      'Launch a specific isolated instance of an AI tool. Closes all other instances first to avoid deep link routing traps. Ask the user first, then confirm=true.',
+      "Launch a specific isolated instance of an AI tool. Closes the other keyflip copies of the tool first (never the tool's own app) to avoid deep link routing traps; with alongside=true nothing is closed and the copy starts next to the running app. Ask the user first, then confirm=true.",
     inputSchema: {
       type: 'object',
       properties: {
         tool: { type: 'string', description: 'Tool name (claude | kiro | chatgpt | cursor).' },
         account: { type: 'string', description: 'Account slug/identifier.' },
+        alongside: {
+          type: 'boolean',
+          description: "Start next to the tool's running app instead of closing other copies (default false).",
+        },
         confirm: { type: 'boolean', description: 'Must be true — set it only after the user has agreed.' },
       },
       required: ['tool', 'account', 'confirm'],
@@ -586,11 +590,46 @@ const TOOLS = [
       needConfirm(args);
       const tool = String(args.tool);
       const account = String(args.account);
-      // The switch gate: an MCP call cannot wait half an hour, so a critical job refuses it now (named).
-      const gq = await instanceGate(ctx, tool, account);
-      instances.launchInstance(tool, account);
-      _switchgate.afterReopen(ctx, gq);
-      return { launched: { tool: tool, account: account } };
+      const alongside = args.alongside === true;
+      // The process list and the main-app check come first, using the same seams as the rest of the
+      // server; the quit gate is asked only when another copy will actually be closed, and
+      // `launchInstance` checks again right before it signals anything.
+      const opts = {
+        alongside: alongside,
+        listProcesses: ctx.listProcesses,
+        base: ctx.instancesBase,
+      };
+      if (_switchgate.INSTANCE_TOOLS[tool]) {
+        // Return the gate result itself (not a throw): `launchInstance` turns a refusal into
+        // `quit-gate-refused`, which this tool reports after waking the owners.
+        opts.gate = function () {
+          return _switchgate.beforeQuit(ctx, { tool: tool, account: account }, { limitSeconds: 0 });
+        };
+      }
+      let res;
+      try {
+        res = await instances.launchInstance(tool, account, opts);
+      } catch (e) {
+        _switchgate.afterReopen(ctx, e.gate);
+        throw e;
+      }
+      _switchgate.afterReopen(ctx, res.gate);
+      if (res.code === 'main-app-running') throw new Error(res.message);
+      if (res.code === 'quit-gate-refused') {
+        throw new Error(
+          'refused by the switch gate, nothing was closed: ' + ((res.gate && res.gate.reason) || res.message),
+        );
+      }
+      return {
+        launched: {
+          tool: tool,
+          account: account,
+          started: res.started,
+          pid: res.pid,
+          code: res.code,
+          message: res.message,
+        },
+      };
     },
   },
   {
@@ -637,9 +676,9 @@ const TOOLS = [
       const tool = String(args.tool);
       const account = String(args.account);
       const gq = await instanceGate(ctx, tool, account);
-      instances.killInstance(tool, account);
+      const res = await instances.killInstance(tool, account);
       _switchgate.afterReopen(ctx, gq);
-      return { killed: { tool: tool, account: account } };
+      return { killed: { tool: tool, account: account, message: res.message } };
     },
   },
 
@@ -2011,6 +2050,16 @@ const TOOLS = [
           description:
             'Also search the raw layer (tool inputs and outputs, thinking text, cut or capped message text), scrubbed of secrets and personal data. Each hit names its `layer`; a raw hit is machine output or agent notes, not something a person said. Default false.',
         },
+        exact: {
+          type: 'boolean',
+          description:
+            'Score every vector exactly instead of the sign-bit prefilter. Slower, but useful to confirm a ranking. Default false.',
+        },
+        images: {
+          type: 'boolean',
+          description:
+            'Find pictures by a phrase: ranks the stored conversation images by their local Qwen3-VL vectors and names the conversations and chunks that held each one. Needs `keyflip conv index --embed-images`; never reads image bytes into the result. Default false.',
+        },
       },
       required: ['query'],
       additionalProperties: false,
@@ -2019,6 +2068,53 @@ const TOOLS = [
     run: async function (ctx, args) {
       const q = String(args.query || '').trim();
       if (!q) throw new Error('query is required');
+      if (args.images === true) {
+        if (args.raw === true)
+          throw new Error(
+            'images: true is a phrase over image vectors; it does not search the raw layer. Drop raw (or drop images and search text).',
+          );
+        const fi = convFilters(args);
+        const ir = await _convindex.imageSearch(ctx, q, {
+          limit: Math.max(1, Math.min(100, Number(args.limit) || 10)),
+          sinceMs: fi.sinceMs,
+          account: fi.account,
+          apps: fi.apps,
+          cwd: fi.cwd,
+        });
+        if (!ir.ok) {
+          if (ir.reason === 'no-image-vectors')
+            throw new Error(
+              'no image vectors yet: ask the user, then run `keyflip conv index --embed-images` (it never builds vectors on its own)',
+            );
+          throw new Error('image search failed: ' + (ir.reason || 'unknown'));
+        }
+        return {
+          mode: 'images',
+          space: ir.space,
+          model: ir.model,
+          dims: ir.dims,
+          count: ir.hits.length,
+          scored: ir.scored,
+          unmatched: ir.unmatched,
+          filtered: ir.filtered,
+          stored: ir.stored,
+          hits: ir.hits.map(function (h) {
+            return {
+              hash: h.short,
+              path: h.path,
+              ext: h.ext,
+              pixels: h.pixels,
+              score: Math.round(h.score * 1000) / 1000,
+              conversations: h.conversations,
+              more: h.more,
+            };
+          }),
+          hints: {
+            read: 'keyflip_conv_show { id }',
+            context: 'keyflip_conv_context { query } for a ready-to-paste RAG block',
+          },
+        };
+      }
       const mode = ['lexical', 'semantic', 'hybrid'].indexOf(args.mode) !== -1 ? args.mode : 'hybrid';
       const st = _convindex.status(ctx);
       if (!st.exists) {
@@ -2047,6 +2143,7 @@ const TOOLS = [
         limit: limit,
         perConv: Math.max(1, Math.min(20, Number(args.per_conv) || 1)),
         raw: args.raw === true,
+        exact: args.exact === true,
       });
       if (!r.ok) {
         const why =
@@ -2066,6 +2163,9 @@ const TOOLS = [
         count: r.hits.length,
         collapsed: r.collapsed || 0,
         masked: r.masked || 0,
+        scan: r.scan || null,
+        vectors: r.vectors || 0,
+        ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
         hits: r.hits.map(function (h) {
           const snip = convRedactText(h.snippet || '', args);

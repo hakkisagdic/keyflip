@@ -40,6 +40,8 @@ import * as _convscrub from './convscrub.js';
 import * as _convraw from './convraw.js';
 import * as _gzlines from './gzlines.js';
 import * as _ledger from './ledger.js';
+import * as _convbits from './convbits.js';
+import * as _imagevec from './convimagevec.js';
 import { pidAlive } from './pid.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -82,6 +84,8 @@ const EMBED_RATE_MAX_BYTES = 64 * 1024;
 const SAME_SPACE_MEDIAN_MIN = 0.9999;
 const SAME_SPACE_MIN_COSINE = 0.995;
 const SAME_SPACE_SAMPLE_MAX = 16;
+const PARTIAL_CHECKPOINT_BATCHES = 25;
+const PARTIAL_CHECKPOINT_MS = 120 * 1000;
 const SHARD_MAX = 16;
 const DEFAULT_QWEN_QUERY_INSTRUCTION =
   'Given a search query, retrieve relevant passages from past conversations that answer it.';
@@ -224,6 +228,15 @@ function spaceVecLockPath(ctx, hash) {
 function spaceRatePath(ctx, hash) {
   return path.join(spaceDir(ctx, hash), 'embed-rate.jsonl');
 }
+function spacePartialDir(ctx, hash) {
+  return path.join(spaceDir(ctx, hash), 'partial');
+}
+function spacePartialVectorPath(ctx, hash, id) {
+  return path.join(spacePartialDir(ctx, hash), keyOf(id) + '.f32');
+}
+function spacePartialMetaPath(ctx, hash, id) {
+  return path.join(spacePartialDir(ctx, hash), keyOf(id) + '.json');
+}
 function spaceRawJournalPath(rctx, hash, shard) {
   const s = shard ? parseShard(shard) : null;
   return path.join(spaceDir(rctx, hash), s ? 'embed-' + s.k + 'of' + s.n + '.journal' : 'embed.journal');
@@ -325,6 +338,13 @@ function ensureSpaceDirs(lctx, hash) {
   privateDir(spacesDir(lctx));
   privateDir(spaceDir(lctx, hash));
   privateDir(spaceVectorsDir(lctx, hash));
+}
+
+function ensureSpacePartialDir(lctx, hash) {
+  privateDir(dirOf(lctx));
+  privateDir(spacesDir(lctx));
+  privateDir(spaceDir(lctx, hash));
+  privateDir(spacePartialDir(lctx, hash));
 }
 
 function listSpaceDirs(lctx) {
@@ -684,30 +704,57 @@ function writeSpaceVec(lctx, hash, spaceInfo, updates, opts) {
 }
 
 // Drop the vectors of these sources from every space store of the layer: files and vec.json rows, one vec.json
-// write per space (rescrub drops a batch at a time).
+// write per space (rescrub drops a batch at a time). One space that cannot be changed does not stop the others.
+// -> the files that still hold something of these sources: [{ file, what: 'search bits' | 'vector list', reason }]
 function dropSourcesVectorsAllSpaces(lctx, ids) {
-  if (!ids || !ids.length) return;
+  const left = [];
+  if (!ids || !ids.length) return left;
   for (const hash of listSpaceDirs(lctx)) {
     for (const id of ids) {
       try {
         fs.rmSync(spaceVectorPath(lctx, hash, id, 'f32'), { force: true });
         fs.rmSync(spaceVectorPath(lctx, hash, id, 'f16'), { force: true });
+        fs.rmSync(spacePartialVectorPath(lctx, hash, id), { force: true });
+        fs.rmSync(spacePartialMetaPath(lctx, hash, id), { force: true });
       } catch {
         /* best-effort */
       }
     }
+    // The sign bits must go too: no vector file is opened, the other records
+    // are copied into the same file. A missing bits file is fine.
+    const bits = _convbits.dropSources(bitsFile(lctx, hash), ids);
+    if (!bits.ok) left.push({ file: bitsFile(lctx, hash), what: 'search bits', reason: bits.detail || bits.reason });
     const doc = readSpaceVec(lctx, hash);
     if (!doc || !doc.rows) continue;
     const drop = new Map();
     ids.forEach(function (id) {
       if (Object.prototype.hasOwnProperty.call(doc.rows, id)) drop.set(id, null);
     });
-    if (drop.size) writeSpaceVec(lctx, hash, null, drop);
+    if (!drop.size) continue;
+    try {
+      writeSpaceVec(lctx, hash, null, drop);
+    } catch (e) {
+      left.push({ file: spaceVecPath(lctx, hash), what: 'vector list', reason: (e && e.code) || 'write-failed' });
+    }
   }
+  return left;
+}
+
+// One line for a person about a file dropSourcesVectorsAllSpaces() could not clean.
+function leftOnDiskText(left, whose) {
+  return left.what === 'search bits'
+    ? 'the search bits of ' +
+        whose +
+        ' are still on disk: ' +
+        left.file +
+        ' (' +
+        left.reason +
+        '); delete that file, the next `keyflip conv index --embed` builds it again'
+    : 'the entry of ' + whose + ' is still in the vector list: ' + left.file + ' (' + left.reason + ')';
 }
 
 function dropSourceVectorsAllSpaces(lctx, id) {
-  dropSourcesVectorsAllSpaces(lctx, [id]);
+  return dropSourcesVectorsAllSpaces(lctx, [id]);
 }
 
 function emptyMeta() {
@@ -1841,6 +1888,108 @@ function readVectorFile(file, dim, count) {
   return buf;
 }
 
+function removePartialFiles(vecFile, metaFile) {
+  try {
+    fs.rmSync(vecFile, { force: true });
+  } catch {
+    /* best-effort */
+  }
+  try {
+    fs.rmSync(metaFile, { force: true });
+  } catch {
+    /* best-effort */
+  }
+}
+
+function encodeFloat32Vectors(vectors, startIdx, endIdx, dim) {
+  const buf = Buffer.alloc((endIdx - startIdx) * dim * 4);
+  let off = 0;
+  for (let k = startIdx; k < endIdx; k++) {
+    const v = vectors[k];
+    for (let j = 0; j < dim; j++) {
+      buf.writeFloatLE(Number(v[j]) || 0, off);
+      off += 4;
+    }
+  }
+  return buf;
+}
+
+function loadPartialCheckpoint(vecFile, metaFile, expectedDim) {
+  const hasVec = fs.existsSync(vecFile);
+  const hasMeta = fs.existsSync(metaFile);
+  if (!hasVec && !hasMeta) return null;
+  if (!hasVec || !hasMeta) {
+    removePartialFiles(vecFile, metaFile);
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    if (!Number.isInteger(parsed.dim) || parsed.dim <= 0) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    if (expectedDim > 0 && parsed.dim !== expectedDim) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    if (
+      !Array.isArray(parsed.hashes) ||
+      !parsed.hashes.length ||
+      !parsed.hashes.every((h) => typeof h === 'string' && h.length > 0)
+    ) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    const expectedBytes = parsed.hashes.length * parsed.dim * 4;
+    if (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    const buf = fs.readFileSync(vecFile);
+    if (buf.length !== expectedBytes) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    return { dim: parsed.dim, hashes: parsed.hashes, buf: buf };
+  } catch {
+    removePartialFiles(vecFile, metaFile);
+    return null;
+  }
+}
+
+function appendPartialVectors(vecFile, prevBytes, deltaBuf) {
+  const fd = fs.openSync(vecFile, 'r+');
+  try {
+    if (fs.fstatSync(fd).size !== prevBytes) {
+      throw new Error('partial vector file size mismatch');
+    }
+    let written = 0;
+    while (written < deltaBuf.length) {
+      const n = fs.writeSync(fd, deltaBuf, written, deltaBuf.length - written, prevBytes + written);
+      if (n <= 0) throw new Error('short write to partial vector file');
+      written += n;
+    }
+  } catch (e) {
+    try {
+      fs.ftruncateSync(fd, prevBytes);
+    } catch {
+      /* best-effort */
+    }
+    fs.closeSync(fd);
+    throw e;
+  }
+  fs.closeSync(fd);
+  try {
+    fs.chmodSync(vecFile, 0o600);
+  } catch {
+    /* best-effort (Windows) */
+  }
+}
+
 // ---- float16 (FAB-2914 D3: the raw layer's vectors) ------------------------------------------------
 // IEEE 754 half precision, little-endian, two bytes per value: half the disk of float32 for the largest vector
 // store keyflip keeps. Hand-written (Float16Array is not in Node 20): round to nearest, ties to even; overflow
@@ -2301,16 +2450,22 @@ async function verifySameSpace(sampleTexts, space, opts) {
 }
 
 async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, target) {
+  const isLegacy = !target || target.isLegacy !== false;
+  const spaceHash = isLegacy ? null : target.spaceHash || space.hash;
+  const partialSpaceHash = spaceHash || space.hash;
+  const partialVecFile = spacePartialVectorPath(ctx, partialSpaceHash, id);
+  const partialMetaFile = spacePartialMetaPath(ctx, partialSpaceHash, id);
   // A source with no chunks on disk has nothing to embed. Never record it as vectorized:
   // doing so used to leave a 0-byte vector file and a meta row claiming "embedded", which
   // hid the real problem (missing/torn chunk file) behind a healthy-looking count.
-  if (!chunks.length) return null;
-  const isLegacy = !target || target.isLegacy !== false;
-  const spaceHash = isLegacy ? null : target.spaceHash || space.hash;
+  if (!chunks.length) {
+    removePartialFiles(partialVecFile, partialMetaFile);
+    return null;
+  }
   if (!isLegacy) ensureSpaceDirs(ctx, spaceHash);
   const file = isLegacy ? vectorPath(ctx, id) : spaceVectorPath(ctx, spaceHash, id, 'f32');
   const slotBufs = new Array(chunks.length);
-  const needIndices = [];
+  let needIndices = [];
   let dim = (prev && prev.vec && prev.vec.dim) || 0;
   let exactOrderMatch = false;
   const canReuse = prev && prev.vec && prev.vec.space === space.hash && prev.vec.dim && Array.isArray(prev.chunkHashes);
@@ -2345,9 +2500,58 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
     for (let i = 0; i < chunks.length; i++) needIndices.push(i);
   }
   if (!needIndices.length && dim) {
+    removePartialFiles(partialVecFile, partialMetaFile);
     if (!exactOrderMatch) {
       _fsutil.atomicWrite(file, Buffer.concat(slotBufs), 0o600);
     }
+    return {
+      space: space.hash,
+      dim: dim,
+      count: chunks.length,
+      model: space.model,
+      host: space.host,
+      remote: space.remote,
+      _embeddedChunks: 0,
+    };
+  }
+  const expectedDim =
+    dim || (space.dims > 0 ? space.dims : 0) || (target && target.expectedDim > 0 ? target.expectedDim : 0);
+  let savedPartialHashes = [];
+  let dimFromPartialOnly = false;
+  const partial = loadPartialCheckpoint(partialVecFile, partialMetaFile, expectedDim);
+  if (partial) {
+    const partialByHash = new Map();
+    for (let k = 0; k < partial.hashes.length; k++) {
+      if (!partialByHash.has(partial.hashes[k])) {
+        partialByHash.set(partial.hashes[k], partial.buf.subarray(k * partial.dim * 4, (k + 1) * partial.dim * 4));
+      }
+    }
+    const stillNeedIndices = [];
+    let partialHits = 0;
+    for (let k = 0; k < needIndices.length; k++) {
+      const idx = needIndices[k];
+      const hit = partialByHash.get(chunks[idx].h);
+      if (hit) {
+        slotBufs[idx] = hit;
+        partialHits++;
+      } else {
+        stillNeedIndices.push(idx);
+      }
+    }
+    if (partialHits > 0) {
+      needIndices = stillNeedIndices;
+      if (!dim) {
+        dim = partial.dim;
+        dimFromPartialOnly = true;
+      }
+      savedPartialHashes = partial.hashes.slice();
+    } else {
+      removePartialFiles(partialVecFile, partialMetaFile);
+    }
+  }
+  if (!needIndices.length && dim) {
+    _fsutil.atomicWrite(file, Buffer.concat(slotBufs), 0o600);
+    removePartialFiles(partialVecFile, partialMetaFile);
     return {
       space: space.hash,
       dim: dim,
@@ -2397,54 +2601,145 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
     timeoutMs: opts && opts.timeoutMs,
   };
   if (space.dims > 0) docEmbedOpts.dimensions = space.dims;
+  const nowMs = () => (opts && typeof opts.clock === 'function' ? opts.clock() : Date.now());
   const fresh = [];
-  for (let i = 0; i < preparedNeed.length; i += batchSize) {
-    if (guard) guard.assertOk();
-    if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
-    if (pacer) await pacer.beforeBatch();
-    const batch = preparedNeed.slice(i, i + batchSize);
-    // A flaky local endpoint (busy model, restarted Ollama) must cost a retry, not the whole
-    // run: embedSource throws only after 3 tries, and the caller skips just this source.
-    let got = null;
-    let lastErr = null;
-    const retrySleep =
-      opts && typeof opts.sleep === 'function' ? opts.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
+  let savedFreshCount = 0;
+  let batchesSinceCheckpoint = 0;
+  let lastCheckpointMs = nowMs();
+  let loopCompleted = false;
+  let checkpointFailed = false;
+  function flushPartialCheckpoint() {
+    if (fresh.length <= savedFreshCount || !dim) return;
+    const deltaBuf = encodeFloat32Vectors(fresh, savedFreshCount, fresh.length, dim);
+    const nextHashes = savedPartialHashes.concat(need.slice(savedFreshCount, fresh.length).map((c) => c.h));
+    const prevCount = savedPartialHashes.length;
+    const prevBytes = prevCount * dim * 4;
+    ensureSpacePartialDir(ctx, partialSpaceHash);
+    if (prevCount === 0) {
+      _fsutil.atomicWrite(partialVecFile, deltaBuf, 0o600);
       try {
-        got = await _embed.embed(batch, docEmbedOpts);
-        lastErr = null;
-        break;
+        _fsutil.atomicWrite(partialMetaFile, JSON.stringify({ dim: dim, hashes: nextHashes }), 0o600);
       } catch (e) {
-        lastErr = e;
-        if (attempt < 3) await retrySleep(1500 * attempt);
+        try {
+          fs.rmSync(partialVecFile, { force: true });
+        } catch {
+          /* best-effort */
+        }
+        throw e;
+      }
+    } else {
+      try {
+        appendPartialVectors(partialVecFile, prevBytes, deltaBuf);
+      } catch (e) {
+        if (e && e.message === 'partial vector file size mismatch') {
+          removePartialFiles(partialVecFile, partialMetaFile);
+        }
+        throw e;
+      }
+      try {
+        _fsutil.atomicWrite(partialMetaFile, JSON.stringify({ dim: dim, hashes: nextHashes }), 0o600);
+      } catch (e) {
+        try {
+          fs.truncateSync(partialVecFile, prevBytes);
+        } catch {
+          /* best-effort */
+        }
+        throw e;
       }
     }
-    if (lastErr) throw lastErr;
-    if (!Array.isArray(got) || got.length !== batch.length)
-      throw new Error(
-        'embedding endpoint returned ' + (got ? got.length : 0) + ' vectors for ' + batch.length + ' inputs',
-      );
-    got.forEach((v) => {
-      if (!Array.isArray(v) || !v.length) throw new Error('embedding endpoint returned an empty vector');
-      if (!dim) dim = v.length;
-      else if (v.length !== dim)
-        throw new Error('embedding dimension changed mid-build (' + v.length + ' vs ' + dim + ')');
-      fresh.push(v);
-    });
-    recordEmbedBatch(
-      ctx,
-      batch.length,
-      opts && typeof opts.clock === 'function' ? opts.clock() : Date.now(),
-      isLegacy ? null : spaceHash,
-    );
-    if (opts && opts.onProgress)
-      opts.onProgress({
-        phase: 'embed-chunks',
-        done: reusedCount + Math.min(i + batchSize, need.length),
-        total: chunks.length,
-      });
-    if (pauseMs > 0 && !embedPaused(ctx, holdFiles)) await pauseAtLeast(pauseMs);
+    savedPartialHashes = nextHashes;
+    savedFreshCount = fresh.length;
+  }
+  try {
+    for (let i = 0; i < preparedNeed.length; i += batchSize) {
+      if (guard) guard.assertOk();
+      if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
+      if (pacer) await pacer.beforeBatch();
+      const batch = preparedNeed.slice(i, i + batchSize);
+      // A flaky local endpoint (busy model, restarted Ollama) must cost a retry, not the whole
+      // run: embedSource throws only after 3 tries, and the caller skips just this source.
+      let got = null;
+      let lastErr = null;
+      const retrySleep =
+        opts && typeof opts.sleep === 'function' ? opts.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
+        try {
+          got = await _embed.embed(batch, docEmbedOpts);
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          if (attempt < 3) await retrySleep(1500 * attempt);
+        }
+      }
+      if (lastErr) throw lastErr;
+      if (!Array.isArray(got) || got.length !== batch.length)
+        throw new Error(
+          'embedding endpoint returned ' + (got ? got.length : 0) + ' vectors for ' + batch.length + ' inputs',
+        );
+      for (const v of got) {
+        if (!Array.isArray(v) || !v.length) throw new Error('embedding endpoint returned an empty vector');
+      }
+      const batchDim = got[0].length;
+      for (const v of got) {
+        if (v.length !== batchDim)
+          throw new Error('embedding dimension changed mid-build (' + v.length + ' vs ' + batchDim + ')');
+      }
+      if (dim && batchDim !== dim) {
+        if (dimFromPartialOnly && i === 0 && !(target && target._partialRetried)) {
+          loopCompleted = true;
+          removePartialFiles(partialVecFile, partialMetaFile);
+          return embedSource(
+            ctx,
+            id,
+            chunks,
+            prev,
+            space,
+            opts,
+            guard,
+            pacer,
+            Object.assign({}, target || {}, { expectedDim: batchDim, _partialRetried: true }),
+          );
+        }
+        throw new Error('embedding dimension changed mid-build (' + batchDim + ' vs ' + dim + ')');
+      }
+      if (!dim) dim = batchDim;
+      dimFromPartialOnly = false;
+      for (const v of got) fresh.push(v);
+      const batchNowMs = nowMs();
+      recordEmbedBatch(ctx, batch.length, batchNowMs, isLegacy ? null : spaceHash);
+      batchesSinceCheckpoint++;
+      if (
+        batchesSinceCheckpoint >= PARTIAL_CHECKPOINT_BATCHES ||
+        batchNowMs - lastCheckpointMs >= PARTIAL_CHECKPOINT_MS
+      ) {
+        try {
+          flushPartialCheckpoint();
+        } catch (e) {
+          checkpointFailed = true;
+          throw e;
+        }
+        batchesSinceCheckpoint = 0;
+        lastCheckpointMs = nowMs();
+      }
+      if (opts && opts.onProgress)
+        opts.onProgress({
+          phase: 'embed-chunks',
+          done: reusedCount + Math.min(i + batchSize, need.length),
+          total: chunks.length,
+        });
+      if (pauseMs > 0 && !embedPaused(ctx, holdFiles)) await pauseAtLeast(pauseMs);
+    }
+    loopCompleted = true;
+  } finally {
+    if (!loopCompleted && !checkpointFailed && fresh.length > savedFreshCount && dim > 0) {
+      try {
+        flushPartialCheckpoint();
+      } catch {
+        /* never mask GuardStop or batch error */
+      }
+    }
   }
   if (!dim || fresh.length !== needIndices.length) return null;
   const outBuf = Buffer.alloc(chunks.length * dim * 4);
@@ -2460,6 +2755,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
     }
   }
   _fsutil.atomicWrite(file, outBuf, 0o600);
+  removePartialFiles(partialVecFile, partialMetaFile);
   return {
     space: space.hash,
     dim: dim,
@@ -2602,8 +2898,9 @@ function forget(ctx, ref, opts) {
     e.code = 'CONV_INDEX_BUSY';
     throw e;
   }
-  dropSourceVectorsAllSpaces(ctx, id);
+  const left = dropSourceVectorsAllSpaces(ctx, id);
   plan.removed = true;
+  if (left.length) plan.leftOnDisk = left;
   return plan;
 }
 
@@ -3426,6 +3723,22 @@ async function build(ctx, opts) {
       secretsMasked: 0,
     };
   }
+  let embedSkipped = null;
+  if (!opts.embedOnly && (opts.embed || opts.semantic)) {
+    const liveShards = embedShardStatuses(ctx);
+    if (liveShards.length > 0) {
+      const shardLabels = liveShards.map(function (s) {
+        return s.shard;
+      });
+      embedSkipped = { reason: 'shards-running', shards: shardLabels };
+      opts = Object.assign({}, opts, { embed: false, semantic: false, background: false });
+      if (typeof opts.log === 'function') {
+        opts.log(
+          'embedding skipped: sharded embedding is running (' + shardLabels.join(', ') + '); this run only indexes',
+        );
+      }
+    }
+  }
   const box = {};
   // The CLI asks for this: SIGTERM (the daemon's timeout) or Ctrl-C stops the run like its own limits do, so the
   // conversations scanned so far are committed instead of lost. A second signal exits at once.
@@ -3449,6 +3762,7 @@ async function build(ctx, opts) {
     const fresh = !opts.embedOnly && !readMeta(ctx);
     if (!opts.embedOnly) ensureTokenVersion(ctx);
     const report = await buildRun(ctx, opts, box);
+    if (embedSkipped) report.embedSkipped = embedSkipped;
     if (fresh) stampFreshTokens(ctx);
     return report;
   } finally {
@@ -3673,6 +3987,30 @@ async function runEmbedPhase({
           let sinceFlush = 0;
           let lastFlushMs = Date.now();
           let lastLockMs = Date.now();
+          let knownSpaceDim = space.dims > 0 ? space.dims : 0;
+          if (!knownSpaceDim) {
+            if (isLegacy) {
+              for (const sid of Object.keys(next)) {
+                const s = next[sid];
+                if (s && s.vec && s.vec.space === space.hash && s.vec.dim > 0) {
+                  knownSpaceDim = s.vec.dim;
+                  break;
+                }
+              }
+            } else {
+              if (spaceDoc && spaceDoc.dims > 0) {
+                knownSpaceDim = spaceDoc.dims;
+              } else {
+                for (const sid of Object.keys(spaceRows)) {
+                  const r = spaceRows[sid];
+                  if (r && r.dim > 0) {
+                    knownSpaceDim = r.dim;
+                    break;
+                  }
+                }
+              }
+            }
+          }
           const ckSourcesCfg = cfgNumber(ctx, opts.embedCheckpointSources, 'conv.embedCheckpointSources');
           const ckSecCfg = cfgNumber(ctx, opts.embedCheckpointSec, 'conv.embedCheckpointSec');
           const ckSources = Number.isFinite(ckSourcesCfg) && ckSourcesCfg >= 1 ? Math.floor(ckSourcesCfg) : 200;
@@ -3703,6 +4041,7 @@ async function runEmbedPhase({
                 if (buildHolder) {
                   report.stopped = {
                     reason: 'build-lock',
+                    pid: buildHolder.pid || null,
                     message: 'yielding to conv index build/rescrub (pid ' + buildHolder.pid + ')',
                   };
                   guard.log(report.stopped.message);
@@ -3781,6 +4120,7 @@ async function runEmbedPhase({
                   vec = await embedSource(ctx, id, chunks, prev, space, activeOpts, guard, pacer, {
                     isLegacy: isLegacy,
                     spaceHash: space.hash,
+                    expectedDim: knownSpaceDim,
                     embedRefused: report.embedRefused,
                   });
                 } catch (embedErr) {
@@ -3811,6 +4151,7 @@ async function runEmbedPhase({
                     vec = await embedSource(ctx, id, chunks, prev, space, fallbackOpts, guard, pacer, {
                       isLegacy: isLegacy,
                       spaceHash: space.hash,
+                      expectedDim: knownSpaceDim,
                       embedRefused: report.embedRefused,
                     });
                   } else {
@@ -3818,6 +4159,7 @@ async function runEmbedPhase({
                   }
                 }
                 if (vec) {
+                  if (vec.dim > 0 && !knownSpaceDim) knownSpaceDim = vec.dim;
                   const newlyEmbedded = typeof vec._embeddedChunks === 'number' ? vec._embeddedChunks : chunks.length;
                   delete vec._embeddedChunks;
                   // Re-check that a concurrent lexical build did not rewrite the chunk file while
@@ -4167,6 +4509,13 @@ async function buildRun(ctx, opts, box) {
         }
       }
       report.stats = built.stats;
+    }
+    if (!opts.dryRun && bitsBuildAllowed(report)) {
+      try {
+        report.bits = await buildBitsNow(ctx, opts);
+      } catch (e) {
+        report.bits = { main: { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) }, raw: null };
+      }
     }
     report.peakRssBytes = guard.peakRss();
     return report;
@@ -5300,6 +5649,13 @@ async function buildRun(ctx, opts, box) {
   if (scanStop) {
     report.stats = initialMeta.stats;
     await runRaw();
+    if (wantEmbed && !opts.dryRun && bitsBuildAllowed(report)) {
+      try {
+        report.bits = await buildBitsNow(ctx, opts);
+      } catch (e) {
+        report.bits = { main: { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) }, raw: null };
+      }
+    }
     report.peakRssBytes = guard.peakRss();
     return report;
   }
@@ -5366,6 +5722,13 @@ async function buildRun(ctx, opts, box) {
     }
   }
   await runRaw();
+  if (wantEmbed && !opts.dryRun && bitsBuildAllowed(report)) {
+    try {
+      report.bits = await buildBitsNow(ctx, opts);
+    } catch (e) {
+      report.bits = { main: { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) }, raw: null };
+    }
+  }
   report.peakRssBytes = guard.peakRss();
   return report;
 }
@@ -6290,7 +6653,7 @@ function dirFilesBytes(dir) {
 }
 
 function spaceDiskBytes(lctx, hash) {
-  let total = dirFilesBytes(spaceVectorsDir(lctx, hash));
+  let total = dirFilesBytes(spaceVectorsDir(lctx, hash)) + dirFilesBytes(spacePartialDir(lctx, hash));
   for (const f of [spaceVecPath(lctx, hash), spaceRatePath(lctx, hash), spaceRawJournalPath(lctx, hash)]) {
     try {
       total += fs.statSync(f).size;
@@ -6590,7 +6953,44 @@ function resolveSearchSpace(ctx, opts) {
       embeddedChunks: 0,
     });
   }
-  const insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+  // With no per-space vec.json there is only one store, so there is nothing to
+  // compare and no reason to count every chunk before answering.
+  let insp;
+  const hasNamedSpace = listSpaceDirs(ctx).some((h) => fs.existsSync(spaceVecPath(ctx, h)));
+  if (!hasNamedSpace) {
+    const legHash = legacySpaceHashOf(ctx, meta);
+    let leg = null;
+    if (legHash) {
+      let ref = null;
+      if (meta.embedding && meta.embedding.space === legHash) ref = meta.embedding;
+      if (!ref) {
+        for (const id of Object.keys(meta.sources)) {
+          const v = meta.sources[id] && meta.sources[id].vec;
+          if (v && v.space === legHash) {
+            ref = v;
+            break;
+          }
+        }
+      }
+      ref = ref || { space: legHash };
+      const isBuild = legHash === build.hash;
+      const url = isBuild ? build.url : resolveLegacySpaceUrl(ref, null);
+      leg = {
+        space: legHash,
+        url: url,
+        host: isBuild ? build.host : hostOfUrl(url),
+        model: ref.model || (isBuild ? build.model : _embed.DEFAULT_MODEL),
+        remote: typeof ref.remote === 'boolean' ? ref.remote : !isLoopback(url),
+        dims: ref.dims || (isBuild ? build.dims : 0) || 0,
+        requestedDims: ref.dims || (isBuild ? build.dims : 0) || 0,
+        isLegacy: true,
+        embeddedChunks: 0,
+      };
+    }
+    insp = { legacy: leg, build: null };
+  } else {
+    insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+  }
   const leg = insp.legacy;
   const bld = insp.build;
   let picked = null;
@@ -7326,6 +7726,13 @@ async function embedRawRun(ctx, opts) {
           }
           if (!isLegacy && spaceRows) delete spaceRows[id];
           report.rescrubbedSecrets = (report.rescrubbedSecrets || 0) + rs.fileMasked;
+          for (const left of rs.leftOnDisk) {
+            (report.warnings = report.warnings || []).push({
+              app: 'rescrub',
+              path: left.file,
+              error: leftOnDiskText(left, 're-masked conversations'),
+            });
+          }
         }
         if (rescrubSinceFlush >= ckSources || clock() - lastMetaFlush >= ckMs) {
           if (!flushRescrubMeta()) {
@@ -8003,6 +8410,7 @@ function rescrubRawRowInPlace(rctx, id, row) {
   const fileMasked = scan.fileMasked;
   let newChunkBytes = 0;
   let newTokBytes = 0;
+  let left = [];
   if (fileMasked > 0) {
     const newBody = chunks.map((c) => JSON.stringify(c)).join('\n') + '\n';
     newChunkBytes = Buffer.byteLength(newBody);
@@ -8017,7 +8425,7 @@ function rescrubRawRowInPlace(rctx, id, row) {
     } catch {
       /* best-effort */
     }
-    dropSourcesVectorsAllSpaces(rctx, [id]);
+    left = dropSourcesVectorsAllSpaces(rctx, [id]);
     try {
       fs.rmSync(vocabCachePath(rctx), { force: true });
     } catch {
@@ -8038,6 +8446,7 @@ function rescrubRawRowInPlace(rctx, id, row) {
     info: info,
     fileMasked: fileMasked,
     fileChunksChanged: scan.fileChunksChanged,
+    leftOnDisk: left,
   };
 }
 
@@ -8192,7 +8601,14 @@ async function rescrub(ctx, opts) {
             }
           }
           // Vectors of the re-masked text in every other space store (FAB-3634) go too: they embed the old text.
-          dropSourcesVectorsAllSpaces(layerCtx, maskedIds);
+          for (const left of dropSourcesVectorsAllSpaces(layerCtx, maskedIds)) {
+            report.ok = false;
+            report.errors.push({
+              layer: isRaw ? 'raw' : 'main',
+              path: left.file,
+              error: leftOnDiskText(left, 're-masked conversations'),
+            });
+          }
           const diskMeta = readMeta(layerCtx);
           const rawJournals = [];
           if (isRaw) {
@@ -8430,6 +8846,32 @@ async function rescrub(ctx, opts) {
   }
 }
 
+function hasIndex(ctx) {
+  try {
+    return fs.statSync(metaPath(ctx)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// Image-vector status is its own small store; a broken one must never make `conv status` fail.
+function imageVectorStatus(ctx) {
+  try {
+    return _imagevec.status(ctx);
+  } catch (e) {
+    return {
+      exists: false,
+      stored: 0,
+      embedded: 0,
+      refused: 0,
+      quarantined: 0,
+      waiting: 0,
+      bytes: 0,
+      error: (e && e.message) || String(e),
+    };
+  }
+}
+
 function status(ctx, opts) {
   const clockMs =
     opts && typeof opts.clock === 'function'
@@ -8470,6 +8912,7 @@ function status(ctx, opts) {
       profanityModel: profanityModel,
       profanityMasked: 0,
       profanityModelMasked: 0,
+      imageVectors: imageVectorStatus(ctx),
     };
   const activeSpace = buildSpaceOf(ctx, opts);
   const chosenSearch = resolveSearchSpace(ctx, opts);
@@ -8573,6 +9016,7 @@ function status(ctx, opts) {
     rescrub: pendingRescrub,
     scan: scan,
     raw: rawStatus(ctx, activeSpace, chosenSearch),
+    imageVectors: imageVectorStatus(ctx),
   };
 }
 
@@ -9049,12 +9493,14 @@ function lexical(ctx, query, opts) {
 // index, so it must not allocate one object per chunk nor sort the whole list: the heap keeps
 // only the `cap` best and costs O(log cap) per candidate that beats the current worst.
 //
-// The order is (score desc, insertion order) — the same order a stable sort by score produces.
-// Two conversations can hold the very same text and therefore score identically, and the
-// earlier one has to stay in front.
+// The order is (score desc, source place asc, row asc) — the same order a stable
+// sort over the full scan's list (`keys`) produces. Two conversations can hold
+// the very same text and therefore score identically, and the earlier one has to
+// stay in front.
 function heapWorse(a, b) {
   if (a.score !== b.score) return a.score < b.score;
-  return a.seq > b.seq;
+  if (a.place !== b.place) return a.place > b.place;
+  return a.row > b.row;
 }
 
 function heapPush(heap, item) {
@@ -9092,87 +9538,179 @@ function heapPop(heap) {
   return top;
 }
 
-async function semantic(ctx, query, opts) {
-  opts = opts || {};
-  const meta = readMeta(ctx);
-  if (!meta) return { ok: false, reason: 'no-index', hits: [] };
-  const chosen = (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
-  if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
-  const keys = activeSources(ctx, meta, opts);
-  const legHash = legacySpaceHashOf(ctx, meta);
-  const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(ctx, chosen.hash));
-  const isRaw = meta.layer === 'raw';
-  const spaceDoc = inLegacy ? null : readSpaceVec(ctx, chosen.hash);
-  const spJournal = !inLegacy && isRaw ? readRawJournal(ctx, chosen.hash) : null;
-  const spRows = !inLegacy ? Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {}) : null;
-  if (spJournal) {
-    spJournal.forEach((v, id) => {
-      if (v) spRows[id] = v;
-      else delete spRows[id];
+function bitsFile(lctx, hash) {
+  return path.join(spaceDir(lctx, hash), 'bits.bin');
+}
+
+// The configured candidate budget. A positive `conv.bitsCandidates` is used as
+// given; the 0.5% / at least 3,000 rule belongs to the default only.
+function bitsWantOf(ctx, records) {
+  const cfg = Number(cfgGet(ctx, 'conv.bitsCandidates', 0)) || 0;
+  const max = Math.max(1, records);
+  if (cfg > 0) return Math.min(cfg, max);
+  let want = Math.ceil(records * 0.005);
+  want = Math.max(3000, want);
+  return Math.min(want, max);
+}
+
+function bitsOf(ctx, chosen, isRaw) {
+  const parsed = _convbits.read(bitsFile(ctx, chosen.hash));
+  if (!parsed) return null;
+  if (parsed.spaceHash !== chosen.hash || parsed.layer !== (isRaw ? 'raw' : 'main')) return null;
+  return parsed;
+}
+
+function spaceRowsOf(ctx, chosen, isRaw, inLegacy) {
+  if (inLegacy) return null;
+  const spaceDoc = readSpaceVec(ctx, chosen.hash);
+  const rows = Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {});
+  if (isRaw) {
+    const journal = readRawJournal(ctx, chosen.hash);
+    if (journal) {
+      journal.forEach((v, id) => {
+        if (v) rows[id] = v;
+        else delete rows[id];
+      });
+    }
+  }
+  return rows;
+}
+
+function sourceRowOk(meta, id, isRaw, inLegacy, spRows) {
+  const src = meta.sources[id];
+  if (!src) return null;
+  if (inLegacy) {
+    const vec = src.vec;
+    if (!vec || !vec.dim || !vec.count) return null;
+    return vec;
+  }
+  const r = spRows && spRows[id];
+  if (!r || !r.dim || !r.count) return null;
+  if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(src.chunkHashes)) {
+    const same =
+      r.chunkHashes.length === src.chunkHashes.length && r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
+    if (!same) return null;
+  }
+  return r;
+}
+
+// The row behind a source's vectors, when it belongs to the chosen space. Unlike
+// sourceRowOk this also requires the legacy store's `vec.space` to match.
+function presentRowOf(meta, id, isRaw, inLegacy, spRows, chosenHash) {
+  const row = sourceRowOk(meta, id, isRaw, inLegacy, spRows);
+  if (!row) return null;
+  if (inLegacy && row.space !== chosenHash) return null;
+  return row;
+}
+
+function chunkHashesOf(meta, id, row) {
+  const src = meta.sources[id];
+  return (row && row.chunkHashes) || (src && src.chunkHashes) || [];
+}
+
+// The present sources of the chosen space, with the values that decide a bits
+// entry's validity. This reads meta and the space rows only, never a vector file.
+function presentOf(meta, keys, isRaw, inLegacy, spRows, chosenHash) {
+  const out = [];
+  for (const id of keys) {
+    const row = presentRowOf(meta, id, isRaw, inLegacy, spRows, chosenHash);
+    if (!row) continue;
+    out.push({
+      id: id,
+      dim: row.dim,
+      count: row.count,
+      chunkHashes: chunkHashesOf(meta, id, row),
     });
   }
-  // Do not ask the embedding endpoint for a query vector when no source has one: hybrid search
-  // used to spend a network round-trip on every call and then silently rank by BM25 only.
-  const hasVectors = keys.some((id) => {
-    const s = meta.sources[id];
-    if (!s) return false;
-    if (inLegacy) {
-      return !!(s.vec && s.vec.space === chosen.hash && s.vec.dim && fs.existsSync(vecFileOf(ctx, id, s.vec)));
-    }
-    const r = spRows[id];
-    if (!r || !r.dim || !r.count) return false;
-    if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(s.chunkHashes)) {
-      const same =
-        r.chunkHashes.length === s.chunkHashes.length && r.chunkHashes.every((h, idx) => h === s.chunkHashes[idx]);
-      if (!same) return false;
-    }
-    return spaceVectorFileOk(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
+  return out;
+}
+
+function presentSig(entry, chosenHash) {
+  return _convbits.sigOf({
+    spaceHash: chosenHash,
+    dim: entry.dim,
+    count: entry.count,
+    chunkHashes: entry.chunkHashes,
   });
-  if (!hasVectors) {
-    return { ok: false, reason: 'no-vectors', hits: [] };
-  }
-  let qv;
-  try {
-    const qEmbedOpts = {
-      url: chosen.url,
-      model: chosen.model,
-      post: opts.post,
-      timeoutMs: opts.timeoutMs,
-    };
-    if (chosen.requestedDims > 0) qEmbedOpts.dimensions = chosen.requestedDims;
-    if (chosen.queryInstruction) qEmbedOpts.instruction = chosen.queryInstruction;
-    const qIn = prepareEmbedInput(query, chosen, { ctx: ctx, residualCheck: opts.residualCheck });
-    if (chosen.remote && !qIn.clean) {
-      return { ok: false, reason: 'embed-refused', hits: [] };
+}
+
+function buildBitsForLayer(ctx, meta, chosen, isRaw, inLegacy, eqOpts) {
+  const file = bitsFile(ctx, chosen.hash);
+  const spRows = spaceRowsOf(ctx, chosen, isRaw, inLegacy);
+  const present = presentOf(meta, Object.keys(meta.sources), isRaw, inLegacy, spRows, chosen.hash);
+  const want = {
+    spaceHash: chosen.hash,
+    layer: isRaw ? 'raw' : 'main',
+    dims: chosen.dims || 0,
+    present: present,
+    summary: {
+      model: chosen.model || null,
+      host: chosen.host || null,
+      staleModel: (meta.embedding && meta.embedding.space !== chosen.hash && meta.embedding.model) || null,
+    },
+    now: (eqOpts && eqOpts.now) || (ctx.now && ctx.now()) || new Date().toISOString(),
+    readSource: function (id) {
+      const r = presentRowOf(meta, id, isRaw, inLegacy, spRows, chosen.hash);
+      if (!r) return null;
+      if (inLegacy) {
+        const vecs = loadVectors(ctx, id, r);
+        return vecs ? { dim: r.dim, vectors: vecs } : null;
+      }
+      const vecs = loadSpaceVectors(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
+      return vecs ? { dim: r.dim, vectors: vecs } : null;
+    },
+  };
+  return _convbits.build(file, want);
+}
+
+// A bits build happens at the end of a normal or an --embed-only run, also when
+// the run stopped on its time limit. It never runs after a memory stop or while
+// embedding is paused: those leave the old file in place for the next run.
+function bitsBuildAllowed(report) {
+  if (!report) return true;
+  if (report.paused) return false;
+  if (report.embedding && report.embedding.paused) return false;
+  if (report.stopped && (report.stopped.reason === 'memory' || report.stopped.reason === 'paused')) return false;
+  return true;
+}
+
+async function buildBitsNow(ctx, opts) {
+  const out = { main: null, raw: null };
+  for (const layer of ['main', 'raw']) {
+    const lctx = layer === 'raw' ? rawCtx(ctx) : ctx;
+    const meta = readMeta(lctx);
+    if (!meta) continue;
+    const chosen = resolveSearchSpace(lctx, opts);
+    if (!chosen) continue;
+    const legHash = legacySpaceHashOf(lctx, meta);
+    const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(lctx, chosen.hash));
+    try {
+      out[layer] = buildBitsForLayer(lctx, meta, chosen, layer === 'raw', inLegacy, opts);
+    } catch (e) {
+      out[layer] = { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) };
     }
-    const got = await _embed.embed([qIn.text], qEmbedOpts);
-    qv = got && got[0];
-  } catch (e) {
-    return { ok: false, reason: 'embed-failed', detail: (e && e.message) || String(e), hits: [] };
   }
-  if (!Array.isArray(qv) || !qv.length) return { ok: false, reason: 'no-query-vector', hits: [] };
-  // Score first, hydrate later. Building a snippet (and reading the chunk file) for every one of
-  // ~120k chunks — almost all of which score > 0 on cosine — made one query take minutes. The
-  // ranking only needs id/index/score; text is read for the top candidates that can reach the page.
-  //
-  // Only the best `want` candidates are kept, in a bounded min-heap: scoring every chunk into an
-  // array and sorting 120k entries allocated 120k objects per query and dominated the scan.
-  const want = Math.max(50, (opts.limit || 10) * 20); // enough to survive diversify
+  return out;
+}
+
+function scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, want) {
   const heap = [];
-  let seq = 0;
   let covered = 0;
   let observedDim = 0;
-  let qCache = null; // { dim, q, norm } — the query, padded and normalized once per dimension
-  for (const id of keys) {
+  let scanned = 0;
+  let qCache = null;
+  for (let k = 0; k < keys.length; k++) {
+    const entry = keys[k];
+    const id = typeof entry === 'string' ? entry : entry && entry.id;
+    const place = typeof entry === 'string' ? k : entry && entry.place != null ? entry.place : k;
+    if (!id) continue;
     const src = meta.sources[id];
+    if (!src) continue;
     let dim = 0;
     let count = 0;
     let vecs = null;
     if (inLegacy) {
       if (!src.vec || src.vec.space !== chosen.hash || !src.vec.dim) continue;
-      // A Float32Array view over the same bytes. The per-element Buffer.readFloatLE call was
-      // ~94 million calls for a 120k-chunk index; the view removes them without changing a score
-      // (the float32 bytes are the same, and the arithmetic order is the same). Raw-layer float16 rows are decoded.
       vecs = loadVectors(ctx, id, src.vec);
       dim = src.vec.dim;
       count = src.vec.count;
@@ -9192,8 +9730,7 @@ async function semantic(ctx, query, opts) {
     if (!vecs) continue;
     if (!observedDim) observedDim = dim;
     covered++;
-    // The query norm does not depend on the chunk, but it used to be recomputed for every one
-    // of the ~120k chunks.
+    scanned += count;
     if (!qCache || qCache.dim !== dim) {
       const q = new Float64Array(dim);
       let nn = 0;
@@ -9217,19 +9754,347 @@ async function semantic(ctx, query, opts) {
       }
       const score = na && qn ? dot / (Math.sqrt(na) * qn) : 0;
       if (score > 0) {
-        const item = { id: id, i: i, score: score, seq: seq++ };
+        const item = { id: id, i: i, row: i, score: score, place: place };
         if (heap.length < want) heapPush(heap, item);
-        else if (score > heap[0].score) {
+        else if (heapWorse(heap[0], item)) {
           heapPop(heap);
           heapPush(heap, item);
         }
       }
     }
   }
-  // The heap pops in ascending score order; the page wants the best first.
   const scored = [];
   while (heap.length) scored.push(heapPop(heap));
   scored.reverse();
+  return { scored: scored, covered: covered, observedDim: observedDim, scanned: scanned };
+}
+
+function vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows) {
+  const r = sourceRowOk(meta, id, isRaw, inLegacy, spRows);
+  if (!r) return null;
+  if (inLegacy) {
+    if (!r.space || r.space !== chosen.hash) return null;
+    return { file: vecFileOf(ctx, id, r), dim: r.dim, count: r.count, dtype: r.dtype === 'f16' ? 'f16' : 'f32' };
+  }
+  return {
+    file: spaceVectorPath(ctx, chosen.hash, id, isRaw ? 'f16' : 'f32'),
+    dim: r.dim,
+    count: r.count,
+    dtype: isRaw ? 'f16' : 'f32',
+  };
+}
+
+async function readRowVectors(spec, rowList) {
+  const bpe = spec.dtype === 'f16' ? 2 : 4;
+  const rowBytes = spec.dim * bpe;
+  const out = new Map();
+  let fh;
+  try {
+    fh = await fs.promises.open(spec.file, 'r');
+  } catch {
+    return out;
+  }
+  try {
+    for (const row of rowList) {
+      if (row < 0 || row >= spec.count) continue;
+      const ab = new ArrayBuffer(rowBytes);
+      const buf = Buffer.from(ab);
+      let got = 0;
+      while (got < rowBytes) {
+        const r = await fh.read(buf, got, rowBytes - got, row * rowBytes + got);
+        if (!r.bytesRead) break;
+        got += r.bytesRead;
+      }
+      if (got < rowBytes) continue;
+      out.set(row, spec.dtype === 'f16' ? decodeF16(buf) : new Float32Array(ab));
+    }
+  } catch {
+    /* a read error skips the rest of this source, like a missing vector file in the full scan */
+  } finally {
+    try {
+      await fh.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  return out;
+}
+
+async function loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows) {
+  const grouped = new Map();
+  for (const c of cands) {
+    let list = grouped.get(c.id);
+    if (!list) {
+      list = [];
+      grouped.set(c.id, list);
+    }
+    list.push(c.row);
+  }
+  const ids = Array.from(grouped.keys());
+  const results = new Map();
+  let next = 0;
+  async function worker() {
+    for (;;) {
+      const k = next++;
+      if (k >= ids.length) return;
+      const id = ids[k];
+      const spec = vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows);
+      if (!spec) continue;
+      const rows = await readRowVectors(spec, grouped.get(id));
+      if (rows.size) results.set(id, { dim: spec.dim, rows: rows });
+    }
+  }
+  const workers = Math.max(1, Math.min(8, ids.length));
+  const running = [];
+  for (let k = 0; k < workers; k++) running.push(worker());
+  await Promise.all(running);
+  return results;
+}
+
+async function scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want) {
+  const t0 = Date.now();
+  const loaded = await loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows);
+  const scored = [];
+  const covered = new Set();
+  const unreadIds = new Set();
+  let unread = 0;
+  let observedDim = 0;
+  let qCache = null;
+  for (const c of cands) {
+    const got = loaded.get(c.id);
+    if (!got) {
+      unread++;
+      unreadIds.add(c.id);
+      continue;
+    }
+    const vec = got.rows.get(c.row);
+    if (!vec) {
+      unread++;
+      unreadIds.add(c.id);
+      continue;
+    }
+    covered.add(c.id);
+    if (!observedDim) observedDim = got.dim;
+    if (!qCache || qCache.dim !== got.dim) {
+      const q = new Float64Array(got.dim);
+      let nn = 0;
+      for (let j = 0; j < got.dim; j++) {
+        const b = qv[j] || 0;
+        q[j] = b;
+        nn += b * b;
+      }
+      qCache = { dim: got.dim, q: q, norm: Math.sqrt(nn) };
+    }
+    const q = qCache.q;
+    const qn = qCache.norm;
+    let dot = 0;
+    let na = 0;
+    for (let j = 0; j < got.dim; j++) {
+      const a = vec[j];
+      dot += a * q[j];
+      na += a * a;
+    }
+    const score = na && qn ? dot / (Math.sqrt(na) * qn) : 0;
+    if (score > 0) scored.push({ id: c.id, i: c.row, row: c.row, score: score, place: c.place });
+  }
+  scored.sort((a, b) => b.score - a.score || a.place - b.place || a.row - b.row);
+  if (scored.length > want) scored.length = want;
+  return {
+    scored: scored,
+    covered: covered.size,
+    unread: unread,
+    unreadSources: unreadIds.size,
+    observedDim: observedDim,
+    ms: Date.now() - t0,
+  };
+}
+
+function mergeScored(a, b, want) {
+  const merged = (a || []).concat(b || []);
+  merged.sort((x, y) => y.score - x.score || x.place - y.place || x.row - y.row);
+  if (merged.length > want) merged.length = want;
+  return merged;
+}
+
+async function semantic(ctx, query, opts) {
+  opts = opts || {};
+  const clock = typeof opts._now === 'function' ? opts._now : () => Math.round(performance.now());
+  const readClock = () => {
+    const t = clock();
+    return typeof t === 'number' && Number.isFinite(t) ? t : null;
+  };
+  let lastT = readClock();
+  let tStart = lastT;
+  function tick() {
+    const t = readClock();
+    if (t === null) return 0;
+    if (lastT === null) {
+      tStart = lastT = t;
+      return 0;
+    }
+    if (t <= lastT) return 0;
+    const dt = t - lastT;
+    lastT = t;
+    return dt;
+  }
+  const meta = readMeta(ctx);
+  if (!meta) return { ok: false, reason: 'no-index', hits: [] };
+  const metaMs = tick();
+  const chosen = (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
+  if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
+  const isRaw = meta.layer === 'raw';
+  const keys = activeSources(ctx, meta, opts);
+  const placeOf = new Map();
+  keys.forEach((id, i) => placeOf.set(id, i));
+  const legHash = legacySpaceHashOf(ctx, meta);
+  const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(ctx, chosen.hash));
+  const spaceDoc = inLegacy ? null : readSpaceVec(ctx, chosen.hash);
+  const spJournal = !inLegacy && isRaw ? readRawJournal(ctx, chosen.hash) : null;
+  const spRows = !inLegacy ? Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {}) : null;
+  if (spJournal) {
+    spJournal.forEach((v, id) => {
+      if (v) spRows[id] = v;
+      else delete spRows[id];
+    });
+  }
+  const present = presentOf(meta, keys, isRaw, inLegacy, spRows, chosen.hash);
+  if (!present.length) return { ok: false, reason: 'no-vectors', hits: [] };
+  let totalVectors = 0;
+  for (const p of present) totalVectors += p.count;
+  if (!totalVectors) return { ok: false, reason: 'no-vectors', hits: [] };
+  const spaceMs = tick();
+
+  // Which sources the bits file still describes. A source whose present sig no
+  // longer matches is not trusted: it is scanned exactly into the same result.
+  // Only a missing or cut file, or more than a tenth of the vectors without a
+  // valid entry, means the full scan.
+  let bits = null;
+  let validIds = null;
+  let invalid = present;
+  let validVectors = 0;
+  let bitsMs = 0;
+  if (!opts.exact && !opts.fullScan) {
+    bits = bitsOf(ctx, chosen, isRaw);
+    if (bits) {
+      const byId = new Map();
+      for (const s of bits.sources) byId.set(s.id, s);
+      validIds = [];
+      invalid = [];
+      for (const p of present) {
+        const e = byId.get(p.id);
+        if (e && e.count === p.count && e.sig === presentSig(p, chosen.hash)) {
+          validIds.push({ id: p.id, place: placeOf.get(p.id) });
+          validVectors += p.count;
+        } else {
+          invalid.push(p);
+        }
+      }
+      const invalidVectors = totalVectors - validVectors;
+      if (!validIds.length || invalidVectors / totalVectors > 0.1) {
+        bits = null;
+        validIds = null;
+        invalid = present;
+      }
+    }
+    bitsMs += tick();
+  }
+
+  // Do not ask the embedding endpoint for a query vector when no source has one: hybrid search
+  // used to spend a network round-trip on every call and then silently rank by BM25 only.
+  let qv;
+  try {
+    const qEmbedOpts = {
+      url: chosen.url,
+      model: chosen.model,
+      post: opts.post,
+      timeoutMs: opts.timeoutMs,
+    };
+    if (chosen.requestedDims > 0) qEmbedOpts.dimensions = chosen.requestedDims;
+    if (chosen.queryInstruction) qEmbedOpts.instruction = chosen.queryInstruction;
+    const qIn = prepareEmbedInput(query, chosen, { ctx: ctx, residualCheck: opts.residualCheck });
+    if (chosen.remote && !qIn.clean) {
+      return { ok: false, reason: 'embed-refused', hits: [] };
+    }
+    const got = await _embed.embed([qIn.text], qEmbedOpts);
+    qv = got && got[0];
+  } catch (e) {
+    return { ok: false, reason: 'embed-failed', detail: (e && e.message) || String(e), hits: [] };
+  }
+  if (!Array.isArray(qv) || !qv.length) return { ok: false, reason: 'no-query-vector', hits: [] };
+  const queryMs = tick();
+  // Score first, hydrate later. Building a snippet (and reading the chunk file) for every one of
+  // ~120k chunks — almost all of which score > 0 on cosine — made one query take minutes. The
+  // ranking only needs id/index/score; text is read for the top candidates that can reach the page.
+  //
+  // The sign-bit prefilter scores every row from its bytes, then only its best candidates get an
+  // exact cosine. It is never trusted blindly: a missing, cut or outdated entry falls back to the
+  // full scan, and `--exact` always does. More than 1% unreadable candidates also mean the full
+  // scan, so a deleted vector file cannot quietly shrink the answer.
+  const want = Math.max(50, (opts.limit || 10) * 20); // enough to survive diversify
+  let scored = null;
+  let covered = 0;
+  let observedDim = 0;
+  let scanned = 0;
+  let scan = 'full';
+  let rowsMs = 0;
+  if (bits) {
+    const select = typeof opts._selectBits === 'function' ? opts._selectBits : _convbits.select; // a test's own ranking
+    const cands = select(bits, qv, validIds, bitsWantOf(ctx, totalVectors));
+    bitsMs += tick();
+    let unreadSources = 0;
+    let fallback = false;
+    if (cands.length) {
+      const ex = await scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want);
+      if (ex.unread / cands.length > 0.01) {
+        fallback = true;
+      } else {
+        scored = ex.scored;
+        unreadSources = ex.unreadSources;
+        observedDim = ex.observedDim;
+        scanned = validVectors;
+      }
+    } else {
+      fallback = true; // valid sources but no candidate: the other sources alone are not the answer
+    }
+    if (!fallback) {
+      if (invalid.length) {
+        const inv = scoreFullScan(
+          ctx,
+          meta,
+          invalid.map((p) => ({ id: p.id, place: placeOf.get(p.id) })),
+          chosen,
+          qv,
+          inLegacy,
+          isRaw,
+          spRows,
+          want,
+        );
+        scored = mergeScored(scored, inv.scored, want);
+        if (!observedDim) observedDim = inv.observedDim;
+        scanned += inv.scanned;
+        covered = present.length - unreadSources - (invalid.length - inv.covered);
+      } else {
+        covered = present.length - unreadSources;
+      }
+      if (scored) scan = 'bits';
+    } else {
+      scored = null;
+      covered = 0;
+      observedDim = 0;
+      scanned = 0;
+      scan = 'full';
+    }
+    rowsMs += tick();
+  }
+  if (!scored) {
+    const full = scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, want);
+    scored = full.scored;
+    covered = full.covered;
+    observedDim = full.observedDim;
+    scanned = full.scanned;
+    scan = 'full';
+    rowsMs += tick();
+  }
   const needlesForQuery = needles(_bm25.tokenize(query), query);
   const chunkCache = new Map();
   const hits = [];
@@ -9293,6 +10158,7 @@ async function semantic(ctx, query, opts) {
     if (c.h) seenHash.set(c.h, hit);
     hits.push(hit);
   }
+  const textMs = tick();
   return {
     ok: true,
     mode: 'semantic',
@@ -9302,6 +10168,17 @@ async function semantic(ctx, query, opts) {
     coverage: { sources: covered, total: keys.length },
     model: chosen.model,
     space: { model: chosen.model, dims: observedDim || qv.length || chosen.dims || null },
+    scan: scan,
+    vectors: scanned,
+    ms: {
+      meta: metaMs,
+      space: spaceMs,
+      query: queryMs,
+      bits: bitsMs,
+      rows: rowsMs,
+      text: textMs,
+      total: lastT !== null && tStart !== null ? lastT - tStart : 0,
+    },
   };
 }
 
@@ -9511,7 +10388,11 @@ async function searchMode(ctx, query, opts, mode) {
       collapsed: (lex.collapsed || 0) + (sem.collapsed || 0) + (fused.collapsed || 0),
       semanticCoverage: sem.coverage,
       space: sem.space || null,
+      scan: sem.scan || null,
+      vectors: sem.vectors || 0,
+      ms: sem.ms || null,
     };
+    if (sem.space) out.semanticSpace = sem.space;
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
     return out;
   }
@@ -9837,6 +10718,28 @@ async function auditEmbedInput(ctx, opts) {
 }
 
 const maskConvOutput = _convmask.maskConvOutput;
+const imageRun = _imagevec.run;
+// Narrow image hits by the same filters the text search uses (cwd, subagents, apps, since,
+// account): activeSources decides which conversation ids may be named, and the image search
+// only keeps refs to those ids.
+function imageSearch(ctx, query, opts) {
+  const o = opts || {};
+  const meta = readMeta(ctx);
+  if (!meta) {
+    // With no readable index there is nothing to narrow: a filtered search would name
+    // conversations the caller explicitly excluded, so it names none at all.
+    const filtered = !!o.cwd || !!o.excludeSubagents || !!(o.apps && o.apps.length) || !!o.sinceMs || !!o.account;
+    if (filtered) return _imagevec.search(ctx, query, Object.assign({}, o, { ids: [] }));
+  }
+  const ids = meta ? activeSources(ctx, meta, o) : null;
+  return _imagevec.search(ctx, query, Object.assign({}, o, { ids: ids }));
+}
+const imageBuildRefs = _imagevec.buildRefs;
+const imageRefsPath = _imagevec.refsPath;
+const imageValidateUrl = _imagevec.validateUrl;
+const IMAGE_DEFAULT_URL = _imagevec.DEFAULT_URL;
+const IMAGE_DEFAULT_MODEL = _imagevec.DEFAULT_MODEL;
+const IMAGE_SEARCH_INSTRUCTION = _imagevec.SEARCH_INSTRUCTION;
 
 export {
   metaPieces,
@@ -9870,6 +10773,7 @@ export {
   metaPath,
   metaLockPath,
   buildLockPath,
+  peekLiveBuildLock,
   embedLockPath,
   embedRatePath,
   buildLockPredatesBoot as _buildLockPredatesBoot,
@@ -9881,6 +10785,7 @@ export {
   readChunks,
   loadFromIndex,
   forget,
+  leftOnDiskText,
   build,
   rescrub,
   rescrubStatePath,
@@ -9890,6 +10795,8 @@ export {
   classifyCachePath,
   catalog,
   status,
+  hasIndex,
+  buildBitsNow,
   backgroundStatus,
   acquireEmbedLock,
   spawnBackgroundEmbed,
@@ -9913,6 +10820,11 @@ export {
   spaceDir,
   spaceVecPath,
   spaceVectorPath,
+  spacePartialDir,
+  spacePartialVectorPath,
+  spacePartialMetaPath,
+  PARTIAL_CHECKPOINT_BATCHES,
+  PARTIAL_CHECKPOINT_MS,
   spaceVecLockPath,
   readSpaceVec,
   dropSourceVectorsAllSpaces,
@@ -9932,4 +10844,13 @@ export {
   SAME_SPACE_MEDIAN_MIN,
   SAME_SPACE_MIN_COSINE,
   SAME_SPACE_SAMPLE_MAX,
+  imageRun,
+  imageSearch,
+  imageVectorStatus as imageStatus,
+  imageBuildRefs,
+  imageRefsPath,
+  imageValidateUrl,
+  IMAGE_DEFAULT_URL,
+  IMAGE_DEFAULT_MODEL,
+  IMAGE_SEARCH_INSTRUCTION,
 };

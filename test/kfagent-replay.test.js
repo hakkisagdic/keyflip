@@ -319,3 +319,19 @@ test('optional --k4 file enables K4 evaluation without inventing log data', asyn
     assert.strictEqual(report.arms.A.points.K4.agreementPct, 100);
   });
 });
+
+test('parseLog accepts both ISO 8601 local timestamps and legacy [HH:MM:SS] prefixes', function () {
+  const isoLog = [
+    '[2026-12-16T02:30:05+03:00] acctOne: 96% used — ok',
+    '[2026-12-16T02:35:05+03:00] ⇄ switched: acctOne → acctTwo (usage crossed 95%)',
+    '[02:40:05] desktop: deferred — waiting (1 busy session)',
+  ].join('\n');
+  const parsed = replay.parseLog(isoLog);
+  assert.strictEqual(parsed.stats.lines, 3);
+  assert.strictEqual(parsed.stats.k3, 1);
+  assert.strictEqual(parsed.stats.k1, 1);
+  assert.strictEqual(parsed.stats.k2, 1);
+  assert.strictEqual(parsed.cases[0].time, '2026-12-16T02:30:05+03:00');
+  assert.strictEqual(parsed.cases[1].time, '2026-12-16T02:35:05+03:00');
+  assert.strictEqual(parsed.cases[2].time, '02:40:05');
+});

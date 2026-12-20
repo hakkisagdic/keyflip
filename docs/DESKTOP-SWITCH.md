@@ -12,7 +12,10 @@ A switch of the **desktop app itself** always runs through the journaled flow be
 - `autoswitch.appThreshold` (`95` default) — utilization % at which autoswitch moves the desktop app. Independent of `autoswitch.threshold`, which only governs the CLI account: the two surfaces are read separately, because Code-tab sessions in the app bill the account the app is signed into.
 - `desktop.autoRestart` (`true` default) — allow `keyflip` to quit and reopen Claude Desktop when switching accounts.
 - `desktop.turnWaitSeconds` (`600` default) — bounded wait at `turn_edge` while Desktop-hosted sessions are busy before proceeding to quit.
-- `desktop.minSwitchIntervalHours` (`12` default) — cooldown window after a completed switch or a `stopped` mismatch.
+- `desktop.exhaustedGraceMinutes` (`3` default, `0`–`60`) — when the app's account is at 100% used (it cannot call the model at all), busy sessions defer the restart only this long; after it the restart proceeds. Below 100% the busy deferral stays unbounded as before.
+- `desktop.resumeAfterSwitch` (`true` default) — record the Desktop session ids a restart interrupted, so the Desktop scheduled task can offer to resume them (see [Desktop resume after an exhausted-account restart](#desktop-resume-after-an-exhausted-account-restart)).
+- `desktop.ignoreBusyTaskNames` (`['keyflip-desktop-resume']` default) — session names that never count as busy Desktop work. Used as a fallback when a scheduled-task run cannot be told apart by its session record.
+- `desktop.minSwitchIntervalHours` (`12` default) — cooldown window after a completed switch or a `stopped` mismatch. A 100%-used app account does not wait for this interval when another account has room: the request is recorded with `exhausted: interval overridden`; below 100% the interval applies unchanged.
 
 Enable the orchestrator with:
 
@@ -34,7 +37,7 @@ Each switch creates a mode `0600` journal under `<configDir>/agent/desktop/<id>.
 
 1. `prepare` — verify the target profile has a saved Desktop login, record the previous profile/org for rollback, snapshot active session pointers, and consolidate Desktop session indexes (`appsessions.consolidate`) while preparing.
 2. `notice` — check whether the Claude Code `desktop-notice` hook is installed. If not installed, record `skipped: hook not installed` and continue normally.
-3. `turn_edge` — poll Desktop-hosted sessions at `~/.claude/sessions/<pid>.json`. While busy sessions remain and `elapsed < desktop.turnWaitSeconds`, defer (`status: waiting`); once idle or past the deadline, proceed.
+3. `turn_edge` — poll Desktop-hosted sessions at `~/.claude/sessions/<pid>.json`. While busy sessions remain and `elapsed < desktop.turnWaitSeconds`, defer (`status: waiting`); once idle or past the deadline, proceed. When the request is for an account at 100% used (busy sessions cannot run a turn anyway), the wait is capped at `desktop.exhaustedGraceMinutes` from the first deferral (`waiting` names the grace), then the flow proceeds to `quit` even with busy sessions; the critical-section gate below still holds it. The service logs the grace start and expiry once and repeats an unchanged deferral reason at most every 10 minutes. When the flow proceeds, it stores the working sessions' `hostSessionId` values (`local_<uuid>`, the id Desktop's own session messages accept — not the file's `sessionId`) on the journal's `turn_edge` step; a working session with no `hostSessionId` is counted in `busySkipped` instead. A session that is a scheduled-task run (`scheduledTaskId` in its `claude-code-sessions` copy) and did not continue as normal work (`scheduledRunContinued: true`) is not working work and does not count; `desktop.ignoreBusyTaskNames` matches the session `name` only when that record is unavailable.
 4. `quit` — quit the main Claude Desktop executable (never helper/clone instances) with `platform.quitClaude`; see [Quitting the app](#quitting-the-app-macos) for what it presses and what it refuses. If that does not close the app and a UI driver is available, the guarded driver (`src/kfagent/ui.js`) inspects the dialog via rule `K4` (`safe-confirm` only on known quit buttons).
 5. `swap` — confirm Desktop is closed, then apply the target profile credentials (`appauth.applyFromProfile`).
 6. `open` — relaunch Claude Desktop and wait for the main process to appear.
@@ -63,7 +66,7 @@ Limits, stated plainly:
 - **Accessibility permission.** Reading dialogs needs the app that runs keyflip (your terminal, or node) to be switched on under *System Settings > Privacy & Security > Accessibility*. Without it the result is `needs-accessibility` and the message says exactly that; the app stays open and nothing is written. Controlling Claude by Apple events may also ask for *Automation*.
 - **Another app's dialog is never touched.** If Claude stays open and a dialog of a different process is on screen, the result is `foreign-dialog` and the message names that app.
 - **Button titles are localized by macOS and by Claude.** A language not in the list is not pressed (result `timeout`, naming the buttons it saw); answer the dialog by hand and re-run.
-- **A failed quit ends that attempt.** In the desktop agent a quit that fails closes the flow as `quit-failed` (nothing was swapped). A manual switch (`--only app`, `surface=app`) reports the failure and drops its request; an automatic one stays pending and is tried again no sooner than 30 minutes later, as a fresh flow that sends the notice and waits at the turn edge again, so sessions that became busy in the meantime are respected. In a switch of both surfaces (`keyflip <account> --restart`, the menu) a failed quit stops before the CLI credential moves.
+- **A failed quit ends that attempt.** In the desktop agent a quit that fails closes the flow as `quit-failed` (nothing was swapped), records the quit method, exit code/result, dialog inspection and K4 decision, and busy session count in the log, and sends at most one owner notice per target per 60-minute episode (asking the owner to quit Desktop with Cmd+Q). A manual switch (`--only app`, `surface=app`) reports the failure and drops its request; an automatic one stays pending and is tried again no sooner than 30 minutes later, as a fresh flow that sends the notice and waits at the turn edge again, so sessions that became busy in the meantime are respected. In a switch of both surfaces (`keyflip <account> --restart`, the menu) a failed quit stops before the CLI credential moves.
 - **One flow at a time.** `keyflip <account> --only app` refuses while another desktop switch (to a different account) is open; let it finish or run `keyflip agent abort`.
 - **Two Claude processes.** When a clone runs next to the main app (see handover), the quit addresses the main bundle by its path and only its own pids' dialogs count.
 - The dialog layout is Electron's; if a Claude update changes how the confirmation is built (for example a web-rendered modal inside the window), System Events cannot see it and the result is `timeout`. This has been checked against fixtures of the System Events output, not against every Claude release. Windows keeps `taskkill`; Linux has no managed app.
@@ -109,6 +112,15 @@ keyflip hook install --desktop-notice
    - `claude://` deep-link fallback is **off by default** (`allowDeepLink: false`) until measured in live rehearsal.
    - Records a `claude --resume <cliSessionId>` headless fallback suggestion when `cliSessionId` is present.
    - Emits **one** consolidated notification naming every unopenable session title.
+
+## Desktop resume after an exhausted-account restart
+
+A restart for a 100%-used account is allowed to cut through busy sessions after the short grace. Their work is not lost: when the flow knows the restart went ahead, it writes `<configDir>/desktop-resume.json` (mode `0600`, atomic) with the interrupted `hostSessionId`s, the previous and new account, the time and a `skipped` count for working sessions that had no `hostSessionId`. A deferral, a failed quit, `desktop.resumeAfterSwitch=false`, or a list with no ids writes nothing.
+
+- The record is a live union: a second restart within 24 h keeps the first restart's ids that were not acked yet instead of replacing them.
+- `keyflip desktop resume-pending [--json] [--ack <id>...]` reports the pending ids; `--ack` removes the ids the task delivered (all acked → the file is removed). It reports `switching: true` while a Desktop switch is still open, `error` (exit `1`) when an ack cannot be written, and a damaged record (unreadable, bad shape, or any read error other than a missing file) as an error with exit `1`.
+- keyflip never sends a session message, runs `claude -p`, or wakes a session on this path. A Claude Desktop scheduled task does the sending; see [desktop-resume-task.md](desktop-resume-task.md).
+- Ids older than 24 h are dropped on read. The task ignores its own scheduled runs through the `scheduledTaskId` record (or the `keyflip-desktop-resume` name fallback), so it cannot count itself as busy.
 
 ## Hard Safety Boundary (`src/kfagent/guard.js`)
 
