@@ -360,6 +360,9 @@ function usage() {
   print(
     '  keyflip pools --burn-risk [--json]   only the resetting pools that are on course to reset unused (pace alarm)',
   );
+  print(
+    '  keyflip pools usable <source>[:<account>] [--json]   answer from saved readings whether a pool can take a job now (no readers, no network)',
+  );
   print('  keyflip pools parked [--json]  read only parked.json (no readers, no network)');
   print(
     '  keyflip pools park <key> (--until <iso> | --detect) [--reason <text>] --by <who>   mark an exhausted pool parked',
@@ -22238,6 +22241,7 @@ async function dispatch(ctx, cmd, rest) {
           jsonOut: jsonOut,
           print: print,
           fail: fail,
+          failUsage: failUsage,
           setExitCode: function (c) {
             process.exitCode = c;
           },
