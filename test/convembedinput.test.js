@@ -1065,13 +1065,52 @@ test(
   },
 );
 
-// FAB-5248: a lone surrogate (half an emoji, left by a cut at EMBED_MAX_CHARS or already in the source)
-// makes the server's tokenizer raise TypeError: HTTP 500 for the whole batch, and the conversation is skipped.
-test('FAB-5248 no text reaches the embedding endpoint with half a character', async function () {
+// FAB-5248: a lone surrogate (half an emoji, from a cut or already in the source) makes the server's tokenizer
+// raise TypeError: HTTP 500 for the whole batch, and the conversation is skipped in every run.
+test('FAB-5248 embed() sends no half character: at the start, in the middle, at the end; the caller keeps its text', async function () {
   const seen = [];
-  const texts = ['cut \ud83d', '\ude00 tail', 'whole \ud83d\ude00 ğüş', ''];
+  const texts = ['\ude00 start', 'mid \ud83d dle', 'end \ud83d', 'whole \ud83d\ude00 ğüş', ''];
+  const before = texts.slice();
   const vecs = await embed.embed(texts, { url: 'http://127.0.0.1:9/api/embed', model: 'm', post: makeStubPost(seen) });
-  assert.equal(vecs.length, texts.length);
-  assert.deepEqual(seen[0].input, ['cut \ufffd', '\ufffd tail', 'whole \ud83d\ude00 ğüş', '']);
-  assert.equal(texts[0], 'cut \ud83d', "the caller's own text is not changed");
+  assert.strictEqual(vecs.length, texts.length);
+  assert.deepStrictEqual(seen[0].input, ['\ufffd start', 'mid \ufffd dle', 'end \ufffd', 'whole \ud83d\ude00 ğüş', '']);
+  assert.deepStrictEqual(texts, before);
+});
+
+test('FAB-5248 a conversation with half characters is embedded, and its stored chunks and their ids do not change', async function (t) {
+  const ctx = makeCtxIsolated(t);
+  const says = (role, text) => ({
+    type: role,
+    timestamp: '2026-12-01T10:00:00.000Z',
+    cwd: '/work/proj',
+    message: { role: role, content: text },
+  });
+  // The long run of emoji has no space to break at and starts at an odd place: chunk borders fall inside pairs.
+  writeClaude(ctx, 'sess-half', [
+    says('user', '\ude00 starts with a tail, has \ud83d in the middle and ends with a head \ud83d'),
+    says('assistant', 'x' + '\ud83d\ude00'.repeat(3000)),
+  ]);
+  config.set(ctx, 'conv.embedUrl', 'http://127.0.0.1:9/api/embed');
+  const file = convindex.chunkPath(ctx, 'claude:local:sess-half');
+
+  assert.strictEqual((await convindex.build(ctx, { embed: false })).ok, true);
+  const stored = fs.readFileSync(file, 'utf8');
+  const chunks = convindex.readChunks(file);
+  assert.ok(
+    chunks.filter((c) => !c.text.isWellFormed()).length >= 2,
+    'the source and a chunk border both leave halves',
+  );
+
+  const seen = [];
+  const stub = makeStubPost(seen);
+  const post = async function (url, body) {
+    if (body.input.some((x) => !x.isWellFormed())) throw new Error('embed endpoint returned http 500');
+    return stub(url, body);
+  };
+  const r = await convindex.build(ctx, { embed: true, embedPauseMs: 0, post: post });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.embedded, 1);
+  const sent = seen.flatMap((c) => c.input).filter((x) => x.includes('\ufffd'));
+  assert.ok(sent.length >= 2, 'the halves were sent as U+FFFD');
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), stored, 'stored text and chunk ids are byte for byte the same');
 });

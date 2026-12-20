@@ -430,6 +430,14 @@ test('K7: nearest image and its conversations, one hit per image, filters narrow
   await iv.run(ctx, { post: post, duty: 100, sleep: async function () {} });
   const r = await iv.search(ctx, 'a lighthouse at dusk', { post: post });
   assert.strictEqual(r.ok, true);
+  // FAB-5248: half a character in the query reaches the server as U+FFFD, not as a tokenizer error.
+  const queries = [];
+  const spy = async function (url, body) {
+    queries.push(body.input[0]);
+    return post(url, body);
+  };
+  assert.strictEqual((await iv.search(ctx, '\ude00 a \ud83d lighthouse \ud83d', { post: spy })).ok, true);
+  assert.deepStrictEqual(queries, ['\ufffd a \ufffd lighthouse \ufffd']);
   assert.strictEqual(r.hits[0].hash, a.hash);
   assert.deepStrictEqual(
     r.hits[0].conversations
