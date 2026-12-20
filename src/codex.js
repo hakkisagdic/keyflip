@@ -259,6 +259,38 @@ function stripSecrets(text, auth) {
   return s;
 }
 
+function extractRefreshError(payload, auth) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { combined: '', detail: '' };
+  }
+  let code = '';
+  let message = '';
+  const e = payload.error;
+  if (typeof e === 'string') {
+    code = safeStr(stripSecrets(e, auth), 200) || '';
+  } else if (e && typeof e === 'object' && !Array.isArray(e)) {
+    const rawCode =
+      typeof e.code === 'string' && e.code.trim() ? e.code : typeof e.type === 'string' && e.type.trim() ? e.type : '';
+    if (rawCode) code = safeStr(stripSecrets(rawCode, auth), 200) || '';
+    if (typeof e.message === 'string') message = safeStr(stripSecrets(e.message, auth), 400) || '';
+  }
+  const desc =
+    typeof payload.error_description === 'string'
+      ? safeStr(stripSecrets(payload.error_description, auth), 400) || ''
+      : '';
+  if (!message && desc) {
+    message = desc;
+  } else if (message && desc && desc !== message) {
+    message = message + '; ' + desc;
+  }
+  const parts = [];
+  if (code) parts.push(code);
+  if (message && message !== code) parts.push(message);
+  const detail = safeStr(parts.join(': '), 200) || '';
+  const combined = (code + ' ' + message).toLowerCase();
+  return { combined: combined, detail: detail };
+}
+
 // POST the refresh_token grant and write the merged auth.json (0600).
 // Returns the public outcome only; the caller gets the previous refresh token in
 // `previousRefreshToken` solely to propagate the same lineage to captures.
@@ -342,22 +374,14 @@ async function refreshAuth(opts) {
   }
   const httpStatus = resp && typeof resp.status === 'number' ? resp.status : 0;
   if (!resp || !resp.ok || !payload || typeof payload.access_token !== 'string' || !payload.access_token) {
-    const errCodeStr = payload && payload.error ? String(payload.error) : '';
-    const errDescStr = payload && payload.error_description ? String(payload.error_description) : '';
-    const errCombined = (errCodeStr + ' ' + errDescStr).toLowerCase();
+    const errInfo = extractRefreshError(payload, auth);
     const isRefusedPayload =
-      /invalid_grant|revoked|reused|refresh_token_reused|token_revoked|invalid_token|expired_token/.test(errCombined);
+      /invalid_grant|revoked|reused|refresh_token_reused|token_revoked|invalid_token|expired_token/.test(
+        errInfo.combined,
+      );
     const isRefused =
       httpStatus === 400 || httpStatus === 401 || (httpStatus >= 400 && httpStatus < 500 && isRefusedPayload);
-    const rawDetail =
-      payload && (payload.error || payload.error_description)
-        ? safeStr(
-            String(payload.error || '') +
-              (payload.error_description ? (payload.error ? ': ' : '') + String(payload.error_description) : ''),
-            200,
-          )
-        : '';
-    const detail = rawDetail ? ': ' + stripSecrets(rawDetail, auth) : '';
+    const detail = errInfo.detail ? ': ' + errInfo.detail : '';
     const ex = err(
       'token refresh rejected (HTTP ' + httpStatus + ')' + detail,
       isRefused ? 'CODEX_REFRESH_REFUSED' : 'CODEX_REFRESH_TRANSIENT',
@@ -414,7 +438,8 @@ async function refreshLive(ctx, opts) {
   if (running.length) {
     return { ok: false, skipped: 'running', path: file, running: running };
   }
-  const r = await refreshAuth({ authPath: file, auth: live.auth, fetch: deps.fetch, now: nowIso(deps) });
+  const at = nowIso(deps);
+  const r = await refreshAuth({ authPath: file, auth: live.auth, fetch: deps.fetch, now: at });
   const updatedCaptures = [];
   const oldToken = r.previousRefreshToken;
   listCaptureSlugs(ctx).forEach(function (slug) {
@@ -425,19 +450,23 @@ async function refreshLive(ctx, opts) {
       atomicWrite(path.join(accountDir(ctx, slug), 'auth.json'), JSON.stringify(r.auth, null, 2), 0o600);
       const prev = readMeta(ctx, slug) || {};
       const id = identityFromAuth(r.auth);
-      writeJsonStable(path.join(accountDir(ctx, slug), 'meta.json'), {
-        schemaVersion: 1,
-        tool: SURFACE,
-        slug: slug,
-        email: prev.email || (id && id.email) || '',
-        accountId: prev.accountId || (id && id.accountId) || null,
-        plan: prev.plan || (id && id.plan) || null,
-        authMode: (id && id.authMode) || prev.authMode || null,
-        capturedAt: nowIso(deps),
-        updatedAt: nowIso(deps),
-        expiresAt: id ? id.expiresAt : null,
-        source: prev.source || 'live',
-      });
+      writeJsonStable(
+        path.join(accountDir(ctx, slug), 'meta.json'),
+        {
+          schemaVersion: 1,
+          tool: SURFACE,
+          slug: slug,
+          email: prev.email || (id && id.email) || '',
+          accountId: prev.accountId || (id && id.accountId) || null,
+          plan: prev.plan || (id && id.plan) || null,
+          authMode: (id && id.authMode) || prev.authMode || null,
+          capturedAt: at,
+          updatedAt: at,
+          expiresAt: id ? id.expiresAt : null,
+          source: prev.source || 'live',
+        },
+        0o600,
+      );
       updatedCaptures.push(slug);
     } catch (e) {
       /* a read-only or half-written capture must not undo a good live refresh */
@@ -933,6 +962,14 @@ function markCaptureRefused(ctx, slug, stored, cause, deps) {
   const prev = readMeta(ctx, slug) || {};
   const id = stored.identity || {};
   const at = nowIso(deps);
+  let existingCapturedAt = prev.capturedAt || null;
+  if (!existingCapturedAt) {
+    try {
+      existingCapturedAt = fs.statSync(path.join(accountDir(ctx, slug), 'auth.json')).mtime.toISOString();
+    } catch {
+      existingCapturedAt = null;
+    }
+  }
   const reason =
     cause && cause.httpStatus
       ? 'HTTP ' + cause.httpStatus
@@ -949,7 +986,7 @@ function markCaptureRefused(ctx, slug, stored, cause, deps) {
       accountId: prev.accountId || id.accountId || null,
       plan: prev.plan || id.plan || null,
       authMode: prev.authMode || id.authMode || null,
-      capturedAt: prev.capturedAt || at,
+      capturedAt: existingCapturedAt,
       updatedAt: at,
       expiresAt: id.expiresAt || prev.expiresAt || null,
       source: prev.source || 'live',
@@ -959,6 +996,24 @@ function markCaptureRefused(ctx, slug, stored, cause, deps) {
     },
     0o600,
   );
+}
+
+function liveBelongsToTarget(live, storedId, meta) {
+  if (!live || !live.present || !live.auth) return false;
+  const liveId = live.identity || {};
+  const targetId = storedId || {};
+  if (liveId.authMode === 'apikey' || targetId.authMode === 'apikey') return false;
+  const targetAccountId = targetId.accountId || safeStr(meta && meta.accountId) || null;
+  const liveAccountId = liveId.accountId || null;
+  if (targetAccountId && liveAccountId) {
+    return targetAccountId === liveAccountId;
+  }
+  const targetEmail = normalizeEmail(meta && meta.email) || targetId.email || null;
+  const liveEmail = liveId.email || null;
+  if (targetEmail && liveEmail) {
+    return targetEmail === liveEmail;
+  }
+  return false;
 }
 
 async function switchTo(ctx, target, opts) {
@@ -1016,14 +1071,32 @@ async function switchTo(ctx, target, opts) {
     }
   }
 
+  let source = stored;
+  let sourceId = storedId;
+  if (capturedOutgoing === slug) {
+    const reread = readAuthFile(path.join(accountDir(ctx, slug), 'auth.json'));
+    if (reread.present && reread.auth) {
+      source = reread;
+      sourceId = reread.identity || {};
+    } else if (live.present && live.auth) {
+      source = live;
+      sourceId = liveId;
+    }
+  } else if (liveBelongsToTarget(live, storedId, meta)) {
+    source = live;
+    sourceId = liveId;
+  }
+  const sourceEmail = source === stored ? expectedEmail : sourceId.email || expectedEmail;
+  const expectedBytes = source.rawBytes || Buffer.from(source.raw, 'utf8');
+
   const backup = live.present && live.rawBytes && live.rawBytes.length ? backupLiveAuth(ctx, live, deps) : null;
-  atomicWrite(file, stored.rawBytes || stored.raw, 0o600);
+  atomicWrite(file, expectedBytes, 0o600);
 
   let verified = false;
-  let expiresAt = storedId.expiresAt;
+  let expiresAt = sourceId.expiresAt;
   if (opts.noVerify !== true) {
     const after = readAuthFile(file);
-    if (!after.present || after.raw !== stored.raw) {
+    if (!after.present || !after.rawBytes || Buffer.compare(after.rawBytes, expectedBytes) !== 0) {
       rollbackLive(file, live);
       throw err(
         'post-switch check failed: ' + file + ' did not read back identically' + restoreHint(backup),
@@ -1031,19 +1104,15 @@ async function switchTo(ctx, target, opts) {
       );
     }
     const afterEmail = after.identity && after.identity.email;
-    if (expectedEmail && afterEmail && afterEmail !== expectedEmail) {
+    if (sourceEmail && afterEmail && afterEmail !== sourceEmail) {
       rollbackLive(file, live);
       throw err(
-        'post-switch check failed: auth.json reports ' +
-          afterEmail +
-          ', expected ' +
-          expectedEmail +
-          restoreHint(backup),
+        'post-switch check failed: auth.json reports ' + afterEmail + ', expected ' + sourceEmail + restoreHint(backup),
         'CODEX_VERIFY',
       );
     }
 
-    const isApiKey = storedId.authMode === 'apikey' || (!storedId.hasRefreshToken && storedId.hasApiKey);
+    const isApiKey = sourceId.authMode === 'apikey' || (!sourceId.hasRefreshToken && sourceId.hasApiKey);
     if (isApiKey) {
       verified = 'file-only';
     } else {
@@ -1051,7 +1120,7 @@ async function switchTo(ctx, target, opts) {
       try {
         refreshed = await refreshAuth({
           authPath: file,
-          auth: stored.auth,
+          auth: source.auth,
           fetch: deps.fetch,
           now: nowIso(deps),
           timeoutMs: opts.timeoutMs,
@@ -1064,7 +1133,7 @@ async function switchTo(ctx, target, opts) {
         );
         if (isRefused) {
           try {
-            markCaptureRefused(ctx, slug, stored, e, deps);
+            markCaptureRefused(ctx, slug, source, e, deps);
           } catch {
             /* best effort */
           }
@@ -1117,11 +1186,11 @@ async function switchTo(ctx, target, opts) {
           schemaVersion: 1,
           tool: SURFACE,
           slug: slug,
-          email: expectedEmail || prevMeta.email || refreshedId.email || '',
+          email: sourceEmail || prevMeta.email || refreshedId.email || '',
           accountId: refreshedId.accountId || prevMeta.accountId || null,
           plan: refreshedId.plan || prevMeta.plan || null,
           authMode: refreshedId.authMode || prevMeta.authMode || null,
-          capturedAt: prevMeta.capturedAt || at,
+          capturedAt: at,
           updatedAt: at,
           expiresAt: refreshedId.expiresAt || null,
           source: prevMeta.source || 'live',
@@ -1141,7 +1210,7 @@ async function switchTo(ctx, target, opts) {
 
   return {
     slug: slug,
-    email: expectedEmail || '',
+    email: sourceEmail || '',
     backup: backup,
     capturedOutgoing: capturedOutgoing,
     verified: verified,
