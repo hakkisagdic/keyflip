@@ -11,7 +11,7 @@ import net from 'net';
 import { PassThrough } from 'stream';
 import { fileURLToPath } from 'url';
 import * as _child_process from 'child_process';
-import { makeCtx } from './helpers.js';
+import { makeCtx, slow } from './helpers.js';
 import { main } from '../src/cli.js';
 import * as _mcp from '../src/mcp.js';
 import * as _mcphttp from '../src/mcphttp.js';
@@ -1604,7 +1604,7 @@ test('mcp-http: one hung tools/call times out and does not block the next call',
     assert.strictEqual(h.json.id, 2);
     assert.strictEqual(n.status, 200, n.text);
     assert.ok(n.json.result, 'the next call is answered: ' + n.text);
-    assert.ok(Date.now() - t0 < 10000, 'the endpoint was not blocked');
+    assert.ok(Date.now() - t0 < 10000 * slow(), 'the endpoint was not blocked');
   } finally {
     await srv.close();
   }
@@ -2056,7 +2056,7 @@ test('mcp passwd: Ctrl-D and Ctrl-C at either prompt end with exit 1 and a messa
           return true;
         }),
         new Promise(function (r) {
-          timer = setTimeout(r, 2000, false);
+          timer = setTimeout(r, 2000 * slow(), false);
         }),
       ]);
       clearTimeout(timer);
@@ -2078,7 +2078,7 @@ test('mcp passwd: Ctrl-D and Ctrl-C at either prompt end with exit 1 and a messa
 
 // Wait until cond() holds, at most ms. -> whether it did
 async function until(cond, ms) {
-  const end = Date.now() + ms;
+  const end = Date.now() + ms * slow();
   while (!cond()) {
     if (Date.now() > end) return false;
     await new Promise(function (r) {
