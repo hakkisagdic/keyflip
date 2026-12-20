@@ -2007,13 +2007,8 @@ function isRecordedRow(r) {
   );
 }
 // -> { atMs, who, stamp, rows } or null: a record that is not whole is no record.
-function readLast(ctx, source) {
-  let d = null;
-  try {
-    d = JSON.parse(fs.readFileSync(lastPath(ctx, source), 'utf8'));
-  } catch {
-    return null;
-  }
+function readLast(ctx, source, f, strictFs) {
+  const d = readSavedJson(lastPath(ctx, source), f || fs, !!strictFs);
   const atMs = isObj(d) ? Date.parse(d.at) : NaN;
   if (!Number.isFinite(atMs) || !Array.isArray(d.rows) || !d.rows.length || !d.rows.every(isRecordedRow)) return null;
   return { atMs: atMs, who: d.who, stamp: d.stamp, rows: d.rows };
@@ -2613,7 +2608,7 @@ function hasRowReading(r) {
   return false;
 }
 
-function readSavedRows(ctx, source, nowMs, f, strictFs) {
+function readSavedRows(ctx, source, nowMs, f, strictFs, meta) {
   const raw = [];
   const pushValid = function (rows, fallbackAsOf) {
     if (!Array.isArray(rows)) return;
@@ -2631,9 +2626,14 @@ function readSavedRows(ctx, source, nowMs, f, strictFs) {
     }
   }
 
-  const last = readSavedJson(lastPath(ctx, source), f, strictFs);
-  if (isObj(last) && Array.isArray(last.rows)) {
-    pushValid(last.rows, isoOrNull(last.at));
+  const last = readLast(ctx, source, f, strictFs);
+  if (last) {
+    const mark = recordMark(ctx, source);
+    if (mark && mark.who !== null && typeof mark.who === 'string' && last.who === mark.who) {
+      pushValid(last.rows, new Date(last.atMs).toISOString());
+    } else if (meta && last.rows.some((r) => r.source === source)) {
+      meta.droppedLastReason = 'unknown: saved reading belongs to another login';
+    }
   }
 
   const recDoc = readSavedJson(recordsPath(ctx), f, strictFs);
@@ -2874,7 +2874,9 @@ function checkUsable(ctx, rawTarget, deps) {
       if (b) activeAccountParks[kp.account] = b;
     });
 
-  const savedRows = readSavedRows(ctx, parsed.source, nowMs, f, true);
+  const savedMeta = { droppedLastReason: null };
+  const savedRows = readSavedRows(ctx, parsed.source, nowMs, f, true, savedMeta);
+  const unknownReason = savedMeta.droppedLastReason || 'unknown';
   const isKnownSource = KNOWN_POOL_SOURCES.indexOf(parsed.source) !== -1 || hasParkedKey || savedRows.length > 0;
   if (!isKnownSource) {
     throw usageError(
@@ -2923,7 +2925,7 @@ function checkUsable(ctx, rawTarget, deps) {
       source: parsed.source,
       account: parsed.account,
       usable: true,
-      reason: res.hasReading ? null : 'unknown',
+      reason: res.hasReading ? null : unknownReason,
       opensAt: null,
     };
   }
@@ -2953,7 +2955,7 @@ function checkUsable(ctx, rawTarget, deps) {
       source: parsed.source,
       account: null,
       usable: true,
-      reason: 'unknown',
+      reason: unknownReason,
       opensAt: null,
     };
   }
@@ -3464,7 +3466,7 @@ async function runCli(ctx, rest, io, deps) {
       }
       if (io.JSON_MODE || jsonFlag) return io.jsonOut(res);
       if (res.usable) {
-        return io.print(res.target + ': usable' + (res.reason === 'unknown' ? ' (unknown)' : ''));
+        return io.print(res.target + ': usable' + (res.reason ? ' (' + res.reason + ')' : ''));
       }
       return io.print(res.target + ': not usable — ' + res.reason);
     }

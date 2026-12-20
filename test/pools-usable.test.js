@@ -177,6 +177,7 @@ test('pools usable: reads only saved files and never calls readers or fetch', as
   });
 
   // 3. Saved pools/last/claude.json with exceeded 5h window
+  writeJson(path.join(ctx.configDir, 'work.json'), { name: 'work' });
   writeJson(path.join(ctx.configDir, 'pools', 'last', 'claude.json'), {
     at: iso(NOW - 60 * 1000),
     who: '["work"]',
@@ -250,7 +251,10 @@ test('pools usable: reads only saved files and never calls readers or fetch', as
   const run = makeIo(true);
   await pools.runCli(ctx, ['usable', 'commandcode', '--json'], run.io, deps);
   assert.strictEqual(run.exitCode, 0);
+  assert.strictEqual(run.warnings, '');
+  assert.strictEqual(run.json.source, 'commandcode');
   assert.strictEqual(run.json.usable, true);
+  assert.strictEqual(run.json.reason, null);
 });
 
 test('pools usable: exit codes for usable, blocked, missing reading, and invalid/missing source', async (t) => {
@@ -261,6 +265,8 @@ test('pools usable: exit codes for usable, blocked, missing reading, and invalid
   const missingJson = makeIo(true);
   await pools.runCli(ctx, ['usable', 'commandcode', '--json'], missingJson.io, deps);
   assert.strictEqual(missingJson.exitCode, 0);
+  assert.strictEqual(missingJson.warnings, '');
+  assert.strictEqual(missingJson.json.source, 'commandcode');
   assert.strictEqual(missingJson.json.usable, true);
   assert.strictEqual(missingJson.json.reason, 'unknown');
   assert.strictEqual(missingJson.json.opensAt, null);
@@ -268,6 +274,7 @@ test('pools usable: exit codes for usable, blocked, missing reading, and invalid
   const missingText = makeIo(false);
   await pools.runCli(ctx, ['usable', 'commandcode'], missingText.io, deps);
   assert.strictEqual(missingText.exitCode, 0);
+  assert.strictEqual(missingText.warnings, '');
   assert.match(missingText.text, /unknown/);
 
   // Blocked: weekly cap full (6.10/6), opens 2026-12-18T10:24Z -> exit 1
@@ -320,6 +327,7 @@ test('pools usable: exit codes for usable, blocked, missing reading, and invalid
   assert.strictEqual(blocked.json.reason, 'weekly cap full (6.10/6), opens 2026-12-18T10:24Z');
 
   // Usable with saved reading -> exit 0
+  writeJson(path.join(ctx.configDir, 'work.json'), { name: 'work' });
   writeJson(path.join(ctx.configDir, 'pools', 'last', 'claude.json'), {
     at: iso(NOW - 60 * 1000),
     who: '["work"]',
@@ -343,7 +351,10 @@ test('pools usable: exit codes for usable, blocked, missing reading, and invalid
   const okRun = makeIo(true);
   await pools.runCli(ctx, ['usable', 'claude', '--json'], okRun.io, deps);
   assert.strictEqual(okRun.exitCode, 0);
+  assert.strictEqual(okRun.warnings, '');
+  assert.strictEqual(okRun.json.source, 'claude');
   assert.strictEqual(okRun.json.usable, true);
+  assert.strictEqual(okRun.json.reason, null);
   assert.strictEqual(okRun.json.opensAt, null);
 
   // Missing, unknown, malformed <source> and extra args -> usage error (exit 2, never exit 1)
@@ -470,6 +481,8 @@ test('pools usable: multi-account source vs source:account', (t) => {
   const tLate = '2026-12-19T12:00:00.000Z';
 
   // Case 1: alice blocked, bob usable -> bare source is usable; source:alice blocked; source:bob usable
+  writeJson(path.join(ctx.configDir, 'alice.json'), { name: 'alice' });
+  writeJson(path.join(ctx.configDir, 'bob.json'), { name: 'bob' });
   writeJson(path.join(ctx.configDir, 'pools', 'last', 'claude.json'), {
     at: iso(NOW - 60 * 1000),
     who: '["alice","bob"]',
@@ -831,9 +844,14 @@ test('pools usable: sources without a reader (active/ended/model park, saved rea
   assert.strictEqual(recRes.usable, true);
   assert.strictEqual(recRes.reason, null);
 
-  const lastRes = pools.checkUsable(ctx, 'customlast', throwingDeps(NOW));
-  assert.strictEqual(lastRes.usable, true);
-  assert.strictEqual(lastRes.reason, null);
+  // Stray pools/last/<source>.json for a source without a recordMark owner is ignored (stays unknown source)
+  const strayLast = makeIo(true);
+  await pools.runCli(ctx, ['usable', 'customlast', '--json'], strayLast.io, throwingDeps(NOW));
+  assert.strictEqual(
+    strayLast.exitCode,
+    2,
+    'stray pools/last/customlast.json without owner must not make source known',
+  );
 
   // Unknown sources (never parked, no saved reading) stay usage errors (exit 2)
   for (const bad of ['never-seen-source', 'deepsek:tokenrouter-2']) {
@@ -958,4 +976,273 @@ test('pools usable: unexpected trouble inside checkUsable exits 0 with unknown a
   assert.strictEqual(cliText.stdout, 'claude: usable (unknown)\n');
   assert.ok(cliText.stderr.trim().length > 0, 'CLI EISDIR text must warn on stderr');
   assert.strictEqual(cliText.stderr.trim().includes('\n'), false, 'CLI EISDIR text warning must be single-line');
+});
+
+test('pools usable: pools/last/<source>.json respects readLast wholeness and recordMark login', async (t) => {
+  const deps = throwingDeps(NOW);
+  const opensIso = iso(NOW + 3 * H);
+  const otherLoginReason = 'unknown: saved reading belongs to another login';
+  const makeAgyRow = (account, used, state) =>
+    pools.makePool(
+      {
+        source: 'agy',
+        account: account,
+        pool: 'five-hour',
+        kind: 'window',
+        unit: 'pct',
+        used: used,
+        resetsAt: opensIso,
+        asOf: iso(NOW - 60 * 1000),
+        state: state,
+      },
+      NOW,
+    );
+
+  // 1. Login A -> Login B (agy via surfaces/antigravity/active.json)
+  {
+    const ctx = ctxFor(t);
+    const activePath = path.join(ctx.configDir, 'surfaces', 'antigravity', 'active.json');
+    writeJson(activePath, { activeSlug: 'login-a' });
+    writeJson(path.join(ctx.configDir, 'pools', 'last', 'agy.json'), {
+      at: iso(NOW - 60 * 1000),
+      who: 'login-a',
+      stamp: '',
+      rows: [makeAgyRow('login-a', 100, 'out')],
+    });
+
+    // Same login: blocked as before
+    const sameRes = pools.checkUsable(ctx, 'agy', deps);
+    assert.strictEqual(sameRes.usable, false);
+    assert.strictEqual(sameRes.opensAt, opensIso);
+    const sameCli = makeIo(true);
+    await pools.runCli(ctx, ['usable', 'agy', '--json'], sameCli.io, deps);
+    assert.strictEqual(sameCli.exitCode, 1);
+    assert.strictEqual(sameCli.warnings, '');
+    assert.strictEqual(sameCli.json.source, 'agy');
+
+    // Switch active login to login-b: not blocked, reason says saved reading belongs to another login
+    writeJson(activePath, { activeSlug: 'login-b' });
+    for (const target of ['agy', 'agy:login-b', 'agy:login-a']) {
+      const switched = pools.checkUsable(ctx, target, deps);
+      assert.strictEqual(switched.usable, true, target + ' must not be blocked after login switch');
+      assert.strictEqual(switched.opensAt, null, target + ' opensAt must be null');
+      assert.strictEqual(switched.reason, otherLoginReason, target + ' reason must mention another login');
+    }
+    const switchedJson = makeIo(true);
+    await pools.runCli(ctx, ['usable', 'agy', '--json'], switchedJson.io, deps);
+    assert.strictEqual(switchedJson.exitCode, 0);
+    assert.strictEqual(switchedJson.warnings, '');
+    assert.strictEqual(switchedJson.json.source, 'agy');
+    assert.strictEqual(switchedJson.json.usable, true);
+    assert.strictEqual(switchedJson.json.reason, otherLoginReason);
+    assert.strictEqual(switchedJson.json.opensAt, null);
+
+    const switchedText = makeIo(false);
+    await pools.runCli(ctx, ['usable', 'agy'], switchedText.io, deps);
+    assert.strictEqual(switchedText.exitCode, 0);
+    assert.strictEqual(switchedText.warnings, '');
+    assert.strictEqual(switchedText.text, 'agy: usable (' + otherLoginReason + ')');
+
+    // Active source park still blocks even when pools/last belongs to another login
+    const parkUntil = iso(NOW + 6 * H);
+    writeJson(path.join(ctx.configDir, 'pools', 'parked.json'), {
+      agy: { since: iso(NOW - H), until: parkUntil, reason: 'rate limited', by: 'test' },
+    });
+    const parkedRes = pools.checkUsable(ctx, 'agy', deps);
+    assert.strictEqual(parkedRes.usable, false);
+    assert.strictEqual(parkedRes.opensAt, parkUntil);
+  }
+
+  // 2. Non-blocking row saved under login A, then login B signed in
+  {
+    const ctx = ctxFor(t);
+    writeJson(path.join(ctx.configDir, 'surfaces', 'antigravity', 'active.json'), { activeSlug: 'login-b' });
+    writeJson(path.join(ctx.configDir, 'pools', 'last', 'agy.json'), {
+      at: iso(NOW - 60 * 1000),
+      who: 'login-a',
+      stamp: '',
+      rows: [makeAgyRow('login-a', 20, 'live')],
+    });
+    const res = pools.checkUsable(ctx, 'agy', deps);
+    assert.strictEqual(res.usable, true);
+    assert.strictEqual(res.reason, otherLoginReason);
+  }
+
+  // 3. Record without `who` (and with who: null / who: '') is no evidence
+  for (const variant of [{ name: 'omitted' }, { name: 'null', who: null }, { name: 'empty', who: '' }]) {
+    const ctx = ctxFor(t);
+    writeJson(path.join(ctx.configDir, 'surfaces', 'antigravity', 'active.json'), { activeSlug: 'login-a' });
+    const doc = {
+      at: iso(NOW - 60 * 1000),
+      stamp: '',
+      rows: [makeAgyRow('login-a', 100, 'out')],
+    };
+    if (variant.name !== 'omitted') doc.who = variant.who;
+    writeJson(path.join(ctx.configDir, 'pools', 'last', 'agy.json'), doc);
+    const res = pools.checkUsable(ctx, 'agy', deps);
+    assert.strictEqual(res.usable, true, variant.name + ' who must not block');
+    assert.strictEqual(res.opensAt, null);
+    assert.strictEqual(res.reason, otherLoginReason, variant.name + ' who reason');
+  }
+
+  // 4. recordMark(ctx, source).who === null never matches (including null === null)
+  {
+    const ctx = ctxFor(t);
+    writeJson(path.join(ctx.configDir, 'pools', 'last', 'agy.json'), {
+      at: iso(NOW - 60 * 1000),
+      who: null,
+      stamp: '',
+      rows: [makeAgyRow('login-a', 100, 'out')],
+    });
+    const agyRes = pools.checkUsable(ctx, 'agy', deps);
+    assert.strictEqual(agyRes.usable, true);
+    assert.strictEqual(agyRes.opensAt, null);
+    assert.strictEqual(agyRes.reason, otherLoginReason);
+
+    const prevGhToken = process.env.GH_TOKEN;
+    process.env.GH_TOKEN = 'FAKE-copilot-env-token';
+    t.after(() => {
+      if (prevGhToken === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = prevGhToken;
+    });
+    writeJson(path.join(ctx.configDir, 'pools', 'last', 'copilot.json'), {
+      at: iso(NOW - 60 * 1000),
+      who: '-',
+      stamp: '',
+      rows: [
+        pools.makePool(
+          {
+            source: 'copilot',
+            account: 'dev',
+            pool: 'weekly',
+            kind: 'window',
+            unit: 'pct',
+            used: 100,
+            resetsAt: opensIso,
+            asOf: iso(NOW - 60 * 1000),
+            state: 'out',
+          },
+          NOW,
+        ),
+      ],
+    });
+    const cpRes = pools.checkUsable(ctx, 'copilot', deps);
+    assert.strictEqual(cpRes.usable, true);
+    assert.strictEqual(cpRes.opensAt, null);
+    assert.strictEqual(cpRes.reason, otherLoginReason);
+  }
+
+  // 5. Non-whole pools/last/<source>.json (same wholeness test as readLast)
+  {
+    const ctx = ctxFor(t);
+    writeJson(path.join(ctx.configDir, 'surfaces', 'antigravity', 'active.json'), { activeSlug: 'login-a' });
+    writeJson(path.join(ctx.configDir, 'pools', 'last', 'agy.json'), {
+      at: 'not-a-date',
+      who: 'login-a',
+      stamp: '',
+      rows: [makeAgyRow('login-a', 100, 'out')],
+    });
+    const badAt = pools.checkUsable(ctx, 'agy', deps);
+    assert.strictEqual(badAt.usable, true);
+    assert.strictEqual(badAt.reason, 'unknown');
+    assert.strictEqual(badAt.opensAt, null);
+
+    writeJson(path.join(ctx.configDir, 'pools', 'last', 'agy.json'), {
+      at: iso(NOW - 60 * 1000),
+      who: 'login-a',
+      stamp: '',
+      rows: [makeAgyRow('login-a', 100, 'out'), { source: 'agy', account: 'login-a' }],
+    });
+    const badRow = pools.checkUsable(ctx, 'agy', deps);
+    assert.strictEqual(badRow.usable, true);
+    assert.strictEqual(badRow.reason, 'unknown');
+    assert.strictEqual(badRow.opensAt, null);
+  }
+
+  // 6. Claude profile change + coexistence with .usage-cache.json
+  {
+    const ctxSame = ctxFor(t);
+    writeJson(path.join(ctxSame.configDir, 'alice.json'), { name: 'alice' });
+    writeJson(path.join(ctxSame.configDir, 'pools', 'last', 'claude.json'), {
+      at: iso(NOW - 60 * 1000),
+      who: '["alice"]',
+      stamp: '',
+      rows: [
+        pools.makePool(
+          {
+            source: 'claude',
+            account: 'alice',
+            pool: '5h',
+            unit: 'pct',
+            used: 100,
+            resetsAt: opensIso,
+            asOf: iso(NOW - 60 * 1000),
+            state: 'out',
+          },
+          NOW,
+        ),
+      ],
+    });
+    assert.strictEqual(pools.checkUsable(ctxSame, 'claude', deps).usable, false);
+
+    const ctxOther = ctxFor(t);
+    writeJson(path.join(ctxOther.configDir, 'bob.json'), { name: 'bob' });
+    writeJson(path.join(ctxOther.configDir, 'pools', 'last', 'claude.json'), {
+      at: iso(NOW - 60 * 1000),
+      who: '["alice"]',
+      stamp: '',
+      rows: [
+        pools.makePool(
+          {
+            source: 'claude',
+            account: 'alice',
+            pool: '5h',
+            unit: 'pct',
+            used: 100,
+            resetsAt: opensIso,
+            asOf: iso(NOW - 60 * 1000),
+            state: 'out',
+          },
+          NOW,
+        ),
+      ],
+    });
+    const afterProfileChange = pools.checkUsable(ctxOther, 'claude', deps);
+    assert.strictEqual(afterProfileChange.usable, true);
+    assert.strictEqual(afterProfileChange.reason, otherLoginReason);
+
+    writeJson(path.join(ctxOther.configDir, '.usage-cache.json'), {
+      bob: {
+        at: iso(NOW - 60 * 1000),
+        usage: { fiveHour: { pct: 15, resetsAt: opensIso } },
+      },
+    });
+    const bobRes = pools.checkUsable(ctxOther, 'claude:bob', deps);
+    assert.strictEqual(bobRes.usable, true);
+    assert.strictEqual(bobRes.reason, null);
+    const aliceRes = pools.checkUsable(ctxOther, 'claude:alice', deps);
+    assert.strictEqual(aliceRes.usable, true);
+    assert.strictEqual(aliceRes.reason, otherLoginReason);
+  }
+
+  // 7. Dependency failure on pools/last/<source>.json (EISDIR when parked.json is absent)
+  {
+    const ctx = ctxFor(t);
+    fs.mkdirSync(path.join(ctx.configDir, 'pools', 'last', 'agy.json'), { recursive: true, mode: 0o700 });
+    const eisJson = makeIo(true);
+    await pools.runCli(ctx, ['usable', 'agy', '--json'], eisJson.io, deps);
+    assert.strictEqual(eisJson.exitCode, 0);
+    assert.strictEqual(eisJson.errors, '');
+    assert.deepStrictEqual(eisJson.json, {
+      target: 'agy',
+      source: null,
+      account: null,
+      usable: true,
+      reason: 'unknown',
+      opensAt: null,
+    });
+    assert.ok(eisJson.warnings.length > 0, 'EISDIR on pools/last/agy.json must warn');
+    assert.strictEqual(eisJson.warnings.includes('\n'), false, 'warning must be single-line');
+    assert.strictEqual(eisJson.warnings.includes(ctx.home), false, 'warning must scrub ctx.home');
+  }
 });
