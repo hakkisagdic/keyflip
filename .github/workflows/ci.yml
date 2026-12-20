@@ -31,11 +31,12 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --ignore-scripts
-      - name: Lint and type check
+      - name: Lint, type check and the embedding server's self-test
         if: matrix.os == 'ubuntu-latest'
         run: |
           npm run lint
           npm run type-check
+          python3 -I contrib/qwen3-vl/test_server.py
       - run: npm test
       - name: CLI smoke test
         run: node bin/keyflip.js version
