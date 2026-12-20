@@ -394,6 +394,26 @@ function loadBundle(ctx, slug) {
 
 // ---- backups -----------------------------------------------------------------------------
 
+// One name format: <UTC millisecond as YYYY-MM-DDTHH-mm-ss-SSSZ>-auth.json. The optional "-NNN"
+// suffix is only read (older versions wrote it); it is never written. One sort key everywhere.
+const BACKUP_NAME = /^(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z)(?:-(\d{3}))?-auth\.json$/;
+
+function backupKey(name) {
+  const m = BACKUP_NAME.exec(name);
+  if (!m) return { ms: -Infinity, sfx: 0 };
+  const iso = m[1].replace(/T(\d\d)-(\d\d)-(\d\d)-(\d{3})Z$/, 'T$1:$2:$3.$4Z');
+  const ms = Date.parse(iso);
+  return { ms: Number.isFinite(ms) ? ms : -Infinity, sfx: m[2] ? Number(m[2]) : 0 };
+}
+
+function compareBackupNames(a, b) {
+  const ka = backupKey(a);
+  const kb = backupKey(b);
+  if (ka.ms !== kb.ms) return ka.ms < kb.ms ? -1 : 1;
+  if (ka.sfx !== kb.sfx) return ka.sfx < kb.sfx ? -1 : 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function listBackups(ctx) {
   let names;
   try {
@@ -405,7 +425,7 @@ function listBackups(ctx) {
     .filter(function (n) {
       return /-auth\.json$/.test(n);
     })
-    .sort()
+    .sort(compareBackupNames)
     .reverse()
     .map(function (n) {
       const file = path.join(backupDir(ctx), n);
@@ -424,16 +444,57 @@ function listBackups(ctx) {
 
 function backupLive(ctx, live, deps) {
   if (!live || !live.present || !live.raw) return null;
-  const stamp = nowIso(deps).replace(/[:.]/g, '-');
+  const parsed = Date.parse(nowIso(deps));
   const dir = backupDir(ctx);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const dest = path.join(dir, stamp + '-auth.json');
-  atomicWrite(dest, live.raw, 0o600);
-  const entries = backuprotate.collectEntries(dir, function (n) {
-    return /-auth\.json$/.test(n);
-  });
-  backuprotate.rotate(ctx, entries);
-  return dest;
+  // Names are one millisecond each and never older-looking than the newest backup already there
+  // (a clock that went back must not reorder the list). The name is claimed by exclusive create
+  // ('wx'), so two writers can never take the same one: on EEXIST the next millisecond is tried.
+  let newest = -Infinity;
+  try {
+    fs.readdirSync(dir).forEach(function (n) {
+      const k = backupKey(n);
+      if (k.ms > newest) newest = k.ms;
+    });
+  } catch {
+    /* no listing: the exclusive create below still keeps names unique */
+  }
+  let ms = Number.isFinite(parsed) ? parsed : Date.now();
+  if (ms <= newest) ms = newest + 1;
+  for (;;) {
+    const dest = path.join(dir, new Date(ms).toISOString().replace(/[:.]/g, '-') + '-auth.json');
+    let fd;
+    try {
+      fd = fs.openSync(dest, 'wx', 0o600);
+    } catch (e) {
+      if (e && e.code === 'EEXIST') {
+        ms += 1;
+        continue;
+      }
+      throw e;
+    }
+    try {
+      fs.writeFileSync(fd, live.raw);
+    } catch (e) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+      try {
+        fs.unlinkSync(dest);
+      } catch {
+        /* ignore */
+      }
+      throw e;
+    }
+    fs.closeSync(fd);
+    const entries = backuprotate.collectEntries(dir, function (n) {
+      return /-auth\.json$/.test(n);
+    });
+    backuprotate.rotate(ctx, entries);
+    return dest;
+  }
 }
 
 function resolveBackup(ctx, ref) {
@@ -638,6 +699,7 @@ export {
   capture,
   loadBundle,
   listBackups,
+  backupLive,
   resolveBackup,
   status,
   switchTo,

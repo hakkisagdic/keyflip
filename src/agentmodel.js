@@ -14,6 +14,7 @@
 // judgement step waits for the next tick.
 import * as _config from './config.js';
 import * as ledger from './ledger.js';
+import * as keyfile from './keyfile.js';
 
 const DEFAULT_ORDER = 'keysmith,ollama,claude-api';
 const KNOWN = ['keysmith', 'ollama', 'claude-api'];
@@ -50,10 +51,20 @@ async function profileCandidate(ctx, name, profileName, model, hint, deps) {
   if (!meta || !meta.baseUrl)
     return { ok: false, name: name, reason: "no provider profile '" + profileName + "'" + hint };
   let key = null;
-  try {
-    key = ctx.store.getProfile(provider.keyStoreName(profileName));
-  } catch {
-    key = null;
+  if (meta.keyFileRef) {
+    // The file ref wins over a stored key and is read now, for this call only (FAB-5439); a file
+    // that fails its checks makes this candidate unusable, it never falls back to the stored key.
+    try {
+      key = keyfile.read(meta.keyFileRef);
+    } catch (e) {
+      return { ok: false, name: name, reason: errText(e) };
+    }
+  } else {
+    try {
+      key = ctx.store.getProfile(provider.keyStoreName(profileName));
+    } catch {
+      key = null;
+    }
   }
   if (!key) return { ok: false, name: name, reason: "provider '" + profileName + "' holds no key" };
   if (isSubscriptionToken(key))
