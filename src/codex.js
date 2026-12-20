@@ -32,6 +32,7 @@ const TOKEN_URL = 'https://auth.openai.com/oauth/token';
 // Codex's public OAuth client id (present in the shipped binary; not a secret).
 const CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 const REFRESH_THRESHOLD_MS = 24 * 60 * 60 * 1000; // refresh when < 24h of access token left
+const REFRESH_TIMEOUT_MS = 10 * 1000;
 const PROCESS_NAMES = ['ChatGPT', 'Codex', 'codex', 'codex-cli'];
 
 function err(message, code) {
@@ -133,25 +134,41 @@ function identityFromAuth(auth) {
   };
 }
 
-// Read auth.json without ever throwing at the caller. `raw` stays in-process.
+// Read auth.json without ever throwing at the caller. `raw`/`rawBytes` stay in-process.
 function readAuthFile(file) {
-  let raw;
+  let rawBytes;
   try {
-    raw = fs.readFileSync(file, 'utf8');
+    rawBytes = fs.readFileSync(file);
   } catch (e) {
-    if (e && e.code === 'ENOENT') return { present: false, raw: null, auth: null, identity: null, error: null };
-    return { present: false, raw: null, auth: null, identity: null, error: e.message };
+    if (e && e.code === 'ENOENT')
+      return { present: false, raw: null, rawBytes: null, auth: null, identity: null, error: null };
+    return { present: false, raw: null, rawBytes: null, auth: null, identity: null, error: e.message };
   }
+  const raw = rawBytes.toString('utf8');
   let auth;
   try {
     auth = JSON.parse(raw);
   } catch (e) {
-    return { present: true, raw: raw, auth: null, identity: null, error: 'auth.json is not valid JSON' };
+    return {
+      present: true,
+      raw: raw,
+      rawBytes: rawBytes,
+      auth: null,
+      identity: null,
+      error: 'auth.json is not valid JSON',
+    };
   }
   if (!auth || typeof auth !== 'object' || Array.isArray(auth)) {
-    return { present: true, raw: raw, auth: null, identity: null, error: 'auth.json is not a JSON object' };
+    return {
+      present: true,
+      raw: raw,
+      rawBytes: rawBytes,
+      auth: null,
+      identity: null,
+      error: 'auth.json is not a JSON object',
+    };
   }
-  return { present: true, raw: raw, auth: auth, identity: identityFromAuth(auth), error: null };
+  return { present: true, raw: raw, rawBytes: rawBytes, auth: auth, identity: identityFromAuth(auth), error: null };
 }
 
 function readMeta(ctx, slug) {
@@ -166,7 +183,8 @@ function readMeta(ctx, slug) {
 // ---- process detection -------------------------------------------------------------------
 
 // ChatGPT.app and the Codex CLI both own the file; either can rewrite it on exit.
-function runningProcesses(ctx, deps) {
+function runningProcesses(ctx, opts) {
+  const deps = depsOf(opts);
   if (deps.running) return deps.running.slice();
   const platform = (ctx && ctx.platform) || process.platform;
   const found = [];
@@ -205,6 +223,27 @@ function needsRefresh(auth, opts) {
   };
 }
 
+function secretStrings(auth) {
+  const out = [];
+  if (!auth || typeof auth !== 'object') return out;
+  if (typeof auth.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY) out.push(auth.OPENAI_API_KEY);
+  const t = auth.tokens && typeof auth.tokens === 'object' ? auth.tokens : null;
+  if (t) {
+    if (typeof t.refresh_token === 'string' && t.refresh_token) out.push(t.refresh_token);
+    if (typeof t.access_token === 'string' && t.access_token) out.push(t.access_token);
+    if (typeof t.id_token === 'string' && t.id_token) out.push(t.id_token);
+  }
+  return out;
+}
+
+function stripSecrets(text, auth) {
+  let s = String(text || '');
+  secretStrings(auth).forEach(function (sec) {
+    if (sec && s.indexOf(sec) !== -1) s = s.split(sec).join('[redacted]');
+  });
+  return s;
+}
+
 // POST the refresh_token grant and write the merged auth.json (0600).
 // Returns the public outcome only; the caller gets the previous refresh token in
 // `previousRefreshToken` solely to propagate the same lineage to captures.
@@ -222,38 +261,96 @@ async function refreshAuth(opts) {
   }
   const fetchFn = opts.fetch || globalThis.fetch;
   if (typeof fetchFn !== 'function') throw err('cannot refresh: no fetch available', 'CODEX_NO_FETCH');
+  const timeoutMs = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : REFRESH_TIMEOUT_MS;
   const body = new URLSearchParams({
     grant_type: 'refresh_token',
     refresh_token: tokens.refresh_token,
     client_id: CLIENT_ID,
   });
-  let resp;
-  try {
-    resp = await fetchFn(TOKEN_URL, {
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  let timedOut = false;
+  const timeoutPromise = new Promise(function (_, reject) {
+    timer = setTimeout(function () {
+      timedOut = true;
+      if (ac) ac.abort();
+      const te = err('token refresh timed out', 'CODEX_REFRESH_TRANSIENT');
+      te.timedOut = true;
+      te.transient = true;
+      te.refused = false;
+      te.httpStatus = null;
+      reject(te);
+    }, timeoutMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  const fetchPromise = Promise.resolve().then(async function () {
+    const r = await fetchFn(TOKEN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body: body.toString(),
+      signal: ac ? ac.signal : undefined,
     });
-  } catch (e) {
-    throw err('token refresh request failed: ' + (e && e.message ? e.message : String(e)), 'CODEX_REFRESH');
-  }
+    let payload;
+    try {
+      payload = await r.json();
+    } catch {
+      payload = null;
+    }
+    return { resp: r, payload: payload };
+  });
+  fetchPromise.catch(function () {
+    /* prevent unhandled rejection when timeout wins the race */
+  });
+  let resp;
   let payload;
   try {
-    payload = await resp.json();
+    const res = await Promise.race([fetchPromise, timeoutPromise]);
+    resp = res.resp;
+    payload = res.payload;
   } catch (e) {
-    payload = null;
+    if (timedOut || (e && e.timedOut)) {
+      const te = err('token refresh timed out', 'CODEX_REFRESH_TRANSIENT');
+      te.timedOut = true;
+      te.transient = true;
+      te.refused = false;
+      te.httpStatus = null;
+      throw te;
+    }
+    const msg = stripSecrets(safeStr(e && e.message ? e.message : String(e), 200) || 'network error', auth);
+    const ne = err('token refresh request failed: ' + msg, 'CODEX_REFRESH_TRANSIENT');
+    ne.transient = true;
+    ne.refused = false;
+    ne.httpStatus = null;
+    throw ne;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  if (!resp.ok || !payload || typeof payload.access_token !== 'string' || !payload.access_token) {
-    const detail =
+  const httpStatus = resp && typeof resp.status === 'number' ? resp.status : 0;
+  if (!resp || !resp.ok || !payload || typeof payload.access_token !== 'string' || !payload.access_token) {
+    const errCodeStr = payload && payload.error ? String(payload.error) : '';
+    const errDescStr = payload && payload.error_description ? String(payload.error_description) : '';
+    const errCombined = (errCodeStr + ' ' + errDescStr).toLowerCase();
+    const isRefusedPayload =
+      /invalid_grant|revoked|reused|refresh_token_reused|token_revoked|invalid_token|expired_token/.test(errCombined);
+    const isRefused =
+      httpStatus === 400 || httpStatus === 401 || (httpStatus >= 400 && httpStatus < 500 && isRefusedPayload);
+    const rawDetail =
       payload && (payload.error || payload.error_description)
-        ? ': ' +
-          safeStr(
+        ? safeStr(
             String(payload.error || '') +
               (payload.error_description ? (payload.error ? ': ' : '') + String(payload.error_description) : ''),
             200,
           )
         : '';
-    throw err('token refresh rejected (HTTP ' + resp.status + ')' + detail, 'CODEX_REFRESH');
+    const detail = rawDetail ? ': ' + stripSecrets(rawDetail, auth) : '';
+    const ex = err(
+      'token refresh rejected (HTTP ' + httpStatus + ')' + detail,
+      isRefused ? 'CODEX_REFRESH_REFUSED' : 'CODEX_REFRESH_TRANSIENT',
+    );
+    ex.httpStatus = httpStatus;
+    ex.refused = isRefused;
+    ex.transient = !isRefused;
+    throw ex;
   }
   const merged = Object.assign({}, auth, {
     tokens: Object.assign({}, tokens, {
@@ -387,6 +484,9 @@ function captureInfo(ctx, slug) {
     usable: !!(stored.auth && (id.hasApiKey || id.hasRefreshToken || id.expiresAt)),
     needsRefresh: due.needs,
     refreshReason: due.reason,
+    refused: meta.refused === true,
+    refusedAt: meta.refused === true ? meta.refusedAt || null : null,
+    refusedReason: meta.refused === true ? meta.refusedReason || null : null,
     bytes: stored.raw ? Buffer.byteLength(stored.raw) : 0,
   };
 }
@@ -580,7 +680,7 @@ function backupLiveAuth(ctx, live, deps) {
     name = base + '.' + n + '.json';
     dest = path.join(dir, name);
   }
-  atomicWrite(dest, live.raw, 0o600);
+  atomicWrite(dest, live.rawBytes || live.raw, 0o600);
   pruneAuthBackups(ctx);
   return dest;
 }
@@ -695,7 +795,70 @@ function restoreBackup(ctx, ref, opts) {
   };
 }
 
-function switchTo(ctx, target, opts) {
+function restoreHint(backup) {
+  if (backup) {
+    return ' (restore backup with `keyflip chatgpt backups restore ' + path.basename(backup) + '`)';
+  }
+  return ' (see `keyflip chatgpt backups restore`)';
+}
+
+function rollbackLive(file, live) {
+  try {
+    if (live && live.present && live.rawBytes !== null) {
+      atomicWrite(file, live.rawBytes, 0o600);
+    } else {
+      fs.rmSync(file, { force: true });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function rollbackSummary(live, rolledBack) {
+  if (live && live.present) {
+    return rolledBack
+      ? 'Previous live login was restored.'
+      : 'Could not restore previous live auth.json automatically.';
+  }
+  return rolledBack
+    ? 'Live auth.json was removed to restore the previous signed-out state.'
+    : 'Could not remove live auth.json automatically.';
+}
+
+function markCaptureRefused(ctx, slug, stored, cause, deps) {
+  const prev = readMeta(ctx, slug) || {};
+  const id = stored.identity || {};
+  const at = nowIso(deps);
+  const reason =
+    cause && cause.httpStatus
+      ? 'HTTP ' + cause.httpStatus
+      : cause && cause.code === 'CODEX_NO_REFRESH'
+        ? 'no-refresh-token'
+        : 'refused';
+  writeJsonStable(
+    path.join(accountDir(ctx, slug), 'meta.json'),
+    {
+      schemaVersion: 1,
+      tool: SURFACE,
+      slug: slug,
+      email: prev.email || id.email || '',
+      accountId: prev.accountId || id.accountId || null,
+      plan: prev.plan || id.plan || null,
+      authMode: prev.authMode || id.authMode || null,
+      capturedAt: prev.capturedAt || at,
+      updatedAt: at,
+      expiresAt: id.expiresAt || prev.expiresAt || null,
+      source: prev.source || 'live',
+      refused: true,
+      refusedAt: at,
+      refusedReason: reason,
+    },
+    0o600,
+  );
+}
+
+async function switchTo(ctx, target, opts) {
   opts = opts || {};
   const deps = depsOf(opts);
   const slug = resolveCapture(ctx, target);
@@ -742,7 +905,7 @@ function switchTo(ctx, target, opts) {
   let capturedOutgoing = null;
   if (live.present && live.auth) {
     try {
-      const outgoingOpts = { email: liveId.email, source: 'live-outgoing', deps: deps };
+      const outgoingOpts = { email: liveId.email, source: 'live-outgoing', now: deps.now };
       if (liveId.accountId) outgoingOpts.accountId = liveId.accountId;
       capturedOutgoing = capture(ctx, outgoingOpts).slug;
     } catch (e) {
@@ -750,33 +913,121 @@ function switchTo(ctx, target, opts) {
     }
   }
 
-  const backup = live.present && live.raw ? backupLiveAuth(ctx, live, deps) : null;
-  atomicWrite(file, stored.raw, 0o600);
+  const backup = live.present && live.rawBytes && live.rawBytes.length ? backupLiveAuth(ctx, live, deps) : null;
+  atomicWrite(file, stored.rawBytes || stored.raw, 0o600);
 
   let verified = false;
+  let expiresAt = storedId.expiresAt;
   if (opts.noVerify !== true) {
     const after = readAuthFile(file);
     if (!after.present || after.raw !== stored.raw) {
+      rollbackLive(file, live);
       throw err(
-        'post-switch check failed: ' +
-          file +
-          ' did not read back identically' +
-          (backup ? ' (backup: ' + backup + ')' : ''),
+        'post-switch check failed: ' + file + ' did not read back identically' + restoreHint(backup),
         'CODEX_VERIFY',
       );
     }
     const afterEmail = after.identity && after.identity.email;
     if (expectedEmail && afterEmail && afterEmail !== expectedEmail) {
+      rollbackLive(file, live);
       throw err(
         'post-switch check failed: auth.json reports ' +
           afterEmail +
           ', expected ' +
           expectedEmail +
-          (backup ? ' (backup: ' + backup + ')' : ''),
+          restoreHint(backup),
         'CODEX_VERIFY',
       );
     }
-    verified = true;
+
+    const isApiKey = storedId.authMode === 'apikey' || (!storedId.hasRefreshToken && storedId.hasApiKey);
+    if (isApiKey) {
+      verified = 'file-only';
+    } else {
+      let refreshed;
+      try {
+        refreshed = await refreshAuth({
+          authPath: file,
+          auth: stored.auth,
+          fetch: deps.fetch,
+          now: nowIso(deps),
+          timeoutMs: opts.timeoutMs,
+        });
+      } catch (e) {
+        const rolledBack = rollbackLive(file, live);
+        const isRefused = !!(
+          e &&
+          (e.code === 'CODEX_REFRESH_REFUSED' || e.code === 'CODEX_NO_REFRESH' || e.refused === true)
+        );
+        if (isRefused) {
+          try {
+            markCaptureRefused(ctx, slug, stored, e, deps);
+          } catch {
+            /* best effort */
+          }
+          const statusPart = e && e.httpStatus ? ' (HTTP ' + e.httpStatus + ')' : '';
+          const ex = err(
+            "switch to '" +
+              slug +
+              "' refused by server" +
+              statusPart +
+              ': this account needs a new sign-in (sign in again and run `keyflip chatgpt capture`). ' +
+              rollbackSummary(live, rolledBack) +
+              restoreHint(backup),
+            'CODEX_SWITCH_REFUSED',
+          );
+          ex.refused = true;
+          ex.rolledBack = rolledBack;
+          ex.backup = backup;
+          ex.httpStatus = (e && e.httpStatus) || null;
+          throw ex;
+        }
+        const detailPart =
+          e && e.timedOut ? ' (timed out)' : e && e.httpStatus ? ' (HTTP ' + e.httpStatus + ')' : ' (network error)';
+        const ex = err(
+          "switch to '" +
+            slug +
+            "' could not be verified" +
+            detailPart +
+            ': try again later. ' +
+            rollbackSummary(live, rolledBack) +
+            restoreHint(backup),
+          'CODEX_SWITCH_TRANSIENT',
+        );
+        ex.refused = false;
+        ex.transient = true;
+        ex.rolledBack = rolledBack;
+        ex.backup = backup;
+        ex.httpStatus = (e && e.httpStatus) || null;
+        ex.timedOut = !!(e && e.timedOut);
+        throw ex;
+      }
+
+      const rotatedRaw = JSON.stringify(refreshed.auth, null, 2);
+      atomicWrite(path.join(accountDir(ctx, slug), 'auth.json'), rotatedRaw, 0o600);
+      const prevMeta = readMeta(ctx, slug) || {};
+      const refreshedId = identityFromAuth(refreshed.auth) || {};
+      const at = nowIso(deps);
+      writeJsonStable(
+        path.join(accountDir(ctx, slug), 'meta.json'),
+        {
+          schemaVersion: 1,
+          tool: SURFACE,
+          slug: slug,
+          email: expectedEmail || prevMeta.email || refreshedId.email || '',
+          accountId: refreshedId.accountId || prevMeta.accountId || null,
+          plan: refreshedId.plan || prevMeta.plan || null,
+          authMode: refreshedId.authMode || prevMeta.authMode || null,
+          capturedAt: prevMeta.capturedAt || at,
+          updatedAt: at,
+          expiresAt: refreshedId.expiresAt || null,
+          source: prevMeta.source || 'live',
+        },
+        0o600,
+      );
+      verified = 'refresh';
+      expiresAt = refreshed.expiresAt || expiresAt;
+    }
   }
 
   // The one record that "this ChatGPT/Codex account is now live". The conversation layer reads
@@ -791,7 +1042,7 @@ function switchTo(ctx, target, opts) {
     backup: backup,
     capturedOutgoing: capturedOutgoing,
     verified: verified,
-    expiresAt: storedId.expiresAt,
+    expiresAt: expiresAt,
     dryRun: false,
   };
 }
@@ -801,6 +1052,7 @@ export {
   TOKEN_URL,
   CLIENT_ID,
   REFRESH_THRESHOLD_MS,
+  REFRESH_TIMEOUT_MS,
   codexHome,
   authPath,
   surfaceRoot,

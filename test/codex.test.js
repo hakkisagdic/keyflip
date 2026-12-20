@@ -8,6 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
+import * as codexMod from '../src/codex.js';
 import {
   authPath,
   accountDir,
@@ -30,6 +31,8 @@ import {
 } from '../src/codex.js';
 import { tmpdir, makeCtx, assertPrivateMode } from './helpers.js';
 import { TOOLS } from '../src/mcp.js';
+import { main as cliMain } from '../src/cli.js';
+import * as _log from '../src/log.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -160,37 +163,70 @@ test('a legacy capture without meta.json is still listed and resolvable by e-mai
   assert.strictEqual(resolveCapture(ctx, 1), 'legacy');
 });
 
-test('switchTo --dry-run plans without writing or backing up', function () {
+test('switchTo --dry-run plans without writing, backing up or calling fetch', async function () {
   const ctx = setup();
-  writeLive(ctx, authFor('live@example.com'));
-  writeCapture(ctx, 'a', authFor('a@example.com'));
+  writeLive(ctx, authFor('live@example.com', { refresh: 'FAKE-REFRESH-DRY-LIVE' }));
+  writeCapture(ctx, 'a', authFor('a@example.com', { refresh: 'FAKE-REFRESH-DRY-TARGET' }));
   const before = fs.readFileSync(authPath(ctx), 'utf8');
-  const r = switchTo(ctx, 'a', { dryRun: true, running: [] });
+  let fetched = 0;
+  const r = await switchTo(ctx, 'a', {
+    dryRun: true,
+    running: [],
+    fetch: async function () {
+      fetched += 1;
+      throw new Error('dry-run must not call fetch');
+    },
+  });
   assert.strictEqual(r.dryRun, true);
   assert.strictEqual(r.plan.target, 'a');
+  assert.strictEqual(fetched, 0);
   assert.strictEqual(fs.readFileSync(authPath(ctx), 'utf8'), before);
   assert.ok(!fs.existsSync(path.join(ctx.configDir, 'backups')));
 });
 
-test('switchTo refuses while ChatGPT/Codex is running unless forced', function () {
+test('switchTo refuses while ChatGPT/Codex is running unless forced', async function () {
   const ctx = setup();
   writeLive(ctx, authFor('live@example.com'));
   writeCapture(ctx, 'a', authFor('a@example.com'));
-  assert.throws(function () {
-    switchTo(ctx, 'a', { running: ['ChatGPT'] });
+  await assert.rejects(async function () {
+    await switchTo(ctx, 'a', {
+      running: ['ChatGPT'],
+      fetch: async function () {
+        throw new Error('must not call fetch while running');
+      },
+    });
   }, /quit ChatGPT/);
 });
 
-test('switchTo writes the stored login, backs up the outgoing one and captures it', function () {
+test('switchTo writes the stored login, verifies via refresh, backs up the outgoing one and captures it', async function () {
   const ctx = setup();
-  const outgoing = authFor('live@example.com');
+  const outgoing = authFor('live@example.com', { refresh: 'FAKE-REFRESH-LIVE-ORIG' });
   writeLive(ctx, outgoing);
-  const incoming = authFor('a@example.com');
+  const incoming = authFor('a@example.com', { refresh: 'FAKE-REFRESH-A-ORIG' });
   writeCapture(ctx, 'a', incoming);
-  const r = switchTo(ctx, 'a', { running: [], force: true });
-  assert.strictEqual(r.verified, true);
+  const rotatedAccess = jwt({ exp: Math.floor(new Date('2027-02-01T00:00:00Z').getTime() / 1000) });
+  let calls = 0;
+  const fetch = async function () {
+    calls += 1;
+    return {
+      ok: true,
+      status: 200,
+      json: async function () {
+        return { access_token: rotatedAccess, refresh_token: 'FAKE-REFRESH-A-ROTATED' };
+      },
+    };
+  };
+  const r = await switchTo(ctx, 'a', { running: [], force: true, fetch: fetch });
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(r.verified, 'refresh');
   assert.strictEqual(r.email, 'a@example.com');
-  assert.deepStrictEqual(JSON.parse(fs.readFileSync(authPath(ctx), 'utf8')), incoming);
+  const liveAfter = JSON.parse(fs.readFileSync(authPath(ctx), 'utf8'));
+  assert.strictEqual(liveAfter.tokens.access_token, rotatedAccess);
+  assert.strictEqual(liveAfter.tokens.refresh_token, 'FAKE-REFRESH-A-ROTATED');
+  assertPrivateMode(authPath(ctx), 'live auth.json is 0600');
+  const capAfter = JSON.parse(fs.readFileSync(path.join(accountDir(ctx, 'a'), 'auth.json'), 'utf8'));
+  assert.strictEqual(capAfter.tokens.refresh_token, 'FAKE-REFRESH-A-ROTATED');
+  assertPrivateMode(path.join(accountDir(ctx, 'a'), 'auth.json'), 'capture auth.json is 0600');
   assert.ok(r.backup && fs.existsSync(r.backup), 'outgoing auth.json backed up');
   assertPrivateMode(r.backup, 'backup is 0600');
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(r.backup, 'utf8')), outgoing);
@@ -201,19 +237,37 @@ test('switchTo writes the stored login, backs up the outgoing one and captures i
   );
 });
 
-test('switchTo refreshes a custom-named capture when the outgoing login rotates', function () {
+test('switchTo refreshes a custom-named capture when the outgoing login rotates', async function () {
   const ctx = setup();
-  writeLive(ctx, authFor('e1@example.com'));
+  writeLive(ctx, authFor('e1@example.com', { refresh: 'FAKE-REFRESH-E1-INITIAL' }));
   capture(ctx, { name: 'work' });
-  writeLive(ctx, authFor('e1@example.com', { refresh: 'rt-e1-rotated' }));
+  writeLive(ctx, authFor('e1@example.com', { refresh: 'FAKE-REFRESH-E1-ROTATED' }));
   const rotatedHash = sha256(fs.readFileSync(authPath(ctx)));
   const staleHash = sha256(fs.readFileSync(path.join(accountDir(ctx, 'work'), 'auth.json')));
   assert.notStrictEqual(rotatedHash, staleHash);
-  writeCapture(ctx, 'other', authFor('other@example.com'));
+  writeCapture(ctx, 'other', authFor('other@example.com', { refresh: 'FAKE-REFRESH-OTHER-INITIAL' }));
 
-  const away = switchTo(ctx, 'other', { running: [], force: true });
+  const seenTokens = [];
+  const nextAccess = jwt({ exp: Math.floor(new Date('2027-03-01T00:00:00Z').getTime() / 1000) });
+  const fetch = async function (_url, init) {
+    const rt = new URLSearchParams(init.body).get('refresh_token');
+    seenTokens.push(rt);
+    return {
+      ok: true,
+      status: 200,
+      json: async function () {
+        return {
+          access_token: nextAccess,
+          refresh_token:
+            rt === 'FAKE-REFRESH-OTHER-INITIAL' ? 'FAKE-REFRESH-OTHER-ROTATED' : 'FAKE-REFRESH-E1-ROTATED-2',
+        };
+      },
+    };
+  };
+
+  const away = await switchTo(ctx, 'other', { running: [], force: true, fetch: fetch });
   assert.strictEqual(away.slug, 'other');
-  assert.strictEqual(away.verified, true);
+  assert.strictEqual(away.verified, 'refresh');
   assert.strictEqual(away.capturedOutgoing, 'work');
   assert.ok(away.backup && fs.existsSync(away.backup));
   assert.strictEqual(sha256(fs.readFileSync(away.backup)), rotatedHash);
@@ -224,10 +278,18 @@ test('switchTo refreshes a custom-named capture when the outgoing login rotates'
   assert.strictEqual(e1[0].slug, 'work');
   assert.strictEqual(sha256(fs.readFileSync(path.join(accountDir(ctx, 'work'), 'auth.json'))), rotatedHash);
 
-  const back = switchTo(ctx, 'work', { running: [], force: true });
+  const back = await switchTo(ctx, 'work', { running: [], force: true, fetch: fetch });
   assert.strictEqual(back.slug, 'work');
-  assert.strictEqual(back.verified, true);
-  assert.strictEqual(sha256(fs.readFileSync(authPath(ctx))), rotatedHash);
+  assert.strictEqual(back.verified, 'refresh');
+  assert.deepStrictEqual(seenTokens, ['FAKE-REFRESH-OTHER-INITIAL', 'FAKE-REFRESH-E1-ROTATED']);
+  assert.strictEqual(
+    JSON.parse(fs.readFileSync(authPath(ctx), 'utf8')).tokens.refresh_token,
+    'FAKE-REFRESH-E1-ROTATED-2',
+  );
+  assert.strictEqual(
+    JSON.parse(fs.readFileSync(path.join(accountDir(ctx, 'work'), 'auth.json'), 'utf8')).tokens.refresh_token,
+    'FAKE-REFRESH-E1-ROTATED-2',
+  );
 });
 
 test('two different e-mails that share a slug base still get a -2 suffix', function () {
@@ -551,4 +613,503 @@ test('pruneAuthBackups keeps newest 3 old backups, moves older ones to Trash, an
   }
   assert.strictEqual(pruneAuthBackups(ctx), 0);
   assert.strictEqual(listBackups(ctx).length, 5);
+});
+
+// ---- FAB-5760: verified switchTo with refresh, rollback, refusal marking and callers ------
+
+test('switchTo captures outgoing login into the same account only and never overwrites another account with the same e-mail', async function () {
+  const ctx = setup();
+  writeLive(ctx, authFor('shared@example.com', { accountId: 'acct-org-1', refresh: 'FAKE-REFRESH-ORG-ONE-OLD' }));
+  capture(ctx, { name: 'org-one' });
+  writeLive(ctx, authFor('shared@example.com', { accountId: 'acct-org-2', refresh: 'FAKE-REFRESH-ORG-TWO' }));
+  capture(ctx, { name: 'org-two' });
+  const orgTwoBefore = fs.readFileSync(path.join(accountDir(ctx, 'org-two'), 'auth.json'));
+
+  // Live is org-one with a newly rotated token; switching to target must update org-one only.
+  writeLive(ctx, authFor('shared@example.com', { accountId: 'acct-org-1', refresh: 'FAKE-REFRESH-ORG-ONE-LIVE' }));
+  writeCapture(ctx, 'target', authFor('target@example.com', { refresh: 'FAKE-REFRESH-TARGET-IN' }));
+  const nextAccess = jwt({ exp: Math.floor(new Date('2027-04-01T00:00:00Z').getTime() / 1000) });
+  const okFetch = async function () {
+    return {
+      ok: true,
+      status: 200,
+      json: async function () {
+        return { access_token: nextAccess, refresh_token: 'FAKE-REFRESH-TARGET-OUT' };
+      },
+    };
+  };
+
+  const r1 = await switchTo(ctx, 'target', { running: [], fetch: okFetch });
+  assert.strictEqual(r1.verified, 'refresh');
+  assert.strictEqual(r1.capturedOutgoing, 'org-one');
+  assert.strictEqual(
+    JSON.parse(fs.readFileSync(path.join(accountDir(ctx, 'org-one'), 'auth.json'), 'utf8')).tokens.refresh_token,
+    'FAKE-REFRESH-ORG-ONE-LIVE',
+  );
+  assert.strictEqual(
+    Buffer.compare(fs.readFileSync(path.join(accountDir(ctx, 'org-two'), 'auth.json')), orgTwoBefore),
+    0,
+    'other account with same e-mail must never be overwritten',
+  );
+
+  // Live is a third account with the same e-mail and a distinct accountId: must create a new slug.
+  const orgOneBefore = fs.readFileSync(path.join(accountDir(ctx, 'org-one'), 'auth.json'));
+  writeLive(ctx, authFor('shared@example.com', { accountId: 'acct-org-3', refresh: 'FAKE-REFRESH-ORG-THREE' }));
+  const r2 = await switchTo(ctx, 'target', { running: [], fetch: okFetch });
+  assert.strictEqual(r2.verified, 'refresh');
+  assert.ok(r2.capturedOutgoing && r2.capturedOutgoing !== 'org-one' && r2.capturedOutgoing !== 'org-two');
+  assert.strictEqual(
+    Buffer.compare(fs.readFileSync(path.join(accountDir(ctx, 'org-one'), 'auth.json')), orgOneBefore),
+    0,
+  );
+  assert.strictEqual(
+    Buffer.compare(fs.readFileSync(path.join(accountDir(ctx, 'org-two'), 'auth.json')), orgTwoBefore),
+    0,
+  );
+});
+
+test('switchTo verifies via refreshAuth, updates live and capture atomically (0600), clears refusal and leaks no secret', async function () {
+  const ctx = setup();
+  _log.init(ctx.configDir, false);
+  const outgoing = authFor('live@example.com', { refresh: 'FAKE-REFRESH-LIVE-SECRET' });
+  writeLive(ctx, outgoing);
+  const incoming = authFor('target@example.com', { refresh: 'FAKE-REFRESH-TARGET-OLD' });
+  writeCapture(ctx, 'target', incoming);
+  // Pre-mark capture refused so we verify a successful refresh clears it.
+  fs.writeFileSync(
+    path.join(accountDir(ctx, 'target'), 'meta.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      tool: 'codex',
+      slug: 'target',
+      email: 'target@example.com',
+      refused: true,
+      refusedAt: '2026-01-01T00:00:00.000Z',
+      refusedReason: 'HTTP 401',
+    }),
+    { mode: 0o600 },
+  );
+
+  const rotatedAccess = jwt({ exp: Math.floor(new Date('2027-05-01T00:00:00Z').getTime() / 1000) });
+  const rotatedId = jwt({ email: 'target@example.com', name: 'Tester' });
+  let seen = null;
+  let backupExistedDuringFetch = false;
+  const fetch = async function (url, init) {
+    seen = { url: url, init: init };
+    const backupsDir = path.join(ctx.configDir, 'backups');
+    if (fs.existsSync(backupsDir)) {
+      const files = fs.readdirSync(backupsDir).filter((n) => /^codex-auth-.*\.json$/.test(n));
+      backupExistedDuringFetch = files.length === 1;
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async function () {
+        return {
+          access_token: rotatedAccess,
+          refresh_token: 'FAKE-REFRESH-TARGET-NEW',
+          id_token: rotatedId,
+        };
+      },
+    };
+  };
+
+  const r = await switchTo(ctx, 'target', {
+    running: [],
+    fetch: fetch,
+    now: '2026-12-20T12:00:00.000Z',
+  });
+  assert.strictEqual(backupExistedDuringFetch, true, 'backup must exist before refresh verification runs');
+  assert.strictEqual(seen.url, TOKEN_URL);
+  const form = new URLSearchParams(seen.init.body);
+  assert.strictEqual(form.get('grant_type'), 'refresh_token');
+  assert.strictEqual(form.get('refresh_token'), 'FAKE-REFRESH-TARGET-OLD');
+  assert.strictEqual(form.get('client_id'), CLIENT_ID);
+  assert.strictEqual(r.verified, 'refresh');
+
+  const liveBytes = fs.readFileSync(authPath(ctx));
+  const capBytes = fs.readFileSync(path.join(accountDir(ctx, 'target'), 'auth.json'));
+  assert.strictEqual(Buffer.compare(liveBytes, capBytes), 0, 'live and capture hold identical rotated auth.json');
+  assertPrivateMode(authPath(ctx), 'live auth.json mode 0600');
+  assertPrivateMode(path.join(accountDir(ctx, 'target'), 'auth.json'), 'capture auth.json mode 0600');
+  const parsed = JSON.parse(liveBytes.toString('utf8'));
+  assert.strictEqual(parsed.tokens.refresh_token, 'FAKE-REFRESH-TARGET-NEW');
+  assert.strictEqual(parsed.tokens.access_token, rotatedAccess);
+
+  const meta = JSON.parse(fs.readFileSync(path.join(accountDir(ctx, 'target'), 'meta.json'), 'utf8'));
+  assert.notStrictEqual(meta.refused, true, 'successful refresh clears refused mark');
+
+  const logFile = path.join(ctx.configDir, 'logs', 'keyflip.log');
+  const logText = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
+  const exposed = JSON.stringify(r) + '\n' + JSON.stringify(meta) + '\n' + logText;
+  for (const secret of [
+    'FAKE-REFRESH-LIVE-SECRET',
+    'FAKE-REFRESH-TARGET-OLD',
+    'FAKE-REFRESH-TARGET-NEW',
+    rotatedAccess,
+    rotatedId,
+    incoming.tokens.access_token,
+    sha256(Buffer.from('FAKE-REFRESH-TARGET-NEW')),
+    sha256(Buffer.from('FAKE-REFRESH-TARGET-OLD')),
+  ]) {
+    assert.ok(!exposed.includes(secret), 'no token or hash may appear in result, meta or logs');
+  }
+});
+
+test('switchTo rolls back byte-for-byte (or stays absent) and marks capture refused on 400/401', async function () {
+  for (const [statusCode, body] of [
+    [400, { error: 'invalid_grant', error_description: 'refresh token reused' }],
+    [401, { error: 'invalid_token', error_description: 'token revoked' }],
+  ]) {
+    const ctx = setup();
+    _log.init(ctx.configDir, false);
+    const liveAuth = authFor('live@example.com', { refresh: 'FAKE-REFRESH-PREV-LIVE' });
+    // Custom trailing formatting to assert strict byte-for-byte restore.
+    const liveRaw = Buffer.from(JSON.stringify(liveAuth, null, 4) + '   \n\n', 'utf8');
+    fs.writeFileSync(authPath(ctx), liveRaw, { mode: 0o600 });
+
+    const staleAuth = authFor('stale@example.com', { refresh: 'FAKE-REFRESH-REVOKED-COPY' });
+    writeCapture(ctx, 'stale', staleAuth);
+    const staleRawBefore = fs.readFileSync(path.join(accountDir(ctx, 'stale'), 'auth.json'));
+
+    const fetch = async function () {
+      return {
+        ok: false,
+        status: statusCode,
+        json: async function () {
+          return body;
+        },
+      };
+    };
+
+    let caught = null;
+    try {
+      await switchTo(ctx, 'stale', { running: [], fetch: fetch, now: '2026-12-20T12:00:00.000Z' });
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught, 'must throw on HTTP ' + statusCode);
+    assert.strictEqual(caught.code, 'CODEX_SWITCH_REFUSED');
+    assert.match(caught.message, /new sign-in/i);
+    assert.match(caught.message, /keyflip chatgpt backups restore codex-auth-/);
+    assert.ok(!caught.message.includes('FAKE-REFRESH-REVOKED-COPY'));
+    assert.ok(!caught.message.includes('FAKE-REFRESH-PREV-LIVE'));
+    assert.ok(!caught.message.includes(sha256(Buffer.from('FAKE-REFRESH-REVOKED-COPY'))));
+
+    assert.strictEqual(Buffer.compare(fs.readFileSync(authPath(ctx)), liveRaw), 0, 'live file restored byte-for-byte');
+    assertPrivateMode(authPath(ctx), 'restored live file is 0600');
+    assert.strictEqual(listBackups(ctx).length, 1, 'backup exists for crash recovery');
+    assert.strictEqual(
+      Buffer.compare(fs.readFileSync(path.join(accountDir(ctx, 'stale'), 'auth.json')), staleRawBefore),
+      0,
+      'saved copy is kept untouched',
+    );
+    const meta = JSON.parse(fs.readFileSync(path.join(accountDir(ctx, 'stale'), 'meta.json'), 'utf8'));
+    assert.strictEqual(meta.refused, true, 'saved capture marked refused in meta.json');
+    assert.strictEqual(listCaptures(ctx).find((c) => c.slug === 'stale').refused, true);
+    const logFile = path.join(ctx.configDir, 'logs', 'keyflip.log');
+    const logText = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
+    assert.ok(!logText.includes('codex -> stale'), 'failed switch must not log codex -> stale');
+  }
+
+  // When no live file existed before the switch, rollback leaves it absent.
+  const ctxEmpty = setup();
+  writeCapture(ctxEmpty, 'stale', authFor('stale@example.com', { refresh: 'FAKE-REFRESH-EMPTY-LIVE' }));
+  await assert.rejects(
+    async function () {
+      await switchTo(ctxEmpty, 'stale', {
+        running: [],
+        fetch: async function () {
+          return {
+            ok: false,
+            status: 401,
+            json: async function () {
+              return { error: 'invalid_grant', error_description: 'revoked' };
+            },
+          };
+        },
+      });
+    },
+    function (e) {
+      assert.strictEqual(e.code, 'CODEX_SWITCH_REFUSED');
+      assert.match(e.message, /new sign-in/i);
+      return true;
+    },
+  );
+  assert.strictEqual(fs.existsSync(authPath(ctxEmpty)), false, 'live file stays absent when there was none');
+});
+
+test('switchTo rolls back with retry message on network error, timeout (10s default) or 5xx without marking refused', async function () {
+  assert.strictEqual(codexMod.REFRESH_TIMEOUT_MS, 10000);
+  const cases = [
+    {
+      name: 'network error',
+      fetch: async function () {
+        throw new Error('ECONNREFUSED');
+      },
+      opts: {},
+    },
+    {
+      name: '5xx',
+      fetch: async function () {
+        return {
+          ok: false,
+          status: 503,
+          json: async function () {
+            return { error: 'temporarily_unavailable' };
+          },
+        };
+      },
+      opts: {},
+    },
+    {
+      name: 'timeout honoring signal',
+      fetch: function (_url, init) {
+        return new Promise(function (_resolve, reject) {
+          assert.ok(init && init.signal, 'fetch receives AbortSignal');
+          init.signal.addEventListener('abort', function () {
+            const ae = new Error('aborted');
+            ae.name = 'AbortError';
+            reject(ae);
+          });
+        });
+      },
+      opts: { timeoutMs: 60 },
+    },
+    {
+      name: 'timeout ignoring signal',
+      fetch: function () {
+        return new Promise(function () {
+          /* never resolves */
+        });
+      },
+      opts: { timeoutMs: 60 },
+    },
+  ];
+
+  for (const tc of cases) {
+    const ctx = setup();
+    const liveRaw = Buffer.from(
+      JSON.stringify(authFor('live@example.com', { refresh: 'FAKE-REFRESH-KEEP-TRANSIENT' }), null, 2) + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(authPath(ctx), liveRaw, { mode: 0o600 });
+    writeCapture(ctx, 'b', authFor('b@example.com', { refresh: 'FAKE-REFRESH-TARGET-TRANSIENT' }));
+
+    let caught = null;
+    try {
+      await switchTo(ctx, 'b', Object.assign({ running: [], fetch: tc.fetch }, tc.opts));
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught, tc.name + ' must throw');
+    assert.strictEqual(caught.code, 'CODEX_SWITCH_TRANSIENT', tc.name);
+    assert.match(caught.message, /could not be verified/i, tc.name);
+    assert.match(caught.message, /try again/i, tc.name);
+    assert.doesNotMatch(caught.message, /new sign-in/i, tc.name + ' must differ from refusal message');
+    assert.match(caught.message, /keyflip chatgpt backups restore codex-auth-/, tc.name);
+    assert.ok(!caught.message.includes('FAKE-REFRESH-TARGET-TRANSIENT'));
+    assert.strictEqual(Buffer.compare(fs.readFileSync(authPath(ctx)), liveRaw), 0, tc.name + ' restores live file');
+    const meta = JSON.parse(fs.readFileSync(path.join(accountDir(ctx, 'b'), 'meta.json'), 'utf8'));
+    assert.notStrictEqual(meta.refused, true, tc.name + ' must not mark capture refused');
+  }
+});
+
+test('switchTo handles API-key login as verified:file-only without calling fetch', async function () {
+  const ctx = setup();
+  _log.init(ctx.configDir, false);
+  writeLive(ctx, authFor('live@example.com', { refresh: 'FAKE-REFRESH-OUTGOING-API' }));
+  const apiKeyAuth = {
+    auth_mode: 'apikey',
+    OPENAI_API_KEY: 'FAKE-API-KEY-DIRECT-0001',
+    tokens: null,
+  };
+  writeCapture(ctx, 'apikey-acct', apiKeyAuth);
+  let calls = 0;
+  const r = await switchTo(ctx, 'apikey-acct', {
+    running: [],
+    fetch: async function () {
+      calls += 1;
+      throw new Error('must not refresh an API-key login');
+    },
+  });
+  assert.strictEqual(calls, 0);
+  assert.strictEqual(r.verified, 'file-only');
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(authPath(ctx), 'utf8')), apiKeyAuth);
+  assertPrivateMode(authPath(ctx), 'live apikey auth.json is 0600');
+  const logFile = path.join(ctx.configDir, 'logs', 'keyflip.log');
+  const logText = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
+  assert.ok(!JSON.stringify(r).includes('FAKE-API-KEY-DIRECT-0001'));
+  assert.ok(!logText.includes('FAKE-API-KEY-DIRECT-0001'));
+});
+
+test('MCP keyflip_chatgpt_switch awaits async switchTo for dry_run, refresh success and refusal', async function () {
+  const sw = mcpTool('keyflip_chatgpt_switch');
+  assert.strictEqual(sw.annotations.openWorldHint, true);
+
+  const ctx = setup();
+  ctx.running = [];
+  let calls = 0;
+  const nextAccess = jwt({ exp: Math.floor(new Date('2027-06-01T00:00:00Z').getTime() / 1000) });
+  ctx.fetch = async function () {
+    calls += 1;
+    return {
+      ok: true,
+      status: 200,
+      json: async function () {
+        return { access_token: nextAccess, refresh_token: 'FAKE-REFRESH-MCP-ROTATED' };
+      },
+    };
+  };
+  writeLive(ctx, authFor('live@example.com', { refresh: 'FAKE-REFRESH-MCP-LIVE' }));
+  writeCapture(ctx, 'acct', authFor('acct@example.com', { refresh: 'FAKE-REFRESH-MCP-OLD' }));
+
+  const dry = await sw.run(ctx, { account: 'acct', dry_run: true, confirm: true });
+  assert.strictEqual(dry.switch.dryRun, true);
+  assert.strictEqual(calls, 0);
+
+  const live = await sw.run(ctx, { account: 'acct', confirm: true });
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(live.switch.verified, 'refresh');
+  assert.strictEqual(
+    JSON.parse(fs.readFileSync(authPath(ctx), 'utf8')).tokens.refresh_token,
+    'FAKE-REFRESH-MCP-ROTATED',
+  );
+  assert.ok(!JSON.stringify(live).includes('FAKE-REFRESH-MCP-ROTATED'));
+
+  // Refused switch propagates rejection and restores live file.
+  const beforeFail = fs.readFileSync(authPath(ctx));
+  writeCapture(ctx, 'bad', authFor('bad@example.com', { refresh: 'FAKE-REFRESH-MCP-BAD' }));
+  ctx.fetch = async function () {
+    return {
+      ok: false,
+      status: 401,
+      json: async function () {
+        return { error: 'invalid_grant', error_description: 'revoked' };
+      },
+    };
+  };
+  await assert.rejects(async function () {
+    await sw.run(ctx, { account: 'bad', confirm: true });
+  }, /new sign-in/i);
+  assert.strictEqual(Buffer.compare(fs.readFileSync(authPath(ctx)), beforeFail), 0);
+});
+
+async function runCliInProcess(argv, ctx) {
+  const outChunks = [];
+  const errChunks = [];
+  const origOut = process.stdout.write.bind(process.stdout);
+  const origErr = process.stderr.write.bind(process.stderr);
+  const prevExit = process.exitCode;
+  process.stdout.write = function (c, enc, cb) {
+    if (typeof c === 'string') {
+      outChunks.push(c);
+      if (typeof enc === 'function') enc();
+      else if (typeof cb === 'function') cb();
+      return true;
+    }
+    return origOut(c, enc, cb);
+  };
+  process.stderr.write = function (c, enc, cb) {
+    if (typeof c === 'string') {
+      errChunks.push(c);
+      if (typeof enc === 'function') enc();
+      else if (typeof cb === 'function') cb();
+      return true;
+    }
+    return origErr(c, enc, cb);
+  };
+  process.exitCode = 0;
+  let exitCode;
+  try {
+    await cliMain(argv, ctx);
+    exitCode = process.exitCode || 0;
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+    process.exitCode = prevExit;
+  }
+  return { exitCode: exitCode, stdout: outChunks.join(''), stderr: errChunks.join('') };
+}
+
+test('CLI chatgpt switch awaits switchTo, reports refresh/file-only/dry-run and exits non-zero on refusal/transient', async function () {
+  const ctx = setup();
+  ctx.running = [];
+  writeLive(ctx, authFor('live@example.com', { refresh: 'FAKE-REFRESH-CLI-LIVE' }));
+  writeCapture(ctx, 'good', authFor('good@example.com', { refresh: 'FAKE-REFRESH-CLI-GOOD' }));
+  writeCapture(ctx, 'bad', authFor('bad@example.com', { refresh: 'FAKE-REFRESH-CLI-BAD' }));
+  writeCapture(ctx, 'api', { auth_mode: 'apikey', OPENAI_API_KEY: 'FAKE-API-KEY-CLI-0001', tokens: null });
+
+  // --dry-run writes nothing and calls nothing
+  let fetchCalls = 0;
+  ctx.fetch = async function () {
+    fetchCalls += 1;
+    throw new Error('dry-run must not fetch');
+  };
+  const dry = await runCliInProcess(['chatgpt', 'switch', 'good', '--dry-run', '--json'], ctx);
+  assert.strictEqual(dry.exitCode, 0);
+  assert.strictEqual(fetchCalls, 0);
+  assert.strictEqual(JSON.parse(dry.stdout.trim()).dryRun, true);
+
+  // Refused (401) exits non-zero, restores live, mentions new sign-in and restore command, leaks no secret
+  const liveBefore = fs.readFileSync(authPath(ctx));
+  ctx.fetch = async function () {
+    return {
+      ok: false,
+      status: 401,
+      json: async function () {
+        return { error: 'invalid_grant', error_description: 'revoked' };
+      },
+    };
+  };
+  const refused = await runCliInProcess(['chatgpt', 'switch', 'bad'], ctx);
+  assert.notStrictEqual(refused.exitCode, 0);
+  assert.match(refused.stderr, /new sign-in/i);
+  assert.match(refused.stderr, /keyflip chatgpt backups restore/);
+  assert.ok(!(refused.stdout + refused.stderr).includes('FAKE-REFRESH-CLI-BAD'));
+  assert.strictEqual(Buffer.compare(fs.readFileSync(authPath(ctx)), liveBefore), 0);
+
+  // Transient (503) exits non-zero with retry text
+  ctx.fetch = async function () {
+    return {
+      ok: false,
+      status: 503,
+      json: async function () {
+        return { error: 'server_error' };
+      },
+    };
+  };
+  const trans = await runCliInProcess(['chatgpt', 'switch', 'good'], ctx);
+  assert.notStrictEqual(trans.exitCode, 0);
+  assert.match(trans.stderr, /try again/i);
+  assert.strictEqual(Buffer.compare(fs.readFileSync(authPath(ctx)), liveBefore), 0);
+
+  // Refresh success exits 0 with verified: 'refresh'
+  const nextAccess = jwt({ exp: Math.floor(new Date('2027-07-01T00:00:00Z').getTime() / 1000) });
+  ctx.fetch = async function () {
+    return {
+      ok: true,
+      status: 200,
+      json: async function () {
+        return { access_token: nextAccess, refresh_token: 'FAKE-REFRESH-CLI-GOOD-NEW' };
+      },
+    };
+  };
+  const ok = await runCliInProcess(['chatgpt', 'switch', 'good', '--json'], ctx);
+  assert.strictEqual(ok.exitCode, 0);
+  const okObj = JSON.parse(ok.stdout.trim());
+  assert.strictEqual(okObj.verified, 'refresh');
+  assert.ok(!(ok.stdout + ok.stderr).includes('FAKE-REFRESH-CLI-GOOD-NEW'));
+
+  // API-key exits 0 with verified: 'file-only' and zero fetch calls
+  fetchCalls = 0;
+  ctx.fetch = async function () {
+    fetchCalls += 1;
+    throw new Error('must not fetch apikey');
+  };
+  const apiRes = await runCliInProcess(['chatgpt', 'switch', 'api', '--json'], ctx);
+  assert.strictEqual(apiRes.exitCode, 0);
+  assert.strictEqual(fetchCalls, 0);
+  assert.strictEqual(JSON.parse(apiRes.stdout.trim()).verified, 'file-only');
+  assert.ok(!(apiRes.stdout + apiRes.stderr).includes('FAKE-API-KEY-CLI-0001'));
 });

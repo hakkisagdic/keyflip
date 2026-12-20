@@ -79,16 +79,17 @@ async function realAdapter(ctx, tool, opts) {
   }
   if (tool === 'codex') {
     const codex = await import('./codex.js');
+    const cx = (opts && opts.codex) || {};
     return {
       accounts: () => codex.listCaptures(ctx).map((a) => ({ slug: a.slug, email: a.email })),
       active: () => {
-        const st = codex.status(ctx, {});
+        const st = codex.status(ctx, cx);
         const email = st && st.live && st.live.email;
         const a = codex.listCaptures(ctx).filter((x) => email && x.email === email)[0];
         return a ? a.slug : null;
       },
-      busy: () => codex.runningProcesses(ctx, { run: undefined }) || [],
-      switchTo: (slug) => codex.switchTo(ctx, slug, {}),
+      busy: () => codex.runningProcesses(ctx, cx) || [],
+      switchTo: async (slug) => await codex.switchTo(ctx, slug, cx),
     };
   }
   if (tool === 'qoder') {
