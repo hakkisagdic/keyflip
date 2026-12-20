@@ -2,6 +2,7 @@
 // All fake credentials are constructed at runtime so no secret-shaped literal sits in the source.
 import test from 'node:test';
 import assert from 'node:assert';
+import crypto from 'node:crypto';
 import * as secretscan from '../src/secretscan.js';
 
 // Built at runtime so secret scanners do not match these fixtures.
@@ -322,5 +323,52 @@ test('redactLines takes linear time on 60,000 blanks, tabs and carriage returns'
     const text = ch.repeat(60000);
     const ms = bestMs(() => secretscan.redactLines(text));
     assert.ok(ms < 1000, JSON.stringify(ch) + ' x 60000 took ' + ms.toFixed(0) + ' ms');
+  }
+});
+
+// FAB-4806, fourth review: a shape rule that stops in the middle of a token leaves the rest of it, and the marker it puts
+// there hides that rest from the assignment rule. Every value is random at run time.
+test('a token is masked to its end, also with - and _ inside it', () => {
+  const b64url = (n) => crypto.randomBytes(n).toString('base64url');
+  const alnum = (n) => crypto.randomBytes(n).toString('hex').slice(0, n);
+  for (let i = 0; i < 200; i++) {
+    const rest = '_' + b64url(30) + '-' + b64url(9);
+    const tokens = {
+      'sk-proj': 'sk-proj-' + b64url(30) + rest,
+      'sk-svcacct': 'sk-svcacct-' + b64url(30) + rest,
+      'sk-test': 'sk-test-' + b64url(30) + rest,
+      sk: 'sk-' + alnum(24) + rest,
+      rk: 'rk_live_' + alnum(24) + rest,
+      ghp: 'ghp_' + alnum(36) + rest,
+      hf: 'hf_' + alnum(34) + rest,
+      npm: 'npm_' + alnum(36) + rest,
+      aiza: 'AIza' + alnum(35) + rest,
+      xoxb: 'xoxb-' + alnum(24) + rest,
+      dop: 'dop_v1_' + crypto.randomBytes(32).toString('hex') + rest,
+      akia: 'AKIA' + alnum(16).toUpperCase() + rest,
+      asia: 'ASIA' + alnum(16).toUpperCase() + rest,
+    };
+    for (const [name, token] of Object.entries(tokens)) {
+      for (const [pre, post] of [
+        ['key = "', '"'],
+        ['api_key=', ''],
+        ['saw ', ' in the log'],
+        ['{"o":"line\\n', '\\nnext"}'],
+      ]) {
+        if (name === 'hf' && pre.endsWith('\\n')) continue; // this rule needs a word boundary
+        const r = secretscan.maskSecrets(pre + token + post).text;
+        assert.strictEqual(r, pre + secretscan.SECRET_MARKER + post, name + ' after ' + pre);
+      }
+    }
+  }
+});
+
+test('words that only contain sk- are no token', () => {
+  for (const t of [
+    'task-test-runner-for-the-whole-suite',
+    'disk-live-migration-of-a-volume',
+    'risk-proj-overview-2026-q4-final',
+  ]) {
+    assert.deepStrictEqual(secretscan.scanLabeled(t), [], t);
   }
 });

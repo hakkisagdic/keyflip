@@ -526,3 +526,93 @@ test('a key cut at any point: no clean chunk keeps a run of 8 or more body chara
   assert.strictEqual(leaks.length, 0, 'leaky chunks: ' + JSON.stringify(leaks.slice(0, 5)));
   assert.ok(secs < 5, N + ' keys took ' + secs.toFixed(2) + ' s');
 });
+
+// ---- found by the fourth review ------------------------------------------------------------------
+
+const MARK = secretscan.SECRET_MARKER;
+const shortPiece = () =>
+  crypto
+    .randomBytes(48)
+    .toString('base64')
+    .slice(0, 4 + crypto.randomInt(12));
+const manyLines = () =>
+  crypto
+    .randomBytes(400)
+    .toString('base64')
+    .match(/.{1,64}/g) || [];
+
+test('a BEGIN line plus a short first body line and a newline loses the piece, plain and in JSON', () => {
+  for (let i = 0; i < 200; i++) {
+    const p = shortPiece();
+    const head = pem('BEGIN');
+    const cases = [
+      [head + '\n' + p + '\n', MARK + '\n'],
+      [head + '\r\n' + p + '\r\n', MARK + '\r\n'],
+      [head + '\n' + p + '\nthen prose here', MARK + '\nthen prose here'],
+      [json({ k: head + '\n' + p }), json({ k: MARK })],
+      [json({ k: head + '\n' + p + '\n' }), json({ k: MARK + '\n' })],
+      [json({ k: head + '\n' + p, next: 1 }), json({ k: MARK, next: 1 })],
+      [json([head, p]), '["' + MARK + '"]'],
+      [json({ a: json({ k: head + '\n' + p }) }), json({ a: json({ k: MARK }) })],
+    ];
+    for (const [t, want] of cases) {
+      assert.strictEqual(secretscan.maskSecrets(t).text, want);
+      assert.strictEqual(maskEmbed(t).text, want);
+    }
+  }
+});
+
+test('a short first body line does not stop the walk: the full lines after it are masked too', () => {
+  const lines = manyLines();
+  const t = pem('BEGIN') + '\n' + shortPiece() + '\n' + lines.join('\n') + '\nthen prose here';
+  assert.strictEqual(secretscan.maskSecrets(t).text, MARK + '\nthen prose here');
+});
+
+test('an END line whose only body piece is a short JSON array entry loses the piece', () => {
+  for (let i = 0; i < 200; i++) {
+    const out = secretscan.maskSecrets(json([shortPiece(), pem('END')])).text;
+    assert.strictEqual(out, '["' + MARK + '"]');
+  }
+});
+
+test('a header line keeps what follows it when that is no body: an object key, prose, a list at a chunk start', () => {
+  const t = json({ a: pem('BEGIN'), name: 'x y', port: 1 });
+  assert.strictEqual(secretscan.maskSecrets(t).text, json({ a: MARK, name: 'x y', port: 1 }));
+  // Dashes at a chunk's edge are the rest of a header line only when a real body line stands next to them.
+  for (const s of ['- item\n- other\n', '---\nname: demo\n---\n', '-----\nSummary\n', '["word", "other"]\n-']) {
+    assert.strictEqual(maskEmbed(s).text, s);
+  }
+});
+
+test('body lines joined by an escaped carriage return alone are masked, and refused as a middle chunk', () => {
+  for (let i = 0; i < 200; i++) {
+    const lines = manyLines();
+    const wraps = [(s) => json({ k: s }), (s) => json({ a: json({ k: s }) })];
+    for (const wrap of wraps) {
+      const head = wrap([pem('BEGIN')].concat(lines).join('\r'));
+      const tail = wrap(lines.concat([pem('END')]).join('\r'));
+      const middle = wrap(lines.join('\r'));
+      assert.strictEqual(secretscan.maskSecrets(head).text, wrap(MARK));
+      assert.deepStrictEqual(survivors(secretscan.maskSecrets(tail).text, lines), []);
+      assert.strictEqual(convscrub.residualCheck(middle, { remote: true }).clean, false);
+    }
+  }
+});
+
+test('many escaped carriage returns and short lines after headers take linear time', () => {
+  const piece = crypto.randomBytes(48).toString('base64');
+  const inputs = [
+    pem('BEGIN') + (piece + '\\r').repeat(8000) + pem('END').slice(0, 9),
+    (piece + '\\r').repeat(8000) + pem('END'),
+    (pem('BEGIN') + '\nabcd\n').repeat(12000),
+    '\\r'.repeat(250000) + pem('END'),
+    'sk-proj-'.repeat(64000),
+  ];
+  for (const t of inputs) {
+    const ms = bestMs(() => {
+      secretscan.maskSecrets(t);
+      secretscan.hasBase64BodyRun(t);
+    });
+    assert.ok(ms < 1500, t.length + ' characters took ' + ms.toFixed(0) + ' ms');
+  }
+});

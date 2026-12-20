@@ -28,7 +28,7 @@
 const REDACTED = '«keyflip_redacted»';
 const SECRET_MARKER = '[REDACTED:secret]';
 /** @type {number} */
-const PATTERN_VERSION = 5; // Bump whenever SECRET_PATTERNS changes.
+const PATTERN_VERSION = 6; // Bump whenever SECRET_PATTERNS changes.
 
 /**
  * Build a case-insensitive regex fragment using character classes so callers that compile
@@ -165,7 +165,7 @@ const GENERIC_API_KEY_RE = new RegExp(
 // ---- PEM fragments (FAB-4806) -------------------------------------------------------------------
 // A private key can be cut by a chunk boundary, so one chunk holds only the BEGIN header plus the first body lines, and
 // another only the last body lines plus the END line. The body then appears in the forms transcripts and tool output
-// give it: real newlines, escaped newlines (\n, \r\n, and nested JSON escapes of them), lines flattened to spaces,
+// give it: real newlines, escaped newlines (\n, \r\n, \r, and nested JSON escapes of them), lines flattened to spaces,
 // indented, quoted (`> `), diff (`+`, `-`, ` `), commented (`#`, `//`, ` * `), numbered (`  2\t`, `2:`, `2|`, `  2→`),
 // grep output (`file:2:`) and string-concatenated lines. Everything here is a single linear walk: find the header lines,
 // then walk over body pieces within PEM_WINDOW characters; nothing rescans text it already walked.
@@ -175,7 +175,8 @@ const PEM_HEADER_RE = /-----(BEGIN|END) (?:[A-Z0-9]+ ){0,4}PRIVATE KEY-----/g;
 // A line ends at a newline, real or escaped, or where one quoted string is joined to the next (`"a" + "b"`, `"a", "b"`).
 const PEM_QUOTE = '\\\\{0,8}["\'`]';
 const PEM_JOIN = PEM_QUOTE + '[ \\t]{0,16}[,+.][ \\t]{0,16}(?=' + PEM_QUOTE + ')';
-const PEM_SEP = '(?:\\\\{1,8}r)?\\\\{1,8}n|\\r?\\n|\\r|' + PEM_JOIN;
+const PEM_ESC_NL = '(?:\\\\{1,8}r)?\\\\{1,8}n|\\\\{1,8}r'; // \n, \r\n, or \r alone
+const PEM_SEP = PEM_ESC_NL + '|\\r?\\n|\\r|' + PEM_JOIN;
 const PEM_JOIN_BACK_RE = /\\{0,8}["'`][ \t]{0,16}[,+.][ \t]{0,16}(\\{0,8}["'`])$/;
 // One base64 character; some JSON writers escape the slash.
 const PEM_B64 = '(?:[A-Za-z0-9+/]|\\\\{1,8}/)';
@@ -215,6 +216,7 @@ const PEM_LAST_RE = new RegExp(
 const PEM_FIRST_RE = new RegExp(
   '(?:[>(\\[{"\'`](' + PEM_B64 + '{1,76}={0,2})|[ \\t](' + PEM_MIXED + '={0,2}))' + PEM_SUFFIX,
 );
+const PEM_OBJECT_KEY_RE = new RegExp(PEM_QUOTE + '[ \\t]{0,16}:', 'y'); // `name": `, never a body piece
 const PEM_MIXED_WORD_RE = /[0-9+/=]|[a-z][A-Z]/;
 // Three body lines in a row on one line, with other text around them.
 const PEM_SPACED_RUN_RE = new RegExp(
@@ -356,7 +358,7 @@ function pemTrimEnd(t, lo, end) {
   return end;
 }
 
-const PEM_ESC_SEP_RE = new RegExp('(?:\\\\{1,8}r)?\\\\{1,8}n|' + PEM_JOIN, 'y');
+const PEM_ESC_SEP_RE = new RegExp(PEM_ESC_NL + '|' + PEM_JOIN, 'y');
 
 /**
  * First line separator (real or escaped newline, or two joined strings) at or after `pos` and before `limit`.
@@ -396,14 +398,15 @@ function pemPrevSep(t, end, lo) {
       if (j >= lo && t.charCodeAt(j) === 13) j--;
     } else if (c === 13) {
       j = i - 1;
-    } else if (c === 110 && i > lo && t.charCodeAt(i - 1) === 92) {
+    } else if ((c === 110 || c === 114) && i > lo && t.charCodeAt(i - 1) === 92) {
+      // an escaped \n, \r\n or \r
       j = i - 1;
       let k = 0;
       while (j >= lo && t.charCodeAt(j) === 92 && k < 8) {
         j--;
         k++;
       }
-      if (j > lo && t.charCodeAt(j) === 114 && t.charCodeAt(j - 1) === 92) {
+      if (c === 110 && j > lo && t.charCodeAt(j) === 114 && t.charCodeAt(j - 1) === 92) {
         j--;
         k = 0;
         while (j >= lo && t.charCodeAt(j) === 92 && k < 8) {
@@ -447,7 +450,8 @@ function pemSpans(text, edge) {
 /**
  * The walk behind pemSpans, from header lines found already.
  * @param {string} text - Input text.
- * @param {{ start: number, end: number, begin: boolean }[]} heads - Header lines in text order.
+ * @param {{ start: number, end: number, begin: boolean, weak?: boolean }[]} heads - Header lines in text order; `weak`: only
+ *   dashes are left of the header, so a short piece next to it is taken for a word.
  * @param {'BEGIN' | 'END' | 'BLOCK'} edge - Which fragment kind to find.
  * @returns {{ start: number, end: number }[]}
  */
@@ -473,7 +477,8 @@ function pemWalk(text, heads, edge) {
     if (edge === 'BEGIN') {
       const limit = Math.min(x.end + PEM_WINDOW, k + 1 < heads.length ? heads[k + 1].start : text.length, text.length);
       let pos = x.end;
-      let big = false;
+      let big = false; // a full body line was seen
+      let short = false; // a short first line was seen
       for (;;) {
         const sep = pemNextSep(text, pos, limit);
         const segEnd = sep ? sep.idx : limit;
@@ -484,16 +489,19 @@ function pemWalk(text, heads, edge) {
           const c = pemClassify(s);
           if (!c) {
             const at = pemPrefixEnd(s);
-            const lead = matchAt(PEM_LEAD_RE, s, at) || (big ? matchAt(PEM_LAST_RE, s, at) : null);
-            if (lead) end = pos + at + lead[0].length;
+            const last = big || !(short || x.weak);
+            const lead = matchAt(PEM_LEAD_RE, s, at) || (last ? matchAt(PEM_LAST_RE, s, at) : null);
+            if (lead && !matchAt(PEM_OBJECT_KEY_RE, s, at + lead[0].length)) end = pos + at + lead[0].length;
             break;
           }
           if (c.piece) {
-            // A short first line is a word of other text, unless the text was cut right there.
-            if (c.len < 16 && !big && segEnd < text.length) break;
+            const small = (c.len || 0) < 16;
+            // One short line right after the header is a cut body line, and full lines can follow it. A second one is text.
+            if (small && !big && (short || (x.weak && segEnd < text.length))) break;
             end = pos + (c.end || 0);
-            if (c.len < 16) break; // a short last line closes the key
-            big = true;
+            if (small && big) break; // a short last line closes the key
+            if (small) short = true;
+            else big = true;
           }
         }
         if (!sep) break;
@@ -509,7 +517,7 @@ function pemWalk(text, heads, edge) {
           const at = pemTrailStart(text, seg.start, segEnd);
           if (at >= 0) {
             start = at;
-          } else if (start < x.start) {
+          } else if (start < x.start || !x.weak) {
             const from = Math.max(seg.start, segEnd - 160);
             const m = PEM_FIRST_RE.exec(text.slice(from, segEnd));
             if (m) start = from + m.index + 1;
@@ -540,13 +548,13 @@ function pemCutSpans(text) {
   const spans = [];
   const a = PEM_CUT_START_RE.exec(text);
   if (a && PEM_KINDS.some((k) => ('-----BEGIN ' + k + 'PRIVATE KEY-----').endsWith(a[0]))) {
-    const sp = pemWalk(text, [{ start: 0, end: a[0].length, begin: true }], 'BEGIN')[0];
+    const sp = pemWalk(text, [{ start: 0, end: a[0].length, begin: true, weak: a[0].length <= 5 }], 'BEGIN')[0];
     if (sp && sp.end > a[0].length) spans.push(sp);
   }
   const b = PEM_CUT_END_RE.exec(text.slice(-64));
   if (b && PEM_KINDS.some((k) => ('-----END ' + k + 'PRIVATE KEY-----').startsWith(b[0]))) {
     const at = text.length - b[0].length;
-    const sp = pemWalk(text, [{ start: at, end: text.length, begin: false }], 'END')[0];
+    const sp = pemWalk(text, [{ start: at, end: text.length, begin: false, weak: b[0].length <= 5 }], 'END')[0];
     if (sp && sp.start < at && (!spans.length || sp.start >= spans[0].end)) spans.push(sp);
   }
   return spans;
@@ -646,20 +654,25 @@ const SECRET_PATTERNS = [
       return pemSpans(text, 'END');
     },
   },
+  // A token rule takes every token character that follows its shape (`[A-Za-z0-9_-]*`): a rest left behind is a piece of the
+  // secret, and the marker before it keeps generic-api-key from seeing it.
   { label: 'anthropic-api-key', re: /sk-ant-[A-Za-z0-9_-]{16,}/ }, // Anthropic API key (incl. sk-ant-api03-…, admin)
-  { label: 'openai-style-key', re: /sk-(?:proj|live|test)?-?[A-Za-z0-9]{20,}/ }, // OpenAI / Stripe-ish sk- keys
-  { label: 'stripe-restricted-key', re: /rk_(?:live|test)_[A-Za-z0-9]{16,}/ }, // Stripe restricted key
-  { label: 'aws-access-key-id', re: /AKIA[0-9A-Z]{16}/ }, // AWS access key id
-  { label: 'aws-temp-access-key-id', re: /ASIA[0-9A-Z]{16}/ }, // AWS temp access key id
-  { label: 'github-token', re: /gh[pousr]_[A-Za-z0-9]{30,}/ }, // GitHub token (ghp_/gho_/ghu_/ghs_/ghr_)
+  {
+    label: 'openai-style-key',
+    re: /(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))sk-(?:proj|svcacct|admin|live|test)-[A-Za-z0-9_-]{20,}|sk-(?:proj|live|test)?-?[A-Za-z0-9]{20,}[A-Za-z0-9_-]*/,
+  }, // OpenAI / Stripe-ish sk- keys
+  { label: 'stripe-restricted-key', re: /rk_(?:live|test)_[A-Za-z0-9]{16,}[A-Za-z0-9_-]*/ }, // Stripe restricted key
+  { label: 'aws-access-key-id', re: /AKIA[0-9A-Z]{16}[A-Za-z0-9_-]*/ }, // AWS access key id
+  { label: 'aws-temp-access-key-id', re: /ASIA[0-9A-Z]{16}[A-Za-z0-9_-]*/ }, // AWS temp access key id
+  { label: 'github-token', re: /gh[pousr]_[A-Za-z0-9]{30,}[A-Za-z0-9_-]*/ }, // GitHub token (ghp_/gho_/ghu_/ghs_/ghr_)
   { label: 'github-fine-grained-pat', re: /github_pat_[A-Za-z0-9_]{40,}/ }, // GitHub fine-grained PAT
   { label: 'gitlab-pat', re: /glpat-[A-Za-z0-9_-]{18,}/ }, // GitLab PAT
-  { label: 'google-api-key', re: /AIza[0-9A-Za-z_-]{35}/ }, // Google API key
+  { label: 'google-api-key', re: /AIza[0-9A-Za-z_-]{35}[A-Za-z0-9_-]*/ }, // Google API key
   { label: 'google-oauth-token', re: /ya29\.[0-9A-Za-z_-]{20,}/ }, // Google OAuth access token
-  { label: 'slack-token', re: /xox[baprs]-[0-9A-Za-z-]{10,}/ }, // Slack token
-  { label: 'npm-token', re: /npm_[A-Za-z0-9]{36}/ }, // npm token
-  { label: 'digitalocean-token', re: /dop_v1_[a-f0-9]{64}/ }, // DigitalOcean token
-  { label: 'huggingface-access-token', re: /\bhf_[A-Za-z0-9]{30,}/ }, // Hugging Face access token
+  { label: 'slack-token', re: /xox[baprs]-[0-9A-Za-z-]{10,}[A-Za-z0-9_-]*/ }, // Slack token
+  { label: 'npm-token', re: /npm_[A-Za-z0-9]{36}[A-Za-z0-9_-]*/ }, // npm token
+  { label: 'digitalocean-token', re: /dop_v1_[a-f0-9]{64}[A-Za-z0-9_-]*/ }, // DigitalOcean token
+  { label: 'huggingface-access-token', re: /\bhf_[A-Za-z0-9]{30,}[A-Za-z0-9_-]*/ }, // Hugging Face access token
   { label: 'keysmith-api-key', re: /\bks_[A-Za-z0-9_-]{20,}/ }, // keysmith API key
   { label: 'sourcegraph-access-token', re: /\bsgp_[A-Za-z0-9_-]{20,}/ }, // Sourcegraph token (prefix required)
   { label: 'cloudflare-origin-ca-key', re: /\bv1\.0-[0-9a-fA-F]{24,}-[0-9a-fA-F]{100,}\b/ }, // Cloudflare Origin CA key
