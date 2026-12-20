@@ -11,7 +11,7 @@ import fs from 'fs';
 import path from 'path';
 import { run as defaultRun } from './exec.js';
 import { atomicWrite } from './fsutil.js';
-import { registerSecret, redact } from './redact.js';
+import { registerSecret, redact, REDACTED } from './redact.js';
 import KeychainStore, { SECURITY } from './stores/keychain.js';
 import { ensureHelper } from './kiro.js';
 import { active as guardActive } from './spawnguard.js';
@@ -30,6 +30,7 @@ const HOLD_PREFIX = 'kiro-api-hold:';
 const OWNED_PREFIX = 'keyflip:kiro-apikey:';
 const OWNED_ACCOUNT = 'kiro-apikey';
 const DEFAULT_TIMEOUT_S = 60;
+const DETAIL_MAX = 400;
 
 function err(message, code) {
   const e = /** @type {any} */ (new Error(message));
@@ -245,9 +246,44 @@ function classify(r) {
   if (r.timedOut) return 'timeout';
   if (r.error && r.error.code === 'ENOENT') return 'cli missing';
   if (r.code === 0) return 'ok';
+  if (/overage_request_limit_exceeded|overage|quota/.test(text)) return 'quota exhausted';
   if (/not eligible|plan|subscription|upgrade|entitle/.test(text)) return 'plan not eligible';
   if (/invalid|unauthor|forbidden|reject|denied|expired|\b40[13]\b/.test(text)) return 'rejected';
   return 'failed';
+}
+
+function maskRequestIds(text) {
+  if (typeof text !== 'string' || !text) return text;
+  let s = text;
+  s = s.replace(
+    /(["']?(?:(?:x-amz[n]?|aws)[-_])?request[-_\s]?id\\?["']?\s*[:=]\s*(?:Some\()?\s*\\?["'])([^"'\r\n\\]+)(\\?["'])/gi,
+    '$1' + REDACTED + '$3',
+  );
+  s = s.replace(
+    /(\b(?:(?:x-amz[n]?|aws)[-_])?request[-_\s]?id\s*[:=]\s*)(?!\[REDACTED\])(?!\\?["'])(?!Some\()([^\s"',;)}\]\r\n]+)/gi,
+    '$1' + REDACTED,
+  );
+  return s;
+}
+
+function tailDetail(text, maxLen) {
+  const lim = maxLen || DETAIL_MAX;
+  const trimmed = String(text || '').trim();
+  if (!trimmed || trimmed.length <= lim) return trimmed;
+  const lines = trimmed.split(/\r?\n/);
+  const kept = [];
+  let len = 0;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    const add = kept.length ? line.length + 1 : line.length;
+    if (len + add > lim) {
+      if (!kept.length) return line.slice(-lim).trim();
+      break;
+    }
+    kept.unshift(line);
+    len += add;
+  }
+  return kept.join('\n').trim();
 }
 
 function cleanEnv(base, key) {
@@ -299,14 +335,14 @@ function testKey(ctx, account, opts, d) {
     { timeoutMs: timeoutS * 1000, env: cleanEnv(deps.env || process.env, value) },
   );
   const cat = classify(r);
-  const out = redact(String((r.stdout || '') + '\n' + (r.stderr || '')));
+  const out = maskRequestIds(redact(String((r.stdout || '') + '\n' + (r.stderr || ''))));
   const cm = /^.*\bcredits?\b.*$/im.exec(out);
   return {
     account: account,
     pass: cat === 'ok',
     category: cat === 'ok' ? 'ok' : cat,
     credits: cm ? cm[0].trim().slice(0, 200) : null,
-    detail: cat === 'ok' ? '' : out.trim().slice(0, 300),
+    detail: cat === 'ok' ? '' : tailDetail(out),
   };
 }
 
