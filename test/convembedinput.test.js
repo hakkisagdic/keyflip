@@ -13,6 +13,7 @@ import { fileURLToPath } from 'url';
 import { makeCtx, slow } from './helpers.js';
 import * as config from '../src/config.js';
 import * as convindex from '../src/convindex.js';
+import * as embed from '../src/embed.js';
 import * as pii from '../src/pii.js';
 import * as secretscan from '../src/secretscan.js';
 
@@ -1063,3 +1064,14 @@ test(
     assert.strictEqual(JSON.parse(run('--json')).gitleaks.findings, undefined);
   },
 );
+
+// FAB-5248: a lone surrogate (half an emoji, left by a cut at EMBED_MAX_CHARS or already in the source)
+// makes the server's tokenizer raise TypeError: HTTP 500 for the whole batch, and the conversation is skipped.
+test('FAB-5248 no text reaches the embedding endpoint with half a character', async function () {
+  const seen = [];
+  const texts = ['cut \ud83d', '\ude00 tail', 'whole \ud83d\ude00 ğüş', ''];
+  const vecs = await embed.embed(texts, { url: 'http://127.0.0.1:9/api/embed', model: 'm', post: makeStubPost(seen) });
+  assert.equal(vecs.length, texts.length);
+  assert.deepEqual(seen[0].input, ['cut \ufffd', '\ufffd tail', 'whole \ud83d\ude00 ğüş', '']);
+  assert.equal(texts[0], 'cut \ud83d', "the caller's own text is not changed");
+});

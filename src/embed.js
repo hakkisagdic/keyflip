@@ -77,7 +77,9 @@ async function embed(texts, opts) {
   const url = opts.url || defaultUrl();
   const model = opts.model || defaultModel();
   const post = opts.post || postJson;
-  const body = { model: model, input: texts };
+  // Half a surrogate pair is no text to a tokenizer (TypeError, HTTP 500 for the whole batch): U+FFFD takes its place.
+  const input = texts.map((t) => (typeof t === 'string' ? t.toWellFormed() : t));
+  const body = { model: model, input: input };
   if (typeof opts.dimensions === 'number' && opts.dimensions > 0) body.dimensions = opts.dimensions;
   if (typeof opts.instruction === 'string' && opts.instruction.length > 0) body.instruction = opts.instruction;
   const res = await post(url, body, opts.timeoutMs || 30000);
