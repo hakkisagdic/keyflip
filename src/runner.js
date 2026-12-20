@@ -34,6 +34,7 @@ import * as selfbin from './selfbin.js';
 import * as _keyflipd from './keyflipd.js';
 import * as _config from './config.js';
 import * as _notify from './notify.js';
+import * as _lockfile from './lockfile.js';
 import { pidAlive } from './pid.js';
 
 const TOOLS = ['claude', 'claude-desktop', 'kiro', 'agy', 'qoder', 'cursor', 'codex', 'chatgpt', 'script', 'other'];
@@ -268,42 +269,72 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-// Read-modify-write under a tiny per-job lock: the runner (exit) and a CLI (stop, critical) can touch
-// the same record. A lock older than 10 s is a crashed writer's and is broken, so waiting 12 s always
-// ends with the lock unless a live writer keeps renewing it.
-function updateJob(ctx, id, fn) {
-  const lockDir = jobFile(ctx, id) + '.lock';
-  let held = false;
-  for (let i = 0; i < 1200 && !held; i++) {
+const JOB_LOCK_OLD_MS = 10000;
+const JOB_LOCK_POLLS = 1200;
+const JOB_LOCK_POLL_MS = 10;
+
+// The process number in a lock this old may belong to another program by now: with many short jobs the numbers come
+// round within minutes. A process that started after the lock was written is not its owner. Unknown means no.
+function lockPidReused(cur) {
+  if (!Number.isFinite(cur.at)) return false;
+  const ageSec = etimeSec(runPs(['-o', 'etime=', '-p', String(cur.pid)]));
+  return Number.isFinite(ageSec) && Date.now() - ageSec * 1000 > cur.at + 5000;
+}
+
+// A keyflip from before FAB-5248 locks with a folder of the same name. It carries no owner, so its age is all there
+// is to judge it by, as that version does. Only a folder goes: rmdir refuses the lock file of this version.
+function breakOldLockFolder(lock) {
+  try {
+    const st = fs.statSync(lock);
+    if (st.isDirectory() && Date.now() - st.mtimeMs > JOB_LOCK_OLD_MS) fs.rmdirSync(lock);
+  } catch {
+    /* gone, or already replaced by a live lock */
+  }
+}
+
+// Take the lock or give up after about 12 s. Polls are counted, not time, so a Mac that slept does not give up at
+// once. The lock of a running process is never broken, however old it looks: its owner may have slept or be starved.
+function takeJobLock(lock, text) {
+  let judged = null; // ps is asked once per lock met
+  const isLive = function (cur) {
+    if (!pidAlive(cur.pid)) return false;
+    if (!(Date.now() - cur.at > JOB_LOCK_OLD_MS)) return true;
+    if (!judged || judged.token !== cur.token) judged = { token: cur.token, reused: lockPidReused(cur) };
+    return !judged.reused;
+  };
+  for (let i = 0; i < JOB_LOCK_POLLS; i++) {
     try {
-      fs.mkdirSync(lockDir);
-      held = true;
+      const claim = _lockfile.claimLockFile(lock, text, isLive);
+      if (claim.acquired) return true;
+      if (!claim.holder) breakOldLockFolder(lock);
     } catch (e) {
       if (e && e.code === 'ENOENT') {
-        fs.mkdirSync(path.dirname(lockDir), { recursive: true });
+        fs.mkdirSync(path.dirname(lock), { recursive: true });
         continue;
       }
-      try {
-        if (Date.now() - fs.statSync(lockDir).mtimeMs > 10000) fs.rmdirSync(lockDir);
-      } catch {
-        /* raced with its owner */
-      }
-      sleepSync(10);
     }
+    sleepSync(JOB_LOCK_POLL_MS);
   }
-  if (!held) throw new Error('job ' + id + ' is busy (its record lock is held); try again');
+  return false;
+}
+
+// Read-modify-write under a tiny per-job lock: the runner (exit) and a CLI (stop, critical) can touch
+// the same record.
+function updateJob(ctx, id, fn) {
+  const lock = jobFile(ctx, id) + '.lock';
+  const token = process.pid + '-' + crypto.randomBytes(8).toString('hex');
+  const text = JSON.stringify({ pid: process.pid, at: Date.now(), token: token });
+  if (!takeJobLock(lock, text)) throw new Error('job ' + id + ' is busy (its record lock is held); try again');
   try {
     const rec = readJobLive(ctx, id);
     if (!rec) return null;
     const next = fn(rec) || rec;
     return writeJob(ctx, next);
   } finally {
-    if (held) {
-      try {
-        fs.rmdirSync(lockDir);
-      } catch {
-        /* ignore */
-      }
+    try {
+      _lockfile.removeLockFile(lock, text);
+    } catch {
+      /* the next writer takes it over once this process is gone */
     }
   }
 }
@@ -3729,6 +3760,7 @@ function uninstall(ctx, opts) {
 }
 
 export {
+  updateJob as _updateJob,
   WRAPPER_SHELL,
   WRAPPER_SCRIPT,
   wrapperArgv,
