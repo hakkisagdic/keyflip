@@ -18,6 +18,7 @@
 //                     recall and migrate both carry.
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { run } from './exec.js';
 import * as vcs from './vcs.js';
 import * as secretpaths from './secretpaths.js';
@@ -326,9 +327,23 @@ function applyScrub(ctx, leaks, opts) {
   const plan = planScrub(ctx, leaks, opts);
   if (plan.mode !== 'filter-repo') return { ok: false, reason: plan.blockers[0], plan: plan };
   // 1. The escape hatch FIRST. A bundle failure must not be survivable-by-ignoring: without it a
-  //    rewrite is irreversible, so refuse rather than proceed.
-  const b = gitx(ctx, ['bundle', 'create', plan.bundle, '--all'], undefined, opts.run);
-  if (!b || b.code !== 0 || !fs.existsSync(plan.bundle))
+  //    rewrite is irreversible, so refuse rather than proceed. Write to a sibling temp file,
+  //    verify it, then claim the target name (or next numeric suffix) atomically with linkSync.
+  const bundleDir = path.dirname(plan.bundle);
+  const tmpBundle = path.join(
+    bundleDir,
+    '.keyflip-history-backup-' + process.pid + '-' + crypto.randomBytes(6).toString('hex') + '.tmp',
+  );
+  const dropTmp = function () {
+    try {
+      fs.rmSync(tmpBundle, { force: true });
+    } catch {
+      /* ignore */
+    }
+  };
+  const b = gitx(ctx, ['bundle', 'create', tmpBundle, '--all'], undefined, opts.run);
+  if (!b || b.code !== 0 || !fs.existsSync(tmpBundle)) {
+    dropTmp();
     return {
       ok: false,
       reason:
@@ -336,15 +351,17 @@ function applyScrub(ctx, leaks, opts) {
         String((b && b.stderr) || 'git bundle failed') +
         ') — refusing to rewrite without a backup',
     };
+  }
   try {
-    fs.chmodSync(plan.bundle, 0o600);
+    fs.chmodSync(tmpBundle, 0o600);
   } catch {
     /* best-effort: the bundle is already outside the repo */
   }
   // 1b. A backup that cannot be read back is not a backup. Prove it before destroying the original.
   try {
-    const v = gitx(ctx, ['bundle', 'verify', plan.bundle], undefined, opts.run);
-    if (!v || v.code !== 0)
+    const v = gitx(ctx, ['bundle', 'verify', tmpBundle], undefined, opts.run);
+    if (!v || v.code !== 0) {
+      dropTmp();
       return {
         ok: false,
         reason:
@@ -352,9 +369,38 @@ function applyScrub(ctx, leaks, opts) {
           String((v && v.stderr) || 'git bundle verify failed') +
           ') — refusing to rewrite history against a backup we cannot read back',
       };
+    }
   } catch (e) {
+    dropTmp();
     return { ok: false, reason: 'could not verify the history bundle (' + String((e && e.message) || e) + ')' };
   }
+  // 1c. Claim plan.bundle (or <stem>.<n>.bundle on EEXIST) without overwriting an existing backup.
+  const ext = '.bundle';
+  const stem = plan.bundle.endsWith(ext) ? plan.bundle.slice(0, -ext.length) : plan.bundle;
+  let bundlePath;
+  try {
+    for (let n = 0; ; n++) {
+      const candidate = n === 0 ? stem + ext : stem + '.' + n + ext;
+      try {
+        fs.linkSync(tmpBundle, candidate);
+        bundlePath = candidate;
+        break;
+      } catch (e) {
+        if (e && e.code === 'EEXIST') continue;
+        throw e;
+      }
+    }
+  } catch (e) {
+    dropTmp();
+    return {
+      ok: false,
+      reason:
+        'could not place the history bundle (' +
+        String((e && e.message) || e) +
+        ') — refusing to rewrite without a backup',
+    };
+  }
+  dropTmp();
   // 2. Drop the leaked paths from every commit.
   const args = ['filter-repo', '--invert-paths', '--force'];
   plan.paths.forEach(function (p) {
@@ -365,13 +411,13 @@ function applyScrub(ctx, leaks, opts) {
     return {
       ok: false,
       reason: 'git-filter-repo failed: ' + String((r && (r.stderr || r.code)) || 'error'),
-      bundle: plan.bundle,
-      restored: 'the repo is untouched; the backup is at ' + plan.bundle,
+      bundle: bundlePath,
+      restored: 'the repo is untouched; the backup is at ' + bundlePath,
     };
   // 3. filter-repo leaves the objects loose until gc; the old blobs must actually leave the disk.
   gitx(ctx, ['reflog', 'expire', '--all', '--expire=now'], undefined, opts.run);
   gitx(ctx, ['gc', '--prune=now'], undefined, opts.run);
-  return { ok: true, removed: plan.paths, bundle: plan.bundle };
+  return { ok: true, removed: plan.paths, bundle: bundlePath };
 }
 
 /**

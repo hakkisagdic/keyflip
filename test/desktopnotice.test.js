@@ -279,3 +279,45 @@ test('installHook rotates old settings backups to Trash (keeps 3) and lets young
     assert.strictEqual(fs.readdirSync(bdir).length, 4);
   });
 });
+
+test('installHook with a frozen clock writes two distinct settings backups without overwriting', async function () {
+  await withTempCtx(
+    async function (ctx) {
+      fs.mkdirSync(path.dirname(ctx.claudeSettingsPath), { recursive: true });
+      const firstRaw = JSON.stringify({ model: 'opus', rev: 1 }, null, 2) + '\n';
+      fs.writeFileSync(ctx.claudeSettingsPath, firstRaw, { mode: 0o600 });
+
+      const r1 = desktopnotice.installHook(ctx, {
+        command: 'keyflip hook desktop-notice --marker keyflip-desktop-notice',
+      });
+      assert.strictEqual(r1.ok, true);
+      assert.ok(r1.backup && fs.existsSync(r1.backup));
+
+      const secondRaw = JSON.stringify({ model: 'sonnet', rev: 2 }, null, 2) + '\n';
+      fs.writeFileSync(ctx.claudeSettingsPath, secondRaw, { mode: 0o600 });
+
+      const r2 = desktopnotice.installHook(ctx, {
+        command: 'keyflip hook desktop-notice --marker keyflip-desktop-notice',
+      });
+      assert.strictEqual(r2.ok, true);
+      assert.ok(r2.backup && fs.existsSync(r2.backup));
+      assert.notStrictEqual(r2.backup, r1.backup, 'second settings backup must not overwrite the first');
+
+      const bdir = path.join(ctx.configDir, 'backups');
+      const backups = fs
+        .readdirSync(bdir)
+        .filter(function (n) {
+          return n.indexOf('claude-settings-2026-01-01T00-00-00-000Z') === 0 && n.endsWith('.json');
+        })
+        .sort();
+      assert.strictEqual(backups.length, 2);
+      assert.strictEqual(fs.readFileSync(r1.backup, 'utf8'), firstRaw, 'first settings backup stays intact');
+      assert.strictEqual(fs.readFileSync(r2.backup, 'utf8'), secondRaw, 'second settings backup recorded');
+    },
+    {
+      now: function () {
+        return '2026-01-01T00:00:00.000Z';
+      },
+    },
+  );
+});

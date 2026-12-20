@@ -10,6 +10,7 @@ import cp from 'child_process';
 import * as leakscan from '../src/leakscan.js';
 import * as memory from '../src/memory.js';
 import * as secretpaths from '../src/secretpaths.js';
+import { run as execRun } from '../src/exec.js';
 import { makeCtx } from './helpers.js';
 
 const HAS_GIT = (function () {
@@ -309,4 +310,49 @@ test('an empty keepsake store audits clean instead of throwing', function () {
   assert.deepStrictEqual(a.leaks, []);
   const s = leakscan.keepsakeScrub(ctx, memory);
   assert.strictEqual(s.redacted, 0);
+});
+
+test('applyScrub with a frozen clock keeps two distinct history bundles intact', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = mkrepo();
+  write(ctx, 'notes.md', 'key: sk-FAKE-LEAKSCAN-0001\n');
+  commitAll(ctx.configDir, 'first commit');
+
+  const leaks = [{ file: 'notes.md', trackedNow: false, confidence: 'high', kinds: ['anthropic-api-key'] }];
+  const fixedNow = function () {
+    return '2026-01-01T00:00:00.000Z';
+  };
+  const runner = function (cmd, args, input, opts) {
+    if (cmd === 'git' && args.indexOf('filter-repo') !== -1) {
+      return { code: 0, stdout: 'ok', stderr: '' };
+    }
+    return execRun(cmd, args, input, opts);
+  };
+
+  const r1 = leakscan.applyScrub(ctx, leaks, { run: runner, now: fixedNow });
+  assert.strictEqual(r1.ok, true, r1.reason);
+  assert.ok(r1.bundle && fs.existsSync(r1.bundle), 'first bundle created');
+  if (process.platform !== 'win32') assert.strictEqual(fs.statSync(r1.bundle).mode & 0o777, 0o600, 'first bundle 0600');
+  const bytes1 = fs.readFileSync(r1.bundle);
+
+  // Advance repo history so the second bundle has distinct content.
+  write(ctx, 'second.txt', 'state-after-second-commit\n');
+  commitAll(ctx.configDir, 'second commit');
+
+  const r2 = leakscan.applyScrub(ctx, leaks, { run: runner, now: fixedNow });
+  assert.strictEqual(r2.ok, true, r2.reason);
+  assert.ok(r2.bundle && fs.existsSync(r2.bundle), 'second bundle created');
+  assert.notStrictEqual(r2.bundle, r1.bundle, 'same-ms scrub must not overwrite the first bundle');
+  if (process.platform !== 'win32')
+    assert.strictEqual(fs.statSync(r2.bundle).mode & 0o777, 0o600, 'second bundle 0600');
+
+  assert.strictEqual(path.basename(r1.bundle), 'keyflip-history-backup-2026-01-01T00-00-00-000Z.bundle');
+  assert.strictEqual(path.basename(r2.bundle), 'keyflip-history-backup-2026-01-01T00-00-00-000Z.1.bundle');
+  assert.ok(fs.readFileSync(r1.bundle).equals(bytes1), 'first bundle bytes stay intact');
+  assert.strictEqual(fs.readFileSync(r2.bundle).equals(bytes1), false, 'second bundle reflects updated repo state');
+
+  const leftovers = fs.readdirSync(path.dirname(ctx.configDir)).filter(function (f) {
+    return f.endsWith('.tmp');
+  });
+  assert.deepStrictEqual(leftovers, [], 'no temp bundle file left behind');
 });

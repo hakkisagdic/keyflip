@@ -377,9 +377,12 @@ test('clisurfaces: droid, amp, and kilocode capture, switch between two accounts
     assert.match(det.note, new RegExp('switchable: keyflip ' + c.id), c.id);
     assert.doesNotMatch(JSON.stringify(det), /SECRET/, c.id + ' detect no secret');
 
-    assert.throws(function () {
-      surface.switch(ctx, c.id, 'acct-a');
-    }, new RegExp('keyflip ' + c.id + ' switch'));
+    assert.throws(
+      function () {
+        surface.switch(ctx, c.id, 'acct-a');
+      },
+      new RegExp('keyflip ' + c.id + ' switch'),
+    );
   });
 });
 
@@ -471,4 +474,78 @@ test('K4: gemini and codex expose switchVia, numeric capture counts, and surface
   assert.strictEqual(cliGemini.captures, 2);
   assert.strictEqual(cliCodex.switchVia, 'keyflip chatgpt');
   assert.strictEqual(cliCodex.captures, 1);
+});
+
+test('clisurfaces: same-millisecond switchTo backups do not overwrite each other and preserve order', function () {
+  const fixedTs = '2026-01-01T00:00:00.000Z';
+  const stamp = '2026-01-01T00-00-00-000Z';
+  const ctx = makeCtx({
+    now: function () {
+      return fixedTs;
+    },
+  });
+
+  write(
+    ctx,
+    '.grok/settings.json',
+    JSON.stringify({ apiKey: 'sk-FAKE-GROK-ALICE', email: 'alice@x.ai', userId: 'u-alice' }),
+  );
+  clisurfaces.capture(ctx, 'grok', { name: 'alice' });
+  write(ctx, '.grok/settings.json', JSON.stringify({ apiKey: 'sk-FAKE-GROK-BOB', email: 'bob@x.ai', userId: 'u-bob' }));
+  clisurfaces.capture(ctx, 'grok', { name: 'bob' });
+
+  const live1 = JSON.stringify({ apiKey: 'sk-FAKE-GROK-LIVE-1', email: 'live1@x.ai', userId: 'u-live-1' });
+  write(ctx, '.grok/settings.json', live1);
+  const sw1 = clisurfaces.switchTo(ctx, 'grok', 'alice', {});
+  assert.strictEqual(sw1.switched, true);
+  assert.ok(sw1.backup);
+
+  const live2 = JSON.stringify({ apiKey: 'sk-FAKE-GROK-LIVE-2', email: 'live2@x.ai', userId: 'u-live-2' });
+  write(ctx, '.grok/settings.json', live2);
+  const sw2 = clisurfaces.switchTo(ctx, 'grok', 'bob', {});
+  assert.strictEqual(sw2.switched, true);
+  assert.ok(sw2.backup);
+  assert.notStrictEqual(sw2.backup, sw1.backup, 'same-ms backups must land on distinct files');
+
+  const bdir = clisurfaces.backupsDir(ctx, 'grok');
+  assert.strictEqual(path.basename(sw1.backup), stamp + '.settings.json');
+  assert.strictEqual(path.basename(sw2.backup), stamp + '.1.settings.json');
+  assert.strictEqual(fs.readFileSync(sw1.backup, 'utf8'), live1, 'first backup content intact');
+  assert.strictEqual(fs.readFileSync(sw2.backup, 'utf8'), live2, 'second backup content intact');
+
+  const listed = clisurfaces.listBackups(ctx, 'grok');
+  assert.strictEqual(listed.length, 2);
+  assert.strictEqual(listed[0].file, stamp + '.1.settings.json', 'newest suffixed backup sorts first');
+  assert.strictEqual(listed[1].file, stamp + '.settings.json', 'unsuffixed older backup sorts second');
+
+  // 10 more same-ms switches -> 12 total attempts; retention keeps newest 10 (.2 .. .11) and drops unsuffixed + .1.
+  for (let i = 3; i <= 12; i++) {
+    const target = i % 2 === 1 ? 'alice' : 'bob';
+    write(
+      ctx,
+      '.grok/settings.json',
+      JSON.stringify({ apiKey: 'sk-FAKE-GROK-LIVE-' + i, email: 'live' + i + '@x.ai', userId: 'u-live-' + i }),
+    );
+    clisurfaces.switchTo(ctx, 'grok', target, {});
+  }
+
+  const remaining = fs.readdirSync(bdir).filter(function (f) {
+    return f.endsWith('.settings.json');
+  });
+  assert.strictEqual(remaining.length, 10, 'retention caps backups at 10');
+  assert.strictEqual(
+    fs.existsSync(path.join(bdir, stamp + '.settings.json')),
+    false,
+    'oldest unsuffixed backup pruned',
+  );
+  assert.strictEqual(
+    fs.existsSync(path.join(bdir, stamp + '.1.settings.json')),
+    false,
+    'second-oldest .1 backup pruned',
+  );
+
+  const afterPrune = clisurfaces.listBackups(ctx, 'grok');
+  assert.strictEqual(afterPrune.length, 10);
+  assert.strictEqual(afterPrune[0].file, stamp + '.11.settings.json', 'newest (.11) is first after numeric sort');
+  assert.strictEqual(afterPrune[9].file, stamp + '.2.settings.json', 'oldest surviving (.2) is last');
 });
