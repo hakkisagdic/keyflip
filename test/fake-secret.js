@@ -14,9 +14,7 @@ export function randomBase64Url(n) {
   assertPositiveInt(n, 'n');
   let out = '';
   while (out.length < n) {
-    out += crypto
-      .randomBytes(Math.ceil((n * 3) / 4) + 3)
-      .toString('base64url');
+    out += crypto.randomBytes(Math.ceil((n * 3) / 4) + 3).toString('base64url');
   }
   return out.slice(0, n);
 }
@@ -25,10 +23,7 @@ export function randomAlnum(n) {
   assertPositiveInt(n, 'n');
   let out = '';
   while (out.length < n) {
-    out += crypto
-      .randomBytes(Math.max(n, 16))
-      .toString('base64url')
-      .replace(/[-_]/g, '');
+    out += crypto.randomBytes(Math.max(n, 16)).toString('base64url').replace(/[-_]/g, '');
   }
   return out.slice(0, n);
 }

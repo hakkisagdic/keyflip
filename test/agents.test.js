@@ -301,10 +301,7 @@ test('bundle: --agent-config opts in; applyBundle merges redacted config on targ
   // Group A: secret redaction (random value per run)
   const key = randomToken('sk-proj-', 28);
   const src = ctxM();
-  seedCursorMcp(
-    src,
-    JSON.stringify({ mcpServers: { r: { env: { OPENAI_API_KEY: key } } } }),
-  );
+  seedCursorMcp(src, JSON.stringify({ mcpServers: { r: { env: { OPENAI_API_KEY: key } } } }));
   const built = migrate.buildBundle(src, {
     agentConfig: true,
     noAccounts: true,
@@ -362,11 +359,7 @@ test('mergeAgentConfig honors an intentional secret-carry (redacted:false) but r
     },
   ]);
   const landed2 = fs.readFileSync(path.join(dst2.home, '.cursor', 'mcp.json'), 'utf8');
-  assert.strictEqual(
-    secretscan.scanText(landed2).length,
-    0,
-    'default entry re-redacted',
-  );
+  assert.strictEqual(secretscan.scanText(landed2).length, 0, 'default entry re-redacted');
   assert.strictEqual(landed2.indexOf(stripKey), -1, 'default entry raw key gone');
 });
 
@@ -384,10 +377,7 @@ test('bundle: --agent-config-secrets carries real keys; default redacts', functi
     noMemory: true,
     noConfig: true,
   });
-  assert.ok(
-    JSON.stringify(withKeys.bundle.agentConfig).indexOf(key) !== -1,
-    'opt-in carries the key',
-  );
+  assert.ok(JSON.stringify(withKeys.bundle.agentConfig).indexOf(key) !== -1, 'opt-in carries the key');
   const redacted = migrate.buildBundle(src, {
     agentConfig: true,
     noAccounts: true,
@@ -405,10 +395,7 @@ test('config-tier: Copilot config (JSON) is collected + redacted', function () {
   const ctx = makeCtx();
   const dir = path.join(ctx.home, '.copilot');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(
-    path.join(dir, 'config.json'),
-    JSON.stringify({ github: { token: token }, model: 'gpt-4o' }),
-  );
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ github: { token: token }, model: 'gpt-4o' }));
   assert.ok(agents.presentAgentConfig(ctx).indexOf('copilot') !== -1);
   const got = agents.collectAgentConfig(ctx, { only: ['copilot'] });
   assert.ok(got.length >= 1 && got[0].redactions >= 1);
@@ -427,10 +414,7 @@ test('config-tier: opencode (JSON) + aider (YAML) config are detected + redacted
     path.join(ctx.home, '.config', 'opencode', 'opencode.json'),
     JSON.stringify({ apiKey: apiKey, model: 'x' }),
   );
-  fs.writeFileSync(
-    path.join(ctx.home, '.aider.conf.yml'),
-    'openai-api-key: ' + openaiKey + '\nmodel: gpt-4o\n',
-  );
+  fs.writeFileSync(path.join(ctx.home, '.aider.conf.yml'), 'openai-api-key: ' + openaiKey + '\nmodel: gpt-4o\n');
   const present = agents.presentAgentConfig(ctx);
   assert.ok(present.indexOf('opencode') !== -1 && present.indexOf('aider') !== -1);
   const cfg = agents.collectAgentConfig(ctx, { only: ['opencode', 'aider'] });

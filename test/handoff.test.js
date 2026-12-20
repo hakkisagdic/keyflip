@@ -161,10 +161,7 @@ test('SECURITY: secrets that slipped into the package are redacted out of the pr
 test('SECURITY: env carries NAMES only — never a value, even if a value field is present', function () {
   // Group B: whole FAKE literal (collectEnv drops e.value structurally, not by secret shape)
   const fakeValue = 'sk-FAKE-0000';
-  const md = handoff.continuePrompt(
-    { env: [{ name: 'STRIPE_SECRET', value: fakeValue, description: 'billing' }] },
-    {},
-  );
+  const md = handoff.continuePrompt({ env: [{ name: 'STRIPE_SECRET', value: fakeValue, description: 'billing' }] }, {});
   assert.ok(md.indexOf('STRIPE_SECRET') !== -1, 'name kept');
   assert.strictEqual(md.indexOf(fakeValue), -1, 'value never emitted');
 });

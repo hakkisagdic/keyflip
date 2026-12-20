@@ -113,7 +113,8 @@ function scanForForbiddenAssembly(text, fileLabel, opts) {
   if (typeof text !== 'string') {
     throw new TypeError('text must be a string');
   }
-  const rules = opts && opts.forbidBufferFrom ? FORBIDDEN_ASSEMBLY_RULES.concat([BUFFER_FROM_RULE]) : FORBIDDEN_ASSEMBLY_RULES;
+  const rules =
+    opts && opts.forbidBufferFrom ? FORBIDDEN_ASSEMBLY_RULES.concat([BUFFER_FROM_RULE]) : FORBIDDEN_ASSEMBLY_RULES;
   const hits = [];
   for (const r of rules) {
     const re = new RegExp(r.re.source, 'g');
@@ -206,10 +207,7 @@ test('self-test: reports an unmarked runtime token, multi-line ssh-keygen PEM, a
 });
 
 test('self-test: scanForForbiddenAssembly catches char-range, .repeat, split pieces, and Buffer.from', function () {
-  assert.strictEqual(
-    scanForForbiddenAssembly('String.fromCharCode(65)', 'self-test')[0].label,
-    'char-range-alphabet',
-  );
+  assert.strictEqual(scanForForbiddenAssembly('String.fromCharCode(65)', 'self-test')[0].label, 'char-range-alphabet');
   assert.strictEqual(
     scanForForbiddenAssembly("const x = 'sk-ant-' + 'A'.repeat(48);", 'self-test')[0].label,
     'repeat-secret-assembly',
