@@ -137,12 +137,15 @@ function identityFromAuth(auth) {
   const acAuth = access['https://api.openai.com/auth'] || {};
   const exp = Number(access.exp) || Number(id.exp) || 0;
   return {
-    email: normalizeEmail(id.email),
-    name: safeStr(id.name),
-    accountId: safeStr(tokens.account_id) || safeStr(acAuth.chatgpt_account_id) || safeStr(idAuth.chatgpt_account_id),
-    plan: safeStr(acAuth.chatgpt_plan_type) || safeStr(idAuth.chatgpt_plan_type),
-    userId: safeStr(acAuth.chatgpt_user_id) || safeStr(idAuth.chatgpt_user_id),
-    authMode: safeStr(auth.auth_mode),
+    email: normalizeEmail(safeSecretFreeStr(id.email, auth, 320)),
+    name: safeSecretFreeStr(id.name, auth),
+    accountId:
+      safeSecretFreeStr(tokens.account_id, auth) ||
+      safeSecretFreeStr(acAuth.chatgpt_account_id, auth) ||
+      safeSecretFreeStr(idAuth.chatgpt_account_id, auth),
+    plan: safeSecretFreeStr(acAuth.chatgpt_plan_type, auth) || safeSecretFreeStr(idAuth.chatgpt_plan_type, auth),
+    userId: safeSecretFreeStr(acAuth.chatgpt_user_id, auth) || safeSecretFreeStr(idAuth.chatgpt_user_id, auth),
+    authMode: safeSecretFreeStr(auth.auth_mode, auth),
     expiresAt: exp ? new Date(exp * 1000).toISOString() : null,
     hasRefreshToken: typeof tokens.refresh_token === 'string' && !!tokens.refresh_token,
     hasApiKey: typeof auth.OPENAI_API_KEY === 'string' && !!auth.OPENAI_API_KEY,
@@ -239,16 +242,34 @@ function needsRefresh(auth, opts) {
 }
 
 function secretStrings(auth) {
-  const out = [];
-  if (!auth || typeof auth !== 'object') return out;
-  if (typeof auth.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY) out.push(auth.OPENAI_API_KEY);
+  const seen = new Set();
+  if (!auth || typeof auth !== 'object') return [];
+  const add = function (v) {
+    if (typeof v !== 'string' || !v) return;
+    seen.add(v);
+    try {
+      const enc = encodeURIComponent(v);
+      if (enc && enc !== v) seen.add(enc);
+    } catch {
+      /* malformed surrogate */
+    }
+    try {
+      const formEnc = new URLSearchParams([['x', v]]).toString().slice(2);
+      if (formEnc && formEnc !== v) seen.add(formEnc);
+    } catch {
+      /* ignore */
+    }
+  };
+  add(auth.OPENAI_API_KEY);
   const t = auth.tokens && typeof auth.tokens === 'object' ? auth.tokens : null;
   if (t) {
-    if (typeof t.refresh_token === 'string' && t.refresh_token) out.push(t.refresh_token);
-    if (typeof t.access_token === 'string' && t.access_token) out.push(t.access_token);
-    if (typeof t.id_token === 'string' && t.id_token) out.push(t.id_token);
+    add(t.refresh_token);
+    add(t.access_token);
+    add(t.id_token);
   }
-  return out;
+  return Array.from(seen).sort(function (a, b) {
+    return b.length - a.length;
+  });
 }
 
 function stripSecrets(text, auth) {
@@ -259,6 +280,24 @@ function stripSecrets(text, auth) {
   return s;
 }
 
+function safeSecretFreeStr(v, auth, max) {
+  if (typeof v !== 'string') return null;
+  const cleaned = stripSecrets(v, auth).replace(CTRL, '').trim();
+  if (!cleaned) return null;
+  return stripSecrets(cleaned, auth).slice(0, max || 200);
+}
+
+function rawErrorText(e) {
+  if (e && typeof e.message === 'string') return e.message;
+  if (typeof e === 'string') return e;
+  if (e == null || (typeof e === 'object' && e.toString === Object.prototype.toString)) return '';
+  try {
+    return String(e);
+  } catch {
+    return '';
+  }
+}
+
 function extractRefreshError(payload, auth) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { combined: '', detail: '' };
@@ -267,17 +306,15 @@ function extractRefreshError(payload, auth) {
   let message = '';
   const e = payload.error;
   if (typeof e === 'string') {
-    code = safeStr(stripSecrets(e, auth), 200) || '';
+    code = safeSecretFreeStr(e, auth, 200) || '';
   } else if (e && typeof e === 'object' && !Array.isArray(e)) {
     const rawCode =
       typeof e.code === 'string' && e.code.trim() ? e.code : typeof e.type === 'string' && e.type.trim() ? e.type : '';
-    if (rawCode) code = safeStr(stripSecrets(rawCode, auth), 200) || '';
-    if (typeof e.message === 'string') message = safeStr(stripSecrets(e.message, auth), 400) || '';
+    if (rawCode) code = safeSecretFreeStr(rawCode, auth, 200) || '';
+    if (typeof e.message === 'string') message = safeSecretFreeStr(e.message, auth, 400) || '';
   }
   const desc =
-    typeof payload.error_description === 'string'
-      ? safeStr(stripSecrets(payload.error_description, auth), 400) || ''
-      : '';
+    typeof payload.error_description === 'string' ? safeSecretFreeStr(payload.error_description, auth, 400) || '' : '';
   if (!message && desc) {
     message = desc;
   } else if (message && desc && desc !== message) {
@@ -286,7 +323,7 @@ function extractRefreshError(payload, auth) {
   const parts = [];
   if (code) parts.push(code);
   if (message && message !== code) parts.push(message);
-  const detail = safeStr(parts.join(': '), 200) || '';
+  const detail = safeSecretFreeStr(parts.join(': '), auth, 200) || '';
   const combined = (code + ' ' + message).toLowerCase();
   return { combined: combined, detail: detail };
 }
@@ -363,7 +400,7 @@ async function refreshAuth(opts) {
       te.httpStatus = null;
       throw te;
     }
-    const msg = stripSecrets(safeStr(e && e.message ? e.message : String(e), 200) || 'network error', auth);
+    const msg = safeSecretFreeStr(rawErrorText(e), auth, 200) || 'network error';
     const ne = err('token refresh request failed: ' + msg, 'CODEX_REFRESH_TRANSIENT');
     ne.transient = true;
     ne.refused = false;
@@ -696,7 +733,7 @@ function capture(ctx, opts) {
   }
   // The stored bytes are the live file, so its accountId wins. opts.accountId
   // fills in when the file itself carries none (switchTo passes the live one).
-  const accountId = id.accountId || safeStr(opts.accountId) || null;
+  const accountId = id.accountId || safeSecretFreeStr(opts.accountId, live.auth) || null;
   const slug = slugFor(ctx, opts.name, email, accountId);
   const dir = accountDir(ctx, slug);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

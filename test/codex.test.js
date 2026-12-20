@@ -1895,7 +1895,7 @@ test('refreshAuth and switchTo handle object payload.error with HTTP 403, empty 
 
   // 4. Secret embedded inside error object message is redacted
   {
-    const leakFixture = crypto.randomUUID();
+    const leakFixture = 'FAKE-REFRESH-ERR-OBJ-LEAK';
     const ctx = setup();
     const p = writeLive(ctx, authFor('a@example.com', { refresh: leakFixture }));
     await assert.rejects(
@@ -1918,6 +1918,260 @@ test('refreshAuth and switchTo handle object payload.error with HTTP 403, empty 
         assert.ok(e.message.includes('refresh_token_reused'));
         assert.ok(e.message.includes('[redacted]'));
         assert.ok(!e.message.includes(leakFixture));
+        return true;
+      },
+    );
+  }
+});
+
+function assertNoTokenChunk(text, token, chunkLen) {
+  assert.ok(token.length >= chunkLen, 'fixture token must be at least ' + chunkLen + ' chars');
+  for (let i = 0; i <= token.length - chunkLen; i++) {
+    const piece = token.slice(i, i + chunkLen);
+    assert.ok(!text.includes(piece), 'output must not contain token chunk: ' + piece);
+  }
+}
+
+test('refreshAuth strips secrets before truncating network errors, handles empty messages, and guards edge cases', async function () {
+  // 1. Refresh token crossing the 200-character cut in a fetch network error
+  {
+    const refreshToken = 'FAKE-REFRESH-CUT-BOUNDARY-TOKEN-99';
+    const ctx = setup();
+    const p = writeLive(ctx, authFor('a@example.com', { refresh: refreshToken }));
+    const padding = 'x'.repeat(188) + ' ';
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            throw new Error(padding + refreshToken + ' tail');
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_TRANSIENT');
+        assert.strictEqual(e.transient, true);
+        assert.strictEqual(e.refused, false);
+        assert.ok(e.message.length <= 'token refresh request failed: '.length + 200);
+        assertNoTokenChunk(e.message, refreshToken, 8);
+        return true;
+      },
+    );
+  }
+
+  // 2. Access token crossing the 200-character cut in a fetch network error
+  {
+    const auth = authFor('a@example.com', { refresh: 'FAKE-REFRESH-ACCESS-CUT' });
+    const accessToken = auth.tokens.access_token;
+    const ctx = setup();
+    const p = writeLive(ctx, auth);
+    const padding = 'x'.repeat(188) + ' ';
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            throw new Error(padding + accessToken + ' tail');
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_TRANSIENT');
+        assertNoTokenChunk(e.message, accessToken, 8);
+        return true;
+      },
+    );
+  }
+
+  // 3. Errors without a usable message still report "network error"
+  {
+    const ctx = setup();
+    const p = writeLive(ctx, authFor('a@example.com', { refresh: 'FAKE-REFRESH-EMPTY-ERR-MSG' }));
+    const emptyThrows = [new Error(), new Error(''), new Error('   \r\n\t  '), { message: '' }, {}, '', null];
+    for (const thrown of emptyThrows) {
+      await assert.rejects(
+        function () {
+          return refreshAuth({
+            authPath: p,
+            fetch: async function () {
+              throw thrown;
+            },
+          });
+        },
+        function (e) {
+          assert.strictEqual(e.code, 'CODEX_REFRESH_TRANSIENT');
+          assert.strictEqual(e.message, 'token refresh request failed: network error');
+          return true;
+        },
+      );
+    }
+  }
+
+  // 4. Control character (line break) inside refresh token crossing char 200
+  {
+    const refreshToken = 'FAKE-REFRESH-CTRL-SPLIT-TOKEN-77';
+    const ctx = setup();
+    const p = writeLive(ctx, authFor('a@example.com', { refresh: refreshToken }));
+    const padding = 'x'.repeat(188) + ' ';
+    const splitWithNewline = refreshToken.slice(0, 10) + '\n' + refreshToken.slice(10);
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            throw new Error(padding + splitWithNewline + ' tail');
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_TRANSIENT');
+        assertNoTokenChunk(e.message, refreshToken, 8);
+        return true;
+      },
+    );
+  }
+
+  // 5. URL-encoded token with special characters crossing char 200
+  {
+    const specialToken = 'FAKE-RT+SLASH/EQ=99';
+    const encoded = encodeURIComponent(specialToken);
+    const ctx = setup();
+    const p = writeLive(ctx, authFor('a@example.com', { refresh: specialToken }));
+    const padding = 'x'.repeat(188) + ' ';
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            throw new Error(padding + encoded + ' tail');
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_TRANSIENT');
+        assertNoTokenChunk(e.message, encoded, 8);
+        assertNoTokenChunk(e.message, specialToken, 8);
+        return true;
+      },
+    );
+  }
+
+  // 6. Repeated token and 30,000-character error message
+  {
+    const refreshToken = 'FAKE-REFRESH-REPEAT-LONG-MSG-55';
+    const ctx = setup();
+    const p = writeLive(ctx, authFor('a@example.com', { refresh: refreshToken }));
+    const longMsg = 'a=' + refreshToken + ' ' + 'x'.repeat(30000) + refreshToken;
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            throw new Error(longMsg);
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_TRANSIENT');
+        assert.ok(e.message.length <= 'token refresh request failed: '.length + 200);
+        assertNoTokenChunk(e.message, refreshToken, 8);
+        return true;
+      },
+    );
+  }
+
+  // 7. extractRefreshError strips control-char-split token before truncating
+  {
+    const refreshToken = 'FAKE-REFRESH-DESC-CTRL-SPLIT-44';
+    const ctx = setup();
+    const p = writeLive(ctx, authFor('a@example.com', { refresh: refreshToken }));
+    const splitDesc =
+      'x'.repeat(188) + ' ' + refreshToken.slice(0, 10) + '\n' + refreshToken.slice(10) + ' ' + 'y'.repeat(250);
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            return {
+              ok: false,
+              status: 400,
+              json: async function () {
+                return { error: 'invalid_grant', error_description: splitDesc };
+              },
+            };
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_REFUSED');
+        assertNoTokenChunk(e.message, refreshToken, 8);
+        return true;
+      },
+    );
+  }
+
+  // 8. identityFromAuth strips secrets embedded in claims crossing char 200
+  {
+    const refreshToken = 'FAKE-REFRESH-CLAIM-EMBEDDED-33';
+    const exp = Math.floor(Date.now() / 1000) + 5 * 86400;
+    const idToken = jwt({
+      email: 'a@example.com',
+      name: 'x'.repeat(188) + ' ' + refreshToken + ' tail',
+      exp: exp,
+    });
+    const auth = {
+      auth_mode: 'chatgpt',
+      OPENAI_API_KEY: null,
+      tokens: {
+        id_token: idToken,
+        access_token: jwt({ exp: exp }),
+        refresh_token: refreshToken,
+        account_id: 'acct-claim',
+      },
+    };
+    const id = identityFromAuth(auth);
+    assertNoTokenChunk(id.name || '', refreshToken, 8);
+  }
+
+  // 9. Timeout and empty/null JSON response stay transient failures
+  {
+    const ctx = setup();
+    const p = writeLive(ctx, authFor('a@example.com', { refresh: 'FAKE-REFRESH-TIMEOUT-NULL' }));
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          timeoutMs: 20,
+          fetch: function () {
+            return new Promise(function () {
+              /* never resolves */
+            });
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_TRANSIENT');
+        assert.strictEqual(e.timedOut, true);
+        return true;
+      },
+    );
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            return {
+              ok: true,
+              status: 200,
+              json: async function () {
+                return null;
+              },
+            };
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_TRANSIENT');
         return true;
       },
     );
