@@ -173,7 +173,7 @@ keyflip usage --history       # per-account usage trend + failover events
 keyflip usage --providers     # usage/limits across OTHER AI tools on this machine (Codex/Gemini/Cursor/Copilot/OpenRouter + Claude, and EVREN and other OpenAI-compatible sources from the x-ratelimit-* headers keysmith records) — the CodexBar-style monitor
 keyflip quota [--json]        # unified quota table across Claude, Antigravity pools, API credits (whole numbers), and local providers (used shown first)
 keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   # record a UI or manual quota reading
-keyflip pools [--json]        # EVERY quota pool in one reading (Claude 5h/weekly/Fable, agy, Kiro, Codex, keysmith caps, Qoder, API credits): used first, then left, expiry, "will expire unused"
+keyflip pools [--json]        # EVERY quota pool in one reading (Claude 5h/weekly/Fable, agy, Kiro, Codex, Command Code, keysmith caps, Qoder, API credits): used first, then left, expiry, "will expire unused"
 keyflip pools record --source api --account A --pool P --unit usd --left 68.24 --expires ISO | --no-expiry   # a hand-read figure (exact cents)
 keyflip pools watch           # one agent pass: read all, keep history, raise/close the pool exceptions (the refresh daemon runs it hourly)
 keyflip exceptions [--open] [--json]   # exception log for agents (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
@@ -1903,11 +1903,12 @@ loop and not an outside harness: [docs/agent-harness.md](docs/agent-harness.md).
 
 Agents ask keyflip for quota, not the admin: MCP tool **`keyflip_pools`** (or `keyflip pools --json`) returns
 every pool in one reading: the saved Claude accounts (5h, weekly, Fable), the Antigravity (agy) groups and
-credits, Kiro credits, Codex, the keysmith gateway spend caps (Console API keys, the failover key, TokenRouter,
-DeepSeek, Kilo), Qoder credits and the API credits somebody read by hand (`keyflip pools record`, exact cents
-and an expiry date). Every row shows **used first, then what is left**; credits show their exact number and
-expiry; Qoder shows no expiry. Pools that end within 7 days with more than 30 % unused are listed under
-`willExpireUnused`, soonest first. It only measures: nothing is stopped, throttled or switched.
+credits, Kiro credits, Codex, Command Code monthly credits and weekly/five-hour windows, the keysmith gateway
+spend caps (Console API keys, the failover key, TokenRouter, DeepSeek, Kilo), Qoder credits and the API credits
+somebody read by hand (`keyflip pools record`, exact cents and an expiry date). Every row shows **used first,
+then what is left**; credits show their exact number and expiry; Qoder shows no expiry. Pools that end within
+7 days with more than 30 % unused are listed under `willExpireUnused`, soonest first. It only measures:
+nothing is stopped, throttled or switched.
 
 keyflip's own agent runs the pass: the refresh daemon (`com.keyflip.refresh`, every 15 minutes) calls the pool
 watch at most once an hour, appends a line to `pools-history.jsonl` and raises (or closes) three exceptions in
