@@ -368,10 +368,14 @@ test('middle chunk: three body lines inside JSON, array and joined forms are ref
 });
 
 test('embedding input: file-like, dash-split and UUID values after a key name are masked', () => {
+  // The rule, like gitleaks, starts at an entropy of 3.5; about one UUID in 23 is below it.
+  let uuid;
+  do uuid = crypto.randomUUID();
+  while (secretscan.shannonEntropy(uuid) < 3.5);
   for (const value of [
     ['k3jx9q', 'wz7bt2', 'mfake4.js'].join(''),
     ['q7xk2', 'm9wz4', 'bt3fk', 'j8rv1'].join('-'),
-    crypto.randomUUID(),
+    uuid,
   ]) {
     for (const t of [
       'key = ' + value,
@@ -852,4 +856,137 @@ test('many file prefixes, quotes and short lines around headers take linear time
     });
     assert.ok(ms < 1500, t.length + ' characters took ' + ms.toFixed(0) + ' ms');
   }
+});
+
+// ---- grep -n, -A and -B around a cut header --------------------------------------------------------
+
+// The line prefixes grep writes. `at`: the line holds the match, so its separator is `:` also when the others have `-`.
+const GREP_FORMS = {
+  'N:': (n) => n + ':',
+  'N-': (n) => n + '-',
+  'file:N:': (n) => 'conf/a.pem:' + n + ':',
+  'file-N-': (n) => 'conf/a.pem-' + n + '-',
+  'file:N-': (n) => 'conf/a.pem:' + n + '-',
+  'file-': () => 'conf/a.pem-',
+  'file-N-, name with dashes and digits': (n) => '01-my-cert-2.pem-' + n + '-',
+  'N-, the header line N:': (n, at) => n + (at ? ':' : '-'),
+  'file-N-, the header line file:N:': (n, at) => 'conf/a.pem' + (at ? ':' + n + ':' : '-' + n + '-'),
+  'file-, the header line file:': (n, at) => 'conf/a.pem' + (at ? ':' : '-'),
+};
+// Ten characters and two more of padding, of at least two kinds: one kind alone could be a word.
+const paddedLine = () => {
+  for (;;) {
+    const l = crypto.randomBytes(7).toString('base64');
+    if ([/[a-z]/, /[A-Z]/, /[0-9+/]/].filter((re) => re.test(l)).length >= 2) return l;
+  }
+};
+
+test('grep output: an END header cut at any point leaves no body line, and no such chunk is clean with one', () => {
+  const left = [];
+  for (const [name, pre] of Object.entries(GREP_FORMS))
+    for (const full of [1, 2, 3])
+      for (const last of ['short', 'full']) {
+        const lines = Array.from({ length: full }, b64Line);
+        if (last === 'short') lines.push(paddedLine());
+        const end = pem('END');
+        for (let cut = 1; cut <= end.length; cut++) {
+          const text = lines.map((l, i) => pre(i + 11, false) + l + '\n').join('');
+          const t = text + pre(lines.length + 11, true) + end.slice(0, cut);
+          const o = convindex.embedInput(t, { remote: true }, { embedMaskPii: 'off' });
+          if (survivors(maskEmbed(t).text, lines).length || (o.clean && survivors(o.text, lines).length))
+            left.push([name, full, last, cut].join(' '));
+        }
+      }
+  assert.deepStrictEqual(left, []);
+});
+
+test('grep output: a BEGIN header cut at any point leaves no body line, of an encrypted key too', () => {
+  const left = [];
+  const fields = [
+    'Proc-Type: 4,ENCRYPTED',
+    'DEK-Info: AES-128-CBC,' + crypto.randomBytes(16).toString('hex').toUpperCase(),
+    '',
+  ];
+  for (const [name, pre] of Object.entries(GREP_FORMS))
+    for (const head of [[], fields])
+      for (const full of [1, 2, 3])
+        for (const last of ['short', 'full']) {
+          const lines = Array.from({ length: full }, b64Line);
+          if (last === 'short') lines.push(paddedLine());
+          const begin = pre(1, true) + pem('BEGIN');
+          const after = head.concat(lines).map((l, i) => '\n' + pre(i + 2, false) + l);
+          for (let cut = 0; cut < begin.length; cut++) {
+            const t = begin.slice(cut) + after.join('');
+            if (survivors(maskEmbed(t).text, lines).length) left.push([name, head.length, full, last, cut].join(' '));
+          }
+          // Other text before the file name.
+          if (survivors(maskEmbed('Result: ' + begin + after.join('')).text, lines).length)
+            left.push(name + ' after text');
+        }
+  assert.deepStrictEqual(left, []);
+});
+
+test('grep output of ordinary lines stays, also above a rule of dashes', () => {
+  const sets = [
+    ['request started', 'user alice logged in', 'done'],
+    ['name: demo', 'port: 8080', 'path: /usr/local/bin/node'],
+    ['alpha', 'beta', 'configurationNameForBuild'],
+    ['commit ' + crypto.randomBytes(20).toString('hex'), crypto.randomBytes(20).toString('hex'), 'see FAB-4806'],
+    ['2026-12-20T10:11:12Z start', '', 'src/components/button/index'],
+    ['if (r.scanned) messagesScanned++', 'bitIdx++', 'messagesScanned++'],
+    [
+      'copies Cursor/Gemini/Codex/Copilot/Opencode/Aider',
+      'Cursor/Gemini/Codex',
+      'Cursor/Gemini/Codex/Copilot/Opencode/Aider',
+    ],
+  ];
+  for (const [name, pre] of Object.entries(GREP_FORMS))
+    for (const lines of sets)
+      for (let n = 0; n <= 5; n++)
+        for (const sep of ['\n', '\n' + pre(14, true)]) {
+          const t = lines.map((l, i) => pre(i + 11, false) + l).join('\n') + sep + '-'.repeat(n);
+          assert.strictEqual(maskEmbed(t).text, t, name);
+          assert.strictEqual(maskEmbed(t + '\nmore text').text, t + '\nmore text', name);
+        }
+});
+
+test('a key flattened to one line: the cut first line goes too when the last one is very short', () => {
+  for (let i = 0; i < 100; i++) {
+    let piece;
+    do piece = b64Line().slice(-12);
+    while (![/[a-z]/, /[A-Z]/, /[0-9]/].every((re) => re.test(piece)));
+    for (const last of ['4=', 'Q==', 'Qg==', 'abc', 'abcd', 'x'])
+      assert.strictEqual(secretscan.maskSecrets(piece + ' ' + last + ' ' + pem('END')).text, MARK, last);
+  }
+});
+
+test('middle chunk: a body line masked for the word before it still counts as a body line', () => {
+  for (const word of ['key', 'Api', 'AUTH'])
+    for (const [name, form] of Object.entries({
+      quote: (l) => l.map((x) => '> ' + x).join('\n'),
+      array: (l) => json(l),
+      'json of an array': (l) => json({ a: json(l) }),
+    }))
+      for (const at of [0, 1]) {
+        const lines = [b64Line(), b64Line(), b64Line()];
+        lines[at] = lines[at].slice(0, 64 - word.length) + word;
+        const o = convindex.embedInput(form(lines), { remote: true }, { embedMaskPii: 'off' });
+        assert.ok(o.text.includes(MARK), 'the line after the word is masked');
+        assert.strictEqual(o.clean, false, name + ' ' + word + ' ' + at);
+      }
+  // Markers alone, and markers among other text, are clean.
+  for (const t of [[MARK, MARK, MARK].join('\n'), ['key: ' + MARK, b64Line(), 'x ' + MARK].join('\n')])
+    assert.strictEqual(convscrub.residualCheck(t, { remote: true }).clean, true);
+});
+
+test('a key flattened to one line and cut inside its END header keeps no short last line', () => {
+  for (let i = 0; i < 50; i++) {
+    const last = paddedLine();
+    for (const dashes of ['-', '--', '---', '----', '-----']) {
+      const t = 'log: ' + [pem('BEGIN'), b64Line(), b64Line(), last, dashes].join(' ');
+      assert.deepStrictEqual(survivors(maskEmbed(t).text, [last]), [], dashes);
+    }
+  }
+  const t = 'ABCDefghij ' + b64Line() + ' ' + pem('END'); // the rest of a line without a digit, at a chunk start
+  assert.strictEqual(secretscan.maskSecrets(t).text, MARK);
 });

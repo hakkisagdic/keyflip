@@ -389,3 +389,48 @@ test('a word that only ends in a vendor prefix is no token', () => {
     assert.deepStrictEqual(secretscan.scanLabeled(t), [], t);
   }
 });
+
+test('every vendor rule takes a token to its end', () => {
+  const alnum = (n) => crypto.randomBytes(n).toString('hex').slice(0, n);
+  // The shortest token of each rule. A new rule needs a line here, or one in NOT_TOKENS with its reason.
+  const SHORTEST = {
+    'anthropic-api-key': () => ['sk-ant-' + alnum(16)],
+    'openai-style-key': () => ['sk-' + alnum(20), 'sk-live-' + alnum(20)].concat('sk-' + 'proj-' + alnum(20)),
+    'stripe-restricted-key': () => ['rk_live_' + alnum(16), 'rk_test_' + alnum(16)],
+    'aws-access-key-id': () => ['AK' + 'IA' + alnum(16).toUpperCase()],
+    'aws-temp-access-key-id': () => ['AS' + 'IA' + alnum(16).toUpperCase()],
+    'github-token': () => ['p', 'o', 'u', 's', 'r'].map((c) => 'gh' + c + '_' + alnum(30)),
+    'github-fine-grained-pat': () => ['github' + '_pat_' + alnum(40)],
+    'gitlab-pat': () => ['glpat-' + alnum(18)],
+    'google-api-key': () => ['AI' + 'za' + alnum(35)],
+    'google-oauth-token': () => ['ya29.' + alnum(20)],
+    'slack-token': () => ['b', 'a', 'p', 'r', 's'].map((c) => 'xox' + c + '-' + alnum(10)),
+    'npm-token': () => ['npm_' + alnum(36)],
+    'digitalocean-token': () => ['dop_v1_' + alnum(64)],
+    'huggingface-access-token': () => ['hf_' + alnum(30)],
+    'keysmith-api-key': () => ['ks_' + alnum(20)],
+    'sourcegraph-access-token': () => ['sgp_' + alnum(20)],
+    'cloudflare-origin-ca-key': () => ['v1.0-' + alnum(24) + '-' + alnum(100)],
+    jwt: () => ['eyJ' + alnum(8) + '.' + alnum(8) + '.' + alnum(8)],
+    'bearer-token': () => ['Bearer ' + alnum(20)],
+  };
+  const NOT_TOKENS = [
+    ...['private-key-block', 'private-key-header', 'private-key-tail'], // found by a walk over lines
+    ...['curl-auth-user', 'curl-auth-header', 'generic-api-key'], // any value after a name, up to its end
+    'long-hex-secret', // hex only, between word boundaries
+  ];
+  const known = Object.keys(SHORTEST).concat(NOT_TOKENS).sort();
+  assert.deepStrictEqual(secretscan.SECRET_PATTERNS.map((p) => p.label).sort(), known);
+  for (const p of secretscan.SECRET_PATTERNS) {
+    if (!SHORTEST[p.label]) continue;
+    for (const token of SHORTEST[p.label]()) {
+      for (const rest of ['', '-' + alnum(9), '_' + alnum(9), '-Zz_' + alnum(5) + '-', 'G-_9']) {
+        const text = 'saw ' + token + rest + ' in the log';
+        // The rule alone, so that no other rule covers for it.
+        const spans = secretscan.patternSpans(p, text).map((sp) => text.slice(sp.start, sp.end).length);
+        assert.deepStrictEqual(spans, [token.length + rest.length], p.label + ' + ' + rest.length);
+        assert.strictEqual(secretscan.maskSecrets(text).text, 'saw ' + secretscan.SECRET_MARKER + ' in the log');
+      }
+    }
+  }
+});

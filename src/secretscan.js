@@ -187,6 +187,12 @@ const PEM_MARKS_RE = /(?:[#*>|+ \t\u2192-]|\/\/|\\{1,8}t)*/y;
 // header's own line has it too, or before a run that looks like body (pemHoldsBody; an object key needs 40 characters) or
 // a header field.
 const PEM_FILE_RE = /[^\s:"'`\\,{}[\]]{1,200}:/y;
+// `grep -A` and `-B` write `file-12-` or `file-`; a body line holds no dash, a word or a date can (`release-12-notes`), so
+// this counts only next to a header line of the same file, or before a run that looks like body.
+const PEM_DASHED_RE = /([^\s:"'`\\,{}[\]]{1,200})-\d{1,6}-/y;
+const PEM_FILE_DASH_RE = /([^\s:"'`\\,{}[\]]{1,200})-/y;
+// The same before a header field, whose own dash is no part of the file name.
+const PEM_FIELD_DASH_RE = /([^\s:"'`\\,{}[\]]{1,200}?)-(?=(?:Proc-Type|DEK-Info):)/iy;
 const PEM_NAME_RE = /[^\s:]{1,200}:/y;
 const PEM_LINE_NO_RE = /\d{1,6} {0,8}(?:[:|\t→-]|\\{1,8}t)/y;
 const PEM_OPEN_RE = new RegExp(PEM_QUOTE, 'y');
@@ -274,8 +280,8 @@ function matchAt(re, s, at) {
  * Where the body can start on a line: after marks, `file:`, a line number, marks and an opening quote. One pass, no
  * backtracking, so a line of any length made of marks costs linear time.
  * @param {string} s - The segment text.
- * @param {{ file: string, keyed?: boolean }} [seen] - The `file:` prefix of the lines around this one (a new one is written
- *   into it); `keyed`: the key's lines are the values of an object, one each.
+ * @param {{ file: string, keyed?: boolean }} [seen] - The file name `grep` writes before the lines around this one (a new
+ *   one is written into it); `keyed`: the key's lines are the values of an object, one each.
  * @returns {number}
  */
 function pemPrefixEnd(s, seen) {
@@ -286,13 +292,26 @@ function pemPrefixEnd(s, seen) {
   const open = (at) => skip(PEM_OPEN_RE, skip(PEM_MARKS_RE, at));
   const first = skip(PEM_MARKS_RE, 0);
   const own = skip(PEM_OPEN_RE, first);
+  const bodyAt = (at) => {
+    const run = matchAt(PEM_LONG_RE, s, at);
+    return (run !== null && pemHoldsBody(run[0], 16)) || matchAt(PEM_HEAD_LINE_RE, s, at) !== null;
+  };
+  if (seen && seen.file && s.startsWith(seen.file, own)) {
+    const at = own + seen.file.length;
+    if (s[at] === ':' || s[at] === '-') return open(skip(PEM_LINE_NO_RE, at + 1));
+  }
+  const dashed =
+    matchAt(PEM_DASHED_RE, s, own) || matchAt(PEM_FIELD_DASH_RE, s, own) || matchAt(PEM_FILE_DASH_RE, s, own);
+  if (dashed && bodyAt(open(own + dashed[0].length))) {
+    if (seen) seen.file = dashed[1];
+    return open(own + dashed[0].length);
+  }
   const numbered = skip(PEM_LINE_NO_RE, own);
   if (numbered > own) return open(numbered);
   const file = skip(PEM_FILE_RE, own);
   if (file > own) {
-    const name = s.slice(own, file);
     const line = skip(PEM_LINE_NO_RE, file);
-    if (line > file || (seen && seen.file === name)) return open(line);
+    if (line > file) return open(line);
   }
   const named = skip(PEM_NAME_RE, first);
   if (named > first) {
@@ -300,7 +319,7 @@ function pemPrefixEnd(s, seen) {
     const run = matchAt(PEM_LONG_RE, s, at);
     const field = seen && seen.keyed && PEM_KEYED_RE.test(s.slice(0, at));
     if (field || (run && pemHoldsBody(run[0], file > own ? 16 : 40)) || matchAt(PEM_HEAD_LINE_RE, s, at)) {
-      if (seen && file > own) seen.file = s.slice(own, file);
+      if (seen && file > own) seen.file = s.slice(own, file - 1);
       return at;
     }
   }
@@ -308,16 +327,23 @@ function pemPrefixEnd(s, seen) {
 }
 
 /**
- * The `file:` prefix of a header's own line: `grep` without line numbers writes it on every line of the key.
+ * The file name in the `grep` prefix of a header's own line (`file:`, `file:12:`, `file-12-`, `file-`).
  * @param {string} s - The text between the start of the line and the header.
- * @returns {string} The prefix, or '' when other text stands there.
+ * @returns {string} The name, or '' when other text stands there.
  */
 function pemLineFile(s) {
-  const marks = matchAt(PEM_MARKS_RE, s, 0);
-  const open = matchAt(PEM_OPEN_RE, s, marks ? marks[0].length : 0);
-  const from = (marks ? marks[0].length : 0) + (open ? open[0].length : 0);
-  const file = matchAt(PEM_FILE_RE, s, from);
-  return file && matchAt(PEM_DECOR_RE, s, from + file[0].length) ? file[0] : '';
+  const end = (re, at) => {
+    const m = matchAt(re, s, at);
+    return m ? at + m[0].length : at;
+  };
+  const from = end(PEM_OPEN_RE, end(PEM_MARKS_RE, 0));
+  const dashed = matchAt(PEM_DASHED_RE, s, from);
+  if (dashed && matchAt(PEM_DECOR_RE, s, from + dashed[0].length)) return dashed[1];
+  for (const re of [PEM_FILE_RE, PEM_FILE_DASH_RE]) {
+    const file = end(re, from);
+    if (file > from && matchAt(PEM_DECOR_RE, s, end(PEM_LINE_NO_RE, file))) return s.slice(from, file - 1);
+  }
+  return '';
 }
 
 /**
@@ -372,15 +398,21 @@ function pemTrailStart(t, lo, end) {
     c === 43 || // +
     c === 61 || // =
     (c === 92 && (next === 47 || next === 92)); // an escaped slash
+  const textEnd = pemTrimEnd(t, lo, end);
   let found = -1;
+  let full = false; // a run of 40 characters was seen
   let i = end;
   for (;;) {
     while (i > lo && (t.charCodeAt(i - 1) === 32 || t.charCodeAt(i - 1) === 9)) i--;
     let j = i;
     while (j > lo && isBody(t.charCodeAt(j - 1), t.charCodeAt(j))) j--;
-    const last = i === pemTrimEnd(t, lo, end);
+    const last = i === textEnd;
     const least = last || (j === 0 && found >= 0) ? 4 : 16;
-    if (i - j >= 40 || (i - j >= least && i - j <= 76 && PEM_MIXED_WORD_RE.test(t.slice(j, i)))) found = j;
+    const run = t.slice(j, i);
+    // The rest of a full line at the start of the text: before full lines, or when it looks like body itself.
+    const cut = j === 0 && ((full && i - j >= 8) || pemHoldsBody(run, 8));
+    if (i - j >= 40) full = true;
+    if (i - j >= 40 || cut || (i - j >= least && i - j <= 76 && PEM_MIXED_WORD_RE.test(run))) found = j;
     else if (i === j || !last) return found;
     if (j === lo) return found;
     const before = t.charCodeAt(j - 1);
@@ -402,18 +434,20 @@ function pemTrimEnd(t, lo, end) {
 }
 
 /**
- * True when a text next to nothing but dashes holds key body. A run counts with 40 characters in both cases, or with
- * `least` of them when it has a digit, `+` or `/` as well, or is padded base64 of a whole length; so words, paths, ticket
- * numbers and hex hashes do not.
+ * True when a text holds a run that looks like key body and not like a word, a path, a ticket number or a hex hash: 40
+ * characters in both cases, or `least` of them with a digit or an inner `+` as well, or padded base64 of a whole length.
+ * A `/` proves nothing: names in both cases joined by it (`Cursor/Gemini/Codex`) are a path.
  * @param {string} s - What the walk took for body lines.
  * @param {number} least - Shortest run that counts.
  * @returns {boolean}
  */
 function pemHoldsBody(s, least) {
   return (s.match(PEM_RUN_RE) || []).some((r) => {
+    const both = /[a-z]/.test(r) && /[A-Z]/.test(r);
+    const mixed = both && /[0-9]|\+[A-Za-z0-9]/.test(r);
+    if (r.length >= 40) return mixed || (both && r.split('/').length < 4);
     const kinds = [/[a-z]/, /[A-Z]/, /[0-9+/]/].filter((re) => re.test(r)).length;
-    if (r.length >= 40) return /[a-z]/.test(r) && /[A-Z]/.test(r);
-    return r.length >= least && (kinds === 3 || (kinds === 2 && r.endsWith('=') && r.length % 4 === 0));
+    return r.length >= least && (mixed || (kinds > 1 && r.endsWith('=') && r.length % 4 === 0));
   });
 }
 
@@ -591,6 +625,7 @@ function pemWalk(text, heads, edge) {
           at = field.prevEnd;
         }
       }
+      let sure = false; // the last word follows a masked body directly: it is the key's last line
       let least = 8; // for pemHoldsBody: a whole line counts sooner than the last word of a sentence
       for (;;) {
         const seg = pemPrevSep(text, segEnd, lo);
@@ -605,6 +640,10 @@ function pemWalk(text, heads, edge) {
             if (m && pemHoldsBody(m[1], seg.prevEnd < 0 && pemCutField(s) ? 8 : 40)) start = back + m.index;
           } else if (at >= 0) {
             if (start === x.start) least = 16;
+            sure = text
+              .slice(Math.max(seg.start, at - 80), at)
+              .trimEnd()
+              .endsWith(SECRET_MARKER);
             start = at;
           } else if (start < x.start || !x.weak) {
             const back = Math.max(seg.start, segEnd - 160);
@@ -631,7 +670,7 @@ function pemWalk(text, heads, edge) {
         if (seg.prevEnd < 0) break;
         segEnd = seg.prevEnd;
       }
-      if (x.weak && !pemHoldsBody(text.slice(start, x.start), least)) start = x.start;
+      if (x.weak && !sure && !pemHoldsBody(text.slice(start, x.start), least)) start = x.start;
     }
     spans.push({ start: start, end: end });
   }
@@ -680,9 +719,17 @@ function pemCutSpans(text) {
   }
   const b = pemCutEnd(text);
   if (b) {
-    const at = text.length - b.length;
-    const sp = pemWalk(text, [{ start: at, end: text.length, begin: false, weak: b.length <= 5 }], 'END')[0];
-    if (sp && sp.start < at && (!spans.length || sp.start >= spans[0].end)) spans.push(sp);
+    // Of dashes alone nobody can say how many are the line's own (`13-`, `file-13-`): every split is tried, and the one
+    // that finds the most body counts.
+    const weak = b.length <= 5;
+    let start = text.length;
+    for (let n = weak ? 1 : b.length; n <= b.length; n++) {
+      const at = text.length - n;
+      const sp = pemWalk(text, [{ start: at, end: text.length, begin: false, weak: weak }], 'END')[0];
+      if (sp && sp.start < at) start = Math.min(start, sp.start);
+    }
+    if (spans.length) start = Math.max(start, spans[0].end);
+    if (start < text.length) spans.push({ start: start, end: text.length });
   }
   return spans;
 }
@@ -695,14 +742,28 @@ function pemCutSpans(text) {
  */
 function hasBase64BodyRun(text) {
   const s = String(text == null ? '' : text);
-  if (s.length < 56 * 3) return false;
+  if (s.length < 56 * 3 && !s.includes(SECRET_MARKER)) return false;
   if (PEM_SPACED_RUN_RE.test(s)) return true;
   let run = 0;
+  let real = false; // the run holds a line that is not masked
   for (const sg of pemSegments(s)) {
     const seg = s.slice(sg.start, sg.end);
+    // A body line can be masked already, as the value of a word at the end of the line before it (`...key` and `> `). It
+    // counts, or the lines around it would pass as two short runs.
+    if (seg.includes(SECRET_MARKER)) {
+      if (real && run >= 2 && seg.startsWith(SECRET_MARKER, pemPrefixEnd(seg))) return true;
+      const whole = pemClassify(seg.split(SECRET_MARKER).join('')) !== null;
+      if (whole || seg.endsWith(SECRET_MARKER)) {
+        run = whole ? run + 1 : 1;
+        real = whole && real;
+        continue;
+      }
+    }
     const c = pemClassify(seg);
     if (c && !c.piece) continue; // an empty or decoration-only segment does not break the run
+    if (run === 0) real = false;
     if (c && c.full) {
+      real = true;
       run += c.full;
       if (run >= 3) return true;
       continue;
@@ -714,10 +775,11 @@ function hasBase64BodyRun(text) {
     }
     const at = pemPrefixEnd(seg);
     const head = matchAt(PEM_FIRST_RUN_RE, seg, at);
-    if (head && run >= 2 && isBodyLineLength(pemRunLength(head[1]), pemEatenMarks(seg, at))) return true;
+    if (head && real && run >= 2 && isBodyLineLength(pemRunLength(head[1]), pemEatenMarks(seg, at))) return true;
     const tail = PEM_FINAL_RUN_RE.exec(seg.slice(-160));
     const marks = tail ? tail[1].length - tail[1].replace(/^[+/]+/, '').length : 0;
     run = tail && isBodyLineLength(pemRunLength(tail[1]) - marks, marks) ? 1 : 0;
+    real = run > 0;
   }
   return false;
 }
@@ -793,7 +855,7 @@ const SECRET_PATTERNS = [
   { label: 'aws-access-key-id', re: /AKIA[0-9A-Z]{16}[A-Za-z0-9_-]*/ }, // AWS access key id
   { label: 'aws-temp-access-key-id', re: /ASIA[0-9A-Z]{16}[A-Za-z0-9_-]*/ }, // AWS temp access key id
   { label: 'github-token', re: /gh[pousr]_[A-Za-z0-9]{30,}[A-Za-z0-9_-]*/ }, // GitHub token (ghp_/gho_/ghu_/ghs_/ghr_)
-  { label: 'github-fine-grained-pat', re: /github_pat_[A-Za-z0-9_]{40,}/ }, // GitHub fine-grained PAT
+  { label: 'github-fine-grained-pat', re: /github_pat_[A-Za-z0-9_]{40,}[A-Za-z0-9_-]*/ }, // GitHub fine-grained PAT
   { label: 'gitlab-pat', re: /glpat-[A-Za-z0-9_-]{18,}/ }, // GitLab PAT
   { label: 'google-api-key', re: /AIza[0-9A-Za-z_-]{35}[A-Za-z0-9_-]*/ }, // Google API key
   { label: 'google-oauth-token', re: /ya29\.[0-9A-Za-z_-]{20,}/ }, // Google OAuth access token
