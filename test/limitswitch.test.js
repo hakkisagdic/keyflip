@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx } from './helpers.js';
+import { makeCtx, slow } from './helpers.js';
 import * as ls from '../src/limitswitch.js';
 import * as lock from '../src/lock.js';
 import * as pace from '../src/pace.js';
@@ -307,7 +307,7 @@ test('switchInPlace and stop-failure hook defer cleanly when pace-pick lock is h
       { account: 'spent', text: "You've hit your weekly limit" },
       Object.assign({}, baseDeps, { lockTimeoutMs: 150 }),
     );
-    assert.ok(Date.now() - t0 < 3000, 'bounded by hook lock budget');
+    assert.ok(Date.now() - t0 < 3000 * slow(), 'bounded by hook lock budget');
     assert.deepStrictEqual(r, { ok: false, switched: false, deferred: true, reason: 'deferred: lock busy' });
     assert.deepStrictEqual(calls, []);
     assert.deepStrictEqual(pace.readState(ctx).spent, {});

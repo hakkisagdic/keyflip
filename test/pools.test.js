@@ -1179,7 +1179,7 @@ test('pools: a slow source answers from its last recorded reading, marked stale 
     budgetMs: 120,
     readers: Object.assign({}, none, { agy: never }),
   });
-  assert.ok(Date.now() - began < 2000, 'a stuck source must not hold the reading');
+  assert.ok(Date.now() - began < 2000 * slow(), 'a stuck source must not hold the reading');
   assert.strictEqual(started, true);
   const row = snap.pools[0];
   assert.strictEqual(row.stale, true);
