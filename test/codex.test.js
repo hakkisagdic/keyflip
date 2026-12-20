@@ -2177,3 +2177,336 @@ test('refreshAuth strips secrets before truncating network errors, handles empty
     );
   }
 });
+
+function normalizePercentForTest(s) {
+  return String(s).replace(/%[0-9a-fA-F]{2}/g, function (m) {
+    return m.toUpperCase();
+  });
+}
+
+function assertNoSecretPiece(text, secret, minLen) {
+  const len = minLen || 12;
+  const hay = normalizePercentForTest(text);
+  const forms = [secret];
+  try {
+    const enc = encodeURIComponent(secret);
+    if (enc && enc !== secret) forms.push(enc);
+  } catch {
+    /* ignore */
+  }
+  try {
+    const formEnc = new URLSearchParams([['x', secret]]).toString().slice(2);
+    if (formEnc && formEnc !== secret) forms.push(formEnc);
+  } catch {
+    /* ignore */
+  }
+  for (const form of forms) {
+    const norm = normalizePercentForTest(form);
+    if (norm.length < len) continue;
+    for (let i = 0; i <= norm.length - len; i++) {
+      const piece = norm.slice(i, i + len);
+      assert.ok(!hay.includes(piece), 'output must not contain secret piece (' + len + '+ chars): ' + piece);
+    }
+  }
+}
+
+test('blank and tiny stored tokens do not hide invalid_grant or corrupt error text', async function () {
+  const auth = {
+    auth_mode: 'chatgpt',
+    OPENAI_API_KEY: null,
+    tokens: {
+      id_token: 'a',
+      access_token: ' ',
+      refresh_token: 'FAKE-REFRESH-TINY-TOKENS-01',
+      account_id: 'acct-tiny',
+    },
+    last_refresh: '2026-01-01T00:00:00.000Z',
+  };
+  const refusedFetch = async function () {
+    return {
+      ok: false,
+      status: 403,
+      json: async function () {
+        return { error: 'invalid_grant', error_description: 'refresh token revoked' };
+      },
+    };
+  };
+
+  // refreshAuth recognizes HTTP 403 invalid_grant and leaves message intact
+  {
+    const ctx = setup();
+    const p = writeLive(ctx, auth);
+    await assert.rejects(
+      function () {
+        return refreshAuth({ authPath: p, fetch: refusedFetch });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_REFUSED');
+        assert.strictEqual(e.refused, true);
+        assert.ok(e.message.includes('invalid_grant'), 'expected invalid_grant in: ' + e.message);
+        assert.ok(e.message.includes('refresh token revoked'), 'expected description in: ' + e.message);
+        assert.ok(!e.message.includes('[redacted]'), 'unexpected [redacted] in: ' + e.message);
+        return true;
+      },
+    );
+  }
+
+  // switchTo also treats the HTTP 403 invalid_grant as refused (not transient)
+  {
+    const ctx = setup();
+    writeCapture(ctx, 'tiny', auth);
+    await assert.rejects(
+      function () {
+        return switchTo(ctx, 'tiny', { running: [], fetch: refusedFetch, now: '2026-12-20T12:00:00.000Z' });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_SWITCH_REFUSED');
+        assert.strictEqual(e.refused, true);
+        return true;
+      },
+    );
+  }
+});
+
+test('refreshAuth strips secret pieces, lower-case escapes, JWT segments, and wrapped tokens for all credential fields', async function () {
+  const auth = {
+    auth_mode: 'chatgpt',
+    OPENAI_API_KEY: 'FAKE-AK-HDR+A/B=1.FAKE-AK-MID-SEG+C/D=2.FAKE-AK-SIG+E/F=3',
+    tokens: {
+      refresh_token: 'FAKE-RT-HDR+A/B=1.FAKE-RT-MID-SEG+C/D=2.FAKE-RT-SIG+E/F=3',
+      access_token: 'FAKE-AT-HDR+A/B=1.FAKE-AT-MID-SEG+C/D=2.FAKE-AT-SIG+E/F=3',
+      id_token: 'FAKE-ID-HDR+A/B=1.FAKE-ID-MID-SEG+C/D=2.FAKE-ID-SIG+E/F=3',
+      account_id: 'acct-table',
+    },
+    last_refresh: '2026-01-01T00:00:00.000Z',
+  };
+  const fields = [
+    ['refresh_token', auth.tokens.refresh_token],
+    ['access_token', auth.tokens.access_token],
+    ['id_token', auth.tokens.id_token],
+    ['OPENAI_API_KEY', auth.OPENAI_API_KEY],
+  ];
+  const variantsOf = function (sec) {
+    return [
+      [
+        'lowercase-escape',
+        encodeURIComponent(sec).replace(/%[0-9A-F]{2}/g, function (m) {
+          return m.toLowerCase();
+        }),
+      ],
+      ['first-40', sec.slice(0, 40)],
+      ['jwt-middle-segment', sec.split('.')[1]],
+      ['wrapped-20-nl', sec.match(/.{1,20}/g).join('\n')],
+      ['wrapped-20-nl-indent', sec.match(/.{1,20}/g).join('\n  ')],
+    ];
+  };
+  const ctx = setup();
+  const p = writeLive(ctx, auth);
+
+  for (const [fieldName, secret] of fields) {
+    for (const [variantName, variant] of variantsOf(secret)) {
+      const leakedText = 'leaked: ' + variant + ' end';
+
+      // Path A: server JSON payload message
+      await assert.rejects(
+        function () {
+          return refreshAuth({
+            authPath: p,
+            fetch: async function () {
+              return {
+                ok: false,
+                status: 500,
+                json: async function () {
+                  return { error: { code: 'upstream', message: leakedText } };
+                },
+              };
+            },
+          });
+        },
+        function (e) {
+          assert.strictEqual(e.code, 'CODEX_REFRESH_TRANSIENT', fieldName + '/' + variantName + '/payload');
+          assertNoSecretPiece(e.message, secret, 12);
+          return true;
+        },
+      );
+
+      // Path B: error thrown by fetch
+      await assert.rejects(
+        function () {
+          return refreshAuth({
+            authPath: p,
+            fetch: async function () {
+              throw new Error(leakedText);
+            },
+          });
+        },
+        function (e) {
+          assert.strictEqual(e.code, 'CODEX_REFRESH_TRANSIENT', fieldName + '/' + variantName + '/fetch');
+          assertNoSecretPiece(e.message, secret, 12);
+          return true;
+        },
+      );
+    }
+  }
+});
+
+test('non-secret text and 11-char overlap pass unchanged; 12-char overlap and 8-11 char whole secrets are redacted', async function () {
+  const refreshToken = 'FAKE-BOUNDARY-TOKEN-1234567890';
+  const shortApiKey = 'FAKE-9999';
+  const auth = {
+    auth_mode: 'chatgpt',
+    OPENAI_API_KEY: shortApiKey,
+    tokens: {
+      refresh_token: refreshToken,
+      access_token: 'FAKE-BOUNDARY-ACCESS-TOKEN-999',
+      id_token: 'FAKE-BOUNDARY-ID-TOKEN-888888',
+      account_id: 'acct-boundary',
+    },
+    last_refresh: '2026-01-01T00:00:00.000Z',
+  };
+  const ctx = setup();
+  const p = writeLive(ctx, auth);
+
+  const checkBoth = async function (inputMsg, expectedFragment) {
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            return {
+              ok: false,
+              status: 500,
+              json: async function () {
+                return { error: { code: 'upstream', message: inputMsg } };
+              },
+            };
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.message, 'token refresh rejected (HTTP 500): upstream: ' + expectedFragment);
+        return true;
+      },
+    );
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            throw new Error(inputMsg);
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.message, 'token refresh request failed: ' + expectedFragment);
+        return true;
+      },
+    );
+  };
+
+  // (a) No secret
+  await checkBoth('upstream service temporarily unavailable', 'upstream service temporarily unavailable');
+  // (b) 11-character overlap passes unchanged
+  await checkBoth('near ' + refreshToken.slice(0, 11) + ' ok', 'near ' + refreshToken.slice(0, 11) + ' ok');
+  // (c) 12-character overlap is redacted
+  await checkBoth('near ' + refreshToken.slice(0, 12) + ' ok', 'near [redacted] ok');
+  // (d) 9-character secret is redacted whole only (8-char prefix passes unchanged)
+  await checkBoth('near ' + shortApiKey.slice(0, 8) + ' ok', 'near ' + shortApiKey.slice(0, 8) + ' ok');
+  await checkBoth('near ' + shortApiKey + ' ok', 'near [redacted] ok');
+});
+
+test('server message holding the token beside refresh_token_reused is still classified as refused', async function () {
+  // 4a: token beside refresh_token_reused in HTTP 403 message
+  {
+    const refreshToken = 'FAKE-REFRESH-BESIDE-REUSED-01';
+    const ctx = setup();
+    const p = writeLive(ctx, authFor('a@example.com', { refresh: refreshToken }));
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            return {
+              ok: false,
+              status: 403,
+              json: async function () {
+                return { error: { message: 'token ' + refreshToken + ' refresh_token_reused' } };
+              },
+            };
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_REFUSED');
+        assert.strictEqual(e.refused, true);
+        assert.ok(e.message.includes('refresh_token_reused'));
+        assert.ok(e.message.includes('[redacted]'));
+        assertNoSecretPiece(e.message, refreshToken, 12);
+        return true;
+      },
+    );
+  }
+
+  // 4b: refresh_token_reused placed past the 400-character message cut
+  {
+    const refreshToken = 'FAKE-REFRESH-PAST-CUT-REUSED-02';
+    const ctx = setup();
+    const p = writeLive(ctx, authFor('a@example.com', { refresh: refreshToken }));
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            return {
+              ok: false,
+              status: 403,
+              json: async function () {
+                return {
+                  error: {
+                    code: 'access_denied',
+                    message: 'x'.repeat(400) + ' ' + refreshToken + ' refresh_token_reused',
+                  },
+                };
+              },
+            };
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_REFUSED');
+        assert.strictEqual(e.refused, true);
+        assertNoSecretPiece(e.message, refreshToken, 12);
+        return true;
+      },
+    );
+  }
+
+  // 4c: token overlapping refresh_token_reused itself must still classify HTTP 403 as refused
+  {
+    const refreshToken = 'FAKE-refresh_token_reused-OVERLAP-01';
+    const ctx = setup();
+    const p = writeLive(ctx, authFor('a@example.com', { refresh: refreshToken }));
+    await assert.rejects(
+      function () {
+        return refreshAuth({
+          authPath: p,
+          fetch: async function () {
+            return {
+              ok: false,
+              status: 403,
+              json: async function () {
+                return { error: { message: 'token ' + refreshToken + ' refresh_token_reused' } };
+              },
+            };
+          },
+        });
+      },
+      function (e) {
+        assert.strictEqual(e.code, 'CODEX_REFRESH_REFUSED');
+        assert.strictEqual(e.refused, true);
+        assertNoSecretPiece(e.message, refreshToken, 12);
+        return true;
+      },
+    );
+  }
+});

@@ -36,6 +36,9 @@ const REFRESH_THRESHOLD_MS = DAY_MS; // refresh when < 24h of access token left
 const STALE_AGE_DAYS = 8;
 const REFRESH_TIMEOUT_MS = 10 * 1000;
 const PROCESS_NAMES = ['ChatGPT', 'Codex', 'codex', 'codex-cli'];
+const MIN_SECRET_LEN = 8;
+const MIN_SECRET_PIECE_LEN = 12;
+const PERCENT_ESCAPE_RE = /%[0-9a-fA-F]{2}/g;
 
 function err(message, code) {
   const e = /** @type {any} */ (new Error(message));
@@ -241,11 +244,18 @@ function needsRefresh(auth, opts) {
   };
 }
 
+function normalizePercentEscapes(s) {
+  return s.replace(PERCENT_ESCAPE_RE, function (m) {
+    return m.toUpperCase();
+  });
+}
+
 function secretStrings(auth) {
   const seen = new Set();
   if (!auth || typeof auth !== 'object') return [];
   const add = function (v) {
-    if (typeof v !== 'string' || !v) return;
+    if (typeof v !== 'string') return;
+    if (v.trim().length < MIN_SECRET_LEN) return;
     seen.add(v);
     try {
       const enc = encodeURIComponent(v);
@@ -272,12 +282,97 @@ function secretStrings(auth) {
   });
 }
 
+function buildSecretMatcher(auth) {
+  const secrets = secretStrings(auth);
+  if (!secrets.length) return null;
+  const shortSet = new Set();
+  const windows = new Set();
+  for (let i = 0; i < secrets.length; i++) {
+    const w = normalizePercentEscapes(secrets[i]);
+    if (w.length < MIN_SECRET_PIECE_LEN) {
+      shortSet.add(w);
+    } else {
+      for (let j = 0; j <= w.length - MIN_SECRET_PIECE_LEN; j++) {
+        windows.add(w.slice(j, j + MIN_SECRET_PIECE_LEN));
+      }
+    }
+  }
+  return { shortWritings: Array.from(shortSet), windows: windows };
+}
+
+function markSpan(marked, start, end, posMap) {
+  const from = posMap ? posMap[start] : start;
+  const to = posMap ? posMap[end - 1] : end - 1;
+  for (let k = from; k <= to; k++) marked[k] = 1;
+}
+
+function markMatchesInNormalized(norm, matcher, marked, posMap) {
+  for (let i = 0; i < matcher.shortWritings.length; i++) {
+    const w = matcher.shortWritings[i];
+    let pos = 0;
+    while (pos <= norm.length - w.length) {
+      const idx = norm.indexOf(w, pos);
+      if (idx === -1) break;
+      markSpan(marked, idx, idx + w.length, posMap);
+      pos = idx + 1;
+    }
+  }
+  if (matcher.windows.size && norm.length >= MIN_SECRET_PIECE_LEN) {
+    for (let i = 0; i <= norm.length - MIN_SECRET_PIECE_LEN; i++) {
+      if (matcher.windows.has(norm.slice(i, i + MIN_SECRET_PIECE_LEN))) {
+        markSpan(marked, i, i + MIN_SECRET_PIECE_LEN, posMap);
+      }
+    }
+  }
+}
+
 function stripSecrets(text, auth) {
-  let s = String(text || '');
-  secretStrings(auth).forEach(function (sec) {
-    if (sec && s.indexOf(sec) !== -1) s = s.split(sec).join('[redacted]');
-  });
-  return s;
+  const s = String(text || '');
+  if (!s) return s;
+  const matcher = buildSecretMatcher(auth);
+  if (!matcher) return s;
+  const marked = new Uint8Array(s.length);
+
+  markMatchesInNormalized(normalizePercentEscapes(s), matcher, marked, null);
+
+  let hasCtrl = false;
+  const noCtrlChars = [];
+  const posMap = [];
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      hasCtrl = true;
+    } else {
+      noCtrlChars.push(s[i]);
+      posMap.push(i);
+    }
+  }
+  if (hasCtrl && noCtrlChars.length >= MIN_SECRET_LEN) {
+    markMatchesInNormalized(normalizePercentEscapes(noCtrlChars.join('')), matcher, marked, posMap);
+  }
+
+  let anyMarked = false;
+  for (let i = 0; i < marked.length; i++) {
+    if (marked[i]) {
+      anyMarked = true;
+      break;
+    }
+  }
+  if (!anyMarked) return s;
+
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (marked[i]) {
+      out += '[redacted]';
+      while (i < s.length && marked[i]) i++;
+    } else {
+      const start = i;
+      while (i < s.length && !marked[i]) i++;
+      out += s.slice(start, i);
+    }
+  }
+  return out;
 }
 
 function safeSecretFreeStr(v, auth, max) {
@@ -302,19 +397,25 @@ function extractRefreshError(payload, auth) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { combined: '', detail: '' };
   }
+  let rawCode = '';
+  let rawMessage = '';
   let code = '';
   let message = '';
   const e = payload.error;
   if (typeof e === 'string') {
+    rawCode = e;
     code = safeSecretFreeStr(e, auth, 200) || '';
   } else if (e && typeof e === 'object' && !Array.isArray(e)) {
-    const rawCode =
+    rawCode =
       typeof e.code === 'string' && e.code.trim() ? e.code : typeof e.type === 'string' && e.type.trim() ? e.type : '';
     if (rawCode) code = safeSecretFreeStr(rawCode, auth, 200) || '';
-    if (typeof e.message === 'string') message = safeSecretFreeStr(e.message, auth, 400) || '';
+    if (typeof e.message === 'string') {
+      rawMessage = e.message;
+      message = safeSecretFreeStr(e.message, auth, 400) || '';
+    }
   }
-  const desc =
-    typeof payload.error_description === 'string' ? safeSecretFreeStr(payload.error_description, auth, 400) || '' : '';
+  const rawDesc = typeof payload.error_description === 'string' ? payload.error_description : '';
+  const desc = rawDesc ? safeSecretFreeStr(rawDesc, auth, 400) || '' : '';
   if (!message && desc) {
     message = desc;
   } else if (message && desc && desc !== message) {
@@ -324,7 +425,11 @@ function extractRefreshError(payload, auth) {
   if (code) parts.push(code);
   if (message && message !== code) parts.push(message);
   const detail = safeSecretFreeStr(parts.join(': '), auth, 200) || '';
-  const combined = (code + ' ' + message).toLowerCase();
+  const rawParts = [];
+  if (rawCode) rawParts.push(rawCode);
+  if (rawMessage) rawParts.push(rawMessage);
+  if (rawDesc) rawParts.push(rawDesc);
+  const combined = rawParts.join(' ').toLowerCase();
   return { combined: combined, detail: detail };
 }
 
