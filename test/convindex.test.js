@@ -12,6 +12,7 @@ import { makeCtx } from './helpers.js';
 import * as config from '../src/config.js';
 import * as convindex from '../src/convindex.js';
 import * as profiles from '../src/profiles.js';
+import { convReportText } from '../src/cli.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -511,15 +512,21 @@ test('embed batches retry a flaky endpoint instead of failing the run', async fu
   assert.ok(st.vectorChunks > 0, 'vectors were written');
 });
 
-// Four one-message conversations; `failWith(n)` gives the message the n-th distinct source fails with (null = embeds).
-async function embedFour(failWith) {
+// `count` one-message conversations. `failWith` gets the number of the distinct source being sent, or 'probe' for any
+// other request, and returns the error message it fails with (null = it embeds).
+async function embedMany(count, failWith, prepare) {
   const ctx = ctxFor();
-  for (const n of [1, 2, 3, 4]) {
+  for (let n = 1; n <= count; n++) {
     writeClaude(ctx, 'src-' + n, [
       { type: 'user', message: { role: 'user', content: 'Made-up conversation text number ' + n + '.' } },
     ]);
   }
+  if (prepare) {
+    await convindex.build(ctx, {});
+    prepare(ctx);
+  }
   const order = [];
+  const probes = [];
   let calls = 0;
   const report = await convindex.build(ctx, {
     embed: true,
@@ -527,21 +534,28 @@ async function embedFour(failWith) {
     post: async function (_url, body) {
       calls++;
       const key = body.input.join('\n');
-      if (!order.includes(key)) order.push(key);
-      const message = failWith(order.indexOf(key) + 1);
+      const isProbe = !key.includes('Made-up conversation text number');
+      if (isProbe) probes.push(body);
+      else if (!order.includes(key)) order.push(key);
+      const message = failWith(isProbe ? 'probe' : order.indexOf(key) + 1);
       if (message) throw new Error(message);
       return { model: body.model, embeddings: body.input.map(() => Array(8).fill(0.5)) };
     },
   });
-  return { ctx: ctx, report: report, calls: calls, tried: order.length };
+  return { ctx: ctx, report: report, calls: calls, tried: order.length, probes: probes };
 }
 
-test('FAB-5248: three sources in a row answered http 500 are skipped and recorded, the next source still embeds', async function () {
-  const { ctx, report, tried } = await embedFour((n) => (n <= 3 ? 'embed endpoint returned http 500' : null));
-  assert.strictEqual(tried, 4, 'the source behind the three bad ones is reached');
-  assert.strictEqual(report.embedded, 1);
+test('FAB-5248: three bad sources in a row and a healthy probe: they are skipped and recorded, the rest embeds', async function () {
+  const { ctx, report, tried, probes } = await embedMany(5, (n) =>
+    n <= 3 ? 'embed endpoint returned http 500' : null,
+  );
+  assert.strictEqual(tried, 5, 'the sources behind the three bad ones are reached');
+  assert.strictEqual(probes.length, 1);
+  assert.strictEqual(probes[0].input.length, 1, 'one fixed sentence');
+  assert.strictEqual(report.embedded, 2);
   assert.strictEqual(report.ok, false);
   assert.strictEqual(report.embedding.errors, 3);
+  assert.strictEqual(report.embedding.stoppedOnErrors, undefined);
   assert.strictEqual(report.embedding.skipped.length, 3);
   const sources = readManifest(ctx).sources;
   for (const row of report.embedding.skipped) {
@@ -550,25 +564,73 @@ test('FAB-5248: three sources in a row answered http 500 are skipped and recorde
     assert.ok(!sources[row.id].vec, 'a skipped source stays pending');
   }
   assert.strictEqual(new Set(report.embedding.skipped.map((row) => row.id)).size, 3);
+  const line = convReportText(ctx, Object.assign({ ms: 1 }, report));
+  assert.match(line, /2 conversation\(s\) embedded · 3 skipped · last error: embed endpoint returned http 500/);
+  assert.doesNotMatch(line, /Vectors failed/);
 });
 
-test('FAB-5248: an unreachable or timed out endpoint still stops the run after three sources', async function () {
-  for (const message of ['embed endpoint unreachable (ECONNREFUSED)', 'embed endpoint timed out']) {
-    const { report, calls, tried } = await embedFour(() => message);
+test('FAB-5248: an endpoint that fails every request stops the run after three sources and one probe', async function () {
+  for (const message of [
+    'embed endpoint returned http 404',
+    'embed endpoint unreachable (ECONNREFUSED)',
+    'embed endpoint timed out',
+  ]) {
+    const { ctx, report, calls, tried, probes } = await embedMany(5, () => message);
     assert.strictEqual(tried, 3, message);
-    assert.strictEqual(calls, 9, '3 sources x 3 attempts');
+    assert.strictEqual(probes.length, 1, message);
+    assert.strictEqual(calls, 10, '3 sources x 3 attempts and the probe');
     assert.strictEqual(report.ok, false);
-    assert.strictEqual(report.embedding.skipped, undefined);
+    assert.strictEqual(report.embedding.stoppedOnErrors, true);
+    assert.strictEqual(report.embedding.skipped, undefined, 'the sources are not to blame');
+    assert.match(convReportText(ctx, Object.assign({ ms: 1 }, report)), /Vectors failed: embed endpoint/);
   }
 });
 
-test('FAB-5248: an http answer shows the endpoint is up, so it ends an unreachable streak', async function () {
-  const { report, tried } = await embedFour((n) =>
-    n === 3 ? 'embed endpoint returned http 500' : 'embed endpoint unreachable (ECONNRESET)',
+test('FAB-5248: every further three failures in a row get their own probe, and a later outage still stops the run', async function () {
+  let probe = 0;
+  const { ctx, report, tried, probes } = await embedMany(9, (n) => {
+    if (n === 'probe') return ++probe === 1 ? null : 'embed endpoint returned http 503';
+    return n === 4 ? null : 'embed endpoint returned http 500';
+  });
+  assert.strictEqual(tried, 7);
+  assert.strictEqual(probes.length, 2);
+  assert.strictEqual(report.embedded, 1);
+  assert.strictEqual(report.embedding.skipped.length, 3, 'only the sources before the healthy probe');
+  assert.strictEqual(report.embedding.stoppedOnErrors, true);
+  assert.match(
+    convReportText(ctx, Object.assign({ ms: 1 }, report)),
+    /1 conversation\(s\) embedded · 3 skipped · stopped: embed endpoint returned http 500/,
   );
-  assert.strictEqual(tried, 4);
-  assert.strictEqual(report.embedding.errors, 4);
-  assert.strictEqual(report.embedding.skipped.length, 1);
+});
+
+test('FAB-5248: one or two bad sources are recorded without a probe', async function () {
+  const { report, probes } = await embedMany(5, (n) =>
+    n === 1 || n === 5 ? 'embed endpoint returned http 500' : null,
+  );
+  assert.strictEqual(probes.length, 0);
+  assert.strictEqual(report.embedded, 3);
+  assert.strictEqual(report.embedding.skipped.length, 2);
+});
+
+test('FAB-5248: a local write error stops the run after three sources, without a probe', async function () {
+  const { report, calls, tried, probes } = await embedMany(
+    5,
+    () => null,
+    (ctx) => {
+      // A folder in the place of each vector file: every write of a vector file fails.
+      for (const id of Object.keys(readManifest(ctx).sources)) {
+        fs.mkdirSync(path.join(convindex.vectorPath(ctx, id), 'x'), { recursive: true });
+      }
+    },
+  );
+  assert.strictEqual(tried, 3);
+  assert.strictEqual(calls, 3);
+  assert.strictEqual(probes.length, 0);
+  assert.strictEqual(report.ok, false);
+  assert.strictEqual(report.embedded, 0);
+  assert.strictEqual(report.embedding.errors, 3);
+  assert.strictEqual(report.embedding.stoppedOnErrors, true);
+  assert.strictEqual(report.embedding.skipped, undefined);
 });
 
 test('a source that keeps failing is skipped, the rest still embed', async function () {
