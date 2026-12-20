@@ -473,6 +473,22 @@ test('desktop agent, autoswitch, and agent.* keys have expected schemas and defa
     assert.strictEqual(d['autoswitch.antigravity.threshold'].max, 100);
     assert.strictEqual(config.get(ctx, 'autoswitch.antigravity.threshold'), 95);
 
+    assert.strictEqual(d['autoswitch.tickMaxSeconds'].type, 'int');
+    assert.strictEqual(d['autoswitch.tickMaxSeconds'].min, 0);
+    assert.strictEqual(d['autoswitch.tickMaxSeconds'].max, 3600);
+    assert.strictEqual(config.get(ctx, 'autoswitch.tickMaxSeconds'), 240);
+    assert.strictEqual(config.set(ctx, 'autoswitch.tickMaxSeconds', '0'), 0);
+    config.unset(ctx, 'autoswitch.tickMaxSeconds');
+
+    assert.strictEqual(d['autoswitch.unknownTarget'].type, 'enum');
+    assert.deepStrictEqual(d['autoswitch.unknownTarget'].values, ['never', 'guarded']);
+    assert.strictEqual(config.get(ctx, 'autoswitch.unknownTarget'), 'never');
+    assert.strictEqual(config.set(ctx, 'autoswitch.unknownTarget', 'guarded'), 'guarded');
+    assert.throws(function () {
+      config.set(ctx, 'autoswitch.unknownTarget', 'always');
+    }, /must be one of/);
+    config.unset(ctx, 'autoswitch.unknownTarget');
+
     assert.strictEqual(d['agent.endpoint'].type, 'string');
     assert.strictEqual(config.get(ctx, 'agent.endpoint'), 'http://127.0.0.1:8787');
 
@@ -533,15 +549,15 @@ test('K8 CLI: keyflip config set desktop.agent true -> get returns true; negativ
   }
 });
 
-test('runner.keepDoneHours is a non-negative number (default 48) and rejects negative or non-number input', function () {
+test('runner.keepDoneHours is a non-negative number (default 12) and rejects negative or non-number input', function () {
   const ctx = makeCtx();
   try {
     const d = config.describe()['runner.keepDoneHours'];
     assert.strictEqual(d.type, 'float');
-    assert.strictEqual(d.default, 48);
+    assert.strictEqual(d.default, 12);
     assert.strictEqual(d.min, 0);
     assert.ok(typeof d.help === 'string' && d.help.length > 0);
-    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 12);
 
     assert.strictEqual(config.set(ctx, 'runner.keepDoneHours', 24), 24);
     assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 24);
@@ -569,13 +585,13 @@ test('runner.keepDoneHours is a non-negative number (default 48) and rejects neg
     }, /a value is required/);
 
     fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.keepDoneHours': -5 }));
-    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 12);
     fs.writeFileSync(cpath(ctx), JSON.stringify({ 'runner.keepDoneHours': 'bogus' }));
-    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 12);
 
     config.set(ctx, 'runner.keepDoneHours', 24);
     assert.strictEqual(config.unset(ctx, 'runner.keepDoneHours'), true);
-    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 48);
+    assert.strictEqual(config.get(ctx, 'runner.keepDoneHours'), 12);
   } finally {
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
@@ -827,19 +843,17 @@ test('FAB-3871: pools.copilotMonthlyLimit and pools.parkPatterns validation', fu
     desc['pools.parkPatterns'].default.copilot = ['mutated'];
     assert.deepStrictEqual(config.describe()['pools.parkPatterns'].default, {});
 
-    assert.deepStrictEqual(
-      config.set(ctx, 'pools.parkPatterns.copilot', ['quota hit', 'rate limit']),
-      ['quota hit', 'rate limit'],
-    );
+    assert.deepStrictEqual(config.set(ctx, 'pools.parkPatterns.copilot', ['quota hit', 'rate limit']), [
+      'quota hit',
+      'rate limit',
+    ]);
     assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.copilot'), ['quota hit', 'rate limit']);
     assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns'), { copilot: ['quota hit', 'rate limit'] });
     const all = config.getAll(ctx);
     all['pools.parkPatterns'].copilot.push('tamper');
     assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.copilot'), ['quota hit', 'rate limit']);
 
-    assert.deepStrictEqual(config.set(ctx, 'pools.parkPatterns.kiro', '["credits exhausted"]'), [
-      'credits exhausted',
-    ]);
+    assert.deepStrictEqual(config.set(ctx, 'pools.parkPatterns.kiro', '["credits exhausted"]'), ['credits exhausted']);
     assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.kiro'), ['credits exhausted']);
     assert.strictEqual(config.unset(ctx, 'pools.parkPatterns.kiro'), true);
     assert.deepStrictEqual(config.get(ctx, 'pools.parkPatterns.kiro'), []);
@@ -852,7 +866,12 @@ test('FAB-3871: pools.copilotMonthlyLimit and pools.parkPatterns validation', fu
     assert.throws(() => config.set(ctx, 'pools.parkPatterns.copilot', ['']), /non-empty/);
     assert.throws(() => config.set(ctx, 'pools.parkPatterns.copilot', ['bad\nline']), /control characters/);
     assert.throws(
-      () => config.set(ctx, 'pools.parkPatterns.copilot', Array.from({ length: 51 }, (_, i) => 'p' + i)),
+      () =>
+        config.set(
+          ctx,
+          'pools.parkPatterns.copilot',
+          Array.from({ length: 51 }, (_, i) => 'p' + i),
+        ),
       /too many patterns/,
     );
     assert.throws(() => config.set(ctx, 'pools.parkPatterns', '{"__proto__": ["x"]}'), /invalid pool source/);

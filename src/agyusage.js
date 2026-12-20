@@ -15,6 +15,11 @@ const AGY_TIMEOUT_MS = 60000;
 // with stdin closed. A detached child is not reaped with us, so the timeout ends the whole process group.
 const KILL_GRACE_MS = 1500;
 const REAP_WAIT_MS = 1000;
+// A caller with a time budget gets its answer, and no process left behind, before the budget ends: the request to end
+// and the forced end both fit into it.
+const BUDGET_GRACE_MS = 500;
+// /credits is the lesser half: it must be gone early enough that the /usage answer still arrives in time.
+const CREDITS_RESERVE_MS = 500;
 const MAX_OUT = 16 * 1024 * 1024;
 
 function groupAlive(pid) {
@@ -36,6 +41,7 @@ function killGroup(pid, sig) {
 
 function defaultRunner(cmd, args, opts) {
   const timeoutMs = (opts && opts.timeoutMs) || AGY_TIMEOUT_MS;
+  const graceMs = (opts && opts.graceMs) || KILL_GRACE_MS;
   return new Promise(function (resolve) {
     let child;
     const posix = process.platform !== 'win32';
@@ -55,6 +61,9 @@ function defaultRunner(cmd, args, opts) {
     let timedOut = false;
     let spawnError = null;
     let settled = false;
+    // No timer here is unref'ed: once the child is gone it can be all that keeps the process up until we answer.
+    let grace = null;
+    let drained = null;
     const cap = function (cur, chunk) {
       return cur.length < MAX_OUT ? cur + chunk : cur;
     };
@@ -70,6 +79,8 @@ function defaultRunner(cmd, args, opts) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(grace);
+      clearTimeout(drained);
       // nothing may outlive the reading: a grandchild left in the group is ended too
       const result = {
         code: typeof code === 'number' ? code : 1,
@@ -81,7 +92,7 @@ function defaultRunner(cmd, args, opts) {
       if (!posix || !child.pid) return resolve(result);
       killGroup(child.pid, 'SIGKILL');
       // answer only once the group is really gone (a killed child stays a zombie until it is reaped)
-      const until = Date.now() + REAP_WAIT_MS;
+      const until = Date.now() + Math.min(REAP_WAIT_MS, graceMs);
       const poll = function () {
         if (!groupAlive(child.pid) || Date.now() >= until) return resolve(result);
         setTimeout(poll, 20);
@@ -92,9 +103,9 @@ function defaultRunner(cmd, args, opts) {
       timedOut = true;
       if (!child.pid) return finish(1);
       killGroup(child.pid, 'SIGTERM');
-      setTimeout(function () {
+      grace = setTimeout(function () {
         finish(1);
-      }, KILL_GRACE_MS);
+      }, graceMs);
     }, timeoutMs);
     child.on('error', function (e) {
       spawnError = e;
@@ -105,7 +116,9 @@ function defaultRunner(cmd, args, opts) {
       finish(code);
     });
     child.on('exit', function (code) {
-      setTimeout(function () {
+      if (settled) return;
+      clearTimeout(timer); // it answered in time; only its output may still be on the way
+      drained = setTimeout(function () {
         finish(code);
       }, 300);
     });
@@ -300,12 +313,45 @@ async function readUsage(ctx, opts) {
   opts = opts || {};
   const runner = typeof opts.runner === 'function' ? opts.runner : defaultRunner;
   const timeoutMs = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : AGY_TIMEOUT_MS;
+  const remaining = typeof opts.remaining === 'function' ? opts.remaining : null;
   const nowMs = typeof opts.now === 'function' ? opts.now() : Date.now();
   const readAt = new Date(nowMs).toISOString();
 
+  if (typeof opts.runner !== 'function' && process.env.KEYFLIP_TEST_OFFLINE === '1') {
+    return {
+      status: 'unknown',
+      readAt: readAt,
+      credits: null,
+      groups: {},
+      windows: [],
+      reason: 'agy is offline (test)',
+    };
+  }
+
+  // -> the options of one call, or null when there is no time left for it
+  const callOpts = function (reserveMs) {
+    if (!remaining) return { timeoutMs: timeoutMs };
+    const rem = remaining();
+    const graceMs = Math.min(BUDGET_GRACE_MS, Math.ceil(rem / 10));
+    const ms = Math.min(timeoutMs, rem - graceMs - reserveMs);
+    return ms > 0 ? { timeoutMs: ms, graceMs: graceMs } : null;
+  };
+
+  const usageOpts = callOpts(0);
+  if (!usageOpts) {
+    return {
+      status: 'unknown',
+      readAt: readAt,
+      credits: null,
+      groups: {},
+      windows: [],
+      reason: 'agy did not answer in time',
+    };
+  }
+
   let usageRes;
   try {
-    usageRes = await runner('agy', ['-p', '/usage', '--output-format', 'json'], { timeoutMs: timeoutMs });
+    usageRes = await runner('agy', ['-p', '/usage', '--output-format', 'json'], usageOpts);
   } catch (e) {
     usageRes = null;
   }
@@ -334,14 +380,17 @@ async function readUsage(ctx, opts) {
 
   let credits = null;
   if (opts.includeCredits !== false) {
-    let credRes;
-    try {
-      credRes = await runner('agy', ['-p', '/credits', '--output-format', 'json'], { timeoutMs: timeoutMs });
-    } catch (e) {
-      credRes = null;
-    }
-    if (credRes && credRes.code === 0 && credRes.stdout) {
-      credits = parseCreditsJson(credRes.stdout);
+    const creditsOpts = callOpts(CREDITS_RESERVE_MS);
+    if (creditsOpts) {
+      let credRes;
+      try {
+        credRes = await runner('agy', ['-p', '/credits', '--output-format', 'json'], creditsOpts);
+      } catch (e) {
+        credRes = null;
+      }
+      if (credRes && credRes.code === 0 && credRes.stdout) {
+        credits = parseCreditsJson(credRes.stdout);
+      }
     }
   }
 

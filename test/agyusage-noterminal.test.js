@@ -37,13 +37,17 @@ function fakeAgy(body) {
   return dir;
 }
 
+// Offline test mode starts no agy at all (FAB-4915); here the fake one is first on PATH, so the mode is off meanwhile.
 async function withPath(dir, fn) {
   const saved = process.env.PATH;
+  const offline = process.env.KEYFLIP_TEST_OFFLINE;
   process.env.PATH = dir + path.delimiter + saved;
+  delete process.env.KEYFLIP_TEST_OFFLINE;
   try {
     return await fn();
   } finally {
     process.env.PATH = saved;
+    if (offline !== undefined) process.env.KEYFLIP_TEST_OFFLINE = offline;
   }
 }
 

@@ -132,11 +132,21 @@ function procDeps(deps) {
   return undefined;
 }
 
+// An array of processes at risk, or null when the process table could not be read: null is "unknown",
+// never "nothing at risk" (a critical job of another tool may be cut by the quit).
 function atRiskFor(ctx, tool, deps) {
-  if (deps && typeof deps.atRisk === 'function') return deps.atRisk(tool) || [];
+  if (deps && typeof deps.atRisk === 'function') {
+    try {
+      const v = deps.atRisk(tool);
+      return Array.isArray(v) ? v : null;
+    } catch {
+      return null;
+    }
+  }
   if (!runner.APP_BUNDLES[tool]) return [];
   try {
     const groups = runner.orphansAtRisk(ctx, { tool: tool }, procDeps(deps));
+    if (!Array.isArray(groups)) return null;
     const out = [];
     groups.forEach(function (g) {
       (g.processes || []).forEach(function (p) {
@@ -145,7 +155,7 @@ function atRiskFor(ctx, tool, deps) {
     });
     return out;
   } catch {
-    return []; // an unreadable process table never blocks or fails a switch
+    return null;
   }
 }
 
@@ -160,12 +170,18 @@ function check(ctx, tool, deps) {
   deps = deps || {};
   const t = gateTool(tool);
   const owners = OWNER_TOOLS[t];
-  const atRisk = atRiskFor(ctx, t, deps);
+  const atRiskList = atRiskFor(ctx, t, deps);
+  // An unknown at-risk list must not read as "nothing at risk": every critical job holds the switch.
+  const atRiskUnknown = atRiskList === null;
+  const atRisk = atRiskList || [];
   let jobs;
+  let jobsUnknown = false;
   try {
     jobs = typeof deps.jobs === 'function' ? deps.jobs() : runner.list(ctx, { running: true }, procDeps(deps));
+    if (!Array.isArray(jobs)) jobsUnknown = true;
   } catch {
     jobs = [];
+    jobsUnknown = true;
   }
   const cut = function (j) {
     return atRisk.some(function (p) {
@@ -174,11 +190,13 @@ function check(ctx, tool, deps) {
   };
   const blocking = [];
   const untouched = [];
-  jobs.forEach(function (j) {
+  (jobsUnknown ? [] : jobs).forEach(function (j) {
     const mine = owners.indexOf(j.tool) !== -1;
     const risk = cut(j);
-    if (!mine && !risk) return;
+    if (!mine && !risk && !atRiskUnknown) return;
     if (j.inCritical) {
+      const reasons = (j.criticalReasons || []).slice();
+      if (atRiskUnknown && reasons.indexOf('at-risk-unknown') === -1) reasons.push('at-risk-unknown');
       blocking.push({
         id: j.id,
         owner: j.owner,
@@ -187,19 +205,35 @@ function check(ctx, tool, deps) {
         pid: j.pid || null,
         lock: j.criticalLock || null,
         lockLabel: lockLabel(ctx, j.criticalLock),
-        reasons: j.criticalReasons || [],
+        reasons: reasons,
         atRisk: risk,
       });
-    } else {
+    } else if (mine || risk) {
       untouched.push({ id: j.id, owner: j.owner, tool: j.tool, atRisk: risk });
     }
   });
+  // The job list itself could not be read: we cannot name the critical job, but we must not quit either.
+  if (jobsUnknown) {
+    blocking.push({
+      id: 'unknown',
+      owner: 'unknown',
+      tool: t,
+      label: null,
+      pid: null,
+      lock: null,
+      lockLabel: null,
+      reasons: ['jobs-unknown'],
+      atRisk: false,
+    });
+  }
   return {
     tool: t,
     decision: blocking.length ? 'wait' : 'go',
     blocking: blocking,
     atRisk: atRisk,
     untouched: untouched,
+    atRiskUnknown: atRiskUnknown,
+    jobsUnknown: jobsUnknown,
   };
 }
 

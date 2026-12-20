@@ -135,3 +135,140 @@ test('license ids are unique and prefixed', () => {
     seen.add(id);
   }
 });
+
+function badPath(dir) {
+  const plain = path.join(dir, 'plain');
+  fs.writeFileSync(plain, 'x');
+  return path.join(plain, 'sub', 'licenses.json');
+}
+
+function storePaths(t) {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return { file: path.join(dir, 'licenses.json'), bad: badPath(dir) };
+}
+
+const fields = { email: 'a@example.test', tier: 'pro', months: 1 };
+
+test('create on an unwritable store throws EPERSIST and keeps nothing', (t) => {
+  const { bad } = storePaths(t);
+  const store = new LicenseStore({ file: bad });
+  assert.throws(() => store.create(fields), (e) => {
+    assert.strictEqual(e.code, 'EPERSIST');
+    assert.strictEqual(e.message, 'license store write failed');
+    assert.ok(!e.message.includes(bad));
+    assert.match(e.cause, /^E[A-Z]+$/);
+    return true;
+  });
+  assert.strictEqual(store.list().length, 0);
+});
+
+test('create with an existing licenseId restores the old record on failure', (t) => {
+  const { file, bad } = storePaths(t);
+  const store = new LicenseStore({ file });
+  const old = store.create(fields);
+  store.file = bad;
+  assert.throws(() => store.create({ ...fields, licenseId: old.licenseId, email: 'b@example.test' }), {
+    code: 'EPERSIST',
+  });
+  assert.strictEqual(store.get(old.licenseId), old);
+  assert.strictEqual(store.get(old.licenseId).email, fields.email);
+});
+
+test('revoke on an unwritable store reports persist-failed and keeps the record active', (t) => {
+  const { file, bad } = storePaths(t);
+  const store = new LicenseStore({ file });
+  const { licenseId } = store.create(fields);
+  store.file = bad;
+  const result = store.revoke(licenseId, 'x');
+  const rec = store.get(licenseId);
+  assert.deepStrictEqual(result, { ok: false, reason: 'persist-failed', record: rec });
+  assert.strictEqual(rec.status, 'active');
+  assert.strictEqual(rec.revokedAt, null);
+  assert.strictEqual(rec.revokeReason, null);
+  assert.deepStrictEqual(new LicenseStore({ file }).get(licenseId), rec);
+  store.file = file;
+  assert.strictEqual(store.revoke(licenseId, 'retry').ok, true);
+  assert.strictEqual(new LicenseStore({ file }).get(licenseId).revokeReason, 'retry');
+});
+
+test('supersede and reissue roll back on failure', (t) => {
+  const { file, bad } = storePaths(t);
+  const store = new LicenseStore({ file });
+  const old = store.create(fields);
+  const before = { ...old };
+  store.file = bad;
+  assert.throws(() => store.supersede(old.licenseId, { licenseId: 'lic_FAKE1' }), { code: 'EPERSIST' });
+  assert.deepStrictEqual(old, before);
+  assert.throws(() => store.reissue(old.licenseId, fields), { code: 'EPERSIST' });
+  assert.deepStrictEqual(store.list(), [before]);
+  store.file = file;
+  const fresh = store.reissue(old.licenseId, { ...fields, licenseId: old.licenseId });
+  assert.notStrictEqual(fresh.licenseId, old.licenseId);
+  assert.strictEqual(store.get(old.licenseId).status, 'superseded');
+  assert.strictEqual(store.reissue('lic_missing', fields), null);
+});
+
+test('reissue persists both sides of the link in one write', (t) => {
+  const { file } = storePaths(t);
+  const store = new LicenseStore({ file });
+  const old = store.create(fields);
+  const persist = t.mock.method(store, '_persist');
+  const fresh = store.reissue(old.licenseId, fields);
+  assert.strictEqual(persist.mock.callCount(), 1);
+  assert.strictEqual(fresh.supersedes, old.licenseId);
+  assert.strictEqual(old.status, 'superseded');
+  assert.strictEqual(old.supersededBy, fresh.licenseId);
+  const reopened = new LicenseStore({ file });
+  assert.deepStrictEqual(reopened.get(old.licenseId), old);
+  assert.deepStrictEqual(reopened.get(fresh.licenseId), fresh);
+});
+
+test('memory store supports create and revoke and rolls back unexpected errors', () => {
+  const store = new LicenseStore();
+  const old = store.create(fields);
+  assert.strictEqual(store.revoke(old.licenseId, 'x').ok, true);
+  const fresh = store.reissue(old.licenseId, fields);
+  const before = { ...fresh };
+  const failure = new Error('unexpected failure');
+  store._persist = () => {
+    throw failure;
+  };
+  assert.throws(() => store.revoke(fresh.licenseId, 'x'), failure);
+  assert.deepStrictEqual(fresh, before);
+});
+
+test('a failed rename removes the temporary file and preserves the previous link', (t) => {
+  const { file } = storePaths(t);
+  const store = new LicenseStore({ file });
+  const old = store.create(fields);
+  const first = store.reissue(old.licenseId, fields);
+  const target = path.join(path.dirname(file), 'directory');
+  fs.mkdirSync(target);
+  store.file = target;
+  assert.throws(() => store.reissue(old.licenseId, fields), { code: 'EPERSIST' });
+  assert.strictEqual(fs.existsSync(target + '.tmp.' + process.pid), false);
+  assert.strictEqual(old.status, 'superseded');
+  assert.strictEqual(old.supersededBy, first.licenseId);
+  assert.deepStrictEqual(store.list(), new LicenseStore({ file }).list());
+});
+
+test('a timed-out write cleans up a stale temporary file and permits retry', (t) => {
+  const { file } = storePaths(t);
+  const store = new LicenseStore({ file });
+  const tmp = file + '.tmp.' + process.pid;
+  fs.writeFileSync(tmp, 'stale');
+  const write = t.mock.method(fs, 'writeFileSync', () => {
+    throw Object.assign(new Error(file), { code: 'ETIMEDOUT' });
+  });
+  assert.throws(() => store.create(fields), {
+    code: 'EPERSIST',
+    cause: 'ETIMEDOUT',
+    message: 'license store write failed',
+  });
+  write.mock.restore();
+  assert.strictEqual(fs.existsSync(tmp), false);
+  assert.strictEqual(store.list().length, 0);
+  const rec = store.create(fields);
+  assert.deepStrictEqual(new LicenseStore({ file }).list(), [rec]);
+});

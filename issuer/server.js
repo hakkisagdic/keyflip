@@ -17,6 +17,8 @@
 //     which reads issuer/private/issuer.key (0600). This module never reads,
 //     logs, or serialises the key or any minted token. The token is handed to an
 //     out-of-band delivery stub (deliverLicense) and is otherwise discarded.
+//     An order is recorded only after its delivery succeeded; a failed delivery
+//     answers 502 so the provider retries.
 //   * Provider webhook secrets come ONLY from process.env (never argv, never
 //     disk, never logs). We resolve them by a fixed env-var name per provider.
 //   * The RAW body is verified BEFORE parsing so a forged/tampered payload can
@@ -156,6 +158,8 @@ function defaultDeliverLicense(/* record, token */) {
 // ---- ledger (idempotency) ----------------------------------------------------
 // In-memory Map keyed by orderId, optionally mirrored to a 0600 JSON file so a
 // restart still refuses to double-issue. The file holds NO token — metadata only.
+// An order is recorded only after its delivery succeeded; a failed delivery
+// answers 502 so the provider retries.
 
 function loadLedgerFile(file, ledger) {
   if (!file) return;
@@ -202,6 +206,7 @@ function persistLedgerFile(file, ledger) {
 
 // ---- small http helpers ------------------------------------------------------
 function sendJson(res, status, obj) {
+  if (res.writableEnded || res.destroyed) return;
   const body = Buffer.from(JSON.stringify(obj), 'utf8');
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length });
   res.end(body);
@@ -246,7 +251,8 @@ function readRawBody(req, limit) {
 //   secretForProvider(provider) -> secret | undefined
 //   productToTier(product) -> tier | null
 //   signLicense(payload) -> token string
-//   deliverLicense(record, token) -> void   (out-of-band; must not log token)
+//   deliverLicense(record, token) -> void | Promise   (out-of-band; must not log token; throw, reject or time out to make the provider retry)
+//   deliveryTimeoutMs -> number (default 15000)
 //   expiryFor(tier) -> ISO expiry string | null
 //   now() -> ISO string     ledgerFile -> path | null     ledger -> Map     log -> fn
 //   admin -> an admin handler (issuer/admin.js) mounted at /admin
@@ -270,6 +276,12 @@ function createIssuer(deps) {
     };
   const ledgerFile = deps.ledgerFile || null;
   const ledger = deps.ledger || new Map();
+  // Order ids whose delivery runs now; memory only, never persisted.
+  const delivering = new Set();
+  const deliveryTimeoutMs =
+    typeof deps.deliveryTimeoutMs === 'number' && Number.isFinite(deps.deliveryTimeoutMs) && deps.deliveryTimeoutMs > 0
+      ? deps.deliveryTimeoutMs
+      : 15000;
   // Optional admin panel (issuer/admin.js) and event log (issuer/store.js).
   // Both are absent by default so the webhook router keeps working standalone.
   const admin = deps.admin || null;
@@ -296,6 +308,33 @@ function createIssuer(deps) {
     };
 
   loadLedgerFile(ledgerFile, ledger);
+
+  // Run deliverLicense and settle within deliveryTimeoutMs. A synchronous throw
+  // becomes a rejection; any resolved value is success. The two-argument .then
+  // also handles a rejection that arrives after the timeout won, so Node raises
+  // no unhandledRejection. The error is never logged or returned.
+  function deliverWithin(record, token) {
+    return new Promise(function (resolve, reject) {
+      const timer = setTimeout(function () {
+        reject(new Error('delivery timed out'));
+      }, deliveryTimeoutMs);
+      timer.unref();
+      Promise.resolve()
+        .then(function () {
+          return deliverLicense(record, token);
+        })
+        .then(
+          function () {
+            clearTimeout(timer);
+            resolve();
+          },
+          function (e) {
+            clearTimeout(timer);
+            reject(e);
+          },
+        );
+    });
+  }
 
   async function handleWebhook(provider, req, res) {
     if (!PROVIDER_RE.test(provider)) {
@@ -374,6 +413,13 @@ function createIssuer(deps) {
     }
 
     // 4) Idempotency: a replay of the same orderId must NOT mint again.
+    // A webhook for an order whose delivery runs now answers 503 (retryable).
+    // No await may sit between this check and delivering.add() below.
+    if (delivering.has(orderId)) {
+      log({ evt: 'webhook', provider: provider, status: 503, orderId: orderId, reason: 'delivery-in-progress' });
+      sendJson(res, 503, { error: 'delivery in progress' });
+      return;
+    }
     const existing = ledger.get(orderId);
     if (existing) {
       log({
@@ -440,20 +486,36 @@ function createIssuer(deps) {
     }
 
     const record = { orderId: orderId, provider: provider, tier: tier, email: payload.email, issuedAt: issuedAt };
-    ledger.set(orderId, record);
+    delivering.add(orderId);
+    let delivered = false;
     try {
-      persistLedgerFile(ledgerFile, ledger);
+      await deliverWithin(record, token);
+      delivered = true;
+      // Recorded only now: a failure before this point leaves the order open for the retry.
+      ledger.set(orderId, record);
+      try {
+        persistLedgerFile(ledgerFile, ledger);
+      } catch (e) {
+        log({ evt: 'webhook', provider: provider, orderId: orderId, reason: 'ledger-not-persisted' });
+      }
     } catch (e) {
-      /* durability best-effort; in-memory guard still holds */
-    }
-
-    // Out-of-band delivery (stub). Token is scoped to this call only.
-    try {
-      deliverLicense(record, token);
-    } catch (e) {
-      /* delivery failures don't unmint */
+      /* never log e: it may carry the token */
+    } finally {
+      delivering.delete(orderId);
     }
     token = null; // drop the reference promptly.
+    if (!delivered) {
+      log({ evt: 'webhook', provider: provider, status: 502, orderId: orderId, reason: 'delivery-failed' });
+      recordEvent({
+        event: 'license.delivery_failed',
+        provider: provider,
+        orderId: orderId,
+        tier: tier,
+        note: 'delivery failed; provider should retry',
+      });
+      sendJson(res, 502, { error: 'delivery failed' });
+      return;
+    }
 
     log({ evt: 'webhook', provider: provider, status: 200, orderId: orderId, tier: tier, issued: true });
     recordEvent({

@@ -31,6 +31,9 @@ const SECRET_DIRS = [
   // Downloaded local ML models and runtime (`keyflip conv profanity-model install`): large
   // binary weights/node_modules kept under configDir, never versioned, backed up or synced.
   'models',
+  // Remote MCP login (`keyflip mcp --http`): the password hash, static bearer-token hashes, OAuth
+  // clients and issued token hashes. Hashes only, but still the server's credentials.
+  'mcp-remote',
 ];
 // Secret-shaped files, by extension (no leading dot).
 // `pre-scrub` is the reversible-copy suffix `memory audit --apply` leaves behind: a redacted keepsake
