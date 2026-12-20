@@ -7,6 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import * as lockfile from '../src/lockfile.js';
 import * as convindex from '../src/convindex.js';
+import * as writeindex from '../src/writeindex.js';
 import { tmpdir } from './helpers.js';
 import { raceForLock, wrongRounds, deadPid } from './helpers-lockrace.js';
 
@@ -112,6 +113,81 @@ test('FAB-5248: an embedding run whose lock was taken over leaves the new holder
   fs.writeFileSync(file, theirs);
   convindex._writeEmbedLock(ctx, { ...info, token: mine.token, done: 4 });
   assert.strictEqual(fs.readFileSync(file, 'utf8'), theirs);
+});
+
+// Runs `run` while another live process holds `lock`. At its first pause the Mac sleeps for three hours, and the
+// holder is gone when it wakes. `run` returns the text of the lock it then got. -> that lock's age at birth (ms)
+function ageAfterSleep(lock, holder, run) {
+  const RealDate = Date;
+  const wait = Atomics.wait;
+  let slept = 0;
+  class SleptDate extends RealDate {
+    constructor(...args) {
+      if (args.length) super(...args);
+      else super(RealDate.now() + slept);
+    }
+    static now() {
+      return RealDate.now() + slept;
+    }
+  }
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const now = new Date();
+  fs.writeFileSync(
+    lock,
+    JSON.stringify({
+      pid: process.ppid,
+      at: now.getTime(),
+      updatedAt: now.getTime(),
+      startedAt: now.toISOString(),
+      ...holder,
+    }),
+  );
+  globalThis.Date = SleptDate;
+  Atomics.wait = function (...args) {
+    if (!slept) {
+      slept = 3 * 60 * 60 * 1000;
+      fs.rmSync(lock, { force: true });
+    }
+    return wait.apply(Atomics, args);
+  };
+  try {
+    const cur = JSON.parse(run());
+    assert.ok(slept, 'it had to wait');
+    return SleptDate.now() - (cur.updatedAt || RealDate.parse(cur.startedAt));
+  } finally {
+    globalThis.Date = RealDate;
+    Atomics.wait = wait;
+  }
+}
+
+test('FAB-5248: a lock taken after a long wait carries the time it was taken, not the time the wait began', function () {
+  const ctx = { configDir: tmpdir() };
+  const read = (file) => fs.readFileSync(file, 'utf8');
+  const writes = writeindex.lockPath(ctx);
+  const embed = convindex.embedLockPath(ctx);
+  const rctx = { convIndexDir: path.join(ctx.configDir, 'conv-index', 'raw') };
+  const raw = path.join(rctx.convIndexDir, 'build.lock');
+  const ages = {
+    writes: ageAfterSleep(
+      writes,
+      {},
+      () => writeindex._withWriteLock(ctx, { lockTimeoutMs: 2000 }, () => read(writes)).value,
+    ),
+    embed: ageAfterSleep(path.join(path.dirname(embed), 'meta.lock'), {}, function () {
+      const res = convindex.acquireEmbedLock(ctx, { pid: process.pid, startedAt: new Date().toISOString() });
+      assert.strictEqual(res.acquired, true);
+      return read(embed);
+    }),
+    raw: ageAfterSleep(raw, { purpose: 'embed-raw' }, function () {
+      assert.ok(convindex._acquireRawLock(rctx, { waitEmbedMs: 2000 }));
+      return read(raw);
+    }),
+  };
+  assert.deepStrictEqual(
+    Object.entries(ages).filter((x) => x[1] > 60 * 1000),
+    [],
+    'born stale',
+  );
 });
 
 test('FAB-5248: the heartbeat of a run does not bring back a lock that is gone', function () {

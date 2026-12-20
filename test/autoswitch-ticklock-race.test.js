@@ -50,6 +50,29 @@ test('FAB-5248: a tick that is about to delete a dead lock does not delete the l
   assert.strictEqual([mine, rival].filter((x) => x.acquired).length, 1);
 });
 
+test('FAB-5248: a tick lock that cannot be created is an answer, and a running tick is still named', function () {
+  const ctx = { configDir: tmpdir() };
+  const file = path.join(ctx.configDir, autosw.TICK_LOCK_FILE);
+  const opts = { pidMatchesLock: () => true };
+  const real = fs.writeFileSync;
+  const onFullDisk = function () {
+    fs.writeFileSync = function (target, ...rest) {
+      if (String(target).startsWith(file)) throw Object.assign(new Error('no space left'), { code: 'ENOSPC' });
+      return real.call(fs, target, ...rest);
+    };
+    try {
+      return autosw.acquireTickLock(ctx, opts);
+    } finally {
+      fs.writeFileSync = real;
+    }
+  };
+  const none = onFullDisk();
+  assert.deepStrictEqual([none.acquired, none.unknown, none.reason], [false, true, 'lock create error: ENOSPC']);
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, startedAt: Date.now(), token: 'running' }) + '\n');
+  const running = onFullDisk();
+  assert.deepStrictEqual([running.acquired, running.unknown, running.pid], [false, false, process.pid]);
+});
+
 test('FAB-5248: of many processes that meet a dead switch lock exactly one takes it', async function () {
   const pid = deadPid();
   const held = await raceForLock(tmpdir(), {

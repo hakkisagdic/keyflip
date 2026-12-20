@@ -903,6 +903,7 @@ function acquireEmbedLock(ctx, info, shard) {
   if (targetShard) payload.shard = { k: targetShard.k, n: targetShard.n };
 
   const res = withMetaLock(ctx, function () {
+    if (!(info && info.updatedAt)) payload.updatedAt = Date.now(); // the wait for meta.lock may have been long
     for (const entry of listEmbedLockEntries(ctx)) {
       if (entry.file === file) continue;
       if (!locksConflict(targetShard, entry.shard)) continue;
@@ -5834,16 +5835,16 @@ function acquireRawLock(rctx, opts) {
   opts = opts || {};
   const file = rawLockPath(rctx);
   const token = makeLockToken();
-  const info = { pid: process.pid, startedAt: new Date().toISOString(), token: token };
-  if (opts.purpose) info.purpose = opts.purpose;
-  const body = JSON.stringify(info) + '\n';
   const waitUntil = opts.waitEmbedMs > 0 ? Date.now() + opts.waitEmbedMs : 0;
   for (;;) {
-    const claim = _lockfile.claimLockFile(file, body, rawLockLive);
+    // The time of this try: a lock that carries the time the wait began can be born stale (a Mac that slept).
+    const info = { pid: process.pid, startedAt: new Date().toISOString(), token: token };
+    if (opts.purpose) info.purpose = opts.purpose;
+    const claim = _lockfile.claimLockFile(file, JSON.stringify(info) + '\n', rawLockLive);
     if (claim.acquired) break;
     const cur = claim.holder;
     // The slice of a raw embedding in another process ends soon: wait for it.
-    const slice = cur && rawLockLive(cur) && cur.purpose === 'embed-raw' && cur.pid !== process.pid;
+    const slice = cur && cur.purpose === 'embed-raw' && cur.pid !== process.pid;
     if (!slice || Date.now() >= waitUntil) return null;
     sleepSync(RAW_LOCK_POLL_MS);
   }

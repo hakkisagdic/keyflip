@@ -122,7 +122,7 @@ m._updateJob(${JSON.stringify(ctx)}, '${ID}', (r) => { r.n++; return r; });`,
   );
   const r = spawnSync(process.execPath, [rival], { timeout: 4000, encoding: 'utf8' });
   assert.strictEqual(r.stdout.trim(), 'ready', 'the rival got as far as the lock: ' + r.stderr);
-  assert.notStrictEqual(r.status, 0);
+  assert.strictEqual(r.error && r.error.code, 'ETIMEDOUT', 'it waits: ' + r.stderr);
   assert.strictEqual(fs.readFileSync(lock, 'utf8'), text);
   assert.strictEqual(JSON.parse(fs.readFileSync(recordFile(ctx.configDir), 'utf8')).n, 0);
 });

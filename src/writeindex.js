@@ -170,8 +170,7 @@ function withWriteLock(ctx, opts, fn) {
   const deadline = Date.now() + waitMs;
   const token = process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex');
   fs.mkdirSync(dirOf(ctx), { recursive: true });
-  const now = Date.now();
-  const text = JSON.stringify({ pid: process.pid, at: now, updatedAt: now, token: token }) + '\n';
+  let text = '';
   const isLive = function (cur) {
     if (!cur.pid || !pidAlive(cur.pid)) return false;
     const beat = Number(cur.updatedAt || cur.at || 0);
@@ -180,6 +179,9 @@ function withWriteLock(ctx, opts, fn) {
   let acquired = false;
   for (;;) {
     try {
+      // The time of this try: a lock written with the time the wait began is born stale when the Mac slept meanwhile.
+      const now = Date.now();
+      text = JSON.stringify({ pid: process.pid, at: now, updatedAt: now, token: token }) + '\n';
       acquired = _lockfile.claimLockFile(file, text, isLive).acquired;
     } catch {
       /* tried again until the deadline */

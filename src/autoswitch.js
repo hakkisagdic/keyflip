@@ -2205,8 +2205,14 @@ function acquireTickLock(ctx, opts) {
 
   // Another turn means that a lock went away in between, or that another process is removing this dead one.
   for (let attempt = 0; attempt < 20; attempt++) {
-    if (_lockfile.createLockFile(lockPath, payload)) {
-      return { acquired: true, path: lockPath, token: token, pid: pid, startedAt: nowMs };
+    let createError = null;
+    try {
+      if (_lockfile.createLockFile(lockPath, payload)) {
+        return { acquired: true, path: lockPath, token: token, pid: pid, startedAt: nowMs };
+      }
+    } catch (e) {
+      // A full disk, no write permission. The lock of a running tick can still be read, so that is looked at first.
+      createError = (e && e.code) || 'error';
     }
     let raw;
     try {
@@ -2219,6 +2225,16 @@ function acquireTickLock(ctx, opts) {
         startedAt: null,
         unknown: true,
         reason: 'lock read error',
+      };
+    }
+    if (raw === null && createError) {
+      return {
+        acquired: false,
+        pid: null,
+        ageSeconds: null,
+        startedAt: null,
+        unknown: true,
+        reason: 'lock create error: ' + createError,
       };
     }
     if (raw === null) continue;
