@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import http from 'http';
+import os from 'os';
 import path from 'path';
 import cp from 'child_process';
 import crypto from 'crypto';
@@ -513,8 +514,8 @@ test('embed batches retry a flaky endpoint instead of failing the run', async fu
 });
 
 // `count` one-message conversations. `failWith` gets the number of the distinct source being sent, or 'probe' for any
-// other request, and returns the error message it fails with (null = it embeds).
-async function embedMany(count, failWith, prepare) {
+// other request, and returns the error message it fails with (null = it embeds). `options` go to the embedding build.
+async function embedMany(count, failWith, prepare, options) {
   const ctx = ctxFor();
   for (let n = 1; n <= count; n++) {
     writeClaude(ctx, 'src-' + n, [
@@ -529,6 +530,7 @@ async function embedMany(count, failWith, prepare) {
   const probes = [];
   let calls = 0;
   const report = await convindex.build(ctx, {
+    ...options,
     embed: true,
     sleep: async () => {},
     post: async function (_url, body) {
@@ -610,6 +612,71 @@ test('FAB-5248: one or two bad sources are recorded without a probe', async func
   assert.strictEqual(probes.length, 0);
   assert.strictEqual(report.embedded, 3);
   assert.strictEqual(report.embedding.skipped.length, 2);
+});
+
+// Every request fails with http 500, and a hold file appears during request `at` (three requests per source).
+async function failThenPause(count, at) {
+  const hold = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-hold-')), 'hold');
+  let sent = 0;
+  return embedMany(
+    count,
+    () => {
+      if (++sent === at) fs.writeFileSync(hold, '');
+      return 'embed endpoint returned http 500';
+    },
+    null,
+    { holdFiles: [hold] },
+  );
+}
+
+test('FAB-5248: three failures and then a pause: nobody asked the endpoint, so no source is recorded as skipped', async function () {
+  // With three conversations the third failure is also the last source of the list.
+  for (const count of [5, 3]) {
+    const { report, tried, probes } = await failThenPause(count, 9);
+    assert.strictEqual(tried, 3);
+    assert.strictEqual(probes.length, 0, 'no request after the pause');
+    assert.strictEqual(report.embedding.errors, 3);
+    assert.strictEqual(report.embedding.paused, true);
+    assert.ok(report.embedding.holdFile, 'the report names the hold file');
+    assert.strictEqual(report.embedding.skipped, undefined);
+    assert.strictEqual(report.embedding.stoppedOnErrors, undefined);
+    assert.strictEqual(report.embedding.remainingSources, count, 'the failed sources are still to be done');
+  }
+});
+
+test('FAB-5248: one failure and then a pause: the failed source stays pending, not skipped', async function () {
+  // The pause comes after the first source (request 3), or inside the second one (request 4).
+  for (const [at, tried] of [
+    [3, 1],
+    [4, 2],
+  ]) {
+    const run = await failThenPause(5, at);
+    assert.strictEqual(run.tried, tried);
+    assert.strictEqual(run.calls, at);
+    assert.strictEqual(run.report.embedding.errors, 1);
+    assert.strictEqual(run.report.embedding.paused, true);
+    assert.strictEqual(run.report.embedding.skipped, undefined);
+    assert.strictEqual(run.report.embedding.remainingSources, 5);
+  }
+});
+
+test('FAB-5248: one failure and then the time limit: the failed source stays pending, not skipped', async function () {
+  let now = 1_700_000_000_000;
+  let sent = 0;
+  const { report, tried } = await embedMany(
+    5,
+    () => {
+      if (++sent === 3) now += 61_000;
+      return 'embed endpoint returned http 500';
+    },
+    null,
+    { maxRunMinutes: 1, clock: () => now },
+  );
+  assert.strictEqual(tried, 1);
+  assert.strictEqual(report.stopped.reason, 'time');
+  assert.strictEqual(report.embedding.errors, 1);
+  assert.strictEqual(report.embedding.skipped, undefined);
+  assert.strictEqual(report.embedding.remainingSources, 5);
 });
 
 test('FAB-5248: a local write error stops the run after three sources, without a probe', async function () {
