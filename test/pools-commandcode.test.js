@@ -13,6 +13,7 @@ const MIN = 60 * 1000;
 const iso = (ms) => new Date(ms).toISOString();
 
 const FAKE_KEY = 'FAKE-commandcode-secret-key-000000001'; // length 37
+const FAKE_B = 'FAKE-commandcode-secret-key-000000002';
 const FAKE_EMAIL = 'user@example.invalid';
 
 function ctxFor(t) {
@@ -543,11 +544,7 @@ test('quotatable: Command Code cache is hidden after logout, login change, or mi
   assert.strictEqual(loggedOutCc[0].unit, 'usd');
 
   // After login change (different apiKey): no old alice row shown.
-  writeCommandCodeAuth(ctx, {
-    apiKey: crypto.randomUUID(),
-    userName: 'bob',
-    userId: 'usr_2',
-  });
+  writeCommandCodeAuth(ctx, { apiKey: FAKE_B, userName: 'bob', userId: 'usr_2' });
   const switchedNoCov = await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {}, coverage: false });
   assert.strictEqual(switchedNoCov.filter((r) => r.tool === 'commandcode').length, 0);
   const switchedCov = await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {} });
