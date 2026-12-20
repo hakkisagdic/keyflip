@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx, slow } from './helpers.js';
+import { makeCtx } from './helpers.js';
 import * as ls from '../src/limitswitch.js';
 import * as lock from '../src/lock.js';
 import * as pace from '../src/pace.js';
@@ -299,19 +299,72 @@ test('switchInPlace and stop-failure hook defer cleanly when pace-pick lock is h
     }),
   });
 
+  const spyLock = function (acquireImpl) {
+    const seen = [];
+    return {
+      calls: seen,
+      lock: {
+        acquire: function (configDir, opts) {
+          seen.push(Object.assign({}, opts));
+          return acquireImpl(configDir, opts);
+        },
+      },
+    };
+  };
+  const busyAcquire = async function () {
+    const err = new Error('lock busy');
+    err.code = 'ELOCKED';
+    throw err;
+  };
+
   const held = await lock.acquire(ctx.configDir, { resource: 'pace-pick' });
   try {
-    const t0 = Date.now();
+    const swSpy = spyLock(lock.acquire);
     const r = await ls.switchInPlace(
       ctx,
       { account: 'spent', text: "You've hit your weekly limit" },
-      Object.assign({}, baseDeps, { lockTimeoutMs: 150 }),
+      Object.assign({}, baseDeps, { lockTimeoutMs: 150, lock: swSpy.lock }),
     );
-    assert.ok(Date.now() - t0 < 3000 * slow(), 'bounded by hook lock budget');
+    assert.deepStrictEqual(
+      swSpy.calls.filter((o) => o && o.resource === 'pace-pick'),
+      [{ resource: 'pace-pick', timeoutMs: 150 }],
+    );
     assert.deepStrictEqual(r, { ok: false, switched: false, deferred: true, reason: 'deferred: lock busy' });
     assert.deepStrictEqual(calls, []);
     assert.deepStrictEqual(pace.readState(ctx).spent, {});
     assert.strictEqual(ledger.query(ctx, { since: '24h' }).length, 0);
+
+    const defaultSpy = spyLock(busyAcquire);
+    const rDefault = await ls.switchInPlace(
+      ctx,
+      { account: 'spent', text: "You've hit your weekly limit", source: 'limit-hook' },
+      Object.assign({}, baseDeps, { lock: defaultSpy.lock }),
+    );
+    assert.strictEqual(ls.HOOK_LOCK_BUDGET_MS, 2000);
+    assert.deepStrictEqual(
+      defaultSpy.calls.filter((o) => o && o.resource === 'pace-pick'),
+      [{ resource: 'pace-pick', timeoutMs: ls.HOOK_LOCK_BUDGET_MS }],
+    );
+    assert.deepStrictEqual(rDefault, { ok: false, switched: false, deferred: true, reason: 'deferred: lock busy' });
+    assert.deepStrictEqual(calls, []);
+    assert.deepStrictEqual(pace.readState(ctx).spent, {});
+    assert.strictEqual(ledger.query(ctx, { since: '24h' }).length, 0);
+
+    await assert.rejects(
+      () =>
+        ls.switchInPlace(
+          ctx,
+          { account: 'spent', text: "You've hit your weekly limit", source: 'limit-hook' },
+          Object.assign({}, baseDeps, {
+            lock: {
+              acquire: async () => {
+                throw new Error('EACCES: lock dir unreadable');
+              },
+            },
+          }),
+        ),
+      /EACCES/,
+    );
 
     let failed = null;
     const io = {
@@ -326,23 +379,88 @@ test('switchInPlace and stop-failure hook defer cleanly when pace-pick lock is h
     const prevExit = process.exitCode;
     try {
       process.exitCode = undefined;
+      const hookSpy = spyLock(lock.acquire);
       await pacecli.paceCli(ctx, ['hook', 'stop-failure'], io, {
         env: { KEYFLIP_ACCOUNT: 'spent', KEYFLIP_SWITCH_ON_LIMIT: '1' },
         stdin: stdin,
         lockTimeoutMs: 150,
         stderr: stderr,
+        limit: Object.assign({}, baseDeps, { lock: hookSpy.lock }),
+      });
+      assert.strictEqual(process.exitCode, undefined, 'hook keeps exit 0');
+      assert.deepStrictEqual(
+        hookSpy.calls.filter((o) => o && o.resource === 'pace-pick'),
+        [{ resource: 'pace-pick', timeoutMs: 150 }],
+      );
+      assert.strictEqual(failed, null);
+      assert.match(stderrBuf.join(''), /deferred: lock busy/);
+      assert.deepStrictEqual(calls, []);
+      assert.deepStrictEqual(pace.readState(ctx).spent, {});
+
+      const hookDefaultBuf = [];
+      const hookDefaultSpy = spyLock(busyAcquire);
+      await pacecli.paceCli(ctx, ['hook', 'stop-failure'], io, {
+        env: { KEYFLIP_ACCOUNT: 'spent', KEYFLIP_SWITCH_ON_LIMIT: '1' },
+        stdin: stdin,
+        stderr: { write: (s) => hookDefaultBuf.push(String(s)) },
+        limit: Object.assign({}, baseDeps, { lock: hookDefaultSpy.lock }),
+      });
+      assert.strictEqual(process.exitCode, undefined, 'hook keeps exit 0');
+      assert.deepStrictEqual(
+        hookDefaultSpy.calls.filter((o) => o && o.resource === 'pace-pick'),
+        [{ resource: 'pace-pick', timeoutMs: 2000 }],
+      );
+      assert.match(hookDefaultBuf.join(''), /deferred: lock busy/);
+      assert.deepStrictEqual(pace.readState(ctx).spent, {});
+
+      const hookOffBuf = [];
+      const hookOffSpy = spyLock(busyAcquire);
+      await pacecli.paceCli(ctx, ['hook', 'stop-failure'], io, {
+        env: { KEYFLIP_ACCOUNT: 'spent', KEYFLIP_SWITCH_ON_LIMIT: '0' },
+        stdin: stdin,
+        lockTimeoutMs: 150,
+        stderr: { write: (s) => hookOffBuf.push(String(s)) },
+        lock: hookOffSpy.lock,
         limit: baseDeps,
       });
       assert.strictEqual(process.exitCode, undefined, 'hook keeps exit 0');
+      assert.deepStrictEqual(
+        hookOffSpy.calls.filter((o) => o && o.resource === 'pace-pick'),
+        [{ resource: 'pace-pick', timeoutMs: 150 }],
+      );
+      assert.match(hookOffBuf.join(''), /deferred: lock busy/);
+      assert.deepStrictEqual(pace.readState(ctx).spent, {});
+
+      const hookOffDefaultBuf = [];
+      const hookOffDefaultSpy = spyLock(busyAcquire);
+      await pacecli.paceCli(ctx, ['hook', 'stop-failure'], io, {
+        env: { KEYFLIP_ACCOUNT: 'spent', KEYFLIP_SWITCH_ON_LIMIT: '0' },
+        stdin: stdin,
+        stderr: { write: (s) => hookOffDefaultBuf.push(String(s)) },
+        lock: hookOffDefaultSpy.lock,
+        limit: baseDeps,
+      });
+      assert.strictEqual(process.exitCode, undefined, 'hook keeps exit 0');
+      assert.deepStrictEqual(
+        hookOffDefaultSpy.calls.filter((o) => o && o.resource === 'pace-pick'),
+        [{ resource: 'pace-pick', timeoutMs: 2000 }],
+      );
+      assert.match(hookOffDefaultBuf.join(''), /deferred: lock busy/);
+      assert.deepStrictEqual(pace.readState(ctx).spent, {});
     } finally {
       process.exitCode = prevExit;
     }
-    assert.strictEqual(failed, null);
-    assert.match(stderrBuf.join(''), /deferred: lock busy/);
-    assert.deepStrictEqual(calls, []);
-    assert.deepStrictEqual(pace.readState(ctx).spent, {});
 
-    const wr = await ls.watch(ctx, { nowMs: NOW, force: true }, Object.assign({}, baseDeps, { lockTimeoutMs: 150 }));
+    const watchSpy = spyLock(lock.acquire);
+    const wr = await ls.watch(
+      ctx,
+      { nowMs: NOW, force: true },
+      Object.assign({}, baseDeps, { lockTimeoutMs: 150, lock: watchSpy.lock }),
+    );
+    assert.deepStrictEqual(
+      watchSpy.calls.filter((o) => o && o.resource === 'pace-pick'),
+      [{ resource: 'pace-pick', timeoutMs: 150 }],
+    );
     assert.strictEqual(wr.state, 'deferred');
     assert.strictEqual(wr.deferred, true);
     assert.ok(!fs.existsSync(path.join(ctx.configDir, 'limit-watch.json')), 'missed mark not marked handled');

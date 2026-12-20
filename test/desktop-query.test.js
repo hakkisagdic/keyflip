@@ -112,6 +112,8 @@ test('waitForQuit returns at once while only a CLI runs; it still waits for the 
   await withMode('cli', async function () {
     const t0 = Date.now();
     await cli.waitForQuit(ctx); // the default timeout is 20 s
+    // slow() (test/helpers.js) is capped at 8, so the bound is at most 16 s and stays below the 20 s default wait
+    // that the broken code would take.
     assert.ok(Date.now() - t0 < 2000 * slow(), 'no wait: the desktop app is already gone');
   });
   await withMode('running', async function () {
