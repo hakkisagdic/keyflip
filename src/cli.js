@@ -17227,6 +17227,7 @@ function captureApp(ctx, nameArg, opts) {
   const uuidHit = byUuid.length === 1 ? byUuid[0] : null;
   let email = det.emailSource === 'token' ? det.email : null;
   if (!email && uuidHit && uuidHit.email) email = uuidHit.email;
+  const storeEmail = !email && !!det.email;
   if (!email) email = det.email || null;
   // A store-scanned email (not from the token, no profile with the token's account uuid) that a saved
   // profile on ANOTHER org already owns is a copied record's address, not this login's: drop it, so it
@@ -17282,13 +17283,17 @@ function captureApp(ctx, nameArg, opts) {
   }
 
   const existed = profiles.exists(ctx.configDir, name);
-  // FAB-670: a store-scanned email that a saved slot already holds is a copied address, not this
-  // login's: a new slot never takes it (written with an empty email; the dry run reports null too).
+  const stored = existed ? profiles.read(ctx.configDir, name) || {} : null;
+  const storedEmail = (stored && stored.email) || '';
+  // FAB-670 / FAB-5218: a store-scanned email that another saved slot already holds is a copied
+  // address, not this login's: drop it for a new slot or an emailless slot being refreshed, so it
+  // is neither written nor reported (the dry run reports null too).
   if (
-    !existed &&
-    weakEmail &&
+    (!existed || !storedEmail) &&
+    storeEmail &&
     email &&
     profiles.list(ctx.configDir).some(function (n) {
+      if (n === name) return false;
       const m = profiles.read(ctx.configDir, n);
       return !!(m && sameAccountEmail(m.email, email));
     })
@@ -17297,8 +17302,6 @@ function captureApp(ctx, nameArg, opts) {
   // Never save one account's login into another account's slot: a slot whose stored email differs from
   // the live one (or whose account uuid is not the live token's) is refused unless --as <slot> says so.
   if (existed && !asSlot) {
-    const stored = profiles.read(ctx.configDir, name) || {};
-    const storedEmail = stored.email || '';
     const storedUuid = (stored.oauthAccount && stored.oauthAccount.accountUuid) || '';
     const tokenSaysOther =
       storedUuid && det.accountSource === 'token' && det.account && det.account !== storedUuid && !uuidHit;

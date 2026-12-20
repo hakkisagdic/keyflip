@@ -536,7 +536,7 @@ function appFixture(t, savedOauthAccount, extraSlots, opts) {
   const configDir = path.join(home, 'keyflip');
   fs.mkdirSync(configDir, { recursive: true });
   fs.mkdirSync(appDataDir, { recursive: true });
-  const token = o.badToken ? 'not-a-v10-blob' : tokenBlob(JSON.stringify({ org: FAB670_ORG_LIVE }));
+  const token = o.badToken ? 'not-a-v10-blob' : tokenBlob(JSON.stringify(o.tokenPayload || { org: FAB670_ORG_LIVE }));
   const cfg = { 'oauth:tokenCacheV2': token };
   cfg['dxt:allowlistLastUpdated:' + FAB670_ORG_LIVE] = '2026-12-01T23:20:00.000Z';
   fs.writeFileSync(path.join(appDataDir, 'config.json'), JSON.stringify(cfg));
@@ -723,4 +723,110 @@ test('add --app --as records that the identity check was skipped; its dry run re
       reason: 'add --app --as: the identity check was skipped on purpose',
     },
   ]);
+});
+
+// ---- FAB-5218: automatic mode and repeated add <name> --app never keep or print a copied store email ----
+
+test('add --app in automatic mode never prints or keeps a copied store email', function (t) {
+  // (a) autoName path: two saved slots share pat_lee@example.com under other names, so auto-mode creates a new slot.
+  let f = appFixture(t, {}, [
+    { name: 'slot_a', email: 'pat_lee@example.com', oauthAccount: {} },
+    { name: 'slot_b', email: 'pat_lee@example.com', oauthAccount: {} },
+  ]);
+  fs.rmSync(path.join(f.configDir, 'pat_lee.json'));
+  fs.rmSync(f.savedPath);
+  const slotAMeta = fs.readFileSync(path.join(f.configDir, 'slot_a.json'));
+  const slotBMeta = fs.readFileSync(path.join(f.configDir, 'slot_b.json'));
+  const autoNew = cli.captureApp(f.ctx, null);
+  assert.strictEqual(autoNew.ok, true, autoNew.reason);
+  assert.notStrictEqual(autoNew.name, 'slot_a');
+  assert.notStrictEqual(autoNew.name, 'slot_b');
+  assert.strictEqual(autoNew.email, null);
+  const savedNew = profiles.read(f.configDir, autoNew.name);
+  assert.strictEqual(savedNew.email, '');
+  assert.ok(!(savedNew.oauthAccount && savedNew.oauthAccount.emailAddress), 'no copied email in oauthAccount');
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'slot_a.json')), slotAMeta);
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'slot_b.json')), slotBMeta);
+
+  // (b) uuidHit path: token carries the account uuid of an emailless slot while store holds a copied email.
+  f = appFixture(
+    t,
+    {},
+    [
+      {
+        name: 'acct_b',
+        email: '',
+        oauthAccount: { accountUuid: FAB670_ACCT, organizationUuid: FAB670_ORG_LIVE },
+      },
+    ],
+    { tokenPayload: { account: { uuid: FAB670_ACCT }, org: FAB670_ORG_LIVE } },
+  );
+  const uuidPatMeta = fs.readFileSync(path.join(f.configDir, 'pat_lee.json'));
+  const uuidPatApp = fs.readFileSync(f.savedPath);
+  const plan = cli.captureApp(f.ctx, null, { dryRun: true });
+  assert.strictEqual(plan.ok, true, plan.reason);
+  assert.strictEqual(plan.dryRun, true);
+  assert.strictEqual(plan.name, 'acct_b');
+  assert.strictEqual(plan.email, null);
+
+  const r = cli.captureApp(f.ctx, null);
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.strictEqual(r.name, 'acct_b');
+  assert.strictEqual(r.email, null);
+  const savedB = profiles.read(f.configDir, 'acct_b');
+  assert.strictEqual(savedB.email, '');
+  assert.ok(!(savedB.oauthAccount && savedB.oauthAccount.emailAddress), 'emailless slot stays emailless');
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'pat_lee.json')), uuidPatMeta);
+  assert.deepStrictEqual(fs.readFileSync(f.savedPath), uuidPatApp);
+});
+
+test('add <name> --app run twice stays safe and never leaks a copied store email', function (t) {
+  // Confirmed org token: first run creates acct_b, second run refreshes in place without leaking pat_lee's email.
+  let f = appFixture(t, {});
+  const metaPath = path.join(f.configDir, 'pat_lee.json');
+  const metaBefore = fs.readFileSync(metaPath);
+  const appBefore = fs.readFileSync(f.savedPath);
+
+  const r1 = cli.captureApp(f.ctx, 'acct_b');
+  assert.strictEqual(r1.ok, true, r1.reason);
+  assert.strictEqual(r1.name, 'acct_b');
+  assert.strictEqual(r1.email, null);
+
+  const plan = cli.captureApp(f.ctx, 'acct_b', { dryRun: true });
+  assert.strictEqual(plan.ok, true, plan.reason);
+  assert.strictEqual(plan.dryRun, true);
+  assert.strictEqual(plan.existed, true);
+  assert.strictEqual(plan.name, 'acct_b');
+  assert.strictEqual(plan.email, null);
+
+  const r2 = cli.captureApp(f.ctx, 'acct_b');
+  assert.strictEqual(r2.ok, true, r2.reason);
+  assert.strictEqual(r2.name, 'acct_b');
+  assert.strictEqual(r2.email, null);
+  assert.deepStrictEqual(profiles.list(f.configDir).sort(), ['acct_b', 'pat_lee']);
+  const savedB = profiles.read(f.configDir, 'acct_b');
+  assert.strictEqual(savedB.email, '');
+  assert.ok(!(savedB.oauthAccount && savedB.oauthAccount.emailAddress));
+  assert.deepStrictEqual(fs.readFileSync(metaPath), metaBefore);
+  assert.deepStrictEqual(fs.readFileSync(f.savedPath), appBefore);
+
+  // Unconfirmed token (badToken): second run refuses cleanly without overwriting or creating a second slot.
+  f = appFixture(t, {}, [], { badToken: true });
+  const b1 = cli.captureApp(f.ctx, 'acct_new');
+  assert.strictEqual(b1.ok, true, b1.reason);
+  assert.strictEqual(b1.email, null);
+  const newMetaBefore = fs.readFileSync(path.join(f.configDir, 'acct_new.json'));
+  const newAppBefore = fs.readFileSync(path.join(f.configDir, 'app', 'acct_new.json'));
+  const patMetaBefore = fs.readFileSync(path.join(f.configDir, 'pat_lee.json'));
+  const patAppBefore = fs.readFileSync(f.savedPath);
+
+  const b2 = cli.captureApp(f.ctx, 'acct_new');
+  assert.strictEqual(b2.ok, false);
+  assert.strictEqual(b2.slotMismatch, true);
+  assert.match(b2.reason, /cannot confirm .*slot 'acct_new'/);
+  assert.deepStrictEqual(profiles.list(f.configDir).sort(), ['acct_new', 'pat_lee']);
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'acct_new.json')), newMetaBefore);
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'app', 'acct_new.json')), newAppBefore);
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'pat_lee.json')), patMetaBefore);
+  assert.deepStrictEqual(fs.readFileSync(f.savedPath), patAppBefore);
 });
