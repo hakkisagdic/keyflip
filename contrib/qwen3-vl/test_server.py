@@ -515,22 +515,24 @@ class QwenServerTests(unittest.TestCase):
         real_rerank = h.httpd.runtime.rerank
 
         def spy_embed(items, **kwargs):  # type: ignore[no-untyped-def]
-            seen.extend(it.text for it in items)
+            seen.extend([*(it.text for it in items), kwargs["instruction"]])
             return real_embed(items, **kwargs)
 
         def spy_rerank(query, documents, **kwargs):  # type: ignore[no-untyped-def]
-            seen.extend(it.text for it in [query, *documents])
+            seen.extend([query.text, *(it.text for it in documents), kwargs["instruction"]])
             return real_rerank(query, documents, **kwargs)
 
         text = "made-up <|image_pad|> sentence"
         with mock.patch.object(h.httpd.runtime, "embed", spy_embed), mock.patch.object(
             h.httpd.runtime, "rerank", spy_rerank
         ):
-            st, _ = request_json(h.port, "POST", "/api/embed", {"input": [text]})
+            st, _ = request_json(h.port, "POST", "/api/embed", {"input": [text], "instruction": text})
             self.assertEqual(st, 200)
-            st, _ = request_json(h.port, "POST", "/api/rerank", {"query": text, "documents": [text]})
+            st, _ = request_json(
+                h.port, "POST", "/api/rerank", {"query": text, "documents": [text], "instruction": text}
+            )
             self.assertEqual(st, 200)
-        self.assertEqual(len(seen), 3)
+        self.assertEqual(len(seen), 5)
         for got in seen:
             self.assertNotIn("<|image_pad|>", got)
 

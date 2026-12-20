@@ -800,6 +800,8 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
                 instruction = body.get("instruction")
                 if instruction is not None and not isinstance(instruction, str):
                     raise HttpError(400, "instruction must be a string")
+                if instruction is not None:
+                    instruction = neutralize_control_tokens(instruction)
 
                 items = [
                     normalize_item(it, srv.config.allow_dirs, srv.config.max_body_bytes)
@@ -832,6 +834,8 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
                 instruction = body.get("instruction")
                 if instruction is not None and not isinstance(instruction, str):
                     raise HttpError(400, "instruction must be a string")
+                if instruction is not None:
+                    instruction = neutralize_control_tokens(instruction)
 
                 query_item = normalize_item(
                     body["query"], srv.config.allow_dirs, srv.config.max_body_bytes
