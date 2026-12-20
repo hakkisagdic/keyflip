@@ -1980,7 +1980,10 @@ test('FAB-5580-K4: daily quarantine retry runs once a day after normal queue; su
   mode = 'down';
   const rDown = await iv.run(ctx, { post: post, duty: 100, sleep: async function () {}, clock: () => now });
   assert.strictEqual(rDown.ok, false);
-  assert.strictEqual(readQuarantineFile(ctx).quarantined[q2.hash].lastTriedAt, new Date(T0 + DAY + 3600 * 1000).toISOString());
+  assert.strictEqual(
+    readQuarantineFile(ctx).quarantined[q2.hash].lastTriedAt,
+    new Date(T0 + DAY + 3600 * 1000).toISOString(),
+  );
 
   // 1 minute later: server recovers -> q2 is retried immediately and succeeds
   now += 60 * 1000;
@@ -2201,7 +2204,8 @@ test('FAB-5580-K6: outage starting after an earlier success in the same run quar
   setMtime(bad.file, now - 2000);
   const onlyBad500 = async function (url, body) {
     const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
-    if (h === bad.hash) throw Object.assign(new Error('http 500'), { status: 500, serverError: 'internal error: OSError' });
+    if (h === bad.hash)
+      throw Object.assign(new Error('http 500'), { status: 500, serverError: 'internal error: OSError' });
     return { embeddings: [vecOf(h)] };
   };
 
@@ -2231,4 +2235,91 @@ test('FAB-5580-K6: outage starting after an earlier success in the same run quar
   assert.strictEqual(cr2.quarantined, 1);
   assert.strictEqual(iv.status(ctx3).quarantined, 1);
   assert.strictEqual(rowsOf(spaceOf(ctx3)).length, 1);
+});
+
+test('FAB-5737: dead-lock reclaim never removes a live winner lock or exposes an empty lock', async function () {
+  // 1. Lock creation writes to a temp file and links into place, so run.lock never exists empty.
+  const ctx1 = ctxOf();
+  putImage(ctx1, png(2601, 2602));
+  const lock1 = lockFileOf(ctx1);
+  const origWriteSync = fs.writeSync;
+  let sawEmptyLockDuringWrite = false;
+  let sawLockWrite = false;
+  fs.writeSync = function (fd, data) {
+    if (typeof data === 'string' && data.includes('"token"') && data.includes('"pid"')) {
+      sawLockWrite = true;
+      if (fs.existsSync(lock1) && fs.statSync(lock1).size === 0) sawEmptyLockDuringWrite = true;
+    }
+    return origWriteSync.apply(fs, arguments);
+  };
+  let r1;
+  try {
+    r1 = await iv.run(ctx1, { post: server().post, duty: 100, sleep: async function () {} });
+  } finally {
+    fs.writeSync = origWriteSync;
+  }
+  assert.strictEqual(r1.ok, true);
+  assert.strictEqual(r1.embedded, 1);
+  assert.strictEqual(sawLockWrite, true);
+  assert.strictEqual(sawEmptyLockDuringWrite, false, 'run.lock must not exist as an empty file before write');
+  const leftovers = fs.readdirSync(iv.rootDir(ctx1)).filter(function (n) {
+    return n.startsWith('run.lock');
+  });
+  assert.deepStrictEqual(leftovers, [], 'no lock, temp or guard files remain after release');
+
+  // 2. If another process replaces a dead lock with a live lock between our read and our reclaim,
+  // our reclaim must not rename or remove run.lock while the live winner owns it.
+  const ctx2 = ctxOf();
+  putImage(ctx2, png(2603, 2604));
+  const lock2 = deadLock(ctx2);
+  const liveBody = JSON.stringify({ pid: process.pid, token: 'live-winner', at: new Date().toISOString() });
+  const origReadFileSync = fs.readFileSync;
+  const origRenameSync = fs.renameSync;
+  const origRmSync = fs.rmSync;
+  let swapped = false;
+  let touchedLiveLock = false;
+  fs.readFileSync = function (p) {
+    const out = origReadFileSync.apply(fs, arguments);
+    if (!swapped && p === lock2 && typeof out === 'string' && out.includes('99999999')) {
+      swapped = true;
+      fs.writeFileSync(lock2, liveBody);
+    }
+    return out;
+  };
+  fs.renameSync = function (from) {
+    if (from === lock2 && origReadFileSync(lock2, 'utf8') === liveBody) touchedLiveLock = true;
+    return origRenameSync.apply(fs, arguments);
+  };
+  fs.rmSync = function (p) {
+    if (p === lock2 && fs.existsSync(lock2) && origReadFileSync(lock2, 'utf8') === liveBody) touchedLiveLock = true;
+    return origRmSync.apply(fs, arguments);
+  };
+  let r2;
+  try {
+    r2 = await iv.run(ctx2, { post: server().post, duty: 100, sleep: async function () {} });
+  } finally {
+    fs.readFileSync = origReadFileSync;
+    fs.renameSync = origRenameSync;
+    fs.rmSync = origRmSync;
+  }
+  assert.strictEqual(swapped, true);
+  assert.strictEqual(touchedLiveLock, false, 'stale reclaim must never rename or remove a live winner lock');
+  assert.strictEqual(r2.busy, true);
+  assert.strictEqual(r2.busyPid, process.pid);
+  assert.strictEqual(r2.embedded, 0);
+  assert.strictEqual(fs.readFileSync(lock2, 'utf8'), liveBody, 'the live winner lock stays untouched');
+
+  // 3. A fresh 0-byte lock (no-hardlink mid-write fallback) is not reclaimed; a stale one is.
+  const ctx3 = ctxOf();
+  putImage(ctx3, png(2605, 2606));
+  const lock3 = lockFileOf(ctx3);
+  fs.mkdirSync(path.dirname(lock3), { recursive: true });
+  fs.writeFileSync(lock3, '');
+  const r3 = await iv.run(ctx3, { post: server().post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r3.busy, true, 'a fresh empty lock is treated as mid-write, not dead');
+  assert.strictEqual(r3.embedded, 0);
+  setMtime(lock3, Date.now() - 60 * 1000);
+  const r4 = await iv.run(ctx3, { post: server().post, duty: 100, sleep: async function () {} });
+  assert.strictEqual(r4.busy, false, 'a stale empty lock is reclaimed');
+  assert.strictEqual(r4.embedded, 1);
 });
