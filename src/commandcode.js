@@ -17,6 +17,7 @@
 // returns or logs a key. `COMMAND_CODE_API_KEY`, when exported in the shell, takes
 // precedence over this file for `cmd` — status reports that, because a switch would look
 // like it did nothing.
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { run as defaultRun } from './exec.js';
@@ -461,39 +462,82 @@ function backupLive(ctx, live, deps) {
   }
   let ms = Number.isFinite(parsed) ? parsed : Date.now();
   if (ms <= newest) ms = newest + 1;
+  const raw = Buffer.from(live.raw, 'utf8');
   for (;;) {
-    const dest = path.join(dir, new Date(ms).toISOString().replace(/[:.]/g, '-') + '-auth.json');
+    const base = new Date(ms).toISOString().replace(/[:.]/g, '-');
+    const dest = path.join(dir, base + '-auth.json');
+    // The content is written and fsynced under a temporary name that is never a backup, then the
+    // final name is claimed atomically (link, or rename after an existence check where link is not
+    // available). A cut write therefore leaves no valid-looking backup, only a removed temporary.
+    const tmp = path.join(dir, '.' + base + '-' + process.pid + '-' + crypto.randomBytes(4).toString('hex') + '.tmp');
     let fd;
     try {
-      fd = fs.openSync(dest, 'wx', 0o600);
-    } catch (e) {
-      if (e && e.code === 'EEXIST') {
-        ms += 1;
-        continue;
+      fd = fs.openSync(tmp, 'wx', 0o600);
+      let off = 0;
+      while (off < raw.length) {
+        const n = fs.writeSync(fd, raw, off, raw.length - off);
+        if (!(n > 0)) throw new Error('short write while backing up Command Code login');
+        off += n;
       }
-      throw e;
-    }
-    try {
-      fs.writeFileSync(fd, live.raw);
-    } catch (e) {
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = undefined;
+      let linked = false;
       try {
-        fs.closeSync(fd);
+        fs.linkSync(tmp, dest);
+        linked = true;
+      } catch (e) {
+        if (e && e.code === 'EEXIST') {
+          try {
+            fs.unlinkSync(tmp);
+          } catch {
+            /* ignore */
+          }
+          ms += 1;
+          continue;
+        }
+        if (e && (e.code === 'EPERM' || e.code === 'EXDEV' || e.code === 'ENOSYS' || e.code === 'EOPNOTSUPP')) {
+          if (fs.existsSync(dest)) {
+            try {
+              fs.unlinkSync(tmp);
+            } catch {
+              /* ignore */
+            }
+            ms += 1;
+            continue;
+          }
+          fs.renameSync(tmp, dest);
+        } else {
+          throw e;
+        }
+      }
+      if (linked) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          /* ignore */
+        }
+      }
+      const entries = backuprotate.collectEntries(dir, function (n) {
+        return /-auth\.json$/.test(n);
+      });
+      backuprotate.rotate(ctx, entries);
+      return dest;
+    } catch (e) {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        fs.unlinkSync(tmp);
       } catch {
         /* ignore */
       }
-      try {
-        fs.unlinkSync(dest);
-      } catch {
-        /* ignore */
-      }
       throw e;
     }
-    fs.closeSync(fd);
-    const entries = backuprotate.collectEntries(dir, function (n) {
-      return /-auth\.json$/.test(n);
-    });
-    backuprotate.rotate(ctx, entries);
-    return dest;
   }
 }
 
