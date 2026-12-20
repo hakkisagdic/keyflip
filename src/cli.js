@@ -11550,6 +11550,21 @@ function convVectorsLine(r, alwaysShowRemaining) {
           : ''),
     );
   }
+  const skippedSources = (r.embedding.skipped || []).length;
+  if (r.embedding.error && r.embedded && skippedSources) {
+    return style.warn(
+      'Vectors: ' +
+        r.embedded +
+        ' conversation(s) embedded · ' +
+        skippedSources +
+        ' skipped · ' +
+        (r.embedding.stoppedOnErrors ? 'stopped: ' : 'last error: ') +
+        r.embedding.error +
+        (alwaysShowRemaining || r.embedding.remainingSources
+          ? ' · ' + (r.embedding.remainingSources || 0) + ' remaining'
+          : ''),
+    );
+  }
   if (r.embedding.error) {
     return style.warn('Vectors failed: ' + r.embedding.error);
   }
@@ -17499,6 +17514,7 @@ function captureApp(ctx, nameArg, opts) {
   const uuidHit = byUuid.length === 1 ? byUuid[0] : null;
   let email = det.emailSource === 'token' ? det.email : null;
   if (!email && uuidHit && uuidHit.email) email = uuidHit.email;
+  const storeEmail = !email && !!det.email;
   if (!email) email = det.email || null;
   // A store-scanned email (not from the token, no profile with the token's account uuid) that a saved
   // profile on ANOTHER org already owns is a copied record's address, not this login's: drop it, so it
@@ -17554,13 +17570,17 @@ function captureApp(ctx, nameArg, opts) {
   }
 
   const existed = profiles.exists(ctx.configDir, name);
-  // FAB-670: a store-scanned email that a saved slot already holds is a copied address, not this
-  // login's: a new slot never takes it (written with an empty email; the dry run reports null too).
+  const stored = existed ? profiles.read(ctx.configDir, name) || {} : null;
+  const storedEmail = (stored && stored.email) || '';
+  // FAB-670 / FAB-5218: a store-scanned email that another saved slot already holds is a copied
+  // address, not this login's: drop it for a new slot or an emailless slot being refreshed, so it
+  // is neither written nor reported (the dry run reports null too).
   if (
-    !existed &&
-    weakEmail &&
+    (!existed || !storedEmail) &&
+    storeEmail &&
     email &&
     profiles.list(ctx.configDir).some(function (n) {
+      if (n === name) return false;
       const m = profiles.read(ctx.configDir, n);
       return !!(m && sameAccountEmail(m.email, email));
     })
@@ -17569,8 +17589,6 @@ function captureApp(ctx, nameArg, opts) {
   // Never save one account's login into another account's slot: a slot whose stored email differs from
   // the live one (or whose account uuid is not the live token's) is refused unless --as <slot> says so.
   if (existed && !asSlot) {
-    const stored = profiles.read(ctx.configDir, name) || {};
-    const storedEmail = stored.email || '';
     const storedUuid = (stored.oauthAccount && stored.oauthAccount.accountUuid) || '';
     const tokenSaysOther =
       storedUuid && det.accountSource === 'token' && det.account && det.account !== storedUuid && !uuidHit;
@@ -20032,6 +20050,16 @@ async function cmdChatGPT(ctx, rest) {
             ' — run `keyflip chatgpt refresh`' +
             (st.live.hasRefreshToken ? '.' : ' (or sign in again).'),
         );
+    } else if (st.liveMissing && st.suggest) {
+      print('  live  ' + style.warn('missing') + ' — live login file is gone (' + st.path + ')');
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' newest saved copy is ' +
+          style.bold(st.suggest) +
+          ' — restore with: ' +
+          style.bold('keyflip chatgpt switch ' + st.suggest),
+      );
     } else {
       print('  live  ' + style.dim('not signed in') + (st.error ? '  ' + style.warn(st.error) : ''));
     }
@@ -20043,6 +20071,7 @@ async function cmdChatGPT(ctx, rest) {
       print('\nSaved accounts (' + st.accounts.length + '):');
       st.accounts.forEach(function (a, i) {
         const active = st.live && a.email && st.live.email && a.email === st.live.email;
+        const ageText = a.ageDays != null ? '  ' + style.dim('age ' + a.ageDays + 'd') : '';
         print(
           '  ' +
             (active ? style.ok('*') : ' ') +
@@ -20052,10 +20081,20 @@ async function cmdChatGPT(ctx, rest) {
             style.bold(a.slug) +
             (a.email ? '  ' + a.email : '') +
             (a.plan ? '  ' + style.dim(a.plan) : '') +
+            ageText +
             '  ' +
             style.dim('expires in ' + codexLeft(a.expiresAt)) +
             (a.needsRefresh ? '  ' + style.warn('refresh due') : ''),
         );
+        if (a.maybeStale) {
+          print(
+            '      ' +
+              style.warn('⚠') +
+              " the saved copy's refresh token may be old" +
+              (a.staleReason ? ' (' + a.staleReason + ')' : '') +
+              ', capture again while this account is live (`keyflip chatgpt capture`).',
+          );
+        }
       });
     }
     jsonOut(Object.assign({ surface: 'codex' }, st));
@@ -20068,6 +20107,7 @@ async function cmdChatGPT(ctx, rest) {
     else {
       print('Saved ChatGPT/Codex accounts (' + accounts.length + '):');
       accounts.forEach(function (a, i) {
+        const ageText = a.ageDays != null ? '  ' + style.dim('age ' + a.ageDays + 'd') : '';
         print(
           '  ' +
             (i + 1) +
@@ -20076,9 +20116,19 @@ async function cmdChatGPT(ctx, rest) {
             '  ' +
             (a.email || style.dim('(email unknown)')) +
             (a.plan ? '  ' + a.plan : '') +
+            ageText +
             '  ' +
             style.dim('expires in ' + codexLeft(a.expiresAt)),
         );
+        if (a.maybeStale) {
+          print(
+            '      ' +
+              style.warn('⚠') +
+              " the saved copy's refresh token may be old" +
+              (a.staleReason ? ' (' + a.staleReason + ')' : '') +
+              ', capture again while this account is live (`keyflip chatgpt capture`).',
+          );
+        }
       });
     }
     jsonOut({ accounts: accounts });

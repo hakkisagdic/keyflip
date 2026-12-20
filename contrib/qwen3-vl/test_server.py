@@ -73,6 +73,7 @@ class FakeServerHarness:
 
     def __init__(self, **config_overrides: object) -> None:
         self.logs: list[str] = []
+        self._logged = threading.Condition()
         kwargs: dict[str, object] = {
             "host": "127.0.0.1",
             "port": 0,
@@ -81,10 +82,20 @@ class FakeServerHarness:
         }
         kwargs.update(config_overrides)
         self.config = server.ServerConfig(**kwargs)  # type: ignore[arg-type]
-        self.httpd = server.create_server(self.config, log_fn=self.logs.append)
+        self.httpd = server.create_server(self.config, log_fn=self._log)
         self.port = int(self.httpd.server_address[1])
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
+
+    def _log(self, line: str) -> None:
+        with self._logged:
+            self.logs.append(line)
+            self._logged.notify_all()
+
+    def wait_logs(self, count: int) -> None:
+        """The server logs a request after its answer, so the client can be here first."""
+        with self._logged:
+            self._logged.wait_for(lambda: len(self.logs) >= count, timeout=10)
 
     def close(self) -> None:
         self.httpd.shutdown()
@@ -481,10 +492,12 @@ class QwenServerTests(unittest.TestCase):
         rerank_canary = "CANARY_RERANK_SECRET_TOKEN_XYZ"
         status, _ = request_json(h.port, "POST", "/api/embed", {"input": [embed_canary]})
         self.assertEqual(status, 200)
+        h.wait_logs(1)
         status, _ = request_json(
             h.port, "POST", "/api/rerank", {"query": rerank_canary, "documents": [rerank_canary, "other"]}
         )
         self.assertEqual(status, 200)
+        h.wait_logs(2)
         self.assertGreaterEqual(len(h.logs), 2)
         joined = "\n".join(h.logs)
         self.assertNotIn(embed_canary, joined)
@@ -495,6 +508,64 @@ class QwenServerTests(unittest.TestCase):
         self.assertIn("ms=", h.logs[0])
         self.assertIn("POST /api/rerank", h.logs[1])
         self.assertIn("items=2", h.logs[1])
+
+    def test_control_tokens_in_text_are_neutralised(self) -> None:
+        for token in ("<|image_pad|>", "<|vision_start|>", "<|video_pad|>", "<|im_start|>", "<|endoftext|>"):
+            raw = f"a {token} b"
+            for item in (raw, {"text": raw}):
+                got = server.normalize_item(item, [], 1024).text
+                self.assertIsNotNone(got)
+                self.assertNotIn(token, got, msg=token)
+                # Only a zero-width space is added; every visible character stays.
+                self.assertEqual(got.replace("\u200b", ""), raw)
+        for plain in ("a <| b |> c", "x <|> y", "if (a<b || c>d)", "<think>ok</think>", "caf\u00e9 \u0131\u015f"):
+            self.assertEqual(server.normalize_item(plain, [], 1024).text, plain)
+
+    def test_control_tokens_never_reach_the_model(self) -> None:
+        h = self.start_server()
+        seen: list[str | None] = []
+        real_embed = h.httpd.runtime.embed
+        real_rerank = h.httpd.runtime.rerank
+
+        def spy_embed(items, **kwargs):  # type: ignore[no-untyped-def]
+            seen.extend([*(it.text for it in items), kwargs["instruction"]])
+            return real_embed(items, **kwargs)
+
+        def spy_rerank(query, documents, **kwargs):  # type: ignore[no-untyped-def]
+            seen.extend([query.text, *(it.text for it in documents), kwargs["instruction"]])
+            return real_rerank(query, documents, **kwargs)
+
+        text = "made-up <|image_pad|> sentence"
+        with mock.patch.object(h.httpd.runtime, "embed", spy_embed), mock.patch.object(
+            h.httpd.runtime, "rerank", spy_rerank
+        ):
+            st, _ = request_json(h.port, "POST", "/api/embed", {"input": [text], "instruction": text})
+            self.assertEqual(st, 200)
+            st, _ = request_json(
+                h.port, "POST", "/api/rerank", {"query": text, "documents": [text], "instruction": text}
+            )
+            self.assertEqual(st, 200)
+        self.assertEqual(len(seen), 5)
+        for got in seen:
+            self.assertNotIn("<|image_pad|>", got)
+
+    def test_unexpected_error_logs_class_and_place_without_text(self) -> None:
+        h = self.start_server()
+        canary = "CANARY_FAILING_ITEM_TEXT"
+
+        def boom(items, **_kwargs):  # type: ignore[no-untyped-def]
+            raise RuntimeError(f"cannot process {items[0].text}")
+
+        with mock.patch.object(h.httpd.runtime, "embed", boom):
+            st, err = request_json(h.port, "POST", "/api/embed", {"input": [canary]})
+        self.assertEqual(st, 500)
+        self.assertEqual(err, {"error": "internal error: RuntimeError"})
+        lines = [line for line in h.logs if "RuntimeError" in line]
+        self.assertEqual(len(lines), 1, msg=h.logs)
+        place = f"{Path(__file__).name}:{boom.__code__.co_firstlineno + 1}"
+        self.assertTrue(lines[0].endswith(f" {place}"), msg=lines[0])
+        self.assertNotIn(canary, "\n".join(h.logs))
+        self.assertNotIn(str(Path(__file__).parent), "\n".join(h.logs))
 
     def test_bench_url_mode_against_fake_server(self) -> None:
         h = self.start_server()

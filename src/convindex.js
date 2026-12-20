@@ -2449,6 +2449,29 @@ async function verifySameSpace(sampleTexts, space, opts) {
   };
 }
 
+const EMBED_PROBE_TEXT = 'The quick brown fox jumps over the lazy dog.';
+
+// Mark an error as the endpoint's own failure (a refused, missing or useless answer), as opposed to a local one
+// (disk, changed vector size, a bug). Only the first kind is worth a probe.
+function endpointFailure(e) {
+  const err = e instanceof Error ? e : new Error(String(e));
+  err.endpointFailure = true;
+  return err;
+}
+
+// One request with a fixed plain sentence: does the endpoint still embed anything at all?
+async function probeEmbedEndpoint(space, opts, url, expectedDim) {
+  const probeOpts = { url: url || space.url, model: space.model, post: opts.post, timeoutMs: opts.timeoutMs };
+  if (space.dims > 0) probeOpts.dimensions = space.dims;
+  try {
+    const got = await _embed.embed([EMBED_PROBE_TEXT], probeOpts);
+    const vec = Array.isArray(got) && got.length === 1 ? got[0] : null;
+    return Array.isArray(vec) && vec.length > 0 && (!expectedDim || vec.length === expectedDim);
+  } catch {
+    return false;
+  }
+}
+
 async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, target) {
   const isLegacy = !target || target.isLegacy !== false;
   const spaceHash = isLegacy ? null : target.spaceHash || space.hash;
@@ -2673,13 +2696,13 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
           if (attempt < 3) await retrySleep(1500 * attempt);
         }
       }
-      if (lastErr) throw lastErr;
+      if (lastErr) throw endpointFailure(lastErr);
       if (!Array.isArray(got) || got.length !== batch.length)
-        throw new Error(
+        throw endpointFailure(
           'embedding endpoint returned ' + (got ? got.length : 0) + ' vectors for ' + batch.length + ' inputs',
         );
       for (const v of got) {
-        if (!Array.isArray(v) || !v.length) throw new Error('embedding endpoint returned an empty vector');
+        if (!Array.isArray(v) || !v.length) throw endpointFailure('embedding endpoint returned an empty vector');
       }
       const batchDim = got[0].length;
       for (const v of got) {
@@ -3983,7 +4006,25 @@ async function runEmbedPhase({
             if (s) embedBaseline.set(id, String(s.hash || '') + ':' + String(s.chunkBytes || 0));
           });
           let embedDone = 0;
-          let consecutiveFails = 0;
+          // The sources that failed in a row, since the endpoint last answered.
+          let failed = [];
+          // The endpoint proved healthy, or the list is through: these sources were passed over. A run that a pause or a
+          // stop ends early records none: its failed sources stay in remainingSources.
+          const recordSkipped = () => {
+            if (failed.length) {
+              report.embedding.skipped = (report.embedding.skipped || []).concat(
+                failed.map((f) => ({ id: f.id, chunks: f.chunks })),
+              );
+            }
+            failed = [];
+          };
+          const recordPaused = () => {
+            report.embedding.paused = true;
+            const heldBy = activeHoldFile(holdFiles);
+            if (heldBy) report.embedding.holdFile = heldBy;
+            report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+            return heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)';
+          };
           let sinceFlush = 0;
           let lastFlushMs = Date.now();
           let lastLockMs = Date.now();
@@ -4027,13 +4068,7 @@ async function runEmbedPhase({
           try {
             for (const id of toEmbed) {
               if (embedPaused(ctx, holdFiles)) {
-                report.embedding.paused = true;
-                const heldBy = activeHoldFile(holdFiles);
-                if (heldBy) report.embedding.holdFile = heldBy;
-                report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
-                guard.log(
-                  heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)',
-                );
+                guard.log(recordPaused());
                 break;
               }
               if (opts.embedOnly && shard) {
@@ -4100,6 +4135,7 @@ async function runEmbedPhase({
                 else dropTokens(ctx, id);
                 report.rechunk = (report.rechunk || 0) + 1;
               }
+              let answered = false; // did the endpoint embed something for this source?
               try {
                 const sRow = isLegacy ? null : spaceRows[id];
                 const prev = isLegacy
@@ -4161,6 +4197,7 @@ async function runEmbedPhase({
                 if (vec) {
                   if (vec.dim > 0 && !knownSpaceDim) knownSpaceDim = vec.dim;
                   const newlyEmbedded = typeof vec._embeddedChunks === 'number' ? vec._embeddedChunks : chunks.length;
+                  answered = newlyEmbedded > 0;
                   delete vec._embeddedChunks;
                   // Re-check that a concurrent lexical build did not rewrite the chunk file while
                   // the HTTP embedding call was awaiting. If the chunk hashes on disk changed mid-call,
@@ -4248,10 +4285,7 @@ async function runEmbedPhase({
               } catch (e) {
                 if (e instanceof GuardStop) {
                   if (e.stop && e.stop.reason === 'paused') {
-                    report.embedding.paused = true;
-                    const heldBy = activeHoldFile(holdFiles);
-                    if (heldBy) report.embedding.holdFile = heldBy;
-                    report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+                    recordPaused();
                     guard.log(e.stop.message);
                   } else {
                     report.stopped = e.stop;
@@ -4259,16 +4293,36 @@ async function runEmbedPhase({
                   }
                   break;
                 }
-                // One unreadable source must not abandon the sources behind it. Only a streak of
-                // consecutive failures means the endpoint is down: then stop hammering it.
-                consecutiveFails++;
+                // One unreadable source must not abandon the sources behind it, but an endpoint that answers
+                // nothing must not be asked about every source either. After three failures in a row one probe
+                // tells the two apart. A local error (disk, vector size) needs no probe: three failures with one
+                // of those among them end the run.
                 report.embedding.errors = (report.embedding.errors || 0) + 1;
                 report.embedding.error = (e && e.message) || String(e);
                 report.ok = false; // embedding is incomplete even if the chunks are fine
-                if (consecutiveFails >= 3) break; // the endpoint is down: stop hammering it
-                continue;
+                failed.push({ id: id, chunks: chunks.length, endpoint: !!(e && e.endpointFailure) });
+                if (embedPaused(ctx, holdFiles)) {
+                  guard.log(recordPaused()); // no request, so nobody knows whether the endpoint or the sources are bad
+                  break;
+                }
+                if (failed.length < 3) continue;
+                if (
+                  failed.every((f) => f.endpoint) &&
+                  (await probeEmbedEndpoint(space, opts, activeEmbedUrl, knownSpaceDim))
+                ) {
+                  recordSkipped();
+                  continue;
+                }
+                report.embedding.stoppedOnErrors = true;
+                failed = [];
+                break;
               }
-              consecutiveFails = 0;
+              if (answered) recordSkipped();
+            }
+            // With nothing left over the run is complete, whatever the pause says.
+            if (failed.length && !report.embedding.paused && !report.stopped) {
+              if (embedPaused(ctx, holdFiles)) guard.log(recordPaused());
+              else recordSkipped();
             }
           } finally {
             if (!isLegacy && pendingSpaceUpdates.size && !flushSpaceUpdates()) {

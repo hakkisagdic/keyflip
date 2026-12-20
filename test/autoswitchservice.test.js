@@ -109,6 +109,87 @@ test('launchd install writes a plist under the injected home and load-cycles it'
   assert.strictEqual(fs.existsSync(svc.plistPath(home)), false, 'plist removed');
 });
 
+test('launchd install backs up an existing plist before overwriting and avoids same-millisecond collisions', function (t) {
+  const home = tmpHome();
+  t.after(function () {
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const plistFile = svc.plistPath(home);
+  const agentsDir = path.dirname(plistFile);
+  const ts = 1700000000000;
+
+  // 1. Empty LaunchAgents dir -> writes plist, creates no backup
+  const r1 = svc.install({ platform: 'darwin' }, { home: home, interval: 300, nowMs: ts, run: fakeRunner() });
+  assert.strictEqual(r1.ok, true);
+  assert.strictEqual(r1.backupPath, undefined);
+  assert.strictEqual(fs.existsSync(plistFile), true);
+  const afterFirst = fs.readdirSync(agentsDir).filter(function (n) {
+    return n.indexOf('.bak.') !== -1;
+  });
+  assert.deepStrictEqual(afterFirst, [], 'no backup when no plist existed');
+  const v1 = fs.readFileSync(plistFile, 'utf8');
+  assert.ok(/StartInterval<\/key><integer>300</.test(v1));
+
+  // 2. Re-install over existing plist -> copies to <plist>.bak.<ts> BEFORE writing new plist
+  const expectedBak1 = plistFile + '.bak.' + ts;
+  let sawBackupBeforeWrite = false;
+  let backupMatchedPrior = false;
+  let plistStillPriorAtWrite = false;
+  const r2 = svc.install(
+    { platform: 'darwin' },
+    {
+      home: home,
+      interval: 600,
+      nowMs: ts,
+      run: fakeRunner(),
+      writePlist: function (p, content) {
+        sawBackupBeforeWrite = fs.existsSync(expectedBak1);
+        if (sawBackupBeforeWrite) {
+          backupMatchedPrior = fs.readFileSync(expectedBak1, 'utf8') === v1;
+        }
+        plistStillPriorAtWrite = fs.readFileSync(p, 'utf8') === v1;
+        fs.writeFileSync(p, content);
+      },
+    },
+  );
+  assert.strictEqual(r2.ok, true);
+  assert.strictEqual(r2.backupPath, expectedBak1);
+  assert.strictEqual(sawBackupBeforeWrite, true, 'backup must exist before new plist is written');
+  assert.strictEqual(backupMatchedPrior, true, 'backup must contain the prior plist');
+  assert.strictEqual(plistStillPriorAtWrite, true, 'old plist stays intact until writePlist runs');
+  const v2 = fs.readFileSync(plistFile, 'utf8');
+  assert.notStrictEqual(v2, v1);
+  assert.ok(/StartInterval<\/key><integer>600</.test(v2));
+  assert.strictEqual(fs.readFileSync(expectedBak1, 'utf8'), v1);
+
+  // 3. Second re-install in the exact same millisecond -> next free name, first backup untouched
+  const expectedBak2 = plistFile + '.bak.' + ts + '.1';
+  const r3 = svc.install({ platform: 'darwin' }, { home: home, interval: 900, nowMs: ts, run: fakeRunner() });
+  assert.strictEqual(r3.ok, true);
+  assert.strictEqual(r3.backupPath, expectedBak2);
+  assert.strictEqual(fs.readFileSync(expectedBak1, 'utf8'), v1, 'first backup must not be overwritten');
+  assert.strictEqual(fs.readFileSync(expectedBak2, 'utf8'), v2, 'second backup must hold the second plist');
+  const v3 = fs.readFileSync(plistFile, 'utf8');
+  assert.ok(/StartInterval<\/key><integer>900</.test(v3));
+
+  // 4. Unrunnable install over an existing plist -> refuses without creating a backup or modifying plist
+  const filesBeforeRefusal = fs.readdirSync(agentsDir).sort();
+  const rBad = svc.install(
+    { platform: 'darwin' },
+    {
+      home: home,
+      interval: 1200,
+      nowMs: ts,
+      run: fakeRunner({ which: path.join(home, 'missing', 'keyflip.js') }),
+    },
+  );
+  assert.strictEqual(rBad.ok, false);
+  assert.strictEqual(rBad.reason, 'unrunnable');
+  assert.strictEqual(rBad.backupPath, undefined);
+  assert.deepStrictEqual(fs.readdirSync(agentsDir).sort(), filesBeforeRefusal);
+  assert.strictEqual(fs.readFileSync(plistFile, 'utf8'), v3);
+});
+
 test('cron install adds exactly one managed line, uninstall removes it, other jobs kept', function () {
   const state = { cron: '0 0 * * * other-job\n' };
   const runner = fakeRunner(state);
@@ -388,7 +469,10 @@ test('fixed service copy: install --copy-dir, status origin/main comparison, and
   assert.match(stBehind.copyWarning, /service refresh/);
 
   // Refuses refresh when ref is NOT the tip of origin/main
-  const badRef = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: copyDir, ref: c1, run: runner });
+  const badRef = svc.refresh(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: copyDir, ref: c1, run: runner },
+  );
   assert.strictEqual(badRef.ok, false);
   assert.strictEqual(badRef.reason, 'not-origin-main');
   assert.strictEqual(svc.readCopyCommit(copyDir), c1, 'commit unchanged on refused refresh');
@@ -418,7 +502,10 @@ test('fixed service copy: install --copy-dir, status origin/main comparison, and
     cmd === 'git' ? { code: 128, stdout: '', stderr: 'git failed' } : runner(cmd, args);
   const stUnknown = svc.status({ platform: 'darwin' }, { home: home, run: failingRunner });
   assert.strictEqual(stUnknown.matchesOriginMain, null);
-  const failRef = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: copyDir, run: failingRunner });
+  const failRef = svc.refresh(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: copyDir, run: failingRunner },
+  );
   assert.strictEqual(failRef.ok, false);
   assert.strictEqual(failRef.reason, 'git-error');
 });
@@ -516,7 +603,10 @@ test('fixed service copy refuses unmanaged directories, symlinks, files, and che
   assert.strictEqual(rUnknownInst.reason, 'unmanaged-copy-dir');
   assert.strictEqual(fs.readFileSync(path.join(unknownDir, 'keep.txt'), 'utf8'), 'important\n');
 
-  const rUnknownRef = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: unknownDir, run: runner });
+  const rUnknownRef = svc.refresh(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: unknownDir, run: runner },
+  );
   assert.strictEqual(rUnknownRef.ok, false);
   assert.strictEqual(rUnknownRef.reason, 'unmanaged-copy-dir');
 
@@ -537,7 +627,10 @@ test('fixed service copy refuses unmanaged directories, symlinks, files, and che
   fs.mkdirSync(corruptMetaDir, { recursive: true });
   fs.writeFileSync(path.join(corruptMetaDir, '.commit'), c1 + '\n');
   fs.writeFileSync(path.join(corruptMetaDir, '.service-meta.json'), '{not-json');
-  const rCorruptMeta = svc.refresh({ platform: 'darwin' }, { home: home, repoDir: repo, copyDir: corruptMetaDir, run: runner });
+  const rCorruptMeta = svc.refresh(
+    { platform: 'darwin' },
+    { home: home, repoDir: repo, copyDir: corruptMetaDir, run: runner },
+  );
   assert.strictEqual(rCorruptMeta.ok, false);
   assert.strictEqual(rCorruptMeta.reason, 'unmanaged-copy-dir');
 
