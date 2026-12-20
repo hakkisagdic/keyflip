@@ -1,6 +1,7 @@
 // Tests for `keyflip pools usable` and local opening time on blocked rows (FAB-4850, slice 2).
 import test from 'node:test';
 import assert from 'node:assert';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
@@ -19,6 +20,13 @@ const FAKE_KEY = 'FAKE-commandcode-secret-key-000000001'; // length 37
 const FAKE_EMAIL = 'user@example.invalid';
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
+function makeRuntimeSecret() {
+  for (;;) {
+    const s = crypto.randomBytes(28).toString('base64url');
+    if (/[A-Z]/.test(s) && /[a-z]/.test(s) && /[0-9]/.test(s)) return s;
+  }
+}
+
 function ctxFor(t) {
   const ctx = makeCtx({ now: () => iso(NOW) });
   t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
@@ -33,6 +41,7 @@ function writeJson(filePath, doc) {
 function makeIo(jsonMode) {
   const out = [];
   const errs = [];
+  const warns = [];
   let json = null;
   let exitCode = 0;
   return {
@@ -41,6 +50,9 @@ function makeIo(jsonMode) {
       print: (s) => out.push(String(s)),
       jsonOut: (obj) => {
         json = obj;
+      },
+      warn: (msg) => {
+        warns.push(String(msg));
       },
       fail: (msg) => {
         errs.push(String(msg));
@@ -59,6 +71,9 @@ function makeIo(jsonMode) {
     },
     get errors() {
       return errs.join('\n');
+    },
+    get warnings() {
+      return warns.join('\n');
     },
     get json() {
       return json;
@@ -526,9 +541,10 @@ test('pools usable: multi-account source vs source:account', (t) => {
   assert.strictEqual(pools.checkUsable(ctx, 'claude:bob', deps).usable, true);
 });
 
-test('pools renderText & redaction: blocked row shows local opening time and leaks no key, length, or email', (t) => {
+test('pools renderText & redaction: blocked row shows local opening time and leaks no key, length, or email', async (t) => {
   const ctx = ctxFor(t);
   const opensIso = '2026-12-18T10:24:00.000Z';
+  const runtimeSecret = makeRuntimeSecret();
 
   // Write auth.json with FAKE key and email so we prove checkUsable never leaks them
   writeJson(path.join(ctx.home, '.commandcode', 'auth.json'), {
@@ -538,24 +554,52 @@ test('pools renderText & redaction: blocked row shows local opening time and lea
     userId: 'usr_1',
   });
 
-  // Also test dirty parked.json reason containing FAKE key and email
+  // Also test dirty parked.json reason containing a runtime secret recognised by ledger.scrub and an email
   writeJson(path.join(ctx.configDir, 'pools', 'parked.json'), {
     'commandcode:alice': {
       since: iso(NOW - H),
       until: opensIso,
-      reason: 'refused key ' + FAKE_KEY + ' for ' + FAKE_EMAIL,
+      reason: 'refused key ' + runtimeSecret + ' for ' + FAKE_EMAIL,
       by: 'test',
     },
   });
 
-  const usableBlocked = pools.checkUsable(ctx, 'commandcode:alice', throwingDeps(NOW));
+  const deps = throwingDeps(NOW);
+  const usableBlocked = pools.checkUsable(ctx, 'commandcode:alice', deps);
   assert.strictEqual(usableBlocked.usable, false);
   const checkClean = (label, text) => {
     assert.strictEqual(text.includes(FAKE_KEY), false, label + ' must not contain FAKE key');
     assert.strictEqual(text.includes(String(FAKE_KEY.length)), false, label + ' must not contain key length');
+    assert.strictEqual(text.includes(runtimeSecret), false, label + ' must not contain runtime secret');
     assert.strictEqual(text.includes(FAKE_EMAIL), false, label + ' must not contain email');
   };
   checkClean('checkUsable JSON', JSON.stringify(usableBlocked));
+
+  const cliJson = makeIo(true);
+  await pools.runCli(ctx, ['usable', 'commandcode:alice', '--json'], cliJson.io, deps);
+  assert.strictEqual(cliJson.exitCode, 1);
+  checkClean('runCli usable JSON', JSON.stringify(cliJson.json));
+
+  const cliText = makeIo(false);
+  await pools.runCli(ctx, ['usable', 'commandcode:alice'], cliText.io, deps);
+  assert.strictEqual(cliText.exitCode, 1);
+  checkClean('runCli usable text', cliText.text);
+
+  // Production code must not know the FAKE- test marker: a short non-secret label survives intact
+  writeJson(path.join(ctx.configDir, 'pools', 'parked.json'), {
+    'commandcode:alice': {
+      since: iso(NOW - H),
+      until: opensIso,
+      reason: 'note FAKE-marker-1 kept',
+      by: 'test',
+    },
+  });
+  const markerRes = pools.checkUsable(ctx, 'commandcode:alice', deps);
+  assert.strictEqual(markerRes.usable, false);
+  assert.ok(
+    markerRes.reason.includes('FAKE-marker-1'),
+    'production code must not strip short FAKE- test marker: ' + markerRes.reason,
+  );
 
   // renderText on blocked weekly row, non-blocked row, and parked row
   const blockedWeekly = pools.makePool(
@@ -609,7 +653,7 @@ test('pools renderText & redaction: blocked row shows local opening time and lea
   parkedRow.parked = {
     since: iso(NOW - H),
     until: opensIso,
-    reason: 'refused ' + FAKE_KEY + ' ' + FAKE_EMAIL,
+    reason: 'refused ' + runtimeSecret + ' ' + FAKE_EMAIL,
   };
 
   const rendered = pools.renderText({
@@ -633,6 +677,30 @@ test('pools renderText & redaction: blocked row shows local opening time and lea
   assert.ok(copilotLine.includes('opens ' + expectedLocal), 'parked row shows local opening time: ' + copilotLine);
   checkClean('renderText', rendered);
 
+  // Short FAKE- marker also survives in renderText
+  const markerRow = Object.assign({}, parkedRow, {
+    parked: { since: iso(NOW - H), until: opensIso, reason: 'note FAKE-marker-1 kept' },
+  });
+  const markerRendered = pools.renderText({ readAt: iso(NOW), pools: [markerRow], willExpireUnused: [] });
+  assert.ok(
+    markerRendered.includes('FAKE-marker-1'),
+    'renderText must not strip short FAKE- test marker: ' + markerRendered,
+  );
+
+  // Long park reason (> 200 chars): cleaned of secret/email/home, NOT truncated at 160 chars
+  const longReason =
+    'prefix ' + 'x'.repeat(185) + ' ' + runtimeSecret + ' ' + FAKE_EMAIL + ' ' + ctx.home + '/cfg tail-kept-in-full';
+  const longRow = Object.assign({}, parkedRow, {
+    parked: { since: iso(NOW - H), until: opensIso, reason: longReason },
+  });
+  const longRendered = pools.renderText({ readAt: iso(NOW), pools: [longRow], willExpireUnused: [] }, ctx);
+  checkClean('renderText long reason', longRendered);
+  assert.strictEqual(longRendered.includes(ctx.home), false, 'renderText long reason must not contain ctx.home');
+  assert.ok(
+    longRendered.includes('tail-kept-in-full'),
+    'renderText must print full cleaned park reason without truncating at 160 chars: ' + longRendered,
+  );
+
   // Verify fixed UTC+3 timezone renders exact "weekly cap full, opens 18 Dec 13:24"
   const prevTz = process.env.TZ;
   process.env.TZ = 'Etc/GMT-3';
@@ -649,4 +717,245 @@ test('pools renderText & redaction: blocked row shows local opening time and lea
     renderedUtcPlus3.includes('weekly cap full, opens 18 Dec 13:24'),
     'UTC+3 local opening time must match 18 Dec 13:24: ' + renderedUtcPlus3,
   );
+});
+
+test('pools usable: sources without a reader (active/ended/model park, saved reading, unknown source)', async (t) => {
+  const ctx = ctxFor(t);
+  const opensIso = iso(NOW + 4 * H);
+
+  writeJson(path.join(ctx.configDir, 'pools', 'parked.json'), {
+    'deepseek:tokenrouter-2': {
+      since: iso(NOW - H),
+      until: opensIso,
+      reason: 'limit: 429 too many requests',
+      by: 'test',
+    },
+  });
+
+  // Active park for a source without a reader -> exit 1 with opensAt
+  const activeJson = makeIo(true);
+  await pools.runCli(ctx, ['usable', 'deepseek:tokenrouter-2', '--json'], activeJson.io, throwingDeps(NOW));
+  assert.strictEqual(activeJson.exitCode, 1);
+  assert.strictEqual(activeJson.json.usable, false);
+  assert.strictEqual(activeJson.json.source, 'deepseek');
+  assert.strictEqual(activeJson.json.account, 'tokenrouter-2');
+  assert.strictEqual(activeJson.json.opensAt, opensIso);
+
+  const activeText = makeIo(false);
+  await pools.runCli(ctx, ['usable', 'deepseek:tokenrouter-2'], activeText.io, throwingDeps(NOW));
+  assert.strictEqual(activeText.exitCode, 1);
+  assert.ok(activeText.text.startsWith('deepseek:tokenrouter-2: not usable'), activeText.text);
+
+  // Ended park for that same source -> exit 0, reason "unknown"
+  const endedJson = makeIo(true);
+  await pools.runCli(ctx, ['usable', 'deepseek:tokenrouter-2', '--json'], endedJson.io, throwingDeps(NOW + 5 * H));
+  assert.strictEqual(endedJson.exitCode, 0);
+  assert.strictEqual(endedJson.json.usable, true);
+  assert.strictEqual(endedJson.json.reason, 'unknown');
+  assert.strictEqual(endedJson.json.opensAt, null);
+
+  const endedText = makeIo(false);
+  await pools.runCli(ctx, ['usable', 'deepseek:tokenrouter-2'], endedText.io, throwingDeps(NOW + 5 * H));
+  assert.strictEqual(endedText.exitCode, 0);
+  assert.strictEqual(endedText.text, 'deepseek:tokenrouter-2: usable (unknown)');
+
+  // Model-specific park makes the source known, does not block the whole account, and direct model target stays exit 2
+  writeJson(path.join(ctx.configDir, 'pools', 'parked.json'), {
+    'deepseek:tokenrouter-2:deepseek/deepseek-chat': {
+      since: iso(NOW - H),
+      until: opensIso,
+      reason: 'model rate limit',
+      by: 'test',
+    },
+  });
+  const modelAcct = makeIo(true);
+  await pools.runCli(ctx, ['usable', 'deepseek:tokenrouter-2', '--json'], modelAcct.io, throwingDeps(NOW));
+  assert.strictEqual(modelAcct.exitCode, 0);
+  assert.strictEqual(modelAcct.json.usable, true);
+  assert.strictEqual(modelAcct.json.reason, 'unknown');
+
+  const modelBare = makeIo(true);
+  await pools.runCli(ctx, ['usable', 'deepseek', '--json'], modelBare.io, throwingDeps(NOW));
+  assert.strictEqual(modelBare.exitCode, 0);
+  assert.strictEqual(modelBare.json.usable, true);
+  assert.strictEqual(modelBare.json.reason, 'unknown');
+
+  const modelTarget = makeIo(true);
+  await pools.runCli(
+    ctx,
+    ['usable', 'deepseek:tokenrouter-2:deepseek/deepseek-chat', '--json'],
+    modelTarget.io,
+    throwingDeps(NOW),
+  );
+  assert.strictEqual(modelTarget.exitCode, 2);
+
+  // Saved readings make a source without a reader known
+  writeJson(path.join(ctx.configDir, 'pools', 'records.json'), {
+    records: [
+      {
+        source: 'custompool',
+        account: 'main',
+        pool: 'credits',
+        unit: 'usd',
+        used: 1,
+        left: 9,
+        total: 10,
+        expiresAt: null,
+        noExpiry: true,
+        asOf: iso(NOW - H),
+        note: '',
+      },
+    ],
+  });
+  writeJson(path.join(ctx.configDir, 'pools', 'last', 'customlast.json'), {
+    at: iso(NOW - H),
+    who: '["main"]',
+    stamp: '',
+    rows: [
+      pools.makePool(
+        {
+          source: 'customlast',
+          account: 'main',
+          pool: 'weekly',
+          unit: 'pct',
+          used: 20,
+          resetsAt: opensIso,
+          asOf: iso(NOW - H),
+          state: 'live',
+        },
+        NOW,
+      ),
+    ],
+  });
+  const recRes = pools.checkUsable(ctx, 'custompool', throwingDeps(NOW));
+  assert.strictEqual(recRes.usable, true);
+  assert.strictEqual(recRes.reason, null);
+
+  const lastRes = pools.checkUsable(ctx, 'customlast', throwingDeps(NOW));
+  assert.strictEqual(lastRes.usable, true);
+  assert.strictEqual(lastRes.reason, null);
+
+  // Unknown sources (never parked, no saved reading) stay usage errors (exit 2)
+  for (const bad of ['never-seen-source', 'deepsek:tokenrouter-2']) {
+    const r = makeIo(true);
+    await pools.runCli(ctx, ['usable', bad, '--json'], r.io, throwingDeps(NOW));
+    assert.strictEqual(r.exitCode, 2, 'expected exit 2 for unknown source ' + bad);
+  }
+});
+
+test('pools usable: unexpected trouble inside checkUsable exits 0 with unknown and scrubbed warning', async (t) => {
+  const ctx = ctxFor(t);
+  const runtimeSecret = makeRuntimeSecret();
+  const fsBoomDeps = Object.assign(throwingDeps(NOW), {
+    fs: {
+      readFileSync() {
+        throw new Error(
+          'EIO reading ' + ctx.home + '/file with ' + runtimeSecret + ' for ' + FAKE_EMAIL + '\nsecond line',
+        );
+      },
+    },
+  });
+
+  const checkWarnClean = (label, warnText) => {
+    assert.ok(warnText.length > 0, label + ' must emit warning');
+    assert.strictEqual(warnText.includes('\n'), false, label + ' warning must be single-line');
+    assert.strictEqual(warnText.includes(runtimeSecret), false, label + ' warning must not contain runtime secret');
+    assert.strictEqual(warnText.includes(FAKE_EMAIL), false, label + ' warning must not contain email');
+    assert.strictEqual(warnText.includes(ctx.home), false, label + ' warning must not contain ctx.home');
+  };
+
+  // fs error -> JSON mode exits 0 with exact unknown shape and scrubbed warning
+  const fsJson = makeIo(true);
+  await pools.runCli(ctx, ['usable', 'claude', '--json'], fsJson.io, fsBoomDeps);
+  assert.strictEqual(fsJson.exitCode, 0);
+  assert.strictEqual(fsJson.errors, '');
+  assert.deepStrictEqual(fsJson.json, {
+    target: 'claude',
+    source: null,
+    account: null,
+    usable: true,
+    reason: 'unknown',
+    opensAt: null,
+  });
+  checkWarnClean('fs JSON', fsJson.warnings);
+
+  // fs error -> text mode exits 0 with "<target>: usable (unknown)" and scrubbed warning
+  const fsText = makeIo(false);
+  await pools.runCli(ctx, ['usable', 'deepseek:tokenrouter-2'], fsText.io, fsBoomDeps);
+  assert.strictEqual(fsText.exitCode, 0);
+  assert.strictEqual(fsText.errors, '');
+  assert.strictEqual(fsText.text, 'deepseek:tokenrouter-2: usable (unknown)');
+  checkWarnClean('fs text', fsText.warnings);
+
+  // now() error -> JSON and text modes both exit 0 with unknown shape and scrubbed warning
+  const nowBoomDeps = Object.assign(throwingDeps(NOW), {
+    now() {
+      throw new Error('clock boom ' + runtimeSecret);
+    },
+  });
+  const nowJson = makeIo(true);
+  await pools.runCli(ctx, ['usable', 'claude', '--json'], nowJson.io, nowBoomDeps);
+  assert.strictEqual(nowJson.exitCode, 0);
+  assert.strictEqual(nowJson.errors, '');
+  assert.deepStrictEqual(nowJson.json, {
+    target: 'claude',
+    source: null,
+    account: null,
+    usable: true,
+    reason: 'unknown',
+    opensAt: null,
+  });
+  assert.ok(nowJson.warnings.length > 0);
+  assert.strictEqual(nowJson.warnings.includes(runtimeSecret), false);
+
+  const nowText = makeIo(false);
+  await pools.runCli(ctx, ['usable', 'claude'], nowText.io, nowBoomDeps);
+  assert.strictEqual(nowText.exitCode, 0);
+  assert.strictEqual(nowText.errors, '');
+  assert.strictEqual(nowText.text, 'claude: usable (unknown)');
+  assert.ok(nowText.warnings.length > 0);
+  assert.strictEqual(nowText.warnings.includes(runtimeSecret), false);
+
+  // Usage errors STILL exit 2 even when deps.fs throws
+  for (const argv of [['usable'], ['usable', 'claude:a:b'], ['usable', 'BAD SOURCE']]) {
+    const r = makeIo(false);
+    await pools.runCli(ctx, argv, r.io, fsBoomDeps);
+    assert.strictEqual(r.exitCode, 2, 'expected exit 2 for usage error ' + JSON.stringify(argv));
+  }
+
+  // Other subcommands STILL fail with exit 1 on unexpected errors
+  const parkRun = makeIo(false);
+  await pools.runCli(ctx, ['park', 'copilot', '--by', 'test'], parkRun.io, nowBoomDeps);
+  assert.strictEqual(parkRun.exitCode, 1);
+  assert.ok(parkRun.errors.length > 0);
+
+  // Real CLI end-to-end: directory at pools/parked.json causes EISDIR in fs.readFileSync
+  const eisCtx = ctxFor(t);
+  fs.mkdirSync(path.join(eisCtx.configDir, 'pools', 'parked.json'), { recursive: true, mode: 0o700 });
+  const env = homeEnv(eisCtx.home);
+  const cliJson = spawnSync(process.execPath, [CLI, 'pools', 'usable', 'claude', '--json'], {
+    encoding: 'utf8',
+    env: env,
+  });
+  assert.strictEqual(cliJson.status, 0, 'CLI EISDIR JSON must exit 0: ' + cliJson.stderr);
+  assert.deepStrictEqual(JSON.parse(cliJson.stdout), {
+    schemaVersion: 1,
+    target: 'claude',
+    source: null,
+    account: null,
+    usable: true,
+    reason: 'unknown',
+    opensAt: null,
+  });
+  assert.ok(cliJson.stderr.trim().length > 0, 'CLI EISDIR JSON must warn on stderr');
+  assert.strictEqual(cliJson.stderr.trim().includes('\n'), false, 'CLI EISDIR JSON warning must be single-line');
+
+  const cliText = spawnSync(process.execPath, [CLI, 'pools', 'usable', 'claude'], {
+    encoding: 'utf8',
+    env: env,
+  });
+  assert.strictEqual(cliText.status, 0, 'CLI EISDIR text must exit 0: ' + cliText.stderr);
+  assert.strictEqual(cliText.stdout, 'claude: usable (unknown)\n');
+  assert.ok(cliText.stderr.trim().length > 0, 'CLI EISDIR text must warn on stderr');
+  assert.strictEqual(cliText.stderr.trim().includes('\n'), false, 'CLI EISDIR text warning must be single-line');
 });
