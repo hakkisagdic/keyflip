@@ -616,3 +616,41 @@ test('many escaped carriage returns and short lines after headers take linear ti
     assert.ok(ms < 1500, t.length + ' characters took ' + ms.toFixed(0) + ' ms');
   }
 });
+
+// ---- a header cut behind its line's own dash (reading of e0ac3c9) ---------------------------------
+
+test('an END header cut at any point behind a dash of the line itself leaves no body line', () => {
+  const left = [];
+  for (const kind of ['', 'RSA ', 'OPENSSH '])
+    for (const pre of [() => '', () => '-', () => '- ', (i) => i + 11 + '-', () => '+'])
+      for (const count of [1, 2, 3]) {
+        const lines = Array.from({ length: count }, () => crypto.randomBytes(48).toString('base64'));
+        const end = ['-----END ', kind, 'PRIVATE', ' KEY-----'].join('');
+        for (let cut = 1; cut < end.length; cut++) {
+          const t = 'note\n' + lines.map((l, i) => pre(i) + l).join('\n') + '\n' + pre(count) + end.slice(0, cut);
+          const r = maskEmbed(t).text;
+          if (lines.some((l) => r.includes(l.slice(0, 16)) || r.includes(l.slice(-16))))
+            left.push([JSON.stringify(pre(0)), kind + count, cut].join(' '));
+        }
+      }
+  assert.deepStrictEqual(left, []);
+});
+
+test('a BEGIN header cut at any point leaves no body line when the lines after it start with a dash', () => {
+  const left = [];
+  for (const kind of ['', 'RSA ', 'OPENSSH '])
+    for (const sep of ['\n-', '\n- ', '\n']) {
+      const lines = [0, 1].map(() => crypto.randomBytes(48).toString('base64'));
+      const begin = ['-----BEGIN ', kind, 'PRIVATE', ' KEY-----'].join('');
+      for (let cut = 1; cut < begin.length; cut++) {
+        const r = maskEmbed(begin.slice(cut) + sep + lines.join(sep)).text;
+        if (lines.some((l) => r.includes(l.slice(0, 16)))) left.push([JSON.stringify(sep), kind, cut].join(' '));
+      }
+    }
+  assert.deepStrictEqual(left, []);
+});
+
+test('a rule of dashes is no cut header: the line next to it stays', () => {
+  for (const t of ['Summary\n----------', 'a b\n------\nSummary', '----------\nSummary', '| a | b |\n|---|---|'])
+    assert.strictEqual(maskEmbed(t).text, t);
+});

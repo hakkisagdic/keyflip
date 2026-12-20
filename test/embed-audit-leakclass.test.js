@@ -218,6 +218,16 @@ test('classifyFinding never takes a key name out of a value', () => {
   assert.strictEqual(leakclass.classifyFinding(line, 12, line.length, 'generic-api-key').keyName, 'token');
 });
 
+test('a long run of := or => with nothing after it is classified in linear time', () => {
+  for (const op of [':=', '=>', '||', '?=', '=']) {
+    const line = 'key ' + op.repeat(20000) + ' ';
+    const t0 = process.cpuUsage();
+    leakclass.classifyFinding(line, 1, line.length, 'generic-api-key');
+    const d = process.cpuUsage(t0);
+    assert.ok((d.user + d.system) / 1000 < 1000, op + ' took ' + (d.user + d.system) / 1000 + ' ms');
+  }
+});
+
 test('the finding summary keeps a bounded number of rows and counts the rest', () => {
   const sum = leakclass.createSummary(3);
   const row = (chunkId) => ({ ruleId: 'r', chunkId: chunkId, keyName: 'key', shape: 'other', nearMarker: false });

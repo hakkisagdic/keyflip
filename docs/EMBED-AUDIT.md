@@ -34,7 +34,7 @@ The value, any part of it, its length and any digest never appear. The output is
 
 ## Pattern version
 
-`secretscan.PATTERN_VERSION` (now 5) is stored with every raw row. Rows with an older version are re-scrubbed in place
+`secretscan.PATTERN_VERSION` (now 6) is stored with every raw row. Rows with an older version are re-scrubbed in place
 before `--embed-raw` embeds them, so a new pattern reaches stored rows with no extra step.
 
 ## Split private keys

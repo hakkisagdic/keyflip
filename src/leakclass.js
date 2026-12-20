@@ -5,7 +5,7 @@
 
 const SHAPES = ['pem', 'sk-', 'ghp_', 'AKIA', 'xox', 'uuid', 'hex32', 'base64', 'other'];
 const MARKER_RE = /fake|example|placeholder|dummy|changeme|your[_-]|xxxx|<[^<>\s]{1,40}>|\[redacted/i;
-const ASSIGN_RE = /([A-Za-z_][A-Za-z0-9_.-]{0,63})["'`]?[ \t]*(?::=|=>|\|\||\?=|[:=>])+[ \t"'`]*([^\s"'`,;)}\]]+)/g;
+const ASSIGN_RE = /([A-Za-z_][A-Za-z0-9_.-]{0,63})["'`]?[ \t]*(?:\|\||\?=|[:=>])+[ \t"'`]*([^\s"'`,;)}\]]+)/g;
 // The only names a row can hold. A name is reported as one of these, never as text taken from the line, so no part of a
 // value can get out through it.
 const KEY_NAMES = [

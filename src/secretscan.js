@@ -535,8 +535,31 @@ function pemWalk(text, heads, edge) {
 }
 
 const PEM_KINDS = ['', 'RSA ', 'EC ', 'DSA ', 'OPENSSH ', 'ENCRYPTED ', 'ANY '];
-const PEM_CUT_START_RE = /^[A-Z -]{0,48}-/;
-const PEM_CUT_END_RE = /-[A-Z -]{0,48}$/;
+const PEM_BEGIN_LINES = PEM_KINDS.map((k) => '-----BEGIN ' + k + 'PRIVATE KEY-----');
+const PEM_END_LINES = PEM_KINDS.map((k) => '-----END ' + k + 'PRIVATE KEY-----');
+const PEM_CUT_MAX = Math.max(...PEM_BEGIN_LINES.map((l) => l.length)) - 1;
+
+// The longest start of the text that is the rest of a BEGIN line, and the longest end of the text that is the start of an
+// END line. Compared with the header lines themselves: a dash of the line's own decoration (a removed diff line, a list
+// item, `12-`) stands right before the header's dashes, and a greedy pattern would take it for a part of the header.
+// Dashes alone (5 or fewer) count only when no longer run of dashes holds them, but for one decoration dash.
+function pemCutStart(text) {
+  for (let n = Math.min(PEM_CUT_MAX, text.length); n > 0; n--) {
+    if (text[n - 1] !== '-') continue;
+    const s = text.slice(0, n);
+    if (PEM_BEGIN_LINES.some((l) => l.endsWith(s))) return n <= 5 && text[n] === '-' ? '' : s;
+  }
+  return '';
+}
+function pemCutEnd(text) {
+  for (let at = Math.max(0, text.length - PEM_CUT_MAX); at < text.length; at++) {
+    if (text[at] !== '-') continue;
+    const s = text.slice(at);
+    if (PEM_END_LINES.some((l) => l.startsWith(s)))
+      return s.length <= 5 && text[at - 1] === '-' && text[at - 2] === '-' ? '' : s;
+  }
+  return '';
+}
 
 /**
  * Key body next to a header line that a chunk boundary cut in two: the text starts with the rest of a BEGIN line, or ends
@@ -546,15 +569,15 @@ const PEM_CUT_END_RE = /-[A-Z -]{0,48}$/;
  */
 function pemCutSpans(text) {
   const spans = [];
-  const a = PEM_CUT_START_RE.exec(text);
-  if (a && PEM_KINDS.some((k) => ('-----BEGIN ' + k + 'PRIVATE KEY-----').endsWith(a[0]))) {
-    const sp = pemWalk(text, [{ start: 0, end: a[0].length, begin: true, weak: a[0].length <= 5 }], 'BEGIN')[0];
-    if (sp && sp.end > a[0].length) spans.push(sp);
+  const a = pemCutStart(text);
+  if (a) {
+    const sp = pemWalk(text, [{ start: 0, end: a.length, begin: true, weak: a.length <= 5 }], 'BEGIN')[0];
+    if (sp && sp.end > a.length) spans.push(sp);
   }
-  const b = PEM_CUT_END_RE.exec(text.slice(-64));
-  if (b && PEM_KINDS.some((k) => ('-----END ' + k + 'PRIVATE KEY-----').startsWith(b[0]))) {
-    const at = text.length - b[0].length;
-    const sp = pemWalk(text, [{ start: at, end: text.length, begin: false, weak: b[0].length <= 5 }], 'END')[0];
+  const b = pemCutEnd(text);
+  if (b) {
+    const at = text.length - b.length;
+    const sp = pemWalk(text, [{ start: at, end: text.length, begin: false, weak: b.length <= 5 }], 'END')[0];
     if (sp && sp.start < at && (!spans.length || sp.start >= spans[0].end)) spans.push(sp);
   }
   return spans;
