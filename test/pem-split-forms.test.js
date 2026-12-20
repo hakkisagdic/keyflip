@@ -654,3 +654,199 @@ test('a rule of dashes is no cut header: the line next to it stays', () => {
   for (const t of ['Summary\n----------', 'a b\n------\nSummary', '----------\nSummary', '| a | b |\n|---|---|'])
     assert.strictEqual(maskEmbed(t).text, t);
 });
+
+// ---- found by the seventh reading -----------------------------------------------------------------
+
+const b64Line = () => crypto.randomBytes(48).toString('base64');
+
+test('an encrypted key cut after its body keeps no body line, however its lines are decorated', () => {
+  const each = (f) => (l) => l.map(f).join('\n');
+  const forms = {
+    plain: each((x) => x),
+    'diff +': each((x) => '+' + x),
+    'diff -': each((x) => '-' + x),
+    'quote >': each((x) => '> ' + x),
+    'comment #': each((x) => '# ' + x),
+    'comment //': each((x) => '// ' + x),
+    'numbered tab': each((x, i) => i + 1 + '\t' + x),
+    'numbered colon': each((x, i) => i + 1 + ':' + x),
+    'grep file:line:': each((x, i) => 'conf/a.pem:' + (i + 1) + ':' + x),
+    'grep file:': each((x) => 'conf/a.pem:' + x),
+    'grep file:, indented': each((x) => 'a.yaml:    ' + x),
+    concatenation: (l) => l.map((x) => '"' + x + '\\n"').join(' +\n  '),
+    'array of lines': (l) => json(l),
+    'array of lines, pretty': (l) => JSON.stringify(l, null, 2),
+    'json of an array': (l) => json({ a: json(l) }),
+    'array of grep lines': (l) => json(l.map((x, i) => 'conf/a.pem:' + (i + 1) + ':' + x)),
+    'json of diff lines': (l) => json({ d: l.map((x) => '+' + x).join('\n') }),
+  };
+  const iv = crypto.randomBytes(16).toString('hex').toUpperCase();
+  for (const [name, form] of Object.entries(forms)) {
+    const lines = [b64Line(), b64Line(), crypto.randomBytes(7).toString('base64')];
+    const t = form([pem('BEGIN'), 'Proc-Type: 4,ENCRYPTED', 'DEK-Info: AES-128-CBC,' + iv, ''].concat(lines));
+    assert.deepStrictEqual(survivors(secretscan.maskSecrets(t).text, lines), [], name);
+  }
+});
+
+test('fields and settings next to a split header stay, and JSON stays valid', () => {
+  const body = b64Line();
+  const sha = crypto.randomBytes(32).toString('hex');
+  const B = pem('BEGIN');
+  const E = pem('END');
+  const objects = [
+    [
+      { k: B + '\n' + body, next: 1 },
+      { k: MARK, next: 1 },
+    ],
+    [
+      { k: B + '\n' + body, user: 'alice', z: 2 },
+      { k: MARK, user: 'alice', z: 2 },
+    ],
+    [
+      { k: B + '\n' + body, sha256: sha },
+      { k: MARK, sha256: sha },
+    ],
+    [
+      { a: B, id: 'abcdefghijklmnop', user: 'alice' },
+      { a: MARK, id: 'abcdefghijklmnop', user: 'alice' },
+    ],
+    [
+      { k: body + '\n' + E, u: 1 },
+      { k: MARK, u: 1 },
+    ],
+    [
+      { id: 'abcdefghijklmnop', a: E },
+      { id: 'abcdefghijklmnop', a: MARK },
+    ],
+    [
+      { user: 'alice', port: 8080, k: body + '\n' + E, u: 1 },
+      { user: 'alice', port: 8080, k: MARK, u: 1 },
+    ],
+  ];
+  for (const [from, want] of objects) {
+    assert.strictEqual(secretscan.maskSecrets(json(from)).text, json(want));
+    assert.strictEqual(secretscan.maskSecrets(json({ a: json(from) })).text, json({ a: json(want) }));
+    assert.strictEqual(
+      secretscan.maskSecrets(JSON.stringify(from, null, 2)).text,
+      JSON.stringify(want, null, 2),
+      'pretty',
+    );
+  }
+  for (const rest of [
+    'path: /usr/local/bin/node\nname: x',
+    'port:8080\nhost:abc\n',
+    'server.port: 8080',
+    'ipv4: none',
+  ]) {
+    assert.strictEqual(secretscan.maskSecrets(B + '\n' + rest).text, MARK + '\n' + rest);
+    assert.strictEqual(secretscan.maskSecrets(B + '\n' + body + '\n' + rest).text, MARK + '\n' + rest);
+  }
+  const before = 'name: demo\nid:abcdefgh\n';
+  assert.strictEqual(secretscan.maskSecrets(before + body + '\n' + E).text, before + MARK);
+});
+
+test('a key whose lines are the fields of an object loses them all, the short last one too', () => {
+  const lines = [b64Line(), b64Line(), shortPiece()];
+  const fields = (l) => Object.fromEntries(l.map((x, i) => ['l' + i, x]));
+  for (const all of [[pem('BEGIN')].concat(lines), lines.concat([pem('END')])]) {
+    for (const t of [json(fields(all)), JSON.stringify(fields(all), null, 2), json({ a: json(fields(all)) })]) {
+      assert.deepStrictEqual(survivors(secretscan.maskSecrets(t).text, lines), []);
+    }
+  }
+  // A chunk that starts inside the name of the first field, or inside its value.
+  for (const all of [
+    json(fields(lines.concat([pem('END')]))),
+    JSON.stringify(fields(lines.concat([pem('END')])), null, 2),
+  ])
+    for (let cut = 1; cut < 50; cut++) {
+      const rest = all.slice(cut);
+      const first = rest
+        .slice(0, rest.indexOf(lines[0].slice(-12)) + 12)
+        .slice(-64)
+        .replace(/^[^]*"/, '');
+      const left = survivors(secretscan.maskSecrets(rest).text, [first, lines[1], lines[2]]);
+      assert.deepStrictEqual(left, [], 'cut ' + cut);
+    }
+});
+
+test('a path after a split header stays whole', () => {
+  const t = pem('BEGIN') + '\nconf/a.pem is the file';
+  assert.strictEqual(secretscan.maskSecrets(t).text, MARK + '\nconf/a.pem is the file');
+});
+
+test('grep output without line numbers: short pieces of the same file as the header are masked', () => {
+  for (const pre of ['conf/a.pem:', 'id_fake:', 'a.yaml:    ']) {
+    const short = shortPiece();
+    const line = b64Line();
+    const head = [pem('BEGIN'), short].map((x) => pre + x).join('\n');
+    const tail = [line, short, pem('END')].map((x) => pre + x).join('\n');
+    assert.deepStrictEqual(survivors(secretscan.maskSecrets(head).text, [short]), [], pre);
+    assert.deepStrictEqual(survivors(secretscan.maskSecrets(tail).text, [line, short]), [], pre);
+  }
+});
+
+test('ordinary text above a few dashes at the end of a chunk stays', () => {
+  const texts = [
+    'Summary\n---',
+    'Summary\n-----',
+    '# Title\n---',
+    'foo-',
+    'path/to/file-',
+    'see ticket FAB-4806-',
+    'see ticket FAB-4806\n---',
+    'result abc123-',
+    'word\nother\n-',
+    'const myFunc\n- ',
+    'configurationNameForBuild\n---',
+    'commit ' + crypto.randomBytes(20).toString('hex') + '\n---',
+    crypto.randomBytes(32).toString('hex') + '\n---',
+  ];
+  for (const t of texts) assert.strictEqual(maskEmbed(t).text, t);
+});
+
+test('a body above a few dashes at the end of a chunk is masked, its short last line too', () => {
+  for (let i = 0; i < 50; i++) {
+    const line = b64Line();
+    const last = crypto.randomBytes(7).toString('base64');
+    for (const dashes of ['-', '--', '---', '----', '-----']) {
+      for (const lines of [[line], [line, last], [last], [line.slice(0, 5), b64Line(), last]]) {
+        const t = lines.join('\n') + '\n' + dashes;
+        assert.deepStrictEqual(survivors(maskEmbed(t).text, lines), [], lines.length + dashes);
+      }
+      assert.deepStrictEqual(survivors(maskEmbed('log: ' + line + ' ' + last + ' ' + dashes).text, [line]), []);
+    }
+  }
+});
+
+test('words and short lines above the body of an END line stay', () => {
+  const E = pem('END');
+  const body = b64Line();
+  for (const [t, want] of [
+    ['2026 saw ' + E, '2026 saw ' + MARK],
+    ['myFunc in ' + E, 'myFunc in ' + MARK],
+    ['2026 saw\n' + E, '2026 saw\n' + MARK],
+    ['list\nalpha\nbeta\n' + body + '\n' + E, 'list\nalpha\nbeta\n' + MARK],
+    ['list\nalpha\nbeta\n' + E, 'list\nalpha\n' + MARK],
+  ]) {
+    assert.strictEqual(secretscan.maskSecrets(t).text, want);
+  }
+});
+
+test('many file prefixes, quotes and short lines around headers take linear time', () => {
+  const E = pem('END');
+  const inputs = [
+    pem('BEGIN') + '\n' + 'a'.repeat(200000) + ':',
+    ('conf/a.pem:' + E + '\n').repeat(8000),
+    ('a:'.repeat(100) + '\n').repeat(2500) + E,
+    'ab '.repeat(160000) + E,
+    'ab\n'.repeat(160000) + '---',
+    ('f:' + b64Line() + '\n').repeat(7000) + '--',
+  ];
+  for (const t of inputs) {
+    const ms = bestMs(() => {
+      maskEmbed(t);
+      secretscan.hasBase64BodyRun(t);
+    });
+    assert.ok(ms < 1500, t.length + ' characters took ' + ms.toFixed(0) + ' ms');
+  }
+});

@@ -347,6 +347,10 @@ test('a token is masked to its end, also with - and _ inside it', () => {
       dop: 'dop_v1_' + crypto.randomBytes(32).toString('hex') + rest,
       akia: 'AKIA' + alnum(16).toUpperCase() + rest,
       asia: 'ASIA' + alnum(16).toUpperCase() + rest,
+      ks: 'ks_' + alnum(24) + rest,
+      sgp: 'sgp_' + alnum(40) + rest,
+      'origin-ca': 'v1.0-' + alnum(24) + '-' + crypto.randomBytes(73).toString('hex') + rest,
+      bearer: 'Bearer ' + alnum(24) + rest,
     };
     for (const [name, token] of Object.entries(tokens)) {
       for (const [pre, post] of [
@@ -354,8 +358,9 @@ test('a token is masked to its end, also with - and _ inside it', () => {
         ['api_key=', ''],
         ['saw ', ' in the log'],
         ['{"o":"line\\n', '\\nnext"}'],
+        ['{"o":"line\\r', '\\r\\nnext"}'],
+        ['{"o":"a\\t', '\\tb"}'],
       ]) {
-        if (name === 'hf' && pre.endsWith('\\n')) continue; // this rule needs a word boundary
         const r = secretscan.maskSecrets(pre + token + post).text;
         assert.strictEqual(r, pre + secretscan.SECRET_MARKER + post, name + ' after ' + pre);
       }
@@ -369,6 +374,12 @@ test('words that only contain sk- are no token', () => {
     'disk-live-migration-of-a-volume',
     'risk-proj-overview-2026-q4-final',
   ]) {
+    assert.deepStrictEqual(secretscan.scanLabeled(t), [], t);
+  }
+});
+
+test('a word that only ends in a vendor prefix is no token', () => {
+  for (const t of ['tasks_listed_in_the_weekly_overview', 'xhf_' + 'a'.repeat(34), 'rev1.0-' + '0'.repeat(24)]) {
     assert.deepStrictEqual(secretscan.scanLabeled(t), [], t);
   }
 });

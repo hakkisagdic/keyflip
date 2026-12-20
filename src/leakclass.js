@@ -5,7 +5,11 @@
 
 const SHAPES = ['pem', 'sk-', 'ghp_', 'AKIA', 'xox', 'uuid', 'hex32', 'base64', 'other'];
 const MARKER_RE = /fake|example|placeholder|dummy|changeme|your[_-]|xxxx|<[^<>\s]{1,40}>|\[redacted/i;
-const ASSIGN_RE = /([A-Za-z_][A-Za-z0-9_.-]{0,63})["'`]?[ \t]*(?:\|\||\?=|[:=>])+[ \t"'`]*([^\s"'`,;)}\]]+)/g;
+// A name (a quote after it may be escaped), an assignment, and where the value starts, maybe on the next line.
+const ASSIGN_RE = /([A-Za-z_][A-Za-z0-9_.-]{0,63})[\\"'`\s]{0,8}(?:\|\||\?=|[:=>])+[\\"'`\s]{0,32}(?=[^\\"'`\s])/g;
+const VALUE_RE = /[^\s"'`,;)}\]\\&]+/y;
+// A variable name: words in one case with a separator, or camelCase. Random text of that length is not written so.
+const IDENTIFIER_RE = /^(?:[A-Z0-9]+(?:[_-][A-Z0-9]+)+|[a-z0-9]+(?:[_-][a-z0-9]+)+|[A-Z]?[a-z]+(?:[A-Z][a-z]+)+)$/;
 // The only names a row can hold. A name is reported as one of these, never as text taken from the line, so no part of a
 // value can get out through it.
 const KEY_NAMES = [
@@ -81,9 +85,9 @@ function shapeOf(value) {
 }
 
 /**
- * @param {string} line - the masked text line the finding sits on (kept in memory only).
- * @param {number} startCol - gitleaks StartColumn (1-based, may be missing).
- * @param {number} endCol - gitleaks EndColumn (may be missing).
+ * @param {string} line - the masked text line, or lines, the finding sits on (kept in memory only).
+ * @param {number} startCol - 1-based column where the finding starts (may be missing).
+ * @param {number} endCol - 1-based column of its last character (may be missing).
  * @param {string} ruleId - gitleaks rule id.
  * @returns {{ruleId: string, keyName: string|null, shape: string, nearMarker: boolean}} safe fields only.
  */
@@ -101,28 +105,63 @@ function classifyFinding(line, startCol, endCol, ruleId) {
   let keyName = null;
   let value = null;
   let m;
-  // The finding's own assignment is the first one that reaches into the region: its name stands at the region's start
-  // or before it. A later match would be text inside the value.
+  // The finding's own assignment. A rule's match starts at the value or at the name; then that name is meant. When it
+  // starts inside a value, the last name before it is, and else the first one after it. Names are looked for in values
+  // too: in `https://host/p?api_key=...` the value of `https` holds the pair that counts.
   const headFrom = Math.max(0, from - 90);
   const head = text.slice(headFrom, to);
+  let best = null;
   ASSIGN_RE.lastIndex = 0;
   while ((m = ASSIGN_RE.exec(head)) !== null) {
-    if (headFrom + m.index + m[0].length <= from) continue;
-    keyName = m[1];
-    value = m[2];
-    break;
+    const cur = { name: m[1], at: headFrom + m.index, value: ASSIGN_RE.lastIndex };
+    const valueAt = headFrom + cur.value;
+    if (valueAt > from) {
+      if (cur.at === from || !best) best = cur;
+      break;
+    }
+    VALUE_RE.lastIndex = cur.value;
+    const v = VALUE_RE.exec(head);
+    if (v && headFrom + cur.value + v[0].length > from) best = cur;
+  }
+  if (best) {
+    keyName = best.name;
+    VALUE_RE.lastIndex = best.value;
+    m = VALUE_RE.exec(head);
+    value = m ? m[0] : null;
   }
   if (value === null) {
     TOKEN_RE.lastIndex = 0;
-    let best = '';
-    while ((m = TOKEN_RE.exec(region)) !== null) if (m[0].length > best.length) best = m[0];
-    value = best || null;
+    let longest = '';
+    while ((m = TOKEN_RE.exec(region)) !== null) if (m[0].length > longest.length) longest = m[0];
+    value = longest || null;
   }
   let shape = value === null ? 'other' : shapeOf(value);
   if (/private-key/i.test(rid) || /-----(?:BEGIN|END) /.test(region)) shape = 'pem';
   // A name that is itself long or token-like could be a value: drop it.
-  const named = keyName !== null && keyName.length <= 40 && shapeOf(keyName) === 'other' ? keyNameOf(keyName) : null;
+  const nameShape = keyName === null || keyName.length > 40 ? '' : shapeOf(keyName);
+  const isName = nameShape === 'other' || (nameShape === 'base64' && IDENTIFIER_RE.test(keyName || ''));
+  const named = keyName !== null && isName ? keyNameOf(keyName) : null;
   return { ruleId: rid, keyName: named, shape: shape, nearMarker: MARKER_RE.test(near) };
+}
+
+/**
+ * The lines of a gitleaks finding and its columns in them, for classifyFinding. gitleaks counts columns in bytes, and from
+ * the newline before the line on every line but the first.
+ * @param {string[]} lines - all lines of the scanned text.
+ * @param {{StartLine?: number, EndLine?: number, StartColumn?: number, EndColumn?: number}} f - a gitleaks finding.
+ * @returns {{text: string, startCol: number, endCol: number}} in memory only, never part of a result.
+ */
+function findingRegion(lines, f) {
+  const first = Number(f.StartLine);
+  const last = Math.max(first, Number(f.EndLine) || first);
+  const column = (lineNo, col) =>
+    Buffer.from(lines[lineNo - 1] || '', 'utf8')
+      .subarray(0, Math.max(0, lineNo > 1 ? col - 1 : col))
+      .toString('utf8').length;
+  const before = lines.slice(first - 1, last - 1).reduce((n, l) => n + l.length + 1, 0);
+  const startCol = column(first, Number(f.StartColumn) - 1) + 1;
+  const endCol = before + column(last, Number(f.EndColumn));
+  return { text: lines.slice(first - 1, last).join('\n'), startCol: startCol, endCol: endCol };
 }
 
 /**
@@ -167,13 +206,19 @@ function createSummary(max) {
       else dropped++;
     },
     rows: function () {
+      const by = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
       return Array.from(map.values()).sort(
         (a, b) =>
-          (a.ruleId + a.chunkId + a.keyName).localeCompare(b.ruleId + b.chunkId + b.keyName) || b.count - a.count,
+          by(a.ruleId, b.ruleId) ||
+          by(a.chunkId || '', b.chunkId || '') ||
+          by(a.keyName || '', b.keyName || '') ||
+          b.count - a.count ||
+          by(a.shape, b.shape) ||
+          by(a.nearMarker, b.nearMarker),
       );
     },
     dropped: () => dropped,
   };
 }
 
-export { classifyFinding, chunkAt, createSummary, shapeOf, SHAPES, KEY_NAMES };
+export { classifyFinding, findingRegion, chunkAt, createSummary, shapeOf, SHAPES, KEY_NAMES };

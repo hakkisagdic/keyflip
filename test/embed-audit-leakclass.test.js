@@ -3,6 +3,7 @@
 // Fixture values are FAKE and built from parts, so no line of this file looks like a credential.
 import test from 'node:test';
 import assert from 'node:assert';
+import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { makeCtx } from './helpers.js';
@@ -310,4 +311,185 @@ test('the audit gives gitleaks its text on standard input and writes nothing to 
   fs.writeFileSync(fake, '#!' + process.execPath + '\nprocess.exit(1);\n', { mode: 0o755 });
   const failed = await convindex.auditEmbedInput(ctx, { layer: 'main', gitleaksBin: fake });
   assert.match(failed.gitleaks.error, /no valid report/);
+});
+
+// ---- found by the seventh reading -----------------------------------------------------------------
+
+const githubLike = () => ['gh', 'p_'].join('') + crypto.randomBytes(18).toString('hex');
+
+test('a fixed-list key name is reported for variable names of 20 to 40 characters too', () => {
+  for (const [name, want] of [
+    ['AWS_SECRET_ACCESS_KEY', 'access_key'],
+    ['STRIPE_WEBHOOK_SECRET', 'secret'],
+    ['CLOUDFLARE_API_TOKEN', 'api_token'],
+    ['OPENAI_ADMIN_API_KEY', 'api_key'],
+    ['GITHUB_CLIENT_SECRET', 'client_secret'],
+    ['github-app-client-secret', 'client_secret'],
+    ['openaiAdminClientSecret', 'client_secret'],
+  ]) {
+    const line = name + '=' + FAKE_VALUE;
+    assert.strictEqual(leakclass.classifyFinding(line, 1, line.length, 'generic-api-key').keyName, want, name);
+  }
+});
+
+test('escaped quotes, URLs, query pairs and grep prefixes: the name and the shape are those of the finding', () => {
+  const value = githubLike();
+  const q = '\\"';
+  for (const before of [
+    '{' + q + 'api_key' + q + ': ' + q,
+    '{' + q + 'api_key' + q + ':' + q,
+    'https://host/p?api_key=',
+    'https://host/p?a=1&api_key=',
+    'a=1&api_key=',
+    'app.env:12:API_KEY=',
+  ]) {
+    const line = 'log ' + before + value + (before.includes(q) ? q + '}' : '&b=2');
+    const end = line.indexOf(value) + value.length;
+    // gitleaks starts a generic finding at the name, a vendor rule's at the value.
+    for (const start of [line.search(/api_key/i) + 1, line.indexOf(value) + 1]) {
+      const c = leakclass.classifyFinding(line, start, end, 'some-rule');
+      assert.deepStrictEqual([c.keyName, c.shape], ['api_key', 'ghp_'], before + ' from ' + start);
+      assert.ok(!JSON.stringify(c).includes(value.slice(4, 10)));
+    }
+  }
+});
+
+test('the summary order does not depend on the order of the findings', () => {
+  const rows = [];
+  for (const ruleId of ['a', 'ab'])
+    for (const chunkId of ['b#1', 'c#1'])
+      for (const keyName of [null, 'key'])
+        for (const shape of ['hex32', 'uuid'])
+          for (const nearMarker of [false, true]) rows.push({ ruleId, chunkId, keyName, shape, nearMarker });
+  const order = (list) => {
+    const sum = leakclass.createSummary();
+    list.forEach((r) => sum.add(r));
+    return sum.rows();
+  };
+  const want = order(rows);
+  assert.deepStrictEqual(order(rows.slice().reverse()), want);
+  assert.deepStrictEqual(
+    want.map((r) => r.ruleId),
+    want.map((r) => r.ruleId).sort(),
+  );
+});
+
+// An index of one conversation per text, and an audit of it with a stand-in for gitleaks that is the given code: it gets
+// `text` and `add(rule, from, to)`, and reports positions as gitleaks does (byte columns, one more after the first line).
+async function auditWith(t, texts, code, opts) {
+  const ctx = makeCtx();
+  ctx.env = {};
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  const dir = path.join(ctx.home, '.claude', 'projects', '-work-fab4806');
+  fs.mkdirSync(dir, { recursive: true });
+  texts.forEach((text, i) =>
+    fs.writeFileSync(
+      path.join(dir, 'sess-' + i + '.jsonl'),
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-12-01T10:00:00.000Z',
+        cwd: '/work/proj',
+        message: { role: 'user', content: text },
+      }) + '\n',
+    ),
+  );
+  assert.strictEqual((await convindex.build(ctx, { embed: false })).ok, true);
+  if (opts && opts.rename) opts.rename(path.dirname(convindex.chunkPath(ctx, 'x')));
+  const fake = path.join(ctx.home, 'gitleaks');
+  fs.writeFileSync(
+    fake,
+    [
+      '#!' + process.execPath,
+      'const text = require("fs").readFileSync(0, "utf8");',
+      'const out = [];',
+      'const pos = (i) => { const l = text.slice(0, i).split("\\n");',
+      '  return [l.length, Buffer.byteLength(l[l.length - 1]) + (l.length > 1 ? 1 : 0)]; };',
+      'const add = (rule, from, to) => { const [a, b] = [pos(from), pos(to)];',
+      '  out.push({ RuleID: rule, StartLine: a[0], StartColumn: a[1] + 1, EndLine: b[0], EndColumn: b[1] }); };',
+      code,
+      'process.stdout.write(JSON.stringify(out));',
+      'process.exit(out.length ? 1 : 0);',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  return convindex.auditEmbedInput(
+    ctx,
+    Object.assign({ layer: 'main', gitleaksBin: fake, gitleaksFindings: true }, opts && opts.audit),
+  );
+}
+
+test('no gitleaks rule matches from one chunk into the next', { skip: process.platform === 'win32' }, async (t) => {
+  // The rules of gitleaks that can cross lines: a generic assignment, curl with its header lines, a Kubernetes secret,
+  // and a private key, which takes any text up to the next KEY line.
+  const rules = {
+    generic: /key[\s'"]{0,3}=[\s'"]{0,5}[\w-]{10,}/g,
+    curl: /\bcurl\b(?:.*?|.*?(?:[\r\n]{1,2}.*?){1,5})[ \t\n\r]-H/g,
+    kubernetes: /kind: secret[^]{0,200}?\bdata:[^]{0,100}?\s+[\w.-]+:/g,
+    pgp: /-----BEGIN[ A-Z]{0,100}KEY(?: BLOCK)?-----[^]{64,}?KEY(?: BLOCK)?-----/g,
+  };
+  const code = Object.entries(rules)
+    .map(([name, re]) => `for (const m of text.matchAll(${re})) add("${name}", m.index, m.index + m[0].length);`)
+    .join('\n');
+  const edge = (e) => ['-----', e, ' PGP PRIVATE', ' KEY BLOCK-----'].join('');
+  const halves = [
+    ['the last word is key =', 'wordsWithoutAnyDigits and more'],
+    ['run curl example.org', '-H is a flag'],
+    ['kind: secret', 'data: one two: three'],
+    [
+      edge('BEGIN') + ' is how it starts',
+      'and, after a good many words of prose in between, it ends with ' + edge('END'),
+    ],
+  ];
+  const r = await auditWith(t, halves.flat(), code);
+  assert.deepStrictEqual(r.gitleaks.byRule, {});
+  assert.strictEqual(r.gitleaks.total, 0);
+  assert.deepStrictEqual(r.gitleaks.findings, []);
+  // The same rules do see both halves inside one chunk, and the half key above does not hide a whole one after it.
+  const whole = halves.map((h) => h.join('\n'));
+  whole.unshift(halves[3][0]);
+  const w = await auditWith(t, whole, code);
+  assert.deepStrictEqual(w.gitleaks.byRule, { curl: 1, generic: 1, kubernetes: 1, pgp: 1 });
+  assert.strictEqual(new Set(w.gitleaks.findings.map((f) => f.chunkId)).size, 4);
+});
+
+test('a finding over two lines, behind non-ASCII text, is classified from its own text', async (t) => {
+  const uuid = crypto.randomUUID();
+  const text = 'ığüşöç ığüşöç a = b, client_secret =\n"' + uuid + '" placeholder';
+  // The value as the stand-in for masking misses it: the audit is told to mask nothing it does not know.
+  const code =
+    'for (const m of text.matchAll(/client_secret =\\n"[^"]*/g)) add("generic-api-key", m.index, m.index + m[0].length);';
+  const r = await auditWith(t, ['first', text], code);
+  assert.strictEqual(r.gitleaks.total, 1);
+  const f = r.gitleaks.findings[0];
+  assert.deepStrictEqual([f.keyName, f.nearMarker], ['client_secret', true]);
+  const at = 'note\n' + text;
+  const lines = at.split('\n');
+  const bytes = (s) => Buffer.byteLength(s);
+  const region = leakclass.findingRegion(lines, {
+    StartLine: 2,
+    StartColumn: bytes(lines[1].slice(0, lines[1].indexOf('client'))) + 2,
+    EndLine: 3,
+    EndColumn: 1 + uuid.length + 1,
+  });
+  const c = leakclass.classifyFinding(region.text, region.startCol, region.endCol, 'generic-api-key');
+  assert.deepStrictEqual(c, { ruleId: 'generic-api-key', keyName: 'client_secret', shape: 'uuid', nearMarker: true });
+});
+
+test('a chunk whose file name is not safe to print gets an id of its own', async (t) => {
+  const code = 'for (const m of text.matchAll(/finding/g)) add("r", m.index, m.index + m[0].length);';
+  const rename = (dir) =>
+    fs
+      .readdirSync(dir)
+      .sort()
+      .forEach((f, i) =>
+        fs.renameSync(path.join(dir, f), path.join(dir, ['a b', 'c d', 'file0', 'file1'][i] + '.jsonl')),
+      );
+  const texts = [0, 1, 2, 3].map((i) => 'one finding in text ' + i);
+  for (const audit of [{}, { gitleaksBatchBytes: 1 }]) {
+    const r = await auditWith(t, texts, code, { rename: rename, audit: audit });
+    assert.strictEqual(r.gitleaks.total, 4);
+    const ids = r.gitleaks.findings.map((f) => f.chunkId);
+    assert.strictEqual(new Set(ids).size, 4, ids.join(' '));
+    assert.ok(!ids.join('').includes(' '));
+  }
 });

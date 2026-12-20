@@ -28,7 +28,7 @@
 const REDACTED = '«keyflip_redacted»';
 const SECRET_MARKER = '[REDACTED:secret]';
 /** @type {number} */
-const PATTERN_VERSION = 6; // Bump whenever SECRET_PATTERNS changes.
+const PATTERN_VERSION = 7; // Bump whenever SECRET_PATTERNS changes.
 
 /**
  * Build a case-insensitive regex fragment using character classes so callers that compile
@@ -181,9 +181,13 @@ const PEM_JOIN_BACK_RE = /\\{0,8}["'`][ \t]{0,16}[,+.][ \t]{0,16}(\\{0,8}["'`])$
 // One base64 character; some JSON writers escape the slash.
 const PEM_B64 = '(?:[A-Za-z0-9+/]|\\\\{1,8}/)';
 // What can stand before a body line, read left to right without going back (see pemPrefixEnd): comment, quote and diff
-// marks with spaces, then `file:` and a line number, then marks again, then an opening quote.
+// marks with spaces, an opening quote, then `file:` and a line number, then marks again, then an opening quote.
 const PEM_MARKS_RE = /(?:[#*>|+ \t\u2192-]|\/\/|\\{1,8}t)*/y;
-const PEM_FILE_RE = /[^\s:]{0,200}:/y;
+// `file:` looks like a setting (`path:`) or an object key (`"next":`), so it counts only before a line number, when the
+// header's own line has it too, or before a run that looks like body (pemHoldsBody; an object key needs 40 characters) or
+// a header field.
+const PEM_FILE_RE = /[^\s:"'`\\,{}[\]]{1,200}:/y;
+const PEM_NAME_RE = /[^\s:]{1,200}:/y;
 const PEM_LINE_NO_RE = /\d{1,6} {0,8}(?:[:|\t→-]|\\{1,8}t)/y;
 const PEM_OPEN_RE = new RegExp(PEM_QUOTE, 'y');
 const PEM_SUFFIX = '((?:' + PEM_QUOTE + ')?(?:[ \\t]*[+,;])?[ \\t]*\\\\{0,8})$';
@@ -209,7 +213,7 @@ const PEM_LAST_RE = new RegExp(
     PEM_QUOTE +
     '|[<)\\]}])|' +
     PEM_MIXED +
-    '(?![A-Za-z0-9_.-]))',
+    '(?![A-Za-z0-9_.:+/-]))',
   'y',
 );
 // The same at the other end: a short first body line right after an opening mark, or a mixed word after a space.
@@ -217,6 +221,7 @@ const PEM_FIRST_RE = new RegExp(
   '(?:[>(\\[{"\'`](' + PEM_B64 + '{1,76}={0,2})|[ \\t](' + PEM_MIXED + '={0,2}))' + PEM_SUFFIX,
 );
 const PEM_OBJECT_KEY_RE = new RegExp(PEM_QUOTE + '[ \\t]{0,16}:', 'y'); // `name": `, never a body piece
+const PEM_KEYED_RE = new RegExp(PEM_QUOTE + '[ \\t]{0,16}:'); // the same anywhere before a body piece
 const PEM_MIXED_WORD_RE = /[0-9+/=]|[a-z][A-Z]/;
 // Three body lines in a row on one line, with other text around them.
 const PEM_SPACED_RUN_RE = new RegExp(
@@ -225,7 +230,9 @@ const PEM_SPACED_RUN_RE = new RegExp(
 // The body run a line starts with, and the one it ends with.
 const PEM_FIRST_RUN_RE = new RegExp('(' + PEM_B64 + '+)={0,2}(?![A-Za-z0-9+/=])', 'y');
 const PEM_FINAL_RUN_RE = new RegExp('(?:(?<![A-Za-z0-9+/\\\\])|(?<=\\\\t))(' + PEM_B64 + '+)={0,2}' + PEM_SUFFIX);
-const PEM_HEAD_LINE_RE = /^[ \t]*(?:Proc-Type|DEK-Info):/i;
+const PEM_HEAD_LINE_RE = /(?:Proc-Type|DEK-Info):/iy;
+const PEM_LONG_RE = new RegExp(PEM_B64 + '{16,40}', 'y');
+const PEM_RUN_RE = new RegExp(PEM_B64 + '+={0,2}', 'g');
 
 /**
  * Split text[from..to) into line segments at real or escaped newlines.
@@ -267,17 +274,50 @@ function matchAt(re, s, at) {
  * Where the body can start on a line: after marks, `file:`, a line number, marks and an opening quote. One pass, no
  * backtracking, so a line of any length made of marks costs linear time.
  * @param {string} s - The segment text.
+ * @param {{ file: string, keyed?: boolean }} [seen] - The `file:` prefix of the lines around this one (a new one is written
+ *   into it); `keyed`: the key's lines are the values of an object, one each.
  * @returns {number}
  */
-function pemPrefixEnd(s) {
+function pemPrefixEnd(s, seen) {
   const skip = (re, at) => {
     const m = matchAt(re, s, at);
     return m ? at + m[0].length : at;
   };
+  const open = (at) => skip(PEM_OPEN_RE, skip(PEM_MARKS_RE, at));
   const first = skip(PEM_MARKS_RE, 0);
-  let at = skip(PEM_LINE_NO_RE, skip(PEM_FILE_RE, first));
-  if (at > first) at = skip(PEM_MARKS_RE, at);
-  return skip(PEM_OPEN_RE, at);
+  const own = skip(PEM_OPEN_RE, first);
+  const numbered = skip(PEM_LINE_NO_RE, own);
+  if (numbered > own) return open(numbered);
+  const file = skip(PEM_FILE_RE, own);
+  if (file > own) {
+    const name = s.slice(own, file);
+    const line = skip(PEM_LINE_NO_RE, file);
+    if (line > file || (seen && seen.file === name)) return open(line);
+  }
+  const named = skip(PEM_NAME_RE, first);
+  if (named > first) {
+    const at = open(skip(PEM_LINE_NO_RE, named));
+    const run = matchAt(PEM_LONG_RE, s, at);
+    const field = seen && seen.keyed && PEM_KEYED_RE.test(s.slice(0, at));
+    if (field || (run && pemHoldsBody(run[0], file > own ? 16 : 40)) || matchAt(PEM_HEAD_LINE_RE, s, at)) {
+      if (seen && file > own) seen.file = s.slice(own, file);
+      return at;
+    }
+  }
+  return own;
+}
+
+/**
+ * The `file:` prefix of a header's own line: `grep` without line numbers writes it on every line of the key.
+ * @param {string} s - The text between the start of the line and the header.
+ * @returns {string} The prefix, or '' when other text stands there.
+ */
+function pemLineFile(s) {
+  const marks = matchAt(PEM_MARKS_RE, s, 0);
+  const open = matchAt(PEM_OPEN_RE, s, marks ? marks[0].length : 0);
+  const from = (marks ? marks[0].length : 0) + (open ? open[0].length : 0);
+  const file = matchAt(PEM_FILE_RE, s, from);
+  return file && matchAt(PEM_DECOR_RE, s, from + file[0].length) ? file[0] : '';
 }
 
 /**
@@ -297,10 +337,11 @@ function pemEatenMarks(s, from) {
  * segment, and how many of its runs are 56 to 76 characters long), a decoration-only or empty line, or something else
  * (null).
  * @param {string} s - The segment text.
+ * @param {{ file: string, keyed?: boolean }} [seen] - See pemPrefixEnd.
  * @returns {{ piece: boolean, len?: number, trim?: number, end?: number, full?: number } | null}
  */
-function pemClassify(s) {
-  const at = pemPrefixEnd(s);
+function pemClassify(s, seen) {
+  const at = pemPrefixEnd(s, seen);
   if (matchAt(PEM_DECOR_RE, s, at)) return { piece: false };
   const m = matchAt(PEM_LINE_RE, s, at) || matchAt(PEM_SPACED_RE, s, at);
   if (!m) return null;
@@ -316,8 +357,8 @@ function pemClassify(s) {
 
 /**
  * Where the body runs at the end of a line start, when other text stands before them on that line. The last run may be
- * short (a key's last line); the ones before it need 40 characters or a digit, `+`, `/`, `=` or inner capital, so ordinary
- * words never count.
+ * short (a key's last line); the ones before it need 40 characters, or 16 and a digit, `+`, `/`, `=` or inner capital, so
+ * ordinary words never count. A shorter one counts where the text starts: there a chunk boundary can have cut a full line.
  * @param {string} t - Text.
  * @param {number} lo - Start of the line.
  * @param {number} end - Exclusive end of the line.
@@ -337,8 +378,10 @@ function pemTrailStart(t, lo, end) {
     while (i > lo && (t.charCodeAt(i - 1) === 32 || t.charCodeAt(i - 1) === 9)) i--;
     let j = i;
     while (j > lo && isBody(t.charCodeAt(j - 1), t.charCodeAt(j))) j--;
-    if (i - j >= 40 || (i - j >= 4 && i - j <= 76 && PEM_MIXED_WORD_RE.test(t.slice(j, i)))) found = j;
-    else if (i === j || i !== pemTrimEnd(t, lo, end)) return found;
+    const last = i === pemTrimEnd(t, lo, end);
+    const least = last || (j === 0 && found >= 0) ? 4 : 16;
+    if (i - j >= 40 || (i - j >= least && i - j <= 76 && PEM_MIXED_WORD_RE.test(t.slice(j, i)))) found = j;
+    else if (i === j || !last) return found;
     if (j === lo) return found;
     const before = t.charCodeAt(j - 1);
     if (before !== 32 && before !== 9) return found;
@@ -357,6 +400,25 @@ function pemTrimEnd(t, lo, end) {
   while (end > lo && (t.charCodeAt(end - 1) === 32 || t.charCodeAt(end - 1) === 9)) end--;
   return end;
 }
+
+/**
+ * True when a text next to nothing but dashes holds key body. A run counts with 40 characters in both cases, or with
+ * `least` of them when it has a digit, `+` or `/` as well, or is padded base64 of a whole length; so words, paths, ticket
+ * numbers and hex hashes do not.
+ * @param {string} s - What the walk took for body lines.
+ * @param {number} least - Shortest run that counts.
+ * @returns {boolean}
+ */
+function pemHoldsBody(s, least) {
+  return (s.match(PEM_RUN_RE) || []).some((r) => {
+    const kinds = [/[a-z]/, /[A-Z]/, /[0-9+/]/].filter((re) => re.test(r)).length;
+    if (r.length >= 40) return /[a-z]/.test(r) && /[A-Z]/.test(r);
+    return r.length >= least && (kinds === 3 || (kinds === 2 && r.endsWith('=') && r.length % 4 === 0));
+  });
+}
+
+// The first line of a text starts inside a field or its name, not with the object itself.
+const pemCutField = (s) => !/^[ \t]*[{[]/.test(s);
 
 const PEM_ESC_SEP_RE = new RegExp(PEM_ESC_NL + '|' + PEM_JOIN, 'y');
 
@@ -451,7 +513,7 @@ function pemSpans(text, edge) {
  * The walk behind pemSpans, from header lines found already.
  * @param {string} text - Input text.
  * @param {{ start: number, end: number, begin: boolean, weak?: boolean }[]} heads - Header lines in text order; `weak`: only
- *   dashes are left of the header, so a short piece next to it is taken for a word.
+ *   dashes are left of the header, so a piece next to it needs more than that to be taken for body.
  * @param {'BEGIN' | 'END' | 'BLOCK'} edge - Which fragment kind to find.
  * @returns {{ start: number, end: number }[]}
  */
@@ -474,21 +536,27 @@ function pemWalk(text, heads, edge) {
     if (x.begin !== (edge === 'BEGIN')) continue;
     let start = x.start;
     let end = x.end;
+    let big = false; // a full body line was seen
+    let short = false; // a short line next to the header was seen
+    const from = Math.max(k > 0 ? heads[k - 1].end : 0, x.start - 300);
+    const line = pemPrevSep(text, x.start, from);
+    const ahead = text.slice(line.start, x.start);
+    const seen = { file: pemLineFile(ahead), keyed: false };
     if (edge === 'BEGIN') {
       const limit = Math.min(x.end + PEM_WINDOW, k + 1 < heads.length ? heads[k + 1].start : text.length, text.length);
       let pos = x.end;
-      let big = false; // a full body line was seen
-      let short = false; // a short first line was seen
       for (;;) {
         const sep = pemNextSep(text, pos, limit);
         const segEnd = sep ? sep.idx : limit;
         const s = text.slice(pos, segEnd);
-        if (!big && PEM_HEAD_LINE_RE.test(s)) {
+        const at = pemPrefixEnd(s, seen);
+        if (!big && !short && (pemHoldsBody(s.slice(at), 40) || matchAt(PEM_HEAD_LINE_RE, s, at)))
+          seen.keyed = PEM_KEYED_RE.test(s.slice(0, at));
+        if (!big && matchAt(PEM_HEAD_LINE_RE, s, at)) {
           end = segEnd;
         } else {
-          const c = pemClassify(s);
+          const c = pemClassify(s, seen);
           if (!c) {
-            const at = pemPrefixEnd(s);
             const last = big || !(short || x.weak);
             const lead = matchAt(PEM_LEAD_RE, s, at) || (last ? matchAt(PEM_LAST_RE, s, at) : null);
             if (lead && !matchAt(PEM_OBJECT_KEY_RE, s, at + lead[0].length)) end = pos + at + lead[0].length;
@@ -510,24 +578,60 @@ function pemWalk(text, heads, edge) {
     } else {
       const lo = Math.max(k > 0 ? heads[k - 1].end : 0, x.start - PEM_WINDOW);
       let segEnd = x.start;
+      let keyed = false; // the line below is the value of an object key
+      if (line.prevEnd > lo && PEM_KEYED_RE.test(ahead)) {
+        // The END line is a field's value; so are the key's lines when one of the two fields above it holds a full line.
+        let at = line.prevEnd;
+        for (let i = 0; i < 2 && at > lo && !seen.keyed; i++) {
+          const field = pemPrevSep(text, at, lo);
+          const s = text.slice(field.start, at);
+          const body = pemPrefixEnd(s);
+          const full = PEM_KEYED_RE.test(s.slice(0, body)) && pemHoldsBody(s.slice(body), 40);
+          seen.keyed = full || (field.prevEnd < 0 && pemHoldsBody(s, pemCutField(s) ? 8 : 40));
+          at = field.prevEnd;
+        }
+      }
+      let least = 8; // for pemHoldsBody: a whole line counts sooner than the last word of a sentence
       for (;;) {
         const seg = pemPrevSep(text, segEnd, lo);
-        const c = pemClassify(text.slice(seg.start, segEnd));
+        const s = text.slice(seg.start, segEnd);
+        const c = pemClassify(s, seen);
         if (!c) {
-          const at = pemTrailStart(text, seg.start, segEnd);
-          if (at >= 0) {
+          const at = keyed ? -1 : pemTrailStart(text, seg.start, segEnd);
+          if (keyed) {
+            // The first field, after other text or without the start of its name.
+            const back = Math.max(seg.start, segEnd - 160);
+            const m = PEM_FINAL_RUN_RE.exec(text.slice(back, segEnd));
+            if (m && pemHoldsBody(m[1], seg.prevEnd < 0 && pemCutField(s) ? 8 : 40)) start = back + m.index;
+          } else if (at >= 0) {
+            if (start === x.start) least = 16;
             start = at;
           } else if (start < x.start || !x.weak) {
-            const from = Math.max(seg.start, segEnd - 160);
-            const m = PEM_FIRST_RE.exec(text.slice(from, segEnd));
-            if (m) start = from + m.index + 1;
+            const back = Math.max(seg.start, segEnd - 160);
+            const m = PEM_FIRST_RE.exec(text.slice(back, segEnd));
+            if (m) start = back + m.index + 1;
           }
           break;
         }
-        if (c.piece) start = seg.start + (c.trim || 0);
+        if (c.piece) {
+          const at = pemPrefixEnd(s, seen);
+          const own = PEM_KEYED_RE.test(s.slice(0, at));
+          if (keyed && !own && seg.prevEnd >= 0) break; // above a key and its value stand other fields
+          keyed = own;
+          const small = (c.len || 0) < 16;
+          // One short line right before the header is the key's last line. Another one is text, unless a boundary or a
+          // shortened array can have cut a full line there: at the start of the text, or a quoted entry above full lines.
+          const top = small && (big || short);
+          if (top && seg.prevEnd >= 0 && !(big && !own && matchAt(PEM_OPEN_RE, s, c.trim || 0))) break;
+          start = seg.start + (own ? at : c.trim || 0);
+          if (top) break;
+          if (small) short = true;
+          else big = true;
+        }
         if (seg.prevEnd < 0) break;
         segEnd = seg.prevEnd;
       }
+      if (x.weak && !pemHoldsBody(text.slice(start, x.start), least)) start = x.start;
     }
     spans.push({ start: start, end: end });
   }
@@ -678,7 +782,8 @@ const SECRET_PATTERNS = [
     },
   },
   // A token rule takes every token character that follows its shape (`[A-Za-z0-9_-]*`): a rest left behind is a piece of the
-  // secret, and the marker before it keeps generic-api-key from seeing it.
+  // secret, and the marker before it keeps generic-api-key from seeing it. Where a rule needs a boundary before the token, the
+  // letter of an escaped newline, return or tab in JSON (`\nhf_...`) is one too.
   { label: 'anthropic-api-key', re: /sk-ant-[A-Za-z0-9_-]{16,}/ }, // Anthropic API key (incl. sk-ant-api03-…, admin)
   {
     label: 'openai-style-key',
@@ -695,10 +800,13 @@ const SECRET_PATTERNS = [
   { label: 'slack-token', re: /xox[baprs]-[0-9A-Za-z-]{10,}[A-Za-z0-9_-]*/ }, // Slack token
   { label: 'npm-token', re: /npm_[A-Za-z0-9]{36}[A-Za-z0-9_-]*/ }, // npm token
   { label: 'digitalocean-token', re: /dop_v1_[a-f0-9]{64}[A-Za-z0-9_-]*/ }, // DigitalOcean token
-  { label: 'huggingface-access-token', re: /\bhf_[A-Za-z0-9]{30,}[A-Za-z0-9_-]*/ }, // Hugging Face access token
-  { label: 'keysmith-api-key', re: /\bks_[A-Za-z0-9_-]{20,}/ }, // keysmith API key
-  { label: 'sourcegraph-access-token', re: /\bsgp_[A-Za-z0-9_-]{20,}/ }, // Sourcegraph token (prefix required)
-  { label: 'cloudflare-origin-ca-key', re: /\bv1\.0-[0-9a-fA-F]{24,}-[0-9a-fA-F]{100,}\b/ }, // Cloudflare Origin CA key
+  { label: 'huggingface-access-token', re: /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))hf_[A-Za-z0-9]{30,}[A-Za-z0-9_-]*/ }, // Hugging Face access token
+  { label: 'keysmith-api-key', re: /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))ks_[A-Za-z0-9_-]{20,}/ }, // keysmith API key
+  { label: 'sourcegraph-access-token', re: /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))sgp_[A-Za-z0-9_-]{20,}/ }, // Sourcegraph token (prefix required)
+  {
+    label: 'cloudflare-origin-ca-key',
+    re: /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))v1\.0-[0-9a-fA-F]{24,}-[0-9a-fA-F]{100,}[A-Za-z0-9_-]*/,
+  }, // Cloudflare Origin CA key
   { label: 'jwt', re: /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/ }, // JWT (header.payload.sig)
   {
     label: 'curl-auth-user',
@@ -728,7 +836,7 @@ const SECRET_PATTERNS = [
       return true;
     },
   }, // curl -H Authorization / X-Api-Key header values
-  { label: 'bearer-token', re: /\b[Bb]earer\s+[A-Za-z0-9._~+/-]{20,}=*/ }, // Authorization: Bearer <token>
+  { label: 'bearer-token', re: /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))[Bb]earer\s+[A-Za-z0-9._~+/-]{20,}=*/ }, // Authorization: Bearer <token>
   {
     label: 'generic-api-key',
     re: GENERIC_API_KEY_RE,

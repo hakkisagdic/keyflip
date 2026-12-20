@@ -10513,6 +10513,12 @@ function sortCountsObject(obj) {
   return out;
 }
 
+// Between two chunks of a gitleaks batch, so that no rule matches from one into the next. Rules cross a few blanks, up to
+// five newlines (curl) or 300 characters (a Kubernetes secret); a private key goes on to the next `KEY-----` after 64 or
+// more characters, so it ends in here and is dropped. The blank lines are where gitleaks itself may cut a long input.
+const AUDIT_SEPARATOR = '\n\n' + '#'.repeat(300) + '\nKEY-----\n' + '#\n'.repeat(5) + '\n';
+const AUDIT_SEPARATOR_LINES = AUDIT_SEPARATOR.split('\n').length - 1;
+
 // Counts-only audit of the exact text embedInput() would send for a layer (main or raw).
 // Never returns or logs chunk text, masked values, or digests.
 async function auditEmbedInput(ctx, opts) {
@@ -10557,7 +10563,6 @@ async function auditEmbedInput(ctx, opts) {
   const progressEvery = opts.progressEveryMs || 5 * 60 * 1000;
   const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
   let lastProgress = Date.now();
-  let fileIdx = 0;
   let batchChunks = [];
   let batchIndex = [];
   let batchBytes = 0;
@@ -10576,8 +10581,7 @@ async function auditEmbedInput(ctx, opts) {
       batchLine = 1;
       return;
     }
-    fileIdx++;
-    const body = batchChunks.join('\n\n') + '\n';
+    const body = batchChunks.join(AUDIT_SEPARATOR) + '\n';
     const index = batchIndex;
     batchChunks = [];
     batchIndex = [];
@@ -10624,17 +10628,24 @@ async function auditEmbedInput(ctx, opts) {
     for (const f of parsed) {
       if (!f || typeof f !== 'object') continue;
       const ruleId = String(f.RuleID || f.ruleID || f.ruleId || f.rule || 'unknown');
+      const startLine = Number(f.StartLine);
+      const hasLine = Number.isInteger(startLine) && startLine >= 1;
+      let chunkId = 'unknown';
+      if (hasLine) {
+        // A match can start at the newline before its chunk and end at the one after it.
+        const endLine = Math.max(startLine, Number(f.EndLine) || startLine);
+        const at = Math.max(_leakclass.chunkAt(index, startLine), _leakclass.chunkAt(index, startLine + 1));
+        if (at < 0 || endLine > index[at].end + 1) continue; // not in the text of one chunk
+        chunkId = index[at].id;
+      }
       glTotal++;
       glByRule[ruleId] = (glByRule[ruleId] || 0) + 1;
       if (!wantFindings) continue;
-      const startLine = Number(f.StartLine);
-      let chunkId = 'unknown';
       let row;
-      if (Number.isInteger(startLine) && startLine >= 1) {
-        const at = _leakclass.chunkAt(index, startLine);
-        if (at >= 0) chunkId = index[at].id;
+      if (hasLine) {
         if (!lines) lines = body.split('\n');
-        row = _leakclass.classifyFinding(lines[startLine - 1], Number(f.StartColumn), Number(f.EndColumn), ruleId);
+        const region = _leakclass.findingRegion(lines, f);
+        row = _leakclass.classifyFinding(region.text, region.startCol, region.endCol, ruleId);
       } else {
         row = _leakclass.classifyFinding('', NaN, NaN, ruleId);
       }
@@ -10654,7 +10665,7 @@ async function auditEmbedInput(ctx, opts) {
       names = [];
     }
   }
-  for (const name of names) {
+  for (const [nameIdx, name] of names.entries()) {
     if (sample != null && chunksChecked >= sample) break;
     const chunks = readChunks(path.join(cDir, name));
     let ci = 0;
@@ -10676,13 +10687,14 @@ async function auditEmbedInput(ctx, opts) {
         const nLines = maskedText.split('\n').length;
         const rawId = name.replace(/\.jsonl$/, '') + '#' + (Number.isInteger(c.n) ? c.n : ci);
         batchIndex.push({
-          id: /^[A-Za-z0-9._:#@-]{1,120}$/.test(rawId) ? rawId : 'file' + String(fileIdx) + '#' + ci,
+          // `~` is in no safe name, so the fallback id of a file can never be the id of another one.
+          id: /^[A-Za-z0-9._:#@-]{1,120}$/.test(rawId) ? rawId : '~file' + String(nameIdx + 1) + '#' + ci,
           start: batchLine,
           end: batchLine + nLines - 1,
         });
-        batchLine += nLines + 1;
+        batchLine += nLines - 1 + AUDIT_SEPARATOR_LINES;
         batchChunks.push(maskedText);
-        batchBytes += Buffer.byteLength(maskedText, 'utf8') + 2;
+        batchBytes += Buffer.byteLength(maskedText, 'utf8') + AUDIT_SEPARATOR.length;
         if (batchBytes >= batchLimit) runGitleaksBatch();
       }
       if (onProgress && Date.now() - lastProgress >= progressEvery) {
