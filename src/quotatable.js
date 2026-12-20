@@ -506,28 +506,61 @@ function readCommandCodePoolCache(ctx) {
   }
 }
 
+const LIVE_POOL_STATES = new Set(['live', 'out']);
+
+function isLivePoolState(state) {
+  return typeof state === 'string' && LIVE_POOL_STATES.has(state);
+}
+
+function isPeriodEnded(iso, nowMs) {
+  if (!iso) return false;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms <= nowMs;
+}
+
+function earlierIso(a, b) {
+  const isoA = isoOrNull(a);
+  const isoB = isoOrNull(b);
+  if (!isoA) return isoB;
+  if (!isoB) return isoA;
+  return Date.parse(isoA) <= Date.parse(isoB) ? isoA : isoB;
+}
+
 function normalizeQoderPoolReading(raw) {
   if (!raw || typeof raw !== 'object') return null;
   if (Array.isArray(raw)) {
-    const r = raw.find((x) => x && typeof x === 'object' && (typeof x.used === 'number' || typeof x.left === 'number'));
+    const r = raw.find(
+      (x) =>
+        x &&
+        typeof x === 'object' &&
+        ((typeof x.used === 'number' && Number.isFinite(x.used)) ||
+          (typeof x.left === 'number' && Number.isFinite(x.left))),
+    );
     if (!r) return null;
     return {
       account: r.account || 'default',
       used: typeof r.used === 'number' && Number.isFinite(r.used) ? r.used : null,
       left: typeof r.left === 'number' && Number.isFinite(r.left) ? r.left : null,
-      resetsAt: isoOrNull(r.expiresAt || r.resetsAt),
-      readAt: isoOrNull(r.asOf || r.readAt),
-      fresh: r.state !== 'stale',
+      resetsAt: earlierIso(r.expiresAt, r.resetsAt),
+      readAt: isoOrNull(r.asOf) || isoOrNull(r.readAt),
+      fresh: r.fresh !== false && r.stale !== true && isLivePoolState(r.state),
     };
   }
   if (Array.isArray(raw.rows)) {
     const fromRows = normalizeQoderPoolReading(raw.rows);
-    if (fromRows && !fromRows.readAt) fromRows.readAt = isoOrNull(raw.at || raw.readAt);
+    if (fromRows) {
+      if (!fromRows.readAt) fromRows.readAt = isoOrNull(raw.at) || isoOrNull(raw.readAt);
+      if (raw.fresh === false || raw.stale === true) fromRows.fresh = false;
+    }
     return fromRows;
   }
-  const hasResult = raw.result && typeof raw.result === 'object';
-  const g = hasResult && raw.result.raw_ok ? raw.result : raw.last_good || (raw.raw_ok ? raw : null);
-  if (g && typeof g === 'object' && typeof g.credits_total === 'number') {
+  const hasResult = !!(raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result));
+  const resultOk = hasResult && raw.result.raw_ok === true;
+  const topOk = !hasResult && raw.raw_ok === true;
+  const lastGood =
+    raw.last_good && typeof raw.last_good === 'object' && !Array.isArray(raw.last_good) ? raw.last_good : null;
+  const g = resultOk ? raw.result : topOk ? raw : lastGood;
+  if (g && typeof g.credits_total === 'number' && Number.isFinite(g.credits_total)) {
     const used = typeof g.credits_used === 'number' && Number.isFinite(g.credits_used) ? g.credits_used : null;
     const left =
       typeof g.credits_left === 'number' && Number.isFinite(g.credits_left)
@@ -539,19 +572,22 @@ function normalizeQoderPoolReading(raw) {
       account: g.plan || 'default',
       used: used,
       left: left,
-      resetsAt: isoOrNull(g.expires_at),
+      resetsAt: earlierIso(g.expires_at, g.resetsAt),
       readAt: isoOrNull(g.read_at),
-      fresh: !(hasResult && !raw.result.raw_ok),
+      fresh: (resultOk || topOk) && raw.fresh !== false && (raw.state === undefined || isLivePoolState(raw.state)),
     };
   }
-  if (typeof raw.used === 'number' || typeof raw.left === 'number') {
+  if (
+    (typeof raw.used === 'number' && Number.isFinite(raw.used)) ||
+    (typeof raw.left === 'number' && Number.isFinite(raw.left))
+  ) {
     return {
       account: raw.account || raw.plan || 'default',
       used: typeof raw.used === 'number' && Number.isFinite(raw.used) ? raw.used : null,
       left: typeof raw.left === 'number' && Number.isFinite(raw.left) ? raw.left : null,
-      resetsAt: isoOrNull(raw.expiresAt || raw.resetsAt),
-      readAt: isoOrNull(raw.asOf || raw.readAt),
-      fresh: raw.fresh !== false && raw.state !== 'stale',
+      resetsAt: earlierIso(raw.expiresAt, raw.resetsAt),
+      readAt: isoOrNull(raw.asOf) || isoOrNull(raw.readAt),
+      fresh: raw.fresh !== false && raw.stale !== true && isLivePoolState(raw.state),
     };
   }
   return null;
@@ -1601,13 +1637,11 @@ async function buildRows(ctx, deps) {
       const age = ageSecondsOf(asOf, nowMs);
       const unit = p.unit === 'usd' ? 'usd' : p.unit === 'credits' ? 'credits' : 'pct';
       const windowResetIso = isoOrNull(p.resetsAt);
-      const windowResetMs = windowResetIso ? Date.parse(windowResetIso) : NaN;
       const expiresIso = isoOrNull(p.expiresAt);
-      const expiresMs = expiresIso ? Date.parse(expiresIso) : NaN;
       const resetsIso = windowResetIso || expiresIso;
-      const resetSince = p.kind === 'window' && Number.isFinite(windowResetMs) && windowResetMs <= nowMs;
-      const expiredSince = p.kind === 'balance' && Number.isFinite(expiresMs) && expiresMs <= nowMs;
-      const hasLiveState = p.state === 'live' || p.state === 'out';
+      const resetSince = p.kind === 'window' && isPeriodEnded(windowResetIso, nowMs);
+      const expiredSince = p.kind === 'balance' && isPeriodEnded(expiresIso, nowMs);
+      const hasLiveState = isLivePoolState(p.state);
       const isUnknown = !hasLiveState && p.state !== 'stale';
       const used =
         !isUnknown && !resetSince && !expiredSince && typeof p.used === 'number' && Number.isFinite(p.used)
@@ -1643,27 +1677,35 @@ async function buildRows(ctx, deps) {
     });
 
     if (!rows.some((r) => r.tool === 'qoder')) {
-      let qRaw;
+      let q;
       try {
-        qRaw = typeof deps.readQoderPool === 'function' ? await deps.readQoderPool(ctx) : readQoderPoolCache(ctx);
+        q =
+          typeof deps.readQoderPool === 'function'
+            ? normalizeQoderPoolReading(await deps.readQoderPool(ctx))
+            : readQoderPoolCache(ctx);
       } catch {
-        qRaw = null;
+        q = null;
       }
-      const q = normalizeQoderPoolReading(qRaw);
       if (q && (q.used !== null || q.left !== null)) {
         const qAge = ageSecondsOf(q.readAt, nowMs);
-        const qSrc = q.fresh && qAge !== null && qAge * 1000 <= 30 * 60 * 1000 ? 'live' : 'last-known';
+        const qEnded = isPeriodEnded(q.resetsAt, nowMs);
+        const qUsed = qEnded ? null : q.used;
+        const qLeft = qEnded ? null : q.left;
+        const qHasNumber = qUsed !== null || qLeft !== null;
+        const qSrc =
+          q.fresh && !qEnded && qHasNumber && qAge !== null && qAge * 1000 <= 30 * 60 * 1000 ? 'live' : 'last-known';
         rows.push(
           makeRow({
             tool: 'qoder',
             account: sanitizeAccount(q.account || 'default', ctx),
             pool: 'credits',
-            used: q.used,
-            left: q.left,
+            used: qUsed,
+            left: qLeft,
             unit: 'credits',
-            resetsAt: q.resetsAt,
+            resetsAt: qEnded ? null : q.resetsAt,
             source: qSrc,
             ageSeconds: qAge,
+            reason: qEnded ? 'the window reset after this reading' : undefined,
           }),
         );
       }
@@ -1686,7 +1728,7 @@ async function buildRows(ctx, deps) {
           pool: '-',
           used: null,
           left: null,
-          unit: tool === 'api' || tool === 'qoder' ? 'credits' : 'pct',
+          unit: tool === 'api' || tool === 'qoder' ? 'credits' : tool === 'commandcode' ? 'usd' : 'pct',
           resetsAt: null,
           source: 'last-known',
           ageSeconds: null,

@@ -25,6 +25,11 @@ test('quota: every covered provider has a row, each with a reading or a reason',
   });
   assert.match(rows.find((x) => x.tool === 'qoder').reason, /not installed/);
   assert.match(rows.find((x) => x.tool === 'api').reason, /Admin key/);
+  assert.strictEqual(rows.find((x) => x.tool === 'commandcode').unit, 'usd');
+  assert.strictEqual(rows.find((x) => x.tool === 'qoder').unit, 'credits');
+  assert.strictEqual(rows.find((x) => x.tool === 'api').unit, 'credits');
+  assert.strictEqual(rows.find((x) => x.tool === 'codex').unit, 'pct');
+  assert.strictEqual(rows.find((x) => x.tool === 'claude').unit, 'pct');
   // nothing is shown as a reading
   rows.forEach((r) => assert.strictEqual(r.used, null, r.tool));
 });

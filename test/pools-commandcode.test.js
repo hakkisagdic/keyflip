@@ -385,6 +385,7 @@ test('quotatable: Command Code and Qoder rows read from pools cache; wrong Qoder
   assert.strictEqual(qRow.used, 1700);
   assert.strictEqual(qRow.left, 300);
   assert.strictEqual(qRow.ageSeconds, 300);
+  assert.strictEqual(qRow.source, 'live');
 
   const rendered = quotatable.renderText(rows);
   assert.match(rendered, /commandcode\s+alice\s+monthly\s+\$8\.75 used, \$20\.00 left/);
@@ -539,6 +540,7 @@ test('quotatable: Command Code cache is hidden after logout, login change, or mi
   assert.strictEqual(loggedOutCc[0].pool, '-');
   assert.strictEqual(loggedOutCc[0].used, null);
   assert.strictEqual(loggedOutCc[0].left, null);
+  assert.strictEqual(loggedOutCc[0].unit, 'usd');
 
   // After login change (different apiKey): no old alice row shown.
   writeCommandCodeAuth(ctx, {
@@ -714,4 +716,286 @@ test('quotatable: reset window, expired balance, unknown state, or numberless Co
   assert.strictEqual(leftOnly.used, null);
   assert.strictEqual(leftOnly.left, 15);
   assert.strictEqual(leftOnly.source, 'live');
+});
+
+test('quotatable: Qoder row is live only for read-now pool states (live, out); all other or missing states are last-known', async (t) => {
+  const ctx = ctxFor(t);
+  const base = { account: 'Free', used: 1700, left: 300, asOf: iso(NOW - 5 * MIN) };
+  const nonLiveStates = ['stale', 'unknown', 'parked', 'auth-error', undefined, '', 'LIVE', 'mystery', 'live '];
+
+  const readQ = async (raw) => {
+    const rows = await quotatable.buildRows(ctx, {
+      nowMs: NOW,
+      which: () => false,
+      env: {},
+      coverage: false,
+      readQoderPool: async () => raw,
+    });
+    return rows.find((r) => r.tool === 'qoder' && r.pool === 'credits');
+  };
+
+  for (const state of ['live', 'out']) {
+    const used = state === 'out' ? 2000 : 1700;
+    const left = state === 'out' ? 0 : 300;
+    const item = { account: 'Free', used: used, left: left, asOf: iso(NOW - 5 * MIN), state: state };
+    for (const [label, payload] of [
+      ['array', [item]],
+      ['rows wrapper', { at: iso(NOW - 5 * MIN), rows: [item] }],
+      ['single object', item],
+    ]) {
+      const row = await readQ(payload);
+      assert.ok(row, label + ' state=' + state + ' returns a qoder row');
+      assert.strictEqual(row.source, 'live', label + ' state=' + state + ' should be live');
+      assert.strictEqual(row.used, used);
+      assert.strictEqual(row.left, left);
+    }
+  }
+
+  for (const state of nonLiveStates) {
+    const item = Object.assign({}, base);
+    if (state !== undefined) item.state = state;
+    const stateLabel = state === undefined ? '<missing>' : JSON.stringify(state);
+    for (const [label, payload] of [
+      ['array', [item]],
+      ['rows wrapper', { at: iso(NOW - 5 * MIN), rows: [item] }],
+      ['single object', item],
+    ]) {
+      const row = await readQ(payload);
+      assert.ok(row, label + ' state=' + stateLabel + ' returns a qoder row');
+      assert.strictEqual(row.source, 'last-known', label + ' state=' + stateLabel + ' must be last-known');
+      assert.strictEqual(row.used, 1700);
+      assert.strictEqual(row.left, 300);
+    }
+  }
+
+  // Also check pools/last/qoder.json on disk.
+  const lastFile = path.join(ctx.configDir, 'pools', 'last', 'qoder.json');
+  fs.mkdirSync(path.dirname(lastFile), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    lastFile,
+    JSON.stringify({ at: iso(NOW - 5 * MIN), rows: [Object.assign({}, base, { state: 'live' })] }),
+    { mode: 0o600 },
+  );
+  const diskLive = (await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {}, coverage: false })).find(
+    (r) => r.tool === 'qoder',
+  );
+  assert.strictEqual(diskLive.source, 'live');
+
+  fs.writeFileSync(
+    lastFile,
+    JSON.stringify({ at: iso(NOW - 5 * MIN), rows: [Object.assign({}, base, { state: 'parked' })] }),
+    { mode: 0o600 },
+  );
+  const diskParked = (
+    await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {}, coverage: false })
+  ).find((r) => r.tool === 'qoder');
+  assert.strictEqual(diskParked.source, 'last-known');
+});
+
+test('quotatable: Qoder usage file is live only with result.raw_ok or top-level raw_ok; last_good alone is last-known', async (t) => {
+  const ctx = ctxFor(t);
+  const goodReading = {
+    plan: 'Free',
+    credits_used: 1700,
+    credits_total: 2000,
+    credits_left: 300,
+    expires_at: null,
+    read_at: iso(NOW - 5 * MIN),
+    raw_ok: true,
+  };
+
+  const readQ = async (raw) => {
+    const rows = await quotatable.buildRows(ctx, {
+      nowMs: NOW,
+      which: () => false,
+      env: {},
+      coverage: false,
+      readQoderPool: async () => raw,
+    });
+    return rows.find((r) => r.tool === 'qoder' && r.pool === 'credits');
+  };
+
+  // result.raw_ok === true -> live
+  const fromResult = await readQ({
+    cached_at: (NOW - 5 * MIN) / 1000,
+    result: goodReading,
+    last_good: goodReading,
+  });
+  assert.strictEqual(fromResult.source, 'live');
+  assert.strictEqual(fromResult.used, 1700);
+  assert.strictEqual(fromResult.left, 300);
+
+  // Top-level raw_ok === true -> live
+  const fromTop = await readQ({
+    plan: 'Pro',
+    credits_used: 100,
+    credits_total: 2000,
+    credits_left: 1900,
+    expires_at: null,
+    read_at: iso(NOW - 5 * MIN),
+    raw_ok: true,
+  });
+  assert.strictEqual(fromTop.source, 'live');
+  assert.strictEqual(fromTop.used, 100);
+  assert.strictEqual(fromTop.left, 1900);
+
+  // last_good alone via deps.readQoderPool -> last-known
+  const fromLastGood = await readQ({ last_good: goodReading });
+  assert.strictEqual(fromLastGood.source, 'last-known');
+  assert.strictEqual(fromLastGood.used, 1700);
+  assert.strictEqual(fromLastGood.left, 300);
+
+  // last_good alone on disk (pools/qoder-usage.json) -> last-known
+  const qoderCacheFile = path.join(ctx.configDir, 'pools', 'qoder-usage.json');
+  fs.mkdirSync(path.dirname(qoderCacheFile), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(qoderCacheFile, JSON.stringify({ last_good: goodReading }), { mode: 0o600 });
+  const diskLastGood = (
+    await quotatable.buildRows(ctx, { nowMs: NOW, which: () => false, env: {}, coverage: false })
+  ).find((r) => r.tool === 'qoder');
+  assert.strictEqual(diskLastGood.source, 'last-known');
+  assert.strictEqual(diskLastGood.used, 1700);
+  assert.strictEqual(diskLastGood.left, 300);
+
+  // Top-level raw_ok: false with last_good -> last-known
+  const fromTopFail = await readQ({ raw_ok: false, reason: 'timed out', last_good: goodReading });
+  assert.strictEqual(fromTopFail.source, 'last-known');
+  assert.strictEqual(fromTopFail.used, 1700);
+  assert.strictEqual(fromTopFail.left, 300);
+
+  // result.raw_ok: false with last_good -> last-known
+  const fromResultFail = await readQ({ result: { raw_ok: false }, last_good: goodReading });
+  assert.strictEqual(fromResultFail.source, 'last-known');
+  assert.strictEqual(fromResultFail.used, 1700);
+  assert.strictEqual(fromResultFail.left, 300);
+
+  // Non-boolean raw_ok ('true') -> ignored (no Qoder row)
+  const fromStringRawOk = await readQ({
+    result: {
+      raw_ok: 'true',
+      credits_total: 2000,
+      credits_used: 100,
+      credits_left: 1900,
+      read_at: iso(NOW - 5 * MIN),
+    },
+  });
+  assert.strictEqual(fromStringRawOk, undefined);
+});
+
+test('quotatable: Qoder reading with resetsAt not later than now is last-known with no used/left numbers', async (t) => {
+  const ctx = ctxFor(t);
+  const readQ = async (raw) => {
+    const rows = await quotatable.buildRows(ctx, {
+      nowMs: NOW,
+      which: () => false,
+      env: {},
+      coverage: false,
+      readQoderPool: async () => raw,
+    });
+    return rows.find((r) => r.tool === 'qoder' && r.pool === 'credits');
+  };
+
+  // Strictly past resetsAt
+  const past = await readQ({
+    account: 'Free',
+    used: 1700,
+    left: 300,
+    asOf: iso(NOW - 5 * MIN),
+    resetsAt: iso(NOW - 1 * MIN),
+    state: 'live',
+  });
+  assert.strictEqual(past.source, 'last-known');
+  assert.strictEqual(past.used, null);
+  assert.strictEqual(past.left, null);
+  assert.strictEqual(past.resetsAt, null);
+  assert.strictEqual(past.reason, 'the window reset after this reading');
+
+  // Exact boundary resetsAt === now
+  const exact = await readQ({
+    account: 'Free',
+    used: 1700,
+    left: 300,
+    asOf: iso(NOW - 5 * MIN),
+    resetsAt: iso(NOW),
+    state: 'live',
+  });
+  assert.strictEqual(exact.source, 'last-known');
+  assert.strictEqual(exact.used, null);
+  assert.strictEqual(exact.left, null);
+  assert.strictEqual(exact.resetsAt, null);
+  assert.strictEqual(exact.reason, 'the window reset after this reading');
+
+  // Usage file form with result.raw_ok: true and past expires_at
+  const expiredUsage = await readQ({
+    result: {
+      plan: 'Free',
+      credits_used: 1700,
+      credits_total: 2000,
+      credits_left: 300,
+      expires_at: iso(NOW - 1 * MIN),
+      read_at: iso(NOW - 5 * MIN),
+      raw_ok: true,
+    },
+  });
+  assert.strictEqual(expiredUsage.source, 'last-known');
+  assert.strictEqual(expiredUsage.used, null);
+  assert.strictEqual(expiredUsage.left, null);
+  assert.strictEqual(expiredUsage.resetsAt, null);
+  assert.strictEqual(expiredUsage.reason, 'the window reset after this reading');
+
+  // Future resetsAt stays live with numbers
+  const future = await readQ({
+    account: 'Free',
+    used: 1700,
+    left: 300,
+    asOf: iso(NOW - 5 * MIN),
+    resetsAt: iso(NOW + 1 * H),
+    state: 'live',
+  });
+  assert.strictEqual(future.source, 'live');
+  assert.strictEqual(future.used, 1700);
+  assert.strictEqual(future.left, 300);
+  assert.strictEqual(future.resetsAt, iso(NOW + 1 * H));
+  assert.strictEqual(future.reason, undefined);
+});
+
+test('quotatable: Qoder reader failure, rejection, or empty answer never produces a live row', async (t) => {
+  const ctx = ctxFor(t);
+
+  const cases = [
+    [
+      'rejection',
+      async () => {
+        throw new Error('qoder timed out');
+      },
+    ],
+    ['null', async () => null],
+    ['undefined', async () => undefined],
+    ['empty array', async () => []],
+    ['empty object', async () => ({})],
+  ];
+
+  for (const [label, fn] of cases) {
+    const covRows = await quotatable.buildRows(ctx, {
+      nowMs: NOW,
+      which: () => false,
+      env: {},
+      coverage: true,
+      readQoderPool: fn,
+    });
+    const covQ = covRows.filter((r) => r.tool === 'qoder');
+    assert.strictEqual(covQ.length, 1, label + ' coverage:true has one placeholder row');
+    assert.strictEqual(covQ[0].used, null, label);
+    assert.strictEqual(covQ[0].left, null, label);
+    assert.strictEqual(covQ[0].source, 'last-known', label);
+    assert.ok(typeof covQ[0].reason === 'string' && covQ[0].reason.length > 0, label + ' has reason');
+
+    const noCovRows = await quotatable.buildRows(ctx, {
+      nowMs: NOW,
+      which: () => false,
+      env: {},
+      coverage: false,
+      readQoderPool: fn,
+    });
+    assert.strictEqual(noCovRows.filter((r) => r.tool === 'qoder').length, 0, label + ' coverage:false has no qoder row');
+  }
 });
