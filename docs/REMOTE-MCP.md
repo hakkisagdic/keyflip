@@ -41,9 +41,10 @@ keyflip is its own single-user OAuth 2.1 authorization server:
   failure, up to 1 h. A source that waits is refused with 429 even when it types the right password;
   every other source is not affected, and a correct password clears the source's count. After 20 failures
   from any sources within 15 minutes every attempt is also slowed (1 s per failure above 19, at most 5 s)
-  but never refused: a lock that wrong passwords can set would let an attacker keep the owner out.
-  Every attempt is counted before the password is checked, and at most 2 password checks run at once (the
-  rest get 429).
+  but not locked out: a lock that wrong passwords can set would let an attacker keep the owner out.
+  Every attempt is counted before the password is checked, and at most 2 password checks run at once; the
+  others wait. At most 50 attempts wait at the same time (delayed or queued); one more is refused with 429
+  and `Retry-After`, and is not counted as a failure, because its password was never checked.
 - The source is the socket address, and that is the proxy itself when a tunnel or proxy sits in front, so
   all remote clients would share one source and one lock. Start the server with `--trust-proxy` to charge
   each client separately: for a connection from loopback (the only peer the server accepts from a proxy

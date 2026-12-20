@@ -13,7 +13,8 @@
 //     /authorize behind the owner's password, exact redirect_uri match, one-use 60 s codes,
 //     rotating refresh tokens with reuse detection, RFC 7009 revocation.
 //   * Brute force: password attempts back off per SOURCE (the proxy-set client address, see sourceOf) with
-//     growing waits. A burst across many sources only slows every attempt; it never refuses the right password.
+//     growing waits. A burst across many sources slows every attempt; the right password is refused only while the
+//     waiting room (MAX_LOGINS_WAITING) is full, and a refusal there is not counted as a failure.
 //   * Exposure: only the tools in the resolved --tools set (src/mcpexpose.js); `redact:false` is refused
 //     and every string in a result is passed through the secret redactor before it leaves.
 //   * Audit: time, client id and tool name of every call go to keyflip's action log — never arguments.
@@ -35,12 +36,17 @@ const IP_BASE_LOCK_MS = 30 * 1000;
 const IP_MAX_LOCK_MS = 60 * 60 * 1000;
 const GLOBAL_WINDOW_MS = 15 * 60 * 1000;
 const GLOBAL_MAX_FAILURES = 20;
-// Past GLOBAL_MAX_FAILURES failures in the window every attempt is delayed (never refused): +1 s per
+// Past GLOBAL_MAX_FAILURES failures in the window every attempt is delayed (not locked out): +1 s per
 // failure above the limit, at most 5 s. Why a delay and not a lock: a lock set by wrong passwords keeps
 // the owner out too, which hands an attacker a way to lock the owner out on purpose.
 const GLOBAL_SLOW_STEP_MS = 1000;
 const GLOBAL_SLOW_MAX_MS = 5000;
 const MAX_SCRYPT_INFLIGHT = 2;
+// Login attempts that may wait at once, for their delay or for a free password check; one more gets 429. Each
+// waiting attempt holds a socket and its form (up to MAX_BODY), so from rotating addresses an unlimited number
+// could be parked. Why 50: a check takes about 0.2 s and 2 run at once, so about 50 finish within the longest
+// delay (5 s); more places would only make the queue longer, not let more people in.
+const MAX_LOGINS_WAITING = 50;
 // The global window keeps only the newest failures that can still change slow(): past this many the delay is
 // already at its cap, so more entries change nothing. This bounds memory and the work of every attempt.
 const GLOBAL_KEEP = GLOBAL_MAX_FAILURES + Math.ceil(GLOBAL_SLOW_MAX_MS / GLOBAL_SLOW_STEP_MS) - 1;
@@ -72,7 +78,7 @@ function sourceOf(peer, xff, trustProxy) {
 // Per source: 5 free failures, then a wait of 30 s that doubles with every further failure (cap 1 h). A
 // source that waits is refused (429) even with the right password; every other source is unaffected.
 // Across all sources: past GLOBAL_MAX_FAILURES failures in the window every attempt is slowed, never
-// refused (slow() -> ms to sleep before the password check).
+// locked out (slow() -> ms to sleep before the password check).
 function createGuard(now) {
   const perIp = new Map(); // source -> { fails, lockedUntil }
   // Timestamps of the newest failures, oldest first, at most GLOBAL_KEEP: the count of those still in the
@@ -89,9 +95,10 @@ function createGuard(now) {
       const t = now();
       return e && e.lockedUntil > t ? e.lockedUntil - t : 0;
     },
-    // -> ms to delay an attempt because of failures anywhere (0 = none)
-    slow: function () {
-      const n = recent(now()).length;
+    // -> ms to delay an attempt because of failures anywhere (0 = none). `more`: failures to count on top, so an
+    // attempt can learn its own delay before it is charged.
+    slow: function (more) {
+      const n = recent(now()).length + (more || 0);
       return n >= GLOBAL_MAX_FAILURES
         ? Math.min(GLOBAL_SLOW_MAX_MS, GLOBAL_SLOW_STEP_MS * (n - GLOBAL_MAX_FAILURES + 1))
         : 0;
@@ -103,6 +110,9 @@ function createGuard(now) {
       if (e.fails >= IP_FREE_FAILURES) {
         e.lockedUntil = t + Math.min(IP_MAX_LOCK_MS, IP_BASE_LOCK_MS * Math.pow(2, e.fails - IP_FREE_FAILURES));
       }
+      // Back to the end of the Map: at MAX_SOURCES the source that failed longest ago is dropped, never one that is
+      // still attacking (and would lose its lock).
+      perIp.delete(ip);
       perIp.set(ip, e);
       if (perIp.size > MAX_SOURCES) perIp.delete(perIp.keys().next().value);
       recent(t).push(t);
@@ -324,7 +334,8 @@ function start(ctx, opts) {
   const store = mcpauth.createStore(ctx, { now: now, accessTtlMs: opts.accessTtlMs });
   const guard = createGuard(now);
   const sessions = new Map(); // id -> { clientId, lastSeen }
-  const stats = { scryptInflight: 0, scryptMaxInflight: 0, scryptCalls: 0 };
+  const stats = { scryptInflight: 0, scryptMaxInflight: 0, scryptCalls: 0, loginsWaiting: 0, loginsMaxWaiting: 0 };
+  const checkQueue = []; // resolvers of the attempts that wait for a free password check, oldest first
   let staleMode;
   try {
     staleMode = process.env.KEYFLIP_MCP_CHILD === '1' ? 'off' : _config.get(ctx, 'mcp.staleCode');
@@ -516,6 +527,22 @@ function start(ctx, opts) {
     sendHtml(res, 200, loginPage(q, client, null));
   }
 
+  // Sleep `ms`, then wait for one of the MAX_SCRYPT_INFLIGHT places; on return the place is taken.
+  async function waitForCheck(ms) {
+    stats.loginsWaiting++;
+    if (stats.loginsWaiting > stats.loginsMaxWaiting) stats.loginsMaxWaiting = stats.loginsWaiting;
+    if (ms > 0)
+      await new Promise(function (r) {
+        setTimeout(r, ms);
+      });
+    if (stats.scryptInflight < MAX_SCRYPT_INFLIGHT) stats.scryptInflight++;
+    else
+      await new Promise(function (r) {
+        checkQueue.push(r);
+      });
+    stats.loginsWaiting--;
+  }
+
   async function authorizePost(req, res) {
     let q;
     try {
@@ -533,28 +560,32 @@ function start(ctx, opts) {
         'Retry-After': String(Math.ceil(wait / 1000)),
       });
     }
-    // Charge the attempt FIRST, before any await; a correct password refunds it below. An attempt
-    // turned away by the scrypt cap stays charged: it is part of the burst.
-    guard.fail(ip);
-    // A burst of failures anywhere slows every attempt (it never refuses the right password).
-    const slow = guard.slow();
-    if (slow > 0)
-      await new Promise(function (r) {
-        setTimeout(r, slow);
-      });
-    // scrypt costs 128 MB and real CPU: at most MAX_SCRYPT_INFLIGHT run at once, the rest get 429.
-    if (stats.scryptInflight >= MAX_SCRYPT_INFLIGHT) {
+    // A burst of failures anywhere slows every attempt, and scrypt costs 128 MB and real CPU, so at most
+    // MAX_SCRYPT_INFLIGHT checks run at once: an attempt may have to wait for either. Whether it gets a place is
+    // decided BEFORE it is charged, so an attempt whose password is never checked leaves no failure behind.
+    const slow = guard.slow(1);
+    const mustWait = slow > 0 || stats.scryptInflight >= MAX_SCRYPT_INFLIGHT;
+    if (mustWait && stats.loginsWaiting >= MAX_LOGINS_WAITING) {
       logmod.log('mcp-http login refused (busy) ip=' + logField(ip));
-      return sendHtml(res, 429, loginPage(q, client, 'Too many attempts at once. Try again.'), { 'Retry-After': '1' });
+      return sendHtml(res, 429, loginPage(q, client, 'Too many attempts at once. Try again.'), {
+        'Retry-After': String(Math.max(1, Math.ceil(slow / 1000))),
+      });
     }
-    stats.scryptInflight++;
+    // Charge the attempt before any await, so a parallel burst from one source locks that source while its first
+    // checks still run; a correct password refunds it below.
+    guard.fail(ip);
+    if (mustWait) await waitForCheck(slow);
+    else stats.scryptInflight++;
     stats.scryptCalls++;
     if (stats.scryptInflight > stats.scryptMaxInflight) stats.scryptMaxInflight = stats.scryptInflight;
     let ok;
     try {
       ok = await store.verifyPassword(q.password || '');
     } finally {
-      stats.scryptInflight--;
+      // Hand the place to the oldest waiting attempt, or free it.
+      const next = checkQueue.shift();
+      if (next) next();
+      else stats.scryptInflight--;
     }
     if (!ok) {
       logmod.log('mcp-http login failed ip=' + logField(ip) + ' client=' + logField(q.client_id, 200));

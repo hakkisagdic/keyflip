@@ -341,6 +341,7 @@ test('mcp-http: full OAuth 2.1 flow with PKCE, then MCP over the session; refres
     if (process.platform !== 'win32') {
       assert.strictEqual(fs.statSync(authFile).mode & 0o777, 0o600);
       assert.strictEqual(fs.statSync(oauthFile).mode & 0o777, 0o600);
+      assert.strictEqual(fs.statSync(path.dirname(authFile)).mode & 0o777, 0o700);
     }
     const rest = fs.readFileSync(authFile, 'utf8') + fs.readFileSync(oauthFile, 'utf8');
     assert.ok(rest.indexOf(tokens.access_token) === -1 && rest.indexOf(tokens.refresh_token) === -1);
@@ -1952,5 +1953,138 @@ test('mcp passwd: Ctrl-D and Ctrl-C at either prompt end with exit 1 and a messa
       assert.ok(err.indexOf('FAKE-first-entry') === -1, 'not echoed');
       assert.strictEqual(_mcpauth.hasPassword(ctx), false, label);
     }
+  }
+});
+
+// ---- login guard: bounded waiting, uncharged refusals, eviction order, damaged password hash ----
+
+// Wait until cond() holds, at most ms. -> whether it did
+async function until(cond, ms) {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) return false;
+    await new Promise(function (r) {
+      setTimeout(r, 5);
+    });
+  }
+  return true;
+}
+
+// Rewrite the stored login password. With a hash made here at a low cost a burst of checks takes no CPU time.
+function editPassword(ctx, change) {
+  const file = _mcpauth.authPath(ctx);
+  const a = JSON.parse(fs.readFileSync(file, 'utf8'));
+  Object.assign(a.password, change);
+  fs.writeFileSync(file, JSON.stringify(a), { mode: 0o600 });
+}
+function cheapPassword(ctx) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(PASSWORD, salt, 32, { N: 1024, r: 8, p: 1 });
+  editPassword(ctx, { N: 1024, salt: salt.toString('base64'), hash: hash.toString('base64') });
+}
+
+test('mcp-http: at most 50 delayed logins wait at once; one more gets 429 with Retry-After and is not charged', async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx, { trustProxy: true });
+  try {
+    cheapPassword(ctx);
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    // 19 failures first: from here on every attempt is delayed by 1 to 5 s, so the room stays full for a while.
+    const prime = [];
+    for (let i = 0; i < 19; i++) prime.push(attempt(srv, clientId, pk, 'FAKE-wrong', '198.18.9.' + i));
+    (await Promise.all(prime)).forEach(function (r) {
+      assert.strictEqual(r.status, 401);
+    });
+    const burst = [];
+    for (let i = 0; i < 120; i++) burst.push(attempt(srv, clientId, pk, 'FAKE-wrong', '198.18.0.' + i));
+    assert.ok(
+      await until(function () {
+        return srv.stats.loginsWaiting === 50;
+      }, 3000),
+      'the waiting room never reached its cap: ' + srv.stats.loginsWaiting,
+    );
+    // The owner retries while the room is full: refused, but not because of anything the owner did.
+    for (let i = 0; i < 6; i++) {
+      const r = await attempt(srv, clientId, pk, PASSWORD, '203.0.113.50');
+      assert.strictEqual(r.status, 429, r.text);
+      assert.match(r.text, /at once/, 'busy, not locked');
+      assert.ok(Number(r.headers['retry-after']) >= 1);
+    }
+    const results = await Promise.all(burst);
+    const refused = results.filter(function (r) {
+      return r.status === 429;
+    });
+    assert.ok(refused.length > 0);
+    refused.forEach(function (r) {
+      assert.ok(Number(r.headers['retry-after']) >= 1);
+    });
+    assert.strictEqual(
+      results.filter(function (r) {
+        return r.status === 401;
+      }).length,
+      120 - refused.length,
+    );
+    assert.strictEqual(srv.stats.loginsMaxWaiting, 50);
+    assert.strictEqual(srv.stats.loginsWaiting, 0, 'every place is given back');
+    const owner = await attempt(srv, clientId, pk, PASSWORD, '203.0.113.50');
+    assert.strictEqual(owner.status, 302, 'the owner was not charged: ' + owner.text);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("mcp-http: an owner who retries during someone else's burst of checks is never locked out", async function () {
+  const ctx = mkctx();
+  const srv = await startServer(ctx, { trustProxy: true });
+  try {
+    const clientId = await register(srv);
+    const pk = pkcePair();
+    const burst = [];
+    for (let i = 0; i < 10; i++) burst.push(attempt(srv, clientId, pk, 'FAKE-wrong', '198.18.1.' + i));
+    assert.ok(
+      await until(function () {
+        return srv.stats.scryptInflight === 2;
+      }, 5000),
+    );
+    for (let i = 0; i < 6; i++) {
+      const r = await attempt(srv, clientId, pk, PASSWORD, '203.0.113.51');
+      assert.strictEqual(r.status, 302, 'retry ' + i + ': ' + r.status);
+    }
+    await Promise.all(burst);
+    assert.ok(srv.stats.scryptMaxInflight <= 2);
+    assert.strictEqual(srv.stats.scryptInflight, 0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: at the source cap the source that failed longest ago is dropped, not one still attacking', function () {
+  const g = _mcphttp.createGuard(function () {
+    return 1000;
+  });
+  for (let i = 0; i < 4; i++) g.fail('198.51.100.1');
+  for (let i = 0; i < 9999; i++) g.fail('10.0.' + (i >> 8) + '.' + (i & 255));
+  g.fail('198.51.100.1');
+  assert.ok(g.wait('198.51.100.1') > 0, 'locked at its fifth failure');
+  for (let i = 0; i < 100; i++) g.fail('10.1.0.' + i);
+  assert.strictEqual(g.sizes().sources, 10000);
+  assert.ok(g.wait('198.51.100.1') > 0, 'still locked after 100 new sources');
+});
+
+test('mcp-http: a stored password hash that decodes to too few bytes accepts no password', async function () {
+  for (const hash of ['===', '=', '!', 'AA==', 'AAAAAAAAAAAAAAAAAAAAAA==']) {
+    const ctx = mkctx();
+    const srv = await startServer(ctx);
+    try {
+      const clientId = await register(srv);
+      editPassword(ctx, { hash: hash });
+      const r = await attempt(srv, clientId, pkcePair(), 'FAKE-anything');
+      assert.strictEqual(r.status, 401, hash + ' -> ' + r.status);
+    } finally {
+      await srv.close();
+    }
+    assert.strictEqual(_mcpauth.hasPassword(ctx), false, hash + ' is no password');
+    await assert.rejects(_mcphttp.start(ctx, { port: 0, allowedTools: readonlySet() }), /keyflip mcp passwd/);
   }
 });

@@ -23,7 +23,7 @@ const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days, rotated on every us
 const CODE_TTL_MS = 60 * 1000;
 const MIN_PASSWORD = 12;
 // N=2^17 (128 MiB, about 0.2 s here) is the OWASP minimum for scrypt. The login is rare and online guesses
-// are limited by the per-source lockout and the 2-at-once cap, so the cost is paid by the owner only a
+// are limited by the per-source lockout and the 2-at-once limit, so the cost is paid by the owner only a
 // few times. A stored hash keeps the N it was made with (verifyPassword reads it back), so a password set
 // before this change still works until the next `keyflip mcp passwd`.
 const SCRYPT = { N: 1 << 17, r: 8, p: 1, keylen: 32 };
@@ -71,7 +71,7 @@ function hashEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   const x = Buffer.from(a);
   const y = Buffer.from(b);
-  if (x.length !== y.length) return false;
+  if (!x.length || x.length !== y.length) return false;
   return crypto.timingSafeEqual(x, y);
 }
 function safeEqual(a, b) {
@@ -94,9 +94,16 @@ function saveAuth(ctx, a) {
   writeJson(authPath(ctx), a);
 }
 
+// The stored password hash as bytes, or null when it is not a whole hash. The length matters: a damaged value can
+// decode to no bytes at all ('==='), and scrypt asked for zero bytes "matches" it for every password.
+function storedHash(p) {
+  if (!p || typeof p.salt !== 'string' || !p.salt || typeof p.hash !== 'string') return null;
+  const want = Buffer.from(p.hash, 'base64');
+  return want.length === SCRYPT.keylen ? want : null;
+}
+
 function hasPassword(ctx) {
-  const p = loadAuth(ctx).password;
-  return !!(p && p.hash && p.salt);
+  return storedHash(loadAuth(ctx).password) !== null;
 }
 
 function setPassword(ctx, password) {
@@ -127,8 +134,8 @@ function setPassword(ctx, password) {
 function verifyPassword(ctx, password) {
   const p = loadAuth(ctx).password;
   return new Promise(function (resolve) {
-    if (!p || !p.salt || !p.hash) return resolve(false);
-    const want = Buffer.from(p.hash, 'base64');
+    const want = storedHash(p);
+    if (!p || !want) return resolve(false);
     crypto.scrypt(
       String(password == null ? '' : password),
       Buffer.from(p.salt, 'base64'),
