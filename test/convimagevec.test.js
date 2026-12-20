@@ -1252,6 +1252,89 @@ test('R2-K10: status, last run and the lock survive a retry, an idle run and a r
   assert.strictEqual(iv.status(ctx3).embedded, 1);
 });
 
+function imageLock(ctx) {
+  return path.join(ctx.configDir, 'conv-index', 'image-vectors', 'run.lock');
+}
+// Run `fn` with one function of `fs` replaced; the module under test uses the same `fs` object.
+async function withFs(name, replacement, fn) {
+  const real = fs[name];
+  fs[name] = replacement(real);
+  try {
+    return await fn();
+  } finally {
+    fs[name] = real;
+  }
+}
+
+test('FAB-5248: the run lock is never visible before its text is complete', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(840, 850));
+  const seen = [];
+  const r = await withFs(
+    'writeSync',
+    (real) =>
+      function (...args) {
+        if (fs.existsSync(imageLock(ctx))) seen.push(fs.readFileSync(imageLock(ctx), 'utf8'));
+        return real.apply(fs, args);
+      },
+    () => iv.run(ctx, { post: server().post, duty: 100, sleep: async function () {} }),
+  );
+  assert.strictEqual(r.embedded, 1);
+  assert.ok(!seen.includes(''), 'another process would read an empty lock as a dead one');
+});
+
+test('FAB-5248: a process that read the dead lock too early does not move the live lock that replaced it', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(860, 870));
+  const file = deadLock(ctx);
+  const live = JSON.stringify({ pid: process.pid, token: 'live', at: new Date().toISOString() });
+  const moved = [];
+  let swapped = false;
+  const r = await withFs(
+    'renameSync',
+    (real) =>
+      function (from, to) {
+        if (from === file) moved.push(to);
+        return real.call(fs, from, to);
+      },
+    () =>
+      withFs(
+        'readFileSync',
+        (real) =>
+          function (target, ...rest) {
+            const out = real.call(fs, target, ...rest);
+            if (target === file && !swapped) {
+              swapped = true; // the rival takes the dead lock right after this read
+              fs.writeFileSync(file, live);
+            }
+            return out;
+          },
+        () => iv.run(ctx, { post: server().post, duty: 100, sleep: async function () {} }),
+      ),
+  );
+  assert.strictEqual(swapped, true);
+  assert.strictEqual(r.busy, true);
+  assert.strictEqual(r.busyPid, process.pid);
+  assert.deepStrictEqual(moved, [], 'a live lock keeps its name at every moment');
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), live);
+});
+
+test('FAB-5248: a process that died while deleting a dead lock does not block later runs, a live one is left alone', async function () {
+  const ctx = ctxOf();
+  putImage(ctx, png(880, 890));
+  const file = deadLock(ctx);
+  const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 16);
+  const marker = file + '.dead-' + hash;
+  const opts = { post: server().post, duty: 100, sleep: async function () {} };
+  fs.writeFileSync(marker, JSON.stringify({ pid: process.pid, token: 'm', at: new Date().toISOString() }));
+  assert.strictEqual((await iv.run(ctx, opts)).busy, true);
+  fs.writeFileSync(marker, JSON.stringify({ pid: 99999999, token: 'm', at: new Date().toISOString() }));
+  const r = await iv.run(ctx, opts);
+  assert.strictEqual(r.embedded, 1);
+  const left = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith('run.lock'));
+  assert.deepStrictEqual(left, [], 'no lock, marker or draft stays behind');
+});
+
 // ---- round 3: the eight small gaps left after round 2 --------------------------------------
 function lockFileOf(ctx) {
   return path.join(ctx.configDir, 'conv-index', 'image-vectors', 'run.lock');
@@ -1980,7 +2063,10 @@ test('FAB-5580-K4: daily quarantine retry runs once a day after normal queue; su
   mode = 'down';
   const rDown = await iv.run(ctx, { post: post, duty: 100, sleep: async function () {}, clock: () => now });
   assert.strictEqual(rDown.ok, false);
-  assert.strictEqual(readQuarantineFile(ctx).quarantined[q2.hash].lastTriedAt, new Date(T0 + DAY + 3600 * 1000).toISOString());
+  assert.strictEqual(
+    readQuarantineFile(ctx).quarantined[q2.hash].lastTriedAt,
+    new Date(T0 + DAY + 3600 * 1000).toISOString(),
+  );
 
   // 1 minute later: server recovers -> q2 is retried immediately and succeeds
   now += 60 * 1000;
@@ -2201,7 +2287,8 @@ test('FAB-5580-K6: outage starting after an earlier success in the same run quar
   setMtime(bad.file, now - 2000);
   const onlyBad500 = async function (url, body) {
     const h = crypto.createHash('sha256').update(Buffer.from(body.input[0].image, 'base64')).digest('hex');
-    if (h === bad.hash) throw Object.assign(new Error('http 500'), { status: 500, serverError: 'internal error: OSError' });
+    if (h === bad.hash)
+      throw Object.assign(new Error('http 500'), { status: 500, serverError: 'internal error: OSError' });
     return { embeddings: [vecOf(h)] };
   };
 

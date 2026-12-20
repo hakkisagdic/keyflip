@@ -73,6 +73,7 @@ class FakeServerHarness:
 
     def __init__(self, **config_overrides: object) -> None:
         self.logs: list[str] = []
+        self._logged = threading.Condition()
         kwargs: dict[str, object] = {
             "host": "127.0.0.1",
             "port": 0,
@@ -81,10 +82,20 @@ class FakeServerHarness:
         }
         kwargs.update(config_overrides)
         self.config = server.ServerConfig(**kwargs)  # type: ignore[arg-type]
-        self.httpd = server.create_server(self.config, log_fn=self.logs.append)
+        self.httpd = server.create_server(self.config, log_fn=self._log)
         self.port = int(self.httpd.server_address[1])
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
+
+    def _log(self, line: str) -> None:
+        with self._logged:
+            self.logs.append(line)
+            self._logged.notify_all()
+
+    def wait_logs(self, count: int) -> None:
+        """The server logs a request after its answer, so the client can be here first."""
+        with self._logged:
+            self._logged.wait_for(lambda: len(self.logs) >= count, timeout=10)
 
     def close(self) -> None:
         self.httpd.shutdown()
@@ -481,10 +492,12 @@ class QwenServerTests(unittest.TestCase):
         rerank_canary = "CANARY_RERANK_SECRET_TOKEN_XYZ"
         status, _ = request_json(h.port, "POST", "/api/embed", {"input": [embed_canary]})
         self.assertEqual(status, 200)
+        h.wait_logs(1)
         status, _ = request_json(
             h.port, "POST", "/api/rerank", {"query": rerank_canary, "documents": [rerank_canary, "other"]}
         )
         self.assertEqual(status, 200)
+        h.wait_logs(2)
         self.assertGreaterEqual(len(h.logs), 2)
         joined = "\n".join(h.logs)
         self.assertNotIn(embed_canary, joined)
