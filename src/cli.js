@@ -38,6 +38,7 @@ import * as router from './router.js';
 import * as sync from './sync.js';
 import * as sessions from './sessions.js';
 import * as mcp from './mcp.js';
+import * as _mcpargs from './mcpargs.js';
 import * as _mcpexpose from './mcpexpose.js';
 import * as _mcphttp from './mcphttp.js';
 import * as _mcpauth from './mcpauth.js';
@@ -4750,29 +4751,30 @@ function cmdSurfaces(ctx, rest) {
 }
 
 // Read one line from the terminal with NOTHING echoed (not even a mask: the length stays private too).
+// -> the line, or null when the prompt is closed without one (Ctrl-D, Ctrl-C).
 function askNoEcho(question) {
   return new Promise(function (resolve) {
     const rl = _readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true });
     rl._writeToOutput = function () {};
     process.stderr.write(question);
-    rl.question('', function (a) {
-      rl.close();
+    let answer = null;
+    rl.on('close', function () {
       process.stderr.write('\n');
-      resolve(a || '');
+      resolve(answer);
+    });
+    rl.question('', function (a) {
+      answer = a || '';
+      rl.close();
     });
   });
-}
-
-function flagValue(rest, flag) {
-  const i = rest.indexOf(flag);
-  return i !== -1 && rest[i + 1] != null && String(rest[i + 1]).indexOf('--') !== 0 ? String(rest[i + 1]) : null;
 }
 
 // `keyflip mcp passwd`: the login password of the remote (HTTP) MCP server.
 async function cmdMcpPasswd(ctx) {
   if (!process.stdin.isTTY) return fail('keyflip mcp passwd needs a terminal (the password is read without echo)');
   const a = await askNoEcho('New remote MCP password (min ' + _mcpauth.MIN_PASSWORD + ' chars): ');
-  const b = await askNoEcho('Repeat: ');
+  const b = a === null ? null : await askNoEcho('Repeat: ');
+  if (a === null || b === null) return fail('cancelled; nothing was changed');
   if (a !== b) return fail('the two entries differ; nothing was changed');
   try {
     _mcpauth.setPassword(ctx, a);
@@ -4783,18 +4785,17 @@ async function cmdMcpPasswd(ctx) {
   print(style.ok('✅') + ' remote MCP password set. Earlier OAuth logins are no longer valid.');
 }
 
-// `keyflip mcp token new|list|revoke`: static bearer tokens for CLI clients.
-function cmdMcpToken(ctx, rest) {
-  const sub = rest[0];
-  if (sub === 'new') {
-    const r = _mcpauth.newStaticToken(ctx, flagValue(rest, '--name'));
+// `keyflip mcp token new|list|revoke`: static bearer tokens for CLI clients. `args` comes from mcpargs.parse.
+function cmdMcpToken(ctx, args) {
+  if (args.form === 'token new') {
+    const r = _mcpauth.newStaticToken(ctx, args.name);
     logmod.log('mcp-http static token created id=' + r.id);
     if (JSON_MODE) return jsonOut({ id: r.id, token: r.token });
     print('Token ' + style.bold(r.id) + ' (shown once; only its hash is kept):');
     print(r.token);
     return;
   }
-  if (sub === 'list') {
+  if (args.form === 'token list') {
     const rows = _mcpauth.listStaticTokens(ctx);
     if (JSON_MODE) return jsonOut({ tokens: rows });
     if (!rows.length) return print('no static tokens');
@@ -4803,29 +4804,17 @@ function cmdMcpToken(ctx, rest) {
     });
     return;
   }
-  if (sub === 'revoke') {
-    if (!rest[1]) return failUsage('usage: keyflip mcp token revoke <id>');
-    if (!_mcpauth.revokeStaticToken(ctx, rest[1])) return fail('no static token with id ' + rest[1]);
-    logmod.log('mcp-http static token revoked id=' + rest[1]);
-    if (JSON_MODE) return jsonOut({ revoked: rest[1] });
-    return print(style.ok('✅') + ' revoked ' + rest[1]);
-  }
-  return failUsage('usage: keyflip mcp token new [--name <label>] | list | revoke <id>');
-}
-
-function flagValues(rest, flag) {
-  const out = [];
-  for (let i = 0; i < rest.length; i++)
-    if (rest[i] === flag && rest[i + 1] != null && String(rest[i + 1]).indexOf('--') !== 0)
-      out.push(String(rest[i + 1]));
-  return out;
+  if (!_mcpauth.revokeStaticToken(ctx, args.id)) return fail('no static token with id ' + args.id);
+  logmod.log('mcp-http static token revoked id=' + args.id);
+  if (JSON_MODE) return jsonOut({ revoked: args.id });
+  print(style.ok('✅') + ' revoked ' + args.id);
 }
 
 // `keyflip mcp --http`: the remote server (Streamable HTTP + OAuth). Runs until SIGINT/SIGTERM.
-async function cmdMcpHttp(ctx, rest) {
+async function cmdMcpHttp(ctx, args) {
   let exposed;
   try {
-    exposed = _mcpexpose.resolve(mcp.TOOLS, flagValue(rest, '--tools') || 'readonly');
+    exposed = _mcpexpose.resolve(mcp.TOOLS, args.tools || 'readonly');
   } catch (e) {
     return failUsage(e.message);
   }
@@ -4834,18 +4823,15 @@ async function cmdMcpHttp(ctx, rest) {
   });
   if (!_mcpauth.hasPassword(ctx))
     return fail('no login password is set for the remote MCP server. Run first: keyflip mcp passwd');
-  const portRaw = flagValue(rest, '--port');
-  const port = portRaw != null ? Number(portRaw) : 8797;
-  if (!Number.isInteger(port) || port < 0 || port > 65535) return failUsage('--port must be 0-65535');
   let srv;
   try {
     srv = await _mcphttp.start(ctx, {
-      port: port,
+      port: args.port != null ? args.port : 8797,
       allowedTools: exposed.names,
-      publicUrl: flagValue(rest, '--public-url'),
-      allowHosts: flagValues(rest, '--allow-host'),
-      allowOrigins: flagValues(rest, '--allow-origin'),
-      trustProxy: rest.indexOf('--trust-proxy') !== -1,
+      publicUrl: args.publicUrl,
+      allowHosts: args.allowHosts,
+      allowOrigins: args.allowOrigins,
+      trustProxy: args.trustProxy,
     });
   } catch (e) {
     return fail(e.message);
@@ -4872,45 +4858,16 @@ async function cmdMcpHttp(ctx, rest) {
   });
 }
 
-// `keyflip mcp` flags that take a value. Their `--flag=value` form is split into `--flag value` so it works
-// exactly like the two-word form (an empty `--tools=` is then readonly, as an empty `--tools ''` is).
-const MCP_VALUE_FLAGS = ['--tools', '--port', '--public-url', '--allow-host', '--allow-origin', '--name'];
-// Only `--tools` has a meaning for an empty value; for the rest an empty `--flag=` is a usage error.
-const MCP_EMPTY_OK = ['--tools'];
-
-// -> { rest } with every `--flag=value` split, or { error } for a `--flag=value` that is not honoured
-// (a switch such as --http or --trust-proxy, or an unknown flag). Nothing is ever ignored silently.
-function splitMcpFlags(rest) {
-  const out = [];
-  for (let i = 0; i < rest.length; i++) {
-    const a = String(rest[i]);
-    const eq = a.indexOf('=');
-    if (a.indexOf('--') !== 0 || eq === -1) {
-      out.push(rest[i]);
-      continue;
-    }
-    const flag = a.slice(0, eq);
-    const value = a.slice(eq + 1);
-    if (MCP_VALUE_FLAGS.indexOf(flag) === -1)
-      return { error: flag + ' does not take the form ' + flag + '=<value> (keyflip mcp: ' + a + ')' };
-    if (value === '' && MCP_EMPTY_OK.indexOf(flag) === -1) return { error: flag + '= needs a value' };
-    out.push(flag, value);
-  }
-  return { rest: out };
-}
-
 // MCP server (stdio) so agents can inspect/switch accounts themselves; `--http` serves it remotely.
 async function cmdMcp(ctx, rest) {
-  if (rest[0] === 'call') {
-    return mcp.callFromStdin(ctx);
-  }
-  const split = splitMcpFlags(rest);
-  if (split.error) return failUsage(split.error);
-  rest = split.rest;
-  if (rest[0] === 'passwd') return cmdMcpPasswd(ctx);
-  if (rest[0] === 'token') return cmdMcpToken(ctx, rest.slice(1));
-  if (rest.indexOf('--http') !== -1) return cmdMcpHttp(ctx, rest);
-  if (rest.indexOf('--register') !== -1) {
+  const parsed = _mcpargs.parse(rest);
+  if (!parsed.args) return failUsage(parsed.error);
+  const args = parsed.args;
+  if (args.form === 'call') return mcp.callFromStdin(ctx);
+  if (args.form === 'passwd') return cmdMcpPasswd(ctx);
+  if (args.form.startsWith('token ')) return cmdMcpToken(ctx, args);
+  if (args.form === 'http') return cmdMcpHttp(ctx, args);
+  if (args.form === 'register') {
     // Write keyflip's own server entry (absolute node + script paths) into the registry and enable
     // it on every Anthropic surface whose config exists. Idempotent; other servers are untouched.
     mcpreg.add(ctx, 'keyflip', mcpreg.selfEntry());
@@ -4928,7 +4885,7 @@ async function cmdMcp(ctx, rest) {
     print(style.dim('  absolute paths — works from GUI launchers with a minimal $PATH. Reconnect it in the app.'));
     return 0;
   }
-  if (rest.indexOf('--setup') !== -1) {
+  if (args.form === 'setup') {
     const self = mcpreg.selfEntry();
     print('Add keyflip as an MCP server (or just run: ' + style.bold('keyflip mcp --register') + '):');
     print('');
@@ -4950,12 +4907,11 @@ async function cmdMcp(ctx, rest) {
     return;
   }
   // stdio exposes every tool unless --tools narrows it (same grammar as --http). The flag with an empty
-  // or missing value fails closed to `readonly`, exactly as --http does; it never means "everything".
+  // value fails closed to `readonly`, exactly as --http does; it never means "everything".
   let allowedTools = null;
-  const toolsSpec = flagValue(rest, '--tools');
-  if (toolsSpec || rest.indexOf('--tools') !== -1) {
+  if (args.tools !== null) {
     try {
-      const exposed = _mcpexpose.resolve(mcp.TOOLS, toolsSpec || 'readonly');
+      const exposed = _mcpexpose.resolve(mcp.TOOLS, args.tools);
       allowedTools = exposed.names;
       exposed.warnings.forEach(function (w) {
         process.stderr.write('warning: ' + w + '\n');

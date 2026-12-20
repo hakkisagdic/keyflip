@@ -7,10 +7,12 @@ import os from 'os';
 import path from 'path';
 import http from 'http';
 import crypto from 'crypto';
+import net from 'net';
 import { PassThrough } from 'stream';
 import { fileURLToPath } from 'url';
 import * as _child_process from 'child_process';
 import { makeCtx } from './helpers.js';
+import { main } from '../src/cli.js';
 import * as _mcp from '../src/mcp.js';
 import * as _mcphttp from '../src/mcphttp.js';
 import * as _mcpauth from '../src/mcpauth.js';
@@ -1650,5 +1652,305 @@ test('mcp-http: an address already in use still makes start() reject', async fun
     assert.ok(first.server.listening, 'the first server keeps listening');
   } finally {
     await first.close();
+  }
+});
+
+// ---- strict arguments: one parser for every word after `keyflip mcp` ----
+
+const TOOLS_LIST = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n';
+
+// Run the CLI for every argument list, a few at a time. A server that (wrongly) starts is stopped after 6 s.
+async function runAll(ctx, lists) {
+  const out = new Array(lists.length);
+  let next = 0;
+  const worker = async function () {
+    while (next < lists.length) {
+      const i = next++;
+      out[i] = await new Promise(function (resolve) {
+        const child = _child_process.spawn(process.execPath, [BIN].concat(lists[i]), { env: cliEnv(ctx) });
+        const r = { status: null, stdout: '', stderr: '' };
+        const timer = setTimeout(function () {
+          child.kill('SIGKILL');
+        }, 6000);
+        child.stdout.on('data', function (d) {
+          r.stdout += d;
+        });
+        child.stderr.on('data', function (d) {
+          r.stderr += d;
+        });
+        child.stdin.on('error', function () {});
+        child.stdin.end(TOOLS_LIST);
+        child.on('close', function (code) {
+          clearTimeout(timer);
+          r.status = code;
+          resolve(r);
+        });
+      });
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return out;
+}
+
+async function assertAllRefused(lists) {
+  const ctx = mkctx();
+  _mcpauth.setPassword(ctx, PASSWORD);
+  const before = fs.readFileSync(_mcpauth.authPath(ctx), 'utf8');
+  const results = await runAll(
+    ctx,
+    lists.map(function (a) {
+      return ['mcp'].concat(a);
+    }),
+  );
+  const wrong = [];
+  results.forEach(function (r, i) {
+    if (r.status !== 2 || r.stdout !== '' || !r.stderr) wrong.push(JSON.stringify(lists[i]) + ' -> ' + r.status);
+  });
+  assert.deepStrictEqual(wrong, [], 'every form must exit 2, with a message, and answer nothing on stdout');
+  assert.strictEqual(fs.readFileSync(_mcpauth.authPath(ctx), 'utf8'), before, 'no token was made or revoked');
+}
+
+test('mcp args: stdio refuses every form it would otherwise ignore or misread', async function () {
+  await assertAllRefused([
+    ['--tool', 'readonly'],
+    ['--toolz'],
+    ['readonly'],
+    ['--'],
+    ['--tools', 'all', '--tools', 'readonly'],
+    ['--tools=all', '--tools=readonly'],
+    ['--tools=--http'],
+    ['--tools=--register'],
+    ['--tools=--setup'],
+    ['--tools', '--setup'],
+    ['--port', '0'],
+    ['--allow-host', 'a.example.test'],
+    ['--trust-proxy'],
+    ['--name', 'FAKE-laptop'],
+    ['--register=1'],
+    ['--setup='],
+    ['--setup', '--setup'],
+    ['--setup', '--tools', 'readonly'],
+    ['--setup', '--register'],
+    ['--setup', 'extra'],
+  ]);
+});
+
+test('mcp args: --http refuses every form it would otherwise ignore or misread', async function () {
+  const http_ = ['--http', '--port', '0'];
+  await assertAllRefused(
+    [
+      ['--allow-host', ''],
+      ['--allow-host', ' '],
+      ['--allow-host='],
+      ['--allow-host'],
+      ['--allow-host', 'a.example.test', '--allow-host', ''],
+      ['--allow-origin', ''],
+      ['--allow-origin='],
+      ['--allow-origin'],
+      ['--allow-origin', '--trust-proxy'],
+      ['--public-url', ''],
+      ['--public-url'],
+      ['--public-url=--trust-proxy'],
+      ['--public-url', 'https://a.example.test', '--public-url', 'https://b.example.test'],
+      ['--tools=--http'],
+      ['--tools', '--trust-proxy'],
+      ['--tools', 'all', '--tools', 'readonly'],
+      ['--tool', 'readonly'],
+      ['--trust-proxy', '--trust-proxy'],
+      ['--trust-proxy='],
+      ['--http'],
+      ['--register'],
+      ['--name', 'FAKE-laptop'],
+      ['--port', '1'],
+      ['extra'],
+    ]
+      .map(function (a) {
+        return http_.concat(a);
+      })
+      .concat([
+        ['--http', '--port', ''],
+        ['--http', '--port'],
+        ['--http', '--port', ' '],
+        ['--http', '--port', '0x10'],
+        ['--http', '--port', '65536'],
+      ]),
+  );
+});
+
+test('mcp args: passwd, token and call refuse unknown flags, extra words and empty values', async function () {
+  await assertAllRefused([
+    ['passwd', 'FAKE-typed-password'],
+    ['passwd', '--http'],
+    ['passwd', '--force'],
+    ['token'],
+    ['token', 'toString'],
+    ['token', 'new', 'laptop'],
+    ['token', 'new', '--label', 'laptop'],
+    ['token', 'new', '--name', ''],
+    ['token', 'new', '--name'],
+    ['token', 'new', '--name=--http'],
+    ['token', 'new', '--name', 'a', '--name', 'b'],
+    ['token', 'new', '--tools', 'readonly'],
+    ['token', 'list', 'extra'],
+    ['token', 'list', '--all'],
+    ['token', 'revoke'],
+    ['token', 'revoke', ''],
+    ['token', 'revoke', '--all'],
+    ['token', 'revoke', 'FAKE-id', 'FAKE-other'],
+    ['call', '--tools', 'readonly'],
+  ]);
+});
+
+test('mcp args: a word in the wrong place is not printed back (it can be a password)', async function () {
+  const [r] = await runAll(mkctx(), [['mcp', 'passwd', 'FAKE-typed-password']]);
+  assert.strictEqual(r.status, 2);
+  assert.ok(r.stderr.indexOf('FAKE-typed-password') === -1, r.stderr);
+});
+
+test('mcp args: every form in use still works, with the global flags anywhere', async function () {
+  const ctx = mkctx();
+  _mcpauth.setPassword(ctx, PASSWORD);
+  const id = _mcpauth.newStaticToken(ctx, 'FAKE-old').id;
+  const url = 'https://kf.example.test';
+  const all = _mcp.TOOLS.length;
+  const safe = readonlySet().size;
+  const toolCount = function (r) {
+    return JSON.parse(r.stdout.trim().split('\n')[0]).result.tools.length;
+  };
+  const [plain, debug, json, setup, setupJson, made, revoked, register] = await runAll(ctx, [
+    ['mcp'],
+    ['--debug', 'mcp'],
+    ['mcp', '--json', '--tools', 'readonly'],
+    ['mcp', '--setup'],
+    ['mcp', '--setup', '--json'],
+    ['mcp', 'token', 'new', '--json', '--name', 'FAKE-laptop'],
+    ['mcp', '--json', 'token', 'revoke', id],
+    ['mcp', '--register', '--json'],
+  ]);
+  assert.strictEqual(toolCount(plain), all);
+  assert.strictEqual(toolCount(debug), all);
+  assert.strictEqual(toolCount(json), safe);
+  assert.match(setup.stdout, /mcpServers/);
+  assert.strictEqual(setupJson.status, 0, setupJson.stderr);
+  assert.ok(JSON.parse(made.stdout).token, made.stderr);
+  assert.strictEqual(JSON.parse(revoked.stdout).revoked, id);
+  assert.ok(Array.isArray(JSON.parse(register.stdout).registered), register.stderr);
+
+  // Flags in any order, the repeatable ones twice, a label with one dash.
+  const started = httpBanner(
+    ctx,
+    ['--port=0', '--public-url', url, '--trust-proxy']
+      .concat(['--allow-host', 'a.example.test', '--allow-host=b.example.test'])
+      .concat(['--allow-origin', 'https://c.example.test', '--allow-origin', 'https://d.example.test']),
+  );
+  assertReadonlyBanner(started);
+  assert.match(started.stderr, /resource https:\/\/kf\.example\.test\/mcp/);
+});
+
+// A request written by hand: http.request() does not send an empty Host.
+function rawStatus(port, headerLines) {
+  return new Promise(function (resolve, reject) {
+    const sock = net.connect(port, '127.0.0.1', function () {
+      sock.write(
+        ['GET /.well-known/oauth-protected-resource HTTP/1.1']
+          .concat(headerLines, 'Connection: close', '', '')
+          .join('\r\n'),
+      );
+    });
+    let text = '';
+    sock.on('data', function (d) {
+      text += d;
+    });
+    sock.on('error', reject);
+    sock.on('close', function () {
+      resolve(Number((/^HTTP\/1\.1 (\d{3})/.exec(text) || [])[1]));
+    });
+  });
+}
+
+test('mcp-http: an empty Host or Origin gets 403, whatever the caller of start() allowed', async function () {
+  const configs = [{}, { publicUrl: 'https://kf.example.test' }];
+  [[''], [' '], ['a.example.test', ''], [null], [undefined], [':443']].forEach(function (bad) {
+    configs.push({ allowHosts: bad }, { allowOrigins: bad });
+  });
+  configs.push({ allowOrigins: ['/'] }, { publicUrl: '' });
+  for (const [i, config] of configs.entries()) {
+    const label = JSON.stringify(config);
+    let srv = null;
+    try {
+      srv = await startServer(mkctx(), config);
+    } catch (e) {
+      assert.match(e.message, /empty/, label);
+    }
+    // The first two are ordinary configurations; every other one holds an empty entry and must not start.
+    if (i > 1) {
+      if (srv) await srv.close();
+      assert.strictEqual(srv, null, label + ' must be refused');
+      continue;
+    }
+    assert.ok(srv, label);
+    try {
+      const host = 'Host: 127.0.0.1:' + srv.port;
+      assert.strictEqual(await rawStatus(srv.port, [host]), 200, label);
+      assert.strictEqual(await rawStatus(srv.port, ['Host:']), 403, label);
+      assert.strictEqual(await rawStatus(srv.port, ['Host: ']), 403, label);
+      assert.strictEqual(await rawStatus(srv.port, [host, 'Origin:']), 403, label);
+      assert.strictEqual(await rawStatus(srv.port, [host, 'Origin: ']), 403, label);
+    } finally {
+      await srv.close();
+    }
+  }
+});
+
+test('mcp passwd: Ctrl-D and Ctrl-C at either prompt end with exit 1 and a message', async function (t) {
+  const stdin = Object.getOwnPropertyDescriptor(process, 'stdin');
+  const realWrite = process.stderr.write;
+  const realExit = process.exitCode;
+  t.after(function () {
+    if (stdin) Object.defineProperty(process, 'stdin', stdin);
+    process.stderr.write = realWrite;
+    process.exitCode = realExit;
+  });
+  for (const key of ['\x04', '\x03']) {
+    for (const typed of [null, 'FAKE-first-entry\r']) {
+      const ctx = mkctx();
+      const input = new PassThrough();
+      Object.assign(input, { isTTY: true, setRawMode: function () {} });
+      Object.defineProperty(process, 'stdin', { value: input, configurable: true });
+      let err = '';
+      let prompts = 0;
+      process.stderr.write = function (s) {
+        err += s;
+        // Answer each prompt only after it is shown, as a person does.
+        if (/password \(min|Repeat/.test(String(s))) {
+          prompts++;
+          setImmediate(function () {
+            input.write(prompts === 1 && typed ? typed : key);
+          });
+        }
+        return true;
+      };
+      process.exitCode = 0;
+      let timer;
+      const ended = await Promise.race([
+        main(['mcp', 'passwd'], ctx).then(function () {
+          return true;
+        }),
+        new Promise(function (r) {
+          timer = setTimeout(r, 2000, false);
+        }),
+      ]);
+      clearTimeout(timer);
+      const code = process.exitCode;
+      process.stderr.write = realWrite;
+      process.exitCode = realExit;
+      const label = JSON.stringify([key, typed]);
+      assert.strictEqual(ended, true, label + ': the prompt never settled');
+      assert.strictEqual(code, 1, label);
+      assert.match(err, /nothing was changed/, label);
+      assert.strictEqual(prompts, typed ? 2 : 1, label);
+      assert.ok(err.indexOf('FAKE-first-entry') === -1, 'not echoed');
+      assert.strictEqual(_mcpauth.hasPassword(ctx), false, label);
+    }
   }
 });

@@ -106,14 +106,18 @@ The server stops on Ctrl-C (SIGINT) or SIGTERM. Run it under your own service ma
 A tool outside the set is missing from `tools/list` and a call to it answers `unknown tool`. Over HTTP,
 `redact: false` is refused and every string a tool returns passes through keyflip's secret redactor.
 `keyflip mcp --tools <spec>` narrows the stdio server the same way; without the flag stdio still exposes every
-tool, but the flag with an empty or missing value means `readonly` on both transports (never "everything").
+tool, but the flag with an empty value (`--tools ''`, `--tools=`, or `--tools` as the last word) means `readonly`
+on both transports (never "everything").
 Naming a denylisted tool exactly prints a `warning:` line on stderr and exposes it.
 
 Every flag that takes a value (`--tools`, `--port`, `--public-url`, `--allow-host`, `--allow-origin`,
 `--name`) also accepts the `--flag=value` form, with the same meaning: `--tools=all` is `--tools all`, and an
-empty `--tools=` is `readonly`. Any other `--flag=value` (a switch such as `--http=1` or `--trust-proxy=yes`,
-an unknown flag, or an empty value for a flag other than `--tools`) is refused with a usage error (exit 2);
-it is never ignored.
+empty `--tools=` is `readonly`. Only `--allow-host` and `--allow-origin` may be repeated.
+
+Everything after `keyflip mcp` is read strictly. These are refused with a usage error (exit 2), never ignored:
+an unknown flag or extra word, a flag the chosen form does not use (`--port` without `--http`), two forms at
+once (`--http --register`), a repeated flag, a missing or empty value (other than for `--tools`), a value that
+starts with `--`, and a switch with a value (`--http=1`, `--trust-proxy=yes`).
 
 Each remote call writes one line to keyflip's action log (`<config dir>/logs/keyflip.log`): time, client id
 and tool name. Arguments are never logged. Control characters in a logged value (CR, LF, ...) are written

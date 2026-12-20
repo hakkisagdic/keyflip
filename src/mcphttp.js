@@ -341,6 +341,20 @@ function start(ctx, opts) {
   const handleEnvelope = typeof opts.handleEnvelope === 'function' ? opts.handleEnvelope : mcp.handleEnvelope;
   const cfg = { baseUrl: null, resource: null, hosts: new Set(), origins: new Set() };
 
+  // An empty entry would let a request with an empty Host or Origin through the guard in route(). The CLI
+  // refuses it too; this holds for every other caller.
+  function allow(set, value, what) {
+    if (
+      typeof value !== 'string' ||
+      !value
+        .replace(/^https?:\/\//, '')
+        .replace(/:\d*$/, '')
+        .trim()
+    )
+      throw new Error('mcphttp: an empty ' + what + ' is not allowed');
+    set.add(value.toLowerCase());
+  }
+
   function configure(port) {
     const local = ['127.0.0.1:' + port, 'localhost:' + port, '[::1]:' + port];
     local.forEach(function (h) {
@@ -348,25 +362,26 @@ function start(ctx, opts) {
       cfg.origins.add('http://' + h);
     });
     let pub = null;
-    if (opts.publicUrl) {
+    if (opts.publicUrl != null) {
+      if (!String(opts.publicUrl).trim()) throw new Error('--public-url must not be empty');
       pub = new URL(opts.publicUrl);
       if (pub.protocol !== 'https:' && !isLoopback(pub.hostname) && pub.hostname !== 'localhost')
         throw new Error('--public-url must be https');
     }
     const extra = (opts.allowHosts || []).slice();
     if (pub) {
-      cfg.hosts.add(pub.host.toLowerCase());
-      cfg.origins.add(pub.origin.toLowerCase());
+      allow(cfg.hosts, pub.host, 'host');
+      allow(cfg.origins, pub.origin, 'origin');
       if (pub.protocol === 'https:') extra.push(pub.host);
     }
     extra.forEach(function (h) {
-      const host = String(h).toLowerCase();
-      cfg.hosts.add(host);
+      allow(cfg.hosts, h, 'host');
+      const host = h.toLowerCase();
       if (host.indexOf(':') === -1 || host[0] === '[') cfg.hosts.add(host + ':443');
-      cfg.origins.add('https://' + host.replace(/:443$/, ''));
+      allow(cfg.origins, 'https://' + host.replace(/:443$/, ''), 'origin');
     });
     (opts.allowOrigins || []).forEach(function (o) {
-      cfg.origins.add(String(o).replace(/\/+$/, '').toLowerCase());
+      allow(cfg.origins, typeof o === 'string' ? o.replace(/\/+$/, '') : o, 'origin');
     });
     cfg.baseUrl = pub ? pub.origin : 'http://127.0.0.1:' + port;
     cfg.resource = cfg.baseUrl + '/mcp';
