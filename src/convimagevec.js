@@ -437,42 +437,6 @@ function lockToken() {
   return process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex');
 }
 
-// Take a dead lock out of the way without deleting one another process just created: rename it,
-// check that the bytes we moved are the bytes we saw, and restore it if they are not.
-function reclaimDeadLock(file, expectedRaw) {
-  const claim = file + '.reclaim-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
-  try {
-    fs.renameSync(file, claim);
-  } catch {
-    return false;
-  }
-  try {
-    if (expectedRaw !== undefined) {
-      let current = null;
-      try {
-        current = fs.readFileSync(claim, 'utf8');
-      } catch {
-        current = null;
-      }
-      if (current !== null && current !== expectedRaw) {
-        try {
-          fs.linkSync(claim, file);
-        } catch {
-          /* a newer lock is already in place */
-        }
-        return false;
-      }
-    }
-    return true;
-  } finally {
-    try {
-      fs.rmSync(claim, { force: true });
-    } catch {
-      /* best effort */
-    }
-  }
-}
-
 // A lock from before the last boot is dead even when its process number is alive again: the number
 // may belong to another program now. The same rule as the text index's build lock. There is no age
 // limit: a run that only slept with the Mac is alive, and two writers would mix up the vectors.
@@ -481,22 +445,78 @@ function predatesBoot(at) {
   return Number.isFinite(written) && written < Date.now() - os.uptime() * 1000 - 60 * 1000;
 }
 
+// The raw text of a lock file: null when there is none, undefined when it cannot be read.
+function readLockRaw(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    return e && e.code === 'ENOENT' ? null : undefined;
+  }
+}
+
+// The process that holds a lock, or null when the lock is dead (no such process, an earlier boot, or torn text).
+function liveHolder(raw) {
+  let cur = null;
+  try {
+    cur = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  return cur && Number.isInteger(cur.pid) && pidAlive(cur.pid) && !predatesBoot(cur.at) ? cur.pid : null;
+}
+
+// Create a lock file that is complete from its first moment: the text is written to a private file, and a hard
+// link gives it the lock's name. Creating the lock empty and filling it afterwards let another process read the
+// empty file as a dead lock and delete it under its owner. False when the name is already taken.
+function createLock(file, token) {
+  const draft = file + '.new-' + token;
+  try {
+    const fd = fs.openSync(draft, 'wx', 0o600);
+    try {
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: token, at: new Date().toISOString() }));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.linkSync(draft, file);
+    return true;
+  } catch (e) {
+    if (e && e.code === 'EEXIST') return false;
+    throw e;
+  } finally {
+    fs.rmSync(draft, { force: true });
+  }
+}
+
+// Delete the dead lock whose text is `raw`. Only the holder of the marker named after that text may delete it, and
+// only after reading the same text again, so a process with an outdated view never touches a newer, live lock.
+// True: look at the lock again. False: another process is deleting it right now, or it cannot be deleted.
+function removeDeadLock(file, raw) {
+  const marker = file + '.dead-' + crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  if (!createLock(marker, lockToken())) {
+    const held = readLockRaw(marker);
+    if (held === null) return true;
+    if (held === undefined || liveHolder(held) !== null) return false;
+    return removeDeadLock(marker, held); // its holder died half way: the marker is a dead lock itself
+  }
+  try {
+    if (readLockRaw(file) === raw) fs.rmSync(file, { force: true });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(marker, { force: true });
+  }
+}
+
 function acquireLock(ctx) {
   ensureDir(rootDir(ctx));
   const file = lockPath(ctx);
   const token = lockToken();
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600);
-      try {
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: token, at: new Date().toISOString() }));
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-      const mine = readJson(file);
-      if (!mine || mine.token !== token)
-        return { ok: false, pid: mine && Number.isInteger(mine.pid) ? mine.pid : null };
+  // Another turn means that a lock went away in between. The bound only guards against a name that is taken but
+  // never readable, such as a dangling link.
+  for (let turn = 0; turn < 100; turn++) {
+    if (createLock(file, token)) {
       return {
         ok: true,
         release: function () {
@@ -508,24 +528,13 @@ function acquireLock(ctx) {
           }
         },
       };
-    } catch (e) {
-      if (!e || e.code !== 'EEXIST') throw e;
-      let raw = null;
-      try {
-        raw = fs.readFileSync(file, 'utf8');
-      } catch {
-        raw = null;
-      }
-      let cur = null;
-      try {
-        cur = raw == null ? null : JSON.parse(raw);
-      } catch {
-        cur = null;
-      }
-      if (cur && Number.isInteger(cur.pid) && pidAlive(cur.pid) && !predatesBoot(cur.at))
-        return { ok: false, pid: cur.pid };
-      if (raw != null) reclaimDeadLock(file, raw);
     }
+    const raw = readLockRaw(file);
+    if (raw === null) continue;
+    if (raw === undefined) return { ok: false, pid: null };
+    const pid = liveHolder(raw);
+    if (pid !== null) return { ok: false, pid: pid };
+    if (!removeDeadLock(file, raw)) return { ok: false, pid: null };
   }
   return { ok: false, pid: null };
 }
@@ -1087,12 +1096,7 @@ async function runLocked(ctx, opts) {
 
   const limit = opts.maxImages > 0 ? opts.maxImages : pending.length;
   const work = pending.slice(0, limit);
-  const initialQuarantined = countActiveQuarantined(
-    qState,
-    storedSet,
-    store ? store.hashes : new Set(),
-    allRefused,
-  );
+  const initialQuarantined = countActiveQuarantined(qState, storedSet, store ? store.hashes : new Set(), allRefused);
 
   const report = {
     ok: true,
@@ -1577,12 +1581,7 @@ async function runLocked(ctx, opts) {
     report.message =
       'the server turned down ' + aside + ' image(s) without a good answer after them; they stay pending';
 
-  report.quarantined = countActiveQuarantined(
-    qState,
-    storedSet,
-    store ? store.hashes : new Set(),
-    allRefused,
-  );
+  report.quarantined = countActiveQuarantined(qState, storedSet, store ? store.hashes : new Set(), allRefused);
   report.waiting = Math.max(0, pending.length - normalEmbedded - normalRefused - normalSkipped - newlyQuarantined);
   report.finishedAt = new Date().toISOString();
   report.secondsPerImage = report.embedded > 0 ? Math.round(report.workMs / report.embedded / 10) / 100 : null;
