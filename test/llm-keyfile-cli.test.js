@@ -244,7 +244,7 @@ test('vcsLabel keeps the command words and drops every argument value', async fu
 
 test('vcsLabel drops pasted keys in positional arguments', async function () {
   const { vcsLabel } = await import('../src/cli.js');
-  const pasted = 'sk-FAKE-0000-EXAMPLE';
+  const pasted = 'FAKE-sk-0000-EXAMPLE';
   const cases = [
     [['provider', ['add', pasted]], 'provider add'],
     [['provider', ['add', 'ks', pasted]], 'provider add'],
