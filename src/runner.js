@@ -272,6 +272,7 @@ function sleepSync(ms) {
 const JOB_LOCK_OLD_MS = 10000;
 const JOB_LOCK_POLLS = 1200;
 const JOB_LOCK_POLL_MS = 10;
+const JOB_LOCK_TURNS = 2; // per poll: over a dead lock and take it; the polls do the waiting
 
 // The process number in a lock this old may belong to another program by now: with many short jobs the numbers come
 // round within minutes. A process that started after the lock was written is not its owner. Unknown means no.
@@ -304,14 +305,14 @@ function takeJobLock(lock, text) {
   };
   for (let i = 0; i < JOB_LOCK_POLLS; i++) {
     try {
-      const claim = _lockfile.claimLockFile(lock, text, isLive);
+      const claim = _lockfile.claimLockFile(lock, text, isLive, JOB_LOCK_TURNS);
       if (claim.acquired) return true;
       if (!claim.holder) breakOldLockFolder(lock);
     } catch (e) {
-      if (e && e.code === 'ENOENT') {
-        fs.mkdirSync(path.dirname(lock), { recursive: true });
-        continue;
-      }
+      // Not contention: a full disk or a folder without write permission is said at once, not after 12 s as "busy".
+      if (!e || e.code !== 'ENOENT') throw e;
+      fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
+      continue;
     }
     sleepSync(JOB_LOCK_POLL_MS);
   }

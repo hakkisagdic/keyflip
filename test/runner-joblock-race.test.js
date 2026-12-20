@@ -7,6 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { pathToFileURL } from 'url';
+import * as lockfile from '../src/lockfile.js';
 import * as runner from '../src/runner.js';
 import { tmpdir } from './helpers.js';
 import { raceForLock, deadPid } from './helpers-lockrace.js';
@@ -102,6 +103,57 @@ test('FAB-5248: an owner that is late (a busy or slept machine) keeps its lock',
   assert.strictEqual(spawnSync(process.execPath, [rival]).status, 0, 'it gets its turn afterwards');
   const rec = JSON.parse(fs.readFileSync(recordFile(ctx.configDir), 'utf8'));
   assert.deepStrictEqual([rec.n, rec.stopRequested], [1, true]);
+});
+
+test('FAB-5248: a lock written long ago stays with its owner while that process runs', function () {
+  const ctx = { configDir: tmpdir() };
+  plantRecord(ctx.configDir);
+  const lock = recordFile(ctx.configDir) + '.lock';
+  // Process 1 runs since the boot, so it is older than its lock: nobody else got its number.
+  const text = JSON.stringify({ pid: 1, at: Date.now() - 11 * 1000, token: 'late' });
+  fs.writeFileSync(lock, text);
+  const rival = path.join(ctx.configDir, 'rival.mjs');
+  const src = pathToFileURL(path.resolve(import.meta.dirname, '..', 'src', 'runner.js')).href;
+  fs.writeFileSync(
+    rival,
+    `const m = await import(${JSON.stringify(src)});
+console.log('ready');
+m._updateJob(${JSON.stringify(ctx)}, '${ID}', (r) => { r.n++; return r; });`,
+  );
+  const r = spawnSync(process.execPath, [rival], { timeout: 4000, encoding: 'utf8' });
+  assert.strictEqual(r.stdout.trim(), 'ready', 'the rival got as far as the lock: ' + r.stderr);
+  assert.notStrictEqual(r.status, 0);
+  assert.strictEqual(fs.readFileSync(lock, 'utf8'), text);
+  assert.strictEqual(JSON.parse(fs.readFileSync(recordFile(ctx.configDir), 'utf8')).n, 0);
+});
+
+test('FAB-5248: a lock that cannot be created says why, and at once', function () {
+  const ctx = { configDir: tmpdir() };
+  fs.mkdirSync(runner.runnerDir(ctx), { recursive: true });
+  fs.writeFileSync(path.join(runner.runnerDir(ctx), 'jobs'), ''); // a file where the folder of the records belongs
+  const from = Date.now();
+  assert.throws(() => runner._updateJob(ctx, ID, countUp), { code: 'ENOTDIR' });
+  assert.ok(Date.now() - from < 6000, 'it did not wait for a lock nobody holds');
+});
+
+test('FAB-5248: one poll of a lock that stays empty makes few tries', function () {
+  const file = path.join(tmpdir(), 'x.lock');
+  fs.writeFileSync(file, '');
+  const link = fs.linkSync;
+  let tries = 0;
+  fs.linkSync = function (from, to) {
+    if (to === file) tries++;
+    return link(from, to);
+  };
+  try {
+    assert.deepStrictEqual(
+      lockfile.claimLockFile(file, '{}', () => true, 2),
+      { acquired: false, holder: null },
+    );
+  } finally {
+    fs.linkSync = link;
+  }
+  assert.strictEqual(tries, 2);
 });
 
 test('FAB-5248: runners before and after this change exclude each other', async function () {

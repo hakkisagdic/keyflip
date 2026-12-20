@@ -44,11 +44,11 @@ function parseLock(raw) {
 // Take the lock, over a dead one if need be. `isLive(cur)` judges the parsed text of a lock in the way; text that
 // is not a JSON object is dead. Of any number of processes that meet one dead lock exactly one gets it.
 // -> { acquired: true } | { acquired: false, holder } (holder null: the lock could not be read or removed, or
-// another process is at work on it). Throws when the lock cannot be created for another reason than its name.
-function claimLockFile(file, text, isLive) {
+// another process is at work on it, or `turns` ran out). Throws when the lock cannot be created for another reason than its name.
+function claimLockFile(file, text, isLive, turns = TURNS) {
   // Another turn means that a lock went away in between. The bound only guards against a name that is taken but
   // never readable, such as a dangling link.
-  for (let turn = 0; turn < TURNS; turn++) {
+  for (let turn = 0; turn < turns; turn++) {
     if (createLockFile(file, text)) return { acquired: true };
     try {
       const raw = readRaw(file);
