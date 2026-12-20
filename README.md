@@ -1643,7 +1643,8 @@ keyflip mcp --http --port 8797 --public-url https://<your-host>
 # tunnel/proxy: https://<your-host>/  ->  http://127.0.0.1:8797/
 # connector URL: https://<your-host>/mcp
 keyflip mcp token new --name laptop                  # static bearer token for a CLI client (shown once)
-keyflip mcp token list | keyflip mcp token revoke <id>
+keyflip mcp token list
+keyflip mcp token revoke <id>
 ```
 
 By default (`--tools readonly`) only read-only tools are exposed, minus a denylist of read-only tools that

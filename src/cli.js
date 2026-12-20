@@ -4804,7 +4804,9 @@ function cmdMcpToken(ctx, args) {
     });
     return;
   }
-  if (!_mcpauth.revokeStaticToken(ctx, args.id)) return fail('no static token with id ' + args.id);
+  // Only a well-formed id is repeated: the word can be the token itself.
+  if (!_mcpauth.revokeStaticToken(ctx, args.id))
+    return fail('no static token with ' + (/^[0-9a-f]{8}$/.test(args.id) ? 'id ' + args.id : 'that id'));
   logmod.log('mcp-http static token revoked id=' + args.id);
   if (JSON_MODE) return jsonOut({ revoked: args.id });
   print(style.ok('✅') + ' revoked ' + args.id);

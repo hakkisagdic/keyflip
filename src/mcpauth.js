@@ -98,6 +98,9 @@ function saveAuth(ctx, a) {
 // decode to no bytes at all ('==='), and scrypt asked for zero bytes "matches" it for every password.
 function storedHash(p) {
   if (!p || typeof p.salt !== 'string' || !p.salt || typeof p.hash !== 'string') return null;
+  // scrypt throws on parameters outside these
+  if (![p.N, p.r, p.p].every((n) => Number.isSafeInteger(n) && n > 0) || p.N < 2 || !Number.isInteger(Math.log2(p.N)))
+    return null;
   const want = Buffer.from(p.hash, 'base64');
   return want.length === SCRYPT.keylen ? want : null;
 }

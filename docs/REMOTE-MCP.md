@@ -12,8 +12,10 @@ custom connector) can reach it through a tunnel or reverse proxy you put in fron
 - At most 200 sessions are kept, and one idle for 24 h ends. Past 200 the session used least recently is
   dropped, so a burst of `initialize` calls cannot push out a session that is in use.
 - Calls run one at a time, in order, across all sessions (as on stdio: tools change the same accounts and
-  config). A call that has not finished after 5 minutes is answered with an error and the next call runs;
-  the slow call may still finish on the server. One hung call cannot block the endpoint.
+  config). A call that has not finished after 5 minutes is answered with an error and may still finish on the
+  server. Until it has, read-only tools keep working and a call that may change accounts or config is refused
+  at once with the error `-32000` (`not run: ...`), so two changes never overlap. Restart the server when a
+  call never ends.
 - The JSON-RPC dispatch is the same function the stdio server uses, so answers are identical.
 - It listens on `127.0.0.1` only. A request whose `Host` is not an allowed host, or whose `Origin` (when
   sent) is not an allowed origin, is refused with 403 (DNS-rebinding guard).
@@ -39,9 +41,10 @@ keyflip is its own single-user OAuth 2.1 authorization server:
 - Changing the password (`keyflip mcp passwd`) ends every OAuth login made with the old one.
 - Wrong passwords back off per source: 5 free tries, then a wait of 30 s that doubles with every further
   failure, up to 1 h. A source that waits is refused with 429 even when it types the right password;
-  every other source is not affected, and a correct password clears the source's count. After 20 failures
-  from any sources within 15 minutes every attempt is also slowed (1 s per failure above 19, at most 5 s)
-  but not locked out: a lock that wrong passwords can set would let an attacker keep the owner out.
+  every other source is not affected, and a correct password clears the source's count. The 20th
+  wrong password from any sources within 15 minutes, and every attempt after it, is also slowed (1 s, then
+  1 s more per further failure, at most 5 s) but not locked out: a lock that wrong passwords can set would
+  let an attacker keep the owner out.
   Every attempt is counted before the password is checked, and at most 2 password checks run at once; the
   others wait. At most 50 attempts wait at the same time (delayed or queued); one more is refused with 429
   and `Retry-After`, and is not counted as a failure, because its password was never checked.

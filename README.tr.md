@@ -1650,7 +1650,8 @@ keyflip mcp --http --port 8797 --public-url https://<sunucunuz>
 # tünel/vekil: https://<sunucunuz>/  ->  http://127.0.0.1:8797/
 # bağlayıcı adresi: https://<sunucunuz>/mcp
 keyflip mcp token new --name laptop                  # komut satırı istemcisi için sabit belirteç (bir kez gösterilir)
-keyflip mcp token list | keyflip mcp token revoke <id>
+keyflip mcp token list
+keyflip mcp token revoke <id>
 ```
 
 Varsayılan (`--tools readonly`) yalnız salt okunur araçları açar; kimlik bilgisine dokunan, çağıranın

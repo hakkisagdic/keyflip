@@ -1556,7 +1556,7 @@ test('mcp-http: a CR or LF in a tool name cannot add a line to the audit log', a
   try {
     const tok = _mcpauth.newStaticToken(ctx, 'FAKE-cli').token;
     const sid = (await mcpInit(srv, tok)).headers['mcp-session-id'];
-    const name = 'keyflip_nope\r\n2026-01-01T00:00:00.000Z FAKE-injected line';
+    const name = 'keyflip_nope\r\n2026-01-01T00:00:00.000Z FAKE-injected line\u0085end';
     const r = await mcpCall(srv, tok, sid, {
       jsonrpc: '2.0',
       id: 2,
@@ -1569,7 +1569,7 @@ test('mcp-http: a CR or LF in a tool name cannot add a line to the audit log', a
       assert.ok(line.indexOf('2026-01-01T00:00:00.000Z FAKE-injected') !== 0, 'an injected line: ' + line);
       assert.ok(line.indexOf(' ') === -1 && line.indexOf('\r') === -1, 'a raw separator in: ' + line);
     });
-    assert.match(log, /tool=keyflip_nope\\u000d\\u000a2026-01-01T00:00:00\.000Z FAKE-injected\\u2028line/);
+    assert.match(log, /tool=keyflip_nope\\u000d\\u000a2026-01-01T00:00:00\.000Z FAKE-injected\\u2028line\\u0085end/);
   } finally {
     await srv.close();
     logmod.init(null, false);
@@ -1607,6 +1607,110 @@ test('mcp-http: one hung tools/call times out and does not block the next call',
     assert.ok(Date.now() - t0 < 10000, 'the endpoint was not blocked');
   } finally {
     await srv.close();
+  }
+});
+
+test('mcp-http: while a timed-out change still runs no other change starts, and reads go on', async function () {
+  const ctx = mkctx();
+  const started = [];
+  const release = {};
+  const srv = await startServer(ctx, {
+    callTimeoutMs: 300,
+    handleEnvelope: function (c, parsed, o) {
+      const m = Array.isArray(parsed) ? parsed[0] : parsed;
+      if (!m || m.method !== 'tools/call') return _mcp.handleEnvelope(c, parsed, o);
+      const name = m.params.name;
+      started.push(name + '#' + m.id);
+      const answer = { jsonrpc: '2.0', id: m.id, result: { content: [] } };
+      if (m.params.arguments.hang !== true) return Promise.resolve(answer);
+      return new Promise(function (resolve, reject) {
+        release[m.id] = { resolve: () => resolve(answer), reject: () => reject(new Error('FAKE late failure')) };
+      });
+    },
+  });
+  try {
+    const tok = _mcpauth.newStaticToken(ctx, 'FAKE-cli').token;
+    const sid = (await mcpInit(srv, tok)).headers['mcp-session-id'];
+    const msg = (id, name, hang) => ({
+      jsonrpc: '2.0',
+      id: id,
+      method: 'tools/call',
+      params: { name: name, arguments: { hang: hang === true } },
+    });
+    const send = (body) => mcpCall(srv, tok, sid, body);
+    const refused = (r, id) => {
+      assert.strictEqual(r.status, 200, r.text);
+      assert.strictEqual(r.json.id, id);
+      assert.strictEqual(r.json.error && r.json.error.code, -32000, r.text);
+      assert.match(r.json.error.message, /^not run: .*still running/);
+    };
+    const runs = async (body) => assert.ok((await send(body)).json.result, 'answered: ' + JSON.stringify(body));
+
+    for (const end of ['resolve', 'reject']) {
+      started.length = 0;
+      const queued = [send(msg(2, 'keyflip_switch', true)), send(msg(3, 'keyflip_next'))];
+      assert.match((await queued[0]).json.error.message, /did not finish within/);
+      refused(await queued[1], 3); // it was waiting in the queue when the first one ran out of time
+      refused(await send(msg(4, 'FAKE-unknown-tool')), 4); // an unknown tool counts as a change
+      const batch = await send([msg(5, 'keyflip_status'), msg(6, 'keyflip_next'), { jsonrpc: '2.0', method: 'x' }]);
+      assert.deepStrictEqual(
+        batch.json.map((x) => [x.id, x.error.code]),
+        [
+          [5, -32000],
+          [6, -32000],
+        ],
+      );
+      const silent = await send({
+        jsonrpc: '2.0',
+        method: 'tools/call',
+        params: { name: 'keyflip_next', arguments: {} },
+      });
+      assert.strictEqual(silent.status, 202, 'a message without an id gets no answer: ' + silent.text);
+      await runs({ jsonrpc: '2.0', id: 7, method: 'ping' });
+      await runs(msg(8, 'keyflip_status'));
+      assert.deepStrictEqual(started, ['keyflip_switch#2', 'keyflip_status#8'], 'nothing else started');
+      release[2][end]();
+      await runs(msg(9, 'keyflip_next'));
+    }
+
+    // A read that hangs changes nothing, so it holds nobody up.
+    assert.match((await send(msg(10, 'keyflip_status', true))).json.error.message, /did not finish within/);
+    await runs(msg(11, 'keyflip_next'));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcp-http: --public-url takes http only for loopback, and no other scheme', async function () {
+  for (const url of ['ftp://127.0.0.1', 'file://localhost/x', 'ws://[::1]:9', 'http://kf.example.test']) {
+    // A server that starts all the same is closed, or it would keep the test process alive.
+    const refusal = startServer(mkctx(), { publicUrl: url }).then((open) => open.close());
+    await assert.rejects(refusal, /must be https/, url);
+  }
+  const srv = await startServer(mkctx(), { allowHosts: ['[::1]:8443', '[::1]'] });
+  try {
+    for (const [host, status] of [
+      ['[::1]:8443', 200],
+      ['[::1]:443', 200],
+      ['[::1]:8443:443', 403],
+    ]) {
+      const r = await req(srv, 'GET', '/.well-known/oauth-protected-resource', { headers: { Host: host } });
+      assert.strictEqual(r.status, status, host + ' ' + r.text);
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mcpauth: a stored password with unusable scrypt numbers counts as no password', async function () {
+  for (const bad of [{ N: 0 }, { N: 3 }, { N: 1 }, { N: '131072' }, { r: -1 }, { p: 1.5 }, { p: null }]) {
+    const ctx = mkctx();
+    _mcpauth.setPassword(ctx, PASSWORD);
+    const a = JSON.parse(fs.readFileSync(_mcpauth.authPath(ctx), 'utf8'));
+    Object.assign(a.password, bad);
+    fs.writeFileSync(_mcpauth.authPath(ctx), JSON.stringify(a));
+    assert.strictEqual(_mcpauth.hasPassword(ctx), false, JSON.stringify(bad));
+    assert.strictEqual(await _mcpauth.verifyPassword(ctx, PASSWORD), false, JSON.stringify(bad));
   }
 });
 
@@ -1806,6 +1910,20 @@ test('mcp args: a word in the wrong place is not printed back (it can be a passw
   const [r] = await runAll(mkctx(), [['mcp', 'passwd', 'FAKE-typed-password']]);
   assert.strictEqual(r.status, 2);
   assert.ok(r.stderr.indexOf('FAKE-typed-password') === -1, r.stderr);
+});
+
+test('mcp args: token revoke repeats a well-formed id only (the word can be the token itself)', async function () {
+  const ctx = mkctx();
+  const token = _mcpauth.newStaticToken(ctx, 'FAKE-old').token;
+  const [pasted, unknown] = await runAll(ctx, [
+    ['mcp', 'token', 'revoke', token],
+    ['mcp', 'token', 'revoke', '0123abcd'],
+  ]);
+  assert.notStrictEqual(pasted.status, 0);
+  assert.ok((pasted.stdout + pasted.stderr).indexOf(token) === -1, 'the token was printed');
+  assert.match(pasted.stderr, /no static token with that id/);
+  assert.match(unknown.stderr, /no static token with id 0123abcd/);
+  assert.strictEqual(_mcpauth.listStaticTokens(ctx).length, 1, 'nothing was revoked');
 });
 
 test('mcp args: every form in use still works, with the global flags anywhere', async function () {

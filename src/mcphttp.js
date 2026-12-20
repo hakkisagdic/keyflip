@@ -23,6 +23,7 @@ import crypto from 'crypto';
 import net from 'net';
 import * as mcp from './mcp.js';
 import * as mcpauth from './mcpauth.js';
+import * as mcpexpose from './mcpexpose.js';
 import * as logmod from './log.js';
 import * as _mcpstale from './mcpstale.js';
 import * as _config from './config.js';
@@ -135,17 +136,18 @@ function createGuard(now) {
 // never start a line of its own in keyflip.log.
 function logField(v, max) {
   // eslint-disable-next-line no-control-regex
-  const s = String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, function (c) {
+  const s = String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, function (c) {
     return '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4);
   });
   return max && s.length > max ? s.slice(0, max) : s;
 }
 
-// -> the promise, or a rejection after ms when it has not settled by then
-function withTimeout(p, ms) {
+// -> the promise, or a rejection after ms when it has not settled by then; onLate() runs right before that rejection
+function withTimeout(p, ms, onLate) {
   let timer;
   const limit = new Promise(function (resolve, reject) {
     timer = setTimeout(function () {
+      onLate();
       reject(
         new Error(
           'the call did not finish within ' + Math.round(ms / 1000) + ' s; it may still be running on the server',
@@ -349,6 +351,12 @@ function start(ctx, opts) {
   };
   let chain = Promise.resolve();
   const callTimeoutMs = opts.callTimeoutMs > 0 ? opts.callTimeoutMs : CALL_TIMEOUT_MS;
+  const readOnlyTools = new Set(
+    mcp.TOOLS.filter(mcpexpose.isReadOnly).map(function (t) {
+      return t.name;
+    }),
+  );
+  let overdue = 0; // calls that may change state, were answered with a timeout and still run
   const handleEnvelope = typeof opts.handleEnvelope === 'function' ? opts.handleEnvelope : mcp.handleEnvelope;
   const cfg = { baseUrl: null, resource: null, hosts: new Set(), origins: new Set() };
 
@@ -376,7 +384,8 @@ function start(ctx, opts) {
     if (opts.publicUrl != null) {
       if (!String(opts.publicUrl).trim()) throw new Error('--public-url must not be empty');
       pub = new URL(opts.publicUrl);
-      if (pub.protocol !== 'https:' && !isLoopback(pub.hostname) && pub.hostname !== 'localhost')
+      const local = isLoopback(pub.hostname) || pub.hostname === 'localhost';
+      if (pub.protocol !== 'https:' && !(pub.protocol === 'http:' && local))
         throw new Error('--public-url must be https');
     }
     const extra = (opts.allowHosts || []).slice();
@@ -388,7 +397,7 @@ function start(ctx, opts) {
     extra.forEach(function (h) {
       allow(cfg.hosts, h, 'host');
       const host = h.toLowerCase();
-      if (host.indexOf(':') === -1 || host[0] === '[') cfg.hosts.add(host + ':443');
+      if (host.indexOf(':') === -1 || host.endsWith(']')) cfg.hosts.add(host + ':443');
       allow(cfg.origins, 'https://' + host.replace(/:443$/, ''), 'origin');
     });
     (opts.allowOrigins || []).forEach(function (o) {
@@ -654,6 +663,27 @@ function start(ctx, opts) {
     while (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
   }
 
+  // A tools/call of anything but a known read-only tool.
+  function mayChangeState(m) {
+    return !!m && m.method === 'tools/call' && !readOnlyTools.has(m.params && m.params.name);
+  }
+
+  // The answer to calls that have to wait for an overdue one: an error for every message that has an id.
+  function busyAnswer(parsed) {
+    const errors = (Array.isArray(parsed) ? parsed : [parsed])
+      .filter(function (m) {
+        return m && m.id !== undefined;
+      })
+      .map(function (m) {
+        const message =
+          'not run: an earlier call that ran out of time is still running on the server; try again when it has ' +
+          'finished, or restart the server if it hangs';
+        return { jsonrpc: '2.0', id: m.id, error: { code: -32000, message: message } };
+      });
+    if (!errors.length) return null;
+    return Array.isArray(parsed) ? errors : errors[0];
+  }
+
   async function mcpPost(req, res, principal) {
     const pv = req.headers['mcp-protocol-version'];
     if (pv && mcp.SUPPORTED_VERSIONS.indexOf(String(pv)) === -1)
@@ -713,15 +743,23 @@ function start(ctx, opts) {
       }
     });
     // Same strict ordering as stdio: this server mutates machine state. One global chain on purpose (calls
-    // of different sessions touch the same accounts and config); a call that outlives callTimeoutMs is
-    // answered with an error and releases the chain, so one hung tools/call cannot block every client.
+    // of different sessions touch the same accounts and config). A call that outlives callTimeoutMs is
+    // answered with an error and releases the chain, so one hung tools/call cannot block every client. It
+    // cannot be cancelled, so while it runs no other call that may change state starts next to it.
+    const changes = msgs.some(mayChangeState);
     const run = chain.then(function () {
-      return withTimeout(
-        Promise.resolve().then(function () {
-          return handleEnvelope(ctx, parsed, callOpts);
-        }),
-        callTimeoutMs,
-      );
+      if (changes && overdue > 0) return busyAnswer(parsed);
+      const call = Promise.resolve().then(function () {
+        return handleEnvelope(ctx, parsed, callOpts);
+      });
+      return withTimeout(call, callTimeoutMs, function () {
+        if (!changes) return;
+        const settled = function () {
+          overdue--;
+        };
+        overdue++;
+        call.then(settled, settled);
+      });
     });
     chain = run.catch(function () {});
     let result;
