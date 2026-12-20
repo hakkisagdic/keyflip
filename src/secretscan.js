@@ -300,18 +300,23 @@ function pemPrefixEnd(s, seen) {
     const at = own + seen.file.length;
     if (s[at] === ':' || s[at] === '-') return open(skip(PEM_LINE_NO_RE, at + 1));
   }
-  const dashed =
-    matchAt(PEM_DASHED_RE, s, own) || matchAt(PEM_FIELD_DASH_RE, s, own) || matchAt(PEM_FILE_DASH_RE, s, own);
-  if (dashed && bodyAt(open(own + dashed[0].length))) {
+  // A file name can hold `-12-` itself, so the first form that is followed by body counts, not the first that matches.
+  for (const re of [PEM_DASHED_RE, PEM_FIELD_DASH_RE, PEM_FILE_DASH_RE]) {
+    const dashed = matchAt(re, s, own);
+    const at = dashed ? open(own + dashed[0].length) : 0;
+    if (!dashed || !bodyAt(at)) continue;
     if (seen) seen.file = dashed[1];
-    return open(own + dashed[0].length);
+    return at;
   }
   const numbered = skip(PEM_LINE_NO_RE, own);
   if (numbered > own) return open(numbered);
   const file = skip(PEM_FILE_RE, own);
   if (file > own) {
     const line = skip(PEM_LINE_NO_RE, file);
-    if (line > file) return open(line);
+    if (line > file) {
+      if (seen) seen.file = s.slice(own, file - 1);
+      return open(line);
+    }
   }
   const named = skip(PEM_NAME_RE, first);
   if (named > first) {
@@ -746,20 +751,25 @@ function hasBase64BodyRun(text) {
   if (PEM_SPACED_RUN_RE.test(s)) return true;
   let run = 0;
   let real = false; // the run holds a line that is not masked
+  const seen = { file: '' };
   for (const sg of pemSegments(s)) {
     const seg = s.slice(sg.start, sg.end);
     // A body line can be masked already, as the value of a word at the end of the line before it (`...key` and `> `). It
     // counts, or the lines around it would pass as two short runs.
     if (seg.includes(SECRET_MARKER)) {
-      if (real && run >= 2 && seg.startsWith(SECRET_MARKER, pemPrefixEnd(seg))) return true;
-      const whole = pemClassify(seg.split(SECRET_MARKER).join('')) !== null;
+      // Read with a letter in the marker's place, and as a field of an object when it is written so (`"key": "`).
+      const line = seg.split(SECRET_MARKER).join('A');
+      const field = { file: seen.file, keyed: true };
+      if (real && run >= 2 && seg.startsWith(SECRET_MARKER, pemPrefixEnd(line, field))) return true;
+      const whole = pemClassify(line, field) !== null;
       if (whole || seg.endsWith(SECRET_MARKER)) {
         run = whole ? run + 1 : 1;
         real = whole && real;
+        if (real && run >= 3) return true;
         continue;
       }
     }
-    const c = pemClassify(seg);
+    const c = pemClassify(seg, seen);
     if (c && !c.piece) continue; // an empty or decoration-only segment does not break the run
     if (run === 0) real = false;
     if (c && c.full) {
@@ -773,7 +783,7 @@ function hasBase64BodyRun(text) {
       run = 0;
       continue;
     }
-    const at = pemPrefixEnd(seg);
+    const at = pemPrefixEnd(seg, seen);
     const head = matchAt(PEM_FIRST_RUN_RE, seg, at);
     if (head && real && run >= 2 && isBodyLineLength(pemRunLength(head[1]), pemEatenMarks(seg, at))) return true;
     const tail = PEM_FINAL_RUN_RE.exec(seg.slice(-160));

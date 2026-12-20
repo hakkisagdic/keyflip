@@ -218,7 +218,7 @@ function resolve(matches) {
       const merged = Object.assign({}, last, { end: m.end, label: m.label === 'secret' ? 'secret' : last.label });
       if (typeof last.match === 'string' && typeof m.match === 'string') {
         merged.match = last.match + m.match.slice(last.end - m.start);
-      }
+      } else delete merged.match;
       kept[kept.length - 1] = merged;
     }
   }
@@ -422,6 +422,7 @@ export {
   DEFAULT_CATEGORIES,
   detect,
   scrub,
+  resolve,
   redactString,
   embedMarker,
   customTerms,

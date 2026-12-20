@@ -339,3 +339,20 @@ test('an email and a phone number side by side stay two redactions', function ()
     assert.deepStrictEqual({ ...r.counts }, { email: 1, phone: 1 });
   }
 });
+
+test('a merged span has no match when one of its spans has none', function () {
+  const seen = [];
+  const span = (start, end, match) => ({ start, end, label: 'a', ...(match === undefined ? {} : { match }) });
+  const s = '0123456789';
+  for (const [one, two, want] of [
+    [span(1, 5, '1234'), span(3, 8, '34567'), '1234567'],
+    [span(1, 5, '1234'), span(3, 8), undefined],
+    [span(1, 5), span(3, 8, '34567'), undefined],
+  ]) {
+    const [merged] = pii.resolve([one, two]);
+    assert.deepStrictEqual([merged.start, merged.end, merged.match], [1, 8, want]);
+    assert.strictEqual('match' in merged, want !== undefined);
+    seen.push(pii.redactString(s, [one, two]));
+  }
+  assert.deepStrictEqual(new Set(seen), new Set(['0[REDACTED:a]89']));
+});

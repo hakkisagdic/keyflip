@@ -661,7 +661,14 @@ test('a rule of dashes is no cut header: the line next to it stays', () => {
 
 // ---- found by the seventh reading -----------------------------------------------------------------
 
-const b64Line = () => crypto.randomBytes(48).toString('base64');
+// A full body line with a digit and both cases in it: a line of letters only (about one in 600,000) is no value for the
+// assignment rule, as in gitleaks.
+const b64Line = () => {
+  for (;;) {
+    const l = crypto.randomBytes(48).toString('base64');
+    if ([/[a-z]/, /[A-Z]/, /[0-9]/].every((re) => re.test(l))) return l;
+  }
+};
 
 test('an encrypted key cut after its body keeps no body line, however its lines are decorated', () => {
   const each = (f) => (l) => l.map(f).join('\n');
@@ -971,7 +978,7 @@ test('middle chunk: a body line masked for the word before it still counts as a 
         const lines = [b64Line(), b64Line(), b64Line()];
         lines[at] = lines[at].slice(0, 64 - word.length) + word;
         const o = convindex.embedInput(form(lines), { remote: true }, { embedMaskPii: 'off' });
-        assert.ok(o.text.includes(MARK), 'the line after the word is masked');
+        assert.ok(o.text.includes(MARK), 'the line after the word is masked: ' + [name, word, at].join(' '));
         assert.strictEqual(o.clean, false, name + ' ' + word + ' ' + at);
       }
   // Markers alone, and markers among other text, are clean.
@@ -989,4 +996,63 @@ test('a key flattened to one line and cut inside its END header keeps no short l
   }
   const t = 'ABCDefghij ' + b64Line() + ' ' + pem('END'); // the rest of a line without a digit, at a chunk start
   assert.strictEqual(secretscan.maskSecrets(t).text, MARK);
+});
+
+// ---- found by the second reading of round 9 --------------------------------------------------------
+
+// A vendor prefix in a body line: that rule masks the line from there, before the body walk sees it.
+const vendorPiece = (n) => ['AI', 'za'].join('') + crypto.randomBytes(40).toString('hex').slice(0, n);
+const remoteEmbed = (t) => convindex.embedInput(t, { remote: true }, { embedMaskPii: 'off' });
+
+test('grep -A: a file name with -digits- in it is read whole, below a header and in a middle chunk', () => {
+  for (const file of ['fab-4806-key.pem', '2026-12-20-key.pem', 'a-1-b-2-c.pem']) {
+    const lines = [b64Line(), b64Line(), b64Line()];
+    const t = lines.map((l) => file + '-' + l).join('\n');
+    assert.deepStrictEqual(survivors(maskEmbed(pem('BEGIN') + '\n' + t).text, lines), [], file);
+    assert.strictEqual(remoteEmbed(t).clean, false, file);
+  }
+});
+
+test('middle chunk: a third body line masked from a vendor prefix on counts', () => {
+  const o = remoteEmbed([b64Line(), b64Line(), 'MIIE' + vendorPiece(56)].join('\n'));
+  assert.ok(o.text.endsWith('MIIE' + MARK));
+  assert.strictEqual(o.clean, false);
+});
+
+test('middle chunk: a masked line counts behind a grep prefix and as the field of an object', () => {
+  const [a, b] = [b64Line(), b64Line()];
+  for (const pre of [
+    (n) => 'conf/a.pem-' + n + '-',
+    () => 'conf/a.pem-',
+    () => 'conf/a.pem:',
+    (n) => 'conf/a.pem:' + n + ':',
+  ])
+    for (const at of [0, 1, 2]) {
+      const lines = [a, b];
+      lines.splice(at, 0, vendorPiece(60));
+      const t = lines.map((l, i) => pre(i + 11) + l).join('\n');
+      const o = remoteEmbed(t);
+      assert.ok(o.text.includes(MARK));
+      assert.strictEqual(o.clean, false, pre(11) + ' ' + at);
+    }
+  for (const names of [
+    ['key', 'k2', 'k3'],
+    ['k1', 'key', 'k3'],
+    ['k1', 'k2', 'key'],
+  ]) {
+    const o = Object.fromEntries(names.map((n) => [n, b64Line()]));
+    for (const t of [json(o), JSON.stringify(o, null, 2), json({ a: json(o) })]) {
+      const r = remoteEmbed(t);
+      assert.ok(r.text.includes(MARK));
+      assert.strictEqual(r.clean, false, names.join(' '));
+    }
+  }
+});
+
+test('grep -n -A: the file name of a file:N: line is known on the file-N- lines after it', () => {
+  for (const last of ['Qg' + '==', paddedLine()]) {
+    const line = b64Line();
+    const t = pem('BEGIN') + '\nconf/a.pem:2:' + line + '\nconf/a.pem-3-' + last;
+    assert.strictEqual(secretscan.maskSecrets(t).text, MARK);
+  }
 });
