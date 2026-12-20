@@ -19775,6 +19775,16 @@ async function cmdChatGPT(ctx, rest) {
             ' — run `keyflip chatgpt refresh`' +
             (st.live.hasRefreshToken ? '.' : ' (or sign in again).'),
         );
+    } else if (st.liveMissing && st.suggest) {
+      print('  live  ' + style.warn('missing') + ' — live login file is gone (' + st.path + ')');
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' newest saved copy is ' +
+          style.bold(st.suggest) +
+          ' — restore with: ' +
+          style.bold('keyflip chatgpt switch ' + st.suggest),
+      );
     } else {
       print('  live  ' + style.dim('not signed in') + (st.error ? '  ' + style.warn(st.error) : ''));
     }
@@ -19786,6 +19796,7 @@ async function cmdChatGPT(ctx, rest) {
       print('\nSaved accounts (' + st.accounts.length + '):');
       st.accounts.forEach(function (a, i) {
         const active = st.live && a.email && st.live.email && a.email === st.live.email;
+        const ageText = a.ageDays != null ? '  ' + style.dim('age ' + a.ageDays + 'd') : '';
         print(
           '  ' +
             (active ? style.ok('*') : ' ') +
@@ -19795,10 +19806,20 @@ async function cmdChatGPT(ctx, rest) {
             style.bold(a.slug) +
             (a.email ? '  ' + a.email : '') +
             (a.plan ? '  ' + style.dim(a.plan) : '') +
+            ageText +
             '  ' +
             style.dim('expires in ' + codexLeft(a.expiresAt)) +
             (a.needsRefresh ? '  ' + style.warn('refresh due') : ''),
         );
+        if (a.maybeStale) {
+          print(
+            '      ' +
+              style.warn('⚠') +
+              " the saved copy's refresh token may be old" +
+              (a.staleReason ? ' (' + a.staleReason + ')' : '') +
+              ', capture again while this account is live (`keyflip chatgpt capture`).',
+          );
+        }
       });
     }
     jsonOut(Object.assign({ surface: 'codex' }, st));
@@ -19811,6 +19832,7 @@ async function cmdChatGPT(ctx, rest) {
     else {
       print('Saved ChatGPT/Codex accounts (' + accounts.length + '):');
       accounts.forEach(function (a, i) {
+        const ageText = a.ageDays != null ? '  ' + style.dim('age ' + a.ageDays + 'd') : '';
         print(
           '  ' +
             (i + 1) +
@@ -19819,9 +19841,19 @@ async function cmdChatGPT(ctx, rest) {
             '  ' +
             (a.email || style.dim('(email unknown)')) +
             (a.plan ? '  ' + a.plan : '') +
+            ageText +
             '  ' +
             style.dim('expires in ' + codexLeft(a.expiresAt)),
         );
+        if (a.maybeStale) {
+          print(
+            '      ' +
+              style.warn('⚠') +
+              " the saved copy's refresh token may be old" +
+              (a.staleReason ? ' (' + a.staleReason + ')' : '') +
+              ', capture again while this account is live (`keyflip chatgpt capture`).',
+          );
+        }
       });
     }
     jsonOut({ accounts: accounts });
