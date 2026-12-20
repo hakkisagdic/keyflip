@@ -27,6 +27,7 @@ import * as _images from './convimages.js';
 import * as _fsutil from './fsutil.js';
 import * as _convmask from './convmask.js';
 import * as _lockfile from './lockfile.js';
+import { wellFormed } from './embed.js';
 import { pidAlive } from './pid.js';
 
 const ROOT = 'image-vectors';
@@ -1526,7 +1527,7 @@ async function embedQuery(ctx, opts, query) {
   const ans = await requestWithRetries(
     post,
     opts.url,
-    { model: opts.model, input: [String(query)], instruction: SEARCH_INSTRUCTION },
+    { model: opts.model, input: [wellFormed(String(query))], instruction: SEARCH_INSTRUCTION },
     { retries: opts.retries, timeoutMs: opts.timeoutMs, sleep: opts.sleep, isStopped: opts.isStopped },
   );
   if (!ans.ok) {

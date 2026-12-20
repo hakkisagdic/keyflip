@@ -303,7 +303,11 @@ test('backups: backups taken inside one clock tick each keep their own file, non
   }
   const list = cc.listBackups(ctx);
   assert.strictEqual(list.length, 3, 'three backups, though the clock did not move');
-  assert.deepStrictEqual(list.map((b) => b.userName), ['gamma', 'beta', 'alpha'], 'newest first');
+  assert.deepStrictEqual(
+    list.map((b) => b.userName),
+    ['gamma', 'beta', 'alpha'],
+    'newest first',
+  );
 });
 
 test('backups: a name another writer already claimed is never overwritten, even on a stale view of the folder', function () {
@@ -341,7 +345,11 @@ test('backups: a clock that goes back never makes a new backup look older than a
   writeLive(ctx, authFor('beta'));
   cc.backupLive(ctx, cc.readAuth(cc.authPath(ctx)), { now: () => '2026-01-01T00:00:05.000Z' });
   const list = cc.listBackups(ctx);
-  assert.deepStrictEqual(list.map((b) => b.userName), ['beta', 'alpha'], 'the later backup is listed first');
+  assert.deepStrictEqual(
+    list.map((b) => b.userName),
+    ['beta', 'alpha'],
+    'the later backup is listed first',
+  );
   assert.ok(list[0].file > list[1].file, 'and its name sorts after the older one');
 });
 
@@ -352,7 +360,12 @@ test('backups: names from older versions with a numeric suffix order after their
   const dir = path.dirname(seed);
   fs.rmSync(seed);
   const base = '2026-01-01T00-00-00-000Z';
-  const names = [base + '-auth.json', base + '-002-auth.json', base + '-001-auth.json', '2025-12-31T23-59-59-999Z-auth.json'];
+  const names = [
+    base + '-auth.json',
+    base + '-002-auth.json',
+    base + '-001-auth.json',
+    '2025-12-31T23-59-59-999Z-auth.json',
+  ];
   names.forEach(function (n) {
     fs.writeFileSync(path.join(dir, n), JSON.stringify(authFor('x')), { mode: 0o600 });
   });
@@ -360,6 +373,88 @@ test('backups: names from older versions with a numeric suffix order after their
     cc.listBackups(ctx).map((b) => b.file),
     [base + '-002-auth.json', base + '-001-auth.json', base + '-auth.json', '2025-12-31T23-59-59-999Z-auth.json'],
   );
+});
+
+test('backups: a write cut short leaves no -auth.json entry, only an error', function () {
+  const ctx = ctxFor();
+  const frozen = { now: () => '2026-01-01T00:00:00.000Z' };
+  writeLive(ctx, authFor('alpha'));
+  const live = cc.readAuth(cc.authPath(ctx));
+  const dir = path.join(ctx.configDir, 'surfaces', 'command-code', '.backups');
+
+  const realOpen = fs.openSync;
+  const realWriteSync = fs.writeSync;
+  let tmpFd = null;
+  let hit = false;
+  fs.openSync = function (p) {
+    const fd = realOpen.apply(fs, arguments);
+    if (tmpFd === null && typeof p === 'string' && p.endsWith('.tmp')) tmpFd = fd;
+    return fd;
+  };
+  fs.writeSync = function (fd, buf, offset, length) {
+    if (!hit && tmpFd !== null && fd === tmpFd) {
+      hit = true;
+      const start = offset || 0;
+      const end = start + Math.min(10, length === undefined ? buf.length : length);
+      const partial = buf.slice ? buf.slice(start, end) : String(buf).slice(start, end);
+      realWriteSync(fd, partial, 0, partial.length);
+      throw new Error('simulated cut write');
+    }
+    return realWriteSync.apply(fs, arguments);
+  };
+  try {
+    assert.throws(() => cc.backupLive(ctx, live, frozen), /simulated cut write/);
+  } finally {
+    fs.openSync = realOpen;
+    fs.writeSync = realWriteSync;
+  }
+  assert.ok(hit, 'the cut write was simulated');
+  assert.deepStrictEqual(cc.listBackups(ctx), []);
+  const names = fs.readdirSync(dir);
+  assert.strictEqual(
+    names.filter((n) => /-auth\.json$/.test(n)).length,
+    0,
+    'no file matching -auth.json$ after a cut write: ' + names.join(', '),
+  );
+  assert.strictEqual(
+    names.filter((n) => n.endsWith('.tmp')).length,
+    0,
+    'no leftover temporary file after a cut write: ' + names.join(', '),
+  );
+});
+
+test('backups: stray temporary files are ignored by listing, rotation and naming', function () {
+  const ctx = ctxFor();
+  const frozen = { now: () => '2026-01-01T00:00:00.000Z' };
+  writeLive(ctx, authFor('alpha'));
+  const first = cc.backupLive(ctx, cc.readAuth(cc.authPath(ctx)), frozen);
+  const dir = path.dirname(first);
+  const stray = path.join(dir, '.2099-01-01T00-00-00-000Z-auth.json.tmp');
+  fs.writeFileSync(stray, 'half a backup', { mode: 0o600 });
+  const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(stray, old, old);
+
+  const made = [first];
+  for (const name of ['beta', 'gamma', 'delta']) {
+    writeLive(ctx, authFor(name));
+    const dest = cc.backupLive(ctx, cc.readAuth(cc.authPath(ctx)), frozen);
+    assert.ok(path.basename(dest).startsWith('2026-01-01T00-00-00-'), 'a stray temp never moves naming');
+    made.push(dest);
+  }
+
+  const list = cc.listBackups(ctx);
+  assert.ok(
+    list.every((b) => !b.file.endsWith('.tmp')),
+    'a temporary file is not listed as a backup',
+  );
+  assert.deepStrictEqual(
+    list.map((b) => b.file),
+    made
+      .slice()
+      .reverse()
+      .map((p) => path.basename(p)),
+  );
+  assert.strictEqual(fs.existsSync(stray), true, 'rotation ignores and keeps a stray temporary file');
 });
 
 test('removeAccount: requires --force and removes only that capture', function () {

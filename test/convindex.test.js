@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import http from 'http';
+import os from 'os';
 import path from 'path';
 import cp from 'child_process';
 import crypto from 'crypto';
@@ -513,8 +514,8 @@ test('embed batches retry a flaky endpoint instead of failing the run', async fu
 });
 
 // `count` one-message conversations. `failWith` gets the number of the distinct source being sent, or 'probe' for any
-// other request, and returns the error message it fails with (null = it embeds).
-async function embedMany(count, failWith, prepare) {
+// other request, and returns the error message it fails with (null = it embeds). `options` go to the embedding build.
+async function embedMany(count, failWith, prepare, options) {
   const ctx = ctxFor();
   for (let n = 1; n <= count; n++) {
     writeClaude(ctx, 'src-' + n, [
@@ -529,6 +530,7 @@ async function embedMany(count, failWith, prepare) {
   const probes = [];
   let calls = 0;
   const report = await convindex.build(ctx, {
+    ...options,
     embed: true,
     sleep: async () => {},
     post: async function (_url, body) {
@@ -610,6 +612,113 @@ test('FAB-5248: one or two bad sources are recorded without a probe', async func
   assert.strictEqual(probes.length, 0);
   assert.strictEqual(report.embedded, 3);
   assert.strictEqual(report.embedding.skipped.length, 2);
+});
+
+// `bad` sources in a row answer http 500, with one good source in front. A hold file appears during the last request of
+// the last bad one (three requests per source), or never.
+async function failThenPause(bad, atEnd, pause) {
+  const hold = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-hold-')), 'hold');
+  let sent = 0;
+  const run = await embedMany(
+    bad + (atEnd ? 1 : 3),
+    (n) => {
+      if (n === 'probe' || n === 1 || n > bad + 1) return null;
+      if (++sent === bad * 3 && pause) fs.writeFileSync(hold, '');
+      return 'embed endpoint returned http 500';
+    },
+    null,
+    { holdFiles: [hold] },
+  );
+  return { ...run, count: bad + (atEnd ? 1 : 3) };
+}
+
+for (const bad of [1, 2, 3]) {
+  for (const atEnd of [false, true]) {
+    for (const pause of [false, true]) {
+      const where = atEnd ? 'at the end of the list' : 'in the middle of the list';
+      test(`FAB-5248: ${bad} failed ${where}, ${pause ? 'then a pause: none is skipped, all stay pending' : 'no pause: skipped and recorded'}`, async function () {
+        const { report, tried, probes, count } = await failThenPause(bad, atEnd, pause);
+        const e = report.embedding;
+        assert.strictEqual(e.errors, bad);
+        assert.strictEqual(e.stoppedOnErrors, undefined);
+        assert.strictEqual(!!e.paused, pause);
+        assert.strictEqual(!!e.holdFile, pause, 'a pause names its hold file');
+        assert.strictEqual(e.skipped ? e.skipped.length : 0, pause ? 0 : bad);
+        assert.strictEqual(probes.length, !pause && bad === 3 ? 1 : 0);
+        assert.strictEqual(tried, pause ? bad + 1 : count, 'a pause ends the run, a failure does not');
+        assert.strictEqual(report.embedded, pause ? 1 : count - bad);
+        assert.strictEqual(e.remainingSources, count - report.embedded);
+      });
+    }
+  }
+}
+
+test('FAB-5248: one failure and a pause inside the next source: the failed source stays pending, not skipped', async function () {
+  const hold = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-hold-')), 'hold');
+  let sent = 0;
+  const { report, calls, tried } = await embedMany(
+    5,
+    () => {
+      if (++sent === 4) fs.writeFileSync(hold, '');
+      return 'embed endpoint returned http 500';
+    },
+    null,
+    { holdFiles: [hold] },
+  );
+  assert.strictEqual(tried, 2);
+  assert.strictEqual(calls, 4, 'no request after the pause');
+  assert.strictEqual(report.embedding.errors, 1);
+  assert.strictEqual(report.embedding.paused, true);
+  assert.strictEqual(report.embedding.skipped, undefined);
+  assert.strictEqual(report.embedding.remainingSources, 5);
+});
+
+test('FAB-5248: a pause during a last source that needs no request: the failed source before it stays pending', async function () {
+  const hold = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-hold-')), 'hold');
+  const { report, calls } = await embedMany(
+    2,
+    () => 'embed endpoint returned http 500',
+    (ctx) => {
+      // The last source has all its vectors in a partial file, so it is finished without a request.
+      const sources = readManifest(ctx).sources;
+      const id = Object.keys(sources).pop();
+      const space = convindex.buildSpaceOf(ctx).hash;
+      const hashes = sources[id].chunkHashes;
+      fs.mkdirSync(convindex.spacePartialDir(ctx, space), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(convindex.spacePartialVectorPath(ctx, space, id), Buffer.alloc(hashes.length * 8 * 4, 1));
+      fs.writeFileSync(convindex.spacePartialMetaPath(ctx, space, id), JSON.stringify({ dim: 8, hashes: hashes }));
+    },
+    {
+      holdFiles: [hold],
+      onProgress: (p) => {
+        if (p.phase === 'embed' && p.done === p.total) fs.writeFileSync(hold, '');
+      },
+    },
+  );
+  assert.strictEqual(calls, 3, 'only the failed source was sent');
+  assert.strictEqual(report.embedded, 1);
+  assert.strictEqual(report.embedding.paused, true);
+  assert.strictEqual(report.embedding.skipped, undefined);
+  assert.strictEqual(report.embedding.remainingSources, 1);
+});
+
+test('FAB-5248: one failure and then the time limit: the failed source stays pending, not skipped', async function () {
+  let now = 1_700_000_000_000;
+  let sent = 0;
+  const { report, tried } = await embedMany(
+    5,
+    () => {
+      if (++sent === 3) now += 61_000;
+      return 'embed endpoint returned http 500';
+    },
+    null,
+    { maxRunMinutes: 1, clock: () => now },
+  );
+  assert.strictEqual(tried, 1);
+  assert.strictEqual(report.stopped.reason, 'time');
+  assert.strictEqual(report.embedding.errors, 1);
+  assert.strictEqual(report.embedding.skipped, undefined);
+  assert.strictEqual(report.embedding.remainingSources, 5);
 });
 
 test('FAB-5248: a local write error stops the run after three sources, without a probe', async function () {

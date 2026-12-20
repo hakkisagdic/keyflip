@@ -208,22 +208,294 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 let style = _styleModule.make(process.stdout); // may be re-made in main() once config ui.color is known
 
-// H3 + FAB-5439: the message of the auto-version commit. Closed set: the command and at most two
-// positional words that stand BEFORE the first flag, each a plain identifier of at most 64
-// characters. A flag's value (a URL, a path, a key pasted where a path belongs) never reaches the
-// history, and any other word is left out instead of being guessed at.
+// H3 + FAB-5439 + FAB-5737: the message of the auto-version commit. Closed set: the command plus
+// only known subcommands actually dispatched for that command (level 1, and level 2 where a real
+// second subcommand exists). Any positional that is not in the closed list (a user-chosen name,
+// config key path, flag value, path, URL, or pasted key) stops the walk and is dropped along with
+// everything after it.
 const VCS_WORD = /^[A-Za-z0-9][A-Za-z0-9._@+:-]{0,63}$/;
+const VCS_CLI_SURFACE_SUBS = new Set([
+  'status',
+  'show',
+  'list',
+  'capture',
+  'save',
+  'switch',
+  'use',
+  'backups',
+  'restore',
+  'remove',
+  'rm',
+]);
+const VCS_SIMPLE_SURFACE_SUBS = new Set(['status', 'show', 'list', 'capture', 'save', 'switch', 'use', 'remove', 'rm']);
+const VCS_CHATGPT_SUBS = new Set([
+  'status',
+  'show',
+  'list',
+  'capture',
+  'save',
+  'switch',
+  'use',
+  'refresh',
+  'backups',
+  'backup',
+  'remove',
+  'rm',
+]);
+const VCS_CONV_SUBS = new Set([
+  'list',
+  'search',
+  'show',
+  'get',
+  'index',
+  'context',
+  'export',
+  'transfer',
+  'forget',
+  'image',
+  'images',
+  'profanity-model',
+  'capabilities',
+  'status',
+  'verify',
+  'writes',
+  'file',
+]);
+const VCS_CONTEXT_SUBS = new Set(['init', 'status', 'show', 'decision', 'task', 'sync']);
+const VCS_GROUP_SUBS = new Set(['list', 'members', 'tag', 'untag']);
+const VCS_CHECKPOINT_SUBS = new Set(['list', 'create', 'save', 'latest', 'show', 'get']);
+const VCS_INSTANCE_SUBS = new Set([
+  'list',
+  'ls',
+  'create',
+  'launch',
+  'start',
+  'open',
+  'focus',
+  'bring',
+  'kill',
+  'stop',
+  'close',
+  'harden',
+  'enable-all',
+]);
+const VCS_CLAUDE_PROFILES_SUBS = new Set([
+  'list',
+  'ls',
+  'create',
+  'launch',
+  'start',
+  'open',
+  'focus',
+  'bring',
+  'kill',
+  'stop',
+  'close',
+  'enable-all',
+]);
+const VCS_SUBCOMMANDS = {
+  provider: new Set(['add', 'fork', 'list', 'catalog', 'presets', 'models', 'use', 'off', 'official', 'remove', 'rm']),
+  secrets: new Set(['list', 'tolerate', 'untolerate']),
+  pools: new Set(['record', 'parked', 'park', 'unpark', 'watch', 'history']),
+  quota: new Set(['record', 'sources']),
+  backup: new Set(['now', 'create', 'list', 'restore', 'prune']),
+  mcpreg: new Set(['add', 'list', 'surfaces', 'enable', 'disable', 'remove', 'rm', 'import']),
+  gateway: new Set(['use', 'off', 'restore', 'status']),
+  desktop: new Set(['resume-pending', 'gateway-experimental']),
+  sync: new Set(['test', 'push', 'pull']),
+  group: VCS_GROUP_SUBS,
+  groups: VCS_GROUP_SUBS,
+  budget: new Set(['status', 'set', 'clear']),
+  api: new Set(['add', 'set', 'orgs', 'status', 'list', 'remove', 'test']),
+  llm: new Set(['status', 'set', 'off', 'reset', 'test']),
+  notify: new Set(['status', 'set', 'off', 'send', 'test']),
+  jobs: new Set(['list', 'run', 'clear']),
+  cost: new Set(['status', 'predict', 'by-project', 'rates', 'prices']),
+  team: new Set(['list', 'publish', 'pull', 'members', 'add-member', 'remove-member']),
+  policy: new Set(['list', 'allow', 'deny', 'remove', 'rm', 'default', 'check']),
+  vault: new Set(['status', 'use', 'off']),
+  route: new Set(['list', 'set', 'clear', 'arbitrage']),
+  cache: new Set(['status', 'purge']),
+  swarm: new Set(['run', 'ping', 'drain', 'results', 'trust', 'untrust', 'trusted']),
+  license: new Set(['status', 'activate', 'deactivate']),
+  config: new Set(['list', 'get', 'set', 'unset']),
+  versioning: new Set(['on', 'enable', 'off', 'disable']),
+  pace: new Set(['hook', 'clear', 'note', 'run', 'install', 'uninstall', 'supervisor']),
+  limit: new Set(['detect', 'switch', 'next', 'watch', 'status']),
+  daemon: new Set(['run', 'start', 'stop', 'status', 'logs', 'ui', 'notices', 'clear']),
+  memory: new Set(['check-dir', 'show', 'get', 'cat', 'remove', 'rm', 'audit']),
+  dream: new Set(['schedule', 'unschedule', 'status']),
+  conv: VCS_CONV_SUBS,
+  conversations: VCS_CONV_SUBS,
+  settings: new Set(['show', 'get', 'set', 'unset']),
+  retention: new Set(['show', 'status', 'fix']),
+  statusline: new Set(['install', 'uninstall', 'remove']),
+  launcher: new Set(['alfred']),
+  context: VCS_CONTEXT_SUBS,
+  ctx: VCS_CONTEXT_SUBS,
+  rules: new Set(['show', 'import', 'emit']),
+  checkpoint: VCS_CHECKPOINT_SUBS,
+  checkpoints: VCS_CHECKPOINT_SUBS,
+  fleet: new Set([
+    'init',
+    'discover',
+    'announce',
+    'invite',
+    'join',
+    'push',
+    'status',
+    'switch',
+    'send-account',
+    'keys',
+    'trust',
+    'collect',
+    'panel',
+  ]),
+  sessions: new Set([
+    'share',
+    'rebind',
+    'backups',
+    'empty',
+    'archive',
+    'unarchive',
+    'archived',
+    'distill',
+    'compact',
+    'assign',
+    'unassign',
+    'attribute',
+    'export',
+    'delete',
+    'rm',
+    'scrub',
+    'edit',
+  ]),
+  threads: new Set([
+    'list',
+    'create',
+    'add',
+    'remove',
+    'rm',
+    'show',
+    'get',
+    'open',
+    'continue',
+    'where',
+    'suggest',
+    'mirror',
+    'unmirror',
+    'drop',
+    'delete',
+  ]),
+  cowork: new Set(['resume']),
+  chat: new Set(['get', 'search']),
+  browser: new Set(['status', 'logout', 'capture', 'sync']),
+  kiro: new Set([
+    'apikey',
+    'status',
+    'show',
+    'list',
+    'capture',
+    'save',
+    'switch',
+    'use',
+    'usage',
+    'import',
+    'remove',
+    'rm',
+  ]),
+  commandcode: VCS_CLI_SURFACE_SUBS,
+  'command-code': VCS_CLI_SURFACE_SUBS,
+  grok: VCS_CLI_SURFACE_SUBS,
+  qwen: VCS_CLI_SURFACE_SUBS,
+  kimi: VCS_CLI_SURFACE_SUBS,
+  hermes: VCS_CLI_SURFACE_SUBS,
+  droid: VCS_CLI_SURFACE_SUBS,
+  amp: VCS_CLI_SURFACE_SUBS,
+  kilocode: VCS_CLI_SURFACE_SUBS,
+  qoder: VCS_SIMPLE_SURFACE_SUBS,
+  antigravity: VCS_SIMPLE_SURFACE_SUBS,
+  agy: VCS_SIMPLE_SURFACE_SUBS,
+  chatgpt: VCS_CHATGPT_SUBS,
+  codex: VCS_CHATGPT_SUBS,
+  instance: VCS_INSTANCE_SUBS,
+  inst: VCS_INSTANCE_SUBS,
+  'claude-profiles': VCS_CLAUDE_PROFILES_SUBS,
+  clp: VCS_CLAUDE_PROFILES_SUBS,
+  skill: new Set(['agents', 'targets', 'add', 'sync', 'list', 'remove', 'rm']),
+  proxy: new Set(['start', 'stop', 'status', 'stats', 'routes', 'explain']),
+  cooldown: new Set(['clear', 'reset']),
+  hook: new Set(['desktop-notice', 'install', 'uninstall', 'remove']),
+  agent: new Set(['status', 'rehearse', 'abort', 'ab']),
+  mcp: new Set(['call', 'passwd', 'token']),
+  autoswitch: new Set(['plan', 'service', 'install', 'uninstall', 'status']),
+  failover: new Set(['setup', 'status', 'on', 'off', 'run', 'resume', 'verify']),
+  run: new Set([
+    'start',
+    'list',
+    'status',
+    'logs',
+    'wait',
+    'stop',
+    'light',
+    'unlight',
+    'prio',
+    'critical',
+    'heavy-wait',
+    'orphans-at-risk',
+    'serve',
+    'install',
+    'uninstall',
+    'service',
+  ]),
+  ledger: new Set(['query']),
+  migrate: new Set(['export', 'import', 'manifest', 'doctor', 'push', 'pull']),
+  transfer: new Set(['serve', 'push', 'pull', 'relay']),
+};
+const VCS_CTX_DECISION_SUBS = new Set(['add']);
+const VCS_CTX_TASK_SUBS = new Set(['add', 'set']);
+const VCS_CTX_SYNC_SUBS = new Set(['status', 'mode', 'export', 'check']);
+const VCS_CONV_PROFANITY_SUBS = new Set(['status', 'list', 'install', 'remove']);
+const VCS_CONV_WRITES_SUBS = new Set(['search', 'paths', 'status']);
+const VCS_BACKUPS_RESTORE_SUBS = new Set(['restore']);
+const VCS_ENTER_LEAVE_SUBS = new Set(['enter', 'leave']);
+const VCS_SUBCOMMANDS_L2 = {
+  'kiro apikey': new Set(['list', 'add', 'remove', 'rm', 'test']),
+  'autoswitch service': new Set(['install', 'refresh', 'status', 'uninstall']),
+  'mcp token': new Set(['new', 'list', 'revoke']),
+  'context decision': VCS_CTX_DECISION_SUBS,
+  'ctx decision': VCS_CTX_DECISION_SUBS,
+  'context task': VCS_CTX_TASK_SUBS,
+  'ctx task': VCS_CTX_TASK_SUBS,
+  'context sync': VCS_CTX_SYNC_SUBS,
+  'ctx sync': VCS_CTX_SYNC_SUBS,
+  'conv profanity-model': VCS_CONV_PROFANITY_SUBS,
+  'conversations profanity-model': VCS_CONV_PROFANITY_SUBS,
+  'conv writes': VCS_CONV_WRITES_SUBS,
+  'conversations writes': VCS_CONV_WRITES_SUBS,
+  'chatgpt backups': VCS_BACKUPS_RESTORE_SUBS,
+  'chatgpt backup': VCS_BACKUPS_RESTORE_SUBS,
+  'codex backups': VCS_BACKUPS_RESTORE_SUBS,
+  'codex backup': VCS_BACKUPS_RESTORE_SUBS,
+  'proxy routes': new Set(['init']),
+  'run critical': VCS_ENTER_LEAVE_SUBS,
+  'run heavy-wait': VCS_ENTER_LEAVE_SUBS,
+};
 function vcsLabel(cmd, rest) {
-  const words = [];
   const head = typeof cmd === 'string' && VCS_WORD.test(cmd) ? cmd : '';
   if (!head) return 'update';
-  words.push(head);
+  const words = [head];
   const args = Array.isArray(rest) ? rest : [];
-  for (let i = 0; i < args.length && words.length < 3; i++) {
-    const a = args[i];
-    if (typeof a !== 'string' || !a || a[0] === '-') break;
-    if (!VCS_WORD.test(a)) break;
-    words.push(a);
+  const l1 = Object.hasOwn(VCS_SUBCOMMANDS, head) ? VCS_SUBCOMMANDS[head] : null;
+  if (!l1 || !args.length) return head;
+  const sub1 = args[0];
+  if (typeof sub1 !== 'string' || !sub1 || sub1[0] === '-' || !l1.has(sub1)) return head;
+  words.push(sub1);
+  const key2 = head + ' ' + sub1;
+  const l2 = Object.hasOwn(VCS_SUBCOMMANDS_L2, key2) ? VCS_SUBCOMMANDS_L2[key2] : null;
+  if (l2 && args.length > 1) {
+    const sub2 = args[1];
+    if (typeof sub2 === 'string' && sub2 && sub2[0] !== '-' && l2.has(sub2)) words.push(sub2);
   }
   return words.join(' ');
 }
@@ -17242,6 +17514,7 @@ function captureApp(ctx, nameArg, opts) {
   const uuidHit = byUuid.length === 1 ? byUuid[0] : null;
   let email = det.emailSource === 'token' ? det.email : null;
   if (!email && uuidHit && uuidHit.email) email = uuidHit.email;
+  const storeEmail = !email && !!det.email;
   if (!email) email = det.email || null;
   // A store-scanned email (not from the token, no profile with the token's account uuid) that a saved
   // profile on ANOTHER org already owns is a copied record's address, not this login's: drop it, so it
@@ -17297,13 +17570,17 @@ function captureApp(ctx, nameArg, opts) {
   }
 
   const existed = profiles.exists(ctx.configDir, name);
-  // FAB-670: a store-scanned email that a saved slot already holds is a copied address, not this
-  // login's: a new slot never takes it (written with an empty email; the dry run reports null too).
+  const stored = existed ? profiles.read(ctx.configDir, name) || {} : null;
+  const storedEmail = (stored && stored.email) || '';
+  // FAB-670 / FAB-5218: a store-scanned email that another saved slot already holds is a copied
+  // address, not this login's: drop it for a new slot or an emailless slot being refreshed, so it
+  // is neither written nor reported (the dry run reports null too).
   if (
-    !existed &&
-    weakEmail &&
+    (!existed || !storedEmail) &&
+    storeEmail &&
     email &&
     profiles.list(ctx.configDir).some(function (n) {
+      if (n === name) return false;
       const m = profiles.read(ctx.configDir, n);
       return !!(m && sameAccountEmail(m.email, email));
     })
@@ -17312,8 +17589,6 @@ function captureApp(ctx, nameArg, opts) {
   // Never save one account's login into another account's slot: a slot whose stored email differs from
   // the live one (or whose account uuid is not the live token's) is refused unless --as <slot> says so.
   if (existed && !asSlot) {
-    const stored = profiles.read(ctx.configDir, name) || {};
-    const storedEmail = stored.email || '';
     const storedUuid = (stored.oauthAccount && stored.oauthAccount.accountUuid) || '';
     const tokenSaysOther =
       storedUuid && det.accountSource === 'token' && det.account && det.account !== storedUuid && !uuidHit;
@@ -19775,6 +20050,16 @@ async function cmdChatGPT(ctx, rest) {
             ' — run `keyflip chatgpt refresh`' +
             (st.live.hasRefreshToken ? '.' : ' (or sign in again).'),
         );
+    } else if (st.liveMissing && st.suggest) {
+      print('  live  ' + style.warn('missing') + ' — live login file is gone (' + st.path + ')');
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' newest saved copy is ' +
+          style.bold(st.suggest) +
+          ' — restore with: ' +
+          style.bold('keyflip chatgpt switch ' + st.suggest),
+      );
     } else {
       print('  live  ' + style.dim('not signed in') + (st.error ? '  ' + style.warn(st.error) : ''));
     }
@@ -19786,6 +20071,7 @@ async function cmdChatGPT(ctx, rest) {
       print('\nSaved accounts (' + st.accounts.length + '):');
       st.accounts.forEach(function (a, i) {
         const active = st.live && a.email && st.live.email && a.email === st.live.email;
+        const ageText = a.ageDays != null ? '  ' + style.dim('age ' + a.ageDays + 'd') : '';
         print(
           '  ' +
             (active ? style.ok('*') : ' ') +
@@ -19795,10 +20081,20 @@ async function cmdChatGPT(ctx, rest) {
             style.bold(a.slug) +
             (a.email ? '  ' + a.email : '') +
             (a.plan ? '  ' + style.dim(a.plan) : '') +
+            ageText +
             '  ' +
             style.dim('expires in ' + codexLeft(a.expiresAt)) +
             (a.needsRefresh ? '  ' + style.warn('refresh due') : ''),
         );
+        if (a.maybeStale) {
+          print(
+            '      ' +
+              style.warn('⚠') +
+              " the saved copy's refresh token may be old" +
+              (a.staleReason ? ' (' + a.staleReason + ')' : '') +
+              ', capture again while this account is live (`keyflip chatgpt capture`).',
+          );
+        }
       });
     }
     jsonOut(Object.assign({ surface: 'codex' }, st));
@@ -19811,6 +20107,7 @@ async function cmdChatGPT(ctx, rest) {
     else {
       print('Saved ChatGPT/Codex accounts (' + accounts.length + '):');
       accounts.forEach(function (a, i) {
+        const ageText = a.ageDays != null ? '  ' + style.dim('age ' + a.ageDays + 'd') : '';
         print(
           '  ' +
             (i + 1) +
@@ -19819,9 +20116,19 @@ async function cmdChatGPT(ctx, rest) {
             '  ' +
             (a.email || style.dim('(email unknown)')) +
             (a.plan ? '  ' + a.plan : '') +
+            ageText +
             '  ' +
             style.dim('expires in ' + codexLeft(a.expiresAt)),
         );
+        if (a.maybeStale) {
+          print(
+            '      ' +
+              style.warn('⚠') +
+              " the saved copy's refresh token may be old" +
+              (a.staleReason ? ' (' + a.staleReason + ')' : '') +
+              ', capture again while this account is live (`keyflip chatgpt capture`).',
+          );
+        }
       });
     }
     jsonOut({ accounts: accounts });

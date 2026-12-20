@@ -3916,7 +3916,8 @@ async function runEmbedPhase({
           let embedDone = 0;
           // The sources that failed in a row, since the endpoint last answered.
           let failed = [];
-          // The endpoint proved healthy, or the run is over: these sources were passed over, the run was not stopped.
+          // The endpoint proved healthy, or the list is through: these sources were passed over. A run that a pause or a
+          // stop ends early records none: its failed sources stay in remainingSources.
           const recordSkipped = () => {
             if (failed.length) {
               report.embedding.skipped = (report.embedding.skipped || []).concat(
@@ -3924,6 +3925,13 @@ async function runEmbedPhase({
               );
             }
             failed = [];
+          };
+          const recordPaused = () => {
+            report.embedding.paused = true;
+            const heldBy = activeHoldFile(holdFiles);
+            if (heldBy) report.embedding.holdFile = heldBy;
+            report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+            return heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)';
           };
           let sinceFlush = 0;
           let lastFlushMs = Date.now();
@@ -3968,13 +3976,7 @@ async function runEmbedPhase({
           try {
             for (const id of toEmbed) {
               if (embedPaused(ctx, holdFiles)) {
-                report.embedding.paused = true;
-                const heldBy = activeHoldFile(holdFiles);
-                if (heldBy) report.embedding.holdFile = heldBy;
-                report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
-                guard.log(
-                  heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)',
-                );
+                guard.log(recordPaused());
                 break;
               }
               if (opts.embedOnly && shard) {
@@ -4191,10 +4193,7 @@ async function runEmbedPhase({
               } catch (e) {
                 if (e instanceof GuardStop) {
                   if (e.stop && e.stop.reason === 'paused') {
-                    report.embedding.paused = true;
-                    const heldBy = activeHoldFile(holdFiles);
-                    if (heldBy) report.embedding.holdFile = heldBy;
-                    report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+                    recordPaused();
                     guard.log(e.stop.message);
                   } else {
                     report.stopped = e.stop;
@@ -4210,8 +4209,11 @@ async function runEmbedPhase({
                 report.embedding.error = (e && e.message) || String(e);
                 report.ok = false; // embedding is incomplete even if the chunks are fine
                 failed.push({ id: id, chunks: chunks.length, endpoint: !!(e && e.endpointFailure) });
+                if (embedPaused(ctx, holdFiles)) {
+                  guard.log(recordPaused()); // no request, so nobody knows whether the endpoint or the sources are bad
+                  break;
+                }
                 if (failed.length < 3) continue;
-                if (embedPaused(ctx, holdFiles)) continue; // the pause check above ends the run, without a request
                 if (
                   failed.every((f) => f.endpoint) &&
                   (await probeEmbedEndpoint(space, opts, activeEmbedUrl, knownSpaceDim))
@@ -4225,7 +4227,11 @@ async function runEmbedPhase({
               }
               if (answered) recordSkipped();
             }
-            recordSkipped();
+            // With nothing left over the run is complete, whatever the pause says.
+            if (failed.length && !report.embedding.paused && !report.stopped) {
+              if (embedPaused(ctx, holdFiles)) guard.log(recordPaused());
+              else recordSkipped();
+            }
           } finally {
             if (!isLegacy && pendingSpaceUpdates.size && !flushSpaceUpdates()) {
               report.ok = false;
