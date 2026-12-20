@@ -16,6 +16,8 @@ const BODY_LINE = ['FAKEbody', '0123456789', 'ABCDEFghij', 'klmnopqrst', 'uvwxyz
 const FAKE_VALUE = ['FAKE9kQ2', 'zP7Lm4Rt', '8Vw3Yb6N', 'c1Hd5Xs0'].join('');
 const pem = (edge, kind) => ['-----', edge, ' ', kind ? kind + ' ' : '', 'PRIVATE', ' KEY-----'].join('');
 const SHORT_FAKE = 'FAKE-0000-abcd';
+// The stand-in for gitleaks is a script with a shebang line.
+const POSIX_ONLY = { skip: process.platform === 'win32' };
 const maskEmbed = (t) => secretscan.maskSecrets(t, { patterns: secretscan.EMBED_PATTERNS });
 
 test('PATTERN_VERSION is bumped past 2', () => {
@@ -86,59 +88,63 @@ test('classifyFinding returns only safe fields and never the value', () => {
   assert.strictEqual(leakclass.shapeOf('12345678-1234-1234-1234-123456789abc'), 'uuid');
 });
 
-test('auditEmbedInput with gitleaksFindings reports rule, chunk, key name, shape and marker, no value', async (t) => {
-  const ctx = makeCtx();
-  ctx.env = {};
-  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
-  const dir = path.join(ctx.home, '.claude', 'projects', '-work-fab4806');
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(
-    path.join(dir, 'sess-gl.jsonl'),
-    JSON.stringify({
-      type: 'user',
-      timestamp: '2026-12-01T10:00:00.000Z',
-      cwd: '/work/proj',
-      message: { role: 'user', content: 'export OPENAI_API_KEY=' + SHORT_FAKE },
-    }) + '\n',
-  );
-  const b = await convindex.build(ctx, { embed: false });
-  assert.strictEqual(b.ok, true);
+test(
+  'auditEmbedInput with gitleaksFindings reports rule, chunk, key name, shape and marker, no value',
+  POSIX_ONLY,
+  async (t) => {
+    const ctx = makeCtx();
+    ctx.env = {};
+    t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+    const dir = path.join(ctx.home, '.claude', 'projects', '-work-fab4806');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'sess-gl.jsonl'),
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-12-01T10:00:00.000Z',
+        cwd: '/work/proj',
+        message: { role: 'user', content: 'export OPENAI_API_KEY=' + SHORT_FAKE },
+      }) + '\n',
+    );
+    const b = await convindex.build(ctx, { embed: false });
+    assert.strictEqual(b.ok, true);
 
-  const fake = path.join(ctx.home, 'gitleaks');
-  fs.writeFileSync(
-    fake,
-    [
-      '#!' + process.execPath,
-      'const out = [];',
-      'const lines = require("fs").readFileSync(0, "utf8").split("\\n");',
-      'lines.forEach((l, i) => { const k = l.indexOf("OPENAI_API_KEY"); if (k >= 0)',
-      '  out.push({ RuleID: "generic-api-key", StartLine: i + 1, StartColumn: k + 1, EndColumn: l.length, Match: "REDACTED", Secret: "REDACTED" }); });',
-      'process.stdout.write(JSON.stringify(out));',
-      'process.exit(out.length ? 1 : 0);',
-    ].join('\n'),
-    { mode: 0o755 },
-  );
+    const fake = path.join(ctx.home, 'gitleaks');
+    fs.writeFileSync(
+      fake,
+      [
+        '#!' + process.execPath,
+        'const out = [];',
+        'const lines = require("fs").readFileSync(0, "utf8").split("\\n");',
+        'lines.forEach((l, i) => { const k = l.indexOf("OPENAI_API_KEY"); if (k >= 0)',
+        '  out.push({ RuleID: "generic-api-key", StartLine: i + 1, StartColumn: k + 1, EndColumn: l.length, Match: "REDACTED", Secret: "REDACTED" }); });',
+        'process.stdout.write(JSON.stringify(out));',
+        'process.exit(out.length ? 1 : 0);',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
 
-  const r = await convindex.auditEmbedInput(ctx, {
-    layer: 'main',
-    remote: true,
-    gitleaksBin: fake,
-    gitleaksFindings: true,
-  });
-  assert.strictEqual(r.gitleaks.total, 1);
-  assert.strictEqual(r.gitleaks.findings.length, 1);
-  const f = r.gitleaks.findings[0];
-  assert.strictEqual(f.ruleId, 'generic-api-key');
-  assert.strictEqual(f.keyName, 'api_key');
-  assert.strictEqual(f.nearMarker, true);
-  assert.ok(/^[A-Za-z0-9._:#@-]+$/.test(f.chunkId));
-  assert.ok(leakclass.SHAPES.includes(f.shape));
-  assert.ok(!JSON.stringify(r).includes(SHORT_FAKE), 'audit result leaked the fixture value');
+    const r = await convindex.auditEmbedInput(ctx, {
+      layer: 'main',
+      remote: true,
+      gitleaksBin: fake,
+      gitleaksFindings: true,
+    });
+    assert.strictEqual(r.gitleaks.total, 1);
+    assert.strictEqual(r.gitleaks.findings.length, 1);
+    const f = r.gitleaks.findings[0];
+    assert.strictEqual(f.ruleId, 'generic-api-key');
+    assert.strictEqual(f.keyName, 'api_key');
+    assert.strictEqual(f.nearMarker, true);
+    assert.ok(/^[A-Za-z0-9._:#@-]+$/.test(f.chunkId));
+    assert.ok(leakclass.SHAPES.includes(f.shape));
+    assert.ok(!JSON.stringify(r).includes(SHORT_FAKE), 'audit result leaked the fixture value');
 
-  // without the flag: counts only, no findings list
-  const r0 = await convindex.auditEmbedInput(ctx, { layer: 'main', remote: true, gitleaksBin: fake });
-  assert.strictEqual(r0.gitleaks.findings, undefined);
-});
+    // without the flag: counts only, no findings list
+    const r0 = await convindex.auditEmbedInput(ctx, { layer: 'main', remote: true, gitleaksBin: fake });
+    assert.strictEqual(r0.gitleaks.findings, undefined);
+  },
+);
 
 test('a stored raw row from an older PATTERN_VERSION holding a split PEM header is re-scrubbed by rescrub', async (t) => {
   const ctx = makeCtx();
@@ -258,7 +264,7 @@ test('a key name is always a word from the fixed list, never text from the line'
   }
 });
 
-test('the audit gives gitleaks its text on standard input and writes nothing to disk', async (t) => {
+test('the audit gives gitleaks its text on standard input and writes nothing to disk', POSIX_ONLY, async (t) => {
   const ctx = makeCtx();
   t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
   const tmp = path.join(ctx.home, 'tmp');
@@ -354,6 +360,29 @@ test('escaped quotes, URLs, query pairs and grep prefixes: the name and the shap
   }
 });
 
+test('a finding that starts at a value with = or : in it keeps the name and the shape of its own assignment', () => {
+  const tail = crypto.randomBytes(12).toString('hex');
+  for (const [value, shape] of [
+    ['sk-' + 'proj-' + tail + '=' + tail, 'sk-'],
+    ['AK' + 'IA' + 'A1B2C3D4E5F6G7H8' + ':' + tail, 'AKIA'],
+  ]) {
+    for (const [before, name] of [
+      ['api_key = ', 'api_key'],
+      ['log: api_key=', 'api_key'],
+      ['https://host/p?api_key=', 'api_key'],
+      ['note = ', null],
+    ]) {
+      const line = before + value;
+      const starts = [before.length + 1];
+      if (name) starts.push(line.indexOf(name) + 1); // gitleaks' generic rule starts at the name
+      for (const start of starts) {
+        const c = leakclass.classifyFinding(line, start, line.length, 'some-rule');
+        assert.deepStrictEqual([c.keyName, c.shape], [name, shape], before + ' from ' + start);
+      }
+    }
+  }
+});
+
 test('the summary order does not depend on the order of the findings', () => {
   const rows = [];
   for (const ruleId of ['a', 'ab'])
@@ -418,7 +447,7 @@ async function auditWith(t, texts, code, opts) {
   );
 }
 
-test('no gitleaks rule matches from one chunk into the next', { skip: process.platform === 'win32' }, async (t) => {
+test('no gitleaks rule matches from one chunk into the next', POSIX_ONLY, async (t) => {
   // The rules of gitleaks that can cross lines: a generic assignment, curl with its header lines, a Kubernetes secret,
   // and a private key, which takes any text up to the next KEY line.
   const rules = {
@@ -452,7 +481,7 @@ test('no gitleaks rule matches from one chunk into the next', { skip: process.pl
   assert.strictEqual(new Set(w.gitleaks.findings.map((f) => f.chunkId)).size, 4);
 });
 
-test('a finding over two lines, behind non-ASCII text, is classified from its own text', async (t) => {
+test('a finding over two lines, behind non-ASCII text, is classified from its own text', POSIX_ONLY, async (t) => {
   const uuid = crypto.randomUUID();
   const text = 'ığüşöç ığüşöç a = b, client_secret =\n"' + uuid + '" placeholder';
   // The value as the stand-in for masking misses it: the audit is told to mask nothing it does not know.
@@ -475,7 +504,7 @@ test('a finding over two lines, behind non-ASCII text, is classified from its ow
   assert.deepStrictEqual(c, { ruleId: 'generic-api-key', keyName: 'client_secret', shape: 'uuid', nearMarker: true });
 });
 
-test('a chunk whose file name is not safe to print gets an id of its own', async (t) => {
+test('a chunk whose file name is not safe to print gets an id of its own', POSIX_ONLY, async (t) => {
   const code = 'for (const m of text.matchAll(/finding/g)) add("r", m.index, m.index + m[0].length);';
   const rename = (dir) =>
     fs

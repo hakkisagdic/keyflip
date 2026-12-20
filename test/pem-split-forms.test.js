@@ -807,7 +807,10 @@ test('ordinary text above a few dashes at the end of a chunk stays', () => {
 test('a body above a few dashes at the end of a chunk is masked, its short last line too', () => {
   for (let i = 0; i < 50; i++) {
     const line = b64Line();
-    const last = crypto.randomBytes(7).toString('base64');
+    let last;
+    // Ten letters of one case could be a word, so the rule does not take them for body.
+    do last = crypto.randomBytes(7).toString('base64');
+    while ([/[a-z]/, /[A-Z]/, /[0-9+/]/].filter((re) => re.test(last)).length < 2);
     for (const dashes of ['-', '--', '---', '----', '-----']) {
       for (const lines of [[line], [line, last], [last], [line.slice(0, 5), b64Line(), last]]) {
         const t = lines.join('\n') + '\n' + dashes;

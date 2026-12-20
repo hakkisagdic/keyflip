@@ -73,6 +73,18 @@ function keyNameOf(name) {
   return KEY_NAMES.find((k) => words.indexOf('_' + k + '_') !== -1) || null;
 }
 
+/**
+ * The entry of KEY_NAMES to report for the text left of an assignment. A name that is itself long or token-like could be a
+ * value: it gives null.
+ * @param {string | null} name - Text left of an assignment.
+ * @returns {string | null}
+ */
+function reportedName(name) {
+  if (name === null || name.length > 40) return null;
+  const shape = shapeOf(name);
+  return shape === 'other' || (shape === 'base64' && IDENTIFIER_RE.test(name)) ? keyNameOf(name) : null;
+}
+
 function shapeOf(value) {
   if (/^sk-/.test(value)) return 'sk-';
   if (/^gh[pousr]_/.test(value) || /^github_pat_/.test(value)) return 'ghp_';
@@ -107,7 +119,8 @@ function classifyFinding(line, startCol, endCol, ruleId) {
   let m;
   // The finding's own assignment. A rule's match starts at the value or at the name; then that name is meant. When it
   // starts inside a value, the last name before it is, and else the first one after it. Names are looked for in values
-  // too: in `https://host/p?api_key=...` the value of `https` holds the pair that counts.
+  // too: in `https://host/p?api_key=...` the value of `https` holds the pair that counts. When the match starts where a
+  // value does, that assignment is it, whatever `=` or `:` the value holds, unless a key name starts there (`log: api_key=`).
   const headFrom = Math.max(0, from - 90);
   const head = text.slice(headFrom, to);
   let best = null;
@@ -116,7 +129,8 @@ function classifyFinding(line, startCol, endCol, ruleId) {
     const cur = { name: m[1], at: headFrom + m.index, value: ASSIGN_RE.lastIndex };
     const valueAt = headFrom + cur.value;
     if (valueAt > from) {
-      if (cur.at === from || !best) best = cur;
+      const atValue = best !== null && headFrom + best.value === from;
+      if (!best || (cur.at === from && (!atValue || reportedName(cur.name) !== null))) best = cur;
       break;
     }
     VALUE_RE.lastIndex = cur.value;
@@ -137,11 +151,7 @@ function classifyFinding(line, startCol, endCol, ruleId) {
   }
   let shape = value === null ? 'other' : shapeOf(value);
   if (/private-key/i.test(rid) || /-----(?:BEGIN|END) /.test(region)) shape = 'pem';
-  // A name that is itself long or token-like could be a value: drop it.
-  const nameShape = keyName === null || keyName.length > 40 ? '' : shapeOf(keyName);
-  const isName = nameShape === 'other' || (nameShape === 'base64' && IDENTIFIER_RE.test(keyName || ''));
-  const named = keyName !== null && isName ? keyNameOf(keyName) : null;
-  return { ruleId: rid, keyName: named, shape: shape, nearMarker: MARKER_RE.test(near) };
+  return { ruleId: rid, keyName: reportedName(keyName), shape: shape, nearMarker: MARKER_RE.test(near) };
 }
 
 /**

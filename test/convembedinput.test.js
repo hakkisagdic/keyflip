@@ -1004,3 +1004,62 @@ test('FAB-3646 + FAB-3820 --embed-raw --shard 1/2 --embed-url re-scrubs only sha
   assert.strictEqual(s2StatAfter.ino, s2StatBefore.ino, 'shard-2 chunk file inode must be unchanged');
   assert.strictEqual(s2StatAfter.mtimeMs, s2StatBefore.mtimeMs, 'shard-2 chunk file mtime must be unchanged');
 });
+
+test(
+  'FAB-4806 --gitleaks-findings lists each finding in text and in --json, without its value',
+  { skip: process.platform === 'win32' },
+  async function (t) {
+    const ctx = makeCtxIsolated(t);
+    const value = 'FAKE-0000-abcd';
+    writeClaude(ctx, 'sess-findings', [
+      {
+        type: 'user',
+        timestamp: '2026-12-01T10:00:00.000Z',
+        cwd: '/work/proj',
+        message: { role: 'user', content: 'export OPENAI_API_KEY=' + value },
+      },
+    ]);
+    assert.strictEqual((await convindex.build(ctx, { embed: false })).ok, true);
+    const binDir = path.join(ctx.home, 'fake-bin');
+    fs.mkdirSync(binDir);
+    fs.writeFileSync(
+      path.join(binDir, 'gitleaks'),
+      [
+        '#!' + process.execPath,
+        'const lines = require("fs").readFileSync(0, "utf8").split("\\n");',
+        'const i = lines.findIndex((l) => l.includes("OPENAI_API_KEY"));',
+        'const at = lines[i].indexOf("OPENAI_API_KEY") + (i > 0 ? 2 : 1);',
+        'const f = { RuleID: "generic-api-key", StartLine: i + 1, EndLine: i + 1, StartColumn: at, EndColumn: at + 28 };',
+        'process.stdout.write(JSON.stringify([f, f]));',
+        'process.exit(1);',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const run = (...more) => {
+      const r = runCli(ctx, ['conv', 'index', '--audit-embed-input', '--remote'].concat(more), {
+        PATH: binDir + path.delimiter + (process.env.PATH || ''),
+      });
+      assert.strictEqual(r.status, 0, r.stderr);
+      assert.ok(!(r.stdout + r.stderr).includes(value), 'the output holds the value');
+      return r.stdout;
+    };
+    const found = JSON.parse(run('--gitleaks-findings', '--json')).gitleaks;
+    assert.strictEqual(found.total, 2);
+    assert.strictEqual(found.findings.length, 1);
+    const { chunkId, ...row } = found.findings[0];
+    assert.match(chunkId, /^[A-Za-z0-9._:@-]+#\d+$/);
+    assert.deepStrictEqual(row, {
+      ruleId: 'generic-api-key',
+      keyName: 'api_key',
+      shape: 'other',
+      nearMarker: true,
+      count: 2,
+    });
+    const text = run('--gitleaks-findings');
+    assert.ok(text.includes('gitleaks: 2 finding(s) (generic-api-key=2)'), text);
+    assert.ok(text.includes('generic-api-key chunk=' + chunkId + ' key=api_key shape=other marker=yes x2'), text);
+    // Without the flag there is no list.
+    assert.ok(!run().includes('chunk='));
+    assert.strictEqual(JSON.parse(run('--json')).gitleaks.findings, undefined);
+  },
+);

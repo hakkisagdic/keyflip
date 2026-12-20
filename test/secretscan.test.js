@@ -332,7 +332,10 @@ test('a token is masked to its end, also with - and _ inside it', () => {
   const b64url = (n) => crypto.randomBytes(n).toString('base64url');
   const alnum = (n) => crypto.randomBytes(n).toString('hex').slice(0, n);
   for (let i = 0; i < 200; i++) {
-    const rest = '_' + b64url(30) + '-' + b64url(9);
+    let rest;
+    // A prefix of another rule inside the random part would be masked on its own.
+    do rest = '_' + b64url(30) + '-' + b64url(9);
+    while (/sk-|ks_/.test(rest));
     const tokens = {
       'sk-proj': 'sk-proj-' + b64url(30) + rest,
       'sk-svcacct': 'sk-svcacct-' + b64url(30) + rest,
@@ -379,7 +382,10 @@ test('words that only contain sk- are no token', () => {
 });
 
 test('a word that only ends in a vendor prefix is no token', () => {
-  for (const t of ['tasks_listed_in_the_weekly_overview', 'xhf_' + 'a'.repeat(34), 'rev1.0-' + '0'.repeat(24)]) {
+  const originCa = 'v1.0-' + '0'.repeat(24) + '-' + '0'.repeat(146);
+  assert.ok(secretscan.scanLabeled(originCa).includes('cloudflare-origin-ca-key'));
+  assert.ok(!secretscan.scanLabeled('re' + originCa).includes('cloudflare-origin-ca-key'));
+  for (const t of ['tasks_listed_in_the_weekly_overview', 'xhf_' + 'a'.repeat(34)]) {
     assert.deepStrictEqual(secretscan.scanLabeled(t), [], t);
   }
 });
