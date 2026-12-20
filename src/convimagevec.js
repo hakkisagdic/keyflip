@@ -26,6 +26,7 @@ import * as _config from './config.js';
 import * as _images from './convimages.js';
 import * as _fsutil from './fsutil.js';
 import * as _convmask from './convmask.js';
+import * as _lockfile from './lockfile.js';
 import { pidAlive } from './pid.js';
 
 const ROOT = 'image-vectors';
@@ -445,98 +446,27 @@ function predatesBoot(at) {
   return Number.isFinite(written) && written < Date.now() - os.uptime() * 1000 - 60 * 1000;
 }
 
-// The raw text of a lock file: null when there is none, undefined when it cannot be read.
-function readLockRaw(file) {
-  try {
-    return fs.readFileSync(file, 'utf8');
-  } catch (e) {
-    return e && e.code === 'ENOENT' ? null : undefined;
-  }
-}
-
-// The process that holds a lock, or null when the lock is dead (no such process, an earlier boot, or torn text).
-function liveHolder(raw) {
-  let cur = null;
-  try {
-    cur = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  return cur && Number.isInteger(cur.pid) && pidAlive(cur.pid) && !predatesBoot(cur.at) ? cur.pid : null;
-}
-
-// Create a lock file that is complete from its first moment: the text is written to a private file, and a hard
-// link gives it the lock's name. Creating the lock empty and filling it afterwards let another process read the
-// empty file as a dead lock and delete it under its owner. False when the name is already taken.
-function createLock(file, token) {
-  const draft = file + '.new-' + token;
-  try {
-    const fd = fs.openSync(draft, 'wx', 0o600);
-    try {
-      fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: token, at: new Date().toISOString() }));
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.linkSync(draft, file);
-    return true;
-  } catch (e) {
-    if (e && e.code === 'EEXIST') return false;
-    throw e;
-  } finally {
-    fs.rmSync(draft, { force: true });
-  }
-}
-
-// Delete the dead lock whose text is `raw`. Only the holder of the marker named after that text may delete it, and
-// only after reading the same text again, so a process with an outdated view never touches a newer, live lock.
-// True: look at the lock again. False: another process is deleting it right now, or it cannot be deleted.
-function removeDeadLock(file, raw) {
-  const marker = file + '.dead-' + crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
-  if (!createLock(marker, lockToken())) {
-    const held = readLockRaw(marker);
-    if (held === null) return true;
-    if (held === undefined || liveHolder(held) !== null) return false;
-    return removeDeadLock(marker, held); // its holder died half way: the marker is a dead lock itself
-  }
-  try {
-    if (readLockRaw(file) === raw) fs.rmSync(file, { force: true });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    fs.rmSync(marker, { force: true });
-  }
+// The process that holds the lock is running, and the lock was not written before the last boot.
+function holderLive(cur) {
+  return Number.isInteger(cur.pid) && pidAlive(cur.pid) && !predatesBoot(cur.at);
 }
 
 function acquireLock(ctx) {
   ensureDir(rootDir(ctx));
   const file = lockPath(ctx);
-  const token = lockToken();
-  // Another turn means that a lock went away in between. The bound only guards against a name that is taken but
-  // never readable, such as a dangling link.
-  for (let turn = 0; turn < 100; turn++) {
-    if (createLock(file, token)) {
-      return {
-        ok: true,
-        release: function () {
-          try {
-            const cur = readJson(file);
-            if (cur && cur.token === token) fs.rmSync(file, { force: true });
-          } catch {
-            /* best effort */
-          }
-        },
-      };
-    }
-    const raw = readLockRaw(file);
-    if (raw === null) continue;
-    if (raw === undefined) return { ok: false, pid: null };
-    const pid = liveHolder(raw);
-    if (pid !== null) return { ok: false, pid: pid };
-    if (!removeDeadLock(file, raw)) return { ok: false, pid: null };
-  }
-  return { ok: false, pid: null };
+  const text = JSON.stringify({ pid: process.pid, token: lockToken(), at: new Date().toISOString() });
+  const claim = _lockfile.claimLockFile(file, text, holderLive);
+  if (!claim.acquired) return { ok: false, pid: claim.holder ? claim.holder.pid : null };
+  return {
+    ok: true,
+    release: function () {
+      try {
+        _lockfile.removeLockFile(file, text);
+      } catch {
+        /* a dead lock is taken over by the next run */
+      }
+    },
+  };
 }
 
 // ---- HTTP ----------------------------------------------------------------------------------

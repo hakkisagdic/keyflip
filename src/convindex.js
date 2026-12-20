@@ -42,6 +42,7 @@ import * as _gzlines from './gzlines.js';
 import * as _ledger from './ledger.js';
 import * as _convbits from './convbits.js';
 import * as _imagevec from './convimagevec.js';
+import * as _lockfile from './lockfile.js';
 import { pidAlive } from './pid.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -289,41 +290,6 @@ function makeLockToken() {
   return process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex');
 }
 
-function reclaimLockFile(file, expectedRaw) {
-  const claim = file + '.reclaim-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
-  try {
-    fs.renameSync(file, claim);
-  } catch {
-    return false;
-  }
-  try {
-    if (expectedRaw !== undefined) {
-      let current = null;
-      try {
-        current = fs.readFileSync(claim, 'utf8');
-      } catch {
-        current = null;
-      }
-      if (current !== null && current !== expectedRaw) {
-        // Another process replaced the lock just before our rename; restore it if no new file exists.
-        try {
-          fs.linkSync(claim, file);
-        } catch {
-          /* a newer lock is already in place */
-        }
-        return false;
-      }
-    }
-    return true;
-  } finally {
-    try {
-      fs.rmSync(claim, { force: true });
-    } catch {
-      /* best-effort */
-    }
-  }
-}
-
 function privateDir(dir) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
@@ -388,70 +354,42 @@ function withLockFile(file, opts, fn) {
   }
   const token = makeLockToken();
   const startedMs = Date.now();
+  function lockText() {
+    return JSON.stringify({ pid: process.pid, at: startedMs, updatedAt: Date.now(), token: token }) + '\n';
+  }
+  // The raw text of the lock while it is still ours, else null.
+  function ownText() {
+    const raw = _lockfile.readRaw(file);
+    const cur = raw === null ? null : _lockfile.parseLock(raw);
+    return cur && cur.token === token ? raw : null;
+  }
   function refreshLock() {
     try {
-      const now = Date.now();
-      _fsutil.atomicWrite(
-        file,
-        JSON.stringify({ pid: process.pid, at: startedMs, updatedAt: now, token: token }) + '\n',
-        0o600,
-      );
+      const raw = ownText();
+      if (raw !== null) _lockfile.replaceLockFile(file, raw, lockText());
     } catch {
       /* best-effort */
     }
   }
+  function isLive(cur) {
+    if (!cur.pid || !pidAlive(cur.pid)) return false;
+    // Never steal a lock held by a live PID unless its heartbeat is hours old (PID reuse).
+    const beat = Number(cur.updatedAt || cur.at || 0);
+    return !(beat > 0 && Date.now() - beat > EMBED_LOCK_STALE_MS);
+  }
   let acquired = false;
-  while (true) {
-    let fd = null;
+  for (;;) {
     try {
-      fd = fs.openSync(file, 'wx', 0o600);
-      const now = Date.now();
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: now, updatedAt: now, token: token }) + '\n', 'utf8');
-      fs.closeSync(fd);
-      fd = null;
-      acquired = true;
-      break;
-    } catch (e) {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          /* ignore */
-        }
-      }
-      if (!e || e.code !== 'EEXIST') {
-        if (Date.now() >= deadline) break;
-        try {
-          fs.mkdirSync(dir, { recursive: true });
-        } catch {
-          /* ignore */
-        }
-      } else {
-        let rawText = null;
-        let cur = null;
-        try {
-          rawText = fs.readFileSync(file, 'utf8');
-          cur = JSON.parse(rawText);
-        } catch {
-          cur = null;
-        }
-        const dead = !cur || !cur.pid || !pidAlive(cur.pid);
-        const beat = cur ? Number(cur.updatedAt || cur.at || 0) : 0;
-        // Never steal a lock held by a live PID unless its heartbeat is hours old (PID reuse).
-        const pidReusedOrAbandoned = cur && beat > 0 && Date.now() - beat > EMBED_LOCK_STALE_MS;
-        if (dead || pidReusedOrAbandoned) {
-          reclaimLockFile(file, rawText);
-          continue;
-        }
-      }
-      if (Date.now() >= deadline) break;
-      const rem = Math.max(1, Math.min(20, deadline - Date.now()));
+      acquired = _lockfile.claimLockFile(file, lockText(), isLive).acquired;
+    } catch {
       try {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, rem);
+        fs.mkdirSync(dir, { recursive: true });
       } catch {
         /* ignore */
       }
     }
+    if (acquired || Date.now() >= deadline) break;
+    sleepSync(Math.max(1, Math.min(20, deadline - Date.now())));
   }
   // Never run the critical section unlocked: if the lock could not be acquired within the
   // deadline, skip the write rather than risking a lockless overwrite.
@@ -459,11 +397,9 @@ function withLockFile(file, opts, fn) {
   try {
     return { acquired: true, value: fn(refreshLock) };
   } finally {
-    let rawText = null;
     try {
-      rawText = fs.readFileSync(file, 'utf8');
-      const cur = JSON.parse(rawText);
-      if (cur && cur.token === token) reclaimLockFile(file, rawText);
+      const raw = ownText();
+      if (raw !== null) _lockfile.removeLockFile(file, raw);
     } catch {
       /* ignore */
     }
@@ -899,16 +835,26 @@ function writeEmbedLock(ctx, info, shard) {
     const targetShard = parseShard(shard || (info && info.shard) || null);
     const payload = Object.assign({ updatedAt: Date.now() }, info);
     if (targetShard) payload.shard = { k: targetShard.k, n: targetShard.n };
-    _fsutil.atomicWrite(embedLockPath(ctx, targetShard), JSON.stringify(payload) + '\n', 0o600);
+    const text = JSON.stringify(payload) + '\n';
+    const file = embedLockPath(ctx, targetShard);
+    const raw = _lockfile.readRaw(file);
+    if (raw === null) {
+      _lockfile.createLockFile(file, text);
+      return;
+    }
+    const cur = _lockfile.parseLock(raw);
+    // A run whose lock was taken over (its heartbeat was hours old after a sleep) leaves the new holder's lock alone.
+    const ours = cur && (cur.token ? cur.token === payload.token : cur.pid === process.pid);
+    if (ours) _lockfile.replaceLockFile(file, raw, text);
   } catch {
     /* best-effort */
   }
 }
 
-// Atomically claim `embed.lock` (or `embed-<k>of<n>.lock` for a shard) via O_CREAT|O_EXCL (`wx`)
+// Atomically claim `embed.lock` (or `embed-<k>of<n>.lock` for a shard) through lockfile.js
 // so two concurrent workers never duplicate work or overwrite each other's lock. Unsharded runs
 // refuse while any shard lock is live; shard runs refuse while an unsharded lock or a different `n`
-// is live. Stale locks are reclaimed via atomic rename + content verification, and any `ps`
+// is live. A stale lock is taken over by exactly one process, and any `ps`
 // identity check happens outside `meta.lock`.
 function acquireEmbedLock(ctx, info, shard) {
   const targetShard = parseShard(shard || (info && info.shard) || null);
@@ -955,54 +901,28 @@ function acquireEmbedLock(ctx, info, shard) {
           reason: conflictReason(targetShard, entry.shard),
         };
       }
-      reclaimLockFile(entry.file, entry.rawText === null ? undefined : entry.rawText);
+      if (entry.rawText !== null) _lockfile.removeLockFile(entry.file, entry.rawText);
     }
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let fd = null;
-      try {
-        fd = fs.openSync(file, 'wx', 0o600);
-        try {
-          fs.writeFileSync(fd, JSON.stringify(payload) + '\n', 'utf8');
-        } finally {
-          fs.closeSync(fd);
-          fd = null;
-        }
-        return { acquired: true, token: token };
-      } catch (e) {
-        if (fd !== null) {
-          try {
-            fs.closeSync(fd);
-          } catch {
-            /* ignore */
-          }
-        }
-        if (!e || e.code !== 'EEXIST') return { acquired: false, error: e };
-        let rawText = null;
-        let cur = null;
-        try {
-          rawText = fs.readFileSync(file, 'utf8');
-          cur = JSON.parse(rawText);
-        } catch {
-          cur = null;
-        }
-        if (cur && cur.pid === process.pid) {
-          const keepToken = cur.token || token;
-          writeEmbedLock(ctx, Object.assign({}, payload, { token: keepToken }), targetShard);
-          return { acquired: true, token: keepToken };
-        }
-        if (embedLockHolderAlive(cur, { checkProcess: false })) {
-          return {
-            acquired: false,
-            holder: cur,
-            reason: targetShard ? 'shard-running' : 'unsharded-running',
-          };
-        }
-        if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) {
-          return { acquired: false, holder: cur };
-        }
-      }
+    let claim;
+    try {
+      claim = _lockfile.claimLockFile(file, JSON.stringify(payload) + '\n', function (cur) {
+        return cur.pid === process.pid || embedLockHolderAlive(cur, { checkProcess: false });
+      });
+    } catch (e) {
+      return { acquired: false, error: e };
     }
-    return { acquired: false };
+    if (claim.acquired) return { acquired: true, token: token };
+    const cur = claim.holder;
+    if (cur && cur.pid === process.pid) {
+      const keepToken = cur.token || token;
+      writeEmbedLock(ctx, Object.assign({}, payload, { token: keepToken }), targetShard);
+      return { acquired: true, token: keepToken };
+    }
+    return {
+      acquired: false,
+      holder: cur,
+      reason: targetShard ? 'shard-running' : 'unsharded-running',
+    };
   });
   return res.acquired && res.value ? res.value : { acquired: false };
 }
@@ -1014,7 +934,7 @@ function releaseEmbedLock(ctx, expectedToken, shard) {
     const cur = JSON.parse(rawText);
     if (!cur) return;
     if (expectedToken ? cur.token === expectedToken || cur.pid === process.pid : cur.pid === process.pid) {
-      reclaimLockFile(file, rawText);
+      _lockfile.removeLockFile(file, rawText);
     }
   } catch {
     /* best-effort */
@@ -1053,50 +973,24 @@ function acquireBuildLock(ctx) {
   const token = makeLockToken();
   const startedAt = (ctx && ctx.now && ctx.now()) || new Date().toISOString();
   const payload = { pid: process.pid, startedAt: startedAt, token: token };
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let fd = null;
-    try {
-      fd = fs.openSync(file, 'wx', 0o600);
-      try {
-        fs.writeFileSync(fd, JSON.stringify(payload) + '\n', 'utf8');
-      } finally {
-        fs.closeSync(fd);
-        fd = null;
-      }
-      return { acquired: true, owned: true, token: token };
-    } catch (e) {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          /* ignore */
-        }
-      }
-      if (!e || e.code !== 'EEXIST') return { acquired: false, error: e };
-      let rawText = null;
-      let cur = null;
-      try {
-        rawText = fs.readFileSync(file, 'utf8');
-        cur = JSON.parse(rawText);
-      } catch {
-        cur = null;
-      }
-      if (cur && cur.pid === process.pid) {
-        return { acquired: true, owned: false, token: cur.token || null };
-      }
-      if (
-        cur &&
+  let claim;
+  try {
+    claim = _lockfile.claimLockFile(file, JSON.stringify(payload) + '\n', function (cur) {
+      if (cur.pid === process.pid) return true;
+      return (
         Number.isInteger(cur.pid) &&
         cur.pid > 1 &&
         pidAlive(cur.pid) &&
         !buildLockPredatesBoot(cur, Date.now(), os.uptime())
-      ) {
-        return { acquired: false, holder: cur };
-      }
-      if (rawText === null) continue;
-      reclaimLockFile(file, rawText);
-    }
+      );
+    });
+  } catch (e) {
+    return { acquired: false, error: e };
   }
+  if (claim.acquired) return { acquired: true, owned: true, token: token };
+  const cur = claim.holder;
+  if (cur && cur.pid === process.pid) return { acquired: true, owned: false, token: cur.token || null };
+  if (cur) return { acquired: false, holder: cur };
   let holder = null;
   try {
     holder = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -1121,7 +1015,7 @@ function releaseBuildLock(ctx, expectedToken) {
     const rawText = fs.readFileSync(file, 'utf8');
     const cur = JSON.parse(rawText);
     if (cur && expectedToken && cur.token === expectedToken) {
-      reclaimLockFile(file, rawText);
+      _lockfile.removeLockFile(file, rawText);
     }
   } catch {
     /* best-effort */
@@ -5854,6 +5748,11 @@ function listRawShardSliceLocks(rctx) {
   }
   return out;
 }
+// The holder of a raw lock (build or shard slice) is at work: its process runs and the lock is not hours old.
+function rawLockLive(cur) {
+  const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
+  return !!(cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS);
+}
 function rawBuildLockState(rctx) {
   let cur = null;
   try {
@@ -5861,8 +5760,7 @@ function rawBuildLockState(rctx) {
   } catch {
     cur = null;
   }
-  const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-  const live = !!(cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS);
+  const live = rawLockLive(cur);
   return { live: live, exclusive: live && cur.purpose !== 'embed-raw', data: cur };
 }
 function acquireRawShardSliceLock(rctx, shard) {
@@ -5877,44 +5775,21 @@ function acquireRawShardSliceLock(rctx, shard) {
     shard: s.label,
   };
   const body = JSON.stringify(payload) + '\n';
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (rawBuildLockState(rctx).live) return null;
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600);
-      try {
-        fs.writeFileSync(fd, body, 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      // Dekker re-check: if a raw build/rescrub claimed raw/build.lock concurrently, yield immediately.
-      if (rawBuildLockState(rctx).live) {
-        releaseRawShardSliceLock(rctx, s, token);
-        return null;
-      }
-      return token;
-    } catch (e) {
-      if (!e || e.code !== 'EEXIST') throw e;
-      let rawText = null;
-      let cur = null;
-      try {
-        rawText = fs.readFileSync(file, 'utf8');
-        cur = JSON.parse(rawText);
-      } catch {
-        cur = null;
-      }
-      const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-      if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS) return null;
-      if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) return null;
-    }
+  if (rawBuildLockState(rctx).live) return null;
+  if (!_lockfile.claimLockFile(file, body, rawLockLive).acquired) return null;
+  // Dekker re-check: if a raw build/rescrub claimed raw/build.lock concurrently, yield immediately.
+  if (rawBuildLockState(rctx).live) {
+    releaseRawShardSliceLock(rctx, s, token);
+    return null;
   }
-  return null;
+  return token;
 }
 function releaseRawShardSliceLock(rctx, shard, token) {
   const file = rawShardSliceLockPath(rctx, shard);
   try {
     const rawText = fs.readFileSync(file, 'utf8');
     const cur = JSON.parse(rawText);
-    if (cur && cur.token === token) reclaimLockFile(file, rawText);
+    if (cur && cur.token === token) _lockfile.removeLockFile(file, rawText);
   } catch {
     /* gone already */
   }
@@ -5922,7 +5797,7 @@ function releaseRawShardSliceLock(rctx, shard, token) {
 
 function sleepSync(ms) {
   try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    _lockfile.pause(ms);
   } catch {
     /* no Atomics.wait: spin is not worth it, the caller just retries sooner */
   }
@@ -5950,63 +5825,48 @@ function acquireRawLock(rctx, opts) {
   if (opts.purpose) info.purpose = opts.purpose;
   const body = JSON.stringify(info) + '\n';
   const waitUntil = opts.waitEmbedMs > 0 ? Date.now() + opts.waitEmbedMs : 0;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600);
-      fs.writeFileSync(fd, body, 'utf8');
-      fs.closeSync(fd);
-      // Wait for any live raw shard embedding slice locks to yield before returning the exclusive raw lock.
-      for (;;) {
-        let liveShard = false;
-        for (const entry of listRawShardSliceLocks(rctx)) {
-          const cur = entry.data;
-          const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-          if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS && cur.pid !== process.pid) {
-            liveShard = true;
-            break;
-          }
-          if (!cur || !pidAlive(cur.pid) || age >= RAW_LOCK_STALE_MS) {
-            reclaimLockFile(entry.file, entry.rawText === null ? undefined : entry.rawText);
-          }
-        }
-        if (!liveShard) return token;
-        if (Date.now() < waitUntil) {
-          sleepSync(RAW_LOCK_POLL_MS);
-          continue;
-        }
-        releaseRawLock(rctx, token);
-        return null;
-      }
-    } catch (e) {
-      if (!e || e.code !== 'EEXIST') throw e;
-      let rawText = null;
-      let cur;
+  for (;;) {
+    const claim = _lockfile.claimLockFile(file, body, rawLockLive);
+    if (claim.acquired) break;
+    const cur = claim.holder;
+    // The slice of a raw embedding in another process ends soon: wait for it.
+    const slice = cur && rawLockLive(cur) && cur.purpose === 'embed-raw' && cur.pid !== process.pid;
+    if (!slice || Date.now() >= waitUntil) return null;
+    sleepSync(RAW_LOCK_POLL_MS);
+  }
+  // Wait for any live raw shard embedding slice locks to yield before returning the exclusive raw lock.
+  while (rawSliceInTheWay(rctx)) {
+    if (Date.now() >= waitUntil) {
+      releaseRawLock(rctx, token);
+      return null;
+    }
+    sleepSync(RAW_LOCK_POLL_MS);
+  }
+  return token;
+}
+
+// Does another process hold a raw shard slice? Dead slice locks are cleared on the way.
+function rawSliceInTheWay(rctx) {
+  for (const entry of listRawShardSliceLocks(rctx)) {
+    if (rawLockLive(entry.data)) {
+      if (entry.data.pid !== process.pid) return true;
+    } else if (entry.rawText !== null) {
       try {
-        rawText = fs.readFileSync(file, 'utf8');
-        cur = JSON.parse(rawText);
+        _lockfile.removeLockFile(entry.file, entry.rawText);
       } catch {
-        cur = null;
+        /* a dead lock that cannot be deleted blocks nobody */
       }
-      const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-      if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS) {
-        if (cur.purpose === 'embed-raw' && cur.pid !== process.pid && Date.now() < waitUntil) {
-          sleepSync(RAW_LOCK_POLL_MS);
-          attempt = -1; // the holder's slice ends soon: try again from the top
-          continue;
-        }
-        return null;
-      }
-      if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) return null;
     }
   }
-  return null;
+  return false;
 }
 
 function releaseRawLock(rctx, token) {
   const file = rawLockPath(rctx);
   try {
-    const cur = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (cur && cur.token === token) fs.rmSync(file, { force: true });
+    const rawText = fs.readFileSync(file, 'utf8');
+    const cur = JSON.parse(rawText);
+    if (cur && cur.token === token) _lockfile.removeLockFile(file, rawText);
   } catch {
     /* gone already */
   }
@@ -10859,6 +10719,11 @@ export {
   buildBitsNow,
   backgroundStatus,
   acquireEmbedLock,
+  writeEmbedLock as _writeEmbedLock,
+  acquireBuildLock as _acquireBuildLock,
+  acquireRawLock as _acquireRawLock,
+  acquireRawShardSliceLock as _acquireRawShardSliceLock,
+  withLockFile as _withLockFile,
   spawnBackgroundEmbed,
   parseSince,
   lexical,

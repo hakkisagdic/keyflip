@@ -1,0 +1,127 @@
+// FAB-5248: every lock file of the conversation index, raced by real processes over a dead lock. Before
+// src/lockfile.js a lock was created empty and filled afterwards, and a dead one was moved out of the way by
+// whoever had seen it, so two processes held one lock, or nobody did.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import * as lockfile from '../src/lockfile.js';
+import * as convindex from '../src/convindex.js';
+import { tmpdir } from './helpers.js';
+import { raceForLock, wrongRounds, deadPid } from './helpers-lockrace.js';
+
+function plantDead(...parts) {
+  const pid = deadPid();
+  return function (configDir) {
+    const file = path.join(configDir, 'conv-index', ...parts);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const now = Date.now();
+    const at = new Date(now).toISOString();
+    fs.writeFileSync(file, JSON.stringify({ pid: pid, at: now, updatedAt: now, startedAt: at, token: 'dead' }) + '\n');
+  };
+}
+
+const DEAD_LOCK_RACES = [
+  ['build.lock', 'convindex.js', '(m, ctx) => m._acquireBuildLock(ctx).acquired', ['build.lock']],
+  [
+    'embed.lock',
+    'convindex.js',
+    '(m, ctx) => m.acquireEmbedLock(ctx, { pid: process.pid, startedAt: new Date().toISOString() }).acquired',
+    ['embed.lock'],
+  ],
+  [
+    'raw/build.lock',
+    'convindex.js',
+    '(m, ctx) => !!m._acquireRawLock({ convIndexDir: path.join(ctx.configDir, "conv-index", "raw") })',
+    ['raw', 'build.lock'],
+  ],
+  [
+    'raw/build.shard-1of2.lock',
+    'convindex.js',
+    '(m, ctx) => !!m._acquireRawShardSliceLock({ convIndexDir: path.join(ctx.configDir, "conv-index", "raw") }, "1/2")',
+    ['raw', 'build.shard-1of2.lock'],
+  ],
+];
+
+for (const [name, module, take, parts] of DEAD_LOCK_RACES) {
+  test('FAB-5248: of many processes that meet a dead ' + name + ' exactly one takes it', async function () {
+    const held = await raceForLock(tmpdir(), { module: module, take: take, plant: plantDead(...parts) });
+    assert.deepStrictEqual(wrongRounds(held), []);
+  });
+}
+
+// meta.lock and writes.lock are held by a function call, so two holders are seen as two calls that overlap: each
+// call marks its own start and end in a shared folder and looks for a rival's open mark.
+const INSIDE =
+  '() => { const d = path.join(ctx.configDir, "in"); fs.mkdirSync(d, { recursive: true });' +
+  ' const f = path.join(d, String(process.pid)); fs.writeFileSync(f, "");' +
+  ' const alone = () => fs.readdirSync(d).length === 1; let ok = alone();' +
+  ' for (const end = Date.now() + 2; Date.now() < end; ) ok = alone() && ok;' +
+  ' ok = alone() && ok; fs.rmSync(f); return ok; }';
+const CALL_RACES = [
+  [
+    'meta.lock',
+    'convindex.js',
+    'm._withLockFile(path.join(ctx.configDir, "conv-index", "meta.lock"), { timeoutMs: 20000 }, ',
+  ],
+  ['writes.lock', 'writeindex.js', 'm._withWriteLock(ctx, { lockTimeoutMs: 20000 }, '],
+];
+
+for (const [name, module, call] of CALL_RACES) {
+  test('FAB-5248: two processes never work under ' + name + ' at the same time, dead lock or not', async function () {
+    const parts = name === 'writes.lock' ? ['writes', name] : [name];
+    const rounds = 40;
+    const seen = await raceForLock(tmpdir(), {
+      module: module,
+      rounds: rounds,
+      take: 'async (m, ctx) => { const fs = (await import("fs")).default; return ' + call + INSIDE + '); }',
+      plant: plantDead(...parts),
+    });
+    const bad = seen.flatMap((all, r) => all.filter((x) => !x.acquired || !x.value).map((x) => [r, x]));
+    assert.deepStrictEqual(bad, []);
+    assert.strictEqual(seen.flat().length, rounds * 6, 'every process had its turn in every round');
+  });
+}
+
+test('FAB-5248: a raw build and a raw embedding slice never hold their locks together', async function () {
+  const held = await raceForLock(tmpdir(), {
+    module: 'convindex.js',
+    rounds: 100,
+    take:
+      '(m, ctx, rival) => { const c = { convIndexDir: path.join(ctx.configDir, "conv-index", "raw") };' +
+      ' return rival % 2 ? m._acquireRawLock(c) && "build" : m._acquireRawShardSliceLock(c, "1/2") && "slice"; }',
+    plant: (configDir) => fs.mkdirSync(path.join(configDir, 'conv-index', 'raw'), { recursive: true }),
+  });
+  assert.deepStrictEqual(
+    held.filter((h) => h.length > 1),
+    [],
+  );
+});
+
+test('FAB-5248: an embedding run whose lock was taken over leaves the new holder alone', function () {
+  const ctx = { configDir: tmpdir() };
+  const info = { pid: process.pid, startedAt: new Date().toISOString() };
+  const mine = convindex.acquireEmbedLock(ctx, info);
+  assert.strictEqual(mine.acquired, true);
+  const file = convindex.embedLockPath(ctx);
+  // Our own heartbeat keeps the lock ours.
+  convindex._writeEmbedLock(ctx, { ...info, token: mine.token, done: 3 });
+  assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).done, 3);
+  // The Mac slept for hours; another process took the lock before our next heartbeat.
+  const theirs = JSON.stringify({ pid: process.ppid, updatedAt: Date.now(), token: 'theirs' }) + '\n';
+  fs.writeFileSync(file, theirs);
+  convindex._writeEmbedLock(ctx, { ...info, token: mine.token, done: 4 });
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), theirs);
+});
+
+test('FAB-5248: a lock an older keyflip has just created empty is not taken for a dead one', function () {
+  const file = path.join(tmpdir(), 'x.lock');
+  fs.writeFileSync(file, '');
+  const isLive = () => true;
+  assert.deepStrictEqual(lockfile.claimLockFile(file, '{}', isLive), { acquired: false, holder: null });
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), '');
+  const old = new Date(Date.now() - 60 * 1000);
+  fs.utimesSync(file, old, old);
+  assert.deepStrictEqual(lockfile.claimLockFile(file, '{}', isLive), { acquired: true });
+  assert.deepStrictEqual(fs.readdirSync(path.dirname(file)), ['x.lock'], 'no guard or draft stays behind');
+});

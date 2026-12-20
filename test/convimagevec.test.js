@@ -12,6 +12,7 @@ import http from 'http';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import * as iv from '../src/convimagevec.js';
+import * as lock from '../src/lock.js';
 import * as convindex from '../src/convindex.js';
 import * as config from '../src/config.js';
 import * as mcp from '../src/mcp.js';
@@ -1323,8 +1324,7 @@ test('FAB-5248: a process that died while deleting a dead lock does not block la
   const ctx = ctxOf();
   putImage(ctx, png(880, 890));
   const file = deadLock(ctx);
-  const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 16);
-  const marker = file + '.dead-' + hash;
+  const marker = lock._guardFor(file, fs.readFileSync(file, 'utf8'));
   const opts = { post: server().post, duty: 100, sleep: async function () {} };
   fs.writeFileSync(marker, JSON.stringify({ pid: process.pid, token: 'm', at: new Date().toISOString() }));
   assert.strictEqual((await iv.run(ctx, opts)).busy, true);

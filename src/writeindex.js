@@ -14,6 +14,7 @@ import * as config from './config.js';
 import * as secretscan from './secretscan.js';
 import * as secretpaths from './secretpaths.js';
 import * as fsutil from './fsutil.js';
+import * as _lockfile from './lockfile.js';
 import { pidAlive } from './pid.js';
 
 const SCHEMA_VERSION = 1;
@@ -162,41 +163,6 @@ function isSecretTarget(targetPath) {
 
 // ---- locking -------------------------------------------------------------------------------
 
-
-function reclaimLockFile(file, expectedRaw) {
-  const claim = file + '.reclaim-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
-  try {
-    fs.renameSync(file, claim);
-  } catch {
-    return false;
-  }
-  try {
-    if (expectedRaw !== undefined) {
-      let current = null;
-      try {
-        current = fs.readFileSync(claim, 'utf8');
-      } catch {
-        /* ignore */
-      }
-      if (current !== null && current !== expectedRaw) {
-        try {
-          fs.linkSync(claim, file);
-        } catch {
-          /* newer lock already exists */
-        }
-        return false;
-      }
-    }
-    return true;
-  } finally {
-    try {
-      fs.rmSync(claim, { force: true });
-    } catch {
-      /* best-effort */
-    }
-  }
-}
-
 function withWriteLock(ctx, opts, fn) {
   const file = lockPath(ctx);
   const waitMs =
@@ -204,57 +170,29 @@ function withWriteLock(ctx, opts, fn) {
   const deadline = Date.now() + waitMs;
   const token = process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex');
   fs.mkdirSync(dirOf(ctx), { recursive: true });
+  const now = Date.now();
+  const text = JSON.stringify({ pid: process.pid, at: now, updatedAt: now, token: token }) + '\n';
+  const isLive = function (cur) {
+    if (!cur.pid || !pidAlive(cur.pid)) return false;
+    const beat = Number(cur.updatedAt || cur.at || 0);
+    return !(beat > 0 && Date.now() - beat > LOCK_STALE_MS);
+  };
   let acquired = false;
   for (;;) {
     try {
-      const fd = fs.openSync(file, 'wx', 0o600);
-      try {
-        const now = Date.now();
-        fs.writeFileSync(
-          fd,
-          JSON.stringify({ pid: process.pid, at: now, updatedAt: now, token: token }) + '\n',
-          'utf8',
-        );
-      } finally {
-        fs.closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (e) {
-      if (e && e.code === 'EEXIST') {
-        let rawText = null;
-        let cur = null;
-        try {
-          rawText = fs.readFileSync(file, 'utf8');
-          cur = JSON.parse(rawText);
-        } catch {
-          /* ignore */
-        }
-        const dead = !cur || !cur.pid || !pidAlive(cur.pid);
-        const beat = cur ? Number(cur.updatedAt || cur.at || 0) : 0;
-        const stale = cur && beat > 0 && Date.now() - beat > LOCK_STALE_MS;
-        if (dead || stale) {
-          reclaimLockFile(file, rawText);
-          continue;
-        }
-      }
-      if (Date.now() >= deadline) break;
-      const rem = Math.max(1, Math.min(20, deadline - Date.now()));
-      try {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, rem);
-      } catch {
-        /* ignore */
-      }
+      acquired = _lockfile.claimLockFile(file, text, isLive).acquired;
+    } catch {
+      /* tried again until the deadline */
     }
+    if (acquired || Date.now() >= deadline) break;
+    _lockfile.pause(Math.max(1, Math.min(20, deadline - Date.now())));
   }
   if (!acquired) return { acquired: false };
   try {
     return { acquired: true, value: fn() };
   } finally {
     try {
-      const rawText = fs.readFileSync(file, 'utf8');
-      const cur = JSON.parse(rawText);
-      if (cur && cur.token === token) reclaimLockFile(file, rawText);
+      _lockfile.removeLockFile(file, text);
     } catch {
       /* ignore */
     }
@@ -1676,7 +1614,8 @@ function measureStore(ctx) {
       if (ent.isDirectory()) {
         walk(p, underBlobs || p === bDir);
       } else if (ent.isFile()) {
-        if (ent.name === 'writes.lock' || ent.name.includes('.tmp-') || ent.name.includes('.reclaim-')) continue;
+        if (ent.name.startsWith('writes.lock') || ent.name.includes('.tmp-') || ent.name.includes('.reclaim-'))
+          continue;
         try {
           totalBytes += fs.statSync(p).size;
           if (underBlobs) totalBlobs++;
@@ -2036,6 +1975,7 @@ export {
   classifyBash,
   extractLine,
   build,
+  withWriteLock as _withWriteLock,
   listPaths,
   resolveTargetKey,
   readEvents,
