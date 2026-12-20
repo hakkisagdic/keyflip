@@ -114,6 +114,59 @@ test('FAB-5248: an embedding run whose lock was taken over leaves the new holder
   assert.strictEqual(fs.readFileSync(file, 'utf8'), theirs);
 });
 
+test('FAB-5248: the heartbeat of a run does not bring back a lock that is gone', function () {
+  const ctx = { configDir: tmpdir() };
+  const info = { pid: process.pid, startedAt: new Date().toISOString() };
+  const mine = convindex.acquireEmbedLock(ctx, info);
+  const file = convindex.embedLockPath(ctx);
+  fs.rmSync(file); // a shard run cleared it as dead while this process slept, and now holds its own
+  const shard = convindex.acquireEmbedLock(ctx, info, '1/2');
+  assert.strictEqual(shard.acquired, true);
+  convindex._writeEmbedLock(ctx, { ...info, token: mine.token, done: 5 });
+  assert.strictEqual(fs.existsSync(file), false, 'two conflicting runs would both hold a live lock');
+});
+
+test('FAB-5248: a conflicting lock that is refreshed at the last moment stays and keeps the other run out', function () {
+  const ctx = { configDir: tmpdir() };
+  const file = convindex.embedLockPath(ctx);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const text = (pid, at) => JSON.stringify({ pid: pid, updatedAt: at, token: 'theirs' }) + '\n';
+  fs.writeFileSync(file, text(process.ppid, 1)); // its heartbeat is ages old: judged dead
+  const fresh = text(process.ppid, Date.now());
+  const link = fs.linkSync;
+  let met = 0;
+  fs.linkSync = function (from, to) {
+    // The remover takes its guard: the look is behind it, the compare still ahead.
+    if (String(to).startsWith(file + '.rm-') && met++ === 0) fs.writeFileSync(file, fresh);
+    return link(from, to);
+  };
+  let res;
+  try {
+    res = convindex.acquireEmbedLock(ctx, { pid: process.pid, startedAt: new Date().toISOString() }, '1/2');
+  } finally {
+    fs.linkSync = link;
+  }
+  assert.strictEqual(met, 1, 'the heartbeat came in between');
+  assert.strictEqual(res.acquired, false);
+  assert.strictEqual(res.holder.pid, process.ppid);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), fresh);
+  assert.deepStrictEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)], 'no lock of the refused run stays');
+});
+
+test('FAB-5248: a conflicting lock an older keyflip has just created empty keeps the other run out', function () {
+  const ctx = { configDir: tmpdir() };
+  const file = convindex.embedLockPath(ctx);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '');
+  const take = () => convindex.acquireEmbedLock(ctx, { pid: process.pid, startedAt: new Date().toISOString() }, '1/2');
+  assert.strictEqual(take().acquired, false);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), '');
+  const old = new Date(Date.now() - 60 * 1000);
+  fs.utimesSync(file, old, old);
+  assert.strictEqual(take().acquired, true, 'a crash left it: it does not block for ever');
+  assert.strictEqual(fs.existsSync(file), false);
+});
+
 test('FAB-5248: a lock an older keyflip has just created empty is not taken for a dead one', function () {
   const file = path.join(tmpdir(), 'x.lock');
   fs.writeFileSync(file, '');
