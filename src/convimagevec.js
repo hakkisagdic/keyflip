@@ -433,133 +433,44 @@ function readVectors(store) {
 }
 
 // ---- the run lock --------------------------------------------------------------------------
-const EMPTY_LOCK_STALE_MS = 5 * 1000;
-const GUARD_DEPTH = 3;
-
 function lockToken() {
   return process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex');
 }
 
-function lockContent(token) {
-  return JSON.stringify({ pid: process.pid, token: token || lockToken(), at: new Date().toISOString() });
-}
-
-function readRawLock(file) {
+// Take a dead lock out of the way without deleting one another process just created: rename it,
+// check that the bytes we moved are the bytes we saw, and restore it if they are not.
+function reclaimDeadLock(file, expectedRaw) {
+  const claim = file + '.reclaim-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
   try {
-    return fs.readFileSync(file, 'utf8');
+    fs.renameSync(file, claim);
   } catch {
-    return null;
-  }
-}
-
-function emptyLockStale(file) {
-  try {
-    return Date.now() - fs.statSync(file).mtimeMs > EMPTY_LOCK_STALE_MS;
-  } catch (e) {
-    if (e && e.code === 'ENOENT') return null;
     return false;
   }
-}
-
-// Create `file` with its full fsynced content in one atomic step (write temp, hard-link to name,
-// unlink temp) so no racing process ever sees an empty lock file. Falls back to `wx` on file
-// systems without hard links, where an empty file is treated as mid-write until EMPTY_LOCK_STALE_MS.
-function createLockExclusive(file, content, st) {
-  if (st.linkable) {
-    const tmp = file + '.' + lockToken() + '.tmp';
-    try {
-      const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    if (expectedRaw !== undefined) {
+      let current = null;
       try {
-        fs.writeSync(fd, content);
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-      fs.linkSync(tmp, file);
-      return true;
-    } catch (e) {
-      if (e && e.code === 'EEXIST') return false;
-      if (e && (e.code === 'EPERM' || e.code === 'ENOTSUP' || e.code === 'ENOSYS' || e.code === 'EXDEV')) {
-        st.linkable = false;
-      } else {
-        throw e;
-      }
-    } finally {
-      try {
-        fs.rmSync(tmp, { force: true });
+        current = fs.readFileSync(claim, 'utf8');
       } catch {
-        /* best effort */
+        current = null;
       }
-    }
-  }
-  let fd;
-  try {
-    fd = fs.openSync(file, 'wx', 0o600);
-  } catch (e) {
-    if (e && e.code === 'EEXIST') return false;
-    throw e;
-  }
-  try {
-    fs.writeSync(fd, content);
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
-    return true;
-  } catch (e) {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      /* ignore */
-    }
-    try {
-      fs.rmSync(file, { force: true });
-    } catch {
-      /* ignore */
-    }
-    throw e;
-  }
-}
-
-function isLiveLockContent(raw) {
-  let cur;
-  try {
-    cur = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  return cur && Number.isInteger(cur.pid) && pidAlive(cur.pid) && !predatesBoot(cur.at) ? cur : null;
-}
-
-// Compare-and-remove serialized by a per-content guard file (same protocol as src/lock.js): never
-// renames or removes a live winner's lock that replaced `expectedRaw` between our read and reclaim.
-function removeLockIfSame(file, expectedRaw, st, depth) {
-  const guard = file + '.rm-' + crypto.createHash('sha256').update(expectedRaw).digest('hex').slice(0, 16);
-  const mine = lockContent();
-  for (let tries = 0; tries < 5; tries++) {
-    if (createLockExclusive(guard, mine, st)) {
-      try {
-        if (readRawLock(file) !== expectedRaw) return 'changed';
-        if (expectedRaw === '' && emptyLockStale(file) !== true) return 'changed';
-        fs.rmSync(file, { force: true });
-        return 'removed';
-      } finally {
+      if (current !== null && current !== expectedRaw) {
         try {
-          if (readRawLock(guard) === mine) fs.rmSync(guard, { force: true });
+          fs.linkSync(claim, file);
         } catch {
-          /* best effort */
+          /* a newer lock is already in place */
         }
+        return false;
       }
     }
-    const g = readRawLock(guard);
-    if (g === null) continue;
-    if (g === '') {
-      if (emptyLockStale(guard) !== true || depth >= GUARD_DEPTH) return 'busy';
-      removeLockIfSame(guard, g, st, depth + 1);
-      continue;
+    return true;
+  } finally {
+    try {
+      fs.rmSync(claim, { force: true });
+    } catch {
+      /* best effort */
     }
-    if (isLiveLockContent(g) || depth >= GUARD_DEPTH) return 'busy';
-    removeLockIfSame(guard, g, st, depth + 1);
   }
-  return 'busy';
 }
 
 // A lock from before the last boot is dead even when its process number is alive again: the number
@@ -570,47 +481,53 @@ function predatesBoot(at) {
   return Number.isFinite(written) && written < Date.now() - os.uptime() * 1000 - 60 * 1000;
 }
 
-function makeLockHandle(file, content, st) {
-  let released = false;
-  return {
-    ok: true,
-    release: function () {
-      if (released) return;
-      released = true;
-      try {
-        removeLockIfSame(file, content, st, 0);
-      } catch {
-        /* best effort */
-      }
-    },
-  };
-}
-
 function acquireLock(ctx) {
   ensureDir(rootDir(ctx));
   const file = lockPath(ctx);
-  const content = lockContent();
-  const st = { linkable: true };
-  for (let attempt = 0; attempt < 20; attempt++) {
-    if (createLockExclusive(file, content, st)) return makeLockHandle(file, content, st);
-    const raw = readRawLock(file);
-    if (raw === null) continue;
-    if (raw === '') {
-      const stale = emptyLockStale(file);
-      if (stale === null) continue;
-      if (!stale) return { ok: false, pid: null };
-      if (removeLockIfSame(file, raw, st, 0) === 'removed' && createLockExclusive(file, content, st))
-        return makeLockHandle(file, content, st);
-      continue;
+  const token = lockToken();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const fd = fs.openSync(file, 'wx', 0o600);
+      try {
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: token, at: new Date().toISOString() }));
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const mine = readJson(file);
+      if (!mine || mine.token !== token)
+        return { ok: false, pid: mine && Number.isInteger(mine.pid) ? mine.pid : null };
+      return {
+        ok: true,
+        release: function () {
+          try {
+            const cur = readJson(file);
+            if (cur && cur.token === token) fs.rmSync(file, { force: true });
+          } catch {
+            /* best effort */
+          }
+        },
+      };
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') throw e;
+      let raw = null;
+      try {
+        raw = fs.readFileSync(file, 'utf8');
+      } catch {
+        raw = null;
+      }
+      let cur = null;
+      try {
+        cur = raw == null ? null : JSON.parse(raw);
+      } catch {
+        cur = null;
+      }
+      if (cur && Number.isInteger(cur.pid) && pidAlive(cur.pid) && !predatesBoot(cur.at))
+        return { ok: false, pid: cur.pid };
+      if (raw != null) reclaimDeadLock(file, raw);
     }
-    const live = isLiveLockContent(raw);
-    if (live) return { ok: false, pid: live.pid };
-    if (removeLockIfSame(file, raw, st, 0) === 'removed' && createLockExclusive(file, content, st))
-      return makeLockHandle(file, content, st);
   }
-  const finalRaw = readRawLock(file);
-  const finalLive = finalRaw ? isLiveLockContent(finalRaw) : null;
-  return { ok: false, pid: finalLive ? finalLive.pid : null };
+  return { ok: false, pid: null };
 }
 
 // ---- HTTP ----------------------------------------------------------------------------------
