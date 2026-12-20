@@ -7753,6 +7753,16 @@ async function callFromStdin(ctx, io) {
   }
 }
 
+// The tools a server exposes: every tool, or the `allowedTools` set (src/mcpexpose.js) in TOOLS order.
+function exposedTools(opts) {
+  const allowed = opts && opts.allowedTools;
+  return allowed
+    ? TOOLS.filter(function (t) {
+        return allowed.has(t.name);
+      })
+    : TOOLS;
+}
+
 async function handle(ctx, msg, opts) {
   // A message without an id is a NOTIFICATION — the spec forbids replying to it,
   // whatever its method. Process nothing that needs a response and stay silent.
@@ -7788,12 +7798,23 @@ async function handle(ctx, msg, opts) {
     case 'ping':
       return respond({});
     case 'tools/list':
-      return respond({ tools: TOOLS.map(toolDescriptor) });
+      return respond({ tools: exposedTools(opts).map(toolDescriptor) });
     case 'tools/call': {
       const params = msg.params || {};
       const toolName = params.name;
       if (typeof toolName !== 'string' || !toolName) {
         return rpcError(-32602, 'unknown tool: ' + toolName);
+      }
+      // A tool outside the exposed set answers exactly like a tool that does not exist, BEFORE the
+      // stale-code delegation, so a filtered server never runs (or reveals) a hidden tool.
+      if (opts && opts.allowedTools && !opts.allowedTools.has(toolName)) {
+        return rpcError(-32602, 'unknown tool: ' + toolName);
+      }
+      if (opts && opts.remote && params.arguments && params.arguments.redact === false) {
+        return respond({
+          content: [{ type: 'text', text: 'redact:false is not available over remote MCP; secrets stay masked' }],
+          isError: true,
+        });
       }
       const staleMode = readStaleMode(ctx);
       const tracker = (opts && opts.staleTracker) || getDefaultTracker(staleMode === 'off');
@@ -7928,6 +7949,7 @@ function serve(ctx, io) {
   const activeChildren = new Set();
   const callOpts = {
     staleTracker: staleTracker,
+    allowedTools: io.allowedTools || null,
     spawn: io.spawn,
     env: io.env,
     nowMs: io.nowMs,
@@ -8019,4 +8041,4 @@ function serve(ctx, io) {
   });
 }
 
-export { serve, handle, callFromStdin, TOOLS, PROTOCOL_VERSION };
+export { serve, handle, handleEnvelope, exposedTools, callFromStdin, TOOLS, PROTOCOL_VERSION, SUPPORTED_VERSIONS };

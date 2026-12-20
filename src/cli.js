@@ -38,6 +38,10 @@ import * as router from './router.js';
 import * as sync from './sync.js';
 import * as sessions from './sessions.js';
 import * as mcp from './mcp.js';
+import * as _mcpargs from './mcpargs.js';
+import * as _mcpexpose from './mcpexpose.js';
+import * as _mcphttp from './mcphttp.js';
+import * as _mcpauth from './mcpauth.js';
 import * as proxy from './proxy.js';
 import * as proxyroutes from './proxyroutes.js';
 import * as tiers from './tiers.js';
@@ -668,6 +672,9 @@ function usage() {
   print('  keyflip import <file|->       restore accounts from an export (--force overwrites)');
   print('  keyflip mcp [--setup|--register]  MCP server over stdio for agents (--register wires it');
   print('                                 into Claude Code + Desktop with absolute paths)');
+  print('  keyflip mcp --http [--port N] [--tools readonly|all|<names>] [--public-url URL]');
+  print('                                 remote MCP (Streamable HTTP, OAuth login, 127.0.0.1 only)');
+  print('  keyflip mcp passwd | token new|list|revoke   remote MCP login password / static bearer tokens');
   print('  keyflip install-skill         install the keyflip skill into every agent on this machine');
   print('  keyflip upgrade               update keyflip itself (auto-detects install method)');
   print('  keyflip reset [--soft] [--logout [--no-desktop]]   FACTORY reset: DELETE all keyflip data');
@@ -4743,12 +4750,126 @@ function cmdSurfaces(ctx, rest) {
   );
 }
 
-// MCP server (stdio) so agents can inspect/switch accounts themselves.
-async function cmdMcp(ctx, rest) {
-  if (rest[0] === 'call') {
-    return mcp.callFromStdin(ctx);
+// Read one line from the terminal with NOTHING echoed (not even a mask: the length stays private too).
+// -> the line, or null when the prompt is closed without one (Ctrl-D, Ctrl-C).
+function askNoEcho(question) {
+  return new Promise(function (resolve) {
+    const rl = _readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true });
+    rl._writeToOutput = function () {};
+    process.stderr.write(question);
+    let answer = null;
+    rl.on('close', function () {
+      process.stderr.write('\n');
+      resolve(answer);
+    });
+    rl.question('', function (a) {
+      answer = a || '';
+      rl.close();
+    });
+  });
+}
+
+// `keyflip mcp passwd`: the login password of the remote (HTTP) MCP server.
+async function cmdMcpPasswd(ctx) {
+  if (!process.stdin.isTTY) return fail('keyflip mcp passwd needs a terminal (the password is read without echo)');
+  const a = await askNoEcho('New remote MCP password (min ' + _mcpauth.MIN_PASSWORD + ' chars): ');
+  const b = a === null ? null : await askNoEcho('Repeat: ');
+  if (a === null || b === null) return fail('cancelled; nothing was changed');
+  if (a !== b) return fail('the two entries differ; nothing was changed');
+  try {
+    _mcpauth.setPassword(ctx, a);
+  } catch (e) {
+    return fail(e.message);
   }
-  if (rest.indexOf('--register') !== -1) {
+  logmod.log('mcp-http password set');
+  print(style.ok('✅') + ' remote MCP password set. Earlier OAuth logins are no longer valid.');
+}
+
+// `keyflip mcp token new|list|revoke`: static bearer tokens for CLI clients. `args` comes from mcpargs.parse.
+function cmdMcpToken(ctx, args) {
+  if (args.form === 'token new') {
+    const r = _mcpauth.newStaticToken(ctx, args.name);
+    logmod.log('mcp-http static token created id=' + r.id);
+    if (JSON_MODE) return jsonOut({ id: r.id, token: r.token });
+    print('Token ' + style.bold(r.id) + ' (shown once; only its hash is kept):');
+    print(r.token);
+    return;
+  }
+  if (args.form === 'token list') {
+    const rows = _mcpauth.listStaticTokens(ctx);
+    if (JSON_MODE) return jsonOut({ tokens: rows });
+    if (!rows.length) return print('no static tokens');
+    rows.forEach(function (t) {
+      print('  ' + t.id + '  ' + (t.name || '-') + '  ' + style.dim(t.createdAt || ''));
+    });
+    return;
+  }
+  // Only a well-formed id is repeated: the word can be the token itself.
+  if (!_mcpauth.revokeStaticToken(ctx, args.id))
+    return fail('no static token with ' + (/^[0-9a-f]{8}$/.test(args.id) ? 'id ' + args.id : 'that id'));
+  logmod.log('mcp-http static token revoked id=' + args.id);
+  if (JSON_MODE) return jsonOut({ revoked: args.id });
+  print(style.ok('✅') + ' revoked ' + args.id);
+}
+
+// `keyflip mcp --http`: the remote server (Streamable HTTP + OAuth). Runs until SIGINT/SIGTERM.
+async function cmdMcpHttp(ctx, args) {
+  let exposed;
+  try {
+    exposed = _mcpexpose.resolve(mcp.TOOLS, args.tools || 'readonly');
+  } catch (e) {
+    return failUsage(e.message);
+  }
+  exposed.warnings.forEach(function (w) {
+    process.stderr.write('warning: ' + w + '\n');
+  });
+  if (!_mcpauth.hasPassword(ctx))
+    return fail('no login password is set for the remote MCP server. Run first: keyflip mcp passwd');
+  let srv;
+  try {
+    srv = await _mcphttp.start(ctx, {
+      port: args.port != null ? args.port : 8797,
+      allowedTools: exposed.names,
+      publicUrl: args.publicUrl,
+      allowHosts: args.allowHosts,
+      allowOrigins: args.allowOrigins,
+      trustProxy: args.trustProxy,
+    });
+  } catch (e) {
+    return fail(e.message);
+  }
+  process.stderr.write(
+    'keyflip MCP (HTTP) on http://127.0.0.1:' +
+      srv.port +
+      '/mcp  resource ' +
+      srv.resource +
+      '  tools: ' +
+      exposed.names.size +
+      ' (' +
+      exposed.spec +
+      ')\n',
+  );
+  return new Promise(function (resolve) {
+    const stop = function () {
+      process.removeListener('SIGINT', stop);
+      process.removeListener('SIGTERM', stop);
+      srv.close().then(resolve, resolve);
+    };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+  });
+}
+
+// MCP server (stdio) so agents can inspect/switch accounts themselves; `--http` serves it remotely.
+async function cmdMcp(ctx, rest) {
+  const parsed = _mcpargs.parse(rest);
+  if (!parsed.args) return failUsage(parsed.error);
+  const args = parsed.args;
+  if (args.form === 'call') return mcp.callFromStdin(ctx);
+  if (args.form === 'passwd') return cmdMcpPasswd(ctx);
+  if (args.form.startsWith('token ')) return cmdMcpToken(ctx, args);
+  if (args.form === 'http') return cmdMcpHttp(ctx, args);
+  if (args.form === 'register') {
     // Write keyflip's own server entry (absolute node + script paths) into the registry and enable
     // it on every Anthropic surface whose config exists. Idempotent; other servers are untouched.
     mcpreg.add(ctx, 'keyflip', mcpreg.selfEntry());
@@ -4766,7 +4887,7 @@ async function cmdMcp(ctx, rest) {
     print(style.dim('  absolute paths — works from GUI launchers with a minimal $PATH. Reconnect it in the app.'));
     return 0;
   }
-  if (rest.indexOf('--setup') !== -1) {
+  if (args.form === 'setup') {
     const self = mcpreg.selfEntry();
     print('Add keyflip as an MCP server (or just run: ' + style.bold('keyflip mcp --register') + '):');
     print('');
@@ -4787,8 +4908,22 @@ async function cmdMcp(ctx, rest) {
     );
     return;
   }
+  // stdio exposes every tool unless --tools narrows it (same grammar as --http). The flag with an empty
+  // value fails closed to `readonly`, exactly as --http does; it never means "everything".
+  let allowedTools = null;
+  if (args.tools !== null) {
+    try {
+      const exposed = _mcpexpose.resolve(mcp.TOOLS, args.tools);
+      allowedTools = exposed.names;
+      exposed.warnings.forEach(function (w) {
+        process.stderr.write('warning: ' + w + '\n');
+      });
+    } catch (e) {
+      return failUsage(e.message);
+    }
+  }
   logmod.log('mcp server started');
-  return mcp.serve(ctx);
+  return mcp.serve(ctx, allowedTools ? { allowedTools: allowedTools } : undefined);
 }
 
 // Install the bundled agent skill into every agent on this machine that reads one. Claude keeps
