@@ -335,8 +335,10 @@ test('unverified agent flow writes unknown desktop cache over older appLive entr
     });
     const ctxNoPw = Object.assign({}, ctx);
     delete ctxNoPw.safeStoragePassword;
+    // null = the password was looked up and is not there; without the field the flow asks the real Keychain.
+    const ctxNullPw = Object.assign({}, ctx, { safeStoragePassword: null });
     let running = true;
-    const out = await dr.switchViaAgent(ctxNoPw, 'acct-a', {
+    const out = await dr.switchViaAgent(ctxNullPw, 'acct-a', {
       nowMs: NOW,
       isRunning: () => running,
       quit: async () => {
