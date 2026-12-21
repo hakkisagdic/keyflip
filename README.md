@@ -546,6 +546,11 @@ merge. keyflip manages ChatGPT's _login_ (`keyflip chatgpt`), not its chat histo
   each one under its own id, and a switch quits/reopens the browser once for all of them.
   `keyflip browser status --browser chrome` covers every profile; pass a full id to
   narrow to one.
+- The **Claude in Chrome extension** keeps its own sign-in in the profile, outside the cookies.
+  `keyflip browser capture <account>` saves it too (quit the browser first), and a switch or
+  `browser sync` puts the target account's back; `keyflip browser status` lists which accounts
+  have a saved one. keyflip never reads whose it is, so sign in to the extension as that account
+  before you capture.
 - A **403 means the Cloudflare clearance went stale** — not that you are logged out.
   `keyflip chat --flush` closes and reopens the app once, then retries.
 - Search matches chat **titles**; message bodies are in your local transcripts — use
@@ -1017,6 +1022,7 @@ keyflip conv index --schedule --interval 30        # keep it current unattended 
 keyflip conv search "database migration"          # BM25 now; hybrid once vectors exist
 keyflip conv search "database migration" --account gmail   # …and only that account's chats
 keyflip conv search -- git push --force           # after a bare -- everything is the query, dash words too
+keyflip conv search "database migration" --mine   # …and only what you typed (no answers, tool output, reminders)
 keyflip conv context "database migration"         # a ready-to-paste RAG block with cited sources
 keyflip conv show a7dc93d0                        # read one chat, noise stripped
 keyflip conv export --all --obsidian --out ~/Documents/Vault
@@ -1158,6 +1164,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   `keyflip conv index --embed --rebuild-profanity` (only chunks whose masked text changed are
   re-embedded), and inspect the active setting and masked chunk count via `keyflip conv status` or
   `keyflip_conv_status`.
+- **An opencode database outside the known folders** (an agent with its own data folder) is indexed once you
+  name it: `keyflip config set conv.extraOpencodeDbs /path/to/opencode.db,~/other/data` (absolute paths, a
+  file or its folder). A named place without a database is reported by `conv index`.
+- **`conv search --mine`** cuts your own words out of the chunks the index already holds, so no re-index is
+  needed. Subagent sessions are left out; a prompt that a script sent through a session of its own still
+  counts as typed. In hybrid and semantic mode the vectors stand for the whole turn, the text shown is yours alone.
 - **History outlives the chat file (`conv.keepDeleted`, default `on`).** When a source file is deleted,
   its row, chunk text and vectors stay in the index: `conv search`, `list`, `context` and `show` treat it
   like any other conversation. `conv show` / `keyflip_conv_show` / `conv export` rebuild a deleted

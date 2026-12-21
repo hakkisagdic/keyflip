@@ -809,6 +809,7 @@ function usage() {
   print('  keyflip browser [status|logout|capture|sync]  BROWSER claude.ai account: capture saves it under an');
   print('                                 account (so `keyflip chat --as` can read it), sync restores one;');
   print('                                 logout clears it — the Chrome extension inherits this session');
+  print("                                 capture and sync (browser closed) carry the Claude extension's own sign-in too");
   print('  keyflip kiro apikey [add|list|test|remove]  Kiro API key (KIRO_API_KEY) references in the Keychain;');
   print(
     '                                 add --keychain-service <name> | --key-file -; --length to read bytes (off by default)',
@@ -1312,7 +1313,13 @@ async function cmdSwitch(ctx, rest) {
   }
   const browserJson = function (res) {
     return res
-      ? { synced: res.synced, already: res.already, skipped: res.skipped, unverified: res.unverified || [] }
+      ? {
+          synced: res.synced,
+          already: res.already,
+          skipped: res.skipped,
+          unverified: res.unverified || [],
+          extensions: res.extensions || [],
+        }
       : undefined;
   };
 
@@ -10660,8 +10667,9 @@ async function cmdRecall(ctx, rest) {
 // Kiro, Gemini, Command Code and the foreign adapters through the same shape, and no live store is modified.
 const CONV_USAGE = [
   'usage: keyflip conv [list] [--app claude,codex,kiro,…] [--since 7d] [--cwd <dir>] [--search T] [--account <name>] [--no-subagents] [--limit N] [--json]',
-  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw] [--images]',
+  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--mine] [--raw] [--images]',
   '                                     a query that starts with a dash, or holds the name of an option, goes after a bare --: conv search -- --raw layer',
+  '                                     --mine keeps only what you typed: no answers, tool output, reminders or agent messages',
   '                                     --images finds pictures by a phrase via their Qwen3-VL vectors (needs `conv index --embed-images`)',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
@@ -12838,6 +12846,11 @@ async function cmdConv(ctx, rest) {
   if (sub === 'search' || sub === 'context') {
     if (!query) return fail(CONV_USAGE);
     const mode = convMode(args) || 'hybrid';
+    if (args.indexOf('--mine') !== -1) {
+      if (sub === 'context') return fail('--mine belongs to `conv search`: a context block needs the answers too.');
+      const other = args.indexOf('--raw') !== -1 ? '--raw' : args.indexOf('--images') !== -1 ? '--images' : null;
+      if (other) return fail('--mine keeps only what you typed, and ' + other + ' searches something else: drop one.');
+    }
     if (sub === 'search' && args.indexOf('--images') !== -1) {
       const badMode = ['--raw', '--lexical', '--semantic', '--hybrid', '--exact'].filter(function (flag) {
         return args.indexOf(flag) !== -1;
@@ -12914,6 +12927,8 @@ async function cmdConv(ctx, rest) {
       hasImage: args.indexOf('--has-image') !== -1,
       // FAB-2914 D2: also search the raw layer (tool inputs/outputs, thinking, cut text); hits name their layer.
       raw: args.indexOf('--raw') !== -1,
+      // FAB-5087: only the owner's own words.
+      mine: args.indexOf('--mine') !== -1,
       // FAB-4937: skip the sign-bit prefilter and score every vector (the old, slower exact path).
       exact: args.indexOf('--exact') !== -1,
     };
@@ -12987,8 +13002,17 @@ async function cmdConv(ctx, rest) {
         vectors: r.vectors || 0,
         ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
+        ...(qopts.mine ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
       });
-    if (!r.hits.length) return print('No conversation matched "' + query + '".');
+    if (r.mineUnread)
+      print(
+        style.warn('·') +
+          ' ' +
+          r.mineUnread +
+          ' weaker matching conversation(s) were not read for --mine: narrow with --app/--since/--cwd or a rarer word.',
+      );
+    if (!r.hits.length)
+      return print((qopts.mine ? 'Nothing you typed matched "' : 'No conversation matched "') + query + '".');
     return convPrintHits(query, r, limit.value);
   }
 
@@ -13068,7 +13092,12 @@ async function cmdConv(ctx, rest) {
       .join(' · ');
     print(style.bold(conv.title));
     print(style.dim(head));
-    if (conv.fromIndex) print(style.dim('shown from the index'));
+    if (conv.fromIndex)
+      print(
+        style.dim(
+          'shown from the index: the chat’s own file is gone. Tool calls are not part of this text (`keyflip conv search --raw` finds them).',
+        ),
+      );
     // Which account worked on it, and how that is known: the user's word, or the switch
     // timeline. A guess is printed as a guess.
     const acct = _convaccounts.explain(ctx, conv);
@@ -18663,6 +18692,43 @@ function printBrowserLeg(name, em, res) {
         ') — not counting as verified.',
     );
   });
+  printExtensionLines(name, em, res.extensions);
+}
+
+// One line per browser for the Claude in Chrome extension's own sign-in (FAB-648).
+function printExtensionLines(name, em, rows) {
+  (rows || []).forEach(function (r) {
+    if (r.extension === 'restored') {
+      print('  ' + style.ok('↳') + ' ' + r.browser + ": the Claude extension's saved sign-in is back too.");
+      if (r.unsaved)
+        print(
+          '    ' +
+            style.dim('the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).'),
+        );
+    } else if (r.extension === 'no-snapshot') {
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' ' +
+          r.browser +
+          ': no saved extension sign-in — sign in to the extension once as ' +
+          emailDomainLabel(name, em) +
+          ', quit the browser, then `keyflip browser capture ' +
+          name +
+          '`.',
+      );
+    } else {
+      print(
+        '  ' +
+          style.err('✗') +
+          ' ' +
+          r.browser +
+          ": the Claude extension's sign-in could not be restored" +
+          (r.detail ? ': ' + r.detail : '') +
+          ' — it is as it was before.',
+      );
+    }
+  });
 }
 
 // `--only cli|app|browser[,…]` → which surfaces a switch moves. Default: all of them.
@@ -18698,6 +18764,8 @@ function saveBrowserSession(ctx, name) {
     const browser = _browser;
     browser.installed(ctx.home, { platform: ctx.platform }).forEach(function (b) {
       browser.saveSession(ctx.configDir, name, b, {});
+      // Only a refresh: nobody has said here that the extension is on this account.
+      browser.snapshotExtension(ctx.configDir, name, b, { auto: 'refresh' });
     });
   } catch (e) {
     /* best-effort */
@@ -18714,7 +18782,7 @@ function saveBrowserSession(ctx, name) {
 // differs from the named account is skipped, never saved.
 function browserCapture(ctx, name, opts) {
   opts = opts || {};
-  const browser = _browser;
+  const browser = opts.browser || _browser;
   const installed = opts.installed || browser.installed(ctx.home, { platform: ctx.platform });
   const read =
     opts.readClaudeCookies ||
@@ -18749,7 +18817,7 @@ function browserCapture(ctx, name, opts) {
       return lbl;
     };
   const wantOrg = orgOf(name);
-  const out = { name: name, email: emailOf(name), saved: [], skipped: [] };
+  const out = { name: name, email: emailOf(name), saved: [], skipped: [], extensions: [] };
   installed.forEach(function (b) {
     let ck = null;
     try {
@@ -18769,10 +18837,68 @@ function browserCapture(ctx, name, opts) {
       });
       return;
     }
-    if (save(name, b)) out.saved.push(b.name);
-    else out.skipped.push({ browser: b.name, reason: 'snapshot-failed' });
+    if (save(name, b)) {
+      out.saved.push(b.name);
+      // The Claude extension's own sign-in goes with it (FAB-648).
+      const e =
+        typeof browser.snapshotExtension === 'function'
+          ? browser.snapshotExtension(ctx.configDir, name, b, { run: opts.run })
+          : null;
+      if (e && e.reason !== 'no-extension-state')
+        out.extensions.push({ browser: b.name, saved: e.ok, reason: e.reason, detail: e.detail });
+    } else out.skipped.push({ browser: b.name, reason: 'snapshot-failed' });
   });
   return out;
+}
+
+// Per account and browser: is there a saved sign-in of the Claude extension, and from when. Only browsers
+// that have the extension or a saved copy of it are listed.
+function extensionSnapshotRows(ctx, browsers) {
+  const out = [];
+  const names = profiles.list(ctx.configDir);
+  browsers.forEach(function (b) {
+    const infos = names.map(function (n) {
+      return _browser.extensionSnapshotInfo(ctx.configDir, n, b);
+    });
+    if (!_browser.extensionStorePaths(b).length && !infos.some(Boolean)) return;
+    names.forEach(function (n, i) {
+      out.push({ account: n, browser: b.name, saved: !!infos[i], at: infos[i] ? infos[i].at : null });
+    });
+  });
+  return out;
+}
+
+function printExtensionCapture(name, rows) {
+  const open = rows.filter(function (e) {
+    return e.reason === 'browser-running';
+  });
+  rows.forEach(function (e) {
+    if (e.saved)
+      print(
+        '  ' +
+          style.ok('✅') +
+          ' ' +
+          e.browser +
+          ": the Claude extension's sign-in saved as '" +
+          name +
+          "' (keyflip cannot see whose it is: capture again if the extension is on another account).",
+      );
+    else if (e.reason !== 'browser-running')
+      print('  ' + style.err('✗') + ' ' + e.browser + ': extension state not saved: ' + (e.detail || e.reason) + '.');
+  });
+  // One line however many profiles are open: they share one browser, which is quit once.
+  if (open.length)
+    print(
+      '  ' +
+        style.warn('·') +
+        ' extension state not saved: quit ' +
+        open
+          .map(function (e) {
+            return e.browser;
+          })
+          .join(', ') +
+        ' first.',
+    );
 }
 
 // `keyflip browser [status|logout]` — Phase 2/3: see and reset the BROWSER's
@@ -18929,6 +19055,13 @@ async function cmdBrowser(ctx, rest) {
           emailDomainLabel(cliName, activeLabel) +
           '.',
       );
+    const extSaved = extensionSnapshotRows(ctx, list);
+    if (extSaved.length) {
+      print('Saved sign-ins of the Claude extension:');
+      extSaved.forEach(function (e) {
+        print('  ' + e.account + ' / ' + e.browser + ': ' + (e.saved ? 'yes, ' + String(e.at || '').slice(0, 10) : 'no'));
+      });
+    }
     jsonOut({
       active: activeLabel || activeOrg,
       cli: shown(cliName),
@@ -18939,6 +19072,7 @@ async function cmdBrowser(ctx, rest) {
       targetSurface: surfaces.target.surface,
       rotated: false,
       note: 'not rotated',
+      extensionSnapshots: extSaved,
       browsers: rows.map(function (row) {
         return {
           id: row.id,
@@ -19020,7 +19154,7 @@ async function cmdBrowser(ctx, rest) {
         'which account? usage: keyflip browser capture [<name>|--account <name>]  (the browser must be signed in as it)',
       );
     print('Saving the browser claude.ai session as ' + style.bold(profiles.email(ctx.configDir, name) || name) + ' …');
-    const r = browserCapture(ctx, name, { installed: list });
+    const r = browserCapture(ctx, name, { installed: list, browser: ctx.browser, run: ctx.run });
     r.saved.forEach(function (n) {
       print(
         '  ' + style.ok('✅') + ' ' + n + ': claude.ai session saved — `keyflip chat --as ' + name + '` can read it.',
@@ -19050,8 +19184,9 @@ async function cmdBrowser(ctx, rest) {
             ': no readable claude.ai session (sign into claude.ai there first).',
         );
     });
+    printExtensionCapture(name, r.extensions);
     if (!r.saved.length) return fail("nothing saved for '" + name + "'.");
-    jsonOut({ browserCapture: name, saved: r.saved, skipped: r.skipped });
+    jsonOut({ browserCapture: name, saved: r.saved, skipped: r.skipped, extensions: r.extensions });
     return;
   }
   if (sub === 'sync') {
@@ -19122,6 +19257,7 @@ async function cmdBrowser(ctx, rest) {
             ') — not reporting success.',
         );
     });
+    printExtensionLines(name, profiles.email(ctx.configDir, name), r.extensions);
     if (r.synced.length)
       print(
         style.dim(
@@ -19136,6 +19272,7 @@ async function cmdBrowser(ctx, rest) {
       skipped: r.skipped,
       verified: r.verified,
       verify: r.verify,
+      extensions: r.extensions,
     });
     return;
   }

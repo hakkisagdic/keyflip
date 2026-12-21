@@ -131,7 +131,8 @@ function noSessionSteps(name) {
 
 // Run the plan. deps: { browser, run, sleep, verifyWaitMs }. Never restores another account's session
 // (the snapshot store is keyed by account). Returns
-//   { synced: [name], skipped: [{browser, reason}], verified: bool, verify: [{browser, state, org?}] }
+//   { synced: [name], skipped: [{browser, reason}], verified: bool, verify: [{browser, state, org?}],
+//     extensions: [{browser, extension, detail?}] }
 async function execute(ctx, name, p, deps) {
   deps = deps || {};
   const br = deps.browser || _browser;
@@ -143,7 +144,7 @@ async function execute(ctx, name, p, deps) {
         setTimeout(r, ms);
       });
     };
-  const out = { synced: [], skipped: [], verified: false, verify: [] };
+  const out = { synced: [], skipped: [], verified: false, verify: [], extensions: [] };
   const wantOrg = targetOrg(ctx, name);
   for (let i = 0; i < p.browsers.length; i++) {
     const row = p.browsers[i];
@@ -163,6 +164,19 @@ async function execute(ctx, name, p, deps) {
       out.skipped.push({ browser: row.browser, reason: 'did-not-quit' });
       continue;
     }
+    // The extension's own sign-in moves with the cookies (FAB-648); the account the browser is leaving
+    // keeps its own first, as in a switch.
+    let extSaved = null;
+    if (typeof br.snapshotExtension === 'function') {
+      let ck = null;
+      try {
+        ck = br.readClaudeCookies(b, { run: run });
+      } catch {
+        ck = null;
+      }
+      const leaving = ck && _bs.signedIn(ck) ? _bs.orgOwner(ctx.configDir, ck.org) : '';
+      if (leaving && leaving !== name) extSaved = _bs.saveExtension(ctx, leaving, b, br, run);
+    }
     const r = br.restoreClaudeCookies(b, sql, { force: true });
     if (!r || !r.ok) {
       out.skipped.push({ browser: row.browser, reason: 'restore-failed' });
@@ -170,6 +184,8 @@ async function execute(ctx, name, p, deps) {
       continue;
     }
     out.synced.push(row.browser);
+    const ext = _bs.moveExtension(ctx, name, b, br, run, extSaved);
+    if (ext) out.extensions.push(ext);
     if (was) br.reopen(b, run);
   }
   if (out.synced.length) {

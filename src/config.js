@@ -434,6 +434,12 @@ SCHEMA['conv.sourceBudget'] = {
   max: 10000000,
   help: 'Maximum conversation sources kept per discovery pass (0 = no cap).',
 };
+SCHEMA['conv.extraOpencodeDbs'] = {
+  type: 'stringArray',
+  pathOnly: true,
+  default: [],
+  help: 'opencode databases outside the known folders, to index as well: absolute paths (a file, or the folder that holds opencode.db), separated by commas or as a JSON array.',
+};
 SCHEMA['conv.maxLoadFactor'] = {
   type: 'float',
   default: 0,
@@ -1160,7 +1166,7 @@ function schemaFor(key) {
 // throw a human message. This is the single validation gate every write passes.
 function coerce(schema, raw) {
   if (raw === null || raw === undefined) throw new Error('a value is required');
-  if (schema.type === 'stringArray') return coerceStringArray(raw);
+  if (schema.type === 'stringArray') return schema.pathOnly ? coercePathList(raw) : coerceStringArray(raw);
   if (schema.type === 'patternMap') return coercePatternMap(raw);
   const s = String(raw);
   if (schema.type === 'bool') {
@@ -1205,6 +1211,20 @@ function coerce(schema, raw) {
   return s;
 }
 
+// A list of paths: a JSON array, or plain text with commas between the paths. Every entry must be absolute.
+function coercePathList(raw) {
+  const plain = typeof raw === 'string' && raw.trim()[0] !== '[';
+  const list = plain
+    ? raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : raw;
+  const out = coerceStringArray(list);
+  if (!out.every(isPathShaped)) throw new Error('expected absolute paths (/… or ~/…); nothing was stored');
+  return Array.from(new Set(out));
+}
+
 // The closed set of path shapes a pathOnly key accepts (the same rule as src/keyfile.js).
 function isPathShaped(s) {
   return s === '~' || s.indexOf('~/') === 0 || path.isAbsolute(s);
@@ -1230,7 +1250,8 @@ function isValidStored(schema, value) {
     return true;
   }
   if (schema.type === 'enum') return typeof value === 'string' && (schema.values || []).indexOf(value) !== -1;
-  if (schema.type === 'stringArray') return validateStringArray(value);
+  if (schema.type === 'stringArray')
+    return validateStringArray(value) && (!schema.pathOnly || value.every(isPathShaped));
   if (schema.type === 'patternMap') {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     return Object.keys(value).every(function (k) {

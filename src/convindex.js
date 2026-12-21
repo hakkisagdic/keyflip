@@ -40,6 +40,7 @@ import * as _profanity from './profanity.js';
 import * as _profanityModel from './profanity-model.js';
 import * as _convscrub from './convscrub.js';
 import * as _convraw from './convraw.js';
+import * as _convmine from './convmine.js';
 import * as _gzlines from './gzlines.js';
 import * as _convforget from './convforget.js';
 import * as _ledger from './ledger.js';
@@ -2836,7 +2837,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
 // ---- show from the index, forget -----------------------------------------------------------
 
 // Rebuild a conversation from the stored row and chunk text, for a source whose file is gone.
-// Lossy by nature (chunks hold turns, tool results are not indexed, profanity stays masked), so
+// Lossy by nature (tool results are not in this layer, the time is kept per chunk, secrets and profanity stay masked), so
 // the result carries `fromIndex: true` and every renderer says "shown from the index".
 function loadFromIndex(ctx, id, opts) {
   if (isForgotten(id, forgottenKeysOf(ctx))) {
@@ -2885,22 +2886,20 @@ function loadFromIndex(ctx, id, opts) {
     });
     return out;
   };
-  chunks.forEach((c) => {
-    String(c.text)
-      .split(/\n\n(?=(?:User|Assistant): )/)
-      .forEach((part, i) => {
-        let role = c.role || 'system';
-        let text = part;
-        const m = /^(User|Assistant): ([\s\S]*)$/.exec(part);
-        if (m) {
-          role = m[1] === 'User' ? 'user' : 'assistant';
-          text = m[2];
-        }
-        const msg = { role: role, ts: i === 0 ? c.ts || null : null, text: text, tools: [] };
-        const imgs = imagesOf(text);
-        if (imgs.length) msg.images = imgs;
-        messages.push(msg);
-      });
+  _convmine.joinPieces(chunks, CHUNK_OVERLAP).forEach((c) => {
+    c.text.split(/\n\n(?=(?:User|Assistant): )/).forEach((part, i) => {
+      let role = c.role || 'system';
+      let text = part;
+      const m = /^(User|Assistant): ([\s\S]*)$/.exec(part);
+      if (m) {
+        role = m[1] === 'User' ? 'user' : 'assistant';
+        text = m[2];
+      }
+      const msg = { role: role, ts: i === 0 ? c.ts || null : null, text: text, tools: [] };
+      const imgs = imagesOf(text);
+      if (imgs.length) msg.images = imgs;
+      messages.push(msg);
+    });
   });
   const conv = {
     id: row.id,
@@ -9206,7 +9205,8 @@ function activeSources(ctx, meta, opts) {
   Object.keys(meta.sources).forEach((id) => {
     const s = meta.sources[id];
     if (isForgotten(id, forgotten)) return;
-    if (opts.excludeSubagents && s.surface === 'subagent') return;
+    // A subagent's "user" is the agent that started it, never the owner.
+    if ((opts.excludeSubagents || opts.mine) && s.surface === 'subagent') return;
     if (!matchesApps(s, opts.apps)) return;
     if (opts.sinceMs && Date.parse(s.updatedAt || '') < opts.sinceMs) return;
     if (
@@ -9282,6 +9282,43 @@ function diversify(hits, perConv) {
     out.push(h);
   }
   return out;
+}
+
+// `--mine` (FAB-5087): the token sidecar counts a whole chunk, so a term that only the answer holds would
+// count as the owner's. The matching chunks are read again and scored on the owner's own words; a chunk
+// where none of the terms is theirs drops out. Best matches first, and at most MINE_MAX_CONVS
+// conversations are read: how many were left unread is reported, never hidden.
+const MINE_MAX_CONVS = 5000;
+function rescoreMine(ctx, scored, scoreOf) {
+  const byConv = new Map();
+  scored.forEach((h) => {
+    const list = byConv.get(h.id);
+    if (list) list.push(h);
+    else byConv.set(h.id, [h]);
+  });
+  const out = [];
+  let read = 0;
+  for (const [id, list] of byConv) {
+    if (++read > MINE_MAX_CONVS) break;
+    const own = _convmine.ownerTexts(readChunks(chunkPath(ctx, id)), CHUNK_OVERLAP);
+    list.forEach((h) => {
+      const toks = own[h.chunk] ? _bm25.tokenize(own[h.chunk]) : [];
+      if (!toks.length) return;
+      const count = new Map();
+      toks.forEach((t) => count.set(tokenHash(t), (count.get(tokenHash(t)) || 0) + 1));
+      const tf = h.tf.map((pair) => [pair[0], count.get(tokenHash(pair[0])) || 0]).filter((pair) => pair[1]);
+      if (tf.length) out.push({ id: id, chunk: h.chunk, score: scoreOf(tf, toks.length) });
+    });
+  }
+  out.sort((a, b) => b.score - a.score);
+  return { scored: out, unread: Math.max(0, byConv.size - MINE_MAX_CONVS) };
+}
+
+// What a hit shows of its chunk: the whole text, or under `--mine` only the owner's words ('' = no hit).
+function hitText(chunks, i, opts, ownCache, id) {
+  if (!opts.mine) return chunks[i].text;
+  if (!ownCache.has(id)) ownCache.set(id, _convmine.ownerTexts(chunks, CHUNK_OVERLAP));
+  return ownCache.get(id)[i];
 }
 
 // ---- typo tolerance ------------------------------------------------------------------------
@@ -9522,24 +9559,32 @@ function lexical(ctx, query, opts) {
     });
   });
   const N = totalDocs;
-  const scored = docs.map((d) => {
+  const scoreOf = (tf, len) => {
     let score = 0;
-    d.tf.forEach((pair) => {
+    tf.forEach((pair) => {
       const q = pair[0];
       const f = pair[1];
       const n = df[q] || 1;
       const idf = Math.log(1 + (N - n + 0.5) / (n + 0.5));
-      const part = (idf * (f * (_bm25.K1 + 1))) / (f + _bm25.K1 * (1 - _bm25.B + (_bm25.B * d.len) / (avgdl || 1)));
+      const part = (idf * (f * (_bm25.K1 + 1))) / (f + _bm25.K1 * (1 - _bm25.B + (_bm25.B * len) / (avgdl || 1)));
       score += weight[q] === undefined ? part : part * weight[q];
     });
-    return { id: d.id, chunk: d.n, score: score };
-  });
+    return score;
+  };
+  let scored = docs.map((d) => ({ id: d.id, chunk: d.n, score: scoreOf(d.tf, d.len), tf: d.tf }));
   scored.sort((a, b) => b.score - a.score);
+  let mineUnread = 0;
+  if (opts.mine) {
+    const own = rescoreMine(ctx, scored, scoreOf);
+    scored = own.scored;
+    mineUnread = own.unread;
+  }
   // Hydrate only what can reach the page: text, role and ts come from the chunk file. Reading a
   // chunk file costs a file read plus a JSON parse per line, and most of the top candidates
   // belong to a conversation that is already on the page.
   const cap = opts.perConv == null ? 1 : Math.max(1, opts.perConv);
   const chunkCache = new Map();
+  const ownCache = new Map();
   const hits = [];
   const seen = Object.create(null);
   // Forked and resumed sessions contain the very same turns, so the best hits for a query are
@@ -9560,6 +9605,8 @@ function lexical(ctx, query, opts) {
     }
     const c = chunks[h.chunk];
     if (!c) continue;
+    const shown = hitText(chunks, h.chunk, opts, ownCache, h.id);
+    if (!shown) continue;
     const twin = c.h && seenHash.get(c.h);
     if (twin) {
       foldTwin(twin, h.id);
@@ -9568,7 +9615,7 @@ function lexical(ctx, query, opts) {
     }
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
-    const maskedBody = _convmask.maskConvOutput(c.text);
+    const maskedBody = _convmask.maskConvOutput(shown);
     const maskedTitle = _convmask.maskConvOutput(src.title || '');
     const hitMasked = maskedBody.count + maskedTitle.count;
     totalMasked += hitMasked;
@@ -9583,7 +9630,7 @@ function lexical(ctx, query, opts) {
       account: src.account || null,
       accountConfidence: src.accountConfidence || null,
       chunk: c.n,
-      role: c.role,
+      role: opts.mine ? 'user' : c.role,
       ts: c.ts,
       score: h.score,
       chunkHash: c.h || null,
@@ -9600,6 +9647,7 @@ function lexical(ctx, query, opts) {
   }
   const result = { ok: true, hits: hits, scanned: totalDocs, collapsed: collapsed, masked: totalMasked };
   if (fuzzy) result.fuzzy = fuzzy;
+  if (mineUnread) result.mineUnread = mineUnread;
   return result;
 }
 
@@ -10181,7 +10229,7 @@ async function semantic(ctx, query, opts) {
   // exact cosine. It is never trusted blindly: a missing, cut or outdated entry falls back to the
   // full scan, and `--exact` always does. More than 1% unreadable candidates also mean the full
   // scan, so a deleted vector file cannot quietly shrink the answer.
-  const want = Math.max(50, (opts.limit || 10) * 20); // enough to survive diversify
+  const want = Math.max(50, (opts.limit || 10) * 20) * (opts.mine ? 5 : 1); // enough to survive diversify (and `mine`)
   let scored = null;
   let covered = 0;
   let observedDim = 0;
@@ -10267,6 +10315,7 @@ async function semantic(ctx, query, opts) {
   }
   const needlesForQuery = needles(_bm25.tokenize(query), query);
   const chunkCache = new Map();
+  const ownCache = new Map();
   const hits = [];
   // Hydrate only what can reach the page: one chunk per conversation until the page is full.
   // Reading a chunk file costs a file read plus a JSON parse per line, and most of the top
@@ -10290,6 +10339,8 @@ async function semantic(ctx, query, opts) {
     }
     const c = chunks[h.i];
     if (!c) continue;
+    const shown = hitText(chunks, h.i, opts, ownCache, h.id);
+    if (!shown) continue;
     const twin = c.h && seenHash.get(c.h);
     if (twin) {
       foldTwin(twin, h.id);
@@ -10298,7 +10349,7 @@ async function semantic(ctx, query, opts) {
     }
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
-    const maskedBody = _convmask.maskConvOutput(c.text);
+    const maskedBody = _convmask.maskConvOutput(shown);
     const maskedTitle = _convmask.maskConvOutput(src.title || '');
     const hitMasked = maskedBody.count + maskedTitle.count;
     totalMasked += hitMasked;
@@ -10313,7 +10364,7 @@ async function semantic(ctx, query, opts) {
       account: src.account || null,
       accountConfidence: src.accountConfidence || null,
       chunk: c.n,
-      role: c.role,
+      role: opts.mine ? 'user' : c.role,
       ts: c.ts,
       score: h.score,
       chunkHash: c.h || null,
@@ -10427,7 +10478,8 @@ async function search(ctx, query, opts) {
   iopts._read.keyed = true;
   let r;
   try {
-    r = iopts.raw ? await searchLayers(ctx, query, iopts, mode) : await searchMode(ctx, query, iopts, mode);
+    // The raw layer holds what tools and models wrote: with `mine` there is nothing of it to search.
+    r = iopts.raw && !iopts.mine ? await searchLayers(ctx, query, iopts, mode) : await searchMode(ctx, query, iopts, mode);
   } finally {
     keyedSources = null;
   }
@@ -10570,6 +10622,7 @@ async function searchMode(ctx, query, opts, mode) {
     };
     if (sem.space) out.semanticSpace = sem.space;
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
+    if (lex.mineUnread) out.mineUnread = lex.mineUnread;
     return out;
   }
   return { ok: false, reason: 'bad-mode', hits: [] };

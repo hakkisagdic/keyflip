@@ -2073,6 +2073,11 @@ const TOOLS = [
           description:
             'Also search the raw layer (tool inputs and outputs, thinking text, cut or capped message text), scrubbed of secrets and personal data. Each hit names its `layer`; a raw hit is machine output or agent notes, not something a person said. Default false.',
         },
+        mine: {
+          type: 'boolean',
+          description:
+            "Only what the owner typed: answers, tool output, reminders and agent messages are left out, the snippet holds the owner's words alone, and subagent sessions are skipped. Works on an index built before this option. A prompt that a script or agent sent through its own session still counts as typed. Not with raw or images. Default false.",
+        },
         exact: {
           type: 'boolean',
           description:
@@ -2091,6 +2096,8 @@ const TOOLS = [
     run: async function (ctx, args) {
       const q = String(args.query || '').trim();
       if (!q) throw new Error('query is required');
+      if (args.mine === true && (args.raw === true || args.images === true))
+        throw new Error('mine: true keeps only what the owner typed; it does not combine with raw or images.');
       if (args.images === true) {
         if (args.raw === true)
           throw new Error(
@@ -2155,6 +2162,7 @@ const TOOLS = [
         limit: limit,
         perConv: Math.max(1, Math.min(20, Number(args.per_conv) || 1)),
         raw: args.raw === true,
+        mine: args.mine === true,
         exact: args.exact === true,
       });
       if (!r.ok) {
@@ -2181,6 +2189,7 @@ const TOOLS = [
         vectors: r.vectors || 0,
         ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
+        ...(args.mine === true ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
         hits: r.hits.map(function (h) {
           const snip = convRedactText(h.snippet || '', args);
           return {

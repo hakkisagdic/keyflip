@@ -23,14 +23,9 @@ import * as _chat from './chat.js';
 import * as profiles from './profiles.js';
 import { run as _run } from './exec.js';
 
-// Resolve the Chromium profile directory that holds `Preferences`:
-// on macOS `Cookies` sits directly in `<Profile>/Cookies`; on Windows Network Service puts it in
-// `<Profile>/Network/Cookies`, while `Preferences` remains in `<Profile>/Preferences`.
-function profileDirOf(b) {
-  if (b && b.profileDir) return b.profileDir;
-  const dir = path.dirname(b.cookies);
-  return path.basename(dir) === 'Network' ? path.dirname(dir) : dir;
-}
+// The Chromium profile directory that holds `Preferences`: on macOS `Cookies` sits directly in
+// `<Profile>/Cookies`; on Windows Network Service puts it in `<Profile>/Network/Cookies`.
+const profileDirOf = _browser.profileDirOf;
 
 // Chromium reopens the previous session after a quit only with restore_on_startup === 1. Anything
 // else (unset = the platform default, 4 = specific pages, 5 = new tab) loses the open tabs.
@@ -246,8 +241,34 @@ function preview(ctx, name, opts) {
   });
 }
 
+// The extension part of the leg (FAB-648): save the outgoing account's extension state, right after its
+// cookies, and put the target's back. Best-effort both ways: the extension never fails a switch.
+function saveExtension(ctx, account, b, br, run) {
+  if (typeof br.snapshotExtension !== 'function') return null;
+  try {
+    return br.snapshotExtension(ctx.configDir, account, b, { run: run, auto: 'jar' });
+  } catch {
+    return null;
+  }
+}
+// `saved` is what saveExtension said about the outgoing account: a sign-in that is replaced without having
+// been saved under any name is reported (`unsaved`), because nothing brings it back.
+function moveExtension(ctx, name, b, br, run, saved) {
+  if (typeof br.switchExtension !== 'function') return null;
+  let r;
+  try {
+    r = br.switchExtension(ctx.configDir, name, b, { run: run });
+  } catch (e) {
+    r = { extension: 'failed', detail: (e && e.code) || 'error' };
+  }
+  if (!r) return null;
+  const lost = r.extension === 'restored' && saved && !saved.ok && saved.reason !== 'no-extension-state';
+  return Object.assign({ browser: b.name }, r, lost ? { unsaved: true } : null);
+}
+
 // Execute the browser leg for `name`. Returns
-//   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }] }
+//   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }],
+//     extensions: [{ browser, extension: 'restored'|'no-snapshot'|'failed', detail?, unsaved? }] } (extensions: only profiles that have the extension)
 async function align(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
@@ -262,7 +283,7 @@ async function align(ctx, name, opts) {
   if (!isSupportedPlatform(br, ctx.platform) && !opts.anyPlatform) {
     return { synced: [], already: [], skipped: [], preserved: [] };
   }
-  const out = { synced: [], already: [], skipped: [], preserved: [], unverified: [] };
+  const out = { synced: [], already: [], skipped: [], preserved: [], unverified: [], extensions: [] };
   const wantOrg = targetOrg(ctx, name);
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
   // Several profiles of the SAME browser share one process: quit it once, restore every profile,
@@ -283,6 +304,7 @@ async function align(ctx, name, opts) {
       } catch (e) {
         /* best-effort */
       }
+      saveExtension(ctx, name, b, br, run); // refused by itself while the browser is open
       out.already.push(b.name);
       continue;
     }
@@ -306,6 +328,7 @@ async function align(ctx, name, opts) {
     }
     // Re-snapshot the account this browser is LEAVING (after the quit, so the jar is flushed).
     const outgoing = ck && signedIn(ck) ? orgOwner(ctx.configDir, ck.org) : '';
+    let extSaved = null;
     if (outgoing && outgoing !== name) {
       try {
         if (br.saveSession(ctx.configDir, outgoing, b, { run: run }))
@@ -313,10 +336,14 @@ async function align(ctx, name, opts) {
       } catch (e) {
         /* best-effort */
       }
+      extSaved = saveExtension(ctx, outgoing, b, br, run);
     }
     const r = br.restoreClaudeCookies(b, sql, { force: true, run: run });
-    if (r && r.ok) restored.push(b);
-    else out.skipped.push({ browser: b.name, reason: 'restore-failed' });
+    if (r && r.ok) {
+      restored.push(b);
+      const ext = moveExtension(ctx, name, b, br, run, extSaved);
+      if (ext) out.extensions.push(ext);
+    } else out.skipped.push({ browser: b.name, reason: 'restore-failed' });
   }
   Object.keys(reopen).forEach(function (proc) {
     const b = reopen[proc];
@@ -487,6 +514,8 @@ function status(ctx, opts) {
 
 export {
   align,
+  saveExtension,
+  moveExtension,
   preview,
   status,
   decide,
