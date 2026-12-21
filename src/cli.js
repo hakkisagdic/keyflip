@@ -35,6 +35,7 @@ import * as auditview from './auditview.js';
 import * as cost from './cost.js';
 import * as prices from './prices.js';
 import * as router from './router.js';
+import * as proxycache from './proxycache.js';
 import * as sync from './sync.js';
 import * as sessions from './sessions.js';
 import * as mcp from './mcp.js';
@@ -827,7 +828,8 @@ function usage() {
   print('                                 `config set proxy.guard report|mask|block` checks requests for');
   print('                                 personal data and secrets before they leave (default: off);');
   print('                                 `config set proxy.translate true` lets OpenAI-style clients and');
-  print('                                 providers work with Anthropic-style ones (not over a subscription)');
+  print('                                 providers work with Anthropic-style ones (not over a subscription);');
+  print('                                 `config set proxy.cache true` answers a repeated request from disk');
   print('  keyflip cooldown [clear <acct>|--all]   per-account cooldown readout / reset');
   print('  keyflip tier [<acct> <tier|auto>]       subscription tier per account (Free≠Opus): what the');
   print('                                 proxy may route to, and a manual override when detection is wrong');
@@ -4465,13 +4467,29 @@ function cmdCache(ctx, rest) {
   const args = rest.slice(1);
   if (sub === 'status' || sub === undefined) {
     const s = router.cacheStatus(ctx);
+    const saved = proxycache.savings(ctx);
     if (JSON_MODE) {
-      jsonOut(s);
+      jsonOut(Object.assign({}, s, { savings: saved }));
       return;
     }
     print('Response cache (' + s.dir + '):');
     print('  entries: ' + s.count + ' / ' + s.cap + '   ' + s.bytes + ' bytes');
     if (s.oldest) print('  oldest: ' + s.oldest + '   newest: ' + s.newest);
+    if (saved.hits) {
+      print(
+        '  saved: ' +
+          saved.hits +
+          ' request(s), ' +
+          (saved.inputTokens + saved.outputTokens) +
+          ' tokens, ~' +
+          cost.fmtUsd(saved.savedUsd) +
+          (saved.savedTry !== null ? ' (' + saved.savedTry.toFixed(2) + ' TRY)' : '') +
+          ' list price' +
+          (saved.estimated ? ' (est)' : ''),
+      );
+      if (saved.savedTry !== null && saved.withoutRate)
+        print('  (the TRY figure leaves out ' + saved.withoutRate + ' hit(s) made while no exchange rate was set)');
+    }
     return;
   }
   if (sub === 'purge') {
@@ -8226,6 +8244,7 @@ function printRouteLines(route) {
       c.server +
       's',
   );
+  if (route.policy.cache) print('  answer cache: on (keyflip cache status)');
   if (route.policy.translate) print('  translation: on (OpenAI chat/responses <-> Anthropic messages)');
   if (route.policy.requireVirtualKey) print('  virtual key: required (keyflip budget key list)');
   if (route.policy.guard !== 'off')

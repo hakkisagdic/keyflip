@@ -585,7 +585,7 @@ const CATALOG = [
     group: 'orchestration',
     safe: true,
     usage: 'keyflip cache <status|purge>',
-    desc: 'Response cache: show status or purge.',
+    desc: 'Response cache of the proxy (`proxy.cache`): status with what it saved in USD/TRY, or purge.',
   },
   {
     name: 'proxy',

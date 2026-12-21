@@ -249,6 +249,28 @@ test('the cache dir is bounded — oldest entries are evicted past the cap', fun
   assert.ok(router.cacheGet(ctx, { model: 'M', prompt: 'p4' }));
 });
 
+test('a byte limit evicts the oldest entries, and a large full cache makes room in one go', function () {
+  const ctx = makeCtx();
+  function put(i, opts) {
+    const now = new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString();
+    return router.cachePut(
+      ctx,
+      { model: 'M', prompt: 'p' + i, response: 'r'.repeat(1000) },
+      Object.assign({ now: now }, opts),
+    );
+  }
+  for (let i = 0; i < 5; i++) put(i, { maxBytes: 4000 });
+  const s = router.cacheStatus(ctx);
+  assert.ok(s.bytes <= 4000 && s.count >= 2, s.count + ' entries, ' + s.bytes + ' bytes');
+  const now = { now: '2026-01-01T00:01:00.000Z' };
+  assert.strictEqual(router.cacheGet(ctx, { model: 'M', prompt: 'p0' }, now), null);
+  assert.ok(router.cacheGet(ctx, { model: 'M', prompt: 'p4' }, now));
+  router.cachePurge(ctx, {});
+  for (let i = 0; i < 20; i++) put(i, { maxFiles: 20 });
+  assert.strictEqual(put(20, { maxFiles: 20 }).evicted, 3);
+  assert.strictEqual(put(21, { maxFiles: 20 }).evicted, 0, 'no scan of the whole folder at every write');
+});
+
 test('cachePurge removes everything, or only entries older than a cutoff', function () {
   const ctx = makeCtx();
   router.cachePut(ctx, { model: 'M', prompt: 'old', response: 'r' }, { now: '2026-01-01T00:00:00.000Z' });

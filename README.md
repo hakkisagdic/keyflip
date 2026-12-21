@@ -1388,6 +1388,20 @@ something the other side cannot do (`previous_response_id`, `n` > 1, built-in to
 that says so. The guard, routing rules and virtual keys apply as usual. Only API-key and local providers are
 used: over a Claude subscription login such a request is refused.
 
+#### Answer cache (`proxy.cache`)
+
+Off by default. `keyflip config set proxy.cache true` answers a repeated request from disk instead of paying
+for it again (API-key and local providers only):
+
+- Only the same request matches. Key order, line endings, outer blanks and `stream` do not count; every other
+  character does. There is no similarity matching, because a cache cannot know which difference matters.
+- An answer that holds personal data or a secret is never stored; the prompt is never written down, only its
+  hash. Providers and virtual keys do not share entries.
+- `proxy.cacheTtlSeconds` (24 h) and `proxy.cacheMaxMegabytes` (50) limit age and size; `keyflip cache purge`
+  empties it. A client skips it with `Cache-Control: no-cache`.
+- `keyflip cache status` shows what it saved: requests, tokens, USD at list price, and TRY when
+  `proxy.usdTryRate` is set. A hit on a local server saves tokens and counts no money.
+
 #### Declarative routing (`proxy-routes.json`)
 
 Everything above is the default. To decide **per request**, create

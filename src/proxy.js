@@ -18,6 +18,7 @@ import * as _cost from './cost.js';
 import * as prices from './prices.js';
 import * as proxyroutes from './proxyroutes.js';
 import * as proxybody from './proxybody.js';
+import * as proxycache from './proxycache.js';
 import * as proxyguard from './proxyguard.js';
 import * as proxystream from './proxystream.js';
 import * as proxytranslate from './proxytranslate.js';
@@ -911,6 +912,44 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
   }
 }
 
+// The cache entry this request would use (FAB-3372), or null. Only a request that goes to a provider with its
+// own key takes part: a subscription login is never a source of answers for anyone else.
+function cachePlanOf(ctx, req, up, grant) {
+  if (up.subscription) return null;
+  const active = provider.readActive(ctx);
+  return proxycache.plan(ctx, {
+    method: req.method,
+    path: req.path,
+    headers: req.headers,
+    body: req.body,
+    provider: active && active.name,
+    base: up.base,
+    vkeyId: grant && grant.id,
+  });
+}
+
+// Answer from the cache in the client's own format.
+function serveCached(ctx, clientRes, cached, hit, info) {
+  const answer = proxytranslate.createAnswer({
+    from: 'anthropic',
+    client: info.client,
+    inStream: false,
+    outStream: cached.stream,
+    includeUsage: !!(info.plan && info.plan.includeUsage),
+    created: Math.floor(info.nowMs / 1000),
+  });
+  answer.push(Buffer.from(JSON.stringify(hit.message)));
+  const headers = { 'content-type': cached.stream ? 'text/event-stream; charset=utf-8' : 'application/json' };
+  if (info.debug) {
+    headers['x-keyflip-cache'] = 'hit; age=' + Math.round((hit.ageMs || 0) / 1000);
+    if (info.guard) headers['x-keyflip-guard'] = headerSafe(info.guard);
+  }
+  clientRes.writeHead(200, headers);
+  clientRes.end(answer.end());
+  proxycache.recordHit(ctx, cached, hit.message, info.nowMs);
+  return { status: 200, cached: true, model: cached.model, route: 'answer cache' };
+}
+
 // The request on its way to an account. who = { client, grant }: the OpenAI API its client speaks, if any, and
 // its virtual key, if any.
 async function dispatch(ctx, original, clientRes, opts, who) {
@@ -985,11 +1024,24 @@ async function dispatch(ctx, original, clientRes, opts, who) {
   const apiClient = !!grant || !!who.client;
   if (apiClient && upstreamFor(ctx, order[0].name).subscription)
     return refuse(clientRes, SUBSCRIPTION_REFUSAL, who.client);
+  const cached = cachePlanOf(ctx, upstreamReq, upstreamFor(ctx, order[0].name), grant);
+  const hit = cached && proxycache.lookup(ctx, cached, clock());
+  if (hit)
+    return serveCached(ctx, clientRes, cached, hit, {
+      client: who.client,
+      plan: plan,
+      debug: debug,
+      guard: guarded.note,
+      nowMs: clock(),
+    });
   if (plan) {
     const wanted = proxybody.jsonOf(upstreamReq.body);
     plan.client = who.client;
     plan.outStream = !!wanted && wanted.stream === true;
     plan.inputEstimate = facts.tokens;
+  }
+  if (plan || cached) {
+    // The answer is read on its way through, so it must not come compressed.
     upstreamReq = Object.assign({}, upstreamReq, {
       headers: Object.assign(proxybody.without(upstreamReq.headers, ['accept-encoding']), {
         'accept-encoding': 'identity',
@@ -1089,6 +1141,7 @@ async function dispatch(ctx, original, clientRes, opts, who) {
           guard: guarded.note,
           grant: grant,
           plan: plan,
+          cached: cached,
           nowMs: atMs,
         });
       }
@@ -1160,6 +1213,7 @@ async function dispatch(ctx, original, clientRes, opts, who) {
         guard: guarded.note,
         grant: grant,
         plan: plan,
+        cached: cached,
         nowMs: atMs,
       });
     }
@@ -1212,6 +1266,26 @@ function answerRewriter(resp, info) {
   };
 }
 
+// Reads a passing answer for the cache. A model the chain fell back to is not the one that was asked, so its
+// answer is not kept.
+function cacheTap(ctx, resp, info) {
+  if (!info.cached || resp.status !== 200 || info.model !== info.cached.model) return null;
+  return proxytranslate.createAnswer({
+    from: info.plan ? info.plan.from : 'anthropic',
+    client: null,
+    inStream: proxystream.isEventStream(resp.headers),
+    outStream: false,
+    created: 0,
+    onMessage: function (message, exact) {
+      try {
+        if (exact) proxycache.store(ctx, info.cached, message, info.nowMs);
+      } catch {
+        /* an answer that could not be stored is only paid for again */
+      }
+    },
+  });
+}
+
 // Write the upstream response to the client exactly once, adding the route
 // debug headers (#10) when enabled. bodyOverride carries a peeked 429 body whose
 // stream has already been consumed.
@@ -1233,6 +1307,7 @@ function commit(ctx, resp, clientRes, info) {
     if (info.route) headers['x-keyflip-route'] = headerSafe(info.route);
     if (info.guard) headers['x-keyflip-guard'] = headerSafe(info.guard);
     if (info.grant) headers['x-keyflip-key'] = info.grant.id;
+    if (info.cached) headers['x-keyflip-cache'] = 'miss';
     const cd = breaker.cooldownOf(ctx, info.acct, { nowMs: info.nowMs });
     if (cd.active) headers['x-keyflip-cooldown'] = String(Math.ceil(cd.remainingMs / 1000));
   }
@@ -1258,6 +1333,7 @@ function commit(ctx, resp, clientRes, info) {
           model: info.model,
         })
       : null;
+  const tap = cacheTap(ctx, resp, info);
   let counted = false;
   function settleCost(usageOf, finished) {
     if (counted) return;
@@ -1276,12 +1352,14 @@ function commit(ctx, resp, clientRes, info) {
     // buffered (tests / small JSON / a peeked error body)
     const whole = toBuffer(payload);
     if (meter) meter.push(whole);
+    if (tap) tap.push(whole);
     const head = rewrite ? rewrite.push(whole) : '';
     if (head) clientRes.write(head);
     finish(payload);
     settleCost(function () {
       return extractUsage(whole);
     }, true);
+    if (tap) tap.end();
   } else {
     // stream, teeing for accounting
     const chunks = [];
@@ -1291,6 +1369,7 @@ function commit(ctx, resp, clientRes, info) {
     upstream.on('data', function (c) {
       if (meter) meter.push(c);
       else if (chunks.length < 4096) chunks.push(c);
+      if (tap) tap.push(c);
       const out = rewrite ? rewrite.push(c) : c;
       if (out.length && clientRes.write(out) === false) upstream.pause();
     });
@@ -1302,6 +1381,7 @@ function commit(ctx, resp, clientRes, info) {
       settleCost(function () {
         return extractUsage(Buffer.concat(chunks));
       }, true);
+      if (tap) tap.end();
     });
     upstream.on('error', function () {
       if (meter) settleCost(null, false);
@@ -1503,6 +1583,7 @@ function routeState(ctx) {
       debugHeaders: debugEnabled(ctx),
       tierFilter: tierFilterEnabled(ctx),
       translate: cfgOn(ctx, 'proxy.translate'),
+      cache: cfgOn(ctx, 'proxy.cache'),
       requireVirtualKey: cfgOn(ctx, 'proxy.requireVirtualKey'),
       guard: cfgString(ctx, 'proxy.guard') || 'off',
       guardCategories: proxyguard.parseCategories(cfgString(ctx, 'proxy.guardCategories')),

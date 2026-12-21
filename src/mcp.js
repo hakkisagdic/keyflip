@@ -85,6 +85,7 @@ import * as _lanfleet from './lanfleet.js';
 import * as _autoswitch from './autoswitch.js';
 import * as _budget from './budget.js';
 import * as _virtualkeys from './virtualkeys.js';
+import * as _proxycache from './proxycache.js';
 import * as _notify from './notify.js';
 import * as _cost from './cost.js';
 import * as _prices from './prices.js';
@@ -5214,11 +5215,12 @@ const TOOLS = [
   {
     name: 'keyflip_cache_status',
     title: 'Response cache status',
-    description: 'Response-cache stats: entry count, cap, total bytes and oldest/newest timestamps. Read-only.',
+    description:
+      'Response-cache stats: entry count, cap, total bytes and oldest/newest timestamps, and what the proxy saved by answering from it (requests, tokens, USD at list price, TRY at the configured rate). Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
-      return _router.cacheStatus(ctx);
+      return Object.assign({}, _router.cacheStatus(ctx), { savings: _proxycache.savings(ctx) });
     },
   },
   {

@@ -937,6 +937,25 @@ SCHEMA['proxy.translate'] = {
   default: false,
   help: 'Let the proxy translate between OpenAI chat/completions or responses and Anthropic messages, in both directions, when the client and the active provider speak different ones. API-key and local providers only.',
 };
+SCHEMA['proxy.cache'] = {
+  type: 'bool',
+  default: false,
+  help: 'Let the proxy answer a repeated request from <configDir>/cache instead of asking the provider again. Only the same request matches (key order, line endings and outer blanks aside). API-key and local providers only; answers that hold personal data or a secret are never stored.',
+};
+SCHEMA['proxy.cacheTtlSeconds'] = {
+  type: 'int',
+  default: 86400,
+  min: 1,
+  max: 2592000,
+  help: 'How long a stored answer may be used, in seconds; older ones are deleted.',
+};
+SCHEMA['proxy.cacheMaxMegabytes'] = {
+  type: 'int',
+  default: 50,
+  min: 1,
+  max: 10000,
+  help: 'Most disk space the stored answers may take, in megabytes; the oldest go first (at most 500 answers in any case).',
+};
 SCHEMA['cost.pricesSha256'] = {
   type: 'string',
   default: '',

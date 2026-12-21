@@ -13,8 +13,9 @@
 //     <configDir>/cache/<hash>.json = { model, promptHash, response, at }. The
 //     PROMPT is never stored (only its hash — it may hold secrets); the RESPONSE
 //     is model text that still gets a notify-style secret strip before it lands
-//     on disk. The dir is bounded (cap file count, evict oldest). TTL and "now"
+//     on disk. The dir is bounded (file count and bytes, evict oldest). TTL and "now"
 //     come from ctx.now() (injectable) — no real clock, no network, pure-ish.
+//     The failover proxy keeps its answers here when `proxy.cache` is on (proxycache.js).
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -305,12 +306,26 @@ function readEntryFile(ctx, file) {
   }
 }
 
-// Enforce the file-count cap by evicting the OLDEST (by stored `at`, mtime fallback).
+// Enforce the file-count cap, and opts.maxBytes when given, by evicting the OLDEST (by stored `at`, mtime
+// fallback). Finding the oldest reads every entry, so a tenth of a large cache goes at once instead of one
+// entry at every write from then on.
 function evict(ctx, opts) {
   const cap = opts && typeof opts.maxFiles === 'number' && opts.maxFiles > 0 ? opts.maxFiles : MAX_CACHE_FILES;
+  const maxBytes = opts && typeof opts.maxBytes === 'number' && opts.maxBytes > 0 ? opts.maxBytes : Infinity;
   const dir = cacheDir(ctx);
   const files = listCacheFiles(ctx);
-  if (files.length <= cap) return 0;
+  const sizes = Object.create(null);
+  let bytes = 0;
+  if (maxBytes !== Infinity)
+    files.forEach(function (f) {
+      try {
+        sizes[f] = fs.statSync(path.join(dir, f)).size;
+      } catch {
+        sizes[f] = 0; // gone meanwhile
+      }
+      bytes += sizes[f];
+    });
+  if (files.length <= cap && bytes <= maxBytes) return 0;
   const stamped = files
     .map(function (f) {
       let at = null;
@@ -331,11 +346,15 @@ function evict(ctx, opts) {
     .sort(function (a, b) {
       return a.at - b.at || (a.f < b.f ? -1 : a.f > b.f ? 1 : 0);
     });
-  const toRemove = stamped.length - cap;
+  const keep = cap - Math.floor(cap / 10);
+  const target = files.length > cap ? keep : cap;
+  const targetBytes = bytes > maxBytes ? maxBytes * 0.9 : maxBytes;
   let removed = 0;
-  for (let i = 0; i < toRemove; i++) {
+  // The newest entry is the one just written: it stays unless the caller's byte limit cannot hold it at all.
+  for (let i = 0; i < stamped.length && (stamped.length - i > target || bytes > targetBytes); i++) {
     try {
       fs.rmSync(path.join(dir, stamped[i].f), { force: true });
+      bytes -= sizes[stamped[i].f] || 0;
       removed++;
     } catch (e) {
       /* ignore */

@@ -28,6 +28,8 @@ const SECRET_DIRS = [
   // The conversation image store (`<configDir>/images/<sha256>.<ext>`, FAB-2914 D1): screenshots
   // copied out of transcripts. Same boundary as the index — 0700/0600, never versioned, backed up or synced.
   'images',
+  // The proxy's answer cache (`proxy.cache`, src/proxycache.js): model answers, so conversation text.
+  'cache',
   // Downloaded local ML models and runtime (`keyflip conv profanity-model install`): large
   // binary weights/node_modules kept under configDir, never versioned, backed up or synced.
   'models',

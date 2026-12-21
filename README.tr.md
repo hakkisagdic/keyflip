@@ -1429,6 +1429,20 @@ isteyen istek (`previous_response_id`, `n` > 1, yerleşik araçlar, ses) nedenin
 Korkuluk, yönlendirme kuralları ve sanal anahtarlar aynen geçerlidir. Yalnız API anahtarlı ve yerel
 sağlayıcılar kullanılır: Claude abonelik girişi üzerinden böyle bir istek reddedilir.
 
+#### Yanıt önbelleği (`proxy.cache`)
+
+Varsayılan kapalı. `keyflip config set proxy.cache true` tekrar eden bir isteği yeniden ödemek yerine diskten
+yanıtlar (yalnız API anahtarlı ve yerel sağlayıcılar):
+
+- Yalnız aynı istek eşleşir. Anahtar sırası, satır sonları, baştaki ve sondaki boşluklar ve `stream` sayılmaz;
+  diğer her karakter sayılır. Benzerlik eşleştirmesi yoktur: hangi farkın önemli olduğunu önbellek bilemez.
+- Kişisel veri ya da sır içeren yanıt asla saklanmaz; istem yazılmaz, yalnız özeti (hash) tutulur.
+  Sağlayıcılar ve sanal anahtarlar kayıt paylaşmaz.
+- `proxy.cacheTtlSeconds` (24 saat) ve `proxy.cacheMaxMegabytes` (50) yaşı ve boyutu sınırlar;
+  `keyflip cache purge` boşaltır. İstemci `Cache-Control: no-cache` ile atlar.
+- `keyflip cache status` ne kazandırdığını gösterir: istek, token, liste fiyatıyla USD ve `proxy.usdTryRate`
+  ayarlıysa TRY. Yerel sunucudaki isabet token kazandırır, para saymaz.
+
 #### Bildirimsel yönlendirme (`proxy-routes.json`)
 
 Yukarıdakilerin hepsi varsayılandır. **İstek bazında** karar vermek için
