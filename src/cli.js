@@ -803,6 +803,7 @@ function usage() {
   print('  keyflip browser [status|logout|capture|sync]  BROWSER claude.ai account: capture saves it under an');
   print('                                 account (so `keyflip chat --as` can read it), sync restores one;');
   print('                                 logout clears it — the Chrome extension inherits this session');
+  print("                                 capture and sync (browser closed) carry the Claude extension's own sign-in too");
   print('  keyflip kiro apikey [add|list|test|remove]  Kiro API key (KIRO_API_KEY) references in the Keychain;');
   print('                                 add --keychain-service <name> | --key-file -; value never printed');
   print('  keyflip kiro [status|list|capture|switch|usage]  KIRO CLI (Keychain) + IDE (~/.aws/sso/cache):');
@@ -1303,7 +1304,13 @@ async function cmdSwitch(ctx, rest) {
   }
   const browserJson = function (res) {
     return res
-      ? { synced: res.synced, already: res.already, skipped: res.skipped, unverified: res.unverified || [] }
+      ? {
+          synced: res.synced,
+          already: res.already,
+          skipped: res.skipped,
+          unverified: res.unverified || [],
+          extensions: res.extensions || [],
+        }
       : undefined;
   };
 
@@ -18634,6 +18641,43 @@ function printBrowserLeg(name, em, res) {
         ') — not counting as verified.',
     );
   });
+  printExtensionLines(name, em, res.extensions);
+}
+
+// One line per browser for the Claude in Chrome extension's own sign-in (FAB-648).
+function printExtensionLines(name, em, rows) {
+  (rows || []).forEach(function (r) {
+    if (r.extension === 'restored') {
+      print('  ' + style.ok('↳') + ' ' + r.browser + ": the Claude extension's saved sign-in is back too.");
+      if (r.unsaved)
+        print(
+          '    ' +
+            style.dim('the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).'),
+        );
+    } else if (r.extension === 'no-snapshot') {
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' ' +
+          r.browser +
+          ': no saved extension sign-in — sign in to the extension once as ' +
+          emailDomainLabel(name, em) +
+          ', quit the browser, then `keyflip browser capture ' +
+          name +
+          '`.',
+      );
+    } else {
+      print(
+        '  ' +
+          style.err('✗') +
+          ' ' +
+          r.browser +
+          ": the Claude extension's sign-in could not be restored" +
+          (r.detail ? ': ' + r.detail : '') +
+          ' — it is as it was before.',
+      );
+    }
+  });
 }
 
 // `--only cli|app|browser[,…]` → which surfaces a switch moves. Default: all of them.
@@ -18669,6 +18713,8 @@ function saveBrowserSession(ctx, name) {
     const browser = _browser;
     browser.installed(ctx.home, { platform: ctx.platform }).forEach(function (b) {
       browser.saveSession(ctx.configDir, name, b, {});
+      // Only a refresh: nobody has said here that the extension is on this account.
+      browser.snapshotExtension(ctx.configDir, name, b, { auto: 'refresh' });
     });
   } catch (e) {
     /* best-effort */
@@ -18685,7 +18731,7 @@ function saveBrowserSession(ctx, name) {
 // differs from the named account is skipped, never saved.
 function browserCapture(ctx, name, opts) {
   opts = opts || {};
-  const browser = _browser;
+  const browser = opts.browser || _browser;
   const installed = opts.installed || browser.installed(ctx.home, { platform: ctx.platform });
   const read =
     opts.readClaudeCookies ||
@@ -18720,7 +18766,7 @@ function browserCapture(ctx, name, opts) {
       return lbl;
     };
   const wantOrg = orgOf(name);
-  const out = { name: name, email: emailOf(name), saved: [], skipped: [] };
+  const out = { name: name, email: emailOf(name), saved: [], skipped: [], extensions: [] };
   installed.forEach(function (b) {
     let ck = null;
     try {
@@ -18740,10 +18786,68 @@ function browserCapture(ctx, name, opts) {
       });
       return;
     }
-    if (save(name, b)) out.saved.push(b.name);
-    else out.skipped.push({ browser: b.name, reason: 'snapshot-failed' });
+    if (save(name, b)) {
+      out.saved.push(b.name);
+      // The Claude extension's own sign-in goes with it (FAB-648).
+      const e =
+        typeof browser.snapshotExtension === 'function'
+          ? browser.snapshotExtension(ctx.configDir, name, b, { run: opts.run })
+          : null;
+      if (e && e.reason !== 'no-extension-state')
+        out.extensions.push({ browser: b.name, saved: e.ok, reason: e.reason, detail: e.detail });
+    } else out.skipped.push({ browser: b.name, reason: 'snapshot-failed' });
   });
   return out;
+}
+
+// Per account and browser: is there a saved sign-in of the Claude extension, and from when. Only browsers
+// that have the extension or a saved copy of it are listed.
+function extensionSnapshotRows(ctx, browsers) {
+  const out = [];
+  const names = profiles.list(ctx.configDir);
+  browsers.forEach(function (b) {
+    const infos = names.map(function (n) {
+      return _browser.extensionSnapshotInfo(ctx.configDir, n, b);
+    });
+    if (!_browser.extensionStorePaths(b).length && !infos.some(Boolean)) return;
+    names.forEach(function (n, i) {
+      out.push({ account: n, browser: b.name, saved: !!infos[i], at: infos[i] ? infos[i].at : null });
+    });
+  });
+  return out;
+}
+
+function printExtensionCapture(name, rows) {
+  const open = rows.filter(function (e) {
+    return e.reason === 'browser-running';
+  });
+  rows.forEach(function (e) {
+    if (e.saved)
+      print(
+        '  ' +
+          style.ok('✅') +
+          ' ' +
+          e.browser +
+          ": the Claude extension's sign-in saved as '" +
+          name +
+          "' (keyflip cannot see whose it is: capture again if the extension is on another account).",
+      );
+    else if (e.reason !== 'browser-running')
+      print('  ' + style.err('✗') + ' ' + e.browser + ': extension state not saved: ' + (e.detail || e.reason) + '.');
+  });
+  // One line however many profiles are open: they share one browser, which is quit once.
+  if (open.length)
+    print(
+      '  ' +
+        style.warn('·') +
+        ' extension state not saved: quit ' +
+        open
+          .map(function (e) {
+            return e.browser;
+          })
+          .join(', ') +
+        ' first.',
+    );
 }
 
 // `keyflip browser [status|logout]` — Phase 2/3: see and reset the BROWSER's
@@ -18899,6 +19003,13 @@ async function cmdBrowser(ctx, rest) {
           emailDomainLabel(cliName, activeLabel) +
           '.',
       );
+    const extSaved = extensionSnapshotRows(ctx, list);
+    if (extSaved.length) {
+      print('Saved sign-ins of the Claude extension:');
+      extSaved.forEach(function (e) {
+        print('  ' + e.account + ' / ' + e.browser + ': ' + (e.saved ? 'yes, ' + String(e.at || '').slice(0, 10) : 'no'));
+      });
+    }
     jsonOut({
       active: activeLabel || activeOrg,
       cli: shown(cliName),
@@ -18909,6 +19020,7 @@ async function cmdBrowser(ctx, rest) {
       targetSurface: surfaces.target.surface,
       rotated: false,
       note: 'not rotated',
+      extensionSnapshots: extSaved,
       browsers: rows.map(function (row) {
         return {
           id: row.id,
@@ -18990,7 +19102,7 @@ async function cmdBrowser(ctx, rest) {
         'which account? usage: keyflip browser capture [<name>|--account <name>]  (the browser must be signed in as it)',
       );
     print('Saving the browser claude.ai session as ' + style.bold(profiles.email(ctx.configDir, name) || name) + ' …');
-    const r = browserCapture(ctx, name, { installed: list });
+    const r = browserCapture(ctx, name, { installed: list, browser: ctx.browser, run: ctx.run });
     r.saved.forEach(function (n) {
       print(
         '  ' + style.ok('✅') + ' ' + n + ': claude.ai session saved — `keyflip chat --as ' + name + '` can read it.',
@@ -19020,8 +19132,9 @@ async function cmdBrowser(ctx, rest) {
             ': no readable claude.ai session (sign into claude.ai there first).',
         );
     });
+    printExtensionCapture(name, r.extensions);
     if (!r.saved.length) return fail("nothing saved for '" + name + "'.");
-    jsonOut({ browserCapture: name, saved: r.saved, skipped: r.skipped });
+    jsonOut({ browserCapture: name, saved: r.saved, skipped: r.skipped, extensions: r.extensions });
     return;
   }
   if (sub === 'sync') {
@@ -19092,6 +19205,7 @@ async function cmdBrowser(ctx, rest) {
             ') — not reporting success.',
         );
     });
+    printExtensionLines(name, profiles.email(ctx.configDir, name), r.extensions);
     if (r.synced.length)
       print(
         style.dim(
@@ -19106,6 +19220,7 @@ async function cmdBrowser(ctx, rest) {
       skipped: r.skipped,
       verified: r.verified,
       verify: r.verify,
+      extensions: r.extensions,
     });
     return;
   }

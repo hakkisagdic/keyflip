@@ -544,6 +544,11 @@ merge. keyflip manages ChatGPT's _login_ (`keyflip chatgpt`), not its chat histo
   each one under its own id, and a switch quits/reopens the browser once for all of them.
   `keyflip browser status --browser chrome` covers every profile; pass a full id to
   narrow to one.
+- The **Claude in Chrome extension** keeps its own sign-in in the profile, outside the cookies.
+  `keyflip browser capture <account>` saves it too (quit the browser first), and a switch or
+  `browser sync` puts the target account's back; `keyflip browser status` lists which accounts
+  have a saved one. keyflip never reads whose it is, so sign in to the extension as that account
+  before you capture.
 - A **403 means the Cloudflare clearance went stale** — not that you are logged out.
   `keyflip chat --flush` closes and reopens the app once, then retries.
 - Search matches chat **titles**; message bodies are in your local transcripts — use
