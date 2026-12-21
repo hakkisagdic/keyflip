@@ -278,9 +278,10 @@ const WRAPPER_ALLOWLIST = [
     file: 'src/browserplan.js',
     fn: 'execute',
     callee: 'readClaudeCookies',
-    count: 1,
+    count: 2,
     disposition: 'explicit',
-    reason: 'Explicit `keyflip browser sync` verification after restoring cookies.',
+    reason:
+      'Explicit `keyflip browser sync` verification after restoring cookies, and before it the account whose extension sign-in is kept.',
   },
   // src/browserswitch.js
   {
@@ -739,16 +740,6 @@ const WRAPPER_ALLOWLIST = [
     disposition: 'gated',
     guardPattern: /ctx\.platform\s*===\s*'darwin'\s*&&\s*process\.env\.KEYFLIP_ALLOW_KEYCHAIN_PROMPT\s*!==\s*'1'/,
     reason: 'MCP `keyflip_browser_status` skips browser Safe Storage read on darwin by default.',
-  },
-  // src/pools.js
-  {
-    file: 'src/pools.js',
-    fn: '<module>',
-    callee: 'readKiro',
-    count: 1,
-    disposition: 'explicit',
-    reason:
-      "Not toolusage.readKiro: pools.js's own reader of that name reads counters from keysmith's credit-guard.json.",
   },
   // src/quotatable.js
   {

@@ -595,9 +595,11 @@ function kiroLists(ctx, deps) {
     out.accounts = (k ? k.listAccounts(ctx) : []).map(function (a) {
       return a.name;
     });
-    out.keys = (deps._kiroapikey ? deps._kiroapikey.listKeys(ctx, { noLength: true }) : []).map(function (x) {
-      return { account: x.account, present: !!x.present };
-    });
+    out.keys = (deps._kiroapikey ? deps._kiroapikey.listKeys(ctx, { noLength: true, run: ctx.run }) : []).map(
+      function (x) {
+        return { account: x.account, present: !!x.present };
+      },
+    );
   } catch {
     /* lists stay empty */
   }

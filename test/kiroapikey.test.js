@@ -683,6 +683,7 @@ test('MCP keyflip_kiro_apikey_list defaults to no length reads and accepts lengt
     JSON.stringify({ account: 'm1', service: 'keyflip:kiro-apikey:m1', owned: true }),
     { mode: 0o600 },
   );
+  ctx.run = () => ({ code: 0, stdout: '', stderr: '', error: null, timedOut: false });
   const res = await tool.run(ctx, {});
   assert.strictEqual(res.apikeys.length, 1);
   assert.strictEqual(res.apikeys[0].bytes, null);
