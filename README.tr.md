@@ -225,7 +225,7 @@ keyflip license <status|activate <dosya>|deactivate>   # offline plan (Ed25519-i
 keyflip run <ad> [-- argümanlar]  # PARALEL oturum: o hesap YALNIZCA bu terminalde
 keyflip add <ad> --token <dosya|->   # ham kimlik bilgisini headless içe aktar
 keyflip mcp [--setup]         # agent'lar için stdio üzerinden MCP sunucusu
-keyflip panel [--open]         # yerel web paneli: hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
+keyflip panel [--open]         # yerel web paneli: temel sayılar, hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
 keyflip panel --export <f> [--anon]   # paylaşıma-güvenli STATİK snapshot yaz (oturum içeriği yok, sır yok)
 keyflip menubar [--install]   # menü-çubuğu/tepsi eklentisi — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: hesap+kota tek bakışta, tıkla-geç
 keyflip statusline install    # aktif hesap + kotayı Claude Code promptunda göster
@@ -1639,7 +1639,7 @@ agent'lara (Cursor, Kiro, Codex, Qoder, …) dağıtır; `keyflip skill agents`
 hedefleri listeler.
 
 ```bash
-keyflip panel [--open]         # yerel web paneli: hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
+keyflip panel [--open]         # yerel web paneli: temel sayılar, hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
 keyflip panel --export <f> [--anon]   # paylaşıma-güvenli STATİK snapshot yaz (oturum içeriği yok, sır yok)
 keyflip menubar [--install]   # menü-çubuğu/tepsi eklentisi — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: hesap+kota tek bakışta, tıkla-geç
 keyflip statusline install    # aktif hesap + kotayı Claude Code promptunda göster

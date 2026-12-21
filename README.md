@@ -233,7 +233,7 @@ keyflip license <status|activate <file>|deactivate>   # offline plan (Ed25519-si
 keyflip run <name> [-- args]  # PARALLEL session: that account in THIS terminal only
 keyflip add <name> --token <file|->   # headless import of a raw credential
 keyflip mcp [--setup]         # MCP server over stdio so agents can drive keyflip
-keyflip panel [--open]         # local web dashboard: accounts+quotas, activity calendar, memory constellation, sessions
+keyflip panel [--open]         # local web dashboard: key figures, accounts+quotas, activity calendar, memory constellation, sessions
 keyflip panel --export <f> [--anon]   # write a share-safe STATIC snapshot (no session content, no secrets)
 keyflip menubar [--install]   # menu-bar/tray plugin — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: account+quota at a glance, click-to-switch
 keyflip statusline install    # show active account + quota in the Claude Code prompt
@@ -1635,7 +1635,7 @@ backup + drift check and fans the same skill out to every other detected
 agent (Cursor, Kiro, Codex, Qoder, …); `keyflip skill agents` lists the targets.
 
 ```bash
-keyflip panel [--open]         # local web dashboard: accounts+quotas, activity calendar, memory constellation, sessions
+keyflip panel [--open]         # local web dashboard: key figures, accounts+quotas, activity calendar, memory constellation, sessions
 keyflip panel --export <f> [--anon]   # write a share-safe STATIC snapshot (no session content, no secrets)
 keyflip menubar [--install]   # menu-bar/tray plugin — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: account+quota at a glance, click-to-switch
 keyflip statusline install    # show active account + quota in the Claude Code prompt

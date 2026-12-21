@@ -3,6 +3,10 @@
 // cached quota, providers, CLI surfaces, conversation index, recent sessions, keepsakes) and
 // renders it. Zero-dep (Node http + inline HTML/CSS/JS). No mutation surface → nothing
 // dangerous is exposed over HTTP.
+//
+// What a page shows goes through viewState / viewFleet first: no e-mail address, home folder, phone number or
+// other personal data (pii.js) reaches the browser, because a dashboard ends up in screenshots and screen
+// shares. buildState itself keeps the raw values for its other caller, the menu bar. Look: DESIGN.md.
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -15,6 +19,8 @@ import * as _history from './history.js';
 import * as _usage from './usage.js';
 import * as _surface from './surface.js';
 import * as _convindex from './convindex.js';
+import * as _pii from './pii.js';
+import * as _router from './router.js';
 
 // Aggregate the dashboard state. FAST — reads the cached usage (no network fetch) and bounds
 // the session/keepsake lists. Never throws (a panel must not crash on partial data).
@@ -143,6 +149,13 @@ function buildState(ctx) {
     providers: providers,
     surfaces: surfaces,
     convIndex: convIndex,
+    cache: safe(
+      function () {
+        const c = _router.cacheStatus(ctx);
+        return { count: c.count, bytes: c.bytes };
+      },
+      { count: 0, bytes: 0 },
+    ),
     sessions: recent,
     keepsakes: keepsakes,
     activity: safe(
@@ -213,7 +226,8 @@ function buildMemoryGraph(ctx) {
   const nodes = list.map(function (m) {
     let text = '';
     try {
-      text = memory.read(ctx, m.key) || '';
+      // the terms are shown on hover, so personal data must not become one
+      text = _pii.scrub(memory.read(ctx, m.key) || '', { marker: () => ' ' }).text;
     } catch (e) {
       text = '';
     }
@@ -240,19 +254,150 @@ function buildMemoryGraph(ctx) {
   return { nodes: nodes, edges: edges };
 }
 
+// ---- what the pages may show ----
+// `a…@b…`: enough to tell two accounts apart, not an address.
+function hintEmail(e) {
+  const at = String(e).indexOf('@');
+  return at > 0 ? e[0] + '…@' + e.slice(at + 1, at + 2) + '…' : String(e).slice(0, 1) + '…';
+}
+function tidy(ctx, text) {
+  if (text == null) return null;
+  const s = String(text);
+  // a field that IS an address (an account named by its e-mail) keeps the hint
+  if (/^[^\s@]+@[^\s@]+$/.test(s)) return hintEmail(s);
+  return _pii.scrub(_pii.maskPaths(s, ctx.home)).text;
+}
+function viewState(ctx, state) {
+  const t = function (v) {
+    return tidy(ctx, v);
+  };
+  return Object.assign({}, state, {
+    activeEmail: t(state.activeEmail),
+    accounts: (state.accounts || []).map(function (a) {
+      return Object.assign({}, a, { name: t(a.name), email: t(a.email), duplicateOf: t(a.duplicateOf) });
+    }),
+    providers: (state.providers || []).map(function (p) {
+      return Object.assign({}, p, { baseUrl: t(p.baseUrl) });
+    }),
+    surfaces: (state.surfaces || []).map(function (sf) {
+      return Object.assign({}, sf, { activeAccount: t(sf.activeAccount) });
+    }),
+    sessions: (state.sessions || []).map(function (r) {
+      return Object.assign({}, r, { cwd: t(r.cwd), preview: t(r.preview) });
+    }),
+    kpis: buildKpis(state),
+  });
+}
+// The fleet page: the same rule for every machine's accounts and chats. Unknown fields pass as they are.
+function viewFleet(ctx, data) {
+  const t = function (v) {
+    return tidy(ctx, v);
+  };
+  const lastText = function (c) {
+    return c && c.lastText != null ? Object.assign({}, c, { lastText: t(c.lastText) }) : c;
+  };
+  return Object.assign({}, data, {
+    machines: ((data && data.machines) || []).map(function (m) {
+      if (!m || typeof m !== 'object') return m;
+      const out = Object.assign({}, m);
+      if (m.activeEmail != null) out.activeEmail = t(m.activeEmail);
+      if (Array.isArray(m.accounts))
+        out.accounts = m.accounts.map(function (a) {
+          return Object.assign({}, a, { name: t(a.name), email: t(a.email) });
+        });
+      if (Array.isArray(m.chats)) out.chats = m.chats.map(lastText);
+      return out;
+    }),
+    newReplies: ((data && data.newReplies) || []).map(lastText),
+  });
+}
+
+// The row of figures at the top. Only what keyflip measures; a figure that cannot be read is `—` and says
+// why, never 0. tone: '' | 'hi' (from 70 %) | 'crit' (from 90 %), the thresholds of the quota bars.
+const NEARLY_FULL = 90;
+function toneOf(pct) {
+  return pct == null ? '' : pct >= NEARLY_FULL ? 'crit' : pct >= 70 ? 'hi' : '';
+}
+function usedOf(a) {
+  const v = [a.fiveHourPct, a.sevenDayPct].filter(function (p) {
+    return typeof p === 'number';
+  });
+  return v.length ? Math.max.apply(null, v) : null;
+}
+function pctText(p) {
+  return p == null ? '—' : Math.round(p) + '%';
+}
+function buildKpis(s) {
+  const enabled = (s.accounts || []).filter(function (a) {
+    return a.enabled !== false;
+  });
+  const active = (s.accounts || []).filter(function (a) {
+    return a.active;
+  })[0];
+  const read = enabled.filter(function (a) {
+    return usedOf(a) !== null;
+  });
+  const free = read.filter(function (a) {
+    return usedOf(a) < NEARLY_FULL;
+  });
+  const unread = enabled.length - read.length;
+  const days = (s.activity && s.activity.days) || [];
+  const week = days.slice(-7).reduce(function (n, d) {
+    return n + d.count;
+  }, 0);
+  const ci = s.convIndex || {};
+  const cache = s.cache || {};
+  const used = active ? usedOf(active) : null;
+  return [
+    {
+      id: 'active',
+      label: 'Active account used',
+      value: pctText(used),
+      sub: !active
+        ? 'no saved account is active'
+        : used === null
+          ? 'no reading yet'
+          : '5h ' + pctText(active.fiveHourPct) + ' · 7d ' + pctText(active.sevenDayPct),
+      tone: toneOf(used),
+    },
+    {
+      id: 'room',
+      label: 'Accounts with room',
+      value: read.length ? free.length + ' / ' + enabled.length : '—',
+      sub: 'under ' + NEARLY_FULL + '% used' + (unread ? ' · ' + unread + ' without a reading' : ''),
+      tone: read.length && !free.length ? 'crit' : '',
+    },
+    {
+      id: 'sessions',
+      label: 'Sessions, last 7 days',
+      value: String(week),
+      sub: ((s.activity && s.activity.total) || 0) + ' in ' + ((s.activity && s.activity.weeks) || 26) + ' weeks',
+      tone: '',
+    },
+    {
+      id: 'index',
+      label: 'Conversations indexed',
+      value: ci.exists ? String(ci.sources || 0) : '—',
+      sub: ci.exists ? pctText(ci.coverage || 0) + ' with vectors' : 'not built yet',
+      tone: '',
+    },
+    {
+      id: 'cache',
+      label: 'Cached responses',
+      value: String(cache.count || 0),
+      sub: Math.round((cache.bytes || 0) / 1024) + ' KB',
+      tone: '',
+    },
+  ];
+}
+
 // G8: a SHARE-SAFE snapshot of the dashboard — accounts + quota + activity + providers +
 // detected surfaces + conversation index counts ONLY.
 // Deliberately EXCLUDES anything that carries private content (session cwds/previews,
-// keepsakes, the memory constellation's terms). `anon` masks emails + account/provider names.
+// keepsakes, the memory constellation's terms), and every e-mail. `anon` hides the account and provider names too.
 function buildSnapshot(ctx, opts) {
   opts = opts || {};
-  const s = buildState(ctx);
-  const maskEmail = function (e, i) {
-    if (!e) return 'account ' + (i + 1);
-    if (!opts.anon) return e;
-    const at = e.indexOf('@');
-    return at > 0 ? e[0] + '…@' + e.slice(at + 1).split('.')[0][0] + '…' : e[0] + '…';
-  };
+  const s = viewState(ctx, buildState(ctx));
   return {
     generatedAt: safe(function () {
       return ctx.now();
@@ -260,7 +405,7 @@ function buildSnapshot(ctx, opts) {
     activeEmail: opts.anon ? null : s.activeEmail,
     accounts: (s.accounts || []).map(function (a, i) {
       return {
-        label: maskEmail(a.email || a.name, i),
+        label: opts.anon ? a.email || 'account ' + (i + 1) : a.name,
         active: a.active,
         enabled: a.enabled !== false,
         duplicateOf: opts.anon ? (a.duplicateOf ? 'duplicate' : null) : a.duplicateOf || null,
@@ -286,6 +431,7 @@ function buildSnapshot(ctx, opts) {
     }),
     convIndex: s.convIndex || { exists: false, sources: 0, chunks: 0, vectorChunks: 0, coverage: 0, model: null },
     activity: s.activity,
+    kpis: s.kpis,
     anon: !!opts.anon,
   };
 }
@@ -386,6 +532,9 @@ function renderSnapshot(snap) {
     (snap.anon ? ' · anonymized' : '') +
     '</span></header>' +
     '<main>' +
+    '<section aria-label="Key figures"><div class="kpis">' +
+    kpiCards(snap.kpis) +
+    '</div></section>' +
     '<section><h2>Accounts</h2><div class="grid">' +
     cards +
     '</div></section>' +
@@ -393,9 +542,9 @@ function renderSnapshot(snap) {
     (act.total
       ? '· ' + act.total + ' session' + (act.total === 1 ? '' : 's') + ', last ' + (act.weeks || 26) + ' weeks'
       : '') +
-    '</span></h2>' +
+    '</span></h2><div class="scroll">' +
     calendarSvg(act) +
-    '</section>' +
+    '</div></section>' +
     '<section><h2>Providers</h2><div class="chips">' +
     chips +
     '</div></section>' +
@@ -408,6 +557,30 @@ function renderSnapshot(snap) {
     '</main><footer class="muted">Read-only static snapshot · no session content, no secrets.</footer>' +
     '</body></html>'
   );
+}
+
+// One figure per card. A `dl` so a screen reader reads the label with its value.
+function kpiCards(kpis) {
+  const esc = function (v) {
+    return String(v == null ? '' : v).replace(/[&<>]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c];
+    });
+  };
+  return (kpis || [])
+    .map(function (k) {
+      return (
+        '<dl class="kpi' +
+        (k.tone === 'hi' || k.tone === 'crit' ? ' ' + k.tone : '') +
+        '"><dt>' +
+        esc(k.label) +
+        '</dt><dd class="val">' +
+        esc(k.value) +
+        '</dd><dd class="sub">' +
+        esc(k.sub) +
+        '</dd></dl>'
+      );
+    })
+    .join('');
 }
 
 // Server-side inline SVG builders (mirror the panel client so the static file needs no JS).
@@ -487,7 +660,7 @@ function renderFleetPage() {
     STYLE +
     FLEET_STYLE +
     '</style></head><body>' +
-    '<header><h1>⚡ keyflip <span class="muted">fleet</span></h1><span id="count" class="muted"></span><button id="refresh">↻</button></header>' +
+    '<header><h1>⚡ keyflip <span class="muted">fleet</span></h1><span id="count" class="muted"></span><button id="refresh" aria-label="Refresh">↻</button></header>' +
     '<main>' +
     '<div id="replies"></div>' +
     '<div id="machines" class="grid"></div>' +
@@ -515,7 +688,7 @@ const FLEET_SCRIPT = [
   ' document.getElementById("replies").innerHTML=nr.length? "<div class=banner><b>✨ New replies</b> "+nr.map(function(r){return esc(r.machine)+" · "+esc((r.lastText||"").slice(0,60));}).join(" — ")+"</div>":"";',
   ' document.getElementById("machines").innerHTML=ms.map(function(m){',
   '  var active=(m.accounts||[]).filter(function(a){return a.active;})[0];',
-  '  var accts=(m.accounts||[]).map(function(a){return "<div class=\\"acct"+(a.active?" active":"")+"\\"><span>"+esc(a.email||a.name)+(a.active?" ✓":"")+"</span><span class=muted>"+(a.fiveHourPct!=null?"5h "+pct(a.fiveHourPct):"")+"</span></div>";}).join("");',
+  '  var accts=(m.accounts||[]).map(function(a){return "<div class=\\"acct"+(a.active?" active":"")+"\\"><span>"+esc(a.name||a.email)+(a.active?" ✓":"")+"</span><span class=muted>"+(a.fiveHourPct!=null?"5h "+pct(a.fiveHourPct):"")+"</span></div>";}).join("");',
   '  var chats=(m.chats||[]).slice(0,6).map(function(c){var st=c.replied?"<span class=r>✓ replied</span>":(c.lastRole==="user"?"<span class=w>⏳ waiting</span>":"");return "<div class=chat>"+esc((c.sessionId||"").slice(0,8))+" "+st+" <span class=muted>"+esc((c.lastText||"").slice(0,40))+"</span></div>";}).join("");',
   '  return "<div class=machine><h3>"+esc(m.name)+"</h3><div class=sub>"+esc(m.activeEmail||"not logged in")+" · "+esc((m.at||"").slice(0,16).replace("T"," "))+"</div>"+accts+(chats?"<div style=margin-top:8px>"+chats+"</div>":"")+"</div>";',
   ' }).join("")||"<span class=muted>No machines have checked in yet.</span>";',
@@ -531,10 +704,11 @@ function renderPage() {
     '<style>' +
     STYLE +
     '</style></head><body>' +
-    '<header><h1>⚡ keyflip</h1><span id="active" class="muted"></span><button id="refresh">↻</button></header>' +
+    '<header><h1>⚡ keyflip</h1><span id="active" class="muted"></span><button id="refresh" aria-label="Refresh">↻</button></header>' +
     '<main>' +
+    '<section aria-label="Key figures"><div id="kpis" class="kpis"></div></section>' +
     '<section><h2>Accounts</h2><div id="accounts" class="grid"></div></section>' +
-    '<section><h2>Session activity <span id="activity-total" class="muted"></span></h2><div id="activity"></div></section>' +
+    '<section><h2>Session activity <span id="activity-total" class="muted"></span></h2><div id="activity" class="scroll"></div></section>' +
     '<section><h2>Providers</h2><div id="providers" class="chips"></div></section>' +
     '<section><h2>Detected AI surfaces</h2><div id="surfaces" class="chips"></div></section>' +
     '<section><h2>Conversation index</h2><div id="conv-index" class="muted"></div></section>' +
@@ -550,19 +724,22 @@ function renderPage() {
 
 const STYLE = [
   ':root{--bg:#0f1115;--card:#1a1d24;--fg:#e6e8ec;--muted:#8b909a;--accent:#7aa2f7;--ok:#6ccf8e;--warn:#e0af68;--bad:#f7768e;--bar:#2a2e37}',
-  '@media(prefers-color-scheme:light){:root{--bg:#f6f7f9;--card:#fff;--fg:#1a1d24;--muted:#6b7280;--bar:#e5e7eb}}',
-  '*{box-sizing:border-box}body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}',
-  'header{display:flex;align-items:center;gap:12px;padding:14px 22px;border-bottom:1px solid var(--bar);position:sticky;top:0;background:var(--bg)}',
+  '@media(prefers-color-scheme:light){:root{--bg:#f6f7f9;--card:#fff;--fg:#1a1d24;--muted:#5b6370;--accent:#1d4fd7;--ok:#15803d;--warn:#a84f06;--bad:#c81e1e;--bar:#e5e7eb}}',
+  '*{box-sizing:border-box}body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;font-variant-numeric:tabular-nums;background:var(--bg);color:var(--fg)}',
+  'header{display:flex;align-items:center;gap:12px;padding:14px 22px;border-bottom:1px solid var(--bar);position:sticky;top:0;z-index:1;background:var(--bg)}',
   'header h1{font-size:18px;margin:0}#refresh{margin-left:auto;background:var(--card);color:var(--fg);border:1px solid var(--bar);border-radius:8px;padding:4px 10px;cursor:pointer}',
   'main{padding:18px 22px;max-width:1000px;margin:0 auto}section{margin-bottom:26px}h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:0 0 10px}',
-  '.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}',
+  '.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(230px,100%),1fr));gap:12px}',
+  '.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr));gap:12px}',
+  '.kpi{margin:0;background:var(--card);border:1px solid var(--bar);border-radius:12px;padding:12px 14px}.kpi dt{font-size:12px;color:var(--muted)}.kpi dd{margin:0}.kpi .val{font-size:22px;line-height:1.3;font-weight:600}.kpi .sub{font-size:12px;color:var(--muted)}',
+  '.kpi.hi .val{color:var(--warn)}.kpi.crit .val{color:var(--bad)}',
   '.card{background:var(--card);border:1px solid var(--bar);border-radius:12px;padding:14px}',
   '.card.active{border-color:var(--accent)}.card .email{font-weight:600;word-break:break-all}.card .name{color:var(--muted);font-size:12px}',
   '.bar{height:6px;background:var(--bar);border-radius:4px;margin-top:8px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--ok)}',
   '.spark{width:100%;height:26px;margin-top:8px;display:block}.spark polyline{fill:none;stroke:var(--accent);stroke-width:1.5;vector-effect:non-scaling-stroke}',
   '.bar.hi>i{background:var(--warn)}.bar.crit>i{background:var(--bad)}.barlabel{font-size:11px;color:var(--muted);display:flex;justify-content:space-between;margin-top:6px}',
   '.chips{display:flex;flex-wrap:wrap;gap:8px}.chip{background:var(--card);border:1px solid var(--bar);border-radius:20px;padding:5px 12px;font-size:13px}.chip.active{border-color:var(--accent);color:var(--accent)}',
-  '.list{list-style:none;margin:0;padding:0}.list li{background:var(--card);border:1px solid var(--bar);border-radius:10px;padding:10px 12px;margin-bottom:8px}',
+  '.list{list-style:none;margin:0;padding:0}.list li{background:var(--card);border:1px solid var(--bar);border-radius:10px;padding:10px 12px;margin-bottom:8px;overflow-wrap:anywhere}',
   '.list .meta{color:var(--muted);font-size:12px}.badge{font-size:11px;color:var(--bad)}.muted{color:var(--muted)}code{background:var(--bar);padding:1px 5px;border-radius:4px}',
   '.cal{width:100%;max-width:100%;height:auto;display:block;overflow:visible}.cal rect{rx:2}',
   '.cal .l0{fill:var(--bar)}.cal .l1{fill:#0e4429}.cal .l2{fill:#26a641}.cal .l3{fill:#39d353}.cal .l4{fill:#57ff6b}',
@@ -571,8 +748,8 @@ const STYLE = [
   '.mg{width:100%;max-width:440px;height:auto;display:block;margin:0 auto}.mg line{stroke:var(--accent);stroke-opacity:.35}.mg circle{fill:var(--accent);stroke:var(--card);stroke-width:1.5}.mg text{fill:var(--muted);font-size:10px}',
   'footer{padding:14px 22px;border-top:1px solid var(--bar);font-size:12px}',
   // mobile: never scroll the body sideways; wide SVGs scroll inside their own box.
-  'img,svg{max-width:100%}#activity{overflow-x:auto;-webkit-overflow-scrolling:touch}',
-  '@media(max-width:600px){header{padding:11px 14px;flex-wrap:wrap;gap:6px}header h1{font-size:16px}#refresh{margin-left:auto}main{padding:14px}section{margin-bottom:20px}.grid{grid-template-columns:1fr}.callegend{justify-content:flex-start}}',
+  'img,svg{max-width:100%}.scroll{overflow-x:auto}.scroll>.cal{min-width:352px}',
+  '@media(max-width:600px){header{padding:11px 14px;flex-wrap:wrap;gap:6px}header h1{font-size:16px}#refresh{margin-left:auto}main{padding:14px}section{margin-bottom:20px}.grid{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.callegend{justify-content:flex-start}}',
 ].join('');
 
 const SCRIPT = [
@@ -586,11 +763,14 @@ const SCRIPT = [
   'async function load(){',
   ' const s=await (await fetch("/api/state")).json();',
   ' document.getElementById("active").textContent=(s.activeEmail||"not logged in")+(s.activeProvider?" → "+s.activeProvider:"");',
+  // kpiCards itself runs in the page, so the live page and the static snapshot cannot drift apart.
+  kpiCards.toString(),
+  ' document.getElementById("kpis").innerHTML=kpiCards(s.kpis);',
   ' document.getElementById("accounts").innerHTML=(s.accounts||[]).map(function(a){',
   '  var use=a.fiveHourPct; var bl=barClass(use); var w=(use==null?0:Math.min(100,use));',
   '  var tags=[]; if(a.enabled===false) tags.push("disabled"); if(a.duplicateOf) tags.push("dup:"+a.duplicateOf);',
   '  var mb=[]; if(a.sevenDayOpusPct!=null) mb.push("opus "+pct(a.sevenDayOpusPct)); if(a.sevenDaySonnetPct!=null) mb.push("sonnet "+pct(a.sevenDaySonnetPct));',
-  '  return "<div class=\\"card"+(a.active?" active":"")+"\\"><div class=\\"email\\">"+esc(a.email||a.name)+(a.active?" ✓":"")+(tags.length?" <span class=badge>["+esc(tags.join(", "))+"]</span>":"")+"</div><div class=\\"name\\">"+esc(a.name)+"</div>"+',
+  '  return "<div class=\\"card"+(a.active?" active":"")+"\\"><div class=\\"email\\">"+esc(a.name)+(a.active?" ✓":"")+(tags.length?" <span class=badge>["+esc(tags.join(", "))+"]</span>":"")+"</div><div class=\\"name\\">"+esc(a.email||"")+"</div>"+',
   '   "<div class=\\""+bl+"\\"><i style=\\"width:"+w+"%\\"></i></div><div class=\\"barlabel\\"><span>5h "+pct(a.fiveHourPct)+"</span><span>7d "+pct(a.sevenDayPct)+(mb.length?" · "+esc(mb.join(" · ")):"")+"</span></div>"+spark(a.trend)+"</div>";',
   ' }).join("")||"<span class=muted>No saved accounts.</span>";',
   ' document.getElementById("providers").innerHTML=(s.providers||[]).map(function(p){return "<span class=\\"chip"+(p.active?" active":"")+"\\">"+esc(p.name)+(p.active?" ●":"")+"</span>";}).join("")||"<span class=muted>No providers.</span>";',
@@ -632,7 +812,7 @@ function serve(ctx, opts) {
     const urlPath = String(req.url || '').split('?')[0]; // ignore any query string
     if (urlPath === '/api/state') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      res.end(JSON.stringify(buildState(ctx)));
+      res.end(JSON.stringify(viewState(ctx, buildState(ctx))));
       return;
     }
     if (urlPath === '/' || urlPath === '/index.html') {
@@ -688,7 +868,7 @@ function serveFleet(ctx, opts) {
           }
           return m;
         });
-      res.end(JSON.stringify(data));
+      res.end(JSON.stringify(viewFleet(ctx, data)));
       return;
     }
     if (urlPath === '/' || urlPath === '/index.html') {
@@ -710,6 +890,10 @@ function serveFleet(ctx, opts) {
 
 export {
   buildState,
+  viewState,
+  viewFleet,
+  buildKpis,
+  STYLE,
   buildActivity,
   buildMemoryGraph,
   buildSnapshot,
