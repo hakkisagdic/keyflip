@@ -11,6 +11,7 @@ import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import * as proxy from '../src/proxy.js';
 import * as proxystream from '../src/proxystream.js';
+import * as budgetkeys from '../src/budgetkeys.js';
 import * as virtualkeys from '../src/virtualkeys.js';
 import * as config from '../src/config.js';
 import * as core from '../src/core.js';
@@ -481,6 +482,24 @@ test('the CLI creates, lists, boosts and revokes; the key is printed by create a
   const json = JSON.parse(run('list', '--json').out);
   assert.strictEqual(json.keys.length, 1);
   assert.strictEqual(json.keys[0].status, 'revoked');
+});
+
+test('create says that leaving the key out skips the cap, unless a key is required', function () {
+  const ctx = makeCtx();
+  function create(label) {
+    const lines = [];
+    const same = (s) => s;
+    budgetkeys.run(ctx, ['create', label, '--usd', '5'], {
+      print: (l) => lines.push(l),
+      fail: assert.fail,
+      style: { ok: same, warn: same, bold: same },
+    });
+    return lines.join('\n');
+  }
+  const hint = /leaves the key out also skips its cap[^]*config set proxy\.requireVirtualKey true/;
+  assert.match(create('a'), hint);
+  config.set(ctx, 'proxy.requireVirtualKey', true);
+  assert.doesNotMatch(create('b'), /requireVirtualKey/);
 });
 
 test('over real sockets: a client that sends its virtual key as a bearer token gets the answer', async function () {

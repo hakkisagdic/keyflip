@@ -1,4 +1,5 @@
 // `keyflip budget key ...`: the terminal side of the proxy's virtual keys (virtualkeys.js, FAB-3370).
+import * as config from './config.js';
 import * as virtualkeys from './virtualkeys.js';
 
 const WRITES = ['create', 'revoke', 'boost'];
@@ -66,6 +67,10 @@ function run(ctx, args, io) {
       io.print('  ' + out.secret);
       io.print('  This is the only time the key is shown; keyflip keeps a hash of it. Use it as the API key of a');
       io.print('  client that talks to the proxy (keyflip proxy start).');
+      if (config.get(ctx, 'proxy.requireVirtualKey') !== true) {
+        io.print('  Note: a caller that leaves the key out also skips its cap and limits. To refuse such requests:');
+        io.print('  keyflip config set proxy.requireVirtualKey true');
+      }
       return;
     }
     if (sub === 'revoke') out = virtualkeys.revoke(ctx, who);
