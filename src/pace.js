@@ -53,6 +53,7 @@ import { pidAlive } from './pid.js';
 const RECS = ['take more', 'normal', 'slow down', 'rest', 'unknown'];
 const STRATEGIES = ['pace', 'use-it-or-lose-it'];
 const STATE_FILE = 'pace-state.json';
+const DESKTOP_ACCOUNT_CACHE_FILE = '.desktop-account-cache.json';
 const HOUR_MS = 3600 * 1000;
 const DEFAULTS = {
   hardStopPct: 98,
@@ -1148,16 +1149,51 @@ async function defaultJobs(ctx) {
   }
 }
 
-// The desktop app's account from its config only: never the Keychain (no dialog from a background loop
-// or a session-start hook, and no wait on one).
+// The desktop app's account from the cached status/autoswitch read only: never the Keychain (no dialog
+// from a background loop or a session-start hook, and no wait on one), and never the stale allowlist key.
 async function defaultDesktop(ctx) {
-  if (!ctx.appDataDir) return null;
+  if (!ctx || !ctx.configDir || !ctx.appDataDir) return null;
+  let saved;
   try {
-    const appauth = await import('./appauth.js');
-    return appauth.activeProfileName(Object.assign({}, ctx, { safeStoragePassword: null })) || null;
+    saved = new Set(_profiles.list(ctx.configDir));
   } catch {
     return null;
   }
+  if (!saved.size) return null;
+  let c1 = null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(ctx.configDir, DESKTOP_ACCOUNT_CACHE_FILE), 'utf8'));
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      !Array.isArray(raw) &&
+      typeof raw.account === 'string' &&
+      saved.has(raw.account.trim()) &&
+      typeof raw.at === 'number' &&
+      Number.isFinite(raw.at)
+    ) {
+      c1 = { account: raw.account.trim(), at: raw.at };
+    }
+  } catch {
+    c1 = null;
+  }
+  let c2 = null;
+  try {
+    const usageCache = readUsageCache(ctx);
+    Object.keys(usageCache).forEach(function (name) {
+      if (!saved.has(name)) return;
+      const e = usageCache[name];
+      if (!e || typeof e !== 'object' || e.appLive !== true) return;
+      const at = typeof e.at === 'number' && Number.isFinite(e.at) ? e.at : 0;
+      if (!c2 || at > c2.at) c2 = { account: name, at: at };
+    });
+  } catch {
+    c2 = null;
+  }
+  if (c1 && c2) return c1.at >= c2.at ? c1.account : c2.account;
+  if (c1) return c1.account;
+  if (c2) return c2.account;
+  return null;
 }
 
 function dirMtimeMs(dir) {
