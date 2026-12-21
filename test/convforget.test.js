@@ -1113,3 +1113,80 @@ test('FAB-5058 R2-D6/D7: --undo requires full id, checks build.lock and prints T
   const rawAfter = JSON.parse(fs.readFileSync(rawFile, 'utf8'));
   assert.ok(rawAfter.sources[ID_C], 'orphan raw row must not be removed');
 });
+
+// ---- FAB-5058 round 3: what the independent reading found ----------------------------------
+
+const CODEX_ID = '0199aaaa-0000-7000-8000-00000000f004';
+
+function seedCodexWithImage(ctx, buf) {
+  const dir = path.join(ctx.home, '.codex', 'sessions', '2026', '04', '01');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'rollout-2026-04-01T10-00-00-' + CODEX_ID + '.jsonl');
+  const ts = '2026-04-01T10:00:00.000Z';
+  fs.writeFileSync(
+    file,
+    lines([
+      { timestamp: ts, type: 'session_meta', payload: { id: CODEX_ID, timestamp: ts, cwd: '/work/forget' } },
+      {
+        timestamp: ts,
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: 'codexcapybara question' },
+            { type: 'input_image', image_url: 'data:image/png;base64,' + buf.toString('base64') },
+          ],
+        },
+      },
+    ]),
+  );
+  return file;
+}
+
+test('FAB-5058 R3-1: a build does not store the images of a forgotten conversation again while its source file exists', async function () {
+  const ctx = ctxFor();
+  const codexImg = png(555, 666);
+  const codexFile = seedCodexWithImage(ctx, codexImg);
+  const s = await seedPairWithImages(ctx);
+  const stored = (h) => fs.existsSync(path.join(ctx.configDir, 'images', h + '.png'));
+  const codexHash = sha(codexImg);
+  const codexRow = convindex.catalog(ctx).conversations.find((r) => r.app === 'codex');
+  assert.ok(codexRow && stored(codexHash) && stored(s.hashOnlyA), 'both images were stored by the first build');
+
+  for (const id of [ID_A, codexRow.id]) convindex.forget(ctx, id, { confirm: true });
+  assert.ok(!stored(codexHash) && !stored(s.hashOnlyA), 'forget took the images away');
+
+  // A new conversation (its id is only known once it is read) still gets its row and its image.
+  const newImg = png(777, 888);
+  const text = fs.readFileSync(codexFile, 'utf8');
+  fs.writeFileSync(
+    codexFile.replace('f004', 'f005'),
+    text.replaceAll('f004', 'f005').replace(codexImg.toString('base64'), newImg.toString('base64')),
+  );
+  for (const pass of [1, 2]) {
+    const r = await convindex.build(ctx, {});
+    assert.ok(fs.existsSync(s.a) && fs.existsSync(codexFile), 'the source files are still there');
+    assert.strictEqual(r.skipped, 2, 'pass ' + pass + ' skips both');
+    assert.ok(!stored(s.hashOnlyA), 'pass ' + pass + ' brought the Claude image back');
+    assert.ok(!stored(codexHash), 'pass ' + pass + ' brought the Codex image back');
+    assert.ok(stored(s.hashShared), 'the image another conversation shows stays');
+    assert.ok(stored(sha(newImg)), 'a conversation that was not forgotten keeps its image');
+  }
+  assert.strictEqual(convindex.catalog(ctx).conversations.filter((r) => r.app === 'codex').length, 1);
+});
+
+test('FAB-5058 R3-1: tool output a forgotten source holds too is stored for the new conversation that has it', async function () {
+  const ctx = ctxFor();
+  const files = seedPair(ctx);
+  fs.rmSync(files.b);
+  await convindex.build(ctx, {});
+  convindex.forget(ctx, ID_A, { confirm: true });
+  // B is newer, so the forgotten source is met first.
+  fs.writeFileSync(files.b, lines(transcriptRows(SID_B, MAIN_B)));
+  fs.utimesSync(files.a, new Date('2026-04-01T10:00:00Z'), new Date('2026-04-01T10:00:00Z'));
+  await convindex.build(ctx, {});
+  const found = await convindex.search(ctx, 'sharedquokka', { mode: 'lexical', raw: true });
+  assert.deepStrictEqual(Array.from(new Set(found.hits.map((x) => x.id))), [ID_B]);
+  assert.strictEqual(rawChunkLines(ctx).filter((c) => c.ih === sha(SHARED)).length, 1);
+});

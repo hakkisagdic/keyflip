@@ -4836,10 +4836,16 @@ async function buildRun(ctx, opts, box) {
   const claimed = new Map(); // id -> sourceKey that owns it in this build
   const counted = new Set(); // "id|sourceKey" pairs already reported
   const preClaimed = new Map(); // id -> sourceKey of the row that already has it (see below)
+  // The id claimId() would give, without claiming it.
+  function peekId(id, srcKey) {
+    const owner = claimed.get(id) || preClaimed.get(id);
+    if (!owner || owner === srcKey) return id;
+    return id + '-' + crypto.createHash('sha1').update(String(srcKey)).digest('hex').slice(0, 8);
+  }
   function claimId(id, srcKey) {
     const owner = claimed.get(id) || preClaimed.get(id);
     if (owner && owner !== srcKey) {
-      const alt = id + '-' + crypto.createHash('sha1').update(String(srcKey)).digest('hex').slice(0, 8);
+      const alt = peekId(id, srcKey);
       claimed.set(alt, srcKey);
       const key = id + '|' + srcKey;
       if (!counted.has(key)) {
@@ -4863,6 +4869,23 @@ async function buildRun(ctx, opts, box) {
     if (prev && prev.id && prev.mtimeMs === src.mtimeMs && prev.size === src.size && !preClaimed.has(prev.id)) {
       preClaimed.set(prev.id, k);
     }
+  }
+  // Is this source, which no row answers for, a conversation the user forgot? Asked BEFORE it is read for the index:
+  // that read copies its images into the image store and its tool outputs into the raw layer. Where the id is not
+  // known without the file's text, the file is read once for its id alone (only when something was forgotten).
+  function forgottenSource(src, srcKey, prev) {
+    if (!forgotten.size || (prev && prev.id && prev.scheme === ID_SCHEME)) return false;
+    let id = conversations.idBeforeRead(src);
+    if (!id) {
+      try {
+        id = conversations.load(ctx, src, opts).id;
+      } catch {
+        return false; // the real read reports it
+      }
+    }
+    if (!isForgotten(peekId(id, srcKey), forgotten)) return false;
+    claimId(id, srcKey);
+    return true;
   }
   // A source put off in this run keeps the row the index already has for it: deferred is not removed.
   function deferSource(src, srcKey, prev, reason, detail) {
@@ -5129,6 +5152,10 @@ async function buildRun(ctx, opts, box) {
           };
           marked = writeScanState(ctx, scanState);
         }
+        if (forgottenSource(src, srcKey, prev)) {
+          report.skipped++;
+          continue;
+        }
         const rawSess = rawJoint ? rawJoint.open(src, srcKey) : null;
         let conv;
         try {
@@ -5175,7 +5202,9 @@ async function buildRun(ctx, opts, box) {
           );
         }
         const id = claimId(conv.id, srcKey);
+        // Only a row that changed its id in this read comes here; forgottenSource() has seen the others.
         if (isForgotten(id, forgotten)) {
+          if (rawJoint) rawJoint.drop(srcKey);
           if (prev && prev.id) {
             removedIds.add(prev.id);
             pendingDeletes.push(prev.id);
@@ -6462,6 +6491,13 @@ function makeRawJoint(ctx, opts, guard, mask) {
     const old = j.results.get(key);
     if (old) old.discard();
     j.results.set(key, res);
+  };
+  // Now and not at the end: a source read later must not count this one's items as stored.
+  j.drop = function (key) {
+    const res = j.results.get(key);
+    if (!res) return;
+    j.results.delete(key);
+    res.discard();
   };
   j.discardAll = function () {
     for (const res of j.results.values()) res.discard();
