@@ -590,6 +590,19 @@ test('FAB-3513: toolswitch does not move agy to a login that failed its reading 
   assert.strictEqual(s.state.current, s.tokA);
 });
 
+test('FAB-3513: toolswitch does not hold a login whose reading timed out', async () => {
+  const ctx = makeCtx();
+  const s = await agyTwoCaptures(ctx);
+  const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const runner = async (cmd, args) =>
+    cmd === 'agy' ? { code: 1, stdout: '', stderr: '', timedOut: true } : s.runner(cmd, args);
+  const agyOpts = { keychain: s.keychain, runner };
+  const [r] = await ts.tick(ctx, { tools: ['antigravity'], nowMs, rows: agySpentRows(nowMs), agy: agyOpts });
+  assert.strictEqual(r.state, 'error');
+  assert.match(r.reason, /went back to acct-a \(agy did not answer .*; not held back\)$/);
+  assert.strictEqual(s.agy.loginFailed(ctx, 'acct-b', nowMs + 1000), null);
+});
+
 test('FAB-3513: toolswitch reports a failed rollback instead of "went back"', async () => {
   const ctx = makeCtx();
   const s = await agyTwoCaptures(ctx, { failWriteNo: 2 });
