@@ -274,10 +274,10 @@ test('K6: each busy lock and an unusable Trash change nothing, exit non-zero, an
   const holder = spawn(process.execPath, ['-e', 'setTimeout(function () {}, 60000)'], { stdio: 'ignore' });
   try {
     const cases = [
-      { name: 'build.lock', file: path.join(dirOf(ctx), 'build.lock'), body: { pid: holder.pid, startedAt: new Date().toISOString(), token: 'x' } },
-      { name: 'raw/build.lock', file: path.join(dirOf(ctx), 'raw', 'build.lock'), body: { pid: holder.pid, startedAt: new Date().toISOString(), token: 'x' } },
-      { name: 'meta.lock', file: path.join(dirOf(ctx), 'meta.lock'), body: { pid: holder.pid, updatedAt: Date.now(), token: 'x' } },
-      { name: 'raw/meta.lock', file: path.join(dirOf(ctx), 'raw', 'meta.lock'), body: { pid: holder.pid, updatedAt: Date.now(), token: 'x' } },
+      { name: 'build.lock', file: path.join(dirOf(ctx), 'build.lock'), body: { pid: holder.pid, startedAt: new Date().toISOString(), token: String(process.pid) } },
+      { name: 'raw/build.lock', file: path.join(dirOf(ctx), 'raw', 'build.lock'), body: { pid: holder.pid, startedAt: new Date().toISOString(), token: String(process.pid) } },
+      { name: 'meta.lock', file: path.join(dirOf(ctx), 'meta.lock'), body: { pid: holder.pid, updatedAt: Date.now(), token: String(process.pid) } },
+      { name: 'raw/meta.lock', file: path.join(dirOf(ctx), 'raw', 'meta.lock'), body: { pid: holder.pid, updatedAt: Date.now(), token: String(process.pid) } },
     ];
     for (const c of cases) {
       writeLock(c.file, c.body);
@@ -722,7 +722,7 @@ test('FAB-5058 R2-K2: running image embedding (run.lock) exits 1 and changes not
   const lockFile = path.join(imagevec.rootDir(ctx), 'run.lock');
   const holder = spawn(process.execPath, ['-e', 'setTimeout(function () {}, 60000)'], { stdio: 'ignore' });
   try {
-    writeLock(lockFile, { pid: holder.pid, token: 'live-img-token', at: new Date().toISOString() });
+    writeLock(lockFile, { pid: holder.pid, token: String(process.pid), at: new Date().toISOString() });
     const beforeIndex = snapshotDir(dirOf(ctx));
     const beforeImages = snapshotDir(path.join(ctx.configDir, 'images'));
     const res = await runCli(ctx, ['conv', 'forget', ID_A, '--confirm']);
@@ -992,7 +992,7 @@ test('FAB-5058 R2-K7: busy lock waits up to 10s (succeeds if freed at 2s, fails 
   try {
     // 1) build.lock freed after 2s -> succeeds.
     const buildLock = path.join(dirOf(ctx), 'build.lock');
-    writeLock(buildLock, { pid: holder.pid, startedAt: new Date().toISOString(), token: 'live-2s' });
+    writeLock(buildLock, { pid: holder.pid, startedAt: new Date().toISOString(), token: String(process.pid) });
     let t1 = 100000;
     const start1 = t1;
     const r1 = convindex.forget(ctx, ID_A, {
@@ -1008,7 +1008,7 @@ test('FAB-5058 R2-K7: busy lock waits up to 10s (succeeds if freed at 2s, fails 
 
     // 2) run.lock stays busy -> fails at ~10s with nothing changed.
     const runLock = path.join(imagevec.rootDir(ctx), 'run.lock');
-    writeLock(runLock, { pid: holder.pid, at: new Date().toISOString(), token: 'live-10s' });
+    writeLock(runLock, { pid: holder.pid, at: new Date().toISOString(), token: String(process.pid) });
     const before = snapshotDir(ctx.configDir);
     let t2 = 200000;
     const start2 = t2;
@@ -1044,7 +1044,7 @@ test('FAB-5058 R2-D6/D7: --undo requires full id, checks build.lock and prints T
   const holder = spawn(process.execPath, ['-e', 'setTimeout(function () {}, 60000)'], { stdio: 'ignore' });
   try {
     const buildLock = path.join(dirOf(ctx), 'build.lock');
-    writeLock(buildLock, { pid: holder.pid, startedAt: new Date().toISOString(), token: 'undo-busy' });
+    writeLock(buildLock, { pid: holder.pid, startedAt: new Date().toISOString(), token: String(process.pid) });
     let t = 500000;
     assert.throws(
       () =>
