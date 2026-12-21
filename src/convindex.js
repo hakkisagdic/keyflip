@@ -9917,6 +9917,7 @@ function gitleaksFindings(text, bin, opts) {
   return parsed.map(function (f) {
     return {
       line: Number(f && (f.StartLine || f.startLine)) || 0,
+      endLine: Number(f && (f.EndLine ?? f.endLine)),
       rule: String((f && (f.RuleID || f.ruleID)) || 'unknown'),
     };
   });
@@ -9943,8 +9944,7 @@ function writePrivateFile(file, data) {
   fs.chmodSync(file, 0o600);
 }
 
-// What an export read, kept on this machine only: one chained digest per source over its exported chunks' stored text.
-// The import compares it with the index as it is then. The package itself carries only a random id.
+// Local export record: source digests detect raw index changes, and file digests bind the package to this export.
 function exportSumsPath(rctx, exportId) {
   if (!/^[0-9a-f]{24}$/.test(String(exportId || ''))) return null;
   return path.join(dirOf(rctx), 'exports', exportId + '.json');
@@ -9952,12 +9952,12 @@ function exportSumsPath(rctx, exportId) {
 
 const chainSum = (prev, text) => sha256Of((prev || '') + sha256Of(String(text)));
 
-function readExportSums(rctx, exportId) {
+function readExportRecord(rctx, exportId) {
   const file = exportSumsPath(rctx, exportId);
   if (!file) return null;
   try {
     const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return doc && doc.sources && typeof doc.sources === 'object' ? doc.sources : null;
+    return doc && doc.sources && typeof doc.sources === 'object' && Array.isArray(doc.manifestFiles) ? doc : null;
   } catch {
     return null;
   }
@@ -10010,7 +10010,7 @@ function exportEmbedInput(ctx, opts) {
       opts.onProgress({ phase: phase, files: manifestFiles.length, count: count, produced: produced });
     }
   };
-  // gitleaks reads the plain text, where a secret's newline or quote is not escaped as in JSON; a finding's line maps back to the chunk that owns it.
+  // gitleaks reads unescaped plain text. A finding can span multiple chunks at a boundary.
   const scanPlain = function (lines) {
     const starts = [];
     const parts = [];
@@ -10023,7 +10023,8 @@ function exportEmbedInput(ctx, opts) {
     const found = gitleaksFindings(parts.join(''), gitleaksBin, Object.assign({ env: env }, opts));
     const bad = new Map(); // chunk index -> rule
     for (const x of found) {
-      if (!(x.line >= 1) || x.line >= ln) {
+      const end = x.endLine ?? x.line;
+      if (!Number.isInteger(x.line) || x.line < 1 || !Number.isInteger(end) || end < x.line || end >= ln) {
         throw new Error('gitleaks reported a finding without a usable line; nothing was exported');
       }
       let lo = 0;
@@ -10033,7 +10034,9 @@ function exportEmbedInput(ctx, opts) {
         if (starts[mid] <= x.line) lo = mid;
         else hi = mid - 1;
       }
-      if (!bad.has(lo)) bad.set(lo, x.rule);
+      for (let i = lo; i < starts.length && starts[i] <= end; i++) {
+        if (!bad.has(i)) bad.set(i, x.rule);
+      }
     }
     return bad;
   };
@@ -10101,8 +10104,13 @@ function exportEmbedInput(ctx, opts) {
         if (cur.length > peakHeld) peakHeld = cur.length;
         produced++;
         expect++;
-        if (cur.length >= linesPerFile) finishFile();
-        else if (produced % 10000 === 0) progress('masking');
+        if (cur.length >= linesPerFile) {
+          finishFile();
+          if (blocked.has(id)) {
+            blockedByGitleaks += n - expect;
+            return false;
+          }
+        } else if (produced % 10000 === 0) progress('masking');
         return produced < limit;
       };
       const batch = Math.min(readChunksAtOnce, linesPerFile);
@@ -10115,7 +10123,10 @@ function exportEmbedInput(ctx, opts) {
   }
   const sumsFile = exportSumsPath(st.rctx, exportId);
   privateDir(path.dirname(sumsFile));
-  writePrivateFile(sumsFile, JSON.stringify({ createdAt: new Date().toISOString(), sources: sums }) + '\n');
+  writePrivateFile(
+    sumsFile,
+    JSON.stringify({ createdAt: new Date().toISOString(), sources: sums, manifestFiles: manifestFiles }) + '\n',
+  );
   const manifest = {
     layer: 'raw',
     exportId: exportId,
@@ -10177,8 +10188,14 @@ function parseJsonLines(text) {
   return out;
 }
 
-function readJsonLines(file) {
-  return parseJsonLines(fs.readFileSync(file, 'utf8'));
+function readExternalChunks(dir, f, mismatch) {
+  const buf = fs.readFileSync(path.join(dir, f.name));
+  if (sha256Of(buf) !== f.sha256) throw new Error(f.name + mismatch);
+  try {
+    return parseJsonLines(buf.toString('utf8'));
+  } catch {
+    throw new Error(f.name + ' is not valid JSON lines');
+  }
 }
 
 // The vector rows of one file: { rows, dims, rowAt(i), idAt(i) | null }.
@@ -10193,16 +10210,17 @@ function openExternalVectors(dir, index) {
   if (!fs.existsSync(jl)) throw new Error('vectors for ' + externalFileName('chunks', index, 'jsonl') + ' are missing');
   const buf = fs.readFileSync(jl);
   const rows = parseJsonLines(buf.toString('utf8'));
-  const dims = rows.length && Array.isArray(rows[0].v) ? rows[0].v.length : 0;
+  const dims = Array.isArray(rows[0]?.v) ? rows[0].v.length : 0;
   return {
     rows: rows.length,
     dims: dims,
     rowAt: (i) => {
-      const v = rows[i].v;
+      const v = rows[i]?.v;
       if (!Array.isArray(v) || v.length !== dims) throw new Error('vector length differs inside ' + jl);
-      return Float32Array.from(v.map(Number));
+      if (!v.every(Number.isFinite)) throw new Error('vector component is not a finite number inside ' + jl);
+      return Float32Array.from(v);
     },
-    idAt: (i) => rows[i].id,
+    idAt: (i) => rows[i]?.id,
     sha256: sha256Of(buf),
   };
 }
@@ -10265,14 +10283,27 @@ async function importVectors(ctx, opts) {
   if (!st.meta) return fail('no raw layer yet');
   if (st.pending.size > 0)
     return fail('raw vector progress is pending in a journal: let `--embed-raw` commit it first');
-  const sums = readExportSums(st.rctx, manifest.exportId);
-  if (!sums) {
-    return fail('this package was not exported from this index (or its record is gone), so its text cannot be checked');
+  const record = readExportRecord(st.rctx, manifest.exportId);
+  if (!record) {
+    return fail(
+      'this package was not exported from this index (or its record is missing file digests); export it again',
+    );
+  }
+  const pinned = record.manifestFiles;
+  if (
+    manifest.files.length !== pinned.length ||
+    manifest.files.some((f, i) => {
+      const p = pinned[i];
+      return !f || !p || f.name !== p.name || f.lines !== p.lines || f.sha256 !== p.sha256;
+    })
+  ) {
+    return fail('manifest chunk files differ from the local export record; export the package again');
   }
 
   const expectDims = space.dims > 0 ? space.dims : manifest.dims > 0 ? manifest.dims : 0;
-  const next = new Map(); // source -> { count, off, dim, ends: [], pos }
-  const plan = []; // per file: { index, entries: [{ source, n }] }
+  const next = new Map();
+  const plan = [];
+  const chunkChanged = ' changed during the import; run it again';
   let totalRows = 0;
   let dims = expectDims;
   const fileStart = []; // global row number of each file's first row, for the parity sample
@@ -10283,12 +10314,11 @@ async function importVectors(ctx, opts) {
       return fail('chunk file ' + (f && f.name) + ' is out of order');
     const file = path.join(dir, f.name);
     if (!fs.existsSync(file)) return fail(f.name + ' is missing');
-    if (sha256File(file) !== f.sha256) return fail(f.name + ': sha256 does not match the manifest');
     let lines;
     try {
-      lines = readJsonLines(file);
-    } catch {
-      return fail(f.name + ' is not valid JSON lines');
+      lines = readExternalChunks(dir, f, ': sha256 does not match the manifest');
+    } catch (e) {
+      return fail(e.message);
     }
     if (lines.length !== f.lines) return fail(f.name + ': line count differs from the manifest');
     let vec;
@@ -10304,7 +10334,6 @@ async function importVectors(ctx, opts) {
     if (dims && vec.rows && vec.dims !== dims)
       return fail('vectors of ' + f.name + ' have ' + vec.dims + ' dims, expected ' + dims);
     if (vec.rows) dims = vec.dims;
-    const entries = [];
     for (let i = 0; i < lines.length; i++) {
       const id = lines[i] && lines[i].id;
       const p = parseExternalChunkId(id);
@@ -10320,8 +10349,7 @@ async function importVectors(ctx, opts) {
           count: row.count,
           off: row.off,
           dim: row.dim,
-          ends: null,
-          pos: 0,
+          end: row.off,
           base: row.count,
           snap: externalSourceSnap(st, p.source),
         };
@@ -10331,10 +10359,14 @@ async function importVectors(ctx, opts) {
       if (p.n !== t.count || p.n >= s.chunks) return fail('chunk id ' + id + ' does not continue its source');
       if (t.dim && t.dim !== vec.dims) return fail('chunk id ' + id + ': dims differ from its existing vectors');
       t.count++;
-      entries.push({ source: p.source, n: p.n });
     }
     for (let i = 0; i < vec.rows; i++) {
-      const r = vec.rowAt(i);
+      let r;
+      try {
+        r = vec.rowAt(i);
+      } catch (e) {
+        return fail(f.name + ' row ' + (i + 1) + ': ' + e.message);
+      }
       let top = 0;
       for (let j = 0; j < r.length; j++) {
         if (!Number.isFinite(r[j])) return fail(f.name + ' row ' + (i + 1) + ': NaN or Infinity in the vectors');
@@ -10353,7 +10385,7 @@ async function importVectors(ctx, opts) {
     }
     fileStart.push(totalRows);
     totalRows += vec.rows;
-    plan.push({ index: index, entries: entries, sha256: vec.sha256 });
+    plan.push({ index: index, lines: lines.length, sha256: vec.sha256 });
   }
   if (manifest.count != null && manifest.count !== totalRows) return fail('manifest count differs from the files');
   report.chunks = totalRows;
@@ -10361,14 +10393,13 @@ async function importVectors(ctx, opts) {
   report.dims = dims;
   if (!totalRows) return Object.assign(report, { ok: true, message: 'nothing to import' });
 
-  // chunk end offsets, so each source's row can say where its vectors reach. The same read checks that the index still
+  // The final chunk offset marks where each source's vectors reach. The same read checks that the index still
   // holds the text that was exported: a source rebuilt or re-scrubbed since then is left out, its vectors are stale.
   const changed = new Set();
   let changedChunks = 0;
   for (const [source, t] of next) {
     const s = st.meta.sources[source];
     const need = t.count - t.base;
-    const ends = [];
     let aligned = true;
     let sum = '';
     const seen = walkRawChunks(
@@ -10379,20 +10410,19 @@ async function importVectors(ctx, opts) {
       EXTERNAL_READ_CHUNKS,
       (g, k) => {
         aligned = !!g.c && g.c.n === t.base + k;
-        ends.push(g.end);
+        t.end = g.end;
         if (aligned) sum = chainSum(sum, g.c.text);
         return aligned;
       },
     );
     if (!aligned) return fail('the raw chunk file of ' + source + ' is misaligned');
     if (seen === null || seen < need) return fail('the raw chunk file of ' + source + ' cannot be read');
-    if (sum !== sums[source]) {
+    if (sum !== record.sources[source]) {
       changed.add(source);
       changedChunks += need;
       next.delete(source);
       continue;
     }
-    t.ends = ends;
   }
   report.chunks = totalRows - changedChunks;
   report.sources = next.size;
@@ -10410,7 +10440,7 @@ async function importVectors(ctx, opts) {
     set.add(lo + k);
   };
   for (let fi = 0; fi < plan.length; fi++) {
-    const n = plan[fi].entries.length;
+    const n = plan[fi].lines;
     if (!n) continue;
     const lo = fileStart[fi];
     const own = new Set([lo, lo + n - 1]);
@@ -10440,14 +10470,11 @@ async function importVectors(ctx, opts) {
   const cos = [];
   let worst = null; // the file with the lowest sampled cosine
   for (const [fi, idxs] of byFile) {
-    // Read again after minutes of embedding: take the rows from the very bytes the manifest names.
-    const buf = fs.readFileSync(path.join(dir, manifest.files[fi].name));
-    if (sha256Of(buf) !== manifest.files[fi].sha256) {
-      return fail(manifest.files[fi].name + ' changed during the import; nothing was written, run it again');
-    }
-    const lines = parseJsonLines(buf.toString('utf8'));
+    const f = manifest.files[fi];
+    let lines;
     let vec;
     try {
+      lines = readExternalChunks(dir, f, chunkChanged);
       vec = reopenExternalVectors(dir, plan[fi]);
     } catch (e) {
       return fail(e.message + '; nothing was written');
@@ -10465,14 +10492,19 @@ async function importVectors(ctx, opts) {
       }
       if (!Array.isArray(local) || local.length !== part.length)
         return fail('parity gate: the local endpoint returned the wrong vector count');
-      part.forEach((i, k) => {
+      for (let k = 0; k < part.length; k++) {
+        const i = part[k];
+        const v = local[k];
+        const row = 'parity gate: ' + f.name + ' row ' + (i + 1);
+        if (!Array.isArray(v) || v.length !== dims) return fail(row + ': invalid local vector dimensions');
         const c = _embed.cosine(
           Array.from(vec.rowAt(i)),
-          local[k].map((x) => Number(x) || 0),
+          v.map((x) => Number(x) || 0),
         );
+        if (!Number.isFinite(c)) return fail(row + ': non-finite cosine');
         cos.push(c);
-        if (!worst || c < worst.min) worst = { file: manifest.files[fi].name, row: i + 1, min: c };
-      });
+        if (!worst || c < worst.min) worst = { file: f.name, row: i + 1, min: c };
+      }
     }
   }
   cos.sort((a, b) => a - b);
@@ -10541,9 +10573,11 @@ async function importVectors(ctx, opts) {
         }
       }
       st = fresh; // the legacy meta is written back whole: write the fresh one, not the copy read before the gate
-      // Every vector file must still be the one the checks and the gate saw, before the first byte is written.
+      // The package files can change while the gate runs. Check them again before writing any vectors.
       for (const p of plan) {
         try {
+          const f = manifest.files[p.index - 1];
+          if (sha256File(path.join(dir, f.name)) !== f.sha256) throw new Error(f.name + chunkChanged);
           reopenExternalVectors(dir, p);
         } catch (e) {
           return fail(e.message + '; nothing was written');
@@ -10551,12 +10585,20 @@ async function importVectors(ctx, opts) {
       }
       const updates = new Map();
       for (const p of plan) {
-        const vec = reopenExternalVectors(dir, p); // throws before the rows below are recorded in the meta
+        let vec;
+        let lines;
+        try {
+          vec = reopenExternalVectors(dir, p);
+          lines = readExternalChunks(dir, manifest.files[p.index - 1], chunkChanged);
+        } catch (e) {
+          return fail(e.message + '; nothing was committed');
+        }
         const perSource = new Map();
-        p.entries.forEach((e, i) => {
-          if (changed.has(e.source)) return;
-          if (!perSource.has(e.source)) perSource.set(e.source, []);
-          perSource.get(e.source).push(i);
+        lines.forEach((l, i) => {
+          const { source } = parseExternalChunkId(l.id);
+          if (changed.has(source)) return;
+          if (!perSource.has(source)) perSource.set(source, []);
+          perSource.get(source).push(i);
         });
         for (const [source, rows] of perSource) {
           const t = next.get(source);
@@ -10577,7 +10619,7 @@ async function importVectors(ctx, opts) {
           space: space.hash,
           dim: dims,
           count: t.count,
-          off: t.ends[t.ends.length - 1],
+          off: t.end,
           model: space.model,
           host: space.host,
           remote: space.remote,
