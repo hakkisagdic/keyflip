@@ -932,6 +932,11 @@ SCHEMA['proxy.usdTryRate'] = {
   max: 1000000,
   help: 'Your own exchange rate, TRY for 1 USD, for TRY spend caps and amounts of the proxy (0 = not set; keyflip never fetches a rate).',
 };
+SCHEMA['proxy.translate'] = {
+  type: 'bool',
+  default: false,
+  help: 'Let the proxy translate between OpenAI chat/completions or responses and Anthropic messages, in both directions, when the client and the active provider speak different ones. API-key and local providers only.',
+};
 SCHEMA['cost.pricesSha256'] = {
   type: 'string',
   default: '',

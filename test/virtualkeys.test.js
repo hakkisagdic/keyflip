@@ -145,7 +145,7 @@ test('a request with a virtual key goes out with the provider key, and its cost 
     assert.strictEqual(r.res.statusCode, 200);
     assert.strictEqual(r.calls[0].up.authVal, 'Bearer FAKE-provider-key');
     assert.ok(JSON.stringify(r.calls[0].info.headers).indexOf('vk_') === -1);
-    assert.strictEqual(r.calls[0].info.headers['accept-encoding'], undefined, 'the answer must be readable');
+    assert.strictEqual(r.calls[0].info.headers['accept-encoding'], 'identity', 'the answer must be readable');
     assert.strictEqual(r.res.headers['x-keyflip-key'], made.key.id);
   }
   const k = virtualkeys.list(ctx)[0];
@@ -257,6 +257,18 @@ test('no virtual key and no OpenAI-style request ever goes through a Claude subs
   const r = await send(dressed, virtualkeys.create(dressed, { label: 'a' }).secret);
   assert.strictEqual(r.res.statusCode, 403);
   assert.strictEqual(r.calls.length, 0);
+});
+
+test('counting tokens and reading a model list cost a key nothing', async function () {
+  const ctx = withProvider(makeCtx());
+  const made = virtualkeys.create(ctx, { label: 'a', usd: 0.001 });
+  const forward = function () {
+    return { status: 200, headers: {}, body: Buffer.from('{"input_tokens":5000}') };
+  };
+  const big = 'x'.repeat(8000);
+  const r = await send(ctx, made.secret, { path: '/v1/messages/count_tokens?beta=true', text: big, forward: forward });
+  assert.strictEqual(r.res.statusCode, 200);
+  assert.strictEqual(virtualkeys.list(ctx)[0].spentUsd, 0);
 });
 
 test('requireVirtualKey refuses a request without one', async function () {

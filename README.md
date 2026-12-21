@@ -1374,6 +1374,20 @@ one). `proxy.requireVirtualKey` refuses requests without a key.
 Virtual keys work with API-key and local providers (`keyflip provider use <name>`). The proxy never sends
 such a request, or an OpenAI-style one, through a Claude subscription login.
 
+#### OpenAI-style clients and providers (`proxy.translate`)
+
+Off by default. `keyflip config set proxy.translate true` lets the two protocols meet in the proxy:
+
+- a client that speaks OpenAI `POST /v1/chat/completions` or `/v1/responses` can use an
+  Anthropic-style provider, and
+- Claude Code can use a provider saved with `--compat openai` (Ollama, vLLM, OpenAI, ...).
+
+Text, images, tool calls and streaming are translated both ways. Settings that only tune an answer
+(`seed`, penalties, reasoning effort) are left out and named in `x-keyflip-dropped`; a request that needs
+something the other side cannot do (`previous_response_id`, `n` > 1, built-in tools, audio) gets a `400`
+that says so. The guard, routing rules and virtual keys apply as usual. Only API-key and local providers are
+used: over a Claude subscription login such a request is refused.
+
 #### Declarative routing (`proxy-routes.json`)
 
 Everything above is the default. To decide **per request**, create

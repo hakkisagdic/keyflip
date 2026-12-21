@@ -1415,6 +1415,20 @@ koyar (`keyflip config set proxy.usdTryRate 42`; keyflip kuru asla internetten �
 Sanal anahtarlar API anahtarlı ve yerel sağlayıcılarla çalışır (`keyflip provider use <ad>`). Proxy böyle
 bir isteği ya da OpenAI biçimli bir isteği asla Claude abonelik girişinden göndermez.
 
+#### OpenAI biçimli istemciler ve sağlayıcılar (`proxy.translate`)
+
+Varsayılan kapalı. `keyflip config set proxy.translate true` iki protokolü proxy'de buluşturur:
+
+- OpenAI `POST /v1/chat/completions` ya da `/v1/responses` konuşan bir istemci Anthropic biçimli bir
+  sağlayıcıyı kullanabilir,
+- Claude Code, `--compat openai` ile kaydedilmiş bir sağlayıcıyı (Ollama, vLLM, OpenAI, ...) kullanabilir.
+
+Metin, görsel, araç çağrısı ve akış iki yönde de çevrilir. Yalnız yanıtı ayarlayan alanlar (`seed`,
+cezalar, düşünme eforu) atlanır ve `x-keyflip-dropped` başlığında yazılır; karşı tarafın yapamayacağı bir şey
+isteyen istek (`previous_response_id`, `n` > 1, yerleşik araçlar, ses) nedenini söyleyen bir `400` alır.
+Korkuluk, yönlendirme kuralları ve sanal anahtarlar aynen geçerlidir. Yalnız API anahtarlı ve yerel
+sağlayıcılar kullanılır: Claude abonelik girişi üzerinden böyle bir istek reddedilir.
+
 #### Bildirimsel yönlendirme (`proxy-routes.json`)
 
 Yukarıdakilerin hepsi varsayılandır. **İstek bazında** karar vermek için

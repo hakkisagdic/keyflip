@@ -20,6 +20,7 @@ import * as proxyroutes from './proxyroutes.js';
 import * as proxybody from './proxybody.js';
 import * as proxyguard from './proxyguard.js';
 import * as proxystream from './proxystream.js';
+import * as proxytranslate from './proxytranslate.js';
 import * as virtualkeys from './virtualkeys.js';
 import * as tiers from './tiers.js';
 import * as _profiles from './profiles.js';
@@ -549,6 +550,7 @@ function upstreamFor(ctx, name) {
       authVal: meta.authScheme === 'api-key' ? key : 'Bearer ' + key,
       // A Claude login's own token saved as a provider key is still a subscription.
       subscription: /^sk-ant-o[a-z]t/.test(String(key || '')),
+      compat: meta.compat === 'openai' ? 'openai' : 'anthropic',
     };
   }
   let token = null;
@@ -673,7 +675,7 @@ function httpForward(up, reqInfo) {
     delete headers['x-api-key'];
     delete headers['host'];
     if (up.authVal) headers[up.authKey] = up.authVal;
-    if (up.authKey === 'authorization')
+    if (up.authKey === 'authorization' && up.compat !== 'openai')
       headers['anthropic-beta'] =
         (headers['anthropic-beta'] ? headers['anthropic-beta'] + ',' : '') + 'oauth-2025-04-20';
     const lib = u.protocol === 'http:' ? http : https;
@@ -695,8 +697,11 @@ function headerSafe(s) {
 }
 
 // An answer the proxy gives by itself instead of asking an upstream, in the API's own error shape.
-function refuse(clientRes, refusal) {
-  const body = JSON.stringify({ type: 'error', error: { type: refusal.type, message: 'keyflip proxy: ' + refusal.message } });
+function refuse(clientRes, refusal, protocol) {
+  const error = { type: refusal.type, message: 'keyflip proxy: ' + refusal.message };
+  const body = JSON.stringify(
+    protocol ? proxytranslate.openaiError(refusal.status, error) : { type: 'error', error: error },
+  );
   clientRes.writeHead(refusal.status, Object.assign({ 'content-type': 'application/json' }, refusal.headers));
   clientRes.end(body);
   return { status: refusal.status, error: refusal.type, route: refusal.message };
@@ -705,7 +710,6 @@ function refuse(clientRes, refusal) {
 // A Claude subscription login serves Claude Code and nothing else. Handing it out as an API, which is what a
 // virtual key or an OpenAI-style client would do with it, breaks the subscription's terms (TODO.md rules that
 // bridge out), so such a request needs a provider with its own API key or a local one.
-const API_CLIENT_PATH = /^\/v1\/(chat\/completions|responses)(\/|\?|$)/;
 const SUBSCRIPTION_REFUSAL = {
   status: 403,
   type: 'permission_error',
@@ -714,8 +718,75 @@ const SUBSCRIPTION_REFUSAL = {
     'choose an API-key or local provider first: keyflip provider use <name>',
 };
 
+// How a request has to be translated for the provider in use (FAB-3374, `proxy.translate`), decided once for
+// the whole request -> { info, client, compat, plan } or { refusal }.
+//   client  the OpenAI API the client speaks, null for Anthropic's
+//   plan    what the answer needs on its way back; null when it passes as it is
+function translateRequest(ctx, reqInfo, client) {
+  const same = { info: reqInfo, client: client, compat: null, plan: null };
+  if (!cfgOn(ctx, 'proxy.translate')) return same;
+  let up;
+  try {
+    up = upstreamFor(ctx, '');
+  } catch {
+    return same;
+  }
+  if (up.subscription) return client ? { refusal: SUBSCRIPTION_REFUSAL } : same;
+  same.compat = up.compat;
+  if (client && up.compat === 'openai') return same;
+  const where = proxytranslate.plainPath(reqInfo.path);
+  const create = reqInfo.method === 'POST' && /^\/v1\/(chat\/completions|responses)$/.test(where);
+  if (!client || !create) {
+    if (!client && !(up.compat === 'openai' && where.indexOf('/v1/messages') === 0)) return same;
+    if (!client && where === '/v1/messages') return Object.assign(same, { plan: { from: 'openai' } });
+    return {
+      refusal: { status: 404, type: 'not_found_error', message: where + ' cannot be translated for this provider' },
+    };
+  }
+  const plain = proxybody.decode(reqInfo.headers || {}, reqInfo.body);
+  let t;
+  try {
+    t = proxytranslate.requestToAnthropic(client, plain.error ? null : proxybody.jsonOf(plain.body));
+  } catch (e) {
+    if (!(e instanceof proxytranslate.Unsupported)) throw e;
+    return { refusal: { status: 400, type: 'invalid_request_error', message: e.message } };
+  }
+  const headers = proxybody.without(plain.headers, ['anthropic-version', 'openai-beta', 'openai-organization']);
+  headers['anthropic-version'] = '2023-06-01';
+  headers['content-type'] = 'application/json';
+  return Object.assign(same, {
+    info: Object.assign({}, reqInfo, {
+      path: '/v1/messages',
+      headers: headers,
+      body: Buffer.from(JSON.stringify(t.body)),
+    }),
+    plan: { from: 'anthropic', includeUsage: t.includeUsage, dropped: t.dropped },
+  });
+}
+
+// The request in the words of an OpenAI-style provider, at the moment it is sent: everything before this
+// (guard, routing, model chain) worked on Anthropic's format. `plan` learns what was left out.
+function forOpenai(up, info, plan) {
+  // A base URL with a path of its own already ends in the API's root (http://127.0.0.1:11434/v1).
+  const base = new URL(up.base);
+  const rooted = base.pathname !== '/' && base.pathname !== '';
+  let wanted = info.path;
+  let body = info.body;
+  if (plan) {
+    const t = proxytranslate.requestToChat(proxybody.jsonOf(body), { openaiHost: base.hostname === 'api.openai.com' });
+    plan.dropped = t.dropped;
+    body = Buffer.from(JSON.stringify(t.body));
+    wanted = '/v1/chat/completions';
+  }
+  return Object.assign({}, info, {
+    path: rooted ? wanted.replace(/^\/v1(?=\/)/, '') : wanted,
+    headers: proxybody.without(info.headers, ['anthropic-version', 'anthropic-beta']),
+    body: body,
+  });
+}
+
 // The virtual key of a request (FAB-3370) -> { grant } (null when it carries none) or { refusal }.
-function virtualKeyOf(ctx, reqInfo, nowMs) {
+function virtualKeyOf(ctx, reqInfo, client, nowMs) {
   const secret = virtualkeys.secretFrom(reqInfo.headers);
   if (!secret) {
     if (heldSetting(ctx, 'proxy.requireVirtualKey', false) !== true) return { grant: null };
@@ -727,14 +798,19 @@ function virtualKeyOf(ctx, reqInfo, nowMs) {
       },
     };
   }
-  const inputEstimate = proxyroutes.estimateTokens(reqInfo.body);
+  // Reading something (a model list) and counting tokens cost nothing at any provider.
+  const free = reqInfo.method === 'GET' || /\/count_tokens$/.test(proxytranslate.plainPath(reqInfo.path));
+  // The estimate reads a message list; a Responses request has none, so its size stands in.
+  let inputEstimate = 0;
+  if (client === 'responses') inputEstimate = Math.ceil(reqInfo.body.length / 4);
+  else if (!free) inputEstimate = proxyroutes.estimateTokens(reqInfo.body);
   const estimateUsd = _cost.costBreakdown({
     model: proxyroutes.modelOf(reqInfo.body),
     inputTokens: inputEstimate,
     prices: prices.overlay(ctx),
   }).totalUSD;
   const grant = virtualkeys.admit(ctx, secret, { nowMs: nowMs, estimateUsd: estimateUsd });
-  return grant.refusal ? grant : { grant: Object.assign(grant, { inputEstimate: inputEstimate }) };
+  return grant.refusal ? grant : { grant: Object.assign(grant, { inputEstimate: inputEstimate, free: free }) };
 }
 
 // A protective setting. A config.json that is broken for a moment (a hand edit) reads as all defaults, which
@@ -815,16 +891,19 @@ function nextChainModel(chain, current) {
 // (facts/sticky), then a transformed copy is what actually goes upstream.
 async function handleRequest(ctx, reqInfo, clientRes, opts) {
   opts = opts || {};
-  const vk = virtualKeyOf(ctx, reqInfo, (opts.now || Date.now)());
-  if (vk.refusal) return refuse(clientRes, vk.refusal);
-  if (!vk.grant) return dispatch(ctx, reqInfo, clientRes, opts, null);
+  const client = proxytranslate.protocolOf(reqInfo.path);
+  const vk = virtualKeyOf(ctx, reqInfo, client, (opts.now || Date.now)());
+  if (vk.refusal) return refuse(clientRes, vk.refusal, client);
+  if (!vk.grant) return dispatch(ctx, reqInfo, clientRes, opts, { client: client, grant: null });
   // What the key spent is read from the answer, so the answer has to be readable. The key itself stops here.
   const info = Object.assign({}, reqInfo, {
-    headers: proxybody.without(reqInfo.headers, ['authorization', 'x-api-key', 'accept-encoding']),
+    headers: Object.assign(proxybody.without(reqInfo.headers, ['authorization', 'x-api-key', 'accept-encoding']), {
+      'accept-encoding': 'identity',
+    }),
   });
   let answered = false;
   try {
-    const out = await dispatch(ctx, info, clientRes, opts, vk.grant);
+    const out = await dispatch(ctx, info, clientRes, opts, { client: client, grant: vk.grant });
     answered = !!out.account;
     return out;
   } finally {
@@ -832,7 +911,14 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
   }
 }
 
-async function dispatch(ctx, reqInfo, clientRes, opts, grant) {
+// The request on its way to an account. who = { client, grant }: the OpenAI API its client speaks, if any, and
+// its virtual key, if any.
+async function dispatch(ctx, original, clientRes, opts, who) {
+  const grant = who.grant;
+  const way = translateRequest(ctx, original, who.client);
+  if (way.refusal) return refuse(clientRes, way.refusal, who.client);
+  const plan = way.plan;
+  const reqInfo = way.info;
   const forward = opts.forward || httpForward;
   const sleep = opts.sleep || defaultSleep;
   const clock = opts.now || Date.now;
@@ -846,14 +932,14 @@ async function dispatch(ctx, reqInfo, clientRes, opts, grant) {
   const userKey = proxyroutes.userKeyOf(reqInfo);
   const facts = {
     model: proxyroutes.modelOf(reqInfo.body),
-    path: reqInfo.path,
+    path: original.path, // a routing rule names the path the client asked for
     tokens: proxyroutes.estimateTokens(reqInfo.body),
     headers: reqInfo.headers || {},
     user: userKey,
   };
   const routed = proxyroutes.applyTransforms(reqInfo, routes);
   const guarded = guardRequest(ctx, routed.info, clock());
-  if (guarded.refusal) return refuse(clientRes, guarded.refusal);
+  if (guarded.refusal) return refuse(clientRes, guarded.refusal, who.client);
   let upstreamReq = guarded.info;
 
   const list = candidates(ctx, {
@@ -896,8 +982,20 @@ async function dispatch(ctx, reqInfo, clientRes, opts, grant) {
   let currentModel = proxyroutes.modelOf(upstreamReq.body) || facts.model;
   const order = prefer(list, decision.account);
   const fallback = routes.fallback;
-  const apiClient = !!grant || API_CLIENT_PATH.test(String(reqInfo.path));
-  if (apiClient && upstreamFor(ctx, order[0].name).subscription) return refuse(clientRes, SUBSCRIPTION_REFUSAL);
+  const apiClient = !!grant || !!who.client;
+  if (apiClient && upstreamFor(ctx, order[0].name).subscription)
+    return refuse(clientRes, SUBSCRIPTION_REFUSAL, who.client);
+  if (plan) {
+    const wanted = proxybody.jsonOf(upstreamReq.body);
+    plan.client = who.client;
+    plan.outStream = !!wanted && wanted.stream === true;
+    plan.inputEstimate = facts.tokens;
+    upstreamReq = Object.assign({}, upstreamReq, {
+      headers: Object.assign(proxybody.without(upstreamReq.headers, ['accept-encoding']), {
+        'accept-encoding': 'identity',
+      }),
+    });
+  }
   function remember(acct) {
     if (!routes.sticky.enabled || !userKey) return;
     proxyroutes.stickySet(userKey, acct, routes.sticky.ttlSeconds * 1000, clock());
@@ -912,7 +1010,15 @@ async function dispatch(ctx, reqInfo, clientRes, opts, grant) {
     const acct = order[i].name;
     const up = upstreamFor(ctx, acct);
     // Asked again for every account: the active provider can be switched off while a request waits.
-    if (apiClient && up.subscription) return refuse(clientRes, SUBSCRIPTION_REFUSAL);
+    if (apiClient && up.subscription) return refuse(clientRes, SUBSCRIPTION_REFUSAL, who.client);
+    if (way.compat && up.compat !== way.compat) {
+      const changed = {
+        status: 503,
+        type: 'api_error',
+        message: 'the active provider changed; send the request again',
+      };
+      return refuse(clientRes, changed, who.client);
+    }
     if (!up.authVal) {
       lastErr = 'no credential for ' + acct;
       continue;
@@ -922,8 +1028,17 @@ async function dispatch(ctx, reqInfo, clientRes, opts, grant) {
     for (let sameRetry = 0; ;) {
       attempts++;
       let resp;
+      let outgoing = upstreamReq;
+      if (way.compat === 'openai') {
+        try {
+          outgoing = forOpenai(up, upstreamReq, plan);
+        } catch (e) {
+          if (!(e instanceof proxytranslate.Unsupported)) throw e;
+          return refuse(clientRes, { status: 400, type: 'invalid_request_error', message: e.message }, who.client);
+        }
+      }
       try {
-        resp = await forward(up, upstreamReq);
+        resp = await forward(up, outgoing);
       } catch (e) {
         const atMs = clock();
         breaker.recordFailure(ctx, acct, { nowMs: atMs });
@@ -973,6 +1088,7 @@ async function dispatch(ctx, reqInfo, clientRes, opts, grant) {
           route: decision.reason,
           guard: guarded.note,
           grant: grant,
+          plan: plan,
           nowMs: atMs,
         });
       }
@@ -1043,6 +1159,7 @@ async function dispatch(ctx, reqInfo, clientRes, opts, grant) {
         route: decision.reason,
         guard: guarded.note,
         grant: grant,
+        plan: plan,
         nowMs: atMs,
       });
     }
@@ -1052,11 +1169,61 @@ async function dispatch(ctx, reqInfo, clientRes, opts, grant) {
   return { status: 502, error: lastErr, attempts: attempts, route: decision.reason };
 }
 
+// The way back of a translated request: { push(chunk) -> text, end() -> text, status(), late, type }. `late`
+// means that the status line waits for the end, because only then is it known whether there is an answer.
+function answerRewriter(resp, info) {
+  const plan = info.plan;
+  const packed = proxybody.headerOf(resp.headers, 'content-encoding');
+  const unreadable = !!packed && String(packed).toLowerCase() !== 'identity';
+  if (resp.status >= 400 || unreadable) {
+    const status = unreadable && resp.status < 400 ? 502 : resp.status;
+    const chunks = [];
+    return {
+      late: true,
+      type: 'application/json',
+      push: function (c) {
+        if (!unreadable) chunks.push(c);
+        return '';
+      },
+      end: function () {
+        return JSON.stringify(proxytranslate.errorFor(plan.client, status, Buffer.concat(chunks).toString('utf8')));
+      },
+      status: function () {
+        return status;
+      },
+    };
+  }
+  const answer = proxytranslate.createAnswer({
+    from: plan.from,
+    client: plan.client,
+    inStream: proxystream.isEventStream(resp.headers),
+    outStream: plan.outStream,
+    includeUsage: plan.includeUsage,
+    created: Math.floor(info.nowMs / 1000),
+  });
+  return {
+    late: !plan.outStream,
+    type: plan.outStream ? 'text/event-stream; charset=utf-8' : 'application/json',
+    push: answer.push,
+    end: answer.end,
+    status: function () {
+      return answer.failed() ? 502 : resp.status;
+    },
+  };
+}
+
 // Write the upstream response to the client exactly once, adding the route
 // debug headers (#10) when enabled. bodyOverride carries a peeked 429 body whose
 // stream has already been consumed.
 function commit(ctx, resp, clientRes, info) {
-  const headers = sanitizeHeaders(resp.headers);
+  const rewrite = info.plan ? answerRewriter(resp, info) : null;
+  let headers = sanitizeHeaders(resp.headers);
+  if (rewrite) {
+    headers = proxybody.without(headers, ['content-length', 'content-encoding', 'content-type']);
+    headers['content-type'] = rewrite.type;
+    if (info.debug && info.plan.dropped && info.plan.dropped.length)
+      headers['x-keyflip-dropped'] = headerSafe(info.plan.dropped.join(','));
+  }
   if (info.debug) {
     headers['x-keyflip-account'] = info.acct;
     headers['x-keyflip-attempts'] = String(info.attempts);
@@ -1070,32 +1237,50 @@ function commit(ctx, resp, clientRes, info) {
     if (cd.active) headers['x-keyflip-cooldown'] = String(Math.ceil(cd.remainingMs / 1000));
   }
   const payload = info.bodyOverride != null ? info.bodyOverride : resp.body;
-  clientRes.writeHead(resp.status, headers);
+  if (!rewrite || !rewrite.late) clientRes.writeHead(resp.status, headers);
+  // The last bytes, and the status line when it waited for them.
+  function finish(tail) {
+    if (rewrite) {
+      const last = rewrite.end();
+      if (rewrite.late) clientRes.writeHead(rewrite.status(), headers);
+      return clientRes.end(last);
+    }
+    return tail === undefined ? clientRes.end() : clientRes.end(tail);
+  }
   // A request with a virtual key is metered to the last event, also when its client hangs up half way:
-  // otherwise closing the connection early would be free.
-  const meter = info.grant
-    ? proxystream.createMeter({
-        stream: payload == null && proxystream.isEventStream(resp.headers),
-        inputEstimate: info.grant.inputEstimate,
-        model: info.model,
-      })
-    : null;
+  // otherwise closing the connection early would be free. A translated answer is metered because its usage may
+  // be in OpenAI's words.
+  const meter =
+    info.grant || info.plan
+      ? proxystream.createMeter({
+          stream: proxystream.isEventStream(resp.headers),
+          inputEstimate: info.plan ? info.plan.inputEstimate : info.grant.inputEstimate,
+          model: info.model,
+        })
+      : null;
   let counted = false;
   function settleCost(usageOf, finished) {
     if (counted) return;
     counted = true;
     if (!meter) return void recordCost(ctx, info.acct, usageOf());
-    if (resp.status >= 400) return info.grant.settle();
+    if (resp.status >= 400) {
+      if (info.grant) info.grant.settle();
+      return void recordCost(ctx, info.acct, { model: info.model || null }, info.grant && info.grant.id);
+    }
     const u = meter.usage(finished);
-    const usd = recordCost(ctx, info.acct, u, info.grant.id);
-    info.grant.settle({ usd: usd, model: u.model, estimated: u.estimated });
+    if (info.grant && info.grant.free) return info.grant.settle();
+    const usd = recordCost(ctx, info.acct, u, info.grant && info.grant.id);
+    if (info.grant) info.grant.settle({ usd: usd, model: u.model, estimated: u.estimated });
   }
   if (payload != null) {
     // buffered (tests / small JSON / a peeked error body)
-    if (meter) meter.push(toBuffer(payload));
-    clientRes.end(payload);
+    const whole = toBuffer(payload);
+    if (meter) meter.push(whole);
+    const head = rewrite ? rewrite.push(whole) : '';
+    if (head) clientRes.write(head);
+    finish(payload);
     settleCost(function () {
-      return extractUsage(toBuffer(payload));
+      return extractUsage(whole);
     }, true);
   } else {
     // stream, teeing for accounting
@@ -1106,13 +1291,14 @@ function commit(ctx, resp, clientRes, info) {
     upstream.on('data', function (c) {
       if (meter) meter.push(c);
       else if (chunks.length < 4096) chunks.push(c);
-      if (clientRes.write(c) === false) upstream.pause();
+      const out = rewrite ? rewrite.push(c) : c;
+      if (out.length && clientRes.write(out) === false) upstream.pause();
     });
     clientRes.on('drain', function () {
       upstream.resume();
     });
     upstream.on('end', function () {
-      clientRes.end();
+      finish();
       settleCost(function () {
         return extractUsage(Buffer.concat(chunks));
       }, true);
@@ -1120,7 +1306,7 @@ function commit(ctx, resp, clientRes, info) {
     upstream.on('error', function () {
       if (meter) settleCost(null, false);
       try {
-        clientRes.end();
+        finish();
       } catch (e) {
         /* */
       }
@@ -1316,6 +1502,7 @@ function routeState(ctx) {
       parkProbeMinutes: cfgInt(ctx, 'proxy.parkProbeMinutes'),
       debugHeaders: debugEnabled(ctx),
       tierFilter: tierFilterEnabled(ctx),
+      translate: cfgOn(ctx, 'proxy.translate'),
       requireVirtualKey: cfgOn(ctx, 'proxy.requireVirtualKey'),
       guard: cfgString(ctx, 'proxy.guard') || 'off',
       guardCategories: proxyguard.parseCategories(cfgString(ctx, 'proxy.guardCategories')),
