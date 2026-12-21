@@ -1269,6 +1269,15 @@ function recordConsole(ctx, text, deps) {
     }
     const previous = records.find((r) => r.source === 'console' && r.account === account && r.pool === 'purchased');
     const previousLeft = previous && typeof previous.left === 'number' ? previous.left : null;
+    // A purchased balance that is no longer on the page: its row stays, with the last figure, until one is back.
+    const gone =
+      c.purchasedLeft !== null || !previous
+        ? null
+        : typeof previous.left !== 'number' && previous.goneSince
+          ? { previousLeft: previous.previousLeft, goneSince: previous.goneSince }
+          : previousLeft > 0.005
+            ? { previousLeft: previousLeft, goneSince: c.readAt }
+            : null;
     const kept = next.filter((r) => !(r.source === 'console' && r.account === account));
     const promos = c.promos.slice().sort(function (a, b) {
       return Date.parse(a.expiresAt) - Date.parse(b.expiresAt);
@@ -1309,6 +1318,9 @@ function recordConsole(ctx, text, deps) {
         asOf: c.readAt,
         previousLeft: previousLeft,
       });
+    } else if (gone) {
+      const row = { source: 'console', account: account, pool: 'purchased', unit: 'usd', used: null, left: null };
+      made.push(Object.assign(row, { total: null, noExpiry: true, asOf: c.readAt }, gone));
     }
     next = kept.concat(made);
   });
@@ -1380,7 +1392,9 @@ async function readRecorded(ctx, nowMs) {
         reason:
           r.source === 'console' && failed[r.account]
             ? 'unread since ' + failed[r.account].readErrorAt + ': ' + failed[r.account].readError
-            : undefined,
+            : r.goneSince
+              ? 'no purchased balance on the page since ' + r.goneSince + '; it was ' + num(r.previousLeft, 'usd')
+              : undefined,
         staleAfterS: DAY_MS / 1000, // a hand reading older than a day is shown as stale, with its age
         note: r.note,
       },
@@ -3673,18 +3687,16 @@ function evaluate(snap, nowMs) {
       p.source === 'console' &&
       p.pool === 'purchased' &&
       typeof p.previousLeft === 'number' &&
-      typeof p.left === 'number' &&
-      p.left < p.previousLeft - 0.005
+      (p.left === null || p.left < p.previousLeft - 0.005)
     ) {
       out.push({
         type: 'api-purchased-dropped',
         target: target,
         detail:
           p.label +
-          ': fell from ' +
-          num(p.previousLeft, 'usd') +
-          ' to ' +
-          num(p.left, 'usd') +
+          (p.left === null
+            ? ': spent or gone, the page shows no purchased balance any more; it was ' + num(p.previousLeft, 'usd')
+            : ': fell from ' + num(p.previousLeft, 'usd') + ' to ' + num(p.left, 'usd')) +
           ' (read ' +
           fmtDate(p.asOf) +
           ')',
