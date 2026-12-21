@@ -34,6 +34,9 @@ const SECRET_DIRS = [
   // Remote MCP login (`keyflip mcp --http`): the password hash, static bearer-token hashes, OAuth
   // clients and issued token hashes. Hashes only, but still the server's credentials.
   'mcp-remote',
+  // One MCP config file per agent run started with `--mcp <set>` (mcprun.js), deleted when the run ends:
+  // the servers' env values and headers in plain text.
+  'mcp-run',
 ];
 // Secret-shaped files, by extension (no leading dot).
 // `pre-scrub` is the reversible-copy suffix `memory audit --apply` leaves behind: a redacted keepsake

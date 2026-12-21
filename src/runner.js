@@ -35,6 +35,7 @@ import * as _keyflipd from './keyflipd.js';
 import * as _config from './config.js';
 import * as _notify from './notify.js';
 import * as _lockfile from './lockfile.js';
+import * as _mcprun from './mcprun.js';
 import { pidAlive } from './pid.js';
 
 const TOOLS = ['claude', 'claude-desktop', 'kiro', 'agy', 'qoder', 'cursor', 'codex', 'chatgpt', 'script', 'other'];
@@ -1615,6 +1616,7 @@ function serve(ctx, opts) {
     } catch {
       rec = null;
     }
+    _mcprun.removeForJob(ctx, id);
     if (rec) {
       removeExitFile(efToRemove);
       const result =
@@ -2328,6 +2330,10 @@ async function submit(ctx, spec, opts) {
   const explicitLight = !!spec.light;
   const matchedLightPattern = explicitLight ? null : lightPatternMatch(cmd, lightPatternsOf(ctx));
   const id = newId(nowMs);
+  // --mcp <set>: the arguments and environment that give this job the set's MCP servers and no others. Refused
+  // here, before anything is stored, when the command's agent cannot take a set.
+  const baseEnv = spec.env || process.env;
+  const mcp = spec.mcpSet ? _mcprun.forJob(ctx, spec.mcpSet, cmd, id, { env: baseEnv, cwd: cwd }) : null;
   const rec = {
     version: 1,
     id: id,
@@ -2337,7 +2343,7 @@ async function submit(ctx, spec, opts) {
     label: spec.label ? String(spec.label).slice(0, 120) : null,
     account: spec.account ? String(spec.account) : null,
     accountDir: spec.accountDir ? String(spec.accountDir) : null,
-    cmd: cmd,
+    cmd: mcp ? mcp.cmd : cmd,
     cwd: cwd,
     log: spec.log ? path.resolve(cwd, String(spec.log)) : path.join(logsDir(ctx), id + '.log'),
     exitFile: exitFile(ctx, id),
@@ -2366,6 +2372,7 @@ async function submit(ctx, spec, opts) {
     signal: null,
     stopRequested: null,
   };
+  if (mcp) rec.mcpSet = String(spec.mcpSet);
   if (ownerProc) {
     rec.ownerPid = ownerProc.ownerPid;
     if (ownerProc.ownerStartedAtMs !== null) rec.ownerStartedAtMs = ownerProc.ownerStartedAtMs;
@@ -2373,8 +2380,10 @@ async function submit(ctx, spec, opts) {
   fs.mkdirSync(jobsDir(ctx), { recursive: true, mode: 0o700 });
   fs.mkdirSync(queueDir(ctx), { recursive: true, mode: 0o700 });
   writeJob(ctx, rec);
+  if (mcp) mcp.write(); // after the record: a sweep then sees that the file's job is live
   const qfile = queueFile(ctx, id);
-  atomicWrite(qfile, JSON.stringify({ id: id, priority: priority, env: spec.env || process.env }) + '\n', 0o600);
+  const jobEnv = mcp ? Object.assign({}, baseEnv, mcp.env) : baseEnv;
+  atomicWrite(qfile, JSON.stringify({ id: id, priority: priority, env: jobEnv }) + '\n', 0o600);
   if (detach) {
     if (priority === 'high') {
       const by = resolveBy(spec.by, opts.env || spec.env || process.env, o.owner);
@@ -2416,6 +2425,7 @@ async function submit(ctx, spec, opts) {
       return r;
     });
     if (withdrew) {
+      _mcprun.removeForJob(ctx, id);
       try {
         fs.rmSync(qfile, { force: true });
       } catch {
@@ -2569,6 +2579,7 @@ async function stop(ctx, id, opts, deps) {
       return r;
     });
     if (closed) {
+      _mcprun.removeForJob(ctx, id);
       try {
         fs.rmSync(path.join(queueDir(ctx), id + '.json'), { force: true });
       } catch {
@@ -2670,6 +2681,7 @@ async function stop(ctx, id, opts, deps) {
       closed = r;
       return r;
     });
+    if (closed) _mcprun.removeForJob(ctx, id);
     if (closed)
       ledgerJob(
         ctx,

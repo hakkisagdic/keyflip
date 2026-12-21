@@ -494,6 +494,7 @@ keyflip skill remove <name> --yes      # non-interactive scripts must confirm th
 keyflip mcp --setup                    # show how to register keyflip's MCP server
 keyflip mcpreg add ctx -- some-server  # register once, project into every agent keyflip can write
 keyflip mcpreg list | surfaces | enable | disable | remove | import
+keyflip mcpreg set review ctx && keyflip run --mcp review -- -p "…"   # one Claude run with only that set
 keyflip mcpreg enable ctx --surface cursor   # or --code / --desktop; no flag = every surface present
 ```
 - **Via MCP tools** (prefer over shelling out): `keyflip_status`, `keyflip_list`,

@@ -1548,20 +1548,21 @@ account with headroom or engages the capped `keysmith` API failover as an atomic
 upserts it into **every agent config keyflip can write on this machine** — Claude Code
 (`~/.claude.json`), Claude Desktop (`claude_desktop_config.json`), Cursor
 (`~/.cursor/mcp.json`), Kiro (`~/.kiro/settings/mcp.json`), Gemini CLI
-(`~/.gemini/settings.json`), Devin Desktop/Windsurf (`mcp_config.json`) and opencode
-(`opencode.json`, under `mcp`, in its own `{type:'local', command:[argv], environment}`
-shape). Disable deletes only the named entry; `--code` / `--desktop` / `--surface <id>`
-narrows the write, and no flags means all of them.
+(`~/.gemini/settings.json`), Devin Desktop/Windsurf (`mcp_config.json`), opencode
+(`opencode.json` or `opencode.jsonc`, under `mcp`, in its own `{type:'local', command:[argv],
+environment}` shape) and Codex (`[mcp_servers.<name>]` in `config.toml`). Disable deletes only
+the named entry; `--code` / `--desktop` / `--surface <id>` narrows the write, and no flags means
+all of them. In opencode's and Codex's files everything outside the entry, comments included,
+stays byte for byte.
 
 Two rules keep this from damaging other tools. A config that **exists but does not parse
 aborts** the write instead of being replaced by `{}`. And a config is **only created** when
 the agent is installed and its path is unambiguous: Windsurf's file moved across the Devin
-rename (three plausible locations) and opencode ships `opencode.jsonc` with comments, so
-those two are edited only when the exact JSON file is already there. `keyflip mcpreg
-surfaces` prints every target, its path, the servers it carries, and why a target is
-skipped — agents keyflip cannot write safely are listed **with the reason**: Codex keeps
-servers in TOML (`[mcp_servers]`), Continue uses an array under `experimental.mcpServers`,
-and Copilot's file is repo-scoped.
+rename (three plausible locations) and opencode has two file names, so those are edited only
+when a file is already there. `keyflip mcpreg surfaces` prints every target, its path, the
+servers it carries, and why a target is skipped — agents keyflip cannot write safely are listed
+**with the reason**: Continue uses an array under `experimental.mcpServers`, and Copilot's file
+is repo-scoped.
 
 To keep write-capable servers scoped to a single agent while sharing read-only servers across every surface, pass `--surfaces <id[,id...]|all>` when registering (`--surfaces all` clears a previous restriction; `mcpreg import` and plain re-adds preserve existing restrictions). Enabling a restricted entry on an unlisted surface exits `3` when requested explicitly (`--surface <id>`), and skips unlisted surfaces when enabling all surfaces. `keyflip mcpreg list --json` prints machine-readable entries (`name`, command basename, `surfaces`, `enabledOn`, `envNames`) without ever printing environment variable values:
 
@@ -1577,6 +1578,32 @@ keyflip mcpreg enable my-server-write --surface claude-code
 # Machine-readable summary (env values redacted)
 keyflip mcpreg list --json
 ```
+
+A server can also be a URL, an update keeps what it does not mention (env, headers, other fields), and
+Claude Code's narrower scopes can be written too:
+
+```bash
+keyflip mcpreg add web --url https://mcp.example.com/mcp --headers-helper ./print-headers   # or --transport sse
+keyflip mcpreg add web --surfaces claude-code     # changes the allow-list only
+keyflip mcpreg enable web --local                 # this project, this user (~/.claude.json)
+keyflip mcpreg enable web --project --dir ~/repo  # <repo>/.mcp.json: env values become ${NAME}, never the value
+```
+
+#### Named MCP sets: one agent, only these servers
+
+```bash
+keyflip mcpreg set review keyflip web             # define; also: set list | set show review | set remove review
+keyflip run --mcp review -- -p "…"                # Claude on the current login; keyflip run <account> --mcp … works too
+keyflip run --owner codex:nightly --mcp review -- codex exec "…"   # a runner job (also with --account)
+keyflip run-job "…" --mcp review
+```
+
+The agent sees the set's servers and no others, and its own config does not change. Claude gets a temporary
+`0600` file through `--strict-mcp-config --mcp-config`, deleted when the run ends (after a crash: by the next
+run with `--mcp`). Codex gets `-c mcp_servers.…` overrides that also switch its other servers off; env values
+and headers travel in its environment, not in the arguments. Gemini CLI can only filter, so each server must
+already be enabled there. Kiro, Antigravity and opencode have no such option: the run is refused with that
+reason, never started without the set.
 
 ### For agents: MCP server & skill
 

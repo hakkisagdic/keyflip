@@ -555,7 +555,7 @@ const CATALOG = [
     name: 'run-job',
     group: 'orchestration',
     safe: false,
-    usage: 'keyflip run-job "<prompt>" [--group g] [--strategy best]',
+    usage: 'keyflip run-job "<prompt>" [--group g] [--strategy best] [--mcp <set>]',
     desc: 'Run a prompt headless on the best-headroom account (isolated).',
   },
   {
@@ -629,7 +629,7 @@ const CATALOG = [
     group: 'orchestration',
     safe: false,
     usage:
-      'keyflip run <name> [-- args]  ·  keyflip run --owner <tool>:<name> [--critical-lock P] [--critical] [--cwd D] [--log F] [--label L] -- <cmd...>  ·  keyflip run --account auto|<name> [--model M] -- claude -p "…"  ·  keyflip run list|status|logs|wait|stop|critical|orphans-at-risk|install|service',
+      'keyflip run <name> [--mcp <set>] [-- args]  ·  keyflip run --owner <tool>:<name> [--critical-lock P] [--critical] [--cwd D] [--log F] [--label L] -- <cmd...>  ·  keyflip run --account auto|<name> [--model M] -- claude -p "…"  ·  keyflip run list|status|logs|wait|stop|critical|orphans-at-risk|install|service',
     desc: 'Parallel session: run Claude as that account in this terminal only. With --owner: run a long job under the keyflip runner (launchd dev.keyflip.runner), outside every agent app, so it survives the app quitting for a switch — for any tool (claude, kiro, agy, qoder, cursor, codex, script…).',
   },
   {
@@ -800,7 +800,7 @@ const CATALOG = [
     name: 'mcpreg',
     group: 'config',
     safe: true,
-    usage: 'keyflip mcpreg [add|list|surfaces|enable|disable|import]',
+    usage: 'keyflip mcpreg [add|list|surfaces|enable|disable|import|set]',
     desc: 'Manage MCP servers once, project into every agent keyflip can write.',
   },
   {

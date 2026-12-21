@@ -492,6 +492,7 @@ keyflip skill remove <ad> --yes        # etkileşimsiz betikler yazmayı onaylam
 keyflip mcp --setup                    # keyflip'in MCP sunucusunu nasıl kaydedeceğini göster
 keyflip mcpreg add ctx -- some-server  # bir kez kaydet, keyflip'in yazabildiği her ajana yansıt
 keyflip mcpreg list | surfaces | enable | disable | remove | import
+keyflip mcpreg set review ctx && keyflip run --mcp review -- -p "…"   # yalnızca o kümeyle tek bir Claude çalıştırması
 keyflip mcpreg enable ctx --surface cursor   # veya --code / --desktop; bayrak yoksa mevcut her yüzey
 ```
 - **MCP araçları ile** (shell'e göre tercih et): `keyflip_status`, `keyflip_list`,

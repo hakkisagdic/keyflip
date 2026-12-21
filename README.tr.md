@@ -1552,18 +1552,19 @@ eşik geçişinin hangi hesaba gideceğini salt okunur gösterir.
 onu **bu makinede keyflip'in yazabildiği her ajan yapılandırmasına** ekler — Claude Code
 (`~/.claude.json`), Claude Desktop (`claude_desktop_config.json`), Cursor
 (`~/.cursor/mcp.json`), Kiro (`~/.kiro/settings/mcp.json`), Gemini CLI
-(`~/.gemini/settings.json`), Devin Desktop/Windsurf (`mcp_config.json`) ve opencode
-(`opencode.json`, `mcp` altında, kendi `{type:'local', command:[argv], environment}`
-şekliyle). Disable yalnızca adı verilen kaydı siler; `--code` / `--desktop` /
-`--surface <id>` yazımı daraltır, hiç bayrak vermemek hepsini birden yazar.
+(`~/.gemini/settings.json`), Devin Desktop/Windsurf (`mcp_config.json`), opencode
+(`opencode.json` ya da `opencode.jsonc`, `mcp` altında, kendi `{type:'local', command:[argv],
+environment}` şekliyle) ve Codex (`config.toml` içinde `[mcp_servers.<ad>]`). Disable yalnızca adı
+verilen kaydı siler; `--code` / `--desktop` / `--surface <id>` yazımı daraltır, hiç bayrak vermemek
+hepsini birden yazar. opencode ve Codex dosyalarında kaydın dışındaki her şey, yorumlar dahil, bayt
+bayt aynı kalır.
 
 İki kural diğer araçların yapılandırmasını korur. **Var olup çözülemeyen** bir yapılandırma
 yazımı baştan durdurur, `{}` ile değiştirilmez. Yapılandırma **yalnızca** ajan kuruluysa ve
 yol tek anlamlıysa oluşturulur: Windsurf'ün dosyası Devin adı değişiminde taşındı (üç olası
-konum) ve opencode `opencode.jsonc` dosyasını yorumlarla birlikte dağıtır — bu ikisi sadece
-tam JSON dosyası zaten varsa düzenlenir. `keyflip mcpreg surfaces` her hedefi, yolunu, o an
-taşıdığı sunucuları ve atlanma gerekçesini yazar; keyflip'in güvenle yazamadığı ajanlar
-**gerekçesiyle** listelenir: Codex sunucuları TOML'de (`[mcp_servers]`) tutar, Continue
+konum), opencode'un iki dosya adı var; bunlar yalnızca dosya zaten varsa düzenlenir.
+`keyflip mcpreg surfaces` her hedefi, yolunu, o an taşıdığı sunucuları ve atlanma gerekçesini
+yazar; keyflip'in güvenle yazamadığı ajanlar **gerekçesiyle** listelenir: Continue
 `experimental.mcpServers` altında dizi kullanır, Copilot'ın dosyası depo kapsamlıdır.
 
 Salt-okuma sunucuları tüm yüzeylere yayarken yazma yetkili bir sunucuyu tek bir ajanla sınırlamak için kayıt sırasında `--surfaces <id[,id...]|all>` kullanın (`--surfaces all` önceki sınırı kaldırır; `mcpreg import` ve `--surfaces` verilmeyen yeniden eklemeler mevcut sınırı korur). Sınırlı bir girişi izin verilmeyen bir yüzeyde açıkça (`--surface <id>`) etkinleştirmeye çalışmak `3` çıkış koduyla reddedilir; yüzeysiz tüm yüzeyleri etkinleştirme ise liste dışı yüzeyleri atlar. `keyflip mcpreg list --json` ortam değişkeni değerlerini asla yazdırmadan makine okunur özet (`name`, komut temel adı, `surfaces`, `enabledOn`, `envNames`) üretir:
@@ -1580,6 +1581,32 @@ keyflip mcpreg enable my-server-write --surface claude-code
 # Makine okunur özet (ortam değişkeni değerleri gizlenir)
 keyflip mcpreg list --json
 ```
+
+Sunucu bir URL de olabilir; güncelleme, söylemediğiniz alanları (env, başlıklar, diğer alanlar) korur;
+Claude Code'un daha dar kapsamları da yazılabilir:
+
+```bash
+keyflip mcpreg add web --url https://mcp.example.com/mcp --headers-helper ./print-headers   # ya da --transport sse
+keyflip mcpreg add web --surfaces claude-code     # yalnızca izin listesini değiştirir
+keyflip mcpreg enable web --local                 # bu proje, bu kullanıcı (~/.claude.json)
+keyflip mcpreg enable web --project --dir ~/repo  # <repo>/.mcp.json: env değerleri ${AD} olur, değerin kendisi yazılmaz
+```
+
+#### Adlı MCP kümeleri: bir ajan, yalnızca bu sunucular
+
+```bash
+keyflip mcpreg set review keyflip web             # tanımla; ayrıca: set list | set show review | set remove review
+keyflip run --mcp review -- -p "…"                # şu anki girişle Claude; keyflip run <hesap> --mcp … da olur
+keyflip run --owner codex:nightly --mcp review -- codex exec "…"   # runner işi (--account ile de)
+keyflip run-job "…" --mcp review
+```
+
+Ajan yalnızca kümedeki sunucuları görür, kendi yapılandırması değişmez. Claude'a `--strict-mcp-config
+--mcp-config` ile geçici bir `0600` dosya verilir; iş bitince silinir (çökmeden sonra: `--mcp` ile yapılan
+sonraki çalıştırmada). Codex'e, diğer sunucularını da kapatan `-c mcp_servers.…` ayarları verilir; env
+değerleri ve başlıklar argümanda değil, ortamında gider. Gemini CLI yalnızca süzebilir, bu yüzden her sunucu
+orada zaten etkin olmalıdır. Kiro, Antigravity ve opencode'da böyle bir seçenek yok: çalıştırma bu gerekçeyle
+reddedilir, küme olmadan asla başlatılmaz.
 
 ### Agent'lar için: MCP sunucusu ve skill
 
