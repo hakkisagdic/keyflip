@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import struct
@@ -34,6 +35,8 @@ MAX_INPUT_ITEMS = 256
 MIN_DIMENSIONS = 32
 MAX_DIMENSIONS = 4096
 FAKE_DEFAULT_DIMS = 64
+# The opening "<" of a literal model control token such as <|image_pad|>, when the whole token follows.
+_CONTROL_TOKEN_OPEN = re.compile(r"<(?=\|[A-Za-z0-9_]+\|>)")
 
 
 class HttpError(Exception):
@@ -254,9 +257,28 @@ def _decode_base64_image(raw: str) -> bytes:
     return data
 
 
+def neutralize_control_tokens(text: str) -> str:
+    """Put a zero-width space inside each literal control token.
+
+    The processor reads such a token in plain text as a real one (an image placeholder without an
+    image raises). Only the model input changes; the caller's stored text and its hash do not.
+    """
+    return _CONTROL_TOKEN_OPEN.sub("<\u200b", text)
+
+
+def _error_place(exc: BaseException) -> str:
+    """`file:line` of the innermost frame: the bare file name, never the exception message."""
+    tb = exc.__traceback__
+    if tb is None:
+        return "unknown"
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    return f"{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}"
+
+
 def normalize_item(raw: Any, allow_dirs: list[str], max_bytes: int) -> NormalizedItem:
     if isinstance(raw, str):
-        return NormalizedItem(text=raw, image_bytes=None)
+        return NormalizedItem(text=neutralize_control_tokens(raw), image_bytes=None)
     if not isinstance(raw, dict):
         raise HttpError(400, "item must be a string or an object")
 
@@ -282,6 +304,8 @@ def normalize_item(raw: Any, allow_dirs: list[str], max_bytes: int) -> Normalize
     elif image_path is not None:
         image_bytes = resolve_allowed_image(image_path, allow_dirs, max_bytes)
 
+    if text is not None:
+        text = neutralize_control_tokens(text)
     return NormalizedItem(text=text, image_bytes=image_bytes)
 
 
@@ -776,6 +800,8 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
                 instruction = body.get("instruction")
                 if instruction is not None and not isinstance(instruction, str):
                     raise HttpError(400, "instruction must be a string")
+                if instruction is not None:
+                    instruction = neutralize_control_tokens(instruction)
 
                 items = [
                     normalize_item(it, srv.config.allow_dirs, srv.config.max_body_bytes)
@@ -808,6 +834,8 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
                 instruction = body.get("instruction")
                 if instruction is not None and not isinstance(instruction, str):
                     raise HttpError(400, "instruction must be a string")
+                if instruction is not None:
+                    instruction = neutralize_control_tokens(instruction)
 
                 query_item = normalize_item(
                     body["query"], srv.config.allow_dirs, srv.config.max_body_bytes
@@ -838,6 +866,8 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status, {"error": exc.message})
         except Exception as exc:
             status = 500
+            # The message may quote the input, so only the class and the place are logged.
+            srv.log_fn(f"POST {clean_path} error={type(exc).__name__} at {_error_place(exc)}")
             self._send_json(500, {"error": f"internal error: {type(exc).__name__}"})
         finally:
             self._emit_log("POST", clean_path, item_count, status, start_ns)

@@ -259,10 +259,24 @@ test('the served bundle is encrypted on the wire (raw body never contains the pl
     req.on('error', reject);
     req.end(payload);
   });
-  assert.strictEqual(raw.indexOf('SUPERSECRET-OAUTH'), -1, 'the secret must NOT appear in cleartext on the wire');
-  assert.strictEqual(raw.indexOf('AAA'), -1);
-  // …but the code decrypts it back to the real bundle carrying the secret.
-  assert.ok(sync.decrypt(raw, h.code).indexOf('SUPERSECRET-OAUTH') !== -1, 'decrypts with the code');
+  // The code decrypts the body back to the real bundle carrying the secret.
+  const plain = sync.decrypt(raw, h.code);
+  assert.ok(plain.indexOf('SUPERSECRET-OAUTH') !== -1, 'decrypts with the code');
+  // The body is the sealed envelope and nothing else, so no part of the bundle travels beside the ciphertext.
+  const envelope = JSON.parse(raw);
+  assert.deepStrictEqual(Object.keys(envelope).sort(), ['alg', 'ct', 'iv', 'magic', 'salt', 'tag', 'v']);
+  // Neither the body nor any of its fields, base64 undone, contains the secret. Only long texts are looked for:
+  // a short one such as 'AAA' turns up in random base64 by chance.
+  const views = [raw].concat(
+    Object.keys(envelope).map(function (k) {
+      return Buffer.from(String(envelope[k]), 'base64').toString('latin1');
+    }),
+  );
+  for (const view of views) {
+    assert.ok(view.indexOf('SUPERSECRET-OAUTH') === -1, 'the secret must NOT appear in cleartext on the wire');
+    assert.ok(view.indexOf('cliCredentials') === -1, 'nor does the bundle around it');
+  }
+  assert.ok(plain.indexOf('cliCredentials') !== -1, 'the bundle does carry that field name');
 });
 
 // G6: pairing URL that the QR encodes for `transfer serve --qr`.

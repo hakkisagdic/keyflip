@@ -207,36 +207,64 @@ test(
       assert.ok(!after.includes(VALUE), 'the key reached the config history through: ' + args.join(' '));
       assert.strictEqual(after, before, 'a refused command writes no history: ' + args.join(' '));
     });
-    // A command that succeeds with a flag VALUE in it records only its command words.
+    // A command that succeeds with a flag VALUE in it records only its command and subcommand.
     ok(['provider', 'add', 'ks', '--base-url', 'http://127.0.0.1:9', '--key-file-ref', keyFile]);
     const hist = historyText(home);
     ['openai', keyFile, '127.0.0.1'].forEach(function (flagValue) {
       assert.ok(!hist.includes(flagValue), 'a flag value reached a history message: ' + flagValue);
     });
-    assert.match(hist, /keyflip: provider add ks/);
+    assert.match(hist, /keyflip: provider add$/m);
   },
 );
 
-// The history message is a closed set: the command and up to two plain words before the first
-// flag. Everything else (flag values, paths, URLs, line breaks, long or odd words) is left out.
+// The history message is a closed set: the command and only known dispatched subcommands before
+// the first flag or unknown word. User-chosen names, config key paths, flag values, paths, URLs,
+// line breaks, long or odd words, and pasted keys are all dropped.
 test('vcsLabel keeps the command words and drops every argument value', async function () {
   const { vcsLabel } = await import('../src/cli.js');
   const cases = [
-    [['config', ['set', 'llm.key_file', VALUE]], 'config set llm.key_file'],
+    [['config', ['set', 'llm.key_file', VALUE]], 'config set'],
     [['llm', ['set', '--key-file', VALUE]], 'llm set'],
     [['llm', ['set', '--provider', 'openai', '--key-env', 'GW_KEY']], 'llm set'],
-    [['provider', ['add', 'ks', '--base-url', 'http://127.0.0.1:9', '--key-file-ref', '/k/a.key']], 'provider add ks'],
+    [['provider', ['add', 'ks', '--base-url', 'http://127.0.0.1:9', '--key-file-ref', '/k/a.key']], 'provider add'],
     [['provider', ['add', '/home/u/keys/a.key']], 'provider add'],
     [['llm', ['set', 'a\nb']], 'llm set'],
     [['llm', ['set', 'x'.repeat(30000)]], 'llm set'],
     [['llm', ['set', '', VALUE]], 'llm set'],
     [['llm', ['set', 'çğış']], 'llm set'],
-    [['config', ['set', 'Llm.Key_File', 'Llm.Key_File']], 'config set Llm.Key_File'],
+    [['config', ['set', 'Llm.Key_File', 'Llm.Key_File']], 'config set'],
     [['bad cmd', ['set']], 'update'],
     [[undefined, undefined], 'update'],
     [['status', null], 'status'],
   ];
   cases.forEach(function (c) {
     assert.strictEqual(vcsLabel(c[0][0], c[0][1]), c[1], JSON.stringify(c[0]).slice(0, 80));
+  });
+});
+
+test('vcsLabel drops pasted keys in positional arguments', async function () {
+  const { vcsLabel } = await import('../src/cli.js');
+  const pasted = 'FAKE-sk-0000-EXAMPLE';
+  const cases = [
+    [['provider', ['add', pasted]], 'provider add'],
+    [['provider', ['add', 'ks', pasted]], 'provider add'],
+    [['provider', ['add', pasted, 'list']], 'provider add'],
+    [['provider', [pasted, 'add']], 'provider'],
+    [['add', [pasted]], 'add'],
+    [['config', ['set', pasted]], 'config set'],
+    [['config', ['set', 'llm.key_file', pasted]], 'config set'],
+    [['llm', ['set', pasted]], 'llm set'],
+    [['kiro', ['apikey', 'add', pasted]], 'kiro apikey add'],
+    [['kiro', ['apikey', pasted]], 'kiro apikey'],
+    [['mcp', ['token', 'revoke', pasted]], 'mcp token revoke'],
+    [['autoswitch', ['service', 'refresh']], 'autoswitch service refresh'],
+    [['context', ['decision', 'add', pasted]], 'context decision add'],
+    [['context', ['task', 'set', pasted]], 'context task set'],
+    [['context', ['sync', 'mode', 'local']], 'context sync mode'],
+  ];
+  cases.forEach(function (c) {
+    const out = vcsLabel(c[0][0], c[0][1]);
+    assert.ok(!out.includes(pasted), 'pasted key leaked into vcsLabel output');
+    assert.strictEqual(out, c[1], JSON.stringify(c[0]).slice(0, 80));
   });
 });

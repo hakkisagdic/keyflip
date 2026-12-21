@@ -8,6 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
+import * as codex from '../src/codex.js';
 import {
   authPath,
   accountDir,
@@ -70,7 +71,7 @@ function authFor(email, opts) {
       refresh_token: opts.refresh || 'rt-' + email.split('@')[0],
       account_id: opts.accountId || 'acct-' + email.split('@')[0],
     },
-    last_refresh: '2026-01-01T00:00:00.000Z',
+    last_refresh: opts.lastRefresh || '2026-01-01T00:00:00.000Z',
   };
 }
 function setup() {
@@ -551,4 +552,232 @@ test('pruneAuthBackups keeps newest 3 old backups, moves older ones to Trash, an
   }
   assert.strictEqual(pruneAuthBackups(ctx), 0);
   assert.strictEqual(listBackups(ctx).length, 5);
+});
+
+test('captureInfo/listCaptures/status compute ageDays and maybeStale for rotated live token, newer last_refresh, and >8d copy without leaking secrets', function () {
+  const ctx = setup();
+  const savedRefresh =
+    'FAKE-codex-refresh-saved-000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000127';
+  const liveRotatedRefresh =
+    'FAKE-codex-refresh-rotated-00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000131';
+  const otherRefresh =
+    'FAKE-codex-refresh-other-0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000129';
+  const exp = Math.floor(Date.parse('2026-02-01T00:00:00.000Z') / 1000);
+  const baseAuth = authFor('a@example.com', {
+    exp: exp,
+    refresh: savedRefresh,
+    lastRefresh: '2026-01-01T00:00:00.000Z',
+  });
+  writeLive(ctx, baseAuth);
+  capture(ctx, { now: '2026-01-01T00:00:00.000Z' });
+
+  // Fresh and matching live token (3 days old)
+  const freshSt = status(ctx, { now: '2026-01-04T00:00:00.000Z', running: [] });
+  assert.strictEqual(freshSt.accounts.length, 1);
+  assert.strictEqual(freshSt.accounts[0].ageDays, 3);
+  assert.strictEqual(freshSt.accounts[0].maybeStale, false);
+  assert.strictEqual(freshSt.accounts[0].staleReason, null);
+  assert.strictEqual(typeof codex.captureInfo, 'function');
+  const freshInfo = codex.captureInfo(ctx, 'a', { now: '2026-01-04T00:00:00.000Z' });
+  assert.strictEqual(freshInfo.ageDays, 3);
+  assert.strictEqual(freshInfo.maybeStale, false);
+  assert.strictEqual(freshInfo.staleReason, null);
+
+  // Exact 8-day boundary is not yet > 8 days
+  const boundary = listCaptures(ctx, { now: '2026-01-09T00:00:00.000Z' })[0];
+  assert.strictEqual(boundary.ageDays, 8);
+  assert.strictEqual(boundary.maybeStale, false);
+  assert.strictEqual(boundary.staleReason, null);
+
+  // Older than 8 days (9 days old) -> maybeStale: true (also checks ctx.nowMs clock injection)
+  ctx.nowMs = Date.parse('2026-01-10T00:00:00.000Z');
+  const oldAcc = listCaptures(ctx)[0];
+  assert.strictEqual(oldAcc.ageDays, 9);
+  assert.strictEqual(oldAcc.maybeStale, true);
+  assert.ok(typeof oldAcc.staleReason === 'string' && oldAcc.staleReason.length > 0);
+  delete ctx.nowMs;
+
+  // Same account live, live refresh_token rotated (even at 1 day old) -> maybeStale: true
+  writeLive(
+    ctx,
+    authFor('a@example.com', {
+      exp: exp,
+      refresh: liveRotatedRefresh,
+      lastRefresh: '2026-01-01T00:00:00.000Z',
+    }),
+  );
+  const rotatedSt = status(ctx, { now: '2026-01-02T00:00:00.000Z', running: [] });
+  assert.strictEqual(rotatedSt.accounts[0].ageDays, 1);
+  assert.strictEqual(rotatedSt.accounts[0].maybeStale, true);
+  assert.ok(typeof rotatedSt.accounts[0].staleReason === 'string' && rotatedSt.accounts[0].staleReason.length > 0);
+
+  // Secret hygiene: neither tokens, nor their sha256 digests, nor their lengths appear anywhere
+  const serialized = JSON.stringify({
+    status: rotatedSt,
+    list: listCaptures(ctx, { now: '2026-01-02T00:00:00.000Z' }),
+    info: codex.captureInfo(ctx, 'a', { now: '2026-01-02T00:00:00.000Z' }),
+  });
+  for (const secret of [savedRefresh, liveRotatedRefresh]) {
+    assert.ok(!serialized.includes(secret), 'must not contain raw token');
+    assert.ok(!serialized.includes(sha256(secret)), 'must not contain token hash');
+    assert.ok(!serialized.includes(String(secret.length)), 'must not contain token length');
+  }
+  assert.ok(!serialized.includes('FAKE-'), 'must not contain FAKE- marker');
+
+  // Same account live, same refresh_token, newer last_refresh -> maybeStale: true
+  writeLive(
+    ctx,
+    authFor('a@example.com', {
+      exp: exp,
+      refresh: savedRefresh,
+      lastRefresh: '2026-01-01T12:00:00.000Z',
+    }),
+  );
+  const newerRefreshSt = status(ctx, { now: '2026-01-02T00:00:00.000Z', running: [] });
+  assert.strictEqual(newerRefreshSt.accounts[0].ageDays, 1);
+  assert.strictEqual(newerRefreshSt.accounts[0].maybeStale, true);
+  assert.ok(
+    typeof newerRefreshSt.accounts[0].staleReason === 'string' && newerRefreshSt.accounts[0].staleReason.length > 0,
+  );
+
+  // Different account live with different token and newer last_refresh -> saved copy a stays fresh at 2d
+  writeLive(
+    ctx,
+    authFor('b@example.com', {
+      exp: exp,
+      refresh: otherRefresh,
+      lastRefresh: '2026-01-02T00:00:00.000Z',
+    }),
+  );
+  const otherLiveSt = status(ctx, { now: '2026-01-03T00:00:00.000Z', running: [] });
+  assert.strictEqual(otherLiveSt.accounts[0].ageDays, 2);
+  assert.strictEqual(otherLiveSt.accounts[0].maybeStale, false);
+  assert.strictEqual(otherLiveSt.accounts[0].staleReason, null);
+});
+
+test('API-key login is never marked maybeStale', function () {
+  const ctx = setup();
+  const fakeKey =
+    'FAKE-codex-apikey-0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000133';
+  writeLive(ctx, { auth_mode: 'apikey', OPENAI_API_KEY: fakeKey, tokens: null });
+  capture(ctx, { name: 'keyacct', now: '2026-01-01T00:00:00.000Z' });
+  const st = status(ctx, { now: '2026-02-01T00:00:00.000Z', running: [] });
+  assert.strictEqual(st.accounts.length, 1);
+  assert.strictEqual(st.accounts[0].ageDays, 31);
+  assert.strictEqual(st.accounts[0].maybeStale, false);
+  assert.strictEqual(st.accounts[0].staleReason, null);
+  const serialized = JSON.stringify(st);
+  assert.ok(!serialized.includes(fakeKey), 'must not leak API key');
+  assert.ok(!serialized.includes(sha256(fakeKey)), 'must not leak API key hash');
+  assert.ok(!serialized.includes(String(fakeKey.length)), 'must not leak API key length');
+});
+
+test('status reports liveMissing and suggests the newest saved copy without auto-restoring', function () {
+  const ctx = setup();
+  const emptyMissing = status(ctx, { now: '2026-01-06T00:00:00.000Z', running: [] });
+  assert.strictEqual(emptyMissing.liveMissing, true);
+  assert.strictEqual(emptyMissing.suggest, null);
+
+  writeLive(ctx, authFor('older@example.com', { refresh: 'FAKE-refresh-older-0001' }));
+  capture(ctx, { name: 'older', now: '2026-01-01T00:00:00.000Z' });
+  writeLive(ctx, authFor('newer@example.com', { refresh: 'FAKE-refresh-newer-0002' }));
+  capture(ctx, { name: 'newer', now: '2026-01-05T00:00:00.000Z' });
+
+  const withLive = status(ctx, { now: '2026-01-06T00:00:00.000Z', running: [] });
+  assert.strictEqual(withLive.liveMissing, false);
+  assert.strictEqual(withLive.suggest, null);
+
+  fs.unlinkSync(authPath(ctx));
+  const missing = status(ctx, { now: '2026-01-06T00:00:00.000Z', running: [] });
+  assert.strictEqual(missing.signedIn, false);
+  assert.strictEqual(missing.liveMissing, true);
+  assert.strictEqual(missing.suggest, 'newer');
+  assert.strictEqual(fs.existsSync(authPath(ctx)), false, 'must not auto-restore auth.json');
+});
+
+test('CLI chatgpt status and list print age, stale warning, and missing-live restore hint', function () {
+  const home = tmpdir();
+  const codexDir = path.join(home, '.codex');
+  const configDir = path.join(home, 'kfcfg');
+  fs.mkdirSync(codexDir, { recursive: true });
+  fs.mkdirSync(configDir, { recursive: true });
+
+  const DAY = 24 * 60 * 60 * 1000;
+  const nowMs = Date.now();
+  const staleToken =
+    'FAKE-cli-refresh-stale-000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000137';
+  const freshToken =
+    'FAKE-cli-refresh-fresh-000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000139';
+  const liveToken =
+    'FAKE-cli-refresh-live-0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000143';
+
+  function seedCapture(slug, email, refresh, capturedAtIso) {
+    const dir = path.join(configDir, 'surfaces', 'codex', slug);
+    fs.mkdirSync(dir, { recursive: true });
+    const auth = authFor(email, { refresh: refresh, lastRefresh: capturedAtIso });
+    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify(auth, null, 2), { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(dir, 'meta.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        tool: 'codex',
+        slug: slug,
+        email: email,
+        authMode: 'chatgpt',
+        capturedAt: capturedAtIso,
+        updatedAt: capturedAtIso,
+      }),
+      { mode: 0o600 },
+    );
+  }
+
+  seedCapture('oldcopy', 'old@example.com', staleToken, new Date(nowMs - 10 * DAY).toISOString());
+  seedCapture('newcopy', 'new@example.com', freshToken, new Date(nowMs - 1 * DAY).toISOString());
+
+  const liveFile = path.join(codexDir, 'auth.json');
+  fs.writeFileSync(
+    liveFile,
+    JSON.stringify(authFor('new@example.com', { refresh: liveToken, lastRefresh: new Date(nowMs).toISOString() })),
+    { mode: 0o600 },
+  );
+
+  const stText = runCli(home, ['chatgpt', 'status']);
+  assert.strictEqual(stText.status, 0);
+  const stOut = stText.stdout + stText.stderr;
+  assert.match(stOut, /age\s+10d/i);
+  assert.match(stOut, /age\s+1d/i);
+  assert.match(stOut, /refresh token may be old/i);
+  assert.match(stOut, /capture again while this account is live/i);
+  for (const secret of [staleToken, freshToken, liveToken]) {
+    assert.ok(!stOut.includes(secret), 'CLI status must not print token');
+    assert.ok(!stOut.includes(sha256(secret)), 'CLI status must not print token hash');
+    assert.ok(!stOut.includes(String(secret.length)), 'CLI status must not print token length');
+  }
+
+  const listText = runCli(home, ['chatgpt', 'list']);
+  assert.strictEqual(listText.status, 0);
+  const listOut = listText.stdout + listText.stderr;
+  assert.match(listOut, /age\s+10d/i);
+  assert.match(listOut, /refresh token may be old/i);
+  assert.match(listOut, /capture again while this account is live/i);
+  assert.ok(!listOut.includes('FAKE-'), 'CLI list must not print fake secrets');
+
+  // Remove live auth.json -> status warns live login is gone, suggests newest copy + restore cmd, never auto-restores
+  fs.unlinkSync(liveFile);
+  const goneText = runCli(home, ['chatgpt', 'status']);
+  assert.strictEqual(goneText.status, 0);
+  const goneOut = goneText.stdout + goneText.stderr;
+  assert.match(goneOut, /live login.*gone/i);
+  assert.match(goneOut, /newcopy/);
+  assert.match(goneOut, /keyflip chatgpt switch newcopy/);
+  assert.strictEqual(fs.existsSync(liveFile), false, 'CLI status must not auto-restore auth.json');
+
+  const goneJson = runCli(home, ['chatgpt', 'status', '--json']);
+  assert.strictEqual(goneJson.status, 0);
+  const obj = JSON.parse(goneJson.stdout.trim().split('\n').filter(Boolean).pop());
+  assert.strictEqual(obj.liveMissing, true);
+  assert.strictEqual(obj.suggest, 'newcopy');
+  assert.strictEqual(fs.existsSync(liveFile), false, 'CLI status --json must not auto-restore auth.json');
+  const goneRaw = goneJson.stdout + goneJson.stderr;
+  assert.ok(!goneRaw.includes('FAKE-'), 'CLI status --json must not leak tokens');
 });

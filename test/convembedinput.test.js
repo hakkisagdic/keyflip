@@ -13,6 +13,7 @@ import { fileURLToPath } from 'url';
 import { makeCtx, slow } from './helpers.js';
 import * as config from '../src/config.js';
 import * as convindex from '../src/convindex.js';
+import * as embed from '../src/embed.js';
 import * as pii from '../src/pii.js';
 import * as secretscan from '../src/secretscan.js';
 
@@ -545,7 +546,7 @@ test('FAB-3646 raw row with older PATTERN_VERSION is re-scrubbed in place before
   assert.ok(sentText.includes(secretscan.SECRET_MARKER));
 });
 
-test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitleaks in 0700 temp dir, and handle missing gitleaks', async function (t) {
+test('FAB-3646 --audit-embed-input CLI and MCP report counts only, feed gitleaks on standard input, and handle missing gitleaks', async function (t) {
   const ctx = makeCtxIsolated(t);
   const secret = makeSecretToken();
   const email = makeEmail();
@@ -587,7 +588,7 @@ test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitlea
   const idx = await convindex.build(ctx, { embed: false });
   assert.strictEqual(idx.ok, true);
 
-  // Create a fake gitleaks executable on PATH that verifies dir mode 0700 and returns findings JSON.
+  // Create a fake gitleaks executable on PATH that records what it was given and returns findings JSON.
   const binDir = path.join(ctx.home, 'fake-bin');
   const emptyBinDir = path.join(ctx.home, 'empty-bin');
   const obsPath = path.join(ctx.home, 'gitleaks-observed.json');
@@ -599,12 +600,10 @@ test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitlea
     [
       '#!' + process.execPath,
       'const fs = require("fs");',
-      'const dir = process.argv[process.argv.length - 1];',
-      'const st = fs.statSync(dir);',
-      'const files = fs.readdirSync(dir);',
+      'const input = fs.readFileSync(0, "utf8");',
       'fs.writeFileSync(' +
         JSON.stringify(obsPath) +
-        ', JSON.stringify({ dir: dir, mode: st.mode & 0o777, files: files }));',
+        ', JSON.stringify({ argv: process.argv.slice(2), bytes: input.length }));',
       'process.stdout.write(JSON.stringify([',
       '  { RuleID: "generic-api-key", Match: "redacted" },',
       '  { RuleID: "generic-api-key", Match: "redacted" },',
@@ -640,11 +639,11 @@ test('FAB-3646 --audit-embed-input CLI and MCP report counts only, invoke gitlea
     assert.strictEqual(combinedOut.indexOf(val), -1, 'audit output leaked fixture value: ' + val);
   });
 
-  // Temp dir was mode 0700 during gitleaks execution and deleted afterwards.
+  // The text went in on standard input: no folder or file is named.
   const obs = JSON.parse(fs.readFileSync(obsPath, 'utf8'));
-  assert.strictEqual(obs.mode, 0o700);
-  assert.ok(obs.files.length >= 1);
-  assert.strictEqual(fs.existsSync(obs.dir), false, 'temporary audit directory must be deleted');
+  assert.strictEqual(obs.argv[0], 'stdin');
+  assert.ok(obs.bytes > 0);
+  assert.ok(!obs.argv.some((a) => a.indexOf(path.sep) !== -1), 'no path is passed to gitleaks');
 
   // Without gitleaks on PATH: gitleaks field is null.
   const cliNoGl = runCli(ctx, ['conv', 'index', '--audit-embed-input', '--remote', '--json'], {
@@ -1005,4 +1004,113 @@ test('FAB-3646 + FAB-3820 --embed-raw --shard 1/2 --embed-url re-scrubs only sha
   const s2StatAfter = fs.statSync(s2ChunkFile);
   assert.strictEqual(s2StatAfter.ino, s2StatBefore.ino, 'shard-2 chunk file inode must be unchanged');
   assert.strictEqual(s2StatAfter.mtimeMs, s2StatBefore.mtimeMs, 'shard-2 chunk file mtime must be unchanged');
+});
+
+test(
+  'FAB-4806 --gitleaks-findings lists each finding in text and in --json, without its value',
+  { skip: process.platform === 'win32' },
+  async function (t) {
+    const ctx = makeCtxIsolated(t);
+    const value = 'FAKE-0000-abcd';
+    writeClaude(ctx, 'sess-findings', [
+      {
+        type: 'user',
+        timestamp: '2026-12-01T10:00:00.000Z',
+        cwd: '/work/proj',
+        message: { role: 'user', content: 'export OPENAI_API_KEY=' + value },
+      },
+    ]);
+    assert.strictEqual((await convindex.build(ctx, { embed: false })).ok, true);
+    const binDir = path.join(ctx.home, 'fake-bin');
+    fs.mkdirSync(binDir);
+    fs.writeFileSync(
+      path.join(binDir, 'gitleaks'),
+      [
+        '#!' + process.execPath,
+        'const lines = require("fs").readFileSync(0, "utf8").split("\\n");',
+        'const i = lines.findIndex((l) => l.includes("OPENAI_API_KEY"));',
+        'const at = lines[i].indexOf("OPENAI_API_KEY") + (i > 0 ? 2 : 1);',
+        'const f = { RuleID: "generic-api-key", StartLine: i + 1, EndLine: i + 1, StartColumn: at, EndColumn: at + 28 };',
+        'process.stdout.write(JSON.stringify([f, f]));',
+        'process.exit(1);',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const run = (...more) => {
+      const r = runCli(ctx, ['conv', 'index', '--audit-embed-input', '--remote'].concat(more), {
+        PATH: binDir + path.delimiter + (process.env.PATH || ''),
+      });
+      assert.strictEqual(r.status, 0, r.stderr);
+      assert.ok(!(r.stdout + r.stderr).includes(value), 'the output holds the value');
+      return r.stdout;
+    };
+    const found = JSON.parse(run('--gitleaks-findings', '--json')).gitleaks;
+    assert.strictEqual(found.total, 2);
+    assert.strictEqual(found.findings.length, 1);
+    const { chunkId, ...row } = found.findings[0];
+    assert.match(chunkId, /^[A-Za-z0-9._:@-]+#\d+$/);
+    assert.deepStrictEqual(row, {
+      ruleId: 'generic-api-key',
+      keyName: 'api_key',
+      shape: 'other',
+      nearMarker: true,
+      count: 2,
+    });
+    const text = run('--gitleaks-findings');
+    assert.ok(text.includes('gitleaks: 2 finding(s) (generic-api-key=2)'), text);
+    assert.ok(text.includes('generic-api-key chunk=' + chunkId + ' key=api_key shape=other marker=yes x2'), text);
+    // Without the flag there is no list.
+    assert.ok(!run().includes('chunk='));
+    assert.strictEqual(JSON.parse(run('--json')).gitleaks.findings, undefined);
+  },
+);
+
+// FAB-5248: a lone surrogate (half an emoji, from a cut or already in the source) makes the server's tokenizer
+// raise TypeError: HTTP 500 for the whole batch, and the conversation is skipped in every run.
+test('FAB-5248 embed() sends no half character: at the start, in the middle, at the end; the caller keeps its text', async function () {
+  const seen = [];
+  const texts = ['\ude00 start', 'mid \ud83d dle', 'end \ud83d', 'whole \ud83d\ude00 ğüş', ''];
+  const before = texts.slice();
+  const vecs = await embed.embed(texts, { url: 'http://127.0.0.1:9/api/embed', model: 'm', post: makeStubPost(seen) });
+  assert.strictEqual(vecs.length, texts.length);
+  assert.deepStrictEqual(seen[0].input, ['\ufffd start', 'mid \ufffd dle', 'end \ufffd', 'whole \ud83d\ude00 ğüş', '']);
+  assert.deepStrictEqual(texts, before);
+});
+
+test('FAB-5248 a conversation with half characters is embedded, and its stored chunks and their ids do not change', async function (t) {
+  const ctx = makeCtxIsolated(t);
+  const says = (role, text) => ({
+    type: role,
+    timestamp: '2026-12-01T10:00:00.000Z',
+    cwd: '/work/proj',
+    message: { role: role, content: text },
+  });
+  // The long run of emoji has no space to break at and starts at an odd place: chunk borders fall inside pairs.
+  writeClaude(ctx, 'sess-half', [
+    says('user', '\ude00 starts with a tail, has \ud83d in the middle and ends with a head \ud83d'),
+    says('assistant', 'x' + '\ud83d\ude00'.repeat(3000)),
+  ]);
+  config.set(ctx, 'conv.embedUrl', 'http://127.0.0.1:9/api/embed');
+  const file = convindex.chunkPath(ctx, 'claude:local:sess-half');
+
+  assert.strictEqual((await convindex.build(ctx, { embed: false })).ok, true);
+  const stored = fs.readFileSync(file, 'utf8');
+  const chunks = convindex.readChunks(file);
+  assert.ok(
+    chunks.filter((c) => !c.text.isWellFormed()).length >= 2,
+    'the source and a chunk border both leave halves',
+  );
+
+  const seen = [];
+  const stub = makeStubPost(seen);
+  const post = async function (url, body) {
+    if (body.input.some((x) => !x.isWellFormed())) throw new Error('embed endpoint returned http 500');
+    return stub(url, body);
+  };
+  const r = await convindex.build(ctx, { embed: true, embedPauseMs: 0, post: post });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.embedded, 1);
+  const sent = seen.flatMap((c) => c.input).filter((x) => x.includes('\ufffd'));
+  assert.ok(sent.length >= 2, 'the halves were sent as U+FFFD');
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), stored, 'stored text and chunk ids are byte for byte the same');
 });

@@ -26,6 +26,8 @@ import * as _config from './config.js';
 import * as _images from './convimages.js';
 import * as _fsutil from './fsutil.js';
 import * as _convmask from './convmask.js';
+import * as _lockfile from './lockfile.js';
+import { wellFormed } from './embed.js';
 import { pidAlive } from './pid.js';
 
 const ROOT = 'image-vectors';
@@ -437,42 +439,6 @@ function lockToken() {
   return process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex');
 }
 
-// Take a dead lock out of the way without deleting one another process just created: rename it,
-// check that the bytes we moved are the bytes we saw, and restore it if they are not.
-function reclaimDeadLock(file, expectedRaw) {
-  const claim = file + '.reclaim-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
-  try {
-    fs.renameSync(file, claim);
-  } catch {
-    return false;
-  }
-  try {
-    if (expectedRaw !== undefined) {
-      let current = null;
-      try {
-        current = fs.readFileSync(claim, 'utf8');
-      } catch {
-        current = null;
-      }
-      if (current !== null && current !== expectedRaw) {
-        try {
-          fs.linkSync(claim, file);
-        } catch {
-          /* a newer lock is already in place */
-        }
-        return false;
-      }
-    }
-    return true;
-  } finally {
-    try {
-      fs.rmSync(claim, { force: true });
-    } catch {
-      /* best effort */
-    }
-  }
-}
-
 // A lock from before the last boot is dead even when its process number is alive again: the number
 // may belong to another program now. The same rule as the text index's build lock. There is no age
 // limit: a run that only slept with the Mac is alive, and two writers would mix up the vectors.
@@ -481,53 +447,27 @@ function predatesBoot(at) {
   return Number.isFinite(written) && written < Date.now() - os.uptime() * 1000 - 60 * 1000;
 }
 
+// The process that holds the lock is running, and the lock was not written before the last boot.
+function holderLive(cur) {
+  return Number.isInteger(cur.pid) && pidAlive(cur.pid) && !predatesBoot(cur.at);
+}
+
 function acquireLock(ctx) {
   ensureDir(rootDir(ctx));
   const file = lockPath(ctx);
-  const token = lockToken();
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600);
+  const text = JSON.stringify({ pid: process.pid, token: lockToken(), at: new Date().toISOString() });
+  const claim = _lockfile.claimLockFile(file, text, holderLive);
+  if (!claim.acquired) return { ok: false, pid: claim.holder ? claim.holder.pid : null };
+  return {
+    ok: true,
+    release: function () {
       try {
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: token, at: new Date().toISOString() }));
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-      const mine = readJson(file);
-      if (!mine || mine.token !== token)
-        return { ok: false, pid: mine && Number.isInteger(mine.pid) ? mine.pid : null };
-      return {
-        ok: true,
-        release: function () {
-          try {
-            const cur = readJson(file);
-            if (cur && cur.token === token) fs.rmSync(file, { force: true });
-          } catch {
-            /* best effort */
-          }
-        },
-      };
-    } catch (e) {
-      if (!e || e.code !== 'EEXIST') throw e;
-      let raw = null;
-      try {
-        raw = fs.readFileSync(file, 'utf8');
+        _lockfile.removeLockFile(file, text);
       } catch {
-        raw = null;
+        /* a dead lock is taken over by the next run */
       }
-      let cur = null;
-      try {
-        cur = raw == null ? null : JSON.parse(raw);
-      } catch {
-        cur = null;
-      }
-      if (cur && Number.isInteger(cur.pid) && pidAlive(cur.pid) && !predatesBoot(cur.at))
-        return { ok: false, pid: cur.pid };
-      if (raw != null) reclaimDeadLock(file, raw);
-    }
-  }
-  return { ok: false, pid: null };
+    },
+  };
 }
 
 // ---- HTTP ----------------------------------------------------------------------------------
@@ -1587,7 +1527,7 @@ async function embedQuery(ctx, opts, query) {
   const ans = await requestWithRetries(
     post,
     opts.url,
-    { model: opts.model, input: [String(query)], instruction: SEARCH_INSTRUCTION },
+    { model: opts.model, input: [wellFormed(String(query))], instruction: SEARCH_INSTRUCTION },
     { retries: opts.retries, timeoutMs: opts.timeoutMs, sleep: opts.sleep, isStopped: opts.isStopped },
   );
   if (!ans.ok) {

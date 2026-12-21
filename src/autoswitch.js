@@ -33,6 +33,7 @@ import * as _ledger from './ledger.js';
 import * as _desktophold from './desktophold.js';
 import * as _accountdir from './accountdir.js';
 import * as _notify from './notify.js';
+import * as _lockfile from './lockfile.js';
 import { pidAlive } from './pid.js';
 
 const STATE_FILE = '.autoswitch-state.json';
@@ -2202,21 +2203,16 @@ function acquireTickLock(ctx, opts) {
   if (procStart) lockDoc.procStart = procStart;
   const payload = JSON.stringify(lockDoc) + '\n';
 
-  function tryCreate() {
-    const fd = fs.openSync(lockPath, 'wx', 0o600);
+  // Another turn means that a lock went away in between, or that another process is removing this dead one.
+  for (let attempt = 0; attempt < 20; attempt++) {
+    let createError = null;
     try {
-      fs.writeSync(fd, payload);
-    } finally {
-      fs.closeSync(fd);
-    }
-  }
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      tryCreate();
-      return { acquired: true, path: lockPath, token: token, pid: pid, startedAt: nowMs };
+      if (_lockfile.createLockFile(lockPath, payload)) {
+        return { acquired: true, path: lockPath, token: token, pid: pid, startedAt: nowMs };
+      }
     } catch (e) {
-      if (!e || e.code !== 'EEXIST') throw e;
+      // A full disk, no write permission. The lock of a running tick can still be read, so that is looked at first.
+      createError = (e && e.code) || 'error';
     }
     let raw;
     try {
@@ -2229,6 +2225,16 @@ function acquireTickLock(ctx, opts) {
         startedAt: null,
         unknown: true,
         reason: 'lock read error',
+      };
+    }
+    if (raw === null && createError) {
+      return {
+        acquired: false,
+        pid: null,
+        ageSeconds: null,
+        startedAt: null,
+        unknown: true,
+        reason: 'lock create error: ' + createError,
       };
     }
     if (raw === null) continue;
@@ -2275,9 +2281,9 @@ function acquireTickLock(ctx, opts) {
           reason: alive === null ? 'pid liveness unknown' : 'pid identity unknown',
         };
       }
-      // Dead PID or provably reused PID: compare-and-remove before retrying create.
+      // Dead PID or provably reused PID: exactly one process removes it, then the create is tried again.
       try {
-        if (readLockRaw(lockPath) === raw) fs.rmSync(lockPath, { force: true });
+        if (_lockfile.removeLockFile(lockPath, raw) !== 'removed') _lockfile.pause(2);
       } catch {
         return {
           acquired: false,
@@ -2306,7 +2312,7 @@ function acquireTickLock(ctx, opts) {
         };
       }
       try {
-        if (readLockRaw(lockPath) === raw) fs.rmSync(lockPath, { force: true });
+        if (_lockfile.removeLockFile(lockPath, raw) !== 'removed') _lockfile.pause(2);
       } catch {
         return {
           acquired: false,
@@ -2342,8 +2348,7 @@ function releaseTickLock(ctx, handle) {
     if (!raw) return false;
     const parsed = JSON.parse(raw);
     if (parsed && parsed.token === handle.token) {
-      fs.rmSync(handle.path, { force: true });
-      return true;
+      return _lockfile.removeLockFile(handle.path, raw) === 'removed';
     }
   } catch {
     /* ignore */

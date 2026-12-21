@@ -28,6 +28,7 @@ import * as _convaccounts from './convaccounts.js';
 import * as _bm25 from './bm25.js';
 import * as _embed from './embed.js';
 import * as _secretscan from './secretscan.js';
+import * as _leakclass from './leakclass.js';
 import * as _pii from './pii.js';
 import * as _convmask from './convmask.js';
 import * as _fsutil from './fsutil.js';
@@ -41,6 +42,7 @@ import * as _gzlines from './gzlines.js';
 import * as _ledger from './ledger.js';
 import * as _convbits from './convbits.js';
 import * as _imagevec from './convimagevec.js';
+import * as _lockfile from './lockfile.js';
 import { pidAlive } from './pid.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -288,41 +290,6 @@ function makeLockToken() {
   return process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex');
 }
 
-function reclaimLockFile(file, expectedRaw) {
-  const claim = file + '.reclaim-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
-  try {
-    fs.renameSync(file, claim);
-  } catch {
-    return false;
-  }
-  try {
-    if (expectedRaw !== undefined) {
-      let current = null;
-      try {
-        current = fs.readFileSync(claim, 'utf8');
-      } catch {
-        current = null;
-      }
-      if (current !== null && current !== expectedRaw) {
-        // Another process replaced the lock just before our rename; restore it if no new file exists.
-        try {
-          fs.linkSync(claim, file);
-        } catch {
-          /* a newer lock is already in place */
-        }
-        return false;
-      }
-    }
-    return true;
-  } finally {
-    try {
-      fs.rmSync(claim, { force: true });
-    } catch {
-      /* best-effort */
-    }
-  }
-}
-
 function privateDir(dir) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
@@ -387,70 +354,42 @@ function withLockFile(file, opts, fn) {
   }
   const token = makeLockToken();
   const startedMs = Date.now();
+  function lockText() {
+    return JSON.stringify({ pid: process.pid, at: startedMs, updatedAt: Date.now(), token: token }) + '\n';
+  }
+  // The raw text of the lock while it is still ours, else null.
+  function ownText() {
+    const raw = _lockfile.readRaw(file);
+    const cur = raw === null ? null : _lockfile.parseLock(raw);
+    return cur && cur.token === token ? raw : null;
+  }
   function refreshLock() {
     try {
-      const now = Date.now();
-      _fsutil.atomicWrite(
-        file,
-        JSON.stringify({ pid: process.pid, at: startedMs, updatedAt: now, token: token }) + '\n',
-        0o600,
-      );
+      const raw = ownText();
+      if (raw !== null) _lockfile.replaceLockFile(file, raw, lockText());
     } catch {
       /* best-effort */
     }
   }
+  function isLive(cur) {
+    if (!cur.pid || !pidAlive(cur.pid)) return false;
+    // Never steal a lock held by a live PID unless its heartbeat is hours old (PID reuse).
+    const beat = Number(cur.updatedAt || cur.at || 0);
+    return !(beat > 0 && Date.now() - beat > EMBED_LOCK_STALE_MS);
+  }
   let acquired = false;
-  while (true) {
-    let fd = null;
+  for (;;) {
     try {
-      fd = fs.openSync(file, 'wx', 0o600);
-      const now = Date.now();
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: now, updatedAt: now, token: token }) + '\n', 'utf8');
-      fs.closeSync(fd);
-      fd = null;
-      acquired = true;
-      break;
-    } catch (e) {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          /* ignore */
-        }
-      }
-      if (!e || e.code !== 'EEXIST') {
-        if (Date.now() >= deadline) break;
-        try {
-          fs.mkdirSync(dir, { recursive: true });
-        } catch {
-          /* ignore */
-        }
-      } else {
-        let rawText = null;
-        let cur = null;
-        try {
-          rawText = fs.readFileSync(file, 'utf8');
-          cur = JSON.parse(rawText);
-        } catch {
-          cur = null;
-        }
-        const dead = !cur || !cur.pid || !pidAlive(cur.pid);
-        const beat = cur ? Number(cur.updatedAt || cur.at || 0) : 0;
-        // Never steal a lock held by a live PID unless its heartbeat is hours old (PID reuse).
-        const pidReusedOrAbandoned = cur && beat > 0 && Date.now() - beat > EMBED_LOCK_STALE_MS;
-        if (dead || pidReusedOrAbandoned) {
-          reclaimLockFile(file, rawText);
-          continue;
-        }
-      }
-      if (Date.now() >= deadline) break;
-      const rem = Math.max(1, Math.min(20, deadline - Date.now()));
+      acquired = _lockfile.claimLockFile(file, lockText(), isLive).acquired;
+    } catch {
       try {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, rem);
+        fs.mkdirSync(dir, { recursive: true });
       } catch {
         /* ignore */
       }
     }
+    if (acquired || Date.now() >= deadline) break;
+    sleepSync(Math.max(1, Math.min(20, deadline - Date.now())));
   }
   // Never run the critical section unlocked: if the lock could not be acquired within the
   // deadline, skip the write rather than risking a lockless overwrite.
@@ -458,11 +397,9 @@ function withLockFile(file, opts, fn) {
   try {
     return { acquired: true, value: fn(refreshLock) };
   } finally {
-    let rawText = null;
     try {
-      rawText = fs.readFileSync(file, 'utf8');
-      const cur = JSON.parse(rawText);
-      if (cur && cur.token === token) reclaimLockFile(file, rawText);
+      const raw = ownText();
+      if (raw !== null) _lockfile.removeLockFile(file, raw);
     } catch {
       /* ignore */
     }
@@ -893,21 +830,43 @@ function backgroundStatus(ctx) {
   };
 }
 
+// The heartbeat of a run that holds the lock. It never creates one: a lock that is gone was released, or cleared as
+// dead by a conflicting run while this process slept. Only acquireEmbedLock creates, after it looked for conflicts.
 function writeEmbedLock(ctx, info, shard) {
   try {
     const targetShard = parseShard(shard || (info && info.shard) || null);
     const payload = Object.assign({ updatedAt: Date.now() }, info);
     if (targetShard) payload.shard = { k: targetShard.k, n: targetShard.n };
-    _fsutil.atomicWrite(embedLockPath(ctx, targetShard), JSON.stringify(payload) + '\n', 0o600);
+    const text = JSON.stringify(payload) + '\n';
+    const file = embedLockPath(ctx, targetShard);
+    const raw = _lockfile.readRaw(file);
+    if (raw === null) return;
+    const cur = _lockfile.parseLock(raw);
+    // A run whose lock was taken over (its heartbeat was hours old after a sleep) leaves the new holder's lock alone.
+    const ours = cur && (cur.token ? cur.token === payload.token : cur.pid === process.pid);
+    if (ours) _lockfile.replaceLockFile(file, raw, text);
   } catch {
     /* best-effort */
   }
 }
 
-// Atomically claim `embed.lock` (or `embed-<k>of<n>.lock` for a shard) via O_CREAT|O_EXCL (`wx`)
+// Clear a conflicting lock that was judged dead. Its owner may have refreshed it since the look (heartbeats do not
+// take meta.lock), and an empty one may be an older keyflip about to fill it: such a lock stays and is in the way.
+// -> null (gone) | { holder } (holder null: not readable)
+function clearDeadEmbedLock(entry) {
+  try {
+    if (entry.rawText !== null && _lockfile.removeLockFile(entry.file, entry.rawText) === 'removed') return null;
+    const raw = _lockfile.readRaw(entry.file);
+    return raw === null ? null : { holder: _lockfile.parseLock(raw) };
+  } catch {
+    return { holder: null };
+  }
+}
+
+// Atomically claim `embed.lock` (or `embed-<k>of<n>.lock` for a shard) through lockfile.js
 // so two concurrent workers never duplicate work or overwrite each other's lock. Unsharded runs
 // refuse while any shard lock is live; shard runs refuse while an unsharded lock or a different `n`
-// is live. Stale locks are reclaimed via atomic rename + content verification, and any `ps`
+// is live. A stale lock is taken over by exactly one process, and any `ps`
 // identity check happens outside `meta.lock`.
 function acquireEmbedLock(ctx, info, shard) {
   const targetShard = parseShard(shard || (info && info.shard) || null);
@@ -944,6 +903,7 @@ function acquireEmbedLock(ctx, info, shard) {
   if (targetShard) payload.shard = { k: targetShard.k, n: targetShard.n };
 
   const res = withMetaLock(ctx, function () {
+    if (!(info && info.updatedAt)) payload.updatedAt = Date.now(); // the wait for meta.lock may have been long
     for (const entry of listEmbedLockEntries(ctx)) {
       if (entry.file === file) continue;
       if (!locksConflict(targetShard, entry.shard)) continue;
@@ -954,54 +914,29 @@ function acquireEmbedLock(ctx, info, shard) {
           reason: conflictReason(targetShard, entry.shard),
         };
       }
-      reclaimLockFile(entry.file, entry.rawText === null ? undefined : entry.rawText);
+      const still = clearDeadEmbedLock(entry);
+      if (still) return { acquired: false, holder: still.holder, reason: conflictReason(targetShard, entry.shard) };
     }
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let fd = null;
-      try {
-        fd = fs.openSync(file, 'wx', 0o600);
-        try {
-          fs.writeFileSync(fd, JSON.stringify(payload) + '\n', 'utf8');
-        } finally {
-          fs.closeSync(fd);
-          fd = null;
-        }
-        return { acquired: true, token: token };
-      } catch (e) {
-        if (fd !== null) {
-          try {
-            fs.closeSync(fd);
-          } catch {
-            /* ignore */
-          }
-        }
-        if (!e || e.code !== 'EEXIST') return { acquired: false, error: e };
-        let rawText = null;
-        let cur = null;
-        try {
-          rawText = fs.readFileSync(file, 'utf8');
-          cur = JSON.parse(rawText);
-        } catch {
-          cur = null;
-        }
-        if (cur && cur.pid === process.pid) {
-          const keepToken = cur.token || token;
-          writeEmbedLock(ctx, Object.assign({}, payload, { token: keepToken }), targetShard);
-          return { acquired: true, token: keepToken };
-        }
-        if (embedLockHolderAlive(cur, { checkProcess: false })) {
-          return {
-            acquired: false,
-            holder: cur,
-            reason: targetShard ? 'shard-running' : 'unsharded-running',
-          };
-        }
-        if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) {
-          return { acquired: false, holder: cur };
-        }
-      }
+    let claim;
+    try {
+      claim = _lockfile.claimLockFile(file, JSON.stringify(payload) + '\n', function (cur) {
+        return cur.pid === process.pid || embedLockHolderAlive(cur, { checkProcess: false });
+      });
+    } catch (e) {
+      return { acquired: false, error: e };
     }
-    return { acquired: false };
+    if (claim.acquired) return { acquired: true, token: token };
+    const cur = claim.holder;
+    if (cur && cur.pid === process.pid) {
+      const keepToken = cur.token || token;
+      writeEmbedLock(ctx, Object.assign({}, payload, { token: keepToken }), targetShard);
+      return { acquired: true, token: keepToken };
+    }
+    return {
+      acquired: false,
+      holder: cur,
+      reason: targetShard ? 'shard-running' : 'unsharded-running',
+    };
   });
   return res.acquired && res.value ? res.value : { acquired: false };
 }
@@ -1013,7 +948,7 @@ function releaseEmbedLock(ctx, expectedToken, shard) {
     const cur = JSON.parse(rawText);
     if (!cur) return;
     if (expectedToken ? cur.token === expectedToken || cur.pid === process.pid : cur.pid === process.pid) {
-      reclaimLockFile(file, rawText);
+      _lockfile.removeLockFile(file, rawText);
     }
   } catch {
     /* best-effort */
@@ -1052,50 +987,24 @@ function acquireBuildLock(ctx) {
   const token = makeLockToken();
   const startedAt = (ctx && ctx.now && ctx.now()) || new Date().toISOString();
   const payload = { pid: process.pid, startedAt: startedAt, token: token };
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let fd = null;
-    try {
-      fd = fs.openSync(file, 'wx', 0o600);
-      try {
-        fs.writeFileSync(fd, JSON.stringify(payload) + '\n', 'utf8');
-      } finally {
-        fs.closeSync(fd);
-        fd = null;
-      }
-      return { acquired: true, owned: true, token: token };
-    } catch (e) {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          /* ignore */
-        }
-      }
-      if (!e || e.code !== 'EEXIST') return { acquired: false, error: e };
-      let rawText = null;
-      let cur = null;
-      try {
-        rawText = fs.readFileSync(file, 'utf8');
-        cur = JSON.parse(rawText);
-      } catch {
-        cur = null;
-      }
-      if (cur && cur.pid === process.pid) {
-        return { acquired: true, owned: false, token: cur.token || null };
-      }
-      if (
-        cur &&
+  let claim;
+  try {
+    claim = _lockfile.claimLockFile(file, JSON.stringify(payload) + '\n', function (cur) {
+      if (cur.pid === process.pid) return true;
+      return (
         Number.isInteger(cur.pid) &&
         cur.pid > 1 &&
         pidAlive(cur.pid) &&
         !buildLockPredatesBoot(cur, Date.now(), os.uptime())
-      ) {
-        return { acquired: false, holder: cur };
-      }
-      if (rawText === null) continue;
-      reclaimLockFile(file, rawText);
-    }
+      );
+    });
+  } catch (e) {
+    return { acquired: false, error: e };
   }
+  if (claim.acquired) return { acquired: true, owned: true, token: token };
+  const cur = claim.holder;
+  if (cur && cur.pid === process.pid) return { acquired: true, owned: false, token: cur.token || null };
+  if (cur) return { acquired: false, holder: cur };
   let holder = null;
   try {
     holder = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -1120,7 +1029,7 @@ function releaseBuildLock(ctx, expectedToken) {
     const rawText = fs.readFileSync(file, 'utf8');
     const cur = JSON.parse(rawText);
     if (cur && expectedToken && cur.token === expectedToken) {
-      reclaimLockFile(file, rawText);
+      _lockfile.removeLockFile(file, rawText);
     }
   } catch {
     /* best-effort */
@@ -1831,7 +1740,7 @@ function prepareEmbedInput(text, space, opts) {
   const o = opts || {};
   let out = String(text == null ? '' : text);
   const masked = {};
-  const sec = _secretscan.maskSecrets(out, { includeGenericHex: false });
+  const sec = _secretscan.maskSecrets(out, { includeGenericHex: false, patterns: _secretscan.EMBED_PATTERNS });
   out = sec.text;
   const lined = _secretscan.redactLines(out, { marker: _secretscan.SECRET_MARKER });
   out = lined.text;
@@ -1853,9 +1762,13 @@ function prepareEmbedInput(text, space, opts) {
   }
 
   const checkFn = typeof o.residualCheck === 'function' ? o.residualCheck : _convscrub.residualCheck;
-  const checkOpts = cfg.maskPii
-    ? { categories: cfg.categories, custom: cfg.custom, includeGenericHex: false }
-    : { categories: ['secret'], custom: [], includeGenericHex: false };
+  const checkOpts = {
+    categories: cfg.maskPii ? cfg.categories : ['secret'],
+    custom: cfg.maskPii ? cfg.custom : [],
+    includeGenericHex: false,
+    remote: cfg.isRemote,
+    embedInput: true,
+  };
   const resCheck = checkFn(out, checkOpts);
   const clean = !!(resCheck && resCheck.clean);
   const residual = clean ? {} : extractResidualCategories(resCheck);
@@ -2444,6 +2357,29 @@ async function verifySameSpace(sampleTexts, space, opts) {
   };
 }
 
+const EMBED_PROBE_TEXT = 'The quick brown fox jumps over the lazy dog.';
+
+// Mark an error as the endpoint's own failure (a refused, missing or useless answer), as opposed to a local one
+// (disk, changed vector size, a bug). Only the first kind is worth a probe.
+function endpointFailure(e) {
+  const err = e instanceof Error ? e : new Error(String(e));
+  err.endpointFailure = true;
+  return err;
+}
+
+// One request with a fixed plain sentence: does the endpoint still embed anything at all?
+async function probeEmbedEndpoint(space, opts, url, expectedDim) {
+  const probeOpts = { url: url || space.url, model: space.model, post: opts.post, timeoutMs: opts.timeoutMs };
+  if (space.dims > 0) probeOpts.dimensions = space.dims;
+  try {
+    const got = await _embed.embed([EMBED_PROBE_TEXT], probeOpts);
+    const vec = Array.isArray(got) && got.length === 1 ? got[0] : null;
+    return Array.isArray(vec) && vec.length > 0 && (!expectedDim || vec.length === expectedDim);
+  } catch {
+    return false;
+  }
+}
+
 async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, target) {
   const isLegacy = !target || target.isLegacy !== false;
   const spaceHash = isLegacy ? null : target.spaceHash || space.hash;
@@ -2668,13 +2604,13 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
           if (attempt < 3) await retrySleep(1500 * attempt);
         }
       }
-      if (lastErr) throw lastErr;
+      if (lastErr) throw endpointFailure(lastErr);
       if (!Array.isArray(got) || got.length !== batch.length)
-        throw new Error(
+        throw endpointFailure(
           'embedding endpoint returned ' + (got ? got.length : 0) + ' vectors for ' + batch.length + ' inputs',
         );
       for (const v of got) {
-        if (!Array.isArray(v) || !v.length) throw new Error('embedding endpoint returned an empty vector');
+        if (!Array.isArray(v) || !v.length) throw endpointFailure('embedding endpoint returned an empty vector');
       }
       const batchDim = got[0].length;
       for (const v of got) {
@@ -3978,7 +3914,25 @@ async function runEmbedPhase({
             if (s) embedBaseline.set(id, String(s.hash || '') + ':' + String(s.chunkBytes || 0));
           });
           let embedDone = 0;
-          let consecutiveFails = 0;
+          // The sources that failed in a row, since the endpoint last answered.
+          let failed = [];
+          // The endpoint proved healthy, or the list is through: these sources were passed over. A run that a pause or a
+          // stop ends early records none: its failed sources stay in remainingSources.
+          const recordSkipped = () => {
+            if (failed.length) {
+              report.embedding.skipped = (report.embedding.skipped || []).concat(
+                failed.map((f) => ({ id: f.id, chunks: f.chunks })),
+              );
+            }
+            failed = [];
+          };
+          const recordPaused = () => {
+            report.embedding.paused = true;
+            const heldBy = activeHoldFile(holdFiles);
+            if (heldBy) report.embedding.holdFile = heldBy;
+            report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+            return heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)';
+          };
           let sinceFlush = 0;
           let lastFlushMs = Date.now();
           let lastLockMs = Date.now();
@@ -4022,13 +3976,7 @@ async function runEmbedPhase({
           try {
             for (const id of toEmbed) {
               if (embedPaused(ctx, holdFiles)) {
-                report.embedding.paused = true;
-                const heldBy = activeHoldFile(holdFiles);
-                if (heldBy) report.embedding.holdFile = heldBy;
-                report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
-                guard.log(
-                  heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)',
-                );
+                guard.log(recordPaused());
                 break;
               }
               if (opts.embedOnly && shard) {
@@ -4095,6 +4043,7 @@ async function runEmbedPhase({
                 else dropTokens(ctx, id);
                 report.rechunk = (report.rechunk || 0) + 1;
               }
+              let answered = false; // did the endpoint embed something for this source?
               try {
                 const sRow = isLegacy ? null : spaceRows[id];
                 const prev = isLegacy
@@ -4156,6 +4105,7 @@ async function runEmbedPhase({
                 if (vec) {
                   if (vec.dim > 0 && !knownSpaceDim) knownSpaceDim = vec.dim;
                   const newlyEmbedded = typeof vec._embeddedChunks === 'number' ? vec._embeddedChunks : chunks.length;
+                  answered = newlyEmbedded > 0;
                   delete vec._embeddedChunks;
                   // Re-check that a concurrent lexical build did not rewrite the chunk file while
                   // the HTTP embedding call was awaiting. If the chunk hashes on disk changed mid-call,
@@ -4243,10 +4193,7 @@ async function runEmbedPhase({
               } catch (e) {
                 if (e instanceof GuardStop) {
                   if (e.stop && e.stop.reason === 'paused') {
-                    report.embedding.paused = true;
-                    const heldBy = activeHoldFile(holdFiles);
-                    if (heldBy) report.embedding.holdFile = heldBy;
-                    report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+                    recordPaused();
                     guard.log(e.stop.message);
                   } else {
                     report.stopped = e.stop;
@@ -4254,16 +4201,36 @@ async function runEmbedPhase({
                   }
                   break;
                 }
-                // One unreadable source must not abandon the sources behind it. Only a streak of
-                // consecutive failures means the endpoint is down: then stop hammering it.
-                consecutiveFails++;
+                // One unreadable source must not abandon the sources behind it, but an endpoint that answers
+                // nothing must not be asked about every source either. After three failures in a row one probe
+                // tells the two apart. A local error (disk, vector size) needs no probe: three failures with one
+                // of those among them end the run.
                 report.embedding.errors = (report.embedding.errors || 0) + 1;
                 report.embedding.error = (e && e.message) || String(e);
                 report.ok = false; // embedding is incomplete even if the chunks are fine
-                if (consecutiveFails >= 3) break; // the endpoint is down: stop hammering it
-                continue;
+                failed.push({ id: id, chunks: chunks.length, endpoint: !!(e && e.endpointFailure) });
+                if (embedPaused(ctx, holdFiles)) {
+                  guard.log(recordPaused()); // no request, so nobody knows whether the endpoint or the sources are bad
+                  break;
+                }
+                if (failed.length < 3) continue;
+                if (
+                  failed.every((f) => f.endpoint) &&
+                  (await probeEmbedEndpoint(space, opts, activeEmbedUrl, knownSpaceDim))
+                ) {
+                  recordSkipped();
+                  continue;
+                }
+                report.embedding.stoppedOnErrors = true;
+                failed = [];
+                break;
               }
-              consecutiveFails = 0;
+              if (answered) recordSkipped();
+            }
+            // With nothing left over the run is complete, whatever the pause says.
+            if (failed.length && !report.embedding.paused && !report.stopped) {
+              if (embedPaused(ctx, holdFiles)) guard.log(recordPaused());
+              else recordSkipped();
             }
           } finally {
             if (!isLegacy && pendingSpaceUpdates.size && !flushSpaceUpdates()) {
@@ -5801,6 +5768,11 @@ function listRawShardSliceLocks(rctx) {
   }
   return out;
 }
+// The holder of a raw lock (build or shard slice) is at work: its process runs and the lock is not hours old.
+function rawLockLive(cur) {
+  const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
+  return !!(cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS);
+}
 function rawBuildLockState(rctx) {
   let cur = null;
   try {
@@ -5808,8 +5780,7 @@ function rawBuildLockState(rctx) {
   } catch {
     cur = null;
   }
-  const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-  const live = !!(cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS);
+  const live = rawLockLive(cur);
   return { live: live, exclusive: live && cur.purpose !== 'embed-raw', data: cur };
 }
 function acquireRawShardSliceLock(rctx, shard) {
@@ -5824,44 +5795,21 @@ function acquireRawShardSliceLock(rctx, shard) {
     shard: s.label,
   };
   const body = JSON.stringify(payload) + '\n';
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (rawBuildLockState(rctx).live) return null;
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600);
-      try {
-        fs.writeFileSync(fd, body, 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      // Dekker re-check: if a raw build/rescrub claimed raw/build.lock concurrently, yield immediately.
-      if (rawBuildLockState(rctx).live) {
-        releaseRawShardSliceLock(rctx, s, token);
-        return null;
-      }
-      return token;
-    } catch (e) {
-      if (!e || e.code !== 'EEXIST') throw e;
-      let rawText = null;
-      let cur = null;
-      try {
-        rawText = fs.readFileSync(file, 'utf8');
-        cur = JSON.parse(rawText);
-      } catch {
-        cur = null;
-      }
-      const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-      if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS) return null;
-      if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) return null;
-    }
+  if (rawBuildLockState(rctx).live) return null;
+  if (!_lockfile.claimLockFile(file, body, rawLockLive).acquired) return null;
+  // Dekker re-check: if a raw build/rescrub claimed raw/build.lock concurrently, yield immediately.
+  if (rawBuildLockState(rctx).live) {
+    releaseRawShardSliceLock(rctx, s, token);
+    return null;
   }
-  return null;
+  return token;
 }
 function releaseRawShardSliceLock(rctx, shard, token) {
   const file = rawShardSliceLockPath(rctx, shard);
   try {
     const rawText = fs.readFileSync(file, 'utf8');
     const cur = JSON.parse(rawText);
-    if (cur && cur.token === token) reclaimLockFile(file, rawText);
+    if (cur && cur.token === token) _lockfile.removeLockFile(file, rawText);
   } catch {
     /* gone already */
   }
@@ -5869,7 +5817,7 @@ function releaseRawShardSliceLock(rctx, shard, token) {
 
 function sleepSync(ms) {
   try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    _lockfile.pause(ms);
   } catch {
     /* no Atomics.wait: spin is not worth it, the caller just retries sooner */
   }
@@ -5893,67 +5841,52 @@ function acquireRawLock(rctx, opts) {
   opts = opts || {};
   const file = rawLockPath(rctx);
   const token = makeLockToken();
-  const info = { pid: process.pid, startedAt: new Date().toISOString(), token: token };
-  if (opts.purpose) info.purpose = opts.purpose;
-  const body = JSON.stringify(info) + '\n';
   const waitUntil = opts.waitEmbedMs > 0 ? Date.now() + opts.waitEmbedMs : 0;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600);
-      fs.writeFileSync(fd, body, 'utf8');
-      fs.closeSync(fd);
-      // Wait for any live raw shard embedding slice locks to yield before returning the exclusive raw lock.
-      for (;;) {
-        let liveShard = false;
-        for (const entry of listRawShardSliceLocks(rctx)) {
-          const cur = entry.data;
-          const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-          if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS && cur.pid !== process.pid) {
-            liveShard = true;
-            break;
-          }
-          if (!cur || !pidAlive(cur.pid) || age >= RAW_LOCK_STALE_MS) {
-            reclaimLockFile(entry.file, entry.rawText === null ? undefined : entry.rawText);
-          }
-        }
-        if (!liveShard) return token;
-        if (Date.now() < waitUntil) {
-          sleepSync(RAW_LOCK_POLL_MS);
-          continue;
-        }
-        releaseRawLock(rctx, token);
-        return null;
-      }
-    } catch (e) {
-      if (!e || e.code !== 'EEXIST') throw e;
-      let rawText = null;
-      let cur;
+  for (;;) {
+    // The time of this try: a lock that carries the time the wait began can be born stale (a Mac that slept).
+    const info = { pid: process.pid, startedAt: new Date().toISOString(), token: token };
+    if (opts.purpose) info.purpose = opts.purpose;
+    const claim = _lockfile.claimLockFile(file, JSON.stringify(info) + '\n', rawLockLive);
+    if (claim.acquired) break;
+    const cur = claim.holder;
+    // The slice of a raw embedding in another process ends soon: wait for it.
+    const slice = cur && cur.purpose === 'embed-raw' && cur.pid !== process.pid;
+    if (!slice || Date.now() >= waitUntil) return null;
+    sleepSync(RAW_LOCK_POLL_MS);
+  }
+  // Wait for any live raw shard embedding slice locks to yield before returning the exclusive raw lock.
+  while (rawSliceInTheWay(rctx)) {
+    if (Date.now() >= waitUntil) {
+      releaseRawLock(rctx, token);
+      return null;
+    }
+    sleepSync(RAW_LOCK_POLL_MS);
+  }
+  return token;
+}
+
+// Does another process hold a raw shard slice? Dead slice locks are cleared on the way.
+function rawSliceInTheWay(rctx) {
+  for (const entry of listRawShardSliceLocks(rctx)) {
+    if (rawLockLive(entry.data)) {
+      if (entry.data.pid !== process.pid) return true;
+    } else if (entry.rawText !== null) {
       try {
-        rawText = fs.readFileSync(file, 'utf8');
-        cur = JSON.parse(rawText);
+        _lockfile.removeLockFile(entry.file, entry.rawText);
       } catch {
-        cur = null;
+        /* a dead lock that cannot be deleted blocks nobody */
       }
-      const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-      if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS) {
-        if (cur.purpose === 'embed-raw' && cur.pid !== process.pid && Date.now() < waitUntil) {
-          sleepSync(RAW_LOCK_POLL_MS);
-          attempt = -1; // the holder's slice ends soon: try again from the top
-          continue;
-        }
-        return null;
-      }
-      if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) return null;
     }
   }
-  return null;
+  return false;
 }
 
 function releaseRawLock(rctx, token) {
   const file = rawLockPath(rctx);
   try {
-    const cur = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (cur && cur.token === token) fs.rmSync(file, { force: true });
+    const rawText = fs.readFileSync(file, 'utf8');
+    const cur = JSON.parse(rawText);
+    if (cur && cur.token === token) _lockfile.removeLockFile(file, rawText);
   } catch {
     /* gone already */
   }
@@ -10508,6 +10441,12 @@ function sortCountsObject(obj) {
   return out;
 }
 
+// Between two chunks of a gitleaks batch, so that no rule matches from one into the next. Rules cross a few blanks, up to
+// five newlines (curl) or 300 characters (a Kubernetes secret); a private key goes on to the next `KEY-----` after 64 or
+// more characters, so it ends in here and is dropped. The blank lines are where gitleaks itself may cut a long input.
+const AUDIT_SEPARATOR = '\n\n' + '#'.repeat(300) + '\nKEY-----\n' + '#\n'.repeat(5) + '\n';
+const AUDIT_SEPARATOR_LINES = AUDIT_SEPARATOR.split('\n').length - 1;
+
 // Counts-only audit of the exact text embedInput() would send for a layer (main or raw).
 // Never returns or logs chunk text, masked values, or digests.
 async function auditEmbedInput(ctx, opts) {
@@ -10544,116 +10483,161 @@ async function auditEmbedInput(ctx, opts) {
   let chunksChecked = 0;
   let dirty = 0;
 
-  let tmpDir = null;
-  let fileIdx = 0;
+  // FAB-4806: gitleaks reads each batch from standard input, so the text never reaches the disk and a run stopped at any
+  // point leaves nothing behind. A finding is reduced to safe fields (leakclass) before the next batch. No raw report is
+  // kept; gitleaks runs with --redact.
+  const wantFindings = !!opts.gitleaksFindings;
+  const batchLimit = opts.gitleaksBatchBytes || 8 * 1024 * 1024;
+  const progressEvery = opts.progressEveryMs || 5 * 60 * 1000;
+  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+  let lastProgress = Date.now();
   let batchChunks = [];
+  let batchIndex = [];
   let batchBytes = 0;
-  const flushGitleaksBatch = () => {
-    if (!tmpDir || !batchChunks.length) return;
-    fileIdx++;
-    const filePath = path.join(tmpDir, 'sample-' + String(fileIdx).padStart(4, '0') + '.txt');
-    _fsutil.atomicWrite(filePath, batchChunks.join('\n\n') + '\n', 0o600);
+  let batchLine = 1;
+  let glTotal = 0;
+  let glError = null;
+  let glMissing = false;
+  const glByRule = Object.create(null);
+  const glSummary = _leakclass.createSummary(opts.findingsMax);
+
+  const runGitleaksBatch = () => {
+    if (!batchChunks.length || glMissing) {
+      batchChunks = [];
+      batchIndex = [];
+      batchBytes = 0;
+      batchLine = 1;
+      return;
+    }
+    const body = batchChunks.join(AUDIT_SEPARATOR) + '\n';
+    const index = batchIndex;
     batchChunks = [];
+    batchIndex = [];
     batchBytes = 0;
+    batchLine = 1;
+    // From the root folder, so no .gitleaks.toml or .gitleaksignore of the caller's folder applies.
+    const res = childProcess.spawnSync(
+      gitleaksBin,
+      ['stdin', '--redact', '--no-banner', '--ignore-gitleaks-allow', '--report-format', 'json', '--report-path', '-'],
+      {
+        input: body,
+        cwd: path.parse(process.cwd()).root,
+        env: env,
+        encoding: 'utf8',
+        maxBuffer: 256 * 1024 * 1024,
+        timeout: opts.gitleaksTimeoutMs || 600000,
+      },
+    );
+    if (res.error && res.error.code === 'ENOENT') {
+      glMissing = true;
+      return;
+    }
+    if (res.error) {
+      glError = 'gitleaks failed (' + (res.error.code || 'error') + ')';
+      return;
+    }
+    if (res.status !== 0 && res.status !== 1) {
+      glError = 'gitleaks failed (exit ' + res.status + ')';
+      return;
+    }
+    // gitleaks ends with 1 both when it found something and when it could not start (a bad config). It prints `[]` for a
+    // clean text, so no report means the batch was not scanned.
+    let parsed = null;
+    try {
+      parsed = JSON.parse(String(res.stdout || ''));
+    } catch {
+      parsed = null;
+    }
+    if (!Array.isArray(parsed)) {
+      glError = 'gitleaks gave no valid report (exit ' + res.status + ')';
+      return;
+    }
+    let lines = null;
+    for (const f of parsed) {
+      if (!f || typeof f !== 'object') continue;
+      const ruleId = String(f.RuleID || f.ruleID || f.ruleId || f.rule || 'unknown');
+      const startLine = Number(f.StartLine);
+      const hasLine = Number.isInteger(startLine) && startLine >= 1;
+      let chunkId = 'unknown';
+      if (hasLine) {
+        // A match can start at the newline before its chunk and end at the one after it.
+        const endLine = Math.max(startLine, Number(f.EndLine) || startLine);
+        const at = Math.max(_leakclass.chunkAt(index, startLine), _leakclass.chunkAt(index, startLine + 1));
+        if (at < 0 || endLine > index[at].end + 1) continue; // not in the text of one chunk
+        chunkId = index[at].id;
+      }
+      glTotal++;
+      glByRule[ruleId] = (glByRule[ruleId] || 0) + 1;
+      if (!wantFindings) continue;
+      let row;
+      if (hasLine) {
+        if (!lines) lines = body.split('\n');
+        const region = _leakclass.findingRegion(lines, f);
+        row = _leakclass.classifyFinding(region.text, region.startCol, region.endCol, ruleId);
+      } else {
+        row = _leakclass.classifyFinding('', NaN, NaN, ruleId);
+      }
+      glSummary.add(Object.assign({ chunkId: chunkId }, row));
+    }
   };
 
   let gitleaksResult = null;
-  try {
-    let names = [];
-    if (fs.existsSync(cDir)) {
-      try {
-        names = fs
-          .readdirSync(cDir)
-          .filter((f) => f.endsWith('.jsonl'))
-          .sort();
-      } catch {
-        names = [];
-      }
+  let names = [];
+  if (fs.existsSync(cDir)) {
+    try {
+      names = fs
+        .readdirSync(cDir)
+        .filter((f) => f.endsWith('.jsonl'))
+        .sort();
+    } catch {
+      names = [];
     }
-    for (const name of names) {
+  }
+  for (const [nameIdx, name] of names.entries()) {
+    if (sample != null && chunksChecked >= sample) break;
+    const chunks = readChunks(path.join(cDir, name));
+    let ci = 0;
+    for (const c of chunks) {
       if (sample != null && chunksChecked >= sample) break;
-      const chunks = readChunks(path.join(cDir, name));
-      for (const c of chunks) {
-        if (sample != null && chunksChecked >= sample) break;
-        const prep = prepareEmbedInput(c.text, space, embedInOpts);
-        const maskedText = prep.text.slice(0, EMBED_MAX_CHARS);
-        chunksChecked++;
-        for (const k of Object.keys(prep.masked || {})) {
-          const cnt = prep.masked[k] || 0;
-          if (cnt > 0) maskedTotals[k] = (maskedTotals[k] || 0) + cnt;
-        }
-        if (!prep.clean) {
-          dirty++;
-          addRefusedCounts(dirtyByCategory, prep.residual);
-        }
-        if (gitleaksBin) {
-          if (!tmpDir) {
-            tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-audit-'));
-            try {
-              fs.chmodSync(tmpDir, 0o700);
-            } catch {
-              /* windows */
-            }
-          }
-          batchChunks.push(maskedText);
-          batchBytes += Buffer.byteLength(maskedText, 'utf8') + 2;
-          if (batchBytes >= 1024 * 1024) flushGitleaksBatch();
-        }
+      ci++;
+      const prep = prepareEmbedInput(c.text, space, embedInOpts);
+      const maskedText = prep.text.slice(0, EMBED_MAX_CHARS);
+      chunksChecked++;
+      for (const k of Object.keys(prep.masked || {})) {
+        const cnt = prep.masked[k] || 0;
+        if (cnt > 0) maskedTotals[k] = (maskedTotals[k] || 0) + cnt;
+      }
+      if (!prep.clean) {
+        dirty++;
+        addRefusedCounts(dirtyByCategory, prep.residual);
+      }
+      if (gitleaksBin && !glMissing) {
+        const nLines = maskedText.split('\n').length;
+        const rawId = name.replace(/\.jsonl$/, '') + '#' + (Number.isInteger(c.n) ? c.n : ci);
+        batchIndex.push({
+          // `~` is in no safe name, so the fallback id of a file can never be the id of another one.
+          id: /^[A-Za-z0-9._:#@-]{1,120}$/.test(rawId) ? rawId : '~file' + String(nameIdx + 1) + '#' + ci,
+          start: batchLine,
+          end: batchLine + nLines - 1,
+        });
+        batchLine += nLines - 1 + AUDIT_SEPARATOR_LINES;
+        batchChunks.push(maskedText);
+        batchBytes += Buffer.byteLength(maskedText, 'utf8') + AUDIT_SEPARATOR.length;
+        if (batchBytes >= batchLimit) runGitleaksBatch();
+      }
+      if (onProgress && Date.now() - lastProgress >= progressEvery) {
+        lastProgress = Date.now();
+        onProgress({ chunksChecked: chunksChecked, dirty: dirty, gitleaks: glTotal });
       }
     }
-
-    if (gitleaksBin) {
-      if (chunksChecked === 0) {
-        gitleaksResult = { total: 0, byRule: {} };
-      } else {
-        flushGitleaksBatch();
-        const res = childProcess.spawnSync(
-          gitleaksBin,
-          ['dir', '--redact', '--no-banner', '--report-format', 'json', '--report-path', '-', tmpDir],
-          {
-            env: env,
-            encoding: 'utf8',
-            maxBuffer: 64 * 1024 * 1024,
-            timeout: opts.gitleaksTimeoutMs || 120000,
-          },
-        );
-        if (res.error && res.error.code === 'ENOENT') {
-          gitleaksResult = null;
-        } else if (res.error) {
-          gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks failed (' + (res.error.code || 'error') + ')' };
-        } else if (res.status === 0 || res.status === 1) {
-          let parsed = [];
-          const rawOut = String(res.stdout || '').trim();
-          if (rawOut) {
-            try {
-              parsed = JSON.parse(rawOut);
-            } catch {
-              parsed = null;
-            }
-          }
-          if (!Array.isArray(parsed)) {
-            gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks returned invalid JSON' };
-          } else {
-            const byRule = Object.create(null);
-            for (const f of parsed) {
-              if (!f || typeof f !== 'object') continue;
-              const ruleId = String(f.RuleID || f.ruleID || f.ruleId || f.rule || 'unknown');
-              byRule[ruleId] = (byRule[ruleId] || 0) + 1;
-            }
-            gitleaksResult = { total: parsed.length, byRule: sortCountsObject(byRule) };
-          }
-        } else {
-          gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks failed (exit ' + res.status + ')' };
-        }
-      }
-    }
-  } finally {
-    if (tmpDir) {
-      try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        /* best-effort */
-      }
+  }
+  if (gitleaksBin && chunksChecked > 0) runGitleaksBatch();
+  if (gitleaksBin && !glMissing) {
+    gitleaksResult = { total: glTotal, byRule: sortCountsObject(glByRule) };
+    if (glError) gitleaksResult.error = glError;
+    if (wantFindings) {
+      gitleaksResult.findings = glSummary.rows();
+      if (glSummary.dropped() > 0) gitleaksResult.findingsDropped = glSummary.dropped();
     }
   }
 
@@ -10755,6 +10739,11 @@ export {
   buildBitsNow,
   backgroundStatus,
   acquireEmbedLock,
+  writeEmbedLock as _writeEmbedLock,
+  acquireBuildLock as _acquireBuildLock,
+  acquireRawLock as _acquireRawLock,
+  acquireRawShardSliceLock as _acquireRawShardSliceLock,
+  withLockFile as _withLockFile,
   spawnBackgroundEmbed,
   parseSince,
   lexical,

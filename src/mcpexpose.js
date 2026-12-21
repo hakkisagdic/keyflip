@@ -1,0 +1,112 @@
+// Which MCP tools a server exposes (`keyflip mcp [--http] --tools …`).
+//
+// The stdio server keeps exposing every tool by default (an agent on the same machine already has the
+// user's rights). The REMOTE (HTTP) server defaults to `readonly`: tools whose annotations say
+// readOnlyHint:true, MINUS the denylist below — read-only tools that still reveal secrets or credential
+// metadata, read a caller-named file, send a stored credential to the network, or spend a paid key.
+// A mutating or denylisted tool is reachable only when its exact name is listed with --tools.
+//
+// Spec grammar (comma separated, no spaces needed):
+//   readonly            the safe read-only set (default for --http)
+//   all                 every tool EXCEPT the denylist (mutating ones included) — still never the denylist
+//   <tool name>         that exact tool, whatever its annotations (the only way to reach a denylisted tool)
+// Tokens combine: `readonly,keyflip_switch` = the safe set plus one mutating tool.
+
+// name -> one-line reason. Kept in sync with docs/REMOTE-MCP.md (a test checks every entry names a
+// real read-only tool, so a renamed tool cannot silently fall out of the list).
+const DENYLIST = Object.freeze({
+  keyflip_kiro_apikey_list: 'enumerates API-key references (Keychain service names, presence, length)',
+  keyflip_kiro_apikey_test: 'uses a stored API key and spawns kiro-cli with it',
+  keyflip_verify: 'reads every stored token, cookie and refresh token back (credential surface)',
+  keyflip_health: 'login state of every credential surface (OAuth, cookies, API keys, SSO)',
+  keyflip_chatgpt: 'reads the Codex/ChatGPT auth.json token claims (credential surface)',
+  keyflip_chatgpt_backups: 'lists credential-file snapshots and the names to restore them',
+  keyflip_commandcode: 'reads the Command Code auth.json (credential surface)',
+  keyflip_cli_surface: 'reads seven CLIs credential files (credential surface)',
+  keyflip_launch_cmd: 'reveals the isolated credential directories of each profile',
+  keyflip_provider_models: 'sends a stored provider API key to the network',
+  keyflip_test_provider: 'sends a stored provider API key to the network and spends a request',
+  keyflip_speedtest: 'probes provider endpoints from this machine on behalf of the caller',
+  keyflip_sessions: 'returns transcript previews and search snippets without secret masking',
+  keyflip_sessions_export: 'returns a full transcript without secret masking (keyflip_conv_show masks)',
+  keyflip_foreign_export: 'reads an arbitrary file path named by the caller',
+  keyflip_chat: 'reads claude.ai with the stored browser session cookie',
+  keyflip_browser_status: 'reads browser login cookies',
+  keyflip_fleet_status: 'reads a caller-named passphrase file',
+  keyflip_fleet_keys: 'fleet signing-key trust state; reads a caller-named passphrase file',
+  keyflip_fleet_discover: 'listens on the local network (LAN reconnaissance from outside)',
+  keyflip_swarm_results: 'reads a caller-named passphrase file',
+  keyflip_team_members: 'credential pool; reads a caller-named passphrase file',
+  keyflip_share: 'builds an import link that can carry a provider API key',
+  keyflip_sync_test: 'reads a caller-named password file and sends it to a caller-named URL',
+  keyflip_notify_status: 'webhook URLs are bearer secrets',
+  keyflip_llm: 'with probe, sends an env-var key to a caller-supplied base_url',
+  keyflip_brain_propose: 'spends a paid LLM key on behalf of the caller',
+  keyflip_history_audit: 'maps where secrets sit in the state history',
+  keyflip_memory_audit: 'maps which keepsakes hold secrets',
+  keyflip_memory_check_dir: 'reads an arbitrary directory named by the caller',
+  keyflip_secrets_policy: 'the secret-finding policy (where secrets are expected)',
+  keyflip_vault_status: 'external secret vault backend',
+  keyflip_surfaces: 'detects every credential surface on the machine',
+  keyflip_chains: 'maps every stored credential per account and how they depend',
+  keyflip_context_read: 'reads the .keyflip/ project memory of any directory named by the caller',
+  keyflip_rules_show: 'reads the AI rule files (CLAUDE.md, AGENTS.md, ...) of any directory named by the caller',
+  keyflip_checkpoint_list: 'reads the git state and checkpoints of any directory named by the caller',
+  keyflip_checkpoint_latest: 'reads the git state and latest checkpoint of any directory named by the caller',
+  keyflip_ctxsync_status: 'reads the context-sync policy of any directory named by the caller',
+  keyflip_handoff: 'reads .keyflip/ of any directory named by the caller and returns it as one prompt',
+});
+
+// Own keys only: a plain-object lookup would call 'toString' or 'constructor' denylisted.
+function isDenied(name) {
+  return Object.hasOwn(DENYLIST, name);
+}
+
+function isReadOnly(t) {
+  return !!(t && t.annotations && t.annotations.readOnlyHint === true);
+}
+
+// -> { names: Set<string>, spec: string, warnings: string[] } or throws on an unknown token. `tools` is mcp.TOOLS.
+function resolve(tools, spec) {
+  const raw = spec == null || spec === '' ? 'readonly' : String(spec);
+  const byName = new Map();
+  tools.forEach(function (t) {
+    byName.set(t.name, t);
+  });
+  const names = new Set();
+  const warnings = [];
+  const tokens = raw
+    .split(',')
+    .map(function (s) {
+      return s.trim();
+    })
+    .filter(Boolean);
+  if (!tokens.length) throw new Error('--tools: empty list');
+  tokens.forEach(function (tok) {
+    if (tok === 'readonly') {
+      tools.forEach(function (t) {
+        if (isReadOnly(t) && !isDenied(t.name)) names.add(t.name);
+      });
+    } else if (tok === 'all') {
+      tools.forEach(function (t) {
+        if (!isDenied(t.name)) names.add(t.name);
+      });
+    } else if (byName.has(tok)) {
+      names.add(tok);
+      // The documented escape hatch stays, but nobody opens a credential-surface tool by accident.
+      if (isDenied(tok))
+        warnings.push(
+          "--tools: '" +
+            tok +
+            "' is on the remote denylist (" +
+            DENYLIST[tok] +
+            '); exposed because it is named exactly',
+        );
+    } else {
+      throw new Error("--tools: unknown tool or set '" + tok + "' (use readonly, all or exact tool names)");
+    }
+  });
+  return { names: names, spec: raw, warnings: warnings };
+}
+
+export { DENYLIST, resolve, isReadOnly, isDenied };

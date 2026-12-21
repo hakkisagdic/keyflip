@@ -42,6 +42,7 @@ const fs = require('fs');
 
 const DEFAULT_HOST = '127.0.0.1';
 const MAX_BODY_BYTES = 1 << 20; // 1 MiB — webhooks are small; reject anything larger.
+const MAX_TIMER_MS = 2147483647; // Max 32-bit signed int delay accepted by Node's setTimeout.
 
 // Strict provider-name charset: lowercase letters, digits, dash, underscore. This
 // is what stops `/webhook/..%2f..%2fetc` from ever resolving to an arbitrary file.
@@ -253,6 +254,7 @@ function readRawBody(req, limit) {
 //   signLicense(payload) -> token string
 //   deliverLicense(record, token) -> void | Promise   (out-of-band; must not log token; throw, reject or time out to make the provider retry)
 //   deliveryTimeoutMs -> number (default 15000)
+//   deliveryAbandonMs -> number (default 600000; <= deliveryTimeoutMs disables the post-timeout hold)
 //   expiryFor(tier) -> ISO expiry string | null
 //   now() -> ISO string     ledgerFile -> path | null     ledger -> Map     log -> fn
 //   admin -> an admin handler (issuer/admin.js) mounted at /admin
@@ -276,12 +278,19 @@ function createIssuer(deps) {
     };
   const ledgerFile = deps.ledgerFile || null;
   const ledger = deps.ledger || new Map();
-  // Order ids whose delivery runs now; memory only, never persisted.
-  const delivering = new Set();
+  // Order ids whose delivery runs (or is held after a timeout); memory only, never persisted.
+  const delivering = new Map();
+  function release(orderId, attempt) {
+    if (delivering.get(orderId) === attempt) delivering.delete(orderId);
+  }
   const deliveryTimeoutMs =
     typeof deps.deliveryTimeoutMs === 'number' && Number.isFinite(deps.deliveryTimeoutMs) && deps.deliveryTimeoutMs > 0
       ? deps.deliveryTimeoutMs
       : 15000;
+  const deliveryAbandonMs =
+    typeof deps.deliveryAbandonMs === 'number' && Number.isFinite(deps.deliveryAbandonMs) && deps.deliveryAbandonMs > 0
+      ? deps.deliveryAbandonMs
+      : 600000;
   // Optional admin panel (issuer/admin.js) and event log (issuer/store.js).
   // Both are absent by default so the webhook router keeps working standalone.
   const admin = deps.admin || null;
@@ -297,42 +306,163 @@ function createIssuer(deps) {
     }
   }
   // Structured, secret-free logger. Only ever receives non-sensitive fields.
-  const log =
+  const rawLog =
     deps.log ||
     function (obj) {
-      try {
-        process.stdout.write(JSON.stringify(obj) + '\n');
-      } catch (e) {
-        /* ignore */
-      }
+      process.stdout.write(JSON.stringify(obj) + '\n');
     };
+  function log(obj) {
+    try {
+      rawLog(obj);
+    } catch {
+      /* ignore */
+    }
+  }
 
   loadLedgerFile(ledgerFile, ledger);
 
-  // Run deliverLicense and settle within deliveryTimeoutMs. A synchronous throw
-  // becomes a rejection; any resolved value is success. The two-argument .then
-  // also handles a rejection that arrives after the timeout won, so Node raises
-  // no unhandledRejection. The error is never logged or returned.
-  function deliverWithin(record, token) {
-    return new Promise(function (resolve, reject) {
-      const timer = setTimeout(function () {
-        reject(new Error('delivery timed out'));
-      }, deliveryTimeoutMs);
-      timer.unref();
-      Promise.resolve()
-        .then(function () {
-          return deliverLicense(record, token);
-        })
-        .then(
-          function () {
-            clearTimeout(timer);
-            resolve();
-          },
-          function (e) {
-            clearTimeout(timer);
-            reject(e);
-          },
-        );
+  function commitIssued(record, note) {
+    ledger.set(record.orderId, record);
+    try {
+      persistLedgerFile(ledgerFile, ledger);
+    } catch {
+      log({ evt: 'webhook', provider: record.provider, orderId: record.orderId, reason: 'ledger-not-persisted' });
+    }
+    recordEvent({
+      event: 'license.issued',
+      source: 'webhook',
+      provider: record.provider,
+      orderId: record.orderId,
+      email: record.email,
+      tier: record.tier,
+      note: note,
+    });
+  }
+
+  // Start deliverLicense once and return two non-rejecting promises:
+  //   result  -> 'ok' | 'failed' | 'timeout' (at deliveryTimeoutMs)
+  //   settled -> 'ok' | 'failed' (when deliverLicense itself finishes)
+  // The delivery error is never kept, logged, or rethrown.
+  function startDelivery(record, token) {
+    let resolveResult;
+    let resolveSettled;
+    const result = new Promise(function (resolve) {
+      resolveResult = resolve;
+    });
+    const settled = new Promise(function (resolve) {
+      resolveSettled = resolve;
+    });
+    let resultDone = false;
+    let settledDone = false;
+    const timer = setTimeout(function () {
+      if (!resultDone) {
+        resultDone = true;
+        resolveResult('timeout');
+      }
+    }, Math.min(deliveryTimeoutMs, MAX_TIMER_MS));
+    timer.unref();
+
+    function onOutcome(outcome) {
+      clearTimeout(timer);
+      if (!resultDone) {
+        resultDone = true;
+        resolveResult(outcome);
+      }
+      if (!settledDone) {
+        settledDone = true;
+        resolveSettled(outcome);
+      }
+    }
+
+    Promise.resolve()
+      .then(function () {
+        const tok = token;
+        token = null;
+        return deliverLicense(record, tok);
+      })
+      .then(
+        function () {
+          onOutcome('ok');
+        },
+        function () {
+          onOutcome('failed');
+        },
+      );
+
+    return { result: result, settled: settled };
+  }
+
+  function armTimeoutHold(orderId, attempt, record, d, hasHold) {
+    let abandonTimer = null;
+    if (hasHold) {
+      abandonTimer = setTimeout(
+        function () {
+          if (delivering.get(orderId) !== attempt) return;
+          release(orderId, attempt);
+          log({ evt: 'webhook', provider: record.provider, orderId: record.orderId, reason: 'delivery-abandoned' });
+          recordEvent({
+            event: 'license.delivery_abandoned',
+            provider: record.provider,
+            orderId: record.orderId,
+            tier: record.tier,
+            note: 'delivery did not finish in time; the next retry delivers again',
+          });
+        },
+        Math.min(deliveryAbandonMs - deliveryTimeoutMs, MAX_TIMER_MS),
+      );
+      abandonTimer.unref();
+    } else {
+      release(orderId, attempt);
+    }
+
+    d.settled.then(function (lateOutcome) {
+      if (abandonTimer) clearTimeout(abandonTimer);
+      try {
+        if (lateOutcome === 'ok') {
+          if (!ledger.has(orderId)) {
+            commitIssued(record, 'issued from ' + record.provider + ' after a delivery timeout');
+            log({
+              evt: 'webhook',
+              provider: record.provider,
+              orderId: record.orderId,
+              tier: record.tier,
+              issued: true,
+              reason: 'late-delivery-succeeded',
+            });
+          } else {
+            log({ evt: 'webhook', provider: record.provider, orderId: record.orderId, reason: 'late-delivery-duplicate' });
+            recordEvent({
+              event: 'license.delivery_duplicate',
+              provider: record.provider,
+              orderId: record.orderId,
+              tier: record.tier,
+              note: 'a late delivery finished after the order was delivered again',
+            });
+          }
+        } else {
+          if (ledger.has(orderId)) {
+            log({
+              evt: 'webhook',
+              provider: record.provider,
+              orderId: record.orderId,
+              reason: 'late-delivery-failed-already-issued',
+            });
+          } else {
+            log({ evt: 'webhook', provider: record.provider, orderId: record.orderId, reason: 'late-delivery-failed' });
+            recordEvent({
+              event: 'license.delivery_failed',
+              provider: record.provider,
+              orderId: record.orderId,
+              tier: record.tier,
+              note: 'delivery failed after a timeout; provider should retry',
+            });
+          }
+        }
+      } catch {
+        /* never surface an unhandled rejection from late delivery bookkeeping */
+      } finally {
+        release(orderId, attempt);
+      }
     });
   }
 
@@ -414,7 +544,7 @@ function createIssuer(deps) {
 
     // 4) Idempotency: a replay of the same orderId must NOT mint again.
     // A webhook for an order whose delivery runs now answers 503 (retryable).
-    // No await may sit between this check and delivering.add() below.
+    // No await may sit between this check and delivering.set() below.
     if (delivering.has(orderId)) {
       log({ evt: 'webhook', provider: provider, status: 503, orderId: orderId, reason: 'delivery-in-progress' });
       sendJson(res, 503, { error: 'delivery in progress' });
@@ -486,25 +616,57 @@ function createIssuer(deps) {
     }
 
     const record = { orderId: orderId, provider: provider, tier: tier, email: payload.email, issuedAt: issuedAt };
-    delivering.add(orderId);
-    let delivered = false;
+    const attempt = {};
+    delivering.set(orderId, attempt);
+    const hasHold = deliveryAbandonMs > deliveryTimeoutMs;
+    let outcome;
+    let holdArmed = false;
     try {
-      await deliverWithin(record, token);
-      delivered = true;
-      // Recorded only now: a failure before this point leaves the order open for the retry.
-      ledger.set(orderId, record);
-      try {
-        persistLedgerFile(ledgerFile, ledger);
-      } catch (e) {
-        log({ evt: 'webhook', provider: provider, orderId: orderId, reason: 'ledger-not-persisted' });
+      const d = startDelivery(record, token);
+      token = null; // drop the reference promptly.
+      outcome = await d.result;
+      if (outcome === 'timeout') {
+        armTimeoutHold(orderId, attempt, record, d, hasHold);
+        holdArmed = hasHold;
       }
-    } catch (e) {
-      /* never log e: it may carry the token */
     } finally {
-      delivering.delete(orderId);
+      token = null;
+      if (!holdArmed) {
+        release(orderId, attempt);
+      }
     }
-    token = null; // drop the reference promptly.
-    if (!delivered) {
+
+    if (outcome === 'timeout') {
+      log({ evt: 'webhook', provider: provider, status: 502, orderId: orderId, reason: 'delivery-timeout' });
+      recordEvent({
+        event: 'license.delivery_late',
+        provider: provider,
+        orderId: orderId,
+        tier: tier,
+        note: hasHold
+          ? 'delivery timed out; order held until the delivery finishes'
+          : 'delivery timed out; order released at timeout',
+      });
+      sendJson(res, 502, { error: 'delivery failed' });
+      return;
+    }
+
+    if (outcome !== 'ok') {
+      const alreadyIssued = ledger.get(orderId);
+      if (alreadyIssued) {
+        log({
+          evt: 'webhook',
+          provider: provider,
+          status: 200,
+          orderId: orderId,
+          tier: alreadyIssued.tier,
+          issued: true,
+          idempotent: true,
+          reason: 'delivery-failed-already-issued',
+        });
+        sendJson(res, 200, { issued: true, tier: alreadyIssued.tier, idempotent: true });
+        return;
+      }
       log({ evt: 'webhook', provider: provider, status: 502, orderId: orderId, reason: 'delivery-failed' });
       recordEvent({
         event: 'license.delivery_failed',
@@ -517,16 +679,27 @@ function createIssuer(deps) {
       return;
     }
 
-    log({ evt: 'webhook', provider: provider, status: 200, orderId: orderId, tier: tier, issued: true });
-    recordEvent({
-      event: 'license.issued',
-      source: 'webhook',
-      provider: provider,
-      orderId: orderId,
-      email: payload.email,
-      tier: tier,
-      note: 'issued from ' + provider,
-    });
+    if (ledger.has(orderId)) {
+      log({
+        evt: 'webhook',
+        provider: provider,
+        status: 200,
+        orderId: orderId,
+        tier: tier,
+        issued: true,
+        reason: 'late-delivery-duplicate',
+      });
+      recordEvent({
+        event: 'license.delivery_duplicate',
+        provider: provider,
+        orderId: orderId,
+        tier: tier,
+        note: 'a late delivery finished after the order was delivered again',
+      });
+    } else {
+      commitIssued(record, 'issued from ' + provider);
+      log({ evt: 'webhook', provider: provider, status: 200, orderId: orderId, tier: tier, issued: true });
+    }
     sendJson(res, 200, { issued: true, tier: tier });
   }
 

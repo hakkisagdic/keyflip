@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import http from 'http';
+import os from 'os';
 import path from 'path';
 import cp from 'child_process';
 import crypto from 'crypto';
@@ -12,6 +13,7 @@ import { makeCtx } from './helpers.js';
 import * as config from '../src/config.js';
 import * as convindex from '../src/convindex.js';
 import * as profiles from '../src/profiles.js';
+import { convReportText } from '../src/cli.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -509,6 +511,235 @@ test('embed batches retry a flaky endpoint instead of failing the run', async fu
   assert.ok(counters.calls >= 2, 'the endpoint was retried, calls=' + counters.calls);
   const st = convindex.status(ctx);
   assert.ok(st.vectorChunks > 0, 'vectors were written');
+});
+
+// `count` one-message conversations. `failWith` gets the number of the distinct source being sent, or 'probe' for any
+// other request, and returns the error message it fails with (null = it embeds). `options` go to the embedding build.
+async function embedMany(count, failWith, prepare, options) {
+  const ctx = ctxFor();
+  for (let n = 1; n <= count; n++) {
+    writeClaude(ctx, 'src-' + n, [
+      { type: 'user', message: { role: 'user', content: 'Made-up conversation text number ' + n + '.' } },
+    ]);
+  }
+  if (prepare) {
+    await convindex.build(ctx, {});
+    prepare(ctx);
+  }
+  const order = [];
+  const probes = [];
+  let calls = 0;
+  const report = await convindex.build(ctx, {
+    ...options,
+    embed: true,
+    sleep: async () => {},
+    post: async function (_url, body) {
+      calls++;
+      const key = body.input.join('\n');
+      const isProbe = !key.includes('Made-up conversation text number');
+      if (isProbe) probes.push(body);
+      else if (!order.includes(key)) order.push(key);
+      const message = failWith(isProbe ? 'probe' : order.indexOf(key) + 1);
+      if (message) throw new Error(message);
+      return { model: body.model, embeddings: body.input.map(() => Array(8).fill(0.5)) };
+    },
+  });
+  return { ctx: ctx, report: report, calls: calls, tried: order.length, probes: probes };
+}
+
+test('FAB-5248: three bad sources in a row and a healthy probe: they are skipped and recorded, the rest embeds', async function () {
+  const { ctx, report, tried, probes } = await embedMany(5, (n) =>
+    n <= 3 ? 'embed endpoint returned http 500' : null,
+  );
+  assert.strictEqual(tried, 5, 'the sources behind the three bad ones are reached');
+  assert.strictEqual(probes.length, 1);
+  assert.strictEqual(probes[0].input.length, 1, 'one fixed sentence');
+  assert.strictEqual(report.embedded, 2);
+  assert.strictEqual(report.ok, false);
+  assert.strictEqual(report.embedding.errors, 3);
+  assert.strictEqual(report.embedding.stoppedOnErrors, undefined);
+  assert.strictEqual(report.embedding.skipped.length, 3);
+  const sources = readManifest(ctx).sources;
+  for (const row of report.embedding.skipped) {
+    assert.deepStrictEqual(Object.keys(row).sort(), ['chunks', 'id'], 'id and chunk count only, no text');
+    assert.strictEqual(row.chunks, sources[row.id].chunks);
+    assert.ok(!sources[row.id].vec, 'a skipped source stays pending');
+  }
+  assert.strictEqual(new Set(report.embedding.skipped.map((row) => row.id)).size, 3);
+  const line = convReportText(ctx, Object.assign({ ms: 1 }, report));
+  assert.match(line, /2 conversation\(s\) embedded · 3 skipped · last error: embed endpoint returned http 500/);
+  assert.doesNotMatch(line, /Vectors failed/);
+});
+
+test('FAB-5248: an endpoint that fails every request stops the run after three sources and one probe', async function () {
+  for (const message of [
+    'embed endpoint returned http 404',
+    'embed endpoint unreachable (ECONNREFUSED)',
+    'embed endpoint timed out',
+  ]) {
+    const { ctx, report, calls, tried, probes } = await embedMany(5, () => message);
+    assert.strictEqual(tried, 3, message);
+    assert.strictEqual(probes.length, 1, message);
+    assert.strictEqual(calls, 10, '3 sources x 3 attempts and the probe');
+    assert.strictEqual(report.ok, false);
+    assert.strictEqual(report.embedding.stoppedOnErrors, true);
+    assert.strictEqual(report.embedding.skipped, undefined, 'the sources are not to blame');
+    assert.match(convReportText(ctx, Object.assign({ ms: 1 }, report)), /Vectors failed: embed endpoint/);
+  }
+});
+
+test('FAB-5248: every further three failures in a row get their own probe, and a later outage still stops the run', async function () {
+  let probe = 0;
+  const { ctx, report, tried, probes } = await embedMany(9, (n) => {
+    if (n === 'probe') return ++probe === 1 ? null : 'embed endpoint returned http 503';
+    return n === 4 ? null : 'embed endpoint returned http 500';
+  });
+  assert.strictEqual(tried, 7);
+  assert.strictEqual(probes.length, 2);
+  assert.strictEqual(report.embedded, 1);
+  assert.strictEqual(report.embedding.skipped.length, 3, 'only the sources before the healthy probe');
+  assert.strictEqual(report.embedding.stoppedOnErrors, true);
+  assert.match(
+    convReportText(ctx, Object.assign({ ms: 1 }, report)),
+    /1 conversation\(s\) embedded · 3 skipped · stopped: embed endpoint returned http 500/,
+  );
+});
+
+test('FAB-5248: one or two bad sources are recorded without a probe', async function () {
+  const { report, probes } = await embedMany(5, (n) =>
+    n === 1 || n === 5 ? 'embed endpoint returned http 500' : null,
+  );
+  assert.strictEqual(probes.length, 0);
+  assert.strictEqual(report.embedded, 3);
+  assert.strictEqual(report.embedding.skipped.length, 2);
+});
+
+// `bad` sources in a row answer http 500, with one good source in front. A hold file appears during the last request of
+// the last bad one (three requests per source), or never.
+async function failThenPause(bad, atEnd, pause) {
+  const hold = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-hold-')), 'hold');
+  let sent = 0;
+  const run = await embedMany(
+    bad + (atEnd ? 1 : 3),
+    (n) => {
+      if (n === 'probe' || n === 1 || n > bad + 1) return null;
+      if (++sent === bad * 3 && pause) fs.writeFileSync(hold, '');
+      return 'embed endpoint returned http 500';
+    },
+    null,
+    { holdFiles: [hold] },
+  );
+  return { ...run, count: bad + (atEnd ? 1 : 3) };
+}
+
+for (const bad of [1, 2, 3]) {
+  for (const atEnd of [false, true]) {
+    for (const pause of [false, true]) {
+      const where = atEnd ? 'at the end of the list' : 'in the middle of the list';
+      test(`FAB-5248: ${bad} failed ${where}, ${pause ? 'then a pause: none is skipped, all stay pending' : 'no pause: skipped and recorded'}`, async function () {
+        const { report, tried, probes, count } = await failThenPause(bad, atEnd, pause);
+        const e = report.embedding;
+        assert.strictEqual(e.errors, bad);
+        assert.strictEqual(e.stoppedOnErrors, undefined);
+        assert.strictEqual(!!e.paused, pause);
+        assert.strictEqual(!!e.holdFile, pause, 'a pause names its hold file');
+        assert.strictEqual(e.skipped ? e.skipped.length : 0, pause ? 0 : bad);
+        assert.strictEqual(probes.length, !pause && bad === 3 ? 1 : 0);
+        assert.strictEqual(tried, pause ? bad + 1 : count, 'a pause ends the run, a failure does not');
+        assert.strictEqual(report.embedded, pause ? 1 : count - bad);
+        assert.strictEqual(e.remainingSources, count - report.embedded);
+      });
+    }
+  }
+}
+
+test('FAB-5248: one failure and a pause inside the next source: the failed source stays pending, not skipped', async function () {
+  const hold = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-hold-')), 'hold');
+  let sent = 0;
+  const { report, calls, tried } = await embedMany(
+    5,
+    () => {
+      if (++sent === 4) fs.writeFileSync(hold, '');
+      return 'embed endpoint returned http 500';
+    },
+    null,
+    { holdFiles: [hold] },
+  );
+  assert.strictEqual(tried, 2);
+  assert.strictEqual(calls, 4, 'no request after the pause');
+  assert.strictEqual(report.embedding.errors, 1);
+  assert.strictEqual(report.embedding.paused, true);
+  assert.strictEqual(report.embedding.skipped, undefined);
+  assert.strictEqual(report.embedding.remainingSources, 5);
+});
+
+test('FAB-5248: a pause during a last source that needs no request: the failed source before it stays pending', async function () {
+  const hold = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-hold-')), 'hold');
+  const { report, calls } = await embedMany(
+    2,
+    () => 'embed endpoint returned http 500',
+    (ctx) => {
+      // The last source has all its vectors in a partial file, so it is finished without a request.
+      const sources = readManifest(ctx).sources;
+      const id = Object.keys(sources).pop();
+      const space = convindex.buildSpaceOf(ctx).hash;
+      const hashes = sources[id].chunkHashes;
+      fs.mkdirSync(convindex.spacePartialDir(ctx, space), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(convindex.spacePartialVectorPath(ctx, space, id), Buffer.alloc(hashes.length * 8 * 4, 1));
+      fs.writeFileSync(convindex.spacePartialMetaPath(ctx, space, id), JSON.stringify({ dim: 8, hashes: hashes }));
+    },
+    {
+      holdFiles: [hold],
+      onProgress: (p) => {
+        if (p.phase === 'embed' && p.done === p.total) fs.writeFileSync(hold, '');
+      },
+    },
+  );
+  assert.strictEqual(calls, 3, 'only the failed source was sent');
+  assert.strictEqual(report.embedded, 1);
+  assert.strictEqual(report.embedding.paused, true);
+  assert.strictEqual(report.embedding.skipped, undefined);
+  assert.strictEqual(report.embedding.remainingSources, 1);
+});
+
+test('FAB-5248: one failure and then the time limit: the failed source stays pending, not skipped', async function () {
+  let now = 1_700_000_000_000;
+  let sent = 0;
+  const { report, tried } = await embedMany(
+    5,
+    () => {
+      if (++sent === 3) now += 61_000;
+      return 'embed endpoint returned http 500';
+    },
+    null,
+    { maxRunMinutes: 1, clock: () => now },
+  );
+  assert.strictEqual(tried, 1);
+  assert.strictEqual(report.stopped.reason, 'time');
+  assert.strictEqual(report.embedding.errors, 1);
+  assert.strictEqual(report.embedding.skipped, undefined);
+  assert.strictEqual(report.embedding.remainingSources, 5);
+});
+
+test('FAB-5248: a local write error stops the run after three sources, without a probe', async function () {
+  const { report, calls, tried, probes } = await embedMany(
+    5,
+    () => null,
+    (ctx) => {
+      // A folder in the place of each vector file: every write of a vector file fails.
+      for (const id of Object.keys(readManifest(ctx).sources)) {
+        fs.mkdirSync(path.join(convindex.vectorPath(ctx, id), 'x'), { recursive: true });
+      }
+    },
+  );
+  assert.strictEqual(tried, 3);
+  assert.strictEqual(calls, 3);
+  assert.strictEqual(probes.length, 0);
+  assert.strictEqual(report.ok, false);
+  assert.strictEqual(report.embedded, 0);
+  assert.strictEqual(report.embedding.errors, 3);
+  assert.strictEqual(report.embedding.stoppedOnErrors, true);
+  assert.strictEqual(report.embedding.skipped, undefined);
 });
 
 test('a source that keeps failing is skipped, the rest still embed', async function () {

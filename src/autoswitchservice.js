@@ -670,6 +670,24 @@ function plistArgs(text) {
     return xmlUnesc(s.replace(/<\/?string>/g, ''));
   });
 }
+// Copy an existing plist to `<plist>.bak.<ts>` (or `.<seq>` on same-millisecond collision)
+// exclusively so an earlier backup is never overwritten. Returns the backup path, or null when no
+// plist existed.
+function backupPlist(plistFile, nowMs) {
+  if (!fs.existsSync(plistFile)) return null;
+  const ts = nowMs !== undefined && nowMs !== null ? nowMs : Date.now();
+  const base = plistFile + '.bak.' + ts;
+  for (let seq = 0; ; seq += 1) {
+    const candidate = seq === 0 ? base : base + '.' + seq;
+    try {
+      fs.copyFileSync(plistFile, candidate, fs.constants.COPYFILE_EXCL);
+      return candidate;
+    } catch (e) {
+      if (e && e.code === 'EEXIST') continue;
+      throw e;
+    }
+  }
+}
 function installLaunchd(opts) {
   opts = opts || {};
   const runner = opts.run || run;
@@ -712,9 +730,11 @@ function installLaunchd(opts) {
       : function (plistFile, content) {
           fs.writeFileSync(plistFile, content);
         };
+  let backupPath;
   try {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.mkdirSync(path.dirname(logPath(opts.home)), { recursive: true });
+    backupPath = backupPlist(p, opts.nowMs);
     writePlist(p, buildPlist(Object.assign({}, cmdOpts, { command: c })));
   } catch (e) {
     return { ok: false, reason: 'write-failed', detail: e.message };
@@ -724,6 +744,7 @@ function installLaunchd(opts) {
   return {
     ok: !r || r.code === 0,
     path: p,
+    backupPath: backupPath || undefined,
     intervalSec: intervalSec(opts),
     log: logPath(opts.home),
     exec: c.exec,

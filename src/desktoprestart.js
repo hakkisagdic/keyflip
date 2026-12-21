@@ -1034,6 +1034,83 @@ function mapAgentOutcome(out, rec) {
   return { state: 'apply-failed', reason: out.reason || out.result };
 }
 
+// Wrap the switch gate so a running keyflip Claude instance always holds the quit after the gate
+// says clear (and also when no gate is configured), without calling recordQuit or polluting the
+// underlying gate's critical-wait timer. Keeping startedAt with rechecked: false on instance wait
+// lets desktopflow recheck the turn edge once the instance ends.
+function wrapGateWithInstanceCheck(baseGate, runningInstances, fallbackNowMs) {
+  return {
+    tick: async function (c, meta, state, tickOpts) {
+      let baseStateInput = state;
+      if (state && state.instanceWait) {
+        baseStateInput = Object.assign({}, state);
+        delete baseStateInput.instanceWait;
+        delete baseStateInput.rechecked;
+        baseStateInput.startedAt = typeof state.baseStartedAt === 'number' ? state.baseStartedAt : null;
+        delete baseStateInput.baseStartedAt;
+      }
+      let g = null;
+      if (baseGate) {
+        g = await baseGate.tick(c, meta, baseStateInput, tickOpts);
+        if (g && (g.state === 'wait' || g.state === 'timeout')) return g;
+      }
+      const prevGate =
+        g && g.gate && typeof g.gate === 'object'
+          ? g.gate
+          : { startedAt: null, seen: [], owners: [], blocking: [], waitedMs: 0 };
+      const instances = runningInstances();
+      if (Array.isArray(instances) && instances.length) {
+        const tickNow = tickOpts && typeof tickOpts.nowMs === 'number' ? tickOpts.nowMs : fallbackNowMs;
+        const baseStartedAt = typeof prevGate.startedAt === 'number' ? prevGate.startedAt : null;
+        const waitStartedAt =
+          baseStartedAt !== null
+            ? baseStartedAt
+            : state && typeof state.startedAt === 'number'
+              ? state.startedAt
+              : tickNow;
+        return {
+          state: 'wait',
+          reason: 'a keyflip Claude instance is running (pid ' + instances.join(', ') + ')',
+          gate: Object.assign({}, prevGate, {
+            startedAt: waitStartedAt,
+            baseStartedAt: baseStartedAt,
+            blocking: [],
+            rechecked: false,
+            instanceWait: true,
+          }),
+          check: g ? g.check : null,
+        };
+      }
+      if (baseGate) return g && g.gate ? g : Object.assign({ gate: prevGate }, g);
+      return { state: 'clear', check: null, gate: prevGate };
+    },
+    recordQuit: function (c, meta, atRisk, opts) {
+      if (baseGate && typeof baseGate.recordQuit === 'function') {
+        return baseGate.recordQuit(c, meta, atRisk, opts);
+      }
+      return null;
+    },
+    mergeOwners: function (a, b) {
+      if (baseGate && typeof baseGate.mergeOwners === 'function') {
+        return baseGate.mergeOwners(a, b);
+      }
+      return Array.isArray(a) ? a : [];
+    },
+    cutOwners: function (check) {
+      if (baseGate && typeof baseGate.cutOwners === 'function') {
+        return baseGate.cutOwners(check);
+      }
+      return [];
+    },
+    wake: function (c, meta, owners, opts) {
+      if (baseGate && typeof baseGate.wake === 'function') {
+        return baseGate.wake(c, meta, owners, opts);
+      }
+      return null;
+    },
+  };
+}
+
 async function processPendingAgent(ctx, deps) {
   deps = deps || {};
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
@@ -1058,6 +1135,13 @@ async function processPendingAgent(ctx, deps) {
   const procs = function () {
     if (deps.isRunning || testMode()) return null;
     return desktopProcesses(ctx, deps.run);
+  };
+  // Running keyflip Claude instance PIDs, or null when the process list could not be read.
+  // An unreadable process list keeps today's answer and does not hold the flow.
+  const runningInstances = function () {
+    if (typeof deps.runningInstances === 'function') return deps.runningInstances(ctx);
+    const pv = procs();
+    return pv && Array.isArray(pv.instances) ? pv.instances : null;
   };
   const isRunning =
     deps.isRunning ||
@@ -1122,13 +1206,13 @@ async function processPendingAgent(ctx, deps) {
       }
       return { state: 'disabled', pending: rec };
     }
-    const pv = procs();
-    if (pv && pv.instances.length) {
+    const instances = runningInstances();
+    if (Array.isArray(instances) && instances.length) {
       return deferredOut(
         ctx,
         {
           state: 'deferred',
-          reason: 'a keyflip Claude instance is running (pid ' + pv.instances.join(', ') + ')',
+          reason: 'a keyflip Claude instance is running (pid ' + instances.join(', ') + ')',
           pending: rec,
         },
         now,
@@ -1167,6 +1251,7 @@ async function processPendingAgent(ctx, deps) {
   const exhausted = !!(acctAction && acctAction.exhausted);
   const exhaustedGraceMinutes = exhaustedGraceMinutesOf(ctx, deps);
 
+  const baseGate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
   let appliedFakeTarget = null;
   const flowOpts = {
     target: target,
@@ -1198,7 +1283,7 @@ async function processPendingAgent(ctx, deps) {
           ? _desktopresume.createResumeSeam({ ui: ui, notify: notify, target: target })
           : undefined,
     decide: deps.decide,
-    gate: deps.gate,
+    gate: wrapGateWithInstanceCheck(baseGate, runningInstances, now),
     gateDeps: deps.gateDeps,
     criticalWaitSeconds: deps.criticalWaitSeconds,
     isIgnoredSession: function (s) {
