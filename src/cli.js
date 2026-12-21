@@ -138,6 +138,7 @@ import * as _qr from './qr.js';
 import * as _lan from './lantransfer.js';
 import { makeCmdFleet } from './cmd/fleet.js';
 import { makeCmdConvWrites, CONV_WRITES_USAGE } from './cmd/convwrites.js';
+import { makeCmdConvWhy, CONV_WHY_USAGE } from './cmd/convwhy.js';
 import { makeCmdRetention } from './cmd/retention.js';
 import * as _relayserver from './relayserver.js';
 import * as _rt from './relaytransfer.js';
@@ -262,6 +263,8 @@ const VCS_CONV_SUBS = new Set([
   'verify',
   'writes',
   'file',
+  'why',
+  'score',
 ]);
 const VCS_CONTEXT_SUBS = new Set(['init', 'status', 'show', 'decision', 'task', 'sync']);
 const VCS_GROUP_SUBS = new Set(['list', 'members', 'tag', 'untag']);
@@ -10701,6 +10704,7 @@ const CONV_USAGE = [
   '       keyflip conv capabilities | status',
   '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps when not',
   CONV_WRITES_USAGE,
+  CONV_WHY_USAGE,
 ].join('\n');
 const CONV_SUBS = [
   'list',
@@ -11860,6 +11864,15 @@ const cmdConvWrites = makeCmdConvWrites({
   positionals,
   print,
 });
+const cmdConvWhy = makeCmdConvWhy({
+  fail,
+  flagVal,
+  getJsonMode: () => JSON_MODE,
+  getStyle: () => style,
+  jsonOut,
+  positionals,
+  print,
+});
 // `keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]` (FAB-2914 D4): per app, what was discovered and how much of it
 // the index (and its raw layer) holds; per conversation, the gaps. Ids and counts only, never text. Exit 1 on a gap.
 const VERIFY_GAP_LIST = 40;
@@ -11930,6 +11943,7 @@ async function cmdConv(ctx, rest) {
     return print(CONV_USAGE);
   }
   if (rest[0] === 'writes' || rest[0] === 'file') return cmdConvWrites(ctx, rest);
+  if (rest[0] === 'why' || rest[0] === 'score') return cmdConvWhy(ctx, rest);
   const first = rest[0];
   const sub = CONV_SUBS.indexOf(first) !== -1 ? first : 'list';
   const args = CONV_SUBS.indexOf(first) !== -1 ? rest.slice(1) : rest;

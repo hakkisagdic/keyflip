@@ -1056,6 +1056,7 @@ keyflip conv transfer a7dc93d0 --to codex         # başka bir yapay zekâ arac�
 keyflip conv index --writes                       # dosya yazan araç çağrılarının maskelenmiş girdilerini de tut (Write, Edit, heredoc)
 keyflip conv writes search "MAVIKEDI-4711"        # bir ajan bu metni hangi dosyaya, ne zaman yazdı
 keyflip conv writes paths                         # ajanların yazdığı her dosya, yazım sayısıyla
+keyflip conv why HEAD --score                     # bu commit'in içeriğini hangi sohbetler yazdı; --score her oturumu puanlar
 keyflip conv file ./notes.md --history            # o dosyanın kayıtlı tüm yazımları, zaman sırasıyla
 keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyayı o ana göre yeniden kur
 ```
@@ -1184,6 +1185,13 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   reddeder. Dosya metni yalnızca stdout'a, karar ise stderr'e gider. Sırlar depoda ve çıkışta bir kez daha
   maskelenir. MCP tarafında salt-okunur `keyflip_conv_writes` (`action` = `search` veya `paths`) yolu, zamanı,
   oturum kimliğini, aracı ve en çok 400 karakterlik bir kesiti döndürür; tam gövdeyi asla.
+- **Bunu kim yazdı: `conv why <dosya|commit>` ve `conv score <id>`.** `conv why`, aynı depodan ve git'in kendi
+  zamanlarından, bir dosyayı ya da bir commit'in dosyalarını (önceki commit'leri ile bu commit arasında) yazan
+  oturumları söyler; kayıtlı hiçbir oturumun yazmadığı dosyalar da listelenir. Yalnız amend'e ya da silinmiş bir
+  worktree'ye uyan yazımda `confidence` `low` olur. Puan (0-100): `0.4 × (1 − başarısız / tüm araç çağrıları) +
+  0.3 × önbellekten gelen / tüm girdi token'ları + 0.3 × 1000 çıktı token'ı başına yazılan satır (50'de tam)`,
+  yalnız ölçülebilen parçalarla; oturumları karşılaştırır, işin doğruluğunu yargılamaz. Ev dizini `~` görünür,
+  e-postalar maskelenir. MCP: salt-okunur `keyflip_conv_why`.
 - **Küfür filtresi (`conv.profanityFilter`, varsayılan `on`).** Sohbet parçaları, başlıklar ve
   embedding vektörleri yazılmadan önce `keyflip`, Türkçe ve İngilizce küfürleri yerel olarak `[…]`
   ile maskeler; böylece RAG blokları (`keyflip conv context`) ve vektörler temiz kalır, diskteki

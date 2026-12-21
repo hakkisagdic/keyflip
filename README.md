@@ -1020,6 +1020,7 @@ keyflip conv transfer a7dc93d0 --to codex         # a handoff bundle for another
 keyflip conv index --writes                       # also keep the masked inputs of file-writing tool calls (Write, Edit, heredocs)
 keyflip conv writes search "MAVIKEDI-4711"        # which file did an agent write that text into, and when
 keyflip conv writes paths                         # every file an agent wrote, with its write count
+keyflip conv why HEAD --score                     # which conversations wrote what this commit contains; --score rates each session
 keyflip conv file ./notes.md --history            # every recorded write of that file, in time order
 keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuild it as of a moment
 ```
@@ -1144,6 +1145,13 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   the verdict goes to stderr. Secrets are masked in the store and once more on the way out. Over MCP,
   read-only `keyflip_conv_writes` (`action` = `search` or `paths`) returns path, time, session id, tool and an
   excerpt of at most 400 characters, never a full body.
+- **Who wrote this: `conv why <file|commit>` and `conv score <id>`.** From the same store and git's own times,
+  `conv why` names the sessions that wrote a file, or that wrote a commit's files between their previous commit
+  and this one; files no recorded session wrote are listed too. `confidence` is `low` for a write that only fits
+  an amend or a removed worktree. The score (0-100) is `0.4 × (1 − failed / all tool calls) + 0.3 × cached / all
+  prompt tokens + 0.3 × lines written per 1000 output tokens (full at 50)`, over the parts that can be measured;
+  it compares sessions, it does not judge the work. Home folders read `~` and e-mails are redacted. MCP:
+  read-only `keyflip_conv_why`.
 - **Profanity filter (`conv.profanityFilter`, default `on`).** Before conversation chunks, titles, and
   embeddings are written, `keyflip` replaces Turkish and English profanity locally with `[…]` so RAG
   blocks (`keyflip conv context`) and vectors stay clean without touching your original transcripts on

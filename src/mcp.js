@@ -120,6 +120,7 @@ import * as _secretmask from './secretscan.js';
 import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
 import * as _convwrites from './convwrites.js';
+import * as _convwhy from './convwhy.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
 import * as _convmask from './convmask.js';
@@ -2400,6 +2401,27 @@ const TOOLS = [
           };
         }),
       };
+    },
+  },
+  {
+    name: 'keyflip_conv_why',
+    title: 'Which conversations wrote a file or a commit',
+    description:
+      'Which Claude Code sessions (and their sub-agents) wrote a file, or wrote what a git commit contains, from the recorded writes and git times, never from words in a chat. `target` is a file path or a commit (hash, branch, HEAD~2); `cwd` is the repository. Per session: id, title, number of writes, first/last time, for a commit its files, and confidence (`low` = only a write between the author and the commit time, or the same relative path in a folder git does not know). `unexplained` lists the files of the commit that no recorded session wrote. `score:true` adds a 0-100 efficiency score per session (failed tool calls, prompt-cache share, lines per output token): a comparison, not a judgement of the work. Home folders and e-mails are masked. Needs the write index (`keyflip conv index --writes`). Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'A file path or a commit.' },
+        cwd: { type: 'string', description: 'The repository folder (default: where the server runs).' },
+        score: { type: 'boolean', description: 'Also score each session; reads its whole transcript.' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Default 10.' },
+      },
+      required: ['target'],
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      return _convwhy.why(ctx, args.target, { cwd: args.cwd, score: args.score === true, limit: args.limit });
     },
   },
   {
