@@ -205,3 +205,65 @@ test(
     assert.notStrictEqual(left[0], first);
   },
 );
+
+// FAB-3513: the hold on a saved login that gave no agy reading after a switch.
+test('FAB-3513: markLoginFailed / loginFailed hold a capture for 24 hours or until it is captured again', async function () {
+  const ctx = makeCtx();
+  const T = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const tokB = JSON.stringify({ email: 'b@example.com', access_token: 'tok-FAKE-b' });
+  const kc = fakeKeychain(tokB);
+  await antigravity.capture(ctx, 'acct-b', { keychain: kc.adapter });
+  const dir = path.join(ctx.configDir, 'surfaces', 'antigravity', 'acct-b');
+  const holdFile = path.join(dir, 'login-failed.json');
+
+  assert.strictEqual(antigravity.loginFailed(ctx, 'acct-b', T), null);
+  assert.strictEqual(antigravity.markLoginFailed(ctx, 'acct-b', T), true);
+  assert.strictEqual(fs.statSync(holdFile).mode & 0o777, 0o600);
+  const raw = fs.readFileSync(holdFile, 'utf8');
+  assert.ok(raw.indexOf('tok-FAKE') === -1, 'no token text in the hold file');
+  assert.ok(raw.indexOf('b@example.com') === -1, 'no e-mail in the hold file');
+
+  const lf = antigravity.loginFailed(ctx, 'acct-b', T + 1000);
+  assert.ok(lf);
+  assert.strictEqual(lf.at, new Date(T).toISOString());
+  assert.strictEqual(antigravity.loginFailed(ctx, 'acct-b', T + antigravity.LOGIN_FAILED_HOLD_MS), null);
+  assert.strictEqual(antigravity.loginFailed(ctx, 'acct-b', T - 1000), null, 'a hold from the future is not trusted');
+
+  // a capture of another token ends it
+  kc.state.current = JSON.stringify({ email: 'b@example.com', access_token: 'tok-FAKE-b2' });
+  await antigravity.capture(ctx, 'acct-b', { keychain: kc.adapter });
+  assert.strictEqual(antigravity.loginFailed(ctx, 'acct-b', T + 1000), null);
+
+  // a capture of the SAME token ends it too: the person said this login works
+  assert.strictEqual(antigravity.markLoginFailed(ctx, 'acct-b', T), true);
+  assert.ok(antigravity.loginFailed(ctx, 'acct-b', T + 1000));
+  await antigravity.capture(ctx, 'acct-b', { keychain: kc.adapter });
+  assert.strictEqual(antigravity.loginFailed(ctx, 'acct-b', T + 1000), null);
+  assert.strictEqual(fs.existsSync(holdFile), false);
+
+  // a token changed by a save-back ends it
+  assert.strictEqual(antigravity.markLoginFailed(ctx, 'acct-b', T), true);
+  fs.writeFileSync(
+    path.join(dir, 'token.json'),
+    JSON.stringify({ email: 'b@example.com', access_token: 'tok-FAKE-b3' }),
+  );
+  assert.strictEqual(antigravity.loginFailed(ctx, 'acct-b', T + 1000), null);
+
+  // corrupt or partial hold files, a missing token: null, never a throw
+  for (const bad of ['{', '', 'null', '[]', '{"at":"x","tokenSha256":"y"}', '{"at":"2026-01-01T12:00:00.000Z"}']) {
+    fs.writeFileSync(holdFile, bad);
+    assert.strictEqual(antigravity.loginFailed(ctx, 'acct-b', T + 1000), null, 'hold ' + JSON.stringify(bad));
+  }
+  assert.strictEqual(antigravity.markLoginFailed(ctx, 'acct-b', T), true);
+  fs.unlinkSync(path.join(dir, 'token.json'));
+  assert.strictEqual(antigravity.loginFailed(ctx, 'acct-b', T + 1000), null);
+  assert.strictEqual(antigravity.markLoginFailed(ctx, 'acct-b', T), false);
+
+  // an empty token: nothing to hold
+  fs.writeFileSync(path.join(dir, 'token.json'), '  \n');
+  assert.strictEqual(antigravity.markLoginFailed(ctx, 'acct-b', T), false);
+
+  // an invalid name never throws from the reader
+  assert.strictEqual(antigravity.loginFailed(ctx, '../x', T), null);
+  assert.strictEqual(antigravity.loginFailed(ctx, '.old', T), null);
+});

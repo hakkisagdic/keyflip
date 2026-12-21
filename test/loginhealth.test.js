@@ -676,3 +676,50 @@ test('health reports Copilot CLI account when signed in, and logged-out when mis
   assert.strictEqual(rNoUser.needsHumanWithin72h, true);
   assert.strictEqual(rNoUser.next, 'copilot login');
 });
+
+// FAB-3513: an agy capture held back after a failed post-switch reading needs a person.
+test('health marks an agy capture whose login failed after a switch as needs-human', async function () {
+  const ctx = clockCtx({ appDataDir: undefined });
+  const caps = function () {
+    return [{ tool: 'antigravity', slug: 'acct-b', email: 'b@example.com', surfaces: ['cli'] }];
+  };
+  const held = await loginhealth.collect(
+    ctx,
+    quietProbes({
+      antigravityCaptures: caps,
+      antigravityLoginFailed: function () {
+        return { at: '2026-01-01T12:00:00.000Z', reason: 'x' };
+      },
+    }),
+  );
+  const r = held.rows.find((x) => x.provider === 'antigravity' && x.account === 'acct-b');
+  assert.strictEqual(r.status, 'needs-human');
+  assert.strictEqual(r.needsHumanWithin72h, true);
+  assert.strictEqual(r.renewal, 'human');
+  assert.strictEqual(r.next, 'sign in to Antigravity as b@example.com, then: keyflip antigravity capture acct-b');
+  assert.match(r.reason, /no agy reading after a switch at 2026-01-01T12:00:00.000Z/);
+
+  const plain = await loginhealth.collect(ctx, quietProbes({ antigravityCaptures: caps }));
+  const none = await loginhealth.collect(
+    ctx,
+    quietProbes({
+      antigravityCaptures: caps,
+      antigravityLoginFailed: function () {
+        return null;
+      },
+    }),
+  );
+  const throws = await loginhealth.collect(
+    ctx,
+    quietProbes({
+      antigravityCaptures: caps,
+      antigravityLoginFailed: function () {
+        throw new Error('disk');
+      },
+    }),
+  );
+  const pick = (h) => h.rows.find((x) => x.provider === 'antigravity' && x.account === 'acct-b');
+  assert.deepStrictEqual(pick(none), pick(plain));
+  assert.deepStrictEqual(pick(throws), pick(plain));
+  assert.notStrictEqual(pick(plain).status, 'needs-human');
+});

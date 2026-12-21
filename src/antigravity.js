@@ -9,6 +9,7 @@
 //
 // Secrets live in 0600 files under <configDir>/surfaces/antigravity/<slug>/
 // (already git-ignored by the state repo); meta.json is secret-free.
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { run as defaultRun } from './exec.js';
@@ -202,6 +203,63 @@ async function liveSlug(ctx, opts) {
   return hit ? hit.slug : null;
 }
 
+// A saved login that gave no agy reading right after a switch is held back for 24 hours, or until its token.json
+// changes (a new capture or a save-back), so the background loops do not write a dead login into the live slot
+// on every check. The hold file sits next to the token (0600) and holds only a sha256 of it, never the token.
+const LOGIN_FAILED_HOLD_MS = 24 * 3600 * 1000;
+
+function loginFailedPath(ctx, slug) {
+  return path.join(captureDir(ctx, slug), 'login-failed.json');
+}
+
+function tokenHash(token) {
+  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+// Mark a capture's saved login as failed. True when the hold was written; false when there is no saved token.
+// A write error throws: the caller decides how to report it.
+function markLoginFailed(ctx, slug, nowMs) {
+  const at = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  let token;
+  try {
+    token = fs.readFileSync(tokenPathOf(ctx, slug), 'utf8').trim();
+  } catch (e) {
+    if (e && /** @type {any} */ (e).code === 'EBADSLUG') throw e;
+    return false;
+  }
+  if (!token) return false;
+  atomicWrite(
+    loginFailedPath(ctx, slug),
+    JSON.stringify({
+      at: new Date(at).toISOString(),
+      reason: 'no agy reading after the switch',
+      tokenSha256: tokenHash(token),
+    }) + '\n',
+    0o600,
+  );
+  return true;
+}
+
+// The live hold of a capture ({ at, reason }), or null: no hold, an expired one, a token that changed since, a
+// corrupt file, a missing token or an invalid name. Never throws.
+function loginFailed(ctx, slug, nowMs) {
+  const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  try {
+    const raw = JSON.parse(fs.readFileSync(loginFailedPath(ctx, slug), 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (typeof raw.at !== 'string' || typeof raw.tokenSha256 !== 'string') return null;
+    const token = fs.readFileSync(tokenPathOf(ctx, slug), 'utf8').trim();
+    if (!token || tokenHash(token) !== raw.tokenSha256) return null;
+    const atMs = Date.parse(raw.at);
+    if (!Number.isFinite(atMs)) return null;
+    const age = now - atMs;
+    if (age < 0 || age >= LOGIN_FAILED_HOLD_MS) return null;
+    return { at: raw.at, reason: typeof raw.reason === 'string' ? raw.reason : 'no agy reading after the switch' };
+  } catch (e) {
+    return null;
+  }
+}
+
 // Capture the current Antigravity login into a slug directory.
 // Writes meta.json (public) and token.json (secret, 0600).
 async function capture(ctx, slug, opts) {
@@ -251,6 +309,8 @@ async function capture(ctx, slug, opts) {
 
   writeJsonStable(path.join(dir, 'meta.json'), meta);
   atomicWrite(path.join(dir, 'token.json'), tokenResult.token, 0o600);
+  // A fresh capture is a person saying "this login works": it ends a hold even when the bytes are the same.
+  fs.rmSync(loginFailedPath(ctx, slug), { force: true });
   writeActive(ctx, slug, nowIso);
 
   return {
@@ -423,6 +483,9 @@ export {
   liveSlug,
   decodeBlob,
   writeLastUsage,
+  markLoginFailed,
+  loginFailed,
+  LOGIN_FAILED_HOLD_MS,
   readKeychainToken,
   writeKeychainToken,
   deleteKeychainToken,
