@@ -39,6 +39,9 @@ const __dirname = path.dirname(__filename);
 const DEFAULT_PORT = 8787;
 const MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 3600 * 1000;
+// How long an answer that a virtual key asked for is still waited for, and then read, after its client hung up.
+// Long enough for a long unstreamed answer: the provider bills that one whether anybody reads it or not.
+const GONE_MS = 10 * 60 * 1000;
 const UNCAP_COOLDOWN_KINDS = new Set(['auth', 'billing']);
 const RELEASE_PARK_KINDS = new Set(['quota', 'throttled']);
 const RETRYABLE = function (s) {
@@ -700,7 +703,7 @@ function upstreamUrl(base, reqPath) {
 
 // Real upstream forwarder (https). Returns a promise of { status, headers, res }
 // where res is the IncomingMessage stream (not yet consumed).
-function httpForward(up, reqInfo) {
+function httpForward(up, reqInfo, how) {
   return new Promise(function (resolve, reject) {
     const u = upstreamUrl(up.base, reqInfo.path);
     const headers = proxybody.framed(reqInfo.headers, reqInfo.body);
@@ -713,7 +716,14 @@ function httpForward(up, reqInfo) {
         (headers['anthropic-beta'] ? headers['anthropic-beta'] + ',' : '') + 'oauth-2025-04-20';
     const lib = u.protocol === 'http:' ? http : https;
     const r = lib.request(
-      { hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: reqInfo.method, headers: headers },
+      {
+        hostname: u.hostname,
+        port: u.port,
+        path: u.pathname + u.search,
+        method: reqInfo.method,
+        headers: headers,
+        signal: how && how.signal,
+      },
       function (res) {
         resolve({ status: res.statusCode, headers: res.headers, res: res });
       },
@@ -722,6 +732,75 @@ function httpForward(up, reqInfo) {
     if (reqInfo.body && reqInfo.body.length) r.write(reqInfo.body);
     r.end();
   });
+}
+
+// Whether the client is still there -> { gone, onGone(fn) }. Watched from the first moment, because a client can
+// hang up long before there is an answer, and a 'close' that nobody listened to does not come again.
+function watchClient(clientRes) {
+  const waiting = [];
+  const watch = {
+    gone: !!clientRes.destroyed,
+    onGone: function (fn) {
+      if (watch.gone) fn();
+      else waiting.push(fn);
+    },
+  };
+  if (typeof clientRes.on === 'function')
+    clientRes.on('close', function () {
+      watch.gone = true;
+      waiting.splice(0).forEach(function (fn) {
+        fn();
+      });
+    });
+  return watch;
+}
+
+function destroyQuietly(stream) {
+  try {
+    if (stream) stream.destroy();
+  } catch {
+    /* already gone */
+  }
+}
+
+// forward() for a request with a virtual key. When its client hangs up, the provider still works on the answer
+// and bills it, so it is still waited for, but not for ever: null after `ms` more.
+function forwardWhileBilled(forward, up, outgoing, watch, ms) {
+  const stop = new AbortController();
+  return new Promise(function (resolve, reject) {
+    let timer = null;
+    let over = false;
+    function finish(then, value) {
+      clearTimeout(timer);
+      if (over) return destroyQuietly(value && value.res);
+      over = true;
+      then(value);
+    }
+    watch.onGone(function () {
+      if (over) return;
+      timer = setTimeout(function () {
+        finish(resolve, null);
+        stop.abort();
+      }, ms);
+    });
+    Promise.resolve(forward(up, outgoing, { signal: stop.signal })).then(
+      function (resp) {
+        finish(resolve, resp);
+      },
+      function (e) {
+        finish(reject, e);
+      },
+    );
+  });
+}
+
+// Book what a request reserved, when its real cost will never be known.
+function bookReservation(ctx, acct, grant, model) {
+  const tag = grant.tag;
+  if (tag.free) return grant.settle();
+  const u = { model: model || tag.model, inputTokens: tag.inputTokens, outputTokens: tag.outputTokens, fast: tag.fast };
+  const usd = Math.max(recordCost(ctx, acct, u, grant.id), grant.estimateUsd);
+  grant.settle({ usd: usd, model: u.model, estimated: true });
 }
 
 // Only printable ASCII is legal in a header value; a rule's name is user text.
@@ -841,7 +920,7 @@ function virtualKeyOf(ctx, reqInfo, nowMs) {
     prices: prices.overlay(ctx),
   }).totalUSD;
   const grant = virtualkeys.admit(ctx, secret, { nowMs: nowMs, tag: tag, estimateUsd: estimateUsd });
-  return grant.refusal ? grant : { grant: Object.assign(grant, { tag: tag }) };
+  return grant.refusal ? grant : { grant: Object.assign(grant, { tag: tag, estimateUsd: estimateUsd }) };
 }
 
 // A protective setting. A config.json that is broken for a moment (a hand edit) reads as all defaults, which
@@ -938,8 +1017,9 @@ function nextChainModel(chain, current) {
 async function handleRequest(ctx, reqInfo, clientRes, opts) {
   if (!safeTarget(reqInfo.path)) return refuse(clientRes, TARGET_REFUSAL, null);
   const client = proxytranslate.protocolOf(reqInfo.path);
+  const watch = watchClient(clientRes);
   try {
-    return await admitAndDispatch(ctx, reqInfo, clientRes, opts || {}, client);
+    return await admitAndDispatch(ctx, reqInfo, clientRes, opts || {}, { client: client, watch: watch });
   } catch (e) {
     // Only thrown before anything was sent or answered.
     if (e instanceof SettingsUnreadable) return refuse(clientRes, SETTINGS_REFUSAL, client);
@@ -947,10 +1027,10 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
   }
 }
 
-async function admitAndDispatch(ctx, reqInfo, clientRes, opts, client) {
+async function admitAndDispatch(ctx, reqInfo, clientRes, opts, who) {
   const vk = virtualKeyOf(ctx, reqInfo, (opts.now || Date.now)());
-  if (vk.refusal) return refuse(clientRes, vk.refusal, client);
-  if (!vk.grant) return dispatch(ctx, reqInfo, clientRes, opts, { client: client, grant: null });
+  if (vk.refusal) return refuse(clientRes, vk.refusal, who.client);
+  if (!vk.grant) return dispatch(ctx, reqInfo, clientRes, opts, who);
   // What the key spent is read from the answer, so the answer has to be readable. The key itself stops here.
   const info = Object.assign({}, reqInfo, {
     headers: Object.assign(proxybody.without(reqInfo.headers, ['authorization', 'x-api-key', 'accept-encoding']), {
@@ -959,7 +1039,7 @@ async function admitAndDispatch(ctx, reqInfo, clientRes, opts, client) {
   });
   let answered = false;
   try {
-    const out = await dispatch(ctx, info, clientRes, opts, { client: client, grant: vk.grant });
+    const out = await dispatch(ctx, info, clientRes, opts, Object.assign({ grant: vk.grant }, who));
     answered = !!out.account;
     return out;
   } finally {
@@ -1007,10 +1087,11 @@ function serveCached(ctx, clientRes, cached, hit, info) {
   return { status: 200, cached: true, model: cached.model, route: 'answer cache' };
 }
 
-// The request on its way to an account. who = { client, grant }: the OpenAI API its client speaks, if any, and
-// its virtual key, if any.
+// The request on its way to an account. who = { client, grant, watch }: the OpenAI API its client speaks, if any,
+// its virtual key, if any, and whether the client is still there.
 async function dispatch(ctx, original, clientRes, opts, who) {
-  const grant = who.grant;
+  const grant = who.grant || null;
+  const goneMs = opts.goneMs || GONE_MS;
   const way = translateRequest(ctx, original, who.client);
   if (way.refusal) return refuse(clientRes, way.refusal, who.client);
   const plan = way.plan;
@@ -1137,6 +1218,8 @@ async function dispatch(ctx, original, clientRes, opts, who) {
     // Per-account budget for retries that keep the SAME model (one Retry-After
     // wait, plus the model-chain descents); each is otherwise uncounted.
     for (let sameRetry = 0; ;) {
+      // Nobody is left to read another answer, and this key would pay for it.
+      if (grant && who.watch.gone) return { status: 499, error: 'the client hung up', attempts: attempts };
       attempts++;
       let resp;
       let outgoing = upstreamReq;
@@ -1149,7 +1232,7 @@ async function dispatch(ctx, original, clientRes, opts, who) {
         }
       }
       try {
-        resp = await forward(up, outgoing);
+        resp = grant ? await forwardWhileBilled(forward, up, outgoing, who.watch, goneMs) : await forward(up, outgoing);
       } catch (e) {
         const atMs = clock();
         breaker.recordFailure(ctx, acct, { nowMs: atMs });
@@ -1157,6 +1240,10 @@ async function dispatch(ctx, original, clientRes, opts, who) {
         lastErr = (e && e.message) || 'network';
         failed.push(acct);
         break;
+      }
+      if (!resp) {
+        bookReservation(ctx, acct, grant, currentModel);
+        return { status: 499, error: 'the client hung up', account: acct, attempts: attempts };
       }
       let body = resp.body != null ? toBuffer(resp.body) : null;
       const peeked =
@@ -1201,6 +1288,8 @@ async function dispatch(ctx, original, clientRes, opts, who) {
           grant: grant,
           plan: plan,
           cached: keep,
+          watch: who.watch,
+          goneMs: goneMs,
           nowMs: atMs,
         });
       }
@@ -1273,6 +1362,8 @@ async function dispatch(ctx, original, clientRes, opts, who) {
         grant: grant,
         plan: plan,
         cached: keep,
+        watch: who.watch,
+        goneMs: goneMs,
         nowMs: atMs,
       });
     }
@@ -1384,10 +1475,11 @@ function commit(ctx, resp, clientRes, info) {
   // A request with a virtual key is metered to the last event, also when its client hangs up half way:
   // otherwise closing the connection early would be free. A translated answer is metered because its usage may
   // be in OpenAI's words.
+  const streamed = proxystream.isEventStream(resp.headers);
   const meter =
     info.grant || info.plan
       ? proxystream.createMeter({
-          stream: proxystream.isEventStream(resp.headers),
+          stream: streamed,
           inputEstimate: info.plan ? info.plan.inputEstimate : info.grant.tag.inputTokens,
           model: info.model,
         })
@@ -1423,12 +1515,40 @@ function commit(ctx, resp, clientRes, info) {
     // stream, teeing for accounting
     const chunks = [];
     const upstream = resp.res;
+    let timer = null;
+    function hangUp() {
+      clearTimeout(timer);
+      destroyQuietly(upstream);
+    }
+    // The client is gone. A stream that has begun is counted as far as it came, and closing it ends the work. An
+    // answer that has not begun, or that comes in one piece, says at its end what it cost, so a virtual key's is
+    // read on without a reader; one that does not end in time costs all it reserved. Hanging up is never free.
+    function leave() {
+      const open = !counted && info.grant && !info.grant.tag.free && resp.status < 400;
+      if (!open || (streamed && meter.started())) {
+        if (meter) settleCost(null, false);
+        return hangUp();
+      }
+      timer = setTimeout(function () {
+        if (!counted) bookReservation(ctx, info.acct, info.grant, info.model);
+        counted = true;
+        hangUp();
+      }, info.goneMs);
+      upstream.resume();
+    }
     // Honor client backpressure so a slow reader can't make us buffer the whole
     // upstream stream in memory; tear down the upstream if the client goes away.
     upstream.on('data', function (c) {
       if (meter) meter.push(c);
       else if (chunks.length < 4096) chunks.push(c);
       if (tap) tap.push(c);
+      if (info.watch.gone) {
+        if (!counted && streamed && meter && meter.started()) {
+          settleCost(null, false);
+          hangUp();
+        }
+        return;
+      }
       const out = rewrite ? rewrite.push(c) : c;
       if (out.length && clientRes.write(out) === false) upstream.pause();
     });
@@ -1436,6 +1556,7 @@ function commit(ctx, resp, clientRes, info) {
       upstream.resume();
     });
     upstream.on('end', function () {
+      clearTimeout(timer);
       finish();
       settleCost(function () {
         return extractUsage(Buffer.concat(chunks));
@@ -1443,6 +1564,7 @@ function commit(ctx, resp, clientRes, info) {
       if (tap) tap.end();
     });
     upstream.on('error', function () {
+      clearTimeout(timer);
       if (meter) settleCost(null, false);
       try {
         finish();
@@ -1450,14 +1572,7 @@ function commit(ctx, resp, clientRes, info) {
         /* */
       }
     });
-    clientRes.on('close', function () {
-      if (meter) settleCost(null, false);
-      try {
-        upstream.destroy();
-      } catch (e) {
-        /* */
-      }
-    });
+    info.watch.onGone(leave);
   }
   const out = { status: resp.status, account: info.acct, attempts: info.attempts, route: info.route || null };
   if (info.model) out.model = info.model;

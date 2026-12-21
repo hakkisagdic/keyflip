@@ -90,7 +90,8 @@ function readUsage(u) {
   };
 }
 
-// createMeter({ stream, inputEstimate }) -> { push(chunk) -> chunk, usage(finished) }.
+// createMeter({ stream, inputEstimate }) -> { push(chunk) -> chunk, started(), usage(finished) }. started() says
+// whether a streamed answer has begun, so that usage() has something to count even if it goes no further.
 // Unlike a scan of the first few thousand chunks it sees the last event of a long answer. An answer that
 // reports no usage (cut off by the client, a server that never does) is estimated instead of counted as
 // free: the prompt's own estimate, and one output token for each piece of the answer that arrived.
@@ -135,6 +136,9 @@ function createMeter(opts) {
         broken = true; // the answer still goes to the client; the estimate below covers the count
       }
       return chunk;
+    },
+    started: function () {
+      return pieces > 0 || broken;
     },
     usage: function (finished) {
       if (!opts.stream && bytes <= MAX_WHOLE) {

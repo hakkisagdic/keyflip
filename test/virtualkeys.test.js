@@ -17,7 +17,7 @@ import * as config from '../src/config.js';
 import * as core from '../src/core.js';
 import * as provider from '../src/provider.js';
 import * as secretpaths from '../src/secretpaths.js';
-import { makeCtx, writeClaude, homeEnv, assertPrivateMode, tmpdir } from './helpers.js';
+import { makeCtx, writeClaude, slow, homeEnv, assertPrivateMode, tmpdir } from './helpers.js';
 import { randomToken } from './fake-secret.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
@@ -422,6 +422,201 @@ test('a stream is metered to its last event, and hanging up early is not free', 
   assert.ok(Math.abs(after - (1000 * 3 + 100 * 15) / 1e6) < 1e-9, String(after));
   assert.ok(cut.stream.destroyed);
 });
+
+// A request whose client the test can hang up, and whose upstream answers when the test says so.
+function hangable(ctx, secret, opts) {
+  const res = new FakeRes();
+  const t = { res: res, calls: 0, signal: null, answer: null, asked: null, done: null };
+  let asked = null;
+  t.asked = new Promise((resolve) => (asked = () => resolve(undefined)));
+  t.done = proxy.handleRequest(
+    ctx,
+    {
+      method: 'POST',
+      path: '/v1/messages',
+      headers: secret ? { 'x-api-key': secret } : {},
+      body: Buffer.from(JSON.stringify({ model: MODEL, max_tokens: 10000, messages: [] })),
+    },
+    res,
+    Object.assign(
+      {
+        forward: function (up, info, how) {
+          t.calls++;
+          t.signal = how && how.signal;
+          return new Promise(function (resolve) {
+            t.answer = resolve;
+            asked();
+          });
+        },
+      },
+      opts,
+    ),
+  );
+  t.hangUp = function () {
+    res.emit('close');
+  };
+  return t;
+}
+const spentOf = (ctx) => virtualkeys.list(ctx)[0].spentUsd;
+const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, a + ' is not ' + b);
+const WHOLE = Buffer.from(JSON.stringify({ model: MODEL, usage: { input_tokens: 1000, output_tokens: 9000 } }));
+const WHOLE_USD = (1000 * 3 + 9000 * 15) / 1e6;
+
+test('a client that hangs up before or during a whole answer pays what the answer says', async function () {
+  const ctx = withProvider(makeCtx());
+  const made = virtualkeys.create(ctx, { label: 'a', usd: 5 });
+  for (const early of [true, false]) {
+    const before = spentOf(ctx);
+    const stream = new FakeStream();
+    const t = hangable(ctx, made.secret);
+    await t.asked;
+    if (early) t.hangUp();
+    t.answer({ status: 200, headers: { 'content-type': 'application/json' }, res: stream });
+    await t.done;
+    stream.emit('data', WHOLE.subarray(0, 20));
+    if (!early) t.hangUp();
+    assert.ok(!stream.destroyed, 'read on to the usage');
+    stream.emit('data', WHOLE.subarray(20));
+    stream.emit('end');
+    near(spentOf(ctx) - before, WHOLE_USD);
+  }
+});
+
+test(
+  'an answer that never comes, or never ends, costs a client that hung up its reservation',
+  { timeout: 10000 * slow() },
+  async function () {
+    const ctx = withProvider(makeCtx());
+    const made = virtualkeys.create(ctx, { label: 'a', usd: 5 });
+    const silent = hangable(ctx, made.secret, { goneMs: 5 });
+    await silent.asked;
+    silent.hangUp();
+    assert.strictEqual((await silent.done).status, 499);
+    assert.ok(silent.signal.aborted, 'the upstream request is given up');
+    const each = spentOf(ctx);
+    assert.ok(each >= 0.15 && each < 0.151, String(each)); // 10000 output tokens and a tiny prompt
+    const late = new FakeStream();
+    silent.answer({ status: 200, headers: {}, res: late });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(late.destroyed, 'an answer after that is not left open');
+
+    const stream = new FakeStream();
+    const stuck = hangable(ctx, made.secret, { goneMs: 5 });
+    await stuck.asked;
+    stuck.answer({ status: 200, headers: { 'content-type': 'application/json' }, res: stream });
+    await stuck.done;
+    stuck.hangUp();
+    while (!stream.destroyed) await new Promise((resolve) => setTimeout(resolve, 2));
+    near(spentOf(ctx), 2 * each);
+    // nothing stays reserved: what is left can be used whole
+    const left = virtualkeys.list(ctx)[0].leftUsd;
+    const max = Math.floor((left * 1e6) / 15) - 100;
+    assert.strictEqual((await send(ctx, made.secret, { body: { max_tokens: max } })).res.statusCode, 200);
+  },
+);
+
+test('a stream whose client left before it began is counted at its first event and closed', async function () {
+  const ctx = withProvider(makeCtx());
+  const made = virtualkeys.create(ctx, { label: 'a', usd: 5 });
+  const stream = new FakeStream();
+  const t = hangable(ctx, made.secret);
+  await t.asked;
+  t.hangUp();
+  t.answer({ status: 200, headers: { 'content-type': 'text/event-stream' }, res: stream });
+  await t.done;
+  assert.ok(!stream.destroyed);
+  stream.emit(
+    'data',
+    event({ type: 'message_start', message: { model: MODEL, usage: { input_tokens: 1000, output_tokens: 1 } } }),
+  );
+  assert.ok(stream.destroyed);
+  near(spentOf(ctx), (1000 * 3 + 15) / 1e6);
+});
+
+test('nothing more is sent for a virtual key once its client is gone', async function () {
+  const ctx = withProvider(makeCtx());
+  const made = virtualkeys.create(ctx, { label: 'a', usd: 5 });
+  config.set(ctx, 'proxy.maxWaitSeconds', 10);
+  const t = hangable(ctx, made.secret, { sleep: async function () {} });
+  await t.asked;
+  t.hangUp();
+  t.answer({ status: 429, headers: { 'retry-after': '1' }, body: Buffer.from('slow down') });
+  assert.strictEqual((await t.done).status, 499);
+  assert.strictEqual(t.calls, 1);
+  const quick = hangable(ctx, made.secret);
+  quick.hangUp();
+  assert.strictEqual((await quick.done).status, 499);
+  assert.strictEqual(quick.calls, 0);
+  assert.strictEqual(spentOf(ctx), 0);
+});
+
+test('without a virtual key an answer nobody waits for is closed at once', async function () {
+  const ctx = withProvider(makeCtx());
+  const stream = new FakeStream();
+  const t = hangable(ctx, null);
+  await t.asked;
+  t.hangUp();
+  t.answer({ status: 200, headers: { 'content-type': 'application/json' }, res: stream });
+  await t.done;
+  assert.ok(stream.destroyed);
+});
+
+test(
+  'over real sockets: hanging up before the first byte is paid for and leaves no connection open',
+  { timeout: 10000 * slow() },
+  async function () {
+    const ctx = account(makeCtx());
+    const waiting = [];
+    let closed = 0;
+    const upstream = http.createServer(function (req, res) {
+      req.resume();
+      res.on('close', () => closed++);
+      waiting.push(res);
+    });
+    await new Promise(function (resolve) {
+      upstream.listen(0, '127.0.0.1', () => resolve(undefined));
+    });
+    provider.add(ctx, 'local', { baseUrl: 'http://127.0.0.1:' + upstream.address().port, key: 'FAKE-provider-key' });
+    provider.use(ctx, 'local');
+    const made = virtualkeys.create(ctx, { label: 'a', usd: 5 });
+    const s = await proxy.serve(ctx, { port: 0 });
+    async function until(ok) {
+      while (!ok()) await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    try {
+      const headers = [{ 'x-api-key': made.secret }, { 'x-api-key': made.secret }, {}];
+      for (let i = 0; i < headers.length; i++) {
+        const req = http.request({
+          port: s.port,
+          host: '127.0.0.1',
+          path: '/v1/messages',
+          method: 'POST',
+          headers: headers[i],
+        });
+        req.on('error', function () {});
+        req.end(JSON.stringify({ model: MODEL, max_tokens: 10000, messages: [] }));
+        await until(() => waiting.length === i + 1);
+        const gone = new Promise((resolve) => req.on('close', resolve));
+        req.destroy();
+        await gone;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50)); // the proxy hears of it a moment later
+      const big = Buffer.concat([WHOLE, Buffer.alloc(4 * 1024 * 1024, ' ')]); // more than the sockets hold
+      waiting.forEach(function (res) {
+        res.setHeader('content-type', 'application/json');
+        res.end(big);
+      });
+      await until(() => closed === 3);
+      await until(() => spentOf(ctx) > WHOLE_USD * 1.5);
+      near(spentOf(ctx), 2 * WHOLE_USD);
+    } finally {
+      s.server.close();
+      s.server.closeAllConnections();
+      upstream.close();
+      upstream.closeAllConnections();
+    }
+  },
+);
 
 test('an answer without usage is estimated, and OpenAI usage is read with its cached tokens apart', function () {
   const none = proxystream.createMeter({ stream: false, inputEstimate: 50, model: 'm' });
