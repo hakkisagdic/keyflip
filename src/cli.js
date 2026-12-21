@@ -5384,11 +5384,14 @@ async function cmdProviderAdd(ctx, rest) {
   if (!baseUrl && preset) baseUrl = preset.baseUrl;
   if (!name || !baseUrl)
     return fail(
-      'usage: keyflip provider add <name> --base-url <url> [--auth-scheme bearer|api-key] [--model default=… --model haiku=…] [--endpoint <url>]… [--key-file <file|-> | --key-file-ref <path>]',
+      'usage: keyflip provider add <name> --base-url <url> [--auth-scheme bearer|api-key] [--compat anthropic|openai] [--model default=… --model haiku=…] [--endpoint <url>]… [--key-file <file|-> | --key-file-ref <path>]',
     );
   if (!/^https?:\/\//.test(baseUrl)) return fail('--base-url must be an http(s) URL');
   const asi = rest.indexOf('--auth-scheme');
   const authScheme = asi !== -1 ? rest[asi + 1] : preset ? preset.authScheme : 'bearer';
+  const ci = rest.indexOf('--compat');
+  const compat = ci !== -1 ? rest[ci + 1] : preset ? preset.compat : 'anthropic';
+  if (compat !== 'openai' && compat !== 'anthropic') return fail('--compat must be anthropic or openai');
   // The API key is a secret: read it from a file/stdin (never argv, never `ps`). --key-file-ref
   // stores only the PATH of a 0600 key file, read at every call (FAB-5439) — never a copy.
   let key = null;
@@ -5414,7 +5417,7 @@ async function cmdProviderAdd(ctx, rest) {
     meta = provider.add(ctx, name, {
       baseUrl: baseUrl,
       authScheme: authScheme,
-      compat: preset ? preset.compat : 'anthropic',
+      compat: compat,
       key: key,
       keyFileRef: keyFileRef,
       models: models,
@@ -5440,7 +5443,7 @@ async function cmdProviderAdd(ctx, rest) {
     print(
       style.warn('⚠') +
         ' this endpoint speaks the OpenAI chat API — Claude Code cannot use it directly.' +
-        ' Point ANTHROPIC_BASE_URL at an Anthropic-compatible gateway, or use it via the proxy/router.',
+        ' Let the proxy translate: keyflip config set proxy.translate true, then keyflip proxy start.',
     );
   if (preset && preset.docs) print('Docs: ' + preset.docs);
   print('Activate it with:  keyflip use ' + name + '    (back to your subscription:  keyflip provider off)');
@@ -5624,7 +5627,7 @@ async function cmdProviderUse(ctx, name) {
         ' ' +
         name +
         ' speaks the OpenAI chat API — Claude Code expects the Anthropic Messages API.' +
-        ' Only use it with an Anthropic-compatible gateway on that URL.',
+        ' Use it through the proxy: keyflip config set proxy.translate true, then keyflip proxy start --wire.',
     );
   let r;
   try {

@@ -1380,7 +1380,8 @@ Off by default. `keyflip config set proxy.translate true` lets the two protocols
 
 - a client that speaks OpenAI `POST /v1/chat/completions` or `/v1/responses` can use an
   Anthropic-style provider, and
-- Claude Code can use a provider saved with `--compat openai` (Ollama, vLLM, OpenAI, ...).
+- Claude Code can use an OpenAI-style one: a preset (`ollama`, `openai`, `gemini`, ...) or any endpoint saved
+  with `keyflip provider add <name> --base-url <url> --compat openai`. Start the proxy with `--wire`.
 
 Text, images, tool calls and streaming are translated both ways. Settings that only tune an answer
 (`seed`, penalties, reasoning effort) are left out and named in `x-keyflip-dropped`; a request that needs

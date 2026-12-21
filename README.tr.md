@@ -1421,7 +1421,9 @@ Varsayılan kapalı. `keyflip config set proxy.translate true` iki protokolü pr
 
 - OpenAI `POST /v1/chat/completions` ya da `/v1/responses` konuşan bir istemci Anthropic biçimli bir
   sağlayıcıyı kullanabilir,
-- Claude Code, `--compat openai` ile kaydedilmiş bir sağlayıcıyı (Ollama, vLLM, OpenAI, ...) kullanabilir.
+- Claude Code, OpenAI biçimli bir sağlayıcıyı kullanabilir: hazır bir tanım (`ollama`, `openai`, `gemini`, ...)
+  ya da `keyflip provider add <ad> --base-url <url> --compat openai` ile kaydedilen bir uç. Proxy'yi `--wire`
+  ile başlat.
 
 Metin, görsel, araç çağrısı ve akış iki yönde de çevrilir. Yalnız yanıtı ayarlayan alanlar (`seed`,
 cezalar, düşünme eforu) atlanır ve `x-keyflip-dropped` başlığında yazılır; karşı tarafın yapamayacağı bir şey

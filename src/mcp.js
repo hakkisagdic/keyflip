@@ -1761,6 +1761,11 @@ const TOOLS = [
         catalog_id: { type: 'string', description: 'Preset id from keyflip_provider_catalog, e.g. "zai".' },
         base_url: { type: 'string', description: 'Overrides the preset base URL.' },
         auth_scheme: { type: 'string', enum: ['bearer', 'api-key'] },
+        compat: {
+          type: 'string',
+          enum: ['anthropic', 'openai'],
+          description: 'The API the endpoint speaks (default: the preset’s, else anthropic).',
+        },
         confirm: confirmProp.confirm,
       },
       required: ['name', 'confirm'],
@@ -1776,7 +1781,7 @@ const TOOLS = [
       const meta = {
         baseUrl,
         authScheme: args.auth_scheme || (preset && preset.authScheme) || 'bearer',
-        compat: preset ? preset.compat : 'anthropic',
+        compat: args.compat || (preset ? preset.compat : 'anthropic'),
       };
       if (preset && preset.models && Object.keys(preset.models).length) meta.models = preset.models;
       provider.add(ctx, args.name, meta);
@@ -1788,7 +1793,8 @@ const TOOLS = [
       };
       if (preset) out.docs = preset.docs;
       if (meta.compat === 'openai') {
-        out.warning = 'This is an OpenAI-API endpoint: Claude Code cannot call it directly and needs a protocol shim.';
+        out.warning =
+          'This is an OpenAI-API endpoint: Claude Code cannot call it directly. The keyflip proxy can translate (config proxy.translate).';
       }
       return out;
     },

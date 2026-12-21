@@ -16,6 +16,7 @@ import * as core from '../src/core.js';
 import * as provider from '../src/provider.js';
 import * as secretpaths from '../src/secretpaths.js';
 import { makeCtx, writeClaude, homeEnv, assertPrivateMode, tmpdir } from './helpers.js';
+import { randomToken } from './fake-secret.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 const T0 = Date.parse('2026-01-01T00:00:00.000Z');
@@ -253,7 +254,7 @@ test('no virtual key and no OpenAI-style request ever goes through a Claude subs
   }
   assert.strictEqual((await send(login, null)).res.statusCode, 200, 'Claude Code itself is untouched');
   // the same login's token, saved as if it were a provider key
-  const dressed = withProvider(makeCtx(), { key: 'sk-ant-' + 'oat01-FAKE' });
+  const dressed = withProvider(makeCtx(), { key: randomToken('sk-ant-oat01-', 40) });
   const r = await send(dressed, virtualkeys.create(dressed, { label: 'a' }).secret);
   assert.strictEqual(r.res.statusCode, 403);
   assert.strictEqual(r.calls.length, 0);
