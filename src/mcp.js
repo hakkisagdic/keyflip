@@ -7527,7 +7527,7 @@ const TOOLS = [
     name: 'keyflip_usage_panel',
     title: 'Provider usage panel',
     description:
-      "Read-only usage panel for every provider and account in use (Claude accounts, Codex, Gemini CLI, Antigravity, Kiro accounts and API keys, Qoder, Command Code, Cursor, Copilot, opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo, Console API credits): one row per provider x account x pool with used, left, unit, reset time, source (keyflip's readers, CodexBar's CLI, keysmith) and age, or the exact reason there is no reading, plus a per-provider summary with its most critical pool and state (ok, near, out, unknown). From caches only: never runs CodexBar or a network reader (keyflipd refreshes them; `keyflip quota --all --live` does it by hand). The same data as keyflipd's GET /v1/usage.",
+      "Read-only usage panel for every provider and account in use (Claude accounts, Codex, Gemini CLI, Antigravity, Kiro accounts and API keys, Qoder, Command Code, Cursor, Copilot, opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo, DeepSeek request counts, Console API credits, keysmith spend caps, computing power): one row per provider x account x pool with used, left, unit, reset time, source (keyflip's readers, CodexBar's CLI, keysmith) and age, or the exact reason there is no reading, plus a per-provider summary with its most critical pool and state (ok, near, out, unknown). From caches only: never runs CodexBar or a network reader (keyflipd refreshes them; `keyflip quota --all --live` does it by hand). The same data as keyflipd's GET /v1/usage.",
     inputSchema: {
       type: 'object',
       properties: {

@@ -674,7 +674,7 @@ async function paceData(ctx, deps) {
 async function usageData(ctx, deps) {
   deps = deps || {};
   if (deps.panel) return deps.panel(ctx);
-  return (await import('./usagepanel.js')).collect(ctx, { live: false });
+  return (await import('./usagepanel.js')).collect(ctx, { live: false, poolsMemoMs: 60000 });
 }
 
 /** Everything the UI shows, from local caches only (no network, no Keychain). Never throws. */

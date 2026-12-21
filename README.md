@@ -1934,7 +1934,8 @@ whose window has already reset is shown as `unknown`, never as its old percentag
 
 `keyflip quota --all [--live] [--json]` lists every provider and account in use: the saved Claude
 accounts, Codex, Gemini CLI, Antigravity, Kiro (each account and API key), Qoder, Cursor, Copilot,
-opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo and the Console API credits. Each row
+opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo, DeepSeek (its request count), the Console
+API credits, keysmith's spend caps and computing power (Kaggle, Colab, this Mac's GPU). Each row
 has used, left, the unit, the reset time, the source and its age, and a state (ok, near, out, unknown),
 or the exact reason there is no reading. keyflip's own readers stay where they read best (several Claude
 accounts, Codex, Kiro, Antigravity pools, Console credits); [CodexBar](https://github.com/steipete/CodexBar)'s

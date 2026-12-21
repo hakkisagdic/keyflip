@@ -1905,7 +1905,8 @@ Neden dış bir harness değil de keyflip'in kendi döngüsü: [docs/agent-harne
 
 `keyflip quota --all [--live] [--json]` kullanılan her sağlayıcıyı ve hesabı listeler: kayıtlı Claude
 hesapları, Codex, Gemini CLI, Antigravity, Kiro (her hesap ve API anahtarı), Qoder, Cursor, Copilot,
-opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo ve Console API kredileri. Her satırda
+opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo, DeepSeek (istek sayısı), Console API
+kredileri, keysmith harcama tavanları ve işlem gücü (Kaggle, Colab, bu Mac'in GPU'su). Her satırda
 kullanılan, kalan, birim, sıfırlanma zamanı, kaynak ve yaşı ile bir durum (ok, near, out, unknown) ya da
 okuma olmamasının tam nedeni vardır. keyflip'in kendi okuyucuları en iyi okudukları yerde kalır (birden
 çok Claude hesabı, Kiro, Antigravity havuzları, Console kredileri); geri kalanı için kuruluysa

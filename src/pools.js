@@ -35,6 +35,7 @@ import * as _notify from './notify.js';
 import * as _ledger from './ledger.js';
 import * as _poolnotes from './poolnotes.js';
 import * as _compute from './compute.js';
+import * as _kirokeys from './kirokeys.js';
 import { atomicWrite, sortKeys } from './fsutil.js';
 
 // under its own folder: a *.json file next to the account files would be read as a saved account
@@ -55,6 +56,8 @@ const CTRL_RE = /[\u0000-\u001f\u007f]/;
 const HOUR_MS = 3600 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const WEEK_MS = 7 * DAY_MS;
+const GATEWAY_USE = 'gateway use, 7 days';
+const NO_LOG = 'no keysmith usage log on this machine';
 const STALE_LIVE_S = 30 * 60; // a live reader older than this is shown as stale
 const EXPIRY_HORIZON_MS = 7 * DAY_MS; // "will expire unused" looks this far ahead
 const EXPIRY_ALERT_MS = 48 * HOUR_MS; // exception: expiring within 48 h ...
@@ -336,7 +339,34 @@ function keysmithConfig(ctx, deps) {
 }
 
 // Kiro: keysmith's credit guard keeps the figure kiro-cli's /usage reported for every login. Only counters are read.
+// The Kiro usage endpoint's answer for the kiro-cli login, as `keyflip quota sources` (keyflipd, every few minutes) keeps
+// it in tool-usage.json. The credit guard only learns a figure when a job runs, so its own can be a day old.
+function kiroApiRow(ctx, nowMs) {
+  const e = _toolusage.readCache(ctx).kiro;
+  if (!isObj(e) || typeof e.used !== 'number') return null;
+  const credits = /^([\d.]+) \/ ([\d.]+)/.exec(String(e.detail || ''));
+  const f = { source: 'kiro', account: 'kiro-cli', pool: 'monthly', kind: 'balance', unit: 'pct', used: e.used };
+  if (credits) {
+    const used = round2(Number(credits[1]));
+    const total = round2(Number(credits[2]));
+    Object.assign(f, { unit: 'credits', used: used, total: total, overage: used > total ? used - total : 0 });
+  }
+  return makePool(
+    Object.assign(f, { resetsAt: e.resetsAt, asOf: e.readAt, staleAfterS: 2 * 3600, note: 'kiro usage endpoint' }),
+    nowMs,
+  );
+}
+
+// One row per Kiro account: the kiro-cli login (the newer of its two readings) and every `keyflip kiro apikey` entry.
 async function readKiro(ctx, nowMs, deps) {
+  let rows = readKiroGuard(ctx, nowMs, deps);
+  const api = kiroApiRow(ctx, nowMs);
+  // several logins in the guard: which of them the endpoint answered for is not known, so nothing is replaced
+  if (api && rows.length === 1 && !(Date.parse(rows[0].asOf || '') >= Date.parse(api.asOf || ''))) rows = [api];
+  return rows.concat(_kirokeys.rows(ctx, readRecords(ctx)).map((f) => makePool(f, nowMs)));
+}
+
+function readKiroGuard(ctx, nowMs, deps) {
   let d;
   try {
     d = JSON.parse(fs.readFileSync(path.join(keysmithDir(ctx, deps), 'credit-guard.json'), 'utf8'));
@@ -535,14 +565,15 @@ async function gatewayCap(ctx, deps) {
 }
 
 function readJsonlSpend(dir, sinceMinMs) {
-  // Every usage.jsonl* file (the current one and the monthly rotations) -> [{ts(ms), adapter, usd}]
+  // Every usage.jsonl* file (the current one and the monthly rotations) -> [{ts(ms), adapter, usd}], null without a log
   const out = [];
   let files = [];
   try {
     files = fs.readdirSync(dir).filter((f) => /^usage\.jsonl(\.\d{4}-\d{2})?$/.test(f));
   } catch {
-    return out;
+    return null;
   }
+  if (!files.length) return null; // no log at all is not a log without requests
   files.forEach(function (f) {
     let text = '';
     try {
@@ -602,7 +633,8 @@ async function readKeysmith(ctx, nowMs, deps) {
   });
   const disabled = keysmithDisabled(cfg);
   const earliest = Math.min.apply(null, caps.map((c) => c.since).concat([monthStart, nowMs - WEEK_MS]));
-  const rows = readJsonlSpend(keysmithDir(ctx, deps), earliest);
+  const log = readJsonlSpend(keysmithDir(ctx, deps), earliest);
+  const rows = log || [];
   const out = [];
   const gw = await gatewayCap(ctx, deps);
   caps.forEach(function (c) {
@@ -623,13 +655,14 @@ async function readKeysmith(ctx, nowMs, deps) {
           pool: 'spend cap',
           kind: 'spend',
           unit: 'usd',
-          used: round2(used),
+          used: log || fromGateway ? round2(used) : null,
           total: numOr(c.usd, null),
           expiresAt: expiresAt,
           state: windowEnded || disabled[c.adapter] ? 'ended' : undefined,
           reason: [
             windowEnded ? 'its window ended ' + new Date(untilMs).toISOString().slice(0, 10) : '',
             disabled[c.adapter] ? 'the source is disabled in keysmith' : '',
+            log || fromGateway ? '' : NO_LOG,
           ]
             .filter(Boolean)
             .join('; '),
@@ -644,6 +677,10 @@ async function readKeysmith(ctx, nowMs, deps) {
       ),
     );
   });
+  if (!log) {
+    const row = { source: 'keysmith', account: 'default', pool: GATEWAY_USE, kind: 'spend', unit: 'req', state: 'unknown' };
+    return out.concat([makePool(Object.assign(row, { reason: NO_LOG }), nowMs)]);
+  }
   const covered = caps.map((c) => c.adapter);
   [
     ['tokenrouter', /^tokenrouter/],
@@ -652,27 +689,40 @@ async function readKeysmith(ctx, nowMs, deps) {
     ['kiro', /^kiro/],
     ['agy', /^agy/],
   ].forEach(function (g) {
-    const mine = rows.filter((r) => g[1].test(r.adapter) && covered.indexOf(r.adapter) === -1);
+    // DeepSeek reports no remaining quota, so its request count is shown for a capped source too
+    const all = g[0] === 'deepseek';
+    const mine = rows.filter((r) => g[1].test(r.adapter) && (all || covered.indexOf(r.adapter) === -1));
     const wk = mine.filter((r) => r.ts >= nowMs - WEEK_MS);
-    out.push(
-      makePool(
-        {
-          source: 'keysmith',
-          account: g[0] + '*',
-          pool: 'gateway use, 7 days',
-          kind: 'spend',
-          unit: 'req',
-          used: wk.length,
-          asOf: new Date(nowMs).toISOString(),
-          spendOnly: true,
-          note:
-            'list value $' +
-            round2(wk.reduce((s, r) => s + r.usd, 0)).toFixed(2) +
-            '; requests through the gateway only',
-        },
-        nowMs,
-      ),
+    const today = (list) => list.filter((r) => r.ts >= nowMs - DAY_MS).length;
+    const row = makePool(
+      {
+        source: 'keysmith',
+        account: g[0] + '*',
+        pool: GATEWAY_USE,
+        kind: 'spend',
+        unit: 'req',
+        used: wk.length,
+        asOf: new Date(nowMs).toISOString(),
+        spendOnly: true,
+        note:
+          'list value $' +
+          round2(wk.reduce((s, r) => s + r.usd, 0)).toFixed(2) +
+          '; requests through the gateway only, ' +
+          today(wk) +
+          ' in the last 24 h' +
+          (all ? '; DeepSeek reports no remaining quota' : ''),
+      },
+      nowMs,
     );
+    if (all) {
+      row.requests = Array.from(new Set(wk.map((r) => r.adapter)))
+        .sort()
+        .map(function (a) {
+          const own = wk.filter((r) => r.adapter === a);
+          return { adapter: a, day: today(own), week: own.length };
+        });
+    }
+    out.push(row);
   });
   return out;
 }
@@ -2420,6 +2470,15 @@ function recordMark(ctx, source) {
   }
   return { who: null, stamp: '' };
 }
+/** The last reading of a source that is read by a command, without starting it: [] when no command is set. */
+function lastRows(ctx, source, nowMs) {
+  const argv = _config.get(ctx, 'pools.' + source + 'Command');
+  if (!Array.isArray(argv) || !argv.length) return [];
+  const rec = readLast(ctx, source);
+  const mark = recordMark(ctx, source);
+  if (rec && mark.who !== null && rec.who === mark.who) return recordedRows(rec.rows, rec.atMs, nowMs);
+  return [unknownReaderRow(source, nowMs, 'no reading yet; `keyflip pools --compute` takes one')];
+}
 function reuseSeconds(ctx, deps) {
   if (deps && typeof deps.maxAgeS === 'number' && deps.maxAgeS >= 0) return deps.maxAgeS;
   try {
@@ -2543,6 +2602,10 @@ const READERS = {
   recorded: (ctx, nowMs) => readRecorded(ctx, nowMs),
   api: (ctx, nowMs) => readApiAccounts(ctx, nowMs),
 };
+
+const READER_NAMES = Object.keys(READERS);
+const rowKey = (p) => p.source + '\0' + p.account + '\0' + p.pool;
+const recordedKeys = (ctx) => readRecords(ctx).map(rowKey);
 
 async function readPools(ctx, deps) {
   deps = deps || {};
@@ -4157,6 +4220,12 @@ export {
   paceCfg,
   burnRiskLine,
   alarmBurnRisk,
+  READER_NAMES,
+  GATEWAY_USE,
+  rowKey,
+  recordedKeys,
+  lastRows,
+  readKiro,
   readKaggle,
   readColab,
   readCompute,
