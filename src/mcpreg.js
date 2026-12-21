@@ -17,6 +17,7 @@ import * as _selfbin from './selfbin.js';
 import * as _codex from './codex.js';
 import * as _toml from './tomlmcp.js';
 import * as _jsonc from './jsoncedit.js';
+import { secretIn, isReference } from './mcpsecret.js';
 
 function regFile(ctx) {
   return path.join(ctx.configDir, 'mcp-registry.json');
@@ -180,6 +181,7 @@ function resolve(ctx, t) {
       return false;
     }
   };
+  const isConfig = (p) => exists(p) || isLink(p); // a link to nothing is a config with a problem, not a missing one
   const agentPresent = () => {
     if (t.always) return true;
     if (t.detect) return exists(t.detect(ctx));
@@ -189,16 +191,47 @@ function resolve(ctx, t) {
   if (t.homes) {
     for (let i = 0; i < t.homes.length; i++) {
       const p = path.join(ctx.home, t.homes[i]);
-      if (exists(p)) return { file: p };
+      if (isConfig(p)) return { file: p };
     }
     return { reason: agentPresent() ? 'skipped-no-config' : 'skipped-not-installed' };
   }
   const file = t.path ? t.path(ctx) : t.home ? path.join(ctx.home, t.home) : null;
   if (!file) return { reason: 'skipped-no-config' };
-  if (exists(file)) return { file: file };
+  if (isConfig(file)) return { file: file };
   if (t.existingOnly) return { reason: agentPresent() ? 'skipped-no-config' : 'skipped-not-installed' };
   if (!agentPresent()) return { reason: 'skipped-not-installed' };
   return { file: file };
+}
+
+function isLink(file) {
+  try {
+    return fs.lstatSync(file).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+// The file a write must go to. A config kept in a dotfiles folder is a symbolic link, and a temp-and-rename on
+// the link itself would leave a plain file in its place and the real one unchanged.
+function realTarget(file) {
+  if (!isLink(file)) return file;
+  try {
+    return fs.realpathSync(file);
+  } catch (e) {
+    let to = '';
+    try {
+      to = ' to ' + fs.readlinkSync(file);
+    } catch {
+      /* the link is named without it */
+    }
+    throw new Error(
+      file +
+        ' is a symbolic link' +
+        to +
+        (e && e.code === 'ENOENT' ? ', which does not exist' : ', which cannot be followed') +
+        ' — nothing was written (create that file or remove the link first)',
+    );
+  }
 }
 
 function readReg(ctx) {
@@ -521,6 +554,7 @@ function readServers(file, shape) {
 
 // Set (entry) or delete (null) one server in a target's file.
 function writeServer(file, shape, name, entry) {
+  file = realTarget(file);
   if (shape === 'mcpServers') {
     const cfg = readTarget(file);
     const servers = bucket(cfg);
@@ -564,11 +598,12 @@ function setEnabled(ctx, name, surface, enabled) {
   }
   const stored = enabled ? storedEntry(ctx, t, Object.assign({ name: name }, def)) : { entry: null };
   if (t.id === 'claude-code') {
-    const cfg = claude.loadForWrite(ctx.claudeConfigPath); // {} if missing, throws if corrupt
+    const file = realTarget(ctx.claudeConfigPath);
+    const cfg = claude.loadForWrite(file); // {} if missing, throws if corrupt
     cfg.mcpServers = cfg.mcpServers || {};
     if (enabled) cfg.mcpServers[name] = mergeEntry(cfg.mcpServers[name], stored.entry);
     else delete cfg.mcpServers[name];
-    claude.writeConfig(ctx.claudeConfigPath, cfg);
+    claude.writeConfig(file, cfg);
     return 'applied';
   }
   const r = resolve(ctx, t);
@@ -618,17 +653,25 @@ function claudeProjectKey(dir) {
 }
 
 // What may stand in a file that gets committed: env values become ${NAME} references (Claude Code expands
-// them when it starts the server), and a header is written only when its value is such a reference.
+// them when it starts the server), a header is written only when its value is such a reference, and a secret in
+// the command, its arguments or the URL is refused.
 function committable(entry) {
+  const secret = secretIn(entry);
+  if (secret)
+    throw new Error(
+      secret +
+        ' is a secret that would be written into .mcp.json, which is meant to be committed; use an environment ' +
+        'variable reference like ${NAME} there, or give it to the server in env',
+    );
   const out = Object.assign({}, entry);
   const names = Object.keys(entry.env || {});
   if (names.length) {
     out.env = {};
     names.forEach(function (k) {
-      out.env[k] = /\$\{/.test(entry.env[k]) ? entry.env[k] : '${' + k + '}';
+      out.env[k] = isReference(k, entry.env[k]) ? entry.env[k] : '${' + k + '}';
     });
   }
-  const literal = Object.keys(entry.headers || {}).filter((h) => !/\$\{/.test(String(entry.headers[h])));
+  const literal = Object.keys(entry.headers || {}).filter((h) => !isReference(h, entry.headers[h]));
   if (literal.length)
     throw new Error(
       'the header value of ' +
@@ -660,7 +703,8 @@ function setScoped(ctx, name, scope, dir, enabled) {
       envNames: Object.keys((shared && shared.env) || {}).filter((k) => def.env[k] !== shared.env[k]),
     };
   }
-  const cfg = claude.loadForWrite(ctx.claudeConfigPath);
+  const real = realTarget(ctx.claudeConfigPath);
+  const cfg = claude.loadForWrite(real);
   const own = function (o, k) {
     if (!o[k] || typeof o[k] !== 'object' || Array.isArray(o[k])) o[k] = {};
     return o[k];
@@ -670,7 +714,7 @@ function setScoped(ctx, name, scope, dir, enabled) {
     const servers = own(own(own(cfg, 'projects'), key), 'mcpServers');
     if (enabled) servers[name] = mergeEntry(servers[name], entry);
     else delete servers[name];
-    claude.writeConfig(ctx.claudeConfigPath, cfg);
+    claude.writeConfig(real, cfg);
   }
   return { file: ctx.claudeConfigPath, project: key, envNames: [] };
 }
@@ -692,7 +736,8 @@ function surfaces(ctx) {
     // 'ready' means the file is on disk; 'will-create' means the agent is installed and enable
     // would write it. They are different facts and the report must not blur them.
     if (!fs.existsSync(r.file)) {
-      row.state = 'will-create';
+      row.state = isLink(r.file) ? 'unreadable' : 'will-create';
+      if (isLink(r.file)) row.error = r.file + ' is a symbolic link to a file that does not exist';
       return row;
     }
     row.state = 'ready';

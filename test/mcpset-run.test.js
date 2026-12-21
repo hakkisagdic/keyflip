@@ -415,6 +415,32 @@ test('codex: what its overrides cannot express is refused by name', function (t)
   assert.throws(again, /other variables or headers than the registry/);
 });
 
+test('codex: a secret in a URL or an argument is refused with its place, a ${NAME} reference is not', function (t) {
+  const ctx = mkCtx(t);
+  ctx.codexHome = path.join(ctx.home, '.codex');
+  const argv = function (def) {
+    mcpreg.add(ctx, 'srv', def);
+    mcpset.define(ctx, 's', ['srv']);
+    return mcprun.plan(ctx, 's', ['codex', 'exec'], { env: {}, cwd: ctx.home }).cmdFor(null).join(' ');
+  };
+  const V = 'FAKE-plain'; // nothing about the value itself looks like a key
+  [
+    [{ url: 'https://h.example/mcp?token=' + V }, /query parameter 'token'/],
+    [{ url: 'https://' + V + '@h.example/mcp' }, /user name or password in a URL/],
+    [{ command: 'srv', args: ['--api-key', V] }, /argument --api-key/],
+    [{ command: 'srv', args: ['--db-password=' + V] }, /argument --db-password/],
+    [{ url: 'https://h.example/mcp', headersHelper: 'print --secret ' + V }, /argument --secret/],
+  ].forEach(function (c) {
+    assert.throws(
+      () => argv(c[0]),
+      (e) => c[1].test(e.message) && /environment variable reference/.test(e.message) && e.message.indexOf(V) === -1,
+      JSON.stringify(c[0]),
+    );
+    mcpreg.remove(ctx, 'srv');
+  });
+  assert.match(argv({ command: 'srv', args: ['--api-key', '${SRV_KEY}'] }), /"--api-key", ?"\$\{SRV_KEY\}"/);
+});
+
 test('gemini: the filter option, last on the line, and only for servers its settings hold', function (t) {
   const ctx = mkCtx(t);
   seed(ctx);

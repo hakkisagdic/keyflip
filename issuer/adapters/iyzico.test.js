@@ -108,6 +108,30 @@ test('parseEvent maps a refund/cancel event to refund', () => {
   assert.strictEqual(ev.type, 'refund');
 });
 
+test('a refund that did not succeed moved no money', () => {
+  const kind = (over) => {
+    const body = Object.assign(
+      { iyziEventType: 'REFUND', paymentId: '1', paymentConversationId: 'o', price: '5.00' },
+      over,
+    );
+    const ev = iyzico.parseEvent(Buffer.from(JSON.stringify(Object.assign({ currency: 'TRY' }, body)), 'utf8'));
+    return [ev.type, ev.money && ev.money.kind];
+  };
+  assert.deepStrictEqual(kind({ status: 'SUCCESS' }), ['refund', 'refund']);
+  assert.deepStrictEqual(kind({ status: 'FAILURE' }), ['other', null]);
+  assert.deepStrictEqual(kind({}), ['other', null]);
+  assert.deepStrictEqual(kind({ iyziEventType: 'REFUND_RETRY_FAILURE', status: 'SUCCESS' }), ['other', null]);
+  assert.deepStrictEqual(kind({ iyziEventType: 'REFUND_RETRY_SUCCESS', status: 'SUCCESS' }), ['refund', 'refund']);
+});
+
+test('the payment id is the one the signature covers, whatever else the body names', () => {
+  const id = (over) =>
+    iyzico.parseEvent(Buffer.from(JSON.stringify(Object.assign(directBody(), over)), 'utf8')).money.paymentId;
+  assert.strictEqual(id({ iyziPaymentId: 'other' }), '22416032');
+  assert.strictEqual(id({ iyziPaymentId: '99', token: 'tok_abc' }), '99', 'hosted checkout signs iyziPaymentId');
+  assert.strictEqual(id({ paymentId: undefined, iyziPaymentId: 'unsigned' }), null);
+});
+
 test('parseEvent maps a failed payment to other', () => {
   const body = Object.assign(directBody(), { status: 'FAILURE' });
   const ev = iyzico.parseEvent(Buffer.from(JSON.stringify(body), 'utf8'));

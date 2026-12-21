@@ -1670,6 +1670,89 @@ test('no license is minted for money that could not be recorded; the provider is
   }
 });
 
+// ---- held licenses: the money is not what the plan asks for ----
+async function heldRun(t, extra) {
+  const { InvoiceLedger } = require('./invoices');
+  const invoices = new InvoiceLedger({});
+  const events = new EventLog({});
+  let mailed = 0;
+  const h = moneyHarness(
+    invoices,
+    Object.assign({ events: events, deliverLicense: () => void mailed++, priceRule: () => 'hold-lower' }, extra || {}),
+  );
+  const port = await listen(h.issuer.server);
+  t.after(() => h.issuer.server.close());
+  return {
+    invoices: invoices,
+    h: h,
+    held: () => events.recent(50).filter((e) => e.event === 'license.held'),
+    mailed: () => mailed,
+    buy: (id, over) =>
+      send(h, port, {
+        type: 'purchase',
+        email: 'a@b.co',
+        product: 'plan-pro',
+        orderId: 'o-' + id,
+        money: Object.assign({}, PAID, { paymentId: id }, over),
+      }),
+    refund: (id, over) =>
+      send(h, port, {
+        type: 'refund',
+        orderId: 'o-' + id,
+        money: Object.assign({ kind: 'refund', paymentId: id, amount: 1000, currency: 'USD', cumulative: true }, over),
+      }),
+  };
+}
+const HELD = { issued: false, held: true };
+
+test('another currency holds the license: 200, nothing minted or mailed, the operator sees it', async function (t) {
+  const r = await heldRun(t, { priceRule: () => 'issue' });
+  const res = await r.buy('1', { currency: 'TRY', amount: 1000 });
+  assert.deepStrictEqual([res.status, res.json], [200, HELD]);
+  assert.deepStrictEqual([r.h.state.mintCount, r.mailed(), r.h.issuer.ledger.size], [0, 0, 0]);
+  const e = r.held()[0];
+  assert.deepStrictEqual(
+    [e.orderId, e.email, e.tier, e.note.split(':')[0]],
+    ['o-1', 'a@b.co', 'pro', 'currency-differs'],
+  );
+  assert.deepStrictEqual(r.invoices.lines[0].flags, ['currency-differs']);
+  // a currency whose amounts keyflip does not read
+  assert.deepStrictEqual((await r.buy('2', { currency: 'JPY', amount: null })).json, HELD);
+  assert.deepStrictEqual(r.invoices.lines[1].flags, ['no-amount', 'currency-differs']);
+});
+
+test('a refund that came before its purchase holds the license, by payment id or by order id', async function (t) {
+  const r = await heldRun(t);
+  await r.refund('1');
+  assert.deepStrictEqual((await r.buy('1')).json, HELD);
+  await r.refund('2', { paymentId: null, amount: 1 }); // the notice names the order only
+  assert.deepStrictEqual((await r.buy('2')).json, HELD);
+  assert.strictEqual(r.held()[0].note.split(':')[0], 'refunded-before-license');
+  assert.deepStrictEqual([r.h.state.mintCount, r.mailed()], [0, 0]);
+  assert.strictEqual((await r.buy('3')).json.issued, true, 'another order is not touched');
+  await r.refund('3');
+  assert.strictEqual((await r.buy('3')).json.idempotent, true, 'issued first, refunded later: as before');
+});
+
+test('less than the price is held by default; the setting decides', async function (t) {
+  const r = await heldRun(t);
+  assert.deepStrictEqual((await r.buy('1', { amount: 999 })).json, HELD);
+  assert.deepStrictEqual((await r.buy('1', { amount: 1000 })).json, HELD, 'the first notice counts, not a changed one');
+  assert.strictEqual(r.held()[0].note.split(':')[0], 'paid-less');
+  assert.strictEqual((await r.buy('2', { amount: 1001 })).json.issued, true, 'more than the price is only flagged');
+  assert.deepStrictEqual(r.invoices.lines[1].flags, ['price-differs']);
+  assert.strictEqual((await r.buy('3', { amount: null })).json.issued, true, 'an amount nobody sent is not "less"');
+
+  const issue = await heldRun(t, { priceRule: () => 'issue' });
+  assert.strictEqual((await issue.buy('1', { amount: 1 })).json.issued, true);
+  assert.deepStrictEqual(issue.invoices.lines[0].flags, ['price-differs']);
+  const hold = await heldRun(t, { priceRule: () => 'hold' });
+  assert.deepStrictEqual((await hold.buy('1', { amount: 1001 })).json, HELD);
+  assert.strictEqual((await hold.buy('2')).json.issued, true);
+  const bare = await heldRun(t, { invoices: null, priceRule: undefined }); // no ledger, the shipped setting
+  assert.deepStrictEqual((await bare.buy('1', { amount: 999 })).json, HELD);
+});
+
 test('configReadiness names the undecided prices and the VAT rate', function () {
   const r = configReadiness();
   assert.ok(r.pendingPlans.indexOf('billing.domesticVatRateBp') !== -1);

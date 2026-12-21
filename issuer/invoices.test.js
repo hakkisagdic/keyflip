@@ -308,3 +308,64 @@ test('Stripe: a checkout session and the invoice of the same payment are one lin
     null,
   );
 });
+
+// ---- an iyzico notice proves less than it says (its signature covers no amount and no refund id) ----
+const REFUND = { iyziEventType: 'REFUND', paymentId: 'p1', paymentConversationId: 'o-p1', status: 'SUCCESS' };
+function iyzicoLedger(file) {
+  const l = ledger(file);
+  l.record('iyzico', pay('p1', 12000), TRY);
+  const send = (over) =>
+    l.record(
+      'iyzico',
+      iyzico.parseEvent(Buffer.from(JSON.stringify(Object.assign({ currency: 'TRY' }, REFUND, over)))),
+    );
+  return { l: l, send: send };
+}
+
+test('iyzico: a refund amount is flagged as unsigned, and one signature sent again as another refund stays open', () => {
+  const { l, send } = iyzicoLedger();
+  const first = send({ iyziReferenceCode: 'r1', price: '10.00' }).line;
+  assert.deepStrictEqual([first.gross, first.flags], [1000, ['amount-not-signed']]);
+  l.accept(first.key, 'on the statement');
+  assert.strictEqual(l.taxReport('2026-12').complete, true);
+  assert.strictEqual(send({ iyziReferenceCode: 'r1', price: '50.00' }).duplicate, true, 'the same reference');
+  const again = send({ iyziReferenceCode: 'zz', price: '50.00' }).line; // same signed fields, so same signature
+  let r = l.taxReport('2026-12');
+  assert.deepStrictEqual([r.complete, r.open.map((o) => o.key)], [false, [again.key]]);
+
+  // the forged line took 50.00 of the tax base from the next refund: once it is ignored, the numbers are as if it never came
+  const rest = send({ iyziReferenceCode: 'r2', price: '110.00' }).line;
+  assert.ok(rest.flags.includes('more-than-paid'));
+  l.ignore(again.key, 'not on the statement');
+  l.accept(rest.key, 'on the statement');
+  r = l.taxReport('2026-12');
+  const g = r.groups[0];
+  assert.deepStrictEqual([r.complete, g.refunds, g.refundedGross, g.refundedVat, g.netVat], [true, 2, 12000, 2000, 0]);
+  assert.strictEqual(
+    l.reconcile('iyzico', [{ paymentId: 'p1', currency: 'TRY', gross: 12000, refunded: 12000 }]).ok,
+    true,
+  );
+});
+
+test('iyzico: a second equal refund without a reference is written and flagged; the same notice again is not', () => {
+  const file = tmp();
+  const { l, send } = iyzicoLedger(file);
+  assert.deepStrictEqual(send({ price: '10.00' }).line.flags, ['amount-not-signed']);
+  const second = send({ price: '10.00' });
+  assert.strictEqual(second.recorded, true);
+  assert.deepStrictEqual(second.line.flags, ['maybe-repeat', 'amount-not-signed']);
+  assert.strictEqual(send({ price: '10.00' }).line.key, 'iyzico:refund:p1:1000#3');
+  assert.strictEqual(l.taxReport('2026-12').groups[0].refundedGross, 3000);
+
+  const timed = { price: '20.00', iyziEventTime: Date.parse('2026-12-09T10:00:00.000Z') };
+  assert.strictEqual(send(timed).recorded, true);
+  assert.strictEqual(send(timed).duplicate, true, 'the same time: the provider sent it again');
+  const later = send(Object.assign({}, timed, { iyziEventTime: timed.iyziEventTime + 1000 }));
+  assert.ok(later.line.flags.includes('maybe-repeat'));
+
+  assert.throws(() => l.ignore('iyzico:payment:p1', 'x'), /only a flagged refund/);
+  assert.throws(() => l.ignore('nope', 'x'), /no line nope/);
+  assert.throws(() => l.ignore(second.line.key, ' '), /say why/);
+  assert.strictEqual(main(['ignore', second.line.key, 'sent', 'twice'], { file: file, print: () => {} }), 0);
+  assert.strictEqual(ledger(file).taxReport('2026-12').groups[0].refundedGross, 6000, 'also after a restart');
+});

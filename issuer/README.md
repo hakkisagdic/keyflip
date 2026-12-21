@@ -51,7 +51,8 @@ Edit it, restart the server, done. Nothing else is a source of truth.
   "plans": {
     "pro-monthly-try": { "tier": "pro", "months": 1, "currency": "TRY", "priceMinor": null, "tax": "domestic" },
   },
-  "billing": { "domesticVatRateBp": null },
+  // onPriceDiffers: does a license go out when the buyer did not pay the plan's price? See "Held licenses".
+  "billing": { "domesticVatRateBp": null, "onPriceDiffers": "hold-lower" },
 
   // A product may also state "seats": N (how many people a team license covers). Without it the
   // license names no seat count and the client enforces none. A license WITH seats needs a keyflip
@@ -245,6 +246,38 @@ events is issued once.
 
 ---
 
+## Lemon Squeezy
+
+Subscribe the webhook to `order_created` and `order_refunded`. A new subscription
+also sends `subscription_created`; it names the order it belongs to and mints
+nothing, because the order is the sale.
+
+---
+
+## Held licenses
+
+A license does not go out by itself when the money is not what the plan asks for:
+
+| reason in the event log   | when                                                               | can be changed           |
+| ------------------------- | ------------------------------------------------------------------ | ------------------------ |
+| `currency-differs`        | the payment is in another currency than the plan                   | no                       |
+| `refunded-before-license` | a refund of that order, also a partial one, came before the sale   | no                       |
+| `paid-less`               | the buyer paid less than the plan's price (a coupon, a free order) | `billing.onPriceDiffers` |
+| `price-differs`           | the buyer paid more than the plan's price                          | `billing.onPriceDiffers` |
+
+`billing.onPriceDiffers` in `issuer.config.json`: `hold-lower` (the default) holds
+a license when less was paid and issues it when more was paid; `hold` holds both;
+`issue` holds neither. **Decide this before sales open:** with coupons in the shop,
+`issue` sends the license and only flags the invoice line. A payment whose amount
+the provider did not send (iyzico) is not held; its invoice line says `no-amount`.
+
+A held order is answered with `200 {issued:false, held:true}`, so the provider does
+not retry. It is in the event log as `license.held` (the admin panel shows it) with
+the order, the buyer and the reason. Settle it by hand: refund the buyer at the
+provider, or issue the license from the admin panel.
+
+---
+
 ## Delivery and retries
 
 An order enters the dedupe ledger only after `deliverLicense` finishes. When it throws or rejects, the webhook records `license.delivery_failed` and answers `502 {error:'delivery failed'}`, so the retry mints and delivers again. When it exceeds `deliveryTimeoutMs` (default 15000) the answer is the same 502, but a retry answers `503` until the delivery finishes: a late success enters the ledger (the next retry gets `idempotent`), a late failure frees the order. After `deliveryAbandonMs` (default 600000) an unfinished delivery is given up (`license.delivery_abandoned`). A second webhook while delivery runs answers `503`.
@@ -265,7 +298,9 @@ merchant of record invoices its buyers itself. Nothing here sends anything.
 - **Whole minor units.** An amount is kuruş or cents, never a fraction. The
   rounding rules are at the top of `money.js`: VAT inside a price is rounded half
   up once per payment, and refunds in parts give back exactly the VAT of the payment.
-- **Append-only.** No line is changed or removed. A repeated webhook writes nothing.
+- **Append-only.** No line is changed or removed. A repeated webhook writes nothing;
+  only a second equal refund without a reference or a time of its own cannot be told
+  from a repeat, so it is written with the flag `maybe-repeat`.
 - **Unknown is not zero.** A line that lacks its amount, plan or VAT rate, or whose
   amount is not the catalogue price, carries a flag, and the report stays open.
 - **No personal data.** A line has order and payment ids, no e-mail address.
@@ -286,6 +321,7 @@ node issuer/invoices.js report 2026-12                          # VAT and revenu
 node issuer/invoices.js reconcile iyzico statement.csv 2026-12  # against the provider's own statement
 node issuer/invoices.js amount iyzico <paymentId> 1250.00 TRY   # an amount or plan the webhook lacked
 node issuer/invoices.js accept <key> "10 % coupon"              # a flagged line that is right
+node issuer/invoices.js ignore <key> "sent twice"               # a flagged refund that never happened
 ```
 
 `report` and `reconcile` exit with `2` while something is open. The statement is a
@@ -295,7 +331,10 @@ that money moved and no webhook arrived: that customer may still wait for a lice
 
 **iyzico:** its webhook signature does not cover the amount, and a notice may come
 without one. Such lines carry `amount-not-signed` or `no-amount`: check them
-against the statement, then use `accept` or `amount`.
+against the statement, then use `accept` or `amount`. All partial refunds of one
+payment carry the same signature, so a refund line is proof that a notice came, not
+that money went back: one that the statement does not have is closed with `ignore`.
+A refund counts only with the status `SUCCESS`.
 
 ---
 
@@ -394,7 +433,9 @@ yönlendirilir; Stripe yalnızca TR dışı bölgelerde (`default`) kullanılır
 
 **Fatura defteri** (`invoices.js`): her ödeme ve iade kuruş/cent olarak
 `issuer/state/invoices.jsonl` dosyasına yalnızca eklenir. Fiyatlar ve KDV oranı
-`issuer.config.json` içinde `null` gelir; doldurulmadan ürün satılmaz. Bu defter
+`issuer.config.json` içinde `null` gelir; doldurulmadan ürün satılmaz. Eksik ödeme, başka para birimi
+veya önce gelen iade varsa lisans gönderilmez, bekletilir (`license.held`);
+eksik ödemede ne olacağını `billing.onPriceDiffers` belirler. Bu defter
 yasal belge değildir: e-Arşiv / e-Fatura muhasebe programında kesilir. Aylık döküm:
 `node issuer/invoices.js report 2026-12`.
 

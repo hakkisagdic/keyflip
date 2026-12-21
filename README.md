@@ -1687,6 +1687,9 @@ keyflip mcpreg enable web --local                 # this project, this user (~/.
 keyflip mcpreg enable web --project --dir ~/repo  # <repo>/.mcp.json: env values become ${NAME}, never the value
 ```
 
+`--project`, and an MCP set for Codex, refuse a server whose URL or arguments hold a secret (`https://user:key@…`,
+`?token=…`, `--api-key …`): put an environment variable reference such as `${NAME}` there, or give the value in env.
+
 #### Named MCP sets: one agent, only these servers
 
 ```bash
