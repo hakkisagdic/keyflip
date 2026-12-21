@@ -1683,6 +1683,10 @@ keyflip mcpreg enable web --local                 # bu proje, bu kullanıcı (~/
 keyflip mcpreg enable web --project --dir ~/repo  # <repo>/.mcp.json: env değerleri ${AD} olur, değerin kendisi yazılmaz
 ```
 
+`--project` ve Codex için MCP kümesi, URL'sinde ya da argümanlarında gizli değer olan sunucuyu reddeder
+(`https://kullanıcı:anahtar@…`, `?token=…`, `--api-key …`): oraya `${AD}` gibi bir ortam değişkeni başvurusu yazın
+ya da değeri env ile verin.
+
 #### Adlı MCP kümeleri: bir ajan, yalnızca bu sunucular
 
 ```bash

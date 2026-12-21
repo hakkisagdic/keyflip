@@ -17,6 +17,7 @@ import * as _selfbin from './selfbin.js';
 import * as _codex from './codex.js';
 import * as _toml from './tomlmcp.js';
 import * as _jsonc from './jsoncedit.js';
+import { secretIn, isReference } from './mcpsecret.js';
 
 function regFile(ctx) {
   return path.join(ctx.configDir, 'mcp-registry.json');
@@ -618,17 +619,25 @@ function claudeProjectKey(dir) {
 }
 
 // What may stand in a file that gets committed: env values become ${NAME} references (Claude Code expands
-// them when it starts the server), and a header is written only when its value is such a reference.
+// them when it starts the server), a header is written only when its value is such a reference, and a secret in
+// the command, its arguments or the URL is refused.
 function committable(entry) {
+  const secret = secretIn(entry);
+  if (secret)
+    throw new Error(
+      secret +
+        ' is a secret that would be written into .mcp.json, which is meant to be committed; use an environment ' +
+        'variable reference like ${NAME} there, or give it to the server in env',
+    );
   const out = Object.assign({}, entry);
   const names = Object.keys(entry.env || {});
   if (names.length) {
     out.env = {};
     names.forEach(function (k) {
-      out.env[k] = /\$\{/.test(entry.env[k]) ? entry.env[k] : '${' + k + '}';
+      out.env[k] = isReference(k, entry.env[k]) ? entry.env[k] : '${' + k + '}';
     });
   }
-  const literal = Object.keys(entry.headers || {}).filter((h) => !/\$\{/.test(String(entry.headers[h])));
+  const literal = Object.keys(entry.headers || {}).filter((h) => !isReference(h, entry.headers[h]));
   if (literal.length)
     throw new Error(
       'the header value of ' +

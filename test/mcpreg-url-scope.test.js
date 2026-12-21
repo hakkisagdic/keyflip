@@ -283,3 +283,34 @@ test('--project: .mcp.json names variables, never their values', function (t) {
   mcpreg.setScoped(ctx, 's', 'project', none, false);
   assert.strictEqual(fs.existsSync(path.join(none, '.mcp.json')), false, 'disable creates nothing');
 });
+
+test('--project refuses a secret in the URL or the arguments, and writes nothing', function (t) {
+  const ctx = mkCtx(t);
+  const dir = path.join(ctx.home, 'repo');
+  const file = path.join(dir, '.mcp.json');
+  fs.mkdirSync(dir);
+  [
+    { url: URL_ + '?token=FAKE-plain' },
+    { url: 'https://user:FAKE-plain@mcp.example.com/mcp' },
+    { command: 'srv', args: ['--api-key', 'FAKE-plain'] },
+    { command: 'srv', args: ['--token=FAKE-plain'] },
+    { command: 'npx', args: ['mcp-remote', URL_, '--header', 'X-Api-Key: FAKE-plain'] },
+  ].forEach(function (def) {
+    mcpreg.add(ctx, 's', def);
+    const r = cli(ctx, ['mcpreg', 'enable', 's', '--project'], dir);
+    assert.strictEqual(r.status, 1, JSON.stringify(def));
+    assert.match(r.stderr, /written into \.mcp\.json.*environment variable reference like \$\{NAME\}/);
+    assert.strictEqual((r.stdout + r.stderr).indexOf('FAKE-plain'), -1);
+    assert.strictEqual(fs.existsSync(file), false);
+  });
+  const def = { url: URL_ + '?token=${T}', headers: { Authorization: 'Bearer ${T}' } };
+  mcpreg.add(ctx, 'ok', def);
+  mcpreg.setScoped(ctx, 'ok', 'project', dir, true);
+  assert.deepStrictEqual(read(file).mcpServers.ok, Object.assign({ type: 'http' }, def));
+  // a reference beside a secret, or with a secret as its default, is not a reference
+  mcpreg.add(ctx, 'env', { command: 'x', env: { DB: 'postgres://u:FAKE-plain@${HOST}/d', TOKEN: '${T:-FAKE-plain}' } });
+  mcpreg.setScoped(ctx, 'env', 'project', dir, true);
+  assert.deepStrictEqual(read(file).mcpServers.env.env, { DB: '${DB}', TOKEN: '${TOKEN}' });
+  mcpreg.add(ctx, 'ok', { url: URL_, headers: { Authorization: 'FAKE-plain${T}' } });
+  assert.throws(() => mcpreg.setScoped(ctx, 'ok', 'project', dir, true), /header value of Authorization/);
+});

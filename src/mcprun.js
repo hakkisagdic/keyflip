@@ -16,9 +16,9 @@ import path from 'path';
 import crypto from 'crypto';
 import { atomicWrite } from './fsutil.js';
 import { pidAlive } from './pid.js';
-import { redact } from './redact.js';
 import * as mcpreg from './mcpreg.js';
 import * as mcpset from './mcpset.js';
+import { secretIn } from './mcpsecret.js';
 import * as codex from './codex.js';
 import * as toml from './tomlmcp.js';
 
@@ -195,12 +195,15 @@ function planCodex(ctx, servers, args, opts) {
     if (url && s.def.type === 'sse')
       throw refuse("Codex has no SSE transport, which MCP server '" + s.name + "' needs");
     const e = url ? null : mcpreg.entryFor(ctx, s.def);
-    const shown = url ? [s.def.url, s.def.headersHelper || ''] : [e.command].concat(e.args);
-    if (shown.some((v) => redact(String(v)) !== String(v)))
+    const secret = secretIn(url ? { url: s.def.url, headersHelper: s.def.headersHelper } : e);
+    if (secret)
       throw refuse(
         "MCP server '" +
           s.name +
-          "' has a secret in its command or URL, and Codex takes those as arguments other programs can read; move it to env or a header",
+          "' has a secret in its command or URL (" +
+          secret +
+          '), and Codex takes those as arguments other programs can read; move it to env or a header, or write an ' +
+          'environment variable reference like ${NAME} where the server itself reads one',
       );
     if (url) {
       set(s.name, 'url', s.def.url);
