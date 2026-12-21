@@ -1031,6 +1031,18 @@ const SECRET_PATTERNS = [
   { label: 'long-hex-secret', re: /\b[0-9a-fA-F]{40,}\b/, proseSkip: true }, // long hex secret (sha/hmac/hex token)
 ];
 
+/**
+ * A run without the `.`, `_` and `-` at its end (the end of a sentence). Walks back from the end: `/[._-]+$/` tried every
+ * start of a long run of dots again to its end, so 100 KB of `.` before one letter took seconds.
+ * @param {string} run - The matched run.
+ * @returns {string}
+ */
+function trimSentenceEnd(run) {
+  let end = run.length;
+  while (end > 0 && '._-'.includes(run.charAt(end - 1))) end--;
+  return run.slice(0, end);
+}
+
 // FAB-4806: for embedding input only. It covers all of gitleaks' generic-api-key rule, because that text has to pass a
 // gitleaks scan with no finding: a bare `key`/`access`/`creds`, the separators `||`, `?=`, `>`, `,` and `:::=`, a newline,
 // quotes or JSON escapes before the value, and values from 10 characters. It also takes ordinary values (UUIDs, model
@@ -1040,7 +1052,7 @@ const EMBED_ASSIGNED_SECRET = {
   label: 'generic-assigned-secret',
   re: /(?<=(?:access|auth|api|credential|creds|key|passw(?:or)?d|secret|token)[ \t\w.-]{0,20}[\\"'\s]{0,8}(?:=>|:{1,3}=|\|\||\?=|[=:>,])[\\`'"\s=]{0,8})[A-Za-z0-9_.=+/-]{10,}/i,
   validate: function (run) {
-    const match = run.replace(/[._-]+$/, ''); // the end of a sentence
+    const match = trimSentenceEnd(run);
     if (/^[A-Za-z_.-]+$/.test(match) || !/[A-Za-z]/.test(match)) return false; // letters only: gitleaks allows it too
     return Math.max(shannonEntropy(match), shannonEntropy(run)) >= 3.5;
   },
