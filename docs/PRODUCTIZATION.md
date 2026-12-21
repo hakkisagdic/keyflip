@@ -122,6 +122,11 @@ Build order for the issuer scaffold (`issuer/`, separate from the zero-dep CLI):
 `keygen` (Ed25519) → `sign(license)` → adapters `stripe.js` / `lemonsqueezy.js` / `iyzico.js` / `paytr.js`
 → a tiny `node:http` router that dispatches a webhook to the enabled adapter, verifies, signs, delivers.
 
+**Prices and tax (FAB-3369):** the plan catalogue (TRY and USD) is in `issuer/issuer.config.json` with
+every price and the VAT rate still `null`, which keeps each product unsold until they are decided. Payments
+and refunds go to an append-only invoice ledger, with a monthly VAT report and a check against the
+provider's statement: see "Invoices and tax" in `issuer/README.md`. It does not issue the e-Arşiv/e-Fatura.
+
 **Fulfillment flow (provider-agnostic):** `payment succeeded` webhook → a tiny **license-issuer**
 service verifies the webhook signature, signs an Ed25519 license for `{tier, email, expiry}`, and
 delivers it (email + customer portal). Subscription lifecycle (renew/cancel/refund) re-issues or

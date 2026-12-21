@@ -40,11 +40,18 @@ Edit it, restart the server, done. Nothing else is a source of truth.
   // issuer refuses it (a purchase with that id mints nothing) and prints a
   // "not ready" warning at startup. See "Turning the switch on" below.
   "products": {
-    "REPLACE_stripe_pro_yearly": { "tier": "pro", "months": 12 },
-    "REPLACE_lemonsqueezy_team_yearly": { "tier": "team", "months": 12 },
-    "REPLACE_iyzico_pro_monthly": { "tier": "pro", "months": 1 },
-    "REPLACE_paytr_team_yearly": { "tier": "team", "months": 12 },
+    "REPLACE_stripe_pro_yearly": { "tier": "pro", "months": 12, "plan": "pro-yearly-usd" },
+    "REPLACE_lemonsqueezy_team_yearly": { "tier": "team", "months": 12, "plan": "team-yearly-usd-mor" },
+    "REPLACE_iyzico_pro_monthly": { "tier": "pro", "months": 1, "plan": "pro-monthly-try" },
+    "REPLACE_paytr_team_yearly": { "tier": "team", "months": 12, "plan": "team-yearly-try" },
   },
+
+  // The price list: what a product costs and who owes the tax on it. See "Invoices and tax" below.
+  // null = not decided yet, and a product whose plan has a null in it is not sold.
+  "plans": {
+    "pro-monthly-try": { "tier": "pro", "months": 1, "currency": "TRY", "priceMinor": null, "tax": "domestic" },
+  },
+  "billing": { "domesticVatRateBp": null },
 
   // A product may also state "seats": N (how many people a team license covers). Without it the
   // license names no seat count and the client enforces none. A license WITH seats needs a keyflip
@@ -67,7 +74,7 @@ Edit it, restart the server, done. Nothing else is a source of truth.
 | function                                 | answers                                                                              |
 | ---------------------------------------- | ------------------------------------------------------------------------------------ |
 | `providerForRegion(cfg, regionCode)`     | which provider serves this buyer (falls back to `regionRouting.default`)             |
-| `tierForProduct(cfg, providerProductId)` | `{ tier, months }` for a purchased id, or `null` if unknown                          |
+| `tierForProduct(cfg, providerProductId)` | `{ tier, months }` for a purchased id, or `null` if unknown or not priced            |
 | `secretEnvFor(providerId)`               | the **NAME** of the env var holding that provider's webhook secret (never the value) |
 
 ---
@@ -158,6 +165,7 @@ Do them in this order, and do not skip step 4.
 | 2   | the private key is backed up    | the private repo `hakkisagdic/keyflip-secrets` (and a password manager) | a fresh clone of that repo restores `issuer.key` and signs a token                 |
 | 3   | the PSP accounts exist          | iyzico, PayTR, Lemon Squeezy, Stripe dashboards                         | you have the product/price ids and the webhook signing secrets                     |
 | 4   | the product ids are filled in   | `issuer/issuer.config.json`                                             | no key starts with `REPLACE_` anymore                                              |
+| 4b  | the prices are filled in        | `issuer/issuer.config.json`                                             | no `priceMinor` and no `domesticVatRateBp` is `null` anymore                       |
 | 5   | the checkout URLs are filled in | `website/src/checkout.config.json`                                      | the Buy buttons point at real checkout pages, and `salesOpen` is `true`            |
 | 6   | the paywall is switched on      | the environment that runs keyflip                                       | `KEYFLIP_LICENSING=1`                                                              |
 
@@ -180,6 +188,13 @@ for a `REPLACE_…` id, so a purchase carrying it mints nothing (HTTP 422) and t
 event log records `webhook.unmapped` **with the product id in the note** — paste
 that id straight into the config. The issuer also prints a `{"evt":"config",
 "ready":false}` line at startup while any slot is unfilled, so you cannot miss it.
+
+**Step 4b in detail.** `priceMinor` is the price the buyer pays in kuruş or cents
+(`125000` is 1250.00), with the VAT in it for a `domestic` plan.
+`billing.domesticVatRateBp` is the VAT rate in basis points (`2000` is 20 %).
+Neither ships with a value: decide both with your accountant. While one is
+`null`, its products mint nothing (HTTP 422) and the startup line lists it under
+`pendingPlans`.
 
 **Step 6 in detail.** `KEYFLIP_LICENSING=1` is what actually turns the paywall
 on. Until then `requireTier()` is a no-op and every feature is free — that is
@@ -233,6 +248,54 @@ events is issued once.
 ## Delivery and retries
 
 An order enters the dedupe ledger only after `deliverLicense` finishes. When it throws or rejects, the webhook records `license.delivery_failed` and answers `502 {error:'delivery failed'}`, so the retry mints and delivers again. When it exceeds `deliveryTimeoutMs` (default 15000) the answer is the same 502, but a retry answers `503` until the delivery finishes: a late success enters the ledger (the next retry gets `idempotent`), a late failure frees the order. After `deliveryAbandonMs` (default 600000) an unfinished delivery is given up (`license.delivery_abandoned`). A second webhook while delivery runs answers `503`.
+
+---
+
+## Invoices and tax
+
+Every payment and refund a provider reports is written to
+`issuer/state/invoices.jsonl` (`0600`, gitignored), before a license is minted
+and also when none is: money for an unknown product arrived all the same. If the
+line cannot be written, the webhook answers `500` and the provider sends it again.
+
+This ledger is the base for the bookkeeping. **It is not the invoice.** The
+e-Arşiv / e-Fatura is issued in your accounting tool or by the provider, and a
+merchant of record invoices its buyers itself. Nothing here sends anything.
+
+- **Whole minor units.** An amount is kuruş or cents, never a fraction. The
+  rounding rules are at the top of `money.js`: VAT inside a price is rounded half
+  up once per payment, and refunds in parts give back exactly the VAT of the payment.
+- **Append-only.** No line is changed or removed. A repeated webhook writes nothing.
+- **Unknown is not zero.** A line that lacks its amount, plan or VAT rate, or whose
+  amount is not the catalogue price, carries a flag, and the report stays open.
+- **No personal data.** A line has order and payment ids, no e-mail address.
+
+A plan's `tax` says who owes the tax:
+
+| `tax`      | for                                  | in the ledger                                           |
+| ---------- | ------------------------------------ | ------------------------------------------------------- |
+| `domestic` | a sale in Türkiye (iyzico, PayTR)    | VAT at `domesticVatRateBp`, taken out of the price      |
+| `export`   | a sale abroad that you make yourself | no VAT                                                  |
+| `mor`      | a merchant of record (Lemon Squeezy) | no VAT of yours; the tax the MoR charged is noted apart |
+
+Whether a sale abroad counts as an export is a question for your accountant; the
+issuer only applies what the plan says.
+
+```bash
+node issuer/invoices.js report 2026-12                          # VAT and revenue of a month (Turkish time)
+node issuer/invoices.js reconcile iyzico statement.csv 2026-12  # against the provider's own statement
+node issuer/invoices.js amount iyzico <paymentId> 1250.00 TRY   # an amount or plan the webhook lacked
+node issuer/invoices.js accept <key> "10 % coupon"              # a flagged line that is right
+```
+
+`report` and `reconcile` exit with `2` while something is open. The statement is a
+CSV with the header `paymentId,currency,gross,refunded` and amounts like
+`1250.00`; map the provider's export to it. `onlyStatement` in the answer means
+that money moved and no webhook arrived: that customer may still wait for a license.
+
+**iyzico:** its webhook signature does not cover the amount, and a notice may come
+without one. Such lines carry `amount-not-signed` or `no-amount`: check them
+against the statement, then use `accept` or `amount`.
 
 ---
 
@@ -328,6 +391,12 @@ değişkenlerinden (`process.env`) okunur; `config.js` yalnızca değişkenin
 **adını** çözer, değerini asla okumaz/loglamaz. Türkiye'de kayıtlı satıcılar
 Stripe kullanamadığı için **TR bölgesi iyzico'ya** (alternatif olarak PayTR)
 yönlendirilir; Stripe yalnızca TR dışı bölgelerde (`default`) kullanılır.
+
+**Fatura defteri** (`invoices.js`): her ödeme ve iade kuruş/cent olarak
+`issuer/state/invoices.jsonl` dosyasına yalnızca eklenir. Fiyatlar ve KDV oranı
+`issuer.config.json` içinde `null` gelir; doldurulmadan ürün satılmaz. Bu defter
+yasal belge değildir: e-Arşiv / e-Fatura muhasebe programında kesilir. Aylık döküm:
+`node issuer/invoices.js report 2026-12`.
 
 **Yönetim paneli** (`admin.js`): `/admin` altında tek sayfalık bir arayüz ve
 `/admin/api/*` altında JSON API. Panel, `KEYFLIP_ISSUER_ADMIN_TOKEN` ortam

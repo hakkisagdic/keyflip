@@ -140,6 +140,11 @@ function defaultProductToTier(product) {
   return r && r.tier ? r : null;
 }
 
+// The catalogue plan of a product, whether or not it can be sold: money that arrived is recorded either way.
+function defaultPlanForProduct(product) {
+  return require('./plans').planForProduct(cfgData(), product);
+}
+
 // Mint a license token via issuer/sign.js using the issuer private key, which is
 // loaded once from issuer/private/issuer.key (0600) and kept only as an in-memory
 // KeyObject — never logged, serialised, or handed out.
@@ -257,6 +262,7 @@ function readRawBody(req, limit) {
 //   deliveryAbandonMs -> number (default 600000; <= deliveryTimeoutMs disables the post-timeout hold)
 //   expiryFor(tier) -> ISO expiry string | null
 //   now() -> ISO string     ledgerFile -> path | null     ledger -> Map     log -> fn
+//   invoices -> an InvoiceLedger (issuer/invoices.js); planForProduct(product) -> its catalogue plan | null
 //   admin -> an admin handler (issuer/admin.js) mounted at /admin
 //   events -> an EventLog (issuer/store.js) that records what each webhook did
 function createIssuer(deps) {
@@ -295,6 +301,8 @@ function createIssuer(deps) {
   // Both are absent by default so the webhook router keeps working standalone.
   const admin = deps.admin || null;
   const events = deps.events || null;
+  const invoices = deps.invoices || null;
+  const planForProduct = deps.planForProduct || defaultPlanForProduct;
 
   // Record what a webhook did — never the token, never the raw body.
   function recordEvent(evt) {
@@ -525,6 +533,29 @@ function createIssuer(deps) {
     if (!event || typeof event !== 'object') {
       sendJson(res, 400, { error: 'unparseable event' });
       return;
+    }
+
+    // 3b) The money first: a payment or refund goes into the invoice ledger before anything else can fail,
+    // also when its product maps to nothing. The ledger ignores a repeat. If the line cannot be written the
+    // provider gets an error and sends the event again; no license is minted for money nobody recorded.
+    if (invoices) {
+      try {
+        const inv = invoices.record(provider, event, planForProduct(event.product));
+        if (inv && inv.recorded && inv.line.flags.length) {
+          log({ evt: 'invoice', provider: provider, orderId: inv.line.orderId, flags: inv.line.flags });
+          recordEvent({
+            event: 'invoice.flagged',
+            provider: provider,
+            orderId: inv.line.orderId,
+            note: inv.line.kind + ': ' + inv.line.flags.join(', '),
+          });
+        }
+      } catch (e) {
+        log({ evt: 'webhook', provider: provider, status: 500, reason: 'invoice-not-recorded' });
+        recordEvent({ event: 'invoice.failed', provider: provider, note: 'the invoice line was not written' });
+        sendJson(res, 500, { error: 'invoice ledger unavailable' });
+        return;
+      }
     }
 
     if (event.type !== 'purchase') {
@@ -760,11 +791,12 @@ function createIssuer(deps) {
 function configReadiness() {
   try {
     const pending = cfgMod().pendingProducts(cfgData());
-    return { ready: pending.length === 0, pendingProducts: pending };
+    const plans = cfgMod().pendingPlans(cfgData());
+    return { ready: cfgMod().configIsReady(cfgData()), pendingProducts: pending, pendingPlans: plans };
   } catch (e) {
     // A broken config surfaces loudly on first use (validateConfig throws) —
     // here we just report "not ready" rather than crashing the boot.
-    return { ready: false, pendingProducts: [] };
+    return { ready: false, pendingProducts: [], pendingPlans: [] };
   }
 }
 
@@ -790,8 +822,14 @@ function start(deps) {
       storeFile: deps.storeFile || path.join(__dirname, 'state', 'licenses.json'),
       eventLogFile: deps.eventLogFile || path.join(__dirname, 'state', 'events.jsonl'),
     }).handler;
+  const invoices =
+    deps.invoices ||
+    new (require('./invoices').InvoiceLedger)({
+      file: deps.invoiceFile || path.join(__dirname, 'state', 'invoices.jsonl'),
+    });
   const issuer = createIssuer(
     Object.assign({}, deps, {
+      invoices: invoices,
       ledgerFile: ledgerFile,
       events: events,
       admin: admin,
@@ -811,7 +849,8 @@ function start(deps) {
           evt: 'config',
           ready: false,
           pendingProducts: readiness.pendingProducts,
-          note: 'replace every REPLACE_ product id in issuer.config.json with the real PSP product id before selling',
+          pendingPlans: readiness.pendingPlans,
+          note: 'replace every REPLACE_ product id in issuer.config.json with the real PSP product id, and every null price and rate with a decided number, before selling',
         }) + '\n',
       );
     }

@@ -99,14 +99,21 @@ test('pendingProducts: lists exactly the unfilled slots, and readiness follows',
   Object.keys(realCfg.products).forEach(function (id) {
     products[id.replace('REPLACE_', 'real_')] = realCfg.products[id];
   });
-  const filled = cfgMod.validateConfig({
-    activeProviders: realCfg.activeProviders,
-    regionRouting: realCfg.regionRouting,
-    products: products,
-    licenseTtlDaysDefault: realCfg.licenseTtlDaysDefault,
-  });
+  const filled = cfgMod.validateConfig(Object.assign({}, realCfg, { products: products }));
   assert.deepStrictEqual(cfgMod.pendingProducts(filled), []);
-  assert.strictEqual(cfgMod.configIsReady(filled), true);
+  // Real ids alone do not open sales: every price, and the VAT rate, is still undecided.
+  assert.strictEqual(cfgMod.configIsReady(filled), false);
+  Object.keys(products).forEach(function (id) {
+    assert.strictEqual(cfgMod.tierForProduct(filled, id), null, id + ' has no price yet');
+  });
+
+  const plans = {};
+  Object.keys(realCfg.plans).forEach(function (id) {
+    plans[id] = Object.assign({}, realCfg.plans[id], { priceMinor: 100 });
+  });
+  const priced = Object.assign({}, filled, { plans: plans, billing: { domesticVatRateBp: 1000 } });
+  assert.strictEqual(cfgMod.configIsReady(cfgMod.validateConfig(priced)), true);
+  assert.deepStrictEqual(cfgMod.tierForProduct(priced, 'real_iyzico_pro_monthly'), { tier: 'pro', months: 1 });
 });
 
 test('tierForProduct: unknown / prototype ids return null', function () {
