@@ -26,6 +26,7 @@
 const fs = require('fs');
 const path = require('path');
 const money = require('./money');
+const plans = require('./plans');
 
 // Turkish tax periods are calendar months in Turkish time, UTC+3 all year.
 const PERIOD_OFFSET_MS = 3 * 60 * 60 * 1000;
@@ -50,14 +51,12 @@ function taxOf(gross, plan) {
   return { net: s.net, vat: s.tax, flags: [] };
 }
 
-// Did the buyer pay the catalogue price? An MoR may add the buyer's tax on top, so its price without that tax
-// counts too. Only a flag: a coupon is a normal reason, and the license is not held back for it.
+// Did the buyer pay the catalogue price? (plans.js) Only a flag here; whether the license waits is decided in
+// server.js.
 function priceFlags(plan, currency, gross, morTax) {
-  if (!plan || plan.priceMinor === null || gross === null) return [];
-  if (currency !== plan.currency) return ['currency-differs'];
-  if (gross === plan.priceMinor || (plan.tax === 'mor' && morTax !== null && gross - morTax === plan.priceMinor))
-    return [];
-  return ['price-differs'];
+  const c = plans.comparePrice(plan, currency, gross, morTax);
+  if (c === 'currency') return ['currency-differs'];
+  return c === 'lower' || c === 'higher' ? ['price-differs'] : [];
 }
 
 class InvoiceLedger {
@@ -235,6 +234,18 @@ class InvoiceLedger {
 
   _refunded(provider, paymentId) {
     return this._of(provider, paymentId, 'refund').reduce((n, l) => n + (this._ignored(l) ? 0 : l.gross || 0), 0);
+  }
+
+  // Was money given back for this payment or its order? A refund that came before its payment is stored under
+  // whichever of the two ids its notice carried.
+  hasRefund(provider, paymentId, orderId) {
+    return this.lines.some(
+      (l) =>
+        l.kind === 'refund' &&
+        l.provider === provider &&
+        ((paymentId != null && l.paymentId === paymentId) || (orderId != null && l.orderId === orderId)) &&
+        !this._ignored(l),
+    );
   }
 
   // By the payment's own id, else by the order: a refund notice may carry only one of them.
@@ -501,7 +512,7 @@ function main(argv, deps) {
     const ledger = new InvoiceLedger({ file: file, now: deps.now });
     const paid = ledger.payments.get(a + '|' + b);
     const cfg = deps.config || require('./config').loadConfig();
-    const plan = require('./plans').planById(cfg, e || (paid && paid.plan));
+    const plan = plans.planById(cfg, e || (paid && paid.plan));
     const r = ledger.addAmount(a, b, minor, currency, plan, 'entered by hand');
     print(JSON.stringify(r, null, 2));
     return 0;

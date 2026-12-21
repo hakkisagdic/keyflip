@@ -128,7 +128,10 @@ function parseEvent(rawBody /*, headers */) {
   const data = body.data && typeof body.data === 'object' ? body.data : {};
   const attrs = data.attributes && typeof data.attributes === 'object' ? data.attributes : {};
 
-  const type = TYPE_MAP[meta.event_name] || 'other';
+  let type = TYPE_MAP[meta.event_name] || 'other';
+  // A new subscription is announced twice: order_created has the money, subscription_created names that order.
+  // The order is the sale. Minting here too would give out a second license, also when the order's is held.
+  if (meta.event_name === 'subscription_created' && attrs.order_id != null) type = 'other';
   return {
     type: type,
     money: moneyOf(meta.event_name, attrs, data.id != null ? String(data.id) : null),

@@ -11,6 +11,8 @@
 //   5. MINTS an Ed25519-signed license (sign.js -> loadPrivateKey) exactly once
 //      per orderId (idempotency ledger), and
 //   6. answers 200 {issued:true, tier} without ever leaking the token.
+// An order whose money is not what the plan asks for (another currency, less than the price, already given back)
+// mints nothing: it is HELD, answered with 200 {issued:false, held:true} and left to the operator.
 //
 // SECURITY NOTES (load-bearing — read before editing):
 //   * The issuer PRIVATE key never appears here: signing is delegated to sign.js,
@@ -145,6 +147,11 @@ function defaultPlanForProduct(product) {
   return require('./plans').planForProduct(cfgData(), product);
 }
 
+// billing.onPriceDiffers in issuer.config.json (plans.js says what each value does).
+function defaultPriceRule() {
+  return require('./plans').priceRule(cfgData());
+}
+
 // Mint a license token via issuer/sign.js using the issuer private key, which is
 // loaded once from issuer/private/issuer.key (0600) and kept only as an in-memory
 // KeyObject — never logged, serialised, or handed out.
@@ -263,6 +270,7 @@ function readRawBody(req, limit) {
 //   expiryFor(tier) -> ISO expiry string | null
 //   now() -> ISO string     ledgerFile -> path | null     ledger -> Map     log -> fn
 //   invoices -> an InvoiceLedger (issuer/invoices.js); planForProduct(product) -> its catalogue plan | null
+//   priceRule() -> 'hold-lower' | 'hold' | 'issue' (default: billing.onPriceDiffers of the config)
 //   admin -> an admin handler (issuer/admin.js) mounted at /admin
 //   events -> an EventLog (issuer/store.js) that records what each webhook did
 function createIssuer(deps) {
@@ -303,6 +311,23 @@ function createIssuer(deps) {
   const events = deps.events || null;
   const invoices = deps.invoices || null;
   const planForProduct = deps.planForProduct || defaultPlanForProduct;
+  const priceRule = deps.priceRule || defaultPriceRule;
+
+  // Why this purchase must not mint by itself, or null. `line` is the payment as the invoice ledger first wrote it:
+  // it decides, not the body of this request, so a notice sent again with another unsigned amount changes nothing.
+  function holdReason(provider, event, plan, line) {
+    const m = event.money;
+    if (!m) return null; // this provider event says nothing about money
+    if (line && invoices.hasRefund(provider, line.paymentId, event.orderId)) return 'refunded-before-license';
+    const paid = line
+      ? invoices.resolved(line)
+      : {
+          currency: m.currency || null,
+          gross: m.amount == null ? null : m.amount,
+          morTax: m.tax == null ? null : m.tax,
+        };
+    return plan ? require('./plans').holdForPrice(plan, paid, priceRule()) : null;
+  }
 
   // Record what a webhook did — never the token, never the raw body.
   function recordEvent(evt) {
@@ -538,9 +563,11 @@ function createIssuer(deps) {
     // 3b) The money first: a payment or refund goes into the invoice ledger before anything else can fail,
     // also when its product maps to nothing. The ledger ignores a repeat. If the line cannot be written the
     // provider gets an error and sends the event again; no license is minted for money nobody recorded.
+    let paymentLine = null;
     if (invoices) {
       try {
         const inv = invoices.record(provider, event, planForProduct(event.product));
+        if (inv && inv.line && inv.line.kind === 'payment') paymentLine = inv.line;
         if (inv && inv.recorded && inv.line.flags.length) {
           log({ evt: 'invoice', provider: provider, orderId: inv.line.orderId, flags: inv.line.flags });
           recordEvent({
@@ -624,6 +651,24 @@ function createIssuer(deps) {
       return;
     }
     const months = mapped && typeof mapped === 'object' ? mapped.months : undefined;
+
+    // 5b) The money decides whether the license goes out by itself. A held order is not an error of the provider,
+    // so it gets 200 and does not retry; the operator finds it as license.held and settles it by hand. Nothing
+    // enters the dedupe ledger: a notice sent again is judged again.
+    const held = holdReason(provider, event, event.money ? planForProduct(event.product) : null, paymentLine);
+    if (held) {
+      log({ evt: 'webhook', provider: provider, status: 200, orderId: orderId, issued: false, held: held });
+      recordEvent({
+        event: 'license.held',
+        provider: provider,
+        orderId: orderId,
+        email: event.email == null ? '' : String(event.email),
+        tier: tier,
+        note: held + ': no license was sent; refund the buyer or issue one from the admin panel',
+      });
+      sendJson(res, 200, { issued: false, held: true });
+      return;
+    }
 
     // 6) MINT exactly once. The token is handed straight to delivery and never
     // stored in the ledger or logged.

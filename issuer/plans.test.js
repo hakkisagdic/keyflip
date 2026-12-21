@@ -56,6 +56,7 @@ test('a config that contradicts itself is refused, with the place', () => {
     [config({ products: { iyz1: { tier: 'pro', months: 1, plan: 'zzz' } } }), /not in "plans"/],
     [config({ products: { iyz1: { tier: 'pro', months: 1, plan: '__proto__' } } }), /not in "plans"/],
     [config({ billing: { domesticVatRateBp: 0.2 } }), /domesticVatRateBp/],
+    [config({ billing: { onPriceDiffers: 'maybe' } }), /onPriceDiffers.*hold-lower, hold, issue/],
     [config({ plans: [] }), /"plans"/],
   ];
   cases.forEach(([c, re]) => assert.throws(() => cfg.validateConfig(c), re));
@@ -67,4 +68,24 @@ test('planForProduct answers for money that arrived, also when the plan cannot b
   assert.strictEqual(plans.planForProduct(config(), 'other'), null);
   assert.strictEqual(plans.planForProduct(config(), '__proto__'), null);
   assert.strictEqual(plans.planForProduct(config(), null), null);
+});
+
+test('onPriceDiffers: less than the price is held unless the owner says otherwise, another currency always', () => {
+  assert.strictEqual(plans.priceRule(real), 'hold-lower');
+  assert.strictEqual(plans.priceRule(config({ billing: undefined })), 'hold-lower');
+  assert.strictEqual(plans.priceRule(cfg.validateConfig(config({ billing: { onPriceDiffers: 'issue' } }))), 'issue');
+  const hold = (plan, gross, morTax, currency) =>
+    plans.PRICE_RULES.map((r) =>
+      plans.holdForPrice(plan, { currency: currency || plan.currency, gross: gross, morTax: morTax }, r),
+    );
+  assert.deepStrictEqual(hold(TRY, 11999, null), ['paid-less', 'paid-less', null]);
+  assert.deepStrictEqual(hold(TRY, 12001, null), [null, 'price-differs', null]);
+  assert.deepStrictEqual(hold(TRY, 12000, null), [null, null, null]);
+  assert.deepStrictEqual(hold(TRY, null, null), [null, null, null]);
+  assert.deepStrictEqual(hold(TRY, 12000, null, 'USD'), ['currency-differs', 'currency-differs', 'currency-differs']);
+  assert.deepStrictEqual(hold(Object.assign({}, TRY, { priceMinor: null }), 1, null), [null, null, null]);
+  const mor = Object.assign({}, TRY, { currency: 'USD', priceMinor: 1000, tax: 'mor' });
+  assert.deepStrictEqual(hold(mor, 1190, 190), [null, null, null], 'the buyer tax on top');
+  assert.deepStrictEqual(hold(mor, 1000, 160), [null, null, null], 'the buyer tax inside');
+  assert.deepStrictEqual(hold(mor, 1071, 171), ['paid-less', 'paid-less', null], 'a coupon hidden by the tax');
 });
