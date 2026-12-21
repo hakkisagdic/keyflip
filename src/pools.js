@@ -3019,6 +3019,7 @@ async function alarmBurnRisk(ctx, snap, deps) {
 }
 
 // ---------------------------------------------------------------------------------------------------- usable
+const SAVED_BALANCE_MS = 2 * HOUR_MS; // the pool watch reads once an hour: a saved balance stands until the one after
 const KNOWN_POOL_SOURCES = Object.keys(READERS).filter((k) => k !== 'recorded');
 
 function usageError(msg) {
@@ -3091,6 +3092,33 @@ function windowBlock(r, nowMs) {
   };
 }
 
+// An account whose live balances are all used up cannot take a job, whatever its usage windows still allow. Only a fresh
+// reading says so: money may have been added since an old one, and a balance past its own end is no reading at all.
+// Kiro is left out: a Kiro login may run past its limit, and `pools pick` parks a spent one until its reset.
+// -> one blocker or null; opensAtMs is Infinity when only new credit opens the account.
+function emptyBalanceBlock(rows, nowMs) {
+  const live = rows.filter(function (r) {
+    if (r.kind !== 'balance' || r.source === 'kiro' || r.state !== 'live') return false;
+    if (typeof r.left !== 'number' || !isoOrNull(r.asOf)) return false;
+    const endMs = Date.parse(r.resetsAt || r.expiresAt || '');
+    return !(Number.isFinite(endMs) && endMs <= nowMs);
+  });
+  if (!live.length || live.some((r) => r.left > 0 || r.overage > 0)) return null;
+  // Command Code grants its monthly credit again when the paid period ends; any other expiry only takes money away.
+  const opens = live
+    .map((r) => isoOrNull(r.resetsAt || (r.source === 'commandcode' ? r.expiresAt : null)))
+    .filter(Boolean)
+    .sort()[0];
+  return {
+    opensAt: opens || null,
+    opensAtMs: opens ? Date.parse(opens) : Infinity,
+    reason:
+      live.map((r) => r.pool).join(', ') +
+      ' balance used up, ' +
+      (opens ? 'opens ' + fmtIsoShort(opens) : 'opens when credit is added'),
+  };
+}
+
 function parkBlock(entry, nowMs, ctx) {
   if (!isObj(entry)) return null;
   const opensAt = isoOrNull(entry.until);
@@ -3137,7 +3165,10 @@ function readSavedRows(ctx, source, nowMs, f, strictFs, meta) {
     rows.forEach(function (r) {
       if (!isRecordedRow(r) || r.source !== source) return;
       const asOf = isoOrNull(r.asOf) || fallbackAsOf || null;
-      raw.push(asOf && r.asOf !== asOf ? Object.assign({}, r, { asOf: asOf }) : r);
+      const row = asOf && r.asOf !== asOf ? Object.assign({}, r, { asOf: asOf }) : r;
+      // the state was written with the row: a balance read too long ago is not live any more
+      const old = row.kind === 'balance' && row.state === 'live' && nowMs - Date.parse(asOf || '') > SAVED_BALANCE_MS;
+      raw.push(old ? Object.assign({}, row, { state: 'stale' }) : row);
     });
   };
 
@@ -3176,6 +3207,7 @@ function readSavedRows(ctx, source, nowMs, f, strictFs, meta) {
             expiresAt: r.expiresAt,
             noExpiry: r.noExpiry,
             asOf: r.asOf,
+            staleAfterS: DAY_MS / 1000,
             note: r.note,
           },
           nowMs,
@@ -3279,6 +3311,7 @@ function readSavedRows(ctx, source, nowMs, f, strictFs, meta) {
             expiresAt: g.expires_at || null,
             noExpiry: !g.expires_at,
             asOf: g.read_at,
+            staleAfterS: SAVED_BALANCE_MS / 1000,
           },
           nowMs,
         ),
@@ -3420,6 +3453,8 @@ function checkUsable(ctx, rawTarget, deps) {
       const wb = windowBlock(r, nowMs);
       if (wb) blockers.push(wb);
     });
+    const empty = emptyBalanceBlock(acctRows, nowMs);
+    if (empty) blockers.push(empty);
     if (!blockers.length) {
       return { usable: true, hasReading: hasReading, blocker: null };
     }

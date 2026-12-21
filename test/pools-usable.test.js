@@ -1246,3 +1246,70 @@ test('pools usable: pools/last/<source>.json respects readLast wholeness and rec
     assert.strictEqual(eisJson.warnings.includes(ctx.home), false, 'warning must scrub ctx.home');
   }
 });
+
+// FAB-4850: an account with nothing left to pay with cannot take a job, whatever its windows allow.
+function emptyRow(over) {
+  return pools.makePool(
+    Object.assign(
+      { source: 'commandcode', account: 'alice', pool: 'monthly', kind: 'balance', unit: 'usd', used: 10, left: 0 },
+      { expiresAt: iso(NOW + 9 * 24 * H), asOf: iso(NOW) },
+      over,
+    ),
+    NOW,
+  );
+}
+function saveCommandCode(ctx, rows) {
+  writeJson(path.join(ctx.configDir, 'pools', 'commandcode-usage.json'), { version: 1, readAt: iso(NOW), rows: rows });
+}
+
+test('pools usable: a used-up balance blocks the account; another live balance, an old or an over one does not', async (t) => {
+  const ctx = ctxFor(t);
+  const ask = (target, at) => pools.checkUsable(ctx, target, throwingDeps(at));
+  const open = {
+    pool: 'weekly',
+    kind: 'window',
+    used: 1,
+    left: 5,
+    total: 6,
+    resetsAt: iso(NOW + 30 * H),
+    expiresAt: null,
+  };
+  saveCommandCode(ctx, [emptyRow(), emptyRow(open)]);
+  const r = ask('commandcode');
+  assert.deepStrictEqual([r.usable, r.opensAt], [false, iso(NOW + 9 * 24 * H)]);
+  assert.match(r.reason, /^monthly balance used up, opens /);
+  const cap = makeIo(false);
+  await pools.runCli(ctx, ['usable', 'commandcode'], cap.io, throwingDeps(NOW));
+  assert.strictEqual(cap.exitCode, 1);
+
+  // the reading grows old, or its period ends: it says nothing any more
+  assert.strictEqual(ask('commandcode', NOW + H).usable, false);
+  assert.strictEqual(ask('commandcode', NOW + 3 * H).usable, true);
+  saveCommandCode(ctx, [emptyRow({ expiresAt: iso(NOW + H) })]);
+  assert.strictEqual(ask('commandcode', NOW + 1.5 * H).usable, true);
+  for (const state of ['stale', 'ended', 'unknown']) {
+    saveCommandCode(ctx, [Object.assign(emptyRow(), { state: state })]);
+    assert.strictEqual(ask('commandcode').usable, true, state);
+  }
+  // money left in another live balance of the same account, but not in another account's
+  saveCommandCode(ctx, [emptyRow(), emptyRow({ pool: 'extra', used: 0, left: 2 })]);
+  assert.strictEqual(ask('commandcode:alice').usable, true);
+  saveCommandCode(ctx, [emptyRow(), emptyRow({ account: 'bob', left: 2 })]);
+  assert.strictEqual(ask('commandcode:alice').usable, false);
+  assert.strictEqual(ask('commandcode').usable, true);
+});
+
+test('pools usable: an empty balance without a renewal date has no opening time; Kiro may run past its limit', (t) => {
+  const ctx = ctxFor(t);
+  const ask = (target) => pools.checkUsable(ctx, target, throwingDeps(NOW));
+  writeJson(path.join(ctx.configDir, 'pools', 'qoder-usage.json'), {
+    result: { raw_ok: true, plan: 'Free', credits_used: 700, credits_total: 700, credits_left: 0, read_at: iso(NOW) },
+  });
+  const q = ask('qoder');
+  assert.deepStrictEqual([q.usable, q.opensAt], [false, null]);
+  assert.match(q.reason, /opens when credit is added/);
+  pools.recordPool(ctx, { source: 'router', account: 'a', pool: 'credit', left: 0, noExpiry: true }, { nowMs: NOW });
+  assert.strictEqual(ask('router:a').usable, false);
+  pools.recordPool(ctx, { source: 'kiro', account: 'spare', pool: 'monthly', left: 0, noExpiry: true }, { nowMs: NOW });
+  assert.strictEqual(ask('kiro:spare').usable, true);
+});

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`keyflip pools usable` answers no at an empty balance (FAB-4850, `src/pools.js`).** An account whose fresh balances are all used up is blocked even when its weekly and five-hour windows are open; the answer names the next period for Command Code, and has no opening time when only new credit helps. An old reading blocks nothing, and Kiro, which may run past its limit, is judged as before.
 - **A purchased Console balance that leaves the page is reported (FAB-5243, `src/pools.js`).** When a figure turns into none, `api-purchased-dropped` is raised once with the last figure and stays open until a figure is back; the row stays in `keyflip pools` with that reason.
 - **An agy login is held back for a day only when agy refused it (FAB-3513, `src/agyusage.js`, `src/surfacesteps.js`, `src/toolswitch.js`).** A reading that timed out, did not start or failed on the network still takes the switch back, but the login stays a target.
 - **A renewed ChatGPT login is not lost when a file cannot be written, and autoswitch leaves a refused one alone (FAB-5760, `src/codex.js`, `src/toolswitch.js`).** The saved copy is written before the live `auth.json`, a failed write has its own error that says where the new login is kept, and an older live file is never saved over it or sent to the server again. Autoswitch passes over a saved account the server refused until it is captured again.
