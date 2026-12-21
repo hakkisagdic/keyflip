@@ -211,7 +211,7 @@ keyflip link [name|--remove]  # map this directory tree to an account for `run`
 keyflip shell-init <bash|zsh|fish>   # print a shell hook so `cd` auto-activates the pinned account (eval "$(keyflip shell-init zsh)")
 keyflip group [list|tag <acct> <g…>|untag <acct> <g>|members <g>]   # tag accounts into pools; `next --group <g>` rotates within one
 keyflip budget [status|set <acct> --5h N --7d N|clear <acct>]   # usage-% ceilings + breach/near-breach alerts (reads the usage cache)
-keyflip notify [status|set --webhook URL --events a,b,c|test|off]   # push alerts on quota/switch/fleet-reply (webhook + macOS banner)
+keyflip notify [status|set --webhook URL --events a,b,c --command PATH|test|off]   # push alerts on quota/switch/fleet-reply/job-lost (webhook, macOS banner, local command)
 keyflip import-env [<file>] [--dry-run] [--env]   # import provider endpoints from a .env file / the environment (keys never printed)
 keyflip log [--tail N] [--grep S] [--since ISO]   # view the action/audit log
 keyflip run-job "<prompt>" [--group g] [--strategy best]   # ORCHESTRATOR: run a prompt headless on the best-headroom account (isolated)
@@ -1694,6 +1694,7 @@ keyflip run status|logs|wait|stop <id>  # stop signals only the job's recorded p
 keyflip run critical enter|leave        # inside a job ($KEYFLIP_JOB_ID): "do not cut me now"
 keyflip run heavy-wait enter|leave     # inside a job: waiting for a heavy slot, do not count me
 keyflip run orphans-at-risk --tool claude-desktop   # read-only: what dies if that app quits
+keyflip run service --check             # is the runner serving? exit 1 when it is not
 keyflip state --json                    # what is going on now (accounts, jobs, critical, pending switch)
 keyflip ledger query --since 2h --kind switch
 ```
@@ -1735,6 +1736,31 @@ keyflip ledger query --since 2h --kind switch
 - Claude Code plugin: `plugin/` in this repository is a local marketplace
   (`/plugin marketplace add <checkout>/plugin`, then
   `/plugin install keyflip@keyflip-local`) carrying the MCP server and the skill.
+- `keyflip run service` says whether the runner serves and always exits 0. With
+  `--check` it exits 1 when no runner serves, or when that cannot be verified,
+  so a script or a timer can test it.
+
+**When a job is lost (`job-lost`).** A runner that starts looks at the jobs of
+the one before it. Jobs that ended while no runner was up, and left no exit
+status, are closed as `lost`, and one `job-lost` notification goes out for all
+of them: their count, and for the first five the id, owner, label and the time
+the record was closed. It carries no command, directory or log path. `job-lost` is on by default; if
+you chose your own list with `keyflip notify set --events`, add it there.
+
+**A command as notification channel.** Beside the webhook and the macOS banner,
+`keyflip notify` can run a program of yours for every enabled event:
+
+```bash
+keyflip notify set --command /usr/local/bin/my-hook --command-arg --tag --command-arg runner
+keyflip notify test                     # sends a test event to every channel that is set
+keyflip notify set --no-command         # remove it (`keyflip notify off` clears all channels)
+```
+
+The program must be an absolute path, with at most seven arguments. It is started
+directly, without a shell, so nothing in the arguments is expanded. It gets one
+JSON object on stdin, `{"event": …, "payload": …, "at": …}`, with secret-looking
+fields removed. It runs asynchronously, so the runner goes on with its jobs
+meanwhile, and it is killed after 5 seconds.
 
 **The switch gate.** Every keyflip switch that quits an app asks the runner
 first: Claude Desktop (`keyflip <account> --only app`, the desktop agent, a
