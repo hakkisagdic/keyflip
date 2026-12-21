@@ -18,6 +18,7 @@ import * as _browser from './browser.js';
 import * as _browserswitch from './browserswitch.js';
 import * as _sessionage from './sessionage.js';
 import * as _dupcred from './dupcred.js';
+import * as _warmcache from './warmcache.js';
 
 function safe(fn, d) {
   try {
@@ -68,6 +69,7 @@ async function collect(ctx, name, opts) {
     targetState: null,
     targetDetail: null,
     targetChecks: [],
+    turns: [],
   };
   f.activeCliEmail = safe(function () {
     return core.currentEmail(ctx);
@@ -77,6 +79,11 @@ async function collect(ctx, name, opts) {
       if (!f.activeCliProfile && profiles.email(ctx.configDir, n) === f.activeCliEmail) f.activeCliProfile = n;
     });
   f.appActiveProfile = appActiveProfile(ctx);
+  // Running turns with their cached tokens (numbers only): what a switch right now would make them pay again.
+  if (!(opts.surfaces && opts.surfaces.cli === false) && f.activeCliProfile !== name)
+    f.turns = safe(function () {
+      return _warmcache.sessions(ctx, {});
+    }, []);
   const blob = safe(function () {
     return ctx.store.getProfile(name);
   }, null);

@@ -29,6 +29,16 @@ When `desktopflow` or `desktoprestart` fails to quit Claude Desktop:
   `[YYYY-MM-DDTHH:MM:SS±HH:MM] tick skipped: previous tick pid <PID> running for <N>s`
 - **How to undo / disable:** `keyflip config set autoswitch.tickMaxSeconds 0` turns the tick watchdog off.
 
+## Waiting for a Turn on a Warm Prompt Cache (`autoswitch.warmCacheWaitSeconds`)
+
+The prompt cache belongs to the account. A CLI switch in the middle of a turn makes the next request write the whole context to the cache again on the new account.
+
+- **Config key:** `autoswitch.warmCacheWaitSeconds` (integer `0..1800`, default `0` = switch at once, as before).
+- **What waits:** the threshold move, the early `soonest-reset` move and the move back, while a session of the live CLI account is inside a turn whose cache (5 minutes, or 1 hour when the session writes 1-hour entries) is still warm. The tick logs `<from> → <to> waits: …`; `keyflip autoswitch plan` shows it too.
+- **What never waits:** an account at 100% used or with a rate-limit hit in its transcripts, a dead login, a failover, and a switch you start yourself (`--dry-run` only prints a warning). Claude Desktop keeps its own bounds (`autoswitch.desktopTurnWaitSeconds`, `desktop.exhaustedGraceMinutes`).
+- **The bound:** the wait is checked once per tick, so it ends at the first tick after that many seconds. With the service's 300 s interval, `120` means "one tick".
+- **How to undo:** `keyflip config set autoswitch.warmCacheWaitSeconds 0`.
+
 ## Fixed Service Copy
 
 Running the background service straight from a live development checkout means uncommitted worktree edits can break unattended rotation. Use a fixed copy instead:

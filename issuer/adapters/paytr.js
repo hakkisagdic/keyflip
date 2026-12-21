@@ -38,6 +38,7 @@
 //   string, amount x100) — do not reformat it.
 
 const crypto = require('crypto');
+const money = require('../money');
 
 // Base64 HMAC-SHA256 of `data` keyed by `secret` (merchant_key).
 function hmacB64(secret, data) {
@@ -112,8 +113,24 @@ module.exports = {
     const body = parseBody(rawBody);
     if (!body || body.merchant_oid == null) return null;
     const status = String(body.status || '');
+    const paid = status === 'success';
+    const currency = money.currencyOf(body.currency == null ? 'TL' : body.currency); // PayTR's default
     return {
-      type: status === 'success' ? 'purchase' : 'other',
+      type: paid ? 'purchase' : 'other',
+      // total_amount is the amount times 100 and is part of the signed text. PayTR reports no refunds here.
+      money: paid
+        ? {
+            kind: 'payment',
+            paymentId: String(body.merchant_oid),
+            refundId: null,
+            amount: money.parseMinor(body.total_amount, currency),
+            currency: currency,
+            tax: null,
+            cumulative: false,
+            signed: true,
+            at: null,
+          }
+        : null,
       email: body.email != null ? String(body.email) : null,
       product: body.product != null ? String(body.product) : null,
       orderId: String(body.merchant_oid),

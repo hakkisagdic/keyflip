@@ -99,6 +99,15 @@ SCHEMA['autoswitch.desktopTurnWaitSeconds'] = {
     'How long the desktop agent waits at a busy turn edge before quitting Claude Desktop, ' +
     'for a switch autoswitch started (desktop.turnWaitSeconds stays the bound for manual switches).',
 };
+SCHEMA['autoswitch.warmCacheWaitSeconds'] = {
+  type: 'int',
+  default: 0,
+  min: 0,
+  max: 1800,
+  help:
+    'How long an automatic CLI switch may wait for a running turn on a warm prompt cache to end (0 = switch at once). ' +
+    'An account at 100% never waits.',
+};
 SCHEMA['autoswitch.tickMaxSeconds'] = {
   type: 'int',
   default: 240,

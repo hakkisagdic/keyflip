@@ -99,14 +99,21 @@ test('pendingProducts: lists exactly the unfilled slots, and readiness follows',
   Object.keys(realCfg.products).forEach(function (id) {
     products[id.replace('REPLACE_', 'real_')] = realCfg.products[id];
   });
-  const filled = cfgMod.validateConfig({
-    activeProviders: realCfg.activeProviders,
-    regionRouting: realCfg.regionRouting,
-    products: products,
-    licenseTtlDaysDefault: realCfg.licenseTtlDaysDefault,
-  });
+  const filled = cfgMod.validateConfig(Object.assign({}, realCfg, { products: products }));
   assert.deepStrictEqual(cfgMod.pendingProducts(filled), []);
-  assert.strictEqual(cfgMod.configIsReady(filled), true);
+  // Real ids alone do not open sales: every price, and the VAT rate, is still undecided.
+  assert.strictEqual(cfgMod.configIsReady(filled), false);
+  Object.keys(products).forEach(function (id) {
+    assert.strictEqual(cfgMod.tierForProduct(filled, id), null, id + ' has no price yet');
+  });
+
+  const plans = {};
+  Object.keys(realCfg.plans).forEach(function (id) {
+    plans[id] = Object.assign({}, realCfg.plans[id], { priceMinor: 100 });
+  });
+  const priced = Object.assign({}, filled, { plans: plans, billing: { domesticVatRateBp: 1000 } });
+  assert.strictEqual(cfgMod.configIsReady(cfgMod.validateConfig(priced)), true);
+  assert.deepStrictEqual(cfgMod.tierForProduct(priced, 'real_iyzico_pro_monthly'), { tier: 'pro', months: 1 });
 });
 
 test('tierForProduct: unknown / prototype ids return null', function () {
@@ -214,4 +221,21 @@ test('loadConfig: a missing file throws a clear BAD_ISSUER_CONFIG error', functi
       return e && e.code === 'BAD_ISSUER_CONFIG' && /cannot read/.test(e.message);
     },
   );
+});
+
+test('a product may state seats; a bad count is refused, and an absent one stays absent', function () {
+  const base = cfgMod.loadConfig();
+  const withSeats = function (seats) {
+    return Object.assign({}, base, { products: { real_team: { tier: 'team', months: 12, seats: seats } } });
+  };
+  assert.deepStrictEqual(cfgMod.tierForProduct(cfgMod.validateConfig(withSeats(5)), 'real_team'), {
+    tier: 'team',
+    months: 12,
+    seats: 5,
+  });
+  [0, -3, 1.5, '5', null].forEach(function (bad) {
+    assert.throws(function () {
+      cfgMod.validateConfig(withSeats(bad));
+    }, /seats/);
+  });
 });

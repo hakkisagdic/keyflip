@@ -25,6 +25,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const { isSeatCount } = require('./sign');
+const plans = require('./plans');
 
 // The provider ids this issuer understands. A config that names any provider
 // outside this set is rejected — we will not route money to an unknown adapter.
@@ -113,7 +115,7 @@ function validateConfig(raw) {
     }
   });
 
-  // products: object mapping provider product/price id -> { tier, months }.
+  // products: object mapping provider product/price id -> { tier, months, seats?, plan? }.
   const products = raw.products;
   if (!isPlainObject(products)) throw fail('"products" must be an object');
   Object.keys(products).forEach(function (id) {
@@ -125,7 +127,13 @@ function validateConfig(raw) {
     if (!Number.isInteger(entry.months) || entry.months <= 0) {
       throw fail('"products.' + id + '.months" must be a positive integer');
     }
+    if (entry.seats !== undefined && !isSeatCount(entry.seats)) {
+      throw fail('"products.' + id + '.seats" must be a positive integer');
+    }
   });
+
+  // plans + billing: the catalogue behind the products (plans.js). Optional.
+  plans.validate(raw, fail);
 
   // licenseTtlDaysDefault: positive integer.
   if (!Number.isInteger(raw.licenseTtlDaysDefault) || raw.licenseTtlDaysDefault <= 0) {
@@ -169,11 +177,12 @@ function providerForRegion(cfg, regionCode) {
   return routing.default;
 }
 
-// tierForProduct(cfg, providerProductId) -> { tier, months } | null. Null for
+// tierForProduct(cfg, providerProductId) -> { tier, months, seats? } | null. Null for
 // an unknown id so the caller can reject an unrecognized purchase rather than
 // mint an arbitrary license. Own-property check guards against prototype keys.
 // A PLACEHOLDER id (the owner's unfilled slot) also resolves to null: it is not
-// a product yet, so it must never grant a tier.
+// a product yet, so it must never grant a tier. The same goes for a product whose plan
+// still lacks its price or its VAT rate: nobody decided to sell it.
 function tierForProduct(cfg, providerProductId) {
   const products = (cfg && cfg.products) || {};
   const id = providerProductId == null ? '' : String(providerProductId);
@@ -181,7 +190,10 @@ function tierForProduct(cfg, providerProductId) {
   if (isPlaceholderId(id)) return null;
   const entry = products[id];
   if (!isPlainObject(entry)) return null;
-  return { tier: entry.tier, months: entry.months };
+  if (entry.plan !== undefined && !plans.isSellable(plans.planForProduct(cfg, id))) return null;
+  const out = { tier: entry.tier, months: entry.months };
+  if (entry.seats !== undefined) out.seats = entry.seats;
+  return out;
 }
 
 // isPlaceholderId(id) -> true when the id is still an unfilled owner slot.
@@ -196,9 +208,14 @@ function pendingProducts(cfg) {
   return Object.keys(products).filter(isPlaceholderId).sort();
 }
 
-// configIsReady(cfg) -> true when no product slot is left unfilled.
+// pendingPlans(cfg) -> the prices and the VAT rate that are still null.
+function pendingPlans(cfg) {
+  return plans.pending(cfg);
+}
+
+// configIsReady(cfg) -> true when no product, price or rate is left unfilled.
 function configIsReady(cfg) {
-  return pendingProducts(cfg).length === 0;
+  return pendingProducts(cfg).length === 0 && pendingPlans(cfg).length === 0;
 }
 
 // secretEnvFor(providerId) -> ENV VAR NAME (string) or NAMES (array, for PayTR),
@@ -219,6 +236,7 @@ module.exports = {
   tierForProduct: tierForProduct,
   isPlaceholderId: isPlaceholderId,
   pendingProducts: pendingProducts,
+  pendingPlans: pendingPlans,
   configIsReady: configIsReady,
   secretEnvFor: secretEnvFor,
   KNOWN_PROVIDERS: KNOWN_PROVIDERS,

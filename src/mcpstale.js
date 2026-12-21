@@ -26,6 +26,7 @@ const CONV_TEXT_TOOLS = new Set([
   'keyflip_conv_context',
   'keyflip_conv_export',
   'keyflip_conv_writes',
+  'keyflip_conv_why',
   'keyflip_sessions',
   'keyflip_sessions_export',
   'keyflip_foreign_export',

@@ -215,7 +215,7 @@ keyflip tier [<hesap> <plan|auto>]   # her hesabın planı (free/pro/max/… ) v
 keyflip team <publish|pull|members|add-member|remove-member> --dir <shared> --pool <n> --passphrase-file <f>   # rollü ŞİFRELİ ekip havuzu
 keyflip policy <list|allow|deny|remove|default|check> [--cwd D --account A --group G]   # bir dizinin hangi hesabı kullanabileceğini kısıtla
 keyflip vault <status|use op|bw|vault|off>   # kimlik bilgilerini 1Password / Bitwarden / HashiCorp Vault'ta sakla
-keyflip route <list|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model yönlendirme/arbitraj + yanıt cache
+keyflip route <list|explain <model> [--strategy cost|latency|composite]|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model yönlendirme/arbitraj + yanıt cache
 keyflip post --to <webhook> [--status]   # durumu/olayları Slack/Discord/genel webhook'a gönder
 keyflip swarm <run "<cmd>"|ping <url>|drain --allow-exec|results>   # KENDİ kayıtlı filo makinelerinde komut çalıştır (exec onay-kapılı; argv-array, shell yok)
 keyflip config <list|get <k>|set <k> <v>|unset <k>>   # ayarlar için tek doğrulanmış ev (E4)
@@ -223,11 +223,11 @@ keyflip ui [--fleet]          # tam ekran TUI: hesaplar · sağlayıcı kullanı
 keyflip codexbar              # yerel kurulu CodexBar kullanım-monitörüne köprü: izlediği sağlayıcıları keyflip'inkiyle hizala (sır okumaz)
 keyflip brain "<niyet>"       # OPT-IN: düz dili, tek tek onaylayacağın bir keyflip adım planına çevir (Gemini; SADECE önerir, kendi başına çalıştırmaz)
 keyflip surfaces              # bu makinedeki diğer AI araçlarını algıla (Cursor/Gemini/Codex/Copilot/opencode/Aider) — salt-okunur
-keyflip license <status|activate <dosya>|deactivate>   # offline plan (Ed25519-imzalı, phone-home yok)
+keyflip license <status|trial|usage|activate <dosya>|deactivate>   # offline plan (Ed25519-imzalı, phone-home yok)
 keyflip run <ad> [-- argümanlar]  # PARALEL oturum: o hesap YALNIZCA bu terminalde
 keyflip add <ad> --token <dosya|->   # ham kimlik bilgisini headless içe aktar
 keyflip mcp [--setup]         # agent'lar için stdio üzerinden MCP sunucusu
-keyflip panel [--open]         # yerel web paneli: hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
+keyflip panel [--open]         # yerel web paneli: temel sayılar, hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
 keyflip panel --export <f> [--anon]   # paylaşıma-güvenli STATİK snapshot yaz (oturum içeriği yok, sır yok)
 keyflip menubar [--install]   # menü-çubuğu/tepsi eklentisi — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: hesap+kota tek bakışta, tıkla-geç
 keyflip statusline install    # aktif hesap + kotayı Claude Code promptunda göster
@@ -1065,6 +1065,7 @@ keyflip conv transfer a7dc93d0 --to codex         # başka bir yapay zekâ arac�
 keyflip conv index --writes                       # dosya yazan araç çağrılarının maskelenmiş girdilerini de tut (Write, Edit, heredoc)
 keyflip conv writes search "MAVIKEDI-4711"        # bir ajan bu metni hangi dosyaya, ne zaman yazdı
 keyflip conv writes paths                         # ajanların yazdığı her dosya, yazım sayısıyla
+keyflip conv why HEAD --score                     # bu commit'in içeriğini hangi sohbetler yazdı; --score her oturumu puanlar
 keyflip conv file ./notes.md --history            # o dosyanın kayıtlı tüm yazımları, zaman sırasıyla
 keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyayı o ana göre yeniden kur
 ```
@@ -1193,6 +1194,13 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   reddeder. Dosya metni yalnızca stdout'a, karar ise stderr'e gider. Sırlar depoda ve çıkışta bir kez daha
   maskelenir. MCP tarafında salt-okunur `keyflip_conv_writes` (`action` = `search` veya `paths`) yolu, zamanı,
   oturum kimliğini, aracı ve en çok 400 karakterlik bir kesiti döndürür; tam gövdeyi asla.
+- **Bunu kim yazdı: `conv why <dosya|commit>` ve `conv score <id>`.** `conv why`, aynı depodan ve git'in kendi
+  zamanlarından, bir dosyayı ya da bir commit'in dosyalarını (önceki commit'leri ile bu commit arasında) yazan
+  oturumları söyler; kayıtlı hiçbir oturumun yazmadığı dosyalar da listelenir. Yalnız amend'e ya da silinmiş bir
+  worktree'ye uyan yazımda `confidence` `low` olur. Puan (0-100): `0.4 × (1 − başarısız / tüm araç çağrıları) +
+  0.3 × önbellekten gelen / tüm girdi token'ları + 0.3 × 1000 çıktı token'ı başına yazılan satır (50'de tam)`,
+  yalnız ölçülebilen parçalarla; oturumları karşılaştırır, işin doğruluğunu yargılamaz. Ev dizini `~` görünür,
+  e-postalar maskelenir. MCP: salt-okunur `keyflip_conv_why`.
 - **Küfür filtresi (`conv.profanityFilter`, varsayılan `on`).** Sohbet parçaları, başlıklar ve
   embedding vektörleri yazılmadan önce `keyflip`, Türkçe ve İngilizce küfürleri yerel olarak `[…]`
   ile maskeler; böylece RAG blokları (`keyflip conv context`) ve vektörler temiz kalır, diskteki
@@ -1623,7 +1631,9 @@ hesaba o hesapta yeniden gerçek yer açılınca (geri dönüş tabanı) döner;
 artık daha geç sıfırlanıyorsa dönmez. Erken geçiş bu tabanın altında yeri olan hesabı almaz; ölü kayıtlı giriş
 (süresi dolmuş, yenilemesi reddedilmiş) hiçbir zaman hedef olmaz. `keyflip autoswitch plan
 [--assume ad=yüzde[@ISO]] [--json]` (MCP `keyflip_autoswitch_plan`) servisin şimdi ne karar vereceğini ve
-eşik geçişinin hangi hesaba gideceğini salt okunur gösterir.
+eşik geçişinin hangi hesaba gideceğini salt okunur gösterir. `autoswitch.warmCacheWaitSeconds 120` (varsayılan 0 =
+kapalı), sıcak prompt önbelleğinde çalışan turun CLI hesabı değişmeden bitmesini bekler; %100'deki hesap hiç
+beklemez. Bekleme her turda denetlenir, yani bu süreden sonraki ilk turda biter.
 
 ### Tek MCP sunucu kaydı, her ajan
 
@@ -1735,7 +1745,7 @@ agent'lara (Cursor, Kiro, Codex, Qoder, …) dağıtır; `keyflip skill agents`
 hedefleri listeler.
 
 ```bash
-keyflip panel [--open]         # yerel web paneli: hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
+keyflip panel [--open]         # yerel web paneli: temel sayılar, hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
 keyflip panel --export <f> [--anon]   # paylaşıma-güvenli STATİK snapshot yaz (oturum içeriği yok, sır yok)
 keyflip menubar [--install]   # menü-çubuğu/tepsi eklentisi — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: hesap+kota tek bakışta, tıkla-geç
 keyflip statusline install    # aktif hesap + kotayı Claude Code promptunda göster

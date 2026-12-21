@@ -143,6 +143,7 @@ import * as _qr from './qr.js';
 import * as _lan from './lantransfer.js';
 import { makeCmdFleet } from './cmd/fleet.js';
 import { makeCmdConvWrites, CONV_WRITES_USAGE } from './cmd/convwrites.js';
+import { makeCmdConvWhy, CONV_WHY_USAGE } from './cmd/convwhy.js';
 import { makeCmdRetention } from './cmd/retention.js';
 import * as _relayserver from './relayserver.js';
 import * as _rt from './relaytransfer.js';
@@ -270,6 +271,8 @@ const VCS_CONV_SUBS = new Set([
   'verify',
   'writes',
   'file',
+  'why',
+  'score',
 ]);
 const VCS_CONTEXT_SUBS = new Set(['init', 'status', 'show', 'decision', 'task', 'sync']);
 const VCS_GROUP_SUBS = new Set(['list', 'members', 'tag', 'untag']);
@@ -324,10 +327,10 @@ const VCS_SUBCOMMANDS = {
   team: new Set(['list', 'publish', 'pull', 'members', 'add-member', 'remove-member']),
   policy: new Set(['list', 'allow', 'deny', 'remove', 'rm', 'default', 'check']),
   vault: new Set(['status', 'use', 'off']),
-  route: new Set(['list', 'set', 'clear', 'arbitrage']),
+  route: new Set(['list', 'set', 'clear', 'arbitrage', 'explain']),
   cache: new Set(['status', 'purge']),
   swarm: new Set(['run', 'ping', 'drain', 'results', 'trust', 'untrust', 'trusted']),
-  license: new Set(['status', 'activate', 'deactivate']),
+  license: new Set(['status', 'trial', 'usage', 'activate', 'deactivate']),
   config: new Set(['list', 'get', 'set', 'unset']),
   versioning: new Set(['on', 'enable', 'off', 'disable']),
   pace: new Set(['hook', 'clear', 'note', 'run', 'install', 'uninstall', 'supervisor']),
@@ -953,7 +956,7 @@ function usage() {
   );
   print('  keyflip vault <status|use op|bw|vault|off>   store credentials in 1Password / Bitwarden / HashiCorp Vault');
   print(
-    '  keyflip route <list|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   model routing/arbitrage + response cache',
+    '  keyflip route <list|explain <model> [--strategy cost|latency|composite]|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   model routing/arbitrage + response cache',
   );
   print('  keyflip post --to <webhook> [--status]   post status/events to a Slack/Discord/generic webhook');
   print(
@@ -989,7 +992,7 @@ function usage() {
   print(
     '                                 (needs KEYFLIP_BRAIN=1 + GEMINI_API_KEY; only PROPOSES — never runs anything on its own)',
   );
-  print('  keyflip license <status|activate <file>>   offline license (open-core; paid tiers)');
+  print('  keyflip license <status|trial|usage|activate <file>>   offline license (open-core; paid tiers)');
   print(
     '  keyflip agent <status [--json]|rehearse [--to <acct>] [--dry-run]|abort|ab>   Desktop switch agent control, rehearsal & A/B replay',
   );
@@ -2186,6 +2189,7 @@ function printAutoswitchPlan(p) {
     'Now: ' + style.bold(verb) + ' — ' + d.reason + (d.target ? style.dim(' (Claude Desktop follows when idle)') : ''),
   );
   if (d.returnHeld) print(style.dim('  ' + d.returnHeld));
+  if (d.waitsForTurn) print(style.dim('  waits until ' + d.waitsForTurn.until + ' at most: ' + d.waitsForTurn.reason));
   if (d.action === 'stay' || d.action === 'wait')
     print(
       'At ' +
@@ -2717,6 +2721,20 @@ async function cmdAutoswitch(ctx, rest) {
           })
           .catch(function () {});
       }
+    } else if (r.state === 'deferred') {
+      print(
+        '[' +
+          at +
+          '] ' +
+          r.active.name +
+          ' → ' +
+          r.target +
+          ' waits: ' +
+          r.reason +
+          '; it moves when the turn ends, at 100% used, or at ' +
+          nowIso(Date.parse(r.waitUntil)),
+      );
+      logmod.log('autoswitch: ' + r.active.name + ' -> ' + r.target + ' waits for a turn on a warm prompt cache');
     } else if (r.state === 'failover-engaged') {
       if (r.limitHit) {
         print(formatAutoswitchTickLine(r, { at: at, threshold: threshold, timeZone: ctx.timeZone }));
@@ -4502,9 +4520,32 @@ function cmdRoute(ctx, rest) {
       print('arbitrage: ' + (v ? 'on' : 'off'));
       return;
     }
+    case 'explain': {
+      const i = args.indexOf('--strategy');
+      const usageText = 'usage: keyflip route explain <model> [--strategy cost|latency|composite]';
+      const model = args[0];
+      if (!model || model.indexOf('--') === 0 || (i !== -1 && !args[i + 1])) return fail(usageText);
+      let r;
+      try {
+        r = router.route(ctx, { model: model, strategy: i === -1 ? undefined : args[i + 1] });
+      } catch (e) {
+        return fail(e.message);
+      }
+      if (JSON_MODE) {
+        jsonOut(r);
+        return;
+      }
+      print(model + ' → ' + (r.provider || 'no provider') + '  (' + r.reason + ')');
+      (r.ranked || []).forEach(function (row) {
+        print('  ' + row.name + '  score ' + (row.score === null ? '?' : row.score));
+      });
+      return;
+    }
     default:
       return fail(
-        'unknown: keyflip route ' + sub + ' (use: list | set <model> <provider> | clear <model> | arbitrage <on|off>)',
+        'unknown: keyflip route ' +
+          sub +
+          ' (use: list | explain <model> | set <model> <provider> | clear <model> | arbitrage <on|off>)',
       );
   }
 }
@@ -4768,6 +4809,10 @@ function cmdLicense(ctx, rest) {
           expiry: s.expiry,
           valid: s.valid,
           reason: s.reason,
+          seats: s.seats,
+          daysLeft: s.daysLeft,
+          graceEndsAt: s.graceEndsAt,
+          trial: s.trial,
           features: feats,
           enforcement: enforced,
         });
@@ -4775,7 +4820,15 @@ function cmdLicense(ctx, rest) {
       }
       print(style.bold('plan: ') + lic.tier(ctx) + (s.valid ? '' : '  (' + s.reason + ')'));
       if (s.email) print('email:  ' + s.email);
-      if (s.expiry) print('expiry: ' + s.expiry);
+      if (s.seats) print('seats:  ' + s.seats);
+      if (s.expiry)
+        print(
+          'expiry: ' +
+            s.expiry +
+            (s.valid && s.daysLeft !== null ? '  (' + s.daysLeft + ' day' + (s.daysLeft === 1 ? '' : 's') + ' left)' : ''),
+        );
+      if (s.trial) print('trial:  the pro plan, once per machine; it ends at the expiry above');
+      if (s.graceEndsAt) print('grace:  paid features keep working until ' + s.graceEndsAt);
       print('features: ' + (feats.length ? feats.join(', ') : '(none — free)'));
       // Say whether the paywall is actually gating anything. A valid pro
       // license with enforcement off means "nothing is locked yet" — without
@@ -4807,9 +4860,42 @@ function cmdLicense(ctx, rest) {
           ' activated ' +
           r.tier +
           ' plan' +
+          (r.seats ? ' (' + r.seats + ' seat' + (r.seats === 1 ? '' : 's') + ')' : '') +
           (r.email ? ' for ' + r.email : '') +
           (r.expiry ? ' (expires ' + r.expiry + ')' : ''),
       );
+      return;
+    }
+    case 'trial': {
+      let r;
+      try {
+        r = lic.startTrial(ctx);
+      } catch (e) {
+        return fail(e.message);
+      }
+      if (JSON_MODE) {
+        jsonOut(r);
+        return;
+      }
+      print(style.ok('✅') + ' the ' + r.tier + ' plan is open for ' + lic.TRIAL_DAYS + ' days, until ' + r.expiry);
+      return;
+    }
+    case 'usage': {
+      const u = lic.valueSummary(ctx);
+      if (JSON_MODE) {
+        jsonOut(Object.assign({ enforcement: lic.enforcementEnabled() }, u));
+        return;
+      }
+      const row = function (label, key) {
+        print('  ' + label.padEnd(44) + String(u.thisMonth[key]).padStart(8) + String(u.total[key]).padStart(8));
+      };
+      print('What keyflip did here'.padEnd(46) + u.month.padStart(8) + 'all'.padStart(8));
+      row('left an account at its limit', 'limitSwitches');
+      row('used quota before it expired', 'earlySwitches');
+      row('moved the desktop app', 'desktopSwitches');
+      row('kept working through the API gateway', 'apiFailovers');
+      if (!lic.enforcementEnabled())
+        print(style.dim('  Nothing is counted while the paywall is off (KEYFLIP_LICENSING is not set).'));
       return;
     }
     case 'deactivate': {
@@ -4822,7 +4908,7 @@ function cmdLicense(ctx, rest) {
       return;
     }
     default:
-      return fail('usage: keyflip license <status|activate <file>|deactivate>');
+      return fail('usage: keyflip license <status|trial|usage|activate <file>|deactivate>');
   }
 }
 
@@ -10757,6 +10843,7 @@ const CONV_USAGE = [
   '       keyflip conv capabilities | status',
   '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps when not',
   CONV_WRITES_USAGE,
+  CONV_WHY_USAGE,
 ].join('\n');
 const CONV_SUBS = [
   'list',
@@ -11915,6 +12002,15 @@ const cmdConvWrites = makeCmdConvWrites({
   positionals,
   print,
 });
+const cmdConvWhy = makeCmdConvWhy({
+  fail,
+  flagVal,
+  getJsonMode: () => JSON_MODE,
+  getStyle: () => style,
+  jsonOut,
+  positionals,
+  print,
+});
 // `keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]` (FAB-2914 D4): per app, what was discovered and how much of it
 // the index (and its raw layer) holds; per conversation, the gaps. Ids and counts only, never text. Exit 1 on a gap.
 const VERIFY_GAP_LIST = 40;
@@ -11986,6 +12082,7 @@ async function cmdConv(ctx, rest) {
     return print(CONV_USAGE);
   }
   if (rest[0] === 'writes' || rest[0] === 'file') return cmdConvWrites(ctx, rest);
+  if (rest[0] === 'why' || rest[0] === 'score') return cmdConvWhy(ctx, rest);
   const first = rest[0];
   const sub = CONV_SUBS.indexOf(first) !== -1 ? first : 'list';
   let args = CONV_SUBS.indexOf(first) !== -1 ? rest.slice(1) : rest;
@@ -22818,6 +22915,8 @@ async function dispatch(ctx, cmd, rest) {
   // its tier and blocks it with a clear upgrade message when the license is insufficient.
   try {
     _lic.requireForName(ctx, cmd);
+    const grace = _lic.graceNotice(ctx, cmd);
+    if (grace) process.stderr.write(grace + '\n');
   } catch (e) {
     if (e && e.code === 'LICENSE_REQUIRED') return fail(e.message);
     throw e;
@@ -23124,7 +23223,7 @@ async function dispatch(ctx, cmd, rest) {
             })
           : cmdSwarm(ctx, rest);
       case 'license':
-        return rest[0] === 'activate' || rest[0] === 'deactivate'
+        return rest[0] === 'activate' || rest[0] === 'deactivate' || rest[0] === 'trial'
           ? withLock(ctx, function () {
               return cmdLicense(ctx, rest);
             })

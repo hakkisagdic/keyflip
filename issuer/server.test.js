@@ -1560,3 +1560,118 @@ test('invalid deliveryAbandonMs values fall back to default 600000 hold', async 
     finish();
   }
 });
+
+test('a product that states seats mints a license with them; one that does not mints none', async function () {
+  const h = buildHarness({
+    deps: {
+      productToTier: function (product) {
+        return product === 'five' ? { tier: 'team', months: 1, seats: 5 } : { tier: 'team', months: 1 };
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  try {
+    for (const product of ['five', 'plain']) {
+      const body = JSON.stringify({ type: 'purchase', email: 'a@b.co', product: product, orderId: 'o-' + product });
+      const sig = crypto.createHmac('sha256', h.secret).update(Buffer.from(body)).digest('hex');
+      const r = await request(port, 'POST', '/webhook/stub', body, { 'x-stub-signature': sig });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(h.state.lastPayload.seats, product === 'five' ? 5 : undefined);
+    }
+  } finally {
+    h.issuer.server.close();
+  }
+});
+
+// ---- the invoice ledger behind the webhook (FAB-3369) ----
+function moneyHarness(invoices, extra) {
+  return buildHarness({
+    deps: Object.assign(
+      {
+        invoices: invoices,
+        planForProduct: function () {
+          return { id: 'p', tier: 'pro', months: 1, currency: 'USD', priceMinor: 1000, tax: 'export', vatRateBp: 0 };
+        },
+        resolveAdapter: function () {
+          const a = makeHmacAdapter();
+          return Object.assign({}, a, {
+            parseEvent: function (raw) {
+              return Object.assign(a.parseEvent(raw), { money: JSON.parse(raw.toString('utf8')).money });
+            },
+          });
+        },
+      },
+      extra || {},
+    ),
+  });
+}
+async function send(h, port, event) {
+  const body = JSON.stringify(event);
+  const sig = crypto.createHmac('sha256', h.secret).update(Buffer.from(body)).digest('hex');
+  return request(port, 'POST', '/webhook/stub', body, { 'x-stub-signature': sig });
+}
+const PAID = { kind: 'payment', paymentId: 'pay1', amount: 1000, currency: 'USD', signed: true };
+
+test('a webhook writes one invoice line however often it is repeated, also for an unmapped product', async function () {
+  const { InvoiceLedger } = require('./invoices');
+  const invoices = new InvoiceLedger({});
+  const h = moneyHarness(invoices);
+  const port = await listen(h.issuer.server);
+  try {
+    const buy = { type: 'purchase', email: 'a@b.co', product: 'plan-pro', orderId: 'o1', money: PAID };
+    assert.strictEqual((await send(h, port, buy)).status, 200);
+    assert.strictEqual((await send(h, port, buy)).status, 200);
+    assert.strictEqual(h.state.mintCount, 1);
+    assert.strictEqual(invoices.lines.length, 1);
+    const odd = {
+      type: 'purchase',
+      product: 'nope',
+      orderId: 'o2',
+      money: Object.assign({}, PAID, { paymentId: 'pay2' }),
+    };
+    assert.strictEqual((await send(h, port, odd)).status, 422);
+    assert.strictEqual(invoices.lines.length, 2, 'the money arrived, so it is in the ledger');
+    const back = {
+      type: 'refund',
+      orderId: 'o1',
+      money: { kind: 'refund', paymentId: 'pay1', amount: 400, currency: 'USD', cumulative: true },
+    };
+    assert.strictEqual((await send(h, port, back)).status, 200);
+    assert.strictEqual((await send(h, port, back)).status, 200);
+    assert.deepStrictEqual(
+      invoices.lines.map((l) => [l.kind, l.gross]),
+      [
+        ['payment', 1000],
+        ['payment', 1000],
+        ['refund', 400],
+      ],
+    );
+    assert.strictEqual(JSON.stringify(invoices.lines).indexOf('a@b.co'), -1, 'no address in the ledger');
+  } finally {
+    h.issuer.server.close();
+  }
+});
+
+test('no license is minted for money that could not be recorded; the provider is asked to retry', async function () {
+  const broken = {
+    record: function () {
+      throw new Error('disk full');
+    },
+  };
+  const h = moneyHarness(broken);
+  const port = await listen(h.issuer.server);
+  try {
+    const r = await send(h, port, { type: 'purchase', product: 'plan-pro', orderId: 'o1', money: PAID });
+    assert.strictEqual(r.status, 500);
+    assert.strictEqual(h.state.mintCount, 0);
+    assert.strictEqual(h.issuer.ledger.size, 0);
+  } finally {
+    h.issuer.server.close();
+  }
+});
+
+test('configReadiness names the undecided prices and the VAT rate', function () {
+  const r = configReadiness();
+  assert.ok(r.pendingPlans.indexOf('billing.domesticVatRateBp') !== -1);
+  assert.ok(r.pendingPlans.indexOf('plans.pro-monthly-try.priceMinor') !== -1);
+});

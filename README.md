@@ -225,7 +225,7 @@ keyflip tier [<acct> <tier|auto>]   # each account's plan (free/pro/max/… ) an
 keyflip team <publish|pull|members|add-member|remove-member> --dir <shared> --pool <n> --passphrase-file <f>   # ENCRYPTED team pool with roles
 keyflip policy <list|allow|deny|remove|default|check> [--cwd D --account A --group G]   # constrain which account a directory may use
 keyflip vault <status|use op|bw|vault|off>   # store credentials in 1Password / Bitwarden / HashiCorp Vault
-keyflip route <list|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model routing/arbitrage + response cache
+keyflip route <list|explain <model> [--strategy cost|latency|composite]|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model routing/arbitrage + response cache
 keyflip post --to <webhook> [--status]   # post status/events to Slack/Discord/generic webhook
 keyflip swarm <run "<cmd>"|ping <url>|drain --allow-exec|results>   # run a command across YOUR OWN enrolled fleet machines (exec is consent-gated; argv-array, no shell)
 keyflip config <list|get <k>|set <k> <v>|unset <k>>   # one validated home for settings (E4)
@@ -233,11 +233,11 @@ keyflip ui [--fleet]          # full-screen TUI: accounts · provider usage (u) 
 keyflip codexbar              # bridge to a locally-installed CodexBar usage monitor: align its tracked providers with keyflip's (reads no secrets)
 keyflip brain "<intent>"      # OPT-IN: turn plain language into a proposed plan of keyflip steps you approve one-by-one (Gemini; only PROPOSES, never runs on its own)
 keyflip surfaces              # detect other AI tools on this machine (Cursor/Gemini/Codex/Copilot/opencode/Aider) — read-only
-keyflip license <status|activate <file>|deactivate>   # offline plan (Ed25519-signed, no phone-home)
+keyflip license <status|trial|usage|activate <file>|deactivate>   # offline plan (Ed25519-signed, no phone-home)
 keyflip run <name> [-- args]  # PARALLEL session: that account in THIS terminal only
 keyflip add <name> --token <file|->   # headless import of a raw credential
 keyflip mcp [--setup]         # MCP server over stdio so agents can drive keyflip
-keyflip panel [--open]         # local web dashboard: accounts+quotas, activity calendar, memory constellation, sessions
+keyflip panel [--open]         # local web dashboard: key figures, accounts+quotas, activity calendar, memory constellation, sessions
 keyflip panel --export <f> [--anon]   # write a share-safe STATIC snapshot (no session content, no secrets)
 keyflip menubar [--install]   # menu-bar/tray plugin — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: account+quota at a glance, click-to-switch
 keyflip statusline install    # show active account + quota in the Claude Code prompt
@@ -1032,6 +1032,7 @@ keyflip conv transfer a7dc93d0 --to codex         # a handoff bundle for another
 keyflip conv index --writes                       # also keep the masked inputs of file-writing tool calls (Write, Edit, heredocs)
 keyflip conv writes search "MAVIKEDI-4711"        # which file did an agent write that text into, and when
 keyflip conv writes paths                         # every file an agent wrote, with its write count
+keyflip conv why HEAD --score                     # which conversations wrote what this commit contains; --score rates each session
 keyflip conv file ./notes.md --history            # every recorded write of that file, in time order
 keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuild it as of a moment
 ```
@@ -1156,6 +1157,13 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   the verdict goes to stderr. Secrets are masked in the store and once more on the way out. Over MCP,
   read-only `keyflip_conv_writes` (`action` = `search` or `paths`) returns path, time, session id, tool and an
   excerpt of at most 400 characters, never a full body.
+- **Who wrote this: `conv why <file|commit>` and `conv score <id>`.** From the same store and git's own times,
+  `conv why` names the sessions that wrote a file, or that wrote a commit's files between their previous commit
+  and this one; files no recorded session wrote are listed too. `confidence` is `low` for a write that only fits
+  an amend or a removed worktree. The score (0-100) is `0.4 × (1 − failed / all tool calls) + 0.3 × cached / all
+  prompt tokens + 0.3 × lines written per 1000 output tokens (full at 50)`, over the parts that can be measured;
+  it compares sessions, it does not judge the work. Home folders read `~` and e-mails are redacted. MCP:
+  read-only `keyflip_conv_why`.
 - **Profanity filter (`conv.profanityFilter`, default `on`).** Before conversation chunks, titles, and
   embeddings are written, `keyflip` replaces Turkish and English profanity locally with `[…]` so RAG
   blocks (`keyflip conv context`) and vectors stay clean without touching your original transcripts on
@@ -1584,7 +1592,9 @@ again (the switch-back floor), except under soonest-reset when its window now re
 never takes an account that has less than that floor; a dead saved login (expired, refresh refused) is
 never a target. `keyflip autoswitch plan [--assume name=pct[@ISO]] [--json]` (MCP
 `keyflip_autoswitch_plan`) shows, read-only, what the service would decide now and which account the
-threshold move would take.
+threshold move would take. `autoswitch.warmCacheWaitSeconds 120` (default 0 = off) lets a running turn that sits
+on a warm prompt cache finish before the CLI account moves; an account at 100% never waits. The wait is checked at
+each tick, so it ends at the first tick after that time.
 
 **Local limit signal & API failover (`keyflip failover`).** Even when the OAuth usage
 endpoint is throttled (`429`), autoswitch scans recent Claude Code transcripts
@@ -1733,7 +1743,7 @@ backup + drift check and fans the same skill out to every other detected
 agent (Cursor, Kiro, Codex, Qoder, …); `keyflip skill agents` lists the targets.
 
 ```bash
-keyflip panel [--open]         # local web dashboard: accounts+quotas, activity calendar, memory constellation, sessions
+keyflip panel [--open]         # local web dashboard: key figures, accounts+quotas, activity calendar, memory constellation, sessions
 keyflip panel --export <f> [--anon]   # write a share-safe STATIC snapshot (no session content, no secrets)
 keyflip menubar [--install]   # menu-bar/tray plugin — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: account+quota at a glance, click-to-switch
 keyflip statusline install    # show active account + quota in the Claude Code prompt

@@ -8,6 +8,13 @@
 // 'free' whenever there is no license, the signature is bad, or it has expired,
 // so a paid feature is enabled ONLY by a genuine, unexpired, sufficiently-tiered
 // license. Pure w.r.t. ctx (paths + injectable now) so tests need no real time.
+//
+// Two softer edges, both decided on this machine and both without a network call:
+//   * grace: a genuine license keeps its tier for GRACE_DAYS after its expiry, so a late renewal does not
+//     stop anyone's work. `valid` is false the whole time, and every surface says when the grace ends.
+//   * trial: `keyflip license trial` gives the pro tier for TRIAL_DAYS, once. It is a local file: whoever
+//     deletes it can start again. That is the price of not phoning home, and it is accepted.
+// All of it, and the value ledger below, is inert while enforcement is off (the default).
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -52,6 +59,12 @@ function publicKeyObject() {
   _pubCacheFor = PUBLIC_KEY_B64;
   return obj;
 }
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const TRIAL_DAYS = 14;
+const TRIAL_TIER = 'pro';
+const GRACE_DAYS = 7;
+const MAX_SEATS = 100000;
 
 // ---- tiers -------------------------------------------------------------------
 // Ordered least->most capable; a feature gated at tier T is unlocked by T and any
@@ -148,17 +161,28 @@ function b64uDec(s) {
   return Buffer.from(String(s), 'base64url');
 }
 
+// How many people a license covers. null = the license does not say (every license made before seats
+// existed), undefined = the field is there but is not a seat count.
+function seatsOf(p) {
+  if (!p || p.seats == null) return null;
+  return Number.isInteger(p.seats) && p.seats >= 1 && p.seats <= MAX_SEATS ? p.seats : undefined;
+}
+
 // The exact bytes that get signed/verified: a fixed-key-order JSON of the four
 // meaningful fields, with every field coerced deterministically so signer and
 // verifier always agree (an absent email/expiry can never shift the bytes).
+// `seats` is written only when the license states it, so a license without it has
+// the same bytes as before. issuer/sign.js carries the same function.
 function canonicalPayload(p) {
   p = p || {};
-  return JSON.stringify({
+  const out = {
     email: p.email == null ? '' : String(p.email),
     expiry: p.expiry == null ? null : String(p.expiry),
     issued: p.issued == null ? '' : String(p.issued),
-    tier: p.tier == null ? '' : String(p.tier),
-  });
+  };
+  if (p.seats != null) out.seats = p.seats;
+  out.tier = p.tier == null ? '' : String(p.tier);
+  return JSON.stringify(out);
 }
 
 // A token is `base64url(canonicalJSON).base64url(ed25519sig)` — whitespace-free
@@ -170,15 +194,27 @@ function nowIso(opts) {
 }
 
 // ---- verify (offline) --------------------------------------------------------
-// verify(token, {now}) -> { valid, tier, reason, expiry, email, issued }.
+// verify(token, {now}) -> { valid, tier, reason, expiry, email, issued, seats, daysLeft, graceEndsAt }.
 //   * tier is the CLAIMED tier for a genuine signature (so callers can say
 //     "your pro license expired"); it is 'free' when there is nothing to trust
 //     (bad signature / malformed / no verifying key).
 //   * valid is true only for a genuine, known-tier, unexpired license.
+//   * daysLeft counts whole days to the expiry (null = never expires, negative = past it);
+//     graceEndsAt is set only while an expired license is still inside its grace.
 // Never touches the network or the real clock (now is injected).
 function verify(token, opts) {
   const untrusted = function (reason) {
-    return { valid: false, tier: 'free', reason: reason, expiry: null, email: null, issued: null };
+    return {
+      valid: false,
+      tier: 'free',
+      reason: reason,
+      expiry: null,
+      email: null,
+      issued: null,
+      seats: null,
+      daysLeft: null,
+      graceEndsAt: null,
+    };
   };
   if (typeof token !== 'string') return untrusted('malformed');
   const parts = token.trim().split('.');
@@ -219,20 +255,38 @@ function verify(token, opts) {
   const issued = payload.issued == null ? null : String(payload.issued);
   const expiry = payload.expiry == null ? null : String(payload.expiry);
 
+  const seats = seatsOf(payload);
   // Signature is genuine from here on — a known tier is required to be valid.
-  if (TIER_ORDER.indexOf(payload.tier) === -1) {
-    return { valid: false, tier: 'free', reason: 'unknown-tier', expiry: expiry, email: email, issued: issued };
-  }
-  if (expiry !== null) {
-    const expMs = Date.parse(expiry);
-    if (isNaN(expMs))
-      return { valid: false, tier: payload.tier, reason: 'bad-expiry', expiry: expiry, email: email, issued: issued };
-    const nowMs = Date.parse(nowIso(opts));
-    if (!isNaN(nowMs) && nowMs > expMs) {
-      return { valid: false, tier: payload.tier, reason: 'expired', expiry: expiry, email: email, issued: issued };
-    }
-  }
-  return { valid: true, tier: payload.tier, reason: 'ok', expiry: expiry, email: email, issued: issued };
+  const answer = function (valid, t, reason, extra) {
+    return Object.assign(
+      {
+        valid: valid,
+        tier: t,
+        reason: reason,
+        expiry: expiry,
+        email: email,
+        issued: issued,
+        seats: seats === undefined ? null : seats,
+        daysLeft: null,
+        graceEndsAt: null,
+      },
+      extra || {},
+    );
+  };
+  if (TIER_ORDER.indexOf(payload.tier) === -1) return answer(false, 'free', 'unknown-tier');
+  if (seats === undefined) return answer(false, payload.tier, 'bad-seats');
+  if (expiry === null) return answer(true, payload.tier, 'ok');
+  const expMs = Date.parse(expiry);
+  if (isNaN(expMs)) return answer(false, payload.tier, 'bad-expiry');
+  const nowMs = Date.parse(nowIso(opts));
+  if (isNaN(nowMs)) return answer(true, payload.tier, 'ok');
+  const daysLeft = Math.floor((expMs - nowMs) / DAY_MS);
+  if (nowMs <= expMs) return answer(true, payload.tier, 'ok', { daysLeft: daysLeft });
+  const graceEnd = expMs + GRACE_DAYS * DAY_MS;
+  return answer(false, payload.tier, 'expired', {
+    daysLeft: daysLeft,
+    graceEndsAt: nowMs <= graceEnd ? new Date(graceEnd).toISOString() : null,
+  });
 }
 
 // ---- state (activate / status / effective tier) ------------------------------
@@ -299,10 +353,11 @@ function activate(ctx, opts) {
     email: v.email,
     expiry: v.expiry,
     issued: v.issued,
+    seats: v.seats,
     activatedAt: ctx.now(),
   };
   atomicWrite(licensePath(ctx), JSON.stringify(rec, null, 2), 0o600);
-  return { tier: v.tier, email: v.email, expiry: v.expiry, valid: true };
+  return { tier: v.tier, email: v.email, expiry: v.expiry, seats: v.seats, valid: true };
 }
 
 // Remove any stored license (back to free). Returns whether one existed.
@@ -316,23 +371,202 @@ function deactivate(ctx) {
   return had;
 }
 
-// status(ctx) -> { tier, email, expiry, valid, reason }. tier is the CLAIMED tier
-// of the stored license (for display, e.g. "pro (expired)"); valid says whether
-// it is currently in force. No license -> free / not valid.
-function status(ctx) {
-  const rec = readStored(ctx);
-  if (!rec) return { tier: 'free', email: null, expiry: null, valid: false, reason: 'no-license' };
-  const v = verify(rec.token, { now: ctx.now });
-  return { tier: v.tier, email: v.email, expiry: v.expiry, valid: v.valid, reason: v.reason };
+// ---- trial ---------------------------------------------------------------------
+function trialPath(ctx) {
+  return path.join(ctx.configDir, '.license-trial.json');
 }
 
-// tier(ctx) -> EFFECTIVE tier: 'free' unless a genuine, unexpired license grants
-// more. This is the single source of truth every gate() consults.
-function tier(ctx) {
+// The trial this machine started, or null. `active` also needs a start that is not in the future: a clock
+// that was moved back does not make a trial longer.
+function readTrial(ctx) {
+  let rec;
+  try {
+    rec = JSON.parse(fs.readFileSync(trialPath(ctx), 'utf8'));
+  } catch (e) {
+    return null;
+  }
+  const start = Date.parse(rec && rec.startedAt);
+  if (isNaN(start)) return null;
+  const end = start + TRIAL_DAYS * DAY_MS;
+  const now = Date.parse(ctx.now());
+  return {
+    startedAt: new Date(start).toISOString(),
+    expiry: new Date(end).toISOString(),
+    active: now >= start && now <= end,
+    daysLeft: Math.floor((end - now) / DAY_MS),
+  };
+}
+
+// startTrial(ctx) -> { tier, startedAt, expiry, daysLeft }. Once per machine, and only while there is
+// something to try: with enforcement off every feature is open, so the days would run out unused.
+function startTrial(ctx) {
+  if (!enforcementEnabled())
+    throw new Error('the paywall is off, so every feature is already open — no trial is needed (none was started)');
+  if (rankOf(tier(ctx)) >= rankOf(TRIAL_TIER))
+    throw new Error('this machine already has the ' + tier(ctx) + ' plan — no trial was started');
+  if (fs.existsSync(trialPath(ctx))) {
+    const old = readTrial(ctx);
+    throw new Error(
+      'the trial of this machine was already used' + (old ? ' (it started ' + old.startedAt.slice(0, 10) + ')' : ''),
+    );
+  }
+  atomicWrite(trialPath(ctx), JSON.stringify({ startedAt: ctx.now() }) + '\n', 0o600);
+  const t = readTrial(ctx);
+  return { tier: TRIAL_TIER, startedAt: t.startedAt, expiry: t.expiry, daysLeft: t.daysLeft };
+}
+
+// status(ctx) -> { tier, email, expiry, valid, reason, seats, daysLeft, graceEndsAt, trial }. tier is the
+// CLAIMED tier of the stored license (for display, e.g. "pro (expired)"); valid says whether it is currently
+// in force. No license -> free / not valid. A running trial speaks up only where the license grants less.
+function status(ctx) {
   const rec = readStored(ctx);
-  if (!rec) return 'free';
-  const v = verify(rec.token, { now: ctx.now });
-  return v.valid ? v.tier : 'free';
+  const v = rec ? verify(rec.token, { now: ctx.now }) : null;
+  const t = readTrial(ctx);
+  const inForce = v && (v.valid || v.graceEndsAt) ? rankOf(v.tier) : rankOf('free');
+  if (t && t.active && inForce < rankOf(TRIAL_TIER))
+    return {
+      tier: TRIAL_TIER,
+      email: null,
+      expiry: t.expiry,
+      valid: true,
+      reason: 'trial',
+      seats: null,
+      daysLeft: t.daysLeft,
+      graceEndsAt: null,
+      trial: true,
+    };
+  const base = v
+    ? {
+        tier: v.tier,
+        email: v.email,
+        expiry: v.expiry,
+        valid: v.valid,
+        reason: v.reason,
+        seats: v.seats,
+        daysLeft: v.daysLeft,
+        graceEndsAt: v.graceEndsAt,
+      }
+    : {
+        tier: 'free',
+        email: null,
+        expiry: null,
+        valid: false,
+        reason: t ? 'trial-over' : 'no-license',
+        seats: null,
+        daysLeft: null,
+        graceEndsAt: null,
+      };
+  return Object.assign(base, { trial: false });
+}
+
+// tier(ctx) -> EFFECTIVE tier: 'free' unless a genuine license that is unexpired or in
+// its grace, or a running trial, grants more. This is the single source of truth every
+// gate() consults.
+function tier(ctx) {
+  const s = status(ctx);
+  return s.valid || s.graceEndsAt ? s.tier : 'free';
+}
+
+// One line for a paid command that only runs because of the grace; null otherwise.
+function graceNotice(ctx, name) {
+  if (!enforcementEnabled() || !featureFor(name)) return null;
+  const s = status(ctx);
+  if (!s.graceEndsAt) return null;
+  return (
+    'your ' +
+    s.tier +
+    ' license expired on ' +
+    s.expiry.slice(0, 10) +
+    '; paid features keep working until ' +
+    s.graceEndsAt.slice(0, 10)
+  );
+}
+
+// requireSeats(ctx, wanted): a license that states its seats covers at most that many people (the members of
+// one team pool). Refused only while enforcement is on, and only when someone is added.
+function requireSeats(ctx, wanted) {
+  if (!enforcementEnabled()) return true;
+  const s = status(ctx);
+  if (s.seats === null || wanted <= s.seats) return true;
+  const err = new Error(
+    'your license covers ' + s.seats + ' seat' + (s.seats === 1 ? '' : 's') + '; this would be member ' + wanted,
+  );
+  err.code = 'SEATS_EXCEEDED';
+  err.seats = s.seats;
+  throw err;
+}
+
+// ---- value ledger ----------------------------------------------------------------
+// What the paid features did on this machine, so a customer can judge whether the plan is worth it: one line
+// { at, kind } per event, append-only, in <configDir>/.license-value.jsonl (0600). Counted events only. There
+// is no money figure, because keyflip does not measure one. Written only while enforcement is on.
+const VALUE_KINDS = Object.assign(Object.create(null), {
+  autoswitch: 'limitSwitches', // moved off an account at its threshold
+  'proxy-failover': 'limitSwitches', // the proxy sent a refused request to another account
+  'autoswitch-early': 'earlySwitches', // quota used before it would have expired at its reset
+  'autoswitch-desktop': 'desktopSwitches',
+  'failover-engage': 'apiFailovers', // every account was out; work went on through the gateway
+});
+const VALUE_MAX_BYTES = 2 * 1024 * 1024;
+const VALUE_KEEP_MONTHS = 13;
+
+function valuePath(ctx) {
+  return path.join(ctx.configDir, '.license-value.jsonl');
+}
+function readValue(ctx) {
+  let text = '';
+  try {
+    text = fs.readFileSync(valuePath(ctx), 'utf8');
+  } catch (e) {
+    return [];
+  }
+  return text
+    .split('\n')
+    .map(function (l) {
+      try {
+        const o = JSON.parse(l);
+        return o && VALUE_KINDS[o.kind] && !isNaN(Date.parse(o.at)) ? o : null;
+      } catch (e) {
+        return null; // an empty or half-written line
+      }
+    })
+    .filter(Boolean);
+}
+
+// Called for every event the history records (history.recordEvent). Never throws: bookkeeping must not stop
+// a switch.
+function recordValue(ctx, kind) {
+  if (!VALUE_KINDS[kind] || !enforcementEnabled()) return false;
+  try {
+    const file = valuePath(ctx);
+    fs.appendFileSync(file, JSON.stringify({ at: ctx.now(), kind: kind }) + '\n', { mode: 0o600 });
+    if (fs.statSync(file).size > VALUE_MAX_BYTES) {
+      const from = new Date(Date.parse(ctx.now()) - VALUE_KEEP_MONTHS * 31 * DAY_MS).toISOString();
+      const keep = readValue(ctx).filter(function (o) {
+        return o.at >= from;
+      });
+      atomicWrite(file, keep.map((o) => JSON.stringify(o) + '\n').join(''), 0o600);
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// -> { month: 'YYYY-MM', thisMonth: {counter: n}, total: {counter: n}, since }
+function valueSummary(ctx) {
+  const zero = function () {
+    return { limitSwitches: 0, earlySwitches: 0, desktopSwitches: 0, apiFailovers: 0 };
+  };
+  const month = String(ctx.now()).slice(0, 7);
+  const out = { month: month, thisMonth: zero(), total: zero(), since: null };
+  readValue(ctx).forEach(function (o) {
+    const counter = VALUE_KINDS[o.kind];
+    out.total[counter]++;
+    if (o.at.slice(0, 7) === month) out.thisMonth[counter]++;
+    if (!out.since || o.at < out.since) out.since = o.at;
+  });
+  return out;
 }
 
 // ---- gating ------------------------------------------------------------------
@@ -350,7 +584,14 @@ function requireTier(ctx, feature) {
   if (!feature || !FEATURES[feature]) return true; // free/core feature
   if (gate(ctx, feature)) return true;
   const min = FEATURES[feature] || 'pro';
-  const err = new Error('this feature needs the ' + min + ' plan (keyflip license activate ...)');
+  // offered only when it would open this feature and was not used yet
+  const canTry = rankOf(TRIAL_TIER) >= rankOf(min) && !fs.existsSync(trialPath(ctx));
+  const err = new Error(
+    'this feature needs the ' +
+      min +
+      ' plan (keyflip license activate ...)' +
+      (canTry ? ' — or try it for ' + TRIAL_DAYS + ' days: keyflip license trial' : ''),
+  );
   err.code = 'LICENSE_REQUIRED';
   err.feature = feature;
   err.requiredTier = min;
@@ -381,6 +622,7 @@ function makeLicense(privKey, payload, opts) {
     expiry: payload.expiry !== undefined ? payload.expiry : null,
     issued: payload.issued != null ? payload.issued : nowIso(opts),
   };
+  if (payload.seats != null) p.seats = payload.seats;
   const canonical = canonicalPayload(p);
   const key = typeof privKey === 'string' || Buffer.isBuffer(privKey) ? crypto.createPrivateKey(privKey) : privKey;
   const sig = crypto.sign(null, Buffer.from(canonical, 'utf8'), key);
@@ -395,7 +637,7 @@ const mcpTools = [
     name: 'keyflip_license_status',
     title: 'License / plan status',
     description:
-      "Show the machine's keyflip license: effective plan (free|pro|team|enterprise), the licensed email, expiry, whether it is currently valid, which paid features are unlocked, and whether the paywall is actually enforcing (enforcement=false means paid features are not gated in this environment yet). Fully offline (no phone-home). Read-only.",
+      "Show the machine's keyflip license: effective plan (free|pro|team|enterprise), the licensed email, expiry, seats, days left, whether it is currently valid, a running trial or the end of the grace after an expiry, which paid features are unlocked, and whether the paywall is actually enforcing (enforcement=false means paid features are not gated in this environment yet). Fully offline (no phone-home). Read-only.",
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     run: async function (ctx) {
@@ -407,6 +649,11 @@ const mcpTools = [
         expiry: s.expiry,
         valid: s.valid,
         reason: s.reason,
+        seats: s.seats,
+        daysLeft: s.daysLeft,
+        graceEndsAt: s.graceEndsAt,
+        trial: s.trial,
+        value: valueSummary(ctx),
         features: unlockedFeatures(ctx),
         enforcement: enforcementEnabled(),
       };
@@ -431,7 +678,7 @@ const mcpTools = [
       if (!args || args.confirm !== true)
         throw new Error('confirmation required: ask the user first, then call again with confirm=true');
       const r = activate(ctx, { file: String(args.file) });
-      return { activated: true, tier: r.tier, email: r.email, expiry: r.expiry };
+      return { activated: true, tier: r.tier, email: r.email, expiry: r.expiry, seats: r.seats };
     },
   },
 ];
@@ -459,6 +706,15 @@ export {
   AREA_FEATURE,
   TIER_ORDER,
   requireForName,
+  startTrial,
+  trialPath,
+  graceNotice,
+  requireSeats,
+  recordValue,
+  valueSummary,
+  valuePath,
+  TRIAL_DAYS,
+  GRACE_DAYS,
   verify,
   canonicalPayload,
   activate,

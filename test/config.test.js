@@ -480,6 +480,9 @@ test('desktop agent, autoswitch, and agent.* keys have expected schemas and defa
     assert.strictEqual(config.set(ctx, 'autoswitch.tickMaxSeconds', '0'), 0);
     config.unset(ctx, 'autoswitch.tickMaxSeconds');
 
+    assert.strictEqual(d['autoswitch.warmCacheWaitSeconds'].type, 'int');
+    assert.strictEqual(config.get(ctx, 'autoswitch.warmCacheWaitSeconds'), 0, 'off unless asked for');
+
     assert.strictEqual(d['autoswitch.unknownTarget'].type, 'enum');
     assert.deepStrictEqual(d['autoswitch.unknownTarget'].values, ['never', 'guarded']);
     assert.strictEqual(config.get(ctx, 'autoswitch.unknownTarget'), 'never');

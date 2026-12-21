@@ -41,6 +41,7 @@
 //   without a code change.
 
 const crypto = require('crypto');
+const money = require('../money');
 
 const HEADER = 'x-iyz-signature-v3';
 
@@ -117,6 +118,27 @@ function eventKind(body) {
   return 'other';
 }
 
+// The money part for the invoice ledger. iyzico writes amounts as decimals ("1250.00"). Its V3 signature covers
+// the event, the ids and the status, NOT the amount, and many notifications carry none: the ledger then waits
+// for the amount from the settlement statement instead of trusting or guessing one (signed: false).
+function moneyOf(body, type) {
+  if (type !== 'purchase' && type !== 'refund') return null;
+  const currency = money.currencyOf(body.currency);
+  const raw = body.paidPrice != null ? body.paidPrice : body.price;
+  const paymentId = body.paymentId != null ? body.paymentId : body.iyziPaymentId;
+  return {
+    kind: type === 'purchase' ? 'payment' : 'refund',
+    paymentId: paymentId == null ? null : String(paymentId),
+    refundId: type === 'refund' && body.iyziReferenceCode != null ? String(body.iyziReferenceCode) : null,
+    amount: money.parseMajor(raw, currency),
+    currency: currency,
+    tax: null,
+    cumulative: false,
+    signed: false,
+    at: typeof body.iyziEventTime === 'number' ? body.iyziEventTime : null,
+  };
+}
+
 module.exports = {
   id: 'iyzico',
 
@@ -141,8 +163,10 @@ module.exports = {
   parseEvent: function (rawBody /*, headers */) {
     const body = parseBody(rawBody);
     if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const type = eventKind(body);
     return {
-      type: eventKind(body),
+      type: type,
+      money: moneyOf(body, type),
       email: body.email != null ? String(body.email) : body.buyerEmail != null ? String(body.buyerEmail) : null,
       product: body.product != null ? String(body.product) : body.productName != null ? String(body.productName) : null,
       orderId:

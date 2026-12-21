@@ -25,8 +25,8 @@ Edit it, restart the server, done. Nothing else is a source of truth.
   // Which provider serves a buyer from a given region. Exact ISO country code
   // match wins; everything else falls back to "default". "default" is REQUIRED.
   "regionRouting": {
-    "TR": "iyzico",          // Turkey -> iyzico (see SECURITY: Stripe is not an option for TR sellers)
-    "default": "lemonsqueezy"
+    "TR": "iyzico", // Turkey -> iyzico (see SECURITY: Stripe is not an option for TR sellers)
+    "default": "lemonsqueezy",
   },
 
   // Map each provider's PRODUCT / PRICE id to the license it grants.
@@ -40,31 +40,42 @@ Edit it, restart the server, done. Nothing else is a source of truth.
   // issuer refuses it (a purchase with that id mints nothing) and prints a
   // "not ready" warning at startup. See "Turning the switch on" below.
   "products": {
-    "REPLACE_stripe_pro_yearly": { "tier": "pro",  "months": 12 },
-    "REPLACE_lemonsqueezy_team_yearly": { "tier": "team", "months": 12 },
-    "REPLACE_iyzico_pro_monthly":    { "tier": "pro",  "months": 1  },
-    "REPLACE_paytr_team_yearly":     { "tier": "team", "months": 12 }
+    "REPLACE_stripe_pro_yearly": { "tier": "pro", "months": 12, "plan": "pro-yearly-usd" },
+    "REPLACE_lemonsqueezy_team_yearly": { "tier": "team", "months": 12, "plan": "team-yearly-usd-mor" },
+    "REPLACE_iyzico_pro_monthly": { "tier": "pro", "months": 1, "plan": "pro-monthly-try" },
+    "REPLACE_paytr_team_yearly": { "tier": "team", "months": 12, "plan": "team-yearly-try" },
   },
+
+  // The price list: what a product costs and who owes the tax on it. See "Invoices and tax" below.
+  // null = not decided yet, and a product whose plan has a null in it is not sold.
+  "plans": {
+    "pro-monthly-try": { "tier": "pro", "months": 1, "currency": "TRY", "priceMinor": null, "tax": "domestic" },
+  },
+  "billing": { "domesticVatRateBp": null },
+
+  // A product may also state "seats": N (how many people a team license covers). Without it the
+  // license names no seat count and the client enforces none. A license WITH seats needs a keyflip
+  // that knows the field (FAB-3368); an older client answers "bad-signature".
 
   // Default license lifetime (days) when a product/flow doesn't override it.
   // 400 gives a yearly plan comfortable slack for clock skew + grace.
-  "licenseTtlDaysDefault": 400
+  "licenseTtlDaysDefault": 400,
 }
 ```
 
 > `issuer.config.json` is **plain JSON — no comments allowed**. The `//` notes
-> above document the *shape* only; the real file (checked in beside this README)
+> above document the _shape_ only; the real file (checked in beside this README)
 > has none. `config.js` validates the file at boot and **fails closed** (throws
 > `BAD_ISSUER_CONFIG`) on anything malformed — an unknown provider, a route to a
 > non-active provider, a missing `default`, a bad tier/months, etc.
 
 `config.js` turns that file into three answers the server needs:
 
-| function | answers |
-| --- | --- |
-| `providerForRegion(cfg, regionCode)` | which provider serves this buyer (falls back to `regionRouting.default`) |
-| `tierForProduct(cfg, providerProductId)` | `{ tier, months }` for a purchased id, or `null` if unknown |
-| `secretEnvFor(providerId)` | the **NAME** of the env var holding that provider's webhook secret (never the value) |
+| function                                 | answers                                                                              |
+| ---------------------------------------- | ------------------------------------------------------------------------------------ |
+| `providerForRegion(cfg, regionCode)`     | which provider serves this buyer (falls back to `regionRouting.default`)             |
+| `tierForProduct(cfg, providerProductId)` | `{ tier, months }` for a purchased id, or `null` if unknown or not priced            |
+| `secretEnvFor(providerId)`               | the **NAME** of the env var holding that provider's webhook secret (never the value) |
 
 ---
 
@@ -148,14 +159,15 @@ update.
 Everything below is an **owner** step; the code for it is already in the repo.
 Do them in this order, and do not skip step 4.
 
-| # | step | where | what "done" looks like |
-|---|---|---|---|
-| 1 | the keypair exists | `issuer/private/issuer.key` (0600) + `PUBKEY_B64` in `src/license.js` | `node issuer/keygen.js` printed the public key; it is pasted into `src/license.js` |
-| 2 | the private key is backed up | the private repo `hakkisagdic/keyflip-secrets` (and a password manager) | a fresh clone of that repo restores `issuer.key` and signs a token |
-| 3 | the PSP accounts exist | iyzico, PayTR, Lemon Squeezy, Stripe dashboards | you have the product/price ids and the webhook signing secrets |
-| 4 | the product ids are filled in | `issuer/issuer.config.json` | no key starts with `REPLACE_` anymore |
-| 5 | the checkout URLs are filled in | `website/src/checkout.config.json` | the Buy buttons point at real checkout pages, and `salesOpen` is `true` |
-| 6 | the paywall is switched on | the environment that runs keyflip | `KEYFLIP_LICENSING=1` |
+| #   | step                            | where                                                                   | what "done" looks like                                                             |
+| --- | ------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| 1   | the keypair exists              | `issuer/private/issuer.key` (0600) + `PUBKEY_B64` in `src/license.js`   | `node issuer/keygen.js` printed the public key; it is pasted into `src/license.js` |
+| 2   | the private key is backed up    | the private repo `hakkisagdic/keyflip-secrets` (and a password manager) | a fresh clone of that repo restores `issuer.key` and signs a token                 |
+| 3   | the PSP accounts exist          | iyzico, PayTR, Lemon Squeezy, Stripe dashboards                         | you have the product/price ids and the webhook signing secrets                     |
+| 4   | the product ids are filled in   | `issuer/issuer.config.json`                                             | no key starts with `REPLACE_` anymore                                              |
+| 4b  | the prices are filled in        | `issuer/issuer.config.json`                                             | no `priceMinor` and no `domesticVatRateBp` is `null` anymore                       |
+| 5   | the checkout URLs are filled in | `website/src/checkout.config.json`                                      | the Buy buttons point at real checkout pages, and `salesOpen` is `true`            |
+| 6   | the paywall is switched on      | the environment that runs keyflip                                       | `KEYFLIP_LICENSING=1`                                                              |
 
 **Step 4 in detail.** Every product slot in `issuer.config.json` ships as a
 `REPLACE_…` placeholder. Replace the **key** (not the value) with the real id
@@ -177,6 +189,13 @@ event log records `webhook.unmapped` **with the product id in the note** — pas
 that id straight into the config. The issuer also prints a `{"evt":"config",
 "ready":false}` line at startup while any slot is unfilled, so you cannot miss it.
 
+**Step 4b in detail.** `priceMinor` is the price the buyer pays in kuruş or cents
+(`125000` is 1250.00), with the VAT in it for a `domestic` plan.
+`billing.domesticVatRateBp` is the VAT rate in basis points (`2000` is 20 %).
+Neither ships with a value: decide both with your accountant. While one is
+`null`, its products mint nothing (HTTP 422) and the startup line lists it under
+`pendingPlans`.
+
 **Step 6 in detail.** `KEYFLIP_LICENSING=1` is what actually turns the paywall
 on. Until then `requireTier()` is a no-op and every feature is free — that is
 deliberate, so a half-finished launch never blocks a paying customer. Set it in
@@ -192,12 +211,12 @@ Webhook signing secrets come from **`process.env` only** — never from
 returns the env var **NAME(s)**; the server reads `process.env[name]` at request
 time and uses `crypto.timingSafeEqual` for every signature comparison.
 
-| provider | env var name(s) | where to get it |
-| --- | --- | --- |
-| `stripe` | `STRIPE_WEBHOOK_SECRET` | Stripe dashboard → Developers → Webhooks → signing secret (`whsec_...`) |
-| `lemonsqueezy` | `LEMONSQUEEZY_WEBHOOK_SECRET` | Lemon Squeezy → Settings → Webhooks → signing secret |
-| `iyzico` | `IYZICO_WEBHOOK_SECRET` | iyzico merchant panel notification/callback secret |
-| `paytr` | `PAYTR_MERCHANT_KEY`, `PAYTR_MERCHANT_SALT` | PayTR merchant panel (key **and** salt — a pair) |
+| provider       | env var name(s)                             | where to get it                                                         |
+| -------------- | ------------------------------------------- | ----------------------------------------------------------------------- |
+| `stripe`       | `STRIPE_WEBHOOK_SECRET`                     | Stripe dashboard → Developers → Webhooks → signing secret (`whsec_...`) |
+| `lemonsqueezy` | `LEMONSQUEEZY_WEBHOOK_SECRET`               | Lemon Squeezy → Settings → Webhooks → signing secret                    |
+| `iyzico`       | `IYZICO_WEBHOOK_SECRET`                     | iyzico merchant panel notification/callback secret                      |
+| `paytr`        | `PAYTR_MERCHANT_KEY`, `PAYTR_MERCHANT_SALT` | PayTR merchant panel (key **and** salt — a pair)                        |
 
 ```bash
 export STRIPE_WEBHOOK_SECRET='whsec_...'
@@ -232,6 +251,54 @@ An order enters the dedupe ledger only after `deliverLicense` finishes. When it 
 
 ---
 
+## Invoices and tax
+
+Every payment and refund a provider reports is written to
+`issuer/state/invoices.jsonl` (`0600`, gitignored), before a license is minted
+and also when none is: money for an unknown product arrived all the same. If the
+line cannot be written, the webhook answers `500` and the provider sends it again.
+
+This ledger is the base for the bookkeeping. **It is not the invoice.** The
+e-Arşiv / e-Fatura is issued in your accounting tool or by the provider, and a
+merchant of record invoices its buyers itself. Nothing here sends anything.
+
+- **Whole minor units.** An amount is kuruş or cents, never a fraction. The
+  rounding rules are at the top of `money.js`: VAT inside a price is rounded half
+  up once per payment, and refunds in parts give back exactly the VAT of the payment.
+- **Append-only.** No line is changed or removed. A repeated webhook writes nothing.
+- **Unknown is not zero.** A line that lacks its amount, plan or VAT rate, or whose
+  amount is not the catalogue price, carries a flag, and the report stays open.
+- **No personal data.** A line has order and payment ids, no e-mail address.
+
+A plan's `tax` says who owes the tax:
+
+| `tax`      | for                                  | in the ledger                                           |
+| ---------- | ------------------------------------ | ------------------------------------------------------- |
+| `domestic` | a sale in Türkiye (iyzico, PayTR)    | VAT at `domesticVatRateBp`, taken out of the price      |
+| `export`   | a sale abroad that you make yourself | no VAT                                                  |
+| `mor`      | a merchant of record (Lemon Squeezy) | no VAT of yours; the tax the MoR charged is noted apart |
+
+Whether a sale abroad counts as an export is a question for your accountant; the
+issuer only applies what the plan says.
+
+```bash
+node issuer/invoices.js report 2026-12                          # VAT and revenue of a month (Turkish time)
+node issuer/invoices.js reconcile iyzico statement.csv 2026-12  # against the provider's own statement
+node issuer/invoices.js amount iyzico <paymentId> 1250.00 TRY   # an amount or plan the webhook lacked
+node issuer/invoices.js accept <key> "10 % coupon"              # a flagged line that is right
+```
+
+`report` and `reconcile` exit with `2` while something is open. The statement is a
+CSV with the header `paymentId,currency,gross,refunded` and amounts like
+`1250.00`; map the provider's export to it. `onlyStatement` in the answer means
+that money moved and no webhook arrived: that customer may still wait for a license.
+
+**iyzico:** its webhook signature does not cover the amount, and a notice may come
+without one. Such lines carry `amount-not-signed` or `no-amount`: check them
+against the statement, then use `accept` or `amount`.
+
+---
+
 ## The admin panel — issue, reissue, revoke, look up
 
 `admin.js` is the operator's view of the same issuer. It serves **both** a JSON
@@ -247,19 +314,19 @@ node server.js
 # -> http://127.0.0.1:8787/admin
 ```
 
-| method | path | what it does |
-| --- | --- | --- |
-| `GET` | `/admin/api/licenses?email=&tier=&status=&q=&limit=` | list issued licenses, newest first |
-| `GET` | `/admin/api/licenses/:id` | look one up |
-| `POST` | `/admin/api/licenses` | issue one — body `{ email, tier, months }` |
-| `POST` | `/admin/api/licenses/:id/revoke` | revoke — body `{ reason }` |
-| `POST` | `/admin/api/licenses/:id/reissue` | mint a replacement — body `{ months }` |
-| `GET` | `/admin/api/events?limit=` | the webhook event log |
+| method | path                                                 | what it does                                       |
+| ------ | ---------------------------------------------------- | -------------------------------------------------- |
+| `GET`  | `/admin/api/licenses?email=&tier=&status=&q=&limit=` | list issued licenses, newest first                 |
+| `GET`  | `/admin/api/licenses/:id`                            | look one up                                        |
+| `POST` | `/admin/api/licenses`                                | issue one — body `{ email, tier, months, seats? }` |
+| `POST` | `/admin/api/licenses/:id/revoke`                     | revoke — body `{ reason }`                         |
+| `POST` | `/admin/api/licenses/:id/reissue`                    | mint a replacement — body `{ months }`             |
+| `GET`  | `/admin/api/events?limit=`                           | the webhook event log                              |
 
 Every request needs `Authorization: Bearer <KEYFLIP_ISSUER_ADMIN_TOKEN>`. The
 token is compared in constant time, and **with no token configured the panel
 answers 503 and does nothing** — it fails closed, it never falls open because
-someone forgot to set it. A token in the query string is *not* accepted (query
+someone forgot to set it. A token in the query string is _not_ accepted (query
 strings end up in logs).
 
 ```bash
@@ -276,7 +343,7 @@ logged and never put in the event log: `store.js` has no API that can hold one
 cannot unlock anything. `issuer/state/` (the license records, the event log and
 the idempotency ledger) is gitignored.
 
-**Revoke means what it can mean.** A keyflip license is verified *locally*
+**Revoke means what it can mean.** A keyflip license is verified _locally_
 against an embedded public key with no phone-home — that is the product promise,
 and it also means an already-activated license **cannot be un-activated from
 the server**: at verify time there is nobody to ask. So `revoke` records the
@@ -324,6 +391,12 @@ değişkenlerinden (`process.env`) okunur; `config.js` yalnızca değişkenin
 **adını** çözer, değerini asla okumaz/loglamaz. Türkiye'de kayıtlı satıcılar
 Stripe kullanamadığı için **TR bölgesi iyzico'ya** (alternatif olarak PayTR)
 yönlendirilir; Stripe yalnızca TR dışı bölgelerde (`default`) kullanılır.
+
+**Fatura defteri** (`invoices.js`): her ödeme ve iade kuruş/cent olarak
+`issuer/state/invoices.jsonl` dosyasına yalnızca eklenir. Fiyatlar ve KDV oranı
+`issuer.config.json` içinde `null` gelir; doldurulmadan ürün satılmaz. Bu defter
+yasal belge değildir: e-Arşiv / e-Fatura muhasebe programında kesilir. Aylık döküm:
+`node issuer/invoices.js report 2026-12`.
 
 **Yönetim paneli** (`admin.js`): `/admin` altında tek sayfalık bir arayüz ve
 `/admin/api/*` altında JSON API. Panel, `KEYFLIP_ISSUER_ADMIN_TOKEN` ortam

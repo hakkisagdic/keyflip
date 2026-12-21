@@ -298,6 +298,20 @@ function scrub(text, opts) {
   return { text: apply(s, kept, opts && opts.marker), counts: counts };
 }
 
+// maskPaths(text, home) -> the text with home folders made anonymous: the caller's own home reads `~`, any other
+// account's home keeps its place and loses the account name. A path is personal data because of that name.
+const OTHER_HOME =
+  /((?:^|[\s'"`(=:,])(?:(?:\/Volumes\/[^/\s]+|\/private|\/mnt\/[a-z])?\/(?:Users|home)\/|[A-Za-z]:[\\/]Users[\\/]))(?!Shared(?![\w.-]))[^\\/\s:'"`)]+/g;
+function maskPaths(text, home) {
+  let s = text == null ? '' : String(text);
+  const own = home ? String(home).replace(/[\\/]+$/, '') : '';
+  if (own.length > 1) {
+    const re = new RegExp(own.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![\\w.-])', 'g');
+    s = s.replace(re, '~');
+  }
+  return s.replace(OTHER_HOME, '$1[USER]');
+}
+
 function embedMarker(label) {
   if (label === 'secret') return secretscan.SECRET_MARKER;
   return (
@@ -467,6 +481,7 @@ export {
   scrub,
   resolve,
   redactString,
+  maskPaths,
   embedMarker,
   customTerms,
   loadCustom,
