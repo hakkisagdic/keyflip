@@ -279,6 +279,120 @@ test('keysmith reader measures a capped adapter from rotated and current logs', 
   assert.match(cap.expiresAt, /^2026-12-09/);
 });
 
+test('keysmith caps: a window that is over and a source that is off show ended, a live one does not (FAB-4848)', async (t) => {
+  const ctx = ctxFor(t);
+  const ks = path.join(ctx.home, 'ks');
+  fs.mkdirSync(ks);
+  const line = (ts, adapter, usd) => JSON.stringify({ ts: ts, adapter: adapter, cost: { usd: usd } }) + '\n';
+  fs.writeFileSync(
+    path.join(ks, 'usage.jsonl'),
+    line('2026-11-25T10:00:00Z', 'over', 3) +
+      line('2026-12-01T10:00:00Z', 'over', 4) + // the first day after the window: not the cap's
+      line('2026-12-01T10:00:00Z', 'nested', 1) +
+      line('2026-12-01T10:00:00Z', 'off', 2) +
+      line('2026-12-01T10:00:00Z', 'shut', 2) +
+      line('2026-12-01T10:00:00Z', 'on', 2),
+  );
+  const open = { usd: 10, since: '2026-11-12', until: '2026-12-04' };
+  const cfg = path.join(ctx.home, 'config.json');
+  fs.writeFileSync(
+    cfg,
+    JSON.stringify({
+      adapters: { off: { disabled: true }, on: { disabled: false }, shut: {} },
+      limits: {
+        spend: {
+          over: { usd: 10, since: '2026-11-12', until: '2026-12-01' },
+          off: open,
+          on: open,
+          adapters: { nested: { usd: 5, since: '2026-11-12', until: '2026-12-02' }, shut: 10 },
+        },
+      },
+    }),
+  );
+  const closedFile = path.join(ctx.home, 'closed-sources.json');
+  fs.writeFileSync(closedFile, JSON.stringify({ closed: { shut: { reason: 'test' } } }));
+  const readers = Object.assign({}, none);
+  delete readers.keysmith;
+  const read = () => pools.readPools(ctx, { nowMs: NOW, keysmithDir: ks, keysmithConfig: cfg, readers: readers });
+  const snap = await read();
+  const cap = (n) => snap.pools.find((p) => p.account === n && p.pool === 'spend cap');
+
+  assert.strictEqual(cap('over').state, 'ended');
+  assert.strictEqual(cap('over').reason, 'its window ended 2026-12-01');
+  assert.strictEqual(cap('over').used, 3);
+  assert.strictEqual(cap('over').left, null);
+  assert.strictEqual(cap('nested').state, 'ended'); // a windowed cap under limits.spend.adapters
+  assert.strictEqual(cap('nested').total, 5);
+  assert.strictEqual(cap('off').state, 'ended');
+  assert.match(cap('off').reason, /disabled in keysmith/);
+  assert.strictEqual(cap('shut').state, 'ended');
+  assert.match(cap('shut').reason, /closed in keysmith/);
+  assert.strictEqual(cap('on').state, 'live');
+  assert.strictEqual(cap('on').left, 8);
+
+  // only the live cap can expire unused, in the list and as an exception
+  assert.deepStrictEqual(
+    snap.willExpireUnused.map((e) => e.label),
+    [cap('on').label],
+  );
+  const raised = pools.evaluate(snap, NOW + 24 * H).filter((e) => e.type === 'pool-expiring-unused');
+  assert.deepStrictEqual(
+    raised.map((e) => e.target),
+    ['keysmith:on:spend cap'],
+  );
+  const row = pools
+    .renderText(snap, ctx)
+    .split('\n')
+    .find((l) => /^keysmith +over /.test(l));
+  assert.match(row, /\$3\.00 used of \$10\.00 \(30% used\), ended: its window ended 2026-12-01 {2}\(ended,/);
+  assert.doesNotMatch(row, /left|expires/);
+
+  // keysmith refuses paid sources when the shutoff file cannot be used, so no cap is live then
+  fs.writeFileSync(closedFile, '{ not json');
+  const broken = (await read()).pools.find((p) => p.account === 'on' && p.pool === 'spend cap');
+  assert.strictEqual(broken.state, 'ended');
+  assert.match(broken.reason, /closed-sources\.json cannot be read/);
+});
+
+test('pools.allocations: rows say what the account is for, an account nobody reads has a row with the reason (FAB-4848)', async (t) => {
+  const ctx = ctxFor(t);
+  config.set(ctx, 'pools.allocations', {
+    'api:acc-a': 'tests of one project only',
+    'api:acc-b': 'general use, ask me@example.com',
+    'qoder:acc-c': 'reviews',
+    'x:nobody': 'nothing reads this source',
+    kiro: 'all writing work',
+  });
+  const readers = Object.assign({}, none, {
+    kiro: async () => [P({ source: 'kiro', account: 'k1', pool: 'monthly', used: 10, asOf: iso(NOW) })],
+    qoder: async () => {
+      throw new Error('the reader found no login');
+    },
+    recorded: async () => [P({ source: 'api', account: 'acc-a', pool: 'promo', unit: 'usd', used: 0, left: 5 })],
+  });
+  const snap = await pools.readPools(ctx, { nowMs: NOW, readers: readers });
+  const row = (s, a) => snap.pools.filter((p) => p.source === s && p.account === a);
+
+  assert.strictEqual(row('api', 'acc-a').length, 1);
+  assert.strictEqual(row('api', 'acc-a')[0].allocation, 'tests of one project only');
+  assert.strictEqual(row('kiro', 'k1')[0].allocation, 'all writing work');
+  assert.strictEqual(row('api', 'acc-b')[0].state, 'unknown');
+  assert.match(row('api', 'acc-b')[0].reason, /not in the reader's account list/);
+  assert.match(row('qoder', 'acc-c')[0].reason, /the reader found no login/); // the reader's own reason, not a guess
+  assert.strictEqual(row('x', 'nobody').length, 1);
+  const text = pools.renderText(snap, ctx);
+  assert.match(text, /acc-a .* - for: tests of one project only/);
+  assert.match(text, /acc-b .*not read: this account is not in the reader's account list/);
+  assert.doesNotMatch(text, /me@example\.com/);
+
+  // a source left out of this reading says nothing about its accounts
+  const part = await pools.readPools(ctx, { nowMs: NOW, readers: readers, skip: ['qoder', 'recorded'] });
+  assert.deepStrictEqual(
+    part.pools.map((p) => p.source),
+    ['kiro'],
+  );
+});
+
 test('a reading older than its own reset is stale, and a balance with no total prints only what is left', () => {
   const old = P({ pool: 'weekly', used: 100, resetsAt: iso(NOW - 24 * H), asOf: iso(NOW) });
   assert.strictEqual(old.state, 'stale');

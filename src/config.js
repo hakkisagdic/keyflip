@@ -1012,6 +1012,11 @@ SCHEMA['pools.parkPatterns'] = {
   default: {},
   help: 'Extra limit patterns per pool source (pools.parkPatterns.<source>, JSON string array) that trigger `keyflip pools park --detect`: a bare number such as "429" matches only as a status token of its own (not inside 14290, an id, a path or a timestamp); any other text is a case-insensitive literal substring. Timeouts, connection errors and 502/503/504 never count as a limit, whatever the patterns say.',
 };
+SCHEMA['pools.allocations'] = {
+  type: 'textMap',
+  default: {},
+  help: 'What each quota account is for, as a JSON object {"<source>" or "<source>:<account>": "text"}: `keyflip pools` shows the text on every row of the account, and an account named here that no reader knows gets a row saying so.',
+};
 SCHEMA['pools.reuseSeconds'] = {
   type: 'int',
   default: 300,
@@ -1114,6 +1119,58 @@ function coercePatternMap(raw) {
   return out;
 }
 
+// A text per pool account: {"<source>" or "<source>:<account>": "text"}. Same key shape as a pool key without its model.
+const TEXT_MAP_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,31}(?::[^\s:]{1,80})?$/;
+const MAX_TEXT_MAP = 100;
+const MAX_TEXT_MAP_VALUE = 200;
+
+function textMapProblem(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return 'expected a JSON object mapping accounts to texts';
+  const keys = Object.keys(obj);
+  if (keys.length > MAX_TEXT_MAP) return 'too many accounts (max ' + MAX_TEXT_MAP + ')';
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const v = obj[k];
+    if (!TEXT_MAP_KEY_RE.test(k) || CTRL.test(k) || k.split(':').some((part) => PROTO_KEYS.indexOf(part) !== -1))
+      return "invalid pool account: '" + k + "' (expected <source> or <source>:<account>)";
+    if (typeof v !== 'string' || !v.trim()) return 'every account needs a non-empty text';
+    if (v.length > MAX_TEXT_MAP_VALUE) return 'text too long (max ' + MAX_TEXT_MAP_VALUE + ' chars)';
+    if (CTRL.test(v)) return 'value contains control characters';
+  }
+  return null;
+}
+
+function coerceTextMap(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      obj = null;
+    }
+  }
+  const problem = textMapProblem(obj);
+  if (problem) throw new Error(problem);
+  return cloneTextMap(obj);
+}
+
+function cloneTextMap(obj) {
+  const out = {};
+  Object.keys(obj)
+    .sort()
+    .forEach(function (k) {
+      out[k] = obj[k];
+    });
+  return out;
+}
+
+// A stored or default value handed out: a map is copied, so nobody changes the schema's default through it.
+function cloneValue(schema, value) {
+  if (schema.type === 'patternMap') return clonePatternMap(value);
+  if (schema.type === 'textMap') return cloneTextMap(value);
+  return value;
+}
+
 function configPath(ctx) {
   return path.join(ctx.configDir, NAME + '.json');
 }
@@ -1136,6 +1193,7 @@ function coerce(schema, raw) {
   if (raw === null || raw === undefined) throw new Error('a value is required');
   if (schema.type === 'stringArray') return coerceStringArray(raw);
   if (schema.type === 'patternMap') return coercePatternMap(raw);
+  if (schema.type === 'textMap') return coerceTextMap(raw);
   const s = String(raw);
   if (schema.type === 'bool') {
     const t = s.trim().toLowerCase();
@@ -1205,6 +1263,7 @@ function isValidStored(schema, value) {
   }
   if (schema.type === 'enum') return typeof value === 'string' && (schema.values || []).indexOf(value) !== -1;
   if (schema.type === 'stringArray') return validateStringArray(value);
+  if (schema.type === 'textMap') return textMapProblem(value) === null;
   if (schema.type === 'patternMap') {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     return Object.keys(value).every(function (k) {
@@ -1223,7 +1282,7 @@ function normalize(parsed) {
   Object.keys(parsed).forEach(function (key) {
     if (Object.prototype.hasOwnProperty.call(SCHEMA, key)) {
       if (isValidStored(SCHEMA[key], parsed[key])) {
-        out[key] = SCHEMA[key].type === 'patternMap' ? clonePatternMap(parsed[key]) : parsed[key];
+        out[key] = cloneValue(SCHEMA[key], parsed[key]);
       }
       return;
     }
@@ -1275,10 +1334,7 @@ function get(ctx, key) {
   }
   const schema = schemaFor(key);
   const map = readAll(ctx);
-  if (schema.type === 'patternMap') {
-    return Object.prototype.hasOwnProperty.call(map, key) ? clonePatternMap(map[key]) : clonePatternMap(schema.default);
-  }
-  return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : schema.default;
+  return cloneValue(schema, Object.prototype.hasOwnProperty.call(map, key) ? map[key] : schema.default);
 }
 
 // getAll(ctx) -> the merged EFFECTIVE map: every known key with its stored value
@@ -1288,13 +1344,7 @@ function getAll(ctx) {
   const out = Object.create(null);
   Object.keys(SCHEMA).forEach(function (key) {
     const s = SCHEMA[key];
-    if (s.type === 'patternMap') {
-      out[key] = Object.prototype.hasOwnProperty.call(map, key)
-        ? clonePatternMap(map[key])
-        : clonePatternMap(s.default);
-    } else {
-      out[key] = Object.prototype.hasOwnProperty.call(map, key) ? map[key] : s.default;
-    }
+    out[key] = cloneValue(s, Object.prototype.hasOwnProperty.call(map, key) ? map[key] : s.default);
   });
   return out;
 }
@@ -1315,9 +1365,9 @@ function set(ctx, key, rawValue) {
   const schema = schemaFor(key);
   const value = coerce(schema, rawValue);
   const map = loadForWrite(ctx); // throws (no write) if the file is corrupt
-  map[key] = schema.type === 'patternMap' ? clonePatternMap(value) : value;
+  map[key] = cloneValue(schema, value);
   save(ctx, map);
-  return schema.type === 'patternMap' ? clonePatternMap(value) : value;
+  return cloneValue(schema, value);
 }
 
 // unset(ctx, key) -> remove the override so the key reverts to its default.
@@ -1355,7 +1405,7 @@ function describe() {
     const s = SCHEMA[key];
     const d = {
       type: s.type,
-      default: s.type === 'patternMap' ? clonePatternMap(s.default) : s.default,
+      default: cloneValue(s, s.default),
       help: s.help,
     };
     if (typeof s.min === 'number') d.min = s.min;

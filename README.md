@@ -1912,6 +1912,11 @@ then what is left**; credits show their exact number and expiry; Qoder shows no 
 7 days with more than 30 % unused are listed under `willExpireUnused`, soonest first. It only measures:
 nothing is stopped, throttled or switched.
 
+A keysmith cap whose window is over, or whose source is disabled or closed in keysmith, has the state `ended`
+with the reason and nothing left. `keyflip config set pools.allocations '{"console:<account>": "tests only"}'`
+notes what an account is for: every row of that account ends with the text (`allocation` in the JSON), and an
+account named there that no reader knows gets a row that says so.
+
 keyflip's own agent runs the pass: the refresh daemon (`com.keyflip.refresh`, every 15 minutes) calls the pool
 watch at most once an hour, appends a line to `pools-history.jsonl` and raises (or closes) three exceptions in
 `keyflip exceptions` and in the notify channel: `pool-expiring-unused` (ends within 48 h with more than 30 %
