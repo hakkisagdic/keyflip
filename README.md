@@ -573,17 +573,17 @@ keyflip kiro import <slug>   # migrate an old keyflip:surface:kiro:<slug>:* capt
 keyflip kiro remove <name> --force
 keyflip kiro apikey add <account> --keychain-service <service-name>   # record an existing Keychain item (name only)
 printf '%s' "$KEY" | keyflip kiro apikey add <account> --key-file -     # or store a key in a keyflip-owned item
-keyflip kiro apikey list     # account, service, present yes/no, byte length (never the value)
+keyflip kiro apikey list     # account, service, present yes/no (never the value)
 keyflip kiro apikey test <account> [--timeout 60]   # headless kiro-cli check: PASS/FAIL + category
 keyflip kiro apikey remove <account> [--delete-item]  # --delete-item only for keyflip-owned items
-keyflip kiro apikey add|list ... --no-length         # never read the item: no macOS permission prompt, no length shown
+keyflip kiro apikey list --length   # also the byte length of keyflip-owned items (off by default: nothing is read)
 ```
 
 Captures live in `~/.config/keyflip/surfaces/kiro/<account>/` (0600, under the
 already git-ignored `surfaces/`), and `meta.json` holds no secrets. The CLI value
-never travels through argv: keyflip generates a small helper under
-`surfaces/kiro/.bin/`, feeds it the value on stdin and uses `SecItemUpdate`, so
-`kiro-cli` keeps its own item and ACL. A switch reads both surfaces back
+never travels through argv: keyflip replaces the item with `security`, the way
+`kiro-cli` does, and gives the value on stdin (`docs/KEYCHAIN.md`). The login in
+place is replaced only when a saved copy holds it. A switch reads both surfaces back
 byte-for-byte; a positive `whoami` mismatch rolls the write back. Quit Kiro first
 — a running `Kiro`/`kiro_cli_desktop` holds the session and may rewrite it on
 exit, so the command refuses without `--force`.

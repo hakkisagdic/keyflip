@@ -112,6 +112,13 @@ SCHEMA['autoswitch.unknownTarget'] = {
   default: 'never',
   help: 'When an account at 100% has no readable target, whether an account with unknown (?) usage may be used: never (stay and notify) or guarded (sole candidate not at 100% in last 5h, no ping-pong).',
 };
+SCHEMA['kiro.holdFile'] = {
+  type: 'string',
+  default: '',
+  help:
+    'Path of a file that stops every Kiro login read while it exists (empty: none). Another program or a person ' +
+    'creates it when the Kiro sign-in needs attention; keyflip never creates or removes it.',
+};
 // P5: Claude Desktop restarts to pick up a new account/gateway — only while it is idle.
 SCHEMA['desktop.autoRestart'] = {
   type: 'bool',

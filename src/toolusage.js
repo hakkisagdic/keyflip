@@ -18,6 +18,7 @@ import os from 'os';
 import path from 'path';
 import { atomicWrite } from './fsutil.js';
 import * as kiro from './kiro.js';
+import * as kirohold from './kirohold.js';
 import * as codex from './codex.js';
 import * as antigravity from './antigravity.js';
 import * as agyusage from './agyusage.js';
@@ -69,18 +70,46 @@ function parseKiro(body) {
   if (!u || u.limit === null || !(u.limit > 0)) return u ? { usage: u, used: null } : null;
   return { usage: u, used: Number(((u.current / u.limit) * 100).toFixed(2)) };
 }
+const KIRO_NOT_READ = 'Kiro login not read: ';
+const kiroUnknown = (why) => ({ state: 'unknown', reason: KIRO_NOT_READ + why });
+
+// The CLI renews its own token when it runs (`whoami` is read-only and cheap). It reads the Keychain itself, so it
+// is not started at all while a hold stands, another read waits, or the last one got no answer (kirohold.js).
+// -> null, or why the login must not be read now.
+function wakeKiroCli(ctx, deps, run) {
+  let who;
+  try {
+    who = kirohold.guarded(ctx, 'whoami', deps, () =>
+      run(deps.kiroCli || 'kiro-cli', ['whoami'], undefined, { timeoutMs: 20000, killGroup: true }),
+    );
+  } catch {
+    return 'kiro-cli could not be started';
+  }
+  if (!who.ok) return who.reason;
+  return who.result && who.result.timedOut ? 'kiro-cli gave no answer in time' : null;
+}
 async function readKiro(ctx, deps) {
   deps = deps || {};
   const doFetch = fetchOf(deps);
   if (!doFetch) return { reason: 'offline' };
-  const run = deps.run || execRun;
-  // the CLI renews its own token when it runs (`whoami` is read-only and cheap)
-  try {
-    run(deps.kiroCli || 'kiro-cli', ['whoami'], undefined, { timeoutMs: 20000 });
-  } catch {
-    /* the token may still be valid */
+  const env = (deps && deps.env) || process.env;
+  const plat = (deps && deps.platform) || (ctx && ctx.platform) || process.platform;
+  const kcAllowed =
+    !!(deps && (deps.readKeychain === true || deps.allowKeychainPrompt === true)) ||
+    !!(ctx && ctx.allowKeychainPrompt === true) ||
+    env.KEYFLIP_KIRO_KEYCHAIN === '1' ||
+    env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+  if (!kcAllowed && plat === 'darwin') {
+    return { reason: 'Kiro CLI Keychain read skipped (set KEYFLIP_KIRO_KEYCHAIN=1 to read)' };
   }
+  const run = deps.run || execRun;
+  const why = wakeKiroCli(ctx, deps, run);
+  if (why) return kiroUnknown(why);
   const raw = kiro.readCliRaw(ctx, { run: run });
+  if (raw.held) return kiroUnknown(raw.held);
+  // There and not readable (refused, locked) is not the same as signed out: the last reading is kept.
+  if (raw.corrupt) return kiroUnknown('it could not be understood');
+  if (!raw.present && !raw.missing) return kiroUnknown('the read was refused, or the Keychain is locked');
   if (!raw.present) return { reason: 'no Kiro CLI login on this machine' };
   const r = await getJson(
     doFetch,
@@ -586,8 +615,20 @@ async function readAgy(ctx, deps) {
   deps = deps || {};
   const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
   const id = await antigravity.liveIdentity({ keychain: deps.keychain });
-  if (!id.found) return { slug: null, status: 'signed-out', reason: 'agy is not signed in' };
-  const slug = await antigravity.liveSlug(ctx, { keychain: deps.keychain });
+  let slug = null;
+  if (id.skipped) {
+    slug = antigravity.activeSlug(ctx);
+    if (!slug) {
+      return {
+        slug: null,
+        status: 'unknown',
+        reason: 'Antigravity Keychain read skipped (set KEYFLIP_ANTIGRAVITY_KEYCHAIN=1 or capture an account)',
+      };
+    }
+  } else {
+    if (!id.found) return { slug: null, status: 'signed-out', reason: 'agy is not signed in' };
+    slug = await antigravity.liveSlug(ctx, { keychain: deps.keychain });
+  }
   if (!slug)
     return {
       slug: null,
@@ -684,6 +725,7 @@ async function refreshAll(ctx, deps) {
 
 export {
   FILE,
+  KIRO_NOT_READ,
   COPILOT_SIGNED_OUT,
   readCache,
   refreshAll,

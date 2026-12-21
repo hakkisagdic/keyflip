@@ -546,17 +546,17 @@ keyflip kiro import <slug>   # eski keyflip:surface:kiro:<slug>:* kaydını taş
 keyflip kiro remove <ad> --force
 keyflip kiro apikey add <hesap> --keychain-service <servis-adi>   # var olan Keychain öğesini kaydet (yalnız ad)
 printf '%s' "$KEY" | keyflip kiro apikey add <hesap> --key-file -   # ya da anahtarı keyflip'e ait öğeye yaz
-keyflip kiro apikey list     # hesap, servis, var/yok, bayt uzunluğu (değer asla)
+keyflip kiro apikey list     # hesap, servis, var/yok (değer asla)
 keyflip kiro apikey test <hesap> [--timeout 60]   # başsız kiro-cli denemesi: PASS/FAIL + kategori
 keyflip kiro apikey remove <hesap> [--delete-item]  # --delete-item yalnız keyflip'e ait öğe için
-keyflip kiro apikey add|list ... --no-length         # ögeyi hiç okumaz: macOS izin istemi yok, uzunluk gösterilmez
+keyflip kiro apikey list --length   # keyflip'e ait öğelerin bayt uzunluğu da (varsayılan kapalı: hiçbir öğe okunmaz)
 ```
 
 Kayıtlar `~/.config/keyflip/surfaces/kiro/<hesap>/` altında (0600, zaten
 git-ignored `surfaces/` içinde) durur; `meta.json` sır içermez. CLI değeri asla
-argv'den geçmez: keyflip `surfaces/kiro/.bin/` altında küçük bir yardımcı derler,
-değeri stdin'den verir ve `SecItemUpdate` kullanır; böylece `kiro-cli` kendi
-öğesini ve ACL'ini korur. Geçiş iki yüzeyi de bayt bayt geri okur; `whoami`
+argv'den geçmez: keyflip öğeyi `kiro-cli` gibi `security` ile değiştirir ve değeri
+stdin'den verir (`docs/KEYCHAIN.md`). Yerindeki giriş ancak kayıtlı bir kopyası
+varsa değiştirilir. Geçiş iki yüzeyi de bayt bayt geri okur; `whoami`
 pozitif bir uyuşmazlık bildirirse yazım geri alınır. Önce Kiro'yu kapat —
 çalışan `Kiro`/`kiro_cli_desktop` oturumu tutar ve çıkışta yeniden yazabilir; bu
 yüzden komut `--force` olmadan reddeder.

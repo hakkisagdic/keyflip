@@ -204,25 +204,34 @@ function resolveDesktopPassword(ctx, opts, nowMs) {
   if (ctx && ctx.platform === 'win32') {
     return { win32: true, pw: null, note: null };
   }
+  const isLinux = ctx && ctx.platform === 'linux';
+  if (!isLinux) {
+    const allowPrompt =
+      (opts && opts.allowKeychainPrompt === true) ||
+      (ctx && ctx.allowKeychainPrompt === true) ||
+      process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+    if (!allowPrompt) {
+      return { win32: false, pw: null, note: 'desktop Safe Storage key skipped (avoids macOS Keychain prompt)' };
+    }
+  }
   const st = readState(ctx);
   const last = st._desktopKey && st._desktopKey.deniedAt;
   if (typeof last === 'number' && nowMs - last < DESKTOP_KEY_RETRY_MS) {
     return { win32: false, pw: null, note: 'the desktop Safe Storage key was unavailable (asked again later)' };
   }
   // Through exec.run, so the read has a limit and is skipped while the Keychain did not answer (FAB-5184).
-  const r =
-    ctx && ctx.platform === 'linux'
-      ? execRun('secret-tool', ['lookup', 'application', 'Claude'], undefined, { timeoutMs: 5000 })
-      : execRun(
-          '/usr/bin/security',
-          ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'],
-          undefined,
-          { timeoutMs: 5000 },
-        );
-  if (r.code !== 0 || !r.stdout) {
+  const r = isLinux
+    ? execRun('secret-tool', ['lookup', 'application', 'Claude'], undefined, { timeoutMs: 5000 })
+    : execRun(
+        '/usr/bin/security',
+        ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'],
+        undefined,
+        { timeoutMs: 5000 },
+      );
+  if (!r || r.code !== 0 || !r.stdout) {
     // A Keychain that did not answer is not a refusal: nothing is remembered on disk, so the next run asks again
     // (a 6-hour "denied" mark here would also hide the item from the answer's list of what was not read).
-    if (!r.timedOut && !r.skipped) {
+    if (!r || (!r.timedOut && !r.skipped)) {
       st._desktopKey = { deniedAt: nowMs };
       writeState(ctx, st);
     }

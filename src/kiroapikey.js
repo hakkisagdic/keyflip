@@ -46,7 +46,7 @@ function depsOf(d) {
     cc: d.cc,
     kiroCli: d.kiroCli || null,
     env: d.env || null,
-    noLength: !!d.noLength,
+    length: d.length === true && !d.noLength,
     notify: d.notify || null,
   };
 }
@@ -104,7 +104,7 @@ function itemExists(service, deps) {
 
 // Byte length via the kfkc helper (value hidden); null when unavailable.
 function itemLength(ctx, service, deps) {
-  if (deps.noLength) return null;
+  if (!deps.length) return null;
   // With the real runner in a confined (test) keychain a foreign item is never read: that would make macOS ask.
   if (deps.run === defaultRun && keychainFile(deps) && String(service).indexOf(OWNED_PREFIX) !== 0) return null;
   try {
@@ -144,15 +144,6 @@ function addByService(ctx, account, service, d) {
   if (!itemExists(service, deps)) {
     throw err('no Keychain item with service "' + service + '"; nothing was recorded', 'KIRO_APIKEY_MISSING');
   }
-  // Reading the length of an item another program created makes macOS ask once for permission: say so
-  // BEFORE the prompt appears (--no-length skips the read and the prompt altogether).
-  if (!deps.noLength && deps.notify) {
-    deps.notify(
-      'macOS will ask once for permission to read "' +
-        service +
-        '" (to show its length); choose Always Allow, or use --no-length',
-    );
-  }
   const meta = { account: account, service: service, owned: false, addedAt: nowIso(ctx) };
   writeMeta(ctx, account, meta);
   return Object.assign({ present: true, bytes: itemLength(ctx, service, deps) }, meta);
@@ -190,17 +181,10 @@ function listKeys(ctx, d) {
     return [];
   }
   const out = [];
-  let told = false;
   files.sort().forEach(function (f) {
     const m = readMeta(ctx, f.replace(/\.json$/, ''));
     if (!m) return;
     const present = !isHold(m.service) && itemExists(m.service, deps);
-    if (present && !m.owned && !deps.noLength && deps.notify && !told) {
-      told = true;
-      deps.notify(
-        'macOS may ask once for permission to read a key item made by another program (to show its length); choose Always Allow, or use --no-length',
-      );
-    }
     out.push({
       account: m.account,
       service: m.service,
@@ -315,6 +299,12 @@ function readValue(ctx, service, deps) {
   return v ? registerSecret(v) : null;
 }
 
+// Can this item be read with no permission window? Only keyflip's own item, and only through the helper that made it:
+// `security` would make macOS ask.
+function readableUnasked(ctx, meta, deps) {
+  return meta.owned === true && String(meta.service).indexOf(OWNED_PREFIX) === 0 && !!ownedHelper(ctx, deps);
+}
+
 function kiroBinary(ctx, deps) {
   return deps.kiroCli || process.env.KEYFLIP_KIRO_CLI || 'kiro-cli';
 }
@@ -325,6 +315,15 @@ function testKey(ctx, account, opts, d) {
   const m = readMeta(ctx, account);
   if (!m) throw err("no such Kiro API key account: '" + account + "'", 'KIRO_APIKEY_NOT_FOUND');
   refuseHold(m.service);
+  // Reading an item another program made can open a macOS permission window: not without a person (opts.ownedOnly).
+  if (opts && opts.ownedOnly && !readableUnasked(ctx, m, deps))
+    return {
+      account: account,
+      pass: false,
+      category: 'not readable without a permission window',
+      credits: null,
+      detail: 'run `keyflip kiro apikey test ' + account + '` at the Mac, or add the key again with --key-file -',
+    };
   const value = readValue(ctx, m.service, deps);
   if (!value) return { account: account, pass: false, category: 'key missing', credits: null, detail: '' };
   const timeoutS = (opts && opts.timeoutS) || DEFAULT_TIMEOUT_S;
@@ -354,6 +353,7 @@ function parseArgs(args) {
     keyFile: null,
     deleteItem: false,
     timeoutS: null,
+    length: false,
     noLength: false,
   };
   for (let i = 0; i < args.length; i++) {
@@ -362,8 +362,11 @@ function parseArgs(args) {
     else if (a === '--key-file') o.keyFile = args[++i] || '';
     else if (a === '--timeout') o.timeoutS = parseInt(args[++i], 10) || null;
     else if (a === '--delete-item') o.deleteItem = true;
-    else if (a === '--no-length') o.noLength = true;
-    else if (a && a[0] !== '-') o.positional.push(a);
+    else if (a === '--length') o.length = true;
+    else if (a === '--no-length') {
+      o.noLength = true;
+      o.length = false;
+    } else if (a && a[0] !== '-') o.positional.push(a);
   }
   return o;
 }

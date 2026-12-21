@@ -605,3 +605,49 @@ test('FAB-3513: toolswitch reports a failed rollback instead of "went back"', as
   assert.doesNotMatch(r.reason, /went back to/);
   assert.ok(s.agy.loginFailed(ctx, 'acct-b', nowMs + 1000));
 });
+
+test('Kiro: without opt-in readKiro skips on darwin even when run is injected; readKeychain enables it', async () => {
+  const ctx = makeCtx();
+  const calls = [];
+  const run = (cmd, args) => {
+    calls.push([cmd, args || []]);
+    if (cmd === '/usr/bin/security' && Array.isArray(args) && args.includes('-w')) {
+      const svc = args[args.indexOf('-s') + 1];
+      if (svc === 'kirocli:odic:token') {
+        return { code: 0, stdout: JSON.stringify({ access_token: 'tok-kiro' }) + '\n', stderr: '' };
+      }
+      return { code: 44, stdout: '', stderr: '' };
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const doFetch = async () =>
+    json({
+      usageBreakdownList: [
+        {
+          currentUsageWithPrecision: 100,
+          usageLimitWithPrecision: 1000,
+          unit: 'INVOCATIONS',
+          nextDateReset: 1798761600,
+        },
+      ],
+    });
+
+  const skipped = await tu.readKiro(ctx, {
+    platform: 'darwin',
+    env: {},
+    run: run,
+    fetch: doFetch,
+  });
+  assert.match(skipped.reason, /skipped/i);
+  assert.strictEqual(calls.length, 0);
+
+  const allowed = await tu.readKiro(ctx, {
+    platform: 'darwin',
+    env: {},
+    run: run,
+    readKeychain: true,
+    fetch: doFetch,
+  });
+  assert.strictEqual(allowed.used, 10);
+  assert.ok(calls.some((c) => c[0] === '/usr/bin/security' && c[1].includes('-w')));
+});

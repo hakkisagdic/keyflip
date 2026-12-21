@@ -118,7 +118,7 @@ const CATALOG = [
     name: 'kiro',
     group: 'accounts',
     safe: false,
-    usage: 'keyflip kiro [status|list|capture [name]|switch <name|n>|usage|import <slug>|remove <name>]',
+    usage: 'keyflip kiro [status|list|capture [name]|switch <name|n>|check|usage|import <slug>|remove <name>]',
     desc: 'Kiro CLI (Keychain) + IDE (~/.aws/sso/cache) sessions: capture both, switch with --dry-run, read IDE usage.',
   },
   {

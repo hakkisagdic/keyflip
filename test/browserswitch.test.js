@@ -596,3 +596,55 @@ test('status() with verify sets verified true, false, or null per browser', asyn
   );
   assert.strictEqual(errSt.chrome.verified, null);
 });
+
+test('status() and preview() on darwin skip readClaudeCookies without explicit opt-in even when run is injected', function () {
+  const prevPrompt = process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+  delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+  try {
+    const dir = configDir();
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-bs-darwin-'));
+    const cookiesDir = path.join(home, 'Library', 'Application Support', 'Google', 'Chrome', 'Default');
+    fs.mkdirSync(cookiesDir, { recursive: true });
+    fs.writeFileSync(path.join(cookiesDir, 'Cookies'), '');
+
+    const calls = [];
+    const recordingRun = function (cmd, args) {
+      calls.push([cmd, args || []]);
+      if (path.basename(String(cmd)) === 'security' && Array.isArray(args) && args.includes('-w')) {
+        throw new Error('security -w must not run without explicit opt-in');
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    const st = bs.status({ platform: 'darwin', configDir: dir, home: home }, { run: recordingRun });
+    assert.strictEqual(st.chrome.signedIn, null);
+    assert.strictEqual(st.chrome.keychainSkipped, true);
+    assert.strictEqual(st.chrome.label, 'unknown (keychain skipped)');
+
+    const pv = bs.preview({ platform: 'darwin', configDir: dir, home: home }, 'gmail', { run: recordingRun });
+    assert.strictEqual(pv.length, 1);
+    assert.ok(
+      !calls.some((c) => path.basename(String(c[0])) === 'security' && c[1].includes('-w')),
+      'no security -w call on status/preview without opt-in',
+    );
+
+    const optInCalls = [];
+    bs.status(
+      { platform: 'darwin', configDir: dir, home: home },
+      {
+        run: function (cmd, args) {
+          optInCalls.push([cmd, args || []]);
+          return { code: 44, stdout: '', stderr: '' };
+        },
+        readKeychain: true,
+      },
+    );
+    assert.ok(
+      optInCalls.some((c) => path.basename(String(c[0])) === 'security' && c[1].includes('-w')),
+      'readKeychain: true reads via injected runner',
+    );
+  } finally {
+    if (prevPrompt === undefined) delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+    else process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT = prevPrompt;
+  }
+});

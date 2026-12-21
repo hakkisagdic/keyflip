@@ -9,6 +9,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as kiro from '../src/kiro.js';
+import * as config from '../src/config.js';
 
 function makeCtx() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-kiro-'));
@@ -83,13 +84,25 @@ function fakeState(initial) {
     if (cmd === '/usr/bin/security' && args[0] === 'find-generic-password') {
       const svc = args[args.indexOf('-s') + 1];
       if (!(svc in kv)) return { code: 44, stdout: '', stderr: 'not found' };
+      if (args.indexOf('-w') === -1)
+        return { code: 0, stdout: '    "acct"<blob>="owner"\n    "svce"<blob>="' + svc + '"\n', stderr: '' };
       return { code: 0, stdout: kv[svc] + '\n', stderr: '' };
     }
-    if (cmd === '/fake/kfkc' && args[0] === 'set') {
-      if (failSet && failSet(args[1], input)) return { code: 3, stdout: '', stderr: 'simulated failure' };
-      if (!(args[1] in kv)) return { code: 3, stdout: '', stderr: 'item not found' };
-      kv[args[1]] = input;
-      return { code: 0, stdout: 'set ' + args[1] + ' (' + input.length + ' bytes)\n', stderr: '' };
+    if (cmd === '/usr/bin/security' && args[0] === 'delete-generic-password') {
+      const svc = args[args.indexOf('-s') + 1];
+      if (!(svc in kv)) return { code: 44, stdout: '', stderr: 'not found' };
+      delete kv[svc];
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (cmd === '/usr/bin/security' && args[0] === '-i') {
+      const m = /^add-generic-password -s "([^"]+)" -a "([^"]+)" -w "((?:[^"\\]|\\.)*)"\n$/.exec(input);
+      assert.ok(m, 'one add line on stdin');
+      assert.strictEqual(m[2], 'owner', 'the item keeps its account name');
+      const value = m[3].replace(/\\(.)/g, '$1');
+      if (failSet && failSet(m[1], value)) return { code: 1, stdout: '', stderr: 'simulated failure' };
+      assert.ok(!(m[1] in kv), 'the old item was deleted first');
+      kv[m[1]] = value;
+      return { code: 0, stdout: '', stderr: '' };
     }
     if (cmd === '/fake/kiro-cli') {
       const tok = kv[kiro.CLI_TOKEN_SVC] ? JSON.parse(kv[kiro.CLI_TOKEN_SVC]) : null;
@@ -256,14 +269,15 @@ test('switch writes both surfaces via stdin (never argv) and preserves the outgo
   );
 
   const sets = state.calls.filter(function (c) {
-    return c.cmd === '/fake/kfkc';
+    return c.args[0] === '-i';
   });
   assert.strictEqual(sets.length, 2);
   sets.forEach(function (c) {
-    assert.strictEqual(c.args.length, 2, 'the value must not be an argv element');
-    assert.ok(c.input === a.cliToken || c.input === a.cliReg);
-    assert.ok(c.args.indexOf(a.cliToken) === -1);
-    assert.ok(c.args.indexOf(a.cliReg) === -1);
+    assert.deepStrictEqual(c.args, ['-i'], 'the value must not be an argv element');
+  });
+  state.calls.forEach(function (c) {
+    assert.ok(!/AT-|RT-|CS-/.test(c.args.join(' ')), 'no secret on any command line');
+    assert.notStrictEqual(c.cmd, '/fake/kfkc', 'kfkc never writes the Kiro login');
   });
 
   // The outgoing account was refreshed from the live store before the flip.
@@ -289,7 +303,7 @@ test('switch --dry-run writes nothing and does not spawn kiro-cli', function () 
   const fresh = state.calls.slice(beforeCalls);
   assert.strictEqual(
     fresh.filter(function (c) {
-      return c.cmd === '/fake/kfkc' || c.cmd === '/fake/kiro-cli';
+      return c.args[0] === '-i' || c.args[0] === 'delete-generic-password' || c.cmd === '/fake/kiro-cli';
     }).length,
     0,
   );
@@ -349,6 +363,136 @@ test('an IDE-only capture switches without judging it against the CLI identity',
   // The CLI keeps the outgoing login instead of failing the IDE switch.
   assert.strictEqual(state.kv[kiro.CLI_TOKEN_SVC], b.cliToken);
   assert.strictEqual(state.kv[kiro.CLI_REG_SVC], b.cliReg);
+});
+
+// Two saved accounts, b is live with a CLI and an IDE login.
+function aSavedBLive() {
+  const ctx = makeCtx();
+  const state = fakeState();
+  const a = fixture('a@example.com');
+  const b = fixture('b@example.com');
+  seedLive(ctx, state, a);
+  kiro.captureAccount(ctx, depsFor(state));
+  seedLive(ctx, state, b);
+  const idePath = kiro.ideTokenPath(ctx);
+  const only = function (surface) {
+    const other = surface === 'cli' ? 'ide' : 'cli';
+    for (const f of ['token', 'registration'])
+      fs.rmSync(path.join(kiro.accountDir(ctx, 'a'), other + '-' + f + '.json'));
+  };
+  const saved = (slug, file) => fs.readFileSync(path.join(kiro.accountDir(ctx, slug), file), 'utf8');
+  const writes = () => state.calls.filter((c) => c.args[0] === '-i' || c.args[0] === 'delete-generic-password');
+  return { ctx, state, a, b, idePath, only, saved, writes };
+}
+const untouched = (e) => /nothing was changed/.test(e.message) && !/rolled back/.test(e.message);
+
+for (const c of [
+  { name: 'damaged', value: () => '{"client_id":"CID-only"}' },
+  { name: 'not JSON', value: () => 'not-json' },
+  { name: 'missing', value: () => undefined },
+]) {
+  test(
+    'switch: a CLI login whose device registration is ' + c.name + ' is not deleted, with a good IDE login next to it',
+    function () {
+      for (const force of [false, true]) {
+        const t = aSavedBLive();
+        const reg = c.value();
+        if (reg === undefined) delete t.state.kv[kiro.CLI_REG_SVC];
+        else t.state.kv[kiro.CLI_REG_SVC] = reg;
+        assert.throws(() => kiro.switchAccount(t.ctx, 'a', depsFor(t.state, { force: force })), untouched);
+        assert.deepStrictEqual(t.writes(), []);
+        assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.b.cliToken);
+        assert.strictEqual(fs.readFileSync(t.idePath, 'utf8'), t.b.ideToken);
+      }
+    },
+  );
+}
+
+test('switch: an IDE login without a registration file (a Google sign-in) does not stop a CLI switch, and is left alone', function () {
+  const t = aSavedBLive();
+  t.only('cli');
+  const social = JSON.stringify({ accessToken: 'IDE-AT-social', refreshToken: 'IDE-RT-social', provider: 'Google' });
+  fs.writeFileSync(t.idePath, social);
+  const res = kiro.switchAccount(t.ctx, 'a', depsFor(t.state));
+  assert.deepStrictEqual(res.wrote, ['cli-token', 'cli-registration']);
+  assert.strictEqual(res.capturedOutgoing, 'b');
+  assert.strictEqual(t.saved('b', 'cli-token.json'), t.b.cliToken);
+  assert.strictEqual(t.saved('b', 'cli-registration.json'), t.b.cliReg);
+  assert.strictEqual(fs.readFileSync(t.idePath, 'utf8'), social);
+  // the account that also brings an IDE login would overwrite it: refused, and nothing at all is written
+  const u = aSavedBLive();
+  fs.writeFileSync(u.idePath, social);
+  assert.throws(
+    () => kiro.switchAccount(u.ctx, 'a', depsFor(u.state)),
+    (e) => untouched(e) && /the IDE login in place could not be saved first/.test(e.message) && !/AT-/.test(e.message),
+  );
+  assert.deepStrictEqual(u.writes(), []);
+  assert.strictEqual(fs.readFileSync(u.idePath, 'utf8'), social);
+});
+
+test('switch: an IDE-only one does not ask the Keychain when the IDE login in place is a saved one', function () {
+  const t = aSavedBLive();
+  kiro.captureAccount(t.ctx, depsFor(t.state));
+  t.only('ide');
+  const flag = path.join(t.ctx.home, 'hold');
+  fs.writeFileSync(flag, '');
+  config.set(t.ctx, 'kiro.holdFile', flag);
+  const before = t.state.calls.length;
+  const res = kiro.switchAccount(t.ctx, 'a', depsFor(t.state));
+  assert.deepStrictEqual(res.wrote, ['ide-token', 'ide-registration']);
+  assert.deepStrictEqual(
+    t.state.calls.slice(before).filter((c) => !/pgrep/.test(c.cmd)),
+    [],
+  );
+  assert.strictEqual(t.saved('b', 'ide-token.json'), t.b.ideToken);
+});
+
+test('switch: an IDE-only one keeps the IDE login in place when nobody can name it, and saves it when whoami can', function () {
+  const t = aSavedBLive();
+  t.only('ide');
+  const noName = Object.assign(depsFor(t.state), {
+    run: (cmd, args, input) => (/kiro-cli/.test(cmd) ? { code: 1, stdout: '' } : t.state.run(cmd, args, input)),
+  });
+  assert.throws(
+    () => kiro.switchAccount(t.ctx, 'a', noName),
+    (e) => untouched(e) && /kiro capture <name> --ide-only/.test(e.message),
+  );
+  assert.strictEqual(fs.readFileSync(t.idePath, 'utf8'), t.b.ideToken);
+  const res = kiro.switchAccount(t.ctx, 'a', depsFor(t.state));
+  assert.strictEqual(res.capturedOutgoing, 'b');
+  assert.strictEqual(t.saved('b', 'ide-token.json'), t.b.ideToken);
+  assert.strictEqual(fs.readFileSync(t.idePath, 'utf8'), t.a.ideToken);
+});
+
+test('switch: a copy that did not land on the disk stops it, whatever the capture said', function () {
+  const t = aSavedBLive();
+  // the folder of the account to be saved is in the way of its own token file
+  fs.mkdirSync(path.join(kiro.accountDir(t.ctx, 'b'), 'cli-token.json'), { recursive: true });
+  assert.throws(() => kiro.switchAccount(t.ctx, 'a', depsFor(t.state)), untouched);
+  assert.deepStrictEqual(t.writes(), []);
+  assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.b.cliToken);
+});
+
+test('switch: the rollback leaves an IDE login alone that this switch never wrote', function () {
+  const t = aSavedBLive();
+  t.state.setFail(function (svc, value) {
+    if (svc !== kiro.CLI_REG_SVC || !value.includes('CID-a@')) return false;
+    fs.writeFileSync(t.idePath, '{"accessToken":"IDE-AT-renewed-by-kiro"}');
+    return true;
+  });
+  assert.throws(() => kiro.switchAccount(t.ctx, 'a', depsFor(t.state)), /rolled back/);
+  assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.b.cliToken);
+  assert.match(fs.readFileSync(t.idePath, 'utf8'), /renewed-by-kiro/);
+});
+
+test('capture: a login without its registration is refused by name and leaves no half capture', function () {
+  const t = aSavedBLive();
+  delete t.state.kv[kiro.CLI_REG_SVC];
+  assert.throws(
+    () => kiro.captureAccount(t.ctx, depsFor(t.state, { name: 'x', surfaces: ['cli'], require: ['cli'] })),
+    /has no device-registration/,
+  );
+  assert.ok(!fs.existsSync(kiro.accountDir(t.ctx, 'x')));
 });
 
 test('import decodes the legacy hex IDE capture and keeps raw CLI JSON', function () {
@@ -416,7 +560,22 @@ test('status exposes expiries and never token material', function () {
   const fx = fixture('live@example.com');
   seedLive(ctx, state, fx);
   kiro.captureAccount(ctx, depsFor(state));
-  const st = kiro.status(ctx, depsFor(state));
+
+  const callsBeforeStatus = state.calls.length;
+  const stDefault = kiro.status(ctx, depsFor(state, { env: {} }));
+  const defaultSecCalls = state.calls
+    .slice(callsBeforeStatus)
+    .filter((c) => c.cmd === '/usr/bin/security' && Array.isArray(c.args) && c.args.includes('-w'));
+  assert.deepStrictEqual(defaultSecCalls, [], 'default status with injected run must not pass -w');
+  assert.ok(
+    !state.calls.slice(callsBeforeStatus).some((c) => /kiro-cli/.test(c.cmd)),
+    'kiro-cli reads the login itself: default status must not start it',
+  );
+  assert.strictEqual(stDefault.live.email, '');
+  assert.strictEqual(stDefault.live.cli.keychainSkipped, true);
+  assert.strictEqual(stDefault.live.cli.expiresAt, null);
+
+  const st = kiro.status(ctx, depsFor(state, { readKeychain: true }));
   assert.strictEqual(st.live.email, 'live@example.com');
   assert.strictEqual(st.live.cli.expiresAt, '2026-11-01T00:00:00.000Z');
   assert.strictEqual(st.live.ide.hash, fx.hash);

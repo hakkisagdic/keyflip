@@ -140,6 +140,9 @@ function getSafeStoragePassword(ctx) {
     const r = run('secret-tool', ['lookup', 'application', 'Claude']);
     return r.code === 0 && r.stdout ? r.stdout.replace(/\r?\n$/, '') : null;
   }
+  if (!(ctx && ctx.allowKeychainPrompt === true) && process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1') {
+    return null;
+  }
   const r = run('/usr/bin/security', ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w']);
   return r.code === 0 ? r.stdout.replace(/\r?\n$/, '') : null;
 }

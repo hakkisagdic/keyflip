@@ -88,6 +88,8 @@ const RESERVED_FILES = [
   'desktop-resume',
   // the Keyflip.app notification permission state (notify.js)
   'notify-app-state',
+  // when the Kiro login may be read again (kiro.js)
+  'kiro-read',
 ];
 
 const TOMBSTONES_FILE = '.tombstones.json';

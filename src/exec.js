@@ -52,6 +52,17 @@ function withUserBin(env) {
   return Object.assign({}, base, { PATH: cur.concat(add).join(path.delimiter) });
 }
 
+// End a call that ran out of time together with every process it started (opts.killGroup; the call then leads its
+// own process group). kiro-cli starts `security`: killing only kiro-cli leaves that child waiting. ESRCH: all gone.
+function killGroup(pid) {
+  if (process.platform === 'win32' || !(pid > 1)) return;
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    /* already gone */
+  }
+}
+
 function run(cmd, args, input, opts) {
   opts = opts || {};
   input = withKeychainFileInput(cmd, args, input);
@@ -70,7 +81,9 @@ function run(cmd, args, input, opts) {
     timeout: timeoutMs,
     cwd: opts.cwd, // undefined => inherit; orchestrator jobs must run in the job's own cwd
     env: withUserBin(opts.env), // undefined => inherit process.env (plus the user's bin dirs, see above)
+    detached: opts.killGroup === true && process.platform !== 'win32',
   });
+  if (opts.killGroup === true && res.error && res.error.code === 'ETIMEDOUT') killGroup(res.pid);
   const out = {
     code: typeof res.status === 'number' ? res.status : 1,
     stdout: res.stdout || '',
@@ -132,6 +145,7 @@ function runAsync(cmd, args, input, opts) {
         cwd: opts.cwd,
         env: withUserBin(opts.env),
         stdio: ['pipe', 'pipe', 'pipe'],
+        detached: opts.killGroup === true && process.platform !== 'win32',
       });
     } catch (error) {
       finish({ code: 1, stdout: '', stderr: '', error: error, timedOut: false });
@@ -170,6 +184,7 @@ function runAsync(cmd, args, input, opts) {
     }
     if (timeoutMs > 0) {
       timer = setTimeout(function () {
+        if (opts.killGroup === true) killGroup(child.pid);
         try {
           child.kill('SIGKILL');
         } catch {
