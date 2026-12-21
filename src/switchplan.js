@@ -15,6 +15,9 @@
 // verify.js) it says whether to put the previous account back. Also pure — the caller decides how
 // loudly to warn, because a rollback RE-WRITES credential stores.
 //
+// `holdForTurn()` is the third pure decision: whether an AUTOMATIC switch should wait for a running turn to
+// end because the turn sits on a warm prompt cache (warmcache.js reads the facts, autoswitch.js obeys).
+//
 // build() returns { mode, writes[], skips[], warns[], blockers[], wouldQuit, needsConfirm } — data
 // only; the CLI owns the rendering, so a plan can be printed, diffed or asserted on identically.
 
@@ -74,6 +77,14 @@ function build(facts, opts) {
     push(
       plan.warns,
       'its stored CLI token cannot be refreshed (Claude stores no refresh token) — only a real sign-in fixes that surface.',
+    );
+
+  // The switch itself is the user's call, so a warm turn is only a line in the plan, never a wait.
+  const warm = warmTurns(facts.turns, opts.nowMs !== undefined ? opts.nowMs : Date.now());
+  if (warm.length)
+    push(
+      plan.warns,
+      turnWords(warm) + ': switching now makes it write that context again on ' + facts.target + ' (or let it finish).',
     );
 
   // --- surface selection ------------------------------------------------------------------------
@@ -350,4 +361,43 @@ function guard(decision, res) {
   };
 }
 
-export { build, rollbackScope, shouldRollback };
+// ---- waiting for a turn on a warm prompt cache ----
+// sessions: [{ inTurn, cacheTokens, ttlMs, lastRequestAt }]. Only a RUNNING turn counts. Between two turns the
+// cache is usually warm as well, but that is the boundary a switch is supposed to use: waiting for it to go
+// cold would mean waiting for as long as anyone works.
+function warmTurns(sessions, nowMs) {
+  return (Array.isArray(sessions) ? sessions : []).filter(function (s) {
+    return !!s && s.inTurn && s.cacheTokens > 0 && nowMs - s.lastRequestAt < s.ttlMs;
+  });
+}
+function turnWords(warm) {
+  const tokens = warm.reduce(function (sum, s) {
+    return sum + s.cacheTokens;
+  }, 0);
+  return (
+    (warm.length === 1 ? 'a turn is running' : warm.length + ' turns are running') +
+    ' on a warm prompt cache (' +
+    tokens +
+    ' tokens)'
+  );
+}
+
+// { used, sessions, since, nowMs, maxWaitMs } -> { hold, reason }
+//   used       % used of the account being left (null = not known)
+//   since      when this wait began; maxWaitMs bounds it, so a machine that is never idle still switches
+// A spent account (100 %) cannot finish the turn, so nothing waits there: the Desktop side has its own short
+// grace for that case (desktop.exhaustedGraceMinutes), the CLI credential moves at once.
+function holdForTurn(input) {
+  const go = function (reason) {
+    return { hold: false, reason: reason };
+  };
+  if (!(input.maxWaitMs > 0)) return go('waiting for a turn is off');
+  if (typeof input.used !== 'number' || !isFinite(input.used)) return go('the usage of the account is not known');
+  if (input.used >= 100) return go('the account is spent');
+  const warm = warmTurns(input.sessions, input.nowMs);
+  if (!warm.length) return go('no turn is running on a warm prompt cache');
+  if (input.nowMs - input.since >= input.maxWaitMs) return go('waited long enough');
+  return { hold: true, reason: turnWords(warm) };
+}
+
+export { build, rollbackScope, shouldRollback, holdForTurn };

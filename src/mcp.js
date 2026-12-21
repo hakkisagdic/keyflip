@@ -5200,6 +5200,25 @@ const TOOLS = [
     },
   },
   {
+    name: 'keyflip_route_explain',
+    title: 'Explain a model route',
+    description:
+      'Which configured provider routing would pick for a model, and why. strategy: cost (default), latency, or composite (price, latency, error rate and quota left weighed into one score, lower is better; the answer then lists every candidate with its penalties). Uses only values already saved on the providers; sends nothing. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        model: { type: 'string' },
+        strategy: { type: 'string', enum: _router.STRATEGIES },
+      },
+      required: ['model'],
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      return _router.route(ctx, { model: String(args.model), strategy: args.strategy });
+    },
+  },
+  {
     name: 'keyflip_cache_status',
     title: 'Response cache status',
     description: 'Response-cache stats: entry count, cap, total bytes and oldest/newest timestamps. Read-only.',

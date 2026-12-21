@@ -316,7 +316,7 @@ const VCS_SUBCOMMANDS = {
   team: new Set(['list', 'publish', 'pull', 'members', 'add-member', 'remove-member']),
   policy: new Set(['list', 'allow', 'deny', 'remove', 'rm', 'default', 'check']),
   vault: new Set(['status', 'use', 'off']),
-  route: new Set(['list', 'set', 'clear', 'arbitrage']),
+  route: new Set(['list', 'set', 'clear', 'arbitrage', 'explain']),
   cache: new Set(['status', 'purge']),
   swarm: new Set(['run', 'ping', 'drain', 'results', 'trust', 'untrust', 'trusted']),
   license: new Set(['status', 'activate', 'deactivate']),
@@ -921,7 +921,7 @@ function usage() {
   );
   print('  keyflip vault <status|use op|bw|vault|off>   store credentials in 1Password / Bitwarden / HashiCorp Vault');
   print(
-    '  keyflip route <list|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   model routing/arbitrage + response cache',
+    '  keyflip route <list|explain <model> [--strategy cost|latency|composite]|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   model routing/arbitrage + response cache',
   );
   print('  keyflip post --to <webhook> [--status]   post status/events to a Slack/Discord/generic webhook');
   print(
@@ -2142,6 +2142,7 @@ function printAutoswitchPlan(p) {
     'Now: ' + style.bold(verb) + ' — ' + d.reason + (d.target ? style.dim(' (Claude Desktop follows when idle)') : ''),
   );
   if (d.returnHeld) print(style.dim('  ' + d.returnHeld));
+  if (d.waitsForTurn) print(style.dim('  waits until ' + d.waitsForTurn.until + ' at most: ' + d.waitsForTurn.reason));
   if (d.action === 'stay' || d.action === 'wait')
     print(
       'At ' +
@@ -2665,6 +2666,20 @@ async function cmdAutoswitch(ctx, rest) {
           })
           .catch(function () {});
       }
+    } else if (r.state === 'deferred') {
+      print(
+        '[' +
+          at +
+          '] ' +
+          r.active.name +
+          ' → ' +
+          r.target +
+          ' waits: ' +
+          r.reason +
+          '; it moves when the turn ends, at 100% used, or at ' +
+          nowIso(Date.parse(r.waitUntil)),
+      );
+      logmod.log('autoswitch: ' + r.active.name + ' -> ' + r.target + ' waits for a turn on a warm prompt cache');
     } else if (r.state === 'failover-engaged') {
       if (r.limitHit) {
         print(formatAutoswitchTickLine(r, { at: at, threshold: threshold, timeZone: ctx.timeZone }));
@@ -4444,9 +4459,32 @@ function cmdRoute(ctx, rest) {
       print('arbitrage: ' + (v ? 'on' : 'off'));
       return;
     }
+    case 'explain': {
+      const i = args.indexOf('--strategy');
+      const usageText = 'usage: keyflip route explain <model> [--strategy cost|latency|composite]';
+      const model = args[0];
+      if (!model || model.indexOf('--') === 0 || (i !== -1 && !args[i + 1])) return fail(usageText);
+      let r;
+      try {
+        r = router.route(ctx, { model: model, strategy: i === -1 ? undefined : args[i + 1] });
+      } catch (e) {
+        return fail(e.message);
+      }
+      if (JSON_MODE) {
+        jsonOut(r);
+        return;
+      }
+      print(model + ' → ' + (r.provider || 'no provider') + '  (' + r.reason + ')');
+      (r.ranked || []).forEach(function (row) {
+        print('  ' + row.name + '  score ' + (row.score === null ? '?' : row.score));
+      });
+      return;
+    }
     default:
       return fail(
-        'unknown: keyflip route ' + sub + ' (use: list | set <model> <provider> | clear <model> | arbitrage <on|off>)',
+        'unknown: keyflip route ' +
+          sub +
+          ' (use: list | explain <model> | set <model> <provider> | clear <model> | arbitrage <on|off>)',
       );
   }
 }

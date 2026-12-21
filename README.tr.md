@@ -213,7 +213,7 @@ keyflip tier [<hesap> <plan|auto>]   # her hesabın planı (free/pro/max/… ) v
 keyflip team <publish|pull|members|add-member|remove-member> --dir <shared> --pool <n> --passphrase-file <f>   # rollü ŞİFRELİ ekip havuzu
 keyflip policy <list|allow|deny|remove|default|check> [--cwd D --account A --group G]   # bir dizinin hangi hesabı kullanabileceğini kısıtla
 keyflip vault <status|use op|bw|vault|off>   # kimlik bilgilerini 1Password / Bitwarden / HashiCorp Vault'ta sakla
-keyflip route <list|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model yönlendirme/arbitraj + yanıt cache
+keyflip route <list|explain <model> [--strategy cost|latency|composite]|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model yönlendirme/arbitraj + yanıt cache
 keyflip post --to <webhook> [--status]   # durumu/olayları Slack/Discord/genel webhook'a gönder
 keyflip swarm <run "<cmd>"|ping <url>|drain --allow-exec|results>   # KENDİ kayıtlı filo makinelerinde komut çalıştır (exec onay-kapılı; argv-array, shell yok)
 keyflip config <list|get <k>|set <k> <v>|unset <k>>   # ayarlar için tek doğrulanmış ev (E4)
@@ -1544,7 +1544,9 @@ hesaba o hesapta yeniden gerçek yer açılınca (geri dönüş tabanı) döner;
 artık daha geç sıfırlanıyorsa dönmez. Erken geçiş bu tabanın altında yeri olan hesabı almaz; ölü kayıtlı giriş
 (süresi dolmuş, yenilemesi reddedilmiş) hiçbir zaman hedef olmaz. `keyflip autoswitch plan
 [--assume ad=yüzde[@ISO]] [--json]` (MCP `keyflip_autoswitch_plan`) servisin şimdi ne karar vereceğini ve
-eşik geçişinin hangi hesaba gideceğini salt okunur gösterir.
+eşik geçişinin hangi hesaba gideceğini salt okunur gösterir. `autoswitch.warmCacheWaitSeconds 120` (varsayılan 0 =
+kapalı), sıcak prompt önbelleğinde çalışan turun CLI hesabı değişmeden bitmesini bekler; %100'deki hesap hiç
+beklemez. Bekleme her turda denetlenir, yani bu süreden sonraki ilk turda biter.
 
 ### Tek MCP sunucu kaydı, her ajan
 

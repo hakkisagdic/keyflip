@@ -221,7 +221,7 @@ keyflip tier [<acct> <tier|auto>]   # each account's plan (free/pro/max/… ) an
 keyflip team <publish|pull|members|add-member|remove-member> --dir <shared> --pool <n> --passphrase-file <f>   # ENCRYPTED team pool with roles
 keyflip policy <list|allow|deny|remove|default|check> [--cwd D --account A --group G]   # constrain which account a directory may use
 keyflip vault <status|use op|bw|vault|off>   # store credentials in 1Password / Bitwarden / HashiCorp Vault
-keyflip route <list|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model routing/arbitrage + response cache
+keyflip route <list|explain <model> [--strategy cost|latency|composite]|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model routing/arbitrage + response cache
 keyflip post --to <webhook> [--status]   # post status/events to Slack/Discord/generic webhook
 keyflip swarm <run "<cmd>"|ping <url>|drain --allow-exec|results>   # run a command across YOUR OWN enrolled fleet machines (exec is consent-gated; argv-array, no shell)
 keyflip config <list|get <k>|set <k> <v>|unset <k>>   # one validated home for settings (E4)
@@ -1503,7 +1503,9 @@ again (the switch-back floor), except under soonest-reset when its window now re
 never takes an account that has less than that floor; a dead saved login (expired, refresh refused) is
 never a target. `keyflip autoswitch plan [--assume name=pct[@ISO]] [--json]` (MCP
 `keyflip_autoswitch_plan`) shows, read-only, what the service would decide now and which account the
-threshold move would take.
+threshold move would take. `autoswitch.warmCacheWaitSeconds 120` (default 0 = off) lets a running turn that sits
+on a warm prompt cache finish before the CLI account moves; an account at 100% never waits. The wait is checked at
+each tick, so it ends at the first tick after that time.
 
 **Local limit signal & API failover (`keyflip failover`).** Even when the OAuth usage
 endpoint is throttled (`429`), autoswitch scans recent Claude Code transcripts

@@ -577,7 +577,7 @@ const CATALOG = [
     name: 'route',
     group: 'orchestration',
     safe: true,
-    usage: 'keyflip route <list|set <model> <provider>|clear|arbitrage on|off>',
+    usage: 'keyflip route <list|explain <model>|set <model> <provider>|clear|arbitrage on|off>',
     desc: 'Model routing/arbitrage across providers.',
   },
   {
