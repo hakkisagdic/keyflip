@@ -241,3 +241,221 @@ test('corrupt or unknown desktop cache entries are rejected safely', async funct
     cleanup(ctx);
   }
 });
+
+test('direct path writes unknown desktop cache so older appLive entry does not win until next live read', async function () {
+  const { ctx, pw } = seedFixture();
+  try {
+    dr.writeDesktopAccountCache(ctx, 'acct-b', { nowMs: NOW - 2000 });
+    writeUsageCache(ctx, {
+      'acct-b': { at: NOW - 1000, status: 'ok', usage: sampleInfos()['acct-b'].usage, appLive: true },
+    });
+    let running = true;
+    dr.request(ctx, { kind: 'account', target: 'acct-a' }, { nowMs: NOW });
+    const res = await dr.processPending(ctx, {
+      nowMs: NOW,
+      isRunning: () => running,
+      quit: async () => {
+        running = false;
+        return { result: 'closed' };
+      },
+      open: () => {
+        running = true;
+      },
+      notify: async () => {},
+      desktopAccount: () => 'acct-b',
+      detector: { check: () => ({ busy: false, reason: 'idle' }) },
+      gate: false,
+      kinds: { account: () => ({ ok: true }) },
+      waitMs: 20,
+      pollMs: 2,
+    });
+    assert.strictEqual(res.state, 'restarted');
+    assert.deepStrictEqual(dr.readDesktopAccountCache(ctx), {
+      account: null,
+      unknown: true,
+      since: NOW,
+      at: NOW,
+    });
+    const p1 = await pace.pace(ctx, { cached: true, nowMs: NOW, infos: sampleInfos(), history: [], jobs: [] });
+    assert.strictEqual(p1.desktop.current, null, 'older appLive entry must not win over unknown cache');
+
+    // Update live token cache to acct-a and perform next live read.
+    const nextPayload = {};
+    nextPayload[ACC_A + ':' + ORG_A + ':user:profile'] = { token: randVal(), expiresAt: NOW + DAY };
+    const nextCfg = JSON.parse(fs.readFileSync(appauth.configPath(ctx), 'utf8'));
+    nextCfg['oauth:tokenCacheV2'] = encryptV10(JSON.stringify(nextPayload), pw);
+    fs.writeFileSync(appauth.configPath(ctx), JSON.stringify(nextCfg, null, 2));
+
+    const live = dr.desktopAccountNow(Object.assign({}, ctx, { safeStoragePassword: pw, nowMs: NOW + 1000 }));
+    assert.strictEqual(live, 'acct-a');
+    const p2 = await pace.pace(ctx, { cached: true, nowMs: NOW + 1000, infos: sampleInfos(), history: [], jobs: [] });
+    assert.strictEqual(p2.desktop.current, 'acct-a');
+  } finally {
+    cleanup(ctx);
+  }
+});
+
+test('direct path with closed app writes unknown desktop cache over older appLive entry', async function () {
+  const { ctx } = seedFixture();
+  try {
+    dr.writeDesktopAccountCache(ctx, 'acct-b', { nowMs: NOW - 2000 });
+    writeUsageCache(ctx, {
+      'acct-b': { at: NOW - 1000, status: 'ok', usage: sampleInfos()['acct-b'].usage, appLive: true },
+    });
+    dr.request(ctx, { kind: 'account', target: 'acct-a' }, { nowMs: NOW });
+    const res = await dr.processPending(ctx, {
+      nowMs: NOW,
+      isRunning: () => false,
+      notify: async () => {},
+      kinds: { account: () => ({ ok: true }) },
+    });
+    assert.strictEqual(res.state, 'applied');
+    assert.deepStrictEqual(dr.readDesktopAccountCache(ctx), {
+      account: null,
+      unknown: true,
+      since: NOW,
+      at: NOW,
+    });
+    const p = await pace.pace(ctx, { cached: true, nowMs: NOW, infos: sampleInfos(), history: [], jobs: [] });
+    assert.strictEqual(p.desktop.current, null);
+  } finally {
+    cleanup(ctx);
+  }
+});
+
+test('unverified agent flow writes unknown desktop cache over older appLive entry until next live read', async function () {
+  const { ctx, pw } = seedFixture();
+  try {
+    fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
+    fs.writeFileSync(appauth.profilePath(ctx, 'acct-a'), JSON.stringify({ 'oauth:tokenCacheV2': '' }));
+    fs.writeFileSync(appauth.profileCookiesPath(ctx, 'acct-a'), 'sessionKey=FAKE-COOKIE-A');
+    dr.writeDesktopAccountCache(ctx, 'acct-b', { nowMs: NOW - 2000 });
+    writeUsageCache(ctx, {
+      'acct-b': { at: NOW - 1000, status: 'ok', usage: sampleInfos()['acct-b'].usage, appLive: true },
+    });
+    const ctxNoPw = Object.assign({}, ctx);
+    delete ctxNoPw.safeStoragePassword;
+    let running = true;
+    const out = await dr.switchViaAgent(ctxNoPw, 'acct-a', {
+      nowMs: NOW,
+      isRunning: () => running,
+      quit: async () => {
+        running = false;
+        return { result: 'closed', message: 'Claude closed.' };
+      },
+      open: () => {
+        running = true;
+      },
+      notify: async () => {},
+      sessions: async () => [],
+      gate: false,
+      ui: null,
+      turnWaitSeconds: 0,
+      slackSeconds: 0,
+      waitMs: 20,
+      openWaitMs: 20,
+      pollMs: 2,
+      tickMs: 1,
+      sleep: async () => {},
+    });
+    assert.strictEqual(out.state, 'unverified');
+    assert.deepStrictEqual(dr.readDesktopAccountCache(ctx), {
+      account: null,
+      unknown: true,
+      since: NOW,
+      at: NOW,
+    });
+    const p1 = await pace.pace(ctxNoPw, { cached: true, nowMs: NOW, infos: sampleInfos(), history: [], jobs: [] });
+    assert.strictEqual(p1.desktop.current, null);
+
+    const nextPayload = {};
+    nextPayload[ACC_A + ':' + ORG_A + ':user:profile'] = { token: randVal(), expiresAt: NOW + DAY };
+    const nextCfg = JSON.parse(fs.readFileSync(appauth.configPath(ctx), 'utf8'));
+    nextCfg['oauth:tokenCacheV2'] = encryptV10(JSON.stringify(nextPayload), pw);
+    fs.writeFileSync(appauth.configPath(ctx), JSON.stringify(nextCfg, null, 2));
+
+    const live = dr.desktopAccountNow(Object.assign({}, ctx, { safeStoragePassword: pw, nowMs: NOW + 1000 }));
+    assert.strictEqual(live, 'acct-a');
+    const p2 = await pace.pace(ctxNoPw, { cached: true, nowMs: NOW + 1000, infos: sampleInfos(), history: [], jobs: [] });
+    assert.strictEqual(p2.desktop.current, 'acct-a');
+  } finally {
+    cleanup(ctx);
+  }
+});
+
+test('open-failed agent flow overwrites cached account with unknown over older appLive entry', async function () {
+  const { ctx, pw } = seedFixture();
+  try {
+    fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
+    const payloadA = {};
+    payloadA[ACC_A + ':' + ORG_A + ':user:profile'] = { token: randVal(), expiresAt: NOW + DAY };
+    fs.writeFileSync(
+      appauth.profilePath(ctx, 'acct-a'),
+      JSON.stringify({ 'oauth:tokenCacheV2': encryptV10(JSON.stringify(payloadA), pw) }),
+    );
+    fs.writeFileSync(appauth.profileCookiesPath(ctx, 'acct-a'), 'sessionKey=FAKE-COOKIE-A');
+    writeUsageCache(ctx, {
+      'acct-b': { at: NOW - 1000, status: 'ok', usage: sampleInfos()['acct-b'].usage, appLive: true },
+    });
+    const ctxWithPw = Object.assign({}, ctx, { safeStoragePassword: pw });
+    let running = true;
+    const out = await dr.switchViaAgent(ctxWithPw, 'acct-a', {
+      nowMs: NOW,
+      isRunning: () => running,
+      quit: async () => {
+        running = false;
+        return { result: 'closed', message: 'Claude closed.' };
+      },
+      open: () => {},
+      notify: async () => {},
+      sessions: async () => [],
+      gate: false,
+      ui: null,
+      turnWaitSeconds: 0,
+      slackSeconds: 0,
+      waitMs: 20,
+      openWaitMs: 20,
+      pollMs: 2,
+      tickMs: 1,
+      sleep: async () => {},
+    });
+    assert.strictEqual(out.state, 'open-failed');
+    assert.deepStrictEqual(dr.readDesktopAccountCache(ctx), {
+      account: null,
+      unknown: true,
+      since: NOW,
+      at: NOW,
+    });
+    const p = await pace.pace(ctx, { cached: true, nowMs: NOW, infos: sampleInfos(), history: [], jobs: [] });
+    assert.strictEqual(p.desktop.current, null);
+  } finally {
+    cleanup(ctx);
+  }
+});
+
+test('contradictory or malformed unknown cache entries are rejected and newer appLive wins over unknown', async function () {
+  const { ctx } = seedFixture();
+  const cacheFile = path.join(ctx.configDir, dr.DESKTOP_ACCOUNT_CACHE_FILE);
+  const badUnknowns = [
+    JSON.stringify({ unknown: true, account: 'acct-a', at: NOW }),
+    JSON.stringify({ unknown: 'true', account: 'acct-a', at: NOW }),
+    JSON.stringify({ unknown: true, at: 'bad' }),
+    JSON.stringify({ unknown: true, at: -1 }),
+  ];
+  try {
+    for (const content of badUnknowns) {
+      fs.writeFileSync(cacheFile, content);
+      assert.strictEqual(dr.readDesktopAccountCache(ctx), null, 'readDesktopAccountCache must reject: ' + content);
+      const p = await pace.pace(ctx, { cached: true, nowMs: NOW, infos: sampleInfos(), history: [], jobs: [] });
+      assert.strictEqual(p.desktop.current, null, 'pace must reject invalid unknown cache: ' + content);
+    }
+    dr.writeDesktopAccountUnknown(ctx, { nowMs: NOW });
+    writeUsageCache(ctx, {
+      'acct-a': { at: NOW + 500, status: 'ok', usage: sampleInfos()['acct-a'].usage, appLive: true },
+    });
+    const pNewer = await pace.pace(ctx, { cached: true, nowMs: NOW + 500, infos: sampleInfos(), history: [], jobs: [] });
+    assert.strictEqual(pNewer.desktop.current, 'acct-a', 'newer appLive reading must replace older unknown marker');
+  } finally {
+    cleanup(ctx);
+  }
+});

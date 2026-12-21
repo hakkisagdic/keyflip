@@ -839,17 +839,31 @@ function currentCliAccount(ctx) {
 function desktopAccountCachePath(ctx) {
   return path.join(ctx.configDir, DESKTOP_ACCOUNT_CACHE_FILE);
 }
+function resolveCacheAt(ctx, opts) {
+  if (opts && typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs)) return opts.nowMs;
+  if (ctx && typeof ctx.nowMs === 'number' && Number.isFinite(ctx.nowMs)) return ctx.nowMs;
+  return Date.now();
+}
 function writeDesktopAccountCache(ctx, account, opts) {
   if (!ctx || !ctx.configDir || typeof account !== 'string' || !account.trim()) return;
-  const at =
-    opts && typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs)
-      ? opts.nowMs
-      : typeof ctx.nowMs === 'number' && Number.isFinite(ctx.nowMs)
-        ? ctx.nowMs
-        : Date.now();
+  const at = resolveCacheAt(ctx, opts);
   try {
     fs.mkdirSync(ctx.configDir, { recursive: true });
     atomicWrite(desktopAccountCachePath(ctx), JSON.stringify({ account: account.trim(), at: at }) + '\n', 0o600);
+  } catch {
+    /* best effort */
+  }
+}
+function writeDesktopAccountUnknown(ctx, opts) {
+  if (!ctx || !ctx.configDir) return;
+  const at = resolveCacheAt(ctx, opts);
+  try {
+    fs.mkdirSync(ctx.configDir, { recursive: true });
+    atomicWrite(
+      desktopAccountCachePath(ctx),
+      JSON.stringify({ account: null, unknown: true, since: at, at: at }) + '\n',
+      0o600,
+    );
   } catch {
     /* best effort */
   }
@@ -859,9 +873,20 @@ function readDesktopAccountCache(ctx) {
   try {
     const j = JSON.parse(fs.readFileSync(desktopAccountCachePath(ctx), 'utf8'));
     if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
+    const at =
+      typeof j.at === 'number' && Number.isFinite(j.at) && j.at >= 0
+        ? j.at
+        : typeof j.since === 'number' && Number.isFinite(j.since) && j.since >= 0
+          ? j.since
+          : null;
+    if (at === null) return null;
+    if (j.unknown === true) {
+      if (j.account !== null && j.account !== undefined) return null;
+      return { account: null, unknown: true, since: at, at: at };
+    }
+    if (j.unknown !== undefined && j.unknown !== false) return null;
     if (typeof j.account !== 'string' || !j.account.trim()) return null;
-    if (typeof j.at !== 'number' || !Number.isFinite(j.at)) return null;
-    return { account: j.account.trim(), at: j.at };
+    return { account: j.account.trim(), at: at };
   } catch {
     return null;
   }
@@ -1418,9 +1443,12 @@ async function processPendingAgent(ctx, deps) {
   }
   if (out && out.target && mapped.state !== 'none') mapped.flowTarget = out.target;
   if (
-    mapped.state === 'restarted' &&
     out &&
+    (out.result === 'completed' || out.result === 'unverified' || out.result === 'open-failed') &&
     out.journal &&
+    out.journal.steps &&
+    out.journal.steps.quit &&
+    out.journal.steps.quit.status === 'done' &&
     Array.isArray(out.journal.busySessions) &&
     out.journal.busySessions.length
   ) {
@@ -1435,8 +1463,20 @@ async function processPendingAgent(ctx, deps) {
       { nowMs: now },
     );
   }
+  const cacheOpts = deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined;
   if (out && out.result === 'completed' && out.target) {
-    writeDesktopAccountCache(ctx, out.target, { nowMs: now });
+    writeDesktopAccountCache(ctx, out.target, cacheOpts);
+  } else if (
+    out &&
+    (out.result === 'unverified' ||
+      out.result === 'open-failed' ||
+      (out.result === 'stopped' &&
+        out.journal &&
+        out.journal.steps &&
+        out.journal.steps.swap &&
+        out.journal.steps.swap.status === 'done'))
+  ) {
+    writeDesktopAccountUnknown(ctx, cacheOpts);
   }
   // A person (CLI --only app, keyflip_switch) moved the desktop: hold it there against automatic moves.
   if (out && out.result === 'completed' && acctAction && !_desktophold.isAutomatic(acctAction) && out.target)
@@ -1517,6 +1557,7 @@ async function processPending(ctx, deps) {
     return { ok: true };
   }
 
+  const cacheOpts = deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined;
   // Closed app: nothing to interrupt — apply now, it starts on the new state.
   if (!isRunning()) {
     const a = await apply();
@@ -1525,6 +1566,13 @@ async function processPending(ctx, deps) {
       return { state: 'apply-failed', reason: a.reason || 'apply failed' };
     }
     clearPending(ctx);
+    if (
+      rec.actions.some(function (act) {
+        return act.kind === 'account';
+      })
+    ) {
+      writeDesktopAccountUnknown(ctx, cacheOpts);
+    }
     _log.log('desktop: ' + what + ' (app was closed, no restart needed)');
     return { state: 'applied' };
   }
@@ -1707,7 +1755,7 @@ async function processPending(ctx, deps) {
     return { state: 'apply-failed', reason: a.reason || 'apply failed' };
   }
   clearPending(ctx);
-  if (acct0 && acct0.target) writeDesktopAccountCache(ctx, acct0.target, { nowMs: now });
+  if (acct0 && acct0.target) writeDesktopAccountUnknown(ctx, cacheOpts);
   _log.log('desktop: restarted to ' + what + ' (idle: ' + d.reason + ')');
   if (acct0 && !_desktophold.isAutomatic(acct0))
     _desktophold.recordManual(ctx, acct0.target, { nowMs: now, by: acct0.reason || 'manual' });
@@ -1819,6 +1867,7 @@ export {
   detectDesktopLive,
   readDesktopAccountCache,
   writeDesktopAccountCache,
+  writeDesktopAccountUnknown,
   DESKTOP_ACCOUNT_CACHE_FILE,
   migratePendingGateway,
   dropGatewayActions,

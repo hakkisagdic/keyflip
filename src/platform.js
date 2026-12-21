@@ -547,6 +547,9 @@ async function quitClaude(p, opts) {
   let presses = 0;
   let foreign = [];
   let unmatched = [];
+  let ownConfirm = null;
+  let checkedAfterPress = false;
+  let inspectedAfterPress = false;
   let dialogInspected = false;
   let dialogDecision = 'not-inspected';
   // Only "stopped" means the app is gone. An unknown answer counts as still running: the loop goes on
@@ -589,73 +592,45 @@ async function quitClaude(p, opts) {
           return !(x.own && (!pids || pids.indexOf(x.pid) !== -1));
         });
         unmatched = [];
-        if (foreign.length) {
-          // Another app's window blocks the switch: never press a button of that app, and cancel
-          // Claude's own quit confirmation sheet so it does not stay open on screen.
-          if (!cancelledOwn && !pressed) {
-            let cancelTarget = null;
-            for (let i = 0; i < own.length && !cancelTarget; i++) {
-              if (own[i].textFields === 0 && matchQuitButton(own[i].buttons)) {
-                const cTitle = matchCancelButton(own[i].buttons);
-                if (cTitle) cancelTarget = { row: own[i], title: cTitle };
-              }
-            }
-            if (cancelTarget) {
-              const cancelArgs = [
-                String(cancelTarget.row.window),
-                cancelTarget.row.kind,
-                cancelTarget.title,
-                String(cancelTarget.row.pid),
-              ];
-              const cr = runOsa(PRESS_SCRIPT, cancelArgs);
-              if (cr === null) break;
-              const cp = cr.code !== 0 ? permissionProblem(cr) : null;
-              if (cp) {
-                return {
-                  result: 'needs-accessibility',
-                  permission: cp,
-                  message: cp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
-                  method: method,
-                  exitCode: typeof cr.code === 'number' ? cr.code : exitCode,
-                  dialogInspected: true,
-                  dialogDecision: 'permission:' + cp,
-                };
-              }
-              if (cr.code === 0 && !cr.timedOut) {
-                cancelledOwn = cancelTarget.title;
-              }
-            }
-          }
-          dialogDecision = 'foreign-dialog';
-          if (cancelledOwn) break;
+        let target = null;
+        for (let i = 0; i < own.length && !target; i++) {
+          const title = own[i].textFields === 0 ? matchQuitButton(own[i].buttons) : null;
+          if (title) target = { row: own[i], title: title };
+          else unmatched.push(own[i]);
+        }
+        if (target && target.row.pid > 0) {
+          const cTitle = matchCancelButton(target.row.buttons);
+          ownConfirm = cTitle ? { row: target.row, title: cTitle } : null;
         } else {
-          let target = null;
-          for (let i = 0; i < own.length && !target; i++) {
-            const title = own[i].textFields === 0 ? matchQuitButton(own[i].buttons) : null;
-            if (title) target = { row: own[i], title: title };
-            else unmatched.push(own[i]);
+          ownConfirm = null;
+        }
+        if (target && presses < 3) {
+          const pressArgs = [String(target.row.window), target.row.kind, target.title, String(target.row.pid)];
+          const pr = runOsa(PRESS_SCRIPT, pressArgs);
+          if (pr === null) break;
+          const pp = pr.code !== 0 ? permissionProblem(pr) : null;
+          if (pp) {
+            return {
+              result: 'needs-accessibility',
+              permission: pp,
+              message: pp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
+              method: method,
+              exitCode: typeof pr.code === 'number' ? pr.code : exitCode,
+              dialogInspected: true,
+              dialogDecision: 'permission:' + pp,
+            };
           }
-          if (target && presses < 3) {
-            const pressArgs = [String(target.row.window), target.row.kind, target.title, String(target.row.pid)];
-            const pr = runOsa(PRESS_SCRIPT, pressArgs);
-            if (pr === null) break;
-            const pp = pr.code !== 0 ? permissionProblem(pr) : null;
-            if (pp) {
-              return {
-                result: 'needs-accessibility',
-                permission: pp,
-                message: pp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
-                method: method,
-                exitCode: typeof pr.code === 'number' ? pr.code : exitCode,
-                dialogInspected: true,
-                dialogDecision: 'permission:' + pp,
-              };
-            }
-            presses++;
-            if (pr.code === 0 && !pr.timedOut) {
-              pressed = target.title;
-              dialogDecision = 'pressed:' + pressed;
-            }
+          presses++;
+          checkedAfterPress = false;
+          inspectedAfterPress = false;
+          if (pr.code === 0 && !pr.timedOut) {
+            pressed = target.title;
+            dialogDecision = 'pressed:' + pressed;
+          }
+        } else {
+          if (presses > 0) inspectedAfterPress = true;
+          if (foreign.length && !unmatched.length) {
+            dialogDecision = 'foreign-dialog';
           } else if (unmatched.length && !pressed) {
             dialogDecision = 'unmatched-buttons';
           } else if (!pressed) {
@@ -670,9 +645,82 @@ async function quitClaude(p, opts) {
     await sleep(step);
     slept += step;
     state = appState();
+    if (presses > 0) checkedAfterPress = true;
   }
 
-  if (foreign.length && !pressed && !unmatched.length) {
+  // Only when the wait ended with Claude still running and its own quit confirmation still open,
+  // dismiss that confirmation once (Claude's pid only, closed CANCEL_BUTTON_TITLES set) so it does
+  // not stay left on screen.
+  if (state !== 'stopped' && checkedAfterPress && ownConfirm) {
+    if (!inspectedAfterPress) {
+      const fr = runner('osascript', osaArgs(INSPECT_SCRIPT), undefined, { timeoutMs: QUIT_REQUEST_TIMEOUT_MS });
+      dialogInspected = true;
+      const fp = fr && fr.code !== 0 ? permissionProblem(fr) : null;
+      if (fp) {
+        return {
+          result: 'needs-accessibility',
+          permission: fp,
+          message: fp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
+          method: method,
+          exitCode: typeof fr.code === 'number' ? fr.code : exitCode,
+          dialogInspected: true,
+          dialogDecision: 'permission:' + fp,
+        };
+      }
+      if (fr && fr.code === 0 && !fr.timedOut) {
+        const fRows = parseDialogRows(fr.stdout);
+        const fOwn = fRows.filter(function (x) {
+          return x.own && (!pids || pids.indexOf(x.pid) !== -1);
+        });
+        foreign = fRows.filter(function (x) {
+          return !(x.own && (!pids || pids.indexOf(x.pid) !== -1));
+        });
+        unmatched = [];
+        let fTarget = null;
+        for (let i = 0; i < fOwn.length && !fTarget; i++) {
+          const fTitle = fOwn[i].textFields === 0 ? matchQuitButton(fOwn[i].buttons) : null;
+          if (fTitle) fTarget = { row: fOwn[i], title: fTitle };
+          else unmatched.push(fOwn[i]);
+        }
+        if (fTarget && fTarget.row.pid > 0) {
+          const fcTitle = matchCancelButton(fTarget.row.buttons);
+          ownConfirm = fcTitle ? { row: fTarget.row, title: fcTitle } : null;
+        } else {
+          ownConfirm = null;
+        }
+      } else {
+        ownConfirm = null;
+      }
+    }
+    if (ownConfirm) {
+      const cancelArgs = [
+        String(ownConfirm.row.window),
+        ownConfirm.row.kind,
+        ownConfirm.title,
+        String(ownConfirm.row.pid),
+      ];
+      const cr = runner('osascript', osaArgs(PRESS_SCRIPT, cancelArgs), undefined, {
+        timeoutMs: QUIT_REQUEST_TIMEOUT_MS,
+      });
+      const cp = cr && cr.code !== 0 ? permissionProblem(cr) : null;
+      if (cp) {
+        return {
+          result: 'needs-accessibility',
+          permission: cp,
+          message: cp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
+          method: method,
+          exitCode: typeof cr.code === 'number' ? cr.code : exitCode,
+          dialogInspected: true,
+          dialogDecision: 'permission:' + cp,
+        };
+      }
+      if (cr && cr.code === 0 && !cr.timedOut) {
+        cancelledOwn = ownConfirm.title;
+      }
+    }
+  }
+
+  if (foreign.length && !unmatched.length) {
     const names =
       foreign
         .map(function (x) {
@@ -692,6 +740,7 @@ async function quitClaude(p, opts) {
         ' penceresi. keyflip never presses buttons of other apps. Answer that dialog, then run the command ' +
         'again. Nothing was changed.',
       foreign: names,
+      pressed: pressed || undefined,
       cancelled: cancelledOwn || undefined,
       method: method,
       exitCode: exitCode,
@@ -716,10 +765,15 @@ async function quitClaude(p, opts) {
       ' s, so nothing was changed. Quit it with Cmd+Q and run the command again.' +
       why,
     pressed: pressed || undefined,
+    cancelled: cancelledOwn || undefined,
     method: method,
     exitCode: exitCode,
     dialogInspected: dialogInspected,
-    dialogDecision: dialogInspected ? dialogDecision : 'not-inspected',
+    dialogDecision: cancelledOwn
+      ? 'cancelled:' + cancelledOwn
+      : dialogInspected
+        ? dialogDecision
+        : 'not-inspected',
   };
 }
 

@@ -1163,16 +1163,26 @@ async function defaultDesktop(ctx) {
   let c1 = null;
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(ctx.configDir, DESKTOP_ACCOUNT_CACHE_FILE), 'utf8'));
-    if (
-      raw &&
-      typeof raw === 'object' &&
-      !Array.isArray(raw) &&
-      typeof raw.account === 'string' &&
-      saved.has(raw.account.trim()) &&
-      typeof raw.at === 'number' &&
-      Number.isFinite(raw.at)
-    ) {
-      c1 = { account: raw.account.trim(), at: raw.at };
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const at =
+        typeof raw.at === 'number' && Number.isFinite(raw.at) && raw.at >= 0
+          ? raw.at
+          : typeof raw.since === 'number' && Number.isFinite(raw.since) && raw.since >= 0
+            ? raw.since
+            : null;
+      if (at !== null) {
+        if (raw.unknown === true) {
+          if (raw.account === null || raw.account === undefined) {
+            c1 = { account: null, unknown: true, at: at };
+          }
+        } else if (
+          (raw.unknown === undefined || raw.unknown === false) &&
+          typeof raw.account === 'string' &&
+          saved.has(raw.account.trim())
+        ) {
+          c1 = { account: raw.account.trim(), unknown: false, at: at };
+        }
+      }
     }
   } catch {
     c1 = null;
@@ -1190,8 +1200,8 @@ async function defaultDesktop(ctx) {
   } catch {
     c2 = null;
   }
-  if (c1 && c2) return c1.at >= c2.at ? c1.account : c2.account;
-  if (c1) return c1.account;
+  if (c1 && c2) return c1.at >= c2.at ? (c1.unknown ? null : c1.account) : c2.account;
+  if (c1) return c1.unknown ? null : c1.account;
   if (c2) return c2.account;
   return null;
 }

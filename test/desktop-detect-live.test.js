@@ -8,7 +8,7 @@ import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { makeCtx, writeClaude } from './helpers.js';
+import { makeCtx, writeClaude, assertPrivateMode } from './helpers.js';
 import * as profiles from '../src/profiles.js';
 import * as appauth from '../src/appauth.js';
 import * as dr from '../src/desktoprestart.js';
@@ -364,3 +364,72 @@ test(
     }
   },
 );
+
+test('(g) unverified flow with a busy session writes desktop-resume.json and keeps state unverified', async function () {
+  const { ctx } = seedFixture({ liveOrg: ORG_B, liveAcct: ACC_B, withPw: false });
+  try {
+    const stub = makeStubs();
+    const out = await dr.switchViaAgent(
+      ctx,
+      'acct-a',
+      Object.assign({}, stub.deps, {
+        turnWaitSeconds: 0,
+        slackSeconds: 0,
+        sessions: async () => [
+          { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 'busy-unv-1', pid: process.pid },
+        ],
+      }),
+    );
+    assert.strictEqual(out.state, 'unverified');
+    assert.strictEqual(journal.listAll(ctx)[0].result, 'unverified');
+    const resumeFile = path.join(ctx.configDir, 'desktop-resume.json');
+    assert.ok(fs.existsSync(resumeFile), 'desktop-resume.json must be written when app was quit');
+    assertPrivateMode(resumeFile, 'desktop resume record');
+    const rec = JSON.parse(fs.readFileSync(resumeFile, 'utf8'));
+    assert.deepStrictEqual(rec.sessions, ['busy-unv-1']);
+    assert.strictEqual(rec.to, 'acct-a');
+  } finally {
+    cleanup(ctx);
+  }
+});
+
+test('(h) open-failed flow with a busy session writes desktop-resume.json and keeps state open-failed', async function () {
+  const { ctx } = seedFixture({ liveOrg: ORG_B, liveAcct: ACC_B });
+  try {
+    let running = true;
+    const out = await dr.switchViaAgent(ctx, 'acct-a', {
+      isRunning: () => running,
+      quit: async () => {
+        running = false;
+        return { result: 'closed', message: 'Claude closed.' };
+      },
+      open: () => {
+        // Simulates failed launch: app stays closed.
+      },
+      notify: async () => {},
+      sessions: async () => [
+        { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 'busy-open-1', pid: process.pid },
+      ],
+      gate: false,
+      ui: null,
+      turnWaitSeconds: 0,
+      slackSeconds: 0,
+      waitMs: 20,
+      openWaitMs: 20,
+      pollMs: 2,
+      tickMs: 1,
+      sleep: async () => {},
+    });
+    assert.strictEqual(out.state, 'open-failed');
+    assert.strictEqual(journal.listAll(ctx)[0].result, 'open-failed');
+    const resumeFile = path.join(ctx.configDir, 'desktop-resume.json');
+    assert.ok(fs.existsSync(resumeFile), 'desktop-resume.json must be written when app was quit');
+    assertPrivateMode(resumeFile, 'desktop resume record');
+    const rec = JSON.parse(fs.readFileSync(resumeFile, 'utf8'));
+    assert.deepStrictEqual(rec.sessions, ['busy-open-1']);
+    assert.strictEqual(rec.from, 'acct-b');
+    assert.strictEqual(rec.to, 'acct-a');
+  } finally {
+    cleanup(ctx);
+  }
+});

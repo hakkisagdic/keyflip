@@ -25,8 +25,10 @@ function randVal() {
 const row = (proc, bundle, win, kind, fields, buttons, pid) =>
   [proc, bundle, String(pid), String(win), kind, String(fields), buttons.join('||')].join('\t') + '\n';
 
-function fakeMac(dialogs) {
+function fakeMac(dialogs, opts) {
+  opts = opts || {};
   const presses = [];
+  let running = true;
   let quits = 0;
   let inspects = 0;
   let t = 0;
@@ -36,13 +38,13 @@ function fakeMac(dialogs) {
     inspects: () => inspects,
     opts: {
       now: () => t,
-      isRunning: () => true,
+      isRunning: () => running,
       sleep: async (ms) => {
         t += ms;
       },
-      waitMs: 5000,
-      pollMs: 500,
-      graceMs: 500,
+      waitMs: opts.waitMs !== undefined ? opts.waitMs : 5000,
+      pollMs: opts.pollMs !== undefined ? opts.pollMs : 500,
+      graceMs: opts.graceMs !== undefined ? opts.graceMs : 500,
       run: (cmd, args) => {
         assert.strictEqual(cmd, 'osascript');
         const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
@@ -52,10 +54,19 @@ function fakeMac(dialogs) {
         }
         if (/application processes whose background only/.test(script)) {
           inspects++;
-          return { code: 0, stdout: dialogs, stderr: '' };
+          const out = typeof opts.dialogsFn === 'function' ? opts.dialogsFn(inspects, presses) : dialogs;
+          return { code: 0, stdout: out, stderr: '' };
         }
         if (/on run argv/.test(script)) {
-          presses.push(args.slice(args.lastIndexOf('-e') + 2));
+          const argv = args.slice(args.lastIndexOf('-e') + 2);
+          presses.push(argv);
+          if (opts.onPress) {
+            const custom = opts.onPress(argv, presses.length);
+            if (custom) return custom;
+          }
+          if (opts.closeOnQuitPress && appctl.matchQuitButton([argv[2]])) {
+            running = false;
+          }
           return { code: 0, stdout: 'pressed', stderr: '' };
         }
         throw new Error('unexpected osascript call');
@@ -78,7 +89,33 @@ function twoAccounts() {
   return ctx;
 }
 
-test('(a) foreign window + Claude quit sheet: cancels only Claude own sheet, never touches foreign app', async function () {
+test('(a1) own quit sheet + foreign window, app quits after press: result closed and only Quit on Claude pid is pressed', async function () {
+  const dialogs =
+    row('Preview', 'com.apple.Preview', 1, 'dialog', 0, ['OK', 'Cancel'], 9001) +
+    row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit'], 4242);
+  const m = fakeMac(dialogs, { closeOnQuitPress: true });
+  const r = await appctl.quitClaude('darwin', m.opts);
+  assert.strictEqual(r.result, 'closed');
+  assert.strictEqual(r.pressed, 'Quit');
+  assert.strictEqual(r.cancelled, undefined);
+  assert.deepStrictEqual(m.presses, [['1', 'sheet', 'Quit', '4242']]);
+  assert.ok(m.presses.every((p) => p[3] === '4242'), 'no press may target the foreign pid 9001');
+});
+
+test('(a2) Turkish Claude quit confirmation + foreign Finder window, app quits after press: result closed and only Çık on Claude pid', async function () {
+  const dialogs =
+    row('Finder', 'com.apple.finder', 2, 'dialog', 0, ['Tamam', 'İptal'], 7777) +
+    row('Claude', BUNDLE, 1, 'sheet', 0, ['İptal', 'Çık'], 4242);
+  const m = fakeMac(dialogs, { closeOnQuitPress: true });
+  const r = await appctl.quitClaude('darwin', m.opts);
+  assert.strictEqual(r.result, 'closed');
+  assert.strictEqual(r.pressed, 'Çık');
+  assert.strictEqual(r.cancelled, undefined);
+  assert.deepStrictEqual(m.presses, [['1', 'sheet', 'Çık', '4242']]);
+  assert.ok(m.presses.every((p) => p[3] === '4242'), 'no press may target the foreign pid 7777');
+});
+
+test('(b1) app does not quit and both windows stay: Quit pressed up to 3 times then exactly one Cancel on Claude pid, result foreign-dialog', async function () {
   const dialogs =
     row('Preview', 'com.apple.Preview', 1, 'dialog', 0, ['OK', 'Cancel'], 9001) +
     row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit'], 4242);
@@ -86,24 +123,69 @@ test('(a) foreign window + Claude quit sheet: cancels only Claude own sheet, nev
   const r = await appctl.quitClaude('darwin', m.opts);
   assert.strictEqual(r.result, 'foreign-dialog');
   assert.strictEqual(r.foreign, 'Preview');
+  assert.strictEqual(r.pressed, 'Quit');
   assert.strictEqual(r.cancelled, 'Cancel');
   assert.match(r.message, /geçiş yapılmadı, sebep: Preview penceresi/);
   assert.match(r.message, /Nothing was changed/);
-  assert.deepStrictEqual(m.presses, [['1', 'sheet', 'Cancel', '4242']]);
+  assert.deepStrictEqual(m.presses, [
+    ['1', 'sheet', 'Quit', '4242'],
+    ['1', 'sheet', 'Quit', '4242'],
+    ['1', 'sheet', 'Quit', '4242'],
+    ['1', 'sheet', 'Cancel', '4242'],
+  ]);
   assert.ok(m.presses.every((p) => p[3] === '4242'), 'no press may target the foreign pid 9001');
 });
 
-test('(b) Turkish Claude quit confirmation with foreign Finder window presses only İptal on Claude pid', async function () {
-  const dialogs =
-    row('Finder', 'com.apple.finder', 2, 'dialog', 0, ['Tamam', 'İptal'], 7777) +
-    row('Claude', BUNDLE, 1, 'sheet', 0, ['İptal', 'Çık'], 4242);
+test('(b2) app does not quit and no other window: Quit pressed up to 3 times then exactly one Cancel on Claude pid, result timeout', async function () {
+  const dialogs = row('Claude', BUNDLE, 1, 'sheet', 0, ['İptal', 'Çık'], 4242);
   const m = fakeMac(dialogs);
   const r = await appctl.quitClaude('darwin', m.opts);
-  assert.strictEqual(r.result, 'foreign-dialog');
-  assert.strictEqual(r.foreign, 'Finder');
+  assert.strictEqual(r.result, 'timeout');
+  assert.strictEqual(r.pressed, 'Çık');
   assert.strictEqual(r.cancelled, 'İptal');
-  assert.match(r.message, /geçiş yapılmadı, sebep: Finder penceresi/);
-  assert.deepStrictEqual(m.presses, [['1', 'sheet', 'İptal', '4242']]);
+  assert.deepStrictEqual(m.presses, [
+    ['1', 'sheet', 'Çık', '4242'],
+    ['1', 'sheet', 'Çık', '4242'],
+    ['1', 'sheet', 'Çık', '4242'],
+    ['1', 'sheet', 'İptal', '4242'],
+  ]);
+});
+
+test('(b3) post-wait Cancel edge cases: disappeared sheet, timed-out cancel, and accessibility error', async function () {
+  // (i) Claude sheet disappears after presses while app stays running -> no stale Cancel press.
+  const gone = fakeMac('', {
+    dialogsFn: (n) => (n <= 3 ? row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit'], 4242) : ''),
+  });
+  const rGone = await appctl.quitClaude('darwin', gone.opts);
+  assert.strictEqual(rGone.result, 'timeout');
+  assert.strictEqual(rGone.cancelled, undefined);
+  assert.deepStrictEqual(gone.presses, [
+    ['1', 'sheet', 'Quit', '4242'],
+    ['1', 'sheet', 'Quit', '4242'],
+    ['1', 'sheet', 'Quit', '4242'],
+  ]);
+
+  // (ii) Post-wait Cancel press times out -> cancelled is never falsely reported.
+  const timed = fakeMac(row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit'], 4242), {
+    onPress: (argv) => (argv[2] === 'Cancel' ? { code: 1, stdout: '', stderr: '', timedOut: true } : null),
+  });
+  const rTimed = await appctl.quitClaude('darwin', timed.opts);
+  assert.strictEqual(rTimed.result, 'timeout');
+  assert.strictEqual(rTimed.cancelled, undefined);
+
+  // (iii) Post-wait Cancel press hits Accessibility error (-25211) -> needs-accessibility.
+  const denied = fakeMac(row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit'], 4242), {
+    onPress: (argv) =>
+      argv[2] === 'Cancel'
+        ? {
+            code: 1,
+            stdout: '',
+            stderr: 'execution error: osascript is not allowed assistive access. (-25211)',
+          }
+        : null,
+  });
+  const rDenied = await appctl.quitClaude('darwin', denied.opts);
+  assert.strictEqual(rDenied.result, 'needs-accessibility');
 });
 
 test('(c) switchViaAgent with foreign-dialog stops cleanly and sends zero UI actions to foreign app', async function () {
