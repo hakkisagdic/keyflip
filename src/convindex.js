@@ -39,6 +39,7 @@ import * as _profanityModel from './profanity-model.js';
 import * as _convscrub from './convscrub.js';
 import * as _convraw from './convraw.js';
 import * as _gzlines from './gzlines.js';
+import * as _convforget from './convforget.js';
 import * as _ledger from './ledger.js';
 import * as _convbits from './convbits.js';
 import * as _imagevec from './convimagevec.js';
@@ -678,6 +679,17 @@ function dropSourcesVectorsAllSpaces(lctx, ids) {
 
 // One line for a person about a file dropSourcesVectorsAllSpaces() could not clean.
 function leftOnDiskText(left, whose) {
+  if (left.what === 'index file') {
+    return (
+      'a file of ' +
+      whose +
+      ' is still on disk: ' +
+      left.file +
+      ' (' +
+      left.reason +
+      '); remove it yourself, the next build rewrites the rest'
+    );
+  }
   return left.what === 'search bits'
     ? 'the search bits of ' +
         whose +
@@ -2704,6 +2716,11 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
 // Lossy by nature (chunks hold turns, tool results are not indexed, profanity stays masked), so
 // the result carries `fromIndex: true` and every renderer says "shown from the index".
 function loadFromIndex(ctx, id, opts) {
+  if (isForgotten(id, forgottenKeysOf(ctx))) {
+    const e = new Error('no conversation in the index with id ' + id);
+    e.code = 'CONV_NOT_FOUND';
+    throw e;
+  }
   const meta = readMeta(ctx);
   const row = meta && meta.sources && meta.sources[id];
   if (!row) {
@@ -2782,57 +2799,61 @@ function loadFromIndex(ctx, id, opts) {
   return masked.conv;
 }
 
-// The only way to remove an indexed conversation on purpose. Without `confirm` it changes
-// nothing and returns the plan. The source file is never touched.
-function forget(ctx, ref, opts) {
-  opts = opts || {};
-  const meta = readMeta(ctx);
-  if (!meta) {
-    const e = new Error('there is no conversation index yet');
-    e.code = 'CONV_NOT_FOUND';
-    throw e;
-  }
-  const rows = Object.keys(meta.sources).map((id) => meta.sources[id]);
-  const m = conversations.matchRef(rows, ref);
-  if (!m.match) {
-    const e = new Error(
-      m.reason === 'ambiguous'
-        ? "'" + ref + "' matches several conversations — use more of the id"
-        : "no conversation matching '" + ref + "'",
-    );
-    e.code = m.reason === 'ambiguous' ? 'CONV_AMBIGUOUS' : 'CONV_NOT_FOUND';
-    e.candidates = m.candidates || [];
-    throw e;
-  }
-  const id = m.match.id;
-  const files = [chunkPath(ctx, id), tokenPath(ctx, id), vocPath(ctx, id), vectorPath(ctx, id)].filter((f) =>
-    fs.existsSync(f),
-  );
-  const plan = {
-    id: id,
-    title: meta.sources[id].title,
-    app: meta.sources[id].app,
-    files: files.map((f) => path.basename(f)),
-    confirmed: !!opts.confirm,
-    removed: false,
+function forgetCore() {
+  return {
+    dirOf: dirOf,
+    rawCtx: rawCtx,
+    keyOf: keyOf,
+    readMeta: readMeta,
+    writeMeta: writeMeta,
+    metaPath: metaPath,
+    chunkPath: chunkPath,
+    tokenPath: tokenPath,
+    vocPath: vocPath,
+    vectorPath: vectorPath,
+    rawRefsPath: rawRefsPath,
+    rawVectorPath: rawVectorPath,
+    acquireBuildLock: acquireBuildLock,
+    releaseBuildLock: releaseBuildLock,
+    acquireRawLock: acquireRawLock,
+    releaseRawLock: releaseRawLock,
+    withMetaLock: withMetaLock,
+    dropSourcesVectorsAllSpaces: dropSourcesVectorsAllSpaces,
+    encodeChunkTokens: encodeChunkTokens,
+    readChunks: readChunks,
+    readScanState: readScanState,
+    writeScanState: writeScanState,
+    classifyCachePath: classifyCachePath,
   };
-  if (!opts.confirm) return plan;
-  delete meta.sources[id];
-  const wrote = writeMeta(ctx, meta, {
-    removedIds: new Set([id]),
-    beforeMerge: function () {
-      files.forEach((f) => fs.rmSync(f, { force: true }));
-    },
-  });
-  if (!wrote) {
-    const e = new Error('the index is busy (meta.lock); nothing was removed, try again');
-    e.code = 'CONV_INDEX_BUSY';
-    throw e;
+}
+
+function forgottenKeysOf(ctx) {
+  try {
+    // The store lives in the main layer; a raw ctx (convIndexDir ends in raw/) must read the same file.
+    const dir =
+      ctx && ctx.convIndexDir && path.basename(ctx.convIndexDir) === RAW_DIR
+        ? path.dirname(ctx.convIndexDir)
+        : dirOf(ctx);
+    return _convforget.readForgotten(ctx, dir);
+  } catch (e) {
+    throw new Error(
+      'conv-index/forgotten.json is unreadable (' +
+        ((e && e.message) || 'parse-failed') +
+        '); refusing to build so forgotten conversations do not come back',
+    );
   }
-  const left = dropSourceVectorsAllSpaces(ctx, id);
-  plan.removed = true;
-  if (left.length) plan.leftOnDisk = left;
-  return plan;
+}
+
+function isForgotten(id, keys) {
+  return !!id && !!keys && keys.has(keyOf(id));
+}
+
+// The only way to remove an indexed conversation on purpose: it writes conv-index/forgotten.json
+// first, drops the conversation from both index layers, and never touches the source file.
+// Without `confirm` it changes nothing and returns the plan. `--undo` un-hides it; a later build
+// brings it back from the still-present source.
+function forget(ctx, ref, opts) {
+  return _convforget.forget(ctx, ref, opts || {}, forgetCore());
 }
 
 // ---- run guard -------------------------------------------------------------------------------
@@ -4631,6 +4652,7 @@ async function buildRun(ctx, opts, box) {
   const sources = discoverFn(ctx, dsOpts);
   const discoverMs = Date.now() - discoverStartedAt;
   const meta = readMeta(ctx) || emptyMeta();
+  const forgotten = forgottenKeysOf(ctx);
   // A source is looked up by its sourceKey (`path#subId` for multi-chat DBs, `path` otherwise),
   // not by a computed id: the id is assigned by the parser (Codex may take it from session_meta
   // rather than the filename), so guessing it here would miss and re-parse every file on every run.
@@ -4938,6 +4960,12 @@ async function buildRun(ctx, opts, box) {
       if (opts.onProgress) opts.onProgress({ phase: 'scan', done: done, total: sources.length, id: src.path });
       const srcKey = conversations.sourceKey(src);
       const prev = byKey[srcKey];
+      if (prev && prev.id && isForgotten(prev.id, forgotten)) {
+        removedIds.add(prev.id);
+        pendingDeletes.push(prev.id);
+        report.skipped++;
+        continue;
+      }
       const live = isLiveSource(src);
       let outcome = 'done';
       let marked = false;
@@ -5068,6 +5096,17 @@ async function buildRun(ctx, opts, box) {
           );
         }
         const id = claimId(conv.id, srcKey);
+        if (isForgotten(id, forgotten)) {
+          if (prev && prev.id) {
+            removedIds.add(prev.id);
+            pendingDeletes.push(prev.id);
+          } else {
+            removedIds.add(id);
+            pendingDeletes.push(id);
+          }
+          report.skipped++;
+          continue;
+        }
         const had = meta.sources[id] || prev;
         // Reuse is only safe when the entry really belongs to THIS id and its chunk file is
         // still on disk. Checking the id matters: entries are looked up by sourceKey, and before the
@@ -5570,6 +5609,7 @@ async function buildRun(ctx, opts, box) {
         sources: sources,
         rows: next,
         skipKeys: deferredKeys,
+        forgotten: forgotten,
         guard: guard,
         opts: opts,
         // The word-list mask of this run's filter (the local model, if any, only adds its own verdicts in prepare()).
@@ -6391,7 +6431,15 @@ async function buildRaw(ctx, a) {
     return out;
   }
   const meta = readMeta(rctx) || emptyMeta();
+  const forgotten = a.forgotten || new Set();
+  const removedIds = new Set();
   const next = Object.assign(Object.create(null), meta.sources);
+  for (const rid of Object.keys(next)) {
+    if (forgotten.has(keyOf(rid))) {
+      removedIds.add(rid);
+      delete next[rid];
+    }
+  }
   const byKey = new Map();
   Object.keys(a.rows || {}).forEach((id) => {
     const k = conversations.sourceKey(a.rows[id]);
@@ -6426,7 +6474,7 @@ async function buildRaw(ctx, a) {
   const env = joint ? Object.assign(joint.env, { guard: guard }) : rawEnv(opts, guard, a.mask);
   let staged = [];
   let pendingStored = [];
-  let dirty = false;
+  let dirty = removedIds.size > 0;
   let sinceCommit = 0;
   let lastCommitMs = Date.now();
   const snapshot = () => {
@@ -6448,7 +6496,7 @@ async function buildRaw(ctx, a) {
       beforeMerge: function () {
         for (const r of moves) fs.renameSync(r.tmp, r.dest);
       },
-      removedIds: new Set(),
+      removedIds: removedIds,
       metaLockTimeoutMs: opts.metaLockTimeoutMs,
     });
     if (!ok) return false;
@@ -8206,8 +8254,10 @@ function stripInternal(row) {
 function catalog(ctx, opts) {
   opts = opts || {};
   const meta = readMeta(ctx);
+  const forgotten = forgottenKeysOf(ctx);
   if (meta && !opts.refresh) {
     const rows = Object.keys(meta.sources)
+      .filter((id) => !isForgotten(id, forgotten))
       .map((id) => meta.sources[id])
       .map(stripInternal)
       .filter((s) => !(opts.excludeSubagents && s.surface === 'subagent'))
@@ -8249,6 +8299,7 @@ function catalog(ctx, opts) {
       ),
     )
     .map((s) => Object.assign({}, s, accounts.fields(s)))
+    .filter((s) => !isForgotten(s.id, forgotten))
     .filter((s) => !opts.sinceMs || Date.parse(s.updatedAt || '') >= opts.sinceMs)
     .filter(
       (s) =>
@@ -9016,9 +9067,11 @@ function parseSince(s, nowMs) {
 
 function activeSources(ctx, meta, opts) {
   opts = opts || {};
+  const forgotten = forgottenKeysOf(ctx);
   const keys = [];
   Object.keys(meta.sources).forEach((id) => {
     const s = meta.sources[id];
+    if (isForgotten(id, forgotten)) return;
     if (opts.excludeSubagents && s.surface === 'subagent') return;
     if (!matchesApps(s, opts.apps)) return;
     if (opts.sinceMs && Date.parse(s.updatedAt || '') < opts.sinceMs) return;
@@ -10681,6 +10734,9 @@ const IMAGE_DEFAULT_URL = _imagevec.DEFAULT_URL;
 const IMAGE_DEFAULT_MODEL = _imagevec.DEFAULT_MODEL;
 const IMAGE_SEARCH_INSTRUCTION = _imagevec.SEARCH_INSTRUCTION;
 
+const forgottenPath = _convforget.forgottenPath;
+const readForgotten = _convforget.readForgotten;
+
 export {
   metaPieces,
   SCHEMA_VERSION,
@@ -10725,6 +10781,9 @@ export {
   readChunks,
   loadFromIndex,
   forget,
+  forgottenPath,
+  readForgotten,
+  forgottenKeysOf,
   leftOnDiskText,
   build,
   rescrub,
