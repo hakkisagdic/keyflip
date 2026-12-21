@@ -2423,7 +2423,7 @@ const TOOLS = [
         embed_url_fallback: {
           type: 'boolean',
           description:
-            'When embed_url fails the same-space check or errors during the run, fall back to the configured space URL instead of failing (requires embed_url).',
+            'When embed_url fails the same-space check or errors during the run, fall back to the configured space URL instead of failing, and try embed_url again after 5 minutes or more when it only gave no answer (requires embed_url).',
         },
         shard: {
           type: 'string',

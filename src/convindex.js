@@ -27,6 +27,7 @@ import * as _images from './convimages.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _bm25 from './bm25.js';
 import * as _embed from './embed.js';
+import { makeEmbedLink, FastPathDue } from './embedlink.js';
 import * as _secretscan from './secretscan.js';
 import * as _leakclass from './leakclass.js';
 import * as _pii from './pii.js';
@@ -2092,15 +2093,10 @@ function isUnreachableError(err) {
   );
 }
 
-function fallbackCauseOf(checkReason) {
-  if (checkReason === 'cosine-too-low') return 'low-cosine';
-  if (checkReason === 'transport-unreachable') return 'transport-unreachable';
-  return 'transport-error';
-}
-
 function recordAneFallback(ctx, info, opts) {
   try {
     const parts = ['cause=' + ((info && info.cause) || 'transport-error')];
+    if (info && info.detail) parts.push('why=' + String(info.detail).replace(/ /g, '-'));
     if (info && typeof info.n === 'number' && Number.isFinite(info.n)) parts.push('n=' + Math.floor(info.n));
     if (info && typeof info.median === 'number' && Number.isFinite(info.median)) {
       parts.push('median=' + Number(info.median.toFixed(6)));
@@ -2132,7 +2128,7 @@ function readEmbedUrlStats(ctx) {
     const raw = JSON.parse(fs.readFileSync(embedUrlStatsPath(ctx), 'utf8'));
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const validResults = ['passed', 'refused', 'fallback'];
-    return {
+    const out = {
       checks: Number.isFinite(Number(raw.checks)) ? Math.max(0, Math.floor(Number(raw.checks))) : 0,
       passed: Number.isFinite(Number(raw.passed)) ? Math.max(0, Math.floor(Number(raw.passed))) : 0,
       refused: Number.isFinite(Number(raw.refused)) ? Math.max(0, Math.floor(Number(raw.refused))) : 0,
@@ -2142,12 +2138,27 @@ function readEmbedUrlStats(ctx) {
       lastMedian: typeof raw.lastMedian === 'number' && Number.isFinite(raw.lastMedian) ? raw.lastMedian : null,
       lastMin: typeof raw.lastMin === 'number' && Number.isFinite(raw.lastMin) ? raw.lastMin : null,
     };
+    // Which part failed, for the runs since FAB-4924 that left the fast path or were refused.
+    const by = raw.failures && typeof raw.failures === 'object' ? raw.failures : {};
+    const failures = {};
+    for (const part of ['check', 'transport', 'space']) {
+      const n = Math.floor(Number(by[part]));
+      if (n > 0) failures[part] = n;
+    }
+    if (Object.keys(failures).length) {
+      out.failures = failures;
+      const last = raw.lastFailure || {};
+      out.lastFailure = { part: String(last.part || ''), detail: String(last.detail || ''), at: last.at || null };
+    }
+    return out;
   } catch {
     return null;
   }
 }
 
-function recordEmbedUrlStats(ctx, outcome, check, opts) {
+function recordEmbedUrlStats(ctx, link, opts) {
+  const outcome = link.outcome;
+  const check = link.lastCheck;
   try {
     if (!ctx || !ctx.configDir) return;
     privateDir(dirOf(ctx));
@@ -2174,6 +2185,14 @@ function recordEmbedUrlStats(ctx, outcome, check, opts) {
         lastMin:
           check && typeof check.min === 'number' && Number.isFinite(check.min) ? Number(check.min.toFixed(7)) : null,
       };
+      if (link.why) {
+        next.failures = Object.assign({}, prev.failures);
+        next.failures[link.why.part] = (next.failures[link.why.part] || 0) + 1;
+        next.lastFailure = Object.assign({}, link.why, { at: at });
+      } else if (prev.failures) {
+        next.failures = prev.failures;
+        next.lastFailure = prev.lastFailure;
+      }
       _fsutil.atomicWrite(statsFile, JSON.stringify(next) + '\n', 0o600);
     };
     const res = withLockFile(statsFile + '.lock', { timeoutMs: 2000 }, writeOnce);
@@ -2222,6 +2241,7 @@ async function verifySameSpace(sampleTexts, space, opts) {
     return {
       ok: false,
       reason: 'space-unreachable',
+      detail: _embed.failureKind(e),
       n: sampleTexts.length,
       median: null,
       min: null,
@@ -2251,6 +2271,7 @@ async function verifySameSpace(sampleTexts, space, opts) {
     return {
       ok: false,
       reason: isUnreachableError(e) ? 'transport-unreachable' : 'transport-error',
+      detail: _embed.failureKind(e),
       n: sampleTexts.length,
       median: null,
       min: null,
@@ -2392,6 +2413,10 @@ async function probeEmbedEndpoint(space, opts, url, expectedDim) {
   }
 }
 
+function embedBatchOf(opts) {
+  return opts && opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
+}
+
 async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, target) {
   const isLegacy = !target || target.isLegacy !== false;
   const spaceHash = isLegacy ? null : target.spaceHash || space.hash;
@@ -2529,8 +2554,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
   }
   if (anyRefused) return null;
   const reusedCount = chunks.length - need.length;
-  const batchSize =
-    opts && opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
+  const batchSize = embedBatchOf(opts);
   const pauseMs = embedPauseOf(opts);
   const pausedStop = () => ({
     reason: 'paused',
@@ -2545,6 +2569,13 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
   };
   if (space.dims > 0) docEmbedOpts.dimensions = space.dims;
   const nowMs = () => (opts && typeof opts.clock === 'function' ? opts.clock() : Date.now());
+  const size = (target && target.size) || { max: batchSize };
+  const embedHooks = {
+    beforeTry: function () {
+      if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
+    },
+    sleep: opts && typeof opts.sleep === 'function' ? opts.sleep : (ms) => new Promise((r) => setTimeout(r, ms)),
+  };
   const fresh = [];
   let savedFreshCount = 0;
   let batchesSinceCheckpoint = 0;
@@ -2594,29 +2625,21 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
     savedFreshCount = fresh.length;
   }
   try {
-    for (let i = 0; i < preparedNeed.length; i += batchSize) {
+    while (fresh.length < preparedNeed.length) {
+      const i = fresh.length;
       if (guard) guard.assertOk();
       if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
+      if (i > 0 && target && target.handBack && target.handBack()) throw new FastPathDue();
       if (pacer) await pacer.beforeBatch();
-      const batch = preparedNeed.slice(i, i + batchSize);
-      // A flaky local endpoint (busy model, restarted Ollama) must cost a retry, not the whole
-      // run: embedSource throws only after 3 tries, and the caller skips just this source.
-      let got = null;
-      let lastErr = null;
-      const retrySleep =
-        opts && typeof opts.sleep === 'function' ? opts.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
-        try {
-          got = await _embed.embed(batch, docEmbedOpts);
-          lastErr = null;
-          break;
-        } catch (e) {
-          lastErr = e;
-          if (attempt < 3) await retrySleep(1500 * attempt);
-        }
+      // embedSource throws only after 3 tries, and the caller skips just this source.
+      let answer;
+      try {
+        answer = await _embed.embedSome(preparedNeed.slice(i, i + batchSize), docEmbedOpts, size, embedHooks);
+      } catch (e) {
+        throw e instanceof GuardStop ? e : endpointFailure(e);
       }
-      if (lastErr) throw endpointFailure(lastErr);
+      const got = answer.vectors;
+      const batch = preparedNeed.slice(i, i + answer.count);
       if (!Array.isArray(got) || got.length !== batch.length)
         throw endpointFailure(
           'embedding endpoint returned ' + (got ? got.length : 0) + ' vectors for ' + batch.length + ' inputs',
@@ -2669,7 +2692,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
       if (opts && opts.onProgress)
         opts.onProgress({
           phase: 'embed-chunks',
-          done: reusedCount + Math.min(i + batchSize, need.length),
+          done: reusedCount + fresh.length,
           total: chunks.length,
         });
       if (pauseMs > 0 && !embedPaused(ctx, holdFiles)) await pauseAtLeast(pauseMs);
@@ -3850,10 +3873,25 @@ async function runEmbedPhase({
       report.embedding.remainingSources = candidates.length;
     } else if (toEmbed.length > 0) {
       let preflightOk = true;
-      let activeEmbedUrl = embedUrl;
-      const embedUrlFallback = !!(opts && opts.embedUrlFallback);
-      let lastCheck = null;
-      let runStatsOutcome = null;
+      const link = makeEmbedLink({
+        embedUrl: embedUrl,
+        spaceUrl: space.url,
+        fallback: !!opts.embedUrlFallback,
+        batchSize: embedBatchOf(opts),
+        clock: opts.clock,
+        check: (texts) => verifySameSpace(texts, space, Object.assign({}, opts, { embedUrl: embedUrl })),
+        onFallback: function (info) {
+          recordAneFallback(ctx, Object.assign({ shard: shard, layer: 'main' }, info), opts);
+          const f = { reason: info.cause, detail: info.detail, phase: info.phase };
+          report.embedding.fallback = Object.assign(f, { n: info.n, median: info.median, min: info.min });
+          guard.log(
+            info.phase === 'check'
+              ? 'same-space check failed (' + info.cause + '); falling back to space URL'
+              : 'transport failed mid-run (' + info.detail + '); falling back to space URL',
+          );
+        },
+        log: guard.log,
+      });
       try {
         if (embedUrl) {
           const sampleSpace = Object.assign({}, space, { remote: space.remote || !isLoopback(embedUrl) });
@@ -3875,56 +3913,26 @@ async function runEmbedPhase({
               if (prep.text) sampleTexts.push(prep.text.slice(0, EMBED_MAX_CHARS));
             }
           }
-          const check = await verifySameSpace(sampleTexts, space, Object.assign({}, opts, { embedUrl: embedUrl }));
-          lastCheck = check;
+          const go = await link.start(sampleTexts);
+          const check = link.lastCheck;
           report.embedding.sameSpaceCheck = check;
-          if (!check.ok) {
-            if (embedUrlFallback && check.reason !== 'space-unreachable') {
-              activeEmbedUrl = null;
-              runStatsOutcome = 'fallback';
-              const cause = fallbackCauseOf(check.reason);
-              recordAneFallback(
-                ctx,
-                {
-                  cause: cause,
-                  n: check.n,
-                  median: check.median,
-                  min: check.min,
-                  shard: shard,
-                  layer: 'main',
-                },
-                opts,
-              );
-              report.embedding.fallback = {
-                reason: cause,
-                phase: 'check',
-                n: check.n,
-                median: check.median,
-                min: check.min,
-              };
-              guard.log('same-space check failed (' + cause + '); falling back to space URL');
-            } else {
-              preflightOk = false;
-              runStatsOutcome = 'refused';
-              report.ok = false;
-              report.embedding.error = check.error;
-              report.embedding.remainingSources = candidates.length;
-              guard.log(check.error);
-              releaseEmbedLock(ctx, lockRes.token, shard);
-            }
-          } else {
-            runStatsOutcome = 'passed';
-            if (check.samples > 0) {
-              guard.log(
-                'same-space check passed (' +
-                  check.samples +
-                  ' chunks, median ' +
-                  check.median.toFixed(6) +
-                  ', min ' +
-                  check.min.toFixed(6) +
-                  ')',
-              );
-            }
+          if (!go) {
+            preflightOk = false;
+            report.ok = false;
+            report.embedding.error = check.error;
+            report.embedding.remainingSources = candidates.length;
+            guard.log(check.error);
+            releaseEmbedLock(ctx, lockRes.token, shard);
+          } else if (check.ok && check.samples > 0) {
+            guard.log(
+              'same-space check passed (' +
+                check.samples +
+                ' chunks, median ' +
+                check.median.toFixed(6) +
+                ', min ' +
+                check.min.toFixed(6) +
+                ')',
+            );
           }
         }
         if (preflightOk) {
@@ -4076,51 +4084,24 @@ async function runEmbedPhase({
                       vec: sRow ? { space: space.hash, dim: sRow.dim, count: sRow.count } : null,
                       chunkHashes: sRow ? sRow.chunkHashes : null,
                     };
-                const activeOpts =
-                  activeEmbedUrl === (opts && opts.embedUrl)
-                    ? opts
-                    : Object.assign({}, opts, { embedUrl: activeEmbedUrl });
                 let vec;
-                try {
-                  vec = await embedSource(ctx, id, chunks, prev, space, activeOpts, guard, pacer, {
-                    isLegacy: isLegacy,
-                    spaceHash: space.hash,
-                    expectedDim: knownSpaceDim,
-                    embedRefused: report.embedRefused,
-                  });
-                } catch (embedErr) {
-                  if (!(embedErr instanceof GuardStop) && activeEmbedUrl && embedUrlFallback) {
-                    activeEmbedUrl = null;
-                    runStatsOutcome = 'fallback';
-                    recordAneFallback(
-                      ctx,
-                      {
-                        cause: 'transport-error',
-                        n: lastCheck ? lastCheck.n : null,
-                        median: lastCheck ? lastCheck.median : null,
-                        min: lastCheck ? lastCheck.min : null,
-                        shard: shard,
-                        layer: 'main',
-                      },
-                      opts,
-                    );
-                    report.embedding.fallback = {
-                      reason: 'transport-error',
-                      phase: 'mid-run',
-                      n: lastCheck ? lastCheck.n : null,
-                      median: lastCheck && typeof lastCheck.median === 'number' ? lastCheck.median : null,
-                      min: lastCheck && typeof lastCheck.min === 'number' ? lastCheck.min : null,
-                    };
-                    guard.log('transport failed mid-run; falling back to space URL');
-                    const fallbackOpts = Object.assign({}, opts, { embedUrl: null });
-                    vec = await embedSource(ctx, id, chunks, prev, space, fallbackOpts, guard, pacer, {
+                for (;;) {
+                  if (await link.recheck()) report.embedding.fastPathResumed = link.resumed;
+                  const linkOpts = Object.assign({}, opts, { embedUrl: link.url });
+                  try {
+                    vec = await embedSource(ctx, id, chunks, prev, space, linkOpts, guard, pacer, {
                       isLegacy: isLegacy,
                       spaceHash: space.hash,
                       expectedDim: knownSpaceDim,
                       embedRefused: report.embedRefused,
+                      size: link.size(),
+                      handBack: link.due,
                     });
-                  } else {
-                    throw embedErr;
+                    break;
+                  } catch (embedErr) {
+                    // What this source has so far is in its partial checkpoint: the next round goes on from there.
+                    if (embedErr instanceof FastPathDue) continue;
+                    if (embedErr instanceof GuardStop || !link.failed(embedErr)) throw embedErr;
                   }
                 }
                 if (vec) {
@@ -4237,7 +4218,7 @@ async function runEmbedPhase({
                 if (failed.length < 3) continue;
                 if (
                   failed.every((f) => f.endpoint) &&
-                  (await probeEmbedEndpoint(space, opts, activeEmbedUrl, knownSpaceDim))
+                  (await probeEmbedEndpoint(space, opts, link.url, knownSpaceDim))
                 ) {
                   recordSkipped();
                   continue;
@@ -4267,9 +4248,7 @@ async function runEmbedPhase({
           }
         }
       } finally {
-        if (embedUrl && runStatsOutcome) {
-          recordEmbedUrlStats(ctx, runStatsOutcome, lastCheck, opts);
-        }
+        if (link.outcome) recordEmbedUrlStats(ctx, link, opts);
       }
     }
   }
@@ -7318,8 +7297,7 @@ async function embedRawRun(ctx, opts) {
   const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
   const shard = parseShard(opts.shard);
   const embedUrl = validateEmbedUrl(opts.embedUrl);
-  const embedUrlFallback = !!opts.embedUrlFallback;
-  if (embedUrlFallback && !embedUrl) {
+  if (opts.embedUrlFallback && !embedUrl) {
     throw new Error('--embed-url-fallback requires --embed-url');
   }
   const holdFiles = normalizeHoldFiles(opts.holdFiles);
@@ -7480,7 +7458,7 @@ async function embedRawRun(ctx, opts) {
     pauseMs,
   );
   guard.setNote(pacer.note);
-  const batchSize = opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
+  const batchSize = embedBatchOf(opts);
   const maxChunks = opts.maxChunks > 0 ? Math.floor(Number(opts.maxChunks)) : Infinity;
   const ckSourcesCfg = cfgNumber(ctx, opts.embedCheckpointSources, 'conv.embedCheckpointSources');
   const ckSecCfg = cfgNumber(ctx, opts.embedCheckpointSec, 'conv.embedCheckpointSec');
@@ -7844,14 +7822,30 @@ async function embedRawRun(ctx, opts) {
     piiCustom: opts.piiCustom,
     residualCheck: opts.residualCheck,
   };
-  let activeEmbedUrl = embedUrl;
-  let activeTargetSpace = embedUrl ? Object.assign({}, space, { url: embedUrl, remote: !isLoopback(embedUrl) }) : space;
+  const fastSpace = embedUrl ? Object.assign({}, space, { url: embedUrl, remote: !isLoopback(embedUrl) }) : null;
+  const link = makeEmbedLink({
+    embedUrl: embedUrl,
+    spaceUrl: space.url,
+    fallback: !!opts.embedUrlFallback,
+    batchSize: batchSize,
+    clock: clock,
+    check: (texts) => verifySameSpace(texts, space, Object.assign({}, opts, { embedUrl: embedUrl })),
+    onFallback: function (info) {
+      recordAneFallback(ctx, Object.assign({ shard: shard, layer: 'raw' }, info), opts);
+      const f = { reason: info.cause, detail: info.detail, phase: info.phase };
+      report.fallback = Object.assign(f, { n: info.n, median: info.median, min: info.min });
+    },
+    log: guard.log,
+  });
+  // The endpoint of the next request, as a space: text for a remote one is masked and checked first.
+  const targetSpaceNow = () => (link.url ? fastSpace : space);
   const sampleSpace = embedUrl ? Object.assign({}, space, { remote: space.remote || !isLoopback(embedUrl) }) : space;
-  let lastCheck = null;
-  let runStatsOutcome = null;
+  // Taken from the chunk files, not embedded yet: what is left of a batch that went out in smaller requests.
+  let leftItems = [];
   // The next batch: chunks in row order, a batch may span rows.
   const nextBatch = function (want) {
     const items = [];
+    const activeTargetSpace = targetSpaceNow();
     while (items.length < want) {
       if (!cur) {
         if (qi >= queue.length) break;
@@ -7958,6 +7952,8 @@ async function embedRawRun(ctx, opts) {
         break;
       }
       if (!rlock) {
+        // Before the lock is taken: two slow endpoints must not keep the raw build waiting.
+        if (await link.recheck()) report.fastPathResumed = link.resumed;
         if (clock() - lastMainCheck >= RAW_EMBED_MAIN_CHECK_MS) {
           lastMainCheck = clock();
           const w = mainFirst();
@@ -7969,6 +7965,7 @@ async function embedRawRun(ctx, opts) {
         }
         if (!(await takeLock())) continue;
         cur = null;
+        leftItems = []; // the queue starts again at the first chunk without a vector
         if (!sameSpaceChecked && queue.length > 0) {
           const sampleTexts = [];
           for (let qi0 = 0; qi0 < queue.length && sampleTexts.length < SAME_SPACE_SAMPLE_MAX; qi0++) {
@@ -8003,48 +8000,17 @@ async function embedRawRun(ctx, opts) {
               }
             }
           }
-          const check = await verifySameSpace(sampleTexts, space, Object.assign({}, opts, { embedUrl: embedUrl }));
-          lastCheck = check;
-          report.sameSpaceCheck = check;
-          if (!check.ok) {
-            if (embedUrlFallback && check.reason !== 'space-unreachable') {
-              activeEmbedUrl = null;
-              activeTargetSpace = space;
-              runStatsOutcome = 'fallback';
-              const cause = fallbackCauseOf(check.reason);
-              recordAneFallback(
-                ctx,
-                {
-                  cause: cause,
-                  n: check.n,
-                  median: check.median,
-                  min: check.min,
-                  shard: shard,
-                  layer: 'raw',
-                },
-                opts,
-              );
-              report.fallback = {
-                reason: cause,
-                phase: 'check',
-                n: check.n,
-                median: check.median,
-                min: check.min,
-              };
-              sameSpaceChecked = true;
-            } else {
-              runStatsOutcome = 'refused';
-              report.ok = false;
-              report.error = check.error;
-              break;
-            }
-          } else {
-            runStatsOutcome = 'passed';
-            sameSpaceChecked = true;
+          const go = await link.start(sampleTexts);
+          report.sameSpaceCheck = link.lastCheck;
+          if (!go) {
+            report.ok = false;
+            report.error = link.lastCheck.error;
+            break;
           }
+          sameSpaceChecked = true;
         }
       }
-      const items = nextBatch(Math.min(batchSize, maxChunks - report.embeddedChunks));
+      const items = leftItems.length ? leftItems : nextBatch(Math.min(batchSize, maxChunks - report.embeddedChunks));
       if (!items.length) {
         report.complete = skipped.size === 0;
         if (misalignedSkipped) report.skippedSources = misalignedSkipped;
@@ -8056,7 +8022,7 @@ async function embedRawRun(ctx, opts) {
         break;
       }
       guard.step('embed-raw', done, total);
-      const embedBatchVia = async function (targetUrl, targetSpace) {
+      const embedBatchVia = async function (targetSpace) {
         const sendItems = [];
         const texts = [];
         const refusedRows = new Set();
@@ -8074,72 +8040,44 @@ async function embedRawRun(ctx, opts) {
           sendItems.push(it);
           texts.push(prep.text.slice(0, EMBED_MAX_CHARS));
         }
-        if (!sendItems.length) return { items: [], vecs: [], work: 0 };
+        if (!sendItems.length) return { items: [], left: [], vecs: [], work: 0 };
         const w0 = clock();
         let res = null;
         let lastErr = null;
         const rawEmbedOpts = {
-          url: targetUrl,
+          url: targetSpace.url,
           model: space.model,
           post: opts.post,
           timeoutMs: opts.timeoutMs,
         };
         if (space.dims > 0) rawEmbedOpts.dimensions = space.dims;
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            res = await _embed.embed(texts, rawEmbedOpts);
-            lastErr = null;
-            break;
-          } catch (e) {
-            lastErr = e;
-            if (attempt < 3) await nap(1500 * attempt);
-          }
+        try {
+          res = await _embed.embedSome(texts, rawEmbedOpts, link.size(), { sleep: nap });
+        } catch (e) {
+          lastErr = e;
         }
         const work = Math.max(0, clock() - w0);
         report.requests++;
         report.workMs += work;
         if (lastErr) throw lastErr;
-        if (!Array.isArray(res) || res.length !== texts.length)
+        const vecs = res.vectors;
+        if (!Array.isArray(vecs) || vecs.length !== res.count)
           throw new Error(
-            'embedding endpoint returned ' + (res ? res.length : 0) + ' vectors for ' + texts.length + ' inputs',
+            'embedding endpoint returned ' + (vecs ? vecs.length : 0) + ' vectors for ' + res.count + ' inputs',
           );
-        res.forEach((v) => {
+        vecs.forEach((v) => {
           if (!Array.isArray(v) || !v.length) throw new Error('embedding endpoint returned an empty vector');
         });
-        return { items: sendItems, vecs: res, work: work };
+        return { items: sendItems.slice(0, res.count), left: sendItems.slice(res.count), vecs: vecs, work: work };
       };
       let batchResult;
       try {
-        batchResult = await embedBatchVia(activeEmbedUrl || space.url, activeTargetSpace);
+        batchResult = await embedBatchVia(targetSpaceNow());
       } catch (e) {
-        if (activeEmbedUrl && embedUrlFallback) {
-          activeEmbedUrl = null;
-          activeTargetSpace = space;
-          runStatsOutcome = 'fallback';
-          recordAneFallback(
-            ctx,
-            {
-              cause: 'transport-error',
-              n: lastCheck ? lastCheck.n : null,
-              median: lastCheck ? lastCheck.median : null,
-              min: lastCheck ? lastCheck.min : null,
-              shard: shard,
-              layer: 'raw',
-            },
-            opts,
-          );
-          report.fallback = {
-            reason: 'transport-error',
-            phase: 'mid-run',
-            n: lastCheck ? lastCheck.n : null,
-            median: lastCheck && typeof lastCheck.median === 'number' ? lastCheck.median : null,
-            min: lastCheck && typeof lastCheck.min === 'number' ? lastCheck.min : null,
-          };
-          batchResult = await embedBatchVia(space.url, space);
-        } else {
-          throw e;
-        }
+        if (!link.failed(e)) throw e;
+        batchResult = await embedBatchVia(targetSpaceNow());
       }
+      leftItems = batchResult.left;
       const sentItems = batchResult.items;
       const got = batchResult.vecs;
       const work = batchResult.work;
@@ -8185,9 +8123,7 @@ async function embedRawRun(ctx, opts) {
       report.error = (e && e.message) || String(e);
     }
   } finally {
-    if (embedUrl && runStatsOutcome) {
-      recordEmbedUrlStats(ctx, runStatsOutcome, lastCheck, opts);
-    }
+    if (link.outcome) recordEmbedUrlStats(ctx, link, opts);
     try {
       letGo(true);
     } finally {
