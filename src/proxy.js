@@ -914,7 +914,9 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
 
 // The cache entry this request would use (FAB-3372), or null. Only a request that goes to a provider with its
 // own key takes part: a subscription login is never a source of answers for anyone else.
-function cachePlanOf(ctx, req, up, grant) {
+function cachePlanOf(ctx, req, acct, grant) {
+  if (!cfgOn(ctx, 'proxy.cache')) return null; // asked first: the next line reads the credential store
+  const up = upstreamFor(ctx, acct);
   if (up.subscription) return null;
   const active = provider.readActive(ctx);
   return proxycache.plan(ctx, {
@@ -1024,7 +1026,7 @@ async function dispatch(ctx, original, clientRes, opts, who) {
   const apiClient = !!grant || !!who.client;
   if (apiClient && upstreamFor(ctx, order[0].name).subscription)
     return refuse(clientRes, SUBSCRIPTION_REFUSAL, who.client);
-  const cached = cachePlanOf(ctx, upstreamReq, upstreamFor(ctx, order[0].name), grant);
+  const cached = cachePlanOf(ctx, upstreamReq, order[0].name, grant);
   const hit = cached && proxycache.lookup(ctx, cached, clock());
   if (hit)
     return serveCached(ctx, clientRes, cached, hit, {
@@ -1071,6 +1073,8 @@ async function dispatch(ctx, original, clientRes, opts, who) {
       };
       return refuse(clientRes, changed, who.client);
     }
+    // For the same reason an answer is only kept when it came from where the cache entry says.
+    const keep = cached && up.base === cached.base && !up.subscription ? cached : null;
     if (!up.authVal) {
       lastErr = 'no credential for ' + acct;
       continue;
@@ -1141,7 +1145,7 @@ async function dispatch(ctx, original, clientRes, opts, who) {
           guard: guarded.note,
           grant: grant,
           plan: plan,
-          cached: cached,
+          cached: keep,
           nowMs: atMs,
         });
       }
@@ -1213,7 +1217,7 @@ async function dispatch(ctx, original, clientRes, opts, who) {
         guard: guarded.note,
         grant: grant,
         plan: plan,
-        cached: cached,
+        cached: keep,
         nowMs: atMs,
       });
     }

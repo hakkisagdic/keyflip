@@ -8,6 +8,7 @@ import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import * as proxy from '../src/proxy.js';
 import * as proxycache from '../src/proxycache.js';
+import * as breaker from '../src/breaker.js';
 import * as router from '../src/router.js';
 import * as secretpaths from '../src/secretpaths.js';
 import * as virtualkeys from '../src/virtualkeys.js';
@@ -285,6 +286,28 @@ test('answers of a Claude subscription login are neither stored nor served', asy
   ctx.off = true;
   assert.strictEqual((await send(ctx, ask('hi'))).paid, 1);
   assert.strictEqual((await send(ctx, ask('hi'))).paid, 1);
+  assert.strictEqual(entries(ctx), 0);
+});
+
+test('a provider switched off while a request waits: the answer of the login is not kept', async function () {
+  const ctx = setup();
+  breaker.markCooldown(ctx, 'a', 5000, 'throttled', { nowMs: Date.now() }); // so that the request has to wait
+  const subscription = [];
+  await proxy.handleRequest(
+    ctx,
+    { method: 'POST', path: '/v1/messages', headers: {}, body: Buffer.from(JSON.stringify(ask('hi'))) },
+    { writeHead: function () {}, end: function () {} },
+    {
+      forward: async function (up) {
+        subscription.push(up.subscription);
+        return { status: 200, headers: {}, body: Buffer.from(JSON.stringify(message('Hello.'))) };
+      },
+      sleep: async function () {
+        provider.useOfficial(ctx);
+      },
+    },
+  );
+  assert.deepStrictEqual(subscription, [true]);
   assert.strictEqual(entries(ctx), 0);
 });
 
