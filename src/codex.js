@@ -470,7 +470,8 @@ async function refreshAuth(opts) {
       te.httpStatus = null;
       reject(te);
     }, timeoutMs);
-    if (timer && typeof timer.unref === 'function') timer.unref();
+    // Not unref'd: when fetch holds no socket, this timer alone keeps the process up until the answer is known.
+    // The finally below clears it.
   });
   const fetchPromise = Promise.resolve().then(async function () {
     const r = await fetchFn(TOKEN_URL, {
