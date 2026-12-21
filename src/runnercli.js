@@ -11,6 +11,7 @@ import * as pace from './pace.js';
 import * as accountdir from './accountdir.js';
 import * as profiles from './profiles.js';
 import * as slowlog from './slowlog.js';
+import { readLoopStats, fmtLoopStats } from './runnerloopstats.js';
 
 const RUN_USAGE = [
   'usage: keyflip run [start] --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical] [--light]',
@@ -34,6 +35,7 @@ const RUN_USAGE = [
   '       keyflip run list [--owner X] [--tool T] [--running] [--all] [--archive]',
   '                        (--all: include jobs-done; --archive: include jobs-done and jobs-archive)',
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S --poll-ms N; stop --signal S --grace S [--force])',
+  '       keyflip run status --runner                 (how long the runner passes take, how late its loop runs)',
   '       keyflip run light|unlight <id>             (re-class a running job on the next scheduling pass)',
   '       keyflip run prio <id> <high|normal|low> [--by <tool>:<name>] [--reason <text>]',
   '                                                   (change a waiting/queued job priority; high requires --reason)',
@@ -686,7 +688,14 @@ async function runCli(ctx, rest, io, deps) {
       return;
     }
     case 'status': {
-      if (!p.pos[0]) return io.fail('usage: keyflip run status <id>');
+      if (f.runner && !p.pos[0]) {
+        const loop = readLoopStats(runner.runnerDir(ctx));
+        out({ runnerLoop: loop }, function () {
+          io.print(fmtLoopStats(loop));
+        });
+        return;
+      }
+      if (!p.pos[0]) return io.fail('usage: keyflip run status <id> | --runner');
       let j;
       try {
         j = runner.status(ctx, p.pos[0]);

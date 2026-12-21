@@ -812,6 +812,20 @@ SCHEMA['runner.orphanGraceMin'] = {
   max: 240,
   help: 'Grace minutes after an owner-gone job is noticed idle before the runner stops its process group if no activity returns.',
 };
+SCHEMA['runner.slowPassSec'] = {
+  type: 'float',
+  default: 30,
+  min: 0,
+  max: 3600,
+  help: "A runner idle or flag pass longer than this many seconds is written to the ledger as runner.slow, at most once in 10 minutes (0 = never). Takes effect on the runner's next stats write, within a minute.",
+};
+SCHEMA['runner.slowLoopMs'] = {
+  type: 'int',
+  default: 2000,
+  min: 0,
+  max: 600000,
+  help: "A runner event loop that fires a timer more than this many milliseconds late is written to the ledger as runner.slow, at most once in 10 minutes (0 = never). Takes effect on the runner's next stats write, within a minute.",
+};
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
   default: 30,

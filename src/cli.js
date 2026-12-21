@@ -199,6 +199,7 @@ import * as _desktopsurface from './desktopsurface.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnercli from './runnercli.js';
 import * as _kfstate from './kfstate.js';
+import { fmtLoopStats } from './runnerloopstats.js';
 import * as _switchgate from './switchgate.js';
 import * as _desktophold from './desktophold.js';
 import * as _pacecli from './pacecli.js';
@@ -21063,6 +21064,7 @@ function printNowState(now) {
           ? 'serving (pid ' + r.pid + ')'
           : style.dim('not running')),
   );
+  if (r.alive !== false) print('  ' + style.dim(fmtLoopStats(now.runnerLoop)));
   if (!now.jobs.length) print('  no running jobs');
   now.jobs.forEach(function (j) {
     print(

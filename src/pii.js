@@ -17,6 +17,44 @@ import * as secretscan from './secretscan.js';
 const EMAIL =
   /[A-Za-z0-9._%+\-]+@[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,24}/;
 
+const EMAIL_LOCAL_CHAR = /[A-Za-z0-9._%+\-]/;
+const EMAIL_DOMAIN_RUN = /[A-Za-z0-9.\-]*/y;
+const EMAIL_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?$/;
+const EMAIL_TLD = /^[A-Za-z]{2,24}/;
+
+// Where the domain of an address that starts at `from` ends, or -1. As in EMAIL, the longest one counts: every label
+// before the top-level name is whole, and the top-level name is the start of the last one.
+function emailDomainEnd(s, from) {
+  EMAIL_DOMAIN_RUN.lastIndex = from;
+  const run = EMAIL_DOMAIN_RUN.exec(s);
+  const labels = run ? run[0].split('.') : [];
+  let end = -1;
+  let at = from;
+  for (let i = 0; i < labels.length; i++) {
+    const tld = i > 0 ? EMAIL_TLD.exec(labels[i]) : null;
+    if (tld) end = at + tld[0].length;
+    if (!EMAIL_LABEL.test(labels[i])) break;
+    at += labels[i].length + 1;
+  }
+  return end;
+}
+
+// The matches of EMAIL, in linear time: the regex tried every start of a long word again to its end, so 100 KB without a
+// space took seconds (FAB-4806). It starts from the `@` instead, and each character is read once on either side of one.
+function emailSpans(s) {
+  const out = [];
+  let done = 0; // the end of the last address
+  for (let at = s.indexOf('@'); at >= 0; at = s.indexOf('@', Math.max(at + 1, done))) {
+    let start = at;
+    while (start > done && EMAIL_LOCAL_CHAR.test(s[start - 1])) start--;
+    const end = start < at ? emailDomainEnd(s, at + 1) : -1;
+    if (end < 0) continue;
+    out.push({ start: start, end: end });
+    done = end;
+  }
+  return out;
+}
+
 // phone — Turkish mobile (+90 5xx / 0(5xx)), Turkish landline (0(2xx)-(5xx)) and generic E.164.
 // Turkish alternatives come first so E.164 never eats a partial national number. Separators
 // allowed between groups: space, dot, dash, and parens around the area/operator code.
@@ -73,7 +111,7 @@ const ADDRESS =
   /\b\d{1,5}\s+(?:[A-Z][A-Za-z.]+\s+){1,4}(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Way|Square|Sq|Cadde(?:si)?|Cad|Sokak|Sok|Mahalle(?:si)?|Mah|Bulvar(?:ı)?)\b\.?/;
 
 const BUILTIN = {
-  email: { re: EMAIL },
+  email: { re: EMAIL, spans: emailSpans },
   phone: { re: PHONE },
   tckn: { re: TCKN, validate: validateTckn },
   passport: { re: PASSPORT },
@@ -171,18 +209,23 @@ function detect(text, opts) {
   const requested = Array.isArray(opts.categories) ? opts.categories : DEFAULT_CATEGORIES;
   const includeGenericHex = opts.includeGenericHex !== false;
   const matches = [];
+  const addSpans = function (spans, label) {
+    spans.forEach(function (sp) {
+      matches.push({ start: sp.start, end: sp.end, label: label, match: s.slice(sp.start, sp.end) });
+    });
+  };
   requested.forEach(function (cat) {
     if (cat === 'secret') {
       secretscan.SECRET_PATTERNS.forEach(function (p) {
         if (p.proseSkip && !includeGenericHex) return;
         if (p.spans) {
-          secretscan.patternSpans(p, s).forEach(function (sp) {
-            matches.push({ start: sp.start, end: sp.end, label: 'secret', match: s.slice(sp.start, sp.end) });
-          });
+          addSpans(p.spans(s), 'secret');
           return;
         }
         Array.prototype.push.apply(matches, collect(s, p.re, 'secret', p.validate));
       });
+    } else if (BUILTIN[cat] && BUILTIN[cat].spans) {
+      addSpans(BUILTIN[cat].spans(s), cat);
     } else if (BUILTIN[cat]) {
       Array.prototype.push.apply(matches, collect(s, BUILTIN[cat].re, cat, BUILTIN[cat].validate));
     }

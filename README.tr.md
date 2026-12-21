@@ -205,7 +205,7 @@ keyflip link [ad|--remove]    # bu dizin ağacını `run` için bir hesaba eşle
 keyflip shell-init <bash|zsh|fish>   # `cd` ile sabitlenmiş hesabı otomatik etkinleştiren shell hook'u yazdır (eval "$(keyflip shell-init zsh)")
 keyflip group [list|tag <hesap> <g…>|untag <hesap> <g>|members <g>]   # hesapları havuzlara etiketle; `next --group <g>` havuz içinde döner
 keyflip budget [status|set <hesap> --5h N --7d N|clear <hesap>]   # kullanım-% tavanları + aşım/yaklaşım uyarıları (usage cache okur)
-keyflip notify [status|set --webhook URL --events a,b,c|test|off]   # kota/switch/fleet-reply olaylarında bildirim (webhook + macOS banner)
+keyflip notify [status|set --webhook URL --events a,b,c --command YOL|test|off]   # kota/switch/fleet-reply/job-lost olaylarında bildirim (webhook, macOS banner, yerel komut)
 keyflip import-env [<dosya>] [--dry-run] [--env]   # provider endpoint'lerini .env dosyasından / ortamdan içe aktar (anahtarlar asla yazılmaz)
 keyflip log [--tail N] [--grep S] [--since ISO]   # eylem/denetim log'unu görüntüle
 keyflip run-job "<prompt>" [--group g] [--strategy best]   # ORKESTRATOR: prompt'u en boş hesapta headless çalıştır (izole)
@@ -1702,6 +1702,7 @@ keyflip run list --running              # sahip, araç, etiket, pid, grup, başl
 keyflip run status|logs|wait|stop <id>  # stop yalnız işin kayıtlı süreç grubuna sinyal yollar
 keyflip run critical enter|leave        # işin içinden ($KEYFLIP_JOB_ID): "şimdi kesme"
 keyflip run orphans-at-risk --tool claude-desktop   # salt okunur: o uygulama kapanırsa ne ölür
+keyflip run service --check             # runner hizmette mi? değilse çıkış kodu 1
 keyflip state --json                    # şu an ne oluyor (hesaplar, işler, kritik, bekleyen geçiş)
 keyflip ledger query --since 2h --kind switch
 ```
@@ -1735,6 +1736,31 @@ keyflip ledger query --since 2h --kind switch
 - Claude Code eklentisi: bu depodaki `plugin/` yerel bir marketplace'tir
   (`/plugin marketplace add <checkout>/plugin`, ardından
   `/plugin install keyflip@keyflip-local`); MCP sunucusunu ve skill'i taşır.
+- `keyflip run service` runner'ın hizmette olup olmadığını söyler ve her zaman 0
+  ile çıkar. `--check` ile, hizmette runner yoksa ya da bu doğrulanamıyorsa 1
+  ile çıkar; bir betik ya da zamanlayıcı bununla denetleyebilir.
+
+**Bir iş kaybolunca (`job-lost`).** Başlayan runner, kendinden öncekinin işlerine
+bakar. Runner yokken biten ve çıkış durumu bırakmayan işler `lost` olarak
+kapatılır; hepsi için tek bir `job-lost` bildirimi gider: kaç iş oldukları ve ilk
+beşinin kimliği, sahibi, etiketi ve kaydının kapatıldığı an. Komut, dizin ya da günlük yolu
+taşımaz. `job-lost` varsayılan olarak açıktır; `keyflip notify set --events` ile
+kendi listenizi seçtiyseniz oraya ekleyin.
+
+**Bildirim kanalı olarak komut.** `keyflip notify`, webhook ve macOS banner'ının
+yanında, açık olan her olayda sizin bir programınızı çalıştırabilir:
+
+```bash
+keyflip notify set --command /usr/local/bin/my-hook --command-arg --tag --command-arg runner
+keyflip notify test                     # ayarlı her kanala bir deneme olayı yollar
+keyflip notify set --no-command         # kaldırır (`keyflip notify off` tüm kanalları temizler)
+```
+
+Program mutlak yol olmalıdır ve en çok yedi argüman alır. Kabuk kullanılmadan
+doğrudan başlatılır; argümanlardaki hiçbir şey genişletilmez. Standart girdisinden
+tek bir JSON nesnesi okur: `{"event": …, "payload": …, "at": …}`; sırra benzeyen
+alanlar çıkarılmıştır. Eşzamansız çalışır, yani runner bu sırada işlerine devam
+eder; 5 saniye sonra öldürülür.
 
 **Geçiş kapısı.** Bir uygulamayı kapatan her keyflip geçişi önce runner'a sorar:
 Claude Desktop (`keyflip <hesap> --only app`, masaüstü ajanı, `--restart`
