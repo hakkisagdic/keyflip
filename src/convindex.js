@@ -3900,10 +3900,11 @@ async function runEmbedPhase({
   }
   // Normal builds embed newest first so active chats become searchable right away; `--embed-only`
   // works through existing pending rows oldest first.
+  const forgotten = forgottenKeysOf(ctx);
   const candidates = Object.keys(next)
     .filter((id) => {
       const entry = next[id];
-      if (!entry) return false;
+      if (!entry || isForgotten(id, forgotten)) return false;
       if (shard && !sourceInShard(id, shard)) return false;
       if (oldestFirst) {
         if (!(entry.chunks > 0)) return false;
@@ -4730,8 +4731,15 @@ async function buildRun(ctx, opts, box) {
   const discoverFn = typeof opts.discover === 'function' ? opts.discover : conversations.discover;
   const sources = discoverFn(ctx, dsOpts);
   const discoverMs = Date.now() - discoverStartedAt;
-  const meta = readMeta(ctx) || emptyMeta();
+  let meta = readMeta(ctx) || emptyMeta();
   const forgotten = forgottenKeysOf(ctx);
+  const forgets =
+    forgotten.size && !earlyStop
+      ? _convforget.finishPending(ctx, meta, { toTrash: opts.toTrash }, forgetCore())
+      : { finished: [], pending: [] };
+  if (forgets.finished.length) meta = readMeta(ctx) || emptyMeta();
+  // Not finished in this run: both rows stay as they are (hidden from every answer), so the next run can finish it.
+  const unfinishedForgets = new Set(forgets.pending.map((p) => p.id));
   // A source is looked up by its sourceKey (`path#subId` for multi-chat DBs, `path` otherwise),
   // not by a computed id: the id is assigned by the parser (Codex may take it from session_meta
   // rather than the filename), so guessing it here would miss and re-parse every file on every run.
@@ -4812,6 +4820,23 @@ async function buildRun(ctx, opts, box) {
     error: 'kept the first ' + count + ' messages; the rest are only in the raw layer',
   });
   if (modelWarning) report.warnings.push(modelWarning);
+  if (forgets.finished.length) guard.log('finished ' + forgets.finished.length + ' interrupted `conv forget`');
+  if (forgets.finished.length || forgets.pending.length) report.forgets = forgets;
+  forgets.finished.forEach((f) =>
+    f.leftOnDisk.forEach((l) =>
+      report.warnings.push({ path: l.file, app: 'conv-index', error: leftOnDiskText(l, 'a forgotten conversation') }),
+    ),
+  );
+  forgets.pending.forEach((p) =>
+    report.warnings.push({
+      path: metaPath(ctx),
+      app: 'conv-index',
+      error:
+        'an interrupted `conv forget` is not finished: ' +
+        p.error +
+        '. Until then raw text that other conversations share with it is not found; the next run tries again',
+    }),
+  );
   // FAB-2914 D1: every image decoded while a source is read is copied once into the image store,
   // so its label keeps resolving to the bytes after the source is gone.
   const imageStore = opts.imageStore === false ? null : _images.openStore(_images.storeDir(ctx.configDir));
@@ -5063,6 +5088,12 @@ async function buildRun(ctx, opts, box) {
       const srcKey = conversations.sourceKey(src);
       const prev = byKey[srcKey];
       if (prev && prev.id && isForgotten(prev.id, forgotten)) {
+        if (unfinishedForgets.has(prev.id)) {
+          claimId(prev.id, srcKey);
+          next[prev.id] = prev;
+          report.skipped++;
+          continue;
+        }
         removedIds.add(prev.id);
         pendingDeletes.push(prev.id);
         report.skipped++;
@@ -5496,6 +5527,10 @@ async function buildRun(ctx, opts, box) {
     Object.keys(meta.sources).forEach((id) => {
       if (!next[id]) {
         const s = meta.sources[id];
+        if (unfinishedForgets.has(id)) {
+          next[id] = s;
+          return;
+        }
         const sk = conversations.sourceKey(s);
         // In a full build, any row from our initial meta snapshot that was not produced by this
         // scan is removed: either its sourceKey was discovered and claimed by a newer id (e.g. an
@@ -6546,15 +6581,11 @@ async function buildRaw(ctx, a) {
     return out;
   }
   const meta = readMeta(rctx) || emptyMeta();
+  // A forgotten row that is still here belongs to a forget that could not be finished (finishPending). It stays: its
+  // chunk file holds the only copy of what other conversations share with it, and only the forget moves that over.
   const forgotten = a.forgotten || new Set();
   const removedIds = new Set();
   const next = Object.assign(Object.create(null), meta.sources);
-  for (const rid of Object.keys(next)) {
-    if (forgotten.has(keyOf(rid))) {
-      removedIds.add(rid);
-      delete next[rid];
-    }
-  }
   const byKey = new Map();
   Object.keys(a.rows || {}).forEach((id) => {
     const k = conversations.sourceKey(a.rows[id]);
@@ -6565,7 +6596,7 @@ async function buildRaw(ctx, a) {
   for (const src of a.sources || []) {
     const key = conversations.sourceKey(src);
     const row = key && byKey.get(key);
-    if (!row || !row.id) continue;
+    if (!row || !row.id || forgotten.has(keyOf(row.id))) continue;
     out.sources++;
     if (joint && joint.results.has(key)) {
       adopt.push({ src: src, row: row, key: key });
@@ -6589,7 +6620,7 @@ async function buildRaw(ctx, a) {
   const env = joint ? Object.assign(joint.env, { guard: guard }) : rawEnv(opts, guard, a.mask);
   let staged = [];
   let pendingStored = [];
-  let dirty = removedIds.size > 0;
+  let dirty = false;
   let sinceCommit = 0;
   let lastCommitMs = Date.now();
   const snapshot = () => {

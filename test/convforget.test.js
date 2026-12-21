@@ -7,7 +7,7 @@ import os from 'os';
 import path from 'path';
 import http from 'http';
 import crypto from 'crypto';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { makeCtx } from './helpers.js';
 import * as convindex from '../src/convindex.js';
@@ -1227,4 +1227,84 @@ test('FAB-5058 R3-3: a failed write before the files are in the Trash takes ever
     assert.strictEqual(trashFiles(ctx).length, 0);
     assert.strictEqual(convindex.forget(ctx, ID_A, { confirm: true }).removed, true, step.name + ': the next try works');
   }
+});
+
+// Runs a confirmed forget of ID_A in a process that dies right after the first rename whose target matches `re`.
+function crashForgetAfter(ctx, re) {
+  const script = [
+    "import fs from 'fs';",
+    "import path from 'path';",
+    'const convindex = await import(' + JSON.stringify(path.join(__dirname, '..', 'src', 'convindex.js')) + ');',
+    'const [home, configDir, id, re] = process.argv.slice(1);',
+    'const orig = fs.renameSync.bind(fs);',
+    'fs.renameSync = (a, b) => { orig(a, b); if (new RegExp(re).test(String(b))) process.exit(99); };',
+    'const ctx = { home, platform: "linux", env: {}, configDir, claudeDir: path.join(home, ".claude") };',
+    'convindex.forget(ctx, id, { confirm: true });',
+  ].join('\n');
+  const r = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', script, ctx.home, ctx.configDir, ID_A, re.source],
+    { encoding: 'utf8' },
+  );
+  assert.strictEqual(r.status, 99, 'the forget died at ' + re + ': ' + r.stderr);
+}
+
+function filesHolding(ctx, text) {
+  return walk(ctx.configDir)
+    .filter((f) => fs.readFileSync(f).includes(text))
+    .map((f) => path.relative(ctx.configDir, f));
+}
+
+test('FAB-5058 R3-2: a build after an interrupted forget finishes it and keeps the text another conversation shares', async function () {
+  for (const re of [
+    /conv-index\/forgotten\.json$/, // nothing moved over yet
+    /conv-index\/raw\/meta\.json$/, // the shared text is with B
+    /keyflip-forget-[^/]*\/main\/chunks\//, // half of the files are in the staging folder
+    /Trash\/files\/keyflip-forget-/, // the files are gone, the rows are not
+  ]) {
+    const ctx = ctxFor();
+    seedPair(ctx);
+    await convindex.build(ctx, {});
+    crashForgetAfter(ctx, re);
+    const r = await convindex.build(ctx, {});
+    const shared = await convindex.search(ctx, 'sharedquokka', { mode: 'lexical', raw: true });
+    assert.deepStrictEqual(Array.from(new Set(shared.hits.map((h) => h.id))), [ID_B], re + ' hid the text of B');
+    assert.deepStrictEqual(
+      r.forgets.finished.map((f) => f.id),
+      [ID_A],
+      String(re),
+    );
+    for (const text of [ID_A, MAIN_A, ONLY_A]) assert.deepStrictEqual(filesHolding(ctx, text), [], re + ' left ' + text);
+    assert.ok(trashFiles(ctx).some((f) => fs.readFileSync(f).includes(ONLY_A)), 'the raw text is in the Trash');
+    assert.strictEqual((await convindex.build(ctx, {})).forgets, undefined, 'the next build has nothing to finish');
+  }
+});
+
+test('FAB-5058 R3-2: a forget the build cannot finish is reported, loses nothing, and is finished by a later build', async function () {
+  const ctx = ctxFor();
+  const files = seedPair(ctx);
+  await convindex.build(ctx, {});
+  crashForgetAfter(ctx, /conv-index\/forgotten\.json$/);
+  fs.appendFileSync(files.a, lines(transcriptRows(SID_A, 'lateraccoon growth')));
+  const toTrash = () => ({ moved: false, to: null, error: 'simulated' });
+  let posted = '';
+  const post = async (url, body) => {
+    posted += JSON.stringify(body);
+    return { embeddings: body.input.map(() => [1, 0, 0, 0]) };
+  };
+  for (const pass of [1, 2]) {
+    const r = await convindex.build(ctx, { toTrash: toTrash, embed: true, post: post });
+    assert.deepStrictEqual(r.forgets.pending.map((p) => p.id), [ID_A], 'pass ' + pass);
+    assert.ok(r.warnings.some((w) => /interrupted `conv forget` is not finished: .*Trash/.test(w.error)));
+    assert.strictEqual(rawChunkLines(ctx).filter((c) => c.ih === sha(SHARED)).length, 1, 'the only copy is still there');
+    assert.deepStrictEqual(filesHolding(ctx, 'lateraccoon'), [], 'nothing new of it is read');
+    assert.strictEqual((await convindex.search(ctx, 'alpacaalpha', { mode: 'lexical' })).hits.length, 0, 'still hidden');
+  }
+  assert.ok(posted.includes(MAIN_B) && !posted.includes(MAIN_A), 'a forgotten text is not sent to the embedding endpoint');
+
+  const r = await convindex.build(ctx, {});
+  assert.deepStrictEqual(r.forgets.finished.map((f) => f.id), [ID_A]);
+  const shared = await convindex.search(ctx, 'sharedquokka', { mode: 'lexical', raw: true });
+  assert.ok(shared.hits.length && shared.hits.every((h) => h.id === ID_B));
+  assert.deepStrictEqual(filesHolding(ctx, ONLY_A), []);
 });

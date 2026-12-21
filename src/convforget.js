@@ -1122,6 +1122,15 @@ export function forget(ctx, ref, opts, core) {
   );
   if (!buildGot.ok) throw busy('CONV_FORGET_BUSY', 'build.lock', buildGot.holder);
   const buildLock = buildGot.lock;
+  try {
+    return forgetLocked(ctx, id, plan, core, rctx, opts, deadlineMs);
+  } finally {
+    if (buildLock.owned) core.releaseBuildLock(ctx, buildLock.token);
+  }
+}
+
+// The confirmed forget of one conversation, for a caller that holds build.lock: takes the other locks, then works.
+function forgetLocked(ctx, id, plan, core, rctx, opts, deadlineMs) {
   let rawToken = null;
   let imgLock = null;
   try {
@@ -1175,8 +1184,33 @@ export function forget(ctx, ref, opts, core) {
   } finally {
     if (imgLock) imgLock.release();
     if (rawToken) core.releaseRawLock(rctx, rawToken);
-    if (buildLock.owned) core.releaseBuildLock(ctx, buildLock.token);
   }
+}
+
+// A forget that was stopped half way left its key in forgotten.json and its rows in the index. Until it is finished the
+// conversation is hidden, but so is every tool output that other conversations share with it: the raw layer keeps such
+// a text once, in the file of the one that had it first. A build therefore finishes the forget before it reads
+// anything. What cannot be finished now (another lock is busy, no Trash) stays whole and is reported.
+// For a caller that holds build.lock. `mainMeta` is the main layer's meta.json, already read.
+export function finishPending(ctx, mainMeta, opts, core) {
+  const out = { finished: [], pending: [] };
+  const keys = forgottenKeysOf(core, ctx);
+  if (!keys.size) return out;
+  const rctx = core.rawCtx(ctx);
+  const ids = new Set();
+  for (const meta of [mainMeta, core.readMeta(rctx)]) {
+    for (const id of Object.keys((meta && meta.sources) || {})) if (keys.has(core.keyOf(id))) ids.add(id);
+  }
+  const once = Object.assign({}, opts, { lockWaitMs: 0 });
+  for (const id of ids) {
+    try {
+      const plan = forgetLocked(ctx, id, {}, core, rctx, once, clockOf(once)());
+      out.finished.push({ id: id, leftOnDisk: plan.leftOnDisk || [] });
+    } catch (e) {
+      out.pending.push({ id: id, error: (e && e.message) || String(e) });
+    }
+  }
+  return out;
 }
 
 function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
