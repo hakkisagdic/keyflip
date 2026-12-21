@@ -1052,6 +1052,7 @@ keyflip conv index --embed --embed-batch 8 --embed-pause-ms 500 --max-embed 300 
 keyflip conv index --schedule --interval 30        # kendini güncel tut (macOS'ta launchd, Linux'ta cron)
 keyflip conv search "database migration"          # şimdi BM25; vektörler varsa hibrit
 keyflip conv search "database migration" --account gmail   # …ve yalnızca o hesabın sohbetleri
+keyflip conv search -- git push --force           # yalın -- sonrasındaki her şey sorgudur, tireli sözcükler de
 keyflip conv context "database migration"         # yapıştırmaya hazır RAG bloğu, kaynak atıflı
 keyflip conv show a7dc93d0                        # tek sohbeti oku, gürültüsüz
 keyflip conv export --all --obsidian --out ~/Documents/Vault

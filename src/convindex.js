@@ -22,6 +22,7 @@ import path from 'path';
 import crypto from 'crypto';
 import childProcess from 'child_process';
 import { fileURLToPath } from 'url';
+import { promisify } from 'util';
 import * as conversations from './conversations.js';
 import * as _images from './convimages.js';
 import * as _convaccounts from './convaccounts.js';
@@ -43,11 +44,14 @@ import * as _gzlines from './gzlines.js';
 import * as _convforget from './convforget.js';
 import * as _ledger from './ledger.js';
 import * as _convbits from './convbits.js';
+import * as _convsummary from './convsummary.js';
 import * as _imagevec from './convimagevec.js';
 import * as _lockfile from './lockfile.js';
 import * as _lockowner from './lockowner.js';
 import { pidAlive } from './pid.js';
 
+const fsOpen = promisify(fs.open);
+const fsRead = promisify(fs.read);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -251,7 +255,12 @@ function chunksDir(ctx) {
 function vectorsDir(ctx) {
   return path.join(dirOf(ctx), 'vectors');
 }
+// The sources of the search that runs now, when it read them from a summary: that holds every key ready, and one search
+// asks for all of them (search() sets this and lets go of it).
+let keyedSources = null;
 function keyOf(id) {
+  const known = keyedSources && keyedSources[id];
+  if (known) return known.key;
   return crypto.createHash('sha1').update(String(id)).digest('hex').slice(0, 16);
 }
 function chunkPath(ctx, id) {
@@ -287,6 +296,80 @@ function readMeta(ctx) {
     /* no index yet */
   }
   return null;
+}
+
+// ---- what a search reads instead of the full files (FAB-4937) --------------------------------
+//
+// `opts._read` holds what one search has read already, so its parts (the word search, the choice of the space, the
+// vectors) share one copy of each file. `full` in it means: no summaries, the full files and a look at every vector
+// file, as --exact does (it is the measure the fast path is compared with).
+
+const NOTHING_READ = {
+  recheck: false, // look at the vector files and keep what that finds in the summary
+  unchecked: false, // the space was chosen without a look at the vector files
+};
+
+function searchReads(opts) {
+  return (opts && opts._read) || freshReads({}, { full: !!(opts && opts.exact) });
+}
+
+function freshReads(reads, how) {
+  return Object.assign(reads, { meta: new Map(), space: new Map(), chosen: undefined }, NOTHING_READ, how);
+}
+
+function searchMeta(ctx, reads) {
+  const file = metaPath(ctx);
+  if (reads.meta.has(file)) return reads.meta.get(file);
+  let meta = reads.full ? null : _convsummary.readMeta(file, SCHEMA_VERSION);
+  if (meta) {
+    if (reads.keyed) keyedSources = meta.sources;
+  } else {
+    const stamp = _convsummary.stampOf(file);
+    meta = readMeta(ctx);
+    if (reads.recheck) reads.recheck = stamp;
+    else if (meta && !(reads.full && _convsummary.isCurrent(file))) saveMetaSummary(ctx, stamp, meta, null);
+  }
+  reads.meta.set(file, meta);
+  return meta;
+}
+
+function searchSpaceVec(ctx, hash, reads) {
+  const file = spaceVecPath(ctx, hash);
+  if (reads.space.has(file)) return reads.space.get(file);
+  let doc = reads.full ? null : _convsummary.readSpace(file);
+  if (!doc) {
+    const stamp = _convsummary.stampOf(file);
+    doc = stamp ? readSpaceVec(ctx, hash) : null;
+    if (doc && !(reads.full && _convsummary.isCurrent(file))) {
+      withoutFail(() =>
+        withSpaceVecLock(ctx, hash, { timeoutMs: 0 }, function () {
+          if (_convsummary.stampOf(file) === stamp) _convsummary.writeSpace(file, stamp, hash, doc);
+        }),
+      );
+    }
+  }
+  reads.space.set(file, doc);
+  return doc;
+}
+
+// A search that had to read the full file leaves the summary for the next one: only while the file is still the one
+// it read (under the lock of its writers), so a summary never brings back what `conv forget` just removed. A busy
+// lock or a folder that cannot be written changes nothing.
+function saveMetaSummary(ctx, stamp, meta, checked) {
+  const file = metaPath(ctx);
+  withoutFail(() =>
+    withMetaLock(ctx, { timeoutMs: 0 }, function () {
+      if (stamp && _convsummary.stampOf(file) === stamp) _convsummary.writeMeta(file, stamp, meta, keyOf, checked);
+    }),
+  );
+}
+
+function withoutFail(fn) {
+  try {
+    fn();
+  } catch {
+    /* derived data: the full files answer */
+  }
 }
 
 function makeLockToken() {
@@ -550,11 +633,17 @@ function writeMeta(ctx, meta, opts) {
       meta.profanityMasked = countProfanityMasked(meta.sources);
       meta.profanityModelMasked = countProfanityModelMasked(meta.sources);
     }
-    const doWrite = () => _fsutil.atomicWriteChunks(metaPath(ctx), metaPieces(meta), 0o600);
+    const doWrite = () => writeMetaFile(ctx, meta);
     if (typeof opts.metaWriter === 'function') opts.metaWriter(metaPath(ctx), meta, doWrite);
     else doWrite();
   });
   return lockRes.acquired;
+}
+
+// meta.json and the search summary made from it, both under meta.lock.
+function writeMetaFile(ctx, meta) {
+  _fsutil.atomicWriteChunks(metaPath(ctx), metaPieces(meta), 0o600);
+  _convsummary.writeMeta(metaPath(ctx), _convsummary.stampOf(metaPath(ctx)), meta, keyOf);
 }
 
 function metaReplacer(k, v) {
@@ -634,7 +723,9 @@ function writeSpaceVec(lctx, hash, spaceInfo, updates, opts) {
         else if (val !== undefined) doc.rows[id] = val;
       });
     }
-    _fsutil.atomicWriteChunks(spaceVecPath(lctx, hash), spaceVecPieces(doc), 0o600);
+    const file = spaceVecPath(lctx, hash);
+    _fsutil.atomicWriteChunks(file, spaceVecPieces(doc), 0o600);
+    _convsummary.writeSpace(file, _convsummary.stampOf(file), hash, doc);
   });
   return lockRes.acquired;
 }
@@ -661,11 +752,14 @@ function dropSourcesVectorsAllSpaces(lctx, ids) {
     const bits = _convbits.dropSources(bitsFile(lctx, hash), ids);
     if (!bits.ok) left.push({ file: bitsFile(lctx, hash), what: 'search bits', reason: bits.detail || bits.reason });
     const doc = readSpaceVec(lctx, hash);
-    if (!doc || !doc.rows) continue;
     const drop = new Map();
     ids.forEach(function (id) {
-      if (Object.prototype.hasOwnProperty.call(doc.rows, id)) drop.set(id, null);
+      if (doc && Object.prototype.hasOwnProperty.call(doc.rows, id)) drop.set(id, null);
     });
+    // A summary of the present list without these sources names none of them; any other goes.
+    if (drop.size || !_convsummary.isCurrent(spaceVecPath(lctx, hash))) {
+      left.push(...dropSearchSummary(spaceVecPath(lctx, hash)));
+    }
     if (!drop.size) continue;
     try {
       writeSpaceVec(lctx, hash, null, drop);
@@ -674,6 +768,12 @@ function dropSourcesVectorsAllSpaces(lctx, ids) {
     }
   }
   return left;
+}
+
+// -> [] or the summary that is still on disk, in the form of dropSourcesVectorsAllSpaces()
+function dropSearchSummary(sourceFile) {
+  if (_convsummary.drop(_convsummary.fileFor(sourceFile))) return [];
+  return [{ file: _convsummary.fileFor(sourceFile), what: 'index file', reason: 'delete-failed' }];
 }
 
 // One line for a person about a file dropSourcesVectorsAllSpaces() could not clean.
@@ -1545,7 +1645,7 @@ function loadVocab(ctx) {
     /* no cache */
   }
   if (!vocab) {
-    const meta = readMeta(ctx);
+    const meta = searchMeta(ctx, searchReads(null));
     vocab = new Map();
     for (const id of meta ? Object.keys(meta.sources) : []) {
       let raw = '';
@@ -2842,6 +2942,7 @@ function forgetCore() {
     releaseRawLock: releaseRawLock,
     withMetaLock: withMetaLock,
     dropSourcesVectorsAllSpaces: dropSourcesVectorsAllSpaces,
+    dropSearchSummary: dropSearchSummary,
     encodeChunkTokens: encodeChunkTokens,
     readChunks: readChunks,
     readScanState: readScanState,
@@ -6895,9 +6996,100 @@ function inspectLayerSpaces(lctx, meta, buildSpace, opts) {
   };
 }
 
+// The two stores resolveSearchSpace() chooses between, as inspectLayerSpaces() describes them, counted from the lists
+// alone: no look at the disk for each vector file. semantic() notices when the files are not what the lists say and
+// asks again with `reads.full`; what that look found is kept in the summary (`checked`), so it happens once.
+// Null: a case this does not know, inspect the layer.
+function listedSpaces(ctx, meta, build, reads) {
+  const emb = meta.embedding && meta.embedding.space ? meta.embedding : null;
+  const ids = Object.keys(meta.sources);
+  const buildFile = spaceVecPath(ctx, build.hash);
+  const hasBuildFile = fs.existsSync(buildFile);
+  const doc = hasBuildFile ? searchSpaceVec(ctx, build.hash, reads) : null;
+  if (!emb && (!doc || ids.some((id) => meta.sources[id].vec))) return null;
+  const seen = (meta.summary && meta.summary.checked) || null;
+  const checked = seen && seen.build === build.hash && seen.vecStamp === _convsummary.stampOf(buildFile) ? seen : null;
+  reads.unchecked = !checked;
+  let legacy = null;
+  if (emb) {
+    const isBuild = emb.space === build.hash && !hasBuildFile;
+    let n = { chunks: 0, dims: 0 };
+    if (checked) n = checked.legacy;
+    else {
+      for (const id of ids) {
+        const v = meta.sources[id].vec;
+        if (!v || v.space !== emb.space || !v.dim || !v.count) continue;
+        n.chunks += v.count;
+        if (!n.dims) n.dims = v.dim;
+      }
+    }
+    const url = resolveLegacySpaceUrl(emb, isBuild ? build : null);
+    legacy = {
+      space: emb.space,
+      url: url,
+      model: emb.model || (isBuild ? build.model : null),
+      host: emb.host || hostOfUrl(url),
+      remote: typeof emb.remote === 'boolean' ? emb.remote : !isLoopback(url),
+      dims: n.dims || emb.dims || (isBuild ? build.dims : 0) || null,
+      requestedDims: emb.dims || (isBuild ? build.dims : 0) || 0,
+      embeddedChunks: n.chunks,
+      isLegacy: true,
+    };
+  }
+  let n = { chunks: 0, dims: 0 };
+  if (checked) n = checked.space;
+  else if (doc) {
+    for (const id of ids) {
+      const r = doc.rows[id];
+      if (!r || !r.dim || !r.count) continue;
+      const sum = _convsummary.rowSum(r);
+      if (!sum || sum !== _convsummary.rowSum(meta.sources[id])) continue;
+      n.chunks += r.count;
+      if (!n.dims) n.dims = r.dim;
+    }
+  }
+  const url = (doc && doc.url) || build.url;
+  return {
+    legacy: legacy,
+    build: {
+      space: build.hash,
+      url: url,
+      model: (doc && doc.model) || build.model,
+      host: doc ? doc.host || hostOfUrl(url) : build.host,
+      remote: doc ? (typeof doc.remote === 'boolean' ? doc.remote : !isLoopback(url)) : build.remote,
+      dims: n.dims || (doc && doc.dims) || build.dims || null,
+      requestedDims: (doc && doc.dims) || build.dims || 0,
+      embeddedChunks: n.chunks,
+      isLegacy: false,
+    },
+  };
+}
+
+// The look at every vector file, for a search. It comes after a search that found files missing, and its counts go
+// into the summary.
+function inspectedForSearch(ctx, meta, build, reads) {
+  const insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+  const count = (e) => ({ chunks: (e && e.embeddedChunks) || 0, dims: (e && e.vectorBytes && e.dims) || 0 });
+  if (reads.recheck) {
+    saveMetaSummary(ctx, reads.recheck, meta, {
+      build: build.hash,
+      vecStamp: _convsummary.stampOf(spaceVecPath(ctx, build.hash)),
+      legacy: count(insp.legacy),
+      space: count(insp.build),
+    });
+  }
+  return insp;
+}
+
+// Without `opts._read` this looks at the vector files on disk (`conv status`, the builds); a search passes it.
 function resolveSearchSpace(ctx, opts) {
   opts = opts || {};
-  const meta = readMeta(ctx);
+  const reads = opts._read || null;
+  let meta = reads ? searchMeta(ctx, reads) : readMeta(ctx);
+  // An index of before meta.embedding describes its space in the vector rows, more fully than a summary keeps them.
+  if (meta && meta.summary && !(meta.embedding && meta.embedding.space) && legacySpaceHashOf(ctx, meta)) {
+    meta = readMeta(ctx);
+  }
   const build = buildSpaceOf(ctx, opts);
   const policy = opts.searchSpace || cfgGet(ctx, 'conv.searchSpace', 'auto');
   if (!meta) {
@@ -6944,7 +7136,13 @@ function resolveSearchSpace(ctx, opts) {
     }
     insp = { legacy: leg, build: null };
   } else {
-    insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+    insp = reads && !reads.full ? listedSpaces(ctx, meta, build, reads) : null;
+    if (!insp) {
+      const whole = (meta.summary && readMeta(ctx)) || meta;
+      insp = reads
+        ? inspectedForSearch(ctx, whole, build, reads)
+        : inspectLayerSpaces(ctx, whole, build, { layer: 'main', includeBytes: false });
+    }
   }
   const leg = insp.legacy;
   const bld = insp.build;
@@ -8570,7 +8768,7 @@ async function rescrub(ctx, opts) {
           }
           if (diskMeta && metaDirty) {
             diskMeta.stats = countStats(diskMeta.sources);
-            const doWrite = () => _fsutil.atomicWriteChunks(metaPath(layerCtx), metaPieces(diskMeta), 0o600);
+            const doWrite = () => writeMetaFile(layerCtx, diskMeta);
             if (metaWriter) metaWriter(metaPath(layerCtx), diskMeta, doWrite);
             else doWrite();
           }
@@ -9181,6 +9379,10 @@ function scanTokens(ctx, meta, keys, qhash) {
   let totalLen = 0;
   let totalDocs = 0;
   const wanted = new Set(qhash.values());
+  // Which low halves of a hash can be a query term at all. One byte looked up here answers for all but a few of the
+  // tens of millions of records of a large index, and only those few reach the Map.
+  const maybe = new Uint8Array(65536);
+  for (const h of qhash.keys()) maybe[h & 0xffff] = 1;
   // A source without a token sidecar (older index, torn file) is still searchable: tokenize
   // its text directly. Same tokenizer, same result — just slower.
   const textFallback = function (id) {
@@ -9217,10 +9419,6 @@ function scanTokens(ctx, meta, keys, qhash) {
     let off = 0;
     let n = 0;
     let ok = true;
-    // The bytes are read with Buffer.readUInt32LE on purpose: a Uint16Array view over the same
-    // bytes was measured and is only ~6% faster on this loop, because the cost is the ~13
-    // million Map lookups, not the reads — and the view has to mask every uint32 back to
-    // unsigned, which is easy to get wrong.
     while (off + 6 <= buf.length) {
       const len = buf.readUInt32LE(off);
       const count = buf.readUInt16LE(off + 4);
@@ -9232,6 +9430,7 @@ function scanTokens(ctx, meta, keys, qhash) {
       localLen += len;
       let hit = null;
       for (let p = off + 6; p < end; p += 6) {
+        if (maybe[buf[p] | (buf[p + 1] << 8)] === 0) continue;
         const term = qhash.get(buf.readUInt32LE(p));
         if (term !== undefined) (hit || (hit = [])).push([term, buf.readUInt16LE(p + 4)]);
       }
@@ -9253,7 +9452,7 @@ function scanTokens(ctx, meta, keys, qhash) {
 function lexical(ctx, query, opts) {
   opts = opts || {};
   ensureTokenVersion(ctx);
-  const meta = readMeta(ctx);
+  const meta = searchMeta(ctx, searchReads(opts));
   const qterms = _bm25.tokenize(query);
   if (!meta) return { ok: false, reason: 'no-index', hits: [] };
   if (!qterms.length) return { ok: true, hits: [], scanned: 0 };
@@ -9493,6 +9692,18 @@ function spaceRowsOf(ctx, chosen, isRaw, inLegacy) {
   return rows;
 }
 
+// Do the vectors of this row belong to the present chunks? Two rows of which one keeps no chunk hashes are not compared.
+function sameHashes(row, src) {
+  if (Array.isArray(row.chunkHashes) && Array.isArray(src.chunkHashes)) {
+    return (
+      row.chunkHashes.length === src.chunkHashes.length && row.chunkHashes.every((h, i) => h === src.chunkHashes[i])
+    );
+  }
+  const a = _convsummary.rowSum(row);
+  const b = _convsummary.rowSum(src);
+  return !a || !b || a === b;
+}
+
 function sourceRowOk(meta, id, isRaw, inLegacy, spRows) {
   const src = meta.sources[id];
   if (!src) return null;
@@ -9503,11 +9714,7 @@ function sourceRowOk(meta, id, isRaw, inLegacy, spRows) {
   }
   const r = spRows && spRows[id];
   if (!r || !r.dim || !r.count) return null;
-  if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(src.chunkHashes)) {
-    const same =
-      r.chunkHashes.length === src.chunkHashes.length && r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
-    if (!same) return null;
-  }
+  if (!isRaw && !sameHashes(r, src)) return null;
   return r;
 }
 
@@ -9529,7 +9736,8 @@ function chunkHashesOf(meta, id, row) {
 // entry's validity. This reads meta and the space rows only, never a vector file.
 function presentOf(meta, keys, isRaw, inLegacy, spRows, chosenHash) {
   const out = [];
-  for (const id of keys) {
+  for (let place = 0; place < keys.length; place++) {
+    const id = keys[place];
     const row = presentRowOf(meta, id, isRaw, inLegacy, spRows, chosenHash);
     if (!row) continue;
     out.push({
@@ -9537,12 +9745,23 @@ function presentOf(meta, keys, isRaw, inLegacy, spRows, chosenHash) {
       dim: row.dim,
       count: row.count,
       chunkHashes: chunkHashesOf(meta, id, row),
+      sig: sigInSummary(meta.sources[id], row),
+      place: place, // in the order of the search list, which decides between equal scores
     });
   }
   return out;
 }
 
+// The sig a summary holds ready; undefined: make it from the hashes; null: the hashes are known only to a file this
+// search did not read, so the source counts as changed and is scanned exactly.
+function sigInSummary(src, row) {
+  if (row.sig) return row.sig;
+  if (Array.isArray(row.chunkHashes) || Array.isArray(src.chunkHashes)) return undefined;
+  return row.hashesSum || src.hashesSum ? null : undefined;
+}
+
 function presentSig(entry, chosenHash) {
+  if (entry.sig !== undefined) return entry.sig;
   return _convbits.sigOf({
     spaceHash: chosenHash,
     dim: entry.dim,
@@ -9634,12 +9853,7 @@ function scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, wan
     } else {
       const r = spRows[id];
       if (!r || !r.dim || !r.count) continue;
-      if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(src.chunkHashes)) {
-        const same =
-          r.chunkHashes.length === src.chunkHashes.length &&
-          r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
-        if (!same) continue;
-      }
+      if (!isRaw && !sameHashes(r, src)) continue;
       vecs = loadSpaceVectors(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
       dim = r.dim;
       count = r.count;
@@ -9701,43 +9915,59 @@ function vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows) {
   };
 }
 
-async function readRowVectors(spec, rowList) {
-  const bpe = spec.dtype === 'f16' ? 2 : 4;
-  const rowBytes = spec.dim * bpe;
+// The wanted rows of one source, one read each. A missing file, a short row or a read error leaves rows out, like a
+// missing vector file in the full scan.
+function rowPlan(spec, rowList) {
+  const size = spec.dim * (spec.dtype === 'f16' ? 2 : 4);
+  return rowList.filter((row) => row >= 0 && row < spec.count).map((row) => ({ row: row, at: row * size, size: size }));
+}
+
+function rowOf(spec, ab) {
+  return spec.dtype === 'f16' ? decodeF16(Buffer.from(ab)) : new Float32Array(ab);
+}
+
+function readRowsSync(spec, rowList) {
   const out = new Map();
-  let fh;
+  let fd = null;
   try {
-    fh = await fs.promises.open(spec.file, 'r');
-  } catch {
-    return out;
-  }
-  try {
-    for (const row of rowList) {
-      if (row < 0 || row >= spec.count) continue;
-      const ab = new ArrayBuffer(rowBytes);
-      const buf = Buffer.from(ab);
-      let got = 0;
-      while (got < rowBytes) {
-        const r = await fh.read(buf, got, rowBytes - got, row * rowBytes + got);
-        if (!r.bytesRead) break;
-        got += r.bytesRead;
-      }
-      if (got < rowBytes) continue;
-      out.set(row, spec.dtype === 'f16' ? decodeF16(buf) : new Float32Array(ab));
+    fd = fs.openSync(spec.file, 'r');
+    for (const p of rowPlan(spec, rowList)) {
+      const ab = new ArrayBuffer(p.size);
+      if (fs.readSync(fd, new Uint8Array(ab), 0, p.size, p.at) === p.size) out.set(p.row, rowOf(spec, ab));
     }
   } catch {
-    /* a read error skips the rest of this source, like a missing vector file in the full scan */
+    /* the rest of this source is left out */
   } finally {
-    try {
-      await fh.close();
-    } catch {
-      /* ignore */
-    }
+    if (fd !== null) fs.closeSync(fd);
   }
   return out;
 }
 
-async function loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows) {
+async function readRowsAsync(spec, rowList) {
+  const out = new Map();
+  let fd = null;
+  try {
+    fd = await fsOpen(spec.file, 'r');
+    for (const p of rowPlan(spec, rowList)) {
+      const ab = new ArrayBuffer(p.size);
+      const got = await fsRead(fd, new Uint8Array(ab), 0, p.size, p.at);
+      if (got.bytesRead === p.size) out.set(p.row, rowOf(spec, ab));
+    }
+  } catch {
+    /* the rest of this source is left out */
+  } finally {
+    if (fd !== null) fs.close(fd, () => {});
+  }
+  return out;
+}
+
+const ROWS_SYNC_MS = 100;
+const ROWS_AT_ONCE = 32;
+
+// A few thousand rows from nearly as many files. When the files are in memory, one plain read after the other is ten
+// times faster than handing each to the thread pool; when they come from a slow disk, the pool reads several at once.
+// So: plain reads for a tenth of a second, and the pool for whatever is left then.
+async function loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows, syncMs) {
   const grouped = new Map();
   for (const c of cands) {
     let list = grouped.get(c.id);
@@ -9749,28 +9979,33 @@ async function loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, s
   }
   const ids = Array.from(grouped.keys());
   const results = new Map();
+  const specOf = (id) => vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows);
+  const keep = function (id, spec, rows) {
+    if (rows.size) results.set(id, { dim: spec.dim, rows: rows });
+  };
   let next = 0;
+  const until = performance.now() + (syncMs === undefined ? ROWS_SYNC_MS : syncMs);
+  while (next < ids.length && performance.now() < until) {
+    const id = ids[next++];
+    const spec = specOf(id);
+    if (spec) keep(id, spec, readRowsSync(spec, grouped.get(id)));
+  }
   async function worker() {
-    for (;;) {
-      const k = next++;
-      if (k >= ids.length) return;
-      const id = ids[k];
-      const spec = vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows);
-      if (!spec) continue;
-      const rows = await readRowVectors(spec, grouped.get(id));
-      if (rows.size) results.set(id, { dim: spec.dim, rows: rows });
+    while (next < ids.length) {
+      const id = ids[next++];
+      const spec = specOf(id);
+      if (spec) keep(id, spec, await readRowsAsync(spec, grouped.get(id)));
     }
   }
-  const workers = Math.max(1, Math.min(8, ids.length));
   const running = [];
-  for (let k = 0; k < workers; k++) running.push(worker());
+  for (let k = Math.min(ROWS_AT_ONCE, ids.length - next); k > 0; k--) running.push(worker());
   await Promise.all(running);
   return results;
 }
 
-async function scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want) {
+async function scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want, syncMs) {
   const t0 = Date.now();
-  const loaded = await loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows);
+  const loaded = await loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows, syncMs);
   const scored = [];
   const covered = new Set();
   const unreadIds = new Set();
@@ -9854,21 +10089,22 @@ async function semantic(ctx, query, opts) {
     lastT = t;
     return dt;
   }
-  const meta = readMeta(ctx);
+  const reads = searchReads(opts);
+  const meta = searchMeta(ctx, reads);
   if (!meta) return { ok: false, reason: 'no-index', hits: [] };
   const metaMs = tick();
-  const chosen = (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
+  if (reads.chosen === undefined) reads.chosen = resolveSearchSpace(ctx, Object.assign({}, opts, { _read: reads }));
+  const chosen = reads.chosen;
   if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
   const isRaw = meta.layer === 'raw';
   const keys = activeSources(ctx, meta, opts);
-  const placeOf = new Map();
-  keys.forEach((id, i) => placeOf.set(id, i));
   const legHash = legacySpaceHashOf(ctx, meta);
   const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(ctx, chosen.hash));
-  const spaceDoc = inLegacy ? null : readSpaceVec(ctx, chosen.hash);
+  const spaceDoc = inLegacy ? null : searchSpaceVec(ctx, chosen.hash, reads);
   const spJournal = !inLegacy && isRaw ? readRawJournal(ctx, chosen.hash) : null;
-  const spRows = !inLegacy ? Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {}) : null;
-  if (spJournal) {
+  let spRows = inLegacy ? null : (spaceDoc && spaceDoc.rows) || Object.create(null);
+  if (spJournal && spJournal.size) {
+    spRows = Object.assign(Object.create(null), spRows); // the shared copy stays as the file has it
     spJournal.forEach((v, id) => {
       if (v) spRows[id] = v;
       else delete spRows[id];
@@ -9893,14 +10129,12 @@ async function semantic(ctx, query, opts) {
   if (!opts.exact && !opts.fullScan) {
     bits = bitsOf(ctx, chosen, isRaw);
     if (bits) {
-      const byId = new Map();
-      for (const s of bits.sources) byId.set(s.id, s);
       validIds = [];
       invalid = [];
       for (const p of present) {
-        const e = byId.get(p.id);
+        const e = bits.byId.get(p.id);
         if (e && e.count === p.count && e.sig === presentSig(p, chosen.hash)) {
-          validIds.push({ id: p.id, place: placeOf.get(p.id) });
+          validIds.push({ id: p.id, place: p.place });
           validVectors += p.count;
         } else {
           invalid.push(p);
@@ -9954,6 +10188,7 @@ async function semantic(ctx, query, opts) {
   let scanned = 0;
   let scan = 'full';
   let rowsMs = 0;
+  let missing = false; // more than 1% of the listed vectors cannot be read
   if (bits) {
     const select = typeof opts._selectBits === 'function' ? opts._selectBits : _convbits.select; // a test's own ranking
     const cands = select(bits, qv, validIds, bitsWantOf(ctx, totalVectors));
@@ -9961,9 +10196,21 @@ async function semantic(ctx, query, opts) {
     let unreadSources = 0;
     let fallback = false;
     if (cands.length) {
-      const ex = await scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want);
+      const ex = await scoreCandidates(
+        ctx,
+        meta,
+        chosen,
+        cands,
+        qv,
+        isRaw,
+        inLegacy,
+        spRows,
+        want,
+        opts._rowsSyncMs, // a test's own limit
+      );
       if (ex.unread / cands.length > 0.01) {
         fallback = true;
+        missing = true;
       } else {
         scored = ex.scored;
         unreadSources = ex.unreadSources;
@@ -9978,7 +10225,7 @@ async function semantic(ctx, query, opts) {
         const inv = scoreFullScan(
           ctx,
           meta,
-          invalid.map((p) => ({ id: p.id, place: placeOf.get(p.id) })),
+          invalid.map((p) => ({ id: p.id, place: p.place })),
           chosen,
           qv,
           inLegacy,
@@ -10005,12 +10252,18 @@ async function semantic(ctx, query, opts) {
   }
   if (!scored) {
     const full = scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, want);
+    if (present.length - full.covered > present.length / 100) missing = true;
     scored = full.scored;
     covered = full.covered;
     observedDim = full.observedDim;
     scanned = full.scanned;
     scan = 'full';
     rowsMs += tick();
+  }
+  // The space was chosen from the lists. When the vectors they name are not on disk, look at the files and choose again.
+  if (missing && !isRaw && reads.unchecked) {
+    freshReads(reads, { full: true, recheck: true });
+    return semantic(ctx, query, Object.assign({}, opts, { _read: reads }));
   }
   const needlesForQuery = needles(_bm25.tokenize(query), query);
   const chunkCache = new Map();
@@ -10169,9 +10422,15 @@ async function search(ctx, query, opts) {
   opts = opts || {};
   const mode = opts.mode || (opts.semantic ? 'semantic' : 'lexical');
   const maskMap = opts._maskMap instanceof Map ? opts._maskMap : new Map();
-  const iopts = Object.assign({}, opts, { _maskMap: maskMap });
+  const iopts = Object.assign({}, opts, { _maskMap: maskMap, _read: searchReads(opts) });
   if (iopts.hasImage) return searchImages(ctx, query, iopts, mode);
-  const r = iopts.raw ? await searchLayers(ctx, query, iopts, mode) : await searchMode(ctx, query, iopts, mode);
+  iopts._read.keyed = true;
+  let r;
+  try {
+    r = iopts.raw ? await searchLayers(ctx, query, iopts, mode) : await searchMode(ctx, query, iopts, mode);
+  } finally {
+    keyedSources = null;
+  }
   if (!r || !r.hits) return r;
   if (iopts.account) {
     // activeSources() already narrows candidate sources to opts.account so the page fills up to
@@ -10196,16 +10455,16 @@ async function rawRanking(rctx, query, opts, mode) {
 // and every hit names its layer. A conversation may appear once per layer.
 async function searchLayers(ctx, query, opts, mode) {
   const page = opts.limit || 10;
-  const resolved = mode === 'lexical' ? null : (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
+  const reads = opts._read;
+  if (mode !== 'lexical') reads.chosen = resolveSearchSpace(ctx, opts); // the main layer's choice holds for the raw one
   const wide = Object.assign({}, opts, {
     raw: false,
     account: null,
     limit: Math.max(page, 50),
-    ...(resolved ? { _resolvedSpace: resolved } : {}),
   });
   const main = await searchMode(ctx, query, Object.assign({}, wide, { _layer: 'main' }), mode);
   const rctx = rawCtx(ctx);
-  const raw = readMeta(rctx)
+  const raw = searchMeta(rctx, reads)
     ? await rawRanking(rctx, query, Object.assign({}, wide, { _layer: 'raw' }), mode)
     : { ok: true, hits: [], scanned: 0, reason: 'no-raw-layer' };
   if (!main.ok && main.reason !== 'no-index') return main;
@@ -10322,7 +10581,7 @@ function expandHit(ctx, hit, opts) {
   // A raw-layer hit reads the raw layer, and its neighbours only within the same item (FAB-2914 D2).
   const raw = hit.layer === 'raw';
   const lctx = raw ? rawCtx(ctx) : ctx;
-  const meta = readMeta(lctx);
+  const meta = opts && opts._read ? searchMeta(lctx, opts._read) : readMeta(lctx);
   if (!meta || !meta.sources[hit.id]) return null;
   const chunks = readChunks(chunkPath(lctx, hit.id));
   const span = Math.max(0, Number(opts && opts.expand) || 0);
@@ -10376,8 +10635,9 @@ function contextPack(ctx, query, hits, opts) {
   ];
   let used = lines.join('\n').length;
   let n = 0;
+  const reads = searchReads(null); // one copy of the index list for all hits
   for (const hit of hits) {
-    const ex = expandHit(ctx, hit, { expand: expand, stats: stats });
+    const ex = expandHit(ctx, hit, { expand: expand, stats: stats, _read: reads });
     if (!ex) continue;
     const s = ex.source;
     const appLabel = s.app + (s.surface === 'subagent' ? ' (subagent)' : '');

@@ -176,6 +176,7 @@ import * as _checkpoint from './checkpoint.js';
 import * as _handoffmod from './handoff.js';
 import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
+import * as _convquery from './convquery.js';
 import * as _convforget from './convforget.js';
 import { embedUrlFailureText } from './embedlink.js';
 import * as _convaccounts from './convaccounts.js';
@@ -10659,6 +10660,7 @@ async function cmdRecall(ctx, rest) {
 const CONV_USAGE = [
   'usage: keyflip conv [list] [--app claude,codex,kiro,…] [--since 7d] [--cwd <dir>] [--search T] [--account <name>] [--no-subagents] [--limit N] [--json]',
   '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw] [--images]',
+  '                                     a query that starts with a dash, or holds the name of an option, goes after a bare --: conv search -- --raw layer',
   '                                     --images finds pictures by a phrase via their Qwen3-VL vectors (needs `conv index --embed-images`)',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
@@ -11907,13 +11909,20 @@ function cmdConvVerify(ctx, args, f) {
 }
 
 async function cmdConv(ctx, rest) {
-  if (rest.indexOf('--help') !== -1 || rest.indexOf('-h') !== -1 || rest[0] === 'help') {
+  const own = ownArgs(rest); // after a bare `--` comes the text of a search
+  if (own.indexOf('--help') !== -1 || own.indexOf('-h') !== -1 || rest[0] === 'help') {
     return print(CONV_USAGE);
   }
   if (rest[0] === 'writes' || rest[0] === 'file') return cmdConvWrites(ctx, rest);
   const first = rest[0];
   const sub = CONV_SUBS.indexOf(first) !== -1 ? first : 'list';
-  const args = CONV_SUBS.indexOf(first) !== -1 ? rest.slice(1) : rest;
+  let args = CONV_SUBS.indexOf(first) !== -1 ? rest.slice(1) : rest;
+  let query = '';
+  if (sub === 'search' || sub === 'context') {
+    const asked = _convquery.splitQuery(args, CONV_VALUE_FLAGS);
+    args = asked.options;
+    query = asked.query;
+  }
   const f = convFilter(args);
   if (f.error) return fail(f.error);
   const limit = convInt(args, '--limit', sub === 'search' ? 10 : 20, 1, 500);
@@ -12826,7 +12835,6 @@ async function cmdConv(ctx, rest) {
   }
 
   if (sub === 'search' || sub === 'context') {
-    const query = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!query) return fail(CONV_USAGE);
     const mode = convMode(args) || 'hybrid';
     if (sub === 'search' && args.indexOf('--images') !== -1) {

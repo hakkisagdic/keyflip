@@ -402,13 +402,20 @@ function imgVecOf(hash) {
 }
 
 function snapshotDir(root) {
+  // A search summary (FAB-4937) is made again from meta.json whenever it is missing or old, so a stop may leave the
+  // tree without one. What it must never do is name a forgotten conversation: summariesNaming().
   return walk(root)
+    .filter((f) => path.basename(f) !== 'search-summary.json')
     .sort()
     .map((f) => {
       const rel = path.relative(root, f);
       const h = crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
       return rel + ':' + h;
     });
+}
+
+function summariesNaming(root, id) {
+  return walk(root).filter((f) => f.includes('search-summary.json') && fs.readFileSync(f).includes(id));
 }
 
 function copyTree(src, dst) {
@@ -804,6 +811,9 @@ test('FAB-5058 R2-K3: stopping after every write and rename of forget hides A im
   assert.ok(ops.length >= 10, 'expected >= 10 write/rename ops, got ' + ops.length);
   const forgottenOpIdx = ops.findIndex((o) => o.kind === 'rename' && o.p.endsWith('forgotten.json'));
   assert.ok(forgottenOpIdx >= 0, 'forgotten.json rename op must exist');
+  // The last rename of a meta.json ends the forget; only the search summary made from it comes after.
+  const lastMetaStep = ops.findLastIndex((o) => o.kind === 'rename' && path.basename(o.p) === 'meta.json') + 1;
+  assert.ok(ops.slice(lastMetaStep).every((o) => o.p.includes('search-summary.json')));
 
   for (let k = 1; k <= ops.length; k++) {
     const kHome = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r2k3-s' + k + '-'));
@@ -828,7 +838,7 @@ test('FAB-5058 R2-K3: stopping after every write and rename of forget hides A im
       );
     }
 
-    if (k < ops.length) {
+    if (k < lastMetaStep) {
       const r2 = convindex.forget(kCtx, ID_A, { confirm: true });
       assert.strictEqual(r2.removed, true, 'second forget after step ' + k + ' must converge');
       assert.deepStrictEqual(
@@ -837,20 +847,21 @@ test('FAB-5058 R2-K3: stopping after every write and rename of forget hides A im
         'step ' + k + ' (' + ops[k - 1].kind + ' ' + path.basename(ops[k - 1].p) + ') did not converge to undisturbed tree',
       );
     } else {
-      // After the very last op (final meta.json rename), the forget already completed cleanly;
+      // After the final meta.json rename, the forget already completed cleanly;
       // only the dead process's lock files remain (taken over on the next lock claim).
       assert.throws(
         () => convindex.forget(kCtx, ID_A, { confirm: true }),
         (e) => e && e.code === 'CONV_NOT_FOUND',
         'second forget after final step ' + k + ' sees conversation already gone',
       );
-      const noLocks = (snap) => snap.filter((entry) => !/\.lock:/.test(entry));
+      const noLocks = (snap) => snap.filter((entry) => !/\.lock:|search-summary\.json\.tmp-/.test(entry));
       assert.deepStrictEqual(
         noLocks(snapshotDir(kCtx.configDir)),
         noLocks(refSnap),
         'step ' + k + ' (' + ops[k - 1].kind + ' ' + path.basename(ops[k - 1].p) + ') did not converge to undisturbed tree',
       );
     }
+    assert.deepStrictEqual(summariesNaming(kCtx.configDir, ID_A), [], 'step ' + k + ' left A in a search summary');
     assert.ok(
       (await convindex.search(kCtx, 'sharedquokka', { mode: 'lexical', raw: true })).hits.some((h) => h.id === ID_B),
       'step ' + k + ' lost shared raw text for B',
