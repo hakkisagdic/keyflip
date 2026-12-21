@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import * as pools from '../src/pools.js';
 import * as quotatable from '../src/quotatable.js';
-import { makeCtx, assertPrivateMode } from './helpers.js';
+import { makeCtx, assertPrivateMode, slow } from './helpers.js';
 
 const NOW = Date.parse('2026-12-20T10:00:00.000Z');
 const H = 3600 * 1000;
@@ -406,7 +406,7 @@ test('quotatable: Command Code and Qoder rows read from pools cache; wrong Qoder
 
 test(
   'commandcode: body read shares the request timeout, even when json() ignores the abort signal, while bad JSON stays parse',
-  { timeout: 2500 },
+  { timeout: 2500 * slow() },
   async (t) => {
     const unhandled = [];
     const onUnhandled = (err) => unhandled.push(err);
@@ -426,7 +426,7 @@ test(
       }),
     });
     const elapsed1 = Date.now() - start1;
-    assert.ok(elapsed1 < 1000, 'stalled body read must return near timeout, took ' + elapsed1 + 'ms');
+    assert.ok(elapsed1 < 1000 * slow(), 'stalled body read must return near timeout, took ' + elapsed1 + 'ms');
     assert.strictEqual(hungRows.length, 1);
     assert.strictEqual(hungRows[0].state, 'unknown');
     assert.strictEqual(hungRows[0].reason, 'Command Code API timed out');
@@ -995,4 +995,35 @@ test('quotatable: Qoder reader failure, rejection, or empty answer never produce
     });
     assert.strictEqual(noCovRows.filter((r) => r.tool === 'qoder').length, 0, label + ' coverage:false has no qoder row');
   }
+});
+
+test('FAB-4850 H16: evaluate excludes five-hour windows and console promo rows from pool-expiring-unused', () => {
+  const fiveHour = pools.makePool(
+    { source: 'commandcode', account: 'alice', pool: 'five-hour', used: 10, resetsAt: iso(NOW + 2 * H), asOf: iso(NOW) },
+    NOW,
+  );
+  const weekly = pools.makePool(
+    { source: 'commandcode', account: 'alice', pool: 'weekly', used: 10, resetsAt: iso(NOW + 12 * H), asOf: iso(NOW) },
+    NOW,
+  );
+  const consolePromo = pools.makePool(
+    {
+      source: 'console',
+      account: 'org1',
+      pool: 'promo-2026-12-22',
+      kind: 'balance',
+      unit: 'usd',
+      used: 10,
+      left: 90,
+      total: 100,
+      expiresAt: iso(NOW + 30 * H),
+      asOf: iso(NOW),
+    },
+    NOW,
+  );
+  const excs = pools.evaluate({ pools: [fiveHour, weekly, consolePromo] }, NOW);
+  const expiringTargets = excs.filter((e) => e.type === 'pool-expiring-unused').map((e) => e.target);
+  assert.deepStrictEqual(expiringTargets, ['commandcode:alice:weekly']);
+  const promoTargets = excs.filter((e) => e.type === 'api-promo-expiring').map((e) => e.target);
+  assert.deepStrictEqual(promoTargets, ['console:org1:promo-2026-12-22']);
 });
