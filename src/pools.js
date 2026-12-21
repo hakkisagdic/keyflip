@@ -1500,7 +1500,7 @@ function readCommandCodeCache(ctx, authSig) {
   if (!Number.isFinite(readAtMs) || !Array.isArray(d.rows) || !d.rows.length || !d.rows.every(isRecordedRow)) {
     return null;
   }
-  if (typeof d.authSig === 'string' && d.authSig && authSig && d.authSig !== authSig) {
+  if (typeof authSig !== 'string' || !authSig || typeof d.authSig !== 'string' || !d.authSig || d.authSig !== authSig) {
     return null;
   }
   return { readAtMs: readAtMs, rows: d.rows };
@@ -1570,53 +1570,80 @@ function unknownCommandCodeRow(account, nowMs, reason) {
 async function fetchCommandCodeJson(fetchFn, apiKey, routePath, timeoutMs, ctx, emails) {
   const url = COMMANDCODE_API_HOST + routePath;
   const controller = new AbortController();
+  const TIMEOUT_SENTINEL = Symbol('timeout');
   let timedOut = false;
+  let onTimeout;
+  const timeoutPromise = new Promise(function (resolve) {
+    onTimeout = resolve;
+  });
   const timer = setTimeout(function () {
     timedOut = true;
     controller.abort();
+    onTimeout(TIMEOUT_SENTINEL);
   }, timeoutMs);
-  let res;
   try {
-    res = await fetchFn(url, {
-      method: 'GET',
-      headers: {
-        Authorization: 'Bearer ' + apiKey,
-        Accept: 'application/json',
-      },
-      signal: controller.signal,
-    });
-  } catch (e) {
-    clearTimeout(timer);
-    if (timedOut || (e && (e.name === 'AbortError' || e.code === 'ABORT_ERR'))) {
+    let res;
+    try {
+      res = await Promise.race([
+        Promise.resolve().then(function () {
+          return fetchFn(url, {
+            method: 'GET',
+            headers: {
+              Authorization: 'Bearer ' + apiKey,
+              Accept: 'application/json',
+            },
+            signal: controller.signal,
+          });
+        }),
+        timeoutPromise,
+      ]);
+    } catch (e) {
+      if (timedOut || (e && (e.name === 'AbortError' || e.code === 'ABORT_ERR'))) {
+        return { ok: false, kind: 'timeout', reason: 'Command Code API timed out' };
+      }
+      const detail = scrubCommandCodeText(e && e.message ? e.message : e, ctx, apiKey, emails);
+      return {
+        ok: false,
+        kind: 'network',
+        reason: detail ? 'Command Code API unreachable: ' + detail : 'Command Code API unreachable',
+      };
+    }
+    if (res === TIMEOUT_SENTINEL || timedOut) {
       return { ok: false, kind: 'timeout', reason: 'Command Code API timed out' };
     }
-    const detail = scrubCommandCodeText(e && e.message ? e.message : e, ctx, apiKey, emails);
-    return {
-      ok: false,
-      kind: 'network',
-      reason: detail ? 'Command Code API unreachable: ' + detail : 'Command Code API unreachable',
-    };
+    if (!res || typeof res.status !== 'number') {
+      return { ok: false, kind: 'network', reason: 'Command Code API returned no response' };
+    }
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, kind: 'auth', status: res.status };
+    }
+    if (!res.ok) {
+      return { ok: false, kind: 'http', status: res.status, reason: 'Command Code API HTTP ' + res.status };
+    }
+    let data;
+    try {
+      data = await Promise.race([
+        Promise.resolve().then(function () {
+          return res.json();
+        }),
+        timeoutPromise,
+      ]);
+    } catch (e) {
+      if (timedOut || (e && (e.name === 'AbortError' || e.code === 'ABORT_ERR'))) {
+        return { ok: false, kind: 'timeout', reason: 'Command Code API timed out' };
+      }
+      return { ok: false, kind: 'parse', reason: 'Command Code API returned invalid JSON' };
+    }
+    if (data === TIMEOUT_SENTINEL || timedOut) {
+      return { ok: false, kind: 'timeout', reason: 'Command Code API timed out' };
+    }
+    if (!isObj(data)) {
+      return { ok: false, kind: 'parse', reason: 'Command Code API returned invalid JSON' };
+    }
+    return { ok: true, status: res.status, data: data };
+  } finally {
+    clearTimeout(timer);
   }
-  clearTimeout(timer);
-  if (!res || typeof res.status !== 'number') {
-    return { ok: false, kind: 'network', reason: 'Command Code API returned no response' };
-  }
-  if (res.status === 401 || res.status === 403) {
-    return { ok: false, kind: 'auth', status: res.status };
-  }
-  if (!res.ok) {
-    return { ok: false, kind: 'http', status: res.status, reason: 'Command Code API HTTP ' + res.status };
-  }
-  let data;
-  try {
-    data = await res.json();
-  } catch {
-    return { ok: false, kind: 'parse', reason: 'Command Code API returned invalid JSON' };
-  }
-  if (!isObj(data)) {
-    return { ok: false, kind: 'parse', reason: 'Command Code API returned invalid JSON' };
-  }
-  return { ok: true, status: res.status, data: data };
 }
 
 // Command Code credits and rate-limit windows (https://api.commandcode.ai, fixed host, 10 s per-request timeout,
@@ -4008,6 +4035,7 @@ export {
   readKaggle,
   readCopilot,
   readCommandCode,
+  commandCodeAuthSig,
   readAgy,
   readQoder,
   readPools,

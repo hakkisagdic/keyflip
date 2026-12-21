@@ -263,7 +263,8 @@ test('K3: keyflip quota --json returns valid JSON with full schema and zero emai
     requiredFields.forEach(function (k) {
       assert.ok(Object.prototype.hasOwnProperty.call(row, k), 'missing field ' + k);
     });
-    assert.ok(['pct', 'credits'].indexOf(row.unit) !== -1);
+    assert.ok(['pct', 'credits', 'usd'].indexOf(row.unit) !== -1, 'invalid unit ' + row.unit);
+    assert.ok(row.unit !== 'usd' || row.tool === 'commandcode', 'usd only for commandcode: ' + row.tool);
     assert.ok(validSources.indexOf(row.source) !== -1, 'invalid source ' + row.source);
   });
 
