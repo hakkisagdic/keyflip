@@ -34,6 +34,7 @@ import * as _lock from './lock.js';
 import * as _notify from './notify.js';
 import * as _ledger from './ledger.js';
 import * as _poolnotes from './poolnotes.js';
+import * as _compute from './compute.js';
 import { atomicWrite, sortKeys } from './fsutil.js';
 
 // under its own folder: a *.json file next to the account files would be read as a saved account
@@ -103,7 +104,8 @@ function pctOf(used, total) {
   return total > 0 ? Math.min(100, Math.max(0, (used / total) * 100)) : null;
 }
 
-// One normalised pool. unit: pct | usd | credits | req | hours. kind: window (renews), balance (expires), spend (a cap over a period).
+// One normalised pool. unit: pct | usd | credits | req | hours. kind: window (renews), balance (expires), spend (a cap over a period),
+// load (how busy a part of this machine is).
 function makePool(f, nowMs) {
   const unit = ['pct', 'usd', 'credits', 'req', 'hours'].indexOf(f.unit) !== -1 ? f.unit : 'pct';
   let used = numOr(f.used, null);
@@ -154,6 +156,7 @@ function makePool(f, nowMs) {
     ageSeconds: ageSeconds,
     state: state,
   };
+  if (_compute.isCompute(p)) p.group = 'compute';
   if (f.reason) p.reason = String(f.reason);
   if (f.note) p.note = String(f.note);
   if (f.overage) p.overage = round2(f.overage);
@@ -705,8 +708,9 @@ function endChild(child, graceMs) {
   signal('SIGTERM');
 }
 
-function runKaggleCommand(argv, deps) {
-  if (deps && typeof deps.kaggleRun === 'function') return deps.kaggleRun(argv);
+// A command of the owner's that prints counters (pools.kaggleCommand, pools.colabCommand). injected: a test's stand-in.
+function runCounterCommand(argv, deps, injected) {
+  if (typeof injected === 'function') return injected(argv);
   if (process.env.KEYFLIP_TEST_OFFLINE === '1') return Promise.resolve({ code: null, out: '', offline: true });
   const budget = deps && deps.budget;
   const time = childTime(budget, KAGGLE_TIMEOUT_MS);
@@ -769,7 +773,7 @@ async function readKaggle(ctx, nowMs, deps) {
         nowMs,
       ),
     );
-  const res = await runKaggleCommand(argv, deps);
+  const res = await runCounterCommand(argv, deps, deps && deps.kaggleRun);
   if (!res || res.code !== 0)
     return unknownRows(
       res && res.timedOut ? 'kaggle command timed out' : 'kaggle command failed (exit ' + (res ? res.code : '?') + ')',
@@ -805,6 +809,25 @@ async function readKaggle(ctx, nowMs, deps) {
       nowMs,
     );
   });
+}
+
+// Colab units per Google account. keyflip reads no browser: it runs the argv in pools.colabCommand (empty = no rows).
+async function readColab(ctx, nowMs, deps) {
+  let argv = [];
+  try {
+    argv = _config.get(ctx, 'pools.colabCommand');
+  } catch {
+    argv = [];
+  }
+  if (!Array.isArray(argv) || !argv.length) return [];
+  const res = await runCounterCommand(argv, deps, deps && deps.colabRun);
+  let reason = null;
+  if (!res || res.code !== 0)
+    reason = res && res.timedOut ? 'colab command timed out' : 'colab command failed (exit ' + (res ? res.code : '?') + ')';
+  const got = reason ? { reason: reason } : _compute.parseColab(res.out, nowMs, (s) => scrubUsableText(s, ctx, 160));
+  if (got.rows) return got.rows.map((f) => makePool(f, nowMs));
+  const row = { source: 'colab', account: 'default', pool: 'units', unit: 'credits', state: 'unknown', reason: got.reason };
+  return [makePool(row, nowMs)];
 }
 
 function pyReader(deps) {
@@ -983,7 +1006,8 @@ function recordPool(ctx, input, deps) {
     return String(input[k]);
   };
   const unit = input.unit || 'usd';
-  if (['usd', 'credits', 'pct', 'req'].indexOf(unit) === -1) throw new Error('--unit must be usd, credits, pct or req');
+  if (['usd', 'credits', 'pct', 'req', 'hours'].indexOf(unit) === -1)
+    throw new Error('--unit must be usd, credits, pct, req or hours');
   const num = (k) => {
     if (input[k] === undefined || input[k] === null || input[k] === '') return null;
     const n = Number(input[k]);
@@ -2306,7 +2330,7 @@ const CLOCK_SLACK_MS = 60 * 1000;
 const OVERLAP_MS = 10 * 60 * 1000; // no two readings that overlap start further apart than this
 // Local readers are cheap and reflect a hand-recorded figure immediately; they are never replayed stale.
 // commandcode manages its own 10-minute cache in pools/commandcode-usage.json.
-const ALWAYS_READ = { recorded: true, api: true, codex: true, kiro: true, keysmith: true, commandcode: true };
+const ALWAYS_READ = { 'mac-gpu': true, 'mac-ane': true, recorded: true, api: true, codex: true, kiro: true, keysmith: true, commandcode: true };
 
 function lastPath(ctx, source) {
   return POOL_SOURCE_RE.test(source) ? path.join(ctx.configDir, LAST_DIR, source + '.json') : null;
@@ -2390,6 +2414,7 @@ function recordMark(ctx, source) {
         stamp: own ? null : '',
       };
     }
+    if (source === 'colab') return { who: JSON.stringify(_config.get(ctx, 'pools.colabCommand')), stamp: '' };
   } catch {
     return { who: null, stamp: null };
   }
@@ -2511,6 +2536,9 @@ const READERS = {
   qoder: readQoder,
   copilot: readCopilot,
   kaggle: readKaggle,
+  colab: readColab,
+  'mac-gpu': async (ctx, nowMs, deps) => _compute.gpuRows(ctx, deps).map((f) => makePool(f, nowMs)),
+  'mac-ane': async (ctx, nowMs, deps) => _compute.aneRows(ctx, nowMs, deps).map((f) => makePool(f, nowMs)),
   commandcode: readCommandCode,
   recorded: (ctx, nowMs) => readRecorded(ctx, nowMs),
   api: (ctx, nowMs) => readApiAccounts(ctx, nowMs),
@@ -2578,7 +2606,7 @@ async function readPools(ctx, deps) {
       return out;
     }),
   );
-  const pools = [].concat.apply([], lists);
+  const pools = _compute.mergeColab([].concat.apply([], lists));
   let parkedMap = {};
   try {
     const parkedRes = await readParked(ctx, {
@@ -2644,7 +2672,32 @@ async function readPools(ctx, deps) {
     pools: pools,
     willExpireUnused: expiring,
     burnRisk: burnRiskRows(pools),
+    computeIdle: _compute.idleNow(ctx, nowMs, deps),
   };
+}
+
+// The compute group alone (`keyflip pools --compute`): no account is read and no other tool is started. A streak of idle
+// minutes is noted here too, for a Mac whose sampler could not write it.
+async function readCompute(ctx, deps) {
+  const other = Object.keys(Object.assign({}, READERS, (deps && deps.readers) || {})).filter(
+    (n) => n !== 'recorded' && _compute.SOURCES.indexOf(n) === -1,
+  );
+  const snap = await readPools(ctx, Object.assign({}, deps, { skip: other }));
+  try {
+    await _compute.noteIdle(ctx, Object.assign({}, deps, { nowMs: Date.parse(snap.readAt) }));
+  } catch {
+    /* the report stands without the ledger line */
+  }
+  const rows = _compute.inOrder(snap.pools);
+  const rep = {
+    schemaVersion: 1,
+    readAt: snap.readAt,
+    group: 'compute',
+    pools: rows,
+    idle: snap.computeIdle,
+    notSetUp: _compute.notSetUp(ctx, rows, deps),
+  };
+  return Object.assign(rep, { line: _compute.reportLine(rep, { describe: describe, time: fmtReset }) });
 }
 
 // ---------------------------------------------------------------------------------------------------- pace
@@ -3345,7 +3398,10 @@ function describe(p) {
 function renderText(snap, ctx) {
   const lines = [];
   const snapNowMs = snap && snap.readAt ? Date.parse(snap.readAt) : NaN;
-  snap.pools.forEach(function (p) {
+  const compute = _compute.inOrder(snap.pools);
+  const others = snap.pools.filter((p) => !_compute.isCompute(p));
+  others.concat(compute).forEach(function (p) {
+    if (p === compute[0] && others.length) lines.push('', 'Compute:');
     let when = '';
     if (p.noExpiry) when = ', no expiry';
     else if (p.expiresAt) when = (p.state === 'ended' ? ', window end ' : ', expires ') + fmtDate(p.expiresAt);
@@ -3396,6 +3452,7 @@ function renderText(snap, ctx) {
         (p.allocation ? '  [for: ' + p.allocation + ']' : ''),
     );
   });
+  (snap.computeIdle || []).forEach((v) => lines.push(_compute.idleLine(v, fmtReset)));
   if (snap.willExpireUnused.length) {
     lines.push('');
     lines.push('Will expire unused (soonest first):');
@@ -3957,6 +4014,17 @@ async function runCli(ctx, rest, io, deps) {
       if (io.JSON_MODE || f.json) return io.jsonOut(r);
       return io.print(r.removed ? 'Unparked ' + r.key : r.key + ' was not parked');
     }
+    if (sub === 'sample') {
+      // keyflipd's `compute` part, once a minute
+      const r = await _compute.sample(ctx, Object.assign({}, deps, { nowMs: nowOf(ctx, deps) }));
+      if (io.JSON_MODE) return io.jsonOut(r);
+      if (r.skipped) return io.print(r.skipped);
+      return io.print(
+        'mac-gpu ' +
+          (r.gpuPct === null ? 'not read: ioreg gave no "Device Utilization %"' : r.gpuPct + '% busy') +
+          (r.idleStarted.length ? '; idle now: ' + r.idleStarted.join(', ') : ''),
+      );
+    }
     if (sub === 'watch') {
       const w = await watch(ctx, deps);
       if (io.JSON_MODE)
@@ -3985,6 +4053,15 @@ async function runCli(ctx, rest, io, deps) {
       return io.print(renderBurned(rows));
     }
     const fresh = rest.indexOf('--fresh') !== -1 || !!(deps && deps.fresh);
+    if (rest.indexOf('--compute') !== -1) {
+      const rep = await readCompute(ctx, fresh ? Object.assign({}, deps, { fresh: true }) : deps);
+      if (io.JSON_MODE || rest.indexOf('--json') !== -1) return io.jsonOut(rep);
+      if (rest.indexOf('--line') !== -1) return io.print(rep.line);
+      const table = renderText({ readAt: rep.readAt, pools: rep.pools, computeIdle: rep.idle, willExpireUnused: [] }, ctx);
+      const missing = rep.notSetUp.map((n) => n.source + ': ' + n.reason);
+      return io.print([table].concat(missing).filter(Boolean).join('\n'));
+    }
+    if (rest.indexOf('--line') !== -1) return usageFail(io, '--line goes with --compute');
     const snap = await readPools(ctx, fresh ? Object.assign({}, deps, { fresh: true }) : deps);
     await alarmBurnRisk(ctx, snap, deps);
     if (rest.indexOf('--burn-risk') !== -1) {
@@ -4008,7 +4085,7 @@ const mcpTools = [
     name: 'keyflip_pools',
     title: 'Every quota pool on the machine',
     description:
-      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, Command Code monthly credits and weekly/five-hour windows, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). A keysmith cap whose window is over or whose source is disabled has state "ended" (nothing left to spend); a row that could not be read carries "reason"; "allocation" says what the owner set the pool aside for (config pools.notes). USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Each weekly or monthly row also carries pace {elapsedPct, projectedUsePct, projectedUnusedPct, burnRisk} and "burnRisk" lists the rows on course to reset unused, soonest reset first; Kaggle GPU/TPU weekly hours appear when pools.kaggleCommand is set. Measures only; never stops or throttles anything.',
+      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, Command Code monthly credits and weekly/five-hour windows, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). A keysmith cap whose window is over or whose source is disabled has state "ended" (nothing left to spend); a row that could not be read carries "reason"; "allocation" says what the owner set the pool aside for (config pools.notes). USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Each weekly or monthly row also carries pace {elapsedPct, projectedUsePct, projectedUnusedPct, burnRisk} and "burnRisk" lists the rows on course to reset unused, soonest reset first; Rows with group "compute" are computing power: Kaggle GPU/TPU weekly hours (pools.kaggleCommand), Colab units (pools.colabCommand or a hand record), and on macOS the GPU and Neural Engine of this machine as an hourly busy share; "computeIdle" names the local ones that have been idle for pools.localIdleMinutes. Measures only; never stops or throttles anything.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -4081,6 +4158,8 @@ export {
   burnRiskLine,
   alarmBurnRisk,
   readKaggle,
+  readColab,
+  readCompute,
   readCopilot,
   readCommandCode,
   commandCodeAuthSig,

@@ -1800,6 +1800,7 @@ keyflip run --account auto -- claude -p "say ok"        # hesabı hız modeli se
 keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p "…"  # haftalığı en erken yenilenen önce
 keyflip pace --cached --strategy use-it-or-lose-it --next 3   # sıradaki 3 işin alacağı hesaplar
 keyflip run --account auto --attach -- claude …   # seçilen hesapta BURADA çalıştır (stdio korunur; Agent SDK çağıranlar)
+keyflip pools --compute [--line]   # yalnız işlem gücü: Kaggle GPU/TPU saatleri, Colab birimleri, bu Mac'in GPU ve Neural Engine yükü, boşta duranlar
 keyflip config set pools.notes '["kiro=kodlama"]'   # her havuz neye ayrıldı; `keyflip pools` satırında görünür (<kaynak>[:<hesap>[:<havuz>]]=<metin>)
 keyflip pools history [--weeks 4]   # hesap ve hafta başına: haftalık yenilenmede boşa yanan pay
 keyflip run --account work --model fable -- claude -p "…"  # adı verilen hesap (dinlenirken reddedilir)

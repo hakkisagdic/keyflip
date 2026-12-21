@@ -298,7 +298,7 @@ const VCS_CLAUDE_PROFILES_SUBS = new Set([
 const VCS_SUBCOMMANDS = {
   provider: new Set(['add', 'fork', 'list', 'catalog', 'presets', 'models', 'use', 'off', 'official', 'remove', 'rm']),
   secrets: new Set(['list', 'tolerate', 'untolerate']),
-  pools: new Set(['record', 'parked', 'park', 'unpark', 'watch', 'history']),
+  pools: new Set(['record', 'parked', 'park', 'unpark', 'watch', 'history', 'sample']),
   quota: new Set(['record', 'sources']),
   backup: new Set(['now', 'create', 'list', 'restore', 'prune']),
   mcpreg: new Set(['add', 'list', 'surfaces', 'enable', 'disable', 'remove', 'rm', 'import']),
@@ -662,6 +662,9 @@ function usage() {
   print('                                 a slow source answers from its last reading; --fresh waits for all of them');
   print(
     '  keyflip pools --burn-risk [--json]   only the resetting pools that are on course to reset unused (pace alarm)',
+  );
+  print(
+    "  keyflip pools --compute [--line] [--json]   computing power only: Kaggle, Colab, this Mac's GPU and Neural Engine; --line = one line for a report",
   );
   print(
     '  keyflip pools usable <source>[:<account>] [--json]   answer from saved readings whether a pool can take a job now (no readers, no network)',
