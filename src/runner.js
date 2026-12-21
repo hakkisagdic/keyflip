@@ -575,7 +575,7 @@ function lightPatternsOf(ctx) {
 }
 
 function countsAgainstCeiling(rec) {
-  return !!rec && !rec.light && !rec.parentJob;
+  return !!rec && !rec.light;
 }
 
 function hasHeavyWaits(rec) {
@@ -688,8 +688,57 @@ function reclassRunning(ctx, id, light, by, deps, opts) {
     return null;
   }
   if (!rec || !changed) return rec;
-  ledgerJob(ctx, 'job.class', rec, { result: light ? 'light' : 'counted', reason: by }, optsForLedger(deps));
+  const kind = (opts && opts.ledgerKind) || 'job.class';
+  const reason = opts && opts.ledgerReason !== undefined ? opts.ledgerReason : by;
+  ledgerJob(ctx, kind, rec, { result: light ? 'light' : 'counted', reason: reason }, optsForLedger(deps));
   return rec;
+}
+
+function reconcileChildLight(ctx, ids, deps, opts) {
+  const demoteOnly = !!(opts && opts.demoteOnly);
+  const seen = Object.create(null);
+  const running = [];
+  if (Array.isArray(ids)) {
+    for (let i = 0; i < ids.length; i++) {
+      const id = String(ids[i] || '');
+      if (!ID_RE.test(id) || seen[id]) continue;
+      seen[id] = true;
+      const rec = readJobLive(ctx, id);
+      if (rec && rec.state === 'running') running.push(rec);
+    }
+  }
+  const childOf = Object.create(null);
+  for (let i = 0; i < running.length; i++) {
+    const r = running[i];
+    const pid = typeof r.parentJob === 'string' ? r.parentJob.trim() : '';
+    if (pid && pid !== r.id && ID_RE.test(pid) && !childOf[pid]) {
+      childOf[pid] = r.id;
+    }
+  }
+  let demoted = 0;
+  let counted = 0;
+  for (let i = 0; i < running.length; i++) {
+    const rec = running[i];
+    const childId = childOf[rec.id];
+    if (childId) {
+      if (!rec.light || rec.lightBy === 'idle') {
+        const after = reclassRunning(ctx, rec.id, true, 'child', deps, {
+          ledgerKind: 'job.light',
+          ledgerReason: 'by=child child=' + childId,
+        });
+        if (!rec.light && after && after.light) demoted++;
+      }
+    } else if (!demoteOnly && rec.light && rec.lightBy === 'child') {
+      const endedChildId = opts && opts.endedChildOf && opts.endedChildOf[rec.id] ? opts.endedChildOf[rec.id] : null;
+      const after = reclassRunning(ctx, rec.id, false, null, deps, {
+        onlyIfChildLight: true,
+        ledgerKind: 'job.unlight',
+        ledgerReason: endedChildId ? 'by=child child=' + endedChildId : 'by=child',
+      });
+      if (after && !after.light) counted++;
+    }
+  }
+  return { demoted: demoted, counted: counted };
 }
 
 function optsForLedger(deps) {
@@ -805,13 +854,18 @@ async function checkIdle(ctx, state, opts) {
   return { demoted: demoted, counted: counted };
 }
 
-function resolveParentJob(ctx, req, rec) {
-  if (rec && rec.parentJob) return rec.parentJob;
-  const raw = req && req.env && typeof req.env.KEYFLIP_JOB_ID === 'string' ? req.env.KEYFLIP_JOB_ID.trim() : '';
-  if (!raw || raw === (rec && rec.id) || !ID_RE.test(raw)) return null;
-  const parent = readJobLive(ctx, raw);
+function resolveParentRecord(ctx, req, rec) {
+  const hasPreset = !!(rec && rec.parentJob);
+  const id = hasPreset
+    ? String(rec.parentJob).trim()
+    : req && req.env && typeof req.env.KEYFLIP_JOB_ID === 'string'
+      ? req.env.KEYFLIP_JOB_ID.trim()
+      : '';
+  if (!id || id === (rec && rec.id) || !ID_RE.test(id)) return null;
+  const parent = readJobLive(ctx, id);
+  if (hasPreset) return { id: id, rec: parent };
   if (!parent || LIVE.indexOf(parent.state) === -1) return null;
-  return raw;
+  return { id: id, rec: parent };
 }
 
 function normalizePriority(p) {
@@ -1454,11 +1508,64 @@ function serve(ctx, opts) {
   // drainQueue runs when something changed (a request arrived, a job ended) and on every slow tick; a fast tick
   // with nothing new skips it (each pass reads every request and running record: FAB-3801).
   let queueDirty = true;
+  let adopting = true;
   const children = {}; // id -> ChildProcess (jobs this runner started; it gets their exit codes)
   const adopted = {}; // id -> true (live jobs from an earlier runner; only liveness is known)
+  const runningParentOf = Object.create(null); // childId -> parentId
+  const runningChildrenOf = Object.create(null); // parentId -> Set<childId>
   const lastCritical = {}; // id -> bool, lock-driven transitions
   const flagState = { lastChecked: {}, lastOwnerEtime: {}, orphan: {} };
   const idleState = {};
+  const trackedIds = function () {
+    const seen = Object.create(null);
+    return Object.keys(children)
+      .concat(Object.keys(adopted))
+      .filter(function (id) {
+        if (seen[id]) return false;
+        seen[id] = true;
+        return true;
+      });
+  };
+
+  function trackChildLink(childId, parentId) {
+    if (!parentId || parentId === childId || !ID_RE.test(parentId)) return;
+    const prev = runningParentOf[childId];
+    if (prev && prev !== parentId && runningChildrenOf[prev]) {
+      runningChildrenOf[prev].delete(childId);
+      if (runningChildrenOf[prev].size === 0) delete runningChildrenOf[prev];
+    }
+    runningParentOf[childId] = parentId;
+    if (!runningChildrenOf[parentId]) runningChildrenOf[parentId] = new Set();
+    runningChildrenOf[parentId].add(childId);
+  }
+
+  function untrackChildLink(childId, fallbackParentId) {
+    const parentId = runningParentOf[childId] || fallbackParentId || null;
+    delete runningParentOf[childId];
+    if (parentId && runningChildrenOf[parentId]) {
+      runningChildrenOf[parentId].delete(childId);
+      if (runningChildrenOf[parentId].size === 0) delete runningChildrenOf[parentId];
+    }
+    return parentId;
+  }
+
+  function firstRunningChildOf(parentId) {
+    const set = runningChildrenOf[parentId];
+    if (!set || !set.size) return null;
+    for (const cid of set) {
+      if (!children[cid] && !adopted[cid]) {
+        set.delete(cid);
+        if (runningParentOf[cid] === parentId) delete runningParentOf[cid];
+        continue;
+      }
+      const r = readJobLive(ctx, cid);
+      if (r && r.state === 'running' && r.parentJob === parentId) return cid;
+      set.delete(cid);
+      if (runningParentOf[cid] === parentId) delete runningParentOf[cid];
+    }
+    if (set.size === 0) delete runningChildrenOf[parentId];
+    return null;
+  }
 
   function finish(id, code, signal, extra) {
     let rec = null;
@@ -1517,6 +1624,12 @@ function serve(ctx, opts) {
     delete flagState.lastOwnerEtime[id];
     delete flagState.orphan[id];
     if (idleState.idle) delete idleState.idle[id];
+    const parentId = untrackChildLink(id, rec && rec.parentJob);
+    if (!adopting && parentId && (children[parentId] || adopted[parentId]) && !firstRunningChildOf(parentId)) {
+      const endedChildOf = Object.create(null);
+      endedChildOf[parentId] = id;
+      reconcileChildLight(ctx, [parentId], opts.deps, { endedChildOf: endedChildOf });
+    }
     return rec;
   }
 
@@ -1535,8 +1648,9 @@ function serve(ctx, opts) {
   }
 
   function start(req, parentJob) {
+    const failRes = { started: false, delta: 0, demoted: 0, wokeWaitingParent: false };
     const rec = readJobLive(ctx, req.id);
-    if (!rec || (rec.state !== 'queued' && rec.state !== 'waiting')) return false;
+    if (!rec || (rec.state !== 'queued' && rec.state !== 'waiting')) return failRes;
     // A request nobody picked up in time was already given up by its caller: never start it hours later.
     // Waiting jobs were already accepted by a runner and are never failed as stale.
     if (rec.state === 'queued') {
@@ -1546,7 +1660,7 @@ function serve(ctx, opts) {
           state: 'failed',
           error: 'stale request: the runner was not serving when it was made',
         });
-        return false;
+        return failRes;
       }
     }
     const logFile = rec.log || path.join(logsDir(ctx), rec.id + '.log');
@@ -1589,7 +1703,7 @@ function serve(ctx, opts) {
       };
       if (child && typeof child.once === 'function' && !err) child.once('error', fail);
       else fail(null);
-      return false;
+      return failRes;
     }
     children[rec.id] = child;
     // Listeners first: whatever happens to the record below, the exit is still seen.
@@ -1628,116 +1742,170 @@ function serve(ctx, opts) {
         },
         { nowMs: startedAtMs },
       );
-    return true;
+    let selfCounted = 0;
+    let demoted = 0;
+    let wokeWaitingParent = false;
+    if (children[rec.id]) {
+      const effectiveParent = (started && started.parentJob) || parentJob || rec.parentJob || null;
+      if (effectiveParent) trackChildLink(rec.id, effectiveParent);
+      selfCounted = countsAgainstCeiling(started || rec) ? 1 : 0;
+      const reconcileIds = [];
+      if (effectiveParent) {
+        if (children[effectiveParent] || adopted[effectiveParent]) {
+          reconcileIds.push(effectiveParent);
+          if (idleState.idle) delete idleState.idle[effectiveParent];
+        } else {
+          // Parent is queued/waiting and now has a running child, so it can start as light(child).
+          wokeWaitingParent = true;
+        }
+      }
+      const existingChildId = firstRunningChildOf(rec.id);
+      if (existingChildId) {
+        reconcileIds.push(existingChildId);
+        if (idleState.idle) delete idleState.idle[rec.id];
+      }
+      if (reconcileIds.length > 0 && started) {
+        reconcileIds.push(started.id);
+        const res = reconcileChildLight(ctx, reconcileIds, opts.deps, { demoteOnly: true });
+        demoted = res.demoted;
+        if (demoted > 0) queueDirty = true;
+      }
+      if (wokeWaitingParent) queueDirty = true;
+    }
+    return { started: true, delta: selfCounted - demoted, demoted: demoted, wokeWaitingParent: wokeWaitingParent };
   }
 
   function drainQueue() {
-    queueDirty = false;
-    let files;
-    try {
-      files = fs.readdirSync(queueDir(ctx)).filter(function (f) {
-        return /^j-[0-9a-f-]+\.json$/.test(f);
-      });
-    } catch {
-      return;
-    }
-    if (!files.length) return;
-    const entries = [];
-    files.sort().forEach(function (f) {
-      const p = path.join(queueDir(ctx), f);
-      let raw;
+    for (let pass = 0; pass < 2; pass++) {
+      queueDirty = false;
+      let files;
       try {
-        raw = fs.readFileSync(p, 'utf8');
-      } catch (e) {
-        if (e && e.code === 'ENOENT') return;
-        return;
-      }
-      let req;
-      try {
-        req = JSON.parse(raw);
+        files = fs.readdirSync(queueDir(ctx)).filter(function (f) {
+          return /^j-[0-9a-f-]+\.json$/.test(f);
+        });
       } catch {
-        req = null;
-      }
-      if (!req || typeof req.id !== 'string' || !ID_RE.test(req.id)) {
-        try {
-          fs.rmSync(p, { force: true });
-        } catch {
-          /* ignore */
-        }
         return;
       }
-      const rec = readJobLive(ctx, req.id);
-      if (!rec || (rec.state !== 'queued' && rec.state !== 'waiting')) {
+      if (!files.length) return;
+      const entries = [];
+      files.sort().forEach(function (f) {
+        const p = path.join(queueDir(ctx), f);
+        let raw;
         try {
-          fs.rmSync(p, { force: true });
-        } catch {
-          /* ignore */
+          raw = fs.readFileSync(p, 'utf8');
+        } catch (e) {
+          if (e && e.code === 'ENOENT') return;
+          return;
         }
-        return;
-      }
-      entries.push({ path: p, req: req, rec: rec });
-    });
-    entries.sort(function (a, b) {
-      return compareRequestOrder(a.rec, b.rec);
-    });
-    const max = maxJobsOf(ctx);
-    let used = max > 0 ? countedRunning() : 0;
-    const nowMs = nowMsOf(opts.deps);
-    for (let i = 0; i < entries.length; i++) {
-      const ent = entries[i];
-      const rec = ent.rec;
-      if (rec.state === 'queued') {
-        const reqMs = Date.parse(rec.requestedAt || '');
-        if (!(reqMs > 0) || nowMs - reqMs > STALE_REQUEST_MS) {
+        let req;
+        try {
+          req = JSON.parse(raw);
+        } catch {
+          req = null;
+        }
+        if (!req || typeof req.id !== 'string' || !ID_RE.test(req.id)) {
           try {
-            fs.rmSync(ent.path, { force: true });
+            fs.rmSync(p, { force: true });
           } catch {
             /* ignore */
           }
-          finish(rec.id, null, null, {
-            state: 'failed',
-            error: 'stale request: the runner was not serving when it was made',
-          });
+          return;
+        }
+        const rec = readJobLive(ctx, req.id);
+        if (!rec || (rec.state !== 'queued' && rec.state !== 'waiting')) {
+          try {
+            fs.rmSync(p, { force: true });
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+        entries.push({ path: p, req: req, rec: rec });
+      });
+      if (!entries.length) return;
+      entries.sort(function (a, b) {
+        return compareRequestOrder(a.rec, b.rec);
+      });
+      const max = maxJobsOf(ctx);
+      let used = max > 0 ? countedRunning() : 0;
+      const nowMs = nowMsOf(opts.deps);
+      let needExtraPass = false;
+      for (let i = 0; i < entries.length; i++) {
+        const ent = entries[i];
+        const rec = ent.rec;
+        if (rec.state === 'queued') {
+          const reqMs = Date.parse(rec.requestedAt || '');
+          if (!(reqMs > 0) || nowMs - reqMs > STALE_REQUEST_MS) {
+            try {
+              fs.rmSync(ent.path, { force: true });
+            } catch {
+              /* ignore */
+            }
+            finish(rec.id, null, null, {
+              state: 'failed',
+              error: 'stale request: the runner was not serving when it was made',
+            });
+            continue;
+          }
+        }
+        const parentInfo = resolveParentRecord(ctx, ent.req, rec);
+        const parentJob = parentInfo ? parentInfo.id : null;
+        const parentRec = parentInfo ? parentInfo.rec : null;
+        const childBypass = !!(
+          parentJob &&
+          parentRec &&
+          LIVE.indexOf(parentRec.state) !== -1 &&
+          !parentRec.light &&
+          (parentRec.state === 'running' || !firstRunningChildOf(parentJob))
+        );
+        const parentTakesChildLight = !!firstRunningChildOf(rec.id);
+        const bypass = !!rec.light || childBypass || parentTakesChildLight;
+        if (!bypass && max > 0 && used >= max) {
+          if (rec.state === 'queued') {
+            const waitAtMs = nowMsOf(opts.deps);
+            let transitioned = false;
+            let waited = null;
+            try {
+              waited = updateJob(ctx, rec.id, function (r) {
+                if (r.state !== 'queued') return r;
+                r.state = 'waiting';
+                r.waitingSince = new Date(waitAtMs).toISOString();
+                r.waitSlots = { used: used, max: max }; // the caller prints this without scanning every record
+                transitioned = true;
+                return r;
+              });
+            } catch {
+              waited = null;
+            }
+            if (transitioned && waited) {
+              ledgerJob(
+                ctx,
+                'job.wait',
+                waited,
+                { result: 'waiting', reason: 'slots ' + used + '/' + max + ' busy' },
+                { nowMs: waitAtMs },
+              );
+            }
+          }
           continue;
         }
-      }
-      const parentJob = resolveParentJob(ctx, ent.req, rec);
-      const counts = !rec.light && !parentJob;
-      if (counts && max > 0 && used >= max) {
-        if (rec.state === 'queued') {
-          const waitAtMs = nowMsOf(opts.deps);
-          let transitioned = false;
-          let waited = null;
-          try {
-            waited = updateJob(ctx, rec.id, function (r) {
-              if (r.state !== 'queued') return r;
-              r.state = 'waiting';
-              r.waitingSince = new Date(waitAtMs).toISOString();
-              r.waitSlots = { used: used, max: max }; // the caller prints this without scanning every record
-              transitioned = true;
-              return r;
-            });
-          } catch {
-            waited = null;
-          }
-          if (transitioned && waited) {
-            ledgerJob(
-              ctx,
-              'job.wait',
-              waited,
-              { result: 'waiting', reason: 'slots ' + used + '/' + max + ' busy' },
-              { nowMs: waitAtMs },
-            );
-          }
+        try {
+          fs.rmSync(ent.path, { force: true }); // the caller's environment is on disk only until it is read
+        } catch {
+          /* ignore */
         }
-        continue;
+        const res = start(ent.req, parentJob);
+        if (res.started) {
+          if (max > 0) used = Math.max(0, used + res.delta);
+          if (res.demoted > 0 || res.wokeWaitingParent) needExtraPass = true;
+        }
       }
-      try {
-        fs.rmSync(ent.path, { force: true }); // the caller's environment is on disk only until it is read
-      } catch {
-        /* ignore */
+      if (!needExtraPass && !queueDirty) return;
+      if (pass === 1) {
+        // Bounded to one extra pass per drainQueue call; leave dirty for the next tick if more work arrived.
+        queueDirty = true;
+        return;
       }
-      if (start(ent.req, parentJob) && counts) used++;
     }
   }
 
@@ -1746,6 +1914,13 @@ function serve(ctx, opts) {
       const r = readJobLive(ctx, id);
       if (!r || LIVE.indexOf(r.state) === -1) {
         delete adopted[id];
+        const parentId = untrackChildLink(id, r && r.parentJob);
+        if (!adopting && parentId && (children[parentId] || adopted[parentId]) && !firstRunningChildOf(parentId)) {
+          const endedChildOf = Object.create(null);
+          endedChildOf[parentId] = id;
+          reconcileChildLight(ctx, [parentId], opts.deps, { endedChildOf: endedChildOf });
+          queueDirty = true;
+        }
         return;
       }
       if (!isPidAlive(r.pid, opts.deps) && !isGroupAlive(r.pgid, opts.deps)) finish(id, null, null);
@@ -1798,27 +1973,34 @@ function serve(ctx, opts) {
   // Re-adopt: a job still alive from an earlier runner keeps running and stays tracked; one that died
   // while no runner was up is closed as lost (its exit code is gone with its parent).
   const lost = [];
-  allJobs(ctx).forEach(function (r) {
-    if (r.state === 'running') {
-      const who = leaderCheck(r, opts.deps);
-      if (who === 'same' || who === 'unknown' || (who === 'gone' && isGroupAlive(r.pgid, opts.deps)))
-        adopted[r.id] = true;
-      else if (readExitFile(exitFileOf(ctx, r)) !== null) {
-        finish(r.id, null, null);
-      } else {
-        const closed = finish(r.id, null, null, { state: 'lost' }); // gone, or its pid now belongs to another process
-        if (closed && closed.state === 'lost') lost.push(closed);
+  try {
+    allJobs(ctx).forEach(function (r) {
+      if (r.state === 'running') {
+        const who = leaderCheck(r, opts.deps);
+        if (who === 'same' || who === 'unknown' || (who === 'gone' && isGroupAlive(r.pgid, opts.deps))) {
+          adopted[r.id] = true;
+          trackChildLink(r.id, r.parentJob);
+        } else if (readExitFile(exitFileOf(ctx, r)) !== null) {
+          finish(r.id, null, null);
+        } else {
+          const closed = finish(r.id, null, null, { state: 'lost' }); // gone, or its pid now belongs to another process
+          if (closed && closed.state === 'lost') lost.push(closed);
+        }
+      } else if (r.state === 'waiting') {
+        const qfile = path.join(queueDir(ctx), r.id + '.json');
+        if (!fs.existsSync(qfile)) {
+          finish(r.id, null, null, {
+            state: 'failed',
+            error: 'lost while waiting for a slot (request file missing)',
+          });
+        }
       }
-    } else if (r.state === 'waiting') {
-      const qfile = path.join(queueDir(ctx), r.id + '.json');
-      if (!fs.existsSync(qfile)) {
-        finish(r.id, null, null, {
-          state: 'failed',
-          error: 'lost while waiting for a slot (request file missing)',
-        });
-      }
-    }
-  });
+    });
+  } finally {
+    adopting = false;
+  }
+  const childLightInit = reconcileChildLight(ctx, trackedIds(), opts.deps);
+  if (childLightInit.demoted > 0) queueDirty = true;
   if (lost.length) {
     const sendNotify = resolveNotifySend(ctx, opts.deps);
     const payload = {
@@ -1860,16 +2042,6 @@ function serve(ctx, opts) {
       } catch {
         /* a failed archive pass must never stop the runner */
       }
-    };
-    const trackedIds = function () {
-      const seen = Object.create(null);
-      return Object.keys(children)
-        .concat(Object.keys(adopted))
-        .filter(function (id) {
-          if (seen[id]) return false;
-          seen[id] = true;
-          return true;
-        });
     };
     const maybeCheckFlags = function () {
       if (flagCheckBusy || stopped) return;
@@ -3790,6 +3962,7 @@ export {
   resolveMaxRunMs,
   checkFlags,
   checkIdle,
+  reconcileChildLight,
   setLight,
   parsePs,
   procRow,
