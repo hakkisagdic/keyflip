@@ -998,7 +998,7 @@ test('parity MCP: mcpreg set/list/remove round-trips (and gates on confirm)', as
   );
   assert.ok(
     rows.some(function (r) {
-      return r.id === 'codex' && r.supported === false;
+      return r.id === 'continue' && r.supported === false;
     }),
   );
   await toolByName('keyflip_mcpreg_set').run(ctx, { name: 'files', command: 'node', confirm: true });

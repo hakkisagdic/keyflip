@@ -885,6 +885,47 @@ test('long-lived: an attached run gets the token in the child env', async functi
   assert.strictEqual(seenEnv.CLAUDE_CODE_OAUTH_TOKEN, LL_TOKEN);
 });
 
+test('FAB-1904: an attached run with --mcp gets the set in a file that is gone when it ends', async function () {
+  const { EventEmitter } = await import('events');
+  const mcpreg = await import('../src/mcpreg.js');
+  const mcpset = await import('../src/mcpset.js');
+  const ctx = seedLogins({ yahoo: { long: true } });
+  mcpreg.add(ctx, 'one', { command: 'node', args: ['one.js'] });
+  mcpreg.add(ctx, 'two', { command: 'node', args: ['two.js'] });
+  mcpset.define(ctx, 'mine', ['one']);
+  let file = null;
+  let argv = null;
+  let servers = null;
+  await runnercli.startOnAccount(
+    ctx,
+    { account: 'yahoo', attach: true, cwd: ctx.home, mcp: 'mine' },
+    ['claude', '-p', 'x'],
+    {
+      pace: {
+        nowMs: NOW,
+        infos: { yahoo: { status: 'no-creds', usage: null } },
+        history: [],
+        jobs: [],
+        desktopAccount: null,
+      },
+      env: { PATH: '/usr/bin' },
+      inUseAccounts: () => ({ why: {} }),
+      spawn: function (cmd, args) {
+        argv = args;
+        file = args[1];
+        servers = Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers);
+        const c = new EventEmitter();
+        c.pid = 0;
+        setTimeout(() => c.emit('exit', 0, null), 5);
+        return c;
+      },
+    },
+  );
+  assert.deepStrictEqual(argv, ['--mcp-config', file, '--strict-mcp-config', '-p', 'x']);
+  assert.deepStrictEqual(servers, ['one']);
+  assert.strictEqual(fs.existsSync(file), false);
+});
+
 // ---- a saved login that expired and whose refresh was rejected is no login ----
 
 // The refresh state the refresh job keeps: <configDir>/refresh-state.json, one entry per account.

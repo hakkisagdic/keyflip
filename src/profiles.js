@@ -23,6 +23,7 @@ const RESERVED_FILES = [
   'proxy',
   'proxy-routes',
   'mcp-registry',
+  'mcp-sets',
   'links',
   'installed-skills',
   'session-accounts',

@@ -29,6 +29,8 @@ import * as backup from './backup.js';
 import * as share from './share.js';
 import * as skill from './skill.js';
 import * as mcpreg from './mcpreg.js';
+import * as _mcpregcli from './cmd/mcpreg.js';
+import * as _mcprun from './mcprun.js';
 import * as desktopgw from './desktopgw.js';
 import * as importcreds from './importcreds.js';
 import * as auditview from './auditview.js';
@@ -305,7 +307,7 @@ const VCS_SUBCOMMANDS = {
   pools: new Set(['pick', 'record', 'parked', 'park', 'unpark', 'watch', 'history', 'sample']),
   quota: new Set(['record', 'sources']),
   backup: new Set(['now', 'create', 'list', 'restore', 'prune']),
-  mcpreg: new Set(['add', 'list', 'surfaces', 'enable', 'disable', 'remove', 'rm', 'import']),
+  mcpreg: new Set(['add', 'list', 'surfaces', 'enable', 'disable', 'remove', 'rm', 'import', 'set']),
   gateway: new Set(['use', 'off', 'restore', 'status']),
   desktop: new Set(['resume-pending', 'gateway-experimental']),
   sync: new Set(['test', 'push', 'pull']),
@@ -699,6 +701,9 @@ function usage() {
   print(
     '  keyflip mcpreg [add [--surfaces <ids|all>]|list [--json]|surfaces|enable|disable|import]   one MCP registry, projected into every agent keyflip can write',
   );
+  print('                                 add <name> --url <url> [--transport http|sse] [--headers-helper <cmd>]:');
+  print('                                 a remote server; enable <name> --local|--project [--dir D]: one project');
+  print('  keyflip mcpreg set [<set> <server...> | list | show <set> | remove <set>]   named MCP sets for run --mcp');
   print('  keyflip gateway use <provider> | off   route the Claude DESKTOP app through a provider gateway');
   print('  keyflip sync [push|pull|test] --url <webdav> --passphrase-file <f> [--allow-partial]');
   print('                                 encrypted cross-device sync');
@@ -983,6 +988,8 @@ function usage() {
   );
   print('  keyflip run <name> [-- args]  PARALLEL session: run Claude as that account in THIS');
   print('                                 terminal only (asks first; --no-share = bare profile)');
+  print('  keyflip run [<name>] --mcp <set> [-- args]   Claude with only the MCP servers of that set (no name and no');
+  print('                                 linked directory: the current login); also run --owner … and run-job');
   print(
     '  keyflip run --owner <tool>:<name> [--critical-lock P] [--critical] [--cwd D] [--log F] [--label L] -- <cmd>',
   );
@@ -3753,6 +3760,9 @@ async function cmdRunJob(ctx, rest) {
     const i = rest.indexOf(n);
     return i !== -1 ? rest[i + 1] : undefined;
   };
+  const mcpFlag = _mcprun.takeFlag(rest);
+  if (mcpFlag.error) return fail(mcpFlag.error);
+  rest = mcpFlag.rest;
   const group = fv('--group');
   const strategy = fv('--strategy') || 'best';
   const prompt = rest
@@ -3761,10 +3771,11 @@ async function cmdRunJob(ctx, rest) {
     })
     .join(' ')
     .trim();
-  if (!prompt) return fail('usage: keyflip run-job "<prompt>" [--group <g>] [--strategy best|next-available]');
+  if (!prompt)
+    return fail('usage: keyflip run-job "<prompt>" [--group <g>] [--strategy best|next-available] [--mcp <set>]');
   let job;
   try {
-    job = orchestrator.enqueue(ctx, { prompt: prompt, cwd: process.cwd(), group: group });
+    job = orchestrator.enqueue(ctx, { prompt: prompt, cwd: process.cwd(), group: group, mcp: mcpFlag.set });
   } catch (e) {
     return fail(e.message);
   }
@@ -6156,8 +6167,12 @@ function skipReason(r) {
   const map = {
     'skipped-no-config': 'no config file yet',
     'skipped-not-installed': 'agent not installed',
-    'skipped-jsonc': 'opencode.jsonc has comments keyflip will not drop',
     'skipped-restricted': 'restricted',
+    'skipped-stdio-only': 'this agent takes no server by URL in its config',
+    'skipped-no-sse': 'this agent has no SSE transport',
+    'skipped-headers-helper': 'this agent has no headersHelper, so the server would get no login',
+    'skipped-variable-in-headers': 'this agent does not expand ${NAME} in a URL or header',
+    'skipped-server-name': 'this agent takes only letters, digits, - and _ in a server name',
   };
   return map[r] || String(r).replace(/^skipped-/, '');
 }
@@ -6232,6 +6247,8 @@ function parseMcpregAddArgs(args) {
 function cmdMcpreg(ctx, rest) {
   const sub = rest[0];
   const args = rest.slice(1);
+  const io = { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail, style: style };
+  if (_mcpregcli.handles(sub, args)) return _mcpregcli.run(ctx, sub, args, io);
   if (sub === 'add') {
     const addUsage = 'usage: keyflip mcpreg add <name> [--surfaces <id[,id...]|all>] -- <command> [args…]';
     const parsed = parseMcpregAddArgs(args);
@@ -6278,7 +6295,10 @@ function cmdMcpreg(ctx, rest) {
           Array.isArray(s.surfaces) && s.surfaces.length
             ? '  ' + style.dim('[surfaces: ' + s.surfaces.join(', ') + ']')
             : '';
-        print('  ' + s.name + '   ' + s.command + ' ' + (s.args || []).join(' ') + surfTag);
+        const how = mcpreg.isUrlDef(s)
+          ? s.type + ' ' + mcpreg.publicUrl(s.url)
+          : s.command + ' ' + (s.args || []).join(' ');
+        print('  ' + s.name + '   ' + how + surfTag);
       });
     }
     print('');
@@ -6417,6 +6437,7 @@ function cmdMcpreg(ctx, rest) {
   if (sub === 'remove' || sub === 'rm') {
     mcpreg.remove(ctx, args[0]);
     print('🗑  removed MCP server: ' + args[0]);
+    _mcpregcli.warnSetsWith(ctx, args[0], io);
     return;
   }
   if (sub === 'import') {
@@ -6424,7 +6445,7 @@ function cmdMcpreg(ctx, rest) {
     print('imported ' + imp.length + ' server(s): ' + imp.join(', '));
     return;
   }
-  return fail('usage: keyflip mcpreg [add|list|surfaces|enable|disable|remove|import]');
+  return fail('usage: keyflip mcpreg [add|list|surfaces|enable|disable|remove|import|set]');
 }
 
 // #17 Claude Desktop third-party gateway (experimental-only manual path)
@@ -16962,11 +16983,39 @@ async function cmdTest(ctx, rest) {
   print(formatTestLine(name, r));
 }
 
+// One Claude Code run in this terminal, with only the servers of an MCP set when one is named.
+function spawnClaude(ctx, bin, args, env, mcpSet) {
+  const mcp = mcpSet ? _mcprun.start(ctx, mcpSet, [bin].concat(args), { cli: 'claude', env: env }) : null;
+  try {
+    return _child_process.spawnSync(bin, mcp ? mcp.cmd.slice(1) : args, { stdio: 'inherit', env: mcp ? mcp.env : env });
+  } finally {
+    if (mcp) mcp.done();
+  }
+}
+
+// `keyflip run --mcp <set>` with no account named or linked: the login this terminal already has. It is not a
+// parallel session (nothing is copied, no token can be rotated away from another copy), so nothing is asked.
+function runOnLiveLogin(ctx, bin, args, mcpSet) {
+  const r = spawnClaude(ctx, bin, args, process.env, mcpSet);
+  if (r.error) return fail('could not launch ' + bin + ': ' + r.error.message);
+  process.exitCode = typeof r.status === 'number' ? r.status : 1;
+}
+
 // Parallel session: run Claude Code as <name> in THIS terminal only.
 async function cmdRun(ctx, rest) {
   const sep = rest.indexOf('--');
   const fwd = sep === -1 ? [] : rest.slice(sep + 1);
-  const own = sep === -1 ? rest : rest.slice(0, sep);
+  const mcpFlag = _mcprun.takeFlag(sep === -1 ? rest : rest.slice(0, sep));
+  if (mcpFlag.error) return fail(mcpFlag.error);
+  const own = mcpFlag.rest;
+  const claudeBin = process.env.KEYFLIP_CLAUDE_BIN || 'claude';
+  if (mcpFlag.set) {
+    try {
+      _mcprun.plan(ctx, mcpFlag.set, [claudeBin].concat(fwd), { cli: 'claude' }); // refuse before asking anything
+    } catch (e) {
+      return fail(e.message);
+    }
+  }
   const noShare = own.indexOf('--no-share') !== -1;
   const autoYes = own.indexOf('-y') !== -1 || own.indexOf('--yes') !== -1 || own.indexOf('--force') !== -1;
   const shareHistory = own.indexOf('--share-history') !== -1;
@@ -16978,9 +17027,10 @@ async function cmdRun(ctx, rest) {
     if (hit) {
       arg = hit.name;
       print('Using linked account for this directory: ' + hit.name);
-    } else
+    } else if (mcpFlag.set) return runOnLiveLogin(ctx, claudeBin, fwd, mcpFlag.set);
+    else
       return fail(
-        'usage: keyflip run <name|number> [--no-share] [--share-history] [-y] [-- <claude args>]\n(or link this directory once:  keyflip link <name>)',
+        'usage: keyflip run <name|number> [--no-share] [--share-history] [-y] [--mcp <set>] [-- <claude args>]\n(or link this directory once:  keyflip link <name>)',
       );
   }
   const name = core.resolveProfile(ctx, arg);
@@ -17050,8 +17100,8 @@ async function cmdRun(ctx, rest) {
   });
   print('Launching Claude Code as ' + em + ' (this terminal only)…');
   logmod.log('run session: ' + name);
-  const bin = process.env.KEYFLIP_CLAUDE_BIN || 'claude';
-  const r = _child_process.spawnSync(bin, fwd, { stdio: 'inherit', env: se.env });
+  const bin = claudeBin;
+  const r = spawnClaude(ctx, bin, fwd, se.env, mcpFlag.set);
   let syncLock = null;
   try {
     syncLock = await lock.acquire(ctx.configDir, { timeoutMs: waitMs });

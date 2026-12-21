@@ -180,6 +180,8 @@ MCP server integration for AI tool interoperability.
 |--------|---------------|
 | `mcp.js` | MCP server implementation |
 | `mcpreg.js` | MCP server registration and discovery |
+| `mcpset.js`, `mcprun.js` | Named MCP sets, and agent runs that see only one set |
+| `tomlmcp.js`, `jsoncedit.js` | In-place edits of Codex's TOML and opencode's JSONC |
 
 ### Utilities
 

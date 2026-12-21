@@ -78,6 +78,7 @@ import * as _cowork from './cowork.js';
 import * as _skillsync from './skillsync.js';
 import * as _desktopgw from './desktopgw.js';
 import * as _mcpreg from './mcpreg.js';
+import * as _mcpset from './mcpset.js';
 import * as _share from './share.js';
 import * as _links from './links.js';
 import * as _lantransfer from './lantransfer.js';
@@ -3980,22 +3981,22 @@ const TOOLS = [
     title: 'List registered MCP servers and the surfaces keyflip can write',
     description:
       'List the MCP servers keyflip has registered (redacted: command basename, surfaces allow-list, enabledOn, and envNames; env values are never returned), plus every surface it knows how to project them into: ' +
-      'claude-code, claude-desktop, cursor, kiro, gemini, command-code, devin (Devin Desktop / Windsurf) and opencode — each with ' +
-      'its config path, state (ready / no-config / not-installed / jsonc / unreadable) and the servers it currently ' +
-      'carries. Agents keyflip cannot write safely (codex TOML, the Continue array shape, copilot repo scope) are ' +
+      'claude-code, claude-desktop, cursor, kiro, gemini, command-code, devin (Devin Desktop / Windsurf), opencode and codex — each with ' +
+      'its config path, state (ready / no-config / not-installed / unreadable) and the servers it currently ' +
+      'carries. Agents keyflip cannot write safely (the Continue array shape, copilot repo scope) are ' +
       'returned as supported:false WITH the reason — never silently omitted. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
       const rows = _mcpreg.surfaces(ctx);
-      return { servers: _mcpreg.listPublic(ctx, rows), surfaces: rows };
+      return { servers: _mcpreg.listPublic(ctx, rows), surfaces: rows, sets: _mcpset.list(ctx) };
     },
   },
   {
     name: 'keyflip_mcpreg_set',
     title: 'Register/update a third-party MCP server',
     description:
-      "Register (or update) a named MCP server definition (command + args + env + optional surfaces allow-list) in keyflip's registry so it can be enabled on allowed surfaces. Mutating — ask the user, then confirm=true.",
+      "Register (or update) a named MCP server definition in keyflip's registry so it can be enabled on allowed surfaces: command + args + env, or url (type http or sse, optional headersHelper), plus an optional surfaces allow-list. What is not given (env, headers, other fields) is kept from the existing entry. Mutating — ask the user, then confirm=true.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -4003,6 +4004,9 @@ const TOOLS = [
         command: { type: 'string' },
         args: { type: 'array', items: { type: 'string' } },
         env: { type: 'object', additionalProperties: { type: 'string' } },
+        url: { type: 'string', description: 'A server reached by URL instead of a command.' },
+        type: { type: 'string', enum: ['http', 'sse'], description: 'With url: the transport (default http).' },
+        headersHelper: { type: 'string', description: 'With url: a command that prints the request headers as JSON.' },
         surfaces: {
           type: 'array',
           items: { type: 'string' },
@@ -4010,7 +4014,7 @@ const TOOLS = [
         },
         confirm: confirmProp.confirm,
       },
-      required: ['name', 'command', 'confirm'],
+      required: ['name', 'confirm'],
       additionalProperties: false,
     },
     annotations: MUT,
@@ -4020,9 +4024,12 @@ const TOOLS = [
       let e;
       try {
         e = _mcpreg.add(ctx, String(args.name), {
-          command: String(args.command),
-          args: args.args || [],
-          env: args.env || {},
+          command: args.command ? String(args.command) : undefined,
+          args: args.args,
+          env: args.env,
+          url: args.url,
+          type: args.type,
+          headersHelper: args.headersHelper,
           surfaces: args.surfaces,
         });
       } finally {
@@ -4032,6 +4039,7 @@ const TOOLS = [
         registered: String(args.name),
         entry: {
           command: _mcpreg.commandBasename(e.command),
+          url: e.url ? _mcpreg.publicUrl(e.url) : undefined,
           surfaces: Array.isArray(e.surfaces) && e.surfaces.length ? e.surfaces.slice() : null,
           envNames: Object.keys(e.env || {}).sort(),
         },
@@ -4043,10 +4051,10 @@ const TOOLS = [
     title: 'Enable/disable a registered MCP server on one surface or all',
     description:
       'Enable or disable a registered MCP server on a surface. Surfaces: claude-code, claude-desktop, cursor, kiro, ' +
-      'gemini, command-code, devin, opencode — or "all" for every surface this machine has (an absent agent or surface ' +
+      'gemini, command-code, devin, opencode, codex — or "all" for every surface this machine has (an absent agent or surface ' +
       'outside the entry allow-list reports skipped when surface="all"; an explicit disallowed surface is refused). ' +
       'Each surface keeps its own shape: opencode gets {type:local, command:[argv], ' +
-      'environment}, the rest get {command, args, env}; only the named entry is touched and a corrupt config aborts ' +
+      'environment}, codex a TOML table, the rest get {command, args, env}; only the named entry is touched and a corrupt config aborts ' +
       'instead of being overwritten. Mutating (writes the target app config) — ask the user, then confirm=true.',
     inputSchema: {
       type: 'object',
@@ -4054,7 +4062,8 @@ const TOOLS = [
         name: { type: 'string' },
         surface: {
           type: 'string',
-          description: 'claude-code | claude-desktop | cursor | kiro | gemini | command-code | devin | opencode | all',
+          description:
+            'claude-code | claude-desktop | cursor | kiro | gemini | command-code | devin | opencode | codex | all',
         },
         enabled: { type: 'boolean' },
         confirm: confirmProp.confirm,

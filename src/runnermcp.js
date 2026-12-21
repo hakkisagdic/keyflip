@@ -180,6 +180,11 @@ const mcpTools = [
             'Run a headless Claude Code job on this saved account ("auto": the pacing model picks), in that account\'s own config directory; nothing is switched. owner may then be omitted.',
         },
         model: { type: 'string', description: 'With account: also hold that model pool against the stop.' },
+        mcp: {
+          type: 'string',
+          description:
+            'Name of an MCP set (keyflip mcpreg set): the agent sees only those servers. The command must be claude, codex or gemini itself.',
+        },
         light: {
           type: 'boolean',
           description:
@@ -223,6 +228,7 @@ const mcpTools = [
             critical: args.critical === true,
             'critical-lock': args.criticalLock,
             model: args.model,
+            mcp: args.mcp,
             light: args.light === true,
             priority: args.priority,
             reason: args.reason,
@@ -243,6 +249,7 @@ const mcpTools = [
         log: args.log,
         critical: args.critical === true,
         criticalLock: args.criticalLock,
+        mcpSet: args.mcp,
         light: args.light === true,
         priority: args.priority,
         reason: args.reason,

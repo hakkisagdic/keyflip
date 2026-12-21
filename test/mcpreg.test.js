@@ -85,7 +85,7 @@ test('gemini: an existing settings.json survives with every unrelated key', func
   assert.deepStrictEqual(cfg.mcpServers.keyflip.args, ['/opt/keyflip/bin/keyflip.js', 'mcp']);
 });
 
-test('opencode: servers go under mcp in its own shape, and a JSONC file is reported, never rewritten', function () {
+test('opencode: servers go under mcp in its own shape, in opencode.json or opencode.jsonc, comments kept', function () {
   const ctx = makeCtx();
   const dir = path.join(ctx.home, '.config', 'opencode');
   fs.mkdirSync(dir, { recursive: true });
@@ -99,15 +99,22 @@ test('opencode: servers go under mcp in its own shape, and a JSONC file is repor
   cfg = read(file);
   assert.deepStrictEqual(cfg.mcp, {});
 
-  // Same machine, only opencode.jsonc: keyflip cannot rewrite it without dropping comments.
+  // Only opencode.jsonc: the server goes in, and the user's comments and layout stay (FAB-1904).
   const ctx2 = makeCtx();
   const dir2 = path.join(ctx2.home, '.config', 'opencode');
   fs.mkdirSync(dir2, { recursive: true });
   const jsonc = path.join(dir2, 'opencode.jsonc');
-  fs.writeFileSync(jsonc, '{\n  // mine\n  "model": "x"\n}\n');
+  const mine =
+    '{\n  // mine\n  "model": "x", // why\n  "mcp": {\n    "own": { "type": "local", "command": ["o"] },\n  },\n}\n';
+  fs.writeFileSync(jsonc, mine);
   mcpreg.add(ctx2, 'files', { command: 'npx', args: ['-y', 'x'] });
-  assert.strictEqual(mcpreg.setEnabled(ctx2, 'files', 'opencode', true), 'skipped-jsonc');
-  assert.strictEqual(fs.readFileSync(jsonc, 'utf8'), '{\n  // mine\n  "model": "x"\n}\n');
+  assert.strictEqual(mcpreg.setEnabled(ctx2, 'files', 'opencode', true), 'applied');
+  const out = fs.readFileSync(jsonc, 'utf8');
+  assert.ok(out.startsWith(mine.slice(0, mine.indexOf('\n  },'))), 'everything above the new member is as it was');
+  assert.match(out, /"files": \{\s+"type": "local",\s+"command": \[\s+"npx",\s+"-y",\s+"x"\s+\]\s+\},/);
+  assert.deepStrictEqual(mcpreg.surfaces(ctx2).filter((r) => r.id === 'opencode')[0].servers, ['files']);
+  mcpreg.setEnabled(ctx2, 'files', 'opencode', false);
+  assert.strictEqual(fs.readFileSync(jsonc, 'utf8'), mine);
   assert.strictEqual(fs.existsSync(path.join(dir2, 'opencode.json')), false);
 });
 
@@ -162,7 +169,8 @@ test('surfaces(): ready rows name their servers; unwritable agents are listed WI
   assert.strictEqual(mcpreg.surfaces(ctx).filter((r) => r.id === 'kiro')[0].state, 'will-create');
   mcpreg.setEnabled(ctx, 'mine', 'kiro', true);
   assert.strictEqual(mcpreg.surfaces(ctx).filter((r) => r.id === 'kiro')[0].state, 'ready');
-  ['codex', 'continue', 'copilot'].forEach(function (id) {
+  assert.strictEqual(byId.codex.state, 'not-installed');
+  ['continue', 'copilot'].forEach(function (id) {
     assert.strictEqual(byId[id].supported, false);
     assert.ok(byId[id].reason && byId[id].reason.length > 10, id + ' must say why');
   });
