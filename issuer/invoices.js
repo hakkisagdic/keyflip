@@ -9,7 +9,8 @@
 //
 // IDEMPOTENT. A provider repeats its webhooks, and Stripe reports one payment as two events. Each line has a
 // `key` (provider + kind + the provider's own payment or refund id); a key that is already there is not
-// written again.
+// written again. A refund without an id of its own cannot be told from its repeat: the second one is written and
+// flagged `maybe-repeat`, and the operator says which it was (accept or ignore).
 //
 // A line never holds an e-mail address, a license token or a provider secret; orderId joins it to the license.
 //
@@ -18,6 +19,7 @@
 //   refund   { at, key, kind, provider, orderId, paymentId, currency, gross, vat, flags, recordedAt }
 //   amount   what a payment lacked, added by the operator: plan, tax, currency, gross, net, vat, note
 //   accept   the operator looked at a flagged line and it is right: { of: <key>, note }
+//   ignore   the operator looked at a flagged refund and it never happened (a repeat, a forged notice): { of, note }
 //
 // `at` is when the money moved (the provider's time when it sends one), `recordedAt` when the line was written.
 // Unknown stays unknown: a missing amount or tax is null and a flag, never 0, and a report lists it.
@@ -186,10 +188,23 @@ class InvoiceLedger {
       if (gross <= before) return { recorded: false, duplicate: true, line: null };
       gross -= before;
     }
+    const now = this.now();
+    const at = timeOf(m.at, now);
     const id = m.refundId || (gross === null ? 'unknown' : m.cumulative ? 'total-' + (before + gross) : String(gross));
+    let key = provider + ':refund:' + paymentId + ':' + id;
     const flags = [];
+    if (!m.refundId && !m.cumulative && this.keys.has(key)) {
+      const like = this._of(provider, paymentId, 'refund').filter((l) => l.key === key || l.key.startsWith(key + '#'));
+      // the provider's own time of the event is the same: the same notice, sent again
+      if (m.at != null && like.some((l) => l.at === at)) return { recorded: false, duplicate: true, line: like[0] };
+      key += '#' + (like.length + 1);
+      flags.push('maybe-repeat');
+    }
     if (gross === null) flags.push('no-amount');
     if (!paid) flags.push('no-payment');
+    // the provider's signature covers neither the amount nor the refund's own id (iyzico): one signed notice can
+    // be sent again as another refund, so each such line waits for the statement
+    if (gross !== null && m.signed === false) flags.push('amount-not-signed');
     let vat = null;
     if (paid && gross !== null) {
       if (m.currency !== paid.currency) flags.push('currency-differs');
@@ -199,10 +214,9 @@ class InvoiceLedger {
         if (p.vat !== null) vat = money.refundTax(p.gross, p.vat, before, gross);
       }
     }
-    const now = this.now();
     return this._append({
-      at: timeOf(m.at, now),
-      key: provider + ':refund:' + paymentId + ':' + id,
+      at: at,
+      key: key,
       kind: 'refund',
       provider: provider,
       orderId: orderId,
@@ -215,8 +229,12 @@ class InvoiceLedger {
     });
   }
 
+  _ignored(line) {
+    return this.keys.has('ignore:' + line.key);
+  }
+
   _refunded(provider, paymentId) {
-    return this._of(provider, paymentId, 'refund').reduce((n, l) => n + (l.gross || 0), 0);
+    return this._of(provider, paymentId, 'refund').reduce((n, l) => n + (this._ignored(l) ? 0 : l.gross || 0), 0);
   }
 
   // By the payment's own id, else by the order: a refund notice may carry only one of them.
@@ -272,6 +290,24 @@ class InvoiceLedger {
     });
   }
 
+  // The operator checked a flagged refund line and no money went back: it stays in the file and counts nowhere.
+  // Only a refund: a payment that is not there is a question for the provider, not a line to skip.
+  ignore(key, note) {
+    const line = this.keys.get(key);
+    if (!line) throw new Error('no line ' + key + ' in the ledger');
+    if (line.kind !== 'refund' || !line.flags.length) throw new Error('only a flagged refund can be ignored');
+    if (!note || !String(note).trim()) throw new Error('say why the line is not a refund');
+    const now = this.now();
+    return this._append({
+      at: now,
+      key: 'ignore:' + key,
+      kind: 'ignore',
+      of: key,
+      note: String(note).slice(0, 200),
+      recordedAt: now,
+    });
+  }
+
   // A payment line with what was added later. The date stays the date of the payment.
   resolved(payment) {
     const added = this._of(payment.provider, payment.paymentId, 'amount');
@@ -316,14 +352,17 @@ class InvoiceLedger {
     };
     this.lines.forEach((raw) => {
       if ((raw.kind !== 'payment' && raw.kind !== 'refund') || periodOf(raw.at) !== period) return;
+      if (this._ignored(raw)) return;
       const link = raw.kind === 'payment' ? raw : this._paymentOf(raw.provider, raw.paymentId, raw.orderId);
       const paid = link && this.resolved(link);
       const l = raw.kind === 'payment' ? paid : raw;
       let vat = l.vat;
       let flags = l.flags;
       if (l.kind === 'refund' && paid) {
-        // the payment, or its amount, may have been recorded after the refund
-        if (vat === null) vat = this._lateRefundTax(l, paid);
+        // the payment, or its amount, may have been recorded after the refund; and a refund that turned out not
+        // to be one had taken its share of the tax from the refunds after it
+        const others = this._of(l.provider, l.paymentId, 'refund');
+        if (vat === null || others.some((o) => this._ignored(o))) vat = this._lateRefundTax(l, paid);
         flags = flags.filter((f) => f !== 'no-payment');
       }
       const unknown = l.gross === null || vat === null;
@@ -364,7 +403,7 @@ class InvoiceLedger {
     let before = 0;
     for (const l of this._of(refund.provider, refund.paymentId, 'refund')) {
       if (l === refund) break;
-      before += l.gross || 0;
+      if (!this._ignored(l)) before += l.gross || 0;
     }
     return money.refundTax(paid.gross, paid.vat, before, refund.gross);
   }
@@ -436,6 +475,7 @@ const USAGE = [
   '       node issuer/invoices.js reconcile <provider> <statement.csv> [YYYY-MM]',
   '       node issuer/invoices.js amount <provider> <paymentId> <1250.00> <TRY|USD> [plan]',
   '       node issuer/invoices.js accept <key> <why>',
+  '       node issuer/invoices.js ignore <key> <why>   (a flagged refund that never happened)',
 ].join('\n');
 
 function main(argv, deps) {
@@ -466,8 +506,8 @@ function main(argv, deps) {
     print(JSON.stringify(r, null, 2));
     return 0;
   }
-  if (cmd === 'accept' && a && b) {
-    const r = new InvoiceLedger({ file: file, now: deps.now }).accept(a, argv.slice(2).join(' '));
+  if ((cmd === 'accept' || cmd === 'ignore') && a && b) {
+    const r = new InvoiceLedger({ file: file, now: deps.now })[cmd](a, argv.slice(2).join(' '));
     print(JSON.stringify(r, null, 2));
     return 0;
   }

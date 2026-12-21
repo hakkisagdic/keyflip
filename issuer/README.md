@@ -265,7 +265,9 @@ merchant of record invoices its buyers itself. Nothing here sends anything.
 - **Whole minor units.** An amount is kuruş or cents, never a fraction. The
   rounding rules are at the top of `money.js`: VAT inside a price is rounded half
   up once per payment, and refunds in parts give back exactly the VAT of the payment.
-- **Append-only.** No line is changed or removed. A repeated webhook writes nothing.
+- **Append-only.** No line is changed or removed. A repeated webhook writes nothing;
+  only a second equal refund without a reference or a time of its own cannot be told
+  from a repeat, so it is written with the flag `maybe-repeat`.
 - **Unknown is not zero.** A line that lacks its amount, plan or VAT rate, or whose
   amount is not the catalogue price, carries a flag, and the report stays open.
 - **No personal data.** A line has order and payment ids, no e-mail address.
@@ -286,6 +288,7 @@ node issuer/invoices.js report 2026-12                          # VAT and revenu
 node issuer/invoices.js reconcile iyzico statement.csv 2026-12  # against the provider's own statement
 node issuer/invoices.js amount iyzico <paymentId> 1250.00 TRY   # an amount or plan the webhook lacked
 node issuer/invoices.js accept <key> "10 % coupon"              # a flagged line that is right
+node issuer/invoices.js ignore <key> "sent twice"               # a flagged refund that never happened
 ```
 
 `report` and `reconcile` exit with `2` while something is open. The statement is a
@@ -295,7 +298,10 @@ that money moved and no webhook arrived: that customer may still wait for a lice
 
 **iyzico:** its webhook signature does not cover the amount, and a notice may come
 without one. Such lines carry `amount-not-signed` or `no-amount`: check them
-against the statement, then use `accept` or `amount`.
+against the statement, then use `accept` or `amount`. All partial refunds of one
+payment carry the same signature, so a refund line is proof that a notice came, not
+that money went back: one that the statement does not have is closed with `ignore`.
+A refund counts only with the status `SUCCESS`.
 
 ---
 
