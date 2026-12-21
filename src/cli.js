@@ -10646,7 +10646,8 @@ async function cmdRecall(ctx, rest) {
 // Kiro, Gemini, Command Code and the foreign adapters through the same shape, and no live store is modified.
 const CONV_USAGE = [
   'usage: keyflip conv [list] [--app claude,codex,kiro,…] [--since 7d] [--cwd <dir>] [--search T] [--account <name>] [--no-subagents] [--limit N] [--json]',
-  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw] [--images]',
+  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--mine] [--raw] [--images]',
+  '                                     --mine keeps only what you typed: no answers, tool output, reminders or agent messages',
   '                                     --images finds pictures by a phrase via their Qwen3-VL vectors (needs `conv index --embed-images`)',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
@@ -12816,6 +12817,11 @@ async function cmdConv(ctx, rest) {
     const query = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!query) return fail(CONV_USAGE);
     const mode = convMode(args) || 'hybrid';
+    if (args.indexOf('--mine') !== -1) {
+      if (sub === 'context') return fail('--mine belongs to `conv search`: a context block needs the answers too.');
+      const other = args.indexOf('--raw') !== -1 ? '--raw' : args.indexOf('--images') !== -1 ? '--images' : null;
+      if (other) return fail('--mine keeps only what you typed, and ' + other + ' searches something else: drop one.');
+    }
     if (sub === 'search' && args.indexOf('--images') !== -1) {
       const badMode = ['--raw', '--lexical', '--semantic', '--hybrid', '--exact'].filter(function (flag) {
         return args.indexOf(flag) !== -1;
@@ -12892,6 +12898,8 @@ async function cmdConv(ctx, rest) {
       hasImage: args.indexOf('--has-image') !== -1,
       // FAB-2914 D2: also search the raw layer (tool inputs/outputs, thinking, cut text); hits name their layer.
       raw: args.indexOf('--raw') !== -1,
+      // FAB-5087: only the owner's own words.
+      mine: args.indexOf('--mine') !== -1,
       // FAB-4937: skip the sign-bit prefilter and score every vector (the old, slower exact path).
       exact: args.indexOf('--exact') !== -1,
     };
@@ -12965,8 +12973,17 @@ async function cmdConv(ctx, rest) {
         vectors: r.vectors || 0,
         ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
+        ...(qopts.mine ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
       });
-    if (!r.hits.length) return print('No conversation matched "' + query + '".');
+    if (r.mineUnread)
+      print(
+        style.warn('·') +
+          ' ' +
+          r.mineUnread +
+          ' weaker matching conversation(s) were not read for --mine: narrow with --app/--since/--cwd or a rarer word.',
+      );
+    if (!r.hits.length)
+      return print((qopts.mine ? 'Nothing you typed matched "' : 'No conversation matched "') + query + '".');
     return convPrintHits(query, r, limit.value);
   }
 

@@ -925,3 +925,22 @@ test('FAB-4808: pools.kaggleCommand and the pace thresholds validate', function 
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('FAB-5087: conv.extraOpencodeDbs takes absolute paths only, as text or as a JSON array', function () {
+  const ctx = makeCtx();
+  const key = 'conv.extraOpencodeDbs';
+  const abs = path.resolve(path.sep, 'data', 'a');
+  try {
+    assert.deepStrictEqual(config.get(ctx, key), []);
+    assert.deepStrictEqual(config.set(ctx, key, abs + ', ~/b, ' + abs), [abs, '~/b']);
+    assert.deepStrictEqual(config.set(ctx, key, JSON.stringify([abs])), [abs]);
+    ['relative/x', abs + ',../y', '["x"]', '{"a":1}'].forEach(function (bad) {
+      assert.throws(() => config.set(ctx, key, bad), undefined, bad);
+    });
+    assert.deepStrictEqual(config.get(ctx, key), [abs], 'a refused value stores nothing');
+    fs.writeFileSync(path.join(ctx.configDir, 'config.json'), JSON.stringify({ [key]: ['relative'] }));
+    assert.deepStrictEqual(config.get(ctx, key), [], 'a hand-edited relative path is not used');
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});

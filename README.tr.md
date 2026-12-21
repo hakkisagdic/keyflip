@@ -1053,6 +1053,7 @@ keyflip conv index --embed --embed-batch 8 --embed-pause-ms 500 --max-embed 300 
 keyflip conv index --schedule --interval 30        # kendini güncel tut (macOS'ta launchd, Linux'ta cron)
 keyflip conv search "database migration"          # şimdi BM25; vektörler varsa hibrit
 keyflip conv search "database migration" --account gmail   # …ve yalnızca o hesabın sohbetleri
+keyflip conv search "database migration" --mine   # …ve yalnızca senin yazdıkların (yanıt, araç çıktısı, hatırlatma yok)
 keyflip conv context "database migration"         # yapıştırmaya hazır RAG bloğu, kaynak atıflı
 keyflip conv show a7dc93d0                        # tek sohbeti oku, gürültüsüz
 keyflip conv export --all --obsidian --out ~/Documents/Vault
@@ -1198,6 +1199,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   üzerinde tek seferlik geçiş için `keyflip conv index --embed --rebuild-profanity` çalıştırabilir
   (yalnızca maskelenen metni değişen parçalar yeniden gömülür) ve etkin ayar ile maskelenen parça
   sayısını `keyflip conv status` veya `keyflip_conv_status` üzerinden görebilirsiniz.
+- **Bilinen klasörlerin dışındaki bir opencode veritabanı** (kendi veri klasörü olan bir ajan) adını verince
+  dizine girer: `keyflip config set conv.extraOpencodeDbs /yol/opencode.db,~/baska/data` (mutlak yollar, dosya
+  ya da klasörü). Veritabanı bulunmayan yer `conv index` çıktısında söylenir.
+- **`conv search --mine`** senin sözlerini dizinde zaten duran parçalardan ayırır, yeniden dizinleme gerekmez.
+  Alt ajan oturumları dışarıda kalır; bir betiğin kendi oturumundan gönderdiği istem yazılmış sayılır. Hibrit ve
+  anlamsal kipte vektör bütün turu temsil eder, gösterilen metin yalnızca senindir.
 - **Geçmiş sohbet dosyasından uzun yaşar (`conv.keepDeleted`, varsayılan `on`).** Bir kaynak dosya
   silinince satırı, parça metni ve vektörleri indekste kalır: `conv search`, `list`, `context` ve `show`
   onu diğer sohbetler gibi ele alır. `conv show` / `keyflip_conv_show` / `conv export`, silinmiş sohbeti

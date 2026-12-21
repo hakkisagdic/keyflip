@@ -1018,6 +1018,7 @@ keyflip conv index --embed --embed-batch 8 --embed-pause-ms 500 --max-embed 300 
 keyflip conv index --schedule --interval 30        # keep it current unattended (launchd on macOS, cron on Linux)
 keyflip conv search "database migration"          # BM25 now; hybrid once vectors exist
 keyflip conv search "database migration" --account gmail   # …and only that account's chats
+keyflip conv search "database migration" --mine   # …and only what you typed (no answers, tool output, reminders)
 keyflip conv context "database migration"         # a ready-to-paste RAG block with cited sources
 keyflip conv show a7dc93d0                        # read one chat, noise stripped
 keyflip conv export --all --obsidian --out ~/Documents/Vault
@@ -1159,6 +1160,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   `keyflip conv index --embed --rebuild-profanity` (only chunks whose masked text changed are
   re-embedded), and inspect the active setting and masked chunk count via `keyflip conv status` or
   `keyflip_conv_status`.
+- **An opencode database outside the known folders** (an agent with its own data folder) is indexed once you
+  name it: `keyflip config set conv.extraOpencodeDbs /path/to/opencode.db,~/other/data` (absolute paths, a
+  file or its folder). A named place without a database is reported by `conv index`.
+- **`conv search --mine`** cuts your own words out of the chunks the index already holds, so no re-index is
+  needed. Subagent sessions are left out; a prompt that a script sent through a session of its own still
+  counts as typed. In hybrid and semantic mode the vectors stand for the whole turn, the text shown is yours alone.
 - **History outlives the chat file (`conv.keepDeleted`, default `on`).** When a source file is deleted,
   its row, chunk text and vectors stay in the index: `conv search`, `list`, `context` and `show` treat it
   like any other conversation. `conv show` / `keyflip_conv_show` / `conv export` rebuild a deleted

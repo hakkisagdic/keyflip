@@ -8,10 +8,11 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as sq from './sqliteread.js';
+import * as config from './config.js';
 
 const MAX_SCAN_ROWS = 1000000;
 const MAX_SCAN_BYTES = 2 * 1024 * 1024 * 1024;
-const CACHE_MAX = 4;
+const CACHE_MAX = 8; // one entry per database: conv.extraOpencodeDbs can name several
 const storeCache = new Map();
 
 function envOf(ctx) {
@@ -114,6 +115,29 @@ function peekJsonType(head) {
   return null;
 }
 
+// The databases the user named in `conv.extraOpencodeDbs`: an opencode run with its own data folder
+// (another XDG_DATA_HOME, an agent's private home) keeps its chats outside the known places. An entry
+// is the database file, or a folder that holds `opencode.db` or `opencode/opencode.db`.
+// Returns { files, missing }: a named place without a database is reported, never passed over.
+function extraStores(ctx) {
+  const files = [];
+  const missing = [];
+  if (!ctx || !ctx.configDir) return { files: files, missing: missing };
+  config.get(ctx, 'conv.extraOpencodeDbs').forEach(function (entry) {
+    const p = entry === '~' || entry.indexOf('~/') === 0 ? path.join(homeOf(ctx), entry.slice(1)) : entry;
+    const found = [p, path.join(p, 'opencode.db'), path.join(p, 'opencode', 'opencode.db')].find(function (f) {
+      try {
+        return fs.statSync(f).isFile();
+      } catch {
+        return false;
+      }
+    });
+    if (found) files.push(found);
+    else missing.push({ file: p, reason: 'no opencode database there (named in conv.extraOpencodeDbs)' });
+  });
+  return { files: files, missing: missing };
+}
+
 // Discover existing opencode SQLite database files on this machine, newest first.
 function storePaths(ctx) {
   const env = envOf(ctx);
@@ -129,6 +153,8 @@ function storePaths(ctx) {
   if (env && env.XDG_DATA_HOME) push(path.join(env.XDG_DATA_HOME, 'opencode', 'opencode.db'));
   push(path.join(home, '.local', 'share', 'opencode', 'opencode.db'));
   push(path.join(home, 'AppData', 'Local', 'opencode', 'opencode.db'));
+  const extra = extraStores(ctx);
+  extra.files.forEach(push);
 
   const out = [];
   const seen = new Set();
@@ -147,6 +173,7 @@ function storePaths(ctx) {
   out.sort(function (a, b) {
     return b.mtimeMs - a.mtimeMs;
   });
+  out.missing = extra.missing;
   return out;
 }
 
@@ -455,7 +482,7 @@ function discover(ctx) {
   const stores = storePaths(ctx);
   const rows = [];
   const seen = new Set();
-  const skipped = [];
+  const skipped = stores.missing.slice();
   const warnings = [];
   for (const s of stores) {
     let store;
