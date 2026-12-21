@@ -631,16 +631,93 @@ function sameCapture(snapPath, snapText, cookieDest, staged) {
   }
 }
 
+function nextBackupSeq(dir, stem, ext) {
+  let maxSeq = -1;
+  try {
+    const names = fs.readdirSync(dir);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (name === stem + ext) {
+        if (maxSeq < 0) maxSeq = 0;
+        continue;
+      }
+      if (name.indexOf(stem + '.') === 0 && (!ext || name.endsWith(ext))) {
+        const mid = ext ? name.slice(stem.length + 1, name.length - ext.length) : name.slice(stem.length + 1);
+        if (/^\d+$/.test(mid)) {
+          const seq = Number(mid);
+          if (seq > maxSeq) maxSeq = seq;
+        }
+      }
+    }
+  } catch {
+    /* ignore: exclusive open below still guarantees uniqueness */
+  }
+  return maxSeq + 1;
+}
+
+function copyBackupExclusive(src, dir, stem, ext) {
+  fs.mkdirSync(dir, { recursive: true });
+  const data = fs.readFileSync(src);
+  for (let n = nextBackupSeq(dir, stem, ext); ; n++) {
+    const name = n === 0 ? stem + ext : stem + '.' + n + ext;
+    const dest = path.join(dir, name);
+    let fd;
+    try {
+      fd = fs.openSync(dest, 'wx', 0o600);
+    } catch (e) {
+      if (e && e.code === 'EEXIST') continue;
+      throw e;
+    }
+    try {
+      fs.writeFileSync(fd, data);
+    } catch (e) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+      try {
+        fs.unlinkSync(dest);
+      } catch {
+        /* ignore */
+      }
+      throw e;
+    }
+    fs.closeSync(fd);
+    return dest;
+  }
+}
+
+function backupSortKey(name, prefix, ext) {
+  let body = name.slice(prefix.length);
+  if (ext && body.endsWith(ext)) body = body.slice(0, -ext.length);
+  const m = /^(.*?)\.(\d+)$/.exec(body);
+  return m ? { stem: m[1], seq: Number(m[2]) } : { stem: body, seq: 0 };
+}
+
+function compareBackupEntries(prefix, ext) {
+  return function (a, b) {
+    const ka = backupSortKey(a, prefix, ext);
+    const kb = backupSortKey(b, prefix, ext);
+    if (ka.stem !== kb.stem) return ka.stem < kb.stem ? -1 : 1;
+    if (ka.seq !== kb.seq) return ka.seq - kb.seq;
+    return a < b ? -1 : a > b ? 1 : 0;
+  };
+}
+
 function pruneConfigBackups(ctx, keep) {
   try {
     const bdir = path.join(ctx.configDir, 'backups');
-    ['config-', 'cookies-'].forEach(function (prefix) {
+    [
+      { prefix: 'config-', ext: '.json' },
+      { prefix: 'cookies-', ext: '' },
+    ].forEach(function (kind) {
       const entries = fs
         .readdirSync(bdir)
         .filter(function (n) {
-          return n.indexOf(prefix) === 0;
+          return n.indexOf(kind.prefix) === 0;
         })
-        .sort();
+        .sort(compareBackupEntries(kind.prefix, kind.ext));
       for (let i = 0; i < entries.length - keep; i++) fs.rmSync(path.join(bdir, entries[i]), { force: true });
     });
   } catch (e) {
@@ -679,9 +756,8 @@ function applyFromProfile(ctx, name, opts) {
   // Back up config.json once (keep the last few).
   try {
     const ts = String(ctx.now()).replace(/[:.]/g, '-');
-    const backup = path.join(ctx.configDir, 'backups', 'config-' + ts + '.json');
-    fs.mkdirSync(path.dirname(backup), { recursive: true });
-    fs.copyFileSync(cp, backup);
+    const bdir = path.join(ctx.configDir, 'backups');
+    copyBackupExclusive(cp, bdir, 'config-' + ts, '.json');
     pruneConfigBackups(ctx, 5);
   } catch (e) {
     /* non-fatal */
@@ -750,9 +826,8 @@ function signOutApp(ctx) {
   try {
     const ts = String(ctx.now()).replace(/[:.]/g, '-');
     const bdir = path.join(ctx.configDir, 'backups');
-    fs.mkdirSync(bdir, { recursive: true });
-    fs.copyFileSync(cp, path.join(bdir, 'config-' + ts + '.json'));
-    if (hasCookies) fs.copyFileSync(ck, path.join(bdir, 'cookies-' + ts));
+    copyBackupExclusive(cp, bdir, 'config-' + ts, '.json');
+    if (hasCookies) copyBackupExclusive(ck, bdir, 'cookies-' + ts, '');
     pruneConfigBackups(ctx, 5);
   } catch (e) {
     /* non-fatal */
@@ -871,6 +946,7 @@ export {
   snapshotToProfile,
   applyFromProfile,
   signOutApp,
+  pruneConfigBackups,
   activeProfileName,
   readLiveTokenCache,
   hasProfile,
