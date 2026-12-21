@@ -33,6 +33,7 @@ const KINDS = [
   'job.orphan-active',
   'job.orphan-busy',
   'runner.flag',
+  'runner.slow',
   'run.priority',
   'switch.request',
   'switch.wait',

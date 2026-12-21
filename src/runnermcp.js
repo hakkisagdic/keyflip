@@ -39,7 +39,7 @@ const mcpTools = [
     name: 'keyflip_state',
     title: 'What is going on now',
     description:
-      'One read-only answer to "what is going on now": the active account per tool and surface, the keyflip job runner and its running jobs with their critical sections (a switch must wait for those), any pending desktop switch with its step and the reason it waits, the last 20 ledger events, and the login-health snapshot. Ask this before proposing or performing an account switch.',
+      'One read-only answer to "what is going on now": the active account per tool and surface, the keyflip job runner and its running jobs with their critical sections (a switch must wait for those), how long passes of the runner take and how late its event loop runs (runnerLoop), any pending desktop switch with its step and the reason it waits, the last 20 ledger events, and the login-health snapshot. Ask this before proposing or performing an account switch.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {

@@ -28,6 +28,7 @@ import crypto from 'crypto';
 import { spawn as nodeSpawn } from 'child_process';
 import { run as execRun, runAsync as execRunAsync } from './exec.js';
 import { atomicWrite } from './fsutil.js';
+import { createLoopStats } from './runnerloopstats.js';
 import { redact } from './redact.js';
 import * as ledger from './ledger.js';
 import * as selfbin from './selfbin.js';
@@ -2050,7 +2051,31 @@ function serve(ctx, opts) {
     const slowEvery = Math.max(1, Math.round(slowEveryMs / pollMs)); // liveness and lock checks every ~2 s
     let flagCheckBusy = false;
     let idleCheckBusy = false;
+    let idleDueFrom = null; // when the running idle pass started, or the last one it kept from starting was due
     const cpuSampleCache = { atMs: null, sample: null, inflight: null };
+    const loopStats = createLoopStats(
+      runnerDir(ctx),
+      Object.assign(
+        {
+          limits: function () {
+            return {
+              passMs: _config.get(ctx, 'runner.slowPassSec') * 1000,
+              loopMs: _config.get(ctx, 'runner.slowLoopMs'),
+            };
+          },
+          onSlow: function (ev) {
+            ledger.append(ctx, {
+              kind: 'runner.slow',
+              surface: 'runner',
+              pid: process.pid,
+              result: 'slow',
+              reason: 'series=' + ev.series + ' ms=' + ev.ms + ' p95=' + ev.p95,
+            });
+          },
+        },
+        opts.loopStats || {},
+      ),
+    );
     const stopAc = new AbortController();
     const maybeArchive = function () {
       if (lastArchiveMs && Date.now() - lastArchiveMs < archiveEveryMs) return;
@@ -2062,10 +2087,11 @@ function serve(ctx, opts) {
       }
     };
     const maybeCheckFlags = function () {
-      if (flagCheckBusy || stopped) return;
+      if (stopped) return;
+      if (flagCheckBusy) return loopStats.skip();
       flagCheckBusy = true;
-      Promise.resolve()
-        .then(function () {
+      loopStats
+        .pass('flagPassMs', function () {
           return checkFlags(
             ctx,
             flagState,
@@ -2080,12 +2106,19 @@ function serve(ctx, opts) {
         });
     };
     const maybeCheckIdle = function () {
-      if (idleCheckBusy || stopped) return;
+      if (stopped) return;
       const nowMs = nowMsOf(opts.deps);
       const everyMs =
         typeof opts.idleSampleEveryMs === 'number' && opts.idleSampleEveryMs >= 0
           ? opts.idleSampleEveryMs
           : IDLE_SAMPLE_INTERVAL_MS;
+      if (idleCheckBusy) {
+        if (nowMs - idleDueFrom >= everyMs) {
+          idleDueFrom = nowMs;
+          loopStats.skip();
+        }
+        return;
+      }
       if (
         typeof idleState.lastIdleAt === 'number' &&
         nowMs >= idleState.lastIdleAt &&
@@ -2094,8 +2127,9 @@ function serve(ctx, opts) {
         return;
       }
       idleCheckBusy = true;
-      Promise.resolve()
-        .then(function () {
+      idleDueFrom = nowMs;
+      loopStats
+        .pass('idlePassMs', function () {
           return checkIdle(
             ctx,
             idleState,
@@ -2130,6 +2164,7 @@ function serve(ctx, opts) {
     };
     tick();
     const iv = setInterval(tick, pollMs);
+    loopStats.start();
     let watcher = null;
     try {
       // opts.watch: test seam (same signature as fs.watch); file events can lag by many seconds on a loaded
@@ -2154,6 +2189,7 @@ function serve(ctx, opts) {
       stopped = true;
       stopAc.abort();
       clearInterval(iv);
+      loopStats.stop();
       if (watcher) watcher.close();
       const cur = readRunner(ctx);
       if (cur && cur.pid === process.pid) fs.rmSync(runnerFile(ctx), { force: true });
