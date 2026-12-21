@@ -944,3 +944,25 @@ test('FAB-5087: conv.extraOpencodeDbs takes absolute paths only, as text or as a
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }
 });
+
+test('FAB-4848: pools.allocations is a map of account to text; a bad key or text is refused and dropped on read', function () {
+  const ctx = makeCtx();
+  try {
+    assert.deepStrictEqual(config.get(ctx, 'pools.allocations'), {});
+    config.get(ctx, 'pools.allocations').leak = 'x'; // a copy: the default stays empty
+    assert.deepStrictEqual(config.get(ctx, 'pools.allocations'), {});
+    const set = config.set(ctx, 'pools.allocations', '{"console:acc":"tests only","api":"general"}');
+    assert.deepStrictEqual(set, { api: 'general', 'console:acc': 'tests only' });
+    assert.deepStrictEqual(config.get(ctx, 'pools.allocations'), set);
+    assert.deepStrictEqual(config.getAll(ctx)['pools.allocations'], set);
+    ['[]', 'text', '{"a b":"x"}', '{"api:a:model":"x"}', '{"api":""}', '{"api":3}', '{"constructor":"x"}'].forEach(
+      (v) => assert.throws(() => config.set(ctx, 'pools.allocations', v), v),
+    );
+    assert.throws(() => config.set(ctx, 'pools.allocations', { api: 'x'.repeat(201) }));
+    assert.deepStrictEqual(config.get(ctx, 'pools.allocations'), set);
+    fs.writeFileSync(config.configPath(ctx), JSON.stringify({ 'pools.allocations': { api: 7 } }));
+    assert.deepStrictEqual(config.get(ctx, 'pools.allocations'), {});
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});

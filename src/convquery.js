@@ -15,6 +15,7 @@ const SWITCHES = [
   '--raw',
   '--images',
   '--has-image',
+  '--mine',
   '--no-subagents',
   '--no-redact',
   '--json',
