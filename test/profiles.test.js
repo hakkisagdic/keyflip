@@ -229,6 +229,16 @@ test('pace-standstill.json and api-accounts.json never list as accounts', functi
   assert.strictEqual(profiles.isValidName('api-accounts'), false);
 });
 
+test('notify-app-state.json never lists as an account', function () {
+  const dir = tmpdir();
+  profiles.write(dir, { name: 'alice', email: 'alice@example.com' });
+  fs.writeFileSync(path.join(dir, 'notify-app-state.json'), JSON.stringify({ permissionKnown: true }), {
+    mode: 0o600,
+  });
+  assert.deepStrictEqual(profiles.list(dir), ['alice']);
+  assert.strictEqual(profiles.isValidName('notify-app-state'), false);
+});
+
 test('isEnabled and setEnabled toggle profile enabled state without deleting credentials', function () {
   const ctx = makeCtx();
   writeClaude(ctx, { oauthAccount: { emailAddress: 'alice@example.com', accountUuid: 'uuid-1' }, userID: 'u1' });

@@ -576,3 +576,866 @@ test('request() keeps only the known source marker on an action', function () {
   dr.request(ctx, { kind: 'account', target: 'c', source: 'desktop-quota' });
   assert.strictEqual(dr.readPending(ctx).actions[0].source, 'desktop-quota');
 });
+
+test('legacy quit-failed returns structured detail and episode-deduped owner notice', async function () {
+  const ctx = makeCtx();
+  const a = app({ quitWorks: false });
+  const t0 = 1800000000000;
+  dr.request(ctx, { kind: 'account', target: 'gmail' }, { nowMs: t0 });
+  const r1 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: t0 }));
+  assert.strictEqual(r1.state, 'quit-failed');
+  assert.strictEqual(r1.ownerNotified, true);
+  assert.match(r1.reason, /method=.*dialog=.*K4=.*busy=/);
+  const r2 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: t0 + 31 * 60 * 1000 }));
+  assert.strictEqual(r2.state, 'quit-failed');
+  assert.strictEqual(r2.ownerNotified, false, 'within 60 min episode cooldown');
+  const r3 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: t0 + 62 * 60 * 1000 }));
+  assert.strictEqual(r3.state, 'quit-failed');
+  assert.strictEqual(r3.ownerNotified, true, 'after 60 min episode cooldown');
+});
+
+test('FAB-5063 K1/K2: busy app already on target drops pending without notice; busy app on another account still defers with one notice', async function () {
+  const ctx1 = makeCtx();
+  const a1 = app({ busy: 'session working' });
+  dr.request(ctx1, { kind: 'account', target: 'b' });
+  const deps1 = Object.assign({}, a1.deps, { currentCli: () => 'b', desktopAccount: () => 'a' });
+  const d1 = await dr.processPending(ctx1, deps1);
+  const d2 = await dr.processPending(ctx1, deps1);
+  assert.strictEqual(d1.state, 'deferred');
+  assert.strictEqual(d2.state, 'deferred');
+  const notices1 = a1.log.filter((l) => l.startsWith('notify:'));
+  assert.strictEqual(notices1.length, 1);
+  assert.match(notices1[0], /as soon as it is idle/);
+  assert.ok(!a1.log.includes('quit'));
+  assert.ok(dr.readPending(ctx1));
+
+  const ctx2 = makeCtx();
+  const a2 = app({ busy: 'session working' });
+  dr.request(ctx2, { kind: 'account', target: 'b' });
+  const r = await dr.processPending(
+    ctx2,
+    Object.assign({}, a2.deps, { currentCli: () => 'b', desktopAccount: () => 'b' }),
+  );
+  assert.strictEqual(r.state, 'none');
+  assert.strictEqual(r.dropped, true);
+  assert.strictEqual(a2.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.ok(!a2.log.includes('quit'));
+  assert.strictEqual(dr.readPending(ctx2), null);
+});
+
+test('FAB-5063 K3: busy app already on target with mixed actions drops only the matching account and notifies once for the rest', async function () {
+  const ctx = makeCtx();
+  const a = app({ busy: 'session working' });
+  a.deps.kinds.other = () => ({ ok: true });
+  fs.writeFileSync(
+    path.join(ctx.configDir, dr.PENDING_FILE),
+    JSON.stringify({
+      actions: [
+        { kind: 'account', target: 'b' },
+        { kind: 'other', target: 'x' },
+      ],
+      since: Date.now(),
+      notified: false,
+    }),
+  );
+  const deps = Object.assign({}, a.deps, { currentCli: () => 'b', desktopAccount: () => 'b' });
+  const r1 = await dr.processPending(ctx, deps);
+  assert.strictEqual(r1.state, 'deferred');
+  assert.deepStrictEqual(dr.readPending(ctx).actions, [{ kind: 'other', target: 'x' }]);
+  const notices = a.log.filter((l) => l.startsWith('notify:'));
+  assert.strictEqual(notices.length, 1);
+  assert.ok(notices[0].includes('other'), notices[0]);
+  assert.ok(!/switch to b/.test(notices[0]), notices[0]);
+
+  const r2 = await dr.processPending(ctx, deps);
+  assert.strictEqual(r2.state, 'deferred');
+  assert.strictEqual(a.log.filter((l) => l.startsWith('notify:')).length, 1);
+});
+
+test('FAB-5063 K4/K8: auto-restart off drops pending without notice when running on target, while a closed app still applies in place', async function () {
+  const ctx1 = makeCtx();
+  const a1 = app();
+  dr.request(ctx1, { kind: 'account', target: 'b' });
+  const r1 = await dr.processPending(
+    ctx1,
+    Object.assign({}, a1.deps, { enabled: false, currentCli: () => 'b', desktopAccount: () => 'b' }),
+  );
+  assert.strictEqual(r1.state, 'none');
+  assert.strictEqual(r1.dropped, true);
+  assert.strictEqual(a1.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.ok(!a1.log.includes('quit'));
+  assert.strictEqual(dr.readPending(ctx1), null);
+
+  const ctx2 = makeCtx();
+  const a2 = app({ running: false });
+  dr.request(ctx2, { kind: 'account', target: 'b' });
+  const r2 = await dr.processPending(
+    ctx2,
+    Object.assign({}, a2.deps, { currentCli: () => 'b', desktopAccount: () => 'b' }),
+  );
+  assert.strictEqual(r2.state, 'applied');
+  assert.deepStrictEqual(a2.log, ['apply:account:b:closed']);
+  assert.strictEqual(dr.readPending(ctx2), null);
+});
+
+test('FAB-5063 K5: agent path with auto-restart off drops already-on target without notice, trims mixed actions, keeps open flows, and leaves switchViaAgent intact', async function () {
+  const config = await import('../src/config.js');
+  const journal = await import('../src/kfagent/journal.js');
+  const desktophold = await import('../src/desktophold.js');
+
+  const ctx1 = makeCtx();
+  config.set(ctx1, 'desktop.agent', true);
+  const a1 = app();
+  dr.request(ctx1, { kind: 'account', target: 'b' });
+  const r1 = await dr.processPending(
+    ctx1,
+    Object.assign({}, a1.deps, { ui: null, enabled: false, currentCli: () => 'b', desktopAccount: () => 'b' }),
+  );
+  assert.strictEqual(r1.state, 'none');
+  assert.strictEqual(r1.dropped, true);
+  assert.strictEqual(a1.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.ok(!a1.log.includes('quit'));
+  assert.strictEqual(dr.readPending(ctx1), null);
+
+  const ctx2 = makeCtx();
+  config.set(ctx2, 'desktop.agent', true);
+  const a2 = app();
+  a2.deps.kinds.other = () => ({ ok: true });
+  fs.writeFileSync(
+    path.join(ctx2.configDir, dr.PENDING_FILE),
+    JSON.stringify({
+      actions: [
+        { kind: 'account', target: 'b' },
+        { kind: 'other', target: 'x' },
+      ],
+      since: Date.now(),
+      notified: false,
+    }),
+  );
+  const r2 = await dr.processPending(
+    ctx2,
+    Object.assign({}, a2.deps, { ui: null, enabled: false, currentCli: () => 'b', desktopAccount: () => 'b' }),
+  );
+  assert.strictEqual(r2.state, 'disabled');
+  assert.deepStrictEqual(dr.readPending(ctx2).actions, [{ kind: 'other', target: 'x' }]);
+  const notices2 = a2.log.filter((l) => l.startsWith('notify:'));
+  assert.strictEqual(notices2.length, 1);
+  assert.ok(notices2[0].includes('other'), notices2[0]);
+  assert.ok(!/switch to b/.test(notices2[0]), notices2[0]);
+
+  const ctx3 = makeCtx();
+  config.set(ctx3, 'desktop.agent', true);
+  const a3 = app({ busy: 'session working' });
+  const open = journal.open(ctx3, { target: 'b', nowMs: Date.now() });
+  journal.advance(ctx3, open.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: Date.now() });
+  dr.request(ctx3, { kind: 'account', target: 'b' });
+  const r3 = await dr.processPending(
+    ctx3,
+    Object.assign({}, a3.deps, {
+      ui: null,
+      enabled: false,
+      currentCli: () => 'b',
+      desktopAccount: () => 'b',
+      gate: false,
+      notice: () => ({ status: 'done' }),
+    }),
+  );
+  assert.strictEqual(r3.state, 'deferred');
+  assert.strictEqual(journal.listOpen(ctx3).length, 1);
+  assert.ok(dr.readPending(ctx3));
+
+  const ctx4 = makeCtx();
+  const a4 = app();
+  const r4 = await dr.switchViaAgent(
+    ctx4,
+    'b',
+    Object.assign({}, a4.deps, {
+      ui: null,
+      gate: false,
+      desktopAccount: () => 'b',
+      sleep: async () => {},
+      tickMs: 1,
+    }),
+  );
+  assert.strictEqual(r4.state, 'restarted');
+  assert.strictEqual(desktophold.activeHold(ctx4)?.target, 'b');
+  assert.ok(!a4.log.includes('quit'));
+
+  const ctx5 = makeCtx();
+  config.set(ctx5, 'desktop.agent', true);
+  const a5 = app({ running: false });
+  dr.request(ctx5, { kind: 'account', target: 'b' });
+  const r5 = await dr.processPending(
+    ctx5,
+    Object.assign({}, a5.deps, { ui: null, enabled: false, currentCli: () => 'b', desktopAccount: () => 'b' }),
+  );
+  assert.strictEqual(r5.state, 'applied');
+  assert.deepStrictEqual(a5.log, ['apply:account:b:closed']);
+});
+
+test('FAB-5063 K6: unknown or throwing desktopAccount keeps deferral, never throws, and is called at most once per tick', async function () {
+  const ctx1 = makeCtx();
+  const a1 = app({ busy: 'session working' });
+  dr.request(ctx1, { kind: 'account', target: 'b', reason: 'autoswitch' });
+  let calls1 = 0;
+  const r1 = await dr.processPending(
+    ctx1,
+    Object.assign({}, a1.deps, {
+      desktopAccount: () => {
+        calls1++;
+        return null;
+      },
+      usedPct: () => 0,
+      gate: false,
+      currentCli: () => 'b',
+    }),
+  );
+  assert.strictEqual(r1.state, 'deferred');
+  assert.strictEqual(a1.log.filter((l) => l.startsWith('notify:')).length, 1);
+  assert.ok(dr.readPending(ctx1));
+  assert.strictEqual(calls1, 1);
+
+  const ctx2 = makeCtx();
+  const a2 = app({ busy: 'session working' });
+  dr.request(ctx2, { kind: 'account', target: 'b', reason: 'autoswitch' });
+  let calls2 = 0;
+  const r2 = await dr.processPending(
+    ctx2,
+    Object.assign({}, a2.deps, {
+      desktopAccount: () => {
+        calls2++;
+        throw new Error('keychain locked');
+      },
+      usedPct: () => 0,
+      gate: false,
+      currentCli: () => 'b',
+    }),
+  );
+  assert.strictEqual(r2.state, 'deferred');
+  assert.strictEqual(a2.log.filter((l) => l.startsWith('notify:')).length, 1);
+  assert.ok(dr.readPending(ctx2));
+  assert.strictEqual(calls2, 1);
+
+  const ctx3 = makeCtx();
+  const a3 = app();
+  dr.request(ctx3, { kind: 'account', target: 'b' });
+  let calls3 = 0;
+  const r3 = await dr.processPending(
+    ctx3,
+    Object.assign({}, a3.deps, {
+      desktopAccount: () => {
+        calls3++;
+        throw new Error('keychain locked');
+      },
+      gate: false,
+      currentCli: () => 'b',
+    }),
+  );
+  assert.strictEqual(r3.state, 'restarted');
+  assert.strictEqual(calls3, 1);
+
+  const ctx4 = makeCtx();
+  const a4 = app();
+  dr.request(ctx4, { kind: 'account', target: 'b', reason: 'autoswitch' });
+  let calls4 = 0;
+  const r4 = await dr.processPending(
+    ctx4,
+    Object.assign({}, a4.deps, {
+      desktopAccount: () => {
+        calls4++;
+        return null;
+      },
+      usedPct: () => 0,
+      gate: false,
+      currentCli: () => 'b',
+    }),
+  );
+  assert.strictEqual(r4.state, 'restarted');
+  assert.strictEqual(calls4, 1);
+});
+
+test('FAB-5063 K7: idle automatic request on target calls desktopAccount exactly once and drops without restart', async function () {
+  const ctx = makeCtx();
+  const a = app();
+  dr.request(ctx, { kind: 'account', target: 'b', reason: 'autoswitch' });
+  let calls = 0;
+  const r = await dr.processPending(
+    ctx,
+    Object.assign({}, a.deps, {
+      currentCli: () => 'b',
+      desktopAccount: () => {
+        calls++;
+        return 'b';
+      },
+      usedPct: () => 0,
+      gate: false,
+    }),
+  );
+  assert.strictEqual(r.state, 'none');
+  assert.strictEqual(r.dropped, true);
+  assert.strictEqual(calls, 1);
+  assert.ok(!a.log.includes('quit'));
+  assert.strictEqual(a.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.strictEqual(dr.readPending(ctx), null);
+});
+
+test('FAB-5063 race: concurrent pending replacement during desktopAccount read is not erased', async function () {
+  const config = await import('../src/config.js');
+
+  const ctx1 = makeCtx();
+  const a1 = app({ busy: 'session working' });
+  dr.request(ctx1, { kind: 'account', target: 'b' });
+  const r1 = await dr.processPending(
+    ctx1,
+    Object.assign({}, a1.deps, {
+      currentCli: () => 'b',
+      desktopAccount: (c) => {
+        dr.request(c, { kind: 'account', target: 'c' });
+        return 'b';
+      },
+    }),
+  );
+  assert.strictEqual(r1.state, 'none');
+  assert.ok(!r1.dropped);
+  assert.strictEqual(a1.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.ok(!a1.log.includes('quit'));
+  assert.deepStrictEqual(dr.readPending(ctx1).actions, [{ kind: 'account', target: 'c' }]);
+
+  const ctx2 = makeCtx();
+  config.set(ctx2, 'desktop.agent', true);
+  const a2 = app();
+  dr.request(ctx2, { kind: 'account', target: 'b' });
+  const r2 = await dr.processPending(
+    ctx2,
+    Object.assign({}, a2.deps, {
+      ui: null,
+      enabled: false,
+      currentCli: () => 'b',
+      desktopAccount: (c) => {
+        dr.request(c, { kind: 'account', target: 'c' });
+        return 'b';
+      },
+    }),
+  );
+  assert.strictEqual(r2.state, 'none');
+  assert.ok(!r2.dropped);
+  assert.strictEqual(a2.log.filter((l) => l.startsWith('notify:')).length, 0);
+  assert.deepStrictEqual(dr.readPending(ctx2).actions, [{ kind: 'account', target: 'c' }]);
+});
+
+test('FAB-5036: open flow at turn_edge defers when a keyflip instance appears, rechecks turn_edge when it ends, and quits once idle', async function () {
+  const config = await import('../src/config.js');
+  const journal = await import('../src/kfagent/journal.js');
+
+  const ctx = makeCtx();
+  config.set(ctx, 'desktop.agent', true);
+  const t0 = 1800000000000;
+  let running = true;
+  let busy = true;
+  let instances = [];
+  let sessionChecks = 0;
+  let quitCalls = 0;
+  let recordQuitCalls = 0;
+  let appliedTarget = null;
+  let currentAccount = 'gmail';
+
+  const gate = {
+    tick: async function (c, meta, state) {
+      return {
+        state: 'clear',
+        check: { atRisk: [] },
+        gate: Object.assign({ startedAt: null, seen: [], owners: [], blocking: [], waitedMs: 0 }, state || {}, {
+          blocking: [],
+        }),
+      };
+    },
+    recordQuit: function () {
+      recordQuitCalls++;
+    },
+    mergeOwners: function (a, b) {
+      return (a || []).concat(b || []);
+    },
+    cutOwners: function () {
+      return [];
+    },
+    wake: function () {},
+  };
+
+  const makeDeps = function (nowMs) {
+    return {
+      nowMs: nowMs,
+      minSwitchIntervalHours: 0,
+      turnWaitSeconds: 600,
+      waitMs: 20,
+      pollMs: 2,
+      ui: null,
+      notice: () => ({ status: 'done' }),
+      isRunning: () => running,
+      quit: () => {
+        quitCalls++;
+        running = false;
+      },
+      open: () => {
+        running = true;
+      },
+      notify: async () => {},
+      sessions: async () => {
+        sessionChecks++;
+        return busy ? [{ entrypoint: 'claude-desktop', status: 'busy', pid: process.pid }] : [];
+      },
+      detect: () => ({ org: null, profile: currentAccount }),
+      hasDesktopLogin: () => true,
+      kinds: {
+        account: (c, target) => {
+          appliedTarget = target;
+          currentAccount = target;
+          return { ok: true };
+        },
+      },
+      gate: gate,
+      runningInstances: () => instances,
+    };
+  };
+
+  dr.request(ctx, { kind: 'account', target: 'work' }, { nowMs: t0 });
+
+  // Tick 1: flow opens and waits at turn_edge while a session is busy.
+  const r1 = await dr.processPending(ctx, makeDeps(t0));
+  assert.strictEqual(r1.state, 'deferred');
+  assert.strictEqual(journal.listOpen(ctx).length, 1);
+  assert.strictEqual(journal.listOpen(ctx)[0].step, 'turn_edge');
+  assert.strictEqual(quitCalls, 0);
+  assert.strictEqual(recordQuitCalls, 0);
+
+  // Tick 2: a keyflip instance appears and sessions go idle -> deferred, no quit, no recordQuit, flow stays open.
+  instances = [4242];
+  busy = false;
+  const r2 = await dr.processPending(ctx, makeDeps(t0 + 1000));
+  assert.strictEqual(r2.state, 'deferred');
+  assert.match(r2.reason, /keyflip Claude instance is running.*4242/);
+  assert.strictEqual(quitCalls, 0);
+  assert.strictEqual(recordQuitCalls, 0);
+  assert.strictEqual(journal.listOpen(ctx).length, 1);
+
+  // Tick 3: instance ends while a session is busy -> still no quit, flow goes back to turn_edge.
+  instances = [];
+  busy = true;
+  const checksBeforeRecheck = sessionChecks;
+  const r3 = await dr.processPending(ctx, makeDeps(t0 + 2000));
+  assert.strictEqual(r3.state, 'deferred');
+  assert.strictEqual(quitCalls, 0);
+  assert.strictEqual(recordQuitCalls, 0);
+  assert.strictEqual(journal.listOpen(ctx)[0].step, 'turn_edge');
+
+  // Tick 4: turn_edge is asked again and sees the busy session -> still no quit.
+  const r4 = await dr.processPending(ctx, makeDeps(t0 + 3000));
+  assert.strictEqual(r4.state, 'deferred');
+  assert.ok(sessionChecks > checksBeforeRecheck, 'turn_edge must be queried again after instance ends');
+  assert.strictEqual(quitCalls, 0);
+  assert.strictEqual(recordQuitCalls, 0);
+
+  // Tick 5: sessions go idle -> quit exactly once and switch finishes.
+  busy = false;
+  const r5 = await dr.processPending(ctx, makeDeps(t0 + 4000));
+  assert.strictEqual(r5.state, 'restarted');
+  assert.strictEqual(quitCalls, 1);
+  assert.strictEqual(recordQuitCalls, 1);
+  assert.strictEqual(appliedTarget, 'work');
+  assert.strictEqual(journal.listOpen(ctx).length, 0);
+
+  // Also verify gate: false defers identically when a keyflip instance appears on an open flow.
+  const ctxNoGate = makeCtx();
+  config.set(ctxNoGate, 'desktop.agent', true);
+  let ngRunning = true;
+  let ngBusy = true;
+  let ngInstances = [];
+  let ngQuitCalls = 0;
+  let ngAccount = 'gmail';
+  const ngDeps = function (nowMs) {
+    return {
+      nowMs: nowMs,
+      minSwitchIntervalHours: 0,
+      turnWaitSeconds: 600,
+      waitMs: 20,
+      pollMs: 2,
+      ui: null,
+      notice: () => ({ status: 'done' }),
+      isRunning: () => ngRunning,
+      quit: () => {
+        ngQuitCalls++;
+        ngRunning = false;
+      },
+      open: () => {
+        ngRunning = true;
+      },
+      notify: async () => {},
+      sessions: async () => (ngBusy ? [{ entrypoint: 'claude-desktop', status: 'busy', pid: process.pid }] : []),
+      detect: () => ({ org: null, profile: ngAccount }),
+      hasDesktopLogin: () => true,
+      kinds: {
+        account: (c, target) => {
+          ngAccount = target;
+          return { ok: true };
+        },
+      },
+      gate: false,
+      runningInstances: () => ngInstances,
+    };
+  };
+  dr.request(ctxNoGate, { kind: 'account', target: 'work' }, { nowMs: t0 });
+  assert.strictEqual((await dr.processPending(ctxNoGate, ngDeps(t0))).state, 'deferred');
+  ngInstances = [4243];
+  ngBusy = false;
+  const ngWait = await dr.processPending(ctxNoGate, ngDeps(t0 + 1000));
+  assert.strictEqual(ngWait.state, 'deferred');
+  assert.match(ngWait.reason, /keyflip Claude instance is running.*4243/);
+  assert.strictEqual(ngQuitCalls, 0);
+  assert.strictEqual(journal.listOpen(ctxNoGate).length, 1);
+
+  ngInstances = [];
+  assert.strictEqual((await dr.processPending(ctxNoGate, ngDeps(t0 + 2000))).state, 'deferred');
+  assert.strictEqual(ngQuitCalls, 0);
+  assert.strictEqual((await dr.processPending(ctxNoGate, ngDeps(t0 + 3000))).state, 'restarted');
+  assert.strictEqual(ngQuitCalls, 1);
+});
+
+test('FAB-5036: instance appearing while switch gate waits holds quit without calling recordQuit', async function () {
+  const config = await import('../src/config.js');
+  const journal = await import('../src/kfagent/journal.js');
+
+  const ctx = makeCtx();
+  config.set(ctx, 'desktop.agent', true);
+  const t0 = 1800000000000;
+  let running = true;
+  let gateBlocking = true;
+  let instances = [];
+  let quitCalls = 0;
+  let recordQuitCalls = 0;
+  let wokenOwners = null;
+  let currentAccount = 'gmail';
+  const order = [];
+
+  const gate = {
+    tick: async function (c, meta, state, opts) {
+      order.push('gate.tick');
+      const nowMs = opts && typeof opts.nowMs === 'number' ? opts.nowMs : t0;
+      const prev = state || {};
+      const startedAt = typeof prev.startedAt === 'number' ? prev.startedAt : nowMs;
+      const owners = [{ owner: 'claude:work', tool: 'claude', jobs: ['j-1'], why: 'waited' }];
+      if (gateBlocking) {
+        return {
+          state: 'wait',
+          reason: 'waiting for j-1 (critical: flag)',
+          gate: { startedAt: startedAt, seen: ['j-1'], owners: owners, blocking: [{ id: 'j-1' }], waitedMs: 0 },
+          check: { atRisk: [] },
+        };
+      }
+      return {
+        state: 'clear',
+        gate: {
+          startedAt: prev.startedAt || null,
+          seen: prev.seen || ['j-1'],
+          owners: prev.owners && prev.owners.length ? prev.owners : owners,
+          blocking: [],
+          waitedMs: prev.startedAt ? nowMs - prev.startedAt : 0,
+        },
+        check: { atRisk: [] },
+      };
+    },
+    recordQuit: function () {
+      order.push('gate.recordQuit');
+      recordQuitCalls++;
+    },
+    mergeOwners: function (a, b) {
+      return (a || []).concat(b || []);
+    },
+    cutOwners: function () {
+      return [];
+    },
+    wake: function (c, meta, owners) {
+      wokenOwners = owners;
+    },
+  };
+
+  const makeDeps = function (nowMs) {
+    return {
+      nowMs: nowMs,
+      minSwitchIntervalHours: 0,
+      turnWaitSeconds: 600,
+      criticalWaitSeconds: 1800,
+      waitMs: 20,
+      pollMs: 2,
+      ui: null,
+      notice: () => ({ status: 'done' }),
+      isRunning: () => running,
+      quit: () => {
+        order.push('quit');
+        quitCalls++;
+        running = false;
+      },
+      open: () => {
+        running = true;
+      },
+      notify: async () => {},
+      sessions: async () => [],
+      detect: () => ({ org: null, profile: currentAccount }),
+      hasDesktopLogin: () => true,
+      kinds: {
+        account: (c, target) => {
+          currentAccount = target;
+          return { ok: true };
+        },
+      },
+      gate: gate,
+      runningInstances: () => {
+        order.push('runningInstances');
+        return instances;
+      },
+    };
+  };
+
+  dr.request(ctx, { kind: 'account', target: 'work' }, { nowMs: t0 });
+
+  // Tick 1: pre-open check sees no instance; gate waits on critical job -> runningInstances not called inside gate wait.
+  const r1 = await dr.processPending(ctx, makeDeps(t0));
+  assert.strictEqual(r1.state, 'deferred');
+  assert.match(r1.reason, /j-1/);
+  assert.strictEqual(quitCalls, 0);
+  assert.strictEqual(recordQuitCalls, 0);
+  assert.strictEqual(journal.listOpen(ctx).length, 1);
+
+  // Tick 2: instance appears while gate clears -> check runs AFTER gate.tick and BEFORE recordQuit/quit.
+  order.length = 0;
+  gateBlocking = false;
+  instances = [5151];
+  const r2 = await dr.processPending(ctx, makeDeps(t0 + 5000));
+  assert.strictEqual(r2.state, 'deferred');
+  assert.match(r2.reason, /keyflip Claude instance is running.*5151/);
+  assert.deepStrictEqual(order, ['gate.tick', 'runningInstances']);
+  assert.strictEqual(recordQuitCalls, 0);
+  assert.strictEqual(quitCalls, 0);
+  assert.strictEqual(journal.listOpen(ctx).length, 1);
+
+  // Tick 3: instance ends -> turn_edge rechecked before quitting, still no recordQuit or quit.
+  instances = [];
+  const r3 = await dr.processPending(ctx, makeDeps(t0 + 10000));
+  assert.strictEqual(r3.state, 'deferred');
+  assert.strictEqual(recordQuitCalls, 0);
+  assert.strictEqual(quitCalls, 0);
+
+  // Tick 4: sessions still idle -> records quit once, quits once, wakes owners from earlier gate wait.
+  const r4 = await dr.processPending(ctx, makeDeps(t0 + 11000));
+  assert.strictEqual(r4.state, 'restarted');
+  assert.strictEqual(recordQuitCalls, 1);
+  assert.strictEqual(quitCalls, 1);
+  assert.ok(Array.isArray(wokenOwners) && wokenOwners.some((o) => o.owner === 'claude:work'));
+});
+
+test('FAB-5036: flow whose quit step is already done finishes even while a keyflip instance runs', async function () {
+  const config = await import('../src/config.js');
+  const journal = await import('../src/kfagent/journal.js');
+  const t0 = 1800000000000;
+
+  // Before quit: an open flow with a running instance is deferred.
+  const ctxBefore = makeCtx();
+  config.set(ctxBefore, 'desktop.agent', true);
+  const openBefore = journal.open(ctxBefore, { target: 'work', nowMs: t0 });
+  journal.advance(ctxBefore, openBefore.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: t0 });
+  journal.advance(ctxBefore, openBefore.id, 'notice', { status: 'done', nextStep: 'turn_edge', nowMs: t0 });
+  journal.advance(ctxBefore, openBefore.id, 'turn_edge', { status: 'waiting', nextStep: 'turn_edge', nowMs: t0 });
+  let beforeQuitCalls = 0;
+  const rBefore = await dr.processPending(ctxBefore, {
+    nowMs: t0 + 1000,
+    minSwitchIntervalHours: 0,
+    turnWaitSeconds: 600,
+    waitMs: 20,
+    pollMs: 2,
+    ui: null,
+    isRunning: () => true,
+    quit: () => {
+      beforeQuitCalls++;
+    },
+    open: () => {},
+    notify: async () => {},
+    sessions: async () => [],
+    detect: () => ({ org: null, profile: 'gmail' }),
+    hasDesktopLogin: () => true,
+    kinds: { account: () => ({ ok: true }) },
+    gate: false,
+    runningInstances: () => [6161],
+  });
+  assert.strictEqual(rBefore.state, 'deferred');
+  assert.strictEqual(beforeQuitCalls, 0);
+
+  // After quit is already done (at swap): the same running instance does NOT hold the flow; apply and verify finish.
+  const ctxAfter = makeCtx();
+  config.set(ctxAfter, 'desktop.agent', true);
+  const openAfter = journal.open(ctxAfter, { target: 'work', nowMs: t0 });
+  journal.advance(ctxAfter, openAfter.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: t0 });
+  journal.advance(ctxAfter, openAfter.id, 'notice', { status: 'done', nextStep: 'turn_edge', nowMs: t0 });
+  journal.advance(ctxAfter, openAfter.id, 'turn_edge', { status: 'done', nextStep: 'quit', nowMs: t0 });
+  journal.advance(ctxAfter, openAfter.id, 'quit', { status: 'done', nextStep: 'swap', nowMs: t0 });
+
+  let running = false;
+  let quitCalls = 0;
+  let applyCalls = 0;
+  let verifyCalls = 0;
+  let currentAccount = 'gmail';
+  const rAfter = await dr.processPending(ctxAfter, {
+    nowMs: t0 + 1000,
+    minSwitchIntervalHours: 0,
+    waitMs: 20,
+    pollMs: 2,
+    ui: null,
+    isRunning: () => running,
+    quit: () => {
+      quitCalls++;
+      running = false;
+    },
+    open: () => {
+      running = true;
+    },
+    notify: async () => {},
+    sessions: async () => [],
+    detect: () => {
+      verifyCalls++;
+      return { org: null, profile: currentAccount };
+    },
+    hasDesktopLogin: () => true,
+    kinds: {
+      account: (c, target) => {
+        applyCalls++;
+        currentAccount = target;
+        return { ok: true };
+      },
+    },
+    gate: false,
+    runningInstances: () => [6161],
+  });
+  assert.strictEqual(rAfter.state, 'restarted');
+  assert.strictEqual(quitCalls, 0);
+  assert.strictEqual(applyCalls, 1);
+  assert.strictEqual(verifyCalls, 1);
+  assert.strictEqual(journal.listOpen(ctxAfter).length, 0);
+});
+
+test('FAB-5036: unreadable process list does not hold an open flow', async function () {
+  const config = await import('../src/config.js');
+  const journal = await import('../src/kfagent/journal.js');
+  const t0 = 1800000000000;
+
+  // Contrast: a readable instance list holds an open flow.
+  const ctxHeld = makeCtx();
+  config.set(ctxHeld, 'desktop.agent', true);
+  const openHeld = journal.open(ctxHeld, { target: 'work', nowMs: t0 });
+  journal.advance(ctxHeld, openHeld.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: t0 });
+  journal.advance(ctxHeld, openHeld.id, 'notice', { status: 'done', nextStep: 'turn_edge', nowMs: t0 });
+  journal.advance(ctxHeld, openHeld.id, 'turn_edge', { status: 'waiting', nextStep: 'turn_edge', nowMs: t0 });
+  const rHeld = await dr.processPending(ctxHeld, {
+    nowMs: t0 + 1000,
+    minSwitchIntervalHours: 0,
+    waitMs: 20,
+    pollMs: 2,
+    ui: null,
+    isRunning: () => true,
+    quit: () => {},
+    open: () => {},
+    notify: async () => {},
+    sessions: async () => [],
+    detect: () => ({ org: null, profile: 'gmail' }),
+    hasDesktopLogin: () => true,
+    kinds: { account: () => ({ ok: true }) },
+    gate: false,
+    runningInstances: () => [7171],
+  });
+  assert.strictEqual(rHeld.state, 'deferred');
+
+  // Unreadable via injected runningInstances returning null -> proceeds to restarted.
+  const ctxNull = makeCtx();
+  config.set(ctxNull, 'desktop.agent', true);
+  const openNull = journal.open(ctxNull, { target: 'work', nowMs: t0 });
+  journal.advance(ctxNull, openNull.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: t0 });
+  journal.advance(ctxNull, openNull.id, 'notice', { status: 'done', nextStep: 'turn_edge', nowMs: t0 });
+  journal.advance(ctxNull, openNull.id, 'turn_edge', { status: 'waiting', nextStep: 'turn_edge', nowMs: t0 });
+  let nullRunning = true;
+  let nullQuitCalls = 0;
+  let nullAccount = 'gmail';
+  const rNull = await dr.processPending(ctxNull, {
+    nowMs: t0 + 1000,
+    minSwitchIntervalHours: 0,
+    waitMs: 20,
+    pollMs: 2,
+    ui: null,
+    isRunning: () => nullRunning,
+    quit: () => {
+      nullQuitCalls++;
+      nullRunning = false;
+    },
+    open: () => {
+      nullRunning = true;
+    },
+    notify: async () => {},
+    sessions: async () => [],
+    detect: () => ({ org: null, profile: nullAccount }),
+    hasDesktopLogin: () => true,
+    kinds: {
+      account: (c, target) => {
+        nullAccount = target;
+        return { ok: true };
+      },
+    },
+    gate: false,
+    runningInstances: () => null,
+  });
+  assert.strictEqual(rNull.state, 'restarted');
+  assert.strictEqual(nullQuitCalls, 1);
+
+  // Unreadable via ps exit 1 on darwin -> desktopProcesses returns null and does not hold the open flow.
+  const ctxPs = makeCtx({ platform: 'darwin' });
+  ctxPs.instancesBase = '/tmp/fake-keyflip-instances';
+  config.set(ctxPs, 'desktop.agent', true);
+  const openPs = journal.open(ctxPs, { target: 'work', nowMs: t0 });
+  journal.advance(ctxPs, openPs.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: t0 });
+  journal.advance(ctxPs, openPs.id, 'notice', { status: 'done', nextStep: 'turn_edge', nowMs: t0 });
+  journal.advance(ctxPs, openPs.id, 'turn_edge', { status: 'waiting', nextStep: 'turn_edge', nowMs: t0 });
+  let psQuitCalls = 0;
+  let psOpened = false;
+  let psAccount = 'gmail';
+  const saved = process.env.KEYFLIP_TEST_CLAUDE;
+  delete process.env.KEYFLIP_TEST_CLAUDE;
+  try {
+    const rPs = await dr.processPending(ctxPs, {
+      nowMs: t0 + 1000,
+      minSwitchIntervalHours: 0,
+      waitMs: 20,
+      pollMs: 2,
+      ui: null,
+      run: () => {
+        if (psOpened) return { code: 0, stdout: ' 101 /Applications/Claude.app/Contents/MacOS/Claude\n' };
+        if (psQuitCalls > 0) return { code: 0, stdout: '' };
+        return { code: 1, stdout: '' };
+      },
+      quit: () => {
+        psQuitCalls++;
+      },
+      open: () => {
+        psOpened = true;
+      },
+      notify: async () => {},
+      sessions: async () => [],
+      detect: () => ({ org: null, profile: psAccount }),
+      hasDesktopLogin: () => true,
+      kinds: {
+        account: (c, target) => {
+          psAccount = target;
+          return { ok: true };
+        },
+      },
+      gate: false,
+    });
+    assert.strictEqual(rPs.state, 'restarted');
+    assert.strictEqual(psQuitCalls, 1);
+  } finally {
+    if (saved !== undefined) process.env.KEYFLIP_TEST_CLAUDE = saved;
+  }
+});

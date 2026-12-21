@@ -70,6 +70,12 @@ function postJson(url, body, timeoutMs) {
   });
 }
 
+// Half a surrogate pair (a cut emoji, or one the source already had) is no text to a tokenizer: the server answers
+// HTTP 500 for the whole batch. U+FFFD takes its place in what is sent; the caller's own text stays as it is.
+function wellFormed(text) {
+  return typeof text === 'string' ? text.toWellFormed() : text;
+}
+
 // Embed an array of strings -> array of vectors. Handles Ollama's {embeddings:[[...]]} and the
 // OpenAI-style {data:[{embedding}]}. Throws on an unreachable/odd endpoint.
 async function embed(texts, opts) {
@@ -77,7 +83,7 @@ async function embed(texts, opts) {
   const url = opts.url || defaultUrl();
   const model = opts.model || defaultModel();
   const post = opts.post || postJson;
-  const body = { model: model, input: texts };
+  const body = { model: model, input: texts.map(wellFormed) };
   if (typeof opts.dimensions === 'number' && opts.dimensions > 0) body.dimensions = opts.dimensions;
   if (typeof opts.instruction === 'string' && opts.instruction.length > 0) body.instruction = opts.instruction;
   const res = await post(url, body, opts.timeoutMs || 30000);
@@ -112,4 +118,4 @@ function cosine(a, b) {
   return na && nb ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
 }
 
-export { DEFAULT_URL, DEFAULT_MODEL, embed, cosine, defaultUrl, defaultModel };
+export { DEFAULT_URL, DEFAULT_MODEL, embed, cosine, defaultUrl, defaultModel, wellFormed };
