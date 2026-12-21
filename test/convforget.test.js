@@ -142,10 +142,10 @@ function rawChunkLines(ctx) {
 }
 
 function trashFiles(ctx) {
-  return [
-    path.join(ctx.home, '.local', 'share', 'Trash', 'files'),
-    path.join(ctx.home, '.Trash'),
-  ].reduce((acc, d) => acc.concat(walk(d)), []);
+  return [path.join(ctx.home, '.local', 'share', 'Trash', 'files'), path.join(ctx.home, '.Trash')].reduce(
+    (acc, d) => acc.concat(walk(d)),
+    [],
+  );
 }
 
 function writeLock(file, body) {
@@ -158,7 +158,10 @@ test('K1: a confirmed forget leaves no id, title or own text anywhere under conv
   const files = seedPair(ctx);
   await convindex.build(ctx, {});
   const h = sha(SHARED);
-  assert.ok(rawChunkLines(ctx).some((c) => c.ih === h), 'the shared output was stored');
+  assert.ok(
+    rawChunkLines(ctx).some((c) => c.ih === h),
+    'the shared output was stored',
+  );
 
   const plan = convindex.forget(ctx, ID_A, {});
   assert.strictEqual(plan.removed, false);
@@ -242,7 +245,10 @@ test('K4: a shared raw item stays under the second owner and remains searchable'
   assert.ok(refB, 'the second conversation still references it');
   assert.strictEqual(refB.o, 1, 'the second conversation now owns it');
   const found = await convindex.search(ctx, 'sharedquokka', { mode: 'lexical', raw: true });
-  assert.ok(found.hits.some((hit) => hit.id === ID_B), 'the second owner keeps searching it');
+  assert.ok(
+    found.hits.some((hit) => hit.id === ID_B),
+    'the second owner keeps searching it',
+  );
   assert.ok(!found.hits.some((hit) => hit.id === ID_A));
   assert.ok(fs.existsSync(convindex.chunkPath(convindex.rawCtx(ctx), ID_B)));
 });
@@ -276,10 +282,26 @@ test('K6: each busy lock and an unusable Trash change nothing, exit non-zero, an
   const holder = spawn(process.execPath, ['-e', 'setTimeout(function () {}, 60000)'], { stdio: 'ignore' });
   try {
     const cases = [
-      { name: 'build.lock', file: path.join(dirOf(ctx), 'build.lock'), body: { pid: holder.pid, startedAt: new Date().toISOString(), token: String(process.pid) } },
-      { name: 'raw/build.lock', file: path.join(dirOf(ctx), 'raw', 'build.lock'), body: { pid: holder.pid, startedAt: new Date().toISOString(), token: String(process.pid) } },
-      { name: 'meta.lock', file: path.join(dirOf(ctx), 'meta.lock'), body: { pid: holder.pid, updatedAt: Date.now(), token: String(process.pid) } },
-      { name: 'raw/meta.lock', file: path.join(dirOf(ctx), 'raw', 'meta.lock'), body: { pid: holder.pid, updatedAt: Date.now(), token: String(process.pid) } },
+      {
+        name: 'build.lock',
+        file: path.join(dirOf(ctx), 'build.lock'),
+        body: { pid: holder.pid, startedAt: new Date().toISOString(), token: String(process.pid) },
+      },
+      {
+        name: 'raw/build.lock',
+        file: path.join(dirOf(ctx), 'raw', 'build.lock'),
+        body: { pid: holder.pid, startedAt: new Date().toISOString(), token: String(process.pid) },
+      },
+      {
+        name: 'meta.lock',
+        file: path.join(dirOf(ctx), 'meta.lock'),
+        body: { pid: holder.pid, updatedAt: Date.now(), token: String(process.pid) },
+      },
+      {
+        name: 'raw/meta.lock',
+        file: path.join(dirOf(ctx), 'raw', 'meta.lock'),
+        body: { pid: holder.pid, updatedAt: Date.now(), token: String(process.pid) },
+      },
     ];
     for (const c of cases) {
       writeLock(c.file, c.body);
@@ -316,10 +338,7 @@ test('K6: each busy lock and an unusable Trash change nothing, exit non-zero, an
     fs.mkdirSync(trash, { recursive: true });
     fs.chmodSync(trash, 0o500);
     try {
-      assert.throws(
-        () => convindex.forget(ctx, id, { confirm: true }),
-        /Trash/,
-      );
+      assert.throws(() => convindex.forget(ctx, id, { confirm: true }), /Trash/);
       assert.ok(!fs.existsSync(convindex.forgottenPath(ctx, dirOf)));
       assert.deepStrictEqual(snapshot(ctx), before, 'an unusable Trash changed the index');
     } finally {
@@ -351,7 +370,9 @@ test('K7: a second forget converges, and a pre-written key is the same as crashi
   const r = convindex.forget(ctx2, ID_A, { confirm: true });
   assert.strictEqual(r.removed, true);
   assert.strictEqual(rawChunkLines(ctx2).filter((c) => c.ih === h).length, 1, 'no duplicate chunk');
-  assert.ok((await convindex.search(ctx2, 'sharedquokka', { mode: 'lexical', raw: true })).hits.some((x) => x.id === ID_B));
+  assert.ok(
+    (await convindex.search(ctx2, 'sharedquokka', { mode: 'lexical', raw: true })).hits.some((x) => x.id === ID_B),
+  );
 });
 
 test('K8: --undo plus a build restores the conversation, and a broken file stops the build', async function () {
@@ -363,7 +384,10 @@ test('K8: --undo plus a build restores the conversation, and a broken file stops
 
   const undo = convindex.forget(ctx, ID_A, { undo: true });
   assert.strictEqual(undo.undone, true);
-  assert.ok(!fs.existsSync(convindex.forgottenPath(ctx, dirOf)) || !fs.readFileSync(convindex.forgottenPath(ctx, dirOf), 'utf8').includes(convindex.keyOf(ID_A)));
+  assert.ok(
+    !fs.existsSync(convindex.forgottenPath(ctx, dirOf)) ||
+      !fs.readFileSync(convindex.forgottenPath(ctx, dirOf), 'utf8').includes(convindex.keyOf(ID_A)),
+  );
 
   await convindex.build(ctx, {});
   const hits = (await convindex.search(ctx, 'alpacaalpha', { mode: 'lexical' })).hits;
@@ -504,11 +528,7 @@ async function seedPairWithImages(ctx) {
   const hashShared = sha(imgShared);
 
   const rowsA = transcriptRows(SID_A, MAIN_A, { thinking: true });
-  rowsA[0].message.content = [
-    { type: 'text', text: MAIN_A },
-    imageBlock(imgOnlyA),
-    imageBlock(imgShared),
-  ];
+  rowsA[0].message.content = [{ type: 'text', text: MAIN_A }, imageBlock(imgOnlyA), imageBlock(imgShared)];
   const rowsB = transcriptRows(SID_B, MAIN_B);
   rowsB[0].message.content = [{ type: 'text', text: MAIN_B }, imageBlock(imgShared)];
 
@@ -578,7 +598,10 @@ function seedTripleTwoTargets(ctx) {
       type: 'assistant',
       timestamp: '2026-04-01T10:00:01.000Z',
       sessionId: SID_C,
-      message: { role: 'assistant', content: [{ type: 'tool_use', id: 't_c1', name: 'Bash', input: { command: 'echo 2' } }] },
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 't_c1', name: 'Bash', input: { command: 'echo 2' } }],
+      },
     },
     {
       type: 'user',
@@ -656,11 +679,18 @@ test('FAB-5058 R2-K1: exclusive image moves to Trash and leaves image-vectors; s
     const uCtx = makeCtx({ home: uHome });
     uCtx.env = {};
     const orphanChunk = path.join(dirOf(uCtx), 'chunks', 'deadbeef00000001.jsonl');
-    fs.writeFileSync(orphanChunk, JSON.stringify({ text: 'orphan [image: image/png, #' + s.hashOnlyA.slice(0, 16) + ']' }) + '\n');
+    fs.writeFileSync(
+      orphanChunk,
+      JSON.stringify({ text: 'orphan [image: image/png, #' + s.hashOnlyA.slice(0, 16) + ']' }) + '\n',
+    );
     fs.chmodSync(orphanChunk, 0o000);
     try {
       const uRes = convindex.forget(uCtx, ID_A, { confirm: true });
-      assert.strictEqual(fs.existsSync(path.join(uCtx.configDir, 'images', s.hashOnlyA + '.png')), true, 'unreadable chunk keeps image');
+      assert.strictEqual(
+        fs.existsSync(path.join(uCtx.configDir, 'images', s.hashOnlyA + '.png')),
+        true,
+        'unreadable chunk keeps image',
+      );
       assert.ok(
         Array.isArray(uRes.unreadableChunkFiles) && uRes.unreadableChunkFiles.includes(orphanChunk),
         'unreadable chunk file is named',
@@ -683,7 +713,11 @@ test('FAB-5058 R2-K1: exclusive image moves to Trash and leaves image-vectors; s
   fs.writeFileSync(rowlessChunk, JSON.stringify({ text: 'rowless', images: [{ hash: s.hashOnlyA }] }) + '\n');
   const rRes = convindex.forget(rCtx, ID_A, { confirm: true });
   assert.strictEqual(rRes.removed, true);
-  assert.strictEqual(fs.existsSync(path.join(rCtx.configDir, 'images', s.hashOnlyA + '.png')), true, 'rowless readable chunk keeps image');
+  assert.strictEqual(
+    fs.existsSync(path.join(rCtx.configDir, 'images', s.hashOnlyA + '.png')),
+    true,
+    'rowless readable chunk keeps image',
+  );
 
   // Now perform the clean confirmed forget of A on ctx.
   const done = convindex.forget(ctx, ID_A, { confirm: true });
@@ -691,11 +725,20 @@ test('FAB-5058 R2-K1: exclusive image moves to Trash and leaves image-vectors; s
 
   // Exclusive image file is in ONE keyflip-forget-* folder in Trash and in NO file under configDir.
   const trashedBundles = trashFiles(ctx).filter((f) => path.relative(ctx.home, f).includes('keyflip-forget-'));
-  assert.ok(trashedBundles.some((f) => path.basename(f) === s.hashOnlyA + '.png'), 'exclusive image landed in Trash bundle');
+  assert.ok(
+    trashedBundles.some((f) => path.basename(f) === s.hashOnlyA + '.png'),
+    'exclusive image landed in Trash bundle',
+  );
   for (const f of walk(ctx.configDir)) {
     const buf = fs.readFileSync(f);
-    assert.ok(!buf.includes(s.hashOnlyA), path.relative(ctx.configDir, f) + ' still holds full hash of exclusive image');
-    assert.ok(!buf.includes(s.hashOnlyA.slice(0, 16)), path.relative(ctx.configDir, f) + ' still holds short hash of exclusive image');
+    assert.ok(
+      !buf.includes(s.hashOnlyA),
+      path.relative(ctx.configDir, f) + ' still holds full hash of exclusive image',
+    );
+    assert.ok(
+      !buf.includes(s.hashOnlyA.slice(0, 16)),
+      path.relative(ctx.configDir, f) + ' still holds short hash of exclusive image',
+    );
   }
   // Every image-vectors space has only the shared image left.
   for (const sp of imagevec.listSpaces(ctx)) {
@@ -764,7 +807,7 @@ test('FAB-5058 R2-K3: stopping after every write and rename of forget hides A im
   const helperScript = [
     "import fs from 'fs';",
     "import path from 'path';",
-    "import * as convindex from " + JSON.stringify(path.join(__dirname, '..', 'src', 'convindex.js')) + ";",
+    'import * as convindex from ' + JSON.stringify(path.join(__dirname, '..', 'src', 'convindex.js')) + ';',
     'const [home, id, targetStr, mode] = process.argv.slice(2);',
     'const target = Number(targetStr);',
     'const fixedNow = ' + JSON.stringify(fixedNow) + ';',
@@ -831,9 +874,21 @@ test('FAB-5058 R2-K3: stopping after every write and rename of forget hides A im
       copyTree(kHome, probeHome);
       const probeCtx = makeCtx({ home: probeHome, now: () => fixedNow });
       probeCtx.env = {};
-      assert.strictEqual((await convindex.search(probeCtx, 'alpacaalpha', { mode: 'lexical' })).hits.length, 0, 'step ' + k + ' main search leaked A');
-      assert.strictEqual((await convindex.search(probeCtx, 'forgetonlybadger', { mode: 'lexical', raw: true })).hits.length, 0, 'step ' + k + ' raw search leaked A');
-      const midImg = await imagevec.search(probeCtx, 'diagram', { post: s.post, embedModel: 'test/img-space-1', limit: 10 });
+      assert.strictEqual(
+        (await convindex.search(probeCtx, 'alpacaalpha', { mode: 'lexical' })).hits.length,
+        0,
+        'step ' + k + ' main search leaked A',
+      );
+      assert.strictEqual(
+        (await convindex.search(probeCtx, 'forgetonlybadger', { mode: 'lexical', raw: true })).hits.length,
+        0,
+        'step ' + k + ' raw search leaked A',
+      );
+      const midImg = await imagevec.search(probeCtx, 'diagram', {
+        post: s.post,
+        embedModel: 'test/img-space-1',
+        limit: 10,
+      });
       assert.ok(
         midImg.hits.every((h) => h.conversations.every((c) => c.id !== ID_A)),
         'step ' + k + ' image search leaked A',
@@ -846,7 +901,13 @@ test('FAB-5058 R2-K3: stopping after every write and rename of forget hides A im
       assert.deepStrictEqual(
         snapshotDir(kCtx.configDir),
         refSnap,
-        'step ' + k + ' (' + ops[k - 1].kind + ' ' + path.basename(ops[k - 1].p) + ') did not converge to undisturbed tree',
+        'step ' +
+          k +
+          ' (' +
+          ops[k - 1].kind +
+          ' ' +
+          path.basename(ops[k - 1].p) +
+          ') did not converge to undisturbed tree',
       );
     } else {
       // After the final meta.json rename, the forget already completed cleanly;
@@ -860,7 +921,13 @@ test('FAB-5058 R2-K3: stopping after every write and rename of forget hides A im
       assert.deepStrictEqual(
         noLocks(snapshotDir(kCtx.configDir)),
         noLocks(refSnap),
-        'step ' + k + ' (' + ops[k - 1].kind + ' ' + path.basename(ops[k - 1].p) + ') did not converge to undisturbed tree',
+        'step ' +
+          k +
+          ' (' +
+          ops[k - 1].kind +
+          ' ' +
+          path.basename(ops[k - 1].p) +
+          ') did not converge to undisturbed tree',
       );
     }
     assert.deepStrictEqual(summariesNaming(kCtx.configDir, ID_A), [], 'step ' + k + ' left A in a search summary');
@@ -905,7 +972,11 @@ test('FAB-5058 R2-K4: applyReassign failure at second target restores both targe
     fs.writeFileSync = origWriteFileSync;
   }
 
-  assert.deepStrictEqual(snapshotDir(ctx.configDir), before, 'both targets and entire configDir must be byte-for-byte unchanged');
+  assert.deepStrictEqual(
+    snapshotDir(ctx.configDir),
+    before,
+    'both targets and entire configDir must be byte-for-byte unchanged',
+  );
   assert.strictEqual(fs.existsSync(convindex.forgottenPath(ctx, dirOf)), false);
   assert.strictEqual(trashFiles(ctx).length, 0);
 });
@@ -925,7 +996,7 @@ test('FAB-5058 R2-K5: concurrent forget A and undo B 20 times loses no key', asy
 
   const workerScript = [
     "import path from 'path';",
-    "import * as convindex from " + JSON.stringify(path.join(__dirname, '..', 'src', 'convindex.js')) + ";",
+    'import * as convindex from ' + JSON.stringify(path.join(__dirname, '..', 'src', 'convindex.js')) + ';',
     'const [home, action, id] = process.argv.slice(2);',
     'const ctx = { home, platform: "linux", env: {}, configDir: path.join(home, ".config", "keyflip"), claudeDir: path.join(home, ".claude"), now: () => "2026-04-01T12:00:00.000Z" };',
     'convindex.forget(ctx, id, action === "undo" ? { undo: true } : { confirm: true });',
@@ -1197,7 +1268,11 @@ test('FAB-5058 R3-3: a failed write before the files are in the Trash takes ever
   const steps = [
     { name: 'raw/meta.json', fn: 'openSync', at: (a) => /raw[\\/]meta\.json\.tmp-/.test(String(a)) },
     { name: 'raw/items.idx', fn: 'writeFileSync', at: (a) => /items\.idx\.tmp-/.test(String(a)) },
-    { name: 'the staging folder', fn: 'mkdirSync', at: (a) => /conv-index[\\/]keyflip-forget-[^\\/]*$/.test(String(a)) },
+    {
+      name: 'the staging folder',
+      fn: 'mkdirSync',
+      at: (a) => /conv-index[\\/]keyflip-forget-[^\\/]*$/.test(String(a)),
+    },
     { name: 'rows.json', fn: 'writeFileSync', at: (a) => /rows\.json$/.test(String(a)) },
     { name: 'a moved file', fn: 'renameSync', at: (a, b) => /keyflip-forget-.*refs/.test(String(b)) },
   ];
@@ -1227,7 +1302,11 @@ test('FAB-5058 R3-3: a failed write before the files are in the Trash takes ever
     assert.strictEqual(hits, 1, step.name + ' was reached');
     assert.deepStrictEqual(snapshotDir(ctx.configDir), before, step.name + ': the index is as it was');
     assert.strictEqual(trashFiles(ctx).length, 0);
-    assert.strictEqual(convindex.forget(ctx, ID_A, { confirm: true }).removed, true, step.name + ': the next try works');
+    assert.strictEqual(
+      convindex.forget(ctx, ID_A, { confirm: true }).removed,
+      true,
+      step.name + ': the next try works',
+    );
   }
 });
 
@@ -1243,11 +1322,9 @@ function crashForgetAfter(ctx, re, id = ID_A) {
     'const ctx = { home, platform: "linux", env: {}, configDir, claudeDir: path.join(home, ".claude") };',
     'convindex.forget(ctx, id, { confirm: true });',
   ].join('\n');
-  const r = spawnSync(
-    process.execPath,
-    ['--input-type=module', '-e', script, ctx.home, ctx.configDir, id, re.source],
-    { encoding: 'utf8' },
-  );
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script, ctx.home, ctx.configDir, id, re.source], {
+    encoding: 'utf8',
+  });
   assert.strictEqual(r.status, 99, 'the forget died at ' + re + ': ' + r.stderr);
 }
 
@@ -1276,8 +1353,12 @@ test('FAB-5058 R3-2: a build after an interrupted forget finishes it and keeps t
       [ID_A],
       String(re),
     );
-    for (const text of [ID_A, MAIN_A, ONLY_A]) assert.deepStrictEqual(filesHolding(ctx, text), [], re + ' left ' + text);
-    assert.ok(trashFiles(ctx).some((f) => fs.readFileSync(f).includes(ONLY_A)), 'the raw text is in the Trash');
+    for (const text of [ID_A, MAIN_A, ONLY_A])
+      assert.deepStrictEqual(filesHolding(ctx, text), [], re + ' left ' + text);
+    assert.ok(
+      trashFiles(ctx).some((f) => fs.readFileSync(f).includes(ONLY_A)),
+      'the raw text is in the Trash',
+    );
     assert.strictEqual((await convindex.build(ctx, {})).forgets, undefined, 'the next build has nothing to finish');
   }
 });
@@ -1296,16 +1377,34 @@ test('FAB-5058 R3-2: a forget the build cannot finish is reported, loses nothing
   };
   for (const pass of [1, 2]) {
     const r = await convindex.build(ctx, { toTrash: toTrash, embed: true, post: post });
-    assert.deepStrictEqual(r.forgets.pending.map((p) => p.id), [ID_A], 'pass ' + pass);
+    assert.deepStrictEqual(
+      r.forgets.pending.map((p) => p.id),
+      [ID_A],
+      'pass ' + pass,
+    );
     assert.ok(r.warnings.some((w) => /interrupted `conv forget` is not finished: .*Trash/.test(w.error)));
-    assert.strictEqual(rawChunkLines(ctx).filter((c) => c.ih === sha(SHARED)).length, 1, 'the only copy is still there');
+    assert.strictEqual(
+      rawChunkLines(ctx).filter((c) => c.ih === sha(SHARED)).length,
+      1,
+      'the only copy is still there',
+    );
     assert.deepStrictEqual(filesHolding(ctx, 'lateraccoon'), [], 'nothing new of it is read');
-    assert.strictEqual((await convindex.search(ctx, 'alpacaalpha', { mode: 'lexical' })).hits.length, 0, 'still hidden');
+    assert.strictEqual(
+      (await convindex.search(ctx, 'alpacaalpha', { mode: 'lexical' })).hits.length,
+      0,
+      'still hidden',
+    );
   }
-  assert.ok(posted.includes(MAIN_B) && !posted.includes(MAIN_A), 'a forgotten text is not sent to the embedding endpoint');
+  assert.ok(
+    posted.includes(MAIN_B) && !posted.includes(MAIN_A),
+    'a forgotten text is not sent to the embedding endpoint',
+  );
 
   const r = await convindex.build(ctx, {});
-  assert.deepStrictEqual(r.forgets.finished.map((f) => f.id), [ID_A]);
+  assert.deepStrictEqual(
+    r.forgets.finished.map((f) => f.id),
+    [ID_A],
+  );
   const shared = await convindex.search(ctx, 'sharedquokka', { mode: 'lexical', raw: true });
   assert.ok(shared.hits.length && shared.hits.every((h) => h.id === ID_B));
   assert.deepStrictEqual(filesHolding(ctx, ONLY_A), []);
@@ -1324,7 +1423,9 @@ function writeRow(sid, n, file, body) {
     sessionId: sid,
     message: {
       role: 'assistant',
-      content: [{ type: 'tool_use', id: 'w_' + sid.slice(0, 2) + n, name: 'Write', input: { file_path: file, content: body } }],
+      content: [
+        { type: 'tool_use', id: 'w_' + sid.slice(0, 2) + n, name: 'Write', input: { file_path: file, content: body } },
+      ],
     },
   };
 }
@@ -1351,9 +1452,11 @@ async function seedWrites(ctx) {
   fs.mkdirSync(path.dirname(files.twin), { recursive: true });
   fs.writeFileSync(
     files.twin,
-    lines(transcriptRows('dddddddd-0000-4000-8000-00000000f009', 'twinotter text').concat([
-      writeRow(SID_A, 6, '/work/twin/twin.txt', 'twinotter body'),
-    ])),
+    lines(
+      transcriptRows('dddddddd-0000-4000-8000-00000000f009', 'twinotter text').concat([
+        writeRow(SID_A, 6, '/work/twin/twin.txt', 'twinotter body'),
+      ]),
+    ),
   );
   await convindex.build(ctx, { writes: true });
   const rows = JSON.parse(fs.readFileSync(convindex.metaPath(ctx), 'utf8')).sources;
@@ -1384,7 +1487,10 @@ test('FAB-5058 R3-4: conv forget counts and removes the file writes recorded for
   assert.deepStrictEqual(filesHolding(ctx, 'ownwallaby'), []);
   assert.deepStrictEqual(filesHolding(ctx, files.a), [], 'no file names the transcript');
   assert.strictEqual(convwrites.search(ctx, 'commonwombat').total, 1, 'a body B wrote too stays');
-  assert.ok(trashFiles(ctx).some((f) => fs.readFileSync(f).includes(OWN_BODY)), 'the bodies are in the Trash');
+  assert.ok(
+    trashFiles(ctx).some((f) => fs.readFileSync(f).includes(OWN_BODY)),
+    'the bodies are in the Trash',
+  );
 
   for (const force of [false, true]) {
     await convindex.build(ctx, { writes: true, force: force });

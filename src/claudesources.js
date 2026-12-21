@@ -204,10 +204,18 @@ function accountUuidOf(ctx, name) {
 }
 function resolveDesktopPassword(ctx, opts, nowMs) {
   if (opts && opts.safeStoragePassword !== undefined) {
-    return { win32: false, pw: opts.safeStoragePassword, note: opts.safeStoragePassword ? null : 'the desktop Safe Storage key was unavailable' };
+    return {
+      win32: false,
+      pw: opts.safeStoragePassword,
+      note: opts.safeStoragePassword ? null : 'the desktop Safe Storage key was unavailable',
+    };
   }
   if (ctx && Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')) {
-    return { win32: false, pw: ctx.safeStoragePassword, note: ctx.safeStoragePassword ? null : 'the desktop Safe Storage key was unavailable' };
+    return {
+      win32: false,
+      pw: ctx.safeStoragePassword,
+      note: ctx.safeStoragePassword ? null : 'the desktop Safe Storage key was unavailable',
+    };
   }
   if (process.env.KEYFLIP_SAFE_STORAGE_PW) {
     return { win32: false, pw: process.env.KEYFLIP_SAFE_STORAGE_PW, note: null };

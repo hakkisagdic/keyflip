@@ -750,8 +750,7 @@ async function copilotRows(ctx, deps) {
       }),
     ];
   /** @type {any} */
-  const tu =
-    deps.toolUsage !== undefined ? deps.toolUsage || {} : ctx && ctx.configDir ? toolusage.readCache(ctx) : {};
+  const tu = deps.toolUsage !== undefined ? deps.toolUsage || {} : ctx && ctx.configDir ? toolusage.readCache(ctx) : {};
   const cached = tu && tu.copilot && typeof tu.copilot === 'object' ? tu.copilot : null;
   const copilotDeps = Object.assign({}, deps, { home: home });
   const hasConfig = toolusage.copilotConfigPresent(ctx, copilotDeps);

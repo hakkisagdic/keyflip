@@ -171,11 +171,7 @@ test('CLI `autoswitch --once -y` prefixes every log line with ISO 8601 local tim
     fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), '{}');
     const r = cli(home, ['autoswitch', '--once', '-y']);
     assert.strictEqual(r.status, 0, r.stderr);
-    assert.match(
-      r.stdout,
-      /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}\] no active CLI account/,
-      r.stdout,
-    );
+    assert.match(r.stdout, /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}\] no active CLI account/, r.stdout);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

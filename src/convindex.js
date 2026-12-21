@@ -10547,7 +10547,10 @@ async function search(ctx, query, opts) {
   let r;
   try {
     // The raw layer holds what tools and models wrote: with `mine` there is nothing of it to search.
-    r = iopts.raw && !iopts.mine ? await searchLayers(ctx, query, iopts, mode) : await searchMode(ctx, query, iopts, mode);
+    r =
+      iopts.raw && !iopts.mine
+        ? await searchLayers(ctx, query, iopts, mode)
+        : await searchMode(ctx, query, iopts, mode);
   } finally {
     keyedSources = null;
   }

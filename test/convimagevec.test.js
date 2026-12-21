@@ -363,7 +363,10 @@ test('FAB-5258 B: bare --only-hashes and empty --only-hashes= exit 1 before send
     assert.strictEqual(okRes.code, 0, okRes.err);
     assert.strictEqual(srv.state.count, 1);
     assert.strictEqual(iv.status(ctx).embedded, 1);
-    const sentHash = crypto.createHash('sha256').update(Buffer.from(srv.state.bodies[0].input[0].image, 'base64')).digest('hex');
+    const sentHash = crypto
+      .createHash('sha256')
+      .update(Buffer.from(srv.state.bodies[0].input[0].image, 'base64'))
+      .digest('hex');
     assert.strictEqual(sentHash, images[1].hash);
   } finally {
     await srv.close();

@@ -993,13 +993,24 @@ test('quotatable: Qoder reader failure, rejection, or empty answer never produce
       coverage: false,
       readQoderPool: fn,
     });
-    assert.strictEqual(noCovRows.filter((r) => r.tool === 'qoder').length, 0, label + ' coverage:false has no qoder row');
+    assert.strictEqual(
+      noCovRows.filter((r) => r.tool === 'qoder').length,
+      0,
+      label + ' coverage:false has no qoder row',
+    );
   }
 });
 
 test('FAB-4850 H16: evaluate excludes five-hour windows and console promo rows from pool-expiring-unused', () => {
   const fiveHour = pools.makePool(
-    { source: 'commandcode', account: 'alice', pool: 'five-hour', used: 10, resetsAt: iso(NOW + 2 * H), asOf: iso(NOW) },
+    {
+      source: 'commandcode',
+      account: 'alice',
+      pool: 'five-hour',
+      used: 10,
+      resetsAt: iso(NOW + 2 * H),
+      asOf: iso(NOW),
+    },
     NOW,
   );
   const weekly = pools.makePool(

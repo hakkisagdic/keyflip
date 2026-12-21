@@ -926,8 +926,12 @@ function usage() {
   );
   print('  keyflip budget [status|set <acct> --5h N --7d N|clear <acct>]   usage ceilings + breach/near-breach alerts');
   print('  keyflip budget key [list|create <label> [--usd N|--try N] [--rpm N]|revoke <label>|');
-  print('                                 boost <label> --usd N|--try N --minutes N|--hours N]   virtual keys for the proxy:');
-  print('                                 spend cap, request limit, temporary raise (API-key and local providers only)');
+  print(
+    '                                 boost <label> --usd N|--try N --minutes N|--hours N]   virtual keys for the proxy:',
+  );
+  print(
+    '                                 spend cap, request limit, temporary raise (API-key and local providers only)',
+  );
   print(
     '  keyflip llm [status|set --provider claude|ollama|openai [--model M] [--base-url U] [--key-env NAME]|test [--timeout ms]|off]   what runs dream/distill/recall, and whose quota it burns (keys are named, never stored)',
   );
@@ -4825,7 +4829,9 @@ function cmdLicense(ctx, rest) {
         print(
           'expiry: ' +
             s.expiry +
-            (s.valid && s.daysLeft !== null ? '  (' + s.daysLeft + ' day' + (s.daysLeft === 1 ? '' : 's') + ' left)' : ''),
+            (s.valid && s.daysLeft !== null
+              ? '  (' + s.daysLeft + ' day' + (s.daysLeft === 1 ? '' : 's') + ' left)'
+              : ''),
         );
       if (s.trial) print('trial:  the pro plan, once per machine; it ends at the expiry above');
       if (s.graceEndsAt) print('grace:  paid features keep working until ' + s.graceEndsAt);

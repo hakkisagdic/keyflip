@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`npm run format:check` passes again (FAB-5423, FAB-185).** The 42 files that did not match Prettier are formatted; no behaviour changes.
 - **Hanging up on the proxy before the answer starts is no longer free (FAB-3370, `src/proxy.js`, `src/proxystream.js`).** The upstream connection was left paused for ever and nothing was booked. With a virtual key the answer is now read on to the usage it reports (a stream only to its first event), for at most 10 minutes, after which the key pays what the request reserved; nothing more is sent for a client that is gone. Without a virtual key the upstream connection is closed at once.
 - **`keyflip budget key create` says that a caller who leaves the key out skips the cap (FAB-3370, `src/budgetkeys.js`).** The hint names `proxy.requireVirtualKey`, which refuses such requests, and is not printed when that is already on.
 - **Requests that run at the same time can no longer spend past a virtual key's cap, and calls whose price is unknown are refused (FAB-3370, `src/virtualkeys.js`, `src/proxy.js`).** A request now reserves its input plus its output limit (`max_tokens`, `max_completion_tokens` or `max_output_tokens`, times `n`; 32000 tokens when it sets none) until its answer is in, and a `402` says what is reserved. A key with a cap works only for messages, `count_tokens`, chat completions, responses without `background` and the model list; batches and the rest answer `403`.

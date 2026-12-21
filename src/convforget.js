@@ -47,12 +47,16 @@ export function readForgotten(ctx, dirOf) {
     doc = JSON.parse(raw);
   } catch {
     throw new Error(
-      'conv-index/' + FORGOTTEN_FILE + ' is unreadable (bad JSON); refusing to build so forgotten conversations do not come back',
+      'conv-index/' +
+        FORGOTTEN_FILE +
+        ' is unreadable (bad JSON); refusing to build so forgotten conversations do not come back',
     );
   }
   if (!doc || typeof doc !== 'object' || Array.isArray(doc) || !doc.keys || typeof doc.keys !== 'object') {
     throw new Error(
-      'conv-index/' + FORGOTTEN_FILE + ' is unreadable (bad shape); refusing to build so forgotten conversations do not come back',
+      'conv-index/' +
+        FORGOTTEN_FILE +
+        ' is unreadable (bad shape); refusing to build so forgotten conversations do not come back',
     );
   }
   const out = new Map();
@@ -530,7 +534,12 @@ function recoverSpaceReadyFiles(spaceDir) {
 
 function hasPendingImageRecovery(ctx) {
   for (const sp of _imagevec.listSpaces(ctx)) {
-    for (const name of ['vectors.f32.forget-ready', 'rows.jsonl.forget-ready', 'vectors.f32.forget-tmp', 'rows.jsonl.forget-tmp']) {
+    for (const name of [
+      'vectors.f32.forget-ready',
+      'rows.jsonl.forget-ready',
+      'vectors.f32.forget-tmp',
+      'rows.jsonl.forget-tmp',
+    ]) {
       if (fs.existsSync(path.join(sp.dir, name))) return true;
     }
   }
@@ -792,11 +801,9 @@ function applyReassign(core, rctx, rmeta, plan, rollback) {
     const curTokBytes = fileSize(tFile);
     const vocab = new Set();
     try {
-      (vRaw ? vRaw.toString('utf8') : '')
-        .split('\n')
-        .forEach(function (w) {
-          if (w) vocab.add(w);
-        });
+      (vRaw ? vRaw.toString('utf8') : '').split('\n').forEach(function (w) {
+        if (w) vocab.add(w);
+      });
     } catch {
       /* rebuilt */
     }
@@ -1406,22 +1413,18 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
     if (curRaw && curRaw.sources && curRaw.sources[id]) {
       const nextRaw = Object.assign({}, curRaw.sources);
       delete nextRaw[id];
-      const wroteRaw = core.writeMeta(
-        rctx,
-        Object.assign({}, curRaw, { sources: nextRaw }),
-        { removedIds: new Set([id]) },
-      );
+      const wroteRaw = core.writeMeta(rctx, Object.assign({}, curRaw, { sources: nextRaw }), {
+        removedIds: new Set([id]),
+      });
       if (!wroteRaw) left.push({ file: rawMetaFile, what: 'index file', reason: 'raw/meta.lock busy' });
     }
   }
   if (mainMeta && mainMeta.sources && mainRow) {
     const nextMain = Object.assign({}, mainMeta.sources);
     delete nextMain[id];
-    const wroteMain = core.writeMeta(
-      ctx,
-      Object.assign({}, mainMeta, { sources: nextMain }),
-      { removedIds: new Set([id]) },
-    );
+    const wroteMain = core.writeMeta(ctx, Object.assign({}, mainMeta, { sources: nextMain }), {
+      removedIds: new Set([id]),
+    });
     if (!wroteMain) left.push({ file: core.metaPath(ctx), what: 'index file', reason: 'meta.lock busy' });
   }
   plan.removed = true;

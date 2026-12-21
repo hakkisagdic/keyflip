@@ -669,7 +669,9 @@ test('health reports Copilot CLI account when signed in, and logged-out when mis
   assert.strictEqual(rNoKc.needsHumanWithin72h, true);
   assert.strictEqual(rNoKc.next, 'copilot login');
   assert.strictEqual(rNoKc.reason, 'signed out: run `copilot login`');
-  assert.ok(hNoKc.notices.some((n) => n.provider === 'copilot' && n.account === 'octodev' && n.fix === 'copilot login'));
+  assert.ok(
+    hNoKc.notices.some((n) => n.provider === 'copilot' && n.account === 'octodev' && n.fix === 'copilot login'),
+  );
 
   // 3. Cached 401 -> logged-out even if keychain has a stale token
   const hCached401 = await loginhealth.collect(

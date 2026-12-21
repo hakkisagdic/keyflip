@@ -41,12 +41,7 @@ function fakeSlack() {
   return 'xox' + 'b-1234567890-AbCdEfGhIjKl';
 }
 function fakeJwt() {
-  return (
-    'eyJ' +
-    'hbGciOiJIUzI1NiJ9.' +
-    'eyJzdWIiOiIxMjM0NTY3ODkwIn0.' +
-    'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
-  );
+  return 'eyJ' + 'hbGciOiJIUzI1NiJ9.' + 'eyJzdWIiOiIxMjM0NTY3ODkwIn0.' + 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
 }
 function fakeUnlabeledMixed() {
   return 'Ab3xK9mP' + '2qR7vL4n' + 'W8yZ0cF5' + 'hJ1sT6uB' + '9dE1';
@@ -172,18 +167,7 @@ test('FAB-3804: conv search, show, context, loadFromIndex, and MCP tools mask un
   const pad = ' fillerword'.repeat(17); // ~187 chars so `straddler` sits across char ~210..252 after zephyrmarker
   const titleWithSecret = 'zephyrmarker title token ' + hf;
   const userText =
-    titleWithSecret +
-    pad +
-    ' ' +
-    straddler +
-    ' uuid=' +
-    uuid +
-    ' sha=' +
-    sha40 +
-    ' path=' +
-    filePath +
-    ' job=' +
-    jobId;
+    titleWithSecret + pad + ' ' + straddler + ' uuid=' + uuid + ' sha=' + sha40 + ' path=' + filePath + ' job=' + jobId;
   const assistantText = [
     'Details for zephyrmarker:',
     'hf=' + hf,
