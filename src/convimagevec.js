@@ -951,13 +951,14 @@ async function run(ctx, opts) {
       embedded: 0,
       refused: 0,
       quarantined: 0,
+      notStored: 0,
       requests: 0,
       stored: 0,
       waiting: 0,
     };
   }
   try {
-    return await runLocked(ctx, Object.assign({}, opts, { url: url, model: model }));
+    return await runLocked(ctx, Object.assign({}, opts, { url: url, model: model, onlyHashes: onlyHashes }));
   } finally {
     gate.release();
   }
@@ -983,6 +984,10 @@ async function runLocked(ctx, opts) {
   const imageDir = _images.storeDir(ctx.configDir);
   const stored = _images.storeList(imageDir).sort((a, b) => b.mtimeMs - a.mtimeMs || (a.hash < b.hash ? 1 : -1));
   const storedSet = new Set(stored.map((s) => s.hash));
+  const onlyHashes = opts.onlyHashes instanceof Set ? opts.onlyHashes : null;
+  const selected = onlyHashes ? stored.filter((img) => onlyHashes.has(img.hash)) : stored;
+  const selectedSet = onlyHashes ? new Set(selected.map((img) => img.hash)) : storedSet;
+  const notStored = onlyHashes ? Array.from(onlyHashes).filter((hash) => !storedSet.has(hash)).length : 0;
   let space = resolveSpace(ctx, opts.model, 0);
   let store = space ? openStore(ctx, space, { repair: true }) : null;
 
@@ -1009,7 +1014,7 @@ async function runLocked(ctx, opts) {
   const pending = [];
   const dueQuarantined = [];
   const nowMs = clock();
-  for (const img of stored) {
+  for (const img of selected) {
     if (store && store.hashes.has(img.hash)) continue;
     const isRefused = allRefused.has(img.hash);
     if (!opts.retryRefused && isRefused) continue;
@@ -1074,11 +1079,19 @@ async function runLocked(ctx, opts) {
   if (!work.length && !dueQuarantined.length) {
     report.finishedAt = new Date().toISOString();
     report.secondsPerImage = null;
-    report.message = !stored.length
-      ? 'the image store is empty'
-      : report.quarantined > 0
-        ? 'no pending images (' + report.quarantined + ' in quarantine)'
-        : 'every stored image is already embedded';
+    if (onlyHashes) {
+      report.message = !selected.length
+        ? 'none of the listed hashes are stored'
+        : report.quarantined > 0
+          ? 'no pending selected images (' + report.quarantined + ' in quarantine)'
+          : 'every selected stored image is already embedded';
+    } else {
+      report.message = !stored.length
+        ? 'the image store is empty'
+        : report.quarantined > 0
+          ? 'no pending images (' + report.quarantined + ' in quarantine)'
+          : 'every stored image is already embedded';
+    }
     saveLastRun(ctx, report);
     guard.remove();
     return report;
@@ -1155,7 +1168,7 @@ async function runLocked(ctx, opts) {
     const candidates = [];
     for (const c of work.slice(startIdx + 1)) candidates.push({ img: c, alreadyEmbedded: false });
     if (store) {
-      for (const c of stored) {
+      for (const c of selected) {
         if (c.hash !== failedHash && store.hashes.has(c.hash)) candidates.push({ img: c, alreadyEmbedded: true });
       }
     }

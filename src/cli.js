@@ -12229,6 +12229,12 @@ async function cmdConv(ctx, rest) {
   }
 
   if (sub === 'index') {
+    if (
+      args.indexOf('--embed-images') === -1 &&
+      args.some((a) => a === '--only-hashes' || a.startsWith('--only-hashes='))
+    ) {
+      return fail('--only-hashes requires --embed-images');
+    }
     if (args.indexOf('--spaces') !== -1) {
       const res = _convindex.listSpaces(ctx);
       if (JSON_MODE) return jsonOut(res);
