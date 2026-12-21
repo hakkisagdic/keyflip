@@ -819,7 +819,7 @@ function forOpenai(up, info, plan) {
 }
 
 // The virtual key of a request (FAB-3370) -> { grant } (null when it carries none) or { refusal }.
-function virtualKeyOf(ctx, reqInfo, client, nowMs) {
+function virtualKeyOf(ctx, reqInfo, nowMs) {
   const secret = virtualkeys.secretFrom(reqInfo.headers);
   const required = heldSetting(ctx, 'proxy.requireVirtualKey') === true;
   if (!secret) {
@@ -832,19 +832,16 @@ function virtualKeyOf(ctx, reqInfo, client, nowMs) {
       },
     };
   }
-  // Reading something (a model list) and counting tokens cost nothing at any provider.
-  const free = reqInfo.method === 'GET' || /\/count_tokens$/.test(proxytranslate.plainPath(reqInfo.path));
-  // The estimate reads a message list; a Responses request has none, so its size stands in.
-  let inputEstimate = 0;
-  if (client === 'responses') inputEstimate = Math.ceil(reqInfo.body.length / 4);
-  else if (!free) inputEstimate = proxyroutes.estimateTokens(reqInfo.body);
+  const tag = virtualkeys.priceTag(reqInfo);
   const estimateUsd = _cost.costBreakdown({
-    model: proxyroutes.modelOf(reqInfo.body),
-    inputTokens: inputEstimate,
+    model: tag.model,
+    inputTokens: tag.inputTokens,
+    outputTokens: tag.outputTokens,
+    fast: tag.fast || undefined, // the model's own name can say it too
     prices: prices.overlay(ctx),
   }).totalUSD;
-  const grant = virtualkeys.admit(ctx, secret, { nowMs: nowMs, estimateUsd: estimateUsd });
-  return grant.refusal ? grant : { grant: Object.assign(grant, { inputEstimate: inputEstimate, free: free }) };
+  const grant = virtualkeys.admit(ctx, secret, { nowMs: nowMs, tag: tag, estimateUsd: estimateUsd });
+  return grant.refusal ? grant : { grant: Object.assign(grant, { tag: tag }) };
 }
 
 // A protective setting. A config.json that is broken for a moment (a hand edit) reads as all defaults, which
@@ -951,7 +948,7 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
 }
 
 async function admitAndDispatch(ctx, reqInfo, clientRes, opts, client) {
-  const vk = virtualKeyOf(ctx, reqInfo, client, (opts.now || Date.now)());
+  const vk = virtualKeyOf(ctx, reqInfo, (opts.now || Date.now)());
   if (vk.refusal) return refuse(clientRes, vk.refusal, client);
   if (!vk.grant) return dispatch(ctx, reqInfo, clientRes, opts, { client: client, grant: null });
   // What the key spent is read from the answer, so the answer has to be readable. The key itself stops here.
@@ -1391,7 +1388,7 @@ function commit(ctx, resp, clientRes, info) {
     info.grant || info.plan
       ? proxystream.createMeter({
           stream: proxystream.isEventStream(resp.headers),
-          inputEstimate: info.plan ? info.plan.inputEstimate : info.grant.inputEstimate,
+          inputEstimate: info.plan ? info.plan.inputEstimate : info.grant.tag.inputTokens,
           model: info.model,
         })
       : null;
@@ -1406,7 +1403,7 @@ function commit(ctx, resp, clientRes, info) {
       return void recordCost(ctx, info.acct, { model: info.model || null }, info.grant && info.grant.id);
     }
     const u = meter.usage(finished);
-    if (info.grant && info.grant.free) return info.grant.settle();
+    if (info.grant && info.grant.tag.free) return info.grant.settle();
     const usd = recordCost(ctx, info.acct, u, info.grant && info.grant.id);
     if (info.grant) info.grant.settle({ usd: usd, model: u.model, estimated: u.estimated });
   }

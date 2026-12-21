@@ -5,6 +5,7 @@ import assert from 'node:assert';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import zlib from 'zlib';
 import { EventEmitter } from 'events';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -69,14 +70,15 @@ async function send(ctx, secret, opts) {
   opts = opts || {};
   const res = new FakeRes();
   const calls = [];
+  const ask = { model: MODEL, max_tokens: 500, messages: [{ role: 'user', content: opts.text || 'hi' }] };
   const headers = opts.headers || (secret ? { 'x-api-key': secret, 'accept-encoding': 'gzip' } : {});
   await proxy.handleRequest(
     ctx,
     {
-      method: 'POST',
+      method: opts.method || 'POST',
       path: opts.path || '/v1/messages',
       headers: headers,
-      body: Buffer.from(JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: opts.text || 'hi' }] })),
+      body: Buffer.isBuffer(opts.body) ? opts.body : Buffer.from(JSON.stringify(Object.assign(ask, opts.body))),
     },
     res,
     {
@@ -224,21 +226,108 @@ test('requests per minute: a sliding window with a Retry-After, separate for eac
 test('requests under way count against the cap, and a failed one gives its share back', async function () {
   const ctx = withProvider(makeCtx());
   const made = virtualkeys.create(ctx, { label: 'a', usd: 0.01 });
-  const text = 'x'.repeat(8000); // about 2000 tokens in = $0.006 reserved
+  const text = 'x'.repeat(8000); // about 2000 tokens in and 100 out = $0.0075 reserved
+  const body = { max_tokens: 100 };
   let release = null;
   const first = send(ctx, made.secret, {
     text: text,
+    body: body,
     forward: function () {
       return new Promise(function (resolve) {
         release = resolve;
       });
     },
   });
-  assert.strictEqual((await send(ctx, made.secret, { text: text })).res.statusCode, 402);
+  assert.strictEqual((await send(ctx, made.secret, { text: text, body: body })).res.statusCode, 402);
   release({ status: 400, headers: {}, body: Buffer.from('{"error":{"message":"bad"}}') });
   assert.strictEqual((await first).res.statusCode, 400);
   assert.strictEqual(virtualkeys.list(ctx)[0].spentUsd, 0);
-  assert.strictEqual((await send(ctx, made.secret, { text: text })).res.statusCode, 200);
+  assert.strictEqual((await send(ctx, made.secret, { text: text, body: body })).res.statusCode, 200);
+});
+
+test('twenty large requests at the same moment cannot spend past the cap', async function () {
+  const ctx = withProvider(makeCtx());
+  const made = virtualkeys.create(ctx, { label: 'a', usd: 1 });
+  const all = [];
+  for (let i = 0; i < 20; i++)
+    all.push(
+      send(ctx, made.secret, {
+        body: { max_tokens: 20000 }, // $0.30 of output each
+        forward: async function () {
+          await new Promise((resolve) => setImmediate(resolve));
+          return answer(10, 20000);
+        },
+      }),
+    );
+  const done = await Promise.all(all);
+  const refused = done.filter((r) => r.res.statusCode === 402);
+  assert.strictEqual(refused.length, 17);
+  assert.ok(virtualkeys.list(ctx)[0].spentUsd <= 1);
+  const why = refused[0].json.error.message;
+  assert.match(why, /\$0\.0000 of \$1\.0000 spent, \$0\.90\d\d reserved for requests under way/);
+  assert.match(why, /reserves the most it can cost, \$0\.30\d\d .* up to 20000 output tokens \(max_tokens\)/);
+});
+
+test('each API names its output limit its own way; without one, 32000 tokens are reserved', async function () {
+  const ctx = withProvider(makeCtx());
+  const made = virtualkeys.create(ctx, { label: 'a', usd: 0.1 }); // room for about 6600 output tokens
+  const none = { max_tokens: undefined };
+  const rows = [
+    ['/v1/messages', { max_tokens: 6000 }, 200],
+    ['/v1/messages', { max_tokens: 7000 }, 402, /7000 output tokens \(max_tokens\)/],
+    ['/v1/messages', none, 402, /32000 output tokens \(the request sets no max_tokens\)/],
+    ['/v1/messages', { max_tokens: -1 }, 402, /32000 output tokens/],
+    ['/v1/messages', { max_tokens: 2000, speed: 'fast' }, 402, /\$0\.18/],
+    ['/v1/chat/completions', { max_tokens: 6000 }, 200],
+    ['/v1/chat/completions', { max_tokens: 1, max_completion_tokens: 7000 }, 402, /7000 output tokens/],
+    ['/v1/chat/completions', { max_tokens: 3000, n: 3 }, 402, /9000 output tokens \(max_tokens, n=3\)/],
+    ['/v1/responses', { max_tokens: undefined, max_output_tokens: 6000 }, 200],
+    ['/v1/responses', { max_tokens: 1, max_output_tokens: 7000 }, 402, /7000 output tokens \(max_output_tokens\)/],
+    ['/v1/responses', { max_tokens: 1 }, 402, /32000 output tokens/],
+    ['/v1/messages', { tools: [{ name: 't', description: 'x'.repeat(200000) }] }, 402, /about 500\d\d input tokens/],
+  ];
+  for (const [where, body, status, why] of rows) {
+    const r = await send(ctx, made.secret, { path: where, body: body, forward: () => answer(0, 0) });
+    assert.strictEqual(r.res.statusCode, status, where + ' ' + JSON.stringify(body).slice(0, 80));
+    if (why) assert.match(r.json.error.message, why);
+    assert.strictEqual(r.calls.length, status === 200 ? 1 : 0);
+  }
+  const free = virtualkeys.create(ctx, { label: 'no cap' });
+  assert.strictEqual((await send(ctx, free.secret, { body: none })).res.statusCode, 200);
+});
+
+test('a key with a cap is taken only where the answer says what it cost', async function () {
+  const ctx = withProvider(makeCtx());
+  const capped = virtualkeys.create(ctx, { label: 'a', usd: 5 });
+  const free = virtualkeys.create(ctx, { label: 'b' });
+  const gz = zlib.gzipSync(Buffer.from(JSON.stringify({ model: MODEL, input: 'x', background: true })));
+  const zipped = { headers: { 'x-api-key': capped.secret, 'content-encoding': 'gzip' }, body: gz };
+  const rows = [
+    ['POST', '/v1/messages/batches', 403],
+    ['POST', '/v1/messages%2Fbatches', 403],
+    ['POST', '/v1/batches', 403],
+    ['POST', '/v1/completions', 403],
+    ['PUT', '/v1/messages', 403],
+    ['GET', '/v1/responses/resp_1', 403],
+    ['GET', '/v1/messages/batches/b/results', 403],
+    ['POST', '/v1/responses', 403, { body: { background: true } }],
+    ['POST', '/v1/responses/', 403, zipped],
+    ['POST', '/v1/messages', 400, { body: Buffer.from('not json') }],
+    ['POST', '/v1/messages', 400, { headers: { 'x-api-key': capped.secret, 'content-encoding': 'x' } }],
+    ['POST', '/v1/responses', 200, { body: { background: false } }],
+    ['POST', '/v1/messages?beta=true', 200],
+    ['POST', '/chat/completions', 200],
+    ['POST', '/v1/messages/count_tokens', 200],
+    ['GET', '/v1/models', 200],
+    ['GET', '/v1/models/org/name', 200],
+  ];
+  for (const [method, where, status, more] of rows) {
+    const r = await send(ctx, capped.secret, Object.assign({ method: method, path: where }, more));
+    assert.strictEqual(r.res.statusCode, status, method + ' ' + where);
+    assert.strictEqual(r.calls.length, status === 200 ? 1 : 0, method + ' ' + where);
+    if (status !== 200) assert.match(r.json.error.message, /virtual key 'a' has a spend cap/);
+  }
+  assert.strictEqual((await send(ctx, free.secret, { path: '/v1/messages/batches' })).res.statusCode, 200);
 });
 
 test('no virtual key and no OpenAI-style request ever goes through a Claude subscription login', async function () {

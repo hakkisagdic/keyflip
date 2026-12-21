@@ -1437,6 +1437,11 @@ yerel sunucuda da, daha yüksek olan yedek fiyattan sayılır. `--try N` tavanı
 koyar (`keyflip config set proxy.usdTryRate 42`; keyflip kuru asla internetten çekmez).
 `proxy.requireVirtualKey` anahtarsız istekleri reddeder.
 
+Yanıtı gelene kadar bir istek en fazla tutabileceği kadarını ayırır: girdisi artı çıktı sınırı (`max_tokens`,
+`max_completion_tokens` ya da `max_output_tokens`; hiçbiri yoksa 32000 token). Tavanlı anahtar yalnız ne
+tuttuğu yanıttan okunan çağrılarda çalışır: messages, `count_tokens`, chat completions, `background` olmayan
+responses ve model listesi.
+
 Sanal anahtarlar API anahtarlı ve yerel sağlayıcılarla çalışır (`keyflip provider use <ad>`). Proxy böyle
 bir isteği ya da OpenAI biçimli bir isteği asla Claude abonelik girişinden göndermez.
 

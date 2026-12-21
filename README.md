@@ -1399,6 +1399,11 @@ missing from the price table is priced at the higher fallback rate, also on a lo
 sets the cap in lira with your own rate (`keyflip config set proxy.usdTryRate 42`; keyflip never fetches
 one). `proxy.requireVirtualKey` refuses requests without a key.
 
+Until its answer is in, a request reserves the most it can cost: its input plus its output limit (`max_tokens`,
+`max_completion_tokens` or `max_output_tokens`; 32000 tokens when it sets none). A key with a cap works only
+where the answer says what it cost: messages, `count_tokens`, chat completions, responses without `background`,
+and the model list.
+
 Virtual keys work with API-key and local providers (`keyflip provider use <name>`). The proxy never sends
 such a request, or an OpenAI-style one, through a Claude subscription login.
 

@@ -13,6 +13,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import * as config from './config.js';
+import * as proxybody from './proxybody.js';
+import { plainPath } from './proxytranslate.js';
 import { atomicWrite, readJsonForWrite } from './fsutil.js';
 
 const PREFIX = 'vk_';
@@ -281,6 +283,93 @@ function list(ctx, opts) {
   });
 }
 
+// ---- what a request may cost, before it is sent ----------------------------------
+
+// The calls whose answer says what they cost, with the fields that limit their output. Some clients leave /v1
+// out because the provider's base URL has it.
+const SPENDING_PATH = /^(?:\/v1)?\/(messages|chat\/completions|responses)$/;
+const COUNT_PATH = /^(?:\/v1)?\/messages\/count_tokens$/;
+const MODELS_PATH = /^(?:\/v1)?\/models(?:\/.+)?$/;
+const LIMIT_FIELDS = {
+  messages: ['max_tokens'],
+  'chat/completions': ['max_completion_tokens', 'max_tokens'],
+  responses: ['max_output_tokens'],
+};
+const DEFAULT_OUTPUT_TOKENS = 32000; // reserved for a request that names no limit of its own
+const BLOB_TOKENS = 1600; // about one full-size image; its base64 text says nothing about its price
+
+// Everything in the body is prompt (tools and schemas too), at about four characters a token.
+function promptTokens(body) {
+  let blobs = 0;
+  const text = JSON.stringify(body, function (k, v) {
+    if (typeof v !== 'string' || !(k === 'data' || /^data:[^,]{0,200};base64,/i.test(v))) return v;
+    blobs++;
+    return '';
+  });
+  return Math.ceil(text.length / 4) + blobs * BLOB_TOKENS;
+}
+
+// The most output a request can ask for -> { tokens, from }, `from` in words for the refusal.
+function outputLimit(kind, body) {
+  const fields = LIMIT_FIELDS[kind].filter(function (f) {
+    return body[f] !== undefined && body[f] !== null;
+  });
+  let tokens = 0;
+  fields.forEach(function (f) {
+    const n = Number(body[f]);
+    tokens = Math.max(tokens, n > 0 && isFinite(n) ? n : DEFAULT_OUTPUT_TOKENS); // -1 is "no limit" to some servers
+  });
+  if (!fields.length) tokens = DEFAULT_OUTPUT_TOKENS;
+  const choices = kind === 'chat/completions' && Number(body.n) > 1 ? Number(body.n) : 1;
+  const from = fields.length ? fields.join(', ') : 'the request sets no ' + LIMIT_FIELDS[kind][0];
+  return { tokens: tokens * choices, from: from + (choices > 1 ? ', n=' + choices : '') };
+}
+
+const CLOSED_PATH = {
+  status: 403,
+  type: 'permission_error',
+  message:
+    'has a spend cap, and a capped key works only for messages, count_tokens, chat/completions, responses and ' +
+    'the model list: what any other call costs cannot be read from its answer',
+};
+const CLOSED_BACKGROUND = {
+  status: 403,
+  type: 'permission_error',
+  message: 'has a spend cap, and a background response does not say what it costs; send it without `background`',
+};
+const CLOSED_BODY = {
+  status: 400,
+  type: 'invalid_request_error',
+  message: 'has a spend cap, and the body of this request cannot be read as JSON, so its cost cannot be limited',
+};
+
+// What the proxy knows about a request's price before it is sent:
+//   { free, model, inputTokens, outputTokens, outputFrom, fast, closed }
+// `free` costs nothing at any provider; `closed` is why a key with a spend cap may not send it, or null.
+function priceTag(req) {
+  const where = plainPath(req.path);
+  const read = req.method === 'GET';
+  const open = read ? MODELS_PATH.test(where) : req.method === 'POST' && COUNT_PATH.test(where);
+  const tag = { model: null, inputTokens: 0, outputTokens: 0, outputFrom: null, fast: false };
+  if (read || /\/count_tokens$/.test(where))
+    return Object.assign(tag, { free: true, closed: open ? null : CLOSED_PATH });
+  const plain = proxybody.decode(req.headers || {}, req.body);
+  const body = plain.error ? null : proxybody.jsonOf(plain.body);
+  const spending = req.method === 'POST' ? SPENDING_PATH.exec(where) : null;
+  Object.assign(tag, { free: false, closed: spending ? null : CLOSED_PATH });
+  if (!body || Array.isArray(body)) {
+    tag.inputTokens = Math.ceil(((req.body && req.body.length) || 0) / 4);
+    return Object.assign(tag, { closed: tag.closed || CLOSED_BODY });
+  }
+  tag.model = typeof body.model === 'string' ? body.model : null;
+  tag.inputTokens = promptTokens(body);
+  tag.fast = body.speed === 'fast';
+  if (!spending) return tag;
+  const limit = outputLimit(spending[1], body);
+  if (body.background) tag.closed = CLOSED_BACKGROUND;
+  return Object.assign(tag, { outputTokens: limit.tokens, outputFrom: limit.from });
+}
+
 // ---- the proxy's side -----------------------------------------------------------
 
 // The vk_ key a request carries, wherever its client puts an API key; null when it carries none.
@@ -305,9 +394,14 @@ function refusal(status, type, message, headers) {
   return { refusal: { status: status, type: type, message: message, headers: headers } };
 }
 
-// May this request go ahead? -> { refusal } or { id, label, settle(row) }. settle() is called once, with what
-// the answer cost, or with nothing when there was none. Until then the request's own estimate counts against
-// the cap, so twenty requests at the same moment do not all see the same free dollar.
+function usdText(n) {
+  return '$' + n.toFixed(4);
+}
+
+// May this request go ahead? -> { refusal } or { id, label, settle(row) }. req = { nowMs, tag, estimateUsd },
+// with `tag` from priceTag() and the most it can cost. settle() is called once, with what the answer cost, or
+// with nothing when there was none. Until then that most counts against the cap, so twenty requests at the same
+// moment do not all see the same free dollar.
 function admit(ctx, secret, req) {
   let rec;
   let spent;
@@ -329,11 +423,28 @@ function admit(ctx, secret, req) {
   if (limit.capUsd !== null) {
     if (isNaN(limit.capUsd))
       return refusal(402, 'billing_error', name + ' has a TRY cap and proxy.usdTryRate is not set');
-    if (spent >= limit.capUsd || spent + held + estimate > limit.capUsd)
+    if (req.tag.closed) return refusal(req.tag.closed.status, req.tag.closed.type, name + ' ' + req.tag.closed.message);
+    const usedText = usdText(spent) + ' of ' + usdText(limit.capUsd);
+    if (spent >= limit.capUsd)
+      return refusal(402, 'billing_error', name + ' has reached its spend cap (' + usedText + ')');
+    if (spent + held + estimate > limit.capUsd)
       return refusal(
         402,
         'billing_error',
-        name + ' has reached its spend cap ($' + spent.toFixed(4) + ' of $' + limit.capUsd.toFixed(4) + ')',
+        name +
+          ' has no room for this request under its spend cap (' +
+          usedText +
+          ' spent, ' +
+          usdText(held) +
+          ' reserved for requests under way): until it is answered it reserves the most it can cost, ' +
+          usdText(estimate) +
+          ' for about ' +
+          req.tag.inputTokens +
+          ' input tokens and up to ' +
+          req.tag.outputTokens +
+          ' output tokens (' +
+          req.tag.outputFrom +
+          '); a lower output limit reserves less',
       );
   }
   if (rec.rpm) {
@@ -365,4 +476,4 @@ function admit(ctx, secret, req) {
   };
 }
 
-export { PREFIX, keysPath, spendPath, rateOf, create, revoke, boost, list, secretFrom, admit };
+export { PREFIX, keysPath, spendPath, rateOf, create, revoke, boost, list, secretFrom, priceTag, admit };
