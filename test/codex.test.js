@@ -906,7 +906,9 @@ test('switchTo rolls back with retry message on network error, timeout (10s defa
     assert.strictEqual(caught.code, 'CODEX_SWITCH_TRANSIENT', tc.name);
     assert.match(caught.message, /could not be verified/i, tc.name);
     assert.match(caught.message, /try again/i, tc.name);
-    assert.doesNotMatch(caught.message, /new sign-in/i, tc.name + ' must differ from refusal message');
+    // an answer lost to the time limit may have ended the old login; the other faults say nothing of the kind
+    if (tc.opts.timeoutMs) assert.match(caught.message, /if the next try is refused .* needs a new sign-in/, tc.name);
+    else assert.doesNotMatch(caught.message, /new sign-in/i, tc.name + ' must differ from refusal message');
     assert.match(caught.message, /keyflip chatgpt backups restore codex-auth-/, tc.name);
     assert.ok(!caught.message.includes('FAKE-REFRESH-TARGET-TRANSIENT'));
     assert.strictEqual(Buffer.compare(fs.readFileSync(authPath(ctx)), liveRaw), 0, tc.name + ' restores live file');
@@ -2509,4 +2511,112 @@ test('server message holding the token beside refresh_token_reused is still clas
       },
     );
   }
+});
+
+// FAB-5760: the server ends the old refresh token when it answers, so the new one must survive a failed write.
+function rotatingFetch(email, refresh, seen) {
+  return async function (_url, init) {
+    if (seen) seen.push(new URLSearchParams(init.body).get('refresh_token'));
+    const t = authFor(email).tokens;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ access_token: t.access_token, id_token: t.id_token, refresh_token: refresh }),
+    };
+  };
+}
+// Writes that carry `text` below `prefix` fail with ENOSPC until the returned function is called.
+function failWrites(t, prefix, text) {
+  const real = fs.writeFileSync;
+  const undo = () => (fs.writeFileSync = real);
+  fs.writeFileSync = function (p, data) {
+    if (String(p).startsWith(prefix) && String(data).includes(text))
+      throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+    return real.apply(fs, arguments);
+  };
+  t.after(undo);
+  return undo;
+}
+const refreshOf = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).tokens.refresh_token;
+const savedFile = (ctx, slug) => path.join(accountDir(ctx, slug), 'auth.json');
+
+test('a renewed login whose live write fails is kept in the saved copy, and the next switch uses it', async function (t) {
+  for (const liveEmail of ['live@example.com', 'b@example.com']) {
+    const ctx = setup();
+    writeLive(ctx, authFor(liveEmail, { refresh: 'FAKE-REFRESH-LIVE-OLD' }));
+    writeCapture(ctx, 'b', authFor('b@example.com', { refresh: 'FAKE-REFRESH-LIVE-OLD' }));
+    const undo = failWrites(t, authPath(ctx), 'FAKE-REFRESH-NEW');
+    const opts = {
+      running: [],
+      now: '2026-02-01T00:00:00.000Z',
+      fetch: rotatingFetch('b@example.com', 'FAKE-REFRESH-NEW'),
+    };
+    await assert.rejects(switchTo(ctx, 'b', opts), function (e) {
+      assert.strictEqual(e.code, 'CODEX_LIVE_WRITE');
+      assert.match(e.message, /kept in the saved copy 'b'.*keyflip chatgpt switch b/);
+      assert.match(e.message, /ENOSPC/);
+      assert.ok(!e.message.includes('FAKE-REFRESH'));
+      return true;
+    });
+    undo();
+    assert.strictEqual(refreshOf(savedFile(ctx, 'b')), 'FAKE-REFRESH-NEW');
+    assert.strictEqual(refreshOf(authPath(ctx)), 'FAKE-REFRESH-LIVE-OLD', 'the previous live file is back');
+
+    // the older live file of the same account must not be saved over the renewed login, nor offered to the server
+    const seen = [];
+    const again = await switchTo(ctx, 'b', {
+      running: [],
+      now: '2026-02-02T00:00:00.000Z',
+      fetch: rotatingFetch('b@example.com', 'FAKE-REFRESH-NEWER', seen),
+    });
+    assert.strictEqual(again.verified, 'refresh');
+    assert.deepStrictEqual(seen, ['FAKE-REFRESH-NEW']);
+    assert.strictEqual(refreshOf(authPath(ctx)), 'FAKE-REFRESH-NEWER');
+  }
+});
+
+test('a switch whose saved copy cannot be written says that the renewed login is only in the live file', async function (t) {
+  const ctx = setup();
+  writeLive(ctx, authFor('live@example.com', { refresh: 'FAKE-REFRESH-LIVE' }));
+  writeCapture(ctx, 'b', authFor('b@example.com', { refresh: 'FAKE-REFRESH-B-OLD' }));
+  failWrites(t, accountDir(ctx, 'b'), 'FAKE-REFRESH-NEW');
+  await assert.rejects(
+    switchTo(ctx, 'b', { running: [], fetch: rotatingFetch('b@example.com', 'FAKE-REFRESH-NEW') }),
+    function (e) {
+      assert.strictEqual(e.code, 'CODEX_SAVED_WRITE');
+      assert.match(e.message, /switched to 'b'.*only in .*keyflip chatgpt capture b/);
+      return true;
+    },
+  );
+  assert.strictEqual(refreshOf(authPath(ctx)), 'FAKE-REFRESH-NEW');
+});
+
+test('refreshLive keeps a renewed login it cannot write, in the saved copy or in a backup, and puts it in place later', async function (t) {
+  const due = { exp: Math.floor(Date.parse('2026-01-01T01:00:00Z') / 1000), refresh: 'FAKE-REFRESH-OLD' };
+  const opts = (seen) => ({
+    running: [],
+    now: '2026-01-02T00:00:00.000Z',
+    fetch: rotatingFetch('a@example.com', 'FAKE-REFRESH-NEW', seen),
+  });
+  const ctx = setup();
+  writeLive(ctx, authFor('a@example.com', due));
+  writeCapture(ctx, 'a', authFor('a@example.com', due));
+  let undo = failWrites(t, authPath(ctx), 'FAKE-REFRESH-NEW');
+  await assert.rejects(refreshLive(ctx, opts()), { code: 'CODEX_LIVE_WRITE', message: /kept in the saved copy 'a'/ });
+  undo();
+  assert.strictEqual(refreshOf(savedFile(ctx, 'a')), 'FAKE-REFRESH-NEW');
+  const seen = [];
+  const r = await refreshLive(ctx, opts(seen));
+  assert.deepStrictEqual([r.refreshed, r.restoredFrom, seen], [true, 'a', []], 'the dead token is not sent again');
+  assert.strictEqual(refreshOf(authPath(ctx)), 'FAKE-REFRESH-NEW');
+
+  const bare = setup(); // no saved copy at all
+  writeLive(bare, authFor('a@example.com', due));
+  undo = failWrites(t, authPath(bare), 'FAKE-REFRESH-NEW');
+  await assert.rejects(refreshLive(bare, opts()), {
+    code: 'CODEX_LIVE_WRITE',
+    message: /kept in a backup.*backups restore/,
+  });
+  undo();
+  assert.strictEqual(refreshOf(listBackups(bare)[0].path), 'FAKE-REFRESH-NEW');
 });

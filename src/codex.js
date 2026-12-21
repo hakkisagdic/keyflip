@@ -35,6 +35,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const REFRESH_THRESHOLD_MS = DAY_MS; // refresh when < 24h of access token left
 const STALE_AGE_DAYS = 8;
 const REFRESH_TIMEOUT_MS = 10 * 1000;
+// The server may have renewed the login before the answer was lost; the old refresh token is dead then.
+const TIMED_OUT = 'token refresh timed out; if the next try is refused, a new sign-in may be needed';
 const PROCESS_NAMES = ['ChatGPT', 'Codex', 'codex', 'codex-cli'];
 const MIN_SECRET_LEN = 8;
 const MIN_SECRET_PIECE_LEN = 12;
@@ -463,7 +465,7 @@ async function refreshAuth(opts) {
     timer = setTimeout(function () {
       timedOut = true;
       if (ac) ac.abort();
-      const te = err('token refresh timed out', 'CODEX_REFRESH_TRANSIENT');
+      const te = err(TIMED_OUT, 'CODEX_REFRESH_TRANSIENT');
       te.timedOut = true;
       te.transient = true;
       te.refused = false;
@@ -499,7 +501,7 @@ async function refreshAuth(opts) {
     payload = res.payload;
   } catch (e) {
     if (timedOut || (e && e.timedOut)) {
-      const te = err('token refresh timed out', 'CODEX_REFRESH_TRANSIENT');
+      const te = err(TIMED_OUT, 'CODEX_REFRESH_TRANSIENT');
       te.timedOut = true;
       te.transient = true;
       te.refused = false;
@@ -545,7 +547,14 @@ async function refreshAuth(opts) {
     }),
     last_refresh: opts.now || new Date().toISOString(),
   });
-  atomicWrite(file, JSON.stringify(merged, null, 2), 0o600);
+  // The server has already ended the old refresh token: the saved copy comes first, so that a live file that cannot be
+  // written does not lose the only new one. `keep` never throws; it returns the names of the copies that hold it.
+  const kept = (typeof opts.keep === 'function' && opts.keep(merged)) || [];
+  try {
+    atomicWrite(file, JSON.stringify(merged, null, 2), 0o600);
+  } catch (e) {
+    throw liveWriteError(file, kept, e);
+  }
   const id = identityFromAuth(merged);
   return {
     ok: true,
@@ -554,6 +563,53 @@ async function refreshAuth(opts) {
     rotatedRefreshToken: typeof payload.refresh_token === 'string' && payload.refresh_token !== tokens.refresh_token,
     previousRefreshToken: tokens.refresh_token,
   };
+}
+
+function errCode(e) {
+  return e && typeof e.code === 'string' ? ' (' + e.code + ')' : '';
+}
+
+// The login was renewed and the live file could not take it: says where the new one is.
+function liveWriteError(file, kept, cause) {
+  const ex = err(
+    'the login was renewed, but ' +
+      file +
+      ' could not be written' +
+      errCode(cause) +
+      (kept.length
+        ? ". The renewed login is kept in the saved copy '" +
+          kept[0] +
+          "': run `keyflip chatgpt switch " +
+          kept[0] +
+          '` once the file can be written.'
+        : '. The renewed login could not be kept: a new sign-in may be needed.'),
+    'CODEX_LIVE_WRITE',
+  );
+  ex.kept = kept;
+  ex.writeCode = (cause && cause.code) || null;
+  return ex;
+}
+
+// The saved copy of the live account that was refreshed after the live file was, or null: a renewed login whose live
+// write failed. The live file then holds a refresh token the server has already replaced; it must neither overwrite
+// that copy nor be offered to the server again.
+function newerSavedCopy(ctx, live) {
+  const liveMs = live && live.auth ? Date.parse(live.auth.last_refresh || '') : NaN;
+  if (!Number.isFinite(liveMs)) return null;
+  let best = null;
+  let bestMs = liveMs;
+  listCaptureSlugs(ctx).forEach(function (slug) {
+    const read = readAuthFile(path.join(accountDir(ctx, slug), 'auth.json'));
+    const id = read.identity;
+    const meta = readMeta(ctx, slug) || {};
+    if (!read.auth || !id || !id.hasRefreshToken || meta.refused === true) return;
+    if (!isSameLiveAccount(normalizeEmail(meta.email) || id.email, id.accountId, live.identity)) return;
+    const ms = Date.parse(read.auth.last_refresh || '');
+    if (!(ms > bestMs)) return;
+    best = { slug: slug, read: read };
+    bestMs = ms;
+  });
+  return best;
 }
 
 // The daemon path: refresh ONLY the live file, never a dormant capture, and never
@@ -581,40 +637,83 @@ async function refreshLive(ctx, opts) {
   if (running.length) {
     return { ok: false, skipped: 'running', path: file, running: running };
   }
+  const newer = newerSavedCopy(ctx, live);
+  if (newer) {
+    // an earlier refresh could keep its result only in the saved copy: put it in place, the live token is dead
+    atomicWrite(file, newer.read.rawBytes, 0o600);
+    return {
+      ok: true,
+      refreshed: true,
+      path: file,
+      expiresAt: newer.read.identity.expiresAt,
+      rotatedRefreshToken: false,
+      updatedCaptures: [],
+      restoredFrom: newer.slug,
+    };
+  }
   const at = nowIso(deps);
-  const r = await refreshAuth({ authPath: file, auth: live.auth, fetch: deps.fetch, now: at });
   const updatedCaptures = [];
-  const oldToken = r.previousRefreshToken;
-  listCaptureSlugs(ctx).forEach(function (slug) {
-    const captured = readAuthFile(path.join(accountDir(ctx, slug), 'auth.json'));
-    const t = captured.auth && captured.auth.tokens;
-    if (!t || t.refresh_token !== oldToken) return;
+  const oldToken = live.auth.tokens && live.auth.tokens.refresh_token;
+  let renewed = null;
+  const keep = function (auth) {
+    renewed = auth;
+    listCaptureSlugs(ctx).forEach(function (slug) {
+      const captured = readAuthFile(path.join(accountDir(ctx, slug), 'auth.json'));
+      const t = captured.auth && captured.auth.tokens;
+      if (!t || t.refresh_token !== oldToken) return;
+      try {
+        atomicWrite(path.join(accountDir(ctx, slug), 'auth.json'), JSON.stringify(auth, null, 2), 0o600);
+        updatedCaptures.push(slug);
+        const prev = readMeta(ctx, slug) || {};
+        const id = identityFromAuth(auth);
+        writeJsonStable(
+          path.join(accountDir(ctx, slug), 'meta.json'),
+          {
+            schemaVersion: 1,
+            tool: SURFACE,
+            slug: slug,
+            email: prev.email || (id && id.email) || '',
+            accountId: prev.accountId || (id && id.accountId) || null,
+            plan: prev.plan || (id && id.plan) || null,
+            authMode: (id && id.authMode) || prev.authMode || null,
+            capturedAt: at,
+            updatedAt: at,
+            expiresAt: id ? id.expiresAt : null,
+            source: prev.source || 'live',
+          },
+          0o600,
+        );
+      } catch (e) {
+        /* a read-only or half-written capture must not undo a good live refresh */
+      }
+    });
+    return updatedCaptures;
+  };
+  let r;
+  try {
+    r = await refreshAuth({ authPath: file, auth: live.auth, fetch: deps.fetch, now: at, keep: keep });
+  } catch (e) {
+    if (!e || e.code !== 'CODEX_LIVE_WRITE' || updatedCaptures.length) throw e;
+    // no saved copy of this login: a backup file is the last place that can hold it
+    let backup;
     try {
-      atomicWrite(path.join(accountDir(ctx, slug), 'auth.json'), JSON.stringify(r.auth, null, 2), 0o600);
-      const prev = readMeta(ctx, slug) || {};
-      const id = identityFromAuth(r.auth);
-      writeJsonStable(
-        path.join(accountDir(ctx, slug), 'meta.json'),
-        {
-          schemaVersion: 1,
-          tool: SURFACE,
-          slug: slug,
-          email: prev.email || (id && id.email) || '',
-          accountId: prev.accountId || (id && id.accountId) || null,
-          plan: prev.plan || (id && id.plan) || null,
-          authMode: (id && id.authMode) || prev.authMode || null,
-          capturedAt: at,
-          updatedAt: at,
-          expiresAt: id ? id.expiresAt : null,
-          source: prev.source || 'live',
-        },
-        0o600,
-      );
-      updatedCaptures.push(slug);
-    } catch (e) {
-      /* a read-only or half-written capture must not undo a good live refresh */
+      backup = backupLiveAuth(ctx, { raw: JSON.stringify(renewed, null, 2) }, deps);
+    } catch {
+      throw e;
     }
-  });
+    const ex = err(
+      'the login was renewed, but ' +
+        file +
+        ' could not be written' +
+        (e.writeCode ? ' (' + e.writeCode + ')' : '') +
+        '. The renewed login is kept in a backup' +
+        restoreHint(backup),
+      'CODEX_LIVE_WRITE',
+    );
+    ex.kept = [];
+    ex.backup = backup;
+    throw ex;
+  }
   return {
     ok: true,
     refreshed: true,
@@ -1204,7 +1303,10 @@ async function switchTo(ctx, target, opts) {
   // Preserve the outgoing login first: its refresh token may have rotated since
   // it was last captured, and switching away must not lose a working account.
   let capturedOutgoing = null;
-  if (live.present && live.auth) {
+  const newer = live.present && live.auth ? newerSavedCopy(ctx, live) : null;
+  if (newer) {
+    capturedOutgoing = newer.slug; // already saved, and newer than the live file
+  } else if (live.present && live.auth) {
     try {
       const outgoingOpts = { email: liveId.email, source: 'live-outgoing', now: deps.now };
       if (liveId.accountId) outgoingOpts.accountId = liveId.accountId;
@@ -1226,8 +1328,8 @@ async function switchTo(ctx, target, opts) {
       sourceId = liveId;
     }
   } else if (liveBelongsToTarget(live, storedId, meta)) {
-    source = live;
-    sourceId = liveId;
+    source = newer ? newer.read : live;
+    sourceId = source.identity || {};
   }
   const sourceEmail = source === stored ? expectedEmail : sourceId.email || expectedEmail;
   const expectedBytes = source.rawBytes || Buffer.from(source.raw, 'utf8');
@@ -1236,6 +1338,7 @@ async function switchTo(ctx, target, opts) {
   atomicWrite(file, expectedBytes, 0o600);
 
   let verified = false;
+  let savedError = null;
   let expiresAt = sourceId.expiresAt;
   if (opts.noVerify !== true) {
     const after = readAuthFile(file);
@@ -1259,17 +1362,69 @@ async function switchTo(ctx, target, opts) {
     if (isApiKey) {
       verified = 'file-only';
     } else {
+      const at = nowIso(deps);
+      const keep = function (auth) {
+        try {
+          atomicWrite(path.join(accountDir(ctx, slug), 'auth.json'), JSON.stringify(auth, null, 2), 0o600);
+        } catch (e) {
+          savedError = e || new Error('unknown error');
+          return [];
+        }
+        const prevMeta = readMeta(ctx, slug) || {};
+        const id = identityFromAuth(auth) || {};
+        try {
+          writeJsonStable(
+            path.join(accountDir(ctx, slug), 'meta.json'),
+            {
+              schemaVersion: 1,
+              tool: SURFACE,
+              slug: slug,
+              email: sourceEmail || prevMeta.email || id.email || '',
+              accountId: id.accountId || prevMeta.accountId || null,
+              plan: id.plan || prevMeta.plan || null,
+              authMode: id.authMode || prevMeta.authMode || null,
+              capturedAt: at,
+              updatedAt: at,
+              expiresAt: id.expiresAt || null,
+              source: prevMeta.source || 'live',
+            },
+            0o600,
+          );
+        } catch {
+          /* the login itself is kept; its notes are written again at the next capture */
+        }
+        return [slug];
+      };
       let refreshed;
       try {
         refreshed = await refreshAuth({
           authPath: file,
           auth: source.auth,
           fetch: deps.fetch,
-          now: nowIso(deps),
+          now: at,
           timeoutMs: opts.timeoutMs,
+          keep: keep,
         });
       } catch (e) {
         const rolledBack = rollbackLive(file, live);
+        if (e && e.code === 'CODEX_LIVE_WRITE') {
+          const sameAccount = liveBelongsToTarget(live, storedId, meta);
+          const ex = err(
+            "switch to '" +
+              slug +
+              "' not done: " +
+              e.message +
+              ' ' +
+              (sameAccount
+                ? 'The live auth.json is from before the renewal and may no longer work.'
+                : rollbackSummary(live, rolledBack) + restoreHint(backup)),
+            'CODEX_LIVE_WRITE',
+          );
+          ex.kept = e.kept;
+          ex.rolledBack = rolledBack;
+          ex.backup = backup;
+          throw ex;
+        }
         const isRefused = !!(
           e &&
           (e.code === 'CODEX_REFRESH_REFUSED' || e.code === 'CODEX_NO_REFRESH' || e.refused === true)
@@ -1304,7 +1459,10 @@ async function switchTo(ctx, target, opts) {
             slug +
             "' could not be verified" +
             detailPart +
-            ': try again later. ' +
+            ': try again later' +
+            (e && e.timedOut
+              ? '; the server may already have renewed the login, so if the next try is refused this account needs a new sign-in. '
+              : '. ') +
             rollbackSummary(live, rolledBack) +
             restoreHint(backup),
           'CODEX_SWITCH_TRANSIENT',
@@ -1318,28 +1476,6 @@ async function switchTo(ctx, target, opts) {
         throw ex;
       }
 
-      const rotatedRaw = JSON.stringify(refreshed.auth, null, 2);
-      atomicWrite(path.join(accountDir(ctx, slug), 'auth.json'), rotatedRaw, 0o600);
-      const prevMeta = readMeta(ctx, slug) || {};
-      const refreshedId = identityFromAuth(refreshed.auth) || {};
-      const at = nowIso(deps);
-      writeJsonStable(
-        path.join(accountDir(ctx, slug), 'meta.json'),
-        {
-          schemaVersion: 1,
-          tool: SURFACE,
-          slug: slug,
-          email: sourceEmail || prevMeta.email || refreshedId.email || '',
-          accountId: refreshedId.accountId || prevMeta.accountId || null,
-          plan: refreshedId.plan || prevMeta.plan || null,
-          authMode: refreshedId.authMode || prevMeta.authMode || null,
-          capturedAt: at,
-          updatedAt: at,
-          expiresAt: refreshedId.expiresAt || null,
-          source: prevMeta.source || 'live',
-        },
-        0o600,
-      );
       verified = 'refresh';
       expiresAt = refreshed.expiresAt || expiresAt;
     }
@@ -1350,6 +1486,24 @@ async function switchTo(ctx, target, opts) {
   // Codex: the accounts live in their own namespace). Written after the switch lands and never
   // for a failed one. Name only — never a token.
   _log.log('codex -> ' + slug);
+
+  if (savedError) {
+    const ex = err(
+      "switched to '" +
+        slug +
+        "', but its saved copy could not be written" +
+        errCode(savedError) +
+        ': the renewed login is only in ' +
+        file +
+        '. Run `keyflip chatgpt capture ' +
+        slug +
+        '` once it can be written.',
+      'CODEX_SAVED_WRITE',
+    );
+    ex.switched = true;
+    ex.backup = backup;
+    throw ex;
+  }
 
   return {
     slug: slug,

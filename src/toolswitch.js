@@ -110,6 +110,11 @@ async function realAdapter(ctx, tool, opts) {
         return a ? a.slug : null;
       },
       busy: () => codex.runningProcesses(ctx, codexDeps) || [],
+      // a saved login the server refused is no target until it is captured again (a capture clears the mark)
+      usable: (slug) => {
+        const c = codex.listCaptures(ctx).filter((x) => x.slug === slug)[0];
+        return !!c && c.usable && !c.refused;
+      },
       switchTo: async (slug) => await codex.switchTo(ctx, slug, codexDeps),
     };
   }
@@ -337,7 +342,7 @@ async function tick(ctx, opts) {
         )[0] || null;
       if (!to) {
         res.state = 'no-target';
-        res.reason = 'every other saved account is resting too';
+        res.reason = 'every other saved account is resting too, or needs a new sign-in';
         continue;
       }
       res.to = to;
