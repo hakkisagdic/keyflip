@@ -34,7 +34,7 @@ test('quota: an installed provider without a usage source says what is missing',
   fs.mkdirSync(path.join(ctx.home, '.qoder'), { recursive: true });
   fs.mkdirSync(path.join(ctx.home, '.copilot'), { recursive: true });
   const deps = { which: () => false, env: {} };
-  assert.match(quotatable.explainMissing(ctx, 'qoder', deps), /no usage command/);
+  assert.match(quotatable.explainMissing(ctx, 'qoder', deps), /keyflip pools/);
   assert.match(quotatable.explainMissing(ctx, 'copilot', deps), /GITHUB_COPILOT_TOKEN/);
   assert.match(quotatable.explainMissing(ctx, 'kiro', { which: (n) => n === 'kiro-cli' }), /kiro-cli keeps none/);
 });

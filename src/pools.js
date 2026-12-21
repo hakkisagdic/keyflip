@@ -18,6 +18,7 @@ import * as _quotatable from './quotatable.js';
 import * as _agyusage from './agyusage.js';
 import * as _antigravity from './antigravity.js';
 import * as _qoder from './qoder.js';
+import * as _commandcode from './commandcode.js';
 import * as _profiles from './profiles.js';
 import * as _identity from './identity.js';
 import * as _odometer from './odometer.js';
@@ -63,6 +64,12 @@ const PY_TIMEOUT_MS = 70 * 1000;
 const KAGGLE_TIMEOUT_MS = 30 * 1000;
 const KAGGLE_MAX_OUT = 64 * 1024;
 const PACE_FRESH_MS = 12 * HOUR_MS; // a reading older than this is not judged for pace
+const COMMANDCODE_API_HOST = 'https://api.commandcode.ai';
+const COMMANDCODE_TIMEOUT_MS = 10 * 1000;
+const COMMANDCODE_CACHE_TTL_MS = 10 * 60 * 1000;
+const COMMANDCODE_CACHE_FILE = path.join('pools', 'commandcode-usage.json');
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const NIBBLE_ALPHA = 'abcdefghijklmnop';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -121,7 +128,12 @@ function makePool(f, nowMs) {
     state = 'stale'; // the reading predates its own reset: the figure no longer holds
     f = Object.assign({}, f, { reason: f.reason || 'reading is from before its reset' });
   }
-  if (state === 'live' && ageSeconds !== null && ageSeconds > (f.staleAfterS || STALE_LIVE_S)) state = 'stale';
+  if (state === 'out' && Number.isFinite(resetMs) && resetMs <= nowMs) {
+    state = 'stale';
+    f = Object.assign({}, f, { reason: f.reason || 'reading is from before its reset' });
+  }
+  if ((state === 'live' || state === 'out') && ageSeconds !== null && ageSeconds > (f.staleAfterS || STALE_LIVE_S))
+    state = 'stale';
   const p = {
     source: String(f.source),
     account: String(f.account || 'default'),
@@ -157,6 +169,7 @@ function makePool(f, nowMs) {
     !p.noExpiry &&
     state !== 'unknown' &&
     p.pool !== '5h' &&
+    p.pool !== 'five-hour' &&
     Number.isFinite(endMs) &&
     endMs > nowMs &&
     endMs - nowMs <= EXPIRY_HORIZON_MS &&
@@ -1408,6 +1421,375 @@ async function readCopilot(ctx, nowMs, deps) {
   ];
 }
 
+// ---------------------------------------------------------------------------------------------------- commandcode
+function commandCodeCachePath(ctx) {
+  return path.join(ctx.configDir, COMMANDCODE_CACHE_FILE);
+}
+
+// Letters-only fingerprint of the active login: changes when the key or account changes, holds no secret or digit.
+function commandCodeAuthSig(apiKey, identity) {
+  const material =
+    'cc-auth:' + apiKey + '\0' + ((identity && identity.userId) || '') + '\0' + ((identity && identity.userName) || '');
+  const bytes = crypto.createHash('sha256').update(material).digest();
+  let out = '';
+  for (let i = 0; i < 8; i++) {
+    out += NIBBLE_ALPHA[bytes[i] >> 4] + NIBBLE_ALPHA[bytes[i] & 0xf];
+  }
+  return out;
+}
+
+function collectAuthEmails(auth) {
+  const out = [];
+  if (!isObj(auth)) return out;
+  Object.keys(auth).forEach(function (k) {
+    const v = auth[k];
+    if (typeof v !== 'string') return;
+    EMAIL_RE.lastIndex = 0;
+    const matches = v.match(EMAIL_RE);
+    if (matches) {
+      matches.forEach(function (m) {
+        if (out.indexOf(m) === -1) out.push(m);
+      });
+    }
+  });
+  return out;
+}
+
+function commandCodeAccount(identity, apiKey, ctx) {
+  const cands = [identity && identity.userName, identity && identity.userId];
+  for (let i = 0; i < cands.length; i++) {
+    const raw = typeof cands[i] === 'string' ? cands[i].trim() : '';
+    if (!raw) continue;
+    if (apiKey && (raw === apiKey || raw.indexOf(apiKey) !== -1)) continue;
+    EMAIL_RE.lastIndex = 0;
+    if (EMAIL_RE.test(raw)) continue;
+    const clean = sanitizeShortText(raw, 80, ctx && ctx.home);
+    if (clean && !/\[EMAIL\]|\[REDACTED\]/.test(clean)) return clean;
+  }
+  return 'default';
+}
+
+function scrubCommandCodeText(text, ctx, apiKey, emails) {
+  if (text === null || text === undefined) return '';
+  let s = String(text);
+  if (apiKey) {
+    if (s.indexOf(apiKey) !== -1) s = s.split(apiKey).join('[REDACTED]');
+    const enc = encodeURIComponent(apiKey);
+    if (enc !== apiKey && s.indexOf(enc) !== -1) s = s.split(enc).join('[REDACTED]');
+    s = s.replace(new RegExp('\\b' + apiKey.length + '\\b', 'g'), '[N]');
+  }
+  s = s.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
+  if (Array.isArray(emails)) {
+    emails.forEach(function (em) {
+      if (em) s = s.replace(new RegExp(escapeRe(em), 'gi'), '[EMAIL]');
+    });
+  }
+  s = s.replace(EMAIL_RE, '[EMAIL]');
+  return sanitizeShortText(s, 160, ctx && ctx.home);
+}
+
+function readCommandCodeCache(ctx, authSig) {
+  let d;
+  try {
+    d = JSON.parse(fs.readFileSync(commandCodeCachePath(ctx), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!isObj(d)) return null;
+  const readAtMs = Date.parse(d.readAt || '');
+  if (!Number.isFinite(readAtMs) || !Array.isArray(d.rows) || !d.rows.length || !d.rows.every(isRecordedRow)) {
+    return null;
+  }
+  if (typeof d.authSig === 'string' && d.authSig && authSig && d.authSig !== authSig) {
+    return null;
+  }
+  return { readAtMs: readAtMs, rows: d.rows };
+}
+
+function writeCommandCodeCache(ctx, nowMs, authSig, account, rows) {
+  try {
+    const file = commandCodeCachePath(ctx);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const doc = {
+      version: 1,
+      readAt: new Date(nowMs).toISOString(),
+      authSig: authSig,
+      account: account,
+      rows: rows,
+    };
+    atomicWrite(file, JSON.stringify(doc, null, 2) + '\n', 0o600);
+  } catch {
+    /* cache write is best-effort */
+  }
+}
+
+function replayCommandCodeRows(rows, readAtMs, nowMs, staleReason) {
+  return rows.map(function (r) {
+    const ageSeconds = Math.max(0, Math.round((nowMs - readAtMs) / 1000));
+    const o = Object.assign({}, r, {
+      asOf: new Date(readAtMs).toISOString(),
+      ageSeconds: ageSeconds,
+    });
+    if (Date.parse(o.endsAt || '') <= nowMs) o.willExpireUnused = false;
+    if (staleReason) {
+      o.state = 'stale';
+      o.stale = true;
+      o.reason = staleReason;
+    } else if (
+      (o.state === 'live' || o.state === 'out') &&
+      o.kind !== 'spend' &&
+      Date.parse(o.resetsAt || '') <= nowMs
+    ) {
+      o.state = 'stale';
+      if (!o.reason) o.reason = 'reading is from before its reset';
+    } else if (o.state === 'live' && Date.parse(o.expiresAt || '') <= nowMs) {
+      o.state = 'stale';
+      if (!o.reason) o.reason = 'expired since this reading';
+    } else if ((o.state === 'live' || o.state === 'out') && ageSeconds > STALE_LIVE_S) {
+      o.state = 'stale';
+    }
+    return o;
+  });
+}
+
+function unknownCommandCodeRow(account, nowMs, reason) {
+  return makePool(
+    {
+      source: 'commandcode',
+      account: account || 'default',
+      pool: 'monthly',
+      kind: 'balance',
+      unit: 'usd',
+      state: 'unknown',
+      reason: reason,
+    },
+    nowMs,
+  );
+}
+
+async function fetchCommandCodeJson(fetchFn, apiKey, routePath, timeoutMs, ctx, emails) {
+  const url = COMMANDCODE_API_HOST + routePath;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(function () {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  let res;
+  try {
+    res = await fetchFn(url, {
+      method: 'GET',
+      headers: {
+        Authorization: 'Bearer ' + apiKey,
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+  } catch (e) {
+    clearTimeout(timer);
+    if (timedOut || (e && (e.name === 'AbortError' || e.code === 'ABORT_ERR'))) {
+      return { ok: false, kind: 'timeout', reason: 'Command Code API timed out' };
+    }
+    const detail = scrubCommandCodeText(e && e.message ? e.message : e, ctx, apiKey, emails);
+    return {
+      ok: false,
+      kind: 'network',
+      reason: detail ? 'Command Code API unreachable: ' + detail : 'Command Code API unreachable',
+    };
+  }
+  clearTimeout(timer);
+  if (!res || typeof res.status !== 'number') {
+    return { ok: false, kind: 'network', reason: 'Command Code API returned no response' };
+  }
+  if (res.status === 401 || res.status === 403) {
+    return { ok: false, kind: 'auth', status: res.status };
+  }
+  if (!res.ok) {
+    return { ok: false, kind: 'http', status: res.status, reason: 'Command Code API HTTP ' + res.status };
+  }
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    return { ok: false, kind: 'parse', reason: 'Command Code API returned invalid JSON' };
+  }
+  if (!isObj(data)) {
+    return { ok: false, kind: 'parse', reason: 'Command Code API returned invalid JSON' };
+  }
+  return { ok: true, status: res.status, data: data };
+}
+
+// Command Code credits and rate-limit windows (https://api.commandcode.ai, fixed host, 10 s per-request timeout,
+// no retry on 401/403, 10-minute 0600 cache under <configDir>/pools/commandcode-usage.json).
+async function readCommandCode(ctx, nowMs, deps) {
+  const live = _commandcode.readAuth(_commandcode.authPath(ctx));
+  if (!live.present || !live.auth || typeof live.auth.apiKey !== 'string' || !live.auth.apiKey.trim()) {
+    return [];
+  }
+  const apiKey = live.auth.apiKey.trim();
+  const emails = collectAuthEmails(live.auth);
+  const account = commandCodeAccount(live.identity, apiKey, ctx);
+  const authSig = commandCodeAuthSig(apiKey, live.identity);
+  const cached = readCommandCodeCache(ctx, authSig);
+
+  if (!(deps && deps.fresh) && cached) {
+    const ageMs = nowMs - cached.readAtMs;
+    if (ageMs >= -CLOCK_SLACK_MS && ageMs < COMMANDCODE_CACHE_TTL_MS) {
+      return replayCommandCodeRows(cached.rows, cached.readAtMs, nowMs, null);
+    }
+  }
+
+  const injectedFetch =
+    (deps && typeof deps.fetch === 'function' && deps.fetch) ||
+    (ctx && typeof ctx.fetch === 'function' && ctx.fetch) ||
+    null;
+  const fallback = function (reason) {
+    return cached
+      ? replayCommandCodeRows(cached.rows, cached.readAtMs, nowMs, reason)
+      : [unknownCommandCodeRow(account, nowMs, reason)];
+  };
+  if (!injectedFetch && process.env.KEYFLIP_TEST_OFFLINE === '1') {
+    return fallback('commandcode is offline (test)');
+  }
+  const fetchFn = injectedFetch || globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    return fallback('fetch is unavailable');
+  }
+
+  const reqTimeoutMs = function () {
+    let ms = COMMANDCODE_TIMEOUT_MS;
+    if (deps && typeof deps.timeoutMs === 'number' && deps.timeoutMs > 0) {
+      ms = Math.min(ms, deps.timeoutMs);
+    }
+    if (deps && deps.budget) {
+      ms = Math.min(ms, Math.max(1, deps.budget.remaining()));
+    }
+    return ms;
+  };
+
+  const onFailure = function (res) {
+    if (res.kind === 'auth') {
+      return [
+        unknownCommandCodeRow(account, nowMs, 'Command Code auth rejected (HTTP ' + res.status + '); run `cmd login`'),
+      ];
+    }
+    return fallback(res.reason || 'Command Code API request failed');
+  };
+
+  const creditsRes = await fetchCommandCodeJson(fetchFn, apiKey, '/v1/billing/credits', reqTimeoutMs(), ctx, emails);
+  if (!creditsRes.ok) return onFailure(creditsRes);
+
+  const creditsPayload = isObj(creditsRes.data.credits)
+    ? creditsRes.data.credits
+    : isObj(creditsRes.data.data) && isObj(creditsRes.data.data.credits)
+      ? creditsRes.data.data.credits
+      : null;
+  const hasCreditNum =
+    creditsPayload &&
+    (numOr(creditsPayload.monthlyCredits, null) !== null ||
+      numOr(creditsPayload.purchasedCredits, null) !== null ||
+      numOr(creditsPayload.freeCredits, null) !== null);
+  if (!hasCreditNum) {
+    return fallback('Command Code credits response missing credit amounts');
+  }
+  const windowLimits = isObj(creditsRes.data.windowLimits)
+    ? creditsRes.data.windowLimits
+    : isObj(creditsRes.data.data) && isObj(creditsRes.data.data.windowLimits)
+      ? creditsRes.data.data.windowLimits
+      : null;
+
+  const subRes = await fetchCommandCodeJson(fetchFn, apiKey, '/v1/billing/subscriptions', reqTimeoutMs(), ctx, emails);
+  let sub = null;
+  if (!subRes.ok) {
+    if (subRes.kind === 'auth' || subRes.status !== 404) return onFailure(subRes);
+  } else {
+    sub = isObj(subRes.data.data) ? subRes.data.data : subRes.data;
+  }
+
+  let totalCost = null;
+  const periodStart = sub && sub.currentPeriodStart;
+  if (periodStart !== undefined && periodStart !== null && periodStart !== '') {
+    const sinceParam = encodeURIComponent(String(periodStart));
+    const summaryRes = await fetchCommandCodeJson(
+      fetchFn,
+      apiKey,
+      '/v1/usage/summary?since=' + sinceParam,
+      reqTimeoutMs(),
+      ctx,
+      emails,
+    );
+    if (!summaryRes.ok) return onFailure(summaryRes);
+    totalCost = numOr(
+      summaryRes.data.totalCost,
+      isObj(summaryRes.data.data) ? numOr(summaryRes.data.data.totalCost, null) : null,
+    );
+  }
+
+  const asOf = new Date(nowMs).toISOString();
+  const left = round2(
+    numOr(creditsPayload.monthlyCredits, 0) +
+      numOr(creditsPayload.purchasedCredits, 0) +
+      numOr(creditsPayload.freeCredits, 0),
+  );
+  const rows = [
+    makePool(
+      {
+        source: 'commandcode',
+        account: account,
+        pool: 'monthly',
+        kind: 'balance',
+        unit: 'usd',
+        used: totalCost !== null ? round2(totalCost) : null,
+        left: left,
+        expiresAt: isoOrNull(sub && sub.currentPeriodEnd),
+        asOf: asOf,
+        state: 'live',
+      },
+      nowMs,
+    ),
+  ];
+
+  if (windowLimits && windowLimits.limited === true) {
+    [
+      ['weekly', windowLimits.weekly],
+      ['five-hour', windowLimits.fiveHour],
+    ].forEach(function (pair) {
+      const poolName = pair[0];
+      const w = pair[1];
+      if (!isObj(w)) return;
+      const wUsed = numOr(w.used, null);
+      const wCap = numOr(w.cap, null);
+      const wLeft = wUsed !== null && wCap !== null ? round2(Math.max(0, wCap - wUsed)) : null;
+      const wOverage = wUsed !== null && wCap !== null && wUsed > wCap ? round2(wUsed - wCap) : 0;
+      const wResetAt = w.resetAt === 0 ? null : isoOrNull(w.resetAt);
+      const resetMs = wResetAt ? Date.parse(wResetAt) : NaN;
+      const isOut = w.exceeded === true && (!Number.isFinite(resetMs) || resetMs > nowMs);
+      rows.push(
+        makePool(
+          {
+            source: 'commandcode',
+            account: account,
+            pool: poolName,
+            kind: 'window',
+            unit: 'usd',
+            used: wUsed !== null ? round2(wUsed) : null,
+            left: wLeft,
+            total: wCap !== null ? round2(wCap) : null,
+            overage: wOverage,
+            resetsAt: wResetAt,
+            asOf: asOf,
+            state: isOut ? 'out' : 'live',
+          },
+          nowMs,
+        ),
+      );
+    });
+  }
+
+  writeCommandCodeCache(ctx, nowMs, authSig, account, rows);
+  return rows;
+}
+
 // ---------------------------------------------------------------------------------------------------- parked
 function parkedPath(ctx) {
   return path.join(ctx.configDir, PARKED_FILE);
@@ -1482,11 +1864,12 @@ function isExpiredEntry(entry, nowMs) {
   return Number.isFinite(ms) && ms <= nowMs;
 }
 
-function readParkedRaw(ctx, f) {
+function readParkedRaw(ctx, f, strictFs) {
   let text;
   try {
     text = f.readFileSync(parkedPath(ctx), 'utf8');
-  } catch {
+  } catch (e) {
+    if (strictFs && (!e || e.code !== 'ENOENT')) throw e;
     return {};
   }
   let parsed;
@@ -1854,7 +2237,8 @@ const BUDGET_REAP_MARGIN_MS = 250;
 const CLOCK_SLACK_MS = 60 * 1000;
 const OVERLAP_MS = 10 * 60 * 1000; // no two readings that overlap start further apart than this
 // Local readers are cheap and reflect a hand-recorded figure immediately; they are never replayed stale.
-const ALWAYS_READ = { recorded: true, codex: true, kiro: true, keysmith: true };
+// commandcode manages its own 10-minute cache in pools/commandcode-usage.json.
+const ALWAYS_READ = { recorded: true, codex: true, kiro: true, keysmith: true, commandcode: true };
 
 function lastPath(ctx, source) {
   return POOL_SOURCE_RE.test(source) ? path.join(ctx.configDir, LAST_DIR, source + '.json') : null;
@@ -1868,13 +2252,8 @@ function isRecordedRow(r) {
   );
 }
 // -> { atMs, who, stamp, rows } or null: a record that is not whole is no record.
-function readLast(ctx, source) {
-  let d = null;
-  try {
-    d = JSON.parse(fs.readFileSync(lastPath(ctx, source), 'utf8'));
-  } catch {
-    return null;
-  }
+function readLast(ctx, source, f, strictFs) {
+  const d = readSavedJson(lastPath(ctx, source), f || fs, !!strictFs);
   const atMs = isObj(d) ? Date.parse(d.at) : NaN;
   if (!Number.isFinite(atMs) || !Array.isArray(d.rows) || !d.rows.length || !d.rows.every(isRecordedRow)) return null;
   return { atMs: atMs, who: d.who, stamp: d.stamp, rows: d.rows };
@@ -2064,6 +2443,7 @@ const READERS = {
   qoder: readQoder,
   copilot: readCopilot,
   kaggle: readKaggle,
+  commandcode: readCommandCode,
   recorded: (ctx, nowMs) => readRecorded(ctx, nowMs),
 };
 
@@ -2214,7 +2594,7 @@ function paceCfg(ctx) {
 
 // Cycle length in ms for a pool that resets at endMs, or null when the pool has no weekly or monthly cycle.
 function cycleMs(p, endMs) {
-  if (p.pool === '5h') return null;
+  if (p.pool === '5h' || p.pool === 'five-hour') return null;
   if (/weekly/i.test(p.pool)) return WEEK_MS;
   if (/monthly/i.test(p.pool)) {
     const e = new Date(endMs);
@@ -2359,6 +2739,499 @@ async function alarmBurnRisk(ctx, snap, deps) {
   return sent;
 }
 
+// ---------------------------------------------------------------------------------------------------- usable
+const KNOWN_POOL_SOURCES = Object.keys(READERS)
+  .filter((k) => k !== 'recorded')
+  .concat(['api']);
+
+function usageError(msg) {
+  const err = new Error(msg);
+  err.code = 'USAGE';
+  return err;
+}
+
+function fmtIsoShort(iso) {
+  const norm = isoOrNull(iso);
+  if (!norm) return '';
+  return norm.replace(/:00\.000Z$/, 'Z').replace(/\.000Z$/, 'Z');
+}
+
+function fmtCapNum(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '?';
+  const r = round2(n);
+  return Number.isInteger(r) ? String(r) : r.toFixed(2);
+}
+
+function scrubUsableText(text, ctx, maxLen) {
+  if (text === null || text === undefined) return '';
+  let s = String(text);
+  s = s.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
+  s = s.replace(EMAIL_RE, '[EMAIL]');
+  const limit = maxLen === undefined ? 160 : maxLen;
+  return sanitizeShortText(s, limit, ctx && ctx.home);
+}
+
+function isBlockingWindowPool(pool) {
+  const p = String(pool || '').toLowerCase();
+  return p === 'weekly' || p === '5h' || p === 'five-hour';
+}
+
+function isWindowExceeded(r) {
+  if (!isObj(r)) return false;
+  if (r.state === 'unknown' || r.state === 'auth-error') return false;
+  if (r.state === 'out') return true;
+  if (typeof r.overage === 'number' && r.overage > 0) return true;
+  if (typeof r.used === 'number' && typeof r.total === 'number' && r.total > 0 && r.used >= r.total) return true;
+  if (r.unit === 'pct' && typeof r.used === 'number' && r.used >= 100) return true;
+  if (typeof r.usedPct === 'number' && r.usedPct >= 100) return true;
+  if (
+    typeof r.left === 'number' &&
+    r.left <= 0 &&
+    ((typeof r.used === 'number' && r.used > 0) || (typeof r.total === 'number' && r.total > 0))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function windowBlock(r, nowMs) {
+  if (!isBlockingWindowPool(r && r.pool)) return null;
+  if (!isWindowExceeded(r)) return null;
+  const opensAt = isoOrNull(r.resetsAt);
+  if (!opensAt) return null;
+  const opensAtMs = Date.parse(opensAt);
+  if (!Number.isFinite(opensAtMs) || opensAtMs <= nowMs) return null;
+  let detail = '';
+  if (r.unit === 'pct' && typeof r.used === 'number') {
+    detail = ' (' + fmtCapNum(r.used) + '%)';
+  } else if (typeof r.used === 'number' && typeof r.total === 'number') {
+    detail = ' (' + fmtCapNum(r.used) + '/' + fmtCapNum(r.total) + ')';
+  }
+  return {
+    opensAt: opensAt,
+    opensAtMs: opensAtMs,
+    reason: String(r.pool) + ' cap full' + detail + ', opens ' + fmtIsoShort(opensAt),
+  };
+}
+
+function parkBlock(entry, nowMs, ctx) {
+  if (!isObj(entry)) return null;
+  const opensAt = isoOrNull(entry.until);
+  if (!opensAt) return null;
+  const opensAtMs = Date.parse(opensAt);
+  if (!Number.isFinite(opensAtMs) || opensAtMs <= nowMs) return null;
+  const clean = scrubUsableText(entry.reason, ctx);
+  return {
+    opensAt: opensAt,
+    opensAtMs: opensAtMs,
+    reason: 'parked' + (clean ? ' (' + clean + ')' : '') + ', opens ' + fmtIsoShort(opensAt),
+  };
+}
+
+function readSavedJson(filePath, f, strictFs) {
+  if (!filePath) return null;
+  let text;
+  try {
+    text = f.readFileSync(filePath, 'utf8');
+  } catch (e) {
+    if (strictFs && (!e || e.code !== 'ENOENT')) throw e;
+    return null;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function hasRowReading(r) {
+  if (!isObj(r)) return false;
+  if (r.state === 'unknown' || r.state === 'auth-error') return false;
+  if (r.used !== null && r.used !== undefined) return true;
+  if (r.left !== null && r.left !== undefined) return true;
+  if (r.state === 'stale' && isoOrNull(r.resetsAt)) return true;
+  return false;
+}
+
+function readSavedRows(ctx, source, nowMs, f, strictFs, meta) {
+  const raw = [];
+  const pushValid = function (rows, fallbackAsOf) {
+    if (!Array.isArray(rows)) return;
+    rows.forEach(function (r) {
+      if (!isRecordedRow(r) || r.source !== source) return;
+      const asOf = isoOrNull(r.asOf) || fallbackAsOf || null;
+      raw.push(asOf && r.asOf !== asOf ? Object.assign({}, r, { asOf: asOf }) : r);
+    });
+  };
+
+  if (source === 'commandcode') {
+    const cc = readSavedJson(commandCodeCachePath(ctx), f, strictFs);
+    if (isObj(cc) && Array.isArray(cc.rows)) {
+      pushValid(cc.rows, isoOrNull(cc.readAt));
+    }
+  }
+
+  const last = readLast(ctx, source, f, strictFs);
+  if (last) {
+    const mark = recordMark(ctx, source);
+    if (mark && mark.who !== null && typeof mark.who === 'string' && last.who === mark.who) {
+      pushValid(last.rows, new Date(last.atMs).toISOString());
+    } else if (meta && last.rows.some((r) => r.source === source)) {
+      meta.droppedLastReason = 'unknown: saved reading belongs to another login';
+    }
+  }
+
+  const recDoc = readSavedJson(recordsPath(ctx), f, strictFs);
+  if (isObj(recDoc) && Array.isArray(recDoc.records)) {
+    recDoc.records.forEach(function (r) {
+      if (!isObj(r) || r.source !== source) return;
+      raw.push(
+        makePool(
+          {
+            source: r.source,
+            account: r.account,
+            pool: r.pool,
+            kind: 'balance',
+            unit: r.unit,
+            used: r.used === null && r.left !== null && r.total === null ? 0 : r.used,
+            left: r.left,
+            total: r.total === null && r.used === null ? r.left : r.total,
+            expiresAt: r.expiresAt,
+            noExpiry: r.noExpiry,
+            asOf: r.asOf,
+            note: r.note,
+          },
+          nowMs,
+        ),
+      );
+    });
+  }
+
+  if (source === 'codex' || source === 'kiro' || source === 'copilot') {
+    const tu = readSavedJson(path.join(ctx.configDir, _toolusage.FILE), f, strictFs);
+    if (isObj(tu)) {
+      if (source === 'codex' && isObj(tu.codex)) {
+        Object.keys(tu.codex)
+          .sort()
+          .forEach(function (slug) {
+            if (PROTO_KEYS.indexOf(slug) !== -1) return;
+            const e = tu.codex[slug];
+            if (!isObj(e) || typeof e.used !== 'number' || !Number.isFinite(e.used)) return;
+            raw.push(
+              makePool(
+                {
+                  source: 'codex',
+                  account: slug,
+                  pool: e.pool === '5h' || e.pool === 'five-hour' ? e.pool : 'weekly',
+                  unit: 'pct',
+                  used: e.used,
+                  resetsAt: e.resetsAt,
+                  asOf: isoOrNull(e.readAt),
+                },
+                nowMs,
+              ),
+            );
+          });
+      } else if (
+        source === 'kiro' &&
+        isObj(tu.kiro) &&
+        (typeof tu.kiro.used === 'number' || typeof tu.kiro.left === 'number')
+      ) {
+        raw.push(
+          makePool(
+            {
+              source: 'kiro',
+              account: 'kiro-cli',
+              pool: tu.kiro.pool || 'monthly',
+              unit: 'pct',
+              used: tu.kiro.used,
+              left: tu.kiro.left,
+              resetsAt: tu.kiro.resetsAt,
+              asOf: isoOrNull(tu.kiro.readAt),
+            },
+            nowMs,
+          ),
+        );
+      } else if (
+        source === 'copilot' &&
+        isObj(tu.copilot) &&
+        (typeof tu.copilot.used === 'number' || typeof tu.copilot.left === 'number')
+      ) {
+        raw.push(
+          makePool(
+            {
+              source: 'copilot',
+              account: tu.copilot.login || 'default',
+              pool: tu.copilot.pool || 'monthly',
+              unit: 'pct',
+              used: tu.copilot.used,
+              left: tu.copilot.left,
+              resetsAt: tu.copilot.resetsAt,
+              asOf: isoOrNull(tu.copilot.readAt),
+            },
+            nowMs,
+          ),
+        );
+      }
+    }
+  }
+
+  if (source === 'qoder') {
+    const q = readSavedJson(path.join(ctx.configDir, 'pools', 'qoder-usage.json'), f, strictFs);
+    const g = isObj(q)
+      ? isObj(q.result) && typeof q.result.credits_total === 'number'
+        ? q.result
+        : isObj(q.last_good) && typeof q.last_good.credits_total === 'number'
+          ? q.last_good
+          : typeof q.credits_total === 'number'
+            ? q
+            : null
+      : null;
+    if (g) {
+      raw.push(
+        makePool(
+          {
+            source: 'qoder',
+            account: g.plan || 'default',
+            pool: 'credits',
+            kind: 'balance',
+            unit: 'credits',
+            used: g.credits_used,
+            total: g.credits_total,
+            left: g.credits_left,
+            expiresAt: g.expires_at || null,
+            noExpiry: !g.expires_at,
+            asOf: g.read_at,
+          },
+          nowMs,
+        ),
+      );
+    }
+  }
+
+  if (source === 'claude') {
+    const uc = readSavedJson(path.join(ctx.configDir, '.usage-cache.json'), f, strictFs);
+    if (isObj(uc)) {
+      Object.keys(uc)
+        .sort()
+        .forEach(function (acct) {
+          if (PROTO_KEYS.indexOf(acct) !== -1) return;
+          const entry = uc[acct];
+          if (!isObj(entry)) return;
+          const u = isObj(entry.usage) ? entry.usage : isObj(entry.lastGood) ? entry.lastGood : null;
+          if (!u) return;
+          const asOf = isoOrNull(entry.usage ? entry.at : entry.lastGoodAt || entry.at);
+          if (Array.isArray(u.windows)) {
+            u.windows.forEach(function (w) {
+              if (!isObj(w) || typeof w.pct !== 'number' || !Number.isFinite(w.pct)) return;
+              raw.push(
+                makePool(
+                  {
+                    source: 'claude',
+                    account: acct,
+                    pool: String(w.name || 'weekly'),
+                    unit: 'pct',
+                    used: w.pct,
+                    resetsAt: w.resetsAt,
+                    asOf: asOf,
+                  },
+                  nowMs,
+                ),
+              );
+            });
+          } else {
+            [
+              ['5h', u.fiveHour],
+              ['weekly', u.sevenDay],
+            ].forEach(function (pair) {
+              if (!isObj(pair[1]) || typeof pair[1].pct !== 'number' || !Number.isFinite(pair[1].pct)) return;
+              raw.push(
+                makePool(
+                  {
+                    source: 'claude',
+                    account: acct,
+                    pool: pair[0],
+                    unit: 'pct',
+                    used: pair[1].pct,
+                    resetsAt: pair[1].resetsAt,
+                    asOf: asOf,
+                  },
+                  nowMs,
+                ),
+              );
+            });
+          }
+        });
+    }
+  }
+
+  const byKey = Object.create(null);
+  const order = [];
+  raw.forEach(function (r) {
+    const k = r.account + '\0' + r.pool;
+    const prev = byKey[k];
+    if (!prev) {
+      byKey[k] = r;
+      order.push(k);
+      return;
+    }
+    const prevHas = hasRowReading(prev);
+    const curHas = hasRowReading(r);
+    if (!prevHas && curHas) {
+      byKey[k] = r;
+      return;
+    }
+    if (prevHas && !curHas) return;
+    const prevTs = Date.parse(prev.asOf || '');
+    const curTs = Date.parse(r.asOf || '');
+    if (Number.isFinite(curTs) && (!Number.isFinite(prevTs) || curTs > prevTs)) {
+      byKey[k] = r;
+    }
+  });
+  return order.map((k) => byKey[k]);
+}
+
+// Pure saved-file check: answers whether <source>[:<account>] can take a job right now without calling
+// any reader, Keychain or network. Missing readings never block work (usable: true, reason: "unknown").
+function checkUsable(ctx, rawTarget, deps) {
+  if (typeof rawTarget !== 'string' || !rawTarget.trim()) {
+    throw usageError('usage: keyflip pools usable <source>[:<account>] [--json]');
+  }
+  const parsed = splitPoolKey(rawTarget);
+  if (!parsed || parsed.model !== null) {
+    throw usageError('invalid pool target: expected <source>[:<account>]');
+  }
+
+  const nowMs = nowOf(ctx, deps);
+  const f = (deps && deps.fs) || fs;
+  const parkedRaw = readParkedRaw(ctx, f, true);
+  const activeSourcePark = parkBlock(parkedRaw[parsed.source], nowMs, ctx);
+  const activeAccountParks = Object.create(null);
+  let hasParkedKey = false;
+  Object.keys(parkedRaw)
+    .sort()
+    .forEach(function (k) {
+      const kp = splitPoolKey(k);
+      if (!kp || kp.source !== parsed.source) return;
+      hasParkedKey = true;
+      if (!kp.account || kp.model !== null) return;
+      const b = parkBlock(parkedRaw[k], nowMs, ctx);
+      if (b) activeAccountParks[kp.account] = b;
+    });
+
+  const savedMeta = { droppedLastReason: null };
+  const savedRows = readSavedRows(ctx, parsed.source, nowMs, f, true, savedMeta);
+  const unknownReason = savedMeta.droppedLastReason || 'unknown';
+  const isKnownSource = KNOWN_POOL_SOURCES.indexOf(parsed.source) !== -1 || hasParkedKey || savedRows.length > 0;
+  if (!isKnownSource) {
+    throw usageError(
+      'unknown pool source: ' +
+        parsed.source +
+        ' (expected one of: ' +
+        KNOWN_POOL_SOURCES.join(', ') +
+        ', or a parked/saved source)',
+    );
+  }
+
+  const evaluateAccount = function (acct) {
+    const acctRows = savedRows.filter((r) => r.account === acct);
+    const hasReading = acctRows.some(hasRowReading);
+    const blockers = [];
+    if (activeSourcePark) blockers.push(activeSourcePark);
+    if (activeAccountParks[acct]) blockers.push(activeAccountParks[acct]);
+    acctRows.forEach(function (r) {
+      const wb = windowBlock(r, nowMs);
+      if (wb) blockers.push(wb);
+    });
+    if (!blockers.length) {
+      return { usable: true, hasReading: hasReading, blocker: null };
+    }
+    let latest = blockers[0];
+    for (let i = 1; i < blockers.length; i++) {
+      if (blockers[i].opensAtMs > latest.opensAtMs) latest = blockers[i];
+    }
+    return { usable: false, hasReading: true, blocker: latest };
+  };
+
+  if (parsed.account !== null) {
+    const res = evaluateAccount(parsed.account);
+    if (!res.usable) {
+      return {
+        target: parsed.key,
+        source: parsed.source,
+        account: parsed.account,
+        usable: false,
+        reason: res.blocker.reason,
+        opensAt: res.blocker.opensAt,
+      };
+    }
+    return {
+      target: parsed.key,
+      source: parsed.source,
+      account: parsed.account,
+      usable: true,
+      reason: res.hasReading ? null : unknownReason,
+      opensAt: null,
+    };
+  }
+
+  const accountsSet = Object.create(null);
+  savedRows.forEach(function (r) {
+    if (hasRowReading(r)) accountsSet[r.account] = true;
+  });
+  Object.keys(activeAccountParks).forEach(function (acct) {
+    accountsSet[acct] = true;
+  });
+  const accounts = Object.keys(accountsSet).sort();
+
+  if (!accounts.length) {
+    if (activeSourcePark) {
+      return {
+        target: parsed.key,
+        source: parsed.source,
+        account: null,
+        usable: false,
+        reason: activeSourcePark.reason,
+        opensAt: activeSourcePark.opensAt,
+      };
+    }
+    return {
+      target: parsed.key,
+      source: parsed.source,
+      account: null,
+      usable: true,
+      reason: unknownReason,
+      opensAt: null,
+    };
+  }
+
+  let earliest = null;
+  for (let i = 0; i < accounts.length; i++) {
+    const res = evaluateAccount(accounts[i]);
+    if (res.usable) {
+      return {
+        target: parsed.key,
+        source: parsed.source,
+        account: null,
+        usable: true,
+        reason: null,
+        opensAt: null,
+      };
+    }
+    if (!earliest || res.blocker.opensAtMs < earliest.opensAtMs) {
+      earliest = res.blocker;
+    }
+  }
+  return {
+    target: parsed.key,
+    source: parsed.source,
+    account: null,
+    usable: false,
+    reason: earliest.reason,
+    opensAt: earliest.opensAt,
+  };
+}
+
 // ---------------------------------------------------------------------------------------------------- rendering
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 function fmtDate(iso) {
@@ -2366,6 +3239,13 @@ function fmtDate(iso) {
   const d = new Date(iso);
   const hh = String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0');
   return d.getUTCDate() + ' ' + MON[d.getUTCMonth()] + (hh === '00:00' ? ' ' + d.getUTCFullYear() : ' ' + hh + ' UTC');
+}
+function fmtLocalDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return '';
+  const hh = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  return d.getDate() + ' ' + MON[d.getMonth()] + ' ' + hh;
 }
 function num(n, unit) {
   if (n === null || n === undefined) return '?';
@@ -2393,8 +3273,9 @@ function describe(p) {
   return s;
 }
 
-function renderText(snap) {
+function renderText(snap, ctx) {
   const lines = [];
+  const snapNowMs = snap && snap.readAt ? Date.parse(snap.readAt) : NaN;
   snap.pools.forEach(function (p) {
     let when = '';
     if (p.noExpiry) when = ', no expiry';
@@ -2402,9 +3283,24 @@ function renderText(snap) {
     else if (p.resetsAt) when = ', resets ' + fmtDate(p.resetsAt);
     const flag =
       (p.willExpireUnused ? '  [will expire unused]' : '') + (p.pace && p.pace.burnRisk ? '  [burn risk]' : '');
+    const refNowMs = Number.isFinite(snapNowMs) ? snapNowMs : Date.parse(p.asOf || '');
+    const blockedTag =
+      !p.parked &&
+      isBlockingWindowPool(p.pool) &&
+      isWindowExceeded(p) &&
+      isoOrNull(p.resetsAt) &&
+      (!Number.isFinite(refNowMs) || Date.parse(p.resetsAt) > refNowMs)
+        ? '  [' + p.pool + ' cap full, opens ' + fmtLocalDate(p.resetsAt) + ']'
+        : '';
+    const cleanParkReason = p.parked && p.parked.reason ? scrubUsableText(p.parked.reason, ctx, Infinity) : '';
     const parkedTag =
       p.parked && p.parked.until
-        ? '  [parked until ' + fmtDate(p.parked.until) + (p.parked.reason ? ': ' + p.parked.reason : '') + ']'
+        ? '  [parked until ' +
+          fmtDate(p.parked.until) +
+          (cleanParkReason ? ': ' + cleanParkReason : '') +
+          ']  [opens ' +
+          fmtLocalDate(p.parked.until) +
+          ']'
         : '';
     lines.push(
       p.source.padEnd(9) +
@@ -2421,6 +3317,7 @@ function renderText(snap) {
         fmtAge(p.ageSeconds) +
         ')' +
         flag +
+        blockedTag +
         parkedTag +
         (p.note && p.kind !== 'window' ? '  - ' + p.note : ''),
     );
@@ -2456,6 +3353,7 @@ function evaluate(snap, nowMs) {
       !(p.source === 'console' && String(p.pool).indexOf('promo-') === 0) &&
       p.state !== 'unknown' &&
       p.state !== 'parked' &&
+      p.state !== 'out' &&
       Number.isFinite(endMs) &&
       endMs > nowMs &&
       endMs - nowMs <= EXPIRY_ALERT_MS &&
@@ -2797,10 +3695,76 @@ function renderParkedText(res) {
     .join('\n');
 }
 
+function usageFail(io, msg) {
+  if (io && typeof io.failUsage === 'function') return io.failUsage(msg);
+  if (io && typeof io.fail === 'function') io.fail(msg);
+  if (io && typeof io.setExitCode === 'function') io.setExitCode(2);
+  else process.exitCode = 2;
+}
+
+function warnUsable(io, msg) {
+  const line = 'warning: pools usable: ' + msg;
+  if (io && typeof io.warn === 'function') return io.warn(line);
+  if (io && typeof io.err === 'function') return io.err(line);
+  if (io && typeof io.stderr === 'function') return io.stderr(line);
+  if (io && io.stderr && typeof io.stderr.write === 'function') return io.stderr.write(line + '\n');
+  if (typeof process !== 'undefined' && process.stderr && typeof process.stderr.write === 'function') {
+    try {
+      process.stderr.write(line + '\n');
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
 async function runCli(ctx, rest, io, deps) {
   rest = rest || [];
   const sub = rest[0];
   try {
+    if (sub === 'usable') {
+      const rawArgs = rest.slice(1);
+      let jsonFlag = false;
+      const pos = [];
+      for (let i = 0; i < rawArgs.length; i++) {
+        const a = rawArgs[i];
+        if (a === '--json') {
+          jsonFlag = true;
+        } else if (a.startsWith('-')) {
+          return usageFail(io, 'unknown flag for pools usable: ' + a);
+        } else {
+          pos.push(a);
+        }
+      }
+      if (pos.length !== 1) {
+        return usageFail(io, 'usage: keyflip pools usable <source>[:<account>] [--json]');
+      }
+      let res;
+      try {
+        res = checkUsable(ctx, pos[0], deps);
+      } catch (e) {
+        if (e && e.code === 'USAGE') return usageFail(io, e.message);
+        const rawErr = e && typeof e === 'object' && e.message !== undefined ? e.message : e;
+        const detail = scrubUsableText(rawErr, ctx) || 'unexpected error';
+        warnUsable(io, detail);
+        res = {
+          target: String(pos[0] || '').trim(),
+          source: null,
+          account: null,
+          usable: true,
+          reason: 'unknown',
+          opensAt: null,
+        };
+      }
+      if (!res.usable) {
+        if (io.setExitCode) io.setExitCode(1);
+        else process.exitCode = 1;
+      }
+      if (io.JSON_MODE || jsonFlag) return io.jsonOut(res);
+      if (res.usable) {
+        return io.print(res.target + ': usable' + (res.reason ? ' (' + res.reason + ')' : ''));
+      }
+      return io.print(res.target + ': not usable — ' + res.reason);
+    }
     if (sub === 'record') {
       const f = parseCliArgs(rest.slice(1));
       if (f.console !== undefined) {
@@ -2955,8 +3919,9 @@ async function runCli(ctx, rest, io, deps) {
       return io.print(rows.length ? rows.map((r) => r.line).join('\n') : 'No pool is on course to reset unused.');
     }
     if (io.JSON_MODE) return io.jsonOut(snap);
-    return io.print(renderText(snap));
+    return io.print(renderText(snap, ctx));
   } catch (e) {
+    if (e && e.code === 'USAGE') return usageFail(io, e.message);
     return io.fail(e.message);
   }
 }
@@ -2968,13 +3933,13 @@ const mcpTools = [
     name: 'keyflip_pools',
     title: 'Every quota pool on the machine',
     description:
-      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Each weekly or monthly row also carries pace {elapsedPct, projectedUsePct, projectedUnusedPct, burnRisk} and "burnRisk" lists the rows on course to reset unused, soonest reset first; Kaggle GPU/TPU weekly hours appear when pools.kaggleCommand is set. Measures only; never stops or throttles anything.',
+      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, Command Code monthly credits and weekly/five-hour windows, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Each weekly or monthly row also carries pace {elapsedPct, projectedUsePct, projectedUnusedPct, burnRisk} and "burnRisk" lists the rows on course to reset unused, soonest reset first; Kaggle GPU/TPU weekly hours appear when pools.kaggleCommand is set. Measures only; never stops or throttles anything.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
       const snap = await readPools(ctx);
       await alarmBurnRisk(ctx, snap);
-      return Object.assign({}, snap, { text: renderText(snap) });
+      return Object.assign({}, snap, { text: renderText(snap, ctx) });
     },
   },
   {
@@ -3031,6 +3996,9 @@ export {
   EXPIRY_ALERT_MS,
   CONSOLE_PROMO_ALERT_MS,
   COPILOT_PARK_PATTERNS,
+  COMMANDCODE_API_HOST,
+  COMMANDCODE_TIMEOUT_MS,
+  COMMANDCODE_CACHE_FILE,
   nextMonthlyResetIso,
   makePool,
   paceOf,
@@ -3039,9 +4007,11 @@ export {
   alarmBurnRisk,
   readKaggle,
   readCopilot,
+  readCommandCode,
   readAgy,
   readQoder,
   readPools,
+  checkUsable,
   readParked,
   parkPool,
   unparkPool,

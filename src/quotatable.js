@@ -22,7 +22,19 @@ import * as _claudesources from './claudesources.js';
 import * as _toolusage from './toolusage.js';
 
 const RECORDS_FILE = 'quota-records.json';
-const KNOWN_TOOLS = ['claude', 'antigravity', 'api', 'codex', 'gemini', 'opencode', 'openrouter', 'cursor', 'copilot'];
+const KNOWN_TOOLS = [
+  'claude',
+  'antigravity',
+  'api',
+  'codex',
+  'gemini',
+  'opencode',
+  'openrouter',
+  'cursor',
+  'copilot',
+  'qoder',
+  'commandcode',
+];
 const VALID_SOURCES = [
   'live',
   'last-known',
@@ -55,7 +67,19 @@ const CLAUDE_STATUS_REASONS = {
 };
 
 // Every provider `keyflip quota` must account for: a reading, or the reason there is none.
-const COVERED = ['claude', 'codex', 'kiro', 'antigravity', 'gemini', 'copilot', 'qoder', 'opencode', 'keysmith', 'api'];
+const COVERED = [
+  'claude',
+  'codex',
+  'kiro',
+  'antigravity',
+  'gemini',
+  'copilot',
+  'qoder',
+  'commandcode',
+  'opencode',
+  'keysmith',
+  'api',
+];
 
 function recordsPath(ctx) {
   return path.join(ctx.configDir, RECORDS_FILE);
@@ -137,7 +161,7 @@ function isKnownPool(tool, pool) {
   if (tool === 'api') {
     return pool === 'credits';
   }
-  return ['1h', '5h', 'daily', 'weekly', 'monthly', 'credits'].indexOf(pool) !== -1;
+  return ['1h', '5h', 'five-hour', 'daily', 'weekly', 'monthly', 'credits'].indexOf(pool) !== -1;
 }
 
 function knownAccountsForTool(ctx, tool, opts) {
@@ -404,8 +428,12 @@ function explainMissing(ctx, tool, deps) {
         : 'the Copilot CLI keeps no usage on disk; ' + PROVIDER_REASONS.copilot;
     case 'qoder':
       return homeHas(ctx, '.qoder') || onPath('qodercli', deps)
-        ? 'Qoder keeps no usage reading on disk and qodercli has no usage command; its credits show only in the Qoder app'
+        ? 'no cached Qoder pools reading yet; run `keyflip pools` to read Qoder credits'
         : 'Qoder is not installed (no ~/.qoder, no qodercli on PATH)';
+    case 'commandcode':
+      return homeHas(ctx, path.join('.commandcode', 'auth.json')) || onPath('cmd', deps)
+        ? 'no cached Command Code pools reading yet; run `keyflip pools` to read Command Code usage'
+        : 'Command Code is not installed (no ~/.commandcode/auth.json, no cmd on PATH)';
     case 'opencode':
       return homeHas(ctx, path.join('.local', 'share', 'opencode')) || homeHas(ctx, path.join('.config', 'opencode'))
         ? PROVIDER_REASONS.opencode
@@ -420,13 +448,16 @@ function explainMissing(ctx, tool, deps) {
 }
 
 function makeRow(fields) {
-  const unit = fields.unit === 'credits' ? 'credits' : 'pct';
+  const unit = fields.unit === 'credits' ? 'credits' : fields.unit === 'usd' ? 'usd' : 'pct';
   const source = VALID_SOURCES.indexOf(fields.source) !== -1 ? fields.source : 'last-known';
   let used = typeof fields.used === 'number' && Number.isFinite(fields.used) ? fields.used : null;
   let left = typeof fields.left === 'number' && Number.isFinite(fields.left) ? fields.left : null;
   if (unit === 'credits') {
     if (used !== null) used = Math.round(used);
     if (left !== null) left = Math.round(left);
+  } else if (unit === 'usd') {
+    if (used !== null) used = Math.round(used * 100) / 100;
+    if (left !== null) left = Math.round(left * 100) / 100;
   }
   const row = {
     tool: String(fields.tool),
@@ -449,6 +480,87 @@ function makeRow(fields) {
     row.reason = String(fields.reason);
   }
   return row;
+}
+
+function readCommandCodePoolCache(ctx) {
+  if (!ctx || !ctx.configDir) return null;
+  try {
+    const p = path.join(ctx.configDir, 'pools', 'commandcode-usage.json');
+    const doc = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (!doc || typeof doc !== 'object' || !Array.isArray(doc.rows) || !doc.rows.length) return null;
+    return { readAt: isoOrNull(doc.readAt), rows: doc.rows };
+  } catch {
+    return null;
+  }
+}
+
+function normalizeQoderPoolReading(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (Array.isArray(raw)) {
+    const r = raw.find((x) => x && typeof x === 'object' && (typeof x.used === 'number' || typeof x.left === 'number'));
+    if (!r) return null;
+    return {
+      account: r.account || 'default',
+      used: typeof r.used === 'number' && Number.isFinite(r.used) ? r.used : null,
+      left: typeof r.left === 'number' && Number.isFinite(r.left) ? r.left : null,
+      resetsAt: isoOrNull(r.expiresAt || r.resetsAt),
+      readAt: isoOrNull(r.asOf || r.readAt),
+      fresh: r.state !== 'stale',
+    };
+  }
+  if (Array.isArray(raw.rows)) {
+    const fromRows = normalizeQoderPoolReading(raw.rows);
+    if (fromRows && !fromRows.readAt) fromRows.readAt = isoOrNull(raw.at || raw.readAt);
+    return fromRows;
+  }
+  const hasResult = raw.result && typeof raw.result === 'object';
+  const g = hasResult && raw.result.raw_ok ? raw.result : raw.last_good || (raw.raw_ok ? raw : null);
+  if (g && typeof g === 'object' && typeof g.credits_total === 'number') {
+    const used = typeof g.credits_used === 'number' && Number.isFinite(g.credits_used) ? g.credits_used : null;
+    const left =
+      typeof g.credits_left === 'number' && Number.isFinite(g.credits_left)
+        ? g.credits_left
+        : used !== null
+          ? Math.max(0, g.credits_total - used)
+          : null;
+    return {
+      account: g.plan || 'default',
+      used: used,
+      left: left,
+      resetsAt: isoOrNull(g.expires_at),
+      readAt: isoOrNull(g.read_at),
+      fresh: !(hasResult && !raw.result.raw_ok),
+    };
+  }
+  if (typeof raw.used === 'number' || typeof raw.left === 'number') {
+    return {
+      account: raw.account || raw.plan || 'default',
+      used: typeof raw.used === 'number' && Number.isFinite(raw.used) ? raw.used : null,
+      left: typeof raw.left === 'number' && Number.isFinite(raw.left) ? raw.left : null,
+      resetsAt: isoOrNull(raw.expiresAt || raw.resetsAt),
+      readAt: isoOrNull(raw.asOf || raw.readAt),
+      fresh: raw.fresh !== false && raw.state !== 'stale',
+    };
+  }
+  return null;
+}
+
+function readQoderPoolCache(ctx) {
+  if (!ctx || !ctx.configDir) return null;
+  const files = [
+    path.join(ctx.configDir, 'pools', 'qoder-usage.json'),
+    path.join(ctx.configDir, 'pools', 'last', 'qoder.json'),
+  ];
+  for (let i = 0; i < files.length; i++) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(files[i], 'utf8'));
+      const norm = normalizeQoderPoolReading(parsed);
+      if (norm && (norm.used !== null || norm.left !== null)) return norm;
+    } catch {
+      /* try next */
+    }
+  }
+  return null;
 }
 
 function readUsageCacheSafe(ctx) {
@@ -1303,7 +1415,9 @@ async function buildRows(ctx, deps) {
       const hasCopilotCfg = _toolusage.copilotConfigPresent(ctx, deps);
       const cUser = _toolusage.copilotLogin(ctx, deps);
       const cLogin = (cUser && cUser.login) || (cEntry && cEntry.login) || null;
-      const cSignedOut = Boolean((cEntry && cEntry.signedOut) || (hasCopilotCfg && !cUser && !cEnv.GITHUB_COPILOT_TOKEN));
+      const cSignedOut = Boolean(
+        (cEntry && cEntry.signedOut) || (hasCopilotCfg && !cUser && !cEnv.GITHUB_COPILOT_TOKEN),
+      );
       const cAccount = sanitizeAccount(cLogin || (cSignedOut ? '-' : 'default'), ctx);
       const pushCredits = function (cred, src, age, fallbackReset) {
         if (
@@ -1454,6 +1568,82 @@ async function buildRows(ctx, deps) {
     }
   }
 
+  // ---- 4c2. Command Code and Qoder from pools readings (cache-only by default; never recurses into readClaude) ----
+  {
+    let ccDoc;
+    try {
+      ccDoc =
+        typeof deps.readCommandCodePool === 'function'
+          ? await deps.readCommandCodePool(ctx)
+          : readCommandCodePoolCache(ctx);
+    } catch {
+      ccDoc = null;
+    }
+    const ccRows = Array.isArray(ccDoc) ? ccDoc : ccDoc && Array.isArray(ccDoc.rows) ? ccDoc.rows : [];
+    const ccDocReadAt = ccDoc && !Array.isArray(ccDoc) ? isoOrNull(ccDoc.readAt) : null;
+    ccRows.forEach(function (p) {
+      if (!p || typeof p !== 'object') return;
+      const poolName = String(p.pool || 'monthly');
+      const rawAcct = p.account || 'default';
+      const asOf = isoOrNull(p.asOf) || ccDocReadAt;
+      const age = ageSecondsOf(asOf, nowMs);
+      const unit = p.unit === 'usd' ? 'usd' : p.unit === 'credits' ? 'credits' : 'pct';
+      const resetsIso = isoOrNull(p.resetsAt || p.expiresAt);
+      const resetMs = resetsIso ? Date.parse(resetsIso) : NaN;
+      const resetSince = p.kind === 'window' && Number.isFinite(resetMs) && resetMs <= nowMs;
+      const expiredSince = p.kind === 'balance' && p.expiresAt && Number.isFinite(resetMs) && resetMs <= nowMs;
+      const isUnknown = p.state === 'unknown';
+      const src = p.state !== 'stale' && age !== null && age * 1000 <= 10 * 60 * 1000 ? 'live' : 'last-known';
+      const used = !isUnknown && !resetSince && !expiredSince && typeof p.used === 'number' ? p.used : null;
+      const left = !isUnknown && !resetSince && !expiredSince && typeof p.left === 'number' ? p.left : null;
+      let reason;
+      if (isUnknown) reason = sanitizeReason(p.reason || 'unavailable', ctx);
+      else if (resetSince) reason = 'the window reset after this reading';
+      else if (expiredSince) reason = 'expired since this reading';
+      rows.push(
+        makeRow({
+          tool: 'commandcode',
+          account: sanitizeAccount(rawAcct, ctx),
+          pool: poolName,
+          used: used,
+          left: left,
+          unit: unit,
+          resetsAt: resetSince ? null : resetsIso,
+          source: src,
+          ageSeconds: age,
+          reason: reason,
+        }),
+      );
+    });
+
+    if (!rows.some((r) => r.tool === 'qoder')) {
+      let qRaw;
+      try {
+        qRaw = typeof deps.readQoderPool === 'function' ? await deps.readQoderPool(ctx) : readQoderPoolCache(ctx);
+      } catch {
+        qRaw = null;
+      }
+      const q = normalizeQoderPoolReading(qRaw);
+      if (q && (q.used !== null || q.left !== null)) {
+        const qAge = ageSecondsOf(q.readAt, nowMs);
+        const qSrc = q.fresh && qAge !== null && qAge * 1000 <= 30 * 60 * 1000 ? 'live' : 'last-known';
+        rows.push(
+          makeRow({
+            tool: 'qoder',
+            account: sanitizeAccount(q.account || 'default', ctx),
+            pool: 'credits',
+            used: q.used,
+            left: q.left,
+            unit: 'credits',
+            resetsAt: q.resetsAt,
+            source: qSrc,
+            ageSeconds: qAge,
+          }),
+        );
+      }
+    }
+  }
+
   // ---- 4d. Every provider is accounted for: a row with a reading, or one that says why there is none ----
   if (deps.coverage !== false) {
     const why = typeof deps.explain === 'function' ? deps.explain : explainMissing;
@@ -1470,7 +1660,7 @@ async function buildRows(ctx, deps) {
           pool: '-',
           used: null,
           left: null,
-          unit: tool === 'api' ? 'credits' : 'pct',
+          unit: tool === 'api' || tool === 'qoder' ? 'credits' : 'pct',
           resetsAt: null,
           source: 'last-known',
           ageSeconds: null,
@@ -1533,6 +1723,10 @@ function renderText(rows) {
         const uStr = r.used !== null ? String(Math.round(r.used)) : '?';
         const lStr = r.left !== null ? String(Math.round(r.left)) : '?';
         usagePart = uStr + ' credits used, ' + lStr + ' credits left';
+      } else if (r.unit === 'usd') {
+        const uStr = r.used !== null ? '$' + Number(r.used).toFixed(2) : '?';
+        const lStr = r.left !== null ? '$' + Number(r.left).toFixed(2) : '?';
+        usagePart = uStr + ' used, ' + lStr + ' left';
       } else if (r.used !== null) {
         const uStr = fmtNum(r.used) + '%';
         const lStr = r.left !== null ? fmtNum(r.left) + '%' : '?%';
