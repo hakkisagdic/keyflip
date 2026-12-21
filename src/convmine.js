@@ -8,6 +8,7 @@
 // What is left out: answers, tool output, and the text host apps put into the user's role (reminders,
 // notifications, continuation summaries, skill bodies, messages of other agents). What cannot be told
 // apart: a prompt that a script or an agent sent to a tool of its own; the transcript shows it as the user.
+// `conv show` uses the same reading of a chunk to put a chat back together after its file is gone (FAB-1236).
 // Pure functions over chunk text: no I/O.
 
 const LABEL = /(^|\n\n)(User|Assistant): /g;
@@ -103,4 +104,24 @@ function ownerTexts(chunks, overlap) {
   });
 }
 
-export { ownerTexts };
+// The chunks of one conversation put back together (`conv show` of a chat whose file is gone): a continuation
+// joins the piece it was cut from, without the copied question and the repeated overlap. Where a later
+// masking pass changed the overlap the seam repeats a few words: nothing is ever dropped to hide it.
+// Returns [{ text, role, ts }], one per run of turns.
+function joinPieces(chunks, overlap) {
+  const out = [];
+  let prev = '';
+  chunks.forEach((c) => {
+    const text = String((c && c.text) || '');
+    const last = out[out.length - 1];
+    const exact = last ? continuation(prev, text, overlap) : -1;
+    const loose = last && exact < 0 ? sameHead(prev, text) : -1;
+    if (exact >= 0) last.text += text.slice(exact + overlap);
+    else if (loose >= 0) last.text += text.slice(loose);
+    else out.push({ text: text, role: c.role, ts: c.ts });
+    prev = text;
+  });
+  return out;
+}
+
+export { ownerTexts, joinPieces };

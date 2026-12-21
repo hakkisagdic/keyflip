@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { ownerTexts } from '../src/convmine.js';
+import { ownerTexts, joinPieces } from '../src/convmine.js';
 import * as convindex from '../src/convindex.js';
 import * as mcp from '../src/mcp.js';
 import { makeCtx, homeEnv } from './helpers.js';
@@ -55,7 +55,10 @@ test('ownerTexts(): a turn split over several chunks keeps each speaker, and the
   const turn = 'User: ' + 'mine '.repeat(300) + '\n\nAssistant: ' + 'theirs '.repeat(500);
   const head = turn.slice(0, 220).trimEnd() + ' …';
   const chunks = [];
-  for (let i = 0; i < turn.length; i += 1220) chunks.push({ text: (i ? head + '\n\n' : '') + turn.slice(i, i + 1400) });
+  for (let i = 0; ; i += 1220) {
+    chunks.push({ text: (i ? head + '\n\n' : '') + turn.slice(i, i + 1400) });
+    if (i + 1400 >= turn.length) break;
+  }
   const own = ownerTexts(chunks, 180);
   assert.ok(chunks.length > 3);
   assert.match(own[0], /^mine .*mine$/s);
@@ -67,6 +70,14 @@ test('ownerTexts(): a turn split over several chunks keeps each speaker, and the
   // A later masking pass changed one copy of the overlap: the speaker is unknown, so nothing is claimed.
   const changed = chunks.map((c, i) => (i === 2 ? { text: c.text.replace(/theirs theirs/, 'theirs [MASKED]') } : c));
   assert.strictEqual(ownerTexts(changed, 180)[2], '');
+  // Put back together, the pieces are the turn again; with a changed overlap the seam repeats, nothing is lost.
+  assert.deepStrictEqual(
+    joinPieces(chunks, 180).map((p) => p.text),
+    [turn],
+  );
+  const seam = joinPieces(changed, 180);
+  assert.strictEqual(seam.length, 1);
+  assert.ok(seam[0].text.length > turn.length && seam[0].text.endsWith(turn.slice(-200)));
 });
 
 test('ownerTexts(): several turns in one chunk; tool output, reminders and machine turns are left out', function () {

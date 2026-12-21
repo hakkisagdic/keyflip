@@ -2714,7 +2714,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
 // ---- show from the index, forget -----------------------------------------------------------
 
 // Rebuild a conversation from the stored row and chunk text, for a source whose file is gone.
-// Lossy by nature (chunks hold turns, tool results are not indexed, profanity stays masked), so
+// Lossy by nature (tool results are not in this layer, the time is kept per chunk, secrets and profanity stay masked), so
 // the result carries `fromIndex: true` and every renderer says "shown from the index".
 function loadFromIndex(ctx, id, opts) {
   if (isForgotten(id, forgottenKeysOf(ctx))) {
@@ -2763,22 +2763,20 @@ function loadFromIndex(ctx, id, opts) {
     });
     return out;
   };
-  chunks.forEach((c) => {
-    String(c.text)
-      .split(/\n\n(?=(?:User|Assistant): )/)
-      .forEach((part, i) => {
-        let role = c.role || 'system';
-        let text = part;
-        const m = /^(User|Assistant): ([\s\S]*)$/.exec(part);
-        if (m) {
-          role = m[1] === 'User' ? 'user' : 'assistant';
-          text = m[2];
-        }
-        const msg = { role: role, ts: i === 0 ? c.ts || null : null, text: text, tools: [] };
-        const imgs = imagesOf(text);
-        if (imgs.length) msg.images = imgs;
-        messages.push(msg);
-      });
+  _convmine.joinPieces(chunks, CHUNK_OVERLAP).forEach((c) => {
+    c.text.split(/\n\n(?=(?:User|Assistant): )/).forEach((part, i) => {
+      let role = c.role || 'system';
+      let text = part;
+      const m = /^(User|Assistant): ([\s\S]*)$/.exec(part);
+      if (m) {
+        role = m[1] === 'User' ? 'user' : 'assistant';
+        text = m[2];
+      }
+      const msg = { role: role, ts: i === 0 ? c.ts || null : null, text: text, tools: [] };
+      const imgs = imagesOf(text);
+      if (imgs.length) msg.images = imgs;
+      messages.push(msg);
+    });
   });
   const conv = {
     id: row.id,

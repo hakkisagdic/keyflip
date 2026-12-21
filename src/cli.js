@@ -13063,7 +13063,12 @@ async function cmdConv(ctx, rest) {
       .join(' · ');
     print(style.bold(conv.title));
     print(style.dim(head));
-    if (conv.fromIndex) print(style.dim('shown from the index'));
+    if (conv.fromIndex)
+      print(
+        style.dim(
+          'shown from the index: the chat’s own file is gone. Tool calls are not part of this text (`keyflip conv search --raw` finds them).',
+        ),
+      );
     // Which account worked on it, and how that is known: the user's word, or the switch
     // timeline. A guess is printed as a guess.
     const acct = _convaccounts.explain(ctx, conv);
