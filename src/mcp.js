@@ -84,6 +84,7 @@ import * as _lantransfer from './lantransfer.js';
 import * as _lanfleet from './lanfleet.js';
 import * as _autoswitch from './autoswitch.js';
 import * as _budget from './budget.js';
+import * as _virtualkeys from './virtualkeys.js';
 import * as _notify from './notify.js';
 import * as _cost from './cost.js';
 import * as _prices from './prices.js';
@@ -4738,6 +4739,17 @@ const TOOLS = [
     annotations: RO,
     run: async function (ctx) {
       return _budget.status(ctx);
+    },
+  },
+  {
+    name: 'keyflip_budget_keys',
+    title: 'Virtual keys of the proxy',
+    description:
+      'List the virtual keys (vk_...) of the failover proxy: label, spend cap in USD or TRY, what each has spent and has left, requests-per-minute limit, an active temporary boost and its end, status. Never returns a key: a key is shown once, in the terminal, by `keyflip budget key create`. Read-only.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: RO,
+    run: async function (ctx) {
+      return { keys: _virtualkeys.list(ctx) };
     },
   },
   {

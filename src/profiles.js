@@ -33,6 +33,7 @@ const RESERVED_FILES = [
   'fleet-known',
   'groups',
   'budget',
+  'virtual-keys',
   'notify',
   'jobs',
   'teampool',

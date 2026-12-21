@@ -117,6 +117,7 @@ import * as _kfreplay from './kfagent/replay.js';
 import { redact } from './redact.js';
 import * as _groups from './groups.js';
 import * as _budget from './budget.js';
+import * as budgetkeys from './budgetkeys.js';
 import * as _shellhook from './shellhook.js';
 import * as _notify from './notify.js';
 import * as _orchestrator from './orchestrator.js';
@@ -307,7 +308,7 @@ const VCS_SUBCOMMANDS = {
   sync: new Set(['test', 'push', 'pull']),
   group: VCS_GROUP_SUBS,
   groups: VCS_GROUP_SUBS,
-  budget: new Set(['status', 'set', 'clear']),
+  budget: new Set(['status', 'set', 'clear', 'key']),
   api: new Set(['add', 'set', 'orgs', 'status', 'list', 'remove', 'test']),
   llm: new Set(['status', 'set', 'off', 'reset', 'test']),
   notify: new Set(['status', 'set', 'off', 'send', 'test']),
@@ -895,6 +896,9 @@ function usage() {
     '  keyflip group [list|members <g>|tag <acct> <g…>|untag <acct> <g>]   tag accounts into pools; `next --group <g>` rotates within one',
   );
   print('  keyflip budget [status|set <acct> --5h N --7d N|clear <acct>]   usage ceilings + breach/near-breach alerts');
+  print('  keyflip budget key [list|create <label> [--usd N|--try N] [--rpm N]|revoke <label>|');
+  print('                                 boost <label> --usd N|--try N --minutes N|--hours N]   virtual keys for the proxy:');
+  print('                                 spend cap, request limit, temporary raise (API-key and local providers only)');
   print(
     '  keyflip llm [status|set --provider claude|ollama|openai [--model M] [--base-url U] [--key-env NAME]|test [--timeout ms]|off]   what runs dream/distill/recall, and whose quota it burns (keys are named, never stored)',
   );
@@ -3415,8 +3419,10 @@ function cmdBudget(ctx, rest) {
       print(existed ? '🗑  cleared budget for ' + name : 'no budget set for ' + name);
       return;
     }
+    case 'key':
+      return budgetkeys.run(ctx, args, { json: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail, style: style });
     default:
-      return fail('unknown: keyflip budget ' + sub + ' (use: status | set | clear)');
+      return fail('unknown: keyflip budget ' + sub + ' (use: status | set | clear | key)');
   }
 }
 
@@ -8218,6 +8224,7 @@ function printRouteLines(route) {
       c.server +
       's',
   );
+  if (route.policy.requireVirtualKey) print('  virtual key: required (keyflip budget key list)');
   if (route.policy.guard !== 'off')
     print('  outbound guard: ' + route.policy.guard + ' (' + route.policy.guardCategories.join(', ') + ')');
   const rr = route.routes;
@@ -22771,7 +22778,7 @@ async function dispatch(ctx, cmd, rest) {
             })
           : cmdGroup(ctx, rest);
       case 'budget':
-        return rest[0] === 'set' || rest[0] === 'clear'
+        return rest[0] === 'set' || rest[0] === 'clear' || budgetkeys.writes(rest)
           ? withLock(ctx, function () {
               return cmdBudget(ctx, rest);
             })

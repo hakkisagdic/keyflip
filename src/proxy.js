@@ -19,6 +19,8 @@ import * as prices from './prices.js';
 import * as proxyroutes from './proxyroutes.js';
 import * as proxybody from './proxybody.js';
 import * as proxyguard from './proxyguard.js';
+import * as proxystream from './proxystream.js';
+import * as virtualkeys from './virtualkeys.js';
 import * as tiers from './tiers.js';
 import * as _profiles from './profiles.js';
 import * as _settings from './settings.js';
@@ -108,6 +110,14 @@ function classify(status, headers, body) {
     return 'model_unavailable';
   }
   return 'none';
+}
+
+function cfgOn(ctx, key) {
+  try {
+    return _config.get(ctx, key) === true;
+  } catch {
+    return false;
+  }
 }
 
 function cfgInt(ctx, key) {
@@ -537,6 +547,8 @@ function upstreamFor(ctx, name) {
       base: meta.baseUrl.replace(/\/$/, ''),
       authKey: meta.authScheme === 'api-key' ? 'x-api-key' : 'authorization',
       authVal: meta.authScheme === 'api-key' ? key : 'Bearer ' + key,
+      // A Claude login's own token saved as a provider key is still a subscription.
+      subscription: /^sk-ant-o[a-z]t/.test(String(key || '')),
     };
   }
   let token = null;
@@ -545,7 +557,12 @@ function upstreamFor(ctx, name) {
   } catch (e) {
     token = null;
   }
-  return { base: 'https://api.anthropic.com', authKey: 'authorization', authVal: token ? 'Bearer ' + token : null };
+  return {
+    base: 'https://api.anthropic.com',
+    authKey: 'authorization',
+    authVal: token ? 'Bearer ' + token : null,
+    subscription: true,
+  };
 }
 
 // The counter with the HIGHEST value for a quoted numeric field. Counts only
@@ -609,8 +626,8 @@ function extractUsage(buf) {
 // Append one metered request to the cost log. costUSD is computed HERE, at the
 // per-request level, so the 200K long-context premium and fast mode are priced
 // on the request that incurred them (see cost.costBreakdown).
-function recordCost(ctx, account, u) {
-  if (!u) return;
+function recordCost(ctx, account, u, vkeyId) {
+  if (!u) return 0;
   const b = _cost.costBreakdown({
     model: u.model,
     inputTokens: u.inputTokens,
@@ -636,12 +653,14 @@ function recordCost(ctx, account, u) {
         fast: u.fast === true,
         longContext: b.longContext.applied,
         costUSD: b.totalUSD,
+        vkey: vkeyId || undefined,
       }) + '\n',
       { mode: 0o600 },
     );
   } catch (e) {
     /* */
   }
+  return b.totalUSD;
 }
 
 // Real upstream forwarder (https). Returns a promise of { status, headers, res }
@@ -683,24 +702,61 @@ function refuse(clientRes, refusal) {
   return { status: refusal.status, error: refusal.type, route: refusal.message };
 }
 
-// The configured guard mode. A config.json that is broken for a moment (a hand edit) reads as all defaults,
-// which would switch the guard off without a word: then the last mode this proxy saw stays in force.
-const lastGuardMode = new Map();
-function guardMode(ctx) {
-  const mode = cfgString(ctx, 'proxy.guard') || 'off';
+// A Claude subscription login serves Claude Code and nothing else. Handing it out as an API, which is what a
+// virtual key or an OpenAI-style client would do with it, breaks the subscription's terms (TODO.md rules that
+// bridge out), so such a request needs a provider with its own API key or a local one.
+const API_CLIENT_PATH = /^\/v1\/(chat\/completions|responses)(\/|\?|$)/;
+const SUBSCRIPTION_REFUSAL = {
+  status: 403,
+  type: 'permission_error',
+  message:
+    'virtual keys and OpenAI-style requests are not sent through a Claude subscription login; ' +
+    'choose an API-key or local provider first: keyflip provider use <name>',
+};
+
+// The virtual key of a request (FAB-3370) -> { grant } (null when it carries none) or { refusal }.
+function virtualKeyOf(ctx, reqInfo, nowMs) {
+  const secret = virtualkeys.secretFrom(reqInfo.headers);
+  if (!secret) {
+    if (heldSetting(ctx, 'proxy.requireVirtualKey', false) !== true) return { grant: null };
+    return {
+      refusal: {
+        status: 401,
+        type: 'authentication_error',
+        message: 'proxy.requireVirtualKey is on: send a key made with `keyflip budget key create`',
+      },
+    };
+  }
+  const inputEstimate = proxyroutes.estimateTokens(reqInfo.body);
+  const estimateUsd = _cost.costBreakdown({
+    model: proxyroutes.modelOf(reqInfo.body),
+    inputTokens: inputEstimate,
+    prices: prices.overlay(ctx),
+  }).totalUSD;
+  const grant = virtualkeys.admit(ctx, secret, { nowMs: nowMs, estimateUsd: estimateUsd });
+  return grant.refusal ? grant : { grant: Object.assign(grant, { inputEstimate: inputEstimate }) };
+}
+
+// A protective setting. A config.json that is broken for a moment (a hand edit) reads as all defaults, which
+// would switch the protection off without a word: then the last value this proxy saw stays in force.
+const lastSeen = new Map();
+function heldSetting(ctx, key, fallback) {
+  let value = fallback;
   try {
+    value = _config.get(ctx, key);
     _fsutil.readJsonForWrite(path.join(ctx.configDir, 'config.json'));
   } catch {
-    return lastGuardMode.get(ctx.configDir) || mode;
+    const seen = lastSeen.get(ctx.configDir + '\n' + key);
+    return seen === undefined ? value : seen;
   }
-  lastGuardMode.set(ctx.configDir, mode);
-  return mode;
+  lastSeen.set(ctx.configDir + '\n' + key, value);
+  return value;
 }
 
 // The outbound guard (FAB-3371), after the user's own transforms and before any account is chosen, so every
 // retry, failover and model-chain step sends the same checked body. Returns { info, note } or { refusal }.
 function guardRequest(ctx, info, nowMs) {
-  const mode = guardMode(ctx);
+  const mode = heldSetting(ctx, 'proxy.guard', 'off');
   if (mode === 'off') return { info: info, note: null };
   const res = proxyguard.inspect(ctx, {
     mode: mode,
@@ -759,6 +815,24 @@ function nextChainModel(chain, current) {
 // (facts/sticky), then a transformed copy is what actually goes upstream.
 async function handleRequest(ctx, reqInfo, clientRes, opts) {
   opts = opts || {};
+  const vk = virtualKeyOf(ctx, reqInfo, (opts.now || Date.now)());
+  if (vk.refusal) return refuse(clientRes, vk.refusal);
+  if (!vk.grant) return dispatch(ctx, reqInfo, clientRes, opts, null);
+  // What the key spent is read from the answer, so the answer has to be readable. The key itself stops here.
+  const info = Object.assign({}, reqInfo, {
+    headers: proxybody.without(reqInfo.headers, ['authorization', 'x-api-key', 'accept-encoding']),
+  });
+  let answered = false;
+  try {
+    const out = await dispatch(ctx, info, clientRes, opts, vk.grant);
+    answered = !!out.account;
+    return out;
+  } finally {
+    if (!answered) vk.grant.settle(); // refused or failed: nothing was spent
+  }
+}
+
+async function dispatch(ctx, reqInfo, clientRes, opts, grant) {
   const forward = opts.forward || httpForward;
   const sleep = opts.sleep || defaultSleep;
   const clock = opts.now || Date.now;
@@ -822,6 +896,8 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
   let currentModel = proxyroutes.modelOf(upstreamReq.body) || facts.model;
   const order = prefer(list, decision.account);
   const fallback = routes.fallback;
+  const apiClient = !!grant || API_CLIENT_PATH.test(String(reqInfo.path));
+  if (apiClient && upstreamFor(ctx, order[0].name).subscription) return refuse(clientRes, SUBSCRIPTION_REFUSAL);
   function remember(acct) {
     if (!routes.sticky.enabled || !userKey) return;
     proxyroutes.stickySet(userKey, acct, routes.sticky.ttlSeconds * 1000, clock());
@@ -835,6 +911,8 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
   for (let i = 0; i < order.length; i++) {
     const acct = order[i].name;
     const up = upstreamFor(ctx, acct);
+    // Asked again for every account: the active provider can be switched off while a request waits.
+    if (apiClient && up.subscription) return refuse(clientRes, SUBSCRIPTION_REFUSAL);
     if (!up.authVal) {
       lastErr = 'no credential for ' + acct;
       continue;
@@ -894,6 +972,7 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
           model: currentModel,
           route: decision.reason,
           guard: guarded.note,
+          grant: grant,
           nowMs: atMs,
         });
       }
@@ -963,6 +1042,7 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
         model: currentModel,
         route: decision.reason,
         guard: guarded.note,
+        grant: grant,
         nowMs: atMs,
       });
     }
@@ -985,15 +1065,38 @@ function commit(ctx, resp, clientRes, info) {
     if (info.model) headers['x-keyflip-model'] = headerSafe(info.model);
     if (info.route) headers['x-keyflip-route'] = headerSafe(info.route);
     if (info.guard) headers['x-keyflip-guard'] = headerSafe(info.guard);
+    if (info.grant) headers['x-keyflip-key'] = info.grant.id;
     const cd = breaker.cooldownOf(ctx, info.acct, { nowMs: info.nowMs });
     if (cd.active) headers['x-keyflip-cooldown'] = String(Math.ceil(cd.remainingMs / 1000));
   }
   const payload = info.bodyOverride != null ? info.bodyOverride : resp.body;
   clientRes.writeHead(resp.status, headers);
+  // A request with a virtual key is metered to the last event, also when its client hangs up half way:
+  // otherwise closing the connection early would be free.
+  const meter = info.grant
+    ? proxystream.createMeter({
+        stream: payload == null && proxystream.isEventStream(resp.headers),
+        inputEstimate: info.grant.inputEstimate,
+        model: info.model,
+      })
+    : null;
+  let counted = false;
+  function settleCost(usageOf, finished) {
+    if (counted) return;
+    counted = true;
+    if (!meter) return void recordCost(ctx, info.acct, usageOf());
+    if (resp.status >= 400) return info.grant.settle();
+    const u = meter.usage(finished);
+    const usd = recordCost(ctx, info.acct, u, info.grant.id);
+    info.grant.settle({ usd: usd, model: u.model, estimated: u.estimated });
+  }
   if (payload != null) {
     // buffered (tests / small JSON / a peeked error body)
+    if (meter) meter.push(toBuffer(payload));
     clientRes.end(payload);
-    recordCost(ctx, info.acct, extractUsage(toBuffer(payload)));
+    settleCost(function () {
+      return extractUsage(toBuffer(payload));
+    }, true);
   } else {
     // stream, teeing for accounting
     const chunks = [];
@@ -1001,7 +1104,8 @@ function commit(ctx, resp, clientRes, info) {
     // Honor client backpressure so a slow reader can't make us buffer the whole
     // upstream stream in memory; tear down the upstream if the client goes away.
     upstream.on('data', function (c) {
-      if (chunks.length < 4096) chunks.push(c);
+      if (meter) meter.push(c);
+      else if (chunks.length < 4096) chunks.push(c);
       if (clientRes.write(c) === false) upstream.pause();
     });
     clientRes.on('drain', function () {
@@ -1009,9 +1113,12 @@ function commit(ctx, resp, clientRes, info) {
     });
     upstream.on('end', function () {
       clientRes.end();
-      recordCost(ctx, info.acct, extractUsage(Buffer.concat(chunks)));
+      settleCost(function () {
+        return extractUsage(Buffer.concat(chunks));
+      }, true);
     });
     upstream.on('error', function () {
+      if (meter) settleCost(null, false);
       try {
         clientRes.end();
       } catch (e) {
@@ -1019,6 +1126,7 @@ function commit(ctx, resp, clientRes, info) {
       }
     });
     clientRes.on('close', function () {
+      if (meter) settleCost(null, false);
       try {
         upstream.destroy();
       } catch (e) {
@@ -1208,6 +1316,7 @@ function routeState(ctx) {
       parkProbeMinutes: cfgInt(ctx, 'proxy.parkProbeMinutes'),
       debugHeaders: debugEnabled(ctx),
       tierFilter: tierFilterEnabled(ctx),
+      requireVirtualKey: cfgOn(ctx, 'proxy.requireVirtualKey'),
       guard: cfgString(ctx, 'proxy.guard') || 'off',
       guardCategories: proxyguard.parseCategories(cfgString(ctx, 'proxy.guardCategories')),
       cooldownSeconds: {

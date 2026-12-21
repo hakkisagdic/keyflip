@@ -42,7 +42,8 @@ const SECRET_DIRS = [
 const SECRET_FILE_EXTS = ['cred', 'cookies', 'key', 'token', 'pem', 'sql', 'pre-scrub'];
 // Secret-shaped files, by exact basename. `auth.json` is the credential file of Codex/OpenAI and
 // opencode (surface.js already declares it `secret: true`), so it must never be versioned either.
-const SECRET_FILE_NAMES = ['.credentials.json', 'mcp-registry.json', 'auth.json'];
+// `virtual-keys.json` holds hashes only, but it is what the proxy checks keys against (like `mcp-remote`).
+const SECRET_FILE_NAMES = ['.credentials.json', 'mcp-registry.json', 'auth.json', 'virtual-keys.json'];
 
 // A basename is secret if it carries a secret extension, matches a secret name, or is a
 // legacy/stray `<something>credentials.json`.

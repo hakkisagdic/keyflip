@@ -1395,6 +1395,26 @@ Varsayılan kapalı. `keyflip config set proxy.guard mask` her istek gövdesini 
 - Görseller ve ekli dosyalar incelenmez. Hiç okunamayan bir gövde `mask` ve `block` kipinde
   reddedilir. Çalışan proxy değişikliği bir sonraki istekte uygular.
 
+#### Sanal anahtarlar ve harcama tavanı (`budget key`)
+
+Bir araca ya da ajana sağlayıcı anahtarın yerine proxy için ayrı bir anahtar ver:
+
+```bash
+keyflip budget key create ajan-1 --usd 10 --rpm 30    # vk_… bir kez gösterilir; yalnız özeti saklanır
+keyflip budget key list                               # harcanan, kalan, sınırlar
+keyflip budget key boost ajan-1 --usd 5 --hours 2     # kendiliğinden biten ek tavan
+keyflip budget key revoke ajan-1
+```
+
+İstemci `vk_…` anahtarını API anahtarı olarak gönderir; proxy onu gerçeğiyle değiştirir, yanıtın liste
+fiyatını o anahtara yazar, tavanda `402`, istek sınırında `429` döner. Fiyat tablosunda olmayan model,
+yerel sunucuda da, daha yüksek olan yedek fiyattan sayılır. `--try N` tavanı kendi kurunla lira olarak
+koyar (`keyflip config set proxy.usdTryRate 42`; keyflip kuru asla internetten çekmez).
+`proxy.requireVirtualKey` anahtarsız istekleri reddeder.
+
+Sanal anahtarlar API anahtarlı ve yerel sağlayıcılarla çalışır (`keyflip provider use <ad>`). Proxy böyle
+bir isteği ya da OpenAI biçimli bir isteği asla Claude abonelik girişinden göndermez.
+
 #### Bildirimsel yönlendirme (`proxy-routes.json`)
 
 Yukarıdakilerin hepsi varsayılandır. **İstek bazında** karar vermek için

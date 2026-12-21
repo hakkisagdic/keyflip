@@ -724,8 +724,8 @@ const CATALOG = [
     name: 'budget',
     group: 'cost',
     safe: true,
-    usage: 'keyflip budget [status|set <acct> --5h N --7d N|clear <acct>]',
-    desc: 'Usage ceilings with breach/near-breach alerts.',
+    usage: 'keyflip budget [status|set <acct> --5h N --7d N|clear <acct>|key <list|create|revoke|boost> …]',
+    desc: 'Usage ceilings with breach/near-breach alerts; virtual proxy keys with a spend cap (USD/TRY), a request limit and a temporary boost.',
   },
   {
     name: 'llm',

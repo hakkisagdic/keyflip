@@ -920,6 +920,18 @@ SCHEMA['proxy.guardCategories'] = {
   default: 'secret,email,phone,tckn,creditCard,iban',
   help: 'Comma-separated PII categories proxy.guard looks for (also known: passport, ipv4, ipv6, address). Patterns in pii-patterns.json always apply.',
 };
+SCHEMA['proxy.requireVirtualKey'] = {
+  type: 'bool',
+  default: false,
+  help: 'Refuse every proxy request that carries no virtual key (`keyflip budget key create`), so a spend cap cannot be skipped by leaving the key out.',
+};
+SCHEMA['proxy.usdTryRate'] = {
+  type: 'float',
+  default: 0,
+  min: 0,
+  max: 1000000,
+  help: 'Your own exchange rate, TRY for 1 USD, for TRY spend caps and amounts of the proxy (0 = not set; keyflip never fetches a rate).',
+};
 SCHEMA['cost.pricesSha256'] = {
   type: 'string',
   default: '',

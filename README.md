@@ -1354,6 +1354,26 @@ personal data and secrets before it leaves your machine:
 - Images and attached files are not inspected. A body that cannot be read at all is refused in
   `mask` and `block`. A running proxy picks a change up on the next request.
 
+#### Virtual keys and spend caps (`budget key`)
+
+Give a tool or an agent its own key for the proxy instead of your provider key:
+
+```bash
+keyflip budget key create agent-1 --usd 10 --rpm 30   # prints vk_… once; only a hash is stored
+keyflip budget key list                               # spent, left, limits
+keyflip budget key boost agent-1 --usd 5 --hours 2    # a higher cap that ends by itself
+keyflip budget key revoke agent-1
+```
+
+The client sends the `vk_…` key as its API key; the proxy replaces it with the real one, books the
+answer's list-price cost to it, and answers `402` at the cap and `429` over the request limit. A model
+missing from the price table is priced at the higher fallback rate, also on a local server. `--try N`
+sets the cap in lira with your own rate (`keyflip config set proxy.usdTryRate 42`; keyflip never fetches
+one). `proxy.requireVirtualKey` refuses requests without a key.
+
+Virtual keys work with API-key and local providers (`keyflip provider use <name>`). The proxy never sends
+such a request, or an OpenAI-style one, through a Claude subscription login.
+
 #### Declarative routing (`proxy-routes.json`)
 
 Everything above is the default. To decide **per request**, create
