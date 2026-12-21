@@ -1,0 +1,133 @@
+komut	modüller	kayıt (- = kayıt yok; A: keyflip.log; L: ledger; H: durum deposu git geçmişi; F: kendi dosyası)	depodaki çağıran
+add	core,importcreds,appauth,capturekeep,identity	A:add, L:account.capture	-
+setup	onboard	A:setup	-
+onboard	onboard	A:onboard	-
+login	login,longtoken	A:login	-
+logout	login,browser	-	-
+list	core,usage	-	VS Code ve JetBrains eklentisi (runJson list)
+status	core,clisurfaces,surface	-	VS Code ve JetBrains eklentisi (runJson status)
+switch	core,switchplan,switchfacts,txn,verify,switchgate,desktopsurface	A:switch, L:switch.*	menü, menubar tıklaması
+next	core,autoswitch	A:switch, L:switch.*	-
+remove	core,profiles	A:removed	-
+browser	browser,browserswitch,browserplan	A:browser	-
+kiro	kiro,kiroapikey	A:kiro, L:account.capture	-
+chatgpt	codex	A:chatgpt	refresh daemon (codex yenileme)
+commandcode	commandcode	A:commandcode	-
+qoder	qoder	-	-
+antigravity	antigravity,agyusage	A:antigravity	agent (agent.switchTools)
+grok	clisurfaces	-	-
+qwen	clisurfaces	-	-
+kimi	clisurfaces	-	-
+hermes	clisurfaces	-	-
+droid	clisurfaces	-	-
+amp	clisurfaces	-	-
+kilocode	clisurfaces	-	-
+enable	profiles	H	-
+disable	profiles	H	-
+launch-cmd	launcher,clisurfaces	-	-
+instance	instances	-	-
+claude-profiles	instances	-	-
+refresh	refresh,oauth,tokenkeeper,schedule	A:oauth, L:account.refresh, F:refresh-state.json	keyflipd parçası refresh-due, launchd com.keyflip.refresh
+verify	verify	-	-
+health	loginhealth	-	-
+state	kfstate	-	-
+pace	pace,pacecli	L:pace.*	Claude Code eklentisi kancaları (pace hook)
+renew	longtoken	L:account.refresh	-
+restore-capture	capturekeep	A:restore-capture	-
+handover	handover	-	-
+sessions	sessions,sessionmap,sessionedit,archive,attrib,pii	A:sessions	-
+threads	threads	H	-
+retention	retention,cmd/retention	-	-
+resume	sessions	-	-
+send	session,sessions	-	-
+cowork	cowork	-	-
+chat	chat,chatsession	-	-
+consolidate	appsessions	A:consolidate	her geçişte otomatik
+dream	memory,llm	-	launchd com.keyflip.dream (dream schedule)
+recall	recall,bm25,embed	-	-
+conv	conversations,convindex,convexport,convwrites,cmd/convwrites,convaccounts,convmask	A:conv, F:conv-index manifest	keyflipd parçası conv-index, launchd com.keyflip.conv-index
+foreign	foreign	-	-
+usage	usage,provusage,usagepanel	F:usage-history.jsonl	-
+quota	quotatable,toolusage,usagepanel	F:tool-usage.json	keyflipd parçası usage (quota --all --live)
+cost	cost,prices	-	-
+api	apicredits	F:api-accounts.json	-
+codexbar	codexbar	-	-
+budget	budget	H	-
+llm	llm	H	-
+run-job	orchestrator	F:jobs kuyruğu	-
+jobs	orchestrator	F:jobs kuyruğu	-
+fanout	orchestrator	-	-
+route	router	H	-
+cache	router	-	-
+proxy	proxy,proxyroutes,breaker	A:proxy, L:proxy.park, F:proxy stats	-
+cooldown	breaker	-	-
+tier	tiers	H	-
+autoswitch	autoswitch,autoswitchplan,autoswitchservice	A:autoswitch, L:autoswitch.tick	launchd com.keyflip.autoswitch
+failover	failover,fosurface,limitsignal	-	autoswitch (yerel limit sinyali)
+run	runner,runnercli,accountdir	A:run, L:job.*	keyflipd parçası runner, kfrun
+pools	pools	L:pool.*, F:pools-history.jsonl	refresh daemon (saatlik pools watch)
+limit	limitcli,limitswitch,limitsignal	L:limit.switch	-
+daemon	keyflipd,daemoncli,kfsupervisor	L:daemon.*	menubar betiği (keyflip daemon start önerisi)
+agent	kfagent/desktopflow,kfagent/rehearse,kfagent/replay,agentmodel	L:agent.tick, agent.summary	keyflipd parçası agent, launchd dev.keyflip.agent
+hook	desktopnotice	-	-
+brain	brain	A:brain	-
+ledger	ledger	-	-
+policy	policy	H	-
+group	groups	H	-
+link	links,shellhook	H	-
+share	share	-	-
+sync	sync	-	-
+export	importcreds,core	A:export	-
+import	importcreds,core	A:import	-
+migrate	migrate,migrate-stream,migrate-container	A:migrate	-
+transfer	transfer,lantransfer,relaytransfer,relayserver	A:transfer, A:relay	-
+config	config	H	-
+settings	settings	-	-
+notify	notify	H	-
+post	integrations	-	-
+vault	vault	H	-
+mcpreg	mcpreg,mcpstale	H	-
+shell-init	shellhook	-	-
+agents	agents	-	-
+surfaces	surface	-	-
+skill	skill,skillstore,skillsync	F:installed-skills.json	-
+mcp	mcp,runnermcp	A:mcp	Claude Code eklentisi, mcpreg ile her ajan
+install-skill	skill,skillsync	F:installed-skills.json	-
+exceptions	exceptions	F:exceptions kaydı	agent, pools watch
+context	projctx,ctxsync	-	-
+rules	rulesmodel	-	-
+checkpoint	checkpoint	-	-
+handoff	handoff	-	-
+memory	memory,memdir	-	-
+fleet	fleet,cmd/fleet,lanfleet	-	-
+swarm	swarm	-	-
+team	teampool	-	-
+ui	tui	-	-
+panel	panel	A:panel	-
+menubar	menubar	-	-
+launcher	launcher	-	-
+statusline	settings	-	-
+doctor	doctor,leakscan	-	-
+freshness	sessionage,loginhealth	F:freshness/	refresh (gece)
+scrub-history	vcs,secretscan	-	-
+secrets	secretpolicy,secretscan	H	-
+chains	chains	-	doctor (credential chains satırı)
+backup	backup,backuprotate	-	-
+versioning	vcs	H	-
+history	vcs	-	-
+log	auditview,log	-	-
+undo	vcs	H	-
+restore	vcs	H	-
+license	license	-	-
+upgrade	update	-	-
+reset	uninstall	A:reset	-
+uninstall	uninstall	A:uninstall	-
+version	update	-	-
+help	commands	-	-
+provider	provider,catalog	A:provider, H	-
+use	provider	A:provider, H	-
+gateway	desktopgw	-	-
+desktop	desktopgw,desktopresume	L:desktop.*	-
+speedtest	provider	-	-
+test	provider	-	-
+import-env	provider	A:import-env	-
