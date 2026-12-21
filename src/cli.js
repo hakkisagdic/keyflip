@@ -177,6 +177,7 @@ import * as _handoffmod from './handoff.js';
 import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
 import * as _convforget from './convforget.js';
+import { embedUrlFailureText } from './embedlink.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
 import * as _convmask from './convmask.js';
@@ -12203,6 +12204,7 @@ async function cmdConv(ctx, rest) {
               (eu.lastResult ? ' · last ' + eu.lastResult : ''),
           ),
       );
+      if (eu.failures) print('    ' + style.dim(embedUrlFailureText(eu)));
     }
     if (st.pendingChunks > 0) {
       print(
