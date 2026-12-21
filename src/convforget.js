@@ -1316,6 +1316,8 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
     } catch {
       /* derived */
     }
+    // Names every conversation; the writes of meta.json below make it again without this one.
+    left.push(...core.dropSearchSummary(core.metaPath(lctx)));
   }
   try {
     const st = core.readScanState(ctx);

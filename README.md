@@ -1013,6 +1013,7 @@ keyflip conv index --embed --embed-batch 8 --embed-pause-ms 500 --max-embed 300 
 keyflip conv index --schedule --interval 30        # keep it current unattended (launchd on macOS, cron on Linux)
 keyflip conv search "database migration"          # BM25 now; hybrid once vectors exist
 keyflip conv search "database migration" --account gmail   # …and only that account's chats
+keyflip conv search -- git push --force           # after a bare -- everything is the query, dash words too
 keyflip conv context "database migration"         # a ready-to-paste RAG block with cited sources
 keyflip conv show a7dc93d0                        # read one chat, noise stripped
 keyflip conv export --all --obsidian --out ~/Documents/Vault

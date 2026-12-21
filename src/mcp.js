@@ -314,6 +314,14 @@ function transcriptForAgent(ctx, p) {
 }
 
 // ---- unified conversation layer (every tool's chats) --------------------------------------
+// Does the space a search uses hold any vector? Asked only after a search came back without one: it reads the whole
+// index list and looks at every vector file, seconds on a large index (FAB-4937).
+function convHasVectors(ctx) {
+  const st = _convindex.status(ctx);
+  const active = (st.spaces || []).find((sp) => sp.searchActive);
+  return !!(active ? active.embeddedChunks : st.vectorChunks);
+}
+
 // Filters are shared by list/search/context/export so an agent can narrow once and reuse the
 // same vocabulary. Durations use convindex.parseSince (`7d`, `12h`, `2026-10-01`).
 function convFilters(args) {
@@ -2122,21 +2130,10 @@ const TOOLS = [
         };
       }
       const mode = ['lexical', 'semantic', 'hybrid'].indexOf(args.mode) !== -1 ? args.mode : 'hybrid';
-      const st = _convindex.status(ctx);
-      if (!st.exists) {
+      if (!_convindex.hasIndex(ctx)) {
         throw new Error(
           'no conversation index yet: ask the user, then call keyflip_conv_index with confirm=true (or run `keyflip conv index`) — this tool never builds one on its own',
         );
-      }
-      const activeSp = (st.spaces || []).find(function (sp) {
-        return sp.searchActive;
-      });
-      const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
-      if (mode !== 'lexical' && !activeVecChunks) {
-        if (mode === 'semantic')
-          throw new Error(
-            'no embeddings yet: mode=semantic needs keyflip_conv_index with embed=true, or use mode=lexical',
-          );
       }
       const f = convFilters(args);
       const limit = Math.max(1, Math.min(100, Number(args.limit) || 10));
@@ -2155,11 +2152,13 @@ const TOOLS = [
         const why =
           r.reason === 'no-index'
             ? 'no index yet — call keyflip_conv_index with confirm=true'
-            : r.reason === 'embed-failed'
-              ? 'embedding endpoint failed: ' +
-                (r.detail || 'unknown') +
-                ' — use mode=lexical, or start Ollama / set KEYFLIP_EMBED_URL'
-              : 'search failed: ' + (r.reason || 'unknown');
+            : r.reason === 'no-vectors' && !convHasVectors(ctx)
+              ? 'no embeddings yet: mode=semantic needs keyflip_conv_index with embed=true, or use mode=lexical'
+              : r.reason === 'embed-failed'
+                ? 'embedding endpoint failed: ' +
+                  (r.detail || 'unknown') +
+                  ' — use mode=lexical, or start Ollama / set KEYFLIP_EMBED_URL'
+                : 'search failed: ' + (r.reason || 'unknown');
         throw new Error(why);
       }
       return {
@@ -2238,18 +2237,11 @@ const TOOLS = [
       const q = String(args.query || '').trim();
       if (!q) throw new Error('query is required');
       const mode = ['lexical', 'semantic', 'hybrid'].indexOf(args.mode) !== -1 ? args.mode : 'hybrid';
-      const st = _convindex.status(ctx);
-      if (!st.exists) {
+      if (!_convindex.hasIndex(ctx)) {
         throw new Error(
           'no conversation index yet: ask the user, then call keyflip_conv_index with confirm=true (or run `keyflip conv index`)',
         );
       }
-      const activeSp = (st.spaces || []).find(function (sp) {
-        return sp.searchActive;
-      });
-      const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
-      if (mode === 'semantic' && !activeVecChunks)
-        throw new Error('no embeddings yet: pass embed=true to keyflip_conv_index, or use mode=lexical');
       const f = convFilters(args);
       const r = await _convindex.search(ctx, q, {
         mode: mode,
@@ -2261,6 +2253,8 @@ const TOOLS = [
         raw: args.raw === true,
       });
       if (!r.ok) {
+        if (r.reason === 'no-vectors' && !convHasVectors(ctx))
+          throw new Error('no embeddings yet: pass embed=true to keyflip_conv_index, or use mode=lexical');
         throw new Error(
           r.reason === 'embed-failed'
             ? 'embedding endpoint failed: ' + (r.detail || 'unknown') + ' — use mode=lexical'
