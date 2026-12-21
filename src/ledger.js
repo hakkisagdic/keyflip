@@ -61,6 +61,7 @@ const KINDS = [
   'ane.fallback',
   'pool.parked',
   'pool.reset',
+  'pool.switch',
   'pool.burn-risk',
 ];
 const FIELDS = ['ts', 'kind', 'tool', 'account', 'surface', 'owner', 'job_id', 'pid', 'result', 'reason'];

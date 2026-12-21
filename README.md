@@ -178,6 +178,7 @@ keyflip pools [--json]        # EVERY quota pool in one reading (Claude 5h/weekl
 keyflip pools record --source api --account A --pool P --unit usd --left 68.24 --expires ISO | --no-expiry   # a hand-read figure (exact cents)
 keyflip pools record --console <file|->   # take in Console credit readings (one JSON line per account)
 keyflip pools usable <source>[:<account>] [--json]   # answer from saved readings whether a pool can take a job now (exit 0 usable/unknown, exit 1 blocked, no readers/network)
+keyflip pools pick <source> [--json]   # the account that can take the next job (exit 0 its name, 1 none and why, 2 unknown source)
 keyflip pools watch           # one agent pass: read all, keep history, raise/close the pool exceptions (the refresh daemon runs it hourly)
 keyflip exceptions [--open] [--json]   # exception log for agents (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
 keyflip agent [status|rehearse|abort|ab]   # inspect/rehearse/abort the journaled Desktop agent switch flow and run shadow decision A/B replay
@@ -576,6 +577,7 @@ keyflip kiro apikey add <account> --keychain-service <service-name>   # record a
 printf '%s' "$KEY" | keyflip kiro apikey add <account> --key-file -     # or store a key in a keyflip-owned item
 keyflip kiro apikey list     # account, service, present yes/no (never the value)
 keyflip kiro apikey test <account> [--timeout 60]   # headless kiro-cli check: PASS/FAIL + category
+keyflip kiro apikey exec <account> -- <command>   # run it as that account: the key goes only to its KIRO_API_KEY (keyflip-owned keys only)
 keyflip kiro apikey remove <account> [--delete-item]  # --delete-item only for keyflip-owned items
 keyflip kiro apikey list --length   # also the byte length of keyflip-owned items (off by default: nothing is read)
 ```

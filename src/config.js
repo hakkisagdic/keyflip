@@ -1019,6 +1019,11 @@ SCHEMA['pools.parkPatterns'] = {
   default: {},
   help: 'Extra limit patterns per pool source (pools.parkPatterns.<source>, JSON string array) that trigger `keyflip pools park --detect`: a bare number such as "429" matches only as a status token of its own (not inside 14290, an id, a path or a timestamp); any other text is a case-insensitive literal substring. Timeouts, connection errors and 502/503/504 never count as a limit, whatever the patterns say.',
 };
+SCHEMA['pools.kiroOrder'] = {
+  type: 'string',
+  default: '',
+  help: 'Order in which `keyflip pools pick kiro` tries the Kiro API key accounts after the kiro-cli login: names separated by commas (empty, and the names left out: by name).',
+};
 SCHEMA['pools.reuseSeconds'] = {
   type: 'int',
   default: 300,

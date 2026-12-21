@@ -33,6 +33,7 @@ import * as _config from './config.js';
 import * as _lock from './lock.js';
 import * as _notify from './notify.js';
 import * as _ledger from './ledger.js';
+import * as _poolspick from './poolspick.js';
 import { atomicWrite, sortKeys } from './fsutil.js';
 
 // under its own folder: a *.json file next to the account files would be read as a saved account
@@ -377,7 +378,8 @@ async function readKiro(ctx, nowMs, deps) {
       makePool(
         {
           source: 'kiro',
-          account: 'kiro-cli' + (list.length > 1 ? '-' + (i + 1) : ''),
+          // the newest reading is the login in place: its park key `kiro:kiro-cli` stays the same
+          account: 'kiro-cli' + (i > 0 ? '-' + (i + 1) : ''),
           pool: 'monthly',
           kind: 'balance',
           unit: 'credits',
@@ -2464,7 +2466,8 @@ function unknownReaderRow(source, nowMs, reason) {
 const READERS = {
   claude: readClaude,
   agy: readAgy,
-  kiro: readKiro,
+  // one row per Kiro account: the login, then the API key accounts
+  kiro: async (ctx, nowMs, deps) => (await readKiro(ctx, nowMs, deps)).concat(_poolspick.kiroKeyRows(ctx, nowMs)),
   codex: readCodex,
   keysmith: readKeysmith,
   qoder: readQoder,
@@ -3209,7 +3212,12 @@ function checkUsable(ctx, rawTarget, deps) {
   Object.keys(activeAccountParks).forEach(function (acct) {
     accountsSet[acct] = true;
   });
-  const accounts = Object.keys(accountsSet).sort();
+  // a park of one Kiro account does not stop the others, also those without a reading
+  if (parsed.source === 'kiro' && Object.keys(accountsSet).length)
+    _poolspick.kiroAccounts(ctx).forEach((a) => (accountsSet[a.account] = !a.unusable || !!accountsSet[a.account]));
+  const accounts = Object.keys(accountsSet)
+    .filter((a) => accountsSet[a])
+    .sort();
 
   if (!accounts.length) {
     if (activeSourcePark) {
@@ -3793,6 +3801,7 @@ async function runCli(ctx, rest, io, deps) {
       }
       return io.print(res.target + ': not usable — ' + res.reason);
     }
+    if (sub === 'pick') return await _poolspick.runPick(ctx, rest.slice(1), io, deps);
     if (sub === 'record') {
       const f = parseCliArgs(rest.slice(1));
       if (f.console !== undefined) {
@@ -4041,6 +4050,7 @@ export {
   readQoder,
   readPools,
   checkUsable,
+  KNOWN_POOL_SOURCES,
   readParked,
   parkPool,
   unparkPool,

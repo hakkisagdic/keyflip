@@ -15,6 +15,7 @@ import { registerSecret, redact, REDACTED } from './redact.js';
 import KeychainStore, { SECURITY } from './stores/keychain.js';
 import { ensureHelper } from './kiro.js';
 import { active as guardActive } from './spawnguard.js';
+import * as _lock from './lock.js';
 
 function keychainFile(deps) {
   const f = ((deps && deps.env) || process.env).KEYFLIP_KEYCHAIN_FILE || null;
@@ -170,6 +171,90 @@ function addByValue(ctx, account, value, d) {
   return Object.assign({ present: true, bytes: itemLength(ctx, service, deps) }, meta);
 }
 
+// The records alone, by name: [{ account, service, owned }]. No Keychain call at all.
+function references(ctx) {
+  let files = [];
+  try {
+    files = fs.readdirSync(metaDir(ctx));
+  } catch (e) {
+    return [];
+  }
+  return files
+    .filter((f) => /\.json$/.test(f) && NAME_RE.test(f.slice(0, -5)))
+    .sort()
+    .map((f) => Object.assign({}, readMeta(ctx, f.slice(0, -5)), { account: f.slice(0, -5) }))
+    .filter((m) => m.service);
+}
+
+// Why no program could be started with this key, or null. Only an item keyflip's helper made is read without a
+// permission window, so only such a key serves a job that nobody watches.
+function notReadable(meta) {
+  if (meta.owned === true && meta.service === OWNED_PREFIX + meta.account) return null;
+  return (
+    'its key is in an item of another program, and reading that would make macOS ask; store it again with ' +
+    '`keyflip kiro apikey add ' +
+    meta.account +
+    ' --key-file -`'
+  );
+}
+
+const READ_MS = 10 * 1000;
+const PAUSE_MS = 5 * 60 * 1000;
+
+// The key of one account for `apikey exec`, through the helper only (never `security`: that would open a window).
+// One read at a time on the machine, each with a limit. After one without an answer no other starts for five minutes:
+// every unanswered read keeps one of the Keychain service's few places (docs/KEYCHAIN.md).
+async function readOwnedKey(ctx, account, d) {
+  const deps = depsOf(d);
+  checkName(account);
+  const m = readMeta(ctx, account);
+  if (!m) throw err("no such Kiro API key account: '" + account + "'", 'KIRO_APIKEY_NOT_FOUND');
+  const foreign = notReadable(Object.assign({}, m, { account: account }));
+  if (foreign) throw err("refused for '" + account + "': " + foreign, 'KIRO_APIKEY_FOREIGN');
+  const helper = ownedHelper(ctx, deps);
+  if (!helper)
+    throw err('the Keychain helper (kfkc) could not be built, so the key cannot be read', 'KIRO_APIKEY_HELPER');
+  const stop = path.join(metaDir(ctx), '.no-answer');
+  const held = await _lock.acquire(ctx.configDir, { resource: 'kiro-apikey-read', timeoutMs: 60 * 1000 });
+  try {
+    const nowMs = d && typeof d.nowMs === 'number' ? d.nowMs : Date.now();
+    let since = NaN;
+    try {
+      since = nowMs - fs.statSync(stop).mtimeMs;
+    } catch (e) {
+      /* no stop */
+    }
+    if (since > -PAUSE_MS && since < PAUSE_MS)
+      throw err(
+        'the Keychain gave no answer a moment ago; the key is not read again for five minutes',
+        'KIRO_APIKEY_HELD',
+      );
+    const r = deps.run(helper, ['get', m.service], undefined, {
+      timeoutMs: READ_MS,
+      env: helperEnv(deps),
+      killGroup: true,
+    });
+    if (r && r.timedOut) {
+      atomicWrite(stop, '', 0o600);
+      throw err('the Keychain gave no answer within 10 seconds', 'KIRO_APIKEY_HELD');
+    }
+    fs.rmSync(stop, { force: true });
+    const value = r && r.code === 0 ? String(r.stdout || '').replace(/\r?\n$/, '') : '';
+    if (!value)
+      throw err(
+        "the key of '" +
+          account +
+          "' is not in the Keychain, or the item is not keyflip's own (kfkc exit " +
+          (r ? r.code : '?') +
+          ')',
+        'KIRO_APIKEY_MISSING',
+      );
+    return registerSecret(value);
+  } finally {
+    held.release();
+  }
+}
+
 function listKeys(ctx, d) {
   const deps = depsOf(d);
   let files = [];
@@ -302,7 +387,7 @@ function readValue(ctx, service, deps) {
 // Can this item be read with no permission window? Only keyflip's own item, and only through the helper that made it:
 // `security` would make macOS ask.
 function readableUnasked(ctx, meta, deps) {
-  return meta.owned === true && String(meta.service).indexOf(OWNED_PREFIX) === 0 && !!ownedHelper(ctx, deps);
+  return !notReadable(meta) && !!ownedHelper(ctx, deps);
 }
 
 function kiroBinary(ctx, deps) {
@@ -316,7 +401,7 @@ function testKey(ctx, account, opts, d) {
   if (!m) throw err("no such Kiro API key account: '" + account + "'", 'KIRO_APIKEY_NOT_FOUND');
   refuseHold(m.service);
   // Reading an item another program made can open a macOS permission window: not without a person (opts.ownedOnly).
-  if (opts && opts.ownedOnly && !readableUnasked(ctx, m, deps))
+  if (opts && opts.ownedOnly && !readableUnasked(ctx, Object.assign({}, m, { account: account }), deps))
     return {
       account: account,
       pass: false,
@@ -385,5 +470,8 @@ export {
   classify,
   cleanEnv,
   parseArgs,
+  references,
+  notReadable,
+  readOwnedKey,
   itemLength as _itemLength,
 };

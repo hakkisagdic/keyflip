@@ -63,6 +63,19 @@ keyflip pools parked [--json]            # every park
 keyflip pools parked <key> [--json]      # is <key> stopped? its own park, its account's or its source's; exit 1 = not parked
 ```
 
+### `pools pick`: the account for the next job
+
+`keyflip pools pick <source> [--json]` prints the first account of the source that is not parked and has no full
+weekly or 5-hour window. Exit 0: that account (`--json`: `{ source, account, needsKey }`). Exit 1: none is left, and one
+message says why for each. Exit 2: keyflip does not know the source or could not answer, so do not skip the job for it.
+
+For `kiro` the order is the kiro-cli login (`kiro:kiro-cli`), then the API key accounts (`kiro:<name>`) in the order of
+`pools.kiroOrder`, else by name. When the login's own fresh reading has nothing left, pick parks it until the reset of
+that reading (`cause=reading-exhausted`). `needsKey: true` means: run the job as
+`keyflip kiro apikey exec <name> -- <command>`. A pick that differs from the last one of the source writes one
+`pool.switch` event (`from=... to=... cause=parked|exhausted|reset|manual|removed`). The MCP tool `keyflip_pools_pick`
+gives the same answer and writes nothing.
+
 ### `--detect`: only a real limit parks
 
 `keyflip pools park <key> --detect --until <iso> --by <who>` reads a job log on stdin (the last 1 MiB) and parks only

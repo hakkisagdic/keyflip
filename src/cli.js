@@ -92,6 +92,7 @@ import * as _browserswitch from './browserswitch.js';
 import * as _browserplan from './browserplan.js';
 import * as _kiro from './kiro.js';
 import * as _kiroapikey from './kiroapikey.js';
+import * as _kiroexec from './kiroexec.js';
 import * as _loginhealth from './loginhealth.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _antigravity from './antigravity.js';
@@ -298,7 +299,7 @@ const VCS_CLAUDE_PROFILES_SUBS = new Set([
 const VCS_SUBCOMMANDS = {
   provider: new Set(['add', 'fork', 'list', 'catalog', 'presets', 'models', 'use', 'off', 'official', 'remove', 'rm']),
   secrets: new Set(['list', 'tolerate', 'untolerate']),
-  pools: new Set(['record', 'parked', 'park', 'unpark', 'watch', 'history']),
+  pools: new Set(['pick', 'record', 'parked', 'park', 'unpark', 'watch', 'history']),
   quota: new Set(['record', 'sources']),
   backup: new Set(['now', 'create', 'list', 'restore', 'prune']),
   mcpreg: new Set(['add', 'list', 'surfaces', 'enable', 'disable', 'remove', 'rm', 'import']),
@@ -462,7 +463,7 @@ const VCS_CONV_WRITES_SUBS = new Set(['search', 'paths', 'status']);
 const VCS_BACKUPS_RESTORE_SUBS = new Set(['restore']);
 const VCS_ENTER_LEAVE_SUBS = new Set(['enter', 'leave']);
 const VCS_SUBCOMMANDS_L2 = {
-  'kiro apikey': new Set(['list', 'add', 'remove', 'rm', 'test']),
+  'kiro apikey': new Set(['list', 'add', 'remove', 'rm', 'test', 'exec']),
   'autoswitch service': new Set(['install', 'refresh', 'status', 'uninstall']),
   'mcp token': new Set(['new', 'list', 'revoke']),
   'context decision': VCS_CTX_DECISION_SUBS,
@@ -666,6 +667,8 @@ function usage() {
   print(
     '  keyflip pools usable <source>[:<account>] [--json]   answer from saved readings whether a pool can take a job now (no readers, no network)',
   );
+  print('  keyflip pools pick <source> [--json]   the account that can take the next job (exit 0 its name, 1 none and');
+  print('                                 why, 2 unknown source); kiro: the login, then the API key accounts');
   print('  keyflip pools parked [--json]  read only parked.json (no readers, no network)');
   print(
     '  keyflip pools park <key> (--until <iso> | --detect) [--reason <text>] --by <who>   mark an exhausted pool parked',
@@ -807,6 +810,7 @@ function usage() {
   print(
     '                                 add --keychain-service <name> | --key-file -; --length to read bytes (off by default)',
   );
+  print('                                 `kiro apikey exec <name> -- <cmd>` runs a command as that account');
   print('  keyflip kiro [status|list|capture|switch|check|usage]  KIRO CLI (Keychain) + IDE (~/.aws/sso/cache):');
   print('                                 capture both surfaces, switch with --dry-run/--force, read IDE');
   print('                                 usage; `kiro import <slug>` migrates keyflip:surface:kiro:* captures');
@@ -19226,6 +19230,7 @@ function kiroSurfaceLine(surface) {
 // `keyflip kiro apikey [add|list|test|remove]` — references to the Kiro API key (headless
 // kiro-cli's KIRO_API_KEY) kept in the Keychain. The value is never printed or stored in keyflip files.
 function cmdKiroApikey(ctx, args) {
+  if (args[0] === 'exec') return _kiroexec.runExec(ctx, args.slice(1), { fail: fail });
   const o = _kiroapikey.parseArgs(args);
   // Said BEFORE macOS shows its own permission dialog (stderr, so --json output stays clean).
   const noticeLine = function (msg) {
@@ -19300,7 +19305,7 @@ function cmdKiroApikey(ctx, args) {
       if (!r.pass) process.exitCode = 1;
       return;
     }
-    return fail("unknown kiro apikey command: '" + sub + "' (add|list|test|remove)");
+    return fail("unknown kiro apikey command: '" + sub + "' (add|list|test|exec|remove)");
   } catch (e) {
     return fail(e.message);
   }

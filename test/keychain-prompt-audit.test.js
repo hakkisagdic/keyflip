@@ -109,6 +109,15 @@ const PRIMITIVE_ALLOWLIST = [
     reason: 'Explicit `keyflip kiro apikey test` for keyflip-owned items via kfkc get.',
   },
   {
+    file: 'src/kiroapikey.js',
+    fn: 'readOwnedKey',
+    kind: 'kfkc-read',
+    anchor: "'get'",
+    count: 1,
+    guardPattern: /KIRO_APIKEY_HELD/,
+    reason: '`keyflip kiro apikey exec`: a keyflip-owned item only, through kfkc get, one timed read at a time.',
+  },
+  {
     file: 'src/login.js',
     fn: 'readIsolatedCredential',
     kind: 'security-w',
@@ -683,6 +692,15 @@ const WRAPPER_ALLOWLIST = [
     disposition: 'explicit',
     reason: 'Explicit `keyflip kiro apikey test` / `keyflip_kiro_apikey_test`.',
   },
+  // src/kiroexec.js
+  {
+    file: 'src/kiroexec.js',
+    fn: 'execWithKey',
+    callee: 'readOwnedKey',
+    count: 1,
+    disposition: 'explicit',
+    reason: 'Explicit `keyflip kiro apikey exec`; reads keyflip-owned items through kfkc only, so no window can open.',
+  },
   // src/login.js
   {
     file: 'src/login.js',
@@ -721,6 +739,16 @@ const WRAPPER_ALLOWLIST = [
     disposition: 'gated',
     guardPattern: /ctx\.platform\s*===\s*'darwin'\s*&&\s*process\.env\.KEYFLIP_ALLOW_KEYCHAIN_PROMPT\s*!==\s*'1'/,
     reason: 'MCP `keyflip_browser_status` skips browser Safe Storage read on darwin by default.',
+  },
+  // src/pools.js
+  {
+    file: 'src/pools.js',
+    fn: '<module>',
+    callee: 'readKiro',
+    count: 1,
+    disposition: 'explicit',
+    reason:
+      "Not toolusage.readKiro: pools.js's own reader of that name reads counters from keysmith's credit-guard.json.",
   },
   // src/quotatable.js
   {
@@ -1207,6 +1235,7 @@ const WRAPPER_RULES = [
   { callee: 'kiro.switchAccount', re: /_?kiro\.switchAccount\s*\(/ },
   { callee: 'kiro.importLegacy', re: /_?kiro\.importLegacy\s*\(/ },
   { callee: 'itemLength', re: /\bitemLength\s*\(/ },
+  { callee: 'readOwnedKey', re: /\breadOwnedKey\s*\(/ },
   { callee: 'readValue', re: /\breadValue\s*\(/, onlyFile: (rel) => rel === 'src/kiroapikey.js' },
   { callee: 'readKiro', re: /(?<!(?:opts|deps)\.)\breadKiro\s*\(/ },
   { callee: 'copilotKeychainToken', re: /\bcopilotKeychainToken\s*\(/ },

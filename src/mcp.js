@@ -129,6 +129,7 @@ import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnermcp from './runnermcp.js';
 import * as _pools from './pools.js';
+import * as _poolspick from './poolspick.js';
 import * as _switchgate from './switchgate.js';
 import * as _mcpstale from './mcpstale.js';
 import * as _ledger from './ledger.js';
@@ -7621,6 +7622,7 @@ const TOOLS = [
   _surface.mcpTools,
   _chains.mcpTools, // #39: keyflip_chains (RO map) + keyflip_chains_tighten (confirm-gated chmod)
   _pools.mcpTools, // keyflip_pools: every quota pool in one reading
+  _poolspick.mcpTools,
   _handoff.mcpTools, // Wave 4: keyflip_handoff (RO continue-prompt)
   _runnermcp.mcpTools, // keyflip_state, keyflip_run_* and keyflip_ledger_query (any tool's agents)
 ].forEach(function (arr) {

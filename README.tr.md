@@ -171,6 +171,7 @@ keyflip usage --history       # hesap-başına kullanım eğilimi + failover ola
 keyflip usage --providers     # bu makinedeki DİĞER AI araçlarında kullanım/limit (Codex/Gemini/Cursor/Copilot/OpenRouter + Claude) — CodexBar tarzı monitör
 keyflip quota [--json]        # Claude, Antigravity havuzları, API kredileri (tam sayı) ve yerel sağlayıcılar için birleşik kota tablosu (önce kullanılan gösterilir)
 keyflip quota record <araç> <hesap> <havuz> --used N [--left N] [--resets ISO] --source ui|manual   # arayüzden veya elle okunan kota değerini kaydet
+keyflip pools pick <kaynak> [--json]   # sıradaki işi alabilecek hesap (çıkış 0 adı, 1 hiçbiri ve nedenleri, 2 bilinmeyen kaynak)
 keyflip exceptions [--open] [--json]   # ajanlar için istisna günlüğü (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
 keyflip agent [status|rehearse|abort|ab]   # günlüklenmiş Masaüstü ajan geçiş akışını incele/prova et/iptal et ve gölge karar A/B tekrarı çalıştır
 keyflip handover <hesap> [--close-old]   # ilkini kapatmadan o hesapta İKİNCİ bir Claude penceresi aç (open -n klon, macOS); bkz. docs/DESKTOP-SWITCH.md
@@ -549,6 +550,7 @@ keyflip kiro apikey add <hesap> --keychain-service <servis-adi>   # var olan Key
 printf '%s' "$KEY" | keyflip kiro apikey add <hesap> --key-file -   # ya da anahtarı keyflip'e ait öğeye yaz
 keyflip kiro apikey list     # hesap, servis, var/yok (değer asla)
 keyflip kiro apikey test <hesap> [--timeout 60]   # başsız kiro-cli denemesi: PASS/FAIL + kategori
+keyflip kiro apikey exec <hesap> -- <komut>   # komutu o hesapla çalıştırır: anahtar yalnız onun KIRO_API_KEY'ine gider (yalnız keyflip'e ait anahtarlar)
 keyflip kiro apikey remove <hesap> [--delete-item]  # --delete-item yalnız keyflip'e ait öğe için
 keyflip kiro apikey list --length   # keyflip'e ait öğelerin bayt uzunluğu da (varsayılan kapalı: hiçbir öğe okunmaz)
 ```
