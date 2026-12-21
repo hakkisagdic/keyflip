@@ -1560,3 +1560,25 @@ test('invalid deliveryAbandonMs values fall back to default 600000 hold', async 
     finish();
   }
 });
+
+test('a product that states seats mints a license with them; one that does not mints none', async function () {
+  const h = buildHarness({
+    deps: {
+      productToTier: function (product) {
+        return product === 'five' ? { tier: 'team', months: 1, seats: 5 } : { tier: 'team', months: 1 };
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  try {
+    for (const product of ['five', 'plain']) {
+      const body = JSON.stringify({ type: 'purchase', email: 'a@b.co', product: product, orderId: 'o-' + product });
+      const sig = crypto.createHmac('sha256', h.secret).update(Buffer.from(body)).digest('hex');
+      const r = await request(port, 'POST', '/webhook/stub', body, { 'x-stub-signature': sig });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(h.state.lastPayload.seats, product === 'five' ? 5 : undefined);
+    }
+  } finally {
+    h.issuer.server.close();
+  }
+});

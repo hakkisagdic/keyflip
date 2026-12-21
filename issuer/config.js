@@ -25,6 +25,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { isSeatCount } = require('./sign');
 
 // The provider ids this issuer understands. A config that names any provider
 // outside this set is rejected — we will not route money to an unknown adapter.
@@ -113,7 +114,7 @@ function validateConfig(raw) {
     }
   });
 
-  // products: object mapping provider product/price id -> { tier, months }.
+  // products: object mapping provider product/price id -> { tier, months, seats? }.
   const products = raw.products;
   if (!isPlainObject(products)) throw fail('"products" must be an object');
   Object.keys(products).forEach(function (id) {
@@ -124,6 +125,9 @@ function validateConfig(raw) {
     }
     if (!Number.isInteger(entry.months) || entry.months <= 0) {
       throw fail('"products.' + id + '.months" must be a positive integer');
+    }
+    if (entry.seats !== undefined && !isSeatCount(entry.seats)) {
+      throw fail('"products.' + id + '.seats" must be a positive integer');
     }
   });
 
@@ -169,7 +173,7 @@ function providerForRegion(cfg, regionCode) {
   return routing.default;
 }
 
-// tierForProduct(cfg, providerProductId) -> { tier, months } | null. Null for
+// tierForProduct(cfg, providerProductId) -> { tier, months, seats? } | null. Null for
 // an unknown id so the caller can reject an unrecognized purchase rather than
 // mint an arbitrary license. Own-property check guards against prototype keys.
 // A PLACEHOLDER id (the owner's unfilled slot) also resolves to null: it is not
@@ -181,7 +185,9 @@ function tierForProduct(cfg, providerProductId) {
   if (isPlaceholderId(id)) return null;
   const entry = products[id];
   if (!isPlainObject(entry)) return null;
-  return { tier: entry.tier, months: entry.months };
+  const out = { tier: entry.tier, months: entry.months };
+  if (entry.seats !== undefined) out.seats = entry.seats;
+  return out;
 }
 
 // isPlaceholderId(id) -> true when the id is still an unfilled owner slot.

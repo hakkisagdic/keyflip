@@ -322,7 +322,7 @@ const VCS_SUBCOMMANDS = {
   route: new Set(['list', 'set', 'clear', 'arbitrage', 'explain']),
   cache: new Set(['status', 'purge']),
   swarm: new Set(['run', 'ping', 'drain', 'results', 'trust', 'untrust', 'trusted']),
-  license: new Set(['status', 'activate', 'deactivate']),
+  license: new Set(['status', 'trial', 'usage', 'activate', 'deactivate']),
   config: new Set(['list', 'get', 'set', 'unset']),
   versioning: new Set(['on', 'enable', 'off', 'disable']),
   pace: new Set(['hook', 'clear', 'note', 'run', 'install', 'uninstall', 'supervisor']),
@@ -960,7 +960,7 @@ function usage() {
   print(
     '                                 (needs KEYFLIP_BRAIN=1 + GEMINI_API_KEY; only PROPOSES — never runs anything on its own)',
   );
-  print('  keyflip license <status|activate <file>>   offline license (open-core; paid tiers)');
+  print('  keyflip license <status|trial|usage|activate <file>>   offline license (open-core; paid tiers)');
   print(
     '  keyflip agent <status [--json]|rehearse [--to <acct>] [--dry-run]|abort|ab>   Desktop switch agent control, rehearsal & A/B replay',
   );
@@ -4735,6 +4735,10 @@ function cmdLicense(ctx, rest) {
           expiry: s.expiry,
           valid: s.valid,
           reason: s.reason,
+          seats: s.seats,
+          daysLeft: s.daysLeft,
+          graceEndsAt: s.graceEndsAt,
+          trial: s.trial,
           features: feats,
           enforcement: enforced,
         });
@@ -4742,7 +4746,15 @@ function cmdLicense(ctx, rest) {
       }
       print(style.bold('plan: ') + lic.tier(ctx) + (s.valid ? '' : '  (' + s.reason + ')'));
       if (s.email) print('email:  ' + s.email);
-      if (s.expiry) print('expiry: ' + s.expiry);
+      if (s.seats) print('seats:  ' + s.seats);
+      if (s.expiry)
+        print(
+          'expiry: ' +
+            s.expiry +
+            (s.valid && s.daysLeft !== null ? '  (' + s.daysLeft + ' day' + (s.daysLeft === 1 ? '' : 's') + ' left)' : ''),
+        );
+      if (s.trial) print('trial:  the pro plan, once per machine; it ends at the expiry above');
+      if (s.graceEndsAt) print('grace:  paid features keep working until ' + s.graceEndsAt);
       print('features: ' + (feats.length ? feats.join(', ') : '(none — free)'));
       // Say whether the paywall is actually gating anything. A valid pro
       // license with enforcement off means "nothing is locked yet" — without
@@ -4774,9 +4786,42 @@ function cmdLicense(ctx, rest) {
           ' activated ' +
           r.tier +
           ' plan' +
+          (r.seats ? ' (' + r.seats + ' seat' + (r.seats === 1 ? '' : 's') + ')' : '') +
           (r.email ? ' for ' + r.email : '') +
           (r.expiry ? ' (expires ' + r.expiry + ')' : ''),
       );
+      return;
+    }
+    case 'trial': {
+      let r;
+      try {
+        r = lic.startTrial(ctx);
+      } catch (e) {
+        return fail(e.message);
+      }
+      if (JSON_MODE) {
+        jsonOut(r);
+        return;
+      }
+      print(style.ok('✅') + ' the ' + r.tier + ' plan is open for ' + lic.TRIAL_DAYS + ' days, until ' + r.expiry);
+      return;
+    }
+    case 'usage': {
+      const u = lic.valueSummary(ctx);
+      if (JSON_MODE) {
+        jsonOut(Object.assign({ enforcement: lic.enforcementEnabled() }, u));
+        return;
+      }
+      const row = function (label, key) {
+        print('  ' + label.padEnd(44) + String(u.thisMonth[key]).padStart(8) + String(u.total[key]).padStart(8));
+      };
+      print('What keyflip did here'.padEnd(46) + u.month.padStart(8) + 'all'.padStart(8));
+      row('left an account at its limit', 'limitSwitches');
+      row('used quota before it expired', 'earlySwitches');
+      row('moved the desktop app', 'desktopSwitches');
+      row('kept working through the API gateway', 'apiFailovers');
+      if (!lic.enforcementEnabled())
+        print(style.dim('  Nothing is counted while the paywall is off (KEYFLIP_LICENSING is not set).'));
       return;
     }
     case 'deactivate': {
@@ -4789,7 +4834,7 @@ function cmdLicense(ctx, rest) {
       return;
     }
     default:
-      return fail('usage: keyflip license <status|activate <file>|deactivate>');
+      return fail('usage: keyflip license <status|trial|usage|activate <file>|deactivate>');
   }
 }
 
@@ -22593,6 +22638,8 @@ async function dispatch(ctx, cmd, rest) {
   // its tier and blocks it with a clear upgrade message when the license is insufficient.
   try {
     _lic.requireForName(ctx, cmd);
+    const grace = _lic.graceNotice(ctx, cmd);
+    if (grace) process.stderr.write(grace + '\n');
   } catch (e) {
     if (e && e.code === 'LICENSE_REQUIRED') return fail(e.message);
     throw e;
@@ -22899,7 +22946,7 @@ async function dispatch(ctx, cmd, rest) {
             })
           : cmdSwarm(ctx, rest);
       case 'license':
-        return rest[0] === 'activate' || rest[0] === 'deactivate'
+        return rest[0] === 'activate' || rest[0] === 'deactivate' || rest[0] === 'trial'
           ? withLock(ctx, function () {
               return cmdLicense(ctx, rest);
             })

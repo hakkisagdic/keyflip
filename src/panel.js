@@ -21,6 +21,7 @@ import * as _surface from './surface.js';
 import * as _convindex from './convindex.js';
 import * as _pii from './pii.js';
 import * as _router from './router.js';
+import * as _license from './license.js';
 
 // Aggregate the dashboard state. FAST — reads the cached usage (no network fetch) and bounds
 // the session/keepsake lists. Never throws (a panel must not crash on partial data).
@@ -156,6 +157,9 @@ function buildState(ctx) {
       },
       { count: 0, bytes: 0 },
     ),
+    license: safe(function () {
+      return _license.enforcementEnabled() ? _license.status(ctx) : null;
+    }, null),
     sessions: recent,
     keepsakes: keepsakes,
     activity: safe(
@@ -285,6 +289,8 @@ function viewState(ctx, state) {
     sessions: (state.sessions || []).map(function (r) {
       return Object.assign({}, r, { cwd: t(r.cwd), preview: t(r.preview) });
     }),
+    // the license carries an address; the plan figure is all a page needs of it
+    license: undefined,
     kpis: buildKpis(state),
   });
 }
@@ -388,6 +394,25 @@ function buildKpis(s) {
       sub: Math.round((cache.bytes || 0) / 1024) + ' KB',
       tone: '',
     },
+  ].concat(planKpi(s.license));
+}
+// Only while the paywall is on: until then there is no plan to speak of.
+function planKpi(lic) {
+  if (!lic) return [];
+  const inForce = lic.valid || lic.graceEndsAt;
+  const sub = lic.graceEndsAt
+    ? 'expired; works until ' + lic.graceEndsAt.slice(0, 10)
+    : lic.trial
+      ? 'trial, ' + lic.daysLeft + ' days left'
+      : lic.valid
+        ? lic.expiry
+          ? 'until ' + lic.expiry.slice(0, 10)
+          : 'no expiry'
+        : lic.reason === 'expired'
+          ? 'the license expired'
+          : 'no license';
+  return [
+    { id: 'plan', label: 'Plan', value: inForce ? lic.tier : 'free', sub: sub, tone: lic.graceEndsAt ? 'hi' : '' },
   ];
 }
 

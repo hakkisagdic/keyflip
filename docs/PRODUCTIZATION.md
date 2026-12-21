@@ -33,6 +33,14 @@ keyflip's differentiators are privacy and locality. A phone-home license server 
   `tier` / `requireTier`.)
 - **Enforcement:** each paid command handler calls `license.requireTier(ctx, feature)` at the top;
   the same gate guards the corresponding MCP tools. Free users get a clear upgrade message, never a crash.
+- **Trial, grace, seats, value (FAB-3368; all inert while `KEYFLIP_LICENSING` is off):**
+  `keyflip license trial` opens the pro tier for 14 days, once per machine, from a local file. A genuine license
+  keeps its tier for 7 days after its expiry; `status` and a line on stderr say when that ends, then the machine
+  is free again. A license may state `seats` (signed; the issuer takes it from the product or the admin form):
+  a team pool then takes at most that many members. A client older than this field answers `bad-signature` to a
+  license with seats, so sell seats only once this version is out. `keyflip license usage` counts what the paid
+  features did (switches at a limit, quota used before its reset, desktop moves, API failovers) per month; it
+  names no amount of money, because keyflip measures none.
 
 ### Tiers (starting point — tune with data)
 
@@ -172,7 +180,6 @@ paid commands. *Deliverable: the product can distinguish free vs paid locally.* 
 ## 5. Open questions (decide before Phase 2)
 
 - Perpetual-with-updates vs subscription? (Subscription fits the MoR model + ongoing cost of features.)
-- Seat definition for Team (per-user vs per-machine).
-- Grace period + offline expiry behavior (recommend: warn, then soft-degrade to free on hard expiry).
+- Seat definition for Team (per-user vs per-machine). Built as: members of one team pool.
 - Piracy stance: accept that a determined user can patch an open-source binary; optimize for honest
   customers + convenience, not DRM. (The value is the hosted issuer + updates + support, not lock-in.)

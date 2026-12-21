@@ -13,6 +13,7 @@ import * as profiles from './profiles.js';
 import * as transfer from './transfer.js';
 import * as sync from './sync.js';
 import { atomicWrite, readJsonForWrite } from './fsutil.js';
+import { requireSeats } from './license.js';
 
 const POOL_FORMAT = 'keyflip-pool';
 const POOL_VERSION = 1;
@@ -342,6 +343,8 @@ function addMember(ctx, opts) {
   const kept = pool.members.filter(function (m) {
     return m.id !== id;
   }); // upsert
+  // a changed role is not a new seat
+  if (kept.length === pool.members.length) requireSeats(ctx, kept.length + 1);
   kept.push({ id: id, role: role });
   saveRaw(ctx, opts, { members: kept, accounts: pool.accounts });
   return kept

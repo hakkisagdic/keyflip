@@ -215,3 +215,20 @@ test('loadConfig: a missing file throws a clear BAD_ISSUER_CONFIG error', functi
     },
   );
 });
+
+test('a product may state seats; a bad count is refused, and an absent one stays absent', function () {
+  const base = cfgMod.loadConfig();
+  const withSeats = function (seats) {
+    return Object.assign({}, base, { products: { real_team: { tier: 'team', months: 12, seats: seats } } });
+  };
+  assert.deepStrictEqual(cfgMod.tierForProduct(cfgMod.validateConfig(withSeats(5)), 'real_team'), {
+    tier: 'team',
+    months: 12,
+    seats: 5,
+  });
+  [0, -3, 1.5, '5', null].forEach(function (bad) {
+    assert.throws(function () {
+      cfgMod.validateConfig(withSeats(bad));
+    }, /seats/);
+  });
+});

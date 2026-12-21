@@ -137,3 +137,16 @@ test('CLI reads the key from disk (not argv) and prints only the token', functio
   assert.strictEqual(v.valid, true);
   assert.strictEqual(v.email, 'cli@e.co');
 });
+
+test('seats: same bytes as the client, verified by it, and a bad count is never signed', function () {
+  const k = pinFreshKeys();
+  const fields = { tier: 'team', email: 'x@y.z', expiry: null, issued: '2026-01-01T00:00:00.000Z', seats: 5 };
+  assert.strictEqual(sign.canonicalPayload(fields), license.canonicalPayload(fields));
+  const v = license.verify(sign.signLicense(fields, k.priv), { now: NOW });
+  assert.deepStrictEqual([v.valid, v.seats], [true, 5]);
+  [0, -1, 2.5, '5', NaN].forEach(function (bad) {
+    assert.throws(function () {
+      sign.signLicense(Object.assign({}, fields, { seats: bad }), k.priv);
+    }, /seats must be a whole number/);
+  });
+});

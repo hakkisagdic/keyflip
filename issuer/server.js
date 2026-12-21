@@ -604,6 +604,7 @@ function createIssuer(deps) {
       issued: issuedAt,
       expiry: expiry,
     };
+    if (mapped && typeof mapped === 'object' && mapped.seats != null) payload.seats = mapped.seats;
 
     let token;
     try {

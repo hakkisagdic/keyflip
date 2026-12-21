@@ -135,6 +135,7 @@ class LicenseStore {
       issuedAt: issuedAt,
       expiry: months > 0 ? addMonths(issuedAt, months) : null,
       months: months,
+      seats: fields.seats == null ? null : fields.seats, // null = the license does not state a seat count
       source: fields.source || 'admin',
       orderId: fields.orderId || null,
       provider: fields.provider || null,
