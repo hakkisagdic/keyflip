@@ -15,6 +15,8 @@ const EXCEPTION_TYPES = [
   'reader-auth-error',
   'pool-expiring-unused',
   'pool-burning-fast',
+  'api-promo-expiring',
+  'api-purchased-dropped',
 ];
 const DESKTOP_PENDING_THRESHOLD_MS = 2 * 60 * 60 * 1000; // 2 hours
 // eslint-disable-next-line no-control-regex

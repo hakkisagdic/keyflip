@@ -175,6 +175,7 @@ keyflip quota [--json]        # unified quota table across Claude, Antigravity p
 keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   # record a UI or manual quota reading
 keyflip pools [--json]        # EVERY quota pool in one reading (Claude 5h/weekly/Fable, agy, Kiro, Codex, keysmith caps, Qoder, API credits): used first, then left, expiry, "will expire unused"
 keyflip pools record --source api --account A --pool P --unit usd --left 68.24 --expires ISO | --no-expiry   # a hand-read figure (exact cents)
+keyflip pools record --console <file|->   # take in Console credit readings (one JSON line per account)
 keyflip pools watch           # one agent pass: read all, keep history, raise/close the pool exceptions (the refresh daemon runs it hourly)
 keyflip exceptions [--open] [--json]   # exception log for agents (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
 keyflip agent [status|rehearse|abort|ab]   # inspect/rehearse/abort the journaled Desktop agent switch flow and run shadow decision A/B replay
@@ -1913,7 +1914,10 @@ keyflip's own agent runs the pass: the refresh daemon (`com.keyflip.refresh`, ev
 watch at most once an hour, appends a line to `pools-history.jsonl` and raises (or closes) three exceptions in
 `keyflip exceptions` and in the notify channel: `pool-expiring-unused` (ends within 48 h with more than 30 %
 unused), `pool-burning-fast` (a weekly pool above 80 % used before 60 % of its week has passed) and
-`reader-auth-error` (a reader cannot sign in). `KEYFLIP_POOLS_WATCH=off` stops the hourly pass.
+`reader-auth-error` (a reader cannot sign in). A Console credit reading taken in with `keyflip pools record --console`
+adds two more: `api-promo-expiring` (a promo with any amount left within 72 h) and `api-purchased-dropped` (the
+purchased balance fell between two readings); the generic 48 h/30 % rule never fires for a Console promo.
+`KEYFLIP_POOLS_WATCH=off` stops the hourly pass.
 Qoder is read by `scripts/readers/qoder_usage.py` (drives the interactive qodercli, sends no prompt).
 
 Codex rows come from the reading `keyflip quota` (and the daemon) keep in `tool-usage.json`: the account's own
