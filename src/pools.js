@@ -33,6 +33,7 @@ import * as _config from './config.js';
 import * as _lock from './lock.js';
 import * as _notify from './notify.js';
 import * as _ledger from './ledger.js';
+import * as _poolnotes from './poolnotes.js';
 import { atomicWrite, sortKeys } from './fsutil.js';
 
 // under its own folder: a *.json file next to the account files would be read as a saved account
@@ -118,6 +119,7 @@ function makePool(f, nowMs) {
     if (total === null && used !== null && left !== null) total = round2(used + left);
   }
   const usedPct = unit === 'pct' ? used : used !== null && total ? pctOf(used, total) : null;
+  if (f.state === 'ended') left = null; // a cap that ended has nothing left to spend, whatever was unused
   const resetsAt = isoOrNull(f.resetsAt);
   const expiresAt = isoOrNull(f.expiresAt);
   const asOf = isoOrNull(f.asOf);
@@ -164,7 +166,7 @@ function makePool(f, nowMs) {
   // A 5-hour window renews all the time and is never flagged.
   const endMs = Date.parse(expiresAt || resetsAt || '');
   p.endsAt = Number.isFinite(endMs) ? new Date(endMs).toISOString() : null;
-  p.unusedPct = usedPct === null ? null : round2(100 - usedPct);
+  p.unusedPct = usedPct === null || state === 'ended' ? null : round2(100 - usedPct);
   p.willExpireUnused =
     !p.noExpiry &&
     state !== 'unknown' &&
@@ -562,6 +564,18 @@ function readJsonlSpend(dir, sinceMinMs) {
   return out;
 }
 
+// Sources switched off in keysmith's own config (adapters is a map by id, or a list with ids).
+function keysmithDisabled(cfg) {
+  const a = cfg.adapters;
+  const off = Object.create(null);
+  if (!a || typeof a !== 'object') return off;
+  Object.keys(a).forEach(function (k) {
+    const src = a[k];
+    if (isObj(src) && src.disabled === true) off[Array.isArray(a) ? String(src.id) : k] = true;
+  });
+  return off;
+}
+
 // keysmith: the spend caps the owner set (Console API key, failover, TokenRouter, DeepSeek, ...) measured against the
 // gateway's own usage log, plus request/cost counters for the adapters that have no cap.
 async function readKeysmith(ctx, nowMs, deps) {
@@ -583,12 +597,18 @@ async function readKeysmith(ctx, nowMs, deps) {
       });
     }
   });
+  const disabled = keysmithDisabled(cfg);
   const earliest = Math.min.apply(null, caps.map((c) => c.since).concat([monthStart, nowMs - WEEK_MS]));
   const rows = readJsonlSpend(keysmithDir(ctx, deps), earliest);
   const out = [];
   const gw = await gatewayCap(ctx, deps);
   caps.forEach(function (c) {
-    let used = rows.filter((r) => r.adapter === c.adapter && r.ts >= c.since).reduce((s, r) => s + r.usd, 0);
+    const expiresAt = c.until ? c.until + (String(c.until).length <= 10 ? 'T00:00:00Z' : '') : null;
+    const untilMs = Date.parse(expiresAt || '');
+    const windowEnded = Number.isFinite(untilMs) && untilMs <= nowMs;
+    // what ran after the window belongs to no cap
+    const inWindow = (r) => r.adapter === c.adapter && r.ts >= c.since && !(windowEnded && r.ts >= untilMs);
+    let used = rows.filter(inWindow).reduce((s, r) => s + r.usd, 0);
     const fromGateway = !!(gw && gw.adapter === c.adapter);
     if (fromGateway) used = gw.spent;
     const lastTs = rows.filter((r) => r.adapter === c.adapter).reduce((m, r) => Math.max(m, r.ts), 0);
@@ -602,7 +622,14 @@ async function readKeysmith(ctx, nowMs, deps) {
           unit: 'usd',
           used: round2(used),
           total: numOr(c.usd, null),
-          expiresAt: c.until ? c.until + (String(c.until).length <= 10 ? 'T00:00:00Z' : '') : null,
+          expiresAt: expiresAt,
+          state: windowEnded || disabled[c.adapter] ? 'ended' : undefined,
+          reason: [
+            windowEnded ? 'its window ended ' + new Date(untilMs).toISOString().slice(0, 10) : '',
+            disabled[c.adapter] ? 'the source is disabled in keysmith' : '',
+          ]
+            .filter(Boolean)
+            .join('; '),
           asOf: lastTs ? new Date(lastTs).toISOString() : new Date(nowMs).toISOString(),
           staleAfterS: 365 * 86400,
           note:
@@ -1184,8 +1211,18 @@ function recordConsole(ctx, text, deps) {
   return { applied: applied, skipped: skipped, invalid: invalid };
 }
 
+// Console API accounts keyflip knows of (`keyflip api`) that no recorded reading covers: named, never silently absent.
+async function readApiAccounts(ctx, nowMs) {
+  return _poolnotes.apiAccountRows(ctx, readRecords(ctx)).map((f) => makePool(f, nowMs));
+}
+
 async function readRecorded(ctx, nowMs) {
-  return readRecords(ctx).map(function (r) {
+  const records = readRecords(ctx);
+  const failed = Object.create(null); // Console accounts whose newest reading failed: their older figures say so
+  records.forEach(function (r) {
+    if (r.source === 'console' && r.pool === 'reader' && r.readError !== undefined) failed[r.account] = r;
+  });
+  return records.map(function (r) {
     if (r.source === 'console' && r.readError !== undefined && r.pool === 'reader') {
       const state = r.needsSignIn || authish(r.readError) ? 'auth-error' : 'unknown';
       return makePool(
@@ -1239,6 +1276,10 @@ async function readRecorded(ctx, nowMs) {
         grantedAt: r.grantedAt,
         previousLeft: r.previousLeft,
         label: label,
+        reason:
+          r.source === 'console' && failed[r.account]
+            ? 'unread since ' + failed[r.account].readErrorAt + ': ' + failed[r.account].readError
+            : undefined,
         staleAfterS: DAY_MS / 1000, // a hand reading older than a day is shown as stale, with its age
         note: r.note,
       },
@@ -2265,7 +2306,7 @@ const CLOCK_SLACK_MS = 60 * 1000;
 const OVERLAP_MS = 10 * 60 * 1000; // no two readings that overlap start further apart than this
 // Local readers are cheap and reflect a hand-recorded figure immediately; they are never replayed stale.
 // commandcode manages its own 10-minute cache in pools/commandcode-usage.json.
-const ALWAYS_READ = { recorded: true, codex: true, kiro: true, keysmith: true, commandcode: true };
+const ALWAYS_READ = { recorded: true, api: true, codex: true, kiro: true, keysmith: true, commandcode: true };
 
 function lastPath(ctx, source) {
   return POOL_SOURCE_RE.test(source) ? path.join(ctx.configDir, LAST_DIR, source + '.json') : null;
@@ -2472,6 +2513,7 @@ const READERS = {
   kaggle: readKaggle,
   commandcode: readCommandCode,
   recorded: (ctx, nowMs) => readRecorded(ctx, nowMs),
+  api: (ctx, nowMs) => readApiAccounts(ctx, nowMs),
 };
 
 async function readPools(ctx, deps) {
@@ -2590,6 +2632,8 @@ async function readPools(ctx, deps) {
     });
   _odometer.annotate(ctx, pools);
   annotatePace(ctx, pools, nowMs);
+  _poolnotes.explainUnread(pools);
+  _poolnotes.annotateAllocation(ctx, pools, (text) => scrubUsableText(text, ctx, 200));
   const expiring = pools
     .filter((p) => p.willExpireUnused)
     .sort((a, b) => Date.parse(a.endsAt) - Date.parse(b.endsAt))
@@ -2767,9 +2811,7 @@ async function alarmBurnRisk(ctx, snap, deps) {
 }
 
 // ---------------------------------------------------------------------------------------------------- usable
-const KNOWN_POOL_SOURCES = Object.keys(READERS)
-  .filter((k) => k !== 'recorded')
-  .concat(['api']);
+const KNOWN_POOL_SOURCES = Object.keys(READERS).filter((k) => k !== 'recorded');
 
 function usageError(msg) {
   const err = new Error(msg);
@@ -3306,7 +3348,7 @@ function renderText(snap, ctx) {
   snap.pools.forEach(function (p) {
     let when = '';
     if (p.noExpiry) when = ', no expiry';
-    else if (p.expiresAt) when = ', expires ' + fmtDate(p.expiresAt);
+    else if (p.expiresAt) when = (p.state === 'ended' ? ', window end ' : ', expires ') + fmtDate(p.expiresAt);
     else if (p.resetsAt) when = ', resets ' + fmtDate(p.resetsAt);
     const flag =
       (p.willExpireUnused ? '  [will expire unused]' : '') + (p.pace && p.pace.burnRisk ? '  [burn risk]' : '');
@@ -3346,7 +3388,12 @@ function renderText(snap, ctx) {
         flag +
         blockedTag +
         parkedTag +
-        (p.note && p.kind !== 'window' ? '  - ' + p.note : ''),
+        // describe() already gives the reason of a row without figures
+        (p.reason && !p.parked && p.state !== 'live' && (p.used !== null || p.left !== null)
+          ? '  - ' + p.reason
+          : '') +
+        (p.note && p.kind !== 'window' ? '  - ' + p.note : '') +
+        (p.allocation ? '  [for: ' + p.allocation + ']' : ''),
     );
   });
   if (snap.willExpireUnused.length) {
@@ -3961,7 +4008,7 @@ const mcpTools = [
     name: 'keyflip_pools',
     title: 'Every quota pool on the machine',
     description:
-      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, Command Code monthly credits and weekly/five-hour windows, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Each weekly or monthly row also carries pace {elapsedPct, projectedUsePct, projectedUnusedPct, burnRisk} and "burnRisk" lists the rows on course to reset unused, soonest reset first; Kaggle GPU/TPU weekly hours appear when pools.kaggleCommand is set. Measures only; never stops or throttles anything.',
+      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, Command Code monthly credits and weekly/five-hour windows, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). A keysmith cap whose window is over or whose source is disabled has state "ended" (nothing left to spend); a row that could not be read carries "reason"; "allocation" says what the owner set the pool aside for (config pools.notes). USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Each weekly or monthly row also carries pace {elapsedPct, projectedUsePct, projectedUnusedPct, burnRisk} and "burnRisk" lists the rows on course to reset unused, soonest reset first; Kaggle GPU/TPU weekly hours appear when pools.kaggleCommand is set. Measures only; never stops or throttles anything.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {

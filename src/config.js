@@ -993,6 +993,11 @@ SCHEMA['pools.kaggleCommand'] = {
   default: [],
   help: 'argv that prints the weekly Kaggle GPU/TPU quota as one JSON line (ship: ["python3", "<keyflip>/scripts/kaggle-quota.py"]); empty = no Kaggle rows in `keyflip pools`.',
 };
+SCHEMA['pools.notes'] = {
+  type: 'stringArray',
+  default: [],
+  help: 'What each pool is set aside for, shown on its rows in `keyflip pools`: a JSON array of "<source>[:<account>[:<pool>]]=<text>" (the most exact entry wins), e.g. ["kiro=coding","console:acct-a=evaluation runs"].',
+};
 SCHEMA['pools.paceMinElapsed'] = {
   type: 'float',
   default: 0.25,

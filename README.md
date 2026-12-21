@@ -176,6 +176,7 @@ keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --s
 keyflip pools [--json]        # EVERY quota pool in one reading (Claude 5h/weekly/Fable, agy, Kiro, Codex, Command Code, keysmith caps, Qoder, API credits): used first, then left, expiry, "will expire unused"
 keyflip pools record --source api --account A --pool P --unit usd --left 68.24 --expires ISO | --no-expiry   # a hand-read figure (exact cents)
 keyflip pools record --console <file|->   # take in Console credit readings (one JSON line per account)
+keyflip config set pools.notes '["kiro=coding"]'   # what each pool is set aside for, shown on its rows (<source>[:<account>[:<pool>]]=<text>)
 keyflip pools usable <source>[:<account>] [--json]   # answer from saved readings whether a pool can take a job now (exit 0 usable/unknown, exit 1 blocked, no readers/network)
 keyflip pools watch           # one agent pass: read all, keep history, raise/close the pool exceptions (the refresh daemon runs it hourly)
 keyflip exceptions [--open] [--json]   # exception log for agents (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
