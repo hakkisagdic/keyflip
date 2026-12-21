@@ -20227,7 +20227,10 @@ async function cmdChatGPT(ctx, rest) {
   if (sub === 'switch' || sub === 'use') {
     if (!positional[0])
       return fail('usage: keyflip chatgpt switch <name|number|email> [--dry-run] [--force] [--no-verify]');
-    const r = _codex.switchTo(ctx, positional[0], { dryRun: dryRun, force: force, noVerify: noVerify });
+    const swOpts = { dryRun: dryRun, force: force, noVerify: noVerify };
+    if (ctx && ctx.fetch) swOpts.fetch = ctx.fetch;
+    if (ctx && Array.isArray(ctx.running)) swOpts.running = ctx.running;
+    const r = await _codex.switchTo(ctx, positional[0], swOpts);
     if (r.dryRun) {
       print(style.bold('ChatGPT/Codex switch plan (dry run — nothing was written)'));
       print(
@@ -20259,7 +20262,16 @@ async function cmdChatGPT(ctx, rest) {
     print(style.ok('✓') + ' switched ChatGPT/Codex to ' + style.bold(r.slug) + (r.email ? ' (' + r.email + ')' : ''));
     if (r.capturedOutgoing) print('  ' + style.dim('saved the outgoing login as ') + style.bold(r.capturedOutgoing));
     if (r.backup) print('  ' + style.dim('previous auth.json backed up to ' + r.backup));
-    if (!r.verified) print('  ' + style.warn('⚠') + ' identity check skipped (--no-verify).');
+    if (r.verified === 'refresh')
+      print('  ' + style.dim('verified via token refresh; restart ChatGPT/Codex to pick it up.'));
+    else if (r.verified === 'file-only')
+      print(
+        '  ' +
+          style.dim(
+            'API-key login written and read back (file-only, no refresh token); restart ChatGPT/Codex to pick it up.',
+          ),
+      );
+    else if (!r.verified) print('  ' + style.warn('⚠') + ' verification skipped (--no-verify).');
     else print('  ' + style.dim('read back and verified; restart ChatGPT/Codex to pick it up.'));
     if (r.expiresAt && new Date(r.expiresAt).getTime() <= Date.now())
       print(

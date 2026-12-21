@@ -34,7 +34,11 @@ const CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const REFRESH_THRESHOLD_MS = DAY_MS; // refresh when < 24h of access token left
 const STALE_AGE_DAYS = 8;
+const REFRESH_TIMEOUT_MS = 10 * 1000;
 const PROCESS_NAMES = ['ChatGPT', 'Codex', 'codex', 'codex-cli'];
+const MIN_SECRET_LEN = 8;
+const MIN_SECRET_PIECE_LEN = 12;
+const PERCENT_ESCAPE_RE = /%[0-9a-fA-F]{2}/g;
 
 function err(message, code) {
   const e = /** @type {any} */ (new Error(message));
@@ -136,37 +140,56 @@ function identityFromAuth(auth) {
   const acAuth = access['https://api.openai.com/auth'] || {};
   const exp = Number(access.exp) || Number(id.exp) || 0;
   return {
-    email: normalizeEmail(id.email),
-    name: safeStr(id.name),
-    accountId: safeStr(tokens.account_id) || safeStr(acAuth.chatgpt_account_id) || safeStr(idAuth.chatgpt_account_id),
-    plan: safeStr(acAuth.chatgpt_plan_type) || safeStr(idAuth.chatgpt_plan_type),
-    userId: safeStr(acAuth.chatgpt_user_id) || safeStr(idAuth.chatgpt_user_id),
-    authMode: safeStr(auth.auth_mode),
+    email: normalizeEmail(safeSecretFreeStr(id.email, auth, 320)),
+    name: safeSecretFreeStr(id.name, auth),
+    accountId:
+      safeSecretFreeStr(tokens.account_id, auth) ||
+      safeSecretFreeStr(acAuth.chatgpt_account_id, auth) ||
+      safeSecretFreeStr(idAuth.chatgpt_account_id, auth),
+    plan: safeSecretFreeStr(acAuth.chatgpt_plan_type, auth) || safeSecretFreeStr(idAuth.chatgpt_plan_type, auth),
+    userId: safeSecretFreeStr(acAuth.chatgpt_user_id, auth) || safeSecretFreeStr(idAuth.chatgpt_user_id, auth),
+    authMode: safeSecretFreeStr(auth.auth_mode, auth),
     expiresAt: exp ? new Date(exp * 1000).toISOString() : null,
     hasRefreshToken: typeof tokens.refresh_token === 'string' && !!tokens.refresh_token,
     hasApiKey: typeof auth.OPENAI_API_KEY === 'string' && !!auth.OPENAI_API_KEY,
   };
 }
 
-// Read auth.json without ever throwing at the caller. `raw` stays in-process.
+// Read auth.json without ever throwing at the caller. `raw`/`rawBytes` stay in-process.
 function readAuthFile(file) {
-  let raw;
+  let rawBytes;
   try {
-    raw = fs.readFileSync(file, 'utf8');
+    rawBytes = fs.readFileSync(file);
   } catch (e) {
-    if (e && e.code === 'ENOENT') return { present: false, raw: null, auth: null, identity: null, error: null };
-    return { present: false, raw: null, auth: null, identity: null, error: e.message };
+    if (e && e.code === 'ENOENT')
+      return { present: false, raw: null, rawBytes: null, auth: null, identity: null, error: null };
+    return { present: false, raw: null, rawBytes: null, auth: null, identity: null, error: e.message };
   }
+  const raw = rawBytes.toString('utf8');
   let auth;
   try {
     auth = JSON.parse(raw);
   } catch (e) {
-    return { present: true, raw: raw, auth: null, identity: null, error: 'auth.json is not valid JSON' };
+    return {
+      present: true,
+      raw: raw,
+      rawBytes: rawBytes,
+      auth: null,
+      identity: null,
+      error: 'auth.json is not valid JSON',
+    };
   }
   if (!auth || typeof auth !== 'object' || Array.isArray(auth)) {
-    return { present: true, raw: raw, auth: null, identity: null, error: 'auth.json is not a JSON object' };
+    return {
+      present: true,
+      raw: raw,
+      rawBytes: rawBytes,
+      auth: null,
+      identity: null,
+      error: 'auth.json is not a JSON object',
+    };
   }
-  return { present: true, raw: raw, auth: auth, identity: identityFromAuth(auth), error: null };
+  return { present: true, raw: raw, rawBytes: rawBytes, auth: auth, identity: identityFromAuth(auth), error: null };
 }
 
 function readMeta(ctx, slug) {
@@ -181,7 +204,8 @@ function readMeta(ctx, slug) {
 // ---- process detection -------------------------------------------------------------------
 
 // ChatGPT.app and the Codex CLI both own the file; either can rewrite it on exit.
-function runningProcesses(ctx, deps) {
+function runningProcesses(ctx, opts) {
+  const deps = depsOf(opts);
   if (deps.running) return deps.running.slice();
   const platform = (ctx && ctx.platform) || process.platform;
   const found = [];
@@ -220,6 +244,195 @@ function needsRefresh(auth, opts) {
   };
 }
 
+function normalizePercentEscapes(s) {
+  return s.replace(PERCENT_ESCAPE_RE, function (m) {
+    return m.toUpperCase();
+  });
+}
+
+function secretStrings(auth) {
+  const seen = new Set();
+  if (!auth || typeof auth !== 'object') return [];
+  const add = function (v) {
+    if (typeof v !== 'string') return;
+    if (v.trim().length < MIN_SECRET_LEN) return;
+    seen.add(v);
+    try {
+      const enc = encodeURIComponent(v);
+      if (enc && enc !== v) seen.add(enc);
+    } catch {
+      /* malformed surrogate */
+    }
+    try {
+      const formEnc = new URLSearchParams([['x', v]]).toString().slice(2);
+      if (formEnc && formEnc !== v) seen.add(formEnc);
+    } catch {
+      /* ignore */
+    }
+  };
+  add(auth.OPENAI_API_KEY);
+  const t = auth.tokens && typeof auth.tokens === 'object' ? auth.tokens : null;
+  if (t) {
+    add(t.refresh_token);
+    add(t.access_token);
+    add(t.id_token);
+  }
+  return Array.from(seen).sort(function (a, b) {
+    return b.length - a.length;
+  });
+}
+
+function buildSecretMatcher(auth) {
+  const secrets = secretStrings(auth);
+  if (!secrets.length) return null;
+  const shortSet = new Set();
+  const windows = new Set();
+  for (let i = 0; i < secrets.length; i++) {
+    const w = normalizePercentEscapes(secrets[i]);
+    if (w.length < MIN_SECRET_PIECE_LEN) {
+      shortSet.add(w);
+    } else {
+      for (let j = 0; j <= w.length - MIN_SECRET_PIECE_LEN; j++) {
+        windows.add(w.slice(j, j + MIN_SECRET_PIECE_LEN));
+      }
+    }
+  }
+  return { shortWritings: Array.from(shortSet), windows: windows };
+}
+
+function markSpan(marked, start, end, posMap) {
+  const from = posMap ? posMap[start] : start;
+  const to = posMap ? posMap[end - 1] : end - 1;
+  for (let k = from; k <= to; k++) marked[k] = 1;
+}
+
+function markMatchesInNormalized(norm, matcher, marked, posMap) {
+  for (let i = 0; i < matcher.shortWritings.length; i++) {
+    const w = matcher.shortWritings[i];
+    let pos = 0;
+    while (pos <= norm.length - w.length) {
+      const idx = norm.indexOf(w, pos);
+      if (idx === -1) break;
+      markSpan(marked, idx, idx + w.length, posMap);
+      pos = idx + 1;
+    }
+  }
+  if (matcher.windows.size && norm.length >= MIN_SECRET_PIECE_LEN) {
+    for (let i = 0; i <= norm.length - MIN_SECRET_PIECE_LEN; i++) {
+      if (matcher.windows.has(norm.slice(i, i + MIN_SECRET_PIECE_LEN))) {
+        markSpan(marked, i, i + MIN_SECRET_PIECE_LEN, posMap);
+      }
+    }
+  }
+}
+
+function stripSecrets(text, auth) {
+  const s = String(text || '');
+  if (!s) return s;
+  const matcher = buildSecretMatcher(auth);
+  if (!matcher) return s;
+  const marked = new Uint8Array(s.length);
+
+  markMatchesInNormalized(normalizePercentEscapes(s), matcher, marked, null);
+
+  let hasCtrl = false;
+  const noCtrlChars = [];
+  const posMap = [];
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      hasCtrl = true;
+    } else {
+      noCtrlChars.push(s[i]);
+      posMap.push(i);
+    }
+  }
+  if (hasCtrl && noCtrlChars.length >= MIN_SECRET_LEN) {
+    markMatchesInNormalized(normalizePercentEscapes(noCtrlChars.join('')), matcher, marked, posMap);
+  }
+
+  let anyMarked = false;
+  for (let i = 0; i < marked.length; i++) {
+    if (marked[i]) {
+      anyMarked = true;
+      break;
+    }
+  }
+  if (!anyMarked) return s;
+
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (marked[i]) {
+      out += '[redacted]';
+      while (i < s.length && marked[i]) i++;
+    } else {
+      const start = i;
+      while (i < s.length && !marked[i]) i++;
+      out += s.slice(start, i);
+    }
+  }
+  return out;
+}
+
+function safeSecretFreeStr(v, auth, max) {
+  if (typeof v !== 'string') return null;
+  const cleaned = stripSecrets(v, auth).replace(CTRL, '').trim();
+  if (!cleaned) return null;
+  return stripSecrets(cleaned, auth).slice(0, max || 200);
+}
+
+function rawErrorText(e) {
+  if (e && typeof e.message === 'string') return e.message;
+  if (typeof e === 'string') return e;
+  if (e == null || (typeof e === 'object' && e.toString === Object.prototype.toString)) return '';
+  try {
+    return String(e);
+  } catch {
+    return '';
+  }
+}
+
+function extractRefreshError(payload, auth) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { combined: '', detail: '' };
+  }
+  let rawCode = '';
+  let rawMessage = '';
+  let code = '';
+  let message = '';
+  const e = payload.error;
+  if (typeof e === 'string') {
+    rawCode = e;
+    code = safeSecretFreeStr(e, auth, 200) || '';
+  } else if (e && typeof e === 'object' && !Array.isArray(e)) {
+    rawCode =
+      typeof e.code === 'string' && e.code.trim() ? e.code : typeof e.type === 'string' && e.type.trim() ? e.type : '';
+    if (rawCode) code = safeSecretFreeStr(rawCode, auth, 200) || '';
+    if (typeof e.message === 'string') {
+      rawMessage = e.message;
+      message = safeSecretFreeStr(e.message, auth, 400) || '';
+    }
+  }
+  const rawDesc = typeof payload.error_description === 'string' ? payload.error_description : '';
+  const desc = rawDesc ? safeSecretFreeStr(rawDesc, auth, 400) || '' : '';
+  if (!message && desc) {
+    message = desc;
+  } else if (message && desc && desc !== message) {
+    message = message + '; ' + desc;
+  }
+  const parts = [];
+  if (code) parts.push(code);
+  if (message && message !== code) parts.push(message);
+  const detail = safeSecretFreeStr(parts.join(': '), auth, 200) || '';
+  const rawParts = [];
+  if (rawCode) rawParts.push(rawCode);
+  if (rawMessage) rawParts.push(rawMessage);
+  if (rawDesc) rawParts.push(rawDesc);
+  const combined = rawParts.join(' ').toLowerCase();
+  return { combined: combined, detail: detail };
+}
+
 // POST the refresh_token grant and write the merged auth.json (0600).
 // Returns the public outcome only; the caller gets the previous refresh token in
 // `previousRefreshToken` solely to propagate the same lineage to captures.
@@ -237,38 +450,88 @@ async function refreshAuth(opts) {
   }
   const fetchFn = opts.fetch || globalThis.fetch;
   if (typeof fetchFn !== 'function') throw err('cannot refresh: no fetch available', 'CODEX_NO_FETCH');
+  const timeoutMs = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : REFRESH_TIMEOUT_MS;
   const body = new URLSearchParams({
     grant_type: 'refresh_token',
     refresh_token: tokens.refresh_token,
     client_id: CLIENT_ID,
   });
-  let resp;
-  try {
-    resp = await fetchFn(TOKEN_URL, {
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  let timedOut = false;
+  const timeoutPromise = new Promise(function (_, reject) {
+    timer = setTimeout(function () {
+      timedOut = true;
+      if (ac) ac.abort();
+      const te = err('token refresh timed out', 'CODEX_REFRESH_TRANSIENT');
+      te.timedOut = true;
+      te.transient = true;
+      te.refused = false;
+      te.httpStatus = null;
+      reject(te);
+    }, timeoutMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  const fetchPromise = Promise.resolve().then(async function () {
+    const r = await fetchFn(TOKEN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body: body.toString(),
+      signal: ac ? ac.signal : undefined,
     });
-  } catch (e) {
-    throw err('token refresh request failed: ' + (e && e.message ? e.message : String(e)), 'CODEX_REFRESH');
-  }
+    let payload;
+    try {
+      payload = await r.json();
+    } catch {
+      payload = null;
+    }
+    return { resp: r, payload: payload };
+  });
+  fetchPromise.catch(function () {
+    /* prevent unhandled rejection when timeout wins the race */
+  });
+  let resp;
   let payload;
   try {
-    payload = await resp.json();
+    const res = await Promise.race([fetchPromise, timeoutPromise]);
+    resp = res.resp;
+    payload = res.payload;
   } catch (e) {
-    payload = null;
+    if (timedOut || (e && e.timedOut)) {
+      const te = err('token refresh timed out', 'CODEX_REFRESH_TRANSIENT');
+      te.timedOut = true;
+      te.transient = true;
+      te.refused = false;
+      te.httpStatus = null;
+      throw te;
+    }
+    const msg = safeSecretFreeStr(rawErrorText(e), auth, 200) || 'network error';
+    const ne = err('token refresh request failed: ' + msg, 'CODEX_REFRESH_TRANSIENT');
+    ne.transient = true;
+    ne.refused = false;
+    ne.httpStatus = null;
+    throw ne;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  if (!resp.ok || !payload || typeof payload.access_token !== 'string' || !payload.access_token) {
-    const detail =
-      payload && (payload.error || payload.error_description)
-        ? ': ' +
-          safeStr(
-            String(payload.error || '') +
-              (payload.error_description ? (payload.error ? ': ' : '') + String(payload.error_description) : ''),
-            200,
-          )
-        : '';
-    throw err('token refresh rejected (HTTP ' + resp.status + ')' + detail, 'CODEX_REFRESH');
+  const httpStatus = resp && typeof resp.status === 'number' ? resp.status : 0;
+  if (!resp || !resp.ok || !payload || typeof payload.access_token !== 'string' || !payload.access_token) {
+    const errInfo = extractRefreshError(payload, auth);
+    const isRefusedPayload =
+      /invalid_grant|revoked|reused|refresh_token_reused|token_revoked|invalid_token|expired_token/.test(
+        errInfo.combined,
+      );
+    const isRefused =
+      httpStatus === 400 || httpStatus === 401 || (httpStatus >= 400 && httpStatus < 500 && isRefusedPayload);
+    const detail = errInfo.detail ? ': ' + errInfo.detail : '';
+    const ex = err(
+      'token refresh rejected (HTTP ' + httpStatus + ')' + detail,
+      isRefused ? 'CODEX_REFRESH_REFUSED' : 'CODEX_REFRESH_TRANSIENT',
+    );
+    ex.httpStatus = httpStatus;
+    ex.refused = isRefused;
+    ex.transient = !isRefused;
+    throw ex;
   }
   const merged = Object.assign({}, auth, {
     tokens: Object.assign({}, tokens, {
@@ -317,7 +580,8 @@ async function refreshLive(ctx, opts) {
   if (running.length) {
     return { ok: false, skipped: 'running', path: file, running: running };
   }
-  const r = await refreshAuth({ authPath: file, auth: live.auth, fetch: deps.fetch, now: nowIso(deps) });
+  const at = nowIso(deps);
+  const r = await refreshAuth({ authPath: file, auth: live.auth, fetch: deps.fetch, now: at });
   const updatedCaptures = [];
   const oldToken = r.previousRefreshToken;
   listCaptureSlugs(ctx).forEach(function (slug) {
@@ -328,19 +592,23 @@ async function refreshLive(ctx, opts) {
       atomicWrite(path.join(accountDir(ctx, slug), 'auth.json'), JSON.stringify(r.auth, null, 2), 0o600);
       const prev = readMeta(ctx, slug) || {};
       const id = identityFromAuth(r.auth);
-      writeJsonStable(path.join(accountDir(ctx, slug), 'meta.json'), {
-        schemaVersion: 1,
-        tool: SURFACE,
-        slug: slug,
-        email: prev.email || (id && id.email) || '',
-        accountId: prev.accountId || (id && id.accountId) || null,
-        plan: prev.plan || (id && id.plan) || null,
-        authMode: (id && id.authMode) || prev.authMode || null,
-        capturedAt: nowIso(deps),
-        updatedAt: nowIso(deps),
-        expiresAt: id ? id.expiresAt : null,
-        source: prev.source || 'live',
-      });
+      writeJsonStable(
+        path.join(accountDir(ctx, slug), 'meta.json'),
+        {
+          schemaVersion: 1,
+          tool: SURFACE,
+          slug: slug,
+          email: prev.email || (id && id.email) || '',
+          accountId: prev.accountId || (id && id.accountId) || null,
+          plan: prev.plan || (id && id.plan) || null,
+          authMode: (id && id.authMode) || prev.authMode || null,
+          capturedAt: at,
+          updatedAt: at,
+          expiresAt: id ? id.expiresAt : null,
+          source: prev.source || 'live',
+        },
+        0o600,
+      );
       updatedCaptures.push(slug);
     } catch (e) {
       /* a read-only or half-written capture must not undo a good live refresh */
@@ -458,6 +726,9 @@ function captureInfo(ctx, slug, opts) {
     usable: !!(stored.auth && (id.hasApiKey || id.hasRefreshToken || id.expiresAt)),
     needsRefresh: due.needs,
     refreshReason: due.reason,
+    refused: meta.refused === true,
+    refusedAt: meta.refused === true ? meta.refusedAt || null : null,
+    refusedReason: meta.refused === true ? meta.refusedReason || null : null,
     bytes: stored.raw ? Buffer.byteLength(stored.raw) : 0,
   };
 }
@@ -567,7 +838,7 @@ function capture(ctx, opts) {
   }
   // The stored bytes are the live file, so its accountId wins. opts.accountId
   // fills in when the file itself carries none (switchTo passes the live one).
-  const accountId = id.accountId || safeStr(opts.accountId) || null;
+  const accountId = id.accountId || safeSecretFreeStr(opts.accountId, live.auth) || null;
   const slug = slugFor(ctx, opts.name, email, accountId);
   const dir = accountDir(ctx, slug);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -683,7 +954,7 @@ function backupLiveAuth(ctx, live, deps) {
     name = base + '.' + n + '.json';
     dest = path.join(dir, name);
   }
-  atomicWrite(dest, live.raw, 0o600);
+  atomicWrite(dest, live.rawBytes || live.raw, 0o600);
   pruneAuthBackups(ctx);
   return dest;
 }
@@ -798,7 +1069,96 @@ function restoreBackup(ctx, ref, opts) {
   };
 }
 
-function switchTo(ctx, target, opts) {
+function restoreHint(backup) {
+  if (backup) {
+    return ' (restore backup with `keyflip chatgpt backups restore ' + path.basename(backup) + '`)';
+  }
+  return ' (see `keyflip chatgpt backups restore`)';
+}
+
+function rollbackLive(file, live) {
+  try {
+    if (live && live.present && live.rawBytes !== null) {
+      atomicWrite(file, live.rawBytes, 0o600);
+    } else {
+      fs.rmSync(file, { force: true });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function rollbackSummary(live, rolledBack) {
+  if (live && live.present) {
+    return rolledBack
+      ? 'Previous live login was restored.'
+      : 'Could not restore previous live auth.json automatically.';
+  }
+  return rolledBack
+    ? 'Live auth.json was removed to restore the previous signed-out state.'
+    : 'Could not remove live auth.json automatically.';
+}
+
+function markCaptureRefused(ctx, slug, stored, cause, deps) {
+  const prev = readMeta(ctx, slug) || {};
+  const id = stored.identity || {};
+  const at = nowIso(deps);
+  let existingCapturedAt = prev.capturedAt || null;
+  if (!existingCapturedAt) {
+    try {
+      existingCapturedAt = fs.statSync(path.join(accountDir(ctx, slug), 'auth.json')).mtime.toISOString();
+    } catch {
+      existingCapturedAt = null;
+    }
+  }
+  const reason =
+    cause && cause.httpStatus
+      ? 'HTTP ' + cause.httpStatus
+      : cause && cause.code === 'CODEX_NO_REFRESH'
+        ? 'no-refresh-token'
+        : 'refused';
+  writeJsonStable(
+    path.join(accountDir(ctx, slug), 'meta.json'),
+    {
+      schemaVersion: 1,
+      tool: SURFACE,
+      slug: slug,
+      email: prev.email || id.email || '',
+      accountId: prev.accountId || id.accountId || null,
+      plan: prev.plan || id.plan || null,
+      authMode: prev.authMode || id.authMode || null,
+      capturedAt: existingCapturedAt,
+      updatedAt: at,
+      expiresAt: id.expiresAt || prev.expiresAt || null,
+      source: prev.source || 'live',
+      refused: true,
+      refusedAt: at,
+      refusedReason: reason,
+    },
+    0o600,
+  );
+}
+
+function liveBelongsToTarget(live, storedId, meta) {
+  if (!live || !live.present || !live.auth) return false;
+  const liveId = live.identity || {};
+  const targetId = storedId || {};
+  if (liveId.authMode === 'apikey' || targetId.authMode === 'apikey') return false;
+  const targetAccountId = targetId.accountId || safeStr(meta && meta.accountId) || null;
+  const liveAccountId = liveId.accountId || null;
+  if (targetAccountId && liveAccountId) {
+    return targetAccountId === liveAccountId;
+  }
+  const targetEmail = normalizeEmail(meta && meta.email) || targetId.email || null;
+  const liveEmail = liveId.email || null;
+  if (targetEmail && liveEmail) {
+    return targetEmail === liveEmail;
+  }
+  return false;
+}
+
+async function switchTo(ctx, target, opts) {
   opts = opts || {};
   const deps = depsOf(opts);
   const slug = resolveCapture(ctx, target);
@@ -845,7 +1205,7 @@ function switchTo(ctx, target, opts) {
   let capturedOutgoing = null;
   if (live.present && live.auth) {
     try {
-      const outgoingOpts = { email: liveId.email, source: 'live-outgoing', deps: deps };
+      const outgoingOpts = { email: liveId.email, source: 'live-outgoing', now: deps.now };
       if (liveId.accountId) outgoingOpts.accountId = liveId.accountId;
       capturedOutgoing = capture(ctx, outgoingOpts).slug;
     } catch (e) {
@@ -853,33 +1213,135 @@ function switchTo(ctx, target, opts) {
     }
   }
 
-  const backup = live.present && live.raw ? backupLiveAuth(ctx, live, deps) : null;
-  atomicWrite(file, stored.raw, 0o600);
+  let source = stored;
+  let sourceId = storedId;
+  if (capturedOutgoing === slug) {
+    const reread = readAuthFile(path.join(accountDir(ctx, slug), 'auth.json'));
+    if (reread.present && reread.auth) {
+      source = reread;
+      sourceId = reread.identity || {};
+    } else if (live.present && live.auth) {
+      source = live;
+      sourceId = liveId;
+    }
+  } else if (liveBelongsToTarget(live, storedId, meta)) {
+    source = live;
+    sourceId = liveId;
+  }
+  const sourceEmail = source === stored ? expectedEmail : sourceId.email || expectedEmail;
+  const expectedBytes = source.rawBytes || Buffer.from(source.raw, 'utf8');
+
+  const backup = live.present && live.rawBytes && live.rawBytes.length ? backupLiveAuth(ctx, live, deps) : null;
+  atomicWrite(file, expectedBytes, 0o600);
 
   let verified = false;
+  let expiresAt = sourceId.expiresAt;
   if (opts.noVerify !== true) {
     const after = readAuthFile(file);
-    if (!after.present || after.raw !== stored.raw) {
+    if (!after.present || !after.rawBytes || Buffer.compare(after.rawBytes, expectedBytes) !== 0) {
+      rollbackLive(file, live);
       throw err(
-        'post-switch check failed: ' +
-          file +
-          ' did not read back identically' +
-          (backup ? ' (backup: ' + backup + ')' : ''),
+        'post-switch check failed: ' + file + ' did not read back identically' + restoreHint(backup),
         'CODEX_VERIFY',
       );
     }
     const afterEmail = after.identity && after.identity.email;
-    if (expectedEmail && afterEmail && afterEmail !== expectedEmail) {
+    if (sourceEmail && afterEmail && afterEmail !== sourceEmail) {
+      rollbackLive(file, live);
       throw err(
-        'post-switch check failed: auth.json reports ' +
-          afterEmail +
-          ', expected ' +
-          expectedEmail +
-          (backup ? ' (backup: ' + backup + ')' : ''),
+        'post-switch check failed: auth.json reports ' + afterEmail + ', expected ' + sourceEmail + restoreHint(backup),
         'CODEX_VERIFY',
       );
     }
-    verified = true;
+
+    const isApiKey = sourceId.authMode === 'apikey' || (!sourceId.hasRefreshToken && sourceId.hasApiKey);
+    if (isApiKey) {
+      verified = 'file-only';
+    } else {
+      let refreshed;
+      try {
+        refreshed = await refreshAuth({
+          authPath: file,
+          auth: source.auth,
+          fetch: deps.fetch,
+          now: nowIso(deps),
+          timeoutMs: opts.timeoutMs,
+        });
+      } catch (e) {
+        const rolledBack = rollbackLive(file, live);
+        const isRefused = !!(
+          e &&
+          (e.code === 'CODEX_REFRESH_REFUSED' || e.code === 'CODEX_NO_REFRESH' || e.refused === true)
+        );
+        if (isRefused) {
+          try {
+            markCaptureRefused(ctx, slug, source, e, deps);
+          } catch {
+            /* best effort */
+          }
+          const statusPart = e && e.httpStatus ? ' (HTTP ' + e.httpStatus + ')' : '';
+          const ex = err(
+            "switch to '" +
+              slug +
+              "' refused by server" +
+              statusPart +
+              ': this account needs a new sign-in (sign in again and run `keyflip chatgpt capture`). ' +
+              rollbackSummary(live, rolledBack) +
+              restoreHint(backup),
+            'CODEX_SWITCH_REFUSED',
+          );
+          ex.refused = true;
+          ex.rolledBack = rolledBack;
+          ex.backup = backup;
+          ex.httpStatus = (e && e.httpStatus) || null;
+          throw ex;
+        }
+        const detailPart =
+          e && e.timedOut ? ' (timed out)' : e && e.httpStatus ? ' (HTTP ' + e.httpStatus + ')' : ' (network error)';
+        const ex = err(
+          "switch to '" +
+            slug +
+            "' could not be verified" +
+            detailPart +
+            ': try again later. ' +
+            rollbackSummary(live, rolledBack) +
+            restoreHint(backup),
+          'CODEX_SWITCH_TRANSIENT',
+        );
+        ex.refused = false;
+        ex.transient = true;
+        ex.rolledBack = rolledBack;
+        ex.backup = backup;
+        ex.httpStatus = (e && e.httpStatus) || null;
+        ex.timedOut = !!(e && e.timedOut);
+        throw ex;
+      }
+
+      const rotatedRaw = JSON.stringify(refreshed.auth, null, 2);
+      atomicWrite(path.join(accountDir(ctx, slug), 'auth.json'), rotatedRaw, 0o600);
+      const prevMeta = readMeta(ctx, slug) || {};
+      const refreshedId = identityFromAuth(refreshed.auth) || {};
+      const at = nowIso(deps);
+      writeJsonStable(
+        path.join(accountDir(ctx, slug), 'meta.json'),
+        {
+          schemaVersion: 1,
+          tool: SURFACE,
+          slug: slug,
+          email: sourceEmail || prevMeta.email || refreshedId.email || '',
+          accountId: refreshedId.accountId || prevMeta.accountId || null,
+          plan: refreshedId.plan || prevMeta.plan || null,
+          authMode: refreshedId.authMode || prevMeta.authMode || null,
+          capturedAt: at,
+          updatedAt: at,
+          expiresAt: refreshedId.expiresAt || null,
+          source: prevMeta.source || 'live',
+        },
+        0o600,
+      );
+      verified = 'refresh';
+      expiresAt = refreshed.expiresAt || expiresAt;
+    }
   }
 
   // The one record that "this ChatGPT/Codex account is now live". The conversation layer reads
@@ -890,11 +1352,11 @@ function switchTo(ctx, target, opts) {
 
   return {
     slug: slug,
-    email: expectedEmail || '',
+    email: sourceEmail || '',
     backup: backup,
     capturedOutgoing: capturedOutgoing,
     verified: verified,
-    expiresAt: storedId.expiresAt,
+    expiresAt: expiresAt,
     dryRun: false,
   };
 }
@@ -904,6 +1366,7 @@ export {
   TOKEN_URL,
   CLIENT_ID,
   REFRESH_THRESHOLD_MS,
+  REFRESH_TIMEOUT_MS,
   STALE_AGE_DAYS,
   codexHome,
   authPath,

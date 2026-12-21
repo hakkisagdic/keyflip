@@ -1202,7 +1202,7 @@ const TOOLS = [
     name: 'keyflip_chatgpt_switch',
     title: 'Switch ChatGPT/Codex account',
     description:
-      'Write a saved login back to ~/.codex/auth.json, which BOTH ChatGPT.app and the Codex CLI read. Refuses while either is running unless force=true; backs up the outgoing auth.json first and captures it so it is not lost; reads the file back and checks the identity. This changes which account is billed. Ask the user first, then confirm=true. dry_run=true plans without writing.',
+      'Write a saved login back to ~/.codex/auth.json, which BOTH ChatGPT.app and the Codex CLI read. Refuses while either is running unless force=true; captures and backs up the outgoing auth.json first; proves the restored login with one real token refresh (writing rotated tokens to both live and saved copy, or rolling back byte-for-byte on refusal/error; API-key logins verify file-only). This changes which account is billed. Ask the user first, then confirm=true. dry_run=true plans without writing or calling the network.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1217,15 +1217,20 @@ const TOOLS = [
       required: ['account', 'confirm'],
       additionalProperties: false,
     },
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     run: async function (ctx, args) {
       needConfirm(args);
+      const base = {};
+      if (ctx && ctx.fetch) base.fetch = ctx.fetch;
+      if (ctx && Array.isArray(ctx.running)) base.running = ctx.running;
       if (args.dry_run === true) {
-        return { switch: _codex.switchTo(ctx, String(args.account), { dryRun: true }) };
+        return { switch: await _codex.switchTo(ctx, String(args.account), Object.assign({ dryRun: true }, base)) };
       }
       const l = await lock.acquire(ctx.configDir);
       try {
-        return { switch: _codex.switchTo(ctx, String(args.account), { force: args.force === true }) };
+        return {
+          switch: await _codex.switchTo(ctx, String(args.account), Object.assign({ force: args.force === true }, base)),
+        };
       } finally {
         l.release();
       }
