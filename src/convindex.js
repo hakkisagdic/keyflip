@@ -44,6 +44,7 @@ import * as _ledger from './ledger.js';
 import * as _convbits from './convbits.js';
 import * as _imagevec from './convimagevec.js';
 import * as _lockfile from './lockfile.js';
+import * as _lockowner from './lockowner.js';
 import { pidAlive } from './pid.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -76,8 +77,8 @@ const EMBED_MAX_CHARS = 6000;
 // checkpoint cadence is separate and configurable (conv.embedCheckpointSources / conv.embedCheckpointSec): on a
 // large index one meta.json write is tens of MB and takes seconds, so it must not follow every conversation.
 const EMBED_LOCK_REFRESH_MS = 15000;
-// A lock whose heartbeat (`updatedAt` / `startedAt`) has not advanced in 2 hours is treated as
-// abandoned even if its PID was later reused by the OS for an unrelated process.
+// `conv status` starts no program, so on macOS it cannot always tell the owner of an embed.lock from a process that
+// got its number later. It then calls a lock without a heartbeat for 2 hours stale. No lock is taken over by age.
 const EMBED_LOCK_STALE_MS = 2 * 60 * 60 * 1000;
 const META_LOCK_STALE_MS = 30 * 1000;
 const META_LOCK_WAIT_MS = 5 * 1000;
@@ -373,10 +374,7 @@ function withLockFile(file, opts, fn) {
     }
   }
   function isLive(cur) {
-    if (!cur.pid || !pidAlive(cur.pid)) return false;
-    // Never steal a lock held by a live PID unless its heartbeat is hours old (PID reuse).
-    const beat = Number(cur.updatedAt || cur.at || 0);
-    return !(beat > 0 && Date.now() - beat > EMBED_LOCK_STALE_MS);
+    return !!cur.pid && _lockowner.ownerLive(cur.pid, Number(cur.updatedAt || cur.at || 0));
   }
   let acquired = false;
   for (;;) {
@@ -717,19 +715,20 @@ function emptyMeta() {
 
 // ---- background embedding lock & worker ----------------------------------------------------
 
-function embedLockExpired(raw, staleMs) {
-  if (!raw || typeof raw !== 'object') return true;
-  const maxAge = staleMs > 0 ? staleMs : EMBED_LOCK_STALE_MS;
-  const beat = typeof raw.updatedAt === 'number' ? raw.updatedAt : raw.startedAt ? Date.parse(raw.startedAt) : 0;
-  if (beat > 0 && Date.now() - beat > maxAge) return true;
-  return false;
+function embedLockBeat(raw) {
+  return typeof raw.updatedAt === 'number' ? raw.updatedAt : raw.startedAt ? Date.parse(raw.startedAt) : 0;
 }
 
+// `checkProcess: true` may run `ps`. `display: true` is for a report: see EMBED_LOCK_STALE_MS.
 function embedLockHolderAlive(raw, opts) {
-  if (!raw || !pidAlive(raw.pid) || embedLockExpired(raw)) return false;
+  if (!raw) return false;
   const pid = Number(raw.pid);
   // PID 1 is init/launchd/systemd and can never be a detached keyflip worker.
-  if (pid <= 1) return false;
+  if (!(pid > 1)) return false;
+  const beat = embedLockBeat(raw);
+  const state = _lockowner.ownerState(pid, beat, { look: !!(opts && opts.checkProcess === true) });
+  if (state === 'dead') return false;
+  if (state === 'unknown' && opts && opts.display && beat > 0 && Date.now() - beat > EMBED_LOCK_STALE_MS) return false;
   if (pid === process.pid || pid === process.ppid) return true;
   if (opts && opts.checkProcess === true && process.platform !== 'win32') {
     try {
@@ -745,7 +744,7 @@ function embedLockHolderAlive(raw, opts) {
         }
       }
     } catch {
-      /* fall through to pidAlive + heartbeat check */
+      /* the owner's start time has answered already */
     }
   }
   return true;
@@ -783,10 +782,11 @@ function listEmbedLockEntries(lctx) {
   return entries;
 }
 
-function embedShardStatuses(lctx) {
+function embedShardStatuses(lctx, opts) {
   const out = [];
+  const judge = opts || { display: true };
   for (const entry of listEmbedLockEntries(lctx)) {
-    if (!entry.shard || !entry.data || !embedLockHolderAlive(entry.data, { checkProcess: false })) continue;
+    if (!entry.shard || !entry.data || !embedLockHolderAlive(entry.data, judge)) continue;
     out.push({
       shard: entry.shard.label,
       k: entry.shard.k,
@@ -827,7 +827,7 @@ function backgroundStatus(ctx) {
   } catch {
     return { running: false };
   }
-  if (!embedLockHolderAlive(raw, { checkProcess: false })) {
+  if (!embedLockHolderAlive(raw, { display: true })) {
     return { running: false, stale: true };
   }
   return {
@@ -854,7 +854,7 @@ function writeEmbedLock(ctx, info, shard) {
     const raw = _lockfile.readRaw(file);
     if (raw === null) return;
     const cur = _lockfile.parseLock(raw);
-    // A run whose lock was taken over (its heartbeat was hours old after a sleep) leaves the new holder's lock alone.
+    // A run whose lock was taken over (by an older keyflip, which goes by its age) leaves the new holder's lock alone.
     const ours = cur && (cur.token ? cur.token === payload.token : cur.pid === process.pid);
     if (ours) _lockfile.replaceLockFile(file, raw, text);
   } catch {
@@ -3677,7 +3677,7 @@ async function build(ctx, opts) {
   }
   let embedSkipped = null;
   if (!opts.embedOnly && (opts.embed || opts.semantic)) {
-    const liveShards = embedShardStatuses(ctx);
+    const liveShards = embedShardStatuses(ctx, { checkProcess: true });
     if (liveShards.length > 0) {
       const shardLabels = liveShards.map(function (s) {
         return s.shard;
@@ -5758,7 +5758,6 @@ const RAW_SCHEME = 1;
 const RAW_COMMIT_SOURCES = 50;
 const RAW_COMMIT_MS = 30 * 1000;
 const RAW_FLUSH_BYTES = 1048576;
-const RAW_LOCK_STALE_MS = 2 * 60 * 60 * 1000;
 const RAW_LOCK_POLL_MS = 200;
 // How long a raw build waits for a raw-embedding slice to hand the lock back (a slice is at most
 // RAW_EMBED_SLICE_MS of work and duty sleep, plus one batch in flight).
@@ -5808,10 +5807,11 @@ function listRawShardSliceLocks(rctx) {
   }
   return out;
 }
-// The holder of a raw lock (build or shard slice) is at work: its process runs and the lock is not hours old.
+// The holder of a raw lock (build or shard slice) is at work. Its age does not count: a build that slept with the
+// Mac goes on, and a second writer would append to the same chunk files.
 function rawLockLive(cur) {
-  const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-  return !!(cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS);
+  const written = cur && cur.startedAt ? Date.parse(cur.startedAt) : NaN;
+  return Number.isFinite(written) && _lockowner.ownerLive(cur.pid, written);
 }
 function rawBuildLockState(rctx) {
   let cur = null;

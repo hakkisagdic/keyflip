@@ -15,7 +15,7 @@ import * as secretscan from './secretscan.js';
 import * as secretpaths from './secretpaths.js';
 import * as fsutil from './fsutil.js';
 import * as _lockfile from './lockfile.js';
-import { pidAlive } from './pid.js';
+import * as _lockowner from './lockowner.js';
 
 const SCHEMA_VERSION = 1;
 const WRITES_DIR = 'writes';
@@ -28,7 +28,6 @@ const MAX_LINE_BYTES = 64 * 1024 * 1024;
 const READ_CHUNK_BYTES = 256 * 1024;
 const HEAD_HASH_BYTES = 4096;
 const LOCK_WAIT_MS = 5000;
-const LOCK_STALE_MS = 2 * 60 * 60 * 1000;
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash']);
 const SPECIAL_DEVICES = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/stdin', '/dev/tty']);
@@ -172,9 +171,7 @@ function withWriteLock(ctx, opts, fn) {
   fs.mkdirSync(dirOf(ctx), { recursive: true });
   let text = '';
   const isLive = function (cur) {
-    if (!cur.pid || !pidAlive(cur.pid)) return false;
-    const beat = Number(cur.updatedAt || cur.at || 0);
-    return !(beat > 0 && Date.now() - beat > LOCK_STALE_MS);
+    return !!cur.pid && _lockowner.ownerLive(cur.pid, Number(cur.updatedAt || cur.at || 0));
   };
   let acquired = false;
   for (;;) {
