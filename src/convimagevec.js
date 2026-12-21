@@ -937,6 +937,8 @@ function signalGuard() {
 
 async function run(ctx, opts) {
   opts = opts || {};
+  if (opts.onlyHashes != null && !(opts.onlyHashes instanceof Set))
+    throw new Error('onlyHashes must be a Set when provided');
   const url = urlOf(ctx, opts);
   const model = modelOf(ctx, opts);
   validateUrl(url); // before any read or request
@@ -1034,6 +1036,7 @@ async function runLocked(ctx, opts) {
     busy: false,
     startedAt: startedAt,
     stored: stored.length,
+    notStored: notStored,
     waiting: pending.length,
     embedded: 0,
     refused: 0,
