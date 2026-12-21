@@ -1190,3 +1190,41 @@ test('FAB-5058 R3-1: tool output a forgotten source holds too is stored for the 
   assert.deepStrictEqual(Array.from(new Set(found.hits.map((x) => x.id))), [ID_B]);
   assert.strictEqual(rawChunkLines(ctx).filter((c) => c.ih === sha(SHARED)).length, 1);
 });
+
+test('FAB-5058 R3-3: a failed write before the files are in the Trash takes every earlier step back', async function () {
+  const steps = [
+    { name: 'raw/meta.json', fn: 'openSync', at: (a) => /raw[\\/]meta\.json\.tmp-/.test(String(a)) },
+    { name: 'raw/items.idx', fn: 'writeFileSync', at: (a) => /items\.idx\.tmp-/.test(String(a)) },
+    { name: 'the staging folder', fn: 'mkdirSync', at: (a) => /conv-index[\\/]keyflip-forget-[^\\/]*$/.test(String(a)) },
+    { name: 'rows.json', fn: 'writeFileSync', at: (a) => /rows\.json$/.test(String(a)) },
+    { name: 'a moved file', fn: 'renameSync', at: (a, b) => /keyflip-forget-.*refs/.test(String(b)) },
+  ];
+  for (const step of steps) {
+    const ctx = ctxFor();
+    seedPair(ctx);
+    await convindex.build(ctx, {});
+    const before = snapshotDir(ctx.configDir);
+    const orig = fs[step.fn];
+    let hits = 0;
+    fs[step.fn] = function (...args) {
+      if (!hits && step.at(...args)) {
+        hits++;
+        throw Object.assign(new Error('simulated: no space left'), { code: 'ENOSPC' });
+      }
+      return orig.apply(fs, args);
+    };
+    try {
+      assert.throws(
+        () => convindex.forget(ctx, ID_A, { confirm: true }),
+        (e) => /nothing was changed/.test(e.message) && /no space left/.test(e.message),
+        step.name,
+      );
+    } finally {
+      fs[step.fn] = orig;
+    }
+    assert.strictEqual(hits, 1, step.name + ' was reached');
+    assert.deepStrictEqual(snapshotDir(ctx.configDir), before, step.name + ': the index is as it was');
+    assert.strictEqual(trashFiles(ctx).length, 0);
+    assert.strictEqual(convindex.forget(ctx, ID_A, { confirm: true }).removed, true, step.name + ': the next try works');
+  }
+});

@@ -116,6 +116,15 @@ function busy(code, lock, holder) {
   return e;
 }
 
+// The error of a forget that was taken back: the reason, and that nothing changed.
+function notForgotten(e) {
+  if (e && /^CONV_FORGET_/.test(e.code || '')) return e;
+  const err = new Error('nothing was changed, try again: ' + ((e && e.message) || String(e)));
+  err.code = 'CONV_FORGET_FAILED';
+  err.cause = e;
+  return err;
+}
+
 function clockOf(opts) {
   return opts && typeof opts.clock === 'function' ? opts.clock : Date.now;
 }
@@ -1217,65 +1226,61 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
     throw busy('CONV_FORGET_BUSY', 'meta.lock');
   }
 
+  // Until the files are in the Trash every step can be taken back, and any failure takes all of them back.
+  const rollback = [];
+  let stageDir = null;
   const revertBeforeTrash = function () {
+    if (stageDir) {
+      try {
+        restoreStageDir(stageDir, mainDir, rawDir, imgDir);
+      } catch {
+        /* best effort */
+      }
+    }
     restoreRawSnapshot(rawMetaFile, rawMetaBuf, rawIdxFile, rawIdxBuf);
     rollbackReassign(rollback);
-    mutateForgotten(
-      ctx,
-      core,
-      key,
-      { op: 'restore', hadBefore: mark.hadBefore, prevValue: mark.prevValue },
-      opts,
-      deadlineMs,
-    );
+    try {
+      mutateForgotten(
+        ctx,
+        core,
+        key,
+        { op: 'restore', hadBefore: mark.hadBefore, prevValue: mark.prevValue },
+        opts,
+        clockOf(opts)() + lockWaitMsOf(opts),
+      );
+    } catch {
+      /* the key stays: the conversation is hidden, and the next forget or build finishes the work */
+    }
   };
 
-  const rollback = [];
-  let reassigned;
-  try {
-    reassigned = applyReassign(core, rctx, rawMeta || { sources: {} }, scanned, rollback);
-  } catch (e) {
-    rollbackReassign(rollback);
-    mutateForgotten(
-      ctx,
-      core,
-      key,
-      { op: 'restore', hadBefore: mark.hadBefore, prevValue: mark.prevValue },
-      opts,
-      deadlineMs,
-    );
-    throw e;
-  }
-
-  // Commit reassigned targets into raw/meta.json while keeping id until final cleanup so crash recovery always sees id.
-  if (rawMeta && rawMeta.sources && reassigned.updates.size) {
-    const nextRaw = Object.assign({}, rawMeta.sources);
-    reassigned.updates.forEach(function (row, rid) {
-      nextRaw[rid] = row;
-    });
-    const wroteRaw = core.writeMeta(rctx, Object.assign({}, rawMeta, { sources: nextRaw }), {});
-    if (!wroteRaw) {
-      revertBeforeTrash();
-      throw busy('CONV_FORGET_BUSY', 'raw/meta.lock');
-    }
-  }
-
-  const removeStored = new Set();
-  scanned.exclusive.forEach(function (h) {
-    removeStored.add(fingerprintOf(h));
-  });
-  dropStored(rctx, core, removeStored);
-
   const left = [];
-  for (const uf of imgPlan.unreadableChunkFiles) {
-    left.push({ file: uf, what: 'index file', reason: 'unreadable chunk file; kept image(s)' });
-  }
+  try {
+    const reassigned = applyReassign(core, rctx, rawMeta || { sources: {} }, scanned, rollback);
 
-  const filesToMove = ownFiles(core, ctx, rctx, id).concat(imgPlan.exclusiveFiles);
-  if (filesToMove.length || mainRow || rawRow) {
-    const stageDir = pickStageDir(mainDir, nowIso(ctx));
-    fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
-    try {
+    // Commit reassigned targets into raw/meta.json while keeping id until final cleanup so crash recovery always sees id.
+    if (rawMeta && rawMeta.sources && reassigned.updates.size) {
+      const nextRaw = Object.assign({}, rawMeta.sources);
+      reassigned.updates.forEach(function (row, rid) {
+        nextRaw[rid] = row;
+      });
+      const wroteRaw = core.writeMeta(rctx, Object.assign({}, rawMeta, { sources: nextRaw }), {});
+      if (!wroteRaw) throw busy('CONV_FORGET_BUSY', 'raw/meta.lock');
+    }
+
+    const removeStored = new Set();
+    scanned.exclusive.forEach(function (h) {
+      removeStored.add(fingerprintOf(h));
+    });
+    dropStored(rctx, core, removeStored);
+
+    for (const uf of imgPlan.unreadableChunkFiles) {
+      left.push({ file: uf, what: 'index file', reason: 'unreadable chunk file; kept image(s)' });
+    }
+
+    const filesToMove = ownFiles(core, ctx, rctx, id).concat(imgPlan.exclusiveFiles);
+    if (filesToMove.length || mainRow || rawRow) {
+      stageDir = pickStageDir(mainDir, nowIso(ctx));
+      fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
       fs.writeFileSync(
         path.join(stageDir, 'rows.json'),
         JSON.stringify({ main: mainRow || null, raw: rawRow || null }, null, 2) + '\n',
@@ -1290,21 +1295,11 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
       }
       const trashFn = typeof opts.toTrash === 'function' ? opts.toTrash : _backuprotate.toTrash;
       const r = trashFn(ctx, stageDir);
-      if (!r || !r.moved) {
-        throw busy('CONV_FORGET_TRASH', 'Trash');
-      }
-    } catch (e) {
-      try {
-        restoreStageDir(stageDir, mainDir, rawDir, imgDir);
-      } catch {
-        /* best effort */
-      }
-      revertBeforeTrash();
-      if (e && e.code === 'CONV_FORGET_TRASH') throw e;
-      const err = busy('CONV_FORGET_TRASH', 'Trash');
-      err.cause = e;
-      throw err;
+      if (!r || !r.moved) throw busy('CONV_FORGET_TRASH', 'Trash');
     }
+  } catch (e) {
+    revertBeforeTrash();
+    throw notForgotten(e);
   }
 
   dropImageVectors(ctx, id, imgPlan.exclusiveHashes);
