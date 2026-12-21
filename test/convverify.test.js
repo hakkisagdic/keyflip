@@ -202,6 +202,156 @@ test('gz lines: in memory and through a temp file give the lines a plain read gi
   assert.throws(() => read(path.join(dir, 'bad.jsonl.gz')), /could not decompress/);
 });
 
+test('gzlines.isGz and gzlines.gunzipSmall handle extensions, limits, ENOENT, and corrupt input', function () {
+  assert.strictEqual(gzlines.isGz('session.jsonl.gz'), true);
+  assert.strictEqual(gzlines.isGz('/archive/SESSION.JSONL.GZ'), true);
+  assert.strictEqual(gzlines.isGz('session.jsonl'), false);
+  assert.strictEqual(gzlines.isGz('session.jsonl.gz.bak'), false);
+  assert.strictEqual(gzlines.isGz(''), false);
+  assert.strictEqual(gzlines.isGz(null), false);
+  assert.strictEqual(gzlines.isGz(undefined), false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-gzsmall-'));
+  try {
+    const payload = Buffer.from('a'.repeat(256) + '\n');
+    const validPath = path.join(dir, 'valid.jsonl.gz');
+    fs.writeFileSync(validPath, zlib.gzipSync(payload));
+
+    assert.deepStrictEqual(gzlines.gunzipSmall(validPath, 512), payload);
+    assert.strictEqual(gzlines.gunzipSmall(validPath, 32), null);
+
+    assert.strictEqual(gzlines.MEMORY_BYTES, 64 * 1024 * 1024);
+    assert.deepStrictEqual(gzlines.gunzipSmall(validPath, 0), payload);
+    assert.deepStrictEqual(gzlines.gunzipSmall(validPath, -1), payload);
+    assert.deepStrictEqual(gzlines.gunzipSmall(validPath), payload);
+
+    assert.throws(() => gzlines.gunzipSmall(path.join(dir, 'missing.jsonl.gz')), { code: 'ENOENT' });
+
+    const corruptPath = path.join(dir, 'corrupt.jsonl.gz');
+    fs.writeFileSync(corruptPath, 'not a gzip stream');
+    assert.throws(
+      () => gzlines.gunzipSmall(corruptPath),
+      (err) => {
+        assert.match(err.message, /could not decompress corrupt\.jsonl\.gz:/);
+        assert.ok(err.cause instanceof Error);
+        return true;
+      },
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('gzlines.withGunzippedFile throws on child error and cleans temp dir', function () {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-withgz-'));
+  const gzTmps = () =>
+    fs
+      .readdirSync(os.tmpdir())
+      .filter((n) => n.startsWith('keyflip-gz-'))
+      .sort();
+  const before = gzTmps();
+  try {
+    const badPath = path.join(dir, 'bad-child.jsonl.gz');
+    fs.writeFileSync(badPath, 'not gzip');
+    let called = false;
+    assert.throws(
+      () =>
+        gzlines.withGunzippedFile(badPath, () => {
+          called = true;
+        }),
+      /could not decompress bad-child\.jsonl\.gz:/,
+    );
+    assert.strictEqual(called, false);
+    assert.deepStrictEqual(gzTmps(), before);
+
+    const missingPath = path.join(dir, 'missing-child.jsonl.gz');
+    let calledMissing = false;
+    assert.throws(
+      () =>
+        gzlines.withGunzippedFile(missingPath, () => {
+          calledMissing = true;
+        }),
+      /could not decompress missing-child\.jsonl\.gz:/,
+    );
+    assert.strictEqual(calledMissing, false);
+    assert.deepStrictEqual(gzTmps(), before);
+
+    const okPath = path.join(dir, 'ok.jsonl.gz');
+    fs.writeFileSync(okPath, zlib.gzipSync(Buffer.from('line1\nline2\n')));
+    const sentinel = new Error('callback exploded');
+    let createdDir = '';
+    assert.throws(
+      () =>
+        gzlines.withGunzippedFile(okPath, (out) => {
+          createdDir = path.dirname(out);
+          assert.strictEqual(fs.existsSync(out), true);
+          throw sentinel;
+        }),
+      (err) => err === sentinel,
+    );
+    assert.ok(createdDir && path.basename(createdDir).startsWith('keyflip-gz-'));
+    assert.strictEqual(fs.existsSync(createdDir), false);
+    assert.deepStrictEqual(gzTmps(), before);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('gzlines.eachBufferLine covers UTF-16 cap, omitted callback, early stop, and edges', function () {
+  const gotWithCap = [];
+  let over = 0;
+  gzlines.eachBufferLine(
+    Buffer.from('ok\n' + 'a'.repeat(10) + '\n' + 'b'.repeat(15) + '\n' + '😀'.repeat(6) + '\nend\n'),
+    (line) => {
+      gotWithCap.push(line);
+    },
+    {
+      maxLineChars: 10,
+      onOversizedLine: () => {
+        over++;
+      },
+    },
+  );
+  assert.deepStrictEqual(gotWithCap, ['ok', 'a'.repeat(10), 'end']);
+  assert.strictEqual(over, 2);
+
+  const gotWithoutCb = [];
+  gzlines.eachBufferLine(
+    Buffer.from('first\n' + 'c'.repeat(15) + '\n' + 'd'.repeat(40) + '\nlast\n'),
+    (line) => {
+      gotWithoutCb.push(line);
+    },
+    { maxLineChars: 10 },
+  );
+  assert.deepStrictEqual(gotWithoutCb, ['first', 'last']);
+
+  const gotEarlyStop = [];
+  gzlines.eachBufferLine(Buffer.from('one\ntwo\nthree\nfour\n'), (line) => {
+    gotEarlyStop.push(line);
+    if (line === 'one') return '';
+    if (line === 'two') return false;
+  });
+  assert.deepStrictEqual(gotEarlyStop, ['one', 'two']);
+
+  const gotEmpty = [];
+  gzlines.eachBufferLine(Buffer.alloc(0), (line) => {
+    gotEmpty.push(line);
+  });
+  assert.deepStrictEqual(gotEmpty, []);
+
+  const gotNoTrail = [];
+  gzlines.eachBufferLine(Buffer.from('alpha\nbeta\ngamma'), (line) => {
+    gotNoTrail.push(line);
+  });
+  assert.deepStrictEqual(gotNoTrail, ['alpha', 'beta', 'gamma']);
+
+  const gotSolo = [];
+  gzlines.eachBufferLine(Buffer.from('solo'), (line) => {
+    gotSolo.push(line);
+  });
+  assert.deepStrictEqual(gotSolo, ['solo']);
+});
+
 test('an archived session is a claude-archive source with the live ids; the live file wins while it exists', function () {
   const h = home();
   const ctx = makeCtx({ home: h });

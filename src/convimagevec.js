@@ -26,6 +26,8 @@ import * as _config from './config.js';
 import * as _images from './convimages.js';
 import * as _fsutil from './fsutil.js';
 import * as _convmask from './convmask.js';
+import * as _lockfile from './lockfile.js';
+import { wellFormed } from './embed.js';
 import { pidAlive } from './pid.js';
 
 const ROOT = 'image-vectors';
@@ -37,6 +39,8 @@ const TIMEOUT_MS = 120 * 1000;
 const DUTY_DEFAULT = 25;
 // A rest is slept in pieces this long so a pause, hold file or signal ends it in under a second.
 const REST_CHUNK_MS = 500;
+const QUARANTINE_STRIKES = 2;
+const QUARANTINE_RETRY_MS = 24 * 60 * 60 * 1000;
 const SUPPORTED = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const HASH_RE = /^[0-9a-f]{64}$/;
 
@@ -111,6 +115,10 @@ function lastRunPath(ctx) {
 
 function lockPath(ctx) {
   return path.join(rootDir(ctx), 'run.lock');
+}
+
+function quarantinePath(ctx) {
+  return path.join(rootDir(ctx), 'quarantine.json');
 }
 
 function ensureDir(dir) {
@@ -431,42 +439,6 @@ function lockToken() {
   return process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex');
 }
 
-// Take a dead lock out of the way without deleting one another process just created: rename it,
-// check that the bytes we moved are the bytes we saw, and restore it if they are not.
-function reclaimDeadLock(file, expectedRaw) {
-  const claim = file + '.reclaim-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
-  try {
-    fs.renameSync(file, claim);
-  } catch {
-    return false;
-  }
-  try {
-    if (expectedRaw !== undefined) {
-      let current = null;
-      try {
-        current = fs.readFileSync(claim, 'utf8');
-      } catch {
-        current = null;
-      }
-      if (current !== null && current !== expectedRaw) {
-        try {
-          fs.linkSync(claim, file);
-        } catch {
-          /* a newer lock is already in place */
-        }
-        return false;
-      }
-    }
-    return true;
-  } finally {
-    try {
-      fs.rmSync(claim, { force: true });
-    } catch {
-      /* best effort */
-    }
-  }
-}
-
 // A lock from before the last boot is dead even when its process number is alive again: the number
 // may belong to another program now. The same rule as the text index's build lock. There is no age
 // limit: a run that only slept with the Mac is alive, and two writers would mix up the vectors.
@@ -475,53 +447,27 @@ function predatesBoot(at) {
   return Number.isFinite(written) && written < Date.now() - os.uptime() * 1000 - 60 * 1000;
 }
 
+// The process that holds the lock is running, and the lock was not written before the last boot.
+function holderLive(cur) {
+  return Number.isInteger(cur.pid) && pidAlive(cur.pid) && !predatesBoot(cur.at);
+}
+
 function acquireLock(ctx) {
   ensureDir(rootDir(ctx));
   const file = lockPath(ctx);
-  const token = lockToken();
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600);
+  const text = JSON.stringify({ pid: process.pid, token: lockToken(), at: new Date().toISOString() });
+  const claim = _lockfile.claimLockFile(file, text, holderLive);
+  if (!claim.acquired) return { ok: false, pid: claim.holder ? claim.holder.pid : null };
+  return {
+    ok: true,
+    release: function () {
       try {
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: token, at: new Date().toISOString() }));
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-      const mine = readJson(file);
-      if (!mine || mine.token !== token)
-        return { ok: false, pid: mine && Number.isInteger(mine.pid) ? mine.pid : null };
-      return {
-        ok: true,
-        release: function () {
-          try {
-            const cur = readJson(file);
-            if (cur && cur.token === token) fs.rmSync(file, { force: true });
-          } catch {
-            /* best effort */
-          }
-        },
-      };
-    } catch (e) {
-      if (!e || e.code !== 'EEXIST') throw e;
-      let raw = null;
-      try {
-        raw = fs.readFileSync(file, 'utf8');
+        _lockfile.removeLockFile(file, text);
       } catch {
-        raw = null;
+        /* a dead lock is taken over by the next run */
       }
-      let cur = null;
-      try {
-        cur = raw == null ? null : JSON.parse(raw);
-      } catch {
-        cur = null;
-      }
-      if (cur && Number.isInteger(cur.pid) && pidAlive(cur.pid) && !predatesBoot(cur.at))
-        return { ok: false, pid: cur.pid };
-      if (raw != null) reclaimDeadLock(file, raw);
-    }
-  }
-  return { ok: false, pid: null };
+    },
+  };
 }
 
 // ---- HTTP ----------------------------------------------------------------------------------
@@ -575,6 +521,18 @@ function postJson(url, body, timeoutMs) {
           if (res.statusCode >= 300) {
             const err = new Error('image embedding endpoint returned HTTP ' + res.statusCode);
             err.status = res.statusCode;
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed && typeof parsed.error === 'string') {
+                const detail = parsed.error
+                  .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+                  .trim()
+                  .slice(0, 200);
+                if (detail) err.serverError = detail;
+              }
+            } catch {
+              /* non-JSON error body */
+            }
             return reject(err);
           }
           try {
@@ -660,26 +618,28 @@ async function requestWithRetries(post, url, body, opts) {
   };
   const sleeper = opts.sleep || sleep;
   let last = null;
+  let attempts = 0;
   for (let i = 0; i < tries; i++) {
     // A pause, hold file, signal or time budget that arrives before a retry ends the run here: the
     // loop must not send another request on behalf of an image that is still pending.
     if (i > 0) {
       const why = remainder();
-      if (why) return { ok: false, stopped: true, reason: why };
+      if (why) return { ok: false, stopped: true, reason: why, attempts: attempts };
     }
     try {
-      return { ok: true, res: await post(url, body, opts.timeoutMs || TIMEOUT_MS) };
+      attempts++;
+      return { ok: true, res: await post(url, body, opts.timeoutMs || TIMEOUT_MS), attempts: attempts };
     } catch (e) {
       last = e;
       if (e && (e.status === 400 || e.status === 413))
-        return { ok: false, refused: true, reason: 'server-rejected (' + e.status + ')' };
-      if (!isRetryable(e)) return { ok: false, fatal: true, error: e };
+        return { ok: false, refused: true, reason: 'server-rejected (' + e.status + ')', attempts: attempts };
+      if (!isRetryable(e)) return { ok: false, fatal: true, error: e, attempts: attempts };
       if (i + 1 < tries) {
         // Sleep in the same short pieces as the rest of the run so a stop ends the wait at once.
         let left = 1500 * (i + 1);
         while (left > 0) {
           const why = remainder();
-          if (why) return { ok: false, stopped: true, reason: why };
+          if (why) return { ok: false, stopped: true, reason: why, attempts: attempts };
           const step = Math.min(left, REST_CHUNK_MS);
           await sleeper(step);
           left -= step;
@@ -687,7 +647,7 @@ async function requestWithRetries(post, url, body, opts) {
       }
     }
   }
-  return { ok: false, fatal: true, error: last };
+  return { ok: false, fatal: true, error: last, attempts: attempts };
 }
 
 // ---- refs.json -----------------------------------------------------------------------------
@@ -817,6 +777,86 @@ function ensureRefs(ctx) {
   return buildRefs(ctx);
 }
 
+// ---- quarantine ----------------------------------------------------------------------------
+function sanitizeReason(s) {
+  const clean = String(s == null ? '' : s)
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .trim()
+    .slice(0, 200);
+  return clean || 'http-500';
+}
+
+function reasonFor500(err) {
+  return err && err.serverError ? sanitizeReason('http-500: ' + err.serverError) : 'http-500';
+}
+
+function emptyQuarantine() {
+  return { version: 1, strikes: Object.create(null), quarantined: Object.create(null) };
+}
+
+function readQuarantine(ctx) {
+  const q = emptyQuarantine();
+  const raw = readJson(quarantinePath(ctx));
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return q;
+  if (raw.strikes && typeof raw.strikes === 'object' && !Array.isArray(raw.strikes)) {
+    for (const h of Object.keys(raw.strikes)) {
+      if (!HASH_RE.test(h)) continue;
+      const s = raw.strikes[h];
+      if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+      const runs = Number.isInteger(s.runs) && s.runs > 0 ? s.runs : 0;
+      if (!runs) continue;
+      const attempts = Number.isInteger(s.attempts) && s.attempts >= 0 ? s.attempts : runs;
+      q.strikes[h] = {
+        runs: runs,
+        attempts: attempts,
+        reason: sanitizeReason(s.reason),
+        at: typeof s.at === 'string' ? s.at : null,
+      };
+    }
+  }
+  if (raw.quarantined && typeof raw.quarantined === 'object' && !Array.isArray(raw.quarantined)) {
+    for (const h of Object.keys(raw.quarantined)) {
+      if (!HASH_RE.test(h)) continue;
+      const e = raw.quarantined[h];
+      if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
+      const at = typeof e.at === 'string' ? e.at : null;
+      const lastTriedAt = typeof e.lastTriedAt === 'string' ? e.lastTriedAt : at;
+      const attempts = Number.isInteger(e.attempts) && e.attempts >= 0 ? e.attempts : 0;
+      q.quarantined[h] = {
+        hash: h,
+        reason: sanitizeReason(e.reason),
+        attempts: attempts,
+        at: at,
+        lastTriedAt: lastTriedAt,
+      };
+    }
+  }
+  return q;
+}
+
+function saveQuarantine(ctx, state) {
+  ensureDir(rootDir(ctx));
+  _fsutil.atomicWrite(
+    quarantinePath(ctx),
+    JSON.stringify({ version: 1, strikes: state.strikes, quarantined: state.quarantined }),
+    0o600,
+  );
+}
+
+function countActiveQuarantined(qState, storedSet, embeddedHashes, refusedSet) {
+  let count = 0;
+  for (const h of Object.keys(qState.quarantined)) {
+    if (!storedSet.has(h) || embeddedHashes.has(h) || refusedSet.has(h)) continue;
+    count++;
+  }
+  return count;
+}
+
+function isQuarantineDue(entry, nowMs) {
+  const t = Date.parse((entry && (entry.lastTriedAt || entry.at)) || '');
+  return !Number.isFinite(t) || nowMs - t >= QUARANTINE_RETRY_MS;
+}
+
 // ---- status --------------------------------------------------------------------------------
 function lastRun(ctx) {
   const r = readJson(lastRunPath(ctx));
@@ -827,6 +867,7 @@ function lastRun(ctx) {
 function status(ctx) {
   const imageDir = _images.storeDir(ctx.configDir);
   const stored = _images.storeList(imageDir);
+  const storedSet = new Set(stored.map((s) => s.hash));
   const spaces = listSpaces(ctx);
   const primary = spaces[0] || null;
   const embedded = primary ? primary.rows : 0;
@@ -836,15 +877,18 @@ function status(ctx) {
   const embeddedHashes = new Set(primary ? readRows(path.join(primary.dir, 'rows.jsonl')).rows.map((r) => r.hash) : []);
   let refused = 0;
   for (const h of refusedSet) if (!embeddedHashes.has(h)) refused++;
+  const qState = readQuarantine(ctx);
+  const quarantined = countActiveQuarantined(qState, storedSet, embeddedHashes, refusedSet);
   let bytes = 0;
   for (const s of stored) bytes += s.bytes || 0;
   for (const sp of spaces) bytes += sp.bytes || 0;
-  const waiting = Math.max(0, stored.length - embedded - refused);
+  const waiting = Math.max(0, stored.length - embedded - refused - quarantined);
   return {
     exists: !!readMeta(ctx),
     stored: stored.length,
     embedded: embedded,
     refused: refused,
+    quarantined: quarantined,
     waiting: waiting,
     bytes: bytes,
     model: primary ? primary.model : modelOf(ctx, null),
@@ -866,6 +910,7 @@ function saveLastRun(ctx, report) {
       secondsPerImageAt: has ? report.finishedAt : prev ? prev.secondsPerImageAt || null : null,
       embedded: report.embedded,
       refused: report.refused,
+      quarantined: report.quarantined || 0,
       requests: report.requests,
       stopped: report.stopped || null,
       ok: report.ok,
@@ -897,7 +942,17 @@ async function run(ctx, opts) {
   validateUrl(url); // before any read or request
   const gate = acquireLock(ctx);
   if (!gate.ok) {
-    return { ok: true, busy: true, busyPid: gate.pid, embedded: 0, refused: 0, requests: 0, stored: 0, waiting: 0 };
+    return {
+      ok: true,
+      busy: true,
+      busyPid: gate.pid,
+      embedded: 0,
+      refused: 0,
+      quarantined: 0,
+      requests: 0,
+      stored: 0,
+      waiting: 0,
+    };
   }
   try {
     return await runLocked(ctx, Object.assign({}, opts, { url: url, model: model }));
@@ -925,18 +980,54 @@ async function runLocked(ctx, opts) {
 
   const imageDir = _images.storeDir(ctx.configDir);
   const stored = _images.storeList(imageDir).sort((a, b) => b.mtimeMs - a.mtimeMs || (a.hash < b.hash ? 1 : -1));
+  const storedSet = new Set(stored.map((s) => s.hash));
   let space = resolveSpace(ctx, opts.model, 0);
   let store = space ? openStore(ctx, space, { repair: true }) : null;
 
   const globalRef = globalRefused(ctx);
+  const allRefused = new Set(globalRef);
+  if (store) for (const h of store.refused) allRefused.add(h);
+
+  const qState = readQuarantine(ctx);
+  let qDirty = false;
+  for (const h of Object.keys(qState.strikes)) {
+    if ((store && store.hashes.has(h)) || allRefused.has(h)) {
+      delete qState.strikes[h];
+      qDirty = true;
+    }
+  }
+  for (const h of Object.keys(qState.quarantined)) {
+    if ((store && store.hashes.has(h)) || allRefused.has(h)) {
+      delete qState.quarantined[h];
+      qDirty = true;
+    }
+  }
+  if (qDirty) saveQuarantine(ctx, qState);
+
   const pending = [];
+  const dueQuarantined = [];
+  const nowMs = clock();
   for (const img of stored) {
     if (store && store.hashes.has(img.hash)) continue;
-    if (!opts.retryRefused && (globalRef.has(img.hash) || (store && store.refused.has(img.hash)))) continue;
+    const isRefused = allRefused.has(img.hash);
+    if (!opts.retryRefused && isRefused) continue;
+    if (qState.quarantined[img.hash]) {
+      if (!isRefused && isQuarantineDue(qState.quarantined[img.hash], nowMs)) dueQuarantined.push(img);
+      continue;
+    }
     pending.push(img);
   }
+  dueQuarantined.sort((a, b) => {
+    const ea = qState.quarantined[a.hash];
+    const eb = qState.quarantined[b.hash];
+    const ta = Date.parse((ea && (ea.lastTriedAt || ea.at)) || '') || 0;
+    const tb = Date.parse((eb && (eb.lastTriedAt || eb.at)) || '') || 0;
+    return ta - tb || (a.hash < b.hash ? 1 : -1);
+  });
+
   const limit = opts.maxImages > 0 ? opts.maxImages : pending.length;
   const work = pending.slice(0, limit);
+  const initialQuarantined = countActiveQuarantined(qState, storedSet, store ? store.hashes : new Set(), allRefused);
 
   const report = {
     ok: true,
@@ -946,6 +1037,7 @@ async function runLocked(ctx, opts) {
     waiting: pending.length,
     embedded: 0,
     refused: 0,
+    quarantined: initialQuarantined,
     skipped: 0,
     requests: 0,
     workMs: 0,
@@ -958,16 +1050,32 @@ async function runLocked(ctx, opts) {
     dims: store ? store.dims : 0,
   };
 
+  let normalEmbedded = 0;
+  let normalRefused = 0;
+  let normalSkipped = 0;
+  let newlyQuarantined = 0;
+
   function recordRefusal(hash, reason) {
     report.refused++;
+    normalRefused++;
+    allRefused.add(hash);
     if (store) appendRefused(store, hash, reason, new Date().toISOString());
     else appendGlobalRefused(ctx, hash, reason, new Date().toISOString());
+    if (qState.strikes[hash] || qState.quarantined[hash]) {
+      delete qState.strikes[hash];
+      delete qState.quarantined[hash];
+      saveQuarantine(ctx, qState);
+    }
   }
 
-  if (!work.length) {
+  if (!work.length && !dueQuarantined.length) {
     report.finishedAt = new Date().toISOString();
     report.secondsPerImage = null;
-    report.message = stored.length ? 'every stored image is already embedded' : 'the image store is empty';
+    report.message = !stored.length
+      ? 'the image store is empty'
+      : report.quarantined > 0
+        ? 'no pending images (' + report.quarantined + ' in quarantine)'
+        : 'every stored image is already embedded';
     saveLastRun(ctx, report);
     guard.remove();
     return report;
@@ -1013,7 +1121,106 @@ async function runLocked(ctx, opts) {
   const START_HINT =
     '. Start the Qwen3-VL server with: python3 contrib/qwen3-vl/server.py (or set conv.imageEmbedUrl to its loopback address).';
 
-  for (const img of work) {
+  function ensureStoreForVec(vec) {
+    if (!store) {
+      space = resolveSpace(ctx, opts.model, vec.length);
+      store = openStore(ctx, space, { repair: true });
+      report.space = store.dir;
+      report.dims = store.dims;
+    }
+    return store;
+  }
+
+  async function applyDutyRest(workMs) {
+    const rest = Math.round((workMs * (100 - duty)) / duty);
+    report.restMs += rest;
+    if (rest > 0) {
+      let left = rest;
+      while (left > 0 && !stopReason()) {
+        const step = Math.min(left, REST_CHUNK_MS);
+        await sleeper(step);
+        left -= step;
+      }
+    }
+  }
+
+  async function probeServerHealth(failedHash, startIdx) {
+    const why = stopReason();
+    if (why) return { healthy: false, stopped: why };
+    if (opts.maxImages > 0 && opts.maxImages <= 1) return { healthy: false };
+
+    const candidates = [];
+    for (const c of work.slice(startIdx + 1)) candidates.push({ img: c, alreadyEmbedded: false });
+    if (store) {
+      for (const c of stored) {
+        if (c.hash !== failedHash && store.hashes.has(c.hash)) candidates.push({ img: c, alreadyEmbedded: true });
+      }
+    }
+
+    for (const cand of candidates) {
+      const cWhy = stopReason();
+      if (cWhy) return { healthy: false, stopped: cWhy };
+      let buf;
+      try {
+        buf = readFile(cand.img.file);
+      } catch {
+        continue;
+      }
+      const actual = crypto.createHash('sha256').update(buf).digest('hex');
+      if (actual !== cand.img.hash) continue;
+      const kind = _images.sniff(buf);
+      if (!kind || !SUPPORTED.has(kind)) continue;
+
+      const tProbe = clock();
+      report.requests++;
+      const probeAns = await requestWithRetries(
+        post,
+        opts.url,
+        { model: opts.model, input: [{ image: buf.toString('base64') }] },
+        {
+          retries: 1,
+          timeoutMs: opts.timeoutMs,
+          sleep: opts.sleep,
+          stopReason: stopReason,
+          isStopped: function () {
+            return !!stopReason();
+          },
+        },
+      );
+      report.workMs += Math.max(0, clock() - tProbe);
+      if (probeAns.stopped) return { healthy: false, stopped: probeAns.reason };
+      if (!probeAns.ok) return { healthy: false };
+
+      let vec;
+      try {
+        vec = oneEmbedding(probeAns.res, store ? store.dims : 0);
+      } catch {
+        return { healthy: false };
+      }
+
+      if (!cand.alreadyEmbedded) {
+        ensureStoreForVec(vec);
+        if (!store.hashes.has(cand.img.hash)) {
+          try {
+            appendVector(store, cand.img.hash, cand.img.ext, vec, new Date().toISOString(), opts.onBeforeLine);
+          } catch (e) {
+            return { healthy: false, writeError: e };
+          }
+          report.embedded++;
+          normalEmbedded++;
+          if (qState.strikes[cand.img.hash]) {
+            delete qState.strikes[cand.img.hash];
+            saveQuarantine(ctx, qState);
+          }
+        }
+      }
+      return { healthy: true };
+    }
+    return { healthy: false };
+  }
+
+  for (let idx = 0; idx < work.length; idx++) {
+    const img = work[idx];
     const why = stopReason();
     if (why) {
       report.stopped = why;
@@ -1025,6 +1232,7 @@ async function runLocked(ctx, opts) {
     } catch (e) {
       const code = (e && e.code) || 'read-error';
       report.skipped++;
+      normalSkipped++;
       if (code === 'ENOENT') {
         readStreak = 0;
         continue;
@@ -1091,6 +1299,43 @@ async function runLocked(ctx, opts) {
         }
         continue;
       }
+      if (ans.error && ans.error.status === 500) {
+        const probe = await probeServerHealth(img.hash, idx);
+        if (probe.stopped) {
+          report.stopped = probe.stopped;
+          break;
+        }
+        if (probe.writeError) {
+          fatal(
+            'write',
+            'could not write the image vector: ' +
+              ((probe.writeError && probe.writeError.message) || 'write error') +
+              '; the partial row was rolled back and the image stays pending.',
+          );
+          break;
+        }
+        if (probe.healthy) {
+          const prev = qState.strikes[img.hash];
+          const runs = (prev ? prev.runs : 0) + 1;
+          const attempts = (prev ? prev.attempts : 0) + (ans.attempts || 1);
+          const at = new Date(clock()).toISOString();
+          const reason = reasonFor500(ans.error);
+          if (runs >= QUARANTINE_STRIKES) {
+            qState.quarantined[img.hash] = {
+              hash: img.hash,
+              reason: reason,
+              attempts: attempts,
+              at: at,
+              lastTriedAt: at,
+            };
+            delete qState.strikes[img.hash];
+            newlyQuarantined++;
+          } else {
+            qState.strikes[img.hash] = { runs: runs, attempts: attempts, reason: reason, at: at };
+          }
+          saveQuarantine(ctx, qState);
+        }
+      }
       fatal('server', ((ans.error && ans.error.message) || 'image embedding server failed') + START_HINT);
       break;
     }
@@ -1116,13 +1361,9 @@ async function runLocked(ctx, opts) {
       continue;
     }
     settle();
-    if (!store) {
-      space = resolveSpace(ctx, opts.model, vec.length);
-      store = openStore(ctx, space, { repair: true });
-      report.space = store.dir;
-      report.dims = store.dims;
-      if (store.hashes.has(img.hash)) continue;
-    }
+    const hadStore = !!store;
+    ensureStoreForVec(vec);
+    if (!hadStore && store.hashes.has(img.hash)) continue;
     try {
       appendVector(store, img.hash, img.ext, vec, new Date().toISOString(), opts.onBeforeLine);
     } catch (e) {
@@ -1135,24 +1376,144 @@ async function runLocked(ctx, opts) {
       break;
     }
     report.embedded++;
-    const rest = Math.round((workMs * (100 - duty)) / duty);
-    report.restMs += rest;
-    if (rest > 0) {
-      let left = rest;
-      while (left > 0 && !stopReason()) {
-        const step = Math.min(left, REST_CHUNK_MS);
-        await sleeper(step);
-        left -= step;
+    normalEmbedded++;
+    if (qState.strikes[img.hash]) {
+      delete qState.strikes[img.hash];
+      saveQuarantine(ctx, qState);
+    }
+    await applyDutyRest(workMs);
+  }
+  if (!report.stopped && report.embedded > 0) settle();
+
+  if (!report.stopped && !report.error && work.length === pending.length && dueQuarantined.length > 0) {
+    const qBudget = opts.maxImages > 0 ? Math.max(0, opts.maxImages - work.length) : dueQuarantined.length;
+    for (const img of dueQuarantined.slice(0, qBudget)) {
+      const why = stopReason();
+      if (why) {
+        report.stopped = why;
+        break;
       }
+      const entry = qState.quarantined[img.hash];
+      if (!entry) continue;
+      let buf;
+      try {
+        buf = readFile(img.file);
+      } catch (e) {
+        const code = (e && e.code) || 'read-error';
+        report.skipped++;
+        if (code === 'ENOENT') {
+          readStreak = 0;
+          continue;
+        }
+        readStreak++;
+        if (readStreak >= BAD_STREAK) {
+          fatal(
+            'read',
+            'could not read ' +
+              readStreak +
+              ' image files in a row (' +
+              code +
+              '); nothing was marked. Retry when the file system is available.',
+          );
+          break;
+        }
+        continue;
+      }
+      readStreak = 0;
+      const actual = crypto.createHash('sha256').update(buf).digest('hex');
+      if (actual !== img.hash) {
+        entry.attempts = (entry.attempts || 0) + 1;
+        entry.lastTriedAt = new Date(clock()).toISOString();
+        entry.reason = 'hash-mismatch';
+        saveQuarantine(ctx, qState);
+        continue;
+      }
+      const kind = _images.sniff(buf);
+      if (!kind || !SUPPORTED.has(kind)) {
+        entry.attempts = (entry.attempts || 0) + 1;
+        entry.lastTriedAt = new Date(clock()).toISOString();
+        entry.reason = 'unsupported-type';
+        saveQuarantine(ctx, qState);
+        continue;
+      }
+      const t0 = clock();
+      report.requests++;
+      const ans = await requestWithRetries(
+        post,
+        opts.url,
+        { model: opts.model, input: [{ image: buf.toString('base64') }] },
+        {
+          retries: 1,
+          timeoutMs: opts.timeoutMs,
+          sleep: opts.sleep,
+          stopReason: stopReason,
+          isStopped: function () {
+            return !!stopReason();
+          },
+        },
+      );
+      const qWorkMs = Math.max(0, clock() - t0);
+      report.workMs += qWorkMs;
+      if (ans.stopped) {
+        report.stopped = ans.reason;
+        break;
+      }
+      if (!ans.ok) {
+        if (ans.refused || (ans.error && ans.error.status === 500)) {
+          entry.attempts = (entry.attempts || 0) + (ans.attempts || 1);
+          entry.lastTriedAt = new Date(clock()).toISOString();
+          entry.reason = ans.refused ? ans.reason : reasonFor500(ans.error);
+          saveQuarantine(ctx, qState);
+          continue;
+        }
+        fatal('server', ((ans.error && ans.error.message) || 'image embedding server failed') + START_HINT);
+        break;
+      }
+      let vec;
+      try {
+        vec = oneEmbedding(ans.res, store ? store.dims : 0);
+      } catch (e) {
+        if (e && e.serverFault) {
+          fatal('server', ((e && e.message) || 'image embedding server failed') + START_HINT);
+          break;
+        }
+        entry.attempts = (entry.attempts || 0) + (ans.attempts || 1);
+        entry.lastTriedAt = new Date(clock()).toISOString();
+        entry.reason = sanitizeReason('bad-vector: ' + ((e && e.message) || 'invalid'));
+        saveQuarantine(ctx, qState);
+        continue;
+      }
+      settle();
+      ensureStoreForVec(vec);
+      if (!store.hashes.has(img.hash)) {
+        try {
+          appendVector(store, img.hash, img.ext, vec, new Date().toISOString(), opts.onBeforeLine);
+        } catch (e) {
+          fatal(
+            'write',
+            'could not write the image vector: ' +
+              ((e && e.message) || 'write error') +
+              '; the partial row was rolled back and the image stays pending.',
+          );
+          break;
+        }
+        report.embedded++;
+      }
+      delete qState.quarantined[img.hash];
+      delete qState.strikes[img.hash];
+      saveQuarantine(ctx, qState);
+      await applyDutyRest(qWorkMs);
     }
   }
+
   const aside = badStreak.length + httpStreak.length;
   if (!report.stopped && report.embedded > 0) settle();
-  else if (aside && !report.error)
+  else if (aside && !report.error && !report.message)
     report.message =
       'the server turned down ' + aside + ' image(s) without a good answer after them; they stay pending';
 
-  report.waiting = Math.max(0, report.waiting - report.embedded - report.refused - report.skipped);
+  report.quarantined = countActiveQuarantined(qState, storedSet, store ? store.hashes : new Set(), allRefused);
+  report.waiting = Math.max(0, pending.length - normalEmbedded - normalRefused - normalSkipped - newlyQuarantined);
   report.finishedAt = new Date().toISOString();
   report.secondsPerImage = report.embedded > 0 ? Math.round(report.workMs / report.embedded / 10) / 100 : null;
   saveLastRun(ctx, report);
@@ -1166,7 +1527,7 @@ async function embedQuery(ctx, opts, query) {
   const ans = await requestWithRetries(
     post,
     opts.url,
-    { model: opts.model, input: [String(query)], instruction: SEARCH_INSTRUCTION },
+    { model: opts.model, input: [wellFormed(String(query))], instruction: SEARCH_INSTRUCTION },
     { retries: opts.retries, timeoutMs: opts.timeoutMs, sleep: opts.sleep, isStopped: opts.isStopped },
   );
   if (!ans.ok) {
@@ -1305,5 +1666,6 @@ export {
   spaceDir,
   rootDir,
   refsPath,
+  quarantinePath,
   validateUrl,
 };

@@ -2,6 +2,7 @@
 // All fake credentials are constructed at runtime so no secret-shaped literal sits in the source.
 import test from 'node:test';
 import assert from 'node:assert';
+import crypto from 'node:crypto';
 import * as secretscan from '../src/secretscan.js';
 
 // Built at runtime so secret scanners do not match these fixtures.
@@ -205,4 +206,231 @@ test('maskSecrets is idempotent, preserves PII, and covers existing secret shape
   const second = secretscan.maskSecrets(first.text);
   assert.strictEqual(second.count, 0);
   assert.strictEqual(second.text, first.text);
+});
+
+// ---- redactLines: the linear parser must agree with the old line rule, on every generated line -----
+
+const OLD_LINE_RULE = /^(\s*[-*]?\s*)(["']?[A-Za-z0-9_.\-\[\]]+["']?)(\s*[:=]\s*)(.+?)(\s*,?\s*)$/;
+
+function oldRedactLines(text) {
+  let count = 0;
+  const lines = text.split('\n').map(function (line) {
+    const m = line.match(OLD_LINE_RULE);
+    if (!m) return line;
+    const key = m[2].replace(/^["']|["']$/g, '');
+    const rawVal = m[4];
+    if (secretscan.isCredentialKey(key) && !secretscan.isEnvRefOrEmpty(rawVal)) {
+      count++;
+      const q = /^["']/.test(rawVal) ? rawVal.slice(0, 1) : '';
+      return m[1] + m[2] + m[3] + q + secretscan.REDACTED + q + m[5];
+    }
+    return line;
+  });
+  return { text: lines.join('\n'), count: count };
+}
+
+test('redactLines agrees with the old line rule on a few thousand generated lines', function () {
+  const pieces = [
+    '',
+    ' ',
+    '  ',
+    '\t',
+    '\r',
+    ',',
+    ', ',
+    '"',
+    "'",
+    '-',
+    '*',
+    '- ',
+    '* ',
+    ':',
+    '=',
+    ': ',
+    ' = ',
+    'key',
+    'token',
+    'secret',
+    'password',
+    'apiKey',
+    'model',
+    'abc',
+    'x',
+    '0',
+    '.',
+    '_',
+    '[',
+    ']',
+    'a.b',
+    'x-y',
+    'value',
+    'v1.2.3',
+    'process.env.X',
+    '$FOO',
+    '<hidden>',
+    '\u00a0',
+    '\u2028',
+    '\u2029',
+    '\ufeff',
+  ];
+  const pick = () => pieces[Math.floor(Math.random() * pieces.length)];
+  const texts = [
+    'key: value',
+    'key = value',
+    'password: "abc"',
+    '- token: abc',
+    '* secret = xyz',
+    'apiKey = "a,b"',
+    '   ',
+    '\t\t',
+    '\r',
+    'key: value   ',
+    'key: value,  ',
+    'name: value,',
+    '  - password = "x"  ',
+    'password: value\r',
+    '---: x',
+    'key:=v',
+    'key =',
+    '=: value',
+  ];
+  for (let i = 0; i < 4000; i++) {
+    let line = '';
+    const n = 1 + Math.floor(Math.random() * 9);
+    for (let k = 0; k < n; k++) line += pick();
+    texts.push(line);
+  }
+  const text = texts.join('\n');
+  const expected = oldRedactLines(text);
+  const actual = secretscan.redactLines(text);
+  assert.strictEqual(actual.count, expected.count, 'count differs');
+  assert.strictEqual(actual.text, expected.text, 'text differs');
+});
+
+function bestMs(fn) {
+  let best = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const t0 = process.cpuUsage();
+    fn();
+    const d = process.cpuUsage(t0);
+    best = Math.min(best, (d.user + d.system) / 1000);
+  }
+  return best;
+}
+
+test('redactLines takes linear time on 60,000 blanks, tabs and carriage returns', function () {
+  for (const ch of [' ', '\t', '\r']) {
+    const text = ch.repeat(60000);
+    const ms = bestMs(() => secretscan.redactLines(text));
+    assert.ok(ms < 1000, JSON.stringify(ch) + ' x 60000 took ' + ms.toFixed(0) + ' ms');
+  }
+});
+
+// FAB-4806, fourth review: a shape rule that stops in the middle of a token leaves the rest of it, and the marker it puts
+// there hides that rest from the assignment rule. Every value is random at run time.
+test('a token is masked to its end, also with - and _ inside it', () => {
+  const b64url = (n) => crypto.randomBytes(n).toString('base64url');
+  const alnum = (n) => crypto.randomBytes(n).toString('hex').slice(0, n);
+  for (let i = 0; i < 200; i++) {
+    let rest;
+    // A prefix of another rule inside the random part would be masked on its own.
+    do rest = '_' + b64url(30) + '-' + b64url(9);
+    while (/sk-|ks_/.test(rest));
+    const tokens = {
+      'sk-proj': 'sk-proj-' + b64url(30) + rest,
+      'sk-svcacct': 'sk-svcacct-' + b64url(30) + rest,
+      'sk-test': 'sk-test-' + b64url(30) + rest,
+      sk: 'sk-' + alnum(24) + rest,
+      rk: 'rk_live_' + alnum(24) + rest,
+      ghp: 'ghp_' + alnum(36) + rest,
+      hf: 'hf_' + alnum(34) + rest,
+      npm: 'npm_' + alnum(36) + rest,
+      aiza: 'AIza' + alnum(35) + rest,
+      xoxb: 'xoxb-' + alnum(24) + rest,
+      dop: 'dop_v1_' + crypto.randomBytes(32).toString('hex') + rest,
+      akia: 'AKIA' + alnum(16).toUpperCase() + rest,
+      asia: 'ASIA' + alnum(16).toUpperCase() + rest,
+      ks: 'ks_' + alnum(24) + rest,
+      sgp: 'sgp_' + alnum(40) + rest,
+      'origin-ca': 'v1.0-' + alnum(24) + '-' + crypto.randomBytes(73).toString('hex') + rest,
+      bearer: 'Bearer ' + alnum(24) + rest,
+    };
+    for (const [name, token] of Object.entries(tokens)) {
+      for (const [pre, post] of [
+        ['key = "', '"'],
+        ['api_key=', ''],
+        ['saw ', ' in the log'],
+        ['{"o":"line\\n', '\\nnext"}'],
+        ['{"o":"line\\r', '\\r\\nnext"}'],
+        ['{"o":"a\\t', '\\tb"}'],
+      ]) {
+        const r = secretscan.maskSecrets(pre + token + post).text;
+        assert.strictEqual(r, pre + secretscan.SECRET_MARKER + post, name + ' after ' + pre);
+      }
+    }
+  }
+});
+
+test('words that only contain sk- are no token', () => {
+  for (const t of [
+    'task-test-runner-for-the-whole-suite',
+    'disk-live-migration-of-a-volume',
+    'risk-proj-overview-2026-q4-final',
+  ]) {
+    assert.deepStrictEqual(secretscan.scanLabeled(t), [], t);
+  }
+});
+
+test('a word that only ends in a vendor prefix is no token', () => {
+  const originCa = 'v1.0-' + '0'.repeat(24) + '-' + '0'.repeat(146);
+  assert.ok(secretscan.scanLabeled(originCa).includes('cloudflare-origin-ca-key'));
+  assert.ok(!secretscan.scanLabeled('re' + originCa).includes('cloudflare-origin-ca-key'));
+  for (const t of ['tasks_listed_in_the_weekly_overview', 'xhf_' + 'a'.repeat(34)]) {
+    assert.deepStrictEqual(secretscan.scanLabeled(t), [], t);
+  }
+});
+
+test('every vendor rule takes a token to its end', () => {
+  const alnum = (n) => crypto.randomBytes(n).toString('hex').slice(0, n);
+  // The shortest token of each rule. A new rule needs a line here, or one in NOT_TOKENS with its reason.
+  const SHORTEST = {
+    'anthropic-api-key': () => ['sk-ant-' + alnum(16)],
+    'openai-style-key': () => ['sk-' + alnum(20), 'sk-live-' + alnum(20)].concat('sk-' + 'proj-' + alnum(20)),
+    'stripe-restricted-key': () => ['rk_live_' + alnum(16), 'rk_test_' + alnum(16)],
+    'aws-access-key-id': () => ['AK' + 'IA' + alnum(16).toUpperCase()],
+    'aws-temp-access-key-id': () => ['AS' + 'IA' + alnum(16).toUpperCase()],
+    'github-token': () => ['p', 'o', 'u', 's', 'r'].map((c) => 'gh' + c + '_' + alnum(30)),
+    'github-fine-grained-pat': () => ['github' + '_pat_' + alnum(40)],
+    'gitlab-pat': () => ['glpat-' + alnum(18)],
+    'google-api-key': () => ['AI' + 'za' + alnum(35)],
+    'google-oauth-token': () => ['ya29.' + alnum(20)],
+    'slack-token': () => ['b', 'a', 'p', 'r', 's'].map((c) => 'xox' + c + '-' + alnum(10)),
+    'npm-token': () => ['npm_' + alnum(36)],
+    'digitalocean-token': () => ['dop_v1_' + alnum(64)],
+    'huggingface-access-token': () => ['hf_' + alnum(30)],
+    'keysmith-api-key': () => ['ks_' + alnum(20)],
+    'sourcegraph-access-token': () => ['sgp_' + alnum(20)],
+    'cloudflare-origin-ca-key': () => ['v1.0-' + alnum(24) + '-' + alnum(100)],
+    jwt: () => ['eyJ' + alnum(8) + '.' + alnum(8) + '.' + alnum(8)],
+    'bearer-token': () => ['Bearer ' + alnum(20)],
+  };
+  const NOT_TOKENS = [
+    ...['private-key-block', 'private-key-header', 'private-key-tail'], // found by a walk over lines
+    ...['curl-auth-user', 'curl-auth-header', 'generic-api-key'], // any value after a name, up to its end
+    'long-hex-secret', // hex only, between word boundaries
+  ];
+  const known = Object.keys(SHORTEST).concat(NOT_TOKENS).sort();
+  assert.deepStrictEqual(secretscan.SECRET_PATTERNS.map((p) => p.label).sort(), known);
+  for (const p of secretscan.SECRET_PATTERNS) {
+    if (!SHORTEST[p.label]) continue;
+    for (const token of SHORTEST[p.label]()) {
+      for (const rest of ['', '-' + alnum(9), '_' + alnum(9), '-Zz_' + alnum(5) + '-', 'G-_9']) {
+        const text = 'saw ' + token + rest + ' in the log';
+        // The rule alone, so that no other rule covers for it.
+        const spans = secretscan.patternSpans(p, text).map((sp) => text.slice(sp.start, sp.end).length);
+        assert.deepStrictEqual(spans, [token.length + rest.length], p.label + ' + ' + rest.length);
+        assert.strictEqual(secretscan.maskSecrets(text).text, 'saw ' + secretscan.SECRET_MARKER + ' in the log');
+      }
+    }
+  }
 });

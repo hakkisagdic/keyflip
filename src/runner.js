@@ -34,6 +34,7 @@ import * as selfbin from './selfbin.js';
 import * as _keyflipd from './keyflipd.js';
 import * as _config from './config.js';
 import * as _notify from './notify.js';
+import * as _lockfile from './lockfile.js';
 import { pidAlive } from './pid.js';
 
 const TOOLS = ['claude', 'claude-desktop', 'kiro', 'agy', 'qoder', 'cursor', 'codex', 'chatgpt', 'script', 'other'];
@@ -78,6 +79,7 @@ const SUBCOMMANDS = [
   'list',
   'prio',
   'critical',
+  'heavy-wait',
   'orphans-at-risk',
   'serve',
   'install',
@@ -267,42 +269,73 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-// Read-modify-write under a tiny per-job lock: the runner (exit) and a CLI (stop, critical) can touch
-// the same record. A lock older than 10 s is a crashed writer's and is broken, so waiting 12 s always
-// ends with the lock unless a live writer keeps renewing it.
-function updateJob(ctx, id, fn) {
-  const lockDir = jobFile(ctx, id) + '.lock';
-  let held = false;
-  for (let i = 0; i < 1200 && !held; i++) {
-    try {
-      fs.mkdirSync(lockDir);
-      held = true;
-    } catch (e) {
-      if (e && e.code === 'ENOENT') {
-        fs.mkdirSync(path.dirname(lockDir), { recursive: true });
-        continue;
-      }
-      try {
-        if (Date.now() - fs.statSync(lockDir).mtimeMs > 10000) fs.rmdirSync(lockDir);
-      } catch {
-        /* raced with its owner */
-      }
-      sleepSync(10);
-    }
+const JOB_LOCK_OLD_MS = 10000;
+const JOB_LOCK_POLLS = 1200;
+const JOB_LOCK_POLL_MS = 10;
+const JOB_LOCK_TURNS = 2; // per poll: over a dead lock and take it; the polls do the waiting
+
+// The process number in a lock this old may belong to another program by now: with many short jobs the numbers come
+// round within minutes. A process that started after the lock was written is not its owner. Unknown means no.
+function lockPidReused(cur) {
+  if (!Number.isFinite(cur.at)) return false;
+  const ageSec = etimeSec(runPs(['-o', 'etime=', '-p', String(cur.pid)]));
+  return Number.isFinite(ageSec) && Date.now() - ageSec * 1000 > cur.at + 5000;
+}
+
+// A keyflip from before FAB-5248 locks with a folder of the same name. It carries no owner, so its age is all there
+// is to judge it by, as that version does. Only a folder goes: rmdir refuses the lock file of this version.
+function breakOldLockFolder(lock) {
+  try {
+    const st = fs.statSync(lock);
+    if (st.isDirectory() && Date.now() - st.mtimeMs > JOB_LOCK_OLD_MS) fs.rmdirSync(lock);
+  } catch {
+    /* gone, or already replaced by a live lock */
   }
-  if (!held) throw new Error('job ' + id + ' is busy (its record lock is held); try again');
+}
+
+// Take the lock or give up after about 12 s. Polls are counted, not time, so a Mac that slept does not give up at
+// once. The lock of a running process is never broken, however old it looks: its owner may have slept or be starved.
+function takeJobLock(lock, text) {
+  let judged = null; // ps is asked once per lock met
+  const isLive = function (cur) {
+    if (!pidAlive(cur.pid)) return false;
+    if (!(Date.now() - cur.at > JOB_LOCK_OLD_MS)) return true;
+    if (!judged || judged.token !== cur.token) judged = { token: cur.token, reused: lockPidReused(cur) };
+    return !judged.reused;
+  };
+  for (let i = 0; i < JOB_LOCK_POLLS; i++) {
+    try {
+      const claim = _lockfile.claimLockFile(lock, text, isLive, JOB_LOCK_TURNS);
+      if (claim.acquired) return true;
+      if (!claim.holder) breakOldLockFolder(lock);
+    } catch (e) {
+      // Not contention: a full disk or a folder without write permission is said at once, not after 12 s as "busy".
+      if (!e || e.code !== 'ENOENT') throw e;
+      fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
+      continue;
+    }
+    sleepSync(JOB_LOCK_POLL_MS);
+  }
+  return false;
+}
+
+// Read-modify-write under a tiny per-job lock: the runner (exit) and a CLI (stop, critical) can touch
+// the same record.
+function updateJob(ctx, id, fn) {
+  const lock = jobFile(ctx, id) + '.lock';
+  const token = process.pid + '-' + crypto.randomBytes(8).toString('hex');
+  const text = JSON.stringify({ pid: process.pid, at: Date.now(), token: token });
+  if (!takeJobLock(lock, text)) throw new Error('job ' + id + ' is busy (its record lock is held); try again');
   try {
     const rec = readJobLive(ctx, id);
     if (!rec) return null;
     const next = fn(rec) || rec;
     return writeJob(ctx, next);
   } finally {
-    if (held) {
-      try {
-        fs.rmdirSync(lockDir);
-      } catch {
-        /* ignore */
-      }
+    try {
+      _lockfile.removeLockFile(lock, text);
+    } catch {
+      /* the next writer takes it over once this process is gone */
     }
   }
 }
@@ -545,6 +578,57 @@ function countsAgainstCeiling(rec) {
   return !!rec && !rec.light && !rec.parentJob;
 }
 
+function hasHeavyWaits(rec) {
+  return !!(
+    rec &&
+    rec.heavyWaits &&
+    typeof rec.heavyWaits === 'object' &&
+    !Array.isArray(rec.heavyWaits) &&
+    Object.keys(rec.heavyWaits).length > 0
+  );
+}
+
+function parseHeavyWaitPid(raw) {
+  if (typeof raw === 'number') {
+    if (Number.isSafeInteger(raw) && raw > 1) return raw;
+  } else if (typeof raw === 'string' && raw.length <= 16 && /^[1-9][0-9]*$/.test(raw)) {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n) && n > 1) return n;
+  }
+  const shown = raw === undefined ? '' : String(raw).slice(0, 80);
+  throw new Error('invalid --pid: ' + shown);
+}
+
+function heavyWaitSinceOf(rec) {
+  if (!rec || rec.state !== 'running' || !hasHeavyWaits(rec)) return null;
+  let oldestMs = Infinity;
+  let oldestIso = null;
+  const keys = Object.keys(rec.heavyWaits);
+  for (let i = 0; i < keys.length; i++) {
+    const v = rec.heavyWaits[keys[i]];
+    if (typeof v !== 'string' || !v) continue;
+    const ms = Date.parse(v);
+    if (Number.isFinite(ms) && ms < oldestMs) {
+      oldestMs = ms;
+      oldestIso = v;
+    }
+  }
+  return oldestIso;
+}
+
+function isWaiterPidDead(pidNum, deps) {
+  if (deps && typeof deps.pidAlive === 'function') {
+    try {
+      const v = deps.pidAlive(pidNum);
+      // Only an explicit `false` proves the waiter is dead; unknown/null/undefined/throw keeps the wait.
+      return v === false;
+    } catch {
+      return false;
+    }
+  }
+  return !alive(pidNum);
+}
+
 function idleSettings(ctx) {
   let minutes = 15;
   let cpuSec = 2;
@@ -588,11 +672,11 @@ function reclassRunning(ctx, id, light, by, deps, opts) {
   let rec;
   try {
     rec = updateJob(ctx, id, function (r) {
-      // `run light` on a job the runner made light for idleness pins it: lightBy becomes manual, so a later CPU burst
-      // does not count it again.
-      const pinIdle = light && by === 'manual' && r.light && r.lightBy === 'idle';
-      if (r.state !== 'running' || (!!r.light === light && !pinIdle)) return r;
-      if (opts && opts.onlyIfIdleLight && r.lightBy !== 'idle') return r;
+      // `run light` on a job the runner made light for idleness or heavy-wait pins it: lightBy becomes manual,
+      // so a later CPU burst or heavy-wait leave does not count it again.
+      const pinAuto = light && by === 'manual' && r.light && (r.lightBy === 'idle' || r.lightBy === 'heavy-wait');
+      if (r.state !== 'running' || (!!r.light === light && !pinAuto)) return r;
+      if (opts && opts.onlyIfIdleLight && (r.lightBy !== 'idle' || hasHeavyWaits(r))) return r;
       r.light = light;
       r.lightBy = by;
       if (by === 'idle') flagIdleLight(r, deps);
@@ -647,9 +731,9 @@ async function checkIdle(ctx, state, opts) {
   for (let i = 0; i < running.length; i++) {
     const rec = running[i];
     activeIds[rec.id] = true;
-    // Only an automatic idle classification may be reversed automatically. --light, a pattern and a
-    // manual `run light` are explicit scheduling decisions; measuring them must never undo them.
-    if (rec.parentJob || (rec.light && rec.lightBy !== 'idle')) {
+    // Only an automatic idle classification may be reversed automatically. --light, a pattern, a heavy-wait
+    // and a manual `run light` are explicit or active states; measuring idleness must never undo them.
+    if (rec.parentJob || hasHeavyWaits(rec) || (rec.light && rec.lightBy !== 'idle')) {
       delete state.idle[rec.id];
       continue;
     }
@@ -1398,6 +1482,7 @@ function serve(ctx, opts) {
         // An adopted job's end is seen, not reported: without a readable exit file its exit status is unknown.
         if (r.state === 'exited' && r.exitCode === null && !r.signal) r.exitUnknown = true;
         r.endedAt = new Date().toISOString();
+        delete r.heavyWaits;
         if (extra && extra.error) r.error = extra.error;
         rec = r;
         return r;
@@ -1682,6 +1767,34 @@ function serve(ctx, opts) {
       });
   }
 
+  function watchHeavyWaits() {
+    const seen = Object.create(null);
+    const ids = Object.keys(children).concat(Object.keys(adopted));
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (seen[id]) continue;
+      seen[id] = true;
+      const r = readJobLive(ctx, id);
+      if (!r || r.state !== 'running' || !hasHeavyWaits(r)) continue;
+      const keys = Object.keys(r.heavyWaits);
+      for (let j = 0; j < keys.length; j++) {
+        let pidNum;
+        try {
+          pidNum = parseHeavyWaitPid(keys[j]);
+        } catch {
+          continue;
+        }
+        if (!isWaiterPidDead(pidNum, opts.deps)) continue;
+        try {
+          heavyWait(ctx, id, false, pidNum, opts.deps);
+        } catch {
+          // Concurrent job exit or transient lock error must not abort cleanup of remaining tracked jobs.
+          break;
+        }
+      }
+    }
+  }
+
   // Re-adopt: a job still alive from an earlier runner keeps running and stays tracked; one that died
   // while no runner was up is closed as lost (its exit code is gone with its parent).
   const lost = [];
@@ -1821,6 +1934,7 @@ function serve(ctx, opts) {
       maybeCheckIdle();
       if (!isSlow) return;
       watchCritical();
+      watchHeavyWaits();
       maybeArchive();
       maybeCheckFlags();
     };
@@ -2167,6 +2281,7 @@ function withCritical(rec, deps) {
     priorityReason: rec.priorityReason ? redact(String(rec.priorityReason)) : null,
     parentJob: rec.parentJob || null,
     waitingSince: rec.waitingSince || null,
+    heavyWaitSince: heavyWaitSinceOf(rec),
     orphanIdleSince: rec.orphanIdleSince || null,
     orphanStopAt: rec.orphanStopAt || null,
     flags: rec.flags && typeof rec.flags === 'object' ? Object.assign({}, rec.flags) : {},
@@ -2361,6 +2476,7 @@ async function stop(ctx, id, opts, deps) {
       r.state = 'exited';
       r.signal = result === 'killed' ? 'SIGKILL' : signal;
       r.endedAt = new Date(closeAtMs).toISOString();
+      delete r.heavyWaits;
       closed = r;
       return r;
     });
@@ -3300,6 +3416,79 @@ function critical(ctx, id, enter) {
   return rec;
 }
 
+// `heavy-wait enter|leave` — a waiter inside a running job is blocked on an external heavy slot and
+// should not hold one of the runner's counted places until it gets the slot (or dies).
+function heavyWait(ctx, id, enter, pid, deps) {
+  checkId(id);
+  const pidNum = parseHeavyWaitPid(pid);
+  const pidKey = String(pidNum);
+  const isEnter = !!enter;
+  const nowMs = nowMsOf(deps);
+  let result = 'unchanged';
+  let classChanged = false;
+  const rec = updateJob(ctx, id, function (r) {
+    if (r.state !== 'running') {
+      throw new Error('job ' + id + ' is not running (' + r.state + ')');
+    }
+    const map =
+      r.heavyWaits && typeof r.heavyWaits === 'object' && !Array.isArray(r.heavyWaits)
+        ? Object.assign({}, r.heavyWaits)
+        : {};
+    const wasEmpty = Object.keys(map).length === 0;
+    if (isEnter) {
+      if (!Object.prototype.hasOwnProperty.call(map, pidKey)) {
+        map[pidKey] = new Date(nowMs).toISOString();
+      }
+      r.heavyWaits = map;
+      if (wasEmpty && !r.light && !r.parentJob) {
+        r.light = true;
+        r.lightBy = 'heavy-wait';
+        result = 'light';
+        classChanged = true;
+      } else {
+        result = 'unchanged';
+      }
+    } else {
+      if (!Object.prototype.hasOwnProperty.call(map, pidKey)) {
+        result = 'not-waiting';
+        return r;
+      }
+      delete map[pidKey];
+      if (Object.keys(map).length === 0) {
+        delete r.heavyWaits;
+        if (r.lightBy === 'heavy-wait') {
+          const wasLight = !!r.light;
+          r.light = false;
+          r.lightBy = null;
+          if (wasLight) {
+            result = 'counted';
+            classChanged = true;
+          } else {
+            result = 'unchanged';
+          }
+        } else {
+          result = 'unchanged';
+        }
+      } else {
+        r.heavyWaits = map;
+        result = 'unchanged';
+      }
+    }
+    return r;
+  });
+  if (!rec) {
+    const archived = readJob(ctx, id);
+    if (archived) {
+      throw new Error('job ' + id + ' is not running (' + archived.state + ')');
+    }
+    throw new Error('no such job: ' + id);
+  }
+  if (classChanged) {
+    ledgerJob(ctx, 'job.class', rec, { result: result, reason: 'heavy-wait' }, optsForLedger(deps));
+  }
+  return { record: rec, result: result };
+}
+
 function prio(ctx, id, priority, opts) {
   opts = opts || {};
   checkId(id);
@@ -3572,6 +3761,7 @@ function uninstall(ctx, opts) {
 }
 
 export {
+  updateJob as _updateJob,
   WRAPPER_SHELL,
   WRAPPER_SCRIPT,
   wrapperArgv,
@@ -3629,6 +3819,7 @@ export {
   stop,
   prio,
   critical,
+  heavyWait,
   orphansAtRisk,
   buildPlist,
   install,

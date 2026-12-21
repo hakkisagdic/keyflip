@@ -31,7 +31,9 @@ const SURFACE = 'codex';
 const TOKEN_URL = 'https://auth.openai.com/oauth/token';
 // Codex's public OAuth client id (present in the shipped binary; not a secret).
 const CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
-const REFRESH_THRESHOLD_MS = 24 * 60 * 60 * 1000; // refresh when < 24h of access token left
+const DAY_MS = 24 * 60 * 60 * 1000;
+const REFRESH_THRESHOLD_MS = DAY_MS; // refresh when < 24h of access token left
+const STALE_AGE_DAYS = 8;
 const PROCESS_NAMES = ['ChatGPT', 'Codex', 'codex', 'codex-cli'];
 
 function err(message, code) {
@@ -59,6 +61,19 @@ function depsOf(d) {
 
 function nowIso(deps) {
   return deps.now ? deps.now() : new Date().toISOString();
+}
+
+function clockMs(ctx, opts) {
+  if (opts && opts.now !== undefined && opts.now !== null) {
+    const v = typeof opts.now === 'function' ? opts.now() : opts.now;
+    const ms = typeof v === 'number' ? v : new Date(v).getTime();
+    if (Number.isFinite(ms)) return ms;
+  }
+  if (ctx && ctx.nowMs !== undefined && ctx.nowMs !== null) {
+    const v = typeof ctx.nowMs === 'function' ? ctx.nowMs() : ctx.nowMs;
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+  }
+  return Date.now();
 }
 
 // ---- locations ---------------------------------------------------------------------------
@@ -321,7 +336,7 @@ async function refreshLive(ctx, opts) {
         accountId: prev.accountId || (id && id.accountId) || null,
         plan: prev.plan || (id && id.plan) || null,
         authMode: (id && id.authMode) || prev.authMode || null,
-        capturedAt: prev.capturedAt || nowIso(deps),
+        capturedAt: nowIso(deps),
         updatedAt: nowIso(deps),
         expiresAt: id ? id.expiresAt : null,
         source: prev.source || 'live',
@@ -359,9 +374,53 @@ function listCaptureSlugs(ctx) {
     });
 }
 
+function isSameLiveAccount(savedEmail, savedAccountId, liveId) {
+  if (!liveId || liveId.authMode === 'apikey') return false;
+  if (savedEmail && liveId.email) {
+    return sameCodexLogin({ email: savedEmail, accountId: savedAccountId }, liveId.email, liveId.accountId);
+  }
+  if (savedAccountId && liveId.accountId) {
+    return savedAccountId === liveId.accountId;
+  }
+  return false;
+}
+
+// Decide whether a saved copy's refresh token may already be revoked.
+// All token comparisons stay inside this function: neither a token, nor a hash,
+// nor its length ever leaves.
+function stalenessForCapture(stored, id, authMode, savedEmail, savedAccountId, capturedMs, rawAgeDays, live) {
+  if (authMode === 'apikey' || !id.hasRefreshToken) {
+    return { maybeStale: false, staleReason: null };
+  }
+  if (live && live.present && live.auth && isSameLiveAccount(savedEmail, savedAccountId, live.identity)) {
+    const storedTokens =
+      stored.auth && stored.auth.tokens && typeof stored.auth.tokens === 'object' ? stored.auth.tokens : null;
+    const liveTokens = live.auth.tokens && typeof live.auth.tokens === 'object' ? live.auth.tokens : null;
+    const storedRefresh =
+      storedTokens && typeof storedTokens.refresh_token === 'string' ? storedTokens.refresh_token : null;
+    const liveRefresh = liveTokens && typeof liveTokens.refresh_token === 'string' ? liveTokens.refresh_token : null;
+    if (storedRefresh && liveRefresh && liveRefresh !== storedRefresh) {
+      return { maybeStale: true, staleReason: 'live refresh token changed' };
+    }
+    const liveRefreshMs = live.auth.last_refresh ? Date.parse(live.auth.last_refresh) : NaN;
+    const storedRefreshMs = stored.auth && stored.auth.last_refresh ? Date.parse(stored.auth.last_refresh) : NaN;
+    const baseRefreshMs = Number.isFinite(storedRefreshMs) ? storedRefreshMs : capturedMs;
+    if (Number.isFinite(liveRefreshMs) && Number.isFinite(baseRefreshMs) && liveRefreshMs > baseRefreshMs) {
+      return { maybeStale: true, staleReason: 'live last_refresh is newer' };
+    }
+  }
+  if (rawAgeDays !== null && rawAgeDays > STALE_AGE_DAYS) {
+    return { maybeStale: true, staleReason: 'older than ' + STALE_AGE_DAYS + ' days' };
+  }
+  return { maybeStale: false, staleReason: null };
+}
+
 // Meta is optional: captures made before this adapter existed only have auth.json,
 // and the identity is still recoverable from the stored JWT.
-function captureInfo(ctx, slug) {
+function captureInfo(ctx, slug, opts) {
+  opts = opts || {};
+  const nowMs = clockMs(ctx, opts);
+  const live = opts.live !== undefined ? opts.live : readAuthFile(authPath(ctx));
   const dir = accountDir(ctx, slug);
   const meta = readMeta(ctx, slug) || {};
   const stored = readAuthFile(path.join(dir, 'auth.json'));
@@ -374,15 +433,27 @@ function captureInfo(ctx, slug) {
       capturedAt = null;
     }
   }
-  const due = stored.auth ? needsRefresh(stored.auth) : { needs: false, reason: 'missing', expiresAt: null };
+  const capturedMs = capturedAt ? Date.parse(capturedAt) : NaN;
+  const rawAgeDays = Number.isFinite(capturedMs) ? Math.max(0, (nowMs - capturedMs) / DAY_MS) : null;
+  const ageDays = rawAgeDays !== null ? Math.round(rawAgeDays * 10) / 10 : null;
+  const email = normalizeEmail(meta.email) || id.email || '';
+  const accountId = meta.accountId || id.accountId || null;
+  const authMode = meta.authMode || id.authMode || null;
+  const stale = stalenessForCapture(stored, id, authMode, email, accountId, capturedMs, rawAgeDays, live);
+  const due = stored.auth
+    ? needsRefresh(stored.auth, { now: nowMs })
+    : { needs: false, reason: 'missing', expiresAt: null };
   return {
     tool: SURFACE,
     slug: slug,
-    email: normalizeEmail(meta.email) || id.email || '',
-    accountId: meta.accountId || id.accountId || null,
+    email: email,
+    accountId: accountId,
     plan: meta.plan || id.plan || null,
-    authMode: meta.authMode || id.authMode || null,
+    authMode: authMode,
     capturedAt: capturedAt,
+    ageDays: ageDays,
+    maybeStale: stale.maybeStale,
+    staleReason: stale.staleReason,
     expiresAt: id.expiresAt || meta.expiresAt || null,
     usable: !!(stored.auth && (id.hasApiKey || id.hasRefreshToken || id.expiresAt)),
     needsRefresh: due.needs,
@@ -391,10 +462,13 @@ function captureInfo(ctx, slug) {
   };
 }
 
-function listCaptures(ctx) {
+function listCaptures(ctx, opts) {
+  opts = opts || {};
+  const nowMs = clockMs(ctx, opts);
+  const live = opts.live !== undefined ? opts.live : readAuthFile(authPath(ctx));
   return listCaptureSlugs(ctx)
     .map(function (slug) {
-      return captureInfo(ctx, slug);
+      return captureInfo(ctx, slug, { now: nowMs, live: live });
     })
     .sort(function (a, b) {
       return a.slug.localeCompare(b.slug);
@@ -513,7 +587,7 @@ function capture(ctx, opts) {
     accountId: id.accountId || prev.accountId || null,
     plan: id.plan || prev.plan || null,
     authMode: id.authMode || prev.authMode || null,
-    capturedAt: prev.capturedAt || at,
+    capturedAt: at,
     updatedAt: at,
     expiresAt: id.expiresAt || null,
     source: opts.source || prev.source || 'live',
@@ -538,16 +612,45 @@ function removeCapture(ctx, slug) {
 
 // ---- live status -------------------------------------------------------------------------
 
+function newestCaptureSlug(ctx, accounts) {
+  if (!accounts || !accounts.length) return null;
+  const usable = accounts.filter(function (a) {
+    return a.usable;
+  });
+  const pool = usable.length ? usable : accounts;
+  let best = null;
+  let bestMs = -Infinity;
+  pool.forEach(function (a) {
+    let ts = a.capturedAt ? Date.parse(a.capturedAt) : NaN;
+    if (!Number.isFinite(ts)) {
+      const meta = readMeta(ctx, a.slug);
+      if (meta && meta.updatedAt) ts = Date.parse(meta.updatedAt);
+    }
+    const score = Number.isFinite(ts) ? ts : -Infinity;
+    if (!best || score > bestMs) {
+      best = a.slug;
+      bestMs = score;
+    }
+  });
+  return best;
+}
+
 function status(ctx, opts) {
   const deps = depsOf(opts);
   const file = authPath(ctx);
   const live = readAuthFile(file);
+  const nowMs = clockMs(ctx, opts);
   const id = live.identity;
-  const due = live.auth ? needsRefresh(live.auth) : null;
+  const due = live.auth ? needsRefresh(live.auth, { now: nowMs }) : null;
+  const accounts = listCaptures(ctx, { now: nowMs, live: live });
+  const liveMissing = !live.present && !live.error;
+  const suggest = liveMissing && accounts.length ? newestCaptureSlug(ctx, accounts) : null;
   return {
     tool: SURFACE,
     path: file,
     signedIn: !!(live.present && live.auth),
+    liveMissing: liveMissing,
+    suggest: suggest,
     live:
       live.present && live.auth
         ? {
@@ -563,7 +666,7 @@ function status(ctx, opts) {
         : null,
     error: live.error || null,
     running: runningProcesses(ctx, deps),
-    accounts: listCaptures(ctx),
+    accounts: accounts,
   };
 }
 
@@ -801,6 +904,7 @@ export {
   TOKEN_URL,
   CLIENT_ID,
   REFRESH_THRESHOLD_MS,
+  STALE_AGE_DAYS,
   codexHome,
   authPath,
   surfaceRoot,
@@ -809,6 +913,7 @@ export {
   needsRefresh,
   refreshAuth,
   refreshLive,
+  captureInfo,
   listCaptures,
   resolveCapture,
   capture,

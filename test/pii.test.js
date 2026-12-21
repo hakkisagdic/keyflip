@@ -5,6 +5,7 @@
 // configDir, overlap resolution (no double-redact), counts, and the opt-in LLM hook with an
 // INJECTED fake fetch (applies spans; no-op when url is unset or the fetch throws). No network,
 // no clock — deterministic.
+import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
@@ -277,4 +278,81 @@ test('scrubViaLLM ignores out-of-range or malformed spans', async function () {
     });
   };
   assert.strictEqual(await pii.scrubViaLLM(text, { url: 'http://x', fetch: fakeFetch }), 'short');
+});
+
+// ---- spans that overlap in part -----------------------------------------------------------
+
+test('a token rule that runs into a split private key leaves no part of either', function () {
+  const line = () => crypto.randomBytes(48).toString('base64');
+  const header = (edge) => ['-----', edge, ' RSA PRIVATE', ' KEY-----'].join('');
+  for (let i = 0; i < 20; i++) {
+    const body = [line(), line()];
+    const tail = body.join('\n') + '\n' + header('END');
+    const token = 'AI' + 'za' + crypto.randomBytes(20).toString('hex').slice(0, 35);
+    const cases = [
+      ['Bearer ' + tail, '[REDACTED:secret]'],
+      ['api_key = ' + tail, 'api_key = [REDACTED:secret]'],
+      [JSON.stringify({ api_key: tail, next: 1 }), '{"api_key":"[REDACTED:secret]","next":1}'],
+      ['saw ' + token + header('BEGIN') + '\n' + body.join('\n') + '\nthen prose', 'saw [REDACTED:secret]\nthen prose'],
+    ];
+    for (const [text, want] of cases) {
+      const r = pii.scrub(text);
+      assert.strictEqual(r.text, want);
+      assert.deepStrictEqual({ ...r.counts }, { secret: 1 });
+      assert.strictEqual(pii.redactString(text, pii.detect(text)), want);
+    }
+  }
+});
+
+test('spans that overlap in part become one: the union, counted once, secret when either is', function () {
+  const span = (start, end, label) => ({ start, end, label });
+  const s = '0123456789abcdef';
+  for (const [spans, want] of [
+    [[span(1, 5, 'email'), span(3, 8, 'phone')], '0[REDACTED:email]89abcdef'],
+    [[span(1, 5, 'email'), span(3, 8, 'secret')], '0[REDACTED:secret]89abcdef'],
+    [[span(1, 5, 'secret'), span(3, 8, 'email')], '0[REDACTED:secret]89abcdef'],
+    [[span(1, 5, 'a'), span(3, 8, 'b'), span(7, 10, 'secret')], '0[REDACTED:secret]abcdef'],
+    // Nested: the outer one wins and keeps its label. Touching: two spans.
+    [[span(1, 8, 'email'), span(3, 5, 'secret')], '0[REDACTED:email]89abcdef'],
+    [[span(1, 8, 'email'), span(3, 8, 'secret')], '0[REDACTED:email]89abcdef'],
+    [[span(1, 5, 'email'), span(5, 8, 'phone')], '0[REDACTED:email][REDACTED:phone]89abcdef'],
+  ]) {
+    const before = JSON.stringify(spans);
+    assert.strictEqual(pii.redactString(s, spans), want);
+    assert.strictEqual(pii.redactString(s, spans.slice().reverse()), want);
+    assert.strictEqual(JSON.stringify(spans), before, 'the spans of the caller are not changed');
+  }
+  const custom = [
+    { label: 'team', re: /alpha beta/g },
+    { label: 'place', re: /beta gamma/g },
+  ];
+  const r = pii.scrub('x alpha beta gamma y', { categories: [], custom: custom });
+  assert.strictEqual(r.text, 'x [REDACTED:team] y');
+  assert.deepStrictEqual({ ...r.counts }, { team: 1 });
+});
+
+test('an email and a phone number side by side stay two redactions', function () {
+  const mail = 'ada' + '@' + 'example.test';
+  for (const sep of [' ', ', ', '\n']) {
+    const r = pii.scrub('reach ' + mail + sep + '+14155552671 today');
+    assert.strictEqual(r.text, 'reach [REDACTED:email]' + sep + '[REDACTED:phone] today');
+    assert.deepStrictEqual({ ...r.counts }, { email: 1, phone: 1 });
+  }
+});
+
+test('a merged span has no match when one of its spans has none', function () {
+  const seen = [];
+  const span = (start, end, match) => ({ start, end, label: 'a', ...(match === undefined ? {} : { match }) });
+  const s = '0123456789';
+  for (const [one, two, want] of [
+    [span(1, 5, '1234'), span(3, 8, '34567'), '1234567'],
+    [span(1, 5, '1234'), span(3, 8), undefined],
+    [span(1, 5), span(3, 8, '34567'), undefined],
+  ]) {
+    const [merged] = pii.resolve([one, two]);
+    assert.deepStrictEqual([merged.start, merged.end, merged.match], [1, 8, want]);
+    assert.strictEqual('match' in merged, want !== undefined);
+    seen.push(pii.redactString(s, [one, two]));
+  }
+  assert.deepStrictEqual(new Set(seen), new Set(['0[REDACTED:a]89']));
 });

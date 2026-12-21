@@ -136,12 +136,24 @@ function createExclusive(p, content, st) {
   }
 }
 
+function replaceWith(p, content) {
+  const tmp = p + '.' + makeToken() + '.tmp';
+  try {
+    fs.writeFileSync(tmp, content, { mode: 0o600 });
+    fs.renameSync(tmp, p);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
 // Compare-and-remove: remove `p` only if it still holds exactly `raw`, with every remover of that same
 // content serialized through the guard file guardFor(p, raw). An empty `raw` is removed only if the file is
 // still empty AND old (an empty file is not unique: a new holder's mid-write file is empty too).
 // -> 'removed' | 'changed' (the file is gone or no longer `raw`: nothing removed) | 'busy' (another remover
 // holds the guard right now; it will finish the job).
-function removeIfSame(p, raw, staleMs, st, depth) {
+// With `next` the file is not removed but replaced by a file holding `next`, in one step and under the same guard
+// ('removed' then says that `raw` is gone). acquire() and release() never pass it; lockfile.js does.
+function removeIfSame(p, raw, staleMs, st, depth, next) {
   const guard = guardFor(p, raw);
   const mine = holderContent();
   for (let tries = 0; tries < 5; tries++) {
@@ -149,7 +161,8 @@ function removeIfSame(p, raw, staleMs, st, depth) {
       try {
         if (readRaw(p) !== raw) return 'changed';
         if (raw === '' && emptyIsStale(p, staleMs) !== true) return 'changed';
-        fs.rmSync(p, { force: true });
+        if (next === undefined) fs.rmSync(p, { force: true });
+        else replaceWith(p, next);
         return 'removed';
       } finally {
         // our own guard; once the remove above is decided, a guard for this content guards nothing more
@@ -251,4 +264,14 @@ function busyMessage(what, err, opts) {
   );
 }
 
-export { acquire, EXIT_TEMPFAIL, isBusy, busyMessage, pidAlive as _pidAlive, guardFor as _guardFor };
+export {
+  acquire,
+  EXIT_TEMPFAIL,
+  isBusy,
+  busyMessage,
+  createExclusive,
+  removeIfSame,
+  readRaw,
+  pidAlive as _pidAlive,
+  guardFor as _guardFor,
+};

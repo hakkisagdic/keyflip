@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import struct
@@ -21,6 +22,7 @@ import threading
 import time
 from typing import Any, Callable
 import urllib.parse
+import zlib
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11435
@@ -33,6 +35,8 @@ MAX_INPUT_ITEMS = 256
 MIN_DIMENSIONS = 32
 MAX_DIMENSIONS = 4096
 FAKE_DEFAULT_DIMS = 64
+# The opening "<" of a literal model control token such as <|image_pad|>, when the whole token follows.
+_CONTROL_TOKEN_OPEN = re.compile(r"<(?=\|[A-Za-z0-9_]+\|>)")
 
 
 class HttpError(Exception):
@@ -92,6 +96,117 @@ def is_supported_image(data: bytes) -> bool:
     return False
 
 
+def _validate_png_bytes(data: bytes) -> None:
+    offset = 8
+    seen_ihdr = False
+    seen_idat = False
+    seen_iend = False
+    idat_head = bytearray()
+    idat_total = 0
+    while offset < len(data):
+        if offset + 12 > len(data):
+            raise HttpError(400, "invalid PNG image: truncated chunk header")
+        length = struct.unpack_from("!I", data, offset)[0]
+        ctype = data[offset + 4 : offset + 8]
+        if any(not (65 <= b <= 90 or 97 <= b <= 122) for b in ctype):
+            raise HttpError(400, "invalid PNG image: corrupt chunk type")
+        if offset + 12 + length > len(data):
+            raise HttpError(400, "invalid PNG image: truncated chunk data")
+        chunk_data = data[offset + 8 : offset + 8 + length]
+        if not seen_ihdr:
+            if ctype != b"IHDR" or length != 13:
+                raise HttpError(400, "invalid PNG image: invalid IHDR")
+            w, h = struct.unpack_from("!II", chunk_data, 0)
+            if w == 0 or h == 0:
+                raise HttpError(400, "invalid PNG image: zero dimensions")
+            seen_ihdr = True
+        elif ctype == b"IDAT":
+            seen_idat = True
+            if len(idat_head) < 65536:
+                take = min(len(chunk_data), 65536 - len(idat_head))
+                idat_head.extend(chunk_data[:take])
+            idat_total += length
+        elif ctype == b"IEND":
+            if length != 0:
+                raise HttpError(400, "invalid PNG image: invalid IEND")
+            seen_iend = True
+            break
+        offset += 12 + length
+
+    if not seen_ihdr:
+        raise HttpError(400, "invalid PNG image: missing IHDR")
+    if not seen_iend:
+        raise HttpError(400, "invalid PNG image: truncated (missing IEND)")
+    if not seen_idat:
+        raise HttpError(400, "invalid PNG image: missing IDAT")
+
+    decomp = zlib.decompressobj()
+    try:
+        decomp.decompress(bytes(idat_head), 65536)
+        if idat_total <= 65536 and not decomp.unconsumed_tail:
+            decomp.flush()
+            if not decomp.eof:
+                raise HttpError(400, "invalid PNG image: truncated compressed data")
+    except zlib.error as exc:
+        raise HttpError(400, "invalid PNG image: corrupt compressed data") from exc
+
+
+def validate_image_bytes(data: bytes) -> None:
+    if not is_supported_image(data):
+        raise HttpError(400, "unsupported image format")
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        _validate_png_bytes(data)
+        return
+    if data.startswith(b"\xff\xd8\xff"):
+        if len(data) < 4 or b"\xff\xd9" not in data[2:]:
+            raise HttpError(400, "invalid JPEG image: truncated (missing EOI)")
+        return
+    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+        if len(data) < 14:
+            raise HttpError(400, "invalid GIF image: truncated or invalid header")
+        w, h = struct.unpack_from("<HH", data, 6)
+        if w == 0 or h == 0 or b";" not in data[13:]:
+            raise HttpError(400, "invalid GIF image: truncated or invalid header")
+        return
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        riff_size = struct.unpack_from("<I", data, 4)[0]
+        if riff_size < 4 or len(data) < 8 + riff_size:
+            raise HttpError(400, "invalid WebP image: truncated RIFF payload")
+        return
+
+
+def _sanitize_error_detail(exc: BaseException) -> str:
+    msg = " ".join(str(exc).split()).strip()
+    if not msg:
+        return type(exc).__name__
+    return msg[:200]
+
+
+def _decode_pil_image(image_bytes: bytes) -> Any:
+    from PIL import Image
+
+    decode_errs: list[type[BaseException]] = [
+        OSError,
+        ValueError,
+        EOFError,
+        SyntaxError,
+        zlib.error,
+        struct.error,
+    ]
+    for attr in ("UnidentifiedImageError", "DecompressionBombError"):
+        cls = getattr(Image, attr, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException):
+            decode_errs.append(cls)
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img.load()
+            return img.convert("RGB")
+    except HttpError:
+        raise
+    except tuple(decode_errs) as exc:
+        raise HttpError(400, f"cannot decode image: {_sanitize_error_detail(exc)}") from exc
+
+
 def resolve_allowed_image(image_path: str, allow_dirs: list[str], max_bytes: int) -> bytes:
     if not isinstance(image_path, str) or not image_path:
         raise HttpError(400, "image_path must be a non-empty string")
@@ -121,8 +236,7 @@ def resolve_allowed_image(image_path: str, allow_dirs: list[str], max_bytes: int
         data = fh.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise HttpError(413, "image file too large")
-    if not is_supported_image(data):
-        raise HttpError(400, "unsupported image format")
+    validate_image_bytes(data)
     return data
 
 
@@ -139,14 +253,32 @@ def _decode_base64_image(raw: str) -> bytes:
         data = base64.b64decode(payload, validate=True)
     except Exception as exc:
         raise HttpError(400, "invalid base64 image payload") from exc
-    if not is_supported_image(data):
-        raise HttpError(400, "unsupported image format")
+    validate_image_bytes(data)
     return data
+
+
+def neutralize_control_tokens(text: str) -> str:
+    """Put a zero-width space inside each literal control token.
+
+    The processor reads such a token in plain text as a real one (an image placeholder without an
+    image raises). Only the model input changes; the caller's stored text and its hash do not.
+    """
+    return _CONTROL_TOKEN_OPEN.sub("<\u200b", text)
+
+
+def _error_place(exc: BaseException) -> str:
+    """`file:line` of the innermost frame: the bare file name, never the exception message."""
+    tb = exc.__traceback__
+    if tb is None:
+        return "unknown"
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    return f"{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}"
 
 
 def normalize_item(raw: Any, allow_dirs: list[str], max_bytes: int) -> NormalizedItem:
     if isinstance(raw, str):
-        return NormalizedItem(text=raw, image_bytes=None)
+        return NormalizedItem(text=neutralize_control_tokens(raw), image_bytes=None)
     if not isinstance(raw, dict):
         raise HttpError(400, "item must be a string or an object")
 
@@ -172,6 +304,8 @@ def normalize_item(raw: Any, allow_dirs: list[str], max_bytes: int) -> Normalize
     elif image_path is not None:
         image_bytes = resolve_allowed_image(image_path, allow_dirs, max_bytes)
 
+    if text is not None:
+        text = neutralize_control_tokens(text)
     return NormalizedItem(text=text, image_bytes=image_bytes)
 
 
@@ -422,10 +556,7 @@ class ModelRuntime:
         if item.text is not None:
             entry["text"] = item.text
         if item.image_bytes is not None:
-            from PIL import Image
-
-            with Image.open(io.BytesIO(item.image_bytes)) as img:
-                entry["image"] = img.convert("RGB")
+            entry["image"] = _decode_pil_image(item.image_bytes)
         if instruction is not None:
             entry["instruction"] = instruction
         return entry
@@ -669,6 +800,8 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
                 instruction = body.get("instruction")
                 if instruction is not None and not isinstance(instruction, str):
                     raise HttpError(400, "instruction must be a string")
+                if instruction is not None:
+                    instruction = neutralize_control_tokens(instruction)
 
                 items = [
                     normalize_item(it, srv.config.allow_dirs, srv.config.max_body_bytes)
@@ -701,6 +834,8 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
                 instruction = body.get("instruction")
                 if instruction is not None and not isinstance(instruction, str):
                     raise HttpError(400, "instruction must be a string")
+                if instruction is not None:
+                    instruction = neutralize_control_tokens(instruction)
 
                 query_item = normalize_item(
                     body["query"], srv.config.allow_dirs, srv.config.max_body_bytes
@@ -731,6 +866,8 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status, {"error": exc.message})
         except Exception as exc:
             status = 500
+            # The message may quote the input, so only the class and the place are logged.
+            srv.log_fn(f"POST {clean_path} error={type(exc).__name__} at {_error_place(exc)}")
             self._send_json(500, {"error": f"internal error: {type(exc).__name__}"})
         finally:
             self._emit_log("POST", clean_path, item_count, status, start_ns)
