@@ -7,7 +7,11 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as login from '../src/login.js';
-import { homeEnv } from './helpers.js';
+import * as profiles from '../src/profiles.js';
+import * as oauth from '../src/oauth.js';
+import * as claudesources from '../src/claudesources.js';
+import * as quotatable from '../src/quotatable.js';
+import { homeEnv, makeCtx } from './helpers.js';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
@@ -107,3 +111,197 @@ test('extractCode survives a malformed percent-encoding instead of throwing', fu
   assert.strictEqual(login.extractCode('https://x/cb?code=a%2Fb&state=1'), 'a/b');
   assert.strictEqual(login.extractCode('  plaincode  '), 'plaincode');
 });
+
+// ---- FAB-4861: a saved name takes only its own account ----
+
+const blobOf = (who, expiresAt) =>
+  JSON.stringify({
+    claudeAiOauth: {
+      accessToken: 'FAKE-AT-' + who,
+      refreshToken: 'FAKE-RT-' + who,
+      expiresAt: expiresAt === undefined ? Date.now() + 8 * 3600e3 : expiresAt,
+      scopes: ['user:profile'],
+    },
+  });
+
+// 'work' and 'home' are saved with old logins; the browser signs in as `who` (null: `claude auth status` says nothing).
+function savedTwo(who) {
+  const ctx = makeCtx();
+  for (const n of ['work', 'home']) {
+    profiles.write(ctx.configDir, {
+      name: n,
+      email: n + '@example.test',
+      oauthAccount: { emailAddress: n + '@example.test' },
+    });
+    ctx.store.setProfile(n, blobOf('old-' + n, 1000));
+  }
+  const iso = tmp();
+  fs.writeFileSync(path.join(iso, '.credentials.json'), blobOf('new'));
+  const run = () => ({ code: 0, stdout: who ? JSON.stringify({ loggedIn: true, email: who, orgId: 'org-1' }) : '' });
+  const disk = () =>
+    fs
+      .readdirSync(ctx.configDir, { recursive: true })
+      .map(String)
+      .sort()
+      .filter((f) => fs.statSync(path.join(ctx.configDir, f)).isFile())
+      .map((f) => f + '\n' + fs.readFileSync(path.join(ctx.configDir, f), 'utf8'));
+  const state = () => JSON.stringify([disk(), ctx.store.getProfile('work'), ctx.store.getProfile('home')]);
+  const capture = (opts) => login.captureFromIso(ctx, iso, {}, Object.assign({ run: run }, opts));
+  return { ctx, capture, state };
+}
+
+test('login <saved name> with another account in the browser: code mismatch, nothing is written', function () {
+  // the other account is saved too (its profile was refreshed before), or is not known at all
+  for (const who of ['home@example.test', 'stranger@example.test']) {
+    const t = savedTwo(who);
+    const before = t.state();
+    assert.throws(
+      () => t.capture({ name: 'work' }),
+      function (e) {
+        assert.strictEqual(e.code, 'mismatch');
+        assert.strictEqual(e.actual, who);
+        assert.match(e.message, /not work@example\.test; nothing was saved/);
+        assert.match(e.help, /private window/);
+        assert.ok(e.help.includes(login.SIGN_IN_URL) && e.help.includes('keyflip login work --manual'));
+        assert.doesNotMatch(e.message + e.help, /--fresh|browser logout/);
+        return true;
+      },
+    );
+    assert.strictEqual(t.state(), before);
+  }
+});
+
+test('login <saved name>: an account that cannot be checked, or an --email of another one, writes nothing', function () {
+  const t = savedTwo(null);
+  const before = t.state();
+  assert.throws(
+    () => t.capture({ name: 'work' }),
+    (e) => e.code === 'unverified',
+  );
+  assert.throws(
+    () => t.capture({ name: 'work', email: 'home@example.test' }),
+    (e) => e.code === 'name-taken',
+  );
+  assert.throws(
+    () => login.performLogin(t.ctx, { name: 'work', email: 'home@example.test' }),
+    (e) => e.code === 'name-taken',
+    'said before a browser opens',
+  );
+  assert.strictEqual(t.state(), before);
+});
+
+test('login <saved name>: the same account (any letter case) is refreshed in its own slot', function () {
+  const t = savedTwo('Work@Example.test');
+  // a second name for the same account must not take the login the person gave to `work`
+  profiles.write(t.ctx.configDir, { name: 'again', email: 'work@example.test', oauthAccount: {} });
+  const home = t.ctx.store.getProfile('home');
+  const r = t.capture({ name: 'work' });
+  assert.deepStrictEqual([r.status, r.name, r.email], ['refreshed', 'work', 'Work@Example.test']);
+  assert.match(t.ctx.store.getProfile('work'), /FAKE-AT-new/);
+  assert.strictEqual(t.ctx.store.getProfile('again'), null);
+  assert.strictEqual(t.ctx.store.getProfile('home'), home);
+  const n = savedTwo('new@example.test').capture({ name: 'fresh1' });
+  assert.deepStrictEqual([n.status, n.name], ['captured', 'fresh1']);
+});
+
+test('a successful login clears the stored refresh failure and the "login dead" mark, of that account only', function () {
+  const t = savedTwo('work@example.test');
+  const failed = {
+    lastAttemptAt: '2026-01-01T22:52:00.000Z',
+    lastResult: 'dead',
+    lastError: 'invalid_grant',
+    expiresAt: 1000,
+    deadForExpiresAt: 1000,
+  };
+  oauth.writeRefreshState(t.ctx, { _meta: { lastRunAt: '2026-01-01T22:52:00.000Z' }, work: failed, home: failed });
+  const src = path.join(t.ctx.configDir, claudesources.FILE);
+  const mark = {
+    dead: true,
+    lastReason: 'headers: refused',
+    usage: { five_hour: 1 },
+    at: 5,
+    tries: { headers: { until: 9e15 }, web: { until: 7 } },
+  };
+  fs.writeFileSync(src, JSON.stringify({ work: mark, home: mark }));
+  const cache = path.join(t.ctx.configDir, '.usage-cache.json');
+  fs.writeFileSync(cache, JSON.stringify({ work: { at: 1, status: 'expired' }, home: { at: 1, status: 'expired' } }));
+  const line = (n) => oauth.formatTokenStatusLine(oauth.tokenStatusForAccount(t.ctx, n));
+  assert.match(line('work'), /refresh failed .* run: keyflip login work/);
+
+  t.capture({ name: 'work' });
+
+  assert.doesNotMatch(line('work'), /refresh failed|EXPIRED|keyflip login/);
+  assert.match(line('home'), /refresh failed/, 'another account keeps its own failure');
+  assert.ok(oauth.readRefreshState(t.ctx)._meta.lastRunAt);
+  const st = JSON.parse(fs.readFileSync(src, 'utf8'));
+  assert.deepStrictEqual(st.work, { usage: { five_hour: 1 }, at: 5, tries: { web: { until: 7 } } });
+  assert.strictEqual(st.home.dead, true);
+  assert.deepStrictEqual(Object.keys(JSON.parse(fs.readFileSync(cache, 'utf8'))), ['home']);
+});
+
+test('after a login the quota row of the account no longer says "login dead"', async function () {
+  const t = savedTwo('work@example.test');
+  fs.writeFileSync(
+    path.join(t.ctx.configDir, claudesources.FILE),
+    JSON.stringify({ work: { dead: true }, home: { dead: true } }),
+  );
+  const says = async (n) => {
+    const rows = await quotatable.buildRows(t.ctx, { nowMs: Date.now() });
+    return JSON.stringify(rows.filter((r) => r.tool === 'claude' && r.account === n));
+  };
+  assert.match(await says('work'), /login dead/);
+  t.capture({ name: 'work' });
+  assert.doesNotMatch(await says('work'), /login dead/);
+  assert.match(await says('home'), /login dead/);
+});
+
+test(
+  'CLI: keyflip login <saved name> prints the mismatch with the way out, and names the account on success',
+  { skip: process.platform === 'win32' },
+  function () {
+    const home = tmp();
+    const env = homeEnv(home);
+    const configDir = env.KEYFLIP_CONFIG_DIR;
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), '');
+    profiles.write(configDir, {
+      name: 'work',
+      email: 'work@example.test',
+      oauthAccount: { emailAddress: 'work@example.test' },
+    });
+    const bin = path.join(home, 'bin');
+    fs.mkdirSync(bin);
+    // a stand-in `claude`: it signs in as $FAKE_WHO, with no browser and no network
+    fs.writeFileSync(
+      path.join(bin, 'claude'),
+      '#!/bin/sh\necho "$@" >> "$FAKE_LOG"\ncase "$2" in\nlogin) printf %s "$FAKE_BLOB" > "$CLAUDE_CONFIG_DIR/.credentials.json";;\n' +
+        'status) echo "{\\"loggedIn\\":true,\\"email\\":\\"$FAKE_WHO\\"}";;\nesac\n',
+      { mode: 0o755 },
+    );
+    Object.assign(env, {
+      PATH: bin + path.delimiter + process.env.PATH,
+      FAKE_BLOB: blobOf('new'),
+      FAKE_LOG: path.join(home, 'log'),
+    });
+    const go = (who) =>
+      _child_process.spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', 'keyflip.js'), 'login', 'work'], {
+        encoding: 'utf8',
+        input: '',
+        env: Object.assign({}, env, { FAKE_WHO: who }),
+      });
+    const bad = go('home@example.test');
+    const said = bad.stdout + bad.stderr;
+    assert.notStrictEqual(bad.status, 0);
+    assert.match(
+      said,
+      /mismatch: the browser is signed in as home@example\.test, not work@example\.test; nothing was saved/,
+    );
+    assert.ok(said.includes(login.SIGN_IN_URL) && /private window/.test(said), said);
+    assert.doesNotMatch(said, /--fresh|browser logout/);
+    assert.ok(!fs.readdirSync(configDir).some((f) => /home/.test(f)));
+    assert.match(fs.readFileSync(env.FAKE_LOG, 'utf8'), /auth login --claudeai --email work@example\.test/);
+    const ok = go('work@example.test');
+    assert.strictEqual(ok.status, 0, ok.stdout + ok.stderr);
+    assert.match(ok.stdout, /refreshed the saved login of 'work' \(work@example\.test\)/);
+  },
+);

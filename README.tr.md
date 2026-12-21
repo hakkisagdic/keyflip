@@ -138,6 +138,7 @@ keyflip onboard [--manual] [--sso] [--console]   # tam ilk-kurulum: hesap başı
                               #   hizala, chatleri eşitle, sıradakini sor ("p" = API-key provider; --sso = kurumsal)
 keyflip setup                 # hafif: Claude'da giriş yap, keyflip algılayıp yakalar
 keyflip login [ad] [--email x] [--sso] [--console]   # resmi tarayıcı akışı, izole + yakala (--sso = kurumsal)
+                              #   kayıtlı bir ad yalnız kendi hesabını kabul eder: başkası reddedilir, hiçbir şey yazılmaz
 keyflip login <ad> --long-lived   # tek tarayıcı tıkıyla BİR YILLIK CLI token'ı (yalnız çıkarım);
                               #   hesabın normal girişi tamamen ölünce geçişler bunu kullanır
 keyflip add [ad] [--app] [--dry-run]   # girişli hesap(lar)ı kaydet — CLI + masaüstü uygulaması (--dry-run = yalnız plan)

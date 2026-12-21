@@ -73,6 +73,17 @@ function writeState(ctx, st) {
   }
 }
 
+// A new login of this account was saved: the marks of the old one go, and its token is asked again at once. The last
+// reading stays (the same account), with its age.
+function forgetLoginFailure(ctx, name) {
+  const st = readState(ctx);
+  const e = st[name];
+  if (!e) return;
+  ['dead', 'duplicateOf', 'lastReason', 'proof'].forEach((k) => delete e[k]);
+  if (e.tries && typeof e.tries === 'object') delete e.tries.headers;
+  writeState(ctx, st);
+}
+
 // ---- the headers source ----------------------------------------------------------------------------
 
 function hdr(res, name) {
@@ -854,6 +865,7 @@ export {
   ownerSteps,
   intervalMs,
   readState,
+  forgetLoginFailure,
 };
 // `usage.sources` switches the whole ladder off
 function enabled(ctx) {

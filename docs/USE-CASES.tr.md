@@ -80,13 +80,14 @@ some-cmd | keyflip add work --token -   # ...veya stdin'den (sır asla argv'de d
 ```bash
 keyflip login                        # izole bir dizinde resmî `claude auth login`
 keyflip login work --email a@b.com   # e-postayı önceden doldur
-keyflip login --fresh                # önce tarayıcının claude.ai'ını temizle (uyumsuzluğu önle)
+keyflip login --fresh                # önce her tarayıcıda claude.ai'ı temizle (eklentinin bağlantısı kopar)
 keyflip login --manual               # kodu/URL'yi kendin yapıştır (e-posta kodu, SSO)
 ```
 - Tek insan adımı: açılan tarayıcıda onaylamak.
 - **Dikkat:** OAuth tarayıcının mevcut claude.ai oturumunu kullanır. Tarayıcı *başka*
-  bir hesaptaysa keyflip ONU yakalar ve uyarır. `--fresh` veya önce
-  `keyflip browser logout` ile çöz.
+  bir hesaptaysa keyflip ONU yakalar; kayıtlı bir ad ya da `--email` verdiysen reddeder ve
+  hiçbir şey yazmaz. Çözüm: `keyflip login <ad> --manual` çalıştır, yazdığı URL'yi özel
+  pencerede aç. (`--fresh` bütün tarayıcılarda claude.ai oturumunu kapatır.)
 
 ---
 

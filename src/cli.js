@@ -610,8 +610,8 @@ function usage() {
   print('                                 captures each account (no browser drive)');
   print('  keyflip login [name] [--email x] [--fresh|--manual] [--sso] [--console]   sign in via the');
   print('                                 official flow and capture it (isolated — current login NOT');
-  print('                                 disturbed; --fresh clears the browser first; --manual pastes');
-  print('                                 the code/URL; --sso = enterprise SSO; --console = Console acct)');
+  print('                                 disturbed; a saved name takes only its own account; --fresh clears');
+  print('                                 the browser first; --manual pastes the code/URL; --sso = enterprise SSO; --console = Console acct)');
   print('  keyflip login <name> --long-lived   one browser click for a ONE-YEAR CLI token (setup-token');
   print('                                 flow); switches use it when the normal login is dead.');
   print('                                 Inference-only: Remote Control / Claude in Chrome need a full login');
@@ -18025,9 +18025,7 @@ async function cmdLoginLongLived(ctx, name, email) {
     if (e.code === 'mismatch')
       return fail(
         e.message +
-          ' — nothing was saved.\nFix: sign that browser into claude.ai as the right account (' +
-          style.bold('keyflip browser logout') +
-          ' clears it), then retry.',
+          ' — nothing was saved.\nFix: run it again and open the URL it prints in a private window signed in as the right account.',
       );
     if (e.code === 'timeout') return fail('no authorization arrived within 10 minutes — nothing was saved.');
     return fail(e.message + ' — nothing was saved.');
@@ -18102,7 +18100,9 @@ async function cmdLogin(ctx, rest) {
   print(style.bold('keyflip login') + ' — sign in to a Claude account (your current login stays put).');
   print(
     'A browser will open. ' +
-      (email ? 'Sign in as ' + style.bold(email) : 'Sign in to the account you want to add') +
+      (email || (name && profiles.email(ctx.configDir, name))
+        ? 'Sign in as ' + style.bold(email || profiles.email(ctx.configDir, name))
+        : 'Sign in to the account you want to add') +
       (manual
         ? ' — sign in however you like (email code, magic link); paste the code/URL when asked.\n'
         : ' and approve — then I capture it automatically.\n'),
@@ -18118,15 +18118,7 @@ async function cmdLogin(ctx, rest) {
       : loginmod.performLogin(ctx, { email: email, name: name, useConsole: useConsole, sso: sso, stdio: 'inherit' });
   } catch (e) {
     if (e.code === 'mismatch') {
-      return fail(
-        e.message +
-          '.\nFix: log out of claude.com in that browser (' +
-          style.bold('keyflip browser logout') +
-          ", or 'switch account' on the login page), then retry:  keyflip login " +
-          (name || (email ? email.split('@')[0] : '<name>')) +
-          (email ? ' --email ' + email : '') +
-          ' --fresh',
-      );
+      return fail('mismatch: ' + e.message + '.\n' + e.help);
     }
     return fail(e.message + (e.code === 'no-cred' ? ' — nothing saved. (Please report this.)' : ''));
   }
@@ -18136,11 +18128,13 @@ async function cmdLogin(ctx, rest) {
     '\n' +
       style.ok('✅') +
       ' ' +
-      res.status +
-      " '" +
+      (res.status === 'refreshed' ? "refreshed the saved login of '" : "saved a new account '") +
       style.bold(res.name) +
       "'" +
-      (res.email ? ' (' + res.email + ')' : '') +
+      ' (' +
+      (res.email || 'e-mail unknown') +
+      ')' +
+      (name && name !== res.name ? ", which is the name this account already has (not '" + name + "')" : '') +
       ' — your current login is untouched. Switch with: ' +
       style.bold('keyflip ' + res.name),
   );

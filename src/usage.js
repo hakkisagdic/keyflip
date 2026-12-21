@@ -584,6 +584,19 @@ function readCache(ctx) {
   return cache;
 }
 
+// A new login of this account was saved: "expired" or "this sign-in kind has no usage" was said of the old one.
+function forgetFailedRead(ctx, name) {
+  const cache = readCache(ctx);
+  const st = cache[name] && cache[name].status;
+  if (st !== 'expired' && st !== 'unsupported') return;
+  delete cache[name];
+  try {
+    atomicWrite(cachePath(ctx), JSON.stringify(cache), 0o600);
+  } catch {
+    /* best effort */
+  }
+}
+
 // A cache entry as a result row. `fresh` = within TTL; `quiet` = inside a 429 window.
 function rowFromCache(c, nowMs) {
   const usageNow = c.usage || null;
@@ -1245,6 +1258,7 @@ function weeklyResetOf(info) {
 }
 
 export {
+  forgetFailedRead,
   fetchUsage,
   fetchUsageDetailed,
   parseUsage,

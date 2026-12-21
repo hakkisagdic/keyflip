@@ -3136,7 +3136,7 @@ const TOOLS = [
     name: 'keyflip_login',
     title: 'Sign in and capture a Claude account',
     description:
-      'Add an account: sign in via the OFFICIAL browser flow in an ISOLATED config (the current login is NOT disturbed) and save the minted token as a keyflip profile. A HUMAN must approve in the browser that opens. The OAuth reuses the browser\'s current claude.ai session, so if the browser is signed into a different account this captures THAT and returns a "mismatch" error — clear it first with keyflip_browser_logout. Interactive + mutating — ask the user, then confirm=true. name/email are optional.',
+      'Add an account: sign in via the OFFICIAL browser flow in an ISOLATED config (the current login is NOT disturbed) and save the minted token as a keyflip profile. A HUMAN must approve in the browser that opens. The OAuth reuses the browser\'s current claude.ai session, so if the browser is signed into a different account than the email or the saved name asks for, nothing is saved and the call fails with "mismatch"; the person then signs in through a private window (the error says how). Interactive + mutating — ask the user, then confirm=true. name/email are optional.',
     inputSchema: {
       type: 'object',
       properties: { name: { type: 'string' }, email: { type: 'string' }, confirm: confirmProp.confirm },
@@ -3150,11 +3150,7 @@ const TOOLS = [
         const res = loginmod.performLogin(ctx, { email: args.email, name: args.name, stdio: 'ignore' });
         return { status: res.status, name: res.name, email: res.email };
       } catch (e) {
-        throw new Error(
-          e.code === 'mismatch'
-            ? e.message + ' — clear the browser with keyflip_browser_logout, then retry'
-            : e.message,
-        );
+        throw new Error(e.code === 'mismatch' ? 'mismatch: ' + e.message + '. ' + e.help : e.message);
       }
     },
   },
