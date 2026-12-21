@@ -821,8 +821,9 @@ function forOpenai(up, info, plan) {
 // The virtual key of a request (FAB-3370) -> { grant } (null when it carries none) or { refusal }.
 function virtualKeyOf(ctx, reqInfo, client, nowMs) {
   const secret = virtualkeys.secretFrom(reqInfo.headers);
+  const required = heldSetting(ctx, 'proxy.requireVirtualKey') === true;
   if (!secret) {
-    if (heldSetting(ctx, 'proxy.requireVirtualKey', false) !== true) return { grant: null };
+    if (!required) return { grant: null };
     return {
       refusal: {
         status: 401,
@@ -847,32 +848,47 @@ function virtualKeyOf(ctx, reqInfo, client, nowMs) {
 }
 
 // A protective setting. A config.json that is broken for a moment (a hand edit) reads as all defaults, which
-// would switch the protection off without a word: then the last value this proxy saw stays in force.
+// would switch the protection off without a word: then the last value this proxy saw stays in force. A proxy
+// that never saw a good one cannot know whether it has to protect anything, so it answers nothing until the
+// file is repaired. A missing file is not broken: it means the defaults.
 const lastSeen = new Map();
-function heldSetting(ctx, key, fallback) {
-  let value = fallback;
+class SettingsUnreadable extends Error {}
+function heldSetting(ctx, key) {
+  const slot = ctx.configDir + '\n' + key;
+  let stored;
   try {
-    value = _config.get(ctx, key);
-    _fsutil.readJsonForWrite(path.join(ctx.configDir, 'config.json'));
+    stored = _fsutil.readJsonForWrite(path.join(ctx.configDir, 'config.json'));
   } catch {
-    const seen = lastSeen.get(ctx.configDir + '\n' + key);
-    return seen === undefined ? value : seen;
+    stored = null;
   }
-  lastSeen.set(ctx.configDir + '\n' + key, value);
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+    if (!lastSeen.has(slot)) throw new SettingsUnreadable();
+    return lastSeen.get(slot);
+  }
+  const value = _config.get(ctx, key);
+  lastSeen.set(slot, value);
   return value;
 }
+
+const SETTINGS_REFUSAL = {
+  status: 503,
+  type: 'api_error',
+  message:
+    "keyflip's config.json cannot be read, so it is unknown whether the outbound guard or a virtual key is " +
+    'required; repair or remove the file, then send the request again',
+};
 
 // The outbound guard (FAB-3371), after the user's own transforms and before any account is chosen, so every
 // retry, failover and model-chain step sends the same checked body. Returns { info, note } or { refusal }.
 function guardRequest(ctx, info, nowMs) {
-  const mode = heldSetting(ctx, 'proxy.guard', 'off');
+  const mode = heldSetting(ctx, 'proxy.guard');
   if (mode === 'off') return { info: info, note: null };
   const res = proxyguard.inspect(ctx, {
     mode: mode,
     path: info.path,
     headers: info.headers,
     body: info.body,
-    categories: proxyguard.parseCategories(cfgString(ctx, 'proxy.guardCategories')),
+    categories: proxyguard.parseCategories(heldSetting(ctx, 'proxy.guardCategories')),
   });
   const what = proxyguard.summary(res);
   if (res.total || res.unreadable) {
@@ -923,9 +939,18 @@ function nextChainModel(chain, current) {
 // Routing (proxy-routes.json) is decided up front from the ORIGINAL request
 // (facts/sticky), then a transformed copy is what actually goes upstream.
 async function handleRequest(ctx, reqInfo, clientRes, opts) {
-  opts = opts || {};
   if (!safeTarget(reqInfo.path)) return refuse(clientRes, TARGET_REFUSAL, null);
   const client = proxytranslate.protocolOf(reqInfo.path);
+  try {
+    return await admitAndDispatch(ctx, reqInfo, clientRes, opts || {}, client);
+  } catch (e) {
+    // Only thrown before anything was sent or answered.
+    if (e instanceof SettingsUnreadable) return refuse(clientRes, SETTINGS_REFUSAL, client);
+    throw e;
+  }
+}
+
+async function admitAndDispatch(ctx, reqInfo, clientRes, opts, client) {
   const vk = virtualKeyOf(ctx, reqInfo, client, (opts.now || Date.now)());
   if (vk.refusal) return refuse(clientRes, vk.refusal, client);
   if (!vk.grant) return dispatch(ctx, reqInfo, clientRes, opts, { client: client, grant: null });

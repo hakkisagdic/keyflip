@@ -263,6 +263,29 @@ test('a config.json broken by a hand edit does not switch a running guard off', 
   assert.strictEqual((await send(ctx, say(EMAIL))).res.statusCode, 400);
 });
 
+test('the guard keeps its own categories while config.json is broken', async function () {
+  const ctx = account(makeCtx());
+  config.set(ctx, 'proxy.guard', 'block');
+  config.set(ctx, 'proxy.guardCategories', 'ipv4');
+  assert.strictEqual((await send(ctx, say('at 203.0.113.77 now'))).res.statusCode, 400);
+  fs.writeFileSync(path.join(ctx.configDir, 'config.json'), '{"proxy.guard": "blo');
+  assert.strictEqual((await send(ctx, say('at 203.0.113.77 now'))).res.statusCode, 400);
+});
+
+test('a proxy that never saw a readable config.json answers 503 until it is repaired; a missing one is fine', async function () {
+  const ctx = account(makeCtx());
+  const file = path.join(ctx.configDir, 'config.json');
+  for (const broken of ['{"proxy.guard": "block"', '', '[]', 'null']) {
+    fs.writeFileSync(file, broken);
+    const r = await send(ctx, say(EMAIL));
+    assert.strictEqual(r.res.statusCode, 503, broken);
+    assert.strictEqual(r.sent, null);
+    assert.match(JSON.parse(r.res.text).error.message, /config\.json cannot be read/);
+  }
+  fs.rmSync(file);
+  assert.strictEqual((await send(ctx, say(EMAIL))).res.statusCode, 200);
+});
+
 test('a chunked upload is guarded over real sockets and leaves with the right length', async function () {
   const ctx = account(makeCtx());
   const got = [];
