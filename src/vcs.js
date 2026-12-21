@@ -53,6 +53,8 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     // a user ever pasted, so it must not enter the versioned repo that `keyflip migrate`/`backup`
     // carry between machines. Reversible either way — `keyflip sessions unarchive` reads the files.
     'archive/',
+    // minute samples of this machine's GPU and Neural Engine (src/compute.js)
+    'compute/',
     '# transient runtime junk',
     '.lock',
     '.lock-*',

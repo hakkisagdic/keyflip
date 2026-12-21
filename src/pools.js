@@ -34,6 +34,9 @@ import * as _lock from './lock.js';
 import * as _notify from './notify.js';
 import * as _ledger from './ledger.js';
 import * as _poolspick from './poolspick.js';
+import * as _poolnotes from './poolnotes.js';
+import * as _compute from './compute.js';
+import * as _kirokeys from './kirokeys.js';
 import { atomicWrite, sortKeys } from './fsutil.js';
 
 // under its own folder: a *.json file next to the account files would be read as a saved account
@@ -54,6 +57,8 @@ const CTRL_RE = /[\u0000-\u001f\u007f]/;
 const HOUR_MS = 3600 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const WEEK_MS = 7 * DAY_MS;
+const GATEWAY_USE = 'gateway use, 7 days';
+const NO_LOG = 'no keysmith usage log on this machine';
 const STALE_LIVE_S = 30 * 60; // a live reader older than this is shown as stale
 const EXPIRY_HORIZON_MS = 7 * DAY_MS; // "will expire unused" looks this far ahead
 const EXPIRY_ALERT_MS = 48 * HOUR_MS; // exception: expiring within 48 h ...
@@ -103,7 +108,8 @@ function pctOf(used, total) {
   return total > 0 ? Math.min(100, Math.max(0, (used / total) * 100)) : null;
 }
 
-// One normalised pool. unit: pct | usd | credits | req | hours. kind: window (renews), balance (expires), spend (a cap over a period).
+// One normalised pool. unit: pct | usd | credits | req | hours. kind: window (renews), balance (expires), spend (a cap over a period),
+// load (how busy a part of this machine is).
 function makePool(f, nowMs) {
   const unit = ['pct', 'usd', 'credits', 'req', 'hours'].indexOf(f.unit) !== -1 ? f.unit : 'pct';
   let used = numOr(f.used, null);
@@ -119,6 +125,7 @@ function makePool(f, nowMs) {
     if (total === null && used !== null && left !== null) total = round2(used + left);
   }
   const usedPct = unit === 'pct' ? used : used !== null && total ? pctOf(used, total) : null;
+  if (f.state === 'ended') left = null; // a cap that ended has nothing left to spend, whatever was unused
   const resetsAt = isoOrNull(f.resetsAt);
   const expiresAt = isoOrNull(f.expiresAt);
   const asOf = isoOrNull(f.asOf);
@@ -155,6 +162,7 @@ function makePool(f, nowMs) {
     ageSeconds: ageSeconds,
     state: state,
   };
+  if (_compute.isCompute(p)) p.group = 'compute';
   if (f.reason) p.reason = String(f.reason);
   if (f.note) p.note = String(f.note);
   if (f.overage) p.overage = round2(f.overage);
@@ -351,15 +359,41 @@ function capEnded(c, cfg, closed, nowMs) {
   const own = (o) => (isObj(o) && Object.prototype.hasOwnProperty.call(o, c.adapter) ? o[c.adapter] : null);
   if (Number.isFinite(c.untilMs) && c.untilMs <= nowMs)
     return 'its window ended ' + new Date(c.untilMs).toISOString().slice(0, 10);
-  const adapter = own(cfg.adapters);
-  if (isObj(adapter) && adapter.disabled) return 'its source is disabled in keysmith';
+  if (keysmithDisabled(cfg)[c.adapter]) return 'its source is disabled in keysmith';
   if (closed === null) return "keysmith's closed-sources.json cannot be read, so it refuses paid sources";
   if (own(closed)) return 'its source is closed in keysmith';
   return null;
 }
 
 // Kiro: keysmith's credit guard keeps the figure kiro-cli's /usage reported for every login. Only counters are read.
+// The Kiro usage endpoint's answer for the kiro-cli login, as `keyflip quota sources` (keyflipd, every few minutes) keeps
+// it in tool-usage.json. The credit guard only learns a figure when a job runs, so its own can be a day old.
+function kiroApiRow(ctx, nowMs) {
+  const e = _toolusage.readCache(ctx).kiro;
+  if (!isObj(e) || typeof e.used !== 'number') return null;
+  const credits = /^([\d.]+) \/ ([\d.]+)/.exec(String(e.detail || ''));
+  const f = { source: 'kiro', account: 'kiro-cli', pool: 'monthly', kind: 'balance', unit: 'pct', used: e.used };
+  if (credits) {
+    const used = round2(Number(credits[1]));
+    const total = round2(Number(credits[2]));
+    Object.assign(f, { unit: 'credits', used: used, total: total, overage: used > total ? used - total : 0 });
+  }
+  return makePool(
+    Object.assign(f, { resetsAt: e.resetsAt, asOf: e.readAt, staleAfterS: 2 * 3600, note: 'kiro usage endpoint' }),
+    nowMs,
+  );
+}
+
+// One row per Kiro account: the kiro-cli login (the newer of its two readings) and every `keyflip kiro apikey` entry.
 async function readKiro(ctx, nowMs, deps) {
+  let rows = readKiroGuard(ctx, nowMs, deps);
+  const api = kiroApiRow(ctx, nowMs);
+  // several logins in the guard: which of them the endpoint answered for is not known, so nothing is replaced
+  if (api && rows.length === 1 && !(Date.parse(rows[0].asOf || '') >= Date.parse(api.asOf || ''))) rows = [api];
+  return rows.concat(_kirokeys.rows(ctx, readRecords(ctx)).map((f) => makePool(f, nowMs)));
+}
+
+function readKiroGuard(ctx, nowMs, deps) {
   let d;
   try {
     d = JSON.parse(fs.readFileSync(path.join(keysmithDir(ctx, deps), 'credit-guard.json'), 'utf8'));
@@ -559,14 +593,15 @@ async function gatewayCap(ctx, deps) {
 }
 
 function readJsonlSpend(dir, sinceMinMs) {
-  // Every usage.jsonl* file (the current one and the monthly rotations) -> [{ts(ms), adapter, usd}]
+  // Every usage.jsonl* file (the current one and the monthly rotations) -> [{ts(ms), adapter, usd}], null without a log
   const out = [];
   let files = [];
   try {
     files = fs.readdirSync(dir).filter((f) => /^usage\.jsonl(\.\d{4}-\d{2})?$/.test(f));
   } catch {
-    return out;
+    return null;
   }
+  if (!files.length) return null; // no log at all is not a log without requests
   files.forEach(function (f) {
     let text = '';
     try {
@@ -589,6 +624,18 @@ function readJsonlSpend(dir, sinceMinMs) {
     });
   });
   return out;
+}
+
+// Sources switched off in keysmith's own config (adapters is a map by id, or a list with ids).
+function keysmithDisabled(cfg) {
+  const a = cfg.adapters;
+  const off = Object.create(null);
+  if (!a || typeof a !== 'object') return off;
+  Object.keys(a).forEach(function (k) {
+    const src = a[k];
+    if (isObj(src) && src.disabled === true) off[Array.isArray(a) ? String(src.id) : k] = true;
+  });
+  return off;
 }
 
 // keysmith: the spend caps the owner set (Console API key, failover, TokenRouter, DeepSeek, ...) measured against the
@@ -616,7 +663,8 @@ async function readKeysmith(ctx, nowMs, deps) {
   });
   const closed = keysmithClosed(ctx, deps);
   const earliest = Math.min.apply(null, caps.map((c) => c.since).concat([monthStart, nowMs - WEEK_MS]));
-  const rows = readJsonlSpend(keysmithDir(ctx, deps), earliest);
+  const log = readJsonlSpend(keysmithDir(ctx, deps), earliest);
+  const rows = log || [];
   const out = [];
   const gw = await gatewayCap(ctx, deps);
   caps.forEach(function (c) {
@@ -635,11 +683,11 @@ async function readKeysmith(ctx, nowMs, deps) {
           pool: 'spend cap',
           kind: 'spend',
           unit: 'usd',
-          used: round2(used),
+          used: log || fromGateway ? round2(used) : null,
           total: numOr(c.usd, null),
           expiresAt: c.until,
           state: ended ? 'ended' : undefined,
-          reason: ended,
+          reason: [ended, log || fromGateway ? '' : NO_LOG].filter(Boolean).join('; '),
           asOf: lastTs ? new Date(lastTs).toISOString() : new Date(nowMs).toISOString(),
           staleAfterS: 365 * 86400,
           note:
@@ -651,6 +699,17 @@ async function readKeysmith(ctx, nowMs, deps) {
       ),
     );
   });
+  if (!log) {
+    const row = {
+      source: 'keysmith',
+      account: 'default',
+      pool: GATEWAY_USE,
+      kind: 'spend',
+      unit: 'req',
+      state: 'unknown',
+    };
+    return out.concat([makePool(Object.assign(row, { reason: NO_LOG }), nowMs)]);
+  }
   const covered = caps.map((c) => c.adapter);
   [
     ['tokenrouter', /^tokenrouter/],
@@ -659,27 +718,40 @@ async function readKeysmith(ctx, nowMs, deps) {
     ['kiro', /^kiro/],
     ['agy', /^agy/],
   ].forEach(function (g) {
-    const mine = rows.filter((r) => g[1].test(r.adapter) && covered.indexOf(r.adapter) === -1);
+    // DeepSeek reports no remaining quota, so its request count is shown for a capped source too
+    const all = g[0] === 'deepseek';
+    const mine = rows.filter((r) => g[1].test(r.adapter) && (all || covered.indexOf(r.adapter) === -1));
     const wk = mine.filter((r) => r.ts >= nowMs - WEEK_MS);
-    out.push(
-      makePool(
-        {
-          source: 'keysmith',
-          account: g[0] + '*',
-          pool: 'gateway use, 7 days',
-          kind: 'spend',
-          unit: 'req',
-          used: wk.length,
-          asOf: new Date(nowMs).toISOString(),
-          spendOnly: true,
-          note:
-            'list value $' +
-            round2(wk.reduce((s, r) => s + r.usd, 0)).toFixed(2) +
-            '; requests through the gateway only',
-        },
-        nowMs,
-      ),
+    const today = (list) => list.filter((r) => r.ts >= nowMs - DAY_MS).length;
+    const row = makePool(
+      {
+        source: 'keysmith',
+        account: g[0] + '*',
+        pool: GATEWAY_USE,
+        kind: 'spend',
+        unit: 'req',
+        used: wk.length,
+        asOf: new Date(nowMs).toISOString(),
+        spendOnly: true,
+        note:
+          'list value $' +
+          round2(wk.reduce((s, r) => s + r.usd, 0)).toFixed(2) +
+          '; requests through the gateway only, ' +
+          today(wk) +
+          ' in the last 24 h' +
+          (all ? '; DeepSeek reports no remaining quota' : ''),
+      },
+      nowMs,
     );
+    if (all) {
+      row.requests = Array.from(new Set(wk.map((r) => r.adapter)))
+        .sort()
+        .map(function (a) {
+          const own = wk.filter((r) => r.adapter === a);
+          return { adapter: a, day: today(own), week: own.length };
+        });
+    }
+    out.push(row);
   });
   return out;
 }
@@ -715,8 +787,9 @@ function endChild(child, graceMs) {
   signal('SIGTERM');
 }
 
-function runKaggleCommand(argv, deps) {
-  if (deps && typeof deps.kaggleRun === 'function') return deps.kaggleRun(argv);
+// A command of the owner's that prints counters (pools.kaggleCommand, pools.colabCommand). injected: a test's stand-in.
+function runCounterCommand(argv, deps, injected) {
+  if (typeof injected === 'function') return injected(argv);
   if (process.env.KEYFLIP_TEST_OFFLINE === '1') return Promise.resolve({ code: null, out: '', offline: true });
   const budget = deps && deps.budget;
   const time = childTime(budget, KAGGLE_TIMEOUT_MS);
@@ -779,7 +852,7 @@ async function readKaggle(ctx, nowMs, deps) {
         nowMs,
       ),
     );
-  const res = await runKaggleCommand(argv, deps);
+  const res = await runCounterCommand(argv, deps, deps && deps.kaggleRun);
   if (!res || res.code !== 0)
     return unknownRows(
       res && res.timedOut ? 'kaggle command timed out' : 'kaggle command failed (exit ' + (res ? res.code : '?') + ')',
@@ -815,6 +888,33 @@ async function readKaggle(ctx, nowMs, deps) {
       nowMs,
     );
   });
+}
+
+// Colab units per Google account. keyflip reads no browser: it runs the argv in pools.colabCommand (empty = no rows).
+async function readColab(ctx, nowMs, deps) {
+  let argv = [];
+  try {
+    argv = _config.get(ctx, 'pools.colabCommand');
+  } catch {
+    argv = [];
+  }
+  if (!Array.isArray(argv) || !argv.length) return [];
+  const res = await runCounterCommand(argv, deps, deps && deps.colabRun);
+  let reason = null;
+  if (!res || res.code !== 0)
+    reason =
+      res && res.timedOut ? 'colab command timed out' : 'colab command failed (exit ' + (res ? res.code : '?') + ')';
+  const got = reason ? { reason: reason } : _compute.parseColab(res.out, nowMs, (s) => scrubUsableText(s, ctx, 160));
+  if (got.rows) return got.rows.map((f) => makePool(f, nowMs));
+  const row = {
+    source: 'colab',
+    account: 'default',
+    pool: 'units',
+    unit: 'credits',
+    state: 'unknown',
+    reason: got.reason,
+  };
+  return [makePool(row, nowMs)];
 }
 
 function pyReader(deps) {
@@ -993,7 +1093,8 @@ function recordPool(ctx, input, deps) {
     return String(input[k]);
   };
   const unit = input.unit || 'usd';
-  if (['usd', 'credits', 'pct', 'req'].indexOf(unit) === -1) throw new Error('--unit must be usd, credits, pct or req');
+  if (['usd', 'credits', 'pct', 'req', 'hours'].indexOf(unit) === -1)
+    throw new Error('--unit must be usd, credits, pct, req or hours');
   const num = (k) => {
     if (input[k] === undefined || input[k] === null || input[k] === '') return null;
     const n = Number(input[k]);
@@ -1079,9 +1180,7 @@ function parseConsoleLine(ctx, raw, nowMs) {
       if (!grantedAt) return { reason: 'promo has an invalid grantedAt' };
     }
     const scope =
-      p.scope === undefined || p.scope === null
-        ? null
-        : _journal.sanitizeText(String(p.scope), ctx.home).slice(0, 80);
+      p.scope === undefined || p.scope === null ? null : _journal.sanitizeText(String(p.scope), ctx.home).slice(0, 80);
     promos.push({ left: p.left, total: p.total, expiresAt: expiresAt, grantedAt: grantedAt, scope: scope });
   }
   return {
@@ -1168,9 +1267,7 @@ function recordConsole(ctx, text, deps) {
       ]);
       return;
     }
-    const previous = records.find(
-      (r) => r.source === 'console' && r.account === account && r.pool === 'purchased',
-    );
+    const previous = records.find((r) => r.source === 'console' && r.account === account && r.pool === 'purchased');
     const previousLeft = previous && typeof previous.left === 'number' ? previous.left : null;
     const kept = next.filter((r) => !(r.source === 'console' && r.account === account));
     const promos = c.promos.slice().sort(function (a, b) {
@@ -1221,8 +1318,18 @@ function recordConsole(ctx, text, deps) {
   return { applied: applied, skipped: skipped, invalid: invalid };
 }
 
+// Console API accounts keyflip knows of (`keyflip api`) that no recorded reading covers: named, never silently absent.
+async function readApiAccounts(ctx, nowMs) {
+  return _poolnotes.apiAccountRows(ctx, readRecords(ctx)).map((f) => makePool(f, nowMs));
+}
+
 async function readRecorded(ctx, nowMs) {
-  return readRecords(ctx).map(function (r) {
+  const records = readRecords(ctx);
+  const failed = Object.create(null); // Console accounts whose newest reading failed: their older figures say so
+  records.forEach(function (r) {
+    if (r.source === 'console' && r.pool === 'reader' && r.readError !== undefined) failed[r.account] = r;
+  });
+  return records.map(function (r) {
     if (r.source === 'console' && r.readError !== undefined && r.pool === 'reader') {
       const state = r.needsSignIn || authish(r.readError) ? 'auth-error' : 'unknown';
       return makePool(
@@ -1236,13 +1343,7 @@ async function readRecorded(ctx, nowMs) {
           left: null,
           total: null,
           state: state,
-          reason:
-            'unread since ' +
-            r.readErrorAt +
-            ': ' +
-            r.readError +
-            '; last good reading ' +
-            (r.asOf || 'never'),
+          reason: 'unread since ' + r.readErrorAt + ': ' + r.readError + '; last good reading ' + (r.asOf || 'never'),
           asOf: r.asOf,
           label: 'console ' + r.account + ' reader',
           staleAfterS: DAY_MS / 1000,
@@ -1276,6 +1377,10 @@ async function readRecorded(ctx, nowMs) {
         grantedAt: r.grantedAt,
         previousLeft: r.previousLeft,
         label: label,
+        reason:
+          r.source === 'console' && failed[r.account]
+            ? 'unread since ' + failed[r.account].readErrorAt + ': ' + failed[r.account].readError
+            : undefined,
         staleAfterS: DAY_MS / 1000, // a hand reading older than a day is shown as stale, with its age
         note: r.note,
       },
@@ -2302,7 +2407,16 @@ const CLOCK_SLACK_MS = 60 * 1000;
 const OVERLAP_MS = 10 * 60 * 1000; // no two readings that overlap start further apart than this
 // Local readers are cheap and reflect a hand-recorded figure immediately; they are never replayed stale.
 // commandcode manages its own 10-minute cache in pools/commandcode-usage.json.
-const ALWAYS_READ = { recorded: true, codex: true, kiro: true, keysmith: true, commandcode: true };
+const ALWAYS_READ = {
+  'mac-gpu': true,
+  'mac-ane': true,
+  recorded: true,
+  api: true,
+  codex: true,
+  kiro: true,
+  keysmith: true,
+  commandcode: true,
+};
 
 function lastPath(ctx, source) {
   return POOL_SOURCE_RE.test(source) ? path.join(ctx.configDir, LAST_DIR, source + '.json') : null;
@@ -2386,10 +2500,20 @@ function recordMark(ctx, source) {
         stamp: own ? null : '',
       };
     }
+    if (source === 'colab') return { who: JSON.stringify(_config.get(ctx, 'pools.colabCommand')), stamp: '' };
   } catch {
     return { who: null, stamp: null };
   }
   return { who: null, stamp: '' };
+}
+/** The last reading of a source that is read by a command, without starting it: [] when no command is set. */
+function lastRows(ctx, source, nowMs) {
+  const argv = _config.get(ctx, 'pools.' + source + 'Command');
+  if (!Array.isArray(argv) || !argv.length) return [];
+  const rec = readLast(ctx, source);
+  const mark = recordMark(ctx, source);
+  if (rec && mark.who !== null && rec.who === mark.who) return recordedRows(rec.rows, rec.atMs, nowMs);
+  return [unknownReaderRow(source, nowMs, 'no reading yet; `keyflip pools --compute` takes one')];
 }
 function reuseSeconds(ctx, deps) {
   if (deps && typeof deps.maxAgeS === 'number' && deps.maxAgeS >= 0) return deps.maxAgeS;
@@ -2501,16 +2625,23 @@ function unknownReaderRow(source, nowMs, reason) {
 const READERS = {
   claude: readClaude,
   agy: readAgy,
-  // one row per Kiro account: the login, then the API key accounts
-  kiro: async (ctx, nowMs, deps) => (await readKiro(ctx, nowMs, deps)).concat(_poolspick.kiroKeyRows(ctx, nowMs)),
+  kiro: readKiro,
   codex: readCodex,
   keysmith: readKeysmith,
   qoder: readQoder,
   copilot: readCopilot,
   kaggle: readKaggle,
+  colab: readColab,
+  'mac-gpu': async (ctx, nowMs, deps) => _compute.gpuRows(ctx, deps).map((f) => makePool(f, nowMs)),
+  'mac-ane': async (ctx, nowMs, deps) => _compute.aneRows(ctx, nowMs, deps).map((f) => makePool(f, nowMs)),
   commandcode: readCommandCode,
   recorded: (ctx, nowMs) => readRecorded(ctx, nowMs),
+  api: (ctx, nowMs) => readApiAccounts(ctx, nowMs),
 };
+
+const READER_NAMES = Object.keys(READERS);
+const rowKey = (p) => p.source + '\0' + p.account + '\0' + p.pool;
+const recordedKeys = (ctx) => readRecords(ctx).map(rowKey);
 
 async function readPools(ctx, deps) {
   deps = deps || {};
@@ -2574,7 +2705,7 @@ async function readPools(ctx, deps) {
       return out;
     }),
   );
-  const pools = [].concat.apply([], lists);
+  const pools = _compute.mergeColab([].concat.apply([], lists));
   annotateAllocations(ctx, pools, nowMs, names);
   let parkedMap = {};
   try {
@@ -2629,6 +2760,7 @@ async function readPools(ctx, deps) {
     });
   _odometer.annotate(ctx, pools);
   annotatePace(ctx, pools, nowMs);
+  _poolnotes.explainUnread(pools);
   const expiring = pools
     .filter((p) => p.willExpireUnused)
     .sort((a, b) => Date.parse(a.endsAt) - Date.parse(b.endsAt))
@@ -2639,6 +2771,7 @@ async function readPools(ctx, deps) {
     pools: pools,
     willExpireUnused: expiring,
     burnRisk: burnRiskRows(pools),
+    computeIdle: _compute.idleNow(ctx, nowMs, deps),
   };
 }
 
@@ -2658,8 +2791,9 @@ function annotateAllocations(ctx, pools, nowMs, names) {
     if (!parsed || !parsed.account) return;
     const mine = pools.filter((p) => p.source === parsed.source);
     if (mine.some((p) => p.account === parsed.account)) return;
-    // a source without a reader of its own ('api', 'console') has its rows from the recorded ones
-    if (names.indexOf(READERS[parsed.source] ? parsed.source : 'recorded') === -1) return;
+    // 'api', and a source without a reader of its own ('console'), has its rows from the recorded ones
+    const own = READERS[parsed.source] && parsed.source !== 'api';
+    if (names.indexOf(own ? parsed.source : 'recorded') === -1) return;
     const failed = mine.find((p) => p.pool === 'reader' && p.account === 'default' && p.reason);
     pools.push(
       makePool(
@@ -2680,6 +2814,30 @@ function annotateAllocations(ctx, pools, nowMs, names) {
       .map((k) => map[k])[0];
     if (text) p.allocation = scrubUsableText(text, ctx, Infinity);
   });
+}
+
+// The compute group alone (`keyflip pools --compute`): no account is read and no other tool is started. A streak of idle
+// minutes is noted here too, for a Mac whose sampler could not write it.
+async function readCompute(ctx, deps) {
+  const other = Object.keys(Object.assign({}, READERS, (deps && deps.readers) || {})).filter(
+    (n) => n !== 'recorded' && _compute.SOURCES.indexOf(n) === -1,
+  );
+  const snap = await readPools(ctx, Object.assign({}, deps, { skip: other }));
+  try {
+    await _compute.noteIdle(ctx, Object.assign({}, deps, { nowMs: Date.parse(snap.readAt) }));
+  } catch {
+    /* the report stands without the ledger line */
+  }
+  const rows = _compute.inOrder(snap.pools);
+  const rep = {
+    schemaVersion: 1,
+    readAt: snap.readAt,
+    group: 'compute',
+    pools: rows,
+    idle: snap.computeIdle,
+    notSetUp: _compute.notSetUp(ctx, rows, deps),
+  };
+  return Object.assign(rep, { line: _compute.reportLine(rep, { describe: describe, time: fmtReset }) });
 }
 
 // ---------------------------------------------------------------------------------------------------- pace
@@ -2847,9 +3005,7 @@ async function alarmBurnRisk(ctx, snap, deps) {
 }
 
 // ---------------------------------------------------------------------------------------------------- usable
-const KNOWN_POOL_SOURCES = Object.keys(READERS)
-  .filter((k) => k !== 'recorded')
-  .concat(['api']);
+const KNOWN_POOL_SOURCES = Object.keys(READERS).filter((k) => k !== 'recorded');
 
 function usageError(msg) {
   const err = new Error(msg);
@@ -3388,7 +3544,10 @@ function describe(p) {
 function renderText(snap, ctx) {
   const lines = [];
   const snapNowMs = snap && snap.readAt ? Date.parse(snap.readAt) : NaN;
-  snap.pools.forEach(function (p) {
+  const compute = _compute.inOrder(snap.pools);
+  const others = snap.pools.filter((p) => !_compute.isCompute(p));
+  others.concat(compute).forEach(function (p) {
+    if (p === compute[0] && others.length) lines.push('', 'Compute:');
     let when = '';
     if (p.state === 'ended') when = ', ended' + (p.reason ? ': ' + p.reason : '');
     else if (p.noExpiry) when = ', no expiry';
@@ -3432,10 +3591,15 @@ function renderText(snap, ctx) {
         flag +
         blockedTag +
         parkedTag +
+        // describe() already gives the reason of a row without figures
+        (p.reason && !p.parked && p.state !== 'live' && p.state !== 'ended' && (p.used !== null || p.left !== null)
+          ? '  - ' + p.reason
+          : '') +
         (p.note && p.kind !== 'window' ? '  - ' + p.note : '') +
         (p.allocation ? '  - for: ' + p.allocation : ''),
     );
   });
+  (snap.computeIdle || []).forEach((v) => lines.push(_compute.idleLine(v, fmtReset)));
   if (snap.willExpireUnused.length) {
     lines.push('');
     lines.push('Will expire unused (soonest first):');
@@ -3502,14 +3666,7 @@ function evaluate(snap, nowMs) {
       out.push({
         type: 'api-promo-expiring',
         target: target,
-        detail:
-          p.label +
-          ': ' +
-          num(p.left, 'usd') +
-          ' left of ' +
-          num(p.total, 'usd') +
-          ', ends ' +
-          fmtDate(p.endsAt),
+        detail: p.label + ': ' + num(p.left, 'usd') + ' left of ' + num(p.total, 'usd') + ', ends ' + fmtDate(p.endsAt),
       });
     }
     if (
@@ -3999,6 +4156,17 @@ async function runCli(ctx, rest, io, deps) {
       if (io.JSON_MODE || f.json) return io.jsonOut(r);
       return io.print(r.removed ? 'Unparked ' + r.key : r.key + ' was not parked');
     }
+    if (sub === 'sample') {
+      // keyflipd's `compute` part, once a minute
+      const r = await _compute.sample(ctx, Object.assign({}, deps, { nowMs: nowOf(ctx, deps) }));
+      if (io.JSON_MODE) return io.jsonOut(r);
+      if (r.skipped) return io.print(r.skipped);
+      return io.print(
+        'mac-gpu ' +
+          (r.gpuPct === null ? 'not read: ioreg gave no "Device Utilization %"' : r.gpuPct + '% busy') +
+          (r.idleStarted.length ? '; idle now: ' + r.idleStarted.join(', ') : ''),
+      );
+    }
     if (sub === 'watch') {
       const w = await watch(ctx, deps);
       if (io.JSON_MODE)
@@ -4027,6 +4195,18 @@ async function runCli(ctx, rest, io, deps) {
       return io.print(renderBurned(rows));
     }
     const fresh = rest.indexOf('--fresh') !== -1 || !!(deps && deps.fresh);
+    if (rest.indexOf('--compute') !== -1) {
+      const rep = await readCompute(ctx, fresh ? Object.assign({}, deps, { fresh: true }) : deps);
+      if (io.JSON_MODE || rest.indexOf('--json') !== -1) return io.jsonOut(rep);
+      if (rest.indexOf('--line') !== -1) return io.print(rep.line);
+      const table = renderText(
+        { readAt: rep.readAt, pools: rep.pools, computeIdle: rep.idle, willExpireUnused: [] },
+        ctx,
+      );
+      const missing = rep.notSetUp.map((n) => n.source + ': ' + n.reason);
+      return io.print([table].concat(missing).filter(Boolean).join('\n'));
+    }
+    if (rest.indexOf('--line') !== -1) return usageFail(io, '--line goes with --compute');
     const snap = await readPools(ctx, fresh ? Object.assign({}, deps, { fresh: true }) : deps);
     await alarmBurnRisk(ctx, snap, deps);
     if (rest.indexOf('--burn-risk') !== -1) {
@@ -4050,7 +4230,7 @@ const mcpTools = [
     name: 'keyflip_pools',
     title: 'Every quota pool on the machine',
     description:
-      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, Command Code monthly credits and weekly/five-hour windows, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). A keysmith cap whose window is over or whose source is switched off has state "ended" with the reason and no left. "allocation" says what the account is for (config pools.allocations); an account named there with no reading has a row with the reason. USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Each weekly or monthly row also carries pace {elapsedPct, projectedUsePct, projectedUnusedPct, burnRisk} and "burnRisk" lists the rows on course to reset unused, soonest reset first; Kaggle GPU/TPU weekly hours appear when pools.kaggleCommand is set. Measures only; never stops or throttles anything.',
+      'THE quota tool for agents (the admin keeps no quota files of its own): every pool in one reading - Claude accounts (5h/weekly/Fable), Antigravity (agy) groups and credits, Kiro credits, Codex, GitHub Copilot monthly premium requests, Command Code monthly credits and weekly/five-hour windows, keysmith gateway spend caps (Console API, failover, TokenRouter, DeepSeek), Qoder credits (no expiry), recorded API credits with exact amounts and expiry dates, and parked pools (state: "parked", parked: {since, until, reason}). A keysmith cap whose window is over or whose source is switched off has state "ended" with the reason and no left; a row that could not be read carries "reason". "allocation" says what the account is for (config pools.allocations); an account named there with no reading has a row with the reason. USED comes first, then what is left. "willExpireUnused" lists pools that end soon with a real share still unused, soonest first. Each weekly or monthly row also carries pace {elapsedPct, projectedUsePct, projectedUnusedPct, burnRisk} and "burnRisk" lists the rows on course to reset unused, soonest reset first; Rows with group "compute" are computing power: Kaggle GPU/TPU weekly hours (pools.kaggleCommand), Colab units (pools.colabCommand or a hand record), and on macOS the GPU and Neural Engine of this machine as an hourly busy share; "computeIdle" names the local ones that have been idle for pools.localIdleMinutes. Measures only; never stops or throttles anything.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -4122,7 +4302,15 @@ export {
   paceCfg,
   burnRiskLine,
   alarmBurnRisk,
+  READER_NAMES,
+  GATEWAY_USE,
+  rowKey,
+  recordedKeys,
+  lastRows,
+  readKiro,
   readKaggle,
+  readColab,
+  readCompute,
   readCopilot,
   readCommandCode,
   commandCodeAuthSig,

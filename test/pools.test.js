@@ -386,7 +386,7 @@ test('pools.allocations: rows say what the account is for, an account nobody rea
   assert.doesNotMatch(text, /me@example\.com/);
 
   // a source left out of this reading says nothing about its accounts
-  const part = await pools.readPools(ctx, { nowMs: NOW, readers: readers, skip: ['qoder', 'recorded'] });
+  const part = await pools.readPools(ctx, { nowMs: NOW, readers: readers, skip: ['qoder', 'recorded', 'api'] });
   assert.deepStrictEqual(
     part.pools.map((p) => p.source),
     ['kiro'],
@@ -1914,8 +1914,18 @@ test('console import: promo and purchased rows at exact cents, 0600, unknown fie
       purchased: null,
       promos: [{ left: 12.34, total: 200, expiresAt: aExp, grantedAt: iso(NOW - H), scope: 'API usage' }],
     }),
-    consoleLine({ account: 'acct-b', readAt: iso(NOW), purchased: null, promos: [{ left: 150, total: 200, expiresAt: bExp }] }),
-    consoleLine({ account: 'acct-c', readAt: iso(NOW), purchased: { left: 80.5 }, promos: [{ left: 200, total: 200, expiresAt: bExp }] }),
+    consoleLine({
+      account: 'acct-b',
+      readAt: iso(NOW),
+      purchased: null,
+      promos: [{ left: 150, total: 200, expiresAt: bExp }],
+    }),
+    consoleLine({
+      account: 'acct-c',
+      readAt: iso(NOW),
+      purchased: { left: 80.5 },
+      promos: [{ left: 200, total: 200, expiresAt: bExp }],
+    }),
   ];
   const r = pools.recordConsole(ctx, lines.join('\n'), { nowMs: NOW });
   assert.deepStrictEqual(r.applied, ['acct-a', 'acct-b', 'acct-c']);
@@ -1959,11 +1969,36 @@ test('console promo warning: any amount left within 72 h, never the generic expi
   pools.recordConsole(
     ctx,
     [
-      consoleLine({ account: 'acct-a', readAt: iso(NOW), purchased: null, promos: [{ left: 12.34, total: 200, expiresAt: aExp }] }),
-      consoleLine({ account: 'acct-b', readAt: iso(NOW), purchased: null, promos: [{ left: 150, total: 200, expiresAt: iso(NOW + 20 * 24 * H) }] }),
-      consoleLine({ account: 'acct-c', readAt: iso(NOW), purchased: { left: 80.5 }, promos: [{ left: 200, total: 200, expiresAt: iso(NOW + 20 * 24 * H) }] }),
-      consoleLine({ account: 'acct-d', readAt: iso(NOW), purchased: null, promos: [{ left: 0, total: 200, expiresAt: iso(NOW + 10 * H) }] }),
-      consoleLine({ account: 'acct-e', readAt: iso(NOW), purchased: null, promos: [{ left: 5, total: 200, expiresAt: iso(NOW + 73 * H) }] }),
+      consoleLine({
+        account: 'acct-a',
+        readAt: iso(NOW),
+        purchased: null,
+        promos: [{ left: 12.34, total: 200, expiresAt: aExp }],
+      }),
+      consoleLine({
+        account: 'acct-b',
+        readAt: iso(NOW),
+        purchased: null,
+        promos: [{ left: 150, total: 200, expiresAt: iso(NOW + 20 * 24 * H) }],
+      }),
+      consoleLine({
+        account: 'acct-c',
+        readAt: iso(NOW),
+        purchased: { left: 80.5 },
+        promos: [{ left: 200, total: 200, expiresAt: iso(NOW + 20 * 24 * H) }],
+      }),
+      consoleLine({
+        account: 'acct-d',
+        readAt: iso(NOW),
+        purchased: null,
+        promos: [{ left: 0, total: 200, expiresAt: iso(NOW + 10 * H) }],
+      }),
+      consoleLine({
+        account: 'acct-e',
+        readAt: iso(NOW),
+        purchased: null,
+        promos: [{ left: 5, total: 200, expiresAt: iso(NOW + 73 * H) }],
+      }),
     ].join('\n'),
     { nowMs: NOW },
   );
@@ -2010,10 +2045,7 @@ test('console purchased drop: fall is warned once, a repeat reading closes it, s
   );
   const w2 = await pools.watch(ctx, { nowMs: nextAt, notify: false, readers: consoleReaders() });
   assert.strictEqual(w2.raised.filter((e) => e.type === 'api-purchased-dropped').length, 0);
-  assert.strictEqual(
-    exceptions.list(ctx, { open: true }).filter((e) => e.type === 'api-purchased-dropped').length,
-    0,
-  );
+  assert.strictEqual(exceptions.list(ctx, { open: true }).filter((e) => e.type === 'api-purchased-dropped').length, 0);
 });
 
 test('console reader error: promo figures keep their age, a reader row names the unread time, next good line closes it', async (t) => {
@@ -2023,7 +2055,12 @@ test('console reader error: promo figures keep their age, a reader row names the
   const exp = iso(goodAt + 40 * H);
   pools.recordConsole(
     ctx,
-    consoleLine({ account: 'acct-a', readAt: iso(goodAt), purchased: null, promos: [{ left: 12.34, total: 200, expiresAt: exp }] }),
+    consoleLine({
+      account: 'acct-a',
+      readAt: iso(goodAt),
+      purchased: null,
+      promos: [{ left: 12.34, total: 200, expiresAt: exp }],
+    }),
     { nowMs: goodAt },
   );
   pools.recordConsole(
@@ -2050,24 +2087,31 @@ test('console reader error: promo figures keep their age, a reader row names the
   const nextAt = errAt + 4 * 60 * 1000;
   pools.recordConsole(
     ctx,
-    consoleLine({ account: 'acct-a', readAt: iso(nextAt), purchased: null, promos: [{ left: 12.34, total: 200, expiresAt: exp }] }),
+    consoleLine({
+      account: 'acct-a',
+      readAt: iso(nextAt),
+      purchased: null,
+      promos: [{ left: 12.34, total: 200, expiresAt: exp }],
+    }),
     { nowMs: nextAt },
   );
   const snap2 = await consoleSnap(ctx, nextAt);
   assert.strictEqual(snap2.pools.filter((p) => p.source === 'console' && p.pool === 'reader').length, 0);
   const w2 = await pools.watch(ctx, { nowMs: nextAt, notify: false, readers: consoleReaders() });
   assert.strictEqual(w2.raised.filter((e) => e.type === 'reader-auth-error').length, 0);
-  assert.strictEqual(
-    exceptions.list(ctx, { open: true }).filter((e) => e.type === 'reader-auth-error').length,
-    0,
-  );
+  assert.strictEqual(exceptions.list(ctx, { open: true }).filter((e) => e.type === 'reader-auth-error').length, 0);
 });
 
 test('console reader error without a sign-in need is unknown, not an exception', async (t) => {
   const ctx = ctxFor(t);
   pools.recordConsole(
     ctx,
-    consoleLine({ account: 'acct-b', readAt: iso(NOW - H), purchased: null, promos: [{ left: 150, total: 200, expiresAt: iso(NOW + 20 * 24 * H) }] }),
+    consoleLine({
+      account: 'acct-b',
+      readAt: iso(NOW - H),
+      purchased: null,
+      promos: [{ left: 150, total: 200, expiresAt: iso(NOW + 20 * 24 * H) }],
+    }),
     { nowMs: NOW - H },
   );
   pools.recordConsole(
@@ -2086,7 +2130,12 @@ test('console import refuses bad, empty, late and oversized input and leaves rec
   const ctx = ctxFor(t);
   pools.recordConsole(
     ctx,
-    consoleLine({ account: 'acct-a', readAt: iso(NOW - H), purchased: null, promos: [{ left: 12.34, total: 200, expiresAt: iso(NOW + 40 * H) }] }),
+    consoleLine({
+      account: 'acct-a',
+      readAt: iso(NOW - H),
+      purchased: null,
+      promos: [{ left: 12.34, total: 200, expiresAt: iso(NOW + 40 * H) }],
+    }),
     { nowMs: NOW - H },
   );
   const before = fs.readFileSync(pools.recordsPathForTest(ctx), 'utf8');
@@ -2094,19 +2143,12 @@ test('console import refuses bad, empty, late and oversized input and leaves rec
 
   assert.throws(() => pools.recordConsole(ctx, '', { nowMs: NOW }), /no console reading in the input/);
   assert.throws(() => pools.recordConsole(ctx, '   \n\t\n', { nowMs: NOW }), /no console reading in the input/);
-  assert.throws(
-    () => pools.recordConsole(ctx, 'x'.repeat(1024 * 1024 + 1), { nowMs: NOW }),
-    /larger than 1 MiB/,
-  );
+  assert.throws(() => pools.recordConsole(ctx, 'x'.repeat(1024 * 1024 + 1), { nowMs: NOW }), /larger than 1 MiB/);
   unchanged();
 
   const cases = [
     ['not json', 'not json', /not a JSON object/],
-    [
-      'no purchased',
-      consoleLine({ account: 'acct-z', readAt: iso(NOW), promos: [] }),
-      /needs purchased/,
-    ],
+    ['no purchased', consoleLine({ account: 'acct-z', readAt: iso(NOW), promos: [] }), /needs purchased/],
     [
       'e-mail account',
       consoleLine({ account: 'someone@example.com', readAt: iso(NOW), purchased: null, promos: [] }),
@@ -2114,7 +2156,12 @@ test('console import refuses bad, empty, late and oversized input and leaves rec
     ],
     [
       'left over total',
-      consoleLine({ account: 'acct-z', readAt: iso(NOW), purchased: null, promos: [{ left: 210, total: 200, expiresAt: iso(NOW + 10 * H) }] }),
+      consoleLine({
+        account: 'acct-z',
+        readAt: iso(NOW),
+        purchased: null,
+        promos: [{ left: 210, total: 200, expiresAt: iso(NOW + 10 * H) }],
+      }),
       /more than its total/,
     ],
     [
@@ -2138,7 +2185,12 @@ test('console import refuses bad, empty, late and oversized input and leaves rec
 
   const old = pools.recordConsole(
     ctx,
-    consoleLine({ account: 'acct-a', readAt: iso(NOW - 2 * H), purchased: null, promos: [{ left: 1, total: 200, expiresAt: iso(NOW + 40 * H) }] }),
+    consoleLine({
+      account: 'acct-a',
+      readAt: iso(NOW - 2 * H),
+      purchased: null,
+      promos: [{ left: 1, total: 200, expiresAt: iso(NOW + 40 * H) }],
+    }),
     { nowMs: NOW },
   );
   assert.deepStrictEqual(old.applied, []);

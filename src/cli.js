@@ -302,7 +302,7 @@ const VCS_CLAUDE_PROFILES_SUBS = new Set([
 const VCS_SUBCOMMANDS = {
   provider: new Set(['add', 'fork', 'list', 'catalog', 'presets', 'models', 'use', 'off', 'official', 'remove', 'rm']),
   secrets: new Set(['list', 'tolerate', 'untolerate']),
-  pools: new Set(['pick', 'record', 'parked', 'park', 'unpark', 'watch', 'history']),
+  pools: new Set(['pick', 'record', 'parked', 'park', 'unpark', 'watch', 'history', 'sample']),
   quota: new Set(['record', 'sources']),
   backup: new Set(['now', 'create', 'list', 'restore', 'prune']),
   mcpreg: new Set(['add', 'list', 'surfaces', 'enable', 'disable', 'remove', 'rm', 'import']),
@@ -615,7 +615,9 @@ function usage() {
   print('  keyflip login [name] [--email x] [--fresh|--manual] [--sso] [--console]   sign in via the');
   print('                                 official flow and capture it (isolated — current login NOT');
   print('                                 disturbed; a saved name takes only its own account; --fresh clears');
-  print('                                 the browser first; --manual pastes the code/URL; --sso = enterprise SSO; --console = Console acct)');
+  print(
+    '                                 the browser first; --manual pastes the code/URL; --sso = enterprise SSO; --console = Console acct)',
+  );
   print('  keyflip login <name> --long-lived   one browser click for a ONE-YEAR CLI token (setup-token');
   print('                                 flow); switches use it when the normal login is dead.');
   print('                                 Inference-only: Remote Control / Claude in Chrome need a full login');
@@ -666,6 +668,9 @@ function usage() {
   print('                                 a slow source answers from its last reading; --fresh waits for all of them');
   print(
     '  keyflip pools --burn-risk [--json]   only the resetting pools that are on course to reset unused (pace alarm)',
+  );
+  print(
+    "  keyflip pools --compute [--line] [--json]   computing power only: Kaggle, Colab, this Mac's GPU and Neural Engine; --line = one line for a report",
   );
   print(
     '  keyflip pools usable <source>[:<account>] [--json]   answer from saved readings whether a pool can take a job now (no readers, no network)',
@@ -809,7 +814,9 @@ function usage() {
   print('  keyflip browser [status|logout|capture|sync]  BROWSER claude.ai account: capture saves it under an');
   print('                                 account (so `keyflip chat --as` can read it), sync restores one;');
   print('                                 logout clears it — the Chrome extension inherits this session');
-  print("                                 capture and sync (browser closed) carry the Claude extension's own sign-in too");
+  print(
+    "                                 capture and sync (browser closed) carry the Claude extension's own sign-in too",
+  );
   print('  keyflip kiro apikey [add|list|test|remove]  Kiro API key (KIRO_API_KEY) references in the Keychain;');
   print(
     '                                 add --keychain-service <name> | --key-file -; --length to read bytes (off by default)',
@@ -11359,8 +11366,7 @@ function convOnlyImageHashes(rest) {
     const a = rest[i];
     if (a === '--only-hashes') {
       const v = rest[i + 1];
-      if (v === undefined || !String(v).trim() || /^--/.test(String(v)))
-        throw new Error('--only-hashes needs a FILE');
+      if (v === undefined || !String(v).trim() || /^--/.test(String(v))) throw new Error('--only-hashes needs a FILE');
       files.push(String(v));
       i++;
     } else if (a.indexOf(prefix) === 0) {
@@ -12072,9 +12078,7 @@ async function cmdConv(ctx, rest) {
       if (st.raw.orphanRows > 0) {
         print(
           '    ' +
-            style.warn(
-              st.raw.orphanRows + ' raw row(s) have neither a main row nor a source file (not removed)',
-            ),
+            style.warn(st.raw.orphanRows + ' raw row(s) have neither a main row nor a source file (not removed)'),
         );
       }
       if (st.raw.spaces && st.raw.spaces.length) {
@@ -13270,15 +13274,11 @@ async function cmdConv(ctx, rest) {
       }
       if (Array.isArray(res.unreadableChunkFiles) && res.unreadableChunkFiles.length) {
         print(
-          style.warn(
-            'Keeping images because unreadable chunk file(s) exist: ' + res.unreadableChunkFiles.join(', '),
-          ),
+          style.warn('Keeping images because unreadable chunk file(s) exist: ' + res.unreadableChunkFiles.join(', ')),
         );
       }
       if (res.orphanRawRows > 0) {
-        print(
-          res.orphanRawRows + ' raw row(s) have neither a main row nor a source file (not removed).',
-        );
+        print(res.orphanRawRows + ' raw row(s) have neither a main row nor a source file (not removed).');
       }
       print('Nothing was removed. The source file is never touched. Run again with --confirm to remove it.');
       return;
@@ -18703,7 +18703,9 @@ function printExtensionLines(name, em, rows) {
       if (r.unsaved)
         print(
           '    ' +
-            style.dim('the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).'),
+            style.dim(
+              'the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).',
+            ),
         );
     } else if (r.extension === 'no-snapshot') {
       print(
@@ -19059,7 +19061,9 @@ async function cmdBrowser(ctx, rest) {
     if (extSaved.length) {
       print('Saved sign-ins of the Claude extension:');
       extSaved.forEach(function (e) {
-        print('  ' + e.account + ' / ' + e.browser + ': ' + (e.saved ? 'yes, ' + String(e.at || '').slice(0, 10) : 'no'));
+        print(
+          '  ' + e.account + ' / ' + e.browser + ': ' + (e.saved ? 'yes, ' + String(e.at || '').slice(0, 10) : 'no'),
+        );
       });
     }
     jsonOut({

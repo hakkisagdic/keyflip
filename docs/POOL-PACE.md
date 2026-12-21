@@ -38,7 +38,34 @@ a command and parses counters.
 
 `scripts/kaggle-quota.py` prints one JSON line `{"gpu": {"usedHours", "totalHours"}, "tpu": {...}, "quotaRefreshTime"}`
 and nothing else. A non-zero exit, a 30 s timeout or unparsable output gives rows with a reason, never an error.
-An empty `pools.kaggleCommand` (the default) means no Kaggle rows.
+An empty `pools.kaggleCommand` (the default) means no Kaggle rows. The used hours are Kaggle's own counter, so a job
+that waits in Kaggle's queue adds nothing to them.
+
+## Compute: Kaggle, Colab, this Mac's GPU and Neural Engine
+
+These rows carry `group: "compute"` and stand together at the end of the table.
+
+```
+keyflip pools --compute              # only this group; no account is read, and a source with no row says why
+keyflip pools --compute --line       # the same on one line, for a scheduled report
+```
+
+- **mac-gpu** (macOS): keyflipd's `compute` part runs `keyflip pools sample` once a minute, which reads
+  `Device Utilization %` from `ioreg` (no sudo). The row is the average of the last hour; one line per finished hour
+  (`{ts, avgPct, maxPct, samples}`) goes to `<config>/compute/mac-gpu.jsonl`. If you set `daemon.parts` yourself, add
+  `compute` to it.
+- **mac-ane** (macOS): the Neural Engine's own counter needs root, so the programs that use it write their busy time to
+  `<config>/compute/mac-ane.jsonl`: one line `{"ts": "<ISO time>", "source": "<name>", "busySec": 0..60}` per busy
+  minute, opened, appended and closed each time, never truncated. Lines of the same minute are added up (at most 60 s);
+  an idle minute needs no line. keyflip renames both files to `<file>.<YYYY-MM>` when a month is over.
+- **colab**: enter what Colab shows with `keyflip pools record --source colab --account <label> --pool units --unit credits
+  --used N --left N [--expires ISO]`, or set `pools.colabCommand` to a command that prints one JSON line per account:
+  `{"account", "unitsLeft", "unitsUsed", "unitsTotal", "expiresAt", "readAt"}`, or `{"account", "error", "needsSignIn"}`
+  when it could not read one, or `{"account", "limit": "<text>"}` for a free account. keyflip itself reads no browser.
+
+**Idle.** When the GPU or the Neural Engine was busy less than `pools.localIdlePct` (10) percent on average over
+`pools.localIdleMinutes` (15), the report has one line for it, and one `compute.idle` ledger event is written per streak.
+There is no system notification. Minutes in which the Mac slept neither start nor end a streak.
 
 ## Parking a pool
 

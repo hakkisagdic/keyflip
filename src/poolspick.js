@@ -49,26 +49,6 @@ function kiroAccounts(ctx) {
   return [{ account: LOGIN, needsKey: false, unusable: null }].concat(keys);
 }
 
-// One row per key account for `keyflip pools`. Its credits are not known here: reading them needs the key.
-function kiroKeyRows(ctx, nowMs) {
-  return kiroAccounts(ctx)
-    .filter((a) => a.needsKey)
-    .map((a) =>
-      _pools.makePool(
-        {
-          source: 'kiro',
-          account: a.account,
-          pool: 'monthly',
-          kind: 'balance',
-          unit: 'credits',
-          state: 'unknown',
-          reason: a.unusable || 'an API key account: its credits are not read, for that would open the key',
-        },
-        nowMs,
-      ),
-    );
-}
-
 // The rows `keyflip pools` has for this source, without starting the readers of the others.
 async function rowsOf(ctx, source, deps) {
   const skip = _pools.KNOWN_POOL_SOURCES.concat(['recorded']).filter((n) => n !== source && n !== 'recorded');
@@ -259,4 +239,4 @@ const mcpTools = [
   },
 ];
 
-export { LAST_FILE, kiroAccounts, kiroKeyRows, pick, runPick, mcpTools };
+export { LAST_FILE, kiroAccounts, pick, runPick, mcpTools };

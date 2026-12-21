@@ -177,6 +177,8 @@ keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --s
 keyflip pools [--json]        # EVERY quota pool in one reading (Claude 5h/weekly/Fable, agy, Kiro, Codex, Command Code, keysmith caps, Qoder, API credits): used first, then left, expiry, "will expire unused"
 keyflip pools record --source api --account A --pool P --unit usd --left 68.24 --expires ISO | --no-expiry   # a hand-read figure (exact cents)
 keyflip pools record --console <file|->   # take in Console credit readings (one JSON line per account)
+keyflip pools --compute [--line]   # computing power only: Kaggle GPU/TPU hours, Colab units, this Mac's GPU and Neural Engine load, and what is idle (docs/POOL-PACE.md)
+keyflip config set pools.allocations '{"kiro": "coding"}'   # what each account is for, shown on its rows (<source>[:<account>])
 keyflip pools usable <source>[:<account>] [--json]   # answer from saved readings whether a pool can take a job now (exit 0 usable/unknown, exit 1 blocked, no readers/network)
 keyflip pools pick <source> [--json]   # the account that can take the next job (exit 0 its name, 1 none and why, 2 unknown source)
 keyflip pools watch           # one agent pass: read all, keep history, raise/close the pool exceptions (the refresh daemon runs it hourly)
@@ -1979,7 +1981,8 @@ whose window has already reset is shown as `unknown`, never as its old percentag
 
 `keyflip quota --all [--live] [--json]` lists every provider and account in use: the saved Claude
 accounts, Codex, Gemini CLI, Antigravity, Kiro (each account and API key), Qoder, Cursor, Copilot,
-opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo and the Console API credits. Each row
+opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo, DeepSeek (its request count), the Console
+API credits, keysmith's spend caps and computing power (Kaggle, Colab, this Mac's GPU). Each row
 has used, left, the unit, the reset time, the source and its age, and a state (ok, near, out, unknown),
 or the exact reason there is no reading. keyflip's own readers stay where they read best (several Claude
 accounts, Codex, Kiro, Antigravity pools, Console credits); [CodexBar](https://github.com/steipete/CodexBar)'s

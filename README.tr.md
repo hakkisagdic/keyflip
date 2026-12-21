@@ -1841,6 +1841,8 @@ keyflip run --account auto -- claude -p "say ok"        # hesabı hız modeli se
 keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p "…"  # haftalığı en erken yenilenen önce
 keyflip pace --cached --strategy use-it-or-lose-it --next 3   # sıradaki 3 işin alacağı hesaplar
 keyflip run --account auto --attach -- claude …   # seçilen hesapta BURADA çalıştır (stdio korunur; Agent SDK çağıranlar)
+keyflip pools --compute [--line]   # yalnız işlem gücü: Kaggle GPU/TPU saatleri, Colab birimleri, bu Mac'in GPU ve Neural Engine yükü, boşta duranlar
+keyflip config set pools.allocations '{"kiro": "kodlama"}'   # her hesap neye ayrıldı; `keyflip pools` satırında görünür (<kaynak>[:<hesap>])
 keyflip pools history [--weeks 4]   # hesap ve hafta başına: haftalık yenilenmede boşa yanan pay
 keyflip run --account work --model fable -- claude -p "…"  # adı verilen hesap (dinlenirken reddedilir)
 keyflip run --account auto --fallback keysmith-free -- claude -p "…"  # boş hesap yoksa sağlayıcı profili
@@ -1944,7 +1946,8 @@ Neden dış bir harness değil de keyflip'in kendi döngüsü: [docs/agent-harne
 
 `keyflip quota --all [--live] [--json]` kullanılan her sağlayıcıyı ve hesabı listeler: kayıtlı Claude
 hesapları, Codex, Gemini CLI, Antigravity, Kiro (her hesap ve API anahtarı), Qoder, Cursor, Copilot,
-opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo ve Console API kredileri. Her satırda
+opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo, DeepSeek (istek sayısı), Console API
+kredileri, keysmith harcama tavanları ve işlem gücü (Kaggle, Colab, bu Mac'in GPU'su). Her satırda
 kullanılan, kalan, birim, sıfırlanma zamanı, kaynak ve yaşı ile bir durum (ok, near, out, unknown) ya da
 okuma olmamasının tam nedeni vardır. keyflip'in kendi okuyucuları en iyi okudukları yerde kalır (birden
 çok Claude hesabı, Kiro, Antigravity havuzları, Console kredileri); geri kalanı için kuruluysa
