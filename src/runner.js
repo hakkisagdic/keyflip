@@ -669,14 +669,27 @@ function flagIdleLight(rec, deps) {
 
 function reclassRunning(ctx, id, light, by, deps, opts) {
   let changed = false;
+  let handedToHeavyWait = false;
   let rec;
   try {
     rec = updateJob(ctx, id, function (r) {
-      // `run light` on a job the runner made light for idleness or heavy-wait pins it: lightBy becomes manual,
-      // so a later CPU burst or heavy-wait leave does not count it again.
-      const pinAuto = light && by === 'manual' && r.light && (r.lightBy === 'idle' || r.lightBy === 'heavy-wait');
-      if (r.state !== 'running' || (!!r.light === light && !pinAuto)) return r;
+      // `run light` on a job the runner made light for idleness, heavy-wait, or a running child pins it as manual,
+      // so a later CPU burst, heavy-wait leave, or child exit does not count it again.
+      const pinAuto =
+        light &&
+        by === 'manual' &&
+        r.light &&
+        (r.lightBy === 'idle' || r.lightBy === 'heavy-wait' || r.lightBy === 'child');
+      const childFromIdle = light && by === 'child' && r.light && r.lightBy === 'idle';
+      if (r.state !== 'running' || (!!r.light === light && !pinAuto && !childFromIdle)) return r;
       if (opts && opts.onlyIfIdleLight && (r.lightBy !== 'idle' || hasHeavyWaits(r))) return r;
+      if (opts && opts.onlyIfChildLight && r.lightBy !== 'child') return r;
+      if (opts && opts.onlyIfChildLight && !light && hasHeavyWaits(r)) {
+        r.light = true;
+        r.lightBy = 'heavy-wait';
+        handedToHeavyWait = true;
+        return r;
+      }
       r.light = light;
       r.lightBy = by;
       if (by === 'idle') flagIdleLight(r, deps);
@@ -687,7 +700,12 @@ function reclassRunning(ctx, id, light, by, deps, opts) {
   } catch {
     return null;
   }
-  if (!rec || !changed) return rec;
+  if (!rec) return null;
+  if (handedToHeavyWait) {
+    ledgerJob(ctx, 'job.class', rec, { result: 'light', reason: 'heavy-wait' }, optsForLedger(deps));
+    return rec;
+  }
+  if (!changed) return rec;
   const kind = (opts && opts.ledgerKind) || 'job.class';
   const reason = opts && opts.ledgerReason !== undefined ? opts.ledgerReason : by;
   ledgerJob(ctx, kind, rec, { result: light ? 'light' : 'counted', reason: reason }, optsForLedger(deps));

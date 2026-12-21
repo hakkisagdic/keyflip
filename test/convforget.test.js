@@ -3,11 +3,24 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import http from 'http';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
+import { fileURLToPath } from 'url';
 import { makeCtx } from './helpers.js';
 import * as convindex from '../src/convindex.js';
+import * as imagevec from '../src/convimagevec.js';
+import * as config from '../src/config.js';
+import * as convforget from '../src/convforget.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BIN_KEYFLIP = path.join(__dirname, '..', 'bin', 'keyflip.js');
+const SID_C = 'cccccccc-0000-4000-8000-00000000f003';
+const ID_C = 'claude:local:' + SID_C;
+const MAIN_C = 'capybaragamma main text';
+const SHARED_AC = 'sharedwombat listing for second target';
 
 const SID_A = 'aaaaaaaa-0000-4000-8000-00000000f001';
 const SID_B = 'bbbbbbbb-0000-4000-8000-00000000f002';
@@ -269,13 +282,23 @@ test('K6: each busy lock and an unusable Trash change nothing, exit non-zero, an
     for (const c of cases) {
       writeLock(c.file, c.body);
       try {
+        let vt = 100000;
+        const vtStart = vt;
         assert.throws(
-          () => convindex.forget(ctx, id, { confirm: true }),
+          () =>
+            convindex.forget(ctx, id, {
+              confirm: true,
+              clock: () => vt,
+              sleepSync: (ms) => {
+                vt += ms;
+              },
+            }),
           (e) => {
             assert.match(e.message, new RegExp(c.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
             return true;
           },
         );
+        assert.ok(vt - vtStart >= 10000, c.name + ' waited 10s before giving up');
         assert.ok(!fs.existsSync(convindex.forgottenPath(ctx, dirOf)), 'nothing was remembered either');
       } finally {
         fs.rmSync(c.file, { force: true });
@@ -360,4 +383,722 @@ test('K9: without --confirm nothing on disk changes', async function () {
   assert.strictEqual(plan.removed, false);
   assert.deepStrictEqual(snapshot(ctx), before);
   assert.strictEqual(fs.existsSync(convindex.forgottenPath(ctx, dirOf)), false);
+});
+
+// ---- FAB-5058 Round 2 helpers ---------------------------------------------------------------
+function png(w, h) {
+  const b = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b);
+  b.writeUInt32BE(w, 16);
+  b.writeUInt32BE(h, 20);
+  return b;
+}
+
+function imgVecOf(hash) {
+  const n = parseInt(hash.slice(0, 2), 16) % 3;
+  const v = [0, 0, 0, 0];
+  v[n] = 1;
+  return v;
+}
+
+function snapshotDir(root) {
+  return walk(root)
+    .sort()
+    .map((f) => {
+      const rel = path.relative(root, f);
+      const h = crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+      return rel + ':' + h;
+    });
+}
+
+function copyTree(src, dst) {
+  fs.mkdirSync(dst, { recursive: true });
+  for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, e.name);
+    const d = path.join(dst, e.name);
+    if (e.isDirectory()) copyTree(s, d);
+    else {
+      fs.copyFileSync(s, d);
+      fs.chmodSync(d, fs.statSync(s).mode & 0o777);
+    }
+  }
+}
+
+function runCli(ctx, args, extraEnv) {
+  const env = Object.assign(
+    {},
+    process.env,
+    {
+      HOME: ctx.home,
+      USERPROFILE: ctx.home,
+      XDG_CONFIG_HOME: path.join(ctx.home, '.config'),
+      KEYFLIP_CONFIG_DIR: ctx.configDir,
+      APPDATA: path.join(ctx.home, 'AppData', 'Roaming'),
+      CODEX_HOME: path.join(ctx.home, '.codex'),
+      KEYFLIP_TEST_CLAUDE: 'stopped',
+      KEYFLIP_TEST_OFFLINE: '1',
+    },
+    extraEnv || {},
+  );
+  return new Promise(function (resolve) {
+    const child = spawn(process.execPath, [BIN_KEYFLIP].concat(args), {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (err += d));
+    child.on('exit', (code) => resolve({ code, out, err }));
+  });
+}
+
+function fakeEmbedHttpServer(queryVec) {
+  return new Promise(function (resolve) {
+    const srv = http.createServer(function (req, res) {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', function () {
+        const parsed = JSON.parse(body || '{}');
+        const first = parsed.input && parsed.input[0];
+        let vec = queryVec || [1, 0, 0, 0];
+        if (first && typeof first === 'object' && first.image) {
+          vec = imgVecOf(sha(Buffer.from(first.image, 'base64')));
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ embeddings: [vec] }));
+      });
+    });
+    srv.listen(0, '127.0.0.1', function () {
+      const addr = srv.address();
+      resolve({
+        url: 'http://127.0.0.1:' + addr.port + '/api/embed',
+        close: () => new Promise((r) => srv.close(r)),
+      });
+    });
+  });
+}
+
+function imageBlock(buf) {
+  return {
+    type: 'image',
+    source: { type: 'base64', media_type: 'image/png', data: buf.toString('base64') },
+  };
+}
+
+async function seedPairWithImages(ctx) {
+  const dir = projDir(ctx);
+  fs.mkdirSync(dir, { recursive: true });
+  const imgOnlyA = png(111, 222);
+  const imgShared = png(333, 444);
+  const hashOnlyA = sha(imgOnlyA);
+  const hashShared = sha(imgShared);
+
+  const rowsA = transcriptRows(SID_A, MAIN_A, { thinking: true });
+  rowsA[0].message.content = [
+    { type: 'text', text: MAIN_A },
+    imageBlock(imgOnlyA),
+    imageBlock(imgShared),
+  ];
+  const rowsB = transcriptRows(SID_B, MAIN_B);
+  rowsB[0].message.content = [{ type: 'text', text: MAIN_B }, imageBlock(imgShared)];
+
+  const a = path.join(dir, SID_A + '.jsonl');
+  const b = path.join(dir, SID_B + '.jsonl');
+  fs.writeFileSync(a, lines(rowsA));
+  fs.writeFileSync(b, lines(rowsB));
+  await convindex.build(ctx, {});
+
+  const post = async function (_url, body) {
+    const first = body.input && body.input[0];
+    if (typeof first === 'string') return { embeddings: [imgVecOf(hashShared)] };
+    const buf = Buffer.from(first.image, 'base64');
+    return { embeddings: [imgVecOf(sha(buf))] };
+  };
+  await imagevec.run(ctx, { post, duty: 100, sleep: async () => {}, embedModel: 'test/img-space-1' });
+  await imagevec.run(ctx, { post, duty: 100, sleep: async () => {}, embedModel: 'test/img-space-2' });
+  return { a, b, imgOnlyA, imgShared, hashOnlyA, hashShared, post };
+}
+
+function seedTripleTwoTargets(ctx) {
+  const dir = projDir(ctx);
+  fs.mkdirSync(dir, { recursive: true });
+  const rowsA = [
+    {
+      type: 'user',
+      timestamp: '2026-04-01T10:00:00.000Z',
+      cwd: '/work/forget',
+      sessionId: SID_A,
+      message: { role: 'user', content: MAIN_A },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-04-01T10:00:01.000Z',
+      sessionId: SID_A,
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 't_a1', name: 'Bash', input: { command: 'echo 1' } },
+          { type: 'tool_use', id: 't_a2', name: 'Bash', input: { command: 'echo 2' } },
+        ],
+      },
+    },
+    {
+      type: 'user',
+      timestamp: '2026-04-01T10:00:02.000Z',
+      sessionId: SID_A,
+      message: {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 't_a1', content: SHARED },
+          { type: 'tool_result', tool_use_id: 't_a2', content: SHARED_AC },
+        ],
+      },
+    },
+  ];
+  const rowsB = transcriptRows(SID_B, MAIN_B);
+  const rowsC = [
+    {
+      type: 'user',
+      timestamp: '2026-04-01T10:00:00.000Z',
+      cwd: '/work/forget',
+      sessionId: SID_C,
+      message: { role: 'user', content: MAIN_C },
+    },
+    {
+      type: 'assistant',
+      timestamp: '2026-04-01T10:00:01.000Z',
+      sessionId: SID_C,
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 't_c1', name: 'Bash', input: { command: 'echo 2' } }] },
+    },
+    {
+      type: 'user',
+      timestamp: '2026-04-01T10:00:02.000Z',
+      sessionId: SID_C,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't_c1', content: SHARED_AC }] },
+    },
+  ];
+  fs.writeFileSync(path.join(dir, SID_A + '.jsonl'), lines(rowsA));
+  fs.writeFileSync(path.join(dir, SID_B + '.jsonl'), lines(rowsB));
+  fs.writeFileSync(path.join(dir, SID_C + '.jsonl'), lines(rowsC));
+}
+
+// ---- FAB-5058 Round 2 tests (K1-K8, D6, D7) ------------------------------------------------
+test('FAB-5058 R2-K1: exclusive image moves to Trash and leaves image-vectors; shared image stays under B only; search omits forgotten A', async function () {
+  const ctx = ctxFor();
+  const s = await seedPairWithImages(ctx);
+  config.set(ctx, 'conv.imageEmbedModel', 'test/img-space-1');
+
+  // Seed refused.jsonl (space + global) and quarantine.json referencing hashOnlyA.
+  const spaces = imagevec.listSpaces(ctx);
+  assert.strictEqual(spaces.length, 2, 'two image spaces seeded');
+  for (const sp of spaces) {
+    fs.writeFileSync(
+      path.join(sp.dir, 'refused.jsonl'),
+      JSON.stringify({ hash: s.hashOnlyA, reason: 'test-refused', at: '2026-04-01T00:00:00.000Z' }) + '\n',
+      { mode: 0o600 },
+    );
+  }
+  fs.writeFileSync(
+    path.join(imagevec.rootDir(ctx), 'refused.jsonl'),
+    JSON.stringify({ hash: s.hashOnlyA, reason: 'test-global', at: '2026-04-01T00:00:00.000Z' }) + '\n',
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(
+    imagevec.quarantinePath(ctx),
+    JSON.stringify({
+      version: 1,
+      strikes: { [s.hashOnlyA]: { runs: 1, attempts: 1, reason: 'http-500', at: '2026-04-01T00:00:00.000Z' } },
+      quarantined: {},
+    }),
+    { mode: 0o600 },
+  );
+
+  // Plan without --confirm reports imageCount === 1.
+  const plan = convindex.forget(ctx, ID_A, {});
+  assert.strictEqual(plan.imageCount, 1, 'plan must report 1 image would go');
+  const cliPlan = await runCli(ctx, ['conv', 'forget', ID_A]);
+  assert.strictEqual(cliPlan.code, 0, cliPlan.err);
+  assert.match(cliPlan.out, /1 image/);
+
+  // Direct imagevec.search omits a forgotten conversation while its row still exists in meta.json.
+  const cloneHome = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r2k1-clone-'));
+  copyTree(ctx.home, cloneHome);
+  const cloneCtx = makeCtx({ home: cloneHome });
+  cloneCtx.env = {};
+  const fMap = new Map([[convindex.keyOf(ID_A), '2026-04-01T00:00:00.000Z']]);
+  convforget.writeForgotten(cloneCtx, () => dirOf(cloneCtx), fMap);
+  const directSearch = await imagevec.search(cloneCtx, 'diagram', {
+    post: s.post,
+    embedModel: 'test/img-space-1',
+    limit: 10,
+  });
+  assert.strictEqual(directSearch.ok, true);
+  for (const hit of directSearch.hits) {
+    assert.ok(!hit.conversations.some((c) => c.id === ID_A), 'imagevec.search must omit forgotten A while row exists');
+  }
+  const sharedHit = directSearch.hits.find((h) => h.hash === s.hashShared);
+  assert.ok(sharedHit && sharedHit.conversations.some((c) => c.id === ID_B), 'shared image stays under B');
+
+  // Unreadable rowless chunk file keeps the image and names the file.
+  if (!NO_READONLY) {
+    const uHome = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r2k1-unread-'));
+    copyTree(ctx.home, uHome);
+    const uCtx = makeCtx({ home: uHome });
+    uCtx.env = {};
+    const orphanChunk = path.join(dirOf(uCtx), 'chunks', 'deadbeef00000001.jsonl');
+    fs.writeFileSync(orphanChunk, JSON.stringify({ text: 'orphan [image: image/png, #' + s.hashOnlyA.slice(0, 16) + ']' }) + '\n');
+    fs.chmodSync(orphanChunk, 0o000);
+    try {
+      const uRes = convindex.forget(uCtx, ID_A, { confirm: true });
+      assert.strictEqual(fs.existsSync(path.join(uCtx.configDir, 'images', s.hashOnlyA + '.png')), true, 'unreadable chunk keeps image');
+      assert.ok(
+        Array.isArray(uRes.unreadableChunkFiles) && uRes.unreadableChunkFiles.includes(orphanChunk),
+        'unreadable chunk file is named',
+      );
+      assert.ok(
+        Array.isArray(uRes.leftOnDisk) && uRes.leftOnDisk.some((l) => l.file === orphanChunk),
+        'leftOnDisk names unreadable chunk file',
+      );
+    } finally {
+      fs.chmodSync(orphanChunk, 0o600);
+    }
+  }
+
+  // Readable rowless chunk file referencing imgOnlyA also keeps the image cleanly.
+  const rHome = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r2k1-rowless-'));
+  copyTree(ctx.home, rHome);
+  const rCtx = makeCtx({ home: rHome });
+  rCtx.env = {};
+  const rowlessChunk = path.join(dirOf(rCtx), 'chunks', 'deadbeef00000002.jsonl');
+  fs.writeFileSync(rowlessChunk, JSON.stringify({ text: 'rowless', images: [{ hash: s.hashOnlyA }] }) + '\n');
+  const rRes = convindex.forget(rCtx, ID_A, { confirm: true });
+  assert.strictEqual(rRes.removed, true);
+  assert.strictEqual(fs.existsSync(path.join(rCtx.configDir, 'images', s.hashOnlyA + '.png')), true, 'rowless readable chunk keeps image');
+
+  // Now perform the clean confirmed forget of A on ctx.
+  const done = convindex.forget(ctx, ID_A, { confirm: true });
+  assert.strictEqual(done.removed, true);
+
+  // Exclusive image file is in ONE keyflip-forget-* folder in Trash and in NO file under configDir.
+  const trashedBundles = trashFiles(ctx).filter((f) => path.relative(ctx.home, f).includes('keyflip-forget-'));
+  assert.ok(trashedBundles.some((f) => path.basename(f) === s.hashOnlyA + '.png'), 'exclusive image landed in Trash bundle');
+  for (const f of walk(ctx.configDir)) {
+    const buf = fs.readFileSync(f);
+    assert.ok(!buf.includes(s.hashOnlyA), path.relative(ctx.configDir, f) + ' still holds full hash of exclusive image');
+    assert.ok(!buf.includes(s.hashOnlyA.slice(0, 16)), path.relative(ctx.configDir, f) + ' still holds short hash of exclusive image');
+  }
+  // Every image-vectors space has only the shared image left.
+  for (const sp of imagevec.listSpaces(ctx)) {
+    assert.strictEqual(sp.rows, 1, 'space ' + sp.model + ' keeps only 1 row');
+    assert.strictEqual(fs.statSync(path.join(sp.dir, 'vectors.f32')).size, sp.dims * 4);
+  }
+  // Shared image file and B's reference stay.
+  assert.strictEqual(fs.existsSync(path.join(ctx.configDir, 'images', s.hashShared + '.png')), true);
+  const refs = JSON.parse(fs.readFileSync(imagevec.refsPath(ctx), 'utf8'));
+  assert.strictEqual(refs.bySource[ID_A], undefined);
+  assert.ok(refs.byImage[s.hashShared] && refs.byImage[s.hashShared].every((r) => r.id === ID_B));
+  assert.strictEqual(refs.byImage[s.hashOnlyA], undefined);
+
+  // CLI `conv search --images` finds the shared image under B only.
+  const srv = await fakeEmbedHttpServer(imgVecOf(s.hashShared));
+  config.set(ctx, 'conv.imageEmbedUrl', srv.url);
+  try {
+    const sr = await runCli(ctx, ['conv', 'search', 'screenshot', '--images', '--json']);
+    assert.strictEqual(sr.code, 0, sr.err);
+    const parsed = JSON.parse(sr.out);
+    assert.strictEqual(parsed.ok, true);
+    assert.strictEqual(parsed.hits.length, 1);
+    assert.strictEqual(parsed.hits[0].hash, s.hashShared);
+    assert.ok(parsed.hits[0].conversations.every((c) => c.id === ID_B));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('FAB-5058 R2-K2: running image embedding (run.lock) exits 1 and changes nothing on disk', async function () {
+  const ctx = ctxFor();
+  await seedPairWithImages(ctx);
+  const lockFile = path.join(imagevec.rootDir(ctx), 'run.lock');
+  const holder = spawn(process.execPath, ['-e', 'setTimeout(function () {}, 60000)'], { stdio: 'ignore' });
+  try {
+    writeLock(lockFile, { pid: holder.pid, token: 'live-img-token', at: new Date().toISOString() });
+    const beforeIndex = snapshotDir(dirOf(ctx));
+    const beforeImages = snapshotDir(path.join(ctx.configDir, 'images'));
+    const res = await runCli(ctx, ['conv', 'forget', ID_A, '--confirm']);
+    assert.strictEqual(res.code, 1, 'must exit 1 when run.lock is held');
+    assert.match(res.out + res.err, /run\.lock/);
+    assert.deepStrictEqual(snapshotDir(dirOf(ctx)), beforeIndex, 'conv-index unchanged on disk');
+    assert.deepStrictEqual(snapshotDir(path.join(ctx.configDir, 'images')), beforeImages, 'images unchanged on disk');
+  } finally {
+    holder.kill('SIGKILL');
+  }
+});
+
+test('FAB-5058 R2-K3: stopping after every write and rename of forget hides A immediately and second forget converges to exact undisturbed tree', async function () {
+  const fixedNow = '2026-04-01T12:00:00.000Z';
+  const baseHome = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r2k3-base-'));
+  const baseCtx = makeCtx({ home: baseHome, now: () => fixedNow });
+  baseCtx.env = {};
+  const s = await seedPairWithImages(baseCtx);
+
+  // Undisturbed reference run.
+  const refHome = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r2k3-ref-'));
+  copyTree(baseHome, refHome);
+  const refCtx = makeCtx({ home: refHome, now: () => fixedNow });
+  refCtx.env = {};
+  const refRes = convindex.forget(refCtx, ID_A, { confirm: true });
+  assert.strictEqual(refRes.removed, true);
+  const refSnap = snapshotDir(refCtx.configDir);
+
+  // Helper runner script spawned per stop index so crashes are genuine hard exits (no catch/finally).
+  const helperScript = [
+    "import fs from 'fs';",
+    "import path from 'path';",
+    "import * as convindex from " + JSON.stringify(path.join(__dirname, '..', 'src', 'convindex.js')) + ";",
+    'const [home, id, targetStr, mode] = process.argv.slice(2);',
+    'const target = Number(targetStr);',
+    'const fixedNow = ' + JSON.stringify(fixedNow) + ';',
+    'const ops = [];',
+    'let count = 0;',
+    'const ignore = (p) => { const s = String(p || ""); return /(?:^|\\/)[^/]*\\.lock(?:\\.|$)/.test(s) || s.includes(".keyflip-forget-probe-"); };',
+    'function record(kind, p) {',
+    '  if (ignore(p)) return;',
+    '  count++;',
+    '  ops.push({ n: count, kind, p: String(p) });',
+    '  if (mode === "crash" && count === target) { process.stdout.write(JSON.stringify(ops)); process.exit(99); }',
+    '}',
+    'const origW = fs.writeFileSync.bind(fs);',
+    'const origA = fs.appendFileSync.bind(fs);',
+    'const origR = fs.renameSync.bind(fs);',
+    'const origT = fs.truncateSync.bind(fs);',
+    'fs.writeFileSync = (p, ...rest) => { const r = origW(p, ...rest); record("write", p); return r; };',
+    'fs.appendFileSync = (p, ...rest) => { const r = origA(p, ...rest); record("append", p); return r; };',
+    'fs.renameSync = (from, to) => { const r = origR(from, to); record("rename", to); return r; };',
+    'fs.truncateSync = (p, ...rest) => { const r = origT(p, ...rest); record("truncate", p); return r; };',
+    'const ctx = { home, platform: "linux", env: {}, configDir: path.join(home, ".config", "keyflip"), claudeDir: path.join(home, ".claude"), now: () => fixedNow };',
+    'convindex.forget(ctx, id, { confirm: true });',
+    'if (mode === "count") process.stdout.write(JSON.stringify(ops));',
+  ].join('\n');
+  const scriptFile = path.join(os.tmpdir(), 'keyflip-forget-r2k3-driver-' + process.pid + '.mjs');
+  fs.writeFileSync(scriptFile, helperScript);
+
+  const runDriver = (home, target, mode) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [scriptFile, home, ID_A, String(target), mode], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => (out += d));
+      child.stderr.on('data', (d) => (err += d));
+      child.on('exit', (code) => resolve({ code, out, err }));
+    });
+
+  // Count all writes/renames.
+  const countHome = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r2k3-cnt-'));
+  copyTree(baseHome, countHome);
+  const countRes = await runDriver(countHome, 0, 'count');
+  assert.strictEqual(countRes.code, 0, countRes.err);
+  const ops = JSON.parse(countRes.out);
+  assert.ok(ops.length >= 10, 'expected >= 10 write/rename ops, got ' + ops.length);
+  const forgottenOpIdx = ops.findIndex((o) => o.kind === 'rename' && o.p.endsWith('forgotten.json'));
+  assert.ok(forgottenOpIdx >= 0, 'forgotten.json rename op must exist');
+
+  for (let k = 1; k <= ops.length; k++) {
+    const kHome = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r2k3-s' + k + '-'));
+    copyTree(baseHome, kHome);
+    const crash = await runDriver(kHome, k, 'crash');
+    assert.strictEqual(crash.code, 99, 'step ' + k + ' (' + ops[k - 1].kind + ' ' + ops[k - 1].p + '): ' + crash.err);
+
+    const kCtx = makeCtx({ home: kHome, now: () => fixedNow });
+    kCtx.env = {};
+
+    if (k >= forgottenOpIdx + 1) {
+      const probeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r2k3-p' + k + '-'));
+      copyTree(kHome, probeHome);
+      const probeCtx = makeCtx({ home: probeHome, now: () => fixedNow });
+      probeCtx.env = {};
+      assert.strictEqual((await convindex.search(probeCtx, 'alpacaalpha', { mode: 'lexical' })).hits.length, 0, 'step ' + k + ' main search leaked A');
+      assert.strictEqual((await convindex.search(probeCtx, 'forgetonlybadger', { mode: 'lexical', raw: true })).hits.length, 0, 'step ' + k + ' raw search leaked A');
+      const midImg = await imagevec.search(probeCtx, 'diagram', { post: s.post, embedModel: 'test/img-space-1', limit: 10 });
+      assert.ok(
+        midImg.hits.every((h) => h.conversations.every((c) => c.id !== ID_A)),
+        'step ' + k + ' image search leaked A',
+      );
+    }
+
+    if (k < ops.length) {
+      const r2 = convindex.forget(kCtx, ID_A, { confirm: true });
+      assert.strictEqual(r2.removed, true, 'second forget after step ' + k + ' must converge');
+      assert.deepStrictEqual(
+        snapshotDir(kCtx.configDir),
+        refSnap,
+        'step ' + k + ' (' + ops[k - 1].kind + ' ' + path.basename(ops[k - 1].p) + ') did not converge to undisturbed tree',
+      );
+    } else {
+      // After the very last op (final meta.json rename), the forget already completed cleanly;
+      // only the dead process's lock files remain (taken over on the next lock claim).
+      assert.throws(
+        () => convindex.forget(kCtx, ID_A, { confirm: true }),
+        (e) => e && e.code === 'CONV_NOT_FOUND',
+        'second forget after final step ' + k + ' sees conversation already gone',
+      );
+      const noLocks = (snap) => snap.filter((entry) => !/\.lock:/.test(entry));
+      assert.deepStrictEqual(
+        noLocks(snapshotDir(kCtx.configDir)),
+        noLocks(refSnap),
+        'step ' + k + ' (' + ops[k - 1].kind + ' ' + path.basename(ops[k - 1].p) + ') did not converge to undisturbed tree',
+      );
+    }
+    assert.ok(
+      (await convindex.search(kCtx, 'sharedquokka', { mode: 'lexical', raw: true })).hits.some((h) => h.id === ID_B),
+      'step ' + k + ' lost shared raw text for B',
+    );
+    const endImg = await imagevec.search(kCtx, 'diagram', { post: s.post, embedModel: 'test/img-space-1', limit: 10 });
+    assert.ok(
+      endImg.hits.some((h) => h.hash === s.hashShared && h.conversations.some((c) => c.id === ID_B)),
+      'step ' + k + ' lost shared image for B',
+    );
+  }
+});
+
+test('FAB-5058 R2-K4: applyReassign failure at second target restores both targets byte-for-byte and changes nothing else', async function () {
+  const ctx = ctxFor();
+  seedTripleTwoTargets(ctx);
+  await convindex.build(ctx, {});
+  const before = snapshotDir(ctx.configDir);
+
+  let targetWrites = 0;
+  const origWriteFileSync = fs.writeFileSync;
+  const rdir = rawDir(ctx);
+  const bKey = convindex.keyOf(ID_B);
+  const cKey = convindex.keyOf(ID_C);
+  const origAppend = fs.appendFileSync;
+  fs.appendFileSync = function (file, ...rest) {
+    const f = String(file);
+    if (f.startsWith(rdir) && (f.includes(bKey) || f.includes(cKey)) && f.endsWith('.jsonl')) {
+      targetWrites++;
+      if (targetWrites === 2) {
+        throw new Error('simulated failure on second target');
+      }
+    }
+    return origAppend.call(this, file, ...rest);
+  };
+  try {
+    assert.throws(() => convindex.forget(ctx, ID_A, { confirm: true }), /simulated failure on second target/);
+  } finally {
+    fs.appendFileSync = origAppend;
+    fs.writeFileSync = origWriteFileSync;
+  }
+
+  assert.deepStrictEqual(snapshotDir(ctx.configDir), before, 'both targets and entire configDir must be byte-for-byte unchanged');
+  assert.strictEqual(fs.existsSync(convindex.forgottenPath(ctx, dirOf)), false);
+  assert.strictEqual(trashFiles(ctx).length, 0);
+});
+
+test('FAB-5058 R2-K5: concurrent forget A and undo B 20 times loses no key', async function () {
+  const ctx = ctxFor();
+  seedTripleTwoTargets(ctx);
+  await convindex.build(ctx, {});
+
+  // Seed C as permanently forgotten so forgotten.json always holds C.
+  const baseKeys = new Map([[convindex.keyOf(ID_C), '2026-04-01T00:00:00.000Z']]);
+  convforget.writeForgotten(ctx, () => dirOf(ctx), baseKeys);
+
+  // Save clean index snapshot of A's rows/files so each iteration resets quickly.
+  const savedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r2k5-seed-'));
+  copyTree(ctx.home, savedHome);
+
+  const workerScript = [
+    "import path from 'path';",
+    "import * as convindex from " + JSON.stringify(path.join(__dirname, '..', 'src', 'convindex.js')) + ";",
+    'const [home, action, id] = process.argv.slice(2);',
+    'const ctx = { home, platform: "linux", env: {}, configDir: path.join(home, ".config", "keyflip"), claudeDir: path.join(home, ".claude"), now: () => "2026-04-01T12:00:00.000Z" };',
+    'convindex.forget(ctx, id, action === "undo" ? { undo: true } : { confirm: true });',
+  ].join('\n');
+  const scriptFile = path.join(os.tmpdir(), 'keyflip-forget-r2k5-worker-' + process.pid + '.mjs');
+  fs.writeFileSync(scriptFile, workerScript);
+
+  const runOne = (home, action, id) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [scriptFile, home, action, id], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let err = '';
+      child.stderr.on('data', (d) => (err += d));
+      child.on('exit', (code) => resolve({ code, err }));
+    });
+
+  for (let i = 0; i < 20; i++) {
+    const iterHome = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r2k5-i' + i + '-'));
+    copyTree(savedHome, iterHome);
+    const iterCtx = ctxFor();
+    iterCtx.home = iterHome;
+    iterCtx.configDir = path.join(iterHome, '.config', 'keyflip');
+    convforget.writeForgotten(
+      iterCtx,
+      () => dirOf(iterCtx),
+      new Map([
+        [convindex.keyOf(ID_B), '2026-04-01T00:00:00.000Z'],
+        [convindex.keyOf(ID_C), '2026-04-01T00:00:00.000Z'],
+      ]),
+    );
+    const [resA, resB] = await Promise.all([runOne(iterHome, 'forget', ID_A), runOne(iterHome, 'undo', ID_B)]);
+    assert.strictEqual(resA.code, 0, 'iter ' + i + ' forget A failed: ' + resA.err);
+    assert.strictEqual(resB.code, 0, 'iter ' + i + ' undo B failed: ' + resB.err);
+    const after = convforget.readForgotten(iterCtx, () => dirOf(iterCtx));
+    assert.strictEqual(after.has(convindex.keyOf(ID_A)), true, 'iter ' + i + ' lost key A');
+    assert.strictEqual(after.has(convindex.keyOf(ID_C)), true, 'iter ' + i + ' lost key C');
+    assert.strictEqual(after.has(convindex.keyOf(ID_B)), false, 'iter ' + i + ' failed to remove key B');
+  }
+});
+
+test('FAB-5058 R2-K6: Trash move failure puts every file back in place, exits 1, and success uses one folder inside conv-index not tmpdir', async function () {
+  const ctx = ctxFor();
+  const s = await seedPairWithImages(ctx);
+  const before = snapshotDir(ctx.configDir);
+
+  // 1) Injected Trash move failure restores everything byte-for-byte.
+  assert.throws(
+    () =>
+      convindex.forget(ctx, ID_A, {
+        confirm: true,
+        toTrash: () => ({ moved: false, to: null, error: 'simulated trash failure' }),
+      }),
+    /Trash/,
+  );
+  assert.deepStrictEqual(snapshotDir(ctx.configDir), before, 'Trash move failure must restore every file in place');
+  const stageLeft = fs.readdirSync(dirOf(ctx)).filter((n) => n.startsWith('keyflip-forget-'));
+  assert.deepStrictEqual(stageLeft, [], 'no staging folder left in conv-index/');
+  assert.strictEqual(fs.existsSync(path.join(ctx.configDir, 'images', s.hashOnlyA + '.png')), true);
+
+  // 2) On success: ONE keyflip-forget-* folder in Trash containing rows.json and moved files, nothing in os.tmpdir().
+  const tmpBefore = new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('keyflip-forget-')));
+  const done = convindex.forget(ctx, ID_A, { confirm: true });
+  assert.strictEqual(done.removed, true);
+  const tmpAfter = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('keyflip-forget-') && !tmpBefore.has(n));
+  assert.deepStrictEqual(tmpAfter, [], 'must not build Trash bundle in os.tmpdir()');
+  const trashRoot = path.join(ctx.home, '.local', 'share', 'Trash', 'files');
+  const bundles = fs.readdirSync(trashRoot).filter((n) => n.startsWith('keyflip-forget-'));
+  assert.strictEqual(bundles.length, 1, 'expected exactly one Trash folder per forget run');
+  const bundleFiles = walk(path.join(trashRoot, bundles[0])).map((f) => path.basename(f));
+  assert.ok(bundleFiles.includes('rows.json'), 'Trash folder holds rows.json');
+  assert.ok(bundleFiles.includes(s.hashOnlyA + '.png'), 'Trash folder holds exclusive image');
+});
+
+test('FAB-5058 R2-K7: busy lock waits up to 10s (succeeds if freed at 2s, fails at ~10s with injected clock)', async function () {
+  const ctx = ctxFor();
+  await seedPairWithImages(ctx);
+  const holder = spawn(process.execPath, ['-e', 'setTimeout(function () {}, 60000)'], { stdio: 'ignore' });
+  try {
+    // 1) build.lock freed after 2s -> succeeds.
+    const buildLock = path.join(dirOf(ctx), 'build.lock');
+    writeLock(buildLock, { pid: holder.pid, startedAt: new Date().toISOString(), token: 'live-2s' });
+    let t1 = 100000;
+    const start1 = t1;
+    const r1 = convindex.forget(ctx, ID_A, {
+      confirm: true,
+      clock: () => t1,
+      sleepSync: (ms) => {
+        t1 += ms;
+        if (t1 - start1 >= 2000 && fs.existsSync(buildLock)) fs.rmSync(buildLock, { force: true });
+      },
+    });
+    assert.strictEqual(r1.removed, true);
+    assert.ok(t1 - start1 >= 2000 && t1 - start1 <= 2200, 'expected ~2s wait, got ' + (t1 - start1) + 'ms');
+
+    // 2) run.lock stays busy -> fails at ~10s with nothing changed.
+    const runLock = path.join(imagevec.rootDir(ctx), 'run.lock');
+    writeLock(runLock, { pid: holder.pid, at: new Date().toISOString(), token: 'live-10s' });
+    const before = snapshotDir(ctx.configDir);
+    let t2 = 200000;
+    const start2 = t2;
+    assert.throws(
+      () =>
+        convindex.forget(ctx, ID_B, {
+          confirm: true,
+          clock: () => t2,
+          sleepSync: (ms) => {
+            t2 += ms;
+          },
+        }),
+      (e) => e.code === 'CONV_FORGET_BUSY' && /run\.lock/.test(e.message),
+    );
+    assert.ok(t2 - start2 >= 10000 && t2 - start2 <= 10500, 'expected ~10s wait, got ' + (t2 - start2) + 'ms');
+    assert.deepStrictEqual(snapshotDir(ctx.configDir), before, 'nothing changed after lock timeout');
+  } finally {
+    holder.kill('SIGKILL');
+  }
+});
+
+test('FAB-5058 R2-D6/D7: --undo requires full id, checks build.lock and prints Trash note; conv status and plan report orphan raw rows', async function () {
+  const ctx = ctxFor();
+  const files = seedPair(ctx);
+  await convindex.build(ctx, {});
+  convindex.forget(ctx, ID_A, { confirm: true });
+
+  // D6: partial id refused by undo; full id succeeds and includes Trash note.
+  assert.throws(() => convindex.forget(ctx, SID_A, { undo: true }), /no forgotten conversation/);
+  const partialCli = await runCli(ctx, ['conv', 'forget', SID_A, '--undo']);
+  assert.strictEqual(partialCli.code, 1);
+
+  const holder = spawn(process.execPath, ['-e', 'setTimeout(function () {}, 60000)'], { stdio: 'ignore' });
+  try {
+    const buildLock = path.join(dirOf(ctx), 'build.lock');
+    writeLock(buildLock, { pid: holder.pid, startedAt: new Date().toISOString(), token: 'undo-busy' });
+    let t = 500000;
+    assert.throws(
+      () =>
+        convindex.forget(ctx, ID_A, {
+          undo: true,
+          clock: () => t,
+          sleepSync: (ms) => {
+            t += ms;
+          },
+        }),
+      (e) => e.code === 'CONV_FORGET_BUSY' && /build\.lock/.test(e.message),
+    );
+    fs.rmSync(buildLock, { force: true });
+  } finally {
+    holder.kill('SIGKILL');
+  }
+
+  const undoCli = await runCli(ctx, ['conv', 'forget', ID_A, '--undo']);
+  assert.strictEqual(undoCli.code, 0, undoCli.err);
+  assert.match(undoCli.out, /Trash/i);
+  assert.match(undoCli.out, /not put back/i);
+
+  // D7: orphan raw row (no main row, no source file) is reported by plan and conv status, never removed.
+  const mainFile = convindex.metaPath(ctx);
+  const mainMeta = JSON.parse(fs.readFileSync(mainFile, 'utf8'));
+  const rawFile = convindex.metaPath(convindex.rawCtx(ctx));
+  const rawMeta = JSON.parse(fs.readFileSync(rawFile, 'utf8'));
+  rawMeta.sources[ID_C] = {
+    id: ID_C,
+    key: convindex.keyOf(ID_C),
+    path: path.join(projDir(ctx), SID_C + '.jsonl'),
+    title: MAIN_C,
+  };
+  fs.writeFileSync(rawFile, JSON.stringify(rawMeta));
+  delete mainMeta.sources[ID_C];
+  fs.writeFileSync(mainFile, JSON.stringify(mainMeta));
+  assert.strictEqual(fs.existsSync(files.b), true);
+
+  const plan = convindex.forget(ctx, ID_B, {});
+  assert.strictEqual(plan.orphanRawRows, 1);
+  const planCli = await runCli(ctx, ['conv', 'forget', ID_B]);
+  assert.strictEqual(planCli.code, 0, planCli.err);
+  assert.match(planCli.out, /1 raw row/);
+
+  const statusJson = await runCli(ctx, ['conv', 'status', '--json']);
+  assert.strictEqual(statusJson.code, 0, statusJson.err);
+  const st = JSON.parse(statusJson.out);
+  assert.strictEqual(st.orphanRawRows, 1);
+  assert.strictEqual(st.raw.orphanRows, 1);
+
+  const statusText = await runCli(ctx, ['conv', 'status']);
+  assert.strictEqual(statusText.code, 0, statusText.err);
+  assert.match(statusText.out, /1 raw row/);
+
+  const rawAfter = JSON.parse(fs.readFileSync(rawFile, 'utf8'));
+  assert.ok(rawAfter.sources[ID_C], 'orphan raw row must not be removed');
 });

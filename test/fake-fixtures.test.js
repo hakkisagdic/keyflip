@@ -63,8 +63,29 @@ function scanTextForUnmarked(text, fileLabel, patterns) {
   let totalMatches = 0;
   const unmarked = [];
   for (const p of patterns) {
-    if (!p || !p.re || p.label === 'long-hex-secret') continue;
-    const re = new RegExp(p.re.source, 'gm');
+    if (!p || p.label === 'long-hex-secret') continue;
+    if (typeof p.spans === 'function') {
+      const spans = p.spans(text);
+      for (const sp of spans) {
+        const hit = text.slice(sp.start, sp.end);
+        if (!hit) continue;
+        if (p.validate && !p.validate(hit)) continue;
+        totalMatches++;
+        if (!MARKER_RE.test(hit)) {
+          unmarked.push({
+            file: fileLabel,
+            line: lineAtIndex(text, sp.start),
+            label: p.label || 'unnamed-secret',
+          });
+        }
+      }
+      continue;
+    }
+    if (!p.re) continue;
+    let flags = String(p.re.flags || '').replace(/y/g, '');
+    if (flags.indexOf('g') === -1) flags += 'g';
+    if (flags.indexOf('m') === -1) flags += 'm';
+    const re = new RegExp(p.re.source, flags);
     let m;
     while ((m = re.exec(text)) !== null) {
       if (m[0] === '') {
@@ -83,6 +104,16 @@ function scanTextForUnmarked(text, fileLabel, patterns) {
     }
   }
   return { totalMatches, unmarked };
+}
+
+function assertUnmarkedLabel(val, label) {
+  const res = scanTextForUnmarked(val, 'group-a', SECRET_PATTERNS);
+  assert.ok(
+    res.unmarked.some(function (u) {
+      return u.label === label;
+    }),
+    'runtime fixture (' + label + ', len ' + val.length + ') must match ' + label,
+  );
 }
 
 function scanFilesForUnmarked(relFiles, patterns, rootDir = REPO_ROOT) {
@@ -191,9 +222,14 @@ test('self-test: reports an unmarked runtime token, multi-line ssh-keygen PEM, a
   // Multi-line PEM block generated at run time via ssh-keygen must be caught as private-key-block.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-fixture-pem-'));
   try {
-    const keyPath = path.join(dir, 'id_ed25519');
-    execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-f', keyPath, '-q']);
-    const pem = fs.readFileSync(keyPath, 'utf8');
+    let pem = '';
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const keyPath = path.join(dir, 'id_ed25519_' + attempt);
+      execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-f', keyPath, '-q']);
+      pem = fs.readFileSync(keyPath, 'utf8');
+      if (!/FAKE|EXAMPLE/i.test(pem)) break;
+    }
+    assert.strictEqual(/FAKE|EXAMPLE/i.test(pem), false, 'ssh-keygen PEM must not contain FAKE/EXAMPLE by chance');
     const pemScan = scanTextForUnmarked(pem, 'self-test-pem', SECRET_PATTERNS);
     assert.ok(
       pemScan.unmarked.some(function (u) {
@@ -230,13 +266,17 @@ test('self-test: scanForForbiddenAssembly catches char-range, .repeat, split pie
 });
 
 test('Group A fake-secret.js generates random secret-shaped values per run and fails closed on bad args', function () {
-  assert.notStrictEqual(randomAlnum(24), randomAlnum(24));
-  assert.notStrictEqual(randomBase64Url(24), randomBase64Url(24));
-  assert.notStrictEqual(randomUpperDigits(16), randomUpperDigits(16));
-  assert.notStrictEqual(randomToken('sk-ant-api03-', 28), randomToken('sk-ant-api03-', 28));
-  assert.notStrictEqual(randomAwsKey(), randomAwsKey());
-  assert.notStrictEqual(randomJwt(), randomJwt());
-  assert.notStrictEqual(randomOpaque(44), randomOpaque(44));
+  assert.notStrictEqual(randomAlnum(24), randomAlnum(24), 'randomAlnum must vary across calls');
+  assert.notStrictEqual(randomBase64Url(24), randomBase64Url(24), 'randomBase64Url must vary across calls');
+  assert.notStrictEqual(randomUpperDigits(16), randomUpperDigits(16), 'randomUpperDigits must vary across calls');
+  assert.notStrictEqual(
+    randomToken('sk-ant-api03-', 28),
+    randomToken('sk-ant-api03-', 28),
+    'randomToken must vary across calls',
+  );
+  assert.notStrictEqual(randomAwsKey(), randomAwsKey(), 'randomAwsKey must vary across calls');
+  assert.notStrictEqual(randomJwt(), randomJwt(), 'randomJwt must vary across calls');
+  assert.notStrictEqual(randomOpaque(44), randomOpaque(44), 'randomOpaque must vary across calls');
 
   const ant = randomToken('sk-ant-api03-', 28);
   const oai = randomToken('sk-proj-', 28);
@@ -255,13 +295,7 @@ test('Group A fake-secret.js generates random secret-shaped values per run and f
     [jwtTok, 'jwt'],
   ];
   for (const [val, label] of expected) {
-    const res = scanTextForUnmarked(val, 'group-a', SECRET_PATTERNS);
-    assert.ok(
-      res.unmarked.some(function (u) {
-        return u.label === label;
-      }),
-      val + ' must match ' + label,
-    );
+    assertUnmarkedLabel(val, label);
   }
   assert.strictEqual(opq.length, 44);
   assert.ok(/[0-9]/.test(opq) && /[A-Z]/.test(opq) && /[a-z]/.test(opq));
@@ -293,4 +327,119 @@ test('fails closed on a missing file, empty file list, non-string text, or empty
   assert.throws(function () {
     scanTextForUnmarked(null, 'x', SECRET_PATTERNS);
   }, TypeError);
+});
+
+test('FAB-4791 C1: scanTextForUnmarked preserves pattern flags (i, s, u) without y and supports spans', function () {
+  const upperTok = 'XKEY-' + randomAlnum(16).toUpperCase();
+  const ciRes = scanTextForUnmarked(upperTok, 'c1-ci', [{ label: 'ci-rule', re: /xkey-[a-z0-9]{16}/i }]);
+  assert.ok(
+    ciRes.unmarked.some(function (u) {
+      return u.label === 'ci-rule';
+    }),
+    'case-insensitive rule must match uppercase runtime fixture',
+  );
+
+  const dotallText = 'xstart:\n' + randomAlnum(8) + '\nxend';
+  const sRes = scanTextForUnmarked(dotallText, 'c1-s', [{ label: 'dotall-rule', re: /xstart:.*?xend/s }]);
+  assert.ok(
+    sRes.unmarked.some(function (u) {
+      return u.label === 'dotall-rule';
+    }),
+    'dotall rule must match across newlines',
+  );
+
+  const stickyText = 'prefix YTOK_' + randomAlnum(12).toUpperCase();
+  const yRes = scanTextForUnmarked(stickyText, 'c1-y', [{ label: 'sticky-ci', re: /ytok_[a-z0-9]{12}/iy }]);
+  assert.ok(
+    yRes.unmarked.some(function (u) {
+      return u.label === 'sticky-ci';
+    }),
+    'sticky flag must be dropped while keeping i flag',
+  );
+
+  const uniTok = 'utok_' + randomAlnum(10);
+  const uRes = scanTextForUnmarked(uniTok, 'c1-u', [{ label: 'uni-prop', re: /\p{Ll}tok_[A-Za-z0-9]{10}/u }]);
+  assert.ok(
+    uRes.unmarked.some(function (u) {
+      return u.label === 'uni-prop';
+    }),
+    'unicode flag must be preserved for \\p{...} escapes',
+  );
+});
+
+test('FAB-4791 C2: failure message reports rule label and length, never the secret-shaped value', function () {
+  const selfSrc = fs.readFileSync(path.resolve(REPO_ROOT, 'test/fake-fixtures.test.js'), 'utf8');
+  assert.strictEqual(
+    /\bval\s*\+\s*' must match '/.test(selfSrc),
+    false,
+    'test/fake-fixtures.test.js must not interpolate matched secret-shaped value into failure message',
+  );
+  assert.strictEqual(typeof assertUnmarkedLabel, 'function', 'assertUnmarkedLabel helper must exist');
+  const tok = randomToken('sk-ant-api03-', 28);
+  let thrown = null;
+  try {
+    assertUnmarkedLabel(tok, 'nonexistent-rule');
+  } catch (e) {
+    thrown = e;
+  }
+  assert.ok(thrown, 'assertUnmarkedLabel must fail when rule does not match');
+  assert.ok(thrown.message.includes('nonexistent-rule'), 'message must include rule label');
+  assert.ok(thrown.message.includes(String(tok.length)), 'message must include value length');
+  assert.strictEqual(thrown.message.includes(tok), false, 'message must never contain the secret-shaped value');
+});
+
+test('FAB-4791 C3: runtime generators re-draw when random bytes produce FAKE or EXAMPLE', function () {
+  const awsMarked = 'FAKE000000000000';
+  const origRandomInt = crypto.randomInt;
+  let intCalls = 0;
+  crypto.randomInt = function (min, max) {
+    const idx = intCalls++;
+    if (idx < awsMarked.length) {
+      return parseInt(awsMarked[idx], 36);
+    }
+    return origRandomInt.call(crypto, min, max);
+  };
+  try {
+    const key = randomAwsKey();
+    assert.ok(intCalls > awsMarked.length, 'randomAwsKey must redraw after FAKE draw');
+    assert.strictEqual(/FAKE|EXAMPLE/i.test(key), false, 'randomAwsKey must never contain FAKE/EXAMPLE');
+  } finally {
+    crypto.randomInt = origRandomInt;
+  }
+
+  // Feed a base64url-decoded buffer that encodes to a string containing 'FAKE' on the first draw.
+  const badChunk = Buffer.from('FAKE00000000000000000000000000000000000000000000', 'base64url');
+  const origRandomBytes = crypto.randomBytes;
+  function withFirstDrawMarked(fn) {
+    let byteCalls = 0;
+    crypto.randomBytes = function (size) {
+      byteCalls++;
+      if (byteCalls === 1) {
+        return badChunk.subarray(0, size);
+      }
+      return origRandomBytes.call(crypto, size);
+    };
+    try {
+      const out = fn();
+      assert.ok(byteCalls > 1, fn.name + ' must redraw after FAKE draw');
+      assert.strictEqual(/FAKE|EXAMPLE/i.test(out), false, fn.name + ' must never contain FAKE/EXAMPLE');
+    } finally {
+      crypto.randomBytes = origRandomBytes;
+    }
+  }
+  withFirstDrawMarked(function randomBase64UrlDraw() {
+    return randomBase64Url(24);
+  });
+  withFirstDrawMarked(function randomAlnumDraw() {
+    return randomAlnum(24);
+  });
+  withFirstDrawMarked(function randomTokenDraw() {
+    return randomToken('sk-ant-api03-', 28);
+  });
+  withFirstDrawMarked(function randomJwtDraw() {
+    return randomJwt();
+  });
+  withFirstDrawMarked(function randomOpaqueDraw() {
+    return randomOpaque(24);
+  });
 });

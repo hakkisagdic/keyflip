@@ -175,6 +175,7 @@ import * as _checkpoint from './checkpoint.js';
 import * as _handoffmod from './handoff.js';
 import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
+import * as _convforget from './convforget.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
 import * as _convmask from './convmask.js';
@@ -11322,14 +11323,29 @@ async function convEmbedRaw(ctx, rest) {
 }
 // FAB-3638: `conv index --embed-images` gives every stored conversation image one Qwen3-VL vector.
 function convOnlyImageHashes(rest) {
-  const files = flagVals(rest, '--only-hashes');
+  const files = [];
+  const prefix = '--only-hashes=';
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === '--only-hashes') {
+      const v = rest[i + 1];
+      if (v === undefined || !String(v).trim() || /^--/.test(String(v)))
+        throw new Error('--only-hashes needs a FILE');
+      files.push(String(v));
+      i++;
+    } else if (a.indexOf(prefix) === 0) {
+      const v = a.slice(prefix.length);
+      if (!v.trim()) throw new Error('--only-hashes needs a FILE');
+      files.push(v);
+    }
+  }
   if (!files.length) return null;
   if (files.length !== 1) throw new Error('--only-hashes accepts exactly one file');
   let text;
   try {
     text = fs.readFileSync(files[0], 'utf8');
   } catch (e) {
-    throw new Error('cannot read --only-hashes ' + files[0] + ': ' + ((e && e.message) || String(e)));
+    throw new Error('cannot read --only-hashes ' + files[0] + ': ' + ((e && e.message) || String(e)), { cause: e });
   }
   const hashes = new Set();
   for (const [i, raw] of text.split(/\r?\n/).entries()) {
@@ -11940,6 +11956,9 @@ async function cmdConv(ctx, rest) {
 
   if (sub === 'status') {
     const st = _convindex.status(ctx);
+    const orphanRawRows = _convforget.countOrphanRawRows(ctx);
+    st.orphanRawRows = orphanRawRows;
+    if (st.raw) st.raw.orphanRows = orphanRawRows;
     if (JSON_MODE) return jsonOut(st);
     if (!st.exists) {
       print('No conversation index yet.');
@@ -12013,6 +12032,14 @@ async function cmdConv(ctx, rest) {
           ' value(s) scrubbed',
       );
       if (st.raw.embedding) print('    ' + convRawVectorsText(st.raw.embedding));
+      if (st.raw.orphanRows > 0) {
+        print(
+          '    ' +
+            style.warn(
+              st.raw.orphanRows + ' raw row(s) have neither a main row nor a source file (not removed)',
+            ),
+        );
+      }
       if (st.raw.spaces && st.raw.spaces.length) {
         st.raw.spaces.forEach(function (sp) {
           const tags = [];
@@ -13159,7 +13186,10 @@ async function cmdConv(ctx, rest) {
       if (JSON_MODE) return jsonOut(res);
       print(
         res.undone
-          ? style.ok('✅') + ' no longer forgotten: ' + res.id + ' — the next build indexes it again'
+          ? style.ok('✅') +
+              ' no longer forgotten: ' +
+              res.id +
+              ' — the next build indexes it again (files in the Trash are not put back automatically)'
           : 'Still forgotten: ' + res.id + ' (run again with --confirm)',
       );
       return;
@@ -13177,6 +13207,21 @@ async function cmdConv(ctx, rest) {
     const what = res.id + ' · ' + (res.title || '') + ' (' + res.files.join(', ') + ')';
     if (!confirm) {
       print('Would remove from the index: ' + what);
+      if (typeof res.imageCount === 'number') {
+        print('Would move ' + res.imageCount + ' image(s) to the Trash.');
+      }
+      if (Array.isArray(res.unreadableChunkFiles) && res.unreadableChunkFiles.length) {
+        print(
+          style.warn(
+            'Keeping images because unreadable chunk file(s) exist: ' + res.unreadableChunkFiles.join(', '),
+          ),
+        );
+      }
+      if (res.orphanRawRows > 0) {
+        print(
+          res.orphanRawRows + ' raw row(s) have neither a main row nor a source file (not removed).',
+        );
+      }
       print('Nothing was removed. The source file is never touched. Run again with --confirm to remove it.');
       return;
     }

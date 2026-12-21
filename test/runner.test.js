@@ -4384,3 +4384,57 @@ test('FAB-3897 R2.5: startup adoption with dead and live child of light(child) p
     await srv;
   }
 });
+
+test('FAB-3897 H1: childFromIdle, onlyIfChildLight, and child+heavy-wait handoff', function () {
+  const ctx = makeCtx();
+  // 1) idle-demoted parent with a running child transitions to lightBy=child (clearing flags.idle-light)
+  // and becomes counted again when the child ends.
+  const idleParent = fakeJob(ctx, {
+    pid: 59301,
+    pgid: 59301,
+    light: true,
+    lightBy: 'idle',
+    flags: { 'idle-light': '2026-12-11T12:00:00.000Z' },
+  });
+  const child = fakeJob(ctx, { pid: 59302, pgid: 59302, parentJob: idleParent.id });
+  runner.reconcileChildLight(ctx, [idleParent.id, child.id], {});
+  const promoted = runner.readJob(ctx, idleParent.id);
+  assert.strictEqual(promoted.light, true);
+  assert.strictEqual(promoted.lightBy, 'child');
+  assert.strictEqual(promoted.flags && promoted.flags['idle-light'], undefined);
+
+  runner.reconcileChildLight(ctx, [idleParent.id], { endedChildOf: { [idleParent.id]: child.id } });
+  const afterChild = runner.readJob(ctx, idleParent.id);
+  assert.strictEqual(afterChild.light, false);
+  assert.strictEqual(afterChild.lightBy, null);
+
+  // 2) onlyIfChildLight never unlights a manual or idle parent when no child runs.
+  const manualParent = fakeJob(ctx, { pid: 59303, pgid: 59303, light: true, lightBy: 'manual' });
+  const pureIdle = fakeJob(ctx, {
+    pid: 59304,
+    pgid: 59304,
+    light: true,
+    lightBy: 'idle',
+    flags: { 'idle-light': '2026-12-11T12:00:00.000Z' },
+  });
+  runner.reconcileChildLight(ctx, [manualParent.id, pureIdle.id], {});
+  assert.strictEqual(runner.readJob(ctx, manualParent.id).light, true);
+  assert.strictEqual(runner.readJob(ctx, manualParent.id).lightBy, 'manual');
+  assert.strictEqual(runner.readJob(ctx, pureIdle.id).light, true);
+  assert.strictEqual(runner.readJob(ctx, pureIdle.id).lightBy, 'idle');
+
+  // 3) child-light parent that entered heavy-wait hands off to lightBy=heavy-wait when child exits,
+  // and returns to counted on heavy-wait leave.
+  const hwParent = fakeJob(ctx, { pid: 59305, pgid: 59305, light: true, lightBy: 'child' });
+  runner.heavyWait(ctx, hwParent.id, true, 79001);
+  runner.reconcileChildLight(ctx, [hwParent.id], {});
+  const handed = runner.readJob(ctx, hwParent.id);
+  assert.strictEqual(handed.light, true);
+  assert.strictEqual(handed.lightBy, 'heavy-wait');
+  assert.strictEqual(ledger.query(ctx, { job: hwParent.id, kind: 'job.unlight' }).length, 0);
+
+  runner.heavyWait(ctx, hwParent.id, false, 79001);
+  const done = runner.readJob(ctx, hwParent.id);
+  assert.strictEqual(done.light, false);
+  assert.strictEqual(done.lightBy, null);
+});

@@ -3377,6 +3377,7 @@ function evaluate(snap, nowMs) {
     if (
       !p.noExpiry &&
       p.pool !== '5h' &&
+      p.pool !== 'five-hour' &&
       !(p.source === 'console' && String(p.pool).indexOf('promo-') === 0) &&
       p.state !== 'unknown' &&
       p.state !== 'parked' &&

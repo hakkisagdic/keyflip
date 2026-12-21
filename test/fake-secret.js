@@ -4,6 +4,8 @@
 // Group B tests must NOT import this file; they use whole FAKE/EXAMPLE literals directly.
 import crypto from 'crypto';
 
+const MARKER_RE = /FAKE|EXAMPLE/i;
+
 function assertPositiveInt(n, name) {
   if (!Number.isInteger(n) || n <= 0) {
     throw new RangeError(name + ' must be a positive integer');
@@ -12,44 +14,62 @@ function assertPositiveInt(n, name) {
 
 export function randomBase64Url(n) {
   assertPositiveInt(n, 'n');
-  let out = '';
-  while (out.length < n) {
-    out += crypto.randomBytes(Math.ceil((n * 3) / 4) + 3).toString('base64url');
+  for (;;) {
+    let out = '';
+    while (out.length < n) {
+      out += crypto.randomBytes(Math.ceil((n * 3) / 4) + 3).toString('base64url');
+    }
+    const cand = out.slice(0, n);
+    if (!MARKER_RE.test(cand)) return cand;
   }
-  return out.slice(0, n);
 }
 
 export function randomAlnum(n) {
   assertPositiveInt(n, 'n');
-  let out = '';
-  while (out.length < n) {
-    out += crypto.randomBytes(Math.max(n, 16)).toString('base64url').replace(/[-_]/g, '');
+  for (;;) {
+    let out = '';
+    while (out.length < n) {
+      out += crypto.randomBytes(Math.max(n, 16)).toString('base64url').replace(/[-_]/g, '');
+    }
+    const cand = out.slice(0, n);
+    if (!MARKER_RE.test(cand)) return cand;
   }
-  return out.slice(0, n);
 }
 
 export function randomUpperDigits(n) {
   assertPositiveInt(n, 'n');
-  let out = '';
-  for (let i = 0; i < n; i++) {
-    out += crypto.randomInt(0, 36).toString(36).toUpperCase();
+  for (;;) {
+    let out = '';
+    for (let i = 0; i < n; i++) {
+      out += crypto.randomInt(0, 36).toString(36).toUpperCase();
+    }
+    if (!MARKER_RE.test(out)) return out;
   }
-  return out;
 }
 
 export function randomToken(prefix, n) {
   if (typeof prefix !== 'string' || prefix.length === 0) {
     throw new TypeError('prefix must be a non-empty string');
   }
-  return prefix + randomAlnum(n);
+  if (MARKER_RE.test(prefix)) return prefix + randomAlnum(n);
+  for (;;) {
+    const cand = prefix + randomAlnum(n);
+    if (!MARKER_RE.test(cand)) return cand;
+  }
 }
 
 export function randomAwsKey() {
-  return 'AKIA' + randomUpperDigits(16);
+  for (;;) {
+    const cand = 'AKIA' + randomUpperDigits(16);
+    if (!MARKER_RE.test(cand)) return cand;
+  }
 }
 
 export function randomJwt() {
-  return `eyJ${randomBase64Url(20)}.eyJ${randomBase64Url(24)}.${randomBase64Url(43)}`;
+  for (;;) {
+    const cand = `eyJ${randomBase64Url(20)}.eyJ${randomBase64Url(24)}.${randomBase64Url(43)}`;
+    if (!MARKER_RE.test(cand)) return cand;
+  }
 }
 
 export function randomOpaque(n) {
@@ -59,7 +79,7 @@ export function randomOpaque(n) {
   }
   for (;;) {
     const s = randomAlnum(n);
-    if (/[0-9]/.test(s) && /[A-Z]/.test(s) && /[a-z]/.test(s)) {
+    if (/[0-9]/.test(s) && /[A-Z]/.test(s) && /[a-z]/.test(s) && !MARKER_RE.test(s)) {
       return s;
     }
   }

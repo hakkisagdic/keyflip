@@ -27,6 +27,7 @@ import * as _images from './convimages.js';
 import * as _fsutil from './fsutil.js';
 import * as _convmask from './convmask.js';
 import * as _lockfile from './lockfile.js';
+import { readForgotten } from './convforget.js';
 import { wellFormed } from './embed.js';
 import { pidAlive } from './pid.js';
 
@@ -663,9 +664,12 @@ function readMeta(ctx) {
   return m;
 }
 
+function keyOf(id) {
+  return crypto.createHash('sha1').update(String(id)).digest('hex').slice(0, 16);
+}
+
 function chunkPath(ctx, id) {
-  const key = crypto.createHash('sha1').update(String(id)).digest('hex').slice(0, 16);
-  return path.join(indexDir(ctx), 'chunks', key + '.jsonl');
+  return path.join(indexDir(ctx), 'chunks', keyOf(id) + '.jsonl');
 }
 
 function readChunks(file) {
@@ -937,8 +941,16 @@ function signalGuard() {
 
 async function run(ctx, opts) {
   opts = opts || {};
-  if (opts.onlyHashes != null && !(opts.onlyHashes instanceof Set))
-    throw new Error('onlyHashes must be a Set when provided');
+  let onlyHashes = null;
+  if (opts.onlyHashes != null) {
+    if (!(opts.onlyHashes instanceof Set)) throw new Error('onlyHashes must be a Set when provided');
+    onlyHashes = new Set();
+    for (const h of opts.onlyHashes) {
+      if (typeof h !== 'string' || !/^[0-9a-fA-F]{64}$/.test(h))
+        throw new Error('onlyHashes entries must be full SHA-256 hashes');
+      onlyHashes.add(h.toLowerCase());
+    }
+  }
   const url = urlOf(ctx, opts);
   const model = modelOf(ctx, opts);
   validateUrl(url); // before any read or request
@@ -1034,7 +1046,12 @@ async function runLocked(ctx, opts) {
 
   const limit = opts.maxImages > 0 ? opts.maxImages : pending.length;
   const work = pending.slice(0, limit);
-  const initialQuarantined = countActiveQuarantined(qState, storedSet, store ? store.hashes : new Set(), allRefused);
+  const initialQuarantined = countActiveQuarantined(
+    qState,
+    selectedSet,
+    store ? store.hashes : new Set(),
+    allRefused,
+  );
 
   const report = {
     ok: true,
@@ -1528,7 +1545,12 @@ async function runLocked(ctx, opts) {
     report.message =
       'the server turned down ' + aside + ' image(s) without a good answer after them; they stay pending';
 
-  report.quarantined = countActiveQuarantined(qState, storedSet, store ? store.hashes : new Set(), allRefused);
+  report.quarantined = countActiveQuarantined(
+    qState,
+    selectedSet,
+    store ? store.hashes : new Set(),
+    allRefused,
+  );
   report.waiting = Math.max(0, pending.length - normalEmbedded - normalRefused - normalSkipped - newlyQuarantined);
   report.finishedAt = new Date().toISOString();
   report.secondsPerImage = report.embedded > 0 ? Math.round(report.workMs / report.embedded / 10) / 100 : null;
@@ -1589,6 +1611,7 @@ async function search(ctx, query, opts) {
   const store = openStore(ctx, space); // read-only: a search repairs nothing and writes nothing
   const refs = ensureRefs(ctx);
   const meta = readMeta(ctx);
+  const forgotten = readForgotten(ctx, indexDir);
   const allowIds = Array.isArray(opts.ids) ? new Set(opts.ids) : null;
   const vec = await embedQuery(ctx, Object.assign({}, opts, { url: url, model: model, dims: space.dims }), q);
   const all = readVectors(store);
@@ -1616,6 +1639,7 @@ async function search(ctx, query, opts) {
     const conversations = [];
     for (const ref of named) {
       if (allowIds && !allowIds.has(ref.id)) continue;
+      if (forgotten.size && forgotten.has(keyOf(ref.id))) continue;
       const conv = meta && meta.sources ? meta.sources[ref.id] : null;
       if (!conv) continue;
       if (!matchesSince(conv, opts.sinceMs) || !matchesAccount(conv, opts.account) || !matchesApps(conv, opts.apps))
@@ -1683,5 +1707,7 @@ export {
   rootDir,
   refsPath,
   quarantinePath,
+  lockPath,
+  acquireLock,
   validateUrl,
 };
