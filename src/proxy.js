@@ -666,11 +666,43 @@ function recordCost(ctx, account, u, vkeyId) {
   return b.totalUSD;
 }
 
+// The path of a request is joined to the provider's base URL, and the provider's key goes wherever that leads. A
+// raw target such as `munity://v1/messages` would turn api.anthropic.com into api.anthropic.community, and a `..`
+// segment would climb out of a base URL that has a path. So only a plain absolute path is taken.
+function safeTarget(target) {
+  const t = String(target == null ? '' : target);
+  // eslint-disable-next-line no-control-regex
+  if (!/^\/(?![/\\])[^\x00-\x20\x7f]*$/.test(t)) return false;
+  let where = t.split(/[?#]/)[0];
+  try {
+    where = decodeURIComponent(where);
+  } catch {
+    /* a stray % is the upstream's to refuse */
+  }
+  return where.split(/[/\\]/).indexOf('..') === -1;
+}
+
+const TARGET_REFUSAL = {
+  status: 400,
+  type: 'invalid_request_error',
+  message: 'the request target must be a plain path that starts with one slash, such as /v1/messages',
+};
+
+// The only place an upstream URL is made. safeTarget() has already looked at the path; this holds even when a
+// caller forgets to ask it.
+function upstreamUrl(base, reqPath) {
+  const home = new URL(base);
+  const u = new URL(base + reqPath);
+  if (u.origin !== home.origin || u.username !== home.username || u.password !== home.password)
+    throw new Error('the request path leads away from the configured provider');
+  return u;
+}
+
 // Real upstream forwarder (https). Returns a promise of { status, headers, res }
 // where res is the IncomingMessage stream (not yet consumed).
 function httpForward(up, reqInfo) {
   return new Promise(function (resolve, reject) {
-    const u = new URL(up.base + reqInfo.path);
+    const u = upstreamUrl(up.base, reqInfo.path);
     const headers = proxybody.framed(reqInfo.headers, reqInfo.body);
     delete headers['authorization'];
     delete headers['x-api-key'];
@@ -892,6 +924,7 @@ function nextChainModel(chain, current) {
 // (facts/sticky), then a transformed copy is what actually goes upstream.
 async function handleRequest(ctx, reqInfo, clientRes, opts) {
   opts = opts || {};
+  if (!safeTarget(reqInfo.path)) return refuse(clientRes, TARGET_REFUSAL, null);
   const client = proxytranslate.protocolOf(reqInfo.path);
   const vk = virtualKeyOf(ctx, reqInfo, client, (opts.now || Date.now)());
   if (vk.refusal) return refuse(clientRes, vk.refusal, client);
@@ -1800,6 +1833,7 @@ export {
   tierBlocked,
   tierState,
   upstreamFor,
+  upstreamUrl,
   extractUsage,
   stats,
   routeState,

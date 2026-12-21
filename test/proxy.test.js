@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
 import * as proxy from '../src/proxy.js';
 import * as proxyroutes from '../src/proxyroutes.js';
 import * as breaker from '../src/breaker.js';
 import * as config from '../src/config.js';
 import * as core from '../src/core.js';
+import * as provider from '../src/provider.js';
 import * as profiles from '../src/profiles.js';
 import * as ledger from '../src/ledger.js';
 import { makeCtx, writeClaude } from './helpers.js';
@@ -1059,4 +1061,78 @@ test('markCooldown never shortens an existing cooldown on a new 429', function (
   const cd = breaker.cooldownOf(ctx, 'b', { nowMs: T0 + 1000 });
   assert.strictEqual(cd.until, T0 + 30 * MIN);
   assert.strictEqual(cd.retryAfterMs, 6 * HOUR);
+});
+
+test('a request target cannot send the provider key to another host or out of its base path', async function () {
+  const ctx = twoAccounts();
+  provider.add(ctx, 'p', { baseUrl: 'https://api.example.com/api', key: 'FAKE-provider-key' });
+  provider.use(ctx, 'p');
+  const calls = [];
+  async function ask(target) {
+    const res = fakeRes();
+    await proxy.handleRequest(ctx, { method: 'POST', path: target, headers: {}, body: Buffer.from('{}') }, res, {
+      forward: async function (up, info) {
+        calls.push(info.path);
+        return { status: 200, headers: {}, body: Buffer.from('{}') };
+      },
+    });
+    return res;
+  }
+  const bad = [
+    'munity://v1/messages',
+    '.evil.example/v1/messages',
+    ':80@evil.example/v1/messages',
+    'http://evil.example/v1/messages',
+    '//evil.example/v1/messages',
+    '/\\evil.example/v1/messages',
+    '/v1/../../admin',
+    '/v1/%2e%2e/%2E./admin',
+    '/v1/..%2fadmin',
+    '/v1\\..\\..\\admin',
+    '*',
+    '',
+  ];
+  for (const target of bad) {
+    const res = await ask(target);
+    assert.strictEqual(res.statusCode, 400, target);
+    assert.strictEqual(JSON.parse(res.body()).error.type, 'invalid_request_error');
+  }
+  assert.deepStrictEqual(calls, []);
+  for (const target of ['/v1/messages?beta=true', '/v1/models/org%2Fm..1', '/v1/models/100%'])
+    assert.strictEqual((await ask(target)).statusCode, 200, target);
+  assert.strictEqual(calls.length, 3);
+});
+
+test('an upstream URL keeps the origin of the configured base, whatever is joined to it', function () {
+  assert.strictEqual(proxy.upstreamUrl('https://a.example/api', '/v1/x?y=1').href, 'https://a.example/api/v1/x?y=1');
+  for (const rest of ['.evil.example/x', ':81/x', '@evil.example/x', 'x/v1'])
+    assert.throws(() => proxy.upstreamUrl('https://a.example', rest), /configured provider/, rest);
+});
+
+test('over a real socket: a raw request target that would extend the host name is refused', async function () {
+  const ctx = twoAccounts();
+  const calls = [];
+  const s = await proxy.serve(ctx, {
+    port: 0,
+    forward: async function (up, info) {
+      calls.push(info.path);
+      return { status: 200, headers: {}, body: Buffer.from('{}') };
+    },
+  });
+  try {
+    const answer = await new Promise(function (resolve, reject) {
+      let text = '';
+      const c = net.connect(s.port, '127.0.0.1', function () {
+        c.write('POST munity://v1/messages HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}');
+      });
+      c.on('data', (d) => (text += d));
+      c.on('end', () => resolve(text));
+      c.on('error', reject);
+    });
+    assert.match(answer, /^HTTP\/1\.1 400 /);
+    assert.deepStrictEqual(calls, []);
+  } finally {
+    s.server.close();
+    s.server.closeAllConnections();
+  }
 });
