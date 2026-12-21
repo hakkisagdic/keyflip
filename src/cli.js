@@ -10836,7 +10836,7 @@ const CONV_USAGE = [
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
   '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
-  '       keyflip conv forget <id> [--confirm] [--undo]   remove one conversation from the main and raw index layers (without --confirm it only shows what it would remove; --undo stops skipping it)',
+  '       keyflip conv forget <id> [--confirm] [--undo]   remove one conversation from the main and raw index layers and from `conv writes` (without --confirm it only shows what it would remove; --undo stops skipping it)',
   '       keyflip conv image <hash> [--open] [--out <file>] [--json]   one stored image by its full sha256 or the 16-character #… of its label',
   "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
@@ -13426,6 +13426,13 @@ async function cmdConv(ctx, rest) {
       if (typeof res.imageCount === 'number') {
         print('Would move ' + res.imageCount + ' image(s) to the Trash.');
       }
+      print(
+        'Would move ' +
+          res.recordedWrites +
+          ' recorded file write(s) (`conv writes`), to ' +
+          res.recordedWritePaths +
+          ' file(s), to the Trash.',
+      );
       if (Array.isArray(res.unreadableChunkFiles) && res.unreadableChunkFiles.length) {
         print(
           style.warn('Keeping images because unreadable chunk file(s) exist: ' + res.unreadableChunkFiles.join(', ')),

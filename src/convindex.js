@@ -2947,6 +2947,7 @@ function forgetCore() {
     readScanState: readScanState,
     writeScanState: writeScanState,
     classifyCachePath: classifyCachePath,
+    writes: _writeindex,
   };
 }
 

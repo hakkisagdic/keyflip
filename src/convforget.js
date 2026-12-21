@@ -1072,6 +1072,7 @@ export function forget(ctx, ref, opts, core) {
       (rawMeta && rawMeta.sources && rawMeta.sources[trimmed]) ||
       hasRefsEntryFor(readJsonSafe(_imagevec.refsPath(ctx)), trimmed) ||
       findStageDirs(mainDir).some((d) => stageBelongsTo(d, trimmed, key)) ||
+      core.writes.countWrites(ctx, writerOf(trimmed, mainMeta, rawMeta)).events > 0 ||
       hasPendingImageRecovery(ctx))
   ) {
     id = trimmed;
@@ -1090,6 +1091,7 @@ export function forget(ctx, ref, opts, core) {
   const files = ownFiles(core, ctx, rctx, id);
   const imgPlan = scanImages(ctx, core, rctx, id, mainMeta, rawMeta, keys);
   const orphanRawRows = countOrphanRawRows(ctx, mainMeta, rawMeta);
+  const writes = core.writes.countWrites(ctx, writerOf(id, mainMeta, rawMeta));
   const plan = {
     id: id,
     title: (mainRow && mainRow.title) || (rawRow && rawRow.title) || null,
@@ -1104,6 +1106,8 @@ export function forget(ctx, ref, opts, core) {
     sharedImages: imgPlan.sharedHashes.size,
     unreadableChunkFiles: imgPlan.unreadableChunkFiles,
     orphanRawRows: orphanRawRows,
+    recordedWrites: writes.events,
+    recordedWritePaths: writes.paths,
     layers: [mainRow ? 'main' : null, rawRow ? 'raw' : null].filter(Boolean),
     confirmed: !!opts.confirm,
     removed: false,
@@ -1180,7 +1184,18 @@ function forgetLocked(ctx, id, plan, core, rctx, opts, deadlineMs) {
       if (!rawMetaGot.ok) throw busy('CONV_FORGET_BUSY', 'raw/meta.lock');
     }
     if (!trashIsUsable(ctx)) throw busy('CONV_FORGET_TRASH', 'Trash');
-    return confirm(ctx, id, plan, core, rctx, opts, deadlineMs);
+    const run = () => confirm(ctx, id, plan, core, rctx, opts, deadlineMs);
+    if (!fs.existsSync(core.writes.dirOf(ctx))) return run();
+    const writesGot = waitForLock(
+      function () {
+        const res = core.writes._withWriteLock(ctx, { lockTimeoutMs: 0 }, run);
+        return { ok: res.acquired, value: res.value };
+      },
+      opts,
+      deadlineMs,
+    );
+    if (!writesGot.ok) throw busy('CONV_FORGET_BUSY', 'writes/writes.lock');
+    return writesGot.value;
   } finally {
     if (imgLock) imgLock.release();
     if (rawToken) core.releaseRawLock(rctx, rawToken);
@@ -1211,6 +1226,17 @@ export function finishPending(ctx, mainMeta, opts, core) {
     }
   }
   return out;
+}
+
+// What the store of recorded file writes (src/writeindex.js) needs to know to find the writes of a conversation.
+function writerOf(id, mainMeta, rawMeta) {
+  const mainSources = (mainMeta && mainMeta.sources) || {};
+  const row = mainSources[id] || (rawMeta && rawMeta.sources && rawMeta.sources[id]);
+  const others = new Set();
+  for (const other of Object.keys(mainSources)) {
+    if (other !== id && mainSources[other] && mainSources[other].path) others.add(mainSources[other].path);
+  }
+  return { id: id, source: (row && row.path) || null, others: others };
 }
 
 function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
@@ -1254,6 +1280,10 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
   plan.imageCount = imgPlan.exclusiveFiles.length;
   plan.sharedImages = imgPlan.sharedHashes.size;
   plan.unreadableChunkFiles = imgPlan.unreadableChunkFiles;
+  const writer = writerOf(id, mainMeta, rawMeta);
+  const writes = core.writes.countWrites(ctx, writer);
+  plan.recordedWrites = writes.events;
+  plan.recordedWritePaths = writes.paths;
 
   const mark = mutateForgotten(ctx, core, key, { op: 'set', value: nowIso(ctx) }, opts, deadlineMs);
   if (!mark.acquired) {
@@ -1312,7 +1342,7 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
     }
 
     const filesToMove = ownFiles(core, ctx, rctx, id).concat(imgPlan.exclusiveFiles);
-    if (filesToMove.length || mainRow || rawRow) {
+    if (filesToMove.length || mainRow || rawRow || writes.events) {
       stageDir = pickStageDir(mainDir, nowIso(ctx));
       fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
       fs.writeFileSync(
@@ -1327,6 +1357,8 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
         fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
         fs.renameSync(file, dest);
       }
+      // Copies: the store is cleaned once they are in the Trash, so taking the forget back leaves it untouched.
+      if (writes.events) core.writes.copyWrites(ctx, writer, path.join(stageDir, 'writes'));
       const trashFn = typeof opts.toTrash === 'function' ? opts.toTrash : _backuprotate.toTrash;
       const r = trashFn(ctx, stageDir);
       if (!r || !r.moved) throw busy('CONV_FORGET_TRASH', 'Trash');
@@ -1336,6 +1368,7 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
     throw notForgotten(e);
   }
 
+  core.writes.purgeWrites(ctx, writer);
   dropImageVectors(ctx, id, imgPlan.exclusiveHashes);
   left.push(...core.dropSourcesVectorsAllSpaces(ctx, [id]));
   left.push(...core.dropSourcesVectorsAllSpaces(rctx, [id]));

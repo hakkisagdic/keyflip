@@ -1187,7 +1187,9 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   lossy (turn text only, tool results are not indexed, masked words stay masked). If the file returns it is
   re-parsed as usual. A model change re-embeds it from the stored text. The only way to remove one is
   `keyflip conv forget <id> --confirm` (CLI only; without `--confirm` it prints what it would remove and
-  changes nothing; the source file is never touched). `keyflip config set conv.keepDeleted off` restores
+  changes nothing; the source file is never touched). It takes the images, tool output and recorded file
+  writes (`conv writes`) of that conversation too, to the Trash; if it is interrupted, the next `conv index`
+  finishes it. `keyflip config set conv.keepDeleted off` restores
   removal for sources that go missing from then on.
 
 ### Will the app delete its own chats? (`retention`)

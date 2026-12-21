@@ -14,6 +14,8 @@ import * as convindex from '../src/convindex.js';
 import * as imagevec from '../src/convimagevec.js';
 import * as config from '../src/config.js';
 import * as convforget from '../src/convforget.js';
+import * as convwrites from '../src/convwrites.js';
+import * as writeindex from '../src/writeindex.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN_KEYFLIP = path.join(__dirname, '..', 'bin', 'keyflip.js');
@@ -1229,8 +1231,8 @@ test('FAB-5058 R3-3: a failed write before the files are in the Trash takes ever
   }
 });
 
-// Runs a confirmed forget of ID_A in a process that dies right after the first rename whose target matches `re`.
-function crashForgetAfter(ctx, re) {
+// Runs a confirmed forget in a process that dies right after the first rename whose target matches `re`.
+function crashForgetAfter(ctx, re, id = ID_A) {
   const script = [
     "import fs from 'fs';",
     "import path from 'path';",
@@ -1243,7 +1245,7 @@ function crashForgetAfter(ctx, re) {
   ].join('\n');
   const r = spawnSync(
     process.execPath,
-    ['--input-type=module', '-e', script, ctx.home, ctx.configDir, ID_A, re.source],
+    ['--input-type=module', '-e', script, ctx.home, ctx.configDir, id, re.source],
     { encoding: 'utf8' },
   );
   assert.strictEqual(r.status, 99, 'the forget died at ' + re + ': ' + r.stderr);
@@ -1307,4 +1309,118 @@ test('FAB-5058 R3-2: a forget the build cannot finish is reported, loses nothing
   const shared = await convindex.search(ctx, 'sharedquokka', { mode: 'lexical', raw: true });
   assert.ok(shared.hits.length && shared.hits.every((h) => h.id === ID_B));
   assert.deepStrictEqual(filesHolding(ctx, ONLY_A), []);
+});
+
+// ---- the recorded file writes (`conv writes`) -----------------------------------------------
+
+const OWN_BODY = 'ownwallaby body that only A wrote';
+const COMMON_BODY = 'commonwombat body that A and B wrote';
+
+function writeRow(sid, n, file, body) {
+  return {
+    type: 'assistant',
+    timestamp: '2026-04-01T11:00:0' + n + '.000Z',
+    cwd: '/work/forget',
+    sessionId: sid,
+    message: {
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: 'w_' + sid.slice(0, 2) + n, name: 'Write', input: { file_path: file, content: body } }],
+    },
+  };
+}
+
+// A wrote a file of its own, a file both wrote, and a body B wrote elsewhere; a second transcript has A's name.
+async function seedWrites(ctx) {
+  const files = seedPair(ctx);
+  fs.appendFileSync(
+    files.a,
+    lines([
+      writeRow(SID_A, 1, '/work/forget/own.txt', OWN_BODY),
+      writeRow(SID_A, 2, '/work/forget/both.txt', OWN_BODY + ' again'),
+      writeRow(SID_A, 3, '/work/forget/copy-a.txt', COMMON_BODY),
+    ]),
+  );
+  fs.appendFileSync(
+    files.b,
+    lines([
+      writeRow(SID_B, 4, '/work/forget/both.txt', 'bodyof B'),
+      writeRow(SID_B, 5, '/work/forget/copy-b.txt', COMMON_BODY),
+    ]),
+  );
+  files.twin = path.join(path.dirname(projDir(ctx)), '-work-twin', SID_A + '.jsonl');
+  fs.mkdirSync(path.dirname(files.twin), { recursive: true });
+  fs.writeFileSync(
+    files.twin,
+    lines(transcriptRows('dddddddd-0000-4000-8000-00000000f009', 'twinotter text').concat([
+      writeRow(SID_A, 6, '/work/twin/twin.txt', 'twinotter body'),
+    ])),
+  );
+  await convindex.build(ctx, { writes: true });
+  const rows = JSON.parse(fs.readFileSync(convindex.metaPath(ctx), 'utf8')).sources;
+  files.idA = Object.keys(rows).find((id) => rows[id].path === files.a);
+  return files;
+}
+
+const writtenPaths = (ctx) => writeindex.listPaths(ctx).map((r) => path.basename(r.path) + ':' + r.events);
+
+test('FAB-5058 R3-4: conv forget counts and removes the file writes recorded for the conversation, and a build does not record them again', async function () {
+  const ctx = ctxFor();
+  const files = await seedWrites(ctx);
+  assert.deepStrictEqual(writtenPaths(ctx), ['both.txt:2', 'copy-a.txt:1', 'copy-b.txt:1', 'own.txt:1', 'twin.txt:1']);
+
+  const before = snapshotDir(dirOf(ctx));
+  const cli = await runCli(ctx, ['conv', 'forget', files.idA]);
+  assert.match(cli.out, /Would move 3 recorded file write\(s\) \(`conv writes`\), to 3 file\(s\), to the Trash/);
+  assert.deepStrictEqual(snapshotDir(dirOf(ctx)), before, 'the plan changes nothing');
+
+  const failing = () => ({ moved: false, to: null, error: 'simulated' });
+  assert.throws(() => convindex.forget(ctx, files.idA, { confirm: true, toTrash: failing }), /Trash/);
+  assert.deepStrictEqual(snapshotDir(dirOf(ctx)), before, 'a forget that is taken back leaves the store as it was');
+
+  const done = convindex.forget(ctx, files.idA, { confirm: true });
+  assert.strictEqual(done.recordedWrites, 3);
+  const left = ['both.txt:1', 'copy-b.txt:1', 'twin.txt:1'];
+  assert.deepStrictEqual(writtenPaths(ctx), left);
+  assert.deepStrictEqual(filesHolding(ctx, 'ownwallaby'), []);
+  assert.deepStrictEqual(filesHolding(ctx, files.a), [], 'no file names the transcript');
+  assert.strictEqual(convwrites.search(ctx, 'commonwombat').total, 1, 'a body B wrote too stays');
+  assert.ok(trashFiles(ctx).some((f) => fs.readFileSync(f).includes(OWN_BODY)), 'the bodies are in the Trash');
+
+  for (const force of [false, true]) {
+    await convindex.build(ctx, { writes: true, force: force });
+    assert.deepStrictEqual(writtenPaths(ctx), left, 'the source file is still there, its writes stay out');
+    assert.deepStrictEqual(filesHolding(ctx, 'ownwallaby'), []);
+  }
+  convindex.forget(ctx, files.idA, { undo: true });
+  await convindex.build(ctx, { writes: true });
+  assert.strictEqual(convwrites.search(ctx, 'ownwallaby').total, 2, '--undo and a build record them again');
+});
+
+test('FAB-5058 R3-4: a busy writes.lock changes nothing, and a stop while the store is cleaned is finished by the next build', async function () {
+  const ctx = ctxFor();
+  const files = await seedWrites(ctx);
+  const before = snapshotDir(ctx.configDir);
+  const holder = spawn(process.execPath, ['-e', 'setTimeout(function () {}, 60000)'], { stdio: 'ignore' });
+  const lock = writeindex.lockPath(ctx);
+  try {
+    writeLock(lock, { pid: holder.pid, at: Date.now(), updatedAt: Date.now(), token: 'other' });
+    assert.throws(() => convindex.forget(ctx, files.idA, { confirm: true, lockWaitMs: 0 }), /writes\.lock/);
+  } finally {
+    holder.kill('SIGKILL');
+    fs.rmSync(lock, { force: true });
+  }
+  assert.deepStrictEqual(snapshotDir(ctx.configDir), before);
+
+  for (const re of [/writes\/paths\.json$/, /writes\/state\.json$/, /writes\/events\/[^/]*$/]) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-forget-r3-4-'));
+    copyTree(ctx.home, home);
+    const c = makeCtx({ home });
+    c.env = {};
+    crashForgetAfter(c, re, files.idA);
+    // The copied home has its transcripts at new paths; the forgotten ones keep the paths the index knows.
+    const r = await convindex.build(c, { discover: () => [] });
+    assert.strictEqual(r.forgets.finished.length, 1, String(re));
+    assert.deepStrictEqual(writtenPaths(c), ['both.txt:1', 'copy-b.txt:1', 'twin.txt:1'], String(re));
+    assert.deepStrictEqual(filesHolding(c, 'ownwallaby'), [], String(re));
+  }
 });

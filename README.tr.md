@@ -1224,7 +1224,9 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   (yalnız tur metni, araç çıktıları indekslenmez, maskelenen sözcükler maskeli kalır). Dosya geri gelirse
   her zamanki gibi yeniden çözümlenir. Model değişince saklı metinden yeniden gömülür. Birini kaldırmanın
   tek yolu `keyflip conv forget <id> --confirm` (yalnız CLI; `--confirm` olmadan neyi kaldıracağını yazar,
-  hiçbir şeyi değiştirmez; kaynak dosyaya asla dokunulmaz). `keyflip config set conv.keepDeleted off`
+  hiçbir şeyi değiştirmez; kaynak dosyaya asla dokunulmaz). O sohbetin görselleri, araç çıktıları ve kayıtlı
+  dosya yazmaları (`conv writes`) da Çöp'e gider; yarıda kesilirse sonraki `conv index` tamamlar.
+  `keyflip config set conv.keepDeleted off`
   bundan sonra kaybolan kaynaklar için kaldırmayı geri getirir.
 
 ### Uygulama kendi sohbetlerini siliyor mu? (`retention`)
