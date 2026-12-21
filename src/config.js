@@ -936,6 +936,53 @@ SCHEMA['proxy.tierFilter'] = {
   default: true,
   help: 'Skip accounts whose plan cannot serve the requested model (e.g. a Free plan for an Opus request). Unknown tiers never block.',
 };
+SCHEMA['proxy.guard'] = {
+  type: 'enum',
+  values: ['off', 'report', 'mask', 'block'],
+  default: 'off',
+  help: 'What the failover proxy does with personal data and secrets in a request body before it leaves this machine: off, report (record labels and counts only), mask (replace each with [REDACTED:<label>]) or block (refuse the request). Images and files are not inspected.',
+};
+SCHEMA['proxy.guardCategories'] = {
+  type: 'string',
+  default: 'secret,email,phone,tckn,creditCard,iban',
+  help: 'Comma-separated PII categories proxy.guard looks for (also known: passport, ipv4, ipv6, address). Patterns in pii-patterns.json always apply.',
+};
+SCHEMA['proxy.requireVirtualKey'] = {
+  type: 'bool',
+  default: false,
+  help: 'Refuse every proxy request that carries no virtual key (`keyflip budget key create`), so a spend cap cannot be skipped by leaving the key out.',
+};
+SCHEMA['proxy.usdTryRate'] = {
+  type: 'float',
+  default: 0,
+  min: 0,
+  max: 1000000,
+  help: 'Your own exchange rate, TRY for 1 USD, for TRY spend caps and amounts of the proxy (0 = not set; keyflip never fetches a rate).',
+};
+SCHEMA['proxy.translate'] = {
+  type: 'bool',
+  default: false,
+  help: 'Let the proxy translate between OpenAI chat/completions or responses and Anthropic messages, in both directions, when the client and the active provider speak different ones. API-key and local providers only.',
+};
+SCHEMA['proxy.cache'] = {
+  type: 'bool',
+  default: false,
+  help: 'Let the proxy answer a repeated request from <configDir>/cache instead of asking the provider again. Only the same request matches (key order, line endings and outer blanks aside). API-key and local providers only; answers that hold personal data or a secret are never stored.',
+};
+SCHEMA['proxy.cacheTtlSeconds'] = {
+  type: 'int',
+  default: 86400,
+  min: 1,
+  max: 2592000,
+  help: 'How long a stored answer may be used, in seconds; older ones are deleted.',
+};
+SCHEMA['proxy.cacheMaxMegabytes'] = {
+  type: 'int',
+  default: 50,
+  min: 1,
+  max: 10000,
+  help: 'Most disk space the stored answers may take, in megabytes; the oldest go first (at most 500 answers in any case).',
+};
 SCHEMA['cost.pricesSha256'] = {
   type: 'string',
   default: '',

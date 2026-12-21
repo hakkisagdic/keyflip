@@ -1396,6 +1396,70 @@ Failover bilinçli çalışır, ilk hatada körlemesine atlamaz:
   `x-keyflip-cooldown`, `x-keyflip-model`, `x-keyflip-route`
   (`proxy.debugHeaders=false` kapatır).
 
+#### Giden istek korkuluğu (`proxy.guard`)
+
+Varsayılan kapalı. `keyflip config set proxy.guard mask` her istek gövdesini makineden
+çıkmadan önce kişisel veri ve sır için denetler:
+
+- `report` isteği olduğu gibi gönderir ve bulunanı kaydeder, `mask` her bulguyu
+  `[REDACTED:<etiket>]` ile değiştirir, `block` isteği `400` ile reddeder.
+- Yazılan tek şey etiket ve sayıdır (ledger'daki `proxy.guard` satırları ve
+  `x-keyflip-guard` başlığı), değer asla yazılmaz.
+- `proxy.guardCategories` neyin aranacağını seçer; `pii-patterns.json` kendi kalıplarını ekler.
+  Bir sır türüne izin vermek için: `keyflip secrets tolerate proxy/v1/messages --kind <tür>`.
+- Görseller ve ekli dosyalar incelenmez. Hiç okunamayan bir gövde `mask` ve `block` kipinde
+  reddedilir. Çalışan proxy değişikliği bir sonraki istekte uygular.
+
+#### Sanal anahtarlar ve harcama tavanı (`budget key`)
+
+Bir araca ya da ajana sağlayıcı anahtarın yerine proxy için ayrı bir anahtar ver:
+
+```bash
+keyflip budget key create ajan-1 --usd 10 --rpm 30    # vk_… bir kez gösterilir; yalnız özeti saklanır
+keyflip budget key list                               # harcanan, kalan, sınırlar
+keyflip budget key boost ajan-1 --usd 5 --hours 2     # kendiliğinden biten ek tavan
+keyflip budget key revoke ajan-1
+```
+
+İstemci `vk_…` anahtarını API anahtarı olarak gönderir; proxy onu gerçeğiyle değiştirir, yanıtın liste
+fiyatını o anahtara yazar, tavanda `402`, istek sınırında `429` döner. Fiyat tablosunda olmayan model,
+yerel sunucuda da, daha yüksek olan yedek fiyattan sayılır. `--try N` tavanı kendi kurunla lira olarak
+koyar (`keyflip config set proxy.usdTryRate 42`; keyflip kuru asla internetten çekmez).
+`proxy.requireVirtualKey` anahtarsız istekleri reddeder.
+
+Sanal anahtarlar API anahtarlı ve yerel sağlayıcılarla çalışır (`keyflip provider use <ad>`). Proxy böyle
+bir isteği ya da OpenAI biçimli bir isteği asla Claude abonelik girişinden göndermez.
+
+#### OpenAI biçimli istemciler ve sağlayıcılar (`proxy.translate`)
+
+Varsayılan kapalı. `keyflip config set proxy.translate true` iki protokolü proxy'de buluşturur:
+
+- OpenAI `POST /v1/chat/completions` ya da `/v1/responses` konuşan bir istemci Anthropic biçimli bir
+  sağlayıcıyı kullanabilir,
+- Claude Code, OpenAI biçimli bir sağlayıcıyı kullanabilir: hazır bir tanım (`ollama`, `openai`, `gemini`, ...)
+  ya da `keyflip provider add <ad> --base-url <url> --compat openai` ile kaydedilen bir uç. Proxy'yi `--wire`
+  ile başlat.
+
+Metin, görsel, araç çağrısı ve akış iki yönde de çevrilir. Yalnız yanıtı ayarlayan alanlar (`seed`,
+cezalar, düşünme eforu) atlanır ve `x-keyflip-dropped` başlığında yazılır; karşı tarafın yapamayacağı bir şey
+isteyen istek (`previous_response_id`, `n` > 1, yerleşik araçlar, ses) nedenini söyleyen bir `400` alır.
+Korkuluk, yönlendirme kuralları ve sanal anahtarlar aynen geçerlidir. Yalnız API anahtarlı ve yerel
+sağlayıcılar kullanılır: Claude abonelik girişi üzerinden böyle bir istek reddedilir.
+
+#### Yanıt önbelleği (`proxy.cache`)
+
+Varsayılan kapalı. `keyflip config set proxy.cache true` tekrar eden bir isteği yeniden ödemek yerine diskten
+yanıtlar (yalnız API anahtarlı ve yerel sağlayıcılar):
+
+- Yalnız aynı istek eşleşir. Anahtar sırası, satır sonları, baştaki ve sondaki boşluklar ve `stream` sayılmaz;
+  diğer her karakter sayılır. Benzerlik eşleştirmesi yoktur: hangi farkın önemli olduğunu önbellek bilemez.
+- Kişisel veri ya da sır içeren yanıt asla saklanmaz; istem yazılmaz, yalnız özeti (hash) tutulur.
+  Sağlayıcılar ve sanal anahtarlar kayıt paylaşmaz.
+- `proxy.cacheTtlSeconds` (24 saat) ve `proxy.cacheMaxMegabytes` (50) yaşı ve boyutu sınırlar;
+  `keyflip cache purge` boşaltır. İstemci `Cache-Control: no-cache` ile atlar.
+- `keyflip cache status` ne kazandırdığını gösterir: istek, token, liste fiyatıyla USD ve `proxy.usdTryRate`
+  ayarlıysa TRY. Yerel sunucudaki isabet token kazandırır, para saymaz.
+
 #### Bildirimsel yönlendirme (`proxy-routes.json`)
 
 Yukarıdakilerin hepsi varsayılandır. **İstek bazında** karar vermek için

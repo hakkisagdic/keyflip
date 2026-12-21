@@ -1358,6 +1358,69 @@ Failover is deliberate, not first-error-wins:
   `x-keyflip-cooldown`, `x-keyflip-model`, `x-keyflip-route`
   (`proxy.debugHeaders=false` turns them off).
 
+#### Outbound guard (`proxy.guard`)
+
+Off by default. `keyflip config set proxy.guard mask` checks every request body for
+personal data and secrets before it leaves your machine:
+
+- `report` forwards the request unchanged and records what was found, `mask` replaces each
+  finding with `[REDACTED:<label>]`, `block` refuses the request with a `400`.
+- Labels and counts are all that is ever written down (the ledger's `proxy.guard` rows and the
+  `x-keyflip-guard` header), never a value.
+- `proxy.guardCategories` picks what to look for; `pii-patterns.json` adds your own patterns. To
+  let one kind of secret through: `keyflip secrets tolerate proxy/v1/messages --kind <kind>`.
+- Images and attached files are not inspected. A body that cannot be read at all is refused in
+  `mask` and `block`. A running proxy picks a change up on the next request.
+
+#### Virtual keys and spend caps (`budget key`)
+
+Give a tool or an agent its own key for the proxy instead of your provider key:
+
+```bash
+keyflip budget key create agent-1 --usd 10 --rpm 30   # prints vk_… once; only a hash is stored
+keyflip budget key list                               # spent, left, limits
+keyflip budget key boost agent-1 --usd 5 --hours 2    # a higher cap that ends by itself
+keyflip budget key revoke agent-1
+```
+
+The client sends the `vk_…` key as its API key; the proxy replaces it with the real one, books the
+answer's list-price cost to it, and answers `402` at the cap and `429` over the request limit. A model
+missing from the price table is priced at the higher fallback rate, also on a local server. `--try N`
+sets the cap in lira with your own rate (`keyflip config set proxy.usdTryRate 42`; keyflip never fetches
+one). `proxy.requireVirtualKey` refuses requests without a key.
+
+Virtual keys work with API-key and local providers (`keyflip provider use <name>`). The proxy never sends
+such a request, or an OpenAI-style one, through a Claude subscription login.
+
+#### OpenAI-style clients and providers (`proxy.translate`)
+
+Off by default. `keyflip config set proxy.translate true` lets the two protocols meet in the proxy:
+
+- a client that speaks OpenAI `POST /v1/chat/completions` or `/v1/responses` can use an
+  Anthropic-style provider, and
+- Claude Code can use an OpenAI-style one: a preset (`ollama`, `openai`, `gemini`, ...) or any endpoint saved
+  with `keyflip provider add <name> --base-url <url> --compat openai`. Start the proxy with `--wire`.
+
+Text, images, tool calls and streaming are translated both ways. Settings that only tune an answer
+(`seed`, penalties, reasoning effort) are left out and named in `x-keyflip-dropped`; a request that needs
+something the other side cannot do (`previous_response_id`, `n` > 1, built-in tools, audio) gets a `400`
+that says so. The guard, routing rules and virtual keys apply as usual. Only API-key and local providers are
+used: over a Claude subscription login such a request is refused.
+
+#### Answer cache (`proxy.cache`)
+
+Off by default. `keyflip config set proxy.cache true` answers a repeated request from disk instead of paying
+for it again (API-key and local providers only):
+
+- Only the same request matches. Key order, line endings, outer blanks and `stream` do not count; every other
+  character does. There is no similarity matching, because a cache cannot know which difference matters.
+- An answer that holds personal data or a secret is never stored; the prompt is never written down, only its
+  hash. Providers and virtual keys do not share entries.
+- `proxy.cacheTtlSeconds` (24 h) and `proxy.cacheMaxMegabytes` (50) limit age and size; `keyflip cache purge`
+  empties it. A client skips it with `Cache-Control: no-cache`.
+- `keyflip cache status` shows what it saved: requests, tokens, USD at list price, and TRY when
+  `proxy.usdTryRate` is set. A hit on a local server saves tokens and counts no money.
+
 #### Declarative routing (`proxy-routes.json`)
 
 Everything above is the default. To decide **per request**, create

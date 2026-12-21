@@ -85,6 +85,8 @@ import * as _lantransfer from './lantransfer.js';
 import * as _lanfleet from './lanfleet.js';
 import * as _autoswitch from './autoswitch.js';
 import * as _budget from './budget.js';
+import * as _virtualkeys from './virtualkeys.js';
+import * as _proxycache from './proxycache.js';
 import * as _notify from './notify.js';
 import * as _cost from './cost.js';
 import * as _prices from './prices.js';
@@ -1777,6 +1779,11 @@ const TOOLS = [
         catalog_id: { type: 'string', description: 'Preset id from keyflip_provider_catalog, e.g. "zai".' },
         base_url: { type: 'string', description: 'Overrides the preset base URL.' },
         auth_scheme: { type: 'string', enum: ['bearer', 'api-key'] },
+        compat: {
+          type: 'string',
+          enum: ['anthropic', 'openai'],
+          description: 'The API the endpoint speaks (default: the preset’s, else anthropic).',
+        },
         confirm: confirmProp.confirm,
       },
       required: ['name', 'confirm'],
@@ -1792,7 +1799,7 @@ const TOOLS = [
       const meta = {
         baseUrl,
         authScheme: args.auth_scheme || (preset && preset.authScheme) || 'bearer',
-        compat: preset ? preset.compat : 'anthropic',
+        compat: args.compat || (preset ? preset.compat : 'anthropic'),
       };
       if (preset && preset.models && Object.keys(preset.models).length) meta.models = preset.models;
       provider.add(ctx, args.name, meta);
@@ -1804,7 +1811,8 @@ const TOOLS = [
       };
       if (preset) out.docs = preset.docs;
       if (meta.compat === 'openai') {
-        out.warning = 'This is an OpenAI-API endpoint: Claude Code cannot call it directly and needs a protocol shim.';
+        out.warning =
+          'This is an OpenAI-API endpoint: Claude Code cannot call it directly. The keyflip proxy can translate (config proxy.translate).';
       }
       return out;
     },
@@ -4784,6 +4792,17 @@ const TOOLS = [
     },
   },
   {
+    name: 'keyflip_budget_keys',
+    title: 'Virtual keys of the proxy',
+    description:
+      'List the virtual keys (vk_...) of the failover proxy: label, spend cap in USD or TRY, what each has spent and has left, requests-per-minute limit, an active temporary boost and its end, status. Never returns a key: a key is shown once, in the terminal, by `keyflip budget key create`. Read-only.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: RO,
+    run: async function (ctx) {
+      return { keys: _virtualkeys.list(ctx) };
+    },
+  },
+  {
     name: 'keyflip_budget_set',
     title: 'Set a usage-budget ceiling',
     description:
@@ -5245,11 +5264,12 @@ const TOOLS = [
   {
     name: 'keyflip_cache_status',
     title: 'Response cache status',
-    description: 'Response-cache stats: entry count, cap, total bytes and oldest/newest timestamps. Read-only.',
+    description:
+      'Response-cache stats: entry count, cap, total bytes and oldest/newest timestamps, and what the proxy saved by answering from it (requests, tokens, USD at list price, TRY at the configured rate). Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
-      return _router.cacheStatus(ctx);
+      return Object.assign({}, _router.cacheStatus(ctx), { savings: _proxycache.savings(ctx) });
     },
   },
   {

@@ -28,6 +28,8 @@ const SECRET_DIRS = [
   // The conversation image store (`<configDir>/images/<sha256>.<ext>`, FAB-2914 D1): screenshots
   // copied out of transcripts. Same boundary as the index — 0700/0600, never versioned, backed up or synced.
   'images',
+  // The proxy's answer cache (`proxy.cache`, src/proxycache.js): model answers, so conversation text.
+  'cache',
   // Downloaded local ML models and runtime (`keyflip conv profanity-model install`): large
   // binary weights/node_modules kept under configDir, never versioned, backed up or synced.
   'models',
@@ -45,7 +47,8 @@ const SECRET_DIRS = [
 const SECRET_FILE_EXTS = ['cred', 'cookies', 'key', 'token', 'pem', 'sql', 'pre-scrub'];
 // Secret-shaped files, by exact basename. `auth.json` is the credential file of Codex/OpenAI and
 // opencode (surface.js already declares it `secret: true`), so it must never be versioned either.
-const SECRET_FILE_NAMES = ['.credentials.json', 'mcp-registry.json', 'auth.json'];
+// `virtual-keys.json` holds hashes only, but it is what the proxy checks keys against (like `mcp-remote`).
+const SECRET_FILE_NAMES = ['.credentials.json', 'mcp-registry.json', 'auth.json', 'virtual-keys.json'];
 
 // A basename is secret if it carries a secret extension, matches a secret name, or is a
 // legacy/stray `<something>credentials.json`.

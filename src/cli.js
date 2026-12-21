@@ -37,6 +37,7 @@ import * as auditview from './auditview.js';
 import * as cost from './cost.js';
 import * as prices from './prices.js';
 import * as router from './router.js';
+import * as proxycache from './proxycache.js';
 import * as sync from './sync.js';
 import * as sessions from './sessions.js';
 import * as mcp from './mcp.js';
@@ -120,6 +121,7 @@ import * as _kfreplay from './kfagent/replay.js';
 import { redact } from './redact.js';
 import * as _groups from './groups.js';
 import * as _budget from './budget.js';
+import * as budgetkeys from './budgetkeys.js';
 import * as _shellhook from './shellhook.js';
 import * as _notify from './notify.js';
 import * as _orchestrator from './orchestrator.js';
@@ -313,7 +315,7 @@ const VCS_SUBCOMMANDS = {
   sync: new Set(['test', 'push', 'pull']),
   group: VCS_GROUP_SUBS,
   groups: VCS_GROUP_SUBS,
-  budget: new Set(['status', 'set', 'clear']),
+  budget: new Set(['status', 'set', 'clear', 'key']),
   api: new Set(['add', 'set', 'orgs', 'status', 'list', 'remove', 'test']),
   llm: new Set(['status', 'set', 'off', 'reset', 'test']),
   notify: new Set(['status', 'set', 'off', 'send', 'test']),
@@ -845,6 +847,11 @@ function usage() {
   print('  keyflip proxy start [--wire] | stop | status | stats');
   print('                                 command-started failover proxy (429/5xx → next account; honors');
   print('                                 Retry-After, parks failing accounts, x-keyflip-* debug headers)');
+  print('                                 `config set proxy.guard report|mask|block` checks requests for');
+  print('                                 personal data and secrets before they leave (default: off);');
+  print('                                 `config set proxy.translate true` lets OpenAI-style clients and');
+  print('                                 providers work with Anthropic-style ones (not over a subscription);');
+  print('                                 `config set proxy.cache true` answers a repeated request from disk');
   print('  keyflip cooldown [clear <acct>|--all]   per-account cooldown readout / reset');
   print('  keyflip tier [<acct> <tier|auto>]       subscription tier per account (Free≠Opus): what the');
   print('                                 proxy may route to, and a manual override when detection is wrong');
@@ -915,6 +922,9 @@ function usage() {
     '  keyflip group [list|members <g>|tag <acct> <g…>|untag <acct> <g>]   tag accounts into pools; `next --group <g>` rotates within one',
   );
   print('  keyflip budget [status|set <acct> --5h N --7d N|clear <acct>]   usage ceilings + breach/near-breach alerts');
+  print('  keyflip budget key [list|create <label> [--usd N|--try N] [--rpm N]|revoke <label>|');
+  print('                                 boost <label> --usd N|--try N --minutes N|--hours N]   virtual keys for the proxy:');
+  print('                                 spend cap, request limit, temporary raise (API-key and local providers only)');
   print(
     '  keyflip llm [status|set --provider claude|ollama|openai [--model M] [--base-url U] [--key-env NAME]|test [--timeout ms]|off]   what runs dream/distill/recall, and whose quota it burns (keys are named, never stored)',
   );
@@ -3455,8 +3465,10 @@ function cmdBudget(ctx, rest) {
       print(existed ? '🗑  cleared budget for ' + name : 'no budget set for ' + name);
       return;
     }
+    case 'key':
+      return budgetkeys.run(ctx, args, { json: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail, style: style });
     default:
-      return fail('unknown: keyflip budget ' + sub + ' (use: status | set | clear)');
+      return fail('unknown: keyflip budget ' + sub + ' (use: status | set | clear | key)');
   }
 }
 
@@ -4501,13 +4513,29 @@ function cmdCache(ctx, rest) {
   const args = rest.slice(1);
   if (sub === 'status' || sub === undefined) {
     const s = router.cacheStatus(ctx);
+    const saved = proxycache.savings(ctx);
     if (JSON_MODE) {
-      jsonOut(s);
+      jsonOut(Object.assign({}, s, { savings: saved }));
       return;
     }
     print('Response cache (' + s.dir + '):');
     print('  entries: ' + s.count + ' / ' + s.cap + '   ' + s.bytes + ' bytes');
     if (s.oldest) print('  oldest: ' + s.oldest + '   newest: ' + s.newest);
+    if (saved.hits) {
+      print(
+        '  saved: ' +
+          saved.hits +
+          ' request(s), ' +
+          (saved.inputTokens + saved.outputTokens) +
+          ' tokens, ~' +
+          cost.fmtUsd(saved.savedUsd) +
+          (saved.savedTry !== null ? ' (' + saved.savedTry.toFixed(2) + ' TRY)' : '') +
+          ' list price' +
+          (saved.estimated ? ' (est)' : ''),
+      );
+      if (saved.savedTry !== null && saved.withoutRate)
+        print('  (the TRY figure leaves out ' + saved.withoutRate + ' hit(s) made while no exchange rate was set)');
+    }
     return;
   }
   if (sub === 'purge') {
@@ -5402,11 +5430,14 @@ async function cmdProviderAdd(ctx, rest) {
   if (!baseUrl && preset) baseUrl = preset.baseUrl;
   if (!name || !baseUrl)
     return fail(
-      'usage: keyflip provider add <name> --base-url <url> [--auth-scheme bearer|api-key] [--model default=… --model haiku=…] [--endpoint <url>]… [--key-file <file|-> | --key-file-ref <path>]',
+      'usage: keyflip provider add <name> --base-url <url> [--auth-scheme bearer|api-key] [--compat anthropic|openai] [--model default=… --model haiku=…] [--endpoint <url>]… [--key-file <file|-> | --key-file-ref <path>]',
     );
   if (!/^https?:\/\//.test(baseUrl)) return fail('--base-url must be an http(s) URL');
   const asi = rest.indexOf('--auth-scheme');
   const authScheme = asi !== -1 ? rest[asi + 1] : preset ? preset.authScheme : 'bearer';
+  const ci = rest.indexOf('--compat');
+  const compat = ci !== -1 ? rest[ci + 1] : preset ? preset.compat : 'anthropic';
+  if (compat !== 'openai' && compat !== 'anthropic') return fail('--compat must be anthropic or openai');
   // The API key is a secret: read it from a file/stdin (never argv, never `ps`). --key-file-ref
   // stores only the PATH of a 0600 key file, read at every call (FAB-5439) — never a copy.
   let key = null;
@@ -5432,7 +5463,7 @@ async function cmdProviderAdd(ctx, rest) {
     meta = provider.add(ctx, name, {
       baseUrl: baseUrl,
       authScheme: authScheme,
-      compat: preset ? preset.compat : 'anthropic',
+      compat: compat,
       key: key,
       keyFileRef: keyFileRef,
       models: models,
@@ -5458,7 +5489,7 @@ async function cmdProviderAdd(ctx, rest) {
     print(
       style.warn('⚠') +
         ' this endpoint speaks the OpenAI chat API — Claude Code cannot use it directly.' +
-        ' Point ANTHROPIC_BASE_URL at an Anthropic-compatible gateway, or use it via the proxy/router.',
+        ' Let the proxy translate: keyflip config set proxy.translate true, then keyflip proxy start.',
     );
   if (preset && preset.docs) print('Docs: ' + preset.docs);
   print('Activate it with:  keyflip use ' + name + '    (back to your subscription:  keyflip provider off)');
@@ -5642,7 +5673,7 @@ async function cmdProviderUse(ctx, name) {
         ' ' +
         name +
         ' speaks the OpenAI chat API — Claude Code expects the Anthropic Messages API.' +
-        ' Only use it with an Anthropic-compatible gateway on that URL.',
+        ' Use it through the proxy: keyflip config set proxy.translate true, then keyflip proxy start --wire.',
     );
   let r;
   try {
@@ -8272,6 +8303,11 @@ function printRouteLines(route) {
       c.server +
       's',
   );
+  if (route.policy.cache) print('  answer cache: on (keyflip cache status)');
+  if (route.policy.translate) print('  translation: on (OpenAI chat/responses <-> Anthropic messages)');
+  if (route.policy.requireVirtualKey) print('  virtual key: required (keyflip budget key list)');
+  if (route.policy.guard !== 'off')
+    print('  outbound guard: ' + route.policy.guard + ' (' + route.policy.guardCategories.join(', ') + ')');
   const rr = route.routes;
   if (rr) {
     const bits = ['fallback ' + rr.fallback];
@@ -23008,7 +23044,7 @@ async function dispatch(ctx, cmd, rest) {
             })
           : cmdGroup(ctx, rest);
       case 'budget':
-        return rest[0] === 'set' || rest[0] === 'clear'
+        return rest[0] === 'set' || rest[0] === 'clear' || budgetkeys.writes(rest)
           ? withLock(ctx, function () {
               return cmdBudget(ctx, rest);
             })

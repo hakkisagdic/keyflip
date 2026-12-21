@@ -250,7 +250,7 @@ const CATALOG = [
     group: 'providers',
     safe: false,
     usage:
-      'keyflip provider catalog | add <id|name> [--base-url <url>] [--from <id>] [--key-file <f|->] | fork <src> <new> [--no-key] | list | models <id|name> | off',
+      'keyflip provider catalog | add <id|name> [--base-url <url>] [--compat anthropic|openai] [--from <id>] [--key-file <f|->] | fork <src> <new> [--no-key] | list | models <id|name> | off',
     desc: 'Manage 3rd-party endpoints (relay/gateway/Bedrock/OpenRouter); a catalog preset needs only a key.',
   },
   {
@@ -585,7 +585,7 @@ const CATALOG = [
     group: 'orchestration',
     safe: true,
     usage: 'keyflip cache <status|purge>',
-    desc: 'Response cache: show status or purge.',
+    desc: 'Response cache of the proxy (`proxy.cache`): status with what it saved in USD/TRY, or purge.',
   },
   {
     name: 'proxy',
@@ -724,8 +724,8 @@ const CATALOG = [
     name: 'budget',
     group: 'cost',
     safe: true,
-    usage: 'keyflip budget [status|set <acct> --5h N --7d N|clear <acct>]',
-    desc: 'Usage ceilings with breach/near-breach alerts.',
+    usage: 'keyflip budget [status|set <acct> --5h N --7d N|clear <acct>|key <list|create|revoke|boost> …]',
+    desc: 'Usage ceilings with breach/near-breach alerts; virtual proxy keys with a spend cap (USD/TRY), a request limit and a temporary boost.',
   },
   {
     name: 'llm',

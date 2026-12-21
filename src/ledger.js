@@ -58,6 +58,7 @@ const KINDS = [
   'daemon.part',
   'agent.summary',
   'proxy.park',
+  'proxy.guard',
   'mcp.staleDelegate',
   'ane.fallback',
   'pool.parked',
