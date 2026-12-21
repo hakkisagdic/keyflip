@@ -1119,7 +1119,8 @@ async function recaptureApp(ctx, deps) {
     }
   }
   // The app key is read ONCE here with a timeout (an unanswered Keychain dialog must not freeze the
-  // daemon), and a refusal or timeout stops further tries for a day.
+  // daemon), and a refusal stops further tries for a day. A read that timed out, or was skipped because
+  // the Keychain is stuck, is no verdict: the next pass asks again.
   let probeCtx = ctx;
   if (ctx.platform === 'darwin' && !Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')) {
     const canReadKeychain =
@@ -1133,21 +1134,24 @@ async function recaptureApp(ctx, deps) {
     const readKey =
       deps.readSafeStorage ||
       async function () {
-        const ex = await import('./exec.js');
-        const r = ex.run(
+        const run = deps.run || (await import('./exec.js')).run;
+        const r = run(
           '/usr/bin/security',
           ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'],
           undefined,
           { timeoutMs: 10000 },
         );
+        if (r && (r.timedOut || r.skipped)) noAnswer = true;
         return r && r.code === 0 ? String(r.stdout || '').replace(/\r?\n$/, '') : null;
       };
+    let noAnswer = false;
     let pw = null;
     try {
       pw = await readKey();
     } catch (e) {
       pw = null;
     }
+    if (!pw && noAnswer) return { result: 'skipped', reason: 'keychain-no-answer' };
     if (!pw) {
       saveState({ appRecaptureBlockedUntil: new Date(nowMs + DAY).toISOString() });
       return { result: 'skipped', reason: 'keychain-locked' };

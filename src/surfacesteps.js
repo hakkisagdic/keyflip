@@ -245,11 +245,12 @@ async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
       rolledBack = false;
     }
   }
-  // The login was written and agy could not read with it: hold it back so the next check does not write it
-  // again. After the rollback, because the rollback saves the live token back into this capture first.
+  // The login was written and agy refused it: hold it back so the next check does not write it again. After the
+  // rollback, because the rollback saves the live token back into this capture first. A reading that got no answer
+  // (a timeout, agy not started) says nothing about the login and holds nothing.
   let held = false;
   try {
-    held = antigravity.markLoginFailed(ctx, toSlug, nowMs);
+    held = !!verify && verify.refused === true && antigravity.markLoginFailed(ctx, toSlug, nowMs);
   } catch (e) {
     held = false;
   }
@@ -331,7 +332,7 @@ async function onTick(ctx, opts) {
   const threshold = config.get(ctx, 'autoswitch.antigravity.threshold');
   const nowMs = nowMsOf(opts);
   const runner = runnerOf(ctx, opts);
-  // A capture whose saved login failed its reading after a switch is not a target (24 h, or until captured again).
+  // A capture whose saved login was refused after a switch is not a target (24 h, or until captured again).
   const usableCaptures = captures.filter(function (c) {
     return !antigravity.loginFailed(ctx, c.slug, nowMs);
   });

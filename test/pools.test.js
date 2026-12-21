@@ -2048,6 +2048,36 @@ test('console purchased drop: fall is warned once, a repeat reading closes it, s
   assert.strictEqual(exceptions.list(ctx, { open: true }).filter((e) => e.type === 'api-purchased-dropped').length, 0);
 });
 
+test('console purchased gone: a figure that turns into none is warned once and closed when a figure is back', async (t) => {
+  const ctx = ctxFor(t);
+  const sent = [];
+  const notify = async (_c, _kind, payload) => (sent.push(payload.type), { sent: true });
+  const pass = async function (hours, purchased) {
+    const at = NOW + hours * H;
+    pools.recordConsole(ctx, consoleLine({ account: 'acct-c', readAt: iso(at), purchased: purchased, promos: [] }), {
+      nowMs: at,
+    });
+    await pools.watch(ctx, { nowMs: at, notify: notify, readers: consoleReaders() });
+    return exceptions.list(ctx, { open: true }).filter((e) => e.type === 'api-purchased-dropped');
+  };
+  assert.deepStrictEqual(await pass(0, null), [], 'an account that never had one');
+  assert.deepStrictEqual(await pass(1, { left: 95.79 }), []);
+  const open = await pass(2, null);
+  assert.strictEqual(open.length, 1);
+  assert.strictEqual(open[0].target, 'console:acct-c:purchased');
+  assert.match(open[0].detail, /spent or gone.*\$95\.79/);
+  assert.strictEqual((await pass(3, null)).length, 1, 'still open while there is no figure');
+  const row = (await consoleSnap(ctx, NOW + 3 * H)).pools.find((p) => p.pool === 'purchased');
+  assert.deepStrictEqual([row.left, row.state], [null, 'unknown']);
+  assert.match(row.reason, /since 2\S+; it was \$95\.79/);
+  assert.deepStrictEqual(await pass(4, { left: 90 }), []);
+  assert.deepStrictEqual(sent, ['api-purchased-dropped']);
+  // an empty balance that leaves the page is no loss
+  await pass(5, { left: 0 });
+  await pass(6, { left: 0 });
+  assert.deepStrictEqual(await pass(7, null), []);
+});
+
 test('console reader error: promo figures keep their age, a reader row names the unread time, next good line closes it', async (t) => {
   const ctx = ctxFor(t);
   const goodAt = NOW - H;

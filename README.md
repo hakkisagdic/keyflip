@@ -2069,7 +2069,7 @@ watch at most once an hour, appends a line to `pools-history.jsonl` and raises (
 unused), `pool-burning-fast` (a weekly pool above 80 % used before 60 % of its week has passed) and
 `reader-auth-error` (a reader cannot sign in). A Console credit reading taken in with `keyflip pools record --console`
 adds two more: `api-promo-expiring` (a promo with any amount left within 72 h) and `api-purchased-dropped` (the
-purchased balance fell between two readings); the generic 48 h/30 % rule never fires for a Console promo.
+purchased balance fell between two readings, or is no longer on the page); the generic 48 h/30 % rule never fires for a Console promo.
 `KEYFLIP_POOLS_WATCH=off` stops the hourly pass.
 Qoder is read by `scripts/readers/qoder_usage.py` (drives the interactive qodercli, sends no prompt).
 

@@ -388,3 +388,23 @@ test('FAB-3513: a pending switch to a held login is dropped and nothing is writt
   assert.strictEqual(kc.state.writes.length, 0);
   assert.strictEqual(fs.existsSync(pendingPath), false);
 });
+
+test('FAB-3513: a reading without an answer goes back but does not hold the login', async function () {
+  const misses = [
+    { code: 1, stdout: '', stderr: '', timedOut: true },
+    { code: 1, stdout: '', stderr: '', error: new Error('spawn agy ENOENT') },
+    { code: 1, stdout: '', stderr: 'dial tcp: lookup example.invalid: no such host' },
+  ];
+  for (const miss of misses) {
+    const ctx = makeCtx();
+    config.set(ctx, 'autoswitch.surfaces', 'antigravity');
+    const kc = fakeKeychain();
+    const s = await setupDeadB(ctx, kc);
+    const runner = async (cmd, args) =>
+      cmd === 'agy' && args.indexOf('/usage') !== -1 && kc.state.current === s.tokB ? miss : s.runner(cmd, args);
+    const r = await surfacesteps.onTick(ctx, { runner: runner, keychain: kc.adapter, nowMs: NOW_MS });
+    assert.strictEqual(r.event, 'agy-switch-failed');
+    assert.deepStrictEqual([r.antigravity.rolledBack, r.antigravity.held], [true, false]);
+    assert.strictEqual(antigravity.loginFailed(ctx, 'acct-b', NOW_MS + 1000), null);
+  }
+});

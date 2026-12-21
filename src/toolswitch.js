@@ -110,6 +110,11 @@ async function realAdapter(ctx, tool, opts) {
         return a ? a.slug : null;
       },
       busy: () => codex.runningProcesses(ctx, codexDeps) || [],
+      // a saved login the server refused is no target until it is captured again (a capture clears the mark)
+      usable: (slug) => {
+        const c = codex.listCaptures(ctx).filter((x) => x.slug === slug)[0];
+        return !!c && c.usable && !c.refused;
+      },
       switchTo: async (slug) => await codex.switchTo(ctx, slug, codexDeps),
     };
   }
@@ -145,7 +150,7 @@ async function realAdapter(ctx, tool, opts) {
         (await steps.isAgyRunning(runner || ((c, a, o) => execRun(c, a, undefined, o)))) ? ['agy'] : [],
       // a saved account whose own last reading says its Gemini pool is spent and has not reset is not a target
       usable: (slug, nowMs) => {
-        // a saved login that gave no reading after a switch is held back (24 h, or until captured again)
+        // a saved login that agy refused after a switch is held back (24 h, or until captured again)
         if (agy.loginFailed(ctx, slug, nowMs)) return false;
         const c = agy.listCaptures(ctx).filter((x) => x.slug === slug)[0];
         const g = c && c.lastUsage ? agyusage.poolStats(c.lastUsage, 'gemini') : null;
@@ -168,10 +173,15 @@ async function realAdapter(ctx, tool, opts) {
         }
         // after the rollback: it saves the live token back into this capture first
         let holdErr = '';
-        try {
-          agy.markLoginFailed(ctx, slug, typeof nowMs === 'number' ? nowMs : Date.now());
-        } catch (e) {
-          holdErr = '; the hold could not be written: ' + String((e && e.message) || e).slice(0, 80);
+        if (v && v.refused === true) {
+          try {
+            agy.markLoginFailed(ctx, slug, typeof nowMs === 'number' ? nowMs : Date.now());
+          } catch (e) {
+            holdErr = '; the hold could not be written: ' + String((e && e.message) || e).slice(0, 80);
+          }
+        } else {
+          // no answer says nothing about the login: it stays a target
+          holdErr = ' (' + String((v && v.reason) || 'no answer').slice(0, 80) + '; not held back)';
         }
         if (backErr) {
           throw new Error(
@@ -337,7 +347,7 @@ async function tick(ctx, opts) {
         )[0] || null;
       if (!to) {
         res.state = 'no-target';
-        res.reason = 'every other saved account is resting too';
+        res.reason = 'every other saved account is resting too, or needs a new sign-in';
         continue;
       }
       res.to = to;

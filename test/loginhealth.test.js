@@ -560,7 +560,7 @@ test('the daemon asks the Keychain at most once per changed jar, and backs off a
     now: NOW,
     readSafeStorage: async function () {
       asks++;
-      return null; // denied / timed out
+      return null; // denied
     },
   };
   assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain-locked');
@@ -584,6 +584,31 @@ test('the daemon asks the Keychain at most once per changed jar, and backs off a
   assert.strictEqual((await loginhealth.recaptureApp(ctx, ok)).result, 'refreshed');
   assert.strictEqual((await loginhealth.recaptureApp(ctx, ok)).result, 'unchanged');
   assert.strictEqual(asks, 2);
+});
+
+test('a Keychain read that timed out or was skipped is no refusal: the app re-capture asks again on the next pass', async function () {
+  for (const miss of [
+    { code: 1, stdout: '', timedOut: true },
+    { code: 1, stdout: '', timedOut: true, skipped: true },
+  ]) {
+    const ctx = clockCtx({ platform: 'darwin' });
+    appLogin(ctx, 'A', 'sessionKey A');
+    let answer = miss;
+    let asks = 0;
+    const deps = {
+      isAppRunning: () => false,
+      now: NOW,
+      allowKeychainPrompt: true,
+      run: () => (asks++, answer),
+    };
+    assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain-no-answer');
+    assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain-no-answer');
+    assert.strictEqual(asks, 2);
+    answer = { code: 128, stdout: '' }; // a refusal still holds for a day
+    assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain-locked');
+    assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain refused earlier');
+    assert.strictEqual(asks, 3);
+  }
 });
 
 test('the renewal pass builds its table without asking the Keychain for the app key', async function () {

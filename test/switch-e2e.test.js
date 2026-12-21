@@ -360,6 +360,19 @@ test('Codex real adapter: toolswitch awaits async switchTo on refresh success an
   assert.match(failOut[0].reason, /new sign-in/i);
   assert.strictEqual(Buffer.compare(fs.readFileSync(codex.authPath(ctx)), c1Raw), 0);
 
+  // the refused login is no target any more: no write and no request on the next ticks, until it is captured again
+  let asked = 0;
+  const nextOut = await toolswitch.tick(ctx, {
+    tools: ['codex'],
+    rows: [row('codex', 100)],
+    codex: { running: [], fetch: async () => (asked++, { ok: false, status: 401, json: async () => ({}) }) },
+  });
+  assert.deepStrictEqual([nextOut[0].state, asked], ['no-target', 0]);
+  assert.match(nextOut[0].reason, /new sign-in/);
+  writeLiveAuth(makeAuth('c2@example.com', 'FAKE-REFRESH-TS-C2-SIGNED-IN'));
+  codex.capture(ctx, { name: 'c2' });
+  writeLiveAuth(makeAuth('c1@example.com', 'FAKE-REFRESH-TS-C1'));
+
   // 2. Refresh succeeds -> toolswitch awaits switchTo and writes rotated token to live and capture
   const nextAccess = ['e30', b64url({ exp: Math.floor(Date.now() / 1000) + 10 * 86400 }), 'sig'].join('.');
   const okOut = await toolswitch.tick(ctx, {
