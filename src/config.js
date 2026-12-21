@@ -909,6 +909,17 @@ SCHEMA['proxy.tierFilter'] = {
   default: true,
   help: 'Skip accounts whose plan cannot serve the requested model (e.g. a Free plan for an Opus request). Unknown tiers never block.',
 };
+SCHEMA['proxy.guard'] = {
+  type: 'enum',
+  values: ['off', 'report', 'mask', 'block'],
+  default: 'off',
+  help: 'What the failover proxy does with personal data and secrets in a request body before it leaves this machine: off, report (record labels and counts only), mask (replace each with [REDACTED:<label>]) or block (refuse the request). Images and files are not inspected.',
+};
+SCHEMA['proxy.guardCategories'] = {
+  type: 'string',
+  default: 'secret,email,phone,tckn,creditCard,iban',
+  help: 'Comma-separated PII categories proxy.guard looks for (also known: passport, ipv4, ipv6, address). Patterns in pii-patterns.json always apply.',
+};
 SCHEMA['cost.pricesSha256'] = {
   type: 'string',
   default: '',

@@ -1340,6 +1340,20 @@ Failover is deliberate, not first-error-wins:
   `x-keyflip-cooldown`, `x-keyflip-model`, `x-keyflip-route`
   (`proxy.debugHeaders=false` turns them off).
 
+#### Outbound guard (`proxy.guard`)
+
+Off by default. `keyflip config set proxy.guard mask` checks every request body for
+personal data and secrets before it leaves your machine:
+
+- `report` forwards the request unchanged and records what was found, `mask` replaces each
+  finding with `[REDACTED:<label>]`, `block` refuses the request with a `400`.
+- Labels and counts are all that is ever written down (the ledger's `proxy.guard` rows and the
+  `x-keyflip-guard` header), never a value.
+- `proxy.guardCategories` picks what to look for; `pii-patterns.json` adds your own patterns. To
+  let one kind of secret through: `keyflip secrets tolerate proxy/v1/messages --kind <kind>`.
+- Images and attached files are not inspected. A body that cannot be read at all is refused in
+  `mask` and `block`. A running proxy picks a change up on the next request.
+
 #### Declarative routing (`proxy-routes.json`)
 
 Everything above is the default. To decide **per request**, create

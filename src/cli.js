@@ -823,6 +823,8 @@ function usage() {
   print('  keyflip proxy start [--wire] | stop | status | stats');
   print('                                 command-started failover proxy (429/5xx → next account; honors');
   print('                                 Retry-After, parks failing accounts, x-keyflip-* debug headers)');
+  print('                                 `config set proxy.guard report|mask|block` checks requests for');
+  print('                                 personal data and secrets before they leave (default: off)');
   print('  keyflip cooldown [clear <acct>|--all]   per-account cooldown readout / reset');
   print('  keyflip tier [<acct> <tier|auto>]       subscription tier per account (Free≠Opus): what the');
   print('                                 proxy may route to, and a manual override when detection is wrong');
@@ -8216,6 +8218,8 @@ function printRouteLines(route) {
       c.server +
       's',
   );
+  if (route.policy.guard !== 'off')
+    print('  outbound guard: ' + route.policy.guard + ' (' + route.policy.guardCategories.join(', ') + ')');
   const rr = route.routes;
   if (rr) {
     const bits = ['fallback ' + rr.fallback];

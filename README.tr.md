@@ -1381,6 +1381,20 @@ Failover bilinçli çalışır, ilk hatada körlemesine atlamaz:
   `x-keyflip-cooldown`, `x-keyflip-model`, `x-keyflip-route`
   (`proxy.debugHeaders=false` kapatır).
 
+#### Giden istek korkuluğu (`proxy.guard`)
+
+Varsayılan kapalı. `keyflip config set proxy.guard mask` her istek gövdesini makineden
+çıkmadan önce kişisel veri ve sır için denetler:
+
+- `report` isteği olduğu gibi gönderir ve bulunanı kaydeder, `mask` her bulguyu
+  `[REDACTED:<etiket>]` ile değiştirir, `block` isteği `400` ile reddeder.
+- Yazılan tek şey etiket ve sayıdır (ledger'daki `proxy.guard` satırları ve
+  `x-keyflip-guard` başlığı), değer asla yazılmaz.
+- `proxy.guardCategories` neyin aranacağını seçer; `pii-patterns.json` kendi kalıplarını ekler.
+  Bir sır türüne izin vermek için: `keyflip secrets tolerate proxy/v1/messages --kind <tür>`.
+- Görseller ve ekli dosyalar incelenmez. Hiç okunamayan bir gövde `mask` ve `block` kipinde
+  reddedilir. Çalışan proxy değişikliği bir sonraki istekte uygular.
+
 #### Bildirimsel yönlendirme (`proxy-routes.json`)
 
 Yukarıdakilerin hepsi varsayılandır. **İstek bazında** karar vermek için

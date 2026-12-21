@@ -17,6 +17,8 @@ import * as history from './history.js';
 import * as _cost from './cost.js';
 import * as prices from './prices.js';
 import * as proxyroutes from './proxyroutes.js';
+import * as proxybody from './proxybody.js';
+import * as proxyguard from './proxyguard.js';
 import * as tiers from './tiers.js';
 import * as _profiles from './profiles.js';
 import * as _settings from './settings.js';
@@ -647,7 +649,7 @@ function recordCost(ctx, account, u) {
 function httpForward(up, reqInfo) {
   return new Promise(function (resolve, reject) {
     const u = new URL(up.base + reqInfo.path);
-    const headers = Object.assign({}, reqInfo.headers);
+    const headers = proxybody.framed(reqInfo.headers, reqInfo.body);
     delete headers['authorization'];
     delete headers['x-api-key'];
     delete headers['host'];
@@ -671,6 +673,61 @@ function httpForward(up, reqInfo) {
 // Only printable ASCII is legal in a header value; a rule's name is user text.
 function headerSafe(s) {
   return String(s).replace(/[^\x20-\x7e]/g, '-');
+}
+
+// An answer the proxy gives by itself instead of asking an upstream, in the API's own error shape.
+function refuse(clientRes, refusal) {
+  const body = JSON.stringify({ type: 'error', error: { type: refusal.type, message: 'keyflip proxy: ' + refusal.message } });
+  clientRes.writeHead(refusal.status, Object.assign({ 'content-type': 'application/json' }, refusal.headers));
+  clientRes.end(body);
+  return { status: refusal.status, error: refusal.type, route: refusal.message };
+}
+
+// The configured guard mode. A config.json that is broken for a moment (a hand edit) reads as all defaults,
+// which would switch the guard off without a word: then the last mode this proxy saw stays in force.
+const lastGuardMode = new Map();
+function guardMode(ctx) {
+  const mode = cfgString(ctx, 'proxy.guard') || 'off';
+  try {
+    _fsutil.readJsonForWrite(path.join(ctx.configDir, 'config.json'));
+  } catch {
+    return lastGuardMode.get(ctx.configDir) || mode;
+  }
+  lastGuardMode.set(ctx.configDir, mode);
+  return mode;
+}
+
+// The outbound guard (FAB-3371), after the user's own transforms and before any account is chosen, so every
+// retry, failover and model-chain step sends the same checked body. Returns { info, note } or { refusal }.
+function guardRequest(ctx, info, nowMs) {
+  const mode = guardMode(ctx);
+  if (mode === 'off') return { info: info, note: null };
+  const res = proxyguard.inspect(ctx, {
+    mode: mode,
+    path: info.path,
+    headers: info.headers,
+    body: info.body,
+    categories: proxyguard.parseCategories(cfgString(ctx, 'proxy.guardCategories')),
+  });
+  const what = proxyguard.summary(res);
+  if (res.total || res.unreadable) {
+    const did = res.action === 'block' ? 'blocked' : mode === 'mask' ? 'masked' : 'reported';
+    ledger.append(ctx, { kind: 'proxy.guard', surface: 'proxy', result: did, reason: what }, { nowMs: nowMs });
+  }
+  if (res.action === 'block') {
+    return {
+      refusal: {
+        status: 400,
+        type: 'invalid_request_error',
+        message: 'the outbound guard (proxy.guard=' + mode + ') stopped this request: ' + what,
+        headers: { 'x-keyflip-guard': headerSafe('block; ' + what) },
+      },
+    };
+  }
+  return {
+    info: Object.assign({}, info, { headers: res.headers, body: res.body }),
+    note: res.total || res.unreadable ? mode + '; ' + what : null,
+  };
 }
 
 // Move the preferred account to the front, keeping every other relative order.
@@ -721,7 +778,9 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
     user: userKey,
   };
   const routed = proxyroutes.applyTransforms(reqInfo, routes);
-  let upstreamReq = routed.info;
+  const guarded = guardRequest(ctx, routed.info, clock());
+  if (guarded.refusal) return refuse(clientRes, guarded.refusal);
+  let upstreamReq = guarded.info;
 
   const list = candidates(ctx, {
     nowMs: clock(),
@@ -834,6 +893,7 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
           bodyOverride: peeked ? body : null,
           model: currentModel,
           route: decision.reason,
+          guard: guarded.note,
           nowMs: atMs,
         });
       }
@@ -902,6 +962,7 @@ async function handleRequest(ctx, reqInfo, clientRes, opts) {
         bodyOverride: peeked ? body : null,
         model: currentModel,
         route: decision.reason,
+        guard: guarded.note,
         nowMs: atMs,
       });
     }
@@ -923,6 +984,7 @@ function commit(ctx, resp, clientRes, info) {
     if (info.kind && info.kind !== 'none') headers['x-keyflip-error-class'] = info.kind;
     if (info.model) headers['x-keyflip-model'] = headerSafe(info.model);
     if (info.route) headers['x-keyflip-route'] = headerSafe(info.route);
+    if (info.guard) headers['x-keyflip-guard'] = headerSafe(info.guard);
     const cd = breaker.cooldownOf(ctx, info.acct, { nowMs: info.nowMs });
     if (cd.active) headers['x-keyflip-cooldown'] = String(Math.ceil(cd.remainingMs / 1000));
   }
@@ -1146,6 +1208,8 @@ function routeState(ctx) {
       parkProbeMinutes: cfgInt(ctx, 'proxy.parkProbeMinutes'),
       debugHeaders: debugEnabled(ctx),
       tierFilter: tierFilterEnabled(ctx),
+      guard: cfgString(ctx, 'proxy.guard') || 'off',
+      guardCategories: proxyguard.parseCategories(cfgString(ctx, 'proxy.guardCategories')),
       cooldownSeconds: {
         quota: cfgInt(ctx, 'proxy.cooldownQuotaSeconds'),
         throttled: cfgInt(ctx, 'proxy.cooldownThrottledSeconds'),
