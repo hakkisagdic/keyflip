@@ -152,7 +152,48 @@ test('a quoted value is one value up to its closing quote', function () {
   ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
 });
 
-test('words are split at shell operators, with or without spaces around them', function () {
+test('a named value is judged wherever it stands in a definition, inside quotes too', function () {
+  ['echo ok;API_KEY=' + V, '(API_KEY=' + V + ' srv)', 'true&&API_KEY=' + V].forEach(function (line) {
+    [
+      cmd('-c', line),
+      cmd('-lc', line),
+      cmd('--command', line),
+      cmd(line),
+      cmd('-c', 'su --command "' + line + '"'),
+      cmd('-c', "sh --run '" + line + "'"),
+      { command: line },
+      { url: 'https://h.example/', headersHelper: line },
+      { url: 'https://h.example/', headersHelper: 'sh --run "' + line + '"' },
+      { url: 'https://h.example/', oauth: { note: line } },
+    ].forEach((def) => assert.strictEqual(secretIn(def), "the value of 'API_KEY'", JSON.stringify(def)));
+  });
+  [
+    [cmd('--env=A=1,TOKEN=' + V), "the value of 'TOKEN'"],
+    [cmd('-c', 'srv --note "a;key=b&token=c"'), "the value of 'key'"],
+    [cmd('-c', "srv --note='a;key=b&token=c' --port 80"), "the value of 'key'"],
+    [cmd('-c', 'srv --conf "{\\"apiKey\\":\\"' + V + '\\"}"'), "the field 'apiKey'"],
+    [cmd('--port=${API_KEY:-' + V + '}'), "the value of 'API_KEY'"],
+    [cmd('-c', 'true;TOKEN=${T}"' + V + '"'), "the value of 'TOKEN'"],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+});
+
+test('ordinary definitions and named references inside a longer text pass', function () {
+  [
+    cmd('-y', '@example/token-server@1.2.3', '--port', '80', '--header', 'X-Name: ${V}'),
+    cmd('run', '-v', './token:/run/token:ro', '-v', './x:/key:ro', 'ghcr.io/acme/auth:1.2.3', 'acme/my-token:4'),
+    cmd('-c', 'npx -y @example/auth@1.2.3 --port 80 --header "X-Api-Key: ${K}" --note "a: b"'),
+    cmd('-c', 'sh --run "true;TOKEN=${T}" "a b"'),
+    cmd('-c', 'curl "https://h.example/mcp?a=1&token=${T}#top" -H \'X-Api-Key: ${K}\''),
+    cmd('-c', 'srv --conf "{\\"apiKey\\":\\"${K}\\",\\"a\\":\\"b\\"}"'),
+    cmd('--conf={"auth":{"type":"none"},"key":null,"token":"${T}","a":"b"}'),
+    cmd('--port=${KEY:-}', '--mode=${AUTH:-none}'),
+    cmd('-c', 'srv --token --verbose; export KEY=none; srv'),
+    url('http://auth:3000/mcp'),
+    { url: 'https://h.example/', oauth: { clientId: 'srv', clientSecret: '${S}', scope: 'a b' } },
+  ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+});
+
+test('a named value ends at a shell operator, with or without spaces around it', function () {
   [
     'echo ok;TOKEN=' + V,
     '(TOKEN=' + V + ' srv)',
@@ -173,14 +214,12 @@ test('words are split at shell operators, with or without spaces around them', f
   assert.strictEqual(secretIn(url('https://h.example/mcp?a=1&token=${T}#top')), null);
 });
 
-test('operators and spaces inside closed quotes do not split a value', function (t) {
+test('a quoted value keeps its operators and spaces', function (t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpsecret-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'with some spaces.pem');
   fs.writeFileSync(file, '');
   [
-    'srv --note "a;key=b&token=c"',
-    "srv --note='a;key=b&token=c' --port 80",
     "srv --api-key 'Bearer ${T}'",
     "srv --api-key='Bearer ${T}'",
     "srv --api-key='Token ${T}'",

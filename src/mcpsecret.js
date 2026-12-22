@@ -132,36 +132,33 @@ function inUrls(text) {
   return null;
 }
 
-// NAME=value, --name=value and `Name: value`, in one argument.
-const NAMED = /^["']?((?:-{0,2}|\/)[A-Za-z_][\w.-]*)["']?\s*[=:](?!\/\/)\s*([\s\S]*)$/;
+// `NAME=`, `--name=`, `Name:`, `"name":` and `--name ` wherever they stand in a text. A name right after a slash is the
+// end of a path or of a package (`acme/auth:1.2`), not a name; `/token:x` as a word of its own is a Windows flag.
+const NAMED = /(?<![\w./-])((?:[-.]*|(?<![^\s"'])\/)\w[\w.-]*)(["']?)(?:\s*(={1,2}|:(?!\/\/)-?)\s*|\s+)/g;
+// The host and the query of a URL, which inUrls has judged; a quoted value after the query is not part of it.
+const JUDGED = /(:\/\/)[^\s"'<>/?#;&|()]*([^\s"'<>?#]*)(?:[?#](?:(?![\w.-]+=["'])[^\s"'<>|()])*)?/g;
+// A value inside a longer text: a quoted part, and what follows up to a space, a quote that closes or an operator.
+const VALUE =
+  /^(?:(?:bearer|basic|token)\s+(?!-))?(?:"[^"]*"|'[^']*')?(?:\$\{[^\s"'}]*\}|\\\s|["'](?=[\w$./~+-])|,(?=[^\s"'])|[^\s"',;&|()<>}])*/i;
 
-// A command line is split at the shell's operators, then into words. Quoted text stays whole, and so does the query of
-// a URL, which inUrls has judged. The second round takes only a quote around a whole value for one, not `don't`.
-const QUOTED = /"(?:\\.|[^"\\])*"|'[^']*'/.source;
-const QUERY = /:\/\/[^\s"'<>?#;&|()]*[?#][^\s"'<>|()]*(?=[\s|()]|$)/.source;
-const SPLITS = [QUOTED, '(?<![\\\\\\w])(?:' + QUOTED + ')(?!\\w)'].map((quoted) => ({
-  commands: new RegExp('(?:' + quoted + '|' + QUERY + '|[^;&|()])+', 'g'),
-  words: new RegExp('(?:' + quoted + '|\\S)+', 'g'),
-}));
-const shellWord = (w) => unquote(w.replace(/[;&|)]+$/, ''));
-
-// `shell`: operators in this text separate commands; in a quoted word they are only characters.
-function inText(text, depth, shell) {
+function inText(text) {
   const url = inUrls(text);
   if (url) return url;
-  const named = NAMED.exec(text);
-  if (named && isSecretName(named[1])) return isLiteral(named[2]) ? place(named[1]) : null;
-  const inner = named && depth < 4 ? inText(unquote(named[2]), depth + 1, shell && !/^["']/.test(named[2])) : null;
-  if (inner) return inner;
-  for (const m of text.matchAll(/"([\w.-]+)"\s*:\s*"([^"]*)"/g))
-    if (isSecretName(m[1]) && isLiteral(m[2])) return "the field '" + m[1] + "'";
-  // a command line in one argument
-  for (const split of depth < 4 ? SPLITS : []) {
-    for (const line of shell ? text.match(split.commands) || [] : [text]) {
-      if (line === text && !/\s/.test(text.trim())) continue; // one word, judged here
-      const hit = inWords((line.match(split.words) || []).map(shellWord), depth + 1, false);
-      if (hit) return hit;
-    }
+  const plain = text.replace(JUDGED, '$1$2 ').replace(/\\(?=["'])/g, '');
+  let head = 0; // a name that starts the text, or follows `--header=` there, has all the rest as its value
+  for (const m of plain.matchAll(NAMED)) {
+    const [all, name, closed, sep] = m;
+    const rest = plain.slice(m.index + all.length);
+    const whole = sep && m.index === head;
+    if (whole) head += all.length;
+    if (!isSecretName(name) || (!sep && name[0] !== '-')) continue;
+    // `"auth": {…}` has names of its own inside, `--token --verbose` has no value
+    if (sep ? closed && /^(?:[[{]|null\b)/.test(rest) : /^(?:--|-[A-Za-z](?![\w-]))/.test(rest)) continue;
+    // in `"X-Api-Key: …"` the value ends where the quote before the name closes
+    const end = sep && !closed && /^["']$/.test(plain[m.index - 1]) ? rest.indexOf(plain[m.index - 1]) : -1;
+    const value = whole ? rest : end === -1 ? VALUE.exec(rest)[0] : rest.slice(0, end);
+    if (isLiteral(value)) return closed && sep ? "the field '" + name + "'" : place(name);
+    if (whole) return null;
   }
   const bare = text.replace(new RegExp('(?:\\b(?:Bearer|Basic|Token)\\s+)?(?:' + REF.source + ')', 'gi'), REDACTED);
   return hasKeyShape(bare) ? 'a value with the shape of a key' : null;
@@ -171,12 +168,11 @@ function place(name) {
   return (name[0] === '-' ? 'the argument ' : "the value of '") + name + (name[0] === '-' ? '' : "'");
 }
 
-function inWords(words, depth, shell) {
+function inWords(words) {
   for (let i = 0; i < words.length; i++) {
-    // `sh -c "…"`: the quoted word is a command line again
-    const hit = inText(words[i], depth, shell || /^-[a-z]*c$/.test(words[i - 1]));
+    const hit = inText(words[i]);
     if (hit) return hit;
-    // the value is the next word: `--token x`, or a header split at its space
+    // the value is the next argument: `--token x`, or a header split at its space
     const name = /^(?:(--?[A-Za-z][\w.-]*)|([A-Za-z][\w-]*):)$/.exec(words[i]);
     const next = words[i + 1];
     if (!name || next === undefined || /^(?:--|-[A-Za-z]$)/.test(next)) continue;
@@ -193,7 +189,7 @@ function secretIn(def) {
     .map(String);
   const oauth = def.oauth ? JSON.stringify(def.oauth) : '';
   if (words.concat(oauth).some((w) => SUBSTITUTION.test(w))) return SUBSTITUTION_PLACE;
-  return inWords(words, 0, true) || (oauth && inText(oauth, 0, false)) || null;
+  return inWords(words) || (oauth && inText(oauth)) || null;
 }
 
 // `${NAME}`, `Bearer ${NAME}`, `Basic ${USER}:${PASS}`; not `$NAME`, which is not expanded in env and headers.
