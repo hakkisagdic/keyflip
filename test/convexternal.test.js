@@ -852,6 +852,121 @@ test('export: a conversation of an interrupted forget is not written, its twin w
   assert.strictEqual(r.count, total - sources[victim].chunks);
 });
 
+test('export: a conversation forgotten while the scan runs is never written', async function () {
+  const ctx = await ready();
+  const total = rawChunkCount(ctx);
+  const sources = rawMeta(ctx).sources;
+  const victim = Object.keys(sources).find((id) => id.includes(SIDS[1]));
+  const out = freshOut();
+  const written = [];
+  const r = exportRaw(ctx, {
+    out: out,
+    gitleaksRun: () => {
+      forgetHalfway(ctx, [victim]);
+      return [];
+    },
+    onProgress: (p) => {
+      if (p.phase === 'file') written.push(fs.readFileSync(path.join(out, 'chunks-0001.jsonl'), 'utf8'));
+    },
+  });
+  assert.strictEqual(written.length, 1);
+  assert.ok(!written[0].includes(victim), 'not on disk even before the export ends');
+  assert.strictEqual(r.count, total - sources[victim].chunks);
+});
+
+test('export: a conversation forgotten after its file was written is taken out, and the rest imports', async function () {
+  const ctx = await ready();
+  const total = rawChunkCount(ctx);
+  const sources = rawMeta(ctx).sources;
+  const victim = sourceOfRow(chunkRows(exportRaw(ctx).out).rows[0]);
+  let first = null;
+  const out = freshOut();
+  const r = exportRaw(ctx, {
+    out: out,
+    linesPerFile: 2,
+    onProgress: () => {
+      // the last file is written: no scan and no masking is left, only the end of the export
+      if (fs.readdirSync(out).length < Math.ceil(total / 2)) return;
+      first = fs.readFileSync(path.join(out, 'chunks-0001.jsonl'), 'utf8');
+      forgetHalfway(ctx, [victim]);
+    },
+  });
+  assert.ok(first && first.includes(victim), 'it was written before the forget');
+  const { manifest, rows } = chunkRows(r.out);
+  assert.ok(!rows.some((x) => sourceOfRow(x) === victim), 'no chunk of the forgotten conversation');
+  assert.strictEqual(rows.length, total - sources[victim].chunks);
+  assert.strictEqual(manifest.count, rows.length);
+  assert.deepStrictEqual(
+    fs
+      .readdirSync(out)
+      .filter((n) => n.startsWith('chunks-'))
+      .sort(),
+    manifest.files.map((f, i) => 'chunks-' + String(i + 1).padStart(4, '0') + '.jsonl'),
+    'the files are numbered without a gap',
+  );
+  const record = fs.readFileSync(path.join(rawDir(ctx), 'exports', r.exportId + '.json'), 'utf8');
+  assert.ok(!record.includes(victim), 'nor in the local export record');
+  assert.ok(!fs.existsSync(path.join(rawDir(ctx), 'build.lock')), 'the raw lock is released');
+  writeVectors(r.out);
+  const res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.strictEqual(res.chunks, rows.length);
+});
+
+test('export: while another run holds the raw lock no package is completed and nothing is left behind', async function () {
+  const ctx = await ready();
+  const lock = path.join(rawDir(ctx), 'build.lock');
+  const out = freshOut();
+  const holdLock = () => {
+    const body = { pid: process.pid, startedAt: new Date().toISOString(), token: 'FAKE-other-run' };
+    fs.writeFileSync(lock, JSON.stringify(body) + '\n', { mode: 0o600 });
+    return [];
+  };
+  assert.throws(() => exportRaw(ctx, { out: out, gitleaksRun: holdLock, rawLockWaitMs: 0 }), /raw layer is locked/);
+  assert.deepStrictEqual(fs.readdirSync(out), []);
+  assert.ok(fs.existsSync(lock), "the other run's lock stays");
+  fs.rmSync(lock);
+  assert.ok(exportRaw(ctx, { out: out }).count > 0);
+});
+
+test('import: a conversation whose forget is finished is left out, the others are imported', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  const exported = new Map();
+  for (const x of chunkRows(r.out).rows) exported.set(sourceOfRow(x), (exported.get(sourceOfRow(x)) || 0) + 1);
+  const victim = Array.from(exported.keys()).find((id) => id.includes(SIDS[1]));
+  assert.strictEqual(convindex.forget(ctx, victim, { confirm: true }).removed, true);
+  assert.ok(!rawMeta(ctx).sources[victim], 'its row is gone');
+  const res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.deepStrictEqual(res.forgotten, { sources: 1, chunks: exported.get(victim) });
+  assert.strictEqual(res.chunks, r.count - exported.get(victim));
+  const after = rawMeta(ctx).sources;
+  assert.ok(!after[victim]);
+  for (const [id, n] of exported) if (id !== victim) assert.strictEqual(after[id].vec.count, n);
+});
+
+test('import: a conversation that is gone but was not forgotten is still refused', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  const meta = rawMeta(ctx);
+  delete meta.sources[Object.keys(meta.sources).find((id) => id.includes(SIDS[1]))];
+  fs.writeFileSync(path.join(rawDir(ctx), 'meta.json'), JSON.stringify(meta));
+  const res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.strictEqual(res.ok, false, JSON.stringify(res));
+  assert.match(res.error, /no longer exists/);
+  assert.deepStrictEqual(rawVecFiles(ctx), {});
+});
+
+test('import: a missing or empty directory is an error, not the current folder', async function () {
+  const ctx = await ready();
+  for (const dir of [undefined, null, '', '  ']) {
+    await assert.rejects(convindex.importVectors(ctx, importOpts(dir)), /needs a directory/);
+  }
+});
+
 test('import: a conversation forgotten since the export gets no vectors, its twin does', async function () {
   const { ctx, twin, victim, sources } = await readyWithTwin();
   const r = exportRaw(ctx);
