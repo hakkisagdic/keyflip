@@ -282,6 +282,10 @@ test('under the name of a secret only a counter in a `tokens` object is a harmle
     '{"tokens":[{"input":1234}]}',
     '{"tokens":{"alice":1234}}',
     '{"tokens":{"input":123456789}}',
+    '{"tokens":{"input":-1234}}',
+    '["--token",12345678]',
+    '["--token","' + V + '",1e0]',
+    '["--token","' + V + '",{"a":1,"a":2}]',
     '{"tokens":{"input":4096.00000000000000001234567}}',
     '{"tokens":{"input":1234567e-9999}}',
     twice,
@@ -292,7 +296,7 @@ test('under the name of a secret only a counter in a `tokens` object is a harmle
   for (const list of ['[123456]', '{"pin":123456}']) assert.notStrictEqual(secretIn(cmd('--passwords=' + list)), null);
   [
     '{"tokens":{"input":4096}}',
-    '{"max_tokens":4096,"tokens":{"max":4096.0,"used":-1},"temperature":1.0}',
+    '{"max_tokens":4096,"tokens":{"max":4096.0,"used":0},"temperature":1.0}',
     '{"passwords":[]}',
     '{"note":"\\u0022","tokens":{"input":4096}}',
   ].forEach((json) => assert.strictEqual(secretIn(cmd('--conf=' + json)), null, json));
@@ -349,6 +353,12 @@ test('what a secret can stand beside does not hide it', function () {
     url('http://token:' + V + '/mcp'),
     url('http://token:3000@h.example/mcp'),
   ].forEach((def) => assert.notStrictEqual(secretIn(def), null, JSON.stringify(def)));
+});
+
+test('a text of megabytes is refused when it holds a secret, and does not throw', function () {
+  const text = JSON.stringify('\n'.repeat(2000000));
+  assert.notStrictEqual(secretIn(cmd('--conf={"a":' + text + ',"token":"' + V + '"}')), null);
+  assert.doesNotThrow(() => secretIn(cmd('--conf={"a":' + text + ',"tokens":{"input":5}}')));
 });
 
 test('a long definition is judged in linear time', function () {

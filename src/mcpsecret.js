@@ -348,6 +348,7 @@ function calm(word) {
     return mount[1] + 'x' + mount[2] + (mount[3] === undefined ? '' : 'x' + mount[3]);
   const json = parseJson(word);
   if (!json) return word.replace(NO_DEFAULT, '$1$2').replace(HOST, '$1x$2');
+  if (!isWhole(json)) return word;
   const name = json.name.replace(/^--?/, '');
   if (isSecretName(name) && PLAIN_NAME.test(name) && holdsNothing(json.node, name)) return 'x=0';
   return json.before + JSON.stringify(calmJson(json.node));
@@ -366,7 +367,7 @@ const exactNumbers = (text) =>
     (n) => /^-?[\d.]{1,15}$/.test(n) || String(Number(n)) === n,
   );
 
-// A text that is JSON, or a name with JSON after it (`--conf={…}`) -> { before, name, node }, else null.
+// A text that is JSON, or a name with JSON after it (`--conf={…}`) -> { before, name, body, node }, else null.
 function parseJson(text) {
   const at = text.search(/[[{]/);
   if (at === -1) return null;
@@ -377,11 +378,19 @@ function parseJson(text) {
   for (const c of body.match(/[[\]{}]/g)) if ((level += c === '[' || c === '{' ? 1 : -1) > 100) return null;
   try {
     const node = JSON.parse(body);
-    // A name that stands twice would hide its first value: then the text has more strings than the result.
-    if (strings(JSON.stringify(node)) !== strings(body) || !exactNumbers(body)) return null;
-    return { before: text.slice(0, text.length - body.length), name: named ? named[1] : '', node };
+    return { before: text.slice(0, text.length - body.length), name: named ? named[1] : '', body, node };
   } catch {
     return null;
+  }
+}
+
+// Does the result hold all that the text says? A name that stands twice hides its first value: then the text has more
+// strings than the result. A text too long for a regular expression (megabytes) counts as no.
+function isWhole(json) {
+  try {
+    return strings(JSON.stringify(json.node)) === strings(json.body) && exactNumbers(json.body);
+  } catch {
+    return false;
   }
 }
 
@@ -392,7 +401,7 @@ function holdsNothing(node, name) {
   if (typeof node === 'string') return !isLiteral(node);
   if (Array.isArray(node)) return node.every((v) => holdsNothing(v, ''));
   return Object.entries(node).every(function ([k, v]) {
-    if (typeof v === 'number') return COUNTED.test(name) && COUNTER.test(k) && Number.isInteger(v) && v < 1e7;
+    if (typeof v === 'number') return COUNTED.test(name) && COUNTER.test(k) && Number.isInteger(v) && v >= 0 && v < 1e7;
     return PLAIN_NAME.test(k) && holdsNothing(v, '');
   });
 }
@@ -417,13 +426,12 @@ function inJson(node, where) {
   if (typeof node !== 'object') return where && isLiteral(node) ? where : inWords([String(node)], 1);
   if (Array.isArray(node)) {
     for (const v of node) {
-      const hit = typeof v === 'number' ? null : inJson(v, where);
+      const hit = typeof v === 'number' && !where ? null : inJson(v, where);
       if (hit) return hit;
     }
-    return inWords(
-      node.filter((v) => typeof v === 'string'),
-      1,
-    );
+    // `["--token", 1234]`: a number right after a word can be its value
+    const isWord = (v, i) => typeof v === 'string' || (typeof v === 'number' && typeof node[i - 1] === 'string');
+    return inWords(node.filter(isWord).map(String), 1);
   }
   for (const [k, v] of Object.entries(node)) {
     const own = isSecretName(k) ? "the field '" + k + "'" : null;
