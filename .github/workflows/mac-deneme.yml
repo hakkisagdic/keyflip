@@ -1,0 +1,10 @@
+name: mac-deneme
+on: { push: { branches: ['deneme/**'] } }
+permissions: { contents: read }
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash deneme.sh 2>&1
