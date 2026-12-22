@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import * as _secretscan from './secretscan.js';
 import * as _pii from './pii.js';
+import { OUTBOUND_PATTERN } from './outboundmask.js';
 import * as _convindex from './convindex.js';
 import * as _convexport from './convexport.js';
 import * as _fsutil from './fsutil.js';
@@ -240,6 +241,8 @@ function residualCheck(text, opts) {
     includeGenericHex: includeGenericHex,
     patterns: opts.embedInput ? _secretscan.EMBED_PATTERNS : undefined,
   });
+  // Text for a remote endpoint or an external run was masked with the wide rules; nothing they know may be left.
+  if (opts.remote && opts.embedInput) secMatches.push(..._secretscan.scanText(s, { patterns: [OUTBOUND_PATTERN] }));
   const lineRes = _secretscan.redactLines(s);
   const piiMatches = _pii.detect(s, {
     categories: categories,
