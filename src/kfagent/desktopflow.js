@@ -15,6 +15,7 @@ import * as _config from '../config.js';
 import * as _journal from './journal.js';
 import * as _rules from './rules.js';
 import * as _switchgate from '../switchgate.js';
+import * as _log from '../log.js';
 import { pidAlive } from '../pid.js';
 
 const STEPS = ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify', 'resume', 'close'];
@@ -27,7 +28,6 @@ function cfg(ctx, key, dflt) {
     return dflt;
   }
 }
-
 
 function sleep(ms) {
   return new Promise(function (resolve) {
@@ -85,14 +85,79 @@ function stepDone(rec, name) {
   return !!(st && (st.status === 'done' || st.status === 'skipped'));
 }
 
+function formatQuitDetailFields(detail) {
+  const d = detail && typeof detail === 'object' ? detail : {};
+  const parts = ['method=' + (d.method || 'unknown')];
+  if (typeof d.exitCode === 'number' && Number.isFinite(d.exitCode)) {
+    parts.push('exit=' + d.exitCode);
+  } else {
+    parts.push('result=' + (d.result || 'unknown'));
+  }
+  parts.push('dialog=' + (d.dialogInspected ? 'inspected' : 'not-inspected'));
+  parts.push('K4=' + (d.k4Decision || 'none'));
+  parts.push(
+    'busy=' + (typeof d.busySessions === 'number' && Number.isFinite(d.busySessions) ? d.busySessions : 'unknown'),
+  );
+  return parts.join(', ');
+}
+
+async function countBusyDesktopSessions(ctx, sessionsFn, opts) {
+  try {
+    const raw = await sessionsFn(ctx);
+    if (!Array.isArray(raw)) return null;
+    return raw.filter(function (s) {
+      return (
+        s &&
+        s.entrypoint === 'claude-desktop' &&
+        (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid)) &&
+        !(typeof opts.isIgnoredSession === 'function' && opts.isIgnoredSession(s)) &&
+        s.status &&
+        s.status !== 'idle'
+      );
+    }).length;
+  } catch {
+    return null;
+  }
+}
+
+function buildQuitDetail(ctx, opts, quitRes, dialogInspected, k4Decision, busySessions) {
+  const qr = quitRes && typeof quitRes === 'object' ? quitRes : null;
+  const platMethod =
+    ctx && ctx.platform === 'win32'
+      ? 'taskkill'
+      : ctx && ctx.platform && ctx.platform !== 'darwin'
+        ? 'unsupported'
+        : 'osascript';
+  const method = (qr && qr.method) || opts.quitMethod || platMethod;
+  const exitCode = qr && typeof qr.exitCode === 'number' && Number.isFinite(qr.exitCode) ? qr.exitCode : null;
+  const result = (qr && typeof qr.result === 'string' && qr.result) || 'timeout';
+  const inspected = Boolean(
+    dialogInspected ||
+    (qr && (qr.dialogInspected === true || qr.result === 'foreign-dialog' || qr.result === 'needs-accessibility')),
+  );
+  const k4 = k4Decision || (inspected ? (qr && qr.dialogDecision) || result : 'none');
+  const rawMsg = qr && typeof qr.message === 'string' ? qr.message : null;
+  const cleanMsg = rawMsg ? _journal.sanitizeText(rawMsg, ctx && ctx.home) : null;
+  return {
+    method: method,
+    exitCode: exitCode,
+    result: result,
+    message: cleanMsg,
+    dialogInspected: inspected,
+    k4Decision: String(k4),
+    busySessions: typeof busySessions === 'number' && Number.isFinite(busySessions) ? busySessions : null,
+  };
+}
+
 // A flow whose quit failed is closed (a later attempt starts over with a fresh notice and turn-edge wait,
 // so sessions that became busy meanwhile are seen). Automatic retries for the same target wait this long,
 // so Claude is not asked to quit on every service tick. A manual switch (minHours 0) is not held back.
 const QUIT_RETRY_MS = 30 * 60 * 1000;
 
-function checkCooldown(ctx, target, nowMs, minHours) {
+function checkCooldown(ctx, target, nowMs, minHours, opts) {
   const minMs = Math.max(0, minHours) * 3600 * 1000;
   if (!minMs) return null;
+  const skipInterval = Boolean(opts && opts.skipInterval === true);
   const all = _journal.listAll(ctx);
   for (let i = all.length - 1; i >= 0; i--) {
     const j = all[i];
@@ -105,6 +170,7 @@ function checkCooldown(ctx, target, nowMs, minHours) {
       return 'cooldown active after stopped switch for ' + target;
     }
     if (j.result === 'completed') {
+      if (skipInterval) continue;
       return 'minimum switch interval active';
     }
   }
@@ -239,16 +305,29 @@ async function runTick(ctx, opts) {
     if (!opts.target) {
       return { result: 'none', step: null, reason: 'no target' };
     }
-    const cdReason = checkCooldown(ctx, opts.target, now(), minSwitchIntervalHours);
+    const checkNow = now();
+    const skipInterval = opts.exhausted === true;
+    const cdReason = checkCooldown(ctx, opts.target, checkNow, minSwitchIntervalHours, {
+      skipInterval: skipInterval,
+    });
     if (cdReason) {
       return { result: 'deferred', step: 'prepare', reason: cdReason };
     }
+    const intervalOverridden =
+      skipInterval &&
+      checkCooldown(ctx, opts.target, checkNow, minSwitchIntervalHours) === 'minimum switch interval active';
     rec = _journal.open(ctx, {
       target: opts.target,
-      nowMs: now(),
+      nowMs: checkNow,
       trigger: opts.trigger,
       turnWaitSeconds: turnWaitSeconds,
     });
+    if (intervalOverridden) {
+      _log.log(
+        'desktop: exhausted account — minimum switch interval overridden for ' +
+          _journal.sanitizeText(opts.target, ctx && ctx.home).replace(/[\r\n]+/g, ' '),
+      );
+    }
   }
 
   async function hook(stepName) {
@@ -278,7 +357,12 @@ async function runTick(ctx, opts) {
       const rawSess = await sessionsFn(ctx);
       sessList = Array.isArray(rawSess)
         ? rawSess.filter(function (s) {
-            return s && s.entrypoint === 'claude-desktop' && (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid));
+            return (
+              s &&
+              s.entrypoint === 'claude-desktop' &&
+              (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid)) &&
+              !(typeof opts.isIgnoredSession === 'function' && opts.isIgnoredSession(s))
+            );
           })
         : [];
     } catch {
@@ -348,7 +432,12 @@ async function runTick(ctx, opts) {
       const raw = await sessionsFn(ctx);
       currentSessions = Array.isArray(raw)
         ? raw.filter(function (s) {
-            return s && s.entrypoint === 'claude-desktop' && (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid));
+            return (
+              s &&
+              s.entrypoint === 'claude-desktop' &&
+              (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid)) &&
+              !(typeof opts.isIgnoredSession === 'function' && opts.isIgnoredSession(s))
+            );
           })
         : [];
     } catch {
@@ -357,23 +446,77 @@ async function runTick(ctx, opts) {
     const busyCount = currentSessions.filter(function (s) {
       return s.status === 'busy';
     }).length;
+    // What a quit now would cut: the ids Desktop's session messages accept, and how many working
+    // sessions had none to record. Kept on the journal when the flow proceeds (not while it waits).
+    const busySessions = [];
+    let busySkipped = 0;
+    currentSessions.forEach(function (s) {
+      // Same rule as sessionsDetector: only a set status that is not 'idle' is working.
+      if (!s || !s.status || s.status === 'idle') return;
+      const id = typeof s.hostSessionId === 'string' && s.hostSessionId ? s.hostSessionId : null;
+      if (id) {
+        if (busySessions.indexOf(id) === -1) busySessions.push(id);
+      } else {
+        busySkipped++;
+      }
+    });
     const tNow = now();
     const waitStart = typeof rec.turnWaitStartedAt === 'number' ? rec.turnWaitStartedAt : tNow;
     const elapsedMs = Math.max(0, tNow - waitStart);
     const turnWaitMs = Math.max(0, turnWaitSeconds) * 1000;
+    // An exhausted account cannot run a turn at all, so a busy session may only hold the restart for a
+    // short grace, not the whole turn wait. Below 100% the normal turn-edge bound is unchanged.
+    const exhausted = !!opts.exhausted;
+    const graceMinutes = Math.min(
+      60,
+      Math.max(0, opts.exhaustedGraceMinutes !== undefined ? opts.exhaustedGraceMinutes : 3),
+    );
+    const graceMs = graceMinutes * 60 * 1000;
+    let graceStartedAt = typeof rec.exhaustedGraceStartedAt === 'number' ? rec.exhaustedGraceStartedAt : null;
+    let graceExpired = false;
+    if (exhausted && busyCount > 0) {
+      if (graceStartedAt === null) {
+        graceStartedAt = tNow;
+        _log.log(
+          'desktop: exhausted account — busy-session grace started (' +
+            graceMinutes +
+            ' min, ' +
+            busyCount +
+            ' busy session(s))',
+        );
+      }
+      if (tNow - graceStartedAt >= graceMs) {
+        graceExpired = true;
+        _log.log(
+          'desktop: exhausted account — busy-session grace expired after ' +
+            graceMinutes +
+            ' min; proceeding with ' +
+            busyCount +
+            ' busy session(s)',
+        );
+      }
+    }
     const k2 = await decideFn('K2', {
       busyCount: busyCount,
       elapsedMs: elapsedMs,
       turnWaitMs: turnWaitMs,
       target: rec.target,
     });
+    if (exhausted && busyCount > 0) {
+      k2.choice = graceExpired ? 'now' : 'wait';
+      k2.rule = 'exhausted-grace';
+    }
     if (k2.choice === 'wait') {
-      const waitReason = 'waiting at turn edge (' + busyCount + ' busy session(s))';
+      const waitReason =
+        exhausted && busyCount > 0
+          ? 'exhausted busy-session grace (' + busyCount + ' busy session(s), ' + graceMinutes + ' min)'
+          : 'waiting at turn edge (' + busyCount + ' busy session(s))';
       rec = _journal.advance(ctx, rec.id, 'turn_edge', {
         status: 'waiting',
         nextStep: 'turn_edge',
         nowMs: tNow,
         turnWaitStartedAt: waitStart,
+        exhaustedGraceStartedAt: graceStartedAt,
         decisions: { K2: k2 },
         reason: waitReason,
       });
@@ -385,6 +528,8 @@ async function runTick(ctx, opts) {
       nowMs: tNow,
       turnWaitStartedAt: waitStart,
       decisions: { K2: k2 },
+      busySessions: busySessions,
+      busySkipped: busySkipped,
     });
     await hook('turn_edge');
   }
@@ -475,17 +620,35 @@ async function runTick(ctx, opts) {
             waitMs,
             pollMs,
           );
+      let dialogInspected = Boolean(
+        quitRes &&
+        typeof quitRes === 'object' &&
+        (quitRes.dialogInspected === true || quitRes.result === 'foreign-dialog'),
+      );
+      let k4Decision =
+        quitRes && typeof quitRes === 'object' && typeof quitRes.dialogDecision === 'string'
+          ? quitRes.dialogDecision
+          : null;
       if (!closed && opts.ui && typeof opts.ui.inspectDialog === 'function') {
-        const dialog = await opts.ui.inspectDialog(ctx);
-        if (dialog) {
+        dialogInspected = true;
+        let dialog = null;
+        let inspectFailed = false;
+        try {
+          dialog = await opts.ui.inspectDialog(ctx);
+        } catch {
+          inspectFailed = true;
+          k4Decision = 'inspect-error';
+        }
+        if (!inspectFailed && dialog) {
           const k4 = await decideFn('K4', Object.assign({ context: 'quit' }, dialog));
+          k4Decision = k4 && k4.choice ? String(k4.choice) : 'unknown';
           rec = _journal.advance(ctx, rec.id, 'quit', {
             status: 'waiting',
             nextStep: 'quit',
             nowMs: now(),
             decisions: { K4_quit: k4 },
           });
-          if (k4.choice === 'safe-confirm' && typeof opts.ui.clickButton === 'function') {
+          if (k4 && k4.choice === 'safe-confirm' && typeof opts.ui.clickButton === 'function') {
             await opts.ui.clickButton(ctx, dialog.safeButton || 'Quit');
             closed = await pollUntil(
               function () {
@@ -495,13 +658,19 @@ async function runTick(ctx, opts) {
               pollMs,
             );
           }
+        } else if (!inspectFailed && !k4Decision) {
+          k4Decision = 'no-dialog';
         }
       }
       if (!closed) {
-        const qReason =
+        const busyAtQuit = await countBusyDesktopSessions(ctx, sessionsFn, opts);
+        const quitDetail = buildQuitDetail(ctx, opts, quitRes, dialogInspected, k4Decision, busyAtQuit);
+        const detailSuffix = formatQuitDetailFields(quitDetail);
+        const baseReason =
           quitSaid && quitRes.message
             ? 'Claude Desktop did not quit: ' + quitRes.message
             : 'Claude Desktop did not quit';
+        const qReason = baseReason + ' [' + detailSuffix + ']';
         rec = _journal.advance(ctx, rec.id, 'quit', {
           status: 'failed',
           nextStep: 'quit',
@@ -512,7 +681,14 @@ async function runTick(ctx, opts) {
         // never resume here and press the confirmation while sessions have become busy in the meantime.
         const closedRec = _journal.close(ctx, rec.id, 'quit-failed', { nowMs: now(), reason: rec.reason });
         rec = closedRec;
-        return { result: 'quit-failed', step: 'quit', target: rec.target, reason: qReason, journal: rec };
+        return {
+          result: 'quit-failed',
+          step: 'quit',
+          target: rec.target,
+          reason: rec.reason || qReason,
+          quitDetail: quitDetail,
+          journal: rec,
+        };
       }
     }
     rec = _journal.advance(ctx, rec.id, 'quit', {
@@ -526,20 +702,27 @@ async function runTick(ctx, opts) {
   // 5. swap (never apply while Desktop is running)
   if (!stepDone(rec, 'swap')) {
     if (isRunning()) {
-      await quit();
-      const closedNow = await pollUntil(
-        function () {
-          return !isRunning();
-        },
-        waitMs,
-        pollMs,
-      );
+      const retryQuitRes = await quit();
+      const closedNow =
+        retryQuitRes && typeof retryQuitRes === 'object' && typeof retryQuitRes.result === 'string'
+          ? !isRunning()
+          : await pollUntil(
+              function () {
+                return !isRunning();
+              },
+              waitMs,
+              pollMs,
+            );
       if (!closedNow) {
+        const busyAtSwap = await countBusyDesktopSessions(ctx, sessionsFn, opts);
+        const quitDetail = buildQuitDetail(ctx, opts, retryQuitRes, false, null, busyAtSwap);
+        const qReason = 'Desktop running before swap [' + formatQuitDetailFields(quitDetail) + ']';
         return {
           result: 'quit-failed',
           step: 'quit',
           target: rec.target,
-          reason: 'Desktop running before swap',
+          reason: qReason,
+          quitDetail: quitDetail,
           journal: rec,
         };
       }
@@ -878,4 +1061,5 @@ export {
   defaultDetect,
   rollbackToPrevious,
   abortFlow,
+  formatQuitDetailFields,
 };

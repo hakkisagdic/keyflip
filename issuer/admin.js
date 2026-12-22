@@ -419,13 +419,23 @@ function createAdmin(deps) {
         sendJson(res, 400, { error: 'months must be between 1 and 120' });
         return;
       }
-      const rec = store.create({ email: email, tier: tier, months: months, source: 'admin' });
+      let rec;
+      try {
+        rec = store.create({ email: email, tier: tier, months: months, source: 'admin' });
+      } catch (e) {
+        if (!e || e.code !== 'EPERSIST') throw e;
+        log({ evt: 'admin.issue', status: 500, reason: 'store-write-failed' });
+        sendJson(res, 500, { error: 'store write failed' });
+        return;
+      }
       let tok;
       try {
         tok = mint(rec);
       } catch {
-        // Minting failed: drop the record so no half-issued license is recorded.
-        store.revoke(rec.licenseId, 'mint failed');
+        const rollback = store.revoke(rec.licenseId, 'mint failed');
+        if (!rollback.ok) {
+          log({ evt: 'admin.issue', status: 500, licenseId: rec.licenseId, reason: 'mint-failed-record-still-active' });
+        }
         log({ evt: 'admin.issue', status: 500, licenseId: rec.licenseId, reason: 'sign-failed' });
         sendJson(res, 500, { error: 'minting failed' });
         return;
@@ -465,19 +475,35 @@ function createAdmin(deps) {
     const act = /^\/admin\/api\/licenses\/([^/]+)\/(revoke|reissue)$/.exec(pathname);
     if (act && req.method === 'POST') {
       const id = decodeURIComponent(act[1]);
-      const rec = store.get(id);
-      if (!rec) {
+      const initial = store.get(id);
+      if (!initial) {
         sendJson(res, 404, { error: 'not found' });
         return;
       }
+      // The store mutates records in place while we wait for the request body.
+      const initialStatus = initial.status;
       let body;
       try {
         body = JSON.parse((await readBody(req, MAX_BODY_BYTES)).toString('utf8') || '{}');
       } catch {
         body = {};
       }
+      const rec = store.get(id);
+      if (!rec) {
+        sendJson(res, 404, { error: 'not found' });
+        return;
+      }
+      if (rec.status !== initialStatus) {
+        sendJson(res, 409, { error: 'license changed, try again' });
+        return;
+      }
       if (act[2] === 'revoke') {
         const r = store.revoke(id, body.reason);
+        if (!r.ok && r.reason === 'persist-failed') {
+          log({ evt: 'admin.revoke', status: 500, licenseId: id, reason: 'store-write-failed' });
+          sendJson(res, 500, { error: 'store write failed' });
+          return;
+        }
         if (!r.ok) {
           sendJson(res, r.reason === 'not-found' ? 404 : 409, { error: r.reason });
           return;
@@ -496,14 +522,24 @@ function createAdmin(deps) {
       // reissue: a NEW license for the same customer, superseding the old one.
       // The old token still works until it expires — that is the honest limit of
       // an offline license, so the reissue is the enforcement mechanism.
-      const fresh = store.create({
-        email: rec.email,
-        tier: rec.tier,
-        months: Number.isFinite(Number(body.months)) && Number(body.months) > 0 ? Number(body.months) : rec.months,
-        source: 'admin',
-        supersedes: id,
-      });
-      store.supersede(id, fresh);
+      let fresh;
+      try {
+        fresh = store.reissue(id, {
+          email: rec.email,
+          tier: rec.tier,
+          months: Number.isFinite(Number(body.months)) && Number(body.months) > 0 ? Number(body.months) : rec.months,
+          source: 'admin',
+        });
+      } catch (e) {
+        if (!e || e.code !== 'EPERSIST') throw e;
+        log({ evt: 'admin.reissue', status: 500, reason: 'store-write-failed' });
+        sendJson(res, 500, { error: 'store write failed' });
+        return;
+      }
+      if (!fresh) {
+        sendJson(res, 404, { error: 'not found' });
+        return;
+      }
       let tok;
       try {
         tok = mint(fresh);

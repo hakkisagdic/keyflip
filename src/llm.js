@@ -14,7 +14,11 @@
 // environment variable, and the value is read from the process environment at call time only. It
 // never appears in a return value, a log line, the state repo, or an error message — the keyflip
 // state directory is a git repo, and a committed key is a leaked key.
+// `llm.key_file` (FAB-5439) holds the PATH of a 0600 file instead: the key is read from it at
+// every request (src/keyfile.js checks the opened file first) and kept nowhere. It wins over
+// `llm.key_env` when both are set.
 import { run } from './exec.js';
+import * as keyfile from './keyfile.js';
 import http from 'http';
 import https from 'https';
 import * as config from './config.js';
@@ -52,7 +56,7 @@ const PROVIDERS = {
   },
   openai: {
     label: 'openai-compatible',
-    cost: 'spends the ENDPOINT account (keyflip stores only the env var NAME, never the key)',
+    cost: 'spends the ENDPOINT account (keyflip stores only the env var NAME or the key file PATH, never the key)',
     needsKey: true,
     model: '',
     baseUrl: '',
@@ -84,11 +88,14 @@ function resolve(ctx, opts) {
   const model = get('model', meta.model);
   const baseUrl = get('base_url', meta.baseUrl);
   const keyEnv = get('key_env', '');
+  const keyFile = get('key_file', '');
   return {
     provider: provider,
     model: model,
     baseUrl: baseUrl,
     keyEnv: keyEnv,
+    // A PATH, never the key: the file is read at request time only.
+    keyFile: keyFile,
     needsKey: meta.needsKey,
     label: meta.label,
     cost: meta.cost,
@@ -100,9 +107,11 @@ function resolve(ctx, opts) {
   };
 }
 
-// Is the key present? Presence only — the value is never read into a return value.
+// Is the key present? Presence only — the value is never read into a return value. A key file is
+// opened and checked, never read.
 function hasKey(p, env) {
   if (!p.needsKey) return true;
+  if (p.keyFile) return keyfile.check(p.keyFile).ok;
   if (!p.keyEnv) return false;
   return !!(env || process.env)[p.keyEnv];
 }
@@ -119,12 +128,23 @@ function availability(ctx, opts) {
       reason: 'no-base-url',
       fix: 'keyflip llm set --base-url https://gateway.example.com/v1 (or --provider ollama for the local default)',
     };
+  if (p.needsKey && p.keyFile) {
+    const c = keyfile.check(p.keyFile);
+    if (!c.ok)
+      return {
+        ok: false,
+        provider: p,
+        reason: 'key-file-unusable',
+        fix: c.message + ' — fix the file, or `keyflip config unset llm.key_file`',
+      };
+    return { ok: true, provider: p };
+  }
   if (p.needsKey && !p.keyEnv)
     return {
       ok: false,
       provider: p,
       reason: 'no-key-env',
-      fix: 'keyflip llm set --key-env MY_KEY_NAME — keyflip stores the NAME, never the key',
+      fix: 'keyflip llm set --key-env MY_KEY_NAME or --key-file ~/path/to/0600-file — keyflip stores the NAME or PATH, never the key',
     };
   if (p.needsKey && !hasKey(p, opts && opts.env))
     return {
@@ -243,7 +263,21 @@ async function httpComplete(p, instruction, text, opts) {
     ? base
     : base + (p.provider === 'ollama' && /\/api$/.test(base) ? '/generate' : '/chat/completions');
   const headers = {};
-  if (p.needsKey && p.keyEnv) {
+  if (p.needsKey && p.keyFile) {
+    // Read now, for this request only: a file the owner rotated is picked up by the next call, and
+    // a file that stopped passing the checks refuses the call instead of falling back to another key.
+    try {
+      headers.authorization = 'Bearer ' + keyfile.read(p.keyFile);
+    } catch (e) {
+      return {
+        ok: false,
+        reason: 'key-file-unusable',
+        detail: String((e && e.message) || e).slice(0, 300),
+        provider: p.provider,
+        model: p.model,
+      };
+    }
+  } else if (p.needsKey && p.keyEnv) {
     const v = (opts.env || process.env)[p.keyEnv];
     if (v) headers.authorization = 'Bearer ' + v;
   }

@@ -126,7 +126,9 @@ test('switch changes the active account (via CLI, --force)', function () {
   assert.match(cur.stdout, /Claude Code: alice@example\.com/);
 });
 
-test('capture-app captures the desktop login for a named profile (macOS)', function (t) {
+// FAB-670: naming an existing CLI profile is not proof of who the app is signed in as. With an
+// unreadable token nothing confirms the account, so the desktop login is not written into the slot.
+test('add <cli-profile> --app is refused when the app login cannot be confirmed as that account (macOS)', function (t) {
   if (process.platform !== 'darwin') return t.skip('the desktop app store is macOS-only');
   const home = setupHome();
   run(home, ['add']); // -> profile "alice"
@@ -134,8 +136,9 @@ test('capture-app captures the desktop login for a named profile (macOS)', funct
   fs.mkdirSync(appCfgDir, { recursive: true });
   fs.writeFileSync(path.join(appCfgDir, 'config.json'), JSON.stringify({ 'oauth:tokenCacheV2': 'APP-TOKEN' }));
   const r = run(home, ['add', 'alice', '--app']);
-  assert.strictEqual(r.status, 0, r.stderr);
-  assert.ok(fs.existsSync(path.join(home, '.config', 'keyflip', 'app', 'alice.json')), 'app token saved');
+  assert.notStrictEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr + r.stdout, /cannot confirm that the desktop app is signed in to slot 'alice'/);
+  assert.strictEqual(fs.existsSync(path.join(home, '.config', 'keyflip', 'app', 'alice.json')), false, 'no app token');
 });
 
 test('capture-app works with NO CLI login — creates an app-only account (macOS)', function (t) {
@@ -294,7 +297,8 @@ test('switch to an already-active CLI account still flips a lagging desktop app 
     fs.writeFileSync(path.join(appCfgDir, 'Cookies'), 'sessionKey ' + token);
   }
   appSignedInAs('ALICE-APP', ALICE_ORG);
-  assert.strictEqual(run(home, ['add', 'alice', '--app']).status, 0); // alice's app login saved
+  // The fake token is unreadable, so nothing confirms alice: --as attaches on purpose (FAB-670).
+  assert.strictEqual(run(home, ['add', '--app', '--as', 'alice']).status, 0); // alice's app login saved
   appSignedInAs('YAHOO-APP', YAHOO_ORG);
   assert.strictEqual(run(home, ['add', 'yahoo', '--app']).status, 0); // ...then a manual app sign-in
 
@@ -318,7 +322,8 @@ test('list and doctor tell when the desktop app is signed out on disk (macOS)', 
   fs.mkdirSync(appCfgDir, { recursive: true });
   fs.writeFileSync(path.join(appCfgDir, 'config.json'), JSON.stringify({ 'oauth:tokenCacheV2': 'ALICE-APP' }));
   fs.writeFileSync(path.join(appCfgDir, 'Cookies'), 'sessionKey ALICE-APP');
-  assert.strictEqual(run(home, ['add', 'alice', '--app']).status, 0);
+  // The fake token is unreadable, so nothing confirms alice: --as attaches on purpose (FAB-670).
+  assert.strictEqual(run(home, ['add', '--app', '--as', 'alice']).status, 0);
 
   const jar = path.join(appCfgDir, 'Cookies');
   assert.doesNotMatch(run(home, ['list']).stdout, /signed out on disk/, 'while the cookie is there');
@@ -348,7 +353,8 @@ test('list and status call out a latched session_stale_relogin (macOS)', functio
   cfg['dxt:allowlistLastUpdated:' + ALICE_ORG] = '2026-07-05T00:00:00.000Z';
   fs.writeFileSync(path.join(appCfgDir, 'config.json'), JSON.stringify(cfg));
   fs.writeFileSync(path.join(appCfgDir, 'Cookies'), 'sessionKey ALICE-APP');
-  assert.strictEqual(run(home, ['add', 'alice', '--app']).status, 0);
+  // The fake token is unreadable, so nothing confirms alice: --as attaches on purpose (FAB-670).
+  assert.strictEqual(run(home, ['add', '--app', '--as', 'alice']).status, 0);
 
   // Fake the log so staleRelogin sees the refusal.
   const logDir = path.join(home, 'Library', 'Logs', 'Claude');
@@ -1482,4 +1488,49 @@ test('preserveOutgoingAppLogin still refreshes the one profile when the desktop 
   assert.deepStrictEqual(profiles.list(ctx.configDir), ['solo']);
   assert.deepStrictEqual(profileBytes(ctx, 'solo').meta, meta);
   assert.notDeepStrictEqual(profileBytes(ctx, 'solo').app, Buffer.from('{"marker":"solo-token"}'));
+});
+
+test('add --app refusal prints a recovery command runnable as printed (FAB-5218)', function (t) {
+  if (process.platform === 'win32') return t.skip('desktop v10 decrypt is not the Windows path');
+  const home = setupHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const configDir = path.join(home, '.config', 'keyflip');
+  const appDir = platformAppDir(home);
+  const ORG_LIVE = '33333333-0000-4000-8000-0000000000cc';
+  const ACCT = '55555555-0000-4000-8000-0000000000ee';
+
+  profiles.write(configDir, {
+    name: 'pat_lee',
+    email: 'pat_lee@example.com',
+    oauthAccount: {},
+    savedAt: '2020-01-01T00:00:00.000Z',
+  });
+  fs.mkdirSync(path.join(configDir, 'app'), { recursive: true });
+  fs.writeFileSync(path.join(configDir, 'app', 'pat_lee.json'), '{"marker":"pat_lee-saved"}');
+  fs.writeFileSync(path.join(configDir, 'app', 'pat_lee.cookies'), 'cookie-pat_lee');
+
+  fs.mkdirSync(path.join(appDir, 'claude-code-sessions', ACCT, ORG_LIVE), { recursive: true });
+  const lam = path.join(appDir, 'local-agent-mode-sessions', ACCT, ORG_LIVE);
+  fs.mkdirSync(lam, { recursive: true });
+  fs.writeFileSync(path.join(lam, 'x.json'), JSON.stringify({ oauthAccount: { emailAddress: 'pat_lee@example.com' } }));
+  const cfg = { 'oauth:tokenCacheV2': tokenBlob(JSON.stringify({ org: ORG_LIVE })) };
+  cfg['dxt:allowlistLastUpdated:' + ORG_LIVE] = '2026-12-01T23:20:00.000Z';
+  fs.writeFileSync(path.join(appDir, 'config.json'), JSON.stringify(cfg));
+  fs.writeFileSync(path.join(appDir, 'Cookies'), 'sessionKey LIVE');
+
+  const patBefore = profileBytes({ configDir: configDir }, 'pat_lee');
+  const env = { KEYFLIP_SAFE_STORAGE_PW: SAFE_PW };
+  const refused = run(home, ['add', 'pat_lee', '--app'], env);
+  assert.notStrictEqual(refused.status, 0);
+  const m = /`keyflip (add <new-name> --app)`/.exec(refused.stderr);
+  assert.ok(m, 'refusal must print the recovery command: ' + refused.stderr);
+
+  const argv = m[1].replace('<new-name>', 'acct_b').split(/\s+/);
+  const recovered = run(home, argv, env);
+  assert.strictEqual(recovered.status, 0, recovered.stderr);
+  assert.doesNotMatch(recovered.stdout, /pat_lee@example\.com/);
+  const saved = profiles.read(configDir, 'acct_b');
+  assert.ok(saved, 'acct_b profile was created');
+  assert.strictEqual(saved.email, '');
+  assertUntouched({ configDir: configDir }, 'pat_lee', patBefore);
 });

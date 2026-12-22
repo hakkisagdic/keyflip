@@ -78,16 +78,28 @@ function isClaudeRunning(p) {
 // Is the Claude DESKTOP APP (not the CLI) running? The app — unlike a Claude Code
 // CLI process — can rewrite the shared login after a switch, so callers use this to
 // warn about a desktop↔CLI tug-of-war. macOS only (the only managed desktop app).
+// The ps command behind the desktop-app question; its output is a count of matching processes.
+const DESKTOP_APP_PS = "ps -Axo command | grep -v grep | grep -Ec 'Claude\\.app/Contents/MacOS/Claude|Claude Helper'";
+
+// Three answers, never a guess: 'running', 'stopped' or 'unknown'. A timed-out call and stdout without
+// a whole number are 'unknown' — the app is NOT gone then. `timeoutMs`, when given, caps the call.
+function desktopAppProcessState(runner, timeoutMs) {
+  const callOpts = typeof timeoutMs === 'number' ? { timeoutMs: timeoutMs } : undefined;
+  const r = runner('sh', ['-c', DESKTOP_APP_PS], undefined, callOpts);
+  if (!r || r.timedOut) return 'unknown';
+  const out = String(r.stdout || '').trim();
+  if (!/^[0-9]+$/.test(out)) return 'unknown';
+  return parseInt(out, 10) > 0 ? 'running' : 'stopped';
+}
+
 function isDesktopAppRunning(p) {
   const t = testMode();
   if (t) return t === 'running' && !_testStopped;
   p = plat(p);
   if (p !== 'darwin') return false;
-  const r = run('sh', [
-    '-c',
-    "ps -Axo command | grep -v grep | grep -Ec 'Claude\\.app/Contents/MacOS/Claude|Claude Helper'",
-  ]);
-  return (parseInt((r.stdout || '0').trim(), 10) || 0) > 0;
+  // Still a boolean for every caller: only a seen zero means "not running"; a failed or unreadable
+  // check is treated as running, so no caller writes the app's live files on an unknown answer.
+  return desktopAppProcessState(run) !== 'stopped';
 }
 
 // The question desktop-app-only steps ask. On macOS it is isDesktopAppRunning (the app, not a CLI). Where
@@ -306,9 +318,16 @@ function sleepMs(ms) {
   });
 }
 
+// Time limits of the quit wait. Named so every one is testable through the injected runner.
+const NO_TIME_LEFT_MS = 200; // below this nothing is started; the call has no time left
+const QUIT_REQUEST_TIMEOUT_MS = 2000; // the first request with waitMs 0 or negative
+const PROCESS_CHECK_MAX_MS = 5000; // one process check may never take longer
+const PROCESS_CHECK_MIN_MS = 1000; // its floor, even when the wait itself is used up
+
 // opts (every one injectable; tests use them so no real app is ever touched):
-//   run(cmd, args) -> { code, stdout, stderr }   the osascript runner
+//   run(cmd, args, input, opts) -> { code, stdout, stderr, timedOut? }   the osascript runner
 //   isRunning()                                   is the Claude DESKTOP app still up
+//   now()                                         clock in ms (default performance.now, monotonic)
 //   sleep(ms), waitMs (total wait, default 20000), pollMs (500), graceMs (before the first look, 1500)
 //   appPath (quit this bundle by path), pids (only these processes' dialogs are Claude's own)
 async function quitClaude(p, opts) {
@@ -317,94 +336,248 @@ async function quitClaude(p, opts) {
   if (testMode() && !injected) {
     // KEYFLIP_TEST_CLAUDE_QUIT=timeout|needs-accessibility|foreign-dialog: the app refuses to close.
     const refuse = process.env.KEYFLIP_TEST_CLAUDE_QUIT;
-    if (refuse && refuse !== 'closed') return { result: refuse, message: 'Claude Desktop did not close (test).' };
+    if (refuse && refuse !== 'closed') {
+      return {
+        result: refuse,
+        message: 'Claude Desktop did not close (test).',
+        method: 'test',
+        exitCode: 1,
+        dialogInspected: false,
+        dialogDecision: 'not-inspected',
+      };
+    }
     _testStopped = true;
-    return { result: 'closed', message: 'Claude closed.' };
+    return {
+      result: 'closed',
+      message: 'Claude closed.',
+      method: 'test',
+      exitCode: 0,
+      dialogInspected: false,
+      dialogDecision: 'not-inspected',
+    };
   }
   p = plat(p);
   const runner = injected ? opts.run : run;
   if (p === 'win32') {
-    runner('taskkill', ['/IM', 'Claude.exe', '/F']);
-    return { result: 'closed', message: 'Claude closed.' };
+    const tk = runner('taskkill', ['/IM', 'Claude.exe', '/F']);
+    return {
+      result: 'closed',
+      message: 'Claude closed.',
+      method: 'taskkill',
+      exitCode: tk && typeof tk.code === 'number' ? tk.code : null,
+      dialogInspected: false,
+      dialogDecision: 'not-inspected',
+    };
   }
-  if (p !== 'darwin') return { result: 'unsupported', message: 'There is no managed Claude desktop app on this OS.' };
+  if (p !== 'darwin') {
+    return {
+      result: 'unsupported',
+      message: 'There is no managed Claude desktop app on this OS.',
+      method: 'unsupported',
+      exitCode: null,
+      dialogInspected: false,
+      dialogDecision: 'not-inspected',
+    };
+  }
+  const method = opts.appPath ? 'osascript-by-path' : 'osascript';
 
-  const up =
-    typeof opts.isRunning === 'function'
-      ? opts.isRunning
-      : function () {
-          return isDesktopAppRunning(p);
-        };
   const sleep = typeof opts.sleep === 'function' ? opts.sleep : sleepMs;
-  const waitMs = opts.waitMs !== undefined ? opts.waitMs : 20000;
-  const pollMs = Math.max(1, opts.pollMs !== undefined ? opts.pollMs : 500);
-  const graceMs = opts.graceMs !== undefined ? opts.graceMs : 1500;
+  const waitMs = typeof opts.waitMs === 'number' && Number.isFinite(opts.waitMs) ? Math.max(0, opts.waitMs) : 20000;
+  const pollMs = Math.max(1, typeof opts.pollMs === 'number' && Number.isFinite(opts.pollMs) ? opts.pollMs : 500);
+  const graceMs = typeof opts.graceMs === 'number' && Number.isFinite(opts.graceMs) ? Math.max(0, opts.graceMs) : 1500;
   // Only these processes count as "Claude's own" when several Claude processes run (handover).
   const pids = Array.isArray(opts.pids) && opts.pids.length ? opts.pids.map(Number) : null;
 
-  if (!up()) return { result: 'closed', message: 'Claude was not running.' };
+  // The default clock is monotonic: a changed system time can neither cut nor stretch the wait.
+  // `opts.now` still replaces it (tests inject a fake clock).
+  const hasNow = typeof opts.now === 'function';
+  const now = hasNow
+    ? opts.now
+    : function () {
+        return performance.now();
+      };
+  // The clock starts before the first process check, so a slow check counts against the wait. A check
+  // that outlives the wait is the one last check the whole call may take after it.
+  const started = now();
+  // The sleep sum is still a clock for callers that inject `sleep` without `now` (tests do): the wall
+  // clock cannot see a fake sleep. With the default clock it is only a lower bound.
+  let slept = 0;
+  const elapsed = function () {
+    const wall = Math.max(0, now() - started);
+    return hasNow ? wall : Math.max(wall, slept);
+  };
+  const remaining = function () {
+    return Math.max(0, waitMs - elapsed());
+  };
+  // The default check has three answers. An injected `opts.isRunning` keeps its boolean form: false is
+  // the only answer that means the app is gone.
+  const appState =
+    typeof opts.isRunning === 'function'
+      ? function () {
+          return opts.isRunning() ? 'running' : 'stopped';
+        }
+      : function () {
+          if (testMode()) return isDesktopAppRunning(p) ? 'running' : 'stopped';
+          // Ceil: spawnSync rejects a non-integer timeout, and the default clock is fractional.
+          const limit = Math.ceil(Math.min(PROCESS_CHECK_MAX_MS, Math.max(PROCESS_CHECK_MIN_MS, remaining())));
+          return desktopAppProcessState(runner, limit);
+        };
+  // One clock reading per call. With less than NO_TIME_LEFT_MS left nothing is started and the caller
+  // gets null, which means "no time left": no press, no permission problem, the loop ends.
+  const runOsa = function (lines, extra) {
+    const left = remaining();
+    if (left < NO_TIME_LEFT_MS) return null;
+    return runner('osascript', osaArgs(lines, extra), undefined, { timeoutMs: Math.max(1, Math.ceil(left)) });
+  };
   // By default the app is addressed by name. When another Claude (a keyflip clone) runs next to it, the
   // caller names the bundle by path instead, so the quit cannot land on the wrong instance.
   // The request is sent without waiting for the reply: while Claude shows its "still working" sheet the
   // quit event gets no answer until someone presses a button, so a plain `tell ... to quit` would block
   // this (synchronous) runner for the whole Apple-event timeout before a single dialog is read.
+  // The first request has a limit: what is left, or QUIT_REQUEST_TIMEOUT_MS when waitMs is 0 or
+  // negative (waitMs 0 still means one request and no waiting loop; QUIT_REQUEST_TIMEOUT_MS is only for
+  // that case). With waitMs > 0 the request obeys the same NO_TIME_LEFT_MS guard as runOsa, whether the
+  // first check said running or unknown: a request started with less time left is only killed unread.
+  // When no request can be sent, nothing else would help — the app cannot close without one — so the
+  // call ends here instead of sleeping and running another process check after the wait.
+  let state = appState();
+  if (state === 'stopped') {
+    return {
+      result: 'closed',
+      message: 'Claude was not running.',
+      method: method,
+      exitCode: null,
+      dialogInspected: false,
+      dialogDecision: 'not-inspected',
+    };
+  }
+  let firstLimit = null;
+  if (waitMs <= 0) {
+    firstLimit = QUIT_REQUEST_TIMEOUT_MS;
+  } else {
+    const left = remaining();
+    if (left >= NO_TIME_LEFT_MS) firstLimit = Math.ceil(left);
+  }
+  if (firstLimit === null) {
+    return {
+      result: 'timeout',
+      message:
+        'Less than ' +
+        NO_TIME_LEFT_MS +
+        ' ms of the quit wait were left after the first process check, so Claude was not asked to quit and nothing was changed. Run the command again.',
+      method: method,
+      exitCode: null,
+      dialogInspected: false,
+      dialogDecision: 'not-inspected',
+    };
+  }
   const asked = opts.appPath
-    ? runner('osascript', osaArgs(QUIT_REQUEST_BY_PATH, [String(opts.appPath)]))
-    : runner('osascript', osaArgs(QUIT_REQUEST));
+    ? runner('osascript', osaArgs(QUIT_REQUEST_BY_PATH, [String(opts.appPath)]), undefined, {
+        timeoutMs: firstLimit,
+      })
+    : runner('osascript', osaArgs(QUIT_REQUEST), undefined, { timeoutMs: firstLimit });
+  let exitCode = asked && typeof asked.code === 'number' ? asked.code : null;
   if (asked && asked.code !== 0 && permissionProblem(asked) === 'automation') {
-    return { result: 'needs-accessibility', permission: 'automation', message: AUTOMATION_MESSAGE };
+    return {
+      result: 'needs-accessibility',
+      permission: 'automation',
+      message: AUTOMATION_MESSAGE,
+      method: method,
+      exitCode: exitCode,
+      dialogInspected: false,
+      dialogDecision: 'permission:automation',
+    };
   }
 
-  let waited = 0;
   let pressed = null;
   let presses = 0;
   let foreign = [];
   let unmatched = [];
-  while (waited < waitMs) {
-    if (!up()) return { result: 'closed', message: 'Claude closed.', pressed: pressed || undefined };
-    if (waited >= graceMs) {
-      const r = runner('osascript', osaArgs(INSPECT_SCRIPT));
-      const problem = r && r.code !== 0 ? permissionProblem(r) : null;
+  let dialogInspected = false;
+  let dialogDecision = 'not-inspected';
+  // Only "stopped" means the app is gone. An unknown answer counts as still running: the loop goes on
+  // and the call ends as timeout, never closed.
+  while (true) {
+    if (state === 'stopped') {
+      return {
+        result: 'closed',
+        message: 'Claude closed.',
+        pressed: pressed || undefined,
+        method: method,
+        exitCode: exitCode,
+        dialogInspected: dialogInspected,
+        dialogDecision: dialogDecision,
+      };
+    }
+    if (elapsed() >= waitMs) break;
+    if (elapsed() >= graceMs) {
+      const r = runOsa(INSPECT_SCRIPT);
+      if (r === null) break;
+      dialogInspected = true;
+      const problem = r.code !== 0 ? permissionProblem(r) : null;
       if (problem) {
         return {
           result: 'needs-accessibility',
           permission: problem,
           message: problem === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
+          method: method,
+          exitCode: typeof r.code === 'number' ? r.code : exitCode,
+          dialogInspected: true,
+          dialogDecision: 'permission:' + problem,
         };
       }
-      const rows = parseDialogRows(r && r.stdout);
-      const own = rows.filter(function (x) {
-        return x.own && (!pids || pids.indexOf(x.pid) !== -1);
-      });
-      foreign = rows.filter(function (x) {
-        return !(x.own && (!pids || pids.indexOf(x.pid) !== -1));
-      });
-      unmatched = [];
-      let target = null;
-      for (let i = 0; i < own.length && !target; i++) {
-        const title = own[i].textFields === 0 ? matchQuitButton(own[i].buttons) : null;
-        if (title) target = { row: own[i], title: title };
-        else unmatched.push(own[i]);
-      }
-      if (target && presses < 3) {
-        const pressArgs = [String(target.row.window), target.row.kind, target.title, String(target.row.pid)];
-        const pr = runner('osascript', osaArgs(PRESS_SCRIPT, pressArgs));
-        const pp = pr && pr.code !== 0 ? permissionProblem(pr) : null;
-        if (pp) {
-          return {
-            result: 'needs-accessibility',
-            permission: pp,
-            message: pp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
-          };
+      if (r.code === 0 && !r.timedOut) {
+        const rows = parseDialogRows(r.stdout);
+        const own = rows.filter(function (x) {
+          return x.own && (!pids || pids.indexOf(x.pid) !== -1);
+        });
+        foreign = rows.filter(function (x) {
+          return !(x.own && (!pids || pids.indexOf(x.pid) !== -1));
+        });
+        unmatched = [];
+        let target = null;
+        for (let i = 0; i < own.length && !target; i++) {
+          const title = own[i].textFields === 0 ? matchQuitButton(own[i].buttons) : null;
+          if (title) target = { row: own[i], title: title };
+          else unmatched.push(own[i]);
         }
-        presses++;
-        if (!pr || pr.code === 0) pressed = target.title;
+        if (target && presses < 3) {
+          const pressArgs = [String(target.row.window), target.row.kind, target.title, String(target.row.pid)];
+          const pr = runOsa(PRESS_SCRIPT, pressArgs);
+          if (pr === null) break;
+          const pp = pr.code !== 0 ? permissionProblem(pr) : null;
+          if (pp) {
+            return {
+              result: 'needs-accessibility',
+              permission: pp,
+              message: pp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
+              method: method,
+              exitCode: typeof pr.code === 'number' ? pr.code : exitCode,
+              dialogInspected: true,
+              dialogDecision: 'permission:' + pp,
+            };
+          }
+          presses++;
+          if (pr.code === 0 && !pr.timedOut) {
+            pressed = target.title;
+            dialogDecision = 'pressed:' + pressed;
+          }
+        } else if (foreign.length && !pressed && !unmatched.length) {
+          dialogDecision = 'foreign-dialog';
+        } else if (unmatched.length && !pressed) {
+          dialogDecision = 'unmatched-buttons';
+        } else if (!pressed) {
+          dialogDecision = 'no-dialog';
+        }
       }
     }
-    await sleep(pollMs);
-    waited += pollMs;
+    const left = remaining();
+    if (left <= 0) break;
+    const step = Math.min(pollMs, left);
+    await sleep(step);
+    slept += step;
+    state = appState();
   }
-  if (!up()) return { result: 'closed', message: 'Claude closed.', pressed: pressed || undefined };
 
   if (foreign.length && !pressed && !unmatched.length) {
     const names = foreign
@@ -423,6 +596,10 @@ async function quitClaude(p, opts) {
         ') is on screen. keyflip never presses buttons of other apps. Answer that dialog, then run the command ' +
         'again. Nothing was changed.',
       foreign: names,
+      method: method,
+      exitCode: exitCode,
+      dialogInspected: dialogInspected,
+      dialogDecision: 'foreign-dialog',
     };
   }
   const why = unmatched.length
@@ -442,6 +619,10 @@ async function quitClaude(p, opts) {
       ' s, so nothing was changed. Quit it with Cmd+Q and run the command again.' +
       why,
     pressed: pressed || undefined,
+    method: method,
+    exitCode: exitCode,
+    dialogInspected: dialogInspected,
+    dialogDecision: dialogInspected ? dialogDecision : 'not-inspected',
   };
 }
 

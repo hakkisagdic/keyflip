@@ -1,4 +1,4 @@
-// Auto-stopping idle owner-gone runner jobs (FAB-3844).
+// Auto-stopping idle owner-gone runner jobs (FAB-3844; log-tick and stalled-log cases FAB-3892).
 // All checks use temp config dirs and injected deps (nowMs, ps/run, fs, pidAlive, groupAlive, kill, notifySend);
 // zero real processes are started or signalled.
 import { test } from 'node:test';
@@ -680,4 +680,124 @@ test('CLI run list shows idle-stop-at=<HH:MM>, run status and --json include orp
   await runnercli.runCli(ctx, ['status', jIdle.id], statusJson.io);
   assert.strictEqual(statusJson.out.json.job.orphanIdleSince, idleSince);
   assert.strictEqual(statusJson.out.json.job.orphanStopAt, stopAt);
+});
+
+test('FAB-3892 waiting: owner-gone job whose log gets a line every 10 min is not stopped for 3 h', async function () {
+  const ctx = makeCtx();
+  const M = 60 * 1000;
+  const tStart = Date.UTC(2026, 11, 11, 10, 0, 0);
+  const iso = (ms) => new Date(ms).toISOString();
+  let nowMs = tStart;
+  const log = path.join(ctx.configDir, 'runner', 'logs', 'wait.log');
+
+  const job = fakeJob(ctx, {
+    owner: 'script:drive-job',
+    pid: 53001,
+    pgid: 53001,
+    log,
+    startedAtMs: tStart,
+    startedAt: iso(tStart),
+    flags: { 'owner-gone': iso(tStart + 5 * M) },
+  });
+
+  const logs = { [log]: { size: 80, mtimeMs: tStart } };
+  const kills = [];
+  const deps = {
+    nowMs: () => nowMs,
+    fs: makeLogStatFs(logs),
+    ps: makeDynamicPs([job], () => nowMs, () => '  53001  53001  0:00.40\n'),
+    pidAlive: () => true,
+    groupAlive: () => true,
+    kill: (t, s) => kills.push([t, s]),
+    notifySend: async () => ({ sent: true }),
+  };
+
+  const state = { lastChecked: {}, lastOwnerEtime: {} };
+
+  for (let m = 0; m <= 180; m++) {
+    nowMs = tStart + m * M;
+    if (m > 0 && m % 10 === 0) {
+      logs[log].size += 60;
+      logs[log].mtimeMs = nowMs;
+    }
+    await runner.checkFlags(ctx, state, { deps: deps });
+    const rec = runner.readJob(ctx, job.id);
+    assert.strictEqual(rec.state, 'running', 'minute ' + m);
+    assert.ok(!rec.orphanStopAt, 'minute ' + m);
+  }
+
+  assert.deepStrictEqual(kills, [], 'no kill was sent');
+  assert.strictEqual(ledger.query(ctx, { job: job.id, kind: 'job.orphan-idle' }).length, 0);
+  assert.strictEqual(ledger.query(ctx, { job: job.id, kind: 'job.orphan-busy' }).length, 1);
+});
+
+test('FAB-3892 stalled: owner-gone job whose log stops changing is scheduled 120 min after its last line and stopped after grace', async function () {
+  const ctx = makeCtx();
+  const M = 60 * 1000;
+  const tStart = Date.UTC(2026, 11, 11, 10, 0, 0);
+  const iso = (ms) => new Date(ms).toISOString();
+  let nowMs = tStart;
+  const log = path.join(ctx.configDir, 'runner', 'logs', 'stall.log');
+
+  const job = fakeJob(ctx, {
+    owner: 'script:drive-job',
+    pid: 53002,
+    pgid: 53002,
+    log,
+    startedAtMs: tStart,
+    startedAt: iso(tStart),
+    flags: { 'owner-gone': iso(tStart + 5 * M) },
+  });
+
+  const logs = { [log]: { size: 80, mtimeMs: tStart } };
+  let alive = true;
+  const kills = [];
+  const notifies = [];
+  const k = slow();
+  const deps = {
+    nowMs: () => nowMs,
+    fs: makeLogStatFs(logs),
+    ps: makeDynamicPs([job], () => nowMs, () => '  53002  53002  0:00.40\n'),
+    pidAlive: () => alive,
+    groupAlive: () => alive,
+    kill: (t, s) => {
+      kills.push([t, s]);
+      if (t === -53002 && s === 'SIGTERM') alive = false;
+    },
+    graceMs: 10 * k,
+    notifySend: async (_c, ev, payload) => {
+      notifies.push({ ev: ev, payload: payload });
+      return { sent: true };
+    },
+  };
+
+  const state = { lastChecked: {}, lastOwnerEtime: {} };
+  let firstScheduledMinute = null;
+
+  for (let m = 0; m <= 170; m++) {
+    nowMs = tStart + m * M;
+    if (m > 0 && m <= 30 && m % 10 === 0) {
+      logs[log].size += 60;
+      logs[log].mtimeMs = nowMs;
+    }
+    await runner.checkFlags(ctx, state, { deps: deps });
+    const rec = runner.readJob(ctx, job.id);
+    if (rec.orphanStopAt && firstScheduledMinute === null) firstScheduledMinute = m;
+    if (rec.state !== 'running') {
+      assert.strictEqual(m, 160, 'group gets SIGTERM at the stop time (minute 160)');
+      break;
+    }
+    if (m === 149) assert.ok(!rec.orphanStopAt, 'not scheduled at minute 149');
+  }
+
+  assert.strictEqual(firstScheduledMinute, 150, 'scheduled 120 min after the last log line (minute 30)');
+  const after = runner.readJob(ctx, job.id);
+  assert.strictEqual(after.orphanStopAt, iso(tStart + 160 * M));
+  assert.deepStrictEqual(kills[0], [-53002, 'SIGTERM']);
+  assert.strictEqual(after.state, 'exited');
+  assert.strictEqual(after.stopReason, 'orphan-idle');
+  const kinds = ledger.query(ctx, { job: job.id }).map((e) => e.kind);
+  assert.strictEqual(kinds.filter((x) => x === 'job.orphan-idle').length, 1);
+  assert.strictEqual(kinds.filter((x) => x === 'job.orphan-stop').length, 1);
+  assert.ok(kinds.indexOf('job.orphan-idle') < kinds.indexOf('job.orphan-stop'));
 });

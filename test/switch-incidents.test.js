@@ -23,6 +23,7 @@ import * as logmod from '../src/log.js';
 import { consolidate } from '../src/appsessions.js';
 import * as cli from '../src/cli.js';
 import * as profiles from '../src/profiles.js';
+import * as history from '../src/history.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 
@@ -510,4 +511,322 @@ test('add --app with a token that carries only the org: a copied store email nev
   assert.strictEqual(named.ok, false);
   assert.strictEqual(named.slotMismatch, true);
   assert.strictEqual(fs.readFileSync(path.join(configDir, 'app', 'pat_lee.json'), 'utf8'), '{"marker":"saved"}');
+});
+
+// ---- FAB-670: add --app never fills a slot only a copied store email points to -------------------------
+//
+// Every fixture below makes `weakEmail` (src/cli.js, captureApp) true:
+//   weakEmail = det.emailSource !== 'token' && !uuidHit
+// The token holds only the org (no email, so the email comes from the store scan: emailSource 'store'),
+// and no saved slot holds an account uuid the token carries (so there is no uuidHit).
+const FAB670_ORG_LIVE = '33333333-0000-4000-8000-0000000000cc';
+const FAB670_ORG_OTHER = '44444444-0000-4000-8000-0000000000dd';
+const FAB670_ACCT = '55555555-0000-4000-8000-0000000000ee';
+const SAVED_MARKER = '{"marker":"saved"}';
+
+// A fresh temp home: the app is signed in to FAB670_ORG_LIVE with a token that carries no email; a store
+// record keyflip's sharing copied into it carries pat_lee@example.com; slot pat_lee holds that email with
+// `savedOauthAccount` and (unless opts.noAppFile) a desktop login app/pat_lee.json. `extraSlots` are more
+// saved profiles. opts.badToken writes an undecryptable token, so detectAppAccount returns a truthy reason.
+function appFixture(t, savedOauthAccount, extraSlots, opts) {
+  const o = opts || {};
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-fab670-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const appDataDir = path.join(home, 'ClaudeApp');
+  const configDir = path.join(home, 'keyflip');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.mkdirSync(appDataDir, { recursive: true });
+  const token = o.badToken ? 'not-a-v10-blob' : tokenBlob(JSON.stringify(o.tokenPayload || { org: FAB670_ORG_LIVE }));
+  const cfg = { 'oauth:tokenCacheV2': token };
+  cfg['dxt:allowlistLastUpdated:' + FAB670_ORG_LIVE] = '2026-12-01T23:20:00.000Z';
+  fs.writeFileSync(path.join(appDataDir, 'config.json'), JSON.stringify(cfg));
+  fs.writeFileSync(path.join(appDataDir, 'Cookies'), 'sessionKey LIVE');
+  const lam = path.join(appDataDir, 'local-agent-mode-sessions', FAB670_ACCT, FAB670_ORG_LIVE);
+  fs.mkdirSync(lam, { recursive: true });
+  fs.writeFileSync(path.join(lam, 'x.json'), JSON.stringify({ oauthAccount: { emailAddress: 'pat_lee@example.com' } }));
+  fs.mkdirSync(path.join(appDataDir, 'claude-code-sessions', FAB670_ACCT, FAB670_ORG_LIVE), { recursive: true });
+  profiles.write(configDir, {
+    name: 'pat_lee',
+    email: 'pat_lee@example.com',
+    oauthAccount: savedOauthAccount,
+    savedAt: '2020-01-01T00:00:00.000Z',
+  });
+  (extraSlots || []).forEach((s) =>
+    profiles.write(configDir, Object.assign({ savedAt: '2020-01-01T00:00:00.000Z' }, s)),
+  );
+  fs.mkdirSync(path.join(configDir, 'app'), { recursive: true });
+  const savedPath = path.join(configDir, 'app', 'pat_lee.json');
+  if (!o.noAppFile) fs.writeFileSync(savedPath, SAVED_MARKER);
+  const ctx = {
+    home: home,
+    platform: 'darwin',
+    appDataDir: appDataDir,
+    configDir: configDir,
+    safeStoragePassword: SAFE_PW,
+    now: () => '2026-01-01T00:00:00.000Z',
+  };
+  return { ctx, configDir, savedPath };
+}
+
+function assertUnconfirmedRefusal(r) {
+  assert.strictEqual(r.ok, false, JSON.stringify(r));
+  assert.strictEqual(r.slotMismatch, true);
+  assert.notStrictEqual(r.dryRun, true, 'a dry run refuses the same way, it does not plan a write');
+  assert.match(r.reason, /cannot confirm .*slot 'pat_lee'/);
+  assert.doesNotMatch(r.reason, /--as/);
+}
+
+test('appSlotConfirmed: account uuid, then a confirmed organization, then the token email; nothing else', function () {
+  const U = '66666666-0000-4000-8000-0000000000ff';
+  // Empty or missing det.org with det.reason null (the real store cannot produce it, appauth.js).
+  assert.strictEqual(
+    cli.appSlotConfirmed({ det: { org: null, reason: null }, storedOrg: null, storedEmail: 'pat_lee@example.com' }),
+    false,
+  );
+  assert.strictEqual(cli.appSlotConfirmed({ det: { org: '', reason: null }, storedOrg: '', storedEmail: '' }), false);
+  assert.strictEqual(cli.appSlotConfirmed({ det: { org: 'O', reason: null }, storedOrg: 'O' }), true);
+  // A store-scanned email is never a confirmation; the token's own email is.
+  assert.strictEqual(
+    cli.appSlotConfirmed({
+      det: { org: 'O', reason: null, email: 'pat_lee@example.com', emailSource: 'store' },
+      storedEmail: 'pat_lee@example.com',
+    }),
+    false,
+  );
+  assert.strictEqual(
+    cli.appSlotConfirmed({
+      det: { org: 'O', reason: null, email: 'Pat_Lee@Example.com', emailSource: 'token' },
+      storedEmail: 'pat_lee@example.com',
+    }),
+    true,
+  );
+  // The token's account uuid decides even when the org differs.
+  assert.strictEqual(
+    cli.appSlotConfirmed({ det: { org: 'O2', reason: null, tokenUuids: [U] }, storedUuid: U, storedOrg: 'O1' }),
+    true,
+  );
+  assert.strictEqual(
+    cli.appSlotConfirmed({ det: { org: 'O2', reason: null, account: U, accountSource: 'token' }, storedUuid: U }),
+    true,
+  );
+  // A uuid from the store scan is not the token's.
+  assert.strictEqual(
+    cli.appSlotConfirmed({ det: { org: 'O2', reason: null, account: U, accountSource: 'store' }, storedUuid: U }),
+    false,
+  );
+  // With a truthy reason the org is the allowlist guess of the config-only fallback: it confirms nothing.
+  assert.strictEqual(cli.appSlotConfirmed({ det: { org: 'O', reason: 'decrypt-failed' }, storedOrg: 'O' }), false);
+  assert.strictEqual(cli.appSlotConfirmed({}), false);
+});
+
+test('add --app with a token without email never fills a slot that has no organization of its own', function (t) {
+  // Case 1: the slot stores no account data at all.
+  let f = appFixture(t, {});
+  assertUnconfirmedRefusal(cli.captureApp(f.ctx, null));
+  assertUnconfirmedRefusal(cli.captureApp(f.ctx, 'pat_lee'));
+  assertUnconfirmedRefusal(cli.captureApp(f.ctx, null, { dryRun: true }));
+  assert.strictEqual(fs.readFileSync(f.savedPath, 'utf8'), SAVED_MARKER);
+
+  // Case 2: the slot stores only an account uuid the token does not carry.
+  f = appFixture(t, { accountUuid: '66666666-0000-4000-8000-0000000000ff' });
+  assertUnconfirmedRefusal(cli.captureApp(f.ctx, null));
+  assertUnconfirmedRefusal(cli.captureApp(f.ctx, 'pat_lee'));
+  assert.strictEqual(fs.readFileSync(f.savedPath, 'utf8'), SAVED_MARKER);
+
+  // Case 3 (empty email): another slot on another org holds the same email, so the otherOrg rule empties it.
+  f = appFixture(t, {}, [
+    { name: 'pat_lee_work', email: 'pat_lee@example.com', oauthAccount: { organizationUuid: FAB670_ORG_OTHER } },
+  ]);
+  assertUnconfirmedRefusal(cli.captureApp(f.ctx, 'pat_lee'));
+  assert.strictEqual(fs.readFileSync(f.savedPath, 'utf8'), SAVED_MARKER);
+
+  // Case 4 (override): --as is the deliberate overwrite.
+  f = appFixture(t, {});
+  const forced = cli.captureApp(f.ctx, null, { as: 'pat_lee' });
+  assert.strictEqual(forced.ok, true, forced.reason);
+  assert.strictEqual(forced.name, 'pat_lee');
+  assert.notStrictEqual(fs.readFileSync(f.savedPath, 'utf8'), SAVED_MARKER);
+
+  // Case 5 (still allowed): the slot stores the live organization.
+  f = appFixture(t, { organizationUuid: FAB670_ORG_LIVE });
+  const ok = cli.captureApp(f.ctx, null);
+  assert.strictEqual(ok.ok, true, ok.reason);
+  assert.strictEqual(ok.name, 'pat_lee');
+  assert.notStrictEqual(fs.readFileSync(f.savedPath, 'utf8'), SAVED_MARKER);
+});
+
+test('add --app with an unconfirmed token (det.reason set) never fills an existing slot', function (t) {
+  // The slot already has a desktop login: refused, the file byte-identical.
+  let f = appFixture(t, {}, [], { badToken: true });
+  const before = fs.readFileSync(f.savedPath);
+  assertUnconfirmedRefusal(cli.captureApp(f.ctx, 'pat_lee'));
+  assertUnconfirmedRefusal(cli.captureApp(f.ctx, 'pat_lee', { dryRun: true }));
+  assert.deepStrictEqual(fs.readFileSync(f.savedPath), before);
+
+  // A CLI-only slot (no desktop login yet): refused, no app file written.
+  f = appFixture(t, {}, [], { badToken: true, noAppFile: true });
+  assertUnconfirmedRefusal(cli.captureApp(f.ctx, 'pat_lee'));
+  assert.strictEqual(fs.existsSync(f.savedPath), false, 'no desktop login written into the slot');
+
+  // A guessed org equal to the slot's does not confirm either.
+  f = appFixture(t, { organizationUuid: FAB670_ORG_LIVE }, [], { badToken: true });
+  assertUnconfirmedRefusal(cli.captureApp(f.ctx, 'pat_lee'));
+  assert.strictEqual(fs.readFileSync(f.savedPath, 'utf8'), SAVED_MARKER);
+
+  // The same token into a new name the person gives: saved, with an empty email.
+  f = appFixture(t, {}, [], { badToken: true });
+  const r = cli.captureApp(f.ctx, 'acct_new');
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.strictEqual(r.name, 'acct_new');
+  assert.strictEqual(r.email, null);
+  assert.strictEqual(profiles.read(f.configDir, 'acct_new').email, '');
+  assert.strictEqual(fs.readFileSync(f.savedPath, 'utf8'), SAVED_MARKER);
+});
+
+test("add --app into a new slot never copies another slot's email onto it", function (t) {
+  let f = appFixture(t, {});
+  const metaPath = path.join(f.configDir, 'pat_lee.json');
+  const metaBefore = fs.readFileSync(metaPath);
+  const appBefore = fs.readFileSync(f.savedPath);
+  const r = cli.captureApp(f.ctx, 'acct_b');
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.strictEqual(r.name, 'acct_b');
+  assert.strictEqual(r.email, null);
+  const saved = profiles.read(f.configDir, 'acct_b');
+  assert.strictEqual(saved.email, '');
+  assert.ok(!(saved.oauthAccount && saved.oauthAccount.emailAddress), 'no copied email in oauthAccount either');
+  assert.deepStrictEqual(fs.readFileSync(metaPath), metaBefore);
+  assert.deepStrictEqual(fs.readFileSync(f.savedPath), appBefore);
+
+  f = appFixture(t, {});
+  const plan = cli.captureApp(f.ctx, 'acct_b', { dryRun: true });
+  assert.strictEqual(plan.dryRun, true);
+  assert.strictEqual(plan.existed, false);
+  assert.strictEqual(plan.email, null);
+  assert.strictEqual(fs.existsSync(path.join(f.configDir, 'acct_b.json')), false, 'the dry run wrote no profile');
+  assert.strictEqual(fs.existsSync(path.join(f.configDir, 'app', 'acct_b.json')), false, 'nor an app capture');
+});
+
+test('add --app --as records that the identity check was skipped; its dry run records nothing', function (t) {
+  const f = appFixture(t, {});
+  const plan = cli.captureApp(f.ctx, null, { as: 'pat_lee', dryRun: true });
+  assert.strictEqual(plan.dryRun, true);
+  assert.deepStrictEqual(history.readEvents(f.ctx), [], 'a dry run writes no event');
+  const r = cli.captureApp(f.ctx, null, { as: 'pat_lee' });
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.deepStrictEqual(history.readEvents(f.ctx), [
+    {
+      at: '2026-01-01T00:00:00.000Z',
+      kind: 'identity-check-skipped',
+      account: 'pat_lee',
+      surface: 'app',
+      reason: 'add --app --as: the identity check was skipped on purpose',
+    },
+  ]);
+});
+
+// ---- FAB-5218: automatic mode and repeated add <name> --app never keep or print a copied store email ----
+
+test('add --app in automatic mode never prints or keeps a copied store email', function (t) {
+  // (a) autoName path: two saved slots share pat_lee@example.com under other names, so auto-mode creates a new slot.
+  let f = appFixture(t, {}, [
+    { name: 'slot_a', email: 'pat_lee@example.com', oauthAccount: {} },
+    { name: 'slot_b', email: 'pat_lee@example.com', oauthAccount: {} },
+  ]);
+  fs.rmSync(path.join(f.configDir, 'pat_lee.json'));
+  fs.rmSync(f.savedPath);
+  const slotAMeta = fs.readFileSync(path.join(f.configDir, 'slot_a.json'));
+  const slotBMeta = fs.readFileSync(path.join(f.configDir, 'slot_b.json'));
+  const autoNew = cli.captureApp(f.ctx, null);
+  assert.strictEqual(autoNew.ok, true, autoNew.reason);
+  assert.notStrictEqual(autoNew.name, 'slot_a');
+  assert.notStrictEqual(autoNew.name, 'slot_b');
+  assert.strictEqual(autoNew.email, null);
+  const savedNew = profiles.read(f.configDir, autoNew.name);
+  assert.strictEqual(savedNew.email, '');
+  assert.ok(!(savedNew.oauthAccount && savedNew.oauthAccount.emailAddress), 'no copied email in oauthAccount');
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'slot_a.json')), slotAMeta);
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'slot_b.json')), slotBMeta);
+
+  // (b) uuidHit path: token carries the account uuid of an emailless slot while store holds a copied email.
+  f = appFixture(
+    t,
+    {},
+    [
+      {
+        name: 'acct_b',
+        email: '',
+        oauthAccount: { accountUuid: FAB670_ACCT, organizationUuid: FAB670_ORG_LIVE },
+      },
+    ],
+    { tokenPayload: { account: { uuid: FAB670_ACCT }, org: FAB670_ORG_LIVE } },
+  );
+  const uuidPatMeta = fs.readFileSync(path.join(f.configDir, 'pat_lee.json'));
+  const uuidPatApp = fs.readFileSync(f.savedPath);
+  const plan = cli.captureApp(f.ctx, null, { dryRun: true });
+  assert.strictEqual(plan.ok, true, plan.reason);
+  assert.strictEqual(plan.dryRun, true);
+  assert.strictEqual(plan.name, 'acct_b');
+  assert.strictEqual(plan.email, null);
+
+  const r = cli.captureApp(f.ctx, null);
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.strictEqual(r.name, 'acct_b');
+  assert.strictEqual(r.email, null);
+  const savedB = profiles.read(f.configDir, 'acct_b');
+  assert.strictEqual(savedB.email, '');
+  assert.ok(!(savedB.oauthAccount && savedB.oauthAccount.emailAddress), 'emailless slot stays emailless');
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'pat_lee.json')), uuidPatMeta);
+  assert.deepStrictEqual(fs.readFileSync(f.savedPath), uuidPatApp);
+});
+
+test('add <name> --app run twice stays safe and never leaks a copied store email', function (t) {
+  // Confirmed org token: first run creates acct_b, second run refreshes in place without leaking pat_lee's email.
+  let f = appFixture(t, {});
+  const metaPath = path.join(f.configDir, 'pat_lee.json');
+  const metaBefore = fs.readFileSync(metaPath);
+  const appBefore = fs.readFileSync(f.savedPath);
+
+  const r1 = cli.captureApp(f.ctx, 'acct_b');
+  assert.strictEqual(r1.ok, true, r1.reason);
+  assert.strictEqual(r1.name, 'acct_b');
+  assert.strictEqual(r1.email, null);
+
+  const plan = cli.captureApp(f.ctx, 'acct_b', { dryRun: true });
+  assert.strictEqual(plan.ok, true, plan.reason);
+  assert.strictEqual(plan.dryRun, true);
+  assert.strictEqual(plan.existed, true);
+  assert.strictEqual(plan.name, 'acct_b');
+  assert.strictEqual(plan.email, null);
+
+  const r2 = cli.captureApp(f.ctx, 'acct_b');
+  assert.strictEqual(r2.ok, true, r2.reason);
+  assert.strictEqual(r2.name, 'acct_b');
+  assert.strictEqual(r2.email, null);
+  assert.deepStrictEqual(profiles.list(f.configDir).sort(), ['acct_b', 'pat_lee']);
+  const savedB = profiles.read(f.configDir, 'acct_b');
+  assert.strictEqual(savedB.email, '');
+  assert.ok(!(savedB.oauthAccount && savedB.oauthAccount.emailAddress));
+  assert.deepStrictEqual(fs.readFileSync(metaPath), metaBefore);
+  assert.deepStrictEqual(fs.readFileSync(f.savedPath), appBefore);
+
+  // Unconfirmed token (badToken): second run refuses cleanly without overwriting or creating a second slot.
+  f = appFixture(t, {}, [], { badToken: true });
+  const b1 = cli.captureApp(f.ctx, 'acct_new');
+  assert.strictEqual(b1.ok, true, b1.reason);
+  assert.strictEqual(b1.email, null);
+  const newMetaBefore = fs.readFileSync(path.join(f.configDir, 'acct_new.json'));
+  const newAppBefore = fs.readFileSync(path.join(f.configDir, 'app', 'acct_new.json'));
+  const patMetaBefore = fs.readFileSync(path.join(f.configDir, 'pat_lee.json'));
+  const patAppBefore = fs.readFileSync(f.savedPath);
+
+  const b2 = cli.captureApp(f.ctx, 'acct_new');
+  assert.strictEqual(b2.ok, false);
+  assert.strictEqual(b2.slotMismatch, true);
+  assert.match(b2.reason, /cannot confirm .*slot 'acct_new'/);
+  assert.deepStrictEqual(profiles.list(f.configDir).sort(), ['acct_new', 'pat_lee']);
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'acct_new.json')), newMetaBefore);
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'app', 'acct_new.json')), newAppBefore);
+  assert.deepStrictEqual(fs.readFileSync(path.join(f.configDir, 'pat_lee.json')), patMetaBefore);
+  assert.deepStrictEqual(fs.readFileSync(f.savedPath), patAppBefore);
 });

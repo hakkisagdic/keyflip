@@ -28,6 +28,7 @@ import * as _convaccounts from './convaccounts.js';
 import * as _bm25 from './bm25.js';
 import * as _embed from './embed.js';
 import * as _secretscan from './secretscan.js';
+import * as _leakclass from './leakclass.js';
 import * as _pii from './pii.js';
 import * as _convmask from './convmask.js';
 import * as _fsutil from './fsutil.js';
@@ -39,6 +40,9 @@ import * as _convscrub from './convscrub.js';
 import * as _convraw from './convraw.js';
 import * as _gzlines from './gzlines.js';
 import * as _ledger from './ledger.js';
+import * as _convbits from './convbits.js';
+import * as _imagevec from './convimagevec.js';
+import * as _lockfile from './lockfile.js';
 import { pidAlive } from './pid.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -81,6 +85,8 @@ const EMBED_RATE_MAX_BYTES = 64 * 1024;
 const SAME_SPACE_MEDIAN_MIN = 0.9999;
 const SAME_SPACE_MIN_COSINE = 0.995;
 const SAME_SPACE_SAMPLE_MAX = 16;
+const PARTIAL_CHECKPOINT_BATCHES = 25;
+const PARTIAL_CHECKPOINT_MS = 120 * 1000;
 const SHARD_MAX = 16;
 const DEFAULT_QWEN_QUERY_INSTRUCTION =
   'Given a search query, retrieve relevant passages from past conversations that answer it.';
@@ -223,6 +229,15 @@ function spaceVecLockPath(ctx, hash) {
 function spaceRatePath(ctx, hash) {
   return path.join(spaceDir(ctx, hash), 'embed-rate.jsonl');
 }
+function spacePartialDir(ctx, hash) {
+  return path.join(spaceDir(ctx, hash), 'partial');
+}
+function spacePartialVectorPath(ctx, hash, id) {
+  return path.join(spacePartialDir(ctx, hash), keyOf(id) + '.f32');
+}
+function spacePartialMetaPath(ctx, hash, id) {
+  return path.join(spacePartialDir(ctx, hash), keyOf(id) + '.json');
+}
 function spaceRawJournalPath(rctx, hash, shard) {
   const s = shard ? parseShard(shard) : null;
   return path.join(spaceDir(rctx, hash), s ? 'embed-' + s.k + 'of' + s.n + '.journal' : 'embed.journal');
@@ -275,41 +290,6 @@ function makeLockToken() {
   return process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex');
 }
 
-function reclaimLockFile(file, expectedRaw) {
-  const claim = file + '.reclaim-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
-  try {
-    fs.renameSync(file, claim);
-  } catch {
-    return false;
-  }
-  try {
-    if (expectedRaw !== undefined) {
-      let current = null;
-      try {
-        current = fs.readFileSync(claim, 'utf8');
-      } catch {
-        current = null;
-      }
-      if (current !== null && current !== expectedRaw) {
-        // Another process replaced the lock just before our rename; restore it if no new file exists.
-        try {
-          fs.linkSync(claim, file);
-        } catch {
-          /* a newer lock is already in place */
-        }
-        return false;
-      }
-    }
-    return true;
-  } finally {
-    try {
-      fs.rmSync(claim, { force: true });
-    } catch {
-      /* best-effort */
-    }
-  }
-}
-
 function privateDir(dir) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
@@ -324,6 +304,13 @@ function ensureSpaceDirs(lctx, hash) {
   privateDir(spacesDir(lctx));
   privateDir(spaceDir(lctx, hash));
   privateDir(spaceVectorsDir(lctx, hash));
+}
+
+function ensureSpacePartialDir(lctx, hash) {
+  privateDir(dirOf(lctx));
+  privateDir(spacesDir(lctx));
+  privateDir(spaceDir(lctx, hash));
+  privateDir(spacePartialDir(lctx, hash));
 }
 
 function listSpaceDirs(lctx) {
@@ -367,70 +354,42 @@ function withLockFile(file, opts, fn) {
   }
   const token = makeLockToken();
   const startedMs = Date.now();
+  function lockText() {
+    return JSON.stringify({ pid: process.pid, at: startedMs, updatedAt: Date.now(), token: token }) + '\n';
+  }
+  // The raw text of the lock while it is still ours, else null.
+  function ownText() {
+    const raw = _lockfile.readRaw(file);
+    const cur = raw === null ? null : _lockfile.parseLock(raw);
+    return cur && cur.token === token ? raw : null;
+  }
   function refreshLock() {
     try {
-      const now = Date.now();
-      _fsutil.atomicWrite(
-        file,
-        JSON.stringify({ pid: process.pid, at: startedMs, updatedAt: now, token: token }) + '\n',
-        0o600,
-      );
+      const raw = ownText();
+      if (raw !== null) _lockfile.replaceLockFile(file, raw, lockText());
     } catch {
       /* best-effort */
     }
   }
+  function isLive(cur) {
+    if (!cur.pid || !pidAlive(cur.pid)) return false;
+    // Never steal a lock held by a live PID unless its heartbeat is hours old (PID reuse).
+    const beat = Number(cur.updatedAt || cur.at || 0);
+    return !(beat > 0 && Date.now() - beat > EMBED_LOCK_STALE_MS);
+  }
   let acquired = false;
-  while (true) {
-    let fd = null;
+  for (;;) {
     try {
-      fd = fs.openSync(file, 'wx', 0o600);
-      const now = Date.now();
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: now, updatedAt: now, token: token }) + '\n', 'utf8');
-      fs.closeSync(fd);
-      fd = null;
-      acquired = true;
-      break;
-    } catch (e) {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          /* ignore */
-        }
-      }
-      if (!e || e.code !== 'EEXIST') {
-        if (Date.now() >= deadline) break;
-        try {
-          fs.mkdirSync(dir, { recursive: true });
-        } catch {
-          /* ignore */
-        }
-      } else {
-        let rawText = null;
-        let cur = null;
-        try {
-          rawText = fs.readFileSync(file, 'utf8');
-          cur = JSON.parse(rawText);
-        } catch {
-          cur = null;
-        }
-        const dead = !cur || !cur.pid || !pidAlive(cur.pid);
-        const beat = cur ? Number(cur.updatedAt || cur.at || 0) : 0;
-        // Never steal a lock held by a live PID unless its heartbeat is hours old (PID reuse).
-        const pidReusedOrAbandoned = cur && beat > 0 && Date.now() - beat > EMBED_LOCK_STALE_MS;
-        if (dead || pidReusedOrAbandoned) {
-          reclaimLockFile(file, rawText);
-          continue;
-        }
-      }
-      if (Date.now() >= deadline) break;
-      const rem = Math.max(1, Math.min(20, deadline - Date.now()));
+      acquired = _lockfile.claimLockFile(file, lockText(), isLive).acquired;
+    } catch {
       try {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, rem);
+        fs.mkdirSync(dir, { recursive: true });
       } catch {
         /* ignore */
       }
     }
+    if (acquired || Date.now() >= deadline) break;
+    sleepSync(Math.max(1, Math.min(20, deadline - Date.now())));
   }
   // Never run the critical section unlocked: if the lock could not be acquired within the
   // deadline, skip the write rather than risking a lockless overwrite.
@@ -438,11 +397,9 @@ function withLockFile(file, opts, fn) {
   try {
     return { acquired: true, value: fn(refreshLock) };
   } finally {
-    let rawText = null;
     try {
-      rawText = fs.readFileSync(file, 'utf8');
-      const cur = JSON.parse(rawText);
-      if (cur && cur.token === token) reclaimLockFile(file, rawText);
+      const raw = ownText();
+      if (raw !== null) _lockfile.removeLockFile(file, raw);
     } catch {
       /* ignore */
     }
@@ -683,30 +640,57 @@ function writeSpaceVec(lctx, hash, spaceInfo, updates, opts) {
 }
 
 // Drop the vectors of these sources from every space store of the layer: files and vec.json rows, one vec.json
-// write per space (rescrub drops a batch at a time).
+// write per space (rescrub drops a batch at a time). One space that cannot be changed does not stop the others.
+// -> the files that still hold something of these sources: [{ file, what: 'search bits' | 'vector list', reason }]
 function dropSourcesVectorsAllSpaces(lctx, ids) {
-  if (!ids || !ids.length) return;
+  const left = [];
+  if (!ids || !ids.length) return left;
   for (const hash of listSpaceDirs(lctx)) {
     for (const id of ids) {
       try {
         fs.rmSync(spaceVectorPath(lctx, hash, id, 'f32'), { force: true });
         fs.rmSync(spaceVectorPath(lctx, hash, id, 'f16'), { force: true });
+        fs.rmSync(spacePartialVectorPath(lctx, hash, id), { force: true });
+        fs.rmSync(spacePartialMetaPath(lctx, hash, id), { force: true });
       } catch {
         /* best-effort */
       }
     }
+    // The sign bits must go too: no vector file is opened, the other records
+    // are copied into the same file. A missing bits file is fine.
+    const bits = _convbits.dropSources(bitsFile(lctx, hash), ids);
+    if (!bits.ok) left.push({ file: bitsFile(lctx, hash), what: 'search bits', reason: bits.detail || bits.reason });
     const doc = readSpaceVec(lctx, hash);
     if (!doc || !doc.rows) continue;
     const drop = new Map();
     ids.forEach(function (id) {
       if (Object.prototype.hasOwnProperty.call(doc.rows, id)) drop.set(id, null);
     });
-    if (drop.size) writeSpaceVec(lctx, hash, null, drop);
+    if (!drop.size) continue;
+    try {
+      writeSpaceVec(lctx, hash, null, drop);
+    } catch (e) {
+      left.push({ file: spaceVecPath(lctx, hash), what: 'vector list', reason: (e && e.code) || 'write-failed' });
+    }
   }
+  return left;
+}
+
+// One line for a person about a file dropSourcesVectorsAllSpaces() could not clean.
+function leftOnDiskText(left, whose) {
+  return left.what === 'search bits'
+    ? 'the search bits of ' +
+        whose +
+        ' are still on disk: ' +
+        left.file +
+        ' (' +
+        left.reason +
+        '); delete that file, the next `keyflip conv index --embed` builds it again'
+    : 'the entry of ' + whose + ' is still in the vector list: ' + left.file + ' (' + left.reason + ')';
 }
 
 function dropSourceVectorsAllSpaces(lctx, id) {
-  dropSourcesVectorsAllSpaces(lctx, [id]);
+  return dropSourcesVectorsAllSpaces(lctx, [id]);
 }
 
 function emptyMeta() {
@@ -846,21 +830,43 @@ function backgroundStatus(ctx) {
   };
 }
 
+// The heartbeat of a run that holds the lock. It never creates one: a lock that is gone was released, or cleared as
+// dead by a conflicting run while this process slept. Only acquireEmbedLock creates, after it looked for conflicts.
 function writeEmbedLock(ctx, info, shard) {
   try {
     const targetShard = parseShard(shard || (info && info.shard) || null);
     const payload = Object.assign({ updatedAt: Date.now() }, info);
     if (targetShard) payload.shard = { k: targetShard.k, n: targetShard.n };
-    _fsutil.atomicWrite(embedLockPath(ctx, targetShard), JSON.stringify(payload) + '\n', 0o600);
+    const text = JSON.stringify(payload) + '\n';
+    const file = embedLockPath(ctx, targetShard);
+    const raw = _lockfile.readRaw(file);
+    if (raw === null) return;
+    const cur = _lockfile.parseLock(raw);
+    // A run whose lock was taken over (its heartbeat was hours old after a sleep) leaves the new holder's lock alone.
+    const ours = cur && (cur.token ? cur.token === payload.token : cur.pid === process.pid);
+    if (ours) _lockfile.replaceLockFile(file, raw, text);
   } catch {
     /* best-effort */
   }
 }
 
-// Atomically claim `embed.lock` (or `embed-<k>of<n>.lock` for a shard) via O_CREAT|O_EXCL (`wx`)
+// Clear a conflicting lock that was judged dead. Its owner may have refreshed it since the look (heartbeats do not
+// take meta.lock), and an empty one may be an older keyflip about to fill it: such a lock stays and is in the way.
+// -> null (gone) | { holder } (holder null: not readable)
+function clearDeadEmbedLock(entry) {
+  try {
+    if (entry.rawText !== null && _lockfile.removeLockFile(entry.file, entry.rawText) === 'removed') return null;
+    const raw = _lockfile.readRaw(entry.file);
+    return raw === null ? null : { holder: _lockfile.parseLock(raw) };
+  } catch {
+    return { holder: null };
+  }
+}
+
+// Atomically claim `embed.lock` (or `embed-<k>of<n>.lock` for a shard) through lockfile.js
 // so two concurrent workers never duplicate work or overwrite each other's lock. Unsharded runs
 // refuse while any shard lock is live; shard runs refuse while an unsharded lock or a different `n`
-// is live. Stale locks are reclaimed via atomic rename + content verification, and any `ps`
+// is live. A stale lock is taken over by exactly one process, and any `ps`
 // identity check happens outside `meta.lock`.
 function acquireEmbedLock(ctx, info, shard) {
   const targetShard = parseShard(shard || (info && info.shard) || null);
@@ -897,6 +903,7 @@ function acquireEmbedLock(ctx, info, shard) {
   if (targetShard) payload.shard = { k: targetShard.k, n: targetShard.n };
 
   const res = withMetaLock(ctx, function () {
+    if (!(info && info.updatedAt)) payload.updatedAt = Date.now(); // the wait for meta.lock may have been long
     for (const entry of listEmbedLockEntries(ctx)) {
       if (entry.file === file) continue;
       if (!locksConflict(targetShard, entry.shard)) continue;
@@ -907,54 +914,29 @@ function acquireEmbedLock(ctx, info, shard) {
           reason: conflictReason(targetShard, entry.shard),
         };
       }
-      reclaimLockFile(entry.file, entry.rawText === null ? undefined : entry.rawText);
+      const still = clearDeadEmbedLock(entry);
+      if (still) return { acquired: false, holder: still.holder, reason: conflictReason(targetShard, entry.shard) };
     }
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let fd = null;
-      try {
-        fd = fs.openSync(file, 'wx', 0o600);
-        try {
-          fs.writeFileSync(fd, JSON.stringify(payload) + '\n', 'utf8');
-        } finally {
-          fs.closeSync(fd);
-          fd = null;
-        }
-        return { acquired: true, token: token };
-      } catch (e) {
-        if (fd !== null) {
-          try {
-            fs.closeSync(fd);
-          } catch {
-            /* ignore */
-          }
-        }
-        if (!e || e.code !== 'EEXIST') return { acquired: false, error: e };
-        let rawText = null;
-        let cur = null;
-        try {
-          rawText = fs.readFileSync(file, 'utf8');
-          cur = JSON.parse(rawText);
-        } catch {
-          cur = null;
-        }
-        if (cur && cur.pid === process.pid) {
-          const keepToken = cur.token || token;
-          writeEmbedLock(ctx, Object.assign({}, payload, { token: keepToken }), targetShard);
-          return { acquired: true, token: keepToken };
-        }
-        if (embedLockHolderAlive(cur, { checkProcess: false })) {
-          return {
-            acquired: false,
-            holder: cur,
-            reason: targetShard ? 'shard-running' : 'unsharded-running',
-          };
-        }
-        if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) {
-          return { acquired: false, holder: cur };
-        }
-      }
+    let claim;
+    try {
+      claim = _lockfile.claimLockFile(file, JSON.stringify(payload) + '\n', function (cur) {
+        return cur.pid === process.pid || embedLockHolderAlive(cur, { checkProcess: false });
+      });
+    } catch (e) {
+      return { acquired: false, error: e };
     }
-    return { acquired: false };
+    if (claim.acquired) return { acquired: true, token: token };
+    const cur = claim.holder;
+    if (cur && cur.pid === process.pid) {
+      const keepToken = cur.token || token;
+      writeEmbedLock(ctx, Object.assign({}, payload, { token: keepToken }), targetShard);
+      return { acquired: true, token: keepToken };
+    }
+    return {
+      acquired: false,
+      holder: cur,
+      reason: targetShard ? 'shard-running' : 'unsharded-running',
+    };
   });
   return res.acquired && res.value ? res.value : { acquired: false };
 }
@@ -966,7 +948,7 @@ function releaseEmbedLock(ctx, expectedToken, shard) {
     const cur = JSON.parse(rawText);
     if (!cur) return;
     if (expectedToken ? cur.token === expectedToken || cur.pid === process.pid : cur.pid === process.pid) {
-      reclaimLockFile(file, rawText);
+      _lockfile.removeLockFile(file, rawText);
     }
   } catch {
     /* best-effort */
@@ -1005,50 +987,24 @@ function acquireBuildLock(ctx) {
   const token = makeLockToken();
   const startedAt = (ctx && ctx.now && ctx.now()) || new Date().toISOString();
   const payload = { pid: process.pid, startedAt: startedAt, token: token };
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let fd = null;
-    try {
-      fd = fs.openSync(file, 'wx', 0o600);
-      try {
-        fs.writeFileSync(fd, JSON.stringify(payload) + '\n', 'utf8');
-      } finally {
-        fs.closeSync(fd);
-        fd = null;
-      }
-      return { acquired: true, owned: true, token: token };
-    } catch (e) {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          /* ignore */
-        }
-      }
-      if (!e || e.code !== 'EEXIST') return { acquired: false, error: e };
-      let rawText = null;
-      let cur = null;
-      try {
-        rawText = fs.readFileSync(file, 'utf8');
-        cur = JSON.parse(rawText);
-      } catch {
-        cur = null;
-      }
-      if (cur && cur.pid === process.pid) {
-        return { acquired: true, owned: false, token: cur.token || null };
-      }
-      if (
-        cur &&
+  let claim;
+  try {
+    claim = _lockfile.claimLockFile(file, JSON.stringify(payload) + '\n', function (cur) {
+      if (cur.pid === process.pid) return true;
+      return (
         Number.isInteger(cur.pid) &&
         cur.pid > 1 &&
         pidAlive(cur.pid) &&
         !buildLockPredatesBoot(cur, Date.now(), os.uptime())
-      ) {
-        return { acquired: false, holder: cur };
-      }
-      if (rawText === null) continue;
-      reclaimLockFile(file, rawText);
-    }
+      );
+    });
+  } catch (e) {
+    return { acquired: false, error: e };
   }
+  if (claim.acquired) return { acquired: true, owned: true, token: token };
+  const cur = claim.holder;
+  if (cur && cur.pid === process.pid) return { acquired: true, owned: false, token: cur.token || null };
+  if (cur) return { acquired: false, holder: cur };
   let holder = null;
   try {
     holder = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -1073,7 +1029,7 @@ function releaseBuildLock(ctx, expectedToken) {
     const rawText = fs.readFileSync(file, 'utf8');
     const cur = JSON.parse(rawText);
     if (cur && expectedToken && cur.token === expectedToken) {
-      reclaimLockFile(file, rawText);
+      _lockfile.removeLockFile(file, rawText);
     }
   } catch {
     /* best-effort */
@@ -1784,7 +1740,7 @@ function prepareEmbedInput(text, space, opts) {
   const o = opts || {};
   let out = String(text == null ? '' : text);
   const masked = {};
-  const sec = _secretscan.maskSecrets(out, { includeGenericHex: false });
+  const sec = _secretscan.maskSecrets(out, { includeGenericHex: false, patterns: _secretscan.EMBED_PATTERNS });
   out = sec.text;
   const lined = _secretscan.redactLines(out, { marker: _secretscan.SECRET_MARKER });
   out = lined.text;
@@ -1806,9 +1762,13 @@ function prepareEmbedInput(text, space, opts) {
   }
 
   const checkFn = typeof o.residualCheck === 'function' ? o.residualCheck : _convscrub.residualCheck;
-  const checkOpts = cfg.maskPii
-    ? { categories: cfg.categories, custom: cfg.custom, includeGenericHex: false }
-    : { categories: ['secret'], custom: [], includeGenericHex: false };
+  const checkOpts = {
+    categories: cfg.maskPii ? cfg.categories : ['secret'],
+    custom: cfg.maskPii ? cfg.custom : [],
+    includeGenericHex: false,
+    remote: cfg.isRemote,
+    embedInput: true,
+  };
   const resCheck = checkFn(out, checkOpts);
   const clean = !!(resCheck && resCheck.clean);
   const residual = clean ? {} : extractResidualCategories(resCheck);
@@ -1834,6 +1794,108 @@ function readVectorFile(file, dim, count) {
   }
   if (!dim || buf.length !== dim * count * 4) return null;
   return buf;
+}
+
+function removePartialFiles(vecFile, metaFile) {
+  try {
+    fs.rmSync(vecFile, { force: true });
+  } catch {
+    /* best-effort */
+  }
+  try {
+    fs.rmSync(metaFile, { force: true });
+  } catch {
+    /* best-effort */
+  }
+}
+
+function encodeFloat32Vectors(vectors, startIdx, endIdx, dim) {
+  const buf = Buffer.alloc((endIdx - startIdx) * dim * 4);
+  let off = 0;
+  for (let k = startIdx; k < endIdx; k++) {
+    const v = vectors[k];
+    for (let j = 0; j < dim; j++) {
+      buf.writeFloatLE(Number(v[j]) || 0, off);
+      off += 4;
+    }
+  }
+  return buf;
+}
+
+function loadPartialCheckpoint(vecFile, metaFile, expectedDim) {
+  const hasVec = fs.existsSync(vecFile);
+  const hasMeta = fs.existsSync(metaFile);
+  if (!hasVec && !hasMeta) return null;
+  if (!hasVec || !hasMeta) {
+    removePartialFiles(vecFile, metaFile);
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    if (!Number.isInteger(parsed.dim) || parsed.dim <= 0) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    if (expectedDim > 0 && parsed.dim !== expectedDim) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    if (
+      !Array.isArray(parsed.hashes) ||
+      !parsed.hashes.length ||
+      !parsed.hashes.every((h) => typeof h === 'string' && h.length > 0)
+    ) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    const expectedBytes = parsed.hashes.length * parsed.dim * 4;
+    if (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    const buf = fs.readFileSync(vecFile);
+    if (buf.length !== expectedBytes) {
+      removePartialFiles(vecFile, metaFile);
+      return null;
+    }
+    return { dim: parsed.dim, hashes: parsed.hashes, buf: buf };
+  } catch {
+    removePartialFiles(vecFile, metaFile);
+    return null;
+  }
+}
+
+function appendPartialVectors(vecFile, prevBytes, deltaBuf) {
+  const fd = fs.openSync(vecFile, 'r+');
+  try {
+    if (fs.fstatSync(fd).size !== prevBytes) {
+      throw new Error('partial vector file size mismatch');
+    }
+    let written = 0;
+    while (written < deltaBuf.length) {
+      const n = fs.writeSync(fd, deltaBuf, written, deltaBuf.length - written, prevBytes + written);
+      if (n <= 0) throw new Error('short write to partial vector file');
+      written += n;
+    }
+  } catch (e) {
+    try {
+      fs.ftruncateSync(fd, prevBytes);
+    } catch {
+      /* best-effort */
+    }
+    fs.closeSync(fd);
+    throw e;
+  }
+  fs.closeSync(fd);
+  try {
+    fs.chmodSync(vecFile, 0o600);
+  } catch {
+    /* best-effort (Windows) */
+  }
 }
 
 // ---- float16 (FAB-2914 D3: the raw layer's vectors) ------------------------------------------------
@@ -2295,17 +2357,46 @@ async function verifySameSpace(sampleTexts, space, opts) {
   };
 }
 
+const EMBED_PROBE_TEXT = 'The quick brown fox jumps over the lazy dog.';
+
+// Mark an error as the endpoint's own failure (a refused, missing or useless answer), as opposed to a local one
+// (disk, changed vector size, a bug). Only the first kind is worth a probe.
+function endpointFailure(e) {
+  const err = e instanceof Error ? e : new Error(String(e));
+  err.endpointFailure = true;
+  return err;
+}
+
+// One request with a fixed plain sentence: does the endpoint still embed anything at all?
+async function probeEmbedEndpoint(space, opts, url, expectedDim) {
+  const probeOpts = { url: url || space.url, model: space.model, post: opts.post, timeoutMs: opts.timeoutMs };
+  if (space.dims > 0) probeOpts.dimensions = space.dims;
+  try {
+    const got = await _embed.embed([EMBED_PROBE_TEXT], probeOpts);
+    const vec = Array.isArray(got) && got.length === 1 ? got[0] : null;
+    return Array.isArray(vec) && vec.length > 0 && (!expectedDim || vec.length === expectedDim);
+  } catch {
+    return false;
+  }
+}
+
 async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, target) {
+  const isLegacy = !target || target.isLegacy !== false;
+  const spaceHash = isLegacy ? null : target.spaceHash || space.hash;
+  const partialSpaceHash = spaceHash || space.hash;
+  const partialVecFile = spacePartialVectorPath(ctx, partialSpaceHash, id);
+  const partialMetaFile = spacePartialMetaPath(ctx, partialSpaceHash, id);
   // A source with no chunks on disk has nothing to embed. Never record it as vectorized:
   // doing so used to leave a 0-byte vector file and a meta row claiming "embedded", which
   // hid the real problem (missing/torn chunk file) behind a healthy-looking count.
-  if (!chunks.length) return null;
-  const isLegacy = !target || target.isLegacy !== false;
-  const spaceHash = isLegacy ? null : target.spaceHash || space.hash;
+  if (!chunks.length) {
+    removePartialFiles(partialVecFile, partialMetaFile);
+    return null;
+  }
   if (!isLegacy) ensureSpaceDirs(ctx, spaceHash);
   const file = isLegacy ? vectorPath(ctx, id) : spaceVectorPath(ctx, spaceHash, id, 'f32');
   const slotBufs = new Array(chunks.length);
-  const needIndices = [];
+  let needIndices = [];
   let dim = (prev && prev.vec && prev.vec.dim) || 0;
   let exactOrderMatch = false;
   const canReuse = prev && prev.vec && prev.vec.space === space.hash && prev.vec.dim && Array.isArray(prev.chunkHashes);
@@ -2340,9 +2431,58 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
     for (let i = 0; i < chunks.length; i++) needIndices.push(i);
   }
   if (!needIndices.length && dim) {
+    removePartialFiles(partialVecFile, partialMetaFile);
     if (!exactOrderMatch) {
       _fsutil.atomicWrite(file, Buffer.concat(slotBufs), 0o600);
     }
+    return {
+      space: space.hash,
+      dim: dim,
+      count: chunks.length,
+      model: space.model,
+      host: space.host,
+      remote: space.remote,
+      _embeddedChunks: 0,
+    };
+  }
+  const expectedDim =
+    dim || (space.dims > 0 ? space.dims : 0) || (target && target.expectedDim > 0 ? target.expectedDim : 0);
+  let savedPartialHashes = [];
+  let dimFromPartialOnly = false;
+  const partial = loadPartialCheckpoint(partialVecFile, partialMetaFile, expectedDim);
+  if (partial) {
+    const partialByHash = new Map();
+    for (let k = 0; k < partial.hashes.length; k++) {
+      if (!partialByHash.has(partial.hashes[k])) {
+        partialByHash.set(partial.hashes[k], partial.buf.subarray(k * partial.dim * 4, (k + 1) * partial.dim * 4));
+      }
+    }
+    const stillNeedIndices = [];
+    let partialHits = 0;
+    for (let k = 0; k < needIndices.length; k++) {
+      const idx = needIndices[k];
+      const hit = partialByHash.get(chunks[idx].h);
+      if (hit) {
+        slotBufs[idx] = hit;
+        partialHits++;
+      } else {
+        stillNeedIndices.push(idx);
+      }
+    }
+    if (partialHits > 0) {
+      needIndices = stillNeedIndices;
+      if (!dim) {
+        dim = partial.dim;
+        dimFromPartialOnly = true;
+      }
+      savedPartialHashes = partial.hashes.slice();
+    } else {
+      removePartialFiles(partialVecFile, partialMetaFile);
+    }
+  }
+  if (!needIndices.length && dim) {
+    _fsutil.atomicWrite(file, Buffer.concat(slotBufs), 0o600);
+    removePartialFiles(partialVecFile, partialMetaFile);
     return {
       space: space.hash,
       dim: dim,
@@ -2392,54 +2532,145 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
     timeoutMs: opts && opts.timeoutMs,
   };
   if (space.dims > 0) docEmbedOpts.dimensions = space.dims;
+  const nowMs = () => (opts && typeof opts.clock === 'function' ? opts.clock() : Date.now());
   const fresh = [];
-  for (let i = 0; i < preparedNeed.length; i += batchSize) {
-    if (guard) guard.assertOk();
-    if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
-    if (pacer) await pacer.beforeBatch();
-    const batch = preparedNeed.slice(i, i + batchSize);
-    // A flaky local endpoint (busy model, restarted Ollama) must cost a retry, not the whole
-    // run: embedSource throws only after 3 tries, and the caller skips just this source.
-    let got = null;
-    let lastErr = null;
-    const retrySleep =
-      opts && typeof opts.sleep === 'function' ? opts.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
+  let savedFreshCount = 0;
+  let batchesSinceCheckpoint = 0;
+  let lastCheckpointMs = nowMs();
+  let loopCompleted = false;
+  let checkpointFailed = false;
+  function flushPartialCheckpoint() {
+    if (fresh.length <= savedFreshCount || !dim) return;
+    const deltaBuf = encodeFloat32Vectors(fresh, savedFreshCount, fresh.length, dim);
+    const nextHashes = savedPartialHashes.concat(need.slice(savedFreshCount, fresh.length).map((c) => c.h));
+    const prevCount = savedPartialHashes.length;
+    const prevBytes = prevCount * dim * 4;
+    ensureSpacePartialDir(ctx, partialSpaceHash);
+    if (prevCount === 0) {
+      _fsutil.atomicWrite(partialVecFile, deltaBuf, 0o600);
       try {
-        got = await _embed.embed(batch, docEmbedOpts);
-        lastErr = null;
-        break;
+        _fsutil.atomicWrite(partialMetaFile, JSON.stringify({ dim: dim, hashes: nextHashes }), 0o600);
       } catch (e) {
-        lastErr = e;
-        if (attempt < 3) await retrySleep(1500 * attempt);
+        try {
+          fs.rmSync(partialVecFile, { force: true });
+        } catch {
+          /* best-effort */
+        }
+        throw e;
+      }
+    } else {
+      try {
+        appendPartialVectors(partialVecFile, prevBytes, deltaBuf);
+      } catch (e) {
+        if (e && e.message === 'partial vector file size mismatch') {
+          removePartialFiles(partialVecFile, partialMetaFile);
+        }
+        throw e;
+      }
+      try {
+        _fsutil.atomicWrite(partialMetaFile, JSON.stringify({ dim: dim, hashes: nextHashes }), 0o600);
+      } catch (e) {
+        try {
+          fs.truncateSync(partialVecFile, prevBytes);
+        } catch {
+          /* best-effort */
+        }
+        throw e;
       }
     }
-    if (lastErr) throw lastErr;
-    if (!Array.isArray(got) || got.length !== batch.length)
-      throw new Error(
-        'embedding endpoint returned ' + (got ? got.length : 0) + ' vectors for ' + batch.length + ' inputs',
-      );
-    got.forEach((v) => {
-      if (!Array.isArray(v) || !v.length) throw new Error('embedding endpoint returned an empty vector');
-      if (!dim) dim = v.length;
-      else if (v.length !== dim)
-        throw new Error('embedding dimension changed mid-build (' + v.length + ' vs ' + dim + ')');
-      fresh.push(v);
-    });
-    recordEmbedBatch(
-      ctx,
-      batch.length,
-      opts && typeof opts.clock === 'function' ? opts.clock() : Date.now(),
-      isLegacy ? null : spaceHash,
-    );
-    if (opts && opts.onProgress)
-      opts.onProgress({
-        phase: 'embed-chunks',
-        done: reusedCount + Math.min(i + batchSize, need.length),
-        total: chunks.length,
-      });
-    if (pauseMs > 0 && !embedPaused(ctx, holdFiles)) await pauseAtLeast(pauseMs);
+    savedPartialHashes = nextHashes;
+    savedFreshCount = fresh.length;
+  }
+  try {
+    for (let i = 0; i < preparedNeed.length; i += batchSize) {
+      if (guard) guard.assertOk();
+      if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
+      if (pacer) await pacer.beforeBatch();
+      const batch = preparedNeed.slice(i, i + batchSize);
+      // A flaky local endpoint (busy model, restarted Ollama) must cost a retry, not the whole
+      // run: embedSource throws only after 3 tries, and the caller skips just this source.
+      let got = null;
+      let lastErr = null;
+      const retrySleep =
+        opts && typeof opts.sleep === 'function' ? opts.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
+        try {
+          got = await _embed.embed(batch, docEmbedOpts);
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          if (attempt < 3) await retrySleep(1500 * attempt);
+        }
+      }
+      if (lastErr) throw endpointFailure(lastErr);
+      if (!Array.isArray(got) || got.length !== batch.length)
+        throw endpointFailure(
+          'embedding endpoint returned ' + (got ? got.length : 0) + ' vectors for ' + batch.length + ' inputs',
+        );
+      for (const v of got) {
+        if (!Array.isArray(v) || !v.length) throw endpointFailure('embedding endpoint returned an empty vector');
+      }
+      const batchDim = got[0].length;
+      for (const v of got) {
+        if (v.length !== batchDim)
+          throw new Error('embedding dimension changed mid-build (' + v.length + ' vs ' + batchDim + ')');
+      }
+      if (dim && batchDim !== dim) {
+        if (dimFromPartialOnly && i === 0 && !(target && target._partialRetried)) {
+          loopCompleted = true;
+          removePartialFiles(partialVecFile, partialMetaFile);
+          return embedSource(
+            ctx,
+            id,
+            chunks,
+            prev,
+            space,
+            opts,
+            guard,
+            pacer,
+            Object.assign({}, target || {}, { expectedDim: batchDim, _partialRetried: true }),
+          );
+        }
+        throw new Error('embedding dimension changed mid-build (' + batchDim + ' vs ' + dim + ')');
+      }
+      if (!dim) dim = batchDim;
+      dimFromPartialOnly = false;
+      for (const v of got) fresh.push(v);
+      const batchNowMs = nowMs();
+      recordEmbedBatch(ctx, batch.length, batchNowMs, isLegacy ? null : spaceHash);
+      batchesSinceCheckpoint++;
+      if (
+        batchesSinceCheckpoint >= PARTIAL_CHECKPOINT_BATCHES ||
+        batchNowMs - lastCheckpointMs >= PARTIAL_CHECKPOINT_MS
+      ) {
+        try {
+          flushPartialCheckpoint();
+        } catch (e) {
+          checkpointFailed = true;
+          throw e;
+        }
+        batchesSinceCheckpoint = 0;
+        lastCheckpointMs = nowMs();
+      }
+      if (opts && opts.onProgress)
+        opts.onProgress({
+          phase: 'embed-chunks',
+          done: reusedCount + Math.min(i + batchSize, need.length),
+          total: chunks.length,
+        });
+      if (pauseMs > 0 && !embedPaused(ctx, holdFiles)) await pauseAtLeast(pauseMs);
+    }
+    loopCompleted = true;
+  } finally {
+    if (!loopCompleted && !checkpointFailed && fresh.length > savedFreshCount && dim > 0) {
+      try {
+        flushPartialCheckpoint();
+      } catch {
+        /* never mask GuardStop or batch error */
+      }
+    }
   }
   if (!dim || fresh.length !== needIndices.length) return null;
   const outBuf = Buffer.alloc(chunks.length * dim * 4);
@@ -2455,6 +2686,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
     }
   }
   _fsutil.atomicWrite(file, outBuf, 0o600);
+  removePartialFiles(partialVecFile, partialMetaFile);
   return {
     space: space.hash,
     dim: dim,
@@ -2597,8 +2829,9 @@ function forget(ctx, ref, opts) {
     e.code = 'CONV_INDEX_BUSY';
     throw e;
   }
-  dropSourceVectorsAllSpaces(ctx, id);
+  const left = dropSourceVectorsAllSpaces(ctx, id);
   plan.removed = true;
+  if (left.length) plan.leftOnDisk = left;
   return plan;
 }
 
@@ -3421,6 +3654,22 @@ async function build(ctx, opts) {
       secretsMasked: 0,
     };
   }
+  let embedSkipped = null;
+  if (!opts.embedOnly && (opts.embed || opts.semantic)) {
+    const liveShards = embedShardStatuses(ctx);
+    if (liveShards.length > 0) {
+      const shardLabels = liveShards.map(function (s) {
+        return s.shard;
+      });
+      embedSkipped = { reason: 'shards-running', shards: shardLabels };
+      opts = Object.assign({}, opts, { embed: false, semantic: false, background: false });
+      if (typeof opts.log === 'function') {
+        opts.log(
+          'embedding skipped: sharded embedding is running (' + shardLabels.join(', ') + '); this run only indexes',
+        );
+      }
+    }
+  }
   const box = {};
   // The CLI asks for this: SIGTERM (the daemon's timeout) or Ctrl-C stops the run like its own limits do, so the
   // conversations scanned so far are committed instead of lost. A second signal exits at once.
@@ -3444,6 +3693,7 @@ async function build(ctx, opts) {
     const fresh = !opts.embedOnly && !readMeta(ctx);
     if (!opts.embedOnly) ensureTokenVersion(ctx);
     const report = await buildRun(ctx, opts, box);
+    if (embedSkipped) report.embedSkipped = embedSkipped;
     if (fresh) stampFreshTokens(ctx);
     return report;
   } finally {
@@ -3664,10 +3914,52 @@ async function runEmbedPhase({
             if (s) embedBaseline.set(id, String(s.hash || '') + ':' + String(s.chunkBytes || 0));
           });
           let embedDone = 0;
-          let consecutiveFails = 0;
+          // The sources that failed in a row, since the endpoint last answered.
+          let failed = [];
+          // The endpoint proved healthy, or the list is through: these sources were passed over. A run that a pause or a
+          // stop ends early records none: its failed sources stay in remainingSources.
+          const recordSkipped = () => {
+            if (failed.length) {
+              report.embedding.skipped = (report.embedding.skipped || []).concat(
+                failed.map((f) => ({ id: f.id, chunks: f.chunks })),
+              );
+            }
+            failed = [];
+          };
+          const recordPaused = () => {
+            report.embedding.paused = true;
+            const heldBy = activeHoldFile(holdFiles);
+            if (heldBy) report.embedding.holdFile = heldBy;
+            report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+            return heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)';
+          };
           let sinceFlush = 0;
           let lastFlushMs = Date.now();
           let lastLockMs = Date.now();
+          let knownSpaceDim = space.dims > 0 ? space.dims : 0;
+          if (!knownSpaceDim) {
+            if (isLegacy) {
+              for (const sid of Object.keys(next)) {
+                const s = next[sid];
+                if (s && s.vec && s.vec.space === space.hash && s.vec.dim > 0) {
+                  knownSpaceDim = s.vec.dim;
+                  break;
+                }
+              }
+            } else {
+              if (spaceDoc && spaceDoc.dims > 0) {
+                knownSpaceDim = spaceDoc.dims;
+              } else {
+                for (const sid of Object.keys(spaceRows)) {
+                  const r = spaceRows[sid];
+                  if (r && r.dim > 0) {
+                    knownSpaceDim = r.dim;
+                    break;
+                  }
+                }
+              }
+            }
+          }
           const ckSourcesCfg = cfgNumber(ctx, opts.embedCheckpointSources, 'conv.embedCheckpointSources');
           const ckSecCfg = cfgNumber(ctx, opts.embedCheckpointSec, 'conv.embedCheckpointSec');
           const ckSources = Number.isFinite(ckSourcesCfg) && ckSourcesCfg >= 1 ? Math.floor(ckSourcesCfg) : 200;
@@ -3684,13 +3976,7 @@ async function runEmbedPhase({
           try {
             for (const id of toEmbed) {
               if (embedPaused(ctx, holdFiles)) {
-                report.embedding.paused = true;
-                const heldBy = activeHoldFile(holdFiles);
-                if (heldBy) report.embedding.holdFile = heldBy;
-                report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
-                guard.log(
-                  heldBy ? 'embedding paused (hold file present)' : 'embedding paused (keyflip conv index --resume)',
-                );
+                guard.log(recordPaused());
                 break;
               }
               if (opts.embedOnly && shard) {
@@ -3698,6 +3984,7 @@ async function runEmbedPhase({
                 if (buildHolder) {
                   report.stopped = {
                     reason: 'build-lock',
+                    pid: buildHolder.pid || null,
                     message: 'yielding to conv index build/rescrub (pid ' + buildHolder.pid + ')',
                   };
                   guard.log(report.stopped.message);
@@ -3756,6 +4043,7 @@ async function runEmbedPhase({
                 else dropTokens(ctx, id);
                 report.rechunk = (report.rechunk || 0) + 1;
               }
+              let answered = false; // did the endpoint embed something for this source?
               try {
                 const sRow = isLegacy ? null : spaceRows[id];
                 const prev = isLegacy
@@ -3776,6 +4064,7 @@ async function runEmbedPhase({
                   vec = await embedSource(ctx, id, chunks, prev, space, activeOpts, guard, pacer, {
                     isLegacy: isLegacy,
                     spaceHash: space.hash,
+                    expectedDim: knownSpaceDim,
                     embedRefused: report.embedRefused,
                   });
                 } catch (embedErr) {
@@ -3806,6 +4095,7 @@ async function runEmbedPhase({
                     vec = await embedSource(ctx, id, chunks, prev, space, fallbackOpts, guard, pacer, {
                       isLegacy: isLegacy,
                       spaceHash: space.hash,
+                      expectedDim: knownSpaceDim,
                       embedRefused: report.embedRefused,
                     });
                   } else {
@@ -3813,7 +4103,9 @@ async function runEmbedPhase({
                   }
                 }
                 if (vec) {
+                  if (vec.dim > 0 && !knownSpaceDim) knownSpaceDim = vec.dim;
                   const newlyEmbedded = typeof vec._embeddedChunks === 'number' ? vec._embeddedChunks : chunks.length;
+                  answered = newlyEmbedded > 0;
                   delete vec._embeddedChunks;
                   // Re-check that a concurrent lexical build did not rewrite the chunk file while
                   // the HTTP embedding call was awaiting. If the chunk hashes on disk changed mid-call,
@@ -3901,10 +4193,7 @@ async function runEmbedPhase({
               } catch (e) {
                 if (e instanceof GuardStop) {
                   if (e.stop && e.stop.reason === 'paused') {
-                    report.embedding.paused = true;
-                    const heldBy = activeHoldFile(holdFiles);
-                    if (heldBy) report.embedding.holdFile = heldBy;
-                    report.embedding.remainingSources = Math.max(0, candidates.length - report.embedding.sources);
+                    recordPaused();
                     guard.log(e.stop.message);
                   } else {
                     report.stopped = e.stop;
@@ -3912,16 +4201,36 @@ async function runEmbedPhase({
                   }
                   break;
                 }
-                // One unreadable source must not abandon the sources behind it. Only a streak of
-                // consecutive failures means the endpoint is down: then stop hammering it.
-                consecutiveFails++;
+                // One unreadable source must not abandon the sources behind it, but an endpoint that answers
+                // nothing must not be asked about every source either. After three failures in a row one probe
+                // tells the two apart. A local error (disk, vector size) needs no probe: three failures with one
+                // of those among them end the run.
                 report.embedding.errors = (report.embedding.errors || 0) + 1;
                 report.embedding.error = (e && e.message) || String(e);
                 report.ok = false; // embedding is incomplete even if the chunks are fine
-                if (consecutiveFails >= 3) break; // the endpoint is down: stop hammering it
-                continue;
+                failed.push({ id: id, chunks: chunks.length, endpoint: !!(e && e.endpointFailure) });
+                if (embedPaused(ctx, holdFiles)) {
+                  guard.log(recordPaused()); // no request, so nobody knows whether the endpoint or the sources are bad
+                  break;
+                }
+                if (failed.length < 3) continue;
+                if (
+                  failed.every((f) => f.endpoint) &&
+                  (await probeEmbedEndpoint(space, opts, activeEmbedUrl, knownSpaceDim))
+                ) {
+                  recordSkipped();
+                  continue;
+                }
+                report.embedding.stoppedOnErrors = true;
+                failed = [];
+                break;
               }
-              consecutiveFails = 0;
+              if (answered) recordSkipped();
+            }
+            // With nothing left over the run is complete, whatever the pause says.
+            if (failed.length && !report.embedding.paused && !report.stopped) {
+              if (embedPaused(ctx, holdFiles)) guard.log(recordPaused());
+              else recordSkipped();
             }
           } finally {
             if (!isLegacy && pendingSpaceUpdates.size && !flushSpaceUpdates()) {
@@ -4162,6 +4471,13 @@ async function buildRun(ctx, opts, box) {
         }
       }
       report.stats = built.stats;
+    }
+    if (!opts.dryRun && bitsBuildAllowed(report)) {
+      try {
+        report.bits = await buildBitsNow(ctx, opts);
+      } catch (e) {
+        report.bits = { main: { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) }, raw: null };
+      }
     }
     report.peakRssBytes = guard.peakRss();
     return report;
@@ -5295,6 +5611,13 @@ async function buildRun(ctx, opts, box) {
   if (scanStop) {
     report.stats = initialMeta.stats;
     await runRaw();
+    if (wantEmbed && !opts.dryRun && bitsBuildAllowed(report)) {
+      try {
+        report.bits = await buildBitsNow(ctx, opts);
+      } catch (e) {
+        report.bits = { main: { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) }, raw: null };
+      }
+    }
     report.peakRssBytes = guard.peakRss();
     return report;
   }
@@ -5361,6 +5684,13 @@ async function buildRun(ctx, opts, box) {
     }
   }
   await runRaw();
+  if (wantEmbed && !opts.dryRun && bitsBuildAllowed(report)) {
+    try {
+      report.bits = await buildBitsNow(ctx, opts);
+    } catch (e) {
+      report.bits = { main: { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) }, raw: null };
+    }
+  }
   report.peakRssBytes = guard.peakRss();
   return report;
 }
@@ -5438,6 +5768,11 @@ function listRawShardSliceLocks(rctx) {
   }
   return out;
 }
+// The holder of a raw lock (build or shard slice) is at work: its process runs and the lock is not hours old.
+function rawLockLive(cur) {
+  const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
+  return !!(cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS);
+}
 function rawBuildLockState(rctx) {
   let cur = null;
   try {
@@ -5445,8 +5780,7 @@ function rawBuildLockState(rctx) {
   } catch {
     cur = null;
   }
-  const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-  const live = !!(cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS);
+  const live = rawLockLive(cur);
   return { live: live, exclusive: live && cur.purpose !== 'embed-raw', data: cur };
 }
 function acquireRawShardSliceLock(rctx, shard) {
@@ -5461,44 +5795,21 @@ function acquireRawShardSliceLock(rctx, shard) {
     shard: s.label,
   };
   const body = JSON.stringify(payload) + '\n';
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (rawBuildLockState(rctx).live) return null;
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600);
-      try {
-        fs.writeFileSync(fd, body, 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      // Dekker re-check: if a raw build/rescrub claimed raw/build.lock concurrently, yield immediately.
-      if (rawBuildLockState(rctx).live) {
-        releaseRawShardSliceLock(rctx, s, token);
-        return null;
-      }
-      return token;
-    } catch (e) {
-      if (!e || e.code !== 'EEXIST') throw e;
-      let rawText = null;
-      let cur = null;
-      try {
-        rawText = fs.readFileSync(file, 'utf8');
-        cur = JSON.parse(rawText);
-      } catch {
-        cur = null;
-      }
-      const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-      if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS) return null;
-      if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) return null;
-    }
+  if (rawBuildLockState(rctx).live) return null;
+  if (!_lockfile.claimLockFile(file, body, rawLockLive).acquired) return null;
+  // Dekker re-check: if a raw build/rescrub claimed raw/build.lock concurrently, yield immediately.
+  if (rawBuildLockState(rctx).live) {
+    releaseRawShardSliceLock(rctx, s, token);
+    return null;
   }
-  return null;
+  return token;
 }
 function releaseRawShardSliceLock(rctx, shard, token) {
   const file = rawShardSliceLockPath(rctx, shard);
   try {
     const rawText = fs.readFileSync(file, 'utf8');
     const cur = JSON.parse(rawText);
-    if (cur && cur.token === token) reclaimLockFile(file, rawText);
+    if (cur && cur.token === token) _lockfile.removeLockFile(file, rawText);
   } catch {
     /* gone already */
   }
@@ -5506,7 +5817,7 @@ function releaseRawShardSliceLock(rctx, shard, token) {
 
 function sleepSync(ms) {
   try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    _lockfile.pause(ms);
   } catch {
     /* no Atomics.wait: spin is not worth it, the caller just retries sooner */
   }
@@ -5530,67 +5841,52 @@ function acquireRawLock(rctx, opts) {
   opts = opts || {};
   const file = rawLockPath(rctx);
   const token = makeLockToken();
-  const info = { pid: process.pid, startedAt: new Date().toISOString(), token: token };
-  if (opts.purpose) info.purpose = opts.purpose;
-  const body = JSON.stringify(info) + '\n';
   const waitUntil = opts.waitEmbedMs > 0 ? Date.now() + opts.waitEmbedMs : 0;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600);
-      fs.writeFileSync(fd, body, 'utf8');
-      fs.closeSync(fd);
-      // Wait for any live raw shard embedding slice locks to yield before returning the exclusive raw lock.
-      for (;;) {
-        let liveShard = false;
-        for (const entry of listRawShardSliceLocks(rctx)) {
-          const cur = entry.data;
-          const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-          if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS && cur.pid !== process.pid) {
-            liveShard = true;
-            break;
-          }
-          if (!cur || !pidAlive(cur.pid) || age >= RAW_LOCK_STALE_MS) {
-            reclaimLockFile(entry.file, entry.rawText === null ? undefined : entry.rawText);
-          }
-        }
-        if (!liveShard) return token;
-        if (Date.now() < waitUntil) {
-          sleepSync(RAW_LOCK_POLL_MS);
-          continue;
-        }
-        releaseRawLock(rctx, token);
-        return null;
-      }
-    } catch (e) {
-      if (!e || e.code !== 'EEXIST') throw e;
-      let rawText = null;
-      let cur;
+  for (;;) {
+    // The time of this try: a lock that carries the time the wait began can be born stale (a Mac that slept).
+    const info = { pid: process.pid, startedAt: new Date().toISOString(), token: token };
+    if (opts.purpose) info.purpose = opts.purpose;
+    const claim = _lockfile.claimLockFile(file, JSON.stringify(info) + '\n', rawLockLive);
+    if (claim.acquired) break;
+    const cur = claim.holder;
+    // The slice of a raw embedding in another process ends soon: wait for it.
+    const slice = cur && cur.purpose === 'embed-raw' && cur.pid !== process.pid;
+    if (!slice || Date.now() >= waitUntil) return null;
+    sleepSync(RAW_LOCK_POLL_MS);
+  }
+  // Wait for any live raw shard embedding slice locks to yield before returning the exclusive raw lock.
+  while (rawSliceInTheWay(rctx)) {
+    if (Date.now() >= waitUntil) {
+      releaseRawLock(rctx, token);
+      return null;
+    }
+    sleepSync(RAW_LOCK_POLL_MS);
+  }
+  return token;
+}
+
+// Does another process hold a raw shard slice? Dead slice locks are cleared on the way.
+function rawSliceInTheWay(rctx) {
+  for (const entry of listRawShardSliceLocks(rctx)) {
+    if (rawLockLive(entry.data)) {
+      if (entry.data.pid !== process.pid) return true;
+    } else if (entry.rawText !== null) {
       try {
-        rawText = fs.readFileSync(file, 'utf8');
-        cur = JSON.parse(rawText);
+        _lockfile.removeLockFile(entry.file, entry.rawText);
       } catch {
-        cur = null;
+        /* a dead lock that cannot be deleted blocks nobody */
       }
-      const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-      if (cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS) {
-        if (cur.purpose === 'embed-raw' && cur.pid !== process.pid && Date.now() < waitUntil) {
-          sleepSync(RAW_LOCK_POLL_MS);
-          attempt = -1; // the holder's slice ends soon: try again from the top
-          continue;
-        }
-        return null;
-      }
-      if (!reclaimLockFile(file, rawText === null ? undefined : rawText)) return null;
     }
   }
-  return null;
+  return false;
 }
 
 function releaseRawLock(rctx, token) {
   const file = rawLockPath(rctx);
   try {
-    const cur = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (cur && cur.token === token) fs.rmSync(file, { force: true });
+    const rawText = fs.readFileSync(file, 'utf8');
+    const cur = JSON.parse(rawText);
+    if (cur && cur.token === token) _lockfile.removeLockFile(file, rawText);
   } catch {
     /* gone already */
   }
@@ -6285,7 +6581,7 @@ function dirFilesBytes(dir) {
 }
 
 function spaceDiskBytes(lctx, hash) {
-  let total = dirFilesBytes(spaceVectorsDir(lctx, hash));
+  let total = dirFilesBytes(spaceVectorsDir(lctx, hash)) + dirFilesBytes(spacePartialDir(lctx, hash));
   for (const f of [spaceVecPath(lctx, hash), spaceRatePath(lctx, hash), spaceRawJournalPath(lctx, hash)]) {
     try {
       total += fs.statSync(f).size;
@@ -6585,7 +6881,44 @@ function resolveSearchSpace(ctx, opts) {
       embeddedChunks: 0,
     });
   }
-  const insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+  // With no per-space vec.json there is only one store, so there is nothing to
+  // compare and no reason to count every chunk before answering.
+  let insp;
+  const hasNamedSpace = listSpaceDirs(ctx).some((h) => fs.existsSync(spaceVecPath(ctx, h)));
+  if (!hasNamedSpace) {
+    const legHash = legacySpaceHashOf(ctx, meta);
+    let leg = null;
+    if (legHash) {
+      let ref = null;
+      if (meta.embedding && meta.embedding.space === legHash) ref = meta.embedding;
+      if (!ref) {
+        for (const id of Object.keys(meta.sources)) {
+          const v = meta.sources[id] && meta.sources[id].vec;
+          if (v && v.space === legHash) {
+            ref = v;
+            break;
+          }
+        }
+      }
+      ref = ref || { space: legHash };
+      const isBuild = legHash === build.hash;
+      const url = isBuild ? build.url : resolveLegacySpaceUrl(ref, null);
+      leg = {
+        space: legHash,
+        url: url,
+        host: isBuild ? build.host : hostOfUrl(url),
+        model: ref.model || (isBuild ? build.model : _embed.DEFAULT_MODEL),
+        remote: typeof ref.remote === 'boolean' ? ref.remote : !isLoopback(url),
+        dims: ref.dims || (isBuild ? build.dims : 0) || 0,
+        requestedDims: ref.dims || (isBuild ? build.dims : 0) || 0,
+        isLegacy: true,
+        embeddedChunks: 0,
+      };
+    }
+    insp = { legacy: leg, build: null };
+  } else {
+    insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+  }
   const leg = insp.legacy;
   const bld = insp.build;
   let picked = null;
@@ -7321,6 +7654,13 @@ async function embedRawRun(ctx, opts) {
           }
           if (!isLegacy && spaceRows) delete spaceRows[id];
           report.rescrubbedSecrets = (report.rescrubbedSecrets || 0) + rs.fileMasked;
+          for (const left of rs.leftOnDisk) {
+            (report.warnings = report.warnings || []).push({
+              app: 'rescrub',
+              path: left.file,
+              error: leftOnDiskText(left, 're-masked conversations'),
+            });
+          }
         }
         if (rescrubSinceFlush >= ckSources || clock() - lastMetaFlush >= ckMs) {
           if (!flushRescrubMeta()) {
@@ -7998,6 +8338,7 @@ function rescrubRawRowInPlace(rctx, id, row) {
   const fileMasked = scan.fileMasked;
   let newChunkBytes = 0;
   let newTokBytes = 0;
+  let left = [];
   if (fileMasked > 0) {
     const newBody = chunks.map((c) => JSON.stringify(c)).join('\n') + '\n';
     newChunkBytes = Buffer.byteLength(newBody);
@@ -8012,7 +8353,7 @@ function rescrubRawRowInPlace(rctx, id, row) {
     } catch {
       /* best-effort */
     }
-    dropSourcesVectorsAllSpaces(rctx, [id]);
+    left = dropSourcesVectorsAllSpaces(rctx, [id]);
     try {
       fs.rmSync(vocabCachePath(rctx), { force: true });
     } catch {
@@ -8033,6 +8374,7 @@ function rescrubRawRowInPlace(rctx, id, row) {
     info: info,
     fileMasked: fileMasked,
     fileChunksChanged: scan.fileChunksChanged,
+    leftOnDisk: left,
   };
 }
 
@@ -8187,7 +8529,14 @@ async function rescrub(ctx, opts) {
             }
           }
           // Vectors of the re-masked text in every other space store (FAB-3634) go too: they embed the old text.
-          dropSourcesVectorsAllSpaces(layerCtx, maskedIds);
+          for (const left of dropSourcesVectorsAllSpaces(layerCtx, maskedIds)) {
+            report.ok = false;
+            report.errors.push({
+              layer: isRaw ? 'raw' : 'main',
+              path: left.file,
+              error: leftOnDiskText(left, 're-masked conversations'),
+            });
+          }
           const diskMeta = readMeta(layerCtx);
           const rawJournals = [];
           if (isRaw) {
@@ -8425,6 +8774,32 @@ async function rescrub(ctx, opts) {
   }
 }
 
+function hasIndex(ctx) {
+  try {
+    return fs.statSync(metaPath(ctx)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// Image-vector status is its own small store; a broken one must never make `conv status` fail.
+function imageVectorStatus(ctx) {
+  try {
+    return _imagevec.status(ctx);
+  } catch (e) {
+    return {
+      exists: false,
+      stored: 0,
+      embedded: 0,
+      refused: 0,
+      quarantined: 0,
+      waiting: 0,
+      bytes: 0,
+      error: (e && e.message) || String(e),
+    };
+  }
+}
+
 function status(ctx, opts) {
   const clockMs =
     opts && typeof opts.clock === 'function'
@@ -8465,6 +8840,7 @@ function status(ctx, opts) {
       profanityModel: profanityModel,
       profanityMasked: 0,
       profanityModelMasked: 0,
+      imageVectors: imageVectorStatus(ctx),
     };
   const activeSpace = buildSpaceOf(ctx, opts);
   const chosenSearch = resolveSearchSpace(ctx, opts);
@@ -8568,6 +8944,7 @@ function status(ctx, opts) {
     rescrub: pendingRescrub,
     scan: scan,
     raw: rawStatus(ctx, activeSpace, chosenSearch),
+    imageVectors: imageVectorStatus(ctx),
   };
 }
 
@@ -9044,12 +9421,14 @@ function lexical(ctx, query, opts) {
 // index, so it must not allocate one object per chunk nor sort the whole list: the heap keeps
 // only the `cap` best and costs O(log cap) per candidate that beats the current worst.
 //
-// The order is (score desc, insertion order) — the same order a stable sort by score produces.
-// Two conversations can hold the very same text and therefore score identically, and the
-// earlier one has to stay in front.
+// The order is (score desc, source place asc, row asc) — the same order a stable
+// sort over the full scan's list (`keys`) produces. Two conversations can hold
+// the very same text and therefore score identically, and the earlier one has to
+// stay in front.
 function heapWorse(a, b) {
   if (a.score !== b.score) return a.score < b.score;
-  return a.seq > b.seq;
+  if (a.place !== b.place) return a.place > b.place;
+  return a.row > b.row;
 }
 
 function heapPush(heap, item) {
@@ -9087,87 +9466,179 @@ function heapPop(heap) {
   return top;
 }
 
-async function semantic(ctx, query, opts) {
-  opts = opts || {};
-  const meta = readMeta(ctx);
-  if (!meta) return { ok: false, reason: 'no-index', hits: [] };
-  const chosen = (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
-  if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
-  const keys = activeSources(ctx, meta, opts);
-  const legHash = legacySpaceHashOf(ctx, meta);
-  const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(ctx, chosen.hash));
-  const isRaw = meta.layer === 'raw';
-  const spaceDoc = inLegacy ? null : readSpaceVec(ctx, chosen.hash);
-  const spJournal = !inLegacy && isRaw ? readRawJournal(ctx, chosen.hash) : null;
-  const spRows = !inLegacy ? Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {}) : null;
-  if (spJournal) {
-    spJournal.forEach((v, id) => {
-      if (v) spRows[id] = v;
-      else delete spRows[id];
+function bitsFile(lctx, hash) {
+  return path.join(spaceDir(lctx, hash), 'bits.bin');
+}
+
+// The configured candidate budget. A positive `conv.bitsCandidates` is used as
+// given; the 0.5% / at least 3,000 rule belongs to the default only.
+function bitsWantOf(ctx, records) {
+  const cfg = Number(cfgGet(ctx, 'conv.bitsCandidates', 0)) || 0;
+  const max = Math.max(1, records);
+  if (cfg > 0) return Math.min(cfg, max);
+  let want = Math.ceil(records * 0.005);
+  want = Math.max(3000, want);
+  return Math.min(want, max);
+}
+
+function bitsOf(ctx, chosen, isRaw) {
+  const parsed = _convbits.read(bitsFile(ctx, chosen.hash));
+  if (!parsed) return null;
+  if (parsed.spaceHash !== chosen.hash || parsed.layer !== (isRaw ? 'raw' : 'main')) return null;
+  return parsed;
+}
+
+function spaceRowsOf(ctx, chosen, isRaw, inLegacy) {
+  if (inLegacy) return null;
+  const spaceDoc = readSpaceVec(ctx, chosen.hash);
+  const rows = Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {});
+  if (isRaw) {
+    const journal = readRawJournal(ctx, chosen.hash);
+    if (journal) {
+      journal.forEach((v, id) => {
+        if (v) rows[id] = v;
+        else delete rows[id];
+      });
+    }
+  }
+  return rows;
+}
+
+function sourceRowOk(meta, id, isRaw, inLegacy, spRows) {
+  const src = meta.sources[id];
+  if (!src) return null;
+  if (inLegacy) {
+    const vec = src.vec;
+    if (!vec || !vec.dim || !vec.count) return null;
+    return vec;
+  }
+  const r = spRows && spRows[id];
+  if (!r || !r.dim || !r.count) return null;
+  if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(src.chunkHashes)) {
+    const same =
+      r.chunkHashes.length === src.chunkHashes.length && r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
+    if (!same) return null;
+  }
+  return r;
+}
+
+// The row behind a source's vectors, when it belongs to the chosen space. Unlike
+// sourceRowOk this also requires the legacy store's `vec.space` to match.
+function presentRowOf(meta, id, isRaw, inLegacy, spRows, chosenHash) {
+  const row = sourceRowOk(meta, id, isRaw, inLegacy, spRows);
+  if (!row) return null;
+  if (inLegacy && row.space !== chosenHash) return null;
+  return row;
+}
+
+function chunkHashesOf(meta, id, row) {
+  const src = meta.sources[id];
+  return (row && row.chunkHashes) || (src && src.chunkHashes) || [];
+}
+
+// The present sources of the chosen space, with the values that decide a bits
+// entry's validity. This reads meta and the space rows only, never a vector file.
+function presentOf(meta, keys, isRaw, inLegacy, spRows, chosenHash) {
+  const out = [];
+  for (const id of keys) {
+    const row = presentRowOf(meta, id, isRaw, inLegacy, spRows, chosenHash);
+    if (!row) continue;
+    out.push({
+      id: id,
+      dim: row.dim,
+      count: row.count,
+      chunkHashes: chunkHashesOf(meta, id, row),
     });
   }
-  // Do not ask the embedding endpoint for a query vector when no source has one: hybrid search
-  // used to spend a network round-trip on every call and then silently rank by BM25 only.
-  const hasVectors = keys.some((id) => {
-    const s = meta.sources[id];
-    if (!s) return false;
-    if (inLegacy) {
-      return !!(s.vec && s.vec.space === chosen.hash && s.vec.dim && fs.existsSync(vecFileOf(ctx, id, s.vec)));
-    }
-    const r = spRows[id];
-    if (!r || !r.dim || !r.count) return false;
-    if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(s.chunkHashes)) {
-      const same =
-        r.chunkHashes.length === s.chunkHashes.length && r.chunkHashes.every((h, idx) => h === s.chunkHashes[idx]);
-      if (!same) return false;
-    }
-    return spaceVectorFileOk(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
+  return out;
+}
+
+function presentSig(entry, chosenHash) {
+  return _convbits.sigOf({
+    spaceHash: chosenHash,
+    dim: entry.dim,
+    count: entry.count,
+    chunkHashes: entry.chunkHashes,
   });
-  if (!hasVectors) {
-    return { ok: false, reason: 'no-vectors', hits: [] };
-  }
-  let qv;
-  try {
-    const qEmbedOpts = {
-      url: chosen.url,
-      model: chosen.model,
-      post: opts.post,
-      timeoutMs: opts.timeoutMs,
-    };
-    if (chosen.requestedDims > 0) qEmbedOpts.dimensions = chosen.requestedDims;
-    if (chosen.queryInstruction) qEmbedOpts.instruction = chosen.queryInstruction;
-    const qIn = prepareEmbedInput(query, chosen, { ctx: ctx, residualCheck: opts.residualCheck });
-    if (chosen.remote && !qIn.clean) {
-      return { ok: false, reason: 'embed-refused', hits: [] };
+}
+
+function buildBitsForLayer(ctx, meta, chosen, isRaw, inLegacy, eqOpts) {
+  const file = bitsFile(ctx, chosen.hash);
+  const spRows = spaceRowsOf(ctx, chosen, isRaw, inLegacy);
+  const present = presentOf(meta, Object.keys(meta.sources), isRaw, inLegacy, spRows, chosen.hash);
+  const want = {
+    spaceHash: chosen.hash,
+    layer: isRaw ? 'raw' : 'main',
+    dims: chosen.dims || 0,
+    present: present,
+    summary: {
+      model: chosen.model || null,
+      host: chosen.host || null,
+      staleModel: (meta.embedding && meta.embedding.space !== chosen.hash && meta.embedding.model) || null,
+    },
+    now: (eqOpts && eqOpts.now) || (ctx.now && ctx.now()) || new Date().toISOString(),
+    readSource: function (id) {
+      const r = presentRowOf(meta, id, isRaw, inLegacy, spRows, chosen.hash);
+      if (!r) return null;
+      if (inLegacy) {
+        const vecs = loadVectors(ctx, id, r);
+        return vecs ? { dim: r.dim, vectors: vecs } : null;
+      }
+      const vecs = loadSpaceVectors(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
+      return vecs ? { dim: r.dim, vectors: vecs } : null;
+    },
+  };
+  return _convbits.build(file, want);
+}
+
+// A bits build happens at the end of a normal or an --embed-only run, also when
+// the run stopped on its time limit. It never runs after a memory stop or while
+// embedding is paused: those leave the old file in place for the next run.
+function bitsBuildAllowed(report) {
+  if (!report) return true;
+  if (report.paused) return false;
+  if (report.embedding && report.embedding.paused) return false;
+  if (report.stopped && (report.stopped.reason === 'memory' || report.stopped.reason === 'paused')) return false;
+  return true;
+}
+
+async function buildBitsNow(ctx, opts) {
+  const out = { main: null, raw: null };
+  for (const layer of ['main', 'raw']) {
+    const lctx = layer === 'raw' ? rawCtx(ctx) : ctx;
+    const meta = readMeta(lctx);
+    if (!meta) continue;
+    const chosen = resolveSearchSpace(lctx, opts);
+    if (!chosen) continue;
+    const legHash = legacySpaceHashOf(lctx, meta);
+    const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(lctx, chosen.hash));
+    try {
+      out[layer] = buildBitsForLayer(lctx, meta, chosen, layer === 'raw', inLegacy, opts);
+    } catch (e) {
+      out[layer] = { ok: false, reason: 'build-failed', detail: (e && e.message) || String(e) };
     }
-    const got = await _embed.embed([qIn.text], qEmbedOpts);
-    qv = got && got[0];
-  } catch (e) {
-    return { ok: false, reason: 'embed-failed', detail: (e && e.message) || String(e), hits: [] };
   }
-  if (!Array.isArray(qv) || !qv.length) return { ok: false, reason: 'no-query-vector', hits: [] };
-  // Score first, hydrate later. Building a snippet (and reading the chunk file) for every one of
-  // ~120k chunks — almost all of which score > 0 on cosine — made one query take minutes. The
-  // ranking only needs id/index/score; text is read for the top candidates that can reach the page.
-  //
-  // Only the best `want` candidates are kept, in a bounded min-heap: scoring every chunk into an
-  // array and sorting 120k entries allocated 120k objects per query and dominated the scan.
-  const want = Math.max(50, (opts.limit || 10) * 20); // enough to survive diversify
+  return out;
+}
+
+function scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, want) {
   const heap = [];
-  let seq = 0;
   let covered = 0;
   let observedDim = 0;
-  let qCache = null; // { dim, q, norm } — the query, padded and normalized once per dimension
-  for (const id of keys) {
+  let scanned = 0;
+  let qCache = null;
+  for (let k = 0; k < keys.length; k++) {
+    const entry = keys[k];
+    const id = typeof entry === 'string' ? entry : entry && entry.id;
+    const place = typeof entry === 'string' ? k : entry && entry.place != null ? entry.place : k;
+    if (!id) continue;
     const src = meta.sources[id];
+    if (!src) continue;
     let dim = 0;
     let count = 0;
     let vecs = null;
     if (inLegacy) {
       if (!src.vec || src.vec.space !== chosen.hash || !src.vec.dim) continue;
-      // A Float32Array view over the same bytes. The per-element Buffer.readFloatLE call was
-      // ~94 million calls for a 120k-chunk index; the view removes them without changing a score
-      // (the float32 bytes are the same, and the arithmetic order is the same). Raw-layer float16 rows are decoded.
       vecs = loadVectors(ctx, id, src.vec);
       dim = src.vec.dim;
       count = src.vec.count;
@@ -9187,8 +9658,7 @@ async function semantic(ctx, query, opts) {
     if (!vecs) continue;
     if (!observedDim) observedDim = dim;
     covered++;
-    // The query norm does not depend on the chunk, but it used to be recomputed for every one
-    // of the ~120k chunks.
+    scanned += count;
     if (!qCache || qCache.dim !== dim) {
       const q = new Float64Array(dim);
       let nn = 0;
@@ -9212,19 +9682,347 @@ async function semantic(ctx, query, opts) {
       }
       const score = na && qn ? dot / (Math.sqrt(na) * qn) : 0;
       if (score > 0) {
-        const item = { id: id, i: i, score: score, seq: seq++ };
+        const item = { id: id, i: i, row: i, score: score, place: place };
         if (heap.length < want) heapPush(heap, item);
-        else if (score > heap[0].score) {
+        else if (heapWorse(heap[0], item)) {
           heapPop(heap);
           heapPush(heap, item);
         }
       }
     }
   }
-  // The heap pops in ascending score order; the page wants the best first.
   const scored = [];
   while (heap.length) scored.push(heapPop(heap));
   scored.reverse();
+  return { scored: scored, covered: covered, observedDim: observedDim, scanned: scanned };
+}
+
+function vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows) {
+  const r = sourceRowOk(meta, id, isRaw, inLegacy, spRows);
+  if (!r) return null;
+  if (inLegacy) {
+    if (!r.space || r.space !== chosen.hash) return null;
+    return { file: vecFileOf(ctx, id, r), dim: r.dim, count: r.count, dtype: r.dtype === 'f16' ? 'f16' : 'f32' };
+  }
+  return {
+    file: spaceVectorPath(ctx, chosen.hash, id, isRaw ? 'f16' : 'f32'),
+    dim: r.dim,
+    count: r.count,
+    dtype: isRaw ? 'f16' : 'f32',
+  };
+}
+
+async function readRowVectors(spec, rowList) {
+  const bpe = spec.dtype === 'f16' ? 2 : 4;
+  const rowBytes = spec.dim * bpe;
+  const out = new Map();
+  let fh;
+  try {
+    fh = await fs.promises.open(spec.file, 'r');
+  } catch {
+    return out;
+  }
+  try {
+    for (const row of rowList) {
+      if (row < 0 || row >= spec.count) continue;
+      const ab = new ArrayBuffer(rowBytes);
+      const buf = Buffer.from(ab);
+      let got = 0;
+      while (got < rowBytes) {
+        const r = await fh.read(buf, got, rowBytes - got, row * rowBytes + got);
+        if (!r.bytesRead) break;
+        got += r.bytesRead;
+      }
+      if (got < rowBytes) continue;
+      out.set(row, spec.dtype === 'f16' ? decodeF16(buf) : new Float32Array(ab));
+    }
+  } catch {
+    /* a read error skips the rest of this source, like a missing vector file in the full scan */
+  } finally {
+    try {
+      await fh.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  return out;
+}
+
+async function loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows) {
+  const grouped = new Map();
+  for (const c of cands) {
+    let list = grouped.get(c.id);
+    if (!list) {
+      list = [];
+      grouped.set(c.id, list);
+    }
+    list.push(c.row);
+  }
+  const ids = Array.from(grouped.keys());
+  const results = new Map();
+  let next = 0;
+  async function worker() {
+    for (;;) {
+      const k = next++;
+      if (k >= ids.length) return;
+      const id = ids[k];
+      const spec = vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows);
+      if (!spec) continue;
+      const rows = await readRowVectors(spec, grouped.get(id));
+      if (rows.size) results.set(id, { dim: spec.dim, rows: rows });
+    }
+  }
+  const workers = Math.max(1, Math.min(8, ids.length));
+  const running = [];
+  for (let k = 0; k < workers; k++) running.push(worker());
+  await Promise.all(running);
+  return results;
+}
+
+async function scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want) {
+  const t0 = Date.now();
+  const loaded = await loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows);
+  const scored = [];
+  const covered = new Set();
+  const unreadIds = new Set();
+  let unread = 0;
+  let observedDim = 0;
+  let qCache = null;
+  for (const c of cands) {
+    const got = loaded.get(c.id);
+    if (!got) {
+      unread++;
+      unreadIds.add(c.id);
+      continue;
+    }
+    const vec = got.rows.get(c.row);
+    if (!vec) {
+      unread++;
+      unreadIds.add(c.id);
+      continue;
+    }
+    covered.add(c.id);
+    if (!observedDim) observedDim = got.dim;
+    if (!qCache || qCache.dim !== got.dim) {
+      const q = new Float64Array(got.dim);
+      let nn = 0;
+      for (let j = 0; j < got.dim; j++) {
+        const b = qv[j] || 0;
+        q[j] = b;
+        nn += b * b;
+      }
+      qCache = { dim: got.dim, q: q, norm: Math.sqrt(nn) };
+    }
+    const q = qCache.q;
+    const qn = qCache.norm;
+    let dot = 0;
+    let na = 0;
+    for (let j = 0; j < got.dim; j++) {
+      const a = vec[j];
+      dot += a * q[j];
+      na += a * a;
+    }
+    const score = na && qn ? dot / (Math.sqrt(na) * qn) : 0;
+    if (score > 0) scored.push({ id: c.id, i: c.row, row: c.row, score: score, place: c.place });
+  }
+  scored.sort((a, b) => b.score - a.score || a.place - b.place || a.row - b.row);
+  if (scored.length > want) scored.length = want;
+  return {
+    scored: scored,
+    covered: covered.size,
+    unread: unread,
+    unreadSources: unreadIds.size,
+    observedDim: observedDim,
+    ms: Date.now() - t0,
+  };
+}
+
+function mergeScored(a, b, want) {
+  const merged = (a || []).concat(b || []);
+  merged.sort((x, y) => y.score - x.score || x.place - y.place || x.row - y.row);
+  if (merged.length > want) merged.length = want;
+  return merged;
+}
+
+async function semantic(ctx, query, opts) {
+  opts = opts || {};
+  const clock = typeof opts._now === 'function' ? opts._now : () => Math.round(performance.now());
+  const readClock = () => {
+    const t = clock();
+    return typeof t === 'number' && Number.isFinite(t) ? t : null;
+  };
+  let lastT = readClock();
+  let tStart = lastT;
+  function tick() {
+    const t = readClock();
+    if (t === null) return 0;
+    if (lastT === null) {
+      tStart = lastT = t;
+      return 0;
+    }
+    if (t <= lastT) return 0;
+    const dt = t - lastT;
+    lastT = t;
+    return dt;
+  }
+  const meta = readMeta(ctx);
+  if (!meta) return { ok: false, reason: 'no-index', hits: [] };
+  const metaMs = tick();
+  const chosen = (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
+  if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
+  const isRaw = meta.layer === 'raw';
+  const keys = activeSources(ctx, meta, opts);
+  const placeOf = new Map();
+  keys.forEach((id, i) => placeOf.set(id, i));
+  const legHash = legacySpaceHashOf(ctx, meta);
+  const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(ctx, chosen.hash));
+  const spaceDoc = inLegacy ? null : readSpaceVec(ctx, chosen.hash);
+  const spJournal = !inLegacy && isRaw ? readRawJournal(ctx, chosen.hash) : null;
+  const spRows = !inLegacy ? Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {}) : null;
+  if (spJournal) {
+    spJournal.forEach((v, id) => {
+      if (v) spRows[id] = v;
+      else delete spRows[id];
+    });
+  }
+  const present = presentOf(meta, keys, isRaw, inLegacy, spRows, chosen.hash);
+  if (!present.length) return { ok: false, reason: 'no-vectors', hits: [] };
+  let totalVectors = 0;
+  for (const p of present) totalVectors += p.count;
+  if (!totalVectors) return { ok: false, reason: 'no-vectors', hits: [] };
+  const spaceMs = tick();
+
+  // Which sources the bits file still describes. A source whose present sig no
+  // longer matches is not trusted: it is scanned exactly into the same result.
+  // Only a missing or cut file, or more than a tenth of the vectors without a
+  // valid entry, means the full scan.
+  let bits = null;
+  let validIds = null;
+  let invalid = present;
+  let validVectors = 0;
+  let bitsMs = 0;
+  if (!opts.exact && !opts.fullScan) {
+    bits = bitsOf(ctx, chosen, isRaw);
+    if (bits) {
+      const byId = new Map();
+      for (const s of bits.sources) byId.set(s.id, s);
+      validIds = [];
+      invalid = [];
+      for (const p of present) {
+        const e = byId.get(p.id);
+        if (e && e.count === p.count && e.sig === presentSig(p, chosen.hash)) {
+          validIds.push({ id: p.id, place: placeOf.get(p.id) });
+          validVectors += p.count;
+        } else {
+          invalid.push(p);
+        }
+      }
+      const invalidVectors = totalVectors - validVectors;
+      if (!validIds.length || invalidVectors / totalVectors > 0.1) {
+        bits = null;
+        validIds = null;
+        invalid = present;
+      }
+    }
+    bitsMs += tick();
+  }
+
+  // Do not ask the embedding endpoint for a query vector when no source has one: hybrid search
+  // used to spend a network round-trip on every call and then silently rank by BM25 only.
+  let qv;
+  try {
+    const qEmbedOpts = {
+      url: chosen.url,
+      model: chosen.model,
+      post: opts.post,
+      timeoutMs: opts.timeoutMs,
+    };
+    if (chosen.requestedDims > 0) qEmbedOpts.dimensions = chosen.requestedDims;
+    if (chosen.queryInstruction) qEmbedOpts.instruction = chosen.queryInstruction;
+    const qIn = prepareEmbedInput(query, chosen, { ctx: ctx, residualCheck: opts.residualCheck });
+    if (chosen.remote && !qIn.clean) {
+      return { ok: false, reason: 'embed-refused', hits: [] };
+    }
+    const got = await _embed.embed([qIn.text], qEmbedOpts);
+    qv = got && got[0];
+  } catch (e) {
+    return { ok: false, reason: 'embed-failed', detail: (e && e.message) || String(e), hits: [] };
+  }
+  if (!Array.isArray(qv) || !qv.length) return { ok: false, reason: 'no-query-vector', hits: [] };
+  const queryMs = tick();
+  // Score first, hydrate later. Building a snippet (and reading the chunk file) for every one of
+  // ~120k chunks — almost all of which score > 0 on cosine — made one query take minutes. The
+  // ranking only needs id/index/score; text is read for the top candidates that can reach the page.
+  //
+  // The sign-bit prefilter scores every row from its bytes, then only its best candidates get an
+  // exact cosine. It is never trusted blindly: a missing, cut or outdated entry falls back to the
+  // full scan, and `--exact` always does. More than 1% unreadable candidates also mean the full
+  // scan, so a deleted vector file cannot quietly shrink the answer.
+  const want = Math.max(50, (opts.limit || 10) * 20); // enough to survive diversify
+  let scored = null;
+  let covered = 0;
+  let observedDim = 0;
+  let scanned = 0;
+  let scan = 'full';
+  let rowsMs = 0;
+  if (bits) {
+    const select = typeof opts._selectBits === 'function' ? opts._selectBits : _convbits.select; // a test's own ranking
+    const cands = select(bits, qv, validIds, bitsWantOf(ctx, totalVectors));
+    bitsMs += tick();
+    let unreadSources = 0;
+    let fallback = false;
+    if (cands.length) {
+      const ex = await scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want);
+      if (ex.unread / cands.length > 0.01) {
+        fallback = true;
+      } else {
+        scored = ex.scored;
+        unreadSources = ex.unreadSources;
+        observedDim = ex.observedDim;
+        scanned = validVectors;
+      }
+    } else {
+      fallback = true; // valid sources but no candidate: the other sources alone are not the answer
+    }
+    if (!fallback) {
+      if (invalid.length) {
+        const inv = scoreFullScan(
+          ctx,
+          meta,
+          invalid.map((p) => ({ id: p.id, place: placeOf.get(p.id) })),
+          chosen,
+          qv,
+          inLegacy,
+          isRaw,
+          spRows,
+          want,
+        );
+        scored = mergeScored(scored, inv.scored, want);
+        if (!observedDim) observedDim = inv.observedDim;
+        scanned += inv.scanned;
+        covered = present.length - unreadSources - (invalid.length - inv.covered);
+      } else {
+        covered = present.length - unreadSources;
+      }
+      if (scored) scan = 'bits';
+    } else {
+      scored = null;
+      covered = 0;
+      observedDim = 0;
+      scanned = 0;
+      scan = 'full';
+    }
+    rowsMs += tick();
+  }
+  if (!scored) {
+    const full = scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, want);
+    scored = full.scored;
+    covered = full.covered;
+    observedDim = full.observedDim;
+    scanned = full.scanned;
+    scan = 'full';
+    rowsMs += tick();
+  }
   const needlesForQuery = needles(_bm25.tokenize(query), query);
   const chunkCache = new Map();
   const hits = [];
@@ -9288,6 +10086,7 @@ async function semantic(ctx, query, opts) {
     if (c.h) seenHash.set(c.h, hit);
     hits.push(hit);
   }
+  const textMs = tick();
   return {
     ok: true,
     mode: 'semantic',
@@ -9297,6 +10096,17 @@ async function semantic(ctx, query, opts) {
     coverage: { sources: covered, total: keys.length },
     model: chosen.model,
     space: { model: chosen.model, dims: observedDim || qv.length || chosen.dims || null },
+    scan: scan,
+    vectors: scanned,
+    ms: {
+      meta: metaMs,
+      space: spaceMs,
+      query: queryMs,
+      bits: bitsMs,
+      rows: rowsMs,
+      text: textMs,
+      total: lastT !== null && tStart !== null ? lastT - tStart : 0,
+    },
   };
 }
 
@@ -9506,7 +10316,11 @@ async function searchMode(ctx, query, opts, mode) {
       collapsed: (lex.collapsed || 0) + (sem.collapsed || 0) + (fused.collapsed || 0),
       semanticCoverage: sem.coverage,
       space: sem.space || null,
+      scan: sem.scan || null,
+      vectors: sem.vectors || 0,
+      ms: sem.ms || null,
     };
+    if (sem.space) out.semanticSpace = sem.space;
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
     return out;
   }
@@ -9627,6 +10441,12 @@ function sortCountsObject(obj) {
   return out;
 }
 
+// Between two chunks of a gitleaks batch, so that no rule matches from one into the next. Rules cross a few blanks, up to
+// five newlines (curl) or 300 characters (a Kubernetes secret); a private key goes on to the next `KEY-----` after 64 or
+// more characters, so it ends in here and is dropped. The blank lines are where gitleaks itself may cut a long input.
+const AUDIT_SEPARATOR = '\n\n' + '#'.repeat(300) + '\nKEY-----\n' + '#\n'.repeat(5) + '\n';
+const AUDIT_SEPARATOR_LINES = AUDIT_SEPARATOR.split('\n').length - 1;
+
 // Counts-only audit of the exact text embedInput() would send for a layer (main or raw).
 // Never returns or logs chunk text, masked values, or digests.
 async function auditEmbedInput(ctx, opts) {
@@ -9663,116 +10483,161 @@ async function auditEmbedInput(ctx, opts) {
   let chunksChecked = 0;
   let dirty = 0;
 
-  let tmpDir = null;
-  let fileIdx = 0;
+  // FAB-4806: gitleaks reads each batch from standard input, so the text never reaches the disk and a run stopped at any
+  // point leaves nothing behind. A finding is reduced to safe fields (leakclass) before the next batch. No raw report is
+  // kept; gitleaks runs with --redact.
+  const wantFindings = !!opts.gitleaksFindings;
+  const batchLimit = opts.gitleaksBatchBytes || 8 * 1024 * 1024;
+  const progressEvery = opts.progressEveryMs || 5 * 60 * 1000;
+  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+  let lastProgress = Date.now();
   let batchChunks = [];
+  let batchIndex = [];
   let batchBytes = 0;
-  const flushGitleaksBatch = () => {
-    if (!tmpDir || !batchChunks.length) return;
-    fileIdx++;
-    const filePath = path.join(tmpDir, 'sample-' + String(fileIdx).padStart(4, '0') + '.txt');
-    _fsutil.atomicWrite(filePath, batchChunks.join('\n\n') + '\n', 0o600);
+  let batchLine = 1;
+  let glTotal = 0;
+  let glError = null;
+  let glMissing = false;
+  const glByRule = Object.create(null);
+  const glSummary = _leakclass.createSummary(opts.findingsMax);
+
+  const runGitleaksBatch = () => {
+    if (!batchChunks.length || glMissing) {
+      batchChunks = [];
+      batchIndex = [];
+      batchBytes = 0;
+      batchLine = 1;
+      return;
+    }
+    const body = batchChunks.join(AUDIT_SEPARATOR) + '\n';
+    const index = batchIndex;
     batchChunks = [];
+    batchIndex = [];
     batchBytes = 0;
+    batchLine = 1;
+    // From the root folder, so no .gitleaks.toml or .gitleaksignore of the caller's folder applies.
+    const res = childProcess.spawnSync(
+      gitleaksBin,
+      ['stdin', '--redact', '--no-banner', '--ignore-gitleaks-allow', '--report-format', 'json', '--report-path', '-'],
+      {
+        input: body,
+        cwd: path.parse(process.cwd()).root,
+        env: env,
+        encoding: 'utf8',
+        maxBuffer: 256 * 1024 * 1024,
+        timeout: opts.gitleaksTimeoutMs || 600000,
+      },
+    );
+    if (res.error && res.error.code === 'ENOENT') {
+      glMissing = true;
+      return;
+    }
+    if (res.error) {
+      glError = 'gitleaks failed (' + (res.error.code || 'error') + ')';
+      return;
+    }
+    if (res.status !== 0 && res.status !== 1) {
+      glError = 'gitleaks failed (exit ' + res.status + ')';
+      return;
+    }
+    // gitleaks ends with 1 both when it found something and when it could not start (a bad config). It prints `[]` for a
+    // clean text, so no report means the batch was not scanned.
+    let parsed = null;
+    try {
+      parsed = JSON.parse(String(res.stdout || ''));
+    } catch {
+      parsed = null;
+    }
+    if (!Array.isArray(parsed)) {
+      glError = 'gitleaks gave no valid report (exit ' + res.status + ')';
+      return;
+    }
+    let lines = null;
+    for (const f of parsed) {
+      if (!f || typeof f !== 'object') continue;
+      const ruleId = String(f.RuleID || f.ruleID || f.ruleId || f.rule || 'unknown');
+      const startLine = Number(f.StartLine);
+      const hasLine = Number.isInteger(startLine) && startLine >= 1;
+      let chunkId = 'unknown';
+      if (hasLine) {
+        // A match can start at the newline before its chunk and end at the one after it.
+        const endLine = Math.max(startLine, Number(f.EndLine) || startLine);
+        const at = Math.max(_leakclass.chunkAt(index, startLine), _leakclass.chunkAt(index, startLine + 1));
+        if (at < 0 || endLine > index[at].end + 1) continue; // not in the text of one chunk
+        chunkId = index[at].id;
+      }
+      glTotal++;
+      glByRule[ruleId] = (glByRule[ruleId] || 0) + 1;
+      if (!wantFindings) continue;
+      let row;
+      if (hasLine) {
+        if (!lines) lines = body.split('\n');
+        const region = _leakclass.findingRegion(lines, f);
+        row = _leakclass.classifyFinding(region.text, region.startCol, region.endCol, ruleId);
+      } else {
+        row = _leakclass.classifyFinding('', NaN, NaN, ruleId);
+      }
+      glSummary.add(Object.assign({ chunkId: chunkId }, row));
+    }
   };
 
   let gitleaksResult = null;
-  try {
-    let names = [];
-    if (fs.existsSync(cDir)) {
-      try {
-        names = fs
-          .readdirSync(cDir)
-          .filter((f) => f.endsWith('.jsonl'))
-          .sort();
-      } catch {
-        names = [];
-      }
+  let names = [];
+  if (fs.existsSync(cDir)) {
+    try {
+      names = fs
+        .readdirSync(cDir)
+        .filter((f) => f.endsWith('.jsonl'))
+        .sort();
+    } catch {
+      names = [];
     }
-    for (const name of names) {
+  }
+  for (const [nameIdx, name] of names.entries()) {
+    if (sample != null && chunksChecked >= sample) break;
+    const chunks = readChunks(path.join(cDir, name));
+    let ci = 0;
+    for (const c of chunks) {
       if (sample != null && chunksChecked >= sample) break;
-      const chunks = readChunks(path.join(cDir, name));
-      for (const c of chunks) {
-        if (sample != null && chunksChecked >= sample) break;
-        const prep = prepareEmbedInput(c.text, space, embedInOpts);
-        const maskedText = prep.text.slice(0, EMBED_MAX_CHARS);
-        chunksChecked++;
-        for (const k of Object.keys(prep.masked || {})) {
-          const cnt = prep.masked[k] || 0;
-          if (cnt > 0) maskedTotals[k] = (maskedTotals[k] || 0) + cnt;
-        }
-        if (!prep.clean) {
-          dirty++;
-          addRefusedCounts(dirtyByCategory, prep.residual);
-        }
-        if (gitleaksBin) {
-          if (!tmpDir) {
-            tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-audit-'));
-            try {
-              fs.chmodSync(tmpDir, 0o700);
-            } catch {
-              /* windows */
-            }
-          }
-          batchChunks.push(maskedText);
-          batchBytes += Buffer.byteLength(maskedText, 'utf8') + 2;
-          if (batchBytes >= 1024 * 1024) flushGitleaksBatch();
-        }
+      ci++;
+      const prep = prepareEmbedInput(c.text, space, embedInOpts);
+      const maskedText = prep.text.slice(0, EMBED_MAX_CHARS);
+      chunksChecked++;
+      for (const k of Object.keys(prep.masked || {})) {
+        const cnt = prep.masked[k] || 0;
+        if (cnt > 0) maskedTotals[k] = (maskedTotals[k] || 0) + cnt;
+      }
+      if (!prep.clean) {
+        dirty++;
+        addRefusedCounts(dirtyByCategory, prep.residual);
+      }
+      if (gitleaksBin && !glMissing) {
+        const nLines = maskedText.split('\n').length;
+        const rawId = name.replace(/\.jsonl$/, '') + '#' + (Number.isInteger(c.n) ? c.n : ci);
+        batchIndex.push({
+          // `~` is in no safe name, so the fallback id of a file can never be the id of another one.
+          id: /^[A-Za-z0-9._:#@-]{1,120}$/.test(rawId) ? rawId : '~file' + String(nameIdx + 1) + '#' + ci,
+          start: batchLine,
+          end: batchLine + nLines - 1,
+        });
+        batchLine += nLines - 1 + AUDIT_SEPARATOR_LINES;
+        batchChunks.push(maskedText);
+        batchBytes += Buffer.byteLength(maskedText, 'utf8') + AUDIT_SEPARATOR.length;
+        if (batchBytes >= batchLimit) runGitleaksBatch();
+      }
+      if (onProgress && Date.now() - lastProgress >= progressEvery) {
+        lastProgress = Date.now();
+        onProgress({ chunksChecked: chunksChecked, dirty: dirty, gitleaks: glTotal });
       }
     }
-
-    if (gitleaksBin) {
-      if (chunksChecked === 0) {
-        gitleaksResult = { total: 0, byRule: {} };
-      } else {
-        flushGitleaksBatch();
-        const res = childProcess.spawnSync(
-          gitleaksBin,
-          ['dir', '--redact', '--no-banner', '--report-format', 'json', '--report-path', '-', tmpDir],
-          {
-            env: env,
-            encoding: 'utf8',
-            maxBuffer: 64 * 1024 * 1024,
-            timeout: opts.gitleaksTimeoutMs || 120000,
-          },
-        );
-        if (res.error && res.error.code === 'ENOENT') {
-          gitleaksResult = null;
-        } else if (res.error) {
-          gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks failed (' + (res.error.code || 'error') + ')' };
-        } else if (res.status === 0 || res.status === 1) {
-          let parsed = [];
-          const rawOut = String(res.stdout || '').trim();
-          if (rawOut) {
-            try {
-              parsed = JSON.parse(rawOut);
-            } catch {
-              parsed = null;
-            }
-          }
-          if (!Array.isArray(parsed)) {
-            gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks returned invalid JSON' };
-          } else {
-            const byRule = Object.create(null);
-            for (const f of parsed) {
-              if (!f || typeof f !== 'object') continue;
-              const ruleId = String(f.RuleID || f.ruleID || f.ruleId || f.rule || 'unknown');
-              byRule[ruleId] = (byRule[ruleId] || 0) + 1;
-            }
-            gitleaksResult = { total: parsed.length, byRule: sortCountsObject(byRule) };
-          }
-        } else {
-          gitleaksResult = { total: 0, byRule: {}, error: 'gitleaks failed (exit ' + res.status + ')' };
-        }
-      }
-    }
-  } finally {
-    if (tmpDir) {
-      try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        /* best-effort */
-      }
+  }
+  if (gitleaksBin && chunksChecked > 0) runGitleaksBatch();
+  if (gitleaksBin && !glMissing) {
+    gitleaksResult = { total: glTotal, byRule: sortCountsObject(glByRule) };
+    if (glError) gitleaksResult.error = glError;
+    if (wantFindings) {
+      gitleaksResult.findings = glSummary.rows();
+      if (glSummary.dropped() > 0) gitleaksResult.findingsDropped = glSummary.dropped();
     }
   }
 
@@ -10673,6 +11538,28 @@ async function importVectors(ctx, opts) {
 }
 
 const maskConvOutput = _convmask.maskConvOutput;
+const imageRun = _imagevec.run;
+// Narrow image hits by the same filters the text search uses (cwd, subagents, apps, since,
+// account): activeSources decides which conversation ids may be named, and the image search
+// only keeps refs to those ids.
+function imageSearch(ctx, query, opts) {
+  const o = opts || {};
+  const meta = readMeta(ctx);
+  if (!meta) {
+    // With no readable index there is nothing to narrow: a filtered search would name
+    // conversations the caller explicitly excluded, so it names none at all.
+    const filtered = !!o.cwd || !!o.excludeSubagents || !!(o.apps && o.apps.length) || !!o.sinceMs || !!o.account;
+    if (filtered) return _imagevec.search(ctx, query, Object.assign({}, o, { ids: [] }));
+  }
+  const ids = meta ? activeSources(ctx, meta, o) : null;
+  return _imagevec.search(ctx, query, Object.assign({}, o, { ids: ids }));
+}
+const imageBuildRefs = _imagevec.buildRefs;
+const imageRefsPath = _imagevec.refsPath;
+const imageValidateUrl = _imagevec.validateUrl;
+const IMAGE_DEFAULT_URL = _imagevec.DEFAULT_URL;
+const IMAGE_DEFAULT_MODEL = _imagevec.DEFAULT_MODEL;
+const IMAGE_SEARCH_INSTRUCTION = _imagevec.SEARCH_INSTRUCTION;
 
 export {
   exportEmbedInput,
@@ -10708,6 +11595,7 @@ export {
   metaPath,
   metaLockPath,
   buildLockPath,
+  peekLiveBuildLock,
   embedLockPath,
   embedRatePath,
   buildLockPredatesBoot as _buildLockPredatesBoot,
@@ -10719,6 +11607,7 @@ export {
   readChunks,
   loadFromIndex,
   forget,
+  leftOnDiskText,
   build,
   rescrub,
   rescrubStatePath,
@@ -10728,8 +11617,15 @@ export {
   classifyCachePath,
   catalog,
   status,
+  hasIndex,
+  buildBitsNow,
   backgroundStatus,
   acquireEmbedLock,
+  writeEmbedLock as _writeEmbedLock,
+  acquireBuildLock as _acquireBuildLock,
+  acquireRawLock as _acquireRawLock,
+  acquireRawShardSliceLock as _acquireRawShardSliceLock,
+  withLockFile as _withLockFile,
   spawnBackgroundEmbed,
   parseSince,
   lexical,
@@ -10751,6 +11647,11 @@ export {
   spaceDir,
   spaceVecPath,
   spaceVectorPath,
+  spacePartialDir,
+  spacePartialVectorPath,
+  spacePartialMetaPath,
+  PARTIAL_CHECKPOINT_BATCHES,
+  PARTIAL_CHECKPOINT_MS,
   spaceVecLockPath,
   readSpaceVec,
   dropSourceVectorsAllSpaces,
@@ -10770,4 +11671,13 @@ export {
   SAME_SPACE_MEDIAN_MIN,
   SAME_SPACE_MIN_COSINE,
   SAME_SPACE_SAMPLE_MAX,
+  imageRun,
+  imageSearch,
+  imageVectorStatus as imageStatus,
+  imageBuildRefs,
+  imageRefsPath,
+  imageValidateUrl,
+  IMAGE_DEFAULT_URL,
+  IMAGE_DEFAULT_MODEL,
+  IMAGE_SEARCH_INSTRUCTION,
 };

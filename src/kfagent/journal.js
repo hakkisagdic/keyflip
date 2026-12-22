@@ -185,6 +185,7 @@ function advance(ctx, id, step, update) {
   if (update.previous !== undefined) rec.previous = update.previous;
   if (update.previousOrg !== undefined) rec.previousOrg = update.previousOrg;
   if (update.turnWaitStartedAt !== undefined) rec.turnWaitStartedAt = update.turnWaitStartedAt;
+  if (update.exhaustedGraceStartedAt !== undefined) rec.exhaustedGraceStartedAt = update.exhaustedGraceStartedAt;
   // The switch gate's memory between ticks (switchgate.tick): when it started, which jobs it saw, whose.
   if (update.gate !== undefined) rec.gate = update.gate;
   if (update.notified !== undefined) rec.notified = !!update.notified;
@@ -197,6 +198,20 @@ function advance(ctx, id, step, update) {
         return sanitizeSession(s, home);
       })
       .filter(Boolean);
+  }
+  // Ids of working sessions the turn edge let the restart proceed despite (exhausted grace or a
+  // bounded wait). The resume record reads them after a completed restart; close() preserves them.
+  if (Array.isArray(update.busySessions)) {
+    rec.busySessions = update.busySessions
+      .map(function (s) {
+        return typeof s === 'string' ? sanitizeText(s, home) : '';
+      })
+      .filter(Boolean)
+      .slice(0, 100);
+  }
+  if (update.busySkipped !== undefined) {
+    const n = Number(update.busySkipped);
+    rec.busySkipped = isFinite(n) && n > 0 ? Math.floor(n) : 0;
   }
   if (update.decisions && typeof update.decisions === 'object') {
     rec.decisions = Object.assign({}, rec.decisions || {}, update.decisions);

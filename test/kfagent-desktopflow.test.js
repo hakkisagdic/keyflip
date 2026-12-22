@@ -654,3 +654,52 @@ test('a manual desktop switch still waits for desktop.turnWaitSeconds only', asy
     assert.strictEqual(quits, 1);
   });
 });
+
+test('checkCooldown: skipInterval skips completed interval while keeping stopped and quit-failed guards (FAB-5033)', async function () {
+  const T = 10 * 3600 * 1000;
+
+  // Empty journal + completed at T-1h (A5, A6*, A7, safe-side non-boolean opts)
+  await withTempCtx(async function (ctx) {
+    assert.strictEqual(desktopflow.checkCooldown(ctx, 'a', T, 12), null);
+    assert.strictEqual(desktopflow.checkCooldown(ctx, 'a', T, 12, { skipInterval: true }), null);
+
+    const j = journal.open(ctx, { target: 'b', nowMs: T - 3600 * 1000 });
+    journal.close(ctx, j.id, 'completed', { nowMs: T - 3600 * 1000 });
+
+    assert.strictEqual(desktopflow.checkCooldown(ctx, 'a', T, 12), 'minimum switch interval active');
+    assert.strictEqual(desktopflow.checkCooldown(ctx, 'a', T, 12, { skipInterval: true }), null);
+
+    // Non-boolean / unknown opts values stay on the safe side (hold the interval)
+    for (const badOpts of [{ skipInterval: 'false' }, { skipInterval: 'true' }, { skipInterval: 1 }, null]) {
+      assert.strictEqual(desktopflow.checkCooldown(ctx, 'a', T, 12, badOpts), 'minimum switch interval active');
+    }
+  });
+
+  // Stopped for 'a' behind a newer completed flow for 'b' (A7 minHours=0 as well)
+  await withTempCtx(async function (ctx) {
+    const j1 = journal.open(ctx, { target: 'a', nowMs: T - 2 * 3600 * 1000 });
+    journal.close(ctx, j1.id, 'stopped', { nowMs: T - 2 * 3600 * 1000 });
+    const j2 = journal.open(ctx, { target: 'b', nowMs: T - 3600 * 1000 });
+    journal.close(ctx, j2.id, 'completed', { nowMs: T - 3600 * 1000 });
+
+    assert.strictEqual(
+      desktopflow.checkCooldown(ctx, 'a', T, 12, { skipInterval: true }),
+      'cooldown active after stopped switch for a',
+    );
+    assert.strictEqual(desktopflow.checkCooldown(ctx, 'a', T, 0), null);
+    assert.strictEqual(desktopflow.checkCooldown(ctx, 'a', T, 0, { skipInterval: true }), null);
+  });
+
+  // Quit-failed for 'a' behind a newer completed flow for 'b'
+  await withTempCtx(async function (ctx) {
+    const j1 = journal.open(ctx, { target: 'a', nowMs: T - 10 * 60 * 1000 });
+    journal.close(ctx, j1.id, 'quit-failed', { nowMs: T - 10 * 60 * 1000 });
+    const j2 = journal.open(ctx, { target: 'b', nowMs: T - 5 * 60 * 1000 });
+    journal.close(ctx, j2.id, 'completed', { nowMs: T - 5 * 60 * 1000 });
+
+    assert.strictEqual(
+      desktopflow.checkCooldown(ctx, 'a', T, 12, { skipInterval: true }),
+      'Claude Desktop did not quit last time; retrying later',
+    );
+  });
+});

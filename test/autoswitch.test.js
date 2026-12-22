@@ -12,6 +12,8 @@ import * as history from '../src/history.js';
 import { cmdAutoswitch } from '../src/cli.js';
 import * as resetread from '../src/resetread.js';
 import * as _desktoprestart from '../src/desktoprestart.js';
+import * as _config from '../src/config.js';
+import * as _journal from '../src/kfagent/journal.js';
 
 function login(ctx, email, uid, tok) {
   writeClaude(ctx, { oauthAccount: { emailAddress: email }, userID: uid });
@@ -782,4 +784,328 @@ test('tick runs surfacesteps.onTick even when Claude stays below threshold, and 
   );
   assert.strictEqual(r2.state, 'below');
   assert.strictEqual(r2.surfaces, undefined);
+});
+
+test('formatLocalIso formats fixed clock with explicit offset or IANA timeZone', function () {
+  const ts = Date.parse('2026-12-15T23:30:05.000Z');
+  assert.strictEqual(autosw.formatLocalIso(ts, { offsetMinutes: 180 }), '2026-12-16T02:30:05+03:00');
+  assert.strictEqual(autosw.formatLocalIso(ts, { timeZone: 'Europe/Istanbul' }), '2026-12-16T02:30:05+03:00');
+  assert.strictEqual(autosw.formatLocalIso(ts, { offsetMinutes: -300 }), '2026-12-15T18:30:05-05:00');
+  assert.strictEqual(autosw.formatLocalIso(ts, { offsetMinutes: 0 }), '2026-12-15T23:30:05+00:00');
+});
+
+test('runBoundedTick watchdog kills a stuck tick, releases lock, preserves pending switch for next tick', async function () {
+  const ctx = twoAccounts();
+  let nowMs = Date.parse('2026-12-16T02:00:00Z');
+  // Seed a pending desktop switch and an open pre-swap journal (turn_edge)
+  _desktoprestart.request(
+    ctx,
+    { kind: 'account', target: 'a', reason: 'app quota', source: _desktoprestart.DESKTOP_QUOTA_SOURCE },
+    { nowMs: nowMs },
+  );
+  const j = _journal.open(ctx, { target: 'a', nowMs: nowMs });
+  _journal.advance(ctx, j.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: nowMs });
+
+  let scheduledCb = null;
+  let scheduledMs = null;
+  const fakeSetTimer = (fn, ms) => {
+    scheduledCb = fn;
+    scheduledMs = ms;
+    return 'fake-timer-1';
+  };
+  const fakeClearTimer = () => {};
+
+  const p = autosw.runBoundedTick(
+    ctx,
+    async (setStep) => {
+      setStep('usage');
+      return new Promise(() => {}); // hangs forever
+    },
+    {
+      now: () => nowMs,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+      pid: 4242,
+    },
+  );
+  assert.strictEqual(scheduledMs, 240 * 1000, 'default watchdog bound is 240s');
+  // Lock file exists while tick is running
+  assert.ok(fs.existsSync(path.join(ctx.configDir, autosw.TICK_LOCK_FILE)));
+
+  // Let runFn's microtask execute setStep('usage') before watchdog fires
+  await Promise.resolve();
+  // Advance fake clock 240s and fire fake timer
+  nowMs += 240 * 1000;
+  scheduledCb();
+  const res = await p;
+  assert.strictEqual(res.state, 'timeout');
+  assert.strictEqual(res.timedOut, true);
+  assert.strictEqual(res.exitCode, 124);
+  assert.strictEqual(res.line, 'tick timed out at step usage after 240s');
+  assert.strictEqual(fs.existsSync(path.join(ctx.configDir, autosw.TICK_LOCK_FILE)), false, 'lock released on timeout');
+  assert.strictEqual(_journal.listOpen(ctx).length, 0, 'pre-swap journal closed');
+  assert.strictEqual(_journal.read(ctx, j.id).result, 'tick-timeout');
+
+  // Pending switch survived the killed tick and is picked up by the next tick
+  const pend = _desktoprestart.readPending(ctx);
+  assert.ok(pend && pend.actions[0].target === 'a', 'pending switch preserved');
+  let appliedTo = null;
+  const nextRes = await autosw.runBoundedTick(
+    ctx,
+    async () =>
+      _desktoprestart.processPending(ctx, {
+        nowMs: nowMs + 1000,
+        isRunning: () => false,
+        kinds: {
+          account: (_c, target) => {
+            appliedTo = target;
+            return { ok: true };
+          },
+        },
+      }),
+    { now: () => nowMs + 1000, pid: 4243 },
+  );
+  assert.strictEqual(nextRes.state, 'ok');
+  assert.strictEqual(nextRes.value.state, 'applied');
+  assert.strictEqual(appliedTo, 'a');
+
+  // tickMaxSeconds = 0 disables the watchdog
+  _config.set(ctx, 'autoswitch.tickMaxSeconds', '0');
+  let timerCalled = false;
+  const noWatchdog = await autosw.runBoundedTick(
+    ctx,
+    async () => 'done',
+    {
+      setTimer: () => {
+        timerCalled = true;
+        return 't';
+      },
+      clearTimer: () => {},
+    },
+  );
+  assert.strictEqual(timerCalled, false);
+  assert.strictEqual(noWatchdog.value, 'done');
+});
+
+test('tick lock skips live previous tick, reclaims dead PID, and refuses steal when pidAlive is unknown', async function () {
+  const ctx = twoAccounts();
+  const t0 = Date.parse('2026-12-16T03:00:00Z');
+  const h1 = autosw.acquireTickLock(ctx, { nowMs: t0, pid: 7777 });
+  assert.strictEqual(h1.acquired, true);
+
+  let bodyRan = false;
+  const skipped = await autosw.runBoundedTick(
+    ctx,
+    async () => {
+      bodyRan = true;
+    },
+    {
+      now: () => t0 + 18 * 1000,
+      pidAlive: (p) => p === 7777,
+      pid: 8888,
+    },
+  );
+  assert.strictEqual(bodyRan, false);
+  assert.strictEqual(skipped.state, 'skipped');
+  assert.strictEqual(skipped.skipped, true);
+  assert.strictEqual(skipped.line, 'tick skipped: previous tick pid 7777 running for 18s');
+
+  // Unknown pidAlive (null or throws) must NOT steal the lock
+  const unknownNotStolen = autosw.acquireTickLock(ctx, {
+    nowMs: t0 + 30 * 1000,
+    pidAlive: () => null,
+    pid: 8888,
+  });
+  assert.strictEqual(unknownNotStolen.acquired, false);
+  assert.strictEqual(unknownNotStolen.unknown, true);
+
+  // Dead PID -> lock reclaimed cleanly
+  const reclaimed = autosw.acquireTickLock(ctx, {
+    nowMs: t0 + 30 * 1000,
+    pidAlive: () => false,
+    pid: 8888,
+  });
+  assert.strictEqual(reclaimed.acquired, true);
+  assert.strictEqual(reclaimed.pid, 8888);
+  assert.strictEqual(autosw.releaseTickLock(ctx, h1), false, 'old handle cannot delete new lock');
+  assert.strictEqual(autosw.releaseTickLock(ctx, reclaimed), true);
+});
+
+test('CLI sister place: autoswitch.unknownTarget never vs guarded and anti-ping-pong', async function () {
+  const t0 = Date.parse('2026-12-16T04:00:00Z');
+  const ctx = makeCtx();
+  login(ctx, 'a@example.com', 'u1', 'TA');
+  core.addCurrent(ctx);
+  login(ctx, 'b@example.com', 'u2', 'TB');
+  core.addCurrent(ctx); // b active, a candidate
+  const notices = [];
+  const fetchWithUnknownA = (bPct) => async (_url, o) => {
+    const tok = o.headers.Authorization.replace('Bearer ', '');
+    if (tok === 'TA') return { ok: false, status: 503, headers: { get: () => null } };
+    return { ok: true, status: 200, json: async () => ({ five_hour: { utilization: bPct } }) };
+  };
+  // Default 'never': active b at 100%, candidate a unreadable (503) -> no switch, notifies once
+  const r1 = await autosw.tick(ctx, {
+    nowMs: t0,
+    cacheTtlMs: 0,
+    fetch: fetchWithUnknownA(100),
+    notify: async (_ev, msg) => notices.push(msg),
+  });
+  assert.strictEqual(r1.state, 'no-candidate');
+  assert.strictEqual(r1.reason, 'no readable target');
+  assert.strictEqual(core.currentEmail(ctx), 'b@example.com');
+  assert.strictEqual(notices.length, 1);
+
+  // 'guarded': active b at 100%, sole candidate a unreadable & healthy history -> switches to a
+  _config.set(ctx, 'autoswitch.unknownTarget', 'guarded');
+  const r2 = await autosw.tick(ctx, {
+    nowMs: t0 + 1000,
+    cacheTtlMs: 0,
+    fetch: fetchWithUnknownA(100),
+    notify: async (_ev, msg) => notices.push(msg),
+  });
+  assert.strictEqual(r2.state, 'switched');
+  assert.strictEqual(r2.switchedTo.name, 'a');
+  assert.strictEqual(r2.lastResort, true);
+
+  // Next tick: a reads 100% -> stops without switching back to b (no ping-pong)
+  const r3 = await autosw.tick(ctx, {
+    nowMs: t0 + 60 * 1000,
+    cacheTtlMs: 0,
+    fetch: usageFetch({ TA: 100, TB: 100 }),
+    notify: async (_ev, msg) => notices.push(msg),
+  });
+  assert.strictEqual(r3.state, 'no-candidate');
+  assert.strictEqual(r3.pingPongStopped, true);
+  assert.strictEqual(core.currentEmail(ctx), 'a@example.com', 'must not ping-pong back to b');
+  assert.strictEqual(notices.length, 2);
+});
+
+test('superviseTickProcess kills a child blocked in a sync spawnSync loop, preserves pending switch, and cleans lock', async function () {
+  const ctx = twoAccounts();
+  let nowMs = Date.parse('2026-12-16T05:00:00Z');
+  _desktoprestart.request(
+    ctx,
+    { kind: 'account', target: 'a', reason: 'app quota', source: _desktoprestart.DESKTOP_QUOTA_SOURCE },
+    { nowMs: nowMs },
+  );
+  const j = _journal.open(ctx, { target: 'a', nowMs: nowMs });
+  _journal.advance(ctx, j.id, 'prepare', { status: 'done', nextStep: 'notice', nowMs: nowMs });
+
+  // Child writes its current step to KEYFLIP_AUTOSWITCH_STEP_FILE, then blocks the event loop
+  // completely in a synchronous spawnSync call (where an in-process setTimeout could never fire).
+  const childCode = [
+    "const fs = require('fs');",
+    "const { spawnSync } = require('child_process');",
+    "fs.writeFileSync(process.env.KEYFLIP_AUTOSWITCH_STEP_FILE, 'usage\\n');",
+    "spawnSync(process.execPath, ['-e', 'setTimeout(function () {}, 30000)']);",
+  ].join(' ');
+
+  const tStart = Date.now();
+  const res = await autosw.superviseTickProcess(
+    ctx,
+    { exec: process.execPath, args: ['-e', childCode] },
+    {
+      tickMaxSeconds: 1,
+      graceMs: 100,
+      noSignalHandlers: true,
+      stdio: 'ignore',
+      now: () => {
+        nowMs += 1000;
+        return nowMs;
+      },
+    },
+  );
+  const wallMs = Date.now() - tStart;
+  assert.ok(wallMs < 10000, 'supervisor must kill blocked child well before 30s grandchild sleep, took ' + wallMs + 'ms');
+  assert.strictEqual(res.state, 'timeout');
+  assert.strictEqual(res.timedOut, true);
+  assert.strictEqual(res.step, 'usage');
+  assert.strictEqual(res.exitCode, 124);
+  assert.match(res.line, /^tick timed out at step usage after \d+s$/);
+  assert.strictEqual(fs.existsSync(path.join(ctx.configDir, autosw.TICK_LOCK_FILE)), false, 'lock released on timeout');
+  assert.strictEqual(_journal.listOpen(ctx).length, 0, 'pre-swap journal closed');
+  assert.strictEqual(_journal.read(ctx, j.id).result, 'tick-timeout');
+  const pend = _desktoprestart.readPending(ctx);
+  assert.ok(pend && pend.actions[0].target === 'a', 'pending switch preserved for next tick');
+});
+
+test('tick lock reclaims reused PID, refuses unknown PID identity, and avoids pid 0 running for 0s on corrupt lock', async function () {
+  const ctx = twoAccounts();
+  const t0 = Date.parse('2026-12-16T05:10:00Z');
+  const lockFile = path.join(ctx.configDir, autosw.TICK_LOCK_FILE);
+
+  // 1. Live PID whose process identity does NOT match keyflip (reused PID) -> reclaimed cleanly
+  fs.writeFileSync(
+    lockFile,
+    JSON.stringify({ pid: 9001, startedAt: t0 - 3600 * 1000, token: 'old-tok', procStart: 'Mon Dec 15 00:00:00 2026' }) + '\n',
+  );
+  const reclaimed = autosw.acquireTickLock(ctx, {
+    nowMs: t0,
+    pid: 9002,
+    pidAlive: () => true,
+    pidMatchesLock: () => false,
+  });
+  assert.strictEqual(reclaimed.acquired, true, 'reused PID lock must be reclaimed');
+  assert.strictEqual(reclaimed.pid, 9002);
+  assert.strictEqual(autosw.releaseTickLock(ctx, reclaimed), true);
+
+  // 2. Live PID whose identity is unknown (e.g. ps failed/unavailable) -> refuse steal
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: 9003, startedAt: t0 - 120 * 1000, token: 'tok-3' }) + '\n');
+  const unknownId = autosw.acquireTickLock(ctx, {
+    nowMs: t0,
+    pid: 9004,
+    pidAlive: () => true,
+    pidMatchesLock: () => null,
+  });
+  assert.strictEqual(unknownId.acquired, false);
+  assert.strictEqual(unknownId.unknown, true);
+  fs.rmSync(lockFile, { force: true });
+
+  // 3. Fresh corrupt/unparseable lock file -> honest unknown-lock line, never "pid 0 running for 0s"
+  fs.writeFileSync(lockFile, '{corrupt');
+  const skipped = await autosw.runBoundedTick(ctx, async () => 'should-not-run', { now: () => Date.now() });
+  assert.strictEqual(skipped.state, 'skipped');
+  assert.strictEqual(skipped.skipped, true);
+  assert.strictEqual(skipped.unknown, true);
+  assert.match(skipped.line, /^tick skipped: lock state unknown \(/);
+  assert.doesNotMatch(skipped.line, /pid 0 running for 0s/);
+  fs.rmSync(lockFile, { force: true });
+});
+
+test('cmdAutoswitch --once exits non-zero unconditionally via exit hook even when argv[1] is not keyflip.js and offline', async function () {
+  const ctx = twoAccounts();
+  let exitCode = null;
+  let scheduledCb = null;
+  ctx.tickMaxSeconds = 1;
+  ctx.exit = (code) => {
+    exitCode = code;
+  };
+  ctx.setTimer = (fn) => {
+    scheduledCb = fn;
+    return 't1';
+  };
+  ctx.clearTimer = () => {};
+  ctx.fetch = () =>
+    new Promise(() => {
+      // Never resolves; fires watchdog synchronously via scheduledCb below
+    });
+  const printed = [];
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk) => {
+    printed.push(String(chunk));
+    return true;
+  };
+  try {
+    const runP = cmdAutoswitch(ctx, ['--once']);
+    for (let i = 0; i < 10 && !scheduledCb; i++) await Promise.resolve();
+    assert.ok(scheduledCb, 'watchdog timer scheduled');
+    scheduledCb();
+    await runP;
+  } finally {
+    process.stdout.write = origWrite;
+  }
+  assert.strictEqual(exitCode, 124);
+  assert.match(printed.join(''), /tick timed out at step/);
+  process.exitCode = 0;
 });

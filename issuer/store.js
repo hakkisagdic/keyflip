@@ -110,21 +110,25 @@ class LicenseStore {
       fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
       fs.writeFileSync(tmp, JSON.stringify(arr, null, 2), { mode: 0o600 });
       fs.renameSync(tmp, this.file);
-    } catch {
+    } catch (e) {
       try {
         fs.unlinkSync(tmp);
       } catch {
         /* best effort */
       }
+      const err = new Error('license store write failed');
+      err.code = 'EPERSIST';
+      err.cause = e && e.code;
+      throw err;
     }
   }
 
   // Create a record. The TOKEN IS NOT AN ARGUMENT on purpose — there is no code
   // path that can store one, even by accident.
-  create(fields) {
+  _build(fields) {
     const issuedAt = fields.issuedAt || this.now();
     const months = Number.isFinite(fields.months) ? Math.max(1, Math.min(MAX_MONTHS, fields.months)) : 0;
-    const rec = {
+    return {
       licenseId: fields.licenseId || newLicenseId(),
       email: fields.email || '',
       tier: fields.tier,
@@ -140,8 +144,19 @@ class LicenseStore {
       supersedes: fields.supersedes || null,
       supersededBy: null,
     };
+  }
+
+  create(fields) {
+    const rec = this._build(fields);
+    const prev = this.records.get(rec.licenseId) || null;
     this.records.set(rec.licenseId, rec);
-    this._persist();
+    try {
+      this._persist();
+    } catch (e) {
+      if (prev) this.records.set(rec.licenseId, prev);
+      else this.records.delete(rec.licenseId);
+      throw e;
+    }
     return rec;
   }
 
@@ -177,29 +192,57 @@ class LicenseStore {
     return out.slice(0, limit);
   }
 
-  // Mark a license revoked. Returns { ok, record } — ok=false when the id is
-  // unknown or already revoked (revoking twice is not an error, it is a no-op
-  // the caller can see).
+  // A missing id, repeat revoke or failed write leaves the record unchanged.
   revoke(id, reason) {
     const rec = this.get(id);
     if (!rec) return { ok: false, reason: 'not-found' };
     if (rec.status === 'revoked') return { ok: false, reason: 'already-revoked', record: rec };
+    const prev = { status: rec.status, revokedAt: rec.revokedAt, revokeReason: rec.revokeReason };
     rec.status = 'revoked';
     rec.revokedAt = this.now();
     rec.revokeReason = String(reason == null ? '' : reason).slice(0, MAX_REASON_LEN);
-    this._persist();
+    try {
+      this._persist();
+    } catch (e) {
+      Object.assign(rec, prev);
+      if (e && e.code === 'EPERSIST') return { ok: false, reason: 'persist-failed', record: rec };
+      throw e;
+    }
     return { ok: true, record: rec };
   }
 
-  // Mark `oldId` superseded by a new record. Keeps the chain intact: the new
-  // license says which one it replaces, the old one says what replaced it.
+  // Link an existing successor. Use reissue to create it and save both records in one write.
   supersede(oldId, newRec) {
     const old = this.get(oldId);
     if (!old) return null;
+    this._saveSuccessor(old, newRec);
+    return old;
+  }
+
+  _saveSuccessor(old, newRec) {
+    const prev = { status: old.status, supersededBy: old.supersededBy };
     old.status = 'superseded';
     old.supersededBy = newRec.licenseId;
-    this._persist();
-    return old;
+    try {
+      this._persist();
+    } catch (e) {
+      Object.assign(old, prev);
+      throw e;
+    }
+  }
+
+  reissue(oldId, fields) {
+    const old = this.get(oldId);
+    if (!old) return null;
+    const fresh = this._build({ ...fields, licenseId: undefined, supersedes: old.licenseId });
+    this.records.set(fresh.licenseId, fresh);
+    try {
+      this._saveSuccessor(old, fresh);
+    } catch (e) {
+      this.records.delete(fresh.licenseId);
+      throw e;
+    }
+    return fresh;
   }
 
   // Find the newest active license for an email (used by reissue).

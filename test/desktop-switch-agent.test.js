@@ -13,6 +13,15 @@ import { makeCtx, writeClaude } from './helpers.js';
 import * as dr from '../src/desktoprestart.js';
 import * as core from '../src/core.js';
 import * as _mcp from '../src/mcp.js';
+import * as _desktopflow from '../src/kfagent/desktopflow.js';
+import * as _journal from '../src/kfagent/journal.js';
+import * as journal from '../src/kfagent/journal.js';
+import * as _log from '../src/log.js';
+
+function readKeyflipLog(ctx) {
+  const p = path.join(ctx.configDir, 'logs', 'keyflip.log');
+  return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
@@ -134,6 +143,288 @@ test('a busy session is waited for, bounded: the request stays pending and nothi
   assert.ok(r.waitedMs >= 30000, 'waited up to the bound: ' + r.waitedMs);
   assert.deepStrictEqual(a.log, [], 'nothing was quit or applied while waiting');
   assert.strictEqual(dr.readPending(ctx).actions[0].target, 'a', 'the request stays recorded');
+});
+
+test('an exhausted app (100% used) gives busy sessions only the short grace, then restarts', async function () {
+  const ctx = twoAccounts();
+  const T = 10 * 3600 * 1000;
+  dr.request(
+    ctx,
+    {
+      kind: 'account',
+      target: 'a',
+      email: null,
+      reason: 'app quota',
+      source: dr.DESKTOP_QUOTA_SOURCE,
+      from: 'b',
+      exhausted: true,
+    },
+    { nowMs: T },
+  );
+  const a = fakeApp({ busy: 'Desktop Claude Code session(s) working: proj (busy)' });
+  const deps = Object.assign({}, a.deps, { nowMs: T, turnWaitSeconds: 600, gate: false });
+  const first = await dr.processPending(ctx, deps);
+  assert.strictEqual(first.state, 'deferred');
+  assert.match(first.reason, /exhausted busy-session grace/);
+  assert.deepStrictEqual(a.log, [], 'nothing was quit inside the grace');
+
+  const after = await dr.processPending(
+    ctx,
+    Object.assign({}, deps, { nowMs: T + 3 * 60 * 1000 + 1000 }), // default grace is 3 minutes
+  );
+  assert.strictEqual(after.state, 'restarted', 'the grace expired and the restart proceeded');
+  assert.ok(a.log.includes('quit'));
+  assert.ok(a.log.some((l) => l.startsWith('apply:a:')));
+  assert.ok(a.log.includes('open'));
+});
+
+test('a session with no status is idle for the resume record, as the detector treats it (FAB-4800)', async function () {
+  const ctx = twoAccounts();
+  const a = fakeApp();
+  const r = await dr.switchViaAgent(
+    ctx,
+    'a',
+    Object.assign({}, a.deps, {
+      turnWaitSeconds: 0,
+      sessions: async () => [
+        { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 'busy-1', pid: 1 },
+        { entrypoint: 'claude-desktop', hostSessionId: 'nostatus-1', pid: 2 },
+        { entrypoint: 'claude-desktop', status: 'idle', hostSessionId: 'idle-1', pid: 3 },
+      ],
+    }),
+  );
+  assert.strictEqual(r.state, 'restarted');
+  const jDir = path.join(ctx.configDir, 'agent', 'desktop');
+  const file = fs.readdirSync(jDir).filter((f) => f.endsWith('.json'))[0];
+  const j = JSON.parse(fs.readFileSync(path.join(jDir, file), 'utf8'));
+  assert.deepStrictEqual(j.busySessions, ['busy-1'], 'only a set status that is not idle is working');
+});
+
+test('a critical-section gate still holds the restart at 100% when the grace has run out', async function () {
+  const ctx = twoAccounts();
+  const T = 10 * 3600 * 1000;
+  dr.request(
+    ctx,
+    {
+      kind: 'account',
+      target: 'a',
+      email: null,
+      reason: 'app quota',
+      source: dr.DESKTOP_QUOTA_SOURCE,
+      from: 'b',
+      exhausted: true,
+    },
+    { nowMs: T },
+  );
+  const a = fakeApp();
+  const gate = {
+    tick: async function () {
+      return { state: 'wait', reason: 'a keyflip run job of claude-desktop is in a critical section' };
+    },
+  };
+  const r = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T, turnWaitSeconds: 0, gate: gate }));
+  assert.strictEqual(r.state, 'deferred');
+  assert.match(r.reason, /critical section/);
+  assert.deepStrictEqual(a.log, [], 'the gate stopped the quit even though the account is exhausted');
+  assert.strictEqual(dr.readPending(ctx).actions[0].target, 'a', 'the request stays pending for the gate');
+});
+
+test('exhausted desktop-quota request overrides minimum switch interval in desktop flow and logs override once (FAB-5033)', async function () {
+  const ctx = twoAccounts();
+  _log.init(ctx.configDir, false);
+  try {
+    const T = 10 * 3600 * 1000;
+    const j = journal.open(ctx, { target: 'b', nowMs: T - 3600 * 1000 });
+    journal.close(ctx, j.id, 'completed', { nowMs: T - 3600 * 1000 });
+    dr.request(
+      ctx,
+      {
+        kind: 'account',
+        target: 'a',
+        email: null,
+        reason: 'app quota',
+        source: dr.DESKTOP_QUOTA_SOURCE,
+        from: 'b',
+        exhausted: true,
+      },
+      { nowMs: T },
+    );
+    const a = fakeApp();
+    const r = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T, turnWaitSeconds: 0, gate: false }));
+    assert.strictEqual(r.state, 'restarted');
+    assert.deepStrictEqual(a.log, ['quit', 'apply:a:closed', 'open']);
+    assert.strictEqual(dr.readPending(ctx), null);
+    const matches =
+      readKeyflipLog(ctx).match(/desktop: exhausted account — minimum switch interval overridden for a/g) || [];
+    assert.strictEqual(matches.length, 1);
+  } finally {
+    _log.init(null, false);
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('non-exhausted desktop-quota request is still held by minimum switch interval (FAB-5033)', async function () {
+  const ctx = twoAccounts();
+  _log.init(ctx.configDir, false);
+  try {
+    const T = 10 * 3600 * 1000;
+    const j = journal.open(ctx, { target: 'b', nowMs: T - 3600 * 1000 });
+    journal.close(ctx, j.id, 'completed', { nowMs: T - 3600 * 1000 });
+    dr.request(
+      ctx,
+      { kind: 'account', target: 'a', email: null, reason: 'app quota', source: dr.DESKTOP_QUOTA_SOURCE, from: 'b' },
+      { nowMs: T },
+    );
+    const a = fakeApp();
+    const r = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T, turnWaitSeconds: 0, gate: false }));
+    assert.strictEqual(r.state, 'deferred');
+    assert.strictEqual(r.reason, 'minimum switch interval active');
+    assert.deepStrictEqual(a.log, []);
+    assert.ok(dr.readPending(ctx), 'deferred request stays pending on disk');
+    assert.ok(!readKeyflipLog(ctx).includes('minimum switch interval overridden'));
+  } finally {
+    _log.init(null, false);
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('exhausted request is still held by a stopped switch hidden behind a newer completed flow (FAB-5033)', async function () {
+  const ctx = twoAccounts();
+  _log.init(ctx.configDir, false);
+  try {
+    const T = 10 * 3600 * 1000;
+    const j1 = journal.open(ctx, { target: 'a', nowMs: T - 2 * 3600 * 1000 });
+    journal.close(ctx, j1.id, 'stopped', { nowMs: T - 2 * 3600 * 1000 });
+    const j2 = journal.open(ctx, { target: 'b', nowMs: T - 3600 * 1000 });
+    journal.close(ctx, j2.id, 'completed', { nowMs: T - 3600 * 1000 });
+    dr.request(
+      ctx,
+      {
+        kind: 'account',
+        target: 'a',
+        email: null,
+        reason: 'app quota',
+        source: dr.DESKTOP_QUOTA_SOURCE,
+        from: 'b',
+        exhausted: true,
+      },
+      { nowMs: T },
+    );
+    const a = fakeApp();
+    const r = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T, turnWaitSeconds: 0, gate: false }));
+    assert.strictEqual(r.state, 'deferred');
+    assert.strictEqual(r.reason, 'cooldown active after stopped switch for a');
+    assert.deepStrictEqual(a.log, []);
+    assert.ok(dr.readPending(ctx), 'deferred request stays pending on disk');
+    assert.ok(!readKeyflipLog(ctx).includes('minimum switch interval overridden'));
+  } finally {
+    _log.init(null, false);
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('exhausted request is still held by a quit-failed flow hidden behind a newer completed flow (FAB-5033)', async function () {
+  const ctx = twoAccounts();
+  _log.init(ctx.configDir, false);
+  try {
+    const T = 10 * 3600 * 1000;
+    const j1 = journal.open(ctx, { target: 'a', nowMs: T - 10 * 60 * 1000 });
+    journal.close(ctx, j1.id, 'quit-failed', { nowMs: T - 10 * 60 * 1000 });
+    const j2 = journal.open(ctx, { target: 'b', nowMs: T - 5 * 60 * 1000 });
+    journal.close(ctx, j2.id, 'completed', { nowMs: T - 5 * 60 * 1000 });
+    dr.request(
+      ctx,
+      {
+        kind: 'account',
+        target: 'a',
+        email: null,
+        reason: 'app quota',
+        source: dr.DESKTOP_QUOTA_SOURCE,
+        from: 'b',
+        exhausted: true,
+      },
+      { nowMs: T },
+    );
+    const a = fakeApp();
+    const r = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T, turnWaitSeconds: 0, gate: false }));
+    assert.strictEqual(r.state, 'deferred');
+    assert.strictEqual(r.reason, 'Claude Desktop did not quit last time; retrying later');
+    assert.deepStrictEqual(a.log, []);
+    assert.ok(dr.readPending(ctx), 'deferred request stays pending on disk');
+    assert.ok(!readKeyflipLog(ctx).includes('minimum switch interval overridden'));
+  } finally {
+    _log.init(null, false);
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('two sequential processPending ticks for an exhausted override restart once and return none on the second (FAB-5033)', async function () {
+  const ctx = twoAccounts();
+  try {
+    const T = 10 * 3600 * 1000;
+    const j = journal.open(ctx, { target: 'b', nowMs: T - 3600 * 1000 });
+    journal.close(ctx, j.id, 'completed', { nowMs: T - 3600 * 1000 });
+    dr.request(
+      ctx,
+      {
+        kind: 'account',
+        target: 'a',
+        email: null,
+        reason: 'app quota',
+        source: dr.DESKTOP_QUOTA_SOURCE,
+        from: 'b',
+        exhausted: true,
+      },
+      { nowMs: T },
+    );
+    const a = fakeApp();
+    const deps = Object.assign({}, a.deps, { nowMs: T, turnWaitSeconds: 0, gate: false });
+    const r1 = await dr.processPending(ctx, deps);
+    const r2 = await dr.processPending(ctx, deps);
+    assert.strictEqual(r1.state, 'restarted');
+    assert.strictEqual(r2.state, 'none');
+    assert.deepStrictEqual(a.log, ['quit', 'apply:a:closed', 'open']);
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('exhausted interval override logs only once when a busy session defers before completing (FAB-5033)', async function () {
+  const ctx = twoAccounts();
+  _log.init(ctx.configDir, false);
+  try {
+    const T = 10 * 3600 * 1000;
+    const j = journal.open(ctx, { target: 'b', nowMs: T - 3600 * 1000 });
+    journal.close(ctx, j.id, 'completed', { nowMs: T - 3600 * 1000 });
+    dr.request(
+      ctx,
+      {
+        kind: 'account',
+        target: 'a',
+        email: null,
+        reason: 'app quota',
+        source: dr.DESKTOP_QUOTA_SOURCE,
+        from: 'b',
+        exhausted: true,
+      },
+      { nowMs: T },
+    );
+    const a = fakeApp({ busy: 'Desktop Claude Code session(s) working: proj (busy)' });
+    const r1 = await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T, turnWaitSeconds: 600, gate: false }));
+    assert.strictEqual(r1.state, 'deferred');
+    assert.match(r1.reason, /exhausted busy-session grace/);
+    const r2 = await dr.processPending(
+      ctx,
+      Object.assign({}, a.deps, { nowMs: T + 4 * 60 * 1000, turnWaitSeconds: 600, gate: false }),
+    );
+    assert.strictEqual(r2.state, 'restarted');
+    const matches =
+      readKeyflipLog(ctx).match(/desktop: exhausted account — minimum switch interval overridden for a/g) || [];
+    assert.strictEqual(matches.length, 1);
+  } finally {
+    _log.init(null, false);
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
 });
 
 test('Claude stays open (accessibility missing): the reason is the exact message, desktop login untouched', async function () {
@@ -354,3 +645,207 @@ test(
     }
   },
 );
+
+test('quit-failed detail carries method, exit/result, dialog/K4 decision, and busy session count across all 3 branches', async function () {
+  // Branch 1: quit refused (needs-accessibility)
+  const ctx1 = twoAccounts();
+  const a1 = fakeApp({
+    quitResult: {
+      result: 'needs-accessibility',
+      method: 'osascript',
+      exitCode: 1,
+      dialogInspected: true,
+      dialogDecision: 'permission:accessibility',
+      message: 'macOS Accessibility permission missing',
+    },
+  });
+  const r1 = await dr.switchViaAgent(
+    ctx1,
+    'a',
+    Object.assign({}, a1.deps, {
+      turnWaitSeconds: 0,
+      slackSeconds: 0,
+      sessions: () => [{ entrypoint: 'claude-desktop', status: 'idle', pid: process.pid }],
+    }),
+  );
+  assert.strictEqual(r1.state, 'quit-failed');
+  assert.match(r1.reason, /method=osascript, exit=1, dialog=inspected, K4=permission:accessibility, busy=0/);
+
+  // Branch 2: quit timed out with a dialog inspected (K4 decides abort, 2 busy sessions)
+  const ctx2 = twoAccounts();
+  const a2 = fakeApp({
+    quitResult: {
+      result: 'timeout',
+      method: 'osascript',
+      exitCode: 0,
+      message: 'Claude Desktop did not close within 20 s',
+    },
+  });
+  const r2 = await dr.switchViaAgent(
+    ctx2,
+    'a',
+    Object.assign({}, a2.deps, {
+      turnWaitSeconds: 0,
+      slackSeconds: 0,
+      sessions: () => [
+        { entrypoint: 'claude-desktop', status: 'busy', pid: process.pid },
+        { entrypoint: 'claude-desktop', status: 'waiting', pid: process.pid },
+      ],
+      ui: {
+        inspectDialog: async () => ({ window: 1, kind: 'sheet', textFields: 0, buttons: ['Cancel'] }),
+        clickButton: async () => {},
+      },
+      decide: async (point) => (point === 'K4' ? { choice: 'abort', rule: 'test' } : { choice: 'now', rule: 'test' }),
+    }),
+  );
+  assert.strictEqual(r2.state, 'quit-failed');
+  assert.match(r2.reason, /method=osascript, exit=0, dialog=inspected, K4=abort, busy=2/);
+
+  // Branch 3: quit timed out without a dialog (inspectDialog -> null, sessions throws -> busy=unknown)
+  const ctx3 = twoAccounts();
+  const a3 = fakeApp({
+    quitResult: { result: 'timeout', method: 'osascript-by-path', exitCode: 0, message: 'timed out' },
+  });
+  let sessionCall = 0;
+  const r3 = await dr.switchViaAgent(
+    ctx3,
+    'a',
+    Object.assign({}, a3.deps, {
+      turnWaitSeconds: 0,
+      slackSeconds: 0,
+      sessions: () => {
+        sessionCall++;
+        if (sessionCall >= 3) throw new Error('sessions unreadable');
+        return [];
+      },
+      ui: {
+        inspectDialog: async () => null,
+      },
+    }),
+  );
+  assert.strictEqual(r3.state, 'quit-failed');
+  assert.match(r3.reason, /method=osascript-by-path, exit=0, dialog=inspected, K4=no-dialog, busy=unknown/);
+});
+
+test('quit-failed sends one owner notice per target per 60-minute episode, and retries if notifier fails', async function () {
+  const ctx = twoAccounts();
+  const notices = [];
+  let failNotify = false;
+  const stuck = fakeApp({
+    quitResult: {
+      result: 'timeout',
+      method: 'osascript',
+      exitCode: 0,
+      message: 'Claude Desktop did not close within 20 s',
+    },
+  });
+  const deps = Object.assign({}, stuck.deps, {
+    turnWaitSeconds: 0,
+    notify: async (event, msg) => {
+      if (failNotify) throw new Error('notify down');
+      notices.push({ event, msg });
+      return { sent: true };
+    },
+  });
+
+  const t0 = 1800000000000;
+  dr.request(
+    ctx,
+    { kind: 'account', target: 'a', reason: 'autoswitch', source: dr.DESKTOP_QUOTA_SOURCE },
+    { nowMs: t0 },
+  );
+
+  // First failure: notifier fails -> cooldown NOT recorded
+  failNotify = true;
+  const f1 = await dr.processPending(ctx, Object.assign({}, deps, { nowMs: t0 }));
+  assert.strictEqual(f1.state, 'quit-failed');
+  assert.strictEqual(f1.ownerNotified, false);
+  assert.strictEqual(notices.length, 0);
+
+  // Next retry after 31m: notifier succeeds -> 1st owner notice sent
+  failNotify = false;
+  const t1 = t0 + 31 * 60 * 1000;
+  const f2 = await dr.processPending(ctx, Object.assign({}, deps, { nowMs: t1 }));
+  assert.strictEqual(f2.state, 'quit-failed');
+  assert.strictEqual(f2.ownerNotified, true);
+  assert.strictEqual(notices.length, 1);
+  assert.match(notices[0].msg, /\ba\b/);
+  assert.match(notices[0].msg, /Cmd\+Q/);
+
+  // Two more quit failures inside 60m from t1 -> throttled (still 1 notice total)
+  const f3 = await dr.processPending(ctx, Object.assign({}, deps, { nowMs: t1 + 31 * 60 * 1000 }));
+  assert.strictEqual(f3.state, 'quit-failed');
+  assert.strictEqual(f3.ownerNotified, false);
+  assert.strictEqual(notices.length, 1);
+
+  // Past 60m from t1 (+62m) -> 2nd notice sent
+  const f4 = await dr.processPending(ctx, Object.assign({}, deps, { nowMs: t1 + 62 * 60 * 1000 }));
+  assert.strictEqual(f4.state, 'quit-failed');
+  assert.strictEqual(f4.ownerNotified, true);
+  assert.strictEqual(notices.length, 2);
+});
+
+test('busy session wait (desktopTurnWaitSeconds) returns deferred immediately per tick without blocking watchdog', async function () {
+  const ctx = twoAccounts();
+  const busy = fakeApp({ busy: 'session working' });
+  const t0 = 1800000000000;
+  dr.request(
+    ctx,
+    { kind: 'account', target: 'a', reason: 'autoswitch', source: dr.DESKTOP_QUOTA_SOURCE },
+    { nowMs: t0 },
+  );
+  const r = await dr.processPending(
+    ctx,
+    Object.assign({}, busy.deps, {
+      nowMs: t0,
+      turnWaitSeconds: 1200,
+    }),
+  );
+  assert.strictEqual(r.state, 'deferred');
+  assert.match(r.reason, /waiting at turn edge/);
+});
+
+test('swap-step quit retry failure returns structured quitDetail while keeping journal open and resumable', async function () {
+  const ctx = twoAccounts();
+  let running = true;
+  let quitCalls = 0;
+  let nowMs = 1800000000000;
+  const res = await _desktopflow.runTick(ctx, {
+    target: 'a',
+    trigger: 'autoswitch',
+    now: () => nowMs,
+    turnWaitSeconds: 0,
+    waitMs: 10,
+    pollMs: 2,
+    isRunning: () => running,
+    quit: async () => {
+      quitCalls += 1;
+      if (quitCalls === 1) {
+        running = false; // first quit succeeds, so quit step becomes 'done'
+        return { result: 'closed', method: 'osascript', exitCode: 0 };
+      }
+      // Desktop reappeared before swap; retry quit fails
+      return { result: 'refused', method: 'osascript', exitCode: 1, message: 'busy' };
+    },
+    open: async () => ({ ok: true }),
+    notify: async () => ({ sent: true }),
+    sessions: async () => [],
+    detect: () => ({ org: null, profile: 'b' }),
+    hasProfile: () => true,
+    gate: false,
+    apply: async () => ({ ok: true }),
+    afterStep: async (stepName) => {
+      if (stepName === 'quit') running = true; // simulate app still/again running right before swap
+    },
+  });
+  assert.strictEqual(res.result, 'quit-failed');
+  assert.strictEqual(res.step, 'quit');
+  assert.match(
+    res.reason,
+    /^Desktop running before swap \[method=osascript, exit=1, dialog=not-inspected, K4=none, busy=0\]$/,
+  );
+  assert.ok(res.quitDetail && res.quitDetail.method === 'osascript' && res.quitDetail.exitCode === 1);
+  assert.notStrictEqual(res.journal.status, 'closed', 'journal must remain open at swap-step retry');
+  assert.strictEqual(res.journal.steps.quit.status, 'done');
+  assert.strictEqual(_journal.listOpen(ctx).length, 1);
+});
