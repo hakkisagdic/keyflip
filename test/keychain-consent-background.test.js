@@ -185,6 +185,76 @@ test(
   }),
 );
 
+// The directory of 'a' after it lost its identity, with a newer login of somebody else in it.
+function lostIdentity(ctx, k, damage) {
+  const dir = accountdir.prepare(ctx, 'a', { run: k.run }).dir;
+  damage(path.join(dir, '.claude.json'));
+  fs.writeFileSync(path.join(dir, '.credentials.json'), blob('other', NOW + 7200e3));
+  return dir;
+}
+const DAMAGES = {
+  missing: (file) => fs.rmSync(file),
+  damaged: (file) => fs.writeFileSync(file, '{"oauthAccount": {'),
+  'without an account': (file) => fs.writeFileSync(file, '{"hasCompletedOnboarding":true}'),
+  'with another kind of identity': (file) => fs.writeFileSync(file, '{"oauthAccount":{"displayName":"x"}}'),
+};
+
+test(
+  'a job directory that does not say whose login it holds gives that login to no saved account',
+  withoutConsentEnv(async function () {
+    for (const [how, damage] of Object.entries(DAMAGES))
+      for (const platform of ['linux', 'darwin']) {
+        const ctx = accountCtx();
+        ctx.platform = platform;
+        const k = copyRun(null); // no Keychain copy, so no consent is needed
+        const dir = lostIdentity(ctx, k, damage);
+        const label = how + ', ' + platform;
+        assert.strictEqual(accountdir.syncBack(ctx, 'a', { run: k.run }).result, 'unverified', label);
+        assert.strictEqual(accountdir.prepare(ctx, 'a', { run: k.run }).wrote, true, label);
+        assert.strictEqual(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'), blob('stored', NOW + 3600e3));
+        assert.strictEqual(identity(dir).accountUuid, 'uuid-a', label);
+        accountdir.syncAll(ctx, { run: k.run });
+        assert.strictEqual(ctx.store.getProfile('a'), blob('stored', NOW + 3600e3), label + ': the saved login stays');
+      }
+  }),
+);
+
+test(
+  'with a Keychain copy, a job directory that does not say whose login it holds needs consent once',
+  withoutConsentEnv(async function () {
+    const ctx = accountCtx();
+    const k = copyRun(NOW + 9000e3);
+    const dir = lostIdentity(ctx, k, DAMAGES.missing);
+    // also when the file is the saved login: the Keychain copy can still be somebody else's
+    for (const file of [blob('other', NOW + 7200e3), blob('stored', NOW + 3600e3)]) {
+      fs.writeFileSync(path.join(dir, '.credentials.json'), file);
+      const before = filesOf(dir);
+      assert.throws(
+        () => accountdir.prepare(ctx, 'a', { run: k.run }),
+        (e) => e.code === 'KEYCHAIN_FOREIGN_LOGIN' && /does not say which account/.test(e.message),
+      );
+      assert.deepStrictEqual(filesOf(dir), before, 'nothing was written');
+    }
+    assert.strictEqual(k.deletes(), 0);
+    assert.strictEqual(accountdir.prepare(ctx, 'a', { run: k.run, allowKeychainPrompt: true }).wrote, true);
+    assert.strictEqual(k.deletes(), 1);
+    assert.strictEqual(identity(dir).accountUuid, 'uuid-a');
+  }),
+);
+
+test(
+  'a first run that was cut before the identity was written goes on without consent',
+  withoutConsentEnv(async function () {
+    const ctx = accountCtx();
+    const k = copyRun(null);
+    const dir = accountdir.prepare(ctx, 'a', { run: k.run }).dir;
+    fs.rmSync(path.join(dir, '.claude.json'));
+    assert.strictEqual(accountdir.prepare(ctx, 'a', { run: k.run }).dir, dir);
+    assert.strictEqual(identity(dir).accountUuid, 'uuid-a');
+    assert.strictEqual(k.deletes(), 0);
+  }),
+);
+
 test(
   'forget with consent, or off macOS, leaves no mark',
   withoutConsentEnv(async function () {

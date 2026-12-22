@@ -18,7 +18,7 @@ const ONLY_REFS = new RegExp('^(?:(?:' + REF.source + ')[:@/.,_-]?)+$'); // `${U
 const SCHEME = /^(?:bearer|basic|token)\s+/i;
 
 const SECRET_WORD =
-  /^(?:keys?|pass|pwd|pw|pat|auth|authorization|bearer|cookies?|jwt|otp|sig|signature|credentials?|creds)$|(?:token|secret|password|passwd|passphrase|apikey|accesskey|secretkey|privatekey|authkey)s?$/;
+  /^(?:keys?|pass|pwd|pw|pswd|pat|auth|authorization|bearer|cookies?|jwt|otp|sig|signature|credentials?|creds)$|(?:token|secret|password|passwd|passphrase|passwort|sifre(?:si|m)?|parola(?:si|m)?|apikey|accesskey|secretkey|privatekey|authkey)s?$/;
 // `--public-key`, `--max-tokens`, `--no-auth`; `--token-file`, `--auth-type`, `--key-id`: about a secret, not one.
 const NOT_FIRST = /^(?:public|pub|max|min|num|no|disable|enable|skip|total|count)$/;
 const NOT_LAST =
@@ -28,6 +28,8 @@ const PLAIN = /^(?:true|false|yes|no|on|off|none|bearer|basic|digest|oauth2?)$/i
 function isSecretName(name) {
   const words = String(name)
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[şŞ]/g, 's')
+    .replace(/[ıİ]/g, 'i')
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
@@ -115,7 +117,24 @@ function inUserInfo(authority, scheme) {
   return /^(?:[a-z0-9.-]+\+)?https?$/i.test(scheme) || looksRandom(user);
 }
 
+// A password can hold the `/`, `?` or `#` that ends the host for a parser: `scheme://user:pa/ss@host`. A port and a
+// path with an `@` (`https://host:8080/@scope/x`) is not one.
+function inSplitUserInfo(text) {
+  for (let at = text.indexOf('://'); at !== -1; at = text.indexOf('://', at + 3)) {
+    const rest = text.slice(at + 3, at + 2000);
+    const end = rest.search(/[\s"'<>]/);
+    const word = end === -1 ? rest : rest.slice(0, end);
+    const cut = word.search(/[/?#]/);
+    const colon = word.indexOf(':');
+    const last = word.lastIndexOf('@');
+    if (colon === -1 || cut < colon || last < cut || word.slice(0, cut).includes('@')) continue;
+    if (!/^\d{1,5}$/.test(word.slice(colon + 1, cut)) && isLiteral(word.slice(colon + 1, last))) return true;
+  }
+  return false;
+}
+
 function inUrls(text) {
+  if (inSplitUserInfo(text)) return 'the user name or password in a URL';
   for (const m of text.matchAll(/([a-z][a-z0-9+.-]{0,30}):\/\/([^\s"'<>/?#]*)([^\s"'<>]*)/gi)) {
     if (inUserInfo(m[2], m[1])) return 'the user name or password in a URL';
     const from = m[3].search(/[?#]/);
@@ -125,15 +144,46 @@ function inUrls(text) {
     for (const pair of m[3].slice(from + 1).split(/[?&#;]/)) {
       const eq = pair.indexOf('=');
       const name = decode(eq === -1 ? '' : pair.slice(0, eq));
-      if ((isSecretName(name) || name.toLowerCase() === 'code') && isLiteral(decode(pair.slice(eq + 1))))
+      const value = decode(pair.slice(eq + 1));
+      if ((isSecretName(name) || name.toLowerCase() === 'code') && isLiteral(value))
         return "the query parameter '" + name + "' of a URL";
+      if (eq !== -1 && inPairs(value)) return "the query parameter '" + name + "' of a URL";
     }
   }
   return null;
 }
 
+// `name=value` and `name: value` anywhere in a text: a connection string (`Server=h;Pwd=x`), `a=1&pwd=x`,
+// `{'pwd': 'x'}`.
+const PAIR =
+  /(?<![\p{L}\p{N}_.-])([\p{L}_][\p{L}\p{N}_.-]{0,80})["']?\s{0,8}[=:](?!\/\/)\s{0,8}("[^"]{0,600}"|'[^']{0,600}'|[^\s"',;&|]{1,600})/gu;
+function inPairs(text) {
+  PAIR.lastIndex = 0;
+  for (let m = PAIR.exec(text); m; m = PAIR.exec(text)) {
+    if (isSecretName(m[1])) {
+      if (isLiteral(m[2])) return place(m[1]);
+    } else PAIR.lastIndex = m.index + m[0].length - m[2].length; // `conn="Server=h;Pwd=x"`: read on inside the value
+  }
+  return null;
+}
+
+// Passwords in a fixed place of a text: SQL, .netrc and `user:password@host` without a scheme. `npm:name@1.2.3` and
+// `image:tag@sha256:…` name a version.
+const PLACES = [
+  /\bidentified\s+(?:with\s+\S+\s+)?(?:by|as)\s+(?:"([^"]+)"|'([^']+)')/gi,
+  /\bpassword\s+(?:"([^"]+)"|'([^']+)')/gi,
+  /\blogin\s+\S+\s+password\s+(\S+)/gi,
+  /(?<![\w/@.:-])(?!(?:npm|jsr|file|git|docker|pkg|workspace):)[\w.-]+:([^\s@/:"']+)@(?!sha(?:256|512):|v?\d+(?:\.\d+){0,2}(?![\w.]))[\w[]/gi,
+];
+function inPlaces(text) {
+  for (const re of PLACES)
+    for (const m of text.matchAll(re))
+      if (isLiteral(m.slice(1).find((v) => v !== undefined) || '')) return 'a password in a text';
+  return null;
+}
+
 // NAME=value, --name=value and `Name: value`, in one argument.
-const NAMED = /^["']?((?:-{0,2}|\/)[A-Za-z_][\w.-]*)["']?\s*[=:](?!\/\/)\s*([\s\S]*)$/;
+const NAMED = /^["']?((?:-{0,2}|\/)[\p{L}_][\p{L}\p{N}_.-]*)["']?\s*[=:](?!\/\/)\s*([\s\S]*)$/u;
 
 // The words of a command line: first with quoted text kept whole, then split at every space, for a quote that is not
 // one (`don't`). A `;` or `)` after a word belongs to the shell.
@@ -149,6 +199,8 @@ function inText(text, depth) {
   if (inner) return inner;
   for (const m of text.matchAll(/"([\w.-]+)"\s*:\s*"([^"]*)"/g))
     if (isSecretName(m[1]) && isLiteral(m[2])) return "the field '" + m[1] + "'";
+  const written = inPairs(text) || inPlaces(text);
+  if (written) return written;
   if (/\s/.test(text.trim()) && depth < 4) {
     // a command line in one argument
     for (const split of SPLITS) {
@@ -164,12 +216,52 @@ function place(name) {
   return (name[0] === '-' ? 'the argument ' : "the value of '") + name + (name[0] === '-' ? '' : "'");
 }
 
+// `-u user:password`: curl, wget and others. `docker run -u 1000:1000` is a user and a group, and a name alone is no
+// secret; a name with nothing after the colon is how an API key is sent.
+const USER_OPTION = /^(?:-u|-U|--user|--proxy-user|--userpwd|--auth|--basic-auth|--creds?)$/;
+const USER_JOINED = /^(?:-[uU]|--(?:proxy-)?user=|--userpwd=|--auth=|--basic-auth=|--creds?=)(?=[^=])(.*)$/;
+function isUserPass(value) {
+  const v = unquote(value);
+  const colon = v.replace(REF, (r) => 'x'.repeat(r.length)).search(/[:%]/);
+  if (colon === -1 || /^\d+:\d+$/.test(v) || v.includes('://')) return false;
+  const pass = v.slice(colon + 1);
+  return pass ? isLiteral(pass) : isLiteral(v.slice(0, colon));
+}
+
+// Options of one letter that hold a password, by program: [apart or joined, joined only].
+const SHORT = [
+  [/^(?:sshpass|mongo(?:sh|dump|restore|export|import)?|7za?|7zr|unrar|rar|cqlsh|influx)$/, /^-p$/, /^-p(.+)$/],
+  [/^(?:mysql\w*|mariadb[\w-]*|mycli)$/, null, /^-p(.+)$/],
+  [/^(?:sqlcmd|bcp|osql|unzip|zip|isql|tsql|ncrack)$/, /^-P$/, /^-P(.+)$/],
+  [/^redis-cli$/, /^-a$/, /^-a(.+)$/],
+  [/^ldap\w+$/, /^-w$/, /^-w(.+)$/],
+];
+const program = (word) => word.replace(/^.*[\\/]/, '').replace(/\.(?:exe|cmd)$/i, '');
+
+function inShort(words) {
+  const rules = SHORT.filter((r) => words.some((w) => r[0].test(program(w))));
+  for (let i = 0; i < words.length; i++) {
+    const next = words[i + 1];
+    if (USER_OPTION.test(words[i]) && next !== undefined && isUserPass(next)) return place(words[i]);
+    const joined = USER_JOINED.exec(words[i]);
+    if (joined && isUserPass(joined[1])) return 'the argument ' + words[i].slice(0, words[i].length - joined[1].length);
+    for (const r of rules) {
+      if (r[1] && r[1].test(words[i]) && next !== undefined && isLiteral(next)) return place(words[i]);
+      const m = r[2].exec(words[i]);
+      if (m && isLiteral(m[1])) return 'the argument ' + words[i].slice(0, 2);
+    }
+  }
+  return null;
+}
+
 function inWords(words, depth) {
+  const short = inShort(words);
+  if (short) return short;
   for (let i = 0; i < words.length; i++) {
     const hit = inText(words[i], depth);
     if (hit) return hit;
     // the value is the next word: `--token x`, or a header split at its space
-    const name = /^(?:(--?[A-Za-z][\w.-]*)|([A-Za-z][\w-]*):)$/.exec(words[i]);
+    const name = /^(?:(--?\p{L}[\p{L}\p{N}_.-]*)|(\p{L}[\p{L}\p{N}_-]*):)$/u.exec(words[i]);
     const next = words[i + 1];
     if (!name || next === undefined || /^(?:--|-[A-Za-z]$)/.test(next)) continue;
     if (isSecretName(name[1] || name[2]) && isLiteral(next)) return place(name[1] || name[2]);

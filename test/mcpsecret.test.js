@@ -179,3 +179,63 @@ test('an env or header value is a reference only when nothing else stands in it'
     assert.strictEqual(isReference(v), false, v),
   );
 });
+
+test('a password in a connection string, an option of a known program or beside a user name is found', function () {
+  const line = (text) => cmd('-c', text);
+  const of = (program, ...args) => ({ command: program, args: args });
+  [
+    [cmd('Pwd=' + V), "the value of 'Pwd'"],
+    [cmd('Server=h;User Id=sa;Pwd=' + V), "the value of 'Pwd'"],
+    [cmd('--conn', 'Server=tcp:h,1433;Uid=sa;Password=' + V + ';Encrypt=true'), "the value of 'Password'"],
+    [cmd('conn="Server=h;Pwd=' + V + '"'), "the value of 'Pwd'"],
+    [cmd('a=1&pwd=' + V), "the value of 'pwd'"],
+    [cmd("{'pwd': '" + V + "'}"), "the value of 'pwd'"],
+    [line('x Pwd = ' + V), "the value of 'Pwd'"],
+    [url('https://h/?conn=' + encodeURIComponent('Server=h;Pwd=' + V)), "the query parameter 'conn' of a URL"],
+    [{ url: 'https://h/', oauth: { conn: 'Pwd=' + V } }, "the value of 'Pwd'"],
+    [cmd('şifre=' + V), "the value of 'şifre'"],
+    [cmd('--parola', V), 'the argument --parola'],
+    [of('curl', '-u', 'ad:' + V, 'https://h'), 'the argument -u'],
+    [of('curl', '-uad:' + V), 'the argument -u'],
+    [of('curl', '--user=ad:' + V), 'the argument --user='],
+    [of('curl', '--proxy-user', 'ad:' + V), 'the argument --proxy-user'],
+    [of('curl', '-u', V + ':'), 'the argument -u'],
+    [line("curl -u 'ad:" + V + "' https://h"), 'the argument -u'],
+    [{ url: 'https://h/', headersHelper: 'curl -u ad:' + V + ' https://x' }, 'the argument -u'],
+    [of('/usr/bin/sshpass', '-p', V, 'ssh', 'h'), 'the argument -p'],
+    [line('mysql -u root -p' + V + ' db'), 'the argument -p'],
+    [of('redis-cli', '-a', V), 'the argument -a'],
+    [of('sqlcmd', '-U', 'sa', '-P', V), 'the argument -P'],
+    [cmd('postgres://u:a/b' + V + '@h/db'), 'the user name or password in a URL'],
+    [cmd('me:' + V + '@db.local'), 'a password in a text'],
+    [cmd("CREATE USER x IDENTIFIED BY '" + V + "'"), 'a password in a text'],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+});
+
+test('users, ports, versions and references beside a colon or a short option are no password', function () {
+  const of = (program, ...args) => ({ command: program, args: args });
+  [
+    cmd('Server=h;User Id=sa;Pwd=${DB_PWD}'),
+    of('curl', '-u', '${U}:${P}', 'https://h'),
+    of('curl', '-u', 'ad:${P}', 'https://h'),
+    of('docker', 'run', '-u', '1000:1000', '-p', '8080:80', '-v', '/a:/b', '-e', 'GITHUB_TOKEN', 'ghcr.io/o/i:1'),
+    of('docker', 'run', 'ghcr.io/o/i:1@sha256:' + 'ab12'.repeat(16)),
+    of('mysql', '-u', 'root', '-p'),
+    of('mysql', '-u', 'root', '-p${P}'),
+    of('ssh', '-p', '2222', 'me@h'),
+    of('npx', '-y', 'npm:srv@1.2.3', '--port=80', '--allowed-hosts=a:80,b:443'),
+    of('npx', 'mcp-remote', 'https://h:8080/@scope/mcp', '--header', 'Authorization:${AUTH}'),
+    of('uvx', '--from', 'git+https://github.com/o/r@v1', 'srv', '--directory', 'C:\\srv'),
+    cmd('--user', 'me', '--mode=password', '--browser-url=http://127.0.0.1:9222', 'postgresql://localhost/db'),
+    cmd('-c', 'cd /srv && PORT=80 node a.js --log level:info'),
+  ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify([def, secretIn(def)])));
+});
+
+test('a long argument takes linear time', function () {
+  for (const part of ['a=', 'a="', 'a://b:', 'u:p@', '"a":"b",', 'login x ', '-p ']) {
+    const t0 = process.hrtime.bigint();
+    secretIn({ command: 'mysql', args: [part.repeat(Math.ceil(40000 / part.length))] });
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    assert.ok(ms < 8000, part + ' took ' + ms + ' ms'); // a fraction of a second on a free machine
+  }
+});

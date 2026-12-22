@@ -241,16 +241,54 @@ function removeKeychainCopy(ctx, dir, opts) {
   return _login.cleanIsolatedKeychain(dir, { platform: platformOf(ctx, opts), run: runOf(opts) });
 }
 
-// The directory held another account's login: its Keychain copy goes before anything is written for `name`. Without
-// consent, or when the removal is not confirmed, this throws and the directory stays as it is.
-function removeForeignCopy(ctx, name, dir, opts) {
+// Is it certain that the Keychain holds no copy for this directory? A look at the item's attributes, which never asks.
+function noKeychainCopy(ctx, dir, opts) {
+  if (platformOf(ctx, opts) !== 'darwin') return true;
+  const run = runOf(opts);
+  if (!run) return false;
+  try {
+    const r = run('/usr/bin/security', ['find-generic-password', '-s', _login.isoKeychainService(dir)], undefined, {
+      timeoutMs: 8000,
+    });
+    return !!r && r.code === 44;
+  } catch {
+    return false;
+  }
+}
+
+// A directory that does not say who it is signed in to (a missing or damaged .claude.json) is `name`'s own only when
+// its credential file is the saved login of `name` and nothing else is there.
+function isUnknown(ctx, name, dir, stored, opts) {
+  const o = (profiles.read(ctx.configDir, name) || {}).oauthAccount || {};
+  if (!o.accountUuid && !o.emailAddress) return false; // no saved identity: the directory gets none either
+  let file = null;
+  try {
+    file = fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8');
+  } catch (e) {
+    if (!e || e.code !== 'ENOENT') return true;
+  }
+  return !((file === null || file === stored) && noKeychainCopy(ctx, dir, opts));
+}
+
+// The directory holds another account's login, or one nobody can tell (`unknown`): its Keychain copy goes before
+// anything is written for `name`. Without consent, or when the removal is not confirmed, this throws and the
+// directory stays as it is.
+function removeForeignCopy(ctx, name, dir, opts, unknown) {
+  if (unknown && noKeychainCopy(ctx, dir, opts)) return;
   const consent = hasKeychainConsent(ctx, opts);
   if (consent && removeKeychainCopy(ctx, dir, opts)) return;
   const why = consent
     ? 'its Keychain copy could not be removed; unlock the login keychain and try again'
     : 'removing its Keychain copy needs your consent; run this once with KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1';
   const e = /** @type {any} */ (
-    new Error("the job directory of '" + name + "' was signed in to another account, and " + why)
+    new Error(
+      "the job directory of '" +
+        name +
+        (unknown
+          ? "' does not say which account it is signed in to, and "
+          : "' was signed in to another account, and ") +
+        why,
+    )
   );
   e.code = 'KEYCHAIN_FOREIGN_LOGIN';
   throw e;
@@ -276,10 +314,17 @@ function prepare(ctx, name, opts) {
   const fresh = !fs.existsSync(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // A directory signed in to another identity (a removed and re-added name, a `claude /login` inside it)
-  // keeps nothing: the saved login of `name` replaces it. So does one that forget() marked.
+  // keeps nothing: the saved login of `name` replaces it. So does one that forget() marked, and one that does not say
+  // whose login it holds: it gets the identity of `name` below, and syncBack() would then save that login as `name`'s.
   const marker = path.join(dir, FORGOTTEN);
-  const foreign = fs.existsSync(marker) || sameAccount(ctx, name, identityOf(dir)) === false;
-  if (foreign) removeForeignCopy(ctx, name, dir, opts);
+  const same = fs.existsSync(marker) ? false : sameAccount(ctx, name, identityOf(dir));
+  const unknown = same === null && !fresh && isUnknown(ctx, name, dir, stored, opts);
+  const foreign = same === false || unknown;
+  if (foreign) {
+    removeForeignCopy(ctx, name, dir, opts, unknown);
+    // With a one-year token no file is written over it.
+    if (token) fs.rmSync(path.join(dir, '.credentials.json'), { force: true });
+  }
   const copies = foreign || token ? null : dirCopies(ctx, dir, opts);
   const current = copies ? newerOf(copies) : null;
   let wrote = false;
