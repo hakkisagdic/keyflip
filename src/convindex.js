@@ -4733,12 +4733,15 @@ async function buildRun(ctx, opts, box) {
   const sources = discoverFn(ctx, dsOpts);
   const discoverMs = Date.now() - discoverStartedAt;
   let meta = readMeta(ctx) || emptyMeta();
-  const forgotten = forgottenKeysOf(ctx);
+  let forgotten = forgottenKeysOf(ctx);
   const forgets =
     forgotten.size && !earlyStop
       ? _convforget.finishPending(ctx, meta, { toTrash: opts.toTrash }, forgetCore())
       : { finished: [], pending: [] };
-  if (forgets.finished.length) meta = readMeta(ctx) || emptyMeta();
+  if (forgets.finished.length) {
+    meta = readMeta(ctx) || emptyMeta();
+    forgotten = forgottenKeysOf(ctx); // the entries say now which source each of them was
+  }
   // Not finished in this run: both rows stay as they are (hidden from every answer), so the next run can finish it.
   const unfinishedForgets = new Set(forgets.pending.map((p) => p.id));
   // A source is looked up by its sourceKey (`path#subId` for multi-chat DBs, `path` otherwise),
@@ -4862,19 +4865,15 @@ async function buildRun(ctx, opts, box) {
   const claimed = new Map(); // id -> sourceKey that owns it in this build
   const counted = new Set(); // "id|sourceKey" pairs already reported
   const preClaimed = new Map(); // id -> sourceKey of the row that already has it (see below)
-  // The id claimId() would give, without claiming it.
-  function peekId(id, srcKey) {
-    const owner = claimed.get(id) || preClaimed.get(id);
-    if (!owner || owner === srcKey) return id;
-    return id + '-' + crypto.createHash('sha1').update(String(srcKey)).digest('hex').slice(0, 8);
-  }
+  // A forgotten id stays taken: a second transcript with that id never becomes the conversation the user forgot.
   function claimId(id, srcKey) {
     const owner = claimed.get(id) || preClaimed.get(id);
-    if (owner && owner !== srcKey) {
-      const alt = peekId(id, srcKey);
+    const taken = !!owner && owner !== srcKey;
+    if (taken || isForgotten(id, forgotten)) {
+      const alt = _convforget.secondId(id, srcKey);
       claimed.set(alt, srcKey);
       const key = id + '|' + srcKey;
-      if (!counted.has(key)) {
+      if (taken && !counted.has(key)) {
         counted.add(key);
         report.duplicates++;
         if (report.duplicateIds.length < 5) {
@@ -4899,18 +4898,43 @@ async function buildRun(ctx, opts, box) {
   // Is this source, which no row answers for, a conversation the user forgot? Asked BEFORE it is read for the index:
   // that read copies its images into the image store and its tool outputs into the raw layer. Where the id is not
   // known without the file's text, the file is read once for its id alone (only when something was forgotten).
-  function forgottenSource(src, srcKey, prev) {
-    if (!forgotten.size || (prev && prev.id && prev.scheme === ID_SCHEME)) return false;
-    let id = conversations.idBeforeRead(src);
-    if (!id) {
-      try {
-        id = conversations.load(ctx, src, opts).id;
-      } catch {
-        return false; // the real read reports it
+  const known = forgotten.size ? _convforget.forgottenSources(ctx, forgotten) : null;
+  const idsRead = new Map(); // sourceKey -> the id the source has by itself, null when it cannot be read
+  const foundForgotten = new Map(); // id of an entry that names no source -> the source it means
+  function ownIdOf(src) {
+    const k = conversations.sourceKey(src);
+    if (!idsRead.has(k)) {
+      let id = conversations.idBeforeRead(src);
+      if (!id) {
+        try {
+          id = conversations.load(ctx, src, opts).id;
+        } catch {
+          id = null; // the real read reports it
+        }
       }
+      idsRead.set(k, id);
     }
-    if (!isForgotten(peekId(id, srcKey), forgotten)) return false;
-    claimId(id, srcKey);
+    return idsRead.get(k);
+  }
+  function forgottenSource(src, srcKey, prev) {
+    if (!known || (prev && prev.id && prev.scheme === ID_SCHEME)) return false;
+    if (known.has(src)) return true;
+    const id = ownIdOf(src);
+    return !!id && forgottenAs(src, srcKey, id);
+  }
+  // The same with the id in hand. An entry that names no source means the only one that can be it (see convforget.js).
+  function forgottenAs(src, srcKey, id) {
+    if (!known) return false;
+    const gone = known.is(src, id);
+    if (gone !== null) return gone;
+    if (byKey[srcKey] || meta.sources[id]) return false;
+    for (const other of sources) {
+      const k = conversations.sourceKey(other);
+      if (k === srcKey || byKey[k] || other.app !== src.app) continue;
+      guard.assertOk();
+      if (ownIdOf(other) === id) return false;
+    }
+    foundForgotten.set(id, src);
     return true;
   }
   // A source put off in this run keeps the row the index already has for it: deferred is not removed.
@@ -5090,7 +5114,7 @@ async function buildRun(ctx, opts, box) {
       const prev = byKey[srcKey];
       if (prev && prev.id && isForgotten(prev.id, forgotten)) {
         if (unfinishedForgets.has(prev.id)) {
-          claimId(prev.id, srcKey);
+          claimed.set(prev.id, srcKey);
           next[prev.id] = prev;
           report.skipped++;
           continue;
@@ -5233,20 +5257,17 @@ async function buildRun(ctx, opts, box) {
             'warningsDropped',
           );
         }
-        const id = claimId(conv.id, srcKey);
-        // Only a row that changed its id in this read comes here; forgottenSource() has seen the others.
-        if (isForgotten(id, forgotten)) {
+        // Only a row that changed its id in this read can be found here; forgottenSource() has seen the others.
+        if (forgottenAs(src, srcKey, conv.id)) {
           if (rawJoint) rawJoint.drop(srcKey);
           if (prev && prev.id) {
             removedIds.add(prev.id);
             pendingDeletes.push(prev.id);
-          } else {
-            removedIds.add(id);
-            pendingDeletes.push(id);
           }
           report.skipped++;
           continue;
         }
+        const id = claimId(conv.id, srcKey);
         const had = meta.sources[id] || prev;
         // Reuse is only safe when the entry really belongs to THIS id and its chunk file is
         // still on disk. Checking the id matters: entries are looked up by sourceKey, and before the
@@ -5524,6 +5545,7 @@ async function buildRun(ctx, opts, box) {
   const full = !scanStop && !(opts.apps && opts.apps.length) && !opts.limitSources && !sources.truncated;
   const nowIsoForGone = () => (ctx.now && ctx.now()) || new Date().toISOString();
   if (full) {
+    foundForgotten.forEach((src, id) => _convforget.nameForgotten(ctx, id, src, forgetCore()));
     const claimedKeys = new Set(claimed.values());
     Object.keys(meta.sources).forEach((id) => {
       if (!next[id]) {
@@ -8486,7 +8508,7 @@ function catalog(ctx, opts) {
   // The fallback branch has no manifest, so the account is resolved here — the same
   // attributor the build uses, so both paths answer identically.
   const accounts = _convaccounts.attributor(ctx);
-  const rows = r.conversations
+  const listed = r.conversations
     .map((c) =>
       Object.assign(
         {},
@@ -8499,8 +8521,14 @@ function catalog(ctx, opts) {
         c.source && c.source.subId ? { subId: c.source.subId } : {},
       ),
     )
-    .map((s) => Object.assign({}, s, accounts.fields(s)))
-    .filter((s) => !isForgotten(s.id, forgotten))
+    .map((s) => Object.assign({}, s, accounts.fields(s)));
+  const rows = _convforget
+    .withoutForgotten(ctx, forgotten, listed, (s) => s.id, meta)
+    .map((s) =>
+      isForgotten(s.id, forgotten)
+        ? Object.assign({}, s, { id: _convforget.secondId(s.id, conversations.sourceKey(s)) })
+        : s,
+    )
     .filter((s) => !opts.sinceMs || Date.parse(s.updatedAt || '') >= opts.sinceMs)
     .filter(
       (s) =>

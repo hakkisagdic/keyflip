@@ -16,7 +16,7 @@ import * as secretpaths from './secretpaths.js';
 import * as fsutil from './fsutil.js';
 import * as _lockfile from './lockfile.js';
 import * as _lockowner from './lockowner.js';
-import { readForgotten } from './convforget.js';
+import { readForgotten, withoutForgotten } from './convforget.js';
 
 const SCHEMA_VERSION = 1;
 const WRITES_DIR = 'writes';
@@ -1650,9 +1650,9 @@ function pathRow(targetPath, events) {
 
 // ---- forgetting a conversation (FAB-5058) ----------------------------------------------------
 //
-// `conv forget` takes the writes of a conversation out too. An event names its transcript (`source`), a conversation
-// has an id: `who` is { id, source, others } - the id, the transcript its index row names (null without a row) and the
-// transcripts of every other row, because two transcripts of one name share the id that is read off the path.
+// `conv forget` takes the writes of a conversation out too. An event names its transcript (`source`). `who` is
+// { id, known, owns(source), others }: the id read off the path, the transcript that is forgotten (`known`: it can be
+// told) and the transcripts of every other index row, because two transcripts of one name share the id.
 
 // The conversation id of a transcript under ~/.claude/projects, as src/conversations.js gives it.
 function convIdOf(source) {
@@ -1661,16 +1661,25 @@ function convIdOf(source) {
   return 'claude:subagent:' + m[1] + ':' + (m[2].replace(/^agent-/i, '') || m[2]);
 }
 
-function belongsTo(who, source) {
-  if (!source) return false;
-  if (who.source && source === who.source) return true;
-  return convIdOf(source) === who.id && !(who.others && who.others.has(source));
+// 'own': a write of the forgotten transcript. 'maybe': of a transcript with the same id that no index row names and that
+// is not on disk: the place the forgotten one was moved from, or another conversation. A file on disk is another one.
+function relationOf(who, source) {
+  if (!source) return null;
+  if (who.owns(source)) return 'own';
+  if (convIdOf(source) !== who.id || who.others.has(path.resolve(source))) return null;
+  return fs.existsSync(source) ? null : 'maybe';
+}
+
+// The write itself, without where it was read: a transcript that was moved is read again at its new place.
+function writeOf(ev) {
+  return JSON.stringify(Object.assign({}, ev, { id: null, source: null }));
 }
 
 // The event files that hold writes of the conversation, each split in the lines that go and those that stay; and the
 // bodies no other event uses. An event file that cannot be read stops this: nothing may be called forgotten then.
+// `sources`: the transcripts that have no write left.
 function writesOf(ctx, who) {
-  const out = { files: [], events: 0, blobs: new Set() };
+  const out = { files: [], events: 0, blobs: new Set(), sources: new Set() };
   let names;
   try {
     names = fs.readdirSync(eventsDir(ctx)).filter((n) => n.endsWith('.jsonl'));
@@ -1679,9 +1688,13 @@ function writesOf(ctx, who) {
     throw e;
   }
   const hashesOf = (line) => line.match(/\b[0-9a-f]{64}\b/g) || [];
-  const split = function (name) {
-    const gone = [];
-    const kept = [];
+  const relations = new Map();
+  const relation = function (source) {
+    if (!relations.has(source)) relations.set(source, relationOf(who, source));
+    return relations.get(source);
+  };
+  const read = function (name) {
+    const rows = [];
     for (const line of fs.readFileSync(path.join(eventsDir(ctx), name), 'utf8').split('\n')) {
       if (!line.trim()) continue;
       let ev = null;
@@ -1690,17 +1703,41 @@ function writesOf(ctx, who) {
       } catch {
         /* a torn line stays */
       }
-      (ev && belongsTo(who, ev.source) ? gone : kept).push(line);
+      rows.push({ line: line, ev: ev, rel: ev ? relation(ev.source) : null });
     }
-    return { file: path.join(eventsDir(ctx), name), gone: gone, kept: kept };
+    return rows;
   };
+  // Nothing tells which transcript is meant (forgotten before keyflip kept that): the only one it can be, if it is one.
+  let only = null;
+  if (!who.known) {
+    for (const name of names) read(name);
+    const maybe = Array.from(relations.keys()).filter((source) => relations.get(source) === 'maybe');
+    if (maybe.length === 1) only = maybe[0];
+  }
+  const split = function (name) {
+    const rows = read(name);
+    const own = new Set();
+    for (const r of rows) if (r.rel === 'own') own.add(writeOf(r.ev));
+    const f = { file: path.join(eventsDir(ctx), name), gone: [], kept: [], from: new Set(), stays: new Set() };
+    for (const r of rows) {
+      const goes =
+        r.rel === 'own' || (r.rel === 'maybe' && (r.ev.source === only || (own.size > 0 && own.has(writeOf(r.ev)))));
+      (goes ? f.gone : f.kept).push(r.line);
+      if (r.ev) (goes ? f.from : f.stays).add(r.ev.source);
+    }
+    return f;
+  };
+  const stays = new Set();
   for (const name of names) {
     const f = split(name);
+    f.stays.forEach((source) => stays.add(source));
     if (!f.gone.length) continue;
+    f.from.forEach((source) => out.sources.add(source));
     out.files.push(f);
     out.events += f.gone.length;
     for (const line of f.gone) for (const h of hashesOf(line)) out.blobs.add(h);
   }
+  stays.forEach((source) => out.sources.delete(source));
   // A second pass, so the lines of a large store are never all in memory.
   if (out.blobs.size) {
     for (const name of names) for (const line of split(name).kept) for (const h of hashesOf(line)) out.blobs.delete(h);
@@ -1743,7 +1780,7 @@ function purgeWrites(ctx, who) {
   }
   const state = readJsonSafe(statePath(ctx));
   if (state && state.sources) {
-    const mine = Object.keys(state.sources).filter((source) => belongsTo(who, source));
+    const mine = Object.keys(state.sources).filter((source) => who.owns(source) || w.sources.has(source));
     if (mine.length || w.files.length) {
       for (const source of mine) delete state.sources[source];
       const rows = listPaths(ctx);
@@ -1762,29 +1799,17 @@ function purgeWrites(ctx, who) {
 }
 
 // The transcripts whose writes are recorded: all but those of forgotten conversations.
-function withoutForgotten(ctx, sources) {
-  const keys = readForgotten(ctx, path.dirname(dirOf(ctx)));
+function recordedSources(ctx, sources) {
+  const indexDir = path.dirname(dirOf(ctx));
+  const keys = readForgotten(ctx, indexDir);
   if (!keys.size) return sources;
-  const perId = new Map();
-  for (const src of sources) perId.set(convIdOf(src.path), (perId.get(convIdOf(src.path)) || 0) + 1);
-  let indexed = null;
-  return sources.filter(function (src) {
-    const id = convIdOf(src.path);
-    // The id the index gives the second of two transcripts with one name (claimId in src/convindex.js).
-    if (
-      keys.has(keyOf(id + '-' + crypto.createHash('sha1').update(path.resolve(src.path)).digest('hex').slice(0, 8)))
-    ) {
-      return false;
-    }
-    if (!keys.has(keyOf(id))) return true;
-    if (perId.get(id) < 2) return false;
-    // One of several with this name was forgotten: the ones the index still has a row for are the others.
-    if (!indexed) {
-      const meta = readJsonSafe(path.join(path.dirname(dirOf(ctx)), 'meta.json'));
-      indexed = new Set(Object.values((meta && meta.sources) || {}).map((row) => row && row.path));
-    }
-    return indexed.has(src.path);
-  });
+  return withoutForgotten(
+    ctx,
+    keys,
+    sources,
+    (src) => convIdOf(src.path),
+    readJsonSafe(path.join(indexDir, 'meta.json')),
+  );
 }
 
 // ---- build ---------------------------------------------------------------------------------
@@ -1803,7 +1828,7 @@ function build(ctx, opts) {
     const pathsMap =
       pathsDoc && pathsDoc.paths && typeof pathsDoc.paths === 'object' ? pathsDoc.paths : Object.create(null);
 
-    const sources = withoutForgotten(ctx, discoverSources(ctx, excludes));
+    const sources = recordedSources(ctx, discoverSources(ctx, excludes));
     const nextSources = Object.create(null);
     const pendingByPath = new Map();
     const blobsWritten = new Set();

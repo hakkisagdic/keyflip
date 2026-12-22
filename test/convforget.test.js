@@ -6,6 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import http from 'http';
+import zlib from 'zlib';
 import crypto from 'crypto';
 import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -1529,4 +1530,243 @@ test('FAB-5058 R3-4: a busy writes.lock changes nothing, and a stop while the st
     assert.deepStrictEqual(writtenPaths(c), ['both.txt:1', 'copy-b.txt:1', 'twin.txt:1'], String(re));
     assert.deepStrictEqual(filesHolding(c, 'ownwallaby'), [], String(re));
   }
+});
+
+// ---- two transcripts with one session id -----------------------------------------------------
+
+const TWIN_TEXT = 'narwhaltwin text of the other conversation';
+const projectFile = (ctx, project, sid) =>
+  path.join(ctx.home, '.claude', 'projects', project, (sid || SID_A) + '.jsonl');
+
+function putTranscript(file, text, writes) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, lines(transcriptRows(SID_A, text).concat(writes || [])));
+  return file;
+}
+
+// A and its twin: one session id in two project folders, each with a file it wrote.
+const putA = (ctx) => putTranscript(projectFile(ctx, '-work-one'), MAIN_A, [writeRow(SID_A, 1, '/w/a.txt', OWN_BODY)]);
+const putTwin = (ctx) =>
+  putTranscript(projectFile(ctx, '-work-two'), TWIN_TEXT, [writeRow(SID_A, 2, '/w/twin.txt', 'body of the twin')]);
+const mainRows = (ctx) => JSON.parse(fs.readFileSync(convindex.metaPath(ctx), 'utf8')).sources;
+const idAt = (ctx, file) => Object.keys(mainRows(ctx)).find((id) => mainRows(ctx)[id].path === file);
+const indexedFiles = (ctx) =>
+  Object.values(mainRows(ctx))
+    .map((r) => r.path)
+    .sort();
+const buildAll = (ctx, opts) => convindex.build(ctx, Object.assign({ writes: true }, opts));
+const hitsOf = async (ctx, q) => (await convindex.search(ctx, q, { mode: 'lexical' })).hits.length;
+const readEntries = (ctx) => JSON.parse(fs.readFileSync(convindex.forgottenPath(ctx), 'utf8')).keys;
+function writeOldEntry(ctx, id) {
+  const keys = { [convindex.keyOf(id)]: '2026-04-01T00:00:00.000Z' };
+  fs.mkdirSync(dirOf(ctx), { recursive: true });
+  fs.writeFileSync(convindex.forgottenPath(ctx), JSON.stringify({ keys: keys }));
+}
+// The index made again from nothing, with only what was forgotten kept.
+function dropIndex(ctx) {
+  const keep = fs.readFileSync(convindex.forgottenPath(ctx));
+  fs.rmSync(dirOf(ctx), { recursive: true });
+  fs.mkdirSync(dirOf(ctx));
+  fs.writeFileSync(convindex.forgottenPath(ctx), keep);
+}
+
+test('one id, two transcripts: forgetting one leaves the other in the index and its writes recorded, whatever happens to the files', async function () {
+  for (const gone of [true, false]) {
+    for (const which of ['a', 'twin']) {
+      const ctx = ctxFor();
+      const files = { a: putA(ctx), twin: putTwin(ctx) };
+      await buildAll(ctx);
+      const other = which === 'a' ? 'twin' : 'a';
+      const label = which + ' forgotten, its file ' + (gone ? 'deleted' : 'kept');
+      convindex.forget(ctx, idAt(ctx, files[which]), { confirm: true });
+      if (gone) fs.rmSync(files[which]);
+
+      fs.appendFileSync(
+        files[other],
+        lines(transcriptRows(SID_A, 'pangolingrew later').concat([writeRow(SID_A, 5, '/w/later.txt', 'later body')])),
+      );
+      await buildAll(ctx);
+      const left = other === 'a' ? ['a.txt:1', 'later.txt:1'] : ['later.txt:1', 'twin.txt:1'];
+      for (const again of ['grew', 'forced', 'made again']) {
+        if (again === 'made again') dropIndex(ctx);
+        if (again !== 'grew') await buildAll(ctx, { force: again === 'forced' });
+        assert.deepStrictEqual(indexedFiles(ctx), [files[other]], label + ', ' + again);
+        assert.deepStrictEqual(writtenPaths(ctx), left, label + ', ' + again);
+      }
+      assert.ok((await hitsOf(ctx, 'pangolingrew')) > 0, label);
+      assert.strictEqual(await hitsOf(ctx, which === 'a' ? 'alpacaalpha' : 'narwhaltwin'), 0, label);
+    }
+  }
+});
+
+test('one id, two transcripts: the one the index does not have yet keeps its writes and is indexed by the next build', async function () {
+  const ctx = ctxFor();
+  const a = putA(ctx);
+  await buildAll(ctx);
+  const twin = putTwin(ctx);
+  writeindex.build(ctx, { writes: true });
+  assert.deepStrictEqual(writtenPaths(ctx), ['a.txt:1', 'twin.txt:1']);
+
+  assert.strictEqual(convindex.forget(ctx, ID_A, {}).recordedWrites, 1, 'the plan counts the writes of A alone');
+  convindex.forget(ctx, ID_A, { confirm: true });
+  assert.deepStrictEqual(writtenPaths(ctx), ['twin.txt:1']);
+  writeindex.build(ctx, { writes: true });
+  assert.deepStrictEqual(writtenPaths(ctx), ['twin.txt:1'], 'before the index has a row for either');
+  await buildAll(ctx);
+  assert.deepStrictEqual(indexedFiles(ctx), [twin]);
+  assert.deepStrictEqual(writtenPaths(ctx), ['twin.txt:1']);
+
+  const entry = readEntries(ctx)[convindex.keyOf(ID_A)];
+  assert.match(entry.source, /^[0-9a-f]{32}$/);
+  assert.ok(!JSON.stringify(readEntries(ctx)).includes('-work-one'), 'no path is stored');
+
+  convindex.forget(ctx, ID_A, { undo: true });
+  await buildAll(ctx);
+  assert.deepStrictEqual(indexedFiles(ctx), [a, twin].sort(), '--undo brings A back beside the other');
+  assert.deepStrictEqual(writtenPaths(ctx), ['a.txt:1', 'twin.txt:1']);
+});
+
+test('one id, two transcripts: a forget that is run again does not take the other one', async function () {
+  const ctx = ctxFor();
+  const a = putA(ctx);
+  const twin = putTwin(ctx);
+  await buildAll(ctx);
+  const id = idAt(ctx, a);
+  const twinId = idAt(ctx, twin);
+  const plain = id === ID_A;
+  convindex.forget(ctx, id, { confirm: true });
+  // Which of the two has the plain id depends on their times; the plain one is what a short id finds.
+  if (!plain) convindex.forget(ctx, twinId, { confirm: true });
+  const third = plain ? twin : putTranscript(projectFile(ctx, '-work-three'), 'third text');
+  await buildAll(ctx);
+  for (const ref of [ID_A, SID_A, SID_A.slice(0, 12)]) {
+    assert.throws(
+      () => convindex.forget(ctx, ref, { confirm: true }),
+      (e) => /no conversation matching/.test(e.message) && e.candidates[0].path === third,
+      ref,
+    );
+  }
+  assert.deepStrictEqual(indexedFiles(ctx), [third]);
+  convindex.forget(ctx, idAt(ctx, third), { confirm: true });
+  await buildAll(ctx);
+  assert.deepStrictEqual(indexedFiles(ctx), [], 'its own id still forgets it');
+});
+
+test('a forgotten transcript that is moved or archived stays forgotten; a copy of it is another conversation', async function (t) {
+  const ctx = ctxFor();
+  const a = putA(ctx);
+  await buildAll(ctx);
+  convindex.forget(ctx, ID_A, { confirm: true });
+
+  const archived = path.join(ctx.configDir, 'archive', '-work-one', SID_A + '.jsonl.gz');
+  fs.mkdirSync(path.dirname(archived), { recursive: true });
+  fs.writeFileSync(archived, zlib.gzipSync(fs.readFileSync(a)));
+  const aside = path.join(ctx.home, 'aside.jsonl');
+  fs.renameSync(a, aside);
+  await buildAll(ctx);
+  assert.deepStrictEqual(indexedFiles(ctx), [], '`sessions archive` does not bring it back');
+  fs.rmSync(archived);
+  fs.renameSync(aside, a);
+
+  if (fs.statSync(a, { bigint: true }).birthtimeNs > 0n) {
+    const moved = projectFile(ctx, '-work-moved');
+    fs.mkdirSync(path.dirname(moved), { recursive: true });
+    fs.renameSync(a, moved);
+    fs.appendFileSync(moved, lines([writeRow(SID_A, 7, '/w/moved.txt', 'body after the move')]));
+    await buildAll(ctx);
+    assert.deepStrictEqual(indexedFiles(ctx), [], 'the same file in another folder');
+    assert.deepStrictEqual(writtenPaths(ctx), []);
+    fs.renameSync(moved, a);
+  } else t.diagnostic('this file system does not tell when a file was made');
+
+  const copy = projectFile(ctx, '-work-copy');
+  fs.mkdirSync(path.dirname(copy), { recursive: true });
+  fs.copyFileSync(a, copy);
+  fs.rmSync(a);
+  await buildAll(ctx);
+  assert.deepStrictEqual(indexedFiles(ctx), [copy]);
+});
+
+test('an entry that holds only the id means the one source with it, and never hides a second', async function () {
+  // The only one: hidden as before, and the build notes which source it was, so a later twin is not mistaken for it.
+  const ctx = ctxFor();
+  const a = putA(ctx);
+  writeOldEntry(ctx, ID_A);
+  await buildAll(ctx, { apps: ['claude'] });
+  assert.strictEqual(typeof readEntries(ctx)[convindex.keyOf(ID_A)], 'string', 'a filtered build cannot tell');
+  await buildAll(ctx);
+  assert.deepStrictEqual(indexedFiles(ctx), []);
+  assert.deepStrictEqual(writtenPaths(ctx), []);
+  assert.strictEqual(readEntries(ctx)[convindex.keyOf(ID_A)].at, '2026-04-01T00:00:00.000Z');
+  const twin = putTwin(ctx);
+  await buildAll(ctx);
+  assert.deepStrictEqual(indexedFiles(ctx), [twin]);
+  assert.deepStrictEqual(writtenPaths(ctx), ['twin.txt:1']);
+
+  // The other one has a row: it is not the one that was forgotten, also when it is the only file left.
+  for (const gone of [false, true]) {
+    const c = ctxFor();
+    const files = { a: putA(c), twin: putTwin(c) };
+    await buildAll(c);
+    convindex.forget(c, idAt(c, files.a), { confirm: true });
+    writeOldEntry(c, ID_A);
+    if (gone) fs.rmSync(files.a);
+    fs.appendFileSync(files.twin, lines([writeRow(SID_A, 6, '/w/more.txt', 'more')]));
+    await buildAll(c);
+    assert.deepStrictEqual(indexedFiles(c), [files.twin], 'file of A gone: ' + gone);
+    assert.deepStrictEqual(writtenPaths(c), ['more.txt:1', 'twin.txt:1']);
+  }
+
+  // Nothing tells the two apart: neither is hidden.
+  const both = ctxFor();
+  const pair = [putA(both), putTwin(both)].sort();
+  writeOldEntry(both, ID_A);
+  await buildAll(both);
+  assert.deepStrictEqual(indexedFiles(both), pair);
+  assert.deepStrictEqual(writtenPaths(both), ['a.txt:1', 'twin.txt:1']);
+  assert.strictEqual(fs.existsSync(a), true);
+});
+
+test('one id, two transcripts: a build that finishes an interrupted forget indexes the other one in the same run', async function () {
+  const ctx = ctxFor();
+  putA(ctx);
+  await buildAll(ctx);
+  const twin = putTwin(ctx);
+  writeOldEntry(ctx, ID_A); // as a stop right after the first write left it before entries named their source
+  const r = await buildAll(ctx);
+  assert.strictEqual(r.forgets.finished.length, 1);
+  assert.deepStrictEqual(indexedFiles(ctx), [twin]);
+  assert.deepStrictEqual(writtenPaths(ctx), ['twin.txt:1']);
+});
+
+test('conv forget takes the writes recorded at the place a transcript was moved from, not those of a deleted twin', async function () {
+  const ctx = ctxFor();
+  const before = putA(ctx);
+  const twin = putTwin(ctx);
+  writeindex.build(ctx, { writes: true });
+  const after = projectFile(ctx, '-work-later');
+  fs.mkdirSync(path.dirname(after), { recursive: true });
+  fs.renameSync(before, after);
+  fs.rmSync(twin);
+  await buildAll(ctx);
+  assert.deepStrictEqual(writtenPaths(ctx), ['a.txt:2', 'twin.txt:1']);
+  convindex.forget(ctx, ID_A, { confirm: true });
+  assert.deepStrictEqual(writtenPaths(ctx), ['twin.txt:1']);
+  assert.deepStrictEqual(filesHolding(ctx, before), []);
+});
+
+test('one id, two transcripts: the list made without an index leaves out only the forgotten one', async function () {
+  const ctx = ctxFor();
+  const a = putA(ctx);
+  await buildAll(ctx);
+  convindex.forget(ctx, ID_A, { confirm: true });
+  const twin = putTwin(ctx);
+  dropIndex(ctx);
+  const rows = convindex.catalog(ctx, {}).conversations;
+  assert.deepStrictEqual(
+    rows.map((r) => r.path),
+    [twin],
+  );
+  assert.notStrictEqual(rows[0].id, ID_A, 'the forgotten id is not given to it');
+  assert.ok(fs.existsSync(a));
 });

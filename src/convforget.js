@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import crypto from 'crypto';
 import * as _fsutil from './fsutil.js';
 import * as _backuprotate from './backuprotate.js';
 import * as _images from './convimages.js';
@@ -74,6 +75,141 @@ export function writeForgotten(ctx, dirOf, keys) {
       doc.keys[key] = keys.get(key) || new Date().toISOString();
     });
   _fsutil.atomicWrite(forgottenPath(ctx, dirOf), JSON.stringify(doc, null, 2) + '\n', 0o600);
+}
+
+// ---- which source was forgotten ------------------------------------------------------------
+//
+// One conversation id can belong to two transcripts (one session in two project folders). A forget names one of them,
+// so an entry of forgotten.json is { at, source, file }: `source` is a hash of the place its transcript is read from,
+// `file` a hash of the file itself, by which it is known after a move. No path is stored. The index never gives a
+// forgotten id to another conversation, so a row whose id is in the file is the forgotten one, always.
+// Entries written before have only the time. They mean the one source that has the id; where several have it, the
+// ones the index has a row for are not meant, and if that leaves more than one, none is hidden.
+
+function idKey(id) {
+  return crypto.createHash('sha1').update(String(id)).digest('hex').slice(0, 16);
+}
+
+// The id the index gives a conversation whose own id is taken (or was forgotten): stable, made from its place.
+export function secondId(id, place) {
+  return id + '-' + crypto.createHash('sha1').update(String(place)).digest('hex').slice(0, 8);
+}
+
+// Every place one source answers for: `keyflip sessions archive` and its reverse move a session between two of them.
+function placesOf(ctx, src) {
+  const key = conversations.sourceKey(src);
+  if (!key) return [];
+  const file = path.resolve(src.path || src.source.path);
+  const sub = key.slice(file.length);
+  return [file, conversations.liveOfArchived(ctx, file), conversations.archivedOfLive(ctx, file)]
+    .filter(Boolean)
+    .map((f) => f + sub);
+}
+
+// Relative to the home folder, so a home that gets another name keeps what was forgotten.
+function placeHash(ctx, place) {
+  const rel = path.relative(path.resolve((ctx && ctx.home) || os.homedir()), place);
+  const name = rel && !path.isAbsolute(rel) && rel.split(path.sep)[0] !== '..' ? path.join('~', rel) : place;
+  return crypto.createHash('sha256').update(name).digest('hex').slice(0, 32);
+}
+
+// The file itself, whatever its name is: its number and the time it was made. A copy has others, a renamed file keeps
+// both. Null where the file is gone or the file system does not tell when a file was made (numbers are used again).
+function fileHash(src) {
+  const key = conversations.sourceKey(src);
+  if (!key) return null;
+  const file = path.resolve(src.path || src.source.path);
+  try {
+    const st = fs.statSync(file, { bigint: true });
+    if (!st.ino || st.birthtimeNs <= 0n) return null;
+    return crypto
+      .createHash('sha256')
+      .update(st.ino + ':' + st.birthtimeNs + key.slice(file.length))
+      .digest('hex')
+      .slice(0, 32);
+  } catch {
+    return null;
+  }
+}
+
+// What forgotten.json keeps of the conversation of `row`.
+function entryOf(ctx, row, at) {
+  const places = placesOf(ctx, row);
+  if (!places.length) return at;
+  const file = fileHash(row);
+  return Object.assign({ at: at, source: placeHash(ctx, places[0]) }, file ? { file: file } : {});
+}
+
+// Answers for a source ({ path, subId }) whether it was forgotten. `has(src)` needs no id; `is(src, id)` takes the id
+// the source has by itself and answers null where only an entry without a source has that id.
+export function forgottenSources(ctx, keys) {
+  const sources = new Set();
+  const files = new Set();
+  keys.forEach(function (entry) {
+    if (entry && entry.source) sources.add(entry.source);
+    if (entry && entry.file) files.add(entry.file);
+  });
+  const has = function (src) {
+    if (sources.size && placesOf(ctx, src).some((place) => sources.has(placeHash(ctx, place)))) return true;
+    return files.size > 0 && files.has(fileHash(src));
+  };
+  return {
+    has: has,
+    is: function (src, id) {
+      if (has(src) || placesOf(ctx, src).some((place) => keys.has(idKey(secondId(id, place))))) return true;
+      if (!keys.has(idKey(id))) return false;
+      const entry = keys.get(idKey(id));
+      return entry && entry.source ? false : null;
+    },
+  };
+}
+
+// The sources of a whole list that were not forgotten. `idOf` gives the id a source has by itself, `meta` is the main
+// layer's meta.json (or null).
+export function withoutForgotten(ctx, keys, sources, idOf, meta) {
+  if (!keys.size) return sources;
+  const known = forgottenSources(ctx, keys);
+  const indexed = new Set();
+  const unfinished = new Map(); // id -> the source of a forget that was stopped half way
+  const rows = (meta && meta.sources) || {};
+  for (const id of Object.keys(rows)) {
+    if (keys.has(idKey(id))) unfinished.set(id, conversations.sourceKey(rows[id]));
+    else indexed.add(conversations.sourceKey(rows[id]));
+  }
+  return sources.filter(function (src) {
+    const id = idOf(src);
+    const gone = known.is(src, id);
+    if (gone !== null) return !gone;
+    const key = conversations.sourceKey(src);
+    if (unfinished.has(id)) return unfinished.get(id) !== key;
+    if (indexed.has(key)) return true;
+    return sources.some((o) => o !== src && idOf(o) === id && !indexed.has(conversations.sourceKey(o)));
+  });
+}
+
+// An entry without a source gets the one a full build found for it, so a conversation that takes the same id later is
+// not mistaken for it. For a caller that holds build.lock; a busy meta.lock leaves it to the next build.
+export function nameForgotten(ctx, id, src, core) {
+  core.withMetaLock(ctx, { timeoutMs: 0 }, function () {
+    const keys = readForgotten(ctx, core.dirOf);
+    const entry = keys.get(core.keyOf(id));
+    if (!keys.has(core.keyOf(id)) || (entry && entry.source)) return;
+    keys.set(core.keyOf(id), entryOf(ctx, src, typeof entry === 'string' ? entry : nowIso(ctx)));
+    writeForgotten(ctx, core.dirOf, keys);
+  });
+}
+
+// `ref` was the id of a forgotten conversation, or the start of it, and now finds only the other one with that id. A
+// forget that is run twice must not take that one: it wants the longer id.
+function meansForgotten(ctx, keys, row, ref) {
+  for (const place of placesOf(ctx, row)) {
+    const tail = secondId('', place);
+    if (!row.id.endsWith(tail)) continue;
+    const base = row.id.slice(0, -tail.length);
+    if (!keys.has(idKey(base))) continue;
+    if (base.indexOf(ref) === 0 || base.split(':').pop().indexOf(ref) === 0) return true;
+  }
+  return false;
 }
 
 function readJsonSafe(file) {
@@ -177,7 +313,13 @@ function mutateForgotten(ctx, core, key, change, waitOpts, deadlineMs) {
           prevValue = cur.get(key);
         }
         if (change.op === 'set') {
-          cur.set(key, change.value);
+          // Nothing names the source any more (a forget that is run again): what the entry says of it stays.
+          cur.set(
+            key,
+            typeof change.value === 'string' && prevValue && prevValue.source
+              ? Object.assign({}, prevValue, { at: change.value })
+              : change.value,
+          );
           existed = true;
           writeForgotten(ctx, core.dirOf, cur);
         } else if (change.op === 'delete') {
@@ -1068,7 +1210,10 @@ export function forget(ctx, ref, opts, core) {
   const rawMeta = core.readMeta(rctx);
   const keys = forgottenKeysOf(core, ctx);
   const rows = allRows(mainMeta, rawMeta);
-  const m = conversations.matchRef(rows, trimmed);
+  let m = conversations.matchRef(rows, trimmed);
+  if (m.match && meansForgotten(ctx, keys, m.match, trimmed)) {
+    m = { match: null, reason: 'not-found', candidates: [m.match] };
+  }
   const key = core.keyOf(trimmed);
   let id = null;
   if (m.match) id = m.match.id;
@@ -1079,7 +1224,7 @@ export function forget(ctx, ref, opts, core) {
       (rawMeta && rawMeta.sources && rawMeta.sources[trimmed]) ||
       hasRefsEntryFor(readJsonSafe(_imagevec.refsPath(ctx)), trimmed) ||
       findStageDirs(mainDir).some((d) => stageBelongsTo(d, trimmed, key)) ||
-      core.writes.countWrites(ctx, writerOf(trimmed, mainMeta, rawMeta)).events > 0 ||
+      core.writes.countWrites(ctx, writerOf(ctx, trimmed, mainMeta, rawMeta, keys)).events > 0 ||
       hasPendingImageRecovery(ctx))
   ) {
     id = trimmed;
@@ -1098,7 +1243,7 @@ export function forget(ctx, ref, opts, core) {
   const files = ownFiles(core, ctx, rctx, id);
   const imgPlan = scanImages(ctx, core, rctx, id, mainMeta, rawMeta, keys);
   const orphanRawRows = countOrphanRawRows(ctx, mainMeta, rawMeta);
-  const writes = core.writes.countWrites(ctx, writerOf(id, mainMeta, rawMeta));
+  const writes = core.writes.countWrites(ctx, writerOf(ctx, id, mainMeta, rawMeta, keys));
   const plan = {
     id: id,
     title: (mainRow && mainRow.title) || (rawRow && rawRow.title) || null,
@@ -1235,15 +1380,31 @@ export function finishPending(ctx, mainMeta, opts, core) {
   return out;
 }
 
-// What the store of recorded file writes (src/writeindex.js) needs to know to find the writes of a conversation.
-function writerOf(id, mainMeta, rawMeta) {
+// What the store of recorded file writes (src/writeindex.js) needs to know to find the writes of a conversation: its
+// transcript, by its index row or by its entry in forgotten.json, and the transcripts the index knows as others.
+function writerOf(ctx, id, mainMeta, rawMeta, keys) {
   const mainSources = (mainMeta && mainMeta.sources) || {};
-  const row = mainSources[id] || (rawMeta && rawMeta.sources && rawMeta.sources[id]);
+  const rawSources = (rawMeta && rawMeta.sources) || {};
+  const row = mainSources[id] || rawSources[id];
+  const own = new Set(row ? placesOf(ctx, row) : []);
+  const entry = keys.get(idKey(id));
   const others = new Set();
-  for (const other of Object.keys(mainSources)) {
-    if (other !== id && mainSources[other] && mainSources[other].path) others.add(mainSources[other].path);
+  for (const sources of [mainSources, rawSources]) {
+    for (const other of Object.keys(sources)) {
+      if (other !== id) for (const place of placesOf(ctx, sources[other])) others.add(place);
+    }
   }
-  return { id: id, source: (row && row.path) || null, others: others };
+  let base = id;
+  for (const place of own) if (id.endsWith(secondId('', place))) base = id.slice(0, -secondId('', place).length);
+  return {
+    id: base,
+    known: own.size > 0 || !!(entry && entry.source),
+    owns: function (source) {
+      const place = path.resolve(source);
+      return own.size ? own.has(place) : !!(entry && entry.source) && placeHash(ctx, place) === entry.source;
+    },
+    others: others,
+  };
 }
 
 function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
@@ -1287,12 +1448,19 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
   plan.imageCount = imgPlan.exclusiveFiles.length;
   plan.sharedImages = imgPlan.sharedHashes.size;
   plan.unreadableChunkFiles = imgPlan.unreadableChunkFiles;
-  const writer = writerOf(id, mainMeta, rawMeta);
+  const writer = writerOf(ctx, id, mainMeta, rawMeta, preKeys);
   const writes = core.writes.countWrites(ctx, writer);
   plan.recordedWrites = writes.events;
   plan.recordedWritePaths = writes.paths;
 
-  const mark = mutateForgotten(ctx, core, key, { op: 'set', value: nowIso(ctx) }, opts, deadlineMs);
+  const mark = mutateForgotten(
+    ctx,
+    core,
+    key,
+    { op: 'set', value: entryOf(ctx, mainRow || rawRow, nowIso(ctx)) },
+    opts,
+    deadlineMs,
+  );
   if (!mark.acquired) {
     throw busy('CONV_FORGET_BUSY', 'meta.lock');
   }
