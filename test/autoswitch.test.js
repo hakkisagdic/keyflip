@@ -5,7 +5,7 @@ import path from 'path';
 import * as autosw from '../src/autoswitch.js';
 import * as links from '../src/links.js';
 import * as core from '../src/core.js';
-import { makeCtx, writeClaude, tmpdir } from './helpers.js';
+import { makeCtx, writeClaude, tmpdir, slow } from './helpers.js';
 import * as _session from '../src/session.js';
 import * as _groups from '../src/groups.js';
 import * as history from '../src/history.js';
@@ -1014,7 +1014,7 @@ test('superviseTickProcess kills a child blocked in a sync spawnSync loop, prese
   );
   const wallMs = Date.now() - tStart;
   assert.ok(
-    wallMs < 10000,
+    wallMs < Math.min(10000 * slow(), 25000),
     'supervisor must kill blocked child well before 30s grandchild sleep, took ' + wallMs + 'ms',
   );
   assert.strictEqual(res.state, 'timeout');

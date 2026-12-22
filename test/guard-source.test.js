@@ -10,20 +10,6 @@ import { fileURLToPath } from 'url';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const SELF = new Set(['guard-source.test.js', 'spawnguard.test.js']);
-const WALL_CLOCK_ALLOW = new Set([
-  'desktopnotice.test.js', // open, FAB-5729 follow-up
-  'convimagevec.test.js', // open, FAB-5729 follow-up
-  'conv-shard-wait.test.js', // open, FAB-5729 follow-up
-  'autoswitch.test.js', // open, FAB-5729 follow-up
-  'pick-lock.test.js', // open, FAB-5729 follow-up
-]);
-const EXPECTED_WALL_CLOCK_ALLOW = [
-  'autoswitch.test.js',
-  'conv-shard-wait.test.js',
-  'convimagevec.test.js',
-  'desktopnotice.test.js',
-  'pick-lock.test.js',
-];
 
 // A direct child_process call whose command is the security tool (a constant, a literal or a shell string).
 const RUNS_SECURITY =
@@ -113,9 +99,7 @@ test('the source guard recognises an offender', function () {
 
 test('no test file asserts an unscaled wall-clock upper bound', function () {
   const offenders = [];
-  for (const f of fs
-    .readdirSync(dir)
-    .filter((n) => n.endsWith('.js') && n !== 'guard-source.test.js' && !WALL_CLOCK_ALLOW.has(n))) {
+  for (const f of fs.readdirSync(dir).filter((n) => n.endsWith('.js') && n !== 'guard-source.test.js')) {
     const hits = findUnscaledWallClockBounds(fs.readFileSync(path.join(dir, f), 'utf8'));
     for (const h of hits) offenders.push(f + ':' + h.line + ' (' + h.expr + ')');
   }
@@ -125,22 +109,6 @@ test('no test file asserts an unscaled wall-clock upper bound', function () {
     'these tests assert an unscaled wall-clock upper bound (use slow(), a fake clock, or a property check): ' +
       offenders.join(', '),
   );
-});
-
-test('WALL_CLOCK_ALLOW holds only the agreed follow-up files and each exists with at least one hit', function () {
-  assert.deepEqual([...WALL_CLOCK_ALLOW].sort(), EXPECTED_WALL_CLOCK_ALLOW);
-  const missing = [];
-  const stale = [];
-  for (const f of WALL_CLOCK_ALLOW) {
-    const p = path.join(dir, f);
-    if (!fs.existsSync(p)) {
-      missing.push(f);
-      continue;
-    }
-    if (findUnscaledWallClockBounds(fs.readFileSync(p, 'utf8')).length === 0) stale.push(f);
-  }
-  assert.deepEqual(missing, [], 'allow-listed files that do not exist: ' + missing.join(', '));
-  assert.deepEqual(stale, [], 'allow-listed files with no remaining wall-clock hit: ' + stale.join(', '));
 });
 
 test('the wall-clock guard recognises unscaled bounds and allows slow()-scaled ones', function () {
