@@ -2,14 +2,16 @@
 set -euo pipefail
 
 DRY_RUN=0
+AD_HOC=0
 OUT_APP="${KEYFLIP_APP_OUT:-$HOME/Applications/Keyflip.app}"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/build-keyflip-app.sh [--dry-run] [--out <path/Keyflip.app>]
+Usage: scripts/build-keyflip-app.sh [--dry-run] [--ad-hoc] [--out <path/Keyflip.app>]
 
 Signs with an own certificate, made once and kept in its own keychain file under
 ~/.config/keyflip/signing (KEYFLIP_SIGN_DIR), so that macOS keeps the app's permissions after a rebuild.
+--ad-hoc signs without it and uses no keychain; macOS then asks for the permissions again after each build.
 EOF
 }
 
@@ -17,6 +19,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run)
       DRY_RUN=1
+      shift
+      ;;
+    --ad-hoc)
+      AD_HOC=1
       shift
       ;;
     --out)
@@ -123,6 +129,10 @@ EOF
 
 sign_app() {
   local hash=""
+  if [ "$AD_HOC" -eq 1 ]; then
+    codesign --force --sign - --identifier "$IDENTIFIER" "$OUT_APP"
+    return
+  fi
   if [ ! -f "$SIGN_KEYCHAIN" ] || [ ! -f "$SIGN_PASS_FILE" ]; then make_identity || true; fi
   if [ -f "$SIGN_KEYCHAIN" ] && [ -f "$SIGN_PASS_FILE" ]; then
     security unlock-keychain -p "$(cat "$SIGN_PASS_FILE")" "$SIGN_KEYCHAIN" || true
@@ -151,8 +161,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] cp \"$PLIST_SRC\" \"$CONTENTS_DIR/Info.plist\""
   echo "[dry-run] cp \"$ICNS_SRC\" \"$RESOURCES_DIR/Keyflip.icns\""
   echo "[dry-run] swiftc -O -framework Cocoa -framework UserNotifications \"$SWIFT_SRC\" \"$QUIT_SRC\" -o \"$BIN_PATH\""
-  if [ ! -f "$SIGN_KEYCHAIN" ]; then echo "[dry-run] make the certificate \"$SIGN_NAME\" in \"$SIGN_KEYCHAIN\""; fi
-  echo "[dry-run] codesign --force --sign \"$SIGN_NAME\" --keychain \"$SIGN_KEYCHAIN\" --identifier $IDENTIFIER \"$OUT_APP\""
+  if [ "$AD_HOC" -eq 1 ]; then
+    echo "[dry-run] codesign --force --sign - --identifier $IDENTIFIER \"$OUT_APP\""
+  else
+    if [ ! -f "$SIGN_KEYCHAIN" ]; then echo "[dry-run] make the certificate \"$SIGN_NAME\" in \"$SIGN_KEYCHAIN\""; fi
+    echo "[dry-run] codesign --force --sign \"$SIGN_NAME\" --keychain \"$SIGN_KEYCHAIN\" --identifier $IDENTIFIER \"$OUT_APP\""
+  fi
   echo "[dry-run] codesign --verify --strict \"$OUT_APP\""
   exit 0
 fi

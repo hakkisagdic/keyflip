@@ -1,4 +1,4 @@
-// A stand-in for the Claude desktop app, built and run only on a throwaway CI machine (test/claude-quit-app.test.js).
+// A stand-in for the Claude desktop app, built and run only on a throwaway CI machine (test/keyflip-app-ci.test.js).
 // Asked to quit, it stays open and asks back, the way Claude does while sessions run.
 //   Claude sheet|dialog|field|stubborn   what the question looks like; "stubborn" ignores its answer
 import Cocoa

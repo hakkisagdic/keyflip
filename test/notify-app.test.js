@@ -478,6 +478,12 @@ test('scripts/build-keyflip-app.sh --dry-run prints swiftc and codesign steps an
   );
   assert.match(r.stdout, /codesign\b.*--sign "Keyflip Local Signing"/);
   assert.match(r.stdout, /dev\.keyflip\.notify/);
+  const adHoc = _child_process.spawnSync('bash', [scriptPath, '--dry-run', '--ad-hoc'], {
+    encoding: 'utf8',
+    env: { HOME: emptyHome, PATH: '/usr/bin:/bin' },
+  });
+  assert.match(adHoc.stdout, /codesign --force --sign - /);
+  assert.doesNotMatch(adHoc.stdout, /certificate|keychain/);
   assert.deepStrictEqual(fs.readdirSync(emptyHome), [], '--dry-run must write no files into HOME');
 
   const badFlag = _child_process.spawnSync('bash', [scriptPath, '--bogus'], {
@@ -870,15 +876,11 @@ print("swift-parseArgs-ok")
 // The whole build, not only a typecheck: compile, bundle, sign, verify, run. The binary only ever gets --self-test or
 // a bad argument here, so it posts nothing and asks for no permission.
 test('scripts/build-keyflip-app.sh builds a signed app that runs, over an old launcher too', DARWIN_ONLY, function (t) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-real-build-'));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-  // The certificate goes to a folder of the test, never to the person's own.
-  const signDir = path.join(base, 'signing');
-  const env = Object.assign({}, process.env, { KEYFLIP_SIGN_DIR: signDir });
   const spawn = function (cmd, args) {
-    return _child_process.spawnSync(cmd, args, { encoding: 'utf8', timeout: 300000, env: env });
+    return _child_process.spawnSync(cmd, args, { encoding: 'utf8', timeout: 300000 });
   };
   if (spawn('swiftc', ['--version']).status !== 0) return t.skip('swiftc does not run here (Xcode command line tools)');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-real-build-'));
   try {
     const app = path.join(base, 'Keyflip.app');
     const macos = path.join(app, 'Contents', 'MacOS');
@@ -895,14 +897,10 @@ test('scripts/build-keyflip-app.sh builds a signed app that runs, over an old la
       fs.writeFileSync(path.join(macos, 'applet'), 'old launcher');
     }
 
-    // The keychain search list of the person, as macOS keeps it on disk.
-    const listFile = path.join(os.homedir(), 'Library', 'Preferences', 'com.apple.security.plist');
-    const searchList = () => (fs.existsSync(listFile) ? fs.readFileSync(listFile, 'base64') : null);
-    const keychains = searchList();
     const buildScript = path.join(REPO_ROOT, 'scripts', 'build-keyflip-app.sh');
-    const built = spawn('bash', [buildScript, '--out', app]);
+    // --ad-hoc: no keychain is touched here. The lasting signature is tested in keyflip-app-ci.test.js.
+    const built = spawn('bash', [buildScript, '--ad-hoc', '--out', app]);
     assert.strictEqual(built.status, 0, built.stderr);
-    assert.match(built.stdout, /^Signed with: Keyflip Local Signing \(/m, built.stderr);
     assert.deepStrictEqual(fs.readdirSync(macos), ['Keyflip'], 'only the app itself is in the bundle');
 
     const verify = spawn('/usr/bin/codesign', ['--verify', '--strict', app]);
@@ -932,27 +930,6 @@ test('scripts/build-keyflip-app.sh builds a signed app that runs, over an old la
     assert.strictEqual(bad.status, 2, bad.stderr);
     assert.strictEqual(spawn(exe, ['--no-such-flag']).status, 2);
     assert.strictEqual(info.KeyflipAnswersQuit, true);
-
-    // macOS keeps a permission for the app's "designated requirement": the same one after a build of other code.
-    const requirement = () => spawn('/usr/bin/codesign', ['-d', '-r-', app]).stdout;
-    const before = requirement();
-    assert.match(before, /identifier "dev\.keyflip\.notify" and certificate leaf = H"[0-9a-f]{40}"/);
-    const cdhash = () => /^CDHash=(.*)$/m.exec(spawn('/usr/bin/codesign', ['-dvvv', app]).stderr)[1];
-    const oldCode = cdhash();
-    const copy = path.join(base, 'copy');
-    fs.cpSync(path.join(REPO_ROOT, 'src', 'native'), path.join(copy, 'src', 'native'), { recursive: true });
-    fs.mkdirSync(path.join(copy, 'scripts'));
-    fs.copyFileSync(buildScript, path.join(copy, 'scripts', 'build-keyflip-app.sh'));
-    fs.appendFileSync(path.join(copy, 'src', 'native', 'keyflip-app', 'claude-quit.swift'), 'let laterVersion = 2\n');
-    const again = spawn('bash', [path.join(copy, 'scripts', 'build-keyflip-app.sh'), '--out', app]);
-    assert.strictEqual(again.status, 0, again.stderr);
-    assert.notStrictEqual(cdhash(), oldCode, 'it is another build');
-    assert.strictEqual(requirement(), before);
-
-    // The certificate stays among its own files, readable by the person only, and the search list is as it was.
-    assert.deepStrictEqual(fs.readdirSync(signDir).sort(), ['keychain-pass', 'keyflip-signing.keychain-db']);
-    assert.strictEqual(fs.statSync(path.join(signDir, 'keychain-pass')).mode & 0o777, 0o600);
-    assert.strictEqual(searchList(), keychains);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
