@@ -354,7 +354,7 @@ test(
         }),
       );
 
-      // No KEYFLIP_SAFE_STORAGE_PW: safeStorage cannot decrypt -> verify falls back -> unverified.
+      // No KEYFLIP_SAFE_STORAGE_PW: safeStorage cannot decrypt -> the login to be replaced is unknown -> no switch.
       // Target acct-b (stale allowlist says acct-a) so cli.js enters switchAppViaAgent.
       const env = Object.assign({}, process.env, {
         HOME: home,
@@ -374,7 +374,7 @@ test(
       const out = r.stdout + r.stderr;
       assert.notStrictEqual(r.status, 0, 'unverified switch must exit non-zero: ' + out);
       assert.doesNotMatch(out, /Switched to/, 'must not print success line: ' + out);
-      assert.match(out, /unverified/, 'must explain why: ' + out);
+      assert.match(out, /could not be identified/, 'must explain why: ' + out);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

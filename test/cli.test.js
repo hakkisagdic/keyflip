@@ -301,6 +301,12 @@ test('switch to an already-active CLI account still flips a lagging desktop app 
   assert.strictEqual(run(home, ['add', '--app', '--as', 'alice']).status, 0); // alice's app login saved
   appSignedInAs('YAHOO-APP', YAHOO_ORG);
   assert.strictEqual(run(home, ['add', 'yahoo', '--app']).status, 0); // ...then a manual app sign-in
+  // The unreadable token gives the new account no organization; here it is known from an earlier, readable save.
+  const yahoo = path.join(home, '.config', 'keyflip', 'yahoo.json');
+  const saved = JSON.parse(fs.readFileSync(yahoo, 'utf8'));
+  assert.deepStrictEqual(saved.oauthAccount, {});
+  saved.oauthAccount.organizationUuid = YAHOO_ORG;
+  fs.writeFileSync(yahoo, JSON.stringify(saved));
 
   assert.match(run(home, ['list']).stdout, /desktop app: yahoo/);
   const sw = run(home, ['alice', '--restart']);
