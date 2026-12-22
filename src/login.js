@@ -232,15 +232,15 @@ function captureFromIso(ctx, isoDir, env, opts) {
     org = st.orgId || null;
   }
   if (want && em && em.toLowerCase() !== want.toLowerCase()) throw mismatchError(em, want, opts);
-  // A saved login is replaced only by one that is known to be the same account.
-  const named = opts.name && profiles.exists(ctx.configDir, opts.name) ? opts.name : null;
-  if (named && want && !em) {
+  // Where an account is expected, only a login that is known to be that account is saved, under any name.
+  if (want && !em) {
     const e = /** @type {any} */ (
-      new Error("could not check which account signed in, so the saved login of '" + named + "' was not replaced")
+      new Error('could not check that the account that signed in is ' + want + '; nothing was saved')
     );
     e.code = 'unverified';
     throw e;
   }
+  const named = opts.name && profiles.exists(ctx.configDir, opts.name) ? opts.name : null;
   let existing = named && want ? named : null;
   if (em && !existing)
     profiles.list(ctx.configDir).forEach(function (n) {
