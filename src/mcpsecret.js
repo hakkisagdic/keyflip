@@ -187,7 +187,28 @@ const NAMED = /^["']?((?:-{0,2}|\/)[\p{L}_][\p{L}\p{N}_.-]*)["']?\s*[=:](?!\/\/)
 
 // The words of a command line: first with quoted text kept whole, then split at every space, for a quote that is not
 // one (`don't`). A `;` or `)` after a word belongs to the shell.
-const SPLITS = [/(?:"(?:\\.|[^"\\])*"|'[^']*'|\S)+/g, /\S+/g];
+const SPLITS = [quotedWords, (text) => text.match(/\S+/g) || []];
+const QUOTED = { '"': /"(?:\\[\s\S]|[^"\\])*"/y, "'": /'[^']*'/y };
+function quotedWords(text) {
+  const words = [];
+  const closes = { '"': true, "'": true }; // once a quote has no end, no later one has: they are letters
+  let from = -1;
+  for (let i = 0; i <= text.length; i++) {
+    const c = text[i];
+    if (c === undefined || /\s/.test(c)) {
+      if (from !== -1) words.push(text.slice(from, i));
+      from = -1;
+      continue;
+    }
+    if (from === -1) from = i;
+    if (!closes[c]) continue;
+    QUOTED[c].lastIndex = i;
+    const m = QUOTED[c].exec(text);
+    if (m) i += m[0].length - 1;
+    else closes[c] = false;
+  }
+  return words;
+}
 const shellWord = (w) => unquote(w.replace(/[;&|)]+$/, ''));
 
 function inText(text, depth) {
@@ -207,7 +228,7 @@ function inText(text, depth) {
   if (/\s/.test(text.trim()) && depth < 4) {
     // a command line in one argument
     for (const split of SPLITS) {
-      const hit = inWords(text.match(split).map(shellWord), depth + 1);
+      const hit = inWords(split(text).map(shellWord), depth + 1);
       if (hit) return hit;
     }
   }
@@ -290,6 +311,144 @@ function inWords(words, depth) {
   return null;
 }
 
+// ---- ordinary text that the rules above take for a secret --------------------------------------------------------
+// calm() takes the misleading NAME out of a few exact forms and keeps everything else, so the same rules read the rest.
+// A form is listed only when no part of it can be a secret: names are small letters, targets paths, tags versions.
+const SMALL_NAME = '[a-z]{1,20}(?:[-_.][a-z]{1,20}){0,3}';
+const SEGMENT = '[a-z0-9][a-z0-9._-]{0,40}';
+const MOUNT = new RegExp(
+  '^((?:~|\\.{1,2})?(?:/' +
+    SEGMENT +
+    ')*/)' +
+    SMALL_NAME +
+    '(:(?:/' +
+    SEGMENT +
+    ')*/)' +
+    SMALL_NAME +
+    '((?::(?:ro|rw|z|Z))?)$',
+);
+const IMAGE = new RegExp(
+  '^((?:' +
+    SEGMENT +
+    '(?::\\d{2,5})?/)(?:' +
+    SEGMENT +
+    '/)*)' +
+    SMALL_NAME +
+    '(:(?:v?\\d{1,4}(?:\\.\\d{1,6}){0,3}|latest))$',
+);
+const HOST = new RegExp(
+  '^([a-z][a-z0-9+.-]{0,20}://)' + SMALL_NAME + '(:\\d{1,5}(?:/(?:[a-z]{1,16}|v\\d{1,2})){0,4}/?)$',
+);
+// `--port=${NAME:-}` and `--mode=${NAME:-none}` hold no value.
+const NO_DEFAULT = /^((?:--?[A-Za-z][\w-]{0,40}=)?\$\{(?:env:)?[A-Za-z_]\w*):-(?:none|true|false|yes|no|on|off)?(\})$/;
+// An image needs a registry or an owner before its name: `password:1234` alone is a name and its value.
+function calm(word) {
+  const mount = MOUNT.exec(word) || IMAGE.exec(word);
+  if (mount && !mount.slice(1).join('').split(/[/:]/).some(looksRandom))
+    return mount[1] + 'x' + mount[2] + (mount[3] === undefined ? '' : 'x' + mount[3]);
+  const json = parseJson(word);
+  if (!json) return word.replace(NO_DEFAULT, '$1$2').replace(HOST, '$1x$2');
+  const name = json.name.replace(/^--?/, '');
+  if (isSecretName(name) && PLAIN_NAME.test(name) && holdsNothing(json.node, name)) return 'x=0';
+  return json.before + JSON.stringify(calmJson(json.node));
+}
+
+// ---- JSON ----------------------------------------------------------------------------------------------------------
+// `"tokens": {"input": 4096}` counts; a number anywhere else under a secret's name can be a PIN.
+const COUNTED = /tokens$/i;
+const COUNTER = /^(?:input|output|total|max|min|limit|count|used|remaining|cached|prompt|completion|budget)$/i;
+const PLAIN_NAME = /^[A-Za-z]{1,20}(?:[-_.]?[A-Za-z]{1,20}){0,3}$/;
+const STRING = /"[^"\\]*(?:\\[\s\S][^"\\]*)*"/g;
+const strings = (text) => (text.match(STRING) || []).length;
+// `4096.00000000000000001234`: digits that the parsed number no longer has.
+const exactNumbers = (text) =>
+  (text.replace(STRING, ' ').match(/-?\d[\d.eE+-]*/g) || []).every(
+    (n) => /^-?[\d.]{1,15}$/.test(n) || String(Number(n)) === n,
+  );
+
+// A text that is JSON, or a name with JSON after it (`--conf={…}`) -> { before, name, node }, else null.
+function parseJson(text) {
+  const at = text.search(/[[{]/);
+  if (at === -1) return null;
+  const named = at ? NAMED.exec(text) : null;
+  if (at && !(named && /^[[{]/.test(named[2]))) return null;
+  const body = named ? named[2] : text;
+  let level = 0;
+  for (const c of body.match(/[[\]{}]/g)) if ((level += c === '[' || c === '{' ? 1 : -1) > 100) return null;
+  try {
+    const node = JSON.parse(body);
+    // A name that stands twice would hide its first value: then the text has more strings than the result.
+    if (strings(JSON.stringify(node)) !== strings(body) || !exactNumbers(body)) return null;
+    return { before: text.slice(0, text.length - body.length), name: named ? named[1] : '', node };
+  } catch {
+    return null;
+  }
+}
+
+// Under a secret's name: only references, plain words, and the counters right in a `tokens` object.
+function holdsNothing(node, name) {
+  if (node === null || typeof node === 'boolean') return true;
+  if (typeof node === 'number') return false;
+  if (typeof node === 'string') return !isLiteral(node);
+  if (Array.isArray(node)) return node.every((v) => holdsNothing(v, ''));
+  return Object.entries(node).every(function ([k, v]) {
+    if (typeof v === 'number') return COUNTED.test(name) && COUNTER.test(k) && Number.isInteger(v) && v < 1e7;
+    return PLAIN_NAME.test(k) && holdsNothing(v, '');
+  });
+}
+
+function calmJson(node) {
+  if (node === null || typeof node !== 'object') return node;
+  if (Array.isArray(node)) return node.map(calmJson);
+  const out = Object.create(null); // a name such as `__proto__` stays a name
+  let x = 'x';
+  Object.entries(node).forEach(function ([k, v]) {
+    if (typeof v !== 'string' && typeof v !== 'number' && isSecretName(k) && PLAIN_NAME.test(k) && holdsNothing(v, k)) {
+      while (x in node || x in out) x += 'x';
+      out[x] = 0;
+    } else out[k] = calmJson(v);
+  });
+  return out;
+}
+
+// Each string under its own name, or under the secret's name it stands in: a list, or an object of accounts.
+function inJson(node, where) {
+  if (node === null || typeof node === 'boolean') return null;
+  if (typeof node !== 'object') return where && isLiteral(node) ? where : inWords([String(node)], 1);
+  if (Array.isArray(node)) {
+    for (const v of node) {
+      const hit = typeof v === 'number' ? null : inJson(v, where);
+      if (hit) return hit;
+    }
+    return inWords(
+      node.filter((v) => typeof v === 'string'),
+      1,
+    );
+  }
+  for (const [k, v] of Object.entries(node)) {
+    const own = isSecretName(k) ? "the field '" + k + "'" : null;
+    const hit = inWords([k], 1) || (typeof v === 'number' && !own ? null : inJson(v, own || where));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+// ---- what only shows in another reading of the text ------------------------------------------------------------------
+// Quotes lose their backslashes, however many; `'\''` is one quote inside a single-quoted text.
+const unescape = (text) => text.replace(/'\\+''/g, "'").replace(/\\+(["']?)/g, (all, quote) => quote || all);
+// `TOKEN=${A}"x"`: a quoted part right after a reference belongs to the value.
+const AFTER_REF = /([\p{L}_][\p{L}\p{N}_.-]{0,80})\s{0,8}[=:]\s{0,8}\$\{[^\s"'}]{1,100}\}["'][\w$./~+-]/gu;
+function inOtherReading(words) {
+  for (const word of words) {
+    const json = parseJson(word);
+    const hit = json && inJson(json.node, isSecretName(json.name) ? place(json.name) : null);
+    if (hit) return hit;
+    for (const m of word.matchAll(AFTER_REF)) if (isSecretName(m[1])) return place(m[1]);
+  }
+  const plain = words.map(unescape);
+  return plain.some((w, i) => w !== words[i]) ? inWords(plain.map(calm), 0) : null;
+}
+
 /** Where a server's own words (command, arguments, URL, headers helper, oauth) hold a secret, or null. */
 function secretIn(def) {
   const words = [def.command]
@@ -298,7 +457,8 @@ function secretIn(def) {
     .map(String);
   const oauth = def.oauth ? JSON.stringify(def.oauth) : '';
   if (words.concat(oauth).some((w) => SUBSTITUTION.test(w))) return SUBSTITUTION_PLACE;
-  return inWords(words, 0) || (oauth && inText(oauth, 0)) || null;
+  const read = (list, extra) => inWords(list, 0) || (extra && inText(extra, 0)) || null;
+  return (read(words, oauth) && read(words.map(calm), calm(oauth))) || inOtherReading(words.concat(oauth || []));
 }
 
 // `${NAME}`, `Bearer ${NAME}`, `Basic ${USER}:${PASS}`; not `$NAME`, which is not expanded in env and headers.

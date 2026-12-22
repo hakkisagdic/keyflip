@@ -239,3 +239,126 @@ test('a long argument takes linear time', function () {
     assert.ok(ms < 8000, part + ' took ' + ms + ' ms'); // a fraction of a second on a free machine
   }
 });
+
+test('a definition that holds JSON is judged string by string, each under its own name', function () {
+  [
+    [cmd('--conf={"api_keys":["${A}", "' + V + '"]}'), "'api_keys'"],
+    [cmd('--conf={\n  "tokens": [\n    "${A}",\n    "' + V + '"\n  ]\n}'), "'tokens'"],
+    [cmd('--conf={"auth":[["${A}"],["' + V + '"]]}'), "'auth'"],
+    [cmd('--conf={"auth":[{"type":"bearer","apiKey":"' + V + '"}]}'), "'apiKey'"],
+    [cmd('--conf={"api_keys":{"dev":"${A}","prod":"' + V + '"}}'), "'api_keys'"],
+    [cmd('--conf={"tokens":{"prod":{"eu":["' + V + '"]}}}'), "'tokens'"],
+    [cmd('--conf={"auth":{"value":"' + V + '"}}'), "'auth'"],
+    [cmd('--conf={"env":[{"name":"password","value":"' + V + '"}]}'), "'password'"],
+    [cmd('--conf={"password":12345678}'), "'password'"],
+    [cmd('--conf={"args":["--token","' + V + '"]}'), '--token'],
+    [cmd('--conf={"token":"' + V + '","token":"${T}"}'), "'token'"],
+    [cmd('API_KEYS=["${A}","' + V + '"]'), "'API_KEYS'"],
+    [{ url: 'https://h.example/', oauth: { cookies: ['${A}', V] } }, "'cookies'"],
+    [{ url: 'https://h.example/', oauth: { secrets: { prod: V } } }, "'secrets'"],
+  ].forEach(([def, name]) => assert.ok(String(secretIn(def)).includes(name), JSON.stringify(def)));
+  [
+    cmd('--conf={"auth":{"type":"none"},"key":null,"token":"${T}","a":"b"}'),
+    cmd('--conf={"api_keys":["${A}", "Bearer ${B}"],"note":["a","b"]}'),
+    cmd('--conf={"auth":[{"type":"none"}],"keys":[],"passwords":[],"tokens":[null]}'),
+    cmd('--conf={"api_keys":{"dev":"${A}","prod":"${B}"},"region":"eu"}'),
+    cmd('--conf={"tokens":{"input":4096,"output":null},"a":"b"}'),
+    cmd('API_KEYS=["${A}","${B}"]'),
+    { url: 'https://h.example/', oauth: { clientSecret: '${S}', tokens: ['${A}'], scopes: ['a', 'b'] } },
+  ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+});
+
+test('under the name of a secret only a counter in a `tokens` object is a harmless number', function () {
+  const twice = '{"tokens":{"a":"' + V + '","a":"${A}"},"note":"\\u0022\\u0022\\u0022\\u0022"}';
+  [
+    '{"passwords":[123456]}',
+    '{"passwords":{"pin":123456}}',
+    '{"passwords":{"count":123456}}',
+    '{"secrets":[[1234]]}',
+    '{"secrets":{"tokens":{"input":1234}}}',
+    '{"credentials":{"a":{"b":1234}}}',
+    '{"apiKeys":[1234]}',
+    '{"tokens":[1234]}',
+    '{"tokens":[{"input":1234}]}',
+    '{"tokens":{"alice":1234}}',
+    '{"tokens":{"input":123456789}}',
+    '{"tokens":{"input":4096.00000000000000001234567}}',
+    '{"tokens":{"input":1234567e-9999}}',
+    twice,
+  ].forEach(function (json) {
+    for (const arg of [json, '--conf=' + json, '--conf={"x":[' + json + ']}'])
+      assert.notStrictEqual(secretIn(cmd(arg)), null, arg);
+  });
+  for (const list of ['[123456]', '{"pin":123456}']) assert.notStrictEqual(secretIn(cmd('--passwords=' + list)), null);
+  [
+    '{"tokens":{"input":4096}}',
+    '{"max_tokens":4096,"tokens":{"max":4096.0,"used":-1},"temperature":1.0}',
+    '{"passwords":[]}',
+    '{"note":"\\u0022","tokens":{"input":4096}}',
+  ].forEach((json) => assert.strictEqual(secretIn(cmd('--conf=' + json)), null, json));
+});
+
+test('a value in escaped quotes, or in a quoted part after a reference, is judged', function () {
+  [
+    [cmd('-c', 'srv --conf "{\\"apiKey\\":\\"' + V + '\\"}"'), "the field 'apiKey'"],
+    [cmd('-c', 'ssh h "srv \\"{\\\\\\"apiKey\\\\\\":\\\\\\"' + V + '\\\\\\"}\\""'), "the field 'apiKey'"],
+    [cmd('-c', 'sh -c "API_KEY=\\"' + V + '\\" srv"'), "the value of 'API_KEY'"],
+    [cmd('-c', "sh -c 'API_KEY='\\''" + V + "'\\'' srv'"), "the value of 'API_KEY'"],
+    [cmd('-c', 'true;TOKEN=${T}"' + V + '"'), "the value of 'TOKEN'"],
+    [cmd('--port=${API_KEY:-' + V + '}'), "the value of 'API_KEY'"],
+    [cmd('-c', 'curl https://h.example/?a=1&TOKEN="' + V + '"'), "the value of 'TOKEN'"],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+  assert.strictEqual(secretIn(cmd('-c', 'srv --conf "{\\"apiKey\\":\\"${K}\\",\\"a\\":\\"b\\"}"')), null);
+});
+
+test('a mount, an image and a host are not taken for a secret', function () {
+  [
+    cmd('run', '-v', './token:/run/token:ro', '-v', './x:/key:ro', 'ghcr.io/acme/auth:1.2.3', 'acme/my-token:4'),
+    url('http://auth:3000/mcp'),
+    cmd('--port=${KEY:-}', '--mode=${AUTH:-none}'),
+  ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+  [
+    [cmd('./token:' + V), "the value of 'token'"],
+    [cmd('password:1234'), "the value of 'password'"],
+    [cmd('token:1.2.3'), "the value of 'token'"],
+    [cmd('./token:/' + randomAlnum(40)), "the value of 'token'"],
+    [cmd('-c', "srv --api-key='Token " + V + "'"), 'the argument --api-key'],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+});
+
+test('what a secret can stand beside does not hide it', function () {
+  [
+    cmd('Server=h;Auth=token ' + V + ';Db=x'),
+    cmd('--api-key=token ' + V),
+    cmd('https://h.example/?next=' + encodeURIComponent('https://i.example/?token=' + V)),
+    cmd("API_KEY=${NAME:-'" + V + "'}"),
+    cmd('API_KEY=${NAME:-"' + V + '"}'),
+    cmd('API_KEY=${NAME:-none ' + V + '}'),
+    cmd('--port=${API_KEY:-' + V + '}'),
+    cmd('--conf={"password=' + V + '":1}'),
+    cmd('--conf={"auth":{"password=' + V + '":"none"}}'),
+    cmd('--conf={"auth":{"type":"' + V + '"}}'),
+    cmd('--conf={"token":{"id":"' + V + '"}}'),
+    cmd('--conf={"password":{"name":"' + V + '"}}'),
+    cmd('--conf={"x":"https://u:' + V + '@h.example/","auth":{"type":"none"}}'),
+    cmd('--conf={"auth":{"type":"none"},"note":"password ' + V + '"}'),
+    cmd('--conf={"__proto__":{"token":"' + V + '"},"auth":{"type":"none"}}'),
+    cmd('./token:/' + V),
+    cmd('./token:/run/' + randomAlnum(40)),
+    cmd('acme/token:' + V),
+    url('http://token:' + V + '/mcp'),
+    url('http://token:3000@h.example/mcp'),
+  ].forEach((def) => assert.notStrictEqual(secretIn(def), null, JSON.stringify(def)));
+});
+
+test('a long definition is judged in linear time', function () {
+  const size = 320000;
+  for (const piece of ['://?', '://h/?a=', '\\', '\\\\"', '${K:-}', '{', '{"a":', '/token:', "'\\''", 'a=1;']) {
+    const text = piece.repeat(Math.ceil(size / piece.length));
+    const start = process.cpuUsage().user;
+    secretIn(cmd(text));
+    secretIn(cmd('--conf={"a":' + JSON.stringify(text) + '}'));
+    const seconds = (process.cpuUsage().user - start) / 1e6;
+    assert.ok(seconds < 4, piece + ' took ' + seconds + ' s'); // a quadratic rule takes minutes
+  }
+});
