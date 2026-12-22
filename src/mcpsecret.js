@@ -333,7 +333,7 @@ const IMAGE = new RegExp(
     '(?::\\d{2,5})?/)?(?:' +
     SEGMENT +
     '/)*)' +
-    NAME +
+    SMALL_NAME +
     '(:(?:v?\\d{1,4}(?:\\.\\d{1,6}){0,3}|latest))$',
 );
 const HOST = new RegExp(
