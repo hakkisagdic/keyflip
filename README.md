@@ -1189,7 +1189,10 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   `keyflip conv forget <id> --confirm` (CLI only; without `--confirm` it prints what it would remove and
   changes nothing; the source file is never touched). It takes the images, tool output and recorded file
   writes (`conv writes`) of that conversation too, to the Trash; if it is interrupted, the next `conv index`
-  finishes it. `keyflip config set conv.keepDeleted off` restores
+  finishes it. Only the transcript you named is forgotten, not another one with the same session id: it stays
+  forgotten when its file is later renamed, moved on the same disk or archived with `sessions archive`, but a copy (also
+  the one `sessions rebind` makes) counts as another conversation and is indexed until you forget it too.
+  `keyflip config set conv.keepDeleted off` restores
   removal for sources that go missing from then on.
 
 ### Will the app delete its own chats? (`retention`)
@@ -1400,7 +1403,10 @@ sets the cap in lira with your own rate (`keyflip config set proxy.usdTryRate 42
 one). `proxy.requireVirtualKey` refuses requests without a key.
 
 Until its answer is in, a request reserves the most it can cost: its input plus its output limit (`max_tokens`,
-`max_completion_tokens` or `max_output_tokens`; 32000 tokens when it sets none). A key with a cap works only
+`max_completion_tokens` or `max_output_tokens`; 32000 tokens when it sets none). A document sent by link or id, or
+`previous_response_id`, reserves 1,000,000 input tokens, since its size is not in the request. When a routing rule, a
+transform or the model chain sends another model, that model's price is reserved; a chain step that does not fit is
+not taken. A key with a cap works only
 where the answer says what it cost: messages, `count_tokens`, chat completions, responses without `background`,
 and the model list.
 

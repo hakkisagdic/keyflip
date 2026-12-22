@@ -1226,6 +1226,9 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   tek yolu `keyflip conv forget <id> --confirm` (yalnız CLI; `--confirm` olmadan neyi kaldıracağını yazar,
   hiçbir şeyi değiştirmez; kaynak dosyaya asla dokunulmaz). O sohbetin görselleri, araç çıktıları ve kayıtlı
   dosya yazmaları (`conv writes`) da Çöp'e gider; yarıda kesilirse sonraki `conv index` tamamlar.
+  Yalnız adını verdiğin kayıt unutulur, aynı oturum kimliğini taşıyan başka bir kayıt değil: dosyası sonradan
+  yeniden adlandırılsa, aynı diskte taşınsa ya da `sessions archive` ile arşivlense de unutulmuş kalır; ama
+  kopyası (`sessions rebind`'in yaptığı da) ayrı bir sohbet sayılır, onu da unutana dek dizine girer.
   `keyflip config set conv.keepDeleted off`
   bundan sonra kaybolan kaynaklar için kaldırmayı geri getirir.
 
@@ -1438,7 +1441,11 @@ koyar (`keyflip config set proxy.usdTryRate 42`; keyflip kuru asla internetten �
 `proxy.requireVirtualKey` anahtarsız istekleri reddeder.
 
 Yanıtı gelene kadar bir istek en fazla tutabileceği kadarını ayırır: girdisi artı çıktı sınırı (`max_tokens`,
-`max_completion_tokens` ya da `max_output_tokens`; hiçbiri yoksa 32000 token). Tavanlı anahtar yalnız ne
+`max_completion_tokens` ya da `max_output_tokens`; hiçbiri yoksa 32000 token). Bağlantıyla ya da kimlikle
+gönderilen bir belge veya `previous_response_id`, boyutu istekte görünmediği için 1.000.000 girdi tokenı ayırır.
+Bir yönlendirme kuralı, dönüşüm veya model zinciri başka bir model gönderirse o modelin fiyatı ayrılır; tavana
+sığmayan zincir adımı atılmaz.
+Tavanlı anahtar yalnız ne
 tuttuğu yanıttan okunan çağrılarda çalışır: messages, `count_tokens`, chat completions, `background` olmayan
 responses ve model listesi.
 
