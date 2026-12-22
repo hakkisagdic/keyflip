@@ -1178,9 +1178,11 @@ async function defaultDesktop(ctx) {
         } else if (
           (raw.unknown === undefined || raw.unknown === false) &&
           typeof raw.account === 'string' &&
-          saved.has(raw.account.trim())
+          raw.account.trim()
         ) {
-          c1 = { account: raw.account.trim(), unknown: false, at: at };
+          // An account that is no longer saved makes the app's account unknown; an older reading does not replace it.
+          const name = raw.account.trim();
+          c1 = saved.has(name) ? { account: name, unknown: false, at: at } : { account: null, unknown: true, at: at };
         }
       }
     }

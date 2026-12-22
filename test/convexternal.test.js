@@ -805,3 +805,211 @@ test('import: a package this index did not export is refused, and the record goe
   assert.deepStrictEqual(yes.changed, { sources: 0, chunks: 0 });
   assert.ok(!fs.existsSync(rec));
 });
+
+// ---- forgotten conversations -----------------------------------------------------------------------------
+
+// What a `conv forget` that was stopped right after its first step leaves: the key is in forgotten.json, every row and
+// file is still in the index.
+function forgetHalfway(ctx, ids) {
+  const keys = {};
+  for (const id of ids) keys[convindex.keyOf(id)] = '2026-04-02T10:00:00.000Z';
+  fs.writeFileSync(convindex.forgottenPath(ctx), JSON.stringify({ keys: keys }) + '\n', { mode: 0o600 });
+}
+
+// An index where two transcripts have the session id SIDS[0]: `victim` and `twin` are their ids in the raw layer.
+async function readyWithTwin() {
+  const ctx = ctxFor();
+  const dir = path.join(ctx.home, '.claude', 'projects', '-work-twin');
+  const file = path.join(dir, SIDS[0] + '.jsonl');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, lines(sessionRows(SIDS[0], 3)).replace(/vectorword/g, 'twinword'));
+  assert.strictEqual((await convindex.build(ctx, { embed: true, post: stub({}) })).ok, true);
+  const sources = rawMeta(ctx).sources;
+  const same = Object.keys(sources).filter((id) => id.includes(SIDS[0]));
+  const twin = same.find((id) => sources[id].path === file);
+  const victim = same.find((id) => id !== twin);
+  assert.ok(twin && victim && same.length === 2, JSON.stringify(same));
+  assert.ok(sources[twin].chunks > 0 && sources[victim].chunks > 0);
+  return { ctx, twin, victim, sources };
+}
+
+const sourceOfRow = (x) => x.id.slice(0, x.id.lastIndexOf('#'));
+
+test('export: a conversation of an interrupted forget is not written, its twin with the same session id is', async function () {
+  const { ctx, twin, victim, sources } = await readyWithTwin();
+  const total = rawChunkCount(ctx);
+  assert.ok(
+    chunkRows(exportRaw(ctx).out).rows.some((x) => sourceOfRow(x) === victim),
+    'exported before the forget',
+  );
+  forgetHalfway(ctx, [victim]);
+  assert.ok(rawMeta(ctx).sources[victim], 'the row is still in the raw layer');
+  const r = exportRaw(ctx);
+  const { rows } = chunkRows(r.out);
+  assert.ok(!rows.some((x) => sourceOfRow(x) === victim), 'no chunk of the forgotten conversation');
+  assert.ok(!rows.some((x) => /vectorword\d+ aaaa/.test(x.text)), 'nor its text');
+  assert.strictEqual(rows.filter((x) => sourceOfRow(x) === twin).length, sources[twin].chunks);
+  assert.strictEqual(r.count, total - sources[victim].chunks);
+});
+
+test('export: a conversation forgotten while the scan runs is never written', async function () {
+  const ctx = await ready();
+  const total = rawChunkCount(ctx);
+  const sources = rawMeta(ctx).sources;
+  const victim = Object.keys(sources).find((id) => id.includes(SIDS[1]));
+  const out = freshOut();
+  const written = [];
+  const r = exportRaw(ctx, {
+    out: out,
+    gitleaksRun: () => {
+      forgetHalfway(ctx, [victim]);
+      return [];
+    },
+    onProgress: (p) => {
+      if (p.phase === 'file') written.push(fs.readFileSync(path.join(out, 'chunks-0001.jsonl'), 'utf8'));
+    },
+  });
+  assert.strictEqual(written.length, 1);
+  assert.ok(!written[0].includes(victim), 'not on disk even before the export ends');
+  assert.strictEqual(r.count, total - sources[victim].chunks);
+});
+
+test('export: a conversation forgotten after its file was written is taken out, and the rest imports', async function () {
+  const ctx = await ready();
+  const total = rawChunkCount(ctx);
+  const sources = rawMeta(ctx).sources;
+  const victim = sourceOfRow(chunkRows(exportRaw(ctx).out).rows[0]);
+  let first = null;
+  const out = freshOut();
+  const r = exportRaw(ctx, {
+    out: out,
+    linesPerFile: 2,
+    onProgress: () => {
+      // the last file is written: no scan and no masking is left, only the end of the export
+      if (fs.readdirSync(out).length < Math.ceil(total / 2)) return;
+      first = fs.readFileSync(path.join(out, 'chunks-0001.jsonl'), 'utf8');
+      forgetHalfway(ctx, [victim]);
+    },
+  });
+  assert.ok(first && first.includes(victim), 'it was written before the forget');
+  const { manifest, rows } = chunkRows(r.out);
+  assert.ok(!rows.some((x) => sourceOfRow(x) === victim), 'no chunk of the forgotten conversation');
+  assert.strictEqual(rows.length, total - sources[victim].chunks);
+  assert.strictEqual(manifest.count, rows.length);
+  assert.deepStrictEqual(
+    fs
+      .readdirSync(out)
+      .filter((n) => n.startsWith('chunks-'))
+      .sort(),
+    manifest.files.map((f, i) => 'chunks-' + String(i + 1).padStart(4, '0') + '.jsonl'),
+    'the files are numbered without a gap',
+  );
+  const record = fs.readFileSync(path.join(rawDir(ctx), 'exports', r.exportId + '.json'), 'utf8');
+  assert.ok(!record.includes(victim), 'nor in the local export record');
+  assert.ok(!fs.existsSync(path.join(rawDir(ctx), 'build.lock')), 'the raw lock is released');
+  writeVectors(r.out);
+  const res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.strictEqual(res.chunks, rows.length);
+});
+
+test('export: while another run holds the raw lock no package is completed and nothing is left behind', async function () {
+  const ctx = await ready();
+  const lock = path.join(rawDir(ctx), 'build.lock');
+  const out = freshOut();
+  const holdLock = () => {
+    const body = { pid: process.pid, startedAt: new Date().toISOString(), token: 'FAKE-other-run' };
+    fs.writeFileSync(lock, JSON.stringify(body) + '\n', { mode: 0o600 });
+    return [];
+  };
+  assert.throws(() => exportRaw(ctx, { out: out, gitleaksRun: holdLock, rawLockWaitMs: 0 }), /raw layer is locked/);
+  assert.deepStrictEqual(fs.readdirSync(out), []);
+  assert.ok(fs.existsSync(lock), "the other run's lock stays");
+  fs.rmSync(lock);
+  assert.ok(exportRaw(ctx, { out: out }).count > 0);
+});
+
+test('import: a conversation whose forget is finished is left out, the others are imported', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  const exported = new Map();
+  for (const x of chunkRows(r.out).rows) exported.set(sourceOfRow(x), (exported.get(sourceOfRow(x)) || 0) + 1);
+  const victim = Array.from(exported.keys()).find((id) => id.includes(SIDS[1]));
+  assert.strictEqual(convindex.forget(ctx, victim, { confirm: true }).removed, true);
+  assert.ok(!rawMeta(ctx).sources[victim], 'its row is gone');
+  const res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.deepStrictEqual(res.forgotten, { sources: 1, chunks: exported.get(victim) });
+  assert.strictEqual(res.chunks, r.count - exported.get(victim));
+  const after = rawMeta(ctx).sources;
+  assert.ok(!after[victim]);
+  for (const [id, n] of exported) if (id !== victim) assert.strictEqual(after[id].vec.count, n);
+});
+
+test('import: a conversation that is gone but was not forgotten is still refused', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  const meta = rawMeta(ctx);
+  delete meta.sources[Object.keys(meta.sources).find((id) => id.includes(SIDS[1]))];
+  fs.writeFileSync(path.join(rawDir(ctx), 'meta.json'), JSON.stringify(meta));
+  const res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.strictEqual(res.ok, false, JSON.stringify(res));
+  assert.match(res.error, /no longer exists/);
+  assert.deepStrictEqual(rawVecFiles(ctx), {});
+});
+
+test('import: a missing or empty directory is an error, not the current folder', async function () {
+  const ctx = await ready();
+  for (const dir of [undefined, null, '', '  ']) {
+    await assert.rejects(convindex.importVectors(ctx, importOpts(dir)), /needs a directory/);
+  }
+});
+
+test('import: a conversation forgotten since the export gets no vectors, its twin does', async function () {
+  const { ctx, twin, victim, sources } = await readyWithTwin();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  forgetHalfway(ctx, [victim]);
+  const res = await convindex.importVectors(ctx, importOpts(r.out));
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  const after = rawMeta(ctx).sources;
+  assert.ok(!after[victim].vec, 'no vector row for the forgotten conversation');
+  assert.ok(!fs.existsSync(convindex.rawVectorPath(convindex.rawCtx(ctx), victim)), 'nor a vector file');
+  assert.strictEqual(after[twin].vec.count, sources[twin].chunks);
+  assert.deepStrictEqual(res.forgotten, { sources: 1, chunks: sources[victim].chunks });
+  assert.deepStrictEqual(res.changed, { sources: 0, chunks: 0 });
+  assert.strictEqual(res.chunks, r.count - sources[victim].chunks);
+});
+
+test('import: a package that holds only forgotten conversations is refused', async function () {
+  const ctx = await ready();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  forgetHalfway(ctx, Object.keys(rawMeta(ctx).sources));
+  const c = {};
+  const res = await convindex.importVectors(ctx, importOpts(r.out, c));
+  assert.strictEqual(res.ok, false, JSON.stringify(res));
+  assert.match(res.error, /forgotten since the export/);
+  assert.strictEqual(c.calls || 0, 0, 'no text goes to the endpoint');
+  assert.deepStrictEqual(rawVecFiles(ctx), {});
+});
+
+test('import: a conversation forgotten during the parity gate stops the import, nothing is written', async function () {
+  const { ctx, victim } = await readyWithTwin();
+  const r = exportRaw(ctx);
+  writeVectors(r.out);
+  let gated = false;
+  const gate = async (url, body) => {
+    if (!gated) forgetHalfway(ctx, [victim]);
+    gated = true;
+    return stub({})(url, body);
+  };
+  const res = await convindex.importVectors(ctx, importOpts(r.out, {}, { post: gate }));
+  assert.ok(gated);
+  assert.strictEqual(res.ok, false, JSON.stringify(res));
+  assert.match(res.error, /forgotten while the parity gate ran/);
+  assert.strictEqual(res.written, false);
+  assert.deepStrictEqual(rawVecFiles(ctx), {});
+});

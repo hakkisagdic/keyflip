@@ -28,6 +28,10 @@ keyflip conv index --export-embed-input --layer raw --out DIR [--shard k/n] [--l
   each window on its own.
 - Only chunks without a vector in the raw space are written. A source's vectors are a prefix of its chunks, so
   nothing after a refused or dropped chunk of the same source is written either.
+- A conversation on the `conv forget` list is never written, also when that forget was interrupted and its rows are
+  still in the index. The list is read again after each scan and, under the raw lock, before the manifest is written: a
+  conversation forgotten while the export runs is taken out of the package. The export waits up to 10 minutes for that
+  lock, then fails and leaves nothing behind.
 - `--shard k/n` uses the same split as `--embed-raw --shard`. `--limit N` stops after N chunks.
 - The export streams: each chunk file is written as soon as it holds 50 000 lines, scanned, and dropped from memory
   before the next one starts, so peak memory does not depend on the number of chunks. A long run prints progress
@@ -58,9 +62,10 @@ Checks, before anything is written:
 
 - manifest model and dims equal the raw space's;
 - every chunk file's sha256 matches the manifest, line counts and vector row counts match, no NaN or Infinity;
-- every id still exists, still has no vector, and continues its source's vectors without a gap;
+- every id that was not forgotten still exists, still has no vector, and continues its source's vectors without a gap;
 - the index still holds the text that was exported. A conversation that was rebuilt or re-scrubbed since is left out
-  and counted in `changed`; `--embed-raw` embeds it here.
+  and counted in `changed`; `--embed-raw` embeds it here. A conversation forgotten since the export is left out
+  and counted in `forgotten`; one forgotten while the parity gate runs stops the import before anything is written.
 
 Parity gate: at least 4 rows of every chunk file (its first and last row included), and at least `--parity-sample`
 (default 64) rows in total, are embedded again through the raw space's own
