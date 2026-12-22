@@ -44,6 +44,7 @@ macOS gives every unanswered Keychain permission window one of a few places in t
 
 - Every call that can touch the live Kiro login (`security` on `kirocli:odic:*`, `kiro-cli whoami`) first creates `<configDir>/kiro-read.json` (`0600`, no secret). The file outlives the process. While it exists, no other keyflip process starts such a call.
 - A call that gets any answer removes the file. A call that runs out of time leaves it as `held`; its whole process group is ended, so no child keeps waiting.
+- A switch reads the login in place before it asks `kiro-cli` who is signed in, and again after: `kiro-cli` deletes a login the sign-in service refused. The copy read first is saved and marked as refused, and the switch goes on.
 - A stop is lifted by `keyflip kiro check` (one read of at most 10 s, run by a person at the Mac; exit `1` when the login was not read) or by a restart of the Mac. Until a read works again the quota row keeps the last reading with its age; when there is none, it says why the login was not read.
 - `kiro.holdFile` (config, empty by default) names a file that stops all these calls while it exists. keyflip never creates or removes it.
 - Whether the Keychain answers is decided only by a timed read, never by counting threads of the system service: that count can stay high after the service answers again.

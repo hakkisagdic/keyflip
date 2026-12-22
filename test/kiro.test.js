@@ -862,6 +862,28 @@ test('FAB-3513: a refused Kiro login whose way back fails says so, never "is bac
   assert.strictEqual(kiro.loadBundle(t.ctx, 'a').cli.token, t.a.cliToken);
 });
 
+test('FAB-3513: a dead login in place, which kiro-cli deletes when asked, does not stop the switch and is not lost', function () {
+  for (const svc of [kiro.CLI_TOKEN_SVC, kiro.CLI_REG_SVC]) {
+    const t = refusing(dropped(svc));
+    seedLive(t.ctx, t.state, t.b); // b is in place and dead
+    const r = kiro.switchAccount(t.ctx, 'a', t.deps());
+    assert.deepStrictEqual([r.target, r.verified], ['a', true], svc);
+    assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.a.cliToken, svc);
+    assert.strictEqual(t.state.kv[kiro.CLI_REG_SVC], t.a.cliReg, svc);
+    assert.strictEqual(t.bToken(), t.b.cliToken, svc + ': the login of before is still saved');
+    assert.ok(kiro.loginFailed(t.ctx, 'b', T0 + 1), svc + ': no automatic switch goes back to it');
+    assert.strictEqual(kiro.loginFailed(t.ctx, 'a', T0 + 1), null, svc);
+  }
+  // Both are dead: the switch fails, and what was there is there again.
+  const t = refusing((kv) => (delete kv[kiro.CLI_TOKEN_SVC], NOT_IN));
+  seedLive(t.ctx, t.state, t.b);
+  const all = t.deps({
+    run: (cmd, args, input) => (cmd === '/fake/kiro-cli' ? t.w.mode(t.state.kv) : t.state.run(cmd, args, input)),
+  });
+  assert.throws(() => kiro.switchAccount(t.ctx, 'a', all), { code: 'KIRO_LOGIN_REFUSED' });
+  assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.b.cliToken);
+});
+
 test('FAB-3513: the automatic switch leaves a refused Kiro login alone and takes the next account', async function () {
   const t = refusing(dropped(kiro.CLI_TOKEN_SVC));
   const c = fixture('c@example.com');

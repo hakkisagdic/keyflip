@@ -594,7 +594,7 @@ function refusedWhy(res, token, readNow) {
 }
 
 // A saved CLI login that was refused after a switch is held back like an agy one: see loginhold.js.
-const LOGIN_FAILED_REASON = 'refused after the switch';
+const LOGIN_FAILED_REASON = 'refused by the sign-in service';
 
 function loginFailedPaths(ctx, slug) {
   const dir = accountDir(ctx, slug);
@@ -809,6 +809,17 @@ function itemAccount(ctx, service, deps) {
       'KIRO_KEYCHAIN_WRITE',
     );
   return m[1];
+}
+
+function cliAccounts(ctx, deps) {
+  return { token: itemAccount(ctx, CLI_TOKEN_SVC, deps), registration: itemAccount(ctx, CLI_REG_SVC, deps) };
+}
+
+// Did kiro-cli delete the login, or its registration, when it was asked about it? See refusedWhy.
+function wasRemoved(before, after) {
+  return after.present
+    ? after.token === before.token && !!before.registration && !after.registration && !after.registrationUnreadable
+    : !!after.missing;
 }
 
 // Replace an item the way kiro-cli does: `security` deletes it and adds it again, the value on stdin. An item
@@ -1227,9 +1238,16 @@ function switchAccount(ctx, target, opts) {
   // whoami speaks for the CLI login only: the IDE can be on another account, and after an IDE-only switch it is. It
   // never names an IDE login on its own. Running kiro-cli can refresh its token, so a dry run must not touch it.
   const askWho = !opts.dryRun && !!bundle.cli;
+  // Read before kiro-cli runs: a login the sign-in service refuses it deletes, and with it the only copy, and the
+  // items the new login goes into.
+  const asked = askWho ? readCliRaw(ctx, deps) : null;
+  if (asked && asked.held) throw err('Kiro was not switched, nothing was changed: ' + asked.held, 'KIRO_HELD');
+  const askedAccounts = asked && asked.registration ? cliAccounts(ctx, deps) : null;
   const liveWho = askWho ? readWhoami(ctx, deps) : null;
   /** @type {any} */
-  const liveCli = bundle.cli ? readCliRaw(ctx, deps) : { present: false };
+  let liveCli = bundle.cli ? readCliRaw(ctx, deps) : { present: false };
+  const removed = !!askedAccounts && wasRemoved(asked, liveCli);
+  if (removed) liveCli = asked;
   // Without the live login in hand there is nothing to go back to: stop before anything is written.
   if (liveCli.held) throw err('Kiro was not switched, nothing was changed: ' + liveCli.held, 'KIRO_HELD');
   const notHeld = bundle.cli ? notInHand(liveCli) : null;
@@ -1312,13 +1330,12 @@ function switchAccount(ctx, target, opts) {
     );
   }
 
+  if (removed && savedAs.cli) markLoginFailed(ctx, savedAs.cli, Date.parse(nowIso(ctx, deps)));
+
   const snap = rollbackSnapshot(ctx, bundle, liveCli);
   // Every value that may be written, the old login included, is checked before the first delete.
   if (bundle.cli) {
-    const acct = {
-      token: itemAccount(ctx, CLI_TOKEN_SVC, deps),
-      registration: itemAccount(ctx, CLI_REG_SVC, deps),
-    };
+    const acct = removed ? askedAccounts : cliAccounts(ctx, deps);
     const fits = (x) =>
       fitsStdin(CLI_TOKEN_SVC, acct.token, x.token) && fitsStdin(CLI_REG_SVC, acct.registration, x.registration || '');
     if (![bundle.cli, snap.cli].filter(Boolean).every(fits))
