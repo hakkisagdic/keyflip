@@ -956,6 +956,12 @@ const TOOLS = [
             'pending: Claude Desktop is switched to this account by the desktop agent (autoswitch service, or `keyflip ' +
             name +
             ' --only app`), at a turn edge, never from inside this call';
+          if (surface === 'app' && !_desktoprestart.canCheckDesktop(ctx, deps))
+            desktopRestart =
+              'pending, waiting for the user: on this Mac the background service may not check which account the app is on, ' +
+              'so it does not switch it. Ask the user to run `keyflip ' +
+              name +
+              ' --only app` in a terminal';
         } catch (e) {
           desktopRestart = null;
         }

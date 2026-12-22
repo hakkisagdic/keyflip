@@ -23,6 +23,7 @@ import * as _win from './wincrypt.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _ledger from './ledger.js';
 import * as _log from './log.js';
+import { hasKeychainConsent } from './keychainconsent.js';
 
 const KEYS = ['oauth:tokenCache', 'oauth:tokenCacheV2'];
 
@@ -123,6 +124,13 @@ function decryptBlob(b64, password) {
   } catch (e) {
     return null;
   }
+}
+// May this call learn which account the app is on without asking the person at the Mac? A background pass has
+// no consent to open the Keychain window, so there the answer is no and nothing it does can be checked.
+function canReadSafeStorage(ctx) {
+  if (ctx && Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword') && ctx.safeStoragePassword) return true;
+  if (process.env.KEYFLIP_SAFE_STORAGE_PW) return true;
+  return hasKeychainConsent(ctx);
 }
 function getSafeStoragePassword(ctx) {
   // An explicitly-set property (even null) is authoritative — lets tests inject a
@@ -962,6 +970,7 @@ export {
   hasProfile,
   detectActiveOrg,
   detectAppAccount,
+  canReadSafeStorage,
   cookiesLookLoggedIn,
   jarHasSession,
   liveAppSession,

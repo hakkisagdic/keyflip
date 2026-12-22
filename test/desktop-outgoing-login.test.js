@@ -35,6 +35,13 @@ function encryptV10(text) {
   return Buffer.concat([Buffer.from('v10'), c.update(text, 'utf8'), c.final()]).toString('base64');
 }
 
+// What each profile holds. c's is a real token cache: the switch is checked by reading it back from the app.
+const SAVED_TOKEN = {
+  a: 'EXAMPLE-SAVED-a',
+  b: 'EXAMPLE-SAVED-b',
+  c: encryptV10(JSON.stringify({ org: ORG.c })),
+};
+
 // opts.answers: does the fake Keychain give the key? opts.key: the key is readable without asking.
 function setup(t, opts) {
   opts = opts || {};
@@ -69,7 +76,7 @@ function setup(t, opts) {
       email: n + '@example.test',
       oauthAccount: { organizationUuid: ORG[n], emailAddress: n + '@example.test' },
     });
-    fs.writeFileSync(appauth.profilePath(ctx, n), JSON.stringify({ 'oauth:tokenCacheV2': 'EXAMPLE-SAVED-' + n }));
+    fs.writeFileSync(appauth.profilePath(ctx, n), JSON.stringify({ 'oauth:tokenCacheV2': SAVED_TOKEN[n] }));
     fs.writeFileSync(appauth.profileCookiesPath(ctx, n), 'sessionKey EXAMPLE-SAVED-' + n);
   });
 
@@ -88,7 +95,7 @@ function setup(t, opts) {
       running = true;
       // The reopened app stamps the org it is signed in to.
       const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-      if (cfg['oauth:tokenCacheV2'] === 'EXAMPLE-SAVED-c') {
+      if (cfg['oauth:tokenCacheV2'] === SAVED_TOKEN.c) {
         cfg['dxt:allowlistLastUpdated:' + ORG.c] = '2026-07-04T00:00:00.000Z';
         fs.writeFileSync(configFile, JSON.stringify(cfg));
       }
@@ -122,7 +129,7 @@ function setup(t, opts) {
   };
 }
 
-const untouched = (n) => ({ token: 'EXAMPLE-SAVED-' + n, cookies: 'sessionKey EXAMPLE-SAVED-' + n });
+const untouched = (n) => ({ token: SAVED_TOKEN[n], cookies: 'sessionKey EXAMPLE-SAVED-' + n });
 
 function assertNotSwitched(s) {
   ['a', 'b', 'c'].forEach((n) => assert.deepStrictEqual(s.saved(n), untouched(n), 'profile ' + n + ' is unchanged'));
@@ -138,7 +145,7 @@ test('a switch started by hand asks for the key once, saves the login under its 
   assert.strictEqual(r.state, 'restarted', r.reason);
   assert.deepStrictEqual(s.saved('a'), untouched('a'), 'the profile the config names is unchanged');
   assert.deepStrictEqual(s.saved('b'), { token: s.liveToken, cookies: LIVE_COOKIES });
-  assert.strictEqual(s.appToken(), 'EXAMPLE-SAVED-c');
+  assert.strictEqual(s.appToken(), SAVED_TOKEN.c);
   assert.deepStrictEqual(s.log, ['quit', 'open']);
   assert.deepStrictEqual(s.asked, ['find-generic-password'], 'one dialog for the whole switch');
 });
@@ -189,7 +196,7 @@ test('a background switch with a full read saves the login under its own account
   assert.strictEqual(r.state, 'restarted', r.reason);
   assert.deepStrictEqual(s.saved('a'), untouched('a'));
   assert.deepStrictEqual(s.saved('b'), { token: s.liveToken, cookies: LIVE_COOKIES });
-  assert.strictEqual(s.appToken(), 'EXAMPLE-SAVED-c');
+  assert.strictEqual(s.appToken(), SAVED_TOKEN.c);
 });
 
 test('a signed-out app has no login to save: a background switch goes on and writes no profile', async function (t) {
@@ -198,7 +205,7 @@ test('a signed-out app has no login to save: a background switch goes on and wri
   const r = await dr.processPending(s.ctx, s.deps);
   assert.strictEqual(r.state, 'applied', r.reason);
   ['a', 'b'].forEach((n) => assert.deepStrictEqual(s.saved(n), untouched(n)));
-  assert.strictEqual(s.appToken(), 'EXAMPLE-SAVED-c');
+  assert.strictEqual(s.appToken(), SAVED_TOKEN.c);
 });
 
 test('desktopAccountNow names an account only from a full read', function (t) {
@@ -216,12 +223,14 @@ test('a rollback puts the previous login back without writing the unidentified o
       quit: s.deps.quit,
       open: s.deps.open,
       apply: (c, target, o) => dr.KINDS.account(c, target, o),
+      // The check after the rollback reads the app with the key; the outgoing login above was read without it.
+      detect: (c) => dr.detectDesktopLive(Object.assign({}, c, { safeStoragePassword: KEY })),
       openWaitMs: 20,
       pollMs: 2,
     },
   );
   assert.strictEqual(r.ok, true, r.reason);
-  assert.strictEqual(s.appToken(), 'EXAMPLE-SAVED-c');
+  assert.strictEqual(s.appToken(), SAVED_TOKEN.c);
   ['a', 'b'].forEach((n) => assert.deepStrictEqual(s.saved(n), untouched(n)));
 });
 

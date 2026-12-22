@@ -35,7 +35,9 @@ The login the switch replaces is saved into its own profile first, so its accoun
 | partial, Keychain key not read | asks for the key; with it saved, then switched; without it not switched, the reason is printed | no dialog, not switched; the reason goes to a notification, the log and the ledger |
 | partial for another reason | not switched, the reason is printed | not switched, the reason is shown as above |
 
-This is checked before Claude is closed and again at the swap. A refused request is dropped. A signed-out app has no login to save and is switched as usual.
+This is checked before Claude is closed and again at the swap. A refused request is dropped. A signed-out app has no login to save and is switched as usual, with one exception: without the Keychain key the background agent does not restart an open app, because it could not check the result. The same goes for a flow that a closed terminal left waiting (journal result `not-checked`); a flow that already quit Claude is finished.
+
+Without the key the app's own quota cannot be followed either. The autoswitch service then says so once a day in a notification (`desktop-unchecked`) and in its log on every pass, if there are at least two saved desktop logins.
 
 `keyflip_switch` (MCP) decides *already active* **per surface**: the CLI being on the account no longer hides a desktop app that is on another one. With `surface: "app"` (or `all` when the app is known to be elsewhere) it records the pending switch; it never closes the app from inside the call, because the agent that calls it may be running inside Desktop.
 
