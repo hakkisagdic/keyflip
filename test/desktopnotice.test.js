@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx, assertPrivateMode } from './helpers.js';
+import { makeCtx, assertPrivateMode, slow } from './helpers.js';
 import * as config from '../src/config.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as desktopflow from '../src/kfagent/desktopflow.js';
@@ -27,7 +27,7 @@ test('K1: emitNotice does nothing fast when no journal is open, and emits once p
     const elapsedMs = performance.now() - tStart;
     assert.strictEqual(idle.emitted, false);
     assert.strictEqual(idle.output, null);
-    assert.ok(elapsedMs < 200, 'expected fast no-op, got ' + elapsedMs + 'ms');
+    assert.ok(elapsedMs < 200 * slow(), 'expected fast no-op, got ' + elapsedMs + 'ms');
     assert.strictEqual(fs.existsSync(desktopnotice.noticeDir(ctx)), false);
 
     // Open one flow with turnWaitSeconds = 600 (10 min)

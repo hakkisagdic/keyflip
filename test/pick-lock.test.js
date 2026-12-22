@@ -11,7 +11,7 @@ import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
-import { makeCtx } from './helpers.js';
+import { makeCtx, slow } from './helpers.js';
 import * as lock from '../src/lock.js';
 import * as pace from '../src/pace.js';
 import * as runner from '../src/runner.js';
@@ -269,7 +269,7 @@ test(
       assert.strictEqual(err.waitedMs, 1000);
       assert.ok(took >= 900, 'waited the second (' + took + ' ms)');
       // generous: a loaded machine may be slow, but nowhere near the 60 s default
-      assert.ok(took < 30000, 'did not wait the default (' + took + ' ms)');
+      assert.ok(took < Math.min(30000 * slow(), 55000), 'did not wait the default (' + took + ' ms)');
     } finally {
       held.release();
     }
