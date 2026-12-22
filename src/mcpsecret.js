@@ -314,10 +314,18 @@ function inWords(words, depth) {
 // ---- ordinary text that the rules above take for a secret --------------------------------------------------------
 // calm() takes the misleading NAME out of a few exact forms and keeps everything else, so the same rules read the rest.
 // A form is listed only when no part of it can be a secret: names are small letters, targets paths, tags versions.
-const NAME = '[a-z]{1,20}(?:[-_.][a-z]{1,20}){0,3}';
+const SMALL_NAME = '[a-z]{1,20}(?:[-_.][a-z]{1,20}){0,3}';
 const SEGMENT = '[a-z0-9][a-z0-9._-]{0,40}';
 const MOUNT = new RegExp(
-  '^((?:~|\\.{1,2})?(?:/' + SEGMENT + ')*/)' + NAME + '(:(?:/' + SEGMENT + ')*/)' + NAME + '((?::(?:ro|rw|z|Z))?)$',
+  '^((?:~|\\.{1,2})?(?:/' +
+    SEGMENT +
+    ')*/)' +
+    SMALL_NAME +
+    '(:(?:/' +
+    SEGMENT +
+    ')*/)' +
+    SMALL_NAME +
+    '((?::(?:ro|rw|z|Z))?)$',
 );
 const IMAGE = new RegExp(
   '^((?:' +
@@ -328,7 +336,9 @@ const IMAGE = new RegExp(
     NAME +
     '(:(?:v?\\d{1,4}(?:\\.\\d{1,6}){0,3}|latest))$',
 );
-const HOST = new RegExp('^([a-z][a-z0-9+.-]{0,20}://)' + NAME + '(:\\d{1,5}(?:/(?:[a-z]{1,16}|v\\d{1,2})){0,4}/?)$');
+const HOST = new RegExp(
+  '^([a-z][a-z0-9+.-]{0,20}://)' + SMALL_NAME + '(:\\d{1,5}(?:/(?:[a-z]{1,16}|v\\d{1,2})){0,4}/?)$',
+);
 // `--port=${NAME:-}` and `--mode=${NAME:-none}` hold no value.
 const NO_DEFAULT = /^((?:--?[A-Za-z][\w-]{0,40}=)?\$\{(?:env:)?[A-Za-z_]\w*):-(?:none|true|false|yes|no|on|off)?(\})$/;
 function calm(word) {
