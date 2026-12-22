@@ -9,7 +9,8 @@ import * as mcprun from '../mcprun.js';
 const SET_USAGE = 'usage: keyflip mcpreg set <set> <server...>   |   set list | set show <set> | set remove <set>';
 const URL_USAGE =
   'usage: keyflip mcpreg add <name> --url <http(s) url> [--transport http|sse] [--headers-helper <command>] [--surfaces <id[,id...]|all>]';
-const SCOPE_USAGE = 'usage: keyflip mcpreg enable|disable <name> --local|--project [--dir <project folder>]';
+const SCOPE_USAGE =
+  'usage: keyflip mcpreg enable|disable <name> --local|--project [--dir <project folder>] [--public-args]';
 
 function usage(io, text) {
   io.fail(text);
@@ -132,14 +133,16 @@ function cmdAdd(ctx, args, io) {
 }
 
 function cmdScoped(ctx, sub, args, io) {
-  const p = parse(args, ['--dir'], ['--local', '--project']);
+  const p = parse(args, ['--dir'], ['--local', '--project', '--public-args']);
   const both = p.flags['--local'] && p.flags['--project'];
   if (p.bad || both || p.pos.length !== 1 || !(p.flags['--local'] || p.flags['--project']))
     return usage(io, SCOPE_USAGE);
   const scope = p.flags['--local'] ? 'local' : 'project';
   let r;
   try {
-    r = mcpreg.setScoped(ctx, p.pos[0], scope, p.flags['--dir'] || process.cwd(), sub === 'enable');
+    r = mcpreg.setScoped(ctx, p.pos[0], scope, p.flags['--dir'] || process.cwd(), sub === 'enable', {
+      publicArgs: !!p.flags['--public-args'],
+    });
   } catch (e) {
     io.fail(e.message);
     if (e && e.code === 'E_SURFACE_RESTRICTED') process.exitCode = 3;

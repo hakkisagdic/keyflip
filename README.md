@@ -1695,6 +1695,9 @@ keyflip mcpreg enable web --project --dir ~/repo  # <repo>/.mcp.json: env values
 
 `--project`, and an MCP set for Codex, refuse a server whose URL or arguments hold a secret (`https://user:key@…`,
 `?token=…`, `--api-key …`): put an environment variable reference such as `${NAME}` there, or give the value in env.
+`.mcp.json` is committed, so `--project` also stops at every argument or URL part that it does not know to be public
+(it knows switches, packages, files, ports, plain addresses and references) and names its place. If none of them is a
+secret, run it again with `--public-args`.
 
 #### Named MCP sets: one agent, only these servers
 

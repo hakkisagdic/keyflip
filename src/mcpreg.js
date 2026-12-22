@@ -18,6 +18,7 @@ import * as _codex from './codex.js';
 import * as _toml from './tomlmcp.js';
 import * as _jsonc from './jsoncedit.js';
 import { secretIn, isReference, publicPath } from './mcpsecret.js';
+import { unsureParts } from './mcpshare.js';
 
 function regFile(ctx) {
   return path.join(ctx.configDir, 'mcp-registry.json');
@@ -655,8 +656,9 @@ function claudeProjectKey(dir) {
 
 // What may stand in a file that gets committed: env values become ${NAME} references (Claude Code expands
 // them when it starts the server), a header is written only when its value is such a reference, and a secret in
-// the command, its arguments or the URL is refused.
-function committable(entry) {
+// the command, its arguments or the URL is refused. A part that is not known to be public is written only when the
+// person said that it is (allowPublic).
+function committable(entry, allowPublic) {
   const secret = secretIn(entry);
   if (secret)
     throw new Error(
@@ -664,6 +666,19 @@ function committable(entry) {
         ' is a secret that would be written into .mcp.json, which is meant to be committed; use an environment ' +
         'variable reference like ${NAME} there, or give it to the server in env',
     );
+  const unsure = allowPublic ? [] : unsureParts(entry);
+  if (unsure.length) {
+    const e = /** @type {any} */ (
+      new Error(
+        'keyflip cannot tell whether these may be public: ' +
+          unsure.join(', ') +
+          '. They would be written into .mcp.json, which is meant to be committed. Use an environment variable ' +
+          'reference like ${NAME} for a secret; if none of them is one, run this again with --public-args',
+      )
+    );
+    e.code = 'E_NOT_KNOWN_PUBLIC';
+    throw e;
+  }
   const out = Object.assign({}, entry);
   const names = Object.keys(entry.env || {});
   if (names.length) {
@@ -684,7 +699,8 @@ function committable(entry) {
 
 // Enable/disable a registered server for one project only. scope: 'local' | 'project'.
 // Returns { file, project?, envNames }: envNames are the variables .mcp.json now expects in the environment.
-function setScoped(ctx, name, scope, dir, enabled) {
+// opts.publicArgs: the person looked at the parts keyflip cannot judge and says that they may be public.
+function setScoped(ctx, name, scope, dir, enabled, opts) {
   if (scope !== 'local' && scope !== 'project') throw new Error("unknown scope: '" + scope + "' (local, project)");
   const def = readReg(ctx)[name];
   if (enabled && !def) throw new Error("no such MCP server: '" + name + "'");
@@ -694,7 +710,7 @@ function setScoped(ctx, name, scope, dir, enabled) {
   const key = claudeProjectKey(dir);
   if (scope === 'project') {
     const file = path.join(fs.realpathSync(path.resolve(dir)), '.mcp.json');
-    const shared = entry && committable(entry);
+    const shared = entry && committable(entry, !!(opts && opts.publicArgs));
     if (!enabled && !fs.existsSync(file)) return { file: file, envNames: [] };
     const fresh = !fs.existsSync(file);
     writeServer(file, 'mcpServers', name, shared);

@@ -199,6 +199,9 @@ function inText(text, depth) {
   if (inner) return inner;
   for (const m of text.matchAll(/"([\w.-]+)"\s*:\s*"([^"]*)"/g))
     if (isSecretName(m[1]) && isLiteral(m[2])) return "the field '" + m[1] + "'";
+  // {"name":"password","value":"x"}
+  for (const m of text.matchAll(/"(?:name|key)"\s*:\s*"([\w.-]+)"\s*,\s*"value"\s*:\s*"([^"]*)"/g))
+    if (isSecretName(m[1]) && isLiteral(m[2])) return "the field '" + m[1] + "'";
   const written = inPairs(text) || inPlaces(text);
   if (written) return written;
   if (/\s/.test(text.trim()) && depth < 4) {
@@ -238,7 +241,21 @@ const SHORT = [
 ];
 const program = (word) => word.replace(/^.*[\\/]/, '').replace(/\.(?:exe|cmd)$/i, '');
 
+// `docker login -u me -p x`, also podman, helm, oc and other tools that sign in with `login`.
+function inLogin(words) {
+  const at = words.indexOf('login');
+  if (at < 1) return null;
+  for (let i = at + 1; i < words.length; i++) {
+    if (words[i] === '-p' && words[i + 1] !== undefined && isLiteral(words[i + 1])) return place('-p');
+    const m = /^-p(.+)$/.exec(words[i]);
+    if (m && isLiteral(m[1])) return 'the argument -p';
+  }
+  return null;
+}
+
 function inShort(words) {
+  const login = inLogin(words);
+  if (login) return login;
   const rules = SHORT.filter((r) => words.some((w) => r[0].test(program(w))));
   for (let i = 0; i < words.length; i++) {
     const next = words[i + 1];
@@ -254,6 +271,7 @@ function inShort(words) {
   return null;
 }
 
+const BARE_NAME = /^(?:pass(?:word|wd|phrase)|pwd|şifre|sifre|parola|(?:api|access|secret|private)[_-]?key|secret)$/iu;
 function inWords(words, depth) {
   const short = inShort(words);
   if (short) return short;
@@ -262,9 +280,12 @@ function inWords(words, depth) {
     if (hit) return hit;
     // the value is the next word: `--token x`, or a header split at its space
     const name = /^(?:(--?\p{L}[\p{L}\p{N}_.-]*)|(\p{L}[\p{L}\p{N}_-]*):)$/u.exec(words[i]);
-    const next = words[i + 1];
-    if (!name || next === undefined || /^(?:--|-[A-Za-z]$)/.test(next)) continue;
-    if (isSecretName(name[1] || name[2]) && isLiteral(next)) return place(name[1] || name[2]);
+    // `--token Bearer x`: the word after the scheme.
+    const next = /^(?:bearer|basic|token)$/i.test(words[i + 1]) ? words[i + 2] : words[i + 1];
+    if (next === undefined || /^(?:--|-[A-Za-z]$)/.test(next)) continue;
+    if (name && isSecretName(name[1] || name[2]) && isLiteral(next)) return place(name[1] || name[2]);
+    // a list of names and values: `password x`
+    if (BARE_NAME.test(words[i]) && isLiteral(next)) return place(words[i]);
   }
   return null;
 }
@@ -298,4 +319,4 @@ function publicPath(pathname) {
     .join('/');
 }
 
-export { secretIn, isReference, isSecretName, publicPath };
+export { secretIn, isReference, isSecretName, looksRandom, publicPath };
