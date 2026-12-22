@@ -564,7 +564,11 @@ git-ignored `surfaces/` içinde) durur; `meta.json` sır içermez. CLI değeri a
 argv'den geçmez: keyflip öğeyi `kiro-cli` gibi `security` ile değiştirir ve değeri
 stdin'den verir (`docs/KEYCHAIN.md`). Yerindeki giriş ancak kayıtlı bir kopyası
 varsa değiştirilir. Geçiş iki yüzeyi de bayt bayt geri okur; `whoami`
-pozitif bir uyuşmazlık bildirirse yazım geri alınır. Önce Kiro'yu kapat —
+pozitif bir uyuşmazlık bildirirse yazım geri alınır. `kiro-cli`nin reddettiği kayıtlı bir
+CLI girişinde de öyle: önceki giriş geri gelir, komut bunu söyler ve otomatik geçiş
+reddedilen girişi 24 saat ya da yeniden kaydedilene kadar kullanmaz (`keyflip health`
+gösterir). Yanıt alınamaması (çevrimdışı) ret sayılmaz: geçiş kalır, doğrulanmadı diye
+işaretlenir. `--no-verify` bu soruyu atlar. Önce Kiro'yu kapat —
 çalışan `Kiro`/`kiro_cli_desktop` oturumu tutar ve çıkışta yeniden yazabilir; bu
 yüzden komut `--force` olmadan reddeder.
 

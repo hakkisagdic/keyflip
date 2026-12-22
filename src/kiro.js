@@ -19,6 +19,7 @@ import * as profiles from './profiles.js';
 import * as _log from './log.js';
 import { helperAllowed } from './spawnguard.js';
 import * as kirohold from './kirohold.js';
+import * as loginhold from './loginhold.js';
 import * as ledger from './ledger.js';
 
 const CLI_TOKEN_SVC = 'kirocli:odic:token';
@@ -554,32 +555,67 @@ function kiroCliCandidates(ctx) {
 
 // kiro-cli reads its login from the Keychain too (it starts `security` itself), so it runs under the same claim and
 // needs the same consent: a permission window can open. Only for a call a person made, or with consent given.
-function readWhoami(ctx, deps) {
+// -> { email, res }: res is the last answer, for refusedWhy; null when no kiro-cli was found.
+function askWhoami(ctx, deps) {
   const ask = function (bin) {
     const g = heldCall(ctx, 'whoami', deps, bin, ['user', 'whoami'], undefined, 15000);
     return g.held ? { code: 1, stdout: '', held: g.held } : g.r;
   };
-  const tryOne = function (bin) {
-    const r = ask(bin);
-    if (r && r.code === 0) {
-      const email = parseWhoami(r.stdout);
-      if (email) return email;
-    }
-    return null;
-  };
-  if (deps.kiroCli) return tryOne(deps.kiroCli);
-  const bins = kiroCliCandidates(ctx);
+  const bins = deps.kiroCli ? [deps.kiroCli] : kiroCliCandidates(ctx);
   for (let i = 0; i < bins.length; i++) {
     const r = ask(bins[i]);
-    if (r && r.error && r.error.code === 'ENOENT') continue;
-    if (r && r.code === 0) {
-      const email = parseWhoami(r.stdout);
-      if (email) return email;
-    }
+    if (!r || (r.error && r.error.code === 'ENOENT')) continue;
     // Installed but failing (not logged in, expired): further paths are the same binary.
-    if (r && !(r.error && r.error.code === 'ENOENT')) return null;
+    return { email: r.code === 0 ? parseWhoami(r.stdout) : null, res: r };
   }
-  return null;
+  return { email: null, res: null };
+}
+
+function readWhoami(ctx, deps) {
+  return askWhoami(ctx, deps).email;
+}
+
+// Was the login that a switch just wrote really refused? -> the reason, or null: it was not, or nobody can say.
+// "Not logged in" alone is no verdict: kiro-cli says it for a refused login and also when it could not reach the
+// sign-in service. What it does then tells the two apart (aws/amazon-q-developer-cli, auth/builder_id.rs, the source
+// kiro-cli comes from): a login the service refused, and a device registration that ran out, it deletes from the
+// Keychain; a login it could not ask about stays. res: its answer; readNow: reads the login in place.
+const REFUSED_TEXT = /invalid_?grant|expired_?token|revoked|unauthori[sz]ed|\b401\b/i;
+function refusedWhy(res, token, readNow) {
+  if (!loginhold.answered(res) || res.held || res.code === 0) return null;
+  const after = readNow();
+  if (after.held) return null;
+  if (after.present && after.token !== token) return null; // renewed just now: it works
+  if (after.missing) return 'kiro-cli asked about it and removed it: a new sign-in is needed';
+  if (after.present && !after.registration && !after.registrationUnreadable)
+    return 'its device registration has run out: a new sign-in is needed';
+  const text = String(res.stderr || '') + '\n' + String(res.stdout || '');
+  return REFUSED_TEXT.test(text) && !loginhold.NO_VERDICT_TEXT.test(text) ? 'a new sign-in is needed' : null;
+}
+
+// A saved CLI login that was refused after a switch is held back like an agy one: see loginhold.js.
+const LOGIN_FAILED_REASON = 'refused after the switch';
+
+function loginFailedPaths(ctx, slug) {
+  const dir = accountDir(ctx, slug);
+  return [path.join(dir, loginhold.HOLD_FILE), path.join(dir, 'cli-token.json')];
+}
+
+// True when the hold was written, false when no CLI login is saved. A write error throws.
+function markLoginFailed(ctx, slug, nowMs) {
+  const [hold, token] = loginFailedPaths(ctx, slug);
+  return loginhold.mark(hold, token, nowMs, LOGIN_FAILED_REASON);
+}
+
+// The live hold of an account ({ at, reason }), or null. Never throws, reads no Keychain.
+function loginFailed(ctx, slug, nowMs) {
+  if (!profiles.isValidName(slug)) return null;
+  const [hold, token] = loginFailedPaths(ctx, slug);
+  return loginhold.read(hold, token, nowMs, LOGIN_FAILED_REASON);
+}
+
+function clearLoginFailed(ctx, slug) {
+  fs.rmSync(loginFailedPaths(ctx, slug)[0], { force: true });
 }
 
 function runningApps(ctx, deps) {
@@ -1084,6 +1120,9 @@ function captureAccount(ctx, opts) {
     userId: prev.userId || null,
   };
   writeJsonStable(metaPath(ctx, slug), meta, 0o600);
+  // A person's capture says "this login works": it ends a hold even when the bytes are the same. The copy a switch
+  // makes of the login in place says nothing; a login that changed ends the hold by itself.
+  if (captured.cli && opts.source !== 'live-outgoing') clearLoginFailed(ctx, slug);
   return {
     slug: slug,
     dir: dir,
@@ -1331,14 +1370,21 @@ function switchAccount(ctx, target, opts) {
       }
     }
 
-    // A dead/expired token cannot answer whoami; that is a data problem, not a
-    // write problem, so only a POSITIVE mismatch triggers a rollback.
+    // A login that cannot answer whoami goes back only when kiro-cli really refused it (refusedWhy): no answer, or
+    // one that says nothing about the login (offline), leaves the switch as it is, marked as not verified.
     let verified = false;
     let shownEmail = null;
     // whoami speaks for the CLI login only. An IDE-only capture cannot be checked
     // against it: the CLI is deliberately left on the outgoing account then.
     if (!opts.noVerify && bundle.cli) {
-      shownEmail = readWhoami(ctx, deps);
+      const who = askWhoami(ctx, deps);
+      shownEmail = who.email;
+      const refused = shownEmail ? null : refusedWhy(who.res, bundle.cli.token, () => readCliRaw(ctx, deps));
+      if (refused)
+        throw Object.assign(
+          err('the saved Kiro login of ' + slug + ' was refused (' + refused + ').', 'KIRO_LOGIN_REFUSED'),
+          { refused: true },
+        );
       const want = normalizeEmail(bundle.meta.email);
       if (shownEmail && want && shownEmail !== want) {
         throw err(
@@ -1358,6 +1404,7 @@ function switchAccount(ctx, target, opts) {
     let refreshed = false;
     if (verified) {
       try {
+        clearLoginFailed(ctx, slug);
         const fresh = readCliRaw(ctx, deps);
         if (fresh.present && fresh.token !== bundle.cli.token) {
           captureAccount(ctx, {
@@ -1395,13 +1442,16 @@ function switchAccount(ctx, target, opts) {
     // Nothing to undo when the very first write failed (e.g. the helper could not
     // be built): saying "rolled back" there is misleading.
     const failures = wrote.length ? rollbackAll(ctx, snap, deps, wrote) : [];
+    const refused = !!e && e.refused === true;
     const suffix = !wrote.length
       ? ''
       : failures.length
         ? ' Rollback was incomplete: ' +
           failures.join('; ') +
           (capturedOutgoing ? '. The previous login is saved as ' + capturedOutgoing.slug + '.' : '')
-        : ' Changes were rolled back.';
+        : refused
+          ? ' The previous login' + (savedAs.cli ? ' (' + savedAs.cli + ')' : '') + ' is back.'
+          : ' Changes were rolled back.';
     if (failures.length) {
       ledger.append(ctx, {
         kind: 'limit.switch',
@@ -1412,7 +1462,28 @@ function switchAccount(ctx, target, opts) {
         reason: failures.join('; '),
       });
     }
-    throw err((e && e.message ? e.message : String(e)) + suffix, (e && e.code) || 'KIRO_SWITCH');
+    const out = err((e && e.message ? e.message : String(e)) + suffix, (e && e.code) || 'KIRO_SWITCH');
+    if (refused) {
+      // Hold it back, so that no background switch writes it again and ends at a sign-in window.
+      let held;
+      try {
+        held = markLoginFailed(ctx, slug, Date.parse(nowIso(ctx, deps)))
+          ? ' keyflip does not switch to it by itself for 24 hours, or until it is captured again.'
+          : '';
+      } catch (e2) {
+        held = ' The hold on it could not be written: ' + String((e2 && e2.message) || e2).slice(0, 80);
+      }
+      const who = bundle.meta.email || slug;
+      out.message +=
+        ' To use it: sign in as ' +
+        who +
+        ' with `kiro-cli user login`, then `keyflip kiro capture ' +
+        slug +
+        '`.' +
+        held;
+      Object.assign(out, { refused: true, rolledBack: !failures.length });
+    }
+    throw out;
   }
 }
 
@@ -1703,4 +1774,6 @@ export {
   latestUsage,
   importLegacy,
   removeAccount,
+  markLoginFailed,
+  loginFailed,
 };
