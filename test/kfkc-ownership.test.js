@@ -47,7 +47,11 @@ test('kfkc source: the one function that builds a query leaves the program when 
   const body = src.slice(from, src.indexOf('\n}\n', from));
   const stop = body.search(/if \(!svc\) \{[^}]*exit\(KFKC_EXIT_BAD_NAME\); \}/);
   assert.ok(stop !== -1 && stop < body.indexOf('CFDictionaryCreateMutable('), body);
-  assert.match(body, /\n {2}CFDictionarySetValue\(q, kSecAttrService, svc\);/, 'the service is set without a condition');
+  assert.match(
+    body,
+    /\n {2}CFDictionarySetValue\(q, kSecAttrService, svc\);/,
+    'the service is set without a condition',
+  );
   // every search, update and delete takes its dictionary from it
   const calls = src.match(/SecItem(?:CopyMatching|Update|Delete)\((\w+)/g).map((c) => c.split('(')[1]);
   assert.ok(calls.length >= 6);
