@@ -11,13 +11,17 @@ import * as pace from './pace.js';
 import * as accountdir from './accountdir.js';
 import * as profiles from './profiles.js';
 import * as slowlog from './slowlog.js';
+import { readLoopStats, fmtLoopStats } from './runnerloopstats.js';
+import * as mcprun from './mcprun.js';
 
 const RUN_USAGE = [
   'usage: keyflip run [start] --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical] [--light]',
   '                   [--priority high|normal|low] [--reason <text>] [--detach] [--cwd D] [--log F] [--label L]',
-  '                   [--owner-pid N] [--max-hours N] [--env KEY=VALUE]... -- <cmd...>',
+  '                   [--owner-pid N] [--max-hours N] [--env KEY=VALUE]... [--mcp <set>] -- <cmd...>',
   "                   (an option this command does not know is refused; --env cannot set the job's login or API key;",
   '                    --priority high requires --reason <text>)',
+  '                   (--mcp: only the servers of that MCP set, see keyflip mcpreg set; the command must be',
+  '                    claude, codex or gemini itself; also with --account)',
   '                   (--detach / KEYFLIP_RUN_DETACH=1: return once queued without waiting for the runner to take it)',
   '       keyflip run [start] --account auto|<name> [--model M] [--strategy pace|use-it-or-lose-it] [--force]',
   '                   [--fallback <provider>] [--owner …] [--critical] [--light]',
@@ -34,6 +38,7 @@ const RUN_USAGE = [
   '       keyflip run list [--owner X] [--tool T] [--running] [--all] [--archive]',
   '                        (--all: include jobs-done; --archive: include jobs-done and jobs-archive)',
   '       keyflip run status|logs|wait|stop <id>      (logs --tail N; wait --timeout S --poll-ms N; stop --signal S --grace S [--force])',
+  '       keyflip run status --runner                 (how long the runner passes take, how late its loop runs)',
   '       keyflip run light|unlight <id>             (re-class a running job on the next scheduling pass)',
   '       keyflip run prio <id> <high|normal|low> [--by <tool>:<name>] [--reason <text>]',
   '                                                   (change a waiting/queued job priority; high requires --reason)',
@@ -173,6 +178,7 @@ const START_FLAGS = [
   'fallback',
   'strategy',
   'env',
+  'mcp',
   'critical',
   'light',
   'priority',
@@ -258,6 +264,8 @@ function startFailCode(e) {
 // deps: submit (runner.submit), pace (pace deps: infos, jobs, nowMs, …), env (the base environment).
 async function startOnAccount(ctx, f, cmd, deps) {
   deps = deps || {};
+  // A set that cannot be used is found before an account is picked and reserved.
+  if (f.mcp) mcprun.plan(ctx, f.mcp, cmd, { env: deps.env || process.env, cwd: f.cwd || process.cwd() });
   const startPriority = f.priority !== undefined ? runner.parsePriority(f.priority, true) : 'normal';
   runner.parsePriorityReason(startPriority, f.reason);
   const submit = deps.submit || runner.submit;
@@ -345,6 +353,7 @@ async function startOnAccount(ctx, f, cmd, deps) {
       ownerPid: f['owner-pid'],
       maxHours: f['max-hours'],
       env: env,
+      mcpSet: f.mcp,
       account: account,
       accountDir: home.dir,
       ...(f.detach !== undefined ? { detach: !!f.detach } : {}),
@@ -375,11 +384,10 @@ async function startOnAccount(ctx, f, cmd, deps) {
 // deps.spawn (tests) replaces child_process.spawn.
 async function runAttached(ctx, f, cmd, pick, deps) {
   const sp = deps.spawn || spawn;
-  const child = sp(cmd[0], cmd.slice(1), {
-    cwd: f.cwd ? path.resolve(f.cwd) : process.cwd(),
-    env: pick.env,
-    stdio: 'inherit',
-  });
+  const cwd = f.cwd ? path.resolve(f.cwd) : process.cwd();
+  const mcp = f.mcp ? mcprun.start(ctx, f.mcp, cmd, { env: pick.env, cwd: cwd }) : null;
+  const argv = mcp ? mcp.cmd : cmd;
+  const child = sp(argv[0], argv.slice(1), { cwd: cwd, env: mcp ? mcp.env : pick.env, stdio: 'inherit' });
   const exited = new Promise(function (resolve) {
     child.on('error', function (e) {
       resolve({ code: 127, signal: null, error: e });
@@ -412,6 +420,7 @@ async function runAttached(ctx, f, cmd, pick, deps) {
     reason: 'attached run; ' + pick.reason,
   });
   const r = await exited;
+  if (mcp) mcp.done();
   if (!deps.spawn)
     pass.forEach(function (sig) {
       process.removeListener(sig, fwd[sig]);
@@ -467,6 +476,7 @@ async function startOnFallback(ctx, f, cmd, deps, why) {
     ownerPid: f['owner-pid'],
     maxHours: f['max-hours'],
     env: env,
+    mcpSet: f.mcp,
     ...(f.detach !== undefined ? { detach: !!f.detach } : {}),
   });
   return { job: rec, account: null, provider: name, reason: 'fallback to provider ' + name + ' — ' + why };
@@ -510,6 +520,7 @@ async function runCli(ctx, rest, io, deps) {
         'reason',
         'by',
         'env',
+        'mcp',
         'poll-ms',
       ].concat(sub === 'heavy-wait' ? ['pid'] : []),
       ['env'],
@@ -608,6 +619,7 @@ async function runCli(ctx, rest, io, deps) {
           ownerPid: f['owner-pid'],
           maxHours: f['max-hours'],
           env: extraEnv ? Object.assign({}, process.env, extraEnv) : undefined,
+          mcpSet: f.mcp,
         });
       }
     } catch (e) {
@@ -667,7 +679,13 @@ async function runCli(ctx, rest, io, deps) {
         const jobs = runner.list(
           ctx,
           { owner: f.owner, tool: f.tool, running: !!f.running, all: !!f.all, archive: !!f.archive, fast: true },
-          { ...deps, slowlog: timing, onRecords: (rows) => { records = rows; } },
+          {
+            ...deps,
+            slowlog: timing,
+            onRecords: (rows) => {
+              records = rows;
+            },
+          },
         );
         const rs = runner.runnerState(ctx, { ...deps, fast: true, records });
         timing.step('output');
@@ -686,7 +704,14 @@ async function runCli(ctx, rest, io, deps) {
       return;
     }
     case 'status': {
-      if (!p.pos[0]) return io.fail('usage: keyflip run status <id>');
+      if (f.runner && !p.pos[0]) {
+        const loop = readLoopStats(runner.runnerDir(ctx));
+        out({ runnerLoop: loop }, function () {
+          io.print(fmtLoopStats(loop));
+        });
+        return;
+      }
+      if (!p.pos[0]) return io.fail('usage: keyflip run status <id> | --runner');
       let j;
       try {
         j = runner.status(ctx, p.pos[0]);
@@ -957,7 +982,9 @@ async function runCli(ctx, rest, io, deps) {
             ': ' +
             (r.alive === null
               ? 'unknown (process check unavailable)'
-              : r.alive ? 'serving (pid ' + r.pid + ', since ' + r.startedAt + ')' : 'not running') +
+              : r.alive
+                ? 'serving (pid ' + r.pid + ', since ' + r.startedAt + ')'
+                : 'not running') +
             (r.installed === false ? ' — not installed (keyflip run install)' : ''),
         );
       });

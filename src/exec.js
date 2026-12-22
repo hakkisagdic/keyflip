@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'child_process';
 import path from 'path';
 import os from 'os';
 import { refuseCommand, active } from './spawnguard.js';
+import * as _keychainwait from './keychainwait.js';
 
 // KEYFLIP_KEYCHAIN_FILE (documented; set by the test setup to a throwaway file) sends every item-level
 // `security` call that names no keychain to that one file instead of the login Keychain.
@@ -51,6 +52,17 @@ function withUserBin(env) {
   return Object.assign({}, base, { PATH: cur.concat(add).join(path.delimiter) });
 }
 
+// End a call that ran out of time together with every process it started (opts.killGroup; the call then leads its
+// own process group). kiro-cli starts `security`: killing only kiro-cli leaves that child waiting. ESRCH: all gone.
+function killGroup(pid) {
+  if (process.platform === 'win32' || !(pid > 1)) return;
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    /* already gone */
+  }
+}
+
 function run(cmd, args, input, opts) {
   opts = opts || {};
   input = withKeychainFileInput(cmd, args, input);
@@ -58,21 +70,29 @@ function run(cmd, args, input, opts) {
   // A test run never opens, quits or notifies through a real desktop tool (see spawnguard.js).
   const refusal = refuseCommand(cmd, args, input, opts);
   if (refusal) return refusal;
+  // A Keychain read always has a limit, and is skipped at once while the Keychain did not answer (keychainwait.js).
+  const kw = _keychainwait.before(cmd, args, opts);
+  if (kw && kw.skipped) return kw;
+  const timeoutMs = kw ? kw.timeoutMs : opts.timeoutMs;
   const res = spawnSync(cmd, args || [], {
     input: input,
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
-    timeout: opts.timeoutMs,
+    timeout: timeoutMs,
     cwd: opts.cwd, // undefined => inherit; orchestrator jobs must run in the job's own cwd
     env: withUserBin(opts.env), // undefined => inherit process.env (plus the user's bin dirs, see above)
+    detached: opts.killGroup === true && process.platform !== 'win32',
   });
-  return {
+  if (opts.killGroup === true && res.error && res.error.code === 'ETIMEDOUT') killGroup(res.pid);
+  const out = {
     code: typeof res.status === 'number' ? res.status : 1,
     stdout: res.stdout || '',
     stderr: res.stderr || '',
     error: res.error || null,
     timedOut: !!(res.error && res.error.code === 'ETIMEDOUT'),
   };
+  _keychainwait.after(cmd, args, out, undefined, timeoutMs);
+  return out;
 }
 
 const MAX_ASYNC_BUFFER = 1024 * 1024;
@@ -85,6 +105,9 @@ function runAsync(cmd, args, input, opts) {
   // A test run never opens, quits or notifies through a real desktop tool (see spawnguard.js).
   const refusal = refuseCommand(cmd, args, input, opts);
   if (refusal) return Promise.resolve(refusal);
+  const kw = _keychainwait.before(cmd, args, opts);
+  if (kw && kw.skipped) return Promise.resolve(kw);
+  const timeoutMs = kw ? kw.timeoutMs : opts.timeoutMs;
   return new Promise(function (resolve) {
     let settled = false;
     let timer = null;
@@ -114,6 +137,7 @@ function runAsync(cmd, args, input, opts) {
         exitTimer = null;
       }
       if (destroy) destroyStreams();
+      _keychainwait.after(cmd, args, res, undefined, timeoutMs);
       resolve(res);
     }
     try {
@@ -121,6 +145,7 @@ function runAsync(cmd, args, input, opts) {
         cwd: opts.cwd,
         env: withUserBin(opts.env),
         stdio: ['pipe', 'pipe', 'pipe'],
+        detached: opts.killGroup === true && process.platform !== 'win32',
       });
     } catch (error) {
       finish({ code: 1, stdout: '', stderr: '', error: error, timedOut: false });
@@ -157,8 +182,9 @@ function runAsync(cmd, args, input, opts) {
       if (typeof input === 'string') child.stdin.end(input, 'utf8');
       else child.stdin.end();
     }
-    if (opts.timeoutMs > 0) {
+    if (timeoutMs > 0) {
       timer = setTimeout(function () {
+        if (opts.killGroup === true) killGroup(child.pid);
         try {
           child.kill('SIGKILL');
         } catch {
@@ -174,7 +200,7 @@ function runAsync(cmd, args, input, opts) {
           },
           true,
         );
-      }, opts.timeoutMs);
+      }, timeoutMs);
     }
     child.on('error', function (error) {
       finish({ code: 1, stdout: '', stderr: '', error: error, timedOut: false });

@@ -7,8 +7,7 @@
 //
 // keyflip never writes or deletes any app's conversation files here. The only write is
 // `cleanupPeriodDays` in ~/.claude/settings.json, only with confirm: true, under the caller's
-// `claude-settings` lock, after a backup, keeping every other key, the indent, the trailing newline
-// and the file mode.
+// `claude-settings` lock, after a backup, changing that one value and no other byte of the file.
 import fs from 'fs';
 import path from 'path';
 import { atomicWrite } from './fsutil.js';
@@ -193,6 +192,51 @@ function detectIndent(raw) {
   return m ? m[1] : '  ';
 }
 
+// Where a JSON string that starts at `i` ends (the index after its closing quote).
+function stringEnd(raw, i) {
+  for (i++; raw[i] !== '"'; i++) if (raw[i] === '\\') i++;
+  return i + 1;
+}
+
+// Set one top-level key in a JSON text and touch nothing else: another program's file keeps its spacing, its
+// key order and its number spelling. `raw` has already been parsed, so it is valid JSON and holds an object.
+// Returns the new text, or null when there is no member to take the layout from (`{}`).
+function setTopLevel(raw, key, value) {
+  const skip = function (i) {
+    while (/\s/.test(raw[i])) i++;
+    return i;
+  };
+  const open = raw.indexOf('{');
+  let i = skip(open + 1);
+  if (raw[i] === '}') return null;
+  const before = raw.slice(open + 1, i); // the line break and indent in front of a member
+  let colon = null;
+  let span = null;
+  let end = i;
+  for (;;) {
+    const nameEnd = stringEnd(raw, i);
+    const name = JSON.parse(raw.slice(i, nameEnd));
+    const from = skip(skip(nameEnd) + 1);
+    if (colon === null) colon = raw.slice(nameEnd, from);
+    let depth = 0;
+    let j = from;
+    for (; j < raw.length; j++) {
+      const ch = raw[j];
+      if (ch === '"') j = stringEnd(raw, j) - 1;
+      else if (ch === '{' || ch === '[') depth++;
+      else if (depth === 0 && (ch === ',' || ch === '}')) break;
+      else if (ch === '}' || ch === ']') depth--;
+    }
+    end = from + raw.slice(from, j).trimEnd().length;
+    if (name === key) span = [from, end]; // of a key written twice the last one counts, as in JSON.parse
+    if (raw[j] === '}') break;
+    i = skip(j + 1);
+  }
+  const text = JSON.stringify(value);
+  if (span) return raw.slice(0, span[0]) + text + raw.slice(span[1]);
+  return raw.slice(0, end) + ',' + before + JSON.stringify(key) + colon + text + raw.slice(end);
+}
+
 function backupSettings(ctx, raw) {
   const bdir = path.join(ctx.configDir, 'backups');
   const ts = String(typeof ctx.now === 'function' ? ctx.now() : new Date().toISOString()).replace(/[:.]/g, '-');
@@ -266,12 +310,14 @@ function fix(ctx, opts) {
   }
   if (raw !== null) out.backup = backupSettings(ctx, raw);
   data[SETTING] = FIX_DAYS;
+  const edited = raw === null ? null : setTopLevel(raw, SETTING, FIX_DAYS);
   const indent = raw === null ? '  ' : detectIndent(raw);
   let text = JSON.stringify(data, null, indent === '' ? undefined : indent);
   const crlf = raw !== null && raw.indexOf('\r\n') !== -1;
   if (crlf) text = text.replace(/\n/g, '\r\n');
   if (raw === null || /\n$/.test(raw)) text += crlf ? '\r\n' : '\n';
-  atomicWrite(target, text, mode);
+  // The re-written text is only for a file with no layout to keep (missing, or `{}`).
+  atomicWrite(target, edited === null ? text : edited, mode);
 
   // Read it back: the file must parse and carry the new value.
   const back = readSettings(file);

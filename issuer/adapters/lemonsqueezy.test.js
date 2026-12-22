@@ -109,6 +109,14 @@ test('parseEvent: subscription_created -> purchase (variant on attributes)', fun
   assert.strictEqual(ev.orderId, 'sub_1');
 });
 
+test('parseEvent: a subscription_created that names its order is no second sale', function () {
+  const body = JSON.stringify({
+    meta: { event_name: 'subscription_created' },
+    data: { id: 'sub_1', attributes: { user_email: 's@x.com', variant_id: 777, order_id: 12345 } },
+  });
+  assert.strictEqual(ls.parseEvent(Buffer.from(body)).type, 'other');
+});
+
 test('parseEvent: refund -> refund', function () {
   const body = JSON.stringify({
     meta: { event_name: 'refund' },

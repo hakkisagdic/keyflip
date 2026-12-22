@@ -23,6 +23,7 @@ import * as backuprotate from './backuprotate.js';
 const KEEP = 3;
 const SURFACES = ['app', 'cli', 'browser'];
 const SESSION_MARKERS = ['sessionKey'];
+const UNCONFIRMED = 'unconfirmed.txt';
 
 function safeSegment(s) {
   return String(s == null ? '' : s).replace(/[^A-Za-z0-9._-]/g, '_') || '_';
@@ -188,7 +189,12 @@ function list(ctx, account, surface) {
 // 2026-12-01, or a longer stamp prefix). `from` is matched on the normalised stamp form.
 function pick(ctx, account, surface, from) {
   const all = list(ctx, account, surface);
-  if (!from) return all[0] || null;
+  if (!from)
+    return (
+      all.find(function (b) {
+        return b.files.indexOf(UNCONFIRMED) === -1;
+      }) || null
+    );
   const want = stampOf(String(from));
   for (let i = 0; i < all.length; i++) if (all[i].stamp.indexOf(want) === 0) return all[i];
   return null;
@@ -220,9 +226,12 @@ function backupBrowser(ctx, account, browserId) {
   return backup(ctx, account, 'browser', files);
 }
 
-function backupCli(ctx, account, blob) {
+// opts.unconfirmed: it is not known whose login this is; such a set is restored only when --from names it.
+function backupCli(ctx, account, blob, opts) {
   if (!blob) return null;
-  return backup(ctx, account, 'cli', { 'cli.json': blob });
+  const files = { 'cli.json': blob };
+  if (opts && opts.unconfirmed) files[UNCONFIRMED] = 'It is not known that this login belongs to the account.\n';
+  return backup(ctx, account, 'cli', files);
 }
 
 // Save a CLI credential under rule 1 + 2: refuse a downgrade, back up a different previous blob,
@@ -318,10 +327,12 @@ function restore(ctx, account, surface, opts) {
       surface: surface,
       stamp: b.stamp,
       files: 1,
-      warning: expired
-        ? 'its access token has expired and its refresh token may have been rotated since; check: keyflip verify ' +
-          account
-        : null,
+      warning: b.files.includes(UNCONFIRMED)
+        ? 'it was not known that this login belongs to the account; check: keyflip verify ' + account
+        : expired
+          ? 'its access token has expired and its refresh token may have been rotated since; check: keyflip verify ' +
+            account
+          : null,
     };
   }
   // browser: one .sql per browser id in the set

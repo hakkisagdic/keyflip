@@ -568,9 +568,29 @@ function antigravityRows(ctx, deps, nowMs) {
     ];
   const m = metricsOf(ctx, deps);
   return caps.map(function (c) {
+    const lr = metricRefresh(m, 'antigravity/' + c.slug);
+    // A saved login that gave no agy reading after a switch: the loops hold it back, a person signs in again.
+    // The row shows only while the hold lasts (24 h, or until captured again).
+    let lf = null;
+    try {
+      lf = deps.antigravityLoginFailed ? deps.antigravityLoginFailed(ctx, c.slug, nowMs) : null;
+    } catch (e) {
+      lf = null;
+    }
+    if (lf)
+      return row('antigravity', c.slug, 'cli', {
+        kind: 'oauth',
+        status: 'needs-human',
+        renewal: 'human',
+        lastRefresh: lr,
+        reason:
+          'its saved login gave no agy reading after a switch at ' +
+          lf.at +
+          '; keyflip does not switch to it for 24 hours or until it is captured again',
+        next: 'sign in to Antigravity as ' + c.email + ', then: keyflip antigravity capture ' + c.slug,
+      });
     const tokenPath = path.join(ctx.configDir, 'surfaces', 'antigravity', c.slug, 'token.json');
     const t = readJson(tokenPath);
-    const lr = metricRefresh(m, 'antigravity/' + c.slug);
     if (!t)
       return row('antigravity', c.slug, 'cli', {
         kind: 'oauth',
@@ -730,8 +750,7 @@ async function copilotRows(ctx, deps) {
       }),
     ];
   /** @type {any} */
-  const tu =
-    deps.toolUsage !== undefined ? deps.toolUsage || {} : ctx && ctx.configDir ? toolusage.readCache(ctx) : {};
+  const tu = deps.toolUsage !== undefined ? deps.toolUsage || {} : ctx && ctx.configDir ? toolusage.readCache(ctx) : {};
   const cached = tu && tu.copilot && typeof tu.copilot === 'object' ? tu.copilot : null;
   const copilotDeps = Object.assign({}, deps, { home: home });
   const hasConfig = toolusage.copilotConfigPresent(ctx, copilotDeps);
@@ -895,6 +914,9 @@ async function defaultDeps(ctx, opts) {
   };
   d.antigravityCaptures = function (c) {
     return antigravity.listCaptures(c);
+  };
+  d.antigravityLoginFailed = function (c, slug, ms) {
+    return antigravity.loginFailed(c, slug, ms);
   };
   d.codexCaptures = function (c) {
     return codex.listCaptures(c);
@@ -1060,6 +1082,8 @@ function noteRenewal(ctx, key, result, error) {
 
 // ---- renewals (the daemon, every 15 minutes) -----------------------------------------------------
 
+const UNANSWERED_PAUSE = 4 * HOUR; // nobody answered the Keychain dialog: do not raise it on every pass
+
 const CLI_LEDGER = { refreshed: 1, dead: 1, transient: 1, 'persist-failed': 1, 'refresh-failed': 1 };
 
 // Re-save the desktop app's own login into the profile it belongs to, the way a switch's "kept
@@ -1087,6 +1111,8 @@ async function recaptureApp(ctx, deps) {
   if (st.appJarSeenMtime && st.appJarSeenMtime >= jarMtime) return { result: 'unchanged' };
   if (st.appRecaptureBlockedUntil && Date.parse(st.appRecaptureBlockedUntil) > nowMs)
     return { result: 'skipped', reason: 'keychain refused earlier' };
+  if (st.appRecaptureAskAfter && Date.parse(st.appRecaptureAskAfter) > nowMs)
+    return { result: 'skipped', reason: 'keychain did not answer earlier' };
   function saveState(patch) {
     const cur = readJson(healthPath(ctx)) || {};
     try {
@@ -1096,27 +1122,46 @@ async function recaptureApp(ctx, deps) {
     }
   }
   // The app key is read ONCE here with a timeout (an unanswered Keychain dialog must not freeze the
-  // daemon), and a refusal or timeout stops further tries for a day.
+  // daemon), and a refusal stops further tries for a day. A read that timed out is no verdict, but each one
+  // puts a dialog on the screen, so the next try waits a few hours. One skipped because the Keychain is stuck
+  // showed nothing: the next pass asks.
   let probeCtx = ctx;
   if (ctx.platform === 'darwin' && !Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')) {
+    const canReadKeychain =
+      typeof deps.readSafeStorage === 'function' ||
+      deps.allowKeychainPrompt === true ||
+      (ctx && ctx.allowKeychainPrompt === true) ||
+      process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+    if (!canReadKeychain) {
+      return { result: 'skipped', reason: 'keychain-prompt-avoided' };
+    }
     const readKey =
       deps.readSafeStorage ||
       async function () {
-        const ex = await import('./exec.js');
-        const r = ex.run(
+        const run = deps.run || (await import('./exec.js')).run;
+        const r = run(
           '/usr/bin/security',
           ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'],
           undefined,
           { timeoutMs: 10000 },
         );
+        if (r && (r.timedOut || r.skipped)) noAnswer = true;
+        if (r && r.timedOut && !r.skipped) dialogLeft = true;
         return r && r.code === 0 ? String(r.stdout || '').replace(/\r?\n$/, '') : null;
       };
+    let noAnswer = false;
+    let dialogLeft = false;
     let pw = null;
     try {
       pw = await readKey();
     } catch (e) {
       pw = null;
     }
+    if (!pw && noAnswer) {
+      if (dialogLeft) saveState({ appRecaptureAskAfter: new Date(nowMs + UNANSWERED_PAUSE).toISOString() });
+      return { result: 'skipped', reason: 'keychain-no-answer' };
+    }
+    if (st.appRecaptureAskAfter) saveState({ appRecaptureAskAfter: null }); // answered, one way or the other
     if (!pw) {
       saveState({ appRecaptureBlockedUntil: new Date(nowMs + DAY).toISOString() });
       return { result: 'skipped', reason: 'keychain-locked' };
@@ -1135,9 +1180,9 @@ async function recaptureApp(ctx, deps) {
   }
   saveState({ appJarSeenMtime: jarMtime });
   if (!det || det.reason || !det.org) return { result: 'skipped', reason: (det && det.reason) || 'unidentified' };
-  // The same rule a switch uses: a confirmed email decides; several profiles on one org (a Team
-  // plan) or another email on it is not a person whose capture may be written.
-  const name = appauth.profileForOrg(ctx, det.org, det.email);
+  // The same rule a switch uses: the login itself says whose it is; one that fits several profiles of an
+  // organization (a Team plan) or none is not written anywhere.
+  const name = appauth.ownerOfLogin(ctx, det);
   if (!name)
     return { result: 'skipped', reason: name === '' ? 'no saved profile for this login' : 'ambiguous profile' };
   const cap = appauth.profileCookiesPath(ctx, name);

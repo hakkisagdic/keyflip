@@ -99,6 +99,15 @@ SCHEMA['autoswitch.desktopTurnWaitSeconds'] = {
     'How long the desktop agent waits at a busy turn edge before quitting Claude Desktop, ' +
     'for a switch autoswitch started (desktop.turnWaitSeconds stays the bound for manual switches).',
 };
+SCHEMA['autoswitch.warmCacheWaitSeconds'] = {
+  type: 'int',
+  default: 0,
+  min: 0,
+  max: 1800,
+  help:
+    'How long an automatic CLI switch may wait for a running turn on a warm prompt cache to end (0 = switch at once). ' +
+    'An account at 100% never waits.',
+};
 SCHEMA['autoswitch.tickMaxSeconds'] = {
   type: 'int',
   default: 240,
@@ -111,6 +120,13 @@ SCHEMA['autoswitch.unknownTarget'] = {
   values: ['never', 'guarded'],
   default: 'never',
   help: 'When an account at 100% has no readable target, whether an account with unknown (?) usage may be used: never (stay and notify) or guarded (sole candidate not at 100% in last 5h, no ping-pong).',
+};
+SCHEMA['kiro.holdFile'] = {
+  type: 'string',
+  default: '',
+  help:
+    'Path of a file that stops every Kiro login read while it exists (empty: none). Another program or a person ' +
+    'creates it when the Kiro sign-in needs attention; keyflip never creates or removes it.',
 };
 // P5: Claude Desktop restarts to pick up a new account/gateway — only while it is idle.
 SCHEMA['desktop.autoRestart'] = {
@@ -427,6 +443,12 @@ SCHEMA['conv.sourceBudget'] = {
   max: 10000000,
   help: 'Maximum conversation sources kept per discovery pass (0 = no cap).',
 };
+SCHEMA['conv.extraOpencodeDbs'] = {
+  type: 'stringArray',
+  pathOnly: true,
+  default: [],
+  help: 'opencode databases outside the known folders, to index as well: absolute paths (a file, or the folder that holds opencode.db), separated by commas or as a JSON array.',
+};
 SCHEMA['conv.maxLoadFactor'] = {
   type: 'float',
   default: 0,
@@ -731,8 +753,8 @@ SCHEMA['agent.summaryHour'] = {
 };
 SCHEMA['daemon.parts'] = {
   type: 'string',
-  default: 'refresh,refresh-due,runner,agent,usage,claude-usage,limit-watch',
-  help: 'The parts keyflipd (dev.keyflip.daemon) runs: refresh, refresh-due, runner, agent, usage, limit-watch, conv-index. limit-watch only acts while pace.switchOnLimit is on. conv-index is added at `keyflip daemon start` when its own job was installed.',
+  default: 'refresh,refresh-due,runner,agent,usage,claude-usage,limit-watch,compute',
+  help: 'The parts keyflipd (dev.keyflip.daemon) runs: refresh, refresh-due, runner, agent, usage, limit-watch, compute, conv-index. compute (macOS only) samples the GPU once a minute. limit-watch only acts while pace.switchOnLimit is on. conv-index is added at `keyflip daemon start` when its own job was installed.',
 };
 SCHEMA['runner.processType'] = {
   type: 'enum',
@@ -804,6 +826,20 @@ SCHEMA['runner.orphanGraceMin'] = {
   min: 1,
   max: 240,
   help: 'Grace minutes after an owner-gone job is noticed idle before the runner stops its process group if no activity returns.',
+};
+SCHEMA['runner.slowPassSec'] = {
+  type: 'float',
+  default: 30,
+  min: 0,
+  max: 3600,
+  help: "A runner idle or flag pass longer than this many seconds is written to the ledger as runner.slow, at most once in 10 minutes (0 = never). Takes effect on the runner's next stats write, within a minute.",
+};
+SCHEMA['runner.slowLoopMs'] = {
+  type: 'int',
+  default: 2000,
+  min: 0,
+  max: 600000,
+  help: "A runner event loop that fires a timer more than this many milliseconds late is written to the ledger as runner.slow, at most once in 10 minutes (0 = never). Takes effect on the runner's next stats write, within a minute.",
 };
 SCHEMA['daemon.usageMinutes'] = {
   type: 'int',
@@ -909,6 +945,53 @@ SCHEMA['proxy.tierFilter'] = {
   default: true,
   help: 'Skip accounts whose plan cannot serve the requested model (e.g. a Free plan for an Opus request). Unknown tiers never block.',
 };
+SCHEMA['proxy.guard'] = {
+  type: 'enum',
+  values: ['off', 'report', 'mask', 'block'],
+  default: 'off',
+  help: 'What the failover proxy does with personal data and secrets in a request body before it leaves this machine: off, report (record labels and counts only), mask (replace each with [REDACTED:<label>]) or block (refuse the request). Images and files are not inspected.',
+};
+SCHEMA['proxy.guardCategories'] = {
+  type: 'string',
+  default: 'secret,email,phone,tckn,creditCard,iban',
+  help: 'Comma-separated PII categories proxy.guard looks for (also known: passport, ipv4, ipv6, address). Patterns in pii-patterns.json always apply.',
+};
+SCHEMA['proxy.requireVirtualKey'] = {
+  type: 'bool',
+  default: false,
+  help: 'Refuse every proxy request that carries no virtual key (`keyflip budget key create`), so a spend cap cannot be skipped by leaving the key out.',
+};
+SCHEMA['proxy.usdTryRate'] = {
+  type: 'float',
+  default: 0,
+  min: 0,
+  max: 1000000,
+  help: 'Your own exchange rate, TRY for 1 USD, for TRY spend caps and amounts of the proxy (0 = not set; keyflip never fetches a rate).',
+};
+SCHEMA['proxy.translate'] = {
+  type: 'bool',
+  default: false,
+  help: 'Let the proxy translate between OpenAI chat/completions or responses and Anthropic messages, in both directions, when the client and the active provider speak different ones. API-key and local providers only.',
+};
+SCHEMA['proxy.cache'] = {
+  type: 'bool',
+  default: false,
+  help: 'Let the proxy answer a repeated request from <configDir>/cache instead of asking the provider again. Only the same request matches (key order, line endings and outer blanks aside). API-key and local providers only; answers that hold personal data or a secret are never stored.',
+};
+SCHEMA['proxy.cacheTtlSeconds'] = {
+  type: 'int',
+  default: 86400,
+  min: 1,
+  max: 2592000,
+  help: 'How long a stored answer may be used, in seconds; older ones are deleted.',
+};
+SCHEMA['proxy.cacheMaxMegabytes'] = {
+  type: 'int',
+  default: 50,
+  min: 1,
+  max: 10000,
+  help: 'Most disk space the stored answers may take, in megabytes; the oldest go first (at most 500 answers in any case).',
+};
 SCHEMA['cost.pricesSha256'] = {
   type: 'string',
   default: '',
@@ -993,6 +1076,25 @@ SCHEMA['pools.kaggleCommand'] = {
   default: [],
   help: 'argv that prints the weekly Kaggle GPU/TPU quota as one JSON line (ship: ["python3", "<keyflip>/scripts/kaggle-quota.py"]); empty = no Kaggle rows in `keyflip pools`.',
 };
+SCHEMA['pools.colabCommand'] = {
+  type: 'stringArray',
+  default: [],
+  help: 'argv that prints one JSON line per Google account with its Colab units ({"account","unitsLeft","unitsUsed","expiresAt"} or {"account","error"}); empty = only readings entered with `keyflip pools record --source colab`.',
+};
+SCHEMA['pools.localIdlePct'] = {
+  type: 'float',
+  default: 10,
+  min: 0,
+  max: 100,
+  help: "This Mac's GPU or Neural Engine counts as idle when it was busy less than this percent on average (default 10).",
+};
+SCHEMA['pools.localIdleMinutes'] = {
+  type: 'int',
+  default: 15,
+  min: 3,
+  max: 120,
+  help: 'Minutes the average behind pools.localIdlePct covers (default 15).',
+};
 SCHEMA['pools.paceMinElapsed'] = {
   type: 'float',
   default: 0.25,
@@ -1011,6 +1113,16 @@ SCHEMA['pools.parkPatterns'] = {
   type: 'patternMap',
   default: {},
   help: 'Extra limit patterns per pool source (pools.parkPatterns.<source>, JSON string array) that trigger `keyflip pools park --detect`: a bare number such as "429" matches only as a status token of its own (not inside 14290, an id, a path or a timestamp); any other text is a case-insensitive literal substring. Timeouts, connection errors and 502/503/504 never count as a limit, whatever the patterns say.',
+};
+SCHEMA['pools.kiroOrder'] = {
+  type: 'string',
+  default: '',
+  help: 'Order in which `keyflip pools pick kiro` tries the Kiro API key accounts after the kiro-cli login: names separated by commas (empty, and the names left out: by name).',
+};
+SCHEMA['pools.allocations'] = {
+  type: 'textMap',
+  default: {},
+  help: 'What each quota account is for, as a JSON object {"<source>" or "<source>:<account>": "text"}: `keyflip pools` shows the text on every row of the account, and an account named here that no reader knows gets a row saying so.',
 };
 SCHEMA['pools.reuseSeconds'] = {
   type: 'int',
@@ -1114,6 +1226,58 @@ function coercePatternMap(raw) {
   return out;
 }
 
+// A text per pool account: {"<source>" or "<source>:<account>": "text"}. Same key shape as a pool key without its model.
+const TEXT_MAP_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,31}(?::[^\s:]{1,80})?$/;
+const MAX_TEXT_MAP = 100;
+const MAX_TEXT_MAP_VALUE = 200;
+
+function textMapProblem(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return 'expected a JSON object mapping accounts to texts';
+  const keys = Object.keys(obj);
+  if (keys.length > MAX_TEXT_MAP) return 'too many accounts (max ' + MAX_TEXT_MAP + ')';
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const v = obj[k];
+    if (!TEXT_MAP_KEY_RE.test(k) || CTRL.test(k) || k.split(':').some((part) => PROTO_KEYS.indexOf(part) !== -1))
+      return "invalid pool account: '" + k + "' (expected <source> or <source>:<account>)";
+    if (typeof v !== 'string' || !v.trim()) return 'every account needs a non-empty text';
+    if (v.length > MAX_TEXT_MAP_VALUE) return 'text too long (max ' + MAX_TEXT_MAP_VALUE + ' chars)';
+    if (CTRL.test(v)) return 'value contains control characters';
+  }
+  return null;
+}
+
+function coerceTextMap(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      obj = null;
+    }
+  }
+  const problem = textMapProblem(obj);
+  if (problem) throw new Error(problem);
+  return cloneTextMap(obj);
+}
+
+function cloneTextMap(obj) {
+  const out = {};
+  Object.keys(obj)
+    .sort()
+    .forEach(function (k) {
+      out[k] = obj[k];
+    });
+  return out;
+}
+
+// A stored or default value handed out: a map is copied, so nobody changes the schema's default through it.
+function cloneValue(schema, value) {
+  if (schema.type === 'patternMap') return clonePatternMap(value);
+  if (schema.type === 'textMap') return cloneTextMap(value);
+  return value;
+}
+
 function configPath(ctx) {
   return path.join(ctx.configDir, NAME + '.json');
 }
@@ -1134,8 +1298,9 @@ function schemaFor(key) {
 // throw a human message. This is the single validation gate every write passes.
 function coerce(schema, raw) {
   if (raw === null || raw === undefined) throw new Error('a value is required');
-  if (schema.type === 'stringArray') return coerceStringArray(raw);
+  if (schema.type === 'stringArray') return schema.pathOnly ? coercePathList(raw) : coerceStringArray(raw);
   if (schema.type === 'patternMap') return coercePatternMap(raw);
+  if (schema.type === 'textMap') return coerceTextMap(raw);
   const s = String(raw);
   if (schema.type === 'bool') {
     const t = s.trim().toLowerCase();
@@ -1179,6 +1344,20 @@ function coerce(schema, raw) {
   return s;
 }
 
+// A list of paths: a JSON array, or plain text with commas between the paths. Every entry must be absolute.
+function coercePathList(raw) {
+  const plain = typeof raw === 'string' && raw.trim()[0] !== '[';
+  const list = plain
+    ? raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : raw;
+  const out = coerceStringArray(list);
+  if (!out.every(isPathShaped)) throw new Error('expected absolute paths (/… or ~/…); nothing was stored');
+  return Array.from(new Set(out));
+}
+
 // The closed set of path shapes a pathOnly key accepts (the same rule as src/keyfile.js).
 function isPathShaped(s) {
   return s === '~' || s.indexOf('~/') === 0 || path.isAbsolute(s);
@@ -1204,7 +1383,9 @@ function isValidStored(schema, value) {
     return true;
   }
   if (schema.type === 'enum') return typeof value === 'string' && (schema.values || []).indexOf(value) !== -1;
-  if (schema.type === 'stringArray') return validateStringArray(value);
+  if (schema.type === 'stringArray')
+    return validateStringArray(value) && (!schema.pathOnly || value.every(isPathShaped));
+  if (schema.type === 'textMap') return textMapProblem(value) === null;
   if (schema.type === 'patternMap') {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     return Object.keys(value).every(function (k) {
@@ -1223,7 +1404,7 @@ function normalize(parsed) {
   Object.keys(parsed).forEach(function (key) {
     if (Object.prototype.hasOwnProperty.call(SCHEMA, key)) {
       if (isValidStored(SCHEMA[key], parsed[key])) {
-        out[key] = SCHEMA[key].type === 'patternMap' ? clonePatternMap(parsed[key]) : parsed[key];
+        out[key] = cloneValue(SCHEMA[key], parsed[key]);
       }
       return;
     }
@@ -1275,10 +1456,7 @@ function get(ctx, key) {
   }
   const schema = schemaFor(key);
   const map = readAll(ctx);
-  if (schema.type === 'patternMap') {
-    return Object.prototype.hasOwnProperty.call(map, key) ? clonePatternMap(map[key]) : clonePatternMap(schema.default);
-  }
-  return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : schema.default;
+  return cloneValue(schema, Object.prototype.hasOwnProperty.call(map, key) ? map[key] : schema.default);
 }
 
 // getAll(ctx) -> the merged EFFECTIVE map: every known key with its stored value
@@ -1288,13 +1466,7 @@ function getAll(ctx) {
   const out = Object.create(null);
   Object.keys(SCHEMA).forEach(function (key) {
     const s = SCHEMA[key];
-    if (s.type === 'patternMap') {
-      out[key] = Object.prototype.hasOwnProperty.call(map, key)
-        ? clonePatternMap(map[key])
-        : clonePatternMap(s.default);
-    } else {
-      out[key] = Object.prototype.hasOwnProperty.call(map, key) ? map[key] : s.default;
-    }
+    out[key] = cloneValue(s, Object.prototype.hasOwnProperty.call(map, key) ? map[key] : s.default);
   });
   return out;
 }
@@ -1315,9 +1487,9 @@ function set(ctx, key, rawValue) {
   const schema = schemaFor(key);
   const value = coerce(schema, rawValue);
   const map = loadForWrite(ctx); // throws (no write) if the file is corrupt
-  map[key] = schema.type === 'patternMap' ? clonePatternMap(value) : value;
+  map[key] = cloneValue(schema, value);
   save(ctx, map);
-  return schema.type === 'patternMap' ? clonePatternMap(value) : value;
+  return cloneValue(schema, value);
 }
 
 // unset(ctx, key) -> remove the override so the key reverts to its default.
@@ -1355,7 +1527,7 @@ function describe() {
     const s = SCHEMA[key];
     const d = {
       type: s.type,
-      default: s.type === 'patternMap' ? clonePatternMap(s.default) : s.default,
+      default: cloneValue(s, s.default),
       help: s.help,
     };
     if (typeof s.min === 'number') d.min = s.min;

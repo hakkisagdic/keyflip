@@ -753,7 +753,10 @@ test('conversations.load and makeConv set capped: true when stopped by maxTextBy
   try {
     const file = writeClaude(ctx, 'capped-text', [
       { type: 'user', message: { role: 'user', content: 'First message over fifty bytes of text content here.' } },
-      { type: 'assistant', message: { role: 'assistant', content: 'Second message over fifty bytes of text content here.' } },
+      {
+        type: 'assistant',
+        message: { role: 'assistant', content: 'Second message over fifty bytes of text content here.' },
+      },
       { type: 'user', message: { role: 'user', content: 'Third message that must be cut by the text cap.' } },
     ]);
     const src = conversations.discover(ctx, { apps: ['claude'], foreign: false })[0];
@@ -817,7 +820,10 @@ test('FAB-3522: conv.sourceBudget 0 keeps all 60 sources; 50 caps with per-app f
     assert.strictEqual(capped.length, 50);
     assert.strictEqual(capped.totalCandidates, 60);
     assert.strictEqual(capped.truncated, 10);
-    assert.ok(capped.some((s) => s.app === 'kiro'), 'per-app fairness reserves slots for kiro');
+    assert.ok(
+      capped.some((s) => s.app === 'kiro'),
+      'per-app fairness reserves slots for kiro',
+    );
     assert.ok(capped.some((s) => s.app === 'claude'));
   } finally {
     fs.rmSync(ctx.home, { recursive: true, force: true });

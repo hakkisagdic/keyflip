@@ -16,6 +16,7 @@ import * as ls from '../src/limitswitch.js';
 import * as ledger from '../src/ledger.js';
 import * as toolswitch from '../src/toolswitch.js';
 import * as agy from '../src/antigravity.js';
+import * as codex from '../src/codex.js';
 import * as qoder from '../src/qoder.js';
 import * as quotatable from '../src/quotatable.js';
 
@@ -313,6 +314,84 @@ test('Codex: when every other account is resting too, nothing moves; dry-run pla
   });
   assert.strictEqual(again[0].state, 'no-target');
   assert.deepStrictEqual(codex2.calls, []);
+});
+
+test('Codex real adapter: toolswitch awaits async switchTo on refresh success and surfaces refusal with rollback', async (t) => {
+  const ctx = makeCtx({ platform: 'darwin' });
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  ctx.codexHome = path.join(ctx.home, '.codex');
+  fs.mkdirSync(ctx.codexHome, { recursive: true });
+  const b64url = (o) =>
+    Buffer.from(JSON.stringify(o)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const makeAuth = (email, refresh) => {
+    const exp = Math.floor(Date.now() / 1000) + 5 * 86400;
+    const id = ['e30', b64url({ email, exp }), 'sig'].join('.');
+    const access = ['e30', b64url({ exp }), 'sig'].join('.');
+    return {
+      auth_mode: 'chatgpt',
+      OPENAI_API_KEY: null,
+      tokens: { id_token: id, access_token: access, refresh_token: refresh, account_id: 'acct-' + email.split('@')[0] },
+      last_refresh: '2026-01-01T00:00:00.000Z',
+    };
+  };
+  const writeLiveAuth = (a) => fs.writeFileSync(codex.authPath(ctx), JSON.stringify(a, null, 2), { mode: 0o600 });
+
+  writeLiveAuth(makeAuth('c1@example.com', 'FAKE-REFRESH-TS-C1'));
+  codex.capture(ctx, { name: 'c1' });
+  writeLiveAuth(makeAuth('c2@example.com', 'FAKE-REFRESH-TS-C2'));
+  codex.capture(ctx, { name: 'c2' });
+  writeLiveAuth(makeAuth('c1@example.com', 'FAKE-REFRESH-TS-C1'));
+
+  // 1. Refused refresh on target c2 -> toolswitch reports error and live file stays c1 byte-for-byte
+  const c1Raw = fs.readFileSync(codex.authPath(ctx));
+  const failOut = await toolswitch.tick(ctx, {
+    tools: ['codex'],
+    rows: [row('codex', 100)],
+    codex: {
+      running: [],
+      fetch: async () => ({
+        ok: false,
+        status: 401,
+        json: async () => ({ error: 'invalid_grant', error_description: 'revoked' }),
+      }),
+    },
+  });
+  assert.strictEqual(failOut[0].state, 'error');
+  assert.match(failOut[0].reason, /new sign-in/i);
+  assert.strictEqual(Buffer.compare(fs.readFileSync(codex.authPath(ctx)), c1Raw), 0);
+
+  // the refused login is no target any more: no write and no request on the next ticks, until it is captured again
+  let asked = 0;
+  const nextOut = await toolswitch.tick(ctx, {
+    tools: ['codex'],
+    rows: [row('codex', 100)],
+    codex: { running: [], fetch: async () => (asked++, { ok: false, status: 401, json: async () => ({}) }) },
+  });
+  assert.deepStrictEqual([nextOut[0].state, asked], ['no-target', 0]);
+  assert.match(nextOut[0].reason, /new sign-in/);
+  writeLiveAuth(makeAuth('c2@example.com', 'FAKE-REFRESH-TS-C2-SIGNED-IN'));
+  codex.capture(ctx, { name: 'c2' });
+  writeLiveAuth(makeAuth('c1@example.com', 'FAKE-REFRESH-TS-C1'));
+
+  // 2. Refresh succeeds -> toolswitch awaits switchTo and writes rotated token to live and capture
+  const nextAccess = ['e30', b64url({ exp: Math.floor(Date.now() / 1000) + 10 * 86400 }), 'sig'].join('.');
+  const okOut = await toolswitch.tick(ctx, {
+    tools: ['codex'],
+    rows: [row('codex', 100)],
+    codex: {
+      running: [],
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ access_token: nextAccess, refresh_token: 'FAKE-REFRESH-TS-C2-NEW' }),
+      }),
+    },
+  });
+  assert.deepStrictEqual([okOut[0].state, okOut[0].from, okOut[0].to], ['switched', 'c1', 'c2']);
+  assert.strictEqual(
+    JSON.parse(fs.readFileSync(codex.authPath(ctx), 'utf8')).tokens.refresh_token,
+    'FAKE-REFRESH-TS-C2-NEW',
+  );
 });
 
 // ---- FAB-2262: Antigravity (agy) and the Qoder slot ----

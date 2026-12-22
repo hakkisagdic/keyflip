@@ -23,6 +23,9 @@ const RESERVED_FILES = [
   'proxy',
   'proxy-routes',
   'mcp-registry',
+  'mcp-sets',
+  'search-summary', // beside a vector store, never an account
+  'keyflip-ext', // inside a saved browser folder
   'links',
   'installed-skills',
   'session-accounts',
@@ -33,6 +36,7 @@ const RESERVED_FILES = [
   'fleet-known',
   'groups',
   'budget',
+  'virtual-keys',
   'notify',
   'jobs',
   'teampool',
@@ -88,6 +92,8 @@ const RESERVED_FILES = [
   'desktop-resume',
   // the Keyflip.app notification permission state (notify.js)
   'notify-app-state',
+  // when the Kiro login may be read again (kiro.js)
+  'kiro-read',
 ];
 
 const TOMBSTONES_FILE = '.tombstones.json';

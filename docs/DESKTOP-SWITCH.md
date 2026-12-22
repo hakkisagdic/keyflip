@@ -27,6 +27,19 @@ keyflip config set desktop.agent true
 
 `keyflip <account> --only app [--restart]` records a pending switch (`source: desktop-manual`, never retargeted to the CLI account), then runs the flow until it ends or `desktop.turnWaitSeconds` (+ 2 min) is used up. It ignores the minimum switch interval (an explicit request is not an oscillation) and `desktop.autoRestart` (that setting is for restarts nobody asked for). If Claude is running, it asks first unless `--restart` is given. A switch that cannot finish says why, leaves the request pending and the login files untouched; see `keyflip agent status`.
 
+The login the switch replaces is saved into its own profile first, so its account must be confirmed by a full read of the app's token:
+
+| Read of the current login | Started by hand (`--only app`) | Background (autoswitch, a recorded `keyflip_switch`) |
+| --- | --- | --- |
+| full | saved, then switched | saved, then switched |
+| partial, Keychain key not read | asks for the key; with it saved, then switched; without it not switched, the reason is printed | no dialog, not switched; the reason goes to a notification, the log and the ledger |
+| partial for another reason | not switched, the reason is printed | not switched, the reason is shown as above |
+| full, but it fits several saved accounts of one organization | not switched, the reason is printed | not switched, the reason is shown as above |
+
+This is checked before Claude is closed and again at the swap. A refused request is dropped. A signed-out app has no login to save and is switched as usual, with one exception: without the Keychain key the background agent does not restart an open app, because it could not check the result. The same goes for a flow that a closed terminal left waiting (journal result `not-checked`); a flow that already quit Claude is finished.
+
+Without the key the app's own quota cannot be followed either. The autoswitch service then says so once a day in a notification (`desktop-unchecked`) and in its log on every pass, if there are at least two saved desktop logins.
+
 `keyflip_switch` (MCP) decides *already active* **per surface**: the CLI being on the account no longer hides a desktop app that is on another one. With `surface: "app"` (or `all` when the app is known to be elsewhere) it records the pending switch; it never closes the app from inside the call, because the agent that calls it may be running inside Desktop.
 
 Not routed through the agent: the all-surfaces switch (`keyflip <account>` with the CLI also moving) and `--instance`. They use the same quit as below, but not the journal.

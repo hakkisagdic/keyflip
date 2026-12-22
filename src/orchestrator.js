@@ -23,6 +23,8 @@ import * as session from './session.js';
 import { atomicWrite, readJsonForWrite } from './fsutil.js';
 import { run as execRun } from './exec.js';
 import * as _policy from './policy.js';
+import * as _mcprun from './mcprun.js';
+import * as _mcpset from './mcpset.js';
 
 const STATUSES = ['queued', 'running', 'done', 'error'];
 const MAX_JOBS = 500; // bounded list — keep the most recent N jobs
@@ -48,6 +50,7 @@ function normalizeJob(j) {
     createdAt: typeof j.createdAt === 'string' ? j.createdAt : null,
   };
   if (typeof j.group === 'string' && groups.isValidTag(j.group)) out.group = j.group;
+  if (typeof j.mcp === 'string' && j.mcp) out.mcp = j.mcp;
   if (typeof j.account === 'string') out.account = j.account;
   if (typeof j.result === 'string') out.result = j.result;
   if (typeof j.error === 'string') out.error = j.error;
@@ -134,6 +137,10 @@ function enqueue(ctx, spec) {
     createdAt: ctx.now(),
   };
   if (group) job.group = group;
+  if (spec.mcp != null && String(spec.mcp) !== '') {
+    _mcpset.resolve(ctx, String(spec.mcp)); // an unknown set is refused now, not when the job runs
+    job.mcp = String(spec.mcp);
+  }
   const state = readStateForWrite(ctx);
   state.jobs.push(job);
   if (state.jobs.length > MAX_JOBS) state.jobs = state.jobs.slice(state.jobs.length - MAX_JOBS);
@@ -237,7 +244,19 @@ function runAs(ctx, name, prompt, cwd, opts) {
   const se = session.sessionEnv(ctx, dir, opts.env || process.env);
   const bin = ctx.claudeBin || 'claude';
   const input = opts.input != null ? String(opts.input) : '';
-  const res = runner(bin, ['-p', String(prompt)], input, { cwd: cwd, env: se.env, timeoutMs: opts.timeoutMs });
+  let argv = [bin, '-p', String(prompt)];
+  let env = se.env;
+  const mcp = opts.mcp ? _mcprun.start(ctx, opts.mcp, argv, { cli: 'claude', env: env, cwd: cwd }) : null;
+  if (mcp) {
+    argv = mcp.cmd;
+    env = mcp.env;
+  }
+  let res;
+  try {
+    res = runner(bin, argv.slice(1), input, { cwd: cwd, env: env, timeoutMs: opts.timeoutMs });
+  } finally {
+    if (mcp) mcp.done();
+  }
   // If claude rotated the token in-session, persist it back so the profile never goes stale.
   try {
     session.syncBack(ctx, name);
@@ -277,7 +296,7 @@ async function runJob(ctx, job, opts) {
   applyPatch(ctx, job, { status: 'running', account: name }); // persist RUNNING before we spawn
   let res;
   try {
-    res = runAs(ctx, name, job.prompt, job.cwd, opts);
+    res = runAs(ctx, name, job.prompt, job.cwd, Object.assign({}, opts, { mcp: job.mcp }));
   } catch (e) {
     return finish(ctx, job, { status: 'error', account: name, error: (e && e.message) || 'run failed' });
   }
@@ -380,6 +399,10 @@ const mcpTools = [
         prompt: { type: 'string', description: 'The prompt to run headless (claude -p).' },
         cwd: { type: 'string', description: 'Working directory to run in (default: current).' },
         group: { type: 'string', description: 'Only pick an account from this group.' },
+        mcp: {
+          type: 'string',
+          description: 'Name of an MCP set (keyflip mcpreg set): the job sees only those servers.',
+        },
         confirm: mcpConfirm,
       },
       required: ['prompt', 'confirm'],
@@ -392,6 +415,7 @@ const mcpTools = [
         prompt: String(args.prompt),
         cwd: args.cwd ? String(args.cwd) : undefined,
         group: args.group ? String(args.group) : undefined,
+        mcp: args.mcp ? String(args.mcp) : undefined,
       });
       return { enqueued: job };
     },

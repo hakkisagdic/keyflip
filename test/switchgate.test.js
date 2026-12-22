@@ -427,10 +427,20 @@ test('an unreadable process table blocks every critical job, whatever its tool, 
   const ctx = makeCtx();
   const other = fakeJob(ctx, { owner: 'script:deploy', tool: 'script', pid: 7001, pgid: 7001, criticalSelf: true });
   const relaxed = fakeJob(ctx, { owner: 'script:idle', tool: 'script', pid: 7002, pgid: 7002, criticalSelf: false });
-  const blind = { ps: () => { throw new Error('ps failed'); }, alive: () => true, cwdOf: () => null };
+  const blind = {
+    ps: () => {
+      throw new Error('ps failed');
+    },
+    alive: () => true,
+    cwdOf: () => null,
+  };
   const c = switchgate.check(ctx, 'cursor', { proc: blind });
   assert.strictEqual(c.decision, 'wait');
-  assert.deepStrictEqual(c.blocking.map((b) => b.id), [other.id], 'a non-critical job never blocks');
+  assert.deepStrictEqual(
+    c.blocking.map((b) => b.id),
+    [other.id],
+    'a non-critical job never blocks',
+  );
   assert.deepStrictEqual(c.blocking[0].reasons, ['self', 'at-risk-unknown']);
   assert.strictEqual(c.blocking[0].atRisk, false);
   assert.strictEqual(relaxed.state, 'running');
@@ -443,7 +453,9 @@ test('an unreadable job list waits with an explicit unknown blocker instead of r
   fakeJob(ctx, { criticalSelf: true });
   const c = switchgate.check(ctx, 'cursor', {
     atRisk: () => [],
-    jobs: () => { throw new Error('unreadable jobs dir'); },
+    jobs: () => {
+      throw new Error('unreadable jobs dir');
+    },
   });
   assert.strictEqual(c.decision, 'wait');
   assert.strictEqual(c.blocking.length, 1);

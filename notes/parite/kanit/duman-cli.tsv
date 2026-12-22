@@ -1,0 +1,317 @@
+cagri	argumanlar	cikis	sonuc	ms	ev
+H-add	add --help	0	ok	247	bos
+H-setup	setup --help	0	ok	260	bos
+H-onboard	onboard --help	0	ok	262	bos
+H-login	login --help	0	ok	257	bos
+H-logout	logout --help	0	ok	262	bos
+H-list	list --help	0	ok	291	bos
+H-status	status --help	0	ok	310	bos
+H-switch	switch --help	0	ok	265	bos
+H-next	next --help	0	ok	254	bos
+H-remove	remove --help	0	ok	252	bos
+H-browser	browser --help	0	ok	251	bos
+H-kiro	kiro --help	0	ok	235	bos
+H-chatgpt	chatgpt --help	0	ok	245	bos
+H-commandcode	commandcode --help	0	ok	266	bos
+H-qoder	qoder --help	0	ok	256	bos
+H-antigravity	antigravity --help	0	ok	258	bos
+H-grok	grok --help	0	ok	252	bos
+H-qwen	qwen --help	0	ok	264	bos
+H-kimi	kimi --help	0	ok	299	bos
+H-hermes	hermes --help	0	ok	289	bos
+H-droid	droid --help	0	ok	286	bos
+H-amp	amp --help	0	ok	287	bos
+H-kilocode	kilocode --help	0	ok	318	bos
+H-enable	enable --help	0	ok	325	bos
+H-disable	disable --help	0	ok	304	bos
+H-launch-cmd	launch-cmd --help	0	ok	286	bos
+H-instance	instance --help	0	ok	270	bos
+H-claude-profiles	claude-profiles --help	0	ok	308	bos
+H-refresh	refresh --help	0	ok	313	bos
+H-verify	verify --help	0	ok	266	bos
+H-health	health --help	0	ok	263	bos
+H-state	state --help	0	ok	260	bos
+H-pace	pace --help	0	ok	255	bos
+H-renew	renew --help	0	ok	258	bos
+H-restore-capture	restore-capture --help	0	ok	258	bos
+H-handover	handover --help	0	ok	256	bos
+H-sessions	sessions --help	0	ok	300	bos
+H-threads	threads --help	0	ok	400	bos
+H-retention	retention --help	0	ok	411	bos
+H-resume	resume --help	0	ok	329	bos
+H-send	send --help	0	ok	310	bos
+H-cowork	cowork --help	0	ok	301	bos
+H-chat	chat --help	0	ok	264	bos
+H-consolidate	consolidate --help	0	ok	260	bos
+H-dream	dream --help	0	ok	268	bos
+H-recall	recall --help	0	ok	265	bos
+H-conv	conv --help	0	ok	253	bos
+H-foreign	foreign --help	0	ok	256	bos
+H-usage	usage --help	0	ok	253	bos
+H-quota	quota --help	0	ok	258	bos
+H-cost	cost --help	0	ok	237	bos
+H-api	api --help	0	ok	228	bos
+H-codexbar	codexbar --help	0	ok	248	bos
+H-budget	budget --help	0	ok	244	bos
+H-llm	llm --help	0	ok	237	bos
+H-run-job	run-job --help	0	ok	238	bos
+H-jobs	jobs --help	0	ok	229	bos
+H-fanout	fanout --help	0	ok	217	bos
+H-route	route --help	0	ok	216	bos
+H-cache	cache --help	0	ok	220	bos
+H-proxy	proxy --help	0	ok	225	bos
+H-cooldown	cooldown --help	0	ok	264	bos
+H-tier	tier --help	0	ok	245	bos
+H-autoswitch	autoswitch --help	0	ok	230	bos
+H-failover	failover --help	0	ok	219	bos
+H-run	run --help	0	ok	216	bos
+H-pools	pools --help	0	ok	241	bos
+H-limit	limit --help	0	ok	225	bos
+H-daemon	daemon --help	0	ok	250	bos
+H-agent	agent --help	0	ok	336	bos
+H-hook	hook --help	0	ok	495	bos
+H-brain	brain --help	0	ok	468	bos
+H-ledger	ledger --help	0	ok	564	bos
+H-policy	policy --help	0	ok	519	bos
+H-group	group --help	0	ok	461	bos
+H-link	link --help	0	ok	355	bos
+H-share	share --help	0	ok	289	bos
+H-sync	sync --help	0	ok	291	bos
+H-export	export --help	0	ok	276	bos
+H-import	import --help	0	ok	255	bos
+H-migrate	migrate --help	0	ok	242	bos
+H-transfer	transfer --help	0	ok	246	bos
+H-config	config --help	0	ok	293	bos
+H-settings	settings --help	0	ok	321	bos
+H-notify	notify --help	0	ok	289	bos
+H-post	post --help	0	ok	295	bos
+H-vault	vault --help	0	ok	285	bos
+H-mcpreg	mcpreg --help	0	ok	268	bos
+H-shell-init	shell-init --help	0	ok	247	bos
+H-agents	agents --help	0	ok	257	bos
+H-surfaces	surfaces --help	0	ok	290	bos
+H-skill	skill --help	0	ok	266	bos
+H-mcp	mcp --help	0	ok	269	bos
+H-install-skill	install-skill --help	0	ok	274	bos
+H-exceptions	exceptions --help	0	ok	322	bos
+H-context	context --help	0	ok	305	bos
+H-rules	rules --help	0	ok	278	bos
+H-checkpoint	checkpoint --help	0	ok	268	bos
+H-handoff	handoff --help	0	ok	284	bos
+H-memory	memory --help	0	ok	282	bos
+H-fleet	fleet --help	0	ok	300	bos
+H-swarm	swarm --help	0	ok	329	bos
+H-team	team --help	0	ok	270	bos
+H-ui	ui --help	0	ok	251	bos
+H-panel	panel --help	0	ok	274	bos
+H-menubar	menubar --help	0	ok	263	bos
+H-launcher	launcher --help	0	ok	282	bos
+H-statusline	statusline --help	0	ok	268	bos
+H-doctor	doctor --help	0	ok	315	bos
+H-freshness	freshness --help	0	ok	280	bos
+H-scrub-history	scrub-history --help	0	ok	266	bos
+H-secrets	secrets --help	0	ok	264	bos
+H-chains	chains --help	0	ok	285	bos
+H-backup	backup --help	0	ok	268	bos
+H-versioning	versioning --help	0	ok	254	bos
+H-history	history --help	0	ok	242	bos
+H-log	log --help	0	ok	255	bos
+H-undo	undo --help	0	ok	252	bos
+H-restore	restore --help	0	ok	246	bos
+H-license	license --help	0	ok	259	bos
+H-upgrade	upgrade --help	0	ok	252	bos
+H-reset	reset --help	0	ok	270	bos
+H-uninstall	uninstall --help	0	ok	271	bos
+H-version	version --help	0	ok	312	bos
+H-help	help --help	0	ok	318	bos
+H-provider	provider --help	0	ok	279	bos
+H-use	use --help	0	ok	275	bos
+H-gateway	gateway --help	0	ok	283	bos
+H-desktop	desktop --help	0	ok	324	bos
+H-speedtest	speedtest --help	0	ok	853	bos
+H-test	test --help	0	ok	982	bos
+H-import-env	import-env --help	0	ok	953	bos
+R-add	add --dry-run --json	1	ret	2732	bos
+R-list	list --json	0	ok	278	bos
+R-status	status --json	0	ok	276	bos
+R-switch	switch nobody --dry-run --json	1	ret	252	bos
+R-next	next --dry-run	1	ret	1747	bos
+R-remove	remove nobody --force	1	ret	1590	bos
+R-browser	browser status --json	1	ret	305	bos
+R-kiro	kiro status --json	0	ok	740	bos
+R-chatgpt	chatgpt status --json	0	ok	458	bos
+R-commandcode	commandcode status --json	0	ok	277	bos
+R-qoder	qoder status --json	0	ok	511	bos
+R-antigravity	antigravity status --json	0	ok	262	bos
+R-grok	grok status --json	0	ok	281	bos
+R-qwen	qwen status --json	0	ok	257	bos
+R-kimi	kimi status --json	0	ok	272	bos
+R-hermes	hermes status --json	0	ok	276	bos
+R-droid	droid status --json	0	ok	283	bos
+R-amp	amp status --json	0	ok	334	bos
+R-kilocode	kilocode status --json	0	ok	339	bos
+R-enable	enable nobody	1	ret	1669	bos
+R-disable	disable nobody	1	ret	1665	bos
+R-launch-cmd	launch-cmd nobody	0	ok	314	bos
+R-instance	instance list --json	0	ok	296	bos
+R-claude-profiles	claude-profiles list	0	ok	295	bos
+R-refresh	refresh --schedule-status --json	0	ok	286	bos
+R-verify	verify --json	1	ret	273	bos
+R-health	health --json	0	ok	259	bos
+R-state	state --json	0	ok	300	bos
+R-pace	pace --cached --json	0	ok	274	bos
+R-renew	renew --long-lived nobody	1	ret	293	bos
+R-restore-capture	restore-capture nobody --list	0	ok	300	bos
+R-handover	handover nobody	1	ret	273	bos
+R-sessions	sessions --json	0	ok	236	bos
+R-threads	threads --json	0	ok	225	bos
+R-retention	retention --json	0	ok	224	bos
+R-resume	resume 1	1	ret	231	bos
+R-send	send nobody hello	1	ret	214	bos
+R-cowork	cowork --json	0	ok	214	bos
+R-chat	chat --json	1	ret	248	bos
+R-consolidate	consolidate --dry-run	1	ret	237	bos
+R-dream	dream status	0	ok	251	bos
+R-recall	recall migration	0	ok	251	bos
+R-conv	conv status --json	0	ok	238	bos
+R-foreign	foreign --list	0	ok	256	bos
+R-usage	usage --history --json	0	ok	269	bos
+R-quota	quota --json	0	ok	273	bos
+R-cost	cost rates --json	0	ok	237	bos
+R-api	api status --offline --json	0	ok	250	bos
+R-codexbar	codexbar --json	0	ok	235	bos
+R-budget	budget status --json	0	ok	237	bos
+R-llm	llm status --json	0	ok	443	bos
+R-run-job	run-job	1	ret	257	bos
+R-jobs	jobs list --json	0	ok	242	bos
+R-fanout	fanout	1	ret	246	bos
+R-route	route list --json	0	ok	248	bos
+R-cache	cache status --json	0	ok	274	bos
+R-proxy	proxy status --json	0	ok	274	bos
+R-cooldown	cooldown --json	0	ok	243	bos
+R-tier	tier --json	0	ok	225	bos
+R-autoswitch	autoswitch plan --json	0	ok	248	bos
+R-failover	failover status --json	0	ok	248	bos
+R-run	run list --json	0	ok	258	bos
+R-pools	pools --json	0	ok	246	bos
+R-limit	limit status --json	0	ok	228	bos
+R-daemon	daemon status --json	0	ok	516	bos
+R-agent	agent status --json	0	ok	264	bos
+R-hook	hook desktop-notice	0	ok	256	bos
+R-brain	brain	1	ret	254	bos
+R-ledger	ledger query --since 7d --json	0	ok	260	bos
+R-policy	policy list --json	0	ok	219	bos
+R-group	group list --json	0	ok	221	bos
+R-link	links --json	1	ret	225	bos
+R-share	share nobody --no-secrets	1	ret	220	bos
+R-sync	sync	1	ret	242	bos
+R-export	export -	1	ret	228	bos
+R-import	import nofile.json	1	ret	1297	bos
+R-migrate	migrate	2	ret	261	bos
+R-transfer	transfer	1	ret	273	bos
+R-config	config list --json	0	ok	260	bos
+R-settings	settings show --json	0	ok	268	bos
+R-notify	notify status --json	0	ok	254	bos
+R-post	post	1	ret	266	bos
+R-vault	vault status --json	0	ok	262	bos
+R-mcpreg	mcpreg list --json	0	ok	1274	bos
+R-shell-init	shell-init zsh	0	ok	248	bos
+R-agents	agents --json	0	ok	213	bos
+R-surfaces	surfaces --json	0	ok	219	bos
+R-skill	skill list --json	0	ok	218	bos
+R-mcp	mcp --setup	0	ok	226	bos
+R-install-skill	install-skill --dry-run	0	ok	229	bos
+R-exceptions	exceptions --open --json	0	ok	226	bos
+R-context	context status --json	1	ret	244	bos
+R-rules	rules show --json	0	ok	221	bos
+R-checkpoint	checkpoint list --json	0	ok	226	bos
+R-handoff	handoff	0	ok	281	bos
+R-memory	memory --json	0	ok	253	bos
+R-fleet	fleet status --json	1	ret	212	bos
+R-swarm	swarm results --json	1	ret	234	bos
+R-team	team members	1	ret	232	bos
+R-ui	ui	0	ok	271	bos
+R-panel	panel --export snapshot.html --anon	0	ok	282	bos
+R-menubar	menubar	0	ok	238	bos
+R-launcher	launcher alfred --query a	0	ok	222	bos
+R-statusline	statusline	0	ok	218	bos
+R-doctor	doctor --json	0	ok	669	bos
+R-freshness	freshness --json	0	ok	230	bos
+R-scrub-history	scrub-history --json	0	ok	1929	bos
+R-secrets	secrets list --json	0	ok	2060	bos
+R-chains	chains --json	0	ok	213	bos
+R-backup	backup list --json	0	ok	1082	bos
+R-versioning	versioning	0	ok	465	bos
+R-history	history --json	0	ok	342	bos
+R-log	log --tail 5 --json	0	ok	212	bos
+R-undo	undo	0	ok	1318	bos
+R-restore	restore	1	ret	1103	bos
+R-license	license status --json	0	ok	251	bos
+R-version	version --json	0	ok	249	bos
+R-help	help	0	ok	214	bos
+R-provider	provider catalog --json	0	ok	212	bos
+R-use	use nobody	1	ret	1047	bos
+R-gateway	gateway	0	ok	866	bos
+R-desktop	desktop	1	ret	229	bos
+R-speedtest	speedtest nobody	1	ret	239	bos
+R-test	test nobody	1	ret	219	bos
+R-import-env	import-env --dry-run --env	0	ok	1076	bos
+R-setup	setup --help	0	ok	220	bos
+R-onboard	onboard --help	0	ok	211	bos
+R-login	login --help	0	ok	207	bos
+R-logout	logout --help	0	ok	193	bos
+S-add-dry	add --dry-run --json	0	ok	2471	tohumlu
+S-add	add alice	0	ok	1664	tohumlu
+S-add-token	add bob --token - --force	0	ok	1431	tohumlu
+S-list	list --json	0	ok	284	tohumlu
+S-switch	switch alice --dry-run --json	1	ret	292	tohumlu
+S-switch-only	alice --only cli --dry-run	0	ok	1258	tohumlu
+S-next	next --dry-run	0	ok	1359	tohumlu
+S-verify	verify alice --json	0	ok	275	tohumlu
+S-disable	disable bob	0	ok	1538	tohumlu
+S-enable	enable bob	0	ok	1899	tohumlu
+S-launch-cmd	launch-cmd alice	0	ok	322	tohumlu
+S-restore-capture	restore-capture alice --list	0	ok	460	tohumlu
+S-link	link alice	0	ok	336	tohumlu
+S-link-show	link	0	ok	288	tohumlu
+S-share	share alice --no-secrets	0	ok	263	tohumlu
+S-export	export exp.json	0	ok	261	tohumlu
+S-import	import exp.json --force	0	ok	1675	tohumlu
+S-migrate	migrate export mig.bundle --passphrase-file pass.txt	0	ok	739	tohumlu
+S-migrate-manifest	migrate manifest	0	ok	312	tohumlu
+S-sessions	sessions --json	0	ok	300	tohumlu
+S-resume	resume 1	0	ok	300	tohumlu
+S-recall	recall migration	0	ok	284	tohumlu
+S-conv-list	conv list --json	0	ok	324	tohumlu
+S-consolidate	consolidate --dry-run	1	ret	352	tohumlu
+S-threads	threads suggest --json	0	ok	367	tohumlu
+S-context-init	context init	0	ok	561	tohumlu
+S-context	context status --json	0	ok	297	tohumlu
+S-checkpoint	checkpoint create --summary smoke	0	ok	2103	tohumlu
+S-checkpoint-list	checkpoint latest --json	0	ok	360	tohumlu
+S-handoff	handoff --to generic	0	ok	341	tohumlu
+S-fleet-init	fleet init --dir fleetdir --passphrase-file pass.txt	0	ok	298	tohumlu
+S-fleet	fleet status --passphrase-file pass.txt --json	0	ok	277	tohumlu
+S-fleet-keys	fleet keys --passphrase-file pass.txt --json	0	ok	304	tohumlu
+S-swarm	swarm results --passphrase-file pass.txt --json	0	ok	305	tohumlu
+S-team	team members --dir teamdir --pool p1 --passphrase-file pass.txt	1	ret	286	tohumlu
+S-provider-add	provider add ollama --key-file -	0	ok	1435	tohumlu
+S-provider-list	provider list --json	0	ok	309	tohumlu
+S-use	use ollama	0	ok	1408	tohumlu
+S-provider-off	provider off	0	ok	1522	tohumlu
+S-gateway	gateway use ollama	1	ret	1346	tohumlu
+S-gateway-off	gateway off	0	ok	1107	tohumlu
+S-desktop	desktop resume-pending --json	0	ok	250	tohumlu
+S-config-set	config set refresh.leadMinutes 60	0	ok	1214	tohumlu
+S-history	history --json	0	ok	413	tohumlu
+S-restore	restore HEAD	0	ok	2034	tohumlu
+S-undo	undo	0	ok	1457	tohumlu
+S-log	log --tail 5 --json	0	ok	229	tohumlu
+S-ledger	ledger query --since 7d --json	0	ok	251	tohumlu
+S-backup	backup now	0	ok	986	tohumlu
+S-backup-list	backup list --json	0	ok	929	tohumlu
+S-remove	remove bob --force	0	ok	1176	tohumlu
+S-reset-soft	reset --soft --force	0	ok	1116	tohumlu
+S-reset	reset --force	0	ok	691	tohumlu
+HK-ss	pace hook session-start	0	ok	836	tohumlu
+HK-sf	pace hook stop-failure	0	ok	845	tohumlu

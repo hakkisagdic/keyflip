@@ -625,10 +625,10 @@ test('R3-K5: forgetting with a damaged bits file deletes the file, and the id is
   const r = cli(ctx, ['conv', 'forget', id, '--confirm']);
   assert.strictEqual(r.status, 0, r.stderr);
   assert.strictEqual(fs.existsSync(file), false);
-  // forget() does not reach the raw layer at all yet, with or without a bits file: FAB-5058
-  const main = filesUnder(dirOf(ctx)).filter((f) => !path.relative(dirOf(ctx), f).startsWith('raw' + path.sep));
+  // FAB-5058: `conv forget` reaches the raw layer too, so the id is nowhere under conv-index/
+  // (forgotten.json stores keyOf(id), not the id, so the check still holds).
   assert.deepStrictEqual(
-    main.filter((f) => fs.readFileSync(f).includes(id)),
+    filesUnder(dirOf(ctx)).filter((f) => fs.readFileSync(f).includes(id)),
     [],
   );
   assert.deepStrictEqual(convbits.dropSources(file, [id]), { ok: true, missing: true, sources: 0, records: 0 });

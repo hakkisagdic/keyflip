@@ -1,0 +1,152 @@
+// `conv search --mine` (FAB-5087): only what the owner typed, cut out of the chunks an index already holds.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
+import { ownerTexts, joinPieces } from '../src/convmine.js';
+import * as convindex from '../src/convindex.js';
+import * as mcp from '../src/mcp.js';
+import { makeCtx, homeEnv } from './helpers.js';
+
+const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
+
+const said = (role, text, at) => ({
+  type: role,
+  timestamp: '2026-01-01T10:00:' + String(at).padStart(2, '0') + '.000Z',
+  cwd: '/work/proj',
+  message: { role: role, content: text },
+});
+function transcript(ctx, rel, rows) {
+  const f = path.join(ctx.home, '.claude', 'projects', '-work-proj', rel);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+}
+function seed() {
+  const ctx = makeCtx();
+  ctx.env = {};
+  // Typed by the owner; answered with other words; a reminder and a tool result in the user's role.
+  transcript(ctx, 'typed.jsonl', [
+    said('user', 'Please add the zebrafish switch.\n<system-reminder>walrusnote</system-reminder>', 1),
+    said('assistant', 'I will wire the pelicanvalve first.', 2),
+    {
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'otterdump' }] },
+    },
+    said('user', 'This session is being continued from a previous conversation. The gannetplan was agreed.', 4),
+  ]);
+  // The same word, but only the agent said it.
+  transcript(ctx, 'answered.jsonl', [
+    said('user', 'What is next?', 1),
+    said('assistant', 'The zebrafish switch, zebrafish tests and the zebrafish docs.', 2),
+  ]);
+  // A subagent's "user" is the agent that started it.
+  transcript(ctx, 'typed/subagents/agent-a1.jsonl', [
+    said('user', 'Review the zebrafish switch now.', 1),
+    said('assistant', 'Done.', 2),
+  ]);
+  return ctx;
+}
+const ids = (r) => r.hits.map((h) => h.id).sort();
+
+test('ownerTexts(): a turn split over several chunks keeps each speaker, and the copied question is not counted twice', function () {
+  // Two adjoining pieces of one long turn, as the splitter cuts them: 1400 characters, the last 180 repeated.
+  const turn = 'User: ' + 'mine '.repeat(300) + '\n\nAssistant: ' + 'theirs '.repeat(500);
+  const head = turn.slice(0, 220).trimEnd() + ' …';
+  const chunks = [];
+  for (let i = 0; ; i += 1220) {
+    chunks.push({ text: (i ? head + '\n\n' : '') + turn.slice(i, i + 1400) });
+    if (i + 1400 >= turn.length) break;
+  }
+  const own = ownerTexts(chunks, 180);
+  assert.ok(chunks.length > 3);
+  assert.match(own[0], /^mine .*mine$/s);
+  assert.match(own[1], /^(?:mine |ine |ne |e | )*mine$/, 'the rest of the question, without the copied head');
+  assert.deepStrictEqual(
+    own.slice(2),
+    chunks.slice(2).map(() => ''),
+  );
+  // A later masking pass changed one copy of the overlap: the speaker is unknown, so nothing is claimed.
+  const changed = chunks.map((c, i) => (i === 2 ? { text: c.text.replace(/theirs theirs/, 'theirs [MASKED]') } : c));
+  assert.strictEqual(ownerTexts(changed, 180)[2], '');
+  // Put back together, the pieces are the turn again; with a changed overlap the seam repeats, nothing is lost.
+  assert.deepStrictEqual(
+    joinPieces(chunks, 180).map((p) => p.text),
+    [turn],
+  );
+  const seam = joinPieces(changed, 180);
+  assert.strictEqual(seam.length, 1);
+  assert.ok(seam[0].text.length > turn.length && seam[0].text.endsWith(turn.slice(-200)));
+});
+
+test('ownerTexts(): several turns in one chunk; tool output, reminders and machine turns are left out', function () {
+  const text = [
+    'User: first <system-reminder>secret plan</system-reminder>ask',
+    'Assistant: an answer\n\nwith two paragraphs',
+    'User: Tool output: bytes',
+    'User: Another Claude session sent a message:\nhello',
+    'User: second ask\n\nwith a second paragraph',
+    'Assistant: end',
+  ].join('\n\n');
+  assert.deepStrictEqual(ownerTexts([{ text: text }], 180), ['first ask\n\nsecond ask\n\nwith a second paragraph']);
+  assert.deepStrictEqual(ownerTexts([{ text: 'no label at all' }], 180), ['']);
+});
+
+test('search mine: the owner’s words only, on the index as it was before this option', async function () {
+  const ctx = seed();
+  await convindex.build(ctx, { embed: false });
+  // Nothing new is stored: the same chunk rows as before, so no re-index is needed.
+  const dir = path.join(ctx.configDir, 'conv-index', 'chunks');
+  const row = JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf8').split('\n')[0]);
+  assert.deepStrictEqual(Object.keys(row), ['n', 'role', 'ts', 'h', 'len', 'text']);
+
+  const all = await convindex.search(ctx, 'zebrafish', { mode: 'lexical' });
+  assert.strictEqual(all.hits.length, 3);
+  const mine = await convindex.search(ctx, 'zebrafish', { mode: 'lexical', mine: true });
+  assert.deepStrictEqual(ids(mine), ['claude:local:typed']);
+  assert.strictEqual(mine.hits[0].role, 'user');
+  assert.match(mine.hits[0].snippet, /Please add the zebrafish switch/);
+  assert.ok(!/pelicanvalve|walrusnote/.test(mine.hits[0].snippet), mine.hits[0].snippet);
+  for (const word of ['pelicanvalve', 'walrusnote', 'otterdump', 'gannetplan'])
+    assert.deepStrictEqual(ids(await convindex.search(ctx, word, { mode: 'lexical', mine: true })), [], word);
+  assert.strictEqual((await convindex.search(ctx, 'pelicanvalve', { mode: 'lexical' })).hits.length, 1);
+  // The raw layer is what machines wrote: asking for both searches the owner's words only.
+  const raw = await convindex.search(ctx, 'otterdump', { mode: 'lexical', mine: true, raw: true });
+  assert.deepStrictEqual(raw.hits, []);
+});
+
+test('search mine: a semantic hit shows only the owner’s words and leaves subagents out', async function () {
+  const ctx = seed();
+  const post = async (_url, body) => ({ model: body.model, embeddings: body.input.map(() => [1, 0, 0, 0]) });
+  await convindex.build(ctx, { embed: true, post: post });
+  const r = await convindex.search(ctx, 'anything', { mode: 'semantic', mine: true, post: post });
+  assert.deepStrictEqual(ids(r), ['claude:local:answered', 'claude:local:typed']);
+  r.hits.forEach((h) => assert.ok(!/pelicanvalve|zebrafish docs|gannetplan/.test(h.snippet), h.snippet));
+});
+
+test('CLI and MCP: conv search --mine / mine: true, and what it does not combine with', async function () {
+  const ctx = seed();
+  const run = (...args) =>
+    spawnSync(process.execPath, [BIN, 'conv'].concat(args), { encoding: 'utf8', env: homeEnv(ctx.home) });
+  assert.strictEqual(run('index', '--no-embed').status, 0);
+  const js = JSON.parse(run('search', 'zebrafish', '--lexical', '--mine', '--json').stdout);
+  assert.deepStrictEqual([js.mine, js.mineUnread, js.hits.map((h) => h.id)], [true, 0, ['claude:local:typed']]);
+  assert.match(run('search', 'pelicanvalve', '--lexical', '--mine').stdout, /Nothing you typed matched "pelicanvalve"/);
+  const both = run('search', 'zebrafish', '--mine', '--raw');
+  assert.notStrictEqual(both.status, 0);
+  assert.match(both.stderr + both.stdout, /--mine keeps only what you typed, and --raw/);
+  assert.notStrictEqual(run('context', 'zebrafish', '--mine').status, 0);
+
+  const call = async (args) =>
+    mcp.handle(ctx, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'keyflip_conv_search', arguments: args },
+    });
+  const res = await call({ query: 'zebrafish', mode: 'lexical', mine: true });
+  const body = JSON.parse(res.result.content[0].text);
+  assert.deepStrictEqual([body.mine, body.hits.map((h) => h.id)], [true, ['claude:local:typed']]);
+  assert.match(JSON.stringify(await call({ query: 'zebrafish', mine: true, raw: true })), /does not combine with raw/);
+});

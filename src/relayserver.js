@@ -420,12 +420,4 @@ function start(opts) {
   });
 }
 
-export {
-  DEFAULT_PREFIX,
-  SLOT_RE,
-  createHandler,
-  createRelayServer,
-  start,
-  isLoopbackHost,
-  sweep as _sweep,
-};
+export { DEFAULT_PREFIX, SLOT_RE, createHandler, createRelayServer, start, isLoopbackHost, sweep as _sweep };

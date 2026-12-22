@@ -22,11 +22,13 @@ import path from 'path';
 import crypto from 'crypto';
 import childProcess from 'child_process';
 import { fileURLToPath } from 'url';
+import { promisify } from 'util';
 import * as conversations from './conversations.js';
 import * as _images from './convimages.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _bm25 from './bm25.js';
 import * as _embed from './embed.js';
+import { makeEmbedLink, FastPathDue } from './embedlink.js';
 import * as _secretscan from './secretscan.js';
 import * as _leakclass from './leakclass.js';
 import * as _pii from './pii.js';
@@ -38,13 +40,19 @@ import * as _profanity from './profanity.js';
 import * as _profanityModel from './profanity-model.js';
 import * as _convscrub from './convscrub.js';
 import * as _convraw from './convraw.js';
+import * as _convmine from './convmine.js';
 import * as _gzlines from './gzlines.js';
+import * as _convforget from './convforget.js';
 import * as _ledger from './ledger.js';
 import * as _convbits from './convbits.js';
+import * as _convsummary from './convsummary.js';
 import * as _imagevec from './convimagevec.js';
 import * as _lockfile from './lockfile.js';
+import * as _lockowner from './lockowner.js';
 import { pidAlive } from './pid.js';
 
+const fsOpen = promisify(fs.open);
+const fsRead = promisify(fs.read);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -75,8 +83,8 @@ const EMBED_MAX_CHARS = 6000;
 // checkpoint cadence is separate and configurable (conv.embedCheckpointSources / conv.embedCheckpointSec): on a
 // large index one meta.json write is tens of MB and takes seconds, so it must not follow every conversation.
 const EMBED_LOCK_REFRESH_MS = 15000;
-// A lock whose heartbeat (`updatedAt` / `startedAt`) has not advanced in 2 hours is treated as
-// abandoned even if its PID was later reused by the OS for an unrelated process.
+// `conv status` starts no program, so on macOS it cannot always tell the owner of an embed.lock from a process that
+// got its number later. It then calls a lock without a heartbeat for 2 hours stale. No lock is taken over by age.
 const EMBED_LOCK_STALE_MS = 2 * 60 * 60 * 1000;
 const META_LOCK_STALE_MS = 30 * 1000;
 const META_LOCK_WAIT_MS = 5 * 1000;
@@ -248,7 +256,12 @@ function chunksDir(ctx) {
 function vectorsDir(ctx) {
   return path.join(dirOf(ctx), 'vectors');
 }
+// The sources of the search that runs now, when it read them from a summary: that holds every key ready, and one search
+// asks for all of them (search() sets this and lets go of it).
+let keyedSources = null;
 function keyOf(id) {
+  const known = keyedSources && keyedSources[id];
+  if (known) return known.key;
   return crypto.createHash('sha1').update(String(id)).digest('hex').slice(0, 16);
 }
 function chunkPath(ctx, id) {
@@ -284,6 +297,80 @@ function readMeta(ctx) {
     /* no index yet */
   }
   return null;
+}
+
+// ---- what a search reads instead of the full files (FAB-4937) --------------------------------
+//
+// `opts._read` holds what one search has read already, so its parts (the word search, the choice of the space, the
+// vectors) share one copy of each file. `full` in it means: no summaries, the full files and a look at every vector
+// file, as --exact does (it is the measure the fast path is compared with).
+
+const NOTHING_READ = {
+  recheck: false, // look at the vector files and keep what that finds in the summary
+  unchecked: false, // the space was chosen without a look at the vector files
+};
+
+function searchReads(opts) {
+  return (opts && opts._read) || freshReads({}, { full: !!(opts && opts.exact) });
+}
+
+function freshReads(reads, how) {
+  return Object.assign(reads, { meta: new Map(), space: new Map(), chosen: undefined }, NOTHING_READ, how);
+}
+
+function searchMeta(ctx, reads) {
+  const file = metaPath(ctx);
+  if (reads.meta.has(file)) return reads.meta.get(file);
+  let meta = reads.full ? null : _convsummary.readMeta(file, SCHEMA_VERSION);
+  if (meta) {
+    if (reads.keyed) keyedSources = meta.sources;
+  } else {
+    const stamp = _convsummary.stampOf(file);
+    meta = readMeta(ctx);
+    if (reads.recheck) reads.recheck = stamp;
+    else if (meta && !(reads.full && _convsummary.isCurrent(file))) saveMetaSummary(ctx, stamp, meta, null);
+  }
+  reads.meta.set(file, meta);
+  return meta;
+}
+
+function searchSpaceVec(ctx, hash, reads) {
+  const file = spaceVecPath(ctx, hash);
+  if (reads.space.has(file)) return reads.space.get(file);
+  let doc = reads.full ? null : _convsummary.readSpace(file);
+  if (!doc) {
+    const stamp = _convsummary.stampOf(file);
+    doc = stamp ? readSpaceVec(ctx, hash) : null;
+    if (doc && !(reads.full && _convsummary.isCurrent(file))) {
+      withoutFail(() =>
+        withSpaceVecLock(ctx, hash, { timeoutMs: 0 }, function () {
+          if (_convsummary.stampOf(file) === stamp) _convsummary.writeSpace(file, stamp, hash, doc);
+        }),
+      );
+    }
+  }
+  reads.space.set(file, doc);
+  return doc;
+}
+
+// A search that had to read the full file leaves the summary for the next one: only while the file is still the one
+// it read (under the lock of its writers), so a summary never brings back what `conv forget` just removed. A busy
+// lock or a folder that cannot be written changes nothing.
+function saveMetaSummary(ctx, stamp, meta, checked) {
+  const file = metaPath(ctx);
+  withoutFail(() =>
+    withMetaLock(ctx, { timeoutMs: 0 }, function () {
+      if (stamp && _convsummary.stampOf(file) === stamp) _convsummary.writeMeta(file, stamp, meta, keyOf, checked);
+    }),
+  );
+}
+
+function withoutFail(fn) {
+  try {
+    fn();
+  } catch {
+    /* derived data: the full files answer */
+  }
 }
 
 function makeLockToken() {
@@ -372,10 +459,7 @@ function withLockFile(file, opts, fn) {
     }
   }
   function isLive(cur) {
-    if (!cur.pid || !pidAlive(cur.pid)) return false;
-    // Never steal a lock held by a live PID unless its heartbeat is hours old (PID reuse).
-    const beat = Number(cur.updatedAt || cur.at || 0);
-    return !(beat > 0 && Date.now() - beat > EMBED_LOCK_STALE_MS);
+    return !!cur.pid && _lockowner.ownerLive(cur.pid, Number(cur.updatedAt || cur.at || 0));
   }
   let acquired = false;
   for (;;) {
@@ -550,11 +634,17 @@ function writeMeta(ctx, meta, opts) {
       meta.profanityMasked = countProfanityMasked(meta.sources);
       meta.profanityModelMasked = countProfanityModelMasked(meta.sources);
     }
-    const doWrite = () => _fsutil.atomicWriteChunks(metaPath(ctx), metaPieces(meta), 0o600);
+    const doWrite = () => writeMetaFile(ctx, meta);
     if (typeof opts.metaWriter === 'function') opts.metaWriter(metaPath(ctx), meta, doWrite);
     else doWrite();
   });
   return lockRes.acquired;
+}
+
+// meta.json and the search summary made from it, both under meta.lock.
+function writeMetaFile(ctx, meta) {
+  _fsutil.atomicWriteChunks(metaPath(ctx), metaPieces(meta), 0o600);
+  _convsummary.writeMeta(metaPath(ctx), _convsummary.stampOf(metaPath(ctx)), meta, keyOf);
 }
 
 function metaReplacer(k, v) {
@@ -634,7 +724,9 @@ function writeSpaceVec(lctx, hash, spaceInfo, updates, opts) {
         else if (val !== undefined) doc.rows[id] = val;
       });
     }
-    _fsutil.atomicWriteChunks(spaceVecPath(lctx, hash), spaceVecPieces(doc), 0o600);
+    const file = spaceVecPath(lctx, hash);
+    _fsutil.atomicWriteChunks(file, spaceVecPieces(doc), 0o600);
+    _convsummary.writeSpace(file, _convsummary.stampOf(file), hash, doc);
   });
   return lockRes.acquired;
 }
@@ -661,11 +753,14 @@ function dropSourcesVectorsAllSpaces(lctx, ids) {
     const bits = _convbits.dropSources(bitsFile(lctx, hash), ids);
     if (!bits.ok) left.push({ file: bitsFile(lctx, hash), what: 'search bits', reason: bits.detail || bits.reason });
     const doc = readSpaceVec(lctx, hash);
-    if (!doc || !doc.rows) continue;
     const drop = new Map();
     ids.forEach(function (id) {
-      if (Object.prototype.hasOwnProperty.call(doc.rows, id)) drop.set(id, null);
+      if (doc && Object.prototype.hasOwnProperty.call(doc.rows, id)) drop.set(id, null);
     });
+    // A summary of the present list without these sources names none of them; any other goes.
+    if (drop.size || !_convsummary.isCurrent(spaceVecPath(lctx, hash))) {
+      left.push(...dropSearchSummary(spaceVecPath(lctx, hash)));
+    }
     if (!drop.size) continue;
     try {
       writeSpaceVec(lctx, hash, null, drop);
@@ -676,8 +771,25 @@ function dropSourcesVectorsAllSpaces(lctx, ids) {
   return left;
 }
 
+// -> [] or the summary that is still on disk, in the form of dropSourcesVectorsAllSpaces()
+function dropSearchSummary(sourceFile) {
+  if (_convsummary.drop(_convsummary.fileFor(sourceFile))) return [];
+  return [{ file: _convsummary.fileFor(sourceFile), what: 'index file', reason: 'delete-failed' }];
+}
+
 // One line for a person about a file dropSourcesVectorsAllSpaces() could not clean.
 function leftOnDiskText(left, whose) {
+  if (left.what === 'index file') {
+    return (
+      'a file of ' +
+      whose +
+      ' is still on disk: ' +
+      left.file +
+      ' (' +
+      left.reason +
+      '); remove it yourself, the next build rewrites the rest'
+    );
+  }
   return left.what === 'search bits'
     ? 'the search bits of ' +
         whose +
@@ -705,19 +817,20 @@ function emptyMeta() {
 
 // ---- background embedding lock & worker ----------------------------------------------------
 
-function embedLockExpired(raw, staleMs) {
-  if (!raw || typeof raw !== 'object') return true;
-  const maxAge = staleMs > 0 ? staleMs : EMBED_LOCK_STALE_MS;
-  const beat = typeof raw.updatedAt === 'number' ? raw.updatedAt : raw.startedAt ? Date.parse(raw.startedAt) : 0;
-  if (beat > 0 && Date.now() - beat > maxAge) return true;
-  return false;
+function embedLockBeat(raw) {
+  return typeof raw.updatedAt === 'number' ? raw.updatedAt : raw.startedAt ? Date.parse(raw.startedAt) : 0;
 }
 
+// `checkProcess: true` may run `ps`. `display: true` is for a report: see EMBED_LOCK_STALE_MS.
 function embedLockHolderAlive(raw, opts) {
-  if (!raw || !pidAlive(raw.pid) || embedLockExpired(raw)) return false;
+  if (!raw) return false;
   const pid = Number(raw.pid);
   // PID 1 is init/launchd/systemd and can never be a detached keyflip worker.
-  if (pid <= 1) return false;
+  if (!(pid > 1)) return false;
+  const beat = embedLockBeat(raw);
+  const state = _lockowner.ownerState(pid, beat, { look: !!(opts && opts.checkProcess === true) });
+  if (state === 'dead') return false;
+  if (state === 'unknown' && opts && opts.display && beat > 0 && Date.now() - beat > EMBED_LOCK_STALE_MS) return false;
   if (pid === process.pid || pid === process.ppid) return true;
   if (opts && opts.checkProcess === true && process.platform !== 'win32') {
     try {
@@ -733,7 +846,7 @@ function embedLockHolderAlive(raw, opts) {
         }
       }
     } catch {
-      /* fall through to pidAlive + heartbeat check */
+      /* the owner's start time has answered already */
     }
   }
   return true;
@@ -771,10 +884,11 @@ function listEmbedLockEntries(lctx) {
   return entries;
 }
 
-function embedShardStatuses(lctx) {
+function embedShardStatuses(lctx, opts) {
   const out = [];
+  const judge = opts || { display: true };
   for (const entry of listEmbedLockEntries(lctx)) {
-    if (!entry.shard || !entry.data || !embedLockHolderAlive(entry.data, { checkProcess: false })) continue;
+    if (!entry.shard || !entry.data || !embedLockHolderAlive(entry.data, judge)) continue;
     out.push({
       shard: entry.shard.label,
       k: entry.shard.k,
@@ -815,7 +929,7 @@ function backgroundStatus(ctx) {
   } catch {
     return { running: false };
   }
-  if (!embedLockHolderAlive(raw, { checkProcess: false })) {
+  if (!embedLockHolderAlive(raw, { display: true })) {
     return { running: false, stale: true };
   }
   return {
@@ -842,7 +956,7 @@ function writeEmbedLock(ctx, info, shard) {
     const raw = _lockfile.readRaw(file);
     if (raw === null) return;
     const cur = _lockfile.parseLock(raw);
-    // A run whose lock was taken over (its heartbeat was hours old after a sleep) leaves the new holder's lock alone.
+    // A run whose lock was taken over (by an older keyflip, which goes by its age) leaves the new holder's lock alone.
     const ours = cur && (cur.token ? cur.token === payload.token : cur.pid === process.pid);
     if (ours) _lockfile.replaceLockFile(file, raw, text);
   } catch {
@@ -1532,7 +1646,7 @@ function loadVocab(ctx) {
     /* no cache */
   }
   if (!vocab) {
-    const meta = readMeta(ctx);
+    const meta = searchMeta(ctx, searchReads(null));
     vocab = new Map();
     for (const id of meta ? Object.keys(meta.sources) : []) {
       let raw = '';
@@ -2080,15 +2194,10 @@ function isUnreachableError(err) {
   );
 }
 
-function fallbackCauseOf(checkReason) {
-  if (checkReason === 'cosine-too-low') return 'low-cosine';
-  if (checkReason === 'transport-unreachable') return 'transport-unreachable';
-  return 'transport-error';
-}
-
 function recordAneFallback(ctx, info, opts) {
   try {
     const parts = ['cause=' + ((info && info.cause) || 'transport-error')];
+    if (info && info.detail) parts.push('why=' + String(info.detail).replace(/ /g, '-'));
     if (info && typeof info.n === 'number' && Number.isFinite(info.n)) parts.push('n=' + Math.floor(info.n));
     if (info && typeof info.median === 'number' && Number.isFinite(info.median)) {
       parts.push('median=' + Number(info.median.toFixed(6)));
@@ -2120,7 +2229,7 @@ function readEmbedUrlStats(ctx) {
     const raw = JSON.parse(fs.readFileSync(embedUrlStatsPath(ctx), 'utf8'));
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const validResults = ['passed', 'refused', 'fallback'];
-    return {
+    const out = {
       checks: Number.isFinite(Number(raw.checks)) ? Math.max(0, Math.floor(Number(raw.checks))) : 0,
       passed: Number.isFinite(Number(raw.passed)) ? Math.max(0, Math.floor(Number(raw.passed))) : 0,
       refused: Number.isFinite(Number(raw.refused)) ? Math.max(0, Math.floor(Number(raw.refused))) : 0,
@@ -2130,12 +2239,27 @@ function readEmbedUrlStats(ctx) {
       lastMedian: typeof raw.lastMedian === 'number' && Number.isFinite(raw.lastMedian) ? raw.lastMedian : null,
       lastMin: typeof raw.lastMin === 'number' && Number.isFinite(raw.lastMin) ? raw.lastMin : null,
     };
+    // Which part failed, for the runs since FAB-4924 that left the fast path or were refused.
+    const by = raw.failures && typeof raw.failures === 'object' ? raw.failures : {};
+    const failures = {};
+    for (const part of ['check', 'transport', 'space']) {
+      const n = Math.floor(Number(by[part]));
+      if (n > 0) failures[part] = n;
+    }
+    if (Object.keys(failures).length) {
+      out.failures = failures;
+      const last = raw.lastFailure || {};
+      out.lastFailure = { part: String(last.part || ''), detail: String(last.detail || ''), at: last.at || null };
+    }
+    return out;
   } catch {
     return null;
   }
 }
 
-function recordEmbedUrlStats(ctx, outcome, check, opts) {
+function recordEmbedUrlStats(ctx, link, opts) {
+  const outcome = link.outcome;
+  const check = link.lastCheck;
   try {
     if (!ctx || !ctx.configDir) return;
     privateDir(dirOf(ctx));
@@ -2162,6 +2286,14 @@ function recordEmbedUrlStats(ctx, outcome, check, opts) {
         lastMin:
           check && typeof check.min === 'number' && Number.isFinite(check.min) ? Number(check.min.toFixed(7)) : null,
       };
+      if (link.why) {
+        next.failures = Object.assign({}, prev.failures);
+        next.failures[link.why.part] = (next.failures[link.why.part] || 0) + 1;
+        next.lastFailure = Object.assign({}, link.why, { at: at });
+      } else if (prev.failures) {
+        next.failures = prev.failures;
+        next.lastFailure = prev.lastFailure;
+      }
       _fsutil.atomicWrite(statsFile, JSON.stringify(next) + '\n', 0o600);
     };
     const res = withLockFile(statsFile + '.lock', { timeoutMs: 2000 }, writeOnce);
@@ -2210,6 +2342,7 @@ async function verifySameSpace(sampleTexts, space, opts) {
     return {
       ok: false,
       reason: 'space-unreachable',
+      detail: _embed.failureKind(e),
       n: sampleTexts.length,
       median: null,
       min: null,
@@ -2239,6 +2372,7 @@ async function verifySameSpace(sampleTexts, space, opts) {
     return {
       ok: false,
       reason: isUnreachableError(e) ? 'transport-unreachable' : 'transport-error',
+      detail: _embed.failureKind(e),
       n: sampleTexts.length,
       median: null,
       min: null,
@@ -2380,6 +2514,10 @@ async function probeEmbedEndpoint(space, opts, url, expectedDim) {
   }
 }
 
+function embedBatchOf(opts) {
+  return opts && opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
+}
+
 async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, target) {
   const isLegacy = !target || target.isLegacy !== false;
   const spaceHash = isLegacy ? null : target.spaceHash || space.hash;
@@ -2517,8 +2655,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
   }
   if (anyRefused) return null;
   const reusedCount = chunks.length - need.length;
-  const batchSize =
-    opts && opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
+  const batchSize = embedBatchOf(opts);
   const pauseMs = embedPauseOf(opts);
   const pausedStop = () => ({
     reason: 'paused',
@@ -2533,6 +2670,13 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
   };
   if (space.dims > 0) docEmbedOpts.dimensions = space.dims;
   const nowMs = () => (opts && typeof opts.clock === 'function' ? opts.clock() : Date.now());
+  const size = (target && target.size) || { max: batchSize };
+  const embedHooks = {
+    beforeTry: function () {
+      if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
+    },
+    sleep: opts && typeof opts.sleep === 'function' ? opts.sleep : (ms) => new Promise((r) => setTimeout(r, ms)),
+  };
   const fresh = [];
   let savedFreshCount = 0;
   let batchesSinceCheckpoint = 0;
@@ -2582,29 +2726,21 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
     savedFreshCount = fresh.length;
   }
   try {
-    for (let i = 0; i < preparedNeed.length; i += batchSize) {
+    while (fresh.length < preparedNeed.length) {
+      const i = fresh.length;
       if (guard) guard.assertOk();
       if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
+      if (i > 0 && target && target.handBack && target.handBack()) throw new FastPathDue();
       if (pacer) await pacer.beforeBatch();
-      const batch = preparedNeed.slice(i, i + batchSize);
-      // A flaky local endpoint (busy model, restarted Ollama) must cost a retry, not the whole
-      // run: embedSource throws only after 3 tries, and the caller skips just this source.
-      let got = null;
-      let lastErr = null;
-      const retrySleep =
-        opts && typeof opts.sleep === 'function' ? opts.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        if (embedPaused(ctx, holdFiles)) throw new GuardStop(pausedStop());
-        try {
-          got = await _embed.embed(batch, docEmbedOpts);
-          lastErr = null;
-          break;
-        } catch (e) {
-          lastErr = e;
-          if (attempt < 3) await retrySleep(1500 * attempt);
-        }
+      // embedSource throws only after 3 tries, and the caller skips just this source.
+      let answer;
+      try {
+        answer = await _embed.embedSome(preparedNeed.slice(i, i + batchSize), docEmbedOpts, size, embedHooks);
+      } catch (e) {
+        throw e instanceof GuardStop ? e : endpointFailure(e);
       }
-      if (lastErr) throw endpointFailure(lastErr);
+      const got = answer.vectors;
+      const batch = preparedNeed.slice(i, i + answer.count);
       if (!Array.isArray(got) || got.length !== batch.length)
         throw endpointFailure(
           'embedding endpoint returned ' + (got ? got.length : 0) + ' vectors for ' + batch.length + ' inputs',
@@ -2657,7 +2793,7 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
       if (opts && opts.onProgress)
         opts.onProgress({
           phase: 'embed-chunks',
-          done: reusedCount + Math.min(i + batchSize, need.length),
+          done: reusedCount + fresh.length,
           total: chunks.length,
         });
       if (pauseMs > 0 && !embedPaused(ctx, holdFiles)) await pauseAtLeast(pauseMs);
@@ -2701,9 +2837,14 @@ async function embedSource(ctx, id, chunks, prev, space, opts, guard, pacer, tar
 // ---- show from the index, forget -----------------------------------------------------------
 
 // Rebuild a conversation from the stored row and chunk text, for a source whose file is gone.
-// Lossy by nature (chunks hold turns, tool results are not indexed, profanity stays masked), so
+// Lossy by nature (tool results are not in this layer, the time is kept per chunk, secrets and profanity stay masked), so
 // the result carries `fromIndex: true` and every renderer says "shown from the index".
 function loadFromIndex(ctx, id, opts) {
+  if (isForgotten(id, forgottenKeysOf(ctx))) {
+    const e = new Error('no conversation in the index with id ' + id);
+    e.code = 'CONV_NOT_FOUND';
+    throw e;
+  }
   const meta = readMeta(ctx);
   const row = meta && meta.sources && meta.sources[id];
   if (!row) {
@@ -2745,22 +2886,20 @@ function loadFromIndex(ctx, id, opts) {
     });
     return out;
   };
-  chunks.forEach((c) => {
-    String(c.text)
-      .split(/\n\n(?=(?:User|Assistant): )/)
-      .forEach((part, i) => {
-        let role = c.role || 'system';
-        let text = part;
-        const m = /^(User|Assistant): ([\s\S]*)$/.exec(part);
-        if (m) {
-          role = m[1] === 'User' ? 'user' : 'assistant';
-          text = m[2];
-        }
-        const msg = { role: role, ts: i === 0 ? c.ts || null : null, text: text, tools: [] };
-        const imgs = imagesOf(text);
-        if (imgs.length) msg.images = imgs;
-        messages.push(msg);
-      });
+  _convmine.joinPieces(chunks, CHUNK_OVERLAP).forEach((c) => {
+    c.text.split(/\n\n(?=(?:User|Assistant): )/).forEach((part, i) => {
+      let role = c.role || 'system';
+      let text = part;
+      const m = /^(User|Assistant): ([\s\S]*)$/.exec(part);
+      if (m) {
+        role = m[1] === 'User' ? 'user' : 'assistant';
+        text = m[2];
+      }
+      const msg = { role: role, ts: i === 0 ? c.ts || null : null, text: text, tools: [] };
+      const imgs = imagesOf(text);
+      if (imgs.length) msg.images = imgs;
+      messages.push(msg);
+    });
   });
   const conv = {
     id: row.id,
@@ -2782,57 +2921,63 @@ function loadFromIndex(ctx, id, opts) {
   return masked.conv;
 }
 
-// The only way to remove an indexed conversation on purpose. Without `confirm` it changes
-// nothing and returns the plan. The source file is never touched.
-function forget(ctx, ref, opts) {
-  opts = opts || {};
-  const meta = readMeta(ctx);
-  if (!meta) {
-    const e = new Error('there is no conversation index yet');
-    e.code = 'CONV_NOT_FOUND';
-    throw e;
-  }
-  const rows = Object.keys(meta.sources).map((id) => meta.sources[id]);
-  const m = conversations.matchRef(rows, ref);
-  if (!m.match) {
-    const e = new Error(
-      m.reason === 'ambiguous'
-        ? "'" + ref + "' matches several conversations — use more of the id"
-        : "no conversation matching '" + ref + "'",
-    );
-    e.code = m.reason === 'ambiguous' ? 'CONV_AMBIGUOUS' : 'CONV_NOT_FOUND';
-    e.candidates = m.candidates || [];
-    throw e;
-  }
-  const id = m.match.id;
-  const files = [chunkPath(ctx, id), tokenPath(ctx, id), vocPath(ctx, id), vectorPath(ctx, id)].filter((f) =>
-    fs.existsSync(f),
-  );
-  const plan = {
-    id: id,
-    title: meta.sources[id].title,
-    app: meta.sources[id].app,
-    files: files.map((f) => path.basename(f)),
-    confirmed: !!opts.confirm,
-    removed: false,
+function forgetCore() {
+  return {
+    dirOf: dirOf,
+    rawCtx: rawCtx,
+    keyOf: keyOf,
+    readMeta: readMeta,
+    writeMeta: writeMeta,
+    metaPath: metaPath,
+    chunkPath: chunkPath,
+    tokenPath: tokenPath,
+    vocPath: vocPath,
+    vectorPath: vectorPath,
+    rawRefsPath: rawRefsPath,
+    rawVectorPath: rawVectorPath,
+    acquireBuildLock: acquireBuildLock,
+    releaseBuildLock: releaseBuildLock,
+    acquireRawLock: acquireRawLock,
+    releaseRawLock: releaseRawLock,
+    withMetaLock: withMetaLock,
+    dropSourcesVectorsAllSpaces: dropSourcesVectorsAllSpaces,
+    dropSearchSummary: dropSearchSummary,
+    encodeChunkTokens: encodeChunkTokens,
+    readChunks: readChunks,
+    readScanState: readScanState,
+    writeScanState: writeScanState,
+    classifyCachePath: classifyCachePath,
+    writes: _writeindex,
   };
-  if (!opts.confirm) return plan;
-  delete meta.sources[id];
-  const wrote = writeMeta(ctx, meta, {
-    removedIds: new Set([id]),
-    beforeMerge: function () {
-      files.forEach((f) => fs.rmSync(f, { force: true }));
-    },
-  });
-  if (!wrote) {
-    const e = new Error('the index is busy (meta.lock); nothing was removed, try again');
-    e.code = 'CONV_INDEX_BUSY';
-    throw e;
+}
+
+function forgottenKeysOf(ctx) {
+  try {
+    // The store lives in the main layer; a raw ctx (convIndexDir ends in raw/) must read the same file.
+    const dir =
+      ctx && ctx.convIndexDir && path.basename(ctx.convIndexDir) === RAW_DIR
+        ? path.dirname(ctx.convIndexDir)
+        : dirOf(ctx);
+    return _convforget.readForgotten(ctx, dir);
+  } catch (e) {
+    throw new Error(
+      'conv-index/forgotten.json is unreadable (' +
+        ((e && e.message) || 'parse-failed') +
+        '); refusing to build so forgotten conversations do not come back',
+    );
   }
-  const left = dropSourceVectorsAllSpaces(ctx, id);
-  plan.removed = true;
-  if (left.length) plan.leftOnDisk = left;
-  return plan;
+}
+
+function isForgotten(id, keys) {
+  return !!id && !!keys && keys.has(keyOf(id));
+}
+
+// The only way to remove an indexed conversation on purpose: it writes conv-index/forgotten.json
+// first, drops the conversation from both index layers, and never touches the source file.
+// Without `confirm` it changes nothing and returns the plan. `--undo` un-hides it; a later build
+// brings it back from the still-present source.
+function forget(ctx, ref, opts) {
+  return _convforget.forget(ctx, ref, opts || {}, forgetCore());
 }
 
 // ---- run guard -------------------------------------------------------------------------------
@@ -3656,7 +3801,7 @@ async function build(ctx, opts) {
   }
   let embedSkipped = null;
   if (!opts.embedOnly && (opts.embed || opts.semantic)) {
-    const liveShards = embedShardStatuses(ctx);
+    const liveShards = embedShardStatuses(ctx, { checkProcess: true });
     if (liveShards.length > 0) {
       const shardLabels = liveShards.map(function (s) {
         return s.shard;
@@ -3756,10 +3901,11 @@ async function runEmbedPhase({
   }
   // Normal builds embed newest first so active chats become searchable right away; `--embed-only`
   // works through existing pending rows oldest first.
+  const forgotten = forgottenKeysOf(ctx);
   const candidates = Object.keys(next)
     .filter((id) => {
       const entry = next[id];
-      if (!entry) return false;
+      if (!entry || isForgotten(id, forgotten)) return false;
       if (shard && !sourceInShard(id, shard)) return false;
       if (oldestFirst) {
         if (!(entry.chunks > 0)) return false;
@@ -3829,10 +3975,25 @@ async function runEmbedPhase({
       report.embedding.remainingSources = candidates.length;
     } else if (toEmbed.length > 0) {
       let preflightOk = true;
-      let activeEmbedUrl = embedUrl;
-      const embedUrlFallback = !!(opts && opts.embedUrlFallback);
-      let lastCheck = null;
-      let runStatsOutcome = null;
+      const link = makeEmbedLink({
+        embedUrl: embedUrl,
+        spaceUrl: space.url,
+        fallback: !!opts.embedUrlFallback,
+        batchSize: embedBatchOf(opts),
+        clock: opts.clock,
+        check: (texts) => verifySameSpace(texts, space, Object.assign({}, opts, { embedUrl: embedUrl })),
+        onFallback: function (info) {
+          recordAneFallback(ctx, Object.assign({ shard: shard, layer: 'main' }, info), opts);
+          const f = { reason: info.cause, detail: info.detail, phase: info.phase };
+          report.embedding.fallback = Object.assign(f, { n: info.n, median: info.median, min: info.min });
+          guard.log(
+            info.phase === 'check'
+              ? 'same-space check failed (' + info.cause + '); falling back to space URL'
+              : 'transport failed mid-run (' + info.detail + '); falling back to space URL',
+          );
+        },
+        log: guard.log,
+      });
       try {
         if (embedUrl) {
           const sampleSpace = Object.assign({}, space, { remote: space.remote || !isLoopback(embedUrl) });
@@ -3854,56 +4015,26 @@ async function runEmbedPhase({
               if (prep.text) sampleTexts.push(prep.text.slice(0, EMBED_MAX_CHARS));
             }
           }
-          const check = await verifySameSpace(sampleTexts, space, Object.assign({}, opts, { embedUrl: embedUrl }));
-          lastCheck = check;
+          const go = await link.start(sampleTexts);
+          const check = link.lastCheck;
           report.embedding.sameSpaceCheck = check;
-          if (!check.ok) {
-            if (embedUrlFallback && check.reason !== 'space-unreachable') {
-              activeEmbedUrl = null;
-              runStatsOutcome = 'fallback';
-              const cause = fallbackCauseOf(check.reason);
-              recordAneFallback(
-                ctx,
-                {
-                  cause: cause,
-                  n: check.n,
-                  median: check.median,
-                  min: check.min,
-                  shard: shard,
-                  layer: 'main',
-                },
-                opts,
-              );
-              report.embedding.fallback = {
-                reason: cause,
-                phase: 'check',
-                n: check.n,
-                median: check.median,
-                min: check.min,
-              };
-              guard.log('same-space check failed (' + cause + '); falling back to space URL');
-            } else {
-              preflightOk = false;
-              runStatsOutcome = 'refused';
-              report.ok = false;
-              report.embedding.error = check.error;
-              report.embedding.remainingSources = candidates.length;
-              guard.log(check.error);
-              releaseEmbedLock(ctx, lockRes.token, shard);
-            }
-          } else {
-            runStatsOutcome = 'passed';
-            if (check.samples > 0) {
-              guard.log(
-                'same-space check passed (' +
-                  check.samples +
-                  ' chunks, median ' +
-                  check.median.toFixed(6) +
-                  ', min ' +
-                  check.min.toFixed(6) +
-                  ')',
-              );
-            }
+          if (!go) {
+            preflightOk = false;
+            report.ok = false;
+            report.embedding.error = check.error;
+            report.embedding.remainingSources = candidates.length;
+            guard.log(check.error);
+            releaseEmbedLock(ctx, lockRes.token, shard);
+          } else if (check.ok && check.samples > 0) {
+            guard.log(
+              'same-space check passed (' +
+                check.samples +
+                ' chunks, median ' +
+                check.median.toFixed(6) +
+                ', min ' +
+                check.min.toFixed(6) +
+                ')',
+            );
           }
         }
         if (preflightOk) {
@@ -4055,51 +4186,24 @@ async function runEmbedPhase({
                       vec: sRow ? { space: space.hash, dim: sRow.dim, count: sRow.count } : null,
                       chunkHashes: sRow ? sRow.chunkHashes : null,
                     };
-                const activeOpts =
-                  activeEmbedUrl === (opts && opts.embedUrl)
-                    ? opts
-                    : Object.assign({}, opts, { embedUrl: activeEmbedUrl });
                 let vec;
-                try {
-                  vec = await embedSource(ctx, id, chunks, prev, space, activeOpts, guard, pacer, {
-                    isLegacy: isLegacy,
-                    spaceHash: space.hash,
-                    expectedDim: knownSpaceDim,
-                    embedRefused: report.embedRefused,
-                  });
-                } catch (embedErr) {
-                  if (!(embedErr instanceof GuardStop) && activeEmbedUrl && embedUrlFallback) {
-                    activeEmbedUrl = null;
-                    runStatsOutcome = 'fallback';
-                    recordAneFallback(
-                      ctx,
-                      {
-                        cause: 'transport-error',
-                        n: lastCheck ? lastCheck.n : null,
-                        median: lastCheck ? lastCheck.median : null,
-                        min: lastCheck ? lastCheck.min : null,
-                        shard: shard,
-                        layer: 'main',
-                      },
-                      opts,
-                    );
-                    report.embedding.fallback = {
-                      reason: 'transport-error',
-                      phase: 'mid-run',
-                      n: lastCheck ? lastCheck.n : null,
-                      median: lastCheck && typeof lastCheck.median === 'number' ? lastCheck.median : null,
-                      min: lastCheck && typeof lastCheck.min === 'number' ? lastCheck.min : null,
-                    };
-                    guard.log('transport failed mid-run; falling back to space URL');
-                    const fallbackOpts = Object.assign({}, opts, { embedUrl: null });
-                    vec = await embedSource(ctx, id, chunks, prev, space, fallbackOpts, guard, pacer, {
+                for (;;) {
+                  if (await link.recheck()) report.embedding.fastPathResumed = link.resumed;
+                  const linkOpts = Object.assign({}, opts, { embedUrl: link.url });
+                  try {
+                    vec = await embedSource(ctx, id, chunks, prev, space, linkOpts, guard, pacer, {
                       isLegacy: isLegacy,
                       spaceHash: space.hash,
                       expectedDim: knownSpaceDim,
                       embedRefused: report.embedRefused,
+                      size: link.size(),
+                      handBack: link.due,
                     });
-                  } else {
-                    throw embedErr;
+                    break;
+                  } catch (embedErr) {
+                    // What this source has so far is in its partial checkpoint: the next round goes on from there.
+                    if (embedErr instanceof FastPathDue) continue;
+                    if (embedErr instanceof GuardStop || !link.failed(embedErr)) throw embedErr;
                   }
                 }
                 if (vec) {
@@ -4216,7 +4320,7 @@ async function runEmbedPhase({
                 if (failed.length < 3) continue;
                 if (
                   failed.every((f) => f.endpoint) &&
-                  (await probeEmbedEndpoint(space, opts, activeEmbedUrl, knownSpaceDim))
+                  (await probeEmbedEndpoint(space, opts, link.url, knownSpaceDim))
                 ) {
                   recordSkipped();
                   continue;
@@ -4246,9 +4350,7 @@ async function runEmbedPhase({
           }
         }
       } finally {
-        if (embedUrl && runStatsOutcome) {
-          recordEmbedUrlStats(ctx, runStatsOutcome, lastCheck, opts);
-        }
+        if (link.outcome) recordEmbedUrlStats(ctx, link, opts);
       }
     }
   }
@@ -4630,7 +4732,18 @@ async function buildRun(ctx, opts, box) {
   const discoverFn = typeof opts.discover === 'function' ? opts.discover : conversations.discover;
   const sources = discoverFn(ctx, dsOpts);
   const discoverMs = Date.now() - discoverStartedAt;
-  const meta = readMeta(ctx) || emptyMeta();
+  let meta = readMeta(ctx) || emptyMeta();
+  let forgotten = forgottenKeysOf(ctx);
+  const forgets =
+    forgotten.size && !earlyStop
+      ? _convforget.finishPending(ctx, meta, { toTrash: opts.toTrash }, forgetCore())
+      : { finished: [], pending: [] };
+  if (forgets.finished.length) {
+    meta = readMeta(ctx) || emptyMeta();
+    forgotten = forgottenKeysOf(ctx); // the entries say now which source each of them was
+  }
+  // Not finished in this run: both rows stay as they are (hidden from every answer), so the next run can finish it.
+  const unfinishedForgets = new Set(forgets.pending.map((p) => p.id));
   // A source is looked up by its sourceKey (`path#subId` for multi-chat DBs, `path` otherwise),
   // not by a computed id: the id is assigned by the parser (Codex may take it from session_meta
   // rather than the filename), so guessing it here would miss and re-parse every file on every run.
@@ -4711,6 +4824,23 @@ async function buildRun(ctx, opts, box) {
     error: 'kept the first ' + count + ' messages; the rest are only in the raw layer',
   });
   if (modelWarning) report.warnings.push(modelWarning);
+  if (forgets.finished.length) guard.log('finished ' + forgets.finished.length + ' interrupted `conv forget`');
+  if (forgets.finished.length || forgets.pending.length) report.forgets = forgets;
+  forgets.finished.forEach((f) =>
+    f.leftOnDisk.forEach((l) =>
+      report.warnings.push({ path: l.file, app: 'conv-index', error: leftOnDiskText(l, 'a forgotten conversation') }),
+    ),
+  );
+  forgets.pending.forEach((p) =>
+    report.warnings.push({
+      path: metaPath(ctx),
+      app: 'conv-index',
+      error:
+        'an interrupted `conv forget` is not finished: ' +
+        p.error +
+        '. Until then raw text that other conversations share with it is not found; the next run tries again',
+    }),
+  );
   // FAB-2914 D1: every image decoded while a source is read is copied once into the image store,
   // so its label keeps resolving to the bytes after the source is gone.
   const imageStore = opts.imageStore === false ? null : _images.openStore(_images.storeDir(ctx.configDir));
@@ -4735,13 +4865,15 @@ async function buildRun(ctx, opts, box) {
   const claimed = new Map(); // id -> sourceKey that owns it in this build
   const counted = new Set(); // "id|sourceKey" pairs already reported
   const preClaimed = new Map(); // id -> sourceKey of the row that already has it (see below)
+  // A forgotten id stays taken: a second transcript with that id never becomes the conversation the user forgot.
   function claimId(id, srcKey) {
     const owner = claimed.get(id) || preClaimed.get(id);
-    if (owner && owner !== srcKey) {
-      const alt = id + '-' + crypto.createHash('sha1').update(String(srcKey)).digest('hex').slice(0, 8);
+    const taken = !!owner && owner !== srcKey;
+    if (taken || isForgotten(id, forgotten)) {
+      const alt = _convforget.secondId(id, srcKey);
       claimed.set(alt, srcKey);
       const key = id + '|' + srcKey;
-      if (!counted.has(key)) {
+      if (taken && !counted.has(key)) {
         counted.add(key);
         report.duplicates++;
         if (report.duplicateIds.length < 5) {
@@ -4762,6 +4894,48 @@ async function buildRun(ctx, opts, box) {
     if (prev && prev.id && prev.mtimeMs === src.mtimeMs && prev.size === src.size && !preClaimed.has(prev.id)) {
       preClaimed.set(prev.id, k);
     }
+  }
+  // Is this source, which no row answers for, a conversation the user forgot? Asked BEFORE it is read for the index:
+  // that read copies its images into the image store and its tool outputs into the raw layer. Where the id is not
+  // known without the file's text, the file is read once for its id alone (only when something was forgotten).
+  const known = forgotten.size ? _convforget.forgottenSources(ctx, forgotten) : null;
+  const idsRead = new Map(); // sourceKey -> the id the source has by itself, null when it cannot be read
+  const foundForgotten = new Map(); // id of an entry that names no source -> the source it means
+  function ownIdOf(src) {
+    const k = conversations.sourceKey(src);
+    if (!idsRead.has(k)) {
+      let id = conversations.idBeforeRead(src);
+      if (!id) {
+        try {
+          id = conversations.load(ctx, src, opts).id;
+        } catch {
+          id = null; // the real read reports it
+        }
+      }
+      idsRead.set(k, id);
+    }
+    return idsRead.get(k);
+  }
+  function forgottenSource(src, srcKey, prev) {
+    if (!known || (prev && prev.id && prev.scheme === ID_SCHEME)) return false;
+    if (known.has(src)) return true;
+    const id = ownIdOf(src);
+    return !!id && forgottenAs(src, srcKey, id);
+  }
+  // The same with the id in hand. An entry that names no source means the only one that can be it (see convforget.js).
+  function forgottenAs(src, srcKey, id) {
+    if (!known) return false;
+    const gone = known.is(src, id);
+    if (gone !== null) return gone;
+    if (byKey[srcKey] || meta.sources[id]) return false;
+    for (const other of sources) {
+      const k = conversations.sourceKey(other);
+      if (k === srcKey || byKey[k] || other.app !== src.app) continue;
+      guard.assertOk();
+      if (ownIdOf(other) === id) return false;
+    }
+    foundForgotten.set(id, src);
+    return true;
   }
   // A source put off in this run keeps the row the index already has for it: deferred is not removed.
   function deferSource(src, srcKey, prev, reason, detail) {
@@ -4938,6 +5112,18 @@ async function buildRun(ctx, opts, box) {
       if (opts.onProgress) opts.onProgress({ phase: 'scan', done: done, total: sources.length, id: src.path });
       const srcKey = conversations.sourceKey(src);
       const prev = byKey[srcKey];
+      if (prev && prev.id && isForgotten(prev.id, forgotten)) {
+        if (unfinishedForgets.has(prev.id)) {
+          claimed.set(prev.id, srcKey);
+          next[prev.id] = prev;
+          report.skipped++;
+          continue;
+        }
+        removedIds.add(prev.id);
+        pendingDeletes.push(prev.id);
+        report.skipped++;
+        continue;
+      }
       const live = isLiveSource(src);
       let outcome = 'done';
       let marked = false;
@@ -5022,6 +5208,10 @@ async function buildRun(ctx, opts, box) {
           };
           marked = writeScanState(ctx, scanState);
         }
+        if (forgottenSource(src, srcKey, prev)) {
+          report.skipped++;
+          continue;
+        }
         const rawSess = rawJoint ? rawJoint.open(src, srcKey) : null;
         let conv;
         try {
@@ -5066,6 +5256,16 @@ async function buildRun(ctx, opts, box) {
             report,
             'warningsDropped',
           );
+        }
+        // Only a row that changed its id in this read can be found here; forgottenSource() has seen the others.
+        if (forgottenAs(src, srcKey, conv.id)) {
+          if (rawJoint) rawJoint.drop(srcKey);
+          if (prev && prev.id) {
+            removedIds.add(prev.id);
+            pendingDeletes.push(prev.id);
+          }
+          report.skipped++;
+          continue;
         }
         const id = claimId(conv.id, srcKey);
         const had = meta.sources[id] || prev;
@@ -5345,10 +5545,15 @@ async function buildRun(ctx, opts, box) {
   const full = !scanStop && !(opts.apps && opts.apps.length) && !opts.limitSources && !sources.truncated;
   const nowIsoForGone = () => (ctx.now && ctx.now()) || new Date().toISOString();
   if (full) {
+    foundForgotten.forEach((src, id) => _convforget.nameForgotten(ctx, id, src, forgetCore()));
     const claimedKeys = new Set(claimed.values());
     Object.keys(meta.sources).forEach((id) => {
       if (!next[id]) {
         const s = meta.sources[id];
+        if (unfinishedForgets.has(id)) {
+          next[id] = s;
+          return;
+        }
         const sk = conversations.sourceKey(s);
         // In a full build, any row from our initial meta snapshot that was not produced by this
         // scan is removed: either its sourceKey was discovered and claimed by a newer id (e.g. an
@@ -5570,6 +5775,7 @@ async function buildRun(ctx, opts, box) {
         sources: sources,
         rows: next,
         skipKeys: deferredKeys,
+        forgotten: forgotten,
         guard: guard,
         opts: opts,
         // The word-list mask of this run's filter (the local model, if any, only adds its own verdicts in prepare()).
@@ -5718,7 +5924,6 @@ const RAW_SCHEME = 1;
 const RAW_COMMIT_SOURCES = 50;
 const RAW_COMMIT_MS = 30 * 1000;
 const RAW_FLUSH_BYTES = 1048576;
-const RAW_LOCK_STALE_MS = 2 * 60 * 60 * 1000;
 const RAW_LOCK_POLL_MS = 200;
 // How long a raw build waits for a raw-embedding slice to hand the lock back (a slice is at most
 // RAW_EMBED_SLICE_MS of work and duty sleep, plus one batch in flight).
@@ -5768,10 +5973,11 @@ function listRawShardSliceLocks(rctx) {
   }
   return out;
 }
-// The holder of a raw lock (build or shard slice) is at work: its process runs and the lock is not hours old.
+// The holder of a raw lock (build or shard slice) is at work. Its age does not count: a build that slept with the
+// Mac goes on, and a second writer would append to the same chunk files.
 function rawLockLive(cur) {
-  const age = cur && cur.startedAt ? Date.now() - Date.parse(cur.startedAt) : Infinity;
-  return !!(cur && pidAlive(cur.pid) && age < RAW_LOCK_STALE_MS);
+  const written = cur && cur.startedAt ? Date.parse(cur.startedAt) : NaN;
+  return Number.isFinite(written) && _lockowner.ownerLive(cur.pid, written);
 }
 function rawBuildLockState(rctx) {
   let cur = null;
@@ -6344,6 +6550,13 @@ function makeRawJoint(ctx, opts, guard, mask) {
     if (old) old.discard();
     j.results.set(key, res);
   };
+  // Now and not at the end: a source read later must not count this one's items as stored.
+  j.drop = function (key) {
+    const res = j.results.get(key);
+    if (!res) return;
+    j.results.delete(key);
+    res.discard();
+  };
   j.discardAll = function () {
     for (const res of j.results.values()) res.discard();
     j.results.clear();
@@ -6391,6 +6604,10 @@ async function buildRaw(ctx, a) {
     return out;
   }
   const meta = readMeta(rctx) || emptyMeta();
+  // A forgotten row that is still here belongs to a forget that could not be finished (finishPending). It stays: its
+  // chunk file holds the only copy of what other conversations share with it, and only the forget moves that over.
+  const forgotten = a.forgotten || new Set();
+  const removedIds = new Set();
   const next = Object.assign(Object.create(null), meta.sources);
   const byKey = new Map();
   Object.keys(a.rows || {}).forEach((id) => {
@@ -6402,7 +6619,7 @@ async function buildRaw(ctx, a) {
   for (const src of a.sources || []) {
     const key = conversations.sourceKey(src);
     const row = key && byKey.get(key);
-    if (!row || !row.id) continue;
+    if (!row || !row.id || forgotten.has(keyOf(row.id))) continue;
     out.sources++;
     if (joint && joint.results.has(key)) {
       adopt.push({ src: src, row: row, key: key });
@@ -6448,7 +6665,7 @@ async function buildRaw(ctx, a) {
       beforeMerge: function () {
         for (const r of moves) fs.renameSync(r.tmp, r.dest);
       },
-      removedIds: new Set(),
+      removedIds: removedIds,
       metaLockTimeoutMs: opts.metaLockTimeoutMs,
     });
     if (!ok) return false;
@@ -6868,9 +7085,100 @@ function inspectLayerSpaces(lctx, meta, buildSpace, opts) {
   };
 }
 
+// The two stores resolveSearchSpace() chooses between, as inspectLayerSpaces() describes them, counted from the lists
+// alone: no look at the disk for each vector file. semantic() notices when the files are not what the lists say and
+// asks again with `reads.full`; what that look found is kept in the summary (`checked`), so it happens once.
+// Null: a case this does not know, inspect the layer.
+function listedSpaces(ctx, meta, build, reads) {
+  const emb = meta.embedding && meta.embedding.space ? meta.embedding : null;
+  const ids = Object.keys(meta.sources);
+  const buildFile = spaceVecPath(ctx, build.hash);
+  const hasBuildFile = fs.existsSync(buildFile);
+  const doc = hasBuildFile ? searchSpaceVec(ctx, build.hash, reads) : null;
+  if (!emb && (!doc || ids.some((id) => meta.sources[id].vec))) return null;
+  const seen = (meta.summary && meta.summary.checked) || null;
+  const checked = seen && seen.build === build.hash && seen.vecStamp === _convsummary.stampOf(buildFile) ? seen : null;
+  reads.unchecked = !checked;
+  let legacy = null;
+  if (emb) {
+    const isBuild = emb.space === build.hash && !hasBuildFile;
+    let n = { chunks: 0, dims: 0 };
+    if (checked) n = checked.legacy;
+    else {
+      for (const id of ids) {
+        const v = meta.sources[id].vec;
+        if (!v || v.space !== emb.space || !v.dim || !v.count) continue;
+        n.chunks += v.count;
+        if (!n.dims) n.dims = v.dim;
+      }
+    }
+    const url = resolveLegacySpaceUrl(emb, isBuild ? build : null);
+    legacy = {
+      space: emb.space,
+      url: url,
+      model: emb.model || (isBuild ? build.model : null),
+      host: emb.host || hostOfUrl(url),
+      remote: typeof emb.remote === 'boolean' ? emb.remote : !isLoopback(url),
+      dims: n.dims || emb.dims || (isBuild ? build.dims : 0) || null,
+      requestedDims: emb.dims || (isBuild ? build.dims : 0) || 0,
+      embeddedChunks: n.chunks,
+      isLegacy: true,
+    };
+  }
+  let n = { chunks: 0, dims: 0 };
+  if (checked) n = checked.space;
+  else if (doc) {
+    for (const id of ids) {
+      const r = doc.rows[id];
+      if (!r || !r.dim || !r.count) continue;
+      const sum = _convsummary.rowSum(r);
+      if (!sum || sum !== _convsummary.rowSum(meta.sources[id])) continue;
+      n.chunks += r.count;
+      if (!n.dims) n.dims = r.dim;
+    }
+  }
+  const url = (doc && doc.url) || build.url;
+  return {
+    legacy: legacy,
+    build: {
+      space: build.hash,
+      url: url,
+      model: (doc && doc.model) || build.model,
+      host: doc ? doc.host || hostOfUrl(url) : build.host,
+      remote: doc ? (typeof doc.remote === 'boolean' ? doc.remote : !isLoopback(url)) : build.remote,
+      dims: n.dims || (doc && doc.dims) || build.dims || null,
+      requestedDims: (doc && doc.dims) || build.dims || 0,
+      embeddedChunks: n.chunks,
+      isLegacy: false,
+    },
+  };
+}
+
+// The look at every vector file, for a search. It comes after a search that found files missing, and its counts go
+// into the summary.
+function inspectedForSearch(ctx, meta, build, reads) {
+  const insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+  const count = (e) => ({ chunks: (e && e.embeddedChunks) || 0, dims: (e && e.vectorBytes && e.dims) || 0 });
+  if (reads.recheck) {
+    saveMetaSummary(ctx, reads.recheck, meta, {
+      build: build.hash,
+      vecStamp: _convsummary.stampOf(spaceVecPath(ctx, build.hash)),
+      legacy: count(insp.legacy),
+      space: count(insp.build),
+    });
+  }
+  return insp;
+}
+
+// Without `opts._read` this looks at the vector files on disk (`conv status`, the builds); a search passes it.
 function resolveSearchSpace(ctx, opts) {
   opts = opts || {};
-  const meta = readMeta(ctx);
+  const reads = opts._read || null;
+  let meta = reads ? searchMeta(ctx, reads) : readMeta(ctx);
+  // An index of before meta.embedding describes its space in the vector rows, more fully than a summary keeps them.
+  if (meta && meta.summary && !(meta.embedding && meta.embedding.space) && legacySpaceHashOf(ctx, meta)) {
+    meta = readMeta(ctx);
+  }
   const build = buildSpaceOf(ctx, opts);
   const policy = opts.searchSpace || cfgGet(ctx, 'conv.searchSpace', 'auto');
   if (!meta) {
@@ -6917,7 +7225,13 @@ function resolveSearchSpace(ctx, opts) {
     }
     insp = { legacy: leg, build: null };
   } else {
-    insp = inspectLayerSpaces(ctx, meta, build, { layer: 'main', includeBytes: false });
+    insp = reads && !reads.full ? listedSpaces(ctx, meta, build, reads) : null;
+    if (!insp) {
+      const whole = (meta.summary && readMeta(ctx)) || meta;
+      insp = reads
+        ? inspectedForSearch(ctx, whole, build, reads)
+        : inspectLayerSpaces(ctx, whole, build, { layer: 'main', includeBytes: false });
+    }
   }
   const leg = insp.legacy;
   const bld = insp.build;
@@ -7270,8 +7584,7 @@ async function embedRawRun(ctx, opts) {
   const clock = typeof opts.clock === 'function' ? opts.clock : Date.now;
   const shard = parseShard(opts.shard);
   const embedUrl = validateEmbedUrl(opts.embedUrl);
-  const embedUrlFallback = !!opts.embedUrlFallback;
-  if (embedUrlFallback && !embedUrl) {
+  if (opts.embedUrlFallback && !embedUrl) {
     throw new Error('--embed-url-fallback requires --embed-url');
   }
   const holdFiles = normalizeHoldFiles(opts.holdFiles);
@@ -7432,7 +7745,7 @@ async function embedRawRun(ctx, opts) {
     pauseMs,
   );
   guard.setNote(pacer.note);
-  const batchSize = opts.embedBatch > 0 ? Math.max(1, Math.min(512, Math.floor(Number(opts.embedBatch)))) : EMBED_BATCH;
+  const batchSize = embedBatchOf(opts);
   const maxChunks = opts.maxChunks > 0 ? Math.floor(Number(opts.maxChunks)) : Infinity;
   const ckSourcesCfg = cfgNumber(ctx, opts.embedCheckpointSources, 'conv.embedCheckpointSources');
   const ckSecCfg = cfgNumber(ctx, opts.embedCheckpointSec, 'conv.embedCheckpointSec');
@@ -7796,14 +8109,30 @@ async function embedRawRun(ctx, opts) {
     piiCustom: opts.piiCustom,
     residualCheck: opts.residualCheck,
   };
-  let activeEmbedUrl = embedUrl;
-  let activeTargetSpace = embedUrl ? Object.assign({}, space, { url: embedUrl, remote: !isLoopback(embedUrl) }) : space;
+  const fastSpace = embedUrl ? Object.assign({}, space, { url: embedUrl, remote: !isLoopback(embedUrl) }) : null;
+  const link = makeEmbedLink({
+    embedUrl: embedUrl,
+    spaceUrl: space.url,
+    fallback: !!opts.embedUrlFallback,
+    batchSize: batchSize,
+    clock: clock,
+    check: (texts) => verifySameSpace(texts, space, Object.assign({}, opts, { embedUrl: embedUrl })),
+    onFallback: function (info) {
+      recordAneFallback(ctx, Object.assign({ shard: shard, layer: 'raw' }, info), opts);
+      const f = { reason: info.cause, detail: info.detail, phase: info.phase };
+      report.fallback = Object.assign(f, { n: info.n, median: info.median, min: info.min });
+    },
+    log: guard.log,
+  });
+  // The endpoint of the next request, as a space: text for a remote one is masked and checked first.
+  const targetSpaceNow = () => (link.url ? fastSpace : space);
   const sampleSpace = embedUrl ? Object.assign({}, space, { remote: space.remote || !isLoopback(embedUrl) }) : space;
-  let lastCheck = null;
-  let runStatsOutcome = null;
+  // Taken from the chunk files, not embedded yet: what is left of a batch that went out in smaller requests.
+  let leftItems = [];
   // The next batch: chunks in row order, a batch may span rows.
   const nextBatch = function (want) {
     const items = [];
+    const activeTargetSpace = targetSpaceNow();
     while (items.length < want) {
       if (!cur) {
         if (qi >= queue.length) break;
@@ -7910,6 +8239,8 @@ async function embedRawRun(ctx, opts) {
         break;
       }
       if (!rlock) {
+        // Before the lock is taken: two slow endpoints must not keep the raw build waiting.
+        if (await link.recheck()) report.fastPathResumed = link.resumed;
         if (clock() - lastMainCheck >= RAW_EMBED_MAIN_CHECK_MS) {
           lastMainCheck = clock();
           const w = mainFirst();
@@ -7921,6 +8252,7 @@ async function embedRawRun(ctx, opts) {
         }
         if (!(await takeLock())) continue;
         cur = null;
+        leftItems = []; // the queue starts again at the first chunk without a vector
         if (!sameSpaceChecked && queue.length > 0) {
           const sampleTexts = [];
           for (let qi0 = 0; qi0 < queue.length && sampleTexts.length < SAME_SPACE_SAMPLE_MAX; qi0++) {
@@ -7955,48 +8287,17 @@ async function embedRawRun(ctx, opts) {
               }
             }
           }
-          const check = await verifySameSpace(sampleTexts, space, Object.assign({}, opts, { embedUrl: embedUrl }));
-          lastCheck = check;
-          report.sameSpaceCheck = check;
-          if (!check.ok) {
-            if (embedUrlFallback && check.reason !== 'space-unreachable') {
-              activeEmbedUrl = null;
-              activeTargetSpace = space;
-              runStatsOutcome = 'fallback';
-              const cause = fallbackCauseOf(check.reason);
-              recordAneFallback(
-                ctx,
-                {
-                  cause: cause,
-                  n: check.n,
-                  median: check.median,
-                  min: check.min,
-                  shard: shard,
-                  layer: 'raw',
-                },
-                opts,
-              );
-              report.fallback = {
-                reason: cause,
-                phase: 'check',
-                n: check.n,
-                median: check.median,
-                min: check.min,
-              };
-              sameSpaceChecked = true;
-            } else {
-              runStatsOutcome = 'refused';
-              report.ok = false;
-              report.error = check.error;
-              break;
-            }
-          } else {
-            runStatsOutcome = 'passed';
-            sameSpaceChecked = true;
+          const go = await link.start(sampleTexts);
+          report.sameSpaceCheck = link.lastCheck;
+          if (!go) {
+            report.ok = false;
+            report.error = link.lastCheck.error;
+            break;
           }
+          sameSpaceChecked = true;
         }
       }
-      const items = nextBatch(Math.min(batchSize, maxChunks - report.embeddedChunks));
+      const items = leftItems.length ? leftItems : nextBatch(Math.min(batchSize, maxChunks - report.embeddedChunks));
       if (!items.length) {
         report.complete = skipped.size === 0;
         if (misalignedSkipped) report.skippedSources = misalignedSkipped;
@@ -8008,7 +8309,7 @@ async function embedRawRun(ctx, opts) {
         break;
       }
       guard.step('embed-raw', done, total);
-      const embedBatchVia = async function (targetUrl, targetSpace) {
+      const embedBatchVia = async function (targetSpace) {
         const sendItems = [];
         const texts = [];
         const refusedRows = new Set();
@@ -8026,72 +8327,44 @@ async function embedRawRun(ctx, opts) {
           sendItems.push(it);
           texts.push(prep.text.slice(0, EMBED_MAX_CHARS));
         }
-        if (!sendItems.length) return { items: [], vecs: [], work: 0 };
+        if (!sendItems.length) return { items: [], left: [], vecs: [], work: 0 };
         const w0 = clock();
         let res = null;
         let lastErr = null;
         const rawEmbedOpts = {
-          url: targetUrl,
+          url: targetSpace.url,
           model: space.model,
           post: opts.post,
           timeoutMs: opts.timeoutMs,
         };
         if (space.dims > 0) rawEmbedOpts.dimensions = space.dims;
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            res = await _embed.embed(texts, rawEmbedOpts);
-            lastErr = null;
-            break;
-          } catch (e) {
-            lastErr = e;
-            if (attempt < 3) await nap(1500 * attempt);
-          }
+        try {
+          res = await _embed.embedSome(texts, rawEmbedOpts, link.size(), { sleep: nap });
+        } catch (e) {
+          lastErr = e;
         }
         const work = Math.max(0, clock() - w0);
         report.requests++;
         report.workMs += work;
         if (lastErr) throw lastErr;
-        if (!Array.isArray(res) || res.length !== texts.length)
+        const vecs = res.vectors;
+        if (!Array.isArray(vecs) || vecs.length !== res.count)
           throw new Error(
-            'embedding endpoint returned ' + (res ? res.length : 0) + ' vectors for ' + texts.length + ' inputs',
+            'embedding endpoint returned ' + (vecs ? vecs.length : 0) + ' vectors for ' + res.count + ' inputs',
           );
-        res.forEach((v) => {
+        vecs.forEach((v) => {
           if (!Array.isArray(v) || !v.length) throw new Error('embedding endpoint returned an empty vector');
         });
-        return { items: sendItems, vecs: res, work: work };
+        return { items: sendItems.slice(0, res.count), left: sendItems.slice(res.count), vecs: vecs, work: work };
       };
       let batchResult;
       try {
-        batchResult = await embedBatchVia(activeEmbedUrl || space.url, activeTargetSpace);
+        batchResult = await embedBatchVia(targetSpaceNow());
       } catch (e) {
-        if (activeEmbedUrl && embedUrlFallback) {
-          activeEmbedUrl = null;
-          activeTargetSpace = space;
-          runStatsOutcome = 'fallback';
-          recordAneFallback(
-            ctx,
-            {
-              cause: 'transport-error',
-              n: lastCheck ? lastCheck.n : null,
-              median: lastCheck ? lastCheck.median : null,
-              min: lastCheck ? lastCheck.min : null,
-              shard: shard,
-              layer: 'raw',
-            },
-            opts,
-          );
-          report.fallback = {
-            reason: 'transport-error',
-            phase: 'mid-run',
-            n: lastCheck ? lastCheck.n : null,
-            median: lastCheck && typeof lastCheck.median === 'number' ? lastCheck.median : null,
-            min: lastCheck && typeof lastCheck.min === 'number' ? lastCheck.min : null,
-          };
-          batchResult = await embedBatchVia(space.url, space);
-        } else {
-          throw e;
-        }
+        if (!link.failed(e)) throw e;
+        batchResult = await embedBatchVia(targetSpaceNow());
       }
+      leftItems = batchResult.left;
       const sentItems = batchResult.items;
       const got = batchResult.vecs;
       const work = batchResult.work;
@@ -8137,9 +8410,7 @@ async function embedRawRun(ctx, opts) {
       report.error = (e && e.message) || String(e);
     }
   } finally {
-    if (embedUrl && runStatsOutcome) {
-      recordEmbedUrlStats(ctx, runStatsOutcome, lastCheck, opts);
-    }
+    if (link.outcome) recordEmbedUrlStats(ctx, link, opts);
     try {
       letGo(true);
     } finally {
@@ -8206,8 +8477,10 @@ function stripInternal(row) {
 function catalog(ctx, opts) {
   opts = opts || {};
   const meta = readMeta(ctx);
+  const forgotten = forgottenKeysOf(ctx);
   if (meta && !opts.refresh) {
     const rows = Object.keys(meta.sources)
+      .filter((id) => !isForgotten(id, forgotten))
       .map((id) => meta.sources[id])
       .map(stripInternal)
       .filter((s) => !(opts.excludeSubagents && s.surface === 'subagent'))
@@ -8235,7 +8508,7 @@ function catalog(ctx, opts) {
   // The fallback branch has no manifest, so the account is resolved here — the same
   // attributor the build uses, so both paths answer identically.
   const accounts = _convaccounts.attributor(ctx);
-  const rows = r.conversations
+  const listed = r.conversations
     .map((c) =>
       Object.assign(
         {},
@@ -8248,7 +8521,14 @@ function catalog(ctx, opts) {
         c.source && c.source.subId ? { subId: c.source.subId } : {},
       ),
     )
-    .map((s) => Object.assign({}, s, accounts.fields(s)))
+    .map((s) => Object.assign({}, s, accounts.fields(s)));
+  const rows = _convforget
+    .withoutForgotten(ctx, forgotten, listed, (s) => s.id, meta)
+    .map((s) =>
+      isForgotten(s.id, forgotten)
+        ? Object.assign({}, s, { id: _convforget.secondId(s.id, conversations.sourceKey(s)) })
+        : s,
+    )
     .filter((s) => !opts.sinceMs || Date.parse(s.updatedAt || '') >= opts.sinceMs)
     .filter(
       (s) =>
@@ -8583,7 +8863,7 @@ async function rescrub(ctx, opts) {
           }
           if (diskMeta && metaDirty) {
             diskMeta.stats = countStats(diskMeta.sources);
-            const doWrite = () => _fsutil.atomicWriteChunks(metaPath(layerCtx), metaPieces(diskMeta), 0o600);
+            const doWrite = () => writeMetaFile(layerCtx, diskMeta);
             if (metaWriter) metaWriter(metaPath(layerCtx), diskMeta, doWrite);
             else doWrite();
           }
@@ -9016,10 +9296,13 @@ function parseSince(s, nowMs) {
 
 function activeSources(ctx, meta, opts) {
   opts = opts || {};
+  const forgotten = forgottenKeysOf(ctx);
   const keys = [];
   Object.keys(meta.sources).forEach((id) => {
     const s = meta.sources[id];
-    if (opts.excludeSubagents && s.surface === 'subagent') return;
+    if (isForgotten(id, forgotten)) return;
+    // A subagent's "user" is the agent that started it, never the owner.
+    if ((opts.excludeSubagents || opts.mine) && s.surface === 'subagent') return;
     if (!matchesApps(s, opts.apps)) return;
     if (opts.sinceMs && Date.parse(s.updatedAt || '') < opts.sinceMs) return;
     if (
@@ -9095,6 +9378,43 @@ function diversify(hits, perConv) {
     out.push(h);
   }
   return out;
+}
+
+// `--mine` (FAB-5087): the token sidecar counts a whole chunk, so a term that only the answer holds would
+// count as the owner's. The matching chunks are read again and scored on the owner's own words; a chunk
+// where none of the terms is theirs drops out. Best matches first, and at most MINE_MAX_CONVS
+// conversations are read: how many were left unread is reported, never hidden.
+const MINE_MAX_CONVS = 5000;
+function rescoreMine(ctx, scored, scoreOf) {
+  const byConv = new Map();
+  scored.forEach((h) => {
+    const list = byConv.get(h.id);
+    if (list) list.push(h);
+    else byConv.set(h.id, [h]);
+  });
+  const out = [];
+  let read = 0;
+  for (const [id, list] of byConv) {
+    if (++read > MINE_MAX_CONVS) break;
+    const own = _convmine.ownerTexts(readChunks(chunkPath(ctx, id)), CHUNK_OVERLAP);
+    list.forEach((h) => {
+      const toks = own[h.chunk] ? _bm25.tokenize(own[h.chunk]) : [];
+      if (!toks.length) return;
+      const count = new Map();
+      toks.forEach((t) => count.set(tokenHash(t), (count.get(tokenHash(t)) || 0) + 1));
+      const tf = h.tf.map((pair) => [pair[0], count.get(tokenHash(pair[0])) || 0]).filter((pair) => pair[1]);
+      if (tf.length) out.push({ id: id, chunk: h.chunk, score: scoreOf(tf, toks.length) });
+    });
+  }
+  out.sort((a, b) => b.score - a.score);
+  return { scored: out, unread: Math.max(0, byConv.size - MINE_MAX_CONVS) };
+}
+
+// What a hit shows of its chunk: the whole text, or under `--mine` only the owner's words ('' = no hit).
+function hitText(chunks, i, opts, ownCache, id) {
+  if (!opts.mine) return chunks[i].text;
+  if (!ownCache.has(id)) ownCache.set(id, _convmine.ownerTexts(chunks, CHUNK_OVERLAP));
+  return ownCache.get(id)[i];
 }
 
 // ---- typo tolerance ------------------------------------------------------------------------
@@ -9192,6 +9512,10 @@ function scanTokens(ctx, meta, keys, qhash) {
   let totalLen = 0;
   let totalDocs = 0;
   const wanted = new Set(qhash.values());
+  // Which low halves of a hash can be a query term at all. One byte looked up here answers for all but a few of the
+  // tens of millions of records of a large index, and only those few reach the Map.
+  const maybe = new Uint8Array(65536);
+  for (const h of qhash.keys()) maybe[h & 0xffff] = 1;
   // A source without a token sidecar (older index, torn file) is still searchable: tokenize
   // its text directly. Same tokenizer, same result — just slower.
   const textFallback = function (id) {
@@ -9228,10 +9552,6 @@ function scanTokens(ctx, meta, keys, qhash) {
     let off = 0;
     let n = 0;
     let ok = true;
-    // The bytes are read with Buffer.readUInt32LE on purpose: a Uint16Array view over the same
-    // bytes was measured and is only ~6% faster on this loop, because the cost is the ~13
-    // million Map lookups, not the reads — and the view has to mask every uint32 back to
-    // unsigned, which is easy to get wrong.
     while (off + 6 <= buf.length) {
       const len = buf.readUInt32LE(off);
       const count = buf.readUInt16LE(off + 4);
@@ -9243,6 +9563,7 @@ function scanTokens(ctx, meta, keys, qhash) {
       localLen += len;
       let hit = null;
       for (let p = off + 6; p < end; p += 6) {
+        if (maybe[buf[p] | (buf[p + 1] << 8)] === 0) continue;
         const term = qhash.get(buf.readUInt32LE(p));
         if (term !== undefined) (hit || (hit = [])).push([term, buf.readUInt16LE(p + 4)]);
       }
@@ -9264,7 +9585,7 @@ function scanTokens(ctx, meta, keys, qhash) {
 function lexical(ctx, query, opts) {
   opts = opts || {};
   ensureTokenVersion(ctx);
-  const meta = readMeta(ctx);
+  const meta = searchMeta(ctx, searchReads(opts));
   const qterms = _bm25.tokenize(query);
   if (!meta) return { ok: false, reason: 'no-index', hits: [] };
   if (!qterms.length) return { ok: true, hits: [], scanned: 0 };
@@ -9334,24 +9655,32 @@ function lexical(ctx, query, opts) {
     });
   });
   const N = totalDocs;
-  const scored = docs.map((d) => {
+  const scoreOf = (tf, len) => {
     let score = 0;
-    d.tf.forEach((pair) => {
+    tf.forEach((pair) => {
       const q = pair[0];
       const f = pair[1];
       const n = df[q] || 1;
       const idf = Math.log(1 + (N - n + 0.5) / (n + 0.5));
-      const part = (idf * (f * (_bm25.K1 + 1))) / (f + _bm25.K1 * (1 - _bm25.B + (_bm25.B * d.len) / (avgdl || 1)));
+      const part = (idf * (f * (_bm25.K1 + 1))) / (f + _bm25.K1 * (1 - _bm25.B + (_bm25.B * len) / (avgdl || 1)));
       score += weight[q] === undefined ? part : part * weight[q];
     });
-    return { id: d.id, chunk: d.n, score: score };
-  });
+    return score;
+  };
+  let scored = docs.map((d) => ({ id: d.id, chunk: d.n, score: scoreOf(d.tf, d.len), tf: d.tf }));
   scored.sort((a, b) => b.score - a.score);
+  let mineUnread = 0;
+  if (opts.mine) {
+    const own = rescoreMine(ctx, scored, scoreOf);
+    scored = own.scored;
+    mineUnread = own.unread;
+  }
   // Hydrate only what can reach the page: text, role and ts come from the chunk file. Reading a
   // chunk file costs a file read plus a JSON parse per line, and most of the top candidates
   // belong to a conversation that is already on the page.
   const cap = opts.perConv == null ? 1 : Math.max(1, opts.perConv);
   const chunkCache = new Map();
+  const ownCache = new Map();
   const hits = [];
   const seen = Object.create(null);
   // Forked and resumed sessions contain the very same turns, so the best hits for a query are
@@ -9372,6 +9701,8 @@ function lexical(ctx, query, opts) {
     }
     const c = chunks[h.chunk];
     if (!c) continue;
+    const shown = hitText(chunks, h.chunk, opts, ownCache, h.id);
+    if (!shown) continue;
     const twin = c.h && seenHash.get(c.h);
     if (twin) {
       foldTwin(twin, h.id);
@@ -9380,7 +9711,7 @@ function lexical(ctx, query, opts) {
     }
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
-    const maskedBody = _convmask.maskConvOutput(c.text);
+    const maskedBody = _convmask.maskConvOutput(shown);
     const maskedTitle = _convmask.maskConvOutput(src.title || '');
     const hitMasked = maskedBody.count + maskedTitle.count;
     totalMasked += hitMasked;
@@ -9395,7 +9726,7 @@ function lexical(ctx, query, opts) {
       account: src.account || null,
       accountConfidence: src.accountConfidence || null,
       chunk: c.n,
-      role: c.role,
+      role: opts.mine ? 'user' : c.role,
       ts: c.ts,
       score: h.score,
       chunkHash: c.h || null,
@@ -9412,6 +9743,7 @@ function lexical(ctx, query, opts) {
   }
   const result = { ok: true, hits: hits, scanned: totalDocs, collapsed: collapsed, masked: totalMasked };
   if (fuzzy) result.fuzzy = fuzzy;
+  if (mineUnread) result.mineUnread = mineUnread;
   return result;
 }
 
@@ -9504,6 +9836,18 @@ function spaceRowsOf(ctx, chosen, isRaw, inLegacy) {
   return rows;
 }
 
+// Do the vectors of this row belong to the present chunks? Two rows of which one keeps no chunk hashes are not compared.
+function sameHashes(row, src) {
+  if (Array.isArray(row.chunkHashes) && Array.isArray(src.chunkHashes)) {
+    return (
+      row.chunkHashes.length === src.chunkHashes.length && row.chunkHashes.every((h, i) => h === src.chunkHashes[i])
+    );
+  }
+  const a = _convsummary.rowSum(row);
+  const b = _convsummary.rowSum(src);
+  return !a || !b || a === b;
+}
+
 function sourceRowOk(meta, id, isRaw, inLegacy, spRows) {
   const src = meta.sources[id];
   if (!src) return null;
@@ -9514,11 +9858,7 @@ function sourceRowOk(meta, id, isRaw, inLegacy, spRows) {
   }
   const r = spRows && spRows[id];
   if (!r || !r.dim || !r.count) return null;
-  if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(src.chunkHashes)) {
-    const same =
-      r.chunkHashes.length === src.chunkHashes.length && r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
-    if (!same) return null;
-  }
+  if (!isRaw && !sameHashes(r, src)) return null;
   return r;
 }
 
@@ -9540,7 +9880,8 @@ function chunkHashesOf(meta, id, row) {
 // entry's validity. This reads meta and the space rows only, never a vector file.
 function presentOf(meta, keys, isRaw, inLegacy, spRows, chosenHash) {
   const out = [];
-  for (const id of keys) {
+  for (let place = 0; place < keys.length; place++) {
+    const id = keys[place];
     const row = presentRowOf(meta, id, isRaw, inLegacy, spRows, chosenHash);
     if (!row) continue;
     out.push({
@@ -9548,12 +9889,23 @@ function presentOf(meta, keys, isRaw, inLegacy, spRows, chosenHash) {
       dim: row.dim,
       count: row.count,
       chunkHashes: chunkHashesOf(meta, id, row),
+      sig: sigInSummary(meta.sources[id], row),
+      place: place, // in the order of the search list, which decides between equal scores
     });
   }
   return out;
 }
 
+// The sig a summary holds ready; undefined: make it from the hashes; null: the hashes are known only to a file this
+// search did not read, so the source counts as changed and is scanned exactly.
+function sigInSummary(src, row) {
+  if (row.sig) return row.sig;
+  if (Array.isArray(row.chunkHashes) || Array.isArray(src.chunkHashes)) return undefined;
+  return row.hashesSum || src.hashesSum ? null : undefined;
+}
+
 function presentSig(entry, chosenHash) {
+  if (entry.sig !== undefined) return entry.sig;
   return _convbits.sigOf({
     spaceHash: chosenHash,
     dim: entry.dim,
@@ -9645,12 +9997,7 @@ function scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, wan
     } else {
       const r = spRows[id];
       if (!r || !r.dim || !r.count) continue;
-      if (!isRaw && Array.isArray(r.chunkHashes) && Array.isArray(src.chunkHashes)) {
-        const same =
-          r.chunkHashes.length === src.chunkHashes.length &&
-          r.chunkHashes.every((h, idx) => h === src.chunkHashes[idx]);
-        if (!same) continue;
-      }
+      if (!isRaw && !sameHashes(r, src)) continue;
       vecs = loadSpaceVectors(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
       dim = r.dim;
       count = r.count;
@@ -9712,43 +10059,59 @@ function vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows) {
   };
 }
 
-async function readRowVectors(spec, rowList) {
-  const bpe = spec.dtype === 'f16' ? 2 : 4;
-  const rowBytes = spec.dim * bpe;
+// The wanted rows of one source, one read each. A missing file, a short row or a read error leaves rows out, like a
+// missing vector file in the full scan.
+function rowPlan(spec, rowList) {
+  const size = spec.dim * (spec.dtype === 'f16' ? 2 : 4);
+  return rowList.filter((row) => row >= 0 && row < spec.count).map((row) => ({ row: row, at: row * size, size: size }));
+}
+
+function rowOf(spec, ab) {
+  return spec.dtype === 'f16' ? decodeF16(Buffer.from(ab)) : new Float32Array(ab);
+}
+
+function readRowsSync(spec, rowList) {
   const out = new Map();
-  let fh;
+  let fd = null;
   try {
-    fh = await fs.promises.open(spec.file, 'r');
-  } catch {
-    return out;
-  }
-  try {
-    for (const row of rowList) {
-      if (row < 0 || row >= spec.count) continue;
-      const ab = new ArrayBuffer(rowBytes);
-      const buf = Buffer.from(ab);
-      let got = 0;
-      while (got < rowBytes) {
-        const r = await fh.read(buf, got, rowBytes - got, row * rowBytes + got);
-        if (!r.bytesRead) break;
-        got += r.bytesRead;
-      }
-      if (got < rowBytes) continue;
-      out.set(row, spec.dtype === 'f16' ? decodeF16(buf) : new Float32Array(ab));
+    fd = fs.openSync(spec.file, 'r');
+    for (const p of rowPlan(spec, rowList)) {
+      const ab = new ArrayBuffer(p.size);
+      if (fs.readSync(fd, new Uint8Array(ab), 0, p.size, p.at) === p.size) out.set(p.row, rowOf(spec, ab));
     }
   } catch {
-    /* a read error skips the rest of this source, like a missing vector file in the full scan */
+    /* the rest of this source is left out */
   } finally {
-    try {
-      await fh.close();
-    } catch {
-      /* ignore */
-    }
+    if (fd !== null) fs.closeSync(fd);
   }
   return out;
 }
 
-async function loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows) {
+async function readRowsAsync(spec, rowList) {
+  const out = new Map();
+  let fd = null;
+  try {
+    fd = await fsOpen(spec.file, 'r');
+    for (const p of rowPlan(spec, rowList)) {
+      const ab = new ArrayBuffer(p.size);
+      const got = await fsRead(fd, new Uint8Array(ab), 0, p.size, p.at);
+      if (got.bytesRead === p.size) out.set(p.row, rowOf(spec, ab));
+    }
+  } catch {
+    /* the rest of this source is left out */
+  } finally {
+    if (fd !== null) fs.close(fd, () => {});
+  }
+  return out;
+}
+
+const ROWS_SYNC_MS = 100;
+const ROWS_AT_ONCE = 32;
+
+// A few thousand rows from nearly as many files. When the files are in memory, one plain read after the other is ten
+// times faster than handing each to the thread pool; when they come from a slow disk, the pool reads several at once.
+// So: plain reads for a tenth of a second, and the pool for whatever is left then.
+async function loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows, syncMs) {
   const grouped = new Map();
   for (const c of cands) {
     let list = grouped.get(c.id);
@@ -9760,28 +10123,33 @@ async function loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, s
   }
   const ids = Array.from(grouped.keys());
   const results = new Map();
+  const specOf = (id) => vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows);
+  const keep = function (id, spec, rows) {
+    if (rows.size) results.set(id, { dim: spec.dim, rows: rows });
+  };
   let next = 0;
+  const until = performance.now() + (syncMs === undefined ? ROWS_SYNC_MS : syncMs);
+  while (next < ids.length && performance.now() < until) {
+    const id = ids[next++];
+    const spec = specOf(id);
+    if (spec) keep(id, spec, readRowsSync(spec, grouped.get(id)));
+  }
   async function worker() {
-    for (;;) {
-      const k = next++;
-      if (k >= ids.length) return;
-      const id = ids[k];
-      const spec = vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows);
-      if (!spec) continue;
-      const rows = await readRowVectors(spec, grouped.get(id));
-      if (rows.size) results.set(id, { dim: spec.dim, rows: rows });
+    while (next < ids.length) {
+      const id = ids[next++];
+      const spec = specOf(id);
+      if (spec) keep(id, spec, await readRowsAsync(spec, grouped.get(id)));
     }
   }
-  const workers = Math.max(1, Math.min(8, ids.length));
   const running = [];
-  for (let k = 0; k < workers; k++) running.push(worker());
+  for (let k = Math.min(ROWS_AT_ONCE, ids.length - next); k > 0; k--) running.push(worker());
   await Promise.all(running);
   return results;
 }
 
-async function scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want) {
+async function scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want, syncMs) {
   const t0 = Date.now();
-  const loaded = await loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows);
+  const loaded = await loadCandidateVectors(ctx, meta, chosen, cands, isRaw, inLegacy, spRows, syncMs);
   const scored = [];
   const covered = new Set();
   const unreadIds = new Set();
@@ -9865,21 +10233,22 @@ async function semantic(ctx, query, opts) {
     lastT = t;
     return dt;
   }
-  const meta = readMeta(ctx);
+  const reads = searchReads(opts);
+  const meta = searchMeta(ctx, reads);
   if (!meta) return { ok: false, reason: 'no-index', hits: [] };
   const metaMs = tick();
-  const chosen = (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
+  if (reads.chosen === undefined) reads.chosen = resolveSearchSpace(ctx, Object.assign({}, opts, { _read: reads }));
+  const chosen = reads.chosen;
   if (!chosen) return { ok: false, reason: 'no-vectors', hits: [] };
   const isRaw = meta.layer === 'raw';
   const keys = activeSources(ctx, meta, opts);
-  const placeOf = new Map();
-  keys.forEach((id, i) => placeOf.set(id, i));
   const legHash = legacySpaceHashOf(ctx, meta);
   const inLegacy = !!legHash && legHash === chosen.hash && !fs.existsSync(spaceVecPath(ctx, chosen.hash));
-  const spaceDoc = inLegacy ? null : readSpaceVec(ctx, chosen.hash);
+  const spaceDoc = inLegacy ? null : searchSpaceVec(ctx, chosen.hash, reads);
   const spJournal = !inLegacy && isRaw ? readRawJournal(ctx, chosen.hash) : null;
-  const spRows = !inLegacy ? Object.assign(Object.create(null), (spaceDoc && spaceDoc.rows) || {}) : null;
-  if (spJournal) {
+  let spRows = inLegacy ? null : (spaceDoc && spaceDoc.rows) || Object.create(null);
+  if (spJournal && spJournal.size) {
+    spRows = Object.assign(Object.create(null), spRows); // the shared copy stays as the file has it
     spJournal.forEach((v, id) => {
       if (v) spRows[id] = v;
       else delete spRows[id];
@@ -9904,14 +10273,12 @@ async function semantic(ctx, query, opts) {
   if (!opts.exact && !opts.fullScan) {
     bits = bitsOf(ctx, chosen, isRaw);
     if (bits) {
-      const byId = new Map();
-      for (const s of bits.sources) byId.set(s.id, s);
       validIds = [];
       invalid = [];
       for (const p of present) {
-        const e = byId.get(p.id);
+        const e = bits.byId.get(p.id);
         if (e && e.count === p.count && e.sig === presentSig(p, chosen.hash)) {
-          validIds.push({ id: p.id, place: placeOf.get(p.id) });
+          validIds.push({ id: p.id, place: p.place });
           validVectors += p.count;
         } else {
           invalid.push(p);
@@ -9958,13 +10325,14 @@ async function semantic(ctx, query, opts) {
   // exact cosine. It is never trusted blindly: a missing, cut or outdated entry falls back to the
   // full scan, and `--exact` always does. More than 1% unreadable candidates also mean the full
   // scan, so a deleted vector file cannot quietly shrink the answer.
-  const want = Math.max(50, (opts.limit || 10) * 20); // enough to survive diversify
+  const want = Math.max(50, (opts.limit || 10) * 20) * (opts.mine ? 5 : 1); // enough to survive diversify (and `mine`)
   let scored = null;
   let covered = 0;
   let observedDim = 0;
   let scanned = 0;
   let scan = 'full';
   let rowsMs = 0;
+  let missing = false; // more than 1% of the listed vectors cannot be read
   if (bits) {
     const select = typeof opts._selectBits === 'function' ? opts._selectBits : _convbits.select; // a test's own ranking
     const cands = select(bits, qv, validIds, bitsWantOf(ctx, totalVectors));
@@ -9972,9 +10340,21 @@ async function semantic(ctx, query, opts) {
     let unreadSources = 0;
     let fallback = false;
     if (cands.length) {
-      const ex = await scoreCandidates(ctx, meta, chosen, cands, qv, isRaw, inLegacy, spRows, want);
+      const ex = await scoreCandidates(
+        ctx,
+        meta,
+        chosen,
+        cands,
+        qv,
+        isRaw,
+        inLegacy,
+        spRows,
+        want,
+        opts._rowsSyncMs, // a test's own limit
+      );
       if (ex.unread / cands.length > 0.01) {
         fallback = true;
+        missing = true;
       } else {
         scored = ex.scored;
         unreadSources = ex.unreadSources;
@@ -9989,7 +10369,7 @@ async function semantic(ctx, query, opts) {
         const inv = scoreFullScan(
           ctx,
           meta,
-          invalid.map((p) => ({ id: p.id, place: placeOf.get(p.id) })),
+          invalid.map((p) => ({ id: p.id, place: p.place })),
           chosen,
           qv,
           inLegacy,
@@ -10016,6 +10396,7 @@ async function semantic(ctx, query, opts) {
   }
   if (!scored) {
     const full = scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, want);
+    if (present.length - full.covered > present.length / 100) missing = true;
     scored = full.scored;
     covered = full.covered;
     observedDim = full.observedDim;
@@ -10023,8 +10404,14 @@ async function semantic(ctx, query, opts) {
     scan = 'full';
     rowsMs += tick();
   }
+  // The space was chosen from the lists. When the vectors they name are not on disk, look at the files and choose again.
+  if (missing && !isRaw && reads.unchecked) {
+    freshReads(reads, { full: true, recheck: true });
+    return semantic(ctx, query, Object.assign({}, opts, { _read: reads }));
+  }
   const needlesForQuery = needles(_bm25.tokenize(query), query);
   const chunkCache = new Map();
+  const ownCache = new Map();
   const hits = [];
   // Hydrate only what can reach the page: one chunk per conversation until the page is full.
   // Reading a chunk file costs a file read plus a JSON parse per line, and most of the top
@@ -10048,6 +10435,8 @@ async function semantic(ctx, query, opts) {
     }
     const c = chunks[h.i];
     if (!c) continue;
+    const shown = hitText(chunks, h.i, opts, ownCache, h.id);
+    if (!shown) continue;
     const twin = c.h && seenHash.get(c.h);
     if (twin) {
       foldTwin(twin, h.id);
@@ -10056,7 +10445,7 @@ async function semantic(ctx, query, opts) {
     }
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
-    const maskedBody = _convmask.maskConvOutput(c.text);
+    const maskedBody = _convmask.maskConvOutput(shown);
     const maskedTitle = _convmask.maskConvOutput(src.title || '');
     const hitMasked = maskedBody.count + maskedTitle.count;
     totalMasked += hitMasked;
@@ -10071,7 +10460,7 @@ async function semantic(ctx, query, opts) {
       account: src.account || null,
       accountConfidence: src.accountConfidence || null,
       chunk: c.n,
-      role: c.role,
+      role: opts.mine ? 'user' : c.role,
       ts: c.ts,
       score: h.score,
       chunkHash: c.h || null,
@@ -10180,9 +10569,19 @@ async function search(ctx, query, opts) {
   opts = opts || {};
   const mode = opts.mode || (opts.semantic ? 'semantic' : 'lexical');
   const maskMap = opts._maskMap instanceof Map ? opts._maskMap : new Map();
-  const iopts = Object.assign({}, opts, { _maskMap: maskMap });
+  const iopts = Object.assign({}, opts, { _maskMap: maskMap, _read: searchReads(opts) });
   if (iopts.hasImage) return searchImages(ctx, query, iopts, mode);
-  const r = iopts.raw ? await searchLayers(ctx, query, iopts, mode) : await searchMode(ctx, query, iopts, mode);
+  iopts._read.keyed = true;
+  let r;
+  try {
+    // The raw layer holds what tools and models wrote: with `mine` there is nothing of it to search.
+    r =
+      iopts.raw && !iopts.mine
+        ? await searchLayers(ctx, query, iopts, mode)
+        : await searchMode(ctx, query, iopts, mode);
+  } finally {
+    keyedSources = null;
+  }
   if (!r || !r.hits) return r;
   if (iopts.account) {
     // activeSources() already narrows candidate sources to opts.account so the page fills up to
@@ -10207,16 +10606,16 @@ async function rawRanking(rctx, query, opts, mode) {
 // and every hit names its layer. A conversation may appear once per layer.
 async function searchLayers(ctx, query, opts, mode) {
   const page = opts.limit || 10;
-  const resolved = mode === 'lexical' ? null : (opts && opts._resolvedSpace) || resolveSearchSpace(ctx, opts);
+  const reads = opts._read;
+  if (mode !== 'lexical') reads.chosen = resolveSearchSpace(ctx, opts); // the main layer's choice holds for the raw one
   const wide = Object.assign({}, opts, {
     raw: false,
     account: null,
     limit: Math.max(page, 50),
-    ...(resolved ? { _resolvedSpace: resolved } : {}),
   });
   const main = await searchMode(ctx, query, Object.assign({}, wide, { _layer: 'main' }), mode);
   const rctx = rawCtx(ctx);
-  const raw = readMeta(rctx)
+  const raw = searchMeta(rctx, reads)
     ? await rawRanking(rctx, query, Object.assign({}, wide, { _layer: 'raw' }), mode)
     : { ok: true, hits: [], scanned: 0, reason: 'no-raw-layer' };
   if (!main.ok && main.reason !== 'no-index') return main;
@@ -10322,6 +10721,7 @@ async function searchMode(ctx, query, opts, mode) {
     };
     if (sem.space) out.semanticSpace = sem.space;
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
+    if (lex.mineUnread) out.mineUnread = lex.mineUnread;
     return out;
   }
   return { ok: false, reason: 'bad-mode', hits: [] };
@@ -10333,7 +10733,7 @@ function expandHit(ctx, hit, opts) {
   // A raw-layer hit reads the raw layer, and its neighbours only within the same item (FAB-2914 D2).
   const raw = hit.layer === 'raw';
   const lctx = raw ? rawCtx(ctx) : ctx;
-  const meta = readMeta(lctx);
+  const meta = opts && opts._read ? searchMeta(lctx, opts._read) : readMeta(lctx);
   if (!meta || !meta.sources[hit.id]) return null;
   const chunks = readChunks(chunkPath(lctx, hit.id));
   const span = Math.max(0, Number(opts && opts.expand) || 0);
@@ -10387,8 +10787,9 @@ function contextPack(ctx, query, hits, opts) {
   ];
   let used = lines.join('\n').length;
   let n = 0;
+  const reads = searchReads(null); // one copy of the index list for all hits
   for (const hit of hits) {
-    const ex = expandHit(ctx, hit, { expand: expand, stats: stats });
+    const ex = expandHit(ctx, hit, { expand: expand, stats: stats, _read: reads });
     if (!ex) continue;
     const s = ex.source;
     const appLabel = s.app + (s.surface === 'subagent' ? ' (subagent)' : '');
@@ -10681,6 +11082,9 @@ const IMAGE_DEFAULT_URL = _imagevec.DEFAULT_URL;
 const IMAGE_DEFAULT_MODEL = _imagevec.DEFAULT_MODEL;
 const IMAGE_SEARCH_INSTRUCTION = _imagevec.SEARCH_INSTRUCTION;
 
+const forgottenPath = _convforget.forgottenPath;
+const readForgotten = _convforget.readForgotten;
+
 export {
   metaPieces,
   SCHEMA_VERSION,
@@ -10725,6 +11129,9 @@ export {
   readChunks,
   loadFromIndex,
   forget,
+  forgottenPath,
+  readForgotten,
+  forgottenKeysOf,
   leftOnDiskText,
   build,
   rescrub,

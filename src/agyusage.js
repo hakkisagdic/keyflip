@@ -309,6 +309,31 @@ function poolStats(usageObj, poolKey) {
   };
 }
 
+// Did agy itself refuse the saved login, or was there just no answer? A timeout, a start that failed, an output keyflip
+// cannot read and a network or server fault are no verdict. agy's wording is not fixed, so an exit of its own for any
+// other reason counts as a refusal: a dead login must not be written into the live place again on every check.
+const AUTH_TEXT =
+  /unauth|\b40[13]\b|invalid_grant|revoked|expired|\blog(ged)?[- ]?(in|out)\b|\bsign(ed)?[- ]?(in|out)\b|authenticat|credential/i;
+const NO_VERDICT_TEXT =
+  /ENOTFOUND|EAI_AGAIN|ECONN|ETIMEDOUT|EPIPE|ENOSPC|EMFILE|network|no such host|dial tcp|connection|timed?[- ]?out|deadline|unavailable|overloaded|too many requests|rate.?limit|\b(429|5\d\d)\b|internal (server )?error|not found/i;
+function isLoginRefusal(res) {
+  if (!res || res.timedOut || res.error) return false;
+  const text = String(res.stderr || '') + '\n' + String(res.stdout || '');
+  if (res.code === 0) {
+    // an answer that is no usage table: a refusal only when it is an error that speaks of the login
+    try {
+      const j = JSON.parse(res.stdout);
+      return isObj(j) && j.status !== undefined && String(j.status).toUpperCase() !== 'SUCCESS' && AUTH_TEXT.test(text);
+    } catch {
+      return false;
+    }
+  }
+  if (res.code === 126 || res.code === 127 || res.code > 128) return false; // not started, or ended by a signal
+  return AUTH_TEXT.test(text) || !NO_VERDICT_TEXT.test(text);
+}
+
+// -> { status: 'ok' | 'unknown', readAt, credits, groups, windows, reason?, refused? }. refused: true only when agy
+// itself turned the login away.
 async function readUsage(ctx, opts) {
   opts = opts || {};
   const runner = typeof opts.runner === 'function' ? opts.runner : defaultRunner;
@@ -363,12 +388,13 @@ async function readUsage(ctx, opts) {
       : usageRes.timedOut
         ? 'agy did not answer within ' + Math.round(timeoutMs / 1000) + 's'
         : 'agy exited ' + usageRes.code + (usageRes.stderr ? ': ' + String(usageRes.stderr).trim().slice(0, 100) : '');
-    return { status: 'unknown', readAt: readAt, credits: null, groups: {}, windows: [], reason: why };
+    const out = { status: 'unknown', readAt: readAt, credits: null, groups: {}, windows: [], reason: why };
+    return isLoginRefusal(usageRes) ? Object.assign(out, { refused: true }) : out;
   }
 
   const parsed = parseUsageJson(usageRes.stdout);
   if (parsed.status !== 'ok') {
-    return {
+    const out = {
       status: 'unknown',
       readAt: readAt,
       credits: null,
@@ -376,6 +402,7 @@ async function readUsage(ctx, opts) {
       windows: [],
       reason: 'agy answered, but not with a usage table keyflip can read',
     };
+    return isLoginRefusal(usageRes) ? Object.assign(out, { refused: true }) : out;
   }
 
   let credits = null;

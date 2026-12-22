@@ -9,7 +9,7 @@ import { spawnSync } from 'child_process';
 import { pathToFileURL } from 'url';
 import * as lockfile from '../src/lockfile.js';
 import * as runner from '../src/runner.js';
-import { tmpdir } from './helpers.js';
+import { tmpdir, slow } from './helpers.js';
 import { raceForLock, deadPid } from './helpers-lockrace.js';
 
 const ID = 'j-20261220-120000-abcdef';
@@ -133,7 +133,7 @@ test('FAB-5248: a lock that cannot be created says why, and at once', function (
   fs.writeFileSync(path.join(runner.runnerDir(ctx), 'jobs'), ''); // a file where the folder of the records belongs
   const from = Date.now();
   assert.throws(() => runner._updateJob(ctx, ID, countUp), { code: 'ENOTDIR' });
-  assert.ok(Date.now() - from < 6000, 'it did not wait for a lock nobody holds');
+  assert.ok(Date.now() - from < 6000 * slow(), 'it did not wait for a lock nobody holds');
 });
 
 test('FAB-5248: one poll of a lock that stays empty makes few tries', function () {

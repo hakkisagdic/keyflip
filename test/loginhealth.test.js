@@ -560,7 +560,7 @@ test('the daemon asks the Keychain at most once per changed jar, and backs off a
     now: NOW,
     readSafeStorage: async function () {
       asks++;
-      return null; // denied / timed out
+      return null; // denied
     },
   };
   assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain-locked');
@@ -584,6 +584,42 @@ test('the daemon asks the Keychain at most once per changed jar, and backs off a
   assert.strictEqual((await loginhealth.recaptureApp(ctx, ok)).result, 'refreshed');
   assert.strictEqual((await loginhealth.recaptureApp(ctx, ok)).result, 'unchanged');
   assert.strictEqual(asks, 2);
+});
+
+test('an unanswered Keychain dialog pauses the app re-capture for hours, not a day; a skipped read does not pause it', async function () {
+  const ctx = clockCtx({ platform: 'darwin' });
+  appLogin(ctx, 'A', 'sessionKey A');
+  const state = () => JSON.parse(fs.readFileSync(loginhealth.healthPath(ctx), 'utf8'));
+  let answer = { code: 1, stdout: '', timedOut: true, skipped: true };
+  let asks = 0;
+  const at = async (ms) =>
+    (
+      await loginhealth.recaptureApp(ctx, {
+        isAppRunning: () => false,
+        now: NOW + ms,
+        allowKeychainPrompt: true,
+        run: () => (asks++, answer),
+        appauth: Object.assign({}, appauth, { detectAppAccount: () => ({ org: null, reason: 'x' }) }),
+      })
+    ).reason;
+  assert.strictEqual(await at(0), 'keychain-no-answer');
+  answer = { code: 1, stdout: '', timedOut: true };
+  assert.strictEqual(await at(0), 'keychain-no-answer', 'a skipped read showed no dialog, so the next pass asks');
+  for (let pass = 1; pass < 16; pass++)
+    assert.strictEqual(await at(pass * 15 * 60000), 'keychain did not answer earlier');
+  assert.strictEqual(asks, 2);
+  answer = { code: 0, stdout: 'pw\n' };
+  assert.strictEqual(await at(4 * 3600000), 'x', 'after the pause the key is read');
+  assert.strictEqual(asks, 3);
+  assert.strictEqual(state().appRecaptureAskAfter, null, 'an answer ends the pause');
+  assert.strictEqual(state().appRecaptureBlockedUntil, undefined);
+
+  appLogin(ctx, 'A', 'sessionKey B');
+  fs.utimesSync(appauth.cookiesPath(ctx), new Date(), new Date(Date.now() + 60000));
+  answer = { code: 128, stdout: '' }; // a refusal still holds for a day
+  assert.strictEqual(await at(5 * 3600000), 'keychain-locked');
+  assert.strictEqual(await at(10 * 3600000), 'keychain refused earlier');
+  assert.strictEqual(asks, 4);
 });
 
 test('the renewal pass builds its table without asking the Keychain for the app key', async function () {
@@ -644,7 +680,9 @@ test('health reports Copilot CLI account when signed in, and logged-out when mis
   assert.strictEqual(rNoKc.needsHumanWithin72h, true);
   assert.strictEqual(rNoKc.next, 'copilot login');
   assert.strictEqual(rNoKc.reason, 'signed out: run `copilot login`');
-  assert.ok(hNoKc.notices.some((n) => n.provider === 'copilot' && n.account === 'octodev' && n.fix === 'copilot login'));
+  assert.ok(
+    hNoKc.notices.some((n) => n.provider === 'copilot' && n.account === 'octodev' && n.fix === 'copilot login'),
+  );
 
   // 3. Cached 401 -> logged-out even if keychain has a stale token
   const hCached401 = await loginhealth.collect(
@@ -675,4 +713,51 @@ test('health reports Copilot CLI account when signed in, and logged-out when mis
   assert.strictEqual(rNoUser.status, 'logged-out');
   assert.strictEqual(rNoUser.needsHumanWithin72h, true);
   assert.strictEqual(rNoUser.next, 'copilot login');
+});
+
+// FAB-3513: an agy capture held back after a failed post-switch reading needs a person.
+test('health marks an agy capture whose login failed after a switch as needs-human', async function () {
+  const ctx = clockCtx({ appDataDir: undefined });
+  const caps = function () {
+    return [{ tool: 'antigravity', slug: 'acct-b', email: 'b@example.com', surfaces: ['cli'] }];
+  };
+  const held = await loginhealth.collect(
+    ctx,
+    quietProbes({
+      antigravityCaptures: caps,
+      antigravityLoginFailed: function () {
+        return { at: '2026-01-01T12:00:00.000Z', reason: 'x' };
+      },
+    }),
+  );
+  const r = held.rows.find((x) => x.provider === 'antigravity' && x.account === 'acct-b');
+  assert.strictEqual(r.status, 'needs-human');
+  assert.strictEqual(r.needsHumanWithin72h, true);
+  assert.strictEqual(r.renewal, 'human');
+  assert.strictEqual(r.next, 'sign in to Antigravity as b@example.com, then: keyflip antigravity capture acct-b');
+  assert.match(r.reason, /no agy reading after a switch at 2026-01-01T12:00:00.000Z/);
+
+  const plain = await loginhealth.collect(ctx, quietProbes({ antigravityCaptures: caps }));
+  const none = await loginhealth.collect(
+    ctx,
+    quietProbes({
+      antigravityCaptures: caps,
+      antigravityLoginFailed: function () {
+        return null;
+      },
+    }),
+  );
+  const throws = await loginhealth.collect(
+    ctx,
+    quietProbes({
+      antigravityCaptures: caps,
+      antigravityLoginFailed: function () {
+        throw new Error('disk');
+      },
+    }),
+  );
+  const pick = (h) => h.rows.find((x) => x.provider === 'antigravity' && x.account === 'acct-b');
+  assert.deepStrictEqual(pick(none), pick(plain));
+  assert.deepStrictEqual(pick(throws), pick(plain));
+  assert.notStrictEqual(pick(plain).status, 'needs-human');
 });

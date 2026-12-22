@@ -14,6 +14,7 @@ const PROFILE_PREFIX = 'keyflip:';
 const SECURITY = '/usr/bin/security';
 const NOT_FOUND = 44; // errSecItemNotFound
 const TIMEOUT_MS = 5000; // a locked keychain must not hang the CLI
+const RETRY_MS = 3000; // the second ask of a slow read: 5 s + 3 s stays under 10 s
 // `security -i` reads stdin with a ~4096-byte line buffer; a longer command line
 // is split and its tail is mis-parsed as a bogus command. Keep the whole
 // `add-generic-password … -X <hex>` line safely under that. A real Claude OAuth
@@ -61,10 +62,15 @@ class KeychainStore {
   _read(service) {
     const args = ['find-generic-password', '-s', service, '-a', this.account, '-w'].concat(this._tail());
     let r = this.run(SECURITY, args, undefined, { timeoutMs: Math.max(1, this._readLimit()) });
-    // A timeout on a busy machine is usually securityd queueing, not a locked keychain: ask once more
-    // before calling the read failed (a locked keychain or a refused ACL answers at once, not slowly).
-    if (r.code !== 0 && r.timedOut && this._readLimit() > 0)
-      r = this.run(SECURITY, args, undefined, { timeoutMs: this._readLimit() });
+    // A timeout on a busy machine is usually securityd queueing, not a locked keychain: ask once more, shorter,
+    // before calling the read failed (a locked keychain or a refused ACL answers at once, not slowly). A read that
+    // was skipped because the Keychain did not answer earlier in this run (exec.js, keychainwait.js) is not asked
+    // again: that second ask is what made one stuck Keychain cost every read 10 s (FAB-5184).
+    if (r.code !== 0 && r.timedOut && !r.skipped && this._readLimit() > 0)
+      r = this.run(SECURITY, args, undefined, {
+        timeoutMs: Math.min(RETRY_MS, this._readLimit()),
+        keychainRetry: true,
+      });
     if (r.code === 0) return registerSecret(r.stdout.replace(/\r?\n$/, ''));
     if (r.code === NOT_FOUND) return null;
     throw keychainError('read of "' + service + '"', r);

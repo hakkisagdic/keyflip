@@ -505,3 +505,20 @@ test('reissue keeps unexpected store errors private and does not mint', async (t
   assert.strictEqual(ctx.mints(), 0);
   assert.deepStrictEqual(ctx.logs, []);
 });
+
+test('seats are signed into the license, kept by a reissue, and refused when they are not a count', async () => {
+  const { admin, kp } = makeAdmin();
+  const post = (url, body) =>
+    request(admin.handler, 'POST', url, { headers: bearer('test-token'), body: JSON.stringify(body) });
+  assert.strictEqual((await post('/admin/api/licenses', { tier: 'team', months: 1, seats: 0 })).status, 400);
+  const a = await post('/admin/api/licenses', { email: 't@x.co', tier: 'team', months: 12, seats: 4 });
+  assert.strictEqual(a.status, 201);
+  const re = await post('/admin/api/licenses/' + a.json.licenseId + '/reissue', { months: 1 });
+  license.setPublicKey(kp.spkiB64);
+  try {
+    assert.strictEqual(license.verify(a.json.token).seats, 4);
+    assert.strictEqual(license.verify(re.json.token).seats, 4);
+  } finally {
+    license.setPublicKey(license.PUBKEY_B64);
+  }
+});

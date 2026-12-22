@@ -31,6 +31,7 @@
 //                               |now - t| <= tolerance. Only v1 is trusted
 //                               (ignore v0/other schemes — downgrade protection).
 const crypto = require('crypto');
+const money = require('../money');
 
 const DEFAULT_TOLERANCE_SEC = 300;
 
@@ -163,6 +164,37 @@ function extractEmail(obj) {
   return null;
 }
 
+// The money part for the invoice ledger; Stripe sends whole cents. One payment can arrive as a checkout session
+// AND as an invoice: both name the invoice (or, without one, the payment intent), so that id is the payment.
+function moneyOf(eventType, type, obj, created) {
+  if (!obj || (type !== 'purchase' && type !== 'refund')) return null;
+  const invoice = eventType === 'invoice.paid' ? obj.id : obj.invoice;
+  const id = invoice || obj.payment_intent || obj.id;
+  const currency = money.currencyOf(obj.currency);
+  const details = obj.total_details || {};
+  const amount =
+    type === 'refund' ? obj.amount_refunded : eventType === 'invoice.paid' ? obj.amount_paid : obj.amount_total;
+  return {
+    kind: type === 'refund' ? 'refund' : 'payment',
+    paymentId: typeof id === 'string' ? id : null,
+    refundId: null,
+    amount: money.parseMinor(amount, currency),
+    currency: currency,
+    tax: money.parseMinor(eventType === 'invoice.paid' ? obj.tax : details.amount_tax, currency),
+    cumulative: true, // charge.amount_refunded is the total so far
+    signed: true,
+    at: typeof created === 'number' ? created * 1000 : null,
+  };
+}
+
+// Every id the payment of a purchase is known by, so that its session and its invoice are seen as one payment also
+// when the session was completed before its invoice existed and only the payment intent joins them.
+function paymentIdsOf(eventType, obj) {
+  if (!obj) return [];
+  const invoice = eventType === 'invoice.paid' ? obj.id : obj.invoice;
+  return [invoice, obj.payment_intent].filter((id) => typeof id === 'string' && id !== '');
+}
+
 function parseEvent(rawBody /*, headers */) {
   let event;
   try {
@@ -184,6 +216,8 @@ function parseEvent(rawBody /*, headers */) {
   }
   return {
     type: type,
+    money: moneyOf(event.type, type, obj, event.created),
+    paymentIds: type === 'purchase' ? paymentIdsOf(event.type, obj) : [],
     email: extractEmail(obj),
     product: extractProduct(obj),
     orderId: obj && obj.id != null ? String(obj.id) : event.id != null ? String(event.id) : null,

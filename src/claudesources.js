@@ -27,7 +27,7 @@ import * as _profiles from './profiles.js';
 import * as _config from './config.js';
 import * as _identity from './identity.js';
 import * as _appauth from './appauth.js';
-import { spawnSync } from 'child_process';
+import { run as execRun } from './exec.js';
 
 const FILE = 'usage-sources.json';
 const MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
@@ -71,6 +71,17 @@ function writeState(ctx, st) {
   } catch {
     /* best effort */
   }
+}
+
+// A new login of this account was saved: the marks of the old one go, and its token is asked again at once. The last
+// reading stays (the same account), with its age.
+function forgetLoginFailure(ctx, name) {
+  const st = readState(ctx);
+  const e = st[name];
+  if (!e) return;
+  ['dead', 'duplicateOf', 'lastReason', 'proof'].forEach((k) => delete e[k]);
+  if (e.tries && typeof e.tries === 'object') delete e.tries.headers;
+  writeState(ctx, st);
 }
 
 // ---- the headers source ----------------------------------------------------------------------------
@@ -193,10 +204,18 @@ function accountUuidOf(ctx, name) {
 }
 function resolveDesktopPassword(ctx, opts, nowMs) {
   if (opts && opts.safeStoragePassword !== undefined) {
-    return { win32: false, pw: opts.safeStoragePassword, note: opts.safeStoragePassword ? null : 'the desktop Safe Storage key was unavailable' };
+    return {
+      win32: false,
+      pw: opts.safeStoragePassword,
+      note: opts.safeStoragePassword ? null : 'the desktop Safe Storage key was unavailable',
+    };
   }
   if (ctx && Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')) {
-    return { win32: false, pw: ctx.safeStoragePassword, note: ctx.safeStoragePassword ? null : 'the desktop Safe Storage key was unavailable' };
+    return {
+      win32: false,
+      pw: ctx.safeStoragePassword,
+      note: ctx.safeStoragePassword ? null : 'the desktop Safe Storage key was unavailable',
+    };
   }
   if (process.env.KEYFLIP_SAFE_STORAGE_PW) {
     return { win32: false, pw: process.env.KEYFLIP_SAFE_STORAGE_PW, note: null };
@@ -204,21 +223,37 @@ function resolveDesktopPassword(ctx, opts, nowMs) {
   if (ctx && ctx.platform === 'win32') {
     return { win32: true, pw: null, note: null };
   }
+  const isLinux = ctx && ctx.platform === 'linux';
+  if (!isLinux) {
+    const allowPrompt =
+      (opts && opts.allowKeychainPrompt === true) ||
+      (ctx && ctx.allowKeychainPrompt === true) ||
+      process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+    if (!allowPrompt) {
+      return { win32: false, pw: null, note: 'desktop Safe Storage key skipped (avoids macOS Keychain prompt)' };
+    }
+  }
   const st = readState(ctx);
   const last = st._desktopKey && st._desktopKey.deniedAt;
   if (typeof last === 'number' && nowMs - last < DESKTOP_KEY_RETRY_MS) {
     return { win32: false, pw: null, note: 'the desktop Safe Storage key was unavailable (asked again later)' };
   }
-  const r =
-    ctx && ctx.platform === 'linux'
-      ? spawnSync('secret-tool', ['lookup', 'application', 'Claude'], { encoding: 'utf8', timeout: 5000 })
-      : spawnSync('/usr/bin/security', ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'], {
-          encoding: 'utf8',
-          timeout: 5000,
-        });
-  if (r.status !== 0 || !r.stdout) {
-    st._desktopKey = { deniedAt: nowMs };
-    writeState(ctx, st);
+  // Through exec.run, so the read has a limit and is skipped while the Keychain did not answer (FAB-5184).
+  const r = isLinux
+    ? execRun('secret-tool', ['lookup', 'application', 'Claude'], undefined, { timeoutMs: 5000 })
+    : execRun(
+        '/usr/bin/security',
+        ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w'],
+        undefined,
+        { timeoutMs: 5000 },
+      );
+  if (!r || r.code !== 0 || !r.stdout) {
+    // A Keychain that did not answer is not a refusal: nothing is remembered on disk, so the next run asks again
+    // (a 6-hour "denied" mark here would also hide the item from the answer's list of what was not read).
+    if (!r || (!r.timedOut && !r.skipped)) {
+      st._desktopKey = { deniedAt: nowMs };
+      writeState(ctx, st);
+    }
     return { win32: false, pw: null, note: 'the desktop Safe Storage key was unavailable' };
   }
   return { win32: false, pw: r.stdout.replace(/\r?\n$/, ''), note: null };
@@ -838,6 +873,7 @@ export {
   ownerSteps,
   intervalMs,
   readState,
+  forgetLoginFailure,
 };
 // `usage.sources` switches the whole ladder off
 function enabled(ctx) {

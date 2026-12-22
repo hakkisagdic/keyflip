@@ -15,6 +15,7 @@ import { registerSecret, redact, REDACTED } from './redact.js';
 import KeychainStore, { SECURITY } from './stores/keychain.js';
 import { ensureHelper } from './kiro.js';
 import { active as guardActive } from './spawnguard.js';
+import * as _lock from './lock.js';
 
 function keychainFile(deps) {
   const f = ((deps && deps.env) || process.env).KEYFLIP_KEYCHAIN_FILE || null;
@@ -46,7 +47,7 @@ function depsOf(d) {
     cc: d.cc,
     kiroCli: d.kiroCli || null,
     env: d.env || null,
-    noLength: !!d.noLength,
+    length: d.length === true && !d.noLength,
     notify: d.notify || null,
   };
 }
@@ -104,7 +105,7 @@ function itemExists(service, deps) {
 
 // Byte length via the kfkc helper (value hidden); null when unavailable.
 function itemLength(ctx, service, deps) {
-  if (deps.noLength) return null;
+  if (!deps.length) return null;
   // With the real runner in a confined (test) keychain a foreign item is never read: that would make macOS ask.
   if (deps.run === defaultRun && keychainFile(deps) && String(service).indexOf(OWNED_PREFIX) !== 0) return null;
   try {
@@ -144,15 +145,6 @@ function addByService(ctx, account, service, d) {
   if (!itemExists(service, deps)) {
     throw err('no Keychain item with service "' + service + '"; nothing was recorded', 'KIRO_APIKEY_MISSING');
   }
-  // Reading the length of an item another program created makes macOS ask once for permission: say so
-  // BEFORE the prompt appears (--no-length skips the read and the prompt altogether).
-  if (!deps.noLength && deps.notify) {
-    deps.notify(
-      'macOS will ask once for permission to read "' +
-        service +
-        '" (to show its length); choose Always Allow, or use --no-length',
-    );
-  }
   const meta = { account: account, service: service, owned: false, addedAt: nowIso(ctx) };
   writeMeta(ctx, account, meta);
   return Object.assign({ present: true, bytes: itemLength(ctx, service, deps) }, meta);
@@ -179,6 +171,90 @@ function addByValue(ctx, account, value, d) {
   return Object.assign({ present: true, bytes: itemLength(ctx, service, deps) }, meta);
 }
 
+// The records alone, by name: [{ account, service, owned }]. No Keychain call at all.
+function references(ctx) {
+  let files = [];
+  try {
+    files = fs.readdirSync(metaDir(ctx));
+  } catch (e) {
+    return [];
+  }
+  return files
+    .filter((f) => /\.json$/.test(f) && NAME_RE.test(f.slice(0, -5)))
+    .sort()
+    .map((f) => Object.assign({}, readMeta(ctx, f.slice(0, -5)), { account: f.slice(0, -5) }))
+    .filter((m) => m.service);
+}
+
+// Why no program could be started with this key, or null. Only an item keyflip's helper made is read without a
+// permission window, so only such a key serves a job that nobody watches.
+function notReadable(meta) {
+  if (meta.owned === true && meta.service === OWNED_PREFIX + meta.account) return null;
+  return (
+    'its key is in an item of another program, and reading that would make macOS ask; store it again with ' +
+    '`keyflip kiro apikey add ' +
+    meta.account +
+    ' --key-file -`'
+  );
+}
+
+const READ_MS = 10 * 1000;
+const PAUSE_MS = 5 * 60 * 1000;
+
+// The key of one account for `apikey exec`, through the helper only (never `security`: that would open a window).
+// One read at a time on the machine, each with a limit. After one without an answer no other starts for five minutes:
+// every unanswered read keeps one of the Keychain service's few places (docs/KEYCHAIN.md).
+async function readOwnedKey(ctx, account, d) {
+  const deps = depsOf(d);
+  checkName(account);
+  const m = readMeta(ctx, account);
+  if (!m) throw err("no such Kiro API key account: '" + account + "'", 'KIRO_APIKEY_NOT_FOUND');
+  const foreign = notReadable(Object.assign({}, m, { account: account }));
+  if (foreign) throw err("refused for '" + account + "': " + foreign, 'KIRO_APIKEY_FOREIGN');
+  const helper = ownedHelper(ctx, deps);
+  if (!helper)
+    throw err('the Keychain helper (kfkc) could not be built, so the key cannot be read', 'KIRO_APIKEY_HELPER');
+  const stop = path.join(metaDir(ctx), '.no-answer');
+  const held = await _lock.acquire(ctx.configDir, { resource: 'kiro-apikey-read', timeoutMs: 60 * 1000 });
+  try {
+    const nowMs = d && typeof d.nowMs === 'number' ? d.nowMs : Date.now();
+    let since = NaN;
+    try {
+      since = nowMs - fs.statSync(stop).mtimeMs;
+    } catch (e) {
+      /* no stop */
+    }
+    if (since > -PAUSE_MS && since < PAUSE_MS)
+      throw err(
+        'the Keychain gave no answer a moment ago; the key is not read again for five minutes',
+        'KIRO_APIKEY_HELD',
+      );
+    const r = deps.run(helper, ['get', m.service], undefined, {
+      timeoutMs: READ_MS,
+      env: helperEnv(deps),
+      killGroup: true,
+    });
+    if (r && r.timedOut) {
+      atomicWrite(stop, '', 0o600);
+      throw err('the Keychain gave no answer within 10 seconds', 'KIRO_APIKEY_HELD');
+    }
+    fs.rmSync(stop, { force: true });
+    const value = r && r.code === 0 ? String(r.stdout || '').replace(/\r?\n$/, '') : '';
+    if (!value)
+      throw err(
+        "the key of '" +
+          account +
+          "' is not in the Keychain, or the item is not keyflip's own (kfkc exit " +
+          (r ? r.code : '?') +
+          ')',
+        'KIRO_APIKEY_MISSING',
+      );
+    return registerSecret(value);
+  } finally {
+    held.release();
+  }
+}
+
 function listKeys(ctx, d) {
   const deps = depsOf(d);
   let files = [];
@@ -190,17 +266,10 @@ function listKeys(ctx, d) {
     return [];
   }
   const out = [];
-  let told = false;
   files.sort().forEach(function (f) {
     const m = readMeta(ctx, f.replace(/\.json$/, ''));
     if (!m) return;
     const present = !isHold(m.service) && itemExists(m.service, deps);
-    if (present && !m.owned && !deps.noLength && deps.notify && !told) {
-      told = true;
-      deps.notify(
-        'macOS may ask once for permission to read a key item made by another program (to show its length); choose Always Allow, or use --no-length',
-      );
-    }
     out.push({
       account: m.account,
       service: m.service,
@@ -315,6 +384,12 @@ function readValue(ctx, service, deps) {
   return v ? registerSecret(v) : null;
 }
 
+// Can this item be read with no permission window? Only keyflip's own item, and only through the helper that made it:
+// `security` would make macOS ask.
+function readableUnasked(ctx, meta, deps) {
+  return !notReadable(meta) && !!ownedHelper(ctx, deps);
+}
+
 function kiroBinary(ctx, deps) {
   return deps.kiroCli || process.env.KEYFLIP_KIRO_CLI || 'kiro-cli';
 }
@@ -325,6 +400,15 @@ function testKey(ctx, account, opts, d) {
   const m = readMeta(ctx, account);
   if (!m) throw err("no such Kiro API key account: '" + account + "'", 'KIRO_APIKEY_NOT_FOUND');
   refuseHold(m.service);
+  // Reading an item another program made can open a macOS permission window: not without a person (opts.ownedOnly).
+  if (opts && opts.ownedOnly && !readableUnasked(ctx, Object.assign({}, m, { account: account }), deps))
+    return {
+      account: account,
+      pass: false,
+      category: 'not readable without a permission window',
+      credits: null,
+      detail: 'run `keyflip kiro apikey test ' + account + '` at the Mac, or add the key again with --key-file -',
+    };
   const value = readValue(ctx, m.service, deps);
   if (!value) return { account: account, pass: false, category: 'key missing', credits: null, detail: '' };
   const timeoutS = (opts && opts.timeoutS) || DEFAULT_TIMEOUT_S;
@@ -354,6 +438,7 @@ function parseArgs(args) {
     keyFile: null,
     deleteItem: false,
     timeoutS: null,
+    length: false,
     noLength: false,
   };
   for (let i = 0; i < args.length; i++) {
@@ -362,8 +447,11 @@ function parseArgs(args) {
     else if (a === '--key-file') o.keyFile = args[++i] || '';
     else if (a === '--timeout') o.timeoutS = parseInt(args[++i], 10) || null;
     else if (a === '--delete-item') o.deleteItem = true;
-    else if (a === '--no-length') o.noLength = true;
-    else if (a && a[0] !== '-') o.positional.push(a);
+    else if (a === '--length') o.length = true;
+    else if (a === '--no-length') {
+      o.noLength = true;
+      o.length = false;
+    } else if (a && a[0] !== '-') o.positional.push(a);
   }
   return o;
 }
@@ -382,5 +470,8 @@ export {
   classify,
   cleanEnv,
   parseArgs,
+  references,
+  notReadable,
+  readOwnedKey,
   itemLength as _itemLength,
 };

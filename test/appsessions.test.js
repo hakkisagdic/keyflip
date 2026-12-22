@@ -369,3 +369,36 @@ test('consolidate dry run plans nothing when the stores already agree', function
   assert.strictEqual(r.wouldMerge, 0);
   assert.strictEqual(r.plan, undefined);
 });
+
+test('mergeStore with a frozen clock writes two distinct undo journals without overwriting', function () {
+  const s = setup();
+  const r1 = mergeCode(s.ctx);
+  assert.strictEqual(r1.ok, true);
+  assert.strictEqual(r1.merged, 2);
+  assert.ok(r1.backup && fs.existsSync(r1.backup));
+  const firstContent = fs.readFileSync(r1.backup, 'utf8');
+
+  // Add a third session to A and merge again under the same frozen millisecond.
+  fs.writeFileSync(
+    path.join(s.store, s.A, s.OA, 'local_3.json'),
+    JSON.stringify({ sessionId: 'local_3', cliSessionId: 'cs3', title: 'in-A-second' }),
+  );
+  const r2 = mergeCode(s.ctx);
+  assert.strictEqual(r2.ok, true);
+  assert.strictEqual(r2.merged, 1);
+  assert.ok(r2.backup && fs.existsSync(r2.backup));
+  assert.notStrictEqual(r2.backup, r1.backup, 'second journal must not overwrite the first');
+
+  const bdir = path.join(s.ctx.configDir, 'backups');
+  const journals = fs
+    .readdirSync(bdir)
+    .filter(function (n) {
+      return n.indexOf('claude-code-sessions-2026-01-01T00-00-00-000Z') === 0 && n.endsWith('.json');
+    })
+    .sort();
+  assert.strictEqual(journals.length, 2);
+  assert.strictEqual(fs.readFileSync(r1.backup, 'utf8'), firstContent, 'first undo journal content stays intact');
+  const secondJournal = JSON.parse(fs.readFileSync(r2.backup, 'utf8'));
+  assert.strictEqual(secondJournal.added.length, 1);
+  assert.ok(secondJournal.added[0].indexOf('local_3.json') !== -1);
+});

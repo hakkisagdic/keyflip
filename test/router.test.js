@@ -249,6 +249,28 @@ test('the cache dir is bounded — oldest entries are evicted past the cap', fun
   assert.ok(router.cacheGet(ctx, { model: 'M', prompt: 'p4' }));
 });
 
+test('a byte limit evicts the oldest entries, and a large full cache makes room in one go', function () {
+  const ctx = makeCtx();
+  function put(i, opts) {
+    const now = new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString();
+    return router.cachePut(
+      ctx,
+      { model: 'M', prompt: 'p' + i, response: 'r'.repeat(1000) },
+      Object.assign({ now: now }, opts),
+    );
+  }
+  for (let i = 0; i < 5; i++) put(i, { maxBytes: 4000 });
+  const s = router.cacheStatus(ctx);
+  assert.ok(s.bytes <= 4000 && s.count >= 2, s.count + ' entries, ' + s.bytes + ' bytes');
+  const now = { now: '2026-01-01T00:01:00.000Z' };
+  assert.strictEqual(router.cacheGet(ctx, { model: 'M', prompt: 'p0' }, now), null);
+  assert.ok(router.cacheGet(ctx, { model: 'M', prompt: 'p4' }, now));
+  router.cachePurge(ctx, {});
+  for (let i = 0; i < 20; i++) put(i, { maxFiles: 20 });
+  assert.strictEqual(put(20, { maxFiles: 20 }).evicted, 3);
+  assert.strictEqual(put(21, { maxFiles: 20 }).evicted, 0, 'no scan of the whole folder at every write');
+});
+
 test('cachePurge removes everything, or only entries older than a cutoff', function () {
   const ctx = makeCtx();
   router.cachePut(ctx, { model: 'M', prompt: 'old', response: 'r' }, { now: '2026-01-01T00:00:00.000Z' });
@@ -283,4 +305,119 @@ test('cacheStatus reports count, cap and the timestamp range', function () {
   assert.strictEqual(s.oldest, '2026-01-01T00:00:00.000Z');
   assert.strictEqual(s.newest, '2026-01-05T00:00:00.000Z');
   assert.ok(s.bytes > 0);
+});
+
+// ---------------------------------------------------------------------------
+// Composite score (FAB-3373)
+// ---------------------------------------------------------------------------
+function threeProviders(ctx) {
+  ['cheap', 'fast', 'pricey'].forEach(function (n) {
+    addProv(ctx, n, 'https://' + n + '/v1', { default: 'M' });
+  });
+}
+function table(values) {
+  return function (name) {
+    return values[name];
+  };
+}
+
+test('composite prefers a slightly dearer provider that is fast and does not fail', function () {
+  const ctx = makeCtx();
+  threeProviders(ctx);
+  const signals = {
+    priceFor: table({ cheap: 2, fast: 3, pricey: 10 }),
+    latencyFor: table({ cheap: 1800, fast: 200, pricey: 2500 }),
+    errorRateFor: table({ cheap: 0.6, fast: 0.01, pricey: 0.1 }),
+    quotaLeftFor: table({ cheap: 0.3, fast: 0.9, pricey: 0.9 }),
+  };
+  assert.strictEqual(router.route(ctx, { model: 'M' }, signals).provider, 'cheap', 'the default is still the price');
+  assert.strictEqual(router.route(ctx, { model: 'M', strategy: 'latency' }, signals).provider, 'fast');
+  const r = router.route(ctx, { model: 'M', strategy: 'composite' }, signals);
+  assert.strictEqual(r.provider, 'fast');
+  // 0.45*3/10 + 0.25*200/2500 + 0.2*0.01 + 0.1*(1-0.9)
+  assert.strictEqual(r.score, 0.167);
+  assert.deepStrictEqual(
+    r.ranked.map(function (x) {
+      return x.name;
+    }),
+    ['fast', 'cheap', 'pricey'],
+  );
+  assert.match(r.reason, /best score of 3 \(0\.167: cost 0\.3, latency 0\.08, errors 0\.01, quota 0\.1\)/);
+});
+
+test('composite: an unmeasured candidate gets the middle, and a signal nobody has drops out', function () {
+  const rows = [
+    { name: 'a', cost: 10, latencyMs: null, errorRate: null, quotaLeft: null },
+    { name: 'b', cost: null, latencyMs: null, errorRate: null, quotaLeft: null },
+    { name: 'c', cost: 1, latencyMs: null, errorRate: null, quotaLeft: null },
+  ];
+  const s = router.compositeScores(rows);
+  assert.deepStrictEqual(
+    s.map(function (r) {
+      return r.score;
+    }),
+    [1, 0.5, 0.1],
+    'only the price counts, with its whole weight',
+  );
+  assert.deepStrictEqual(Object.keys(s[0].penalties), ['cost']);
+  const none = router.compositeScores([{ name: 'a', cost: null, latencyMs: null, errorRate: null, quotaLeft: null }]);
+  assert.strictEqual(none[0].score, null);
+});
+
+test('composite puts a provider with no quota left behind every provider that can answer', function () {
+  const ctx = makeCtx();
+  threeProviders(ctx);
+  const r = router.route(
+    ctx,
+    { model: 'M', strategy: 'composite' },
+    { priceFor: table({ cheap: 0.1, fast: 9, pricey: 10 }), quotaLeftFor: table({ cheap: 0, fast: 0.2, pricey: 0.1 }) },
+  );
+  assert.strictEqual(r.provider, 'fast');
+  assert.strictEqual(r.ranked[2].name, 'cheap');
+});
+
+test('composite: a broken hint is unknown, weights can be set, a pin and arbitrage keep their meaning', function () {
+  const ctx = makeCtx();
+  threeProviders(ctx);
+  assert.strictEqual(router.errorRateHintOf({ errorRate: 7 }), null);
+  assert.strictEqual(router.latencyHintOf({ latencyMs: -5 }), null);
+  assert.strictEqual(router.quotaLeftHintOf({ quotaLeft: 0 }), 0);
+  const signals = {
+    priceFor: table({ cheap: 1, fast: 5, pricey: 10 }),
+    latencyFor: table({ cheap: 300, fast: 100, pricey: 900 }),
+  };
+  const composite = { model: 'M', strategy: 'composite' };
+  assert.strictEqual(router.route(ctx, composite, signals).provider, 'cheap');
+  const byTime = Object.assign({ weights: { cost: 0, latency: 1 } }, signals);
+  assert.strictEqual(router.route(ctx, composite, byTime).provider, 'fast');
+  router.setRoute(ctx, 'M', 'pricey');
+  assert.strictEqual(router.route(ctx, composite, signals).provider, 'pricey');
+  router.setArbitrage(ctx, true);
+  assert.match(router.route(ctx, composite, byTime).reason, /^arbitrage: cheapest of 3/);
+  assert.throws(function () {
+    router.route(ctx, { model: 'M', strategy: 'fastest' });
+  }, /unknown route strategy/);
+});
+
+test('speedtest stores the latency it measured, and the latency strategy reads it', async function () {
+  const ctx = makeCtx();
+  addProv(ctx, 'a', 'https://a/v1', { default: 'M' });
+  addProv(ctx, 'b', 'https://b/v1', { default: 'M' });
+  let t = 0;
+  const clock = function () {
+    return t;
+  };
+  const reply = function (ms) {
+    return async function () {
+      t += ms;
+      return { status: 200 };
+    };
+  };
+  await provider.speedtest(ctx, 'a', { fetch: reply(700), clock: clock, noPersist: true });
+  assert.strictEqual(provider.read(ctx, 'a').latencyMs, undefined, 'the read-only ranking writes nothing');
+  await provider.speedtest(ctx, 'a', { fetch: reply(700), clock: clock });
+  await provider.speedtest(ctx, 'b', { fetch: reply(90), clock: clock });
+  const r = router.route(ctx, { model: 'M', strategy: 'latency' });
+  assert.strictEqual(r.provider, 'b');
+  assert.match(r.reason, /fastest of 2 \(90 ms\)/);
 });

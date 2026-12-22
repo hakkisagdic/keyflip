@@ -9,6 +9,7 @@ import fs from 'fs';
 import path from 'path';
 import cp from 'child_process';
 import * as vcs from '../src/vcs.js';
+import * as secretpaths from '../src/secretpaths.js';
 import * as threads from '../src/threads.js';
 import * as config from '../src/config.js';
 import { makeCtx } from './helpers.js';
@@ -175,6 +176,46 @@ test('every secret-bearing path is git-ignored (app oauth cache, cookies, tokens
   ].forEach(function (rel) {
     assert.strictEqual(files.indexOf(rel), -1, rel + ' must NEVER be committed');
   });
+});
+
+test('backups/ is in the shared secret set: gitignore lines, secret files, and a file in it is untracked', function (t) {
+  assert.strictEqual(secretpaths.gitignoreLines().filter((l) => l === 'backups/').length, 1);
+  const stamp = '2026-01-01T00-00-00-000Z';
+  const copies = ['cookies-' + stamp, 'cookies-' + stamp + '.1', 'config-' + stamp + '.json'];
+  copies.push('config-' + stamp + '.1.json');
+  copies.forEach((n) => assert.strictEqual(secretpaths.isSecretFile(n), true, n));
+  assert.strictEqual(secretpaths.isSecretFile('backups/anything.json'), true);
+  ['config.json', 'cookies-policy.md', 'config-2026-01-01.json', 'threads/backups.json'].forEach((n) =>
+    assert.strictEqual(secretpaths.isSecretFile(n), false, n),
+  );
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  fs.mkdirSync(path.join(ctx.configDir, 'backups'));
+  fs.writeFileSync(path.join(ctx.configDir, 'keep.json'), '{"ok":1}');
+  fs.writeFileSync(path.join(ctx.configDir, 'backups', copies[0]), 'FAKE');
+  assert.strictEqual(vcs.ensureRepo(ctx), true);
+  const files = tracked(ctx.configDir);
+  assert.ok(files.includes('keep.json') && !files.some((f) => f.startsWith('backups/')), files.join());
+});
+
+test('isSecretFile compares a normalized path without case, and any folder of an absolute one', function () {
+  [
+    './backups/settings.json',
+    'foo/../backups/settings.json',
+    'Backups/settings.json',
+    '.\\Surfaces\\codex\\CURRENT',
+    '/path/to/backups/settings.json',
+    '/path/to/Surfaces/codex/work/CURRENT',
+    'C:\\Users\\me\\keyflip\\backups\\settings.json',
+    '../keyflip/backups/settings.json',
+  ].forEach((n) => assert.strictEqual(secretpaths.isSecretFile(n), true, n));
+  [
+    'config.json',
+    './threads/backups.json',
+    'threads/app/x.json',
+    'backups/../config.json',
+    '/path/to/keyflip/config.json',
+  ].forEach((n) => assert.strictEqual(secretpaths.isSecretFile(n), false, n));
 });
 
 // SECURITY (review P0 #1): a repo initialised by an OLDER keyflip has a STALE .gitignore.

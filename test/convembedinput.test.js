@@ -1114,3 +1114,17 @@ test('FAB-5248 a conversation with half characters is embedded, and its stored c
   assert.ok(sent.length >= 2, 'the halves were sent as U+FFFD');
   assert.strictEqual(fs.readFileSync(file, 'utf8'), stored, 'stored text and chunk ids are byte for byte the same');
 });
+
+test('FAB-5058: a long run of dots after a credential word is judged in linear time, and the sentence end is still cut', () => {
+  const mask = (t) => secretscan.maskSecrets(t, { patterns: secretscan.EMBED_PATTERNS });
+  // Tried from every start again this is 4.5e10 steps (half a minute); one walk back from the end is milliseconds.
+  const t0 = process.cpuUsage();
+  const res = mask('api_key = ' + '.'.repeat(300000) + 'a');
+  const d = process.cpuUsage(t0);
+  assert.strictEqual(res.count, 0, 'dots and one letter are not a secret');
+  assert.ok((d.user + d.system) / 1000 < 1000 * slow(), 'took ' + (d.user + d.system) / 1000 + ' ms of CPU');
+
+  // What is masked did not change: words before a sentence end stay, a value with digits goes.
+  assert.strictEqual(mask('the key: organization-wide...').count, 0);
+  assert.strictEqual(mask('the key: ' + ['q7Zt', 'R2mK', '9xWv'].join('') + '...').count, 1);
+});

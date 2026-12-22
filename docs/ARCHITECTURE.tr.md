@@ -167,6 +167,8 @@ Yapay zeka araci birlikte calisabilirligi icin MCP sunucu entegrasyonu.
 |-------|------------|
 | `mcp.js` | MCP sunucu uygulamasi |
 | `mcpreg.js` | MCP sunucu kaydi ve kesfetme |
+| `mcpset.js`, `mcprun.js` | Adli MCP kumeleri ve yalnizca bir kumeyi goren ajan calistirmalari |
+| `tomlmcp.js`, `jsoncedit.js` | Codex TOML ve opencode JSONC dosyalarinda yerinde duzenleme |
 
 ### Yardimci Araclar
 

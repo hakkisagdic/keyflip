@@ -79,13 +79,14 @@ some-cmd | keyflip add work --token -   # ...or from stdin (secrets never on arg
 ```bash
 keyflip login                        # official `claude auth login` in an isolated dir
 keyflip login work --email a@b.com   # pre-fill the email
-keyflip login --fresh                # clear the browser's claude.ai first (avoid mismatch)
+keyflip login --fresh                # clear claude.ai in every browser first (disconnects the extension)
 keyflip login --manual               # paste the code/URL yourself (email-code, SSO)
 ```
 - The only human step is approving in the browser that opens.
 - **Gotcha:** OAuth reuses the browser's current claude.ai session. If the browser is
-  signed into a *different* account, keyflip captures THAT and warns. Fix with
-  `--fresh` or `keyflip browser logout` first.
+  signed into a *different* account, keyflip captures THAT; with a saved name or
+  `--email` it refuses and writes nothing. Fix: `keyflip login <name> --manual`, and
+  open the URL it prints in a private window. (`--fresh` signs every browser out of claude.ai.)
 
 ---
 
@@ -494,6 +495,7 @@ keyflip skill remove <name> --yes      # non-interactive scripts must confirm th
 keyflip mcp --setup                    # show how to register keyflip's MCP server
 keyflip mcpreg add ctx -- some-server  # register once, project into every agent keyflip can write
 keyflip mcpreg list | surfaces | enable | disable | remove | import
+keyflip mcpreg set review ctx && keyflip run --mcp review -- -p "…"   # one Claude run with only that set
 keyflip mcpreg enable ctx --surface cursor   # or --code / --desktop; no flag = every surface present
 ```
 - **Via MCP tools** (prefer over shelling out): `keyflip_status`, `keyflip_list`,

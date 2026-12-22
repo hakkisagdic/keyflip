@@ -231,7 +231,8 @@ test('run --account auto: the job runs in the chosen account own config director
       account: spec.account,
     };
   };
-  const env = { PATH: '/usr/bin', ANTHROPIC_API_KEY: 'sk-should-be-scrubbed', CLAUDE_CODE_OAUTH_TOKEN: 'x' };
+  // Group B: whole FAKE literal (env var is stripped by name, not secret shape)
+  const env = { PATH: '/usr/bin', ANTHROPIC_API_KEY: 'sk-FAKE-0000', CLAUDE_CODE_OAUTH_TOKEN: 'x' };
   const r = await runnercli.startOnAccount(ctx, { account: 'auto' }, ['claude', '-p', 'say ok'], {
     submit: fakeSubmit,
     pace: acceptanceDeps(),
@@ -388,7 +389,8 @@ test('agent: the model never runs on a subscription login', async function () {
     path.join(ctx.configDir, 'providers', 'keysmith-agent.json'),
     JSON.stringify({ name: 'keysmith-agent', baseUrl: 'http://127.0.0.1:8787' }),
   );
-  ctx.store.setProfile('provider__keysmith-agent', 'sk-ant-oat01-abcdefghijklmnop');
+  // Group B: whole FAKE literal (only the sk-ant-oat prefix is checked)
+  ctx.store.setProfile('provider__keysmith-agent', 'sk-ant-oat-FAKE');
   const ep = await sup.modelEndpoint(ctx);
   assert.strictEqual(ep.ok, false);
   assert.match(ep.reason, /subscription OAuth token/);
@@ -531,38 +533,51 @@ test('run --account auto --fallback: when every account rests, the job runs on t
   // an empty config directory of its own: no Claude login where the fallback runs
   assert.strictEqual(seen[0].env.CLAUDE_CONFIG_DIR, path.join(ctx.configDir, 'fallback', 'keysmith-free', 'claude'));
   assert.ok(!fs.existsSync(path.join(seen[0].env.CLAUDE_CONFIG_DIR, '.credentials.json')));
-  ctx.store.setProfile('provider__keysmith-free', 'sk-ant-oat01-xxxxxxxxxxxxxxxx');
+  // Group B: whole FAKE literal (only the sk-ant-oat prefix is checked)
+  ctx.store.setProfile('provider__keysmith-free', 'sk-ant-oat-FAKE');
   await assert.rejects(
     runnercli.startOnAccount(ctx, { account: 'auto', fallback: 'keysmith-free' }, ['x'], deps),
     /subscription OAuth token/,
   );
 });
 
-test('review: a newer login in the macOS Keychain copy is saved; a stale Keychain copy is removed when a newer one is written', function () {
-  const ctx = seed(['a']);
-  ctx.platform = 'darwin';
-  const calls = [];
-  let keychain = null;
-  const run = function (bin, args) {
-    calls.push(args[0]);
-    if (args[0] === 'find-generic-password') return keychain ? { code: 0, stdout: keychain + '\n' } : { code: 44 };
-    if (args[0] === 'delete-generic-password') {
-      keychain = null;
-      return { code: 0 };
-    }
-    return { code: 1 };
-  };
-  const dir = accountdir.prepare(ctx, 'a', { run: run }).dir;
-  // Claude renewed inside the directory and kept the result in its Keychain item; the file is older
-  keychain = blob('a-kc', NOW + 4 * DAY);
-  assert.strictEqual(accountdir.syncBack(ctx, 'a', { run: run }).result, 'saved');
-  assert.strictEqual(ctx.store.getProfile('a'), keychain);
-  // keyflip renews the saved login later: the directory gets it and the older Keychain copy goes
-  ctx.store.setProfile('a', blob('a-new', NOW + 6 * DAY));
-  assert.strictEqual(accountdir.prepare(ctx, 'a', { run: run }).wrote, true);
-  assert.ok(calls.indexOf('delete-generic-password') !== -1);
-  assert.strictEqual(keychain, null);
-  assert.strictEqual(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'), blob('a-new', NOW + 6 * DAY));
+test('review: a newer login in the macOS Keychain copy is skipped without consent, and saved with explicit consent', function () {
+  const prevPrompt = process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+  delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+  try {
+    const ctx = seed(['a']);
+    ctx.platform = 'darwin';
+    const calls = [];
+    let keychain = null;
+    const run = function (bin, args) {
+      calls.push([args[0]].concat(args.includes('-w') ? ['-w'] : []).join(' '));
+      if (args[0] === 'find-generic-password') return keychain ? { code: 0, stdout: keychain + '\n' } : { code: 44 };
+      if (args[0] === 'delete-generic-password') {
+        keychain = null;
+        return { code: 0 };
+      }
+      return { code: 1 };
+    };
+    const dir = accountdir.prepare(ctx, 'a', { run: run }).dir;
+    // Claude renewed inside the directory and kept the result in its Keychain item; the file is older
+    keychain = blob('a-kc', NOW + 4 * DAY);
+    // Default (no consent): no -w read, treats Keychain copy as absent and leaves profile unchanged
+    assert.strictEqual(accountdir.syncBack(ctx, 'a', { run: run }).result, 'same');
+    assert.strictEqual(ctx.store.getProfile('a'), blob('a'));
+    assert.ok(!calls.includes('find-generic-password -w'), 'no -w Keychain read without consent');
+    // With explicit consent: reads Keychain copy and saves it back; prepare removes stale Keychain copy
+    assert.strictEqual(accountdir.syncBack(ctx, 'a', { run: run, allowKeychainPrompt: true }).result, 'saved');
+    assert.strictEqual(ctx.store.getProfile('a'), keychain);
+    // keyflip renews the saved login later: the directory gets it and the older Keychain copy goes
+    ctx.store.setProfile('a', blob('a-new', NOW + 6 * DAY));
+    assert.strictEqual(accountdir.prepare(ctx, 'a', { run: run, allowKeychainPrompt: true }).wrote, true);
+    assert.ok(calls.indexOf('delete-generic-password') !== -1);
+    assert.strictEqual(keychain, null);
+    assert.strictEqual(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'), blob('a-new', NOW + 6 * DAY));
+  } finally {
+    if (prevPrompt === undefined) delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+    else process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT = prevPrompt;
+  }
 });
 
 test('review: a directory signed in to another identity is never saved, and is reset on the next prepare', function () {
@@ -699,7 +714,8 @@ test('review: an account without a known identity cannot run headless (its renew
 
 // ---- a long-lived (one-year) CLI token as the account's only login ---------------------------------------
 
-const LL_TOKEN = 'DUMMY-LONG-LIVED-TOKEN-not-a-real-secret';
+// Group B: whole FAKE literal
+const LL_TOKEN = 'FAKE-LONG-LIVED-TOKEN-not-a-real-secret';
 
 function llBlob(token, expiresAt) {
   return JSON.stringify({
@@ -810,7 +826,7 @@ test('long-lived: keyflip run --account starts the child with the token in its e
         jobs: [],
         desktopAccount: null,
       },
-      env: { PATH: '/usr/bin', CLAUDE_CODE_OAUTH_TOKEN: 'DUMMY-from-the-shell' },
+      env: { PATH: '/usr/bin', CLAUDE_CODE_OAUTH_TOKEN: 'FAKE-from-the-shell' },
       inUseAccounts: () => ({ why: {} }),
     });
     assert.strictEqual(r.account, 'yahoo');
@@ -867,6 +883,47 @@ test('long-lived: an attached run gets the token in the child env', async functi
     },
   });
   assert.strictEqual(seenEnv.CLAUDE_CODE_OAUTH_TOKEN, LL_TOKEN);
+});
+
+test('FAB-1904: an attached run with --mcp gets the set in a file that is gone when it ends', async function () {
+  const { EventEmitter } = await import('events');
+  const mcpreg = await import('../src/mcpreg.js');
+  const mcpset = await import('../src/mcpset.js');
+  const ctx = seedLogins({ yahoo: { long: true } });
+  mcpreg.add(ctx, 'one', { command: 'node', args: ['one.js'] });
+  mcpreg.add(ctx, 'two', { command: 'node', args: ['two.js'] });
+  mcpset.define(ctx, 'mine', ['one']);
+  let file = null;
+  let argv = null;
+  let servers = null;
+  await runnercli.startOnAccount(
+    ctx,
+    { account: 'yahoo', attach: true, cwd: ctx.home, mcp: 'mine' },
+    ['claude', '-p', 'x'],
+    {
+      pace: {
+        nowMs: NOW,
+        infos: { yahoo: { status: 'no-creds', usage: null } },
+        history: [],
+        jobs: [],
+        desktopAccount: null,
+      },
+      env: { PATH: '/usr/bin' },
+      inUseAccounts: () => ({ why: {} }),
+      spawn: function (cmd, args) {
+        argv = args;
+        file = args[1];
+        servers = Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers);
+        const c = new EventEmitter();
+        c.pid = 0;
+        setTimeout(() => c.emit('exit', 0, null), 5);
+        return c;
+      },
+    },
+  );
+  assert.deepStrictEqual(argv, ['--mcp-config', file, '--strict-mcp-config', '-p', 'x']);
+  assert.deepStrictEqual(servers, ['one']);
+  assert.strictEqual(fs.existsSync(file), false);
 });
 
 // ---- a saved login that expired and whose refresh was rejected is no login ----

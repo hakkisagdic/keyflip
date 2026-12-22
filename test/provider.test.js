@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import * as provider from '../src/provider.js';
 import * as settings from '../src/settings.js';
-import { makeCtx, assertPrivateMode } from './helpers.js';
+import { makeCtx, assertPrivateMode, homeEnv, tmpdir } from './helpers.js';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
@@ -160,6 +160,24 @@ test('CLI: provider add (key via stdin) -> use -> status -> off', function () {
   assert.strictEqual(r.status, 0, r.stderr);
   const cfg2 = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8'));
   assert.strictEqual(cfg2.env && cfg2.env.ANTHROPIC_BASE_URL, undefined);
+});
+
+test('provider add --compat openai saves an OpenAI-style endpoint and refuses any other word', function () {
+  const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
+  const home = tmpdir();
+  function add(name, compat) {
+    return _child_process.spawnSync(
+      process.execPath,
+      [BIN, 'provider', 'add', name, '--base-url', 'http://127.0.0.1:9/v1', '--compat', compat, '--key-file', '-'],
+      { encoding: 'utf8', input: 'FAKE-key\n', env: homeEnv(home) },
+    );
+  }
+  const ok = add('local', 'openai');
+  assert.strictEqual(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /proxy\.translate/);
+  const file = path.join(home, '.config', 'keyflip', 'providers', 'local.json');
+  assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).compat, 'openai');
+  assert.notStrictEqual(add('other', 'opneai').status, 0);
 });
 
 // ---- #15 provider fork ----

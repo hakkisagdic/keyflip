@@ -9,8 +9,10 @@
 //   3. verifies the signature with the provider secret from process.env,
 //   4. parses the business event, maps product -> tier (config.js),
 //   5. MINTS an Ed25519-signed license (sign.js -> loadPrivateKey) exactly once
-//      per orderId (idempotency ledger), and
+//      per order and per payment (idempotency ledger), and
 //   6. answers 200 {issued:true, tier} without ever leaking the token.
+// An order whose money is not what the plan asks for (another currency, less than the price, already given back)
+// mints nothing: it is HELD, answered with 200 {issued:false, held:true} and left to the operator.
 //
 // SECURITY NOTES (load-bearing — read before editing):
 //   * The issuer PRIVATE key never appears here: signing is delegated to sign.js,
@@ -27,7 +29,7 @@
 //   * :provider is validated against a strict allowlist charset so it can never
 //     traverse the filesystem when resolving the adapter module.
 //   * The persisted ledger (issuer/state/ledger.json, 0600) stores only
-//     non-secret metadata (orderId, tier, email, timestamps) — NEVER the token —
+//     non-secret metadata (orderId, payment ids, tier, email, timestamps) — NEVER the token —
 //     so a leaked ledger file can't unlock anything.
 //   * Binds 127.0.0.1 by default (put a TLS-terminating reverse proxy in front);
 //     PORT comes from env.
@@ -140,6 +142,16 @@ function defaultProductToTier(product) {
   return r && r.tier ? r : null;
 }
 
+// The catalogue plan of a product, whether or not it can be sold: money that arrived is recorded either way.
+function defaultPlanForProduct(product) {
+  return require('./plans').planForProduct(cfgData(), product);
+}
+
+// billing.onPriceDiffers in issuer.config.json (plans.js says what each value does).
+function defaultPriceRule() {
+  return require('./plans').priceRule(cfgData());
+}
+
 // Mint a license token via issuer/sign.js using the issuer private key, which is
 // loaded once from issuer/private/issuer.key (0600) and kept only as an in-memory
 // KeyObject — never logged, serialised, or handed out.
@@ -159,6 +171,9 @@ function defaultDeliverLicense(/* record, token */) {
 // ---- ledger (idempotency) ----------------------------------------------------
 // In-memory Map keyed by orderId, optionally mirrored to a 0600 JSON file so a
 // restart still refuses to double-issue. The file holds NO token — metadata only.
+// A record also keeps the ids of its payment: a provider may report one payment as
+// several objects, each with an orderId of its own (Stripe: a checkout session and
+// an invoice), and a payment gets one license. Older records have no payment ids.
 // An order is recorded only after its delivery succeeded; a failed delivery
 // answers 502 so the provider retries.
 
@@ -187,13 +202,15 @@ function persistLedgerFile(file, ledger) {
   const arr = [];
   for (const rec of ledger.values()) {
     // Whitelist non-secret fields only — never persist a token.
-    arr.push({
+    const row = {
       orderId: rec.orderId,
       provider: rec.provider,
       tier: rec.tier,
       email: rec.email,
       issuedAt: rec.issuedAt,
-    });
+    };
+    if (Array.isArray(rec.paymentIds) && rec.paymentIds.length) row.paymentIds = rec.paymentIds;
+    arr.push(row);
   }
   const tmp = file + '.tmp.' + process.pid;
   try {
@@ -203,6 +220,19 @@ function persistLedgerFile(file, ledger) {
   }
   fs.writeFileSync(tmp, JSON.stringify(arr, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, file);
+}
+
+// The ids by which this purchase's payment is known at its provider; [] when the event names none.
+function paymentIdsOf(event) {
+  const ids = Array.isArray(event.paymentIds) ? event.paymentIds : [event.money && event.money.paymentId];
+  return ids.filter((id) => typeof id === 'string' && id !== '');
+}
+
+// Are two records ({ orderId, provider, paymentIds }) about the same sale?
+function sameSale(a, b) {
+  if (a.orderId === b.orderId) return true;
+  if (a.provider !== b.provider || !Array.isArray(a.paymentIds) || !Array.isArray(b.paymentIds)) return false;
+  return a.paymentIds.some((id) => b.paymentIds.indexOf(id) !== -1);
 }
 
 // ---- small http helpers ------------------------------------------------------
@@ -257,6 +287,8 @@ function readRawBody(req, limit) {
 //   deliveryAbandonMs -> number (default 600000; <= deliveryTimeoutMs disables the post-timeout hold)
 //   expiryFor(tier) -> ISO expiry string | null
 //   now() -> ISO string     ledgerFile -> path | null     ledger -> Map     log -> fn
+//   invoices -> an InvoiceLedger (issuer/invoices.js); planForProduct(product) -> its catalogue plan | null
+//   priceRule() -> 'hold-lower' | 'hold' | 'issue' (default: billing.onPriceDiffers of the config)
 //   admin -> an admin handler (issuer/admin.js) mounted at /admin
 //   events -> an EventLog (issuer/store.js) that records what each webhook did
 function createIssuer(deps) {
@@ -278,8 +310,12 @@ function createIssuer(deps) {
     };
   const ledgerFile = deps.ledgerFile || null;
   const ledger = deps.ledger || new Map();
-  // Order ids whose delivery runs (or is held after a timeout); memory only, never persisted.
+  // orderId -> { sale } whose delivery runs (or is held after a timeout); memory only, never persisted.
   const delivering = new Map();
+  const isDelivering = (sale) => Array.from(delivering.values()).some((attempt) => sameSale(attempt.sale, sale));
+  // The record of the license this order, or its payment under another order id, already has; else undefined.
+  const issuedFor = (sale) =>
+    ledger.get(sale.orderId) || Array.from(ledger.values()).find((record) => sameSale(record, sale));
   function release(orderId, attempt) {
     if (delivering.get(orderId) === attempt) delivering.delete(orderId);
   }
@@ -295,6 +331,25 @@ function createIssuer(deps) {
   // Both are absent by default so the webhook router keeps working standalone.
   const admin = deps.admin || null;
   const events = deps.events || null;
+  const invoices = deps.invoices || null;
+  const planForProduct = deps.planForProduct || defaultPlanForProduct;
+  const priceRule = deps.priceRule || defaultPriceRule;
+
+  // Why this purchase must not mint by itself, or null. `line` is the payment as the invoice ledger first wrote it:
+  // it decides, not the body of this request, so a notice sent again with another unsigned amount changes nothing.
+  function holdReason(provider, event, plan, line) {
+    const m = event.money;
+    if (!m) return null; // this provider event says nothing about money
+    if (line && invoices.hasRefund(provider, line.paymentId, event.orderId)) return 'refunded-before-license';
+    const paid = line
+      ? invoices.resolved(line)
+      : {
+          currency: m.currency || null,
+          gross: m.amount == null ? null : m.amount,
+          morTax: m.tax == null ? null : m.tax,
+        };
+    return plan ? require('./plans').holdForPrice(plan, paid, priceRule()) : null;
+  }
 
   // Record what a webhook did — never the token, never the raw body.
   function recordEvent(evt) {
@@ -419,7 +474,7 @@ function createIssuer(deps) {
       if (abandonTimer) clearTimeout(abandonTimer);
       try {
         if (lateOutcome === 'ok') {
-          if (!ledger.has(orderId)) {
+          if (!issuedFor(record)) {
             commitIssued(record, 'issued from ' + record.provider + ' after a delivery timeout');
             log({
               evt: 'webhook',
@@ -440,7 +495,7 @@ function createIssuer(deps) {
             });
           }
         } else {
-          if (ledger.has(orderId)) {
+          if (issuedFor(record)) {
             log({
               evt: 'webhook',
               provider: record.provider,
@@ -527,6 +582,31 @@ function createIssuer(deps) {
       return;
     }
 
+    // 3b) The money first: a payment or refund goes into the invoice ledger before anything else can fail,
+    // also when its product maps to nothing. The ledger ignores a repeat. If the line cannot be written the
+    // provider gets an error and sends the event again; no license is minted for money nobody recorded.
+    let paymentLine = null;
+    if (invoices) {
+      try {
+        const inv = invoices.record(provider, event, planForProduct(event.product));
+        if (inv && inv.line && inv.line.kind === 'payment') paymentLine = inv.line;
+        if (inv && inv.recorded && inv.line.flags.length) {
+          log({ evt: 'invoice', provider: provider, orderId: inv.line.orderId, flags: inv.line.flags });
+          recordEvent({
+            event: 'invoice.flagged',
+            provider: provider,
+            orderId: inv.line.orderId,
+            note: inv.line.kind + ': ' + inv.line.flags.join(', '),
+          });
+        }
+      } catch (e) {
+        log({ evt: 'webhook', provider: provider, status: 500, reason: 'invoice-not-recorded' });
+        recordEvent({ event: 'invoice.failed', provider: provider, note: 'the invoice line was not written' });
+        sendJson(res, 500, { error: 'invoice ledger unavailable' });
+        return;
+      }
+    }
+
     if (event.type !== 'purchase') {
       // Refunds/other are acknowledged but mint nothing here (refund handling is
       // a separate concern). Ack so the PSP stops retrying.
@@ -542,15 +622,16 @@ function createIssuer(deps) {
       return;
     }
 
-    // 4) Idempotency: a replay of the same orderId must NOT mint again.
+    // 4) Idempotency: a replay of the same orderId, or another event of the same payment, must NOT mint again.
     // A webhook for an order whose delivery runs now answers 503 (retryable).
     // No await may sit between this check and delivering.set() below.
-    if (delivering.has(orderId)) {
+    const sale = { orderId: orderId, provider: provider, paymentIds: paymentIdsOf(event) };
+    if (isDelivering(sale)) {
       log({ evt: 'webhook', provider: provider, status: 503, orderId: orderId, reason: 'delivery-in-progress' });
       sendJson(res, 503, { error: 'delivery in progress' });
       return;
     }
-    const existing = ledger.get(orderId);
+    const existing = issuedFor(sale);
     if (existing) {
       log({
         evt: 'webhook',
@@ -566,7 +647,7 @@ function createIssuer(deps) {
         provider: provider,
         orderId: orderId,
         tier: existing.tier,
-        note: 'already issued',
+        note: existing.orderId === orderId ? 'already issued' : 'already issued as order ' + existing.orderId,
       });
       sendJson(res, 200, { issued: true, tier: existing.tier, idempotent: true });
       return;
@@ -594,6 +675,24 @@ function createIssuer(deps) {
     }
     const months = mapped && typeof mapped === 'object' ? mapped.months : undefined;
 
+    // 5b) The money decides whether the license goes out by itself. A held order is not an error of the provider,
+    // so it gets 200 and does not retry; the operator finds it as license.held and settles it by hand. Nothing
+    // enters the dedupe ledger: a notice sent again is judged again.
+    const held = holdReason(provider, event, event.money ? planForProduct(event.product) : null, paymentLine);
+    if (held) {
+      log({ evt: 'webhook', provider: provider, status: 200, orderId: orderId, issued: false, held: held });
+      recordEvent({
+        event: 'license.held',
+        provider: provider,
+        orderId: orderId,
+        email: event.email == null ? '' : String(event.email),
+        tier: tier,
+        note: held + ': no license was sent; refund the buyer or issue one from the admin panel',
+      });
+      sendJson(res, 200, { issued: false, held: true });
+      return;
+    }
+
     // 6) MINT exactly once. The token is handed straight to delivery and never
     // stored in the ledger or logged.
     const issuedAt = now();
@@ -604,6 +703,7 @@ function createIssuer(deps) {
       issued: issuedAt,
       expiry: expiry,
     };
+    if (mapped && typeof mapped === 'object' && mapped.seats != null) payload.seats = mapped.seats;
 
     let token;
     try {
@@ -615,8 +715,8 @@ function createIssuer(deps) {
       return;
     }
 
-    const record = { orderId: orderId, provider: provider, tier: tier, email: payload.email, issuedAt: issuedAt };
-    const attempt = {};
+    const record = Object.assign({ tier: tier, email: payload.email, issuedAt: issuedAt }, sale);
+    const attempt = { sale: sale };
     delivering.set(orderId, attempt);
     const hasHold = deliveryAbandonMs > deliveryTimeoutMs;
     let outcome;
@@ -652,7 +752,7 @@ function createIssuer(deps) {
     }
 
     if (outcome !== 'ok') {
-      const alreadyIssued = ledger.get(orderId);
+      const alreadyIssued = issuedFor(sale);
       if (alreadyIssued) {
         log({
           evt: 'webhook',
@@ -679,7 +779,7 @@ function createIssuer(deps) {
       return;
     }
 
-    if (ledger.has(orderId)) {
+    if (issuedFor(sale)) {
       log({
         evt: 'webhook',
         provider: provider,
@@ -759,11 +859,12 @@ function createIssuer(deps) {
 function configReadiness() {
   try {
     const pending = cfgMod().pendingProducts(cfgData());
-    return { ready: pending.length === 0, pendingProducts: pending };
+    const plans = cfgMod().pendingPlans(cfgData());
+    return { ready: cfgMod().configIsReady(cfgData()), pendingProducts: pending, pendingPlans: plans };
   } catch (e) {
     // A broken config surfaces loudly on first use (validateConfig throws) —
     // here we just report "not ready" rather than crashing the boot.
-    return { ready: false, pendingProducts: [] };
+    return { ready: false, pendingProducts: [], pendingPlans: [] };
   }
 }
 
@@ -789,8 +890,14 @@ function start(deps) {
       storeFile: deps.storeFile || path.join(__dirname, 'state', 'licenses.json'),
       eventLogFile: deps.eventLogFile || path.join(__dirname, 'state', 'events.jsonl'),
     }).handler;
+  const invoices =
+    deps.invoices ||
+    new (require('./invoices').InvoiceLedger)({
+      file: deps.invoiceFile || path.join(__dirname, 'state', 'invoices.jsonl'),
+    });
   const issuer = createIssuer(
     Object.assign({}, deps, {
+      invoices: invoices,
       ledgerFile: ledgerFile,
       events: events,
       admin: admin,
@@ -810,7 +917,8 @@ function start(deps) {
           evt: 'config',
           ready: false,
           pendingProducts: readiness.pendingProducts,
-          note: 'replace every REPLACE_ product id in issuer.config.json with the real PSP product id before selling',
+          pendingPlans: readiness.pendingPlans,
+          note: 'replace every REPLACE_ product id in issuer.config.json with the real PSP product id, and every null price and rate with a decided number, before selling',
         }) + '\n',
       );
     }

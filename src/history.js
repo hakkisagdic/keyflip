@@ -3,6 +3,7 @@
 import fs from 'fs';
 import path from 'path';
 import { redactDeep } from './redact.js';
+import { recordValue } from './license.js';
 
 const MAX_LINES = 5000;
 
@@ -49,6 +50,7 @@ function read(file, limit) {
 // Record a failover / breaker event: { at, kind, from, to, reason }.
 function recordEvent(ctx, ev) {
   append(eventsFile(ctx), redactDeep(Object.assign({ at: ctx.now() }, ev)));
+  if (ev && ev.kind) recordValue(ctx, ev.kind); // the license's value ledger; a no-op while the paywall is off
 }
 function readEvents(ctx, limit) {
   return read(eventsFile(ctx), limit);
@@ -70,7 +72,17 @@ function recordPools(ctx, snap) {
   append(path.join(ctx.configDir, 'pools-history.jsonl'), {
     at: snap.readAt,
     pools: (snap.pools || []).map(function (p) {
-      return { s: p.source, a: p.account, p: p.pool, u: p.used, l: p.left, t: p.total, unit: p.unit, state: p.state, end: p.endsAt };
+      return {
+        s: p.source,
+        a: p.account,
+        p: p.pool,
+        u: p.used,
+        l: p.left,
+        t: p.total,
+        unit: p.unit,
+        state: p.state,
+        end: p.endsAt,
+      };
     }),
   });
 }

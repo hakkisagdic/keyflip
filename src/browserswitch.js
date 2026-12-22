@@ -23,14 +23,9 @@ import * as _chat from './chat.js';
 import * as profiles from './profiles.js';
 import { run as _run } from './exec.js';
 
-// Resolve the Chromium profile directory that holds `Preferences`:
-// on macOS `Cookies` sits directly in `<Profile>/Cookies`; on Windows Network Service puts it in
-// `<Profile>/Network/Cookies`, while `Preferences` remains in `<Profile>/Preferences`.
-function profileDirOf(b) {
-  if (b && b.profileDir) return b.profileDir;
-  const dir = path.dirname(b.cookies);
-  return path.basename(dir) === 'Network' ? path.dirname(dir) : dir;
-}
+// The Chromium profile directory that holds `Preferences`: on macOS `Cookies` sits directly in
+// `<Profile>/Cookies`; on Windows Network Service puts it in `<Profile>/Network/Cookies`.
+const profileDirOf = _browser.profileDirOf;
 
 // Chromium reopens the previous session after a quit only with restore_on_startup === 1. Anything
 // else (unset = the platform default, 4 = specific pages, 5 = new tab) loses the open tabs.
@@ -105,9 +100,7 @@ function classifyVerifyResult(res, err, wantOrg) {
       .filter(Boolean);
     if (!uuids.length) return { outcome: 'stale-session', reason: 'stale-session' };
     if (wantOrg) {
-      return uuids.indexOf(wantOrg) !== -1
-        ? { outcome: 'ok' }
-        : { outcome: 'wrong-org', reason: 'wrong-org' };
+      return uuids.indexOf(wantOrg) !== -1 ? { outcome: 'ok' } : { outcome: 'wrong-org', reason: 'wrong-org' };
     }
     return { outcome: 'ok' };
   }
@@ -182,13 +175,27 @@ function decide(s) {
   return { action: 'sync', quit: !!s.running };
 }
 
+function canReadBrowserKeychain(ctx, opts) {
+  if (ctx && ctx.platform !== 'darwin') return true;
+  const env = (opts && opts.env) || process.env;
+  return !!(
+    (opts && (opts.readKeychain === true || opts.allowKeychainPrompt === true)) ||
+    (ctx && ctx.allowKeychainPrompt === true) ||
+    env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1'
+  );
+}
+
 // Read ONE browser's state for `name` (read-only) and decide what the leg would do with it.
 function inspect(ctx, name, b, wantOrg, br, opts) {
   let ck = null;
-  try {
-    ck = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: opts.run });
-  } catch (e) {
-    ck = null;
+  const hasFakeBrowser = !!(opts.browser && opts.browser !== _browser);
+  const skipKeychain = opts.noKeychainPrompt === true && !canReadBrowserKeychain(ctx, opts) && !hasFakeBrowser;
+  if (!skipKeychain) {
+    try {
+      ck = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: opts.run });
+    } catch (e) {
+      ck = null;
+    }
   }
   const sql = br.loadSession(ctx.configDir, name, b);
   const readMeta = typeof br.readSessionMeta === 'function' ? br.readSessionMeta : _browser.readSessionMeta;
@@ -225,16 +232,43 @@ function preview(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
   if (!isSupportedPlatform(br, ctx.platform) && !opts.anyPlatform) return [];
+  const effOpts = opts.noKeychainPrompt === undefined ? Object.assign({}, opts, { noKeychainPrompt: true }) : opts;
   const wantOrg = targetOrg(ctx, name);
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
   return list.map(function (b) {
-    const s = inspect(ctx, name, b, wantOrg, br, opts);
+    const s = inspect(ctx, name, b, wantOrg, br, effOpts);
     return Object.assign({ browser: b.name }, s.d);
   });
 }
 
+// The extension part of the leg (FAB-648): save the outgoing account's extension state, right after its
+// cookies, and put the target's back. Best-effort both ways: the extension never fails a switch.
+function saveExtension(ctx, account, b, br, run) {
+  if (typeof br.snapshotExtension !== 'function') return null;
+  try {
+    return br.snapshotExtension(ctx.configDir, account, b, { run: run, auto: 'jar' });
+  } catch {
+    return null;
+  }
+}
+// `saved` is what saveExtension said about the outgoing account: a sign-in that is replaced without having
+// been saved under any name is reported (`unsaved`), because nothing brings it back.
+function moveExtension(ctx, name, b, br, run, saved) {
+  if (typeof br.switchExtension !== 'function') return null;
+  let r;
+  try {
+    r = br.switchExtension(ctx.configDir, name, b, { run: run });
+  } catch (e) {
+    r = { extension: 'failed', detail: (e && e.code) || 'error' };
+  }
+  if (!r) return null;
+  const lost = r.extension === 'restored' && saved && !saved.ok && saved.reason !== 'no-extension-state';
+  return Object.assign({ browser: b.name }, r, lost ? { unsaved: true } : null);
+}
+
 // Execute the browser leg for `name`. Returns
-//   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }] }
+//   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }],
+//     extensions: [{ browser, extension: 'restored'|'no-snapshot'|'failed', detail?, unsaved? }] } (extensions: only profiles that have the extension)
 async function align(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
@@ -249,7 +283,7 @@ async function align(ctx, name, opts) {
   if (!isSupportedPlatform(br, ctx.platform) && !opts.anyPlatform) {
     return { synced: [], already: [], skipped: [], preserved: [] };
   }
-  const out = { synced: [], already: [], skipped: [], preserved: [], unverified: [] };
+  const out = { synced: [], already: [], skipped: [], preserved: [], unverified: [], extensions: [] };
   const wantOrg = targetOrg(ctx, name);
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
   // Several profiles of the SAME browser share one process: quit it once, restore every profile,
@@ -270,6 +304,7 @@ async function align(ctx, name, opts) {
       } catch (e) {
         /* best-effort */
       }
+      saveExtension(ctx, name, b, br, run); // refused by itself while the browser is open
       out.already.push(b.name);
       continue;
     }
@@ -293,6 +328,7 @@ async function align(ctx, name, opts) {
     }
     // Re-snapshot the account this browser is LEAVING (after the quit, so the jar is flushed).
     const outgoing = ck && signedIn(ck) ? orgOwner(ctx.configDir, ck.org) : '';
+    let extSaved = null;
     if (outgoing && outgoing !== name) {
       try {
         if (br.saveSession(ctx.configDir, outgoing, b, { run: run }))
@@ -300,10 +336,14 @@ async function align(ctx, name, opts) {
       } catch (e) {
         /* best-effort */
       }
+      extSaved = saveExtension(ctx, outgoing, b, br, run);
     }
     const r = br.restoreClaudeCookies(b, sql, { force: true, run: run });
-    if (r && r.ok) restored.push(b);
-    else out.skipped.push({ browser: b.name, reason: 'restore-failed' });
+    if (r && r.ok) {
+      restored.push(b);
+      const ext = moveExtension(ctx, name, b, br, run, extSaved);
+      if (ext) out.extensions.push(ext);
+    } else out.skipped.push({ browser: b.name, reason: 'restore-failed' });
   }
   Object.keys(reopen).forEach(function (proc) {
     const b = reopen[proc];
@@ -359,6 +399,22 @@ async function align(ctx, name, opts) {
   return out;
 }
 
+function skippedBrowserRow(b) {
+  return {
+    id: b.id,
+    name: b.name,
+    signedIn: null,
+    org: null,
+    account: null,
+    email: null,
+    label: 'unknown (keychain skipped)',
+    verified: null,
+    rotated: false,
+    note: 'not rotated',
+    keychainSkipped: true,
+  };
+}
+
 // §11: Read-only browser surface status. Shows Chrome's (and other installed browsers') claude.ai
 // account and explicitly marks it "not rotated" (no automatic rotation, never on the gateway).
 function status(ctx, opts) {
@@ -377,8 +433,14 @@ function status(ctx, opts) {
     return opts.verify ? Promise.resolve(unsupported) : unsupported;
   }
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
+  const hasFakeBrowser = !!(opts.browser && opts.browser !== _browser);
+  const allowRead = canReadBrowserKeychain(ctx, opts) || (hasFakeBrowser && opts.noKeychainPrompt !== true);
   const cookiesByRow = [];
   const rows = list.map(function (b) {
+    if (!allowRead) {
+      cookiesByRow.push(null);
+      return skippedBrowserRow(b);
+    }
     let ck = null;
     try {
       ck = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: opts.run });
@@ -452,6 +514,8 @@ function status(ctx, opts) {
 
 export {
   align,
+  saveExtension,
+  moveExtension,
   preview,
   status,
   decide,

@@ -526,3 +526,141 @@ test('Copilot: without opt-in the Keychain secret is never read (no -w), gh is u
   assert.strictEqual(r.used, 30);
   assert.ok(!calls.some((c) => c[0] === '/usr/bin/security' && c[1].indexOf('-w') !== -1), 'no -w read');
 });
+
+// FAB-3513: the agent's agy move holds back a saved login that gave no reading, and says when going back failed.
+async function agyTwoCaptures(ctx, opts) {
+  const agy = await import('../src/antigravity.js');
+  const tokA = JSON.stringify({ email: 'a@example.com', access_token: 'tok-FAKE-a' });
+  const tokB = JSON.stringify({ email: 'b@example.com', access_token: 'tok-FAKE-b' });
+  const state = { current: tokB, writes: [], failWriteNo: (opts && opts.failWriteNo) || 0 };
+  const keychain = {
+    read: async () => (state.current ? { found: true, token: state.current } : { found: false }),
+    write: async (tok) => {
+      state.writes.push(tok);
+      if (state.failWriteNo && state.writes.length === state.failWriteNo) throw new Error('keychain write refused');
+      state.current = tok;
+      return true;
+    },
+    remove: async () => {
+      state.current = null;
+      return true;
+    },
+  };
+  await agy.capture(ctx, 'acct-b', { keychain });
+  state.current = tokA;
+  await agy.capture(ctx, 'acct-a', { keychain });
+  state.writes.length = 0;
+  const runner = async (cmd, args) => {
+    if (cmd === 'agy' && (args || []).indexOf('/usage') !== -1 && state.current === tokB)
+      return { code: 1, stdout: 'broken', stderr: 'err' };
+    return { code: 1, stdout: '', stderr: '' };
+  };
+  return { agy, tokA, tokB, state, keychain, runner };
+}
+
+function agySpentRows(nowMs) {
+  return [
+    {
+      tool: 'antigravity',
+      account: 'acct-a',
+      pool: 'gemini',
+      used: 100,
+      resetsAt: new Date(nowMs + 3600 * 1000).toISOString(),
+      ageSeconds: 60,
+    },
+  ];
+}
+
+test('FAB-3513: toolswitch does not move agy to a login that failed its reading after a move', async () => {
+  const ctx = makeCtx();
+  const s = await agyTwoCaptures(ctx);
+  const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const agyOpts = { keychain: s.keychain, runner: s.runner };
+
+  const [r1] = await ts.tick(ctx, { tools: ['antigravity'], nowMs, rows: agySpentRows(nowMs), agy: agyOpts });
+  assert.strictEqual(r1.state, 'error');
+  assert.match(r1.reason, /went back to acct-a$/);
+  assert.strictEqual(s.state.current, s.tokA);
+  assert.ok(s.agy.loginFailed(ctx, 'acct-b', nowMs + 1000));
+
+  const t2 = nowMs + 600000;
+  const [r2] = await ts.tick(ctx, { tools: ['antigravity'], nowMs: t2, rows: agySpentRows(t2), agy: agyOpts });
+  assert.strictEqual(r2.state, 'no-target');
+  assert.strictEqual(s.state.writes.filter((w) => w === s.tokB).length, 1);
+  assert.strictEqual(s.state.current, s.tokA);
+});
+
+test('FAB-3513: toolswitch does not hold a login whose reading timed out', async () => {
+  const ctx = makeCtx();
+  const s = await agyTwoCaptures(ctx);
+  const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const runner = async (cmd, args) =>
+    cmd === 'agy' ? { code: 1, stdout: '', stderr: '', timedOut: true } : s.runner(cmd, args);
+  const agyOpts = { keychain: s.keychain, runner };
+  const [r] = await ts.tick(ctx, { tools: ['antigravity'], nowMs, rows: agySpentRows(nowMs), agy: agyOpts });
+  assert.strictEqual(r.state, 'error');
+  assert.match(r.reason, /went back to acct-a \(agy did not answer .*; not held back\)$/);
+  assert.strictEqual(s.agy.loginFailed(ctx, 'acct-b', nowMs + 1000), null);
+});
+
+test('FAB-3513: toolswitch reports a failed rollback instead of "went back"', async () => {
+  const ctx = makeCtx();
+  const s = await agyTwoCaptures(ctx, { failWriteNo: 2 });
+  const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const [r] = await ts.tick(ctx, {
+    tools: ['antigravity'],
+    nowMs,
+    rows: agySpentRows(nowMs),
+    agy: { keychain: s.keychain, runner: s.runner },
+  });
+  assert.strictEqual(r.state, 'error');
+  assert.match(r.reason, /and going back to acct-a failed:/);
+  assert.doesNotMatch(r.reason, /went back to/);
+  assert.ok(s.agy.loginFailed(ctx, 'acct-b', nowMs + 1000));
+});
+
+test('Kiro: without opt-in readKiro skips on darwin even when run is injected; readKeychain enables it', async () => {
+  const ctx = makeCtx();
+  const calls = [];
+  const run = (cmd, args) => {
+    calls.push([cmd, args || []]);
+    if (cmd === '/usr/bin/security' && Array.isArray(args) && args.includes('-w')) {
+      const svc = args[args.indexOf('-s') + 1];
+      if (svc === 'kirocli:odic:token') {
+        return { code: 0, stdout: JSON.stringify({ access_token: 'tok-kiro' }) + '\n', stderr: '' };
+      }
+      return { code: 44, stdout: '', stderr: '' };
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const doFetch = async () =>
+    json({
+      usageBreakdownList: [
+        {
+          currentUsageWithPrecision: 100,
+          usageLimitWithPrecision: 1000,
+          unit: 'INVOCATIONS',
+          nextDateReset: 1798761600,
+        },
+      ],
+    });
+
+  const skipped = await tu.readKiro(ctx, {
+    platform: 'darwin',
+    env: {},
+    run: run,
+    fetch: doFetch,
+  });
+  assert.match(skipped.reason, /skipped/i);
+  assert.strictEqual(calls.length, 0);
+
+  const allowed = await tu.readKiro(ctx, {
+    platform: 'darwin',
+    env: {},
+    run: run,
+    readKeychain: true,
+    fetch: doFetch,
+  });
+  assert.strictEqual(allowed.used, 10);
+  assert.ok(calls.some((c) => c[0] === '/usr/bin/security' && c[1].includes('-w')));
+});

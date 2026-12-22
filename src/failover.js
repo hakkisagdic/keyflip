@@ -30,6 +30,7 @@ import * as _desktopgw from './desktopgw.js';
 import * as _desktoprestart from './desktoprestart.js';
 import * as _fosurface from './fosurface.js';
 import * as _sessions from './sessions.js';
+import * as _mcprun from './mcprun.js';
 import * as _log from './log.js';
 import * as _selfbin from './selfbin.js';
 import { redact, registerSecret } from './redact.js';
@@ -1078,7 +1079,7 @@ function buildClaudeArgs(ctx, extraArgs) {
   const extra = Array.isArray(extraArgs) ? extraArgs.slice() : [];
   const prefix = [];
   if (mcpCfg && extra.indexOf('--mcp-config') === -1) {
-    prefix.push('--strict-mcp-config', '--mcp-config', mcpCfg);
+    prefix.push(..._mcprun.claudeArgs(mcpCfg));
   }
   return prefix.concat(extra);
 }

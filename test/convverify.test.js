@@ -508,7 +508,13 @@ test('K9: a live transcript verifies against its indexed prefix, reports behindB
   ]);
   fs.appendFileSync(mainPath(h), appended);
   const afterSize = fs.statSync(mainPath(h)).size;
-  const verifyOpts = { apps: ['claude'], excludeSubagents: true, liveSkipMb: 0.0001, liveSkipMinutes: 60, nowMs: Date.now() };
+  const verifyOpts = {
+    apps: ['claude'],
+    excludeSubagents: true,
+    liveSkipMb: 0.0001,
+    liveSkipMinutes: 60,
+    nowMs: Date.now(),
+  };
   const r = convverify.verify(ctx, verifyOpts);
   assert.strictEqual(r.ok, true, JSON.stringify(r.gaps));
   assert.strictEqual(r.gaps.length, 0);

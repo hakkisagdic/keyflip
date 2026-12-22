@@ -71,7 +71,7 @@ keyflip conv index --embed-raw --shard 2/2 \
   --hold-file /path/to/hold.flag
 ```
 
-Same-space verification passes when the sample median cosine is `>= 0.9999` and the minimum is `>= 0.995` (up to 16 pending chunks). With `--embed-url-fallback` (or MCP `embed_url_fallback: true`), a low-cosine refusal or a transport error/unreachable worker falls back to the configured space URL and records one `ane.fallback` ledger event (numbers only; no text or URLs). Each `--embed-url` run also updates `<conv index dir>/embed-url-stats.json` (`0600`), surfaced in `keyflip conv status --json` as `embedUrlStats`.
+Same-space verification passes when the sample median cosine is `>= 0.9999` and the minimum is `>= 0.995` (up to 16 pending chunks). With `--embed-url-fallback` (or MCP `embed_url_fallback: true`), a low-cosine refusal or a transport error/unreachable worker falls back to the configured space URL and records one `ane.fallback` ledger event (numbers only; no text or URLs). Each `--embed-url` run also updates `<conv index dir>/embed-url-stats.json` (`0600`), surfaced in `keyflip conv status --json` as `embedUrlStats`. After a transport failure the run tries this worker again (5 minutes later, then after 10, 20, 40 and 60) and goes back to it when the same-space check passes; a request that times out is repeated with half as many texts first. `keyflip conv status` counts the failures by part: `transport` (no answer) or `check` (other vectors).
 
 Check live shard progress with `keyflip conv status`.
 

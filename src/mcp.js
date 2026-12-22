@@ -10,6 +10,7 @@
 // the new credential up on its next request); Desktop follows through a pending
 // restart that only the autoswitch service takes, while Desktop is idle (P5).
 import readline from 'readline';
+import * as _keychainwait from './keychainwait.js';
 import * as core from './core.js';
 import * as profiles from './profiles.js';
 import * as instances from './instances.js';
@@ -77,12 +78,15 @@ import * as _cowork from './cowork.js';
 import * as _skillsync from './skillsync.js';
 import * as _desktopgw from './desktopgw.js';
 import * as _mcpreg from './mcpreg.js';
+import * as _mcpset from './mcpset.js';
 import * as _share from './share.js';
 import * as _links from './links.js';
 import * as _lantransfer from './lantransfer.js';
 import * as _lanfleet from './lanfleet.js';
 import * as _autoswitch from './autoswitch.js';
 import * as _budget from './budget.js';
+import * as _virtualkeys from './virtualkeys.js';
+import * as _proxycache from './proxycache.js';
 import * as _notify from './notify.js';
 import * as _cost from './cost.js';
 import * as _prices from './prices.js';
@@ -94,6 +98,7 @@ import _child_process from 'child_process';
 import * as _checkpoint from './checkpoint.js';
 import * as _ctxsync from './ctxsync.js';
 import * as _kiroapikey from './kiroapikey.js';
+import { hasKeychainConsent } from './keychainconsent.js';
 import * as _leakscan from './leakscan.js';
 import * as _chains from './chains.js';
 import * as _orchestrator from './orchestrator.js';
@@ -119,6 +124,7 @@ import * as _secretmask from './secretscan.js';
 import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
 import * as _convwrites from './convwrites.js';
+import * as _convwhy from './convwhy.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
 import * as _convmask from './convmask.js';
@@ -127,6 +133,7 @@ import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnermcp from './runnermcp.js';
 import * as _pools from './pools.js';
+import * as _poolspick from './poolspick.js';
 import * as _switchgate from './switchgate.js';
 import * as _mcpstale from './mcpstale.js';
 import * as _ledger from './ledger.js';
@@ -313,6 +320,14 @@ function transcriptForAgent(ctx, p) {
 }
 
 // ---- unified conversation layer (every tool's chats) --------------------------------------
+// Does the space a search uses hold any vector? Asked only after a search came back without one: it reads the whole
+// index list and looks at every vector file, seconds on a large index (FAB-4937).
+function convHasVectors(ctx) {
+  const st = _convindex.status(ctx);
+  const active = (st.spaces || []).find((sp) => sp.searchActive);
+  return !!(active ? active.embeddedChunks : st.vectorChunks);
+}
+
 // Filters are shared by list/search/context/export so an agent can narrow once and reuse the
 // same vocabulary. Durations use convindex.parseSince (`7d`, `12h`, `2026-10-01`).
 function convFilters(args) {
@@ -750,23 +765,28 @@ const TOOLS = [
     name: 'keyflip_kiro_apikey_list',
     title: 'List Kiro API key references',
     description:
-      'List Kiro API key references (account, Keychain service name, present yes/no, byte length). Never returns the key value. Read-only.',
+      'List Kiro API key references (account, Keychain service name, present yes/no, and optional byte length when length=true). Byte lengths are not read by default to avoid macOS Keychain prompts. Never returns the key value. Read-only.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        length: {
+          type: 'boolean',
+          description: 'Read byte lengths of keyflip-owned items (default false; avoids Keychain reads by default).',
+        },
+      },
       required: [],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     run: async function (ctx, args) {
-      return { apikeys: _kiroapikey.listKeys(ctx, {}) };
+      return { apikeys: _kiroapikey.listKeys(ctx, { length: !!(args && args.length === true), run: ctx.run }) };
     },
   },
   {
     name: 'keyflip_kiro_apikey_test',
     title: 'Test a Kiro API key',
     description:
-      "Run a one-shot headless kiro-cli chat with the account's key (passed only as KIRO_API_KEY to the child) and report PASS/FAIL with a category (key missing, rejected, plan not eligible, timeout). May use a small amount of Kiro credit. Never returns the key.",
+      "Run a one-shot headless kiro-cli chat with the account's key (passed only as KIRO_API_KEY to the child) and report PASS/FAIL with a category (key missing, not readable without a permission window, rejected, plan not eligible, timeout). May use a small amount of Kiro credit. Never returns the key.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -778,7 +798,9 @@ const TOOLS = [
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     run: async function (ctx, args) {
-      return _kiroapikey.testKey(ctx, String(args.account), { timeoutS: args.timeoutSeconds || null }, {});
+      // An agent may call this while nobody is at the Mac: an item of another program is not read then (FAB-3890).
+      const opts = { timeoutS: args.timeoutSeconds || null, ownedOnly: !hasKeychainConsent(ctx) };
+      return _kiroapikey.testKey(ctx, String(args.account), opts, {});
     },
   },
   {
@@ -877,7 +899,16 @@ const TOOLS = [
       // `all` keeps its old reading of "cannot tell which account the app is on": nothing to move.
       const appOn = !wantApp || (surface === 'all' ? appState.current === null || appState.on : appState.on);
       const cliDone = surface === 'app' || cliOn;
-      if (cliDone && appOn) return { alreadyActive: { name: name, email: em, surface: surface } };
+      if (cliDone && appOn) {
+        const same = { alreadyActive: { name: name, email: em, surface: surface } };
+        if (!wantApp || appState.current !== null) return same;
+        return Object.assign(same, {
+          desktopApp:
+            "unknown: the desktop app's account could not be confirmed, so it was left alone; to move it: keyflip " +
+            name +
+            ' --only app',
+        });
+      }
       _policy.enforce(ctx, { cwd: process.cwd(), account: name }); // org policy: agents can't dodge it
       let did = { cli: false };
       if (!cliDone) {
@@ -925,6 +956,12 @@ const TOOLS = [
             'pending: Claude Desktop is switched to this account by the desktop agent (autoswitch service, or `keyflip ' +
             name +
             ' --only app`), at a turn edge, never from inside this call';
+          if (surface === 'app' && !_desktoprestart.canCheckDesktop(ctx, deps))
+            desktopRestart =
+              'pending, waiting for the user: on this Mac the background service may not check which account the app is on, ' +
+              'so it does not switch it. Ask the user to run `keyflip ' +
+              name +
+              ' --only app` in a terminal';
         } catch (e) {
           desktopRestart = null;
         }
@@ -1201,7 +1238,7 @@ const TOOLS = [
     name: 'keyflip_chatgpt_switch',
     title: 'Switch ChatGPT/Codex account',
     description:
-      'Write a saved login back to ~/.codex/auth.json, which BOTH ChatGPT.app and the Codex CLI read. Refuses while either is running unless force=true; backs up the outgoing auth.json first and captures it so it is not lost; reads the file back and checks the identity. This changes which account is billed. Ask the user first, then confirm=true. dry_run=true plans without writing.',
+      'Write a saved login back to ~/.codex/auth.json, which BOTH ChatGPT.app and the Codex CLI read. Refuses while either is running unless force=true; captures and backs up the outgoing auth.json first; proves the restored login with one real token refresh (writing rotated tokens to both live and saved copy, or rolling back byte-for-byte on refusal/error; API-key logins verify file-only). This changes which account is billed. Ask the user first, then confirm=true. dry_run=true plans without writing or calling the network.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1216,15 +1253,20 @@ const TOOLS = [
       required: ['account', 'confirm'],
       additionalProperties: false,
     },
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     run: async function (ctx, args) {
       needConfirm(args);
+      const base = {};
+      if (ctx && ctx.fetch) base.fetch = ctx.fetch;
+      if (ctx && Array.isArray(ctx.running)) base.running = ctx.running;
       if (args.dry_run === true) {
-        return { switch: _codex.switchTo(ctx, String(args.account), { dryRun: true }) };
+        return { switch: await _codex.switchTo(ctx, String(args.account), Object.assign({ dryRun: true }, base)) };
       }
       const l = await lock.acquire(ctx.configDir);
       try {
-        return { switch: _codex.switchTo(ctx, String(args.account), { force: args.force === true }) };
+        return {
+          switch: await _codex.switchTo(ctx, String(args.account), Object.assign({ force: args.force === true }, base)),
+        };
       } finally {
         l.release();
       }
@@ -1753,6 +1795,11 @@ const TOOLS = [
         catalog_id: { type: 'string', description: 'Preset id from keyflip_provider_catalog, e.g. "zai".' },
         base_url: { type: 'string', description: 'Overrides the preset base URL.' },
         auth_scheme: { type: 'string', enum: ['bearer', 'api-key'] },
+        compat: {
+          type: 'string',
+          enum: ['anthropic', 'openai'],
+          description: 'The API the endpoint speaks (default: the preset’s, else anthropic).',
+        },
         confirm: confirmProp.confirm,
       },
       required: ['name', 'confirm'],
@@ -1768,7 +1815,7 @@ const TOOLS = [
       const meta = {
         baseUrl,
         authScheme: args.auth_scheme || (preset && preset.authScheme) || 'bearer',
-        compat: preset ? preset.compat : 'anthropic',
+        compat: args.compat || (preset ? preset.compat : 'anthropic'),
       };
       if (preset && preset.models && Object.keys(preset.models).length) meta.models = preset.models;
       provider.add(ctx, args.name, meta);
@@ -1780,7 +1827,8 @@ const TOOLS = [
       };
       if (preset) out.docs = preset.docs;
       if (meta.compat === 'openai') {
-        out.warning = 'This is an OpenAI-API endpoint: Claude Code cannot call it directly and needs a protocol shim.';
+        out.warning =
+          'This is an OpenAI-API endpoint: Claude Code cannot call it directly. The keyflip proxy can translate (config proxy.translate).';
       }
       return out;
     },
@@ -2050,6 +2098,11 @@ const TOOLS = [
           description:
             'Also search the raw layer (tool inputs and outputs, thinking text, cut or capped message text), scrubbed of secrets and personal data. Each hit names its `layer`; a raw hit is machine output or agent notes, not something a person said. Default false.',
         },
+        mine: {
+          type: 'boolean',
+          description:
+            "Only what the owner typed: answers, tool output, reminders and agent messages are left out, the snippet holds the owner's words alone, and subagent sessions are skipped. Works on an index built before this option. A prompt that a script or agent sent through its own session still counts as typed. Not with raw or images. Default false.",
+        },
         exact: {
           type: 'boolean',
           description:
@@ -2068,6 +2121,8 @@ const TOOLS = [
     run: async function (ctx, args) {
       const q = String(args.query || '').trim();
       if (!q) throw new Error('query is required');
+      if (args.mine === true && (args.raw === true || args.images === true))
+        throw new Error('mine: true keeps only what the owner typed; it does not combine with raw or images.');
       if (args.images === true) {
         if (args.raw === true)
           throw new Error(
@@ -2116,21 +2171,10 @@ const TOOLS = [
         };
       }
       const mode = ['lexical', 'semantic', 'hybrid'].indexOf(args.mode) !== -1 ? args.mode : 'hybrid';
-      const st = _convindex.status(ctx);
-      if (!st.exists) {
+      if (!_convindex.hasIndex(ctx)) {
         throw new Error(
           'no conversation index yet: ask the user, then call keyflip_conv_index with confirm=true (or run `keyflip conv index`) — this tool never builds one on its own',
         );
-      }
-      const activeSp = (st.spaces || []).find(function (sp) {
-        return sp.searchActive;
-      });
-      const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
-      if (mode !== 'lexical' && !activeVecChunks) {
-        if (mode === 'semantic')
-          throw new Error(
-            'no embeddings yet: mode=semantic needs keyflip_conv_index with embed=true, or use mode=lexical',
-          );
       }
       const f = convFilters(args);
       const limit = Math.max(1, Math.min(100, Number(args.limit) || 10));
@@ -2143,17 +2187,20 @@ const TOOLS = [
         limit: limit,
         perConv: Math.max(1, Math.min(20, Number(args.per_conv) || 1)),
         raw: args.raw === true,
+        mine: args.mine === true,
         exact: args.exact === true,
       });
       if (!r.ok) {
         const why =
           r.reason === 'no-index'
             ? 'no index yet — call keyflip_conv_index with confirm=true'
-            : r.reason === 'embed-failed'
-              ? 'embedding endpoint failed: ' +
-                (r.detail || 'unknown') +
-                ' — use mode=lexical, or start Ollama / set KEYFLIP_EMBED_URL'
-              : 'search failed: ' + (r.reason || 'unknown');
+            : r.reason === 'no-vectors' && !convHasVectors(ctx)
+              ? 'no embeddings yet: mode=semantic needs keyflip_conv_index with embed=true, or use mode=lexical'
+              : r.reason === 'embed-failed'
+                ? 'embedding endpoint failed: ' +
+                  (r.detail || 'unknown') +
+                  ' — use mode=lexical, or start Ollama / set KEYFLIP_EMBED_URL'
+                : 'search failed: ' + (r.reason || 'unknown');
         throw new Error(why);
       }
       return {
@@ -2167,6 +2214,7 @@ const TOOLS = [
         vectors: r.vectors || 0,
         ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
+        ...(args.mine === true ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
         hits: r.hits.map(function (h) {
           const snip = convRedactText(h.snippet || '', args);
           return {
@@ -2232,18 +2280,11 @@ const TOOLS = [
       const q = String(args.query || '').trim();
       if (!q) throw new Error('query is required');
       const mode = ['lexical', 'semantic', 'hybrid'].indexOf(args.mode) !== -1 ? args.mode : 'hybrid';
-      const st = _convindex.status(ctx);
-      if (!st.exists) {
+      if (!_convindex.hasIndex(ctx)) {
         throw new Error(
           'no conversation index yet: ask the user, then call keyflip_conv_index with confirm=true (or run `keyflip conv index`)',
         );
       }
-      const activeSp = (st.spaces || []).find(function (sp) {
-        return sp.searchActive;
-      });
-      const activeVecChunks = activeSp ? activeSp.embeddedChunks : st.vectorChunks;
-      if (mode === 'semantic' && !activeVecChunks)
-        throw new Error('no embeddings yet: pass embed=true to keyflip_conv_index, or use mode=lexical');
       const f = convFilters(args);
       const r = await _convindex.search(ctx, q, {
         mode: mode,
@@ -2255,6 +2296,8 @@ const TOOLS = [
         raw: args.raw === true,
       });
       if (!r.ok) {
+        if (r.reason === 'no-vectors' && !convHasVectors(ctx))
+          throw new Error('no embeddings yet: pass embed=true to keyflip_conv_index, or use mode=lexical');
         throw new Error(
           r.reason === 'embed-failed'
             ? 'embedding endpoint failed: ' + (r.detail || 'unknown') + ' — use mode=lexical'
@@ -2397,6 +2440,27 @@ const TOOLS = [
     },
   },
   {
+    name: 'keyflip_conv_why',
+    title: 'Which conversations wrote a file or a commit',
+    description:
+      'Which Claude Code sessions (and their sub-agents) wrote a file, or wrote what a git commit contains, from the recorded writes and git times, never from words in a chat. `target` is a file path or a commit (hash, branch, HEAD~2); `cwd` is the repository. Per session: id, title, number of writes, first/last time, for a commit its files, and confidence (`low` = only a write between the author and the commit time, or the same relative path in a folder git does not know). `unexplained` lists the files of the commit that no recorded session wrote. `score:true` adds a 0-100 efficiency score per session (failed tool calls, prompt-cache share, lines per output token): a comparison, not a judgement of the work. Home folders and e-mails are masked. Needs the write index (`keyflip conv index --writes`). Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'A file path or a commit.' },
+        cwd: { type: 'string', description: 'The repository folder (default: where the server runs).' },
+        score: { type: 'boolean', description: 'Also score each session; reads its whole transcript.' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Default 10.' },
+      },
+      required: ['target'],
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      return _convwhy.why(ctx, args.target, { cwd: args.cwd, score: args.score === true, limit: args.limit });
+    },
+  },
+  {
     name: 'keyflip_conv_index',
     title: 'Build/refresh the conversation index',
     description:
@@ -2417,7 +2481,7 @@ const TOOLS = [
         embed_url_fallback: {
           type: 'boolean',
           description:
-            'When embed_url fails the same-space check or errors during the run, fall back to the configured space URL instead of failing (requires embed_url).',
+            'When embed_url fails the same-space check or errors during the run, fall back to the configured space URL instead of failing, and try embed_url again after 5 minutes or more when it only gave no answer (requires embed_url).',
         },
         shard: {
           type: 'string',
@@ -2737,7 +2801,7 @@ const TOOLS = [
     name: 'keyflip_chat',
     title: 'Read claude.ai Chat (any captured account)',
     description:
-      "List, search or read claude.ai cloud Chat conversations. With no arguments: the newest chats of the LIVE account. With `search`: chats whose TITLE matches. With `id`: one conversation — the short id shown in listings, a full uuid, or a unique title all work. With `account`: another saved account's chats, read from its captured claude.ai session WITHOUT switching anything. The session is found automatically (desktop app cookie, then a signed-in browser, then that account's saved browser snapshot) and reported as `via`. EXPERIMENTAL: uses the undocumented claude.ai API with a session cookie, so it needs a fresh Cloudflare clearance — may return 403 when stale; if an account has no saved session the error says to run `keyflip browser capture <account>` (capture SAVES a browser session under an account; `browser sync` restores one into the browser). Read-only.",
+      "List, search or read claude.ai cloud Chat conversations. With no arguments: the newest chats of the LIVE account. With `search`: chats whose TITLE matches. With `id`: one conversation — the short id shown in listings, a full uuid, or a unique title all work. With `account`: another saved account's chats, read from its captured claude.ai session WITHOUT switching anything. The session is found automatically (desktop app cookie, then a signed-in browser, then that account's saved browser snapshot) and reported as `via`. On macOS, reading cookies requires Safe Storage Keychain access (which may trigger a permission dialog), so pass `read_keychain: true` (or set `KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1`) after asking the user. EXPERIMENTAL: uses the undocumented claude.ai API with a session cookie, so it needs a fresh Cloudflare clearance — may return 403 when stale; if an account has no saved session the error says to run `keyflip browser capture <account>` (capture SAVES a browser session under an account; `browser sync` restores one into the browser). Read-only.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -2749,12 +2813,28 @@ const TOOLS = [
             'Read another saved account via its captured claude.ai session (from keyflip_list); default = live login.',
         },
         limit: { type: 'integer' },
+        read_keychain: {
+          type: 'boolean',
+          description:
+            'macOS: allow reading Claude/browser Safe Storage Keychain items to decrypt the claude.ai session cookie (may trigger a macOS permission dialog; default false unless KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1).',
+        },
       },
       additionalProperties: false,
     },
     annotations: RO_NET,
     run: async function (ctx, args) {
       const a = args || {};
+      const plat = (ctx && ctx.platform) || process.platform;
+      const allowKeychain =
+        a.read_keychain === true ||
+        !!(ctx && ctx.allowKeychainPrompt === true) ||
+        Object.prototype.hasOwnProperty.call(ctx || {}, 'safeStoragePassword') ||
+        process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+      if (plat === 'darwin' && !allowKeychain) {
+        throw new Error(
+          'reading claude.ai Chat on macOS requires Safe Storage Keychain access (which may show a macOS permission dialog) — ask the user first and pass read_keychain=true (or set KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1), or use keyflip_conv_search / keyflip_sessions for local transcripts',
+        );
+      }
       const opts = {};
       if (a.account) {
         const name = core.resolveProfile(ctx, a.account);
@@ -3106,7 +3186,7 @@ const TOOLS = [
     name: 'keyflip_login',
     title: 'Sign in and capture a Claude account',
     description:
-      'Add an account: sign in via the OFFICIAL browser flow in an ISOLATED config (the current login is NOT disturbed) and save the minted token as a keyflip profile. A HUMAN must approve in the browser that opens. The OAuth reuses the browser\'s current claude.ai session, so if the browser is signed into a different account this captures THAT and returns a "mismatch" error — clear it first with keyflip_browser_logout. Interactive + mutating — ask the user, then confirm=true. name/email are optional.',
+      'Add an account: sign in via the OFFICIAL browser flow in an ISOLATED config (the current login is NOT disturbed) and save the minted token as a keyflip profile. A HUMAN must approve in the browser that opens. The OAuth reuses the browser\'s current claude.ai session, so if the browser is signed into a different account than the email or the saved name asks for, nothing is saved and the call fails with "mismatch"; the person then signs in through a private window (the error says how). Interactive + mutating — ask the user, then confirm=true. name/email are optional.',
     inputSchema: {
       type: 'object',
       properties: { name: { type: 'string' }, email: { type: 'string' }, confirm: confirmProp.confirm },
@@ -3120,11 +3200,7 @@ const TOOLS = [
         const res = loginmod.performLogin(ctx, { email: args.email, name: args.name, stdio: 'ignore' });
         return { status: res.status, name: res.name, email: res.email };
       } catch (e) {
-        throw new Error(
-          e.code === 'mismatch'
-            ? e.message + ' — clear the browser with keyflip_browser_logout, then retry'
-            : e.message,
-        );
+        throw new Error(e.code === 'mismatch' ? 'mismatch: ' + e.message + '. ' + e.help : e.message);
       }
     },
   },
@@ -3262,6 +3338,16 @@ const TOOLS = [
       );
       const activeOrg = st && st.orgId;
       const browsers = browser.installed(ctx.home, { platform: ctx.platform }).map(function (b) {
+        if (ctx.platform === 'darwin' && process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1') {
+          return {
+            id: b.id,
+            name: b.name,
+            signedIn: null,
+            org: null,
+            matchesActive: false,
+            keychainSkipped: true,
+          };
+        }
         const ck = browser.readClaudeCookies(b, {});
         return {
           id: b.id,
@@ -3940,22 +4026,22 @@ const TOOLS = [
     title: 'List registered MCP servers and the surfaces keyflip can write',
     description:
       'List the MCP servers keyflip has registered (redacted: command basename, surfaces allow-list, enabledOn, and envNames; env values are never returned), plus every surface it knows how to project them into: ' +
-      'claude-code, claude-desktop, cursor, kiro, gemini, command-code, devin (Devin Desktop / Windsurf) and opencode — each with ' +
-      'its config path, state (ready / no-config / not-installed / jsonc / unreadable) and the servers it currently ' +
-      'carries. Agents keyflip cannot write safely (codex TOML, the Continue array shape, copilot repo scope) are ' +
+      'claude-code, claude-desktop, cursor, kiro, gemini, command-code, devin (Devin Desktop / Windsurf), opencode and codex — each with ' +
+      'its config path, state (ready / no-config / not-installed / unreadable) and the servers it currently ' +
+      'carries. Agents keyflip cannot write safely (the Continue array shape, copilot repo scope) are ' +
       'returned as supported:false WITH the reason — never silently omitted. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
       const rows = _mcpreg.surfaces(ctx);
-      return { servers: _mcpreg.listPublic(ctx, rows), surfaces: rows };
+      return { servers: _mcpreg.listPublic(ctx, rows), surfaces: rows, sets: _mcpset.list(ctx) };
     },
   },
   {
     name: 'keyflip_mcpreg_set',
     title: 'Register/update a third-party MCP server',
     description:
-      "Register (or update) a named MCP server definition (command + args + env + optional surfaces allow-list) in keyflip's registry so it can be enabled on allowed surfaces. Mutating — ask the user, then confirm=true.",
+      "Register (or update) a named MCP server definition in keyflip's registry so it can be enabled on allowed surfaces: command + args + env, or url (type http or sse, optional headersHelper), plus an optional surfaces allow-list. What is not given (env, headers, other fields) is kept from the existing entry. Mutating — ask the user, then confirm=true.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -3963,6 +4049,9 @@ const TOOLS = [
         command: { type: 'string' },
         args: { type: 'array', items: { type: 'string' } },
         env: { type: 'object', additionalProperties: { type: 'string' } },
+        url: { type: 'string', description: 'A server reached by URL instead of a command.' },
+        type: { type: 'string', enum: ['http', 'sse'], description: 'With url: the transport (default http).' },
+        headersHelper: { type: 'string', description: 'With url: a command that prints the request headers as JSON.' },
         surfaces: {
           type: 'array',
           items: { type: 'string' },
@@ -3970,7 +4059,7 @@ const TOOLS = [
         },
         confirm: confirmProp.confirm,
       },
-      required: ['name', 'command', 'confirm'],
+      required: ['name', 'confirm'],
       additionalProperties: false,
     },
     annotations: MUT,
@@ -3980,9 +4069,12 @@ const TOOLS = [
       let e;
       try {
         e = _mcpreg.add(ctx, String(args.name), {
-          command: String(args.command),
-          args: args.args || [],
-          env: args.env || {},
+          command: args.command ? String(args.command) : undefined,
+          args: args.args,
+          env: args.env,
+          url: args.url,
+          type: args.type,
+          headersHelper: args.headersHelper,
           surfaces: args.surfaces,
         });
       } finally {
@@ -3992,6 +4084,7 @@ const TOOLS = [
         registered: String(args.name),
         entry: {
           command: _mcpreg.commandBasename(e.command),
+          url: e.url ? _mcpreg.publicUrl(e.url) : undefined,
           surfaces: Array.isArray(e.surfaces) && e.surfaces.length ? e.surfaces.slice() : null,
           envNames: Object.keys(e.env || {}).sort(),
         },
@@ -4003,10 +4096,10 @@ const TOOLS = [
     title: 'Enable/disable a registered MCP server on one surface or all',
     description:
       'Enable or disable a registered MCP server on a surface. Surfaces: claude-code, claude-desktop, cursor, kiro, ' +
-      'gemini, command-code, devin, opencode — or "all" for every surface this machine has (an absent agent or surface ' +
+      'gemini, command-code, devin, opencode, codex — or "all" for every surface this machine has (an absent agent or surface ' +
       'outside the entry allow-list reports skipped when surface="all"; an explicit disallowed surface is refused). ' +
       'Each surface keeps its own shape: opencode gets {type:local, command:[argv], ' +
-      'environment}, the rest get {command, args, env}; only the named entry is touched and a corrupt config aborts ' +
+      'environment}, codex a TOML table, the rest get {command, args, env}; only the named entry is touched and a corrupt config aborts ' +
       'instead of being overwritten. Mutating (writes the target app config) — ask the user, then confirm=true.',
     inputSchema: {
       type: 'object',
@@ -4014,7 +4107,8 @@ const TOOLS = [
         name: { type: 'string' },
         surface: {
           type: 'string',
-          description: 'claude-code | claude-desktop | cursor | kiro | gemini | command-code | devin | opencode | all',
+          description:
+            'claude-code | claude-desktop | cursor | kiro | gemini | command-code | devin | opencode | codex | all',
         },
         enabled: { type: 'boolean' },
         confirm: confirmProp.confirm,
@@ -4735,6 +4829,17 @@ const TOOLS = [
     },
   },
   {
+    name: 'keyflip_budget_keys',
+    title: 'Virtual keys of the proxy',
+    description:
+      'List the virtual keys (vk_...) of the failover proxy: label, spend cap in USD or TRY, what each has spent and has left, requests-per-minute limit, an active temporary boost and its end, status. Never returns a key: a key is shown once, in the terminal, by `keyflip budget key create`. Read-only.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: RO,
+    run: async function (ctx) {
+      return { keys: _virtualkeys.list(ctx) };
+    },
+  },
+  {
     name: 'keyflip_budget_set',
     title: 'Set a usage-budget ceiling',
     description:
@@ -5194,13 +5299,33 @@ const TOOLS = [
     },
   },
   {
+    name: 'keyflip_route_explain',
+    title: 'Explain a model route',
+    description:
+      'Which configured provider routing would pick for a model, and why. strategy: cost (default), latency, or composite (price, latency, error rate and quota left weighed into one score, lower is better; the answer then lists every candidate with its penalties). Uses only values already saved on the providers; sends nothing. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        model: { type: 'string' },
+        strategy: { type: 'string', enum: _router.STRATEGIES },
+      },
+      required: ['model'],
+      additionalProperties: false,
+    },
+    annotations: RO,
+    run: async function (ctx, args) {
+      return _router.route(ctx, { model: String(args.model), strategy: args.strategy });
+    },
+  },
+  {
     name: 'keyflip_cache_status',
     title: 'Response cache status',
-    description: 'Response-cache stats: entry count, cap, total bytes and oldest/newest timestamps. Read-only.',
+    description:
+      'Response-cache stats: entry count, cap, total bytes and oldest/newest timestamps, and what the proxy saved by answering from it (requests, tokens, USD at list price, TRY at the configured rate). Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
-      return _router.cacheStatus(ctx);
+      return Object.assign({}, _router.cacheStatus(ctx), { savings: _proxycache.savings(ctx) });
     },
   },
   {
@@ -7510,7 +7635,7 @@ const TOOLS = [
     name: 'keyflip_quota',
     title: 'Unified quota table',
     description:
-      'Read-only unified quota table across Claude, Antigravity pools, API credits (whole numbers), and local providers (used shown first, with source and age). Cache-only; never writes files or calls external networks.',
+      'Read-only unified quota table across Claude, Antigravity pools, Command Code, Qoder, API credits (whole numbers), and local providers (used shown first, with source and age). Cache-only; never writes files or calls external networks.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -7521,7 +7646,7 @@ const TOOLS = [
     name: 'keyflip_usage_panel',
     title: 'Provider usage panel',
     description:
-      "Read-only usage panel for every provider and account in use (Claude accounts, Codex, Gemini CLI, Antigravity, Kiro accounts and API keys, Qoder, Cursor, Copilot, opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo, Console API credits): one row per provider x account x pool with used, left, unit, reset time, source (keyflip's readers, CodexBar's CLI, keysmith) and age, or the exact reason there is no reading, plus a per-provider summary with its most critical pool and state (ok, near, out, unknown). From caches only: never runs CodexBar or a network reader (keyflipd refreshes them; `keyflip quota --all --live` does it by hand). The same data as keyflipd's GET /v1/usage.",
+      "Read-only usage panel for every provider and account in use (Claude accounts, Codex, Gemini CLI, Antigravity, Kiro accounts and API keys, Qoder, Command Code, Cursor, Copilot, opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo, DeepSeek request counts, Console API credits, keysmith spend caps, computing power): one row per provider x account x pool with used, left, unit, reset time, source (keyflip's readers, CodexBar's CLI, keysmith) and age, or the exact reason there is no reading, plus a per-provider summary with its most critical pool and state (ok, near, out, unknown). From caches only: never runs CodexBar or a network reader (keyflipd refreshes them; `keyflip quota --all --live` does it by hand). The same data as keyflipd's GET /v1/usage.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -7585,6 +7710,7 @@ const TOOLS = [
   _surface.mcpTools,
   _chains.mcpTools, // #39: keyflip_chains (RO map) + keyflip_chains_tighten (confirm-gated chmod)
   _pools.mcpTools, // keyflip_pools: every quota pool in one reading
+  _poolspick.mcpTools,
   _handoff.mcpTools, // Wave 4: keyflip_handoff (RO continue-prompt)
   _runnermcp.mcpTools, // keyflip_state, keyflip_run_* and keyflip_ledger_query (any tool's agents)
 ].forEach(function (arr) {
@@ -7608,7 +7734,14 @@ function toolDescriptor(t) {
 async function executeTool(ctx, tool, args, deps) {
   // Paywall gate (NO-OP unless KEYFLIP_LICENSING is enabled): map the tool to its tier + block if insufficient.
   _license.requireForName(ctx, tool.name);
-  return tool.name === 'keyflip_status' ? await tool.run(ctx, args, deps) : await tool.run(ctx, args);
+  const kcMark = _keychainwait.mark();
+  const result = tool.name === 'keyflip_status' ? await tool.run(ctx, args, deps) : await tool.run(ctx, args);
+  // A Keychain read that timed out or was skipped during this call makes the result incomplete: name the items
+  // (FAB-5184). Two calls at the same time may name each other's items: that over-reports, it never hides one.
+  const kc = _keychainwait.report(kcMark);
+  if (kc && result && typeof result === 'object' && !Array.isArray(result) && result.keychain === undefined)
+    return Object.assign({}, result, { keychain: kc });
+  return result;
 }
 
 function rewriteDelegatedStatus(parsed, parentMcpServer) {

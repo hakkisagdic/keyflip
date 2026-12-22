@@ -480,6 +480,9 @@ test('desktop agent, autoswitch, and agent.* keys have expected schemas and defa
     assert.strictEqual(config.set(ctx, 'autoswitch.tickMaxSeconds', '0'), 0);
     config.unset(ctx, 'autoswitch.tickMaxSeconds');
 
+    assert.strictEqual(d['autoswitch.warmCacheWaitSeconds'].type, 'int');
+    assert.strictEqual(config.get(ctx, 'autoswitch.warmCacheWaitSeconds'), 0, 'off unless asked for');
+
     assert.strictEqual(d['autoswitch.unknownTarget'].type, 'enum');
     assert.deepStrictEqual(d['autoswitch.unknownTarget'].values, ['never', 'guarded']);
     assert.strictEqual(config.get(ctx, 'autoswitch.unknownTarget'), 'never');
@@ -921,6 +924,47 @@ test('FAB-4808: pools.kaggleCommand and the pace thresholds validate', function 
     assert.deepStrictEqual(config.set(ctx, 'pools.kaggleCommand', ['python3', 'k.py']), ['python3', 'k.py']);
     assert.throws(() => config.set(ctx, 'pools.paceMinElapsed', '1.5'));
     assert.throws(() => config.set(ctx, 'pools.paceAlarmUnusedPct', '-1'));
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('FAB-5087: conv.extraOpencodeDbs takes absolute paths only, as text or as a JSON array', function () {
+  const ctx = makeCtx();
+  const key = 'conv.extraOpencodeDbs';
+  const abs = path.resolve(path.sep, 'data', 'a');
+  try {
+    assert.deepStrictEqual(config.get(ctx, key), []);
+    assert.deepStrictEqual(config.set(ctx, key, abs + ', ~/b, ' + abs), [abs, '~/b']);
+    assert.deepStrictEqual(config.set(ctx, key, JSON.stringify([abs])), [abs]);
+    ['relative/x', abs + ',../y', '["x"]', '{"a":1}'].forEach(function (bad) {
+      assert.throws(() => config.set(ctx, key, bad), undefined, bad);
+    });
+    assert.deepStrictEqual(config.get(ctx, key), [abs], 'a refused value stores nothing');
+    fs.writeFileSync(path.join(ctx.configDir, 'config.json'), JSON.stringify({ [key]: ['relative'] }));
+    assert.deepStrictEqual(config.get(ctx, key), [], 'a hand-edited relative path is not used');
+  } finally {
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  }
+});
+
+test('FAB-4848: pools.allocations is a map of account to text; a bad key or text is refused and dropped on read', function () {
+  const ctx = makeCtx();
+  try {
+    assert.deepStrictEqual(config.get(ctx, 'pools.allocations'), {});
+    config.get(ctx, 'pools.allocations').leak = 'x'; // a copy: the default stays empty
+    assert.deepStrictEqual(config.get(ctx, 'pools.allocations'), {});
+    const set = config.set(ctx, 'pools.allocations', '{"console:acc":"tests only","api":"general"}');
+    assert.deepStrictEqual(set, { api: 'general', 'console:acc': 'tests only' });
+    assert.deepStrictEqual(config.get(ctx, 'pools.allocations'), set);
+    assert.deepStrictEqual(config.getAll(ctx)['pools.allocations'], set);
+    ['[]', 'text', '{"a b":"x"}', '{"api:a:model":"x"}', '{"api":""}', '{"api":3}', '{"constructor":"x"}'].forEach(
+      (v) => assert.throws(() => config.set(ctx, 'pools.allocations', v), v),
+    );
+    assert.throws(() => config.set(ctx, 'pools.allocations', { api: 'x'.repeat(201) }));
+    assert.deepStrictEqual(config.get(ctx, 'pools.allocations'), set);
+    fs.writeFileSync(config.configPath(ctx), JSON.stringify({ 'pools.allocations': { api: 7 } }));
+    assert.deepStrictEqual(config.get(ctx, 'pools.allocations'), {});
   } finally {
     fs.rmSync(ctx.home, { recursive: true, force: true });
   }

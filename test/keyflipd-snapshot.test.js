@@ -358,14 +358,7 @@ test('snapshot lifecycle: warms sequentially, serves xbar and state from cache, 
     await new Promise(function (r) {
       setImmediate(r);
     });
-    assert.deepStrictEqual(order, [
-      'start:usage',
-      'end:usage',
-      'start:pace',
-      'end:pace',
-      'start:state',
-      'end:state',
-    ]);
+    assert.deepStrictEqual(order, ['start:usage', 'end:usage', 'start:pace', 'end:pace', 'start:state', 'end:state']);
     assert.strictEqual(panelCalls, 1);
     assert.strictEqual(paceCalls, 1);
     assert.strictEqual(quotaCalls, 1);
