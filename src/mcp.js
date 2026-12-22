@@ -899,7 +899,16 @@ const TOOLS = [
       // `all` keeps its old reading of "cannot tell which account the app is on": nothing to move.
       const appOn = !wantApp || (surface === 'all' ? appState.current === null || appState.on : appState.on);
       const cliDone = surface === 'app' || cliOn;
-      if (cliDone && appOn) return { alreadyActive: { name: name, email: em, surface: surface } };
+      if (cliDone && appOn) {
+        const same = { alreadyActive: { name: name, email: em, surface: surface } };
+        if (!wantApp || appState.current !== null) return same;
+        return Object.assign(same, {
+          desktopApp:
+            "unknown: the desktop app's account could not be confirmed, so it was left alone; to move it: keyflip " +
+            name +
+            ' --only app',
+        });
+      }
       _policy.enforce(ctx, { cwd: process.cwd(), account: name }); // org policy: agents can't dodge it
       let did = { cli: false };
       if (!cliDone) {

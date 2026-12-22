@@ -1019,7 +1019,7 @@ async function rollbackToPrevious(ctx, rec, opts) {
 
   let rbApply;
   try {
-    rbApply = await apply(ctx, prev);
+    rbApply = await apply(ctx, prev, { rollback: true });
   } catch (e) {
     rbApply = { ok: false, reason: (e && e.message) || String(e) };
   }

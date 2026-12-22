@@ -5,6 +5,7 @@
 // (and into metadata backups): `app/` was git-ignored in neither place, and
 // `pre-sync-backups/` (raw tokens) was skipped by backup.js but not by vcs. ADD A NEW
 // SECRET FILE OR DIR HERE — nowhere else — and every consumer picks it up.
+import path from 'path';
 
 // Directories (relative to configDir) that hold secrets or per-account secret snapshots.
 // NEVER git-versioned, NEVER copied into a metadata backup.
@@ -13,6 +14,7 @@ const SECRET_DIRS = [
   'browser-sessions', // captured browser cookie DBs (*.sql)
   'app', // desktop-app oauth token cache (app/<name>.json) + cookies (app/<name>.cookies)
   'pre-sync-backups', // pre-overwrite snapshots that contain raw OAuth access/refresh tokens
+  'backups', // copies made before a switch or sign-out: desktop config + cookies, Codex auth.json, settings
   'capture-backups', // dated copies of saved logins (capturekeep.js): CLI credentials, app + browser cookies
   // Third-party tool captures (surfaces/<tool>/<account>/auth.json, extension leveldb, …).
   // Their basenames look innocent (auth.json, CURRENT, 000003.log), so the DIR has to be the
@@ -50,10 +52,20 @@ const SECRET_FILE_EXTS = ['cred', 'cookies', 'key', 'token', 'pem', 'sql', 'pre-
 // `virtual-keys.json` holds hashes only, but it is what the proxy checks keys against (like `mcp-remote`).
 const SECRET_FILE_NAMES = ['.credentials.json', 'mcp-registry.json', 'auth.json', 'virtual-keys.json'];
 
-// A basename is secret if it carries a secret extension, matches a secret name, or is a
-// legacy/stray `<something>credentials.json`.
+// The desktop app's dated copies in backups/ (appauth.js): `cookies-<ISO stamp>[.n]`, `config-<ISO stamp>[.n].json`.
+const DESKTOP_BACKUP = /^(?:cookies|config)-\d{4}-\d{2}-\d{2}t[\d-]+z(?:\.\d+)?(?:\.json)?$/;
+
+// A basename is secret if it carries a secret extension, matches a secret name, is a legacy/stray
+// `<something>credentials.json` or a desktop backup. A path relative to configDir is also secret when
+// it lies in a secret directory; in a path that starts elsewhere (absolute, or with `..`) any part counts.
+// `.`, `..`, the kind of slash and upper case make no difference.
 function isSecretFile(name) {
-  const lower = String(name).toLowerCase();
+  const full = path.posix.normalize(String(name).replace(/\\/g, '/')).toLowerCase();
+  const parts = full.split('/');
+  const isDir = (part) => SECRET_DIRS.indexOf(part) !== -1;
+  if (/^(?:\/|\.\.\/|[a-z]:)/.test(full) ? parts.some(isDir) : parts.length > 1 && isDir(parts[0])) return true;
+  const lower = parts[parts.length - 1];
+  if (DESKTOP_BACKUP.test(lower)) return true;
   const ext = lower.indexOf('.') === -1 ? '' : lower.slice(lower.lastIndexOf('.') + 1);
   if (SECRET_FILE_EXTS.indexOf(ext) !== -1) return true;
   if (SECRET_FILE_NAMES.indexOf(lower) !== -1) return true;

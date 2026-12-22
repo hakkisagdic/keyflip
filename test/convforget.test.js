@@ -1704,17 +1704,33 @@ test('an entry that holds only the id means the one source with it, and never hi
   assert.deepStrictEqual(writtenPaths(ctx), ['twin.txt:1']);
 
   // The other one has a row: it is not the one that was forgotten, also when it is the only file left.
-  for (const gone of [false, true]) {
-    const c = ctxFor();
-    const files = { a: putA(c), twin: putTwin(c) };
-    await buildAll(c);
-    convindex.forget(c, idAt(c, files.a), { confirm: true });
-    writeOldEntry(c, ID_A);
-    if (gone) fs.rmSync(files.a);
-    fs.appendFileSync(files.twin, lines([writeRow(SID_A, 6, '/w/more.txt', 'more')]));
-    await buildAll(c);
-    assert.deepStrictEqual(indexedFiles(c), [files.twin], 'file of A gone: ' + gone);
-    assert.deepStrictEqual(writtenPaths(c), ['more.txt:1', 'twin.txt:1']);
+  // An old entry with the plain id means the transcript that had the plain id. In a first build that is the newer one,
+  // so the times are set here: how finely a file system keeps them must not choose which of the two is forgotten.
+  for (const [named, other] of [
+    ['a', 'twin'],
+    ['twin', 'a'],
+  ]) {
+    for (const gone of [false, true]) {
+      const label = named + ' forgotten, its file gone: ' + gone;
+      const c = ctxFor();
+      const files = { a: putA(c), twin: putTwin(c) };
+      const nowSec = Math.floor(Date.now() / 1000);
+      fs.utimesSync(files[named], nowSec - 60, nowSec - 60);
+      fs.utimesSync(files[other], nowSec - 3600, nowSec - 3600);
+      await buildAll(c);
+      assert.strictEqual(idAt(c, files[named]), ID_A, label + ': the newer one has the plain id');
+      convindex.forget(c, ID_A, { confirm: true });
+      writeOldEntry(c, ID_A);
+      if (gone) fs.rmSync(files[named]);
+      fs.appendFileSync(files[other], lines([writeRow(SID_A, 6, '/w/more.txt', 'more')]));
+      await buildAll(c);
+      assert.deepStrictEqual(indexedFiles(c), [files[other]], label);
+      assert.deepStrictEqual(
+        writtenPaths(c),
+        other === 'a' ? ['a.txt:1', 'more.txt:1'] : ['more.txt:1', 'twin.txt:1'],
+        label,
+      );
+    }
   }
 
   // Nothing tells the two apart: neither is hidden.

@@ -77,16 +77,19 @@ function parseAuthStatus(stdout) {
   }
 }
 
-// Best-effort removal of the hashed Keychain item Claude may have created.
+// Best-effort removal of the hashed Keychain item Claude may have created. Never throws; true when no such item is
+// left (deleted, never there, or not macOS), false when that is not known.
 function cleanIsolatedKeychain(dir, opts) {
   opts = opts || {};
-  if ((opts.platform || process.platform) !== 'darwin' || !opts.run) return;
+  if ((opts.platform || process.platform) !== 'darwin') return true;
+  if (!opts.run) return false;
   try {
-    opts.run('/usr/bin/security', ['delete-generic-password', '-s', isoKeychainService(dir)], undefined, {
+    const r = opts.run('/usr/bin/security', ['delete-generic-password', '-s', isoKeychainService(dir)], undefined, {
       timeoutMs: 8000,
     });
+    return !!r && (r.code === 0 || r.code === 44); // 44: no such item
   } catch (e) {
-    /* ignore */
+    return false;
   }
 }
 
@@ -229,15 +232,15 @@ function captureFromIso(ctx, isoDir, env, opts) {
     org = st.orgId || null;
   }
   if (want && em && em.toLowerCase() !== want.toLowerCase()) throw mismatchError(em, want, opts);
-  // A saved login is replaced only by one that is known to be the same account.
-  const named = opts.name && profiles.exists(ctx.configDir, opts.name) ? opts.name : null;
-  if (named && want && !em) {
+  // Where an account is expected, only a login that is known to be that account is saved, under any name.
+  if (want && !em) {
     const e = /** @type {any} */ (
-      new Error("could not check which account signed in, so the saved login of '" + named + "' was not replaced")
+      new Error('could not check that the account that signed in is ' + want + '; nothing was saved')
     );
     e.code = 'unverified';
     throw e;
   }
+  const named = opts.name && profiles.exists(ctx.configDir, opts.name) ? opts.name : null;
   let existing = named && want ? named : null;
   if (em && !existing)
     profiles.list(ctx.configDir).forEach(function (n) {

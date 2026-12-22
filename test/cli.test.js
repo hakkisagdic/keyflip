@@ -304,10 +304,11 @@ test('switch to an already-active CLI account still flips a lagging desktop app 
 
   assert.match(run(home, ['list']).stdout, /desktop app: yahoo/);
   const sw = run(home, ['alice', '--restart']);
-  assert.strictEqual(sw.status, 0, sw.stderr);
   assert.match(sw.stdout, /the desktop app is on yahoo/);
-  assert.match(sw.stdout, /switched the Claude desktop-app login/);
-  assert.match(fs.readFileSync(path.join(appCfgDir, 'config.json'), 'utf8'), /ALICE-APP/);
+  // The fake token cannot confirm which account the app is on, so its login cannot be saved first: no switch.
+  assert.notStrictEqual(sw.status, 0, sw.stdout);
+  assert.match(sw.stdout + sw.stderr, /could not be identified/);
+  assert.match(fs.readFileSync(path.join(appCfgDir, 'config.json'), 'utf8'), /YAHOO-APP/);
 });
 
 // The gap this closes: `app ✓` describes a restorable CAPTURE. The app can still be

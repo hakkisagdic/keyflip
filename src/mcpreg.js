@@ -17,7 +17,7 @@ import * as _selfbin from './selfbin.js';
 import * as _codex from './codex.js';
 import * as _toml from './tomlmcp.js';
 import * as _jsonc from './jsoncedit.js';
-import { secretIn, isReference } from './mcpsecret.js';
+import { secretIn, isReference, publicPath } from './mcpsecret.js';
 
 function regFile(ctx) {
   return path.join(ctx.configDir, 'mcp-registry.json');
@@ -375,11 +375,12 @@ function add(ctx, name, def) {
   return reg[name];
 }
 
-// A URL as a report may show it: no user info, no query (both can hold a key).
+// A URL as a report may show it: no user info, no query, and of the path only the usual endpoint names (each of
+// them can hold a key).
 function publicUrl(raw) {
   try {
     const u = new URL(String(raw));
-    return u.origin + u.pathname;
+    return u.origin + publicPath(u.pathname);
   } catch {
     return '';
   }
@@ -668,10 +669,10 @@ function committable(entry) {
   if (names.length) {
     out.env = {};
     names.forEach(function (k) {
-      out.env[k] = isReference(k, entry.env[k]) ? entry.env[k] : '${' + k + '}';
+      out.env[k] = isReference(entry.env[k]) ? entry.env[k] : '${' + k + '}';
     });
   }
-  const literal = Object.keys(entry.headers || {}).filter((h) => !isReference(h, entry.headers[h]));
+  const literal = Object.keys(entry.headers || {}).filter((h) => !isReference(entry.headers[h]));
   if (literal.length)
     throw new Error(
       'the header value of ' +

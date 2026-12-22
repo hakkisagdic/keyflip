@@ -41,6 +41,19 @@ function runKfkc(bin, kc, args, input, timeoutMs) {
   });
 }
 
+test('kfkc source: the one function that builds a query leaves the program when the service name is not UTF-8', function () {
+  const src = kiro.HELPER_SOURCE;
+  const from = src.indexOf('CFMutableDictionaryRef q_service(');
+  const body = src.slice(from, src.indexOf('\n}\n', from));
+  const stop = body.search(/if \(!svc\) \{[^}]*exit\(KFKC_EXIT_BAD_NAME\); \}/);
+  assert.ok(stop !== -1 && stop < body.indexOf('CFDictionaryCreateMutable('), body);
+  assert.match(body, /\n {2}CFDictionarySetValue\(q, kSecAttrService, svc\);/, 'the service is set without a condition');
+  // every search, update and delete takes its dictionary from it
+  const calls = src.match(/SecItem(?:CopyMatching|Update|Delete)\((\w+)/g).map((c) => c.split('(')[1]);
+  assert.ok(calls.length >= 6);
+  for (const q of calls) assert.match(src, new RegExp('CFMutableDictionaryRef ' + q + ' = q_service\\('), q);
+});
+
 test(
   'kfkc marks owned items with keyflip-kfkc, refuses foreign items without reading, and prints bytes only',
   {
@@ -201,6 +214,22 @@ test(
         env: Object.assign({}, process.env, { KFKC_KEYCHAIN: kc, KFKC_ALLOW_KIRO_SWITCH: '1' }),
       });
       assert.equal(setAllowed.status, 0, setAllowed.stderr);
+
+      // 6. A service name that is not valid UTF-8 is refused in every mode. Node passes arguments as UTF-8, so the
+      //    shell writes the byte.
+      for (const mode of ['get', 'stat', 'del', 'set', 'put']) {
+        const r = spawnSync('/bin/sh', ['-c', 'exec "$0" "$1" "$(printf "keyflip:\\377")" acct', bin, mode], {
+          encoding: 'utf8',
+          input: mkFakeKey('name') + '\n',
+          timeout: timeoutMs,
+          env: Object.assign({}, process.env, { KFKC_KEYCHAIN: kc }),
+        });
+        assert.equal(r.status, 7, mode + ': ' + r.stderr);
+        assert.match(r.stderr, /not valid UTF-8/);
+        assert.equal(r.stdout, '');
+      }
+      const after = runKfkc(bin, kc, ['get', ownedSvc1], undefined, timeoutMs);
+      assert.equal(after.stdout, ownedVal1, 'the items are unchanged');
     } finally {
       if (prevHelperDir === undefined) delete process.env.KEYFLIP_HELPER_DIR;
       else process.env.KEYFLIP_HELPER_DIR = prevHelperDir;

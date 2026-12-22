@@ -70,7 +70,11 @@ function seedFixture(opts) {
   fs.mkdirSync(path.join(ctx.appDataDir, 'claude-code-sessions', ACC_B, ORG_B), { recursive: true });
 
   // Fake Cookies file with sessionKey marker so cookiesLookLoggedIn() sees a signed-in app.
-  fs.writeFileSync(path.join(ctx.appDataDir, 'Cookies'), 'sessionKey=FAKE-SESSION');
+  // opts.signedOut: no marker, so a switch has no login to save and goes on without a readable token.
+  fs.writeFileSync(
+    path.join(ctx.appDataDir, 'Cookies'),
+    opts.signedOut ? 'FAKE signed-out jar' : 'sessionKey=FAKE-SESSION',
+  );
 
   // Saved desktop captures for both accounts (each holds its own encrypted org token cache).
   const snapA = { 'oauth:tokenCacheV2': cacheBlob(ORG_A, ACC_A, pw) };
@@ -192,12 +196,28 @@ test('(b) verification uses live token path: acct-b -> acct-a and acct-a -> acct
 test('(c) fallback-only pre-detection never ends with already on and returns unverified, not restarted', async function () {
   const { ctx } = seedFixture({ liveOrg: ORG_B, liveAcct: ACC_B, withPw: false });
   try {
+    // The whole switch: the login it would replace cannot be identified, so nothing is quit or swapped.
+    const refused = makeStubs();
+    const r = await dr.switchViaAgent(ctx, 'acct-a', refused.deps);
+    assert.strictEqual(r.state, 'apply-failed');
+    assert.match(r.reason, /could not be identified/);
+    assert.deepStrictEqual(refused.events, []);
+    assert.strictEqual(journal.listAll(ctx).length, 0);
+
+    // The flow itself, with the same live detection.
     const stub = makeStubs();
-    const out = await dr.switchViaAgent(ctx, 'acct-a', stub.deps);
+    const out = await desktopflow.runTick(
+      ctx,
+      Object.assign({}, stub.deps, {
+        target: 'acct-a',
+        apply: () => ({ ok: true }),
+        detect: (c) => dr.detectDesktopLive(c),
+        openWaitMs: 20,
+      }),
+    );
     assert.ok(stub.events.includes('quit'), 'fallback allowlist must not skip quit with already on');
     assert.ok(stub.events.includes('open'));
-    assert.strictEqual(out.state, 'unverified', 'must never report restarted from fallback verify');
-    assert.notStrictEqual(out.state, 'restarted');
+    assert.strictEqual(out.result, 'unverified', 'must never report completed from fallback verify');
     const j = journal.listAll(ctx)[0];
     assert.strictEqual(j.result, 'unverified');
     assert.strictEqual(j.previous, null, 'fallback allowlist must not be recorded as previous');
@@ -329,7 +349,8 @@ test(
       fs.writeFileSync(path.join(cfg, 'app', 'acct-b.json'), JSON.stringify({ 'oauth:tokenCacheV2': cacheBlob(ORG_B, ACC_B, pw) }));
       fs.writeFileSync(path.join(cfg, 'app', 'acct-a.cookies'), 'sessionKey=FAKE-COOKIE-A');
       fs.writeFileSync(path.join(cfg, 'app', 'acct-b.cookies'), 'sessionKey=FAKE-COOKIE-B');
-      fs.writeFileSync(path.join(appDir, 'Cookies'), 'sessionKey=FAKE-COOKIE');
+      // Signed out: there is no login to save, so the switch reaches the check after reopening.
+      fs.writeFileSync(path.join(appDir, 'Cookies'), 'FAKE signed-out jar');
       fs.writeFileSync(
         path.join(appDir, 'config.json'),
         JSON.stringify({
@@ -338,7 +359,8 @@ test(
         }),
       );
 
-      // No KEYFLIP_SAFE_STORAGE_PW: safeStorage cannot decrypt -> verify falls back -> unverified.
+      // Another key than the one the caches were made with: they cannot be decrypted -> verify falls back ->
+      // unverified. A key is given because a switch by hand would ask the Keychain for a missing one.
       // Target acct-b (stale allowlist says acct-a) so cli.js enters switchAppViaAgent.
       const env = Object.assign({}, process.env, {
         HOME: home,
@@ -347,8 +369,8 @@ test(
         KEYFLIP_CONFIG_DIR: cfg,
         KEYFLIP_TEST_CLAUDE: 'running',
         KEYFLIP_TEST_OFFLINE: '1',
+        KEYFLIP_SAFE_STORAGE_PW: randVal(),
       });
-      delete env.KEYFLIP_SAFE_STORAGE_PW;
 
       const r = spawnSync(process.execPath, [BIN, 'acct-b', '--only', 'app', '--restart'], {
         encoding: 'utf8',
@@ -366,7 +388,7 @@ test(
 );
 
 test('(g) unverified flow with a busy session writes desktop-resume.json and keeps state unverified', async function () {
-  const { ctx } = seedFixture({ liveOrg: ORG_B, liveAcct: ACC_B, withPw: false });
+  const { ctx } = seedFixture({ liveOrg: ORG_B, liveAcct: ACC_B, withPw: false, signedOut: true });
   try {
     const stub = makeStubs();
     const out = await dr.switchViaAgent(

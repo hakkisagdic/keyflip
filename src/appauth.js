@@ -143,8 +143,15 @@ function getSafeStoragePassword(ctx) {
   if (!(ctx && ctx.allowKeychainPrompt === true) && process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1') {
     return null;
   }
-  const r = run('/usr/bin/security', ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w']);
-  return r.code === 0 ? r.stdout.replace(/\r?\n$/, '') : null;
+  // One consented operation may read the login more than once: ctx.safeStorageMemo keeps the key in memory for
+  // it, so the person answers one dialog. ctx.run is the usual runner seam, never consent.
+  const memo = (ctx && ctx.safeStorageMemo) || {};
+  if (memo.key) return memo.key;
+  const exec = (ctx && ctx.run) || run;
+  const r = exec('/usr/bin/security', ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w']);
+  if (!r || r.code !== 0) return null;
+  memo.key = String(r.stdout || '').replace(/\r?\n$/, '');
+  return memo.key;
 }
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;

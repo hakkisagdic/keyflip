@@ -58,7 +58,16 @@ function makeHome() {
   return { root: root, home: home, cfg: cfg, log: path.join(root, 'security.jsonl') };
 }
 
-function envFor(h, mode) {
+// What the shell that starts the suite may have set: each of these changes which items a run asks for.
+const KEYCHAIN_ENV = [
+  'KEYFLIP_ALLOW_KEYCHAIN_PROMPT',
+  'KEYFLIP_KIRO_KEYCHAIN',
+  'KEYFLIP_ANTIGRAVITY_KEYCHAIN',
+  'KEYFLIP_COPILOT_KEYCHAIN',
+  'KEYFLIP_SAFE_STORAGE_PW',
+];
+
+function envFor(h, mode, consent) {
   const env = Object.assign({}, process.env, {
     HOME: h.home,
     KEYFLIP_CONFIG_DIR: h.cfg,
@@ -66,6 +75,11 @@ function envFor(h, mode) {
     // A temp keychain path lets the test guard pass the call on, to the fake (never the real `security`).
     KEYFLIP_KEYCHAIN_FILE: path.join(h.root, 'stuck.keychain-db'),
   });
+  KEYCHAIN_ENV.forEach(function (k) {
+    delete env[k];
+  });
+  // The owner's consent to reads that can open a macOS dialog (docs/KEYCHAIN.md); here they reach the fake only.
+  if (consent) env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT = '1';
   if (mode) env.FAKE_SECURITY_MODE = mode;
   else delete env.FAKE_SECURITY_MODE;
   return env;
@@ -77,7 +91,7 @@ function runCli(h, args, opts) {
   const t0 = Date.now();
   const r = spawnSync(process.execPath, ['--require', FIXTURE].concat(opts.node || [BIN]).concat(args), {
     encoding: 'utf8',
-    env: envFor(h, opts.mode),
+    env: envFor(h, opts.mode, opts.consent),
     input: opts.input,
     timeout: 20000,
   });
@@ -105,18 +119,19 @@ function assertBounded(label, run) {
   assert.ok(sum <= 8000, label + ': the reads may wait ' + sum + ' ms in all');
 }
 
-for (const args of [
-  ['list', '--json'],
-  ['status', '--json'],
-  ['quota', '--json'],
-  ['pools', '--json'],
+// `list` reads the Safe Storage items, and `quota` reads the Keychain at all, only with the owner's consent.
+for (const [args, consent] of [
+  [['list', '--json'], true],
+  [['status', '--json'], false],
+  [['quota', '--json'], true],
+  [['pools', '--json'], false],
 ]) {
   test(
     'stuck Keychain: `' + args.join(' ') + '` ends within 10 s and names what it did not read',
     { skip: SKIP },
     function () {
       const h = makeHome();
-      const run = runCli(h, args);
+      const run = runCli(h, args, { consent: consent });
       assertBounded(args[0], run);
       let out;
       assert.doesNotThrow(function () {
@@ -146,6 +161,33 @@ for (const args of [
     },
   );
 }
+
+test('stuck Keychain without consent: `list` leaves the Safe Storage items alone', { skip: SKIP }, function () {
+  const run = runCli(makeHome(), ['list', '--json']);
+  assertBounded('list', run);
+  assert.strictEqual(run.r.status, 0);
+  const unread = JSON.parse(run.r.stdout).keychain.unread;
+  assert.ok(unread.indexOf('Claude Code-credentials') !== -1, 'the login it does read is named: ' + unread);
+  const asked = run.calls.map(function (c) {
+    return c.item;
+  });
+  assert.deepStrictEqual(
+    unread.concat(asked).filter(function (item) {
+      return /Safe Storage/.test(item);
+    }),
+    [],
+    'neither asked for nor called unread',
+  );
+});
+
+test('stuck Keychain without consent: `quota` does not ask it, so nothing is unread', { skip: SKIP }, function () {
+  const run = runCli(makeHome(), ['quota', '--json']);
+  assert.strictEqual(run.r.signal, null);
+  assert.strictEqual(run.r.status, 0);
+  assert.deepStrictEqual(run.calls, []);
+  assert.strictEqual(JSON.parse(run.r.stdout).keychain, undefined);
+  assert.strictEqual(run.r.stderr.indexOf(NOT_READ_LINE), -1);
+});
 
 test('healthy Keychain ("not found" at once): no keychain field and no stderr line', { skip: SKIP }, function () {
   const h = makeHome();

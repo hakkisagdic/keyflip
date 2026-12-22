@@ -327,6 +327,8 @@ test('unverified agent flow writes unknown desktop cache over older appLive entr
   const { ctx, pw } = seedFixture();
   try {
     fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
+    // Signed out: an unreadable login that is still signed in would not be replaced at all.
+    fs.writeFileSync(path.join(ctx.appDataDir, 'Cookies'), 'FAKE signed-out jar');
     fs.writeFileSync(appauth.profilePath(ctx, 'acct-a'), JSON.stringify({ 'oauth:tokenCacheV2': '' }));
     fs.writeFileSync(appauth.profileCookiesPath(ctx, 'acct-a'), 'sessionKey=FAKE-COOKIE-A');
     dr.writeDesktopAccountCache(ctx, 'acct-b', { nowMs: NOW - 2000 });
