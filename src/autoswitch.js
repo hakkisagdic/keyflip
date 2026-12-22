@@ -35,6 +35,7 @@ import * as _accountdir from './accountdir.js';
 import * as _notify from './notify.js';
 import * as _warmcache from './warmcache.js';
 import * as _lockfile from './lockfile.js';
+import { hasKeychainConsent } from './keychainconsent.js';
 import { pidAlive } from './pid.js';
 
 const STATE_FILE = '.autoswitch-state.json';
@@ -593,7 +594,15 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
   } catch (e) {
     app = null;
   }
-  if (!app) return result('unknown', { reason: 'account not recognised' }, 'its account is not a saved profile');
+  if (!app)
+    return result(
+      'unknown',
+      { reason: 'account not recognised' },
+      'its account is not a saved profile, or its login could not be read' +
+        (ctx.platform === 'darwin' && !hasKeychainConsent(ctx, opts)
+          ? ' (macOS: set KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1 to allow the Keychain read)'
+          : ''),
+    );
   base.account = app;
 
   // Never undo a manual switch: a desktop someone moved here by hand stays for desktop.minSwitchIntervalHours.

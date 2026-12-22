@@ -1410,6 +1410,7 @@ async function cmdSwitch(ctx, rest) {
       print('Switching the desktop app through the agent (waits for a quiet moment, then quits Claude)...');
     }
     const out = await _desktoprestart.switchViaAgent(ctx, name, {
+      byHand: true,
       onDeferred: function (why) {
         print('  ↳ ' + why);
       },
@@ -17964,6 +17965,10 @@ function captureApp(ctx, nameArg, opts) {
     })
   )
     email = null;
+  // The app's own login could not be read: org, account and e-mail come from its dated list, which can name the
+  // account before this one. A new slot is saved without them.
+  const configOnly = !!det.reason && det.reason !== 'unresolved-org';
+  if (configOnly && !existed) email = null;
   // Never save one account's login into another account's slot: a slot whose stored email differs from
   // the live one (or whose account uuid is not the live token's) is refused unless --as <slot> says so.
   if (existed && !asSlot) {
@@ -18025,8 +18030,8 @@ function captureApp(ctx, nameArg, opts) {
   }
   if (!existed) {
     const oa = {};
-    if (det.org) oa.organizationUuid = det.org;
-    if (det.account) oa.accountUuid = det.account;
+    if (det.org && !configOnly) oa.organizationUuid = det.org;
+    if (det.account && !configOnly) oa.accountUuid = det.account;
     if (email) oa.emailAddress = email;
     profiles.write(ctx.configDir, {
       name: name,

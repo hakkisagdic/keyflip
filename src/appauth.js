@@ -344,6 +344,14 @@ function cookiesLookLoggedIn(file) {
   }
 }
 
+// Does the app's config hold a token cache (whoever it belongs to)?
+function hasLiveToken(ctx) {
+  const cfg = readJSON(configPath(ctx)) || {};
+  return KEYS.some(function (k) {
+    return typeof cfg[k] === 'string' && !!cfg[k];
+  });
+}
+
 // Does this cookie DB hold a claude.ai session cookie row? Asked with a real query, like
 // liveAppSession: a byte scan can be fooled by a freed page still holding a deleted row's name. Falls
 // back to the scan only when sqlite3 cannot read the file at all (also keeps text fixtures working).
@@ -957,6 +965,7 @@ export {
   detectAppAccount,
   cookiesLookLoggedIn,
   jarHasSession,
+  hasLiveToken,
   liveAppSession,
   appInstallInfo,
   appBundlePath,

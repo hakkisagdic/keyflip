@@ -571,22 +571,103 @@ function resumePending(ctx, opts) {
   };
 }
 
+// The saved account a login belongs to that was read from the app (det without a reason): the account whose id its
+// token carries, else the one account of its organization that the e-mail allows (appauth.profileForOrg).
+// '' = not saved, null = several could be meant.
+function ownerOf(ctx, det) {
+  const ids = Array.isArray(det.tokenUuids) ? det.tokenUuids : [];
+  const byId = _profiles.list(ctx.configDir).filter(function (n) {
+    const m = _profiles.read(ctx.configDir, n);
+    const id = m && m.oauthAccount && m.oauthAccount.accountUuid;
+    return !!id && ids.indexOf(id) !== -1;
+  });
+  return byId.length === 1 ? byId[0] : _appauth.profileForOrg(ctx, det.org, det.email);
+}
+
+// Where the login that a switch to `target` replaces has to be saved first.
+// -> { save: name|null, why: string|null }. why: it cannot be saved under the account it belongs to. Only a login
+// that was read says whose it is: with a det.reason, the org comes from the app's dated list, which can name the
+// account before this one. The session cookie is the login; `running`: the app may not have written it yet, so its
+// token cache counts too.
+function leavingLogin(ctx, target, running) {
+  const none = { save: null, why: null };
+  if (!ctx.appDataDir) return none;
+  const here = _appauth.jarHasSession(_appauth.cookiesPath(ctx)) || (running && _appauth.hasLiveToken(ctx));
+  if (!here) return none;
+  let det = null;
+  try {
+    det = _appauth.detectAppAccount(ctx);
+  } catch {
+    /* unreadable */
+  }
+  if (!det || det.reason || !det.org)
+    return {
+      save: null,
+      why: 'whose login the app holds could not be read (' + ((det && det.reason) || 'error') + ')',
+    };
+  const owner = ownerOf(ctx, det);
+  if (owner) return { save: owner === target ? null : owner, why: null };
+  return {
+    save: null,
+    why: owner === '' ? 'the app is signed in to an account that is not saved' : 'several saved accounts fit its login',
+  };
+}
+
 // What a restart is FOR. Only `account` restarts exist: Claude Desktop never uses a gateway.
 //   account -> the desktop login of profile `target` (the outgoing login is preserved first)
+// opts.byHand: a person runs this switch and waits for it. The outgoing login may then be read from the Keychain, as
+// in every other switch by hand, and the switch goes on when it could not be saved. A background pass stops instead.
 const KINDS = {
-  account: function (ctx, target) {
+  account: function (ctx, target, opts) {
+    const byHand = !!(opts && opts.byHand);
     // Nothing to restore -> touch nothing (not even the outgoing login's token cache).
     if (!_appauth.hasProfile(ctx, target)) return { ok: false, reason: 'no saved desktop login for this profile' };
-    try {
-      const det = _appauth.detectAppAccount(ctx);
-      const cur = det && det.org ? _sessionage.profileForOrg(ctx.configDir, det.org) : null;
-      if (cur && cur !== target) _appauth.snapshotToProfile(ctx, cur, { preserve: true });
-    } catch {
-      /* preserving the outgoing login is best effort */
+    const leaving = leavingLogin(byHand ? Object.assign({}, ctx, { allowKeychainPrompt: true }) : ctx, target, false);
+    let lost = leaving.why;
+    if (leaving.save) {
+      let r = null;
+      try {
+        r = _appauth.snapshotToProfile(ctx, leaving.save, { preserve: true });
+      } catch {
+        /* not saved */
+      }
+      if (!(r && r.ok && r.cookies === 'ok') && _appauth.jarHasSession(_appauth.cookiesPath(ctx)))
+        lost = "it could not be written to '" + leaving.save + "'";
+    }
+    if (lost) {
+      _log.log('desktop: the login the app leaves for ' + target + ' was not saved: ' + lost);
+      if (!byHand) return { ok: false, reason: 'the login the app would leave was not saved: ' + lost };
     }
     return _appauth.applyFromProfile(ctx, target);
   },
 };
+// A background switch that would replace a login it cannot save is held before anything is quit; the request stays
+// pending and the person is told how to switch by hand. -> the deferred outcome, or null (go on).
+async function holdUnsaved(ctx, rec, deps, now, notify, running) {
+  if (deps.byHand) return null;
+  const seamed = typeof deps.leavingLogin === 'function';
+  if (!seamed && deps.kinds && deps.kinds !== KINDS) return null;
+  const a = rec.actions.find(function (x) {
+    return x.kind === 'account';
+  });
+  if (!a || (!seamed && !_appauth.hasProfile(ctx, a.target))) return null;
+  const why = (seamed ? deps.leavingLogin : leavingLogin)(ctx, a.target, running).why;
+  if (!why) return null;
+  const text =
+    'Claude Desktop was not switched to ' +
+    a.target +
+    ': the login it would leave cannot be saved (' +
+    why +
+    '). To switch by hand: keyflip ' +
+    a.target +
+    ' --only app';
+  await notifyOncePerEpisode(ctx, 'leaving-login:' + a.target, () => notify('desktop-restart', text), { nowMs: now });
+  return deferredOut(
+    ctx,
+    { state: 'deferred', reason: 'the login it would leave cannot be saved: ' + why, pending: rec },
+    now,
+  );
+}
 function groupOf(kind) {
   return kind;
 }
@@ -835,11 +916,12 @@ function currentCliAccount(ctx) {
     return null;
   }
 }
-// The saved profile the desktop app is signed into right now (may read the app's token cache).
+// The saved profile the desktop app is signed into right now (may read the app's token cache). null = cannot tell,
+// also when the app's own login could not be read: automatic moves are decided on this, never on the dated list.
 function desktopAccountNow(ctx) {
   try {
     const det = _appauth.detectAppAccount(ctx);
-    return det && det.org ? _sessionage.profileForOrg(ctx.configDir, det.org) : null;
+    return det && det.org && !det.reason ? _sessionage.profileForOrg(ctx.configDir, det.org) : null;
   } catch (e) {
     return null;
   }
@@ -1169,6 +1251,8 @@ async function processPendingAgent(ctx, deps) {
   const customKinds = Boolean(deps.kinds && deps.kinds !== KINDS);
 
   if (!openFlows.length && rec) {
+    const held = await holdUnsaved(ctx, rec, deps, now, notify, isRunning());
+    if (held) return held;
     let what = describe(rec);
     if (!isRunning()) {
       for (let i = 0; i < rec.actions.length; i++) {
@@ -1176,7 +1260,9 @@ async function processPendingAgent(ctx, deps) {
         const fn = kinds[a.kind];
         let r;
         try {
-          r = fn ? await fn(ctx, a.target) : { ok: false, reason: 'unknown restart action ' + a.kind };
+          r = fn
+            ? await fn(ctx, a.target, { byHand: !!deps.byHand })
+            : { ok: false, reason: 'unknown restart action ' + a.kind };
         } catch (e) {
           r = { ok: false, reason: (e && e.message) || String(e) };
         }
@@ -1297,7 +1383,7 @@ async function processPendingAgent(ctx, deps) {
     apply: async function (c, t) {
       const fn = kinds.account;
       if (!fn) return { ok: false, reason: 'unknown restart action account' };
-      const res = await fn(c, t);
+      const res = await fn(c, t, { byHand: !!deps.byHand });
       if (!res || res.ok !== false) appliedFakeTarget = t;
       return res;
     },
@@ -1448,7 +1534,7 @@ async function processPending(ctx, deps) {
       if (!fn) return { ok: false, reason: 'unknown restart action ' + a.kind };
       let r;
       try {
-        r = await fn(ctx, a.target);
+        r = await fn(ctx, a.target, { byHand: !!deps.byHand });
       } catch (e) {
         r = { ok: false, reason: (e && e.message) || String(e) };
       }
@@ -1457,6 +1543,8 @@ async function processPending(ctx, deps) {
     return { ok: true };
   }
 
+  const held = await holdUnsaved(ctx, rec, deps, now, notify, isRunning());
+  if (held) return held;
   // Closed app: nothing to interrupt — apply now, it starts on the new state.
   if (!isRunning()) {
     const a = await apply();

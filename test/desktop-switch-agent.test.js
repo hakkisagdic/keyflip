@@ -98,6 +98,20 @@ test('a manual app switch runs through the agent even with desktop.agent off, an
   assert.strictEqual(j.result, 'completed');
 });
 
+test('`keyflip <name> --only app` says that a person runs the switch; a background pass does not', async function () {
+  for (const byHand of [true, undefined]) {
+    const ctx = twoAccounts();
+    const a = fakeApp();
+    const seen = [];
+    a.deps.kinds = { account: (c, target, o) => seen.push(o.byHand) && { ok: true } };
+    a.deps.byHand = byHand;
+    assert.strictEqual((await dr.switchViaAgent(ctx, 'a', a.deps)).state, 'restarted');
+    assert.deepStrictEqual(seen, [!!byHand]);
+  }
+  const cliSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'cli.js'), 'utf8');
+  assert.match(cliSource, /switchViaAgent\(ctx, name, \{\s*byHand: true,/);
+});
+
 test('the manual request is for the APP: revalidate does not retarget it to the CLI account', function () {
   const ctx = twoAccounts();
   dr.request(ctx, { kind: 'account', target: 'a', reason: 'manual', source: dr.DESKTOP_MANUAL_SOURCE }, { nowMs: 1 });
