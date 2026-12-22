@@ -71,6 +71,10 @@ function looksRandom(run) {
   let changes = 0;
   for (let i = 1; i < s.length; i++) if (classOf(s.charCodeAt(i)) !== classOf(s.charCodeAt(i - 1))) changes++;
   if (digits > 1 && changes >= 7 && s.length === run.length && s.length >= 24) return true;
+  // A long key can by chance have few digits or changes. In names a capital starts a word: several capitals before a
+  // small letter, or one or two small letters between capitals, are rare there and frequent in a key.
+  const uneven = run.match(/(?<![A-Z])[A-Z]{2,}(?=[a-z])|(?<=[A-Z])[a-z]{1,2}(?=[A-Z])/g) || [];
+  if (s.length >= 30 && uneven.length >= 5) return true;
   return changes / (s.length - 1) >= (digits ? 0.29 : 0.45);
 }
 
