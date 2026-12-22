@@ -593,7 +593,12 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
   } catch (e) {
     app = null;
   }
-  if (!app) return result('unknown', { reason: 'account not recognised' }, 'its account is not a saved profile');
+  if (!app)
+    return result(
+      'unknown',
+      { reason: 'account not recognised' },
+      'its account could not be confirmed, or is not a saved profile',
+    );
   base.account = app;
 
   // Never undo a manual switch: a desktop someone moved here by hand stays for desktop.minSwitchIntervalHours.
