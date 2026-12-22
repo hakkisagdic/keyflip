@@ -16,7 +16,7 @@
   ],
   "unread_paths": [],
   "test_paths": [
-    "^test/[^/]+\\.m?js$"
+    "^test/[^/]+\\.test\\.m?js$"
   ],
   "risky_paths": {
     "payment and licences": "^issuer/|licen[sc]e|stripe|payment|billing|budget|credit|pricing",
@@ -42,6 +42,7 @@
       ".github/workflows/publish.yml",
       "package.json",
       "test/run.js",
+      "test/setup.js",
       "test/helpers.js",
       "scripts/build-keyflip-app.sh",
       "menubar/keyflip.2m.sh",
