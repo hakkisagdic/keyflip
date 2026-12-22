@@ -598,9 +598,11 @@ const WRAPPER_ALLOWLIST = [
     file: 'src/kiro.js',
     fn: 'switchAccount',
     callee: 'readCliRaw',
-    count: 4,
+    count: 5,
     disposition: 'explicit',
-    reason: 'Explicit `kiro switch` reads/verifies live CLI item, also after a kiro-cli answer that names nobody.',
+    reason:
+      'Explicit `kiro switch` reads/verifies live CLI item: before and after kiro-cli is asked (it may delete a refused ' +
+      'login), after the write, and after an answer that names nobody.',
   },
   {
     file: 'src/kiro.js',
