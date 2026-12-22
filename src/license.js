@@ -279,7 +279,7 @@ function verify(token, opts) {
   const expMs = Date.parse(expiry);
   if (isNaN(expMs)) return answer(false, payload.tier, 'bad-expiry');
   const nowMs = Date.parse(nowIso(opts));
-  if (isNaN(nowMs)) return answer(true, payload.tier, 'ok');
+  if (isNaN(nowMs)) return answer(false, payload.tier, 'bad-clock'); // an expiry that cannot be checked is not met
   const daysLeft = Math.floor((expMs - nowMs) / DAY_MS);
   if (nowMs <= expMs) return answer(true, payload.tier, 'ok', { daysLeft: daysLeft });
   const graceEnd = expMs + GRACE_DAYS * DAY_MS;
