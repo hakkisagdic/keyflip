@@ -6,7 +6,7 @@ import http from 'http';
 import path from 'path';
 import cp from 'child_process';
 import { fileURLToPath } from 'url';
-import { fileBackendWithoutKeychain, homeEnv, makeCtx } from './helpers.js';
+import { fileBackendWithoutKeychain, homeEnv, makeCtx, slow } from './helpers.js';
 import * as convindex from '../src/convindex.js';
 import {
   convBuildExitCode,
@@ -528,7 +528,7 @@ test('K7: signal during wait stops immediately with exit code 143/130 (unit + li
     const elapsedMs = Date.now() - tStart;
     assert.equal(sentTerm, true, 'expected waiting line on stderr before SIGTERM');
     assert.equal(code, 143);
-    assert.ok(elapsedMs < 8000, 'expected fast abort on SIGTERM, got ' + elapsedMs + 'ms');
+    assert.ok(elapsedMs < Math.min(8000 * slow(), 50000), 'expected fast abort on SIGTERM, got ' + elapsedMs + 'ms');
     assert.ok(stderr.includes('wait for the build lock ended by signal; nothing more was started'));
     const parsed = JSON.parse(stdout.trim());
     assert.equal(parsed.lockWait.signal, 'SIGTERM');

@@ -72,7 +72,7 @@ irm https://raw.githubusercontent.com/hakkisagdic/keyflip/main/install.ps1 | iex
 **npm ile (her işletim sistemi):**
 
 ```bash
-npm install --global @hakkisagdic/keyflip          # npm registry'den
+npm install --global keyflip                       # npm registry'den
 # veya doğrudan git'ten (registry gerekmez):
 npm install --global git+https://github.com/hakkisagdic/keyflip.git
 ```
