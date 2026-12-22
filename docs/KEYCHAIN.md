@@ -35,7 +35,8 @@ Consent to read a prompt-capable Keychain item comes **only** from an explicit u
 2. Before `stat`, `cmp`, `get`, `put`, `set`, or `del`, `kfkc` performs an **attribute-only** `SecItemCopyMatching` query (`kSecReturnAttributes`, no `kSecReturnData`, which never triggers a macOS permission dialog).
 3. Access is allowed only when the service starts with `keyflip:` and `kSecAttrLabel` is `keyflip-kfkc`, missing/empty, or equal to the service name (older `kfkc` versions omitted `kSecAttrLabel`, which macOS defaults to the service string; `put`/`set` upgrades legacy items to `keyflip-kfkc`).
 4. Any foreign item prints `<service>: not owned` to `stderr` and exits with code `6` without reading or updating data. (`kfkc set` on the live `kirocli:odic:*` items needs `KFKC_ALLOW_KIRO_SWITCH=1`, which keyflip no longer sets: see the next section.)
-5. `kfkc stat` prints `<service> bytes=<n>` only — no SHA-256 or other digest of a secret value is ever computed or printed.
+5. A service name that is not valid UTF-8 exits with code `7` before any Keychain query.
+6. `kfkc stat` prints `<service> bytes=<n>` only — no SHA-256 or other digest of a secret value is ever computed or printed.
 
 ## Kiro login: one read at a time, and how it is written
 
