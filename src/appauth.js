@@ -913,13 +913,49 @@ function profileForOrg(ctx, org, email) {
   return null;
 }
 
-// Which saved profile is the desktop app CURRENTLY signed into? Identified by the
-// org uuid inside its (rotating) token — stable per account, unlike token/cookie
-// values. Returns the profile name, or null. (Decrypts the token cache; may prompt
+// The saved profile a login that was read from the app belongs to (det: detectAppAccount without a reason).
+// Among the profiles of its organization the account id in its token decides, then the e-mail in its token. An
+// e-mail found in the app's records is only asked when no profile there has an account id: session sharing copies
+// those records between accounts.
+// '' = a login that is not saved, null = several could be meant.
+function ownerOfLogin(ctx, det) {
+  const ids = Array.isArray(det.tokenUuids) ? det.tokenUuids : [];
+  const inOrg = [];
+  profiles.list(ctx.configDir).forEach(function (n) {
+    const m = profiles.read(ctx.configDir, n);
+    const oa = (m && m.oauthAccount) || {};
+    if (det.org && oa.organizationUuid === det.org)
+      inOrg.push({ name: n, id: oa.accountUuid || '', email: m.email || '' });
+  });
+  const same = inOrg.find(function (p) {
+    return p.id && ids.indexOf(p.id) !== -1;
+  });
+  if (same) return same.name;
+  const noIds = inOrg.every(function (p) {
+    return !p.id;
+  });
+  const email = det.emailSource === 'token' || (noIds && inOrg.length > 1) ? det.email : null;
+  // What the token says rules out the profiles that say otherwise.
+  const left = inOrg.filter(function (p) {
+    if (p.id && det.accountSource === 'token') return false;
+    return !(email && p.email && !sameAccountEmail(p.email, email));
+  });
+  const byEmail = left.filter(function (p) {
+    return email && sameAccountEmail(p.email, email);
+  });
+  if (byEmail.length === 1) return byEmail[0].name;
+  if (!left.length) return '';
+  return left.length === 1 && inOrg.length === 1 ? left[0].name : null;
+}
+
+// Which saved profile is the desktop app CURRENTLY signed into? A login that was read says whose it
+// is (ownerOfLogin); one that was not is matched by the org of the app's list only. Never by token or
+// cookie values, which rotate. Returns the profile name, or null. (Decrypts the token cache; may prompt
 // the Keychain once — so call sparingly, not on every render.)
 function activeProfileName(ctx) {
   const det = detectAppAccount(ctx);
   if (!det || !det.org) return null;
+  if (!det.reason) return ownerOfLogin(ctx, det) || null;
   const names = profiles.list(ctx.configDir);
   for (let i = 0; i < names.length; i++) {
     const m = profiles.read(ctx.configDir, names[i]);
@@ -961,6 +997,7 @@ function readLiveTokenCache(ctx) {
 export {
   sameAccountEmail,
   profileForOrg,
+  ownerOfLogin,
   snapshotToProfile,
   applyFromProfile,
   signOutApp,

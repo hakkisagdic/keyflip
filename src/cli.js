@@ -1433,6 +1433,23 @@ async function cmdSwitch(ctx, rest) {
           why +
           '). It stays recorded as pending; see: keyflip agent status. Nothing was changed.',
       );
+    // The login was swapped in both: only what came after it did not go well.
+    if (out.state === 'unverified')
+      return fail(
+        'The desktop app was restarted on the login of ' +
+          (em || name) +
+          ', but the account it is on now could not be checked (unverified: ' +
+          why +
+          '). Look at the account shown in Claude.',
+      );
+    if (out.state === 'open-failed')
+      return fail(
+        'The login of ' +
+          (em || name) +
+          ' was put in place, but Claude did not open again (' +
+          why +
+          '). Open it yourself.',
+      );
     return fail(
       'The desktop app was not switched (' +
         out.state +
@@ -17504,7 +17521,8 @@ async function cmdStatus(ctx, rest) {
     appDet = null;
   if (ctx.appDataDir) {
     appDet = appauth.detectAppAccount(ctx);
-    if (appDet && appDet.org) {
+    if (appDet && appDet.org && !appDet.reason) appName = appauth.ownerOfLogin(ctx, appDet) || null;
+    else if (appDet && appDet.org) {
       profiles.list(ctx.configDir).forEach(function (n) {
         if (appName) return;
         const m = profiles.read(ctx.configDir, n);
@@ -17824,7 +17842,7 @@ function preserveOutgoingAppLogin(ctx) {
     return null;
   }
   if (!det || det.reason || !det.org) return null;
-  const cur = profileForOrg(ctx, det.org, det.email);
+  const cur = appauth.ownerOfLogin(ctx, det);
   if (!cur) return null; // never saved, or a different person's profile: nothing to update
   let r = null;
   try {
@@ -17913,6 +17931,9 @@ function captureApp(ctx, nameArg, opts) {
     });
     if (otherOrg) email = null;
   }
+  // The app's own login could not be read: org, account and e-mail come from its dated list, which can name the
+  // account before this one. A new slot is saved without them.
+  const configOnly = !!det.reason && det.reason !== 'unresolved-org';
   const asSlot = opts && opts.as ? String(opts.as) : null;
   if (asSlot) {
     if (!profiles.isValidName(asSlot)) return { ok: false, reason: "invalid profile name: '" + asSlot + "'" };
@@ -17955,6 +17976,7 @@ function captureApp(ctx, nameArg, opts) {
   }
 
   const existed = profiles.exists(ctx.configDir, name);
+  if (configOnly && !existed) email = null;
   const stored = existed ? profiles.read(ctx.configDir, name) || {} : null;
   const storedEmail = (stored && stored.email) || '';
   // FAB-670 / FAB-5218: a store-scanned email that another saved slot already holds is a copied
@@ -18032,8 +18054,8 @@ function captureApp(ctx, nameArg, opts) {
   }
   if (!existed) {
     const oa = {};
-    if (det.org) oa.organizationUuid = det.org;
-    if (det.account) oa.accountUuid = det.account;
+    if (det.org && !configOnly) oa.organizationUuid = det.org;
+    if (det.account && !configOnly) oa.accountUuid = det.account;
     if (email) oa.emailAddress = email;
     profiles.write(ctx.configDir, {
       name: name,
@@ -22360,7 +22382,8 @@ async function cmdList(ctx, rest) {
     appDet = null;
   if (ctx.appDataDir) {
     appDet = appauth.detectAppAccount(ctx);
-    if (appDet && appDet.org) {
+    if (appDet && appDet.org && !appDet.reason) appActive = appauth.ownerOfLogin(ctx, appDet) || null;
+    else if (appDet && appDet.org) {
       profiles.list(ctx.configDir).forEach(function (n) {
         if (appActive) return;
         const m = profiles.read(ctx.configDir, n);

@@ -73,13 +73,15 @@ function normalizeDetect(raw, ctx, profileForOrgFn) {
   }
   const org = raw.org || null;
   let profile = raw.profile || null;
-  if (!profile && org && ctx && ctx.configDir) {
+  // exact: whose login it is was read from the login, so the organization is not asked again (it can have several).
+  const exact = raw.exact === true;
+  if (!profile && !exact && org && ctx && ctx.configDir) {
     const mapped = (profileForOrgFn || _sessionage.profileForOrg)(ctx.configDir, org);
     profile = mapped || null;
   }
   const fallback = raw.fallback === true || raw.source === 'allowlist';
   const source = typeof raw.source === 'string' && raw.source ? raw.source : fallback ? 'allowlist' : 'live';
-  return { org: org, profile: profile, source: source, fallback: fallback };
+  return { org: org, profile: profile, source: source, fallback: fallback, exact: exact };
 }
 
 function stepDone(rec, name) {
@@ -638,7 +640,12 @@ async function runTick(ctx, opts) {
           ? quitRes.dialogDecision
           : null;
       let uiForeignApp = null;
-      if (!closed && !(quitSaid && quitRes.result === 'foreign-dialog') && opts.ui && typeof opts.ui.inspectDialog === 'function') {
+      if (
+        !closed &&
+        !(quitSaid && quitRes.result === 'foreign-dialog') &&
+        opts.ui &&
+        typeof opts.ui.inspectDialog === 'function'
+      ) {
         dialogInspected = true;
         let dialog = null;
         let inspectFailed = false;
@@ -821,12 +828,20 @@ async function runTick(ctx, opts) {
       return closeFlow(
         'unverified',
         det.fallback
-          ? 'could not verify Desktop account after open (only allowlist fallback available)'
+          ? det.exact
+            ? 'could not verify Desktop account after open (its login fits several saved accounts)'
+            : 'could not verify Desktop account after open (only allowlist fallback available)'
           : 'could not verify Desktop account after open',
         'Desktop restarted for ' + rec.target + ', but active account could not be verified.',
       );
     }
-    const staleOrg = !!(rec.previousOrg && rec.previous && rec.previous !== rec.target && det.org === rec.previousOrg);
+    const staleOrg = !!(
+      !det.exact &&
+      rec.previousOrg &&
+      rec.previous &&
+      rec.previous !== rec.target &&
+      det.org === rec.previousOrg
+    );
     const verified = det.profile === rec.target && !staleOrg;
 
     if (!verified) {
@@ -1041,7 +1056,9 @@ async function rollbackToPrevious(ctx, rec, opts) {
     rawRbDet = null;
   }
   const rbDet = normalizeDetect(rawRbDet, ctx, opts.profileForOrg);
-  const rbOk = !rbDet.fallback && ((rbDet.profile && rbDet.profile === prev) || (rec.previousOrg && rbDet.org === rec.previousOrg));
+  const rbOk =
+    !rbDet.fallback &&
+    ((rbDet.profile && rbDet.profile === prev) || (!rbDet.exact && rec.previousOrg && rbDet.org === rec.previousOrg));
   if (!rbOk) {
     return { ok: false, code: 'verify-failed', reason: 'rollback verification failed' };
   }

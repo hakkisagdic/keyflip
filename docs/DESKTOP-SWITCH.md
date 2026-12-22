@@ -34,6 +34,7 @@ The login the switch replaces is saved into its own profile first, so its accoun
 | full | saved, then switched | saved, then switched |
 | partial, Keychain key not read | asks for the key; with it saved, then switched; without it not switched, the reason is printed | no dialog, not switched; the reason goes to a notification, the log and the ledger |
 | partial for another reason | not switched, the reason is printed | not switched, the reason is shown as above |
+| full, but it fits several saved accounts of one organization | not switched, the reason is printed | not switched, the reason is shown as above |
 
 This is checked before Claude is closed and again at the swap. A refused request is dropped. A signed-out app has no login to save and is switched as usual, with one exception: without the Keychain key the background agent does not restart an open app, because it could not check the result. The same goes for a flow that a closed terminal left waiting (journal result `not-checked`); a flow that already quit Claude is finished.
 

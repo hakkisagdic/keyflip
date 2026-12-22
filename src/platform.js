@@ -769,11 +769,7 @@ async function quitClaude(p, opts) {
     method: method,
     exitCode: exitCode,
     dialogInspected: dialogInspected,
-    dialogDecision: cancelledOwn
-      ? 'cancelled:' + cancelledOwn
-      : dialogInspected
-        ? dialogDecision
-        : 'not-inspected',
+    dialogDecision: cancelledOwn ? 'cancelled:' + cancelledOwn : dialogInspected ? dialogDecision : 'not-inspected',
   };
 }
 

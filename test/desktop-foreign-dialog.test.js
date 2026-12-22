@@ -99,7 +99,10 @@ test('(a1) own quit sheet + foreign window, app quits after press: result closed
   assert.strictEqual(r.pressed, 'Quit');
   assert.strictEqual(r.cancelled, undefined);
   assert.deepStrictEqual(m.presses, [['1', 'sheet', 'Quit', '4242']]);
-  assert.ok(m.presses.every((p) => p[3] === '4242'), 'no press may target the foreign pid 9001');
+  assert.ok(
+    m.presses.every((p) => p[3] === '4242'),
+    'no press may target the foreign pid 9001',
+  );
 });
 
 test('(a2) Turkish Claude quit confirmation + foreign Finder window, app quits after press: result closed and only Çık on Claude pid', async function () {
@@ -112,7 +115,10 @@ test('(a2) Turkish Claude quit confirmation + foreign Finder window, app quits a
   assert.strictEqual(r.pressed, 'Çık');
   assert.strictEqual(r.cancelled, undefined);
   assert.deepStrictEqual(m.presses, [['1', 'sheet', 'Çık', '4242']]);
-  assert.ok(m.presses.every((p) => p[3] === '4242'), 'no press may target the foreign pid 7777');
+  assert.ok(
+    m.presses.every((p) => p[3] === '4242'),
+    'no press may target the foreign pid 7777',
+  );
 });
 
 test('(b1) app does not quit and both windows stay: Quit pressed up to 3 times then exactly one Cancel on Claude pid, result foreign-dialog', async function () {
@@ -133,7 +139,10 @@ test('(b1) app does not quit and both windows stay: Quit pressed up to 3 times t
     ['1', 'sheet', 'Quit', '4242'],
     ['1', 'sheet', 'Cancel', '4242'],
   ]);
-  assert.ok(m.presses.every((p) => p[3] === '4242'), 'no press may target the foreign pid 9001');
+  assert.ok(
+    m.presses.every((p) => p[3] === '4242'),
+    'no press may target the foreign pid 9001',
+  );
 });
 
 test('(b2) app does not quit and no other window: Quit pressed up to 3 times then exactly one Cancel on Claude pid, result timeout', async function () {

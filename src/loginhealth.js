@@ -1180,9 +1180,9 @@ async function recaptureApp(ctx, deps) {
   }
   saveState({ appJarSeenMtime: jarMtime });
   if (!det || det.reason || !det.org) return { result: 'skipped', reason: (det && det.reason) || 'unidentified' };
-  // The same rule a switch uses: a confirmed email decides; several profiles on one org (a Team
-  // plan) or another email on it is not a person whose capture may be written.
-  const name = appauth.profileForOrg(ctx, det.org, det.email);
+  // The same rule a switch uses: the login itself says whose it is; one that fits several profiles of an
+  // organization (a Team plan) or none is not written anywhere.
+  const name = appauth.ownerOfLogin(ctx, det);
   if (!name)
     return { result: 'skipped', reason: name === '' ? 'no saved profile for this login' : 'ambiguous profile' };
   const cap = appauth.profileCookiesPath(ctx, name);

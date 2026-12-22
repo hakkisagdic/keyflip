@@ -576,6 +576,8 @@ function resumePending(ctx, opts) {
   };
 }
 
+const SEVERAL = 'several-accounts';
+
 // Can the app's cookie jar hold a claude.ai login? A jar that cannot be read counts as yes.
 function mayHoldLogin(ctx) {
   const jar = _appauth.cookiesPath(ctx);
@@ -592,7 +594,7 @@ function mayHoldLogin(ctx) {
 // the allowlist's guess and can be another account's. opts.allowKeychainPrompt (a switch a person started in the
 // foreground) lets a read that lacks the Keychain key ask for it; opts.keyMemo keeps that key for the operation.
 // -> { known: true, profile: name|null } (null: a login keyflip has not saved, or a signed-out app)
-//  | { known: false, why }
+//  | { known: false, why } (why 'several-accounts': it was read, but more than one saved account fits it)
 function outgoingLogin(ctx, opts) {
   opts = opts || {};
   let det = null;
@@ -605,14 +607,22 @@ function outgoingLogin(ctx, opts) {
   } catch {
     det = null;
   }
-  if (det && det.org && !det.reason)
-    return { known: true, profile: _sessionage.profileForOrg(ctx.configDir, det.org) || null };
+  if (det && det.org && !det.reason) {
+    const owner = _appauth.ownerOfLogin(ctx, det);
+    return owner === null ? { known: false, why: SEVERAL } : { known: true, profile: owner || null };
+  }
   if (!mayHoldLogin(ctx)) return { known: true, profile: null };
   return { known: false, why: (det && det.reason) || 'unreadable' };
 }
 
 // Why a switch did not happen, and what the person can do about it.
 function unsavedReason(ctx, target, why, opts) {
+  if (why === SEVERAL)
+    return (
+      "the desktop app's current login fits several saved accounts of one organization, so it could not be saved " +
+      'first and the app was not switched. To keep it, save it with `keyflip add <account> --app`; then sign out in ' +
+      'Claude and try again'
+    );
   let hint =
     'Open Claude and let it finish signing in, then try again; if that login need not be kept, sign out in Claude first';
   if (why === 'keychain-locked') {
@@ -1007,7 +1017,7 @@ function desktopAccountNow(ctx) {
   try {
     const det = _appauth.detectAppAccount(ctx);
     if (!det || !det.org || det.reason) return null;
-    const profile = _sessionage.profileForOrg(ctx.configDir, det.org) || null;
+    const profile = _appauth.ownerOfLogin(ctx, det) || null;
     if (profile) writeDesktopAccountCache(ctx, profile);
     return profile;
   } catch (e) {
@@ -1048,9 +1058,9 @@ function detectDesktopLive(ctx) {
   try {
     const det = _appauth.detectAppAccount(ctx);
     if (det && det.org && !det.reason) {
-      const profile = _sessionage.profileForOrg(ctx.configDir, det.org) || null;
-      if (profile) writeDesktopAccountCache(ctx, profile);
-      return { org: det.org, profile: profile, source: 'live', fallback: false };
+      const owner = _appauth.ownerOfLogin(ctx, det);
+      if (owner) writeDesktopAccountCache(ctx, owner);
+      return { org: det.org, profile: owner || null, source: 'live', fallback: owner === null, exact: true };
     }
   } catch {
     /* fall through to allowlist fallback */
