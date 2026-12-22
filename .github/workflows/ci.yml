@@ -40,3 +40,19 @@ jobs:
       - run: npm test
       - name: CLI smoke test
         run: node bin/keyflip.js version
+
+  # The one check a pull request needs from this workflow: every job above passed. .github/landing/README.md
+  landing:
+    name: inis-test
+    if: ${{ always() }}
+    needs: [test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: The landing rules' own tests
+        run: python3 -B .github/landing/test_reading.py
+      - name: Every test job passed
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: echo "test, $RESULT"; test "$RESULT" = success
