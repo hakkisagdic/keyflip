@@ -106,6 +106,7 @@ struct SendRequest {
 
 enum LaunchMode {
   case clickHandler
+  case claude(ClaudeCall)
   case send(SendRequest)
 }
 
@@ -129,8 +130,11 @@ func parseArgs(_ rawArgs: [String]) -> Result<LaunchMode, ArgError> {
   while let first = filtered.first, isProcessSerialArg(first) {
     filtered.removeFirst()
   }
-  if filtered.isEmpty {
+  guard let firstArg = filtered.first else {
     return .success(.clickHandler)
+  }
+  if isClaudeCall(firstArg) {
+    return parseClaudeCall(filtered).map { LaunchMode.claude($0) }
   }
 
   var title: String?
@@ -247,7 +251,7 @@ func runSelfTest(_ rawArgs: [String]) -> Never {
   switch parseArgs(args) {
   case .failure(let err):
     terminateWith(.invalidArgs, err.message)
-  case .success(.clickHandler):
+  case .success(.clickHandler), .success(.claude):
     terminateWith(.invalidArgs, "--self-test needs --title and --body")
   case .success(.send(let req)):
     let built = buildRequest(req)
@@ -282,10 +286,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     guard Bundle.main.bundleIdentifier != nil else {
       terminateWith(.error, "Keyflip.app bundle identifier missing")
     }
+    if case .claude(let call) = mode {
+      runClaudeCall(call)
+    }
     let center = UNUserNotificationCenter.current()
     center.delegate = self
 
     switch mode {
+    case .claude:
+      break
     case .clickHandler:
       idleTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: false) { _ in
         NSApp.terminate(nil)
