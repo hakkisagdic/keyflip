@@ -22,11 +22,13 @@ keyflip quota --all --xbar          # the menu-bar text (SwiftBar / xbar format)
 | Codex / ChatGPT | keyflip | Codex session logs; not handed to CodexBar by default (see below) |
 | Gemini CLI | CodexBar | |
 | Antigravity (agy) | keyflip | pools from the agy language server (`--live`) |
-| Kiro | keyflip | the IDE log (`kiro-ide`), one row per saved account and per API key; kiro-cli through CodexBar (`kiro-cli`) only when added to `panel.codexbarProviders` |
+| Kiro | keyflip | the IDE log (`kiro-ide`), one row per saved account and per API key (`api-key:<name>`; its key is never read, so it shows the figure entered with `keyflip pools record --source kiro --account <name>`, or that there is none); kiro-cli through CodexBar (`kiro-cli`) only when added to `panel.codexbarProviders` |
 | Qoder, Cursor, Copilot, opencode | CodexBar | CodexBar reads their sessions or browser cookies |
 | TokenRouter, Groq, Mistral, Cloudflare, Kilo | keysmith | one row per keysmith source: its x-ratelimit headers, or why there are none |
 | OpenRouter | keysmith, CodexBar | |
-| Claude Console API credits | keyflip | needs an Admin key (`keyflip api add`) |
+| DeepSeek | keysmith | no remaining quota is reported anywhere, so the row is the request count of the last 7 days from keysmith's usage log, per source |
+| Claude Console API credits | keyflip | needs an Admin key (`keyflip api add`), or readings taken in with `keyflip pools record --console` |
+| Spend caps, compute, hand records | keyflip pools | keysmith's caps, Kaggle and Colab, this Mac's GPU and Neural Engine ([POOL-PACE.md](POOL-PACE.md)); without `--live` Kaggle and Colab answer from their last reading |
 
 Every row has the same shape:
 
@@ -36,7 +38,7 @@ Every row has the same shape:
   "state": "ok" }
 ```
 
-`unit` is `pct`, `credits`, `usd`, `requests` or `tokens`. `source` names the reader (`live`,
+`unit` is `pct`, `credits`, `usd`, `requests`, `tokens` or `hours`. A row may carry a `note` (a cap that has ended, what the pool is set aside for). `source` names the reader (`live`,
 `last-known`, `web`, `codexbar`, `keysmith`, …). `state` is `ok`, `near` (80 % or more used), `out` or
 `unknown` (no reading; the row then has a `reason`). Every string in a row passes keyflip's secret
 scanner before it is shown, and e-mail addresses and the home path are masked.

@@ -1560,3 +1560,369 @@ test('invalid deliveryAbandonMs values fall back to default 600000 hold', async 
     finish();
   }
 });
+
+test('a product that states seats mints a license with them; one that does not mints none', async function () {
+  const h = buildHarness({
+    deps: {
+      productToTier: function (product) {
+        return product === 'five' ? { tier: 'team', months: 1, seats: 5 } : { tier: 'team', months: 1 };
+      },
+    },
+  });
+  const port = await listen(h.issuer.server);
+  try {
+    for (const product of ['five', 'plain']) {
+      const body = JSON.stringify({ type: 'purchase', email: 'a@b.co', product: product, orderId: 'o-' + product });
+      const sig = crypto.createHmac('sha256', h.secret).update(Buffer.from(body)).digest('hex');
+      const r = await request(port, 'POST', '/webhook/stub', body, { 'x-stub-signature': sig });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(h.state.lastPayload.seats, product === 'five' ? 5 : undefined);
+    }
+  } finally {
+    h.issuer.server.close();
+  }
+});
+
+// ---- the invoice ledger behind the webhook (FAB-3369) ----
+function moneyHarness(invoices, extra) {
+  return buildHarness({
+    deps: Object.assign(
+      {
+        invoices: invoices,
+        planForProduct: function () {
+          return { id: 'p', tier: 'pro', months: 1, currency: 'USD', priceMinor: 1000, tax: 'export', vatRateBp: 0 };
+        },
+        resolveAdapter: function () {
+          const a = makeHmacAdapter();
+          return Object.assign({}, a, {
+            parseEvent: function (raw) {
+              return Object.assign(a.parseEvent(raw), { money: JSON.parse(raw.toString('utf8')).money });
+            },
+          });
+        },
+      },
+      extra || {},
+    ),
+  });
+}
+async function send(h, port, event) {
+  const body = JSON.stringify(event);
+  const sig = crypto.createHmac('sha256', h.secret).update(Buffer.from(body)).digest('hex');
+  return request(port, 'POST', '/webhook/stub', body, { 'x-stub-signature': sig });
+}
+const PAID = { kind: 'payment', paymentId: 'pay1', amount: 1000, currency: 'USD', signed: true };
+
+test('a webhook writes one invoice line however often it is repeated, also for an unmapped product', async function () {
+  const { InvoiceLedger } = require('./invoices');
+  const invoices = new InvoiceLedger({});
+  const h = moneyHarness(invoices);
+  const port = await listen(h.issuer.server);
+  try {
+    const buy = { type: 'purchase', email: 'a@b.co', product: 'plan-pro', orderId: 'o1', money: PAID };
+    assert.strictEqual((await send(h, port, buy)).status, 200);
+    assert.strictEqual((await send(h, port, buy)).status, 200);
+    assert.strictEqual(h.state.mintCount, 1);
+    assert.strictEqual(invoices.lines.length, 1);
+    const odd = {
+      type: 'purchase',
+      product: 'nope',
+      orderId: 'o2',
+      money: Object.assign({}, PAID, { paymentId: 'pay2' }),
+    };
+    assert.strictEqual((await send(h, port, odd)).status, 422);
+    assert.strictEqual(invoices.lines.length, 2, 'the money arrived, so it is in the ledger');
+    const back = {
+      type: 'refund',
+      orderId: 'o1',
+      money: { kind: 'refund', paymentId: 'pay1', amount: 400, currency: 'USD', cumulative: true },
+    };
+    assert.strictEqual((await send(h, port, back)).status, 200);
+    assert.strictEqual((await send(h, port, back)).status, 200);
+    assert.deepStrictEqual(
+      invoices.lines.map((l) => [l.kind, l.gross]),
+      [
+        ['payment', 1000],
+        ['payment', 1000],
+        ['refund', 400],
+      ],
+    );
+    assert.strictEqual(JSON.stringify(invoices.lines).indexOf('a@b.co'), -1, 'no address in the ledger');
+  } finally {
+    h.issuer.server.close();
+  }
+});
+
+test('no license is minted for money that could not be recorded; the provider is asked to retry', async function () {
+  const broken = {
+    record: function () {
+      throw new Error('disk full');
+    },
+  };
+  const h = moneyHarness(broken);
+  const port = await listen(h.issuer.server);
+  try {
+    const r = await send(h, port, { type: 'purchase', product: 'plan-pro', orderId: 'o1', money: PAID });
+    assert.strictEqual(r.status, 500);
+    assert.strictEqual(h.state.mintCount, 0);
+    assert.strictEqual(h.issuer.ledger.size, 0);
+  } finally {
+    h.issuer.server.close();
+  }
+});
+
+// ---- held licenses: the money is not what the plan asks for ----
+async function heldRun(t, extra) {
+  const { InvoiceLedger } = require('./invoices');
+  const invoices = new InvoiceLedger({});
+  const events = new EventLog({});
+  let mailed = 0;
+  const h = moneyHarness(
+    invoices,
+    Object.assign({ events: events, deliverLicense: () => void mailed++, priceRule: () => 'hold-lower' }, extra || {}),
+  );
+  const port = await listen(h.issuer.server);
+  t.after(() => h.issuer.server.close());
+  return {
+    invoices: invoices,
+    h: h,
+    held: () => events.recent(50).filter((e) => e.event === 'license.held'),
+    mailed: () => mailed,
+    buy: (id, over) =>
+      send(h, port, {
+        type: 'purchase',
+        email: 'a@b.co',
+        product: 'plan-pro',
+        orderId: 'o-' + id,
+        money: Object.assign({}, PAID, { paymentId: id }, over),
+      }),
+    refund: (id, over) =>
+      send(h, port, {
+        type: 'refund',
+        orderId: 'o-' + id,
+        money: Object.assign({ kind: 'refund', paymentId: id, amount: 1000, currency: 'USD', cumulative: true }, over),
+      }),
+  };
+}
+const HELD = { issued: false, held: true };
+
+test('another currency holds the license: 200, nothing minted or mailed, the operator sees it', async function (t) {
+  const r = await heldRun(t, { priceRule: () => 'issue' });
+  const res = await r.buy('1', { currency: 'TRY', amount: 1000 });
+  assert.deepStrictEqual([res.status, res.json], [200, HELD]);
+  assert.deepStrictEqual([r.h.state.mintCount, r.mailed(), r.h.issuer.ledger.size], [0, 0, 0]);
+  const e = r.held()[0];
+  assert.deepStrictEqual(
+    [e.orderId, e.email, e.tier, e.note.split(':')[0]],
+    ['o-1', 'a@b.co', 'pro', 'currency-differs'],
+  );
+  assert.deepStrictEqual(r.invoices.lines[0].flags, ['currency-differs']);
+  // a currency whose amounts keyflip does not read
+  assert.deepStrictEqual((await r.buy('2', { currency: 'JPY', amount: null })).json, HELD);
+  assert.deepStrictEqual(r.invoices.lines[1].flags, ['no-amount', 'currency-differs']);
+});
+
+test('a refund that came before its purchase holds the license, by payment id or by order id', async function (t) {
+  const r = await heldRun(t);
+  await r.refund('1');
+  assert.deepStrictEqual((await r.buy('1')).json, HELD);
+  await r.refund('2', { paymentId: null, amount: 1 }); // the notice names the order only
+  assert.deepStrictEqual((await r.buy('2')).json, HELD);
+  assert.strictEqual(r.held()[0].note.split(':')[0], 'refunded-before-license');
+  assert.deepStrictEqual([r.h.state.mintCount, r.mailed()], [0, 0]);
+  assert.strictEqual((await r.buy('3')).json.issued, true, 'another order is not touched');
+  await r.refund('3');
+  assert.strictEqual((await r.buy('3')).json.idempotent, true, 'issued first, refunded later: as before');
+});
+
+test('less than the price is held by default; the setting decides', async function (t) {
+  const r = await heldRun(t);
+  assert.deepStrictEqual((await r.buy('1', { amount: 999 })).json, HELD);
+  assert.deepStrictEqual((await r.buy('1', { amount: 1000 })).json, HELD, 'the first notice counts, not a changed one');
+  assert.strictEqual(r.held()[0].note.split(':')[0], 'paid-less');
+  assert.strictEqual((await r.buy('2', { amount: 1001 })).json.issued, true, 'more than the price is only flagged');
+  assert.deepStrictEqual(r.invoices.lines[1].flags, ['price-differs']);
+  assert.strictEqual((await r.buy('3', { amount: null })).json.issued, true, 'an amount nobody sent is not "less"');
+
+  const issue = await heldRun(t, { priceRule: () => 'issue' });
+  assert.strictEqual((await issue.buy('1', { amount: 1 })).json.issued, true);
+  assert.deepStrictEqual(issue.invoices.lines[0].flags, ['price-differs']);
+  const hold = await heldRun(t, { priceRule: () => 'hold' });
+  assert.deepStrictEqual((await hold.buy('1', { amount: 1001 })).json, HELD);
+  assert.strictEqual((await hold.buy('2')).json.issued, true);
+  const bare = await heldRun(t, { invoices: null, priceRule: undefined }); // no ledger, the shipped setting
+  assert.deepStrictEqual((await bare.buy('1', { amount: 999 })).json, HELD);
+});
+
+// ---- one payment, one license: a provider may report it as several objects with ids of their own ----
+const EMAIL = { customer_details: { email: 'buyer@x.io' }, metadata: { product: 'plan-pro' } };
+const checkoutOf = (id, over) => ({
+  id: 'evt_' + id,
+  type: 'checkout.session.completed',
+  data: { object: Object.assign({ id: id, payment_status: 'paid', currency: 'usd', amount_total: 1000 }, EMAIL, over) },
+});
+const invoiceOf = (id, over) => ({
+  id: 'evt_' + id,
+  type: 'invoice.paid',
+  data: {
+    object: Object.assign(
+      { id: id, customer_email: 'buyer@x.io', currency: 'usd', amount_paid: 1000, metadata: { product: 'plan-pro' } },
+      over,
+    ),
+  },
+});
+async function stripeRun(t, deps, ledgerFile) {
+  let mailed = 0;
+  const all = Object.assign(
+    { resolveAdapter: () => stripeAdapter, planForProduct: () => null, deliverLicense: () => void mailed++ },
+    deps || {},
+  );
+  const h = buildHarness({ ledgerFile: ledgerFile, deps: all });
+  const port = await listen(h.issuer.server);
+  t.after(() => h.issuer.server.close());
+  return {
+    h: h,
+    mailed: () => mailed,
+    post: function (event) {
+      const body = JSON.stringify(event);
+      return request(port, 'POST', '/webhook/stripe', body, { 'stripe-signature': stripeSignature(h.secret, body) });
+    },
+  };
+}
+function tmpLedger(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'issuer-payment-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return path.join(dir, 'ledger.json');
+}
+async function until(done) {
+  for (let i = 0; i < 2000 && !done(); i++) await sleep(5);
+  assert.ok(done(), 'it never happened');
+}
+const AGAIN = { issued: true, tier: 'pro', idempotent: true };
+
+test('a checkout session and the invoice of the same payment issue one license, whichever comes first', async function (t) {
+  const pairs = [
+    [checkoutOf('cs_1', { invoice: 'in_1' }), invoiceOf('in_1')],
+    // the session was completed before its invoice existed: the payment intent joins them
+    [checkoutOf('cs_2', { invoice: null, payment_intent: 'pi_2' }), invoiceOf('in_2', { payment_intent: 'pi_2' })],
+  ];
+  for (const pair of pairs.concat(pairs.map((p) => p.slice().reverse()))) {
+    const r = await stripeRun(t);
+    assert.deepStrictEqual((await r.post(pair[0])).json, { issued: true, tier: 'pro' });
+    for (const event of [pair[1], pair[0], pair[1]]) {
+      const res = await r.post(event);
+      assert.deepStrictEqual([res.status, res.json], [200, AGAIN]);
+    }
+    assert.deepStrictEqual([r.h.state.mintCount, r.mailed(), r.h.issuer.ledger.size], [1, 1, 1]);
+  }
+});
+
+test('the next invoice of a subscription gets its own license', async function (t) {
+  const r = await stripeRun(t);
+  await r.post(checkoutOf('cs_1', { invoice: 'in_1', subscription: 'sub_1' }));
+  await r.post(invoiceOf('in_1', { subscription: 'sub_1' }));
+  const next = await r.post(invoiceOf('in_2', { subscription: 'sub_1' }));
+  assert.deepStrictEqual(next.json, { issued: true, tier: 'pro' });
+  assert.strictEqual(r.h.state.mintCount, 2);
+});
+
+test('both events of a payment at the same time issue once: the second is told to come again, then it is known', async function (t) {
+  let finish = null;
+  const r = await stripeRun(t, { deliverLicense: () => new Promise((resolve) => (finish = resolve)) });
+  const first = r.post(checkoutOf('cs_1', { invoice: 'in_1' }));
+  await until(() => finish);
+  assert.strictEqual((await r.post(invoiceOf('in_1'))).status, 503);
+  finish();
+  assert.strictEqual((await first).json.issued, true);
+  assert.deepStrictEqual((await r.post(invoiceOf('in_1'))).json, AGAIN);
+  assert.strictEqual(r.h.state.mintCount, 1);
+});
+
+test('a failed delivery leaves the payment free for its other event', async function (t) {
+  let n = 0;
+  const r = await stripeRun(t, {
+    deliverLicense: function () {
+      if (!n++) throw new Error('mail server away');
+    },
+  });
+  assert.strictEqual((await r.post(checkoutOf('cs_1', { invoice: 'in_1' }))).status, 502);
+  assert.deepStrictEqual((await r.post(invoiceOf('in_1'))).json, { issued: true, tier: 'pro' });
+  assert.deepStrictEqual((await r.post(checkoutOf('cs_1', { invoice: 'in_1' }))).json, AGAIN);
+  assert.strictEqual(r.h.issuer.ledger.size, 1);
+});
+
+test('a delivery that ends after its payment was issued through the other event adds no second row', async function (t) {
+  const ends = [];
+  const events = new EventLog({});
+  const r = await stripeRun(t, {
+    events: events,
+    deliveryTimeoutMs: 20,
+    deliveryAbandonMs: 40,
+    deliverLicense: () => (ends.length ? undefined : new Promise((resolve) => ends.push(resolve))),
+  });
+  assert.strictEqual((await r.post(checkoutOf('cs_1', { invoice: 'in_1' }))).status, 502);
+  await until(() => events.recent(50).some((e) => e.event === 'license.delivery_abandoned'));
+  assert.strictEqual((await r.post(invoiceOf('in_1'))).json.issued, true);
+  ends[0]();
+  await until(() => events.recent(50).some((e) => e.event === 'license.delivery_duplicate'));
+  assert.deepStrictEqual(Array.from(r.h.issuer.ledger.keys()), ['in_1']);
+});
+
+test('the payment ids survive a restart, and records without them keep working', async function (t) {
+  const file = tmpLedger(t);
+  const old = { orderId: 'cs_old', provider: 'stripe', tier: 'pro', email: 'buyer@x.io', issuedAt: '2026-01-01' };
+  fs.writeFileSync(file, JSON.stringify([old]));
+  const before = await stripeRun(t, null, file);
+  assert.deepStrictEqual((await before.post(checkoutOf('cs_old', { invoice: 'in_old' }))).json, AGAIN);
+  await before.post(checkoutOf('cs_1', { invoice: 'in_1', payment_intent: 'pi_1' }));
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepStrictEqual(saved[0], old);
+  assert.deepStrictEqual(saved[1].paymentIds, ['in_1', 'pi_1']);
+  const after = await stripeRun(t, null, file);
+  assert.deepStrictEqual((await after.post(invoiceOf('in_1'))).json, AGAIN);
+  assert.deepStrictEqual((await after.post(checkoutOf('cs_old'))).json, AGAIN);
+  assert.strictEqual(after.h.state.mintCount, 0);
+});
+
+test('the other providers issue one license per payment too', async function (t) {
+  const iyzico = (over) =>
+    Object.assign({ status: 'SUCCESS', product: 'plan-pro', email: 'a@b.co', paymentConversationId: 'c1' }, over);
+  const lemon = (name, id, attrs) => ({
+    meta: { event_name: name },
+    data: { id: id, attributes: Object.assign({ variant_id: 'plan-pro', total: 1000, currency: 'USD' }, attrs) },
+  });
+  const paytr = { merchant_oid: 'm1', status: 'success', total_amount: '1000', product: 'plan-pro' };
+  const runs = {
+    iyzico: [
+      iyzico({ iyziEventType: 'CHECKOUT_FORM_AUTH', token: 'tok', iyziPaymentId: 77 }),
+      iyzico({ iyziEventType: 'PAYMENT_API', paymentId: 77 }),
+      iyzico({ iyziEventType: 'PAYMENT_API', paymentId: 77, paymentConversationId: null, conversationId: 'c2' }),
+    ],
+    lemonsqueezy: [lemon('order_created', '1'), lemon('subscription_created', '9', { order_id: 1 })],
+    paytr: [paytr, paytr],
+  };
+  for (const name of Object.keys(runs)) {
+    const adapter = { verifyWebhook: () => ({ ok: true }), parseEvent: require('./adapters/' + name).parseEvent };
+    const r = await stripeRun(t, { resolveAdapter: () => adapter });
+    for (const event of runs[name]) assert.strictEqual((await r.post(event)).status, 200, name);
+    assert.strictEqual(r.h.state.mintCount, 1, name);
+  }
+});
+
+test('a payment id counts for its own provider only, and a purchase without one goes by its order', async function (t) {
+  const h = moneyHarness(null);
+  const port = await listen(h.issuer.server);
+  t.after(() => h.issuer.server.close());
+  const buy = { type: 'purchase', product: 'plan-pro', money: PAID };
+  h.issuer.ledger.set('x1', { orderId: 'x1', provider: 'other', tier: 'pro', paymentIds: ['pay1'] });
+  assert.strictEqual((await send(h, port, Object.assign({ orderId: 'o1' }, buy))).json.idempotent, undefined);
+  assert.strictEqual((await send(h, port, Object.assign({ orderId: 'o2' }, buy))).json.idempotent, true);
+  for (const id of ['o3', 'o4'])
+    assert.strictEqual((await send(h, port, { type: 'purchase', product: 'plan-pro', orderId: id })).json.issued, true);
+  assert.strictEqual(h.state.mintCount, 3);
+});
+
+test('configReadiness names the undecided prices and the VAT rate', function () {
+  const r = configReadiness();
+  assert.ok(r.pendingPlans.indexOf('billing.domesticVatRateBp') !== -1);
+  assert.ok(r.pendingPlans.indexOf('plans.pro-monthly-try.priceMinor') !== -1);
+});

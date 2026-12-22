@@ -138,6 +138,7 @@ keyflip onboard [--manual] [--sso] [--console]   # tam ilk-kurulum: hesap başı
                               #   hizala, chatleri eşitle, sıradakini sor ("p" = API-key provider; --sso = kurumsal)
 keyflip setup                 # hafif: Claude'da giriş yap, keyflip algılayıp yakalar
 keyflip login [ad] [--email x] [--sso] [--console]   # resmi tarayıcı akışı, izole + yakala (--sso = kurumsal)
+                              #   kayıtlı bir ad yalnız kendi hesabını kabul eder: başkası reddedilir, hiçbir şey yazılmaz
 keyflip login <ad> --long-lived   # tek tarayıcı tıkıyla BİR YILLIK CLI token'ı (yalnız çıkarım);
                               #   hesabın normal girişi tamamen ölünce geçişler bunu kullanır
 keyflip add [ad] [--app] [--dry-run]   # girişli hesap(lar)ı kaydet — CLI + masaüstü uygulaması (--dry-run = yalnız plan)
@@ -170,6 +171,7 @@ keyflip usage --history       # hesap-başına kullanım eğilimi + failover ola
 keyflip usage --providers     # bu makinedeki DİĞER AI araçlarında kullanım/limit (Codex/Gemini/Cursor/Copilot/OpenRouter + Claude) — CodexBar tarzı monitör
 keyflip quota [--json]        # Claude, Antigravity havuzları, API kredileri (tam sayı) ve yerel sağlayıcılar için birleşik kota tablosu (önce kullanılan gösterilir)
 keyflip quota record <araç> <hesap> <havuz> --used N [--left N] [--resets ISO] --source ui|manual   # arayüzden veya elle okunan kota değerini kaydet
+keyflip pools pick <kaynak> [--json]   # sıradaki işi alabilecek hesap (çıkış 0 adı, 1 hiçbiri ve nedenleri, 2 bilinmeyen kaynak)
 keyflip exceptions [--open] [--json]   # ajanlar için istisna günlüğü (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
 keyflip agent [status|rehearse|abort|ab]   # günlüklenmiş Masaüstü ajan geçiş akışını incele/prova et/iptal et ve gölge karar A/B tekrarı çalıştır
 keyflip handover <hesap> [--close-old]   # ilkini kapatmadan o hesapta İKİNCİ bir Claude penceresi aç (open -n klon, macOS); bkz. docs/DESKTOP-SWITCH.md
@@ -203,7 +205,7 @@ keyflip link [ad|--remove]    # bu dizin ağacını `run` için bir hesaba eşle
 keyflip shell-init <bash|zsh|fish>   # `cd` ile sabitlenmiş hesabı otomatik etkinleştiren shell hook'u yazdır (eval "$(keyflip shell-init zsh)")
 keyflip group [list|tag <hesap> <g…>|untag <hesap> <g>|members <g>]   # hesapları havuzlara etiketle; `next --group <g>` havuz içinde döner
 keyflip budget [status|set <hesap> --5h N --7d N|clear <hesap>]   # kullanım-% tavanları + aşım/yaklaşım uyarıları (usage cache okur)
-keyflip notify [status|set --webhook URL --events a,b,c|test|off]   # kota/switch/fleet-reply olaylarında bildirim (webhook + macOS banner)
+keyflip notify [status|set --webhook URL --events a,b,c --command YOL|test|off]   # kota/switch/fleet-reply/job-lost olaylarında bildirim (webhook, macOS banner, yerel komut)
 keyflip import-env [<dosya>] [--dry-run] [--env]   # provider endpoint'lerini .env dosyasından / ortamdan içe aktar (anahtarlar asla yazılmaz)
 keyflip log [--tail N] [--grep S] [--since ISO]   # eylem/denetim log'unu görüntüle
 keyflip run-job "<prompt>" [--group g] [--strategy best]   # ORKESTRATOR: prompt'u en boş hesapta headless çalıştır (izole)
@@ -213,7 +215,7 @@ keyflip tier [<hesap> <plan|auto>]   # her hesabın planı (free/pro/max/… ) v
 keyflip team <publish|pull|members|add-member|remove-member> --dir <shared> --pool <n> --passphrase-file <f>   # rollü ŞİFRELİ ekip havuzu
 keyflip policy <list|allow|deny|remove|default|check> [--cwd D --account A --group G]   # bir dizinin hangi hesabı kullanabileceğini kısıtla
 keyflip vault <status|use op|bw|vault|off>   # kimlik bilgilerini 1Password / Bitwarden / HashiCorp Vault'ta sakla
-keyflip route <list|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model yönlendirme/arbitraj + yanıt cache
+keyflip route <list|explain <model> [--strategy cost|latency|composite]|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model yönlendirme/arbitraj + yanıt cache
 keyflip post --to <webhook> [--status]   # durumu/olayları Slack/Discord/genel webhook'a gönder
 keyflip swarm <run "<cmd>"|ping <url>|drain --allow-exec|results>   # KENDİ kayıtlı filo makinelerinde komut çalıştır (exec onay-kapılı; argv-array, shell yok)
 keyflip config <list|get <k>|set <k> <v>|unset <k>>   # ayarlar için tek doğrulanmış ev (E4)
@@ -221,11 +223,11 @@ keyflip ui [--fleet]          # tam ekran TUI: hesaplar · sağlayıcı kullanı
 keyflip codexbar              # yerel kurulu CodexBar kullanım-monitörüne köprü: izlediği sağlayıcıları keyflip'inkiyle hizala (sır okumaz)
 keyflip brain "<niyet>"       # OPT-IN: düz dili, tek tek onaylayacağın bir keyflip adım planına çevir (Gemini; SADECE önerir, kendi başına çalıştırmaz)
 keyflip surfaces              # bu makinedeki diğer AI araçlarını algıla (Cursor/Gemini/Codex/Copilot/opencode/Aider) — salt-okunur
-keyflip license <status|activate <dosya>|deactivate>   # offline plan (Ed25519-imzalı, phone-home yok)
+keyflip license <status|trial|usage|activate <dosya>|deactivate>   # offline plan (Ed25519-imzalı, phone-home yok)
 keyflip run <ad> [-- argümanlar]  # PARALEL oturum: o hesap YALNIZCA bu terminalde
 keyflip add <ad> --token <dosya|->   # ham kimlik bilgisini headless içe aktar
 keyflip mcp [--setup]         # agent'lar için stdio üzerinden MCP sunucusu
-keyflip panel [--open]         # yerel web paneli: hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
+keyflip panel [--open]         # yerel web paneli: temel sayılar, hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
 keyflip panel --export <f> [--anon]   # paylaşıma-güvenli STATİK snapshot yaz (oturum içeriği yok, sır yok)
 keyflip menubar [--install]   # menü-çubuğu/tepsi eklentisi — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: hesap+kota tek bakışta, tıkla-geç
 keyflip statusline install    # aktif hesap + kotayı Claude Code promptunda göster
@@ -517,6 +519,10 @@ birleştirilecek hesap-başına sohbet dizini yoktur. keyflip ChatGPT'nin *giri�
   kendi kimliği altında kaydedip geri yükler ve geçiş tarayıcıyı hepsi için bir kez kapatıp
   açar. `keyflip browser status --browser chrome` tüm profilleri kapsar; tek profile inmek
   için tam kimliği ver.
+- **Claude in Chrome eklentisi** kendi girişini profilde, çerezlerin dışında tutar.
+  `keyflip browser capture <hesap>` onu da kaydeder (önce tarayıcıyı kapat); geçiş ve `browser sync`
+  hedef hesabınkini geri koyar, `keyflip browser status` hangi hesapların kayıtlı girişi olduğunu
+  gösterir. keyflip girişin kime ait olduğunu okumaz: kaydetmeden önce eklentide o hesapla giriş yap.
 - **403, Cloudflare doğrulamasının bayatladığı** demektir — çıkış yapıldığı değil.
   `keyflip chat --flush` uygulamayı bir kez kapatıp açar ve tekrar dener.
 - Arama yalnızca sohbet **başlıklarında** yapılır; mesaj içerikleri yerel kayıtlarında —
@@ -546,17 +552,18 @@ keyflip kiro import <slug>   # eski keyflip:surface:kiro:<slug>:* kaydını taş
 keyflip kiro remove <ad> --force
 keyflip kiro apikey add <hesap> --keychain-service <servis-adi>   # var olan Keychain öğesini kaydet (yalnız ad)
 printf '%s' "$KEY" | keyflip kiro apikey add <hesap> --key-file -   # ya da anahtarı keyflip'e ait öğeye yaz
-keyflip kiro apikey list     # hesap, servis, var/yok, bayt uzunluğu (değer asla)
+keyflip kiro apikey list     # hesap, servis, var/yok (değer asla)
 keyflip kiro apikey test <hesap> [--timeout 60]   # başsız kiro-cli denemesi: PASS/FAIL + kategori
+keyflip kiro apikey exec <hesap> -- <komut>   # komutu o hesapla çalıştırır: anahtar yalnız onun KIRO_API_KEY'ine gider (yalnız keyflip'e ait anahtarlar)
 keyflip kiro apikey remove <hesap> [--delete-item]  # --delete-item yalnız keyflip'e ait öğe için
-keyflip kiro apikey add|list ... --no-length         # ögeyi hiç okumaz: macOS izin istemi yok, uzunluk gösterilmez
+keyflip kiro apikey list --length   # keyflip'e ait öğelerin bayt uzunluğu da (varsayılan kapalı: hiçbir öğe okunmaz)
 ```
 
 Kayıtlar `~/.config/keyflip/surfaces/kiro/<hesap>/` altında (0600, zaten
 git-ignored `surfaces/` içinde) durur; `meta.json` sır içermez. CLI değeri asla
-argv'den geçmez: keyflip `surfaces/kiro/.bin/` altında küçük bir yardımcı derler,
-değeri stdin'den verir ve `SecItemUpdate` kullanır; böylece `kiro-cli` kendi
-öğesini ve ACL'ini korur. Geçiş iki yüzeyi de bayt bayt geri okur; `whoami`
+argv'den geçmez: keyflip öğeyi `kiro-cli` gibi `security` ile değiştirir ve değeri
+stdin'den verir (`docs/KEYCHAIN.md`). Yerindeki giriş ancak kayıtlı bir kopyası
+varsa değiştirilir. Geçiş iki yüzeyi de bayt bayt geri okur; `whoami`
 pozitif bir uyuşmazlık bildirirse yazım geri alınır. Önce Kiro'yu kapat —
 çalışan `Kiro`/`kiro_cli_desktop` oturumu tutar ve çıkışta yeniden yazabilir; bu
 yüzden komut `--force` olmadan reddeder.
@@ -1049,6 +1056,8 @@ keyflip conv index --embed --embed-batch 8 --embed-pause-ms 500 --max-embed 300 
 keyflip conv index --schedule --interval 30        # kendini güncel tut (macOS'ta launchd, Linux'ta cron)
 keyflip conv search "database migration"          # şimdi BM25; vektörler varsa hibrit
 keyflip conv search "database migration" --account gmail   # …ve yalnızca o hesabın sohbetleri
+keyflip conv search -- git push --force           # yalın -- sonrasındaki her şey sorgudur, tireli sözcükler de
+keyflip conv search "database migration" --mine   # …ve yalnızca senin yazdıkların (yanıt, araç çıktısı, hatırlatma yok)
 keyflip conv context "database migration"         # yapıştırmaya hazır RAG bloğu, kaynak atıflı
 keyflip conv show a7dc93d0                        # tek sohbeti oku, gürültüsüz
 keyflip conv export --all --obsidian --out ~/Documents/Vault
@@ -1056,6 +1065,7 @@ keyflip conv transfer a7dc93d0 --to codex         # başka bir yapay zekâ arac�
 keyflip conv index --writes                       # dosya yazan araç çağrılarının maskelenmiş girdilerini de tut (Write, Edit, heredoc)
 keyflip conv writes search "MAVIKEDI-4711"        # bir ajan bu metni hangi dosyaya, ne zaman yazdı
 keyflip conv writes paths                         # ajanların yazdığı her dosya, yazım sayısıyla
+keyflip conv why HEAD --score                     # bu commit'in içeriğini hangi sohbetler yazdı; --score her oturumu puanlar
 keyflip conv file ./notes.md --history            # o dosyanın kayıtlı tüm yazımları, zaman sırasıyla
 keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyayı o ana göre yeniden kur
 ```
@@ -1184,6 +1194,13 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   reddeder. Dosya metni yalnızca stdout'a, karar ise stderr'e gider. Sırlar depoda ve çıkışta bir kez daha
   maskelenir. MCP tarafında salt-okunur `keyflip_conv_writes` (`action` = `search` veya `paths`) yolu, zamanı,
   oturum kimliğini, aracı ve en çok 400 karakterlik bir kesiti döndürür; tam gövdeyi asla.
+- **Bunu kim yazdı: `conv why <dosya|commit>` ve `conv score <id>`.** `conv why`, aynı depodan ve git'in kendi
+  zamanlarından, bir dosyayı ya da bir commit'in dosyalarını (önceki commit'leri ile bu commit arasında) yazan
+  oturumları söyler; kayıtlı hiçbir oturumun yazmadığı dosyalar da listelenir. Yalnız amend'e ya da silinmiş bir
+  worktree'ye uyan yazımda `confidence` `low` olur. Puan (0-100): `0.4 × (1 − başarısız / tüm araç çağrıları) +
+  0.3 × önbellekten gelen / tüm girdi token'ları + 0.3 × 1000 çıktı token'ı başına yazılan satır (50'de tam)`,
+  yalnız ölçülebilen parçalarla; oturumları karşılaştırır, işin doğruluğunu yargılamaz. Ev dizini `~` görünür,
+  e-postalar maskelenir. MCP: salt-okunur `keyflip_conv_why`.
 - **Küfür filtresi (`conv.profanityFilter`, varsayılan `on`).** Sohbet parçaları, başlıklar ve
   embedding vektörleri yazılmadan önce `keyflip`, Türkçe ve İngilizce küfürleri yerel olarak `[…]`
   ile maskeler; böylece RAG blokları (`keyflip conv context`) ve vektörler temiz kalır, diskteki
@@ -1194,6 +1211,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   üzerinde tek seferlik geçiş için `keyflip conv index --embed --rebuild-profanity` çalıştırabilir
   (yalnızca maskelenen metni değişen parçalar yeniden gömülür) ve etkin ayar ile maskelenen parça
   sayısını `keyflip conv status` veya `keyflip_conv_status` üzerinden görebilirsiniz.
+- **Bilinen klasörlerin dışındaki bir opencode veritabanı** (kendi veri klasörü olan bir ajan) adını verince
+  dizine girer: `keyflip config set conv.extraOpencodeDbs /yol/opencode.db,~/baska/data` (mutlak yollar, dosya
+  ya da klasörü). Veritabanı bulunmayan yer `conv index` çıktısında söylenir.
+- **`conv search --mine`** senin sözlerini dizinde zaten duran parçalardan ayırır, yeniden dizinleme gerekmez.
+  Alt ajan oturumları dışarıda kalır; bir betiğin kendi oturumundan gönderdiği istem yazılmış sayılır. Hibrit ve
+  anlamsal kipte vektör bütün turu temsil eder, gösterilen metin yalnızca senindir.
 - **Geçmiş sohbet dosyasından uzun yaşar (`conv.keepDeleted`, varsayılan `on`).** Bir kaynak dosya
   silinince satırı, parça metni ve vektörleri indekste kalır: `conv search`, `list`, `context` ve `show`
   onu diğer sohbetler gibi ele alır. `conv show` / `keyflip_conv_show` / `conv export`, silinmiş sohbeti
@@ -1201,7 +1224,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   (yalnız tur metni, araç çıktıları indekslenmez, maskelenen sözcükler maskeli kalır). Dosya geri gelirse
   her zamanki gibi yeniden çözümlenir. Model değişince saklı metinden yeniden gömülür. Birini kaldırmanın
   tek yolu `keyflip conv forget <id> --confirm` (yalnız CLI; `--confirm` olmadan neyi kaldıracağını yazar,
-  hiçbir şeyi değiştirmez; kaynak dosyaya asla dokunulmaz). `keyflip config set conv.keepDeleted off`
+  hiçbir şeyi değiştirmez; kaynak dosyaya asla dokunulmaz). O sohbetin görselleri, araç çıktıları ve kayıtlı
+  dosya yazmaları (`conv writes`) da Çöp'e gider; yarıda kesilirse sonraki `conv index` tamamlar.
+  Yalnız adını verdiğin kayıt unutulur, aynı oturum kimliğini taşıyan başka bir kayıt değil: dosyası sonradan
+  yeniden adlandırılsa, aynı diskte taşınsa ya da `sessions archive` ile arşivlense de unutulmuş kalır; ama
+  kopyası (`sessions rebind`'in yaptığı da) ayrı bir sohbet sayılır, onu da unutana dek dizine girer.
+  `keyflip config set conv.keepDeleted off`
   bundan sonra kaybolan kaynaklar için kaldırmayı geri getirir.
 
 ### Uygulama kendi sohbetlerini siliyor mu? (`retention`)
@@ -1381,6 +1409,79 @@ Failover bilinçli çalışır, ilk hatada körlemesine atlamaz:
   `x-keyflip-cooldown`, `x-keyflip-model`, `x-keyflip-route`
   (`proxy.debugHeaders=false` kapatır).
 
+#### Giden istek korkuluğu (`proxy.guard`)
+
+Varsayılan kapalı. `keyflip config set proxy.guard mask` her istek gövdesini makineden
+çıkmadan önce kişisel veri ve sır için denetler:
+
+- `report` isteği olduğu gibi gönderir ve bulunanı kaydeder, `mask` her bulguyu
+  `[REDACTED:<etiket>]` ile değiştirir, `block` isteği `400` ile reddeder.
+- Yazılan tek şey etiket ve sayıdır (ledger'daki `proxy.guard` satırları ve
+  `x-keyflip-guard` başlığı), değer asla yazılmaz.
+- `proxy.guardCategories` neyin aranacağını seçer; `pii-patterns.json` kendi kalıplarını ekler.
+  Bir sır türüne izin vermek için: `keyflip secrets tolerate proxy/v1/messages --kind <tür>`.
+- Görseller ve ekli dosyalar incelenmez. Hiç okunamayan bir gövde `mask` ve `block` kipinde
+  reddedilir. Çalışan proxy değişikliği bir sonraki istekte uygular.
+
+#### Sanal anahtarlar ve harcama tavanı (`budget key`)
+
+Bir araca ya da ajana sağlayıcı anahtarın yerine proxy için ayrı bir anahtar ver:
+
+```bash
+keyflip budget key create ajan-1 --usd 10 --rpm 30    # vk_… bir kez gösterilir; yalnız özeti saklanır
+keyflip budget key list                               # harcanan, kalan, sınırlar
+keyflip budget key boost ajan-1 --usd 5 --hours 2     # kendiliğinden biten ek tavan
+keyflip budget key revoke ajan-1
+```
+
+İstemci `vk_…` anahtarını API anahtarı olarak gönderir; proxy onu gerçeğiyle değiştirir, yanıtın liste
+fiyatını o anahtara yazar, tavanda `402`, istek sınırında `429` döner. Fiyat tablosunda olmayan model,
+yerel sunucuda da, daha yüksek olan yedek fiyattan sayılır. `--try N` tavanı kendi kurunla lira olarak
+koyar (`keyflip config set proxy.usdTryRate 42`; keyflip kuru asla internetten çekmez).
+`proxy.requireVirtualKey` anahtarsız istekleri reddeder.
+
+Yanıtı gelene kadar bir istek en fazla tutabileceği kadarını ayırır: girdisi artı çıktı sınırı (`max_tokens`,
+`max_completion_tokens` ya da `max_output_tokens`; hiçbiri yoksa 32000 token). Bağlantıyla ya da kimlikle
+gönderilen bir belge veya `previous_response_id`, boyutu istekte görünmediği için 1.000.000 girdi tokenı ayırır.
+Bir yönlendirme kuralı, dönüşüm veya model zinciri başka bir model gönderirse o modelin fiyatı ayrılır; tavana
+sığmayan zincir adımı atılmaz.
+Tavanlı anahtar yalnız ne
+tuttuğu yanıttan okunan çağrılarda çalışır: messages, `count_tokens`, chat completions, `background` olmayan
+responses ve model listesi.
+
+Sanal anahtarlar API anahtarlı ve yerel sağlayıcılarla çalışır (`keyflip provider use <ad>`). Proxy böyle
+bir isteği ya da OpenAI biçimli bir isteği asla Claude abonelik girişinden göndermez.
+
+#### OpenAI biçimli istemciler ve sağlayıcılar (`proxy.translate`)
+
+Varsayılan kapalı. `keyflip config set proxy.translate true` iki protokolü proxy'de buluşturur:
+
+- OpenAI `POST /v1/chat/completions` ya da `/v1/responses` konuşan bir istemci Anthropic biçimli bir
+  sağlayıcıyı kullanabilir,
+- Claude Code, OpenAI biçimli bir sağlayıcıyı kullanabilir: hazır bir tanım (`ollama`, `openai`, `gemini`, ...)
+  ya da `keyflip provider add <ad> --base-url <url> --compat openai` ile kaydedilen bir uç. Proxy'yi `--wire`
+  ile başlat.
+
+Metin, görsel, araç çağrısı ve akış iki yönde de çevrilir. Yalnız yanıtı ayarlayan alanlar (`seed`,
+cezalar, düşünme eforu) atlanır ve `x-keyflip-dropped` başlığında yazılır; karşı tarafın yapamayacağı bir şey
+isteyen istek (`previous_response_id`, `n` > 1, yerleşik araçlar, ses) nedenini söyleyen bir `400` alır.
+Korkuluk, yönlendirme kuralları ve sanal anahtarlar aynen geçerlidir. Yalnız API anahtarlı ve yerel
+sağlayıcılar kullanılır: Claude abonelik girişi üzerinden böyle bir istek reddedilir.
+
+#### Yanıt önbelleği (`proxy.cache`)
+
+Varsayılan kapalı. `keyflip config set proxy.cache true` tekrar eden bir isteği yeniden ödemek yerine diskten
+yanıtlar (yalnız API anahtarlı ve yerel sağlayıcılar):
+
+- Yalnız aynı istek eşleşir. Anahtar sırası, satır sonları, baştaki ve sondaki boşluklar ve `stream` sayılmaz;
+  diğer her karakter sayılır. Benzerlik eşleştirmesi yoktur: hangi farkın önemli olduğunu önbellek bilemez.
+- Kişisel veri ya da sır içeren yanıt asla saklanmaz; istem yazılmaz, yalnız özeti (hash) tutulur.
+  Sağlayıcılar ve sanal anahtarlar kayıt paylaşmaz.
+- `proxy.cacheTtlSeconds` (24 saat) ve `proxy.cacheMaxMegabytes` (50) yaşı ve boyutu sınırlar;
+  `keyflip cache purge` boşaltır. İstemci `Cache-Control: no-cache` ile atlar.
+- `keyflip cache status` ne kazandırdığını gösterir: istek, token, liste fiyatıyla USD ve `proxy.usdTryRate`
+  ayarlıysa TRY. Yerel sunucudaki isabet token kazandırır, para saymaz.
+
 #### Bildirimsel yönlendirme (`proxy-routes.json`)
 
 Yukarıdakilerin hepsi varsayılandır. **İstek bazında** karar vermek için
@@ -1544,7 +1645,9 @@ hesaba o hesapta yeniden gerçek yer açılınca (geri dönüş tabanı) döner;
 artık daha geç sıfırlanıyorsa dönmez. Erken geçiş bu tabanın altında yeri olan hesabı almaz; ölü kayıtlı giriş
 (süresi dolmuş, yenilemesi reddedilmiş) hiçbir zaman hedef olmaz. `keyflip autoswitch plan
 [--assume ad=yüzde[@ISO]] [--json]` (MCP `keyflip_autoswitch_plan`) servisin şimdi ne karar vereceğini ve
-eşik geçişinin hangi hesaba gideceğini salt okunur gösterir.
+eşik geçişinin hangi hesaba gideceğini salt okunur gösterir. `autoswitch.warmCacheWaitSeconds 120` (varsayılan 0 =
+kapalı), sıcak prompt önbelleğinde çalışan turun CLI hesabı değişmeden bitmesini bekler; %100'deki hesap hiç
+beklemez. Bekleme her turda denetlenir, yani bu süreden sonraki ilk turda biter.
 
 ### Tek MCP sunucu kaydı, her ajan
 
@@ -1552,18 +1655,19 @@ eşik geçişinin hangi hesaba gideceğini salt okunur gösterir.
 onu **bu makinede keyflip'in yazabildiği her ajan yapılandırmasına** ekler — Claude Code
 (`~/.claude.json`), Claude Desktop (`claude_desktop_config.json`), Cursor
 (`~/.cursor/mcp.json`), Kiro (`~/.kiro/settings/mcp.json`), Gemini CLI
-(`~/.gemini/settings.json`), Devin Desktop/Windsurf (`mcp_config.json`) ve opencode
-(`opencode.json`, `mcp` altında, kendi `{type:'local', command:[argv], environment}`
-şekliyle). Disable yalnızca adı verilen kaydı siler; `--code` / `--desktop` /
-`--surface <id>` yazımı daraltır, hiç bayrak vermemek hepsini birden yazar.
+(`~/.gemini/settings.json`), Devin Desktop/Windsurf (`mcp_config.json`), opencode
+(`opencode.json` ya da `opencode.jsonc`, `mcp` altında, kendi `{type:'local', command:[argv],
+environment}` şekliyle) ve Codex (`config.toml` içinde `[mcp_servers.<ad>]`). Disable yalnızca adı
+verilen kaydı siler; `--code` / `--desktop` / `--surface <id>` yazımı daraltır, hiç bayrak vermemek
+hepsini birden yazar. opencode ve Codex dosyalarında kaydın dışındaki her şey, yorumlar dahil, bayt
+bayt aynı kalır.
 
 İki kural diğer araçların yapılandırmasını korur. **Var olup çözülemeyen** bir yapılandırma
 yazımı baştan durdurur, `{}` ile değiştirilmez. Yapılandırma **yalnızca** ajan kuruluysa ve
 yol tek anlamlıysa oluşturulur: Windsurf'ün dosyası Devin adı değişiminde taşındı (üç olası
-konum) ve opencode `opencode.jsonc` dosyasını yorumlarla birlikte dağıtır — bu ikisi sadece
-tam JSON dosyası zaten varsa düzenlenir. `keyflip mcpreg surfaces` her hedefi, yolunu, o an
-taşıdığı sunucuları ve atlanma gerekçesini yazar; keyflip'in güvenle yazamadığı ajanlar
-**gerekçesiyle** listelenir: Codex sunucuları TOML'de (`[mcp_servers]`) tutar, Continue
+konum), opencode'un iki dosya adı var; bunlar yalnızca dosya zaten varsa düzenlenir.
+`keyflip mcpreg surfaces` her hedefi, yolunu, o an taşıdığı sunucuları ve atlanma gerekçesini
+yazar; keyflip'in güvenle yazamadığı ajanlar **gerekçesiyle** listelenir: Continue
 `experimental.mcpServers` altında dizi kullanır, Copilot'ın dosyası depo kapsamlıdır.
 
 Salt-okuma sunucuları tüm yüzeylere yayarken yazma yetkili bir sunucuyu tek bir ajanla sınırlamak için kayıt sırasında `--surfaces <id[,id...]|all>` kullanın (`--surfaces all` önceki sınırı kaldırır; `mcpreg import` ve `--surfaces` verilmeyen yeniden eklemeler mevcut sınırı korur). Sınırlı bir girişi izin verilmeyen bir yüzeyde açıkça (`--surface <id>`) etkinleştirmeye çalışmak `3` çıkış koduyla reddedilir; yüzeysiz tüm yüzeyleri etkinleştirme ise liste dışı yüzeyleri atlar. `keyflip mcpreg list --json` ortam değişkeni değerlerini asla yazdırmadan makine okunur özet (`name`, komut temel adı, `surfaces`, `enabledOn`, `envNames`) üretir:
@@ -1580,6 +1684,36 @@ keyflip mcpreg enable my-server-write --surface claude-code
 # Makine okunur özet (ortam değişkeni değerleri gizlenir)
 keyflip mcpreg list --json
 ```
+
+Sunucu bir URL de olabilir; güncelleme, söylemediğiniz alanları (env, başlıklar, diğer alanlar) korur;
+Claude Code'un daha dar kapsamları da yazılabilir:
+
+```bash
+keyflip mcpreg add web --url https://mcp.example.com/mcp --headers-helper ./print-headers   # ya da --transport sse
+keyflip mcpreg add web --surfaces claude-code     # yalnızca izin listesini değiştirir
+keyflip mcpreg enable web --local                 # bu proje, bu kullanıcı (~/.claude.json)
+keyflip mcpreg enable web --project --dir ~/repo  # <repo>/.mcp.json: env değerleri ${AD} olur, değerin kendisi yazılmaz
+```
+
+`--project` ve Codex için MCP kümesi, URL'sinde ya da argümanlarında gizli değer olan sunucuyu reddeder
+(`https://kullanıcı:anahtar@…`, `?token=…`, `--api-key …`): oraya `${AD}` gibi bir ortam değişkeni başvurusu yazın
+ya da değeri env ile verin.
+
+#### Adlı MCP kümeleri: bir ajan, yalnızca bu sunucular
+
+```bash
+keyflip mcpreg set review keyflip web             # tanımla; ayrıca: set list | set show review | set remove review
+keyflip run --mcp review -- -p "…"                # şu anki girişle Claude; keyflip run <hesap> --mcp … da olur
+keyflip run --owner codex:nightly --mcp review -- codex exec "…"   # runner işi (--account ile de)
+keyflip run-job "…" --mcp review
+```
+
+Ajan yalnızca kümedeki sunucuları görür, kendi yapılandırması değişmez. Claude'a `--strict-mcp-config
+--mcp-config` ile geçici bir `0600` dosya verilir; iş bitince silinir (çökmeden sonra: `--mcp` ile yapılan
+sonraki çalıştırmada). Codex'e, diğer sunucularını da kapatan `-c mcp_servers.…` ayarları verilir; env
+değerleri ve başlıklar argümanda değil, ortamında gider. Gemini CLI yalnızca süzebilir, bu yüzden her sunucu
+orada zaten etkin olmalıdır. Kiro, Antigravity ve opencode'da böyle bir seçenek yok: çalıştırma bu gerekçeyle
+reddedilir, küme olmadan asla başlatılmaz.
 
 ### Agent'lar için: MCP sunucusu ve skill
 
@@ -1629,7 +1763,7 @@ agent'lara (Cursor, Kiro, Codex, Qoder, …) dağıtır; `keyflip skill agents`
 hedefleri listeler.
 
 ```bash
-keyflip panel [--open]         # yerel web paneli: hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
+keyflip panel [--open]         # yerel web paneli: temel sayılar, hesaplar+kotalar, etkinlik takvimi, memory takımyıldızı, oturumlar
 keyflip panel --export <f> [--anon]   # paylaşıma-güvenli STATİK snapshot yaz (oturum içeriği yok, sır yok)
 keyflip menubar [--install]   # menü-çubuğu/tepsi eklentisi — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: hesap+kota tek bakışta, tıkla-geç
 keyflip statusline install    # aktif hesap + kotayı Claude Code promptunda göster
@@ -1698,6 +1832,7 @@ keyflip run list --running              # sahip, araç, etiket, pid, grup, başl
 keyflip run status|logs|wait|stop <id>  # stop yalnız işin kayıtlı süreç grubuna sinyal yollar
 keyflip run critical enter|leave        # işin içinden ($KEYFLIP_JOB_ID): "şimdi kesme"
 keyflip run orphans-at-risk --tool claude-desktop   # salt okunur: o uygulama kapanırsa ne ölür
+keyflip run service --check             # runner hizmette mi? değilse çıkış kodu 1
 keyflip state --json                    # şu an ne oluyor (hesaplar, işler, kritik, bekleyen geçiş)
 keyflip ledger query --since 2h --kind switch
 ```
@@ -1731,6 +1866,31 @@ keyflip ledger query --since 2h --kind switch
 - Claude Code eklentisi: bu depodaki `plugin/` yerel bir marketplace'tir
   (`/plugin marketplace add <checkout>/plugin`, ardından
   `/plugin install keyflip@keyflip-local`); MCP sunucusunu ve skill'i taşır.
+- `keyflip run service` runner'ın hizmette olup olmadığını söyler ve her zaman 0
+  ile çıkar. `--check` ile, hizmette runner yoksa ya da bu doğrulanamıyorsa 1
+  ile çıkar; bir betik ya da zamanlayıcı bununla denetleyebilir.
+
+**Bir iş kaybolunca (`job-lost`).** Başlayan runner, kendinden öncekinin işlerine
+bakar. Runner yokken biten ve çıkış durumu bırakmayan işler `lost` olarak
+kapatılır; hepsi için tek bir `job-lost` bildirimi gider: kaç iş oldukları ve ilk
+beşinin kimliği, sahibi, etiketi ve kaydının kapatıldığı an. Komut, dizin ya da günlük yolu
+taşımaz. `job-lost` varsayılan olarak açıktır; `keyflip notify set --events` ile
+kendi listenizi seçtiyseniz oraya ekleyin.
+
+**Bildirim kanalı olarak komut.** `keyflip notify`, webhook ve macOS banner'ının
+yanında, açık olan her olayda sizin bir programınızı çalıştırabilir:
+
+```bash
+keyflip notify set --command /usr/local/bin/my-hook --command-arg --tag --command-arg runner
+keyflip notify test                     # ayarlı her kanala bir deneme olayı yollar
+keyflip notify set --no-command         # kaldırır (`keyflip notify off` tüm kanalları temizler)
+```
+
+Program mutlak yol olmalıdır ve en çok yedi argüman alır. Kabuk kullanılmadan
+doğrudan başlatılır; argümanlardaki hiçbir şey genişletilmez. Standart girdisinden
+tek bir JSON nesnesi okur: `{"event": …, "payload": …, "at": …}`; sırra benzeyen
+alanlar çıkarılmıştır. Eşzamansız çalışır, yani runner bu sırada işlerine devam
+eder; 5 saniye sonra öldürülür.
 
 **Geçiş kapısı.** Bir uygulamayı kapatan her keyflip geçişi önce runner'a sorar:
 Claude Desktop (`keyflip <hesap> --only app`, masaüstü ajanı, `--restart`
@@ -1800,6 +1960,8 @@ keyflip run --account auto -- claude -p "say ok"        # hesabı hız modeli se
 keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p "…"  # haftalığı en erken yenilenen önce
 keyflip pace --cached --strategy use-it-or-lose-it --next 3   # sıradaki 3 işin alacağı hesaplar
 keyflip run --account auto --attach -- claude …   # seçilen hesapta BURADA çalıştır (stdio korunur; Agent SDK çağıranlar)
+keyflip pools --compute [--line]   # yalnız işlem gücü: Kaggle GPU/TPU saatleri, Colab birimleri, bu Mac'in GPU ve Neural Engine yükü, boşta duranlar
+keyflip config set pools.allocations '{"kiro": "kodlama"}'   # her hesap neye ayrıldı; `keyflip pools` satırında görünür (<kaynak>[:<hesap>])
 keyflip pools history [--weeks 4]   # hesap ve hafta başına: haftalık yenilenmede boşa yanan pay
 keyflip run --account work --model fable -- claude -p "…"  # adı verilen hesap (dinlenirken reddedilir)
 keyflip run --account auto --fallback keysmith-free -- claude -p "…"  # boş hesap yoksa sağlayıcı profili
@@ -1903,7 +2065,8 @@ Neden dış bir harness değil de keyflip'in kendi döngüsü: [docs/agent-harne
 
 `keyflip quota --all [--live] [--json]` kullanılan her sağlayıcıyı ve hesabı listeler: kayıtlı Claude
 hesapları, Codex, Gemini CLI, Antigravity, Kiro (her hesap ve API anahtarı), Qoder, Cursor, Copilot,
-opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo ve Console API kredileri. Her satırda
+opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo, DeepSeek (istek sayısı), Console API
+kredileri, keysmith harcama tavanları ve işlem gücü (Kaggle, Colab, bu Mac'in GPU'su). Her satırda
 kullanılan, kalan, birim, sıfırlanma zamanı, kaynak ve yaşı ile bir durum (ok, near, out, unknown) ya da
 okuma olmamasının tam nedeni vardır. keyflip'in kendi okuyucuları en iyi okudukları yerde kalır (birden
 çok Claude hesabı, Kiro, Antigravity havuzları, Console kredileri); geri kalanı için kuruluysa

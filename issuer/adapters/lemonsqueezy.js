@@ -22,6 +22,7 @@
 //                          secret, hex-encode it, and constant-time compare to the
 //                          header. (No timestamp component — unlike Stripe.)
 const crypto = require('crypto');
+const money = require('../money');
 
 function asBuffer(rawBody) {
   if (Buffer.isBuffer(rawBody)) return rawBody;
@@ -91,6 +92,29 @@ function extractProduct(attrs) {
   return null;
 }
 
+// The money part for the invoice ledger; amounts are whole cents. Only ORDER events move money here: a new
+// subscription sends subscription_created next to the order_created of its first payment, and counting both
+// would double it. `tax` is what Lemon Squeezy, the merchant of record, collects and pays itself.
+function moneyOf(name, attrs, orderId) {
+  const refund = name === 'order_refunded' || name === 'refund';
+  if (!refund && name !== 'order_created') return null;
+  const currency = money.currencyOf(attrs.currency);
+  // refunded_amount is the total refunded so far; an order that is refunded whole may leave it out
+  const refunded =
+    attrs.refunded_amount != null ? attrs.refunded_amount : attrs.status === 'refunded' ? attrs.total : null;
+  return {
+    kind: refund ? 'refund' : 'payment',
+    paymentId: orderId,
+    refundId: null,
+    amount: money.parseMinor(refund ? refunded : attrs.total, currency),
+    currency: currency,
+    tax: money.parseMinor(attrs.tax, currency),
+    cumulative: true,
+    signed: true,
+    at: refund ? attrs.refunded_at : attrs.created_at,
+  };
+}
+
 function parseEvent(rawBody /*, headers */) {
   let body;
   try {
@@ -104,9 +128,13 @@ function parseEvent(rawBody /*, headers */) {
   const data = body.data && typeof body.data === 'object' ? body.data : {};
   const attrs = data.attributes && typeof data.attributes === 'object' ? data.attributes : {};
 
-  const type = TYPE_MAP[meta.event_name] || 'other';
+  let type = TYPE_MAP[meta.event_name] || 'other';
+  // A new subscription is announced twice: order_created has the money, subscription_created names that order.
+  // The order is the sale. Minting here too would give out a second license, also when the order's is held.
+  if (meta.event_name === 'subscription_created' && attrs.order_id != null) type = 'other';
   return {
     type: type,
+    money: moneyOf(meta.event_name, attrs, data.id != null ? String(data.id) : null),
     email: attrs.user_email != null ? String(attrs.user_email) : null,
     product: extractProduct(attrs),
     orderId: data.id != null ? String(data.id) : null,

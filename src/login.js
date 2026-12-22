@@ -13,6 +13,9 @@ import * as _profiles from './profiles.js';
 import * as _core from './core.js';
 import * as _longtoken from './longtoken.js';
 import * as _dupcred from './dupcred.js';
+import * as _oauth from './oauth.js';
+import * as _claudesources from './claudesources.js';
+import * as _usage from './usage.js';
 import _os from 'os';
 import _readline from 'readline';
 
@@ -74,16 +77,19 @@ function parseAuthStatus(stdout) {
   }
 }
 
-// Best-effort removal of the hashed Keychain item Claude may have created.
+// Best-effort removal of the hashed Keychain item Claude may have created. Never throws; true when no such item is
+// left (deleted, never there, or not macOS), false when that is not known.
 function cleanIsolatedKeychain(dir, opts) {
   opts = opts || {};
-  if ((opts.platform || process.platform) !== 'darwin' || !opts.run) return;
+  if ((opts.platform || process.platform) !== 'darwin') return true;
+  if (!opts.run) return false;
   try {
-    opts.run('/usr/bin/security', ['delete-generic-password', '-s', isoKeychainService(dir)], undefined, {
+    const r = opts.run('/usr/bin/security', ['delete-generic-password', '-s', isoKeychainService(dir)], undefined, {
       timeoutMs: 8000,
     });
+    return !!r && (r.code === 0 || r.code === 44); // 44: no such item
   } catch (e) {
-    /* ignore */
+    return false;
   }
 }
 
@@ -97,11 +103,67 @@ function buildLoginArgs(opts) {
   return args;
 }
 
+const SIGN_IN_URL = 'https://claude.ai/login';
+
+// Whose login this must be: the e-mail asked for, else the one of the saved account that was named.
+// -> an e-mail, or null (a new account: whoever signs in).
+function expectedEmail(ctx, opts) {
+  const saved = (opts.name && _profiles.email(ctx.configDir, opts.name)) || '';
+  if (saved && opts.email && saved.toLowerCase() !== opts.email.toLowerCase()) {
+    const e = /** @type {any} */ (new Error("'" + opts.name + "' is saved for " + saved + ', not ' + opts.email));
+    e.code = 'name-taken';
+    throw e;
+  }
+  return saved || opts.email || null;
+}
+
+// The browser was signed in to another account. The way out is a private window: clearing claude.ai cookies (--fresh,
+// `browser logout`) signs every browser out and disconnects the Claude extension.
+function mismatchError(actual, want, opts) {
+  const named = opts.name && _profiles.isValidName(opts.name) ? opts.name : null;
+  const again =
+    'keyflip login' + (named ? ' ' + named : '') + (opts.email ? ' --email ' + opts.email : '') + ' --manual';
+  const e = /** @type {any} */ (
+    new Error('the browser is signed in as ' + actual + ', not ' + want + '; nothing was saved')
+  );
+  e.code = 'mismatch';
+  e.actual = actual;
+  e.expected = want;
+  e.url = SIGN_IN_URL;
+  e.help =
+    'Open the sign-in page in a private window and sign in as ' +
+    want +
+    ': ' +
+    SIGN_IN_URL +
+    '\nThen run `' +
+    again +
+    '`, open the URL it prints in that same private window (not the tab that opens by itself), and paste the code.';
+  return e;
+}
+
+// A new login was saved: what is stored about the old one (its refused renewal, its dead or duplicate mark, its last
+// failed usage read) is no longer true. Without this `keyflip list` and the quota rows still say "refresh failed" and
+// "login dead". Best effort: the login itself is saved already.
+function clearLoginFailure(ctx, name) {
+  try {
+    const st = _oauth.readRefreshState(ctx);
+    if (st[name]) {
+      delete st[name];
+      _oauth.writeRefreshState(ctx, st);
+    }
+  } catch (e) {
+    /* best effort */
+  }
+  _claudesources.forgetLoginFailure(ctx, name);
+  _usage.forgetFailedRead(ctx, name);
+}
+
 // Run the OFFICIAL `claude auth login` in an isolated CLAUDE_CONFIG_DIR and save
 // the minted token as a keyflip profile. Pure mechanics (no printing) so both the
 // CLI and the MCP server can use it. opts: { email, name, useConsole, sso, stdio }.
+// A name that is saved already means that account: a login of anyone else is refused, and nothing is written.
 // Returns { status:'captured'|'refreshed', name, email }. Throws Error with a
-// `.code` ('claude-missing'|'login-failed'|'no-cred'|'mismatch'|'name-taken').
+// `.code` ('claude-missing'|'login-failed'|'no-cred'|'mismatch'|'name-taken'|'unverified').
 function performLogin(ctx, opts) {
   opts = opts || {};
   const os = _os;
@@ -111,6 +173,8 @@ function performLogin(ctx, opts) {
   const profiles = _profiles;
   const core = _core;
 
+  // Also says before the browser opens when a name and an --email do not belong together.
+  const want = expectedEmail(ctx, opts);
   const isoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-login-'));
   const env = Object.assign({}, process.env, { CLAUDE_CONFIG_DIR: isoDir });
   try {
@@ -119,7 +183,7 @@ function performLogin(ctx, opts) {
     } catch (e) {
       /* best-effort */
     }
-    const args = buildLoginArgs(opts);
+    const args = buildLoginArgs(Object.assign({}, opts, { email: want }));
     const r = cp.spawnSync('claude', args, { stdio: opts.stdio || 'inherit', env: env });
     if (r.error) {
       const e = new Error(
@@ -152,7 +216,9 @@ function captureFromIso(ctx, isoDir, env, opts) {
   const exec = _exec;
   const profiles = _profiles;
   const core = _core;
-  const blob = readIsolatedCredential(isoDir, { platform: ctx.platform, run: exec.run });
+  const run = opts.run || exec.run;
+  const want = expectedEmail(ctx, opts);
+  const blob = readIsolatedCredential(isoDir, { platform: ctx.platform, run: run });
   if (!blob) {
     const e = new Error('login completed but the new credential could not be read from the isolated store');
     e.code = 'no-cred';
@@ -160,21 +226,23 @@ function captureFromIso(ctx, isoDir, env, opts) {
   }
   let em = null,
     org = null;
-  const st = parseAuthStatus(exec.run('claude', ['auth', 'status'], undefined, { timeoutMs: 8000, env: env }).stdout);
+  const st = parseAuthStatus(run('claude', ['auth', 'status'], undefined, { timeoutMs: 8000, env: env }).stdout);
   if (st) {
     em = st.email || null;
     org = st.orgId || null;
   }
-  if (opts.email && em && em.toLowerCase() !== opts.email.toLowerCase()) {
-    const e = new Error(
-      'signed in as ' + em + ', not ' + opts.email + ' — the browser was already logged into claude.com as ' + em,
+  if (want && em && em.toLowerCase() !== want.toLowerCase()) throw mismatchError(em, want, opts);
+  // Where an account is expected, only a login that is known to be that account is saved, under any name.
+  if (want && !em) {
+    const e = /** @type {any} */ (
+      new Error('could not check that the account that signed in is ' + want + '; nothing was saved')
     );
-    e.code = 'mismatch';
-    e.actual = em;
+    e.code = 'unverified';
     throw e;
   }
-  let existing = null;
-  if (em)
+  const named = opts.name && profiles.exists(ctx.configDir, opts.name) ? opts.name : null;
+  let existing = named && want ? named : null;
+  if (em && !existing)
     profiles.list(ctx.configDir).forEach(function (n) {
       if (!existing && (profiles.email(ctx.configDir, n) || '').toLowerCase() === em.toLowerCase()) existing = n;
     });
@@ -200,6 +268,7 @@ function captureFromIso(ctx, isoDir, env, opts) {
     savedAt: ctx.now(),
     viaLogin: true,
   });
+  clearLoginFailure(ctx, finalName);
   return { status: existing ? 'refreshed' : 'captured', name: finalName, email: em || null };
 }
 
@@ -226,6 +295,7 @@ function extractCode(line) {
 function performLoginManual(ctx, opts) {
   opts = opts || {};
   return new Promise(function (resolve, reject) {
+    const want = expectedEmail(ctx, opts); // throws (rejects) before the browser opens, as in performLogin
     const os = _os;
     const cp = _cp;
     const readline = _readline;
@@ -237,7 +307,7 @@ function performLoginManual(ctx, opts) {
     } catch (e) {
       /* best-effort */
     }
-    const args = buildLoginArgs(opts);
+    const args = buildLoginArgs(Object.assign({}, opts, { email: want }));
 
     let settled = false,
       rl = null;
@@ -425,7 +495,10 @@ async function performLongLived(ctx, opts) {
     }
   }
   const replacedProfile = !cur || longtoken.isDead(cur, now) || dupProfile;
-  if (replacedProfile) ctx.store.setProfile(name, res.blob);
+  if (replacedProfile) {
+    ctx.store.setProfile(name, res.blob);
+    clearLoginFailure(ctx, name);
+  }
   if (!meta) {
     const oa = {};
     if (res.org) oa.organizationUuid = res.org;
@@ -469,6 +542,8 @@ export {
   readIsolatedCredential,
   parseAuthStatus,
   cleanIsolatedKeychain,
+  SIGN_IN_URL,
+  clearLoginFailure,
   performLogin,
   performLoginManual,
   captureFromIso,

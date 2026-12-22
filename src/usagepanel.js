@@ -14,6 +14,8 @@
 //             default: its readers may refresh a login, and keyflip never writes credentials here.
 //   keysmith  the x-ratelimit headers keysmith records (~/.polyctl/keysmith/ratelimits.json) and the
 //             list of its sources (id, kind, disabled, whether a key is set — never the key).
+//   pools     what only `keyflip pools` reads (src/poolspanel.js): recorded readings, keysmith's spend caps and
+//             request counts, and the compute group.
 //
 // Every string in a row passes secretscan before it leaves this module.
 import fs from 'fs';
@@ -24,6 +26,7 @@ import * as _quotatable from './quotatable.js';
 import * as _provusage from './provusage.js';
 import * as _secretscan from './secretscan.js';
 import * as _config from './config.js';
+import * as _kirokeys from './kirokeys.js';
 import { atomicWrite } from './fsutil.js';
 
 const CACHE_FILE = 'codexbar-usage.json';
@@ -32,7 +35,7 @@ const SNAPSHOT_MAX_MS = 7 * 24 * 3600 * 1000;
 const NEAR_PCT = 80;
 const CODEXBAR_TIMEOUT_MS = 45000;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const UNITS = ['pct', 'credits', 'usd', 'requests', 'tokens'];
+const UNITS = ['pct', 'credits', 'usd', 'requests', 'tokens', 'hours'];
 const SOURCES = ['live', 'last-known', 'estimated', 'web', 'ui', 'manual', 'seed', 'codexbar', 'keysmith'];
 
 // Every provider of the work item, in panel order. `codexbar`: CodexBar's provider id. `keysmith`:
@@ -53,6 +56,7 @@ const PROVIDERS = [
   { id: 'mistral', label: 'Mistral', reader: 'keysmith', keysmith: /^mistral(?:-|$)/, codexbar: 'mistral' },
   { id: 'cloudflare', label: 'Cloudflare Workers AI', reader: 'keysmith', keysmith: /^cloudflare(?:-|$)/ },
   { id: 'kilo', label: 'Kilo', reader: 'keysmith', keysmith: /^kilo(?:-|$)/, codexbar: 'kilo' },
+  { id: 'deepseek', label: 'DeepSeek', reader: 'keysmith', keysmith: /^deepseek(?:-|$)/ },
   { id: 'api', label: 'Claude Console API credits', reader: 'keyflip' },
 ];
 
@@ -150,7 +154,8 @@ function panelRow(f, ctx) {
     ageSeconds: num(f.ageSeconds) === null ? null : Math.max(0, Math.round(f.ageSeconds)),
   };
   if (used === null) row.reason = String(f.reason || 'no reading');
-  row.state = stateOf(row);
+  if (f.note) row.note = String(f.note);
+  row.state = f.state || stateOf(row);
   return guardRow(row, ctx);
 }
 
@@ -590,9 +595,11 @@ function kiroLists(ctx, deps) {
     out.accounts = (k ? k.listAccounts(ctx) : []).map(function (a) {
       return a.name;
     });
-    out.keys = (deps._kiroapikey ? deps._kiroapikey.listKeys(ctx, { noLength: true }) : []).map(function (x) {
-      return { account: x.account, present: !!x.present };
-    });
+    out.keys = (deps._kiroapikey ? deps._kiroapikey.listKeys(ctx, { noLength: true, run: ctx.run }) : []).map(
+      function (x) {
+        return { account: x.account, present: !!x.present };
+      },
+    );
   } catch {
     /* lists stay empty */
   }
@@ -619,6 +626,27 @@ async function collect(ctx, deps) {
     quota = [];
     deps.quotaError = String((e && e.message) || e);
   }
+  let extra = [];
+  let countRow = null; // set when keysmith's request log could be read
+  try {
+    const pp = await import('./poolspanel.js');
+    const got = await pp.read(ctx, deps);
+    extra = got.rows;
+    if (got.countsRead) countRow = pp.countRow;
+  } catch (e) {
+    extra = [{ provider: 'pools', reason: 'keyflip pools readers failed: ' + String((e && e.message) || e) }];
+  }
+  const takeExtra = function (match) {
+    const mine = extra.filter(match);
+    extra = extra.filter((r) => mine.indexOf(r) === -1);
+    return mine;
+  };
+  // A Console account with a recorded reading, or the "no account is set up" row beside one, needs no second row.
+  const consoleAccounts = extra.filter((r) => r.provider === 'api').map((r) => r.account);
+  if (consoleAccounts.length)
+    quota = quota.filter(
+      (q) => q.tool !== 'api' || q.used !== null || (q.account !== '-' && consoleAccounts.indexOf(q.account) === -1),
+    );
   const cb = codexbarState(ctx, deps);
   const cbOn = enabledCodexbar(ctx, deps);
   const ks = keysmithSources(ctx, deps);
@@ -690,11 +718,16 @@ async function collect(ctx, deps) {
         );
       });
       kiro.keys.forEach(function (k) {
+        const rec = takeExtra((r) => r.provider === 'kiro' && r.account === k.account);
+        if (rec.length)
+          return rec.forEach((r) =>
+            rows.push(panelRow(Object.assign({}, r, { account: 'api-key:' + k.account }), ctx)),
+          );
         reasonRow(
           p,
           'api-key:' + k.account,
           k.present
-            ? 'keyflip has no usage reader for Kiro API keys'
+            ? _kirokeys.NOT_READ.replace('<name>', k.account)
             : 'no key: the Keychain item of this Kiro API key is missing',
         );
       });
@@ -707,6 +740,11 @@ async function collect(ctx, deps) {
       });
       let got = 0;
       const c = cbRows(p);
+      const counted = takeExtra((r) => r.provider === p.id);
+      counted.forEach(function (r) {
+        rows.push(panelRow(r, ctx));
+        got++;
+      });
       mine.forEach(function (s) {
         const lim = keysmithLimitRows(ctx, p.id, s, nowMs);
         if (lim) {
@@ -714,6 +752,12 @@ async function collect(ctx, deps) {
             rows.push(r);
           });
           got += lim.length;
+          return;
+        }
+        if (counted.some((r) => r.account === s.id)) return; // its request count is its reading
+        if (p.id === 'deepseek' && s.hasKey && countRow) {
+          rows.push(panelRow(countRow(s.id, 0, 0, 0), ctx));
+          got++;
           return;
         }
         reasonRow(
@@ -765,13 +809,15 @@ async function collect(ctx, deps) {
     own.forEach(function (q) {
       rows.push(fromQuota(q, p.id, ctx));
     });
+    const more = takeExtra((r) => r.provider === p.id);
+    more.forEach((r) => rows.push(panelRow(r, ctx)));
     if (!ownRead.length) {
       const c = cbRows(p);
       c.rows.forEach(function (r) {
         rows.push(r);
       });
     }
-    if (!own.length)
+    if (!own.length && !more.length)
       reasonRow(p, 'default', _quotatable.explainMissing(ctx, p.id, deps) || 'no reader for this provider');
   });
 
@@ -780,6 +826,7 @@ async function collect(ctx, deps) {
     if (used.has(i)) return;
     rows.push(fromQuota(q, q.tool === 'evren' || q.tool === 'keysmith-limits' ? 'keysmith' : q.tool, ctx));
   });
+  extra.forEach((r) => rows.push(panelRow(r, ctx)));
   if (deps.quotaError) reasonRow({ id: 'keyflip' }, 'default', 'keyflip readers failed: ' + deps.quotaError);
 
   // A live read is kept (rows only) so a cached read still shows what only a live reader sees (agy's
@@ -968,6 +1015,7 @@ function renderText(panel) {
     if (r.used !== null && r.resetsAt) parts.push('resets in ' + fmtUntil(r.resetsAt, nowMs));
     parts.push(r.source + (r.ageSeconds !== null ? ' ' + fmtAge(r.ageSeconds) + ' ago' : ''));
     if (r.used === null) parts.push(r.reason);
+    if (r.note) parts.push('- ' + r.note);
     lines.push(parts.join('  '));
   });
   lines.push('codexbar: ' + (panel.codexbar.installed ? 'installed' : 'not installed'));

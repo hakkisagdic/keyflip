@@ -23,6 +23,7 @@ import * as _win from './wincrypt.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _ledger from './ledger.js';
 import * as _log from './log.js';
+import { hasKeychainConsent } from './keychainconsent.js';
 
 const KEYS = ['oauth:tokenCache', 'oauth:tokenCacheV2'];
 
@@ -124,6 +125,13 @@ function decryptBlob(b64, password) {
     return null;
   }
 }
+// May this call learn which account the app is on without asking the person at the Mac? A background pass has
+// no consent to open the Keychain window, so there the answer is no and nothing it does can be checked.
+function canReadSafeStorage(ctx) {
+  if (ctx && Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword') && ctx.safeStoragePassword) return true;
+  if (process.env.KEYFLIP_SAFE_STORAGE_PW) return true;
+  return hasKeychainConsent(ctx);
+}
 function getSafeStoragePassword(ctx) {
   // An explicitly-set property (even null) is authoritative — lets tests inject a
   // locked/denied keychain without shelling out to the real `security`/`secret-tool` binary.
@@ -140,8 +148,18 @@ function getSafeStoragePassword(ctx) {
     const r = run('secret-tool', ['lookup', 'application', 'Claude']);
     return r.code === 0 && r.stdout ? r.stdout.replace(/\r?\n$/, '') : null;
   }
-  const r = run('/usr/bin/security', ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w']);
-  return r.code === 0 ? r.stdout.replace(/\r?\n$/, '') : null;
+  if (!(ctx && ctx.allowKeychainPrompt === true) && process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1') {
+    return null;
+  }
+  // One consented operation may read the login more than once: ctx.safeStorageMemo keeps the key in memory for
+  // it, so the person answers one dialog. ctx.run is the usual runner seam, never consent.
+  const memo = (ctx && ctx.safeStorageMemo) || {};
+  if (memo.key) return memo.key;
+  const exec = (ctx && ctx.run) || run;
+  const r = exec('/usr/bin/security', ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w']);
+  if (!r || r.code !== 0) return null;
+  memo.key = String(r.stdout || '').replace(/\r?\n$/, '');
+  return memo.key;
 }
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
@@ -631,16 +649,93 @@ function sameCapture(snapPath, snapText, cookieDest, staged) {
   }
 }
 
+function nextBackupSeq(dir, stem, ext) {
+  let maxSeq = -1;
+  try {
+    const names = fs.readdirSync(dir);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (name === stem + ext) {
+        if (maxSeq < 0) maxSeq = 0;
+        continue;
+      }
+      if (name.indexOf(stem + '.') === 0 && (!ext || name.endsWith(ext))) {
+        const mid = ext ? name.slice(stem.length + 1, name.length - ext.length) : name.slice(stem.length + 1);
+        if (/^\d+$/.test(mid)) {
+          const seq = Number(mid);
+          if (seq > maxSeq) maxSeq = seq;
+        }
+      }
+    }
+  } catch {
+    /* ignore: exclusive open below still guarantees uniqueness */
+  }
+  return maxSeq + 1;
+}
+
+function copyBackupExclusive(src, dir, stem, ext) {
+  fs.mkdirSync(dir, { recursive: true });
+  const data = fs.readFileSync(src);
+  for (let n = nextBackupSeq(dir, stem, ext); ; n++) {
+    const name = n === 0 ? stem + ext : stem + '.' + n + ext;
+    const dest = path.join(dir, name);
+    let fd;
+    try {
+      fd = fs.openSync(dest, 'wx', 0o600);
+    } catch (e) {
+      if (e && e.code === 'EEXIST') continue;
+      throw e;
+    }
+    try {
+      fs.writeFileSync(fd, data);
+    } catch (e) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+      try {
+        fs.unlinkSync(dest);
+      } catch {
+        /* ignore */
+      }
+      throw e;
+    }
+    fs.closeSync(fd);
+    return dest;
+  }
+}
+
+function backupSortKey(name, prefix, ext) {
+  let body = name.slice(prefix.length);
+  if (ext && body.endsWith(ext)) body = body.slice(0, -ext.length);
+  const m = /^(.*?)\.(\d+)$/.exec(body);
+  return m ? { stem: m[1], seq: Number(m[2]) } : { stem: body, seq: 0 };
+}
+
+function compareBackupEntries(prefix, ext) {
+  return function (a, b) {
+    const ka = backupSortKey(a, prefix, ext);
+    const kb = backupSortKey(b, prefix, ext);
+    if (ka.stem !== kb.stem) return ka.stem < kb.stem ? -1 : 1;
+    if (ka.seq !== kb.seq) return ka.seq - kb.seq;
+    return a < b ? -1 : a > b ? 1 : 0;
+  };
+}
+
 function pruneConfigBackups(ctx, keep) {
   try {
     const bdir = path.join(ctx.configDir, 'backups');
-    ['config-', 'cookies-'].forEach(function (prefix) {
+    [
+      { prefix: 'config-', ext: '.json' },
+      { prefix: 'cookies-', ext: '' },
+    ].forEach(function (kind) {
       const entries = fs
         .readdirSync(bdir)
         .filter(function (n) {
-          return n.indexOf(prefix) === 0;
+          return n.indexOf(kind.prefix) === 0;
         })
-        .sort();
+        .sort(compareBackupEntries(kind.prefix, kind.ext));
       for (let i = 0; i < entries.length - keep; i++) fs.rmSync(path.join(bdir, entries[i]), { force: true });
     });
   } catch (e) {
@@ -679,9 +774,8 @@ function applyFromProfile(ctx, name, opts) {
   // Back up config.json once (keep the last few).
   try {
     const ts = String(ctx.now()).replace(/[:.]/g, '-');
-    const backup = path.join(ctx.configDir, 'backups', 'config-' + ts + '.json');
-    fs.mkdirSync(path.dirname(backup), { recursive: true });
-    fs.copyFileSync(cp, backup);
+    const bdir = path.join(ctx.configDir, 'backups');
+    copyBackupExclusive(cp, bdir, 'config-' + ts, '.json');
     pruneConfigBackups(ctx, 5);
   } catch (e) {
     /* non-fatal */
@@ -750,9 +844,8 @@ function signOutApp(ctx) {
   try {
     const ts = String(ctx.now()).replace(/[:.]/g, '-');
     const bdir = path.join(ctx.configDir, 'backups');
-    fs.mkdirSync(bdir, { recursive: true });
-    fs.copyFileSync(cp, path.join(bdir, 'config-' + ts + '.json'));
-    if (hasCookies) fs.copyFileSync(ck, path.join(bdir, 'cookies-' + ts));
+    copyBackupExclusive(cp, bdir, 'config-' + ts, '.json');
+    if (hasCookies) copyBackupExclusive(ck, bdir, 'cookies-' + ts, '');
     pruneConfigBackups(ctx, 5);
   } catch (e) {
     /* non-fatal */
@@ -820,13 +913,49 @@ function profileForOrg(ctx, org, email) {
   return null;
 }
 
-// Which saved profile is the desktop app CURRENTLY signed into? Identified by the
-// org uuid inside its (rotating) token — stable per account, unlike token/cookie
-// values. Returns the profile name, or null. (Decrypts the token cache; may prompt
+// The saved profile a login that was read from the app belongs to (det: detectAppAccount without a reason).
+// Among the profiles of its organization the account id in its token decides, then the e-mail in its token. An
+// e-mail found in the app's records is only asked when no profile there has an account id: session sharing copies
+// those records between accounts.
+// '' = a login that is not saved, null = several could be meant.
+function ownerOfLogin(ctx, det) {
+  const ids = Array.isArray(det.tokenUuids) ? det.tokenUuids : [];
+  const inOrg = [];
+  profiles.list(ctx.configDir).forEach(function (n) {
+    const m = profiles.read(ctx.configDir, n);
+    const oa = (m && m.oauthAccount) || {};
+    if (det.org && oa.organizationUuid === det.org)
+      inOrg.push({ name: n, id: oa.accountUuid || '', email: m.email || '' });
+  });
+  const same = inOrg.find(function (p) {
+    return p.id && ids.indexOf(p.id) !== -1;
+  });
+  if (same) return same.name;
+  const noIds = inOrg.every(function (p) {
+    return !p.id;
+  });
+  const email = det.emailSource === 'token' || (noIds && inOrg.length > 1) ? det.email : null;
+  // What the token says rules out the profiles that say otherwise.
+  const left = inOrg.filter(function (p) {
+    if (p.id && det.accountSource === 'token') return false;
+    return !(email && p.email && !sameAccountEmail(p.email, email));
+  });
+  const byEmail = left.filter(function (p) {
+    return email && sameAccountEmail(p.email, email);
+  });
+  if (byEmail.length === 1) return byEmail[0].name;
+  if (!left.length) return '';
+  return left.length === 1 && inOrg.length === 1 ? left[0].name : null;
+}
+
+// Which saved profile is the desktop app CURRENTLY signed into? A login that was read says whose it
+// is (ownerOfLogin); one that was not is matched by the org of the app's list only. Never by token or
+// cookie values, which rotate. Returns the profile name, or null. (Decrypts the token cache; may prompt
 // the Keychain once — so call sparingly, not on every render.)
 function activeProfileName(ctx) {
   const det = detectAppAccount(ctx);
   if (!det || !det.org) return null;
+  if (!det.reason) return ownerOfLogin(ctx, det) || null;
   const names = profiles.list(ctx.configDir);
   for (let i = 0; i < names.length; i++) {
     const m = profiles.read(ctx.configDir, names[i]);
@@ -868,14 +997,17 @@ function readLiveTokenCache(ctx) {
 export {
   sameAccountEmail,
   profileForOrg,
+  ownerOfLogin,
   snapshotToProfile,
   applyFromProfile,
   signOutApp,
+  pruneConfigBackups,
   activeProfileName,
   readLiveTokenCache,
   hasProfile,
   detectActiveOrg,
   detectAppAccount,
+  canReadSafeStorage,
   cookiesLookLoggedIn,
   jarHasSession,
   liveAppSession,

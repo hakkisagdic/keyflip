@@ -195,3 +195,19 @@ test('agy reader: the credits call leaves time for the usage answer, or is not m
   ]);
   assert.deepStrictEqual(await asked(() => 400), [['/usage', 360]]);
 });
+
+test('FAB-3513: readUsage marks a refusal only when agy itself turned the login away', async function () {
+  const refused = async (res) =>
+    (await agyusage.readUsage(null, { runner: async () => res, writeMeta: false })).refused === true;
+  const out = (code, stderr, more) => Object.assign({ code: code, stdout: '', stderr: stderr }, more);
+  assert.strictEqual(await refused(out(1, 'You are not logged in')), true);
+  assert.strictEqual(await refused(out(1, 'authentication timed out')), true);
+  assert.strictEqual(await refused(out(1, 'err')), true);
+  assert.strictEqual(await refused(out(0, '', { stdout: '{"status":"ERROR","error":"invalid_grant"}' })), true);
+  assert.strictEqual(await refused(out(0, '', { stdout: '{"status":"ERROR","error":"try later"}' })), false);
+  assert.strictEqual(await refused(out(0, '', { stdout: 'Please wait' })), false);
+  assert.strictEqual(await refused(out(1, 'not logged in', { timedOut: true })), false);
+  assert.strictEqual(await refused(out(1, '', { error: new Error('ENOENT') })), false);
+  assert.strictEqual(await refused(out(1, 'HTTP 503 service unavailable')), false);
+  assert.strictEqual(await refused(out(127, 'agy: command not found')), false);
+});

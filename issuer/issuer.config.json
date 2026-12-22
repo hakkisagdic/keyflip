@@ -3,6 +3,7 @@
     "THE PRODUCT IDS BELOW ARE PLACEHOLDERS — replace each key that starts with REPLACE_ with the real product/price id your payment provider sends in its webhook, then delete this $comment block.",
     "Id shapes: stripe -> price_1QZ... | lemonsqueezy -> ls_variant_... | iyzico -> your product code | paytr -> your product code.",
     "Until a slot is filled, a purchase carrying that id is REFUSED (the issuer mints nothing) and the issuer prints a 'not ready' warning at startup — it never grants a tier for a placeholder.",
+    "plans: priceMinor is the price in kuruş or cents (125000 = 1250.00), VAT included for a domestic plan. null = not decided: the product is not sold. domesticVatRateBp is the VAT rate in basis points (2000 = 20 %). onPriceDiffers: hold-lower (default), hold or issue, when a buyer did not pay the plan's price. Set prices and tax with your accountant (see issuer/README.md, Invoices).",
     "This file holds NO secrets: only ids, tiers and routing. Webhook secrets live in environment variables (see issuer/README.md)."
   ],
   "activeProviders": ["iyzico", "paytr", "lemonsqueezy", "stripe"],
@@ -11,18 +12,30 @@
     "default": "lemonsqueezy"
   },
   "products": {
-    "REPLACE_lemonsqueezy_pro_monthly": { "tier": "pro", "months": 1 },
-    "REPLACE_lemonsqueezy_pro_yearly": { "tier": "pro", "months": 12 },
-    "REPLACE_lemonsqueezy_team_yearly": { "tier": "team", "months": 12 },
-    "REPLACE_stripe_pro_monthly": { "tier": "pro", "months": 1 },
-    "REPLACE_stripe_pro_yearly": { "tier": "pro", "months": 12 },
-    "REPLACE_stripe_team_yearly": { "tier": "team", "months": 12 },
-    "REPLACE_iyzico_pro_monthly": { "tier": "pro", "months": 1 },
-    "REPLACE_iyzico_pro_yearly": { "tier": "pro", "months": 12 },
-    "REPLACE_iyzico_team_yearly": { "tier": "team", "months": 12 },
-    "REPLACE_paytr_pro_monthly": { "tier": "pro", "months": 1 },
-    "REPLACE_paytr_pro_yearly": { "tier": "pro", "months": 12 },
-    "REPLACE_paytr_team_yearly": { "tier": "team", "months": 12 }
+    "REPLACE_lemonsqueezy_pro_monthly": { "tier": "pro", "months": 1, "plan": "pro-monthly-usd-mor" },
+    "REPLACE_lemonsqueezy_pro_yearly": { "tier": "pro", "months": 12, "plan": "pro-yearly-usd-mor" },
+    "REPLACE_lemonsqueezy_team_yearly": { "tier": "team", "months": 12, "plan": "team-yearly-usd-mor" },
+    "REPLACE_stripe_pro_monthly": { "tier": "pro", "months": 1, "plan": "pro-monthly-usd" },
+    "REPLACE_stripe_pro_yearly": { "tier": "pro", "months": 12, "plan": "pro-yearly-usd" },
+    "REPLACE_stripe_team_yearly": { "tier": "team", "months": 12, "plan": "team-yearly-usd" },
+    "REPLACE_iyzico_pro_monthly": { "tier": "pro", "months": 1, "plan": "pro-monthly-try" },
+    "REPLACE_iyzico_pro_yearly": { "tier": "pro", "months": 12, "plan": "pro-yearly-try" },
+    "REPLACE_iyzico_team_yearly": { "tier": "team", "months": 12, "plan": "team-yearly-try" },
+    "REPLACE_paytr_pro_monthly": { "tier": "pro", "months": 1, "plan": "pro-monthly-try" },
+    "REPLACE_paytr_pro_yearly": { "tier": "pro", "months": 12, "plan": "pro-yearly-try" },
+    "REPLACE_paytr_team_yearly": { "tier": "team", "months": 12, "plan": "team-yearly-try" }
+  },
+  "billing": { "domesticVatRateBp": null, "onPriceDiffers": "hold-lower" },
+  "plans": {
+    "pro-monthly-try": { "tier": "pro", "months": 1, "currency": "TRY", "priceMinor": null, "tax": "domestic" },
+    "pro-yearly-try": { "tier": "pro", "months": 12, "currency": "TRY", "priceMinor": null, "tax": "domestic" },
+    "team-yearly-try": { "tier": "team", "months": 12, "currency": "TRY", "priceMinor": null, "tax": "domestic" },
+    "pro-monthly-usd-mor": { "tier": "pro", "months": 1, "currency": "USD", "priceMinor": null, "tax": "mor" },
+    "pro-yearly-usd-mor": { "tier": "pro", "months": 12, "currency": "USD", "priceMinor": null, "tax": "mor" },
+    "team-yearly-usd-mor": { "tier": "team", "months": 12, "currency": "USD", "priceMinor": null, "tax": "mor" },
+    "pro-monthly-usd": { "tier": "pro", "months": 1, "currency": "USD", "priceMinor": null, "tax": "export" },
+    "pro-yearly-usd": { "tier": "pro", "months": 12, "currency": "USD", "priceMinor": null, "tax": "export" },
+    "team-yearly-usd": { "tier": "team", "months": 12, "currency": "USD", "priceMinor": null, "tax": "export" }
   },
   "licenseTtlDaysDefault": 400
 }

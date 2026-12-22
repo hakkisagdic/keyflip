@@ -37,7 +37,10 @@ function accountOf(ctx, deps) {
   if (!ctx || !ctx.appDataDir) return null;
   try {
     const det = _appauth.detectAppAccount(ctx);
-    return det && det.org ? _sessionage.profileForOrg(ctx.configDir, det.org) || null : null;
+    if (!det || !det.org) return null;
+    // A login that was read says whose it is; otherwise the organization of the app's list is the best hint.
+    if (!det.reason) return _appauth.ownerOfLogin(ctx, det) || null;
+    return _sessionage.profileForOrg(ctx.configDir, det.org) || null;
   } catch {
     return null;
   }

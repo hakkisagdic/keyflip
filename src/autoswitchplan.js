@@ -20,6 +20,7 @@ import * as _failover from './failover.js';
 import * as _svc from './autoswitchservice.js';
 import * as _accountdir from './accountdir.js';
 import * as _dupcred from './dupcred.js';
+import * as _warmcache from './warmcache.js';
 
 function cfg(ctx, key, dflt) {
   try {
@@ -350,6 +351,21 @@ async function plan(ctx, opts) {
     primary: st && st.primary ? st.primary : null,
     accounts: accounts,
   });
+  // The move the tick would hold back until a turn on a warm prompt cache ends (asked, never recorded).
+  if (active && ['return', 'early', 'switch'].indexOf(decision.action) !== -1) {
+    const act = accounts.find(function (a) {
+      return a.active;
+    });
+    const w = _warmcache.hold(ctx, {
+      account: active.name,
+      activeAccount: active.name,
+      headroom: act ? act.headroom : null,
+      nowMs: nowMs,
+      warmCacheWaitSeconds: opts.warmCacheWaitSeconds,
+      peek: true,
+    });
+    if (w) decision.waitsForTurn = { reason: w.reason, until: new Date(w.until).toISOString() };
+  }
   let service = null;
   if (opts.service !== false) {
     try {

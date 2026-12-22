@@ -140,6 +140,7 @@ keyflip onboard [--manual] [--sso] [--console]   # full first-run: sign in per a
                               #   at it, sync chats, ask for the next ("p" = API-key provider; --sso = enterprise)
 keyflip setup                 # lighter: log in in Claude, keyflip auto-detects & captures
 keyflip login [name] [--email x] [--sso] [--console]   # official browser flow, isolated + captured (--sso = enterprise)
+                              #   a saved name accepts only its own account: anyone else is refused, nothing is written
 keyflip login <name> --long-lived   # one browser click for a ONE-YEAR CLI token (inference-only);
                               #   switches use it when the account's normal login is dead for good
 keyflip add [name] [--app] [--dry-run]   # save the logged-in account(s) — CLI + desktop app (--dry-run = plan only)
@@ -173,8 +174,13 @@ keyflip usage --history       # per-account usage trend + failover events
 keyflip usage --providers     # usage/limits across OTHER AI tools on this machine (Codex/Gemini/Cursor/Copilot/OpenRouter + Claude, and EVREN and other OpenAI-compatible sources from the x-ratelimit-* headers keysmith records) — the CodexBar-style monitor
 keyflip quota [--json]        # unified quota table across Claude, Antigravity pools, API credits (whole numbers), and local providers (used shown first)
 keyflip quota record <tool> <acct> <pool> --used N [--left N] [--resets ISO] --source ui|manual   # record a UI or manual quota reading
-keyflip pools [--json]        # EVERY quota pool in one reading (Claude 5h/weekly/Fable, agy, Kiro, Codex, keysmith caps, Qoder, API credits): used first, then left, expiry, "will expire unused"
+keyflip pools [--json]        # EVERY quota pool in one reading (Claude 5h/weekly/Fable, agy, Kiro, Codex, Command Code, keysmith caps, Qoder, API credits): used first, then left, expiry, "will expire unused"
 keyflip pools record --source api --account A --pool P --unit usd --left 68.24 --expires ISO | --no-expiry   # a hand-read figure (exact cents)
+keyflip pools record --console <file|->   # take in Console credit readings (one JSON line per account)
+keyflip pools --compute [--line]   # computing power only: Kaggle GPU/TPU hours, Colab units, this Mac's GPU and Neural Engine load, and what is idle (docs/POOL-PACE.md)
+keyflip config set pools.allocations '{"kiro": "coding"}'   # what each account is for, shown on its rows (<source>[:<account>])
+keyflip pools usable <source>[:<account>] [--json]   # answer from saved readings whether a pool can take a job now (exit 0 usable/unknown, exit 1 blocked, no readers/network)
+keyflip pools pick <source> [--json]   # the account that can take the next job (exit 0 its name, 1 none and why, 2 unknown source)
 keyflip pools watch           # one agent pass: read all, keep history, raise/close the pool exceptions (the refresh daemon runs it hourly)
 keyflip exceptions [--open] [--json]   # exception log for agents (needs-relogin, desktop-pending-long, ui-only-quota, all-exhausted, …)
 keyflip agent [status|rehearse|abort|ab]   # inspect/rehearse/abort the journaled Desktop agent switch flow and run shadow decision A/B replay
@@ -209,7 +215,7 @@ keyflip link [name|--remove]  # map this directory tree to an account for `run`
 keyflip shell-init <bash|zsh|fish>   # print a shell hook so `cd` auto-activates the pinned account (eval "$(keyflip shell-init zsh)")
 keyflip group [list|tag <acct> <g…>|untag <acct> <g>|members <g>]   # tag accounts into pools; `next --group <g>` rotates within one
 keyflip budget [status|set <acct> --5h N --7d N|clear <acct>]   # usage-% ceilings + breach/near-breach alerts (reads the usage cache)
-keyflip notify [status|set --webhook URL --events a,b,c|test|off]   # push alerts on quota/switch/fleet-reply (webhook + macOS banner)
+keyflip notify [status|set --webhook URL --events a,b,c --command PATH|test|off]   # push alerts on quota/switch/fleet-reply/job-lost (webhook, macOS banner, local command)
 keyflip import-env [<file>] [--dry-run] [--env]   # import provider endpoints from a .env file / the environment (keys never printed)
 keyflip log [--tail N] [--grep S] [--since ISO]   # view the action/audit log
 keyflip run-job "<prompt>" [--group g] [--strategy best]   # ORCHESTRATOR: run a prompt headless on the best-headroom account (isolated)
@@ -219,7 +225,7 @@ keyflip tier [<acct> <tier|auto>]   # each account's plan (free/pro/max/… ) an
 keyflip team <publish|pull|members|add-member|remove-member> --dir <shared> --pool <n> --passphrase-file <f>   # ENCRYPTED team pool with roles
 keyflip policy <list|allow|deny|remove|default|check> [--cwd D --account A --group G]   # constrain which account a directory may use
 keyflip vault <status|use op|bw|vault|off>   # store credentials in 1Password / Bitwarden / HashiCorp Vault
-keyflip route <list|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model routing/arbitrage + response cache
+keyflip route <list|explain <model> [--strategy cost|latency|composite]|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   # model routing/arbitrage + response cache
 keyflip post --to <webhook> [--status]   # post status/events to Slack/Discord/generic webhook
 keyflip swarm <run "<cmd>"|ping <url>|drain --allow-exec|results>   # run a command across YOUR OWN enrolled fleet machines (exec is consent-gated; argv-array, no shell)
 keyflip config <list|get <k>|set <k> <v>|unset <k>>   # one validated home for settings (E4)
@@ -227,11 +233,11 @@ keyflip ui [--fleet]          # full-screen TUI: accounts · provider usage (u) 
 keyflip codexbar              # bridge to a locally-installed CodexBar usage monitor: align its tracked providers with keyflip's (reads no secrets)
 keyflip brain "<intent>"      # OPT-IN: turn plain language into a proposed plan of keyflip steps you approve one-by-one (Gemini; only PROPOSES, never runs on its own)
 keyflip surfaces              # detect other AI tools on this machine (Cursor/Gemini/Codex/Copilot/opencode/Aider) — read-only
-keyflip license <status|activate <file>|deactivate>   # offline plan (Ed25519-signed, no phone-home)
+keyflip license <status|trial|usage|activate <file>|deactivate>   # offline plan (Ed25519-signed, no phone-home)
 keyflip run <name> [-- args]  # PARALLEL session: that account in THIS terminal only
 keyflip add <name> --token <file|->   # headless import of a raw credential
 keyflip mcp [--setup]         # MCP server over stdio so agents can drive keyflip
-keyflip panel [--open]         # local web dashboard: accounts+quotas, activity calendar, memory constellation, sessions
+keyflip panel [--open]         # local web dashboard: key figures, accounts+quotas, activity calendar, memory constellation, sessions
 keyflip panel --export <f> [--anon]   # write a share-safe STATIC snapshot (no session content, no secrets)
 keyflip menubar [--install]   # menu-bar/tray plugin — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: account+quota at a glance, click-to-switch
 keyflip statusline install    # show active account + quota in the Claude Code prompt
@@ -542,6 +548,11 @@ merge. keyflip manages ChatGPT's _login_ (`keyflip chatgpt`), not its chat histo
   each one under its own id, and a switch quits/reopens the browser once for all of them.
   `keyflip browser status --browser chrome` covers every profile; pass a full id to
   narrow to one.
+- The **Claude in Chrome extension** keeps its own sign-in in the profile, outside the cookies.
+  `keyflip browser capture <account>` saves it too (quit the browser first), and a switch or
+  `browser sync` puts the target account's back; `keyflip browser status` lists which accounts
+  have a saved one. keyflip never reads whose it is, so sign in to the extension as that account
+  before you capture.
 - A **403 means the Cloudflare clearance went stale** — not that you are logged out.
   `keyflip chat --flush` closes and reopens the app once, then retries.
 - Search matches chat **titles**; message bodies are in your local transcripts — use
@@ -571,17 +582,18 @@ keyflip kiro import <slug>   # migrate an old keyflip:surface:kiro:<slug>:* capt
 keyflip kiro remove <name> --force
 keyflip kiro apikey add <account> --keychain-service <service-name>   # record an existing Keychain item (name only)
 printf '%s' "$KEY" | keyflip kiro apikey add <account> --key-file -     # or store a key in a keyflip-owned item
-keyflip kiro apikey list     # account, service, present yes/no, byte length (never the value)
+keyflip kiro apikey list     # account, service, present yes/no (never the value)
 keyflip kiro apikey test <account> [--timeout 60]   # headless kiro-cli check: PASS/FAIL + category
+keyflip kiro apikey exec <account> -- <command>   # run it as that account: the key goes only to its KIRO_API_KEY (keyflip-owned keys only)
 keyflip kiro apikey remove <account> [--delete-item]  # --delete-item only for keyflip-owned items
-keyflip kiro apikey add|list ... --no-length         # never read the item: no macOS permission prompt, no length shown
+keyflip kiro apikey list --length   # also the byte length of keyflip-owned items (off by default: nothing is read)
 ```
 
 Captures live in `~/.config/keyflip/surfaces/kiro/<account>/` (0600, under the
 already git-ignored `surfaces/`), and `meta.json` holds no secrets. The CLI value
-never travels through argv: keyflip generates a small helper under
-`surfaces/kiro/.bin/`, feeds it the value on stdin and uses `SecItemUpdate`, so
-`kiro-cli` keeps its own item and ACL. A switch reads both surfaces back
+never travels through argv: keyflip replaces the item with `security`, the way
+`kiro-cli` does, and gives the value on stdin (`docs/KEYCHAIN.md`). The login in
+place is replaced only when a saved copy holds it. A switch reads both surfaces back
 byte-for-byte; a positive `whoami` mismatch rolls the write back. Quit Kiro first
 — a running `Kiro`/`kiro_cli_desktop` holds the session and may rewrite it on
 exit, so the command refuses without `--force`.
@@ -1011,6 +1023,8 @@ keyflip conv index --embed --embed-batch 8 --embed-pause-ms 500 --max-embed 300 
 keyflip conv index --schedule --interval 30        # keep it current unattended (launchd on macOS, cron on Linux)
 keyflip conv search "database migration"          # BM25 now; hybrid once vectors exist
 keyflip conv search "database migration" --account gmail   # …and only that account's chats
+keyflip conv search -- git push --force           # after a bare -- everything is the query, dash words too
+keyflip conv search "database migration" --mine   # …and only what you typed (no answers, tool output, reminders)
 keyflip conv context "database migration"         # a ready-to-paste RAG block with cited sources
 keyflip conv show a7dc93d0                        # read one chat, noise stripped
 keyflip conv export --all --obsidian --out ~/Documents/Vault
@@ -1018,6 +1032,7 @@ keyflip conv transfer a7dc93d0 --to codex         # a handoff bundle for another
 keyflip conv index --writes                       # also keep the masked inputs of file-writing tool calls (Write, Edit, heredocs)
 keyflip conv writes search "MAVIKEDI-4711"        # which file did an agent write that text into, and when
 keyflip conv writes paths                         # every file an agent wrote, with its write count
+keyflip conv why HEAD --score                     # which conversations wrote what this commit contains; --score rates each session
 keyflip conv file ./notes.md --history            # every recorded write of that file, in time order
 keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuild it as of a moment
 ```
@@ -1142,6 +1157,13 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   the verdict goes to stderr. Secrets are masked in the store and once more on the way out. Over MCP,
   read-only `keyflip_conv_writes` (`action` = `search` or `paths`) returns path, time, session id, tool and an
   excerpt of at most 400 characters, never a full body.
+- **Who wrote this: `conv why <file|commit>` and `conv score <id>`.** From the same store and git's own times,
+  `conv why` names the sessions that wrote a file, or that wrote a commit's files between their previous commit
+  and this one; files no recorded session wrote are listed too. `confidence` is `low` for a write that only fits
+  an amend or a removed worktree. The score (0-100) is `0.4 × (1 − failed / all tool calls) + 0.3 × cached / all
+  prompt tokens + 0.3 × lines written per 1000 output tokens (full at 50)`, over the parts that can be measured;
+  it compares sessions, it does not judge the work. Home folders read `~` and e-mails are redacted. MCP:
+  read-only `keyflip_conv_why`.
 - **Profanity filter (`conv.profanityFilter`, default `on`).** Before conversation chunks, titles, and
   embeddings are written, `keyflip` replaces Turkish and English profanity locally with `[…]` so RAG
   blocks (`keyflip conv context`) and vectors stay clean without touching your original transcripts on
@@ -1152,6 +1174,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   `keyflip conv index --embed --rebuild-profanity` (only chunks whose masked text changed are
   re-embedded), and inspect the active setting and masked chunk count via `keyflip conv status` or
   `keyflip_conv_status`.
+- **An opencode database outside the known folders** (an agent with its own data folder) is indexed once you
+  name it: `keyflip config set conv.extraOpencodeDbs /path/to/opencode.db,~/other/data` (absolute paths, a
+  file or its folder). A named place without a database is reported by `conv index`.
+- **`conv search --mine`** cuts your own words out of the chunks the index already holds, so no re-index is
+  needed. Subagent sessions are left out; a prompt that a script sent through a session of its own still
+  counts as typed. In hybrid and semantic mode the vectors stand for the whole turn, the text shown is yours alone.
 - **History outlives the chat file (`conv.keepDeleted`, default `on`).** When a source file is deleted,
   its row, chunk text and vectors stay in the index: `conv search`, `list`, `context` and `show` treat it
   like any other conversation. `conv show` / `keyflip_conv_show` / `conv export` rebuild a deleted
@@ -1159,7 +1187,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   lossy (turn text only, tool results are not indexed, masked words stay masked). If the file returns it is
   re-parsed as usual. A model change re-embeds it from the stored text. The only way to remove one is
   `keyflip conv forget <id> --confirm` (CLI only; without `--confirm` it prints what it would remove and
-  changes nothing; the source file is never touched). `keyflip config set conv.keepDeleted off` restores
+  changes nothing; the source file is never touched). It takes the images, tool output and recorded file
+  writes (`conv writes`) of that conversation too, to the Trash; if it is interrupted, the next `conv index`
+  finishes it. Only the transcript you named is forgotten, not another one with the same session id: it stays
+  forgotten when its file is later renamed, moved on the same disk or archived with `sessions archive`, but a copy (also
+  the one `sessions rebind` makes) counts as another conversation and is indexed until you forget it too.
+  `keyflip config set conv.keepDeleted off` restores
   removal for sources that go missing from then on.
 
 ### Will the app delete its own chats? (`retention`)
@@ -1338,6 +1371,77 @@ Failover is deliberate, not first-error-wins:
   `x-keyflip-cooldown`, `x-keyflip-model`, `x-keyflip-route`
   (`proxy.debugHeaders=false` turns them off).
 
+#### Outbound guard (`proxy.guard`)
+
+Off by default. `keyflip config set proxy.guard mask` checks every request body for
+personal data and secrets before it leaves your machine:
+
+- `report` forwards the request unchanged and records what was found, `mask` replaces each
+  finding with `[REDACTED:<label>]`, `block` refuses the request with a `400`.
+- Labels and counts are all that is ever written down (the ledger's `proxy.guard` rows and the
+  `x-keyflip-guard` header), never a value.
+- `proxy.guardCategories` picks what to look for; `pii-patterns.json` adds your own patterns. To
+  let one kind of secret through: `keyflip secrets tolerate proxy/v1/messages --kind <kind>`.
+- Images and attached files are not inspected. A body that cannot be read at all is refused in
+  `mask` and `block`. A running proxy picks a change up on the next request.
+
+#### Virtual keys and spend caps (`budget key`)
+
+Give a tool or an agent its own key for the proxy instead of your provider key:
+
+```bash
+keyflip budget key create agent-1 --usd 10 --rpm 30   # prints vk_… once; only a hash is stored
+keyflip budget key list                               # spent, left, limits
+keyflip budget key boost agent-1 --usd 5 --hours 2    # a higher cap that ends by itself
+keyflip budget key revoke agent-1
+```
+
+The client sends the `vk_…` key as its API key; the proxy replaces it with the real one, books the
+answer's list-price cost to it, and answers `402` at the cap and `429` over the request limit. A model
+missing from the price table is priced at the higher fallback rate, also on a local server. `--try N`
+sets the cap in lira with your own rate (`keyflip config set proxy.usdTryRate 42`; keyflip never fetches
+one). `proxy.requireVirtualKey` refuses requests without a key.
+
+Until its answer is in, a request reserves the most it can cost: its input plus its output limit (`max_tokens`,
+`max_completion_tokens` or `max_output_tokens`; 32000 tokens when it sets none). A document sent by link or id, or
+`previous_response_id`, reserves 1,000,000 input tokens, since its size is not in the request. When a routing rule, a
+transform or the model chain sends another model, that model's price is reserved; a chain step that does not fit is
+not taken. A key with a cap works only
+where the answer says what it cost: messages, `count_tokens`, chat completions, responses without `background`,
+and the model list.
+
+Virtual keys work with API-key and local providers (`keyflip provider use <name>`). The proxy never sends
+such a request, or an OpenAI-style one, through a Claude subscription login.
+
+#### OpenAI-style clients and providers (`proxy.translate`)
+
+Off by default. `keyflip config set proxy.translate true` lets the two protocols meet in the proxy:
+
+- a client that speaks OpenAI `POST /v1/chat/completions` or `/v1/responses` can use an
+  Anthropic-style provider, and
+- Claude Code can use an OpenAI-style one: a preset (`ollama`, `openai`, `gemini`, ...) or any endpoint saved
+  with `keyflip provider add <name> --base-url <url> --compat openai`. Start the proxy with `--wire`.
+
+Text, images, tool calls and streaming are translated both ways. Settings that only tune an answer
+(`seed`, penalties, reasoning effort) are left out and named in `x-keyflip-dropped`; a request that needs
+something the other side cannot do (`previous_response_id`, `n` > 1, built-in tools, audio) gets a `400`
+that says so. The guard, routing rules and virtual keys apply as usual. Only API-key and local providers are
+used: over a Claude subscription login such a request is refused.
+
+#### Answer cache (`proxy.cache`)
+
+Off by default. `keyflip config set proxy.cache true` answers a repeated request from disk instead of paying
+for it again (API-key and local providers only):
+
+- Only the same request matches. Key order, line endings, outer blanks and `stream` do not count; every other
+  character does. There is no similarity matching, because a cache cannot know which difference matters.
+- An answer that holds personal data or a secret is never stored; the prompt is never written down, only its
+  hash. Providers and virtual keys do not share entries.
+- `proxy.cacheTtlSeconds` (24 h) and `proxy.cacheMaxMegabytes` (50) limit age and size; `keyflip cache purge`
+  empties it. A client skips it with `Cache-Control: no-cache`.
+- `keyflip cache status` shows what it saved: requests, tokens, USD at list price, and TRY when
+  `proxy.usdTryRate` is set. A hit on a local server saves tokens and counts no money.
+
 #### Declarative routing (`proxy-routes.json`)
 
 Everything above is the default. To decide **per request**, create
@@ -1501,7 +1605,9 @@ again (the switch-back floor), except under soonest-reset when its window now re
 never takes an account that has less than that floor; a dead saved login (expired, refresh refused) is
 never a target. `keyflip autoswitch plan [--assume name=pct[@ISO]] [--json]` (MCP
 `keyflip_autoswitch_plan`) shows, read-only, what the service would decide now and which account the
-threshold move would take.
+threshold move would take. `autoswitch.warmCacheWaitSeconds 120` (default 0 = off) lets a running turn that sits
+on a warm prompt cache finish before the CLI account moves; an account at 100% never waits. The wait is checked at
+each tick, so it ends at the first tick after that time.
 
 **Local limit signal & API failover (`keyflip failover`).** Even when the OAuth usage
 endpoint is throttled (`429`), autoswitch scans recent Claude Code transcripts
@@ -1546,20 +1652,21 @@ account with headroom or engages the capped `keysmith` API failover as an atomic
 upserts it into **every agent config keyflip can write on this machine** — Claude Code
 (`~/.claude.json`), Claude Desktop (`claude_desktop_config.json`), Cursor
 (`~/.cursor/mcp.json`), Kiro (`~/.kiro/settings/mcp.json`), Gemini CLI
-(`~/.gemini/settings.json`), Devin Desktop/Windsurf (`mcp_config.json`) and opencode
-(`opencode.json`, under `mcp`, in its own `{type:'local', command:[argv], environment}`
-shape). Disable deletes only the named entry; `--code` / `--desktop` / `--surface <id>`
-narrows the write, and no flags means all of them.
+(`~/.gemini/settings.json`), Devin Desktop/Windsurf (`mcp_config.json`), opencode
+(`opencode.json` or `opencode.jsonc`, under `mcp`, in its own `{type:'local', command:[argv],
+environment}` shape) and Codex (`[mcp_servers.<name>]` in `config.toml`). Disable deletes only
+the named entry; `--code` / `--desktop` / `--surface <id>` narrows the write, and no flags means
+all of them. In opencode's and Codex's files everything outside the entry, comments included,
+stays byte for byte.
 
 Two rules keep this from damaging other tools. A config that **exists but does not parse
 aborts** the write instead of being replaced by `{}`. And a config is **only created** when
 the agent is installed and its path is unambiguous: Windsurf's file moved across the Devin
-rename (three plausible locations) and opencode ships `opencode.jsonc` with comments, so
-those two are edited only when the exact JSON file is already there. `keyflip mcpreg
-surfaces` prints every target, its path, the servers it carries, and why a target is
-skipped — agents keyflip cannot write safely are listed **with the reason**: Codex keeps
-servers in TOML (`[mcp_servers]`), Continue uses an array under `experimental.mcpServers`,
-and Copilot's file is repo-scoped.
+rename (three plausible locations) and opencode has two file names, so those are edited only
+when a file is already there. `keyflip mcpreg surfaces` prints every target, its path, the
+servers it carries, and why a target is skipped — agents keyflip cannot write safely are listed
+**with the reason**: Continue uses an array under `experimental.mcpServers`, and Copilot's file
+is repo-scoped.
 
 To keep write-capable servers scoped to a single agent while sharing read-only servers across every surface, pass `--surfaces <id[,id...]|all>` when registering (`--surfaces all` clears a previous restriction; `mcpreg import` and plain re-adds preserve existing restrictions). Enabling a restricted entry on an unlisted surface exits `3` when requested explicitly (`--surface <id>`), and skips unlisted surfaces when enabling all surfaces. `keyflip mcpreg list --json` prints machine-readable entries (`name`, command basename, `surfaces`, `enabledOn`, `envNames`) without ever printing environment variable values:
 
@@ -1575,6 +1682,38 @@ keyflip mcpreg enable my-server-write --surface claude-code
 # Machine-readable summary (env values redacted)
 keyflip mcpreg list --json
 ```
+
+A server can also be a URL, an update keeps what it does not mention (env, headers, other fields), and
+Claude Code's narrower scopes can be written too:
+
+```bash
+keyflip mcpreg add web --url https://mcp.example.com/mcp --headers-helper ./print-headers   # or --transport sse
+keyflip mcpreg add web --surfaces claude-code     # changes the allow-list only
+keyflip mcpreg enable web --local                 # this project, this user (~/.claude.json)
+keyflip mcpreg enable web --project --dir ~/repo  # <repo>/.mcp.json: env values become ${NAME}, never the value
+```
+
+`--project`, and an MCP set for Codex, refuse a server whose URL or arguments hold a secret (`https://user:key@…`,
+`?token=…`, `--api-key …`): put an environment variable reference such as `${NAME}` there, or give the value in env.
+`.mcp.json` is committed, so `--project` also stops at every argument or URL part that it does not know to be public
+(it knows switches, packages, files, ports, plain addresses and references) and names its place. If none of them is a
+secret, run it again with `--public-args`.
+
+#### Named MCP sets: one agent, only these servers
+
+```bash
+keyflip mcpreg set review keyflip web             # define; also: set list | set show review | set remove review
+keyflip run --mcp review -- -p "…"                # Claude on the current login; keyflip run <account> --mcp … works too
+keyflip run --owner codex:nightly --mcp review -- codex exec "…"   # a runner job (also with --account)
+keyflip run-job "…" --mcp review
+```
+
+The agent sees the set's servers and no others, and its own config does not change. Claude gets a temporary
+`0600` file through `--strict-mcp-config --mcp-config`, deleted when the run ends (after a crash: by the next
+run with `--mcp`). Codex gets `-c mcp_servers.…` overrides that also switch its other servers off; env values
+and headers travel in its environment, not in the arguments. Gemini CLI can only filter, so each server must
+already be enabled there. Kiro, Antigravity and opencode have no such option: the run is refused with that
+reason, never started without the set.
 
 ### For agents: MCP server & skill
 
@@ -1623,7 +1762,7 @@ backup + drift check and fans the same skill out to every other detected
 agent (Cursor, Kiro, Codex, Qoder, …); `keyflip skill agents` lists the targets.
 
 ```bash
-keyflip panel [--open]         # local web dashboard: accounts+quotas, activity calendar, memory constellation, sessions
+keyflip panel [--open]         # local web dashboard: key figures, accounts+quotas, activity calendar, memory constellation, sessions
 keyflip panel --export <f> [--anon]   # write a share-safe STATIC snapshot (no session content, no secrets)
 keyflip menubar [--install]   # menu-bar/tray plugin — macOS xbar/SwiftBar, Linux GNOME Argos/KDE kargos: account+quota at a glance, click-to-switch
 keyflip statusline install    # show active account + quota in the Claude Code prompt
@@ -1692,6 +1831,7 @@ keyflip run status|logs|wait|stop <id>  # stop signals only the job's recorded p
 keyflip run critical enter|leave        # inside a job ($KEYFLIP_JOB_ID): "do not cut me now"
 keyflip run heavy-wait enter|leave     # inside a job: waiting for a heavy slot, do not count me
 keyflip run orphans-at-risk --tool claude-desktop   # read-only: what dies if that app quits
+keyflip run service --check             # is the runner serving? exit 1 when it is not
 keyflip state --json                    # what is going on now (accounts, jobs, critical, pending switch)
 keyflip ledger query --since 2h --kind switch
 ```
@@ -1733,6 +1873,31 @@ keyflip ledger query --since 2h --kind switch
 - Claude Code plugin: `plugin/` in this repository is a local marketplace
   (`/plugin marketplace add <checkout>/plugin`, then
   `/plugin install keyflip@keyflip-local`) carrying the MCP server and the skill.
+- `keyflip run service` says whether the runner serves and always exits 0. With
+  `--check` it exits 1 when no runner serves, or when that cannot be verified,
+  so a script or a timer can test it.
+
+**When a job is lost (`job-lost`).** A runner that starts looks at the jobs of
+the one before it. Jobs that ended while no runner was up, and left no exit
+status, are closed as `lost`, and one `job-lost` notification goes out for all
+of them: their count, and for the first five the id, owner, label and the time
+the record was closed. It carries no command, directory or log path. `job-lost` is on by default; if
+you chose your own list with `keyflip notify set --events`, add it there.
+
+**A command as notification channel.** Beside the webhook and the macOS banner,
+`keyflip notify` can run a program of yours for every enabled event:
+
+```bash
+keyflip notify set --command /usr/local/bin/my-hook --command-arg --tag --command-arg runner
+keyflip notify test                     # sends a test event to every channel that is set
+keyflip notify set --no-command         # remove it (`keyflip notify off` clears all channels)
+```
+
+The program must be an absolute path, with at most seven arguments. It is started
+directly, without a shell, so nothing in the arguments is expanded. It gets one
+JSON object on stdin, `{"event": …, "payload": …, "at": …}`, with secret-looking
+fields removed. It runs asynchronously, so the runner goes on with its jobs
+meanwhile, and it is killed after 5 seconds.
 
 **The switch gate.** Every keyflip switch that quits an app asks the runner
 first: Claude Desktop (`keyflip <account> --only app`, the desktop agent, a
@@ -1903,17 +2068,26 @@ loop and not an outside harness: [docs/agent-harness.md](docs/agent-harness.md).
 
 Agents ask keyflip for quota, not the admin: MCP tool **`keyflip_pools`** (or `keyflip pools --json`) returns
 every pool in one reading: the saved Claude accounts (5h, weekly, Fable), the Antigravity (agy) groups and
-credits, Kiro credits, Codex, the keysmith gateway spend caps (Console API keys, the failover key, TokenRouter,
-DeepSeek, Kilo), Qoder credits and the API credits somebody read by hand (`keyflip pools record`, exact cents
-and an expiry date). Every row shows **used first, then what is left**; credits show their exact number and
-expiry; Qoder shows no expiry. Pools that end within 7 days with more than 30 % unused are listed under
-`willExpireUnused`, soonest first. It only measures: nothing is stopped, throttled or switched.
+credits, Kiro credits, Codex, Command Code monthly credits and weekly/five-hour windows, the keysmith gateway
+spend caps (Console API keys, the failover key, TokenRouter, DeepSeek, Kilo), Qoder credits and the API credits
+somebody read by hand (`keyflip pools record`, exact cents and an expiry date). Every row shows **used first,
+then what is left**; credits show their exact number and expiry; Qoder shows no expiry. Pools that end within
+7 days with more than 30 % unused are listed under `willExpireUnused`, soonest first. It only measures:
+nothing is stopped, throttled or switched.
+
+A keysmith cap whose window is over, or whose source is disabled or closed in keysmith, has the state `ended`
+with the reason and nothing left. `keyflip config set pools.allocations '{"console:<account>": "tests only"}'`
+notes what an account is for: every row of that account ends with the text (`allocation` in the JSON), and an
+account named there that no reader knows gets a row that says so.
 
 keyflip's own agent runs the pass: the refresh daemon (`com.keyflip.refresh`, every 15 minutes) calls the pool
 watch at most once an hour, appends a line to `pools-history.jsonl` and raises (or closes) three exceptions in
 `keyflip exceptions` and in the notify channel: `pool-expiring-unused` (ends within 48 h with more than 30 %
 unused), `pool-burning-fast` (a weekly pool above 80 % used before 60 % of its week has passed) and
-`reader-auth-error` (a reader cannot sign in). `KEYFLIP_POOLS_WATCH=off` stops the hourly pass.
+`reader-auth-error` (a reader cannot sign in). A Console credit reading taken in with `keyflip pools record --console`
+adds two more: `api-promo-expiring` (a promo with any amount left within 72 h) and `api-purchased-dropped` (the
+purchased balance fell between two readings, or is no longer on the page); the generic 48 h/30 % rule never fires for a Console promo.
+`KEYFLIP_POOLS_WATCH=off` stops the hourly pass.
 Qoder is read by `scripts/readers/qoder_usage.py` (drives the interactive qodercli, sends no prompt).
 
 Codex rows come from the reading `keyflip quota` (and the daemon) keep in `tool-usage.json`: the account's own
@@ -1926,7 +2100,8 @@ whose window has already reset is shown as `unknown`, never as its old percentag
 
 `keyflip quota --all [--live] [--json]` lists every provider and account in use: the saved Claude
 accounts, Codex, Gemini CLI, Antigravity, Kiro (each account and API key), Qoder, Cursor, Copilot,
-opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo and the Console API credits. Each row
+opencode, TokenRouter, OpenRouter, Groq, Mistral, Cloudflare, Kilo, DeepSeek (its request count), the Console
+API credits, keysmith's spend caps and computing power (Kaggle, Colab, this Mac's GPU). Each row
 has used, left, the unit, the reset time, the source and its age, and a state (ok, near, out, unknown),
 or the exact reason there is no reading. keyflip's own readers stay where they read best (several Claude
 accounts, Codex, Kiro, Antigravity pools, Console credits); [CodexBar](https://github.com/steipete/CodexBar)'s

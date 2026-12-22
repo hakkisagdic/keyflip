@@ -8,6 +8,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as ctxstore from '../src/projctx.js';
+import { randomAwsKey, randomJwt, randomToken } from './fake-secret.js'; // Group A (secret redaction tests): runtime random values
 
 function tmpProject() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-projctx-'));
@@ -22,17 +23,19 @@ const OPTS = {
   },
 };
 
-// A handful of real-shaped secrets used across the leakage tests.
-const SECRETS = {
-  anthropic: 'sk-ant-' + 'A'.repeat(48),
-  github: 'ghp_' + 'b'.repeat(36),
-  jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij',
-  aws: 'AKIA' + 'C'.repeat(16),
-};
-function assertNoSecrets(blob) {
+// Group A (secret redaction tests): fresh real-shaped random secrets per run (no .repeat or fixed literals).
+function makeSecrets() {
+  return {
+    anthropic: randomToken('sk-ant-', 48),
+    github: randomToken('ghp_', 36),
+    jwt: randomJwt(),
+    aws: randomAwsKey(),
+  };
+}
+function assertNoSecrets(blob, secrets) {
   const s = String(blob);
-  Object.keys(SECRETS).forEach(function (k) {
-    assert.ok(s.indexOf(SECRETS[k]) === -1, 'secret ' + k + ' leaked into output');
+  Object.keys(secrets).forEach(function (k) {
+    assert.ok(s.indexOf(secrets[k]) === -1, 'secret ' + k + ' leaked into output');
   });
 }
 
@@ -223,51 +226,55 @@ test('pack assembles all four sections + env var NAMES', function () {
 });
 
 test('SECURITY: a secret in ANY text field never reaches storage or the package', function () {
+  // Group A: secret redaction (random values per run)
+  const secrets = makeSecrets();
   const pp = tmpProject();
   ctxstore.init(pp, OPTS);
-  ctxstore.setProject(pp, { name: 'App', description: 'prod key ' + SECRETS.anthropic }, OPTS);
-  ctxstore.setContextMd(pp, 'deploy with token ' + SECRETS.github + ' — do not commit', OPTS);
+  ctxstore.setProject(pp, { name: 'App', description: 'prod key ' + secrets.anthropic }, OPTS);
+  ctxstore.setContextMd(pp, 'deploy with token ' + secrets.github + ' — do not commit', OPTS);
   ctxstore.addDecision(
     pp,
     {
       id: 'd1',
       title: 'Auth',
-      rationale: 'signed with ' + SECRETS.jwt,
-      doNot: ['never paste ' + SECRETS.aws],
+      rationale: 'signed with ' + secrets.jwt,
+      doNot: ['never paste ' + secrets.aws],
     },
     OPTS,
   );
-  ctxstore.addTask(pp, { id: 't1', title: 'deploy', knownIssues: ['leftover key ' + SECRETS.anthropic] }, OPTS);
+  ctxstore.addTask(pp, { id: 't1', title: 'deploy', knownIssues: ['leftover key ' + secrets.anthropic] }, OPTS);
 
   // (a) the stored files on disk carry no secret
   ['project.json', 'context.md', 'decisions.json', 'tasks.json'].forEach(function (f) {
-    assertNoSecrets(fs.readFileSync(path.join(pp, '.keyflip', f), 'utf8'));
+    assertNoSecrets(fs.readFileSync(path.join(pp, '.keyflip', f), 'utf8'), secrets);
   });
   // (b) the assembled read carries no secret
-  assertNoSecrets(JSON.stringify(ctxstore.read(pp, OPTS)));
+  assertNoSecrets(JSON.stringify(ctxstore.read(pp, OPTS)), secrets);
   // (c) the package carries no secret
   const pkg = ctxstore.pack(pp, OPTS);
-  assertNoSecrets(JSON.stringify(pkg));
+  assertNoSecrets(JSON.stringify(pkg), secrets);
   // and the redaction marker is present where a secret was
   assert.ok(JSON.stringify(pkg).indexOf('keyflip_redacted') !== -1, 'expected a redaction marker');
 });
 
 test('SECURITY: .env VALUES never enter the package — only names + isSecret', function () {
+  // Group A: secret detection (random values per run)
+  const secrets = makeSecrets();
   const pp = tmpProject();
   ctxstore.init(pp, OPTS);
   fs.writeFileSync(
     path.join(pp, '.env'),
     [
       '# Anthropic key for prod',
-      'API_KEY=' + SECRETS.anthropic,
-      'export AWS_ACCESS_KEY_ID=' + SECRETS.aws,
+      'API_KEY=' + secrets.anthropic,
+      'export AWS_ACCESS_KEY_ID=' + secrets.aws,
       'PORT=3000',
     ].join('\n'),
   );
-  fs.writeFileSync(path.join(pp, '.env.local'), 'SESSION_TOKEN=' + SECRETS.jwt + '\n');
+  fs.writeFileSync(path.join(pp, '.env.local'), 'SESSION_TOKEN=' + secrets.jwt + '\n');
 
   const pkg = ctxstore.pack(pp, OPTS);
-  assertNoSecrets(JSON.stringify(pkg)); // no value leaked
+  assertNoSecrets(JSON.stringify(pkg), secrets); // no value leaked
 
   const byName = {};
   pkg.requiredEnvironmentVariables.forEach(function (e) {
@@ -281,16 +288,18 @@ test('SECURITY: .env VALUES never enter the package — only names + isSecret', 
 });
 
 test('summary is a short redacted string', function () {
+  // Group A: secret redaction (random values per run)
+  const secrets = makeSecrets();
   const pp = tmpProject();
   ctxstore.init(pp, OPTS);
-  ctxstore.patchProject(pp, { name: 'App', description: 'svc ' + SECRETS.github, stack: ['go'] }, OPTS);
+  ctxstore.patchProject(pp, { name: 'App', description: 'svc ' + secrets.github, stack: ['go'] }, OPTS);
   ctxstore.addTask(pp, { id: 't1', title: 'x', status: 'in_progress' }, OPTS);
   ctxstore.addDecision(pp, { id: 'd1', title: 'y' }, OPTS);
   const s = ctxstore.summary(pp, OPTS);
   assert.ok(/Tasks: 1/.test(s));
   assert.ok(/Decisions: 1/.test(s));
   assert.ok(/Stack: go/.test(s));
-  assertNoSecrets(s);
+  assertNoSecrets(s, secrets);
 });
 
 test('prototype-pollution: a hostile __proto__ key in stored JSON cannot pollute', function () {

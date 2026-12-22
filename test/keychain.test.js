@@ -126,5 +126,5 @@ test('limitedReads: no read outlasts the time left, and the second try is made o
   assert.throws(() => view.getProfile('a'), /timed out/);
   assert.deepStrictEqual(limits(), [800]);
   assert.throws(() => s.getLive(), /timed out/);
-  assert.deepStrictEqual(limits(), [5000, 5000], 'the store itself keeps its own limit');
+  assert.deepStrictEqual(limits(), [5000, 3000], 'the store keeps its own limit; the second ask is shorter');
 });

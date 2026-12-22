@@ -190,6 +190,7 @@ the `confirm` gate or its preview. Every mutating tool requires `confirm: true`.
 | mcp | `keyflip_cooldowns` / `keyflip_cooldown_clear` | Parked accounts. | listed; proxy | `partly-tested` |
 | mcp | `keyflip_usage_history` | Usage samples and autoswitch/failover events. | listed; reliability2 | `partly-tested` |
 | mcp | `keyflip_budget_status` / `_set` / `_clear` | Usage ceilings. | budget (module) | `partly-tested` |
+| mcp | `keyflip_budget_keys` | Virtual proxy keys: caps, spend, limits (never a key). | virtualkeys (module) | `partly-tested` |
 | mcp | `keyflip_provider_usage` / `keyflip_codexbar` | Other tools' limits; CodexBar. | provusage, codexbar (module) | `partly-tested` |
 | mcp | `keyflip_statusline` | Claude Code status line. | exec, foundations (module) | `partly-tested` |
 | mcp | `keyflip_post_status` | Status to a webhook. | integrations | `tested` |
@@ -198,7 +199,7 @@ the `confirm` gate or its preview. Every mutating tool requires `confirm: true`.
 | mcp | `keyflip_provider_models` / `keyflip_provider_remove` / `keyflip_test_provider` / `keyflip_speedtest` | Models, delete, auth test, latency. | module tests only | `partly-tested` |
 | mcp | `keyflip_proxy_status` / `_routes` / `_explain` | Proxy state and routing. | listed; proxy, proxyroutes | `partly-tested` |
 | mcp | `keyflip_proxy_control` | Start/stop the proxy. | listed | `untested` |
-| mcp | `keyflip_route_list` / `_set` / `_clear` / `_arbitrage`, `keyflip_cache_status` / `_purge` | Routing and response cache. | router (module) | `partly-tested` |
+| mcp | `keyflip_route_list` / `_explain` / `_set` / `_clear` / `_arbitrage`, `keyflip_cache_status` / `_purge` | Routing and response cache. | router (module) | `partly-tested` |
 | mcp | `keyflip_llm` | Chore LLM and cost (spawns a `claude` probe even with `{}`). | mcp, llm-provider | `tested` |
 | mcp | `keyflip_vault_status` | Secret backend in use. | vault | `tested` |
 | mcp | `keyflip_vault_use` / `keyflip_vault_off` | Change the secret backend. | vault (gate) | `partly-tested` |

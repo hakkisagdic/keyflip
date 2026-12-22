@@ -75,6 +75,13 @@ export default [
     },
   },
   {
+    files: ['test/fixtures/**/*.cjs'],
+    languageOptions: {
+      sourceType: 'commonjs',
+      globals: { require: 'readonly', module: 'writable', exports: 'writable' },
+    },
+  },
+  {
     ignores: ['node_modules/', 'coverage/', '.husky/'],
   },
 ];

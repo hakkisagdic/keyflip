@@ -1894,11 +1894,14 @@ test('withMetaLock never steals a meta.lock held by a live process even when its
   const lockPayload =
     JSON.stringify({
       pid: holderPid,
-      at: Date.now() - 45 * 1000,
-      updatedAt: Date.now() - 45 * 1000,
+      at: Date.now(),
+      updatedAt: Date.now(),
       token: 'live-holder-' + '45s',
     }) + '\n';
   fs.writeFileSync(metaLockFile, lockPayload);
+  // The clock moves instead of the lock's time: a lock from before its holder's start would not be its lock.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 45 * 1000;
 
   try {
     writeClaude(ctx, 'live-lock-chat-2', [
@@ -1932,6 +1935,7 @@ test('withMetaLock never steals a meta.lock held by a live process even when its
       'no leftover staged temp chunk files after failed meta.lock acquisition',
     );
   } finally {
+    Date.now = realNow;
     fs.rmSync(metaLockFile, { force: true });
   }
 });

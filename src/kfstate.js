@@ -2,6 +2,8 @@
 // before it does something that a switch could cut (or before it proposes a switch):
 //   accounts       the active account per tool and surface (slugs, never emails or tokens)
 //   runner         is the job runner serving, and its pid
+//   runnerLoop     the runner's own timing of its passes and event loop: last, p95 and max of the last hour in
+//                  ms and the file's age; status unknown when the file is missing or over 5 minutes old
 //   jobs           running jobs with their critical state; critical = the ids a switch must wait for;
 //                  flagged = running jobs flagged as orphaned, missing/trashed cwd, or over ceiling
 //   pendingSwitch  a desktop switch that is recorded or in flight: its step, and why it is waiting
@@ -13,6 +15,7 @@
 // Every part is read independently and a part that cannot be read is null: a broken reader never hides
 // the rest of the answer.
 import * as runner from './runner.js';
+import { readLoopStats } from './runnerloopstats.js';
 import * as ledger from './ledger.js';
 import * as _identity from './identity.js';
 import * as _appauth from './appauth.js';
@@ -114,6 +117,7 @@ async function state(ctx, deps) {
     now: new Date().toISOString(),
     accounts: await accounts(ctx, deps),
     runner: safe(() => runner.runnerState(ctx)),
+    runnerLoop: safe(() => readLoopStats(runner.runnerDir(ctx))),
     jobs: slim,
     critical: slim
       .filter(function (j) {

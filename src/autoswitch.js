@@ -33,6 +33,7 @@ import * as _ledger from './ledger.js';
 import * as _desktophold from './desktophold.js';
 import * as _accountdir from './accountdir.js';
 import * as _notify from './notify.js';
+import * as _warmcache from './warmcache.js';
 import * as _lockfile from './lockfile.js';
 import { pidAlive } from './pid.js';
 
@@ -592,7 +593,29 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
   } catch (e) {
     app = null;
   }
-  if (!app) return result('unknown', { reason: 'account not recognised' }, 'its account is not a saved profile');
+  if (!app && !seamed && !_desktoprestart.canCheckDesktop(ctx)) {
+    // Without the Keychain nothing here can tell the app's account, so the automatic switch is off. Say it where
+    // the person sees it, but only to someone it could have switched (two saved desktop logins).
+    const logins = core.listProfiles(ctx).filter(function (e) {
+      return e.enabled !== false && _appauth.hasProfile(ctx, e.name);
+    }).length;
+    let told = null;
+    if (logins > 1) {
+      told = await _desktoprestart.notifyAutoOff(ctx, opts.notify, nowMs, { run: opts.run });
+    }
+    return result(
+      'unchecked',
+      { reason: 'Keychain permission needed', ownerNotified: !!(told && told.sent) },
+      'not switched automatically: its account cannot be read without Keychain permission; ' +
+        'switch it by hand with: keyflip <account> --only app',
+    );
+  }
+  if (!app)
+    return result(
+      'unknown',
+      { reason: 'account not recognised' },
+      'its account could not be confirmed, or is not a saved profile',
+    );
   base.account = app;
 
   // Never undo a manual switch: a desktop someone moved here by hand stays for desktop.minSwitchIntervalHours.
@@ -1399,6 +1422,27 @@ async function tickInner(ctx, opts, out) {
     return { state: 'failback', active: active, headroom: null, switchedTo: null, basis: 'window-reset' };
   }
 
+  // autoswitch.warmCacheWaitSeconds: a running turn on a warm prompt cache may finish first. Asked right
+  // before each of the three moves (back, early, threshold) and only while the account can still answer.
+  function heldForTurn(target) {
+    if (fo || activeDead || limitHit) return null;
+    const w = _warmcache.hold(
+      ctx,
+      Object.assign({}, opts, { account: active.name, activeAccount: active.name, headroom: h, nowMs: nowMs }),
+    );
+    if (!w) return null;
+    return {
+      state: 'deferred',
+      active: active,
+      headroom: h,
+      switchedTo: null,
+      basis: basis,
+      target: target.name,
+      reason: w.reason,
+      waitUntil: new Date(w.until).toISOString(),
+    };
+  }
+
   // Automatic switch-back: if we previously auto-switched away from a primary
   // account and that primary account is enabled, healthy, and has recovered
   // with a +10% hysteresis buffer above the threshold, return to it.
@@ -1478,6 +1522,8 @@ async function tickInner(ctx, opts, out) {
         typeof pinfo.headroom === 'number' &&
         pinfo.headroom >= recoveryFloor
       ) {
+        const heldBack = heldForTurn(primaryProfile);
+        if (heldBack) return heldBack;
         const doSwitchBack =
           opts.performSwitch ||
           function (name) {
@@ -1644,6 +1690,8 @@ async function tickInner(ctx, opts, out) {
     const picked = usage.pickByStrategy(eligible, g.effInfos, 'soonest-reset', { model: opts.model });
     if (!picked) return null;
     const pickedReset = usage.weeklyResetOf(g.effInfos[picked.name]);
+    const heldEarly = heldForTurn(picked);
+    if (heldEarly) return heldEarly;
     const doSwitch =
       opts.performSwitch ||
       function (name) {
@@ -1959,6 +2007,9 @@ async function tickInner(ctx, opts, out) {
   const picked = usage.pickByStrategy(pool, effInfos, strategy, { model: opts.model }) || pool[0];
   if (!picked) return noCandidate(Object.assign(basis ? { basis: basis } : {}, extraOut));
 
+  const held = heldForTurn(picked);
+  if (held) return Object.assign(held, extraOut);
+
   step('switch');
   const doSwitch =
     opts.performSwitch ||
@@ -2013,6 +2064,7 @@ async function tickInner(ctx, opts, out) {
 
 // One watch iteration. Injectable deps for tests (fetch, nowMs, performSwitch, repairLabel). Returns
 //   { state: 'idle'|'no-active'|'below'|'switched'|'switched-back'|'no-candidate'|'unknown'|
+//            'deferred' (a turn on a warm prompt cache may finish: target, reason, waitUntil)|
 //            'failover-engaged'|'failover'|'failback'|'failover-degraded'|'failover-lost',
 //     active, headroom, switchedTo, identityRepair?, failoverReleased?, failoverError?,
 //     failoverDeferred?, unknownCandidates?, skippedCandidates?, limitHit?, limitSignalIgnored?,
@@ -2030,6 +2082,9 @@ async function tick(ctx, opts) {
       : function () {};
   const side = {};
   const r = await tickInner(ctx, opts || {}, side);
+  // The wait for a turn is over once nothing is waiting any more. A tick that could not read the usage says
+  // nothing about that: the clock keeps running, so unreadable ticks cannot stretch the bound.
+  if (r && r.state !== 'deferred' && r.state !== 'unknown') _warmcache.clear(ctx);
   if (side.identityRepair) r.identityRepair = side.identityRepair;
   if (side.gatewayBack) r.gatewayBack = true;
   if (side.limitSignalIgnored) r.limitSignalIgnored = side.limitSignalIgnored;

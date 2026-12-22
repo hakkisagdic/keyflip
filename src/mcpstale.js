@@ -26,6 +26,7 @@ const CONV_TEXT_TOOLS = new Set([
   'keyflip_conv_context',
   'keyflip_conv_export',
   'keyflip_conv_writes',
+  'keyflip_conv_why',
   'keyflip_sessions',
   'keyflip_sessions_export',
   'keyflip_foreign_export',
@@ -102,9 +103,12 @@ function staleNotice(startedAt) {
 function createTracker(opts) {
   opts = opts || {};
   const rootDir = opts.rootDir || DEFAULT_PACKAGE_ROOT;
-  const nowMs = typeof opts.nowMs === 'function' ? opts.nowMs : function () {
-    return Date.now();
-  };
+  const nowMs =
+    typeof opts.nowMs === 'function'
+      ? opts.nowMs
+      : function () {
+          return Date.now();
+        };
   const intervalMs =
     typeof opts.intervalMs === 'number' && opts.intervalMs >= 0 ? opts.intervalMs : DEFAULT_CHECK_INTERVAL_MS;
   const fsApi = opts.fs || fs;

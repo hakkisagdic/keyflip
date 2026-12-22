@@ -324,6 +324,8 @@ function collectConfig(ctx) {
   const cfg = {};
   const reg = readFileOrNull(path.join(ctx.configDir, 'mcp-registry.json'));
   if (reg) cfg.mcpRegistry = reg;
+  const sets = readFileOrNull(path.join(ctx.configDir, 'mcp-sets.json'));
+  if (sets) cfg.mcpSets = sets;
   const cd = claudeDir(ctx);
   const s = readFileOrNull(path.join(cd, 'settings.json'));
   if (s) cfg.claudeSettings = s;
@@ -387,6 +389,7 @@ function mergeConfig(ctx, config, opts) {
       }
     } else out.kept.push('mcp-registry');
   }
+  put(path.join(ctx.configDir, 'mcp-sets.json'), config.mcpSets, 'mcp-sets');
   const cd = claudeDir(ctx);
   put(path.join(cd, 'settings.json'), config.claudeSettings, 'claude-settings');
   put(path.join(cd, 'settings.local.json'), config.claudeSettingsLocal, 'claude-settings-local');
@@ -634,6 +637,7 @@ function planApply(ctx, bundle, opts) {
   const cd = claudeDir(ctx);
   const cfgFiles = [
     ['mcp-registry', 'mcpRegistry', path.join(ctx.configDir, 'mcp-registry.json')],
+    ['mcp-sets', 'mcpSets', path.join(ctx.configDir, 'mcp-sets.json')],
     ['claude-settings', 'claudeSettings', path.join(cd, 'settings.json')],
     ['claude-settings-local', 'claudeSettingsLocal', path.join(cd, 'settings.local.json')],
   ];
@@ -679,6 +683,7 @@ function importTargets(ctx, bundle) {
       files.push(path.join(projectsDir(ctx), t.project, t.sessionId + '.jsonl'));
   });
   files.push(path.join(ctx.configDir, 'mcp-registry.json'));
+  files.push(path.join(ctx.configDir, 'mcp-sets.json'));
   files.push(path.join(cd, 'settings.json'));
   files.push(path.join(cd, 'settings.local.json'));
   if (ctx.appDataDir) files.push(path.join(ctx.appDataDir, 'claude_desktop_config.json'));

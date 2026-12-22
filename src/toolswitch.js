@@ -16,6 +16,7 @@ import { atomicWrite } from './fsutil.js';
 import * as ledger from './ledger.js';
 import * as _config from './config.js';
 import { run as execRun } from './exec.js';
+import { hasKeychainConsent } from './keychainconsent.js';
 
 const STATE_FILE = 'toolswitch-state.json';
 const MAX_READING_AGE_S = 30 * 60;
@@ -58,37 +59,63 @@ function toolsOf(ctx, opts) {
   return DEFAULT_TOOLS;
 }
 
+function platformOf(ctx, opts) {
+  return (opts && opts.platform) || (ctx && ctx.platform) || process.platform;
+}
+
 // The real adapters. Each: { accounts(), active(), busy(), switchTo(slug) } with plain data.
 async function realAdapter(ctx, tool, opts) {
   if (tool === 'kiro') {
     const kiro = await import('./kiro.js');
+    const kiroDeps = Object.assign(
+      {},
+      (opts && opts.run) || (ctx && ctx.run) ? { run: (opts && opts.run) || ctx.run } : {},
+      (opts && opts.env) || (ctx && ctx.env) ? { env: (opts && opts.env) || ctx.env } : {},
+      (opts && opts.kiro) || {},
+      // Who is signed in is known only from the login itself: asked with the caller's consent, never without it.
+      hasKeychainConsent(ctx, opts) ? { readKeychain: true } : {},
+    );
     return {
+      requiresKeychainConsent: true,
       accounts: () => kiro.listAccounts(ctx).map((a) => ({ slug: a.name, email: a.email })),
       active: () => {
-        const st = kiro.status(ctx, {});
+        if (!hasKeychainConsent(ctx, opts)) return null;
+        const st = kiro.status(ctx, kiroDeps);
         const email = st && st.live && st.live.email;
         const a = kiro.listAccounts(ctx).filter((x) => email && x.email === email)[0];
         return a ? a.name : null;
       },
-      busy: () => {
-        const st = kiro.status(ctx, {});
-        return (st && st.running) || [];
+      busy: () => kiro.running(ctx, kiroDeps),
+      switchTo: (slug) => {
+        if (!hasKeychainConsent(ctx, opts)) {
+          throw new Error('kiro switch requires explicit Keychain consent on macOS');
+        }
+        return kiro.switchAccount(ctx, slug, kiroDeps);
       },
-      switchTo: (slug) => kiro.switchAccount(ctx, slug, {}),
     };
   }
   if (tool === 'codex') {
     const codex = await import('./codex.js');
+    const codexDeps = Object.assign(
+      {},
+      (opts && opts.run) || (ctx && ctx.run) ? { run: (opts && opts.run) || ctx.run } : {},
+      (opts && opts.codex) || {},
+    );
     return {
       accounts: () => codex.listCaptures(ctx).map((a) => ({ slug: a.slug, email: a.email })),
       active: () => {
-        const st = codex.status(ctx, {});
+        const st = codex.status(ctx, codexDeps);
         const email = st && st.live && st.live.email;
         const a = codex.listCaptures(ctx).filter((x) => email && x.email === email)[0];
         return a ? a.slug : null;
       },
-      busy: () => codex.runningProcesses(ctx, { run: undefined }) || [],
-      switchTo: (slug) => codex.switchTo(ctx, slug, {}),
+      busy: () => codex.runningProcesses(ctx, codexDeps) || [],
+      // a saved login the server refused is no target until it is captured again (a capture clears the mark)
+      usable: (slug) => {
+        const c = codex.listCaptures(ctx).filter((x) => x.slug === slug)[0];
+        return !!c && c.usable && !c.refused;
+      },
+      switchTo: async (slug) => await codex.switchTo(ctx, slug, codexDeps),
     };
   }
   if (tool === 'qoder') {
@@ -107,26 +134,72 @@ async function realAdapter(ctx, tool, opts) {
     const agyusage = await import('./agyusage.js');
     const steps = await import('./surfacesteps.js');
     const cfg = (opts && opts.agy) || {};
-    const kc = { keychain: cfg.keychain };
+    const kc = {
+      keychain: cfg.keychain,
+      platform: platformOf(ctx, opts),
+      run: cfg.run || (opts && opts.run) || (ctx && ctx.run),
+      env: (opts && opts.env) || (ctx && ctx.env),
+      allowKeychainPrompt: hasKeychainConsent(ctx, opts),
+    };
     const runner = cfg.runner;
     return {
+      requiresKeychainConsent: !cfg.keychain,
       accounts: () => agy.listCaptures(ctx).map((a) => ({ slug: a.slug, email: a.email })),
       active: () => agy.liveSlug(ctx, kc),
       busy: async () =>
         (await steps.isAgyRunning(runner || ((c, a, o) => execRun(c, a, undefined, o)))) ? ['agy'] : [],
       // a saved account whose own last reading says its Gemini pool is spent and has not reset is not a target
       usable: (slug, nowMs) => {
+        // a saved login that agy refused after a switch is held back (24 h, or until captured again)
+        if (agy.loginFailed(ctx, slug, nowMs)) return false;
         const c = agy.listCaptures(ctx).filter((x) => x.slug === slug)[0];
         const g = c && c.lastUsage ? agyusage.poolStats(c.lastUsage, 'gemini') : null;
         return !(g && g.used !== null && g.used >= 100 && g.resetsAt && Date.parse(g.resetsAt) > nowMs);
       },
-      switchTo: async (slug, from) => {
+      switchTo: async (slug, from, nowMs) => {
+        if (!cfg.keychain && !hasKeychainConsent(ctx, opts)) {
+          throw new Error('antigravity switch requires explicit Keychain consent on macOS');
+        }
         await agy.switchTo(ctx, slug, kc);
         const v = await agyusage.readUsage(ctx, { runner: runner, slug: slug, includeCredits: false });
         if (v && v.status === 'ok') return;
-        if (from) await agy.switchTo(ctx, from, kc).catch(() => {});
+        let backErr = null;
+        if (from) {
+          try {
+            await agy.switchTo(ctx, from, kc);
+          } catch (e) {
+            backErr = e || new Error('unknown error');
+          }
+        }
+        // after the rollback: it saves the live token back into this capture first
+        let holdErr = '';
+        if (v && v.refused === true) {
+          try {
+            agy.markLoginFailed(ctx, slug, typeof nowMs === 'number' ? nowMs : Date.now());
+          } catch (e) {
+            holdErr = '; the hold could not be written: ' + String((e && e.message) || e).slice(0, 80);
+          }
+        } else {
+          // no answer says nothing about the login: it stays a target
+          holdErr = ' (' + String((v && v.reason) || 'no answer').slice(0, 80) + '; not held back)';
+        }
+        if (backErr) {
+          throw new Error(
+            'agy gave no reading as ' +
+              slug +
+              ' after the move, and going back to ' +
+              from +
+              ' failed: ' +
+              String(backErr.message || backErr).slice(0, 120) +
+              holdErr,
+          );
+        }
         throw new Error(
-          'agy gave no reading as ' + slug + ' after the move; went back to ' + (from || 'the previous login'),
+          'agy gave no reading as ' +
+            slug +
+            ' after the move; went back to ' +
+            (from || 'the previous login') +
+            holdErr,
         );
       },
     };
@@ -150,7 +223,7 @@ function spentRow(rows, tool, nowMs, only) {
 /**
  * One pass. opts: { nowMs, rows (quota rows; default quotatable.buildRows), tools, adapters: { kiro, codex },
  * dryRun }. -> [{ tool, state, from, to, reason }] with state in
- * 'ok' (not spent) | 'no-reading' | 'route-around' (Copilot) | 'switched' | 'deferred' | 'no-target' | 'planned' | 'error'.
+ * 'ok' (not spent) | 'no-reading' | 'route-around' (Copilot) | 'switched' | 'deferred' | 'no-target' | 'planned' | 'keychain-skipped' | 'error'.
  */
 async function tick(ctx, opts) {
   opts = opts || {};
@@ -169,6 +242,37 @@ async function tick(ctx, opts) {
   const st = readState(ctx);
   st.resting = st.resting && typeof st.resting === 'object' ? st.resting : {};
   const out = [];
+  // A spent tool that may not be moved without a person: said once per window, never a permission window.
+  const skipForConsent = function (res, spent) {
+    const tool = res.tool;
+    res.state = 'keychain-skipped';
+    res.reason =
+      tool +
+      (res.to
+        ? ' switch from ' + res.from + ' to ' + res.to + ' skipped on macOS'
+        : ' is spent and was not moved on macOS: which account is active is not known without reading its login') +
+      ': Keychain consent required (set KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1 or run `keyflip ' +
+      tool +
+      ' switch ' +
+      (res.to || '<name>') +
+      '`)';
+    if (opts.dryRun) return;
+    st.keychainNotice = st.keychainNotice && typeof st.keychainNotice === 'object' ? st.keychainNotice : {};
+    if (st.keychainNotice[tool] && st.keychainNotice[tool].until > nowMs) return;
+    ledger.append(
+      ctx,
+      {
+        kind: 'limit.switch',
+        tool: tool,
+        surface: 'agent',
+        account: res.to,
+        result: 'keychain-skipped',
+        reason: res.reason,
+      },
+      { nowMs },
+    );
+    st.keychainNotice[tool] = { until: spent.resetsAt ? Date.parse(spent.resetsAt) : nowMs + 6 * 3600 * 1000 };
+  };
   for (const tool of tools) {
     const res = { tool: tool, state: 'ok', from: null, to: null, reason: '' };
     out.push(res);
@@ -219,6 +323,11 @@ async function tick(ctx, opts) {
         res.reason = any ? 'the active account is not spent' : 'no reading: nothing is moved on a guess';
         continue;
       }
+      const noConsent = !!ad.requiresKeychainConsent && !hasKeychainConsent(ctx, opts);
+      if (!from && noConsent) {
+        skipForConsent(res, spent);
+        continue;
+      }
       if (!from) {
         res.state = 'no-reading';
         res.reason = 'the active account is not one of the saved captures';
@@ -238,7 +347,7 @@ async function tick(ctx, opts) {
         )[0] || null;
       if (!to) {
         res.state = 'no-target';
-        res.reason = 'every other saved account is resting too';
+        res.reason = 'every other saved account is resting too, or needs a new sign-in';
         continue;
       }
       res.to = to;
@@ -246,6 +355,10 @@ async function tick(ctx, opts) {
         res.state = 'planned';
         res.reason =
           'would move ' + tool + ' from ' + from + ' to ' + to + ' (' + spent.pool + ' ' + spent.used + '% used)';
+        continue;
+      }
+      if (noConsent) {
+        skipForConsent(res, spent);
         continue;
       }
       const busy = await ad.busy();
@@ -259,7 +372,7 @@ async function tick(ctx, opts) {
         );
         continue;
       }
-      await ad.switchTo(to, from);
+      await ad.switchTo(to, from, nowMs);
       res.state = 'switched';
       res.reason =
         'the active account was spent (' +

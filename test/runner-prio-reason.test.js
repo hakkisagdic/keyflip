@@ -69,9 +69,7 @@ function listDirOrEmpty(dir) {
   return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
 }
 
-test(
-  'FAB-3819: start with --priority high and no reason is refused, leaving no job record or ledger event',
-  async function () {
+test('FAB-3819: start with --priority high and no reason is refused, leaving no job record or ledger event', async function () {
   const ctx = makeCtx();
   const fake = makeFakeSpawn();
   const ac = new AbortController();
@@ -156,9 +154,7 @@ test(
   }
 });
 
-test(
-  'FAB-3819: start with --priority high --reason stores priorityReason, writes why= to ledger, and shows in status',
-  async function () {
+test('FAB-3819: start with --priority high --reason stores priorityReason, writes why= to ledger, and shows in status', async function () {
   const ctx = makeCtx();
   config.set(ctx, 'runner.maxJobs', 1);
   const fake = makeFakeSpawn();
@@ -271,9 +267,7 @@ test(
   }
 });
 
-test(
-  'FAB-3819: run prio high requires reason, low allows omitting reason, and MCP keyflip_run_prio enforces the rule',
-  async function () {
+test('FAB-3819: run prio high requires reason, low allows omitting reason, and MCP keyflip_run_prio enforces the rule', async function () {
   const ctx = makeCtx();
   config.set(ctx, 'runner.maxJobs', 1);
   const fake = makeFakeSpawn();

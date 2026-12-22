@@ -399,12 +399,18 @@ test('pace note and pace clear with pace-pick lock held exit 75, print one line,
   assert.strictEqual(noteRes.status, 75, 'pace note exit 75, got ' + noteRes.status + ' / ' + noteRes.stderr);
   const noteLines = noteRes.stderr.trim().split('\n');
   assert.strictEqual(noteLines.length, 1);
-  assert.match(noteLines[0], /pace note is busy \(another keyflip held the lock for 1 s\); nothing was changed, try again/);
+  assert.match(
+    noteLines[0],
+    /pace note is busy \(another keyflip held the lock for 1 s\); nothing was changed, try again/,
+  );
 
   assert.strictEqual(clearRes.status, 75, 'pace clear exit 75, got ' + clearRes.status + ' / ' + clearRes.stderr);
   const clearLines = clearRes.stderr.trim().split('\n');
   assert.strictEqual(clearLines.length, 1);
-  assert.match(clearLines[0], /pace clear is busy \(another keyflip held the lock for 1 s\); nothing was changed, try again/);
+  assert.match(
+    clearLines[0],
+    /pace clear is busy \(another keyflip held the lock for 1 s\); nothing was changed, try again/,
+  );
 
   assert.strictEqual(fs.readFileSync(pace.statePath(ctx), 'utf8'), beforeState, 'pace-state.json is unchanged');
   assert.strictEqual(ledger.query(ctx, { since: '24h' }).length, beforeLedger, 'no ledger event written');

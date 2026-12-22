@@ -25,6 +25,7 @@
 const crypto = require('crypto');
 const path = require('path');
 const { LicenseStore, EventLog, TIERS, normalizeEmail } = require('./store');
+const { isSeatCount } = require('./sign');
 
 const MAX_BODY_BYTES = 1 << 16; // 64 KiB — an issue request is tiny.
 const ADMIN_TOKEN_ENV = 'KEYFLIP_ISSUER_ADMIN_TOKEN';
@@ -374,6 +375,7 @@ function createAdmin(deps) {
       expiry: rec.expiry,
       issued: rec.issuedAt,
     };
+    if (rec.seats != null) payload.seats = rec.seats;
     return signLicense(payload);
   }
 
@@ -419,9 +421,14 @@ function createAdmin(deps) {
         sendJson(res, 400, { error: 'months must be between 1 and 120' });
         return;
       }
+      const seats = body.seats == null ? null : body.seats;
+      if (seats !== null && !isSeatCount(seats)) {
+        sendJson(res, 400, { error: 'seats must be a whole number of 1 or more' });
+        return;
+      }
       let rec;
       try {
-        rec = store.create({ email: email, tier: tier, months: months, source: 'admin' });
+        rec = store.create({ email: email, tier: tier, months: months, seats: seats, source: 'admin' });
       } catch (e) {
         if (!e || e.code !== 'EPERSIST') throw e;
         log({ evt: 'admin.issue', status: 500, reason: 'store-write-failed' });
@@ -522,12 +529,18 @@ function createAdmin(deps) {
       // reissue: a NEW license for the same customer, superseding the old one.
       // The old token still works until it expires — that is the honest limit of
       // an offline license, so the reissue is the enforcement mechanism.
+      const seats = body.seats == null ? rec.seats : body.seats; // the customer keeps the seats they paid for
+      if (seats != null && !isSeatCount(seats)) {
+        sendJson(res, 400, { error: 'seats must be a whole number of 1 or more' });
+        return;
+      }
       let fresh;
       try {
         fresh = store.reissue(id, {
           email: rec.email,
           tier: rec.tier,
           months: Number.isFinite(Number(body.months)) && Number(body.months) > 0 ? Number(body.months) : rec.months,
+          seats: seats,
           source: 'admin',
         });
       } catch (e) {

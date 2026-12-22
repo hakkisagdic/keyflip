@@ -54,9 +54,14 @@ async function withPath(dir, fn) {
 function alive(pid) {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (e) {
     return e.code === 'EPERM';
+  }
+  // A container whose first process reaps nothing keeps a killed process as a zombie: it is gone, only its row is left.
+  try {
+    return !/^\d+ \(.*\) Z /s.test(fs.readFileSync('/proc/' + pid + '/stat', 'utf8'));
+  } catch {
+    return true;
   }
 }
 

@@ -41,6 +41,7 @@
 //   without a code change.
 
 const crypto = require('crypto');
+const money = require('../money');
 
 const HEADER = 'x-iyz-signature-v3';
 
@@ -71,6 +72,11 @@ function field(v) {
   return v == null ? '' : String(v);
 }
 
+// A hosted-checkout (HPP) notification carries a `token`; it is signed over other fields than a direct one.
+function isHostedCheckout(body) {
+  return Object.prototype.hasOwnProperty.call(body, 'token') && body.token != null && body.token !== '';
+}
+
 // Build the concatenated data string iyzico signed, choosing the HPP variant when
 // a `token` is present (hosted checkout) and the Direct variant otherwise.
 function signedData(secret, body, opts) {
@@ -78,7 +84,7 @@ function signedData(secret, body, opts) {
   const prepend = opts.prependSecret === false ? '' : field(secret);
   const sep = opts.separator == null ? '' : String(opts.separator);
   const parts = [];
-  if (Object.prototype.hasOwnProperty.call(body, 'token') && body.token != null && body.token !== '') {
+  if (isHostedCheckout(body)) {
     // HPP / hosted-checkout notification.
     parts.push(
       field(body.iyziEventType),
@@ -109,12 +115,37 @@ function parseBody(rawBody) {
 function eventKind(body) {
   const t = String((body && body.iyziEventType) || '').toUpperCase();
   const status = String((body && body.status) || '').toUpperCase();
-  if (/REFUND|CANCEL|CHARGEBACK/.test(t)) return 'refund';
+  // Money went back only when the refund itself succeeded: a failed one is reported with the same event family
+  // (REFUND_RETRY_FAILURE, or status FAILURE).
+  if (/REFUND|CANCEL|CHARGEBACK/.test(t)) return status === 'SUCCESS' && !/FAIL/.test(t) ? 'refund' : 'other';
   // A payment-family event only counts as a purchase when it actually succeeded.
   if (/PAYMENT|THREE_DS|BALANCE|CHECKOUT|SETTLE/.test(t)) {
     return status === 'SUCCESS' ? 'purchase' : 'other';
   }
   return 'other';
+}
+
+// The money part for the invoice ledger. iyzico writes amounts as decimals ("1250.00"). Its V3 signature covers
+// the event, the ids and the status, NOT the amount, and many notifications carry none: the ledger then waits
+// for the amount from the settlement statement instead of trusting or guessing one (signed: false). The payment
+// id is the one the signature covers and no other: with an unsigned id, one signed notice could be sent again
+// as the notice of another payment.
+function moneyOf(body, type) {
+  if (type !== 'purchase' && type !== 'refund') return null;
+  const currency = money.currencyOf(body.currency);
+  const raw = body.paidPrice != null ? body.paidPrice : body.price;
+  const paymentId = isHostedCheckout(body) ? body.iyziPaymentId : body.paymentId;
+  return {
+    kind: type === 'purchase' ? 'payment' : 'refund',
+    paymentId: paymentId == null ? null : String(paymentId),
+    refundId: type === 'refund' && body.iyziReferenceCode != null ? String(body.iyziReferenceCode) : null,
+    amount: money.parseMajor(raw, currency),
+    currency: currency,
+    tax: null,
+    cumulative: false,
+    signed: false,
+    at: typeof body.iyziEventTime === 'number' ? body.iyziEventTime : null,
+  };
 }
 
 module.exports = {
@@ -141,8 +172,10 @@ module.exports = {
   parseEvent: function (rawBody /*, headers */) {
     const body = parseBody(rawBody);
     if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const type = eventKind(body);
     return {
-      type: eventKind(body),
+      type: type,
+      money: moneyOf(body, type),
       email: body.email != null ? String(body.email) : body.buyerEmail != null ? String(body.buyerEmail) : null,
       product: body.product != null ? String(body.product) : body.productName != null ? String(body.productName) : null,
       orderId:

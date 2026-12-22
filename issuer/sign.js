@@ -3,7 +3,7 @@
 // A token is `base64url(canonicalJSON) . base64url(ed25519Signature)` and MUST
 // verify green in src/license.js verify() when that file's PUBKEY_B64 is the
 // matching public key. The canonical payload here is byte-for-byte identical to
-// src/license.js canonicalPayload() (fixed key order: email, expiry, issued, tier).
+// src/license.js canonicalPayload() (fixed key order: email, expiry, issued, [seats,] tier).
 //
 // SECURITY (read before running):
 //   * The signing key is read ONLY from issuer/private/issuer.key (0600). It is
@@ -24,14 +24,25 @@ function b64uEnc(buf) {
 // EXACT canonical bytes that get signed. Must equal src/license.js canonicalPayload():
 // keys in alphabetical order (email, expiry, issued, tier); email/issued/tier coerce
 // to '' when null/undefined, expiry coerces to null when null/undefined else String.
+// seats is written only when the license states it: without it the bytes are the ones
+// every client ever shipped can verify.
 function canonicalPayload(p) {
   p = p || {};
-  return JSON.stringify({
+  const out = {
     email: p.email == null ? '' : String(p.email),
     expiry: p.expiry == null ? null : String(p.expiry),
     issued: p.issued == null ? '' : String(p.issued),
-    tier: p.tier == null ? '' : String(p.tier),
-  });
+  };
+  if (p.seats != null) out.seats = p.seats;
+  out.tier = p.tier == null ? '' : String(p.tier);
+  return JSON.stringify(out);
+}
+
+// The client refuses a license whose seat count is not a whole number of 1..100000, so such a
+// license must never be signed: the customer would pay for one that does not open.
+const MAX_SEATS = 100000;
+function isSeatCount(n) {
+  return Number.isInteger(n) && n >= 1 && n <= MAX_SEATS;
 }
 
 // Default location of the issuer private key. KEYFLIP_ISSUER_KEY (a path, not a
@@ -60,16 +71,18 @@ function loadPrivateKey(keyPath) {
   return crypto.createPrivateKey({ key: raw, format: 'der', type: 'pkcs8' });
 }
 
-// signLicense({tier,email,expiry,issued}, privateKey) -> token string.
+// signLicense({tier,email,expiry,issued,seats?}, privateKey) -> token string. Throws on a bad seat count.
 // privateKey may be a KeyObject, a PEM/DER string, or a Buffer; anything non-object
 // is coerced via createPrivateKey. Pure Ed25519 (algorithm = null).
 function signLicense(fields, privateKey) {
   fields = fields || {};
+  if (fields.seats != null && !isSeatCount(fields.seats)) throw new Error('seats must be a whole number of 1 or more');
   const canonical = canonicalPayload({
     tier: fields.tier,
     email: fields.email,
     expiry: fields.expiry,
     issued: fields.issued,
+    seats: fields.seats,
   });
   const key =
     privateKey && typeof privateKey === 'object' && !Buffer.isBuffer(privateKey)
@@ -99,13 +112,19 @@ function parseFlags(argv) {
   return out;
 }
 
-// `node issuer/sign.js --tier pro --email a@b.co [--expiry ISO] [--issued ISO]`
+// `node issuer/sign.js --tier pro --email a@b.co [--expiry ISO] [--issued ISO] [--seats N]`
 // Reads the key from issuer/private/issuer.key (NEVER from argv) and prints only
 // the token. --expiry omitted => perpetual (null). --issued omitted => now.
 function main(argv) {
   const f = parseFlags(argv);
   if (!f.tier || typeof f.tier !== 'string') {
     process.stderr.write('sign: --tier is required (free|pro|team|enterprise)\n');
+    process.exitCode = 1;
+    return;
+  }
+  const seats = f.seats === undefined ? null : Number(f.seats);
+  if (seats !== null && !isSeatCount(seats)) {
+    process.stderr.write('sign: --seats needs a whole number of 1 or more\n');
     process.exitCode = 1;
     return;
   }
@@ -124,6 +143,7 @@ function main(argv) {
       email: typeof f.email === 'string' ? f.email : '',
       expiry: typeof f.expiry === 'string' ? f.expiry : null,
       issued: typeof f.issued === 'string' ? f.issued : new Date().toISOString(),
+      seats: seats,
     },
     key,
   );
@@ -138,5 +158,6 @@ module.exports = {
   signLicense: signLicense,
   loadPrivateKey: loadPrivateKey,
   canonicalPayload: canonicalPayload,
+  isSeatCount: isSeatCount,
   defaultKeyPath: defaultKeyPath,
 };

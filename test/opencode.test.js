@@ -10,6 +10,7 @@ import path from 'path';
 import * as opencode from '../src/opencode.js';
 import * as conversations from '../src/conversations.js';
 import * as convindex from '../src/convindex.js';
+import * as config from '../src/config.js';
 import { makeCtx } from './helpers.js';
 
 function hasSqlite3() {
@@ -381,6 +382,60 @@ test(
       assert.strictEqual(discWal[0].sessionId, 'ses_wal');
       const conv = conversations.load(ctx, discWal[0], {});
       assert.strictEqual(conv.messages[0].text, 'Hello from WAL');
+    } finally {
+      opencode.storeCache.clear();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'conv.extraOpencodeDbs: a database outside the known folders is discovered, indexed and found by search (FAB-5087)',
+  { skip: hasSqlite3() ? false : 'sqlite3 CLI not installed' },
+  async function () {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-oc-extra-'));
+    const chat = function (dir, sid, text) {
+      fs.mkdirSync(dir, { recursive: true });
+      const db = path.join(dir, 'opencode.db');
+      cp.execFileSync('sqlite3', [db], {
+        input:
+          makeOpencodeSchemaSql().join('\n') +
+          `\nINSERT INTO session VALUES('${sid}','p',NULL,'s','/work/x','Title ${sid}',1762000000000,1762000005000);\n` +
+          `INSERT INTO message VALUES('m1','${sid}',1762000001000,1762000001000,'{"role":"user"}');\n` +
+          `INSERT INTO part VALUES('p1','m1','${sid}',1762000001001,1762000001001,'{"type":"text","text":"${text}"}');\n`,
+      });
+      return db;
+    };
+    try {
+      const ctx = makeCtx({ home: tmp });
+      ctx.env = {};
+      chat(path.join(tmp, '.local', 'share', 'opencode'), 'ses_home', 'the usual place');
+      const outside = path.join(tmp, 'jobs', 'data');
+      const db = chat(path.join(outside, 'opencode'), 'ses_job', 'narwhalmarker coding job');
+      const seen = () => conversations.discover(ctx, { apps: ['opencode'] }).map((s) => s.sessionId);
+      assert.deepStrictEqual(seen(), ['ses_home']);
+
+      // The data folder, its ~ form and the file itself all name one database, which is read once.
+      config.set(ctx, 'conv.extraOpencodeDbs', [outside, '~/jobs/data/opencode', db].join(', '));
+      assert.deepStrictEqual(seen().sort(), ['ses_home', 'ses_job']);
+      const rep = await convindex.build(ctx, { embed: false });
+      assert.strictEqual(rep.stats.sources, 2);
+      const hit = await convindex.search(ctx, 'narwhalmarker', {});
+      assert.deepStrictEqual(
+        hit.hits.map((h) => h.id),
+        ['opencode:ses_job'],
+      );
+
+      // A named place without a database is reported, and hides nothing.
+      const gone = path.join(tmp, 'nowhere');
+      config.set(ctx, 'conv.extraOpencodeDbs', JSON.stringify([db, gone]));
+      const disc = conversations.discover(ctx, { apps: ['opencode'] });
+      assert.strictEqual(disc.length, 2);
+      assert.deepStrictEqual(
+        disc.storeIssues.map((i) => i.path),
+        [gone],
+      );
+      assert.match(disc.storeIssues[0].error, /conv\.extraOpencodeDbs/);
     } finally {
       opencode.storeCache.clear();
       fs.rmSync(tmp, { recursive: true, force: true });

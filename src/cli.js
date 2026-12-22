@@ -29,12 +29,15 @@ import * as backup from './backup.js';
 import * as share from './share.js';
 import * as skill from './skill.js';
 import * as mcpreg from './mcpreg.js';
+import * as _mcpregcli from './cmd/mcpreg.js';
+import * as _mcprun from './mcprun.js';
 import * as desktopgw from './desktopgw.js';
 import * as importcreds from './importcreds.js';
 import * as auditview from './auditview.js';
 import * as cost from './cost.js';
 import * as prices from './prices.js';
 import * as router from './router.js';
+import * as proxycache from './proxycache.js';
 import * as sync from './sync.js';
 import * as sessions from './sessions.js';
 import * as mcp from './mcp.js';
@@ -48,6 +51,7 @@ import * as tiers from './tiers.js';
 import * as uninstallmod from './uninstall.js';
 import * as exec from './exec.js';
 import { run } from './exec.js';
+import * as _keychainwait from './keychainwait.js';
 import dgram from 'dgram';
 
 // Transport auto-detection for fleet (LAN → Tailscale → shared folder)
@@ -91,6 +95,7 @@ import * as _browserswitch from './browserswitch.js';
 import * as _browserplan from './browserplan.js';
 import * as _kiro from './kiro.js';
 import * as _kiroapikey from './kiroapikey.js';
+import * as _kiroexec from './kiroexec.js';
 import * as _loginhealth from './loginhealth.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _antigravity from './antigravity.js';
@@ -116,6 +121,7 @@ import * as _kfreplay from './kfagent/replay.js';
 import { redact } from './redact.js';
 import * as _groups from './groups.js';
 import * as _budget from './budget.js';
+import * as budgetkeys from './budgetkeys.js';
 import * as _shellhook from './shellhook.js';
 import * as _notify from './notify.js';
 import * as _orchestrator from './orchestrator.js';
@@ -137,6 +143,7 @@ import * as _qr from './qr.js';
 import * as _lan from './lantransfer.js';
 import { makeCmdFleet } from './cmd/fleet.js';
 import { makeCmdConvWrites, CONV_WRITES_USAGE } from './cmd/convwrites.js';
+import { makeCmdConvWhy, CONV_WHY_USAGE } from './cmd/convwhy.js';
 import { makeCmdRetention } from './cmd/retention.js';
 import * as _relayserver from './relayserver.js';
 import * as _rt from './relaytransfer.js';
@@ -174,6 +181,9 @@ import * as _checkpoint from './checkpoint.js';
 import * as _handoffmod from './handoff.js';
 import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
+import * as _convquery from './convquery.js';
+import * as _convforget from './convforget.js';
+import { embedUrlFailureText } from './embedlink.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
 import * as _convmask from './convmask.js';
@@ -194,6 +204,7 @@ import * as _desktopsurface from './desktopsurface.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnercli from './runnercli.js';
 import * as _kfstate from './kfstate.js';
+import { fmtLoopStats } from './runnerloopstats.js';
 import * as _switchgate from './switchgate.js';
 import * as _desktophold from './desktophold.js';
 import * as _pacecli from './pacecli.js';
@@ -260,6 +271,8 @@ const VCS_CONV_SUBS = new Set([
   'verify',
   'writes',
   'file',
+  'why',
+  'score',
 ]);
 const VCS_CONTEXT_SUBS = new Set(['init', 'status', 'show', 'decision', 'task', 'sync']);
 const VCS_GROUP_SUBS = new Set(['list', 'members', 'tag', 'untag']);
@@ -296,16 +309,16 @@ const VCS_CLAUDE_PROFILES_SUBS = new Set([
 const VCS_SUBCOMMANDS = {
   provider: new Set(['add', 'fork', 'list', 'catalog', 'presets', 'models', 'use', 'off', 'official', 'remove', 'rm']),
   secrets: new Set(['list', 'tolerate', 'untolerate']),
-  pools: new Set(['record', 'parked', 'park', 'unpark', 'watch', 'history']),
+  pools: new Set(['pick', 'record', 'parked', 'park', 'unpark', 'watch', 'history', 'sample']),
   quota: new Set(['record', 'sources']),
   backup: new Set(['now', 'create', 'list', 'restore', 'prune']),
-  mcpreg: new Set(['add', 'list', 'surfaces', 'enable', 'disable', 'remove', 'rm', 'import']),
+  mcpreg: new Set(['add', 'list', 'surfaces', 'enable', 'disable', 'remove', 'rm', 'import', 'set']),
   gateway: new Set(['use', 'off', 'restore', 'status']),
   desktop: new Set(['resume-pending', 'gateway-experimental']),
   sync: new Set(['test', 'push', 'pull']),
   group: VCS_GROUP_SUBS,
   groups: VCS_GROUP_SUBS,
-  budget: new Set(['status', 'set', 'clear']),
+  budget: new Set(['status', 'set', 'clear', 'key']),
   api: new Set(['add', 'set', 'orgs', 'status', 'list', 'remove', 'test']),
   llm: new Set(['status', 'set', 'off', 'reset', 'test']),
   notify: new Set(['status', 'set', 'off', 'send', 'test']),
@@ -314,10 +327,10 @@ const VCS_SUBCOMMANDS = {
   team: new Set(['list', 'publish', 'pull', 'members', 'add-member', 'remove-member']),
   policy: new Set(['list', 'allow', 'deny', 'remove', 'rm', 'default', 'check']),
   vault: new Set(['status', 'use', 'off']),
-  route: new Set(['list', 'set', 'clear', 'arbitrage']),
+  route: new Set(['list', 'set', 'clear', 'arbitrage', 'explain']),
   cache: new Set(['status', 'purge']),
   swarm: new Set(['run', 'ping', 'drain', 'results', 'trust', 'untrust', 'trusted']),
-  license: new Set(['status', 'activate', 'deactivate']),
+  license: new Set(['status', 'trial', 'usage', 'activate', 'deactivate']),
   config: new Set(['list', 'get', 'set', 'unset']),
   versioning: new Set(['on', 'enable', 'off', 'disable']),
   pace: new Set(['hook', 'clear', 'note', 'run', 'install', 'uninstall', 'supervisor']),
@@ -460,7 +473,7 @@ const VCS_CONV_WRITES_SUBS = new Set(['search', 'paths', 'status']);
 const VCS_BACKUPS_RESTORE_SUBS = new Set(['restore']);
 const VCS_ENTER_LEAVE_SUBS = new Set(['enter', 'leave']);
 const VCS_SUBCOMMANDS_L2 = {
-  'kiro apikey': new Set(['list', 'add', 'remove', 'rm', 'test']),
+  'kiro apikey': new Set(['list', 'add', 'remove', 'rm', 'test', 'exec']),
   'autoswitch service': new Set(['install', 'refresh', 'status', 'uninstall']),
   'mcp token': new Set(['new', 'list', 'revoke']),
   'context decision': VCS_CTX_DECISION_SUBS,
@@ -545,7 +558,36 @@ function print(s) {
 }
 function jsonOut(obj) {
   if (!JSON_MODE) return;
-  process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, obj)) + '\n');
+  // A Keychain read that timed out or was skipped makes the answer incomplete: say which items were not read
+  // (FAB-5184). The answer itself is still delivered, with the same exit code.
+  const kc = _keychainwait.report(KEYCHAIN_MARK);
+  const body =
+    kc && obj && typeof obj === 'object' && !Array.isArray(obj) && obj.keychain === undefined
+      ? Object.assign({}, obj, { keychain: kc })
+      : obj;
+  process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, body)) + '\n');
+}
+// Where this run's Keychain records start (main() sets it; an in-process caller may run main() more than once).
+let KEYCHAIN_MARK = 0;
+let keychainExitLine = false;
+function sayUnreadKeychainOnExit() {
+  if (keychainExitLine) return;
+  keychainExitLine = true;
+  process.once('exit', function () {
+    const kc = _keychainwait.report(0);
+    if (!kc) return;
+    try {
+      // writeSync: an async stderr write to a pipe can be lost at exit on macOS.
+      fs.writeSync(
+        2,
+        'keyflip: the Keychain did not answer, so these items were not read: ' +
+          kc.unread.join(', ') +
+          '. This answer is incomplete.\n',
+      );
+    } catch {
+      /* stderr is closed: the JSON field still says it */
+    }
+  });
 }
 function fail(msg, extra) {
   const safe = redact(String(msg == null ? '' : msg));
@@ -579,8 +621,10 @@ function usage() {
   print('                                 captures each account (no browser drive)');
   print('  keyflip login [name] [--email x] [--fresh|--manual] [--sso] [--console]   sign in via the');
   print('                                 official flow and capture it (isolated — current login NOT');
-  print('                                 disturbed; --fresh clears the browser first; --manual pastes');
-  print('                                 the code/URL; --sso = enterprise SSO; --console = Console acct)');
+  print('                                 disturbed; a saved name takes only its own account; --fresh clears');
+  print(
+    '                                 the browser first; --manual pastes the code/URL; --sso = enterprise SSO; --console = Console acct)',
+  );
   print('  keyflip login <name> --long-lived   one browser click for a ONE-YEAR CLI token (setup-token');
   print('                                 flow); switches use it when the normal login is dead.');
   print('                                 Inference-only: Remote Control / Claude in Chrome need a full login');
@@ -632,6 +676,14 @@ function usage() {
   print(
     '  keyflip pools --burn-risk [--json]   only the resetting pools that are on course to reset unused (pace alarm)',
   );
+  print(
+    "  keyflip pools --compute [--line] [--json]   computing power only: Kaggle, Colab, this Mac's GPU and Neural Engine; --line = one line for a report",
+  );
+  print(
+    '  keyflip pools usable <source>[:<account>] [--json]   answer from saved readings whether a pool can take a job now (no readers, no network)',
+  );
+  print('  keyflip pools pick <source> [--json]   the account that can take the next job (exit 0 its name, 1 none and');
+  print('                                 why, 2 unknown source); kiro: the login, then the API key accounts');
   print('  keyflip pools parked [--json]  read only parked.json (no readers, no network)');
   print(
     '  keyflip pools park <key> (--until <iso> | --detect) [--reason <text>] --by <who>   mark an exhausted pool parked',
@@ -654,6 +706,9 @@ function usage() {
   print(
     '  keyflip mcpreg [add [--surfaces <ids|all>]|list [--json]|surfaces|enable|disable|import]   one MCP registry, projected into every agent keyflip can write',
   );
+  print('                                 add <name> --url <url> [--transport http|sse] [--headers-helper <cmd>]:');
+  print('                                 a remote server; enable <name> --local|--project [--dir D]: one project');
+  print('  keyflip mcpreg set [<set> <server...> | list | show <set> | remove <set>]   named MCP sets for run --mcp');
   print('  keyflip gateway use <provider> | off   route the Claude DESKTOP app through a provider gateway');
   print('  keyflip sync [push|pull|test] --url <webdav> --passphrase-file <f> [--allow-partial]');
   print('                                 encrypted cross-device sync');
@@ -769,9 +824,15 @@ function usage() {
   print('  keyflip browser [status|logout|capture|sync]  BROWSER claude.ai account: capture saves it under an');
   print('                                 account (so `keyflip chat --as` can read it), sync restores one;');
   print('                                 logout clears it — the Chrome extension inherits this session');
+  print(
+    "                                 capture and sync (browser closed) carry the Claude extension's own sign-in too",
+  );
   print('  keyflip kiro apikey [add|list|test|remove]  Kiro API key (KIRO_API_KEY) references in the Keychain;');
-  print('                                 add --keychain-service <name> | --key-file -; value never printed');
-  print('  keyflip kiro [status|list|capture|switch|usage]  KIRO CLI (Keychain) + IDE (~/.aws/sso/cache):');
+  print(
+    '                                 add --keychain-service <name> | --key-file -; --length to read bytes (off by default)',
+  );
+  print('                                 `kiro apikey exec <name> -- <cmd>` runs a command as that account');
+  print('  keyflip kiro [status|list|capture|switch|check|usage]  KIRO CLI (Keychain) + IDE (~/.aws/sso/cache):');
   print('                                 capture both surfaces, switch with --dry-run/--force, read IDE');
   print('                                 usage; `kiro import <slug>` migrates keyflip:surface:kiro:* captures');
   print(
@@ -789,6 +850,11 @@ function usage() {
   print('  keyflip proxy start [--wire] | stop | status | stats');
   print('                                 command-started failover proxy (429/5xx → next account; honors');
   print('                                 Retry-After, parks failing accounts, x-keyflip-* debug headers)');
+  print('                                 `config set proxy.guard report|mask|block` checks requests for');
+  print('                                 personal data and secrets before they leave (default: off);');
+  print('                                 `config set proxy.translate true` lets OpenAI-style clients and');
+  print('                                 providers work with Anthropic-style ones (not over a subscription);');
+  print('                                 `config set proxy.cache true` answers a repeated request from disk');
   print('  keyflip cooldown [clear <acct>|--all]   per-account cooldown readout / reset');
   print('  keyflip tier [<acct> <tier|auto>]       subscription tier per account (Free≠Opus): what the');
   print('                                 proxy may route to, and a manual override when detection is wrong');
@@ -859,6 +925,13 @@ function usage() {
     '  keyflip group [list|members <g>|tag <acct> <g…>|untag <acct> <g>]   tag accounts into pools; `next --group <g>` rotates within one',
   );
   print('  keyflip budget [status|set <acct> --5h N --7d N|clear <acct>]   usage ceilings + breach/near-breach alerts');
+  print('  keyflip budget key [list|create <label> [--usd N|--try N] [--rpm N]|revoke <label>|');
+  print(
+    '                                 boost <label> --usd N|--try N --minutes N|--hours N]   virtual keys for the proxy:',
+  );
+  print(
+    '                                 spend cap, request limit, temporary raise (API-key and local providers only)',
+  );
   print(
     '  keyflip llm [status|set --provider claude|ollama|openai [--model M] [--base-url U] [--key-env NAME]|test [--timeout ms]|off]   what runs dream/distill/recall, and whose quota it burns (keys are named, never stored)',
   );
@@ -887,7 +960,7 @@ function usage() {
   );
   print('  keyflip vault <status|use op|bw|vault|off>   store credentials in 1Password / Bitwarden / HashiCorp Vault');
   print(
-    '  keyflip route <list|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   model routing/arbitrage + response cache',
+    '  keyflip route <list|explain <model> [--strategy cost|latency|composite]|set <model> <provider>|clear|arbitrage on|off> · keyflip cache <status|purge>   model routing/arbitrage + response cache',
   );
   print('  keyflip post --to <webhook> [--status]   post status/events to a Slack/Discord/generic webhook');
   print(
@@ -923,7 +996,7 @@ function usage() {
   print(
     '                                 (needs KEYFLIP_BRAIN=1 + GEMINI_API_KEY; only PROPOSES — never runs anything on its own)',
   );
-  print('  keyflip license <status|activate <file>>   offline license (open-core; paid tiers)');
+  print('  keyflip license <status|trial|usage|activate <file>>   offline license (open-core; paid tiers)');
   print(
     '  keyflip agent <status [--json]|rehearse [--to <acct>] [--dry-run]|abort|ab>   Desktop switch agent control, rehearsal & A/B replay',
   );
@@ -932,6 +1005,8 @@ function usage() {
   );
   print('  keyflip run <name> [-- args]  PARALLEL session: run Claude as that account in THIS');
   print('                                 terminal only (asks first; --no-share = bare profile)');
+  print('  keyflip run [<name>] --mcp <set> [-- args]   Claude with only the MCP servers of that set (no name and no');
+  print('                                 linked directory: the current login); also run --owner … and run-job');
   print(
     '  keyflip run --owner <tool>:<name> [--critical-lock P] [--critical] [--cwd D] [--log F] [--label L] -- <cmd>',
   );
@@ -1269,7 +1344,13 @@ async function cmdSwitch(ctx, rest) {
   }
   const browserJson = function (res) {
     return res
-      ? { synced: res.synced, already: res.already, skipped: res.skipped, unverified: res.unverified || [] }
+      ? {
+          synced: res.synced,
+          already: res.already,
+          skipped: res.skipped,
+          unverified: res.unverified || [],
+          extensions: res.extensions || [],
+        }
       : undefined;
   };
 
@@ -1351,6 +1432,23 @@ async function cmdSwitch(ctx, rest) {
         'The desktop switch is still waiting (' +
           why +
           '). It stays recorded as pending; see: keyflip agent status. Nothing was changed.',
+      );
+    // The login was swapped in both: only what came after it did not go well.
+    if (out.state === 'unverified')
+      return fail(
+        'The desktop app was restarted on the login of ' +
+          (em || name) +
+          ', but the account it is on now could not be checked (unverified: ' +
+          why +
+          '). Look at the account shown in Claude.',
+      );
+    if (out.state === 'open-failed')
+      return fail(
+        'The login of ' +
+          (em || name) +
+          ' was put in place, but Claude did not open again (' +
+          why +
+          '). Open it yourself.',
       );
     return fail(
       'The desktop app was not switched (' +
@@ -1496,7 +1594,11 @@ async function cmdSwitch(ctx, rest) {
     // bridge won't connect across accounts.
     let browserRes = null;
     if (surfaces.browser) browserRes = await browserLeg();
-    else if (!JSON_MODE && _browser.supported(ctx.platform)) {
+    else if (
+      !JSON_MODE &&
+      _browser.supported(ctx.platform) &&
+      (ctx.platform !== 'darwin' || process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1')
+    ) {
       try {
         {
           const browser = _browser;
@@ -2108,6 +2210,7 @@ function printAutoswitchPlan(p) {
     'Now: ' + style.bold(verb) + ' — ' + d.reason + (d.target ? style.dim(' (Claude Desktop follows when idle)') : ''),
   );
   if (d.returnHeld) print(style.dim('  ' + d.returnHeld));
+  if (d.waitsForTurn) print(style.dim('  waits until ' + d.waitsForTurn.until + ' at most: ' + d.waitsForTurn.reason));
   if (d.action === 'stay' || d.action === 'wait')
     print(
       'At ' +
@@ -2207,7 +2310,12 @@ async function cmdFailover(ctx, rest) {
     const ready = await _failover.gatewayReady(ctx, { plan: p, fetch: ctx.fetch });
     const exh = _failover.exhausted(ctx);
     const cleanupPending = _failover.cleanupPending(ctx);
-    const bsSt = _browserswitch.status(ctx, { run: ctx.run });
+    const readKeychain = Array.isArray(rest) && rest.indexOf('--read-keychain') !== -1;
+    const bsSt = _browserswitch.status(ctx, {
+      run: ctx.run,
+      readKeychain: readKeychain,
+      noKeychainPrompt: !readKeychain,
+    });
     let cliTarget = 'launcher';
     try {
       cliTarget = _cfg.get(ctx, 'failover.cliTarget') || 'launcher';
@@ -2217,8 +2325,11 @@ async function cmdFailover(ctx, rest) {
     const cliSurf = st ? st.surface || 'cli-launcher' : cliTarget === 'settings' ? 'cli-settings' : 'cli-launcher';
     const chromeSummary =
       bsSt && bsSt.chrome
-        ? (bsSt.chrome.signedIn ? emailDomainLabel(bsSt.chrome.account, bsSt.chrome.email) : 'not signed in') +
-          ' — not rotated; not on the gateway (cannot use it)'
+        ? (bsSt.chrome.keychainSkipped
+            ? 'unknown (keychain skipped)'
+            : bsSt.chrome.signedIn
+              ? emailDomainLabel(bsSt.chrome.account, bsSt.chrome.email)
+              : 'not signed in') + ' — not rotated; not on the gateway (cannot use it)'
         : 'not rotated; not on the gateway (cannot use it)';
     const surfaces = {
       cli: cliSurf,
@@ -2631,6 +2742,20 @@ async function cmdAutoswitch(ctx, rest) {
           })
           .catch(function () {});
       }
+    } else if (r.state === 'deferred') {
+      print(
+        '[' +
+          at +
+          '] ' +
+          r.active.name +
+          ' → ' +
+          r.target +
+          ' waits: ' +
+          r.reason +
+          '; it moves when the turn ends, at 100% used, or at ' +
+          nowIso(Date.parse(r.waitUntil)),
+      );
+      logmod.log('autoswitch: ' + r.active.name + ' -> ' + r.target + ' waits for a turn on a warm prompt cache');
     } else if (r.state === 'failover-engaged') {
       if (r.limitHit) {
         print(formatAutoswitchTickLine(r, { at: at, threshold: threshold, timeZone: ctx.timeZone }));
@@ -2752,7 +2877,14 @@ async function cmdAutoswitch(ctx, rest) {
     const dk = r && r.desktop;
     if (dk && dk.line && dk.state !== 'below') {
       const dkAt = nowIso();
-      print('[' + dkAt + '] ' + (dk.state === 'no-target' || dk.state === 'cooldown' ? style.warn(dk.line) : dk.line));
+      print(
+        '[' +
+          dkAt +
+          '] ' +
+          (dk.state === 'no-target' || dk.state === 'cooldown' || dk.state === 'unchecked'
+            ? style.warn(dk.line)
+            : dk.line),
+      );
       logmod.log('autoswitch: ' + dk.line);
     }
     const to = r && r.switchedTo;
@@ -3379,8 +3511,10 @@ function cmdBudget(ctx, rest) {
       print(existed ? '🗑  cleared budget for ' + name : 'no budget set for ' + name);
       return;
     }
+    case 'key':
+      return budgetkeys.run(ctx, args, { json: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail, style: style });
     default:
-      return fail('unknown: keyflip budget ' + sub + ' (use: status | set | clear)');
+      return fail('unknown: keyflip budget ' + sub + ' (use: status | set | clear | key)');
   }
 }
 
@@ -3684,6 +3818,9 @@ async function cmdRunJob(ctx, rest) {
     const i = rest.indexOf(n);
     return i !== -1 ? rest[i + 1] : undefined;
   };
+  const mcpFlag = _mcprun.takeFlag(rest);
+  if (mcpFlag.error) return fail(mcpFlag.error);
+  rest = mcpFlag.rest;
   const group = fv('--group');
   const strategy = fv('--strategy') || 'best';
   const prompt = rest
@@ -3692,10 +3829,11 @@ async function cmdRunJob(ctx, rest) {
     })
     .join(' ')
     .trim();
-  if (!prompt) return fail('usage: keyflip run-job "<prompt>" [--group <g>] [--strategy best|next-available]');
+  if (!prompt)
+    return fail('usage: keyflip run-job "<prompt>" [--group <g>] [--strategy best|next-available] [--mcp <set>]');
   let job;
   try {
-    job = orchestrator.enqueue(ctx, { prompt: prompt, cwd: process.cwd(), group: group });
+    job = orchestrator.enqueue(ctx, { prompt: prompt, cwd: process.cwd(), group: group, mcp: mcpFlag.set });
   } catch (e) {
     return fail(e.message);
   }
@@ -4410,9 +4548,32 @@ function cmdRoute(ctx, rest) {
       print('arbitrage: ' + (v ? 'on' : 'off'));
       return;
     }
+    case 'explain': {
+      const i = args.indexOf('--strategy');
+      const usageText = 'usage: keyflip route explain <model> [--strategy cost|latency|composite]';
+      const model = args[0];
+      if (!model || model.indexOf('--') === 0 || (i !== -1 && !args[i + 1])) return fail(usageText);
+      let r;
+      try {
+        r = router.route(ctx, { model: model, strategy: i === -1 ? undefined : args[i + 1] });
+      } catch (e) {
+        return fail(e.message);
+      }
+      if (JSON_MODE) {
+        jsonOut(r);
+        return;
+      }
+      print(model + ' → ' + (r.provider || 'no provider') + '  (' + r.reason + ')');
+      (r.ranked || []).forEach(function (row) {
+        print('  ' + row.name + '  score ' + (row.score === null ? '?' : row.score));
+      });
+      return;
+    }
     default:
       return fail(
-        'unknown: keyflip route ' + sub + ' (use: list | set <model> <provider> | clear <model> | arbitrage <on|off>)',
+        'unknown: keyflip route ' +
+          sub +
+          ' (use: list | explain <model> | set <model> <provider> | clear <model> | arbitrage <on|off>)',
       );
   }
 }
@@ -4421,13 +4582,29 @@ function cmdCache(ctx, rest) {
   const args = rest.slice(1);
   if (sub === 'status' || sub === undefined) {
     const s = router.cacheStatus(ctx);
+    const saved = proxycache.savings(ctx);
     if (JSON_MODE) {
-      jsonOut(s);
+      jsonOut(Object.assign({}, s, { savings: saved }));
       return;
     }
     print('Response cache (' + s.dir + '):');
     print('  entries: ' + s.count + ' / ' + s.cap + '   ' + s.bytes + ' bytes');
     if (s.oldest) print('  oldest: ' + s.oldest + '   newest: ' + s.newest);
+    if (saved.hits) {
+      print(
+        '  saved: ' +
+          saved.hits +
+          ' request(s), ' +
+          (saved.inputTokens + saved.outputTokens) +
+          ' tokens, ~' +
+          cost.fmtUsd(saved.savedUsd) +
+          (saved.savedTry !== null ? ' (' + saved.savedTry.toFixed(2) + ' TRY)' : '') +
+          ' list price' +
+          (saved.estimated ? ' (est)' : ''),
+      );
+      if (saved.savedTry !== null && saved.withoutRate)
+        print('  (the TRY figure leaves out ' + saved.withoutRate + ' hit(s) made while no exchange rate was set)');
+    }
     return;
   }
   if (sub === 'purge') {
@@ -4660,6 +4837,10 @@ function cmdLicense(ctx, rest) {
           expiry: s.expiry,
           valid: s.valid,
           reason: s.reason,
+          seats: s.seats,
+          daysLeft: s.daysLeft,
+          graceEndsAt: s.graceEndsAt,
+          trial: s.trial,
           features: feats,
           enforcement: enforced,
         });
@@ -4667,7 +4848,17 @@ function cmdLicense(ctx, rest) {
       }
       print(style.bold('plan: ') + lic.tier(ctx) + (s.valid ? '' : '  (' + s.reason + ')'));
       if (s.email) print('email:  ' + s.email);
-      if (s.expiry) print('expiry: ' + s.expiry);
+      if (s.seats) print('seats:  ' + s.seats);
+      if (s.expiry)
+        print(
+          'expiry: ' +
+            s.expiry +
+            (s.valid && s.daysLeft !== null
+              ? '  (' + s.daysLeft + ' day' + (s.daysLeft === 1 ? '' : 's') + ' left)'
+              : ''),
+        );
+      if (s.trial) print('trial:  the pro plan, once per machine; it ends at the expiry above');
+      if (s.graceEndsAt) print('grace:  paid features keep working until ' + s.graceEndsAt);
       print('features: ' + (feats.length ? feats.join(', ') : '(none — free)'));
       // Say whether the paywall is actually gating anything. A valid pro
       // license with enforcement off means "nothing is locked yet" — without
@@ -4699,9 +4890,42 @@ function cmdLicense(ctx, rest) {
           ' activated ' +
           r.tier +
           ' plan' +
+          (r.seats ? ' (' + r.seats + ' seat' + (r.seats === 1 ? '' : 's') + ')' : '') +
           (r.email ? ' for ' + r.email : '') +
           (r.expiry ? ' (expires ' + r.expiry + ')' : ''),
       );
+      return;
+    }
+    case 'trial': {
+      let r;
+      try {
+        r = lic.startTrial(ctx);
+      } catch (e) {
+        return fail(e.message);
+      }
+      if (JSON_MODE) {
+        jsonOut(r);
+        return;
+      }
+      print(style.ok('✅') + ' the ' + r.tier + ' plan is open for ' + lic.TRIAL_DAYS + ' days, until ' + r.expiry);
+      return;
+    }
+    case 'usage': {
+      const u = lic.valueSummary(ctx);
+      if (JSON_MODE) {
+        jsonOut(Object.assign({ enforcement: lic.enforcementEnabled() }, u));
+        return;
+      }
+      const row = function (label, key) {
+        print('  ' + label.padEnd(44) + String(u.thisMonth[key]).padStart(8) + String(u.total[key]).padStart(8));
+      };
+      print('What keyflip did here'.padEnd(46) + u.month.padStart(8) + 'all'.padStart(8));
+      row('left an account at its limit', 'limitSwitches');
+      row('used quota before it expired', 'earlySwitches');
+      row('moved the desktop app', 'desktopSwitches');
+      row('kept working through the API gateway', 'apiFailovers');
+      if (!lic.enforcementEnabled())
+        print(style.dim('  Nothing is counted while the paywall is off (KEYFLIP_LICENSING is not set).'));
       return;
     }
     case 'deactivate': {
@@ -4714,7 +4938,7 @@ function cmdLicense(ctx, rest) {
       return;
     }
     default:
-      return fail('usage: keyflip license <status|activate <file>|deactivate>');
+      return fail('usage: keyflip license <status|trial|usage|activate <file>|deactivate>');
   }
 }
 
@@ -5322,11 +5546,14 @@ async function cmdProviderAdd(ctx, rest) {
   if (!baseUrl && preset) baseUrl = preset.baseUrl;
   if (!name || !baseUrl)
     return fail(
-      'usage: keyflip provider add <name> --base-url <url> [--auth-scheme bearer|api-key] [--model default=… --model haiku=…] [--endpoint <url>]… [--key-file <file|-> | --key-file-ref <path>]',
+      'usage: keyflip provider add <name> --base-url <url> [--auth-scheme bearer|api-key] [--compat anthropic|openai] [--model default=… --model haiku=…] [--endpoint <url>]… [--key-file <file|-> | --key-file-ref <path>]',
     );
   if (!/^https?:\/\//.test(baseUrl)) return fail('--base-url must be an http(s) URL');
   const asi = rest.indexOf('--auth-scheme');
   const authScheme = asi !== -1 ? rest[asi + 1] : preset ? preset.authScheme : 'bearer';
+  const ci = rest.indexOf('--compat');
+  const compat = ci !== -1 ? rest[ci + 1] : preset ? preset.compat : 'anthropic';
+  if (compat !== 'openai' && compat !== 'anthropic') return fail('--compat must be anthropic or openai');
   // The API key is a secret: read it from a file/stdin (never argv, never `ps`). --key-file-ref
   // stores only the PATH of a 0600 key file, read at every call (FAB-5439) — never a copy.
   let key = null;
@@ -5352,7 +5579,7 @@ async function cmdProviderAdd(ctx, rest) {
     meta = provider.add(ctx, name, {
       baseUrl: baseUrl,
       authScheme: authScheme,
-      compat: preset ? preset.compat : 'anthropic',
+      compat: compat,
       key: key,
       keyFileRef: keyFileRef,
       models: models,
@@ -5378,7 +5605,7 @@ async function cmdProviderAdd(ctx, rest) {
     print(
       style.warn('⚠') +
         ' this endpoint speaks the OpenAI chat API — Claude Code cannot use it directly.' +
-        ' Point ANTHROPIC_BASE_URL at an Anthropic-compatible gateway, or use it via the proxy/router.',
+        ' Let the proxy translate: keyflip config set proxy.translate true, then keyflip proxy start.',
     );
   if (preset && preset.docs) print('Docs: ' + preset.docs);
   print('Activate it with:  keyflip use ' + name + '    (back to your subscription:  keyflip provider off)');
@@ -5562,7 +5789,7 @@ async function cmdProviderUse(ctx, name) {
         ' ' +
         name +
         ' speaks the OpenAI chat API — Claude Code expects the Anthropic Messages API.' +
-        ' Only use it with an Anthropic-compatible gateway on that URL.',
+        ' Use it through the proxy: keyflip config set proxy.translate true, then keyflip proxy start --wire.',
     );
   let r;
   try {
@@ -6087,8 +6314,12 @@ function skipReason(r) {
   const map = {
     'skipped-no-config': 'no config file yet',
     'skipped-not-installed': 'agent not installed',
-    'skipped-jsonc': 'opencode.jsonc has comments keyflip will not drop',
     'skipped-restricted': 'restricted',
+    'skipped-stdio-only': 'this agent takes no server by URL in its config',
+    'skipped-no-sse': 'this agent has no SSE transport',
+    'skipped-headers-helper': 'this agent has no headersHelper, so the server would get no login',
+    'skipped-variable-in-headers': 'this agent does not expand ${NAME} in a URL or header',
+    'skipped-server-name': 'this agent takes only letters, digits, - and _ in a server name',
   };
   return map[r] || String(r).replace(/^skipped-/, '');
 }
@@ -6163,6 +6394,8 @@ function parseMcpregAddArgs(args) {
 function cmdMcpreg(ctx, rest) {
   const sub = rest[0];
   const args = rest.slice(1);
+  const io = { JSON_MODE: JSON_MODE, jsonOut: jsonOut, print: print, fail: fail, style: style };
+  if (_mcpregcli.handles(sub, args)) return _mcpregcli.run(ctx, sub, args, io);
   if (sub === 'add') {
     const addUsage = 'usage: keyflip mcpreg add <name> [--surfaces <id[,id...]|all>] -- <command> [args…]';
     const parsed = parseMcpregAddArgs(args);
@@ -6209,7 +6442,10 @@ function cmdMcpreg(ctx, rest) {
           Array.isArray(s.surfaces) && s.surfaces.length
             ? '  ' + style.dim('[surfaces: ' + s.surfaces.join(', ') + ']')
             : '';
-        print('  ' + s.name + '   ' + s.command + ' ' + (s.args || []).join(' ') + surfTag);
+        const how = mcpreg.isUrlDef(s)
+          ? s.type + ' ' + mcpreg.publicUrl(s.url)
+          : s.command + ' ' + (s.args || []).join(' ');
+        print('  ' + s.name + '   ' + how + surfTag);
       });
     }
     print('');
@@ -6348,6 +6584,7 @@ function cmdMcpreg(ctx, rest) {
   if (sub === 'remove' || sub === 'rm') {
     mcpreg.remove(ctx, args[0]);
     print('🗑  removed MCP server: ' + args[0]);
+    _mcpregcli.warnSetsWith(ctx, args[0], io);
     return;
   }
   if (sub === 'import') {
@@ -6355,7 +6592,7 @@ function cmdMcpreg(ctx, rest) {
     print('imported ' + imp.length + ' server(s): ' + imp.join(', '));
     return;
   }
-  return fail('usage: keyflip mcpreg [add|list|surfaces|enable|disable|remove|import]');
+  return fail('usage: keyflip mcpreg [add|list|surfaces|enable|disable|remove|import|set]');
 }
 
 // #17 Claude Desktop third-party gateway (experimental-only manual path)
@@ -8182,6 +8419,11 @@ function printRouteLines(route) {
       c.server +
       's',
   );
+  if (route.policy.cache) print('  answer cache: on (keyflip cache status)');
+  if (route.policy.translate) print('  translation: on (OpenAI chat/responses <-> Anthropic messages)');
+  if (route.policy.requireVirtualKey) print('  virtual key: required (keyflip budget key list)');
+  if (route.policy.guard !== 'off')
+    print('  outbound guard: ' + route.policy.guard + ' (' + route.policy.guardCategories.join(', ') + ')');
   const rr = route.routes;
   if (rr) {
     const bits = ['fallback ' + rr.fallback];
@@ -10605,7 +10847,9 @@ async function cmdRecall(ctx, rest) {
 // Kiro, Gemini, Command Code and the foreign adapters through the same shape, and no live store is modified.
 const CONV_USAGE = [
   'usage: keyflip conv [list] [--app claude,codex,kiro,…] [--since 7d] [--cwd <dir>] [--search T] [--account <name>] [--no-subagents] [--limit N] [--json]',
-  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--raw] [--images]',
+  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--mine] [--raw] [--images]',
+  '                                     a query that starts with a dash, or holds the name of an option, goes after a bare --: conv search -- --raw layer',
+  '                                     --mine keeps only what you typed: no answers, tool output, reminders or agent messages',
   '                                     --images finds pictures by a phrase via their Qwen3-VL vectors (needs `conv index --embed-images`)',
   '       keyflip conv context "<query>" [--hybrid] [--budget 12000] [--expand 1] [--no-subagents] [--raw]   RAG block for an LLM prompt',
   '       keyflip conv show <id|prefix|title> [--format md|html|json] [--out <file|dir>] [--no-redact]',
@@ -10613,7 +10857,7 @@ const CONV_USAGE = [
   '                                     --watch re-indexes every N minutes (default 30) so search stays current',
   '       keyflip conv index --spaces [--json]   list vector spaces on disk (main and raw layers) with size and coverage',
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
-  '       keyflip conv index --embed-images [--duty PCT] [--hold-file PATH] [--max-images N] [--max-run-min N] [--retry-refused]   one Qwen3-VL vector per stored image (loopback endpoint only; default duty 25%)',
+  '       keyflip conv index --embed-images [--only-hashes FILE] [--duty PCT] [--hold-file PATH] [--max-images N] [--max-run-min N] [--retry-refused]   one Qwen3-VL vector per stored image (or listed hashes only; loopback endpoint only; default duty 25%)',
   '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
   '       keyflip conv index --export-embed-input --layer raw --out DIR [--shard k/n] [--limit N] [--no-gitleaks]  write the masked, clean, not yet embedded raw chunks as files for an external embedding run (nothing is uploaded)',
   '       keyflip conv index --import-vectors DIR --layer raw [--parity-sample N] [--min-cos X] [--dry-run]  check external vectors (same model, float16/32) against a local re-embed sample, then write them to the raw space',
@@ -10624,13 +10868,14 @@ const CONV_USAGE = [
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
   '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
-  '       keyflip conv forget <id> [--confirm]   remove one conversation from the index (without --confirm it only shows what it would remove)',
+  '       keyflip conv forget <id> [--confirm] [--undo]   remove one conversation from the main and raw index layers and from `conv writes` (without --confirm it only shows what it would remove; --undo stops skipping it)',
   '       keyflip conv image <hash> [--open] [--out <file>] [--json]   one stored image by its full sha256 or the 16-character #… of its label',
   "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
   '       keyflip conv capabilities | status',
   '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps when not',
   CONV_WRITES_USAGE,
+  CONV_WHY_USAGE,
 ].join('\n');
 const CONV_SUBS = [
   'list',
@@ -11333,6 +11578,40 @@ async function convEmbedRaw(ctx, rest) {
   });
 }
 // FAB-3638: `conv index --embed-images` gives every stored conversation image one Qwen3-VL vector.
+function convOnlyImageHashes(rest) {
+  const files = [];
+  const prefix = '--only-hashes=';
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === '--only-hashes') {
+      const v = rest[i + 1];
+      if (v === undefined || !String(v).trim() || /^--/.test(String(v))) throw new Error('--only-hashes needs a FILE');
+      files.push(String(v));
+      i++;
+    } else if (a.indexOf(prefix) === 0) {
+      const v = a.slice(prefix.length);
+      if (!v.trim()) throw new Error('--only-hashes needs a FILE');
+      files.push(v);
+    }
+  }
+  if (!files.length) return null;
+  if (files.length !== 1) throw new Error('--only-hashes accepts exactly one file');
+  let text;
+  try {
+    text = fs.readFileSync(files[0], 'utf8');
+  } catch (e) {
+    throw new Error('cannot read --only-hashes ' + files[0] + ': ' + ((e && e.message) || String(e)), { cause: e });
+  }
+  const hashes = new Set();
+  for (const [i, raw] of text.split(/\r?\n/).entries()) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (!/^[0-9a-fA-F]{64}$/.test(line))
+      throw new Error('--only-hashes ' + files[0] + ' line ' + (i + 1) + ' must be one full SHA-256 hash');
+    hashes.add(line.toLowerCase());
+  }
+  return hashes;
+}
 async function convEmbedImages(ctx, rest) {
   const duty = convInt(rest, '--duty', 25, 1, 100);
   if (!duty.ok) throw new Error(duty.error);
@@ -11341,9 +11620,11 @@ async function convEmbedImages(ctx, rest) {
   const maxRun = convInt(rest, '--max-run-min', null, 0, 10080);
   if (!maxRun.ok) throw new Error(maxRun.error);
   const holdFiles = flagVals(rest, '--hold-file');
+  const onlyHashes = convOnlyImageHashes(rest);
   return _convindex.imageRun(ctx, {
     duty: duty.value,
     holdFiles: holdFiles,
+    onlyHashes: onlyHashes,
     maxImages: maxImages.value,
     maxRunMinutes: maxRun.value != null ? maxRun.value : _cfg.get(ctx, 'conv.maxRunMinutes'),
     retryRefused: rest.indexOf('--retry-refused') !== -1,
@@ -11377,6 +11658,8 @@ function convEmbedImagesText(r) {
     );
   if (r.stopped && !r.error) lines.push(style.dim('  stopped: ' + r.stopped));
   if (r.skipped) lines.push(style.dim('  ' + r.skipped + ' image file(s) skipped (read error); they stay pending'));
+  if (r.notStored)
+    lines.push(style.dim('  ' + r.notStored + ' listed hash' + (r.notStored === 1 ? '' : 'es') + ' not stored'));
   if (r.secondsPerImage != null)
     lines.push(
       style.dim('  ' + r.embedded + ' image(s) this run · ' + r.secondsPerImage + 's per image on the endpoint'),
@@ -11794,6 +12077,15 @@ const cmdConvWrites = makeCmdConvWrites({
   positionals,
   print,
 });
+const cmdConvWhy = makeCmdConvWhy({
+  fail,
+  flagVal,
+  getJsonMode: () => JSON_MODE,
+  getStyle: () => style,
+  jsonOut,
+  positionals,
+  print,
+});
 // `keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]` (FAB-2914 D4): per app, what was discovered and how much of it
 // the index (and its raw layer) holds; per conversation, the gaps. Ids and counts only, never text. Exit 1 on a gap.
 const VERIFY_GAP_LIST = 40;
@@ -11860,13 +12152,21 @@ function cmdConvVerify(ctx, args, f) {
 }
 
 async function cmdConv(ctx, rest) {
-  if (rest.indexOf('--help') !== -1 || rest.indexOf('-h') !== -1 || rest[0] === 'help') {
+  const own = ownArgs(rest); // after a bare `--` comes the text of a search
+  if (own.indexOf('--help') !== -1 || own.indexOf('-h') !== -1 || rest[0] === 'help') {
     return print(CONV_USAGE);
   }
   if (rest[0] === 'writes' || rest[0] === 'file') return cmdConvWrites(ctx, rest);
+  if (rest[0] === 'why' || rest[0] === 'score') return cmdConvWhy(ctx, rest);
   const first = rest[0];
   const sub = CONV_SUBS.indexOf(first) !== -1 ? first : 'list';
-  const args = CONV_SUBS.indexOf(first) !== -1 ? rest.slice(1) : rest;
+  let args = CONV_SUBS.indexOf(first) !== -1 ? rest.slice(1) : rest;
+  let query = '';
+  if (sub === 'search' || sub === 'context') {
+    const asked = _convquery.splitQuery(args, CONV_VALUE_FLAGS);
+    args = asked.options;
+    query = asked.query;
+  }
   const f = convFilter(args);
   if (f.error) return fail(f.error);
   const limit = convInt(args, '--limit', sub === 'search' ? 10 : 20, 1, 500);
@@ -11928,6 +12228,9 @@ async function cmdConv(ctx, rest) {
 
   if (sub === 'status') {
     const st = _convindex.status(ctx);
+    const orphanRawRows = _convforget.countOrphanRawRows(ctx);
+    st.orphanRawRows = orphanRawRows;
+    if (st.raw) st.raw.orphanRows = orphanRawRows;
     if (JSON_MODE) return jsonOut(st);
     if (!st.exists) {
       print('No conversation index yet.');
@@ -12001,6 +12304,12 @@ async function cmdConv(ctx, rest) {
           ' value(s) scrubbed',
       );
       if (st.raw.embedding) print('    ' + convRawVectorsText(st.raw.embedding));
+      if (st.raw.orphanRows > 0) {
+        print(
+          '    ' +
+            style.warn(st.raw.orphanRows + ' raw row(s) have neither a main row nor a source file (not removed)'),
+        );
+      }
       if (st.raw.spaces && st.raw.spaces.length) {
         st.raw.spaces.forEach(function (sp) {
           const tags = [];
@@ -12146,6 +12455,7 @@ async function cmdConv(ctx, rest) {
               (eu.lastResult ? ' · last ' + eu.lastResult : ''),
           ),
       );
+      if (eu.failures) print('    ' + style.dim(embedUrlFailureText(eu)));
     }
     if (st.pendingChunks > 0) {
       print(
@@ -12220,6 +12530,12 @@ async function cmdConv(ctx, rest) {
   }
 
   if (sub === 'index') {
+    if (
+      args.indexOf('--embed-images') === -1 &&
+      args.some((a) => a === '--only-hashes' || a.startsWith('--only-hashes='))
+    ) {
+      return fail('--only-hashes requires --embed-images');
+    }
     if (args.indexOf('--spaces') !== -1) {
       const res = _convindex.listSpaces(ctx);
       if (JSON_MODE) return jsonOut(res);
@@ -12815,9 +13131,13 @@ async function cmdConv(ctx, rest) {
   }
 
   if (sub === 'search' || sub === 'context') {
-    const query = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!query) return fail(CONV_USAGE);
     const mode = convMode(args) || 'hybrid';
+    if (args.indexOf('--mine') !== -1) {
+      if (sub === 'context') return fail('--mine belongs to `conv search`: a context block needs the answers too.');
+      const other = args.indexOf('--raw') !== -1 ? '--raw' : args.indexOf('--images') !== -1 ? '--images' : null;
+      if (other) return fail('--mine keeps only what you typed, and ' + other + ' searches something else: drop one.');
+    }
     if (sub === 'search' && args.indexOf('--images') !== -1) {
       const badMode = ['--raw', '--lexical', '--semantic', '--hybrid', '--exact'].filter(function (flag) {
         return args.indexOf(flag) !== -1;
@@ -12894,6 +13214,8 @@ async function cmdConv(ctx, rest) {
       hasImage: args.indexOf('--has-image') !== -1,
       // FAB-2914 D2: also search the raw layer (tool inputs/outputs, thinking, cut text); hits name their layer.
       raw: args.indexOf('--raw') !== -1,
+      // FAB-5087: only the owner's own words.
+      mine: args.indexOf('--mine') !== -1,
       // FAB-4937: skip the sign-bit prefilter and score every vector (the old, slower exact path).
       exact: args.indexOf('--exact') !== -1,
     };
@@ -12967,8 +13289,17 @@ async function cmdConv(ctx, rest) {
         vectors: r.vectors || 0,
         ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
+        ...(qopts.mine ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
       });
-    if (!r.hits.length) return print('No conversation matched "' + query + '".');
+    if (r.mineUnread)
+      print(
+        style.warn('·') +
+          ' ' +
+          r.mineUnread +
+          ' weaker matching conversation(s) were not read for --mine: narrow with --app/--since/--cwd or a rarer word.',
+      );
+    if (!r.hits.length)
+      return print((qopts.mine ? 'Nothing you typed matched "' : 'No conversation matched "') + query + '".');
     return convPrintHits(query, r, limit.value);
   }
 
@@ -13048,7 +13379,12 @@ async function cmdConv(ctx, rest) {
       .join(' · ');
     print(style.bold(conv.title));
     print(style.dim(head));
-    if (conv.fromIndex) print(style.dim('shown from the index'));
+    if (conv.fromIndex)
+      print(
+        style.dim(
+          'shown from the index: the chat’s own file is gone. Tool calls are not part of this text (`keyflip conv search --raw` finds them).',
+        ),
+      );
     // Which account worked on it, and how that is known: the user's word, or the switch
     // timeline. A guess is printed as a guess.
     const acct = _convaccounts.explain(ctx, conv);
@@ -13184,11 +13520,24 @@ async function cmdConv(ctx, rest) {
     const ref = positionals(args, CONV_VALUE_FLAGS).join(' ').trim();
     if (!ref) return fail(CONV_USAGE);
     const confirm = args.indexOf('--confirm') !== -1;
+    const undo = args.indexOf('--undo') !== -1;
     let res;
     try {
-      res = _convindex.forget(ctx, ref, { confirm: confirm });
+      res = _convindex.forget(ctx, ref, { confirm: confirm, undo: undo });
     } catch (e) {
       return convFailLoad(e);
+    }
+    if (undo) {
+      if (JSON_MODE) return jsonOut(res);
+      print(
+        res.undone
+          ? style.ok('✅') +
+              ' no longer forgotten: ' +
+              res.id +
+              ' — the next build indexes it again (files in the Trash are not put back automatically)'
+          : 'Still forgotten: ' + res.id + ' (run again with --confirm)',
+      );
+      return;
     }
     // The conversation is out of the index, but something of it is still on disk: say which file, exit 1.
     const left = res.leftOnDisk || [];
@@ -13203,6 +13552,24 @@ async function cmdConv(ctx, rest) {
     const what = res.id + ' · ' + (res.title || '') + ' (' + res.files.join(', ') + ')';
     if (!confirm) {
       print('Would remove from the index: ' + what);
+      if (typeof res.imageCount === 'number') {
+        print('Would move ' + res.imageCount + ' image(s) to the Trash.');
+      }
+      print(
+        'Would move ' +
+          res.recordedWrites +
+          ' recorded file write(s) (`conv writes`), to ' +
+          res.recordedWritePaths +
+          ' file(s), to the Trash.',
+      );
+      if (Array.isArray(res.unreadableChunkFiles) && res.unreadableChunkFiles.length) {
+        print(
+          style.warn('Keeping images because unreadable chunk file(s) exist: ' + res.unreadableChunkFiles.join(', ')),
+        );
+      }
+      if (res.orphanRawRows > 0) {
+        print(res.orphanRawRows + ' raw row(s) have neither a main row nor a source file (not removed).');
+      }
       print('Nothing was removed. The source file is never touched. Run again with --confirm to remove it.');
       return;
     }
@@ -16885,11 +17252,39 @@ async function cmdTest(ctx, rest) {
   print(formatTestLine(name, r));
 }
 
+// One Claude Code run in this terminal, with only the servers of an MCP set when one is named.
+function spawnClaude(ctx, bin, args, env, mcpSet) {
+  const mcp = mcpSet ? _mcprun.start(ctx, mcpSet, [bin].concat(args), { cli: 'claude', env: env }) : null;
+  try {
+    return _child_process.spawnSync(bin, mcp ? mcp.cmd.slice(1) : args, { stdio: 'inherit', env: mcp ? mcp.env : env });
+  } finally {
+    if (mcp) mcp.done();
+  }
+}
+
+// `keyflip run --mcp <set>` with no account named or linked: the login this terminal already has. It is not a
+// parallel session (nothing is copied, no token can be rotated away from another copy), so nothing is asked.
+function runOnLiveLogin(ctx, bin, args, mcpSet) {
+  const r = spawnClaude(ctx, bin, args, process.env, mcpSet);
+  if (r.error) return fail('could not launch ' + bin + ': ' + r.error.message);
+  process.exitCode = typeof r.status === 'number' ? r.status : 1;
+}
+
 // Parallel session: run Claude Code as <name> in THIS terminal only.
 async function cmdRun(ctx, rest) {
   const sep = rest.indexOf('--');
   const fwd = sep === -1 ? [] : rest.slice(sep + 1);
-  const own = sep === -1 ? rest : rest.slice(0, sep);
+  const mcpFlag = _mcprun.takeFlag(sep === -1 ? rest : rest.slice(0, sep));
+  if (mcpFlag.error) return fail(mcpFlag.error);
+  const own = mcpFlag.rest;
+  const claudeBin = process.env.KEYFLIP_CLAUDE_BIN || 'claude';
+  if (mcpFlag.set) {
+    try {
+      _mcprun.plan(ctx, mcpFlag.set, [claudeBin].concat(fwd), { cli: 'claude' }); // refuse before asking anything
+    } catch (e) {
+      return fail(e.message);
+    }
+  }
   const noShare = own.indexOf('--no-share') !== -1;
   const autoYes = own.indexOf('-y') !== -1 || own.indexOf('--yes') !== -1 || own.indexOf('--force') !== -1;
   const shareHistory = own.indexOf('--share-history') !== -1;
@@ -16901,9 +17296,10 @@ async function cmdRun(ctx, rest) {
     if (hit) {
       arg = hit.name;
       print('Using linked account for this directory: ' + hit.name);
-    } else
+    } else if (mcpFlag.set) return runOnLiveLogin(ctx, claudeBin, fwd, mcpFlag.set);
+    else
       return fail(
-        'usage: keyflip run <name|number> [--no-share] [--share-history] [-y] [-- <claude args>]\n(or link this directory once:  keyflip link <name>)',
+        'usage: keyflip run <name|number> [--no-share] [--share-history] [-y] [--mcp <set>] [-- <claude args>]\n(or link this directory once:  keyflip link <name>)',
       );
   }
   const name = core.resolveProfile(ctx, arg);
@@ -16973,8 +17369,8 @@ async function cmdRun(ctx, rest) {
   });
   print('Launching Claude Code as ' + em + ' (this terminal only)…');
   logmod.log('run session: ' + name);
-  const bin = process.env.KEYFLIP_CLAUDE_BIN || 'claude';
-  const r = _child_process.spawnSync(bin, fwd, { stdio: 'inherit', env: se.env });
+  const bin = claudeBin;
+  const r = spawnClaude(ctx, bin, fwd, se.env, mcpFlag.set);
   let syncLock = null;
   try {
     syncLock = await lock.acquire(ctx.configDir, { timeoutMs: waitMs });
@@ -17216,7 +17612,7 @@ async function cmdStatus(ctx, rest) {
     }
   }
   const cliEmail = (id && id.email) || core.currentEmail(ctx) || null;
-  // One detection pass (may prompt the Keychain once) → match a saved profile by org,
+  // One detection pass (on macOS config-only, without Keychain consent) → match a saved profile by org,
   // and keep the raw detection so an UNSAVED account still shows an email/org, not "unknown".
   let appName = null,
     appEmail = null,
@@ -17224,7 +17620,8 @@ async function cmdStatus(ctx, rest) {
     appDet = null;
   if (ctx.appDataDir) {
     appDet = appauth.detectAppAccount(ctx);
-    if (appDet && appDet.org) {
+    if (appDet && appDet.org && !appDet.reason) appName = appauth.ownerOfLogin(ctx, appDet) || null;
+    else if (appDet && appDet.org) {
       profiles.list(ctx.configDir).forEach(function (n) {
         if (appName) return;
         const m = profiles.read(ctx.configDir, n);
@@ -17259,9 +17656,14 @@ async function cmdStatus(ctx, rest) {
       desktopSurface = null;
     }
   }
+  const readKeychain = rest.indexOf('--read-keychain') !== -1;
   let browserSt = null;
   try {
-    browserSt = _browserswitch.status(ctx, { run: ctx.run });
+    browserSt = _browserswitch.status(ctx, {
+      run: ctx.run,
+      readKeychain: readKeychain,
+      noKeychainPrompt: !readKeychain,
+    });
   } catch {
     browserSt = null;
   }
@@ -17307,6 +17709,7 @@ async function cmdStatus(ctx, rest) {
             account: browserSt.chrome.account,
             email: browserSt.chrome.email,
             signedIn: browserSt.chrome.signedIn,
+            keychainSkipped: browserSt.chrome.keychainSkipped || undefined,
             rotated: false,
             note: 'not rotated',
           }
@@ -17512,7 +17915,7 @@ function appActiveProfile(ctx) {
   if (!ctx.appDataDir) return null;
   let det = null;
   try {
-    det = appauth.detectAppAccount(ctx);
+    det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true }));
   } catch (e) {
     return null;
   }
@@ -17533,12 +17936,12 @@ function preserveOutgoingAppLogin(ctx) {
   if (!ctx.appDataDir || appctl.isDesktopAppRunning(ctx.platform)) return null;
   let det = null;
   try {
-    det = appauth.detectAppAccount(ctx);
+    det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true }));
   } catch (e) {
     return null;
   }
   if (!det || det.reason || !det.org) return null;
-  const cur = profileForOrg(ctx, det.org, det.email);
+  const cur = appauth.ownerOfLogin(ctx, det);
   if (!cur) return null; // never saved, or a different person's profile: nothing to update
   let r = null;
   try {
@@ -17596,7 +17999,7 @@ function captureApp(ctx, nameArg, opts) {
   let name = nameArg || null;
   if (name && !profiles.isValidName(name)) return { ok: false, reason: "invalid profile name: '" + name + "'" };
 
-  const det = appauth.detectAppAccount(ctx) || {};
+  const det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true })) || {};
   // Incident 1 Dec 2026: `add --app` with the app signed in to one account saved it under another,
   // because the email came from scanning store files that keyflip's session sharing had copied across
   // accounts. The live token decides: its own email, or the saved profile whose account uuid it carries.
@@ -17627,6 +18030,9 @@ function captureApp(ctx, nameArg, opts) {
     });
     if (otherOrg) email = null;
   }
+  // The app's own login could not be read: org, account and e-mail come from its dated list, which can name the
+  // account before this one. A new slot is saved without them.
+  const configOnly = !!det.reason && det.reason !== 'unresolved-org';
   const asSlot = opts && opts.as ? String(opts.as) : null;
   if (asSlot) {
     if (!profiles.isValidName(asSlot)) return { ok: false, reason: "invalid profile name: '" + asSlot + "'" };
@@ -17669,6 +18075,7 @@ function captureApp(ctx, nameArg, opts) {
   }
 
   const existed = profiles.exists(ctx.configDir, name);
+  if (configOnly && !existed) email = null;
   const stored = existed ? profiles.read(ctx.configDir, name) || {} : null;
   const storedEmail = (stored && stored.email) || '';
   // FAB-670 / FAB-5218: a store-scanned email that another saved slot already holds is a copied
@@ -17746,8 +18153,8 @@ function captureApp(ctx, nameArg, opts) {
   }
   if (!existed) {
     const oa = {};
-    if (det.org) oa.organizationUuid = det.org;
-    if (det.account) oa.accountUuid = det.account;
+    if (det.org && !configOnly) oa.organizationUuid = det.org;
+    if (det.account && !configOnly) oa.accountUuid = det.account;
     if (email) oa.emailAddress = email;
     profiles.write(ctx.configDir, {
       name: name,
@@ -17986,9 +18393,7 @@ async function cmdLoginLongLived(ctx, name, email) {
     if (e.code === 'mismatch')
       return fail(
         e.message +
-          ' — nothing was saved.\nFix: sign that browser into claude.ai as the right account (' +
-          style.bold('keyflip browser logout') +
-          ' clears it), then retry.',
+          ' — nothing was saved.\nFix: run it again and open the URL it prints in a private window signed in as the right account.',
       );
     if (e.code === 'timeout') return fail('no authorization arrived within 10 minutes — nothing was saved.');
     return fail(e.message + ' — nothing was saved.');
@@ -18063,7 +18468,9 @@ async function cmdLogin(ctx, rest) {
   print(style.bold('keyflip login') + ' — sign in to a Claude account (your current login stays put).');
   print(
     'A browser will open. ' +
-      (email ? 'Sign in as ' + style.bold(email) : 'Sign in to the account you want to add') +
+      (email || (name && profiles.email(ctx.configDir, name))
+        ? 'Sign in as ' + style.bold(email || profiles.email(ctx.configDir, name))
+        : 'Sign in to the account you want to add') +
       (manual
         ? ' — sign in however you like (email code, magic link); paste the code/URL when asked.\n'
         : ' and approve — then I capture it automatically.\n'),
@@ -18079,15 +18486,7 @@ async function cmdLogin(ctx, rest) {
       : loginmod.performLogin(ctx, { email: email, name: name, useConsole: useConsole, sso: sso, stdio: 'inherit' });
   } catch (e) {
     if (e.code === 'mismatch') {
-      return fail(
-        e.message +
-          '.\nFix: log out of claude.com in that browser (' +
-          style.bold('keyflip browser logout') +
-          ", or 'switch account' on the login page), then retry:  keyflip login " +
-          (name || (email ? email.split('@')[0] : '<name>')) +
-          (email ? ' --email ' + email : '') +
-          ' --fresh',
-      );
+      return fail('mismatch: ' + e.message + '.\n' + e.help);
     }
     return fail(e.message + (e.code === 'no-cred' ? ' — nothing saved. (Please report this.)' : ''));
   }
@@ -18097,11 +18496,13 @@ async function cmdLogin(ctx, rest) {
     '\n' +
       style.ok('✅') +
       ' ' +
-      res.status +
-      " '" +
+      (res.status === 'refreshed' ? "refreshed the saved login of '" : "saved a new account '") +
       style.bold(res.name) +
       "'" +
-      (res.email ? ' (' + res.email + ')' : '') +
+      ' (' +
+      (res.email || 'e-mail unknown') +
+      ')' +
+      (name && name !== res.name ? ", which is the name this account already has (not '" + name + "')" : '') +
       ' — your current login is untouched. Switch with: ' +
       style.bold('keyflip ' + res.name),
   );
@@ -18128,7 +18529,7 @@ function captureLive(ctx, captured) {
   if (ctx.appDataDir) {
     let appEmail = null;
     try {
-      const d = appauth.detectAppAccount(ctx);
+      const d = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true }));
       appEmail = d && d.email;
     } catch (e) {
       /* ignore */
@@ -18615,6 +19016,45 @@ function printBrowserLeg(name, em, res) {
         ') — not counting as verified.',
     );
   });
+  printExtensionLines(name, em, res.extensions);
+}
+
+// One line per browser for the Claude in Chrome extension's own sign-in (FAB-648).
+function printExtensionLines(name, em, rows) {
+  (rows || []).forEach(function (r) {
+    if (r.extension === 'restored') {
+      print('  ' + style.ok('↳') + ' ' + r.browser + ": the Claude extension's saved sign-in is back too.");
+      if (r.unsaved)
+        print(
+          '    ' +
+            style.dim(
+              'the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).',
+            ),
+        );
+    } else if (r.extension === 'no-snapshot') {
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' ' +
+          r.browser +
+          ': no saved extension sign-in — sign in to the extension once as ' +
+          emailDomainLabel(name, em) +
+          ', quit the browser, then `keyflip browser capture ' +
+          name +
+          '`.',
+      );
+    } else {
+      print(
+        '  ' +
+          style.err('✗') +
+          ' ' +
+          r.browser +
+          ": the Claude extension's sign-in could not be restored" +
+          (r.detail ? ': ' + r.detail : '') +
+          ' — it is as it was before.',
+      );
+    }
+  });
 }
 
 // `--only cli|app|browser[,…]` → which surfaces a switch moves. Default: all of them.
@@ -18650,6 +19090,8 @@ function saveBrowserSession(ctx, name) {
     const browser = _browser;
     browser.installed(ctx.home, { platform: ctx.platform }).forEach(function (b) {
       browser.saveSession(ctx.configDir, name, b, {});
+      // Only a refresh: nobody has said here that the extension is on this account.
+      browser.snapshotExtension(ctx.configDir, name, b, { auto: 'refresh' });
     });
   } catch (e) {
     /* best-effort */
@@ -18666,7 +19108,7 @@ function saveBrowserSession(ctx, name) {
 // differs from the named account is skipped, never saved.
 function browserCapture(ctx, name, opts) {
   opts = opts || {};
-  const browser = _browser;
+  const browser = opts.browser || _browser;
   const installed = opts.installed || browser.installed(ctx.home, { platform: ctx.platform });
   const read =
     opts.readClaudeCookies ||
@@ -18701,7 +19143,7 @@ function browserCapture(ctx, name, opts) {
       return lbl;
     };
   const wantOrg = orgOf(name);
-  const out = { name: name, email: emailOf(name), saved: [], skipped: [] };
+  const out = { name: name, email: emailOf(name), saved: [], skipped: [], extensions: [] };
   installed.forEach(function (b) {
     let ck = null;
     try {
@@ -18721,10 +19163,68 @@ function browserCapture(ctx, name, opts) {
       });
       return;
     }
-    if (save(name, b)) out.saved.push(b.name);
-    else out.skipped.push({ browser: b.name, reason: 'snapshot-failed' });
+    if (save(name, b)) {
+      out.saved.push(b.name);
+      // The Claude extension's own sign-in goes with it (FAB-648).
+      const e =
+        typeof browser.snapshotExtension === 'function'
+          ? browser.snapshotExtension(ctx.configDir, name, b, { run: opts.run })
+          : null;
+      if (e && e.reason !== 'no-extension-state')
+        out.extensions.push({ browser: b.name, saved: e.ok, reason: e.reason, detail: e.detail });
+    } else out.skipped.push({ browser: b.name, reason: 'snapshot-failed' });
   });
   return out;
+}
+
+// Per account and browser: is there a saved sign-in of the Claude extension, and from when. Only browsers
+// that have the extension or a saved copy of it are listed.
+function extensionSnapshotRows(ctx, browsers) {
+  const out = [];
+  const names = profiles.list(ctx.configDir);
+  browsers.forEach(function (b) {
+    const infos = names.map(function (n) {
+      return _browser.extensionSnapshotInfo(ctx.configDir, n, b);
+    });
+    if (!_browser.extensionStorePaths(b).length && !infos.some(Boolean)) return;
+    names.forEach(function (n, i) {
+      out.push({ account: n, browser: b.name, saved: !!infos[i], at: infos[i] ? infos[i].at : null });
+    });
+  });
+  return out;
+}
+
+function printExtensionCapture(name, rows) {
+  const open = rows.filter(function (e) {
+    return e.reason === 'browser-running';
+  });
+  rows.forEach(function (e) {
+    if (e.saved)
+      print(
+        '  ' +
+          style.ok('✅') +
+          ' ' +
+          e.browser +
+          ": the Claude extension's sign-in saved as '" +
+          name +
+          "' (keyflip cannot see whose it is: capture again if the extension is on another account).",
+      );
+    else if (e.reason !== 'browser-running')
+      print('  ' + style.err('✗') + ' ' + e.browser + ': extension state not saved: ' + (e.detail || e.reason) + '.');
+  });
+  // One line however many profiles are open: they share one browser, which is quit once.
+  if (open.length)
+    print(
+      '  ' +
+        style.warn('·') +
+        ' extension state not saved: quit ' +
+        open
+          .map(function (e) {
+            return e.browser;
+          })
+          .join(', ') +
+        ' first.',
+    );
 }
 
 // `keyflip browser [status|logout]` — Phase 2/3: see and reset the BROWSER's
@@ -18819,6 +19319,7 @@ async function cmdBrowser(ctx, rest) {
       installed: list,
       run: ctx.run,
       fetch: ctx.fetch,
+      readKeychain: true,
       verify: doCheck ? ctx.verifyBrowser || ctx.verify || true : false,
     });
     const tOrg = surfaces.target.name ? _browserplan.orgOf(ctx, surfaces.target.name) : activeOrg;
@@ -18880,6 +19381,15 @@ async function cmdBrowser(ctx, rest) {
           emailDomainLabel(cliName, activeLabel) +
           '.',
       );
+    const extSaved = extensionSnapshotRows(ctx, list);
+    if (extSaved.length) {
+      print('Saved sign-ins of the Claude extension:');
+      extSaved.forEach(function (e) {
+        print(
+          '  ' + e.account + ' / ' + e.browser + ': ' + (e.saved ? 'yes, ' + String(e.at || '').slice(0, 10) : 'no'),
+        );
+      });
+    }
     jsonOut({
       active: activeLabel || activeOrg,
       cli: shown(cliName),
@@ -18890,6 +19400,7 @@ async function cmdBrowser(ctx, rest) {
       targetSurface: surfaces.target.surface,
       rotated: false,
       note: 'not rotated',
+      extensionSnapshots: extSaved,
       browsers: rows.map(function (row) {
         return {
           id: row.id,
@@ -18971,7 +19482,7 @@ async function cmdBrowser(ctx, rest) {
         'which account? usage: keyflip browser capture [<name>|--account <name>]  (the browser must be signed in as it)',
       );
     print('Saving the browser claude.ai session as ' + style.bold(profiles.email(ctx.configDir, name) || name) + ' …');
-    const r = browserCapture(ctx, name, { installed: list });
+    const r = browserCapture(ctx, name, { installed: list, browser: ctx.browser, run: ctx.run });
     r.saved.forEach(function (n) {
       print(
         '  ' + style.ok('✅') + ' ' + n + ': claude.ai session saved — `keyflip chat --as ' + name + '` can read it.',
@@ -19001,8 +19512,9 @@ async function cmdBrowser(ctx, rest) {
             ': no readable claude.ai session (sign into claude.ai there first).',
         );
     });
+    printExtensionCapture(name, r.extensions);
     if (!r.saved.length) return fail("nothing saved for '" + name + "'.");
-    jsonOut({ browserCapture: name, saved: r.saved, skipped: r.skipped });
+    jsonOut({ browserCapture: name, saved: r.saved, skipped: r.skipped, extensions: r.extensions });
     return;
   }
   if (sub === 'sync') {
@@ -19073,6 +19585,7 @@ async function cmdBrowser(ctx, rest) {
             ') — not reporting success.',
         );
     });
+    printExtensionLines(name, profiles.email(ctx.configDir, name), r.extensions);
     if (r.synced.length)
       print(
         style.dim(
@@ -19087,6 +19600,7 @@ async function cmdBrowser(ctx, rest) {
       skipped: r.skipped,
       verified: r.verified,
       verify: r.verify,
+      extensions: r.extensions,
     });
     return;
   }
@@ -19159,7 +19673,7 @@ function consolidateAndReport(ctx) {
   return c;
 }
 
-// `keyflip kiro [status|list|capture|switch|usage|import|remove]` — the Kiro
+// `keyflip kiro [status|list|capture|switch|check|usage|import|remove]` — the Kiro
 // adapter. Kiro keeps TWO independent logins: the CLI in the macOS Keychain and
 // the IDE in ~/.aws/sso/cache. This captures each surface separately, switches
 // them together, and reads the IDE's own usage log. No token ever reaches stdout,
@@ -19182,6 +19696,7 @@ function kiroNum(n) {
 }
 function kiroSurfaceLine(surface) {
   if (!surface) return style.dim('not captured');
+  if (surface.keychainSkipped) return style.dim('present in Keychain (pass --read-keychain to inspect)');
   const bits = [kiroExpiry(surface.expiresAt)];
   if (surface.hash) bits.push('client ' + surface.hash.slice(0, 8) + '…');
   bits.push(surface.registration ? 'registration ✓' : style.warn('registration missing'));
@@ -19191,6 +19706,7 @@ function kiroSurfaceLine(surface) {
 // `keyflip kiro apikey [add|list|test|remove]` — references to the Kiro API key (headless
 // kiro-cli's KIRO_API_KEY) kept in the Keychain. The value is never printed or stored in keyflip files.
 function cmdKiroApikey(ctx, args) {
+  if (args[0] === 'exec') return _kiroexec.runExec(ctx, args.slice(1), { fail: fail });
   const o = _kiroapikey.parseArgs(args);
   // Said BEFORE macOS shows its own permission dialog (stderr, so --json output stays clean).
   const noticeLine = function (msg) {
@@ -19200,7 +19716,7 @@ function cmdKiroApikey(ctx, args) {
   const acct = o.positional[1];
   try {
     if (sub === 'list') {
-      const keys = _kiroapikey.listKeys(ctx, { noLength: o.noLength, notify: noticeLine });
+      const keys = _kiroapikey.listKeys(ctx, { length: o.length, notify: noticeLine });
       if (!keys.length)
         print('No Kiro API key references. Run: keyflip kiro apikey add <account> --keychain-service <name>');
       keys.forEach(function (k) {
@@ -19224,9 +19740,9 @@ function cmdKiroApikey(ctx, args) {
       let r;
       if (o.keyFile !== null) {
         if (o.keyFile !== '-') return fail('--key-file only accepts "-" (the key is read from stdin)');
-        r = _kiroapikey.addByValue(ctx, acct, fs.readFileSync(0, 'utf8'), { noLength: o.noLength });
+        r = _kiroapikey.addByValue(ctx, acct, fs.readFileSync(0, 'utf8'), { length: o.length });
       } else {
-        r = _kiroapikey.addByService(ctx, acct, o.keychainService, { noLength: o.noLength, notify: noticeLine });
+        r = _kiroapikey.addByService(ctx, acct, o.keychainService, { length: o.length, notify: noticeLine });
       }
       print(
         style.ok('✓') +
@@ -19235,7 +19751,7 @@ function cmdKiroApikey(ctx, args) {
           ' -> ' +
           r.service +
           ' (length ' +
-          (r.bytes == null ? (o.noLength ? 'not read' : 'unknown') : r.bytes) +
+          (r.bytes == null ? (o.length ? 'unknown' : 'not read') : r.bytes) +
           ')',
       );
       jsonOut({ added: r });
@@ -19265,7 +19781,7 @@ function cmdKiroApikey(ctx, args) {
       if (!r.pass) process.exitCode = 1;
       return;
     }
-    return fail("unknown kiro apikey command: '" + sub + "' (add|list|test|remove)");
+    return fail("unknown kiro apikey command: '" + sub + "' (add|list|test|exec|remove)");
   } catch (e) {
     return fail(e.message);
   }
@@ -19294,10 +19810,13 @@ async function cmdKiro(ctx, rest) {
   if (cliOnly && ideOnly) return fail('choose one of --cli-only or --ide-only, not both.');
 
   if (sub === 'status' || sub === 'show') {
-    const st = _kiro.status(ctx, {});
+    const st = _kiro.status(ctx, { readKeychain: has('--read-keychain'), run: ctx.run });
     print(style.bold('Kiro live session'));
     if (st.live.cli) {
-      print('  CLI  ' + style.bold(st.live.email || 'logged in (email unknown)') + '  ' + kiroSurfaceLine(st.live.cli));
+      const who = st.live.cli.keychainSkipped
+        ? 'logged in (account not read; add --read-keychain)'
+        : 'logged in (email unknown)';
+      print('  CLI  ' + style.bold(st.live.email || who) + '  ' + kiroSurfaceLine(st.live.cli));
     } else {
       print('  CLI  ' + style.dim('not logged in (or its Keychain item is unreadable)'));
     }
@@ -19430,6 +19949,18 @@ async function cmdKiro(ctx, rest) {
     return;
   }
 
+  // A person at the Mac asks once whether the Kiro login can be read (FAB-3890): the only way, besides a restart,
+  // to lift the stop that a read without an answer leaves behind. One read, at most 10 s, the value is thrown away.
+  if (sub === 'check') {
+    const r = _kiro.checkLogin(ctx, { run: ctx.run });
+    if (r.readable) print(style.ok('✓') + ' the Kiro login can be read.');
+    else print(style.warn('⚠') + ' the Kiro login was not read: ' + r.reason + '.');
+    if (r.holdFile) print(style.warn('⚠') + ' background Kiro reads stay off: ' + r.holdFile + '.');
+    jsonOut(r);
+    if (!r.readable) process.exitCode = 1;
+    return;
+  }
+
   if (sub === 'usage') {
     const r = _kiro.usage(ctx, positional[0], {});
     if (!r.usage) {
@@ -19489,7 +20020,7 @@ async function cmdKiro(ctx, rest) {
   return fail(
     "unknown kiro command: '" +
       sub +
-      "' (status|list|capture|switch|usage|import|remove|apikey). Try `keyflip kiro status`.",
+      "' (status|list|capture|switch|check|usage|import|remove|apikey). Try `keyflip kiro status`.",
   );
 }
 
@@ -19985,7 +20516,7 @@ async function cmdAntigravity(ctx, rest) {
   const dryRun = has('--dry-run');
 
   if (sub === 'status' || sub === 'show') {
-    const st = await _antigravity.status(ctx);
+    const st = await _antigravity.status(ctx, { readKeychain: has('--read-keychain'), run: ctx.run });
     print(style.bold('Antigravity live session'));
     if (st.signedIn) {
       print(
@@ -20253,7 +20784,10 @@ async function cmdChatGPT(ctx, rest) {
   if (sub === 'switch' || sub === 'use') {
     if (!positional[0])
       return fail('usage: keyflip chatgpt switch <name|number|email> [--dry-run] [--force] [--no-verify]');
-    const r = _codex.switchTo(ctx, positional[0], { dryRun: dryRun, force: force, noVerify: noVerify });
+    const swOpts = { dryRun: dryRun, force: force, noVerify: noVerify };
+    if (ctx && ctx.fetch) swOpts.fetch = ctx.fetch;
+    if (ctx && Array.isArray(ctx.running)) swOpts.running = ctx.running;
+    const r = await _codex.switchTo(ctx, positional[0], swOpts);
     if (r.dryRun) {
       print(style.bold('ChatGPT/Codex switch plan (dry run — nothing was written)'));
       print(
@@ -20285,7 +20819,16 @@ async function cmdChatGPT(ctx, rest) {
     print(style.ok('✓') + ' switched ChatGPT/Codex to ' + style.bold(r.slug) + (r.email ? ' (' + r.email + ')' : ''));
     if (r.capturedOutgoing) print('  ' + style.dim('saved the outgoing login as ') + style.bold(r.capturedOutgoing));
     if (r.backup) print('  ' + style.dim('previous auth.json backed up to ' + r.backup));
-    if (!r.verified) print('  ' + style.warn('⚠') + ' identity check skipped (--no-verify).');
+    if (r.verified === 'refresh')
+      print('  ' + style.dim('verified via token refresh; restart ChatGPT/Codex to pick it up.'));
+    else if (r.verified === 'file-only')
+      print(
+        '  ' +
+          style.dim(
+            'API-key login written and read back (file-only, no refresh token); restart ChatGPT/Codex to pick it up.',
+          ),
+      );
+    else if (!r.verified) print('  ' + style.warn('⚠') + ' verification skipped (--no-verify).');
     else print('  ' + style.dim('read back and verified; restart ChatGPT/Codex to pick it up.'));
     if (r.expiresAt && new Date(r.expiresAt).getTime() <= Date.now())
       print(
@@ -20986,6 +21529,7 @@ function printNowState(now) {
           ? 'serving (pid ' + r.pid + ')'
           : style.dim('not running')),
   );
+  if (r.alive !== false) print('  ' + style.dim(fmtLoopStats(now.runnerLoop)));
   if (!now.jobs.length) print('  no running jobs');
   now.jobs.forEach(function (j) {
     print(
@@ -21937,7 +22481,8 @@ async function cmdList(ctx, rest) {
     appDet = null;
   if (ctx.appDataDir) {
     appDet = appauth.detectAppAccount(ctx);
-    if (appDet && appDet.org) {
+    if (appDet && appDet.org && !appDet.reason) appActive = appauth.ownerOfLogin(ctx, appDet) || null;
+    else if (appDet && appDet.org) {
       profiles.list(ctx.configDir).forEach(function (n) {
         if (appActive) return;
         const m = profiles.read(ctx.configDir, n);
@@ -21999,9 +22544,11 @@ async function cmdList(ctx, rest) {
         profiles.list(ctx.configDir).forEach(function (n) {
           if (browser.loadSession(ctx.configDir, n, b)) browserSaved[n] = true;
         });
-        const ck = browser.readClaudeCookies(b, {});
-        if (_browserswitch.signedIn(ck) && ck && ck.org) {
-          (browserOrgs[ck.org] = browserOrgs[ck.org] || []).push(b.name);
+        if (ctx.platform !== 'darwin' || process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1') {
+          const ck = browser.readClaudeCookies(b, {});
+          if (_browserswitch.signedIn(ck) && ck && ck.org) {
+            (browserOrgs[ck.org] = browserOrgs[ck.org] || []).push(b.name);
+          }
         }
       });
     } catch (e) {
@@ -22419,6 +22966,8 @@ async function main(argv, injectedCtx) {
 
   const cmd = argv[0];
   const rest = argv.slice(1);
+  KEYCHAIN_MARK = _keychainwait.mark();
+  sayUnreadKeychainOnExit();
   // Before anything is created, opened, logged or migrated: asking for help changes nothing.
   if (helpRequested(cmd, rest)) {
     printCommandHelp(cmd);
@@ -22508,6 +23057,8 @@ async function dispatch(ctx, cmd, rest) {
   // its tier and blocks it with a clear upgrade message when the license is insufficient.
   try {
     _lic.requireForName(ctx, cmd);
+    const grace = _lic.graceNotice(ctx, cmd);
+    if (grace) process.stderr.write(grace + '\n');
   } catch (e) {
     if (e && e.code === 'LICENSE_REQUIRED') return fail(e.message);
     throw e;
@@ -22644,6 +23195,7 @@ async function dispatch(ctx, cmd, rest) {
           jsonOut: jsonOut,
           print: print,
           fail: fail,
+          failUsage: failUsage,
           setExitCode: function (c) {
             process.exitCode = c;
           },
@@ -22733,7 +23285,7 @@ async function dispatch(ctx, cmd, rest) {
             })
           : cmdGroup(ctx, rest);
       case 'budget':
-        return rest[0] === 'set' || rest[0] === 'clear'
+        return rest[0] === 'set' || rest[0] === 'clear' || budgetkeys.writes(rest)
           ? withLock(ctx, function () {
               return cmdBudget(ctx, rest);
             })
@@ -22813,7 +23365,7 @@ async function dispatch(ctx, cmd, rest) {
             })
           : cmdSwarm(ctx, rest);
       case 'license':
-        return rest[0] === 'activate' || rest[0] === 'deactivate'
+        return rest[0] === 'activate' || rest[0] === 'deactivate' || rest[0] === 'trial'
           ? withLock(ctx, function () {
               return cmdLicense(ctx, rest);
             })

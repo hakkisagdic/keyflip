@@ -198,6 +198,31 @@ test('fix --confirm replaces an existing low or invalid value and leaves the des
   });
 });
 
+test('fix --confirm changes the one value and no other byte, whatever the file’s spacing', function () {
+  const odd = [
+    '{\n   "model":   "opus",\n   "cleanupPeriodDays" : 30,\n\t"env": { "A":"1, } \\" x" },\n   "z": [1,2.50]\n}\n',
+    '{"nested":{"cleanupPeriodDays": 5},  "cleanupPeriodDays":"30" }',
+    '{ "cleanupPeriodDays":30\r\n}\r\n',
+  ];
+  odd.forEach(function (original, i) {
+    const ctx = makeCtx();
+    fs.mkdirSync(ctx.claudeDir, { recursive: true });
+    fs.writeFileSync(ctx.claudeSettingsPath, original);
+    assert.strictEqual(retention.fix(ctx, { confirm: true }).applied, true);
+    const want = original.replace(i === 1 ? '"30"' : '30', '36500');
+    assert.strictEqual(fs.readFileSync(ctx.claudeSettingsPath, 'utf8'), want);
+  });
+  // Unset: one member is added in the file's own layout, the rest stays.
+  const ctx = makeCtx();
+  fs.mkdirSync(ctx.claudeDir, { recursive: true });
+  fs.writeFileSync(ctx.claudeSettingsPath, '{\n\t"a" : [1,2],\n\t"b" : {"c":1.0}\n}');
+  assert.strictEqual(retention.fix(ctx, { confirm: true }).applied, true);
+  assert.strictEqual(
+    fs.readFileSync(ctx.claudeSettingsPath, 'utf8'),
+    '{\n\t"a" : [1,2],\n\t"b" : {"c":1.0},\n\t"cleanupPeriodDays" : 36500\n}',
+  );
+});
+
 test('fix --confirm never lowers a value that already keeps a year or more, and writes no backup', function () {
   const home = mkhome();
   const original = JSON.stringify({ cleanupPeriodDays: 500 }, null, 2) + '\n';

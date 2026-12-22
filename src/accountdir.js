@@ -13,11 +13,12 @@
 // (identity.inUseAccounts counts runner jobs).
 //
 // Credentials in the own directory. Claude keeps them in .credentials.json (0600) and, on macOS, may
-// move them into its Keychain item named from a hash of the directory. Both copies are read and the
-// newer one (by the access token's expiry) is what the directory holds; a stale Keychain copy is
-// removed when keyflip writes a newer login, so the two never disagree. A renewed login is written back
-// only to the SAME account, and only after the directory's identity (.claude.json oauthAccount) is
-// checked against that account: a directory signed in to someone else is never saved anywhere.
+// move them into its Keychain item named from a hash of the directory. By default on macOS, background/runner
+// paths skip reading the Keychain copy (since the claude binary creates it and `-w` prompts without consent)
+// and rely on .credentials.json; only with explicit consent (allowKeychainPrompt / KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1)
+// are both copies read and compared by expiry. A renewed login is written back only to the SAME account,
+// and only after the directory's identity (.claude.json oauthAccount) is checked against that account: a directory
+// signed in to someone else is never saved anywhere.
 //
 // Shared, read-mostly items (settings.json, CLAUDE.md, skills, commands, agents) follow the user in
 // through the same manifest-tracked links the parallel session uses (session.js), set up once.
@@ -30,10 +31,15 @@ import * as _capturekeep from './capturekeep.js';
 import * as _login from './login.js';
 import * as longtoken from './longtoken.js';
 import * as _oauth from './oauth.js';
+import * as _log from './log.js';
 import { run as execRun } from './exec.js';
+import { hasKeychainConsent } from './keychainconsent.js';
 import { atomicWrite } from './fsutil.js';
 
 const MANIFEST = '.keyflip-shared.json';
+// Left by forget() in a directory whose Keychain copy it could not remove: whatever that copy holds belongs to a
+// removed account, so prepare() treats the directory as another account's.
+const FORGOTTEN = '.keyflip-forgotten';
 
 function accountsRoot(ctx) {
   return path.join(ctx.configDir, 'accounts');
@@ -70,7 +76,8 @@ function runOf(opts) {
   return opts && opts.run !== undefined ? opts.run : execRun;
 }
 
-// Both copies the directory may hold: { file, keychain } (each a blob or null).
+// Both copies the directory may hold: { file, keychain } (each a blob or null). keychainKnown says whether the
+// Keychain copy was really read (or is proven absent): false without consent and after a failed or timed-out read.
 function dirCopies(ctx, dir, opts) {
   let file = null;
   try {
@@ -79,30 +86,111 @@ function dirCopies(ctx, dir, opts) {
     file = null;
   }
   let keychain = null;
+  let keychainKnown = false;
   const run = runOf(opts);
-  if (platformOf(ctx, opts) === 'darwin' && run) {
+  const env = (opts && opts.env) || (ctx && ctx.env) || process.env;
+  const kcAllowed =
+    !!(opts && opts.allowKeychainPrompt === true) ||
+    !!(ctx && ctx.allowKeychainPrompt === true) ||
+    (env && env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1');
+  if (platformOf(ctx, opts) === 'darwin' && run && kcAllowed) {
     try {
-      const r = run(
-        '/usr/bin/security',
-        ['find-generic-password', '-s', _login.isoKeychainService(dir), '-w'],
-        undefined,
-        {
+      const svc = _login.isoKeychainService(dir);
+      const probe = run('/usr/bin/security', ['find-generic-password', '-s', svc], undefined, { timeoutMs: 8000 });
+      if (probe && probe.code === 0) {
+        const r = run('/usr/bin/security', ['find-generic-password', '-s', svc, '-w'], undefined, {
           timeoutMs: 8000,
-        },
-      );
-      if (r && r.code === 0 && r.stdout) keychain = _login.validBlob(String(r.stdout).trim());
+        });
+        if (r && r.code === 0 && r.stdout) {
+          keychain = _login.validBlob(String(r.stdout).trim());
+          keychainKnown = true;
+        }
+      } else if (probe && probe.code === 44) keychainKnown = true; // no such item
     } catch {
       keychain = null;
+      keychainKnown = false;
     }
   }
-  return { file: file, keychain: keychain };
+  return { file: file, keychain: keychain, keychainKnown: keychainKnown };
 }
 
 // The newer of the directory's copies.
 function dirCredential(ctx, dir, opts) {
-  const c = dirCopies(ctx, dir, opts);
+  return newerOf(dirCopies(ctx, dir, opts));
+}
+function newerOf(c) {
   if (c.file && c.keychain) return expiresOf(c.keychain) > expiresOf(c.file) ? c.keychain : c.file;
   return c.file || c.keychain;
+}
+
+// Before prepare() replaces a login: is the identity file there but unreadable (a permission, a disk error)? Then nobody
+// can tell whose login the directory holds, and it stays as it is. A file that is just being written is read again.
+function requireReadableIdentity(name, dir) {
+  const file = path.join(dir, '.claude.json');
+  for (let i = 0; ; i++) {
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+      if (e && e.code === 'ENOENT') return;
+      throw stop(name, 'its .claude.json could not be read (' + ((e && e.code) || 'error') + ')');
+    }
+    try {
+      JSON.parse(text);
+      return;
+    } catch {
+      if (i === 2) return; // damaged: isUnknown() below
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+}
+function stop(name, why) {
+  const e = /** @type {any} */ (
+    new Error("the job directory of '" + name + "' was left as it is: " + why + '; fix that and try again')
+  );
+  e.code = 'JOB_LOGIN_UNREADABLE';
+  return e;
+}
+
+function isKept(ctx, name, blob) {
+  return _capturekeep.list(ctx, name, 'cli').some(function (b) {
+    try {
+      return fs.readFileSync(path.join(b.dir, 'cli.json'), 'utf8') === blob;
+    } catch {
+      return false;
+    }
+  });
+}
+
+// The logins a directory holds that prepare() is about to delete or write over are kept as a dated backup of `name`,
+// marked as not confirmed (they can be another account's). One that cannot be read or kept stops prepare().
+function keepReplaced(ctx, name, dir, stored, opts) {
+  const blobs = [];
+  try {
+    blobs.push(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'));
+  } catch (e) {
+    if (!e || e.code !== 'ENOENT') throw stop(name, 'its .credentials.json could not be read');
+  }
+  if (hasKeychainConsent(ctx, opts) && !noKeychainCopy(ctx, dir, opts)) {
+    const copies = dirCopies(ctx, dir, opts);
+    if (!copies.keychainKnown) throw stop(name, 'its Keychain copy could not be read');
+    if (copies.keychain) blobs.push(copies.keychain);
+  }
+  blobs.forEach(function (raw, i) {
+    const blob = _login.validBlob(raw);
+    if (!blob || blob === stored || blobs.indexOf(raw) !== i || isKept(ctx, name, blob)) return;
+    const kept = _capturekeep.backupCli(ctx, name, blob, { unconfirmed: true });
+    if (!kept) throw stop(name, 'a copy of its login could not be written');
+    _log.log(
+      'jobs: the login in the job directory of ' +
+        name +
+        ' was replaced; it is not known to be the login of this account and is kept as ' +
+        path.basename(kept) +
+        ' (keyflip restore-capture ' +
+        name +
+        ' --list)',
+    );
+  });
 }
 
 // The identity the directory is signed in to (.claude.json oauthAccount), and whether it is `name`.
@@ -219,8 +307,74 @@ async function homeFor(ctx, name, opts) {
   return { mode: 'own', dir: dirOf(ctx, name), why: null };
 }
 
+// -> true when the directory has no Keychain copy any more (always so off macOS).
 function removeKeychainCopy(ctx, dir, opts) {
-  _login.cleanIsolatedKeychain(dir, { platform: platformOf(ctx, opts), run: runOf(opts) });
+  return _login.cleanIsolatedKeychain(dir, { platform: platformOf(ctx, opts), run: runOf(opts) });
+}
+
+// Is it certain that the Keychain holds no copy for this directory? A look at the item's attributes, which never asks.
+function noKeychainCopy(ctx, dir, opts) {
+  if (platformOf(ctx, opts) !== 'darwin') return true;
+  const run = runOf(opts);
+  if (!run) return false;
+  try {
+    const r = run('/usr/bin/security', ['find-generic-password', '-s', _login.isoKeychainService(dir)], undefined, {
+      timeoutMs: 8000,
+    });
+    return !!r && r.code === 44;
+  } catch {
+    return false;
+  }
+}
+
+// A directory that does not say who it is signed in to (a missing or damaged .claude.json) is `name`'s own only when
+// its credential file is the saved login of `name` and nothing else is there.
+function isUnknown(ctx, name, dir, stored, opts) {
+  const o = (profiles.read(ctx.configDir, name) || {}).oauthAccount || {};
+  if (!o.accountUuid && !o.emailAddress) return false; // no saved identity: the directory gets none either
+  let file = null;
+  try {
+    file = fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8');
+  } catch (e) {
+    if (!e || e.code !== 'ENOENT') return true;
+  }
+  return !((file === null || file === stored) && noKeychainCopy(ctx, dir, opts));
+}
+
+// The directory holds another account's login, or one nobody can tell (`unknown`): its Keychain copy goes before
+// anything is written for `name`. Without consent (asked first), or when the removal is not confirmed, this throws and
+// the directory stays as it is.
+function foreignCopyError(name, unknown, why) {
+  const e = /** @type {any} */ (
+    new Error(
+      "the job directory of '" +
+        name +
+        (unknown
+          ? "' does not say which account it is signed in to, and "
+          : "' was signed in to another account, and ") +
+        why,
+    )
+  );
+  e.code = 'KEYCHAIN_FOREIGN_LOGIN';
+  return e;
+}
+function requireRemovable(ctx, name, dir, opts, unknown) {
+  if ((unknown && noKeychainCopy(ctx, dir, opts)) || hasKeychainConsent(ctx, opts)) return;
+  if (platformOf(ctx, opts) !== 'darwin') return;
+  throw foreignCopyError(
+    name,
+    unknown,
+    'removing its Keychain copy needs your consent; run this once with KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1',
+  );
+}
+function removeForeignCopy(ctx, name, dir, opts, unknown) {
+  if (unknown && noKeychainCopy(ctx, dir, opts)) return;
+  if (removeKeychainCopy(ctx, dir, opts)) return;
+  throw foreignCopyError(
+    name,
+    unknown,
+    'its Keychain copy could not be removed; unlock the login keychain and try again',
+  );
 }
 
 // Create or refresh the account's own directory. Returns { dir, wrote }: wrote says whether the saved
@@ -243,13 +397,30 @@ function prepare(ctx, name, opts) {
   const fresh = !fs.existsSync(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // A directory signed in to another identity (a removed and re-added name, a `claude /login` inside it)
-  // keeps nothing: the saved login of `name` replaces it.
-  const foreign = sameAccount(ctx, name, identityOf(dir)) === false;
-  const current = foreign || token ? null : dirCredential(ctx, dir, opts);
+  // keeps nothing: the saved login of `name` replaces it. So does one that forget() marked, and one that does not say
+  // whose login it holds: it gets the identity of `name` below, and syncBack() would then save that login as `name`'s.
+  const marker = path.join(dir, FORGOTTEN);
+  const removed = fs.existsSync(marker);
+  if (!removed && !fresh) requireReadableIdentity(name, dir);
+  const same = removed ? false : sameAccount(ctx, name, identityOf(dir));
+  const unknown = same === null && !fresh && isUnknown(ctx, name, dir, stored, opts);
+  const foreign = same === false || unknown;
+  if (foreign) {
+    requireRemovable(ctx, name, dir, opts, unknown);
+    if (!removed) keepReplaced(ctx, name, dir, stored, opts); // a removed account's login is not kept
+    removeForeignCopy(ctx, name, dir, opts, unknown);
+    // With a one-year token no file is written over it.
+    if (token) fs.rmSync(path.join(dir, '.credentials.json'), { force: true });
+  }
+  const copies = foreign || token ? null : dirCopies(ctx, dir, opts);
+  const current = copies ? newerOf(copies) : null;
   let wrote = false;
   if (!token && (!current || expiresOf(stored) > expiresOf(current))) {
     atomicWrite(path.join(dir, '.credentials.json'), stored, 0o600);
-    removeKeychainCopy(ctx, dir, opts); // an older (or foreign) Keychain copy must not shadow it
+    // An older Keychain copy must not shadow it (a foreign one is gone already). Only a consented read can tell
+    // that the copy is older: claude may have moved a NEWER login out of .credentials.json into the Keychain, and
+    // deleting that one would lose the only valid login. Without consent, or when the read gave no answer, it stays.
+    if (hasKeychainConsent(ctx, opts) && copies && copies.keychainKnown) removeKeychainCopy(ctx, dir, opts);
     wrote = true;
   }
   const meta = profiles.read(ctx.configDir, name) || {};
@@ -266,6 +437,7 @@ function prepare(ctx, name, opts) {
     changed = true;
   }
   if (changed) claudeCfg.writeConfig(cfgPath, existing);
+  fs.rmSync(marker, { force: true }); // last: until here a failed prepare leaves the directory marked
   // The shared links are set up once; re-linking under a running job would pull them away from it.
   if (fresh || !fs.existsSync(path.join(dir, MANIFEST))) session.syncShared(ctx, dir, opts.share !== false, []);
   if (token) return { dir: dir, wrote: false, env: { CLAUDE_CODE_OAUTH_TOKEN: token } };
@@ -379,8 +551,9 @@ function syncAll(ctx, opts) {
   });
 }
 
-// The account is removed: its directory keeps no login (the credential file, its Keychain copy and the
-// identity go; conversation files a job wrote stay).
+// The account is removed: its directory keeps no login (the credential file and the identity go, and its Keychain
+// copy with explicit Keychain consent; conversation files a job wrote stay). Where the Keychain copy may remain,
+// the directory is marked for prepare().
 function forget(ctx, name, opts) {
   let dir;
   try {
@@ -394,8 +567,10 @@ function forget(ctx, name, opts) {
   } catch {
     /* ignore */
   }
-  removeKeychainCopy(ctx, dir, opts);
+  const removed = hasKeychainConsent(ctx, opts) && removeKeychainCopy(ctx, dir, opts);
   try {
+    // Before the identity goes: if the mark cannot be written, the identity still tells whose directory it was.
+    if (!removed) atomicWrite(path.join(dir, FORGOTTEN), '', 0o600);
     const cfgPath = path.join(dir, '.claude.json');
     const cfg = claudeCfg.readConfig(cfgPath);
     if (cfg) {

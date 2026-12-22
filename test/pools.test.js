@@ -279,6 +279,120 @@ test('keysmith reader measures a capped adapter from rotated and current logs', 
   assert.match(cap.expiresAt, /^2026-12-09/);
 });
 
+test('keysmith caps: a window that is over and a source that is off show ended, a live one does not (FAB-4848)', async (t) => {
+  const ctx = ctxFor(t);
+  const ks = path.join(ctx.home, 'ks');
+  fs.mkdirSync(ks);
+  const line = (ts, adapter, usd) => JSON.stringify({ ts: ts, adapter: adapter, cost: { usd: usd } }) + '\n';
+  fs.writeFileSync(
+    path.join(ks, 'usage.jsonl'),
+    line('2026-11-25T10:00:00Z', 'over', 3) +
+      line('2026-12-01T10:00:00Z', 'over', 4) + // the first day after the window: not the cap's
+      line('2026-12-01T10:00:00Z', 'nested', 1) +
+      line('2026-12-01T10:00:00Z', 'off', 2) +
+      line('2026-12-01T10:00:00Z', 'shut', 2) +
+      line('2026-12-01T10:00:00Z', 'on', 2),
+  );
+  const open = { usd: 10, since: '2026-11-12', until: '2026-12-04' };
+  const cfg = path.join(ctx.home, 'config.json');
+  fs.writeFileSync(
+    cfg,
+    JSON.stringify({
+      adapters: { off: { disabled: true }, on: { disabled: false }, shut: {} },
+      limits: {
+        spend: {
+          over: { usd: 10, since: '2026-11-12', until: '2026-12-01' },
+          off: open,
+          on: open,
+          adapters: { nested: { usd: 5, since: '2026-11-12', until: '2026-12-02' }, shut: 10 },
+        },
+      },
+    }),
+  );
+  const closedFile = path.join(ctx.home, 'closed-sources.json');
+  fs.writeFileSync(closedFile, JSON.stringify({ closed: { shut: { reason: 'test' } } }));
+  const readers = Object.assign({}, none);
+  delete readers.keysmith;
+  const read = () => pools.readPools(ctx, { nowMs: NOW, keysmithDir: ks, keysmithConfig: cfg, readers: readers });
+  const snap = await read();
+  const cap = (n) => snap.pools.find((p) => p.account === n && p.pool === 'spend cap');
+
+  assert.strictEqual(cap('over').state, 'ended');
+  assert.strictEqual(cap('over').reason, 'its window ended 2026-12-01');
+  assert.strictEqual(cap('over').used, 3);
+  assert.strictEqual(cap('over').left, null);
+  assert.strictEqual(cap('nested').state, 'ended'); // a windowed cap under limits.spend.adapters
+  assert.strictEqual(cap('nested').total, 5);
+  assert.strictEqual(cap('off').state, 'ended');
+  assert.match(cap('off').reason, /disabled in keysmith/);
+  assert.strictEqual(cap('shut').state, 'ended');
+  assert.match(cap('shut').reason, /closed in keysmith/);
+  assert.strictEqual(cap('on').state, 'live');
+  assert.strictEqual(cap('on').left, 8);
+
+  // only the live cap can expire unused, in the list and as an exception
+  assert.deepStrictEqual(
+    snap.willExpireUnused.map((e) => e.label),
+    [cap('on').label],
+  );
+  const raised = pools.evaluate(snap, NOW + 24 * H).filter((e) => e.type === 'pool-expiring-unused');
+  assert.deepStrictEqual(
+    raised.map((e) => e.target),
+    ['keysmith:on:spend cap'],
+  );
+  const row = pools
+    .renderText(snap, ctx)
+    .split('\n')
+    .find((l) => /^keysmith +over /.test(l));
+  assert.match(row, /\$3\.00 used of \$10\.00 \(30% used\), ended: its window ended 2026-12-01 {2}\(ended,/);
+  assert.doesNotMatch(row, /left|expires/);
+
+  // keysmith refuses paid sources when the shutoff file cannot be used, so no cap is live then
+  fs.writeFileSync(closedFile, '{ not json');
+  const broken = (await read()).pools.find((p) => p.account === 'on' && p.pool === 'spend cap');
+  assert.strictEqual(broken.state, 'ended');
+  assert.match(broken.reason, /closed-sources\.json cannot be read/);
+});
+
+test('pools.allocations: rows say what the account is for, an account nobody reads has a row with the reason (FAB-4848)', async (t) => {
+  const ctx = ctxFor(t);
+  config.set(ctx, 'pools.allocations', {
+    'api:acc-a': 'tests of one project only',
+    'api:acc-b': 'general use, ask me@example.com',
+    'qoder:acc-c': 'reviews',
+    'x:nobody': 'nothing reads this source',
+    kiro: 'all writing work',
+  });
+  const readers = Object.assign({}, none, {
+    kiro: async () => [P({ source: 'kiro', account: 'k1', pool: 'monthly', used: 10, asOf: iso(NOW) })],
+    qoder: async () => {
+      throw new Error('the reader found no login');
+    },
+    recorded: async () => [P({ source: 'api', account: 'acc-a', pool: 'promo', unit: 'usd', used: 0, left: 5 })],
+  });
+  const snap = await pools.readPools(ctx, { nowMs: NOW, readers: readers });
+  const row = (s, a) => snap.pools.filter((p) => p.source === s && p.account === a);
+
+  assert.strictEqual(row('api', 'acc-a').length, 1);
+  assert.strictEqual(row('api', 'acc-a')[0].allocation, 'tests of one project only');
+  assert.strictEqual(row('kiro', 'k1')[0].allocation, 'all writing work');
+  assert.strictEqual(row('api', 'acc-b')[0].state, 'unknown');
+  assert.match(row('api', 'acc-b')[0].reason, /not in the reader's account list/);
+  assert.match(row('qoder', 'acc-c')[0].reason, /the reader found no login/); // the reader's own reason, not a guess
+  assert.strictEqual(row('x', 'nobody').length, 1);
+  const text = pools.renderText(snap, ctx);
+  assert.match(text, /acc-a .* - for: tests of one project only/);
+  assert.match(text, /acc-b .*not read: this account is not in the reader's account list/);
+  assert.doesNotMatch(text, /me@example\.com/);
+
+  // a source left out of this reading says nothing about its accounts
+  const part = await pools.readPools(ctx, { nowMs: NOW, readers: readers, skip: ['qoder', 'recorded', 'api'] });
+  assert.deepStrictEqual(
+    part.pools.map((p) => p.source),
+    ['kiro'],
+  );
+});
+
 test('a reading older than its own reset is stale, and a balance with no total prints only what is left', () => {
   const old = P({ pool: 'weekly', used: 100, resetsAt: iso(NOW - 24 * H), asOf: iso(NOW) });
   assert.strictEqual(old.state, 'stale');
@@ -1179,7 +1293,7 @@ test('pools: a slow source answers from its last recorded reading, marked stale 
     budgetMs: 120,
     readers: Object.assign({}, none, { agy: never }),
   });
-  assert.ok(Date.now() - began < 2000, 'a stuck source must not hold the reading');
+  assert.ok(Date.now() - began < 2000 * slow(), 'a stuck source must not hold the reading');
   assert.strictEqual(started, true);
   const row = snap.pools[0];
   assert.strictEqual(row.stale, true);
@@ -1772,3 +1886,374 @@ test(
     }
   },
 );
+
+// ---- FAB-5243: Console credit readings, promo/purchased warnings, reader errors ----
+function consoleReaders() {
+  const r = Object.assign({}, none, { kaggle: async () => [] });
+  delete r.recorded;
+  return r;
+}
+function consoleLine(obj) {
+  return JSON.stringify(obj);
+}
+function consoleSnap(ctx, nowMs) {
+  return pools.readPools(ctx, { nowMs: nowMs, fresh: true, readers: consoleReaders() });
+}
+function promoDay(isoStr) {
+  return isoStr.slice(0, 10).replace(/-/g, '');
+}
+
+test('console import: promo and purchased rows at exact cents, 0600, unknown fields dropped', async (t) => {
+  const ctx = ctxFor(t);
+  const aExp = iso(NOW + 40 * H);
+  const bExp = iso(NOW + 20 * 24 * H);
+  const lines = [
+    consoleLine({
+      account: 'acct-a',
+      readAt: iso(NOW),
+      purchased: null,
+      promos: [{ left: 12.34, total: 200, expiresAt: aExp, grantedAt: iso(NOW - H), scope: 'API usage' }],
+    }),
+    consoleLine({
+      account: 'acct-b',
+      readAt: iso(NOW),
+      purchased: null,
+      promos: [{ left: 150, total: 200, expiresAt: bExp }],
+    }),
+    consoleLine({
+      account: 'acct-c',
+      readAt: iso(NOW),
+      purchased: { left: 80.5 },
+      promos: [{ left: 200, total: 200, expiresAt: bExp }],
+    }),
+  ];
+  const r = pools.recordConsole(ctx, lines.join('\n'), { nowMs: NOW });
+  assert.deepStrictEqual(r.applied, ['acct-a', 'acct-b', 'acct-c']);
+  assert.deepStrictEqual(r.invalid, []);
+  assertPrivateMode(pools.recordsPathForTest(ctx));
+
+  const snap = await consoleSnap(ctx, NOW);
+  const rows = snap.pools.filter((p) => p.source === 'console');
+  const a = rows.find((p) => p.account === 'acct-a');
+  assert.strictEqual(a.pool, 'promo-' + promoDay(aExp));
+  assert.strictEqual(a.left, 12.34);
+  assert.strictEqual(a.total, 200);
+  assert.strictEqual(a.used, 187.66);
+  assert.strictEqual(a.scope, 'API usage');
+  assert.strictEqual(a.label, 'console acct-a promo (ends ' + aExp.slice(0, 10) + ')');
+  const b = rows.find((p) => p.account === 'acct-b');
+  assert.deepStrictEqual([b.left, b.total], [150, 200]);
+  const cPromo = rows.find((p) => p.account === 'acct-c' && p.pool.indexOf('promo-') === 0);
+  assert.deepStrictEqual([cPromo.left, cPromo.total, cPromo.used], [200, 200, 0]);
+  const cPurch = rows.find((p) => p.account === 'acct-c' && p.pool === 'purchased');
+  assert.strictEqual(cPurch.left, 80.5);
+  assert.strictEqual(cPurch.noExpiry, true);
+  assert.strictEqual(cPurch.label, 'console acct-c purchased');
+
+  const withCookie = consoleLine({
+    account: 'acct-d',
+    readAt: iso(NOW),
+    purchased: null,
+    promos: [{ left: 1, total: 2, expiresAt: iso(NOW + 10 * H) }],
+    cookie: 'FAKE-cookie-value',
+  });
+  pools.recordConsole(ctx, withCookie, { nowMs: NOW });
+  const raw = fs.readFileSync(pools.recordsPathForTest(ctx), 'utf8');
+  assert.doesNotMatch(raw, /cookie/i);
+  assert.doesNotMatch(raw, /FAKE-cookie-value/);
+});
+
+test('console promo warning: any amount left within 72 h, never the generic expiring-unused rule', async (t) => {
+  const ctx = ctxFor(t);
+  const aExp = iso(NOW + 40 * H);
+  pools.recordConsole(
+    ctx,
+    [
+      consoleLine({
+        account: 'acct-a',
+        readAt: iso(NOW),
+        purchased: null,
+        promos: [{ left: 12.34, total: 200, expiresAt: aExp }],
+      }),
+      consoleLine({
+        account: 'acct-b',
+        readAt: iso(NOW),
+        purchased: null,
+        promos: [{ left: 150, total: 200, expiresAt: iso(NOW + 20 * 24 * H) }],
+      }),
+      consoleLine({
+        account: 'acct-c',
+        readAt: iso(NOW),
+        purchased: { left: 80.5 },
+        promos: [{ left: 200, total: 200, expiresAt: iso(NOW + 20 * 24 * H) }],
+      }),
+      consoleLine({
+        account: 'acct-d',
+        readAt: iso(NOW),
+        purchased: null,
+        promos: [{ left: 0, total: 200, expiresAt: iso(NOW + 10 * H) }],
+      }),
+      consoleLine({
+        account: 'acct-e',
+        readAt: iso(NOW),
+        purchased: null,
+        promos: [{ left: 5, total: 200, expiresAt: iso(NOW + 73 * H) }],
+      }),
+    ].join('\n'),
+    { nowMs: NOW },
+  );
+  const w = await pools.watch(ctx, { nowMs: NOW, notify: false, readers: consoleReaders() });
+  const promo = w.raised.filter((e) => e.type === 'api-promo-expiring');
+  assert.strictEqual(promo.length, 1);
+  const day = promoDay(aExp);
+  assert.strictEqual(promo[0].target, 'console:acct-a:promo-' + day);
+  assert.match(promo[0].detail, /\$12\.34 left of \$200\.00/);
+  assert.strictEqual(w.raised.filter((e) => e.type === 'pool-expiring-unused').length, 0);
+});
+
+test('console purchased drop: fall is warned once, a repeat reading closes it, same line twice changes nothing', async (t) => {
+  const ctx = ctxFor(t);
+  pools.recordConsole(
+    ctx,
+    consoleLine({ account: 'acct-c', readAt: iso(NOW - 12 * H), purchased: { left: 80.5 }, promos: [] }),
+    { nowMs: NOW - 12 * H },
+  );
+  pools.recordConsole(
+    ctx,
+    consoleLine({ account: 'acct-c', readAt: iso(NOW - 6 * H), purchased: { left: 75.25 }, promos: [] }),
+    { nowMs: NOW - 6 * H },
+  );
+  const w = await pools.watch(ctx, { nowMs: NOW, notify: false, readers: consoleReaders() });
+  const drop = w.raised.filter((e) => e.type === 'api-purchased-dropped');
+  assert.strictEqual(drop.length, 1);
+  assert.strictEqual(drop[0].target, 'console:acct-c:purchased');
+  assert.match(drop[0].detail, /\$80\.50/);
+  assert.match(drop[0].detail, /\$75\.25/);
+
+  const before = fs.readFileSync(pools.recordsPathForTest(ctx), 'utf8');
+  const same = consoleLine({ account: 'acct-c', readAt: iso(NOW - 6 * H), purchased: { left: 75.25 }, promos: [] });
+  const again = pools.recordConsole(ctx, same, { nowMs: NOW });
+  assert.deepStrictEqual(again.applied, []);
+  assert.deepStrictEqual(again.skipped, ['acct-c']);
+  assert.strictEqual(fs.readFileSync(pools.recordsPathForTest(ctx), 'utf8'), before);
+
+  const nextAt = NOW + 60000;
+  pools.recordConsole(
+    ctx,
+    consoleLine({ account: 'acct-c', readAt: iso(nextAt), purchased: { left: 75.25 }, promos: [] }),
+    { nowMs: nextAt },
+  );
+  const w2 = await pools.watch(ctx, { nowMs: nextAt, notify: false, readers: consoleReaders() });
+  assert.strictEqual(w2.raised.filter((e) => e.type === 'api-purchased-dropped').length, 0);
+  assert.strictEqual(exceptions.list(ctx, { open: true }).filter((e) => e.type === 'api-purchased-dropped').length, 0);
+});
+
+test('console purchased gone: a figure that turns into none is warned once and closed when a figure is back', async (t) => {
+  const ctx = ctxFor(t);
+  const sent = [];
+  const notify = async (_c, _kind, payload) => (sent.push(payload.type), { sent: true });
+  const pass = async function (hours, purchased) {
+    const at = NOW + hours * H;
+    pools.recordConsole(ctx, consoleLine({ account: 'acct-c', readAt: iso(at), purchased: purchased, promos: [] }), {
+      nowMs: at,
+    });
+    await pools.watch(ctx, { nowMs: at, notify: notify, readers: consoleReaders() });
+    return exceptions.list(ctx, { open: true }).filter((e) => e.type === 'api-purchased-dropped');
+  };
+  assert.deepStrictEqual(await pass(0, null), [], 'an account that never had one');
+  assert.deepStrictEqual(await pass(1, { left: 95.79 }), []);
+  const open = await pass(2, null);
+  assert.strictEqual(open.length, 1);
+  assert.strictEqual(open[0].target, 'console:acct-c:purchased');
+  assert.match(open[0].detail, /spent or gone.*\$95\.79/);
+  assert.strictEqual((await pass(3, null)).length, 1, 'still open while there is no figure');
+  const row = (await consoleSnap(ctx, NOW + 3 * H)).pools.find((p) => p.pool === 'purchased');
+  assert.deepStrictEqual([row.left, row.state], [null, 'unknown']);
+  assert.match(row.reason, /since 2\S+; it was \$95\.79/);
+  assert.deepStrictEqual(await pass(4, { left: 90 }), []);
+  assert.deepStrictEqual(sent, ['api-purchased-dropped']);
+  // an empty balance that leaves the page is no loss
+  await pass(5, { left: 0 });
+  await pass(6, { left: 0 });
+  assert.deepStrictEqual(await pass(7, null), []);
+});
+
+test('console reader error: promo figures keep their age, a reader row names the unread time, next good line closes it', async (t) => {
+  const ctx = ctxFor(t);
+  const goodAt = NOW - H;
+  const errAt = NOW;
+  const exp = iso(goodAt + 40 * H);
+  pools.recordConsole(
+    ctx,
+    consoleLine({
+      account: 'acct-a',
+      readAt: iso(goodAt),
+      purchased: null,
+      promos: [{ left: 12.34, total: 200, expiresAt: exp }],
+    }),
+    { nowMs: goodAt },
+  );
+  pools.recordConsole(
+    ctx,
+    consoleLine({ account: 'acct-a', readAt: iso(errAt), error: 'console session expired', needsSignIn: true }),
+    { nowMs: errAt },
+  );
+  const snap = await consoleSnap(ctx, errAt);
+  const promo = snap.pools.find((p) => p.source === 'console' && p.pool.indexOf('promo-') === 0);
+  assert.strictEqual(promo.left, 12.34);
+  assert.strictEqual(promo.asOf, iso(goodAt));
+  const reader = snap.pools.find((p) => p.source === 'console' && p.pool === 'reader');
+  assert.strictEqual(reader.state, 'auth-error');
+  assert.match(reader.reason, /unread since /);
+  assert.ok(reader.reason.indexOf(iso(errAt)) !== -1);
+  assert.ok(reader.reason.indexOf(iso(goodAt)) !== -1);
+  assert.strictEqual(reader.label, 'console acct-a reader');
+
+  const w = await pools.watch(ctx, { nowMs: errAt, notify: false, readers: consoleReaders() });
+  const auth = w.raised.filter((e) => e.type === 'reader-auth-error');
+  assert.strictEqual(auth.length, 1);
+  assert.strictEqual(auth[0].target, 'console:acct-a:reader');
+
+  const nextAt = errAt + 4 * 60 * 1000;
+  pools.recordConsole(
+    ctx,
+    consoleLine({
+      account: 'acct-a',
+      readAt: iso(nextAt),
+      purchased: null,
+      promos: [{ left: 12.34, total: 200, expiresAt: exp }],
+    }),
+    { nowMs: nextAt },
+  );
+  const snap2 = await consoleSnap(ctx, nextAt);
+  assert.strictEqual(snap2.pools.filter((p) => p.source === 'console' && p.pool === 'reader').length, 0);
+  const w2 = await pools.watch(ctx, { nowMs: nextAt, notify: false, readers: consoleReaders() });
+  assert.strictEqual(w2.raised.filter((e) => e.type === 'reader-auth-error').length, 0);
+  assert.strictEqual(exceptions.list(ctx, { open: true }).filter((e) => e.type === 'reader-auth-error').length, 0);
+});
+
+test('console reader error without a sign-in need is unknown, not an exception', async (t) => {
+  const ctx = ctxFor(t);
+  pools.recordConsole(
+    ctx,
+    consoleLine({
+      account: 'acct-b',
+      readAt: iso(NOW - H),
+      purchased: null,
+      promos: [{ left: 150, total: 200, expiresAt: iso(NOW + 20 * 24 * H) }],
+    }),
+    { nowMs: NOW - H },
+  );
+  pools.recordConsole(
+    ctx,
+    consoleLine({ account: 'acct-b', readAt: iso(NOW), error: 'layout changed', needsSignIn: false }),
+    { nowMs: NOW },
+  );
+  const snap = await consoleSnap(ctx, NOW);
+  const reader = snap.pools.find((p) => p.source === 'console' && p.pool === 'reader');
+  assert.strictEqual(reader.state, 'unknown');
+  const w = await pools.watch(ctx, { nowMs: NOW, notify: false, readers: consoleReaders() });
+  assert.strictEqual(w.raised.filter((e) => e.type === 'reader-auth-error').length, 0);
+});
+
+test('console import refuses bad, empty, late and oversized input and leaves records.json byte for byte unchanged', async (t) => {
+  const ctx = ctxFor(t);
+  pools.recordConsole(
+    ctx,
+    consoleLine({
+      account: 'acct-a',
+      readAt: iso(NOW - H),
+      purchased: null,
+      promos: [{ left: 12.34, total: 200, expiresAt: iso(NOW + 40 * H) }],
+    }),
+    { nowMs: NOW - H },
+  );
+  const before = fs.readFileSync(pools.recordsPathForTest(ctx), 'utf8');
+  const unchanged = () => assert.strictEqual(fs.readFileSync(pools.recordsPathForTest(ctx), 'utf8'), before);
+
+  assert.throws(() => pools.recordConsole(ctx, '', { nowMs: NOW }), /no console reading in the input/);
+  assert.throws(() => pools.recordConsole(ctx, '   \n\t\n', { nowMs: NOW }), /no console reading in the input/);
+  assert.throws(() => pools.recordConsole(ctx, 'x'.repeat(1024 * 1024 + 1), { nowMs: NOW }), /larger than 1 MiB/);
+  unchanged();
+
+  const cases = [
+    ['not json', 'not json', /not a JSON object/],
+    ['no purchased', consoleLine({ account: 'acct-z', readAt: iso(NOW), promos: [] }), /needs purchased/],
+    [
+      'e-mail account',
+      consoleLine({ account: 'someone@example.com', readAt: iso(NOW), purchased: null, promos: [] }),
+      /short label/,
+    ],
+    [
+      'left over total',
+      consoleLine({
+        account: 'acct-z',
+        readAt: iso(NOW),
+        purchased: null,
+        promos: [{ left: 210, total: 200, expiresAt: iso(NOW + 10 * H) }],
+      }),
+      /more than its total/,
+    ],
+    [
+      'no expiresAt',
+      consoleLine({ account: 'acct-z', readAt: iso(NOW), purchased: null, promos: [{ left: 1, total: 2 }] }),
+      /no valid expiresAt/,
+    ],
+    [
+      'future readAt',
+      consoleLine({ account: 'acct-z', readAt: iso(NOW + H), purchased: null, promos: [] }),
+      /in the future/,
+    ],
+  ];
+  for (const c of cases) {
+    const r = pools.recordConsole(ctx, c[1], { nowMs: NOW });
+    assert.deepStrictEqual(r.applied, [], c[0]);
+    assert.strictEqual(r.invalid.length, 1, c[0]);
+    assert.match(r.invalid[0].reason, c[2], c[0]);
+    unchanged();
+  }
+
+  const old = pools.recordConsole(
+    ctx,
+    consoleLine({
+      account: 'acct-a',
+      readAt: iso(NOW - 2 * H),
+      purchased: null,
+      promos: [{ left: 1, total: 200, expiresAt: iso(NOW + 40 * H) }],
+    }),
+    { nowMs: NOW },
+  );
+  assert.deepStrictEqual(old.applied, []);
+  assert.deepStrictEqual(old.skipped, ['acct-a']);
+  unchanged();
+});
+
+test('recordPool refuses the console source; runCli import exits 1 on a bad line but applies the good ones', async (t) => {
+  const ctx = ctxFor(t);
+  assert.throws(
+    () => pools.recordPool(ctx, { source: 'console', account: 'acct-a', pool: 'promo-20261204', left: '1' }),
+    /written only by pools record --console/,
+  );
+  const good = consoleLine({ account: 'acct-good', readAt: iso(NOW), purchased: { left: 5 }, promos: [] });
+  const out = [];
+  let code = 0;
+  await pools.runCli(
+    ctx,
+    ['record', '--console', '-'],
+    {
+      JSON_MODE: false,
+      jsonOut: () => {},
+      print: (s) => out.push(s),
+      fail: (m) => assert.fail(m),
+      setExitCode: (c) => {
+        code = c;
+      },
+    },
+    { stdinText: 'not json\n' + good + '\n', nowMs: NOW },
+  );
+  assert.strictEqual(code, 1);
+  assert.ok(out.some((l) => /invalid: line 1: not a JSON object/.test(l)));
+  const snap = await consoleSnap(ctx, NOW);
+  const goodRow = snap.pools.find((p) => p.source === 'console' && p.account === 'acct-good' && p.pool === 'purchased');
+  assert.strictEqual(goodRow.left, 5);
+});

@@ -301,13 +301,20 @@ test('switch to an already-active CLI account still flips a lagging desktop app 
   assert.strictEqual(run(home, ['add', '--app', '--as', 'alice']).status, 0); // alice's app login saved
   appSignedInAs('YAHOO-APP', YAHOO_ORG);
   assert.strictEqual(run(home, ['add', 'yahoo', '--app']).status, 0); // ...then a manual app sign-in
+  // The unreadable token gives the new account no organization; here it is known from an earlier, readable save.
+  const yahoo = path.join(home, '.config', 'keyflip', 'yahoo.json');
+  const saved = JSON.parse(fs.readFileSync(yahoo, 'utf8'));
+  assert.deepStrictEqual(saved.oauthAccount, {});
+  saved.oauthAccount.organizationUuid = YAHOO_ORG;
+  fs.writeFileSync(yahoo, JSON.stringify(saved));
 
   assert.match(run(home, ['list']).stdout, /desktop app: yahoo/);
   const sw = run(home, ['alice', '--restart']);
-  assert.strictEqual(sw.status, 0, sw.stderr);
   assert.match(sw.stdout, /the desktop app is on yahoo/);
-  assert.match(sw.stdout, /switched the Claude desktop-app login/);
-  assert.match(fs.readFileSync(path.join(appCfgDir, 'config.json'), 'utf8'), /ALICE-APP/);
+  // The fake token cannot confirm which account the app is on, so its login cannot be saved first: no switch.
+  assert.notStrictEqual(sw.status, 0, sw.stdout);
+  assert.match(sw.stdout + sw.stderr, /could not be identified/);
+  assert.match(fs.readFileSync(path.join(appCfgDir, 'config.json'), 'utf8'), /YAHOO-APP/);
 });
 
 // The gap this closes: `app ✓` describes a restorable CAPTURE. The app can still be

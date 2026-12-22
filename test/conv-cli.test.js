@@ -503,7 +503,9 @@ test('conv index --pause and --resume stop all GPU embedding against a loopback 
   assert.strictEqual(stBefore.status, 0, stBefore.stderr);
   assert.match(stBefore.stdout, /embedding:\s*paused/);
 
-  const idxPausedJson = json(await runAsync(h, ['conv', 'index', '--embed', '--json'], { KEYFLIP_EMBED_URL: embedUrl }));
+  const idxPausedJson = json(
+    await runAsync(h, ['conv', 'index', '--embed', '--json'], { KEYFLIP_EMBED_URL: embedUrl }),
+  );
   assert.strictEqual(requests.length, 0, 'no embedding request while paused');
   assert.strictEqual(idxPausedJson.ok, true);
   assert.ok(idxPausedJson.indexed >= 1);
@@ -753,4 +755,41 @@ test('FAB-3557 CLI: main-layer secret masking summary, conv index --rescrub, --e
   assert.strictEqual(searchMain.hits.length, 0);
   const searchRaw = json(run(h, ['conv', 'search', fakeRaw, '--lexical', '--raw', '--json']));
   assert.strictEqual(searchRaw.hits.length, 0);
+});
+
+// FAB-1236: a long turn is stored in overlapping pieces, each with a copy of its question. Once the chat's own
+// file is gone `conv show` must print the messages as they were, not the pieces.
+test('conv show of a deleted chat prints a long answer once and whole, under the right speaker', function () {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-conv-gone-'));
+  const long = Array.from({ length: 400 }, (_, i) => 'sentence' + i + ' of the answer.').join(' ');
+  const say = (role, content, s) => ({
+    type: role,
+    timestamp: '2026-01-01T10:00:0' + s + '.000Z',
+    cwd: '/work/proj',
+    message: { role: role, content: content },
+  });
+  const dir = path.join(h, '.claude', 'projects', '-work-proj');
+  fs.mkdirSync(dir, { recursive: true });
+  const rows = [
+    say('user', 'Explain the plan.', 0),
+    say('assistant', long, 1),
+    say('user', 'Thanks.', 2),
+    say('assistant', 'Fine.', 3),
+  ];
+  fs.writeFileSync(path.join(dir, 'gone.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  assert.strictEqual(run(h, ['conv', 'index', '--no-embed']).status, 0);
+  const messages = () =>
+    JSON.parse(run(h, ['conv', 'show', 'claude:local:gone', '--json']).stdout).conversation.messages.map((m) => [
+      m.role,
+      m.text,
+    ]);
+  const live = messages();
+  assert.strictEqual(live.length, 4);
+  fs.rmSync(dir, { recursive: true });
+  assert.strictEqual(run(h, ['conv', 'index', '--no-embed']).status, 0, 'a run without the source keeps the row');
+  assert.deepStrictEqual(messages(), live);
+  assert.match(
+    run(h, ['conv', 'show', 'claude:local:gone']).stdout,
+    /shown from the index: the chat’s own file is gone/,
+  );
 });

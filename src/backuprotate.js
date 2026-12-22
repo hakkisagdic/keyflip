@@ -270,8 +270,7 @@ function toTrash(ctx, absPath, opts) {
     for (;;) {
       const name = pickTrashName(base, stamp, function (candidate) {
         return (
-          fs.existsSync(path.join(filesDir, candidate)) ||
-          fs.existsSync(path.join(infoDir, candidate + '.trashinfo'))
+          fs.existsSync(path.join(filesDir, candidate)) || fs.existsSync(path.join(infoDir, candidate + '.trashinfo'))
         );
       });
       const candidateInfo = path.join(infoDir, name + '.trashinfo');
