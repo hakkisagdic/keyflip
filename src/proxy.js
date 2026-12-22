@@ -669,6 +669,18 @@ function recordCost(ctx, account, u, vkeyId) {
   return b.totalUSD;
 }
 
+// Has this path no `..` segment, however it is written? Each segment is decoded by itself, so one stray % cannot
+// hide an encoded `..` in another.
+function staysBelow(where) {
+  try {
+    return where.split(/[/\\]/).every(function (segment) {
+      return decodeURIComponent(segment).split(/[/\\]/).indexOf('..') === -1;
+    });
+  } catch {
+    return false; // not valid percent-encoding: what the provider makes of it is unknown
+  }
+}
+
 // The path of a request is joined to the provider's base URL, and the provider's key goes wherever that leads. A
 // raw target such as `munity://v1/messages` would turn api.anthropic.com into api.anthropic.community, and a `..`
 // segment would climb out of a base URL that has a path. So only a plain absolute path is taken.
@@ -676,28 +688,27 @@ function safeTarget(target) {
   const t = String(target == null ? '' : target);
   // eslint-disable-next-line no-control-regex
   if (!/^\/(?![/\\])[^\x00-\x20\x7f]*$/.test(t)) return false;
-  let where = t.split(/[?#]/)[0];
-  try {
-    where = decodeURIComponent(where);
-  } catch {
-    /* a stray % is the upstream's to refuse */
-  }
-  return where.split(/[/\\]/).indexOf('..') === -1;
+  return staysBelow(t.split(/[?#]/)[0]);
 }
 
 const TARGET_REFUSAL = {
   status: 400,
   type: 'invalid_request_error',
-  message: 'the request target must be a plain path that starts with one slash, such as /v1/messages',
+  message:
+    'the request target must be a plain, correctly encoded path that starts with one slash, such as /v1/messages',
 };
 
 // The only place an upstream URL is made. safeTarget() has already looked at the path; this holds even when a
-// caller forgets to ask it.
+// caller forgets to ask it: the finished URL keeps the base's origin and lies below the base's path.
 function upstreamUrl(base, reqPath) {
   const home = new URL(base);
   const u = new URL(base + reqPath);
   if (u.origin !== home.origin || u.username !== home.username || u.password !== home.password)
     throw new Error('the request path leads away from the configured provider');
+  const root = home.pathname.replace(/\/$/, '');
+  const rest = u.pathname.slice(root.length);
+  if (u.pathname.indexOf(root) !== 0 || !/^(?:\/|$)/.test(rest) || !staysBelow(rest))
+    throw new Error('the request path leads out of the configured base URL');
   return u;
 }
 
@@ -911,16 +922,34 @@ function virtualKeyOf(ctx, reqInfo, nowMs) {
       },
     };
   }
+  const grant = virtualkeys.admit(ctx, secret, Object.assign({ nowMs: nowMs }, priceOf(ctx, reqInfo)));
+  return grant.refusal ? grant : { grant: grant };
+}
+
+// The most a request can cost as it stands -> { tag, estimateUsd }. A model without a known price counts at
+// cost.js's default for one.
+function priceOf(ctx, reqInfo) {
   const tag = virtualkeys.priceTag(reqInfo);
   const estimateUsd = _cost.costBreakdown({
     model: tag.model,
-    inputTokens: tag.inputTokens,
+    inputTokens: tag.cacheWrite ? 0 : tag.inputTokens,
+    cacheCreationTokens: tag.cacheWrite === '5m' ? tag.inputTokens : 0,
+    cacheCreation1hTokens: tag.cacheWrite === '1h' ? tag.inputTokens : 0,
     outputTokens: tag.outputTokens,
     fast: tag.fast || undefined, // the model's own name can say it too
     prices: prices.overlay(ctx),
   }).totalUSD;
-  const grant = virtualkeys.admit(ctx, secret, { nowMs: nowMs, tag: tag, estimateUsd: estimateUsd });
-  return grant.refusal ? grant : { grant: Object.assign(grant, { tag: tag, estimateUsd: estimateUsd }) };
+  return { tag: tag, estimateUsd: estimateUsd };
+}
+
+// A rule, a transform or the model chain may send another model or another output limit than the one that was
+// reserved for. Called before such a request is sent -> null, or { refusal } when its price does not fit the cap.
+function reserveChanged(ctx, grant, info, nowMs) {
+  if (!grant || grant.tag.free) return null;
+  const price = priceOf(ctx, info);
+  const other = price.tag.model !== grant.tag.model;
+  const why = other ? ', at the price of ' + price.tag.model + ', where the proxy routes send it' : '';
+  return grant.raise(Object.assign({ nowMs: nowMs, why: why }, price));
 }
 
 // A protective setting. A config.json that is broken for a moment (a hand edit) reads as all defaults, which
@@ -1172,6 +1201,11 @@ async function dispatch(ctx, original, clientRes, opts, who) {
       guard: guarded.note,
       nowMs: clock(),
     });
+  const over = upstreamReq.body === original.body ? null : reserveChanged(ctx, grant, upstreamReq, clock());
+  if (over) {
+    grant.settle(); // now, so that its share is free for the requests that arrived with it
+    return refuse(clientRes, over.refusal, who.client);
+  }
   if (plan) {
     const wanted = proxybody.jsonOf(upstreamReq.body);
     plan.client = who.client;
@@ -1306,7 +1340,9 @@ async function dispatch(ctx, original, clientRes, opts, who) {
       ) {
         const next = nextChainModel(routes.modelChain, currentModel);
         const rewritten = next ? proxyroutes.withModel(upstreamReq.body, next) : null;
-        if (rewritten) {
+        const nextReq = rewritten && Object.assign({}, upstreamReq, { body: rewritten });
+        // A step that does not fit a virtual key's cap is not taken: this answer is handled as at the chain's end.
+        if (nextReq && !reserveChanged(ctx, grant, nextReq, clock())) {
           history.recordEvent(ctx, {
             kind: 'proxy-model-chain',
             account: acct,
@@ -1316,7 +1352,7 @@ async function dispatch(ctx, original, clientRes, opts, who) {
           });
           drain(resp);
           currentModel = next;
-          upstreamReq = Object.assign({}, upstreamReq, { body: rewritten });
+          upstreamReq = nextReq;
           sameRetry++;
           continue;
         }

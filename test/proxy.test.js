@@ -1089,6 +1089,10 @@ test('a request target cannot send the provider key to another host or out of it
     '/v1/%2e%2e/%2E./admin',
     '/v1/..%2fadmin',
     '/v1\\..\\..\\admin',
+    '/%/%2e%2e/%2e%2e/%2e%2e/attacker/v1/messages',
+    '/%/..%2fadmin',
+    '/v1/%c3/%2e%2e/%2e%2e/admin',
+    '/v1/models/100%',
     '*',
     '',
   ];
@@ -1098,7 +1102,7 @@ test('a request target cannot send the provider key to another host or out of it
     assert.strictEqual(JSON.parse(res.body()).error.type, 'invalid_request_error');
   }
   assert.deepStrictEqual(calls, []);
-  for (const target of ['/v1/messages?beta=true', '/v1/models/org%2Fm..1', '/v1/models/100%'])
+  for (const target of ['/v1/messages?beta=true', '/v1/models/org%2Fm..1', '/v1/models/100%25?q=%'])
     assert.strictEqual((await ask(target)).statusCode, 200, target);
   assert.strictEqual(calls.length, 3);
 });
@@ -1107,6 +1111,22 @@ test('an upstream URL keeps the origin of the configured base, whatever is joine
   assert.strictEqual(proxy.upstreamUrl('https://a.example/api', '/v1/x?y=1').href, 'https://a.example/api/v1/x?y=1');
   for (const rest of ['.evil.example/x', ':81/x', '@evil.example/x', 'x/v1'])
     assert.throws(() => proxy.upstreamUrl('https://a.example', rest), /configured provider/, rest);
+});
+
+test('an upstream URL stays below the path of the configured base', function () {
+  const base = 'https://a.example/tenantA/anthropic';
+  for (const b of [base, base + '/'])
+    assert.ok(proxy.upstreamUrl(b, '/v1/messages?x=%2e%2e').pathname.startsWith('/tenantA/anthropic/'));
+  assert.strictEqual(proxy.upstreamUrl(base, '?x=1').pathname, '/tenantA/anthropic');
+  for (const rest of [
+    '/%/%2e%2e/%2e%2e/%2e%2e/attacker/v1/messages',
+    '/../../attacker/v1/messages',
+    '/v1/../../anthropic-other/x',
+    '-other/v1/messages',
+    '/..%2f..%2fattacker',
+    '/%/x',
+  ])
+    assert.throws(() => proxy.upstreamUrl(base, rest), /out of the configured base URL/, rest);
 });
 
 test('over a real socket: a raw request target that would extend the host name is refused', async function () {

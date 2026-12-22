@@ -296,17 +296,85 @@ const LIMIT_FIELDS = {
   responses: ['max_output_tokens'],
 };
 const DEFAULT_OUTPUT_TOKENS = 32000; // reserved for a request that names no limit of its own
-const BLOB_TOKENS = 1600; // about one full-size image; its base64 text says nothing about its price
+const IMAGE_TOKENS = 1600; // about one full-size image; its base64 text says nothing about its price
+const WINDOW_TOKENS = 1e6; // the largest context window: what a request can hold when its size cannot be seen
 
-// Everything in the body is prompt (tools and schemas too), at about four characters a token.
-function promptTokens(body) {
-  let blobs = 0;
-  const text = JSON.stringify(body, function (k, v) {
-    if (typeof v !== 'string' || !(k === 'data' || /^data:[^,]{0,200};base64,/i.test(v))) return v;
-    blobs++;
-    return '';
+// About four characters a token in plain English and code, but about one in Chinese, Japanese or emoji.
+function textTokens(s) {
+  let wide = 0;
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 127) wide++;
+  return (s.length - wide) / 4 + wide;
+}
+
+// The blocks a model reads as content, tool results and nested documents included. Only there is an image an
+// image: the same object inside a tool's input or schema is text to the model.
+function contentBlocks(body) {
+  const found = [];
+  const left = [body.messages, body.input];
+  while (left.length) {
+    const v = left.pop();
+    if (Array.isArray(v)) v.forEach((item) => left.push(item));
+    else if (v && typeof v === 'object') {
+      found.push(v);
+      left.push(v.content, v.output, v.source && v.source.content);
+    }
+  }
+  return found;
+}
+
+// What the text of one block does not say about its price:
+//   { image: true, text }   an image; `text` is its base64 inside the body, '' when it is sent by link
+//   { packed: text }        a PDF or another packed file in base64
+//   { unseen: true }        something the provider fetches itself, so its size is not in the request
+function hiddenSize(b) {
+  const src = b.source || {};
+  if (b.type === 'image') {
+    const inside = src.type === 'base64' && /^image\//i.test(src.media_type) && typeof src.data === 'string';
+    return src.type === 'url' || src.type === 'file' || inside ? { image: true, text: inside ? src.data : '' } : null;
+  }
+  if (b.type === 'image_url' || b.type === 'input_image' || b.type === 'computer_screenshot') {
+    const url = String((b.image_url && b.image_url.url) || b.image_url || '');
+    if (/^data:image\/[^,]{0,200};base64,/i.test(url)) return { image: true, text: url };
+    return /^data:/i.test(url) ? null : { image: true, text: '' };
+  }
+  if (b.type === 'container_upload' || b.type === 'item_reference' || (!b.type && !b.role && b.id))
+    return { unseen: true };
+  const file = b.type === 'document' ? src : b.type === 'file' ? b.file || {} : b.type === 'input_file' ? b : null;
+  if (!file) return null;
+  if (file.type === 'url' || file.file_id || file.file_url) return { unseen: true };
+  const data = b.type === 'document' ? file.type === 'base64' && file.data : file.file_data;
+  return typeof data === 'string' && !/^data:text\//i.test(data) ? { packed: data } : null;
+}
+
+// Everything in the body is prompt, tools and schemas too -> { tokens, note }. Whatever is not known to be an
+// image counts by its length. A page of a PDF is compressed text plus a picture of the page: up to about 5,000
+// tokens, and seldom fewer characters of base64 than that, so a packed file counts one token a character.
+function promptTokens(body, text) {
+  let tokens = textTokens(text);
+  let packed = 0;
+  let unseen = !!(body.previous_response_id || body.conversation || (body.prompt && body.prompt.id));
+  contentBlocks(body).forEach(function (b) {
+    const h = hiddenSize(b);
+    if (!h) return;
+    if (h.image) tokens += IMAGE_TOKENS - textTokens(h.text);
+    else if (h.packed) {
+      tokens -= textTokens(h.packed);
+      packed += h.packed.length;
+    } else unseen = true;
   });
-  return Math.ceil(text.length / 4) + blobs * BLOB_TOKENS;
+  tokens += Math.min(packed, WINDOW_TOKENS);
+  if (unseen) tokens = Math.max(tokens, WINDOW_TOKENS);
+  return {
+    tokens: Math.ceil(tokens),
+    note: unseen ? ' (it names a file or an earlier answer whose size is not in the request)' : '',
+  };
+}
+
+// Writing the prompt cache costs more than plain input, so a request that asks for it reserves that: '1h', '5m'
+// or null. The same words inside a message have escaped quotes in JSON and do not match.
+function cacheWrite(text) {
+  if (!/"cache_control":\{/.test(text)) return null;
+  return /"ttl":"1h"/.test(text) ? '1h' : '5m';
 }
 
 // The most output a request can ask for -> { tokens, from }, `from` in words for the refusal.
@@ -344,13 +412,13 @@ const CLOSED_BODY = {
 };
 
 // What the proxy knows about a request's price before it is sent:
-//   { free, model, inputTokens, outputTokens, outputFrom, fast, closed }
+//   { free, model, inputTokens, inputNote, cacheWrite, outputTokens, outputFrom, fast, closed }
 // `free` costs nothing at any provider; `closed` is why a key with a spend cap may not send it, or null.
 function priceTag(req) {
   const where = plainPath(req.path);
   const read = req.method === 'GET';
   const open = read ? MODELS_PATH.test(where) : req.method === 'POST' && COUNT_PATH.test(where);
-  const tag = { model: null, inputTokens: 0, outputTokens: 0, outputFrom: null, fast: false };
+  const tag = { model: null, inputTokens: 0, inputNote: '', outputTokens: 0, outputFrom: null, fast: false };
   if (read || /\/count_tokens$/.test(where))
     return Object.assign(tag, { free: true, closed: open ? null : CLOSED_PATH });
   const plain = proxybody.decode(req.headers || {}, req.body);
@@ -362,7 +430,9 @@ function priceTag(req) {
     return Object.assign(tag, { closed: tag.closed || CLOSED_BODY });
   }
   tag.model = typeof body.model === 'string' ? body.model : null;
-  tag.inputTokens = promptTokens(body);
+  const text = JSON.stringify(body);
+  const input = promptTokens(body, text);
+  Object.assign(tag, { inputTokens: input.tokens, inputNote: input.note, cacheWrite: cacheWrite(text) });
   tag.fast = body.speed === 'fast';
   if (!spending) return tag;
   const limit = outputLimit(spending[1], body);
@@ -394,14 +464,55 @@ function refusal(status, type, message, headers) {
   return { refusal: { status: status, type: type, message: message, headers: headers } };
 }
 
+const UNREADABLE = refusal(503, 'api_error', 'the virtual key files cannot be read, so no virtual key is accepted');
+
 function usdText(n) {
   return '$' + n.toFixed(4);
 }
 
-// May this request go ahead? -> { refusal } or { id, label, settle(row) }. req = { nowMs, tag, estimateUsd },
-// with `tag` from priceTag() and the most it can cost. settle() is called once, with what the answer cost, or
-// with nothing when there was none. Until then that most counts against the cap, so twenty requests at the same
-// moment do not all see the same free dollar.
+// Is there room for this request under the key's cap? -> a refusal or null. `held` is what the other requests under
+// way reserve. `req.why` says why the price is not the one of the model the client named.
+function capRefusal(ctx, rec, spent, held, req) {
+  const name = "virtual key '" + rec.label + "'";
+  const limit = limitOf(rec, rateOf(ctx), req.nowMs);
+  if (limit.capUsd === null) return null;
+  if (isNaN(limit.capUsd))
+    return refusal(402, 'billing_error', name + ' has a TRY cap and proxy.usdTryRate is not set');
+  if (req.tag.closed) return refusal(req.tag.closed.status, req.tag.closed.type, name + ' ' + req.tag.closed.message);
+  const usedText = usdText(spent) + ' of ' + usdText(limit.capUsd);
+  if (spent >= limit.capUsd)
+    return refusal(402, 'billing_error', name + ' has reached its spend cap (' + usedText + ')');
+  if (spent + held + req.estimateUsd <= limit.capUsd) return null;
+  return refusal(
+    402,
+    'billing_error',
+    name +
+      ' has no room for this request under its spend cap (' +
+      usedText +
+      ' spent, ' +
+      usdText(held) +
+      ' reserved for requests under way): until it is answered it reserves the most it can cost, ' +
+      usdText(req.estimateUsd) +
+      ' for about ' +
+      req.tag.inputTokens +
+      ' input tokens' +
+      req.tag.inputNote +
+      ' and up to ' +
+      req.tag.outputTokens +
+      ' output tokens (' +
+      req.tag.outputFrom +
+      ')' +
+      (req.why || '') +
+      '; a lower output limit reserves less',
+  );
+}
+
+// May this request go ahead? -> { refusal } or { id, label, tag, estimateUsd, raise(req), settle(row) }.
+// req = { nowMs, tag, estimateUsd }, with `tag` from priceTag() and the most it can cost. settle() is called once,
+// with what the answer cost, or with nothing when there was none. Until then that most counts against the cap, so
+// twenty requests at the same moment do not all see the same free dollar. raise() is for a request that was changed
+// after it was let in, before it is sent: null when the higher price fits too, and then that is what is reserved;
+// otherwise { refusal }, and the reservation stays as it was. It never lowers one.
 function admit(ctx, secret, req) {
   let rec;
   let spent;
@@ -412,41 +523,15 @@ function admit(ctx, secret, req) {
     });
     spent = rec ? spentUsd(ctx, rec.id) : 0;
   } catch {
-    return refusal(503, 'api_error', 'the virtual key files cannot be read, so no virtual key is accepted');
+    return UNREADABLE;
   }
   if (!rec || rec.revokedAt) return refusal(401, 'authentication_error', 'unknown or revoked virtual key');
   const name = "virtual key '" + rec.label + "'";
   const slot = keysPath(ctx) + '\n' + rec.id;
-  const limit = limitOf(rec, rateOf(ctx), req.nowMs);
   const estimate = req.estimateUsd > 0 ? req.estimateUsd : 0;
   const held = reserved.get(slot) || 0;
-  if (limit.capUsd !== null) {
-    if (isNaN(limit.capUsd))
-      return refusal(402, 'billing_error', name + ' has a TRY cap and proxy.usdTryRate is not set');
-    if (req.tag.closed) return refusal(req.tag.closed.status, req.tag.closed.type, name + ' ' + req.tag.closed.message);
-    const usedText = usdText(spent) + ' of ' + usdText(limit.capUsd);
-    if (spent >= limit.capUsd)
-      return refusal(402, 'billing_error', name + ' has reached its spend cap (' + usedText + ')');
-    if (spent + held + estimate > limit.capUsd)
-      return refusal(
-        402,
-        'billing_error',
-        name +
-          ' has no room for this request under its spend cap (' +
-          usedText +
-          ' spent, ' +
-          usdText(held) +
-          ' reserved for requests under way): until it is answered it reserves the most it can cost, ' +
-          usdText(estimate) +
-          ' for about ' +
-          req.tag.inputTokens +
-          ' input tokens and up to ' +
-          req.tag.outputTokens +
-          ' output tokens (' +
-          req.tag.outputFrom +
-          '); a lower output limit reserves less',
-      );
-  }
+  const no = capRefusal(ctx, rec, spent, held, Object.assign({}, req, { estimateUsd: estimate }));
+  if (no) return no;
   if (rec.rpm) {
     const recent = (starts.get(slot) || []).filter(function (t) {
       return req.nowMs - t < MINUTE_MS;
@@ -462,18 +547,37 @@ function admit(ctx, secret, req) {
   }
   reserved.set(slot, held + estimate);
   let open = true;
-  return {
+  const grant = {
     id: rec.id,
     label: rec.label,
+    tag: req.tag,
+    estimateUsd: estimate,
+    raise: function (next) {
+      if (!open || !(next.estimateUsd > grant.estimateUsd)) return null;
+      const others = Math.max(0, (reserved.get(slot) || 0) - grant.estimateUsd);
+      let now;
+      try {
+        now = spentUsd(ctx, rec.id);
+      } catch {
+        return UNREADABLE;
+      }
+      const tooMuch = capRefusal(ctx, rec, now, others, next);
+      if (tooMuch) return tooMuch;
+      reserved.set(slot, others + next.estimateUsd);
+      grant.tag = next.tag;
+      grant.estimateUsd = next.estimateUsd;
+      return null;
+    },
     settle: function (row) {
       if (!open) return;
       open = false;
-      const left = (reserved.get(slot) || 0) - estimate;
+      const left = (reserved.get(slot) || 0) - grant.estimateUsd;
       if (left > 1e-12) reserved.set(slot, left);
       else reserved.delete(slot);
       if (row) recordSpend(ctx, rec.id, row);
     },
   };
+  return grant;
 }
 
 export { PREFIX, keysPath, spendPath, rateOf, create, revoke, boost, list, secretFrom, priceTag, admit };

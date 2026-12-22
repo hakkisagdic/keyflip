@@ -16,6 +16,7 @@ import * as virtualkeys from '../src/virtualkeys.js';
 import * as config from '../src/config.js';
 import * as core from '../src/core.js';
 import * as provider from '../src/provider.js';
+import * as proxyroutes from '../src/proxyroutes.js';
 import * as secretpaths from '../src/secretpaths.js';
 import { makeCtx, writeClaude, slow, homeEnv, assertPrivateMode, tmpdir } from './helpers.js';
 import { randomToken } from './fake-secret.js';
@@ -269,6 +270,132 @@ test('twenty large requests at the same moment cannot spend past the cap', async
   assert.match(why, /reserves the most it can cost, \$0\.30\d\d .* up to 20000 output tokens \(max_tokens\)/);
 });
 
+// ---- a request whose model is changed on its way (proxy-routes.json) ----
+const DEAR = 'claude-fable-5'; // $10 in, $50 out: 1000 output tokens are $0.05, at MODEL $0.015
+function routed(routes) {
+  const ctx = withProvider(makeCtx());
+  fs.writeFileSync(path.join(ctx.configDir, 'proxy-routes.json'), JSON.stringify(routes));
+  proxyroutes.resetCache();
+  return ctx;
+}
+const toDear = { rules: [{ when: { model: '*sonnet*' }, use: { model: DEAR } }] };
+const answerOf = (model, output) => ({
+  status: 200,
+  headers: { 'content-type': 'application/json' },
+  body: Buffer.from(JSON.stringify({ model: model, usage: { input_tokens: 0, output_tokens: output } })),
+});
+const sentModels = (r) => r.calls.map((c) => JSON.parse(c.info.body.toString('utf8')).model);
+
+test('a routing rule or a model override reserves the price of the model that is sent', async function () {
+  const body = { max_tokens: 1000 };
+  const cases = [toDear, { transforms: { bodyModel: DEAR } }];
+  for (const routes of cases) {
+    const ctx = routed(routes);
+    const small = virtualkeys.create(ctx, { label: 'small', usd: 0.04 });
+    const no = await send(ctx, small.secret, { body: body });
+    assert.strictEqual(no.res.statusCode, 402);
+    assert.match(no.json.error.message, /\$0\.05\d\d .*claude-fable-5/);
+    assert.strictEqual(no.calls.length, 0);
+    assert.strictEqual(virtualkeys.list(ctx)[0].spentUsd, 0);
+
+    const enough = virtualkeys.create(ctx, { label: 'enough', usd: 0.06 });
+    const yes = await send(ctx, enough.secret, { body: body, forward: () => answerOf(DEAR, 1000) });
+    assert.strictEqual(yes.res.statusCode, 200);
+    assert.deepStrictEqual(sentModels(yes), [DEAR]);
+    assert.ok(Math.abs(virtualkeys.list(ctx)[1].spentUsd - 0.05) < 1e-9);
+  }
+});
+
+test('a rule to a model without a known price reserves the default price of such a model', async function () {
+  const ctx = routed({ rules: [{ when: { model: '*sonnet*' }, use: { model: 'nobody-knows-1' } }] });
+  const made = virtualkeys.create(ctx, { label: 'a', usd: 0.02 }); // $0.015 at MODEL, $0.025 at the default
+  assert.strictEqual((await send(ctx, made.secret, { body: { max_tokens: 1000 } })).res.statusCode, 402);
+  const direct = await send(ctx, made.secret, { body: { model: 'nobody-knows-1', max_tokens: 1000 } });
+  assert.strictEqual(direct.res.statusCode, 402);
+});
+
+test('an output limit that a transform sets is reserved, and a rule to a cheaper model still passes', async function () {
+  const ctx = routed({ transforms: { maxTokens: 100000 } });
+  const made = virtualkeys.create(ctx, { label: 'a', usd: 1 });
+  const r = await send(ctx, made.secret, { body: { max_tokens: undefined } });
+  assert.strictEqual(r.res.statusCode, 402); // 32000 tokens are $0.48, the 100000 that would be sent $1.50
+  assert.match(r.json.error.message, /up to 100000 output tokens/);
+  const cheap = routed({ rules: [{ when: { model: '*' }, use: { model: 'claude-haiku-4-5' } }] });
+  const key = virtualkeys.create(cheap, { label: 'a', usd: 0.02 });
+  const ok = await send(cheap, key.secret, { body: { max_tokens: 1000 } });
+  assert.deepStrictEqual([ok.res.statusCode, sentModels(ok)], [200, ['claude-haiku-4-5']]);
+});
+
+test('parallel requests that a rule sends to a dearer model stay under the cap together', async function () {
+  const ctx = routed(toDear);
+  const made = virtualkeys.create(ctx, { label: 'a', usd: 0.5 });
+  const one = () =>
+    send(ctx, made.secret, {
+      body: { max_tokens: 2700 }, // $0.135 at DEAR, $0.0405 at MODEL
+      forward: async function () {
+        await new Promise((resolve) => setImmediate(resolve));
+        return answerOf(DEAR, 2700);
+      },
+    });
+  const done = await Promise.all(Array.from({ length: 12 }, one));
+  const sent = done.filter((r) => r.res.statusCode === 200).length;
+  assert.strictEqual(sent, 3); // as many as fit, not none because each saw the others' share
+  assert.strictEqual(done.filter((r) => r.res.statusCode === 402).length, 12 - sent);
+  const spent = virtualkeys.list(ctx)[0].spentUsd;
+  assert.ok(Math.abs(spent - sent * 0.135) < 1e-9, String(spent));
+  // every reservation, raised or refused, was given back once: a request that needs all that is left goes out,
+  // and one that needs a little more does not
+  const left = Math.floor(((0.5 - spent) / 50) * 1e6);
+  const last = (tokens) =>
+    send(ctx, made.secret, { body: { max_tokens: tokens }, forward: () => answerOf(DEAR, tokens) });
+  assert.strictEqual((await last(left + 1)).res.statusCode, 402);
+  assert.strictEqual((await last(left - 20)).res.statusCode, 200);
+});
+
+test('a model chain takes a step only when the next model fits the cap; else the upstream answer stands', async function () {
+  const chain = { fallback: 'model-chain', modelChain: [DEAR] };
+  const busy = { status: 529, headers: {}, body: Buffer.from('{"type":"error","error":{"type":"overloaded_error"}}') };
+  async function run(usd) {
+    const ctx = routed(chain);
+    const made = virtualkeys.create(ctx, { label: 'a', usd: usd });
+    let n = 0;
+    const r = await send(ctx, made.secret, {
+      body: { max_tokens: 1000 },
+      forward: () => (n++ ? answerOf(DEAR, 1000) : busy),
+    });
+    return { r: r, spent: virtualkeys.list(ctx)[0].spentUsd };
+  }
+  const no = await run(0.04);
+  assert.strictEqual(no.r.res.statusCode, 529);
+  assert.strictEqual(no.r.json.error.type, 'overloaded_error');
+  assert.deepStrictEqual(sentModels(no.r), [MODEL]);
+  assert.strictEqual(no.spent, 0);
+  const yes = await run(0.06);
+  assert.strictEqual(yes.r.res.statusCode, 200);
+  assert.deepStrictEqual(sentModels(yes.r), [MODEL, DEAR]);
+  assert.ok(Math.abs(yes.spent - 0.05) < 1e-9);
+});
+
+test('a model chain step counts the requests that are under way beside it', async function () {
+  const ctx = routed({ fallback: 'model-chain', modelChain: [DEAR] });
+  const made = virtualkeys.create(ctx, { label: 'a', usd: 0.12 }); // room for two at DEAR, for seven at MODEL
+  const one = function () {
+    let n = 0;
+    return send(ctx, made.secret, {
+      body: { max_tokens: 1000 },
+      forward: async function () {
+        await new Promise((resolve) => setImmediate(resolve));
+        return n++ ? answerOf(DEAR, 1000) : { status: 529, headers: {}, body: Buffer.from('{}') };
+      },
+    });
+  };
+  const done = await Promise.all([one(), one(), one(), one()]);
+  const spent = virtualkeys.list(ctx)[0].spentUsd;
+  assert.ok(spent > 0 && spent <= 0.12, String(spent));
+  assert.ok(done.every((r) => r.res.statusCode === 200 || r.res.statusCode === 529));
+  assert.ok(done.some((r) => r.res.statusCode === 529));
+});
+
 test('each API names its output limit its own way; without one, 32000 tokens are reserved', async function () {
   const ctx = withProvider(makeCtx());
   const made = virtualkeys.create(ctx, { label: 'a', usd: 0.1 }); // room for about 6600 output tokens
@@ -295,6 +422,115 @@ test('each API names its output limit its own way; without one, 32000 tokens are
   }
   const free = virtualkeys.create(ctx, { label: 'no cap' });
   assert.strictEqual((await send(ctx, free.secret, { body: none })).res.statusCode, 200);
+});
+
+const tagOf = (body, where) =>
+  virtualkeys.priceTag({
+    method: 'POST',
+    path: where || '/v1/messages',
+    headers: {},
+    body: Buffer.from(JSON.stringify(Object.assign({ model: MODEL, max_tokens: 1 }, body))),
+  });
+const inputOf = (body, where) => tagOf(body, where).inputTokens;
+
+test('only an image counts as an image; every other big field counts by its length', function () {
+  const big = 'word '.repeat(160000); // 800 KB = 200,000 tokens
+  const turn = (...blocks) => ({ messages: [{ role: 'user', content: blocks }] });
+  const asImage = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: big } };
+  const image = 'data:image/png;base64,' + big;
+  const asInput = (...blocks) => ({ input: [{ role: 'user', content: blocks }] });
+  const large = {
+    'a text document': turn({ type: 'document', source: { type: 'text', media_type: 'text/plain', data: big } }),
+    'a base64 document': turn({ type: 'document', source: { type: 'base64', media_type: 'image/png', data: big } }),
+    'an image that is no image': turn({ type: 'image', source: { type: 'text', media_type: 'image/png', data: big } }),
+    'an image of another type': turn({
+      type: 'image',
+      source: { type: 'base64', media_type: 'text/plain', data: big },
+    }),
+    'an image inside a tool input': turn({ type: 'tool_use', id: 't', name: 'n', input: { content: [asImage] } }),
+    'an image inside a tool schema': { tools: [{ name: 't', input_schema: { default: asImage } }] },
+    'an image inside system': { system: [asImage] },
+    'a data: URL written as text': turn({ type: 'text', text: image }),
+    'a field called data': { metadata: { data: big } },
+    'a search result': turn({ type: 'search_result', content: [{ type: 'text', text: big }] }),
+    'a nested text': turn({
+      type: 'tool_result',
+      content: [{ type: 'document', source: { type: 'text', data: big } }],
+    }),
+    audio: turn({ type: 'input_audio', input_audio: { format: 'mp3', data: big } }),
+    'responses: text': asInput({ type: 'input_text', text: big }),
+    'responses: a tool answer': { input: [{ type: 'function_call_output', call_id: 'c', output: big }] },
+    'responses: a PDF': asInput({ type: 'input_file', file_data: 'data:application/pdf;base64,' + big }),
+    'responses: a text file': asInput({ type: 'input_file', file_data: 'data:text/plain;base64,' + big }),
+    'chat: a PDF': turn({ type: 'file', file: { file_data: 'data:application/pdf;base64,' + big } }),
+  };
+  for (const [what, body] of Object.entries(large)) assert.ok(inputOf(body) >= 200000, what + ': ' + inputOf(body));
+  const small = {
+    'an image': turn(asImage),
+    'an image in a tool result': turn({ type: 'tool_result', content: [asImage] }),
+    'an image in a document': turn({ type: 'document', source: { type: 'content', content: [asImage] } }),
+    'an image by link': turn({ type: 'image', source: { type: 'url', url: 'https://h.example/a.png' } }),
+    'chat: an image': turn({ type: 'image_url', image_url: { url: image } }),
+    'responses: an image': asInput({ type: 'input_image', image_url: image }),
+    'responses: a screenshot': {
+      input: [{ type: 'computer_call_output', output: { type: 'computer_screenshot', image_url: image } }],
+    },
+  };
+  for (const [what, body] of Object.entries(small)) {
+    const n = inputOf(body);
+    assert.ok(n >= 1600 && n < 1800, what + ': ' + n);
+  }
+  const three = inputOf(turn(asImage, asImage, asImage));
+  assert.ok(three >= 4800 && three < 5000, String(three));
+});
+
+test('text that is not Latin, a PDF, and what the provider fetches itself are not counted small', function () {
+  const turn = (block) => ({ messages: [{ role: 'user', content: [block] }] });
+  assert.ok(inputOf(turn({ type: 'text', text: '\u6f22'.repeat(10000) })) >= 10000);
+  const pdf = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'A'.repeat(40000) } };
+  const n = inputOf(turn(pdf));
+  assert.ok(n >= 40000 && n < 40200, String(n));
+  pdf.source.data = 'A'.repeat(5e6);
+  assert.ok(inputOf(turn(pdf)) < 1.001e6, 'no more than the largest context window');
+  const unseen = [
+    turn({ type: 'document', source: { type: 'url', url: 'https://h.example/a.pdf' } }),
+    turn({ type: 'document', source: { type: 'file', file_id: 'file_1' } }),
+    turn({ type: 'container_upload', file_id: 'file_1' }),
+    turn({ type: 'file', file: { file_id: 'file_1' } }),
+    { input: [{ role: 'user', content: [{ type: 'input_file', file_url: 'https://h.example/a.pdf' }] }] },
+    { input: [{ type: 'item_reference', id: 'msg_1' }] },
+    { input: [{ id: 'msg_1' }] },
+    { input: 'go on', previous_response_id: 'resp_1' },
+    { input: 'go on', conversation: 'conv_1' },
+    { prompt: { id: 'pmpt_1' } },
+  ];
+  unseen.forEach((body) => assert.strictEqual(inputOf(body), 1e6, JSON.stringify(body)));
+});
+
+test('a large text document cannot pass the cap, and a prompt cache write reserves its higher price', async function () {
+  const ctx = withProvider(makeCtx());
+  const made = virtualkeys.create(ctx, { label: 'a', usd: 0.5 });
+  const doc = { type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'word '.repeat(160000) } };
+  const over = await send(ctx, made.secret, { body: { max_tokens: 1, messages: [{ role: 'user', content: [doc] }] } });
+  assert.strictEqual(over.res.statusCode, 402);
+  assert.strictEqual(over.calls.length, 0);
+  const chained = await send(ctx, made.secret, {
+    path: '/v1/responses',
+    body: { previous_response_id: 'resp_1', max_output_tokens: 1 },
+  });
+  assert.match(chained.json.error.message, /1000000 input tokens \(it names a file or an earlier answer whose size/);
+  const text = 'x'.repeat(480000); // 120,000 tokens: $0.36 as plain input, $0.45 and $0.72 as a cache write
+  const block = (cache) => ({
+    body: {
+      max_tokens: 1,
+      messages: [{ role: 'user', content: [{ type: 'text', text: text, cache_control: cache }] }],
+    },
+    forward: () => answer(0, 0),
+  });
+  assert.strictEqual((await send(ctx, made.secret, block(undefined))).res.statusCode, 200);
+  assert.strictEqual((await send(ctx, made.secret, block({ type: 'ephemeral' }))).res.statusCode, 200);
+  const hour = await send(ctx, made.secret, block({ type: 'ephemeral', ttl: '1h' }));
+  assert.match(hour.json.error.message, /the most it can cost, \$0\.72/);
 });
 
 test('a key with a cap is taken only where the answer says what it cost', async function () {
