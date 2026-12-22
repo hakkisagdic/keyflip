@@ -135,24 +135,31 @@ function inUrls(text) {
 // NAME=value, --name=value and `Name: value`, in one argument.
 const NAMED = /^["']?((?:-{0,2}|\/)[A-Za-z_][\w.-]*)["']?\s*[=:](?!\/\/)\s*([\s\S]*)$/;
 
-// The words of a command line: first with quoted text kept whole, then split at every space, for a quote that is not
-// one (`don't`). A `;` or `)` after a word belongs to the shell.
-const SPLITS = [/(?:"(?:\\.|[^"\\])*"|'[^']*'|\S)+/g, /\S+/g];
+// A command line is split at the shell's operators, then into words. Quoted text stays whole, and so does the query of
+// a URL, which inUrls has judged. The second round takes only a quote around a whole value for one, not `don't`.
+const QUOTED = /"(?:\\.|[^"\\])*"|'[^']*'/.source;
+const QUERY = /:\/\/[^\s"'<>?#;&|()]*[?#][^\s"'<>|()]*(?=[\s|()]|$)/.source;
+const SPLITS = [QUOTED, '(?<![\\\\\\w])(?:' + QUOTED + ')(?!\\w)'].map((quoted) => ({
+  commands: new RegExp('(?:' + quoted + '|' + QUERY + '|[^;&|()])+', 'g'),
+  words: new RegExp('(?:' + quoted + '|\\S)+', 'g'),
+}));
 const shellWord = (w) => unquote(w.replace(/[;&|)]+$/, ''));
 
-function inText(text, depth) {
+// `shell`: operators in this text separate commands; in a quoted word they are only characters.
+function inText(text, depth, shell) {
   const url = inUrls(text);
   if (url) return url;
   const named = NAMED.exec(text);
   if (named && isSecretName(named[1])) return isLiteral(named[2]) ? place(named[1]) : null;
-  const inner = named && depth < 4 ? inText(unquote(named[2]), depth + 1) : null;
+  const inner = named && depth < 4 ? inText(unquote(named[2]), depth + 1, shell && !/^["']/.test(named[2])) : null;
   if (inner) return inner;
   for (const m of text.matchAll(/"([\w.-]+)"\s*:\s*"([^"]*)"/g))
     if (isSecretName(m[1]) && isLiteral(m[2])) return "the field '" + m[1] + "'";
-  if (/\s/.test(text.trim()) && depth < 4) {
-    // a command line in one argument
-    for (const split of SPLITS) {
-      const hit = inWords(text.match(split).map(shellWord), depth + 1);
+  // a command line in one argument
+  for (const split of depth < 4 ? SPLITS : []) {
+    for (const line of shell ? text.match(split.commands) || [] : [text]) {
+      if (line === text && !/\s/.test(text.trim())) continue; // one word, judged here
+      const hit = inWords((line.match(split.words) || []).map(shellWord), depth + 1, false);
       if (hit) return hit;
     }
   }
@@ -164,9 +171,10 @@ function place(name) {
   return (name[0] === '-' ? 'the argument ' : "the value of '") + name + (name[0] === '-' ? '' : "'");
 }
 
-function inWords(words, depth) {
+function inWords(words, depth, shell) {
   for (let i = 0; i < words.length; i++) {
-    const hit = inText(words[i], depth);
+    // `sh -c "…"`: the quoted word is a command line again
+    const hit = inText(words[i], depth, shell || /^-[a-z]*c$/.test(words[i - 1]));
     if (hit) return hit;
     // the value is the next word: `--token x`, or a header split at its space
     const name = /^(?:(--?[A-Za-z][\w.-]*)|([A-Za-z][\w-]*):)$/.exec(words[i]);
@@ -185,7 +193,7 @@ function secretIn(def) {
     .map(String);
   const oauth = def.oauth ? JSON.stringify(def.oauth) : '';
   if (words.concat(oauth).some((w) => SUBSTITUTION.test(w))) return SUBSTITUTION_PLACE;
-  return inWords(words, 0) || (oauth && inText(oauth, 0)) || null;
+  return inWords(words, 0, true) || (oauth && inText(oauth, 0, false)) || null;
 }
 
 // `${NAME}`, `Bearer ${NAME}`, `Basic ${USER}:${PASS}`; not `$NAME`, which is not expanded in env and headers.

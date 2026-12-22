@@ -2,6 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { secretIn, isReference } from '../src/mcpsecret.js';
@@ -148,6 +150,48 @@ test('a quoted value is one value up to its closing quote', function () {
     [cmd('-c', 'srv "--token=./a.pem ' + V + '"'), 'the argument --token'],
     [cmd('-c', "echo don't; srv --token " + V), 'the argument --token'],
   ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+});
+
+test('words are split at shell operators, with or without spaces around them', function () {
+  [
+    'echo ok;TOKEN=' + V,
+    '(TOKEN=' + V + ' srv)',
+    'true&&TOKEN=' + V,
+    'true|TOKEN=' + V + ' srv',
+    'PORT=80;TOKEN=' + V + ' srv',
+    "echo don't;TOKEN=" + V,
+    'sh -c "true;TOKEN=' + V + '"',
+    'curl https://h.example/a&&TOKEN=' + V + ' srv',
+    'curl https://h.example/?a=1&TOKEN="' + V + '"',
+  ].forEach((line) => assert.strictEqual(secretIn(cmd('-c', line)), "the value of 'TOKEN'", line));
+  [
+    'true&&TOKEN=${T} srv',
+    '(KEY=./x.pem srv);echo ok',
+    'srv --token && echo ok',
+    'curl https://h.example/mcp?a=1&token=${T}#top',
+  ].forEach((line) => assert.strictEqual(secretIn(cmd('-c', line)), null, line));
+  assert.strictEqual(secretIn(url('https://h.example/mcp?a=1&token=${T}#top')), null);
+});
+
+test('operators and spaces inside closed quotes do not split a value', function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpsecret-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'with some spaces.pem');
+  fs.writeFileSync(file, '');
+  [
+    'srv --note "a;key=b&token=c"',
+    "srv --note='a;key=b&token=c' --port 80",
+    "srv --api-key 'Bearer ${T}'",
+    "srv --api-key='Bearer ${T}'",
+    "srv --api-key='Token ${T}'",
+    "srv --key '" + file + "'",
+    'srv --key="' + file + '";echo ok',
+  ].forEach((line) => assert.strictEqual(secretIn(cmd('-c', line)), null, line));
+  [
+    'srv --token "./a.pem;' + V + '"',
+    "srv --token './a.pem&" + V + "'",
+    "echo don't; srv --token " + V + "; echo don't",
+  ].forEach((line) => assert.strictEqual(secretIn(cmd('-c', line)), 'the argument --token', line));
 });
 
 test('a file path counts only when it stands alone, and the user name beside a reference is judged', function () {
