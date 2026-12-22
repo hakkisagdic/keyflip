@@ -103,6 +103,20 @@ Notes:
   not computed get `503`. A computed answer is still written to its client, then the
   server exits `0`. It waits at most 120 seconds (`DRAIN_LIMIT_S`) for open answers.
 
+### Under launchd
+
+The repository holds no launchd template for this server. In your own plist set
+`ExitTimeOut` to at least `130`: after `SIGTERM` the server waits up to 120 seconds for
+open answers, and launchd kills it after 20 seconds when the key is missing.
+
+```xml
+<key>ExitTimeOut</key><integer>130</integer>
+```
+
+A `503` during a restart costs keyflip no chunk: it asks twice more, then goes on through
+the space's own URL (`--embed-url-fallback`) and comes back to this server later in the
+same run. Without that flag the run stops and the next one goes on where it stopped.
+
 ## 4. Check the vector space against Ollama
 
 ```sh

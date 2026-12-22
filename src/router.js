@@ -13,8 +13,9 @@
 //     <configDir>/cache/<hash>.json = { model, promptHash, response, at }. The
 //     PROMPT is never stored (only its hash — it may hold secrets); the RESPONSE
 //     is model text that still gets a notify-style secret strip before it lands
-//     on disk. The dir is bounded (cap file count, evict oldest). TTL and "now"
+//     on disk. The dir is bounded (file count and bytes, evict oldest). TTL and "now"
 //     come from ctx.now() (injectable) — no real clock, no network, pure-ish.
+//     The failover proxy keeps its answers here when `proxy.cache` is on (proxycache.js).
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -164,8 +165,131 @@ function costHintOf(meta) {
   return typeof c === 'number' && isFinite(c) ? c : null;
 }
 
-function rankReason(ranked, win, anyPriced) {
+// Same idea for the other three signals a composite score weighs. Each may sit on the provider's metadata
+// (`keyflip speedtest` stores latencyMs) or be injected by the caller; null means "not known".
+function latencyHintOf(meta) {
+  return numberIn(meta && meta.latencyMs, 0, Infinity);
+}
+function errorRateHintOf(meta) {
+  return numberIn(meta && meta.errorRate, 0, 1);
+}
+// 1 = the whole quota is left, 0 = spent.
+function quotaLeftHintOf(meta) {
+  return numberIn(meta && meta.quotaLeft, 0, 1);
+}
+// A number outside its range is a broken hint, not a very good or very bad one: it counts as unknown.
+function numberIn(v, min, max) {
+  return typeof v === 'number' && isFinite(v) && v >= min && v <= max ? v : null;
+}
+
+// ---- composite score ----
+// score = sum(weight * penalty) / sum(weights that count), lower is better, 0..1. Penalties:
+//   cost, latency   the value divided by the highest known one among the candidates
+//   errors          the error rate itself
+//   quota           1 - the share of the quota that is left
+// A signal NO candidate has says nothing, so its weight drops out. A candidate that lacks a signal another
+// one has gets the middle (0.5): "not measured" must not beat a measured good value nor lose to a bad one.
+const COMPOSITE_WEIGHTS = { cost: 0.45, latency: 0.25, errors: 0.2, quota: 0.1 };
+const UNKNOWN_PENALTY = 0.5;
+const STRATEGIES = ['cost', 'latency', 'composite'];
+
+function weightsOf(custom) {
+  const out = {};
+  Object.keys(COMPOSITE_WEIGHTS).forEach(function (k) {
+    const v = custom && numberIn(custom[k], 0, Infinity);
+    out[k] = v === null || v === undefined ? COMPOSITE_WEIGHTS[k] : v;
+  });
+  return out;
+}
+function round4(n) {
+  return Math.round(n * 10000) / 10000;
+}
+// rows = [{ name, cost, latencyMs, errorRate, quotaLeft }] -> the rows with `score` and `penalties` added.
+function compositeScores(rows, weights) {
+  const w = weightsOf(weights);
+  const highest = function (key) {
+    return rows.reduce(function (m, r) {
+      return r[key] !== null && r[key] > m ? r[key] : m;
+    }, 0);
+  };
+  const maxCost = highest('cost');
+  const maxLatency = highest('latencyMs');
+  const penaltyOf = {
+    cost: function (r) {
+      return r.cost === null ? null : maxCost > 0 ? Math.max(0, r.cost / maxCost) : 0;
+    },
+    latency: function (r) {
+      return r.latencyMs === null ? null : maxLatency > 0 ? r.latencyMs / maxLatency : 0;
+    },
+    errors: function (r) {
+      return r.errorRate;
+    },
+    quota: function (r) {
+      return r.quotaLeft === null ? null : 1 - r.quotaLeft;
+    },
+  };
+  const known = Object.keys(penaltyOf).filter(function (k) {
+    return (
+      w[k] > 0 &&
+      rows.some(function (r) {
+        return penaltyOf[k](r) !== null;
+      })
+    );
+  });
+  const total = known.reduce(function (sum, k) {
+    return sum + w[k];
+  }, 0);
+  return rows.map(function (r) {
+    const penalties = {};
+    let sum = 0;
+    known.forEach(function (k) {
+      const p = penaltyOf[k](r);
+      penalties[k] = round4(p === null ? UNKNOWN_PENALTY : p);
+      sum += w[k] * (p === null ? UNKNOWN_PENALTY : p);
+    });
+    return Object.assign({}, r, { score: total > 0 ? round4(sum / total) : null, penalties: penalties });
+  });
+}
+
+// Lower first, unknown last, then the name: the same inputs always give the same order.
+function byNumber(key) {
+  return function (a, b) {
+    if (a[key] !== b[key]) {
+      if (a[key] === null) return 1;
+      if (b[key] === null) return -1;
+      return a[key] - b[key];
+    }
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  };
+}
+// A provider whose quota is spent cannot answer, however cheap it is: under composite it goes behind every
+// provider that can.
+function byScore(a, b) {
+  const spentA = a.quotaLeft === 0 ? 1 : 0;
+  const spentB = b.quotaLeft === 0 ? 1 : 0;
+  return spentA - spentB || byNumber('score')(a, b);
+}
+
+function rankReason(ranked, win, anyPriced, strategy) {
   if (ranked.length === 1) return 'only provider serving the model';
+  if (strategy === 'composite' && win.score !== null) {
+    return (
+      'best score of ' +
+      ranked.length +
+      ' (' +
+      win.score +
+      ': ' +
+      Object.keys(win.penalties)
+        .map(function (k) {
+          return k + ' ' + win.penalties[k];
+        })
+        .join(', ') +
+      ')'
+    );
+  }
+  if (strategy === 'latency' && win.latencyMs !== null)
+    return 'fastest of ' + ranked.length + ' (' + win.latencyMs + ' ms)';
+  if (strategy !== 'cost') return 'first of ' + ranked.length + ' (nothing measured; alphabetical)';
   if (anyPriced && win.cost != null) return 'cheapest of ' + ranked.length + ' (cost ' + win.cost + ')';
   return 'first of ' + ranked.length + ' (no price hints; alphabetical)';
 }
@@ -173,13 +297,21 @@ function rankReason(ranked, win, anyPriced) {
 // route(ctx, {model}, opts) -> { provider, baseUrl, reason }. provider is null
 // when nothing is configured to serve the model. opts.priceFor(provider,model)
 // (returns a number or null) overrides the per-provider costHint.
+//
+// sel.strategy is 'cost' (default), 'latency' or 'composite'; the last one weighs price, latency, error rate
+// and quota left (see compositeScores) and adds { score, ranked } to the answer. opts.latencyFor /
+// errorRateFor / quotaLeftFor (same shape as priceFor) override the metadata hints, opts.weights the weights.
+// A pin still wins over every strategy, and arbitrage mode keeps its meaning: always the cheapest.
 function route(ctx, sel, opts) {
   sel = sel || {};
   opts = opts || {};
   const model = sel.model;
   if (!isValidModel(model)) throw new Error('route requires a valid model');
+  const asked = sel.strategy === undefined || sel.strategy === null ? 'cost' : sel.strategy;
+  if (STRATEGIES.indexOf(asked) === -1)
+    throw new Error("unknown route strategy: '" + asked + "' (use: " + STRATEGIES.join(' | ') + ')');
   const state = getState(ctx);
-  const priceFor = typeof opts.priceFor === 'function' ? opts.priceFor : null;
+  const strategy = state.arbitrage ? 'cost' : asked;
 
   const names = provider.list(ctx);
   const metas = Object.create(null);
@@ -215,35 +347,36 @@ function route(ctx, sel, opts) {
     };
   }
 
-  const ranked = candidates
-    .map(function (n) {
-      let cost = null;
-      if (priceFor) {
-        const c = priceFor(n, model);
-        if (typeof c === 'number' && isFinite(c)) cost = c;
-      }
-      if (cost == null) cost = costHintOf(metas[n]);
-      return { name: n, cost: cost };
-    })
-    .sort(function (a, b) {
-      if (a.cost == null && b.cost == null) return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-      if (a.cost == null) return 1; // unpriced sorts last
-      if (b.cost == null) return -1;
-      if (a.cost !== b.cost) return a.cost - b.cost;
-      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; // stable tiebreak
-    });
+  const signal = function (injected, name, min, max, hint) {
+    const v = typeof injected === 'function' ? numberIn(injected(name, model), min, max) : null;
+    return v === null ? hint : v;
+  };
+  const rows = candidates.map(function (n) {
+    return {
+      name: n,
+      cost: signal(opts.priceFor, n, -Infinity, Infinity, costHintOf(metas[n])),
+      latencyMs: signal(opts.latencyFor, n, 0, Infinity, latencyHintOf(metas[n])),
+      errorRate: signal(opts.errorRateFor, n, 0, 1, errorRateHintOf(metas[n])),
+      quotaLeft: signal(opts.quotaLeftFor, n, 0, 1, quotaLeftHintOf(metas[n])),
+    };
+  });
+  const ranked =
+    strategy === 'composite'
+      ? compositeScores(rows, opts.weights).sort(byScore)
+      : rows.sort(byNumber(strategy === 'latency' ? 'latencyMs' : 'cost'));
 
   const win = ranked[0];
   const anyPriced = ranked.some(function (r) {
     return r.cost != null;
   });
   let reason;
-  if (state.arbitrage) reason = 'arbitrage: ' + rankReason(ranked, win, anyPriced);
+  if (state.arbitrage) reason = 'arbitrage: ' + rankReason(ranked, win, anyPriced, strategy);
   else if (pinned && !pinExists)
-    reason = 'pinned provider "' + pinned + '" missing; ' + rankReason(ranked, win, anyPriced);
-  else reason = rankReason(ranked, win, anyPriced);
+    reason = 'pinned provider "' + pinned + '" missing; ' + rankReason(ranked, win, anyPriced, strategy);
+  else reason = rankReason(ranked, win, anyPriced, strategy);
 
-  return { provider: win.name, baseUrl: (metas[win.name] && metas[win.name].baseUrl) || null, reason: reason };
+  const out = { provider: win.name, baseUrl: (metas[win.name] && metas[win.name].baseUrl) || null, reason: reason };
+  return strategy === 'composite' ? Object.assign(out, { score: win.score, ranked: ranked }) : out;
 }
 
 // ---------------------------------------------------------------------------
@@ -305,12 +438,26 @@ function readEntryFile(ctx, file) {
   }
 }
 
-// Enforce the file-count cap by evicting the OLDEST (by stored `at`, mtime fallback).
+// Enforce the file-count cap, and opts.maxBytes when given, by evicting the OLDEST (by stored `at`, mtime
+// fallback). Finding the oldest reads every entry, so a tenth of a large cache goes at once instead of one
+// entry at every write from then on.
 function evict(ctx, opts) {
   const cap = opts && typeof opts.maxFiles === 'number' && opts.maxFiles > 0 ? opts.maxFiles : MAX_CACHE_FILES;
+  const maxBytes = opts && typeof opts.maxBytes === 'number' && opts.maxBytes > 0 ? opts.maxBytes : Infinity;
   const dir = cacheDir(ctx);
   const files = listCacheFiles(ctx);
-  if (files.length <= cap) return 0;
+  const sizes = Object.create(null);
+  let bytes = 0;
+  if (maxBytes !== Infinity)
+    files.forEach(function (f) {
+      try {
+        sizes[f] = fs.statSync(path.join(dir, f)).size;
+      } catch {
+        sizes[f] = 0; // gone meanwhile
+      }
+      bytes += sizes[f];
+    });
+  if (files.length <= cap && bytes <= maxBytes) return 0;
   const stamped = files
     .map(function (f) {
       let at = null;
@@ -331,11 +478,15 @@ function evict(ctx, opts) {
     .sort(function (a, b) {
       return a.at - b.at || (a.f < b.f ? -1 : a.f > b.f ? 1 : 0);
     });
-  const toRemove = stamped.length - cap;
+  const keep = cap - Math.floor(cap / 10);
+  const target = files.length > cap ? keep : cap;
+  const targetBytes = bytes > maxBytes ? maxBytes * 0.9 : maxBytes;
   let removed = 0;
-  for (let i = 0; i < toRemove; i++) {
+  // The newest entry is the one just written: it stays unless the caller's byte limit cannot hold it at all.
+  for (let i = 0; i < stamped.length && (stamped.length - i > target || bytes > targetBytes); i++) {
     try {
       fs.rmSync(path.join(dir, stamped[i].f), { force: true });
+      bytes -= sizes[stamped[i].f] || 0;
       removed++;
     } catch (e) {
       /* ignore */
@@ -473,7 +624,14 @@ export {
   isValidModel,
   servedModels,
   providerServes,
-  costHintOf, // cache
+  costHintOf,
+  latencyHintOf,
+  errorRateHintOf,
+  quotaLeftHintOf,
+  compositeScores,
+  COMPOSITE_WEIGHTS,
+  STRATEGIES,
+  // cache
   cacheDir,
   cacheKey,
   cacheFile,

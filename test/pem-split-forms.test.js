@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import * as secretscan from '../src/secretscan.js';
 import * as convscrub from '../src/convscrub.js';
 import * as convindex from '../src/convindex.js';
+import { randomAlnum } from './fake-secret.js';
 
 const pem = (edge) => ['-----', edge, ' RSA PRIVATE', ' KEY-----'].join('');
 const bodyLines = () => {
@@ -1055,4 +1056,57 @@ test('grep -n -A: the file name of a file:N: line is known on the file-N- lines 
     const t = pem('BEGIN') + '\nconf/a.pem:2:' + line + '\nconf/a.pem-3-' + last;
     assert.strictEqual(secretscan.maskSecrets(t).text, MARK);
   }
+});
+
+// ---- the points left open by the landing decision --------------------------------------------------
+
+test('middle chunk: an API key in the file name before every body line does not make the body clean', () => {
+  const tokens = [['gh', 'p_'].join(''), ['AI', 'za'].join('')].map((p) => () => p + randomAlnum(36));
+  const names = [(t) => 'conf/' + t + '.pem', (t) => t + '/a.pem', (t) => 'conf/' + t];
+  const forms = [(n) => ':' + n + ':', (n) => '-' + n + '-', () => ':', () => '-'];
+  for (const token of tokens)
+    for (const [i, name] of names.entries())
+      for (const form of forms)
+        for (let k = 0; k < 10; k++) {
+          const file = name(token());
+          const lines = [b64Line(), b64Line(), b64Line()];
+          const o = remoteEmbed(lines.map((l, n) => file + form(n + 11) + l).join('\n'));
+          assert.ok(o.text.includes(MARK));
+          // A mask that starts in the name can run on into the body; then only a short end of each line is readable.
+          const readable = lines.some((l) => o.text.includes(l.slice(-24)));
+          if (readable) assert.strictEqual(o.clean, false, [i, form(11)].join(' '));
+          else assert.ok(i === 2, 'the body is readable behind a name that goes on after the key');
+        }
+});
+
+test('middle chunk: a masked line counts as the value of a YAML setting', () => {
+  const forms = [
+    (n, v) => n + ': ' + v,
+    (n, v) => '  ' + n + ': ' + v,
+    (n, v) => n + ': "' + v + '"',
+    (n, v) => '+' + n + ': ' + v,
+    (n, v) => '> ' + n + ": '" + v + "'",
+  ];
+  for (const names of [
+    ['key', 'k2', 'k3'],
+    ['k1', 'key', 'k3'],
+    ['k1', 'k2', 'key'],
+    ['key', 'k2', 'token'],
+  ])
+    for (const [i, form] of forms.entries())
+      for (const sep of ['\n', '\r\n', '\\n']) {
+        const o = remoteEmbed(names.map((n) => form(n, b64Line())).join(sep));
+        assert.ok(o.text.includes(MARK));
+        assert.strictEqual(o.clean, false, names.join(' ') + ' ' + i);
+      }
+});
+
+test('masked settings and masked file names without key body stay clean', () => {
+  for (const t of [
+    ['user: demo', 'api_key: ' + MARK, 'token: ' + MARK, 'port: 8080'],
+    ['api_key: ' + MARK, 'token: ' + MARK, 'secret: ' + MARK, 'password: "' + MARK + '"'],
+    ['conf/' + MARK + '.pem:1:first', 'conf/' + MARK + '.pem:2:second', 'conf/' + MARK + '.pem:3:third'],
+    ['conf/' + MARK + '.pem:1:' + b64Line(), 'conf/' + MARK + '.pem:2:some words here', 'key: ' + MARK],
+  ])
+    assert.strictEqual(convscrub.residualCheck(t.join('\n'), { remote: true }).clean, true, t[0]);
 });

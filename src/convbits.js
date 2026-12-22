@@ -58,10 +58,7 @@ function sigOf(input) {
   h.update('|' + (Number(input.dim) || 0));
   h.update('|' + (Number(input.count) || 0));
   const hashes = Array.isArray(input.chunkHashes) ? input.chunkHashes : [];
-  for (let i = 0; i < hashes.length; i++) {
-    h.update('|');
-    h.update(String(hashes[i]));
-  }
+  if (hashes.length) h.update('|' + hashes.map(String).join('|'));
   return h.digest('hex').slice(0, 16);
 }
 
@@ -85,6 +82,12 @@ function queryTables(queryVec, dims) {
     }
   }
   return tables;
+}
+
+function scoreRecord(tables, bytes, at) {
+  let score = 0;
+  for (let b = 0; b < BITS_BYTES; b++) score += tables[b * 256 + bytes[at + b]];
+  return score;
 }
 
 function encodeRecords(records, at, vectors, dims) {
@@ -174,18 +177,19 @@ function readSummary(file) {
 // Does the source table describe exactly the records of the file? Every entry has its own id, and the entries lie
 // one after the other from the first record to the last. A table that fails one point is as bad as a cut file: a
 // search that trusted it would miss rows, or name the wrong conversation, without a word.
-function tableOk(sources, header) {
-  if (!Array.isArray(sources) || sources.length !== header.sourceCount) return false;
-  const ids = new Set();
+// -> the entries by id, or null
+function tableById(sources, header) {
+  if (!Array.isArray(sources) || sources.length !== header.sourceCount) return null;
+  const byId = new Map();
   let next = 0;
   for (const s of sources) {
-    if (!s || typeof s !== 'object' || typeof s.id !== 'string' || !s.id || ids.has(s.id)) return false;
-    if (typeof s.sig !== 'string') return false;
-    if (!Number.isSafeInteger(s.count) || s.count <= 0 || s.offset !== next) return false;
-    ids.add(s.id);
+    if (!s || typeof s !== 'object' || typeof s.id !== 'string' || !s.id || byId.has(s.id)) return null;
+    if (typeof s.sig !== 'string') return null;
+    if (!Number.isSafeInteger(s.count) || s.count <= 0 || s.offset !== next) return null;
+    byId.set(s.id, s);
     next += s.count;
   }
-  return next === header.recordCount;
+  return next === header.recordCount ? byId : null;
 }
 
 function read(file) {
@@ -207,7 +211,8 @@ function read(file) {
   } catch {
     return null;
   }
-  if (!tableOk(sources, header)) return null;
+  const byId = tableById(sources, header);
+  if (!byId) return null;
   let words;
   const abs = buf.byteOffset + header.recordsOffset;
   if (abs % 4 === 0) {
@@ -217,7 +222,7 @@ function read(file) {
     copy.set(new Uint8Array(buf.buffer, buf.byteOffset, buf.length));
     words = new Uint32Array(copy.buffer, header.recordsOffset, header.recordCount * RECORD_WORDS);
   }
-  return Object.assign({}, header, { summary: summary, sources: sources, words: words, buffer: buf });
+  return Object.assign({}, header, { summary: summary, sources: sources, byId: byId, words: words, buffer: buf });
 }
 
 // Copy one source's records from an already-parsed file into `words` at `destOffset`.
@@ -442,20 +447,18 @@ function heapPop(heap) {
 function select(bits, queryVec, active, want) {
   if (!bits || !bits.recordCount) return [];
   const tables = queryTables(queryVec, bits.dims);
-  const byId = new Map();
-  for (const s of bits.sources) byId.set(s.id, s);
   const bytes = new Uint8Array(bits.words.buffer, bits.words.byteOffset, bits.recordCount * RECORD_SIZE);
   const heap = [];
   for (let a = 0; a < active.length; a++) {
     const entry = active[a];
     const id = typeof entry === 'string' ? entry : entry && entry.id;
     const place = typeof entry === 'string' ? a : entry && entry.place != null ? entry.place : a;
-    const s = byId.get(id);
+    const s = bits.byId.get(id);
     if (!s || !s.count) continue;
     for (let i = 0; i < s.count; i++) {
-      const base = (s.offset + i) * RECORD_SIZE;
-      let score = 0;
-      for (let b = 0; b < BITS_BYTES; b++) score += tables[b * 256 + bytes[base + b]];
+      const score = scoreRecord(tables, bytes, (s.offset + i) * RECORD_SIZE);
+      // Nearly every record of a large file ends here: no object is made for it.
+      if (heap.length >= want && score < heap[0].score) continue;
       const item = { id: id, row: i, score: score, place: place };
       if (heap.length < want) heapPush(heap, item);
       else if (worseThan(heap[0], item)) {

@@ -295,3 +295,116 @@ test('K7: failed /usage re-read after switch rolls back to previous capture', as
   assert.strictEqual(kc.state.current, toks.tokA);
   assert.strictEqual(fs.existsSync(path.join(ctx.configDir, 'surfaces', 'antigravity', 'pending.json')), false);
 });
+
+// FAB-3513: a saved login that failed its post-switch reading is held back.
+async function setupDeadB(ctx, kc) {
+  const tokA = JSON.stringify({ email: 'a@example.com', access_token: 'tok-FAKE-a' });
+  const tokB = JSON.stringify({ email: 'b@example.com', access_token: 'tok-FAKE-b' });
+  kc.state.current = tokB;
+  await antigravity.capture(ctx, 'acct-b', { keychain: kc.adapter });
+  kc.state.current = tokA;
+  await antigravity.capture(ctx, 'acct-a', { keychain: kc.adapter });
+  antigravity.writeLastUsage(ctx, 'acct-b', {
+    readAt: new Date(NOW_MS - 5 * 60 * 1000).toISOString(),
+    credits: 0,
+    groups: {
+      gemini: { windows: { weekly: { used: 10, left: 90, resetsAt: '2026-01-03T00:00:00Z', disabled: false } } },
+    },
+  });
+  const runner = async function (cmd, args) {
+    if (cmd === 'pgrep') return { code: 1, stdout: '', stderr: '' };
+    if (cmd === 'agy' && args.indexOf('/usage') !== -1) {
+      if (kc.state.current === tokB) return { code: 1, stdout: 'broken', stderr: 'err' };
+      return { code: 0, stdout: usagePayload(0.01, 0.8), stderr: '' };
+    }
+    if (cmd === 'agy' && args.indexOf('/credits') !== -1) return { code: 0, stdout: '0' };
+    return { code: 1, stdout: '', stderr: '' };
+  };
+  return { tokA: tokA, tokB: tokB, runner: runner };
+}
+
+function countWrites(kc, tok) {
+  return kc.state.writes.filter(function (w) {
+    return w === tok;
+  }).length;
+}
+
+test('FAB-3513: a login that failed its reading after a switch is not written again on the next tick', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'autoswitch.surfaces', 'antigravity');
+  const kc = fakeKeychain();
+  const s = await setupDeadB(ctx, kc);
+  kc.state.writes.length = 0;
+
+  const r1 = await surfacesteps.onTick(ctx, { runner: s.runner, keychain: kc.adapter, nowMs: NOW_MS });
+  assert.strictEqual(r1.event, 'agy-switch-failed');
+  assert.strictEqual(r1.antigravity.held, true);
+  assert.ok(antigravity.loginFailed(ctx, 'acct-b', NOW_MS + 1000));
+
+  const r2 = await surfacesteps.onTick(ctx, { runner: s.runner, keychain: kc.adapter, nowMs: NOW_MS + 600000 });
+  assert.strictEqual(r2.event, 'no-candidate');
+  assert.strictEqual(countWrites(kc, s.tokB), 1);
+  assert.strictEqual(kc.state.current, s.tokA);
+
+  // the hold ends after 24 hours: one more try
+  const later = NOW_MS + antigravity.LOGIN_FAILED_HOLD_MS + 1;
+  const r3 = await surfacesteps.onTick(ctx, { runner: s.runner, keychain: kc.adapter, nowMs: later });
+  assert.strictEqual(r3.event, 'agy-switch-failed');
+  assert.strictEqual(countWrites(kc, s.tokB), 2);
+  assert.strictEqual(kc.state.current, s.tokA);
+});
+
+test('FAB-3513: a write that throws is not a dead login and leaves no hold', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'autoswitch.surfaces', 'antigravity');
+  const kc = fakeKeychain();
+  const s = await setupDeadB(ctx, kc);
+  kc.adapter.write = async function () {
+    throw new Error('keychain write refused');
+  };
+  const r = await surfacesteps.onTick(ctx, { runner: s.runner, keychain: kc.adapter, nowMs: NOW_MS });
+  assert.strictEqual(r.event, 'agy-switch-failed');
+  assert.strictEqual(r.antigravity.rolledBack, false);
+  assert.strictEqual(
+    fs.existsSync(path.join(ctx.configDir, 'surfaces', 'antigravity', 'acct-b', 'login-failed.json')),
+    false,
+  );
+});
+
+test('FAB-3513: a pending switch to a held login is dropped and nothing is written', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'autoswitch.surfaces', 'antigravity');
+  const kc = fakeKeychain();
+  const s = await setupDeadB(ctx, kc);
+  assert.strictEqual(antigravity.markLoginFailed(ctx, 'acct-b', NOW_MS), true);
+  const pendingPath = path.join(ctx.configDir, 'surfaces', 'antigravity', 'pending.json');
+  fs.writeFileSync(
+    pendingPath,
+    JSON.stringify({ from: 'acct-a', to: 'acct-b', pool: 'gemini', reason: 'threshold', requestedAt: 'x' }),
+  );
+  kc.state.writes.length = 0;
+  const r = await surfacesteps.onTick(ctx, { runner: s.runner, keychain: kc.adapter, nowMs: NOW_MS + 60000 });
+  assert.strictEqual(r.event, 'no-candidate');
+  assert.strictEqual(kc.state.writes.length, 0);
+  assert.strictEqual(fs.existsSync(pendingPath), false);
+});
+
+test('FAB-3513: a reading without an answer goes back but does not hold the login', async function () {
+  const misses = [
+    { code: 1, stdout: '', stderr: '', timedOut: true },
+    { code: 1, stdout: '', stderr: '', error: new Error('spawn agy ENOENT') },
+    { code: 1, stdout: '', stderr: 'dial tcp: lookup example.invalid: no such host' },
+  ];
+  for (const miss of misses) {
+    const ctx = makeCtx();
+    config.set(ctx, 'autoswitch.surfaces', 'antigravity');
+    const kc = fakeKeychain();
+    const s = await setupDeadB(ctx, kc);
+    const runner = async (cmd, args) =>
+      cmd === 'agy' && args.indexOf('/usage') !== -1 && kc.state.current === s.tokB ? miss : s.runner(cmd, args);
+    const r = await surfacesteps.onTick(ctx, { runner: runner, keychain: kc.adapter, nowMs: NOW_MS });
+    assert.strictEqual(r.event, 'agy-switch-failed');
+    assert.deepStrictEqual([r.antigravity.rolledBack, r.antigravity.held], [true, false]);
+    assert.strictEqual(antigravity.loginFailed(ctx, 'acct-b', NOW_MS + 1000), null);
+  }
+});

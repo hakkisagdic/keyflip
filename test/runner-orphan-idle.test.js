@@ -705,7 +705,11 @@ test('FAB-3892 waiting: owner-gone job whose log gets a line every 10 min is not
   const deps = {
     nowMs: () => nowMs,
     fs: makeLogStatFs(logs),
-    ps: makeDynamicPs([job], () => nowMs, () => '  53001  53001  0:00.40\n'),
+    ps: makeDynamicPs(
+      [job],
+      () => nowMs,
+      () => '  53001  53001  0:00.40\n',
+    ),
     pidAlive: () => true,
     groupAlive: () => true,
     kill: (t, s) => kills.push([t, s]),
@@ -757,7 +761,11 @@ test('FAB-3892 stalled: owner-gone job whose log stops changing is scheduled 120
   const deps = {
     nowMs: () => nowMs,
     fs: makeLogStatFs(logs),
-    ps: makeDynamicPs([job], () => nowMs, () => '  53002  53002  0:00.40\n'),
+    ps: makeDynamicPs(
+      [job],
+      () => nowMs,
+      () => '  53002  53002  0:00.40\n',
+    ),
     pidAlive: () => alive,
     groupAlive: () => alive,
     kill: (t, s) => {

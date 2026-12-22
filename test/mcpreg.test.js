@@ -85,7 +85,7 @@ test('gemini: an existing settings.json survives with every unrelated key', func
   assert.deepStrictEqual(cfg.mcpServers.keyflip.args, ['/opt/keyflip/bin/keyflip.js', 'mcp']);
 });
 
-test('opencode: servers go under mcp in its own shape, and a JSONC file is reported, never rewritten', function () {
+test('opencode: servers go under mcp in its own shape, in opencode.json or opencode.jsonc, comments kept', function () {
   const ctx = makeCtx();
   const dir = path.join(ctx.home, '.config', 'opencode');
   fs.mkdirSync(dir, { recursive: true });
@@ -99,15 +99,22 @@ test('opencode: servers go under mcp in its own shape, and a JSONC file is repor
   cfg = read(file);
   assert.deepStrictEqual(cfg.mcp, {});
 
-  // Same machine, only opencode.jsonc: keyflip cannot rewrite it without dropping comments.
+  // Only opencode.jsonc: the server goes in, and the user's comments and layout stay (FAB-1904).
   const ctx2 = makeCtx();
   const dir2 = path.join(ctx2.home, '.config', 'opencode');
   fs.mkdirSync(dir2, { recursive: true });
   const jsonc = path.join(dir2, 'opencode.jsonc');
-  fs.writeFileSync(jsonc, '{\n  // mine\n  "model": "x"\n}\n');
+  const mine =
+    '{\n  // mine\n  "model": "x", // why\n  "mcp": {\n    "own": { "type": "local", "command": ["o"] },\n  },\n}\n';
+  fs.writeFileSync(jsonc, mine);
   mcpreg.add(ctx2, 'files', { command: 'npx', args: ['-y', 'x'] });
-  assert.strictEqual(mcpreg.setEnabled(ctx2, 'files', 'opencode', true), 'skipped-jsonc');
-  assert.strictEqual(fs.readFileSync(jsonc, 'utf8'), '{\n  // mine\n  "model": "x"\n}\n');
+  assert.strictEqual(mcpreg.setEnabled(ctx2, 'files', 'opencode', true), 'applied');
+  const out = fs.readFileSync(jsonc, 'utf8');
+  assert.ok(out.startsWith(mine.slice(0, mine.indexOf('\n  },'))), 'everything above the new member is as it was');
+  assert.match(out, /"files": \{\s+"type": "local",\s+"command": \[\s+"npx",\s+"-y",\s+"x"\s+\]\s+\},/);
+  assert.deepStrictEqual(mcpreg.surfaces(ctx2).filter((r) => r.id === 'opencode')[0].servers, ['files']);
+  mcpreg.setEnabled(ctx2, 'files', 'opencode', false);
+  assert.strictEqual(fs.readFileSync(jsonc, 'utf8'), mine);
   assert.strictEqual(fs.existsSync(path.join(dir2, 'opencode.json')), false);
 });
 
@@ -162,7 +169,8 @@ test('surfaces(): ready rows name their servers; unwritable agents are listed WI
   assert.strictEqual(mcpreg.surfaces(ctx).filter((r) => r.id === 'kiro')[0].state, 'will-create');
   mcpreg.setEnabled(ctx, 'mine', 'kiro', true);
   assert.strictEqual(mcpreg.surfaces(ctx).filter((r) => r.id === 'kiro')[0].state, 'ready');
-  ['codex', 'continue', 'copilot'].forEach(function (id) {
+  assert.strictEqual(byId.codex.state, 'not-installed');
+  ['continue', 'copilot'].forEach(function (id) {
     assert.strictEqual(byId[id].supported, false);
     assert.ok(byId[id].reason && byId[id].reason.length > 10, id + ' must say why');
   });
@@ -239,3 +247,88 @@ test('Antigravity (agy) is a projected surface; Qoder is listed as not projected
   assert.strictEqual(qoder.supported, false);
   assert.ok(qoder.reason.length > 10);
 });
+
+const NO_LINKS = process.platform === 'win32' ? 'making a symlink needs a privilege on Windows' : false;
+
+test(
+  'a config that is a symlink into a dotfiles folder is written there, and stays a link',
+  { skip: NO_LINKS },
+  function () {
+    const ctx = makeCtx();
+    ctx.codexHome = path.join(ctx.home, '.codex');
+    const dir = path.join(ctx.home, 'repo');
+    const dot = path.join(ctx.home, 'dotfiles');
+    fs.mkdirSync(dir);
+    const link = function (file, name, text, mode) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.mkdirSync(dot, { recursive: true });
+      fs.rmSync(file, { force: true });
+      fs.writeFileSync(path.join(dot, name), text, { mode: mode });
+      fs.symlinkSync(path.relative(path.dirname(file), path.join(dot, name)), file);
+      return [file, path.join(dot, name), mode];
+    };
+    const links = [
+      link(path.join(ctx.home, '.cursor', 'mcp.json'), 'cursor.json', '{"theme":"x"}', 0o644),
+      link(
+        path.join(ctx.home, '.config', 'opencode', 'opencode.jsonc'),
+        'oc.jsonc',
+        '{\n  // mine\n  "a": 1\n}\n',
+        0o600,
+      ),
+      link(path.join(ctx.codexHome, 'config.toml'), 'config.toml', '# mine\nmodel = "x"\n', 0o644),
+      link(ctx.claudeConfigPath, 'claude.json', '{"userID":"u"}', 0o600),
+      link(path.join(dir, '.mcp.json'), 'mcp.json', '{"mcpServers":{}}', 0o644),
+    ];
+    mcpreg.add(ctx, 'srv', { command: 'srv-command' });
+    ['cursor', 'opencode', 'codex', 'claude-code'].forEach((s) =>
+      assert.strictEqual(mcpreg.setEnabled(ctx, 'srv', s, true), 'applied'),
+    );
+    mcpreg.setScoped(ctx, 'srv', 'project', dir, true);
+    mcpreg.setScoped(ctx, 'srv', 'local', dir, true);
+    links.forEach(function ([file, real, mode]) {
+      assert.ok(fs.lstatSync(file).isSymbolicLink(), file + ' is still a link');
+      assert.ok(fs.readFileSync(real, 'utf8').includes('srv-command'), real + ' was written');
+      assert.strictEqual(fs.statSync(real).mode & 0o777, mode, real);
+    });
+    assert.ok(fs.readFileSync(links[1][1], 'utf8').includes('// mine'));
+    mcpreg.remove(ctx, 'srv');
+    links.slice(0, 3).forEach(function ([file, real]) {
+      assert.ok(fs.lstatSync(file).isSymbolicLink());
+      assert.strictEqual(fs.readFileSync(real, 'utf8').includes('srv-command'), false);
+    });
+    assert.deepStrictEqual(
+      fs.readdirSync(dot).filter((n) => n.includes('.tmp-')),
+      [],
+    );
+  },
+);
+
+test(
+  'a config that is a link to nothing is an error with the link and its target, and stays as it is',
+  { skip: NO_LINKS },
+  function () {
+    const ctx = makeCtx();
+    ctx.codexHome = path.join(ctx.home, '.codex');
+    const gone = path.join(ctx.home, 'gone');
+    const files = {
+      cursor: path.join(ctx.home, '.cursor', 'mcp.json'),
+      opencode: path.join(ctx.home, '.config', 'opencode', 'opencode.jsonc'),
+      codex: path.join(ctx.codexHome, 'config.toml'),
+      'claude-code': ctx.claudeConfigPath,
+    };
+    mcpreg.add(ctx, 'srv', { command: 'x' });
+    Object.keys(files).forEach(function (s) {
+      fs.mkdirSync(path.dirname(files[s]), { recursive: true });
+      fs.rmSync(files[s], { force: true });
+      fs.symlinkSync(gone, files[s]);
+      assert.throws(
+        () => mcpreg.setEnabled(ctx, 'srv', s, true),
+        (e) => e.message.includes(files[s] + ' is a symbolic link to ' + gone + ', which does not exist'),
+        s,
+      );
+      assert.strictEqual(fs.readlinkSync(files[s]), gone);
+    });
+    assert.strictEqual(fs.existsSync(gone), false);
+    assert.strictEqual(mcpreg.surfaces(ctx).find((r) => r.id === 'cursor').state, 'unreadable');
+  },
+);

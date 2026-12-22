@@ -11,6 +11,8 @@ import { Worker } from 'node:worker_threads';
 import { run as realRun } from '../src/exec.js';
 import { SECURITY } from '../src/stores/keychain.js';
 import * as ak from '../src/kiroapikey.js';
+import { HELPER_SOURCE } from '../src/kiro.js';
+import { TOOLS } from '../src/mcp.js';
 
 const FAKE_HELPER = '/fake/kfkc';
 
@@ -62,7 +64,7 @@ function makeEnv(items) {
       const v = items[args[1]];
       return {
         code: v === undefined ? 4 : 0,
-        stdout: 'x bytes=' + (v || '').length + ' sha=abcdef012345\n',
+        stdout: args[1] + ' bytes=' + (v || '').length + '\n',
         stderr: '',
         error: null,
         timedOut: false,
@@ -107,26 +109,52 @@ function allFiles(dir) {
   return out;
 }
 
-test('K1 add by service name: meta is 0600 and holds no value; list shows present and length', function () {
+test('K1 add by service name and list: default reads NO length and NO stat; --length reads one stat per item', function () {
   const ctx = makeCtx();
-  const svc = 'kf-test-' + crypto.randomBytes(6).toString('hex');
-  const key = randomKey();
-  const e = makeEnv({ [svc]: key });
-  const r = ak.addByService(ctx, 'a1', svc, e.deps);
-  assert.strictEqual(r.service, svc);
+  const svc1 = 'kf-test-' + crypto.randomBytes(6).toString('hex');
+  const svc2 = 'kf-test-' + crypto.randomBytes(6).toString('hex');
+  const key1 = randomKey();
+  const key2 = randomKey();
+  const e = makeEnv({ [svc1]: key1, [svc2]: key2 });
+  const r = ak.addByService(ctx, 'a1', svc1, e.deps);
+  assert.strictEqual(r.service, svc1);
   assert.strictEqual(r.owned, false);
+  assert.strictEqual(r.bytes, null);
+  ak.addByService(ctx, 'a2', svc2, e.deps);
   const f = ak.metaFile(ctx, 'a1');
   assert.strictEqual(fs.statSync(f).mode & 0o777, 0o600);
-  assert.ok(!fs.readFileSync(f, 'utf8').includes(key));
+  assert.ok(!fs.readFileSync(f, 'utf8').includes(key1));
   const l = ak.listKeys(ctx, e.deps);
   assert.deepStrictEqual(
     l.map((x) => [x.account, x.service, x.present, x.bytes]),
-    [['a1', svc, true, key.length]],
+    [
+      ['a1', svc1, true, null],
+      ['a2', svc2, true, null],
+    ],
   );
   assert.ok(
-    e.argvLog.every((a) => !a.includes(' -w') && !a.includes(' -g')),
-    'add/list never read the value',
+    e.argvLog.every((a) => !a.includes(' -w') && !a.includes(' -g') && !a.startsWith(FAKE_HELPER + ' stat')),
+    'default add/list never read the value or run kfkc stat',
   );
+  // --no-length accepted as a no-op
+  const lNoLen = ak.listKeys(ctx, Object.assign({ noLength: true }, e.deps));
+  assert.deepStrictEqual(
+    lNoLen.map((x) => x.bytes),
+    [null, null],
+  );
+  assert.ok(!e.argvLog.some((a) => a.startsWith(FAKE_HELPER + ' stat')), '--no-length runs no stat');
+  // --length runs exactly one stat per present item
+  const before = e.argvLog.length;
+  const lLen = ak.listKeys(ctx, Object.assign({ length: true }, e.deps));
+  assert.deepStrictEqual(
+    lLen.map((x) => [x.account, x.service, x.present, x.bytes]),
+    [
+      ['a1', svc1, true, key1.length],
+      ['a2', svc2, true, key2.length],
+    ],
+  );
+  const statCalls = e.argvLog.slice(before).filter((a) => a.startsWith(FAKE_HELPER + ' stat '));
+  assert.strictEqual(statCalls.length, 2, 'exactly one stat per item when length=true');
 });
 
 test('K2 add with a missing service fails and records nothing', function () {
@@ -160,7 +188,11 @@ test('K4 add from stdin creates a keyflip-owned item; no value in argv, meta or 
   const r = ak.addByValue(ctx, 'a2', key + '\n', e.deps);
   assert.strictEqual(r.service, 'keyflip:kiro-apikey:a2');
   assert.strictEqual(r.owned, true);
+  assert.strictEqual(r.bytes, null);
   assert.strictEqual(items['keyflip:kiro-apikey:a2'], key);
+  assert.ok(!e.argvLog.some((a) => a.startsWith(FAKE_HELPER + ' stat')), 'default addByValue runs no stat');
+  const rLen = ak.addByValue(ctx, 'a2b', key + '\n', Object.assign({ length: true }, e.deps));
+  assert.strictEqual(rLen.bytes, key.length);
   assert.ok(!e.argvLog.join('\n').includes(key), 'value never in argv');
   assert.ok(!fs.readFileSync(ak.metaFile(ctx, 'a2'), 'utf8').includes(key));
   assert.throws(() => ak.addByValue(ctx, 'a3', '\n', e.deps), /empty/);
@@ -305,48 +337,53 @@ test('K8 leak guard: the value appears in no result, error text, config file or 
   });
 });
 
-test('parseArgs keeps flag values out of positionals', function () {
+test('parseArgs keeps flag values out of positionals and defaults length to false', function () {
   const o = ak.parseArgs(['add', 'a1', '--keychain-service', 'svc', '--timeout', '5', '--delete-item']);
   assert.deepStrictEqual(o.positional, ['add', 'a1']);
   assert.strictEqual(o.keychainService, 'svc');
   assert.strictEqual(o.timeoutS, 5);
   assert.strictEqual(o.deleteItem, true);
+  assert.strictEqual(o.length, false);
+  assert.strictEqual(o.noLength, false);
+  assert.strictEqual(ak.parseArgs(['list', '--length']).length, true);
+  const noLen = ak.parseArgs(['list', '--length', '--no-length']);
+  assert.strictEqual(noLen.noLength, true);
+  assert.strictEqual(noLen.length, false);
 });
 
-test('K6 a foreign item: the notice comes BEFORE the length read; --no-length reads nothing and notifies nothing', function () {
+test('K6 default and --no-length read nothing and notify nothing; --length emits no foreign-service prompt notice', function () {
   const ctx = makeCtx();
   const svc = 'kf-test-' + crypto.randomBytes(6).toString('hex');
   const e = makeEnv({ [svc]: randomKey() });
-  const events = [];
-  const run = function (cmd, args, input, opts) {
-    events.push(cmd === FAKE_HELPER ? 'stat' : 'other');
-    return e.run(cmd, args, input, opts);
-  };
+  const notes = [];
   const r = ak.addByService(ctx, 'y', svc, {
-    run: run,
+    run: e.run,
     helper: FAKE_HELPER,
-    notify: function (m) {
-      events.push('notice');
-      assert.match(m, /macOS will ask once/);
-    },
+    length: true,
+    notify: (m) => notes.push(m),
   });
-  assert.ok(events.indexOf('notice') !== -1 && events.indexOf('notice') < events.indexOf('stat'));
   assert.strictEqual(typeof r.bytes, 'number');
+  assert.deepStrictEqual(notes, [], 'kfkc stat refuses foreign items without reading or prompting');
 
   const e2 = makeEnv({ [svc]: randomKey() });
-  const notes = [];
   const r2 = ak.addByService(ctx, 'z', svc, {
     run: e2.run,
     helper: FAKE_HELPER,
-    noLength: true,
     notify: (m) => notes.push(m),
   });
   assert.strictEqual(r2.bytes, null);
   assert.deepStrictEqual(notes, []);
-  assert.ok(!e2.argvLog.some((a) => a.startsWith(FAKE_HELPER)), 'the helper never ran');
-  const l = ak.listKeys(ctx, { run: e2.run, helper: FAKE_HELPER, noLength: true });
-  assert.ok(l.every((x) => x.bytes === null));
+  assert.ok(!e2.argvLog.some((a) => a.startsWith(FAKE_HELPER)), 'default add never runs the helper');
+  const lDef = ak.listKeys(ctx, { run: e2.run, helper: FAKE_HELPER, notify: (m) => notes.push(m) });
+  assert.ok(lDef.every((x) => x.bytes === null));
+  assert.deepStrictEqual(notes, []);
+  assert.ok(!e2.argvLog.some((a) => a.startsWith(FAKE_HELPER)), 'default list never runs the helper');
+  const lNoLen = ak.listKeys(ctx, { run: e2.run, helper: FAKE_HELPER, noLength: true });
+  assert.ok(lNoLen.every((x) => x.bytes === null));
   assert.ok(!e2.argvLog.some((a) => a.startsWith(FAKE_HELPER)));
+  const lLen = ak.listKeys(ctx, { run: e2.run, helper: FAKE_HELPER, length: true, notify: (m) => notes.push(m) });
+  assert.ok(lLen.every((x) => typeof x.bytes === 'number'));
+  assert.deepStrictEqual(notes, [], 'list --length emits no macOS prompt warning for foreign items');
 });
 
 test('owned keys are written, read and deleted by the helper, never by `security -i` or -w', function () {
@@ -371,7 +408,7 @@ test('K2b a confined keychain: the real runner never asks the helper for the len
   const helper = path.join(dir, 'kfkc');
   fs.writeFileSync(helper, '#!/bin/sh\necho "$@" >> "' + mark + '"\necho bytes=7\n', { mode: 0o755 });
   const env = Object.assign({}, process.env, { KEYFLIP_KEYCHAIN_FILE: path.join(dir, 'k.keychain-db') });
-  const deps = { run: realRun, helper: helper, env: env, noLength: false };
+  const deps = { run: realRun, helper: helper, env: env, length: true };
   assert.strictEqual(ak._itemLength(ctx, 'kf-test-foreign-x', deps), null);
   assert.ok(!fs.existsSync(mark), 'no helper call for a foreign item');
   assert.strictEqual(ak._itemLength(ctx, ak.OWNED_PREFIX + 'a2', deps), 7);
@@ -632,4 +669,102 @@ test('K9 quota exhausted: 400 overage/quota responses classify as quota exhauste
   } finally {
     await srv.close();
   }
+});
+
+test('MCP keyflip_kiro_apikey_list defaults to no length reads and accepts length=true', async function () {
+  const tool = TOOLS.find((t) => t.name === 'keyflip_kiro_apikey_list');
+  assert.ok(tool, 'keyflip_kiro_apikey_list exists');
+  assert.strictEqual(tool.inputSchema.properties.length.type, 'boolean');
+  assert.deepStrictEqual(tool.inputSchema.required, []);
+  const ctx = makeCtx();
+  fs.mkdirSync(ak.metaDir(ctx), { recursive: true });
+  fs.writeFileSync(
+    ak.metaFile(ctx, 'm1'),
+    JSON.stringify({ account: 'm1', service: 'keyflip:kiro-apikey:m1', owned: true }),
+    { mode: 0o600 },
+  );
+  ctx.run = () => ({ code: 0, stdout: '', stderr: '', error: null, timedOut: false });
+  const res = await tool.run(ctx, {});
+  assert.strictEqual(res.apikeys.length, 1);
+  assert.strictEqual(res.apikeys[0].bytes, null);
+});
+
+test('MCP keyflip_kiro_apikey_list length=true reads the length of an owned item once, never of a foreign one', async function () {
+  const tool = TOOLS.find((t) => t.name === 'keyflip_kiro_apikey_list');
+  const ctx = makeCtx();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-akey-mcp-'));
+  const log = path.join(dir, 'log');
+  // the helper as ensureHelper finds it: the source of today beside a program that can be run
+  fs.writeFileSync(path.join(dir, 'kfkc.c'), HELPER_SOURCE);
+  // like the real one it refuses an item it did not make, before any read
+  fs.writeFileSync(
+    path.join(dir, 'kfkc'),
+    '#!/bin/sh\ncase "$2" in keyflip:*) ;; *) echo "$2: not owned" >&2; exit 6;; esac\n' +
+      'echo "$@" >> "' +
+      log +
+      '"\necho "$2 bytes=7"\n',
+    { mode: 0o755 },
+  );
+  const listed = [];
+  const run = function (cmd, args, input, opts) {
+    if (cmd === SECURITY) {
+      listed.push(args.includes('-w'));
+      return { code: 0, stdout: '', stderr: '', error: null, timedOut: false };
+    }
+    return realRun(cmd, args, input, opts);
+  };
+  fs.mkdirSync(ak.metaDir(ctx), { recursive: true });
+  for (const [account, service] of [
+    ['m1', 'keyflip:kiro-apikey:m1'],
+    ['m2', 'kf-test-foreign-item'],
+  ])
+    fs.writeFileSync(ak.metaFile(ctx, account), JSON.stringify({ account, service, owned: account === 'm1' }));
+  const before = { d: process.env.KEYFLIP_HELPER_DIR, k: process.env.KEYFLIP_KEYCHAIN_FILE };
+  process.env.KEYFLIP_HELPER_DIR = dir;
+  process.env.KEYFLIP_KEYCHAIN_FILE = path.join(dir, 'k.keychain-db');
+  ctx.run = run;
+  try {
+    const none = await tool.run(ctx, { length: false });
+    assert.deepStrictEqual(
+      none.apikeys.map((k) => k.bytes),
+      [null, null],
+    );
+    assert.ok(!fs.existsSync(log), 'length=false starts no helper');
+    const res = await tool.run(ctx, { length: true });
+    assert.deepStrictEqual(
+      res.apikeys.map((k) => [k.account, k.bytes]),
+      [
+        ['m1', 7],
+        ['m2', null],
+      ],
+    );
+    assert.deepStrictEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), ['stat keyflip:kiro-apikey:m1']);
+    assert.ok(!listed.includes(true), 'no `security -w`');
+  } finally {
+    for (const [name, v] of [
+      ['KEYFLIP_HELPER_DIR', before.d],
+      ['KEYFLIP_KEYCHAIN_FILE', before.k],
+    ])
+      if (v === undefined) delete process.env[name];
+      else process.env[name] = v;
+  }
+});
+
+test('testKey ownedOnly (the MCP tool without consent): a foreign item is never read, an owned one is tested', function () {
+  const ctx = makeCtx();
+  const key = randomKey();
+  const e = makeEnv({ 'kf-test-foreign-item': key });
+  ak.addByService(ctx, 'f1', 'kf-test-foreign-item', e.deps);
+  const r = ak.testKey(ctx, 'f1', { ownedOnly: true }, e.deps);
+  assert.strictEqual(r.pass, false);
+  assert.strictEqual(r.category, 'not readable without a permission window');
+  assert.ok(!e.argvLog.some((a) => a.includes(' -w')), 'no `security -w`');
+  ak.addByValue(ctx, 'o1', key, e.deps);
+  const env = Object.assign({}, process.env, {
+    STUB_EXPECT: key,
+    STUB_MODE: 'ok',
+    STUB_ENVLOG: path.join(ctx.configDir, 'env.log'),
+  });
+  const deps = Object.assign({ kiroCli: makeStub(ctx.configDir), env: env }, e.deps);
+  assert.strictEqual(ak.testKey(ctx, 'o1', { ownedOnly: true }, deps).pass, true);
 });

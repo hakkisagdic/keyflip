@@ -88,6 +88,17 @@ test('an expired license is invalid but still reports its claimed tier', functio
   assert.strictEqual(v.tier, 'pro'); // claimed tier surfaced for messaging
 });
 
+test('a license with an expiry is not valid while the current time cannot be read', function () {
+  const k = freshKeys();
+  license.setPublicKey(k.pubB64);
+  const mint = (expiry) => license.makeLicense(k.privateKey, { tier: 'pro', expiry: expiry }, { now: NOW });
+  for (const now of [() => 'no time', () => '', () => undefined, () => Date.parse(NOW())]) {
+    const v = license.verify(mint('2030-01-01T00:00:00.000Z'), { now: now });
+    assert.deepStrictEqual([v.valid, v.reason, v.graceEndsAt], [false, 'bad-clock', null], String(now));
+    assert.strictEqual(license.verify(mint(null), { now: now }).valid, true, 'no expiry, so no time is needed');
+  }
+});
+
 test('a tampered payload fails the signature check', function () {
   const k = freshKeys();
   license.setPublicKey(k.pubB64);

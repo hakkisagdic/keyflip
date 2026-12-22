@@ -471,6 +471,8 @@ function formatLimitHitHeadline(hit, opts) {
 }
 
 export {
+  readTailUtf8,
+  desktopMatchesCli,
   LIVE_SINCE_FILE,
   MAX_TAIL_BYTES,
   liveSincePath,

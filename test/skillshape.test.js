@@ -31,6 +31,8 @@ const ALLOWED_REWRITTEN_OLD_PROSE = new Set([
   'bulk, Obsidian vault, or a `target` handoff bundle) need `confirm` (see the conversations',
   'section below); cross-machine: `keyflip_migrate_export`/',
   'switch, it will fail the same way (see "A saved capture is not a live login" above).',
+  '  (Claude Code/Desktop, Cursor, Kiro, Gemini CLI, Devin/Windsurf, opencode); `mcpreg surfaces` names',
+  '  each target, its path and why one is skipped. Codex (TOML), Continue (array shape) and Copilot',
 ]);
 
 const ALLOWED_REPLACEMENT_PROSE = new Set([
@@ -39,6 +41,11 @@ const ALLOWED_REPLACEMENT_PROSE = new Set([
   'bulk, Obsidian vault, or a `target` handoff bundle) need `confirm` (see',
   'references/conversations.md); cross-machine: `keyflip_migrate_export`/',
   'switch, it will fail the same way (see "A saved capture is not a live login" in references/status.md).',
+  // Codex takes part and a set starts one agent with a few servers (FAB-1904)
+  '  (Claude Code/Desktop, Cursor, Kiro, Gemini CLI, Devin/Windsurf, opencode, Codex); `mcpreg surfaces` names',
+  '  each target, its path and why one is skipped. Continue (array shape) and Copilot',
+  '  `mcpreg set <set> <server...>` names a set; `run --mcp <set>`, a runner job or `run-job --mcp <set>` starts',
+  '  one agent with only those servers.',
 ]);
 
 const ALLOWED_REF_HEADERS = new Set(['# Read state details', '# Switching details']);

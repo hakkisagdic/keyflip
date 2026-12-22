@@ -340,6 +340,8 @@ async function speedtest(ctx, name, opts) {
   let chosen = null,
     persisted = false;
   // opts.noPersist = rank only, never mutate meta.baseUrl (the read-only MCP diagnostic uses this).
+  // The measured time stays on the provider: `keyflip route explain --strategy composite|latency` ranks by it.
+  if (reachable.length && !opts.noPersist) meta.latencyMs = Math.max(0, reachable[0].ms);
   if (reachable.length && fastest !== meta.baseUrl && !opts.noPersist) {
     meta.baseUrl = fastest;
     writeJsonStable(metaPath(ctx, name), meta, 0o600);
@@ -350,6 +352,7 @@ async function speedtest(ctx, name, opts) {
     if (active && active.name === name) use(ctx, name);
   } else if (reachable.length) {
     chosen = fastest;
+    if (!opts.noPersist) writeJsonStable(metaPath(ctx, name), meta, 0o600);
   }
   return { results: results, chosen: chosen, fastest: fastest, persisted: persisted };
 }

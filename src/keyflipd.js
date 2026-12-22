@@ -10,6 +10,7 @@
 //   limit-watch  periodic  `keyflip limit watch` every minute: run-to-limit (FAB-2122), swaps the live CLI login at a real limit
 //   claude-usage periodic  `keyflip quota sources` every daemon.claudeUsageMinutes (5): every real Claude account
 //                          read through the ladder, source and age kept; owner steps for dead logins
+//   compute      periodic  `keyflip pools sample` every minute (macOS only): this Mac's GPU load and idle streaks
 //   usage        periodic  `keyflip quota --all --live --json` every daemon.usageMinutes: every provider's
 //                          usage, CodexBar's CLI included when installed (the panel reads its cache)
 //   conv-index   periodic  `keyflip conv index …` every daemon.convMinutes (only when it was scheduled)
@@ -118,6 +119,17 @@ const PARTS = {
     does: 'run-to-limit: when the live CLI login hits its real usage limit, swap it to the next account (only when pace.switchOnLimit is on)',
     args: ['limit', 'watch'],
   },
+  compute: {
+    kind: 'periodic',
+    legacy: [],
+    platform: 'darwin',
+    every: function () {
+      return 1;
+    },
+    timeoutMin: 2,
+    does: "samples this Mac's GPU load (ioreg, no sudo) and notes when the GPU or the Neural Engine has gone idle",
+    args: ['pools', 'sample'],
+  },
   'conv-index': {
     kind: 'periodic',
     legacy: ['com.keyflip.conv-index'],
@@ -222,7 +234,9 @@ function foldedReason(ctx, label) {
 
 /** The parts this daemon runs: daemon.parts, plus the optional ones `daemon start` folded in. */
 function partNames(ctx) {
-  const want = String(cfg(ctx, 'daemon.parts', 'refresh,refresh-due,runner,agent,usage,claude-usage,limit-watch'))
+  const want = String(
+    cfg(ctx, 'daemon.parts', 'refresh,refresh-due,runner,agent,usage,claude-usage,limit-watch,compute'),
+  )
     .split(',')
     .map(function (s) {
       return s.trim();
@@ -233,6 +247,8 @@ function partNames(ctx) {
     if (want.indexOf(p) === -1) want.push(p);
   });
   return want.filter(function (p, i, a) {
+    const only = PARTS[p] && PARTS[p].platform;
+    if (only && only !== (ctx.platform || process.platform)) return false;
     return PARTS[p] && a.indexOf(p) === i;
   });
 }
@@ -658,7 +674,7 @@ async function paceData(ctx, deps) {
 async function usageData(ctx, deps) {
   deps = deps || {};
   if (deps.panel) return deps.panel(ctx);
-  return (await import('./usagepanel.js')).collect(ctx, { live: false });
+  return (await import('./usagepanel.js')).collect(ctx, { live: false, poolsMemoMs: 60000 });
 }
 
 /** Everything the UI shows, from local caches only (no network, no Keychain). Never throws. */

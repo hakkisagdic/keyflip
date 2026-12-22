@@ -45,7 +45,6 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     'refresh-metrics.json',
     'refresh-state.json',
     'expired-captures.json',
-    'backups/',
     'skill-backups/',
     'login-health.json',
     'login-notices.json',
@@ -53,6 +52,8 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     // a user ever pasted, so it must not enter the versioned repo that `keyflip migrate`/`backup`
     // carry between machines. Reversible either way — `keyflip sessions unarchive` reads the files.
     'archive/',
+    // minute samples of this machine's GPU and Neural Engine (src/compute.js)
+    'compute/',
     '# transient runtime junk',
     '.lock',
     '.lock-*',
@@ -104,7 +105,9 @@ function dirExists(ctx) {
 
 function git(ctx, args, input) {
   try {
-    return run('git', ['-C', ctx.configDir].concat(args), input, { timeoutMs: Number(process.env.KEYFLIP_VCS_GIT_TIMEOUT_MS) || 20000 });
+    return run('git', ['-C', ctx.configDir].concat(args), input, {
+      timeoutMs: Number(process.env.KEYFLIP_VCS_GIT_TIMEOUT_MS) || 20000,
+    });
   } catch (e) {
     return { code: 1, stdout: '', stderr: String(e && e.message) };
   }

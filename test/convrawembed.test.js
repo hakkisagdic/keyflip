@@ -10,7 +10,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { makeCtx } from './helpers.js';
+import { makeCtx, slow } from './helpers.js';
 import * as convindex from '../src/convindex.js';
 import * as config from '../src/config.js';
 
@@ -355,6 +355,7 @@ test('K8: a pause flag stops the run before its next request; --resume continues
 });
 
 test('a pause during a duty sleep ends the sleep early and sends nothing more', async function () {
+  const factor = slow();
   const ctx = ctxFor();
   await ready(ctx);
   const c = {};
@@ -363,13 +364,13 @@ test('a pause during a duty sleep ends the sleep early and sends nothing more', 
     duty: 1, // 99 x the work time asleep after each batch
     embedBatch: 2,
     post: stub(c, async () => {
-      await new Promise((res) => setTimeout(res, 30)); // ~3 s of duty sleep follows
+      await new Promise((res) => setTimeout(res, 30 * factor)); // ~3 s * factor of duty sleep follows
       setTimeout(() => convindex.rawEmbedPause(ctx, true), 200);
     }),
   });
   assert.strictEqual(c.calls, 1);
   assert.strictEqual(r.stopped && r.stopped.reason, 'paused');
-  assert.ok(Date.now() - t0 < 2500, 'the sleep was cut short: ' + (Date.now() - t0) + ' ms');
+  assert.ok(Date.now() - t0 < 2500 * factor, 'the sleep was cut short: ' + (Date.now() - t0) + ' ms');
 });
 
 test('vectors past the committed count (a killed run) are cut before new ones are appended', async function () {

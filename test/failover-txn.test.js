@@ -832,9 +832,10 @@ test('T12: failover run spawns claude with token only in env (assert argv has no
   assert.strictEqual(syncCalls.length, 1);
   assert.strictEqual(syncCalls[0].cmd, '/fake/bin/claude');
   assert.deepStrictEqual(syncCalls[0].args, [
-    '--strict-mcp-config',
+    // This order: --mcp-config takes several values and would read a prompt that follows it as another file.
     '--mcp-config',
     mcpConfigFile,
+    '--strict-mcp-config',
     '-p',
     'hello',
     '--max-turns',

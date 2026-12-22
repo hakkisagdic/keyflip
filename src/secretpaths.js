@@ -5,6 +5,7 @@
 // (and into metadata backups): `app/` was git-ignored in neither place, and
 // `pre-sync-backups/` (raw tokens) was skipped by backup.js but not by vcs. ADD A NEW
 // SECRET FILE OR DIR HERE — nowhere else — and every consumer picks it up.
+import path from 'path';
 
 // Directories (relative to configDir) that hold secrets or per-account secret snapshots.
 // NEVER git-versioned, NEVER copied into a metadata backup.
@@ -13,6 +14,7 @@ const SECRET_DIRS = [
   'browser-sessions', // captured browser cookie DBs (*.sql)
   'app', // desktop-app oauth token cache (app/<name>.json) + cookies (app/<name>.cookies)
   'pre-sync-backups', // pre-overwrite snapshots that contain raw OAuth access/refresh tokens
+  'backups', // copies made before a switch or sign-out: desktop config + cookies, Codex auth.json, settings
   'capture-backups', // dated copies of saved logins (capturekeep.js): CLI credentials, app + browser cookies
   // Third-party tool captures (surfaces/<tool>/<account>/auth.json, extension leveldb, …).
   // Their basenames look innocent (auth.json, CURRENT, 000003.log), so the DIR has to be the
@@ -28,12 +30,17 @@ const SECRET_DIRS = [
   // The conversation image store (`<configDir>/images/<sha256>.<ext>`, FAB-2914 D1): screenshots
   // copied out of transcripts. Same boundary as the index — 0700/0600, never versioned, backed up or synced.
   'images',
+  // The proxy's answer cache (`proxy.cache`, src/proxycache.js): model answers, so conversation text.
+  'cache',
   // Downloaded local ML models and runtime (`keyflip conv profanity-model install`): large
   // binary weights/node_modules kept under configDir, never versioned, backed up or synced.
   'models',
   // Remote MCP login (`keyflip mcp --http`): the password hash, static bearer-token hashes, OAuth
   // clients and issued token hashes. Hashes only, but still the server's credentials.
   'mcp-remote',
+  // One MCP config file per agent run started with `--mcp <set>` (mcprun.js), deleted when the run ends:
+  // the servers' env values and headers in plain text.
+  'mcp-run',
 ];
 // Secret-shaped files, by extension (no leading dot).
 // `pre-scrub` is the reversible-copy suffix `memory audit --apply` leaves behind: a redacted keepsake
@@ -42,12 +49,23 @@ const SECRET_DIRS = [
 const SECRET_FILE_EXTS = ['cred', 'cookies', 'key', 'token', 'pem', 'sql', 'pre-scrub'];
 // Secret-shaped files, by exact basename. `auth.json` is the credential file of Codex/OpenAI and
 // opencode (surface.js already declares it `secret: true`), so it must never be versioned either.
-const SECRET_FILE_NAMES = ['.credentials.json', 'mcp-registry.json', 'auth.json'];
+// `virtual-keys.json` holds hashes only, but it is what the proxy checks keys against (like `mcp-remote`).
+const SECRET_FILE_NAMES = ['.credentials.json', 'mcp-registry.json', 'auth.json', 'virtual-keys.json'];
 
-// A basename is secret if it carries a secret extension, matches a secret name, or is a
-// legacy/stray `<something>credentials.json`.
+// The desktop app's dated copies in backups/ (appauth.js): `cookies-<ISO stamp>[.n]`, `config-<ISO stamp>[.n].json`.
+const DESKTOP_BACKUP = /^(?:cookies|config)-\d{4}-\d{2}-\d{2}t[\d-]+z(?:\.\d+)?(?:\.json)?$/;
+
+// A basename is secret if it carries a secret extension, matches a secret name, is a legacy/stray
+// `<something>credentials.json` or a desktop backup. A path relative to configDir is also secret when
+// it lies in a secret directory; in a path that starts elsewhere (absolute, or with `..`) any part counts.
+// `.`, `..`, the kind of slash and upper case make no difference.
 function isSecretFile(name) {
-  const lower = String(name).toLowerCase();
+  const full = path.posix.normalize(String(name).replace(/\\/g, '/')).toLowerCase();
+  const parts = full.split('/');
+  const isDir = (part) => SECRET_DIRS.indexOf(part) !== -1;
+  if (/^(?:\/|\.\.\/|[a-z]:)/.test(full) ? parts.some(isDir) : parts.length > 1 && isDir(parts[0])) return true;
+  const lower = parts[parts.length - 1];
+  if (DESKTOP_BACKUP.test(lower)) return true;
   const ext = lower.indexOf('.') === -1 ? '' : lower.slice(lower.lastIndexOf('.') + 1);
   if (SECRET_FILE_EXTS.indexOf(ext) !== -1) return true;
   if (SECRET_FILE_NAMES.indexOf(lower) !== -1) return true;

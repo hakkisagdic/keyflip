@@ -54,6 +54,7 @@ const DENYLIST = Object.freeze({
   keyflip_checkpoint_list: 'reads the git state and checkpoints of any directory named by the caller',
   keyflip_checkpoint_latest: 'reads the git state and latest checkpoint of any directory named by the caller',
   keyflip_ctxsync_status: 'reads the context-sync policy of any directory named by the caller',
+  keyflip_conv_why: 'reads the git history of any directory named by the caller',
   keyflip_handoff: 'reads .keyflip/ of any directory named by the caller and returns it as one prompt',
 });
 

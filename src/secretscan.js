@@ -739,6 +739,49 @@ function pemCutSpans(text) {
   return spans;
 }
 
+// A line of a settings file whose value is masked, whole or from some character on: `key: [REDACTED:secret]`.
+const PEM_MASKED_SETTING_RE = new RegExp(
+  '^(?:[#*>|+ \\t-]|//)*[^\\s:]{1,200}:[ \\t]*(?:' +
+    PEM_QUOTE +
+    ')?' +
+    PEM_B64 +
+    '*A' +
+    PEM_B64 +
+    '*={0,2}' +
+    PEM_SUFFIX,
+);
+
+/**
+ * Read a line that holds a mask marker as hasBase64BodyRun needs it. The mask can be the body itself, or an API key in
+ * the file name that `grep` writes before it: then the body is still readable behind the marker.
+ * @param {string} seg - The line.
+ * @param {{ file: string }} seen - See pemPrefixEnd.
+ * @returns {{ whole: boolean, real: boolean, lines: number, leads: boolean }} `whole`: nothing but a body piece and what
+ *   stands before it; `real`: a part of the body is readable; `lines`: how many body lines it counts for; `leads`: the
+ *   body starts with a marker.
+ */
+function pemMaskedLine(seg, seen) {
+  // Read with a letter in the marker's place, and as a field of an object when it is written so (`"key": "`).
+  const parts = seg.split(SECRET_MARKER);
+  const line = parts.join('A');
+  const field = { file: seen.file, keyed: true };
+  const at = pemPrefixEnd(line, field);
+  let mark = -1; // the first marker's letter at or after the place where the body starts
+  for (let i = 0, pos = 0; i < parts.length - 1 && mark < at; i++) {
+    pos += parts[i].length;
+    mark = pos++;
+  }
+  const c = pemClassify(line, field);
+  const full = (c && c.full) || 0;
+  return {
+    whole: c !== null || PEM_MASKED_SETTING_RE.test(line),
+    // A mask can also take the file name, the line number and the start of the body with it.
+    real: (mark < at && full > 0) || pemHoldsBody(parts[parts.length - 1], 16),
+    lines: Math.max(1, mark < at ? full : 0),
+    leads: mark === at,
+  };
+}
+
 /**
  * True when the text holds a run of 3 or more consecutive base64 body lines of 56 to 76 characters, in any of the
  * separator forms above: the middle of a key whose BEGIN and END are both in other chunks.
@@ -757,14 +800,11 @@ function hasBase64BodyRun(text) {
     // A body line can be masked already, as the value of a word at the end of the line before it (`...key` and `> `). It
     // counts, or the lines around it would pass as two short runs.
     if (seg.includes(SECRET_MARKER)) {
-      // Read with a letter in the marker's place, and as a field of an object when it is written so (`"key": "`).
-      const line = seg.split(SECRET_MARKER).join('A');
-      const field = { file: seen.file, keyed: true };
-      if (real && run >= 2 && seg.startsWith(SECRET_MARKER, pemPrefixEnd(line, field))) return true;
-      const whole = pemClassify(line, field) !== null;
-      if (whole || seg.endsWith(SECRET_MARKER)) {
-        run = whole ? run + 1 : 1;
-        real = whole && real;
+      const m = pemMaskedLine(seg, seen);
+      if (real && run >= 2 && m.leads) return true;
+      if (m.whole || seg.endsWith(SECRET_MARKER)) {
+        run = m.whole ? run + m.lines : 1;
+        real = m.whole && (real || m.real);
         if (real && run >= 3) return true;
         continue;
       }
@@ -824,7 +864,78 @@ function patternSpans(p, s) {
   return out;
 }
 
-// Known secret SHAPES. Each entry is { label, re }, consumed as new RegExp(re.source, 'g').
+// The two rules below have a regex that is right but tries every start of a run again to its end, so 100 KB of `eyJeyJ...`
+// or `;--user=;--user=...` took seconds (FAB-4806). Their span finders return the same matches in one pass: when a run
+// fails, every later start in it fails for the same reason, so the search goes on after the run.
+const JWT_RE = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/;
+const JWT_HEAD_RE = /[A-Za-z0-9_-]+/y;
+const JWT_REST_RE = /\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/y;
+
+/**
+ * The matches of JWT_RE, in linear time.
+ * @param {string} s - The text.
+ * @returns {{ start: number, end: number }[]}
+ */
+function jwtSpans(s) {
+  const out = [];
+  let at = s.indexOf('eyJ');
+  while (at >= 0) {
+    const head = matchAt(JWT_HEAD_RE, s, at);
+    const headEnd = at + (head ? head[0].length : 3);
+    const rest = headEnd - at >= 11 ? matchAt(JWT_REST_RE, s, headEnd) : null;
+    const end = rest ? headEnd + rest[0].length : headEnd;
+    if (rest) out.push({ start: at, end: end });
+    at = s.indexOf('eyJ', end);
+  }
+  return out;
+}
+
+const CURL_USER_START = '(?<=(?:^|[\\s;|&(])(?:-u[ \\t]{1,8}|--user(?:=|[ \\t]{1,8}))[\'"]?)(?![$<[«])';
+const CURL_USER_RE = new RegExp(CURL_USER_START + '[^\\s\'":]+:[^\\s\'"]+');
+const CURL_USER_NAME_RE = /[^\s'":]+/y;
+const CURL_USER_PASS_RE = /:[^\s'"]+/y;
+
+/**
+ * True when `user:pass` after `-u` or `--user` is a credential and not a URL, a port pair, a path or a placeholder.
+ * @param {string} match - The matched text.
+ * @returns {boolean}
+ */
+function isCurlUser(match) {
+  if (/^https?:\/\//i.test(match)) return false;
+  const idx = match.indexOf(':');
+  if (idx <= 0 || idx === match.length - 1) return false;
+  const user = match.slice(0, idx);
+  const pass = match.slice(idx + 1);
+  if (/^\d+$/.test(user) && /^\d+$/.test(pass)) return false;
+  if (user.includes('/')) return false;
+  if (pass.includes('$')) return false;
+  if (isEnvRefOrEmpty(pass) || isEnvRefOrEmpty(match)) return false;
+  return true;
+}
+
+/**
+ * The matches of CURL_USER_RE that isCurlUser accepts, in linear time.
+ * @param {string} s - The text.
+ * @returns {{ start: number, end: number }[]}
+ */
+function curlUserSpans(s) {
+  const out = [];
+  if (!s.includes('-u')) return out;
+  const re = new RegExp(CURL_USER_START + '[^\\s\'":]', 'g');
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const name = matchAt(CURL_USER_NAME_RE, s, m.index);
+    const nameEnd = m.index + (name ? name[0].length : 1);
+    const pass = matchAt(CURL_USER_PASS_RE, s, nameEnd);
+    const end = pass ? nameEnd + pass[0].length : nameEnd;
+    if (pass && isCurlUser(s.slice(m.index, end))) out.push({ start: m.index, end: end });
+    re.lastIndex = end;
+  }
+  return out;
+}
+
+// Known secret SHAPES. Each entry is { label, re }, consumed as new RegExp(re.source, 'g'); with `spans`, that finder is
+// used instead of the regex.
 // `label` exists so a REPORT can name the KIND of secret without ever quoting its value.
 /** @type {SecretPattern[]} */
 const SECRET_PATTERNS = [
@@ -879,22 +990,12 @@ const SECRET_PATTERNS = [
     label: 'cloudflare-origin-ca-key',
     re: /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))v1\.0-[0-9a-fA-F]{24,}-[0-9a-fA-F]{100,}[A-Za-z0-9_-]*/,
   }, // Cloudflare Origin CA key
-  { label: 'jwt', re: /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/ }, // JWT (header.payload.sig)
+  { label: 'jwt', re: JWT_RE, spans: jwtSpans }, // JWT (header.payload.sig)
   {
     label: 'curl-auth-user',
-    re: /(?<=(?:^|[\s;|&(])(?:-u[ \t]{1,8}|--user(?:=|[ \t]{1,8}))['"]?)(?![$<[«])[^\s'":]+:[^\s'"]+/,
-    validate: function (match) {
-      if (/^https?:\/\//i.test(match)) return false;
-      const idx = match.indexOf(':');
-      if (idx <= 0 || idx === match.length - 1) return false;
-      const user = match.slice(0, idx);
-      const pass = match.slice(idx + 1);
-      if (/^\d+$/.test(user) && /^\d+$/.test(pass)) return false;
-      if (user.includes('/')) return false;
-      if (pass.includes('$')) return false;
-      if (isEnvRefOrEmpty(pass) || isEnvRefOrEmpty(match)) return false;
-      return true;
-    },
+    re: CURL_USER_RE,
+    validate: isCurlUser,
+    spans: curlUserSpans,
   }, // curl -u / --user credentials
   {
     label: 'curl-auth-header',
@@ -930,6 +1031,18 @@ const SECRET_PATTERNS = [
   { label: 'long-hex-secret', re: /\b[0-9a-fA-F]{40,}\b/, proseSkip: true }, // long hex secret (sha/hmac/hex token)
 ];
 
+/**
+ * A run without the `.`, `_` and `-` at its end (the end of a sentence). Walks back from the end: `/[._-]+$/` tried every
+ * start of a long run of dots again to its end, so 100 KB of `.` before one letter took seconds.
+ * @param {string} run - The matched run.
+ * @returns {string}
+ */
+function trimSentenceEnd(run) {
+  let end = run.length;
+  while (end > 0 && '._-'.includes(run.charAt(end - 1))) end--;
+  return run.slice(0, end);
+}
+
 // FAB-4806: for embedding input only. It covers all of gitleaks' generic-api-key rule, because that text has to pass a
 // gitleaks scan with no finding: a bare `key`/`access`/`creds`, the separators `||`, `?=`, `>`, `,` and `:::=`, a newline,
 // quotes or JSON escapes before the value, and values from 10 characters. It also takes ordinary values (UUIDs, model
@@ -939,7 +1052,7 @@ const EMBED_ASSIGNED_SECRET = {
   label: 'generic-assigned-secret',
   re: /(?<=(?:access|auth|api|credential|creds|key|passw(?:or)?d|secret|token)[ \t\w.-]{0,20}[\\"'\s]{0,8}(?:=>|:{1,3}=|\|\||\?=|[=:>,])[\\`'"\s=]{0,8})[A-Za-z0-9_.=+/-]{10,}/i,
   validate: function (run) {
-    const match = run.replace(/[._-]+$/, ''); // the end of a sentence
+    const match = trimSentenceEnd(run);
     if (/^[A-Za-z_.-]+$/.test(match) || !/[A-Za-z]/.test(match)) return false; // letters only: gitleaks allows it too
     return Math.max(shannonEntropy(match), shannonEntropy(run)) >= 3.5;
   },
@@ -1187,7 +1300,7 @@ function redactLines(s, opts) {
   let count = 0;
   if (src.indexOf('PRIVATE KEY-----') !== -1) {
     // Private keys first: redacting `name: -----BEGIN ...` as a line would take the header away and leave its body.
-    const res = maskSecrets(src, { marker: marker, patterns: SECRET_PATTERNS.filter((p) => !!p.spans) });
+    const res = maskSecrets(src, { marker: marker, patterns: SECRET_PATTERNS.filter((p) => p.re === NEVER_MATCHES) });
     src = res.text;
     count = res.count;
   }

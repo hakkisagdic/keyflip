@@ -15,7 +15,8 @@ import * as secretscan from './secretscan.js';
 import * as secretpaths from './secretpaths.js';
 import * as fsutil from './fsutil.js';
 import * as _lockfile from './lockfile.js';
-import { pidAlive } from './pid.js';
+import * as _lockowner from './lockowner.js';
+import { readForgotten, withoutForgotten } from './convforget.js';
 
 const SCHEMA_VERSION = 1;
 const WRITES_DIR = 'writes';
@@ -28,7 +29,6 @@ const MAX_LINE_BYTES = 64 * 1024 * 1024;
 const READ_CHUNK_BYTES = 256 * 1024;
 const HEAD_HASH_BYTES = 4096;
 const LOCK_WAIT_MS = 5000;
-const LOCK_STALE_MS = 2 * 60 * 60 * 1000;
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash']);
 const SPECIAL_DEVICES = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/stdin', '/dev/tty']);
@@ -172,9 +172,7 @@ function withWriteLock(ctx, opts, fn) {
   fs.mkdirSync(dirOf(ctx), { recursive: true });
   let text = '';
   const isLive = function (cur) {
-    if (!cur.pid || !pidAlive(cur.pid)) return false;
-    const beat = Number(cur.updatedAt || cur.at || 0);
-    return !(beat > 0 && Date.now() - beat > LOCK_STALE_MS);
+    return !!cur.pid && _lockowner.ownerLive(cur.pid, Number(cur.updatedAt || cur.at || 0));
   };
   let acquired = false;
   for (;;) {
@@ -1577,6 +1575,16 @@ function compareEvents(a, b) {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
+// One line of an event file; null for a torn one.
+function parseEvent(line) {
+  try {
+    const ev = JSON.parse(line);
+    return ev && ev.id ? ev : null;
+  } catch {
+    return null;
+  }
+}
+
 function readEventFile(file) {
   let raw;
   try {
@@ -1586,13 +1594,8 @@ function readEventFile(file) {
   }
   const out = [];
   for (const line of raw.split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      const ev = JSON.parse(line);
-      if (ev && ev.id) out.push(ev);
-    } catch {
-      /* ignore torn line */
-    }
+    const ev = line.trim() ? parseEvent(line) : null;
+    if (ev) out.push(ev);
   }
   out.sort(compareEvents);
   return out;
@@ -1632,6 +1635,183 @@ function measureStore(ctx) {
   return { totalBytes: totalBytes, totalBlobs: totalBlobs };
 }
 
+// The paths.json row of one written file; `events` are in time order.
+function pathRow(targetPath, events) {
+  const dated = events.filter((e) => e.ts);
+  return {
+    key: keyOf(targetPath),
+    path: targetPath,
+    events: events.length,
+    firstTs: dated.length ? dated[0].ts : null,
+    lastTs: dated.length ? dated[dated.length - 1].ts : null,
+    secretFile: events.some((e) => e.secretFile === true),
+  };
+}
+
+// ---- forgetting a conversation (FAB-5058) ----------------------------------------------------
+//
+// `conv forget` takes the writes of a conversation out too. An event names its transcript (`source`). `who` is
+// { id, known, owns(source), others }: the id read off the path, the transcript that is forgotten (`known`: it can be
+// told) and the transcripts of every other index row, because two transcripts of one name share the id.
+
+// The conversation id of a transcript under ~/.claude/projects, as src/conversations.js gives it.
+function convIdOf(source) {
+  const m = /([^/\\]+)[/\\]subagents[/\\](?:.*[/\\])?([^/\\]+)\.jsonl$/.exec(source);
+  if (!m) return 'claude:local:' + path.basename(source, '.jsonl');
+  return 'claude:subagent:' + m[1] + ':' + (m[2].replace(/^agent-/i, '') || m[2]);
+}
+
+// 'own': a write of the forgotten transcript. 'maybe': of a transcript with the same id that no index row names and that
+// is not on disk: the place the forgotten one was moved from, or another conversation. A file on disk is another one.
+function relationOf(who, source) {
+  if (!source) return null;
+  if (who.owns(source)) return 'own';
+  if (convIdOf(source) !== who.id || who.others.has(path.resolve(source))) return null;
+  return fs.existsSync(source) ? null : 'maybe';
+}
+
+// The write itself, without where it was read: a transcript that was moved is read again at its new place.
+function writeOf(ev) {
+  return JSON.stringify(Object.assign({}, ev, { id: null, source: null }));
+}
+
+// The event files that hold writes of the conversation, each split in the lines that go and those that stay; and the
+// bodies no other event uses. An event file that cannot be read stops this: nothing may be called forgotten then.
+// `sources`: the transcripts that have no write left.
+function writesOf(ctx, who) {
+  const out = { files: [], events: 0, blobs: new Set(), sources: new Set() };
+  let names;
+  try {
+    names = fs.readdirSync(eventsDir(ctx)).filter((n) => n.endsWith('.jsonl'));
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return out;
+    throw e;
+  }
+  const hashesOf = (line) => line.match(/\b[0-9a-f]{64}\b/g) || [];
+  const relations = new Map();
+  const relation = function (source) {
+    if (!relations.has(source)) relations.set(source, relationOf(who, source));
+    return relations.get(source);
+  };
+  const read = function (name) {
+    const rows = [];
+    for (const line of fs.readFileSync(path.join(eventsDir(ctx), name), 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      let ev = null;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        /* a torn line stays */
+      }
+      rows.push({ line: line, ev: ev, rel: ev ? relation(ev.source) : null });
+    }
+    return rows;
+  };
+  // Nothing tells which transcript is meant (forgotten before keyflip kept that): the only one it can be, if it is one.
+  let only = null;
+  if (!who.known) {
+    for (const name of names) read(name);
+    const maybe = Array.from(relations.keys()).filter((source) => relations.get(source) === 'maybe');
+    if (maybe.length === 1) only = maybe[0];
+  }
+  const split = function (name) {
+    const rows = read(name);
+    const own = new Set();
+    for (const r of rows) if (r.rel === 'own') own.add(writeOf(r.ev));
+    const f = { file: path.join(eventsDir(ctx), name), gone: [], kept: [], from: new Set(), stays: new Set() };
+    for (const r of rows) {
+      const goes =
+        r.rel === 'own' || (r.rel === 'maybe' && (r.ev.source === only || (own.size > 0 && own.has(writeOf(r.ev)))));
+      (goes ? f.gone : f.kept).push(r.line);
+      if (r.ev) (goes ? f.from : f.stays).add(r.ev.source);
+    }
+    return f;
+  };
+  const stays = new Set();
+  for (const name of names) {
+    const f = split(name);
+    f.stays.forEach((source) => stays.add(source));
+    if (!f.gone.length) continue;
+    f.from.forEach((source) => out.sources.add(source));
+    out.files.push(f);
+    out.events += f.gone.length;
+    for (const line of f.gone) for (const h of hashesOf(line)) out.blobs.add(h);
+  }
+  stays.forEach((source) => out.sources.delete(source));
+  // A second pass, so the lines of a large store are never all in memory.
+  if (out.blobs.size) {
+    for (const name of names) for (const line of split(name).kept) for (const h of hashesOf(line)) out.blobs.delete(h);
+  }
+  return out;
+}
+
+// How many recorded writes, to how many files, a forget of the conversation takes away.
+function countWrites(ctx, who) {
+  const w = writesOf(ctx, who);
+  return { events: w.events, paths: w.files.length };
+}
+
+// Copies what purgeWrites() will take away into `dest`, which goes to the Trash.
+function copyWrites(ctx, who, dest) {
+  const w = writesOf(ctx, who);
+  for (const f of w.files) {
+    fsutil.atomicWrite(path.join(dest, 'events', path.basename(f.file)), f.gone.join('\n') + '\n', 0o600);
+  }
+  for (const h of w.blobs) {
+    const text = readBlob(ctx, h);
+    if (text !== null) fsutil.atomicWrite(path.join(dest, 'blobs', h.slice(0, 2), h), text, 0o600);
+  }
+}
+
+// Takes the writes of the conversation out of the store, for a caller that holds writes.lock. The event lines go last:
+// they say what is left to do, so a run that stops anywhere is finished by the next one.
+function purgeWrites(ctx, who) {
+  const w = writesOf(ctx, who);
+  for (const h of w.blobs) fs.rmSync(blobPath(ctx, h), { force: true });
+  const pathsDoc = readJsonSafe(pathsFile(ctx));
+  if (w.files.length && pathsDoc && pathsDoc.paths) {
+    for (const f of w.files) {
+      const target = JSON.parse(f.gone[0]).path;
+      const events = f.kept.map(parseEvent).filter(Boolean).sort(compareEvents);
+      if (events.length) pathsDoc.paths[target] = pathRow(target, events);
+      else delete pathsDoc.paths[target];
+    }
+    fsutil.writeJsonStable(pathsFile(ctx), pathsDoc, 0o600);
+  }
+  const state = readJsonSafe(statePath(ctx));
+  if (state && state.sources) {
+    const mine = Object.keys(state.sources).filter((source) => who.owns(source) || w.sources.has(source));
+    if (mine.length || w.files.length) {
+      for (const source of mine) delete state.sources[source];
+      const rows = listPaths(ctx);
+      state.stats = Object.assign({}, state.stats, {
+        sources: Object.keys(state.sources).length,
+        paths: rows.length,
+        events: rows.reduce((n, r) => n + (r.events || 0), 0),
+      });
+      fsutil.atomicWrite(statePath(ctx), JSON.stringify(state, null, 2) + '\n', 0o600);
+    }
+  }
+  for (const f of w.files) {
+    if (f.kept.length) fsutil.atomicWrite(f.file, f.kept.join('\n') + '\n', 0o600);
+    else fs.rmSync(f.file, { force: true });
+  }
+}
+
+// The transcripts whose writes are recorded: all but those of forgotten conversations.
+function recordedSources(ctx, sources) {
+  const indexDir = path.dirname(dirOf(ctx));
+  const keys = readForgotten(ctx, indexDir);
+  if (!keys.size) return sources;
+  return withoutForgotten(
+    ctx,
+    keys,
+    sources,
+    (src) => convIdOf(src.path),
+    readJsonSafe(path.join(indexDir, 'meta.json')),
+  );
+}
+
 // ---- build ---------------------------------------------------------------------------------
 
 function build(ctx, opts) {
@@ -1648,7 +1828,7 @@ function build(ctx, opts) {
     const pathsMap =
       pathsDoc && pathsDoc.paths && typeof pathsDoc.paths === 'object' ? pathsDoc.paths : Object.create(null);
 
-    const sources = discoverSources(ctx, excludes);
+    const sources = recordedSources(ctx, discoverSources(ctx, excludes));
     const nextSources = Object.create(null);
     const pendingByPath = new Map();
     const blobsWritten = new Set();
@@ -1772,22 +1952,7 @@ function build(ctx, opts) {
         fsutil.atomicWrite(destFile, body, 0o600);
         eventsAdded += addedHere;
 
-        const firstTs = merged.find((e) => e.ts)?.ts || null;
-        let lastTs = null;
-        for (let i = merged.length - 1; i >= 0; i--) {
-          if (merged[i].ts) {
-            lastTs = merged[i].ts;
-            break;
-          }
-        }
-        pathsMap[targetPath] = {
-          key: keyOf(targetPath),
-          path: targetPath,
-          events: merged.length,
-          firstTs: firstTs,
-          lastTs: lastTs,
-          secretFile: merged.some((e) => e.secretFile === true),
-        };
+        pathsMap[targetPath] = pathRow(targetPath, merged);
         pathsDirty = true;
       }
     }
@@ -1978,6 +2143,9 @@ export {
   extractLine,
   build,
   withWriteLock as _withWriteLock,
+  countWrites,
+  copyWrites,
+  purgeWrites,
   listPaths,
   resolveTargetKey,
   readEvents,

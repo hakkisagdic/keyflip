@@ -23,6 +23,8 @@ const KINDS = [
   'job.wait',
   'job.exit',
   'job.class',
+  'job.light',
+  'job.unlight',
   'job.stop',
   'job.critical.enter',
   'job.critical.leave',
@@ -31,6 +33,7 @@ const KINDS = [
   'job.orphan-active',
   'job.orphan-busy',
   'runner.flag',
+  'runner.slow',
   'run.priority',
   'switch.request',
   'switch.wait',
@@ -55,11 +58,14 @@ const KINDS = [
   'daemon.part',
   'agent.summary',
   'proxy.park',
+  'proxy.guard',
   'mcp.staleDelegate',
   'ane.fallback',
   'pool.parked',
   'pool.reset',
+  'pool.switch',
   'pool.burn-risk',
+  'compute.idle',
 ];
 const FIELDS = ['ts', 'kind', 'tool', 'account', 'surface', 'owner', 'job_id', 'pid', 'result', 'reason'];
 const KEEP_MONTHS = 12;

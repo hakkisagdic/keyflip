@@ -118,7 +118,7 @@ const CATALOG = [
     name: 'kiro',
     group: 'accounts',
     safe: false,
-    usage: 'keyflip kiro [status|list|capture [name]|switch <name|n>|usage|import <slug>|remove <name>]',
+    usage: 'keyflip kiro [status|list|capture [name]|switch <name|n>|check|usage|import <slug>|remove <name>]',
     desc: 'Kiro CLI (Keychain) + IDE (~/.aws/sso/cache) sessions: capture both, switch with --dry-run, read IDE usage.',
   },
   {
@@ -250,7 +250,7 @@ const CATALOG = [
     group: 'providers',
     safe: false,
     usage:
-      'keyflip provider catalog | add <id|name> [--base-url <url>] [--from <id>] [--key-file <f|->] | fork <src> <new> [--no-key] | list | models <id|name> | off',
+      'keyflip provider catalog | add <id|name> [--base-url <url>] [--compat anthropic|openai] [--from <id>] [--key-file <f|->] | fork <src> <new> [--no-key] | list | models <id|name> | off',
     desc: 'Manage 3rd-party endpoints (relay/gateway/Bedrock/OpenRouter); a catalog preset needs only a key.',
   },
   {
@@ -555,7 +555,7 @@ const CATALOG = [
     name: 'run-job',
     group: 'orchestration',
     safe: false,
-    usage: 'keyflip run-job "<prompt>" [--group g] [--strategy best]',
+    usage: 'keyflip run-job "<prompt>" [--group g] [--strategy best] [--mcp <set>]',
     desc: 'Run a prompt headless on the best-headroom account (isolated).',
   },
   {
@@ -577,7 +577,7 @@ const CATALOG = [
     name: 'route',
     group: 'orchestration',
     safe: true,
-    usage: 'keyflip route <list|set <model> <provider>|clear|arbitrage on|off>',
+    usage: 'keyflip route <list|explain <model>|set <model> <provider>|clear|arbitrage on|off>',
     desc: 'Model routing/arbitrage across providers.',
   },
   {
@@ -585,7 +585,7 @@ const CATALOG = [
     group: 'orchestration',
     safe: true,
     usage: 'keyflip cache <status|purge>',
-    desc: 'Response cache: show status or purge.',
+    desc: 'Response cache of the proxy (`proxy.cache`): status with what it saved in USD/TRY, or purge.',
   },
   {
     name: 'proxy',
@@ -629,7 +629,7 @@ const CATALOG = [
     group: 'orchestration',
     safe: false,
     usage:
-      'keyflip run <name> [-- args]  ·  keyflip run --owner <tool>:<name> [--critical-lock P] [--critical] [--cwd D] [--log F] [--label L] -- <cmd...>  ·  keyflip run --account auto|<name> [--model M] -- claude -p "…"  ·  keyflip run list|status|logs|wait|stop|critical|orphans-at-risk|install|service',
+      'keyflip run <name> [--mcp <set>] [-- args]  ·  keyflip run --owner <tool>:<name> [--critical-lock P] [--critical] [--cwd D] [--log F] [--label L] -- <cmd...>  ·  keyflip run --account auto|<name> [--model M] -- claude -p "…"  ·  keyflip run list|status|logs|wait|stop|critical|orphans-at-risk|install|service',
     desc: 'Parallel session: run Claude as that account in this terminal only. With --owner: run a long job under the keyflip runner (launchd dev.keyflip.runner), outside every agent app, so it survives the app quitting for a switch — for any tool (claude, kiro, agy, qoder, cursor, codex, script…).',
   },
   {
@@ -637,7 +637,7 @@ const CATALOG = [
     group: 'orchestration',
     safe: true,
     usage:
-      'keyflip pools [--fresh] [--json] | parked [--json] | park <key> (--until <iso>|--detect) [--reason <text>] --by <who> | unpark <key> --by <who> | history [--weeks N] | watch | record <tool> <account> <pool> --used N',
+      'keyflip pools [--fresh] [--json] | pick <source> [--json] | parked [--json] | park <key> (--until <iso>|--detect) [--reason <text>] --by <who> | unpark <key> --by <who> | history [--weeks N] | watch | record <tool> <account> <pool> --used N',
     desc: 'Every quota pool on the machine in one reading (including GitHub Copilot monthly premium requests and parked pools), used first; park/unpark exhausted pools until reset; history shows burned-unused quota.',
   },
   {
@@ -724,8 +724,8 @@ const CATALOG = [
     name: 'budget',
     group: 'cost',
     safe: true,
-    usage: 'keyflip budget [status|set <acct> --5h N --7d N|clear <acct>]',
-    desc: 'Usage ceilings with breach/near-breach alerts.',
+    usage: 'keyflip budget [status|set <acct> --5h N --7d N|clear <acct>|key <list|create|revoke|boost> …]',
+    desc: 'Usage ceilings with breach/near-breach alerts; virtual proxy keys with a spend cap (USD/TRY), a request limit and a temporary boost.',
   },
   {
     name: 'llm',
@@ -800,7 +800,7 @@ const CATALOG = [
     name: 'mcpreg',
     group: 'config',
     safe: true,
-    usage: 'keyflip mcpreg [add|list|surfaces|enable|disable|import]',
+    usage: 'keyflip mcpreg [add|list|surfaces|enable|disable|import|set]',
     desc: 'Manage MCP servers once, project into every agent keyflip can write.',
   },
   {

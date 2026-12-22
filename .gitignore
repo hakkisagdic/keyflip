@@ -45,5 +45,6 @@ agent-mail/*.md
 # the Claude Code plugin ships its MCP server entry (no secret in it)
 !plugin/keyflip/.mcp.json
 
-# Python
+# python
 __pycache__/
+*.pyc

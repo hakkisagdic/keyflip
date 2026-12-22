@@ -335,7 +335,11 @@ function readSourceInput(file, opts, warningsOut) {
     throw new Error('source is larger than ' + Math.round(MAX_STREAM_BYTES / 1048576) + ' MB');
   const maxLineChars = opts && opts.maxLineChars > 0 ? opts.maxLineChars : MAX_LINE_CHARS;
   const endByte =
-    !_gzlines.isGz(file) && opts && typeof opts.endByte === 'number' && Number.isFinite(opts.endByte) && opts.endByte >= 0
+    !_gzlines.isGz(file) &&
+    opts &&
+    typeof opts.endByte === 'number' &&
+    Number.isFinite(opts.endByte) &&
+    opts.endByte >= 0
       ? Math.floor(opts.endByte)
       : undefined;
   return function (onLine) {
@@ -507,6 +511,18 @@ function parseTranscriptWithCap(text, opts) {
 
 // ---- Claude Code / Qoder-style message-event JSONL ---------------------------------------
 
+const CLAUDE_KINDS = new Set(['claude-local', 'claude-archive', 'claude-subagent', 'qoder-subagent']);
+
+function claudeId(src) {
+  return (src.surface === 'subagent' ? (src.app || 'claude') + ':subagent:' : 'claude:local:') + src.idHint;
+}
+
+// The id a source will get, known without reading it, or null where only the parser knows (Codex, Kiro and others
+// take the id from the file's own text).
+function idBeforeRead(src) {
+  return src && CLAUDE_KINDS.has(src.kind) && src.idHint ? claudeId(src) : null;
+}
+
 function parseClaudeLocal(text, src, opts) {
   const isSubagent = src.surface === 'subagent';
   const app = (isSubagent && src.app) || 'claude';
@@ -537,7 +553,7 @@ function parseClaudeLocal(text, src, opts) {
     }
   }
   const conv = makeConv({
-    id: (isSubagent ? app + ':subagent:' : 'claude:local:') + src.idHint,
+    id: claudeId(src),
     app: app,
     surface: isSubagent ? 'subagent' : 'cli',
     parentId: isSubagent ? src.parentId || null : null,
@@ -1989,13 +2005,7 @@ function load(ctx, src, opts) {
         : opts;
   const input = canStream ? readSourceInput(src.path, streamOpts, warnings) : readText(src.path);
   let conv;
-  if (
-    src.kind === 'claude-local' ||
-    src.kind === 'claude-archive' ||
-    src.kind === 'claude-subagent' ||
-    src.kind === 'qoder-subagent'
-  )
-    conv = parseClaudeLocal(input, src, opts);
+  if (CLAUDE_KINDS.has(src.kind)) conv = parseClaudeLocal(input, src, opts);
   else if (src.kind === 'codex-rollout')
     conv = parseCodexRollout(input, src, Object.assign({}, opts, { titles: opts.titles || codexTitles(ctx) }));
   else if (src.kind === 'kiro-cli') conv = parseKiroCli(input, src, opts);
@@ -2141,6 +2151,7 @@ export {
   MAX_MESSAGE_CHARS,
   PER_APP_BUDGET,
   sourceKey,
+  idBeforeRead,
   discover,
   load,
   loadPath,

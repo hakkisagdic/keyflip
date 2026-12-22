@@ -63,21 +63,25 @@ function defaultDetect(ctx) {
   const org = _appauth.detectActiveOrg(ctx);
   if (!org) return null;
   const profile = _sessionage.profileForOrg(ctx.configDir, org);
-  return { org: org, profile: profile || null };
+  return { org: org, profile: profile || null, source: 'allowlist', fallback: true };
 }
 
 function normalizeDetect(raw, ctx, profileForOrgFn) {
-  if (!raw) return { org: null, profile: null };
+  if (!raw) return { org: null, profile: null, source: null, fallback: false };
   if (typeof raw === 'string') {
-    return { org: null, profile: raw };
+    return { org: null, profile: raw, source: 'live', fallback: false };
   }
   const org = raw.org || null;
   let profile = raw.profile || null;
-  if (!profile && org && ctx && ctx.configDir) {
+  // exact: whose login it is was read from the login, so the organization is not asked again (it can have several).
+  const exact = raw.exact === true;
+  if (!profile && !exact && org && ctx && ctx.configDir) {
     const mapped = (profileForOrgFn || _sessionage.profileForOrg)(ctx.configDir, org);
     profile = mapped || null;
   }
-  return { org: org, profile: profile };
+  const fallback = raw.fallback === true || raw.source === 'allowlist';
+  const source = typeof raw.source === 'string' && raw.source ? raw.source : fallback ? 'allowlist' : 'live';
+  return { org: org, profile: profile, source: source, fallback: fallback, exact: exact };
 }
 
 function stepDone(rec, name) {
@@ -348,8 +352,14 @@ async function runTick(ctx, opts) {
     if (!hasProfile(ctx, rec.target)) {
       return closeFlow('apply-failed', 'no saved desktop login for ' + rec.target);
     }
-    const pre = normalizeDetect(await detectRaw(ctx), ctx, opts.profileForOrg);
-    if (pre.profile && pre.profile === rec.target) {
+    let rawPre = null;
+    try {
+      rawPre = await detectRaw(ctx);
+    } catch {
+      rawPre = null;
+    }
+    const pre = normalizeDetect(rawPre, ctx, opts.profileForOrg);
+    if (!pre.fallback && pre.profile && pre.profile === rec.target) {
       return closeFlow('completed', 'already on ' + rec.target);
     }
     let sessList;
@@ -378,8 +388,8 @@ async function runTick(ctx, opts) {
       status: 'done',
       nextStep: 'notice',
       nowMs: now(),
-      previous: pre.profile,
-      previousOrg: pre.org,
+      previous: pre.fallback ? null : pre.profile,
+      previousOrg: pre.fallback ? null : pre.org,
       sessions: sessList,
     });
     await hook('prepare');
@@ -629,7 +639,13 @@ async function runTick(ctx, opts) {
         quitRes && typeof quitRes === 'object' && typeof quitRes.dialogDecision === 'string'
           ? quitRes.dialogDecision
           : null;
-      if (!closed && opts.ui && typeof opts.ui.inspectDialog === 'function') {
+      let uiForeignApp = null;
+      if (
+        !closed &&
+        !(quitSaid && quitRes.result === 'foreign-dialog') &&
+        opts.ui &&
+        typeof opts.ui.inspectDialog === 'function'
+      ) {
         dialogInspected = true;
         let dialog = null;
         let inspectFailed = false;
@@ -640,23 +656,35 @@ async function runTick(ctx, opts) {
           k4Decision = 'inspect-error';
         }
         if (!inspectFailed && dialog) {
-          const k4 = await decideFn('K4', Object.assign({ context: 'quit' }, dialog));
-          k4Decision = k4 && k4.choice ? String(k4.choice) : 'unknown';
-          rec = _journal.advance(ctx, rec.id, 'quit', {
-            status: 'waiting',
-            nextStep: 'quit',
-            nowMs: now(),
-            decisions: { K4_quit: k4 },
-          });
-          if (k4 && k4.choice === 'safe-confirm' && typeof opts.ui.clickButton === 'function') {
-            await opts.ui.clickButton(ctx, dialog.safeButton || 'Quit');
-            closed = await pollUntil(
-              function () {
-                return !isRunning();
-              },
-              waitMs,
-              pollMs,
-            );
+          if (typeof dialog.foreign === 'string' && dialog.foreign.trim()) {
+            uiForeignApp = dialog.foreign.trim();
+          } else if (typeof dialog.app === 'string' && dialog.app.trim()) {
+            const appNorm = dialog.app.trim().toLowerCase();
+            if (appNorm !== 'claude' && appNorm !== 'com.anthropic.claudefordesktop') {
+              uiForeignApp = dialog.app.trim();
+            }
+          }
+          if (uiForeignApp) {
+            k4Decision = 'foreign-dialog';
+          } else {
+            const k4 = await decideFn('K4', Object.assign({ context: 'quit' }, dialog));
+            k4Decision = k4 && k4.choice ? String(k4.choice) : 'unknown';
+            rec = _journal.advance(ctx, rec.id, 'quit', {
+              status: 'waiting',
+              nextStep: 'quit',
+              nowMs: now(),
+              decisions: { K4_quit: k4 },
+            });
+            if (k4 && k4.choice === 'safe-confirm' && typeof opts.ui.clickButton === 'function') {
+              await opts.ui.clickButton(ctx, dialog.safeButton || 'Quit');
+              closed = await pollUntil(
+                function () {
+                  return !isRunning();
+                },
+                waitMs,
+                pollMs,
+              );
+            }
           }
         } else if (!inspectFailed && !k4Decision) {
           k4Decision = 'no-dialog';
@@ -666,8 +694,9 @@ async function runTick(ctx, opts) {
         const busyAtQuit = await countBusyDesktopSessions(ctx, sessionsFn, opts);
         const quitDetail = buildQuitDetail(ctx, opts, quitRes, dialogInspected, k4Decision, busyAtQuit);
         const detailSuffix = formatQuitDetailFields(quitDetail);
-        const baseReason =
-          quitSaid && quitRes.message
+        const baseReason = uiForeignApp
+          ? 'geçiş yapılmadı, sebep: ' + uiForeignApp + ' penceresi'
+          : quitSaid && quitRes.message
             ? 'Claude Desktop did not quit: ' + quitRes.message
             : 'Claude Desktop did not quit';
         const qReason = baseReason + ' [' + detailSuffix + ']';
@@ -758,13 +787,26 @@ async function runTick(ctx, opts) {
   // 6. open
   if (!stepDone(rec, 'open')) {
     await open();
-    await pollUntil(
+    const opened = await pollUntil(
       function () {
         return !!isRunning();
       },
       openWaitMs,
       pollMs,
     );
+    if (!opened) {
+      rec = _journal.advance(ctx, rec.id, 'open', {
+        status: 'failed',
+        nextStep: 'open',
+        nowMs: now(),
+        reason: 'Claude Desktop did not reopen',
+      });
+      return closeFlow(
+        'open-failed',
+        'Claude Desktop did not reopen after swap',
+        'Desktop switch to ' + rec.target + ' swapped login, but Claude Desktop did not reopen.',
+      );
+    }
     rec = _journal.advance(ctx, rec.id, 'open', {
       status: 'done',
       nextStep: 'verify',
@@ -775,15 +817,31 @@ async function runTick(ctx, opts) {
 
   // 7. verify (and rollback on mismatch)
   if (!stepDone(rec, 'verify')) {
-    const det = normalizeDetect(await detectRaw(ctx), ctx, opts.profileForOrg);
-    if (!det.org && !det.profile) {
+    let rawDet = null;
+    try {
+      rawDet = await detectRaw(ctx);
+    } catch {
+      rawDet = null;
+    }
+    const det = normalizeDetect(rawDet, ctx, opts.profileForOrg);
+    if (det.fallback || (!det.org && !det.profile)) {
       return closeFlow(
         'unverified',
-        'could not verify Desktop account after open',
+        det.fallback
+          ? det.exact
+            ? 'could not verify Desktop account after open (its login fits several saved accounts)'
+            : 'could not verify Desktop account after open (only allowlist fallback available)'
+          : 'could not verify Desktop account after open',
         'Desktop restarted for ' + rec.target + ', but active account could not be verified.',
       );
     }
-    const staleOrg = !!(rec.previousOrg && rec.previous && rec.previous !== rec.target && det.org === rec.previousOrg);
+    const staleOrg = !!(
+      !det.exact &&
+      rec.previousOrg &&
+      rec.previous &&
+      rec.previous !== rec.target &&
+      det.org === rec.previousOrg
+    );
     const verified = det.profile === rec.target && !staleOrg;
 
     if (!verified) {
@@ -976,7 +1034,7 @@ async function rollbackToPrevious(ctx, rec, opts) {
 
   let rbApply;
   try {
-    rbApply = await apply(ctx, prev);
+    rbApply = await apply(ctx, prev, { rollback: true });
   } catch (e) {
     rbApply = { ok: false, reason: (e && e.message) || String(e) };
   }
@@ -991,8 +1049,16 @@ async function rollbackToPrevious(ctx, rec, opts) {
   if (rbApply && rbApply.ok === false) {
     return { ok: false, code: 'apply-failed', reason: rbApply.reason || 'rollback apply failed' };
   }
-  const rbDet = normalizeDetect(await detectRaw(ctx), ctx, opts.profileForOrg);
-  const rbOk = (rbDet.profile && rbDet.profile === prev) || (rec.previousOrg && rbDet.org === rec.previousOrg);
+  let rawRbDet = null;
+  try {
+    rawRbDet = await detectRaw(ctx);
+  } catch {
+    rawRbDet = null;
+  }
+  const rbDet = normalizeDetect(rawRbDet, ctx, opts.profileForOrg);
+  const rbOk =
+    !rbDet.fallback &&
+    ((rbDet.profile && rbDet.profile === prev) || (!rbDet.exact && rec.previousOrg && rbDet.org === rec.previousOrg));
   if (!rbOk) {
     return { ok: false, code: 'verify-failed', reason: 'rollback verification failed' };
   }

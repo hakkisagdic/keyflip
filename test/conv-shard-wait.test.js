@@ -125,20 +125,28 @@ test('K1: live shard lock causes normal --embed build to index only and record e
   const holder1 = spawnSleepingHolder();
   const holder2 = spawnSleepingHolder();
   try {
-    writeShardLock(ctx, { k: 2, n: 2 }, {
-      pid: holder2.pid,
-      startedAt: new Date().toISOString(),
-      updatedAt: Date.now(),
-      shard: { k: 2, n: 2 },
-      token: crypto.randomUUID(),
-    });
-    writeShardLock(ctx, { k: 1, n: 2 }, {
-      pid: holder1.pid,
-      startedAt: new Date().toISOString(),
-      updatedAt: Date.now(),
-      shard: { k: 1, n: 2 },
-      token: crypto.randomUUID(),
-    });
+    writeShardLock(
+      ctx,
+      { k: 2, n: 2 },
+      {
+        pid: holder2.pid,
+        startedAt: new Date().toISOString(),
+        updatedAt: Date.now(),
+        shard: { k: 2, n: 2 },
+        token: crypto.randomUUID(),
+      },
+    );
+    writeShardLock(
+      ctx,
+      { k: 1, n: 2 },
+      {
+        pid: holder1.pid,
+        startedAt: new Date().toISOString(),
+        updatedAt: Date.now(),
+        shard: { k: 1, n: 2 },
+        token: crypto.randomUUID(),
+      },
+    );
     const logs = [];
     const r = await convindex.build(ctx, {
       embed: true,
@@ -192,13 +200,17 @@ test('K3: stale dead-pid or corrupt non-JSON shard lock does not stop normal emb
     const deadHolder = spawnSleepingHolder();
     const deadPid = deadHolder.pid;
     await deadHolder.stop();
-    writeShardLock(ctxDead, { k: 1, n: 2 }, {
-      pid: deadPid,
-      startedAt: new Date().toISOString(),
-      updatedAt: Date.now(),
-      shard: { k: 1, n: 2 },
-      token: crypto.randomUUID(),
-    });
+    writeShardLock(
+      ctxDead,
+      { k: 1, n: 2 },
+      {
+        pid: deadPid,
+        startedAt: new Date().toISOString(),
+        updatedAt: Date.now(),
+        shard: { k: 1, n: 2 },
+        token: crypto.randomUUID(),
+      },
+    );
     const hitsBeforeDead = server.hits();
     const rDead = await convindex.build(ctxDead, { embed: true });
     assert.equal(rDead.embedSkipped, undefined);
@@ -534,43 +546,37 @@ test('K7: signal during wait stops immediately with exit code 143/130 (unit + li
 
 test('K8: build/peek errors propagate without retry, and shard-lock contention does not trigger build-lock wait', async function () {
   let calls = 0;
-  await assert.rejects(
-    function () {
-      return convShardWaitLoop({
-        shard: '1/2',
-        waitMinutes: 5,
-        sleep: async function () {
-          throw new Error('sleep must not run');
-        },
-        peekBuildLock: async function () {
-          return null;
-        },
-        build: async function () {
-          calls++;
-          throw new Error('boom from build');
-        },
-      });
-    },
-    /boom from build/,
-  );
+  await assert.rejects(function () {
+    return convShardWaitLoop({
+      shard: '1/2',
+      waitMinutes: 5,
+      sleep: async function () {
+        throw new Error('sleep must not run');
+      },
+      peekBuildLock: async function () {
+        return null;
+      },
+      build: async function () {
+        calls++;
+        throw new Error('boom from build');
+      },
+    });
+  }, /boom from build/);
   assert.equal(calls, 1);
 
-  await assert.rejects(
-    function () {
-      return convShardWaitLoop({
-        shard: '1/2',
-        waitMinutes: 5,
-        sleep: async function () {},
-        peekBuildLock: async function () {
-          throw new Error('lock read failed');
-        },
-        build: async function () {
-          return { ok: true, busy: true, busyPid: 12 };
-        },
-      });
-    },
-    /lock read failed/,
-  );
+  await assert.rejects(function () {
+    return convShardWaitLoop({
+      shard: '1/2',
+      waitMinutes: 5,
+      sleep: async function () {},
+      peekBuildLock: async function () {
+        throw new Error('lock read failed');
+      },
+      build: async function () {
+        return { ok: true, busy: true, busyPid: 12 };
+      },
+    });
+  }, /lock read failed/);
 
   // Shard-lock contention (embedding.busy without report.busy) must NOT enter wait loop.
   let shardCalls = 0;
@@ -642,10 +648,10 @@ test('K9 & Own Check #1: CLI flag validation and closed-set parser reject all in
 
   // Closed-set parser checks (10 invented forms).
   assert.deepEqual(parseConvWaitLock(['--wait-lock=5']), { present: true, value: 5 });
-  assert.deepEqual(
-    validateConvWaitLock(['--embed-only', '--shard', '1/2', '--wait-lock=5']),
-    { waitMinutes: 5, shard: '1/2' },
-  );
+  assert.deepEqual(validateConvWaitLock(['--embed-only', '--shard', '1/2', '--wait-lock=5']), {
+    waitMinutes: 5,
+    shard: '1/2',
+  });
   assert.deepEqual(parseConvWaitLock(['--wait-lock', '5', '--wait-lock', '10']), { present: true, value: 10 });
   const badForms = [
     ['--wait-lock='],

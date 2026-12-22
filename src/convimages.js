@@ -433,6 +433,40 @@ function labelHashes(text) {
   return out;
 }
 
+// Every image reference inside a chunk object (or raw JSONL line): full 64-char hashes and 16-char
+// label prefixes. Falls back to scanning the raw line when JSON parsing fails on a torn line.
+function chunkImageRefs(chunkOrLine) {
+  const full = [];
+  const short = [];
+  const addFull = function (h) {
+    const s = String(h || '').toLowerCase();
+    if (HASH_RE.test(s) && full.indexOf(s) === -1) full.push(s);
+  };
+  const addShort = function (h) {
+    const s = String(h || '').toLowerCase();
+    if (/^[0-9a-f]{16}$/.test(s) && short.indexOf(s) === -1) short.push(s);
+  };
+  let obj = chunkOrLine;
+  if (typeof chunkOrLine === 'string') {
+    const trimmed = chunkOrLine.trim();
+    if (!trimmed) return { full, short };
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      for (const h16 of labelHashes(trimmed)) addShort(h16);
+      return { full, short };
+    }
+  }
+  if (!obj || typeof obj !== 'object') return { full, short };
+  if (Array.isArray(obj.images)) {
+    for (const im of obj.images) if (im && im.hash) addFull(im.hash);
+  }
+  if (typeof obj.text === 'string') {
+    for (const h16 of labelHashes(obj.text)) addShort(h16);
+  }
+  return { full, short };
+}
+
 // The compact form the index keeps per image (chunk lines, search hits).
 function compact(im) {
   const o = { hash: im.hash, mediaType: im.mediaType };
@@ -695,6 +729,7 @@ export {
   openStore,
   withStore,
   labelHashes,
+  chunkImageRefs,
   compact,
   sniff,
   sha256,

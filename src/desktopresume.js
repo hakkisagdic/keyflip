@@ -173,7 +173,6 @@ function findPromptInputNode(tree) {
   );
 }
 
-
 function defaultReadSessionStatus(ctx, session) {
   if (!ctx || !ctx.home || !session) return 'unknown';
   const dir = path.join(ctx.home, '.claude', 'sessions');

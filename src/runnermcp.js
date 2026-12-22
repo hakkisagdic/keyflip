@@ -39,7 +39,7 @@ const mcpTools = [
     name: 'keyflip_state',
     title: 'What is going on now',
     description:
-      'One read-only answer to "what is going on now": the active account per tool and surface, the keyflip job runner and its running jobs with their critical sections (a switch must wait for those), any pending desktop switch with its step and the reason it waits, the last 20 ledger events, and the login-health snapshot. Ask this before proposing or performing an account switch.',
+      'One read-only answer to "what is going on now": the active account per tool and surface, the keyflip job runner and its running jobs with their critical sections (a switch must wait for those), how long passes of the runner take and how late its event loop runs (runnerLoop), any pending desktop switch with its step and the reason it waits, the last 20 ledger events, and the login-health snapshot. Ask this before proposing or performing an account switch.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -91,10 +91,19 @@ const mcpTools = [
         const jobs = runner.list(
           ctx,
           {
-            owner: args.owner, tool: args.tool, running: args.running === true,
-            all: args.all === true, archive: args.archive === true, fast: true,
+            owner: args.owner,
+            tool: args.tool,
+            running: args.running === true,
+            all: args.all === true,
+            archive: args.archive === true,
+            fast: true,
           },
-          { slowlog: timing, onRecords: (rows) => { records = rows; } },
+          {
+            slowlog: timing,
+            onRecords: (rows) => {
+              records = rows;
+            },
+          },
         );
         const state = runner.runnerState(ctx, { fast: true, records });
         timing.step('output');
@@ -180,6 +189,11 @@ const mcpTools = [
             'Run a headless Claude Code job on this saved account ("auto": the pacing model picks), in that account\'s own config directory; nothing is switched. owner may then be omitted.',
         },
         model: { type: 'string', description: 'With account: also hold that model pool against the stop.' },
+        mcp: {
+          type: 'string',
+          description:
+            'Name of an MCP set (keyflip mcpreg set): the agent sees only those servers. The command must be claude, codex or gemini itself.',
+        },
         light: {
           type: 'boolean',
           description:
@@ -223,6 +237,7 @@ const mcpTools = [
             critical: args.critical === true,
             'critical-lock': args.criticalLock,
             model: args.model,
+            mcp: args.mcp,
             light: args.light === true,
             priority: args.priority,
             reason: args.reason,
@@ -243,6 +258,7 @@ const mcpTools = [
         log: args.log,
         critical: args.critical === true,
         criticalLock: args.criticalLock,
+        mcpSet: args.mcp,
         light: args.light === true,
         priority: args.priority,
         reason: args.reason,

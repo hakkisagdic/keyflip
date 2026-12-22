@@ -310,3 +310,44 @@ test('build() is pure: the same facts render the same plan, twice', function () 
   assert.deepStrictEqual(a, b);
   assert.notStrictEqual(a.writes, b.writes, 'a fresh object every call — no shared state to leak');
 });
+
+// ---- an automatic switch and a turn on a warm prompt cache (FAB-3373) ----
+const NOW = 1700000000000;
+function turn(overrides) {
+  return Object.assign(
+    { inTurn: true, cacheTokens: 18000, ttlMs: 5 * 60 * 1000, lastRequestAt: NOW - 60 * 1000 },
+    overrides || {},
+  );
+}
+function ask(overrides) {
+  return plan.holdForTurn(
+    Object.assign({ used: 96, sessions: [turn()], since: NOW - 1000, nowMs: NOW, maxWaitMs: 120000 }, overrides || {}),
+  );
+}
+
+test('holdForTurn waits for a running turn on a warm cache, and for nothing else', function () {
+  assert.strictEqual(ask().hold, true);
+  assert.match(ask().reason, /a turn is running on a warm prompt cache \(18000 tokens\)/);
+  assert.match(ask({ sessions: [turn(), turn()] }).reason, /2 turns are running .*36000 tokens/);
+  assert.strictEqual(ask({ sessions: [turn({ inTurn: false })] }).hold, false, 'between two turns is the boundary');
+  assert.strictEqual(ask({ sessions: [turn({ cacheTokens: 0 })] }).hold, false, 'nothing cached, nothing to lose');
+  assert.strictEqual(ask({ sessions: [turn({ lastRequestAt: NOW - 5 * 60 * 1000 })] }).hold, false, 'gone cold');
+  assert.strictEqual(ask({ sessions: [turn({ lastRequestAt: NOW - 6 * 60 * 1000, ttlMs: 3600000 })] }).hold, true);
+  assert.strictEqual(ask({ sessions: [] }).hold, false);
+});
+
+test('holdForTurn never holds a spent or unread account, and never past its bound', function () {
+  assert.strictEqual(ask({ used: 100 }).hold, false);
+  assert.strictEqual(ask({ used: 104 }).hold, false);
+  assert.strictEqual(ask({ used: 99.9 }).hold, true);
+  assert.strictEqual(ask({ used: null }).hold, false);
+  assert.strictEqual(ask({ since: NOW - 120000 }).hold, false);
+  assert.strictEqual(ask({ maxWaitMs: 0 }).hold, false);
+});
+
+test('a manual switch is only warned about a turn on a warm cache', function () {
+  const p = plan.build(facts({ turns: [turn()] }), { nowMs: NOW });
+  assert.strictEqual(p.mode, 'plain');
+  assert.match(p.warns.join(' '), /switching now makes it write that context again on gmail/);
+  assert.doesNotMatch(plan.build(facts(), { nowMs: NOW }).warns.join(' '), /warm prompt cache/);
+});
