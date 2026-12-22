@@ -17,6 +17,7 @@ import fs from 'fs';
 import path from 'path';
 import { redact } from './redact.js';
 import * as profiles from './profiles.js';
+import { isMissing, unreadable } from './readfault.js';
 
 const KINDS = [
   'job.start',
@@ -225,8 +226,9 @@ function readFile(file) {
         }
       })
       .filter(Boolean);
-  } catch {
-    return [];
+  } catch (e) {
+    if (isMissing(e)) return []; // pruned between the listing and the read
+    throw unreadable('the ledger', file, e);
   }
 }
 
@@ -238,7 +240,7 @@ function kindMatches(filter, kind) {
 }
 
 /**
- * Events, oldest first, filtered. Read-only.
+ * Events, oldest first, filtered. Read-only. Throws when the ledger is there and cannot be read.
  * @param {any} ctx
  * @param {{since?:string|number, until?:string|number, tool?:string, kind?:string, owner?:string, account?:string, job?:string, limit?:number, nowMs?:number}} [q]
  */
@@ -257,7 +259,8 @@ function query(ctx, q) {
         return /^\d{4}-\d{2}\.jsonl$/.test(f);
       })
       .sort();
-  } catch {
+  } catch (e) {
+    if (!isMissing(e)) throw unreadable('the ledger', ledgerDir(ctx), e);
     files = [];
   }
   if (since !== null) {

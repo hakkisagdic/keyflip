@@ -47,6 +47,7 @@ import * as memorymod from './memory.js';
 import * as _memdir from './memdir.js';
 import * as llm from './llm.js';
 import * as auditview from './auditview.js';
+import * as _callcount from './callcount.js';
 import fs from 'fs';
 import * as _transcript from './transcript.js';
 import * as _foreign from './foreign.js';
@@ -4945,7 +4946,7 @@ const TOOLS = [
     name: 'keyflip_audit_log',
     title: 'Action / audit log',
     description:
-      "Recent entries from keyflip's action log (account switches, adds, cleans, errors) at <configDir>/logs/keyflip.log. Filters: grep (case-insensitive substring on the message) and since (ISO; entries at/after it). Newest last. Read-only.",
+      "Recent entries from keyflip's action log (account switches, adds, cleans, errors) at <configDir>/logs/keyflip.log. Filters: grep (case-insensitive substring on the message) and since (ISO; entries at/after it). Newest last; truncated=true means older entries that were not read may match too. Read-only.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -4958,7 +4959,7 @@ const TOOLS = [
     annotations: RO,
     run: async function (ctx, args) {
       args = args || {};
-      return { entries: auditview.tail(ctx, { limit: args.limit, grep: args.grep, since: args.since }) };
+      return auditview.view(ctx, { limit: args.limit, grep: args.grep, since: args.since });
     },
   },
   {
@@ -7032,7 +7033,7 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { limit: { type: 'integer' } }, additionalProperties: false },
     annotations: RO,
     run: async function (ctx, args) {
-      return { versioning: vcs.isEnabled(ctx), history: vcs.log(ctx, (args && args.limit) || 20) };
+      return { versioning: vcs.isEnabled(ctx), history: vcs.readLog(ctx, (args && args.limit) || 20) };
     },
   },
   {
@@ -7735,7 +7736,14 @@ async function executeTool(ctx, tool, args, deps) {
   // Paywall gate (NO-OP unless KEYFLIP_LICENSING is enabled): map the tool to its tier + block if insufficient.
   _license.requireForName(ctx, tool.name);
   const kcMark = _keychainwait.mark();
-  const result = tool.name === 'keyflip_status' ? await tool.run(ctx, args, deps) : await tool.run(ctx, args);
+  _callcount.called(ctx, 'mcp', tool.name);
+  let result;
+  try {
+    result = tool.name === 'keyflip_status' ? await tool.run(ctx, args, deps) : await tool.run(ctx, args);
+  } catch (e) {
+    _callcount.failed(ctx, 'mcp', tool.name);
+    throw e;
+  }
   // A Keychain read that timed out or was skipped during this call makes the result incomplete: name the items
   // (FAB-5184). Two calls at the same time may name each other's items: that over-reports, it never hides one.
   const kc = _keychainwait.report(kcMark);
