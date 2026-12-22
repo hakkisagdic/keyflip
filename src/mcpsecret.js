@@ -330,7 +330,7 @@ const MOUNT = new RegExp(
 const IMAGE = new RegExp(
   '^((?:' +
     SEGMENT +
-    '(?::\\d{2,5})?/)?(?:' +
+    '(?::\\d{2,5})?/)(?:' +
     SEGMENT +
     '/)*)' +
     SMALL_NAME +
@@ -341,6 +341,7 @@ const HOST = new RegExp(
 );
 // `--port=${NAME:-}` and `--mode=${NAME:-none}` hold no value.
 const NO_DEFAULT = /^((?:--?[A-Za-z][\w-]{0,40}=)?\$\{(?:env:)?[A-Za-z_]\w*):-(?:none|true|false|yes|no|on|off)?(\})$/;
+// An image needs a registry or an owner before its name: `password:1234` alone is a name and its value.
 function calm(word) {
   const mount = MOUNT.exec(word) || IMAGE.exec(word);
   if (mount && !mount.slice(1).join('').split(/[/:]/).some(looksRandom))
@@ -353,9 +354,17 @@ function calm(word) {
 }
 
 // ---- JSON ----------------------------------------------------------------------------------------------------------
-const PLURAL = /(?:key|token|secret|password|passwd|passphrase|cookie|credential|cred)s$/i;
+// `"tokens": {"input": 4096}` counts; a number anywhere else under a secret's name can be a PIN.
+const COUNTED = /tokens$/i;
+const COUNTER = /^(?:input|output|total|max|min|limit|count|used|remaining|cached|prompt|completion|budget)$/i;
 const PLAIN_NAME = /^[A-Za-z]{1,20}(?:[-_.]?[A-Za-z]{1,20}){0,3}$/;
-const quotes = (text) => text.split('"').length;
+const STRING = /"[^"\\]*(?:\\[\s\S][^"\\]*)*"/g;
+const strings = (text) => (text.match(STRING) || []).length;
+// `4096.00000000000000001234`: digits that the parsed number no longer has.
+const exactNumbers = (text) =>
+  (text.replace(STRING, ' ').match(/-?\d[\d.eE+-]*/g) || []).every(
+    (n) => /^-?[\d.]{1,15}$/.test(n) || String(Number(n)) === n,
+  );
 
 // A text that is JSON, or a name with JSON after it (`--conf={…}`) -> { before, name, node }, else null.
 function parseJson(text) {
@@ -368,20 +377,24 @@ function parseJson(text) {
   for (const c of body.match(/[[\]{}]/g)) if ((level += c === '[' || c === '{' ? 1 : -1) > 100) return null;
   try {
     const node = JSON.parse(body);
-    // A name that stands twice would hide its first value.
-    if (quotes(JSON.stringify(node)) !== quotes(body)) return null;
+    // A name that stands twice would hide its first value: then the text has more strings than the result.
+    if (strings(JSON.stringify(node)) !== strings(body) || !exactNumbers(body)) return null;
     return { before: text.slice(0, text.length - body.length), name: named ? named[1] : '', node };
   } catch {
     return null;
   }
 }
 
-// Under a secret's name: references, plain words, and what `"tokens": {"input": 4096}` counts.
+// Under a secret's name: only references, plain words, and the counters right in a `tokens` object.
 function holdsNothing(node, name) {
   if (node === null || typeof node === 'boolean') return true;
-  if (typeof node === 'number') return PLURAL.test(name) && node < 1e7;
+  if (typeof node === 'number') return false;
   if (typeof node === 'string') return !isLiteral(node);
-  return Object.entries(node).every(([k, v]) => (Array.isArray(node) || PLAIN_NAME.test(k)) && holdsNothing(v, name));
+  if (Array.isArray(node)) return node.every((v) => holdsNothing(v, ''));
+  return Object.entries(node).every(function ([k, v]) {
+    if (typeof v === 'number') return COUNTED.test(name) && COUNTER.test(k) && Number.isInteger(v) && v < 1e7;
+    return PLAIN_NAME.test(k) && holdsNothing(v, '');
+  });
 }
 
 function calmJson(node) {

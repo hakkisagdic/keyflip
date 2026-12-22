@@ -260,12 +260,42 @@ test('a definition that holds JSON is judged string by string, each under its ow
   [
     cmd('--conf={"auth":{"type":"none"},"key":null,"token":"${T}","a":"b"}'),
     cmd('--conf={"api_keys":["${A}", "Bearer ${B}"],"note":["a","b"]}'),
-    cmd('--conf={"auth":[{"type":"none"}],"keys":[],"tokens":[1,2,null]}'),
+    cmd('--conf={"auth":[{"type":"none"}],"keys":[],"passwords":[],"tokens":[null]}'),
     cmd('--conf={"api_keys":{"dev":"${A}","prod":"${B}"},"region":"eu"}'),
     cmd('--conf={"tokens":{"input":4096,"output":null},"a":"b"}'),
     cmd('API_KEYS=["${A}","${B}"]'),
     { url: 'https://h.example/', oauth: { clientSecret: '${S}', tokens: ['${A}'], scopes: ['a', 'b'] } },
   ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+});
+
+test('under the name of a secret only a counter in a `tokens` object is a harmless number', function () {
+  const twice = '{"tokens":{"a":"' + V + '","a":"${A}"},"note":"\\u0022\\u0022\\u0022\\u0022"}';
+  [
+    '{"passwords":[123456]}',
+    '{"passwords":{"pin":123456}}',
+    '{"passwords":{"count":123456}}',
+    '{"secrets":[[1234]]}',
+    '{"secrets":{"tokens":{"input":1234}}}',
+    '{"credentials":{"a":{"b":1234}}}',
+    '{"apiKeys":[1234]}',
+    '{"tokens":[1234]}',
+    '{"tokens":[{"input":1234}]}',
+    '{"tokens":{"alice":1234}}',
+    '{"tokens":{"input":123456789}}',
+    '{"tokens":{"input":4096.00000000000000001234567}}',
+    '{"tokens":{"input":1234567e-9999}}',
+    twice,
+  ].forEach(function (json) {
+    for (const arg of [json, '--conf=' + json, '--conf={"x":[' + json + ']}'])
+      assert.notStrictEqual(secretIn(cmd(arg)), null, arg);
+  });
+  for (const list of ['[123456]', '{"pin":123456}']) assert.notStrictEqual(secretIn(cmd('--passwords=' + list)), null);
+  [
+    '{"tokens":{"input":4096}}',
+    '{"max_tokens":4096,"tokens":{"max":4096.0,"used":-1},"temperature":1.0}',
+    '{"passwords":[]}',
+    '{"note":"\\u0022","tokens":{"input":4096}}',
+  ].forEach((json) => assert.strictEqual(secretIn(cmd('--conf=' + json)), null, json));
 });
 
 test('a value in escaped quotes, or in a quoted part after a reference, is judged', function () {
@@ -289,6 +319,8 @@ test('a mount, an image and a host are not taken for a secret', function () {
   ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
   [
     [cmd('./token:' + V), "the value of 'token'"],
+    [cmd('password:1234'), "the value of 'password'"],
+    [cmd('token:1.2.3'), "the value of 'token'"],
     [cmd('./token:/' + randomAlnum(40)), "the value of 'token'"],
     [cmd('-c', "srv --api-key='Token " + V + "'"), 'the argument --api-key'],
   ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
