@@ -184,11 +184,11 @@ function writeLastUsage(ctx, slug, lastUsage) {
 
 // Attribute-only existence check (never passes -w, so macOS never prompts).
 /** @param {any} [opts] */
-function hasKeychainItem(opts = {}) {
+async function hasKeychainItem(opts = {}) {
   const plat = (opts && opts.platform) || process.platform;
   if (plat !== 'darwin') return false;
   const run = (opts && opts.run) || defaultRun;
-  const r = run(SECURITY, ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
+  const r = await run(SECURITY, ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
   return !!(r && r.code === 0);
 }
 
@@ -467,11 +467,16 @@ function resolveCapture(ctx, ref) {
 // Check if Antigravity is currently logged in, and as whom (e-mail and the saved name, when saved).
 /** @param {any} ctx @param {any} [opts] */
 async function status(ctx, opts = {}) {
-  const effOpts = opts.platform || !(ctx && ctx.platform) ? opts : Object.assign({ platform: ctx.platform }, opts);
+  // What the context carries stands unless the call says otherwise.
+  const effOpts = Object.assign({}, opts);
+  ['platform', 'env', 'run', 'allowKeychainPrompt'].forEach(function (k) {
+    if (effOpts[k] === undefined && ctx && ctx[k] !== undefined) effOpts[k] = ctx[k];
+  });
   const id = await liveIdentity(effOpts);
   if (id.skipped) {
-    const present = hasKeychainItem(effOpts);
-    const active = activeSlug(ctx);
+    const present = await hasKeychainItem(effOpts);
+    // Signed out: the account it was on last is not the account it is on.
+    const active = present ? activeSlug(ctx) : null;
     const cap = active ? listCaptures(ctx).filter((c) => c.slug === active)[0] : null;
     return {
       tool: 'antigravity',

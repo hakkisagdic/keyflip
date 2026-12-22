@@ -28,22 +28,17 @@ function safe(fn, d) {
   }
 }
 
-// The saved profile the desktop app's OWN login currently matches, identified by the org uuid in its
-// token. '' means "the app is signed into an account keyflip has never saved" (a real answer); null
-// means "there is no app login to read" — callers must not act on null.
+// The saved profile the desktop app's OWN login currently matches: a login that was read says whose it is, one that
+// was not is known by its organization only. '' means "the app is signed into an account keyflip has never saved" (a
+// real answer); null means "there is no app login to read, or it fits several saved accounts": callers must not act
+// on null.
 function appActiveProfile(ctx) {
   if (!ctx.appDataDir) return null;
   const det = safe(function () {
     return appauth.detectAppAccount(ctx);
   }, null);
   if (!det || !det.org) return null;
-  let found = '';
-  profiles.list(ctx.configDir).forEach(function (n) {
-    if (found) return;
-    const m = profiles.read(ctx.configDir, n);
-    if (m && m.oauthAccount && m.oauthAccount.organizationUuid === det.org) found = n;
-  });
-  return found;
+  return det.reason ? appauth.soleProfileOfOrg(ctx, det.org) : appauth.ownerOfLogin(ctx, det);
 }
 
 async function collect(ctx, name, opts) {

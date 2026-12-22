@@ -264,8 +264,8 @@ const CATALOG = [
     name: 'gateway',
     group: 'providers',
     safe: false,
-    usage: 'keyflip gateway use <provider> | off',
-    desc: 'Route the Claude desktop app through a provider gateway.',
+    usage: 'keyflip gateway status | off',
+    desc: 'Show whether the Claude desktop app goes through a provider gateway, or take it back off.',
   },
   {
     name: 'desktop',
@@ -679,8 +679,9 @@ const CATALOG = [
     name: 'ledger',
     group: 'orchestration',
     safe: true,
-    usage: 'keyflip ledger [query] [--since 2h] [--tool T] [--kind K] [--owner X] [--account A] [--json]',
-    desc: 'Query the append-only ledger of what keyflip did: jobs, switch steps, captures, renewals, autoswitch ticks.',
+    usage:
+      'keyflip ledger [query] [--since 2h] [--tool T] [--kind K] [--owner X] [--account A] | calls [--days 30] [--json]',
+    desc: 'Query the append-only ledger of what keyflip did: jobs, switch steps, captures, renewals, autoswitch ticks. calls: how often each command and MCP tool was used.',
   },
 
   // ---- cost ----

@@ -66,9 +66,11 @@ class KeychainStore {
     // before calling the read failed (a locked keychain or a refused ACL answers at once, not slowly). A read that
     // was skipped because the Keychain did not answer earlier in this run (exec.js, keychainwait.js) is not asked
     // again: that second ask is what made one stuck Keychain cost every read 10 s (FAB-5184).
-    if (r.code !== 0 && r.timedOut && !r.skipped && this._readLimit() > 0)
+    // What is left is asked once: a second look can be past the end, and a limit of 0 means no limit at all.
+    const left = r.code !== 0 && r.timedOut && !r.skipped ? this._readLimit() : 0;
+    if (left > 0)
       r = this.run(SECURITY, args, undefined, {
-        timeoutMs: Math.min(RETRY_MS, this._readLimit()),
+        timeoutMs: Math.min(RETRY_MS, left),
         keychainRetry: true,
       });
     if (r.code === 0) return registerSecret(r.stdout.replace(/\r?\n$/, ''));

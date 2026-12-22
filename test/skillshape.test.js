@@ -33,6 +33,8 @@ const ALLOWED_REWRITTEN_OLD_PROSE = new Set([
   'switch, it will fail the same way (see "A saved capture is not a live login" above).',
   '  (Claude Code/Desktop, Cursor, Kiro, Gemini CLI, Devin/Windsurf, opencode); `mcpreg surfaces` names',
   '  each target, its path and why one is skipped. Codex (TOML), Continue (array shape) and Copilot',
+  '- `keyflip gateway use <provider>` — route the Claude **desktop app** through a',
+  '  provider gateway (restart the app to apply).',
 ]);
 
 const ALLOWED_REPLACEMENT_PROSE = new Set([
@@ -46,6 +48,9 @@ const ALLOWED_REPLACEMENT_PROSE = new Set([
   '  each target, its path and why one is skipped. Continue (array shape) and Copilot',
   '  `mcpreg set <set> <server...>` names a set; `run --mcp <set>`, a runner job or `run-job --mcp <set>` starts',
   '  one agent with only those servers.',
+  // The command that does it (FAB-5260): `gateway use` answers that it is disabled
+  '- `keyflip desktop gateway-experimental <provider>` — experimental: route the Claude',
+  '  **desktop app** through a provider gateway (restart the app to apply); `keyflip gateway off` undoes it.',
 ]);
 
 const ALLOWED_REF_HEADERS = new Set(['# Read state details', '# Switching details']);

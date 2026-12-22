@@ -11,6 +11,7 @@ import fs from 'fs';
 import path from 'path';
 import { run } from './exec.js';
 import * as secretpaths from './secretpaths.js';
+import { isMissing, unreadable } from './readfault.js';
 
 // The secret set comes from the SHARED source of truth (src/secretpaths.js) so vcs and
 // backup can never drift; the rest is non-secret but not worth versioning.
@@ -54,6 +55,8 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     'archive/',
     // minute samples of this machine's GPU and Neural Engine (src/compute.js)
     'compute/',
+    // per-day call counts of this machine (src/callcount.js)
+    'calls/',
     '# transient runtime junk',
     '.lock',
     '.lock-*',
@@ -65,7 +68,8 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
   ])
   .join('\n');
 
-const IDENT = ['-c', 'user.email=keyflip@localhost', '-c', 'user.name=keyflip'];
+// Never signed: a user's global commit.gpgsign would ask for their key (or fail) on every keyflip change.
+const IDENT = ['-c', 'user.email=keyflip@localhost', '-c', 'user.name=keyflip', '-c', 'commit.gpgsign=false'];
 
 function gitAvailable() {
   try {
@@ -227,6 +231,29 @@ function log(ctx, n) {
     });
 }
 
+// The same list for a person or a tool that asked for it: throws when a history is there and cannot be read,
+// which log() above (used where history is only a detail) answers with an empty list.
+function readLog(ctx, n) {
+  const dir = path.join(ctx.configDir, '.git');
+  try {
+    fs.statSync(dir);
+    // git walks up to a parent repository when this one is unreadable and would list THAT history.
+    fs.closeSync(fs.openSync(path.join(dir, 'HEAD'), 'r'));
+  } catch (e) {
+    if (isMissing(e) && !isRepo(ctx)) return [];
+    throw unreadable('the change history', dir, e);
+  }
+  const head = git(ctx, ['rev-parse', '-q', '--verify', 'HEAD']);
+  if (head && head.code === 1 && !String(head.stderr || '').trim()) return []; // a repository without a commit yet
+  const out = head && head.code === 0 ? log(ctx, n) : [];
+  if (!out.length) {
+    const why =
+      String((head && head.stderr) || '').trim() || (gitAvailable() ? 'git log failed' : 'git is not installed');
+    throw unreadable('the change history', dir, { message: why.split('\n')[0] });
+  }
+  return out;
+}
+
 // Undo the most recent change (a NEW commit that reverses it — history is preserved).
 function undo(ctx) {
   if (!isEnabled(ctx)) return { ok: false, reason: 'versioning-disabled' };
@@ -275,6 +302,7 @@ export {
   commit,
   autoCommit,
   log,
+  readLog,
   tracked,
   hasRemote,
   undo,

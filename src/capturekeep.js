@@ -19,6 +19,7 @@
 import fs from 'fs';
 import path from 'path';
 import * as backuprotate from './backuprotate.js';
+import { isMissing, unreadable } from './readfault.js';
 
 const KEEP = 3;
 const SURFACES = ['app', 'cli', 'browser'];
@@ -102,7 +103,10 @@ function cliVerdict(prevBlob, nextBlob) {
 
 // Write one backup set. `files` maps a file name to its content (Buffer|string) or to
 // { from: <path> } to copy. Prunes the account+surface folder to the last KEEP sets.
-function backup(ctx, account, surface, files) {
+// opts.whole: a set that lacks one of its files would say something else than it should, so it is all or nothing:
+// the first file that cannot be written ends it, and the ones after it are not written.
+function backup(ctx, account, surface, files, opts) {
+  const whole = !!(opts && opts.whole);
   const names = Object.keys(files || {});
   if (!names.length) return null;
   const base = surfaceDir(ctx, account, surface);
@@ -111,25 +115,32 @@ function backup(ctx, account, surface, files) {
   for (let n = 2; fs.existsSync(dir); n++) dir = path.join(base, stampOf(nowIso(ctx)) + '-' + n);
   mkdirPrivate(dir);
   let wrote = 0;
-  names.forEach(function (name) {
+  names.every(function (name) {
     const v = files[name];
     const dest = path.join(dir, safeSegment(name));
     try {
       if (v && typeof v === 'object' && !Buffer.isBuffer(v) && v.from) {
-        if (!fs.existsSync(v.from)) return;
+        if (!fs.existsSync(v.from)) return !whole;
         fs.copyFileSync(v.from, dest);
       } else if (v != null) {
         fs.writeFileSync(dest, v, { mode: 0o600 });
-      } else return;
+      } else return !whole;
       fs.chmodSync(dest, 0o600);
       wrote++;
+      return true;
     } catch (e) {
-      /* one unreadable file must not block the rest */
+      // One unreadable file must not block the rest; a half-written one is not a copy.
+      try {
+        fs.rmSync(dest, { force: true });
+      } catch {
+        /* ignore */
+      }
+      return !whole;
     }
   });
-  if (!wrote) {
+  if (!wrote || (whole && wrote < names.length)) {
     try {
-      fs.rmdirSync(dir);
+      fs.rmSync(dir, { recursive: true, force: true });
     } catch (e) {
       /* ignore */
     }
@@ -151,20 +162,34 @@ function listStamps(ctx, account, surface) {
       })
       .sort();
   } catch (e) {
+    if (!isMissing(e)) throw unreadable('the login backups', surfaceDir(ctx, account, surface), e);
     return [];
   }
 }
 
+// Does this set hold a login? A run that was cut leaves an empty folder, or one with the mark alone. -> its files, null
+// when it cannot be read.
+function filesOfSet(dir) {
+  try {
+    return fs.readdirSync(dir).sort();
+  } catch {
+    return null;
+  }
+}
+const isEmptySet = (files) => !!files && files.every((f) => f === UNCONFIRMED);
+
 function prune(ctx, account, surface, keep, opts) {
-  const entries = backuprotate.collectEntries(surfaceDir(ctx, account, surface), function (_name, dirent) {
-    return dirent.isDirectory();
+  const base = surfaceDir(ctx, account, surface);
+  const entries = backuprotate.collectEntries(base, function (name, dirent) {
+    // An empty set takes no place from a real one.
+    return dirent.isDirectory() && !isEmptySet(filesOfSet(path.join(base, name)));
   });
   const rotateOpts = Object.assign({}, opts || {});
   if (keep !== undefined) rotateOpts.keep = keep;
   return backuprotate.rotate(ctx, entries, rotateOpts);
 }
 
-// Newest first: [{ stamp, dir, files: [names] }]. Never returns a content.
+// Newest first: [{ stamp, dir, files: [names], unreadable? }]. Never returns a content.
 function list(ctx, account, surface) {
   const surfaces = surface ? [surface] : SURFACES;
   const out = [];
@@ -173,13 +198,10 @@ function list(ctx, account, surface) {
       .reverse()
       .forEach(function (stamp) {
         const dir = path.join(surfaceDir(ctx, account, s), stamp);
-        let files = [];
-        try {
-          files = fs.readdirSync(dir).sort();
-        } catch (e) {
-          files = [];
-        }
-        out.push({ surface: s, stamp: stamp, dir: dir, files: files });
+        const files = filesOfSet(dir);
+        if (isEmptySet(files)) return;
+        const row = { surface: s, stamp: stamp, dir: dir, files: files || [] };
+        out.push(files ? row : Object.assign(row, { unreadable: true }));
       });
   });
   return out;
@@ -192,7 +214,7 @@ function pick(ctx, account, surface, from) {
   if (!from)
     return (
       all.find(function (b) {
-        return b.files.indexOf(UNCONFIRMED) === -1;
+        return !b.unreadable && b.files.indexOf(UNCONFIRMED) === -1;
       }) || null
     );
   const want = stampOf(String(from));
@@ -229,9 +251,12 @@ function backupBrowser(ctx, account, browserId) {
 // opts.unconfirmed: it is not known whose login this is; such a set is restored only when --from names it.
 function backupCli(ctx, account, blob, opts) {
   if (!blob) return null;
-  const files = { 'cli.json': blob };
-  if (opts && opts.unconfirmed) files[UNCONFIRMED] = 'It is not known that this login belongs to the account.\n';
-  return backup(ctx, account, 'cli', files);
+  if (!opts || !opts.unconfirmed) return backup(ctx, account, 'cli', { 'cli.json': blob });
+  // The mark goes first: a run cut in between leaves a mark without a login, never a login without its mark.
+  const files = {};
+  files[UNCONFIRMED] = 'It is not known that this login belongs to the account.\n';
+  files['cli.json'] = blob;
+  return backup(ctx, account, 'cli', files, { whole: true });
 }
 
 // Save a CLI credential under rule 1 + 2: refuse a downgrade, back up a different previous blob,

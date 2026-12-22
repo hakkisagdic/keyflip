@@ -1,6 +1,7 @@
 # Long jobs, the ledger and `keyflip state`
 
 ## Contents
+
 - Why jobs die on a switch
 - Start, watch and stop a job
 - Critical sections
@@ -68,6 +69,7 @@ and emails appear as the account slug.
 ```bash
 keyflip ledger query --since 2h --kind switch
 keyflip ledger query --owner kiro:nightly --json
+keyflip ledger calls --days 30   # how often each command and MCP tool was used
 ```
 
 ## What would die if an app quit

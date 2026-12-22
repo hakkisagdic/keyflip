@@ -38,6 +38,7 @@ import * as _notify from './notify.js';
 import * as _lockfile from './lockfile.js';
 import * as _mcprun from './mcprun.js';
 import { pidAlive } from './pid.js';
+import { isMissing, unreadable } from './readfault.js';
 
 const TOOLS = ['claude', 'claude-desktop', 'kiro', 'agy', 'qoder', 'cursor', 'codex', 'chatgpt', 'script', 'other'];
 const AGENT_BINARIES = [
@@ -342,27 +343,50 @@ function updateJob(ctx, id, fn) {
   }
 }
 
-function readJobsDir(dir, slowlog) {
+// strict: a folder that is there and cannot be read throws instead of reading as "no jobs". So does a single record,
+// unless strict is a function: that one is told what is missing, and the records that could be read are returned.
+function readJobsDir(dir, slowlog, strict) {
   let files;
   try {
     files = fs.readdirSync(dir);
-  } catch {
+  } catch (e) {
+    if (strict && !isMissing(e)) throw unreadable('the job records', dir, e);
     return [];
   }
   const out = [];
+  const faults = [];
   files.forEach(function (f) {
     const m = /^(j-[0-9a-f-]+)\.json$/.exec(f);
     if (!m || !ID_RE.test(m[1])) return;
     const r = readJobFile(path.join(dir, f), m[1]);
     if (r) out.push(r);
+    else if (strict) {
+      const e = readFaultOf(path.join(dir, f));
+      if (e) faults.push({ file: path.join(dir, f), e: e });
+    }
     if (slowlog) slowlog.step('records');
   });
+  if (faults.length) {
+    const what = faults.length === 1 ? 'a job record' : faults.length + ' job records, the first of them,';
+    const err = unreadable(what, faults[0].file, faults[0].e);
+    if (typeof strict !== 'function') throw err;
+    strict(err.message);
+  }
   return out;
+}
+
+function readFaultOf(file) {
+  try {
+    fs.closeSync(fs.openSync(file, 'r'));
+    return null;
+  } catch (e) {
+    return isMissing(e) ? null : e;
+  }
 }
 
 function allJobs(ctx, opts) {
   opts = opts || {};
-  const out = readJobsDir(jobsDir(ctx), opts.slowlog);
+  const out = readJobsDir(jobsDir(ctx), opts.slowlog, opts.strict);
   if (opts.all === true || opts.archive === true) {
     const seen = Object.create(null);
     out.forEach(function (r) {
@@ -371,7 +395,7 @@ function allJobs(ctx, opts) {
     const dirs = [jobsDoneDir(ctx)];
     if (opts.archive === true) dirs.push(jobsArchiveDir(ctx));
     dirs.forEach(function (dir) {
-      readJobsDir(dir, opts.slowlog).forEach(function (r) {
+      readJobsDir(dir, opts.slowlog, opts.strict).forEach(function (r) {
         if (!seen[r.id]) {
           seen[r.id] = true;
           out.push(r);
@@ -1484,7 +1508,8 @@ function runnerUp(ctx, deps) {
 
 function runnerState(ctx, deps) {
   const r = readRunner(ctx);
-  const up = deps && deps.fast ? (r ? fastAlive(r, deps) : false) : isRunnerProcess(r, deps);
+  let up = deps && deps.fast ? (r ? fastAlive(r, deps) : false) : isRunnerProcess(r, deps);
+  if (!r && readFaultOf(runnerFile(ctx))) up = null; // the runner's own file is there and unreadable: not known
   return {
     alive: up,
     checked: deps && deps.fast ? 'pid' : 'process',
@@ -2536,10 +2561,17 @@ function status(ctx, id, deps) {
   return withCritical(rec, deps);
 }
 
+// Throws when a record is there and cannot be read: who asks before closing an app must not take it for "nothing
+// runs". deps.onUnreadable(message) gets that instead, and the other jobs are returned.
 function list(ctx, filter, deps) {
   filter = filter || {};
   deps = Object.assign({}, deps, { fast: filter.fast === true });
-  const records = allJobs(ctx, { all: filter.all === true, archive: filter.archive === true, slowlog: deps.slowlog });
+  const records = allJobs(ctx, {
+    all: filter.all === true,
+    archive: filter.archive === true,
+    slowlog: deps.slowlog,
+    strict: deps.onUnreadable || true,
+  });
   if (typeof deps.onRecords === 'function') deps.onRecords(records);
   if (deps.slowlog) deps.slowlog.step('process checks');
   return records

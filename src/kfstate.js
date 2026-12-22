@@ -92,7 +92,25 @@ function pendingSwitch(ctx, deps) {
 
 async function state(ctx, deps) {
   deps = deps || {};
-  const jobs = safe(() => runner.list(ctx, { running: true }, deps.proc)) || [];
+  const unreadable = []; // what is there and could not be read; its list below is empty for that reason only
+  const orSay = function (fn) {
+    try {
+      return fn() || [];
+    } catch (e) {
+      if (e && e.code === 'UNREADABLE') unreadable.push(e.message);
+      return [];
+    }
+  };
+  const jobs = orSay(() =>
+    runner.list(
+      ctx,
+      { running: true },
+      Object.assign({ onUnreadable: (message) => unreadable.push(message) }, deps.proc),
+    ),
+  );
+  const recent = orSay(() => ledger.query(ctx, { limit: 20 }));
+  const snapshotFault = deps.loginHealth ? null : safe(() => _loginhealth.stateFault(ctx));
+  if (snapshotFault) unreadable.push(snapshotFault);
   const slim = jobs.map(function (j) {
     const item = {
       id: j.id,
@@ -135,9 +153,10 @@ async function state(ctx, deps) {
       }),
     pendingSwitch: pendingSwitch(ctx, deps),
     gates: safe(() => _switchgate.states(ctx)) || { waiting: [], failed: [] },
-    recent: safe(() => ledger.query(ctx, { limit: 20 })) || [],
+    recent: recent,
     loginHealth: loginHealth(ctx, deps),
     agent: agent(ctx, deps),
+    unreadable: unreadable,
   };
 }
 

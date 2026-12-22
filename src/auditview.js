@@ -5,6 +5,7 @@
 // Guards against an unbounded log by reading only the trailing MAX_BYTES.
 import fs from 'fs';
 import path from 'path';
+import { isMissing, unreadable } from './readfault.js';
 
 const MAX_BYTES = 256 * 1024; // only ever process the tail of the file (anti-OOM)
 // Ceiling for an explicit `opts.bytes` request. Deep enough to reconstruct a switch timeline
@@ -19,7 +20,8 @@ function logPath(ctx) {
 }
 
 // Read at most `maxBytes` from the END of a file WITHOUT loading the whole thing.
-// Returns { text, truncated } or null if the file is missing/unreadable. Never
+// Returns { text, truncated }, null if the file is missing, and throws when it is there
+// and cannot be read ("nothing happened" is not the same answer). Never
 // creates the file (opened 'r'). `truncated` = we did not start at byte 0, so the
 // first (partial) line must be discarded by the caller.
 function readTailBytes(file, maxBytes) {
@@ -27,7 +29,8 @@ function readTailBytes(file, maxBytes) {
   try {
     fd = fs.openSync(file, 'r');
   } catch (e) {
-    return null;
+    if (isMissing(e)) return null;
+    throw unreadable("keyflip's log", file, e);
   }
   try {
     const size = fs.fstatSync(fd).size;
@@ -79,7 +82,7 @@ function parseTs(s) {
 //                timeline from the whole file must ask for it explicitly.
 // `truncated` is the whole point of scan(): a timeline caller must be able to say "history
 // before <ts> is not visible to me" instead of inventing an unlogged beginning.
-// A missing/unreadable log yields no entries. Never writes.
+// A missing log yields no entries; one that cannot be read throws. Never writes.
 function collect(ctx, opts) {
   opts = opts || {};
   const n = Number(opts.limit);
@@ -88,7 +91,7 @@ function collect(ctx, opts) {
   const b = Number(opts.bytes);
   const maxBytes = Number.isFinite(b) && b > 0 ? Math.min(b, HARD_MAX_BYTES) : MAX_BYTES;
   const chunk = readTailBytes(logPath(ctx), maxBytes);
-  if (!chunk) return { entries: [], truncated: false, maxBytes: maxBytes }; // missing / unreadable
+  if (!chunk) return { entries: [], truncated: false, maxBytes: maxBytes }; // missing
 
   let lines = chunk.text.split('\n');
   if (chunk.truncated && lines.length) lines = lines.slice(1); // drop the partial first line
@@ -97,9 +100,11 @@ function collect(ctx, opts) {
   const sinceMs = opts.since != null && opts.since !== '' ? parseTs(opts.since) : null;
 
   const out = [];
+  let firstMs = null; // the time of the oldest entry that was read
   for (let i = 0; i < lines.length; i++) {
     const e = parseLine(lines[i]);
     if (!e) continue;
+    if (firstMs === null) firstMs = parseTs(e.ts);
     if (sinceMs !== null) {
       const ems = parseTs(e.ts);
       if (ems === null || ems < sinceMs) continue; // exclude undatable / older entries
@@ -107,7 +112,7 @@ function collect(ctx, opts) {
     if (grep !== null && e.msg.toLowerCase().indexOf(grep) === -1) continue;
     out.push(e);
   }
-  return { entries: out.slice(-limit), truncated: chunk.truncated, maxBytes: maxBytes }; // newest last
+  return { entries: out.slice(-limit), truncated: chunk.truncated, maxBytes: maxBytes, firstMs: firstMs }; // newest last
 }
 
 function tail(ctx, opts) {
@@ -119,4 +124,21 @@ function scan(ctx, opts) {
   return collect(ctx, opts);
 }
 
-export { logPath as path, tail, scan, MAX_BYTES, HARD_MAX_BYTES };
+// What `keyflip log` answers: the cheap tail first, and the deeper read only when that tail does not settle
+// the question (fewer matches than asked for, and it starts after `since`). `truncated` then means that
+// older matching entries may exist which were not read.
+function view(ctx, opts) {
+  opts = opts || {};
+  const n = Number(opts.limit);
+  const limit = Number.isFinite(n) && n > 0 ? Math.floor(n) : 50;
+  const sinceMs = opts.since != null && opts.since !== '' ? parseTs(opts.since) : null;
+  const settled = function (r) {
+    if (!r.truncated || r.entries.length >= limit) return true;
+    return sinceMs !== null && r.firstMs !== null && r.firstMs <= sinceMs;
+  };
+  let r = collect(ctx, opts);
+  if (!settled(r) && r.maxBytes < HARD_MAX_BYTES) r = collect(ctx, Object.assign({}, opts, { bytes: HARD_MAX_BYTES }));
+  return { entries: r.entries, truncated: !settled(r) };
+}
+
+export { logPath as path, tail, scan, view, MAX_BYTES, HARD_MAX_BYTES };

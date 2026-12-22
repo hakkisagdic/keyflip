@@ -1420,6 +1420,10 @@ async function processPendingAgent(ctx, deps) {
         }
       }
       clearPending(ctx);
+      const accountMoved = rec.actions.some(function (act) {
+        return act.kind === 'account';
+      });
+      if (accountMoved) writeDesktopAccountUnknown(ctx, deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined);
       _log.log('desktop: ' + what + ' (app was closed, no restart needed)');
       return { state: 'applied' };
     }

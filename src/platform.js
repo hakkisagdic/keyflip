@@ -569,6 +569,8 @@ async function quitClaude(p, opts) {
       const r = runOsa(INSPECT_SCRIPT);
       if (r === null) break;
       dialogInspected = true;
+      // Every look replaces the one before. One that failed says nothing about what is on the screen now.
+      inspectedAfterPress = false;
       const problem = r.code !== 0 ? permissionProblem(r) : null;
       if (problem) {
         return {

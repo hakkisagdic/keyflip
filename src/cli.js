@@ -204,6 +204,7 @@ import * as _commands from './commands.js';
 import * as _desktopsurface from './desktopsurface.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnercli from './runnercli.js';
+import * as _callcount from './callcount.js';
 import * as _kfstate from './kfstate.js';
 import { fmtLoopStats } from './runnerloopstats.js';
 import * as _switchgate from './switchgate.js';
@@ -310,7 +311,7 @@ const VCS_CLAUDE_PROFILES_SUBS = new Set([
 const VCS_SUBCOMMANDS = {
   provider: new Set(['add', 'fork', 'list', 'catalog', 'presets', 'models', 'use', 'off', 'official', 'remove', 'rm']),
   secrets: new Set(['list', 'tolerate', 'untolerate']),
-  pools: new Set(['pick', 'record', 'parked', 'park', 'unpark', 'watch', 'history', 'sample']),
+  pools: new Set(['usable', 'pick', 'record', 'parked', 'park', 'unpark', 'watch', 'history', 'sample']),
   quota: new Set(['record', 'sources']),
   backup: new Set(['now', 'create', 'list', 'restore', 'prune']),
   mcpreg: new Set(['add', 'list', 'surfaces', 'enable', 'disable', 'remove', 'rm', 'import', 'set']),
@@ -462,7 +463,7 @@ const VCS_SUBCOMMANDS = {
     'uninstall',
     'service',
   ]),
-  ledger: new Set(['query']),
+  ledger: new Set(['query', 'calls']),
   migrate: new Set(['export', 'import', 'manifest', 'doctor', 'push', 'pull']),
   transfer: new Set(['serve', 'push', 'pull', 'relay']),
 };
@@ -710,7 +711,8 @@ function usage() {
   print('                                 add <name> --url <url> [--transport http|sse] [--headers-helper <cmd>]:');
   print('                                 a remote server; enable <name> --local|--project [--dir D]: one project');
   print('  keyflip mcpreg set [<set> <server...> | list | show <set> | remove <set>]   named MCP sets for run --mcp');
-  print('  keyflip gateway use <provider> | off   route the Claude DESKTOP app through a provider gateway');
+  print('  keyflip gateway status | off   is the Claude DESKTOP app on a provider gateway; take it back off');
+  print('                                 (experimental: keyflip desktop gateway-experimental <provider>)');
   print('  keyflip sync [push|pull|test] --url <webdav> --passphrase-file <f> [--allow-partial]');
   print('                                 encrypted cross-device sync');
   print('  keyflip migrate manifest | doctor [--json]   what an export would carry (names, present/missing, lengths)');
@@ -870,6 +872,7 @@ function usage() {
   print('                                 refresh daemon, the runner, the agent loop and the usage readers; its');
   print('                                 own model comes from keysmith/Ollama/a Claude API key, never a subscription');
   print('  keyflip ledger [--since 2h] [--tool T] [--kind K] [--owner X] [--account A]   query what keyflip did');
+  print('  keyflip ledger calls [--days 30]       how often each command and MCP tool was used');
   print('  keyflip renew --long-lived <acct>      one click for a one-year CLI token (no more sign-ins)');
   print('  keyflip restore-capture <acct> --surface app|cli|browser [--from <date>] | --list');
   print('                                 put back a saved login from its dated backup (last 5 kept)');
@@ -3592,18 +3595,17 @@ function cmdAuditLog(ctx, rest) {
   const grep = gi !== -1 ? rest[gi + 1] : null;
   const si = rest.indexOf('--since');
   const since = si !== -1 ? rest[si + 1] : null;
-  const entries = auditview.tail(ctx, { limit: limit, grep: grep, since: since });
+  const seen = auditview.view(ctx, { limit: limit, grep: grep, since: since });
+  const entries = seen.entries;
   if (JSON_MODE) {
-    jsonOut({ log: auditview.path(ctx), entries: entries });
+    jsonOut({ log: auditview.path(ctx), entries: entries, truncated: seen.truncated });
     return;
   }
-  if (!entries.length) {
-    print('(no matching log entries — ' + auditview.path(ctx) + ')');
-    return;
-  }
+  if (!entries.length) print('(no matching log entries — ' + auditview.path(ctx) + ')');
   entries.forEach(function (e) {
     print(e.ts + '  ' + e.msg);
   });
+  if (seen.truncated) print(style.dim('(the log is longer than what was read; older entries may match too)'));
 }
 
 // Notifications / webhooks on key events (quota / switch / fleet-reply / job-lost).
@@ -17640,15 +17642,11 @@ async function cmdStatus(ctx, rest) {
     appLabel = null,
     appDet = null;
   if (ctx.appDataDir) {
-    appDet = appauth.detectAppAccount(ctx);
-    if (appDet && appDet.org && !appDet.reason) appName = appauth.ownerOfLogin(ctx, appDet) || null;
-    else if (appDet && appDet.org) {
-      profiles.list(ctx.configDir).forEach(function (n) {
-        if (appName) return;
-        const m = profiles.read(ctx.configDir, n);
-        if (m && m.oauthAccount && m.oauthAccount.organizationUuid === appDet.org) appName = n;
-      });
-    }
+    // --read-keychain is the person's consent for every surface this command looks at.
+    const appCtx = rest.indexOf('--read-keychain') !== -1 ? Object.assign({}, ctx, { allowKeychainPrompt: true }) : ctx;
+    appDet = appauth.detectAppAccount(appCtx);
+    if (appDet && appDet.org)
+      appName = (appDet.reason ? appauth.soleProfileOfOrg(ctx, appDet.org) : appauth.ownerOfLogin(ctx, appDet)) || null;
     appEmail = appName ? profiles.email(ctx.configDir, appName) || null : null;
     appLabel =
       appEmail ||
@@ -19049,7 +19047,8 @@ function printExtensionLines(name, em, rows) {
         print(
           '    ' +
             style.dim(
-              'the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).',
+              'the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).' +
+                (r.aside ? ' A copy is in ' + r.aside + '.' : ''),
             ),
         );
     } else if (r.extension === 'no-snapshot') {
@@ -19063,6 +19062,14 @@ function printExtensionLines(name, em, rows) {
           ', quit the browser, then `keyflip browser capture ' +
           name +
           '`.',
+      );
+    } else if (r.extension === 'other-account') {
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' ' +
+          r.browser +
+          ': the Claude extension is on another account. Quit the browser and run the switch again to move it too.',
       );
     } else {
       print(
@@ -21610,6 +21617,8 @@ async function cmdState(ctx, rest) {
   const now = await _kfstate.state(ctx);
   delete now.loginHealth;
   const st = _loginhealth.readState(ctx);
+  const snapshotFault = st ? null : _loginhealth.stateFault(ctx);
+  if (now.unreadable.length) process.exitCode = 1;
   const out = st
     ? {
         at: st.at || null,
@@ -21624,7 +21633,9 @@ async function cmdState(ctx, rest) {
         notices: [],
         renewals: {},
         rows: [],
-        note: 'no snapshot yet: the refresh daemon writes one every 15 minutes (keyflip refresh --daemon-start)',
+        note:
+          snapshotFault ||
+          'no snapshot yet: the refresh daemon writes one every 15 minutes (keyflip refresh --daemon-start)',
       };
   // The login-health fields stay at the top level where they always were; the runner/ledger view is added.
   Object.assign(out, now);
@@ -21634,8 +21645,11 @@ async function cmdState(ctx, rest) {
     return;
   }
   printNowState(now);
+  now.unreadable.forEach(function (line) {
+    print(style.err('❌ ') + line);
+  });
   if (!st) {
-    print(out.note);
+    if (!snapshotFault) print(out.note); // else it is one of the lines above
     print('Live view: keyflip health');
     return;
   }
@@ -22502,14 +22516,9 @@ async function cmdList(ctx, rest) {
     appDet = null;
   if (ctx.appDataDir) {
     appDet = appauth.detectAppAccount(ctx);
-    if (appDet && appDet.org && !appDet.reason) appActive = appauth.ownerOfLogin(ctx, appDet) || null;
-    else if (appDet && appDet.org) {
-      profiles.list(ctx.configDir).forEach(function (n) {
-        if (appActive) return;
-        const m = profiles.read(ctx.configDir, n);
-        if (m && m.oauthAccount && m.oauthAccount.organizationUuid === appDet.org) appActive = n;
-      });
-    }
+    if (appDet && appDet.org)
+      appActive =
+        (appDet.reason ? appauth.soleProfileOfOrg(ctx, appDet.org) : appauth.ownerOfLogin(ctx, appDet)) || null;
   }
   const appFallbackLabel = appActive
     ? null
@@ -22798,7 +22807,7 @@ async function cmdVersion(ctx, rest) {
 function cmdHistory(ctx, rest) {
   const vcs = _vcs;
   const n = parseInt(rest[0], 10) || 20;
-  const hist = vcs.log(ctx, n);
+  const hist = vcs.readLog(ctx, n);
   if (JSON_MODE) {
     jsonOut({ history: hist });
     return;
@@ -23022,11 +23031,18 @@ async function main(argv, injectedCtx) {
       /* never blocks startup */
     }
   }
+  // Which command it was, by its catalog name: `keyflip <account>` counts as `switch`, never by the account.
+  // A --dry-run promises to write nothing, so it is not counted.
+  const entry = _commands.get(cmd);
+  const named = entry ? entry.name : cmd !== undefined && core.resolveProfile(ctx, cmd) ? 'switch' : null;
+  const counted = helpOnly || ownArgs(rest).indexOf('--dry-run') !== -1 ? null : named;
+  if (counted) _callcount.called(ctx, 'cli', counted);
   try {
     await dispatch(ctx, cmd, rest);
   } catch (e) {
     fail(e && e.message ? e.message : String(e));
   }
+  if (counted && process.exitCode) _callcount.failed(ctx, 'cli', counted);
   // Passive update notice — after the command; never for --json/menu/upgrade/clean.
   // Skip the passive update fetch for machine/interactive/long-lived commands: it
   // would corrupt the MCP stdio stream, delay `run`/`mcp` exit on a slow network,
@@ -23119,6 +23135,15 @@ async function dispatch(ctx, cmd, rest) {
       case 'next':
         return withLock(ctx, function () {
           return cmdNext(ctx, rest);
+        });
+      case 'switch':
+        // The spelled-out form of `keyflip <account>`. Only an account goes here, never another command's name.
+        if (!core.resolveProfile(ctx, rest[0]))
+          return fail(
+            rest[0] ? "no such account: '" + rest[0] + "' (see: keyflip list)" : 'usage: keyflip switch <account>',
+          );
+        return withLock(ctx, function () {
+          return cmdSwitch(ctx, rest);
         });
       case 'remove':
         return withLock(ctx, async function () {
