@@ -1082,6 +1082,8 @@ function noteRenewal(ctx, key, result, error) {
 
 // ---- renewals (the daemon, every 15 minutes) -----------------------------------------------------
 
+const UNANSWERED_PAUSE = 4 * HOUR; // nobody answered the Keychain dialog: do not raise it on every pass
+
 const CLI_LEDGER = { refreshed: 1, dead: 1, transient: 1, 'persist-failed': 1, 'refresh-failed': 1 };
 
 // Re-save the desktop app's own login into the profile it belongs to, the way a switch's "kept
@@ -1109,6 +1111,8 @@ async function recaptureApp(ctx, deps) {
   if (st.appJarSeenMtime && st.appJarSeenMtime >= jarMtime) return { result: 'unchanged' };
   if (st.appRecaptureBlockedUntil && Date.parse(st.appRecaptureBlockedUntil) > nowMs)
     return { result: 'skipped', reason: 'keychain refused earlier' };
+  if (st.appRecaptureAskAfter && Date.parse(st.appRecaptureAskAfter) > nowMs)
+    return { result: 'skipped', reason: 'keychain did not answer earlier' };
   function saveState(patch) {
     const cur = readJson(healthPath(ctx)) || {};
     try {
@@ -1118,8 +1122,9 @@ async function recaptureApp(ctx, deps) {
     }
   }
   // The app key is read ONCE here with a timeout (an unanswered Keychain dialog must not freeze the
-  // daemon), and a refusal stops further tries for a day. A read that timed out, or was skipped because
-  // the Keychain is stuck, is no verdict: the next pass asks again.
+  // daemon), and a refusal stops further tries for a day. A read that timed out is no verdict, but each one
+  // puts a dialog on the screen, so the next try waits a few hours. One skipped because the Keychain is stuck
+  // showed nothing: the next pass asks.
   let probeCtx = ctx;
   if (ctx.platform === 'darwin' && !Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')) {
     const canReadKeychain =
@@ -1141,16 +1146,22 @@ async function recaptureApp(ctx, deps) {
           { timeoutMs: 10000 },
         );
         if (r && (r.timedOut || r.skipped)) noAnswer = true;
+        if (r && r.timedOut && !r.skipped) dialogLeft = true;
         return r && r.code === 0 ? String(r.stdout || '').replace(/\r?\n$/, '') : null;
       };
     let noAnswer = false;
+    let dialogLeft = false;
     let pw = null;
     try {
       pw = await readKey();
     } catch (e) {
       pw = null;
     }
-    if (!pw && noAnswer) return { result: 'skipped', reason: 'keychain-no-answer' };
+    if (!pw && noAnswer) {
+      if (dialogLeft) saveState({ appRecaptureAskAfter: new Date(nowMs + UNANSWERED_PAUSE).toISOString() });
+      return { result: 'skipped', reason: 'keychain-no-answer' };
+    }
+    if (st.appRecaptureAskAfter) saveState({ appRecaptureAskAfter: null }); // answered, one way or the other
     if (!pw) {
       saveState({ appRecaptureBlockedUntil: new Date(nowMs + DAY).toISOString() });
       return { result: 'skipped', reason: 'keychain-locked' };

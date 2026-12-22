@@ -2609,6 +2609,9 @@ test('refreshLive keeps a renewed login it cannot write, in the saved copy or in
   const r = await refreshLive(ctx, opts(seen));
   assert.deepStrictEqual([r.refreshed, r.restoredFrom, seen], [true, 'a', []], 'the dead token is not sent again');
   assert.strictEqual(refreshOf(authPath(ctx)), 'FAKE-REFRESH-NEW');
+  assert.strictEqual(refreshOf(r.backup), 'FAKE-REFRESH-OLD', 'the replaced live login is backed up');
+  assert.strictEqual(listBackups(ctx)[0].path, r.backup);
+  assertPrivateMode(r.backup);
 
   const bare = setup(); // no saved copy at all
   writeLive(bare, authFor('a@example.com', due));
@@ -2619,4 +2622,16 @@ test('refreshLive keeps a renewed login it cannot write, in the saved copy or in
   });
   undo();
   assert.strictEqual(refreshOf(listBackups(bare)[0].path), 'FAKE-REFRESH-NEW');
+});
+
+test('refreshLive leaves the live login alone when it cannot be backed up before a newer saved copy replaces it', async function (t) {
+  const ctx = setup();
+  const exp = Math.floor(Date.parse('2026-01-01T01:00:00Z') / 1000);
+  writeLive(ctx, authFor('a@example.com', { exp: exp, refresh: 'FAKE-REFRESH-LIVE' }));
+  const newer = authFor('a@example.com', { refresh: 'FAKE-REFRESH-OTHER-MAC' });
+  newer.last_refresh = '2026-06-01T00:00:00.000Z';
+  writeCapture(ctx, 'a', newer);
+  failWrites(t, path.join(ctx.configDir, 'backups'), 'FAKE-REFRESH-LIVE');
+  await assert.rejects(refreshLive(ctx, { running: [], now: '2026-02-01T00:00:00.000Z' }), { code: 'ENOSPC' });
+  assert.strictEqual(refreshOf(authPath(ctx)), 'FAKE-REFRESH-LIVE');
 });

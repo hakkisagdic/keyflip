@@ -586,29 +586,40 @@ test('the daemon asks the Keychain at most once per changed jar, and backs off a
   assert.strictEqual(asks, 2);
 });
 
-test('a Keychain read that timed out or was skipped is no refusal: the app re-capture asks again on the next pass', async function () {
-  for (const miss of [
-    { code: 1, stdout: '', timedOut: true },
-    { code: 1, stdout: '', timedOut: true, skipped: true },
-  ]) {
-    const ctx = clockCtx({ platform: 'darwin' });
-    appLogin(ctx, 'A', 'sessionKey A');
-    let answer = miss;
-    let asks = 0;
-    const deps = {
-      isAppRunning: () => false,
-      now: NOW,
-      allowKeychainPrompt: true,
-      run: () => (asks++, answer),
-    };
-    assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain-no-answer');
-    assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain-no-answer');
-    assert.strictEqual(asks, 2);
-    answer = { code: 128, stdout: '' }; // a refusal still holds for a day
-    assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain-locked');
-    assert.strictEqual((await loginhealth.recaptureApp(ctx, deps)).reason, 'keychain refused earlier');
-    assert.strictEqual(asks, 3);
-  }
+test('an unanswered Keychain dialog pauses the app re-capture for hours, not a day; a skipped read does not pause it', async function () {
+  const ctx = clockCtx({ platform: 'darwin' });
+  appLogin(ctx, 'A', 'sessionKey A');
+  const state = () => JSON.parse(fs.readFileSync(loginhealth.healthPath(ctx), 'utf8'));
+  let answer = { code: 1, stdout: '', timedOut: true, skipped: true };
+  let asks = 0;
+  const at = async (ms) =>
+    (
+      await loginhealth.recaptureApp(ctx, {
+        isAppRunning: () => false,
+        now: NOW + ms,
+        allowKeychainPrompt: true,
+        run: () => (asks++, answer),
+        appauth: Object.assign({}, appauth, { detectAppAccount: () => ({ org: null, reason: 'x' }) }),
+      })
+    ).reason;
+  assert.strictEqual(await at(0), 'keychain-no-answer');
+  answer = { code: 1, stdout: '', timedOut: true };
+  assert.strictEqual(await at(0), 'keychain-no-answer', 'a skipped read showed no dialog, so the next pass asks');
+  for (let pass = 1; pass < 16; pass++)
+    assert.strictEqual(await at(pass * 15 * 60000), 'keychain did not answer earlier');
+  assert.strictEqual(asks, 2);
+  answer = { code: 0, stdout: 'pw\n' };
+  assert.strictEqual(await at(4 * 3600000), 'x', 'after the pause the key is read');
+  assert.strictEqual(asks, 3);
+  assert.strictEqual(state().appRecaptureAskAfter, null, 'an answer ends the pause');
+  assert.strictEqual(state().appRecaptureBlockedUntil, undefined);
+
+  appLogin(ctx, 'A', 'sessionKey B');
+  fs.utimesSync(appauth.cookiesPath(ctx), new Date(), new Date(Date.now() + 60000));
+  answer = { code: 128, stdout: '' }; // a refusal still holds for a day
+  assert.strictEqual(await at(5 * 3600000), 'keychain-locked');
+  assert.strictEqual(await at(10 * 3600000), 'keychain refused earlier');
+  assert.strictEqual(asks, 4);
 });
 
 test('the renewal pass builds its table without asking the Keychain for the app key', async function () {

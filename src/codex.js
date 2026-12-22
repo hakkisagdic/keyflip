@@ -639,7 +639,10 @@ async function refreshLive(ctx, opts) {
   }
   const newer = newerSavedCopy(ctx, live);
   if (newer) {
-    // an earlier refresh could keep its result only in the saved copy: put it in place, the live token is dead
+    // an earlier refresh could keep its result only in the saved copy: put it in place, the live token is dead.
+    // That is an inference (a sign-in on another machine is newer too), so the live login is backed up first, and
+    // without a backup it stays.
+    const backup = backupLiveAuth(ctx, live, deps);
     atomicWrite(file, newer.read.rawBytes, 0o600);
     return {
       ok: true,
@@ -649,6 +652,7 @@ async function refreshLive(ctx, opts) {
       rotatedRefreshToken: false,
       updatedCaptures: [],
       restoredFrom: newer.slug,
+      backup: backup,
     };
   }
   const at = nowIso(deps);
