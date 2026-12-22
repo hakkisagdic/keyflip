@@ -57,7 +57,7 @@ function isFilePath(word) {
 
 /** Is this value of something with a secret's name a secret written out? It is judged whole, never cut at a space. */
 function isLiteral(raw) {
-  const v = unquote(String(raw)).replace(SCHEME, '').trim();
+  const v = unquote(unquote(String(raw)).replace(SCHEME, '')); // the quotes can stand after `Bearer ` too
   if (!v || ONLY_REFS.test(v) || PLAIN.test(v)) return false;
   // `--key ./server.pem`: the name of a file. An absolute one must exist: base64 can start with a slash too.
   return !(path.isAbsolute(v) && fs.existsSync(v)) && !isFilePath(v);
@@ -141,10 +141,40 @@ const JUDGED = /(:\/\/)[^\s"'<>/?#;&|()]*([^\s"'<>?#]*)(?:[?#](?:(?![\w.-]+=["']
 const VALUE =
   /^(?:(?:bearer|basic|token)\s+(?!-))?(?:"[^"]*"|'[^']*')?(?:\$\{[^\s"'}]*\}|\\\s|["'](?=[\w$./~+-])|,(?=[^\s"'])|[^\s"',;&|()<>}])*/i;
 
+// A value that starts with a quoted part. In `"TOKEN=" srv "x"` the quote after the name closes the text around it.
+const QUOTED = /^(?:(?:bearer|basic|token)\s+)?(?:"[^\s"',:;&|()<>}\]][^"]*"|'[^\s"',:;&|()<>}\]][^']*')/i;
+
+// `"api_keys": {"prod": "…"}`: the names inside say whose key it is, not what the value is.
+const PLURAL = /(?:key|token|secret|password|passwd|passphrase|cookie|credential|cred)s$/i;
+const NOT_TEXT = /^(?:null|-?[\d.]+)$/;
+const ITEM = /((?:"[^"]*"|'[^']*'|\$\{[^}]*\}|[^\s"'[\]{},:])+)(\s*:)?|[[\]{}]/g;
+
+// The values in the array or object that a text starts with, those of an object only if asked, and the text after it;
+// null when it does not close.
+function itemsOf(text, inObjects) {
+  const items = [];
+  const open = [];
+  for (const m of text.matchAll(ITEM)) {
+    if (m[1]) {
+      const isName = m[2] && open[open.length - 1] === '{';
+      if (!isName && (inObjects || !open.includes('{'))) items.push(m[1]);
+    } else if (m[0] === '[' || m[0] === '{') open.push(m[0]);
+    else {
+      open.pop();
+      if (!open.length) return { items, after: text.slice(m.index + 1) };
+    }
+  }
+  return null;
+}
+
 function inText(text) {
   const url = inUrls(text);
   if (url) return url;
-  const plain = text.replace(JUDGED, '$1$2 ').replace(/\\(?=["'])/g, '');
+  // quotes lose their backslashes, however many; `'\''` is one quote inside a single-quoted text
+  const plain = text
+    .replace(JUDGED, '$1$2 ')
+    .replace(/'\\+''/g, "'")
+    .replace(/\\+(?=["'])/g, '');
   let head = 0; // a name that starts the text, or follows `--header=` there, has all the rest as its value
   for (const m of plain.matchAll(NAMED)) {
     const [all, name, closed, sep] = m;
@@ -152,12 +182,22 @@ function inText(text) {
     const whole = sep && m.index === head;
     if (whole) head += all.length;
     if (!isSecretName(name) || (!sep && name[0] !== '-')) continue;
+    const field = Boolean(closed && sep);
+    const where = field ? "the field '" + name + "'" : place(name);
+    const plural = PLURAL.test(name);
     // `"auth": {…}` has names of its own inside, `--token --verbose` has no value
-    if (sep ? closed && /^(?:[[{]|null\b)/.test(rest) : /^(?:--|-[A-Za-z](?![\w-]))/.test(rest)) continue;
+    if (field ? /^null\b/.test(rest) || (rest[0] === '{' && !plural) : !sep && /^(?:--|-[A-Za-z](?![\w-]))/.test(rest))
+      continue;
+    const list = rest[0] === '[' || (field && rest[0] === '{') ? itemsOf(rest, plural || !field) : null;
+    if (list && (whole ? /^\s*$/ : /^(?:$|[\s"',;&|()<>}\]])/).test(list.after)) {
+      if (list.items.some((v) => !(field && NOT_TEXT.test(v)) && isLiteral(v))) return where;
+      continue;
+    }
     // in `"X-Api-Key: …"` the value ends where the quote before the name closes
-    const end = sep && !closed && /^["']$/.test(plain[m.index - 1]) ? rest.indexOf(plain[m.index - 1]) : -1;
+    const inQuotes = sep && !closed && /^["']$/.test(plain[m.index - 1]) && !QUOTED.test(rest);
+    const end = inQuotes ? rest.indexOf(plain[m.index - 1]) : -1;
     const value = whole ? rest : end === -1 ? VALUE.exec(rest)[0] : rest.slice(0, end);
-    if (isLiteral(value)) return closed && sep ? "the field '" + name + "'" : place(name);
+    if (isLiteral(value)) return where;
     if (whole) return null;
   }
   const bare = text.replace(new RegExp('(?:\\b(?:Bearer|Basic|Token)\\s+)?(?:' + REF.source + ')', 'gi'), REDACTED);

@@ -233,6 +233,62 @@ test('a quoted value keeps its operators and spaces', function (t) {
   ].forEach((line) => assert.strictEqual(secretIn(cmd('-c', line)), 'the argument --token', line));
 });
 
+test('every plain text in an array under a secret name is judged', function () {
+  [
+    [cmd('--conf={"api_keys":["' + V + '"]}'), "the field 'api_keys'"],
+    [cmd('--conf={"api_keys":["${A}", "' + V + '"]}'), "the field 'api_keys'"],
+    [cmd('--conf={\n  "tokens": [\n    "${A}",\n    "' + V + '"\n  ]\n}'), "the field 'tokens'"],
+    [cmd('--conf={"auth":[["${A}"],["' + V + '"]]}'), "the field 'auth'"],
+    [cmd('--conf={"auth":[{"type":"bearer","apiKey":"' + V + '"}]}'), "the field 'apiKey'"],
+    [cmd('-c', 'srv --conf "{\\"passwords\\":[\\"${A}\\",\\"' + V + '\\"]}"'), "the field 'passwords'"],
+    [cmd('API_KEYS=["${A}","' + V + '"]'), "the value of 'API_KEYS'"],
+    [cmd('PASSWORD=[]' + V), "the value of 'PASSWORD'"],
+    [{ url: 'https://h.example/', oauth: { cookies: ['${A}', V] } }, "the field 'cookies'"],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+  [
+    cmd('--conf={"api_keys":["${A}", "Bearer ${B}"],"note":["a","b"]}'),
+    cmd('--conf={\n  "tokens": [\n    "${A}",\n    "${B}"\n  ],\n  "a": "b"\n}'),
+    cmd('--conf={"auth":[{"type":"custom"}],"keys":[],"tokens":[1,2,null]}'),
+    cmd('API_KEYS=["${A}","${B}"]'),
+    { url: 'https://h.example/', oauth: { tokens: ['${A}'], scopes: ['a', 'b'] } },
+  ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+});
+
+test('the values of an object under a plural secret name are secrets, whatever the names inside are', function () {
+  [
+    [cmd('--conf={"api_keys":{"prod":"' + V + '"}}'), "the field 'api_keys'"],
+    [cmd('--conf={"apiKeys":{"dev":"${A}","prod":"' + V + '"}}'), "the field 'apiKeys'"],
+    [cmd('--conf={"tokens":{"prod":{"eu":["' + V + '"]}}}'), "the field 'tokens'"],
+    [{ url: 'https://h.example/', oauth: { secrets: { prod: V } } }, "the field 'secrets'"],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+  [
+    cmd('--conf={"auth":{"type":"bearer"}}'),
+    cmd('--conf={"auth":{"type":"custom","realm":"main"}}'),
+    cmd('--conf={"api_keys":{"dev":"${A}","prod":"${B}"},"region":"eu"}'),
+    cmd('--conf={"tokens":{"input":4096,"output":null},"a":"b"}'),
+  ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+});
+
+test('a value in escaped quotes is read up to its own closing quote', function () {
+  [
+    [cmd('-c', 'sh -c "API_KEY=\\"' + V + '\\" srv"'), "the value of 'API_KEY'"],
+    [cmd('-c', 'sh -c "API_KEY=\\"' + V + '\\""'), "the value of 'API_KEY'"],
+    [cmd('-c', 'sh -c "TOKEN=Bearer \\"' + V + '\\""'), "the value of 'TOKEN'"],
+    [cmd('-c', 'ssh h "sh -c \\"API_KEY=\\\\\\"' + V + '\\\\\\" srv\\""'), "the value of 'API_KEY'"],
+    [cmd('-c', 'ssh h "srv \\"{\\\\\\"apiKey\\\\\\":\\\\\\"' + V + '\\\\\\"}\\""'), "the field 'apiKey'"],
+    [cmd('-c', "sh -c 'API_KEY='\\''" + V + "'\\'' srv'"), "the value of 'API_KEY'"],
+    [{ url: 'https://h.example/', oauth: { note: 'API_KEY="' + V + '"' } }, "the value of 'API_KEY'"],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+  [
+    cmd('-c', 'sh -c "API_KEY=\\"${K}\\" srv --port 80"'),
+    cmd('-c', 'ssh h "sh -c \\"API_KEY=\\\\\\"${K}\\\\\\" srv\\""'),
+    cmd('-c', "sh -c 'API_KEY='\\''${K}'\\'' srv'"),
+    cmd('-c', 'sh -c "TOKEN=Bearer \\"${T}\\""'),
+    cmd('-c', 'env "TOKEN=" srv "a b"'),
+    { url: 'https://h.example/', oauth: { note: 'TOKEN=', scope: 'a b' } },
+  ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+});
+
 test('a file path counts only when it stands alone, and the user name beside a reference is judged', function () {
   const random = randomAlnum(80);
   [
