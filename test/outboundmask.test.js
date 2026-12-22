@@ -104,6 +104,13 @@ test('a long key with no digit and few changes is masked, a long name is not', f
     assert.strictEqual(maskOutbound('see ' + name + '()').text, 'see ' + name + '()');
 });
 
+test('a long row of capitals takes linear time', function () {
+  const start = process.cpuUsage().user;
+  maskOutbound('A'.repeat(80000) + ' ');
+  const seconds = (process.cpuUsage().user - start) / 1e6;
+  assert.ok(seconds < 2, 'took ' + seconds + ' s'); // milliseconds; a quadratic rule takes ten seconds
+});
+
 test('passwords are masked wherever they are usually written', function () {
   for (const secret of ['Kiraz!27x', 'kiraz27', 'Zeytin.dali#4', 'P@ss/w0rd@9'])
     for (const [name, at] of Object.entries(PLACES)) {
